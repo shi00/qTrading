@@ -120,7 +120,7 @@ class Mode(Enum):
     """研究模式：仅用户选择或明确要求决定（F21，三模式）。
 
     ``DISCUSS`` 只理解获准资料，``PLAN`` 只交付方法，``EXECUTE`` 才启动研究操作。
-    直答是循环内的动作（``LoopAction.ANSWER``）而非模式，任何模式都可直接作答。
+    直答是主回合原生 Agent 的直接输出而非模式，任何模式都可直接作答。
     """
 
     DISCUSS = "discuss"

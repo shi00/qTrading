@@ -18,7 +18,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from core.prompt_base import RESEARCH_SUMMARY_PROMPT_DEFAULT
-from services.agent_service.context_compaction import _SUMMARY_PROMPT, CompactionConfig
 from ui.i18n import I18n
 from ui.viewmodels import ai_brain_settings_view_model as vm_module
 from ui.viewmodels.ai_brain_settings_view_model import (
@@ -102,14 +101,6 @@ def sync_thread_pool(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestSummaryDefaultAssetAlignment:
-    def test_default_asset_matches_w10_summary_prompt(self) -> None:
-        assert RESEARCH_SUMMARY_PROMPT_DEFAULT == _SUMMARY_PROMPT
-
-    def test_default_keep_messages_matches_compaction_config(self) -> None:
-        compaction = CompactionConfig()
-        assert compaction.enabled == DEFAULT_RESEARCH_SUMMARY_ENABLED
-        assert compaction.keep_messages == DEFAULT_RESEARCH_SUMMARY_KEEP_MESSAGES
-
     def test_empty_store_falls_back_to_default_asset(self, fake_config: _FakeConfigHandler) -> None:
         assert get_agent_research_summary_prompt() == RESEARCH_SUMMARY_PROMPT_DEFAULT
         assert is_agent_research_summary_prompt_default() is True

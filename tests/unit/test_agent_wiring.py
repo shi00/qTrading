@@ -1140,6 +1140,9 @@ def test_application_version_missing_or_blank_metadata_is_none(monkeypatch: pyte
     monkeypatch.setattr(wiring_mod, "version", lambda _name: "   ")
     assert wiring_mod._application_version() is None
 
+    monkeypatch.setattr(wiring_mod, "version", lambda _name: "1.2.3")
+    assert wiring_mod._application_version() == f"1.2.3+agent.{wiring_mod.AGENT_WORKFLOW_CODE_REVISION}"
+
 
 async def test_external_mode_without_migration_credentials_degrades(
     monkeypatch: pytest.MonkeyPatch,

@@ -1,28 +1,53 @@
-"""研究边界能力（``ResearchBoundary``）的生产装配点（I65）。
+"""研究边界与压缩能力的生产装配点（I65 / D7-02 / S3）。
 
 生产消费方：:func:`services.agent_service.leaf_agent.run_leaf_agent` 构造
-pydantic-ai ``Agent`` 时把 :func:`build_leaf_boundary` 的产物装入 ``capabilities``，
-在每次模型请求前按最新来源事实与上下文窗口判定（DD §10.3）。
+pydantic-ai ``Agent`` 时把 :func:`build_leaf_request_capabilities` 的产物装入
+``capabilities``，严格按 ``2.77.0`` 真实钩子序正交装配（禁用源零外发 + 窗口守窗 +
+原生压缩），不再保留自研压缩器或包装能力。
 
 本模块只做装配与事实读取，不授权（授权仍在派发点按最新事实核定）。
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
+from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, PrepareTools
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai_harness.compaction import (
+    ClampOversizedMessages,
+    ClearToolResults,
+    CompactOnRequest,
+    DeduplicateFileReads,
+    PruneToolResults,
+    SlidingWindowCompaction,
+    TieredCompaction,
+)
+
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
 from core.model_management_types import ExecutionSnapshot
-from services.agent_service.capabilities import ResearchBoundary, ResearchBoundaryPolicy
+from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
+from services.agent_service.capabilities import (
+    ContextWindowGate,
+    OverflowCompactionBridge,
+    ResearchAdmissionGuard,
+    ResearchBoundaryPolicy,
+    build_summarizing_compaction,
+    is_valid_summary_prompt,
+)
 from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
     "ResearchBoundaryRunScope",
     "build_leaf_boundary",
+    "build_leaf_request_capabilities",
     "build_research_boundary",
     "resolve_leaf_context_window",
     "resolve_leaf_context_windows",
@@ -91,10 +116,10 @@ class DaoResearchBoundaryPolicyProvider:
         )
 
 
-def build_research_boundary(provider: DaoResearchBoundaryPolicyProvider) -> ResearchBoundary:
-    """叶 Agent 构造处的唯一边界装配入口。"""
+def build_research_boundary(provider: DaoResearchBoundaryPolicyProvider) -> ResearchAdmissionGuard:
+    """叶 Agent 构造处的唯一准入守卫装配入口。"""
 
-    return ResearchBoundary(policy_provider=provider)
+    return ResearchAdmissionGuard(policy_provider=provider)
 
 
 def _leaf_route_candidates(
@@ -213,11 +238,11 @@ def build_leaf_boundary(
     snapshot: ExecutionSnapshot,
     scenario_id: str,
     connection_id: str | None = None,
-) -> ResearchBoundary:
-    """叶 Agent 的生产边界：执行模式 + 空工具集 + 授权连接窗口 + 输出预留（D9）。
+) -> ResearchAdmissionGuard:
+    """叶 Agent 的生产准入守卫：执行模式 + 空工具集 + 授权连接窗口 + 输出预留（D9）。
 
     ``connection_id`` 为派发时冻结的真实授权连接（缺省取首候选）；路由其余候选
-    的窗口一并交给边界取最严者，``OUTPUT_RESERVE_TOKENS`` 从窗口预算中预留，
+    的窗口一并交给守卫取最严者，``OUTPUT_RESERVE_TOKENS`` 从窗口预算中预留，
     不把整窗当可用输入。
     """
 
@@ -235,3 +260,143 @@ def build_leaf_boundary(
         tokenizer_model=resolve_leaf_tokenizer_model(snapshot, scenario_id=scenario_id, connection_id=connection_id),
     )
     return build_research_boundary(provider)
+
+
+def _mode_tool_filter(mode: Mode, allowed_tool_names: frozenset[str]) -> Any:
+    """原生 ``PrepareTools`` 的按模式过滤（执行模式不额外收窄）。"""
+
+    def _prepare(_ctx: Any, tool_defs: list[Any]) -> list[Any]:
+        if mode is Mode.EXECUTE:
+            return tool_defs
+        return [tool for tool in tool_defs if tool.name in allowed_tool_names]
+
+    return _prepare
+
+
+def _file_read_key(call: ToolCallPart) -> str | None:
+    """``DeduplicateFileReads`` 的文件键：同一次读取（工具 + 路径/句柄）只保留最新。
+
+    只覆盖读文件/读工具结果族的参数键；无法识别即 ``None``（不去重，不猜测）。
+    """
+
+    if call.tool_name not in {"read_file", "read_tool_result", "grep_tool_result"}:
+        return None
+    try:
+        args = call.args_as_dict()
+    except (TypeError, ValueError):
+        return None
+    key = args.get("path") or args.get("file_path") or args.get("handle")
+    if not isinstance(key, str) or not key:
+        return None
+    return f"{call.tool_name}:{key}"
+
+
+def build_leaf_request_capabilities(
+    dao: _BoundarySourceReader,
+    *,
+    snapshot: ExecutionSnapshot,
+    scenario_id: str,
+    connection_id: str | None = None,
+    model: Any,
+    mode: Mode = Mode.EXECUTE,
+    allowed_tool_names: frozenset[str] = frozenset(),
+    summary_enabled: bool = True,
+    summary_keep_messages: int = 6,
+    summary_prompt: str = RESEARCH_SUMMARY_PROMPT_DEFAULT,
+    summary_instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+) -> tuple[AbstractCapability[Any], ...]:
+    """叶请求能力按 ``2.77.0`` 真实钩子序装配（S3；不造包装类）。
+
+    1. ``prepare_tools``：原生 ``PrepareTools`` 按 ``Mode`` 过滤 + 原生
+       ``PruneToolResults()``；
+    2. ``before_model_request``：:class:`ResearchAdmissionGuard`（禁用源零外发 + 窗口
+       已知校验）→ 仅当 ``strictest_window`` 已知时挂原生 ``TieredCompaction``
+       （显式整数 ``target_tokens``，杜绝 ``DEFAULT_CONTEXT_WINDOW``）+
+       ``ClampOversizedMessages`` + ``CompactOnRequest``；
+    3. ``prepare_model_request`` + ``get_wrapper_model``：原生 ``FileUnderstanding``
+       直挂 → :class:`ContextWindowGate`（请求压缩 + 最终载荷终审守窗）；
+    4. ``compact_history``：:class:`OverflowCompactionBridge` 委托原生
+       ``SummarizingCompaction``。
+
+    摘要资产（``summary_prompt``/``summary_instructions``/``summary_keep_messages``）
+    由调用方从研究配置注入；``summary_enabled=False`` 时只保留文件理解与窗口门
+    （不装配摘要压缩，超窗即由窗口门 fail-closed）。摘要请求自身另按同一连接窗口
+    守窗（``SummaryRequestWindowGuard``），替代旧片段守窗。
+
+    窗口不可知时不挂压缩/窗口能力：由准入守卫显式 ``POLICY_DENIED``（R21），
+    不猜默认窗口。
+    """
+
+    guard = build_leaf_boundary(dao, snapshot=snapshot, scenario_id=scenario_id, connection_id=connection_id)
+    capabilities: list[AbstractCapability[Any]] = [
+        guard,
+        PrepareTools(_mode_tool_filter(mode, allowed_tool_names)),
+        PruneToolResults(),
+    ]
+    window, candidate_windows = resolve_leaf_context_windows(
+        snapshot, scenario_id=scenario_id, connection_id=connection_id
+    )
+    if window is None:
+        return tuple(capabilities)
+    strictest = min((window, *candidate_windows))
+    target_tokens = max(strictest - OUTPUT_RESERVE_TOKENS, 1)
+    if not isinstance(summary_enabled, bool):
+        raise ValueError("summary_enabled must be a bool")
+    if (
+        isinstance(summary_keep_messages, bool)
+        or not isinstance(summary_keep_messages, int)
+        or summary_keep_messages < 0
+    ):
+        raise ValueError("summary_keep_messages must be an int >= 0")
+    if not isinstance(summary_prompt, str) or not is_valid_summary_prompt(summary_prompt):
+        # 用户自定义模板缺少 {messages} 时退回默认资产并告警（不把无效模板外发）。
+        logger.warning("[CapabilityWiring] summary prompt lacks a `{messages}` placeholder; using default asset")
+        summary_prompt = RESEARCH_SUMMARY_PROMPT_DEFAULT
+    if not isinstance(summary_instructions, str) or not summary_instructions.strip():
+        raise ValueError("summary_instructions must be non-empty text")
+    tokenizer_model = resolve_leaf_tokenizer_model(snapshot, scenario_id=scenario_id, connection_id=connection_id)
+    gate = ContextWindowGate(
+        window_tokens=strictest,
+        output_reserve_tokens=OUTPUT_RESERVE_TOKENS,
+        tokenizer_model=tokenizer_model,
+    )
+    if not summary_enabled:
+        # 摘要压缩关闭：只保留文件理解与窗口终审，超窗即 fail-closed（不外发）。
+        capabilities.extend([FileUnderstanding(model), gate])
+        return tuple(capabilities)
+    summary_kwargs: dict[str, Any] = {
+        "summary_prompt": summary_prompt,
+        "instructions": summary_instructions,
+        "summary_window_tokens": strictest,
+        "summary_output_reserve_tokens": OUTPUT_RESERVE_TOKENS,
+        "tokenizer_model": tokenizer_model,
+    }
+    capabilities.extend(
+        [
+            FileUnderstanding(model),
+            TieredCompaction(
+                [
+                    DeduplicateFileReads(file_key=_file_read_key),
+                    ClearToolResults(),
+                    build_summarizing_compaction(
+                        model=None, max_tokens=target_tokens, keep_messages=summary_keep_messages, **summary_kwargs
+                    ),
+                    SlidingWindowCompaction(receipts=True),
+                ],
+                target_tokens=target_tokens,
+            ),
+            ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
+            CompactOnRequest(
+                build_summarizing_compaction(
+                    model=None, max_tokens=target_tokens, keep_messages=summary_keep_messages, **summary_kwargs
+                )
+            ),
+            gate,
+            OverflowCompactionBridge(
+                keep_tokens=max(target_tokens // 8, 1),
+                keep_messages=summary_keep_messages,
+                **summary_kwargs,
+            ),
+        ]
+    )
+    return tuple(capabilities)

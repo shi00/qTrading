@@ -1,38 +1,28 @@
-"""主回合生产模型端口单测（受治理调用参数 + 零派发事实）。"""
+"""主回合原生 Agent 端口：模式装配、澄清投影与 fail-closed（S1）。
+
+覆盖 ``run_governed_turn`` 的可观测契约：原生 ``Agent`` 由模型工厂与注入的
+``invoke_agent`` 端口承担；讨论/计划零研究动作；``AskUser(answerer=None)`` 的
+``DeferredToolRequests`` 投影为既有澄清提案；计划必须由原生 ``Planning`` 落版。
+"""
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
+from pydantic_ai import DeferredToolRequests
+from pydantic_ai.messages import ToolCallPart
 
-from core.agent_types import (
-    AgentErrorCode,
-    AgentServiceError,
-    ClarificationAnswerFact,
-    Mode,
-    SourceKind,
-    SourceVersionRef,
-    decode_json_doc,
+from core.agent_types import AgentErrorCode, AgentServiceError, Mode, SourceKind, SourceVersionRef
+from services.agent_service.main_turn import (
+    ClarificationProposal,
+    LoopIdentity,
+    LoopRunState,
+    MainTurnRequest,
 )
-from services.agent_service.loop import LoopAction, LoopIdentity, LoopObservation, TurnContext
-from services.agent_service.main_turn import MainTurnRequest
 from services.agent_service.main_turn_model import (
-    MAIN_TURN_AGENT_NAME,
-    _AnswerDraft,
-    _ClarificationDraft,
-    _PlanDraft,
-    _PlanStepDraft,
-    _TurnEnvelope,
-    _answer_decision,
-    _default_model_factory,
-    _envelope_decision,
-    _invoke_agent,
-    _plan_decision,
-    _resolve_route,
-    _turn_prompt,
+    _filter_read_tools,
     build_governed_turn_factory,
     run_governed_turn,
 )
@@ -45,19 +35,39 @@ _IDENTITY = LoopIdentity(
     node_id="root",
     input_revision=1,
     actual_input_digest="a" * 64,
-    actual_model_ref="agent_research:governed",
+    actual_model_ref="model-ref",
 )
-_CONTEXT = TurnContext(mode=Mode.DISCUSS, turn=1, observations=())
 
 
-class _RouteRecorder:
-    def __init__(self, route: Any) -> None:
-        self.route = route
-        self.calls = 0
+def _request(mode: Mode = Mode.DISCUSS, **overrides: Any) -> MainTurnRequest:
+    return MainTurnRequest(identity=_IDENTITY, mode=mode, prompt_text="研究问题", **overrides)
 
-    async def __call__(self) -> Any:
-        self.calls += 1
+
+class _Route:
+    executor = object()
+    snapshot = SimpleNamespace(routes=())
+
+
+_MISSING = object()
+
+
+class _RouteResolver:
+    def __init__(self, route: Any = _MISSING) -> None:
+        self.route = _Route() if route is _MISSING else route
+        self.calls: list[str | None] = []
+
+    async def __call__(self, *, preferred_connection_id: str | None = None) -> Any:
+        self.calls.append(preferred_connection_id)
         return self.route
+
+
+class _ModelFactory:
+    def __init__(self) -> None:
+        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append((args, kwargs))
+        return object()
 
 
 class _Invoker:
@@ -70,608 +80,298 @@ class _Invoker:
         return self.output
 
 
-class _ModelFactory:
-    def __init__(self) -> None:
-        self.calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+class _PlanStore:
+    def __init__(self, revision: int = 0, items: tuple[object, ...] | None = None) -> None:
+        self.revision = revision
+        self._items = items if items is not None else ((object(),) if revision >= 1 else ())
 
-    def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        self.calls.append((args, kwargs))
-        return object()
+    async def get_items(self) -> tuple[object, ...]:
+        return self._items
+
+
+def _question_output() -> DeferredToolRequests:
+    call = ToolCallPart(
+        tool_name="ask_user_question",
+        args={
+            "questions": [
+                {
+                    "header": "口径",
+                    "question": "关注行业还是个股？",
+                    "options": [{"label": "行业"}, {"label": "个股"}],
+                }
+            ]
+        },
+        tool_call_id="q1",
+    )
+    return DeferredToolRequests(calls=[call], _kinds={"q1": "question"})
 
 
 @pytest.mark.asyncio
-async def test_discuss_turn_answers_through_governed_route() -> None:
-    route = _RouteRecorder(SimpleNamespace(executor=object(), snapshot=SimpleNamespace(routes=())))
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="银行股要看息差与资产质量")))
-    models = _ModelFactory()
-    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="银行股怎么看")
+async def test_discuss_turn_returns_native_agent_answer() -> None:
+    resolver = _RouteResolver()
+    factory = _ModelFactory()
+    invoker = _Invoker("直接回答")
 
-    decision = await run_governed_turn(
-        request,
-        _CONTEXT,
-        resolve_route=route,
-        build_model=models,
+    result = await run_governed_turn(
+        _request(),
+        resolve_route=resolver,
+        build_model=factory,
         invoke_agent=invoker,
     )
 
-    assert decision.action is LoopAction.ANSWER
-    assert decision.text == "银行股要看息差与资产质量"
-    assert route.calls == 1
-    assert len(models.calls) == 1
-    args, kwargs = models.calls[0]
-    assert kwargs["tool_schema_version"] == "v1"
-    assert kwargs["call_identity"].startswith("main_turn_")
-    assert args[1] == {"scenario_id": "agent_research", "task_id": "root"}
-    assert "require_data_consent" not in args[1]
-    assert len(invoker.calls) == 1
-    assert invoker.calls[0]["output_type"] is _TurnEnvelope
-    assert invoker.calls[0]["prompt"] == "银行股怎么看"
+    assert result.state is LoopRunState.ANSWERED
+    assert result.text == "直接回答"
+    assert resolver.calls == [None]
+    # 讨论模式不注入计划存储；读工具按请求透传（无即为空）。
+    assert invoker.calls[0]["plan_store"] is None
 
 
 @pytest.mark.asyncio
-async def test_plan_turn_returns_readable_plan_and_structured_steps() -> None:
-    route = _RouteRecorder(SimpleNamespace(executor=object(), snapshot=SimpleNamespace(routes=())))
-    invoker = _Invoker(
-        _TurnEnvelope(
-            plan=_PlanDraft(
-                summary="先看行业再看个股",
-                steps=[
-                    _PlanStepDraft(id="s1", content="梳理行业景气"),
-                    _PlanStepDraft(id="s2", content="对比龙头估值", depends_on=["s1"]),
-                ],
+async def test_preferred_connection_narrows_route() -> None:
+    resolver = _RouteResolver()
+    await run_governed_turn(
+        _request(preferred_connection_id="conn-2"),
+        resolve_route=resolver,
+        build_model=_ModelFactory(),
+        invoke_agent=_Invoker("回答"),
+    )
+
+    assert resolver.calls == ["conn-2"]
+
+
+@pytest.mark.asyncio
+async def test_ask_user_deferred_projects_to_clarification_proposal() -> None:
+    result = await run_governed_turn(
+        _request(),
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=_Invoker(_question_output()),
+    )
+
+    assert result.state is LoopRunState.CLARIFIED
+    assert result.clarification == ClarificationProposal(text="口径: 关注行业还是个股？", options=("行业", "个股"))
+
+
+@pytest.mark.asyncio
+async def test_multiple_questions_are_all_projected() -> None:
+    call = ToolCallPart(
+        tool_name="ask_user_question",
+        args={
+            "questions": [
+                {
+                    "header": "口径",
+                    "question": "行业还是个股？",
+                    "options": [{"label": "行业"}, {"label": "个股"}],
+                },
+                {
+                    "header": "周期",
+                    "question": "日线还是周线？",
+                    "options": [{"label": "日线"}, {"label": "周线"}],
+                },
+            ]
+        },
+        tool_call_id="q2",
+    )
+    result = await run_governed_turn(
+        _request(),
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=_Invoker(DeferredToolRequests(calls=[call], _kinds={"q2": "question"})),
+    )
+
+    assert result.clarification is not None
+    assert result.clarification.text == "口径: 行业还是个股？\n周期: 日线还是周线？"
+    assert result.clarification.options == ()
+
+
+def test_read_tool_whitelist_is_enforced() -> None:
+    tools = [SimpleNamespace(name="read_file"), SimpleNamespace(name="delete_file")]
+
+    assert [tool.name for tool in _filter_read_tools(_request(read_tool_names=frozenset({"read_file"})), tools)] == [
+        "read_file"
+    ]
+    assert _filter_read_tools(_request(), tools) == ()
+
+
+@pytest.mark.asyncio
+async def test_empty_answer_is_rejected() -> None:
+    with pytest.raises(AgentServiceError) as excinfo:
+        await run_governed_turn(
+            _request(),
+            resolve_route=_RouteResolver(),
+            build_model=_ModelFactory(),
+            invoke_agent=_Invoker("   "),
+        )
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_plan_turn_requires_saved_plan_revision() -> None:
+    store = _PlanStore(revision=0)
+    with pytest.raises(AgentServiceError) as excinfo:
+        await run_governed_turn(
+            _request(Mode.PLAN),
+            plan_store=store,  # type: ignore[arg-type]  # 测试替身只需 revision/get_items
+            resolve_route=_RouteResolver(),
+            build_model=_ModelFactory(),
+            invoke_agent=_Invoker("计划正文"),
+        )
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_non_empty_revision_with_empty_plan_is_rejected() -> None:
+    """revision 已增但计划项为空仍不算确认（R21）。"""
+
+    store = _PlanStore(revision=1, items=())
+    with pytest.raises(AgentServiceError) as excinfo:
+        await run_governed_turn(
+            _request(Mode.PLAN),
+            plan_store=store,  # type: ignore[arg-type]  # 测试替身只需 revision/get_items
+            resolve_route=_RouteResolver(),
+            build_model=_ModelFactory(),
+            invoke_agent=_Invoker("计划正文"),
+        )
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_plan_turn_passes_store_and_returns_planned() -> None:
+    store = _PlanStore(revision=1)
+    invoker = _Invoker("计划正文")
+    result = await run_governed_turn(
+        _request(Mode.PLAN),
+        plan_store=store,  # type: ignore[arg-type]  # 测试替身只需 revision/get_items
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=invoker,
+    )
+
+    assert result.state is LoopRunState.PLANNED
+    assert invoker.calls[0]["plan_store"] is store
+
+
+@pytest.mark.asyncio
+async def test_plan_turn_without_store_zero_dispatch() -> None:
+    invoker = _Invoker("计划正文")
+    with pytest.raises(AgentServiceError) as excinfo:
+        await run_governed_turn(
+            _request(Mode.PLAN),
+            resolve_route=_RouteResolver(),
+            build_model=_ModelFactory(),
+            invoke_agent=invoker,
+        )
+
+    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+    assert invoker.calls == []
+
+
+@pytest.mark.asyncio
+async def test_attached_sources_zero_model_dispatch() -> None:
+    invoker = _Invoker("回答")
+    ref = SourceVersionRef(
+        source_kind=SourceKind.BUSINESS_SNAPSHOT,
+        source_id="src-1",
+        source_version="1",
+        source_digest="a" * 64,
+    )
+    with pytest.raises(AgentServiceError) as excinfo:
+        await run_governed_turn(
+            _request(source_refs=(ref,)),
+            resolve_route=_RouteResolver(),
+            build_model=_ModelFactory(),
+            invoke_agent=invoker,
+        )
+
+    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+    assert invoker.calls == []
+
+
+@pytest.mark.asyncio
+async def test_route_unavailable_zero_model_dispatch() -> None:
+    invoker = _Invoker("回答")
+    with pytest.raises(AgentServiceError) as excinfo:
+        await run_governed_turn(
+            _request(),
+            resolve_route=_RouteResolver(route=None),
+            build_model=_ModelFactory(),
+            invoke_agent=invoker,
+        )
+
+    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+    assert invoker.calls == []
+
+
+@pytest.mark.asyncio
+async def test_turn_factory_wires_request_plan_store_and_tools() -> None:
+    invoker = _Invoker("直接回答")
+    factory = build_governed_turn_factory(
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=invoker,
+    )
+    tools: list[Any] = []
+    turn = factory(_request(), None, tools)
+
+    result = await turn()
+
+    assert result.state is LoopRunState.ANSWERED
+    assert invoker.calls[0]["read_tools"] is tools
+
+
+def _capability_names(agent: Any) -> list[str]:
+    return [type(capability).__name__ for capability in getattr(agent.root_capability, "capabilities", [])]
+
+
+def test_build_agent_constructs_native_agent_for_both_modes() -> None:
+    from pydantic_ai import Agent
+    from pydantic_ai.models.test import TestModel
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    discuss = _build_agent(TestModel(), request=_request(), plan_store=None, read_tools=None)
+    assert isinstance(discuss, Agent)
+    assert "AskUser" in _capability_names(discuss)
+    plan = _build_agent(
+        TestModel(),
+        request=_request(Mode.PLAN),
+        plan_store=_PlanStore(revision=1),
+        read_tools=None,  # type: ignore[arg-type]
+    )
+    assert isinstance(plan, Agent)
+    assert {"AskUser", "Planning"} <= set(_capability_names(plan))
+
+
+def test_unattended_agent_attaches_deny_unanswered() -> None:
+    from pydantic_ai.models.test import TestModel
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    attended = _build_agent(TestModel(), request=_request(), plan_store=None, read_tools=None)
+    unattended = _build_agent(TestModel(), request=_request(), plan_store=None, read_tools=None, unattended=True)
+
+    assert "DenyUnanswered" not in _capability_names(attended)
+    assert "DenyUnanswered" in _capability_names(unattended)
+
+
+def test_model_failure_is_wrapped_and_not_fabricated() -> None:
+    class _Boom:
+        async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("boom")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        import asyncio
+
+        asyncio.run(
+            run_governed_turn(
+                _request(),
+                resolve_route=_RouteResolver(),
+                build_model=_ModelFactory(),
+                invoke_agent=_Boom(),
             )
         )
-    )
-    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.PLAN, prompt_text="研究银行股")
-
-    decision = await run_governed_turn(
-        request,
-        TurnContext(mode=Mode.PLAN, turn=1, observations=()),
-        resolve_route=route,
-        build_model=_ModelFactory(),
-        invoke_agent=invoker,
-    )
-
-    assert decision.action is LoopAction.PLAN
-    assert "先看行业再看个股" in (decision.text or "")
-    assert "1. 梳理行业景气" in (decision.text or "")
-    decoded = decode_json_doc(decision.structured_fields or "{}")
-    assert isinstance(decoded, dict)
-    steps = decoded["steps"]
-    assert [step["id"] for step in steps] == ["s1", "s2"]
-    assert steps[1]["depends_on"] == ["s1"]
-    assert invoker.calls[0]["output_type"] is _TurnEnvelope
-
-
-@pytest.mark.asyncio
-async def test_missing_route_fails_closed_before_any_model_call() -> None:
-    route = _RouteRecorder(None)
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="x")))
-    models = _ModelFactory()
-    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题")
-
-    with pytest.raises(AgentServiceError) as excinfo:
-        await run_governed_turn(
-            request,
-            _CONTEXT,
-            resolve_route=route,
-            build_model=models,
-            invoke_agent=invoker,
-        )
-
-    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
-    assert models.calls == []
-    assert invoker.calls == []
-
-
-@pytest.mark.asyncio
-async def test_attached_sources_fail_closed_without_consent_channel() -> None:
-    route = _RouteRecorder(SimpleNamespace(executor=object(), snapshot=SimpleNamespace(routes=())))
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="x")))
-    request = MainTurnRequest(
-        identity=_IDENTITY,
-        mode=Mode.DISCUSS,
-        prompt_text="问题",
-        source_refs=(
-            SourceVersionRef(
-                source_kind=SourceKind.ATTACHMENT,
-                source_id="src-1",
-                source_version="v1",
-                source_digest="b" * 64,
-            ),
-        ),
-    )
-
-    with pytest.raises(AgentServiceError) as excinfo:
-        await run_governed_turn(
-            request,
-            _CONTEXT,
-            resolve_route=route,
-            build_model=_ModelFactory(),
-            invoke_agent=invoker,
-        )
-
-    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
-    assert route.calls == 0
-    assert invoker.calls == []
-
-
-@pytest.mark.asyncio
-async def test_factory_binds_request_text_and_returns_agent_turn() -> None:
-    route = _RouteRecorder(SimpleNamespace(executor=object(), snapshot=SimpleNamespace(routes=())))
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="答")))
-    factory = build_governed_turn_factory(
-        resolve_route=route,
-        build_model=_ModelFactory(),
-        invoke_agent=invoker,
-    )
-    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题文本")
-
-    decision = await factory(request)(_CONTEXT)
-
-    assert decision.action is LoopAction.ANSWER
-    assert decision.text == "答"
-    assert invoker.calls[0]["prompt"] == "问题文本"
-
-
-_ROUTE = SimpleNamespace(executor=object(), snapshot=SimpleNamespace(routes=()))
-
-
-class _RaisingInvoker:
-    def __init__(self, exc: BaseException) -> None:
-        self.exc = exc
-        self.calls = 0
-
-    async def __call__(self, model: Any, **kwargs: Any) -> Any:
-        self.calls += 1
-        raise self.exc
-
-
-class _RecordingAgent:
-    def __init__(self, model: Any, **kwargs: Any) -> None:
-        self.model = model
-        self.kwargs = kwargs
-        self.runs: list[str] = []
-        self.output: Any = _AnswerDraft(answer="ok")
-
-    async def run(self, prompt: str) -> Any:
-        self.runs.append(prompt)
-        return SimpleNamespace(output=self.output)
-
-
-@pytest.mark.asyncio
-async def test_execute_mode_answers_directly_with_discuss_instructions() -> None:
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="直答")))
-    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.EXECUTE, prompt_text="直接回答")
-
-    decision = await run_governed_turn(
-        request,
-        _CONTEXT,
-        resolve_route=_RouteRecorder(_ROUTE),
-        build_model=_ModelFactory(),
-        invoke_agent=invoker,
-    )
-
-    assert decision.action is LoopAction.ANSWER
-    assert decision.text == "直答"
-    assert invoker.calls[0]["output_type"] is _TurnEnvelope
-    # 执行模式的直答仍是「只回答、不行动」指令（执行动作由派发链负责）。
-    assert "不取数" in invoker.calls[0]["instructions"]
-    assert "不调用任何外部服务" in invoker.calls[0]["instructions"]
-
-
-@pytest.mark.asyncio
-async def test_observations_are_inlined_into_prompt_without_granting_actions() -> None:
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="答")))
-    context = TurnContext(
-        mode=Mode.DISCUSS,
-        turn=2,
-        observations=(
-            LoopObservation(kind="tool_result", ref="r1", text="已读公告A"),
-            LoopObservation(kind="tool_result", ref="r2", text=None),
-            LoopObservation(kind="tool_result", ref="r3", text=""),
-        ),
-    )
-
-    await run_governed_turn(
-        MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="原始问题"),
-        context,
-        resolve_route=_RouteRecorder(_ROUTE),
-        build_model=_ModelFactory(),
-        invoke_agent=invoker,
-    )
-
-    assert invoker.calls[0]["prompt"] == "原始问题\n\n已获资料观测：\n已读公告A"
-    assert invoker.calls[0]["output_type"] is _TurnEnvelope
-
-
-@pytest.mark.asyncio
-async def test_blank_observations_do_not_alter_prompt() -> None:
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="答")))
-    context = TurnContext(
-        mode=Mode.DISCUSS,
-        turn=2,
-        observations=(LoopObservation(kind="tool_result", ref="r1", text=None),),
-    )
-
-    await run_governed_turn(
-        MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="原始问题"),
-        context,
-        resolve_route=_RouteRecorder(_ROUTE),
-        build_model=_ModelFactory(),
-        invoke_agent=invoker,
-    )
-
-    assert invoker.calls[0]["prompt"] == "原始问题"
-
-
-def test_clarification_envelope_yields_clarify_decision() -> None:
-    output = _TurnEnvelope(
-        clarification=_ClarificationDraft(
-            question="你关注行业还是个股？",
-            options=["行业", "个股"],
-            impact="决定分析口径",
-        )
-    )
-
-    decision = _envelope_decision(_IDENTITY, output, Mode.DISCUSS)
-
-    assert decision.action is LoopAction.CLARIFY
-    assert decision.text == "你关注行业还是个股？"
-    assert decode_json_doc(decision.structured_fields or "{}") == {
-        "question": "你关注行业还是个股？",
-        "options": ["行业", "个股"],
-        "impact": "决定分析口径",
-    }
-
-
-def test_plan_mode_clarification_is_allowed_with_empty_option_defaults() -> None:
-    decision = _envelope_decision(
-        _IDENTITY,
-        _TurnEnvelope(clarification=_ClarificationDraft(question="研究哪段时间范围？")),
-        Mode.PLAN,
-    )
-
-    assert decision.action is LoopAction.CLARIFY
-    decoded = decode_json_doc(decision.structured_fields or "{}")
-    assert isinstance(decoded, dict)
-    assert decoded["options"] == []
-    assert decoded["impact"] == ""
-
-
-def test_plan_mode_answer_payload_is_rejected_not_fabricated() -> None:
-    with pytest.raises(AgentServiceError) as excinfo:
-        _envelope_decision(_IDENTITY, _TurnEnvelope(answer=_AnswerDraft(answer="直接结论")), Mode.PLAN)
 
     assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
-
-
-def test_envelope_with_multiple_payloads_is_rejected() -> None:
-    output = _TurnEnvelope(
-        answer=_AnswerDraft(answer="答"),
-        clarification=_ClarificationDraft(question="问"),
-    )
-
-    with pytest.raises(AgentServiceError) as excinfo:
-        _envelope_decision(_IDENTITY, output, Mode.DISCUSS)
-
-    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
-
-
-def test_empty_envelope_is_rejected() -> None:
-    with pytest.raises(AgentServiceError) as excinfo:
-        _envelope_decision(_IDENTITY, _TurnEnvelope(), Mode.DISCUSS)
-
-    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
-
-
-def test_turn_prompt_injects_consumed_clarification_answers_once() -> None:
-    request = MainTurnRequest(
-        identity=_IDENTITY,
-        mode=Mode.DISCUSS,
-        prompt_text="按刚才的答复继续",
-        clarification_answers=(
-            ClarificationAnswerFact(
-                decision_id="decision-1",
-                question_text="关注行业还是个股？",
-                answer_text="行业景气",
-                consumed_at="2026-01-01T00:00:00.000000Z",
-            ),
-        ),
-    )
-
-    prompt = _turn_prompt(request)
-
-    assert prompt.prompt == "按刚才的答复继续\n\n已澄清信息（以此为准）：\n用户已澄清：关注行业还是个股？ → 行业景气"
-    assert prompt.output is _TurnEnvelope
-
-
-@pytest.mark.asyncio
-async def test_cancelled_error_propagates_without_fabricated_decision() -> None:
-    invoker = _RaisingInvoker(asyncio.CancelledError())
-
-    with pytest.raises(asyncio.CancelledError) as excinfo:
-        await run_governed_turn(
-            MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题"),
-            _CONTEXT,
-            resolve_route=_RouteRecorder(_ROUTE),
-            build_model=_ModelFactory(),
-            invoke_agent=invoker,
-        )
-
-    assert isinstance(excinfo.value, asyncio.CancelledError)
-    assert invoker.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_typed_service_error_propagates_unchanged() -> None:
-    original = AgentServiceError(AgentErrorCode.BUDGET_BLOCKED, "budget blocked", "execution-1")
-    invoker = _RaisingInvoker(original)
-
-    with pytest.raises(AgentServiceError) as excinfo:
-        await run_governed_turn(
-            MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题"),
-            _CONTEXT,
-            resolve_route=_RouteRecorder(_ROUTE),
-            build_model=_ModelFactory(),
-            invoke_agent=invoker,
-        )
-
-    assert excinfo.value is original
-    assert invoker.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_unexpected_model_error_is_wrapped_and_sanitized() -> None:
-    original = ValueError("token=abc123secret must not leak")
-    invoker = _RaisingInvoker(original)
-
-    with pytest.raises(AgentServiceError) as excinfo:
-        await run_governed_turn(
-            MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题"),
-            _CONTEXT,
-            resolve_route=_RouteRecorder(_ROUTE),
-            build_model=_ModelFactory(),
-            invoke_agent=invoker,
-        )
-
-    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
-    assert excinfo.value.identity == "execution-1"
-    assert excinfo.value.sanitized_message == "main turn model failed: ValueError"
-    assert "abc123secret" not in str(excinfo.value)
-    assert excinfo.value.__cause__ is original
-    assert invoker.calls == 1
-
-
-@pytest.mark.asyncio
-async def test_turn_without_injected_model_uses_gateway_and_binds_only_scenario(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    created: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
-
-    class _FakeGateway:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            created.append((args, kwargs))
-
-    monkeypatch.setattr("services.agent_service.model.GatewayModel", _FakeGateway)
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="答")))
-
-    decision = await run_governed_turn(
-        MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题"),
-        _CONTEXT,
-        resolve_route=_RouteRecorder(_ROUTE),
-        build_model=None,
-        invoke_agent=invoker,
-    )
-
-    assert decision.action is LoopAction.ANSWER
-    assert decision.text == "答"
-    assert len(created) == 1
-    args, kwargs = created[0]
-    # 主回合绑定只写场景与节点：无资料许可键即不放行任何资料外发。
-    assert args[1] == {"scenario_id": "agent_research", "task_id": "root"}
-    assert "require_data_consent" not in args[1]
-    assert "data_consent" not in args[1]
-    assert kwargs["tool_schema_version"] == "v1"
-    assert kwargs["call_identity"].startswith("main_turn_")
-    assert invoker.calls[0]["model"].__class__ is _FakeGateway
-
-
-def test_default_model_factory_constructs_gateway_model(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, Any] = {}
-
-    class _FakeGateway:
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            captured["args"] = args
-            captured["kwargs"] = kwargs
-
-    monkeypatch.setattr("services.agent_service.model.GatewayModel", _FakeGateway)
-
-    result = _default_model_factory("executor", {"scenario_id": "agent_research"}, "snapshot")
-
-    assert isinstance(result, _FakeGateway)
-    assert captured["args"] == ("executor", {"scenario_id": "agent_research"}, "snapshot")
-    assert captured["kwargs"] == {}
-
-
-@pytest.mark.asyncio
-async def test_resolve_route_uses_agent_research_scenario(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[str] = []
-
-    async def _fake_resolve(scenario_id: str) -> Any:
-        calls.append(scenario_id)
-        return _ROUTE
-
-    monkeypatch.setattr("services.ai_service.scenario_dispatch.resolve_executor", _fake_resolve)
-
-    assert await _resolve_route() is _ROUTE
-    assert calls == ["agent_research"]
-
-
-@pytest.mark.asyncio
-async def test_invoke_agent_builds_single_no_tool_governed_agent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    created: list[_RecordingAgent] = []
-
-    def _fake_agent(model: Any, **kwargs: Any) -> _RecordingAgent:
-        agent = _RecordingAgent(model, **kwargs)
-        created.append(agent)
-        return agent
-
-    monkeypatch.setattr("pydantic_ai.Agent", _fake_agent)
-
-    output = await _invoke_agent(
-        "model-x",
-        instructions="只回答",
-        prompt="问题文本",
-        output_type=_AnswerDraft,
-    )
-
-    assert isinstance(output, _AnswerDraft)
-    assert len(created) == 1
-    agent = created[0]
-    assert agent.model == "model-x"
-    assert agent.kwargs["name"] == MAIN_TURN_AGENT_NAME
-    assert agent.kwargs["output_type"] is _AnswerDraft
-    assert agent.kwargs["defer_model_check"] is True
-    assert agent.kwargs["retries"] == 0
-    assert agent.kwargs["instructions"] == "只回答"
-    assert agent.kwargs["tools"] == ()
-    assert agent.runs == ["问题文本"]
-
-
-def test_invalid_mode_rejected_before_any_prompt_build() -> None:
-    request = cast(Any, SimpleNamespace(mode="discuss", prompt_text="问题", identity=_IDENTITY))
-
-    with pytest.raises(AgentServiceError) as excinfo:
-        _turn_prompt(request)
-
-    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
-    assert excinfo.value.identity == "execution-1"
-
-
-@pytest.mark.parametrize("answer", ["", "   ", 123])
-def test_answer_decision_rejects_missing_answer(answer: Any) -> None:
-    with pytest.raises(AgentServiceError) as excinfo:
-        _answer_decision(_IDENTITY, SimpleNamespace(answer=answer))
-
-    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
-    assert excinfo.value.sanitized_message == "empty main turn answer"
-
-
-@pytest.mark.parametrize(
-    "step",
-    [
-        SimpleNamespace(id="", content="有内容", depends_on=[]),
-        SimpleNamespace(id="s1", content="   ", depends_on=[]),
-        SimpleNamespace(id=3, content="有内容", depends_on=[]),
-    ],
-)
-def test_plan_decision_rejects_invalid_step(step: Any) -> None:
-    with pytest.raises(AgentServiceError) as excinfo:
-        _plan_decision(_IDENTITY, SimpleNamespace(summary="", steps=[step]))
-
-    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
-    assert excinfo.value.sanitized_message == "invalid plan step at index 0"
-
-
-def test_plan_decision_rejects_empty_steps() -> None:
-    with pytest.raises(AgentServiceError) as excinfo:
-        _plan_decision(_IDENTITY, SimpleNamespace(summary="摘要", steps=[]))
-
-    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
-    assert excinfo.value.sanitized_message == "empty plan steps"
-
-
-def test_plan_decision_drops_non_text_summary_and_non_text_dependencies() -> None:
-    output = SimpleNamespace(
-        summary=42,
-        steps=[SimpleNamespace(id="s1", content="梳理行业", depends_on=["s0", 3, ""])],
-    )
-
-    decision = _plan_decision(_IDENTITY, output)
-
-    assert decision.action is LoopAction.PLAN
-    assert decision.text == "1. 梳理行业"
-    decoded = decode_json_doc(decision.structured_fields or "{}")
-    assert isinstance(decoded, dict)
-    assert decoded["steps"] == [{"id": "s1", "content": "梳理行业", "depends_on": ["s0"]}]
-
-
-# ---------------------------------------------------------------------------
-# 会话模型选择（首选连接）透传路由解析
-# ---------------------------------------------------------------------------
-
-
-class _PreferredRouteRecorder:
-    """记录首选连接的零副作用路由替身（仅支持关键字调用形态）。"""
-
-    def __init__(self, route: Any) -> None:
-        self.route = route
-        self.preferred: list[str | None] = []
-
-    async def __call__(self, *, preferred_connection_id: str | None = None) -> Any:
-        self.preferred.append(preferred_connection_id)
-        return self.route
-
-
-@pytest.mark.asyncio
-async def test_request_preferred_connection_is_threaded_to_route_resolution() -> None:
-    route = _PreferredRouteRecorder(_ROUTE)
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="答")))
-    request = MainTurnRequest(
-        identity=_IDENTITY,
-        mode=Mode.DISCUSS,
-        prompt_text="问题",
-        preferred_connection_id="conn-local",
-    )
-
-    decision = await run_governed_turn(
-        request,
-        _CONTEXT,
-        resolve_route=cast(Any, route),
-        build_model=_ModelFactory(),
-        invoke_agent=invoker,
-    )
-
-    assert decision.action is LoopAction.ANSWER
-    assert route.preferred == ["conn-local"]
-
-
-@pytest.mark.asyncio
-async def test_request_preferred_connection_is_single_source_of_truth() -> None:
-    """生效模型选择唯一取请求冻结值（无第二个关键字来源可覆盖）。"""
-
-    route = _PreferredRouteRecorder(_ROUTE)
-    invoker = _Invoker(_TurnEnvelope(answer=_AnswerDraft(answer="答")))
-    request = MainTurnRequest(
-        identity=_IDENTITY,
-        mode=Mode.DISCUSS,
-        prompt_text="问题",
-        preferred_connection_id="conn-override",
-    )
-
-    await run_governed_turn(
-        request,
-        _CONTEXT,
-        resolve_route=cast(Any, route),
-        build_model=_ModelFactory(),
-        invoke_agent=invoker,
-    )
-
-    assert route.preferred == ["conn-override"]
-
-
-@pytest.mark.asyncio
-async def test_resolve_route_threads_preferred_connection_to_executor(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: list[str] = []
-
-    async def _fake_resolve(scenario_id: str, *, preferred_connection_id: str | None = None) -> Any:
-        captured.append(f"{scenario_id}|{preferred_connection_id}")
-        return _ROUTE
-
-    monkeypatch.setattr("services.ai_service.scenario_dispatch.resolve_executor", _fake_resolve)
-
-    assert await _resolve_route("conn-local") is _ROUTE
-    assert captured == ["agent_research|conn-local"]

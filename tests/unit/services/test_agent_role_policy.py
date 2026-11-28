@@ -5,43 +5,16 @@ from __future__ import annotations
 import pytest
 
 from core.agent_types import (
-    AgentErrorCode,
-    AgentServiceError,
     MCPServiceIdentity,
-    Mode,
-    ResearchResult,
-    ResearchResultDraft,
     RoleMCPAssignment,
     RoleMCPServiceBinding,
     RoleSkillAssignment,
     SkillVersionRef,
     decode_role_definition,
 )
-from services.agent_service.loop import (
-    DelegationRequest,
-    DelegationResult,
-    DelegationScope,
-    ExecutionLoop,
-    LoopAction,
-    LoopIdentity,
-    ResearchResultProducer,
-    TurnContext,
-    TurnDecision,
-)
 from services.agent_service.roles import RolePolicy, derive_role_policy
 
 pytestmark = pytest.mark.unit
-
-_IDENTITY = LoopIdentity(
-    user_scope="u1",
-    session_id="s1",
-    execution_id="execution-1",
-    round_id="round-1",
-    node_id="root",
-    input_revision=1,
-    actual_input_digest="a" * 64,
-    actual_model_ref="model-ref",
-)
 
 
 def _wire(**overrides: object) -> dict[str, object]:
@@ -61,67 +34,6 @@ def _wire(**overrides: object) -> dict[str, object]:
     }
     wire.update(overrides)
     return wire
-
-
-class _Store:
-    def __init__(self) -> None:
-        self.drafts: list[ResearchResultDraft] = []
-
-    async def save_research_result(self, draft: ResearchResultDraft) -> ResearchResult:
-        self.drafts.append(draft)
-        return ResearchResult.from_draft(draft, artifact_id="artifact-1", artifact_version=1)
-
-
-class _ScriptedTurn:
-    def __init__(self, decisions: list[TurnDecision]) -> None:
-        self._decisions = decisions
-
-    async def __call__(self, context: TurnContext) -> TurnDecision:
-        return self._decisions.pop(0)
-
-
-class _RecordingDelegate:
-    def __init__(self) -> None:
-        self.calls: list[tuple[DelegationRequest, DelegationScope]] = []
-
-    async def __call__(self, request: DelegationRequest, scope: DelegationScope) -> DelegationResult:
-        self.calls.append((request, scope))
-        return DelegationResult(node_id=request.node_id, state="complete", summary="subagent-ok")
-
-
-class _RecordingGuard:
-    def __init__(self, *, error: AgentServiceError | None = None) -> None:
-        self.requests: list[DelegationRequest] = []
-        self._error = error
-
-    def __call__(self, request: DelegationRequest) -> None:
-        self.requests.append(request)
-        if self._error is not None:
-            raise self._error
-
-
-def _loop(
-    *,
-    turn: _ScriptedTurn,
-    store: _Store,
-    delegate: _RecordingDelegate,
-    delegation_guard: _RecordingGuard | None = None,
-) -> ExecutionLoop:
-    return ExecutionLoop(
-        identity=_IDENTITY,
-        mode=Mode.EXECUTE,
-        turn=turn,
-        producer=ResearchResultProducer(store),
-        delegate=delegate,
-        delegation_guard=delegation_guard,
-    )
-
-
-def _delegate_decision() -> TurnDecision:
-    return TurnDecision(
-        action=LoopAction.DELEGATE,
-        delegation=DelegationRequest(node_id="n1", target="梳理财务", role_key="risk_reviewer"),
-    )
 
 
 def test_derive_role_policy_uses_skill_refs_and_mcp_digest() -> None:
@@ -208,78 +120,3 @@ def test_cross_role_assignments_are_empty() -> None:
 
     assert policy.allowed_skills == frozenset()
     assert policy.allowed_mcp == frozenset()
-
-
-@pytest.mark.asyncio
-async def test_loop_rejects_delegation_outside_role_capabilities() -> None:
-    request = DelegationRequest(node_id="n1", target="梳理财务", role_key="risk_reviewer")
-    guard = _RecordingGuard(
-        error=AgentServiceError(AgentErrorCode.POLICY_DENIED, "capability_exceeds_role", request.node_id)
-    )
-    delegate = _RecordingDelegate()
-    store = _Store()
-    turn = _ScriptedTurn([TurnDecision(action=LoopAction.DELEGATE, delegation=request)])
-
-    with pytest.raises(AgentServiceError) as excinfo:
-        await _loop(turn=turn, store=store, delegate=delegate, delegation_guard=guard).run()
-
-    error = excinfo.value
-    assert error.code is AgentErrorCode.POLICY_DENIED
-    assert error.sanitized_message == "capability_exceeds_role"
-    assert error.identity == "n1"
-    assert guard.requests == [request]
-    assert delegate.calls == []
-    assert store.drafts == []
-
-
-@pytest.mark.asyncio
-async def test_loop_calls_guard_once_before_dispatch() -> None:
-    request = DelegationRequest(node_id="n1", target="梳理财务", role_key="risk_reviewer")
-    guard = _RecordingGuard()
-    delegate = _RecordingDelegate()
-    store = _Store()
-    turn = _ScriptedTurn(
-        [
-            TurnDecision(action=LoopAction.DELEGATE, delegation=request),
-            TurnDecision(action=LoopAction.ANSWER, text="done"),
-        ]
-    )
-
-    outcome = await _loop(turn=turn, store=store, delegate=delegate, delegation_guard=guard).run()
-
-    assert guard.requests == [request]
-    assert delegate.calls == [(request, DelegationScope(depth=1, allow_delegation=False))]
-    assert outcome.delegations == 1
-    assert outcome.tool_calls == 0
-
-
-@pytest.mark.asyncio
-async def test_loop_without_guard_keeps_dispatch_behaviour() -> None:
-    request = DelegationRequest(node_id="n1", target="梳理财务", role_key="risk_reviewer")
-    delegate = _RecordingDelegate()
-    store = _Store()
-    turn = _ScriptedTurn(
-        [
-            TurnDecision(action=LoopAction.DELEGATE, delegation=request),
-            TurnDecision(action=LoopAction.ANSWER, text="done"),
-        ]
-    )
-
-    outcome = await _loop(turn=turn, store=store, delegate=delegate).run()
-
-    assert delegate.calls == [(request, DelegationScope(depth=1, allow_delegation=False))]
-    assert outcome.delegations == 1
-
-
-@pytest.mark.asyncio
-async def test_loop_does_not_call_guard_without_delegation() -> None:
-    guard = _RecordingGuard()
-    delegate = _RecordingDelegate()
-    store = _Store()
-    turn = _ScriptedTurn([TurnDecision(action=LoopAction.ANSWER, text="done")])
-
-    outcome = await _loop(turn=turn, store=store, delegate=delegate, delegation_guard=guard).run()
-
-    assert guard.requests == []
-    assert delegate.calls == []
-    assert outcome.delegations == 0

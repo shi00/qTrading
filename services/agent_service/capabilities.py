@@ -5,7 +5,7 @@
 - :class:`PlanProposalStore` 实现 ``pydantic_ai_harness.planning.PlanStore``
   六方法，绑定 execution 与 plan_revision，以预期版 CAS 追加不可变提案；
   它只存提案，不改已派发图，也不是第二任务状态机；
-- 后续分片在此追加 ``Planning`` / ``SummarizingCompaction`` / ``ResearchBoundary``
+- 后续分片在此追加 ``Planning`` / ``SummarizingCompaction`` / ``ResearchAdmissionGuard``
   装配（E-04-4）。
 
 不在此处校验 DAG/角色/20 叶：那是派发前 ``validate_plan_spec_proposal`` 的职责。
@@ -15,18 +15,36 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from string import Formatter
 from typing import Any, Protocol, cast
 
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import BinaryContent, DataCapabilityPart
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    CompactionRequest,
+    CompactionResult,
+    FileUnderstanding,
+)
+from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.messages import (
+    BinaryContent,
+    CompactionPart,
+    DataCapabilityPart,
+    ModelMessage,
+    ToolCallPart,
+    ToolReturnPart,
+)
 from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.planning import PlanItem, Planning, PlanStore, TaskStatus
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode, PlanItemSnapshot, PlanProposal
+from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
 
 logger = logging.getLogger(__name__)
 
@@ -281,11 +299,27 @@ def build_planning_capability(
 # ---------------------------------------------------------------------------
 
 
+def is_valid_summary_prompt(prompt: str) -> bool:
+    """摘要 Prompt 必须只含 ``{messages}`` 一个替换字段（harness 同规则，先验不静默放过）。"""
+
+    try:
+        fields = {name for _, name, _, _ in Formatter().parse(prompt) if name is not None}
+        prompt.format(messages="transcript")
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return False
+    return fields == {"messages"}
+
+
 def build_summarizing_compaction(
     *,
     model: Model | str | None = None,
     max_tokens: int,
     keep_messages: int,
+    summary_prompt: str = RESEARCH_SUMMARY_PROMPT_DEFAULT,
+    instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    summary_window_tokens: int | None = None,
+    summary_output_reserve_tokens: int = 0,
+    tokenizer_model: str | None = None,
 ) -> SummarizingCompaction[Any]:
     """装配摘要压缩，摘要出口与主轮同一绑定模型（summary 一账）。
 
@@ -295,6 +329,12 @@ def build_summarizing_compaction(
       子任务共用时，摘要会顶着主会话的账户与序号写子任务历史（跨角色混账）；
       传入模型 id 字符串则由 harness 自行构造未治理模型（脱离账本/权限/窗口
       治理）。两种形态都在此显式拒绝，不由上层装配兜底；
+    - ``summary_prompt``/``instructions``：项目摘要资产（``core.prompt_base``），
+      替代 S3 前自研压缩器的内置 prompt；自定义值必须只含 ``{messages}``，否则
+      装配期显式拒绝（不把无效模板外发到摘要模型）；
+    - ``summary_window_tokens`` 给定时附加 :class:`SummaryRequestWindowGuard`：
+      摘要请求按被压缩运行同一连接窗口预检，超窗在**外发前**拒绝（替代旧
+      ``summarize_segment_within_window`` 的守窗，fail-closed）；
     - ``retries=0``：空摘要/模仿工具调用等失败不回退重试，直接显式失败（异常
       向被压缩的运行传播，依赖摘要的继续被阻断，不会带着旧历史静默续跑）；
     - ``receipts=True``：摘要写入后在历史里留确定性回执（被摘要消息数/估算
@@ -322,10 +362,38 @@ def build_summarizing_compaction(
         raise ValueError("max_tokens must be a positive int")
     if isinstance(keep_messages, bool) or not isinstance(keep_messages, int) or keep_messages < 0:
         raise ValueError("keep_messages must be an int >= 0")
+    if not isinstance(summary_prompt, str) or not is_valid_summary_prompt(summary_prompt):
+        raise ValueError("summary_prompt must contain a `{messages}` placeholder and no other replacement field")
+    if not isinstance(instructions, str) or not instructions.strip():
+        raise ValueError("instructions must be non-empty text")
+    if summary_window_tokens is not None and (
+        isinstance(summary_window_tokens, bool)
+        or not isinstance(summary_window_tokens, int)
+        or summary_window_tokens < 1
+    ):
+        raise ValueError("summary_window_tokens must be a positive int or None")
+    if (
+        isinstance(summary_output_reserve_tokens, bool)
+        or not isinstance(summary_output_reserve_tokens, int)
+        or summary_output_reserve_tokens < 0
+    ):
+        raise ValueError("summary_output_reserve_tokens must be a non-negative int")
+    summarization_capabilities: tuple[AbstractCapability[Any], ...] = ()
+    if summary_window_tokens is not None:
+        summarization_capabilities = (
+            SummaryRequestWindowGuard(
+                window_tokens=summary_window_tokens,
+                output_reserve_tokens=summary_output_reserve_tokens,
+                tokenizer_model=tokenizer_model,
+            ),
+        )
     return SummarizingCompaction(
         model=None,
         max_tokens=max_tokens,
         keep_messages=keep_messages,
+        summary_prompt=summary_prompt,
+        instructions=instructions,
+        summarization_capabilities=cast(Any, summarization_capabilities),
         retries=0,
         tool_return_max_chars=None,
         receipts=True,
@@ -335,7 +403,7 @@ def build_summarizing_compaction(
 
 
 # ---------------------------------------------------------------------------
-# ResearchBoundary（DD §10.3：核模式、来源撤用、窗口）
+# ResearchAdmissionGuard（DD §10.3：禁来源、窗口已知；模式裁剪与超窗压缩已下沉原生钩子）
 # ---------------------------------------------------------------------------
 
 SourceKey = tuple[str, str]
@@ -432,30 +500,21 @@ def _contains_binary_content(messages: Sequence[Any]) -> bool:
     return False
 
 
-def _estimate_request_input_tokens(
-    request_context: ModelRequestContext, *, tokenizer_model: str | None = None
+def _estimate_payload_input_tokens(
+    messages: Sequence[ModelMessage], parameters: Any, *, tokenizer_model: str | None = None
 ) -> tuple[int | None, bool]:
-    """按最终待发请求估算输入 token 下限（I47 窗口门，与费用预估同源）。
+    """按最终待发载荷估算输入 token 下限（消息 + 工具 + 指令 + 输出 schema）。
 
-    覆盖 ``messages`` 全部分型（SDK 确定性序列化）+ ``function_tools`` /
-    ``output_tools`` 的 name/description/schema + ``instruction_parts`` +
-    ``output_object`` schema。含二进制内容或序列化失败 → ``(None, False)``（不可估，
-    拒绝放行，不以正文估算冒充完整输入，R21）。
-
-    ``tokenizer_model`` 为冻结连接的实际模型引用：只有它才对应真实 tokenizer；
-    缺失时不得回退到 ``request_context.model.model_name``（叶模型桥的固定别名
-    ``qtrading:bound`` 不映射任何 tokenizer，等于用默认分词器冒充已核）。返回值
-    第二项如实标注本次计数是否已按该模型 tokenizer 核定。
+    ``prepare_model_request`` 与本模型 ``request``/``request_stream`` 终审共用同一
+    估算口径：终审不能只算 messages，否则工具/指令本身接近窗口时会少算放行。
     """
 
     from pydantic_ai.messages import ModelMessagesTypeAdapter
 
     from services.ai_service.token_budget import count_tokens_with_basis
 
-    messages = request_context.messages
     if _contains_binary_content(messages):
         return None, False
-    parameters = request_context.model_request_parameters
     try:
         messages_text = ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
         tools_text = json.dumps(
@@ -489,6 +548,29 @@ def _estimate_request_input_tokens(
     return total, verified
 
 
+def _estimate_request_input_tokens(
+    request_context: ModelRequestContext, *, tokenizer_model: str | None = None
+) -> tuple[int | None, bool]:
+    """按最终待发请求估算输入 token 下限（I47 窗口门，与费用预估同源）。
+
+    覆盖 ``messages`` 全部分型（SDK 确定性序列化）+ ``function_tools`` /
+    ``output_tools`` 的 name/description/schema + ``instruction_parts`` +
+    ``output_object`` schema。含二进制内容或序列化失败 → ``(None, False)``（不可估，
+    拒绝放行，不以正文估算冒充完整输入，R21）。
+
+    ``tokenizer_model`` 为冻结连接的实际模型引用：只有它才对应真实 tokenizer；
+    缺失时不得回退到 ``request_context.model.model_name``（叶模型桥的固定别名
+    ``qtrading:bound`` 不映射任何 tokenizer，等于用默认分词器冒充已核）。返回值
+    第二项如实标注本次计数是否已按该模型 tokenizer 核定。
+    """
+
+    return _estimate_payload_input_tokens(
+        request_context.messages,
+        request_context.model_request_parameters,
+        tokenizer_model=tokenizer_model,
+    )
+
+
 def evaluate_research_boundary(
     policy: ResearchBoundaryPolicy, *, measured_input_tokens: int | None = None
 ) -> str | None:
@@ -513,143 +595,315 @@ def evaluate_research_boundary(
     return None
 
 
-@dataclass(frozen=True, slots=True)
-class ResearchBoundaryAdmission:
-    """阶段①「安全准入」的结论（不含窗口超限判定）。
-
-    ``request_context`` 为按模式裁剪工具后的待发请求；``policy`` 为本次请求新鲜
-    取得的事实，供阶段③「压缩后窗口复核」复用同一份策略（不重复回读 DAO）。
-    ``measured_input_tokens`` 为该裁剪后请求的全输入下限。
-    """
-
-    request_context: ModelRequestContext
-    policy: ResearchBoundaryPolicy
-    measured_input_tokens: int
-    measured_verified: bool
-
-    def exceeds_context_window(self) -> bool:
-        """准入请求是否已超出窗口（压缩可挽救，因此阶段①不据此阻断）。"""
-
-        return (
-            evaluate_research_boundary(self.policy, measured_input_tokens=self.measured_input_tokens)
-            == "context_window_exceeded"
-        )
-
-
 def _boundary_denied(message: str) -> AgentServiceError:
     return AgentServiceError(AgentErrorCode.POLICY_DENIED, message, "research_boundary")
 
 
-def _context_window_exceeded_error(
-    policy: ResearchBoundaryPolicy, *, measured: int, measured_verified: bool
-) -> AgentServiceError:
-    estimates = [estimate for estimate in (policy.estimated_input_tokens, measured) if estimate is not None]
-    return _boundary_denied(
-        f"context window exceeded: estimated={max(estimates)} "
-        f"+output_reserve={policy.output_reserve_tokens} "
-        f"window={policy.strictest_context_window_tokens()} "
-        f"measured_basis={'verified' if measured_verified else 'estimated'}"
-    )
+@dataclass(kw_only=True)
+class SummaryRequestWindowGuard(AbstractCapability[Any]):
+    """摘要请求的窗口守门（替代旧 ``summarize_segment_within_window``，fail-closed）。
+
+    ``SummarizingCompaction`` 会为「待摘要片段 + 摘要指令 + 输出 schema」另发一次
+    模型请求；该请求若不守窗，会带着超窗载荷外发。本能力经
+    ``SummarizingCompaction.summarization_capabilities`` 挂到摘要 Agent，在
+    ``prepare_model_request`` 按同一最终载荷口径预检：不可估或超窗即
+    ``POLICY_DENIED``，**不发出**超窗摘要请求。
+
+    ``output_reserve_tokens`` 为摘要输出预留（调用方传主轮同一 ``OUTPUT_RESERVE_TOKENS``）。
+    """
+
+    window_tokens: int
+    output_reserve_tokens: int = 0
+    tokenizer_model: str | None = None
+    id: str | None = "summary_window_guard"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.window_tokens, bool) or not isinstance(self.window_tokens, int) or self.window_tokens < 1:
+            raise ValueError("window_tokens must be a positive int")
+        if (
+            isinstance(self.output_reserve_tokens, bool)
+            or not isinstance(self.output_reserve_tokens, int)
+            or self.output_reserve_tokens < 0
+        ):
+            raise ValueError("output_reserve_tokens must be a non-negative int")
+        if self.tokenizer_model is not None and (not isinstance(self.tokenizer_model, str) or not self.tokenizer_model):
+            raise ValueError("tokenizer_model must be a non-empty text model reference or None")
+
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        measured, measured_verified = _estimate_request_input_tokens(
+            request_context, tokenizer_model=self.tokenizer_model
+        )
+        if measured is None:
+            # 以 harness 的「摘要失败」信号（UnexpectedModelBehavior）中止本次摘要，而不是
+            # 让超窗/不可估载荷外发：TieredCompaction 会跳过该层继续用更便宜的层压缩，
+            # 桥接器则放弃本次压缩并由最终窗口终审拒绝外发（fail-closed）。
+            raise UnexpectedModelBehavior(
+                "summary request input size unestimable (binary or unencodable input); refusing to summarize"
+            )
+        if not measured_verified:
+            logger.warning(
+                "[SummaryRequestWindowGuard] summary token count is an estimate (no verified tokenizer: model=%r)",
+                self.tokenizer_model,
+            )
+        if measured + self.output_reserve_tokens > self.window_tokens:
+            raise UnexpectedModelBehavior(
+                f"summary request exceeds its model window: measured={measured} "
+                f"+output_reserve={self.output_reserve_tokens} window={self.window_tokens}"
+            )
+        return request_context
 
 
 @dataclass(kw_only=True)
-class ResearchBoundary(AbstractCapability[Any]):
-    """模型请求前的边界能力：模式裁剪工具、禁用来源阻断、窗口阻断。
+class ResearchAdmissionGuard(AbstractCapability[Any]):
+    """模型请求前的安全准入守卫（禁用来源零外发 + 窗口事实可核定）。
 
-    只做裁剪/阻断，不授权：真实授权仍在派发点按最新事实二次核定；策略由
+    只做阻断，不授权：真实授权仍在派发点按最新事实二次核定；策略由
     ``policy_provider`` 每次请求新鲜取得（异步，可回读 DAO）。不修改
     ``messages``/持久历史，不捕获 ``CancelledError``（R2）。
 
-    为支持「准入 → 压缩 → 窗口复核」的三段式编排（D7-02），窗口超限判定从准入中
-    拆出：:meth:`preflight` 只核来源/窗口事实可核定与否，:meth:`enforce_context_window`
-    在压缩后复核完整请求。:meth:`before_model_request` 保持原语义（准入 + 窗口门）。
+    ``2.77.0`` 钩子序下窗口超限不再由本守卫阻断（否则压缩永远无法挽救，[D7-02]）：
+    超窗由 :class:`ContextWindowGate` 在 ``prepare_model_request`` 请求压缩、并在
+    最终 ``get_wrapper_model`` 载荷上终审守窗。工具按模式裁剪由原生 ``PrepareTools``
+    承担，本守卫不再筛工具。
     """
 
     policy_provider: Callable[[RunContext[Any]], Awaitable[ResearchBoundaryPolicy]]
-    id: str | None = "research_boundary"
+    id: str | None = "research_admission"
 
-    async def preflight(self, ctx: RunContext[Any], request_context: ModelRequestContext) -> ResearchBoundaryAdmission:
-        """阶段①：模式裁剪工具 + 来源未禁用 + 窗口事实可核定；**不**判超窗。"""
-
-        policy = await self.policy_provider(ctx)
-        # 先按模式裁剪工具，再对「最终待发请求」自测全输入（I47）：先测会被裁剪掉
-        # 的工具 schema 会高估，导致本可放行的请求被误拒。
-        candidate_context = request_context
-        if policy.mode is not Mode.EXECUTE:
-            parameters = request_context.model_request_parameters
-            allowed = [tool for tool in parameters.function_tools if tool.name in policy.allowed_tool_names]
-            if len(allowed) != len(parameters.function_tools):
-                candidate_context = replace(
-                    request_context,
-                    model_request_parameters=replace(parameters, function_tools=allowed),
-                )
-        measured, measured_verified = _estimate_request_input_tokens(
-            candidate_context, tokenizer_model=policy.tokenizer_model
-        )
-        if measured is None:
-            raise _boundary_denied(
-                "request input size unestimable (binary or unencodable input); refusing to guess before dispatch"
-            )
-        if not measured_verified:
-            # R21：模型 tokenizer 不可证明时只做保守估算，不把它当作已核事实。
-            logger.warning(
-                "[ResearchBoundary] input token count is an estimate (no verified tokenizer: model=%r)",
-                policy.tokenizer_model,
-            )
-        reason = evaluate_research_boundary(policy, measured_input_tokens=measured)
-        if reason == "source_disabled":
-            raise _boundary_denied("source disabled for new dispatch")
-        if reason == "window_unknown":
-            raise _boundary_denied("context window unknown; refusing to guess before dispatch")
-        return ResearchBoundaryAdmission(
-            request_context=candidate_context,
-            policy=policy,
-            measured_input_tokens=measured,
-            measured_verified=measured_verified,
-        )
-
-    def enforce_context_window(
-        self, admission: ResearchBoundaryAdmission, request_context: ModelRequestContext
-    ) -> None:
-        """阶段③：对（压缩后的）完整请求复核窗口；超出/不可估即拒绝放行。
-
-        只按该请求的全输入实测量判定：``policy.estimated_input_tokens`` 描述的是
-        压缩前的原始请求，压缩后沿用会让压缩永远无法挽救超窗（D7-02）。
-        """
-
-        policy = admission.policy
-        measured, measured_verified = _estimate_request_input_tokens(
-            request_context, tokenizer_model=policy.tokenizer_model
-        )
-        if measured is None:
-            raise _boundary_denied(
-                "request input size unestimable (binary or unencodable input); refusing to guess before dispatch"
-            )
-        if not measured_verified:
-            logger.warning(
-                "[ResearchBoundary] input token count is an estimate (no verified tokenizer: model=%r)",
-                policy.tokenizer_model,
-            )
-        # 压缩后只信实测量：``estimated_input_tokens`` 描述压缩前的原始请求，
-        # 沿用会让压缩永远无法挽救超窗（D7-02）。
-        reason = evaluate_research_boundary(
-            replace(policy, estimated_input_tokens=None), measured_input_tokens=measured
-        )
-        if reason == "context_window_exceeded":
-            raise _context_window_exceeded_error(policy, measured=measured, measured_verified=measured_verified)
-        if reason == "window_unknown":
-            raise _boundary_denied("context window unknown; refusing to guess before dispatch")
-        if reason == "source_disabled":
-            raise _boundary_denied("source disabled for new dispatch")
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(position="outermost")
 
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
-        admission = await self.preflight(ctx, request_context)
-        if admission.exceeds_context_window():
-            raise _context_window_exceeded_error(
-                admission.policy,
-                measured=admission.measured_input_tokens,
-                measured_verified=admission.measured_verified,
+        policy = await self.policy_provider(ctx)
+        # 不在本钩子估算/拒绝二进制载荷：FileUnderstanding 在 prepare_model_request
+        # 更内层执行，此时尚未展开；二进制与不可估输入由 ContextWindowGate 在展开后终审。
+        if policy.active_source_keys & policy.disabled_source_keys:
+            raise _boundary_denied("source disabled for new dispatch")
+        if policy.strictest_context_window_tokens() is None:
+            raise _boundary_denied("context window unknown; refusing to guess before dispatch")
+        return request_context
+
+
+def _estimate_messages_tokens(messages: list[ModelMessage], tokenizer_model: str | None) -> tuple[int | None, bool]:
+    """按最终待发消息序列估算 token（含二进制即不可估，R21）。"""
+
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+    from services.ai_service.token_budget import count_tokens_with_basis
+
+    if _contains_binary_content(messages):
+        return None, False
+    try:
+        text = ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
+    except (TypeError, ValueError):
+        return None, False
+    return count_tokens_with_basis(text, tokenizer_model)
+
+
+@dataclass(kw_only=True)
+class ContextWindowGate(AbstractCapability[Any]):
+    """窗口门（D7-02 原生钩子序）：超窗请求压缩，最终载荷终审守窗（零外发）。
+
+    - ``prepare_model_request``：按展开后 ``input + output_reserve`` 测算；超窗且尚可
+      切分（``len(messages) > 1``）时**只**调 ``ctx.request_compaction(reason='threshold')``
+      并正常返回（不抛 ``RetryModelRequest``，否则会跳过本轮 ``_compact_attempt``）；
+      单条消息即超窗时直接 ``POLICY_DENIED``（压缩也无法挽救）；
+    - ``get_wrapper_model``：在 ``_compact_attempt`` 之后的最终
+      ``request()``/``request_stream()`` 入口对 ``prepare_messages`` 后的完整载荷终审；
+      压后仍超窗（或压缩未发生）即 ``POLICY_DENIED``，保证零外发。
+    """
+
+    window_tokens: int
+    output_reserve_tokens: int
+    tokenizer_model: str | None = None
+    id: str | None = "context_window_gate"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.window_tokens, bool) or not isinstance(self.window_tokens, int) or self.window_tokens < 1:
+            raise ValueError("window_tokens must be a positive int")
+        if (
+            isinstance(self.output_reserve_tokens, bool)
+            or not isinstance(self.output_reserve_tokens, int)
+            or self.output_reserve_tokens < 0
+        ):
+            raise ValueError("output_reserve_tokens must be a non-negative int")
+        if self.tokenizer_model is not None and (not isinstance(self.tokenizer_model, str) or not self.tokenizer_model):
+            raise ValueError("tokenizer_model must be a non-empty text model reference or None")
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # 二进制须先由原生 FileUnderstanding 展开成描述文本，再按展开后载荷计窗。
+        # ``requires`` 只校验存在、不排序；用 ``wrapped_by`` 明确 FileUnderstanding 在外层先执行。
+        return CapabilityOrdering(wrapped_by=[FileUnderstanding])
+
+    async def prepare_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        measured, measured_verified = _estimate_request_input_tokens(
+            request_context, tokenizer_model=self.tokenizer_model
+        )
+        if measured is None:
+            raise _boundary_denied(
+                "request input size unestimable (binary or unencodable input); refusing to guess before dispatch"
             )
-        return admission.request_context
+        if not measured_verified:
+            logger.warning(
+                "[ContextWindowGate] input token count is an estimate (no verified tokenizer: model=%r)",
+                self.tokenizer_model,
+            )
+        if measured + self.output_reserve_tokens <= self.window_tokens:
+            return request_context
+        if len(request_context.messages) > 1:
+            # 仅请求压缩并正常返回：由 compact_history 装配的摘要桥在本次 attempt 内压缩。
+            ctx.request_compaction(reason="threshold")
+            return request_context
+        raise _boundary_denied(
+            f"single message exceeds context window: measured={measured} "
+            f"+output_reserve={self.output_reserve_tokens} window={self.window_tokens}"
+        )
+
+    def get_wrapper_model(self, model: Model) -> Model:
+        return _FinalWindowGuardModel(model, gate=self)
+
+    def enforce_final_payload(self, messages: list[ModelMessage], parameters: Any) -> None:
+        """终审：压缩后的完整载荷（消息+工具+指令+schema）仍超窗即拒绝放行，零外发。"""
+
+        measured, measured_verified = _estimate_payload_input_tokens(
+            messages, parameters, tokenizer_model=self.tokenizer_model
+        )
+        if measured is None:
+            raise _boundary_denied("request payload unestimable (binary or unencodable input); refusing to dispatch")
+        if not measured_verified:
+            logger.warning(
+                "[ContextWindowGate] final payload token count is an estimate (no verified tokenizer: model=%r)",
+                self.tokenizer_model,
+            )
+        if measured + self.output_reserve_tokens > self.window_tokens:
+            raise _boundary_denied(
+                f"context window exceeded after compaction: measured={measured} "
+                f"+output_reserve={self.output_reserve_tokens} window={self.window_tokens}"
+            )
+
+
+class _FinalWindowGuardModel(WrapperModel):
+    """最终外发入口的窗口终审（``request``/``request_stream``）。
+
+    框架 ``_agent_graph._prepare_attempt`` 在把请求交给本包装模型**之前**已调用
+    ``model.prepare_messages`` 并清理历史（``request_context.messages`` 即最终待发
+    消息）。因此这里对传入的 ``messages``/``model_request_parameters`` 直接终审，
+    **不再重复** ``prepare_messages``：重复预处理会与框架只预处理一次的口径分叉
+    （近期窗口下可能多算或错算），终审必须与真正外发的载荷同口径。
+    """
+
+    def __init__(self, wrapped: Model, *, gate: ContextWindowGate) -> None:
+        super().__init__(wrapped)
+        self._gate = gate
+
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: Any,
+        model_request_parameters: Any,
+    ) -> Any:
+        self._gate.enforce_final_payload(messages, model_request_parameters)
+        return await self.wrapped.request(messages, model_settings, model_request_parameters)
+
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: Any,
+        model_request_parameters: Any,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncIterator[Any]:
+        self._gate.enforce_final_payload(messages, model_request_parameters)
+        async with self.wrapped.request_stream(
+            messages, model_settings, model_request_parameters, run_context
+        ) as response_stream:
+            yield response_stream
+
+
+def _has_orphan_tool_parts(messages: Sequence[ModelMessage]) -> bool:
+    """保留尾部是否含孤立工具部件（返回无调用 / 调用无返回），避免供应商拒收。"""
+
+    pending: set[str] = set()
+    for message in messages:
+        for part in getattr(message, "parts", ()):
+            if isinstance(part, ToolCallPart):
+                pending.add(part.tool_call_id)
+            elif isinstance(part, ToolReturnPart):
+                call_id = part.tool_call_id
+                if not call_id or call_id not in pending:
+                    return True
+                pending.discard(call_id)
+    return bool(pending)
+
+
+@dataclass(kw_only=True)
+class OverflowCompactionBridge(AbstractCapability[Any]):
+    """``compact_history`` 溢出桥：委托原生 ``SummarizingCompaction`` 生成摘要。
+
+    ``keep_tokens`` 为保留尾部 token 预算（须使 ``protected_tail >= 1``，保护末尾
+    尚未被答复的请求）。``CompactionRequest.messages`` 已含 ``FileUnderstanding``
+    展开后的描述文本，故摘要不会丢失图/表信息。无切点（未压缩）返回 ``None``，
+    交由后续能力或原样发送（不伪造已压缩）。
+    """
+
+    keep_tokens: int
+    keep_messages: int = 6
+    summary_prompt: str = RESEARCH_SUMMARY_PROMPT_DEFAULT
+    instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT
+    summary_window_tokens: int | None = None
+    summary_output_reserve_tokens: int = 0
+    tokenizer_model: str | None = None
+    id: str | None = "overflow_compaction"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.keep_tokens, bool) or not isinstance(self.keep_tokens, int) or self.keep_tokens < 1:
+            raise ValueError("keep_tokens must be a positive int")
+        if isinstance(self.keep_messages, bool) or not isinstance(self.keep_messages, int) or self.keep_messages < 0:
+            raise ValueError("keep_messages must be an int >= 0")
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # 压缩钩子按能力序构成回退链：本桥最后兜底，前面的原生策略优先。
+        return CapabilityOrdering(position="innermost")
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        strategy = build_summarizing_compaction(
+            model=None,
+            max_tokens=self.keep_tokens,
+            keep_messages=self.keep_messages,
+            summary_prompt=self.summary_prompt,
+            instructions=self.instructions,
+            summary_window_tokens=self.summary_window_tokens,
+            summary_output_reserve_tokens=self.summary_output_reserve_tokens,
+            tokenizer_model=self.tokenizer_model,
+        )
+        try:
+            compacted = await strategy.compact(list(request.messages), ctx)
+        except (UnexpectedModelBehavior, AgentServiceError) as exc:
+            # 摘要请求超窗/不可估被守门拒绝（UnexpectedModelBehavior）或摘要链路策略拒绝：
+            # 本次压缩放弃，历史原样；后续窗口终审仍会拒绝外发（fail-closed），不会带
+            # 超窗载荷继续。
+            logger.warning("[OverflowCompactionBridge] summary refused: %s", exc)
+            return None
+        if compacted == request.messages:
+            return None
+        if _has_orphan_tool_parts(compacted):
+            # 切点拆散工具调用/返回配对：放弃本次压缩（宁可不压也不发供应商必拒的载荷）。
+            return None
+        part = next(
+            (
+                part
+                for message in compacted
+                for part in getattr(message, "parts", ())
+                if isinstance(part, CompactionPart)
+            ),
+            None,
+        )
+        if part is None:
+            return None
+        return CompactionResult(messages=compacted, part=part, handler="overflow_summarizing")

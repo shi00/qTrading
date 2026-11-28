@@ -1,4 +1,4 @@
-"""I65：ResearchBoundary 生产装配函数与 DAO 策略提供器。"""
+"""I65：研究准入守卫生产装配函数与 DAO 策略提供器。"""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
-from services.agent_service.capabilities import ResearchBoundary, evaluate_research_boundary
+from services.agent_service.capabilities import ResearchAdmissionGuard, evaluate_research_boundary
 from services.agent_service.capability_wiring import (
     BOUNDARY_HOST_WIRED,
     DaoResearchBoundaryPolicyProvider,
@@ -61,7 +61,7 @@ class TestDaoResearchBoundaryPolicyProvider:
 
     def test_boundary_assembly_is_hosted_by_leaf_agent(self) -> None:
         boundary = build_research_boundary(_provider(_Dao(frozenset())))
-        assert isinstance(boundary, ResearchBoundary)
-        assert boundary.id == "research_boundary"
-        # 叶 Agent 已消费边界（feat 83d2f3a50）；常量必须与真实装配一致，不得回退为未接线。
+        assert isinstance(boundary, ResearchAdmissionGuard)
+        assert boundary.id == "research_admission"
+        # 叶 Agent 已消费准入守卫；常量必须与真实装配一致，不得回退为未接线。
         assert BOUNDARY_HOST_WIRED is True
