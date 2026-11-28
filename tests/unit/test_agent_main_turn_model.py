@@ -7,14 +7,22 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from pydantic_ai import DeferredToolRequests
 from pydantic_ai.messages import ToolCallPart
 
-from core.agent_types import AgentErrorCode, AgentServiceError, Mode, SourceKind, SourceVersionRef
+from core.agent_types import (
+    AgentErrorCode,
+    AgentServiceError,
+    ClarificationAnswerFact,
+    Mode,
+    SourceKind,
+    SourceVersionRef,
+)
 from services.agent_service.main_turn import (
     ClarificationProposal,
     LoopIdentity,
@@ -355,6 +363,189 @@ def test_unattended_agent_attaches_deny_unanswered() -> None:
 
     assert "DenyUnanswered" not in _capability_names(attended)
     assert "DenyUnanswered" in _capability_names(unattended)
+
+
+def test_turn_prompt_injects_consumed_clarification_answers() -> None:
+    from services.agent_service.main_turn_model import _turn_prompt
+
+    fact = ClarificationAnswerFact(
+        decision_id="d1", question_text="口径?", answer_text="行业", consumed_at="2026-11-29T00:00:00Z"
+    )
+    prompt = _turn_prompt(_request(clarification_answers=(fact,)))
+
+    assert prompt == "研究问题\n\n已澄清信息（以此为准）：\n用户已澄清：口径? → 行业"
+
+
+def test_turn_prompt_rejects_invalid_mode() -> None:
+    from services.agent_service.main_turn_model import _turn_prompt
+
+    with pytest.raises(AgentServiceError, match="invalid turn mode") as excinfo:
+        _turn_prompt(
+            cast(
+                Any,
+                SimpleNamespace(mode="not-a-mode", prompt_text="p", clarification_answers=(), identity=_IDENTITY),
+            )
+        )
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+
+def test_resolve_route_passes_preferred_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from services.agent_service.leaf_runtime import AGENT_RESEARCH_SCENARIO_ID
+    from services.agent_service.main_turn_model import _resolve_route
+
+    calls: list[tuple[str, str | None]] = []
+
+    async def _fake_resolve(scenario_id: str, *, preferred_connection_id: str | None = None) -> Any:
+        calls.append((scenario_id, preferred_connection_id))
+        return "route"
+
+    import services.ai_service.scenario_dispatch as scenario_dispatch
+
+    monkeypatch.setattr(scenario_dispatch, "resolve_executor", _fake_resolve)
+
+    assert asyncio.run(_resolve_route()) == "route"
+    assert asyncio.run(_resolve_route("conn-2")) == "route"
+    assert calls == [(AGENT_RESEARCH_SCENARIO_ID, None), (AGENT_RESEARCH_SCENARIO_ID, "conn-2")]
+
+
+def test_build_agent_plan_without_store_is_rejected() -> None:
+    from pydantic_ai.models.test import TestModel
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    with pytest.raises(AgentServiceError, match="plan store not wired") as excinfo:
+        _build_agent(TestModel(), request=_request(Mode.PLAN), plan_store=None, read_tools=None)
+
+    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+
+def test_build_agent_plan_narrows_write_plan_tool() -> None:
+    from pydantic_ai.models.test import TestModel
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    agent = _build_agent(
+        TestModel(),
+        request=_request(Mode.PLAN, plan_tool_names=frozenset({"write_plan"})),
+        plan_store=_PlanStore(revision=1),
+        read_tools=None,
+    )
+    capabilities = getattr(agent.root_capability, "capabilities", [])
+    planning = cast(Any, next(capability for capability in capabilities if type(capability).__name__ == "Planning"))
+
+    assert list(planning.tools) == ["write_plan"]
+
+
+def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.agent_service.main_turn_model as main_turn_model
+
+    calls: list[tuple[str, Any]] = []
+
+    class _Agent:
+        async def run(self, prompt: str, *, usage_limits: Any) -> Any:
+            calls.append((prompt, usage_limits))
+            return SimpleNamespace(output="回答")
+
+    def _build(*_args: Any, **_kwargs: Any) -> Any:
+        return _Agent()
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", _build)
+
+    output = asyncio.run(main_turn_model._invoke_agent(object(), request=_request()))
+
+    assert output == "回答"
+    assert calls[0][0] == "研究问题"
+    assert calls[0][1].request_limit == 24
+    assert calls[0][1].tool_calls_limit == 20
+
+
+def test_clarification_rejects_deferred_without_questions() -> None:
+    from services.agent_service.main_turn_model import _clarification_from_deferred
+
+    call = ToolCallPart(tool_name="ask_user_question", args={}, tool_call_id="a1")
+    output = DeferredToolRequests(calls=[call], _kinds={"a1": "approval"})
+
+    with pytest.raises(AgentServiceError, match="without questions") as excinfo:
+        _clarification_from_deferred(output, "execution-1")
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+def test_clarification_rejects_malformed_question() -> None:
+    from services.agent_service.main_turn_model import _clarification_from_deferred
+
+    call = ToolCallPart(tool_name="ask_user_question", args={}, tool_call_id="q3")
+    output = DeferredToolRequests(calls=[call], _kinds={"q3": "question"})
+
+    with pytest.raises(AgentServiceError, match="invalid clarification question") as excinfo:
+        _clarification_from_deferred(output, "execution-1")
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+def test_confirmed_plan_revision_requires_store() -> None:
+    from services.agent_service.main_turn_model import _confirmed_plan_revision
+
+    with pytest.raises(AgentServiceError, match="plan store not wired") as excinfo:
+        asyncio.run(_confirmed_plan_revision(None, "execution-1"))
+
+    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_is_propagated() -> None:
+    class _Cancel:
+        async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            raise asyncio.CancelledError()
+
+    raised = False
+    try:
+        await run_governed_turn(
+            _request(),
+            resolve_route=_RouteResolver(),
+            build_model=_ModelFactory(),
+            invoke_agent=_Cancel(),
+        )
+    except asyncio.CancelledError:
+        raised = True
+
+    assert raised is True
+
+
+@pytest.mark.asyncio
+async def test_agent_service_error_is_propagated_unchanged() -> None:
+    class _Reject:
+        async def __call__(self, *args: Any, **kwargs: Any) -> Any:
+            raise AgentServiceError(AgentErrorCode.POLICY_DENIED, "blocked", "execution-1")
+
+    with pytest.raises(AgentServiceError, match="blocked") as excinfo:
+        await run_governed_turn(
+            _request(),
+            resolve_route=_RouteResolver(),
+            build_model=_ModelFactory(),
+            invoke_agent=_Reject(),
+        )
+
+    assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
+
+
+def test_default_model_factory_builds_gateway_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.agent_service.model as model_module
+    from services.agent_service.main_turn_model import _default_model_factory
+
+    captured: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+
+    class _FakeGateway:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            captured.append((args, kwargs))
+
+    monkeypatch.setattr(model_module, "GatewayModel", _FakeGateway)
+
+    built = _default_model_factory("executor", {"task_id": "t"})
+
+    assert isinstance(built, _FakeGateway)
+    assert captured[0][0] == ("executor", {"task_id": "t"})
 
 
 def test_model_failure_is_wrapped_and_not_fabricated() -> None:
