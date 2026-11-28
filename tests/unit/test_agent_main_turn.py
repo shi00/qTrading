@@ -45,31 +45,24 @@ from services.agent_service.dispatch import (
     ResearchWorkflowResult,
 )
 from services.agent_service.workflows import ParentBindIdentity
-from services.agent_service.loop import (
-    DelegationRequest,
-    DelegationResult,
-    DelegationScope,
-    DiscussionAnswerRecorder,
-    LoopAction,
-    LoopIdentity,
-    ResearchResultProducer,
-    ToolCall,
-    TurnContext,
-    TurnDecision,
-)
 from services.agent_service.main_turn import (
+    ClarificationProposal,
+    DiscussionAnswerRecorder,
     FrozenSelectionPolicy,
+    GovernedTurnResult,
+    LoopIdentity,
+    LoopRunState,
     MainTurnIntake,
-    _capture_frozen_role_prompt_snapshots,
     MainTurnRequest,
     MainTurnRunner,
     PlanReference,
+    ResearchResultProducer,
+    _capture_frozen_role_prompt_snapshots,
     build_plan_spec_provider,
     build_role_capability_provider,
     decode_plan_reference,
     derive_frozen_selection_policy,
     plan_spec_from_proposal,
-    plan_steps_from_structured_fields,
 )
 from services.agent_service.session_model import SessionModelStore
 
@@ -368,32 +361,6 @@ def test_plan_spec_rejects_empty_target() -> None:
     assert excinfo.value.field_path == "$.plan_proposal.items[0].content"
 
 
-def test_plan_steps_from_structured_fields_roundtrip() -> None:
-    steps = plan_steps_from_structured_fields(
-        json_doc({"steps": [{"id": "s1", "content": "步骤一", "depends_on": []}]})
-    )
-
-    assert steps is not None
-    assert steps[0].id == "s1"
-    assert steps[0].content == "步骤一"
-
-
-@pytest.mark.parametrize(
-    "payload",
-    [
-        {"steps": [{"id": "s1", "content": "x", "depends_on": [], "extra": 1}]},
-        {"steps": [{"id": "", "content": "x", "depends_on": []}]},
-        {"steps": "nope"},
-        {"other": []},
-    ],
-)
-def test_plan_steps_reject_unexpected_shapes(payload: dict[str, Any]) -> None:
-    with pytest.raises(AgentValidationError) as excinfo:
-        plan_steps_from_structured_fields(json_doc(payload))
-
-    assert excinfo.value.code in {"invalid_keys_unknown", "invalid_type", "invalid_value"}
-
-
 class _ManifestDao:
     def __init__(
         self,
@@ -486,31 +453,11 @@ class _Store:
 
 
 class _ScriptedTurn:
-    def __init__(self, decisions: list[TurnDecision]) -> None:
-        self._decisions = decisions
-        self.contexts: list[TurnContext] = []
+    def __init__(self, results: list[GovernedTurnResult]) -> None:
+        self._results = results
 
-    async def __call__(self, context: TurnContext) -> TurnDecision:
-        self.contexts.append(context)
-        return self._decisions.pop(0)
-
-
-class _RecordingTools:
-    def __init__(self) -> None:
-        self.calls: list[ToolCall] = []
-
-    async def __call__(self, call: ToolCall) -> str:
-        self.calls.append(call)
-        return "tool-ok"
-
-
-class _RecordingDelegate:
-    def __init__(self) -> None:
-        self.calls: list[tuple[DelegationRequest, DelegationScope]] = []
-
-    async def __call__(self, request: DelegationRequest, scope: DelegationScope) -> DelegationResult:
-        self.calls.append((request, scope))
-        return DelegationResult(node_id=request.node_id, state="complete", summary="ok")
+    async def __call__(self) -> GovernedTurnResult:
+        return self._results.pop(0)
 
 
 class _PlanStore:
@@ -521,6 +468,9 @@ class _PlanStore:
     async def set_items(self, items: list[Any]) -> None:
         self.items = items
         self.revision = 1
+
+    async def get_items(self) -> list[Any]:
+        return self.items
 
 
 class _MessageStore:
@@ -543,98 +493,78 @@ class _MessageStore:
 
 @pytest.mark.asyncio
 async def test_discuss_turn_answers_with_zero_tools_and_zero_delegation() -> None:
-    tools = _RecordingTools()
-    delegate = _RecordingDelegate()
     store = _Store()
     messages = _MessageStore()
     runner = MainTurnRunner(
         producer=ResearchResultProducer(store),
-        tools=tools,
-        delegate=delegate,
         answer_messages=DiscussionAnswerRecorder(messages),
     )
     request = MainTurnRequest(
         identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="研究问题", read_tool_names=frozenset({"read_source"})
     )
-    turn = _ScriptedTurn([TurnDecision(action=LoopAction.ANSWER, text="直接回答")])
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.ANSWERED, text="直接回答")])
 
     outcome = await runner.run(request, turn=turn)
 
     # 讨论直答不产出轮绑定成果：答复作为 assistant 公开消息入会话历史。
     assert outcome.outcome.result is None
+    assert outcome.outcome.discussion_answer_text == "直接回答"
     assert store.drafts == []
     assert [(r.role, r.body_text, r.execution_id, r.round_id) for r in messages.requests] == [
         (MessageRole.ASSISTANT, "直接回答", None, None)
     ]
     assert outcome.plan_reference is None
-    assert tools.calls == []
-    assert delegate.calls == []
 
 
 @pytest.mark.asyncio
-async def test_discuss_turn_rejects_delegation_without_calling_delegate() -> None:
-    delegate = _RecordingDelegate()
-    runner = MainTurnRunner(producer=ResearchResultProducer(_Store()), delegate=delegate)
+async def test_discuss_turn_requires_answer_message_store() -> None:
+    runner = MainTurnRunner(producer=ResearchResultProducer(_Store()))
     request = MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="研究问题")
-    turn = _ScriptedTurn(
-        [
-            TurnDecision(
-                action=LoopAction.DELEGATE,
-                delegation=DelegationRequest(node_id="leaf-1", target="t", role_key="researcher"),
-            )
-        ]
-    )
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.ANSWERED, text="直接回答")])
 
     with pytest.raises(AgentServiceError) as excinfo:
         await runner.run(request, turn=turn)
 
-    assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
-    assert delegate.calls == []
+    assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
 
 
 @pytest.mark.asyncio
-async def test_plan_turn_saves_readable_plan_and_returns_reference() -> None:
+async def test_main_turn_clarification_returns_proposal_without_answer_message() -> None:
+    messages = _MessageStore()
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        answer_messages=DiscussionAnswerRecorder(messages),
+    )
+    proposal = ClarificationProposal(text="关注行业还是个股？", options=("行业", "个股"), impact="决定分析口径")
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.CLARIFIED, clarification=proposal)])
+
+    outcome = await runner.run(MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="怎么看"), turn=turn)
+
+    assert outcome.clarification is proposal
+    assert outcome.outcome.state is LoopRunState.CLARIFIED
+    assert messages.requests == []
+
+
+@pytest.mark.asyncio
+async def test_plan_turn_returns_reference_from_native_plan_store() -> None:
     store = _PlanStore()
+    store.items = [object()]
+    store.revision = 1
     runner = MainTurnRunner(
         producer=ResearchResultProducer(_Store()),
         plan_store_factory=lambda _identity: store,
     )
     request = MainTurnRequest(identity=_IDENTITY, mode=Mode.PLAN, prompt_text="研究问题")
-    turn = _ScriptedTurn(
-        [
-            TurnDecision(
-                action=LoopAction.PLAN,
-                text="计划正文",
-                structured_fields=json_doc({"steps": [{"id": "s1", "content": "步骤一", "depends_on": []}]}),
-            )
-        ]
-    )
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.PLANNED, text="计划正文")])
 
     outcome = await runner.run(request, turn=turn)
 
     assert outcome.plan_reference == PlanReference(execution_id="execution-1", plan_revision=1)
-    assert len(store.items) == 1
 
 
 @pytest.mark.asyncio
-async def test_plan_turn_without_structured_steps_has_no_reference() -> None:
-    store = _PlanStore()
-    runner = MainTurnRunner(
-        producer=ResearchResultProducer(_Store()),
-        plan_store_factory=lambda _identity: store,
-    )
-    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.PLAN, prompt_text="研究问题")
-    turn = _ScriptedTurn([TurnDecision(action=LoopAction.PLAN, text="只有正文")])
-
-    outcome = await runner.run(request, turn=turn)
-
-    assert outcome.plan_reference is None
-    assert store.items == []
-
-
-@pytest.mark.asyncio
-async def test_plan_turn_with_empty_steps_does_not_save_version() -> None:
-    """空步骤不得冒充「已确认计划」（R21，执行模式首问据此零派发）。"""
+async def test_plan_turn_without_saved_version_raises() -> None:
+    """原生 Planning 未写入任何步骤（revision=0）不得冒充已确认计划（R21）。"""
 
     store = _PlanStore()
     runner = MainTurnRunner(
@@ -642,14 +572,13 @@ async def test_plan_turn_with_empty_steps_does_not_save_version() -> None:
         plan_store_factory=lambda _identity: store,
     )
     request = MainTurnRequest(identity=_IDENTITY, mode=Mode.PLAN, prompt_text="研究问题")
-    turn = _ScriptedTurn(
-        [TurnDecision(action=LoopAction.PLAN, text="计划正文", structured_fields=json_doc({"steps": []}))]
-    )
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.PLANNED, text="只有正文")])
 
-    outcome = await runner.run(request, turn=turn)
+    with pytest.raises(AgentServiceError) as excinfo:
+        await runner.run(request, turn=turn)
 
-    assert outcome.plan_reference is None
-    assert store.items == []
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+    assert store.revision == 0
 
 
 # ---------------------------------------------------------------------------
@@ -996,7 +925,7 @@ class _MainTurnRunnerStub:
     async def run(self, request: MainTurnRequest, *, turn: Any = None) -> Any:
         self.requests.append(request)
         return SimpleNamespace(
-            outcome=SimpleNamespace(result=SimpleNamespace(body_text="主回合回答")),
+            outcome=SimpleNamespace(result=None, discussion_answer_text="主回合回答"),
             plan_reference=self._plan_reference,
             clarification=self._clarification,
         )
@@ -1098,19 +1027,13 @@ async def test_intake_discuss_runs_main_turn_and_returns_answer() -> None:
 
     assert runner.requests[0].mode is Mode.DISCUSS
     assert result.main_turn is not None
-    assert result.main_turn.outcome.result.body_text == "主回合回答"
+    assert result.main_turn.outcome.discussion_answer_text == "主回合回答"
 
 
 @pytest.mark.asyncio
 async def test_intake_discuss_clarification_is_persisted_and_reported() -> None:
     facade = _IntakeFacade(_intake_receipt())
-    decision = TurnDecision(
-        action=LoopAction.CLARIFY,
-        text="关注行业还是个股？",
-        structured_fields=json_doc(
-            {"question": "关注行业还是个股？", "options": ["行业", "个股"], "impact": "决定分析口径"}
-        ),
-    )
+    decision = ClarificationProposal(text="关注行业还是个股？", options=("行业", "个股"), impact="决定分析口径")
     runner = _MainTurnRunnerStub(clarification=decision)
     intake = MainTurnIntake(
         facade,
@@ -1248,11 +1171,7 @@ async def test_intake_execute_failure_restores_consumed_clarification() -> None:
 @pytest.mark.asyncio
 async def test_intake_execute_clarification_zero_dispatch_without_plan_failure() -> None:
     facade = _IntakeFacade(_intake_receipt())
-    decision = TurnDecision(
-        action=LoopAction.CLARIFY,
-        text="研究哪段时间范围？",
-        structured_fields=json_doc({"question": "研究哪段时间范围？", "options": [], "impact": ""}),
-    )
+    decision = ClarificationProposal(text="研究哪段时间范围？")
     runner = _MainTurnRunnerStub(clarification=decision)
     dispatcher, submitted = _recording_dispatcher(closed=False)
     intake = MainTurnIntake(

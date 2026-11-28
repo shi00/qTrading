@@ -114,10 +114,12 @@ from services.agent_service.dispatch import (
     build_binding_identity_provider,
 )
 from services.agent_service.leaf_runtime import default_leaf_runtime
-from services.agent_service.loop import AgentTurn, DiscussionAnswerRecorder, ResearchResultProducer
 from services.agent_service.main_turn import (
+    DiscussionAnswerRecorder,
+    GovernedTurnRunner,
     MainTurnIntake,
     MainTurnRunner,
+    ResearchResultProducer,
     build_plan_spec_provider,
     build_role_capability_provider,
 )
@@ -894,8 +896,13 @@ def _gated_launcher(*, launch_allowed: bool) -> Callable[[AgentRuntimeHandle], N
     return _launch
 
 
+#: 工作流代码修订：Agent 主回合/压缩原生化等改变运行语义的版本递增，
+#: 使旧在途 workflow 不与新代码重放混淆（产品版本仍以 pyproject 为唯一正本）。
+AGENT_WORKFLOW_CODE_REVISION: Final[str] = "2"
+
+
 def _application_version() -> str | None:
-    """工作流代码版本（ADR-0017：pyproject version 唯一正本）。
+    """工作流代码版本（ADR-0017：pyproject version 唯一正本 + 工作流修订后缀）。
 
     元数据不可得时返回 ``None``（调用方 fail-closed）：共享的 ``"dev"`` 无法区分
     不同源码/制品版本，会让版本谓词隔离失效，不得用作代码版本。
@@ -905,7 +912,10 @@ def _application_version() -> str | None:
         found = version("astock-screener")
     except Exception:  # 未安装发行版元数据（源码直跑/打包缺 dist-info）：真实代码版本不可得
         return None
-    return found.strip() or None
+    base = found.strip()
+    if not base:
+        return None
+    return f"{base}+agent.{AGENT_WORKFLOW_CODE_REVISION}"
 
 
 BlockingRunner = Callable[[Callable[[], Any]], Awaitable[Any]]
@@ -1130,7 +1140,7 @@ async def wire_agent_runtime(
     workflow_submitter: RootWorkflowSubmitter | None = None,
     workflow_result_reader: RootWorkflowResultReader | None = None,
     skills_root: str | None = None,
-    main_turn_turn: AgentTurn | None = None,
+    main_turn_turn: GovernedTurnRunner | None = None,
 ) -> AgentWiring:
     """生产组合根接线（P01/R2-I01）：facade + 共享桥 + 叶运行链 + 宿主/派发。
 
@@ -1387,7 +1397,11 @@ async def wire_agent_runtime(
     )
     # 主回合生产构造：注入受治理模型回合工厂（复用 agent_research 场景路由/模型桥）；
     # 构造期零外发，路由不可用/缺配置时回合 fail-closed 并如实报错。
-    turn_factory = (lambda _request: main_turn_turn) if main_turn_turn is not None else build_governed_turn_factory()
+    turn_factory = (
+        (lambda _request, _plan_store, _read_tools: main_turn_turn)
+        if main_turn_turn is not None
+        else build_governed_turn_factory()
+    )
     main_turn = MainTurnRunner(
         producer=ResearchResultProducer(dao),
         # 讨论直答作为公开消息入会话历史：讨论模式零派发不建轮，不走轮绑定成果保存。

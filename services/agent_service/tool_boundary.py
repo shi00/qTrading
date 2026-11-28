@@ -1,7 +1,7 @@
 """研究边界在 MCP 工具派发点的生产适配（I43）。
 
-能力类 :class:`~services.agent_service.capabilities.ResearchBoundary` 只在**模型请求前**
-判定模式/来源撤用/窗口；工具派发发生在其后，来源可能在两段之间被撤用。本模块把同一份
+能力类 :class:`~services.agent_service.capabilities.ResearchAdmissionGuard` 只在**模型请求前**
+判定来源撤用/窗口已知；工具派发发生在其后，来源可能在两段之间被撤用。本模块把同一份
 来源事实（``AgentDao.read_boundary_source_keys``）接入调用门：
 
 - 授权时（保存工具决定前）冻结来源事实摘要；

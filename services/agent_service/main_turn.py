@@ -2,20 +2,22 @@
 
 职责边界：
 
-- **唯一循环的生产构造点**：:class:`MainTurnRunner` 只构造既有
-  :class:`~services.agent_service.loop.ExecutionLoop`，不复制第二套执行逻辑；
-  模式仍取三值 ``DISCUSS`` / ``PLAN`` / ``EXECUTE``，直答是循环动作
-  （``LoopAction.ANSWER``）而非第四模式。
-- **讨论/计划零研究动作**：讨论只把获准资料以读工具交给循环并直接作答；计划只
-  交付可读计划并等待用户「开始这份计划」。两者研究取数/检索/MCP 研究调用/叶子
-  派发均为 0——委派端口在这两种模式下**不注入**，工具白名单只含调用方登记的
-  读资料工具 / 计划工具（越界动作由循环在派发前拒绝）。
-- **执行**：才允许一层委派；已确认计划经受理回执投递到持久研究 workflow
-  （派发准入在 ``dispatch``，本模块只提供计划来源与角色能力来源）。
-- **可读计划 → 可执行计划显式映射**：计划模式把模型给出的结构化步骤保存为
-  既有 ``PlanProposal``（用户可读计划）；「开始这份计划」再按该计划版经
-  :func:`plan_spec_from_proposal` 生成 ``PlanSpecProposal``（可执行节点表）。
-  两者共用同一份步骤内容，不把可读步骤直接冒充可执行节点表。
+- **原生 Agent 主回合**：:class:`MainTurnRunner` 直接构建并运行原生
+  ``pydantic_ai.Agent``（不再有自研外层执行循环）：讨论模式挂已准入只读工具 +
+  原生 ``AskUser(answerer=None)``；计划模式挂原生 ``Planning(PlanProposalStore,
+  enable_subtasks=True)`` + ``AskUser(answerer=None)``。澄清由 ``AskUser`` 的
+  ``DeferredToolRequests`` 投影为既有 ``SaveClarificationDecisionRequest``（无阻塞
+  两回合澄清，兼容 ``consume_clarification``），讨论直答经
+  :class:`DiscussionAnswerRecorder` 入会话历史。
+- **讨论/计划零研究动作**：讨论只把获准资料以读工具交给 Agent 并直接作答；计划只
+  交付可读计划（由原生 ``Planning`` 写入 ``PlanProposalStore``）并等待用户
+  「开始这份计划」。两者研究取数/检索/MCP 研究调用/叶子派发均为 0。
+- **执行**：才允许一层委派；已确认计划经受理回执投递到持久研究 workflow（派发
+  准入在 ``dispatch``，本模块只提供计划来源与角色能力来源）。执行模式首问的
+  自动规划由 ``MainTurnIntake`` 以 ``Mode.PLAN`` 走同一原生主回合后显式派发。
+- **可读计划 → 可执行计划显式映射**：计划模式把原生 ``Planning`` 保存的步骤作为
+  用户可读计划；「开始这份计划」再按该计划版经 :func:`plan_spec_from_proposal`
+  生成 ``PlanSpecProposal``（可执行节点表）。两者共用同一份步骤内容。
 - **角色能力来源**：只复用本次请求已冻结的 Skill/MCP 显式手选集
   （:func:`derive_frozen_selection_policy`），不新增角色能力配置表；角色已选定但
   未勾选 Skill/MCP 是**已核准的零能力集**（纯内部资料分析可执行），角色缺失/歧义
@@ -31,10 +33,13 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from enum import Enum
 from typing import Any, Final, Protocol, cast
+
+from pydantic_ai_harness.planning import PlanStore
 
 from core.agent_types import (
     AcceptRequest,
@@ -46,12 +51,18 @@ from core.agent_types import (
     ClarificationFact,
     CommandReceipt,
     CommandRef,
+    EventFact,
+    EventKind,
+    EventPayloadKind,
+    MessageRole,
     Mode,
-    PlanItemSnapshot,
     PlanNodeSpec,
     PlanProposal,
     PlanSpecProposal,
     Purpose,
+    RecordEventRequest,
+    ResearchResult,
+    ResearchResultDraft,
     SaveClarificationDecisionRequest,
     SessionAction,
     SessionChangeCommand,
@@ -59,16 +70,14 @@ from core.agent_types import (
     MCPServiceIdentity,
     SubmissionReceipt,
     decode_json_doc,
-    decode_plan_proposal,
     decode_source_version_ref,
     derive_round_id,
     encode_mcp_service_identity,
     is_digest,
     json_doc,
-    normalize_plan_proposal,
     sha256_hex,
+    stable_id,
 )
-from services.agent_service.capabilities import PlanProposalStore
 from services.agent_service.dispatch import (
     PLAN_UNAVAILABLE,
     DispatchOutcome,
@@ -77,38 +86,32 @@ from services.agent_service.dispatch import (
     RoleCapabilityProvider,
     zero_dispatch,
 )
-from services.agent_service.loop import (
-    DEFAULT_PLAN_TOOLS,
-    AgentTurn,
-    DelegationRunner,
-    DiscussionAnswerRecorder,
-    ExecutionLoop,
-    LoopIdentity,
-    LoopLimits,
-    LoopRunOutcome,
-    LoopRunState,
-    ResearchResultProducer,
-    ToolExecutor,
-    TurnDecision,
-)
 from services.agent_service.session_model import SessionModelStore
 from utils.sanitizers import DataSanitizer
 
 __all__ = [
+    "ClarificationProposal",
+    "DiscussionAnswerRecorder",
     "FrozenSelectionPolicy",
+    "GovernedTurnResult",
+    "LoopIdentity",
+    "LoopRunOutcome",
+    "LoopRunState",
     "MainTurnIntake",
     "MainTurnIntakeResult",
     "MainTurnOutcome",
     "MainTurnRequest",
     "MainTurnRunner",
     "PlanReference",
+    "PublicMessageStore",
+    "ResearchResultProducer",
+    "ResearchResultStore",
     "build_comparison_plan_spec",
     "build_plan_spec_provider",
     "build_role_capability_provider",
     "decode_plan_reference",
     "derive_frozen_selection_policy",
     "plan_spec_from_proposal",
-    "plan_steps_from_structured_fields",
 ]
 
 logger = logging.getLogger(__name__)
@@ -119,12 +122,6 @@ MAIN_TURN_MODEL_REF: Final[str] = "agent_research:governed"
 #: 澄清问题的可答窗口：超期即不再注入下一轮，不把过期问答冒充已澄清。
 CLARIFICATION_VALIDITY: Final[timedelta] = timedelta(days=7)
 
-#: 澄清结构化载荷键（问题文本另由 ``TurnDecision.text`` 承载）。
-CLARIFICATION_OPTIONS_KEY: Final[str] = "options"
-CLARIFICATION_IMPACT_KEY: Final[str] = "impact"
-
-#: 结构化计划步骤在回合 ``structured_fields`` 中的顶层键。
-PLAN_STEPS_KEY: Final[str] = "steps"
 #: 计划引用在冻结 manifest 中的顶层键（「开始这份计划」新意图据此定位已审版本）。
 PLAN_REFERENCE_KEY: Final[str] = "plan_ref"
 #: 计划来源在冻结 manifest 中的顶层键：``auto`` 表示执行模式首问由主回合自动规划。
@@ -132,7 +129,6 @@ PLAN_SOURCE_KEY: Final[str] = "plan_source"
 #: 自动规划来源取值（仅执行模式首问冻结；其余入口仍只认显式 ``plan_ref``）。
 PLAN_SOURCE_AUTO: Final[str] = "auto"
 
-_PLAN_STEP_KEYS: Final[frozenset[str]] = frozenset({"id", "content", "depends_on"})
 _PLAN_REFERENCE_KEYS: Final[frozenset[str]] = frozenset({"execution_id", "plan_revision"})
 
 
@@ -144,6 +140,249 @@ def _clarification_expiry() -> str:
 
 def _fail(code: str, path: str) -> AgentValidationError:
     return AgentValidationError(code, path)
+
+
+# ---------------------------------------------------------------------------
+# 回合身份与成果契约（原 loop.py 保留部分；自研执行循环已删除）
+# ---------------------------------------------------------------------------
+
+#: 讨论直答的成果类别（不作为研究结果冒充股票 final）。
+ANSWER_RESULT_KIND: Final[str] = "explanation"
+#: 计划工具默认白名单（原生 Planning 注册自己的读写工具，此常量保留以兼容输入契约）。
+DEFAULT_PLAN_TOOLS: Final[frozenset[str]] = frozenset({"write_plan", "read_plan"})
+
+
+class LoopRunState(Enum):
+    """回合成功终态（失败/取消/限额不返回成功状态）。"""
+
+    ANSWERED = "answered"
+    PLANNED = "planned"
+    RESEARCHED = "researched"
+    CLARIFIED = "clarified"
+
+
+@dataclass(frozen=True, slots=True)
+class LoopIdentity:
+    """一次回合的冻结身份与溯源引用（成果归属，调用方提供）。"""
+
+    user_scope: str
+    session_id: str
+    execution_id: str
+    round_id: str
+    node_id: str
+    input_revision: int
+    actual_input_digest: str
+    actual_model_ref: str
+    plan_version: int | None = None
+    parent_artifact_refs: tuple[str, ...] = ()
+    source_refs: tuple[SourceVersionRef, ...] = ()
+    ledger_refs: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        for name in ("user_scope", "session_id", "execution_id", "round_id", "node_id", "actual_model_ref"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"identity {name} must be non-empty text")
+        if isinstance(self.input_revision, bool) or not isinstance(self.input_revision, int) or self.input_revision < 1:
+            raise ValueError("identity input_revision must be a positive int")
+        if not is_digest(self.actual_input_digest):
+            raise ValueError("identity actual_input_digest must be a lowercase sha256 digest")
+        if self.plan_version is not None and (
+            isinstance(self.plan_version, bool) or not isinstance(self.plan_version, int) or self.plan_version < 1
+        ):
+            raise ValueError("identity plan_version must be a positive int or None")
+        for name in ("parent_artifact_refs", "ledger_refs"):
+            values = getattr(self, name)
+            if not isinstance(values, tuple) or any(not isinstance(item, str) or not item for item in values):
+                raise ValueError(f"identity {name} must be a tuple of non-empty text")
+        if not isinstance(self.source_refs, tuple) or any(
+            not isinstance(ref, SourceVersionRef) for ref in self.source_refs
+        ):
+            raise ValueError("identity source_refs must be a tuple of SourceVersionRef")
+
+
+@dataclass(frozen=True, slots=True)
+class ClarificationProposal:
+    """澄清提案：可读问题 + 候选选项 + 影响说明（选项可为空集）。"""
+
+    text: str
+    options: tuple[str, ...] = ()
+    impact: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("clarification text must be non-empty")
+        if not isinstance(self.options, tuple) or any(not isinstance(item, str) or not item for item in self.options):
+            raise ValueError("clarification options must be a tuple of non-empty text")
+        if not isinstance(self.impact, str):
+            raise ValueError("clarification impact must be text")
+
+
+@dataclass(frozen=True, slots=True)
+class LoopRunOutcome:
+    """回合成功终态（保存失败会抛错，不构造本对象）。
+
+    讨论 ``ANSWERED`` 不产出轮绑定成果（答复已作为公开消息入会话历史，由
+    ``discussion_answer_text`` 携带）；计划 ``PLANNED`` 不产出轮绑定成果（计划步骤
+    由原生 ``Planning`` 写入计划存储，引用由 :class:`MainTurnOutcome` 携带）；
+    ``CLARIFIED`` 只携带澄清提案。
+    """
+
+    state: LoopRunState
+    result: ResearchResult | None
+    turns: int
+    tool_calls: int
+    delegations: int
+    observations: tuple[Any, ...] = ()
+    clarification: ClarificationProposal | None = None
+    discussion_answer_text: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class GovernedTurnResult:
+    """原生 Agent 一次主回合的结果（由 ``main_turn_model`` 产出）。
+
+    ``state`` 为 ``ANSWERED`` / ``PLANNED`` / ``CLARIFIED``；``clarification`` 非空
+    表示 ``AskUser`` 以 ``DeferredToolRequests`` 结束（无阻塞两回合澄清）。计划
+    步骤已由原生 ``Planning`` 写入 ``PlanStore``，本结果不复制步骤内容。
+    """
+
+    state: LoopRunState
+    text: str | None = None
+    clarification: ClarificationProposal | None = None
+
+
+class ResearchResultStore(Protocol):
+    """成果可靠保存端口（生产为 :class:`~data.persistence.daos.agent_dao.AgentDao`）。"""
+
+    async def save_research_result(self, draft: ResearchResultDraft) -> ResearchResult: ...
+
+
+class ResearchResultProducer:
+    """把回合终态产出为已可靠保存的 :class:`ResearchResult`。
+
+    保存失败或保存端口未确认（``final_output_saved=False``）一律抛
+    ``PERSISTENCE_UNAVAILABLE``：执行结束与成果保存必须同时成立，不以内存文本冒充
+    已保存成果（R21）。
+    """
+
+    def __init__(self, store: ResearchResultStore) -> None:
+        self._store = store
+
+    async def produce(
+        self,
+        *,
+        identity: LoopIdentity,
+        text: str,
+        result_kind: str,
+        execution_state: str,
+    ) -> ResearchResult:
+        draft = ResearchResultDraft(
+            user_scope=identity.user_scope,
+            session_id=identity.session_id,
+            execution_id=identity.execution_id,
+            round_id=identity.round_id,
+            node_id=identity.node_id,
+            input_revision=identity.input_revision,
+            actual_input_digest=identity.actual_input_digest,
+            actual_model_ref=identity.actual_model_ref,
+            result_kind=result_kind,
+            summary=None,
+            key_points=(),
+            body_text=text,
+            structured_fields=None,
+            object_rows=(),
+            evidence_links=(),
+            # 来源是否仍可得不由回合猜测：未核定写 unknown，读取时按原事实呈现。
+            source_available_state="unknown",
+            coverage=None,
+            missing_fields=(),
+            failed_signal_dates=(),
+            data_warnings=(),
+            limitations=(),
+            verification_state="unverified",
+            execution_state=execution_state,
+            goal_coverage="unknown",
+            convergence_confirmed=False,
+            unknown_operation_refs=(),
+            ledger_refs=identity.ledger_refs,
+            plan_version=identity.plan_version,
+            parent_artifact_refs=identity.parent_artifact_refs,
+            source_refs=identity.source_refs,
+            # 主回合产出的成果是本轮主结果：只有它能置 ``agent_round.final_saved``。
+            round_final=True,
+        )
+        saved = await self._store.save_research_result(draft)
+        if not isinstance(saved, ResearchResult) or saved.final_output_saved is not True:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                "research result save was not confirmed",
+                f"{identity.user_scope}/{identity.execution_id}",
+            )
+        return saved
+
+
+class PublicMessageStore(Protocol):
+    """会话公开消息可靠写入端口（生产为 :meth:`AgentDao.record_event`）。"""
+
+    async def record_event(self, request: RecordEventRequest) -> EventFact: ...
+
+
+class DiscussionAnswerRecorder:
+    """把讨论直答作为 ``assistant`` 公开消息写入会话历史。
+
+    讨论模式零研究派发、不建轮（``ResearchDispatcher`` 对非执行模式
+    ``zero_dispatch``），因此直答不是研究轮成果：不得以轮绑定成果保存
+    （§9.7 轮归属不放宽，也不伪造轮/工作流）。消息为纯 session 事件
+    （execution/round 均为 NULL，§9.6 CHECK），与受理消息 M1 同一形态；
+    写入失败原样抛出，不以内存文本冒充已保存答复。
+    """
+
+    def __init__(self, store: PublicMessageStore) -> None:
+        self._store = store
+
+    async def record(self, *, identity: LoopIdentity, text: str) -> None:
+        if not isinstance(text, str) or not text.strip():
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "discussion answer text is empty",
+                f"{identity.user_scope}/{identity.execution_id}",
+            )
+        # 稳定身份：同一轮同一节点重复执行重放同一消息，不重复落行（§9.6 去重）。
+        message_id = stable_id(
+            "message",
+            [
+                identity.user_scope,
+                identity.session_id,
+                identity.execution_id,
+                identity.node_id,
+                str(identity.input_revision),
+                ANSWER_RESULT_KIND,
+            ],
+        )
+        occurred_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        await self._store.record_event(
+            RecordEventRequest(
+                user_scope=identity.user_scope,
+                session_id=identity.session_id,
+                message_id=message_id,
+                native_event_id=message_id,
+                event_kind=EventKind.PUBLIC_MESSAGE_SAVED,
+                subject_id=message_id,
+                subject_revision=1,
+                payload_kind=EventPayloadKind.PUBLIC_MESSAGE.value,
+                payload_canonical_json=json_doc(
+                    {"schema_version": 1, "message_id": message_id, "role": MessageRole.ASSISTANT.value}
+                ),
+                occurred_at=occurred_at,
+                role=MessageRole.ASSISTANT,
+                body_text=text,
+                # 模型答复可能承载外部资料内容：按不可信文本中和后再投影
+                # （原值仍落 body_text，公开导出/搜索投影经 R9 脱敏）。
+                body_untrusted=True,
+                search_text=text,
+            )
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -341,48 +580,6 @@ def plan_spec_from_proposal(proposal: PlanProposal, policy: FrozenSelectionPolic
     return PlanSpecProposal(nodes=tuple(nodes))
 
 
-def plan_steps_from_structured_fields(structured_fields: CanonicalJson | None) -> tuple[PlanItemSnapshot, ...] | None:
-    """回合结构化字段 → 计划步骤快照；未给出返回 ``None``，形状非法即拒绝。
-
-    只接受 ``{"steps": [{"id", "content", "depends_on"}]}``：其它形状不猜测、
-    不丢字段，直接拒绝（拒绝即不保存计划版，启动入口因无计划引用而零派发）。
-    """
-
-    if structured_fields is None:
-        return None
-    decoded = decode_json_doc(structured_fields)
-    if not isinstance(decoded, dict) or set(decoded) != {PLAN_STEPS_KEY}:
-        raise _fail("invalid_keys_unknown", "$.structured_fields")
-    raw_steps = decoded[PLAN_STEPS_KEY]
-    if not isinstance(raw_steps, list):
-        raise _fail("invalid_type", "$.structured_fields.steps")
-    steps: list[PlanItemSnapshot] = []
-    for index, raw in enumerate(raw_steps):
-        path = f"$.structured_fields.steps[{index}]"
-        if not isinstance(raw, dict) or set(raw) != _PLAN_STEP_KEYS:
-            raise _fail("invalid_keys_unknown", path)
-        step_id = raw["id"]
-        content = raw["content"]
-        depends_on = raw["depends_on"]
-        if not isinstance(step_id, str) or not step_id:
-            raise _fail("invalid_value", f"{path}.id")
-        if not isinstance(content, str) or not content.strip():
-            raise _fail("invalid_value", f"{path}.content")
-        if not isinstance(depends_on, list) or any(not isinstance(item, str) or not item for item in depends_on):
-            raise _fail("invalid_type", f"{path}.depends_on")
-        steps.append(
-            PlanItemSnapshot(
-                id=step_id,
-                content=content,
-                status="pending",
-                active_form=content,
-                parent_id=None,
-                depends_on=tuple(depends_on),
-            )
-        )
-    return tuple(steps)
-
-
 # ---------------------------------------------------------------------------
 # 计划来源 / 角色能力来源（生产端口）
 # ---------------------------------------------------------------------------
@@ -547,112 +744,113 @@ class MainTurnRequest:
 
 @dataclass(frozen=True, slots=True)
 class MainTurnOutcome:
-    """主回合结果：循环终态 + 计划模式保存的计划引用（未保存为 ``None``）。
+    """主回合结果：回合终态 + 计划模式保存的计划引用（未保存为 ``None``）。
 
     ``clarification`` 为澄清终态携带的提案（``CLARIFIED`` 时非空且无成果）。
     """
 
     outcome: LoopRunOutcome
     plan_reference: PlanReference | None = None
-    clarification: TurnDecision | None = None
+    clarification: ClarificationProposal | None = None
 
 
-#: 主回合回合端口工厂：按请求（含提示/模式）产出该次回合的模型调用。
-TurnFactory = Callable[[MainTurnRequest], AgentTurn]
+#: 一次原生 Agent 运行（无参协程；请求/计划存储/工具已在工厂期注入）。
+GovernedTurnRunner = Callable[[], Awaitable[GovernedTurnResult]]
+#: 主回合原生 Agent 端口工厂：按请求、计划存储与读工具产出该次运行。
+TurnFactory = Callable[[MainTurnRequest, PlanStore | None, Sequence[Any] | None], GovernedTurnRunner]
 
 
 class MainTurnRunner:
-    """生产主回合：构造唯一 ``ExecutionLoop``，讨论/计划零研究动作。
+    """生产主回合：直接运行原生 ``pydantic_ai.Agent``，讨论/计划零研究动作。
 
-    ``tools`` 在讨论模式只应包含调用方登记的「已准备资料」读工具；计划模式只应
-    包含计划工具。``delegate`` 只在执行模式注入——讨论/计划即使模型提案委派，也
-    由循环在派发前以 ``POLICY_DENIED`` 拒绝（零叶子派发）。
+    ``tools`` 在讨论模式只应包含调用方登记的「已准备资料」读工具（原生
+    ``pydantic_ai`` 工具）；计划模式的读写步骤由原生 ``Planning`` 注册。两种模式
+    都不注入研究工具或委派端口，因此构造上不可能产生取数、检索、MCP 研究调用或
+    叶派发（零叶子派发，契约 §4.1）。
     """
 
     def __init__(
         self,
         *,
         producer: ResearchResultProducer,
-        tools: ToolExecutor | None = None,
-        delegate: DelegationRunner | None = None,
-        limits: LoopLimits | None = None,
+        tools: Sequence[Any] | None = None,
         plan_store_factory: Any | None = None,
         turn_factory: TurnFactory | None = None,
         answer_messages: DiscussionAnswerRecorder | None = None,
     ) -> None:
         self._producer = producer
         self._tools = tools
-        self._delegate = delegate
-        self._limits = limits
         self._plan_store_factory = plan_store_factory
         self._turn_factory = turn_factory
         self._answer_messages = answer_messages
 
-    async def run(self, request: MainTurnRequest, *, turn: AgentTurn | None = None) -> MainTurnOutcome:
-        """推进一次主回合；计划成功交付时保存用户可读计划版并返回其引用。"""
+    async def run(self, request: MainTurnRequest, *, turn: GovernedTurnRunner | None = None) -> MainTurnOutcome:
+        """推进一次主回合；计划成功交付时返回原生 ``Planning`` 保存的计划引用。"""
 
         mode = request.mode
-        effective_turn = turn
-        if effective_turn is None and self._turn_factory is not None:
-            effective_turn = self._turn_factory(request)
-        if effective_turn is None:
-            # 未注入模型回合端口：零模型调用、零成果（不伪造回合）。
+        plan_store: PlanStore | None = None
+        if mode is Mode.PLAN and self._plan_store_factory is not None:
+            plan_store = self._plan_store_factory(request.identity)
+        runner = turn
+        if runner is None and self._turn_factory is not None:
+            runner = self._turn_factory(request, plan_store, self._tools)
+        if runner is None:
+            # 未注入模型端口：零模型调用、零成果（不伪造回合）。
             raise AgentServiceError(
                 AgentErrorCode.POLICY_DENIED,
                 "main turn model port not wired",
                 request.identity.execution_id,
             )
-        loop = ExecutionLoop(
-            identity=request.identity,
-            mode=mode,
-            turn=effective_turn,
-            producer=self._producer,
-            tools=self._tools,
-            # 讨论/计划一律不注入委派端口（零叶子派发，契约 §4.1）。
-            delegate=self._delegate if mode is Mode.EXECUTE else None,
-            limits=self._limits,
-            read_tool_names=request.read_tool_names,
-            plan_tool_names=request.plan_tool_names,
-            # 讨论直答入会话历史（非轮绑定成果）；执行模式仍走轮绑定成果保存。
-            answer_messages=self._answer_messages if mode is Mode.DISCUSS else None,
-            depth=0,
-        )
-        outcome = await loop.run()
-        if outcome.state is LoopRunState.CLARIFIED:
+        result = await runner()
+        if result.clarification is not None:
             # 澄清终态无成果，也不存在可保存的计划版（不伪造计划/直答）。
-            return MainTurnOutcome(outcome=outcome, clarification=outcome.clarification)
-        if mode is not Mode.PLAN:
-            return MainTurnOutcome(outcome=outcome)
-        return MainTurnOutcome(outcome=outcome, plan_reference=await self._save_plan(request, outcome))
-
-    async def _save_plan(self, request: MainTurnRequest, outcome: LoopRunOutcome) -> PlanReference | None:
-        """把计划回合的结构化步骤保存为可读计划版；未给出或非法步骤即不保存。
-
-        模型提案先按既有 ``decode_plan_proposal`` 严格校验（结构版本/键集/步骤
-        身份/重复 id），校验失败不写计划版——空计划与非法计划都不得冒充「已确认
-        计划」（R21）；执行模式首问因此得到 ``PLAN_UNAVAILABLE`` 而非伪派发。
-        """
-
-        factory = self._plan_store_factory
-        if factory is None:
-            logger.info("[MainTurn] plan store not wired; readable plan saved without executable reference")
-            return None
-        # 计划模式不产出轮绑定成果：结构化步骤直接来自终态（``unsaved_structured_fields``）；
-        # 澄清终态两项皆空 → 不保存计划版（也不伪造空计划）。
-        structured_fields = (
-            outcome.result.structured_fields if outcome.result is not None else outcome.unsaved_structured_fields
+            outcome = LoopRunOutcome(
+                state=LoopRunState.CLARIFIED,
+                result=None,
+                turns=1,
+                tool_calls=0,
+                delegations=0,
+                clarification=result.clarification,
+            )
+            return MainTurnOutcome(outcome=outcome, clarification=result.clarification)
+        if mode is Mode.PLAN:
+            # 计划步骤已由原生 ``Planning`` 写入计划存储：非空计划项 + 递增 revision 才算确认。
+            plan_items = await plan_store.get_items() if plan_store is not None else []
+            revision = getattr(plan_store, "revision", 0)
+            if not plan_items or not isinstance(revision, int) or isinstance(revision, bool) or revision < 1:
+                raise AgentServiceError(
+                    AgentErrorCode.OPERATION_UNKNOWN,
+                    "empty plan steps",
+                    request.identity.execution_id,
+                )
+            plan_reference = PlanReference(execution_id=request.identity.execution_id, plan_revision=revision)
+            outcome = LoopRunOutcome(state=LoopRunState.PLANNED, result=None, turns=1, tool_calls=0, delegations=0)
+            return MainTurnOutcome(outcome=outcome, plan_reference=plan_reference)
+        # 讨论直答：作为 assistant 公开消息入会话历史（非轮绑定成果）。
+        text = result.text if isinstance(result.text, str) else ""
+        if not text.strip():
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "empty main turn answer",
+                request.identity.execution_id,
+            )
+        if self._answer_messages is None:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                "discussion answer message store not wired",
+                f"{request.identity.user_scope}/{request.identity.execution_id}",
+            )
+        await self._answer_messages.record(identity=request.identity, text=text)
+        outcome = LoopRunOutcome(
+            state=LoopRunState.ANSWERED,
+            result=None,
+            turns=1,
+            tool_calls=0,
+            delegations=0,
+            # 记录成功即答复已确认落库；结论区据此展示，不从内存另造文本。
+            discussion_answer_text=text,
         )
-        if structured_fields is None:
-            return None
-        steps = plan_steps_from_structured_fields(structured_fields)
-        if not steps:
-            logger.info("[MainTurn] no plan steps produced; plan version not saved")
-            return None
-        if not _plan_steps_validated(steps, execution_id=request.identity.execution_id):
-            return None
-        store: PlanProposalStore = factory(request.identity)
-        await store.set_items(_harness_plan_items(steps))
-        return PlanReference(execution_id=request.identity.execution_id, plan_revision=store.revision)
+        return MainTurnOutcome(outcome=outcome)
 
 
 def _plan_failure_cause(exc: Exception) -> str:
@@ -661,36 +859,6 @@ def _plan_failure_cause(exc: Exception) -> str:
     if isinstance(exc, AgentServiceError):
         return exc.code.value
     return type(exc).__name__
-
-
-def _plan_steps_validated(steps: tuple[PlanItemSnapshot, ...], *, execution_id: str) -> bool:
-    """模型计划提案的严格 wire 往返校验（复用 ``decode_plan_proposal``，失败不落库）。"""
-
-    try:
-        wire = normalize_plan_proposal(PlanProposal(execution_id=execution_id, plan_revision=1, items=steps))
-        decode_plan_proposal(decode_json_doc(wire), execution_id=execution_id)
-    except AgentValidationError as exc:
-        logger.warning("[MainTurn] model plan proposal rejected by strict decode: %s", exc.code)
-        return False
-    return True
-
-
-def _harness_plan_items(steps: tuple[PlanItemSnapshot, ...]) -> list[Any]:
-    """步骤快照 → Harness ``PlanItem``（只做形状转换，不改内容/顺序）。"""
-
-    from pydantic_ai_harness.planning import PlanItem, TaskStatus
-
-    return [
-        PlanItem(
-            id=step.id,
-            content=step.content,
-            status=TaskStatus(step.status),
-            active_form=step.active_form,
-            parent_id=step.parent_id,
-            depends_on=list(step.depends_on),
-        )
-        for step in steps
-    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1070,16 +1238,8 @@ class MainTurnIntake:
         question_text = decision.text
         if not isinstance(question_text, str) or not question_text:
             return None
-        payload = decode_json_doc(decision.structured_fields or "{}")
-        section = payload if isinstance(payload, dict) else {}
-        raw_options = section.get(CLARIFICATION_OPTIONS_KEY)
-        options = (
-            tuple(item for item in raw_options if isinstance(item, str) and item.strip())
-            if isinstance(raw_options, list)
-            else ()
-        )
-        raw_impact = section.get(CLARIFICATION_IMPACT_KEY)
-        impact = raw_impact if isinstance(raw_impact, str) else ""
+        options = decision.options
+        impact = decision.impact
         typed_saver = cast(Callable[..., Any], saver)
         fact = await typed_saver(
             SaveClarificationDecisionRequest(

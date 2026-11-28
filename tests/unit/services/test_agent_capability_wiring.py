@@ -17,10 +17,11 @@ import pytest
 
 from core.agent_types import Mode
 from core.model_management_types import ExecutionSnapshot
-from services.agent_service.capabilities import ResearchBoundary, evaluate_research_boundary
+from services.agent_service.capabilities import ResearchAdmissionGuard, evaluate_research_boundary
 from services.agent_service.capability_wiring import (
     BOUNDARY_HOST_WIRED,
     build_leaf_boundary,
+    build_leaf_request_capabilities,
     resolve_leaf_context_window,
     resolve_leaf_context_windows,
     resolve_leaf_tokenizer_model,
@@ -186,7 +187,7 @@ class TestBuildLeafBoundary:
             scenario_id="agent_research",
         )
 
-        assert isinstance(boundary, ResearchBoundary)
+        assert isinstance(boundary, ResearchAdmissionGuard)
         policy = await boundary.policy_provider(cast(Any, SimpleNamespace(deps=_deps())))
         assert policy.mode is Mode.EXECUTE
         assert policy.allowed_tool_names == frozenset()
@@ -217,3 +218,119 @@ class TestBuildLeafBoundary:
 
     def test_boundary_host_is_wired(self) -> None:
         assert BOUNDARY_HOST_WIRED is True
+
+
+class TestBuildLeafRequestCapabilities:
+    """S3：严格按 2.77.0 钩子序装配原生能力（窗口未知不猜默认窗口）。"""
+
+    def test_known_window_assembles_full_native_stack(self) -> None:
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        names = [type(capability).__name__ for capability in capabilities]
+
+        assert names[0] == "ResearchAdmissionGuard"
+        assert "PrepareTools" in names
+        assert "PruneToolResults" in names
+        assert {
+            "FileUnderstanding",
+            "TieredCompaction",
+            "ClampOversizedMessages",
+            "CompactOnRequest",
+            "ContextWindowGate",
+            "OverflowCompactionBridge",
+        } <= set(names)
+
+    def test_unknown_window_skips_compaction_and_window_gate(self) -> None:
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(connections=()), scenario_id="agent_research", model=TestModel()
+        )
+
+        assert [type(capability).__name__ for capability in capabilities] == [
+            "ResearchAdmissionGuard",
+            "PrepareTools",
+            "PruneToolResults",
+        ]
+
+    def test_capabilities_sort_to_declared_hook_order(self) -> None:
+        """按 SDK 实际排序校验钩子序（不仅断言 get_ordering 字段）。"""
+
+        from pydantic_ai.capabilities._ordering import sort_capabilities
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+
+        names = [type(capability).__name__ for capability in sort_capabilities(list(capabilities))]
+
+        assert names[0] == "ResearchAdmissionGuard"
+        assert names[-1] == "OverflowCompactionBridge"
+        assert names.index("FileUnderstanding") < names.index("ContextWindowGate")
+
+    def test_custom_research_summary_config_reaches_compaction(self) -> None:
+        from pydantic_ai.models.test import TestModel
+
+        from services.agent_service.capabilities import SummaryRequestWindowGuard
+
+        prompt = "自定义摘要模板\n\n<messages>\n{messages}\n</messages>"
+        capabilities = build_leaf_request_capabilities(
+            _Dao(),
+            snapshot=_snapshot(),
+            scenario_id="agent_research",
+            model=TestModel(),
+            summary_keep_messages=9,
+            summary_prompt=prompt,
+        )
+        tiered = cast(
+            Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
+        )
+        summarizer = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "SummarizingCompaction"))
+
+        assert summarizer.summary_prompt == prompt
+        assert summarizer.keep_messages == 9
+        guards = [item for item in summarizer.summarization_capabilities if isinstance(item, SummaryRequestWindowGuard)]
+        assert len(guards) == 1
+        assert guards[0].window_tokens == 8192
+
+    def test_invalid_custom_prompt_falls_back_to_default(self) -> None:
+        from pydantic_ai.models.test import TestModel
+
+        from core.prompt_base import RESEARCH_SUMMARY_PROMPT_DEFAULT
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(),
+            snapshot=_snapshot(),
+            scenario_id="agent_research",
+            model=TestModel(),
+            summary_prompt="missing placeholder",
+        )
+        tiered = cast(
+            Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
+        )
+        summarizer = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "SummarizingCompaction"))
+
+        assert summarizer.summary_prompt == RESEARCH_SUMMARY_PROMPT_DEFAULT
+
+    def test_summary_disabled_keeps_only_file_understanding_and_gate(self) -> None:
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(),
+            snapshot=_snapshot(),
+            scenario_id="agent_research",
+            model=TestModel(),
+            summary_enabled=False,
+        )
+
+        assert [type(capability).__name__ for capability in capabilities] == [
+            "ResearchAdmissionGuard",
+            "PrepareTools",
+            "PruneToolResults",
+            "FileUnderstanding",
+            "ContextWindowGate",
+        ]

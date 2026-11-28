@@ -332,10 +332,9 @@ summary 必须像交易界面的核心提示，尽量包含"是否可参与 + �
 }
 
 
-# 研究长上下文摘要 Prompt 默认资产（W-18；与 W-10 压缩模块对齐）。
-# 正文与 ``services/agent_service/context_compaction.py`` 的摘要 Prompt 逐字一致：
-# 该模块是运行期唯一消费者（本模块不反向依赖 services），设置页据此提供
-# 「默认资产只读 + 可编辑 + 恢复默认」，单测守护两者不漂移。
+# 研究长上下文摘要 Prompt 默认资产（W-18；设置页「默认资产只读 + 可编辑 + 恢复默认」）。
+# 运行期压缩改用原生 ``SummarizingCompaction``（S3），本资产是设置页默认值，并经
+# ``capability_wiring`` 注入原生压缩（用户自定义值同样在此校验）；本模块不反向依赖 services。
 RESEARCH_SUMMARY_PROMPT_DEFAULT = """\
 下面这段对话将被你的摘要替代，请承载继续任务所需的全部信息。
 
@@ -358,6 +357,13 @@ RESEARCH_SUMMARY_PROMPT_DEFAULT = """\
 <messages>
 {messages}
 </messages>"""
+
+# 研究长上下文摘要的系统指令默认资产（与上面 Prompt 同属 W-18 摘要资产；S3 起
+# 由原生 ``SummarizingCompaction(instructions=...)`` 消费）。
+RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT = (
+    "你是本地投研桌面应用的上下文摘要助手。目标是用一份可继续工作的摘要替代较早的对话历史，"
+    "必须保留继续任务所需的全部事实，不要复述已完成动作。"
+)
 
 
 def _clean_rules(text: str | None) -> str:
