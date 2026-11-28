@@ -39,7 +39,7 @@ GitHub Actions 双平台验证 (`.github/workflows/ci_cd.yml`)，PR/主干质量
 >
 > **requirements 机器人协作规则（依赖升级期间）**：main 上 `requirements-drift` 检出漂移后由 `update-requirements` 创建 `chore/auto-requirements-sync` PR（PR 阶段只检测、不创建）。依赖全量升级的各 Phase PR 在途期间，该 bot PR 只读不改：若其 diff 与本 Phase 目标版本一致，先合入 bot PR 再 rebase 本 PR；否则关闭该 bot PR，待 Phase 合并后由 bot 重新生成。任何 Phase PR 合并后须复跑 `requirements-drift`（上游当日发版会使 main 变红），变红时按同一规则处理，不得在业务 PR 中顺带升级无关包。
 
-> **Python 运行时矩阵**：完整测试矩阵（Code Quality & Tests、Windows Unit、Windows E2E、Windows Build 等）与发布产物统一使用 Python `3.14`；`pyproject.toml` 的 `requires-python` 仍为 `>=3.13`（源码安装下界），由 `lint-fast-313` job 守护（`CI Gate` 校验其 `needs.lint-fast-313.result`，不允许 skipped）；该 job 仅做 ruff 静态解析检查，不代表 3.13 运行时业务支持。编译型依赖已取证：`psycopg2-binary` 有 cp314 Windows 轮子；`llama-cpp-python` PyPI 仅发源码包（上游已声明 Python 3.14 支持），CI 在 windows-latest / ubuntu-latest 以 MSVC / CMake 源码构建。不升 Python 3.15（`litellm` 声明 `Requires-Python <3.15`）。
+> **Python 运行时矩阵**：完整测试矩阵（Code Quality & Tests、Windows Unit、Windows E2E、Windows Build 等）与发布产物统一使用 Python `3.14`；`pyproject.toml` 的 `requires-python` 仍为 `>=3.13`（源码安装下界），由 `lint-fast-313` job 守护（`CI Gate` 校验其 `needs.lint-fast-313.result`，不允许 skipped）；该 job 仅做 ruff 静态解析检查，不代表 3.13 运行时业务支持。编译型依赖已取证：`psycopg2-binary` 有 cp314 Windows 轮子；`llama-cpp-python` PyPI 仅发源码包（上游已声明 Python 3.14 支持），CI 在 windows-latest / ubuntu-latest 以 MSVC / CMake 源码构建。暂不升级 Python 3.15/3.16：`litellm 1.111.0` 声明 `Requires-Python >=3.10,<3.16`（3.16 受上游限制），3.15 升级需另行立项验证。
 
 ### 版本发布流程与 Release 管理
 
