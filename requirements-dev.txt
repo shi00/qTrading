@@ -24,6 +24,7 @@ anyio==4.16.0
     # via
     #   httpx
     #   httpx2
+    #   litellm
     #   mcp
     #   openai
     #   py-key-value-aio
@@ -147,13 +148,14 @@ fastmcp==4.2.6
     #   flet-mcp
 fastmcp-slim==4.2.6
     # via fastmcp
-fastuuid==0.14.0
+fastuuid==0.14.0 ; python_full_version < '3.15'
     # via litellm
 filelock==4.2.9
     # via
     #   astockscreener (pyproject.toml)
     #   cachecontrol
     #   huggingface-hub
+    #   litellm
 flet==1.1.0
     # via
     #   astockscreener (pyproject.toml)
@@ -221,7 +223,9 @@ httpx2==2.16.2
 httpx2-jsfetch==1.0 ; sys_platform == 'emscripten'
     # via httpx2
 huggingface-hub==2.4.0
-    # via tokenizers
+    # via
+    #   litellm
+    #   tokenizers
 hyperframe==6.1.0
     # via h2
 hypothesis==6.170.15
@@ -287,7 +291,7 @@ korean-lunar-calendar==0.4.0
     # via exchange-calendars
 license-expression==30.4.4
     # via cyclonedx-python-lib
-litellm==1.103.10
+litellm==1.111.0
     # via astockscreener (pyproject.toml)
 llama-cpp-python==0.3.36
     # via astockscreener (pyproject.toml)
@@ -342,7 +346,9 @@ oauthlib==4.0.1
     #   astockscreener (pyproject.toml)
     #   flet
 openai==2.54.0
-    # via litellm
+    # via
+    #   astockscreener (pyproject.toml)
+    #   litellm
 openapi-pydantic==0.6.0
     # via fastmcp-slim
 openpyxl==3.1.5
@@ -361,6 +367,7 @@ packaging==26.3
     # via
     #   fastmcp-slim
     #   huggingface-hub
+    #   litellm
     #   pip-audit
     #   pip-requirements-parser
     #   pytest
@@ -523,6 +530,7 @@ pyyaml==6.0.3
     #   fastmcp-slim
     #   huggingface-hub
     #   jsonschema-path
+    #   litellm
     #   pydantic-ai-harness
 readerwriterlock==1.0.10
     # via astockscreener (pyproject.toml)
@@ -633,6 +641,7 @@ typing-extensions==4.16.0
     #   fastapi
     #   fastmcp-slim
     #   huggingface-hub
+    #   litellm
     #   llama-cpp-python
     #   mcp
     #   mcp-types

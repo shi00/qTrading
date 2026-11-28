@@ -29,9 +29,15 @@ datas += collect_data_files("flet_code_editor")
 # 运行时通过 cons.get_calendar() 等函数读取，PyInstaller 静态分析无法发现，全收集（8 文件）。
 datas += collect_data_files("akshare")
 # litellm 启动时读取包根目录 JSON 数据文件（model_prices_and_context_window_backup.json 等）。
-# NOTE(lazy): 只收集根目录 .json，不收集 proxy/llms 等子目录资源. ceiling: litellm 根目录 .json 文件. upgrade: litellm 升级后若运行时报 FileNotFoundError，需扩展收集范围（rglob 或 collect_data_files）.
+# litellm 1.111+ 在 litellm_core_utils/tokenizers/ 新增 deepseek_tokenizer.json，
+# token_counter 对默认 deepseek 模型会读取；静态分析无法发现，需显式收集（约 4MB）。
+# NOTE(lazy): 只收集根目录 .json 与 litellm_core_utils/tokenizers/*.json，不收集 proxy/integrations 等未用子目录资源. ceiling: 根目录 JSON + 内置分词器 JSON. upgrade: litellm 升级后若运行期读取新 JSON 资源报 FileNotFoundError，需扩展 includes.
 _litellm_pkg_path = Path(get_package_paths("litellm")[1])
 datas += [(str(f), "litellm") for f in _litellm_pkg_path.iterdir() if f.is_file() and f.suffix == ".json"]
+datas += [
+    (str(f), os.path.join("litellm", "litellm_core_utils", "tokenizers"))
+    for f in (_litellm_pkg_path / "litellm_core_utils" / "tokenizers").glob("*.json")
+]
 
 hiddenimports = [
     # alembic/env.py 以数据文件形式打包、由 alembic 运行时动态加载，
@@ -53,6 +59,9 @@ hiddenimports = [
     "tushare",
     "akshare",
     "litellm",
+    # litellm 1.111+ 的 Rust 原生分词/计价扩展（约 66MB，utils.py 静态导入，
+    # 但为避免懒加载路径漏检，显式声明）；缺失会静默回退纯 Python 分词。
+    "litellm.rust_bridge._native",
     "apscheduler",
     "keyring",
     "cryptography",
