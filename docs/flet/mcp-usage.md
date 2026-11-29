@@ -129,6 +129,30 @@ flet-mcp 返回的是 **api.json 中版本特定的 Flet 官方 API 信息**（�
 
 `format="json"` 返回结构化字典（程序化消费用）。
 
+### 3.6 内省工具（模块 / 类 / 枚举级存在性核验）
+
+§3.2 的六个 MCP 工具以**单个符号**为中心（`get_api` 返回某符号的完整参考）。此外 `flet_mcp.api_store.ApiStore` 还提供四个**进程内内省方法**，以**模块 / 类 / 枚举**为中心回答「该模块导出什么、构造器接受哪些参数、哪些属性可设置、枚举有哪些成员」，用于 CLAUDE.md §1.10「禁止臆造 API」中 MCP 工具不便直接回答的结构性核验。
+
+> **重要边界**：这四项**不是 MCP 工具**（当前 flet-mcp 经 MCP 协议暴露的工具仍为 §3.2 所列六项），只能在锁定版本的 Python 环境内直接调用 `ApiStore` 方法（与 §6 的 `ApiStore.get(...)` 同款方式）。它们与 `get_api` 同源（同一 `api.json` 快照）。
+
+| 方法 | 签名 | 回答的问题 | 拦截的臆造类型 |
+|------|------|-----------|---------------|
+| `module_exports` | `(module) -> frozenset[str] \| None` | 模块（`flet` / `flet.canvas` / `flet_charts` …）导出的全部公开名（含子模块） | 写出该模块并不导出的 `ft.SomeWidget`，或误以为符号在本模块而非其他子包 |
+| `init_params` | `(module, cls) -> frozenset[str] \| None` | `module.cls(...)` 接受的关键字参数；返回 `None` 表示还接受 `**kwargs` 或并非 `module` 导出的类 | 构造参数名臆造（如误传不存在的参数），运行期静默失效 |
+| `settable_attrs` | `(module, cls) -> frozenset[str] \| None` | 控件 dataclass「赋值会生效」的属性：构造关键字 + `init=False` 字段 + 可写属性；非 dataclass 返回 `None` | 把「只能构造时传」的字段当可写属性在运行期赋值 |
+| `module_enum_members` | `(module, enum) -> frozenset[str] \| None` | 枚举 `module.enum` 的成员名（含 `Icons` / `CupertinoIcons` 等图标集） | 臆造枚举成员（大枚举仍优先用 `search_enum_members` 按概念检索） |
+
+**调用方式**（示例，实测于当前锁定版本）：
+
+```python
+python -c "from flet_mcp.api_store import ApiStore; s=ApiStore(); print('DataTable' in (s.module_exports('flet') or set())); print('build_rows_on_demand' in (s.init_params('flet','DataTable') or set())); print('build_rows_on_demand' in (s.settable_attrs('flet','DataTable') or set()))"
+# 输出: True / True / True
+```
+
+**与 §3.2 的分工**：`get_api` 回答「这个符号长什么样」（事件、方法、docstring）；四个内省方法回答「这个模块/类/枚举有没有这个名/参数/属性」。二者结论冲突时以 `get_api` 的完整条目为准，并按 §4 回写 `api-verification-template.md`。
+
+**边界**：同 §2 分流表，这些方法只覆盖 Flet 官方包符号。项目自建 hook（如 [`ui/hooks.py`](../../ui/hooks.py) 的 `use_viewmodel`）不在 `exports` 记录中，`module_exports` 返回 `None` **不**意味着该符号应删除，仍须查本地实现与项目契约。
+
 ## 4. 验证记录沉淀
 
 通过 flet-mcp 验证的 API，若属于以下情况，应按 [`api-verification-template.md`](./api-verification-template.md) 模板沉淀记录：
@@ -193,4 +217,4 @@ venv/Scripts/python.exe -c "from flet_mcp import mcp; mcp.run()"
 
 **结论**：§3.2 工具清单签名准确，§3.3 场景 1/2 示例返回值与文档描述一致。§3.1 启动命令 `python -c "from flet_mcp import mcp; mcp.run()"` 验证可用（2026-07-24 补充；2026-09-19 于 flet/flet-mcp 1.0 实际锁定版本下复验通过：服务器 `mcp.name == flet-mcp` 可加载、`Dropdown.on_select` 事件存在、`Icons.DELETE/ARROW_BACK` 成员存在；2026-09-23 于 flet/flet-mcp 最新锁定版本（见 `pyproject.toml`，1.0 系列 patch）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown')` 的 events 含 `on_select`、`enum_has_member(Icons.DELETE/ARROW_BACK)` 均 True，patch 升级无 API 漂移；2026-10-29 于 flet/flet-mcp 1.0 系列下一 patch 版本（升级批次 D6.3，版本见 `pyproject.toml`）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown', query='on_select')` 的 events 仅含 `on_select`、`enum_member_names('Icons')` 含 `DELETE`/`ARROW_BACK`，工具签名与本节描述一致；2026-11-29 于 flet/flet-mcp 1.1 系列 patch 版本（版本以 `pyproject.toml` 为准）下复验通过：`mcp.name == flet-mcp`、`ApiStore.get('Dropdown', query='on_select')` 的 events 仅含 `on_select`、`enum_member_names('Icons')` 含 `DELETE`/`ARROW_BACK`，工具签名与本节描述一致）。
 
-**复验触发器**：flet-mcp 包版本变化 / flet 主包版本变化 / fastmcp 版本变化（间接依赖，未显式锁定）/ mcp-usage.md §3.1、§3.2、§3.3 或 §5 修改时，应按上述命令重新执行 smoke test 并更新本节记录。
+**复验触发器**：flet-mcp 包版本变化 / flet 主包版本变化 / fastmcp 版本变化（间接依赖，未显式锁定）/ mcp-usage.md §3.1、§3.2、§3.3、§3.6 或 §5 修改时，应按上述命令重新执行 smoke test 并更新本节记录。
