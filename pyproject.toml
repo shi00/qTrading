@@ -29,6 +29,7 @@ dependencies = [
     "flet-desktop==1.1.4",
     "flet-charts==1.1.4",
     "flet-code-editor==1.1.4",
+    "flet-datatable2==1.1.4",  # DataTable2 虚拟化表格（P3 替换自研 PaginatedTable）；版本须与 flet 1.1.4 兼容
     # D6.2 已解除（2026-11-06）：flet-web 1.1.0 已不再传 openapi_prefix，全量 E2E 在
     # fastapi 0.144 / 0.145 / 0.162 三组环境均全绿（59 passed / 2 skipped），故移除临时上界。
     # 仍显式声明下界（取自 flet-web 的 fastapi>=0.115.12），使 requirements*.txt 继续锁定

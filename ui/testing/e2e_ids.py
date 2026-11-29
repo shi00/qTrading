@@ -110,7 +110,7 @@ class _ScreenerIds:
         """生成行内「详情」按钮 anchor（ft.TextButton，AnchorKind=INTERACTIVE）。
 
         「详情」动作列入口作为**独立** anchor：与行 anchor（``result_row``）语义分离，
-        位于行 anchor 子树之外（兄弟节点，见 virtual_table 模块 docstring），
+        位于行 anchor 子树之外（兄弟节点，见 datatable2_table 模块 docstring），
         使行 anchor 与行内交互控件的语义/命中区域互不覆盖。
         TextButton 为 Flet 原生 Button 系列，AnchorKind 取 INTERACTIVE 以标注可交互语义
         （identifier 路径下与 COMPLEX 定位方式一致：identifier 节点自身 bbox）。

@@ -40,7 +40,7 @@ from ui.components.flet_type_helpers import (
 from ui.components.state_views import EmptyState, ErrorState
 from ui.components.toast_manager import open_export_folder
 from ui.cache_cleared_state import get_cache_cleared_state
-from ui.components.virtual_table import PaginatedTable
+from ui.components.datatable2_table import DataTable2Table as PaginatedTable
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, get_observable_state
 from ui.testing.anchor import anchored

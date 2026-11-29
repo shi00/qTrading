@@ -25,6 +25,8 @@ datas += collect_data_files("flet")
 # 返回 0 个文件（包内仅 __init__.py / code_editor.py / types.py），该行退化为无副作用防御性收集：
 # 保留以兼容未来版本重新附带资源，每次 Flet 升级后复核返回值即可（D6.3 复核记录）。
 datas += collect_data_files("flet_code_editor")
+# flet-datatable2 可能内含 Flutter 侧资源，静态分析无法发现，须显式收集。
+datas += collect_data_files("flet_datatable2")
 # akshare 包内数据文件（calendar.json 交易日历 + 5 个加密/解密 .js + 1 个 .zip + 1 个 .json），
 # 运行时通过 cons.get_calendar() 等函数读取，PyInstaller 静态分析无法发现，全收集（8 文件）。
 datas += collect_data_files("akshare")
@@ -49,6 +51,7 @@ hiddenimports = [
     "flet_desktop",
     "flet_charts",
     "flet_code_editor",
+    "flet_datatable2",
     "pandas",
     "polars",
     "pyarrow",

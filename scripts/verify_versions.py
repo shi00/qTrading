@@ -8,7 +8,9 @@ Checks:
    版本字面量表格行（精确 / 通配均禁止；ADR-0017 Errata 2026-11-24）。
 5. No empty markdown links ]() in README.md
 6. CLAUDE.md reference-style pointers (见 `xxx.py`) target existing files
-7. Flet 四包（flet / flet-desktop / flet-charts / flet-code-editor）版本一致性
+7. Flet 五包（flet / flet-desktop / flet-charts / flet-code-editor / flet-datatable2）
+   版本一致性；并校验 dev 依赖 ``flet-mcp==X`` 与 flet 主包同版本（api.json 按版本生成，
+   须锁步对齐，CLAUDE.md §1.10）
 8. Sidecar 版本一致性：Cargo.toml [package].version / pyproject.toml [tool.qtrading.sidecar] /
    src/protocol.rs PROTOCOL_VERSION 三方对齐（pg_plan §15.5 AI-12）；
    可选 ``--check-sidecar-binary`` 启用四方校验（调用 sidecar version --json）。
@@ -262,23 +264,28 @@ def check_claude_references() -> list[str]:
 
 
 def check_flet_version_consistency() -> list[str]:
-    """Check 7: flet / flet-desktop / flet-charts / flet-code-editor 四包版本一致。
+    """Check 7: Flet 五包版本一致 + flet-mcp 与 flet 主包锁步对齐。
 
-    pyproject.toml [project.dependencies] 中四包格式为 "flet==X.Y.Z" 等。
-    四包必须锁定同一版本（flet-charts 自 V1 拆包后需与 flet 主包同步升级，
-    flet-code-editor 为代码编辑器控件包，同样须与 flet 主包同步升级）。
+    pyproject.toml [project.dependencies] 中五包格式为 "flet==X.Y.Z" 等（行尾允许注释）。
+    五包必须锁定同一版本（flet-charts 自 V1 拆包、flet-code-editor 为编辑器控件包、
+    flet-datatable2 为虚拟化表格包，均须与 flet 主包同步升级）。
+    另校验 [project.optional-dependencies].dev 中的 ``flet-mcp==X``：flet-mcp 的 api.json
+    按 flet 版本生成，版本不一致时 ``get_api`` 结论不具权威性（CLAUDE.md §1.10）。
     """
     errors: list[str] = []
+    packages = ("flet", "flet-desktop", "flet-charts", "flet-code-editor", "flet-datatable2")
     with open(PYPROJECT_PATH, "rb") as f:
         cfg = tomllib.load(f)
     deps = cfg.get("project", {}).get("dependencies", [])
     versions: dict[str, str] = {}
     for entry in deps:
-        for pkg in ("flet", "flet-desktop", "flet-charts", "flet-code-editor"):
-            m = re.match(rf"^{re.escape(pkg)}==(\S+)$", entry.strip())
+        # 行尾注释（如 "flet-datatable2==1.1.4",  # ...）不参与版本串匹配
+        spec = str(entry).split("#", 1)[0].strip()
+        for pkg in packages:
+            m = re.match(rf"^{re.escape(pkg)}==(\S+)$", spec)
             if m:
                 versions[pkg] = m.group(1)
-    missing = [pkg for pkg in ("flet", "flet-desktop", "flet-charts", "flet-code-editor") if pkg not in versions]
+    missing = [pkg for pkg in packages if pkg not in versions]
     if missing:
         errors.append(f"pyproject.toml missing flet packages: {', '.join(missing)}")
         return errors
@@ -286,6 +293,20 @@ def check_flet_version_consistency() -> list[str]:
     if len(unique) > 1:
         details = ", ".join(f"{pkg}={ver}" for pkg, ver in versions.items())
         errors.append(f"flet version mismatch: {details}")
+
+    # dev 依赖 flet-mcp 必须与 flet 主包同版本（api.json 版本特定）
+    dev_deps = cfg.get("project", {}).get("optional-dependencies", {}).get("dev", [])
+    flet_mcp_ver: str | None = None
+    for entry in dev_deps:
+        spec = str(entry).split("#", 1)[0].strip()
+        m = re.match(r"^flet-mcp==(\S+)$", spec)
+        if m:
+            flet_mcp_ver = m.group(1)
+            break
+    if flet_mcp_ver is None:
+        errors.append("pyproject.toml [project.optional-dependencies].dev missing 'flet-mcp==<version>' pin")
+    elif flet_mcp_ver != versions["flet"]:
+        errors.append(f"flet-mcp version mismatch: dev flet-mcp={flet_mcp_ver} != flet={versions['flet']}")
     return errors
 
 

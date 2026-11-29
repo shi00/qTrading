@@ -12,7 +12,7 @@ import pytest
 
 from core.i18n import Message
 from strategies.attribution import ATTRIBUTION_COLUMN
-from ui.components.virtual_table import next_sort_state
+from ui.components.datatable2_table import next_sort_state
 from ui.viewmodels.screener_view_model import (
     RealtimeSnapshot,
     ScreenerViewModel,

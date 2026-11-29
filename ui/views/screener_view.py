@@ -44,7 +44,7 @@ from ui.components.state_views import EmptyState
 from ui.components.stock_detail_dialog import StockDetailDialog
 from ui.components.toast_manager import open_export_folder
 from ui.components.unit_format import column_header_unit, format_metadata_cell
-from ui.components.virtual_table import PaginatedTable
+from ui.components.datatable2_table import DataTable2Table as PaginatedTable
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, translate_strategy_name, get_observable_state
 from ui.pubsub_topics import TOPIC_NAVIGATE

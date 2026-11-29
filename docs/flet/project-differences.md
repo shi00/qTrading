@@ -246,6 +246,17 @@ return ft.Column(
 
 **已验证**：方案 D 在项目锁定 Flet 版本下 E2E 回归全绿（`test_screener_flow` / `test_data_explorer` / `test_screener_to_backtest`）。反例（Inner Column 误加 `expand=True` 曾导致主轴/交叉轴混淆，见 §4.8）。
 
+### 4.12 DataTable2 适配层（P3）
+
+自研 `PaginatedTable` 已由 `ui/components/datatable2_table.py::DataTable2Table` 全面替换（公开参数契约保持不变）。适配层基于 `flet-datatable2`，其渲染语义与旧自研表不同，升级或改动表格时必须按下列契约核对：
+
+- **行 anchor 落在首列 DataCell**：`DataRow2` 无整行 Control 包裹，行 anchor 只能包裹首列 `DataCell` 内容（bbox 为首列文本节点，点击仍命中行 `on_tap`）。
+- **hover 由 `DataRow2.color` 承载**：`flet-datatable2` 无行级 `on_hover` 回调，hover 高亮经 `DataRow2.color` 的 `ControlState.HOVERED` 状态色实现（行级 `color` 会覆盖表级 `data_row_color`，故斑马底色与 hover 色须同时在行级声明）。
+- **列宽拖拽把手渲染在 `DataColumn2.label` 内**：表头 label 结构为 `Container > Row[排序区, 6px 把手]`，把手 `exclude_from_semantics=True`，不生成额外语义节点污染 E2E selector。
+- **sticky header 由 `fixed_top_rows=1` 原生实现**：不再自建 Header + BodyClip 分层。
+- **空列定义降级为空 Container**：空列的表在 Flutter 端不构成合法控件树（会让视图挂载失败），无列定义时必须返回空 `Container` 而非 `DataTable2`。
+- **`flet-datatable2` 与 `flet` 版本强绑定**：适配层依赖 `DataTable2` 的 V1 API 行为，`flet-datatable2` 必须与 `flet` 主包同版本锁定（版本一致性由 `scripts/verify_versions.py` 守护）。
+
 ---
 
 ## 5. R16 UI 阻塞红线
