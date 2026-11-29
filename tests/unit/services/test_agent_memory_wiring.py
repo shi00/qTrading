@@ -91,12 +91,19 @@ class TestClearUserMemory:
         assert calls == [(engine, "scope-a")]
 
     async def test_unbound_engine_refuses_to_report_cleared(self) -> None:
-        services = AgentMemoryServices(prefix_deleter=lambda _engine, _scope: 0)
+        calls: list[str] = []
+
+        def _delete(_engine: Any, scope: str) -> int:
+            calls.append(scope)
+            return 0
+
+        services = AgentMemoryServices(prefix_deleter=_delete)
 
         with pytest.raises(AgentServiceError) as excinfo:
             await services.clear_user_memory("scope-a")
 
         assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+        assert calls == []
 
     @pytest.mark.parametrize("user_scope", ["", "../escape", "bad scope"])
     async def test_invalid_scope_is_rejected_without_delete(self, user_scope: str) -> None:

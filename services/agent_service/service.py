@@ -1802,7 +1802,7 @@ class AgentService:
         """
 
         self._require_open("clear_user_memory")
-        label = f"{user_scope}/memory"
+        label = f"{user_scope}/clear_memory"
         if not isinstance(user_scope, str) or not user_scope:
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", label)
         if not confirmed:

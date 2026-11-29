@@ -135,7 +135,7 @@ class AgentMemoryServices:
                 （``CONFIG_UNAVAILABLE``，未就绪宿主不得声称已清除）。
         """
 
-        label = f"{user_scope}/memory"
+        label = f"{user_scope}/clear_memory"
         if not isinstance(user_scope, str) or not user_scope:
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", label)
         try:
