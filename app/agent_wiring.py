@@ -1396,6 +1396,8 @@ async def wire_agent_runtime(
         answer_sender=answer_sender,
         retry_launcher=retry_launcher,
         retry_binding_identity_provider=binding_identity_provider,
+        # 用户级「清除记忆」入口：复用已绑定运行引擎的记忆服务（未绑定则 fail-closed）。
+        memory_clearer=memory_services,
     )
     # 主回合生产构造：注入受治理模型回合工厂（复用 agent_research 场景路由/模型桥）；
     # 构造期零外发，路由不可用/缺配置时回合 fail-closed 并如实报错。

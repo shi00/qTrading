@@ -451,6 +451,15 @@ def _default_stock_analysis_port() -> StockAnalysisPort:
     return AIService()
 
 
+class UserMemoryClearer(Protocol):
+    """用户级跨会话记忆清理端口（C3 后续）：由组合根注入真实记忆存储。
+
+    实现只清用户命名空间下的记忆文件，不触碰产品库会话历史；返回删除行数。
+    """
+
+    async def clear_user_memory(self, user_scope: str) -> int: ...
+
+
 class AgentService:
     """统一受理/查询 facade（DD §4.1）。构造后由应用组合根持有同一实例。"""
 
@@ -466,6 +475,7 @@ class AgentService:
         lane_notes: ComparisonLaneNotesPort | None = None,
         retry_launcher: RetryLauncher | None = None,
         retry_binding_identity_provider: BindingIdentityProvider | None = None,
+        memory_clearer: UserMemoryClearer | None = None,
     ) -> None:
         """``usage_dao`` 为共享模型调度账本（同一引擎）；缺省时费用投影如实报读取失败。
 
@@ -483,7 +493,8 @@ class AgentService:
         （W-01）；未注入时重试只落持久事实并如实标 ``not_wired``，不伪造已重跑。
         ``retry_binding_identity_provider`` 为重试轮的冻结绑定身份来源（与首次
         派发同一权威快照）；注入投递端口而未接线时重试 fail-closed，不派发注定
-        无法建立轮次的载荷。
+        无法建立轮次的载荷。``memory_clearer`` 为用户级跨会话记忆清理端口；
+        未注入时清理入口 fail-closed 报不可用，不把「无操作」当「已清除」。
         """
 
         self._dao = dao
@@ -495,6 +506,7 @@ class AgentService:
         self._lane_notes = lane_notes
         self._retry_launcher = retry_launcher
         self._retry_binding_identity_provider = retry_binding_identity_provider
+        self._memory_clearer = memory_clearer
         #: 已停止的比较组（组派发门关闭事实）：在途编排的下一路一律零派发。
         self._stopped_groups: set[str] = set()
         # 进程内交付单飞（同一命令在途时不并发重发；原生发送按命令键幂等）。
@@ -1780,6 +1792,25 @@ class AgentService:
 
         self._require_open("read_pending_answers")
         return await self._dao.read_pending_answers(user_scope=user_scope, limit=limit)
+
+    async def clear_user_memory(self, user_scope: str, *, confirmed: bool) -> int:
+        """清除用户级跨会话记忆（破坏性）：需显式确认，未接线即 fail-closed。
+
+        只清 Agent 运行库 ``agent_ds.agent_memory`` 中 ``<user_scope>/`` 前缀的
+        行，不触碰产品库会话历史；清理作用于调用时已持久化的行（在途回落后写入
+        的新记忆不在本次集合内）。返回删除行数；``confirmed=False`` 零副作用。
+        """
+
+        self._require_open("clear_user_memory")
+        label = f"{user_scope}/clear_memory"
+        if not isinstance(user_scope, str) or not user_scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", label)
+        if not confirmed:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "memory clear requires explicit confirmation", label)
+        clearer = self._memory_clearer
+        if clearer is None:
+            raise AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "memory clearing is not wired", label)
+        return await clearer.clear_user_memory(user_scope)
 
     async def revoke_tool_grant(self, request: GrantRevisionRequest) -> ToolGrantFact:
         """工具许可撤销（W-07 facade）：委托 DAO 的 grant_revision CAS。

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 import pytest
+from core.agent_types import AgentErrorCode, AgentServiceError
 from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.memory import Memory, PostgresMemoryStore
 
@@ -72,6 +73,64 @@ class TestCapabilities:
         _bind(services)
 
         assert services.capabilities(user_scope) == ()
+
+
+class TestClearUserMemory:
+    async def test_bound_engine_deletes_user_prefix(self) -> None:
+        calls: list[tuple[Any, str]] = []
+        engine = _FakeEngine()
+
+        def _delete(target: Any, user_scope: str) -> int:
+            calls.append((target, user_scope))
+            return 7
+
+        services = AgentMemoryServices(prefix_deleter=_delete)
+        services.bind_engine(cast(Any, engine))
+
+        assert await services.clear_user_memory("scope-a") == 7
+        assert calls == [(engine, "scope-a")]
+
+    async def test_unbound_engine_refuses_to_report_cleared(self) -> None:
+        calls: list[str] = []
+
+        def _delete(_engine: Any, scope: str) -> int:
+            calls.append(scope)
+            return 0
+
+        services = AgentMemoryServices(prefix_deleter=_delete)
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await services.clear_user_memory("scope-a")
+
+        assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+        assert calls == []
+
+    @pytest.mark.parametrize("user_scope", ["", "../escape", "bad scope"])
+    async def test_invalid_scope_is_rejected_without_delete(self, user_scope: str) -> None:
+        calls: list[str] = []
+
+        def _delete(_engine: Any, scope: str) -> int:
+            calls.append(scope)
+            return 0
+
+        services = AgentMemoryServices(prefix_deleter=_delete)
+        services.bind_engine(cast(Any, _FakeEngine()))
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await services.clear_user_memory(user_scope)
+
+        assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+        assert calls == []
+
+    async def test_deleter_error_propagates(self) -> None:
+        def _delete(_engine: Any, _scope: str) -> int:
+            raise RuntimeError("db gone")
+
+        services = AgentMemoryServices(prefix_deleter=_delete)
+        services.bind_engine(cast(Any, _FakeEngine()))
+
+        with pytest.raises(RuntimeError, match="db gone"):
+            await services.clear_user_memory("scope-a")
 
 
 class TestStoreLifecycle:
