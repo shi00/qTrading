@@ -172,6 +172,8 @@ class TestReadAnswerCommand:
             request_payload={"text": "选择第一家"},
             verified_at=None,
             round_workflow_id="wf-1",
+            decision_kind="user_choice",
+            decision_question_payload=None,
         )
 
         fact = await _dao(_PendingConn(command_row=command_row)).read_answer_command(
@@ -184,6 +186,8 @@ class TestReadAnswerCommand:
         assert fact.delivery_state is DeliveryState.NOT_DELIVERED
         assert json.loads(fact.request_payload) == {"text": "选择第一家"}
         assert fact.verified_at is None
+        assert fact.decision_kind == "user_choice"
+        assert fact.resume_token is None
 
     @pytest.mark.asyncio
     async def test_rejects_missing_or_non_answer_command(self) -> None:
@@ -251,6 +255,8 @@ class TestReadAnswerCommand:
             request_payload={"text": "x"},
             verified_at=None,
             round_workflow_id=None,
+            decision_kind="user_choice",
+            decision_question_payload=None,
         )
         with pytest.raises(AgentServiceError) as excinfo:
             await _dao(_PendingConn(command_row=command_row)).read_answer_command(

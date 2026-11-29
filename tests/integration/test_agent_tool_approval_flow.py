@@ -15,15 +15,21 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from pydantic_ai import DeferredToolRequests, ToolDenied
+from pydantic_ai.external_events import resolve_external_event
+from pydantic_ai.messages import ToolCallPart
 from sqlalchemy import text
 
 from core.agent_types import (
     AcceptRequest,
+    AgentErrorCode,
+    AgentServiceError,
     BindActualInputRequest,
     ConsumeAnswerRequest,
     GrantRevisionRequest,
@@ -32,6 +38,7 @@ from core.agent_types import (
     Mode,
     Purpose,
     SaveAnswerRequest,
+    SaveLeafQuestionDecisionRequest,
     ToolGrantState,
     derive_round_id,
     json_doc,
@@ -50,7 +57,7 @@ from services.agent_service.mcp_tools import (
     ToolCallState,
 )
 from services.agent_service.tool_grants import DaoToolGrantPort
-from services.agent_service.tool_runtime import ToolApprovalCoordinator, ToolRunScope, ToolRuntime
+from services.agent_service.tool_runtime import ToolRunScope, ToolRuntime
 from tests._helpers import create_test_engine, make_alembic_cfg
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
@@ -237,7 +244,7 @@ def _runtime(
     *,
     execution_id: str,
     round_id: str,
-    coordinator: ToolApprovalCoordinator,
+    approval_timeout_s: float = 2.0,
 ) -> ToolRuntime:
     manager = _Manager(session)
     boundary = _Boundary()
@@ -248,7 +255,6 @@ def _runtime(
         boundary=boundary,  # type: ignore[arg-type]
     )
     return ToolRuntime(
-        tools=(),
         dispatcher=dispatcher,
         catalog=manager.frozen_catalog(_IDENTITY),
         connection_generation=manager.connection_generation(_IDENTITY),
@@ -267,17 +273,27 @@ def _runtime(
         audit_scope=("search",),
         dao=dao,
         boundary=boundary,  # type: ignore[arg-type]
-        approvals=coordinator,
-        approval_timeout_s=2.0,
+        specs=(),
+        approval_timeout_s=approval_timeout_s,
     )
 
 
-async def _wait_decision(dao: AgentDao, *, execution_id: str, round_id: str) -> str:
-    for _ in range(300):
+def _requests(tool_call_id: str) -> DeferredToolRequests:
+    args = {"query": "x"}
+    return DeferredToolRequests(
+        approvals=[ToolCallPart(tool_name="search", args=args, tool_call_id=tool_call_id)],
+        validated_args={tool_call_id: args},
+    )
+
+
+async def _wait_decision(dao: AgentDao, *, execution_id: str, round_id: str) -> tuple[str, str]:
+    """等待决定落库，返回 (decision_id, resume_token)。"""
+
+    for _ in range(500):
         async with dao.engine.connect() as conn:  # type: ignore[union-attr]
             row = (
                 await conn.execute(
-                    sa.select(AgentDecision.decision_id).where(
+                    sa.select(AgentDecision.decision_id, AgentDecision.question_payload).where(
                         AgentDecision.user_scope == "u1",
                         AgentDecision.execution_id == execution_id,
                         AgentDecision.round_id == round_id,
@@ -285,21 +301,27 @@ async def _wait_decision(dao: AgentDao, *, execution_id: str, round_id: str) -> 
                 )
             ).first()
         if row is not None:
-            return row.decision_id
+            payload = row.question_payload if isinstance(row.question_payload, dict) else {}
+            token = payload.get("resume_token")
+            assert isinstance(token, str) and token
+            return row.decision_id, token
         await asyncio.sleep(0.01)
     raise AssertionError("decision was not persisted")
 
 
 async def _answer(
     dao: AgentDao,
-    coordinator: ToolApprovalCoordinator,
     *,
     decision_id: str,
+    token: str,
     execution_id: str,
     round_id: str,
     client_command_id: str,
     approve: bool,
+    resolve: bool = True,
 ) -> None:
+    """走真实人答事务（save → consume），再按原生 external event 唤醒等待者。"""
+
     receipt = await dao.save_answer(
         SaveAnswerRequest(
             user_scope="u1",
@@ -313,7 +335,21 @@ async def _answer(
         )
     )
     await dao.consume_answer(ConsumeAnswerRequest(user_scope="u1", command_record_id=receipt.command_record_id))
-    coordinator.notify_consumed(decision_id)
+    if resolve:
+        resolve_external_event(token, {"approve": approve, "decision_id": decision_id})
+
+
+async def _operation_id_for_call(dao: AgentDao, *, execution_id: str, tool_call_id: str) -> str:
+    async with dao.engine.connect() as conn:  # type: ignore[union-attr]
+        return (
+            await conn.execute(
+                sa.select(AgentOperation.operation_id).where(
+                    AgentOperation.user_scope == "u1",
+                    AgentOperation.execution_id == execution_id,
+                    AgentOperation.tool_call_id == tool_call_id,
+                )
+            )
+        ).scalar_one()
 
 
 async def _operation(dao: AgentDao, operation_id: str) -> Any:
@@ -335,24 +371,18 @@ async def _operation(dao: AgentDao, operation_id: str) -> Any:
 async def test_pending_timeout_denies_with_approval_timeout(real_embedded_pg: ConnectionInfo) -> None:
     dao, execution_id, round_id = await _full_setup(real_embedded_pg)
     session = _Session()
-    runtime = _runtime(
-        dao,
-        session,
-        execution_id=execution_id,
-        round_id=round_id,
-        coordinator=ToolApprovalCoordinator(),
-    )
-    runtime = replace(runtime, approval_timeout_s=0.02)
+    runtime = _runtime(dao, session, execution_id=execution_id, round_id=round_id, approval_timeout_s=0.05)
 
-    outcome = await asyncio.wait_for(
-        runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-timeout"),
-        timeout=5,
-    )
+    task = asyncio.create_task(runtime.handle_deferred_tool_calls(None, _requests("call-timeout")))  # type: ignore[arg-type]
+    decision_id, _ = await _wait_decision(dao, execution_id=execution_id, round_id=round_id)
+    results = await asyncio.wait_for(task, timeout=5)
 
-    assert outcome.state is ToolCallState.FAILED
-    assert outcome.result == {"state": "denied", "reason": "approval_timeout"}
+    denied = results.approvals["call-timeout"]
+    assert isinstance(denied, ToolDenied)
+    assert denied.message == "approval_timeout"
     assert session.calls == []
-    operation = await _operation(dao, outcome.operation_id or "")
+    operation_id = await _operation_id_for_call(dao, execution_id=execution_id, tool_call_id="call-timeout")
+    operation = await _operation(dao, operation_id)
     assert operation.phase == "failed_confirmed"
     assert operation.effect_state == "not_dispatched"
 
@@ -361,26 +391,24 @@ async def test_pending_timeout_denies_with_approval_timeout(real_embedded_pg: Co
 async def test_rejection_denies_with_permission_rejected(real_embedded_pg: ConnectionInfo) -> None:
     dao, execution_id, round_id = await _full_setup(real_embedded_pg)
     session = _Session()
-    coordinator = ToolApprovalCoordinator()
-    runtime = _runtime(dao, session, execution_id=execution_id, round_id=round_id, coordinator=coordinator)
+    runtime = _runtime(dao, session, execution_id=execution_id, round_id=round_id)
 
-    task = asyncio.create_task(
-        runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-reject")
-    )
-    decision_id = await _wait_decision(dao, execution_id=execution_id, round_id=round_id)
+    task = asyncio.create_task(runtime.handle_deferred_tool_calls(None, _requests("call-reject")))  # type: ignore[arg-type]
+    decision_id, token = await _wait_decision(dao, execution_id=execution_id, round_id=round_id)
     await _answer(
         dao,
-        coordinator,
         decision_id=decision_id,
+        token=token,
         execution_id=execution_id,
         round_id=round_id,
         client_command_id="ans-reject",
         approve=False,
     )
-    outcome = await asyncio.wait_for(task, timeout=5)
+    results = await asyncio.wait_for(task, timeout=5)
 
-    assert outcome.state is ToolCallState.FAILED
-    assert outcome.result == {"state": "denied", "reason": "permission_rejected"}
+    denied = results.approvals["call-reject"]
+    assert isinstance(denied, ToolDenied)
+    assert denied.message == "permission_rejected"
     assert session.calls == []
 
 
@@ -388,32 +416,48 @@ async def test_rejection_denies_with_permission_rejected(real_embedded_pg: Conne
 async def test_approval_dispatches_once_and_replay_is_not_resent(real_embedded_pg: ConnectionInfo) -> None:
     dao, execution_id, round_id = await _full_setup(real_embedded_pg)
     session = _Session()
-    coordinator = ToolApprovalCoordinator()
-    runtime = _runtime(dao, session, execution_id=execution_id, round_id=round_id, coordinator=coordinator)
+    runtime = _runtime(dao, session, execution_id=execution_id, round_id=round_id)
 
-    task = asyncio.create_task(
-        runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-approve")
-    )
-    decision_id = await _wait_decision(dao, execution_id=execution_id, round_id=round_id)
+    task = asyncio.create_task(runtime.handle_deferred_tool_calls(None, _requests("call-approve")))  # type: ignore[arg-type]
+    decision_id, token = await _wait_decision(dao, execution_id=execution_id, round_id=round_id)
     await _answer(
         dao,
-        coordinator,
         decision_id=decision_id,
+        token=token,
         execution_id=execution_id,
         round_id=round_id,
         client_command_id="ans-approve",
         approve=True,
     )
-    first = await asyncio.wait_for(task, timeout=5)
+    results = await asyncio.wait_for(task, timeout=5)
+    meta = results.metadata["call-approve"]
+
+    first = await runtime.execute_approved(
+        tool_name="search",
+        arguments={"query": "x"},
+        tool_call_id="call-approve",
+        operation_id=meta["operation_id"],
+        boundary_digest=meta["boundary_digest"],
+    )
 
     assert first.state is ToolCallState.COMPLETED
     assert session.calls == [("search", {"query": "x"}, 5)]
     operation = await _operation(dao, first.operation_id or "")
     assert operation.phase == "result_saved"
 
-    replay = await asyncio.wait_for(
-        runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-approve"),
+    # 重放：同一决定已授（持久事实）→ handler 直接短路批准，不再等待；
+    # 派发由调用门 CAS 拒绝，按持久事实回明未知且不二次外发。
+    replay_results = await asyncio.wait_for(
+        runtime.handle_deferred_tool_calls(None, _requests("call-approve")),  # type: ignore[arg-type]
         timeout=5,
+    )
+    replay_meta = replay_results.metadata["call-approve"]
+    replay = await runtime.execute_approved(
+        tool_name="search",
+        arguments={"query": "x"},
+        tool_call_id="call-approve",
+        operation_id=replay_meta["operation_id"],
+        boundary_digest=replay_meta["boundary_digest"],
     )
 
     assert replay.state is ToolCallState.UNKNOWN
@@ -426,13 +470,10 @@ async def test_approval_dispatches_once_and_replay_is_not_resent(real_embedded_p
 async def test_revocation_after_grant_denies_with_permission_revoked(real_embedded_pg: ConnectionInfo) -> None:
     dao, execution_id, round_id = await _full_setup(real_embedded_pg)
     session = _Session()
-    coordinator = ToolApprovalCoordinator()
-    runtime = _runtime(dao, session, execution_id=execution_id, round_id=round_id, coordinator=coordinator)
+    runtime = _runtime(dao, session, execution_id=execution_id, round_id=round_id)
 
-    task = asyncio.create_task(
-        runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-revoke")
-    )
-    decision_id = await _wait_decision(dao, execution_id=execution_id, round_id=round_id)
+    task = asyncio.create_task(runtime.handle_deferred_tool_calls(None, _requests("call-revoke")))  # type: ignore[arg-type]
+    decision_id, token = await _wait_decision(dao, execution_id=execution_id, round_id=round_id)
     receipt = await dao.save_answer(
         SaveAnswerRequest(
             user_scope="u1",
@@ -458,10 +499,78 @@ async def test_revocation_after_grant_denies_with_permission_revoked(real_embedd
         )
     )
     assert revoked.grant_state is ToolGrantState.REVOKED
-    coordinator.notify_consumed(decision_id)
+    resolve_external_event(token, {"approve": True, "decision_id": decision_id})
 
-    outcome = await asyncio.wait_for(task, timeout=5)
+    results = await asyncio.wait_for(task, timeout=5)
+    meta = results.metadata["call-revoke"]
+    outcome = await runtime.execute_approved(
+        tool_name="search",
+        arguments={"query": "x"},
+        tool_call_id="call-revoke",
+        operation_id=meta["operation_id"],
+        boundary_digest=meta["boundary_digest"],
+    )
 
     assert outcome.state is ToolCallState.FAILED
     assert outcome.result == {"state": "denied", "reason": "permission_revoked"}
     assert session.calls == []
+
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_leaf_question_decision_is_idempotent_and_routes_resume_token(
+    real_embedded_pg: ConnectionInfo,
+) -> None:
+    """叶内追问决定：同身份重放零新行、令牌更新为最新等待者、问题冲突拒绝。"""
+
+    dao, execution_id, round_id = await _full_setup(real_embedded_pg)
+    expires_at = (datetime.now(UTC) + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    request = SaveLeafQuestionDecisionRequest(
+        user_scope="u1",
+        session_id="s1",
+        execution_id=execution_id,
+        round_id=round_id,
+        node_id="root",
+        decision_id="leaf-q-1",
+        question_text="请选择统计口径",
+        impact="影响覆盖范围",
+        resume_token="token-a",
+        expires_at=expires_at,
+    )
+
+    first = await dao.save_leaf_question_decision(request)
+    second = await dao.save_leaf_question_decision(replace(request, resume_token="token-b"))
+
+    assert second.presentation_batch_seq == first.presentation_batch_seq
+    async with dao.engine.connect() as conn:  # type: ignore[union-attr]
+        rows = (
+            await conn.execute(
+                sa.select(AgentDecision.decision_id, AgentDecision.question_payload).where(
+                    AgentDecision.user_scope == "u1",
+                    AgentDecision.execution_id == execution_id,
+                    AgentDecision.decision_id == "leaf-q-1",
+                )
+            )
+        ).all()
+    assert len(rows) == 1
+    assert rows[0].question_payload["resume_token"] == "token-b"
+
+    # 答复与回读：deliver_answer 依赖 read_answer_command 暴露的决定类型与令牌。
+    receipt = await dao.save_answer(
+        SaveAnswerRequest(
+            user_scope="u1",
+            decision_id="leaf-q-1",
+            client_command_id="ans-leaf-q",
+            expected_decision_revision=1,
+            expected_execution_id=execution_id,
+            expected_round_id=round_id,
+            answer_payload=json_doc({"text": "用 A 口径"}),
+        )
+    )
+    await dao.consume_answer(ConsumeAnswerRequest(user_scope="u1", command_record_id=receipt.command_record_id))
+    fact = await dao.read_answer_command(user_scope="u1", command_record_id=receipt.command_record_id)
+    assert fact.decision_kind == "leaf_clarification"
+    assert fact.resume_token == "token-b"
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await dao.save_leaf_question_decision(replace(request, question_text="另一个问题"))
+    assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT

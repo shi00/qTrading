@@ -116,7 +116,7 @@ class TestBuildToolRuntimeFactory:
         runtime = factory(_SCOPE)
 
         assert runtime is not None
-        assert [tool.name for tool in runtime.tools] == ["search"]
+        assert [tool.name for tool in runtime.build_tools()] == ["search"]
         assert runtime.identity == _IDENTITY
         assert runtime.connection_generation == 1
 
@@ -128,4 +128,4 @@ class TestBuildToolRuntimeFactory:
 
         runtime = factory(_SCOPE)
 
-        assert runtime is not None and runtime.tools == ()
+        assert runtime is not None and runtime.build_tools() == ()

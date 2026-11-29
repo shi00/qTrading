@@ -62,6 +62,7 @@ from core.agent_types import (
     CommandReceipt,
     CommandRef,
     CommitState,
+    ConsumeAnswerRequest,
     CostProjection,
     DeliveryRead,
     DeliveryState,
@@ -78,6 +79,7 @@ from core.agent_types import (
     GrantRevisionRequest,
     HistoryPage,
     HistoryQuery,
+    LEAF_CLARIFICATION_DECISION_KIND,
     MarkAnswerDeliveredRequest,
     OperationRead,
     OperationReadQuery,
@@ -94,6 +96,7 @@ from core.agent_types import (
     RevisionReceipt,
     ReviseQueuedRequest,
     SaveAnswerRequest,
+    TOOL_PERMISSION_DECISION_KIND,
     SaveClarificationDecisionRequest,
     SessionRead,
     SessionReadQuery,
@@ -174,6 +177,9 @@ from services.agent_service.skills import (
     SkillPackageImportRequest,
 )
 from services.agent_service.sources import BusinessSourceService
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.external_events import resolve_external_event
+
 from utils.error_classifier import classify_error, classify_severity
 from utils.loop_local import get_loop_local
 from utils.sanitizers import DataSanitizer
@@ -1844,6 +1850,8 @@ class AgentService:
                 "answer delivery state unknown; not re-sending",
                 identity,
             )
+        if fact.decision_kind in (TOOL_PERMISSION_DECISION_KIND, LEAF_CLARIFICATION_DECISION_KIND):
+            return await self._deliver_native_answer(fact, user_scope)
         sender = self._answer_sender
         if sender is None:
             raise AgentServiceError(
@@ -1885,6 +1893,53 @@ class AgentService:
             decision_id=fact.decision_id,
             delivery_state=delivered.delivery_state,
             consumption_state=fact.consumption_state,
+            reason=None,
+            verified_at=delivered.verified_at,
+        )
+
+    async def _deliver_native_answer(self, fact: AnswerCommandFact, user_scope: str) -> AnswerDeliveryOutcome:
+        """原生等待决定的答复投递：消费 → 核定 delivered → 唤醒 external event。
+
+        这类决定没有原生消息队列目的地（``workflow_id`` 只用于审计归属），等待者
+        是本进程内的 ``wait_for_external_event``；故不注入发送器也能交付。
+
+        - 无 ``resume_token`` → ``OPERATION_UNKNOWN``（不冒充「已唤醒」）；
+        - ``consume_answer`` 失败即止（不改 delivered），保证「已投递」不先于
+          「已消费」；
+        - 唤醒时 ``UserError`` 表示等待者已超时/已重放：答复已消费并核定交付，
+          容忍该错误，不把业务上已生效的答复改写为失败。
+        """
+
+        identity = f"{user_scope}/{fact.command_record_id}"
+        token = fact.resume_token
+        if token is None:
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "native answer has no external event token",
+                identity,
+            )
+        try:
+            payload = json.loads(fact.request_payload)
+        except (TypeError, ValueError) as exc:
+            raise AgentServiceError(AgentErrorCode.OPERATION_UNKNOWN, "answer payload is not json", identity) from exc
+        if not isinstance(payload, dict):
+            raise AgentServiceError(AgentErrorCode.OPERATION_UNKNOWN, "answer payload must be an object", identity)
+        consumed = await self._dao.consume_answer(
+            ConsumeAnswerRequest(user_scope=user_scope, command_record_id=fact.command_record_id)
+        )
+        delivered = await self._dao.mark_answer_delivered(
+            MarkAnswerDeliveredRequest(user_scope=user_scope, command_record_id=fact.command_record_id)
+        )
+        try:
+            resolve_external_event(token, {**payload, "decision_id": fact.decision_id})
+        except UserError:
+            # 等待者已超时/已重放：答复已消费并核定交付，不伪造「唤醒成功」。
+            logger.warning("[AgentService] native answer event is no longer waiting: %s", fact.decision_id)
+        return AnswerDeliveryOutcome(
+            command_record_id=delivered.command_record_id,
+            decision_id=fact.decision_id,
+            delivery_state=delivered.delivery_state,
+            consumption_state=consumed.consumption_state,
             reason=None,
             verified_at=delivered.verified_at,
         )

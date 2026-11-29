@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from pydantic_ai import DeferredToolRequests
+from pydantic_ai.capabilities import HandleDeferredToolCalls
 from pydantic_ai.exceptions import RunTimedOut
 from pydantic_ai.messages import (
     FinalResultEvent,
@@ -72,10 +72,8 @@ from services.agent_service.leaf_agent import (
     run_leaf_agent,
 )
 from services.agent_service.leaf_runtime import LeafModelBinding
-from services.agent_service.mcp_tools import ToolCallOutcome as _ToolCallOutcome
-from services.agent_service.mcp_tools import ToolCallState as _ToolCallState
 from services.agent_service.model import GatewayModel
-from services.agent_service.tool_loop import MAX_TOOL_ROUNDS
+from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS
 from services.agent_service.workflows import LeafExecutionContext
 
 pytestmark = pytest.mark.unit
@@ -261,6 +259,7 @@ class _FakeAgent:
     messages: list[Any] = [ModelResponse([], model_name="provider-model-1")]
     error: Exception | None = None
     handler_events: list[Any] | None = None
+    unknown_refs: tuple[str, ...] = ()
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self.args = args
@@ -300,6 +299,8 @@ class _FakeAgent:
         error = type(self).error
         if error is not None:
             raise error
+        for ref in type(self).unknown_refs:
+            deps.unknown_operation_refs.append(ref)
         output = type(self).outputs.pop(0) if type(self).outputs else type(self).output
         return _RunResult(output=output, messages=list(type(self).messages))
 
@@ -312,6 +313,7 @@ def _fake_agent(monkeypatch: pytest.MonkeyPatch) -> type[_FakeAgent]:
     _FakeAgent.messages = [ModelResponse([], model_name="provider-model-1")]
     _FakeAgent.error = None
     _FakeAgent.handler_events = None
+    _FakeAgent.unknown_refs = ()
     monkeypatch.setattr(leaf_agent, "Agent", _FakeAgent)
     # 角色 Prompt 读取默认走设置页（同步配置 IO）：单元测试以替身冻结，避免读真实配置。
     monkeypatch.setattr(
@@ -978,23 +980,24 @@ class TestBuildLeafAgentRunner:
 
 
 class _ToolRuntimeStub:
-    def __init__(self, outcome: Any) -> None:
-        self.tools: tuple[Any, ...] = ()
-        self.outcome = outcome
-        self.calls: list[dict[str, Any]] = []
+    def __init__(self, tool_names: tuple[str, ...] = ("search",)) -> None:
+        self.tool_names = tool_names
+        self.build_calls = 0
 
-    async def execute(self, *, tool_name: str, arguments: dict[str, Any], tool_call_id: str) -> Any:
-        self.calls.append({"tool_name": tool_name, "arguments": arguments, "tool_call_id": tool_call_id})
-        return self.outcome
+    def build_tools(self) -> tuple[Any, ...]:
+        self.build_calls += 1
+        return tuple(object() for _ in self.tool_names)
+
+    async def handle_deferred_tool_calls(self, ctx: Any, requests: Any) -> Any:
+        raise AssertionError("native handler must not run in fake-agent unit tests")
 
 
 class TestLeafToolLoop:
-    async def test_runtime_injection_runs_tool_loop_and_records_unknown(self, _fake_agent: type[_FakeAgent]) -> None:
-        runtime = _ToolRuntimeStub(_ToolCallOutcome(_ToolCallState.UNKNOWN, None, "op-1"))
-        _fake_agent.outputs = [
-            DeferredToolRequests(calls=[ToolCallPart(tool_name="search", args={"query": "x"}, tool_call_id="call-1")]),
-            "研究结论",
-        ]
+    async def test_runtime_injection_builds_native_tools_and_records_unknown(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        _fake_agent.unknown_refs = ("op-1",)
+        runtime = _ToolRuntimeStub()
         dao = _Dao()
 
         outcome = await run_leaf_agent(
@@ -1006,16 +1009,14 @@ class TestLeafToolLoop:
         )
 
         assert outcome.state == "complete"
-        assert runtime.calls == [{"tool_name": "search", "arguments": {"query": "x"}, "tool_call_id": "call-1"}]
+        assert runtime.build_calls == 1
+        assert len(_fake_agent.instances[0].kwargs["tools"]) == 1
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        assert any(isinstance(cap, HandleDeferredToolCalls) for cap in capabilities)
         assert dao.drafts[0].unknown_operation_refs == ("op-1",)
-        assert _fake_agent.instances[0].kwargs["tools"] == ()
 
-    async def test_each_tool_round_uses_frozen_remaining_deadline(self, _fake_agent: type[_FakeAgent]) -> None:
-        runtime = _ToolRuntimeStub(_ToolCallOutcome(_ToolCallState.COMPLETED, "ok", "op-1"))
-        _fake_agent.outputs = [
-            DeferredToolRequests(calls=[ToolCallPart(tool_name="search", args={"query": "x"}, tool_call_id="call-1")]),
-            "研究结论",
-        ]
+    async def test_single_native_run_uses_frozen_remaining_deadline(self, _fake_agent: type[_FakeAgent]) -> None:
+        runtime = _ToolRuntimeStub()
         dao = _Dao()
 
         outcome = await run_leaf_agent(
@@ -1028,11 +1029,10 @@ class TestLeafToolLoop:
 
         assert outcome.state == "complete"
         per_turn = _fake_agent.instances[0].run_kwargs
-        assert len(per_turn) == 2
-        for kwargs in per_turn:
-            timeout = cast(float, kwargs["timeout"])
-            assert 0 < timeout <= 60.0
-            assert kwargs["model_settings"] == {"timeout": timeout}
+        assert len(per_turn) == 1
+        timeout = cast(float, per_turn[0]["timeout"])
+        assert 0 < timeout <= 60.0
+        assert per_turn[0]["model_settings"] == {"timeout": timeout}
 
     async def test_runtime_setup_failure_is_zero_outbound(self, _fake_agent: type[_FakeAgent]) -> None:
         def _boom(scope: Any) -> Any:
@@ -1059,7 +1059,7 @@ class TestLeafToolLoop:
             _context(),
             _binding(),
             dao=dao,
-            tool_runtime_factory=lambda scope: _ToolRuntimeStub(_ToolCallOutcome(_ToolCallState.COMPLETED, {}, "op-1")),
+            tool_runtime_factory=lambda scope: _ToolRuntimeStub(),
         )
 
         assert outcome.state == "failed"

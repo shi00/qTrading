@@ -243,6 +243,7 @@ class _FakeDao:
     def __init__(self) -> None:
         self.calls: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
         self.error: Exception | None = None
+        self.consume_error: Exception | None = None
         self.session = object()
         self.snapshot = object()
         self.events = object()
@@ -404,6 +405,14 @@ class _FakeDao:
         if self.error is not None:
             raise self.error
         return self.delivered_receipt
+
+    async def consume_answer(self, request: Any) -> Any:
+        self.calls.append(("consume_answer", (request,), {}))
+        if self.consume_error is not None:
+            raise self.consume_error
+        if self.error is not None:
+            raise self.error
+        return _ConsumedAnswer()
 
 
 def _service(fake: _FakeDao) -> AgentService:
@@ -965,10 +974,17 @@ class TestStopUsingAndMarkRead:
         assert fake.calls == []
 
 
+class _ConsumedAnswer:
+    consumption_state = ConsumptionState.CONSUMED
+
+
 def _answer_command_fact(
     *,
     delivery_state: DeliveryState = DeliveryState.NOT_DELIVERED,
     consumption_state: ConsumptionState = ConsumptionState.NOT_CONSUMED,
+    decision_kind: str = "user_choice",
+    resume_token: str | None = None,
+    request_payload: str | None = None,
 ) -> AnswerCommandFact:
     return AnswerCommandFact(
         command_record_id="cmd-1",
@@ -981,8 +997,10 @@ def _answer_command_fact(
         delivery_state=delivery_state,
         consumption_state=consumption_state,
         answer_digest="sha256:abc",
-        request_payload=json_doc({"text": "a"}),
+        request_payload=json_doc({"text": "a"}) if request_payload is None else json_doc(request_payload),
         verified_at=None,
+        decision_kind=decision_kind,
+        resume_token=resume_token,
     )
 
 
@@ -1013,6 +1031,66 @@ class TestPendingAnswersAndDelivery:
             await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
         assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
         assert [call[0] for call in fake.calls] == ["read_answer_command"]
+
+    @pytest.mark.asyncio
+    async def test_native_decision_delivers_without_sender(self) -> None:
+        """原生审批答复：消费 → 核定交付 → 唤醒 external event（无发送器也可交付）。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            # 未注册令牌：resolve 抛 UserError（等待者已超时/已重放），交付仍成立。
+            resume_token="no-such-token",
+        )
+        outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+        assert outcome.delivery_state is DeliveryState.DELIVERED
+        assert outcome.consumption_state is ConsumptionState.CONSUMED
+        assert [call[0] for call in fake.calls] == [
+            "read_answer_command",
+            "consume_answer",
+            "mark_answer_delivered",
+        ]
+
+    @pytest.mark.asyncio
+    async def test_native_decision_forwards_consumed_answer_payload(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """唤醒载荷 = 已消费答复命令载荷（工具审批键 ``approve``，与决定 schema 一致）。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="tool_permission",
+            resume_token="token-1",
+            request_payload={"approve": True},
+        )
+        captured: list[tuple[str, Any]] = []
+        monkeypatch.setattr(
+            "services.agent_service.service.resolve_external_event",
+            lambda token, payload: captured.append((token, payload)),
+        )
+
+        outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+
+        assert outcome.delivery_state is DeliveryState.DELIVERED
+        assert captured == [("token-1", {"approve": True, "decision_id": "decision-1"})]
+
+    @pytest.mark.asyncio
+    async def test_native_decision_without_token_is_unknown(self) -> None:
+        """无 resume_token：不冒充「已唤醒」，保留未交付事实。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(decision_kind="leaf_clarification", resume_token=None)
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+        assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+        assert [call[0] for call in fake.calls] == ["read_answer_command"]
+
+    @pytest.mark.asyncio
+    async def test_native_decision_consume_failure_does_not_mark_delivered(self) -> None:
+        """消费失败即止：不得先标 delivered（交付不得先于消费）。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(decision_kind="tool_permission", resume_token="token-1")
+        fake.consume_error = AgentServiceError(AgentErrorCode.INPUT_CONFLICT, "not answerable", "u1")
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+        assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
+        assert excinfo.value.sanitized_message == "not answerable"
+        assert [call[0] for call in fake.calls] == ["read_answer_command", "consume_answer"]
 
     @pytest.mark.asyncio
     async def test_delivered_command_is_idempotent_and_not_resent(self) -> None:

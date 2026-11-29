@@ -1568,6 +1568,8 @@ def _answer_fact(*, workflow_id: str = "wf-1", payload: str | None = None) -> An
         answer_digest="sha256:abc",
         request_payload=payload if payload is not None else json_doc({"text": "选择第一家"}),
         verified_at=None,
+        decision_kind="user_choice",
+        resume_token=None,
     )
 
 

@@ -115,15 +115,17 @@ from services.agent_service.skills import SkillAvailabilityReceipt
 from services.agent_service.sources import BusinessSourceService
 from services.agent_service.tool_boundary import DaoToolBoundaryPort
 from services.agent_service.tool_grants import DaoToolGrantPort
-from services.agent_service.tool_loop import ToolLoopPorts, ToolLoopResult, run_agent_tool_loop
 from services.agent_service.tool_runtime import (
+    InFlightApprovalTokens,
     ToolRunScope,
     ToolRuntime,
     ToolRuntimeFactory,
+    ToolSpec,
+    build_runtime_tools,
     build_tool_runtime,
     build_tool_runtime_factory,
+    validate_tool_schema,
 )
-from services.agent_service.tools import ToolSpec, build_deferred_tools
 
 __all__ = [
     "DISPATCH_CLOSED",
@@ -163,6 +165,7 @@ __all__ = [
     "FastMCPSession",
     "FrozenSelectionPolicy",
     "GovernedTurnResult",
+    "InFlightApprovalTokens",
     "JsonSchemaToolValidator",
     "LaneStopOutcome",
     "LaneWithdrawal",
@@ -198,21 +201,19 @@ __all__ = [
     "StockAnalysisRequest",
     "SubmissionOutcome",
     "SubprocessAttachmentWorker",
-    "ToolLoopPorts",
-    "ToolLoopResult",
     "ToolRunScope",
     "ToolRuntime",
     "ToolRuntimeFactory",
     "ToolSpec",
     "WaitResult",
     "assemble_agent_runtime",
-    "build_deferred_tools",
     "build_gateway_model",
     "build_leaf_runner",
     "build_plan_spec_provider",
     "build_plan_store",
     "build_planning_capability",
     "build_role_capability_provider",
+    "build_runtime_tools",
     "build_summarizing_compaction",
     "build_tool_runtime",
     "build_tool_runtime_factory",
@@ -227,8 +228,8 @@ __all__ = [
     "read_backtest_snapshot",
     "require_lane_parameters",
     "resume_selected_workflows",
-    "run_agent_tool_loop",
     "run_startup_isolation",
     "start_agent_runtime",
+    "validate_tool_schema",
     "verify_group_manifest_authority",
 ]
