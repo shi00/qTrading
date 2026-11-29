@@ -1453,6 +1453,7 @@ _R16_SINGLETON_CLASSES = frozenset(
         "LeafTicketGateRegistry",
         "AnswerConsumerRegistry",
         "TerminalStateDaoRegistry",
+        "InFlightApprovalTokens",
     }
 )
 

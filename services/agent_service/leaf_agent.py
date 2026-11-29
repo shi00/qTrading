@@ -26,12 +26,12 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Final, Literal, Protocol, cast
 
-from pydantic_ai import Agent, DeferredToolRequests, UnexpectedModelBehavior
+from pydantic_ai import Agent, UnexpectedModelBehavior
 from pydantic_ai.agent import EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelRequestRejectedError,
@@ -64,7 +64,6 @@ from core.model_management_types import ModelTurnProtocolError
 from services.agent_service.capability_wiring import build_leaf_request_capabilities
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
-    AdmissionCountingToolExecutor,
     LeafAgentRunner,
     LeafDeadlineExhaustedError,
     LeafDeadlineUnavailableError,
@@ -73,8 +72,7 @@ from services.agent_service.leaf_runtime import (
     require_leaf_turn_timeout,
 )
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
-from services.agent_service.tool_loop import MAX_TOOL_ROUNDS, ToolLoopPorts, run_agent_tool_loop
-from services.agent_service.tool_runtime import ToolRunScope, ToolRuntimeFactory
+from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS, ToolRunScope, ToolRuntimeFactory
 from services.agent_service.workflows import NodeOutcome
 from utils.config.llm import (
     get_agent_research_summary_enabled,
@@ -354,13 +352,18 @@ def _read_saved_role_prompt(
 
 @dataclass(frozen=True, slots=True)
 class LeafAgentDeps:
-    """叶运行的纯引用依赖（边界能力经 ``RunContext.deps`` 取 user_scope/execution_id）。"""
+    """叶运行的纯引用依赖（边界能力经 ``RunContext.deps`` 取 user_scope/execution_id）。
+
+    ``unknown_operation_refs`` 为工具派发后「后效未知」的 operation 收集器（I15）：
+    由真实工具函数写入、叶终态汇总时读取；不重试、不把未知伪装成失败/成功。
+    """
 
     user_scope: str
     execution_id: str
     session_id: str
     round_id: str
     node_id: str
+    unknown_operation_refs: list[str] = field(default_factory=list, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -806,7 +809,7 @@ async def run_leaf_agent(
                 context.node.node_id,
             )
             return _failed(context, LEAF_TOOL_SETUP_FAILED)
-    tools = tool_runtime.tools if tool_runtime is not None else ()
+    tools = tool_runtime.build_tools() if tool_runtime is not None else ()
     # 长上下文压缩与窗口守门：严格按 2.77.0 真实钩子序正交装配（S3）。
     capabilities: tuple[AbstractCapability[Any], ...] = build_leaf_request_capabilities(
         dao,
@@ -818,11 +821,15 @@ async def run_leaf_agent(
         summary_keep_messages=get_agent_research_summary_keep_messages(),
         summary_prompt=get_agent_research_summary_prompt(),
     )
+    if tool_runtime is not None:
+        # 原生审批闭环：工具声明 requires_approval，模型回合产出审批请求后由
+        # handler 逐调用等待人答；批准后 SDK 执行真实工具并经元数据交接。
+        capabilities = (*capabilities, HandleDeferredToolCalls(tool_runtime.handle_deferred_tool_calls))
     agent: Agent[LeafAgentDeps, Any] = Agent(
         model,
         name=LEAF_AGENT_NAME,
         deps_type=LeafAgentDeps,
-        output_type=[str, DeferredToolRequests],
+        output_type=str,
         defer_model_check=True,
         retries=0,
         instructions=_leaf_instructions(context, role_prompt),
@@ -836,7 +843,6 @@ async def run_leaf_agent(
         round_id=context.round_id,
         node_id=context.node.node_id,
     )
-    unknown_operation_refs: tuple[str, ...] = ()
 
     def _turn_model_settings() -> dict[str, Any]:
         """本回合设置：桥层期限与 SDK 运行期限同取绑定冻结期限的剩余秒数。"""
@@ -845,32 +851,16 @@ async def run_leaf_agent(
 
     event_stream_handler = _event_stream_handler(on_event) if on_event is not None else None
     try:
-        if tool_runtime is None:
-            settings = _turn_model_settings()
-            result = await agent.run(
-                _leaf_prompt(context, predecessor_summaries),
-                deps=deps,
-                model_settings=settings,
-                timeout=settings["timeout"],
-                usage_limits=_leaf_usage_limits(),
-                event_stream_handler=event_stream_handler,
-            )
-        else:
-            loop_result = await run_agent_tool_loop(
-                agent,
-                _leaf_prompt(context, predecessor_summaries),
-                deps=deps,
-                ports=ToolLoopPorts(
-                    executor=AdmissionCountingToolExecutor(
-                        tool_runtime, dao=dao, user_scope=facts.user_scope, execution_id=context.execution_id
-                    )
-                ),
-                turn_model_settings=_turn_model_settings,
-                event_stream_handler=event_stream_handler,
-                usage_limits=_leaf_usage_limits(),
-            )
-            result = loop_result.run_result
-            unknown_operation_refs = loop_result.unknown_operation_refs
+        settings = _turn_model_settings()
+        result = await agent.run(
+            _leaf_prompt(context, predecessor_summaries),
+            deps=deps,
+            model_settings=settings,
+            timeout=settings["timeout"],
+            usage_limits=_leaf_usage_limits(),
+            event_stream_handler=event_stream_handler,
+        )
+        unknown_operation_refs = tuple(deps.unknown_operation_refs)
     except asyncio.CancelledError:
         raise
     except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError) as e:

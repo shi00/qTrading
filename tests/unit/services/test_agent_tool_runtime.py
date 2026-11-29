@@ -23,6 +23,12 @@ from core.agent_types import (
     ToolGrantFact,
     ToolGrantState,
 )
+from pydantic_ai import DeferredToolRequests, ToolApproved, ToolDenied
+from pydantic_ai.external_events import ExternalEventError
+from pydantic_ai.messages import ToolCallPart
+
+from core.agent_types import AgentValidationError
+from services.agent_service import tool_runtime as tool_runtime_module
 from services.agent_service.mcp import MCPToolDescriptor
 from services.agent_service.mcp_budget import MCPBudgetExceeded
 from services.agent_service.mcp_tools import (
@@ -34,10 +40,13 @@ from services.agent_service.mcp_tools import (
     canonical_arguments_digest,
 )
 from services.agent_service.tool_runtime import (
-    ToolApprovalCoordinator,
     ToolRunScope,
     ToolRuntime,
+    ToolSpec,
+    _operation_id,
+    build_runtime_tools,
     build_tool_runtime,
+    validate_tool_schema,
 )
 
 pytestmark = pytest.mark.unit
@@ -50,6 +59,13 @@ _SCOPE = ToolRunScope(
     round_id="round-1",
     node_id="n1",
 )
+
+_VALID_SCHEMA = {
+    "type": "object",
+    "properties": {"query": {"type": "string"}},
+    "required": ["query"],
+    "additionalProperties": False,
+}
 
 
 def _schema(description: str = "search tool") -> str:
@@ -85,6 +101,7 @@ class _Dao:
         self.result_error = result_error
         self.decisions: list[Any] = []
         self.results: list[Any] = []
+        self.admissions: list[Any] = []
 
     async def save_tool_decision(self, request: Any) -> ToolGrantFact:
         self.decisions.append(request)
@@ -107,6 +124,10 @@ class _Dao:
 
     async def claim_tool_dispatch(self, request: Any) -> ToolGrantFact:
         raise AssertionError("claim must go through dispatcher")
+
+    async def admit_usage(self, request: Any) -> Any:
+        self.admissions.append(request)
+        return None
 
 
 class _Dispatcher:
@@ -154,11 +175,10 @@ def _runtime(
     dao: Any,
     boundary: _Boundary | None = None,
     *,
-    approvals: ToolApprovalCoordinator | None = None,
     approval_timeout_s: float | None = None,
+    specs: tuple[ToolSpec, ...] = (),
 ) -> ToolRuntime:
     values: dict[str, Any] = {
-        "tools": (),
         "dispatcher": dispatcher,
         "catalog": (MCPToolDescriptor(name="search", schema_json=_schema()),),
         "connection_generation": 3,
@@ -171,12 +191,50 @@ def _runtime(
         "audit_scope": ("search",),
         "dao": dao,
         "boundary": boundary or _Boundary(),
+        "specs": specs,
     }
-    if approvals is not None:
-        values["approvals"] = approvals
     if approval_timeout_s is not None:
         values["approval_timeout_s"] = approval_timeout_s
     return ToolRuntime(**values)  # type: ignore[arg-type]  # 单测替身，非真实管理器/DAO
+
+
+def _requests(*, tool_name: str = "search", arguments: dict[str, Any] | None = None) -> DeferredToolRequests:
+    args = {"query": "x"} if arguments is None else arguments
+    return DeferredToolRequests(
+        approvals=[ToolCallPart(tool_name=tool_name, args=args, tool_call_id="call-1")],
+        validated_args={"call-1": args},
+    )
+
+
+def _install_native_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    answer: Any = None,
+    error: Exception | None = None,
+    on_ask: Any = None,
+) -> list[str]:
+    """替身原生等待：调用 ``ask(token)`` 后立即返回答复/抛错，记录令牌。"""
+
+    tokens: list[str] = []
+
+    async def _fake_wait(*, name: str, ask: Any, timeout: Any) -> Any:
+        token = f"token-{len(tokens)}"
+        tokens.append(token)
+        await ask(token)
+        if on_ask is not None:
+            on_ask()
+        if error is not None:
+            raise error
+        return answer
+
+    monkeypatch.setattr(tool_runtime_module, "wait_for_external_event", _fake_wait)
+    return tokens
+
+
+async def _request_approval(
+    runtime: ToolRuntime, *, tool_name: str = "search", arguments: dict[str, Any] | None = None
+) -> Any:
+    return await runtime.handle_deferred_tool_calls(None, _requests(tool_name=tool_name, arguments=arguments))  # type: ignore[arg-type]
 
 
 class TestBuildToolRuntime:
@@ -199,7 +257,7 @@ class TestBuildToolRuntime:
             boundary=_Boundary(),
         )
 
-        assert [tool.name for tool in runtime.tools] == ["search"]
+        assert [tool.name for tool in runtime.build_tools()] == ["search"]
         assert runtime.service_tools == ("quote", "search")
         assert runtime.audit_scope == ("search",)
 
@@ -217,7 +275,7 @@ class TestBuildToolRuntime:
             boundary=_Boundary(),
         )
 
-        assert runtime.tools == ()
+        assert runtime.build_tools() == ()
 
     def test_incomplete_schema_tool_is_not_installed(self) -> None:
         incomplete = json.dumps({"type": "object", "properties": {"query": {"type": "string"}}})
@@ -239,16 +297,72 @@ class TestBuildToolRuntime:
             boundary=_Boundary(),
         )
 
-        assert [tool.name for tool in runtime.tools] == ["search"]
+        assert [tool.name for tool in runtime.build_tools()] == ["search"]
+
+
+class TestToolSchemaValidation:
+    def test_valid_closed_object_schema_passes(self) -> None:
+        validate_tool_schema(ToolSpec(name="search", description="search tool", json_schema=dict(_VALID_SCHEMA)))
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"type": "object", "properties": {"q": {"type": "string"}}},
+            {"type": "object", "properties": {"q": {"type": "string"}}, "additionalProperties": True},
+            {"type": "array", "items": {"type": "string"}, "additionalProperties": False},
+            {"type": "object", "additionalProperties": False},
+            {"type": "object", "properties": {"q": {"type": 123}}, "additionalProperties": False},
+        ],
+    )
+    def test_incomplete_or_invalid_schema_rejected(self, schema: dict) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            validate_tool_schema(ToolSpec(name="search", description="d", json_schema=schema))
+        assert exc.value.code == "invalid_schema"
+
+    def test_empty_name_or_description_rejected(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            validate_tool_schema(ToolSpec(name="", description="d", json_schema=dict(_VALID_SCHEMA)))
+        assert exc.value.code == "invalid_tool_field"
+        with pytest.raises(AgentValidationError) as exc:
+            validate_tool_schema(ToolSpec(name="t", description=" ", json_schema=dict(_VALID_SCHEMA)))
+        assert exc.value.code == "invalid_tool_field"
+
+    def test_runtime_tools_require_approval(self) -> None:
+        runtime = _runtime(
+            _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1")),
+            _Dao(),
+            specs=(ToolSpec(name="search", description="d", json_schema=dict(_VALID_SCHEMA)),),
+        )
+
+        tools = build_runtime_tools(runtime.specs, runtime)
+
+        assert [tool.name for tool in tools] == ["search"]
+        assert tools[0].requires_approval is True
+        assert tools[0].sequential is True
+        assert tools[0].takes_ctx is True
 
 
 class TestToolRuntimeExecute:
-    async def test_success_claims_then_saves_completed(self) -> None:
+    async def _approved(self, monkeypatch: pytest.MonkeyPatch, runtime: ToolRuntime, **overrides: Any) -> Any:
+        _install_native_wait(monkeypatch, answer={"approve": True})
+        results = await _request_approval(runtime)
+        meta = results.metadata["call-1"]
+        arguments = {"query": "x"}
+        return await runtime.execute_approved(
+            tool_name="search",
+            arguments=arguments,
+            tool_call_id="call-1",
+            operation_id=meta["operation_id"],
+            boundary_digest=meta["boundary_digest"],
+            **overrides,
+        )
+
+    async def test_success_claims_then_saves_completed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {"answer": 1}, "op-1"))
         dao = _Dao()
         runtime = _runtime(dispatcher, dao)
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        outcome = await self._approved(monkeypatch, runtime)
 
         assert outcome.state is ToolCallState.COMPLETED
         request = dispatcher.requests[0]
@@ -259,6 +373,7 @@ class TestToolRuntimeExecute:
         payload = json.loads(dao.decisions[0].question_payload)
         assert payload["service_id"] == _IDENTITY.service_id
         assert payload["config_version"] == _IDENTITY.config_version
+        assert payload["resume_token"].startswith("token-")
         # I43：授权时的研究边界事实摘要进入请求与持久化决定载荷。
         assert request.boundary_digest == _BOUNDARY_DIGEST
         assert payload["boundary_digest"] == _BOUNDARY_DIGEST
@@ -267,68 +382,98 @@ class TestToolRuntimeExecute:
         assert decision.expires_at is not None
         expires_at = datetime.strptime(decision.expires_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
         assert datetime.now(UTC) < expires_at <= datetime.now(UTC) + timedelta(minutes=6)
+        # R2-I33：工具调用前先计数一次。
+        assert dao.admissions[0].tool_calls == 1
         assert dao.results[-1].outcome_state == "completed"
         assert dao.results[-1].result_payload is not None
 
-    async def test_disabled_source_blocks_before_decision_with_zero_dispatch(self) -> None:
+    async def test_disabled_source_blocks_before_decision_with_zero_dispatch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """I43：来源已禁用即零决定/零 claim/零派发（不把「读不到/已禁用」当作可用）。"""
 
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
         dao = _Dao()
         boundary = _Boundary(blocked_reason="source_disabled")
         runtime = _runtime(dispatcher, dao, boundary)
+        _install_native_wait(monkeypatch, answer={"approve": True})
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        results = await _request_approval(runtime)
 
-        assert outcome.state is ToolCallState.FAILED
-        assert outcome.result == {"state": "denied", "reason": AgentErrorCode.SOURCE_DISABLED.value}
+        denied = results.approvals["call-1"]
+        assert isinstance(denied, ToolDenied)
+        assert denied.message == AgentErrorCode.SOURCE_DISABLED.value
         assert dao.decisions == []
         assert dao.results == []
         assert dispatcher.requests == []
         assert boundary.calls == 1
 
-    async def test_missing_permission_is_denied_with_zero_dispatch(self) -> None:
+    async def test_missing_permission_is_denied_with_zero_dispatch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
         dao = _Dao(decision_error=AgentServiceError(AgentErrorCode.SOURCE_DISABLED, "revoked", "id"))
         runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": True})
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        results = await _request_approval(runtime)
 
-        assert outcome.state is ToolCallState.FAILED
-        assert outcome.result == {"state": "denied", "reason": AgentErrorCode.SOURCE_DISABLED.value}
+        denied = results.approvals["call-1"]
+        assert isinstance(denied, ToolDenied)
+        assert denied.message == AgentErrorCode.SOURCE_DISABLED.value
         assert dispatcher.requests == []
 
-    async def test_dispatcher_denial_is_recorded_as_failed(self) -> None:
+    async def test_dispatcher_denial_is_recorded_as_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(AgentServiceError(AgentErrorCode.POLICY_DENIED, "stale", "id"))
         dao = _Dao()
         runtime = _runtime(dispatcher, dao)
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        outcome = await self._approved(monkeypatch, runtime)
 
         assert outcome.state is ToolCallState.FAILED
         assert dao.results[-1].outcome_state == "failed"
 
-    async def test_result_save_failure_is_explicit(self) -> None:
+    async def test_result_save_failure_is_explicit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {"answer": 1}, "op-1"))
         dao = _Dao(result_error=RuntimeError("db down"))
         runtime = _runtime(dispatcher, dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
-            await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+            await self._approved(monkeypatch, runtime)
 
         assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
         assert excinfo.value.sanitized_message == "tool_result_not_saved"
 
-    async def test_budget_exceeded_records_unknown_then_raises(self) -> None:
+    async def test_budget_exceeded_records_unknown_then_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(MCPBudgetExceeded("single_result_bytes", "id"))
         dao = _Dao()
         runtime = _runtime(dispatcher, dao)
 
         with pytest.raises(MCPBudgetExceeded) as exc:
-            await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+            await self._approved(monkeypatch, runtime)
         assert exc.value.family == "single_result_bytes"
 
         assert dao.results[-1].outcome_state == "unknown"
+
+    async def test_forged_operation_metadata_is_denied_with_zero_dispatch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
+        dao = _Dao()
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": True})
+        results = await _request_approval(runtime)
+        meta = results.metadata["call-1"]
+
+        outcome = await runtime.execute_approved(
+            tool_name="search",
+            arguments={"query": "x"},
+            tool_call_id="call-1",
+            operation_id="op-forged",
+            boundary_digest=meta["boundary_digest"],
+        )
+
+        assert outcome.state is ToolCallState.FAILED
+        assert outcome.result == {"state": "denied", "reason": AgentErrorCode.INPUT_INVALID.value}
+        assert dispatcher.requests == []
 
 
 class _ApprovalDao:
@@ -350,6 +495,7 @@ class _ApprovalDao:
         self.expires_at = None if expires_in is None else _wire(datetime.now(UTC) + timedelta(seconds=expires_in))
         self.decisions: list[Any] = []
         self.results: list[Any] = []
+        self.admissions: list[Any] = []
 
     async def save_tool_decision(self, request: Any) -> ToolGrantFact:
         self.decisions.append(request)
@@ -393,150 +539,210 @@ class _ApprovalDao:
     async def claim_tool_dispatch(self, request: Any) -> ToolGrantFact:
         raise AssertionError("claim must go through dispatcher")
 
+    async def admit_usage(self, request: Any) -> Any:
+        self.admissions.append(request)
+        return None
+
 
 def _wire(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-class _AutoAnswerCoordinator(ToolApprovalCoordinator):
-    """登记等待后立刻落定答复（同事务语义的替身），验证消费后唤醒。"""
-
-    def __init__(self, dao: _ApprovalDao, *, approve: bool) -> None:
-        super().__init__()
-        self._dao = dao
-        self._approve = approve
-
-    def prepare(self, *, decision_id: str) -> Any:
-        ticket = super().prepare(decision_id=decision_id)
-        self._dao.state = ToolGrantState.GRANTED if self._approve else ToolGrantState.REVOKED
-        self._dao.approval = self._approve
-        self.notify_consumed(decision_id)
-        return ticket
-
-
-class _CancellingTicket:
-    async def wait(self, timeout_s: float) -> bool:
-        raise asyncio.CancelledError()
-
-
-class _CancellingCoordinator:
-    def prepare(self, *, decision_id: str) -> _CancellingTicket:
-        return _CancellingTicket()
-
-    def release(self, ticket: _CancellingTicket) -> None:
-        return None
-
-    def notify_consumed(self, decision_id: str) -> None:
-        return None
-
-
 class TestToolApprovalWait:
-    async def test_pending_waits_then_denies_with_approval_timeout(self) -> None:
-        """PENDING 超时未答 → approval_timeout，零派发，如实落 failed/not_dispatched。"""
+    async def test_pending_timeout_denies_with_approval_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """PENDING 超时未答 → approval_timeout，零派发，如实落 failed。"""
 
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
         dao = _ApprovalDao()
-        runtime = _runtime(dispatcher, dao, approvals=ToolApprovalCoordinator(), approval_timeout_s=0.01)
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, error=ExternalEventError("approval_timeout"))
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        results = await _request_approval(runtime)
 
-        assert outcome.state is ToolCallState.FAILED
-        assert outcome.result == {"state": "denied", "reason": "approval_timeout"}
+        denied = results.approvals["call-1"]
+        assert isinstance(denied, ToolDenied)
+        assert denied.message == "approval_timeout"
         assert dispatcher.requests == []
         assert dao.results[-1].outcome_state == "failed"
 
-    async def test_user_rejection_denies_with_permission_rejected(self) -> None:
+    async def test_user_rejection_denies_with_permission_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
         dao = _ApprovalDao()
-        runtime = _runtime(dispatcher, dao, approvals=_AutoAnswerCoordinator(dao, approve=False))
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": False})
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        results = await _request_approval(runtime)
 
-        assert outcome.state is ToolCallState.FAILED
-        assert outcome.result == {"state": "denied", "reason": "permission_rejected"}
+        denied = results.approvals["call-1"]
+        assert isinstance(denied, ToolDenied)
+        assert denied.message == "permission_rejected"
         assert dispatcher.requests == []
         assert dao.results[-1].outcome_state == "failed"
 
-    async def test_approval_dispatches_once_and_replay_does_not_resend(self) -> None:
+    async def test_malformed_answer_is_denied_as_input_invalid(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
+        dao = _ApprovalDao()
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": "yes"})
+
+        results = await _request_approval(runtime)
+
+        denied = results.approvals["call-1"]
+        assert isinstance(denied, ToolDenied)
+        assert denied.message == AgentErrorCode.INPUT_INVALID.value
+        assert dispatcher.requests == []
+
+    async def test_approval_dispatches_once_and_replay_does_not_resend(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {"answer": 1}, "op-1"))
         dao = _ApprovalDao()
-        runtime = _runtime(dispatcher, dao, approvals=_AutoAnswerCoordinator(dao, approve=True))
-
-        first = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": True})
+        results = await _request_approval(runtime)
+        meta = results.metadata["call-1"]
+        first = await runtime.execute_approved(
+            tool_name="search",
+            arguments={"query": "x"},
+            tool_call_id="call-1",
+            operation_id=meta["operation_id"],
+            boundary_digest=meta["boundary_digest"],
+        )
 
         assert first.state is ToolCallState.COMPLETED
         assert len(dispatcher.requests) == 1
         assert dao.results[-1].outcome_state == "completed"
 
-        # 已认领/已入终态：同 tool_call_id 重放不得二次外发，也不得把已知结果改写为 failed。
+        # 已认领/已入终态：重放由调用门 CAS 拒绝，按持久事实回明未知，不改写已知结果。
         dao.state = ToolGrantState.CLAIMED
         dao.operation_phase = "result_saved"
         dao.effect_state = "confirmed"
+        replay_dispatcher = _Dispatcher(AgentServiceError(AgentErrorCode.SOURCE_DISABLED, "claimed", "id"))
+        replay_runtime = _runtime(replay_dispatcher, dao)
         results_before = len(dao.results)
 
-        replay = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        replay = await replay_runtime.execute_approved(
+            tool_name="search",
+            arguments={"query": "x"},
+            tool_call_id="call-1",
+            operation_id=meta["operation_id"],
+            boundary_digest=meta["boundary_digest"],
+        )
 
         assert replay.state is ToolCallState.UNKNOWN
-        assert len(dispatcher.requests) == 1
         assert len(dao.results) == results_before
 
-    async def test_revocation_after_grant_denies_with_permission_revoked(self) -> None:
+    async def test_claimed_replay_approves_with_metadata_without_wait(self) -> None:
+        """已认领（已授且已派发）重放：短路批准并交接元数据，不进入等待。"""
+
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
-        dao = _ApprovalDao(state=ToolGrantState.REVOKED, approval=True)
+        dao = _ApprovalDao(state=ToolGrantState.CLAIMED)
         runtime = _runtime(dispatcher, dao)
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        results = await _request_approval(runtime)
 
-        assert outcome.state is ToolCallState.FAILED
-        assert outcome.result == {"state": "denied", "reason": "permission_revoked"}
-        assert dispatcher.requests == []
-        assert dao.results[-1].outcome_state == "failed"
-
-    async def test_cancellation_while_waiting_propagates_with_zero_dispatch(self) -> None:
-        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
-        dao = _ApprovalDao()
-        runtime = _runtime(dispatcher, dao, approvals=_CancellingCoordinator())  # type: ignore[arg-type]
-
-        with pytest.raises(asyncio.CancelledError) as excinfo:
-            await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
-
-        assert excinfo.type is asyncio.CancelledError
+        assert isinstance(results.approvals["call-1"], ToolApproved)
+        assert results.metadata["call-1"] == {
+            "operation_id": _operation_id(_SCOPE, "call-1"),
+            "boundary_digest": _BOUNDARY_DIGEST,
+        }
         assert dispatcher.requests == []
         assert dao.results == []
 
-    async def test_admitted_but_expired_denies_with_approval_timeout(self) -> None:
+    async def test_revocation_before_grant_denies_with_permission_revoked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
+        dao = _ApprovalDao(state=ToolGrantState.REVOKED, approval=True)
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": True})
+
+        results = await _request_approval(runtime)
+
+        denied = results.approvals["call-1"]
+        assert isinstance(denied, ToolDenied)
+        assert denied.message == "permission_revoked"
+        assert dispatcher.requests == []
+        assert dao.results[-1].outcome_state == "failed"
+
+    async def test_cancellation_while_waiting_propagates_with_zero_dispatch(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
+        dao = _ApprovalDao()
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, error=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion 取消类异常无参数可断言，副作用在下方断言
+            await _request_approval(runtime)
+
+        assert dispatcher.requests == []
+        assert dao.results == []
+
+    async def test_admitted_but_expired_denies_with_approval_timeout(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
         dao = _ApprovalDao(state=ToolGrantState.GRANTED, expires_in=-1.0)
         runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": True})
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        results = await _request_approval(runtime)
 
-        assert outcome.state is ToolCallState.FAILED
-        assert outcome.result == {"state": "denied", "reason": "approval_timeout"}
+        denied = results.approvals["call-1"]
+        assert isinstance(denied, ToolDenied)
+        assert denied.message == "approval_timeout"
         assert dispatcher.requests == []
 
-    async def test_claim_race_revocation_is_reclassified_precisely(self) -> None:
+    async def test_claim_race_revocation_is_reclassified_precisely(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        dao = _ApprovalDao()
         dispatcher = _RacingDispatcher(
             AgentServiceError(AgentErrorCode.SOURCE_DISABLED, "revoked", "svc-1:2"),
             lambda: setattr(dao, "state", ToolGrantState.REVOKED),
         )
-        dao = _ApprovalDao(state=ToolGrantState.GRANTED, approval=True)
         runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": True})
+        results = await _request_approval(runtime)
+        meta = results.metadata["call-1"]
 
-        outcome = await runtime.execute(tool_name="search", arguments={"query": "x"}, tool_call_id="call-1")
+        outcome = await runtime.execute_approved(
+            tool_name="search",
+            arguments={"query": "x"},
+            tool_call_id="call-1",
+            operation_id=meta["operation_id"],
+            boundary_digest=meta["boundary_digest"],
+        )
 
         assert outcome.state is ToolCallState.FAILED
         assert outcome.result == {"state": "denied", "reason": "permission_revoked"}
         assert len(dispatcher.requests) == 1
         assert dao.results[-1].outcome_state == "failed"
 
-    async def test_coordinator_notify_wakes_registered_waiter(self) -> None:
-        coordinator = ToolApprovalCoordinator()
-        ticket = coordinator.prepare(decision_id="decision-1")
-        waiter = asyncio.create_task(ticket.wait(1.0))
-        await asyncio.sleep(0)
+    async def test_multiple_approvals_resolve_independently(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
+        dao = _ApprovalDao()
+        runtime = _runtime(dispatcher, dao)
+        tokens = _install_native_wait(monkeypatch, answer={"approve": True})
+        requests = DeferredToolRequests(
+            approvals=[
+                ToolCallPart(tool_name="search", args={"query": "a"}, tool_call_id="call-1"),
+                ToolCallPart(tool_name="search", args={"query": "b"}, tool_call_id="call-2"),
+            ],
+            validated_args={"call-1": {"query": "a"}, "call-2": {"query": "b"}},
+        )
 
-        coordinator.notify_consumed("decision-1")
+        results = await runtime.handle_deferred_tool_calls(None, requests)  # type: ignore[arg-type]
 
-        assert await asyncio.wait_for(waiter, 1.0) is True
-        coordinator.release(ticket)
+        assert set(results.approvals) == {"call-1", "call-2"}
+        assert all(isinstance(value, ToolApproved) for value in results.approvals.values())
+        assert set(results.metadata) == {"call-1", "call-2"}
+        assert len(tokens) == 2
+        assert len(dao.admissions) == 2
+        assert len(dao.decisions) == 2
+
+    def test_in_flight_tokens_track_and_fail_all(self) -> None:
+        from services.agent_service.tool_runtime import InFlightApprovalTokens
+
+        registry = InFlightApprovalTokens()
+        registry.add("token-a")
+        registry.add("token-b")
+
+        assert registry.pending() == ("token-a", "token-b")
+        assert set(registry.fail_all("runtime_closing")) == {"token-a", "token-b"}
+        assert registry.pending() == ()

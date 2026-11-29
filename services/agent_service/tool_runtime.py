@@ -11,12 +11,16 @@
 - **逐调用人答（P1-10）**：决定只落 ``pending`` + 有界有效期，只有本次答复被
   消费且为批准才激活 ``granted``；启连审核/目录勾选不构成逐调用批准，未答/
   拒答/过期一律零派发；
-- **可恢复审批等待（D7-01）**：``pending`` 后由
-  :class:`ToolApprovalCoordinator` 按 ``decision_id`` 登记等待本次答复事件，
-  受决定有效期与单次工具 deadline 上限约束；答复消费事务（``consume_answer``）
-  完成后唤醒等待者，醒后仍以持久 ``agent_decision`` 事实重核（不复用内存
-  事件作为授权证据，重启/跨任务恢复均按库内状态判定）；严禁在不可中断 step
-  内死循环轮询，``CancelledError`` 原样传播（R2）；
+- **原生审批等待（P0 D7-01）**：``pending`` 后由原生
+  ``HandleDeferredToolCalls`` 双参 handler 逐调用调用
+  :func:`pydantic_ai.external_events.wait_for_external_event`（单轮多工具并行、
+  各自独立 token），人工答复经 ``deliver_answer`` 调 ``resolve_external_event``
+  唤醒；超时/拒批在 handler 内关单（``save_tool_result``）后返 ``ToolDenied``，
+  绝不把待答伪装成 ``source_disabled``；``CancelledError`` 原样传播（R2）；
+- **批准后经元数据交接**：handler 返回 ``DeferredToolResults.metadata[call_id]``
+  携带 ``operation_id`` / ``boundary_digest``，真实工具函数从
+  ``ctx.tool_call_metadata`` 读取后派发，保证调用门与授权核验同一 operation 与
+  边界事实（不新造第二权限来源）；
 - **恢复后全量重核与幂等防重发**：再次 claim 前由 DAO 在事务内重核有效期、
   执行轮次、参数/授权摘要、撤销状态与 ``agent_operation`` 尚未出站/未入终态
   （CAS）；已认领/已出站的重放只回明未知，不二次外发，也不把已知结果改写成
@@ -31,8 +35,8 @@
 
 生产组合根经 :func:`build_tool_runtime_factory` 接线：只认用户显式启连的单一服务，
 未启连 / 无授权 / 目录漂移一律返回 ``None``（叶 Agent 零工具、零外发），
-**不会隐式建连**。答复消费经组合根登记 ``AnswerConsumerRegistry``，消费成功后
-唤醒同一进程内的审批等待者。
+**不会隐式建连**。停机时由组合根对在途 token 调 ``fail_external_event`` 快退
+（:class:`InFlightApprovalTokens`），不阻塞 ``DBOS.destroy()``。
 """
 
 from __future__ import annotations
@@ -40,12 +44,16 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final, Protocol, cast
+from typing import Any, ClassVar, Final, Protocol, cast
 
-from pydantic_ai import Tool
+from jsonschema.exceptions import SchemaError
+from jsonschema.validators import Draft202012Validator
+from pydantic_ai import DeferredToolRequests, DeferredToolResults, Tool, ToolApproved, ToolDenied
+from pydantic_ai.external_events import ExternalEventError, fail_external_event, wait_for_external_event
+from pydantic_ai.tools import RunContext
 
 from core.agent_types import (
     AgentErrorCode,
@@ -58,6 +66,7 @@ from core.agent_types import (
     SaveToolResultRequest,
     ToolGrantFact,
     ToolGrantState,
+    UsageAdmissionRequest,
     resolve_tool_allowlist,
     sha256_hex,
     stable_id,
@@ -77,26 +86,35 @@ from services.agent_service.mcp_tools import (
 )
 from services.agent_service.tool_boundary import BoundarySourceReader, DaoToolBoundaryPort
 from services.agent_service.tool_grants import DaoToolGrantPort
-from services.agent_service.tools import ToolSpec, build_deferred_tools, validate_tool_schema
+from utils.singleton_registry import register_singleton
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "APPROVAL_TIMEOUT",
+    "MAX_TOOL_ROUNDS",
     "PERMISSION_REJECTED",
     "PERMISSION_REVOKED",
-    "ToolApprovalCoordinator",
-    "ToolApprovalPort",
-    "ToolApprovalTicket",
+    "InFlightApprovalTokens",
     "ToolDecisionDao",
     "ToolRunScope",
     "ToolRuntime",
     "ToolRuntimeFactory",
+    "ToolSpec",
+    "build_runtime_tools",
     "build_tool_runtime",
     "build_tool_runtime_factory",
+    "validate_tool_schema",
 ]
 
 _JSON_SEPARATORS: Final[tuple[str, str]] = (",", ":")
+_SCHEMA_PATH: Final[str] = "$.tool.schema"
+_NAME_PATH: Final[str] = "$.tool.name"
+_DESCRIPTION_PATH: Final[str] = "$.tool.description"
+#: 原生审批等待在 pydantic-ai 历史中的稳定名（重放按名匹配）。
+_APPROVAL_WAIT_NAME: Final[str] = "qtrading_tool_approval"
+#: 工具轮次上限：与既有 ``LoopLimits.max_tool_calls`` 默认值一致，不新增产品数值。
+MAX_TOOL_ROUNDS: Final[int] = 20
 #: 单次工具许可的人答窗口（P1-10）：过期即不可回答/不可认领，必须重新发起调用。
 #: 值为有界默认（不存在「无限期授权」）；调用方未给期限即拒绝（DAO 强制）。
 _TOOL_DECISION_TTL: Final[timedelta] = timedelta(minutes=5)
@@ -116,74 +134,12 @@ PERMISSION_REVOKED: Final[str] = "permission_revoked"
 _TERMINAL_OPERATION_PHASES: Final[frozenset[str]] = frozenset({"result_saved", "failed_confirmed", "unknown"})
 
 
-class ToolApprovalTicket:
-    """一次审批等待的登记句柄：只负责唤醒，不承载授权事实。"""
+class _ApprovalShortCircuit(Exception):
+    """决定保存后发现已授/已撤：无需等待本次答复，立即按持久事实收口。"""
 
-    def __init__(self, *, decision_id: str) -> None:
-        self.decision_id = decision_id
-        # 在 prepare() 的运行循环内创建，实例不跨循环复用。
-        self._loop = asyncio.get_running_loop()
-        self._event = asyncio.Event()  # R11_ALLOWED: 运行循环内创建，实例不跨循环复用
-
-    async def wait(self, timeout_s: float) -> bool:
-        """等待答复消费唤醒；超时返回 ``False``，取消原样传播（R2）。"""
-
-        if timeout_s <= 0:
-            return False
-        try:
-            async with asyncio.timeout(timeout_s):
-                await self._event.wait()
-            return True
-        except TimeoutError:
-            return False
-
-    def _notify(self) -> None:
-        """跨任务/跨线程安全唤醒（DBOS 消费步骤可能不在等待者线程）。"""
-
-        try:
-            self._loop.call_soon_threadsafe(self._event.set)
-        except RuntimeError:
-            # 等待者循环已关闭：等待方已取消/退出，无对象可唤醒。
-            return
-
-
-class ToolApprovalCoordinator:
-    """进程内可恢复审批等待登记（D7-01）。
-
-    只做「唤醒」：答复消费事务提交后由组合根调用 :meth:`notify_consumed`，
-    被唤醒方必须重新读取持久 ``agent_decision`` 事实，内存事件不构成授权证据。
-    """
-
-    def __init__(self) -> None:
-        self._waiters: dict[str, list[ToolApprovalTicket]] = {}
-
-    def prepare(self, *, decision_id: str) -> ToolApprovalTicket:
-        ticket = ToolApprovalTicket(decision_id=decision_id)
-        self._waiters.setdefault(decision_id, []).append(ticket)
-        return ticket
-
-    def release(self, ticket: ToolApprovalTicket) -> None:
-        remaining = [item for item in self._waiters.get(ticket.decision_id, ()) if item is not ticket]
-        if remaining:
-            self._waiters[ticket.decision_id] = remaining
-        else:
-            self._waiters.pop(ticket.decision_id, None)
-
-    def notify_consumed(self, decision_id: str) -> None:
-        """答复消费成功后唤醒该决定的所有等待者（幂等，可重复调用）。"""
-
-        for ticket in tuple(self._waiters.get(decision_id, ())):
-            ticket._notify()
-
-
-class ToolApprovalPort(Protocol):
-    """审批等待端口（生产为 :class:`ToolApprovalCoordinator`）。"""
-
-    def prepare(self, *, decision_id: str) -> ToolApprovalTicket: ...
-
-    def release(self, ticket: ToolApprovalTicket) -> None: ...
-
-    def notify_consumed(self, decision_id: str) -> None: ...
+    def __init__(self, state: ToolGrantState) -> None:
+        super().__init__(state.value)
+        self.state = state
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +149,43 @@ class _PermissionState:
     scope: OperationGrantScope | None
     denied_reason: str | None = None
     already_started: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ToolSpec:
+    """一条待装工具的完整定义（名称 + 说明 + 完整 JSON Schema）。"""
+
+    name: str
+    description: str
+    json_schema: Mapping[str, Any]
+
+
+def _require_text(value: object, path: str) -> str:
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise AgentValidationError("invalid_tool_field", path)
+    return value
+
+
+def validate_tool_schema(spec: ToolSpec) -> None:
+    """完整 schema 程序校验（D2）；失败抛 ``AgentValidationError``，不放行半截 schema。"""
+
+    _require_text(spec.name, _NAME_PATH)
+    _require_text(spec.description, _DESCRIPTION_PATH)
+    schema = spec.json_schema
+    if not isinstance(schema, Mapping):
+        raise AgentValidationError("invalid_schema", _SCHEMA_PATH)
+    try:
+        Draft202012Validator.check_schema(dict(schema))
+    except SchemaError as exc:
+        raise AgentValidationError("invalid_schema", _SCHEMA_PATH) from exc
+    if schema.get("type") != "object":
+        raise AgentValidationError("invalid_schema", f"{_SCHEMA_PATH}.type")
+    properties = schema.get("properties")
+    if not isinstance(properties, Mapping):
+        raise AgentValidationError("invalid_schema", f"{_SCHEMA_PATH}.properties")
+    if schema.get("additionalProperties") is not False:
+        # 缺省/True 都允许额外字段，参数集合不闭合即无法与授权摘要绑定。
+        raise AgentValidationError("invalid_schema", f"{_SCHEMA_PATH}.additionalProperties")
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,16 +210,26 @@ class ToolDecisionDao(Protocol):
 
     async def claim_tool_dispatch(self, request: GrantRevisionRequest) -> ToolGrantFact: ...
 
+    async def admit_usage(self, request: UsageAdmissionRequest) -> Any: ...
+
 
 class ToolRuntimeDao(ToolDecisionDao, BoundarySourceReader, Protocol):
     """工具 runtime 工厂所需的完整 DAO 面：决定/结果/授权反查 + 研究边界来源事实。"""
 
 
 @dataclass(frozen=True, slots=True)
-class ToolRuntime:
-    """已装配的工具集与执行端口（实现 ``ToolExecutorPort``）。"""
+class _ApprovalDecision:
+    """单个人工审批的解析结果：SDK 审批对象 + 批准时交接给真实工具的元数据。"""
 
-    tools: tuple[Tool[Any], ...]
+    tool_call_id: str
+    approval: bool | ToolApproved | ToolDenied
+    metadata: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRuntime:
+    """已装配的工具目录与原生审批/派发端口（实现 ``HandleDeferredToolCalls`` handler）。"""
+
     dispatcher: MCPToolDispatcher
     catalog: tuple[MCPToolDescriptor, ...]
     connection_generation: int
@@ -239,22 +242,195 @@ class ToolRuntime:
     audit_scope: tuple[str, ...]
     dao: ToolDecisionDao
     boundary: ToolBoundaryPort
-    #: 审批等待端口；``None`` = 无可恢复等待能力（PENDING 直接按超时零派发）。
-    approvals: ToolApprovalPort | None = None
+    specs: tuple[ToolSpec, ...] = ()
     #: 单次审批等待上限（另受决定 ``expires_at`` 约束；生产取单次工具 deadline）。
     approval_timeout_s: float = _TOOL_DECISION_TTL.total_seconds()
 
-    async def execute(
+    def build_tools(self) -> tuple[Tool[Any], ...]:
+        """装真实执行工具（``requires_approval=True``）：批准后才派发。"""
+
+        return build_runtime_tools(self.specs, self)
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[Any], requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        """原生双参 handler：逐调用并行等待人工答复，返回 SDK 审批结果。
+
+        在 run 内直接调用（不进入 durable unit），故可安全使用进程内
+        ``wait_for_external_event``；``requests.calls``（外部执行型）本 PR 不注册，
+        出现即不接管。``CancelledError`` 原样传播（R2）。
+        """
+
+        del ctx
+        if requests.calls:
+            return None
+        if not requests.approvals:
+            return None
+        decisions = await asyncio.gather(
+            *(
+                self._resolve_approval(
+                    tool_call_id=call.tool_call_id,
+                    tool_name=call.tool_name,
+                    arguments=dict(requests.validated_args.get(call.tool_call_id, {})),
+                )
+                for call in requests.approvals
+            )
+        )
+        approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
+        metadata: dict[str, dict[str, Any]] = {}
+        for decision in decisions:
+            approvals[decision.tool_call_id] = decision.approval
+            if decision.metadata is not None:
+                metadata[decision.tool_call_id] = decision.metadata
+        return DeferredToolResults(approvals=approvals, metadata=metadata)
+
+    async def _resolve_approval(
+        self, *, tool_call_id: str, tool_name: str, arguments: dict[str, Any]
+    ) -> _ApprovalDecision:
+        """决定落库 → 原生等待本次答复 → 批准/拒批/超时的精确结果（零派发）。"""
+
+        operation_id = _operation_id(self.scope, tool_call_id)
+        decision_id = _decision_id(self.scope, tool_call_id)
+        # R2-I33：每次真实工具调用前先计数一次（被拒调用同样计数，零派发）。
+        await self.dao.admit_usage(
+            UsageAdmissionRequest(
+                user_scope=self.scope.user_scope,
+                execution_id=self.scope.execution_id,
+                tool_calls=1,
+            )
+        )
+        try:
+            arguments_digest = canonical_arguments_digest(arguments)
+        except (TypeError, ValueError, RecursionError):
+            return _ApprovalDecision(tool_call_id, ToolDenied("invalid_arguments"))
+        descriptor = next((item for item in self.catalog if item.name == tool_name), None)
+        if descriptor is None:
+            return _ApprovalDecision(tool_call_id, ToolDenied(AgentErrorCode.INPUT_INVALID.value))
+        # I43：保存决定前冻结研究边界事实。来源已禁用即零决定/零 claim/零派发；
+        # 事实不可得（DAO 故障）原样传播，不以「读不到」当作「无禁用来源」。
+        attestation = await self.boundary.attest()
+        if attestation.blocked_reason is not None:
+            return _ApprovalDecision(tool_call_id, ToolDenied(AgentErrorCode.SOURCE_DISABLED.value))
+
+        tokens = InFlightApprovalTokens()
+        token: str | None = None
+        saved = False
+
+        async def ask(event_token: str) -> None:
+            nonlocal token, saved
+            token = event_token
+            tokens.add(event_token)
+            fact = await self.dao.save_tool_decision(
+                SaveToolDecisionRequest(
+                    user_scope=self.scope.user_scope,
+                    session_id=self.scope.session_id,
+                    execution_id=self.scope.execution_id,
+                    round_id=self.scope.round_id,
+                    node_id=self.scope.node_id,
+                    decision_id=decision_id,
+                    operation_id=operation_id,
+                    tool_call_id=tool_call_id,
+                    tool_name=tool_name,
+                    parameter_digest=arguments_digest,
+                    schema_digest=sha256_hex(descriptor.schema_json),
+                    audit_scope_digest=audit_scope_digest(self.audit_scope),
+                    question_payload=_question_payload(
+                        self.identity, tool_name, arguments_digest, attestation.digest, resume_token=event_token
+                    ),
+                    # P1-10：决定只落 pending 且有界有效期；本决定由本次人答激活，
+                    # 启连审核/目录勾选不构成逐调用批准。
+                    expires_at=_wire_moment(datetime.now(UTC) + _TOOL_DECISION_TTL),
+                )
+            )
+            saved = True
+            if fact.grant_state in (
+                ToolGrantState.GRANTED,
+                ToolGrantState.CLAIMED,
+                ToolGrantState.REVOKED,
+            ):
+                # 恢复/重放：同一决定已授、已认领或已撤，不必再等本次答复。
+                raise _ApprovalShortCircuit(fact.grant_state)
+
+        try:
+            try:
+                payload = await wait_for_external_event(
+                    name=_APPROVAL_WAIT_NAME,
+                    ask=ask,
+                    timeout=timedelta(seconds=max(0.001, self.approval_timeout_s)),
+                )
+            except _ApprovalShortCircuit as early:
+                scope = await self.dao.read_operation_grant_scope(operation_id=operation_id)
+                if early.state in (ToolGrantState.GRANTED, ToolGrantState.CLAIMED):
+                    # CLAIMED = 已授且已认领（派发在途/已终态），重放按持久事实批准；
+                    # 真实派发由调用门 CAS 拒绝并回明未知，绝不二次外发。
+                    if early.state is ToolGrantState.GRANTED and _decision_expired(scope):
+                        await self._record(
+                            operation_id,
+                            ToolCallState.FAILED,
+                            {"state": "denied", "reason": APPROVAL_TIMEOUT},
+                        )
+                        return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT))
+                    return _ApprovalDecision(
+                        tool_call_id,
+                        ToolApproved(),
+                        {"operation_id": operation_id, "boundary_digest": attestation.digest},
+                    )
+                reason = _revocation_reason(scope)
+                await self._record(operation_id, ToolCallState.FAILED, {"state": "denied", "reason": reason})
+                return _ApprovalDecision(tool_call_id, ToolDenied(reason))
+            except ExternalEventError:
+                # 超时 / 停机快退 / 已重放：本次未获批准，按精确原因关单。
+                if saved:
+                    await self._record(
+                        operation_id,
+                        ToolCallState.FAILED,
+                        {"state": "denied", "reason": APPROVAL_TIMEOUT},
+                    )
+                return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT))
+            except asyncio.CancelledError:
+                raise
+            except EngineDisposedError:
+                raise
+            except AgentServiceError as exc:
+                if exc.code in _DENIED_CODES:
+                    # 保存决定即被拒（来源禁用/策略拒绝）：零决定、零派发。
+                    return _ApprovalDecision(tool_call_id, ToolDenied(exc.code.value))
+                raise
+        finally:
+            if token is not None:
+                tokens.discard(token)
+
+        approved, reason = _approval_answer(payload)
+        if not approved:
+            if saved:
+                await self._record(operation_id, ToolCallState.FAILED, {"state": "denied", "reason": reason})
+            return _ApprovalDecision(tool_call_id, ToolDenied(reason))
+        # 批准事实已由 ``consume_answer`` 在人答事务内激活 granted；此处不把内存
+        # payload 当授权证据，派发前调用门仍按持久事实全量重核（R21/D7-01）。
+        return _ApprovalDecision(
+            tool_call_id,
+            ToolApproved(),
+            {"operation_id": operation_id, "boundary_digest": attestation.digest},
+        )
+
+    async def execute_approved(
         self,
         *,
         tool_name: str,
         arguments: dict[str, Any],
         tool_call_id: str,
+        operation_id: str,
+        boundary_digest: str,
     ) -> ToolCallOutcome:
-        """决定 → claim → 派发 → 结果落库；任一步不可证即零派发/如实失败。"""
+        """真实工具函数入口：claim → 派发 → 结果落库（决定与等待已在 handler 完成）。"""
 
-        operation_id = _operation_id(self.scope, tool_call_id)
-        decision_id = _decision_id(self.scope, tool_call_id)
+        if operation_id != _operation_id(self.scope, tool_call_id):
+            # 元数据不得指向别的调用（防伪造交接）。
+            return ToolCallOutcome(
+                ToolCallState.FAILED,
+                {"state": "denied", "reason": AgentErrorCode.INPUT_INVALID.value},
+                operation_id,
+            )
         try:
             arguments_digest = canonical_arguments_digest(arguments)
         except (TypeError, ValueError, RecursionError):
@@ -270,57 +446,6 @@ class ToolRuntime:
                 {"state": "denied", "reason": AgentErrorCode.INPUT_INVALID.value},
                 operation_id,
             )
-        # I43：保存决定前冻结研究边界事实。来源已禁用即零决定/零 claim/零派发；
-        # 事实不可得（DAO 故障）原样传播，不以「读不到」当作「无禁用来源」。
-        attestation = await self.boundary.attest()
-        if attestation.blocked_reason is not None:
-            return ToolCallOutcome(
-                ToolCallState.FAILED,
-                {"state": "denied", "reason": AgentErrorCode.SOURCE_DISABLED.value},
-                operation_id,
-            )
-        try:
-            fact = await self.dao.save_tool_decision(
-                SaveToolDecisionRequest(
-                    user_scope=self.scope.user_scope,
-                    session_id=self.scope.session_id,
-                    execution_id=self.scope.execution_id,
-                    round_id=self.scope.round_id,
-                    node_id=self.scope.node_id,
-                    decision_id=decision_id,
-                    operation_id=operation_id,
-                    tool_call_id=tool_call_id,
-                    tool_name=tool_name,
-                    parameter_digest=arguments_digest,
-                    schema_digest=sha256_hex(descriptor.schema_json),
-                    audit_scope_digest=audit_scope_digest(self.audit_scope),
-                    question_payload=_question_payload(self.identity, tool_name, arguments_digest, attestation.digest),
-                    # P1-10：决定只落 pending 且有界有效期；本决定由本次人答激活，
-                    # 启连审核/目录勾选不构成逐调用批准。
-                    expires_at=_wire_moment(datetime.now(UTC) + _TOOL_DECISION_TTL),
-                )
-            )
-        except asyncio.CancelledError:
-            raise
-        except EngineDisposedError:
-            raise
-        except AgentServiceError as exc:
-            if exc.code in _DENIED_CODES:
-                return ToolCallOutcome(
-                    ToolCallState.FAILED,
-                    {"state": "denied", "reason": exc.code.value},
-                    operation_id,
-                )
-            raise
-
-        # D7-01：pending 时等待本次 decision_id 的答复事件；醒后（或无可恢复等待
-        # 能力时）一律以持久许可事实重核，精确区分超时/拒绝/撤销/已出站重放。
-        permission = await self._resolve_permission(decision_id=decision_id, operation_id=operation_id, fact=fact)
-        if permission.already_started:
-            return await self._already_started(operation_id, permission.scope)
-        if permission.denied_reason is not None:
-            return await self._deny(operation_id, permission.denied_reason, scope=permission.scope)
-
         request = ToolCallRequest(
             identity=self.identity,
             tool_name=tool_name,
@@ -332,7 +457,7 @@ class ToolRuntime:
             permission_tools=self.permission_tools,
             operation_id=operation_id,
             connection_generation=self.connection_generation,
-            boundary_digest=attestation.digest,
+            boundary_digest=boundary_digest,
         )
         try:
             outcome = await self.dispatcher.call(request)
@@ -359,59 +484,6 @@ class ToolRuntime:
             raise
         await self._record(operation_id, outcome.state, outcome.result)
         return outcome
-
-    async def _resolve_permission(
-        self, *, decision_id: str, operation_id: str, fact: ToolGrantFact
-    ) -> _PermissionState:
-        """读取持久许可事实；pending 先等待答复，醒后仍以库内状态为准。"""
-
-        scope = await self.dao.read_operation_grant_scope(operation_id=operation_id)
-        state = scope.grant_state if scope is not None else fact.grant_state
-        if state is ToolGrantState.PENDING:
-            await self._await_answer(decision_id=decision_id, operation_id=operation_id, scope=scope)
-            scope = await self.dao.read_operation_grant_scope(operation_id=operation_id)
-            state = scope.grant_state if scope is not None else ToolGrantState.PENDING
-        if state is ToolGrantState.GRANTED:
-            if _decision_expired(scope):
-                return _PermissionState(scope=scope, denied_reason=APPROVAL_TIMEOUT)
-            if scope is not None and _operation_started(scope):
-                return _PermissionState(scope=scope, already_started=True)
-            return _PermissionState(scope=scope)
-        if state is ToolGrantState.REVOKED:
-            return _PermissionState(scope=scope, denied_reason=_revocation_reason(scope))
-        if state is ToolGrantState.CLAIMED:
-            return _PermissionState(scope=scope, already_started=True)
-        # 等待结束仍 pending：本次未答/不可解释，按超时零派发。
-        return _PermissionState(scope=scope, denied_reason=APPROVAL_TIMEOUT)
-
-    async def _await_answer(self, *, decision_id: str, operation_id: str, scope: OperationGrantScope | None) -> None:
-        """登记并等待本次答复事件（单次有界等待，不做不可中断轮询）。"""
-
-        if self.approvals is None:
-            return
-        timeout_s = self._approval_remaining(scope)
-        if timeout_s <= 0:
-            return
-        ticket = self.approvals.prepare(decision_id=decision_id)
-        try:
-            # 可恢复：注册后立即复核持久事实，防「答复在注册前已消费」的丢唤醒。
-            latest = await self.dao.read_operation_grant_scope(operation_id=operation_id)
-            if latest is not None and latest.grant_state is not ToolGrantState.PENDING:
-                return
-            timeout_s = self._approval_remaining(latest if latest is not None else scope, fallback=timeout_s)
-            if timeout_s <= 0:
-                return
-            await ticket.wait(timeout_s)
-        finally:
-            self.approvals.release(ticket)
-
-    def _approval_remaining(self, scope: OperationGrantScope | None, *, fallback: float | None = None) -> float:
-        limit = self.approval_timeout_s if fallback is None else min(self.approval_timeout_s, fallback)
-        if scope is not None:
-            expires_at = _parse_wire_moment(scope.expires_at)
-            if expires_at is not None:
-                limit = min(limit, (expires_at - datetime.now(UTC)).total_seconds())
-        return max(0.0, limit)
 
     async def _classify_dispatch_refusal(self, operation_id: str) -> _PermissionState | None:
         """claim 被拒后按持久事实还原原因；``None`` = 与许可状态无关的拒绝。"""
@@ -535,12 +607,20 @@ def _canonical_text(payload: Any) -> str:
         ) from exc
 
 
-def _question_payload(identity: MCPServiceIdentity, tool_name: str, arguments_digest: str, boundary_digest: str) -> str:
+def _question_payload(
+    identity: MCPServiceIdentity,
+    tool_name: str,
+    arguments_digest: str,
+    boundary_digest: str,
+    *,
+    resume_token: str,
+) -> str:
     """决定问题载荷（人可读 + 摘要）；不含参数原文，避免把调用细节写入问题文本。
 
     ``service_id`` / ``config_version`` 是持久化的「研究引用了该 MCP 配置版」证据：
     断开/更新共享配置前由 DAO 据此核对仍未终结的使用者（I59）。``boundary_digest``
     是授权时冻结的研究边界事实摘要（I43），派发前由调用门新鲜重核比对。
+    ``resume_token`` 是原生审批等待的事件令牌：人答侧据此唤醒等待者，不写原文参数。
     """
 
     return _canonical_text(
@@ -551,8 +631,145 @@ def _question_payload(identity: MCPServiceIdentity, tool_name: str, arguments_di
             "boundary_digest": boundary_digest,
             "service_id": identity.service_id,
             "config_version": identity.config_version,
+            "resume_token": resume_token,
         }
     )
+
+
+def _approval_answer(payload: object) -> tuple[bool, str]:
+    """解析 ``resolve_external_event`` 的答复载荷：``{"approve": bool}``。
+
+    键名与保存决定时的 ``_TOOL_APPROVAL_ANSWER_SCHEMA`` / UI 答复载荷一致
+    （``deliver_answer`` 原样转发已消费的答复命令载荷）；形状不明即按
+    ``INPUT_INVALID`` 拒绝（不把无法解释的答复当批准，R21）。
+    """
+
+    if not isinstance(payload, Mapping):
+        return False, AgentErrorCode.INPUT_INVALID.value
+    approved = payload.get("approve")
+    if not isinstance(approved, bool):
+        return False, AgentErrorCode.INPUT_INVALID.value
+    if approved:
+        return True, ""
+    reason = payload.get("reason")
+    if isinstance(reason, str) and reason in {PERMISSION_REJECTED, APPROVAL_TIMEOUT, PERMISSION_REVOKED}:
+        return False, reason
+    return False, PERMISSION_REJECTED
+
+
+def _tool_result_text(outcome: ToolCallOutcome) -> str:
+    """把调用结果转成模型可读文本；未知/失败显式标注，不伪装成功。"""
+
+    if outcome.state is ToolCallState.UNKNOWN:
+        return _canonical_text({"state": "unknown", "operation_id": outcome.operation_id})
+    if outcome.state is ToolCallState.FAILED:
+        payload: dict[str, Any] = {"state": "failed", "operation_id": outcome.operation_id}
+        if outcome.result:
+            payload.update(outcome.result)
+        return _canonical_text(payload)
+    return _canonical_text(outcome.result if outcome.result is not None else {"state": "completed"})
+
+
+def _make_tool_fn(runtime: ToolRuntime) -> Callable[..., Awaitable[str]]:
+    async def _tool_fn(ctx: RunContext[Any], **kwargs: Any) -> str:
+        metadata = ctx.tool_call_metadata
+        if not isinstance(metadata, Mapping):
+            return _canonical_text({"state": "failed", "error": "missing_call_metadata"})
+        operation_id = metadata.get("operation_id")
+        boundary_digest = metadata.get("boundary_digest")
+        tool_name = ctx.tool_name
+        tool_call_id = ctx.tool_call_id
+        if (
+            not isinstance(operation_id, str)
+            or not operation_id
+            or not isinstance(boundary_digest, str)
+            or not boundary_digest
+            or not isinstance(tool_name, str)
+            or not tool_name
+            or not isinstance(tool_call_id, str)
+            or not tool_call_id
+        ):
+            return _canonical_text({"state": "failed", "error": "missing_call_metadata"})
+        outcome = await runtime.execute_approved(
+            tool_name=tool_name,
+            arguments=dict(kwargs),
+            tool_call_id=tool_call_id,
+            operation_id=operation_id,
+            boundary_digest=boundary_digest,
+        )
+        if outcome.state is ToolCallState.UNKNOWN:
+            # I15：后效未知的 operation 交叶终态汇总（不重试、不伪装失败/成功）。
+            refs = getattr(ctx.deps, "unknown_operation_refs", None)
+            if isinstance(refs, list) and outcome.operation_id and outcome.operation_id not in refs:
+                refs.append(outcome.operation_id)
+        return _tool_result_text(outcome)
+
+    return _tool_fn
+
+
+def build_runtime_tools(specs: Sequence[ToolSpec], runtime: ToolRuntime) -> tuple[Tool[Any], ...]:
+    """把已校验的 spec 装成真实执行工具，并标记 ``requires_approval``。
+
+    模型回合只产出审批请求（``DeferredToolRequests.approvals``），批准后 SDK 才
+    调用真实函数并经 ``ctx.tool_call_metadata`` 交接 ``operation_id``/边界摘要；
+    ``sequential=True`` 保证逐次授权与派发。
+    """
+
+    tool_fn = _make_tool_fn(runtime)
+    tools: list[Tool[Any]] = []
+    for spec in specs:
+        tool = Tool.from_schema(
+            tool_fn,
+            name=spec.name,
+            description=spec.description,
+            json_schema=dict(spec.json_schema),
+            takes_ctx=True,
+            sequential=True,
+        )
+        tools.append(replace(tool, requires_approval=True))
+    return tuple(tools)
+
+
+@register_singleton
+class InFlightApprovalTokens:
+    """进程内在途审批 token 登记（停机快退用，不承载授权事实）。
+
+    原生 ``wait_for_external_event`` 没有「列出所有等待者」的 API，故由 handler
+    在 ``ask`` 中登记、等待结束即移除；组合根停机时对剩余 token 调
+    ``fail_external_event``，让等待方立即以 ``ExternalEventError`` 收口，
+    不阻塞 ``DBOS.destroy()``。已超时/已重放的 token 失败会抛 ``UserError``，
+    此处容忍（目标状态已达成）。
+    """
+
+    _instance: ClassVar[Any] = None
+    _tokens: ClassVar[set[str]] = set()
+
+    def add(self, token: str) -> None:
+        type(self)._tokens.add(token)
+
+    def discard(self, token: str) -> None:
+        type(self)._tokens.discard(token)
+
+    def pending(self) -> tuple[str, ...]:
+        return tuple(sorted(type(self)._tokens))
+
+    def fail_all(self, reason: str) -> tuple[str, ...]:
+        """对全部在途 token 触发失败，返回已发出失败的 token（便于诊断/测试）。"""
+
+        tokens = self.pending()
+        for token in tokens:
+            try:
+                fail_external_event(token, reason)
+            except Exception:
+                # 已超时/已重放/未注册的 token 无需再处理（目标状态已达成）。
+                continue
+        type(self)._tokens.clear()
+        return tokens
+
+    @classmethod
+    def _reset_singleton(cls) -> None:
+        cls._instance = None
+        cls._tokens.clear()
 
 
 def _operation_id(scope: ToolRunScope, tool_call_id: str) -> str:
@@ -606,16 +823,14 @@ def _specs_from_catalog(catalog: tuple[MCPToolDescriptor, ...], *, allowed: froz
     return tuple(specs)
 
 
-def build_tool_runtime_factory(
-    *, dao: ToolRuntimeDao, lifecycle: MCPServiceLifecycle, approvals: ToolApprovalPort | None = None
-) -> ToolRuntimeFactory:
+def build_tool_runtime_factory(*, dao: ToolRuntimeDao, lifecycle: MCPServiceLifecycle) -> ToolRuntimeFactory:
     """构造逐叶工具工厂：只认显式启连的单一服务，否则零工具（**绝不自动启连**）。
 
     - 无已连接服务 / 多个已连接（无法确定归属）/ 无启连授权 / 目录摘要漂移
       → 返回 ``None``（叶运行零工具）；
     - 其余走 :func:`build_tool_runtime`：冻结目录 ∩ 授权集合 → 完整 schema 校验。
-    - ``approvals`` 为组合根共享的审批等待登记（答复消费侧须调用同一实例的
-      :meth:`ToolApprovalCoordinator.notify_consumed`）。
+    - 审批唤醒由原生 ``wait_for_external_event`` 承担，人答侧 ``deliver_answer``
+      调 ``resolve_external_event``；组合根不再需要进程内等待登记。
     """
 
     def _factory(scope: ToolRunScope) -> ToolRuntime | None:
@@ -634,7 +849,6 @@ def build_tool_runtime_factory(
             request_tools=sets.request_tools,
             permission_tools=sets.permission_tools,
             boundary=DaoToolBoundaryPort(dao=dao, user_scope=scope.user_scope, execution_id=scope.execution_id),
-            approvals=approvals,
         )
 
     return _factory
@@ -660,7 +874,6 @@ def build_tool_runtime(
     request_tools: Iterable[str],
     permission_tools: Iterable[str],
     boundary: ToolBoundaryPort,
-    approvals: ToolApprovalPort | None = None,
 ) -> ToolRuntime:
     """冻结目录 + 允许集 → 校验/装工具；空允许集返回零工具（合法形态）。"""
 
@@ -681,8 +894,7 @@ def build_tool_runtime(
         grants=DaoToolGrantPort(dao),
         boundary=boundary,
     )
-    runtime = ToolRuntime(
-        tools=build_deferred_tools(specs),
+    return ToolRuntime(
         dispatcher=dispatcher,
         catalog=catalog,
         connection_generation=manager.connection_generation(identity),
@@ -695,7 +907,6 @@ def build_tool_runtime(
         audit_scope=manager.audit_tool_scope(identity),
         dao=dao,
         boundary=boundary,
-        approvals=approvals,
+        specs=specs,
         approval_timeout_s=_approval_timeout_ceiling(manager, identity),
     )
-    return runtime

@@ -137,6 +137,7 @@ class TestSaveToolDecision:
             grant_id="grant-9",
             grant_revision=2,
             grant_state="claimed",
+            question_payload=None,
         )
         dao, conn = _dao(_Result(first=existing), _Result(first=SimpleNamespace(operation_id="operation-1")))
 
@@ -147,6 +148,32 @@ class TestSaveToolDecision:
         assert fact.grant_state is ToolGrantState.CLAIMED
         assert len(conn.statements) == 2
 
+    async def test_replay_pending_refreshes_resume_token(self) -> None:
+        """恢复重放换等待令牌：只更新 pending 决定的问题载荷（新等待者可被唤醒）。"""
+
+        existing = SimpleNamespace(
+            execution_id="execution-1",
+            round_id="round-1",
+            tool_call_id="call-1",
+            grant_id="grant-9",
+            grant_revision=1,
+            grant_state="pending",
+            question_payload={"question": "allow?", "resume_token": "old"},
+        )
+        dao, conn = _dao(
+            _Result(first=existing),
+            _Result(first=SimpleNamespace(operation_id="operation-1")),
+            _Result(),
+        )
+
+        fact = await dao.save_tool_decision(
+            _request(question_payload=json.dumps({"question": "allow?", "resume_token": "new"}))
+        )
+
+        assert fact.grant_state is ToolGrantState.PENDING
+        assert len(conn.statements) == 3
+        assert conn.statements[2].compile().params["question_payload"]["resume_token"] == "new"
+
     async def test_replay_with_wrong_owner_is_conflict(self) -> None:
         existing = SimpleNamespace(
             execution_id="other-execution",
@@ -155,6 +182,7 @@ class TestSaveToolDecision:
             grant_id="grant-9",
             grant_revision=1,
             grant_state="granted",
+            question_payload=None,
         )
         dao, _ = _dao(_Result(first=existing))
 
@@ -171,6 +199,7 @@ class TestSaveToolDecision:
             grant_id="grant-9",
             grant_revision=1,
             grant_state="granted",
+            question_payload=None,
         )
         dao, _ = _dao(_Result(first=existing), _Result(first=None))
 

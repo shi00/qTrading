@@ -40,7 +40,6 @@ from services.agent_service.comparison import (
 )
 from services.agent_service.leaf_runtime import (
     AdmissionCountingExecutor,
-    AdmissionCountingToolExecutor,
     DaoLeafTicketGate,
     FrozenLaneBinding,
     LeafDeadlineExhaustedError,
@@ -741,15 +740,6 @@ class _CountingExecutor:
         return "ok"
 
 
-class _CountingToolRuntime:
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-
-    async def execute(self, *, tool_name: str, arguments: dict[str, Any], tool_call_id: str) -> str:
-        self.calls.append(tool_name)
-        return "tool-ok"
-
-
 class TestUsageAdmission:
     async def test_model_turn_admitted_before_execution(self) -> None:
         dao = _FakeDao()
@@ -761,15 +751,6 @@ class TestUsageAdmission:
         assert len(dao.admissions) == 1
         assert dao.admissions[0].model_attempts == 1
         assert dao.admissions[0].user_scope == "user-1"
-
-    async def test_tool_call_admitted_before_execution(self) -> None:
-        dao = _FakeDao()
-        runtime = _CountingToolRuntime()
-        counting = AdmissionCountingToolExecutor(runtime, dao=dao, user_scope="user-1", execution_id="execution-1")
-
-        assert await counting.execute(tool_name="search", arguments={}, tool_call_id="call-1") == "tool-ok"
-        assert runtime.calls == ["search"]
-        assert dao.admissions[0].tool_calls == 1
 
 
 class TestActualInputBinder:

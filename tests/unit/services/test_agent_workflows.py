@@ -35,7 +35,6 @@ from core.agent_types import (
 from dbos import DBOS
 from services.agent_service.workflows import (
     ANSWER_MESSAGE_TOPIC,
-    IDLE_WAIT_INTERVAL_SEC,
     LEAF_EXECUTE_STEP_NAME,
     ActualInputBinderRegistry,
     ActualInputBinding,
@@ -53,6 +52,7 @@ from services.agent_service.workflows import (
     TerminalStateDaoRegistry,
     _leaf_step_evidence,
     _terminal_outcome,
+    _default_wait_first,
     admit_research_plan,
     build_leaf_payload,
     build_parent_bind_request,
@@ -74,14 +74,13 @@ from services.agent_service.workflows import (
     install_terminal_state_dao,
     leaf_ticket_slot_id,
     leaf_workflow_id,
-    observe_leaf_children,
     receive_pending_answers,
     record_plan_admission,
     record_research_terminal_state,
     release_leaf_ticket,
     terminal_display_state_from_summary,
     validate_actual_input_binding,
-    wait_next_observation_window,
+    verify_leaf_outcome,
 )
 
 pytestmark = pytest.mark.unit
@@ -111,11 +110,22 @@ async def _wait_until(predicate: Callable[[], bool], timeout: float = 5.0) -> No
         await asyncio.sleep(0)
 
 
-class _DagHarness:
-    """父协程顺序驱动的叶模拟（与生产一致：启动/观察由父顺序调用）。
+class _FakeHandle:
+    """叶执行句柄替身：只暴露 workflow 身份（完成判定由 wait_first 驱动）。"""
 
-    ``start`` 只登记启动并模拟叶自身并发执行（叶是独立子 workflow，不是父体
-    并发操作）；``observe`` 返回已完成叶的终态事实，模拟 DBOS 观察 step。
+    def __init__(self, workflow_id: str) -> None:
+        self._workflow_id = workflow_id
+
+    def get_workflow_id(self) -> str:
+        return self._workflow_id
+
+
+class _DagHarness:
+    """父协程顺序驱动的叶模拟（与生产一致：启动/等待/核查由父顺序调用）。
+
+    ``start`` 登记启动并模拟叶自身并发执行（叶是独立子 workflow，不是父体并发
+    操作）；``wait_first`` 等待任一叶门打开；``verify`` 返回该叶终态事实（模拟
+    DBOS 完成核查 step）。
     """
 
     def __init__(self) -> None:
@@ -126,11 +136,13 @@ class _DagHarness:
         self.max_concurrent = 0
         self._gates: dict[str, asyncio.Event] = {}
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._handles: dict[str, _FakeHandle] = {}
+        self._queue: list[str] = []
 
     def gate(self, node_id: str) -> asyncio.Event:
         return self._gates.setdefault(node_id, asyncio.Event())
 
-    async def start(self, node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
+    async def start(self, node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
         node_id = node.node_id
         self.started.append(node_id)
         self.predecessors[node_id] = predecessors
@@ -144,18 +156,51 @@ class _DagHarness:
                 self.active -= 1
 
         self._tasks[node_id] = asyncio.ensure_future(leaf())
-        return f"wf:{node_id}"
+        handle = _FakeHandle(f"wf:{node_id}")
+        self._handles[node_id] = handle
+        self._queue.append(node_id)
+        return handle
 
-    async def observe(self, children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        for _ in range(3):
+    async def wait_first(self, handles: tuple[Any, ...]) -> _FakeHandle:
+        running = {handle.get_workflow_id() for handle in handles}
+        while True:
+            for node_id in list(self._queue):
+                if f"wf:{node_id}" in running and self._tasks[node_id].done():
+                    self._queue.remove(node_id)
+                    return self._handles[node_id]
             await asyncio.sleep(0)
-        facts: dict[str, NodeOutcome] = {}
-        for node_id, key in children:
-            assert key == f"wf:{node_id}"
-            task = self._tasks[node_id]
-            if task.done():
-                facts[node_id] = _outcome(node_id, self.states.get(node_id, "complete"))
-        return facts
+
+    async def verify(self, node: PlanNodeSpec, handle: Any) -> NodeOutcome:
+        assert handle.get_workflow_id() == f"wf:{node.node_id}"
+        return _outcome(node.node_id, self.states.get(node.node_id, "complete"))
+
+
+async def _drive(harness: _DagHarness, plan: PlanSpecProposal, **kwargs: Any) -> PlanRunSummary:
+    return await drive_leaf_dag(
+        plan,
+        harness.start,
+        harness.verify,
+        wait_first=harness.wait_first,
+        **kwargs,
+    )
+
+
+def test_default_wait_first_uses_native_batch_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认等待走 DBOS 原生批量等待（``suspend=False``，不启用商业版挂起）。"""
+
+    captured: dict[str, Any] = {}
+
+    async def _fake(handles: list[Any], *, polling_interval_sec: float = 1.0, suspend: bool = False) -> _FakeHandle:
+        captured.update(handles=handles, suspend=suspend)
+        return handles[0]
+
+    monkeypatch.setattr(DBOS, "wait_first_async", _fake)
+    first, second = _FakeHandle("wf:a"), _FakeHandle("wf:b")
+
+    result = asyncio.run(_default_wait_first((first, second)))
+
+    assert result is first
+    assert captured == {"handles": [first, second], "suspend": False}
 
 
 # ---------------------------------------------------------------------------
@@ -337,7 +382,7 @@ def test_drive_starts_newly_ready_leaf_immediately() -> None:
     harness = _DagHarness()
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, harness.observe))
+        task = asyncio.ensure_future(_drive(harness, plan))
         await _wait_until(lambda: harness.started == ["a", "b"])
         harness.gate("b").set()
         await _wait_until(lambda: "d" in harness.started)
@@ -361,7 +406,7 @@ def test_drive_runs_independent_leaves_concurrently() -> None:
     harness = _DagHarness()
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, harness.observe))
+        task = asyncio.ensure_future(_drive(harness, plan))
         await _wait_until(lambda: len(harness.started) == 2)
         harness.gate("a").set()
         harness.gate("b").set()
@@ -379,7 +424,7 @@ def test_drive_failure_keeps_independent_branch_running() -> None:
     harness.states["a"] = "failed"
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, harness.observe))
+        task = asyncio.ensure_future(_drive(harness, plan))
         await _wait_until(lambda: len(harness.started) == 2)
         harness.gate("a").set()
         await _wait_until(lambda: harness.active == 1)
@@ -401,7 +446,7 @@ def test_drive_non_terminal_leaf_does_not_fabricate_completion() -> None:
     harness.states["a"] = "waiting_user"
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, harness.observe))
+        task = asyncio.ensure_future(_drive(harness, plan))
         await _wait_until(lambda: harness.started == ["a"])
         harness.gate("a").set()
         return await task
@@ -420,7 +465,7 @@ def test_drive_closed_unknown_closes_branch_without_starting_successor() -> None
     harness.states["a"] = "closed_unknown"
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, harness.observe))
+        task = asyncio.ensure_future(_drive(harness, plan))
         await _wait_until(lambda: harness.started == ["a"])
         harness.gate("a").set()
         return await task
@@ -439,15 +484,15 @@ def test_drive_propagates_cancellation() -> None:
     """取消向上传播（R2：不吞 CancelledError、不转成 failed 事实）。"""
     plan = _plan(_node("a"))
 
-    async def cancelled(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
+    async def cancelled(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
         raise asyncio.CancelledError
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        return {}
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome(node.node_id)
 
     async def scenario() -> None:
         with pytest.raises(asyncio.CancelledError) as excinfo:
-            await drive_leaf_dag(plan, cancelled, observe)
+            await drive_leaf_dag(plan, cancelled, verify)
         assert excinfo.type is asyncio.CancelledError
 
     asyncio.run(scenario())
@@ -457,15 +502,15 @@ def test_drive_propagates_unexpected_exception() -> None:
     """未判定异常向上传播（不伪造 failed：未知不等于失败）。"""
     plan = _plan(_node("a"))
 
-    async def broken(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
+    async def broken(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
         raise ValueError("infra boom")
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        return {}
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome(node.node_id)
 
     async def scenario() -> None:
         with pytest.raises(ValueError) as excinfo:
-            await drive_leaf_dag(plan, broken, observe)
+            await drive_leaf_dag(plan, broken, verify)
         assert str(excinfo.value) == "infra boom"
 
     asyncio.run(scenario())
@@ -531,22 +576,22 @@ def test_leaf_workflow_id_segments_are_injective() -> None:
     assert left != percent
 
 
-def test_drive_issues_start_and_observe_in_parent_order() -> None:
-    """B1 重放面回归：启动按计划顺序、观察按运行集合，均由父协程顺序发出。"""
+def test_drive_issues_start_and_verify_in_parent_order() -> None:
+    """B1 重放面回归：启动按计划顺序、核查按完成句柄，均由父协程顺序发出。"""
     plan = _plan(_node("a"), _node("b"))
     harness = _DagHarness()
     calls: list[tuple[str, tuple[str, ...]]] = []
 
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
+    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
         calls.append(("start", (node.node_id,)))
         return await harness.start(node, predecessors)
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        calls.append(("observe", tuple(node_id for node_id, _ in children)))
-        return await harness.observe(children)
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        calls.append(("verify", (node.node_id,)))
+        return await harness.verify(node, handle)
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, start, observe))
+        task = asyncio.ensure_future(drive_leaf_dag(plan, start, verify, wait_first=harness.wait_first))
         await _wait_until(lambda: harness.started == ["a", "b"])
         harness.gate("a").set()
         harness.gate("b").set()
@@ -555,134 +600,86 @@ def test_drive_issues_start_and_observe_in_parent_order() -> None:
     summary = asyncio.run(scenario())
     assert calls[0] == ("start", ("a",))
     assert calls[1] == ("start", ("b",))
-    assert ("observe", ("a", "b")) in calls
-    # 观察之后不得再出现「父协程并发启动」：所有启动都发生在观察之前或事实之后
+    assert ("verify", ("a",)) in calls
+    assert ("verify", ("b",)) in calls
     assert summary.succeeded == ("a", "b")
 
 
-def test_drive_observation_budget_only_stops_observation() -> None:
-    """未提供持久等待接续者时，达预算只停观察：converged=False、不伪造叶终态（§8.3/R21）。"""
+def test_drive_without_running_handles_ends_batch_without_fake_terminal() -> None:
+    """句柄在核查后无法投影为事实时结束批次：converged=False、不伪造叶终态（R21）。"""
     plan = _plan(_node("a"))
 
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
-        return "wf:a"
+    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
+        return _FakeHandle("wf:a")
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        return {}
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> None:
+        return None
 
-    summary = asyncio.run(drive_leaf_dag(plan, start, observe, idle_observation_limit=3))
+    async def wait_first(handles: tuple[Any, ...]) -> _FakeHandle:
+        return handles[0]
+
+    summary = asyncio.run(drive_leaf_dag(plan, start, verify, wait_first=wait_first))
     assert summary.converged is False
     assert summary.pending == ("a",)
     assert summary.succeeded == ()
 
 
-def test_drive_budget_exhaustion_resumes_with_persistent_wait() -> None:
-    """预算耗尽不结束父：持久等待后续观察，超预算完成的长叶仍推进后继且后继只启动一次（R02）。"""
-    plan = _plan(_node("a"), _node("b", ("a",)))
-    started: list[str] = []
-    observation_rounds = 0
-    waits: list[int] = []
-
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
-        started.append(node.node_id)
-        return f"wf:{node.node_id}"
-
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        nonlocal observation_rounds
-        observation_rounds += 1
-        node_ids = {node_id for node_id, _ in children}
-        if observation_rounds == 7 and "a" in node_ids:
-            return {"a": _outcome("a")}
-        if observation_rounds == 8 and "b" in node_ids:
-            return {"b": _outcome("b")}
-        return {}
-
-    async def wait_checkpoint() -> bool:
-        waits.append(observation_rounds)
-        return True
-
-    summary = asyncio.run(
-        drive_leaf_dag(
-            plan,
-            start,
-            observe,
-            idle_observation_limit=3,
-            wait_checkpoint=wait_checkpoint,
-        )
-    )
-    assert waits == [3, 6]  # 两个预算窗口耗尽各持久等待一次
-    assert started == ["a", "b"]  # B 只在 A 完成后启动一次，不依赖新消息或重提请求
-    assert summary.succeeded == ("a", "b")
-    assert summary.converged is True
-
-
-def test_drive_wait_checkpoint_can_end_batch_without_fake_terminal() -> None:
-    """负例：接续者拒绝继续时结束批次，保持 converged=False、不伪造终态（R21）。"""
+def test_drive_wait_first_cancellation_propagates() -> None:
+    """取消在批量等待点继续传播（R2：不吞 CancelledError、不转成终态事实）。"""
     plan = _plan(_node("a"))
+    cancelled = False
 
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
-        return "wf:a"
+    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
+        return _FakeHandle("wf:a")
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        return {}
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome("a")
 
-    async def wait_checkpoint() -> bool:
-        return False
-
-    summary = asyncio.run(
-        drive_leaf_dag(plan, start, observe, idle_observation_limit=2, wait_checkpoint=wait_checkpoint)
-    )
-    assert summary.converged is False
-    assert summary.pending == ("a",)
-    assert summary.succeeded == ()
-
-
-def test_drive_wait_checkpoint_cancellation_propagates() -> None:
-    """取消在持久等待点继续传播（R2：不吞 CancelledError、不转成终态事实）。"""
-    plan = _plan(_node("a"))
-
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
-        return "wf:a"
-
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        return {}
-
-    calls: list[str] = []
-
-    async def wait_checkpoint() -> bool:
-        calls.append("wait")
+    async def wait_first(handles: tuple[Any, ...]) -> _FakeHandle:
+        nonlocal cancelled
+        cancelled = True
         raise asyncio.CancelledError
 
     with pytest.raises(asyncio.CancelledError) as excinfo:
-        asyncio.run(drive_leaf_dag(plan, start, observe, idle_observation_limit=1, wait_checkpoint=wait_checkpoint))
-    assert calls == ["wait"]  # 取消在持久等待点传出，未被吞并成终态事实
+        asyncio.run(drive_leaf_dag(plan, start, verify, wait_first=wait_first))
+    assert cancelled is True
     assert isinstance(excinfo.value, asyncio.CancelledError)
 
 
-def test_wait_next_observation_window_uses_durable_sleep_interval() -> None:
-    """持久等待检查点按固定间隔 sleep 一次并返回继续（DBOS 原生可恢复等待的间隔面）。"""
-    slept: list[float] = []
-
-    async def fake_sleep(seconds: float) -> None:
-        slept.append(seconds)
-
-    assert asyncio.run(wait_next_observation_window(sleep=fake_sleep)) is True
-    assert slept == [IDLE_WAIT_INTERVAL_SEC]
-
-
-def test_drive_rejects_outcome_for_unstarted_node() -> None:
-    """未启动节点的完成事实不得计入本轮成果（身份核验）。"""
+def test_drive_rejects_outcome_for_foreign_node() -> None:
+    """完成句柄核查出的叶事实身份必须与句柄对应节点一致（不错记成果）。"""
     plan = _plan(_node("a"))
 
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
-        return "wf:a"
+    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
+        return _FakeHandle("wf:a")
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        return {"ghost": _outcome("ghost")}
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome("ghost")
+
+    async def wait_first(handles: tuple[Any, ...]) -> _FakeHandle:
+        return handles[0]
 
     with pytest.raises(AgentValidationError) as excinfo:
-        asyncio.run(drive_leaf_dag(plan, start, observe))
-    assert excinfo.value.code == "outcome_unknown_node"
+        asyncio.run(drive_leaf_dag(plan, start, verify, wait_first=wait_first))
+    assert excinfo.value.code == "outcome_identity_mismatch"
+
+
+def test_drive_rejects_handle_outside_running_set() -> None:
+    """等待返回未登记句柄：拒绝而非错记（身份核验）。"""
+    plan = _plan(_node("a"))
+
+    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
+        return _FakeHandle("wf:a")
+
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome("a")
+
+    async def wait_first(handles: tuple[Any, ...]) -> _FakeHandle:
+        return _FakeHandle("wf:other")
+
+    with pytest.raises(AgentValidationError) as excinfo:
+        asyncio.run(drive_leaf_dag(plan, start, verify, wait_first=wait_first))
+    assert excinfo.value.code == "unknown_leaf_execution"
 
 
 def test_terminal_outcome_projects_success_wire() -> None:
@@ -789,8 +786,8 @@ def test_leaf_step_evidence_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     assert asyncio.run(_leaf_step_evidence("wf:a")) == (False, None)
 
 
-def test_observe_projects_recorded_outcome_after_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
-    """观察链路：取消时 IO 在途但执行记录已落盘，投影真实成果而非合成 ended。"""
+def test_verify_projects_recorded_outcome_after_cancel(monkeypatch: pytest.MonkeyPatch) -> None:
+    """核查链路：取消时 IO 在途但执行记录已落盘，投影真实成果而非合成 ended。"""
 
     class _Status:
         status = "CANCELLED"
@@ -804,12 +801,12 @@ def test_observe_projects_recorded_outcome_after_cancel(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(DBOS, "get_workflow_status_async", fake_status)
     monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
-    wires = asyncio.run(observe_leaf_children([{"node_id": "a", "workflow_id": "wf:a"}], 0.0))
-    assert wires == [_outcome("a", artifact_ref="art-9").to_wire()]
+    wire = asyncio.run(verify_leaf_outcome("a", "wf:a"))
+    assert wire == _outcome("a", artifact_ref="art-9").to_wire()
 
 
-def test_observe_reports_cancelled_without_execution(monkeypatch: pytest.MonkeyPatch) -> None:
-    """观察链路：无执行记录的取消 → unknown（未核退出），不宣称成果或已结束。"""
+def test_verify_reports_cancelled_without_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """核查链路：无执行记录的取消 → unknown（未核退出），不宣称成果或已结束。"""
 
     class _Status:
         status = "CANCELLED"
@@ -823,23 +820,13 @@ def test_observe_reports_cancelled_without_execution(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(DBOS, "get_workflow_status_async", fake_status)
     monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
-    wires = asyncio.run(
-        observe_leaf_children(
-            [
-                {"node_id": "a", "workflow_id": "wf:x"},
-                {"node_id": "b", "workflow_id": "wf:x"},
-            ],
-            0.0,
-        )
-    )
-    assert wires == [
-        NodeOutcome(
+    wire = asyncio.run(verify_leaf_outcome("a", "wf:x"))
+    assert (
+        wire
+        == NodeOutcome(
             node_id="a", state="unknown", error_code="leaf_workflow_exit_unverified", exit_verified=False
-        ).to_wire(),
-        NodeOutcome(
-            node_id="b", state="unknown", error_code="leaf_workflow_exit_unverified", exit_verified=False
-        ).to_wire(),
-    ]
+        ).to_wire()
+    )
 
 
 @pytest.mark.parametrize("state", ["PENDING", "ENQUEUED", "DELAYED", "SUSPENDED"])
@@ -946,7 +933,7 @@ def test_retry_drive_consumes_preserved_prerequisite() -> None:
     harness = _DagHarness()
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, harness.observe, preserved=(_outcome("a"),)))
+        task = asyncio.ensure_future(_drive(harness, plan, preserved=(_outcome("a"),)))
         await _wait_until(lambda: harness.started == ["b"])
         harness.gate("b").set()
         await _wait_until(lambda: harness.started == ["b", "c"])
@@ -1437,7 +1424,7 @@ def test_drive_blocks_leaf_when_ticket_claim_denied() -> None:
     async def claim(node: PlanNodeSpec) -> str | None:
         return "leaf_ticket_blocked:budget_blocked"
 
-    summary = asyncio.run(drive_leaf_dag(plan, harness.start, harness.observe, claim_leaf=claim))
+    summary = asyncio.run(_drive(harness, plan, claim_leaf=claim))
     assert harness.started == []
     assert summary.blocked == ("a", "b")
     assert summary.block_reasons[0][1] == "leaf_ticket_blocked:budget_blocked"
@@ -1450,22 +1437,19 @@ def test_drive_passes_predecessor_artifacts_and_releases_on_terminal() -> None:
     harness = _DagHarness()
     releases: list[tuple[str, bool]] = []
 
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
+    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
         return await harness.start(node, predecessors)
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        outcomes = await harness.observe(children)
-        if "a" in outcomes:
-            outcomes["a"] = _outcome("a", artifact_ref="art-a@1")
-        if "b" in outcomes:
-            outcomes["b"] = _outcome("b", artifact_ref="art-b@1")
-        return outcomes
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome(node.node_id, artifact_ref=f"art-{node.node_id}@1")
 
     async def release(node: PlanNodeSpec, exit_verified: bool) -> None:
         releases.append((node.node_id, exit_verified))
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, start, observe, release_leaf=release))
+        task = asyncio.ensure_future(
+            drive_leaf_dag(plan, start, verify, release_leaf=release, wait_first=harness.wait_first)
+        )
         await _wait_until(lambda: harness.started == ["a"])
         harness.gate("a").set()
         await _wait_until(lambda: "b" in harness.started)
@@ -1484,12 +1468,11 @@ def test_drive_blocks_successor_when_predecessor_artifact_missing() -> None:
     plan = _plan(_node("a"), _node("b", ("a",)))
     harness = _DagHarness()
 
-    async def observe(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        facts = await harness.observe(children)
-        return {node_id: _outcome(node_id, artifact_ref=None) for node_id in facts}
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome(node.node_id, artifact_ref=None)
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, observe))
+        task = asyncio.ensure_future(drive_leaf_dag(plan, harness.start, verify, wait_first=harness.wait_first))
         await _wait_until(lambda: harness.started == ["a"])
         harness.gate("a").set()
         return await task
@@ -1763,12 +1746,20 @@ def test_drive_invokes_answer_drain_before_progress() -> None:
     async def drain() -> None:
         hits.append("drain")
 
-    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> str:
+    async def start(node: PlanNodeSpec, predecessors: tuple[tuple[str, str], ...]) -> _FakeHandle:
         hits.append(f"start:{node.node_id}")
         return await harness.start(node, predecessors)
 
     async def scenario() -> PlanRunSummary:
-        task = asyncio.ensure_future(drive_leaf_dag(plan, start, harness.observe, drain_answers=drain))
+        task = asyncio.ensure_future(
+            drive_leaf_dag(
+                plan,
+                start,
+                harness.verify,
+                wait_first=harness.wait_first,
+                drain_answers=drain,
+            )
+        )
         await _wait_until(lambda: "start:a" in hits)
         harness.gate("a").set()
         return await task

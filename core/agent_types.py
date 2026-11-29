@@ -2593,6 +2593,10 @@ class BindActualInputReceipt:
 
 #: 澄清类决定（派发前提问）：主回合判定问题不明确时产出，UI 以文本答复。
 USER_CHOICE_DECISION_KIND: Final[str] = "user_choice"
+#: 逐调用工具权限决定（原生审批等待）：批准才激活 granted，拒批/超时零派发。
+TOOL_PERMISSION_DECISION_KIND: Final[str] = "tool_permission"
+#: 叶内追问决定（``AskUser`` 原生等待）：答复经同一 external event 令牌唤醒。
+LEAF_CLARIFICATION_DECISION_KIND: Final[str] = "leaf_clarification"
 
 #: 澄清答复 schema：与 UI 文本答复载荷 ``{"text": ...}`` 对齐，空文本不允许。
 CLARIFICATION_ANSWER_SCHEMA: Final[CanonicalJson] = json_doc(
@@ -2643,6 +2647,37 @@ class ClarificationAnswerFact:
     question_text: str
     answer_text: str
     consumed_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class SaveLeafQuestionDecisionRequest:
+    """叶内追问决定保存输入（``decision_kind=leaf_clarification``，有轮次归属）。
+
+    ``round_id`` / ``node_id`` 均非空：叶内追问属于具体轮次的具体叶，避免被
+    ``consume_clarification`` 按「派发前无轮次」误捞。``resume_token`` 为原生
+    ``wait_for_external_event`` 的事件令牌，人答侧据此唤醒等待者。
+    """
+
+    user_scope: str
+    session_id: str
+    execution_id: str
+    round_id: str
+    node_id: str
+    decision_id: str
+    question_text: str
+    impact: str
+    resume_token: str
+    expires_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class LeafQuestionDecisionFact:
+    """叶内追问决定保存事实（身份 + 版本 + 展示批次 + 有效期）。"""
+
+    decision_id: str
+    revision: int
+    presentation_batch_seq: int
+    expires_at: str
 
 
 @dataclass(frozen=True)
@@ -2752,6 +2787,9 @@ class AnswerCommandFact:
     answer_digest: str
     request_payload: CanonicalJson
     verified_at: str | None
+    decision_kind: str
+    #: 原生 external event 令牌；非原生等待决定（如 user_choice 文本回复）为 ``None``。
+    resume_token: str | None
 
 
 @dataclass(frozen=True, slots=True)

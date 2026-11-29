@@ -30,14 +30,18 @@ workflow/step 名称一经发布即稳定标识，重命名等同新版本；载
 
 from __future__ import annotations
 
-import asyncio
 import json
-import time
 from collections.abc import Awaitable, Callable, Mapping, Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from typing import Any, Final, NoReturn, Protocol
 
-from dbos import DBOS, SetWorkflowID, WorkflowSerializationFormat, WorkflowStatus, WorkflowStatusString
+from dbos import (
+    DBOS,
+    SetWorkflowID,
+    WorkflowHandleAsync,
+    WorkflowSerializationFormat,
+    WorkflowStatusString,
+)
 
 from core.agent_types import (
     DISPLAY_STATES,
@@ -71,8 +75,8 @@ RESEARCH_WORKFLOW_NAME: Final[str] = "agent_research"
 LEAF_WORKFLOW_NAME: Final[str] = "agent_leaf"
 #: 叶执行 step 稳定名（唯一实际 IO 段，DBOS 按 step 持久化）。
 LEAF_EXECUTE_STEP_NAME: Final[str] = "agent_leaf_execute"
-#: 叶观察 step 稳定名（父 workflow 的完成集合判定检查点，B1 重放面）。
-LEAF_OBSERVE_STEP_NAME: Final[str] = "agent_leaf_observe"
+#: 叶终态核查 step 稳定名（父 workflow 的完成判定检查点，B1 重放面）。
+LEAF_VERIFY_STEP_NAME: Final[str] = "agent_leaf_verify"
 #: 计划准入 step 稳定名（父 workflow 的首个检查点：校验并记录计划版 + 实际输入清单）。
 PLAN_ADMIT_STEP_NAME: Final[str] = "agent_plan_admit"
 #: 执行终态投影 step 稳定名（父 workflow 收敛后把已核叶事实写成应用执行终态）。
@@ -93,26 +97,6 @@ ANSWER_RECV_TIMEOUT_SEC: Final[float] = 0.0
 
 #: 载荷结构版本（进入封闭校验；跨版本恢复前须核对兼容矩阵 §8.4）。
 PAYLOAD_VERSION: Final[int] = 1
-
-#: 观察 step 内部轮询间隔（仅影响单步耗时，不影响推进正确性）。
-OBSERVE_POLL_INTERVAL_SEC: Final[float] = 0.2
-
-#: 单次观察 step 的内部轮询上限（毫秒级检查点密度；重放按记录还原，不重跑）。
-OBSERVE_SLICE_SEC: Final[float] = 2.0
-
-#: 连续无进展观察预算（HANDOFF §8.3：观察超时只停观察、不取消执行）。
-#: 取值覆盖单叶长任务（多轮模型调用 + 工具）并留余量；预算耗尽**不结束父**：
-#: 生产父 workflow 经 :func:`wait_next_observation_window` 转入 DBOS 持久等待后
-#: 开启新观察窗口（见 :func:`drive_leaf_dag`），超预算完成的长叶仍推进其后继，
-#: 不伪造叶终态（§8.2 未知不等于失败）。以「连续无进展观察次数」计量：该计数
-#: 只来自被记录的 step 结果，重放可确定复现，不引入墙钟依赖（不把超时升级为
-#: workflow ERROR，避免恢复在同点反复失败）。
-CHILD_OBSERVE_TIMEOUT_SEC: Final[float] = 900.0
-
-#: 观察预算耗尽后的持久等待间隔（DBOS 原生可恢复等待）：父 workflow 以
-#: ``DBOS.sleep_async`` 让出长叶期间的推进（恢复时已完成的 sleep 按记录跳过），
-#: 等待结束后重新观察，不把「叶子仍在运行」误记为父批次结束。
-IDLE_WAIT_INTERVAL_SEC: Final[float] = 60.0
 
 
 _PAYLOAD_VERSION_KEY: Final = "payload_version"
@@ -1691,8 +1675,8 @@ class LeafDagScheduler:
 LeafRunner = Callable[[LeafExecutionContext], Awaitable[NodeOutcome]]
 """叶执行器（装配期登记；接收身份上下文与节点，据此保存叶事实）。"""
 
-LeafStart = Callable[[PlanNodeSpec, tuple[tuple[str, str], ...]], Awaitable[str]]
-"""启动就绪叶，返回观察键（DBOS 内为子 workflow ID）。
+LeafStart = Callable[[PlanNodeSpec, tuple[tuple[str, str], ...]], Awaitable[WorkflowHandleAsync[Any]]]
+"""启动就绪叶，返回 DBOS 原生执行句柄（父按住句柄批量等待完成）。
 
 第二个参数为本轮已核定前置成果引用 ``(node_id, artifact_ref)``（叶据此读取并
 核对前置成果，缺失时父不启动该叶）。
@@ -1702,18 +1686,19 @@ LeafStart = Callable[[PlanNodeSpec, tuple[tuple[str, str], ...]], Awaitable[str]
 重放时复接到错误的子执行记录（B1）。
 """
 
-LeafObserve = Callable[[tuple[tuple[str, str], ...]], Awaitable[dict[str, NodeOutcome]]]
-"""观察已启动叶：输入 ``(node_id, 观察键)`` 序列，返回本轮新到达的终态事实。
+LeafVerify = Callable[[PlanNodeSpec, WorkflowHandleAsync[Any]], Awaitable[NodeOutcome | None]]
+"""核查一个已完成叶的原生状态与落盘成果，投影为叶终态事实。
 
-DBOS 内由单个观察 step 承载（其结果被记录），重放时按记录还原完成集合与
-迭代次数，父体操作序号因此确定（B1）；无新事实时返回空字典。
+由确定性 step 承载（其输出被记录）：``None`` 表示该完成态不可投影为业务结论
+（不伪造终态）。不得直接取 ``get_result()`` 冒充成果（R04：实际退出与成果
+必须经执行记录核对，``exit_verified`` 保真）。
 """
 
-LeafWaitCheckpoint = Callable[[], Awaitable[bool]]
-"""观察预算耗尽时的持久等待检查点（返回 ``True`` 继续新观察窗口）。
+LeafWaitFirst = Callable[[tuple[WorkflowHandleAsync[Any], ...]], Awaitable[WorkflowHandleAsync[Any]]]
+"""等待任一在途叶完成（默认 DBOS 原生批量轮询 ``wait_first_async(suspend=False)``）。
 
-生产实现为 :func:`wait_next_observation_window`（DBOS 持久 sleep，崩溃恢复时
-跳过已完成睡眠）；纯逻辑调用可不提供，此时预算耗尽即结束本批次。
+DBOS 在父 workflow 内以 ``DBOS.waitFirst`` step 记录完成顺序，重放时返回记录值，
+故父体操作序号与完成集合均可确定复现（B1）；不占线程池、不做固定切片轮询。
 """
 
 LeafTicketClaim = Callable[[PlanNodeSpec], Awaitable[str | None]]
@@ -1728,31 +1713,34 @@ LeafTicketRelease = Callable[[PlanNodeSpec, bool], Awaitable[None]]
 """
 
 
-async def wait_next_observation_window(sleep: Callable[[float], Awaitable[None]] = DBOS.sleep_async) -> bool:
-    """观察预算耗尽后执行一次持久等待，返回 ``True`` 表示继续观察。
+async def _default_wait_first(handles: tuple[WorkflowHandleAsync[Any], ...]) -> WorkflowHandleAsync[Any]:
+    """默认批量等待：DBOS 原生开源实现（``suspend=False``，禁用商业版挂起）。"""
 
-    默认使用 ``DBOS.sleep_async``：它是 DBOS 原生可恢复等待（已完成睡眠在恢复
-    时被跳过），故父 workflow 崩溃重启后从记录点继续观察，而不是当作正常结束。
-    ``sleep`` 可注入以便单测核验等待间隔而不启动 DBOS 运行时。
-    """
+    return await DBOS.wait_first_async(list(handles), suspend=False)
 
-    await sleep(IDLE_WAIT_INTERVAL_SEC)
-    return True
+
+def _node_id_for_handle(running: Mapping[str, WorkflowHandleAsync[Any]], handle: WorkflowHandleAsync[Any]) -> str:
+    """按 workflow 身份把完成句柄映射回节点（句柄实例可能因重放而不同）。"""
+
+    workflow_id = handle.get_workflow_id()
+    for node_id, candidate in running.items():
+        if candidate.get_workflow_id() == workflow_id:
+            return node_id
+    _fail("unknown_leaf_execution", "$.children")
 
 
 async def drive_leaf_dag(
     plan: PlanSpecProposal,
     start_leaf: LeafStart,
-    observe_leaves: LeafObserve,
+    verify_leaf: LeafVerify,
     *,
     preserved: tuple[NodeOutcome, ...] = (),
     manifest: ActualInputManifest | None = None,
     preserved_expected: Mapping[str, str] | None = None,
-    idle_observation_limit: int | None = None,
-    wait_checkpoint: LeafWaitCheckpoint | None = None,
     claim_leaf: LeafTicketClaim | None = None,
     release_leaf: LeafTicketRelease | None = None,
     drain_answers: Callable[[], Awaitable[None]] | None = None,
+    wait_first: LeafWaitFirst | None = None,
 ) -> PlanRunSummary:
     """事件驱动推进一层叶 DAG，返回叶事实汇总。
 
@@ -1763,25 +1751,22 @@ async def drive_leaf_dag(
     非终态结果（暂停/等待/``unknown``）使本次推进在没有可运行叶时结束且不收敛；
     ``closed_unknown`` 为不可恢复终态，按结案收口并阻其下游（F10）。
 
-    观察预算（``idle_observation_limit`` 个连续无进展切片）耗尽**不是父终态**：
-    提供 ``wait_checkpoint``（生产为 DBOS 持久等待）时，本函数持久等待后开启新
-    观察窗口继续推进——超预算完成的长叶仍只启动一次后继（R02）；未提供时（纯
-    逻辑调用）按本批次无可恢复接续者结束并保持 ``converged=False``，不伪造终态。
+    完成判定（B1/R04）：父协程按计划顺序启动就绪叶并把句柄缓存在 ``running``，
+    随后以 ``wait_first`` 等待任一完成；取回的句柄立即交 ``verify_leaf`` 的确定性
+    step 核查原生状态与执行记录，**不直接取 ``get_result()``** 冒充成果。核查后
+    立即把该句柄移出，避免对已完成句柄重复等待空转。
 
-    确定性（B1 重放面）：本循环只由**父协程顺序**发出启动/观察操作——不创建
-    并发任务，不以真实时序决定操作顺序；完成集合由 ``observe_leaves`` 的
-    检查点结果决定。故重放时父体操作序号逐项对齐，子 workflow 记录不会错配。
     ``manifest`` 为计划准入确定的实际输入清单（R2-I09）：提供时保留前置与叶回报
     的输入指纹按清单核对，不适用即阻断下游；缺省保持既有结构判据。
     ``drain_answers`` 为每轮推进前的答复消费入口（生产为原生 ``recv``，无答复
-    即空转）：只消费本执行/本轮的答复，不阻塞叶观察；缺省不接收答复（纯逻辑
+    即空转）：只消费本执行/本轮的答复，不阻塞叶推进；缺省不接收答复（纯逻辑
     调用）。
     """
 
+    wait = _default_wait_first if wait_first is None else wait_first
     scheduler = LeafDagScheduler(plan, manifest=manifest, preserved_expected=preserved_expected)
     scheduler.seed_preserved(preserved)
-    running: dict[str, str] = {}
-    idle_observations = 0
+    running: dict[str, WorkflowHandleAsync[Any]] = {}
     while True:
         if drain_answers is not None:
             # 受治理答复消费：每轮推进前接收一条（无消息即返回，不拖慢叶推进）。
@@ -1808,50 +1793,20 @@ async def drive_leaf_dag(
         if not running:
             # 无可运行叶且未收敛：剩余节点为非终态事实或不可达（不伪造结论）。
             break
-        facts = await observe_leaves(tuple(running.items()))
-        if not facts:
-            idle_observations += 1
-            if idle_observation_limit is not None and idle_observations >= idle_observation_limit:
-                if wait_checkpoint is None:
-                    # §8.3：无持久等待接续者时只停观察，不取消子执行、不伪造终态。
-                    break
-                # 预算耗尽：持久等待检查点后重开观察窗口（叶子仍在运行，父不结束）。
-                idle_observations = 0
-                if not await wait_checkpoint():
-                    break
+        handle = await wait(tuple(running.values()))
+        node_id = _node_id_for_handle(running, handle)
+        outcome = await verify_leaf(scheduler.node(node_id), handle)
+        running.pop(node_id, None)
+        if outcome is None:
+            # 完成态无法投影为业务事实：不伪造结论，继续等待其余在途叶。
             continue
-        progressed = False
-        new_terminal_facts: list[tuple[str, NodeOutcome]] = []
-        for node_id, outcome in facts.items():
-            if node_id not in running:
-                # 未启动节点的完成事实：不得计入本轮成果（身份核验）
-                _fail("outcome_unknown_node", f"$.outcomes[{node_id}]")
-            if outcome.node_id != node_id:
-                # 错归属结果不得记到本节点（身份核验，DD §4.1）
-                _fail("outcome_identity_mismatch", f"$.outcomes[{node_id}].node_id")
-            if scheduler.record(outcome):
-                progressed = True
-                if outcome.state in _TERMINAL_STATES:
-                    new_terminal_facts.append((node_id, outcome))
-        for node_id, outcome in new_terminal_facts:
-            running.pop(node_id, None)
-            if release_leaf is not None:
-                # 已核退出才放空容量；未核退出（unknown）保持占用（树级额度闭环）。
-                await release_leaf(scheduler.node(node_id), outcome.exit_verified)
-        if progressed:
-            idle_observations = 0
-            continue
-        # 仅观察到已登记的非终态事实：无新进展。无持久等待接续者时结束本批次
-        # （不空转）；有接续者则计入无进展预算，耗尽后持久等待再观察。
-        if idle_observation_limit is None:
-            break
-        idle_observations += 1
-        if idle_observations >= idle_observation_limit:
-            if wait_checkpoint is None:
-                break
-            idle_observations = 0
-            if not await wait_checkpoint():
-                break
+        if outcome.node_id != node_id:
+            # 错归属结果不得记到本节点（身份核验，DD §4.1）
+            _fail("outcome_identity_mismatch", f"$.outcomes[{node_id}].node_id")
+        scheduler.record(outcome)
+        if outcome.state in _TERMINAL_STATES and release_leaf is not None:
+            # 已核退出才放空容量；未核退出（unknown）保持占用（树级额度闭环）。
+            await release_leaf(scheduler.node(node_id), outcome.exit_verified)
     return scheduler.summary()
 
 
@@ -1989,45 +1944,29 @@ def _terminal_outcome(
     return None
 
 
-@DBOS.step(name=LEAF_OBSERVE_STEP_NAME)
-async def observe_leaf_children(children: list[dict[str, str]], slice_seconds: float) -> list[dict[str, Any]]:
-    """观察已启动叶：返回本轮新到达的终态事实 wire（无终态则空列表）。
+@DBOS.step(name=LEAF_VERIFY_STEP_NAME)
+async def verify_leaf_outcome(node_id: str, workflow_id: str) -> dict[str, Any] | None:
+    """核查单个已完成叶：原生状态 + 落盘执行记录 → 终态事实 wire（不可投影返回 ``None``）。
 
-    作为**单个 step** 记录输出：父 workflow 重放时按记录还原完成集合与迭代
-    次数，父体操作序号逐项对齐（B1 重放面）。内部按 ``slice_seconds`` 轮询，
-    只影响检查点密度与观察延迟，不参与任何业务判定。
+    作为**单个 step** 记录输出：父 workflow 重放时按记录还原完成判定与核查结果，
+    父体操作序号逐项对齐（B1）。只读状态与执行记录，不取消、不重试、不直接取
+    ``get_result()`` 冒充成果（R04：实际退出与成果必须经执行记录核对）。
     """
 
-    deadline = time.monotonic() + max(slice_seconds, 0.0)
-    # 每个工作流在本 slice 内只读一次执行记录（实际退出/成果覆盖证据）。
-    evidence: dict[str, tuple[bool, object]] = {}
-    while True:
-        facts: list[dict[str, Any]] = []
-        for child in children:
-            node_id = _require_str(child.get("node_id"), "$.children[].node_id")
-            workflow_id = _require_str(child.get("workflow_id"), "$.children[].workflow_id")
-            status: WorkflowStatus | None = await DBOS.get_workflow_status_async(workflow_id)
-            if status is None:
-                _fail("unknown_leaf_execution", f"$.children[{node_id}]")
-            executed, step_output = False, None
-            if status.status in _LEAF_EVIDENCE_STATUSES:
-                cached = evidence.get(workflow_id)
-                if cached is None:
-                    cached = await _leaf_step_evidence(workflow_id)
-                    evidence[workflow_id] = cached
-                executed, step_output = cached
-            outcome = _terminal_outcome(
-                node_id,
-                state=status.status,
-                output=status.output,
-                executed=executed,
-                step_output=step_output,
-            )
-            if outcome is not None:
-                facts.append(outcome.to_wire())
-        if facts or time.monotonic() >= deadline:
-            return facts
-        await asyncio.sleep(OBSERVE_POLL_INTERVAL_SEC)
+    status = await DBOS.get_workflow_status_async(workflow_id)
+    if status is None:
+        _fail("unknown_leaf_execution", f"$.children[{node_id}]")
+    executed, step_output = False, None
+    if status.status in _LEAF_EVIDENCE_STATUSES:
+        executed, step_output = await _leaf_step_evidence(workflow_id)
+    outcome = _terminal_outcome(
+        node_id,
+        state=status.status,
+        output=status.output,
+        executed=executed,
+        step_output=step_output,
+    )
+    return None if outcome is None else outcome.to_wire()
 
 
 # ---------------------------------------------------------------------------
@@ -2166,12 +2105,15 @@ async def run_research_workflow(payload: dict[str, Any]) -> dict[str, Any]:
       父 workflow 结束只表示本推进批次结束；收敛后由 :func:`record_research_terminal_state`
       step 把已核叶事实写成应用执行终态（非终态叶不写终态，未知保持未知，R21）。
     - 叶事实在叶执行内部保存（应用侧），父观察被取消/失败不丢失已完成叶成果。
-    - 观察预算耗尽转入 DBOS 持久等待（:func:`wait_next_observation_window`）后
-      继续观察；父不因超预算正常结束，超预算完成的长叶仍推进其后继（R02）。
+    - 完成判定由 DBOS 原生批量等待驱动（:func:`drive_leaf_dag`）：父按住叶执行
+      句柄 ``DBOS.wait_first_async(..., suspend=False)``，取回首个完成后经
+      ``agent_leaf_verify`` step 核查原生状态与执行记录再推进后继；不做固定
+      切片轮询、不做 60 秒空转等待，长叶不因观察预算被误判结束（R02/R04）。
       观察异常上抛由恢复机制重接；不伪造叶终态。
-    - 重放顺序（B1）：启动/观察操作全部由父协程按计划顺序发出，完成集合由
-      ``agent_leaf_observe`` step 的记录还原；子 workflow ID 按身份固定
-      （``leaf_workflow_id``）作为去重、观察复接与重试轮隔离。
+    - 重放顺序（B1）：启动/等待/核查操作全部由父协程按计划顺序发出，完成顺序
+      与核查结果由 ``DBOS.waitFirst`` 与 ``agent_leaf_verify`` 的记录还原；子
+      workflow ID 按身份固定（``leaf_workflow_id``）作为去重、观察复接与重试轮
+      隔离。
     - 答复消费（P1-05）：每轮推进前经原生 ``recv`` 接收一条 ``topic=answer``
       答复（非阻塞），只消费本执行/本轮的答复；身份不符如实拒绝并保留
       ``not_consumed``（详见 :func:`receive_pending_answers`）。
@@ -2220,10 +2162,11 @@ async def run_research_workflow(payload: dict[str, Any]) -> dict[str, Any]:
         plan=decoded.plan,
         manifest=admission.manifest,
     )
-    idle_limit = max(1, round(CHILD_OBSERVE_TIMEOUT_SEC / OBSERVE_SLICE_SEC))
     leases: dict[str, dict[str, Any]] = {}
 
-    async def start_leaf(node: PlanNodeSpec, predecessor_artifacts: tuple[tuple[str, str], ...]) -> str:
+    async def start_leaf(
+        node: PlanNodeSpec, predecessor_artifacts: tuple[tuple[str, str], ...]
+    ) -> WorkflowHandleAsync[Any]:
         leaf = binding.leaf(node.node_id)
         if leaf is None:
             # 绑定未覆盖该节点：父不启动（无轮次身份/输入版的叶不得派发）。
@@ -2242,8 +2185,7 @@ async def run_research_workflow(payload: dict[str, Any]) -> dict[str, Any]:
             leaf.leaf_id,
             workflow_id_reuse_policy="return-existing",
         ):
-            handle = await DBOS.start_workflow_async(run_leaf_workflow, leaf_payload)
-        return handle.get_workflow_id()
+            return await DBOS.start_workflow_async(run_leaf_workflow, leaf_payload)
 
     async def claim_leaf(node: PlanNodeSpec) -> str | None:
         wire = await claim_leaf_ticket(
@@ -2268,30 +2210,21 @@ async def run_research_workflow(payload: dict[str, Any]) -> dict[str, Any]:
             raise RuntimeError("leaf_ticket_release_without_lease")
         await release_leaf_ticket({**lease, "exit_verified": exit_verified})
 
-    async def observe_leaves(children: tuple[tuple[str, str], ...]) -> dict[str, NodeOutcome]:
-        wires = await observe_leaf_children(
-            [{"node_id": node_id, "workflow_id": workflow_id} for node_id, workflow_id in children],
-            OBSERVE_SLICE_SEC,
-        )
-        outcomes: dict[str, NodeOutcome] = {}
-        for wire in wires:
-            outcome = decode_node_outcome(wire)
-            outcomes[outcome.node_id] = outcome
-        return outcomes
+    async def verify_leaf(node: PlanNodeSpec, handle: WorkflowHandleAsync[Any]) -> NodeOutcome | None:
+        wire = await verify_leaf_outcome(node.node_id, handle.get_workflow_id())
+        return None if wire is None else decode_node_outcome(wire)
 
     async def drain_answers() -> None:
-        # 受治理消费：只接收本执行/本轮的答复；无消息即返回，不阻塞叶观察。
+        # 受治理消费：只接收本执行/本轮的答复；无消息即返回，不阻塞叶推进。
         await receive_pending_answers(execution_id=execution_id, round_id=round_id)
 
     summary = await drive_leaf_dag(
         decoded.plan,
         start_leaf,
-        observe_leaves,
+        verify_leaf,
         preserved=decoded.preserved,
         manifest=admission.manifest,
         preserved_expected=admission.preserved_expected,
-        idle_observation_limit=idle_limit,
-        wait_checkpoint=wait_next_observation_window,
         claim_leaf=claim_leaf,
         release_leaf=release_leaf,
         drain_answers=drain_answers,
@@ -2786,11 +2719,10 @@ def build_pending_subject_comparison(selection: SubjectSelection) -> SubjectComp
 
 __all__ = [
     "ACTUAL_INPUT_BIND_STEP_NAME",
-    "IDLE_WAIT_INTERVAL_SEC",
     "LEAF_EXECUTE_STEP_NAME",
-    "LEAF_OBSERVE_STEP_NAME",
     "LEAF_TICKET_CLAIM_STEP_NAME",
     "LEAF_TICKET_RELEASE_STEP_NAME",
+    "LEAF_VERIFY_STEP_NAME",
     "LEAF_WORKFLOW_NAME",
     "MULTI_SUBJECT_LIMIT",
     "PAYLOAD_VERSION",
@@ -2805,7 +2737,6 @@ __all__ = [
     "LeafDagScheduler",
     "LeafExecutionContext",
     "LeafIdentity",
-    "LeafObserve",
     "LeafRunner",
     "LeafRuntimeRegistry",
     "LeafStart",
@@ -2814,7 +2745,8 @@ __all__ = [
     "LeafTicketGateRegistry",
     "LeafTicketLease",
     "LeafTicketRelease",
-    "LeafWaitCheckpoint",
+    "LeafVerify",
+    "LeafWaitFirst",
     "MissingSubject",
     "NodeInputRecord",
     "NodeOutcome",
@@ -2851,7 +2783,6 @@ __all__ = [
     "leaf_ticket_slot_id",
     "leaf_workflow_id",
     "normalize_subjects",
-    "observe_leaf_children",
     "record_actual_input_binding",
     "record_plan_admission",
     "record_research_terminal_state",
@@ -2861,5 +2792,5 @@ __all__ = [
     "submit_research_workflow",
     "terminal_display_state_from_summary",
     "validate_actual_input_binding",
-    "wait_next_observation_window",
+    "verify_leaf_outcome",
 ]

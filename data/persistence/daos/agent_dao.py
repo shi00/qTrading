@@ -207,9 +207,13 @@ from core.agent_types import (
     ResearchResultDraft,
     StartupIsolationRecord,
     SubmissionReceipt,
+    LeafQuestionDecisionFact,
+    SaveLeafQuestionDecisionRequest,
     ToolGrantFact,
     ToolGrantState,
     USER_CHOICE_DECISION_KIND,
+    LEAF_CLARIFICATION_DECISION_KIND,
+    TOOL_PERMISSION_DECISION_KIND,
     OperationGrantScope,
     UsageAdmissionFact,
     UsageAdmissionRequest,
@@ -4203,6 +4207,146 @@ class AgentDao(BaseDao):
                 expires_at=_wire_time(expires_at),
             )
 
+    async def save_leaf_question_decision(self, request: SaveLeafQuestionDecisionRequest) -> LeafQuestionDecisionFact:
+        """叶内追问决定（``decision_kind=leaf_clarification``）幂等保存。
+
+        与派发前澄清的区别：``round_id`` 与 ``node_id`` 均非空（叶属于具体轮次），
+        故不会被 ``consume_clarification`` 按「无轮次问题」误捞；答复经原生
+        ``wait_for_external_event`` 的同名令牌唤醒，令牌写入 ``question_payload``。
+
+        同身份重放：问题文本一致则更新 ``resume_token``（新等待者的令牌必须可被
+        人答侧解析）后返回原事实，零新行；问题文本不一致 → ``INPUT_CONFLICT``。
+        ``expires_at`` 必须有界，``None``/不可解析以 ``INPUT_INVALID`` 拒绝。
+        """
+
+        self._check_engine("leaf question decision")
+        identity = f"{request.user_scope}/{request.execution_id}"
+        _require_text_field(request.user_scope, "user_scope", identity)
+        _require_text_field(request.session_id, "session_id", identity)
+        _require_text_field(request.execution_id, "execution_id", identity)
+        _require_text_field(request.round_id, "round_id", identity)
+        _require_text_field(request.node_id, "node_id", identity)
+        _require_text_field(request.decision_id, "decision_id", identity)
+        _require_text_field(request.question_text, "question_text", identity)
+        _require_text_field(request.resume_token, "resume_token", identity)
+        if not isinstance(request.impact, str):
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid leaf question impact", identity)
+        _require_text_field(request.expires_at, "expires_at", identity)
+        expires_at = _wire_to_dt(request.expires_at)
+        if expires_at is None:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "leaf question decision requires a bounded validity window (expires_at)",
+                identity,
+            )
+        question_payload = {
+            "question": request.question_text,
+            "impact": request.impact,
+            "resume_token": request.resume_token,
+        }
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.begin() as conn:
+            existing = (
+                await conn.execute(
+                    sa.select(
+                        AgentDecision.decision_kind,
+                        AgentDecision.execution_id,
+                        AgentDecision.round_id,
+                        AgentDecision.node_id,
+                        AgentDecision.question_payload,
+                        AgentDecision.revision,
+                        AgentDecision.presentation_batch_seq,
+                        AgentDecision.expires_at,
+                    ).where(
+                        AgentDecision.user_scope == request.user_scope,
+                        AgentDecision.decision_id == request.decision_id,
+                    )
+                )
+            ).first()
+            if existing is not None:
+                stored = existing.question_payload if isinstance(existing.question_payload, dict) else {}
+                if (
+                    existing.decision_kind != LEAF_CLARIFICATION_DECISION_KIND
+                    or existing.execution_id != request.execution_id
+                    or existing.round_id != request.round_id
+                    or existing.node_id != request.node_id
+                    or stored.get("question") != request.question_text
+                ):
+                    raise AgentServiceError(
+                        AgentErrorCode.INPUT_CONFLICT,
+                        "leaf question decision already bound to another ownership/question",
+                        identity,
+                    )
+                if existing.expires_at is None:
+                    raise AgentServiceError(
+                        AgentErrorCode.OPERATION_UNKNOWN,
+                        "existing leaf question decision has no validity window",
+                        identity,
+                    )
+                if stored.get("resume_token") != request.resume_token:
+                    await conn.execute(
+                        sa.update(AgentDecision)
+                        .where(
+                            AgentDecision.user_scope == request.user_scope,
+                            AgentDecision.decision_id == request.decision_id,
+                        )
+                        .values(question_payload=question_payload)
+                    )
+                return LeafQuestionDecisionFact(
+                    decision_id=request.decision_id,
+                    revision=int(existing.revision),
+                    presentation_batch_seq=int(existing.presentation_batch_seq),
+                    expires_at=_wire_time(existing.expires_at),
+                )
+            await self._assert_question_answerable(
+                conn,
+                user_scope=request.user_scope,
+                execution_id=request.execution_id,
+                round_id=request.round_id,
+                expires_at=expires_at,
+                identity=identity,
+                action="leaf question decision",
+            )
+            presentation_batch_seq = (
+                await conn.execute(
+                    sa.select(sa.func.coalesce(sa.func.max(AgentDecision.presentation_batch_seq), 0)).where(
+                        AgentDecision.user_scope == request.user_scope,
+                        AgentDecision.execution_id == request.execution_id,
+                    )
+                )
+            ).scalar_one() + 1
+            occurred = datetime.now(UTC)
+            try:
+                await conn.execute(
+                    sa.insert(AgentDecision).values(
+                        user_scope=request.user_scope,
+                        decision_id=request.decision_id,
+                        session_id=request.session_id,
+                        execution_id=request.execution_id,
+                        round_id=request.round_id,
+                        node_id=request.node_id,
+                        decision_kind=LEAF_CLARIFICATION_DECISION_KIND,
+                        question_payload=question_payload,
+                        answer_schema=json.loads(CLARIFICATION_ANSWER_SCHEMA),
+                        expires_at=expires_at,
+                        presentation_batch_seq=presentation_batch_seq,
+                        updated_at=occurred,
+                    )
+                )
+            except IntegrityError as exc:
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_CONFLICT,
+                    "leaf question decision created concurrently",
+                    identity,
+                ) from exc
+            return LeafQuestionDecisionFact(
+                decision_id=request.decision_id,
+                revision=1,
+                presentation_batch_seq=presentation_batch_seq,
+                expires_at=_wire_time(expires_at),
+            )
+
     async def consume_clarification(self, *, user_scope: str, session_id: str) -> tuple[ClarificationAnswerFact, ...]:
         """取走本轮可注入的澄清问答（只消费一次，不伪造已答）。
 
@@ -4805,6 +4949,8 @@ class AgentDao(BaseDao):
                         AgentCommand.request_payload,
                         AgentCommand.verified_at,
                         AgentRound.workflow_id.label("round_workflow_id"),
+                        AgentDecision.decision_kind.label("decision_kind"),
+                        AgentDecision.question_payload.label("decision_question_payload"),
                     )
                     .select_from(AgentCommand)
                     .outerjoin(
@@ -4812,6 +4958,13 @@ class AgentDao(BaseDao):
                         sa.and_(
                             AgentRound.user_scope == AgentCommand.user_scope,
                             AgentRound.round_id == AgentCommand.round_id,
+                        ),
+                    )
+                    .outerjoin(
+                        AgentDecision,
+                        sa.and_(
+                            AgentDecision.user_scope == AgentCommand.user_scope,
+                            AgentDecision.decision_id == AgentCommand.target_id,
                         ),
                     )
                     .where(
@@ -4833,6 +4986,20 @@ class AgentDao(BaseDao):
             ) from exc
         if row.request_payload is None or not isinstance(row.input_digest, str):
             raise AgentServiceError(AgentErrorCode.OPERATION_UNKNOWN, "answer command payload is unavailable", identity)
+        decision_kind = row.decision_kind
+        if not isinstance(decision_kind, str) or decision_kind == "":
+            # 决定行缺失/损坏：不猜决定类型，也不冒充可交付（R21）。
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "answer command decision is unavailable",
+                identity,
+            )
+        resume_token = None
+        question_payload = row.decision_question_payload
+        if isinstance(question_payload, Mapping):
+            token = question_payload.get("resume_token")
+            if isinstance(token, str) and token != "":
+                resume_token = token
         workflow_id = row.round_workflow_id
         if not isinstance(workflow_id, str) or workflow_id == "":
             # 无持久 workflow 身份 → 无原生投递目的地：不可读成「可投递」。
@@ -4854,6 +5021,8 @@ class AgentDao(BaseDao):
             answer_digest=row.input_digest,
             request_payload=json_doc(row.request_payload),
             verified_at=_wire_time(row.verified_at) if row.verified_at is not None else None,
+            decision_kind=decision_kind,
+            resume_token=resume_token,
         )
 
     async def claim_tool_dispatch(self, request: GrantRevisionRequest) -> ToolGrantFact:
@@ -5227,6 +5396,7 @@ class AgentDao(BaseDao):
                         AgentDecision.grant_id,
                         AgentDecision.grant_revision,
                         AgentDecision.grant_state,
+                        AgentDecision.question_payload,
                     ).where(
                         AgentDecision.user_scope == request.user_scope,
                         AgentDecision.decision_id == request.decision_id,
@@ -5256,6 +5426,20 @@ class AgentDao(BaseDao):
                 ).first()
                 if operation_exists is None:
                     raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "tool operation missing", identity)
+                stored_payload = existing.question_payload if isinstance(existing.question_payload, dict) else {}
+                if existing.grant_state == ToolGrantState.PENDING.value and stored_payload.get(
+                    "resume_token"
+                ) != payload.get("resume_token"):
+                    # 恢复重放会生成新等待令牌：只更新令牌（决定仍 pending），
+                    # 否则人答侧按旧令牌唤醒不到新等待者。不改授权事实/版本。
+                    await conn.execute(
+                        sa.update(AgentDecision)
+                        .where(
+                            AgentDecision.user_scope == request.user_scope,
+                            AgentDecision.decision_id == request.decision_id,
+                        )
+                        .values(question_payload=payload)
+                    )
                 return ToolGrantFact(
                     decision_id=request.decision_id,
                     grant_id=existing.grant_id,
@@ -5280,7 +5464,7 @@ class AgentDao(BaseDao):
                         execution_id=request.execution_id,
                         round_id=request.round_id,
                         node_id=request.node_id,
-                        decision_kind="tool_permission",
+                        decision_kind=TOOL_PERMISSION_DECISION_KIND,
                         tool_call_id=request.tool_call_id,
                         question_payload=payload,
                         answer_schema=_TOOL_APPROVAL_ANSWER_SCHEMA,

@@ -203,27 +203,6 @@ class AdmissionCountingExecutor:
         return await self._executor.execute_chat_turn(request, snapshot, binding=binding, on_event=on_event)
 
 
-class AdmissionCountingToolExecutor:
-    """工具执行包装：每次真实调用前先经 ``admit_usage`` 计数（R2-I33）。
-
-    计数发生在决定/派发之前；被拒调用不产生任何工具外发。
-    """
-
-    def __init__(self, executor: Any, *, dao: _UsageDao, user_scope: str, execution_id: str) -> None:
-        self._executor = executor
-        self._dao = dao
-        self._user_scope = user_scope
-        self._execution_id = execution_id
-
-    async def execute(self, *, tool_name: str, arguments: dict[str, Any], tool_call_id: str) -> Any:
-        from core.agent_types import UsageAdmissionRequest
-
-        await self._dao.admit_usage(
-            UsageAdmissionRequest(user_scope=self._user_scope, execution_id=self._execution_id, tool_calls=1)
-        )
-        return await self._executor.execute(tool_name=tool_name, arguments=arguments, tool_call_id=tool_call_id)
-
-
 def _require_bind_text(value: object, name: str) -> str:
     if not isinstance(value, str) or not value:
         raise ValueError(f"actual input binding request field '{name}' must be non-empty text")
