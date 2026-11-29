@@ -101,6 +101,11 @@ hiddenimports = [
     "pydantic_ai_harness.guardrails",
     "pydantic_ai_harness.artifact_scanning",
     "pydantic_ai_harness.refine_output",
+    # PR-4 跨会话记忆/历史召回（C3）：记忆存储、召回语料源与步骤持久化消息类型。
+    "pydantic_ai_harness.memory",
+    "pydantic_ai_harness.memory._postgres",
+    "pydantic_ai_harness.conversation_search",
+    "pydantic_ai_harness.step_persistence",
     "fastmcp",
     "httpx2",
     "json_repair",

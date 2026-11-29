@@ -365,6 +365,61 @@ def test_unattended_agent_attaches_deny_unanswered() -> None:
     assert "DenyUnanswered" in _capability_names(unattended)
 
 
+def test_extra_capabilities_are_appended_to_mode_capabilities() -> None:
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai_harness.memory import Memory
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    agent = _build_agent(
+        TestModel(),
+        request=_request(),
+        plan_store=None,
+        read_tools=None,
+        extra_capabilities=(Memory(),),
+    )
+
+    names = _capability_names(agent)
+    assert "Memory" in names
+    assert "AskUser" in names
+
+
+async def test_turn_factory_resolves_extra_capabilities_per_request() -> None:
+    invoker = _Invoker("直接回答")
+    scopes: list[str] = []
+    sentinel = object()
+
+    def _extra(request: Any) -> tuple[Any, ...]:
+        scopes.append(request.identity.user_scope)
+        return (sentinel,)
+
+    factory = build_governed_turn_factory(
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=invoker,
+        extra_capabilities=_extra,
+    )
+
+    await factory(_request(), None, None)()
+
+    assert scopes == ["u1"]
+    assert invoker.calls[0]["extra_capabilities"] == (sentinel,)
+
+
+async def test_turn_factory_omits_empty_extra_capabilities() -> None:
+    invoker = _Invoker("直接回答")
+    factory = build_governed_turn_factory(
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=invoker,
+        extra_capabilities=lambda _request: (),
+    )
+
+    await factory(_request(), None, None)()
+
+    assert "extra_capabilities" not in invoker.calls[0]
+
+
 def test_turn_prompt_injects_consumed_clarification_answers() -> None:
     from services.agent_service.main_turn_model import _turn_prompt
 

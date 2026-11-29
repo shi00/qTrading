@@ -578,6 +578,26 @@ class LaneWithdrawOutcome:
     reason: str
 
 
+@dataclass(frozen=True, slots=True)
+class HistorySessionRow:
+    """可召回历史会话的目录行（无正文；正文经公开投影读取）。"""
+
+    session_id: str
+    title: str
+    created_at: datetime
+    updated_at: datetime
+    cleaned_at: datetime | None
+
+
+@dataclass(frozen=True, slots=True)
+class HistoryMessageRow:
+    """历史召回语料行：公开文本投影 + 发生时刻（不携带私有原文）。"""
+
+    role: str
+    text: str
+    occurred_at: datetime
+
+
 # E-06 九类原生目标位于**运行库**（dbos / agent_ds，独立逻辑库），不属业务库；
 # 计数/Datasource 删除见 ``data.persistence.agent_runtime_store``，系统表删除走
 # DBOS 公开 API（``services.agent_service.cleanup_native``）。本 DAO 只承载应用域
@@ -8059,6 +8079,109 @@ class AgentDao(BaseDao):
                 ) from exc
             artifact_cursor_key = (cursor_moment, artifact_id_part, int(version_part))
         return message_target or artifact_target, message_cursor_seq, artifact_cursor_key
+
+    async def list_history_sessions(self, *, user_scope: str, limit: int = 200) -> tuple[HistorySessionRow, ...]:
+        """列出用户域内可召回的历史会话（按最近更新倒序，排除已清理会话）。
+
+        只返回目录元数据（id/标题/创建与更新时间）；正文由
+        :meth:`read_history_messages` 按公开投影读取。已清理会话
+        （``cleaned_at`` 非空）正文已 tombstone，不能作为召回语料（R21：
+        不把已删内容当可用历史）。
+        """
+        self._check_engine()
+        identity_str = f"{user_scope}/history"
+        if not isinstance(user_scope, str) or user_scope == "":
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", identity_str)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "limit must be a positive int", identity_str)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.connect() as conn:
+            rows = (
+                await conn.execute(
+                    sa.select(
+                        AgentSession.session_id,
+                        AgentSession.title,
+                        AgentSession.created_at,
+                        AgentSession.updated_at,
+                        AgentSession.cleaned_at,
+                    )
+                    .where(
+                        AgentSession.user_scope == user_scope,
+                        AgentSession.cleaned_at.is_(None),
+                    )
+                    .order_by(AgentSession.updated_at.desc(), AgentSession.session_id)
+                    .limit(limit)
+                )
+            ).all()
+        return tuple(
+            HistorySessionRow(
+                session_id=row.session_id,
+                title=row.title,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+                cleaned_at=row.cleaned_at,
+            )
+            for row in rows
+        )
+
+    async def read_history_messages(
+        self, *, user_scope: str, session_id: str, limit: int = 2000
+    ) -> tuple[HistoryMessageRow, ...]:
+        """读取一个会话的公开历史语料（最多 ``limit`` 条，按 ``session_seq`` 升序返回）。
+
+        语料只取公开导出投影 ``search_text``（中和 + R9 脱敏）：不读 ``body_text``
+        / ``model_text``，避免私有原文进入召回。过滤 ``event_kind='public_message_saved'``
+        与 ``role ∈ {user, assistant}``；已清理会话或未知会话返回空语料
+        （``HistorySource.run_history`` 的未知 run 语义）。
+        """
+        self._check_engine()
+        identity_str = f"{user_scope}/{session_id}"
+        if not isinstance(user_scope, str) or user_scope == "":
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", identity_str)
+        if not isinstance(session_id, str) or session_id == "":
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "session_id must be non-empty text", identity_str)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "limit must be a positive int", identity_str)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.connect() as conn:
+            session_exists = (
+                await conn.execute(
+                    sa.select(sa.literal(1)).where(
+                        AgentSession.user_scope == user_scope,
+                        AgentSession.session_id == session_id,
+                        AgentSession.cleaned_at.is_(None),
+                    )
+                )
+            ).first()
+            if session_exists is None:
+                return ()
+            rows = (
+                await conn.execute(
+                    sa.select(
+                        AgentMessage.role,
+                        AgentMessage.search_text,
+                        AgentMessage.occurred_at,
+                    )
+                    .where(
+                        AgentMessage.user_scope == user_scope,
+                        AgentMessage.session_id == session_id,
+                        AgentMessage.event_kind == "public_message_saved",
+                        AgentMessage.search_text.is_not(None),
+                        AgentMessage.role.in_(("user", "assistant")),
+                    )
+                    # 先取最近 ``limit`` 条再反转为时间序：超长会话召回以近期语料为先。
+                    .order_by(AgentMessage.session_seq.desc())
+                    .limit(limit)
+                )
+            ).all()
+            rows = list(reversed(rows))
+        return tuple(
+            HistoryMessageRow(role=row.role, text=row.search_text, occurred_at=row.occurred_at)
+            for row in rows
+            if row.search_text
+        )
 
     async def get_session_read(self, query: SessionReadQuery, *, user_scope: str) -> SessionRead:
         """会话首读（§4.2 read_session + §9.13）：一致读取截点下的五要素组装。

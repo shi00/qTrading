@@ -125,6 +125,7 @@ from services.agent_service.main_turn import (
 )
 from services.agent_service.main_turn_model import build_governed_turn_factory
 from services.agent_service.mcp_lifecycle import MCPServiceLifecycle
+from services.agent_service.memory_wiring import AgentMemoryServices
 from services.agent_service.recovery import (
     ISOLATION_PAGE_SIZE,
     STARTUP_ACTIVE_STATUSES,
@@ -1201,12 +1202,16 @@ async def wire_agent_runtime(
                 type(e).__name__,
             )
             lifecycle = None
+    #: C3 跨会话记忆/历史召回：先建持有器（引擎在宿主组装完成后才可绑定），
+    #: 叶与主回合共用同一存储与语料源；绑定前能力不挂载（不伪造）。
+    memory_services = AgentMemoryServices(dao)
     if leaf_runtime is None:
         tool_factory = None if lifecycle is None else build_tool_runtime_factory(dao=dao, lifecycle=lifecycle)
         leaf_runtime = default_leaf_runtime(
             dao,
             tool_runtime_factory=tool_factory,
             preferred_connection_provider=_build_preferred_connection_provider(dao, role_catalog, session_models),
+            memory_services=memory_services,
         )
     try:
         install_leaf_runtime(leaf_runtime)
@@ -1300,6 +1305,8 @@ async def wire_agent_runtime(
         )
 
     handle = outcome.handle
+    # 记忆存储延迟绑定到真实运行引擎（同步 psycopg 池，经线程池短借连接）。
+    memory_services.bind_engine(handle.runtime_engine)
     launched = bool(getattr(handle, "launched", False))
     gate = _ProcessDispatchGate(launched=launched)
     port_io = _InFlightPortIo()
@@ -1395,7 +1402,9 @@ async def wire_agent_runtime(
     turn_factory = (
         (lambda _request, _plan_store, _read_tools: main_turn_turn)
         if main_turn_turn is not None
-        else build_governed_turn_factory()
+        else build_governed_turn_factory(
+            extra_capabilities=lambda request: memory_services.capabilities(request.identity.user_scope)
+        )
     )
     main_turn = MainTurnRunner(
         producer=ResearchResultProducer(dao),
