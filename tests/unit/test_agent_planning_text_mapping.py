@@ -107,7 +107,7 @@ class TestPlanningReminderMapping:
         assert _user_texts(request) == ["第一段\n第二段"]
 
     @pytest.mark.asyncio
-    async def test_non_text_content_still_rejected(self) -> None:
+    async def test_png_binary_maps_to_inline_image(self) -> None:
         history = [
             ModelRequest(
                 parts=[
@@ -118,7 +118,7 @@ class TestPlanningReminderMapping:
             )
         ]
 
-        with pytest.raises(ModelTurnProtocolError) as error:
-            _request(history)
-        assert error.value.code == "unknown_part"
-        assert error.value.field_path.endswith("user_prompt.content[1].BinaryContent")
+        request = _request(history)
+        parts = request.messages[0].content_parts
+        assert _user_texts(request) == ["说明"]
+        assert any(getattr(part, "mime", None) == "image/png" for part in parts)

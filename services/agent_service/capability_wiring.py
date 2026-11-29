@@ -6,6 +6,10 @@ pydantic-ai ``Agent`` 时把 :func:`build_leaf_request_capabilities` 的产物�
 原生压缩），不再保留自研压缩器或包装能力。
 
 本模块只做装配与事实读取，不授权（授权仍在派发点按最新事实核定）。
+
+C5 空闲压缩：本版本 ``Agent`` 未暴露可证明的 ``compact_history`` 入口，服务层也无
+长期存活的 Agent 实例，故**不提供** ``compact_session``（不造假方法）；运行中压缩
+由原生 ``CompactOnRequest`` / ``TieredCompaction`` 承担。
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Final, Protocol
 
-from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, PrepareTools
+from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, PrepareTools, Thinking
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
@@ -26,9 +30,23 @@ from pydantic_ai_harness.compaction import (
     SlidingWindowCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.current_time import CurrentTime
+from pydantic_ai_harness.detect_loops import DetectLoops
+from pydantic_ai_harness.label_cross_model_history import LabelCrossModelHistory
+from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
+from pydantic_ai_harness.report_remaining_budget import ReportRemainingBudget
+from pydantic_ai_harness.report_tool_errors import ReportToolErrors
+from pydantic_ai_harness.tool_budgets import ToolBudgets
+from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
-from core.model_management_types import ExecutionSnapshot
+from core.model_management_types import (
+    CHAT_THINKING_EFFORTS,
+    CHAT_THINKING_POLICY_KEYS,
+    IMAGE_MIME_TYPES,
+    ExecutionSnapshot,
+)
 from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
 from services.agent_service.capabilities import (
     ContextWindowGate,
@@ -38,24 +56,130 @@ from services.agent_service.capabilities import (
     build_summarizing_compaction,
     is_valid_summary_prompt,
 )
+from services.agent_service.overflow_store import LeafOverflowStore
 from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "AGENT_TIMEZONE",
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
     "ResearchBoundaryRunScope",
     "build_leaf_boundary",
     "build_leaf_request_capabilities",
+    "build_leaf_resilience_capabilities",
     "build_research_boundary",
     "resolve_leaf_context_window",
     "resolve_leaf_context_windows",
+    "resolve_leaf_image_profile",
+    "resolve_leaf_thinking_policy",
     "resolve_leaf_tokenizer_model",
 ]
 
 #: 边界能力是否已有生产宿主（叶 Agent）消费；生产宿主见模块说明。
 BOUNDARY_HOST_WIRED: Final[bool] = True
+
+#: Agent 提示模型的时区（``CurrentTime`` 只用日期精度，不引入本地时钟读取）。
+AGENT_TIMEZONE: Final[str] = "Asia/Shanghai"
+
+#: 工具结果溢出阈值（字符）：达到即落溢出仓并给模型句柄 + 预览。
+LEAF_TOOL_OUTPUT_SPILL_CHARS: Final[int] = 8192
+#: 溢出后回给模型的预览字符数（头 + 尾）。
+LEAF_TOOL_OUTPUT_PREVIEW_CHARS: Final[int] = 8000
+
+
+def _format_tool_error(_ctx: Any, info: Any) -> str:
+    """工具失败回给模型的最小事实：仅工具名 + 异常类名（R9：不带参数/异常正文）。"""
+
+    return f"工具 {info.name} 调用失败（{type(info.error).__name__}），请调整参数或改用其它工具。"
+
+
+def build_leaf_resilience_capabilities(*, tool_budget_total: int | None = None) -> tuple[AbstractCapability[Any], ...]:
+    """C8 容错护栏（原生能力正交装配；顺序不敏感，全部为逐调用/逐请求钩子）。
+
+    - ``RepairToolArguments``：参数不合 schema 时让模型修复重试，不直接失败；
+    - ``ReportToolErrors``：工具异常按最小事实回给模型（零异常正文外泄，R9）；
+    - ``ToolBudgets``：逐运行工具调用总量上限（超限以工具结果拒绝，不中断运行）；
+    - ``DetectLoops``：重复/交替调用与重复文本探测（默认 nudge，不抛错）；
+    - ``WrapUpAtLimits``：预算将尽时要求模型先给最终答复；
+    - ``ReportRemainingBudget``：逐请求注入剩余预算（无 spend 限额时不产生内容）；
+    - ``CurrentTime``：按固定时区注入当前日期（不读本地时钟）；
+    - ``LabelCrossModelHistory``：跨模型继承历史显式标注为「非你所写」。
+    """
+
+    return (
+        RepairToolArguments(),
+        ReportToolErrors(format_error=_format_tool_error),
+        ToolBudgets(total=tool_budget_total),
+        DetectLoops(),
+        WrapUpAtLimits(),
+        ReportRemainingBudget(),
+        CurrentTime(timezone=AGENT_TIMEZONE),
+        LabelCrossModelHistory(),
+    )
+
+
+def _build_tool_output_limits() -> ToolOutputLimits[Any]:
+    """C5 工具输出溢出：超阈值结果落单叶有界内存仓，失败回落截断。
+
+    每次调用新建 ``LeafOverflowStore``（每叶运行独立），避免不同运行共享溢出
+    载荷；``Spill`` 写失败（如单条超上限）由 ``then=Truncate()`` 收口，运行不中断。
+    """
+
+    return ToolOutputLimits(
+        bands=[
+            Band(
+                over=LEAF_TOOL_OUTPUT_SPILL_CHARS,
+                action=Spill(preview_chars=LEAF_TOOL_OUTPUT_PREVIEW_CHARS, then=Truncate()),
+            )
+        ],
+        store=LeafOverflowStore(),
+    )
+
+
+def resolve_leaf_thinking_policy(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None = None
+) -> Mapping[str, Any] | None:
+    """解析冻结连接的思考档位（``connections[chosen].thinking``）。
+
+    连接选择与 :func:`resolve_leaf_context_windows` 完全一致，保证思考档位与窗口 /
+    tokenizer 来自同一连接。未声明或字段非法 → ``None``（不启用 ``Thinking``，
+    不猜默认档位）；合法值只允许 ``CHAT_THINKING_POLICY_KEYS`` 内的键与
+    ``CHAT_THINKING_EFFORTS`` 内的 effort、布尔 summary。
+    """
+
+    candidate_ids, connections = _leaf_route_candidates(snapshot, scenario_id=scenario_id)
+    if not candidate_ids:
+        return None
+    chosen = connection_id or candidate_ids[0]
+    if chosen not in candidate_ids:
+        return None
+    connection = connections.get(chosen)
+    if connection is None:
+        return None
+    raw = connection.get("thinking")
+    if not isinstance(raw, Mapping):
+        return None
+    if set(raw) - CHAT_THINKING_POLICY_KEYS:
+        logger.warning("[CapabilityWiring] connection thinking policy has unknown keys; ignoring")
+        return None
+    effort = raw.get("effort")
+    summary = raw.get("summary")
+    if effort is not None and effort not in CHAT_THINKING_EFFORTS:
+        logger.warning("[CapabilityWiring] connection thinking effort unsupported; ignoring")
+        return None
+    if summary is not None and not isinstance(summary, bool):
+        logger.warning("[CapabilityWiring] connection thinking summary is not a bool; ignoring")
+        return None
+    if effort is None and summary is None:
+        return None
+    policy: dict[str, Any] = {}
+    if effort is not None:
+        policy["effort"] = effort
+    if summary is not None:
+        policy["summary"] = summary
+    return policy
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,6 +349,36 @@ def resolve_leaf_tokenizer_model(
     return raw_model
 
 
+def resolve_leaf_image_profile(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None = None
+) -> tuple[bool, tuple[str, ...]]:
+    """解析冻结连接的视觉直传证据 → ``(supports_image_input, media_types)``。
+
+    连接须显式声明 ``supports_image_input: true`` 才放行；未声明/非布尔真即
+    ``(False, ())``（未证实不放行，R21）。可接受分型取
+    ``IMAGE_MIME_TYPES`` 白名单（桥层无其它分型的直传语义）。连接选择与
+    :func:`resolve_leaf_context_windows` 完全一致。
+    """
+
+    candidate_ids, connections = _leaf_route_candidates(snapshot, scenario_id=scenario_id)
+    if not candidate_ids:
+        return False, ()
+    chosen = connection_id or candidate_ids[0]
+    if chosen not in candidate_ids:
+        return False, ()
+    connection = connections.get(chosen)
+    if connection is None:
+        return False, ()
+    if connection.get("supports_image_input") is not True:
+        return False, ()
+    declared = connection.get("supports_image_media_types")
+    if isinstance(declared, Sequence) and not isinstance(declared, (str, bytes)):
+        accepted = tuple(mime for mime in IMAGE_MIME_TYPES if mime in declared)
+    else:
+        accepted = ()
+    return True, accepted or IMAGE_MIME_TYPES
+
+
 def resolve_leaf_context_window(snapshot: ExecutionSnapshot, *, scenario_id: str) -> int | None:
     """解析叶运行所用首候选连接的上下文窗口（D9；兼容入口，等价于
     :func:`resolve_leaf_context_windows` 的首项）。"""
@@ -304,6 +458,8 @@ def build_leaf_request_capabilities(
     summary_keep_messages: int = 6,
     summary_prompt: str = RESEARCH_SUMMARY_PROMPT_DEFAULT,
     summary_instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    thinking_policy: Mapping[str, Any] | None = None,
+    tool_budget_total: int | None = None,
 ) -> tuple[AbstractCapability[Any], ...]:
     """叶请求能力按 ``2.77.0`` 真实钩子序装配（S3；不造包装类）。
 
@@ -317,6 +473,10 @@ def build_leaf_request_capabilities(
        直挂 → :class:`ContextWindowGate`（请求压缩 + 最终载荷终审守窗）；
     4. ``compact_history``：:class:`OverflowCompactionBridge` 委托原生
        ``SummarizingCompaction``。
+
+    另外装配 C8 容错护栏（:func:`build_leaf_resilience_capabilities`：参数修复 /
+    工具错误最小化 / 工具预算 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型
+    历史标注）与 C6 思考控制（``thinking_policy`` 显式给出时才挂 ``Thinking``）。
 
     摘要资产（``summary_prompt``/``summary_instructions``/``summary_keep_messages``）
     由调用方从研究配置注入；``summary_enabled=False`` 时只保留文件理解与窗口门
@@ -332,7 +492,16 @@ def build_leaf_request_capabilities(
         guard,
         PrepareTools(_mode_tool_filter(mode, allowed_tool_names)),
         PruneToolResults(),
+        _build_tool_output_limits(),
+        *build_leaf_resilience_capabilities(tool_budget_total=tool_budget_total),
     ]
+    if thinking_policy is not None:
+        capabilities.append(
+            Thinking(
+                effort=thinking_policy.get("effort", True),
+                summary=thinking_policy.get("summary"),
+            )
+        )
     window, candidate_windows = resolve_leaf_context_windows(
         snapshot, scenario_id=scenario_id, connection_id=connection_id
     )

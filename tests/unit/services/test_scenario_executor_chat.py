@@ -1633,11 +1633,13 @@ class TestAgentConsentRequiredAndClosure:
         executor._config_service.authorize_data_attempt = AsyncMock(
             return_value=_data_receipt(DataAttemptOutcome.ALLOW)
         )
+        # 未识别的 metadata 引用声明类型（非三元组）→ 资料闭包不可核，fail-closed。
         request = _chat_request_with(
             (
                 ChatMessage(
                     role="user",
-                    content_parts=(ImageContentPart(mime="image/png", binary_ref="bin-1"),),
+                    content_parts=(TextContentPart(text="研究问题"),),
+                    metadata={"source_ref": "src-1@1"},
                 ),
             )
         )

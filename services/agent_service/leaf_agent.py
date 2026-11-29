@@ -25,11 +25,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol, cast
 
-from pydantic_ai import Agent, UnexpectedModelBehavior
+from pydantic_ai import Agent, RunContext, UnexpectedModelBehavior
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import (
@@ -49,6 +50,8 @@ from pydantic_ai.messages import (
     TextPartDelta,
 )
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
+from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 
 from core.agent_types import (
     AgentErrorCode,
@@ -57,11 +60,13 @@ from core.agent_types import (
     ResearchResult,
     ResearchResultDraft,
     RoleDefinition,
+    SaveLeafQuestionDecisionRequest,
     decode_json_doc,
     is_digest,
 )
 from core.model_management_types import ModelTurnProtocolError
-from services.agent_service.capability_wiring import build_leaf_request_capabilities
+from services.agent_service.capability_wiring import build_leaf_request_capabilities, resolve_leaf_thinking_policy
+from services.agent_service.guardrail_wiring import build_leaf_guardrails
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
     LeafAgentRunner,
@@ -107,6 +112,7 @@ __all__ = [
     "LEAF_TOOL_BUDGET_EXCEEDED",
     "LEAF_TOOL_RESULT_NOT_SAVED",
     "LEAF_TOOL_SETUP_FAILED",
+    "LEAF_WRAPPED_UP_BY_LIMIT",
     "DaoLeafAttributionReader",
     "DaoLeafResultStore",
     "LeafAgentDeps",
@@ -117,6 +123,7 @@ __all__ = [
     "RolePromptIdentity",
     "RolePromptReader",
     "build_leaf_agent_runner",
+    "build_leaf_ask_user",
     "run_leaf_agent",
 ]
 
@@ -157,6 +164,16 @@ LEAF_MODEL_REQUEST_REJECTED: Final[str] = "leaf_model_request_rejected"
 #: 提供方确定内容拒绝（完成的模型回合，Executor 已 halt 且保住用量）：与协议 /
 #: 普通模型失败分类不同，不保存成果；拒绝原文不进入终态 / 日志（R9/R21）。
 LEAF_MODEL_REFUSED: Final[str] = "leaf_model_refused"
+#: 预算将尽由 ``WrapUpAtLimits`` 收尾（成果可保存但**未完成**：partial + 缺口，
+#: 不伪造成 complete，R21）。
+LEAF_WRAPPED_UP_BY_LIMIT: Final[str] = "leaf_wrapped_up_by_limit"
+
+#: 叶内澄清等待上限（秒）：与叶剩余期限取小，避免追问吃光整轮预算。
+LEAF_ASK_USER_MAX_TIMEOUT_SECONDS: Final[float] = 300.0
+#: 叶内澄清的影响说明（人答侧展示的固定业务语义，不含内部身份）。
+LEAF_QUESTION_IMPACT: Final[str] = (
+    "叶研究在运行中需要用户澄清；答复将决定该叶的后续研究范围与产出，不改变其他已保存成果或其他叶的已冻结结论。"
+)
 
 
 #: 叶模型回合公开事件的受治理类别（不含思考、工具参数、供应商载荷）。
@@ -663,6 +680,99 @@ def _resolve_agent_dao(dao: Any | None) -> Any | None:
     return getattr(CacheManager(), "agent_dao", None)
 
 
+class LeafQuestionDecisionWriter(Protocol):
+    """叶内追问决定写入端口（生产实现为 ``AgentDao``；测试注入替身）。"""
+
+    async def save_leaf_question_decision(self, request: SaveLeafQuestionDecisionRequest) -> Any: ...
+
+
+def _leaf_question_text(request: AskUserRequest) -> str:
+    """把原生问题投影为可落库纯文本（头部 + 正文 + 选项），不裁剪语义。"""
+
+    lines: list[str] = []
+    for question in request.questions:
+        lines.append(f"{question.header}: {question.question}")
+        options = " / ".join(option.label for option in question.options)
+        if options:
+            lines.append(f"  可选: {options}")
+    return "\n".join(lines)
+
+
+def _leaf_token_answerer(
+    dao: LeafQuestionDecisionWriter, binding: LeafModelBinding
+) -> Callable[[RunContext[LeafAgentDeps], AskUserRequest, str], Coroutine[Any, Any, AskUserResponse | None]]:
+    """C1 令牌答主：落库叶内追问并返回 ``None``，由 ``deliver_answer`` 唤醒等待者。
+
+    作用域一律取 ``RunContext.deps``（缺失即 fail-closed，不猜归属）；有效期取
+    ``min(5 分钟, 叶剩余期限)``，与 ``AskUser.timeout`` 同源，避免悬空提问超出叶预算。
+    """
+
+    async def answerer(ctx: RunContext[LeafAgentDeps], request: AskUserRequest, token: str) -> AskUserResponse | None:
+        deps = getattr(ctx, "deps", None)
+        user_scope = getattr(deps, "user_scope", None)
+        session_id = getattr(deps, "session_id", None)
+        execution_id = getattr(deps, "execution_id", None)
+        round_id = getattr(deps, "round_id", None)
+        node_id = getattr(deps, "node_id", None)
+        if not (
+            isinstance(user_scope, str)
+            and user_scope
+            and isinstance(session_id, str)
+            and session_id
+            and isinstance(execution_id, str)
+            and execution_id
+            and isinstance(round_id, str)
+            and round_id
+            and isinstance(node_id, str)
+            and node_id
+        ):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "leaf question scope unavailable",
+                "leaf_question",
+            )
+        ttl = min(LEAF_ASK_USER_MAX_TIMEOUT_SECONDS, require_leaf_turn_timeout(binding))
+        expires_at = (datetime.now(UTC) + timedelta(seconds=ttl)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        await dao.save_leaf_question_decision(
+            SaveLeafQuestionDecisionRequest(
+                user_scope=user_scope,
+                session_id=session_id,
+                execution_id=execution_id,
+                round_id=round_id,
+                node_id=node_id,
+                decision_id=request.id,
+                question_text=_leaf_question_text(request),
+                impact=LEAF_QUESTION_IMPACT,
+                resume_token=token,
+                expires_at=expires_at,
+            )
+        )
+        logger.debug(
+            "[LeafAgent] leaf question recorded (decision=%s execution=%s node=%s)",
+            request.id,
+            execution_id,
+            node_id,
+        )
+        return None
+
+    return answerer
+
+
+def build_leaf_ask_user(dao: LeafQuestionDecisionWriter, binding: LeafModelBinding) -> AskUser[LeafAgentDeps]:
+    """装配叶内澄清：原生 ``AskUser`` + 令牌答主，等待上限取叶剩余期限。
+
+    Raises:
+        LeafDeadlineUnavailableError / LeafDeadlineExhaustedError: 期限不可核验或
+            已耗尽（调用方按既有失败码收敛，零模型外发）。
+    """
+
+    timeout = min(LEAF_ASK_USER_MAX_TIMEOUT_SECONDS, require_leaf_turn_timeout(binding))
+    # 原生 ``TokenAnswerer`` 的返回注解是 ``types.CoroutineType``；异步函数在运行期
+    # 满足该协议（SDK 按「3 个必填位置参数」识别令牌形态），仅在类型层收敛一次。
+    answerer = cast(Any, _leaf_token_answerer(dao, binding))
+    return AskUser(answerer=answerer, timeout=timeout)
+
+
 async def run_leaf_agent(
     model: GatewayModel,
     context: LeafExecutionContext,
@@ -674,6 +784,7 @@ async def run_leaf_agent(
     role_prompt_reader: RolePromptReader | None = None,
     frozen_role_prompt_provider: FrozenRolePromptProvider | None = None,
     on_event: LeafEventHandler | None = None,
+    deep_review: bool = False,
 ) -> NodeOutcome:
     """执行一次叶 Agent 回合并保存成果；失败如实返回 ``failed``（R21）。
 
@@ -820,11 +931,31 @@ async def run_leaf_agent(
         summary_enabled=get_agent_research_summary_enabled(),
         summary_keep_messages=get_agent_research_summary_keep_messages(),
         summary_prompt=get_agent_research_summary_prompt(),
+        thinking_policy=resolve_leaf_thinking_policy(
+            binding.snapshot,
+            scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+            connection_id=_authorized_connection_id(binding),
+        ),
+        tool_budget_total=MAX_TOOL_ROUNDS,
     )
     if tool_runtime is not None:
         # 原生审批闭环：工具声明 requires_approval，模型回合产出审批请求后由
         # handler 逐调用等待人答；批准后 SDK 执行真实工具并经元数据交接。
         capabilities = (*capabilities, HandleDeferredToolCalls(tool_runtime.handle_deferred_tool_calls))
+    try:
+        # C1 叶内澄清：模型可向用户追问，答复经 deliver_answer → 原生 external event 唤醒。
+        capabilities = (*capabilities, build_leaf_ask_user(dao, binding))
+    except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError) as e:
+        code = LEAF_TIMEOUT_UNAVAILABLE if isinstance(e, LeafDeadlineUnavailableError) else LEAF_DEADLINE_EXHAUSTED
+        logger.warning(
+            "[LeafAgent] leaf deadline unavailable for ask_user (%s; execution=%s node=%s)",
+            code,
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, code)
+    # C7 三层防注入：工具参数审查 + 成果输出清理（可选深度复核，缺省关闭）。
+    capabilities = (*capabilities, *build_leaf_guardrails(deep_review=deep_review))
     agent: Agent[LeafAgentDeps, Any] = Agent(
         model,
         name=LEAF_AGENT_NAME,
@@ -1037,6 +1168,23 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_RESULT_SAVE_FAILED)
+    # 预算将尽收尾（``WrapUpAtLimits``）：成果可保存，但**未完成**——如实报
+    # ``partial``（下游按缺口处理），不得伪造成 ``complete``（R21）。
+    wrap_up_limit = wrapped_up_by(result.all_messages())
+    if wrap_up_limit is not None:
+        logger.warning(
+            "[LeafAgent] leaf wrapped up at budget limit %s (execution=%s node=%s)",
+            wrap_up_limit,
+            context.execution_id,
+            context.node.node_id,
+        )
+        return NodeOutcome(
+            node_id=context.node.node_id,
+            state="partial",
+            error_code=LEAF_WRAPPED_UP_BY_LIMIT,
+            artifact_ref=f"{saved.artifact_id}@{saved.artifact_version}",
+            input_digest=digest,
+        )
     return NodeOutcome(
         node_id=context.node.node_id,
         state="complete",

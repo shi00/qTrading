@@ -48,6 +48,7 @@ from core.model_management_types import (
     ChatTurnRequest,
     ChatTurnResponse,
     FinishReason,
+    ImageContentPart,
     InferenceRequest,
     ModelTurnProtocolError,
     NormalizedLLMUsage,
@@ -2495,24 +2496,31 @@ def _chat_message_to_litellm(message: ChatMessage, path_prefix: str) -> dict:
     """ChatMessage → OpenAI chat completions 出口字典（§6.3 出口规则）。
 
     - 保序：多 text 分型按原顺序映射（user 单 text 退化为纯 str 内容）；
-    - assistant tool-only ``content=None`` 有效；tool 严格携带 ``tool_call_id``；
-    - 图片分型在桥层无二进制解析（能力表未落地）→ 显式拒绝零出站，不静默丢弃。
+    - 图片分型：``binary_ref`` 必须是内联 ``data:<mime>;base64,...``（桥层已把
+      PNG/JPEG 二进制转成 data URL）；非 data URL 显式拒绝零出站，不静默丢弃；
+    - assistant tool-only ``content=None`` 有效；tool 严格携带 ``tool_call_id``。
     """
 
     text_parts: list[str] = []
     segments: list[dict] = []
+    has_image = False
     for index, part in enumerate(message.content_parts):
         path = f"{path_prefix}.content_parts[{index}]"
         if isinstance(part, TextContentPart):
             text_parts.append(part.text)
             segments.append({"type": "text", "text": part.text})
+        elif isinstance(part, ImageContentPart):
+            if not part.binary_ref.startswith(f"data:{part.mime};base64,"):
+                raise ModelTurnProtocolError("image_not_resolvable", path)
+            has_image = True
+            segments.append({"type": "image_url", "image_url": {"url": part.binary_ref}})
         else:
             raise ModelTurnProtocolError("image_not_resolvable", path)
 
     if message.role == "system":
         return {"role": "system", "content": "\n".join(text_parts)}
     if message.role == "user":
-        if len(segments) == 1:
+        if not has_image and len(segments) == 1:
             return {"role": "user", "content": segments[0]["text"]}
         return {"role": "user", "content": segments}
     if message.role == "assistant":

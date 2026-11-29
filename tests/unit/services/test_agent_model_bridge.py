@@ -36,6 +36,7 @@ from core.model_management_types import (
     ModelTurnProtocolError,
     NormalizedLLMUsage,
     TextContentPart,
+    ImageContentPart,
 )
 from pydantic_ai import UnexpectedModelBehavior
 from pydantic_ai._parts_manager import ModelResponsePartsManager
@@ -665,9 +666,25 @@ class TestBuildChatTurnRequest:
         assert excinfo.value.code == "unknown_part"
 
     @pytest.mark.asyncio
-    async def test_binary_content_rejected_zero_outbound(self):
-        # PNG/JPEG binary 引用随 E-02 附件装配接入（NOTE(lazy)），当前明确拒绝
-        image = BinaryContent(data=b"png", media_type="image/png")
+    async def test_binary_content_png_maps_to_inline_image(self):
+        # S8 步骤 B：PNG/JPEG binary 引用映射为内联 data URL 图片分型
+        image = BinaryContent(data=b"png-bytes", media_type="image/png")
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content=[image])])],
+            _settings(),
+            _params(),
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        part = request.messages[0].content_parts[0]
+        assert isinstance(part, ImageContentPart)
+        assert part.mime == "image/png"
+        assert part.binary_ref.startswith("data:image/png;base64,")
+
+    @pytest.mark.asyncio
+    async def test_binary_content_unsupported_media_type_rejected(self):
+        # 非 PNG/JPEG（如 WebP）仍显式拒绝零外发，不静默转 PNG
+        image = BinaryContent(data=b"webp", media_type="image/webp")
         with pytest.raises(ModelTurnProtocolError) as excinfo:
             build_chat_turn_request(
                 [ModelRequest(parts=[UserPromptPart(content=[image])])],
@@ -676,7 +693,7 @@ class TestBuildChatTurnRequest:
                 tool_schema_version="v1",
                 model_call_id=_MC,
             )
-        assert excinfo.value.code == "unknown_part"
+        assert excinfo.value.code == "unsupported_image_type"
 
     @pytest.mark.asyncio
     async def test_mixed_str_and_text_content_preserved_in_order(self):
@@ -708,19 +725,21 @@ class TestBuildChatTurnRequest:
         assert part.text == "第一段\r\n含中文\n第二段\r\n\n\n末段"
 
     @pytest.mark.asyncio
-    async def test_mixed_sequence_with_binary_rejected_zero_outbound(self):
-        # 未知二进制混在文本序列中仍整体拒绝（fail-closed，不降级为文本/图片）
+    async def test_mixed_sequence_preserves_text_and_image_order(self):
+        # 文本 + PNG 图片混排：按提交顺序保序（文本以 \n 合并、图片原位置）
         image = BinaryContent(data=b"png", media_type="image/png")
-        with pytest.raises(ModelTurnProtocolError) as excinfo:
-            build_chat_turn_request(
-                [ModelRequest(parts=[UserPromptPart(content=["说明", image])])],
-                _settings(),
-                _params(),
-                tool_schema_version="v1",
-                model_call_id=_MC,
-            )
-        assert excinfo.value.code == "unknown_part"
-        assert excinfo.value.field_path.endswith("user_prompt.content[1].BinaryContent")
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content=["说明", image, "结论"])])],
+            _settings(),
+            _params(),
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        parts = request.messages[0].content_parts
+        assert len(parts) == 3
+        assert isinstance(parts[0], TextContentPart) and parts[0].text == "说明"
+        assert isinstance(parts[1], ImageContentPart) and parts[1].mime == "image/png"
+        assert isinstance(parts[2], TextContentPart) and parts[2].text == "结论"
 
     @pytest.mark.asyncio
     async def test_missing_timeout_rejected(self):

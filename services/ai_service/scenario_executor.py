@@ -336,9 +336,12 @@ def _chat_payload_source_refs(request: ChatTurnRequest) -> frozenset[tuple[str, 
     可识别引用：``ChatMessage.metadata`` 恰含 ``source_kind`` / ``source_id`` /
     ``source_version`` 三元组（wire 拼写与 ``SourceKind`` 一致）。以下情形按
     **不可核**（返回 ``None``，调用方 fail-closed）：
-    - 消息携带图片 part（``binary_ref`` 无许可集合对应身份，无法证明 ⊆ 许可集）；
     - metadata 出现三元组之外的键或三元组不完整（未识别的引用声明类型）；
     - ``source_kind`` 不在冻结 ``SourceKind`` 值域内。
+
+    图片分型（S8 步骤 B）不在此判为不可核：它承载用户本轮提交的内联图像
+    （``binary_ref`` 为 data URL），不是需要资料许可的外部数据源；其 MIME 与
+    URL 形状已由桥层/出口适配器校验。外部数据源仍只经 metadata 三元组声明。
 
     未覆盖载体（不参与解析，报告中登记）：正文文本、工具调用参数、instructions、
     工具 schema——桥层当前不携带可无歧义映射到源身份的引用结构，不在此自造协议。
@@ -358,9 +361,6 @@ def _chat_payload_source_refs(request: ChatTurnRequest) -> frozenset[tuple[str, 
             if not source_id or not source_version:
                 return None
             refs.add((kind, source_id, source_version))
-        for part in message.content_parts:
-            if isinstance(part, ImageContentPart):
-                return None
     return frozenset(refs)
 
 
@@ -2627,9 +2627,14 @@ _LLM_INPUT_PROJECTION_KEYS: Final[tuple[str, ...]] = (
     "output_schema",
 )
 
-#: 预留估算不可估信号键（M09 / R21）：存在桥层无尺寸 / 计费语义的输入（图片
-#: part）时，投影无法覆盖实际完整输入 → 显式不可估，不以偏低数值冒充估算。
+#: 预留估算不可估信号键（M09 / R21）：存在桥层无尺寸 / 计费语义的输入时，投影
+#: 无法覆盖实际完整输入 → 显式不可估，不以偏低数值冒充估算。
 _ESTIMATION_UNESTIMABLE_KEY: Final[str] = "unestimable_input"
+
+#: 内联图片预留估算的字节/token 折算（故意偏高；仅用于预算预留，不参与结算）。
+_IMAGE_BYTES_PER_TOKEN: Final[int] = 256
+#: 单张图片的固定 token 下限（小图不应被估成 0，避免预留系统性偏低）。
+_IMAGE_MIN_TOKENS: Final[int] = 85
 
 
 def _serialize_tool_specs(specs: tuple[FunctionToolSpec, ...]) -> str:
@@ -2650,6 +2655,19 @@ def _serialize_tool_specs(specs: tuple[FunctionToolSpec, ...]) -> str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
 
 
+def _image_token_estimate(binary_ref: str) -> int:
+    """内联图片的保守 token 估算（预留金额输入，非出站形状）。
+
+    ``binary_ref`` 为 ``data:<mime>;base64,<payload>``：按 base64 载荷折算原始
+    字节数，以 :data:`_IMAGE_BYTES_PER_TOKEN` 折算 token 并取图像固定下限。
+    该口径**故意偏高**（压缩比差异下宁可多预留），只用于预算预留，不参与结算。
+    """
+
+    payload = binary_ref.split(",", 1)[1] if "," in binary_ref else ""
+    raw_bytes = len(payload) * 3 // 4
+    return max(_IMAGE_MIN_TOKENS, (raw_bytes + _IMAGE_BYTES_PER_TOKEN - 1) // _IMAGE_BYTES_PER_TOKEN)
+
+
 def _chat_estimation_payload(request: ChatTurnRequest) -> dict[str, Any]:
     """chat 回合的预留估算投影（F19 金额估算输入，非出站形状）。
 
@@ -2660,18 +2678,18 @@ def _chat_estimation_payload(request: ChatTurnRequest) -> dict[str, Any]:
     llm_tokens 估算对齐。只估算正文会让预留金额系统性偏低（供应商硬额可能在
     usage 结算前即被超出，而结算补不回少估）。
 
-    图片 part 在桥层无二进制解析 / 计费语义 → 标
-    ``unestimable_input``，估算显式返回不可估（R21），不以正文估算冒充完整输入。
+    图片 part（S8 步骤 B 直传）按 :func:`_image_token_estimate` 计入
+    ``image_tokens`` 参与预留；桥层已校验 data URL 与 MIME 白名单。
     """
     prompt_parts: list[str] = []
     tool_calls: list[str] = []
-    has_image = False
+    image_tokens = 0
     for message in request.messages:
         for part in message.content_parts:
             if isinstance(part, TextContentPart):
                 prompt_parts.append(part.text)
-            else:
-                has_image = True
+            elif isinstance(part, ImageContentPart):
+                image_tokens += _image_token_estimate(part.binary_ref)
         for call in message.assistant_tool_calls:
             tool_calls.append(f"{call.name}:{call.arguments_json}")
     payload: dict[str, Any] = {
@@ -2687,8 +2705,8 @@ def _chat_estimation_payload(request: ChatTurnRequest) -> dict[str, Any]:
         ),
         "max_tokens": request.max_output_tokens,
     }
-    if has_image:
-        payload[_ESTIMATION_UNESTIMABLE_KEY] = True
+    if image_tokens:
+        payload["image_tokens"] = image_tokens
     return payload
 
 
@@ -2852,6 +2870,9 @@ def _estimate_reservation_amount(
         if payload.get(_ESTIMATION_UNESTIMABLE_KEY):
             return None
         input_tokens = sum(_estimate_tokens(payload.get(key), model) for key in _LLM_INPUT_PROJECTION_KEYS)
+        raw_image_tokens = payload.get("image_tokens")
+        if isinstance(raw_image_tokens, int) and not isinstance(raw_image_tokens, bool) and raw_image_tokens > 0:
+            input_tokens += raw_image_tokens
         if input_tokens <= 0:
             return None
         raw_max_tokens = payload.get("max_tokens")

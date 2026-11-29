@@ -2684,12 +2684,17 @@ class TestReservationAmountEstimation:
         assert payload["max_tokens"] == 256
         assert "unestimable_input" not in payload
 
-    def test_chat_estimation_payload_marks_image_unestimable(self):
-        """M09 / R21：图片 part 无桥层计费语义 → 投影显式标记不可估。"""
+    def test_chat_estimation_payload_counts_image_tokens(self):
+        """S8 步骤 B：内联图片按字节保守折算 token 参与预留（不再不可估）。"""
         request = ChatTurnRequest(
             model_call_id="mc-m09-img",
             messages=(
-                ChatMessage(role="user", content_parts=(ImageContentPart(mime="image/png", binary_ref="bin-1"),)),
+                ChatMessage(
+                    role="user",
+                    content_parts=(
+                        ImageContentPart(mime="image/png", binary_ref="data:image/png;base64," + "A" * 4096),
+                    ),
+                ),
             ),
             instructions=(),
             tools=(),
@@ -2699,8 +2704,9 @@ class TestReservationAmountEstimation:
             deadline=0.0,
         )
         payload = _chat_estimation_payload(request)
-        assert payload["unestimable_input"] is True
-        assert _estimate_reservation_amount(self._pricing(), payload, model="m") is None
+        assert payload["image_tokens"] >= 85
+        assert "unestimable_input" not in payload
+        assert _estimate_reservation_amount(self._pricing(), payload, model="m") is not None
 
 
 class TestC12TenacityRetryContract:

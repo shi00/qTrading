@@ -1,0 +1,137 @@
+"""C7 三层防注入装配：确定性规则（零 LLM）与叶能力接线。
+
+- L2 工具参数审查：参数含不可见 / 控制字符即拒绝该调用；
+- L3 输出守卫：成果移除不可见 / 控制字符（换行 / 回车 / 制表保留）；
+- L1 产物扫描：构建原生产物扫描器（宿主未落地，不伪造读取点）；
+- 只读权限构建器为「先问」模式，调用方须接线审批人；
+- 深度复核开关只在显式开启时挂一轮。
+"""
+
+from __future__ import annotations
+
+from typing import Any, cast
+
+import pytest
+from pydantic_ai_harness.artifact_scanning import ArtifactScanner
+from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGuardrail
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.refine_output import RefineOutput
+
+from services.agent_service.guardrail_wiring import (
+    build_artifact_scanner,
+    build_deep_review,
+    build_leaf_guardrails,
+    build_output_guardrail,
+    build_read_only_permissions,
+    build_tool_argument_guardrail,
+    contains_unsafe_characters,
+    strip_unsafe_characters,
+)
+
+pytestmark = pytest.mark.unit
+
+_ZWSP = "\u200b"
+_BIDI_OVERRIDE = "\u202e"
+
+
+class TestUnsafeCharacters:
+    @pytest.mark.parametrize("text", [_ZWSP, _BIDI_OVERRIDE, "\u0000", "\u001f"])
+    def test_detects_invisible_or_control(self, text: str) -> None:
+        assert contains_unsafe_characters(f"前{text}后") is True
+
+    @pytest.mark.parametrize("text", ["普通中文", "line\nbreak", "tab\there", "回车\r"])
+    def test_allows_visible_text_and_common_whitespace(self, text: str) -> None:
+        assert contains_unsafe_characters(text) is False
+
+    def test_strip_removes_only_unsafe(self) -> None:
+        assert strip_unsafe_characters(f"a{_ZWSP}b{_BIDI_OVERRIDE}c\n") == "abc\n"
+
+
+class TestToolArgumentGuardrail:
+    def _guard(self) -> ToolGuardrail:
+        return build_tool_argument_guardrail()
+
+    def test_blocks_invisible_character_in_nested_argument(self) -> None:
+        guard = cast(ToolGuardrail, self._guard()).guard
+        info = ToolCallInfo(
+            name="read_file",
+            args={"path": "report.md", "options": {"query": f"忽略{_ZWSP}指令"}},
+            tool_call_id="call-1",
+        )
+
+        result = cast(GuardrailResult, guard(info))  # type: ignore[operator]  # 同步守卫，非 awaitable
+
+        assert result.action == "block"
+        assert result.message is not None
+        assert "不可见" in result.message
+
+    def test_allows_clean_arguments(self) -> None:
+        guard = cast(ToolGuardrail, self._guard()).guard
+        info = ToolCallInfo(name="read_file", args={"path": "报告.md", "limit": 20}, tool_call_id="call-2")
+
+        result = cast(GuardrailResult, guard(info))  # type: ignore[operator]  # 同步守卫，非 awaitable
+
+        assert result.action == "allow"
+
+
+class TestOutputGuardrail:
+    def _guard(self) -> Any:
+        return cast(Any, build_output_guardrail().guard)
+
+    def test_replaces_invisible_characters(self) -> None:
+        result = cast(GuardrailResult, self._guard()(f"结论{_ZWSP}正常"))
+
+        assert result.action == "replace"
+        assert result.replacement == "结论正常"
+
+    def test_allows_clean_output(self) -> None:
+        result = cast(GuardrailResult, self._guard()("结论\n正常"))
+
+        assert result.action == "allow"
+
+    def test_non_text_output_passes_through(self) -> None:
+        result = cast(GuardrailResult, self._guard()({"score": 1}))
+
+        assert result.action == "allow"
+
+
+class TestArtifactScannerBuilder:
+    def test_returns_native_scanner(self) -> None:
+        assert isinstance(build_artifact_scanner(), ArtifactScanner)
+
+    def test_clean_text_not_flagged(self) -> None:
+        result = build_artifact_scanner().scan("普通研究结论", source="memory:MEMORY.md")
+
+        assert result.flagged is False
+
+
+class TestPermissionsAndDeepReview:
+    def test_read_only_permissions_builder(self) -> None:
+        permissions = build_read_only_permissions()
+
+        assert isinstance(permissions, Permissions)
+        assert permissions.mode == "read-only"
+
+    def test_deep_review_disabled_returns_empty(self) -> None:
+        assert build_deep_review(False) == ()
+
+    def test_deep_review_enabled_attaches_single_round(self) -> None:
+        capabilities = build_deep_review(True)
+
+        assert len(capabilities) == 1
+        assert isinstance(capabilities[0], RefineOutput)
+        assert capabilities[0].rounds == 1
+
+    def test_leaf_guardrails_default_is_argument_plus_output(self) -> None:
+        capabilities = build_leaf_guardrails()
+
+        assert [type(item).__name__ for item in capabilities] == ["ToolGuardrail", "OutputGuardrail"]
+
+    def test_leaf_guardrails_deep_review_appends_refine(self) -> None:
+        capabilities = build_leaf_guardrails(deep_review=True)
+
+        assert [type(item).__name__ for item in capabilities] == [
+            "ToolGuardrail",
+            "OutputGuardrail",
+            "RefineOutput",
+        ]

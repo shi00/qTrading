@@ -42,6 +42,7 @@ model_name 固定 ``qtrading:bound``（选型别名事实，不伪装具体模�
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -60,9 +61,12 @@ from core.model_management_types import (
     ChatTurnOutcome,
     ChatTurnRequest,
     ChatTurnResponse,
+    ContentPart,
     ExecutionSnapshot,
     FunctionToolSpec,
     FinishReason,
+    IMAGE_MIME_TYPES,
+    ImageContentPart,
     ModelTurnProtocolError,
     NormalizedLLMUsage,
     TextContentPart,
@@ -71,6 +75,7 @@ from pydantic_ai import UnexpectedModelBehavior
 from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError
 from pydantic_ai.framing import wrap
 from pydantic_ai.messages import (
+    BinaryContent,
     CompactionPart,
     ModelMessage,
     ModelRequest,
@@ -288,6 +293,73 @@ def _tool_content_parts(text: str | None) -> tuple[TextContentPart, ...]:
     return (TextContentPart(text=text),)
 
 
+def _image_content_part(blob: BinaryContent, path: str) -> ImageContentPart:
+    """``BinaryContent`` → 内联 data URL 图片分型（仅 PNG/JPEG，§10.1）。
+
+    只接受白名单 MIME（``IMAGE_MIME_TYPES``）；其余分型显式拒绝零外发（不把
+    WebP/GIF 静默转成 PNG）。二进制以 ``data:<mime>;base64,<...>`` 承载，
+    出站适配器据此直接作为 ``image_url`` 外发（无二次解码/落盘）。
+    """
+
+    mime = blob.media_type
+    if mime not in IMAGE_MIME_TYPES:
+        raise ModelTurnProtocolError("unsupported_image_type", f"{path}.media_type")
+    encoded = base64.b64encode(blob.data).decode("ascii")
+    return ImageContentPart(mime=mime, binary_ref=f"data:{mime};base64,{encoded}")
+
+
+def _user_prompt_content_parts(content: Any, part_path: str) -> tuple[ContentPart, ...]:
+    """``UserPromptPart.content`` → 保序内容分型（文本与图片）。
+
+    - 纯文本（str / ``TextContent`` / 混合序列中只有文本）沿用旧行为：按出现
+      顺序以 ``\\n`` 合并为单个 ``TextContentPart``（空段保留，不归一不重排）；
+    - 含 ``BinaryContent`` 时按原位置产出图片分型，相邻文本以 ``\\n`` 合并为一段
+      （图片前后顺序即用户提交顺序）；
+    - 未知分型显式拒绝（zero outbound，R21）。
+    """
+
+    items: Sequence[Any]
+    if isinstance(content, str | TextContent | BinaryContent):
+        items = (content,)
+    elif isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray, str)):
+        items = content
+    else:
+        raise ModelTurnProtocolError("unknown_part", f"{part_path}.user_prompt.content")
+
+    entries: list[tuple[str, Any]] = []
+    for sub_index, item in enumerate(items):
+        sub_path = f"{part_path}.user_prompt.content[{sub_index}]"
+        if isinstance(item, str):
+            entries.append(("text", item))
+        elif isinstance(item, TextContent):
+            entries.append(("text", item.content))
+        elif isinstance(item, BinaryContent):
+            entries.append(("image", _image_content_part(item, sub_path)))
+        else:
+            kind = getattr(item, "part_kind", type(item).__name__)
+            raise ModelTurnProtocolError("unknown_part", f"{sub_path}.{kind}")
+
+    if not any(kind == "image" for kind, _ in entries):
+        return (TextContentPart(text="\n".join(value for _, value in entries)),)
+
+    parts: list[ContentPart] = []
+    pending_text: list[str] = []
+
+    def _flush_text() -> None:
+        if pending_text:
+            parts.append(TextContentPart(text="\n".join(pending_text)))
+            pending_text.clear()
+
+    for kind, value in entries:
+        if kind == "text":
+            pending_text.append(value)
+        else:
+            _flush_text()
+            parts.append(value)
+    _flush_text()
+    return tuple(parts)
+
+
 def _map_request_parts(message: ModelRequest, path: str) -> tuple[list[str], list[ChatMessage]]:
     """ModelRequest parts → (instructions 增量, 聊天消息增量)，保序。
 
@@ -295,8 +367,8 @@ def _map_request_parts(message: ModelRequest, path: str) -> tuple[list[str], lis
       instructions 保持顺序」）；
     - UserPromptPart：str 与 TextContent（含两者混合序列）按文本处理（不能
       非 str 一律当图片，§6.3）；序列内条目原样保序（中文/CRLF/空段 "" 不做
-      归一或丢弃）；BinaryContent（PNG/JPEG binary 引用）随 E-02 附件装配
-      接入——当前明确拒绝（zero outbound，NOTE(lazy) 见模块尾）；
+      归一或丢弃）；``BinaryContent``（PNG/JPEG）按位置映射为内联 data URL
+      图片分型（:func:`_user_prompt_content_parts`），其余分型明确拒绝；
     - ToolReturnPart / RetryPromptPart：tool_call_id 严格配对映射为 tool 角色；
       RetryPromptPart 无 tool_call_id（输出校验重试反馈）映射为 user 文本；
     - 未知 part：ModelTurnProtocolError（zero outbound，不裁剪 R21）。
@@ -315,32 +387,7 @@ def _map_request_parts(message: ModelRequest, path: str) -> tuple[list[str], lis
             case SystemPromptPart(content=content):
                 instructions.append(content)
             case UserPromptPart(content=content):
-                if isinstance(content, str):
-                    text = content
-                elif isinstance(content, TextContent):
-                    text = content.content
-                elif isinstance(content, Sequence) and not isinstance(content, (bytes, bytearray, str)):
-                    # Harness 计划提醒等以 UserPromptPart([TextContent(..., metadata=...)] )
-                    # 投递：按出现顺序取文本，元数据（origin 等）留在服务侧，不出站。
-                    texts: list[str] = []
-                    for sub_index, item in enumerate(content):
-                        if isinstance(item, str):
-                            # §6.3：UserContent 含裸 str，与 TextContent 同等按文本处理；
-                            # 空段 "" 也按位置保留（不跳过、不合并、不重排）。
-                            texts.append(item)
-                        elif isinstance(item, TextContent):
-                            texts.append(item.content)
-                        else:
-                            # BinaryContent 等非文本内容：明确拒绝，不静默降级为图片
-                            kind = getattr(item, "part_kind", type(item).__name__)
-                            raise ModelTurnProtocolError(
-                                "unknown_part", f"{part_path}.user_prompt.content[{sub_index}].{kind}"
-                            )
-                    text = "\n".join(texts)
-                else:
-                    # BinaryContent 等非文本内容：明确拒绝，不静默降级为图片
-                    raise _reject_part(part, f"{part_path}.user_prompt.content")
-                messages.append(ChatMessage(role="user", content_parts=(TextContentPart(text=text),)))
+                messages.append(ChatMessage(role="user", content_parts=_user_prompt_content_parts(content, part_path)))
             case ToolReturnPart(tool_call_id=call_id, content=content):
                 if not call_id:
                     raise ModelTurnProtocolError("invalid_field", f"{part_path}.tool_return.tool_call_id")
@@ -1178,7 +1225,6 @@ class GatewayModel(Model):
         raise UnexpectedModelBehavior(f"chat turn failed: {outcome.error_code}", outcome.partial_text)
 
 
-# NOTE(lazy): BinaryContent（PNG/JPEG）→ ImageContentPart 的 binary_ref 注册
-# 通道随 E-02 附件装配接入（资源票据/C-04 承载）。ceiling: 当前图片内容在
-# 桥层明确拒绝（zero outbound）。upgrade: E-02 附件装配落地时接入 binary_ref
-# 解析并删除拒绝分支。
+# 图片直传（S8 步骤 B）：``BinaryContent``（PNG/JPEG）在桥层映射为
+# ``ImageContentPart(binary_ref=data:<mime>;base64,...)``，出口适配器据此直接
+# 外发 ``image_url``；非 data URL 的旧 ``binary_ref`` 仍显式拒绝零外发。
