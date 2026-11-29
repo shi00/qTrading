@@ -151,7 +151,10 @@ class AgentMemoryServices:
                 "memory runtime engine is not bound; refusing to report cleared",
                 label,
             )
-        return await _run_in_io_pool(self._prefix_deleter, engine, user_scope)
+        deleted = await _run_in_io_pool(self._prefix_deleter, engine, user_scope)
+        # 可观测性：只记删除行数，不记 user_scope（R9：不落个人信息）。
+        logger.info("[AgentMemory] cleared user memory rows=%d", deleted)
+        return deleted
 
 
 async def _run_in_io_pool(func: Callable[..., int], *args: Any) -> int:

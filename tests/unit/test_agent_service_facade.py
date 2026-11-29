@@ -1288,7 +1288,7 @@ class TestClearUserMemory:
 
     @pytest.mark.asyncio
     async def test_clearer_error_propagates_unwrapped(self) -> None:
-        error = AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "engine unavailable", "u1/memory")
+        error = AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "engine unavailable", "u1/clear_memory")
         clearer = _FakeMemoryClearer(error=error)
         service = AgentService(cast(AgentDao, _FakeDao()), memory_clearer=clearer)
 
