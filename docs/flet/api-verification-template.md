@@ -50,6 +50,28 @@
 
 ## 历史核验记录
 
+### Flet 1.1.4 patch 升级核验 @ 1.1 系列 (2026-11-29)
+
+- **API**: 本项目实际使用的 V1 面逐项核验——`use_dialog` / `Dropdown.on_select` / `use_effect(cleanup=)` / `use_viewmodel(factory=, vm=)` / `Router` / `Route` / `DialogControl` 子类（`AlertDialog` / `DatePicker` / `TimePicker` / `SnackBar` / `Banner` / `BottomSheet`）
+- **锁定版本**: Flet 1.1.4（`importlib.metadata` 实测 `flet` / `flet-desktop` / `flet-charts` / `flet-code-editor` / `flet-mcp` / `flet-web` 六包均为 1.1.4）
+- **观察摘要**: 1.1 系列内 patch 升级，六项核验面签名/事件/导出与 1.1.0 一致，无破坏性变更；`Session.__event_loop()` 改为读取 `conn.loop`（私有实现变化，测试桩 `_NoopConnection` 需补 `loop` 属性）。
+- **核验来源**:
+  - 项目运行期静态取证（1.1.4 实跑）: `use_dialog(dialog: DialogControl | None = None)`；`use_effect(setup, dependencies=None, cleanup=None)` 显式 `cleanup=` 关键字；`ft.Dropdown` 事件含 `on_select` 且无 `on_change`；`Router` / `Route` 导出；`DialogControl` 六个子类均导出；`ui.hooks.use_viewmodel(factory, *, vm=None, dispose_on_unmount=True)` 签名不变（项目自实现，非 flet 导出）
+  - 项目运行期验证（flet-mcp 1.1.4）: `flet_mcp.mcp.name == "flet-mcp"` 可加载；`ApiStore.get('Dropdown', query='on_select')` 的 events 仅含 `on_select`；`enum_member_names('Icons')` 含 `DELETE` / `ARROW_BACK`
+  - E2E 资源验证: `python scripts/sync_e2e_fonts.py` 输出 `[OK] 字体缓存完整`（下载 0 / 跳过 103 / 失败 0 / 总计 116）
+  - 升级后视觉对比（报告模式，不更新基线）: `pytest tests/e2e/visual -m visual -p no:randomly -n 0` **3 passed**（screener / backtest / settings），逐像素差异均 **0.000000%**，无 `[visual] ... 差异 x%` 报告行，未生成 `*.diff.png`
+  - 变更相关门禁（1.1.4 实跑）: `ruff check .` All checks passed；`ruff format --check .` 1470 files already formatted；`python scripts/check_docs_consistency.py` PASS。`pyright` 报 175 errors / 1223 warnings，全部为 `reportMissingImports`（`dbos` / `psycopg` / `pydantic_ai` / `pydantic_ai_harness` / `pypdf` 主依赖未安装于本次核验环境），非本次升级引入；`tests/unit/` 受同一缺包影响（上述导入失败）。Flet 契约专项 `test_flet_0_86_private_api_compat.py` 补 `_NoopConnection.loop` 后 **19 passed**
+  - 打包验证（本地 Windows，未启动 GUI）: `python -m PyInstaller AStockScreener.spec --noconfirm` 构建成功，产物 `dist/AStockScreener/AStockScreener.exe`（约 546.3 MB）；5 个 hidden import 因环境缺包未收集（`pydantic_ai_harness.memory` / `memory._postgres` / `conversation_search` / `step_persistence` / `json_repair`），非代码缺陷
+- **项目结论**: 通过（继续使用）
+  - 理由: 六项核验 API 签名与事件名在 1.1.4 下与既有契约一致；字体缓存完整、视觉对比零差异；打包成功；`ui/hooks.py` 的显式 `cleanup=`、订阅后补快照、代次隔离契约保持不变。唯一私有实现差异为 `Session.__event_loop()` 读取 `conn.loop`，已在测试桩最小适配。
+- **需更新文件**:
+  - [x] `docs/flet/api-verification-template.md`（本核验记录）
+  - [x] `docs/flet/upgrade-checklist.md` §1.1（pin 同步表述去版本号，改为「与 `pyproject.toml` 锁定版本一致」）
+  - [x] `docs/flet/mcp-usage.md` §6（表述改为「flet-mcp 与 flet 主包锁步」）
+  - [x] `docs/flet/project-differences.md`（最后验证日期 → 2026-11-29）
+  - [x] `tests/unit/ui/test_flet_0_86_private_api_compat.py`（`_NoopConnection` 补 `loop` 属性，适配 `Session.__event_loop()` 读取 `conn.loop`）
+- **核验人**: UI 维护者（Flet 1.1.4 升级批次）
+
 ### Flet 1.1.0 minor 升级核验 @ 1.1 系列 (2026-11-06)
 
 - **API**: 本项目实际使用的 V1 面（`use_effect(setup, dependencies, cleanup=)` / `use_state` / `use_ref` / `use_viewmodel` / `ft.Router` / `Dropdown.on_select` / `DialogControl` 子类 / `page.run_task`）+ E2E 资源契约（canvaskit / skwasm / wimp / webparagraph / rive）

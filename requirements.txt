@@ -133,17 +133,17 @@ filelock==4.2.9
     #   astockscreener (pyproject.toml)
     #   huggingface-hub
     #   litellm
-flet==1.1.0
+flet==1.1.4
     # via
     #   astockscreener (pyproject.toml)
     #   flet-charts
     #   flet-code-editor
     #   flet-desktop
-flet-charts==1.1.0
+flet-charts==1.1.4
     # via astockscreener (pyproject.toml)
-flet-code-editor==1.1.0
+flet-code-editor==1.1.4
     # via astockscreener (pyproject.toml)
-flet-desktop==1.1.0
+flet-desktop==1.1.4
     # via astockscreener (pyproject.toml)
 frozenlist==1.8.0
     # via

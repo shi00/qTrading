@@ -25,10 +25,10 @@ classifiers = [
 # 临时上界（D0.1，2026-10 依赖全量升级基线）：把「>= 无上界」的隐式漂移改为显式单点跃迁。
 # 每条上界在其升级任务中同 PR 移除，生命周期表见 docs/plans/Plans-202610-dependency-upgrade.md §2.1。
 dependencies = [
-    "flet==1.1.0",
-    "flet-desktop==1.1.0",
-    "flet-charts==1.1.0",
-    "flet-code-editor==1.1.0",
+    "flet==1.1.4",
+    "flet-desktop==1.1.4",
+    "flet-charts==1.1.4",
+    "flet-code-editor==1.1.4",
     # D6.2 已解除（2026-11-06）：flet-web 1.1.0 已不再传 openapi_prefix，全量 E2E 在
     # fastapi 0.144 / 0.145 / 0.162 三组环境均全绿（59 passed / 2 skipped），故移除临时上界。
     # 仍显式声明下界（取自 flet-web 的 fastapi>=0.115.12），使 requirements*.txt 继续锁定
@@ -100,7 +100,7 @@ dev = [
     "joserfc>=1.7.6",  # Security: CVE-2026-119284 (compact JWS 在校验长度前调用 bytes.split()，复制攻击者可控 payload 致内存放大/DoS) fixed in 1.7.6; 传递依赖 authlib / fastmcp-slim
     "dnspython>=2.9.0",  # Security: GHSA-45c3-73f7-pv4m / CVE-2026-114605 (dns.name.from_wire_parser() 过度 CPU 消耗) fixed in 2.9.0; 传递依赖 email-validator
     "import-linter>=2.15",  # Architecture guard: enforce R1 layered dependencies (CLAUDE.md §4.1)
-    "flet-mcp==1.1.0",  # AI dev-time Flet API verification (CLAUDE.md §1.10); run via `python -c "from flet_mcp import mcp; mcp.run()"`; pinned == to align with flet main package (api.json is version-specific)
+    "flet-mcp==1.1.4",  # AI dev-time Flet API verification (CLAUDE.md §1.10); run via `python -c "from flet_mcp import mcp; mcp.run()"`; pinned == to align with flet main package (api.json is version-specific)
 ]
 optional = [
     "brotlicffi>=1.2.1.0",  # Security: PYSEC-2026-4323 / CVE-2026-111497 (Brotli 解码器越界写, 可 RCE) fixed in 1.2.1.0
@@ -184,6 +184,7 @@ markers = [
     "ai: Tests requiring AI service",
     "no_auto_mock: Skip auto-mocking of external services in conftest",
     "mutates_config: marks tests that mutate global config (theme/language) and need restoration",
+    "visual: Visual regression snapshots (report-only by default)",
     "no_db: Tests that do not require database (skip DB schema initialization in integration autouse fixture)",
     "embedded_real: Tests requiring real Rust sidecar binary + real embedded PostgreSQL (skip if sidecar binary missing)",
     "meta: Tests for scripts/* tooling (not business logic)",
