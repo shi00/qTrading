@@ -105,7 +105,7 @@ class TestDoubleMigrationOrchestration:
         assert calls == ["double_migration"]
 
     def test_success_path_order_and_engine_dispose(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """成功路径：迁移 → 引擎 → 版本校验 → 权限授予，且引擎必被 dispose。"""
+        """成功路径：迁移 → 引擎 → 版本校验 → 记忆 schema → 权限授予，且引擎必被 dispose。"""
         calls: list[str] = []
         monkeypatch.setattr(
             agent_migrator,
@@ -138,6 +138,11 @@ class TestDoubleMigrationOrchestration:
         monkeypatch.setattr(agent_migrator, "verify_agent_runtime_versions", _fake_verify)
         monkeypatch.setattr(
             agent_migrator,
+            "_ensure_memory_schema",
+            lambda engine: calls.append("memory_schema"),
+        )
+        monkeypatch.setattr(
+            agent_migrator,
             "_apply_runtime_role_grants",
             lambda engine: calls.append("grants"),
         )
@@ -148,6 +153,49 @@ class TestDoubleMigrationOrchestration:
             "double_migration",
             "create_engine",
             "verify",
+            "memory_schema",
             "grants",
             "dispose",
         ]
+
+
+class TestMemorySchemaContract:
+    """跨会话记忆预建 DDL/授权（静态常量；真实执行由 CI integration 验证）。"""
+
+    def test_memory_ddl_matches_harness_shape(self) -> None:
+        statements = " ".join(str(statement) for statement in agent_migrator._MEMORY_DDL)
+        assert "agent_ds.agent_memory (" in statements
+        assert "write_metadata JSONB" in statements
+        assert 'path COLLATE "C"' in statements
+        assert "agent_ds.agent_memory_operations" in statements
+        assert "agent_ds.agent_memory_metadata" in statements
+        assert "MINVALUE 0 START 0" in statements
+
+    def test_memory_grants_are_scoped_to_runtime_role(self) -> None:
+        statements = " ".join(str(statement) for statement in agent_migrator._MEMORY_GRANTS)
+        assert "GRANT USAGE ON SCHEMA agent_ds TO agent_runtime" in statements
+        assert "ON agent_ds.agent_memory TO agent_runtime" in statements
+        assert "ON SEQUENCE agent_ds.agent_memory_versions TO agent_runtime" in statements
+        # R4：常量无插值（无 f-string 残留的占位符）。
+        assert "{" not in statements
+
+    def test_memory_schema_runs_all_ddl_in_one_transaction(self) -> None:
+        executed: list[object] = []
+
+        class _Conn:
+            def execute(self, statement: object) -> None:
+                executed.append(statement)
+
+        class _Begin:
+            def __enter__(self) -> _Conn:
+                return _Conn()
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+                return False
+
+        class _Engine:
+            def begin(self) -> _Begin:
+                return _Begin()
+
+        agent_migrator._ensure_memory_schema(_Engine())  # type: ignore[arg-type]  # 仅验证编排，不触 DB
+        assert executed == list(agent_migrator._MEMORY_DDL)

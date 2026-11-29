@@ -785,6 +785,7 @@ async def run_leaf_agent(
     frozen_role_prompt_provider: FrozenRolePromptProvider | None = None,
     on_event: LeafEventHandler | None = None,
     deep_review: bool = False,
+    memory_services: Any | None = None,
 ) -> NodeOutcome:
     """执行一次叶 Agent 回合并保存成果；失败如实返回 ``failed``（R21）。
 
@@ -956,6 +957,9 @@ async def run_leaf_agent(
         return _failed(context, code)
     # C7 三层防注入：工具参数审查 + 成果输出清理（可选深度复核，缺省关闭）。
     capabilities = (*capabilities, *build_leaf_guardrails(deep_review=deep_review))
+    # C3 跨会话记忆与历史召回：能力按用户域隔离；服务未接线即不挂（不伪造）。
+    if memory_services is not None:
+        capabilities = (*capabilities, *memory_services.capabilities(facts.user_scope))
     agent: Agent[LeafAgentDeps, Any] = Agent(
         model,
         name=LEAF_AGENT_NAME,
@@ -1200,6 +1204,7 @@ def build_leaf_agent_runner(
     tool_runtime_factory: ToolRuntimeFactory | None = None,
     role_prompt_reader: RolePromptReader | None = None,
     on_event: LeafEventHandler | None = None,
+    memory_services: Any | None = None,
 ) -> LeafAgentRunner:
     """生产叶主体工厂：显式 DAO 优先，缺省惰性取共享 ``CacheManager``。
 
@@ -1242,6 +1247,7 @@ def build_leaf_agent_runner(
             role_prompt_reader=role_prompt_reader,
             frozen_role_prompt_provider=frozen_provider,
             on_event=on_event,
+            memory_services=memory_services,
         )
 
     return _runner

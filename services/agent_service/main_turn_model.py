@@ -13,7 +13,9 @@
 - **不另造推理链**：复用 ``agent_research`` 场景路由（``resolve_executor``）与
   既有 ``GatewayModel`` 聊天回合桥；授权/预算/账本仍由执行器与模型桥承担。
 - **零研究动作**：回合 Agent 不注册研究工具，也不提供委派端口——讨论/计划按
-  构造上不可能产生取数、检索、MCP 研究调用或叶派发。
+  构造上不可能产生取数、检索、MCP 研究调用或叶派发。组合根可注入**内部**跨会话
+  记忆/历史召回能力（``extra_capabilities``）：只读本地持久化历史与记忆，不触达
+  任何外部数据源，不属于研究动作。
 - **fail-closed**：场景路由不可用、携带未许可资料、或模型输出为空/非法时抛
   类型化错误并零外发；``CancelledError`` 原样传播（R2）。
 """
@@ -137,6 +139,7 @@ def _build_agent(
     plan_store: PlanStore | None,
     read_tools: Sequence[Any] | None,
     unattended: bool = False,
+    extra_capabilities: Sequence[Any] | None = None,
 ) -> Agent[Any, Any]:
     """按模式装配原生 Agent：讨论 = 只读工具 + AskUser；计划 = Planning + AskUser。
 
@@ -166,6 +169,9 @@ def _build_agent(
         capabilities = [AskUser(answerer=None)]
         instructions = _DISCUSS_INSTRUCTIONS
         tools = _filter_read_tools(request, read_tools)
+    # 组合根注入的内部能力（跨会话记忆/历史召回）；不新增外部取数或委派。
+    if extra_capabilities:
+        capabilities.extend(extra_capabilities)
     if unattended:
         # 原生拒答优先于提问：无人值守运行不阻塞、不留下悬空提问。
         capabilities.insert(0, DenyUnanswered())
@@ -188,10 +194,18 @@ async def _invoke_agent(
     plan_store: PlanStore | None = None,
     read_tools: Sequence[Any] | None = None,
     unattended: bool = False,
+    extra_capabilities: Sequence[Any] | None = None,
 ) -> Any:
     """受治理单次原生 Agent 运行：无研究工具、无委派，固定指令与输出。"""
 
-    agent = _build_agent(model, request=request, plan_store=plan_store, read_tools=read_tools, unattended=unattended)
+    agent = _build_agent(
+        model,
+        request=request,
+        plan_store=plan_store,
+        read_tools=read_tools,
+        unattended=unattended,
+        extra_capabilities=extra_capabilities,
+    )
     # 与旧 ExecutionLoop 的 LoopLimits 对齐：模型请求 24 次、工具调用 20 次后显式失败。
     result = await agent.run(
         _turn_prompt(request),
@@ -259,6 +273,7 @@ async def run_governed_turn(
     build_model: ModelFactory | None = None,
     invoke_agent: AgentInvoker = _invoke_agent,
     unattended: bool = False,
+    extra_capabilities: Sequence[Any] | None = None,
 ) -> GovernedTurnResult:
     """一次主回合的受治理原生 Agent 调用（讨论/计划零研究动作，fail-closed）。
 
@@ -311,13 +326,16 @@ async def run_governed_turn(
         profile=model_profile_for_connection(route.snapshot, effective_connection_id),
     )
     try:
-        output = await invoke_agent(
-            model,
-            request=request,
-            plan_store=plan_store,
-            read_tools=read_tools,
-            unattended=unattended,
-        )
+        invoke_kwargs: dict[str, Any] = {
+            "request": request,
+            "plan_store": plan_store,
+            "read_tools": read_tools,
+            "unattended": unattended,
+        }
+        if extra_capabilities:
+            # 仅在确有额外能力时透传，保持既有 invoke_agent 替身签名兼容。
+            invoke_kwargs["extra_capabilities"] = extra_capabilities
+        output = await invoke_agent(model, **invoke_kwargs)
     except asyncio.CancelledError:
         raise
     except AgentServiceError:
@@ -358,8 +376,13 @@ def build_governed_turn_factory(
     build_model: ModelFactory | None = None,
     invoke_agent: AgentInvoker = _invoke_agent,
     unattended: bool = False,
+    extra_capabilities: Callable[[MainTurnRequest], Sequence[Any]] | None = None,
 ) -> Callable[[MainTurnRequest, PlanStore | None, Sequence[Any] | None], Callable[[], Any]]:
-    """生产主回合端口工厂：组合根注入后，每次回合按请求执行原生 Agent 调用。"""
+    """生产主回合端口工厂：组合根注入后，每次回合按请求执行原生 Agent 调用。
+
+    ``extra_capabilities`` 按请求解析内部能力（组合根用于注入跨会话记忆/历史召回）；
+    缺省不追加，行为与之前一致。
+    """
 
     def _factory(
         request: MainTurnRequest,
@@ -367,6 +390,7 @@ def build_governed_turn_factory(
         read_tools: Sequence[Any] | None,
     ) -> Callable[[], Any]:
         async def _turn() -> GovernedTurnResult:
+            resolved_extra = tuple(extra_capabilities(request)) if extra_capabilities is not None else ()
             return await run_governed_turn(
                 request,
                 plan_store=plan_store,
@@ -375,6 +399,7 @@ def build_governed_turn_factory(
                 build_model=build_model,
                 invoke_agent=invoke_agent,
                 unattended=unattended,
+                extra_capabilities=resolved_extra,
             )
 
         return _turn

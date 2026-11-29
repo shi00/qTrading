@@ -604,6 +604,34 @@ class TestRunLeafAgentSuccess:
         budgets = next(capability for capability in capabilities if isinstance(capability, ToolBudgets))
         assert budgets.total == MAX_TOOL_ROUNDS
 
+    async def test_memory_capabilities_are_mounted_when_service_wired(self, _fake_agent: type[_FakeAgent]) -> None:
+        """C3：注入记忆服务即按用户域挂载；未注入不挂（不伪造）。"""
+
+        from pydantic_ai_harness.memory import Memory
+
+        scopes: list[str] = []
+
+        class _MemoryServices:
+            def capabilities(self, user_scope: str) -> tuple[object, ...]:
+                scopes.append(user_scope)
+                return (Memory(),)
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), memory_services=_MemoryServices())
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        assert any(isinstance(capability, Memory) for capability in capabilities)
+        assert scopes == ["user-1"]
+
+    async def test_memory_capabilities_absent_without_service(self, _fake_agent: type[_FakeAgent]) -> None:
+        """C3：未接线记忆服务时不挂任何记忆能力。"""
+
+        from pydantic_ai_harness.memory import Memory
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        assert not any(isinstance(capability, Memory) for capability in capabilities)
+
     async def test_wrap_up_limit_yields_partial_not_complete(self, _fake_agent: type[_FakeAgent]) -> None:
         """C8/R21：``WrapUpAtLimits`` 收尾 → 成果保存但终态如实 ``partial``。"""
 

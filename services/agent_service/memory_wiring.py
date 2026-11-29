@@ -1,0 +1,114 @@
+"""跨会话记忆与历史召回的原生能力装配（C3）。
+
+生产消费方：
+- 主回合：``build_governed_turn_factory(extra_capabilities=...)`` 按请求用户域取能力；
+- 叶：``run_leaf_agent(..., memory_services=...)`` 在归属事实解析后挂载。
+
+能力构成（都来自原生 harness，零自研提示注入）：
+- ``Memory`` + ``PostgresMemoryStore``：写 ``agent_ds.agent_memory``（用户级 namespace
+  ``{user_scope}/main``）；``scanner`` 用 L1 原生产物扫描器（防注入）；
+  ``write_metadata`` 记录写入者与命名空间；
+- ``ConversationSearch`` + :class:`AgentDaoHistorySource`：只检索**公开**历史投影，
+  source 已按用户域隔离，故 ``scope='all'`` 不越权。
+
+边界：引擎未绑定 / 用户域非法 → 一律**不挂载**并记录 warning（R21：不伪造可用记忆，
+也不静默降级为「无历史」以外的行为）。本模块不做 SQL（SQL 在 data 层）。
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any, Final
+
+import sqlalchemy as sa
+from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.memory import Memory, PostgresMemoryStore
+from pydantic_ai_harness.memory._store import validate_store_path
+
+from data.persistence.agent_memory_pool import PsycopgRawPoolAdapter
+from services.agent_service.guardrail_wiring import build_artifact_scanner
+from services.agent_service.history_source import (
+    DEFAULT_HISTORY_MAX_MESSAGES,
+    AgentDaoHistorySource,
+)
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "HISTORY_SEARCH_MAX_SCANNED_MESSAGES",
+    "MEMORY_AGENT_NAME",
+    "AgentMemoryServices",
+]
+
+#: 记忆作用域中的 agent 段（主回合与叶共享，按用户域隔离）。
+MEMORY_AGENT_NAME: Final[str] = "main"
+#: 单次历史召回最多评分的消息数（与历史源单会话上限一致）。
+HISTORY_SEARCH_MAX_SCANNED_MESSAGES: Final[int] = DEFAULT_HISTORY_MAX_MESSAGES
+
+
+class AgentMemoryServices:
+    """记忆/召回能力的持有器（非单例）：延迟绑定运行时引擎，按用户域产出能力。
+
+    Args:
+        dao: ``AgentDao``（历史召回语料源）；``None`` 时只挂记忆、不挂召回。
+        store: 显式记忆存储（测试注入）；缺省按绑定引擎惰性创建 ``PostgresMemoryStore``。
+    """
+
+    def __init__(self, dao: Any | None = None, *, store: PostgresMemoryStore | None = None) -> None:
+        self._dao = dao
+        self._engine: sa.Engine | None = None
+        self._store = store
+
+    def bind_engine(self, engine: sa.Engine) -> None:
+        """绑定 Agent 运行时引擎（组合根在宿主组装完成后调用）。
+
+        换引擎时丢弃旧存储（旧适配器持有旧引擎的池）。
+        """
+
+        if self._engine is not engine:
+            self._store = None
+        self._engine = engine
+
+    def store(self) -> PostgresMemoryStore | None:
+        """返回记忆存储；引擎未绑定且未显式注入时返回 ``None``（调用方不挂载）。"""
+
+        if self._store is not None:
+            return self._store
+        if self._engine is None:
+            return None
+        self._store = PostgresMemoryStore(PsycopgRawPoolAdapter(self._engine))
+        return self._store
+
+    def capabilities(self, user_scope: str, *, agent_name: str = MEMORY_AGENT_NAME) -> tuple[Any, ...]:
+        """按用户域产出 ``Memory``（+ 可选 ``ConversationSearch``）；不可用即空元组。"""
+
+        if not isinstance(user_scope, str) or not user_scope:
+            logger.warning("[AgentMemory] invalid user scope, memory and recall not mounted")
+            return ()
+        try:
+            validate_store_path(f"{user_scope}/{agent_name}")
+        except ValueError:
+            logger.warning("[AgentMemory] user scope is not a valid memory namespace, memory and recall not mounted")
+            return ()
+        store = self.store()
+        if store is None:
+            logger.warning("[AgentMemory] runtime engine not bound, memory and recall not mounted")
+            return ()
+        capabilities: list[Any] = [
+            Memory(
+                store=store,
+                agent_name=agent_name,
+                namespace=user_scope,
+                scanner=build_artifact_scanner(),
+                write_metadata={"updated_by": "agent", "namespace": user_scope},
+            )
+        ]
+        if self._dao is not None:
+            capabilities.append(
+                ConversationSearch(
+                    AgentDaoHistorySource(self._dao, user_scope=user_scope),
+                    scope="all",
+                    max_scanned_messages=HISTORY_SEARCH_MAX_SCANNED_MESSAGES,
+                )
+            )
+        return tuple(capabilities)

@@ -654,6 +654,7 @@ def default_leaf_runtime(
     *,
     tool_runtime_factory: ToolRuntimeFactory | None = None,
     preferred_connection_provider: PreferredConnectionProvider | None = None,
+    memory_services: Any | None = None,
 ) -> LeafRuntimeWiring:
     """生产默认装配：真实场景路由解析 + 资料许可提供者 + 真实叶 Agent 主体。
 
@@ -689,7 +690,9 @@ def default_leaf_runtime(
 
     return LeafRuntimeWiring(
         model_binding=_model_binding,
-        agent_runner=build_leaf_agent_runner(dao, tool_runtime_factory=tool_runtime_factory),
+        agent_runner=build_leaf_agent_runner(
+            dao, tool_runtime_factory=tool_runtime_factory, memory_services=memory_services
+        ),
         data_consent_provider=provider,
         tool_runtime_factory=tool_runtime_factory,
         actual_input_binder=None if dao is None else build_actual_input_binder(dao),

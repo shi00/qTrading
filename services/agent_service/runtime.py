@@ -81,7 +81,11 @@ RUNTIME_STATEMENT_TIMEOUT_MS = 30000
 RUNTIME_IDLE_TX_TIMEOUT_MS = 60000
 _ENGINE_SESSION_OPTIONS = (
     f"-c statement_timeout={RUNTIME_STATEMENT_TIMEOUT_MS} "
-    f"-c idle_in_transaction_session_timeout={RUNTIME_IDLE_TX_TIMEOUT_MS}"
+    f"-c idle_in_transaction_session_timeout={RUNTIME_IDLE_TX_TIMEOUT_MS} "
+    # 跨会话记忆（C3）：harness ``PostgresMemoryStore`` 以未限定表名读写
+    # ``agent_memory*``，search_path 让这些名字解析到 ``agent_ds``（DBOS/Datasource
+    # 语句均显式 schema 限定，不受影响）。
+    "-c search_path=agent_ds,public,pg_catalog"
 )
 
 #: PostgreSQL 默认端口（URL 未显式给端口时用于「同一实例」比较）。

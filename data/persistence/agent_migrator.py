@@ -4,7 +4,9 @@
 - 编排双迁移：先 ``DBOS.migrate``（系统 schema ``dbos``，不传 ``application_role``
   ——其 ALL PRIVILEGES 授权过宽，HANDOFF §8.1 第 3 条），后
   ``SQLAlchemyDatasource.migrate``（事务 schema ``agent_ds`` + 运行角色最小授权）；
-- 对运行角色补系统库最小权限并撤销 ``dbos.dbos_migrations`` 写权限（第 3 条）；
+- 预建跨会话记忆表/索引/序列（``agent_ds.agent_memory*``，C3），使 harness
+  ``PostgresMemoryStore`` 运行期只做 ``to_regclass`` 短路、零 DDL；
+- 对运行角色补系统库与记忆表最小权限并撤销 ``dbos.dbos_migrations`` 写权限（第 3 条）；
 - 启动前版本守卫（第 6 条）：``dbos.dbos_migrations`` 与
   ``agent_ds.dbos_datasource_migrations`` **精确相等**冻结合同值，缺/旧/未来均拒绝；
   DBOS 自带校验容忍未来版本，应用层必须补此精确校验。
@@ -54,6 +56,36 @@ _RUNTIME_MIGRATIONS_WRITE_REVOKE = text(
     "REVOKE INSERT, UPDATE, DELETE ON TABLE dbos.dbos_migrations FROM agent_runtime"
 )
 
+# 跨会话记忆（C3）预建 schema：与 harness ``PostgresMemoryStore._ensure_schema`` 的
+# 目标形态逐列一致，使其 ``to_regclass`` 短路命中、运行角色无需 schema CREATE 权限。
+# 全部为静态 SQL 字面量（R4：表/列名设计冻结、零内插零拼接，text() 常量承载）。
+_MEMORY_DDL: tuple[sa.TextClause, ...] = (
+    text(
+        "CREATE TABLE IF NOT EXISTS agent_ds.agent_memory ("
+        "path TEXT PRIMARY KEY, content TEXT NOT NULL, "
+        "version BIGINT NOT NULL DEFAULT 1, last_operation_id TEXT, write_metadata JSONB)"
+    ),
+    text('CREATE INDEX IF NOT EXISTS agent_memory_path_idx ON agent_ds.agent_memory (path COLLATE "C")'),
+    text(
+        "CREATE TABLE IF NOT EXISTS agent_ds.agent_memory_operations ("
+        "id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, version TEXT, "
+        "existed BOOLEAN NOT NULL, completed BOOLEAN NOT NULL)"
+    ),
+    text("CREATE SEQUENCE IF NOT EXISTS agent_ds.agent_memory_versions MINVALUE 0 START 0"),
+    text(
+        "CREATE TABLE IF NOT EXISTS agent_ds.agent_memory_metadata ("
+        "id BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (id), versions_initialized BOOLEAN NOT NULL)"
+    ),
+)
+#: 运行角色对记忆 schema/表/序列的最小权限（幂等；角色存在性由调用方先核）。
+_MEMORY_GRANTS: tuple[sa.TextClause, ...] = (
+    text("GRANT USAGE ON SCHEMA agent_ds TO agent_runtime"),
+    text("GRANT SELECT, INSERT, UPDATE, DELETE ON agent_ds.agent_memory TO agent_runtime"),
+    text("GRANT SELECT, INSERT, UPDATE, DELETE ON agent_ds.agent_memory_operations TO agent_runtime"),
+    text("GRANT SELECT, INSERT, UPDATE, DELETE ON agent_ds.agent_memory_metadata TO agent_runtime"),
+    text("GRANT USAGE, SELECT ON SEQUENCE agent_ds.agent_memory_versions TO agent_runtime"),
+)
+
 
 class AgentRuntimeMigrationError(RuntimeError):
     """Agent 运行库迁移/版本守卫失败（数据层域错误，对齐 EngineDisposedError 惯例）。"""
@@ -86,10 +118,23 @@ def run_agent_runtime_migrations(migration_url: str) -> AgentRuntimeMigrationSna
     engine = sa.create_engine(migration_url)
     try:
         snapshot = verify_agent_runtime_versions(engine)
+        _ensure_memory_schema(engine)
         _apply_runtime_role_grants(engine)
         return snapshot
     finally:
         engine.dispose()
+
+
+def _ensure_memory_schema(engine: sa.Engine) -> None:
+    """预建跨会话记忆表/索引/序列（单事务，``IF NOT EXISTS`` 幂等）。
+
+    以 migrator 角色执行，早于运行角色授权；与 harness 的 ``_ensure_schema``
+    目标形态一致，运行期只做 ``to_regclass`` 短路检查、零 DDL。
+    """
+
+    with engine.begin() as conn:
+        for statement in _MEMORY_DDL:
+            conn.execute(statement)
 
 
 def verify_agent_runtime_versions(engine: sa.Engine) -> AgentRuntimeMigrationSnapshot:
@@ -155,5 +200,7 @@ def _apply_runtime_role_grants(engine: sa.Engine) -> None:
                 f"运行角色 {RUNTIME_ROLE} 不存在（角色创建属部署流程职责，HANDOFF §8.1 第 1/5 条），拒绝授权"
             )
         for statement in _RUNTIME_ROLE_GRANTS:
+            conn.execute(statement)
+        for statement in _MEMORY_GRANTS:
             conn.execute(statement)
         conn.execute(_RUNTIME_MIGRATIONS_WRITE_REVOKE)

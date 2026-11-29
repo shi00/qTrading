@@ -143,6 +143,21 @@ def _has_table_privilege(sync_url: str, schema: str, table: str, privilege: str)
         engine.dispose()
 
 
+def _has_sequence_privilege(sync_url: str, schema: str, sequence: str, privilege: str) -> bool:
+    """查询运行角色对序列的指定权限（序列归属 schema，用限定名解析）。"""
+    engine = sa.create_engine(sync_url)
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text("SELECT has_sequence_privilege(:role, :qualified_sequence, :privilege)"),
+                {"role": RUNTIME_ROLE, "qualified_sequence": f"{schema}.{sequence}", "privilege": privilege},
+            ).fetchone()
+            assert row is not None
+            return bool(row[0])
+    finally:
+        engine.dispose()
+
+
 def _has_function_privilege(sync_url: str, schema: str, function: str) -> bool:
     """查询运行角色对 schema 内同名函数的 EXECUTE 权限（断言函数存在且唯一）。"""
     engine = sa.create_engine(sync_url)
@@ -200,8 +215,34 @@ class TestAgentRuntimeMigratorRealPg:
                 }
                 assert "datasource_outputs" in ds_tables
                 assert "dbos_datasource_migrations" in ds_tables
+                # C3：跨会话记忆 schema 预建（harness ``to_regclass`` 短路目标）。
+                assert {"agent_memory", "agent_memory_operations", "agent_memory_metadata"} <= ds_tables
+                memory_sequence = conn.execute(
+                    text(
+                        "SELECT relkind FROM pg_catalog.pg_class c "
+                        "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE n.nspname = 'agent_ds' AND c.relname = 'agent_memory_versions'"
+                    )
+                ).fetchone()
+                assert memory_sequence is not None
+                assert memory_sequence[0] == "S"
         finally:
             engine.dispose()
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_memory_schema_grants_runtime_role(self, agent_runtime_pg_url: str) -> None:
+        """运行角色对记忆表/序列具备最小 CRUD/USAGE（harness 运行期零 DDL 的前提）。"""
+        url = agent_runtime_pg_url
+        await _reset_runtime_schemas(url)
+        run_agent_runtime_migrations(url)
+
+        for table in ("agent_memory", "agent_memory_operations", "agent_memory_metadata"):
+            assert _has_table_privilege(url, AGENT_DS_SCHEMA, table, "SELECT")
+            assert _has_table_privilege(url, AGENT_DS_SCHEMA, table, "INSERT")
+            assert _has_table_privilege(url, AGENT_DS_SCHEMA, table, "UPDATE")
+            assert _has_table_privilege(url, AGENT_DS_SCHEMA, table, "DELETE")
+        assert _has_sequence_privilege(url, AGENT_DS_SCHEMA, "agent_memory_versions", "USAGE")
+        assert _has_sequence_privilege(url, AGENT_DS_SCHEMA, "agent_memory_versions", "SELECT")
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_runtime_role_minimal_privileges(self, agent_runtime_pg_url: str) -> None:

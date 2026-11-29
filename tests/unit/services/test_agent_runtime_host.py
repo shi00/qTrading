@@ -148,10 +148,13 @@ class TestAssemblyContract:
         runtime_options = runtime_kwargs["connect_args"]["options"]
         assert "statement_timeout=30000" in runtime_options
         assert "idle_in_transaction_session_timeout=60000" in runtime_options
+        # 跨会话记忆：harness 以未限定表名读写 agent_memory*，search_path 须含 agent_ds。
+        assert "search_path=agent_ds,public,pg_catalog" in runtime_options
         control_kwargs = host.engines[runtime_mod.CONTROL_ENGINE_POOL_SIZE]
         assert control_kwargs["max_overflow"] == 0
         assert control_kwargs["hide_parameters"] is True
         assert "statement_timeout=30000" in control_kwargs["connect_args"]["options"]
+        assert "search_path=agent_ds,public,pg_catalog" in control_kwargs["connect_args"]["options"]
 
         assert host.dbos_config is not None
         config = host.dbos_config
