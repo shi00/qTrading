@@ -1,0 +1,152 @@
+"""C7 三层防注入装配（L1 产物扫描 / L2 权限与工具参数审查 / L3 确定性输出守卫）。
+
+三层都只用原生能力、零 LLM 判定，可正交叠加：
+
+- **L1 产物扫描**：:func:`build_artifact_scanner` 产出原生 ``ArtifactScanner``，供
+  记忆 / 技能等「模型写入后再读回」的产物在落库或入提示前扫描。本 PR 尚无该宿主
+  （跨会话记忆见 C3），故只提供构建函数与单测，不伪造读取点；
+- **L2 权限与工具参数审查**：:func:`build_tool_argument_guardrail` 在工具执行前
+  检查参数中的不可见 / 控制字符并拒绝该调用（不缓冲流式文本，不挂
+  ``StreamGuardrail``）；:func:`build_read_only_permissions` 提供原生只读模式
+  构建，需调用方接线审批人后才能启用（请求审批而非静默拒绝，未接线不得挂载）；
+- **L3 确定性输出守卫**：:func:`build_output_guardrail` 在成果落库前移除不可见 /
+  控制字符（保留换行、制表、回车），避免隐藏载荷随研究结果持久化；
+  :func:`build_deep_review` 仅在显式开启时挂 ``RefineOutput(rounds=1)``，且只适用
+  非流式运行。
+
+不在本模块：流式文本脱敏（仍由 ``DataSanitizer`` 逐增量负责）、研究边界与来源
+准入（见 :mod:`services.agent_service.capabilities`）。
+"""
+
+from __future__ import annotations
+
+import unicodedata
+from collections.abc import Mapping, Sequence
+from typing import Any, Final
+
+from pydantic_ai_harness.artifact_scanning import ArtifactScanner
+from pydantic_ai_harness.guardrails import GuardrailResult, OutputGuardrail, ToolCallInfo, ToolGuardrail
+from pydantic_ai_harness.permissions import Permissions
+from pydantic_ai_harness.refine_output import RefineOutput
+
+__all__ = [
+    "build_artifact_scanner",
+    "build_deep_review",
+    "build_leaf_guardrails",
+    "build_output_guardrail",
+    "build_read_only_permissions",
+    "build_tool_argument_guardrail",
+    "contains_unsafe_characters",
+    "strip_unsafe_characters",
+]
+
+#: 视为「不可见或控制」的 Unicode 大类：Cc 控制、Cf 格式（含零宽与双向覆盖）、Cs 代理。
+_UNSAFE_CATEGORIES: Final[frozenset[str]] = frozenset({"Cc", "Cf", "Cs"})
+#: 正文中合法出现的控制字符（换行 / 回车 / 制表）。
+_ALLOWED_CONTROLS: Final[frozenset[str]] = frozenset({"\n", "\r", "\t"})
+
+_TOOL_ARGS_BLOCK_MESSAGE: Final[str] = "工具参数包含不可见或控制字符，已拒绝本次调用；请改用可见文本参数后重试。"
+
+
+def _is_unsafe(char: str) -> bool:
+    return char not in _ALLOWED_CONTROLS and unicodedata.category(char) in _UNSAFE_CATEGORIES
+
+
+def contains_unsafe_characters(text: str) -> bool:
+    """是否含不可见 / 控制字符（换行、回车、制表除外）。"""
+
+    return any(_is_unsafe(char) for char in text)
+
+
+def strip_unsafe_characters(text: str) -> str:
+    """移除不可见 / 控制字符（换行、回车、制表保留）；无可移除项时原样返回。"""
+
+    if not contains_unsafe_characters(text):
+        return text
+    return "".join(char for char in text if not _is_unsafe(char))
+
+
+def _iter_strings(value: Any) -> Any:
+    """递归产出容器内的字符串值（只认 dict / list / tuple，不猜其它类型）。"""
+
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for item in value.values():
+            yield from _iter_strings(item)
+    elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        for item in value:
+            yield from _iter_strings(item)
+
+
+def _tool_argument_guard(info: ToolCallInfo) -> GuardrailResult:
+    """L2：工具参数含不可见 / 控制字符即拒绝该调用（模型可读拒绝原因并重试）。"""
+
+    if any(contains_unsafe_characters(text) for text in _iter_strings(dict(info.args))):
+        return GuardrailResult.block(_TOOL_ARGS_BLOCK_MESSAGE)
+    return GuardrailResult.allow()
+
+
+def _output_guard(output: Any) -> GuardrailResult:
+    """L3：成果文本移除不可见 / 控制字符后再交付；非字符串输出原样放行。"""
+
+    if not isinstance(output, str):
+        return GuardrailResult.allow()
+    cleaned = strip_unsafe_characters(output)
+    if cleaned == output:
+        return GuardrailResult.allow()
+    return GuardrailResult.replace(cleaned)
+
+
+def build_artifact_scanner() -> ArtifactScanner:
+    """L1：原生产物扫描器（内置威胁模式，零 LLM）。
+
+    宿主（记忆 / 技能读取点）尚未落地时不得伪造调用点；接线方需在产物落库或进入
+    提示前调用 ``scan(content, source=...)``，``flagged`` 为真即拒绝该产物。
+    """
+
+    return ArtifactScanner()
+
+
+def build_read_only_permissions() -> Permissions[Any]:
+    """L2：原生只读权限模式（文件写入 / 命令先请求审批）。
+
+    只读模式是「先问」而非静默拒绝，调用方必须同时接线审批人；未接线时不得挂载
+    （否则审批请求会被投影成悬空决定）。
+    """
+
+    return Permissions(mode="read-only")
+
+
+def build_tool_argument_guardrail() -> ToolGuardrail[Any]:
+    """L2：工具参数前置审查（无结果审查、无流式缓冲）。"""
+
+    return ToolGuardrail(guard=_tool_argument_guard, id="c7_tool_arguments")
+
+
+def build_output_guardrail() -> OutputGuardrail[Any]:
+    """L3：确定性输出守卫（零 LLM，仅做不可见字符清理）。"""
+
+    return OutputGuardrail(guard=_output_guard)
+
+
+def build_deep_review(enabled: bool) -> tuple[RefineOutput[Any], ...]:
+    """L3：非流式「深度复核」开关（显式开启才挂一轮复核）。"""
+
+    if not enabled:
+        return ()
+    return (RefineOutput(rounds=1),)
+
+
+def build_leaf_guardrails(*, deep_review: bool = False) -> tuple[Any, ...]:
+    """叶 Agent 的 C7 装配：工具参数审查 + 输出清理 +（可选）深度复核。
+
+    L1 扫描不在其中：叶当前无「模型写入后再读回」的产物宿主，接入点随跨会话记忆
+    一并落地。``deep_review`` 缺省关闭：叶运行非流式，开启即整轮多一次复核开销。
+    """
+
+    return (
+        build_tool_argument_guardrail(),
+        build_output_guardrail(),
+        *build_deep_review(deep_review),
+    )

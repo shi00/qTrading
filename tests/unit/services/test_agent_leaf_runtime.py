@@ -39,6 +39,7 @@ from services.agent_service.comparison import (
     require_lane_parameters,
 )
 from services.agent_service.leaf_runtime import (
+    AGENT_RESEARCH_SCENARIO_ID,
     AdmissionCountingExecutor,
     DaoLeafTicketGate,
     FrozenLaneBinding,
@@ -49,6 +50,7 @@ from services.agent_service.leaf_runtime import (
     default_leaf_runtime,
     install_leaf_runtime,
     leaf_call_identity,
+    model_profile_for_connection,
     require_leaf_turn_timeout,
     resolve_agent_model_binding,
     resolve_comparison_lane_freeze,
@@ -237,6 +239,25 @@ class TestResolveAgentModelBinding:
         assert profile["supports_image_input"] is False  # 视觉能力未证实不放行
         assert profile["supported_image_media_types"] == ()
         assert profile["supports_inline_system_prompts"] is False
+
+    def test_profile_reads_vision_evidence_from_frozen_connection(self) -> None:
+        """S8 步骤 B：连接显式声明视觉证据时 Profile 放行 PNG/JPEG 直传。"""
+
+        snapshot = ExecutionSnapshot(
+            snapshot_id="snap-img",
+            run_id=None,
+            config_revision=1,
+            routes=({"scenario_id": AGENT_RESEARCH_SCENARIO_ID, "candidates": ({"connection_id": "conn-1"},)},),
+            connections=({"connection_id": "conn-1", "context_window": 8192, "supports_image_input": True},),
+            business_contract_versions={},
+            security_scope_version=1,
+            created_at="2026-11-20T00:00:00.000000Z",
+        )
+
+        profile = cast("Mapping[str, Any]", model_profile_for_connection(snapshot, "conn-1"))
+
+        assert profile["supports_image_input"] is True
+        assert profile["supported_image_media_types"] == ("image/png", "image/jpeg")
 
     async def test_missing_route_timeout_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         async def _resolve(_scenario_id: str) -> ScenarioDispatch:

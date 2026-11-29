@@ -31,7 +31,7 @@ from typing import Any, Final, Protocol, cast
 from core.model_management_types import ExecutionSnapshot
 from pydantic_ai.profiles import ModelProfile
 
-from services.agent_service.capability_wiring import resolve_leaf_context_windows
+from services.agent_service.capability_wiring import resolve_leaf_context_windows, resolve_leaf_image_profile
 from services.agent_service.comparison import (
     ComparisonLaneParameters,
     FrozenComparisonGroup,
@@ -600,8 +600,9 @@ def model_profile_for_connection(snapshot: ExecutionSnapshot, connection_id: str
     原生 ``Model.context_window`` 直接读 ``profile['context_window']``，且
     ``_file_input.unsupported_file_input`` 在 ``supports_image_input`` 缺失时
     默认 ``True``。此处显式声明：窗口取真实授权连接（无则首候选）与其余候选
-    中最严者，未知显式 ``None``（R21）；视觉能力未证实即 ``False``（不放行
-    图片）；``supports_inline_system_prompts=False`` 使原生 ``prepare_messages``
+    中最严者，未知显式 ``None``（R21）；视觉能力仅在冻结连接显式声明
+    ``supports_image_input: true`` 时放行，未证实即 ``False``（不放行图片）；
+    ``supports_inline_system_prompts=False`` 使原生 ``prepare_messages``
     把压缩回执/计划提醒转为 ``<system>`` 包裹文本（B2）。
     """
 
@@ -609,10 +610,13 @@ def model_profile_for_connection(snapshot: ExecutionSnapshot, connection_id: str
         snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, connection_id=connection_id
     )
     strictest = None if window is None else min((window, *candidate_windows))
+    supports_image, image_media_types = resolve_leaf_image_profile(
+        snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, connection_id=connection_id
+    )
     return ModelProfile(
         context_window=strictest,
-        supports_image_input=False,
-        supported_image_media_types=(),
+        supports_image_input=supports_image,
+        supported_image_media_types=image_media_types,
         supports_inline_system_prompts=False,
     )
 

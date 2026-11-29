@@ -24,12 +24,26 @@ from services.agent_service.capability_wiring import (
     build_leaf_request_capabilities,
     resolve_leaf_context_window,
     resolve_leaf_context_windows,
+    resolve_leaf_image_profile,
+    resolve_leaf_thinking_policy,
     resolve_leaf_tokenizer_model,
 )
 from services.agent_service.leaf_agent import LeafAgentDeps
 from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
 
 pytestmark = pytest.mark.unit
+
+#: C8 容错护栏的装配位（顺序固定，紧随 C5 ``ToolOutputLimits`` 之后）。
+_RESILIENCE_CAPABILITY_NAMES: tuple[str, ...] = (
+    "RepairToolArguments",
+    "ReportToolErrors",
+    "ToolBudgets",
+    "DetectLoops",
+    "WrapUpAtLimits",
+    "ReportRemainingBudget",
+    "CurrentTime",
+    "LabelCrossModelHistory",
+)
 
 
 def _snapshot(
@@ -243,6 +257,27 @@ class TestBuildLeafRequestCapabilities:
             "OverflowCompactionBridge",
         } <= set(names)
 
+    def test_tool_output_limits_uses_bounded_leaf_store(self) -> None:
+        """C5：溢出仓为单叶有界内存实现，阈值 / 预览 / 截断回落均显式。"""
+
+        from pydantic_ai.models.test import TestModel
+        from pydantic_ai_harness.tool_output_limits import Spill, ToolOutputLimits, Truncate
+
+        from services.agent_service.overflow_store import LeafOverflowStore
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        limits = next(capability for capability in capabilities if isinstance(capability, ToolOutputLimits))
+
+        assert isinstance(limits.store, LeafOverflowStore)
+        assert len(limits.bands) == 1
+        band = limits.bands[0]
+        assert band.over == 8192
+        assert isinstance(band.action, Spill)
+        assert band.action.preview_chars == 8000
+        assert isinstance(band.action.then, Truncate)
+
     def test_unknown_window_skips_compaction_and_window_gate(self) -> None:
         from pydantic_ai.models.test import TestModel
 
@@ -254,11 +289,12 @@ class TestBuildLeafRequestCapabilities:
             "ResearchAdmissionGuard",
             "PrepareTools",
             "PruneToolResults",
+            "ToolOutputLimits",
+            *_RESILIENCE_CAPABILITY_NAMES,
         ]
 
     def test_capabilities_sort_to_declared_hook_order(self) -> None:
         """按 SDK 实际排序校验钩子序（不仅断言 get_ordering 字段）。"""
-
         from pydantic_ai.capabilities._ordering import sort_capabilities
         from pydantic_ai.models.test import TestModel
 
@@ -331,6 +367,109 @@ class TestBuildLeafRequestCapabilities:
             "ResearchAdmissionGuard",
             "PrepareTools",
             "PruneToolResults",
+            "ToolOutputLimits",
+            *_RESILIENCE_CAPABILITY_NAMES,
             "FileUnderstanding",
             "ContextWindowGate",
         ]
+
+    def test_thinking_policy_attaches_native_thinking(self) -> None:
+        from pydantic_ai.capabilities import Thinking
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(),
+            snapshot=_snapshot(),
+            scenario_id="agent_research",
+            model=TestModel(),
+            thinking_policy={"effort": "high", "summary": True},
+        )
+        thinking = next(item for item in capabilities if isinstance(item, Thinking))
+        assert thinking.effort == "high"
+        assert thinking.summary is True
+
+    def test_no_thinking_policy_attaches_no_thinking(self) -> None:
+        from pydantic_ai.capabilities import Thinking
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        assert not any(isinstance(item, Thinking) for item in capabilities)
+
+
+class TestResolveLeafThinkingPolicy:
+    """C6：思考档位仅来自已冻结连接的显式证据，非法/缺失不猜默认档位（R21）。"""
+
+    def test_missing_thinking_key_is_none(self) -> None:
+        assert resolve_leaf_thinking_policy(_snapshot(), scenario_id="agent_research") is None
+
+    def test_valid_policy_is_returned(self) -> None:
+        snapshot = _snapshot(
+            connections=(
+                {"connection_id": "conn-1", "context_window": 8192, "thinking": {"effort": "medium", "summary": False}},
+            )
+        )
+        assert resolve_leaf_thinking_policy(snapshot, scenario_id="agent_research") == {
+            "effort": "medium",
+            "summary": False,
+        }
+
+    def test_unknown_keys_are_rejected(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-1", "context_window": 8192, "thinking": {"budget": 1024}},)
+        )
+        assert resolve_leaf_thinking_policy(snapshot, scenario_id="agent_research") is None
+
+    def test_unsupported_effort_is_rejected(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-1", "context_window": 8192, "thinking": {"effort": "ultra"}},)
+        )
+        assert resolve_leaf_thinking_policy(snapshot, scenario_id="agent_research") is None
+
+    def test_non_bool_summary_is_rejected(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-1", "context_window": 8192, "thinking": {"summary": "yes"}},)
+        )
+        assert resolve_leaf_thinking_policy(snapshot, scenario_id="agent_research") is None
+
+    def test_authorized_connection_outside_route_is_none(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-2", "context_window": 8192, "thinking": {"effort": "low"}},)
+        )
+        assert resolve_leaf_thinking_policy(snapshot, scenario_id="agent_research", connection_id="conn-2") is None
+
+
+class TestResolveLeafImageProfile:
+    """S8 步骤 B：视觉直传仅在冻结连接显式声明证据时放行（R21 未证实不放行）。"""
+
+    def test_missing_evidence_is_not_supported(self) -> None:
+        assert resolve_leaf_image_profile(_snapshot(), scenario_id="agent_research") == (False, ())
+
+    def test_non_true_flag_is_not_supported(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-1", "context_window": 8192, "supports_image_input": "yes"},)
+        )
+        assert resolve_leaf_image_profile(snapshot, scenario_id="agent_research") == (False, ())
+
+    def test_true_flag_defaults_to_png_jpeg_whitelist(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-1", "context_window": 8192, "supports_image_input": True},)
+        )
+        assert resolve_leaf_image_profile(snapshot, scenario_id="agent_research") == (
+            True,
+            ("image/png", "image/jpeg"),
+        )
+
+    def test_declared_media_types_are_intersected_with_whitelist(self) -> None:
+        snapshot = _snapshot(
+            connections=(
+                {
+                    "connection_id": "conn-1",
+                    "context_window": 8192,
+                    "supports_image_input": True,
+                    "supports_image_media_types": ["image/png", "image/webp"],
+                },
+            )
+        )
+        assert resolve_leaf_image_profile(snapshot, scenario_id="agent_research") == (True, ("image/png",))

@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from datetime import datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -27,13 +28,17 @@ from pydantic_ai.exceptions import RunTimedOut
 from pydantic_ai.messages import (
     FinalResultEvent,
     FunctionToolCallEvent,
+    ModelRequest,
     ModelResponse,
+    OperatorSource,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
     TextPartDelta,
     ToolCallPart,
 )
+from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, Question, QuestionOption
+from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
 
 from core.agent_types import (
     AgentErrorCode,
@@ -49,6 +54,7 @@ from core.model_management_types import ExecutionSnapshot, ModelTurnProtocolErro
 from services.agent_service import leaf_agent
 from services.agent_service.capabilities import ResearchAdmissionGuard
 from services.agent_service.leaf_agent import (
+    LEAF_ASK_USER_MAX_TIMEOUT_SECONDS,
     LEAF_ATTRIBUTION_UNAVAILABLE,
     LEAF_BINDING_REVISION_STALE,
     LEAF_BINDING_REVISION_UNAVAILABLE,
@@ -63,12 +69,16 @@ from services.agent_service.leaf_agent import (
     LEAF_MODEL_TRUNCATED,
     LEAF_POLICY_DENIED,
     LEAF_PREDECESSOR_ARTIFACT_UNAVAILABLE,
+    LEAF_QUESTION_IMPACT,
     LEAF_RESULT_SAVE_FAILED,
     LEAF_RESULT_SAVE_UNCONFIRMED,
     LEAF_ROLE_PROMPT_UNAVAILABLE,
     LEAF_TIMEOUT_UNAVAILABLE,
     LEAF_TOOL_SETUP_FAILED,
+    LEAF_WRAPPED_UP_BY_LIMIT,
+    LeafAgentDeps,
     build_leaf_agent_runner,
+    build_leaf_ask_user,
     run_leaf_agent,
 )
 from services.agent_service.leaf_runtime import LeafModelBinding
@@ -571,6 +581,44 @@ class TestRunLeafAgentSuccess:
         assert names[0] == "ResearchAdmissionGuard"
         assert isinstance(capabilities[0], ResearchAdmissionGuard)
         assert {"PrepareTools", "PruneToolResults", "TieredCompaction", "ContextWindowGate"} <= set(names)
+
+    async def test_resilience_capabilities_wired_with_tool_budget(self, _fake_agent: type[_FakeAgent]) -> None:
+        """C8：容错护栏与工具预算按运行装配（预算与 ``UsageLimits`` 同源）。"""
+
+        from pydantic_ai_harness.tool_budgets import ToolBudgets
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        names = {type(capability).__name__ for capability in capabilities}
+        assert {
+            "RepairToolArguments",
+            "ReportToolErrors",
+            "ToolBudgets",
+            "DetectLoops",
+            "WrapUpAtLimits",
+            "ReportRemainingBudget",
+            "CurrentTime",
+            "LabelCrossModelHistory",
+        } <= names
+        budgets = next(capability for capability in capabilities if isinstance(capability, ToolBudgets))
+        assert budgets.total == MAX_TOOL_ROUNDS
+
+    async def test_wrap_up_limit_yields_partial_not_complete(self, _fake_agent: type[_FakeAgent]) -> None:
+        """C8/R21：``WrapUpAtLimits`` 收尾 → 成果保存但终态如实 ``partial``。"""
+
+        _fake_agent.messages = [
+            ModelRequest([WrapUpPart(limit="tool_calls_limit", content="wrap up", source=OperatorSource())]),
+            ModelResponse([], model_name="provider-model-1"),
+        ]
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "partial"
+        assert outcome.error_code == LEAF_WRAPPED_UP_BY_LIMIT
+        assert outcome.artifact_ref == "art-1@2"
+        assert len(dao.drafts) == 1
 
     async def test_predecessor_artifacts_are_read_and_saved_as_parent_refs(self, _fake_agent: type[_FakeAgent]) -> None:
         dao = _Dao(artifacts={"art-pre": _Artifact()})
@@ -1230,3 +1278,86 @@ class TestCustomRolePrompt:
 
         assert identity.text == default_text
         assert identity.version == "v-saved"
+
+
+def _question_request() -> AskUserRequest:
+    return AskUserRequest(
+        questions=(
+            Question(
+                header="口径",
+                question="用哪个口径复盘？",
+                options=(QuestionOption(label="前复权"), QuestionOption(label="不复权")),
+            ),
+        ),
+        id="q-1",
+    )
+
+
+class _QuestionDao:
+    def __init__(self) -> None:
+        self.requests: list[Any] = []
+
+    async def save_leaf_question_decision(self, request: Any) -> Any:
+        self.requests.append(request)
+        return SimpleNamespace(decision_id=request.decision_id, revision=1, presentation_batch_seq=1)
+
+
+class TestLeafAskUser:
+    """C1：叶内澄清落库追问并给出原生 resume token，答复经 deliver_answer 唤醒。"""
+
+    async def test_builds_ask_user_with_leaf_remaining_timeout(self) -> None:
+        ask_user = build_leaf_ask_user(_QuestionDao(), _binding())
+
+        assert isinstance(ask_user, AskUser)
+        assert ask_user.timeout is not None
+        assert ask_user.timeout <= LEAF_ASK_USER_MAX_TIMEOUT_SECONDS
+        assert 0 < ask_user.timeout <= 60.0
+
+    async def test_exhausted_deadline_fails_without_assembling(self) -> None:
+        from services.agent_service.leaf_runtime import LeafDeadlineExhaustedError
+
+        with pytest.raises(LeafDeadlineExhaustedError, match="deadline exhausted"):
+            build_leaf_ask_user(_QuestionDao(), _binding(deadline=time.monotonic() - 1.0))
+
+    async def test_answerer_records_question_and_returns_none(self) -> None:
+        dao = _QuestionDao()
+        ask_user = build_leaf_ask_user(dao, _binding())
+        ctx = SimpleNamespace(
+            deps=LeafAgentDeps(
+                user_scope="user-1",
+                execution_id="execution-1",
+                session_id="session-1",
+                round_id="round-1",
+                node_id="n1",
+            )
+        )
+
+        result = await cast(Any, ask_user.answerer)(ctx, _question_request(), "resume-token-1")
+
+        assert result is None
+        assert len(dao.requests) == 1
+        request = dao.requests[0]
+        assert request.user_scope == "user-1"
+        assert request.session_id == "session-1"
+        assert request.execution_id == "execution-1"
+        assert request.round_id == "round-1"
+        assert request.node_id == "n1"
+        assert request.decision_id == "q-1"
+        assert request.resume_token == "resume-token-1"
+        assert request.impact == LEAF_QUESTION_IMPACT
+        assert "用哪个口径复盘？" in request.question_text
+        assert "前复权" in request.question_text
+        # 有效期上限与 AskUser.timeout 同源，且为可解析的 UTC 微秒线上格式。
+        parsed = datetime.strptime(request.expires_at, "%Y-%m-%dT%H:%M:%S.%fZ")
+        assert parsed.tzinfo is None
+
+    async def test_missing_scope_fails_closed_without_saving(self) -> None:
+        dao = _QuestionDao()
+        ask_user = build_leaf_ask_user(dao, _binding())
+        ctx = SimpleNamespace(deps=SimpleNamespace(user_scope="", session_id="session-1"))
+
+        with pytest.raises(AgentServiceError) as exc:
+            await cast(Any, ask_user.answerer)(ctx, _question_request(), "resume-token-1")
+
+        assert exc.value.code is AgentErrorCode.INPUT_INVALID
+        assert dao.requests == []
