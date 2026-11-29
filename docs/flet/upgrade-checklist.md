@@ -31,9 +31,12 @@ Flet 版本升级时，按以下清单逐项验证。每项验证结果建议记
   - 检查命令：`grep -n "flet-web==" .github/workflows/ci_cd.yml`
   - 对照目标版本：`python -c "import flet; print(flet.__version__)"`（须与 `pyproject.toml` 中 `flet==X.Y.Z` 一致）
   - 若 ci_cd 的 pin 仍是旧版本号 → 逐处改为目标版本并提交
+  - 当前目标：与 `pyproject.toml` 锁定版本一致（CI 5 处 pin 与 `requirements*.txt` 须同为该版本，具体版本号以 `pyproject.toml` 为准）
 - [ ] **`fastapi` 上界已解除（2026-11-06）**：CI 5 处 `uv pip install --system flet-web==` 不再追加 `"fastapi<0.145"`，`pyproject.toml` 已删除同款上界；依据为 fastapi 0.144 / 0.145 / 0.162 三组全量 E2E 全绿
   - 检查命令：`grep -n 'flet-web==\|fastapi<' .github/workflows/ci_cd.yml .github/workflows/flet-nightly.yml pyproject.toml`（应仅命中 `flet-web==`，无 `fastapi<`）
   - 重新引入上界的条件：后续任一 fastapi 版本导致 `flet_web` 启动失败（E2E setup ERROR / TypeError），需在同 PR 内恢复约束并记录取证
+
+> 升级后已按本清单复核（日期 2026-11-29）。
 
 ## 2. 兼容性测试与文档检查
 

@@ -182,7 +182,8 @@ class _NoopConnection:
     """满足 ``Session.__init__`` 的最小连接桩。
 
     提供 ``pubsubhub``（构造 ``PubSubClient``）、``send_message``（吞掉出站
-    消息）、``dispose``（``disconnect()`` 调用）。
+    消息）、``dispose``（``disconnect()`` 调用）以及 ``loop``（``Session``
+    调度器判定是否来自工作线程时读取 ``conn.loop``）。
     """
 
     def __init__(self) -> None:
@@ -190,6 +191,7 @@ class _NoopConnection:
 
         self.pubsubhub = PubSubHub()
         self.sent: list[object] = []
+        self.loop = asyncio.get_running_loop()
 
     def send_message(self, message: object) -> None:
         self.sent.append(message)

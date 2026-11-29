@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "flet_web_version": "1.1.0",
+  "flet_web_version": "1.1.4",
   "engine_revision": "89c39edfdfae2949f6806e4a315c0c08522238b7",
   "generated_by": "python -m tests.e2e._asset_manifest",
   "sources": [
