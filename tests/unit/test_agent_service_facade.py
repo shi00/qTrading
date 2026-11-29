@@ -1221,6 +1221,83 @@ class TestToolGrantRevoke:
         assert fake.calls == []
 
 
+class _FakeMemoryClearer:
+    def __init__(self, deleted: int = 3, error: Exception | None = None) -> None:
+        self.deleted = deleted
+        self.error = error
+        self.calls: list[str] = []
+
+    async def clear_user_memory(self, user_scope: str) -> int:
+        self.calls.append(user_scope)
+        if self.error is not None:
+            raise self.error
+        return self.deleted
+
+
+class TestClearUserMemory:
+    """清除用户级记忆：显式确认 + 已接线才委托；未接线/关闭/空域 fail-closed。"""
+
+    @pytest.mark.asyncio
+    async def test_confirmed_clear_delegates_with_scope(self) -> None:
+        clearer = _FakeMemoryClearer(deleted=3)
+        service = AgentService(cast(AgentDao, _FakeDao()), memory_clearer=clearer)
+
+        assert await service.clear_user_memory("u1", confirmed=True) == 3
+        assert clearer.calls == ["u1"]
+
+    @pytest.mark.asyncio
+    async def test_unconfirmed_clear_has_zero_side_effects(self) -> None:
+        clearer = _FakeMemoryClearer()
+        service = AgentService(cast(AgentDao, _FakeDao()), memory_clearer=clearer)
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await service.clear_user_memory("u1", confirmed=False)
+
+        assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+        assert clearer.calls == []
+
+    @pytest.mark.asyncio
+    async def test_blank_scope_is_rejected(self) -> None:
+        clearer = _FakeMemoryClearer()
+        service = AgentService(cast(AgentDao, _FakeDao()), memory_clearer=clearer)
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await service.clear_user_memory("", confirmed=True)
+
+        assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+        assert clearer.calls == []
+
+    @pytest.mark.asyncio
+    async def test_unwired_clearer_reports_unavailable(self) -> None:
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _service(_FakeDao()).clear_user_memory("u1", confirmed=True)
+
+        assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+    @pytest.mark.asyncio
+    async def test_clear_rejected_after_close(self) -> None:
+        clearer = _FakeMemoryClearer()
+        service = AgentService(cast(AgentDao, _FakeDao()), memory_clearer=clearer)
+        await service.aclose()
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await service.clear_user_memory("u1", confirmed=True)
+
+        assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+        assert clearer.calls == []
+
+    @pytest.mark.asyncio
+    async def test_clearer_error_propagates_unwrapped(self) -> None:
+        error = AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "engine unavailable", "u1/memory")
+        clearer = _FakeMemoryClearer(error=error)
+        service = AgentService(cast(AgentDao, _FakeDao()), memory_clearer=clearer)
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await service.clear_user_memory("u1", confirmed=True)
+
+        assert excinfo.value is error
+
+
 class TestWaitResult:
     """只读等待：收敛/超时如实分列，超时不伪造成果，零持久化。"""
 

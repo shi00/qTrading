@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import Any, Final
 
 import sqlalchemy as sa
@@ -25,12 +26,14 @@ from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.memory import Memory, PostgresMemoryStore
 from pydantic_ai_harness.memory._store import validate_store_path
 
-from data.persistence.agent_memory_pool import PsycopgRawPoolAdapter
+from core.agent_types import AgentErrorCode, AgentServiceError
+from data.persistence.agent_memory_pool import PsycopgRawPoolAdapter, delete_memory_prefix
 from services.agent_service.guardrail_wiring import build_artifact_scanner
 from services.agent_service.history_source import (
     DEFAULT_HISTORY_MAX_MESSAGES,
     AgentDaoHistorySource,
 )
+from utils.thread_pool import TaskType, ThreadPoolManager
 
 logger = logging.getLogger(__name__)
 
@@ -54,10 +57,17 @@ class AgentMemoryServices:
         store: 显式记忆存储（测试注入）；缺省按绑定引擎惰性创建 ``PostgresMemoryStore``。
     """
 
-    def __init__(self, dao: Any | None = None, *, store: PostgresMemoryStore | None = None) -> None:
+    def __init__(
+        self,
+        dao: Any | None = None,
+        *,
+        store: PostgresMemoryStore | None = None,
+        prefix_deleter: Callable[[sa.Engine, str], int] | None = None,
+    ) -> None:
         self._dao = dao
         self._engine: sa.Engine | None = None
         self._store = store
+        self._prefix_deleter = prefix_deleter if prefix_deleter is not None else delete_memory_prefix
 
     def bind_engine(self, engine: sa.Engine) -> None:
         """绑定 Agent 运行时引擎（组合根在宿主组装完成后调用）。
@@ -112,3 +122,39 @@ class AgentMemoryServices:
                 )
             )
         return tuple(capabilities)
+
+    async def clear_user_memory(self, user_scope: str) -> int:
+        """清除某用户命名空间下的全部记忆文件，返回删除行数（破坏性）。
+
+        只删 ``agent_ds.agent_memory`` 中 ``<user_scope>/`` 前缀的行；操作收据表
+        （``agent_memory_operations``）不含正文，不随记忆清理删除。清理作用于
+        调用时已持久化的行：在途回合若随后写记忆，会留下新行（next-turn 语义）。
+
+        Raises:
+            AgentServiceError: 用户域非法（``INPUT_INVALID``）或引擎未绑定
+                （``CONFIG_UNAVAILABLE``，未就绪宿主不得声称已清除）。
+        """
+
+        label = f"{user_scope}/memory"
+        if not isinstance(user_scope, str) or not user_scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", label)
+        try:
+            validate_store_path(f"{user_scope}/{MEMORY_AGENT_NAME}")
+        except ValueError:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "user_scope is not a valid memory namespace", label
+            ) from None
+        engine = self._engine
+        if engine is None:
+            raise AgentServiceError(
+                AgentErrorCode.CONFIG_UNAVAILABLE,
+                "memory runtime engine is not bound; refusing to report cleared",
+                label,
+            )
+        return await _run_in_io_pool(self._prefix_deleter, engine, user_scope)
+
+
+async def _run_in_io_pool(func: Callable[..., int], *args: Any) -> int:
+    """把同步前缀删除提交到 IO 线程池（R16）。"""
+
+    return await ThreadPoolManager().run_async(TaskType.IO, func, *args)
