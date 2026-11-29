@@ -80,7 +80,7 @@ def __init__(self, *, config=None, clock=None):
 
 > R15 人工评审对照基准。新增/移除单例时同步更新本清单。
 
-**注册单例（`@register_singleton`，26 个）**：
+**注册单例（`@register_singleton`，27 个）**：
 
 | 类名 | 模块路径 | 职责 |
 |------|---------|------|
@@ -110,6 +110,7 @@ def __init__(self, *, config=None, clock=None):
 | `LeafTicketGateRegistry` | `services/agent_service/workflows.py` | 叶资源票据门登记（P1-07：组装期注入、未登记即 `leaf_ticket_gate_unavailable` 父零叶派发；`_reset_singleton` 清空登记，测试自动隔离） |
 | `AnswerConsumerRegistry` | `services/agent_service/workflows.py` | 答复消费者登记（P1-05：组合根注入用户域 + 共享 DAO，未登记即明确拒绝、不伪造已消费；`_reset_singleton` 清空登记，测试自动隔离） |
 | `TerminalStateDaoRegistry` | `services/agent_service/workflows.py` | 应用执行终态写入端口登记（P1-08：组合根安装或惰性取共享 `CacheManager().agent_dao`，不可得即明确拒绝；`_reset_singleton` 清空登记，测试自动隔离） |
+| `InFlightApprovalTokens` | `services/agent_service/tool_runtime.py` | 进程内在途工具审批 token 登记（PR-2B：原生 `wait_for_external_event` 无枚举 API，由 handler 在 `ask` 登记、等待结束移除；停机 `fail_all` 快速收口等待者，不承载授权事实；`_reset_singleton` 清空登记与 `_instance`，测试自动隔离） |
 
 **非注册单例（无 `@register_singleton`，但事实单例）**：
 

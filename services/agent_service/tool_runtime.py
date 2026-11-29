@@ -343,8 +343,12 @@ class ToolRuntime:
                 )
             )
             saved = True
-            if fact.grant_state in (ToolGrantState.GRANTED, ToolGrantState.REVOKED):
-                # 恢复/重放：同一决定已授或已撤，不必再等本次答复。
+            if fact.grant_state in (
+                ToolGrantState.GRANTED,
+                ToolGrantState.CLAIMED,
+                ToolGrantState.REVOKED,
+            ):
+                # 恢复/重放：同一决定已授、已认领或已撤，不必再等本次答复。
                 raise _ApprovalShortCircuit(fact.grant_state)
 
         try:
@@ -356,8 +360,10 @@ class ToolRuntime:
                 )
             except _ApprovalShortCircuit as early:
                 scope = await self.dao.read_operation_grant_scope(operation_id=operation_id)
-                if early.state is ToolGrantState.GRANTED:
-                    if _decision_expired(scope):
+                if early.state in (ToolGrantState.GRANTED, ToolGrantState.CLAIMED):
+                    # CLAIMED = 已授且已认领（派发在途/已终态），重放按持久事实批准；
+                    # 真实派发由调用门 CAS 拒绝并回明未知，绝不二次外发。
+                    if early.state is ToolGrantState.GRANTED and _decision_expired(scope):
                         await self._record(
                             operation_id,
                             ToolCallState.FAILED,
@@ -735,6 +741,7 @@ class InFlightApprovalTokens:
     此处容忍（目标状态已达成）。
     """
 
+    _instance: ClassVar[Any] = None
     _tokens: ClassVar[set[str]] = set()
 
     def add(self, token: str) -> None:
@@ -761,6 +768,7 @@ class InFlightApprovalTokens:
 
     @classmethod
     def _reset_singleton(cls) -> None:
+        cls._instance = None
         cls._tokens.clear()
 
 

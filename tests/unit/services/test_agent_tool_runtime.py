@@ -43,6 +43,7 @@ from services.agent_service.tool_runtime import (
     ToolRunScope,
     ToolRuntime,
     ToolSpec,
+    _operation_id,
     build_runtime_tools,
     build_tool_runtime,
     validate_tool_schema,
@@ -628,6 +629,23 @@ class TestToolApprovalWait:
 
         assert replay.state is ToolCallState.UNKNOWN
         assert len(dao.results) == results_before
+
+    async def test_claimed_replay_approves_with_metadata_without_wait(self) -> None:
+        """已认领（已授且已派发）重放：短路批准并交接元数据，不进入等待。"""
+
+        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
+        dao = _ApprovalDao(state=ToolGrantState.CLAIMED)
+        runtime = _runtime(dispatcher, dao)
+
+        results = await _request_approval(runtime)
+
+        assert isinstance(results.approvals["call-1"], ToolApproved)
+        assert results.metadata["call-1"] == {
+            "operation_id": _operation_id(_SCOPE, "call-1"),
+            "boundary_digest": _BOUNDARY_DIGEST,
+        }
+        assert dispatcher.requests == []
+        assert dao.results == []
 
     async def test_revocation_before_grant_denies_with_permission_revoked(
         self, monkeypatch: pytest.MonkeyPatch

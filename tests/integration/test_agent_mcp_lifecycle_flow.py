@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic_ai import DeferredToolRequests
+from pydantic_ai.messages import ToolCallPart
 
 from core.agent_types import (
     AgentErrorCode,
@@ -196,7 +198,7 @@ class TestLifecycleFlow:
         assert lifecycle.manager.is_connected(_IDENTITY) is True
         runtime = tool_factory(scope)
         assert runtime is not None
-        assert [tool.name for tool in runtime.tools] == ["search"]
+        assert [tool.name for tool in runtime.build_tools()] == ["search"]
 
         await lifecycle.disconnect(_IDENTITY)
         assert lifecycle.manager.is_connected(_IDENTITY) is False
@@ -293,7 +295,11 @@ def _stdio_config(script: Path) -> MCPServerConfig:
 
 
 class _GrantDao:
-    """最小 DAO：决定/结果留痕，授权范围由已保存决定反查（模拟生产单账本）。"""
+    """最小 DAO：决定/结果留痕，授权范围由已保存决定反查（模拟生产单账本）。
+
+    本场景模拟「恢复重放时决定已授」：``save_tool_decision`` 直接回 ``GRANTED``，
+    原生 handler 因此短路批准（不再等待人答），只验证调用门链路。
+    """
 
     def __init__(self) -> None:
         self.decisions: list[Any] = []
@@ -302,6 +308,14 @@ class _GrantDao:
 
     async def save_tool_decision(self, request: Any) -> Any:
         self.decisions.append(request)
+        return ToolGrantFact(
+            decision_id=request.decision_id,
+            grant_id="grant-1",
+            grant_revision=self._revision,
+            grant_state=ToolGrantState.GRANTED,
+        )
+
+    async def admit_usage(self, request: Any) -> None:
         return None
 
     async def save_tool_result(self, request: Any) -> None:
@@ -338,6 +352,26 @@ class _GrantDao:
             grant_revision=self._revision,
             grant_state=ToolGrantState.CLAIMED,
         )
+
+
+async def _approve_and_execute(runtime: Any, *, tool_name: str, arguments: dict[str, Any], tool_call_id: str) -> Any:
+    """走原生审批 handler（本场景短时回 GRANTED）→ 调用门派发。"""
+
+    results = await runtime.handle_deferred_tool_calls(  # type: ignore[arg-type]  # 单测不构造 RunContext
+        None,
+        DeferredToolRequests(
+            approvals=[ToolCallPart(tool_name=tool_name, args=arguments, tool_call_id=tool_call_id)],
+            validated_args={tool_call_id: arguments},
+        ),
+    )
+    meta = results.metadata[tool_call_id]
+    return await runtime.execute_approved(
+        tool_name=tool_name,
+        arguments=arguments,
+        tool_call_id=tool_call_id,
+        operation_id=meta["operation_id"],
+        boundary_digest=meta["boundary_digest"],
+    )
 
 
 def _real_chain() -> tuple[MCPServiceLifecycle, _GrantDao]:
@@ -383,25 +417,25 @@ class TestRealStdioToolChain:
         runtime = tool_factory(scope)
         assert runtime is not None
         # 审核范围外的 hidden 已发现但未注册。
-        assert [tool.name for tool in runtime.tools] == ["echo"]
+        assert [tool.name for tool in runtime.build_tools()] == ["echo"]
 
-        outcome = await runtime.execute(tool_name="echo", arguments={"text": "hi"}, tool_call_id="call-1")
+        outcome = await _approve_and_execute(runtime, tool_name="echo", arguments={"text": "hi"}, tool_call_id="call-1")
         assert outcome.state is ToolCallState.COMPLETED
         assert outcome.result == {"echo": "hi", "len": 2}
         assert [item.tool_name for item in dao.decisions] == ["echo"]
         assert dao.results[-1].outcome_state == "completed"
 
-        refused = await runtime.execute(tool_name="hidden", arguments={}, tool_call_id="call-2")
+        refused = await _approve_and_execute(runtime, tool_name="hidden", arguments={}, tool_call_id="call-2")
         assert refused.state is ToolCallState.FAILED
         assert refused.result == {"state": "denied", "reason": AgentErrorCode.POLICY_DENIED.value}
         assert dao.results[-1].outcome_state == "failed"
 
-        invalid = await runtime.execute(tool_name="echo", arguments={}, tool_call_id="call-3")
+        invalid = await _approve_and_execute(runtime, tool_name="echo", arguments={}, tool_call_id="call-3")
         assert invalid.state is ToolCallState.FAILED
         assert invalid.result == {"state": "denied", "reason": AgentErrorCode.INPUT_INVALID.value}
 
         await lifecycle.disconnect(_IDENTITY)
         with pytest.raises(AgentServiceError) as exc:
-            await runtime.execute(tool_name="echo", arguments={"text": "hi"}, tool_call_id="call-4")
+            await _approve_and_execute(runtime, tool_name="echo", arguments={"text": "hi"}, tool_call_id="call-4")
         assert exc.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
         assert tool_factory(scope) is None
