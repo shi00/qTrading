@@ -161,6 +161,22 @@ REVIEW_STATUS_EXPIRED = "EXPIRED"
 # （PENDING/T1_DONE/NULL 过滤天然排除），也不被 UI 统计（仅计 COMPLETED）计入，
 # 仅单独计数供用户知情，避免把「买不进的一字涨停」当作选股命中（方向性偏差）。
 REVIEW_STATUS_UNTRADABLE = "UNTRADABLE"
+# D3-10: T+5 固定窗口无法定稿的终态（R21：不得用复牌/顺延收益冒充 T+5 收益，
+# 也不得让这类记录永久停留 T1_DONE 挤占回填队列的 LIMIT 头部）。
+# - SUSPENDED_AT_T5：suspend_d 证实 T+5 当日停牌，固定窗口收盘价不可得；
+# - DELISTED：T+5 当日或之前已退市（stock_basic.delist_date <= t5_date）；
+# - STALE_UNRESOLVED：非停非退但行情缺口超过 REVIEW_STALE_UNRESOLVED_TRADE_DAYS，
+#   终态但可逆（数据修复后可由迁移/人工重置回 T1_DONE）。
+REVIEW_STATUS_SUSPENDED_AT_T5 = "SUSPENDED_AT_T5"
+REVIEW_STATUS_DELISTED = "DELISTED"
+REVIEW_STATUS_STALE_UNRESOLVED = "STALE_UNRESOLVED"
+REVIEW_TERMINAL_STATUSES = (
+    REVIEW_STATUS_SUSPENDED_AT_T5,
+    REVIEW_STATUS_DELISTED,
+    REVIEW_STATUS_STALE_UNRESOLVED,
+)
+# 与 expire_stale_pending 的默认回看窗口一致：超过该交易日数仍无法定稿即转终态。
+REVIEW_STALE_UNRESOLVED_TRADE_DAYS = 60
 TOP_LIST_NET_AMOUNT_UNIT = "yuan"
 TOP_LIST_NET_AMOUNT_UNIT_SOURCE = {
     "provider": "tushare.top_list",

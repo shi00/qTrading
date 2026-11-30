@@ -15,6 +15,10 @@ from data.cache.cache_manager import CacheManager
 from data.constants import (
     DEFAULT_BENCHMARK_INDEX,
     MAJOR_INDICES,
+    REVIEW_STALE_UNRESOLVED_TRADE_DAYS,
+    REVIEW_STATUS_DELISTED,
+    REVIEW_STATUS_STALE_UNRESOLVED,
+    REVIEW_STATUS_SUSPENDED_AT_T5,
     REVIEW_STATUS_T1_DONE,
     REVIEW_STATUS_UNTRADABLE,
     board_benchmark_for,
@@ -45,7 +49,7 @@ def _serialize_review_cycle[**P, R](
 
     ``run_review`` / ``backfill_horizon_returns`` / ``backfill_t1_returns`` 并发交错时，
     A 读到旧快照后暂停、B 回填并定稿同一记录，A 恢复后仍以旧快照写
-    ``t5_pct=None / alpha=None / label=DRAW``，把已成熟记录回退（DAO 侧仅有
+    ``t5_pct=None / alpha=None / label=None``，把已成熟记录回退（DAO 侧仅有
     ``guard_t1``，无「不得回退成熟值」条件）。
 
     锁经 ``get_loop_local`` 绑定当前事件循环（R11，不得作类属性跨循环复用），
@@ -333,6 +337,15 @@ class ReviewManager:
         )
         market_pos = {d: i for i, d in enumerate(market_trade_dates)}
 
+        # D3-10: T+5 停牌证据预取——即使停牌日存在（停牌保留）行情行，也不得据此
+        # 定稿 WIN/LOSS；此类记录留 NULL 由 backfill_horizon_returns 转终态。
+        candidate_t5_dates: set[datetime.date] = set()
+        for _, prow in pending_df.iterrows():
+            pmpos = market_pos.get(self._normalize_trade_date(prow["trade_date"]))
+            if pmpos is not None and pmpos + 5 < len(market_trade_dates):
+                candidate_t5_dates.add(market_trade_dates[pmpos + 5])
+        suspend_flags = await self._prefetch_suspend_flags(all_codes, sorted(candidate_t5_dates))
+
         has_adj_factor = "adj_factor" in bulk_quotes.columns
 
         # RV-04: 基准经降级链解析（配置基准不可得 → MAJOR_INDICES 首个可得），
@@ -440,12 +453,17 @@ class ReviewManager:
                     t1_price = float(t1_row["close"])
 
                 # T+5（真实交易日 +5）持有收益：T+1 开盘 → T+5 收盘
-                if t5_date is not None and (t5_idx := stock_pos.get(t5_date)) is not None:
-                    t5_row = df_quotes.iloc[t5_idx]
-                    t5_ret = _qfq_return_pct(t5_row, basis_open, basis_adj, has_adj_factor)
-                    t5_pct = round(t5_ret * 100.0, 4) if t5_ret is not None else None
-                    if "close" in t5_row.index and bool(pd.notna(t5_row["close"])):
-                        t5_price = float(t5_row["close"])
+                # D3-10: 停牌证据优先；且 T+5 行存在但 pct_chg 缺失（停牌保留行/脏数据）
+                # 时同样不得参与收益计算，留 NULL 由 backfill 转终态。
+                if t5_date is not None and (ts_code, t5_date) not in suspend_flags:
+                    t5_idx = stock_pos.get(t5_date)
+                    if t5_idx is not None:
+                        t5_row = df_quotes.iloc[t5_idx]
+                        if not ("pct_chg" in t5_row.index and bool(pd.notna(t5_row["pct_chg"])) is False):
+                            t5_ret = _qfq_return_pct(t5_row, basis_open, basis_adj, has_adj_factor)
+                            t5_pct = round(t5_ret * 100.0, 4) if t5_ret is not None else None
+                            if "close" in t5_row.index and bool(pd.notna(t5_row["close"])):
+                                t5_price = float(t5_row["close"])
 
                 if t1_pct is not None:
                     t1_date_val = t1_row["trade_date"]
@@ -472,22 +490,24 @@ class ReviewManager:
                         label_pct = t1_pct
 
                     if label_pct is None:
-                        # T+5 未成熟：暂不判定 WIN/LOSS，仅推进 T+1 数值与 T1_DONE 状态。
+                        # T+5 未成熟：暂不判定 WIN/LOSS。R21：缺失标签必须写 NULL，
+                        # 不得用业务合法值 "DRAW" 伪装「尚未成熟」（D3-10）。
                         updates.append(
                             {
                                 "record_id": row["id"],
                                 "pct": t1_pct,
-                                "label": "DRAW",
+                                "label": None,
                                 "index_pct": None,
                                 "benchmark_code": used_index,
                                 "t1_price": t1_price,
                                 "t5_pct": None,
                                 "t5_price": None,
                                 "alpha": None,
+                                "review_status": REVIEW_STATUS_T1_DONE,
                             }
                         )
                         logger.info(
-                            "[Review] %s: T+5 not matured, staged T+1=%.2f%% as DRAW (label pending T+5)",
+                            "[Review] %s: T+5 not matured, staged T+1=%.2f%% with NULL label (pending T+5)",
                             ts_code,
                             t1_pct,
                         )
@@ -611,7 +631,10 @@ class ReviewManager:
         只处理 ``review_status='T1_DONE'`` 的记录，分两类（RV-04）：A 类缺 ``t5_pct``
         数值（全量计算）；B 类数值已齐但标签未定稿（``alpha IS NULL``，基准缺失时
         数值-only 解耦写入的记录 + #1097 迁移重置的历史行）——仅补定稿标签。
-        未满 5 个交易日 / 停牌缺行 / 复权计算失败的记录保持 NULL，次日重试；基准
+        未满 5 个交易日 / 停牌缺行 / 复权计算失败的记录保持 NULL，次日重试；若
+        确认 T+5 停牌、退市或行情缺口超过 ``REVIEW_STALE_UNRESOLVED_TRADE_DAYS``，
+        则经 ``mark_review_terminal`` 转入终态（SUSPENDED_AT_T5 / DELISTED /
+        STALE_UNRESOLVED），不再永久占据 ``LIMIT`` 头部配额（D3-10）。基准
         缺失时 A 类仍写数值（解耦），B 类留待重试。与 ``_qfq_return_pct`` 共享
         复权口径，避免预测当天与回填口径不一致。
 
@@ -652,10 +675,14 @@ class ReviewManager:
         quotes_by_code = {code: group.sort_values("trade_date") for code, group in bulk_quotes.groupby("ts_code")}
 
         # D3-M1: 与 run_review 同一 T+N 锚定口径，全市场交易日历（TradeCalendarService）。
+        # D3-10: 日历上界取「全市场最新行情日」，而非候选子集行情并集——整批候选均为
+        # 长期停牌/退市股时，子集上界会停在 t0 附近，导致 T+5 永不成熟、终态判定不可达。
         max_quote_date = self._normalize_trade_date(bulk_quotes["trade_date"].max())
+        latest_market_date = await self._latest_market_trade_date()
+        calendar_end = max(max_quote_date, latest_market_date) if latest_market_date is not None else max_quote_date
         market_trade_dates: list[datetime.date] = await self._market_trade_dates(
             min_t0,
-            max_quote_date,
+            calendar_end,
             observed_dates={self._normalize_trade_date(d) for d in bulk_quotes["trade_date"]},
         )
         market_pos = {d: i for i, d in enumerate(market_trade_dates)}
@@ -678,6 +705,60 @@ class ReviewManager:
         label_updates: list[dict] = []
         # MAJOR-02: T+1 一字涨停不可成交的记录 → 终态 UNTRADABLE（走 _batch_update_results）。
         untradable_updates: list[dict] = []
+        # D3-10: 无法定稿 T+5 的记录 → 终态（只改 review_status，不动数值/标签）。
+        terminal_updates: list[dict] = []
+
+        # D3-10: 停牌证据按「候选股 × 已成熟的 T+5 交易日」一次性预取。
+        # 空集时 DAO 直接返回空集、不查库；命中即说明该日固定窗口无有效收盘价。
+        candidate_t5_dates: dict[typing.Any, datetime.date] = {}
+        for cand in candidates:
+            t0_mpos = market_pos.get(self._normalize_trade_date(cand["trade_date"]))
+            if t0_mpos is not None and t0_mpos + horizon < len(market_trade_dates):
+                candidate_t5_dates[cand["id"]] = market_trade_dates[t0_mpos + horizon]
+        suspend_flags = await self._prefetch_suspend_flags(all_codes, sorted(set(candidate_t5_dates.values())))
+
+        # D3-10: stock_basic 生命周期（list_status/delist_date）仅在首次终态判定时加载。
+        lifecycle_state: dict[str, typing.Any] = {"loaded": False, "map": {}}
+
+        async def _resolve_terminal_status(code: str, t5_date: datetime.date) -> str | None:
+            """按停牌 → 退市 → 超期优先级返回终态；None 表示继续留 NULL 次日重试。"""
+            if (code, t5_date) in suspend_flags:
+                return REVIEW_STATUS_SUSPENDED_AT_T5
+            if not lifecycle_state["loaded"]:
+                try:
+                    lifecycle_state["map"] = await self._load_stock_lifecycle(all_codes)
+                except (EngineDisposedError, asyncio.CancelledError):
+                    raise
+                except Exception as exc:
+                    # 生命周期查询失败不得中断整轮回填，也不得误判退市（R21）。
+                    logger.warning(
+                        "[Review] T+5 terminal: stock lifecycle unavailable (%s), retry next run",
+                        safe_error(exc),
+                    )
+                    lifecycle_state["map"] = {}
+                lifecycle_state["loaded"] = True
+            list_status, delist_date = lifecycle_state["map"].get(code, (None, None))
+            if list_status == "D" and delist_date is not None and delist_date <= t5_date:
+                return REVIEW_STATUS_DELISTED
+            t5_mpos = market_pos.get(t5_date)
+            if t5_mpos is not None and len(market_trade_dates) - 1 - t5_mpos > REVIEW_STALE_UNRESOLVED_TRADE_DAYS:
+                return REVIEW_STATUS_STALE_UNRESOLVED
+            return None
+
+        async def _mark_terminal_if_any(record_id: typing.Any, code: str, t5_date: datetime.date) -> bool:
+            """D3-10: 无法定稿时尝试转终态；返回 True 表示本次已处理（调用方 continue）。"""
+            status = await _resolve_terminal_status(code, t5_date)
+            if status is None:
+                return False
+            terminal_updates.append({"record_id": record_id, "review_status": status})
+            logger.warning(
+                "[Review] T+5 backfill: %s: T+5 [%s] unfillable → %s (no t5_pct fabricated).",
+                code,
+                t5_date.strftime("%Y%m%d"),
+                status,
+            )
+            return True
+
         for cand in candidates:
             code = cand["ts_code"]
             t0_date = self._normalize_trade_date(cand["trade_date"])
@@ -695,6 +776,7 @@ class ReviewManager:
             # （get_unfilled_horizon_predictions 不返回 t5_pct）→ 走既有全量计算。
             staged_t5_pct = cand.get("t5_pct")
             t5_price: float | None = None
+
             if staged_t5_pct is not None:
                 t5_pct = float(staged_t5_pct)
                 # B 类 t0 必在 market_trade_dates 内（min_t0 取自全部候选的最小值）；
@@ -704,7 +786,7 @@ class ReviewManager:
                 t5_date = market_trade_dates[t0_mpos + horizon]
                 # MAJOR-02: 存量 B 类（数值先于本修复落库）可能源自 T+1 一字涨停。行情
                 # 可得时用同一守卫复核：不可成交则改判 UNTRADABLE，不再定稿标签（与 A 类
-                # /run_review 口径一致）。
+                # /run_review 口径一致）。该判定优先于停牌：不可成交的“收益”本身无效。
                 _b_quotes = quotes_by_code.get(code)
                 if _b_quotes is not None and not _b_quotes.empty and t1_date is not None:
                     _b_pos = {self._normalize_trade_date(d): int(i) for i, d in enumerate(_b_quotes["trade_date"])}
@@ -729,28 +811,59 @@ class ReviewManager:
                             )
                             self._untradable_count += 1
                             continue
+                # D3-10: 停牌证据推翻已有数值——已知不可信的 T+5 数值必须一并清空
+                # （clear_numeric），否则无状态过滤的统计聚合会继续把它计入均值（R21）。
+                if (code, t5_date) in suspend_flags:
+                    terminal_updates.append(
+                        {
+                            "record_id": cand["id"],
+                            "review_status": REVIEW_STATUS_SUSPENDED_AT_T5,
+                            "clear_numeric": True,
+                        }
+                    )
+                    logger.warning(
+                        "[Review] T+5 backfill: %s: confirmed suspended on [%s], terminal and numeric cleared.",
+                        code,
+                        t5_date.strftime("%Y%m%d"),
+                    )
+                    continue
             else:
+                t5_date = (
+                    market_trade_dates[t0_mpos + horizon]
+                    if t0_mpos is not None and t0_mpos + horizon < len(market_trade_dates)
+                    else None
+                )
                 df_quotes = quotes_by_code.get(code)
                 if df_quotes is None or df_quotes.empty:
+                    if t5_date is not None and await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     continue
                 if t1_date is None:
                     continue  # T+1 尚未成熟，留 NULL 次日重试
                 stock_pos = {self._normalize_trade_date(d): int(i) for i, d in enumerate(df_quotes["trade_date"])}
                 t0_idx = stock_pos.get(t0_date)
                 if t0_idx is None:
+                    if t5_date is not None and await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     continue  # t0 无行情行 → 无法按日历定位 T+1，留 NULL
                 # RV-02: T+1 为实际可成交日，买入基准取 T+1 开盘复权价。
                 # T+1 停牌/缺行/开盘缺失 → 基准不可得，整记录跳过留待自愈（方案风险 1）。
                 t1_idx = stock_pos.get(t1_date)
                 if t1_idx is None:
+                    if t5_date is not None and await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     continue
                 t1_row = df_quotes.iloc[t1_idx]
                 # D2-3 数据完整性门控：行存在但涨跌幅缺失（停牌保留行/脏数据）→ 悬空不标。
                 if "pct_chg" in t1_row.index and bool(pd.notna(t1_row["pct_chg"])) is False:
+                    if t5_date is not None and await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     continue
                 basis_open_raw = t1_row.get("open")
                 basis_open = float(basis_open_raw) if bool(pd.notna(basis_open_raw)) else None
                 if basis_open is None or basis_open == 0:
+                    if t5_date is not None and await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     continue  # T+1 开盘不可得 → 买入基准未知，无法计算，留 NULL
                 # MAJOR-02: 与 run_review 同一 T+1 可成交性守卫——T+1 一字涨停（开盘 ≥ 涨停）
                 # 个股无可成交价格，不计算 T+5、不打标签，改判 UNTRADABLE 终态（与 run_review
@@ -776,22 +889,42 @@ class ReviewManager:
                 basis_adj_raw = t1_row.get("adj_factor") if has_adj_factor else None
                 basis_adj = float(basis_adj_raw) if has_adj_factor and bool(pd.notna(basis_adj_raw)) else None
 
-                if t0_mpos is None or t0_mpos + horizon >= len(market_trade_dates):
+                if t5_date is None:
                     continue  # T+horizon 尚未成熟，留 NULL 次日重试
-                t5_date = market_trade_dates[t0_mpos + horizon]
+                # D3-10: 停牌证据优先——即使 T+5 当日仍有（停牌保留）行情行，也不得
+                # 以该行收益冒充固定窗口收益。
+                if (code, t5_date) in suspend_flags:
+                    terminal_updates.append({"record_id": cand["id"], "review_status": REVIEW_STATUS_SUSPENDED_AT_T5})
+                    logger.warning(
+                        "[Review] T+5 backfill: %s: %s confirmed suspended on [%s], terminal (no t5_pct).",
+                        code,
+                        "T+5 row ignored",
+                        t5_date.strftime("%Y%m%d"),
+                    )
+                    continue
                 t5_idx = stock_pos.get(t5_date)
                 if t5_idx is None:
+                    if await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     continue  # T+5 日停牌/缺行 → 数据不可得，不伪造
                 t5_row = df_quotes.iloc[t5_idx]
+                # D3-10: 与 T+1 对称的数据完整性门控——T+5 行存在但 pct_chg 缺失
+                # （停牌保留行/脏数据）同样不得参与收益计算。
+                if "pct_chg" in t5_row.index and bool(pd.notna(t5_row["pct_chg"])) is False:
+                    if await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
+                    continue
                 ret = _qfq_return_pct(t5_row, basis_open, basis_adj, has_adj_factor)
                 if ret is None:
+                    if await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     continue
                 t5_close_raw = t5_row.get("close")
                 t5_price = float(t5_close_raw) if bool(pd.notna(t5_close_raw)) else None
                 t5_pct = round(ret * 100.0, 4)
 
             # D4-M4: T+5 成熟回填时同步定稿 T+5 窗口标签。run_review 在 T+5
-            # 未成熟时仅打 DRAW 占位（status=T1_DONE），此处补齐 T+5 数值并
+            # 未成熟时仅写 NULL 标签（status=T1_DONE，D3-10），此处补齐 T+5 数值并
             # 以 T+5 超额定稿 WIN/LOSS/DRAW（与 run_review 共用 _classify_alpha）。
             # RV-01/RV-02: 基准侧取 T+1 开盘→T+5 收盘的指数窗口累计收益（与个股
             # t5_pct 同窗口同口径），而非 T+5 当日单日涨跌幅。窗口端点缺任一
@@ -836,7 +969,10 @@ class ReviewManager:
                         }
                     )
                 else:
-                    # B 类：数值已在库，仅标签待补 → 留待基准恢复后次日重试（无数据丢失）。
+                    # B 类：数值已在库，仅标签待补 → 留待基准恢复后次日重试（无数据丢失）；
+                    # D3-10: 超过 60 交易日仍无基准则转 STALE_UNRESOLVED，解除 B 池头部饿死。
+                    if await _mark_terminal_if_any(cand["id"], code, t5_date):
+                        continue
                     logger.warning(
                         "[Review] T+5 backfill: %s: Index return unavailable for [%s, %s], label still pending",
                         code,
@@ -878,14 +1014,18 @@ class ReviewManager:
         if untradable_updates:
             # MAJOR-02: 不可成交记录走通用更新通道（支持 review_status=UNTRADABLE 终态）。
             await self._batch_update_results(untradable_updates)
+        if terminal_updates:
+            # D3-10: 无法定稿记录转终态，退出后续 LIMIT 头部竞争。
+            await self._batch_mark_terminal(terminal_updates)
 
-        total = len(updates) + len(label_updates) + len(untradable_updates)
+        total = len(updates) + len(label_updates) + len(untradable_updates) + len(terminal_updates)
         logger.info(
-            "[Review] T+%d backfill completed: %s records updated (%s labels finalized, %s untradable).",
+            "[Review] T+%d backfill completed: %s records updated (%s labels finalized, %s untradable, %s terminal).",
             horizon,
             total,
             len(label_updates),
             len(untradable_updates),
+            len(terminal_updates),
         )
         return total
 
@@ -903,9 +1043,10 @@ class ReviewManager:
         与 ``run_review`` 共享 ``_qfq_return_pct`` 复权口径与 ``market_trade_dates``
         锚定，保证预测当天与回填口径一致。
 
-        D4-M4: 标签窗口取 T+5，T+1 阶段仅回填 T+1 数值并打 DRAW 占位（与
-        ``run_review`` 的 T+1 分支一致，不再以 T+1 单日超额定稿 WIN/LOSS）；标签由
-        ``run_review`` 重访或 ``backfill_horizon_returns`` 在 T+5 成熟时定稿。
+        D4-M4: 标签窗口取 T+5，T+1 阶段仅回填 T+1 数值、标签写 NULL（与
+        ``run_review`` 的 T+1 分支一致，不再以 T+1 单日超额定稿 WIN/LOSS，也不再
+        用 "DRAW" 伪装未成熟，R21/D3-10）；标签由 ``run_review`` 重访或
+        ``backfill_horizon_returns`` 在 T+5 成熟时定稿。
         状态推进由 ``update_prediction_result`` 完成（t5_pct 为空 → 自动置
         ``T1_DONE``，不会越级到 COMPLETED）。
         写库经 ``_batch_update_results(guard_t1=True)`` 启用 T+1 幂等守卫
@@ -1015,10 +1156,10 @@ class ReviewManager:
             t1_close_raw = t1_row.get("close")
             t1_price = float(t1_close_raw) if bool(pd.notna(t1_close_raw)) else None
 
-            # D4-M4: 标签窗口取 T+5，T+1 阶段仅打 DRAW 占位（alpha/index_pct 留待
-            # T+5 成熟时由 run_review 或 backfill_horizon_returns 定稿，与 run_review
-            # 的 T+1 分支一致，避免以 T+1 单日超额定稿噪声标签）。
-            label = "DRAW"
+            # D4-M4: 标签窗口取 T+5，T+1 阶段不定稿标签（alpha/index_pct 留待
+            # T+5 成熟时由 run_review 或 backfill_horizon_returns 定稿）。R21/D3-10：
+            # 未成熟的标签必须写 NULL，禁止用 "DRAW" 伪装。
+            label: str | None = None
 
             updates.append(
                 {
@@ -1034,6 +1175,7 @@ class ReviewManager:
                     "t5_pct": None,
                     "t5_price": None,
                     "alpha": None,
+                    "review_status": REVIEW_STATUS_T1_DONE,
                 }
             )
 
@@ -1167,6 +1309,100 @@ class ReviewManager:
             if failed:
                 raise RuntimeError(
                     f"[Review] Label finalization failed for {failed} of {len(label_updates)} record(s) "
+                    "after per-record fallback"
+                ) from e
+
+    async def _prefetch_suspend_flags(
+        self,
+        ts_codes: list[str],
+        trade_dates: list[datetime.date],
+    ) -> set[tuple[str, datetime.date]]:
+        """D3-10: 停牌证据预取（独立方法便于单测替换，不改变 DAO 语义）。"""
+        return await self.cache.quote_dao.get_suspend_flags(ts_codes, trade_dates)
+
+    async def _latest_market_trade_date(self) -> datetime.date | None:
+        """D3-10: 全市场最新行情日（超期阈值基准；候选子集行情并集可能过早）。"""
+        raw = await self.cache.quote_dao.get_latest_trade_date()
+        return self._normalize_trade_date(raw) if raw is not None else None
+
+    async def _load_stock_lifecycle(self, ts_codes: list[str]) -> dict[str, tuple[str | None, datetime.date | None]]:
+        """D3-10: 批量读取 stock_basic 生命周期字段（list_status / delist_date）。
+
+        无记录/字段缺失的代码不出现在结果中（R21：未知不伪造为未退市）；
+        delist_date 无法解析时按未知处理并告警，避免类型错误中断整轮回填。
+        """
+        df = await self.cache.stock_dao.get_stock_basic_bulk(ts_codes)
+        if df is None or df.empty or "ts_code" not in df.columns:
+            return {}
+        lifecycle: dict[str, tuple[str | None, datetime.date | None]] = {}
+        for rec in df.to_dict("records"):
+            code = str(rec.get("ts_code"))
+            raw_delist = rec.get("delist_date")
+            delist: datetime.date | None = None
+            if raw_delist is not None and not bool(pd.isna(raw_delist)):
+                try:
+                    delist = to_date(raw_delist)
+                except (TypeError, ValueError):
+                    logger.warning(
+                        "[Review] Invalid delist_date %r for %s; treated as unknown.",
+                        raw_delist,
+                        code,
+                    )
+            lifecycle[code] = (rec.get("list_status"), delist)
+        return lifecycle
+
+    async def _batch_mark_terminal(self, updates: list[dict]) -> None:
+        """D3-10: 单事务批量转终态（只改 review_status，不动数值/标签）。
+
+        事务与逐条降级语义与 ``_batch_finalize_labels`` 一致：
+        ``EngineDisposedError`` / ``asyncio.CancelledError`` 原样上抛（R2/R5），
+        普通异常逐条降级后聚合 ``RuntimeError``。
+        """
+        dao = self.cache.screener_dao
+        engine = self.cache.engine
+        if engine is None:
+            raise RuntimeError("[Review] Engine not available for terminal marking; write result unknown.")
+
+        try:
+            async with engine.begin() as conn:
+                for u in updates:
+                    await dao.mark_review_terminal(
+                        u["record_id"],
+                        u["review_status"],
+                        conn=conn,
+                        clear_numeric=bool(u.get("clear_numeric", False)),
+                    )
+        except (EngineDisposedError, asyncio.CancelledError):
+            # R2/R5：取消与 disposed 引擎原样传播，不降级、不聚合.
+            raise
+        except Exception as e:
+            logger.error(
+                "[Review] Batch terminal marking failed, falling back to individual updates: %s",
+                safe_error(e),
+            )
+            failed = 0
+            for u in updates:
+                try:
+                    async with engine.begin() as conn:
+                        await dao.mark_review_terminal(
+                            u["record_id"],
+                            u["review_status"],
+                            conn=conn,
+                            clear_numeric=bool(u.get("clear_numeric", False)),
+                        )
+                except (EngineDisposedError, asyncio.CancelledError):
+                    # R2/R5：fallback 路径同样必须原样上抛（与主路径对齐）.
+                    raise
+                except Exception as inner_e:
+                    failed += 1
+                    logger.error(
+                        "[Review] Individual terminal marking also failed for record %s: %s",
+                        u["record_id"],
+                        safe_error(inner_e),
+                    )
+            if failed:
+                raise RuntimeError(
+                    f"[Review] Terminal marking failed for {failed} of {len(updates)} record(s) "
                     "after per-record fallback"
                 ) from e
 

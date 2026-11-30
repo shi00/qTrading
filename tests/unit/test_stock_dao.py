@@ -726,5 +726,7 @@ class TestStockDaoGetStockBasicBulk:
         sql_template = dao.chunked_in_query.call_args.args[1]
         assert "FROM stock_basic" in sql_template
         assert "name" in sql_template and "industry" in sql_template and "list_date" in sql_template
-        assert "list_status" not in sql_template
+        # D3-10: 追加生命周期列供复盘终态判定，但仍不过滤 list_status（退市股可见）。
+        assert "list_status" in sql_template and "delist_date" in sql_template
+        assert "WHERE list_status" not in sql_template
         assert dao.chunked_in_query.call_args.args[2] == ["000001.SZ"]

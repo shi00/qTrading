@@ -17,8 +17,11 @@ from data.persistence.daos.quote_dao import QuoteDao
 from data.persistence.daos.stock_dao import stock_alive_condition
 from data.constants import (
     REVIEW_STATUS_COMPLETED,
+    REVIEW_STATUS_DELISTED,
     REVIEW_STATUS_EXPIRED,
     REVIEW_STATUS_PENDING,
+    REVIEW_STATUS_STALE_UNRESOLVED,
+    REVIEW_STATUS_SUSPENDED_AT_T5,
     REVIEW_STATUS_T1_DONE,
 )
 
@@ -889,6 +892,146 @@ class TestScreenerDaoRv04LabelDecouple:
             )
         # disposed 引擎上 UPDATE 语句未执行
         mock_conn.execute.assert_not_called()
+
+
+class TestScreenerDaoMarkReviewTerminal:
+    """D3-10: 不可定稿记录转终态只改 review_status，并清理历史 DRAW 占位。"""
+
+    @staticmethod
+    def _make_dao_with_conn():
+        from contextlib import asynccontextmanager
+
+        mock_engine = MagicMock()
+        dao = ScreenerDao(mock_engine)
+        dao._check_engine = MagicMock()
+        dao._get_maintenance_event = MagicMock(return_value=MagicMock(wait=AsyncMock()))
+        mock_conn = AsyncMock()
+
+        @asynccontextmanager
+        async def mock_guarded_begin(conn=None):
+            yield mock_conn
+
+        dao._guarded_begin = mock_guarded_begin
+        return dao, mock_conn
+
+    @pytest.mark.asyncio
+    async def test_marks_terminal_status_only(self):
+        """UPDATE 只写 review_status，并带 T1_DONE + 未定稿守卫；不覆写数值/标签。"""
+        dao, mock_conn = self._make_dao_with_conn()
+        await dao.mark_review_terminal(1, REVIEW_STATUS_SUSPENDED_AT_T5)
+        mock_conn.execute.assert_called_once()
+        stmt = mock_conn.execute.call_args.args[0]
+        sql = str(stmt)
+        assert REVIEW_STATUS_T1_DONE in stmt.compile().params.values()
+        assert "t5_pct IS NULL" in sql
+        assert "alpha IS NULL" in sql
+        # R21 存量清理：仅在 alpha IS NULL 时把历史 DRAW 占位置 NULL（DRAW 为绑定参数）。
+        assert "DRAW" in stmt.compile().params.values()
+        # 不写 t5_pct / t5_price / t1_pct 等数值列。
+        assert "t5_pct" not in str(stmt.compile().params)
+
+    @pytest.mark.asyncio
+    async def test_rejects_non_terminal_status(self):
+        dao, _ = self._make_dao_with_conn()
+        with pytest.raises(ValueError, match="invalid terminal review status"):
+            await dao.mark_review_terminal(1, REVIEW_STATUS_COMPLETED)
+
+    @pytest.mark.asyncio
+    async def test_with_conn_executes_on_conn(self):
+        dao, mock_conn = self._make_dao_with_conn()
+        await dao.mark_review_terminal(7, REVIEW_STATUS_DELISTED, conn=mock_conn)
+        mock_conn.execute.assert_called_once()
+        assert REVIEW_STATUS_DELISTED in mock_conn.execute.call_args.args[0].compile().params.values()
+
+    @pytest.mark.asyncio
+    async def test_disposed_engine_raises(self):
+        from contextlib import asynccontextmanager
+
+        dao, mock_conn = self._make_dao_with_conn()
+
+        @asynccontextmanager
+        async def disposed_begin(conn=None):
+            raise EngineDisposedError("engine disposed")
+            yield
+
+        dao._guarded_begin = disposed_begin
+        with pytest.raises(EngineDisposedError, match="engine disposed"):
+            await dao.mark_review_terminal(1, REVIEW_STATUS_STALE_UNRESOLVED)
+        mock_conn.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_tx_failure_logs_not_raises(self):
+        from contextlib import asynccontextmanager
+
+        dao, _ = self._make_dao_with_conn()
+
+        @asynccontextmanager
+        async def failing_begin(conn=None):
+            raise RuntimeError("tx failed")
+            yield
+
+        dao._guarded_begin = failing_begin
+        # 单条失败不抛：整批失败由 ReviewManager._batch_mark_terminal 逐条降级兜底。
+        await dao.mark_review_terminal(1, REVIEW_STATUS_STALE_UNRESOLVED)
+
+    @pytest.mark.asyncio
+    async def test_missing_table_metadata_returns_early(self):
+        """screening_history 未注册于 metadata → 记错误并安全返回，不执行 SQL。"""
+        dao, mock_conn = self._make_dao_with_conn()
+        with patch("data.persistence.daos.screener_dao.Base") as mock_base:
+            mock_base.metadata.tables.get.return_value = None
+            await dao.mark_review_terminal(1, REVIEW_STATUS_STALE_UNRESOLVED)
+        mock_conn.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_clear_numeric_clears_t5_values(self):
+        """B 类被停牌证据推翻时，t5_pct/t5_price/alpha/index_pct 一并置 NULL（R21）。"""
+        dao, mock_conn = self._make_dao_with_conn()
+        await dao.mark_review_terminal(1, REVIEW_STATUS_SUSPENDED_AT_T5, clear_numeric=True)
+        stmt = mock_conn.execute.call_args.args[0]
+        params = stmt.compile().params
+        for col in ("t5_pct", "t5_price", "alpha", "index_pct"):
+            assert col in params
+            assert params[col] is None
+
+
+class TestQuoteDaoGetSuspendFlags:
+    """D3-10: 停牌证据按「股票 × 交易日」返回集合。"""
+
+    @pytest.mark.asyncio
+    async def test_returns_pairs(self):
+        dao = QuoteDao(MagicMock())
+        dao._read_db_select = AsyncMock(
+            return_value=pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ", "000002.SZ"],
+                    "trade_date": [datetime.date(2024, 6, 17), datetime.date(2024, 6, 18)],
+                }
+            )
+        )
+        flags = await dao.get_suspend_flags(["000001.SZ", "000002.SZ"], [datetime.date(2024, 6, 17)])
+        assert flags == {
+            ("000001.SZ", datetime.date(2024, 6, 17)),
+            ("000002.SZ", datetime.date(2024, 6, 18)),
+        }
+        assert dao._read_db_select.call_args.kwargs.get("suppress_errors") is False
+        stmt = dao._read_db_select.call_args.args[0]
+        assert "suspend_type" in str(stmt)
+        assert "S" in stmt.compile().params.values()
+
+    @pytest.mark.asyncio
+    async def test_empty_input_skips_query(self):
+        dao = QuoteDao(MagicMock())
+        dao._read_db_select = AsyncMock()
+        assert await dao.get_suspend_flags([], []) == set()
+        dao._read_db_select.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_empty_result_returns_empty_set(self):
+        """查询无命中（空表）→ 空集，不得把空表当「全员停牌」。"""
+        dao = QuoteDao(MagicMock())
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        assert await dao.get_suspend_flags(["000001.SZ"], [datetime.date(2024, 6, 17)]) == set()
 
 
 class TestScreenerDaoSaveScreeningResults:

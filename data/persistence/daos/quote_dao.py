@@ -905,6 +905,40 @@ class QuoteDao(BaseDao):
         sql += " ORDER BY trade_date, ts_code"
         return await self._read_db(sql, p)
 
+    async def get_suspend_flags(
+        self,
+        ts_codes: list[str],
+        trade_dates: list[datetime.date],
+    ) -> set[tuple[str, datetime.date]]:
+        """D3-10: 返回指定股票×交易日中确有停牌记录的组合集合。
+
+        供复盘 T+5 终态判定使用：``suspend_d`` 是历史事实表，命中即说明该日固定窗口
+        无有效收盘价，不得以复牌日收益冒充 T+5。空入参直接返回空集（不查库）。
+        ``suppress_errors=False``：查询失败必须上抛，不得静默降级为「非停牌」而误算收益（R21）。
+        """
+        if not ts_codes or not trade_dates:
+            return set()
+        stmt = sa.select(SuspendD.ts_code, SuspendD.trade_date).where(
+            SuspendD.ts_code.in_(list(ts_codes)),
+            SuspendD.trade_date.in_(list(trade_dates)),
+            # 只认停牌（S）行；复牌（R）行同日在库时不得把复牌日当作停牌。
+            SuspendD.suspend_type == "S",
+        )
+        df = await self._read_db_select(stmt, suppress_errors=False)
+        if df is None or df.empty:
+            return set()
+        return {
+            (
+                str(code),
+                date.date()
+                if isinstance(date, datetime.datetime)
+                else date
+                if isinstance(date, datetime.date)
+                else self._to_db_date(date),
+            )
+            for code, date in df.itertuples(index=False, name=None)
+        }
+
     # --- Moneyflow ---
     async def save_moneyflow(self, df: pd.DataFrame):
         cols = get_model_columns(MoneyflowDaily)
