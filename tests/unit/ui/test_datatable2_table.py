@@ -558,7 +558,7 @@ class TestCellRendering:
         row = {"ts_code": "600000.SH", "name": "N", "pct_chg": "0", "price": "1"}
         result = _render(rows=[row], columns=_make_columns())
         text = self._cell_text(result.rows[0].cells[0])
-        assert [span.text for span in text.spans] == ["600000", ".SH"]
+        assert [span.text for span in text.spans or []] == ["600000", ".SH"]
 
     def test_negative_trend_prefix_and_down_color(self, mock_i18n_state, mock_app_colors_state):
         row = {"ts_code": "600000.SH", "name": "N", "pct_chg": "-1.50", "price": "1"}
@@ -591,7 +591,8 @@ class TestActionColumnCallbacks:
         assert isinstance(container, ft.Container)
         button = container.content
         assert isinstance(button, ft.TextButton)
-        button.on_click(None)
+        assert button.on_click is not None
+        button.on_click(None)  # type: ignore[reportCallIssue]  # Flet on_click Union 含 0 参分支, None 为 ControlEvent 占位
         on_row_detail.assert_called_once_with(_make_row())
 
 
