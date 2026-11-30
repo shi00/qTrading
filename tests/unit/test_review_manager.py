@@ -17,7 +17,10 @@ from data.constants import (
     BOARD_BENCHMARK_STAR,
     DEFAULT_BENCHMARK_INDEX,
     REVIEW_STATUS_COMPLETED,
+    REVIEW_STATUS_DELISTED,
     REVIEW_STATUS_PENDING,
+    REVIEW_STATUS_STALE_UNRESOLVED,
+    REVIEW_STATUS_SUSPENDED_AT_T5,
     REVIEW_STATUS_T1_DONE,
     REVIEW_STATUS_UNTRADABLE,
     board_benchmark_for,
@@ -59,6 +62,28 @@ def _tcs_stub_trade_dates(monkeypatch):
         return sorted({to_date(d) for d in quotes["trade_date"]})
 
     monkeypatch.setattr(_tcs.TradeCalendarService, "get_trade_dates", _fake_get_trade_dates)
+
+
+@pytest.fixture(autouse=True)
+def _stub_review_terminal_evidence(monkeypatch):
+    """D3-10: 默认隔离终态判定所需的外部证据（停牌表 / stock_basic / 全市场最新日）。
+
+    绝大多数既有用例只关心数值/标签路径，不应因未 mock 新 DAO 方法而失败；
+    终态场景用例在实例上覆写这些私有方法以注入证据。
+    """
+
+    async def _no_suspend(self, ts_codes, trade_dates):
+        return set()
+
+    async def _no_lifecycle(self, ts_codes):
+        return {}
+
+    async def _no_latest(self):
+        return None
+
+    monkeypatch.setattr(ReviewManager, "_prefetch_suspend_flags", _no_suspend)
+    monkeypatch.setattr(ReviewManager, "_load_stock_lifecycle", _no_lifecycle)
+    monkeypatch.setattr(ReviewManager, "_latest_market_trade_date", _no_latest)
 
 
 class TestReviewManagerInit:
@@ -4458,6 +4483,136 @@ class TestReviewManagerBackfillSkipBranches:
         rm._batch_backfill_t5.assert_not_called()
 
 
+class TestReviewManagerTerminalStates:
+    """D3-10: T+5 无法定稿时按停牌/退市/超期转终态，且不得伪造 t5_pct。"""
+
+    _DATES = ["20240610", "20240611", "20240612", "20240613", "20240614", "20240617"]
+
+    @classmethod
+    def _quotes(cls) -> pd.DataFrame:
+        rows = [
+            {
+                "ts_code": "000002.SZ",
+                "trade_date": d,
+                "close": 10.0,
+                "open": 10.0,
+                "adj_factor": 1.0,
+                "pct_chg": 1.0,
+            }
+            for d in cls._DATES
+        ]
+        # 候选股只有 T0~T+2：T+5（20240617）缺行，但市场日历由 000002.SZ 覆盖。
+        rows += [
+            {
+                "ts_code": "000001.SZ",
+                "trade_date": d,
+                "close": 10.0,
+                "open": 10.0,
+                "adj_factor": 1.0,
+                "pct_chg": 1.0,
+            }
+            for d in cls._DATES[:3]
+        ]
+        return pd.DataFrame(rows)
+
+    @classmethod
+    def _make_rm(cls, mock_cm):
+        mock_cache = MagicMock()
+        mock_cm.return_value = mock_cache
+        mock_cache.screener_dao.get_unfilled_horizon_predictions = AsyncMock(
+            return_value=[{"id": 1, "ts_code": "000001.SZ", "trade_date": "20240610"}]
+        )
+        mock_cache.screener_dao.get_unlabeled_predictions = AsyncMock(return_value=[])
+        mock_cache.quote_dao.get_daily_quotes = AsyncMock(return_value=cls._quotes())
+        rm = ReviewManager()
+        rm.cache = mock_cache
+        rm._batch_backfill_t5 = AsyncMock()
+        rm._batch_finalize_labels = AsyncMock()
+        rm._batch_update_results = AsyncMock()
+        rm._batch_mark_terminal = AsyncMock()
+        rm._prefetch_suspend_flags = AsyncMock(return_value=set())
+        rm._load_stock_lifecycle = AsyncMock(return_value={})
+        rm._latest_market_trade_date = AsyncMock(return_value=None)
+        return rm, mock_cache
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_suspended_at_t5_marks_terminal_without_t5_pct(self, mock_cm, mock_tc):
+        rm, _ = self._make_rm(mock_cm)
+        rm._prefetch_suspend_flags = AsyncMock(return_value={("000001.SZ", datetime.date(2024, 6, 17))})
+        count = await rm.backfill_horizon_returns()
+        assert count == 1
+        (u,) = rm._batch_mark_terminal.call_args.args[0]
+        assert u == {"record_id": 1, "review_status": REVIEW_STATUS_SUSPENDED_AT_T5}
+        rm._batch_backfill_t5.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_delisted_before_t5_marks_terminal(self, mock_cm, mock_tc):
+        rm, _ = self._make_rm(mock_cm)
+        rm._load_stock_lifecycle = AsyncMock(return_value={"000001.SZ": ("D", datetime.date(2024, 6, 14))})
+        count = await rm.backfill_horizon_returns()
+        assert count == 1
+        (u,) = rm._batch_mark_terminal.call_args.args[0]
+        assert u["review_status"] == REVIEW_STATUS_DELISTED
+        rm._batch_backfill_t5.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_stale_missing_quotes_marks_terminal(self, mock_cm, mock_tc):
+        rm, _ = self._make_rm(mock_cm)
+        # 全市场最新行情远晚于候选 t5，且日历中 t5 之后已有 >60 个交易日。
+        rm._latest_market_trade_date = AsyncMock(return_value=datetime.date(2024, 12, 31))
+        long_dates = [datetime.date(2024, 6, 10) + datetime.timedelta(days=i) for i in range(200)]
+        rm._market_trade_dates = AsyncMock(return_value=long_dates)
+        count = await rm.backfill_horizon_returns()
+        assert count == 1
+        (u,) = rm._batch_mark_terminal.call_args.args[0]
+        assert u["review_status"] == REVIEW_STATUS_STALE_UNRESOLVED
+        rm._batch_backfill_t5.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_b_pool_suspended_clears_existing_numeric(self, mock_cm, mock_tc):
+        """B 类（t5 数值已落库）被停牌证据推翻：终态 + clear_numeric，避免污染统计均值。"""
+        mock_cache = MagicMock()
+        mock_cm.return_value = mock_cache
+        mock_cache.screener_dao.get_unfilled_horizon_predictions = AsyncMock(return_value=[])
+        mock_cache.screener_dao.get_unlabeled_predictions = AsyncMock(
+            return_value=[{"id": 9, "ts_code": "000001.SZ", "trade_date": "20240610", "t5_pct": 5.0}]
+        )
+        mock_cache.quote_dao.get_daily_quotes = AsyncMock(return_value=self._quotes())
+        rm = ReviewManager()
+        rm.cache = mock_cache
+        rm._batch_backfill_t5 = AsyncMock()
+        rm._batch_finalize_labels = AsyncMock()
+        rm._batch_update_results = AsyncMock()
+        rm._batch_mark_terminal = AsyncMock()
+        rm._prefetch_suspend_flags = AsyncMock(return_value={("000001.SZ", datetime.date(2024, 6, 17))})
+        rm._load_stock_lifecycle = AsyncMock(return_value={})
+        rm._latest_market_trade_date = AsyncMock(return_value=None)
+        count = await rm.backfill_horizon_returns()
+        assert count == 1
+        (u,) = rm._batch_mark_terminal.call_args.args[0]
+        assert u["review_status"] == REVIEW_STATUS_SUSPENDED_AT_T5
+        assert u["clear_numeric"] is True
+        rm._batch_finalize_labels.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_recent_missing_quotes_stays_retryable(self, mock_cm, mock_tc):
+        rm, _ = self._make_rm(mock_cm)
+        count = await rm.backfill_horizon_returns()
+        assert count == 0
+        rm._batch_mark_terminal.assert_not_called()
+        rm._batch_backfill_t5.assert_not_called()
+
+
 class TestReviewManagerT1Backfill:
     """BIZ-03: backfill_t1_returns —— T+1 延迟回填，只处理缺 t1_pct 的 PENDING/NULL 记录。
 
@@ -4590,10 +4745,12 @@ class TestReviewManagerT1Backfill:
         assert u["t1_price"] == 10.5
         assert u["t5_pct"] is None
         assert u["t5_price"] is None
-        # D4-M4: T+1 阶段打 DRAW 占位，index_pct/alpha 留待 T+5 成熟时定稿
+        # D4-M4/D3-10: T+1 阶段标签写 NULL（禁止 "DRAW" 伪装未成熟），
+        # index_pct/alpha 留待 T+5 成熟时定稿。
         assert u["index_pct"] is None
         assert u["alpha"] is None
-        assert u["label"] == "DRAW"
+        assert u["label"] is None
+        assert u["review_status"] == REVIEW_STATUS_T1_DONE
 
     @pytest.mark.asyncio
     @patch("data.persistence.review_manager.TushareClient")
@@ -4731,16 +4888,17 @@ class TestReviewManagerT1Backfill:
         count = await rm.backfill_t1_returns()
         assert count == 1
         updates = rm._batch_update_results.call_args.args[0]
-        assert updates[0]["label"] == "DRAW"
+        assert updates[0]["label"] is None
+        assert updates[0]["review_status"] == REVIEW_STATUS_T1_DONE
         assert updates[0]["index_pct"] is None
         assert updates[0]["alpha"] is None
 
     @pytest.mark.asyncio
     @patch("data.persistence.review_manager.TushareClient")
     @patch("data.persistence.review_manager.CacheManager")
-    async def test_backfill_t1_label_is_draw_placeholder(self, mock_cm, mock_tc):
-        """D4-M4: T+1 阶段即使超额为负，也只打 DRAW 占位——不再以 T+1 单日超额定稿 LOSS，
-        标签须待 T+5 窗口成熟后定稿（避免噪声标签污染 few-shot 学习样本）。"""
+    async def test_backfill_t1_label_is_null_until_t5(self, mock_cm, mock_tc):
+        """D4-M4/D3-10: T+1 阶段即使超额为负，标签也必须为 NULL（不得以 T+1 单日超额定稿
+        LOSS，也不得用 "DRAW" 伪装未成熟），须待 T+5 窗口成熟后定稿。"""
         rm, mock_cache = self._make_rm(
             mock_cm,
             [{"id": 1, "ts_code": "000001.SZ", "trade_date": "20240610"}],
@@ -4758,7 +4916,8 @@ class TestReviewManagerT1Backfill:
         count = await rm.backfill_t1_returns()
         assert count == 1
         updates = rm._batch_update_results.call_args.args[0]
-        assert updates[0]["label"] == "DRAW"
+        assert updates[0]["label"] is None
+        assert updates[0]["review_status"] == REVIEW_STATUS_T1_DONE
         assert updates[0]["alpha"] is None
 
     @pytest.mark.asyncio
@@ -5403,14 +5562,16 @@ class TestReviewManagerRv02OpenBasis:
     @patch("data.persistence.review_manager.TushareClient")
     @patch("data.persistence.review_manager.CacheManager")
     async def test_t5_missing_keeps_t5_null_but_t1_staged(self, mock_cm, mock_tc):
-        """T+1 开盘可得、但 T+5 缺行 → t5_pct 留 NULL，仍以 T+1 数值推进（DRAW 占位）。"""
+        """T+1 开盘可得、但 T+5 缺行 → t5_pct 留 NULL，标签也留 NULL（R21/D3-10），
+        仅以 T+1 数值推进并显式置 T1_DONE。"""
         rm = self._make_run_review_rm(mock_cm, self._quotes(with_t5=False))
         await rm.run_review()
         rm._batch_update_results.assert_called_once()  # noqa: weak-assertion 哨兵；下方解包断言 t5_pct None + T+1 数值强验证
         (u,) = rm._batch_update_results.call_args.args[0]
         assert u["t5_pct"] is None
         assert u["pct"] == pytest.approx(round((11.5 / 11.0 - 1.0) * 100.0, 4))  # (11.5/11-1)*100
-        assert u["label"] == "DRAW"
+        assert u["label"] is None
+        assert u["review_status"] == REVIEW_STATUS_T1_DONE
 
     @pytest.mark.asyncio
     @patch("data.persistence.review_manager.TushareClient")
@@ -5436,6 +5597,33 @@ class TestReviewManagerRv02OpenBasis:
         assert u["t5_pct"] == pytest.approx(round((12.0 / 11.0 - 1.0) * 100.0, 4))
         # 排除性：误取 T0 收盘 10 会得到 20% 而非 9.09%
         assert u["t5_pct"] != pytest.approx(round((12.0 / 10.0 - 1.0) * 100.0, 4))
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_t5_suspended_does_not_finalize_label(self, mock_cm, mock_tc):
+        """D3-10: T+5 当日停牌（即使存在保留行情行）→ 不得定稿标签，留 NULL + T1_DONE。"""
+        rm = self._make_run_review_rm(mock_cm, self._quotes())
+        rm._prefetch_suspend_flags = AsyncMock(return_value={("000001.SZ", datetime.date(2024, 6, 17))})
+        await rm.run_review()
+        (u,) = rm._batch_update_results.call_args.args[0]
+        assert u["t5_pct"] is None
+        assert u["label"] is None
+        assert u["review_status"] == REVIEW_STATUS_T1_DONE
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_t5_pct_chg_missing_does_not_finalize_label(self, mock_cm, mock_tc):
+        """D3-10: T+5 行存在但 pct_chg 缺失（停牌保留/脏数据）→ 同样不得定稿标签。"""
+        quotes = self._quotes()
+        quotes.loc[quotes.index[-1], "pct_chg"] = float("nan")
+        rm = self._make_run_review_rm(mock_cm, quotes)
+        await rm.run_review()
+        (u,) = rm._batch_update_results.call_args.args[0]
+        assert u["t5_pct"] is None
+        assert u["label"] is None
+        assert u["review_status"] == REVIEW_STATUS_T1_DONE
 
 
 class TestReviewManagerExpireStalePending:

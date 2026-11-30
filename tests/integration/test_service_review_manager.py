@@ -25,6 +25,24 @@ import pytest
 pytestmark = [pytest.mark.integration, pytest.mark.no_db]
 
 
+@pytest.fixture(autouse=True)
+def _stub_suspend_prefetch(monkeypatch):
+    """D3-10: 本文件聚焦数值/标签路径，隔离 T+5 停牌证据查询（未 mock 的 MagicMock DAO）。"""
+
+    async def _empty(self, ts_codes, trade_dates):
+        return set()
+
+    async def _no_lifecycle(self, ts_codes):
+        return {}
+
+    async def _no_latest(self):
+        return None
+
+    monkeypatch.setattr(ReviewManager, "_prefetch_suspend_flags", _empty)
+    monkeypatch.setattr(ReviewManager, "_load_stock_lifecycle", _no_lifecycle)
+    monkeypatch.setattr(ReviewManager, "_latest_market_trade_date", _no_latest)
+
+
 def _index_daily_close_side_effect(t0_close: float, t5_close: float):
     """RV-01/RV-02: 构造 quote_dao.get_index_daily 的 side_effect——按 trade_date 返回 (open, close)。
 

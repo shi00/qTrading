@@ -12,6 +12,7 @@ from data.constants import (
     REVIEW_STATUS_EXPIRED,
     REVIEW_STATUS_PENDING,
     REVIEW_STATUS_T1_DONE,
+    REVIEW_TERMINAL_STATUSES,
 )
 from data.persistence.models import Base, ScreeningHistory, get_model_columns
 from data.sync.base import safe_error
@@ -755,7 +756,9 @@ class ScreenerDao(BaseDao):
         ``lookback_trade_days`` 个交易日（OFFSET :lookback 取第 N 个交易日前的
         日期），清理 ``review_status IN (PENDING, NULL)`` 且 ``t1_pct IS NULL``
         且 ``trade_date`` 早于该锚点的记录。T1_DONE（已过 T+1）不动——T+5 回填
-        通道继续兜底。迁移 0026 负责存量的一次性清理，本方法负责迁移后的增量
+        通道继续兜底。D3-10: T1_DONE 中长期无法定稿（停牌/退市/行情缺口）的记录
+        由 ``ReviewManager.backfill_horizon_returns`` 经 ``mark_review_terminal``
+        转入终态，本方法不处理。迁移 0026 负责存量的一次性清理，本方法负责迁移后的增量
         清理，防止僵尸 PENDING 无限累积挤占 ``get_pending_reviews`` 的 LIMIT 500
         配额。返回清理行数。
 
@@ -817,6 +820,10 @@ class ScreenerDao(BaseDao):
         LIMIT 封顶单次工作量，超出的次日继续，天然覆盖全部历史。
         T+{horizon} 成熟度（t0 + horizon 是否落在最新行情内）由调用方
         ``ReviewManager.backfill_horizon_returns`` 判定，故本方法不重复过滤。
+
+        D3-10: 无法定稿的记录由调用方经 ``mark_review_terminal`` 转入
+        SUSPENDED_AT_T5 / DELISTED / STALE_UNRESOLVED 终态后自动退出本候选池，
+        不再以 ``ORDER BY trade_date ASC LIMIT`` 永久占据头部配额。
         """
         t = ScreeningHistory.__table__
         stmt = (
@@ -992,6 +999,81 @@ class ScreenerDao(BaseDao):
                 raise
             except Exception as e:
                 logger.warning("[ScreenerDao] Failed to backfill T+5 for record %s: %s", record_id, safe_error(e))
+
+    @log_async_operation(
+        operation_name="ScreenerDao.mark_review_terminal",
+        threshold_ms=PerfThreshold.DB_SINGLE_QUERY,
+    )
+    async def mark_review_terminal(
+        self,
+        record_id: int,
+        status: str,
+        *,
+        conn: typing.Any = None,
+        clear_numeric: bool = False,
+    ):
+        """D3-10: 把无法定稿 T+5 的 T1_DONE 记录转入终态（默认只改状态）。
+
+        - 允许状态：``REVIEW_TERMINAL_STATUSES``（SUSPENDED_AT_T5 / DELISTED /
+          STALE_UNRESOLVED），非法值直接 ``ValueError``（边界校验，避免拼写漂移）。
+        - WHERE 限定 ``T1_DONE`` 且「缺 T+5 数值 或 数值已齐但 alpha 未定稿」：
+          不会触碰 COMPLETED；并发方先写入时会退化为 0 行更新（幂等）。
+        - ``clear_numeric=True``：B 类记录被停牌证据推翻时，一并清空已知不可信的
+          t5_pct/t5_price/alpha/index_pct，避免无状态过滤的统计聚合继续计入（R21）。
+        - R21 存量清理：历史占位 ``prediction_result='DRAW'`` 且 ``alpha IS NULL``
+          （T+5 从未定稿）转终态时同步置 NULL；已定稿 DRAW（alpha 非空）不受影响。
+        """
+        self._check_engine()
+        if status not in REVIEW_TERMINAL_STATUSES:
+            raise ValueError(f"[ScreenerDao] invalid terminal review status: {status!r}")
+        table = Base.metadata.tables.get("screening_history")
+        if table is None:
+            logger.error("[ScreenerDao] Table screening_history not found in SQLAlchemy metadata.")
+            return
+
+        values: dict[str, typing.Any] = {
+            "review_status": status,
+            "prediction_result": sa.case(
+                (
+                    sa.and_(table.c.prediction_result == "DRAW", table.c.alpha.is_(None)),
+                    sa.null(),
+                ),
+                else_=table.c.prediction_result,
+            ),
+        }
+        if clear_numeric:
+            # D3-10: B 类（数值已落库）若被停牌证据推翻，已知不可信的 T+5 数值必须清空，
+            # 否则 get_strategy_review_stats 无状态过滤的 AVG/COUNT 会继续污染均值（R21）。
+            values.update({"t5_pct": None, "t5_price": None, "alpha": None, "index_pct": None})
+        stmt = (
+            sa.update(table)
+            .where(
+                table.c.id == record_id,
+                table.c.review_status == REVIEW_STATUS_T1_DONE,
+                sa.or_(
+                    table.c.t5_pct.is_(None),
+                    sa.and_(table.c.t5_pct.isnot(None), table.c.alpha.is_(None)),
+                ),
+            )
+            .values(**values)
+        )
+
+        # DAT-01: 维护事件放行后复查引擎，防范 conn 路径 TOCTOU
+        await self._wait_maintenance_guard(context="mark_review_terminal")
+        if conn is not None:
+            await conn.execute(stmt)
+        else:
+            try:
+                async with self._guarded_begin() as tx_conn:
+                    await tx_conn.execute(stmt)
+            except EngineDisposedError:
+                raise
+            except Exception as e:
+                logger.warning(
+                    "[ScreenerDao] Failed to mark review terminal for record %s: %s",
+                    record_id,
+                    safe_error(e),
+                )
 
     async def get_learning_context(
         self,

@@ -69,6 +69,7 @@ class TestRunReviewE2E(unittest.TestCase):
         manager.cache.screener_dao.get_pending_predictions = AsyncMock(return_value=pending_df)
         manager.cache.screener_dao.update_prediction_result = AsyncMock()
         manager.cache.quote_dao.get_daily_quotes = AsyncMock(return_value=quotes_df)
+        manager.cache.quote_dao.get_suspend_flags = AsyncMock(return_value=set())
         manager.cache.quote_dao.get_index_daily = AsyncMock(return_value=index_df)
         manager.cache.get_index_daily_range = AsyncMock(return_value=None)
         manager.api = MagicMock()
@@ -98,8 +99,8 @@ class TestRunReviewE2E(unittest.TestCase):
         asyncio.run(manager.run_review())
         manager.cache.screener_dao.update_prediction_result.assert_called_once()
         call_args = manager.cache.screener_dao.update_prediction_result.call_args
-        # D4-M4: T+5 未成熟时回填 T+1 数值、打 DRAW 占位（alpha/index 留待 T+5 定稿）。
-        assert call_args[0][2] == "DRAW"
+        # D4-M4/D3-10: T+5 未成熟时回填 T+1 数值、标签写 NULL（alpha/index 留待 T+5 定稿）。
+        assert call_args[0][2] is None
         assert call_args.kwargs["t1_price"] == 10.5
         assert call_args.kwargs["t5_pct"] is None
         assert call_args.kwargs["index_pct"] is None
