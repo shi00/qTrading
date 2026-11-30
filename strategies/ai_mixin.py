@@ -387,6 +387,32 @@ class AIStrategyMixin:
             row["stock_agent_call"] = agent_call.as_metadata()
         return row
 
+    @staticmethod
+    def _is_screening_task_cancelled(context: dict) -> bool:
+        """D3-02：以本次选股任务身份判定取消，替代 DataProcessor.is_cancelled()。
+
+        ``_task_id`` 由 UI ViewModel 提交任务时注入（``_execute_screening``）；
+        缺失（夜间任务 / 单股重试显式解绑）视为未取消——不得借用同循环上其它
+        路径（如数据同步）的取消标志，否则会把别处的取消残留错当成本次选股取消。
+        ``strategies → services`` 为允许方向（R1）。
+        """
+        task_id = context.get("_task_id")
+        if not task_id:
+            return False
+        from services.task_manager import TaskManager  # lazy-import：避免模块级跨层依赖
+
+        return TaskManager().is_cancelled(str(task_id))
+
+    @classmethod
+    def _raise_if_screening_cancelled(cls, context: dict) -> None:
+        """D3-02：确认本次选股任务已取消时抛 ``asyncio.CancelledError``（R2）。
+
+        禁止抛继承 ``Exception`` 的取消异常——会被 ``gather`` / 通用
+        ``except Exception`` 吞掉并转成普通失败，最终仍把未完成结果当成功落库。
+        """
+        if cls._is_screening_task_cancelled(context):
+            raise asyncio.CancelledError()
+
     @log_async_operation(threshold_ms=PerfThreshold.AI_INFERENCE)
     async def run_ai_analysis(
         self,
@@ -1019,11 +1045,15 @@ class AIStrategyMixin:
             if _code:
                 stock_calls[_code] = stock_agent_batch.for_stock(_code)
 
+        # D3-02：本批次因旧链停接而未执行 AI 的候选数（批后聚合成一条 warning）。
+        legacy_stopped_count = 0
+
         async def analyze_one(row_data: dict) -> dict | None:
-            nonlocal completed
+            nonlocal completed, legacy_stopped_count
             async with screening_sem:
-                if dp and dp.is_cancelled():
-                    return None  # 已取消，不触发 on_card_error
+                # D3-02：绑定本次选股任务身份判定取消；确认取消即抛 CancelledError
+                # （R2），不再用 DataProcessor.is_cancelled() 的同循环残留标志静默跳过。
+                self._raise_if_screening_cancelled(context)
                 # S6 D6 批量循环收敛（在途停接）：仅旧轨（批次入口冻结 batch_dispatch
                 # 为 None）每股新鲜读旧链准入，非 allowed 安静停接（不触发
                 # on_card_error 噪音，对齐「已许可调用跑完、后续停接」语义）；
@@ -1049,12 +1079,24 @@ class AIStrategyMixin:
                         )
                         admission = "read_failed"
                     if admission != "allowed":
+                        # D3-02：停接不等于「无候选」——逐行显式标记未完成，禁止以无
+                        # ai_status 的裸候选返回（save_results 会将其当作推荐结果落库）。
+                        legacy_stopped_count += 1
                         logger.info(
-                            "[AIStrategyMixin] Legacy AI dispatch stopped (admission=%s), skipping candidate %s",
+                            "[AIStrategyMixin] Legacy AI dispatch stopped (admission=%s), "
+                            "marking candidate %s legacy_stopped",
                             admission,
                             row_data.get("ts_code", "?"),
                         )
-                        return None
+                        stopped_row = self._build_result_row(
+                            row_data,
+                            None,
+                            error_reason=I18n.get("screener_ai_incomplete"),
+                        )
+                        stopped_row["ai_status"] = "legacy_stopped"
+                        stopped_row["ai_score"] = None
+                        stopped_row["conclusion_label"] = None
+                        return stopped_row
                 stock_name = row_data.get("name", row_data.get("ts_code", "?"))
                 agent_call = stock_calls.get(str(row_data.get("ts_code") or ""))
                 on_chunk = on_stream_start(stock_name) if on_stream_start else None
@@ -1138,7 +1180,7 @@ class AIStrategyMixin:
                 finally:
                     if on_chunk and hasattr(on_chunk, "final_flush"):
                         on_chunk.final_flush()
-                    if not (dp and dp.is_cancelled()):
+                    if not self._is_screening_task_cancelled(context):
                         completed += 1
                         if on_progress:
                             on_progress(
@@ -1161,8 +1203,7 @@ class AIStrategyMixin:
         try:
             budget_hit_early = False
             for batch_count, batch_start in enumerate(range(0, len(all_records), _BATCH_SIZE), start=1):
-                if dp and dp.is_cancelled():
-                    break
+                self._raise_if_screening_cancelled(context)
                 # AI-05: 批开始前快照 usage 四量，批结束 diff 得本批增量（落账差量）。
                 usage_snapshot = (
                     ai_usage_cluster["calls"],
@@ -1232,6 +1273,13 @@ class AIStrategyMixin:
                         row["ai_score"] = None
                         results.append(row)
 
+            # D3-02：停接候选已逐行标记未完成，这里聚合一条 warning 让 UI/历史
+            # 回看知道「本轮部分候选未跑 AI」，不把已知不可信渲染成无信息（R21）。
+            if legacy_stopped_count:
+                context.setdefault("warnings", []).append(
+                    Message("strategy_ai_legacy_stopped", {"count": legacy_stopped_count})
+                )
+
             for res in results:
                 # F4-ST-001: 防御性 — CancelledError 继承 BaseException 而非 Exception,
                 # 若未来 gather 实现变化导致 CancelledError 漏入 results, 此处显式 raise (R2)
@@ -1262,11 +1310,26 @@ class AIStrategyMixin:
             # 吞内部 CancelledError、不抛普通异常），finally 中安全
             await self._cancel_orphan_news_tasks(prefetched.news_tasks)
 
-        # D3-7: 仅当所有任务被用户取消时（final_rows 为空）才退回原始候选集,
-        # 以保留取消/退出的既有语义。AI 全部失败已由 analyze_one 构造 failed 行,
-        # 不再出现"AI 跑了但静默退回未打标候选"的情况。
+        # D3-02：最终结果提交前再确认一次取消——取消可能恰好在最后一批结束后到达，
+        # 此时若正常返回，上层会把未完成的批结果当作成功提交/落库。
+        self._raise_if_screening_cancelled(context)
+
+        # D3-02：任何路径都不得返回无 ai_status 的裸候选集——save_results 会将其
+        # 当作推荐结果落库，把「未 AI 复评」伪装成「AI 已通过」（R21）。取消路径已在
+        # 批次入口/派发前直接抛 CancelledError；此处仅剩不可达兜底，仍显式标记未完成。
         if not final_rows:
-            return candidates_df  # 用户取消全部任务时退回数学筛选结果
+            logger.warning(
+                "[AIStrategyMixin] No AI result rows produced (candidates=%d) — marking legacy_stopped",
+                len(all_records),
+            )
+            context.setdefault("warnings", []).append(
+                Message("strategy_ai_legacy_stopped", {"count": len(all_records)})
+            )
+            return candidates_df.assign(
+                ai_score=None,
+                ai_status="legacy_stopped",
+                conclusion_label=None,
+            )
 
         result_df = pd.DataFrame(final_rows)
 
@@ -1289,11 +1352,17 @@ class AIStrategyMixin:
                 total_tasks,
             )
 
-        # 排序规则：analyzed → rejected → failed → budget_exceeded，
+        # 排序规则：analyzed → rejected → failed → budget_exceeded → legacy_stopped，
         # 同 ai_status 内按 ai_score 降序。
         # ai_status 为字符串，"analyzed/failed/rejected" 的字典序与目标顺序不一致（f<r），
-        # 故用显式次序映射；ai_score=None (failed) 在 pandas 中始终排最后。
-        _AI_STATUS_ORDER = {"analyzed": 0, "rejected": 1, "failed": 2, "budget_exceeded": 3}
+        # 故用显式次序映射；ai_score=None (failed/legacy_stopped) 在 pandas 中始终排最后。
+        _AI_STATUS_ORDER = {
+            "analyzed": 0,
+            "rejected": 1,
+            "failed": 2,
+            "budget_exceeded": 3,
+            "legacy_stopped": 4,
+        }
         order_series = result_df["ai_status"].map(_AI_STATUS_ORDER)
 
         # AI-03(完整版): 本次选股实际消耗的 LLM 调用次数、token 总量与货币成本回写 context,
