@@ -263,7 +263,7 @@ korean-lunar-calendar==0.4.0
     # via exchange-calendars
 litellm==1.111.0
     # via astockscreener (pyproject.toml)
-llama-cpp-python==0.3.36
+llama-cpp-python==0.3.38
     # via astockscreener (pyproject.toml)
 logfire-api==5.6.0
     # via pydantic-graph
