@@ -321,10 +321,13 @@ class TestF04BatchTrackFreeze:
             ):
                 result = await s.run_ai_analysis(candidates, context)
 
-        # 逐股停接：无分析调用；停接行被安静丢弃后 final_rows 为空 → 退回候选集
+        # D3-02：逐股停接不得静默丢弃候选或退回无 ai_status 的裸候选集——
+        # 逐行显式标记 legacy_stopped（ai_score/conclusion_label=None，不入库）。
         mock_ai_instance.analyze_stock.assert_not_awaited()
         assert len(result) == 2
-        assert "ai_status" not in result.columns
+        assert (result["ai_status"] == "legacy_stopped").all()
+        assert result["ai_score"].isna().all()
+        assert result["conclusion_label"].isna().all()
 
 
 class TestF04AnalyzeStockDispatchPassthrough:

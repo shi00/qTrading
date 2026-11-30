@@ -458,6 +458,7 @@
     "strategy_fundamental_data_missing": "Fundamental data missing or coverage too low ({coverage}); cannot execute fundamental strategy. Please sync financial data and retry.",
     "screener_ai_failed_banner": "AI analysis could not complete for {count} stocks; results reflect math-based screening only",
     "strategy_ai_candidate_truncated": "{total} candidates exceed the AI analysis cap of {analyzed}; only the top {analyzed} are analyzed",
+    "strategy_ai_legacy_stopped": "AI dispatch stopped; {count} candidate(s) were not AI-analyzed (marked incomplete in results and excluded from review stats)",
     "strategy_excluded_st": "Excluded {count} risk-warning stocks",
     "strategy_excluded_delisting": "Excluded {count} delisting-period stocks",
     "strategy_condition_excludes_all": "Filter condition {column} ({threshold}) excluded all {total} stocks; consider relaxing this parameter",

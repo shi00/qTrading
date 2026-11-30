@@ -2,7 +2,7 @@
 
 覆盖 UX-2.3 单股重试机制（覆盖率补强，base=origin/main 未覆盖行）：
 - retry_single: L726-787（52 行）
-- analyze_one: L608（dp.is_cancelled 分支）/ L635（res is None 软失败）/ L643（异常分支）
+- analyze_one: 派发前取消检查（D3-02：TaskManager 任务身份）/ res is None 软失败 / 异常分支
 
 测试范式参考 tests/unit/test_ai_mixin.py 的 TestRunAiAnalysis。
 """
@@ -501,19 +501,27 @@ class TestAnalyzeOneCardError:
     """analyze_one 内 on_card_error 调用路径（覆盖率补强 L608/L635/L643）。"""
 
     @pytest.mark.asyncio
-    async def test_dp_cancelled_returns_none_no_card_error(self):
-        """L608: dp.is_cancelled()=True → return None，不触发 on_card_error。"""
+    async def test_stale_dp_cancel_flag_no_longer_skips_dispatch(self):
+        """D3-02：dp.is_cancelled() 残留标志不再跳过派发（改由 TaskManager 任务身份判定）。"""
         s = ConcreteStrategy()
         dp = _make_mock_dp_with_cache(is_cancelled=True)
         on_card_error = MagicMock()
         context = {"data_processor": dp, "on_card_error": on_card_error}
         candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["测试"], "close": [10.0]})
 
-        with patch("strategies.ai_mixin.AIService") as mock_ai:
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch.object(
+                s,
+                "_mixin_analyze_single",
+                new=AsyncMock(return_value={"score": 60, "summary": "ok"}),
+            ),
+        ):
             mock_ai.return_value.is_cloud_available.return_value = True
-            await s.run_ai_analysis(candidates, context)
+            result = await s.run_ai_analysis(candidates, context)
 
         on_card_error.assert_not_called()
+        assert result["ai_status"].tolist() == ["analyzed"]
 
     @pytest.mark.asyncio
     async def test_res_none_calls_on_card_error(self):

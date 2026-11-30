@@ -1172,8 +1172,55 @@ class TestRunAiAnalysis:
 
     @pytest.mark.asyncio
     async def test_with_cancellation(self):
+        """D3-02：选股任务取消必须抛 CancelledError（R2），不得退回裸候选集。"""
+        s = ConcreteStrategy()
+        dp = _make_mock_dp(is_cancelled=False)
+        context = {"data_processor": dp, "_task_id": "task-cancel-001"}
+        candidates = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "name": ["平安银行", "万科A"],
+                "close": [10.0, 15.0],
+            }
+        )
+        with (
+            patch("services.task_manager.TaskManager") as mock_tm,
+            patch("strategies.ai_mixin.ConfigHandler.get_ai_max_concurrent_analysis", return_value=1),
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker"),
+            patch("strategies.ai_mixin.NewsFetcher.get_us_major_moves", new=AsyncMock(return_value="")),
+        ):
+            mock_tm.return_value.is_cancelled.return_value = True
+            mock_ai.return_value.is_cloud_available.return_value = True
+            with pytest.raises(asyncio.CancelledError):
+                await s.run_ai_analysis(candidates, context)
+
+    @pytest.mark.asyncio
+    async def test_stale_dp_cancel_flag_does_not_stop_batch(self):
+        """D3-02 回归护栏：DataProcessor 取消标志残留不得阻断本次选股分析。"""
         s = ConcreteStrategy()
         dp = _make_mock_dp(is_cancelled=True)
+        context = {"data_processor": dp}
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker"),
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock(return_value={"score": 50, "summary": "ok"})
+            mock_ai.return_value = mock_ai_instance
+            result = await s.run_ai_analysis(candidates, context)
+
+        assert result["ai_status"].tolist() == ["analyzed"]
+
+    @pytest.mark.asyncio
+    async def test_legacy_admission_partial_stop_marks_rows(self):
+        """D3-02：旧轨在途停接的候选行必须显式标记 legacy_stopped 并写 warning。"""
+        from core.i18n import Message
+
+        s = ConcreteStrategy()
+        dp = _make_mock_dp(is_cancelled=False)
         context = {"data_processor": dp}
         candidates = pd.DataFrame(
             {
@@ -1182,34 +1229,93 @@ class TestRunAiAnalysis:
                 "close": [10.0, 15.0],
             }
         )
-        with patch("strategies.ai_mixin.AIService") as mock_ai:
+        admission = AsyncMock(side_effect=["allowed", "draining_stop"])
+        with (
+            patch("strategies.ai_mixin.ConfigHandler.get_ai_max_concurrent_analysis", return_value=1),
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker"),
+            patch(
+                "services.ai_service.scenario_dispatch.resolve_analysis_track",
+                new=AsyncMock(return_value=None),
+            ),
+            patch("services.ai_service.scenario_dispatch.evaluate_legacy_admission", new=admission),
+        ):
             mock_ai_instance = MagicMock()
             mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock(return_value={"score": 70, "summary": "ok"})
             mock_ai.return_value = mock_ai_instance
             result = await s.run_ai_analysis(candidates, context)
-            assert len(result) <= 2
+
+        status_by_code = dict(zip(result["ts_code"], result["ai_status"], strict=True))
+        assert status_by_code["000001.SZ"] == "analyzed"
+        assert status_by_code["000002.SZ"] == "legacy_stopped"
+        stopped = result[result["ts_code"] == "000002.SZ"].iloc[0]
+        assert pd.isna(stopped["ai_score"])
+        assert stopped["conclusion_label"] is None or pd.isna(stopped["conclusion_label"])
+        warnings = context.get("warnings") or []
+        assert Message("strategy_ai_legacy_stopped", {"count": 1}) in warnings
+
+    @pytest.mark.asyncio
+    async def test_legacy_admission_all_stopped_returns_marked_rows(self):
+        """D3-02：全部停接时返回显式 legacy_stopped 行，不得回落为裸候选集。"""
+        from core.i18n import Message
+
+        s = ConcreteStrategy()
+        dp = _make_mock_dp(is_cancelled=False)
+        context = {"data_processor": dp}
+        candidates = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "name": ["平安银行", "万科A"],
+                "close": [10.0, 15.0],
+            }
+        )
+        with (
+            patch("strategies.ai_mixin.ConfigHandler.get_ai_max_concurrent_analysis", return_value=1),
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker"),
+            patch(
+                "services.ai_service.scenario_dispatch.resolve_analysis_track",
+                new=AsyncMock(return_value=None),
+            ),
+            patch(
+                "services.ai_service.scenario_dispatch.evaluate_legacy_admission",
+                new=AsyncMock(return_value="sealed"),
+            ),
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock()
+            mock_ai.return_value = mock_ai_instance
+            result = await s.run_ai_analysis(candidates, context)
+
+        mock_ai_instance.analyze_stock.assert_not_awaited()
+        assert len(result) == 2
+        assert (result["ai_status"] == "legacy_stopped").all()
+        assert result["ai_score"].isna().all()
+        assert result["conclusion_label"].isna().all()
+        warnings = context.get("warnings") or []
+        assert Message("strategy_ai_legacy_stopped", {"count": 2}) in warnings
 
     @pytest.mark.asyncio
     async def test_stop_screening_terminates_without_resumable_pause(self):
-        """DD-F34：停止选股终止关联未完成分析，且不落「可恢复暂停」状态。
+        """D3-02：选股任务取消 → 立即抛 CancelledError，不落「可恢复暂停」状态。
 
-        语义：用户在批量中途停止 → 在途/后续候选不再派发模型调用；未处理候选
-        **不出现在返回集**（不伪造 analyzed/score 行，也不补空行凑数）；不写任何
+        语义：取消绑定到本次选股任务的 TaskManager 任务后，批次入口/派发前检查
+        立即抛 CancelledError（R2）；取消后的候选不再派发模型调用，也不写任何
         可续跑的暂停/进度状态（终止而非暂停，重跑须是新的一轮）。
         """
         s = ConcreteStrategy()
         dp = _make_mock_dp(is_cancelled=False)
         counter = {"checks": 0}
 
-        def _cancelled() -> bool:
+        def _task_cancelled(task_id: str) -> bool:
             counter["checks"] += 1
-            # 串行语义下：批入口(1) + 前两股的派发前/后检查(2..5) 放行，第三股起停止派发。
             return counter["checks"] > 5
 
-        dp.is_cancelled = MagicMock(side_effect=_cancelled)
         codes = [f"{i:06d}.SZ" for i in range(1, 46)]  # 3 个批（20/20/5），验证批间不续跑
         candidates = pd.DataFrame({"ts_code": codes, "name": codes, "close": [10.0] * len(codes)})
-        context = {"data_processor": dp}
+        context = {"data_processor": dp, "_task_id": "task-stop-001"}
         analyze_calls: list[str] = []
 
         async def mock_analyze(stock_info, *args, **kwargs):
@@ -1217,29 +1323,24 @@ class TestRunAiAnalysis:
             return {"score": 80, "summary": "ok", "confidence": 0.6}
 
         with (
-            patch("strategies.ai_mixin.ConfigHandler.is_ai_external_acknowledged", return_value=True),
+            patch("services.task_manager.TaskManager") as mock_tm,
             patch("strategies.ai_mixin.ConfigHandler.get_ai_max_concurrent_analysis", return_value=1),
             patch("strategies.ai_mixin.AIService") as mock_ai,
             patch("services.ai_service.usage_tracker.AIUsageTracker"),
-            patch(
-                "strategies.ai_mixin.NewsFetcher.get_us_major_moves",
-                new=AsyncMock(return_value=""),
-            ),
+            patch("strategies.ai_mixin.NewsFetcher.get_us_major_moves", new=AsyncMock(return_value="")),
         ):
+            mock_tm.return_value.is_cancelled.side_effect = _task_cancelled
             mock_ai_instance = MagicMock()
             mock_ai_instance.is_cloud_available.return_value = True
             mock_ai_instance.analyze_stock = mock_analyze
             mock_ai.return_value = mock_ai_instance
 
-            result = await s.run_ai_analysis(candidates, context)
+            with pytest.raises(asyncio.CancelledError):
+                await s.run_ai_analysis(candidates, context)
 
         # 仅停止前的两只股票真实派发；批内其余候选与后续批次零派发。
         assert analyze_calls == ["000001.SZ", "000002.SZ"]
-        # 返回行只来自真实派发的两只股票，不冒认 analyzed / 不伪造评分。
-        assert len(result) == 2
-        assert set(result["ts_code"]) == {"000001.SZ", "000002.SZ"}
-        assert set(result["ai_score"]) == {80}
-        assert set(result["ai_status"]) == {"analyzed"}
+        assert counter["checks"] > 5
         # 不落可恢复暂停/进度状态（停止是终止，不是暂停）。
         assert not ({"resume_state", "resume_cursor", "paused_state", "pause_progress"} & set(context))
 
