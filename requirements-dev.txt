@@ -112,7 +112,7 @@ curl-cffi==0.17.0
     # via akshare
 cyclonedx-python-lib==11.12.0
     # via pip-audit
-cyclopts==5.3.3
+cyclopts==5.5.3
     # via fastmcp-slim
 dbos==3.7.0
     # via astockscreener (pyproject.toml)
@@ -130,7 +130,7 @@ dnspython==2.9.2
     #   email-validator
 docstring-parser==0.18.0
     # via cyclopts
-email-validator==2.3.0
+email-validator==2.4.0
     # via pydantic
 et-xmlfile==2.0.0
     # via openpyxl
@@ -519,7 +519,7 @@ python-dotenv==1.2.4
     #   fastmcp-slim
     #   litellm
     #   pydantic-settings
-python-multipart==0.0.33
+python-multipart==0.0.34
     # via
     #   fastmcp-slim
     #   mcp
@@ -598,7 +598,7 @@ sqlalchemy==2.1.8
     #   dbos
 sqlparse==0.6.1
     # via astockscreener (pyproject.toml)
-sse-starlette==3.6.0
+sse-starlette==3.7.1
     # via mcp
 starlette==1.10.0
     # via
