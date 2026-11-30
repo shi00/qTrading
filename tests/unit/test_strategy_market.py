@@ -386,8 +386,9 @@ class TestInstitutionalStrategy(unittest.TestCase):
             [
                 # DATA-02: net_amount 单位为元；50000000元=5000万, 10000000元=1000万。
                 # inst_net_min=3000(万) 换算到元=3e7, 故 5000万入选 / 1000万被剔除。
-                {"ts_code": "000001.SZ", "net_amount": 50000000.0},
-                {"ts_code": "000002.SZ", "net_amount": 10000000.0},
+                # D3-04: 仅单日窗口记录参与当日净额阈值比较。
+                {"ts_code": "000001.SZ", "net_amount": 50000000.0, "reason": "日涨幅偏离值达到7%的前五只证券"},
+                {"ts_code": "000002.SZ", "net_amount": 10000000.0, "reason": "日换手率达到20%的前五只证券"},
             ]
         )
         self.lhb_df.attrs["column_units"] = {"net_amount": "yuan"}

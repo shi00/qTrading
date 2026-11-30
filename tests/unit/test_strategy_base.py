@@ -228,7 +228,12 @@ async def test_oversold_volume_threshold_filters_candidates(strategies_ctx):
 async def test_institutional(strategies_ctx):
     lhb_data = pd.DataFrame(
         # DATA-02: net_amount 单位为元；35000000元=3500万 > 默认 3000万, 1000000元=100万 < 3000万
-        {"ts_code": ["000001.SZ", "000002.SZ"], "net_amount": [35000000.0, 1000000.0]},
+        # D3-04: 仅单日窗口记录参与当日净额阈值比较。
+        {
+            "ts_code": ["000001.SZ", "000002.SZ"],
+            "net_amount": [35000000.0, 1000000.0],
+            "reason": ["日涨幅偏离值达到7%的前五只证券", "日换手率达到20%的前五只证券"],
+        },
     )
     lhb_data.attrs["column_units"] = {"net_amount": "yuan"}
     ctx = {

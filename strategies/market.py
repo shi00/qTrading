@@ -291,6 +291,71 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
         )
 
 
+# D3-04: 龙虎榜 reason 的统计窗口分类。top_list 主键为 (trade_date, ts_code, reason)，
+# 同一股票同日可同时出现在「单日异动」与「连续 N 个交易日累计」两类榜单中，且两行的
+# net_amount 口径不同（单日净额 vs 多日累计净额）——既不可相加，也不可互相冒充。
+LHB_WINDOW_SINGLE_DAY = "single_day"
+LHB_WINDOW_MULTI_DAY = "multi_day"
+LHB_WINDOW_UNKNOWN = "unknown"
+
+_LHB_MULTI_DAY_MARKERS = ("连续", "累计", "严重异常")
+_LHB_SINGLE_DAY_MARKERS = (
+    "日涨幅偏离值",
+    "日跌幅偏离值",
+    "日振幅值",
+    "日换手率",
+    "日收盘价格涨幅",
+    "日收盘价格跌幅",
+    "日收盘价涨幅",
+    "日收盘价跌幅",
+    "日价格振幅",
+    "无价格涨跌幅限制",
+)
+_LHB_WINDOW_LABELS = {
+    LHB_WINDOW_SINGLE_DAY: "单日窗口",
+    LHB_WINDOW_MULTI_DAY: "多日累计窗口",
+    LHB_WINDOW_UNKNOWN: "窗口未知",
+}
+_LHB_REASON_MAX_LEN = 120
+
+
+def classify_lhb_reason_window(reason: object) -> str:
+    """D3-04: 按 Tushare ``top_list.reason`` 判定统计窗口（单日 / 多日累计 / 未知）。
+
+    多日标记优先：``连续三个交易日内，涨幅偏离值累计达到20%`` 同时含「日」与累计语义，
+    若先判单日会被误吞。无法识别的理由返回 unknown——调用方不得把它当作单日窗口
+    参与当日净额阈值比较（R21：未知不冒充单日）。
+    """
+    if reason is None:
+        return LHB_WINDOW_UNKNOWN
+    text = str(reason).strip()
+    if not text or text.lower() in {"nan", "none"}:
+        return LHB_WINDOW_UNKNOWN
+    if any(marker in text for marker in _LHB_MULTI_DAY_MARKERS):
+        return LHB_WINDOW_MULTI_DAY
+    if any(marker in text for marker in _LHB_SINGLE_DAY_MARKERS):
+        return LHB_WINDOW_SINGLE_DAY
+    return LHB_WINDOW_UNKNOWN
+
+
+def _normalize_lhb_reason(reason: object) -> str:
+    """归一化上榜理由（压缩空白并限长），避免外部数据污染 AI prompt。"""
+    if reason is None:
+        return "（理由缺失）"
+    text = " ".join(str(reason).split())
+    if not text or text.lower() in {"nan", "none"}:
+        return "（理由缺失）"
+    return text[:_LHB_REASON_MAX_LEN]
+
+
+def _format_lhb_net_wan(value: object) -> str:
+    """元 → 万元展示；缺失/非数值输出 N/A（R21：不把缺失伪装成 0 万元）。"""
+    net = safe_float(value, default=float("nan"))
+    if math.isnan(net):
+        return "N/A"
+    return f"{net / 10000:.1f} 万元"
+
+
 @register_strategy("institutional")
 class InstitutionalStrategy(PolarsBaseStrategy):
     required_quality_tier = QualityTier.BRONZE
@@ -317,7 +382,7 @@ class InstitutionalStrategy(PolarsBaseStrategy):
         ]
 
     def get_ai_context(self, row: dict) -> str:
-        """D2-M3 / D11-001：告知 AI 该股被选中的龙虎榜净买入事实，杜绝 context vacuum。
+        """D2-M3 / D11-001 / D3-04：告知 AI 该股被选中的龙虎榜事实，杜绝 context vacuum。
 
         数据边界（D11-001 补证）：本策略仅消费 ``top_list``（龙虎榜汇总口径，字段见
         ``data/persistence/models.py::TopList``），该表**没有**机构专用席位标识列；
@@ -326,23 +391,38 @@ class InstitutionalStrategy(PolarsBaseStrategy):
         仅装配 top_list）。因此不得把该汇总净买入断言为"机构专用席位净买入"，
         文案须保持中性并显式声明身份未知。
 
-        net_amount 列单位为元（TOP_LIST_NET_AMOUNT_UNIT），除以 10000 换算为万元展示。
+        统计窗口（D3-04）：行内 ``lhb_reason_detail`` 携带该股同日全部上榜理由及其窗口/净额
+        明细。单日净额只取「单日窗口」记录；多日累计与窗口未知记录仅作背景，不参与当日
+        阈值判定，也不与单日净额相加。净额单位为元（TOP_LIST_NET_AMOUNT_UNIT），展示换算万元。
         """
         net = row.get("net_amount")
         # M16-F2: safe_float 把 NaN/非数值统一归一为 NaN 哨兵（R21：不把缺失值伪装成
         # "nan 万元" 注入 AI prompt）；0/正数正常换算万元，NaN → "N/A"。
         net_f = safe_float(net, default=float("nan"))
         net_wan = "N/A" if math.isnan(net_f) else round(net_f / 10000, 1)
+        detail = row.get("lhb_reason_detail")
+        detail_text = str(detail).strip() if detail is not None else ""
+        if detail_text:
+            header = (
+                f"该股票由龙虎榜净买入策略筛选：当日单日窗口龙虎榜净买入额"
+                f"（top_list 汇总口径，含全部上榜营业部）{net_wan} 万元。\n"
+                f"同日全部上榜记录（按统计窗口标注）：\n{detail_text}\n"
+                f"口径说明：初筛阈值只比较「单日窗口」记录的净买入额；"
+                f"多日累计窗口与窗口未知记录不参与当日净买入判定，也不与单日净额相加。\n"
+            )
+        else:
+            header = (
+                f"该股票由龙虎榜净买入策略筛选：当日龙虎榜净买入额"
+                f"（top_list 汇总口径，含全部上榜营业部）{net_wan} 万元。\n"
+            )
         return (
-            f"该股票由龙虎榜净买入策略筛选：当日龙虎榜净买入额（top_list 汇总口径，含全部上榜营业部）"
-            f"{net_wan} 万元。\n"
-            f"口径说明：本策略仅使用龙虎榜汇总数据，未取得机构专用席位标识（top_inst 席位明细未参与选股），"
-            f"无法确认该笔净买入是否来自机构——不得认定为机构行为，也不得据此排除机构参与。\n"
-            f"请评估该笔净买入的性质：是持续性配置资金介入，还是上榜营业部短线对倒/接力？\n"
-            f"重点核对：净买入金额相对流通市值的占比是否足以形成支撑；"
-            f"上榜原因（涨跌幅/换手率异动）是否说明该股已处于情绪高位；"
-            f"若净买入额缺失（N/A），或 <market_data> 中机构席位明细显示净卖出对倒，"
-            f"请直接 reject 或降低 confidence 并计入 uncertainty_factors。"
+            header + "口径说明：本策略仅使用龙虎榜汇总数据，未取得机构专用席位标识（top_inst 席位明细未参与选股），"
+            "无法确认该笔净买入是否来自机构——不得认定为机构行为，也不得据此排除机构参与。\n"
+            "请评估该笔净买入的性质：是持续性配置资金介入，还是上榜营业部短线对倒/接力？\n"
+            "重点核对：净买入金额相对流通市值的占比是否足以形成支撑；"
+            "上榜原因（涨跌幅/换手率异动）是否说明该股已处于情绪高位；"
+            "若净买入额缺失（N/A），或 <market_data> 中机构席位明细显示净卖出对倒，"
+            "请直接 reject 或降低 confidence 并计入 uncertainty_factors。"
         )
 
     def _filter_logic(self, lf: pl.LazyFrame, context: StrategyContext) -> pl.LazyFrame:
@@ -357,18 +437,65 @@ class InstitutionalStrategy(PolarsBaseStrategy):
             return lf.head(0)
 
         try:
-            top_lf = pl.from_pandas(lhb).lazy()
-            # D2-M5: 保留 base 全部基础快照列（screening_history 需要完整快照）。
-            # 右表仅保留 join 键与业务列 net_amount，避免 name/close/amount 等重名列
-            # 污染快照语义；base 全列天然含 circ_mv，get_ai_context 可直接读取。
-            top_lf = top_lf.select(["ts_code", "net_amount"])
-
             # DATA-02: net_amount 列单位为元（TOP_LIST_NET_AMOUNT_UNIT），参数 inst_net_min 单位为万，
             # 换算到数据单位（元）再比较，修复 10000 倍单位错位；未知单位抛 StrategyParamError（catch→空）。
             net_threshold = threshold_in_data_unit(lhb, "net_amount", TOP_LIST_NET_AMOUNT_UNIT, target_net, "wan_cny")
 
+            # D3-04: 先按 reason 标注统计窗口，再按 ts_code 聚合为一股一行。
+            if "reason" in lhb.columns:
+                windows = lhb["reason"].map(classify_lhb_reason_window)
+            else:
+                windows = pd.Series([LHB_WINDOW_UNKNOWN] * len(lhb), index=lhb.index)
+            windows = windows.fillna(LHB_WINDOW_UNKNOWN)
+
+            detail_by_code: dict[str, list[str]] = {}
+            single_day_net: dict[str, float] = {}
+            window_counts = {LHB_WINDOW_SINGLE_DAY: 0, LHB_WINDOW_MULTI_DAY: 0, LHB_WINDOW_UNKNOWN: 0}
+            for record in lhb.assign(_lhb_window=windows).to_dict("records"):
+                code = record.get("ts_code")
+                if code is None or (isinstance(code, float) and math.isnan(code)):
+                    continue
+                code = str(code)
+                window = str(record.get("_lhb_window") or LHB_WINDOW_UNKNOWN)
+                window_counts[window] = window_counts.get(window, 0) + 1
+                reason_text = _normalize_lhb_reason(record.get("reason"))
+                detail_by_code.setdefault(code, []).append(
+                    f"{reason_text}（{_LHB_WINDOW_LABELS[window]}，"
+                    f"净买入 {_format_lhb_net_wan(record.get('net_amount'))}）"
+                )
+                if window != LHB_WINDOW_SINGLE_DAY:
+                    continue
+                row_net = safe_float(record.get("net_amount"), default=float("nan"))
+                if math.isnan(row_net):
+                    continue
+                previous = single_day_net.get(code)
+                # 同一股票同日的多条单日理由共享同一日净额，取 max 去重而不是相加。
+                if previous is None or row_net > previous:
+                    single_day_net[code] = row_net
+
+            if not single_day_net:
+                # 有龙虎榜记录却无任何「单日窗口」记录：不做阈值比较（R21：未知窗口不冒充单日），
+                # 但留下可诊断告警，避免把「窗口无法判定」误读为「无匹配」。
+                if any(window_counts.values()):
+                    logger.warning(
+                        "[%s] No single-day-window top_list records; multi_day=%d unknown=%d. "
+                        "Threshold comparison skipped to avoid window impersonation.",
+                        self.name,
+                        window_counts.get(LHB_WINDOW_MULTI_DAY, 0),
+                        window_counts.get(LHB_WINDOW_UNKNOWN, 0),
+                    )
+                return lf.head(0)
+
+            aggregated = pd.DataFrame(
+                {
+                    "ts_code": list(single_day_net.keys()),
+                    "net_amount": list(single_day_net.values()),
+                    "lhb_reason_detail": ["\n".join(detail_by_code[code]) for code in single_day_net],
+                }
+            )
             return (
-                top_lf.filter(pl.col("net_amount").is_not_null())
+                pl.from_pandas(aggregated)
+                .lazy()
                 .filter(pl.col("net_amount") > net_threshold)
                 .join(lf, on="ts_code", how="inner")
                 .sort("net_amount", descending=True)

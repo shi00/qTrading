@@ -33,11 +33,15 @@ import pytest
 
 from data.persistence.quality_gate import QualityTier
 from strategies.market import (
+    LHB_WINDOW_MULTI_DAY,
+    LHB_WINDOW_SINGLE_DAY,
+    LHB_WINDOW_UNKNOWN,
     BlockTradeStrategy,
     InstitutionalStrategy,
     NorthboundFlowStrategy,
     NorthboundHoldingStrategy,
     VolumeBreakoutStrategy,
+    classify_lhb_reason_window,
 )
 from utils.thread_pool import ThreadPoolManager
 
@@ -441,6 +445,7 @@ class TestInstitutionalStrategy:
             {
                 "ts_code": ["000001.SZ", "000002.SZ"],
                 "net_amount": [50000000.0, 10000000.0],  # 元: 5000万 / 1000万; 1000万 < 3000万(3e7元) 不入选
+                "reason": ["日涨幅偏离值达到7%的前五只证券", "日换手率达到20%的前五只证券"],
             }
         )
         lhb_df.attrs["column_units"] = {"net_amount": "yuan"}
@@ -521,6 +526,7 @@ class TestInstitutionalStrategy:
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
                 "net_amount": [50000000.0, 10000000.0, 40000000.0],  # 元；阈值 3000万=3e7元
+                "reason": ["日涨幅偏离值达到7%的前五只证券"] * 3,
             }
         )
         lhb_df.attrs["column_units"] = {"net_amount": "yuan"}
@@ -528,6 +534,140 @@ class TestInstitutionalStrategy:
         result = strategy._filter_logic(lf, {"top_list": lhb_df, "params": {"inst_net_min": 3000}}).collect()
         # 仅 > 3e7 元入选，且按 net_amount 降序：5000万 > 4000万
         assert result["ts_code"].to_list() == ["000001.SZ", "000003.SZ"]
+
+    @staticmethod
+    def _institutional_base() -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "name": ["A", "B"],
+                "industry_sw_l2": ["x", "y"],
+                "pe_ttm": [10.0, 20.0],
+                "total_mv": [100.0, 200.0],
+                "circ_mv": [80.0, 180.0],
+            }
+        )
+
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [
+            ("日涨幅偏离值达到7%的前五只证券", LHB_WINDOW_SINGLE_DAY),
+            ("日换手率达到20%的前五只证券", LHB_WINDOW_SINGLE_DAY),
+            ("有价格涨跌幅限制的日收盘价格涨幅达到15%的前五只证券", LHB_WINDOW_SINGLE_DAY),
+            ("无价格涨跌幅限制的证券", LHB_WINDOW_SINGLE_DAY),
+            ("连续三个交易日内，涨幅偏离值累计达到20%的证券", LHB_WINDOW_MULTI_DAY),
+            ("严重异常期间日收盘价格涨幅偏离值累计达到100%的证券", LHB_WINDOW_MULTI_DAY),
+            (None, LHB_WINDOW_UNKNOWN),
+            ("", LHB_WINDOW_UNKNOWN),
+            (float("nan"), LHB_WINDOW_UNKNOWN),
+            ("某未知上榜理由", LHB_WINDOW_UNKNOWN),
+        ],
+    )
+    def test_classify_lhb_reason_window(self, reason, expected) -> None:
+        """D3-04：多日标记优先，未知理由不得被归为单日窗口（R21）。"""
+        assert classify_lhb_reason_window(reason) == expected
+
+    def test_same_stock_multiple_single_day_reasons_one_row_and_not_summed(self) -> None:
+        """D3-04：同股同日多条单日理由 → 一股一行，净额取 max 而非相加。"""
+        strategy = InstitutionalStrategy()
+        lhb_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ"],
+                "net_amount": [50000000.0, 50000000.0, 40000000.0],
+                "reason": [
+                    "日涨幅偏离值达到7%的前五只证券",
+                    "日换手率达到20%的前五只证券",
+                    "日涨幅偏离值达到7%的前五只证券",
+                ],
+            }
+        )
+        lhb_df.attrs["column_units"] = {"net_amount": "yuan"}
+        lf = pl.from_pandas(self._institutional_base()).lazy()
+        result = strategy._filter_logic(lf, {"top_list": lhb_df, "params": {"inst_net_min": 3000}}).collect()
+
+        assert result["ts_code"].to_list().count("000001.SZ") == 1
+        row = result.filter(pl.col("ts_code") == "000001.SZ").to_dicts()[0]
+        assert row["net_amount"] == 50000000.0
+        detail = row["lhb_reason_detail"]
+        assert "日涨幅偏离值达到7%的前五只证券" in detail
+        assert "日换手率达到20%的前五只证券" in detail
+        assert detail.count("单日窗口") == 2
+
+    def test_multi_day_only_stock_excluded(self) -> None:
+        """D3-04：仅多日累计记录的股票不参与当日净额阈值比较。"""
+        strategy = InstitutionalStrategy()
+        lhb_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                # 三日累计净额超阈值，但口径不是「当日」，不得据此选股。
+                "net_amount": [100000000.0],
+                "reason": ["连续三个交易日内，涨幅偏离值累计达到20%的证券"],
+            }
+        )
+        lhb_df.attrs["column_units"] = {"net_amount": "yuan"}
+        lf = pl.from_pandas(self._institutional_base()).lazy()
+        result = strategy._filter_logic(lf, {"top_list": lhb_df, "params": {"inst_net_min": 3000}}).collect()
+
+        assert result.height == 0
+
+    def test_unknown_window_only_stock_excluded(self) -> None:
+        """D3-04 / R21：窗口无法识别的记录不冒充单日窗口参与阈值比较。"""
+        strategy = InstitutionalStrategy()
+        lhb_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "net_amount": [100000000.0],
+                "reason": ["某未知上榜理由"],
+            }
+        )
+        lhb_df.attrs["column_units"] = {"net_amount": "yuan"}
+        lf = pl.from_pandas(self._institutional_base()).lazy()
+        result = strategy._filter_logic(lf, {"top_list": lhb_df, "params": {"inst_net_min": 3000}}).collect()
+
+        assert result.height == 0
+
+    def test_missing_reason_column_not_treated_as_single_day(self) -> None:
+        """D3-04 / R21：缺 reason 列时窗口无法判定，不得退化为单日窗口选股。"""
+        strategy = InstitutionalStrategy()
+        lhb_df = pd.DataFrame({"ts_code": ["000001.SZ"], "net_amount": [100000000.0]})
+        lhb_df.attrs["column_units"] = {"net_amount": "yuan"}
+        lf = pl.from_pandas(self._institutional_base()).lazy()
+        result = strategy._filter_logic(lf, {"top_list": lhb_df, "params": {"inst_net_min": 3000}}).collect()
+
+        assert result.height == 0
+
+    def test_mixed_window_keeps_single_day_and_discloses_multi_day(self) -> None:
+        """D3-04：单日+多日混合时按单日净额入选，AI 上下文披露多日记录且不冒充当日。"""
+        strategy = InstitutionalStrategy()
+        lhb_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ", "000001.SZ"],
+                "net_amount": [50000000.0, -10000000.0, float("nan")],
+                "reason": [
+                    "日涨幅偏离值达到7%的前五只证券",
+                    "连续三个交易日内，涨幅偏离值累计达到20%的证券",
+                    "连续三个交易日内，跌幅偏离值累计达到20%的证券",
+                ],
+            }
+        )
+        lhb_df.attrs["column_units"] = {"net_amount": "yuan"}
+        lf = pl.from_pandas(self._institutional_base()).lazy()
+        result = strategy._filter_logic(lf, {"top_list": lhb_df, "params": {"inst_net_min": 3000}}).collect()
+
+        row = result.filter(pl.col("ts_code") == "000001.SZ").to_dicts()[0]
+        assert row["net_amount"] == 50000000.0
+        assert "多日累计窗口" in row["lhb_reason_detail"]
+        # 多日累计净额缺失时展示 N/A，不伪装成 0（R21）。
+        assert "N/A" in row["lhb_reason_detail"]
+
+        ai_text = strategy.get_ai_context(row)
+        assert "当日单日窗口龙虎榜净买入额" in ai_text
+        assert "5000.0 万元" in ai_text
+        assert "多日累计窗口" in ai_text
+        assert "不与单日净额相加" in ai_text
+        assert "未取得机构专用席位标识" in ai_text
+        # 多日累计净额不得被表述为当日净买入额
+        assert "当日龙虎榜净买入额" not in ai_text
 
     def test_get_parameters_returns_one_param(self) -> None:
         strategy = InstitutionalStrategy()

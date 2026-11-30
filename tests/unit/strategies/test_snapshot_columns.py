@@ -102,6 +102,7 @@ def _make_right_df(key: str) -> pd.DataFrame:
                 "turnover_rate": [1.5, 0.9],
                 "amount": [6.0e8, 2.4e8],
                 "net_amount": [5.0e7, 1.0e7],  # 元: 5000万 / 1000万(低于默认阈值3000万)
+                "reason": ["日涨幅偏离值达到7%的前五只证券", "日换手率达到20%的前五只证券"],
             }
         )
         df.attrs["column_units"] = {"net_amount": "yuan"}
