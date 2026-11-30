@@ -53,7 +53,7 @@ dependencies = [
     "sqlparse>=0.6.0",
     "litellm>=1.111.0,<1.112",  # Security: GHSA-7hp6-4w63-5g45 / CVE-2026-114612 (internal_user 伪造 admin 凭据提权至 proxy_admin，并可经 MCP stdio 执行命令) fixed in 1.102.2（1.111.0 已覆盖）；1.111.0 放宽 filelock>=3.16.1,<5 与 openai<4，解除 1.104+ 与项目 filelock>=4.2.4（CVE-2026-112940/112913/112907 于 4.2.1 修复）的硬冲突，并补齐 400+ 新模型 cost_per_token 计价；<1.112: 锁定本轮解封回归基线
     "openai>=2.20.0,<4",  # 直接编码依赖（litellm_client.py 的 per-call AsyncOpenAI/AsyncAzureOpenAI 注入）；显式声明避免仅由 litellm 传递引入，与 litellm 1.111.0 的 openai<4 解封范围一致
-    "llama-cpp-python>=0.3.36",  # PyPI 0.3.x 仅发源码包（无 win_amd64 轮子），CI 由 windows-latest 的 MSVC/CMake 源码构建；0.3.36 与 0.3.35 构建路径一致
+    "llama-cpp-python>=0.3.38",  # PyPI 0.3.x 仅发源码包（无 win_amd64 轮子），CI 由 windows-latest 的 MSVC/CMake 源码构建；0.3.38 沿用 0.3.36 起的 scikit-build-core wheel.py-api="py3"（py3-none-win_amd64 stable-ABI）构建路径
     "apscheduler>=3.11.3",
     "tzdata>=2026.6",
     "python-dotenv>=1.2.4",
