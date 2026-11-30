@@ -112,9 +112,9 @@
 
 | 例外 | 对应条款 | 现状说明 | 修复方向 / 复查触发条件 |
 |------|---------|---------|------------------------|
-| 表格键盘遍历降级（`ui/components/virtual_table.py`） | §2.4 键盘路径 | Flet 无表格 focus/grid 键盘遍历（无 Focus 控件、DataTable 无 on_key、KeyboardListener 无 focus 遍历），键盘用户无方向键导航 | 复查触发：Flet 升级提供表格 focus/grid 能力，或 KeyboardListener 组合方案经 E2E 验证可行（与 `virtual_table.py` 的 `# NOTE(lazy:)` 语义一致） |
+| 表格键盘遍历降级（`ui/components/datatable2_table.py`） | §2.4 键盘路径 | Flet 无表格 focus/grid 键盘遍历（无 Focus 控件、DataTable 无 on_key、KeyboardListener 无 focus 遍历），键盘用户无方向键导航 | 复查触发：Flet 升级提供表格 focus/grid 能力，或 KeyboardListener 组合方案经 E2E 验证可行（与 `datatable2_table.py` 的 `# NOTE(lazy:)` 语义一致） |
 | 滑块数值输入框（`ui/components/slider_input.py`） | §2.1 Label 关联（持久 label） | 仅设置 `tooltip=semantic_name` 提供可访问名称，**未设置持久 `label=`**；结构契约测试接受 `tooltip=`，故扫描不报红，但未满足本条款的持久视觉标签要求 | 修复方向：补持久 `label=`（或经批准的等价视觉标签方案）并同步结构测试；复查触发：组件下一次变更、可访问性 audit 或真实读屏实测前 |
-| 排序指示语义（`ui/components/virtual_table.py` 排序指示） | §2.1 Label 关联 | 已修复（债表 M12-020）：可见排序指示改用 `ft.Icon(ft.Icons.ARROW_UPWARD)` / `ft.Icon(ft.Icons.ARROW_DOWNWARD)`，不再依赖字体字形；读屏语义由 `Text.semantics_label` 的文字文案（`table_sort_asc` / `table_sort_desc`）承载，E2E 朗读锚点已迁移为语义文案断言 | 已落地/复核通过（由 `tests/unit/ui/test_virtual_table_body.py` 结构契约守护）；复查触发：排序指示再次变更或可访问性 audit 时 |
+| 排序指示语义（`ui/components/datatable2_table.py` 排序指示） | §2.1 Label 关联 | 已修复（债表 M12-020）：可见排序指示改用 `ft.Icon(ft.Icons.ARROW_UPWARD)` / `ft.Icon(ft.Icons.ARROW_DOWNWARD)`，不再依赖字体字形；读屏语义由 `Text.semantics_label` 的文字文案（`table_sort_asc` / `table_sort_desc`）承载，E2E 朗读锚点已迁移为语义文案断言 | 已落地/复核通过（由 `tests/unit/ui/test_datatable2_table.py` 结构契约守护）；复查触发：排序指示再次变更或可访问性 audit 时 |
 
 > 已修复项（检视报告 F08，2026-10）：`watchlist_add_dialog.py` 搜索框与 `system_tab.py` no_proxy 输入框补持久 `label=`、已移除的 `llm_config_panel.py` 确认 Checkbox 补 `semantics_label=`，已移出例外。`slider_input.py` 数值 TextField 仅补 `tooltip=`，具备可访问名称但未满足 §2.1 持久 label 要求，仍按上表登记例外。`test_accessibility_contract.py` 的 TextField/Checkbox 扫描已常态化守护（其判据是「可访问名称」，不等于持久 label），无其他例外条目。真实读屏（Narrator/NVDA）实测尚未执行，控件名称语义以结构契约测试为准。
 

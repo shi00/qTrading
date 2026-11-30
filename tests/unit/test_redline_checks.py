@@ -2056,7 +2056,7 @@ class TestRNoBareFtColorsPureFunction:
     def test_hasattr_hex_fallback_warning(self):
         """OBS-6: ``X if hasattr(...) else '#888888'`` 模式 → warning (不阻断)."""
         code = "color = AppColors.TEXT_TERTIARY if hasattr(AppColors, 'TEXT_TERTIARY') else '#888888'\n"
-        errs, warns = self._check(code, self._ui_path("ui/components/virtual_table.py"))
+        errs, warns = self._check(code, self._ui_path("ui/components/datatable2_table.py"))
         assert errs == []
         assert len(warns) == 1
         assert "hasattr + hex fallback" in warns[0]

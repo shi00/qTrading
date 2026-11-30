@@ -161,10 +161,13 @@ flet==1.1.4
     #   astockscreener (pyproject.toml)
     #   flet-charts
     #   flet-code-editor
+    #   flet-datatable2
     #   flet-desktop
 flet-charts==1.1.4
     # via astockscreener (pyproject.toml)
 flet-code-editor==1.1.4
+    # via astockscreener (pyproject.toml)
+flet-datatable2==1.1.4
     # via astockscreener (pyproject.toml)
 flet-desktop==1.1.4
     # via astockscreener (pyproject.toml)

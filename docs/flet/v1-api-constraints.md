@@ -284,7 +284,7 @@ def ScreenerView():
 **当前无登记例外**。原 3 处存量受控垫片与 6 处同型守卫已全部清除（新代码禁止新增，新增须在此登记）：
 
 - 原 3 处存量受控垫片（均为 `hasattr`/`getattr` 双路径取值回退）：
-  - `ui/components/virtual_table.py::_make_drag_update_handler`、`ui/components/resizable_splitter.py::_on_drag_update` — 拖拽增量回退 `local_delta.x`，已随 R13 拖拽增量收敛删除（`DragUpdateEvent.primary_delta` 为 `Optional[float]`，仅保留 `is not None else 0.0` 空值保护）。
+  - `ui/components/datatable2_table.py::_make_drag_update_handler`、`ui/components/resizable_splitter.py::_on_drag_update` — 拖拽增量回退 `local_delta.x`，已随 R13 拖拽增量收敛删除（`DragUpdateEvent.primary_delta` 为 `Optional[float]`，仅保留 `is not None else 0.0` 空值保护）。
   - `ui/components/_markdown_safe.py::_show_blocked_toast` — `page.show_toast` 动态挂载守卫，已随 `page.show_toast` → `ToastManager.show()` 迁移删除。
 - 原 6 处同型守卫：`hasattr(page, ...)` 4 处（`ui/views/settings_view.py::_show_snack_impl`、`ui/views/onboarding_wizard.py::_show_snack`、`ui/components/config_panels/backup_restore_panel.py::_pick_and_restore`、`ui/components/_markdown_safe.py::safe_open_url`）与 `getattr(page, "show_toast", None)` 2 处（`ui/views/watchlist_view.py`、`ui/views/screener_view.py` 的 `_safe_show_toast`，已改名为 `_show_toast`）均已删除。
 - 清除后对账（在 `ui/` 下复跑 `grep -rn` 可自证）：`grep -rn 'getattr(page, "show_toast"' ui/` 0 命中；`grep -rn "hasattr(page" ui/` 仅 1 处、`grep -rn "getattr(page" ui/` 仅 2 处，且这 3 处**均不属于**本节定义的 V0→V1 兼容垫片（非 `hasattr`/`getattr` 双路径取值回退，故不登记为例外）：

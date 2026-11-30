@@ -177,8 +177,11 @@ class TestScreenerViewContract:
         assert "ResizableSplitter(" in _code_source(), "必须函数调用 ResizableSplitter"
 
     def test_consumes_paginated_table(self):
-        """DoD: 必须函数调用消费 PaginatedTable (props 推送)。"""
-        assert "PaginatedTable(" in _code_source(), "必须函数调用 PaginatedTable"
+        """DoD: 必须函数调用消费 PaginatedTable (props 推送, P3 Task 9 迁移至 datatable2 适配层)。"""
+        code = _code_source()
+        assert "PaginatedTable(" in code, "必须函数调用 PaginatedTable"
+        assert "from ui.components.datatable2_table import" in code, "必须从 datatable2_table 适配层导入"
+        assert "from ui.components.virtual_table import" not in code, "不得再从 virtual_table 导入"
 
     def test_consumes_stock_detail_dialog(self):
         """DoD: 必须函数调用消费 StockDetailDialog (props 推送)。"""

@@ -1,6 +1,6 @@
 {
   "version": 2,
-  "total": 1042,
+  "total": 1041,
   "entries": [
     {
       "file": "integration/test_config_panels.py",
@@ -3935,13 +3935,6 @@
       "type": "weak_raises_only",
       "detail": "pytest.raises 后无进一步断言",
       "source_line": "        with pytest.raises(FrozenInstanceError):"
-    },
-    {
-      "file": "unit/ui/test_virtual_table.py",
-      "line": 278,
-      "type": "weak_raises_only",
-      "detail": "pytest.raises 后无进一步断言",
-      "source_line": "        with pytest.raises(RuntimeError):"
     },
     {
       "file": "unit/utils/test_config_handler.py",

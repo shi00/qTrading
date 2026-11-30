@@ -128,11 +128,11 @@ class ContrastPair(NamedTuple):
 #   背景建模（消费盘点结论）：
 #   - 业务状态/涨跌正文的真实背景 = SURFACE / CARD_BG（面板/卡片/Toast/列表行/DataTable
 #     默认行；4 主题下两 token 同值，仍显式分别验收以防未来分化）。
-#   - virtual_table 的涨跌单元格（_TREND_COLS，13px 正文）直接使用 UP_RED/DOWN_GREEN，
+#   - datatable2_table 的涨跌单元格（_TREND_COLS，13px 正文）直接使用 UP_RED/DOWN_GREEN，
 #     行底色由 AppStyles.data_table_row 在 TABLE_ROW_ODD / TABLE_ROW_EVEN /
 #     TABLE_ROW_HOVER 之间切换，故涨跌色必须同时在这三种真实行底色上按正文 4.5 验收
 #     （原注释曾误称业务色无 EVEN 行消费场景，掩盖了该缺陷）。
-#   - SUCCESS/WARNING/INFO 在 virtual_table 单元格中无消费（单元格中性正文用
+#   - SUCCESS/WARNING/INFO 在 datatable2_table 单元格中无消费（单元格中性正文用
 #     TABLE_CELL_TEXT / TABLE_CELL_NUMERIC），故不配置三者 × 行底色色对。
 #
 #   已知覆盖边界（如实披露，不扩大为整应用 WCAG AA 认证）：
@@ -163,7 +163,7 @@ _CONTRAST_PAIRS: list[ContrastPair] = [
     ContrastPair("UP_RED", "CARD_BG", _THRESHOLD_TEXT, "text"),
     ContrastPair("DOWN_GREEN", "SURFACE", _THRESHOLD_TEXT, "text"),
     ContrastPair("DOWN_GREEN", "CARD_BG", _THRESHOLD_TEXT, "text"),
-    # 涨跌文字在 virtual_table 交替行 / hover 行底色上的真实消费（_build_cells 涨跌列）
+    # 涨跌文字在 datatable2_table 交替行 / hover 行底色上的真实消费（_build_cell_content 涨跌列）
     ContrastPair("UP_RED", "TABLE_ROW_ODD", _THRESHOLD_TEXT, "text"),
     ContrastPair("UP_RED", "TABLE_ROW_EVEN", _THRESHOLD_TEXT, "text"),
     ContrastPair("UP_RED", "TABLE_ROW_HOVER", _THRESHOLD_TEXT, "text"),
