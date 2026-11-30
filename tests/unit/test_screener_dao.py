@@ -974,6 +974,26 @@ class TestScreenerDaoMarkReviewTerminal:
         # 单条失败不抛：整批失败由 ReviewManager._batch_mark_terminal 逐条降级兜底。
         await dao.mark_review_terminal(1, REVIEW_STATUS_STALE_UNRESOLVED)
 
+    @pytest.mark.asyncio
+    async def test_missing_table_metadata_returns_early(self):
+        """screening_history 未注册于 metadata → 记错误并安全返回，不执行 SQL。"""
+        dao, mock_conn = self._make_dao_with_conn()
+        with patch("data.persistence.daos.screener_dao.Base") as mock_base:
+            mock_base.metadata.tables.get.return_value = None
+            await dao.mark_review_terminal(1, REVIEW_STATUS_STALE_UNRESOLVED)
+        mock_conn.execute.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_clear_numeric_clears_t5_values(self):
+        """B 类被停牌证据推翻时，t5_pct/t5_price/alpha/index_pct 一并置 NULL（R21）。"""
+        dao, mock_conn = self._make_dao_with_conn()
+        await dao.mark_review_terminal(1, REVIEW_STATUS_SUSPENDED_AT_T5, clear_numeric=True)
+        stmt = mock_conn.execute.call_args.args[0]
+        params = stmt.compile().params
+        for col in ("t5_pct", "t5_price", "alpha", "index_pct"):
+            assert col in params
+            assert params[col] is None
+
 
 class TestQuoteDaoGetSuspendFlags:
     """D3-10: 停牌证据按「股票 × 交易日」返回集合。"""
@@ -1005,6 +1025,13 @@ class TestQuoteDaoGetSuspendFlags:
         dao._read_db_select = AsyncMock()
         assert await dao.get_suspend_flags([], []) == set()
         dao._read_db_select.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_empty_result_returns_empty_set(self):
+        """查询无命中（空表）→ 空集，不得把空表当「全员停牌」。"""
+        dao = QuoteDao(MagicMock())
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        assert await dao.get_suspend_flags(["000001.SZ"], [datetime.date(2024, 6, 17)]) == set()
 
 
 class TestScreenerDaoSaveScreeningResults:
