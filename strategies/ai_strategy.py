@@ -2,9 +2,10 @@ import logging
 
 import pandas as pd
 
+from core.i18n import Message
 from data.persistence.quality_gate import QualityTier, require_quality
 from strategies.ai_mixin import AIStrategyMixin
-from strategies.utils import StrategyContext, filter_exclude_delisting
+from strategies.utils import StrategyContext, filter_exclude_delisting, filter_exclude_st
 from strategies.base_strategy import BaseStrategy, register_strategy
 from utils.config_handler import ConfigHandler
 from utils.log_decorators import PerfThreshold, log_async_operation
@@ -51,6 +52,14 @@ class AISelectionStrategy(BaseStrategy, AIStrategyMixin):
         if df is None or df.empty:
             logger.warning("[AIStrategy] No data provided in context")
             return pd.DataFrame()
+
+        # D3-03: 与 PolarsBaseStrategy._apply_exclude_st 同源，补策略层 ST 排除——此前
+        # ai_active 仅排除退市整理期，回测/独立调用（data_provider 仅按 is_tradable 过滤）
+        # 下 exclude_st 在策略层失效。顺序与 Polars 基类一致（先 ST 后退市）；无 is_st 列
+        # 时原样返回（向后兼容）；NULL 未知保留不排除（R21）。排除数经既有 warnings 通道上报。
+        df, excluded_st = filter_exclude_st(df, context)
+        if excluded_st:
+            context.setdefault("warnings", []).append(Message("strategy_excluded_st", {"count": excluded_st}))
 
         # G2（review09-24-dim01-major01 复核）: ai_active 继承 BaseStrategy、不走 Polars 基类，
         # 此前 filter() 未接线退市整理期排除——回测路径（data_provider 仅按 is_tradable 过滤）
