@@ -240,6 +240,7 @@ _MONEY_PARAM_BOUNDARY_CASES = [
                 {
                     "ts_code": ["000001.SZ", "000002.SZ"],
                     "net_amount": [29_999_999, 30_000_001],
+                    "reason": ["日涨幅偏离值达到7%的前五只证券"] * 2,
                 }
             ),
         ),
