@@ -367,6 +367,86 @@ class TestAISelectionStrategyExcludeDelisting:
         assert any(m.key == "strategy_excluded_delisting" and m.params == {"count": 1} for m in warnings)
 
 
+class TestAISelectionStrategyExcludeSt:
+    """D3-03: ai_active 与 PolarsBaseStrategy 同源排除 ST/*ST（回测/独立调用口径）。"""
+
+    @staticmethod
+    def _df(is_st):
+        return pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "600999.SS"],
+                "name": ["平安银行", "*ST 某某", "某某股份"],
+                "pe_ttm": [15.0, 20.0, 8.0],
+                "turnover_rate": [5.0, 6.0, 9.0],
+                "is_st": is_st,
+                "pct_chg": [2.0, 3.0, -1.0],
+            }
+        )
+
+    @pytest.mark.asyncio
+    @patch("strategies.ai_mixin.AIService")
+    @patch("strategies.ai_strategy.ConfigHandler")
+    async def test_filter_excludes_st_and_reports_warning(self, mock_ch, mock_ai_cls):
+        """is_st=True 的股票必须被 ai_active 排除，并经 warnings 上报排除数量。"""
+        mock_ch.get_ai_max_candidates.return_value = 10
+        mock_ch.get_strategy_min_turnover.return_value = 1.0
+        mock_ai_cls.return_value.is_cloud_available.return_value = False
+        s = AISelectionStrategy()
+        context = {"screening_data": self._df([False, True, False]), "data_processor": _make_dp()}
+        result = await s.filter(context)
+        assert "000002.SZ" not in result["ts_code"].tolist(), "风险警示股必须被 ai_active 排除"
+        assert set(result["ts_code"].tolist()) == {"000001.SZ", "600999.SS"}
+        warnings = context.get("warnings", [])
+        assert any(m.key == "strategy_excluded_st" and m.params == {"count": 1} for m in warnings)
+
+    @pytest.mark.asyncio
+    @patch("strategies.ai_mixin.AIService")
+    @patch("strategies.ai_strategy.ConfigHandler")
+    async def test_filter_null_is_st_kept_as_unknown(self, mock_ch, mock_ai_cls):
+        """NULL is_st 为未知：保留且不计入排除（R21，不得当作非 ST 宣称已判定）。"""
+        mock_ch.get_ai_max_candidates.return_value = 10
+        mock_ch.get_strategy_min_turnover.return_value = 1.0
+        mock_ai_cls.return_value.is_cloud_available.return_value = False
+        s = AISelectionStrategy()
+        context = {"screening_data": self._df([False, None, False]), "data_processor": _make_dp()}
+        result = await s.filter(context)
+        assert "000002.SZ" in result["ts_code"].tolist()
+        assert not any(m.key == "strategy_excluded_st" for m in context.get("warnings", []))
+
+    @pytest.mark.asyncio
+    @patch("strategies.ai_mixin.AIService")
+    @patch("strategies.ai_strategy.ConfigHandler")
+    async def test_filter_without_is_st_column_keeps_all(self, mock_ch, mock_ai_cls):
+        """无 is_st 列（旧数据源/测试构造）时原样返回，保持向后兼容。"""
+        mock_ch.get_ai_max_candidates.return_value = 10
+        mock_ch.get_strategy_min_turnover.return_value = 1.0
+        mock_ai_cls.return_value.is_cloud_available.return_value = False
+        s = AISelectionStrategy()
+        df = self._df([False, True, False]).drop(columns=["is_st"])
+        context = {"screening_data": df, "data_processor": _make_dp()}
+        result = await s.filter(context)
+        assert set(result["ts_code"].tolist()) == {"000001.SZ", "000002.SZ", "600999.SS"}
+        assert not any(m.key == "strategy_excluded_st" for m in context.get("warnings", []))
+
+    @pytest.mark.asyncio
+    @patch("strategies.ai_mixin.AIService")
+    @patch("strategies.ai_strategy.ConfigHandler")
+    async def test_filter_respects_exclude_st_context_override(self, mock_ch, mock_ai_cls):
+        """context["exclude_st"]=False（用户关闭）时保留 ST 行。"""
+        mock_ch.get_ai_max_candidates.return_value = 10
+        mock_ch.get_strategy_min_turnover.return_value = 1.0
+        mock_ai_cls.return_value.is_cloud_available.return_value = False
+        s = AISelectionStrategy()
+        context = {
+            "screening_data": self._df([False, True, False]),
+            "data_processor": _make_dp(),
+            "exclude_st": False,
+        }
+        result = await s.filter(context)
+        assert "000002.SZ" in result["ts_code"].tolist()
+        assert not any(m.key == "strategy_excluded_st" for m in context.get("warnings", []))
+
+
 class TestAISelectionStrategyGetAiContext:
     @patch("strategies.ai_strategy.ConfigHandler")
     def test_get_ai_context(self, mock_ch):

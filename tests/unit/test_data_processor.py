@@ -1382,9 +1382,11 @@ class TestDataProcessorPrepareScreeningContext:
 
     @pytest.mark.asyncio
     async def test_exclude_st_fills_unknown_from_current_snapshot(self):
-        """D12-002: 实盘 as_of=当前快照——is_st 未知（NULL）时用当前快照名称补齐，实盘口径不变。"""
+        """D12-002/D3-03: 实盘（不传 trade_date）is_st 未知时用当前快照名称补齐，实盘口径不变。"""
         dp = _make_dp()
         dp._quality_tier = 3
+        # 实盘入口不传 trade_date：交易日历给出最新收盘日，即当前快照 as-of。
+        dp.trade_calendar.get_latest_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         # DS-05: screening_data 由 fundamental_screening_data 派生，mock 源统一在 fundamental。
         dp.cache.screener_dao.get_fundamental_screening_data = AsyncMock(
             return_value=pd.DataFrame(
@@ -1403,9 +1405,74 @@ class TestDataProcessorPrepareScreeningContext:
         dp.cache.quote_dao.get_moneyflow = AsyncMock(return_value=None)
         dp.cache.quote_dao.get_top_list = AsyncMock(return_value=None)
         dp.cache.quote_dao.get_block_trade = AsyncMock(return_value=None)
-        result = await dp.prepare_screening_context(trade_date="20240614", exclude_st=True)
+        result = await dp.prepare_screening_context(exclude_st=True)
         assert list(result["screening_data"]["ts_code"]) == ["000002.SZ"]
         assert result["_diagnostics"].get("st_excluded") == 1
+        assert result["_diagnostics"].get("st_snapshot_backfilled") == 2
+        assert result["_diagnostics"].get("is_snapshot_as_of") is True
+
+    @pytest.mark.asyncio
+    async def test_fundamental_data_is_st_backfilled_on_live_snapshot(self):
+        """D3-03: 实盘快照日 fundamental_screening_data 的 is_st 也须补齐（基本面策略消费面）。"""
+        dp = _make_dp()
+        dp._quality_tier = 3
+        dp.trade_calendar.get_latest_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+        dp.cache.screener_dao.get_fundamental_screening_data = AsyncMock(
+            return_value=pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                    "trade_date": ["20240614", "20240614", "20240614"],
+                    "is_tradable": [True, True, True],
+                    "close": [10.0, 11.0, 12.0],
+                    "is_st": [None, None, False],
+                    "is_st_current_snapshot": [True, False, False],
+                }
+            )
+        )
+        dp.cache.quote_dao.get_northbound = AsyncMock(return_value=None)
+        dp.cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=None)
+        dp.cache.quote_dao.get_moneyflow = AsyncMock(return_value=None)
+        dp.cache.quote_dao.get_top_list = AsyncMock(return_value=None)
+        dp.cache.quote_dao.get_block_trade = AsyncMock(return_value=None)
+        result = await dp.prepare_screening_context()
+        fundamental = result["fundamental_screening_data"]
+        assert fundamental["is_st"].tolist() == [True, False, False]
+        assert str(fundamental["is_st"].dtype) == "boolean"
+        assert list(result["screening_data"]["ts_code"]) == ["000002.SZ", "000003.SZ"]
+        assert result["_diagnostics"].get("st_snapshot_backfilled") == 2
+        assert result["_diagnostics"].get("st_unknown_rows") == 0
+
+    @pytest.mark.asyncio
+    async def test_historical_trade_date_keeps_unknown_st_without_snapshot(self, caplog):
+        """D3-03/R24: 显式历史 as-of 不得用当前快照冒充，未知 ST 保留 NULL 并告警。"""
+        dp = _make_dp()
+        dp._quality_tier = 3
+        dp.cache.screener_dao.get_fundamental_screening_data = AsyncMock(
+            return_value=pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ", "000002.SZ"],
+                    "trade_date": ["20240614", "20240614"],
+                    "is_tradable": [True, True],
+                    "close": [10.0, 11.0],
+                    "is_st": [None, False],
+                    "is_st_current_snapshot": [True, False],
+                }
+            )
+        )
+        dp.cache.quote_dao.get_northbound = AsyncMock(return_value=None)
+        dp.cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=None)
+        dp.cache.quote_dao.get_moneyflow = AsyncMock(return_value=None)
+        dp.cache.quote_dao.get_top_list = AsyncMock(return_value=None)
+        dp.cache.quote_dao.get_block_trade = AsyncMock(return_value=None)
+        with caplog.at_level(logging.WARNING, logger="data.data_processor"):
+            result = await dp.prepare_screening_context(trade_date="20240614")
+        # 历史日：未知行不按当前快照补成 True，也不剔除；已知 False 行保留。
+        assert list(result["screening_data"]["ts_code"]) == ["000001.SZ", "000002.SZ"]
+        assert pd.isna(result["fundamental_screening_data"]["is_st"].iloc[0])
+        assert result["_diagnostics"].get("st_unknown_rows") == 1
+        assert result["_diagnostics"].get("is_snapshot_as_of") is False
+        assert "st_snapshot_backfilled" not in result["_diagnostics"]
+        assert "current snapshot is NOT used to backfill" in caplog.text
 
     @pytest.mark.asyncio
     async def test_exclude_st_false_keeps_st_rows(self):

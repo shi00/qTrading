@@ -1375,14 +1375,17 @@ class DataProcessor(HealthCheckMixin, CalendarMixin):
 
         ``exclude_st``（默认 True）：在 is_tradable 行过滤之后、screening_data 定稿前，
         依据 SQL 派生列 is_st（as-of 名称含 ST/*ST）剔除风险警示股。is_st 为三态：name-history
-        无 as-of 覆盖行时为 NULL（未知，D12-002）；本方法仅供**实盘**入口（as_of=最新交易日/
-        当前快照，当期名称即 as-of 名称，无前视），故用 is_st_current_snapshot 补齐 NULL 后过滤，
-        实盘口径与旧行为一致；历史回放一律经 BacktestDataProvider，保留 NULL 未知并由回测结果
-        声明当期近似（R24）。ST 排除为何须在数据层
+        无 as-of 覆盖行时为 NULL（未知，D12-002）。**快照回填仅限实盘**：``trade_date is None``
+        即本方法唯一实盘入口（get_strategy_data 由 VM / nightly 无参调用），决策日=最新收盘日/
+        当前快照，当期名称即 as-of 名称（无前视），故用 is_st_current_snapshot 补齐 NULL；
+        显式传 ``trade_date`` 表示调用方指定历史 as-of（回放/回溯），严禁用当前快照冒充，
+        NULL 保持未知并告警（R21/R24）。回填在派生 screening_data **之前**完成，使
+        ``screening_data`` 与 ``fundamental_screening_data`` 共享同一口径——后者经
+        ``requires_fundamental_coverage`` 守卫被 4 个基本面策略消费，并由策略层
+        ``PolarsBaseStrategy._apply_exclude_st`` 排除（DS-04 单独处理）。ST 排除为何须在数据层
         行过滤而非 SQL WHERE：get_screening_data / get_fundamental_screening_data 透传方法
         保持签名与行为不变（回测 data_provider 直接调用它们，必须拿到含 ST 的完整数据），
-        排除仅作用于选股上下文。fundamental_screening_data 不受本参数影响（由
-        requires_fundamental_coverage 守卫消费，DS-04 单独处理）。
+        排除仅作用于选股上下文。
 
         退市整理期排除（review09-24-dim01-major01，无条件生效）：在 ST 过滤之后，依据 SQL
         派生列 is_delisting（as-of 名称含「退」或 delist_date 落在 as-of 后 N 天窗口内）剔除
@@ -1429,6 +1432,46 @@ class DataProcessor(HealthCheckMixin, CalendarMixin):
         # SQL 层 q.close IS NOT NULL 与 pandas close.notna() 判定等价，派生严格等价。
         # 查询用 context_trade_date（与下方 resolve 一致；mismatch 时 resolve 负责抛错）。
         fundamental_data = await self.get_fundamental_screening_data(context_trade_date)
+
+        # D3-03: ST 快照回填（仅实盘）。实盘入口不传 trade_date（决策日=最新收盘日/当前快照），
+        # 当前名称即 as-of 名称（无前视）；显式 trade_date 属调用方指定的历史 as-of，
+        # 不得用当前快照冒充（R24）。回填必须在派生 screening_data 之前，
+        # 使 screening_data 与 fundamental_screening_data 共享同一口径——基本面策略经
+        # _apply_exclude_st 消费后者，此前未回填导致全 NULL 时跳过排除、部分 NULL 时未知
+        # 行被当作非 ST 放行（R21）。astype("boolean") 统一为可空布尔：polars 侧得到
+        # Boolean（NULL 仍为未知），避免全 NULL object 列被推断为 String 而整体跳过排除。
+        is_snapshot_as_of = trade_date is None
+        diagnostics["is_snapshot_as_of"] = is_snapshot_as_of
+        if fundamental_data is not None and not fundamental_data.empty and "is_st" in fundamental_data.columns:
+            if is_snapshot_as_of and "is_st_current_snapshot" in fundamental_data.columns:
+                fill_count = int(
+                    (fundamental_data["is_st"].isna() & fundamental_data["is_st_current_snapshot"].notna()).sum()
+                )
+                fundamental_data = fundamental_data.assign(
+                    is_st=fundamental_data["is_st"]
+                    .where(fundamental_data["is_st"].notna(), fundamental_data["is_st_current_snapshot"])
+                    .astype("boolean")
+                )
+                if fill_count > 0:
+                    diagnostics["st_snapshot_backfilled"] = fill_count
+            st_unknown_rows = int(fundamental_data["is_st"].isna().sum())
+            diagnostics["st_unknown_rows"] = st_unknown_rows
+            if st_unknown_rows > 0:
+                if is_snapshot_as_of:
+                    logger.warning(
+                        "[DataProcessor] ST status unknown for %d fundamental rows after current-snapshot "
+                        "backfill on live as_of=%s; these rows will NOT be excluded (R21)",
+                        st_unknown_rows,
+                        context_trade_date,
+                    )
+                else:
+                    logger.warning(
+                        "[DataProcessor] ST status unknown for %d fundamental rows on historical as_of=%s; "
+                        "current snapshot is NOT used to backfill, NULL kept as unknown (R21/R24)",
+                        st_unknown_rows,
+                        context_trade_date,
+                    )
+
         if fundamental_data is not None and not fundamental_data.empty and "close" in fundamental_data.columns:
             screening_data = fundamental_data[fundamental_data["close"].notna()].copy()
         else:
@@ -1447,14 +1490,11 @@ class DataProcessor(HealthCheckMixin, CalendarMixin):
 
         # DS-02: ST 风险警示股排除（数据层行过滤，默认开启）。is_st 为 SQL 派生列
         # （三态：as-of 名称 UPPER LIKE '%ST%'；name-history 缺覆盖行为 NULL 未知，D12-002）。
-        # 实盘 as_of=当前快照，当期名称即 as-of 名称（无前视），故用 is_st_current_snapshot
-        # 补齐 NULL——实盘口径与旧行为一致；回测路径不经本方法，NULL 保持未知。
+        # 快照回填已在派生 screening_data 之前完成（仅实盘），此处直接消费 is_st：
+        # NULL 未知不剔除（fillna(False) 仅用于布尔化，并已由上方 st_unknown_rows 告警）。
         # 无该列（结构缺失/空表）时跳过并告警，保底回退不剔除。
         if exclude_st and screening_data is not None and not screening_data.empty and "is_st" in screening_data.columns:
-            st_flags = screening_data["is_st"]
-            if "is_st_current_snapshot" in screening_data.columns:
-                st_flags = st_flags.where(st_flags.notna(), screening_data["is_st_current_snapshot"])
-            st_flags = st_flags.fillna(False).astype(bool)
+            st_flags = screening_data["is_st"].fillna(False).astype(bool)
             st_count = int(st_flags.sum())
             if st_count > 0:
                 screening_data = screening_data[~st_flags].copy()
