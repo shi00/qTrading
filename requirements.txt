@@ -98,7 +98,7 @@ cryptography==50.0.2
     #   secretstorage
 curl-cffi==0.17.0
     # via akshare
-cyclopts==5.5.2
+cyclopts==5.5.3
     # via fastmcp-slim
 dbos==3.7.0
     # via astockscreener (pyproject.toml)
@@ -485,7 +485,7 @@ sqlalchemy==2.1.8
     #   dbos
 sqlparse==0.6.1
     # via astockscreener (pyproject.toml)
-sse-starlette==3.7.0
+sse-starlette==3.7.1
     # via mcp
 starlette==1.10.0
     # via
