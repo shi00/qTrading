@@ -34,12 +34,14 @@ URL（规格 §3.3）。同页/跨页重复条目按 URL 去重（:func:`parse_n
 - 关联标的：新浪个股页按代码抓取，标的由请求方已知；:func:`parse_news_list` 可传入
   ``symbol``（``sh``/``sz``/``bj`` + 6 位）并复用同包
   :func:`data.external.news_sources.sina_7x24.map_symbol_to_ts_code` 得到 ``ts_code``。
-- 清洗（去 HTML 标签 / 实体 / 模板语、近重复去重）由语料库任务 N1-4 承担，本模块只做
-  结构解析与字段归一。
+- 清洗（去 HTML 标签 / 模板语、近重复去重）由语料库任务 N1-4 承担，本模块只做结构解析与
+  字段归一；标题的 HTML 实体反转义（``&quot;`` / ``&amp;`` 等，单次 unescape）在
+  :func:`parse_news_list` 内完成，避免实体原样入库 / 进 Prompt（D5-08）。
 """
 
 import datetime
 import re
+from html import unescape
 from typing import Any
 
 import httpx
@@ -143,7 +145,7 @@ def parse_news_list(html: object, *, symbol: str | None = None) -> list[dict[str
         {
             "source": "sina_stock",
             "source_id": str,               # 去重键（规格 §3.3）= URL
-            "text": str,                    # 标题
+            "text": str,                    # 标题（HTML 实体单次反转义）
             "publish_time": datetime | None,  # UTC tz-naive
             "source_url": str,
             "symbol": str | None,           # 请求所用的新浪代码（如 sh600519）
@@ -167,7 +169,7 @@ def parse_news_list(html: object, *, symbol: str | None = None) -> list[dict[str
             {
                 "source": SOURCE_NAME,
                 "source_id": source_url,
-                "text": title.strip(),
+                "text": unescape(title).strip(),
                 "publish_time": parse_publish_time(f"{date_part} {time_part}"),
                 "source_url": source_url,
                 "symbol": symbol,
