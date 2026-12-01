@@ -304,6 +304,10 @@ class TestAddToWatchlistChecked:
             result.rowcount = rowcount
             results.append(result)
         conn.exec_driver_sql = AsyncMock(side_effect=results)
+        # 同事务连接读取行情：默认无最近行情（不触发起点固化），需固化的用例自行覆盖。
+        no_row = MagicMock()
+        no_row.first.return_value = None
+        conn.execute = AsyncMock(return_value=no_row)
 
         @contextlib.asynccontextmanager
         async def _fake_begin(conn_arg=None):
@@ -345,10 +349,54 @@ class TestAddToWatchlistChecked:
 
     @pytest.mark.asyncio
     async def test_success_pins_origin_with_null_guard(self):
-        """CAS 成功后才固化观察起点（IS NULL 守卫，不覆盖已固化值）。"""
-        dao, _conn = self._dao_with_rowcounts(1)
-        dao._read_db_select.return_value = _quote_df(datetime.date(2026, 9, 19), 10.0, 2.0)
+        """CAS 成功后在**同一事务连接**固化观察起点（IS NULL 守卫，不覆盖已固化值）。"""
+        dao, conn = self._dao_with_rowcounts(1, 1)
+        quote_result = MagicMock()
+        quote_result.first.return_value = (datetime.date(2026, 9, 19), 10.0, 2.0)
+        conn.execute = AsyncMock(return_value=quote_result)
         await dao.add_to_watchlist_checked("000001.SZ", "平安银行", "备注", expected_note="旧备注")
-        dao._write_db.assert_awaited_once()
-        sql = dao._write_db.call_args.args[0]
-        assert "added_trade_date IS NULL" in sql
+        # 第一次 exec_driver_sql 是 CAS，第二次是起点固化——均在同一事务连接上。
+        assert conn.exec_driver_sql.await_count == 2
+        pin_sql, pin_params = conn.exec_driver_sql.call_args.args
+        assert "added_trade_date IS NULL" in pin_sql
+        assert "$1" in pin_sql and "$2" in pin_sql and "$3" in pin_sql  # R4 参数化
+        assert pin_params[0] == "000001.SZ"
+        assert pin_params[1] == datetime.date(2026, 9, 19)
+        assert pin_params[2] == pytest.approx(20.0)  # 10.0 × 2.0（乘子口径）
+        # 旧实现的独立写事务不再使用（D5-04 原子化）。
+        dao._write_db.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_pin_failure_rolls_back_whole_transaction(self):
+        """起点固化失败：与 CAS/插入同一事务 → 整体回滚，库中不留半写残留（D5-04）。"""
+        import contextlib
+
+        dao = _make_dao()
+        conn = MagicMock()
+        cas_result = MagicMock()
+        cas_result.rowcount = 1
+        conn.exec_driver_sql = AsyncMock(side_effect=[cas_result, RuntimeError("pin boom")])
+        quote_result = MagicMock()
+        quote_result.first.return_value = (datetime.date(2026, 9, 19), 10.0, 2.0)
+        conn.execute = AsyncMock(return_value=quote_result)
+
+        tx_state = {"committed": False, "rolled_back": False}
+
+        @contextlib.asynccontextmanager
+        async def _tx(conn_arg=None):
+            try:
+                yield conn
+            except Exception:
+                tx_state["rolled_back"] = True
+                raise
+            else:
+                tx_state["committed"] = True
+
+        dao._guarded_begin = _tx  # type: ignore[method-assign]  # 测试替身：捕获事务回滚
+        with pytest.raises(RuntimeError, match="pin boom"):
+            await dao.add_to_watchlist_checked("000001.SZ", "平安银行", "备注", expected_note="旧备注")
+        # 单事务语义：起点写入失败使 CAS/插入一并回滚，UI 收到失败且库中无残留。
+        assert tx_state["rolled_back"] is True
+        assert tx_state["committed"] is False
+        # 不再有事务提交之后的独立写（旧实现 _write_db 在 commit 之后，是残留根因）。
+        dao._write_db.assert_not_awaited()
