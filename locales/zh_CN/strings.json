@@ -300,6 +300,7 @@
     "strategy_block_trade_name": "大宗交易",
     "strategy_block_trade_desc": "标准：大宗成交额 > 1000万 | 折价率 ≤ 10% (关注主力吸筹)",
     "strategy_block_trade_desc_dynamic": "标准：大宗成交额 > {block_amount_min}万 | 折价率 ≤ {block_discount_max_pct}% (关注主力吸筹)",
+    "strategy_block_trade_invalid_rows": "大宗交易数据异常（成交额或成交量非正/非有限），已跳过 {count} 只股票",
     "strategy_cashflow_name": "现金流优质",
     "strategy_cashflow_desc": "标准：资产负债率 < 50% | 年化ROE > 10% (稳健经营)",
     "strategy_cashflow_desc_dynamic": "标准：资产负债率 < {debt_max}% | 年化ROE > {roe_min}% (稳健经营)",
