@@ -43,7 +43,7 @@ from ui.components.slider_input import SliderInput
 from ui.components.state_views import EmptyState
 from ui.components.stock_detail_dialog import StockDetailDialog
 from ui.components.toast_manager import open_export_folder
-from ui.components.unit_format import column_header_unit, format_metadata_cell
+from ui.components.unit_format import COLUMN_UNIT_SPECS, PCT_COLS, column_header_unit, format_metadata_cell
 from ui.components.datatable2_table import DataTable2Table as PaginatedTable
 from ui.hooks import use_viewmodel
 from ui.i18n import I18n, translate_strategy_name, get_observable_state
@@ -297,7 +297,16 @@ def _build_table_data(current_page_rows: tuple[ScreenerRow, ...], vm: ScreenerVi
         unit = column_header_unit(col)
         if unit is not None:
             label = f"{label}{I18n.get('col_header_unit_suffix', unit=unit)}"
-        vt_columns.append({"id": col, "label": label, "width": width})
+        # D3-13: 单位换算列/百分比列显式标记 numeric，驱动表头与单元格右对齐、
+        # 等宽字体；带「亿/万手/B」后缀的值无法 float() 解析，仅靠推断会退化为文本列。
+        vt_columns.append(
+            {
+                "id": col,
+                "label": label,
+                "width": width,
+                "numeric": col in COLUMN_UNIT_SPECS or col in PCT_COLS,
+            }
+        )
 
     formatted_rows = _format_rows(current_page_rows, visible_cols)
     return vt_columns, formatted_rows

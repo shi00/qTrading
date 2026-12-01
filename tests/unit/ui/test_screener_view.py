@@ -281,6 +281,26 @@ class TestBuildTableData:
         cols, _ = _build_table_data(_df_rows(df), self._make_vm())
         assert cols[0]["width"] == _COLUMN_WIDTHS["ts_code"]
 
+    def test_numeric_flag_only_for_unit_or_pct_columns(self):
+        """D3-13: 单位换算列/百分比列标记 numeric，普通文本与纯数值列不标。"""
+        df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "name": ["test"],
+                "total_mv": [100.0],
+                "vol": [10.0],
+                "pct_chg": [1.5],
+                "close": [10.0],
+            }
+        )
+        cols, _ = _build_table_data(_df_rows(df), self._make_vm())
+        flags = {c["id"]: c.get("numeric") for c in cols}
+        assert flags["total_mv"] is True
+        assert flags["vol"] is True
+        assert flags["pct_chg"] is True
+        assert flags["close"] is False
+        assert flags["name"] is False
+
     def test_default_width_for_unknown_col(self):
         df = pd.DataFrame({"unknown_col": ["val"]})
         cols, _ = _build_table_data(_df_rows(df), self._make_vm())

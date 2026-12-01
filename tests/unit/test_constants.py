@@ -7,6 +7,8 @@ import pandas as pd
 import pytest
 
 from data.constants import (
+    BOARD_BENCHMARK_CHINEXT,
+    BOARD_BENCHMARK_STAR,
     CRITICAL_EMPTY_TABLES,
     DEFAULT_BENCHMARK_INDEX,
     EARNINGS_SEASON_MONTHS,
@@ -33,6 +35,7 @@ from data.constants import (
     attach_column_unit_sources,
     attach_daily_quotes_column_units,
     attach_top_list_column_units,
+    board_benchmark_for,
     get_column_unit,
     get_column_unit_source,
     get_health_depth_full_trade_days,
@@ -283,3 +286,22 @@ class TestConstantsValues:
             assert "date_col" in cfg, f"{name} missing date_col"
             assert "key" in cfg, f"{name} missing key"
             assert "desc" in cfg, f"{name} missing desc"
+
+
+class TestBoardBenchmarkFor:
+    """MAJOR-02 + D3-13：按板块选择复盘基准，含科创板 CDR（689）。"""
+
+    @pytest.mark.parametrize(
+        ("ts_code", "expected"),
+        [
+            ("300001.SZ", BOARD_BENCHMARK_CHINEXT),
+            ("301001.SZ", BOARD_BENCHMARK_CHINEXT),
+            ("688001.SH", BOARD_BENCHMARK_STAR),
+            ("689009.SH", BOARD_BENCHMARK_STAR),
+            ("600000.SH", DEFAULT_BENCHMARK_INDEX),
+            ("000001.SZ", DEFAULT_BENCHMARK_INDEX),
+            ("830001.BJ", DEFAULT_BENCHMARK_INDEX),
+        ],
+    )
+    def test_board_benchmark(self, ts_code, expected):
+        assert board_benchmark_for(ts_code, DEFAULT_BENCHMARK_INDEX) == expected

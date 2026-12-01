@@ -67,9 +67,16 @@ class TechnicalAnalysis:
         ``macd = (dif - dea) × 2`` 差 2 倍（D3）。现委托 Polars 正本计算并
         返回末值，第三位返回值变为 ×2 的 macd 柱（B2 收敛方向，国内行情软件
         通行口径）。
+
+        预热期语义（R21，与 ``get_macd_expr`` 的 null 口径一致）：
+        ``min_bars = slow + sign - 1``（默认 34）为首个有效 macd 所需最少根数。
+        - ``len < min_bars``：数值未知 → ``("UNKNOWN", None, None)``（不得填 0）；
+        - ``len == min_bars``：可给出 curr 数值，但前值未知无法判交叉 → ``"UNKNOWN"``；
+        - ``len >= min_bars + 1``：正常输出金叉/死叉/趋势。
         """
-        if df is None or len(df) < slow + 2:
-            return "UNKNOWN", 0, 0
+        min_bars = slow + sign - 1
+        if df is None or len(df) < min_bars:
+            return "UNKNOWN", None, None
 
         # Use Adjusted Prices
         df_calc = TechnicalAnalysis._get_qfq_df(df)
@@ -89,11 +96,14 @@ class TechnicalAnalysis:
         if curr_macd is None or curr_dif is None:
             return "UNKNOWN", None, None
         prev_macd = result["macd"][-2]
+        # 前值未知时无法判定交叉方向，不得伪装成 NEUTRAL/BULLISH/BEARISH
+        if prev_macd is None:
+            return "UNKNOWN", float(curr_dif), float(curr_macd)
 
         status = "NEUTRAL"
-        if prev_macd is not None and prev_macd < 0 and curr_macd > 0:
+        if prev_macd < 0 and curr_macd > 0:
             status = "GOLDEN_CROSS"
-        elif prev_macd is not None and prev_macd > 0 and curr_macd < 0:
+        elif prev_macd > 0 and curr_macd < 0:
             status = "DEATH_CROSS"
         elif curr_macd > 0:
             status = "BULLISH"

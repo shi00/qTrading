@@ -481,10 +481,10 @@ class TestCrossImplSentinelFace:
         assert TechnicalAnalysis.calculate_rsi_pandas(df["close"], RSI_PERIOD).empty
 
     def test_c2_macd_short_sentinel_vs_expr_output(self):
-        """C2 n=8：pd 接口 len<slow+2=28 → ("UNKNOWN", 0, 0) vs pl expr
-        min_samples=slow → 全体 null（预热期未知语义，R21，收敛后行为）。"""
+        """C2 n=8：pd 接口 len<slow+sign-1=34 → ("UNKNOWN", None, None)，与 pl expr
+        min_samples=slow 的全体 null（预热期未知语义，R21）一致（D3-13 统一）。"""
         df = _make_random(8, 45)
-        assert TechnicalAnalysis.get_macd(df) == ("UNKNOWN", 0, 0)
+        assert TechnicalAnalysis.get_macd(df) == ("UNKNOWN", None, None)
         mpl = _pl_macd(df)
         assert len(mpl) == 8
         assert bool(mpl["macd"].isna().all())

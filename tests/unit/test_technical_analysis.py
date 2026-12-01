@@ -281,27 +281,48 @@ class TestMACD:
         assert isinstance(hist_val, (int, float))
 
     def test_macd_golden_cross(self):
-        df = pd.DataFrame({"close": [10.0] * 20 + [10.0 + i * 0.5 for i in range(1, 15)]})
+        # D3-13: 35 根起前值可用（34 根仅数值、交叉信号 UNKNOWN）
+        df = pd.DataFrame({"close": [10.0] * 20 + [10.0 + i * 0.5 for i in range(1, 16)]})
         status, _, _ = TechnicalAnalysis.get_macd(df)
         assert status in ["GOLDEN_CROSS", "BULLISH"]
 
     def test_macd_death_cross(self):
-        df = pd.DataFrame({"close": [20.0] * 20 + [20.0 - i * 0.5 for i in range(1, 15)]})
+        df = pd.DataFrame({"close": [20.0] * 20 + [20.0 - i * 0.5 for i in range(1, 16)]})
         status, _, _ = TechnicalAnalysis.get_macd(df)
         assert status in ["DEATH_CROSS", "BEARISH"]
 
     def test_macd_insufficient_data(self):
+        """D3-13: 预热期数值未知 → None（不再用 0 伪装业务合法值，R21）。"""
         df = pd.DataFrame({"close": [10.0, 11.0, 12.0]})
         status, macd_val, hist_val = TechnicalAnalysis.get_macd(df)
         assert status == "UNKNOWN"
-        assert macd_val == 0
-        assert hist_val == 0
+        assert macd_val is None
+        assert hist_val is None
 
     def test_macd_none_input(self):
         status, macd_val, hist_val = TechnicalAnalysis.get_macd(None)
         assert status == "UNKNOWN"
-        assert macd_val == 0
-        assert hist_val == 0
+        assert macd_val is None
+        assert hist_val is None
+
+    def test_macd_below_min_bars_returns_none(self):
+        """D3-13: 33 根 < slow+sign-1=34 → 全 None（含原 28..33 的 None 与 <28 的 0）。"""
+        df = pd.DataFrame({"close": np.arange(33, dtype=float) + 10.0})
+        assert TechnicalAnalysis.get_macd(df) == ("UNKNOWN", None, None)
+
+    def test_macd_exact_min_bars_values_but_unknown_signal(self):
+        """D3-13: 恰好 34 根 curr 有效、前值未知 → 数值可返回但交叉信号必须 UNKNOWN。"""
+        df = pd.DataFrame({"close": np.arange(34, dtype=float) + 10.0})
+        status, dif_val, macd_val = TechnicalAnalysis.get_macd(df)
+        assert status == "UNKNOWN"
+        assert isinstance(dif_val, float)
+        assert isinstance(macd_val, float)
+
+    def test_macd_above_min_bars_has_signal(self):
+        """D3-13: 35 根起前值可用，恢复金叉/死叉/趋势判定。"""
+        df = pd.DataFrame({"close": np.arange(36, dtype=float) + 10.0})
+        status, _, _ = TechnicalAnalysis.get_macd(df)
+        assert status in {"GOLDEN_CROSS", "BULLISH"}
 
     def test_macd_unknown_adj_factor_returns_unknown(self):
         """UIR-X01-105：复权因子未知 → 指标显式 UNKNOWN，不用未复权价算出「看似正常」的 MACD。"""

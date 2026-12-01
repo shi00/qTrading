@@ -5745,6 +5745,7 @@ class TestReviewManagerMajor02Tradability:
             ("300001.SZ", BOARD_BENCHMARK_CHINEXT),
             ("301001.SZ", BOARD_BENCHMARK_CHINEXT),
             ("688001.SH", BOARD_BENCHMARK_STAR),
+            ("689009.SH", BOARD_BENCHMARK_STAR),
             ("000001.SZ", DEFAULT_BENCHMARK_INDEX),
             ("600000.SH", DEFAULT_BENCHMARK_INDEX),
             ("830001.BJ", DEFAULT_BENCHMARK_INDEX),
