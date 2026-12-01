@@ -265,6 +265,19 @@ class VectorBacktestEngine:
         if trade_dates_warning is not None:
             all_warnings.append(trade_dates_warning)
         for w in sim_warnings:
+            # D4-07 / R21：仓位分配降级有独立类型，不得混入 stale_estimate。
+            if w.startswith("[position_sizing_degraded]"):
+                all_warnings.append(
+                    DataWarning(
+                        warning_type="position_sizing_degraded",
+                        start_date=str(trade_dates[0]),
+                        end_date=str(trade_dates[-1]),
+                        affected_stock_count=0,
+                        error_message=w,
+                        category=WarningCategory.DATA_QUALITY,
+                    )
+                )
+                continue
             all_warnings.append(
                 DataWarning(
                     warning_type="stale_estimate",
@@ -361,6 +374,9 @@ class VectorBacktestEngine:
         real_score_ratio = _compute_real_score_ratio(signals, ic_dates)
         has_real_score = real_score_ratio == 1.0
 
+        # D4-07 / R21：标注实际生效加权方式，避免配置快照宣称市场加权、实际等权。
+        effective_position_sizing = self._effective_position_sizing()
+
         return BacktestResult(
             config=self.config,
             strategy_name=strategy.name,
@@ -390,6 +406,7 @@ class VectorBacktestEngine:
             has_real_score=has_real_score,
             real_score_ratio=real_score_ratio,
             status=BacktestStatus.COMPLETED,
+            effective_position_sizing=effective_position_sizing,
         )
 
     def _cancelled_result(
@@ -426,6 +443,27 @@ class VectorBacktestEngine:
             duration_ms=int((time.perf_counter() - start_time) * 1000),
             status=BacktestStatus.CANCELLED,
         )
+
+    def _effective_position_sizing(self) -> str:
+        """D4-07：根据调仓日实际分配统计推导生效加权方式。
+
+        - 非市值加权配置：原样返回配置值（配置与实际一致）。
+        - 市值加权且全部调仓日成功：market_cap_weight。
+        - 市值加权但全部调仓日降级：equal_weight（配置未生效）。
+        - 部分调仓日降级：market_cap_weight_partial（混合口径，不得冒充纯市值加权）。
+        - 无调仓日（attempts=0）：无实际分配，按配置值返回。
+        """
+        requested = self.config.position_sizing
+        if requested != "market_cap_weight":
+            return requested
+        stats = getattr(self, "_last_sizing_stats", None) or {}
+        attempts = int(stats.get("attempts", 0))
+        degraded = int(stats.get("degraded", 0))
+        if attempts == 0 or degraded == 0:
+            return requested
+        if degraded >= attempts:
+            return "equal_weight"
+        return "market_cap_weight_partial"
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def _get_trade_dates(self) -> list[date]:
@@ -966,6 +1004,7 @@ class VectorBacktestEngine:
                     context=context,
                     signal_date=signal_date,
                     execution_date=execution_date,
+                    position_sizing=self.config.position_sizing,
                 )
 
                 if signal_df is not None and not signal_df.is_empty():
@@ -1032,6 +1071,7 @@ class VectorBacktestEngine:
         delist_stats: dict[str, float | int] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[str], int]:
         if signals.is_empty():
+            self._last_sizing_stats = {"attempts": 0, "degraded": 0}
             return (
                 pl.DataFrame(),
                 pl.DataFrame(),
@@ -1066,6 +1106,12 @@ class VectorBacktestEngine:
         if delist_stats is not None:
             delist_stats["delist_liquidation_count"] = simulator.delist_liquidation_count
             delist_stats["delist_loss_amount"] = simulator.delist_loss_amount
+
+        # D4-07 / R21：记录仓位分配实际生效统计，供结果元数据标注真实加权方式。
+        self._last_sizing_stats = {
+            "attempts": simulator.position_sizing_attempts,
+            "degraded": simulator.position_sizing_degraded_attempts,
+        }
 
         return simulator.get_results()
 

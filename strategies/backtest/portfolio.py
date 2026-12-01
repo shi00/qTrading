@@ -64,6 +64,12 @@ class PortfolioSimulator:
         # data_warnings —— 信号稀疏是策略/数据特征而非数据质量缺陷，由计数指标 + 次级
         # 提示承载，避免对信号稀疏策略大面积降级。
         self.empty_signal_days: int = 0
+        # D4-07 / R21：仓位分配方式实际生效统计。attempts=成功进入 sizer 的调仓日数；
+        # degraded_attempts=其中降级为等权（如信号日市值缺失）的调仓日数。供 engine
+        # 汇总为 data_warnings 并在结果元数据标注实际生效加权方式。
+        self.position_sizing_attempts: int = 0
+        self.position_sizing_degraded_attempts: int = 0
+        self._sizing_degraded_reasons: set[str] = set()
 
     def reset(self) -> None:
         self.cash = self.config.initial_capital
@@ -78,6 +84,9 @@ class PortfolioSimulator:
         self._stale_estimate_days = {}
         self._stale_estimate_warned = set()
         self.empty_signal_days = 0
+        self.position_sizing_attempts = 0
+        self.position_sizing_degraded_attempts = 0
+        self._sizing_degraded_reasons = set()
 
     def process_day(
         self,
@@ -120,6 +129,19 @@ class PortfolioSimulator:
         signals_sorted = day_signals.sort("signal_rank", descending=True).head(self.config.max_position_count)
         sizer = get_sizer(self.config.position_sizing)
         weights_df = sizer.compute_weights(signals_sorted, day_quotes, self.config)
+        # D4-07 / R21：市值加权因信号日市值缺失而降级为等权时，不得静默——
+        # 记录统计并按原因去重产出告警，engine 汇入 BacktestResult.data_warnings。
+        self.position_sizing_attempts += 1
+        degraded_reason = getattr(sizer, "degraded_reason", None)
+        if isinstance(degraded_reason, str):
+            self.position_sizing_degraded_attempts += 1
+            if degraded_reason not in self._sizing_degraded_reasons:
+                self._sizing_degraded_reasons.add(degraded_reason)
+                self.warnings.append(
+                    f"[position_sizing_degraded] {exec_date}: position_sizing="
+                    f"{self.config.position_sizing} 无法按信号日市值执行（{degraded_reason}），"
+                    "本次调仓已降级为等权"
+                )
         weights_df = apply_max_weight_constraint(
             weights_df, self.config.max_single_weight, renormalize=self.config.renormalize_after_cap
         )
