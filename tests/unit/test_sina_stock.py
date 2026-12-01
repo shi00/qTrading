@@ -143,6 +143,38 @@ def test_parse_news_list_strips_title_whitespace():
     assert sina_stock.parse_news_list(html)[0]["text"] == "带空格标题"
 
 
+def test_parse_news_list_unescapes_html_entities():
+    # 标题中的 &quot; / &amp; / &#39; 必须解码后再入库/进 Prompt（D5-08）
+    html = "2026-10-08&nbsp;18:03&nbsp;&nbsp;<a href='https://news/1'>A&amp;B &quot;公告&quot; &#39;C&#39;</a>"
+    assert sina_stock.parse_news_list(html)[0]["text"] == "A&B \"公告\" 'C'"
+
+
+def test_parse_news_list_does_not_double_unescape():
+    # 单次 unescape：&amp;quot; 只还原为字面量 &quot;，不得二次解码成引号
+    html = "2026-10-08&nbsp;18:03&nbsp;&nbsp;<a href='https://news/1'>&amp;quot;X&amp;quot;</a>"
+    assert sina_stock.parse_news_list(html)[0]["text"] == "&quot;X&quot;"
+
+
+# --------------------------------------------------------------------------- #
+# has_expected_envelope（合法空页 vs 拦截/登录页）
+# --------------------------------------------------------------------------- #
+def test_has_expected_envelope_true_for_real_empty_page():
+    assert sina_stock.has_expected_envelope('<div class="datelist"><ul></ul></div>') is True
+
+
+@pytest.mark.parametrize(
+    "html_text",
+    [None, 123, "", "<html><body>请登录后查看</body></html>", "<html><body>系统繁忙</body></html>"],
+)
+def test_has_expected_envelope_false_without_marker(html_text):
+    assert sina_stock.has_expected_envelope(html_text) is False
+
+
+def test_parse_news_list_real_empty_envelope_yields_no_docs():
+    # 合法空表：包络在、无新闻行 → 0 条（不是解析失败）
+    assert sina_stock.parse_news_list('<div class="datelist"><ul></ul></div>') == []
+
+
 def test_parse_news_list_without_symbol_has_no_association():
     html = "2026-10-08&nbsp;18:03&nbsp;&nbsp;<a href='https://news/1'>A</a>"
     doc = sina_stock.parse_news_list(html)[0]
