@@ -381,3 +381,35 @@ class TestNewsRowAiTagged:
         with patch("data.cache.cache_manager.CacheManager.normalize_news_item", return_value=item):
             row = _news_item_to_row(item)
         assert row.is_ai_tagged is False
+
+
+class TestResolveStockTsCode:
+    """D5-06: 快讯 6 位码 → 权威 ts_code 解析（stock_basic 身份集合，唯一才返回）。"""
+
+    def test_bare_symbol_uniquely_maps(self, vm):
+        vm._valid_stock_ts_codes = frozenset({"000001.SZ", "600519.SH"})
+        assert vm.resolve_stock_ts_code("000001") == "000001.SZ"
+
+    def test_bare_symbol_ambiguous_returns_none(self, vm):
+        """同一 symbol 命中多个交易所身份（理论上不应出现）→ 不猜测，返回 None。"""
+        vm._valid_stock_ts_codes = frozenset({"000001.SZ", "000001.SH"})
+        assert vm.resolve_stock_ts_code("000001") is None
+
+    def test_bare_symbol_not_in_identity_set_returns_none(self, vm):
+        vm._valid_stock_ts_codes = frozenset({"600519.SH"})
+        assert vm.resolve_stock_ts_code("000001") is None
+
+    def test_full_ts_code_normalized_and_validated(self, vm):
+        """已带交易所的输入只在身份集合内时返回大写规范值（不额外猜后缀）。"""
+        vm._valid_stock_ts_codes = frozenset({"000001.SZ"})
+        assert vm.resolve_stock_ts_code("000001.sz") == "000001.SZ"
+        assert vm.resolve_stock_ts_code("000001.SH") is None
+
+    def test_identity_set_not_loaded_returns_none(self, vm):
+        vm._valid_stock_ts_codes = None
+        assert vm.resolve_stock_ts_code("000001") is None
+
+    @pytest.mark.parametrize("raw", ["", "   ", "00001", "0000000", "abcdef", "SZ000001"])
+    def test_invalid_input_returns_none(self, vm, raw):
+        vm._valid_stock_ts_codes = frozenset({"000001.SZ"})
+        assert vm.resolve_stock_ts_code(raw) is None

@@ -97,6 +97,7 @@
     "news_loading_more": "Loading…",
     "news_no_title": "No Title",
     "news_view_stock": "View Stock",
+    "news_stock_unmatched": "No matching stock found; cannot open details",
     "news_date_today": "Today",
     "news_time_unknown": "Time unknown",
     "ai_generated_tag": "AI-Generated",

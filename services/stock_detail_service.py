@@ -155,7 +155,10 @@ class StockDetailService:
         ``[ts_code]``，均按代码批量查询），合并为单一字典。``name`` 缺失时回退
         ``fallback_name``（调用方持有的股票名），保证对话框标题为该股名称。
 
-        返回 ``None`` 表示取数失败（无法组装详情）；``ts_code`` 为空亦返回 ``None``。
+        返回 ``None`` 表示未取得该标的任何记录（确认不存在）或取数失败；``ts_code``
+        为空亦返回 ``None``。五个数据源全部无记录时不得返回仅含 ``ts_code``/``name``
+        的空壳成功对象——否则 UI 无法区分「未找到标的」与「真实详情」，会把未知
+        伪装成已知（R21）。部分源命中仍返回详情，缺失字段由展示层渲染。
         """
         code = (ts_code or "").strip()
         if not code:
@@ -173,8 +176,13 @@ class StockDetailService:
             _log_degraded(e, "load_stock_detail")
             return None
 
+        sources = (quotes_df, indicators_df, financials_df, basic_df, ai_df)
+        if not any(df is not None and not df.empty for df in sources):
+            # 确认无记录（区别于异常路径：异常已在上面降级为 None）。
+            return None
+
         data: dict[str, typing.Any] = {"ts_code": code}
-        for df in (quotes_df, indicators_df, financials_df, basic_df, ai_df):
+        for df in sources:
             data.update(_some_row_dict(df))
         if not data.get("name"):
             data["name"] = fallback_name or code

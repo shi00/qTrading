@@ -48,6 +48,11 @@ from utils.sanitizers import DataSanitizer
 logger = logging.getLogger(__name__)
 
 
+def _show_toast(page: ft.Page, msg: str, msg_type: str = "info") -> None:
+    """显式调用页面统一 Toast 组件 (``page.toast`` 由 application.py 挂载)。"""
+    page.toast.show(msg, msg_type)  # type: ignore[attr-defined]  # [reason: page.toast 由 application.py 动态挂载, ft.Page 存根未声明]
+
+
 @ft.component
 def HomeView(
     on_run_strategy: Callable[[], None] | None = None,
@@ -116,19 +121,28 @@ def HomeView(
             logger.debug("[HomeView] page not available for navigation")
 
     def _on_view_stock(stock_code: str) -> None:
-        """新闻「查看个股」跳转 (Task 8.1 + UX-04): 深链携带股票代码.
+        """新闻「查看个股」跳转 (D5-06): 解析权威 ts_code 后深链关注页个股详情.
 
-        消息 "screener:<code>" (UX-01 深链协议, screener 段语义=股票代码):
-        app_layout 切 screener tab 并将 code 透传 ScreenerView 填充代码过滤;
-        code 为空时降级纯 tab 导航 (空段消息会被协议解析判非法, 不发送).
+        不再依赖选股页当前结果集（未运行选股/该股未入选时必然空表）。代码经
+        VM（stock_basic 身份集合）唯一解析为 ``CODE.EXCHANGE`` 后发送
+        ``watchlist:<ts_code>``（app_layout 已支持该深链协议）；无法唯一映射时
+        不导航并提示「未匹配标的」，绝不按代码段猜测市场后缀。
         """
+        code = (stock_code or "").strip()
+        if not code:
+            return
         try:
             page = ft.context.page
-            if page is not None:
-                message = f"screener:{stock_code}" if stock_code else "screener"
-                page.pubsub.send_all_on_topic(TOPIC_NAVIGATE, message)
         except RuntimeError:
             logger.debug("[HomeView] page not available for view_stock navigation")
+            return
+        if page is None:
+            return
+        ts_code = vm.resolve_stock_ts_code(code)
+        if ts_code is None:
+            _show_toast(page, I18n.get("news_stock_unmatched"), "warning")
+            return
+        page.pubsub.send_all_on_topic(TOPIC_NAVIGATE, f"watchlist:{ts_code}")
 
     def _on_start_news_research(row: NewsRow) -> None:
         """所选资讯 → 研究草稿准备（只准备不发送；不导航、不重跑任何业务）。"""

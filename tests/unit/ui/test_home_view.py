@@ -286,6 +286,8 @@ class _FakeHomeViewModel:
         self.cached_market_data_return: dict | None = {"date": "2025-01-01"}
         # D17-001: 与真实 VM 一致的全量加载所有权代次
         self._view_generation = 0
+        # D5-06: 快讯 6 位码 → 权威 ts_code 解析结果（缺省 = 未匹配/非唯一）
+        self.resolved_ts_codes: dict[str, str] = {}
 
     @property
     def state(self) -> _FakeHomeState:
@@ -382,6 +384,11 @@ class _FakeHomeViewModel:
         self.method_calls.append(f"set_loading:{is_loading}")
         self._set_state(is_loading=is_loading)
 
+    def resolve_stock_ts_code(self, code: str) -> str | None:
+        """D5-06: Mock 6 位码 → 权威 ts_code（未配置即视为无法唯一映射）。"""
+        self.method_calls.append(f"resolve_stock_ts_code:{code}")
+        return self.resolved_ts_codes.get(code)
+
 
 @pytest.fixture
 def mock_home_vm(monkeypatch):
@@ -404,6 +411,8 @@ def _make_fake_page() -> FakePage:
     page.pubsub.subscribe_topic = MagicMock()  # type: ignore[attr-defined]
     page.pubsub.unsubscribe_topic = MagicMock()  # type: ignore[attr-defined]
     page.run_task = MagicMock(return_value=MagicMock())  # type: ignore[attr-defined]
+    # D5-06: 「未匹配标的」提示经 page.toast（application.py 动态挂载）
+    page.toast = MagicMock()  # type: ignore[attr-defined]
     return page
 
 
@@ -1380,88 +1389,20 @@ class TestHomeViewExceptionPaths:
 
 
 class TestOnViewStockNavigation:
-    """_on_view_stock 新闻「查看个股」跳转 PubSub 广播测试 (Task 8.1 + UX-04).
+    """D5-06: 新闻「查看个股」按权威 ts_code 深链关注页个股详情.
 
     覆盖:
-    - page 可用 + 非空代码: 深链 "screener:<code>" (UX-04: 携带股票代码)
-    - page 可用 + 空代码: 降级纯 tab 导航 "screener" (向后兼容)
-    - page 不可用 (RuntimeError): except 守卫, 不抛异常
+    - 6 位码经 VM（stock_basic）唯一解析为 ts_code → "watchlist:<ts_code>"
+    - 无法唯一映射 → 不导航 + 「未匹配标的」提示（不得猜测市场后缀）
+    - 空代码 → 不导航、不提示
+    - page 不可用 (RuntimeError) → except 守卫, 不抛异常
 
     实现方式: mock NewsFeed 捕获 on_view_stock 回调 (子组件在渲染中被展开为 ft.Control,
     无法从渲染树提取 Component 描述符的 kwargs, 改用 mock 捕获调用契约).
     """
 
-    def test_on_view_stock_broadcasts_navigate_to_screener(
-        self, mock_i18n_state, mock_app_colors_state, mock_home_vm, monkeypatch
-    ) -> None:
-        """page 可用 + 代码非空 → pubsub.send_all_on_topic(TOPIC_NAVIGATE, "screener:600000").
-
-        UX-04: 深链消息携带股票代码, app_layout 透传 ScreenerView 填充代码过滤。
-        """
-        import ui.views.home_view as home_view_module
-        from ui.views.home_view import TOPIC_NAVIGATE, HomeView
-
-        # Mock NewsFeed 捕获 on_view_stock 回调
-        captured_props: dict = {}
-
-        def _fake_news_feed(**kwargs: Any) -> Any:
-            captured_props.update(kwargs)
-            return MagicMock(name="NewsFeed")
-
-        monkeypatch.setattr(home_view_module, "NewsFeed", _fake_news_feed)
-
-        component = make_component(HomeView)
-        page = _make_fake_page()
-        run_mount_effects(component, page=page)
-        render_once(component)
-
-        on_view_stock = captured_props.get("on_view_stock")
-        assert on_view_stock is not None, "NewsFeed 应含 on_view_stock 回调"  # noqa: weak-assertion chain-guard, 非终态: 后续 assert_called_once_with 是强断言
-
-        # 触发回调 (模拟用户点击新闻中「查看个股」按钮)
-        page.pubsub.send_all_on_topic.reset_mock()
-        on_view_stock("600000")
-
-        # 验证: pubsub 广播深链 (携带代码) 导航到 screener tab
-        page.pubsub.send_all_on_topic.assert_called_once_with(TOPIC_NAVIGATE, "screener:600000")
-
-    def test_on_view_stock_empty_code_falls_back(
-        self, mock_i18n_state, mock_app_colors_state, mock_home_vm, monkeypatch
-    ) -> None:
-        """page 可用 + 代码为空 → 降级纯 tab 导航 "screener" (空段消息会被协议解析吞掉)."""
-        import ui.views.home_view as home_view_module
-        from ui.views.home_view import TOPIC_NAVIGATE, HomeView
-
-        captured_props: dict = {}
-
-        def _fake_news_feed(**kwargs: Any) -> Any:
-            captured_props.update(kwargs)
-            return MagicMock(name="NewsFeed")
-
-        monkeypatch.setattr(home_view_module, "NewsFeed", _fake_news_feed)
-
-        component = make_component(HomeView)
-        page = _make_fake_page()
-        run_mount_effects(component, page=page)
-        render_once(component)
-
-        on_view_stock = captured_props.get("on_view_stock")
-        assert on_view_stock is not None  # noqa: weak-assertion chain-guard, 非终态: 后续 assert_called_once_with 是强断言
-
-        page.pubsub.send_all_on_topic.reset_mock()
-        on_view_stock("")
-
-        page.pubsub.send_all_on_topic.assert_called_once_with(TOPIC_NAVIGATE, "screener")
-
-    def test_on_view_stock_page_none_logs_debug(
-        self, mock_i18n_state, mock_app_colors_state, mock_home_vm, monkeypatch
-    ) -> None:
-        """L127-128: page 不可用 (ft.context.page 抛 RuntimeError) → except 守卫, 不抛异常.
-
-        覆盖 except RuntimeError: logger.debug 分支.
-        """
-        from flet.controls.context import _context_page
-
+    @staticmethod
+    def _mount_and_capture(monkeypatch: Any) -> tuple[Any, Any]:
         import ui.views.home_view as home_view_module
         from ui.views.home_view import HomeView
 
@@ -1479,9 +1420,61 @@ class TestOnViewStockNavigation:
         render_once(component)
 
         on_view_stock = captured_props.get("on_view_stock")
-        assert on_view_stock is not None  # noqa: weak-assertion chain-guard, 非终态: 后续 pubsub 未调用断言是强断言
+        assert on_view_stock is not None, "NewsFeed 应含 on_view_stock 回调"
+        return page, on_view_stock
 
-        # 模拟 page 不可用 (ft.context.page 抛 RuntimeError)
+    def test_on_view_stock_routes_resolved_ts_code_to_watchlist(
+        self, mock_i18n_state, mock_app_colors_state, mock_home_vm, monkeypatch
+    ) -> None:
+        """6 位码唯一映射为 000001.SZ → 深链 "watchlist:000001.SZ"（不改协议）。"""
+        from ui.views.home_view import TOPIC_NAVIGATE
+
+        mock_home_vm.resolved_ts_codes = {"000001": "000001.SZ"}
+        page, on_view_stock = self._mount_and_capture(monkeypatch)
+
+        page.pubsub.send_all_on_topic.reset_mock()
+        on_view_stock("000001")
+
+        page.pubsub.send_all_on_topic.assert_called_once_with(TOPIC_NAVIGATE, "watchlist:000001.SZ")
+
+    def test_on_view_stock_unmatched_does_not_navigate_and_toasts(
+        self, mock_i18n_state, mock_app_colors_state, mock_home_vm, monkeypatch
+    ) -> None:
+        """无法唯一映射 → 不导航、给出「未匹配标的」提示（不猜测交易所后缀）。"""
+        from ui.i18n import I18n
+
+        mock_home_vm.resolved_ts_codes = {}
+        page, on_view_stock = self._mount_and_capture(monkeypatch)
+
+        page.pubsub.send_all_on_topic.reset_mock()
+        page.toast.show.reset_mock()
+        on_view_stock("999999")
+
+        assert not page.pubsub.send_all_on_topic.called, "未匹配标的不得到达关注页"
+        page.toast.show.assert_called_once_with(I18n.get("news_stock_unmatched"), "warning")
+
+    def test_on_view_stock_empty_code_is_ignored(
+        self, mock_i18n_state, mock_app_colors_state, mock_home_vm, monkeypatch
+    ) -> None:
+        """空代码不产生导航与提示（链接仅对已校验代码渲染）。"""
+        page, on_view_stock = self._mount_and_capture(monkeypatch)
+
+        page.pubsub.send_all_on_topic.reset_mock()
+        page.toast.show.reset_mock()
+        on_view_stock("")
+
+        assert not page.pubsub.send_all_on_topic.called
+        page.toast.show.assert_not_called()
+
+    def test_on_view_stock_page_none_logs_debug(
+        self, mock_i18n_state, mock_app_colors_state, mock_home_vm, monkeypatch
+    ) -> None:
+        """page 不可用 (ft.context.page 抛 RuntimeError) → except 守卫, 不抛异常."""
+        from flet.controls.context import _context_page
+
+        mock_home_vm.resolved_ts_codes = {"600000": "600000.SH"}
+        page, on_view_stock = self._mount_and_capture(monkeypatch)
+
         page.pubsub.send_all_on_topic.reset_mock()
         token = _context_page.set(None)
         try:
@@ -1489,8 +1482,13 @@ class TestOnViewStockNavigation:
         finally:
             _context_page.reset(token)
 
-        # pubsub 未被调用 (page 不可用, 早返回)
         assert not page.pubsub.send_all_on_topic.called
+
+    def test_source_no_longer_routes_to_screener(self) -> None:
+        """D5-06: 「查看个股」不再发 screener 深链（未运行选股时必落空表）。"""
+        content = _read_source()
+        assert "watchlist:" in content
+        assert "screener:" not in content
 
 
 class TestNavigateToDataSource:

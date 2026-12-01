@@ -101,6 +101,7 @@
     "news_loading_more": "加载中…",
     "news_no_title": "无标题",
     "news_view_stock": "查看个股",
+    "news_stock_unmatched": "未匹配到对应标的，无法打开个股详情",
     "news_date_today": "今天",
     "news_time_unknown": "时间未知",
     "ai_generated_tag": "AI生成",
