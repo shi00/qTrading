@@ -577,20 +577,72 @@ class VectorBacktestEngine:
     async def _resolve_warmup_start(self, first_date: date) -> date | None:
         """解析行情预热起点（回测首个交易日前 _WARMUP_TRADING_DAYS 个交易日，D4-04①）。
 
-        以交易日历精确回溯（绝不使用自然日估算）；日历不可得或回溯失败时返回 None，
-        由调用方退回回测起点（保持旧行为，不伪造自然日起点）。
+        以交易日历精确回溯（绝不使用自然日估算）；日历不可得、回溯失败或无有效结果时
+        返回 None，由调用方退回回测起点（保持旧行为，不伪造自然日起点）。返回值经
+        :meth:`_coerce_warmup_start` 归一为**标量 date**——部分日历实现（如 engine 回退
+        构造的 TradeCalendarService 经 stock_dao stub / 返回结果集的日历）会返回
+        DataFrame/Series，直接对其调用 ``strftime`` 会抛 AttributeError。
         """
         calendar = getattr(self, "trade_calendar", None)
         if calendar is None:
             return None
         try:
             # 以回测首日的前一自然日为回溯终点，避免把首日本身计入预热窗口。
-            return await calendar.get_start_date_by_trade_days(first_date - timedelta(days=1), _WARMUP_TRADING_DAYS)
+            raw = await calendar.get_start_date_by_trade_days(first_date - timedelta(days=1), _WARMUP_TRADING_DAYS)
         except asyncio.CancelledError:
             raise
         # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 交易日历回溯异常. upgrade: 统一走 classify_error.
         except Exception as e:
             logger.warning("[VectorBacktestEngine] 预热起点解析失败，退回回测起点: %s", DataSanitizer.sanitize_error(e))
+            return None
+        return self._coerce_warmup_start(raw)
+
+    @staticmethod
+    def _coerce_warmup_start(value: object) -> date | None:
+        """把交易日历回溯结果归一为单个 date；空结果/无法解析返回 None。
+
+        生产路径 ``stock_dao.get_start_date_by_trade_days`` 返回标量 ``cal_date``；但部分
+        日历实现/离线 stub 可能返回仅含 ``cal_date`` 的 DataFrame/Series 或空结果集。
+        此处统一取「``cal_date`` 列（无则最后一列）的最后一个标量」并转为 ``date``，
+        避免对结果集直接 ``strftime`` 抛 AttributeError。
+        """
+        if value is None:
+            return None
+
+        # polars 结果集：取 cal_date（无则最后一列）的最后一个标量
+        if isinstance(value, pl.DataFrame):
+            if value.is_empty():
+                return None
+            series = value["cal_date"] if "cal_date" in value.columns else value[value.columns[-1]]
+            value = series[-1]
+        elif isinstance(value, pl.Series):
+            if value.is_empty():
+                return None
+            value = value[-1]
+        else:
+            import pandas as pd
+
+            if isinstance(value, pd.DataFrame):
+                if value.empty:
+                    return None
+                column = value["cal_date"] if "cal_date" in value.columns else value.iloc[:, -1]
+                value = column.iloc[-1]
+            elif isinstance(value, pd.Series):
+                if value.empty:
+                    return None
+                value = value.iloc[-1]
+
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+
+        # numpy.datetime64 / 其它可被 pandas 解析的日期标量
+        try:
+            import pandas as pd
+
+            return pd.Timestamp(value).date()  # type: ignore[arg-type]  # 运行时兜底：任意可转换的日期标量
+        except (TypeError, ValueError):
             return None
 
     @staticmethod

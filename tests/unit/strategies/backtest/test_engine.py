@@ -1794,6 +1794,50 @@ class TestLoadQuotesWarmup:
         assert matched[0].affected_stock_count == 1
         assert "688001.SH" in matched[0].error_message
 
+    @pytest.mark.asyncio
+    async def test_calendar_dataframe_result_is_normalized_to_scalar(self):
+        """真实路径：trade_cal 返回 DataFrame 时归一为标量日期，预热生效且仍过滤回区间（D4-04 回归）。
+
+        不复用 mock 隐藏类型：日历对象直接返回仅含 ``cal_date`` 的 DataFrame，验证
+        ``_resolve_warmup_start`` 归一为标量后 ``_load_quotes`` 能正确格式化、按预热起点加载、
+        并仍过滤回 ``trade_date >= trade_dates[0]``。
+        """
+        import pandas as pd
+
+        calls: list = []
+        calendar = self._fake_calendar(pd.DataFrame({"cal_date": [date(2024, 1, 1)]}), calls)
+        warmup = self._warmup_dates(20)
+        backtest = [date(2024, 1, 21), date(2024, 1, 22)]
+        engine = self._engine(pd.DataFrame(self._rows("000001.SZ", warmup + backtest)), calendar)
+
+        result, _ = await engine._load_quotes(backtest)
+
+        kwargs = engine.cache.quote_dao.get_daily_quotes.await_args.kwargs
+        assert kwargs["start_date"] == "20240101"  # 预热起点取自 DataFrame.cal_date
+        assert min(result["trade_date"].to_list()) == date(2024, 1, 21)  # 仍过滤回回测区间
+        first_avg = result.filter(pl.col("trade_date") == date(2024, 1, 21))["avg_daily_volume"].to_list()[0]
+        assert first_avg == pytest.approx(10000.0, rel=1e-9)
+
+    @pytest.mark.asyncio
+    async def test_calendar_empty_dataframe_falls_back_to_start(self):
+        """真实路径：trade_cal 返回空 DataFrame（stock_dao 无数据）时归一为 None，退回起点且不崩溃。
+
+        复现 golden snapshot 场景：engine 回退构造的 TradeCalendarService 经 stock_dao stub
+        返回空 DataFrame；修复前对其 ``strftime`` 抛 AttributeError。
+        """
+        import pandas as pd
+
+        calls: list = []
+        calendar = self._fake_calendar(pd.DataFrame(columns=["cal_date"]), calls)
+        backtest = [date(2024, 1, 21), date(2024, 1, 22)]
+        engine = self._engine(pd.DataFrame(self._rows("000001.SZ", backtest)), calendar)
+
+        result, _ = await engine._load_quotes(backtest)
+
+        kwargs = engine.cache.quote_dao.get_daily_quotes.await_args.kwargs
+        assert kwargs["start_date"] == "20240121"  # 无有效预热 → 退回回测起点
+        assert min(result["trade_date"].to_list()) == date(2024, 1, 21)
+
 
 class TestGenerateSignals:
     def _make_engine(self):
