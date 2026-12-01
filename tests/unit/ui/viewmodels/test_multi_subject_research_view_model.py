@@ -129,6 +129,126 @@ def test_prepare_failure_is_explicit_missing() -> None:
     assert vm.state.notice_key == NOTICE_PARTIAL
 
 
+def test_toggle_checks_in_excluded_key_removes_it_from_excluded() -> None:
+    """勾入即移除不变量：select_all 截断后手动勾入排除项，立即退出排除集。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+    assert vm.state.excluded_keys == ("screener_candidate:3",)
+
+    vm.toggle("screener_candidate:1")  # 取消一个旧项腾出名额
+    vm.toggle("screener_candidate:3")  # 勾入被排除的标的 3
+
+    assert vm.state.selected_keys == ("screener_candidate:2", "screener_candidate:3")
+    assert vm.state.excluded_keys == ()
+    assert set(vm.state.selected_keys).isdisjoint(vm.state.excluded_keys)
+
+
+def test_submit_after_manual_check_in_no_duplicate_missing() -> None:
+    """select_all 截断后手动勾入排除项再提交：该标的参与对比，不再作为超限缺失重复列出。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+    vm.toggle("screener_candidate:1")
+    vm.toggle("screener_candidate:3")
+
+    prepared: list[str] = []
+    vm.submit(lambda key: prepared.append(key) or True)
+
+    assert prepared == ["screener_candidate:2", "screener_candidate:3"]
+    comparison = vm.state.comparison
+    assert comparison is not None
+    assert "标的2" not in comparison.missing_objects
+    assert "标的3" not in comparison.missing_objects
+    assert vm.state.notice_key == NOTICE_SUBMITTED
+
+
+def test_submit_keeps_unchecked_excluded_keys_as_over_limit_missing() -> None:
+    """未手动勾入的其余排除项如实保留：提交时仍作为 over_limit 缺失显式列出（不静默抹除截断事实）。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+    vm.toggle("screener_candidate:1")  # 取消旧项，未勾入排除项
+
+    prepared: list[str] = []
+    vm.submit(lambda key: prepared.append(key) or True)
+
+    assert prepared == ["screener_candidate:2"]
+    comparison = vm.state.comparison
+    assert comparison is not None
+    assert "标的3" in comparison.missing_objects
+    assert vm.state.notice_key == NOTICE_PARTIAL
+
+
+def test_uncheck_does_not_touch_excluded_keys() -> None:
+    """取消勾选语义：取消勾选只移出选取集，不回填也不清空排除集。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+
+    vm.toggle("screener_candidate:1")
+
+    assert vm.state.selected_keys == ("screener_candidate:2",)
+    assert vm.state.excluded_keys == ("screener_candidate:3",)
+
+
+def test_toggle_excluded_key_twice_leaves_neither_selected_nor_excluded() -> None:
+    """重复 toggle 同一排除项：勾入移出排除集，再取消后两边都不在（显式操作覆盖截断记录）。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+    vm.toggle("screener_candidate:1")
+
+    vm.toggle("screener_candidate:3")
+    vm.toggle("screener_candidate:3")
+
+    assert vm.state.selected_keys == ("screener_candidate:2",)
+    assert vm.state.excluded_keys == ()
+
+
+def test_select_all_twice_rebuilds_disjoint_selection() -> None:
+    """select_all 二次调用：从候选全量重建互斥的选取/排除集。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+    vm.toggle("screener_candidate:1")
+    vm.toggle("screener_candidate:3")  # 勾入排除项，截断记录已被覆盖
+
+    vm.select_all()
+
+    assert vm.state.selected_keys == ("screener_candidate:1", "screener_candidate:2")
+    assert vm.state.excluded_keys == ("screener_candidate:3",)
+
+
+def test_toggle_excluded_key_at_limit_is_refused_and_keeps_excluded() -> None:
+    """上限边界：名额已满时勾入排除项被拒绝，选取/排除集均不变。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+
+    vm.toggle("screener_candidate:3")
+
+    assert vm.state.selected_keys == ("screener_candidate:1", "screener_candidate:2")
+    assert vm.state.excluded_keys == ("screener_candidate:3",)
+    assert vm.state.notice_key == NOTICE_LIMIT_REACHED
+
+
+def test_select_all_then_uncheck_all_then_check_excluded_key() -> None:
+    """全选后逐个取消再勾入排除项：取消保留排除集，勾入移除该项。"""
+
+    vm = _vm(limit=2)
+    vm.select_all()
+    vm.toggle("screener_candidate:1")
+    vm.toggle("screener_candidate:2")
+    assert vm.state.selected_keys == ()
+    assert vm.state.excluded_keys == ("screener_candidate:3",)
+
+    vm.toggle("screener_candidate:3")
+
+    assert vm.state.selected_keys == ("screener_candidate:3",)
+    assert vm.state.excluded_keys == ()
+
+
 def test_unselectable_candidate_is_listed_as_missing_after_submit() -> None:
     vm = MultiSubjectResearchViewModel()
     vm.open_candidates(
