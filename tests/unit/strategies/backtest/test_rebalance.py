@@ -1973,6 +1973,135 @@ class TestDiffRebalance:
         # 且预留比例被真正扣除（investable 已按 1 - reserve 缩小，现金不可能是满仓结算）
         assert sim.cash / total_assets < 1.0 - 0.01
 
+    @staticmethod
+    def _multi_quote(rows: list[tuple[str, bool]]) -> pl.DataFrame:
+        """构造多标的单日行情（报价平盘 10 元，可指定是否可交易）。"""
+        return pl.DataFrame(
+            {
+                "ts_code": [r[0] for r in rows],
+                "trade_date": [date(2024, 1, 8)] * len(rows),
+                "raw_open": [10.0] * len(rows),
+                "raw_close": [10.0] * len(rows),
+                "qfq_open": [10.0] * len(rows),
+                "qfq_close": [10.0] * len(rows),
+                "is_tradable": [r[1] for r in rows],
+                "avg_daily_volume": [5_000_000.0] * len(rows),
+            }
+        )
+
+    def test_frozen_positions_do_not_spend_cash_reserve(self) -> None:
+        """D4-03：旧仓全部停牌无法卖出且现金恰等于预留垫时，不得发生任何新买入。
+
+        期初现金 10,000 恰为总资产 100,000 的 10% 预留垫；两只旧仓各 45,000 元
+        全部停牌（无法卖出回收现金），但市值仍计入 total_assets，使 investable
+        高达 90,000。旧实现 budget=min(investable, cash)=10,000 会把预留垫花掉；
+        修复后可动用现金 spendable=0，新仓一笔都不能买。
+        """
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=100_000.0,
+            cash_reserve_pct=0.1,
+            max_position_count=2,
+            max_single_weight=1.0,
+            min_rebalance_delta_pct=0.0,
+            rebalance_freq="weekly",
+        )
+        sim = PortfolioSimulator(
+            config,
+            TransactionCostModel(
+                TransactionCostConfig(
+                    commission_rate=0.0,
+                    commission_min=0.0,
+                    stamp_duty_rate=0.0,
+                    transfer_fee_rate=0.0,
+                    slippage_bps=0.0,
+                )
+            ),
+        )
+        sim.cash = 10_000.0
+        for code in ("000001.SZ", "000002.SZ"):
+            self._add_pos(sim, code, 4_500, 10.0)
+
+        signals = pl.DataFrame(
+            {
+                "execution_date": [date(2024, 1, 8), date(2024, 1, 8)],
+                "ts_code": ["000003.SZ", "000004.SZ"],
+                "signal_rank": [2, 1],
+            }
+        )
+        quotes = self._multi_quote(
+            [("000001.SZ", False), ("000002.SZ", False), ("000003.SZ", True), ("000004.SZ", True)]
+        )
+        sim._rebalance_diff(date(2024, 1, 8), signals, quotes)
+
+        # 预留垫不可动用：新仓一笔都不能买，现金原样保留
+        assert [t for t in sim.trades_list if t["action"] == "buy"] == []
+        assert sim.cash == pytest.approx(10_000.0)
+        reserve_skips = [r for r in sim.skipped_list if r["reason"] == "cash_reserve_floor"]
+        assert {r["ts_code"] for r in reserve_skips} == {"000003.SZ", "000004.SZ"}
+        total_assets = sim.cash + sum(p["volume"] * p["qfq_entry_price"] for p in sim.positions.values())
+        assert sim.cash / total_assets >= config.cash_reserve_pct - 1e-9
+
+    def test_frozen_position_occupies_slot_and_caps_new_positions(self) -> None:
+        """D4-03：停牌旧仓冻结时仍占用持仓槽位，新开仓不得突破 max_position_count。
+
+        旧仓 A 停牌无法卖出（继续占用 1 个槽位），B 正常卖出回收 45,000 现金。
+        max_position_count=2 → 剩余可开新仓槽位仅 1 个；目标两只新标的只有一只
+        可成交，另一只必须记 position_slots_exhausted 跳过，且现金比例不低于
+        预留线。
+        """
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=100_000.0,
+            cash_reserve_pct=0.1,
+            max_position_count=2,
+            max_single_weight=1.0,
+            min_rebalance_delta_pct=0.0,
+            rebalance_freq="weekly",
+        )
+        sim = PortfolioSimulator(
+            config,
+            TransactionCostModel(
+                TransactionCostConfig(
+                    commission_rate=0.0,
+                    commission_min=0.0,
+                    stamp_duty_rate=0.0,
+                    transfer_fee_rate=0.0,
+                    slippage_bps=0.0,
+                )
+            ),
+        )
+        sim.cash = 10_000.0
+        for code in ("000001.SZ", "000002.SZ"):
+            self._add_pos(sim, code, 4_500, 10.0)
+
+        signals = pl.DataFrame(
+            {
+                "execution_date": [date(2024, 1, 8), date(2024, 1, 8)],
+                "ts_code": ["000003.SZ", "000004.SZ"],
+                "signal_rank": [2, 1],
+            }
+        )
+        quotes = self._multi_quote(
+            [("000001.SZ", False), ("000002.SZ", True), ("000003.SZ", True), ("000004.SZ", True)]
+        )
+        sim._rebalance_diff(date(2024, 1, 8), signals, quotes)
+
+        # B 卖出回收现金；A 停牌继续占用槽位
+        assert {t["ts_code"] for t in sim.trades_list if t["action"] == "sell"} == {"000002.SZ"}
+        buys = {t["ts_code"] for t in sim.trades_list if t["action"] == "buy"}
+        assert len(buys) == 1
+        assert buys <= {"000003.SZ", "000004.SZ"}
+        # 持仓股票数（含冻结旧仓）不超过上限
+        assert len(sim.positions) == config.max_position_count
+        assert "000001.SZ" in sim.positions
+        slot_skips = [r for r in sim.skipped_list if r["reason"] == "position_slots_exhausted"]
+        assert {r["ts_code"] for r in slot_skips} == {"000003.SZ", "000004.SZ"} - buys
+        total_assets = sim.cash + sum(p["volume"] * p["qfq_entry_price"] for p in sim.positions.values())
+        assert sim.cash / total_assets >= config.cash_reserve_pct - 1e-9
+
     def test_sparse_signal_cap_appends_warning(self) -> None:
         """D1-M3：候选数 N < 1/max_single_weight 时向 warnings 注入仓位上限告警。"""
         sim, _config = self._make_simulator(rebalance_freq="weekly", max_single_weight=0.1)

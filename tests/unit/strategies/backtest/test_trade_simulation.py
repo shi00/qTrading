@@ -1557,7 +1557,9 @@ class TestAdjustedUnitsContract:
         simulator = self._make_simulator(cost_config=cost_config)
 
         buy_quote = self._quote(10.0, 2.0)
-        simulator._buy_to_target(date(2024, 1, 2), {"000001.SZ": 2_000.0}, {"000001.SZ": buy_quote}, 2_000.0)
+        # D4-03：budget 是「含费用支出的可动用现金上限」，现金充足时传现金余额，
+        # 避免把目标金额当作硬上限而让最低佣金把 200 股挤成 100 股。
+        simulator._buy_to_target(date(2024, 1, 2), {"000001.SZ": 2_000.0}, {"000001.SZ": buy_quote}, simulator.cash)
 
         buy = simulator.get_results()[0].filter(pl.col("action") == "buy")
         assert buy["volume"][0] == 200
@@ -1660,11 +1662,12 @@ class TestBoardLotRules:
     def test_star_board_buy_allows_one_share_increment(self) -> None:
         """科创板目标 2500 元 @10 → 250 股（≥200、1 股递增，非 100 整数倍）。"""
         sim = self._simulator()
+        # D4-03：budget 是含费用支出的可动用现金上限；现金充足时传现金余额。
         sim._buy_to_target(
             date(2024, 1, 2),
             {"688001.SH": 2500.0},
             {"688001.SH": self._quote("688001.SH")},
-            2500.0,
+            sim.cash,
         )
         buy = sim.get_results()[0].filter(pl.col("action") == "buy")
         assert not buy.is_empty()
@@ -1759,3 +1762,175 @@ class TestBuyInvalidPriceParity:
         last_cash = float(positions.row(-1, named=True)["cash"])
         assert math.isfinite(last_cash)
         assert last_cash >= 0.0
+
+
+class TestCashReserveAndSlotGuard:
+    """D4-03：可动用现金（已扣现金预留垫）与持仓槽位（含冻结旧仓）双重约束。
+
+    旧行为：买入预算只按 self.cash 钳制，停牌/跌停冻结旧仓未回收现金时会把
+    预留垫一并花掉；且未卖出的冻结旧仓未扣减槽位，可继续买入超过
+    max_position_count。本类固定这些不变量。
+    """
+
+    @staticmethod
+    def _simulator(**kwargs) -> PortfolioSimulator:
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=100_000.0,
+            cash_reserve_pct=0.1,
+            **kwargs,
+        )
+        return PortfolioSimulator(config, TransactionCostModel(TransactionCostConfig(slippage_bps=0.0)))
+
+    @staticmethod
+    def _quote(ts_code: str, price: float = 10.0) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": [ts_code],
+                "trade_date": [date(2024, 1, 8)],
+                "raw_open": [price],
+                "raw_close": [price],
+                "qfq_open": [price],
+                "qfq_close": [price],
+                "qfq_ratio": [1.0],
+                "is_tradable": [True],
+                "avg_daily_volume": [5_000_000.0],
+            }
+        )
+
+    @staticmethod
+    def _add_pos(sim: PortfolioSimulator, ts_code: str, volume: int, price: float) -> None:
+        sim.positions[ts_code] = {
+            "volume": volume,
+            "cost_basis": float(volume * price),
+            "entry_date": date(2024, 1, 1),
+            "entry_price": price,
+            "qfq_entry_price": price,
+        }
+
+    def test_zero_spendable_budget_blocks_all_buys(self) -> None:
+        """可动用现金为 0（现金已低于预留线）时不发生任何买入，且逐笔留痕。"""
+        sim = self._simulator(max_position_count=10)
+        sim.cash = 20_000.0
+        targets = {"000001.SZ": 10_000.0, "000002.SZ": 10_000.0}
+        quotes = {code: self._quote(code) for code in targets}
+
+        sim._buy_to_target(date(2024, 1, 8), targets, quotes, budget=0.0)
+
+        assert sim.trades_list == []
+        assert sim.positions == {}
+        assert sim.cash == pytest.approx(20_000.0)
+        skips = [r for r in sim.skipped_list if r["reason"] == "cash_reserve_floor"]
+        assert {r["ts_code"] for r in skips} == set(targets)
+        assert all(r["target_value"] == pytest.approx(10_000.0) for r in skips)
+
+    def test_total_spend_including_fees_never_exceeds_spendable(self) -> None:
+        """主买入累计含佣金/过户费/滑点的支出不超过可动用现金上限。"""
+        sim = self._simulator(max_position_count=10)
+        sim.cash = 20_000.0
+        spendable = 12_000.0
+        targets = {"000001.SZ": 8_000.0, "000002.SZ": 8_000.0, "000003.SZ": 8_000.0}
+        quotes = {code: self._quote(code) for code in targets}
+
+        sim._buy_to_target(date(2024, 1, 8), targets, quotes, budget=spendable)
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert buys
+        total = sum(t["net_amount"] for t in buys)
+        assert total <= spendable + 1e-6
+        # net_amount 含费用：支出严格大于名义成交额（否则约束未覆盖费用）
+        assert total > sum(t["gross_amount"] for t in buys)
+
+    def test_reallocate_unfilled_respects_spendable_and_slots(self) -> None:
+        """补分配与主买入共享可动用现金与槽位约束，不得击穿预留垫。"""
+        sim = self._simulator(max_position_count=10, reallocate_unfilled=True)
+        sim.cash = 100_000.0
+        quotes = {"000002.SZ": self._quote("000002.SZ", 10.0)}
+        buy_targets = {"000002.SZ": 50_000.0}
+        spent_by_code = {"000002.SZ": 0.0}
+
+        # 可动用现金仅剩 5,000：一手 5,000 + 费用超限 → 不成交
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            buy_targets,
+            quotes,
+            ["000002.SZ"],
+            30_000.0,
+            spent_by_code,
+            spendable_remaining=5_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+        )
+        assert sim.trades_list == []
+        assert sim.cash == pytest.approx(100_000.0)
+
+        # 新开仓但剩余槽位为 0 → 不成交
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            buy_targets,
+            quotes,
+            ["000002.SZ"],
+            30_000.0,
+            spent_by_code,
+            spendable_remaining=40_000.0,
+            available_slots=0,
+            slot_blocked=set(),
+        )
+        assert sim.trades_list == []
+
+        # 槽位与预算均充足 → 成交且含费用支出不超过可动用现金
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            buy_targets,
+            quotes,
+            ["000002.SZ"],
+            30_000.0,
+            spent_by_code,
+            spendable_remaining=40_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+        )
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert len(buys) == 1
+        assert sum(t["net_amount"] for t in buys) <= 40_000.0 + 1e-6
+
+    def test_new_positions_respect_remaining_slots(self) -> None:
+        """槽位耗尽后跳过新标的并留痕；已有持仓加仓不消耗新槽位。"""
+        sim = self._simulator(max_position_count=1)
+        self._add_pos(sim, "000001.SZ", 100, 10.0)
+        sim.cash = 100_000.0
+        targets = {"000001.SZ": 10_000.0, "000002.SZ": 10_000.0}
+        quotes = {code: self._quote(code) for code in targets}
+
+        sim._buy_to_target(
+            date(2024, 1, 8),
+            targets,
+            quotes,
+            budget=100_000.0,
+            signal_order=["000001.SZ", "000002.SZ"],
+        )
+
+        # 已有持仓 A 的加仓正常成交（不占新槽位）
+        buys = {t["ts_code"] for t in sim.trades_list if t["action"] == "buy"}
+        assert buys == {"000001.SZ"}
+        assert sim.positions["000001.SZ"]["volume"] > 100
+        # 新标的 B 因槽位为 0 被跳过，持仓股票数不超过上限
+        assert "000002.SZ" not in sim.positions
+        assert len(sim.positions) == 1
+        assert any(r["ts_code"] == "000002.SZ" and r["reason"] == "position_slots_exhausted" for r in sim.skipped_list)
+
+    def test_frozen_positions_exhaust_all_slots(self) -> None:
+        """冻结旧仓占满槽位时，任何新标的都不得买入（不突破 max_position_count）。"""
+        sim = self._simulator(max_position_count=2)
+        for code in ("000001.SZ", "000002.SZ"):
+            self._add_pos(sim, code, 100, 10.0)
+        sim.cash = 100_000.0
+        targets = {"000003.SZ": 10_000.0, "000004.SZ": 10_000.0}
+        quotes = {code: self._quote(code) for code in targets}
+
+        sim._buy_to_target(date(2024, 1, 8), targets, quotes, budget=100_000.0)
+
+        assert sim.trades_list == []
+        assert len(sim.positions) == 2
+        assert {r["ts_code"] for r in sim.skipped_list if r["reason"] == "position_slots_exhausted"} == set(targets)
