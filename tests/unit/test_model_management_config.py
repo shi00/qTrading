@@ -225,6 +225,50 @@ class TestCompareAndSave:
         assert raw["model_management"]["security_state"]["security_revision"] == 0
         assert raw["model_management"]["security_state"]["grants"] == []
 
+    def test_draft_save_rejects_litellm_connection_without_provider(self, isolated_config):
+        """D6-02：草稿保存拒绝 litellm_chat 空 provider 连接——外发许可绑定必然
+        fail-closed，不允许把必失败的连接写入磁盘。"""
+        cfg_mod.ConfigHandler.ensure_defaults()
+        payload = self._payload(isolated_config)
+        payload["connections"] = [
+            {
+                "connection_id": "c-empty-provider",
+                "name": "自定义兼容",
+                "adapter_kind": "litellm_chat",
+                "provider": "",
+                "model": "custom-model",
+                "billing": {"mode": "usage_only", "pricing_unit": "llm_tokens"},
+            }
+        ]
+        before = _read_raw_config(isolated_config)
+
+        result = cfg_mod.ConfigHandler.compare_and_save_model_management(payload["config_revision"], payload, "op-d602")
+
+        assert result.status == "not_committed"
+        assert _read_raw_config(isolated_config) == before
+
+    def test_security_command_not_blocked_by_empty_provider_connection(self, isolated_config):
+        """D6-02：安全命令不因既有空 provider 连接被连带阻断（否则无法经迁移 /
+        激活流程修复历史配置）。"""
+        cfg_mod.ConfigHandler.ensure_defaults()
+        payload = self._payload(isolated_config)
+        payload["connections"] = [
+            {
+                "connection_id": "11111111-1111-4111-8111-111111111111",
+                "name": "自定义兼容",
+                "adapter_kind": "litellm_chat",
+                "provider": "",
+                "model": "custom-model",
+                "billing": {"mode": "usage_only", "pricing_unit": "llm_tokens"},
+            }
+        ]
+
+        result = cfg_mod.ConfigHandler.compare_and_save_model_management(
+            payload["config_revision"], payload, "op-d602-sec", update_security_state=True
+        )
+
+        assert result.status == "committed"
+
     def test_security_command_path_updates_security_state(self, isolated_config):
         cfg_mod.ConfigHandler.ensure_defaults()
         payload = self._payload(isolated_config)

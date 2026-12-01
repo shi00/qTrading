@@ -643,6 +643,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         elif draft.adapter_kind == ADAPTER_LITELLM:
             if not draft.model.strip():
                 errors.append("model_connection_error_model_required")
+            # D6-02：云端出站许可绑定要求非空 provider（空 provider 在派发准备阶段
+            # 必抛 ValueError），创建 / 编辑即拦截，不允许保存后再失败。
+            if not draft.provider.strip():
+                errors.append("model_connection_error_provider_required")
         elif draft.adapter_kind == ADAPTER_GGUF_CHAT:
             if not draft.dialog_model_path.strip():
                 errors.append("model_connection_error_dialog_required")

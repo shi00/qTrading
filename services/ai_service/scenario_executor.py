@@ -1484,109 +1484,146 @@ class ScenarioExecutor:
                 # F19③：许可线性化点的安全修订固化进审计元数据（F01：permit 权威）
                 attempt_metadata["security_revision"] = getattr(permit, "security_revision", 0)
 
-                compatibility = self._compatibility.resolve_execution_params(
-                    {"adapter_kind": connection.adapter_kind, "adapter_options": dict(connection.adapter_options)}
-                )
-                if not compatibility.compatible:
-                    last_reason = f"incompatible: {compatibility.reason}"
-                    if reservation_id is not None:
-                        # 本次尝试已预留 / 派发，失败终态即时收敛（结算该次预留）；
-                        # T-04：严格路径同样不靠结算补写 attempt 行（未 begin）。
-                        await self._submit_failed_terminal(
-                            identity,
-                            attempt_id,
-                            last_reason,
-                            reservation_id,
-                            metadata=attempt_metadata,
-                            ledger=ledger,
-                            duration_ms=_elapsed_ms(clock, attempt_started_at),
-                            insert_if_missing=not policy.strict_required_registration,
-                        )
-                    # C12：原自管循环 break 语义等价——结束本候选，返回失败终态
-                    # （不重试；Tenacity 对成功返回值直接透传）。M08：携带该次
-                    # 尝试身份（本尝试已预留/派发，出口不得顶替为其他 attempt）。
-                    return _CandidateOutcome(
-                        status="failed", reason=last_reason, outputs=(), usages=(), attempt_id=attempt_id
+                # D6-02：``authorize_attempt`` 之后的全部前置准备（兼容性解析 / 外发
+                # 确认许可绑定 / attempt 登记）都在实际出站之前，任一步骤异常都可 100%
+                # 证明零出站——必须走零成本失败终态收敛释放本次预留，否则预留停留
+                # dispatched，恢复时转 held_unconfirmed 锁死月度预算。典型触发：自定义
+                # 兼容连接 ``provider=""`` 使 bind_egress_ack_permit 抛 ValueError。
+                # 取消（BaseException）不进入本分支，由外层取消边界收敛后原样传播（R2）。
+                try:
+                    compatibility = self._compatibility.resolve_execution_params(
+                        {"adapter_kind": connection.adapter_kind, "adapter_options": dict(connection.adapter_options)}
                     )
-                effective_connection = replace(connection, adapter_options=compatibility.resolved_options)
-
-                # D13-002：在许可线性化点为本次 attempt 签发外发确认许可（纯绑定，零 IO），
-                # 绑定 attempt / invocation / owner / 连接 / provider / 模型 / 目标 / 有效期；
-                # 云适配器在凭据解析前校验，禁止跨 attempt / 跨会话复用（缺许可 fail-closed）。
-                attempt_context = AttemptContext(
-                    owner_session_id=owner_session_id,
-                    owner_epoch=owner_epoch,
-                    invocation_id=identity.invocation_id,
-                    attempt_id=attempt_id,
-                )
-                if requires_egress:
-                    attempt_context = replace(
-                        attempt_context,
-                        egress_permit=bind_egress_ack_permit(
-                            attempt_context=attempt_context,
-                            resolved_connection=effective_connection,
-                            now=clock(),
-                            deadline=identity.deadline,
-                        ),
-                    )
-
-                # 真正进入适配器执行前建立实际尝试记录（§6.2 步骤 4）。F18：每次真实
-                # 尝试独立 attempt 行（携带该次 retry_index）；同一次写账的持久化重放
-                # 沿用该次身份（幂等，不重建）。F16：owner 齐传启用 F23 身份强门；
-                # attempt_row 携带预留 ID。
-                begin_outcome = await self._recorder.begin_attempt(
-                    attempt_id=attempt_id,
-                    invocation_id=identity.invocation_id,
-                    configured_model=connection.model,
-                    attempt_row=self._attempt_row(
-                        identity, cand, connection, snapshot, permit, reservation_id, retry_index
-                    ),
-                    owner_session_id=owner_session_id,
-                    owner_epoch=owner_epoch,
-                )
-                if not begin_outcome.persisted:
-                    reason = f"attempt registration unavailable: {begin_outcome.error_code}"
-                    if reservation_id is None and not policy.strict_required_registration:
-                        # T-04（旧业务兼容）：旧直推链 usage_only 无预留、无账本副作用
-                        # 可收敛——维持 M08 之前的既有降级（进程内继续派发，账本不可用
-                        # 时该次无 attempt 行，费用事实不可达）；严格路径（Agent 聊天
-                        # 回合）与费用型预留仍按必需登记失败零出站。
-                        logger.warning(
-                            "[ScenarioExecutor] attempt row unavailable (%s), continuing in-memory "
-                            "execution (legacy usage_only, task=%s)",
-                            begin_outcome.error_code,
-                            identity.task_id,
-                        )
-                    else:
-                        # 必需登记失败（DD SQ-02 / F27「必需记录失败 0 出站」）：账本不可用 /
-                        # 超时 / owner 失权均为 invocation 级事实，切换候选无济——本尝试零
-                        # 出站并明确失败；有活跃预留时提交 failed 终态转换预留 settled（不留
-                        # 悬挂占用）；T-04：严格路径不靠结算补写 attempt 行（未 begin）。
-                        logger.warning(
-                            "[ScenarioExecutor] required attempt registration failed (%s), zero outbound (task=%s)",
-                            begin_outcome.error_code,
-                            identity.task_id,
-                        )
+                    if not compatibility.compatible:
+                        last_reason = f"incompatible: {compatibility.reason}"
                         if reservation_id is not None:
+                            # 本次尝试已预留 / 派发，失败终态即时收敛（结算该次预留）；
+                            # T-04：严格路径同样不靠结算补写 attempt 行（未 begin）。
                             await self._submit_failed_terminal(
                                 identity,
                                 attempt_id,
-                                reason,
+                                last_reason,
                                 reservation_id,
                                 metadata=attempt_metadata,
                                 ledger=ledger,
                                 duration_ms=_elapsed_ms(clock, attempt_started_at),
                                 insert_if_missing=not policy.strict_required_registration,
                             )
+                        # C12：原自管循环 break 语义等价——结束本候选，返回失败终态
+                        # （不重试；Tenacity 对成功返回值直接透传）。M08：携带该次
+                        # 尝试身份（本尝试已预留/派发，出口不得顶替为其他 attempt）。
                         return _CandidateOutcome(
-                            status="failed",
-                            decision_hint="rejected",
-                            reason=reason,
-                            outputs=(),
-                            usages=(),
-                            halt_candidates=True,
-                            attempt_id=attempt_id,
+                            status="failed", reason=last_reason, outputs=(), usages=(), attempt_id=attempt_id
                         )
+                    effective_connection = replace(connection, adapter_options=compatibility.resolved_options)
+
+                    # D13-002：在许可线性化点为本次 attempt 签发外发确认许可（纯绑定，
+                    # 零 IO），绑定 attempt / invocation / owner / 连接 / provider / 模型 /
+                    # 目标 / 有效期；云适配器在凭据解析前校验，禁止跨 attempt / 跨会话
+                    # 复用（缺许可 fail-closed）。
+                    attempt_context = AttemptContext(
+                        owner_session_id=owner_session_id,
+                        owner_epoch=owner_epoch,
+                        invocation_id=identity.invocation_id,
+                        attempt_id=attempt_id,
+                    )
+                    if requires_egress:
+                        attempt_context = replace(
+                            attempt_context,
+                            egress_permit=bind_egress_ack_permit(
+                                attempt_context=attempt_context,
+                                resolved_connection=effective_connection,
+                                now=clock(),
+                                deadline=identity.deadline,
+                            ),
+                        )
+
+                    # 真正进入适配器执行前建立实际尝试记录（§6.2 步骤 4）。F18：每次真实
+                    # 尝试独立 attempt 行（携带该次 retry_index）；同一次写账的持久化重放
+                    # 沿用该次身份（幂等，不重建）。F16：owner 齐传启用 F23 身份强门；
+                    # attempt_row 携带预留 ID。
+                    begin_outcome = await self._recorder.begin_attempt(
+                        attempt_id=attempt_id,
+                        invocation_id=identity.invocation_id,
+                        configured_model=connection.model,
+                        attempt_row=self._attempt_row(
+                            identity, cand, connection, snapshot, permit, reservation_id, retry_index
+                        ),
+                        owner_session_id=owner_session_id,
+                        owner_epoch=owner_epoch,
+                    )
+                    if not begin_outcome.persisted:
+                        reason = f"attempt registration unavailable: {begin_outcome.error_code}"
+                        if reservation_id is None and not policy.strict_required_registration:
+                            # T-04（旧业务兼容）：旧直推链 usage_only 无预留、无账本副作用
+                            # 可收敛——维持 M08 之前的既有降级（进程内继续派发，账本不可用
+                            # 时该次无 attempt 行，费用事实不可达）；严格路径（Agent 聊天
+                            # 回合）与费用型预留仍按必需登记失败零出站。
+                            logger.warning(
+                                "[ScenarioExecutor] attempt row unavailable (%s), continuing in-memory "
+                                "execution (legacy usage_only, task=%s)",
+                                begin_outcome.error_code,
+                                identity.task_id,
+                            )
+                        else:
+                            # 必需登记失败（DD SQ-02 / F27「必需记录失败 0 出站」）：账本不可用 /
+                            # 超时 / owner 失权均为 invocation 级事实，切换候选无济——本尝试零
+                            # 出站并明确失败；有活跃预留时提交 failed 终态转换预留 settled（不留
+                            # 悬挂占用）；T-04：严格路径不靠结算补写 attempt 行（未 begin）。
+                            logger.warning(
+                                "[ScenarioExecutor] required attempt registration failed (%s), zero outbound (task=%s)",
+                                begin_outcome.error_code,
+                                identity.task_id,
+                            )
+                            if reservation_id is not None:
+                                await self._submit_failed_terminal(
+                                    identity,
+                                    attempt_id,
+                                    reason,
+                                    reservation_id,
+                                    metadata=attempt_metadata,
+                                    ledger=ledger,
+                                    duration_ms=_elapsed_ms(clock, attempt_started_at),
+                                    insert_if_missing=not policy.strict_required_registration,
+                                )
+                            return _CandidateOutcome(
+                                status="failed",
+                                decision_hint="rejected",
+                                reason=reason,
+                                outputs=(),
+                                usages=(),
+                                halt_candidates=True,
+                                attempt_id=attempt_id,
+                            )
+                except Exception as e:
+                    # D6-02：零出站前置准备失败——本尝试未 begin、未发起任何网络请求，
+                    # 费用确定为零：提交 failed 终态并结算预留（settled），不留
+                    # held_unconfirmed 占用（R21：零成本可证，不伪装未知）。
+                    reason = f"pre-outbound preparation failed: {type(e).__name__}"
+                    logger.warning(
+                        "[ScenarioExecutor] pre-outbound preparation failed (%s), zero outbound (task=%s)",
+                        type(e).__name__,
+                        identity.task_id,
+                    )
+                    if reservation_id is not None:
+                        await self._submit_failed_terminal(
+                            identity,
+                            attempt_id,
+                            reason,
+                            reservation_id,
+                            metadata=attempt_metadata,
+                            ledger=ledger,
+                            duration_ms=_elapsed_ms(clock, attempt_started_at),
+                            insert_if_missing=not policy.strict_required_registration,
+                        )
+                    return _CandidateOutcome(
+                        status="failed",
+                        decision_hint="failed",
+                        reason=reason,
+                        outputs=(),
+                        usages=(),
+                        attempt_id=attempt_id,
+                    )
 
                 # F19②：外发事实起点（await 表达式即视为外发已发起，此后取消时
                 # 无法证明是否已被上游消费）

@@ -730,6 +730,30 @@ def update_config_key(key: str, mutate: Callable[[dict], bool]) -> bool:
     return update_config_key_outcome(key, mutate) is ConfigMutationOutcome.COMMITTED
 
 
+def _litellm_connections_missing_provider(model_management: object) -> list[str]:
+    """列出 ``litellm_chat`` 连接中 ``provider`` 为空的 ``connection_id``（D6-02）。
+
+    云端外发许可绑定要求非空 provider（:func:`utils.egress_ack.bind_egress_ack_permit`
+    以空 provider fail-closed）。仅约束**草稿保存**：安全 / 迁移命令不因既有历史空
+    provider 连接被连带阻断（否则无法经激活流程修复），读路径同样保持宽容。
+    """
+    if not isinstance(model_management, dict):
+        return []
+    connections = model_management.get("connections")
+    if not isinstance(connections, list):
+        return []
+    missing: list[str] = []
+    for connection in connections:
+        if not isinstance(connection, dict):
+            continue
+        if connection.get("adapter_kind") != "litellm_chat":
+            continue
+        provider = connection.get("provider")
+        if not isinstance(provider, str) or not provider.strip():
+            missing.append(str(connection.get("connection_id", "")))
+    return missing
+
+
 def compare_and_save_model_management(
     expected_revision: int,
     payload: dict,
@@ -825,6 +849,19 @@ def compare_and_save_model_management(
                             merged_mm["migration_state"] = copy.deepcopy(disk_mm["migration_state"])
                         if "migration_transition" in disk_mm:
                             merged_mm["migration_transition"] = copy.deepcopy(disk_mm["migration_transition"])
+
+                if not update_security_state and not update_migration_state:
+                    # D6-02：仅约束草稿保存（连接定义唯一写入路径）——litellm_chat 连接
+                    # provider 为空时外发许可绑定必抛 ValueError（派发准备阶段零出站
+                    # 失败）；安全 / 迁移命令不因既有历史空 provider 连接被连带阻断
+                    # （否则无法经激活流程修复），读路径亦保持宽容。
+                    missing_provider = _litellm_connections_missing_provider(merged_mm)
+                    if missing_provider:
+                        cfg.logger.warning(
+                            "[ConfigHandler] compare_and_save: litellm_chat connections missing provider %s, aborting",
+                            missing_provider,
+                        )
+                        return ModelManagementSaveResult(status="not_committed", current_revision=current_revision)
 
                 committed_revision = current_revision + 1
                 merged_mm["config_revision"] = committed_revision

@@ -471,6 +471,7 @@ class TestSave:
         vm.start_add()
         vm.update_name("Added")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         await vm.save()
 
         payload, _revision, _op = svc.save_draft.await_args.args  # noqa: SLF001
@@ -1121,6 +1122,17 @@ class TestAdapterKindFields:
         errors = vm.validate_draft()
         assert errors  # 非空
 
+    def test_validation_requires_provider_for_litellm(self, vm):
+        """D6-02：litellm_chat 连接必须非空 provider（空 provider 在出站准备阶段
+        必抛 ValueError），创建即拦截，不允许保存后才失败。"""
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+
+        errors = vm.validate_draft()
+
+        assert "model_connection_error_provider_required" in errors
+
     async def test_validation_failure_blocks_save(self, vm):
         vm.start_add()
         ok = await vm.save()
@@ -1390,6 +1402,7 @@ class TestSyntheticTest:
         vm.start_add()
         vm.update_name("Probe")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
 
         with pytest.raises(asyncio.CancelledError) as exc_info:
             await vm.test()
@@ -2219,6 +2232,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_timeout_seconds("600")
 
         assert await vm.save() is True
@@ -2245,6 +2259,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
 
         assert await vm.save() is True
 
@@ -2259,6 +2274,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_timeout_seconds("0.2")
 
         assert await vm.save() is True
@@ -2275,6 +2291,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_timeout_seconds(raw)
 
         assert await vm.save() is True
@@ -2327,6 +2344,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_billing_mode("estimate_cost")
         vm.update_output_price("2.0")  # 只填输出价
 
