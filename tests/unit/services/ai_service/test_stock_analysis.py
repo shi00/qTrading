@@ -18,9 +18,16 @@ import json
 
 import pytest
 
-from core.model_management_types import AdapterResponse, ModelOutputValidationError
+from core.model_management_types import (
+    AdapterResponse,
+    ModelOutputValidationError,
+    NormalizedLLMUsage,
+    ScenarioExecutionResult,
+)
+from services.ai_service.connection_pricing import parse_connection_pricing, pricing_snapshot_metadata
 from services.ai_service.stock_analysis import (
     _finalize_legacy_analysis_output,
+    _scenario_usage_cost,
     _validate_analysis_output,
 )
 
@@ -48,6 +55,64 @@ def _payload() -> dict:
 
 def _response(content: str | None) -> AdapterResponse:
     return AdapterResponse(content=content, usage=None, actual_model="glm-4-air", metadata={"connection_id": "conn-1"})
+
+
+class TestScenarioUsageCost:
+    """D6-05: 新链成功结果回填真实 token/费用，未知费用保持 None（R21）。"""
+
+    @staticmethod
+    def _exec_result(usages: list[NormalizedLLMUsage]) -> ScenarioExecutionResult:
+        return ScenarioExecutionResult(
+            scenario_id="stock_analysis",
+            invocation_id="inv-1",
+            status="succeeded",
+            outputs=(),
+            candidate_decisions=(),
+            actual_usage=tuple(usages),
+        )
+
+    @staticmethod
+    def _llm_pricing_meta() -> dict:
+        pricing = parse_connection_pricing(
+            {
+                "mode": "estimate_cost",
+                "pricing_unit": "llm_tokens",
+                "input_price_per_m": "2.0",
+                "output_price_per_m": "4.0",
+            }
+        )
+        return {"pricing": pricing_snapshot_metadata(pricing)}
+
+    @staticmethod
+    def _usage(**overrides) -> NormalizedLLMUsage:
+        fields = {
+            "input_total_tokens": 1_000_000,
+            "uncached_input_tokens": 1_000_000,
+            "cache_read_tokens": None,
+            "cache_write_tokens": None,
+            "output_tokens": 500_000,
+        }
+        fields.update(overrides)
+        return NormalizedLLMUsage(**fields)
+
+    def test_known_usage_and_cost(self):
+        summary, cost = _scenario_usage_cost(self._exec_result([self._usage()]), self._llm_pricing_meta())
+        assert summary == {"total_tokens": 1_500_000}
+        assert cost == 4.0
+
+    def test_missing_pricing_keeps_cost_none(self):
+        summary, cost = _scenario_usage_cost(self._exec_result([self._usage()]), {"pricing": None})
+        assert summary == {"total_tokens": 1_500_000}
+        assert cost is None  # R21：未知费用不伪装为 0
+
+    def test_unknown_token_component_keeps_total_none(self):
+        usage = self._usage(input_total_tokens=None, uncached_input_tokens=None)
+        summary, cost = _scenario_usage_cost(self._exec_result([usage]), self._llm_pricing_meta())
+        assert summary == {"total_tokens": None}
+        assert cost is None
+
+    def test_no_reported_usage(self):
+        assert _scenario_usage_cost(self._exec_result([]), {}) == (None, None)
 
 
 class TestScenarioChainValidator:

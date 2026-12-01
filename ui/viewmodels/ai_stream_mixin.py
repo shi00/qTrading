@@ -103,6 +103,11 @@ def _resolve_candidate_total(context: dict, strategy: Any) -> int:
 _UNSAVED_STATUS_KEY_BY_AI_STATUS: dict[str, str] = {
     "budget_exceeded": "screener_done_not_saved_budget",
     "policy_not_acknowledged": "screener_done_not_saved_policy",
+    # S4 新链显式枚举状态（D6-05）：预算 / 授权拦截归入对应原因；
+    # 可用性拦截（unavailable）表示 AI 未跑成，与 failed 同归「分析失败」。
+    "budget_blocked": "screener_done_not_saved_budget",
+    "policy_blocked": "screener_done_not_saved_policy",
+    "unavailable": "screener_done_not_saved_failed",
     "failed": "screener_done_not_saved_failed",
 }
 
