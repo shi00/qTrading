@@ -2305,6 +2305,41 @@ class TestSina7x24Fallback:
             await nf_mod._fetch_sina_7x24_fallback()
 
 
+class TestGlobalNewsHistoryPaging:
+    """D5-02：``get_latest_global_news(page>1)`` 走新浪 7x24 分页；默认 page=1 行为不变。"""
+
+    @pytest.mark.asyncio
+    async def test_page_gt_one_delegates_to_sina_7x24_page(self):
+        """page>1 委托新浪 7x24 feed 指定页（CLS 缓存端点不支持分页）。"""
+        items = [{"content": "历史快讯", "time": "2024-01-01 09:00:00"}]
+        with patch(_S7X24_FALLBACK, AsyncMock(return_value=items)) as fallback_mock:
+            result = await NewsFetcher.get_latest_global_news(limit=5, page=3)
+        assert result == items
+        fallback_mock.assert_awaited_once_with(5, page=3)
+
+    @pytest.mark.asyncio
+    async def test_page_gt_one_respects_as_of_guard(self):
+        """历史 as_of 的 look-ahead 保护优先于分页补拉。"""
+        with patch(_S7X24_FALLBACK, AsyncMock(return_value=[{"content": "x"}])) as fallback_mock:
+            result = await NewsFetcher.get_latest_global_news(limit=5, page=2, as_of=datetime.date(2000, 1, 1))
+        assert result == []
+        fallback_mock.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch(_SINA_7X24_PARSE)
+    @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
+    async def test_fallback_passes_page_to_feed_request(self, mock_fetch, mock_parse):
+        """分页参数透传到源 feed 请求（page_size 与 limit 一致）。"""
+        nf_mod._S7X24_CONSECUTIVE_FAILURES = 0
+        mock_fetch.return_value = {}
+        utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
+        mock_parse.return_value = (_s7x24_docs([("历史页", utc)]), {})
+        result = await nf_mod._fetch_sina_7x24_fallback(limit=5, page=4)
+        assert [d["title"] for d in result] == ["历史页"]
+        assert mock_fetch.await_args.kwargs["page"] == 4
+        assert mock_fetch.await_args.kwargs["page_size"] == 5
+
+
 class TestLogWithSeverity:
     """直接测试 _log_with_severity helper：system→ERROR, recoverable→WARNING, operational→INFO。"""
 
