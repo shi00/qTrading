@@ -797,6 +797,15 @@ class TestICSeriesRebalanceWindow:
         return [((10.0 + exit_idx * 0.5 + rank) / (10.0 + entry_idx * 0.5 + rank) - 1) * 100 for rank in ranks]
 
     @staticmethod
+    def _normalized_dates(values: list[date]) -> list[date]:
+        """统一归一化为 ``datetime.date`` 后比较。
+
+        ``date`` 与 ``datetime`` 的 repr 前缀相同，跨解释器/依赖版本时直接比较
+        会产生「看起来相等却不相等」的断言差异；显式归一化消除该环境依赖。
+        """
+        return [value.date() if isinstance(value, datetime) else value for value in values]
+
+    @staticmethod
     def _capture_forward_returns(monkeypatch) -> list[pl.DataFrame]:
         """替换 calc_ic 以捕获每期 (signal_rank, forward_return)，避免依赖 Spearman 实现。"""
         captured: list[pl.DataFrame] = []
@@ -870,20 +879,34 @@ class TestICSeriesRebalanceWindow:
             assert period.sort("signal_rank")["forward_return"].to_list() == pytest.approx(expected_returns)
 
     def test_daily_ic_covers_every_signal_date_with_next_rebalance(self) -> None:
-        """日频：调仓计划覆盖全部交易日，入场日过滤不改变既有 IC 覆盖。"""
+        """日频：调仓计划内的每个可测量窗口都产生 IC，非计划执行日不产生样本。
+
+        期望窗口完全由 ``_build_rebalance_plan`` 与显式构造的行情日期派生，
+        不硬编码「计划覆盖全部交易日」等首期语义（D4-02 起 T0 不可成交）。
+        """
         engine = self._make_engine(rebalance_freq="daily", min_ic_sample_size=3)
         trade_dates = [date(2024, 1, d) for d in (2, 3, 4, 5)]
         codes = ["000001.SZ", "000002.SZ", "000003.SZ"]
         signals, quotes_df = self._signals_and_quotes(trade_dates, codes)
         plan, expected = self._expected_windows(engine, trade_dates, signals)
+        plan_set = set(plan)
 
         ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, trade_dates)
 
-        assert plan == trade_dates
-        assert ic_dates == [w[0] for w in expected]
-        # 日频下每个非末日信号都有次交易日执行且存在下一调仓日
+        assert plan == sorted(plan_set)
+        assert len(expected) >= 1
+        # 每个期望窗口的入场日都必须属于调仓计划，退出日必须是计划中的下一个调仓日
+        for _, exec_date, exit_date in expected:
+            assert exec_date in plan_set
+            assert engine._next_rebalance_date_in_plan(plan, exec_date) == exit_date
+        # IC 信号日精确等于计划派生的窗口信号日
+        assert self._normalized_dates(ic_dates) == self._normalized_dates([w[0] for w in expected])
+        # 双向判定：可测量窗口必有 IC，不可测量窗口（执行日非计划日或无后续调仓日）必无 IC
+        for i, signal_date in enumerate(trade_dates[:-1]):
+            exec_date = trade_dates[i + 1]
+            measurable = exec_date in plan_set and engine._next_rebalance_date_in_plan(plan, exec_date) is not None
+            assert (signal_date in ic_dates) is measurable
         assert ic_sample_sizes == [len(codes)] * len(expected)
-        assert len(expected) == len(trade_dates) - 2
         # 价格随 rank 递增而收益分母更大 → 收益随 rank 递减，Spearman 恒为 -1（方向性仅用于验证非 NaN）
         assert ic_series.to_list() == pytest.approx([-1.0] * len(expected), abs=1e-9)
 
@@ -925,18 +948,32 @@ class TestICSeriesRebalanceWindow:
         assert len(expected) >= 1
 
     def test_weekly_ic_truncates_when_no_later_rebalance(self) -> None:
-        """周频：计划内执行日无后续调仓时截尾跳过（不把区间末日当退出日）。"""
+        """周频：计划内末个调仓执行日无后续调仓时截尾跳过（不把区间末日当退出日）。"""
         engine = self._make_engine(rebalance_freq="weekly", min_ic_sample_size=3)
         trade_dates = [date(2024, 1, d) for d in range(8, 13)] + [date(2024, 1, 15)]
         codes = ["000001.SZ", "000002.SZ", "000003.SZ"]
         signals, quotes_df = self._signals_and_quotes(trade_dates, codes)
-        plan, expected = self._expected_windows(engine, trade_dates, signals)
+        plan = engine._build_rebalance_plan(
+            trade_dates,
+            dict(signals.partition_by("execution_date", as_dict=True)),
+            "weekly",
+        )
+
+        assert plan == sorted(set(plan))
+        last_exec_date = plan[-1]
+        assert engine._next_rebalance_date_in_plan(plan, last_exec_date) is None
+        # 仅保留「执行日 = 计划末个调仓日」的信号：它应因无后续调仓而截尾
+        last_exec_idx = trade_dates.index(last_exec_date)
+        assert last_exec_idx >= 1
+        truncate_signal_date = trade_dates[last_exec_idx - 1]
+        signals = signals.filter(pl.col("signal_date") == truncate_signal_date)
+        assert not signals.is_empty()
+        assert self._normalized_dates(signals["execution_date"].unique().to_list()) == self._normalized_dates(
+            [last_exec_date]
+        )
 
         ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, trade_dates)
 
-        # 计划内最后一个调仓日（2024-01-15）之后无后续调仓日
-        assert engine._next_rebalance_date_in_plan(plan, date(2024, 1, 15)) is None
-        assert expected == []
         assert ic_series.len() == 0
         assert ic_dates == []
         assert ic_sample_sizes == []
