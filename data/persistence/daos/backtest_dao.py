@@ -19,10 +19,22 @@ from utils.log_decorators import PerfThreshold, log_async_operation
 logger = logging.getLogger(__name__)
 
 
+def _sanitize_non_finite(value: Any) -> Any:
+    """D4-01: 非有限浮点（NaN/±inf）统一归一为 None（缺失，R21 不伪装）。
+
+    非有限值无法写入 Finite 数值列，也会让 JSONB 序列化产出非标准 JSON；
+    只在 ``float`` 上判定，int/bool/str/None 原样返回。
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
 def _serialize_jsonb_value(value: Any) -> Any:
-    """递归将 date/datetime 转为 ISO 字符串，确保 JSONB 列可被 json.dumps 序列化。
+    """递归将 date/datetime 转为 ISO 字符串并清洗非有限浮点，确保 JSONB 列可序列化。
 
     datetime.datetime 是 datetime.date 的子类，必须先判断 datetime。
+    D4-01: 载荷中的 NaN/±inf 统一转 None（缺失，R21），避免非标准 JSON 落库失败。
     """
     if isinstance(value, datetime.datetime):
         return value.isoformat()
@@ -32,7 +44,7 @@ def _serialize_jsonb_value(value: Any) -> Any:
         return {k: _serialize_jsonb_value(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_serialize_jsonb_value(v) for v in value]
-    return value
+    return _sanitize_non_finite(value)
 
 
 class BacktestDAO(BaseDao):
@@ -67,19 +79,18 @@ class BacktestDAO(BaseDao):
             period_stats_data = [_serialize_jsonb_value(row) for row in period_stats.to_dicts()]
 
         config = result.get("config")
-        metrics = result.get("metrics", {})
+        # D4-01: 所有数值指标列统一清洗非有限浮点（原实现仅 profit_factor），
+        # NaN/±inf 归一为 None（缺失，R21），避免整批 UPSERT 因 Finite 列写入失败。
+        metrics = {key: _sanitize_non_finite(value) for key, value in result.get("metrics", {}).items()}
 
         # BT-03: 完整配置与可信度元数据快照，JSONB 列。含 date/datetime 对象，
-        # 经 _serialize_jsonb_value 递归转 ISO 字符串后在写入 df。
+        # 经 _serialize_jsonb_value 递归转 ISO 字符串并清洗非有限浮点后再写入 df。
+        params_snapshot = _serialize_jsonb_value(result.get("params_snapshot"))
         config_json = _serialize_jsonb_value(result.get("config_json"))
         quality_json = _serialize_jsonb_value(result.get("quality_json"))
 
         profit_factor = metrics.get("profit_factor")
         if profit_factor is not None and not isinstance(profit_factor, (int, float)):
-            profit_factor = None
-        # 非有限值（+inf/-inf/NaN）无法写入 Finite 数值列，统一归一为 None（缺失，
-        # R21 不伪装）；原实现仅处理 +inf，-inf/NaN 会触发 DB 写入失败。
-        if profit_factor is not None and not math.isfinite(profit_factor):
             profit_factor = None
 
         df = pd.DataFrame(
@@ -87,7 +98,7 @@ class BacktestDAO(BaseDao):
                 {
                     "run_id": result.get("run_id"),
                     "strategy_name": result.get("strategy_name"),
-                    "params_snapshot": result.get("params_snapshot"),
+                    "params_snapshot": params_snapshot,
                     "start_date": result.get("start_date") or (config.start_date if config else None),
                     "end_date": result.get("end_date") or (config.end_date if config else None),
                     "initial_capital": result.get("initial_capital") or (config.initial_capital if config else None),

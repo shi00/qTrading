@@ -576,6 +576,124 @@ class TestCalcICSeries:
         assert ic_series.len() == 1
         assert ic_series[0] == pytest.approx(1.0, abs=1e-6)
 
+    def test_zero_variance_rank_produces_no_ic(self) -> None:
+        """D4-01: signal_rank 全等（零方差）时 Spearman=NaN，该期 IC 不得进入序列。"""
+        engine = self._make_engine(rebalance_freq="daily", min_ic_sample_size=3)
+        d1, d2, d3 = date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)
+        codes = ["000001.SZ", "000002.SZ", "000003.SZ"]
+        signals = pl.DataFrame(
+            {
+                "signal_date": [d1] * 3,
+                "execution_date": [d2] * 3,
+                "ts_code": codes,
+                "signal_rank": [1, 1, 1],
+            }
+        )
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": codes + codes,
+                "trade_date": [d2] * 3 + [d3] * 3,
+                "qfq_open": [10.0] * 3 + [11.0, 12.0, 13.0],
+                "qfq_close": [10.0] * 3 + [11.0, 12.0, 13.0],
+            }
+        )
+
+        ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, [d1, d2, d3])
+
+        assert ic_series.len() == 0
+        assert ic_dates == []
+        assert ic_sample_sizes == []
+
+    def test_invalid_price_rows_excluded_before_sample_threshold(self) -> None:
+        """D4-01: 入场价为 0/缺失的行先剔除，n_valid 达标才计算，三列共用有效掩码。"""
+        engine = self._make_engine(rebalance_freq="daily", min_ic_sample_size=3)
+        d1, d2, d3 = date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)
+        codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ", "000005.SZ"]
+        signals = pl.DataFrame(
+            {
+                "signal_date": [d1] * 5,
+                "execution_date": [d2] * 5,
+                "ts_code": codes,
+                "signal_rank": [1, 2, 3, 4, 5],
+            }
+        )
+        # 000004.SZ 入场价 0、000005.SZ 入场价缺失 → 有效样本仅 3 只（总行数 5）
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": codes + codes,
+                "trade_date": [d2] * 5 + [d3] * 5,
+                "qfq_open": [10.0, 10.0, 10.0, 0.0, None, 11.0, 12.0, 13.0, 10.0, 10.0],
+                "qfq_close": [10.0, 10.0, 10.0, 0.0, None, 11.0, 12.0, 13.0, 10.0, 10.0],
+            }
+        )
+
+        ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, [d1, d2, d3])
+
+        assert ic_series.len() == 1
+        assert ic_dates == [d1]
+        # 样本数记录的是有效样本（3），而非 join 后总行数（5）
+        assert ic_sample_sizes == [3]
+        assert ic_series[0] == pytest.approx(1.0, abs=1e-6)
+
+    def test_valid_samples_below_threshold_after_filtering_skips_ic(self) -> None:
+        """D4-01: 过滤后有效样本不足 max(3, min_ic_sample_size) 时不得用总行数蒙混过关。"""
+        engine = self._make_engine(rebalance_freq="daily", min_ic_sample_size=3)
+        d1, d2, d3 = date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)
+        codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"]
+        signals = pl.DataFrame(
+            {
+                "signal_date": [d1] * 4,
+                "execution_date": [d2] * 4,
+                "ts_code": codes,
+                "signal_rank": [1, 2, 3, 4],
+            }
+        )
+        # 总行数 4 >= 3，但 2 只入场价为 0/缺失 → 有效样本仅 2，低于阈值
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": codes + codes,
+                "trade_date": [d2] * 4 + [d3] * 4,
+                "qfq_open": [10.0, 10.0, 0.0, None, 11.0, 12.0, 13.0, 14.0],
+                "qfq_close": [10.0, 10.0, 0.0, None, 11.0, 12.0, 13.0, 14.0],
+            }
+        )
+
+        ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, [d1, d2, d3])
+
+        assert ic_series.len() == 0
+        assert ic_dates == []
+        assert ic_sample_sizes == []
+
+    def test_untradable_rows_excluded_from_ic(self) -> None:
+        """D4-01: 带 is_tradable 时入场/出场停牌行参与剔除，而非仅按价格判断。"""
+        engine = self._make_engine(rebalance_freq="daily", min_ic_sample_size=3)
+        d1, d2, d3 = date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)
+        codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"]
+        signals = pl.DataFrame(
+            {
+                "signal_date": [d1] * 4,
+                "execution_date": [d2] * 4,
+                "ts_code": codes,
+                "signal_rank": [1, 2, 3, 4],
+            }
+        )
+        # 价格均有效，但 000003.SZ 入场日停牌、000004.SZ 出场日停牌 → 有效样本仅 2
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": codes + codes,
+                "trade_date": [d2] * 4 + [d3] * 4,
+                "qfq_open": [10.0, 10.0, 10.0, 10.0, 11.0, 12.0, 13.0, 14.0],
+                "qfq_close": [10.0, 10.0, 10.0, 10.0, 11.0, 12.0, 13.0, 14.0],
+                "is_tradable": [True, True, False, True, True, True, True, False],
+            }
+        )
+
+        ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, [d1, d2, d3])
+
+        assert ic_series.len() == 0
+        assert ic_dates == []
+        assert ic_sample_sizes == []
+
 
 class TestApplyQfq:
     def _make_engine(self):

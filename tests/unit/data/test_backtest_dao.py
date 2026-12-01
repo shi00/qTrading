@@ -206,6 +206,67 @@ class TestBacktestDAO:
         assert pd.isna(df_arg["profit_factor"].iloc[0])
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("non_finite", [float("inf"), float("-inf"), float("nan")])
+    async def test_save_result_normalizes_all_non_finite_metric_columns(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+        non_finite: float,
+    ) -> None:
+        """D4-01: 所有数值指标列（不止 profit_factor）的非有限值统一归一为 None。"""
+        numeric_keys = (
+            "total_return",
+            "annualized_return",
+            "sharpe_ratio",
+            "max_drawdown",
+            "calmar_ratio",
+            "ic_mean",
+            "ic_ir",
+            "win_rate",
+            "profit_factor",
+            "volatility",
+            "information_ratio",
+            "tracking_error",
+        )
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, **dict.fromkeys(numeric_keys, non_finite)}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        df_arg = dao._save_upsert.call_args.args[0]
+        for key in numeric_keys:
+            assert pd.isna(df_arg[key].iloc[0]), f"{key} 未清洗为非有限值"
+
+    @pytest.mark.asyncio
+    async def test_save_result_cleans_non_finite_values_in_jsonb_payloads(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        """D4-01: JSONB 载荷（nav/trades/period_stats/config/quality/params）中的 NaN/±inf → None。"""
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["nav_curve"] = pl.DataFrame({"trade_date": [date(2024, 1, 1)], "nav": [float("nan")]})
+        result_dict["trades"] = pl.DataFrame(
+            {"trade_date": [date(2024, 1, 2)], "ts_code": ["000001.SZ"], "price": [float("inf")]}
+        )
+        result_dict["period_stats"] = pl.DataFrame({"year_month": ["2024-01"], "monthly_return": [float("-inf")]})
+        result_dict["config_json"] = {"nested": {"x": float("nan")}, "items": [float("inf")]}
+        result_dict["quality_json"] = {"delist_loss_amount": float("nan")}
+        result_dict["params_snapshot"] = {"threshold": float("inf"), "nested": [float("nan")]}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        record = dao._save_upsert.call_args[0][0].iloc[0]
+        assert record["nav_curve_json"] == [{"trade_date": "2024-01-01", "nav": None}]
+        assert record["trades_json"][0]["price"] is None
+        assert record["period_stats_json"][0]["monthly_return"] is None
+        assert record["config_json"] == {"nested": {"x": None}, "items": [None]}
+        assert record["quality_json"] == {"delist_loss_amount": None}
+        assert record["params_snapshot"] == {"threshold": None, "nested": [None]}
+
+    @pytest.mark.asyncio
     async def test_get_result_found(self, dao: BacktestDAO) -> None:
         mock_df = pd.DataFrame(
             {
@@ -672,6 +733,17 @@ class TestBacktestDAOJsonbSerialization:
         assert _serialize_jsonb_value("str") == "str"
         assert _serialize_jsonb_value(None) is None
         assert _serialize_jsonb_value(True) is True
+
+    def test_serialize_jsonb_value_cleans_non_finite_floats(self) -> None:
+        """D4-01: JSONB 载荷中的 NaN/±inf 递归归一为 None（缺失，R21）。"""
+        assert _serialize_jsonb_value(float("nan")) is None
+        assert _serialize_jsonb_value(float("inf")) is None
+        assert _serialize_jsonb_value(float("-inf")) is None
+        assert _serialize_jsonb_value([1.0, float("-inf")]) == [1.0, None]
+        assert _serialize_jsonb_value({"a": float("nan"), "nested": {"b": float("inf")}}) == {
+            "a": None,
+            "nested": {"b": None},
+        }
 
     def test_serialize_jsonb_value_converts_date_and_datetime(self) -> None:
         """date 转为 'YYYY-MM-DD'，datetime 转为 ISO 8601 带时间。"""
