@@ -2,6 +2,7 @@ import datetime
 import hashlib
 import json
 import logging
+import math
 import typing
 
 import pandas as pd
@@ -43,6 +44,31 @@ _MARKET_NEWS_BATCH_COLUMNS = [
     "category_l2",
     "sentiment",
 ]
+
+# D5-03：个股文档情绪回填单条 UPDATE ... FROM (VALUES ...) 的行数上限。
+_SENTIMENT_BACKFILL_CHUNK_SIZE: typing.Final[int] = 200
+
+# market_news.sentiment / sentiment_model 列宽（String(16) / String(32)）。
+_SENTIMENT_CODE_MAX_LEN: typing.Final[int] = 16
+_SENTIMENT_MODEL_MAX_LEN: typing.Final[int] = 32
+
+
+def _finite_or_none(value: typing.Any) -> float | None:
+    """有限数值 → float；None/bool/NaN/Inf/非数值 → None（R21：缺失不伪装）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _bounded_str_or_none(value: typing.Any, max_len: int) -> str | None:
+    """非空字符串截断到列宽；空/非字符串 → None（不写空串伪装）。"""
+    if not isinstance(value, str) or not value:
+        return None
+    return value[:max_len]
 
 
 def _mark_truncation(df: pd.DataFrame, limit: int) -> pd.DataFrame:
@@ -358,6 +384,78 @@ class MarketDao(BaseDao):
             result = await conn.exec_driver_sql(sql, params)
             return bool(getattr(result, "rowcount", 0))
 
+    async def update_market_news_sentiment(self, updates: list[dict]) -> int:
+        """按 ``market_news.id`` 批量回填情绪四列（D5-03 个股文档打分链路）。
+
+        每条更新含 ``id`` / ``sentiment`` / ``sentiment_score`` / ``sentiment_conf`` /
+        ``sentiment_model``。冲突语义为「新值非 None 才覆盖」（``COALESCE(v.x, 旧值)``）：
+        重复打分幂等，且条目级失败传 None 不会清空其它路径已写入的成功值（R21 缺失不伪装）。
+
+        单批一条 ``UPDATE ... FROM (VALUES ...)``，占位符编号由代码自增生成并以普通
+        字符串拼接写入 SQL 文本（R4：全部值走 ``$N`` 参数绑定，禁用 f-string 拼 SQL）。
+
+        Returns:
+            int: 实际命中行数（``id`` 不存在或已删除的行不计）。
+        """
+        if not updates:
+            return 0
+        rows: list[tuple[int, str | None, float | None, float | None, str | None]] = []
+        for update in updates:
+            if not isinstance(update, dict):
+                continue
+            raw_id = update.get("id")
+            if raw_id is None:
+                continue
+            try:
+                news_id = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            rows.append(
+                (
+                    news_id,
+                    _bounded_str_or_none(update.get("sentiment"), _SENTIMENT_CODE_MAX_LEN),
+                    _finite_or_none(update.get("sentiment_score")),
+                    _finite_or_none(update.get("sentiment_conf")),
+                    _bounded_str_or_none(update.get("sentiment_model"), _SENTIMENT_MODEL_MAX_LEN),
+                )
+            )
+        if not rows:
+            return 0
+
+        total = 0
+        for start in range(0, len(rows), _SENTIMENT_BACKFILL_CHUNK_SIZE):
+            chunk = rows[start : start + _SENTIMENT_BACKFILL_CHUNK_SIZE]
+            placeholders = ",".join(
+                "($"
+                + str(5 * i + 1)
+                + ",$"
+                + str(5 * i + 2)
+                + "::varchar,$"
+                + str(5 * i + 3)
+                + "::double precision,$"
+                + str(5 * i + 4)
+                + "::double precision,$"
+                + str(5 * i + 5)
+                + "::varchar)"
+                for i in range(len(chunk))
+            )
+            sql = (
+                "UPDATE market_news AS mn SET "
+                '"sentiment" = COALESCE(v."sentiment", mn."sentiment"), '
+                '"sentiment_score" = COALESCE(v."sentiment_score", mn."sentiment_score"), '
+                '"sentiment_conf" = COALESCE(v."sentiment_conf", mn."sentiment_conf"), '
+                '"sentiment_model" = COALESCE(v."sentiment_model", mn."sentiment_model") '
+                "FROM (VALUES "
+                + placeholders
+                + ') AS v("id","sentiment","sentiment_score","sentiment_conf","sentiment_model") '
+                'WHERE mn."id" = v."id"'
+            )
+            params: list = [value for row in chunk for value in row]
+            async with self._guarded_begin() as conn:
+                result = await conn.exec_driver_sql(sql, params)
+                total += int(getattr(result, "rowcount", 0) or 0)
+        return total
+
     async def get_market_news(
         self,
         limit: int | None = 50,
@@ -526,7 +624,10 @@ class MarketDao(BaseDao):
         """
         if not ts_code:
             return pd.DataFrame()
-        sql = "SELECT id, content, content_hash, title, url, source_kind, source, sentiment, publish_time FROM market_news"
+        sql = (
+            "SELECT id, content, content_hash, title, url, source_kind, source, sentiment, publish_time, "
+            "sentiment_score, sentiment_conf, sentiment_model FROM market_news"
+        )
         sql += " WHERE ts_code = $1"
         params: list = [ts_code]
         idx = 2

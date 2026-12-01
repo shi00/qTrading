@@ -83,6 +83,26 @@ def _new_config_service() -> typing.Any:
     return ModelConfigurationService()
 
 
+def _new_scoring_service() -> typing.Any:
+    """NewsDocumentScoringService 构造锚（D5-03，测试 monkeypatch 点）。"""
+
+    from services.news_document_scoring_service import (  # lazy-import: 同层服务延迟加载
+        NewsDocumentScoringService,
+    )
+
+    return NewsDocumentScoringService()
+
+
+def _is_finite_number(value: typing.Any) -> bool:
+    """有限数值判定（None/bool/NaN/Inf/非数值 → False，R21：缺失不计入）。"""
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
+
+
 # D14-002：事件剔除质量提示写入既有 ``coverage`` 质量通道的受控键。
 # 只保存 count / reason 代码；被剔除事件的 fact/quote 属未经引用校验的模型输出，
 # 不进入服务结果与持久化（R9）。
@@ -168,9 +188,21 @@ class NewsInsightSourceDbError(RuntimeError):
 class NewsInsightService:
     """按需新闻风险解读编排（可注入普通服务，非单例）。"""
 
-    def __init__(self, market_dao=None, ai_service: AIService | None = None) -> None:
+    def __init__(
+        self,
+        market_dao=None,
+        ai_service: AIService | None = None,
+        scoring_service: typing.Any = None,
+    ) -> None:
         self.dao = market_dao if market_dao is not None else CacheManager().market_dao
         self.ai = ai_service if ai_service is not None else self._resolve_ai_service()
+        # D5-03：未评分公告/个股新闻的异步打分链路（惰性构造注册单例，避免 __init__ 建全局依赖）。
+        self._scoring_service = scoring_service
+
+    def _get_scoring_service(self) -> typing.Any:
+        if self._scoring_service is None:
+            self._scoring_service = _new_scoring_service()
+        return self._scoring_service
 
     def _resolve_ai_service(self):
         """按环境解析 AI 服务：E2E 模式下可选 fake（env 驱动），否则真实 AIService。
@@ -463,6 +495,25 @@ class NewsInsightService:
             log_classified(logger, e, "db", "[NewsInsight] load stock name index failed; names disabled")
             return {}
 
+    async def _submit_scoring(self, unscored_docs: list[dict], ts_code: str) -> None:
+        """把未评分公告/个股新闻投递到后台打分链路（D5-03，非阻塞）。
+
+        失败不阻断证据加载（打分仅为展示增强），但不得吞掉取消（R2）与僵尸引擎错误（R5）。
+        E2E 子进程无外网/无模型，跳过投递以保证确定性。
+        """
+        if not unscored_docs or is_e2e_mode():
+            return
+        try:
+            await self._get_scoring_service().submit(unscored_docs, market_dao=self.dao)
+        except EngineDisposedError:
+            raise  # R5：僵尸引擎错误须传播
+        except asyncio.CancelledError:
+            raise  # R2：取消须传播
+        except Exception as e:
+            log_classified(
+                logger, e, "general", "[NewsInsight] submit document scoring failed (%s): %s (ts_code=%s)", ts_code
+            )
+
     async def _load_evidence(
         self,
         ts_code: str,
@@ -525,6 +576,7 @@ class NewsInsightService:
             df = None
             coverage["announcement"]["status"] = "db_error"
             coverage["news"]["status"] = "db_error"
+        unscored_docs: list[dict] = []
         if df is not None and not df.empty:
             for _, r in df.iterrows():
                 candidates.append(
@@ -540,6 +592,22 @@ class NewsInsightService:
                         "sentiment": r.get("sentiment"),
                     }
                 )
+                # D5-03：score/conf 任一非有限即视为未评分（聚合层会排除该类行），投递后台打分。
+                if _is_finite_number(r.get("sentiment_score")) and _is_finite_number(r.get("sentiment_conf")):
+                    continue
+                unscored_docs.append(
+                    {
+                        "id": r["id"],
+                        "ts_code": ts_code,
+                        "source_kind": r.get("source_kind"),
+                        "title": r.get("title"),
+                        "content": r.get("content"),
+                        "publish_time": r.get("publish_time"),
+                        "content_hash": r.get("content_hash"),
+                    }
+                )
+
+        await self._submit_scoring(unscored_docs, ts_code)
 
         await self._maybe_cancel(cancel_event)
 

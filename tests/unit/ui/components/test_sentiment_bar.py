@@ -51,8 +51,20 @@ def _init_i18n():
     yield
 
 
-def _point(index: float | None = 0.5, n: int = 4, insufficient: bool = False, trade_date: datetime.date = DAY):
-    return SentimentDayPoint(trade_date=trade_date, index=index, sample_count=n, sample_insufficient=insufficient)
+def _point(
+    index: float | None = 0.5,
+    n: int = 4,
+    insufficient: bool = False,
+    trade_date: datetime.date = DAY,
+    unscored: int = 0,
+):
+    return SentimentDayPoint(
+        trade_date=trade_date,
+        index=index,
+        sample_count=n,
+        sample_insufficient=insufficient,
+        unscored_count=unscored,
+    )
 
 
 def _news(score: float | None = 0.5, conf: float | None = 0.8):
@@ -258,6 +270,33 @@ def test_build_day_news_empty_without_message_shows_no_news():
     body = detail_section.controls[1]
     assert isinstance(body, ft.Text)
     assert body.value == I18n.get("sentiment_index_no_news")
+
+
+# --- D5-03：未评分覆盖缺口如实呈现 ---
+
+
+def test_build_day_bar_tooltip_marks_unscored():
+    control = build_day_bar(_point(index=None, unscored=2), selected=False, on_click=lambda _e: None)
+    assert "尚未完成情绪评分" in str(control.tooltip)
+
+
+def test_latest_line_unscored_only_not_shown_as_no_news():
+    """有文档但全部未评分：不得渲染「该日无已打分新闻」（R21）。"""
+    control = build_latest_sentiment_line(SentimentIndexState(points=(_point(index=None, unscored=2),)))
+    assert isinstance(control, ft.Text)
+    assert "尚未完成情绪评分" in (control.value or "")
+    assert I18n.get("sentiment_index_no_news") not in (control.value or "")
+
+
+def test_build_strip_shows_unscored_summary():
+    state = SentimentIndexState(
+        phase=PHASE_READY,
+        points=(_point(index=0.5, unscored=2), _point(trade_date=datetime.date(2026, 10, 13), index=0.2, unscored=1)),
+    )
+    control = build_sentiment_strip(state, on_select_day=None)
+    assert isinstance(control, ft.Column)
+    texts = [c for c in control.controls if isinstance(c, ft.Text)]
+    assert any("尚未完成情绪评分" in (t.value or "") and "3" in (t.value or "") for t in texts)
 
 
 # --- i18n key 中英对称 ---

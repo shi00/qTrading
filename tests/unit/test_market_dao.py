@@ -818,6 +818,10 @@ class TestMarketDaoGetMarketNewsDocuments:
         assert "ts_code = $1" in sql
         assert "publish_time >= $2" in sql
         assert "publish_time <= $3" in sql
+        # D5-03：回填链路需据 score/conf 判定「未评分」，读取列必须包含三打分列
+        assert "sentiment_score" in sql
+        assert "sentiment_conf" in sql
+        assert "sentiment_model" in sql
         assert call_args[0][1][0] == "000001.SZ"
 
 
@@ -1096,6 +1100,62 @@ class TestMarketDaoUpdateMarketNewsAnalysis:
         with pytest.raises(ValueError) as excinfo:
             await dao.update_market_news_analysis(42, sentiment="Positive", analysis_metadata=None)
         assert "requires a non-empty analysis_metadata" in str(excinfo.value)
+        assert executed == []
+
+
+class TestMarketDaoUpdateMarketNewsSentiment:
+    """D5-03：按 id 批量回填情绪四列（单条 UPDATE ... FROM (VALUES ...)）。"""
+
+    @pytest.mark.asyncio
+    async def test_batch_update_parameterized_and_coalesced(self):
+        dao = MarketDao(MagicMock(spec=AsyncEngine))
+        executed = _install_guarded_begin(dao, rowcount=2)
+        total = await dao.update_market_news_sentiment(
+            [
+                {
+                    "id": 1,
+                    "sentiment": "Positive",
+                    "sentiment_score": 0.8,
+                    "sentiment_conf": 0.9,
+                    "sentiment_model": "finbert",
+                },
+                {
+                    "id": 2,
+                    "sentiment": None,
+                    "sentiment_score": float("nan"),  # 非有限 → None（R21 不伪装）
+                    "sentiment_conf": None,
+                    "sentiment_model": None,
+                },
+            ]
+        )
+
+        assert total == 2
+        assert len(executed) == 1
+        kind, sql, params = executed[0]
+        assert kind == "raw"
+        # 值一律 $N 参数绑定，禁用 %s（R4）
+        assert "%s" not in sql
+        assert "UPDATE market_news AS mn" in sql
+        assert '"sentiment_score" = COALESCE(v."sentiment_score", mn."sentiment_score")' in sql
+        assert 'WHERE mn."id" = v."id"' in sql
+        # 第一行参数
+        assert params[0] == 1
+        assert params[1] == "Positive"
+        assert params[2] == pytest.approx(0.8)
+        assert params[3] == pytest.approx(0.9)
+        assert params[4] == "finbert"
+        # 第二行：NaN 归 None，不写业务合法值
+        assert params[5] == 2
+        assert params[6] is None
+        assert params[7] is None
+        assert params[8] is None
+
+    @pytest.mark.asyncio
+    async def test_empty_and_invalid_rows_skip_without_sql(self):
+        dao = MarketDao(MagicMock(spec=AsyncEngine))
+        executed = _install_guarded_begin(dao, rowcount=1)
+        assert await dao.update_market_news_sentiment([]) == 0
+        assert await dao.update_market_news_sentiment([{"id": None}, {"id": "bad"}]) == 0  # type: ignore[list-item]  # 故意构造脏值验证防御
         assert executed == []
 
 

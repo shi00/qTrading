@@ -2859,6 +2859,8 @@
     "sentiment_index_insufficient": "样本不足（{count} 条）",
     "sentiment_index_day_news_title": "{date} 新闻明细",
     "sentiment_index_no_news": "该日无已打分新闻",
+    "sentiment_index_unscored": "有 {count} 条新闻尚未完成情绪评分，未计入指数",
+    "sentiment_index_unscored_only": "当日有 {count} 条新闻尚未完成情绪评分（指数暂不可用）",
     "sentiment_index_score_label": "情绪分",
     "sentiment_index_conf_label": "置信度",
     "sentiment_index_latest": "近 7 日情绪 {value}（{count} 条）",

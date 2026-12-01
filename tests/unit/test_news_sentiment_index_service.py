@@ -730,3 +730,38 @@ def test_model_tag_none_when_not_loaded():
     from services.news_sentiment_scorer import NewsSentimentScorer
 
     assert NewsSentimentScorer().model_tag is None
+
+
+# ---------------------------------------------------------------------------
+# D5-03：未评分文档覆盖缺口（unscored_count）
+# ---------------------------------------------------------------------------
+
+
+def test_unscored_rows_counted_not_aggregated():
+    """R21：未评分行不计入指数，但按交易日如实计入 unscored_count。"""
+    rows = [
+        _row(_cst(2026, 10, 12, 10, 0), None, None),
+        _row(_cst(2026, 10, 12, 11, 0), 0.6, 0.8),
+        _row(_cst(2026, 10, 12, 12, 0), float("nan"), 0.5),
+    ]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 12, 15, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.sample_count == 1  # 只有有限 score/conf 行参与聚合
+    assert target.unscored_count == 2
+
+
+def test_unscored_only_day_index_none_but_count_exposed():
+    """有文档但全部未评分：index=None（不填 0），unscored_count 明确暴露（不伪装无新闻）。"""
+    rows = [_row(_cst(2026, 10, 12, 10, 0), None, None)]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 12, 15, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.index is None
+    assert target.unscored_count == 1
+
+
+def test_future_unscored_rows_not_counted_when_as_of():
+    """as_of 之后发布的未评分文档被剔除（防未来信息泄漏），不计入覆盖缺口。"""
+    rows = [_row(_cst(2026, 10, 12, 16, 0), None, None)]  # 晚于 as_of 15:00
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 12, 15, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.unscored_count == 0

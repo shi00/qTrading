@@ -24,8 +24,20 @@ DAY = datetime.date(2026, 10, 12)
 DAY2 = datetime.date(2026, 10, 13)
 
 
-def _dp(trade_date: datetime.date = DAY, index: float | None = 0.5, n: int = 4, insufficient: bool = False):
-    return DailySentimentPoint(trade_date=trade_date, index=index, sample_count=n, sample_insufficient=insufficient)
+def _dp(
+    trade_date: datetime.date = DAY,
+    index: float | None = 0.5,
+    n: int = 4,
+    insufficient: bool = False,
+    unscored: int = 0,
+):
+    return DailySentimentPoint(
+        trade_date=trade_date,
+        index=index,
+        sample_count=n,
+        sample_insufficient=insufficient,
+        unscored_count=unscored,
+    )
 
 
 def _news_row(title: str) -> dict:
@@ -50,8 +62,8 @@ def _mk_service(points: list | None = None, day_rows: list | None = None) -> Mag
 def vm_factory():
     created: list[SentimentIndexViewModel] = []
 
-    def _make(service: MagicMock) -> SentimentIndexViewModel:
-        vm = SentimentIndexViewModel(service=service)
+    def _make(service: MagicMock, scoring_service=None) -> SentimentIndexViewModel:
+        vm = SentimentIndexViewModel(service=service, scoring_service=scoring_service)
         created.append(vm)
         return vm
 
@@ -299,6 +311,70 @@ class TestNewsItemMapping:
         assert items[0].title is None and items[0].excerpt == "只有正文"
         assert items[1].score == pytest.approx(-0.9)
         assert items[1].publish_time != ""  # 有效时间已格式化
+
+
+class _FakeScoringService:
+    """D5-03：打分完成事件源替身（记录订阅并允许手动触发）。"""
+
+    def __init__(self) -> None:
+        self.listeners: set = set()
+
+    def add_listener(self, callback) -> None:
+        self.listeners.add(callback)
+
+    def remove_listener(self, callback) -> None:
+        self.listeners.discard(callback)
+
+    def fire(self, ts_codes: set[str]) -> None:
+        for callback in list(self.listeners):
+            callback(frozenset(ts_codes))
+
+
+class TestDocumentScoringRefresh:
+    @pytest.mark.asyncio
+    async def test_unscored_count_propagated(self, vm_factory):
+        svc = _mk_service(points=[_dp(unscored=3)])
+        vm = vm_factory(svc, scoring_service=_FakeScoringService())
+        vm.select_stock("600519.SH")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        assert vm.state.points[0].unscored_count == 3
+
+    @pytest.mark.asyncio
+    async def test_scoring_event_reloads_current_stock(self, vm_factory):
+        svc = _mk_service(points=[_dp(index=0.2)])
+        svc.get_stock_daily_index.side_effect = [[_dp(index=0.2)], [_dp(index=0.9)]]
+        scoring = _FakeScoringService()
+        vm = vm_factory(svc, scoring_service=scoring)
+        vm.select_stock("600519.SH")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        assert scoring.listeners  # 异步任务体内完成订阅
+
+        scoring.fire({"600519.SH"})
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        assert svc.get_stock_daily_index.await_count == 2
+        assert vm.state.points[0].index == pytest.approx(0.9)
+
+    @pytest.mark.asyncio
+    async def test_scoring_event_ignores_other_stock(self, vm_factory):
+        svc = _mk_service(points=[_dp(index=0.2)])
+        scoring = _FakeScoringService()
+        vm = vm_factory(svc, scoring_service=scoring)
+        vm.select_stock("600519.SH")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        scoring.fire({"000001.SZ"})
+        await asyncio.sleep(0)
+        assert svc.get_stock_daily_index.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_dispose_unsubscribes_scoring(self, vm_factory):
+        svc = _mk_service(points=[_dp()])
+        scoring = _FakeScoringService()
+        vm = vm_factory(svc, scoring_service=scoring)
+        vm.select_stock("600519.SH")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        assert scoring.listeners
+        vm.dispose()
+        assert scoring.listeners == set()
 
 
 def test_state_is_frozen():

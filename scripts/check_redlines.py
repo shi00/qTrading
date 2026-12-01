@@ -1441,6 +1441,7 @@ _R16_SINGLETON_CLASSES = frozenset(
         "LocalModelManager",
         "NewsSentimentScorer",
         "NewsSentimentIndexService",
+        "NewsDocumentScoringService",
         "StrategyManager",
         "MetaDataManager",
         "EmbeddedPostgresService",

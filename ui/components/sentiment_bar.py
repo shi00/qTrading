@@ -103,7 +103,10 @@ def build_day_bar(
     insufficient_tip = (
         f" · {I18n.get('sentiment_index_insufficient', count=point.sample_count)}" if point.sample_insufficient else ""
     )
-    tooltip = f"{point.trade_date.isoformat()}  {_fmt_index(point.index)}  ({point.sample_count}){insufficient_tip}"
+    unscored_tip = (
+        f" · {I18n.get('sentiment_index_unscored', count=point.unscored_count)}" if point.unscored_count else ""
+    )
+    tooltip = f"{point.trade_date.isoformat()}  {_fmt_index(point.index)}  ({point.sample_count}){insufficient_tip}{unscored_tip}"
     return ft.Container(
         content=ft.Column(
             [
@@ -182,8 +185,14 @@ def build_latest_sentiment_line(state: SentimentIndexState | None) -> ft.Control
         return None
     latest = state.points[-1]
     if latest.index is None:
+        # D5-03：有文档但未评分 ≠ 无新闻（R21：不得把未评分伪装成无信息）
+        text = (
+            I18n.get("sentiment_index_unscored_only", count=latest.unscored_count)
+            if latest.unscored_count
+            else I18n.get("sentiment_index_no_news")
+        )
         return ft.Text(
-            I18n.get("sentiment_index_no_news"),
+            text,
             size=AppStyles.FONT_SIZE_BODY_SM,
             color=AppColors.TEXT_SECONDARY,
         )
@@ -281,6 +290,7 @@ def build_sentiment_strip(
         )
         for point in state.points
     ]
+    unscored_total = sum(point.unscored_count for point in state.points)
     children: list[ft.Control] = [
         ft.Text(
             I18n.get("sentiment_index_title"),
@@ -289,6 +299,17 @@ def build_sentiment_strip(
             color=AppColors.TEXT_PRIMARY,
         ),
         ft.Row(bars, spacing=4, vertical_alignment=ft.CrossAxisAlignment.END),
+    ]
+    if unscored_total:
+        # D5-03：如实暴露未评分覆盖缺口（R21），不把「部分文档未评分」渲染成完整覆盖。
+        children.append(
+            ft.Text(
+                I18n.get("sentiment_index_unscored", count=unscored_total),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_SECONDARY,
+            )
+        )
+    children += [
         build_day_news_section(state),
         ft.Text(
             I18n.get("sentiment_index_disclaimer"),

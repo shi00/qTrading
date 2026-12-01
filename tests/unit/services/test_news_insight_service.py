@@ -78,6 +78,15 @@ def _patch_config_service(monkeypatch):
     monkeypatch.setattr(module, "_new_config_service", lambda: fake)
 
 
+@pytest.fixture(autouse=True)
+def _patch_scoring_service(monkeypatch):
+    """D5-03：隔离后台打分服务（默认 no-op），避免单测派生真实后台任务/模型调用。"""
+    fake = MagicMock()
+    fake.submit = AsyncMock(return_value=0)
+    monkeypatch.setattr(module, "_new_scoring_service", lambda: fake)
+    return fake
+
+
 # --- _window ---
 
 
@@ -531,6 +540,10 @@ def _candidate_df(rows):
         "url",
         "content_hash",
         "sentiment",
+        # D5-03：证据读取新增三打分列（判定未评分并投递后台打分）
+        "sentiment_score",
+        "sentiment_conf",
+        "sentiment_model",
     ]
     data = {c: [r.get(c) for r in rows] for c in cols}
     return pd.DataFrame(data)
@@ -1426,6 +1439,76 @@ class TestAnalyze:
         assert outcome.result.events_dropped == [{"drop_reason": "no_valid_evidence_quote", "dropped_count": 3}]
         assert outcome.result.coverage["news"] == {"status": "ok"}
         ai.analyze_news_risk.assert_not_awaited()
+
+
+# --- D5-03：未评分公告/个股新闻投递后台打分 ---
+
+
+def _scoring_rows() -> list[dict]:
+    pub = datetime.datetime(2026, 9, 10, 8, 0, 0)
+    return [
+        {
+            "id": 1,
+            "source_kind": "announcement",
+            "title": "公告",
+            "content": "正文",
+            "publish_time": pub,
+            "content_hash": "h1",
+        },
+        {"id": 2, "source_kind": "news", "title": "新闻", "content": "正文", "publish_time": pub, "content_hash": "h2"},
+    ]
+
+
+class TestDocumentScoringSubmission:
+    def test_unscored_docs_submitted_to_scoring(self, monkeypatch, _patch_scoring_service):
+        dao = _make_dao()
+        rows = _scoring_rows()
+        rows[1]["sentiment_score"] = 0.6
+        rows[1]["sentiment_conf"] = 0.8
+        dao.get_market_news_documents = AsyncMock(return_value=_candidate_df(rows))
+        monkeypatch.setattr(
+            module.NewsFetcher, "get_stock_news_documents", AsyncMock(return_value={"docs": [], "coverage": {}})
+        )
+        svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
+        pub = datetime.datetime(2026, 9, 10, 8, 0, 0)
+
+        asyncio.run(svc._load_evidence("000001.SZ", "平安银行", pub, pub, None))
+
+        _patch_scoring_service.submit.assert_awaited_once()
+        submitted = _patch_scoring_service.submit.await_args.args[0]
+        assert [doc["id"] for doc in submitted] == [1]  # 已评分行不重复投递
+        assert submitted[0]["ts_code"] == "000001.SZ"
+        assert _patch_scoring_service.submit.await_args.kwargs["market_dao"] is dao
+
+    def test_all_scored_skips_scoring(self, monkeypatch, _patch_scoring_service):
+        dao = _make_dao()
+        rows = _scoring_rows()
+        for row in rows:
+            row["sentiment_score"] = 0.1
+            row["sentiment_conf"] = 0.9
+        dao.get_market_news_documents = AsyncMock(return_value=_candidate_df(rows))
+        monkeypatch.setattr(
+            module.NewsFetcher, "get_stock_news_documents", AsyncMock(return_value={"docs": [], "coverage": {}})
+        )
+        svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
+        pub = datetime.datetime(2026, 9, 10, 8, 0, 0)
+
+        asyncio.run(svc._load_evidence("000001.SZ", None, pub, pub, None))
+
+        _patch_scoring_service.submit.assert_not_awaited()
+
+    def test_scoring_submit_failure_does_not_break_evidence(self, monkeypatch, _patch_scoring_service):
+        dao = _make_dao()
+        dao.get_market_news_documents = AsyncMock(return_value=_candidate_df(_scoring_rows()))
+        monkeypatch.setattr(
+            module.NewsFetcher, "get_stock_news_documents", AsyncMock(return_value={"docs": [], "coverage": {}})
+        )
+        _patch_scoring_service.submit = AsyncMock(side_effect=RuntimeError("scoring down"))
+        svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
+        pub = datetime.datetime(2026, 9, 10, 8, 0, 0)
+
+        evidence, _coverage = asyncio.run(svc._load_evidence("000001.SZ", None, pub, pub, None))
+        assert len(evidence) == 2  # 打分投递失败不影响证据加载
 
     def test_subset_reuse(self, monkeypatch):
         # UIR-F05-003：子集复用同样必须回读快照生成时点 t0。
