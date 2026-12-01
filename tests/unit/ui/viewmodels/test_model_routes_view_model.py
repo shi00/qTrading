@@ -85,6 +85,8 @@ def _connection_mapping(
     revision: int = 1,
     billing_mode: str = "usage_only",
     capability: str = "supported",
+    capability_task: str = "news_annotation",
+    api_base: str | None = None,
 ) -> dict:
     return {
         "connection_id": connection_id,
@@ -93,9 +95,10 @@ def _connection_mapping(
         "adapter_kind": adapter_kind,
         "provider": "openai",
         "model": model,
+        "api_base": api_base,
         "connection_revision": revision,
         "billing": {"mode": billing_mode, "pricing_unit": "llm_tokens"},
-        "capabilities": {"news_annotation": {"support": capability}},
+        "capabilities": {capability_task: {"support": capability}},
     }
 
 
@@ -106,6 +109,8 @@ def _snapshot(
     connections: list[dict] | None = None,
     migration_state: str = "active",
     migration_transition: dict | None = None,
+    security_grants: tuple[dict, ...] = (),
+    security_scope_version: int = 1,
 ) -> ModelManagementSnapshot:
     if routes is None:
         routes = [
@@ -128,6 +133,8 @@ def _snapshot(
         security_revision=1,
         created_at="2026-01-01T00:00:00+00:00",
         migration_transition=migration_transition,
+        security_grants=security_grants,
+        security_scope_version=security_scope_version,
     )
 
 
@@ -577,6 +584,16 @@ class TestInFlightEditReceipt:
 # --- F14：路由往返保真 / route_revision 语义 ---
 
 
+def _dedicated_connections() -> list[dict]:
+    """新闻独立情绪基线连接：聊天主候选 + 专用情绪适配器（D6-08 保存门数据）。"""
+    return [
+        _connection_mapping("chat-a"),
+        _connection_mapping("conn-a"),
+        _connection_mapping("conn-b"),
+        _connection_mapping("encoder-b", adapter_kind="gguf_sentiment"),
+    ]
+
+
 def _news_dedicated_mapping() -> dict:
     """P13 场景基线：新闻主题=聊天主候选、情绪独立候选=编码器、有执行参数。"""
     return _route_mapping(
@@ -599,7 +616,8 @@ class TestRouteRoundtripFidelity:
                     _news_dedicated_mapping(),
                     _route_mapping("stock_analysis", (), timeout=180),
                     _route_mapping("news_risk", (), timeout=90),
-                ]
+                ],
+                connections=_dedicated_connections(),
             )
         )
         await vm.load()
@@ -627,7 +645,8 @@ class TestRouteRoundtripFidelity:
                     _news_dedicated_mapping(),
                     _route_mapping("stock_analysis", (), timeout=180),
                     _route_mapping("news_risk", (), timeout=90),
-                ]
+                ],
+                connections=_dedicated_connections(),
             )
         )
         await vm.load()
@@ -646,7 +665,8 @@ class TestRouteRoundtripFidelity:
                     _news_dedicated_mapping(),
                     _route_mapping("stock_analysis", (), timeout=180),
                     _route_mapping("news_risk", (), timeout=90),
-                ]
+                ],
+                connections=_dedicated_connections(),
             )
         )
         await vm.load()
@@ -1287,6 +1307,284 @@ class TestSetSentimentMode:
         await vm.load()
         vm.set_sentiment_mode("turbo")
         assert vm.current_draft().sentiment_mode == "bundled"
+
+
+class TestSentimentCandidateCommands:
+    """D6-08：独立情绪子候选增删排序命令（与主路由候选独立）。"""
+
+    @pytest.mark.asyncio
+    async def test_add_appends_and_dedupes(self):
+        vm, _ = _make_vm(_snapshot())
+        await vm.load()
+        vm.add_sentiment_candidate("conn-a")
+        vm.add_sentiment_candidate("conn-b")
+        vm.add_sentiment_candidate("conn-a")  # 重复不添加
+        route = vm.current_draft()
+        assert route is not None
+        assert route.sentiment_candidates == ("conn-a", "conn-b")
+        assert route.candidates == ()  # 主候选不受影响
+
+    @pytest.mark.asyncio
+    async def test_non_news_scenario_noop(self):
+        vm, _ = _make_vm(_snapshot())
+        await vm.load()
+        vm.select_scenario("stock_analysis")
+        vm.add_sentiment_candidate("conn-a")
+        route = next(r for r in vm.state.routes if r.scenario_id == "stock_analysis")
+        assert route.sentiment_candidates == ()
+
+    @pytest.mark.asyncio
+    async def test_remove_and_move(self):
+        vm, _ = _make_vm(_snapshot())
+        await vm.load()
+        for cid in ("conn-a", "conn-b", "conn-a"):
+            vm.add_sentiment_candidate(cid)
+        assert vm.can_move_sentiment_up("conn-a") is False
+        assert vm.can_move_sentiment_down("conn-a") is True
+        vm.move_sentiment_down("conn-a")
+        route = vm.current_draft()
+        assert route is not None
+        assert route.sentiment_candidates == ("conn-b", "conn-a")
+        vm.move_sentiment_up("conn-a")
+        assert vm.current_draft().sentiment_candidates == ("conn-a", "conn-b")
+        vm.remove_sentiment_candidate("conn-a")
+        assert vm.current_draft().sentiment_candidates == ("conn-b",)
+        vm.remove_sentiment_candidate("ghost")  # 不存在 → no-op
+        assert vm.current_draft().sentiment_candidates == ("conn-b",)
+
+    @pytest.mark.asyncio
+    async def test_dirty_count_includes_sentiment_candidates(self):
+        vm, _ = _make_vm(_snapshot())
+        await vm.load()
+        vm.add_sentiment_candidate("conn-a")
+        assert dict(vm.state.dirty_counts)["news_annotation"] == 1
+
+    @pytest.mark.asyncio
+    async def test_picker_target_and_close_on_scenario_switch(self):
+        vm, _ = _make_vm(_snapshot())
+        await vm.load()
+        vm.open_sentiment_candidate_picker()
+        assert vm.state.candidate_picker_open is True
+        assert vm.state.candidate_picker_target == "sentiment"
+        vm.select_scenario("stock_analysis")
+        assert vm.state.candidate_picker_open is False
+        vm.open_candidate_picker()
+        assert vm.state.candidate_picker_target == "main"
+
+    @pytest.mark.asyncio
+    async def test_sentiment_candidates_roundtrip_on_save(self):
+        vm, service = _make_vm(
+            _snapshot(
+                routes=[
+                    _route_mapping("news_annotation", ("conn-a",), sentiment_mode="dedicated"),
+                    _route_mapping("stock_analysis", (), timeout=180),
+                    _route_mapping("news_risk", (), timeout=90),
+                ],
+                connections=[_connection_mapping("conn-a"), _connection_mapping("enc", adapter_kind="gguf_sentiment")],
+            )
+        )
+        await vm.load()
+        vm.add_sentiment_candidate("enc")
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "committed"
+        payload = service.save_draft.await_args.args[0]
+        news_row = next(r for r in payload["scenario_routes"] if r["scenario_id"] == "news_annotation")
+        assert news_row["task_routes"]["sentiment"]["candidates"] == ["enc"]
+
+
+def _gate_snapshot(
+    connections: list[dict],
+    *,
+    grants: tuple[dict, ...] = (),
+    scope_version: int = 1,
+    sentiment_candidates: tuple[str, ...] = ("enc",),
+) -> ModelManagementSnapshot:
+    return _snapshot(
+        routes=[
+            _route_mapping(
+                "news_annotation",
+                ("chat",),
+                sentiment_mode="dedicated",
+                sentiment_candidates=sentiment_candidates,
+            ),
+            _route_mapping("stock_analysis", (), timeout=180),
+            _route_mapping("news_risk", (), timeout=90),
+        ],
+        connections=connections,
+        security_grants=grants,
+        security_scope_version=scope_version,
+    )
+
+
+def _egress_grant(
+    connection_id: str = "chat",
+    *,
+    purpose: str = "news_annotation",
+    target: str = "https://api.example.com:443",
+    scope_version: int = 1,
+    revoked_at: str | None = None,
+) -> dict:
+    return {
+        "grant_id": "g-1",
+        "connection_id": connection_id,
+        "target_fingerprint": target,
+        "purpose": purpose,
+        "scope_version": scope_version,
+        "confirmed_at": "2026-01-01T00:00:00+00:00",
+        "revoked_at": revoked_at,
+    }
+
+
+class TestSentimentSaveGate:
+    """D6-08 保存门：独立情绪模式须候选非空、能力合格、远程已授权。"""
+
+    @pytest.mark.asyncio
+    async def test_empty_candidates_blocks_save(self):
+        vm, service = _make_vm(
+            _gate_snapshot(
+                [_connection_mapping("chat", adapter_kind="gguf_sentiment")],
+                sentiment_candidates=(),
+            )
+        )
+        await vm.load()
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "error"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_routes_sentiment_requires_candidates"
+        service.save_draft.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_ineligible_chat_candidate_blocks_save(self):
+        vm, service = _make_vm(
+            _gate_snapshot(
+                [
+                    _connection_mapping(
+                        "enc",
+                        capability_task="sentiment",
+                        capability="unsupported",
+                    )
+                ]
+            )
+        )
+        await vm.load()
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "error"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_routes_sentiment_candidate_ineligible"
+        service.save_draft.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_unknown_adapter_kind_blocks_save(self):
+        vm, service = _make_vm(_gate_snapshot([_connection_mapping("enc", adapter_kind="mystery")]))
+        await vm.load()
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "error"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_routes_sentiment_candidate_ineligible"
+        service.save_draft.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_disabled_candidate_blocks_save(self):
+        vm, service = _make_vm(
+            _gate_snapshot([_connection_mapping("enc", adapter_kind="gguf_sentiment", enabled=False)])
+        )
+        await vm.load()
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "error"
+        service.save_draft.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_local_gguf_sentiment_commits_without_grant(self):
+        vm, _ = _make_vm(_gate_snapshot([_connection_mapping("enc", adapter_kind="gguf_sentiment")]))
+        await vm.load()
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "committed"
+
+    @pytest.mark.asyncio
+    async def test_remote_chat_without_grant_blocks_save(self):
+        vm, service = _make_vm(
+            _gate_snapshot(
+                [
+                    _connection_mapping(
+                        "enc",
+                        capability_task="sentiment",
+                        capability="supported",
+                        api_base="https://api.example.com",
+                    )
+                ]
+            )
+        )
+        await vm.load()
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "error"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_routes_sentiment_egress_required"
+        service.save_draft.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_remote_chat_with_valid_grant_commits(self):
+        vm, _ = _make_vm(
+            _gate_snapshot(
+                [
+                    _connection_mapping(
+                        "enc",
+                        capability_task="sentiment",
+                        capability="supported",
+                        api_base="https://api.example.com",
+                    )
+                ],
+                grants=(_egress_grant("enc"),),
+            )
+        )
+        await vm.load()
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "committed"
+
+    @pytest.mark.asyncio
+    async def test_revoked_or_stale_grant_blocks_save(self):
+        for grants in (
+            (_egress_grant("enc", revoked_at="2026-02-01T00:00:00+00:00"),),
+            (_egress_grant("enc", scope_version=2),),
+            (_egress_grant("enc", purpose="stock_analysis"),),
+        ):
+            vm, service = _make_vm(
+                _gate_snapshot(
+                    [
+                        _connection_mapping(
+                            "enc",
+                            capability_task="sentiment",
+                            capability="supported",
+                            api_base="https://api.example.com",
+                        )
+                    ],
+                    grants=grants,
+                )
+            )
+            await vm.load()
+            await vm.save_current_scenario()
+            assert vm.state.save_state == "error"
+            assert vm.state.message is not None
+            assert vm.state.message.key == "model_routes_sentiment_egress_required"
+            service.save_draft.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_bundled_mode_skips_gate(self):
+        vm, _ = _make_vm(
+            _snapshot(
+                connections=[
+                    _connection_mapping(
+                        "enc",
+                        capability_task="sentiment",
+                        capability="unsupported",
+                        api_base="https://api.example.com",
+                    )
+                ]
+            )
+        )
+        await vm.load()
+        vm.add_candidate("conn-a")
+        await vm.save_current_scenario()
+        assert vm.state.save_state == "committed"
 
 
 class TestAttachInWizardOption:

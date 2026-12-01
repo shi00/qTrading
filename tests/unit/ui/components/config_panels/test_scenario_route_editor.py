@@ -64,11 +64,16 @@ class _FakeRoutesVM:
         self._subscribers: list[Any] = []
         self.select_scenario = MagicMock()
         self.open_candidate_picker = MagicMock()
+        self.open_sentiment_candidate_picker = MagicMock()
         self.close_candidate_picker = MagicMock()
         self.add_candidate = MagicMock()
+        self.add_sentiment_candidate = MagicMock()
         self.remove_candidate = MagicMock()
+        self.remove_sentiment_candidate = MagicMock()
         self.move_up = MagicMock()
         self.move_down = MagicMock()
+        self.move_sentiment_up = MagicMock()
+        self.move_sentiment_down = MagicMock()
         self.undo_last_move = MagicMock()
         self.toggle_advanced = MagicMock()
         # F13 草稿字段命令 + 一键激活（激活区渲染时引用，缺属性会 AttributeError）
@@ -109,6 +114,18 @@ class _FakeRoutesVM:
         if draft is None or connection_id not in draft.candidates:
             return False
         return draft.candidates.index(connection_id) < len(draft.candidates) - 1
+
+    def can_move_sentiment_up(self, connection_id: str) -> bool:
+        draft = self._draft()
+        if draft is None or connection_id not in draft.sentiment_candidates:
+            return False
+        return draft.sentiment_candidates.index(connection_id) > 0
+
+    def can_move_sentiment_down(self, connection_id: str) -> bool:
+        draft = self._draft()
+        if draft is None or connection_id not in draft.sentiment_candidates:
+            return False
+        return draft.sentiment_candidates.index(connection_id) < len(draft.sentiment_candidates) - 1
 
 
 class _FakeEgressVM:
@@ -218,6 +235,25 @@ def _picker_state() -> ModelRoutesState:
         routes=(news, stock, risk),
         committed_routes=(news, stock, risk),
         candidate_picker_open=True,
+    )
+
+
+def _dedicated_state(**overrides: Any) -> ModelRoutesState:
+    """新闻独立情绪模式 state：主候选 conn_a，独立情绪候选 conn_a / conn_b。"""
+    news = ScenarioRouteDraft(
+        scenario_id="news_annotation",
+        enabled=True,
+        candidates=("conn_a",),
+        total_timeout_seconds=45,
+        sentiment_mode="dedicated",
+        sentiment_candidates=("conn_a", "conn_b"),
+    )
+    stock = ScenarioRouteDraft(scenario_id="stock_analysis", candidates=(), total_timeout_seconds=180)
+    risk = ScenarioRouteDraft(scenario_id="news_risk", candidates=(), total_timeout_seconds=90)
+    return _make_state(
+        routes=(news, stock, risk),
+        committed_routes=(news, stock, risk),
+        **overrides,
     )
 
 
@@ -584,6 +620,57 @@ class TestSentimentSection:
         root, _, _ = _render(vm)
         assert _maybe_find(root, "sentiment_section") is None
 
+    def test_dedicated_renders_independent_candidate_rows(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """D6-08：dedicated 模式渲染独立情绪候选行（含增删排序与添加入口）。"""
+        vm = _FakeRoutesVM(_dedicated_state())
+        root, _, _ = _render(vm)
+        assert _find(root, "sentiment_row_conn_a") is not None
+        assert _find(root, "sentiment_row_conn_b") is not None
+        assert _find(root, "sentiment_index_conn_a").value == "1."
+        assert _find(root, "sentiment_capability_conn_b").value == "model_routes_cap_unsupported"
+        assert _find(root, "sentiment_move_up_conn_a").disabled is True
+        assert _find(root, "sentiment_move_down_conn_b").disabled is True
+        assert callable(_find(root, "sentiment_add_candidate").on_click)
+        # 不再复用主候选引用（bundled 专属展示）。
+        assert _maybe_find(root, "sentiment_ref_conn_a") is None
+
+    def test_dedicated_empty_shows_hint(self, mock_i18n_state, mock_app_colors_state) -> None:
+        news = ScenarioRouteDraft(scenario_id="news_annotation", candidates=("conn_a",), sentiment_mode="dedicated")
+        stock = ScenarioRouteDraft(scenario_id="stock_analysis", candidates=())
+        risk = ScenarioRouteDraft(scenario_id="news_risk", candidates=())
+        vm = _FakeRoutesVM(
+            _make_state(
+                routes=(news, stock, risk), committed_routes=(news, stock, risk), selected_scenario="news_annotation"
+            )
+        )
+        root, _, _ = _render(vm)
+        assert _find(root, "sentiment_empty_candidates").value == "model_routes_sentiment_empty_candidates"
+        assert callable(_find(root, "sentiment_add_candidate").on_click)
+
+    def test_dedicated_commands_wired(self, mock_i18n_state, mock_app_colors_state) -> None:
+        vm = _FakeRoutesVM(_dedicated_state())
+        root, _, _ = _render(vm)
+        _find(root, "sentiment_add_candidate").on_click(_make_event())
+        vm.open_sentiment_candidate_picker.assert_called_once_with()
+        _find(root, "sentiment_move_down_conn_a").on_click(_make_event())
+        vm.move_sentiment_down.assert_called_once_with("conn_a")
+        _find(root, "sentiment_move_up_conn_b").on_click(_make_event())
+        vm.move_sentiment_up.assert_called_once_with("conn_b")
+        _find(root, "sentiment_remove_conn_b").on_click(_make_event())
+        vm.remove_sentiment_candidate.assert_called_once_with("conn_b")
+
+    def test_sentiment_picker_targets_sentiment_list(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """D6-08：情绪选择器按 sentiment_candidates 判重，确认写入情绪命令。"""
+        state = _dedicated_state(candidate_picker_open=True, candidate_picker_target="sentiment")
+        vm = _FakeRoutesVM(state)
+        root, _, _ = _render(vm)
+        # conn_a / conn_b 已在情绪列表 → 禁用重复添加；conn_c 可添加。
+        assert callable(_find(root, "picker_option_conn_c").on_click)
+        assert _find(root, "picker_option_conn_a").on_click is None
+        _find(root, "picker_option_conn_c").on_click(_make_event())
+        vm.add_sentiment_candidate.assert_called_once_with("conn_c")
+        vm.close_candidate_picker.assert_called_once_with()
+
 
 # ============================================================================
 # 场景检查区授权摘要（§4.3）
@@ -608,6 +695,19 @@ def _i18n_kwargs(mock_i18n: MagicMock, key: str) -> dict[str, Any]:
 
 class TestEgressSummary:
     """授权摘要：本地模型提示不外发 / 未授权显示授权 / 已授权显示撤销（§4.3）。"""
+
+    def test_dedicated_sentiment_candidate_has_egress_entry(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """D6-08：仅出现在独立情绪列表的远程候选也须可授予外发授权。"""
+        state = _dedicated_state()
+        egress_vm = _FakeEgressVM(
+            targets={"conn_a": None, "conn_b": "https://b.example:443"},
+            requires_egress={"conn_a": False, "conn_b": True},
+        )
+        root, _, _ = _render(_FakeRoutesVM(state), egress_vm)
+        assert _find(root, "egress_target_conn_b").value == "model_routes_egress_target"
+        assert callable(_find(root, "egress_grant_conn_b").on_click)
+        # 同 id 主候选只渲染一行（不因情绪列表重复出现）。
+        assert _egress_keys(root).count("egress_local_conn_a") == 1
 
     def test_summary_always_rendered(self, mock_i18n_state, mock_app_colors_state) -> None:
         vm = _FakeRoutesVM(_make_state())

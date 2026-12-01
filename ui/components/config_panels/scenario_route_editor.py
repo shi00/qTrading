@@ -172,9 +172,15 @@ def _try_focus(control: Any) -> None:
         logger.debug("[ScenarioRouteEditor] focus return skipped (page unavailable)", exc_info=True)
 
 
-def _confirm_add(vm: ModelRoutesViewModel, connection_id: str) -> None:
-    """确认候选：追加末尾并关闭选择器（不造连接副本，仅引用 id）。"""
-    vm.add_candidate(connection_id)
+def _confirm_add(vm: ModelRoutesViewModel, connection_id: str, target: str = "main") -> None:
+    """确认候选：追加末尾并关闭选择器（不造连接副本，仅引用 id）。
+
+    ``target`` 区分主路由候选与独立情绪子候选（D6-08）。
+    """
+    if target == "sentiment":
+        vm.add_sentiment_candidate(connection_id)
+    else:
+        vm.add_candidate(connection_id)
     vm.close_candidate_picker()
 
 
@@ -419,10 +425,20 @@ def _build_candidate_picker(
     search: str,
     set_search: Callable[[Any], None],
     vm: ModelRoutesViewModel,
+    *,
+    target: str = "main",
 ) -> ft.Container:
-    """可搜索候选选择器（显示所有连接 / 计量 / 该任务能力；已选项禁用，不兼容项保留）。"""
+    """可搜索候选选择器（显示所有连接 / 计量 / 该任务能力；已选项禁用，不兼容项保留）。
+
+    ``target == "sentiment"`` 时已选集合与确认命令指向独立情绪子候选（D6-08）。
+    """
     draft = _current_draft(state)
-    selected: set[str] = set(draft.candidates) if draft is not None else set()
+    if draft is None:
+        selected: set[str] = set()
+    elif target == "sentiment":
+        selected = set(draft.sentiment_candidates)
+    else:
+        selected = set(draft.candidates)
     query = search.strip().lower()
 
     rows: list[ft.Control] = []
@@ -480,7 +496,7 @@ def _build_candidate_picker(
                 # 已选项：禁用重复添加（on_click 置空，不复制连接）；不兼容项仍可选（需显式确认）。
                 on_click=None
                 if already
-                else safe_on_click(_click(lambda cid=option.connection_id: _confirm_add(vm, cid))),
+                else safe_on_click(_click(lambda cid=option.connection_id: _confirm_add(vm, cid, target))),
             )
         )
 
@@ -539,8 +555,106 @@ def _build_candidate_picker(
     )
 
 
-def _build_sentiment_section(draft: ScenarioRouteDraft, vm: ModelRoutesViewModel, *, compact: bool) -> ft.Container:
-    """新闻场景独立情绪分区（引用候选；模式 bundled / dedicated 可切换，F13）。"""
+def _build_sentiment_candidate_row(
+    index: int,
+    connection_id: str,
+    state: ModelRoutesState,
+    vm: ModelRoutesViewModel,
+    *,
+    compact: bool,
+) -> ft.Container:
+    """独立情绪子候选行（D6-08）：序号 / 首选备用 / 连接 / 计量 / 情绪能力 / 操作。"""
+    option = _option_by_id(state, connection_id)
+    capability = option.capability_for("sentiment") if option is not None else "unknown"
+    is_first = index == 0
+    display_name = (option.name or option.connection_id) if option is not None else connection_id
+    top_row = ft.Row(
+        [
+            ft.Text(
+                f"{index + 1}.",
+                key=f"sentiment_index_{connection_id}",
+                size=AppStyles.FONT_SIZE_BODY,
+                weight=ft.FontWeight.BOLD,
+                color=AppColors.TEXT_PRIMARY,
+                width=24,
+            ),
+            ft.Text(
+                I18n.get("model_routes_preferred") if is_first else I18n.get("model_routes_backup"),
+                key=f"sentiment_role_{connection_id}",
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.PRIMARY if is_first else AppColors.TEXT_HINT,
+            ),
+            ft.Text(
+                display_name,
+                key=f"sentiment_name_{connection_id}",
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                weight=ft.FontWeight.W_500,
+                color=AppColors.TEXT_PRIMARY,
+            ),
+            ft.Text(
+                _billing_label(option),
+                key=f"sentiment_billing_{connection_id}",
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_SECONDARY,
+            ),
+            ft.Text(
+                _capability_label(capability),
+                key=f"sentiment_capability_{connection_id}",
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=_capability_color(capability),
+            ),
+            ft.Container(expand=True),
+            ft.IconButton(
+                ft.Icons.ARROW_UPWARD,
+                key=f"sentiment_move_up_{connection_id}",
+                icon_size=AppStyles.FONT_SIZE_TITLE,
+                tooltip=I18n.get("model_routes_move_up"),
+                disabled=not vm.can_move_sentiment_up(connection_id),
+                on_click=safe_on_click(_click(lambda: vm.move_sentiment_up(connection_id))),
+            ),
+            ft.IconButton(
+                ft.Icons.ARROW_DOWNWARD,
+                key=f"sentiment_move_down_{connection_id}",
+                icon_size=AppStyles.FONT_SIZE_TITLE,
+                tooltip=I18n.get("model_routes_move_down"),
+                disabled=not vm.can_move_sentiment_down(connection_id),
+                on_click=safe_on_click(_click(lambda: vm.move_sentiment_down(connection_id))),
+            ),
+            ft.IconButton(
+                ft.Icons.DELETE_OUTLINE,
+                key=f"sentiment_remove_{connection_id}",
+                icon_size=AppStyles.FONT_SIZE_TITLE,
+                tooltip=I18n.get("model_routes_remove"),
+                on_click=safe_on_click(_click(lambda: vm.remove_sentiment_candidate(connection_id))),
+            ),
+        ],
+        spacing=AppStyles.SPACING_SM,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+    return ft.Container(
+        key=f"sentiment_row_{connection_id}",
+        content=ft.Column([top_row], spacing=AppStyles.SPACING_XS),
+        padding=ft.Padding.symmetric(horizontal=12, vertical=6 if compact else 8),
+        border=ft.Border.all(1, AppColors.BORDER),
+        border_radius=6,
+        bgcolor=AppColors.SURFACE_VARIANT,
+    )
+
+
+def _build_sentiment_section(
+    draft: ScenarioRouteDraft,
+    state: ModelRoutesState,
+    vm: ModelRoutesViewModel,
+    *,
+    add_ref: Any,
+    compact: bool,
+) -> ft.Container:
+    """新闻场景独立情绪分区（模式 bundled / dedicated 可切换，F13）。
+
+    - bundled：展示复用主路由候选的引用（只读）；
+    - dedicated：独立情绪子候选的增删排序与添加入口（D6-08）——此前界面只展示
+      主路由候选，新建独立模式必然落盘空 ``sentiment_candidates``。
+    """
     is_bundled = draft.sentiment_mode == "bundled"
     mode_text = I18n.get("model_routes_sentiment_bundled" if is_bundled else "model_routes_sentiment_dedicated")
     mode_buttons = ft.Row(
@@ -567,24 +681,50 @@ def _build_sentiment_section(draft: ScenarioRouteDraft, vm: ModelRoutesViewModel
         spacing=AppStyles.SPACING_XS,
         wrap=True,
     )
-    refs: list[ft.Control] = [
-        ft.Text(
-            I18n.get("model_routes_sentiment_ref", index=i + 1),
-            key=f"sentiment_ref_{connection_id}",
-            size=AppStyles.FONT_SIZE_CAPTION,
-            color=AppColors.TEXT_SECONDARY,
-        )
-        for i, connection_id in enumerate(draft.candidates)
-    ]
-    if not refs:
-        refs.append(
+    if is_bundled:
+        body: list[ft.Control] = [
             ft.Text(
-                I18n.get("model_routes_empty_candidates"),
+                I18n.get("model_routes_sentiment_ref", index=i + 1),
+                key=f"sentiment_ref_{connection_id}",
                 size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_HINT,
-                italic=True,
+                color=AppColors.TEXT_SECONDARY,
             )
+            for i, connection_id in enumerate(draft.candidates)
+        ]
+        if not body:
+            body.append(
+                ft.Text(
+                    I18n.get("model_routes_empty_candidates"),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_HINT,
+                    italic=True,
+                )
+            )
+    else:
+        body = [
+            _build_sentiment_candidate_row(i, connection_id, state, vm, compact=compact)
+            for i, connection_id in enumerate(draft.sentiment_candidates)
+        ]
+        if not body:
+            body.append(
+                ft.Text(
+                    I18n.get("model_routes_sentiment_empty_candidates"),
+                    key="sentiment_empty_candidates",
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_HINT,
+                    italic=True,
+                )
+            )
+        sentiment_add_button = ft.OutlinedButton(
+            content=I18n.get("model_routes_sentiment_add_candidate"),
+            icon=ft.Icons.ADD,
+            key="sentiment_add_candidate",
+            style=AppStyles.secondary_button(),
+            on_click=safe_on_click(_click(vm.open_sentiment_candidate_picker)),
         )
+        # 焦点恢复引用指向底层按钮（与主候选添加按钮同一模式）。
+        add_ref.current = sentiment_add_button
+        body.append(ft.Row([sentiment_add_button], spacing=AppStyles.SPACING_XS))
     reuse_text = (
         I18n.get("model_routes_sentiment_reuse_on")
         if draft.reuse_bundled_sentiment
@@ -601,7 +741,7 @@ def _build_sentiment_section(draft: ScenarioRouteDraft, vm: ModelRoutesViewModel
                 ),
                 ft.Text(mode_text, key="sentiment_mode", size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.PRIMARY),
                 mode_buttons,
-                *refs,
+                *body,
                 ft.Text(reuse_text, size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_HINT),
             ],
             spacing=AppStyles.SPACING_XS,
@@ -646,7 +786,11 @@ def _build_egress_summary(
         )
     ]
 
-    candidates = draft.candidates if draft is not None else []
+    candidates = list(draft.candidates) if draft is not None else []
+    # D6-08：独立情绪子候选同为外发主体，需在同一授权摘要区可授予 / 撤销
+    # （仅新增主候选未覆盖的 id，避免重复控件键与重复行）。
+    if draft is not None and draft.sentiment_mode == "dedicated":
+        candidates.extend(cid for cid in draft.sentiment_candidates if cid not in candidates)
     if not candidates:
         rows.append(
             ft.Text(
@@ -867,13 +1011,16 @@ def ScenarioRouteEditor(
     # --- 选择器本地搜索态 + 发起按钮 ref + 开合前值（焦点恢复用） ---
     search, set_search = ft.use_state("")
     add_ref = ft.use_ref(lambda: None)
+    sentiment_add_ref = ft.use_ref(lambda: None)
     was_open_ref = ft.use_ref(lambda: False)
 
     def _on_picker_state_change() -> None:
         if state.candidate_picker_open and not was_open_ref.current:
             set_search("")  # 每次打开重置搜索
         elif was_open_ref.current and not state.candidate_picker_open:
-            _try_focus(add_ref.current)  # 关闭返回发起按钮焦点（best-effort）
+            # 关闭返回发起按钮焦点（best-effort）：按选择目标区分主 / 情绪入口。
+            target_ref = sentiment_add_ref if state.candidate_picker_target == "sentiment" else add_ref
+            _try_focus(target_ref.current)
         was_open_ref.current = state.candidate_picker_open
 
     ft.use_effect(_on_picker_state_change, dependencies=[state.candidate_picker_open])
@@ -967,9 +1114,18 @@ def ScenarioRouteEditor(
         else ft.Container(key="advanced_section", visible=False),
     ]
     if state.candidate_picker_open:
-        children.append(_build_candidate_picker(state, task_id, search, set_search, vm))
+        children.append(
+            _build_candidate_picker(
+                state,
+                task_id,
+                search,
+                set_search,
+                vm,
+                target=state.candidate_picker_target,
+            )
+        )
     if state.selected_scenario == "news_annotation" and draft is not None:
-        children.append(_build_sentiment_section(draft, vm, compact=compact))
+        children.append(_build_sentiment_section(draft, state, vm, add_ref=sentiment_add_ref, compact=compact))
     # 场景检查区（§4.3）：授权摘要——目标 / 任务 / 数据类别 + 授权 / 撤销。
     children.append(_build_egress_summary(draft, state.selected_scenario, egress_vm, compact=compact))
     # F13 首次配置激活区：active 徽标 / 屏障提示 / 一键激活。
