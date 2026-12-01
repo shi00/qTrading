@@ -1527,6 +1527,8 @@
     "detail_no_history": "No history data",
     "detail_kline_rise": "Rise",
     "detail_kline_fall": "Fall",
+    "detail_kline_qfq": "Forward adjusted (QFQ)",
+    "detail_kline_unadjusted_missing_adj": "Unadjusted (adjustment factor missing)",
     "detail_chart_generated": "Interactive Chart Generated",
     "health_threshold": "Threshold: 98%",
     "health_status_excellent": "Excellent",

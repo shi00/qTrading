@@ -932,6 +932,20 @@ async def _load_chart_async(
             )
         )
 
+        # D5-01: 复权口径显式标注——adj_factor 缺失/异常时不得冒充前复权（R21）。
+        adjustment_label = (
+            I18n.get("detail_kline_qfq")
+            if chart_data.adjustment == "qfq"
+            else I18n.get("detail_kline_unadjusted_missing_adj")
+        )
+        chart_controls.append(
+            ft.Text(
+                adjustment_label,
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_SECONDARY,
+            )
+        )
+
         _commit(
             ft.Column(
                 chart_controls,
