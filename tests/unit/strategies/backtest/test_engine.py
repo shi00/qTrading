@@ -3364,3 +3364,99 @@ class TestRequiredDataFailureFailFast:
         assert "screening_data" in entry["error"]
         assert "daily_quotes" in entry["error"]
         assert "DB read failed" in entry["error"]
+
+
+class TestMarketCapSizingDisclosureInResult:
+    """D4-07：market_cap 降级须进入 BacktestResult.data_warnings 并标注生效加权方式。"""
+
+    async def _run(self, monkeypatch, *, stats: dict, sim_warnings: list[str]):
+        config = BacktestConfig(
+            start_date=date(2024, 1, 2),
+            end_date=date(2024, 1, 3),
+            position_sizing="market_cap_weight",
+        )
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = config
+        engine.cost_model = MagicMock()
+
+        dp = MagicMock()
+        dp.range_preload_warnings = []
+        dp.delisting_flag_seen = False
+        dp.st_name_fallback_seen = False
+        dp.get_stock_meta = AsyncMock(return_value={})
+        engine.data_provider = dp
+        engine.strategy_adapter = MagicMock()
+
+        empty_signals = pl.DataFrame({"ts_code": [], "trade_date": [], "signal_rank": []})
+
+        def _fake_simulate(*args, **kwargs):
+            engine._last_sizing_stats = stats
+            return (pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), sim_warnings, 0)
+
+        monkeypatch.setattr(engine, "_get_trade_dates", AsyncMock(return_value=[date(2024, 1, 2), date(2024, 1, 3)]))
+        monkeypatch.setattr(engine, "_load_benchmark", AsyncMock(return_value=(pl.DataFrame(), None)))
+        monkeypatch.setattr(engine, "_generate_signals", AsyncMock(return_value=empty_signals))
+        monkeypatch.setattr(engine, "_load_quotes", AsyncMock(return_value=(pl.DataFrame(), [])))
+        monkeypatch.setattr(engine, "_simulate_trades", MagicMock(side_effect=_fake_simulate))
+        monkeypatch.setattr(
+            engine, "_calc_ic_series", MagicMock(return_value=(pl.Series([], dtype=pl.Float64), [], []))
+        )
+        monkeypatch.setattr(engine, "_calc_benchmark_returns", MagicMock(return_value=(pl.DataFrame(), None)))
+        monkeypatch.setattr(engine, "_calc_period_stats", MagicMock(return_value={}))
+        monkeypatch.setattr(
+            BacktestMetrics,
+            "calc_nav_curve",
+            MagicMock(side_effect=lambda positions, capital, tds: pl.Series([0.0] * len(tds), dtype=pl.Float64)),
+        )
+        monkeypatch.setattr(
+            BacktestMetrics,
+            "calc_daily_returns",
+            MagicMock(side_effect=lambda nav: pl.Series([0.0] * nav.len(), dtype=pl.Float64)),
+        )
+        monkeypatch.setattr(BacktestMetrics, "calc_all_metrics", MagicMock(return_value={}))
+        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", MagicMock(return_value={}))
+
+        strategy = MagicMock()
+        strategy.name = "mock_strategy"
+        return await engine.run(strategy=strategy)
+
+    @pytest.mark.asyncio
+    async def test_degraded_sizing_emits_data_warning_and_effective_equal_weight(self, monkeypatch):
+        result = await self._run(
+            monkeypatch,
+            stats={"attempts": 2, "degraded": 2},
+            sim_warnings=[
+                "[position_sizing_degraded] 2024-01-02: position_sizing=market_cap_weight 无法按信号日市值执行"
+            ],
+        )
+
+        warnings = [
+            w
+            for w in result.data_warnings
+            if isinstance(w, DataWarning) and w.warning_type == "position_sizing_degraded"
+        ]
+        assert len(warnings) == 1
+        assert warnings[0].category == WarningCategory.DATA_QUALITY
+        assert result.effective_position_sizing == "equal_weight"
+        assert result.to_persist_dict()["quality_json"]["effective_position_sizing"] == "equal_weight"
+
+    @pytest.mark.asyncio
+    async def test_partial_degradation_marks_partial(self, monkeypatch):
+        result = await self._run(
+            monkeypatch,
+            stats={"attempts": 2, "degraded": 1},
+            sim_warnings=["[position_sizing_degraded] 2024-01-02: partial"],
+        )
+
+        assert result.effective_position_sizing == "market_cap_weight_partial"
+
+    @pytest.mark.asyncio
+    async def test_full_market_cap_success_keeps_requested(self, monkeypatch):
+        result = await self._run(monkeypatch, stats={"attempts": 2, "degraded": 0}, sim_warnings=[])
+
+        assert result.effective_position_sizing == "market_cap_weight"
+        assert not [
+            w
+            for w in result.data_warnings
+            if isinstance(w, DataWarning) and w.warning_type == "position_sizing_degraded"
+        ]

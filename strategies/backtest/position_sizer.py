@@ -35,8 +35,8 @@ class PositionSizer(ABC):
         计算每只股票的目标权重。
 
         Args:
-            signals: 信号 DataFrame（含 ts_code, signal_rank）
-            quotes: 行情 DataFrame（含 ts_code, total_mv 等）
+            signals: 信号 DataFrame（含 ts_code, signal_rank；市值加权时须含信号日 total_mv）
+            quotes: 行情 DataFrame（执行日 T+1 行情；其 total_mv 属执行日信息，禁止用于 T 日权重）
             config: 回测配置
 
         Returns:
@@ -77,7 +77,18 @@ class MarketCapWeightSizer(PositionSizer):
 
     按总市值加权，大市值股票获得更高权重。
     权重 = 个股市值 / 所有候选股总市值
+
+    D4-07：只能使用**信号日（T）**市值快照（signals.total_mv，由 adapter 从信号日
+    ``screening_data`` / daily_indicators 补齐）。行情侧 ``quotes`` 是执行日（T+1）行情，
+    其 total_mv 属执行日收盘后信息，禁止参与 T 日权重（R24 前视偏差）。因此不再回退
+    行情侧市值；信号侧缺失时降级为等权，并在 ``degraded_reason`` 中记录原因，由
+    portfolio/engine 显式披露，避免「配置宣称市值加权、实际等权」的静默失真（R21）。
     """
+
+    def __init__(self) -> None:
+        # 最近一次 compute_weights 的实际加权方式：None=按市值加权成功；
+        # 非空字符串=降级为等权的原因（供 portfolio/engine 产出显式告警）。
+        self.degraded_reason: str | None = None
 
     def compute_weights(
         self,
@@ -85,16 +96,14 @@ class MarketCapWeightSizer(PositionSizer):
         quotes: pl.DataFrame,
         config: BacktestConfig,
     ) -> pl.DataFrame:
-        # D1-M2：PIT —— 权重只能依赖信号日（T）已收盘的信息，不能用执行日(T+1)收盘后才
-        # 确定的市值（total_mv 来自 daily_indicators）。signals 携带信号日快照 total_mv
-        # （由 adapter._normalize_signal_output 透传），优先取信号侧；仅信号侧缺失才回退行情侧。
-        if "total_mv" in signals.columns:
-            unique_mv = signals.select(["ts_code", "total_mv"]).unique(subset=["ts_code"])
-        elif "total_mv" in quotes.columns:
-            unique_mv = quotes.select(["ts_code", "total_mv"]).unique(subset=["ts_code"])
-        else:
-            logger.warning("[MarketCapWeightSizer] total_mv column not found, falling back to equal weight")
-            return EqualWeightSizer().compute_weights(signals, quotes, config)
+        self.degraded_reason = None
+        # D4-07 / R24：仅接受信号日快照 total_mv。执行日行情 quotes 的市值不得使用，
+        # 否则回测会用到 T+1 收盘后才确定的市值（前视偏差）。
+        if "total_mv" not in signals.columns:
+            logger.warning("[MarketCapWeightSizer] signal-date total_mv column not found, falling back to equal weight")
+            return self._fallback_to_equal_weight(signals, quotes, config, "signal_date_total_mv_missing")
+
+        unique_mv = signals.select(["ts_code", "total_mv"]).unique(subset=["ts_code"])
 
         # left join 替代原 how="inner"：缺失市值不静默丢弃（原 inner 会让该股不入
         # target_weights，在 _rebalance_diff 中被归入 exit_codes 全额清仓）。
@@ -104,8 +113,8 @@ class MarketCapWeightSizer(PositionSizer):
         valid = signals_with_mv.filter(valid_mv)
 
         if valid.is_empty():
-            logger.warning("[MarketCapWeightSizer] No valid market cap data, falling back to equal weight")
-            return EqualWeightSizer().compute_weights(signals, quotes, config)
+            logger.warning("[MarketCapWeightSizer] No valid signal-date market cap data, falling back to equal weight")
+            return self._fallback_to_equal_weight(signals, quotes, config, "no_valid_signal_date_total_mv")
 
         # 缺失/非正市值标的以「候选内等权均值市值」兜底参与分配（R21：不填 0 伪装合法市值）。
         # mean 仅对正市值候选求均值，恒为正。
@@ -127,7 +136,7 @@ class MarketCapWeightSizer(PositionSizer):
 
         if total_mv_sum is None or total_mv_sum <= 0:
             logger.warning("[MarketCapWeightSizer] Total market cap is zero or null, falling back to equal weight")
-            return EqualWeightSizer().compute_weights(signals, quotes, config)
+            return self._fallback_to_equal_weight(signals, quotes, config, "total_market_cap_invalid")
 
         cols = ["ts_code", "total_mv"]
         if "signal_rank" in signals.columns:
@@ -140,6 +149,21 @@ class MarketCapWeightSizer(PositionSizer):
         )
 
         return result
+
+    def _fallback_to_equal_weight(
+        self,
+        signals: pl.DataFrame,
+        quotes: pl.DataFrame,
+        config: BacktestConfig,
+        reason: str,
+    ) -> pl.DataFrame:
+        """降级为等权，并记录可披露的原因（D4-07 / R21）。
+
+        降级不再静默：``degraded_reason`` 由 portfolio 汇总为 ``data_warnings``，
+        并在 ``BacktestResult.effective_position_sizing`` 中标注实际生效加权方式。
+        """
+        self.degraded_reason = reason
+        return EqualWeightSizer().compute_weights(signals, quotes, config)
 
 
 class RankWeightedSizer(PositionSizer):

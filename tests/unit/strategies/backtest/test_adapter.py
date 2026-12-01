@@ -990,3 +990,103 @@ class TestRequiredDataFailureChannel:
         )
 
         assert result.is_empty()
+
+
+class _MarketCapProbeStrategy(BaseStrategy):
+    """返回最小信号，可选自带 total_mv，用于验证信号日市值补齐。"""
+
+    required_context_keys = ("screening_data",)
+    required_tables = ("daily_quotes",)
+
+    def __init__(self, total_mv: list[float | None] | None = None):
+        super().__init__("market_cap_probe", "Market Cap Probe")
+        self._total_mv = total_mv
+
+    async def filter(self, context):
+        data: dict = {"ts_code": ["000001.SZ", "000002.SZ"]}
+        if self._total_mv is not None:
+            data["total_mv"] = self._total_mv
+        return pd.DataFrame(data)
+
+
+class TestSignalDateMarketCapEnrichment:
+    """D4-07：市值加权时从信号日 screening_data 快照补齐 total_mv（PIT，非执行日）。"""
+
+    @pytest.fixture
+    def adapter(self) -> BacktestStrategyAdapter:
+        return BacktestStrategyAdapter()
+
+    @pytest.fixture
+    def signal_date_snapshot(self) -> pd.DataFrame:
+        # 信号日（T）daily_indicators 快照
+        return pd.DataFrame({"ts_code": ["000001.SZ", "000002.SZ"], "total_mv": [100.0, 200.0]})
+
+    @pytest.mark.asyncio
+    async def test_attaches_signal_date_total_mv_when_market_cap(
+        self, adapter: BacktestStrategyAdapter, signal_date_snapshot: pd.DataFrame
+    ) -> None:
+        context = {"trade_date": date(2024, 1, 2), "screening_data": signal_date_snapshot}
+
+        result = await adapter.generate_signal(
+            strategy=_MarketCapProbeStrategy(),
+            context=context,
+            signal_date=date(2024, 1, 2),
+            execution_date=date(2024, 1, 3),
+            position_sizing="market_cap_weight",
+        )
+
+        assert "total_mv" in result.columns
+        by_code = {row["ts_code"]: row["total_mv"] for row in result.iter_rows(named=True)}
+        assert by_code == {"000001.SZ": 100.0, "000002.SZ": 200.0}
+
+    @pytest.mark.asyncio
+    async def test_does_not_attach_when_not_market_cap(
+        self, adapter: BacktestStrategyAdapter, signal_date_snapshot: pd.DataFrame
+    ) -> None:
+        context = {"trade_date": date(2024, 1, 2), "screening_data": signal_date_snapshot}
+
+        result = await adapter.generate_signal(
+            strategy=_MarketCapProbeStrategy(),
+            context=context,
+            signal_date=date(2024, 1, 2),
+            execution_date=date(2024, 1, 3),
+            position_sizing="equal_weight",
+        )
+
+        assert "total_mv" not in result.columns
+
+    @pytest.mark.asyncio
+    async def test_missing_snapshot_column_leaves_total_mv_absent(self, adapter: BacktestStrategyAdapter) -> None:
+        """信号日快照缺 total_mv 时不得伪造：保持缺列，交由 sizer 显式降级。"""
+        context = {
+            "trade_date": date(2024, 1, 2),
+            "screening_data": pd.DataFrame({"ts_code": ["000001.SZ", "000002.SZ"]}),
+        }
+
+        result = await adapter.generate_signal(
+            strategy=_MarketCapProbeStrategy(),
+            context=context,
+            signal_date=date(2024, 1, 2),
+            execution_date=date(2024, 1, 3),
+            position_sizing="market_cap_weight",
+        )
+
+        assert "total_mv" not in result.columns
+
+    @pytest.mark.asyncio
+    async def test_fills_nulls_but_keeps_strategy_supplied_total_mv(
+        self, adapter: BacktestStrategyAdapter, signal_date_snapshot: pd.DataFrame
+    ) -> None:
+        """策略已给出的非空 total_mv 不被覆盖，仅 null 由信号日快照补齐。"""
+        context = {"trade_date": date(2024, 1, 2), "screening_data": signal_date_snapshot}
+
+        result = await adapter.generate_signal(
+            strategy=_MarketCapProbeStrategy(total_mv=[float("nan"), 999.0]),
+            context=context,
+            signal_date=date(2024, 1, 2),
+            execution_date=date(2024, 1, 3),
+            position_sizing="market_cap_weight",
+        )
+
+        by_code = {row["ts_code"]: row["total_mv"] for row in result.iter_rows(named=True)}
+        assert by_code == {"000001.SZ": 100.0, "000002.SZ": 999.0}
