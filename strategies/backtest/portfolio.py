@@ -17,6 +17,59 @@ from strategies.backtest.config import BacktestConfig
 
 logger = logging.getLogger(__name__)
 
+# D4-04②：A 股各板块申报股数规则。
+# - 主板：买入须为 100 股整数倍；卖出可整手，持仓不足 100 股的零股须一次性全卖。
+# - 科创板（688/689）：买入 200 股起、200 股以上可 1 股递增（单笔上限 100 万股）；
+#   卖出可 1 股递增，持仓不足 200 股的零股须一次性全卖。
+_MAIN_BOARD_LOT = 100
+_STAR_BOARD_MIN_LOT = 200
+_STAR_BOARD_PREFIXES = ("688", "689")
+_STAR_BOARD_MAX_BUY = 1_000_000
+
+
+def is_star_board(ts_code: str) -> bool:
+    """科创板判定（688/689 开头）。"""
+    return ts_code[:3] in _STAR_BOARD_PREFIXES
+
+
+def min_buy_shares(ts_code: str) -> int:
+    """该标的买入的最小申报股数（主板一手 100 股 / 科创板 200 股起）。"""
+    return _STAR_BOARD_MIN_LOT if is_star_board(ts_code) else _MAIN_BOARD_LOT
+
+
+def round_buy_volume(ts_code: str, raw_volume: float) -> int:
+    """按板块规则将目标买入股数向下取整为可申报数量（D4-04②）。
+
+    - 科创板：不足 200 股返回 0，否则按 1 股取整（上限 100 万股）。
+    - 主板：向下取整为 100 股整数倍。
+    """
+    raw = int(raw_volume)
+    if is_star_board(ts_code):
+        if raw < _STAR_BOARD_MIN_LOT:
+            return 0
+        return min(raw, _STAR_BOARD_MAX_BUY)
+    return raw // _MAIN_BOARD_LOT * _MAIN_BOARD_LOT
+
+
+def round_partial_sell_volume(ts_code: str, desired: float, holding: float) -> int:
+    """按板块规则计算部分减持的可申报股数（D4-04②）。
+
+    - ``desired >= holding``：全部卖出（含零股一次性卖出）。
+    - 科创板：持仓不足 200 股（纯零股）无法部分减持 → 0；减持量不足 200 股 → 0；
+      否则按 1 股取整。
+    - 主板：持仓不足 100 股（纯零股）无法部分减持 → 0；否则向下取整为 100 股整数倍。
+    """
+    desired_int = int(desired)
+    if desired_int >= holding:
+        return int(holding)
+    if is_star_board(ts_code):
+        if holding < _STAR_BOARD_MIN_LOT or desired_int < _STAR_BOARD_MIN_LOT:
+            return 0
+        return desired_int
+    if holding < _MAIN_BOARD_LOT:
+        return 0
+    return desired_int // _MAIN_BOARD_LOT * _MAIN_BOARD_LOT
+
 
 class PortfolioSimulator:
     """
@@ -506,16 +559,16 @@ class PortfolioSimulator:
         current_value = pos["volume"] * self._exec_price(quote)
         sell_value = max(current_value - target_value, 0.0)
 
-        # BT-08: A 股整手限制是单向的——买入必须 100 股整数倍，卖出允许零股。
-        # 原实现按 100 股向下取整，比真实规则保守（最多少卖 99 股），且 `volume <= 0`
-        # 会把「无需减持」与「减持量不足一手」两种语义合并 fallthrough 到全额清仓，
-        # 一笔本应减持 60 股的微调可能变成清仓全部持仓。修复后卖出取整取消、零股
-        # 可卖出；volume<=0（无需减持或减持不足 1 股市值）时直接跳过，不再误清仓。
+        # D4-04②：按板块申报规则计算部分减持股数——主板须为 100 股整数倍（持仓不足
+        # 100 股的零股只能一次性全卖）；科创板 200 股起、1 股递增（持仓不足 200 股的
+        # 零股只能一次性全卖）。desired >= 持仓时直接全卖（含零股一次性卖出）。
+        # 旧 BT-08 允许主板减持任意零股（如 1000→卖 60），不符合申报规则，已收紧。
         # UIR-F11-002: 减持量按名义股数（真实可卖股数）取整。
-        volume = int(sell_value / exit_price)
+        desired_volume = sell_value / exit_price
+        volume = round_partial_sell_volume(ts_code, desired_volume, nominal_total)
 
         if volume <= 0:
-            return  # 无需减持（sell_value<=0）或减持不足 1 股，不做任何动作
+            return  # 无需减持、减持不足一手，或持仓为纯零股无法部分减持，不做任何动作
 
         # 减持量达到/超过现有持仓 → 复用 _sell_position 全额清仓（含记账）
         if volume >= nominal_total:
@@ -681,17 +734,19 @@ class PortfolioSimulator:
 
             target_value = delta_value
             ratio = self._qfq_ratio(quote)
+            min_lot_cost = raw_entry_price * min_buy_shares(ts_code)
             if ratio is None:
                 # 不伪造 ratio=1（R21）：复权因子不可得与未除权是两件事
                 _record_skip(
                     ts_code,
                     "missing_qfq_ratio",
                     0,
-                    {"target_value": target_value, "min_lot_cost": raw_entry_price * 100},
+                    {"target_value": target_value, "min_lot_cost": min_lot_cost},
                 )
                 continue
 
-            volume = int(target_value / raw_entry_price / 100) * 100
+            # D4-04②：按板块申报规则取整——科创板 200 股起、1 股递增；主板 100 股整数倍。
+            volume = round_buy_volume(ts_code, target_value / raw_entry_price)
             if volume <= 0:
                 # BT-05: 归因改对——单笔预算不足一手，与现金余额无关。
                 # min_lot_cost 让用户一眼看出差多少（target_value / min_lot_cost 不足一手）。
@@ -699,7 +754,7 @@ class PortfolioSimulator:
                     ts_code,
                     "lot_size_indivisible",
                     0,
-                    {"target_value": target_value, "min_lot_cost": raw_entry_price * 100},
+                    {"target_value": target_value, "min_lot_cost": min_lot_cost},
                 )
                 lot_indivisible_budget += target_value
                 lot_indivisible_count += 1
@@ -715,20 +770,24 @@ class PortfolioSimulator:
             if cost is None:
                 _record_skip(ts_code, "invalid_price", volume)
                 continue
-            # 名义整手按「目标金额/名义价」向下取整后，费用可能把总支出顶过现金余额
+            # 名义申报量按「目标金额/名义价」取整后，费用可能把总支出顶过现金余额
             # （尤其 cash_reserve=0 的全仓场景）；此时少买一手而不是整笔跳过。
-            if cost.net_amount > self.cash and volume >= 200:
-                volume -= 100
-                cost = self._calculate_cost(
-                    price=raw_entry_price,
-                    volume=volume,
-                    is_buy=True,
-                    avg_daily_volume=self._get_avg_daily_volume(quote),
-                    trade_date=exec_date,
-                )
-                if cost is None:
-                    _record_skip(ts_code, "invalid_price", volume)
-                    continue
+            # D4-04②：按板块规则缩量后再次取整（科创板缩量后不足 200 股无法申报，
+            # 交由下方 insufficient_cash 处理，不伪造低于起点的申报量）。
+            if cost.net_amount > self.cash:
+                reduced = round_buy_volume(ts_code, volume - _MAIN_BOARD_LOT)
+                if reduced > 0:
+                    volume = reduced
+                    cost = self._calculate_cost(
+                        price=raw_entry_price,
+                        volume=volume,
+                        is_buy=True,
+                        avg_daily_volume=self._get_avg_daily_volume(quote),
+                        trade_date=exec_date,
+                    )
+                    if cost is None:
+                        _record_skip(ts_code, "invalid_price", volume)
+                        continue
             # D12-004: 成交记录与账务统一使用模型校验后的成交价（不再回退原价）。
             actual_price = cost.slippage_adjusted_price
 
@@ -895,7 +954,8 @@ class PortfolioSimulator:
             ratio = self._qfq_ratio(quote)
             if ratio is None:
                 continue
-            volume = int(min(gap, remaining_budget) / raw_entry_price / 100) * 100
+            # D4-04②：按板块申报规则取整（科创板 200 股起、1 股递增；主板 100 股整数倍）。
+            volume = round_buy_volume(ts_code, min(gap, remaining_budget) / raw_entry_price)
             if volume <= 0:
                 continue
 

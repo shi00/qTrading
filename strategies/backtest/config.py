@@ -55,6 +55,9 @@ class DataWarning:
         # 未知 ≠ 合法的恒等复权：这些标的的复权价不可信（撮合层拒绝成交、IC 排除），
         # 结果必须标注，不得静默把未复权价当复权价使用。
         "qfq_adjustment_unknown",
+        # D4-04①：回测首日成交量预热不足（avg_daily_volume 为 null），滑点退化为
+        # fixed_bps。已知不可信不得静默伪装成「无问题」（R21）。
+        "avg_daily_volume_warmup_insufficient",
         # D4-07 / R21：配置 position_sizing=market_cap_weight，但信号日市值缺失，
         # 该调仓日实际按等权执行。必须显式披露，不得让结果继续宣称市值加权。
         "position_sizing_degraded",
@@ -158,6 +161,8 @@ class WarningCategory:
         "st_asof_approximation": "asof_approximation",
         # UIR-X01-105：复权因子未知 → data_quality（未知按不可信处理，R21 fail-closed）。
         "qfq_adjustment_unknown": "data_quality",
+        # D4-04①：成交量预热不足 → data_quality（滑点退化属已知不可信，R21 fail-closed）。
+        "avg_daily_volume_warmup_insufficient": "data_quality",
         # D4-07：市值加权降级为等权 → data_quality（实际执行与配置不符属产品结论失真）。
         "position_sizing_degraded": "data_quality",
     }

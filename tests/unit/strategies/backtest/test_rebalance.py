@@ -1,10 +1,12 @@
 import math
 from datetime import date
+from unittest.mock import patch
 
 import polars as pl
 import pytest
 
 from data.domain_services.transaction_cost import (
+    TransactionCost,
     TransactionCostConfig,
     TransactionCostModel,
 )
@@ -1405,13 +1407,13 @@ class TestDiffRebalance:
         assert len(sells) == 1
         assert sells[0]["volume"] == 1000
 
-    def test_sell_position_to_value_odd_lot_allowed(self) -> None:
-        """BT-08: 卖出允许零股——减持 60 股（非 100 整数倍）直接成交，不做 100 股向下取整。
+    def test_sell_position_to_value_partial_below_one_lot_skips(self) -> None:
+        """D4-04②: 主板部分减持须为 100 股整数倍——减持 60 股（不足一手）跳过，不误清仓。
 
-        场景：持仓 1000 股@10（成本 10000），目标市值 9400 → 减持 60 股（600/10），
-        修复前会被取整为 0 → 误清仓整个持仓。
+        场景：持仓 1000 股@10（成本 10000），目标市值 9400 → 名义减持 60 股（不足一手），
+        按 A 股主板申报规则无法成单，须保持持仓不动，而非 BT-08 旧口径的零股成交。
         """
-        sim, config = self._make_simulator(cash_reserve_pct=0.1)
+        sim, _config = self._make_simulator(cash_reserve_pct=0.1)
         sim.cash = 0.0
         sim.positions["000001.SZ"] = {
             "volume": 1000,
@@ -1423,13 +1425,9 @@ class TestDiffRebalance:
         quote = self._quote(date(2024, 1, 2), price=10.0)
         sim._sell_position_to_value(date(2024, 1, 2), "000001.SZ", quote, target_value=9400.0)
 
-        sells = pl.DataFrame(sim.trades_list).filter(pl.col("action") == "sell") if sim.trades_list else pl.DataFrame()
-        assert len(sells) == 1
-        assert sells["volume"][0] == 60  # 零股可卖出，不再向下取整到 0
-        pos = sim.positions["000001.SZ"]
-        assert pos["volume"] == 940
-        # 平均成本摊销：成本按卖出比例摊销（60/1000）
-        assert pos["cost_basis"] == pytest.approx(10000.0 * 940 / 1000, abs=1e-6)
+        sells = [t for t in sim.trades_list if t["action"] == "sell"]
+        assert sells == []  # 不足一手的部分减持按规则跳过，不成交
+        assert sim.positions["000001.SZ"]["volume"] == 1000
 
     def test_sell_position_to_value_sub_one_share_skips_not_liquidates(self) -> None:
         """BT-08: 减持量不足 1 股市值时跳过减持（不误全额清仓）。
@@ -1559,6 +1557,44 @@ class TestDiffRebalance:
         sim._buy_to_target(date(2024, 1, 8), targets, quotes_by_code, budget=100000.0)
         assert any(r["reason"] == "insufficient_cash" for r in sim.skipped_list)
         assert not any(r["reason"] == "lot_size_indivisible" for r in sim.skipped_list)
+
+    def test_buy_to_target_reduced_volume_cost_failure_skips_invalid_price(self) -> None:
+        """D4-04②: 缩量重算费用失败（成本模型拒绝）→ 记 invalid_price 跳过，不落成交。
+
+        首笔申报按目标金额取整为 10000 股，费用使净支出超过现金 → 缩量一手为 9900 股；
+        重算抛 ValueError 时须复用 invalid_price 归因（含缩量后的成交量），而不是中断整轮。
+        """
+        sim, _config = self._make_simulator()
+        sim.cash = 100.0
+        targets = {"000001.SZ": 100000.0}
+        quotes_by_code = {"000001.SZ": self._quote(date(2024, 1, 8), 10.0)}
+        first_cost = TransactionCost(
+            gross_amount=101000.0,
+            commission=0.0,
+            stamp_duty=0.0,
+            transfer_fee=0.0,
+            slippage_cost=0.0,
+            net_amount=101000.0,
+            slippage_adjusted_price=10.0,
+        )
+        calls: list[float] = []
+
+        def _fake_calculate(*, price, volume, is_buy, avg_daily_volume, trade_date):
+            calls.append(volume)
+            if len(calls) == 1:
+                return first_cost
+            raise ValueError("invalid execution price")
+
+        with patch.object(sim.cost_model, "calculate", side_effect=_fake_calculate):
+            sim._buy_to_target(date(2024, 1, 8), targets, quotes_by_code, budget=100000.0)
+
+        assert calls == [10000.0, 9900.0]
+        skips = [r for r in sim.skipped_list if r["ts_code"] == "000001.SZ"]
+        assert len(skips) == 1
+        assert skips[0]["reason"] == "invalid_price"
+        assert skips[0]["intended_volume"] == 9900.0
+        assert "000001.SZ" not in sim.positions
+        assert sim.trades_list == []
 
     def test_buy_to_target_reallocate_unfilled_closes_gap(self) -> None:
         """BT-05: reallocate_unfilled=True 时，高价股释放的预算按信号强度降序补分配到

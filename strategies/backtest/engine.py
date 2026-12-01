@@ -41,6 +41,12 @@ logger = logging.getLogger(__name__)
 # 节假日），超过才判定日历覆盖不足（真实缺失），避免周末回测必误报 unreliable。
 _MAX_HOLIDAY_GAP_DAYS = 12
 
+# D4-04①：回测区间起点前的成交量预热交易日数。avg_daily_volume 为 20 日滚动均值
+# （shift(1) + window=20 + min_samples=5），若仅加载回测区间，起点首 5 个交易日的
+# 均量为 null → 滑点静默退化为 fixed_bps。加载起点前 20 个交易日的行情用于预热，
+# 使首个交易日的均量即可基于完整滚动窗口计算。
+_WARMUP_TRADING_DAYS = 20
+
 
 def _range_preload_warning_meta(w: str) -> tuple[str, str]:
     """MAJOR-01 决策③：将 range_preload_warnings 字符串映射为 (warning_type, category)。
@@ -543,13 +549,20 @@ class VectorBacktestEngine:
         trade_dates: list[date],
         ts_codes: list[str] | None = None,
     ) -> tuple[pl.DataFrame, list[DataWarning]]:
-        start_str = trade_dates[0].strftime("%Y%m%d")
+        first_date = trade_dates[0]
+        start_str = first_date.strftime("%Y%m%d")
         end_str = trade_dates[-1].strftime("%Y%m%d")
+
+        # D4-04①：多加载回测起点前若干交易日的行情用于预热 avg_daily_volume，
+        # 避免起点首几日均量为 null 导致滑点静默退化为 fixed_bps。日历不可得或
+        # 回溯失败时退回回测起点（等价旧行为，不伪造自然日起点）。
+        warmup_start = await self._resolve_warmup_start(first_date)
+        load_start_str = warmup_start.strftime("%Y%m%d") if warmup_start is not None else start_str
 
         # D4-9: 传 ts_code_list 裁剪为信号涉及标的，避免全市场行情一次入内存；
         # None/空时由 DAO 判定为不带 ts_code_list 条件（等价全市场旧行为）。
         quotes_pd = await self.cache.quote_dao.get_daily_quotes(
-            start_date=start_str,
+            start_date=load_start_str,
             end_date=end_str,
             ts_code_list=ts_codes,
         )
@@ -560,6 +573,25 @@ class VectorBacktestEngine:
         quotes_df = pl.from_pandas(quotes_pd)
 
         data_warnings: list[DataWarning] = []
+
+        # D1-m1 / D4-04①: 先按 ts_code/trade_date 排序，再在「预热区 + 回测区间」的连续
+        # 序列上计算 avg_daily_volume，使回测首日即可基于完整滚动窗口，而不受上游输入
+        # 行序影响（rolling_mean(over ts_code) 需每股连续历史）。
+        quotes_df = quotes_df.sort(["ts_code", "trade_date"])
+        quotes_df = self._compute_avg_daily_volume(quotes_df)
+
+        # D4-04①：过滤掉预热区，仅保留回测区间行情参与 enrichment / 复权 / 撮合 / IC。
+        # 预热区只用于均量计算，不得进入结果（否则净值/IC 的区间被污染）。
+        quotes_df = self._filter_quotes_to_backtest_range(quotes_df, start_str)
+        if quotes_df.is_empty():
+            raise ValueError("No quotes data found")
+
+        # D4-04①：即使已预热，新股/长期停牌等仍可能首日均量为 null → 显式告警，
+        # 不得让滑点静默退化为 fixed_bps（R21：已知不可信不得伪装成无信息）。
+        warmup_warning = self._warmup_insufficient_warning(quotes_df, start_str, end_str)
+        if warmup_warning:
+            data_warnings.append(warmup_warning)
+
         quotes_df, suspend_warning = await self._enrich_suspend_status(quotes_df, start_str, end_str)
         if suspend_warning:
             data_warnings.append(suspend_warning)
@@ -568,13 +600,8 @@ class VectorBacktestEngine:
         if limit_warning:
             data_warnings.append(limit_warning)
 
-        # D1-m1: 先按 ts_code/trade_date 排序再计算 avg_daily_volume，保证
-        # _compute_avg_daily_volume 的 rolling_mean(over ts_code) 与 qfq 计算的行序确定，
-        # 消除对上游输入行序的隐式依赖；_apply_qfq 内部另有排序兜底，二者叠加亦幂等。
-        quotes_df = quotes_df.sort(["ts_code", "trade_date"])
-
-        quotes_df = self._compute_avg_daily_volume(quotes_df)
-
+        # D4-04①：_apply_qfq 以 ref="first" 取每股首行 adj_factor 为基准，必须在过滤掉
+        # 预热区之后调用，否则复权基准会错到预热首日，历史绝对价格口径被污染。
         quotes_df = self._apply_qfq(quotes_df)
 
         # UIR-X01-105：复权因子未知须成为**结果级**告警（data_quality → UI unreliable），
@@ -584,6 +611,124 @@ class VectorBacktestEngine:
             data_warnings.append(qfq_warning)
 
         return quotes_df, data_warnings
+
+    async def _resolve_warmup_start(self, first_date: date) -> date | None:
+        """解析行情预热起点（回测首个交易日前 _WARMUP_TRADING_DAYS 个交易日，D4-04①）。
+
+        以交易日历精确回溯（绝不使用自然日估算）；日历不可得、回溯失败或无有效结果时
+        返回 None，由调用方退回回测起点（保持旧行为，不伪造自然日起点）。返回值经
+        :meth:`_coerce_warmup_start` 归一为**标量 date**——部分日历实现（如 engine 回退
+        构造的 TradeCalendarService 经 stock_dao stub / 返回结果集的日历）会返回
+        DataFrame/Series，直接对其调用 ``strftime`` 会抛 AttributeError。
+        """
+        calendar = getattr(self, "trade_calendar", None)
+        if calendar is None:
+            return None
+        try:
+            # 以回测首日的前一自然日为回溯终点，避免把首日本身计入预热窗口。
+            raw = await calendar.get_start_date_by_trade_days(first_date - timedelta(days=1), _WARMUP_TRADING_DAYS)
+        except asyncio.CancelledError:
+            raise
+        # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 交易日历回溯异常. upgrade: 统一走 classify_error.
+        except Exception as e:
+            logger.warning("[VectorBacktestEngine] 预热起点解析失败，退回回测起点: %s", DataSanitizer.sanitize_error(e))
+            return None
+        return self._coerce_warmup_start(raw)
+
+    @staticmethod
+    def _coerce_warmup_start(value: object) -> date | None:
+        """把交易日历回溯结果归一为单个 date；空结果/无法解析返回 None。
+
+        生产路径 ``stock_dao.get_start_date_by_trade_days`` 返回标量 ``cal_date``；但部分
+        日历实现/离线 stub 可能返回仅含 ``cal_date`` 的 DataFrame/Series 或空结果集。
+        此处统一取「``cal_date`` 列（无则最后一列）的最后一个标量」并转为 ``date``，
+        避免对结果集直接 ``strftime`` 抛 AttributeError。
+        """
+        if value is None:
+            return None
+
+        # polars 结果集：取 cal_date（无则最后一列）的最后一个标量
+        if isinstance(value, pl.DataFrame):
+            if value.is_empty():
+                return None
+            series = value["cal_date"] if "cal_date" in value.columns else value[value.columns[-1]]
+            value = series[-1]
+        elif isinstance(value, pl.Series):
+            if value.is_empty():
+                return None
+            value = value[-1]
+        else:
+            import pandas as pd
+
+            if isinstance(value, pd.DataFrame):
+                if value.empty:
+                    return None
+                column = value["cal_date"] if "cal_date" in value.columns else value.iloc[:, -1]
+                value = column.iloc[-1]
+            elif isinstance(value, pd.Series):
+                if value.empty:
+                    return None
+                value = value.iloc[-1]
+
+        if isinstance(value, datetime):
+            return value.date()
+        if isinstance(value, date):
+            return value
+
+        # numpy.datetime64 / 其它可被 pandas 解析的日期标量
+        try:
+            import pandas as pd
+
+            return pd.Timestamp(value).date()  # type: ignore[arg-type]  # 运行时兜底：任意可转换的日期标量
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _filter_quotes_to_backtest_range(quotes_df: pl.DataFrame, start_str: str) -> pl.DataFrame:
+        """过滤掉预热区行情，仅保留 trade_date >= start_str（回测区间，D4-04①）。
+
+        预热区只用于计算 avg_daily_volume，不参与 enrichment / 复权 / 撮合 / IC。
+        trade_date 兼容 Date/Datetime/Utf8 三种类型：统一归一为 YYYYMMDD 字符串比较。
+        """
+        if "trade_date" not in quotes_df.columns:
+            return quotes_df
+        trade_date_key = pl.col("trade_date").cast(pl.Utf8).str.replace_all("-", "").str.slice(0, 8)
+        return quotes_df.filter(trade_date_key >= start_str)
+
+    def _warmup_insufficient_warning(
+        self,
+        quotes_df: pl.DataFrame,
+        start_date: str,
+        end_date: str,
+    ) -> DataWarning | None:
+        """回测首日 avg_daily_volume 仍为 null 的标的 → 预热不足告警（D4-04①）。
+
+        预热区不足以覆盖 rolling 窗口（新股 / 长期停牌 / 日历回溯失败）时，这些标的
+        首个交易日的均量为 null，滑点会退化为 fixed_bps；必须显式告警而非静默。
+        """
+        if "avg_daily_volume" not in quotes_df.columns or "trade_date" not in quotes_df.columns:
+            return None
+        trade_date_key = pl.col("trade_date").cast(pl.Utf8).str.replace_all("-", "").str.slice(0, 8)
+        first_day = quotes_df.filter(trade_date_key == start_date)
+        if first_day.is_empty():
+            return None
+        null_rows = first_day.filter(pl.col("avg_daily_volume").is_null())
+        codes = sorted(null_rows["ts_code"].unique().to_list())
+        if not codes:
+            return None
+        sample = "、".join(codes[:5])
+        more = f" 等共 {len(codes)} 只" if len(codes) > 5 else ""
+        return DataWarning(
+            warning_type="avg_daily_volume_warmup_insufficient",
+            start_date=start_date,
+            end_date=end_date,
+            affected_stock_count=len(codes),
+            error_message=(
+                f"回测首日成交量预热不足：{sample}{more} 的平均成交量（avg_daily_volume）为空，"
+                "这些标的的滑点退化为固定 bps（未计入成交量冲击）。"
+                "常见于新上市 / 长期停牌或交易日历回溯不足，请补齐历史行情后重跑。"
+            ),
+        )
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def _enrich_suspend_status(
