@@ -324,6 +324,7 @@ def service():
     cache = MagicMock()
     calendar = MagicMock()
     calendar.get_trade_dates = AsyncMock(return_value=list(TRADE_DAYS))
+    cache.market_dao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
     svc = NewsSentimentIndexService(cache=cache, trade_calendar=calendar)
     return svc, cache.market_dao, calendar
 
@@ -412,6 +413,7 @@ class TestNewsSentimentIndexService:
         calendar.get_trade_dates = AsyncMock(return_value=[])
         mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([]))
         mdao.get_telegraph_news_in_window = AsyncMock(return_value=_mk_df([]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
         with pytest.raises(NewsCalendarWindowUncoveredError) as stock_exc:
             await svc.get_stock_daily_index("600519.SH", None, days=7, as_of=_cst(2026, 10, 13, 10, 0))
@@ -432,6 +434,7 @@ class TestNewsSentimentIndexService:
         svc, mdao, _ = service
         mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([]))
         mdao.get_telegraph_news_in_window = AsyncMock(return_value=_mk_df([]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
         assert await svc.get_stock_daily_index("", None, days=7) == []
         assert await svc.get_stock_daily_index("600519.SH", None, days=0) == []
@@ -446,11 +449,64 @@ class TestNewsSentimentIndexService:
         mdao.get_scored_stock_news = AsyncMock(
             return_value=_mk_df([_db_row(_cst(2026, 10, 12, 9, 0), None, None, source_kind="announcement")])
         )
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
         points = await svc.get_stock_daily_index("600519.SH", None, days=7, as_of=_cst(2026, 10, 13, 10, 0))
         target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
         assert target.sample_count == 0
         assert target.index is None
+
+
+class TestTelegraphNameIndexAndTruncation:
+    """D5-05：全市场重名简称只允许代码关联；命中硬上限须显式 truncated。"""
+
+    @pytest.mark.asyncio
+    async def test_duplicate_name_across_market_not_matched_by_name(self, service):
+        svc, mdao, _ = service
+        mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 2})  # 全市场重名
+        mdao.get_telegraph_news_for_stocks = AsyncMock(
+            return_value=_mk_df([_db_row(_cst(2026, 10, 12, 10, 0), 0.5, 1.0, content="贵州茅台获大额回购")])
+        )
+        points = await svc.get_stock_daily_index("600519.SH", "贵州茅台", days=7, as_of=_cst(2026, 10, 13, 10, 0))
+        target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+        assert target.sample_count == 0
+
+    @pytest.mark.asyncio
+    async def test_duplicate_name_still_matched_by_explicit_code(self, service):
+        svc, mdao, _ = service
+        mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 2})
+        mdao.get_telegraph_news_for_stocks = AsyncMock(
+            return_value=_mk_df([_db_row(_cst(2026, 10, 12, 10, 0), 0.5, 1.0, content="600519.SH 获大额回购")])
+        )
+        points = await svc.get_stock_daily_index("600519.SH", "贵州茅台", days=7, as_of=_cst(2026, 10, 13, 10, 0))
+        target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+        assert target.sample_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stock_points_mark_truncated_when_cap_hit(self, service):
+        svc, mdao, _ = service
+        mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([]))
+        tele = _mk_df([_db_row(_cst(2026, 10, 12, 10, 0), 0.5, 1.0, content="600519.SH 获回购")])
+        tele.attrs["truncated"] = True
+        mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=tele)
+        points = await svc.get_stock_daily_index("600519.SH", "贵州茅台", days=7, as_of=_cst(2026, 10, 13, 10, 0))
+        assert all(p.truncated for p in points)
+
+    @pytest.mark.asyncio
+    async def test_market_points_mark_truncated_when_cap_hit(self, service):
+        svc, mdao, _ = service
+        tele = _mk_df([_db_row(_cst(2026, 10, 12, 10, 0), 0.6, 1.0, content="【市场】央行降准")])
+        tele.attrs["truncated"] = True
+        mdao.get_telegraph_news_in_window = AsyncMock(return_value=tele)
+        points = await svc.get_market_daily_index(days=7, as_of=_cst(2026, 10, 13, 10, 0))
+        assert all(p.truncated for p in points)
+
+
+def test_aggregate_daily_propagates_truncated_flag():
+    points = aggregate_daily([], TRADE_DAYS, as_of=_cst(2026, 10, 12, 14, 0), days=2, truncated=True)
+    assert points and all(p.truncated for p in points)
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +577,7 @@ class TestCalendarTailCoverageIntegration:
         svc = NewsSentimentIndexService(cache=cache, trade_calendar=calendar)
         mdao = cache.market_dao
         mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([_db_row(_cst(2026, 11, 2, 16, 0), 0.8, 0.9)]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
 
         points = await svc.get_stock_daily_index("600519.SH", "贵州茅台", days=7, as_of=_AS_OF)
@@ -541,6 +598,7 @@ class TestCalendarTailCoverageIntegration:
         svc = NewsSentimentIndexService(cache=cache, trade_calendar=calendar)
         mdao = cache.market_dao
         mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([_db_row(_cst(2026, 11, 2, 16, 0), 0.8, 0.9)]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
 
         points = await svc.get_stock_daily_index("600519.SH", "贵州茅台", days=7, as_of=_AS_OF)
@@ -557,6 +615,7 @@ class TestCalendarTailCoverageIntegration:
         svc = NewsSentimentIndexService(cache=cache, trade_calendar=calendar)
         mdao = cache.market_dao
         mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([_db_row(_cst(2026, 11, 2, 16, 0), 0.8, 0.9)]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
 
         with pytest.raises(NewsCalendarWindowUncoveredError) as exc_info:
@@ -597,6 +656,7 @@ class TestGetStockDayNews:
                 ]
             )
         )
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
         rows = await svc.get_stock_day_news("600519.SH", "贵州茅台", datetime.date(2026, 10, 12))
         assert [r["sentiment_score"] for r in rows] == [0.3, 0.5, 0.8, 0.6]  # publish_time 倒序
@@ -610,6 +670,7 @@ class TestGetStockDayNews:
         """明细保留未打分行（R21：展示「-」，不在此层丢弃/填值）。"""
         svc, mdao, _ = service
         mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([_db_row(_cst(2026, 10, 12, 9, 0), None, None)]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
         mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
         rows = await svc.get_stock_day_news("600519.SH", None, datetime.date(2026, 10, 12))
         assert len(rows) == 1

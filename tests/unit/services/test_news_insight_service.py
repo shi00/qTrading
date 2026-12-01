@@ -39,6 +39,7 @@ def _make_dao() -> MagicMock:
     dao.save_market_news_batch = AsyncMock()
     dao.get_market_news_documents = AsyncMock(return_value=pd.DataFrame())
     dao.get_telegraph_news_for_stocks = AsyncMock(return_value=pd.DataFrame())
+    dao.get_stock_name_frequency = AsyncMock(return_value={"平安银行": 1})
     dao.save_news_risk_brief = AsyncMock()
     dao.get_news_risk_brief = AsyncMock(return_value=None)
     dao.get_latest_success_brief = AsyncMock(return_value=None)
@@ -740,7 +741,11 @@ class TestLoadEvidence:
             )
         )
         # 命中：文本含完整代码
-        monkeypatch.setattr(module, "match_news_to_stock", lambda text, pool: ["000001.SZ"] if "000001" in text else [])
+        monkeypatch.setattr(
+            module,
+            "match_news_to_stock",
+            lambda text, pool, *, name_freq=None: ["000001.SZ"] if "000001" in text else [],
+        )
         svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
 
         evidence, coverage = asyncio.run(svc._load_evidence("000001.SZ", None, pub, pub, None))
@@ -770,7 +775,11 @@ class TestLoadEvidence:
                 ]
             )
         )
-        monkeypatch.setattr(module, "match_news_to_stock", lambda text, pool: ["000001.SZ"] if "000001" in text else [])
+        monkeypatch.setattr(
+            module,
+            "match_news_to_stock",
+            lambda text, pool, *, name_freq=None: ["000001.SZ"] if "000001" in text else [],
+        )
         svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
 
         window_start = datetime.datetime(2026, 9, 10, 0, 0, 0)

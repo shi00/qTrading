@@ -2933,9 +2933,10 @@ def ScreenerView(
         )
         ts_code = typing.cast(str | None, src.get("ts_code") if isinstance(src, dict) else None)
         if ts_code:
-            news_vm.select_stock(ts_code)
-            # N5-3：同步加载近 7 日情绪指数（VM 拉取，View 只发命令）
+            # D5-05：透传股票名称，快讯关联才有名称可判重（缺失时仅代码匹配）
             name = typing.cast(str | None, src.get("name") if isinstance(src, dict) else None)
+            news_vm.select_stock(ts_code, name)
+            # N5-3：同步加载近 7 日情绪指数（VM 拉取，View 只发命令）
             sent_vm.select_stock(ts_code, name)
 
     def _make_research_request(

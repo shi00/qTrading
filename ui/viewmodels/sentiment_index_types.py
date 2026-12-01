@@ -41,6 +41,8 @@ class SentimentDayPoint:
     index: float | None
     sample_count: int
     sample_insufficient: bool
+    # D5-05：样本窗口命中查询硬上限，指数可能不完整（R21：不得当作完整样本展示）
+    truncated: bool = False
 
 
 @dataclass(frozen=True)

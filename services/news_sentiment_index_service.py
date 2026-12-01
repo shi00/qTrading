@@ -72,12 +72,17 @@ class NewsCalendarWindowUncoveredError(RuntimeError):
 
 @dataclass(frozen=True)
 class DailySentimentPoint:
-    """单交易日情绪指数点（R21：index=None 表示当日无可用新闻，不是 0）。"""
+    """单交易日情绪指数点（R21：index=None 表示当日无可用新闻，不是 0）。
+
+    ``truncated``（D5-05）：当日样本来自命中查询硬上限的快讯窗口，样本可能不完整；
+    消费方须显式呈现"覆盖被截断"，不得按完整样本解读（R21：不伪装完整）。
+    """
 
     trade_date: datetime.date
     index: float | None
     sample_count: int
     sample_insufficient: bool
+    truncated: bool = False
 
 
 def _is_finite_number(value: object) -> bool:
@@ -131,6 +136,7 @@ def aggregate_daily(
     *,
     as_of: datetime.datetime | None = None,
     days: int = 7,
+    truncated: bool = False,
 ) -> list[DailySentimentPoint]:
     """按交易日聚合日度情绪指数（提案 §10；纯函数，无 IO）。
 
@@ -214,6 +220,7 @@ def aggregate_daily(
                 index=index,
                 sample_count=n,
                 sample_insufficient=index is not None and n < MIN_SAMPLE_COUNT,
+                truncated=truncated,
             )
         )
     return points
@@ -361,8 +368,14 @@ class NewsSentimentIndexService:
         trade_days, start_utc, end_utc = await self._load_window(now_cst, days)
         if not trade_days:
             return []
-        rows = await self._collect_stock_rows(str(ts_code), stock_name, start_utc, end_utc)
-        return aggregate_daily(rows, trade_days, as_of=now_cst, days=days)
+        rows, truncated = await self._collect_stock_rows(str(ts_code), stock_name, start_utc, end_utc)
+        if truncated:
+            logger.warning(
+                "[NewsSentimentIndex] telegraph window hit hard limit (%s) for %s; sample truncated.",
+                _TELEGRAPH_LIMIT,
+                ts_code,
+            )
+        return aggregate_daily(rows, trade_days, as_of=now_cst, days=days, truncated=truncated)
 
     async def _collect_stock_rows(
         self,
@@ -370,7 +383,13 @@ class NewsSentimentIndexService:
         stock_name: str | None,
         start_utc: datetime.datetime | None,
         end_utc: datetime.datetime | None,
-    ) -> list[dict]:
+    ) -> tuple[list[dict], bool]:
+        """汇总个股公告/新闻 + 精确关联后的快讯行；返回 ``(rows, truncated)``。
+
+        D5-05：快讯查询在 SQL 侧排除 ``【市场】`` 前缀（避免先截断再内存过滤挤占个股样本），
+        并按全市场名称频次索引判重（单候选池下重名简称只允许代码匹配）；命中硬上限时
+        ``truncated=True`` 由上层透传，不把截断样本当完整（R21）。
+        """
         mdao = self._cache.market_dao
         rows: list[dict] = []
         direct = await mdao.get_scored_stock_news(ts_code, start_time=start_utc, end_time=end_utc)
@@ -384,15 +403,20 @@ class NewsSentimentIndexService:
             start_time=start_utc,
             end_time=end_utc,
             limit=_TELEGRAPH_LIMIT,
+            exclude_content_prefix=MARKET_SCOPE_PREFIX,
+            detect_truncation=True,
         )
+        truncated = bool(getattr(tele, "attrs", {}).get("truncated", False))
+        # 有简称时才需全市场频次索引判重（无简称则只能代码匹配）。
+        name_freq = await mdao.get_stock_name_frequency() if stock_name else {}
         candidates = [{"ts_code": ts_code, "name": (stock_name or "").strip()}]
         for row in _df_to_scored_rows(tele):
             if _is_market_scope_row(row):
                 continue
             text = " ".join(part for part in (row.get("title"), row.get("content")) if part)
-            if match_news_to_stock(text, candidates):
+            if match_news_to_stock(text, candidates, name_freq=name_freq):
                 rows.append(row)
-        return rows
+        return rows, truncated
 
     async def get_market_daily_index(
         self,
@@ -410,9 +434,17 @@ class NewsSentimentIndexService:
             start_utc,
             end_utc,
             limit=_MARKET_LIMIT,
+            content_prefix=MARKET_SCOPE_PREFIX,
+            detect_truncation=True,
         )
+        truncated = bool(getattr(tele, "attrs", {}).get("truncated", False))
+        if truncated:
+            logger.warning(
+                "[NewsSentimentIndex] market telegraph window hit hard limit (%s); sample truncated.",
+                _MARKET_LIMIT,
+            )
         rows = [row for row in _df_to_scored_rows(tele) if _is_market_scope_row(row)]
-        return aggregate_daily(rows, trade_days, as_of=now_cst, days=days)
+        return aggregate_daily(rows, trade_days, as_of=now_cst, days=days, truncated=truncated)
 
     async def get_stock_day_news(
         self,
@@ -444,7 +476,13 @@ class NewsSentimentIndexService:
             return []
         start_utc = to_utc_for_db(datetime.datetime.combine(prev, NEWS_DAY_CUTOFF))
         end_utc = to_utc_for_db(datetime.datetime.combine(trade_date, NEWS_DAY_CUTOFF))
-        rows = await self._collect_stock_rows(str(ts_code), stock_name, start_utc, end_utc)
+        rows, truncated = await self._collect_stock_rows(str(ts_code), stock_name, start_utc, end_utc)
+        if truncated:
+            logger.warning(
+                "[NewsSentimentIndex] day-news telegraph window hit hard limit (%s) for %s; detail truncated.",
+                _TELEGRAPH_LIMIT,
+                ts_code,
+            )
         day_rows = [r for r in rows if assign_trade_day(r.get("publish_time"), trade_days) == trade_date]
         day_rows.sort(key=lambda r: r.get("publish_time") or datetime.datetime.min, reverse=True)  # noqa: DTZ901  # 哨兵边界（None 置尾），排序键不参与时区运算，与 naive publish_time 同口径
         return day_rows
