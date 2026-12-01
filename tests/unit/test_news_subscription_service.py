@@ -2386,8 +2386,8 @@ class TestFetchAndNotifyBatchWindow:
         assert svc._last_news_time == "2024-01-01 10:00:00"
 
     @pytest.mark.asyncio
-    async def test_saturated_window_after_watermark_logs_gap(self, svc, caplog):
-        """窗口打满且最旧项仍晚于旧水位时，必须显式 gap 告警并保留补拉声明。"""
+    async def test_saturated_window_without_backfill_link_keeps_watermark(self, svc, caplog):
+        """D5-02：补拉无法衔接（上游重复返回同一窗口）→ 水位不越过缺口 + 暴露截断状态。"""
         import logging
 
         svc._last_news_time = self.WATERMARK_T0
@@ -2416,8 +2416,14 @@ class TestFetchAndNotifyBatchWindow:
         fetch_call = fetch_mock.await_args
         assert fetch_call is not None
         assert fetch_call.kwargs["limit"] == len(news_items)
+        assert fetch_call.kwargs["page"] == 2  # 已尝试向历史方向补拉
         assert len(saved) == len(news_items)
-        assert svc._last_news_time == "2024-01-01 10:20:00"
+        # 缺口未补上：水位保持旧值，不得跳过缺口（R22）
+        assert svc._last_news_time == self.WATERMARK_T0
+        status = svc.get_news_window_status()
+        assert status["window_truncated"] is True
+        assert status["oldest_covered"] == "2024-01-01 10:01:00"
+        assert status["missing_before"] == self.WATERMARK_T0
         gap_logs = [r.message for r in caplog.records if "gap" in r.message.lower()]
         assert len(gap_logs) == 1
         assert "backfill" in gap_logs[0].lower()
@@ -2478,6 +2484,254 @@ class TestFetchAndNotifyBatchWindow:
                 await svc._fetch_and_notify()
 
         assert svc._last_news_time == self.WATERMARK_T0
+
+
+class TestFetchAndNotifyBackfill:
+    """D5-02：窗口打满时向历史方向分页补拉；未衔接不得推进水位并暴露截断缺口（R21/R22）。"""
+
+    WATERMARK_T0 = "2024-01-01 09:00:00"
+
+    @staticmethod
+    def _normalize(item, default_source=None):
+        return dict(item)
+
+    @staticmethod
+    def _page_one() -> list[dict]:
+        """20 条（窗口打满）且最旧 10:01 晚于水位 09:00 → 存在缺口。"""
+        return [{"content": f"n{i}", "time": f"2024-01-01 10:{i:02d}:00"} for i in range(20, 0, -1)]
+
+    @pytest.mark.asyncio
+    async def test_backfill_links_to_watermark_and_advances(self, svc):
+        """补拉页覆盖到旧水位 → 缺口区间消息入库，水位推进到最新。"""
+        svc._last_news_time = self.WATERMARK_T0
+        svc._last_news_content = "old"
+        page_one = self._page_one()
+        page_two = [
+            {"content": "bridge", "time": "2024-01-01 10:00:50"},
+            {"content": "gap-fill", "time": self.WATERMARK_T0},  # 与水位同秒：应放行
+            {"content": "old-skip", "time": "2024-01-01 08:59:00"},  # 水位之前：跳过
+        ]
+        calls: list[int] = []
+        saved: list[str] = []
+        notify_args: list[tuple] = []
+
+        async def fetch(limit=None, as_of=None, page=1):
+            calls.append(page)
+            return {1: page_one, 2: page_two}.get(page, [])
+
+        async def mock_save(item, wait=False):
+            saved.append(item.get("content", ""))
+
+        async def mock_notify(update_type=None, data=None, **kwargs):
+            notify_args.append((update_type, data))
+
+        svc.processing_queue = asyncio.Queue(maxsize=50)
+        with (
+            patch("data.external.news_fetcher.NewsFetcher.get_latest_global_news", side_effect=fetch),
+            patch(
+                "services.news_subscription_service.CacheManager.normalize_news_item",
+                side_effect=self._normalize,
+            ),
+            patch.object(svc.cache.market_dao, "save_market_news", mock_save),
+            patch.object(svc, "_notify_listeners", mock_notify),
+            patch.object(svc, "_safe_queue_put", AsyncMock()),
+            patch("services.news_subscription_service.ConfigHandler.get_config", return_value=True),
+        ):
+            await svc._fetch_and_notify()
+
+        assert calls == [1, 2]  # 第 2 页已衔接，不再继续补拉
+        assert saved[0] == "gap-fill"
+        assert saved[1] == "bridge"
+        assert len(saved) == 22
+        assert svc._last_news_time == "2024-01-01 10:20:00"
+        status = svc.get_news_window_status()
+        assert status["window_truncated"] is False
+        assert status["oldest_covered"] is None
+        assert status["missing_before"] is None
+        assert not any(ut == NewsUpdateType.WINDOW_COVERAGE for ut, _ in notify_args)  # 首次连续不刷事件
+
+    @pytest.mark.asyncio
+    async def test_backfill_failure_keeps_watermark_and_marks_truncated(self, svc):
+        """补拉页异常 → 不推进水位，暴露截断缺口边界（R21）。"""
+        svc._last_news_time = self.WATERMARK_T0
+        page_one = self._page_one()
+        calls: list[int] = []
+        saved: list[str] = []
+        notify_args: list[tuple] = []
+
+        async def fetch(limit=None, as_of=None, page=1):
+            calls.append(page)
+            if page == 1:
+                return page_one
+            raise RuntimeError("sina 7x24 down")
+
+        async def mock_save(item, wait=False):
+            saved.append(item.get("content", ""))
+
+        async def mock_notify(update_type=None, data=None, **kwargs):
+            notify_args.append((update_type, data))
+
+        svc.processing_queue = asyncio.Queue(maxsize=50)
+        with (
+            patch("data.external.news_fetcher.NewsFetcher.get_latest_global_news", side_effect=fetch),
+            patch(
+                "services.news_subscription_service.CacheManager.normalize_news_item",
+                side_effect=self._normalize,
+            ),
+            patch.object(svc.cache.market_dao, "save_market_news", mock_save),
+            patch.object(svc, "_notify_listeners", mock_notify),
+            patch.object(svc, "_safe_queue_put", AsyncMock()),
+            patch("services.news_subscription_service.ConfigHandler.get_config", return_value=True),
+        ):
+            await svc._fetch_and_notify()
+
+        assert calls == [1, 2]
+        assert len(saved) == 20
+        assert svc._last_news_time == self.WATERMARK_T0
+        status = svc.get_news_window_status()
+        assert status["window_truncated"] is True
+        assert status["oldest_covered"] == "2024-01-01 10:01:00"
+        assert status["missing_before"] == self.WATERMARK_T0
+        coverage_events = [data for ut, data in notify_args if ut == NewsUpdateType.WINDOW_COVERAGE]
+        assert len(coverage_events) == 1
+        assert coverage_events[0]["window_truncated"] is True
+
+    @pytest.mark.asyncio
+    async def test_backfill_pages_are_bounded(self, svc):
+        """补拉受最大页数约束（防雪崩）；未衔接时停止并维持旧水位。"""
+        from services.news_subscription_service import _NEWS_BACKFILL_MAX_PAGES
+
+        svc._last_news_time = self.WATERMARK_T0
+        page_one = [{"content": f"m{i}", "time": f"2024-01-01 11:{i:02d}:00"} for i in range(20, 0, -1)]
+        older_pages = {
+            2: [{"content": "p2", "time": "2024-01-01 10:30:00"}],
+            3: [{"content": "p3", "time": "2024-01-01 10:20:00"}],
+            4: [{"content": "p4", "time": "2024-01-01 10:10:00"}],
+        }
+        calls: list[int] = []
+        saved: list[str] = []
+
+        async def fetch(limit=None, as_of=None, page=1):
+            calls.append(page)
+            if page == 1:
+                return page_one
+            return older_pages.get(page, [])
+
+        async def mock_save(item, wait=False):
+            saved.append(item.get("content", ""))
+
+        svc.processing_queue = asyncio.Queue(maxsize=50)
+        with (
+            patch("data.external.news_fetcher.NewsFetcher.get_latest_global_news", side_effect=fetch),
+            patch(
+                "services.news_subscription_service.CacheManager.normalize_news_item",
+                side_effect=self._normalize,
+            ),
+            patch.object(svc.cache.market_dao, "save_market_news", mock_save),
+            patch.object(svc, "_notify_listeners", AsyncMock()),
+            patch.object(svc, "_safe_queue_put", AsyncMock()),
+            patch("services.news_subscription_service.ConfigHandler.get_config", return_value=True),
+        ):
+            await svc._fetch_and_notify()
+
+        assert calls == [1] + [p for p in range(2, _NEWS_BACKFILL_MAX_PAGES + 2)]
+        assert len(saved) == 23
+        assert svc._last_news_time == self.WATERMARK_T0
+        assert svc.get_news_window_status()["window_truncated"] is True
+
+    @pytest.mark.asyncio
+    async def test_backfill_cancelled_error_propagates(self, svc):
+        """补拉期间 CancelledError 必须向上传播（R2），水位不推进。"""
+        svc._last_news_time = self.WATERMARK_T0
+        page_one = self._page_one()
+
+        async def fetch(limit=None, as_of=None, page=1):
+            if page == 1:
+                return page_one
+            raise asyncio.CancelledError()
+
+        svc.processing_queue = asyncio.Queue(maxsize=50)
+        with (
+            patch("data.external.news_fetcher.NewsFetcher.get_latest_global_news", side_effect=fetch),
+            patch(
+                "services.news_subscription_service.CacheManager.normalize_news_item",
+                side_effect=self._normalize,
+            ),
+            patch.object(svc.cache.market_dao, "save_market_news", AsyncMock()),
+            patch.object(svc, "_notify_listeners", AsyncMock()),
+            patch.object(svc, "_safe_queue_put", AsyncMock()),
+            patch("services.news_subscription_service.ConfigHandler.get_config", return_value=True),
+        ):
+            with pytest.raises(asyncio.CancelledError):
+                await svc._fetch_and_notify()
+
+        assert svc._last_news_time == self.WATERMARK_T0
+
+    @pytest.mark.asyncio
+    async def test_same_second_boundary_is_not_a_gap(self, svc):
+        """本批最旧条目与水位同秒 → 已覆盖，不触发补拉，正常推进水位。"""
+        svc._last_news_time = "2024-01-01 10:01:00"
+        page_one = self._page_one()
+        calls: list[int] = []
+
+        async def fetch(limit=None, as_of=None, page=1):
+            calls.append(page)
+            return page_one
+
+        svc.processing_queue = asyncio.Queue(maxsize=50)
+        with (
+            patch("data.external.news_fetcher.NewsFetcher.get_latest_global_news", side_effect=fetch),
+            patch(
+                "services.news_subscription_service.CacheManager.normalize_news_item",
+                side_effect=self._normalize,
+            ),
+            patch.object(svc.cache.market_dao, "save_market_news", AsyncMock()),
+            patch.object(svc, "_notify_listeners", AsyncMock()),
+            patch.object(svc, "_safe_queue_put", AsyncMock()),
+            patch("services.news_subscription_service.ConfigHandler.get_config", return_value=True),
+        ):
+            await svc._fetch_and_notify()
+
+        assert calls == [1]
+        assert svc._last_news_time == "2024-01-01 10:20:00"
+        assert svc.get_news_window_status()["window_truncated"] is False
+
+    @pytest.mark.asyncio
+    async def test_recovered_window_clears_truncated_state(self, svc):
+        """后续轮询窗口恢复连续时，截断状态必须清除（不得残留已知不可信标记）。"""
+        svc._last_news_time = self.WATERMARK_T0
+        svc._news_window_truncated = True
+        svc._news_window_oldest_covered = "2024-01-01 10:01:00"
+        svc._news_window_missing_before = self.WATERMARK_T0
+        # 窗口最旧条目回到旧水位（09:00）→ 窗口恢复连续
+        page_one = [{"content": f"r{i}", "time": f"2024-01-01 09:{i:02d}:00"} for i in range(19, -1, -1)]
+        notify_args: list[tuple] = []
+
+        async def fetch(limit=None, as_of=None, page=1):
+            return page_one
+
+        async def mock_notify(update_type=None, data=None, **kwargs):
+            notify_args.append((update_type, data))
+
+        svc.processing_queue = asyncio.Queue(maxsize=50)
+        with (
+            patch("data.external.news_fetcher.NewsFetcher.get_latest_global_news", side_effect=fetch),
+            patch(
+                "services.news_subscription_service.CacheManager.normalize_news_item",
+                side_effect=self._normalize,
+            ),
+            patch.object(svc.cache.market_dao, "save_market_news", AsyncMock()),
+            patch.object(svc, "_notify_listeners", mock_notify),
+            patch.object(svc, "_safe_queue_put", AsyncMock()),
+            patch("services.news_subscription_service.ConfigHandler.get_config", return_value=True),
+        ):
+            await svc._fetch_and_notify()
+
+        status = svc.get_news_window_status()
+        assert status["window_truncated"] is False
+        coverage_events = [data for ut, data in notify_args if ut == NewsUpdateType.WINDOW_COVERAGE]
+        assert len(coverage_events) == 1
+        assert coverage_events[0]["window_truncated"] is False
 
 
 class TestIncrementalSourcePreservation:

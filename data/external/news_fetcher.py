@@ -311,9 +311,10 @@ def _fetch_stock_news_core(
     return announcement_docs, news_docs, coverage
 
 
-async def _fetch_sina_7x24_fallback(limit: int | None = 20) -> list[dict]:
+async def _fetch_sina_7x24_fallback(limit: int | None = 20, page: int = 1) -> list[dict]:
     """新浪 7x24 回退源（N3-4）：CLS 空数据 / 失败 / 熔断时返回 7x24 快讯。
 
+    - ``page`` 为源 feed 页码（D5-02：page>1 供历史方向补拉使用）；默认 1 行为不变。
     - async-native（``httpx.AsyncClient`` + ``sina_7x24.fetch_page``，内核自带
       ``@log_async_operation``），可被外层 ``asyncio.wait_for`` 取消；``CancelledError``
       不被 ``except Exception`` 捕获、直接传播（R2）。
@@ -346,7 +347,7 @@ async def _fetch_sina_7x24_fallback(limit: int | None = 20) -> list[dict]:
         async with httpx.AsyncClient(**sina_7x24.build_client_kwargs()) as client:
             payload = await sina_7x24.fetch_page(
                 client,
-                page=1,
+                page=page,
                 page_size=limit if limit is not None else sina_7x24.DEFAULT_PAGE_SIZE,
             )
         docs, _page_info = sina_7x24.parse_feed_payload(payload)
@@ -612,16 +613,24 @@ class NewsFetcher:
         operation_name="news_get_latest_global_news",
         threshold_ms=PerfThreshold.EXTERNAL_NETWORK,
     )
-    async def get_latest_global_news(limit: int | None = 20, as_of: date | None = None):
+    async def get_latest_global_news(limit: int | None = 20, as_of: date | None = None, page: int = 1):
         """
         Get major financial news (CCTV / Major Portals)
 
         as_of: When set to a historical date, returns empty list to prevent
         look-ahead bias in backtesting / AI context construction.
+
+        page: 页码（D5-02）。默认 1 = 现有行为（CLS 主源，失败回退新浪 7x24）。
+        CLS telegraph 缓存端点不支持分页/游标，故 page>1 的历史方向补拉统一走
+        新浪 7x24 feed（本函数既有回退源，条目契约一致，调用方按内容 hash 去重）。
         """
         # 保留原有的 look-ahead bias 保护逻辑
         if as_of is not None and as_of != get_now().date():
             return []
+
+        # D5-02：历史方向补拉（受调用方页数上限约束，防外部源雪崩）。
+        if page > 1:
+            return await _fetch_sina_7x24_fallback(limit, page=page)
 
         global _CLS_CONSECUTIVE_FAILURES, _CLS_CIRCUIT_OPENED_AT
         now_ts = get_now().timestamp()  # 遵循系统统一时间获取规范
