@@ -370,6 +370,84 @@ class TestCredentialVersionConcurrency:
         assert service._credential_leases["op-cf"] == (ref, ver)
 
 
+class _TrackingKeyring:
+    """可观测 keyring fake（写入耗时 / 删除记录 / 内存存储），供临时凭据清理用例。"""
+
+    def __init__(self, delay: float = 0.0) -> None:
+        self.store: dict[tuple[str, str], str] = {}
+        self.write_count = 0
+        self.deleted: list[tuple[str, str]] = []
+        self._delay = delay
+        self._lock = threading.Lock()
+
+    def set_password(self, service_name: str, username: str, password: str) -> None:
+        time.sleep(self._delay)
+        with self._lock:
+            self.store[(service_name, username)] = password
+            self.write_count += 1
+
+    def get_password(self, service_name: str, username: str) -> str | None:
+        return self.store.get((service_name, username))
+
+    def delete_password(self, service_name: str, username: str) -> None:
+        with self._lock:
+            self.deleted.append((service_name, username))
+            self.store.pop((service_name, username), None)
+
+
+class TestTemporaryCredentialDiscard:
+    """D6-03：单次测试临时凭据的幂等清理（覆盖取消后迟到写入竞态）。"""
+
+    @pytest.mark.asyncio
+    async def test_discard_removes_temporary_item_and_is_idempotent(self, service, monkeypatch):
+        kr = _TrackingKeyring()
+        monkeypatch.setattr(cfg_mod, "keyring", kr)
+        ref, _ver = await service.prepare_credential_version("op-tmp", "sk-secret", temporary=True)
+        item = ref.split(":", 1)[1]
+        assert kr.get_password(cfg_mod.KEYRING_SERVICE_NAME, item) == "sk-secret"
+
+        await service.discard_prepared_credential("op-tmp")
+
+        assert kr.get_password(cfg_mod.KEYRING_SERVICE_NAME, item) is None
+        assert service._credential_leases.get("op-tmp") is None
+        # 幂等：重复清理不重复删除
+        await service.discard_prepared_credential("op-tmp")
+        assert len(kr.deleted) == 1
+
+    @pytest.mark.asyncio
+    async def test_discard_waits_for_late_write_after_cancel(self, service, monkeypatch):
+        """取消不中断后台写入；清理等待写入完成后删除，不留孤儿密钥。"""
+        kr = _TrackingKeyring(delay=0.2)
+        monkeypatch.setattr(cfg_mod, "keyring", kr)
+        task = asyncio.create_task(service.prepare_credential_version("op-late", "sk-late", temporary=True))
+        await asyncio.sleep(0.05)  # 让调用方进入被 shield 保护的 keyring 写入
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await task
+        assert excinfo.type is asyncio.CancelledError
+
+        await service.discard_prepared_credential("op-late")
+
+        assert kr.write_count == 1
+        assert kr.store == {}
+        assert len(kr.deleted) == 1
+
+    @pytest.mark.asyncio
+    async def test_discard_does_not_touch_non_temporary_lease(self, service, monkeypatch):
+        """默认（保存路径）语义不变：discard 不得误删已提交凭据或清除租约。"""
+        kr = _TrackingKeyring()
+        monkeypatch.setattr(cfg_mod, "keyring", kr)
+        ref, ver = await service.prepare_credential_version("op-save", "sk-save")
+
+        await service.discard_prepared_credential("op-save")
+
+        item = ref.split(":", 1)[1]
+        assert kr.get_password(cfg_mod.KEYRING_SERVICE_NAME, item) == "sk-save"
+        assert service._credential_leases["op-save"] == (ref, ver)
+        assert kr.deleted == []
+
+
 class TestEgressGrantAndAuthorize:
     @pytest.mark.asyncio
     async def test_grant_then_authorize_attempt_permits(self, service):
