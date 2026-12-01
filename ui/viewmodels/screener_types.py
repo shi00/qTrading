@@ -241,6 +241,11 @@ class ScreenerState:
     sort_ascending: bool = True
     # Status bar (message + color)
     loading: bool = False
+    # D3-11: 选股运行生命周期（排队/运行/取消/终态）独立于 loading。
+    # loading 表示「任意加载操作」（排序 / 历史加载 / 运行），后者会抢占并释放 loading；
+    # is_screening 仅由运行入口独占，驱动「运行/停止」按钮与进度指示，避免排序/历史
+    # 加载在运行中途把按钮复位成「运行」。
+    is_screening: bool = False
     status_message: Message | None = None
     status_color: str = ""
     # Task 5.2: 质量门阻断时的跳转 action key (如 screener_action_go_sync), None 无 action

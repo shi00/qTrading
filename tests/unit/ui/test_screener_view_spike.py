@@ -45,6 +45,8 @@ class FakeScreenerState:
     sort_column: str | None = None
     sort_ascending: bool = True
     loading: bool = False
+    # D3-11: 运行生命周期独立于 loading（停止按钮/进度由 is_screening 驱动）
+    is_screening: bool = False
     status_message: Message | None = None
     status_color: str = ""
     logs: tuple = ()

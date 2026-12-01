@@ -509,8 +509,10 @@ class TestScreenerViewContract:
         set_matches = re.findall(r"\bset_progress_visible\b", code)
         assert set_matches == [], f"禁止 set_progress_visible 调用 (派生 state.loading, Task 3.2): {set_matches}"
 
-        # 必须: 从 state.loading 派生 progress_visible
-        assert "progress_visible = state.loading" in code, "必须从 state.loading 派生 progress_visible (Task 3.2)"
+        # 必须: 从 state.loading / state.is_screening 派生 progress_visible
+        assert "progress_visible = state.loading or state.is_screening" in code, (
+            "必须从 state.loading + state.is_screening 派生 progress_visible (Task 3.2 + D3-11)"
+        )
 
     def test_no_run_disabled_use_state(self):
         """Task 3.2: View 禁止 use_state 持有 run_disabled, 改为派生 state.loading + state.selected_strategy.
@@ -533,10 +535,16 @@ class TestScreenerViewContract:
             f"禁止 set_run_disabled 调用 (派生 state.loading+selected_strategy, Task 3.2): {set_matches}"
         )
 
-        # 必须: 从 state.loading + state.is_retrying + state.selected_strategy 派生 run_disabled
+        # 必须: 从 state.loading + state.is_screening + state.is_retrying + state.selected_strategy
+        # 派生 run_disabled
         # UX-2.3: is_retrying 加入派生条件 (重试中禁用主运行按钮)
-        assert "run_disabled = state.loading or state.is_retrying or not state.selected_strategy" in code, (
-            "必须从 state.loading + state.is_retrying + state.selected_strategy 派生 run_disabled (Task 3.2 + UX-2.3)"
+        # D3-11: is_screening 独立于 loading，排序/历史加载释放 loading 时仍禁用运行按钮
+        assert (
+            "run_disabled = state.loading or state.is_screening or state.is_retrying or not state.selected_strategy"
+            in code
+        ), (
+            "必须从 state.loading + state.is_screening + state.is_retrying + state.selected_strategy "
+            "派生 run_disabled (Task 3.2 + UX-2.3 + D3-11)"
         )
 
     def test_no_export_disabled_use_state(self):

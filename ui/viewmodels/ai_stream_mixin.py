@@ -198,6 +198,10 @@ class AIStreamMixin:
     _run_unique_key: str
     _last_ai_context: dict | None
     _last_strategy_key: str | None
+    # D3-11: 最近一次运行的落库身份冻结（run_id / trade_date / params_snapshot /
+    # exec_warnings / learning_meta / save_enabled / persisted）。单股重试成功时据此
+    # 以同一 run_id 幂等补写，避免与主批次在途落库竞态。VM 内存态，不进 state。
+    _last_run_persist: dict | None
     _retrying: bool
     _retrying_name: str | None
     _retrying_prev_error: str | None
@@ -349,17 +353,27 @@ class AIStreamMixin:
 
         retry_context["on_result"] = _capture_retry_result
         retry_revision = self._dataset_revision
+        # D3-11: 重试发起前捕获批量落库身份快照（重试 await 期间新运行可能替换
+        # _last_run_persist，补写必须用原批次身份）。
+        retry_persist_meta = self._last_run_persist
         # on_card_start / on_card_error 保持原回调（更新 StreamCard）
         # 5. 调用策略重试
         try:
             await strategy.retry_single(name, retry_context)
             if captured_result is not None:
-                await self._apply_single_retry_result(
+                applied = await self._apply_single_retry_result(
                     name,
                     captured_result,
                     strategy_key=retry_context["strategy_key"],
                     dataset_revision=retry_revision,
                 )
+                # D3-11: 重试行已真实落地到表且原批次已落库时，以同一 run_id 幂等补写。
+                if applied:
+                    await self._persist_retry_result(
+                        captured_result,
+                        retry_context["strategy_key"],
+                        retry_persist_meta,
+                    )
         except asyncio.CancelledError:
             raise  # R2 合规（占位卡终结由 select_strategy 取消路径处理）
         except Exception as e:
@@ -410,6 +424,8 @@ class AIStreamMixin:
         # 清空重试上下文（防止 retry_single 完成后回调污染新策略）
         self._last_ai_context = None
         self._last_strategy_key = None
+        # D3-11: 随重试上下文一并失效落库身份，避免取消后迟到结果补写
+        self._last_run_persist = None
         self._set_state(is_retrying=False)
 
     @staticmethod
@@ -438,8 +454,11 @@ class AIStreamMixin:
         *,
         strategy_key: str | None,
         dataset_revision: int,
-    ) -> None:
+    ) -> bool:
         """D16-001: 单股重试结果就地替换既有结果行，并同帧重算分页/分区。
+
+        D3-11: 返回是否真正替换到表内行 —— 供调用方判定可否以原批次身份幂等补写
+        ``screening_history``（迟到/过期结果未落地到表，不得写库）。
 
         重试原先复用批量回调 ``_on_ai_result_stream``：结果进入 ``_ai_buffer`` 后经
         ``_flush_ai_buffer`` concat **追加**，批次最终表中原失败行不会被替换，同一股票
@@ -459,11 +478,11 @@ class AIStreamMixin:
         lock = get_loop_local("screener_vm_results_lock", asyncio.Lock)
         async with lock:
             if self._disposed or self._state.mode != "REALTIME":
-                return
+                return False
             if not self._retrying or self._retrying_name != name:
-                return
+                return False
             if self._last_strategy_key != strategy_key or self._dataset_revision != dataset_revision:
-                return
+                return False
 
             updated_df: pd.DataFrame | None = None
             base_df = self._full_results
@@ -500,6 +519,56 @@ class AIStreamMixin:
             )
             # 卡片/日志与分页/分区同帧原子落定（唯一 owner _update_pagination）
             self._update_pagination(stream_cards=new_cards, logs=(*self._state.logs, entry))
+            return updated_df is not None
+
+    async def _persist_retry_result(
+        self,
+        result_row: dict,
+        strategy_key: str | None,
+        meta: dict | None,
+    ) -> None:
+        """D3-11: 单股重试成功后以原批次身份幂等补写 ``screening_history``。
+
+        仅在原批次已成功落库（``persisted``）、开启持久化、策略一致且重试行已真实
+        替换到表内时补写；以同 ``run_id`` 调 ``ReviewManager.save_results``，DAO 按
+        ``(trade_date, strategy_name, ts_code, run_id)`` upsert —— 不删除/覆盖同 run
+        其他行，重复调用幂等。落库失败仅告警（不改变重试成功语义，也不宣称已保存）。
+
+        ``meta`` 由调用方在重试发起前捕获（引用不可变），避免重试 await 期间新运行
+        替换 ``_last_run_persist`` 后错误地以新批次身份补写旧结果。
+        """
+        if not meta or not meta.get("persisted") or not meta.get("save_enabled"):
+            return
+        if meta.get("strategy_key") != strategy_key:
+            return
+        trade_date = meta.get("trade_date")
+        run_id = meta.get("run_id")
+        if not trade_date or not run_id or not result_row.get("ts_code"):
+            return
+        strategy = self.strategy_mgr.get_strategy(strategy_key) if strategy_key else None
+        if strategy is None:
+            return
+        df = pd.DataFrame([dict(result_row)])
+        learning_meta = meta.get("learning_meta")
+        if isinstance(learning_meta, dict):
+            # 与主批次 save_results 的学习元数据合并口径一致（BT-03：不丢可信度元数据）
+            df["learning_context_meta"] = pd.Series([learning_meta], dtype=object)
+        try:
+            await self.review_mgr.save_results(
+                strategy.name_key,
+                df,
+                trade_date=trade_date,
+                run_id=run_id,
+                params_snapshot=meta.get("params_snapshot"),
+                exec_warnings=meta.get("exec_warnings"),
+            )
+        except asyncio.CancelledError:
+            raise  # R2 合规
+        except Exception as e:
+            logger.warning(
+                "[ScreenerVM] retry result backfill to screening_history failed: %s",
+                DataSanitizer.sanitize_error(e),
+            )
 
     # --- AI Streaming Handlers ---
 
@@ -744,8 +813,19 @@ class AIStreamMixin:
                         ignore_index=True,
                     )
 
-                # Sort by Score (Best on top)
-                if "ai_score" in merged_df.columns:
+                # D3-11: 用户已选排序列时必须尊重其意图，不得每轮 flush 固定按
+                # ai_score 重排覆盖 state.sort_column（否则表格排序被流式批次回退）；
+                # 未选排序列时沿用原「ai_score 降序置顶」展示。
+                sort_column = self._state.sort_column
+                if sort_column and sort_column in merged_df.columns:
+                    merged_df = await ThreadPoolManager().run_async(
+                        TaskType.CPU,
+                        self._sort_helper,
+                        merged_df,
+                        sort_column,
+                        self._state.sort_ascending,
+                    )
+                elif "ai_score" in merged_df.columns:
                     merged_df = await ThreadPoolManager().run_async(
                         TaskType.CPU,
                         self._sort_helper,
@@ -754,6 +834,7 @@ class AIStreamMixin:
                         False,
                     )
 
+                if "ai_score" in merged_df.columns:
                     # Pin ai_score and ai_reason to the front (after name)
                     # Ensure ai_reason column exists (some AI results may only return score)
                     if "ai_reason" not in merged_df.columns:
@@ -968,6 +1049,14 @@ class AIStreamMixin:
         # 避免旧运行清掉排序/历史等后发操作接管后的 loading。
         run_loading_owner = self._begin_loading_operation()
         self._run_loading_owner = run_loading_owner
+        # D3-11: 冻结本次运行的落库身份（运行起点无 await，单线程事件循环内原子）。
+        # 单股重试成功且原批次已完成落库时，以同一 run_id 幂等补写该行（见
+        # _persist_retry_result）；落库段再补齐 run_id / trade_date / params_snapshot 等。
+        self._last_run_persist = {
+            "strategy_key": strategy_key,
+            "save_enabled": bool(save_results),
+            "persisted": False,
+        }
 
         # Define the inner coroutine for the task manager
         async def _execute_screening(task_id: str, **kwargs):
@@ -1148,23 +1237,44 @@ class AIStreamMixin:
                         # 模型账本费用链（run_id/invocation_id）同源可回查；无身份
                         # （AI 未运行等）仍按原方式生成（不伪造批次身份）。
                         run_id = context.get("_ai_operation_id") or _uuid.uuid4().hex[:16]
+                        # D3-11: 冻结本次落库参数，供单股重试成功后以同一身份幂等补写。
+                        # learning_meta 与 save_results 内部提取口径一致（首个非空 dict）。
+                        learning_meta: dict | None = None
+                        if "learning_context_meta" in result_df.columns:
+                            non_null_meta = result_df["learning_context_meta"].dropna()
+                            if not non_null_meta.empty and isinstance(non_null_meta.iloc[0], dict):
+                                learning_meta = dict(non_null_meta.iloc[0])
+                        params_snapshot_value = {
+                            **_run_config["params"],
+                            # UIR-F07-001: 全局筛选配置以独立子对象落库（避免与策略参数
+                            # 重名）；旧历史缺该键时须显示「未记录」，不得假定 True。
+                            "global_config": {"exclude_st": _run_config["exclude_st"]},
+                        }
+                        exec_warnings_value = context.get("warnings")
+                        if self._last_run_persist is not None:
+                            self._last_run_persist.update(
+                                {
+                                    "run_id": run_id,
+                                    "trade_date": analysis_trade_date,
+                                    "params_snapshot": params_snapshot_value,
+                                    "exec_warnings": exec_warnings_value,
+                                    "learning_meta": learning_meta,
+                                }
+                            )
                         try:
                             saved = await self.review_mgr.save_results(
                                 strategy.name_key,
                                 result_df,
                                 trade_date=analysis_trade_date,
                                 run_id=run_id,
-                                params_snapshot={
-                                    **_run_config["params"],
-                                    # UIR-F07-001: 全局筛选配置以独立子对象落库（避免与策略参数
-                                    # 重名）；旧历史缺该键时须显示「未记录」，不得假定 True。
-                                    "global_config": {"exclude_st": _run_config["exclude_st"]},
-                                },
+                                params_snapshot=params_snapshot_value,
                                 # CRITICAL-02 (R21/BT-03): 执行期 warnings 随结果落库，
                                 # 避免历史回看把「已知不可信」渲染成「无信息」。传原始
                                 # 通道（list 或 None），不传含 UI 派生横幅的 strategy_warnings。
-                                exec_warnings=context.get("warnings"),
+                                exec_warnings=exec_warnings_value,
                             )
+                            if self._last_run_persist is not None:
+                                self._last_run_persist["persisted"] = True
                         except Exception as save_err:
                             # 必须捕获 Exception 而非 BaseException, 保留 CancelledError
                             # 传播 (R2 红线).
@@ -1331,6 +1441,9 @@ class AIStreamMixin:
         self._update_pagination(
             page_no=1,
             loading=True,
+            # D3-11: 运行生命周期独立于 loading —— 排序/历史加载抢占并释放 loading
+            # 时不得把「停止选股」按钮复位成「运行选股」。
+            is_screening=True,
             # §3.2: VM 只产出 i18n key (name_key), View 渲染时翻译为当前 locale 策略名.
             # 避免 VM 持有翻译字符串导致 locale 切换后 state 残留旧 locale 翻译.
             status_message=Message(
@@ -1396,11 +1509,19 @@ class AIStreamMixin:
         """VMS-F03: 运行结束路径释放 loading 所有权。
 
         仅当 ``token`` 仍是当前运行 owner 时清空 ``_run_loading_owner`` 与其指向的
-        loading owner；被排序/历史等后发操作接管时返回空 dict，不写他人的 loading。
+        loading owner；被排序/历史等后发操作接管时不清他人的 loading。
+
+        D3-11: ``is_screening`` 为运行作用域唯一 owner（同一 VM 同时至多一个运行），
+        此处无条件清 False —— 排序/历史加载抢占并释放 ``loading`` 时不得让运行按钮
+        提前复位，运行真正结束时必须复位。
         """
         if token is not None and self._run_loading_owner is token:
             self._run_loading_owner = None
-        return self._release_loading_operation(token)
+        changes = self._release_loading_operation(token)
+        # 仅在仍处于运行态时显式复位（避免 finally 兜底重复产生一帧无变化的 notify）
+        if self._state.is_screening:
+            changes["is_screening"] = False
+        return changes
 
     def cancel_strategy(self) -> None:
         """Task 3.2: 取消正在运行的选股策略任务 (本页取消).

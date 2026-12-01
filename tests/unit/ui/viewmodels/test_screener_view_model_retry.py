@@ -13,7 +13,7 @@
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 import pytest
@@ -654,3 +654,125 @@ class TestRetryResultRowReplacement:
         assert df is not None
         assert len(df) == 1
         assert df.iloc[0]["ts_code"] == "300750.SZ"
+
+
+# ============================================================================
+# 6. D3-11: 重试成功以原批次身份幂等补写 screening_history
+# ============================================================================
+
+
+def _persist_meta(**overrides) -> dict:
+    """构造原批次落库身份冻结元数据（默认「已落库、开启持久化、策略一致」）。"""
+    meta = {
+        "strategy_key": "strategy_x",
+        "save_enabled": True,
+        "persisted": True,
+        "run_id": "run-1",
+        "trade_date": "20260101",
+        "params_snapshot": {"p": 1},
+        "exec_warnings": None,
+        "learning_meta": None,
+    }
+    meta.update(overrides)
+    return meta
+
+
+class TestRetryBackfillPersist:
+    """D3-11: 重试行真实替换到表内 + 原批次已落库时，以同 run_id 补写该行。"""
+
+    _BASE_ROWS = [
+        _result_row("600519.SH", "贵州茅台", "analyzed", 90.0),
+        _result_row("000001.SZ", "平安银行", "failed", None),
+    ]
+
+    @staticmethod
+    def _run_retry(vm, retry_row: dict) -> None:
+        _prepare_retry_table(vm, TestRetryBackfillPersist._BASE_ROWS)
+
+        async def _retry(_name, context):
+            context["on_result"](retry_row)
+
+        _install_retry(vm, _retry)
+        vm.strategy_mgr.get_strategy.return_value.name_key = "strategy_test_name"
+        asyncio.run(vm.retry_single_stock("平安银行"))
+
+    def test_backfills_with_frozen_identity(self, vm):
+        """同 run_id / trade_date / 策略名补写，且 df 仅含该重试行。"""
+        vm._last_run_persist = _persist_meta()
+        vm.review_mgr.save_results = AsyncMock(return_value=1)
+        retry_row = _result_row("000001.SZ", "平安银行", "analyzed", 77.0, "重试成功")
+
+        self._run_retry(vm, retry_row)
+
+        vm.review_mgr.save_results.assert_awaited_once()
+        call = vm.review_mgr.save_results.await_args_list[-1]
+        assert call.args[0] == "strategy_test_name"
+        assert call.kwargs["run_id"] == "run-1"
+        assert call.kwargs["trade_date"] == "20260101"
+        assert call.kwargs["params_snapshot"] == {"p": 1}
+        assert list(call.args[1]["ts_code"]) == ["000001.SZ"]
+        assert float(call.args[1]["ai_score"].iloc[0]) == 77.0
+
+    def test_backfill_carries_learning_meta_column(self, vm):
+        """原批次学习元数据随补写保留（BT-03：不丢可信度元数据）。"""
+        vm._last_run_persist = _persist_meta(learning_meta={"samples": 3})
+        vm.review_mgr.save_results = AsyncMock(return_value=1)
+        retry_row = _result_row("000001.SZ", "平安银行", "analyzed", 77.0)
+
+        self._run_retry(vm, retry_row)
+
+        vm.review_mgr.save_results.assert_awaited_once()
+        call = vm.review_mgr.save_results.await_args_list[-1]
+        assert call.args[1]["learning_context_meta"].iloc[0] == {"samples": 3}
+
+    def test_backfill_failure_does_not_break_retry(self, vm):
+        """补写落库异常仅告警：重试结果仍在表内，不反转成功语义。"""
+        vm._last_run_persist = _persist_meta()
+        vm.review_mgr.save_results = AsyncMock(side_effect=RuntimeError("db down"))
+        retry_row = _result_row("000001.SZ", "平安银行", "analyzed", 77.0)
+
+        self._run_retry(vm, retry_row)
+
+        df = vm._full_results
+        assert isinstance(df, pd.DataFrame)
+        assert df.loc[df["ts_code"] == "000001.SZ"].iloc[0]["ai_status"] == "analyzed"
+        vm.review_mgr.save_results.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "overrides",
+        [
+            {"persisted": False},
+            {"save_enabled": False},
+            {"strategy_key": "other_strategy"},
+            {"trade_date": None},
+            {"run_id": None},
+        ],
+    )
+    def test_skips_when_precondition_not_met(self, vm, overrides):
+        """未落库 / 未开持久化 / 策略不一致 / 身份缺失时不得补写。"""
+        vm._last_run_persist = _persist_meta(**overrides)
+        vm.review_mgr.save_results = AsyncMock(return_value=1)
+        retry_row = _result_row("000001.SZ", "平安银行", "analyzed", 77.0)
+
+        self._run_retry(vm, retry_row)
+
+        vm.review_mgr.save_results.assert_not_awaited()
+
+    def test_uses_identity_snapshot_when_meta_replaced_during_retry(self, vm):
+        """重试 await 期间新运行替换落库元数据时，仍以原批次 run_id 补写。"""
+        _prepare_retry_table(vm, self._BASE_ROWS)
+        vm._last_run_persist = _persist_meta(run_id="run-old")
+        vm.review_mgr.save_results = AsyncMock(return_value=1)
+        retry_row = _result_row("000001.SZ", "平安银行", "analyzed", 77.0)
+
+        async def _retry(_name, context):
+            vm._last_run_persist = _persist_meta(run_id="run-new")
+            context["on_result"](retry_row)
+
+        _install_retry(vm, _retry)
+        vm.strategy_mgr.get_strategy.return_value.name_key = "strategy_test_name"
+        asyncio.run(vm.retry_single_stock("平安银行"))
+
+        vm.review_mgr.save_results.assert_awaited_once()
+        call = vm.review_mgr.save_results.await_args_list[-1]
+        assert call.kwargs["run_id"] == "run-old"

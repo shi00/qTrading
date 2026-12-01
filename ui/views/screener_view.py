@@ -2185,7 +2185,7 @@ def _build_screener_control_card(
         spacing=10,
     )
 
-    if state.loading:
+    if state.is_screening:
         run_btn = ft.Button(
             content=I18n.get("stop_screening"),
             icon=ft.Icons.STOP,
@@ -2342,7 +2342,7 @@ def _build_screener_table_card(
     )
 
     table_content: ft.Control
-    if not formatted_rows and not state.loading:
+    if not formatted_rows and not state.loading and not state.is_screening:
         # UX-03 (空态区分): 有候选但筛选后无匹配时, VM 产出 empty_message (可操作原因),
         # 用于提示「可调低筛选条件」; 命中无数据场景 (empty_message 为 None) 时回落到
         # 默认「请先同步」上下文, 避免两种空态混淆。
@@ -3313,8 +3313,8 @@ def ScreenerView(
         on_start_research(request)
         return True
 
-    progress_visible = state.loading
-    run_disabled = state.loading or state.is_retrying or not state.selected_strategy
+    progress_visible = state.loading or state.is_screening
+    run_disabled = state.loading or state.is_screening or state.is_retrying or not state.selected_strategy
     # UX-09 MINOR-07: 数值参数越界/非法时禁用「运行选股」; 校验在渲染期派生 (不持有状态),
     # 切换策略/locale 后自动重算。参数定义与判定同 build_param_control 同源。
     param_errors: dict[str, Message] = (
@@ -3387,7 +3387,7 @@ def ScreenerView(
         on_persist_col_widths=lambda widths: vm.persist_col_widths(_VT_COL_WIDTHS_KEY, widths),
         is_realtime=is_realtime,
         # ADD-UI-002: HISTORY 加载中仅锁定表格/分页交互, 仍展示上一次完整结果 (身份不预提交)。
-        interaction_disabled=state.mode == "HISTORY" and state.loading,
+        interaction_disabled=state.mode == "HISTORY" and (state.loading or state.is_screening),
         on_row_research=_on_row_research if on_start_research is not None else None,
         on_open_multi_research=_open_multi_research if on_start_research is not None else None,
         multi_research_panel=(

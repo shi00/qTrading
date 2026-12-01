@@ -98,6 +98,25 @@ def _canonical_params_key(params: dict) -> str:
         return repr(sorted(params.items(), key=lambda kv: str(kv[0])))
 
 
+def _ai_buffer_row_key(row: dict) -> tuple[str, str]:
+    """D3-11: 流式缓冲行的幂等去重键（批次 run_id + ts_code，缺失回落 name）。"""
+    run_id = row.get("run_id")
+    code = row.get("ts_code") or row.get("name")
+    return (str(run_id) if run_id else "", str(code) if code else f"__row__{id(row)}")
+
+
+def _merge_ai_buffers(*buffers: list[dict]) -> list[dict]:
+    """D3-11: 合并多份流式缓冲并按 ``(run_id, ts_code)`` 幂等去重（后到行覆盖）。
+
+    保持首次出现顺序；同一股票重复上报只保留最新一行，避免切回实时后重复追加。
+    """
+    merged: dict[tuple[str, str], dict] = {}
+    for buf in buffers:
+        for row in buf:
+            merged[_ai_buffer_row_key(row)] = row
+    return list(merged.values())
+
+
 class HistoryModeMixin:
     """历史模式与快照切换职责（C3-5）。组合进 ``ScreenerViewModel``。"""
 
@@ -120,6 +139,8 @@ class HistoryModeMixin:
     _begin_loading_operation: Callable[[], object]
     _release_loading_operation: Callable[[object | None], dict[str, bool]]
     _reset_loading_if_owner: Callable[[object | None], None]
+    # D3-11: 切回实时后调度一次按需 flush（AIStreamMixin 提供；无运行 loop 时 no-op）。
+    _schedule_ai_flush: Callable[[], None]
 
     @cached_property
     def _cache(self) -> CacheManager:
@@ -188,13 +209,14 @@ class HistoryModeMixin:
             pn = snap.page_no
             sc = snap.sort_column
             sa = snap.sort_ascending
-            self._ai_buffer = snap.ai_buffer
             stream_cards = snap.stream_cards
             self._stream_buffers = snap.stream_buffers
             self._realtime_snapshot = None
-            # U-3 fix: Merge discarded_buffer back to ai_buffer
+            # D3-11: 合并三份缓冲而非直接覆盖 —— 快照缓冲（切 HISTORY 前）、HISTORY 期间
+            # 已 flush 的 discarded、以及 HISTORY 期间新抵达但尚未 flush 的行，按
+            # (run_id, ts_code) 幂等去重，避免「切回实时」丢弃在途流式结果。
+            self._ai_buffer = _merge_ai_buffers(snap.ai_buffer, self._discarded_buffer, self._ai_buffer)
             if self._discarded_buffer:
-                self._ai_buffer.extend(self._discarded_buffer)
                 logger.debug("[ScreenerVM] Merged %s discarded items back to ai_buffer", len(self._discarded_buffer))
                 self._discarded_buffer = []
             # C2b H1: 恢复快照后经唯一 owner 单帧原子产出「REALTIME + 恢复内容 + 合法页码」,
@@ -210,6 +232,9 @@ class HistoryModeMixin:
                 empty_message=snap.empty_message,
                 warnings=snap.warnings,
             )
+            # D3-11: 合并出的在途行立即回写恢复后的实时表（冷却窗口内也不会滞留到下一批）。
+            if self._ai_buffer:
+                self._schedule_ai_flush()
         else:
             self._set_state(mode="REALTIME")
         logger.info("[ScreenerVM] Switched to REALTIME mode")
