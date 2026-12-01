@@ -1,10 +1,12 @@
 import math
 from datetime import date
+from unittest.mock import patch
 
 import polars as pl
 import pytest
 
 from data.domain_services.transaction_cost import (
+    TransactionCost,
     TransactionCostConfig,
     TransactionCostModel,
 )
@@ -1551,6 +1553,44 @@ class TestDiffRebalance:
         sim._buy_to_target(date(2024, 1, 8), targets, quotes_by_code, budget=100000.0)
         assert any(r["reason"] == "insufficient_cash" for r in sim.skipped_list)
         assert not any(r["reason"] == "lot_size_indivisible" for r in sim.skipped_list)
+
+    def test_buy_to_target_reduced_volume_cost_failure_skips_invalid_price(self) -> None:
+        """D4-04②: 缩量重算费用失败（成本模型拒绝）→ 记 invalid_price 跳过，不落成交。
+
+        首笔申报按目标金额取整为 10000 股，费用使净支出超过现金 → 缩量一手为 9900 股；
+        重算抛 ValueError 时须复用 invalid_price 归因（含缩量后的成交量），而不是中断整轮。
+        """
+        sim, _config = self._make_simulator()
+        sim.cash = 100.0
+        targets = {"000001.SZ": 100000.0}
+        quotes_by_code = {"000001.SZ": self._quote(date(2024, 1, 8), 10.0)}
+        first_cost = TransactionCost(
+            gross_amount=101000.0,
+            commission=0.0,
+            stamp_duty=0.0,
+            transfer_fee=0.0,
+            slippage_cost=0.0,
+            net_amount=101000.0,
+            slippage_adjusted_price=10.0,
+        )
+        calls: list[float] = []
+
+        def _fake_calculate(*, price, volume, is_buy, avg_daily_volume, trade_date):
+            calls.append(volume)
+            if len(calls) == 1:
+                return first_cost
+            raise ValueError("invalid execution price")
+
+        with patch.object(sim.cost_model, "calculate", side_effect=_fake_calculate):
+            sim._buy_to_target(date(2024, 1, 8), targets, quotes_by_code, budget=100000.0)
+
+        assert calls == [10000.0, 9900.0]
+        skips = [r for r in sim.skipped_list if r["ts_code"] == "000001.SZ"]
+        assert len(skips) == 1
+        assert skips[0]["reason"] == "invalid_price"
+        assert skips[0]["intended_volume"] == 9900.0
+        assert "000001.SZ" not in sim.positions
+        assert sim.trades_list == []
 
     def test_buy_to_target_reallocate_unfilled_closes_gap(self) -> None:
         """BT-05: reallocate_unfilled=True 时，高价股释放的预算按信号强度降序补分配到
