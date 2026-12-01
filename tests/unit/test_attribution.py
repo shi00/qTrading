@@ -467,3 +467,13 @@ class TestDecodeCell:
     def test_other_columns_passthrough(self):
         assert _decode_cell("pe_ttm", 6.5) == 6.5
         assert _decode_cell("ts_code", "000001.SZ") == "000001.SZ"
+
+    def test_history_attribution_column_json_parsed(self):
+        """D3-09: 历史落库列 filter_attribution 的 JSON 串同样解码。"""
+        raw = json.dumps({"conditions": [], "rank": None})
+        assert _decode_cell("filter_attribution", raw) == {"conditions": [], "rank": None}
+
+    def test_history_attribution_column_invalid_json_returns_none(self):
+        """D3-09: 历史列非法 JSON/缺失同样安全降级为 None。"""
+        assert _decode_cell("filter_attribution", "not-json") is None
+        assert _decode_cell("filter_attribution", None) is None

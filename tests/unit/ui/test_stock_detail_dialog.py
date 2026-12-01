@@ -2120,6 +2120,66 @@ class TestBuildAttributionSection:
         texts = _collect_all_texts(result)
         assert any("筛选归因" in t for t in texts)
 
+    def test_history_filter_attribution_key_renders(self):
+        """D3-09: 历史行归因键为 filter_attribution（screening_history 列名）也应渲染。"""
+        from ui.components.stock_detail_dialog import _build_attribution_section
+
+        self.mock_i18n.get.side_effect = lambda key, *a, **kw: {
+            "filter_attribution_title": "筛选归因",
+            "filter_attribution_note": "说明",
+        }.get(key, key)
+        raw = {
+            "conditions": [{"column": "dv_ttm", "operator": "gt", "threshold": 2.0, "actual": 3.2}],
+            "rank": None,
+        }
+        result = _build_attribution_section({"filter_attribution": raw})
+        assert isinstance(result, ft.Column)
+        assert any("筛选归因" in t for t in _collect_all_texts(result))
+
+    def test_live_attribution_nan_falls_back_to_history_key(self):
+        """D3-09: pandas NaN 为 truthy，实时键为 NaN 时必须回退历史键而非空渲染。"""
+        from ui.components.stock_detail_dialog import _build_attribution_section
+
+        raw = {
+            "conditions": [{"column": "dv_ttm", "operator": "gt", "threshold": 2.0, "actual": 3.2}],
+            "rank": None,
+        }
+        result = _build_attribution_section({"_filter_attribution": float("nan"), "filter_attribution": raw})
+        assert isinstance(result, ft.Column)
+
+    def test_live_key_preferred_over_history_key(self):
+        """两键并存时实时键优先，不展示过期历史归因。"""
+        from ui.components.stock_detail_dialog import _build_attribution_section
+
+        live = {
+            "conditions": [{"column": "pe", "operator": "gt", "threshold": 20.0, "actual": 25.0}],
+            "rank": None,
+        }
+        hist = {
+            "conditions": [{"column": "dv_ttm", "operator": "gt", "threshold": 2.0, "actual": 3.2}],
+            "rank": None,
+        }
+        result = _build_attribution_section({"_filter_attribution": live, "filter_attribution": hist})
+        texts = _collect_all_texts(result)
+        assert any("pe = 25.00" in t for t in texts)
+        assert not any("dv_ttm = 3.20" in t for t in texts)
+
+    def test_roe_annualized_condition_has_percent_suffix(self):
+        """D3-09: roe_annualized 归因条件带 % 单位（与 roe 同口径）。"""
+        from ui.components.stock_detail_dialog import _build_attribution_section
+
+        self.mock_i18n.get.side_effect = lambda key, *a, **kw: {
+            "filter_attribution_title": "筛选归因",
+            "filter_attribution_note": "说明",
+        }.get(key, key)
+        raw = {
+            "conditions": [{"column": "roe_annualized", "operator": "gt", "threshold": 12.0, "actual": 18.2}],
+            "rank": None,
+        }
+        result = _build_attribution_section({"_filter_attribution": raw})
+        texts = _collect_all_texts(result)
+        assert any("18.20%" in t and "12.00%" in t for t in texts)
+
 
 def _collect_all_texts(control, found=None):
     """递归收集控件的文本值（用于断言归因卡片内容）。"""
