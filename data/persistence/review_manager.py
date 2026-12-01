@@ -2103,6 +2103,8 @@ class ReviewManager:
             "no reviewable result produced", never as success (D4-C1).
             MINOR-03: AI 明确否决（``ai_status == "rejected"``，score==0）的行照常落库并
             参与复盘，故「候选全被否决」不再返回 0；被排除的仅限「未产出结论」的状态。
+            D3-01: ``ai_score`` 保留原始精度（不再 ``int()`` 截断），``ai_status`` 随行落库；
+            统计与学习分桶据此隔离否决行（旧行以 ``conclusion_label='reject'`` 兜底）。
         """
         if df is None or df.empty:
             return 0
@@ -2184,12 +2186,13 @@ class ReviewManager:
             if not ts_code:
                 continue
 
-            # D3-7 / MINOR-03: 只写入「AI 已产出结论」的行——
+            # D3-7 / MINOR-03 / D3-01: 只写入「AI 已产出结论」的行——
             #   - analyzed：AI 给出正分；
             #   - rejected：AI 明确否决（score==0，见 _build_result_row）。
-            # 否决行照常落库并进入 T+1/T+5 复盘，使学习样本覆盖「正确的否决」（此前仅
-            # analyzed 入库，学习样本在方向上只有一半）；否决语义由 ai_score==0 与
-            # conclusion_label=="reject" 共同承载。
+            # 否决行照常落库并进入 T+1/T+5 复盘（保留审计/复核价值）；但统计与 few-shot
+            # 学习分桶按 ai_status 隔离否决行，避免把「正确的否决」计入推荐持仓或当作
+            # 选股失败样本注入 Prompt。否决语义由 ai_status=="rejected"（旧行回退为
+            # ai_score==0 且 conclusion_label=="reject"）承载。
             # failed（分析未完成/无分数）及 budget_exceeded / budget_unpriced_prompt /
             # policy_not_acknowledged 等「未执行分析」状态一律不入库——避免把「未分析」
             # 伪装成「已否决」（R21），也不让未产出结论的行污染学习闭环。
@@ -2197,13 +2200,11 @@ class ReviewManager:
             if ai_status is not None and ai_status not in ("analyzed", "rejected"):
                 continue  # failed/未执行分析 不入数据库
 
-            # BIZ-01: 缺省 None——「无 AI 分数」（纯数学策略/未配置 AI）与「AI 给 0 分」
+            # BIZ-01/D3-01: 缺省 None——「无 AI 分数」（纯数学策略/未配置 AI）与「AI 给 0 分」
             # 在数据层可区分，且不把非分析结果伪装成 0 分（R21 缺失值用 None 哨兵）。
-            ai_score = row.get("ai_score")
-            try:
-                ai_score = int(ai_score) if pd.notnull(ai_score) else None  # type: ignore[union-attr]
-            except (ValueError, TypeError):
-                ai_score = None
+            # 保留原始评分精度（Numeric(12,4)）：int() 截断会把正小数（如 0.9）并入否决
+            # 0 分；NaN/±inf/不可解析 → None（_f 已做有限值校验）。
+            ai_score = _f(row, "ai_score")
 
             ai_reason = row.get("ai_reason", "")
             if pd.isnull(ai_reason):  # type: ignore[union-attr]
@@ -2253,6 +2254,9 @@ class ReviewManager:
                     "ai_reason": str(ai_reason),
                     "thinking": str(thinking),
                     "conclusion_label": conclusion_label,
+                    # D3-01：显式 AI 状态（analyzed/rejected）；None 表示调用方未提供（旧链），
+                    # 供统计/学习分桶隔离否决行（旧行以 conclusion_label='reject' 兜底）。
+                    "ai_status": ai_status,
                     "params_snapshot": params_snapshot_value,
                     "exec_warnings": exec_warnings_value,
                     "filter_attribution": _parse_filter_attribution(row.get(_ATTRIBUTION_COLUMN)),

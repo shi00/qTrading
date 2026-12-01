@@ -3246,6 +3246,9 @@ class TestReviewManagerSaveResultsAiStatusFilter:
         assert [r["ts_code"] for r in records] == ["S0", "S1"]
         assert records[0]["ai_score"] == 60
         assert records[1]["ai_score"] == 0
+        # D3-01: 显式 AI 状态随行落库，供统计/学习分桶隔离否决行。
+        assert records[0]["ai_status"] == "analyzed"
+        assert records[1]["ai_status"] == "rejected"
 
     @pytest.mark.asyncio
     @patch("data.persistence.review_manager.TushareClient")
@@ -3267,6 +3270,30 @@ class TestReviewManagerSaveResultsAiStatusFilter:
         assert all(r["ai_score"] is None for r in records)
         # MAJOR-01: 无 conclusion_label 列（老调用方）时落库为 None（R21 缺失用 None）
         assert all(r["conclusion_label"] is None for r in records)
+        # D3-01: 无 ai_status 列（老链）时不伪造状态（NULL = 未记录，R21）。
+        assert all(r["ai_status"] is None for r in records)
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_fractional_ai_score_not_truncated(self, mock_cm, mock_tc):
+        """D3-01: 正小数 ai_score 保留原始精度，不再被 int() 截断为 0 与否决混同。"""
+        rm, mock_cache = self._make_rm(mock_cm)
+        df = pd.DataFrame(
+            {
+                "ts_code": ["S0", "S1"],
+                "name": ["A", "B"],
+                "close": [10.0, 11.0],
+                "trade_date": ["20240615", "20240615"],
+                "ai_status": ["analyzed", "analyzed"],
+                "ai_score": [0.9, 12.75],
+            }
+        )
+        await rm.save_results("test_strategy", df, trade_date="20240615")
+        records = mock_cache.screener_dao.save_screening_results.call_args[0][0]
+        assert records[0]["ai_score"] == pytest.approx(0.9)
+        assert records[1]["ai_score"] == pytest.approx(12.75)
+        assert all(r["ai_status"] == "analyzed" for r in records)
 
     @pytest.mark.asyncio
     @patch("data.persistence.review_manager.TushareClient")
@@ -3316,11 +3343,10 @@ class TestReviewManagerSaveResultsAiStatusFilter:
     @patch("data.persistence.review_manager.TushareClient")
     @patch("data.persistence.review_manager.CacheManager")
     async def test_rejected_row_persisted_with_label_and_score_for_learning(self, mock_cm, mock_tc):
-        """MINOR-03: 否决行以 ai_score==0 + conclusion_label=='reject' 落库。
+        """MINOR-03 / D3-01: 否决行以 ai_score==0 + conclusion_label=='reject' 落库。
 
-        落库的 ai_score 为 0（真实 AI 分数=否决，非 None），使 get_learning_context /
-        get_learning_context_stats 的 ``ai_score IS NOT NULL`` 过滤可命中该否决样本，
-        让复盘学习覆盖「正确的否决」。
+        落库仍保留否决行用于 T+1/T+5 复盘与审计；但 D3-01 起统计与 few-shot 学习分桶
+        按 ``ai_status=='rejected'`` 隔离该行，不再作为「AI 选股失败样本」注入 Prompt。
         """
         rm, mock_cache = self._make_rm(mock_cm)
         df = pd.DataFrame(
