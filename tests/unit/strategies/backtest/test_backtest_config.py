@@ -187,6 +187,70 @@ class TestBacktestConfigValidation:
         errors = config.validate()
         assert len(errors) == 0
 
+    @pytest.mark.parametrize(
+        ("field", "bad_value", "message"),
+        [
+            ("rebalance_freq", "quarterly", "rebalance_freq must be one of"),
+            ("execution_price", "next_mid", "execution_price must be one of"),
+            ("position_sizing", "volatility_weight", "position_sizing must be one of"),
+            ("slippage_model", "linear", "slippage_model must be one of"),
+        ],
+    )
+    def test_validate_invalid_enum_rejected(self, field: str, bad_value: str, message: str) -> None:
+        """D4-10: 非法枚举不得下游静默回退默认分支，必须在校验阶段拒绝。"""
+        config = BacktestConfig(
+            start_date=date(2023, 1, 1),
+            end_date=date(2023, 12, 31),
+            **{field: bad_value},
+        )
+        errors = config.validate()
+        assert len(errors) == 1
+        assert message in errors[0]
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [
+            ("rebalance_freq", "daily"),
+            ("rebalance_freq", "weekly"),
+            ("rebalance_freq", "monthly"),
+            ("rebalance_freq", "signal"),
+            ("execution_price", "next_open"),
+            ("execution_price", "next_close"),
+            ("position_sizing", "equal_weight"),
+            ("position_sizing", "market_cap_weight"),
+            ("position_sizing", "rank_weighted"),
+            ("slippage_model", "fixed_bps"),
+            ("slippage_model", "volume_ratio"),
+            ("slippage_model", "sqrt_volume"),
+        ],
+    )
+    def test_validate_supported_enum_accepted(self, field: str, value: str) -> None:
+        """D4-10: 受支持枚举全集必须通过校验（防止校验集合与 Literal 定义漂移）。"""
+        config = BacktestConfig(
+            start_date=date(2023, 1, 1),
+            end_date=date(2023, 12, 31),
+            **{field: value},
+        )
+        assert config.validate() == []
+
+    @pytest.mark.parametrize("bad_value", [2, 0, -1, 10.0, "10"])
+    def test_validate_min_ic_sample_size_invalid_rejected(self, bad_value: object) -> None:
+        """D4-10: min_ic_sample_size 必须为 int 且 >= 3（n<3 的秩相关是噪声）。"""
+        config = BacktestConfig(
+            start_date=date(2023, 1, 1),
+            end_date=date(2023, 12, 31),
+            min_ic_sample_size=bad_value,
+        )
+        assert config.validate() == ["min_ic_sample_size must be an integer >= 3"]
+
+    def test_validate_min_ic_sample_size_at_minimum_accepted(self) -> None:
+        config = BacktestConfig(
+            start_date=date(2023, 1, 1),
+            end_date=date(2023, 12, 31),
+            min_ic_sample_size=3,
+        )
+        assert config.validate() == []
+
     def test_validate_delist_recovery_rate_zero(self) -> None:
         """BT-02: delist_recovery_rate 必须 > 0。"""
         config = BacktestConfig(
