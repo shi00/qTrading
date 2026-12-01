@@ -251,6 +251,10 @@ jobs:
 
       - name: Pyright Type Check
         continue-on-error: false
+        env:
+          # 全仓 pyright 峰值内存超过 Node 默认 ~4GB 堆上限，进程以 exit 250（JS heap
+          # out of memory）失败。提高堆上限而非缩小分析范围，保持门禁强度不降。
+          NODE_OPTIONS: --max-old-space-size=8192
         run: pyright
 
       - name: Scan weak assertions (incremental gate)
