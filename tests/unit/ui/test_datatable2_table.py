@@ -199,6 +199,18 @@ class TestColumnAlignments:
         cols = [{"id": DETAIL_COL_ID, "action": "detail"}]
         assert _column_alignments(cols, [{"name": "A"}])[DETAIL_COL_ID] == ft.Alignment.CENTER
 
+    def test_explicit_numeric_column_with_unit_suffix_right_aligned(self):
+        """D3-13: 带「亿/万手/B」单位后缀无法 float() 解析，显式 numeric 仍右对齐。"""
+        cols = [{"id": "total_mv", "numeric": True}]
+        rows = [{"total_mv": "3.5亿"}, {"total_mv": "2.1亿"}]
+        assert _column_alignments(cols, rows)["total_mv"] == ft.Alignment.CENTER_RIGHT
+
+    def test_explicit_numeric_overrides_text_inference(self):
+        """D3-13: 显式 numeric 优先于逐行推断（同列含非解析值也不退化为左对齐）。"""
+        cols = [{"id": "vol", "numeric": True}]
+        rows = [{"vol": "2.1万手"}, {"vol": "-"}]
+        assert _column_alignments(cols, rows)["vol"] == ft.Alignment.CENTER_RIGHT
+
 
 class TestTotalWidth:
     def test_sum_of_column_widths(self):
@@ -284,6 +296,52 @@ class TestRenderStructure:
         assert isinstance(tooltip, ft.Tooltip)
         assert tooltip.message == "Test Stock"
         assert tooltip.exclude_from_semantics is True
+
+    def test_explicit_numeric_unit_cell_style(self, mock_i18n_state, mock_app_colors_state):
+        """D3-13: 单位后缀值在 numeric 列下仍右对齐 + 等宽 + 数值色。"""
+        columns = [
+            {"id": "name", "label": "Name", "width": 200},
+            {"id": "total_mv", "label": "MV", "width": 100, "numeric": True},
+            {"id": "vol", "label": "Vol", "width": 100},
+        ]
+        result = _render(
+            rows=[{"name": "A", "total_mv": "3.5亿", "vol": "2.1万手"}],
+            columns=columns,
+        )
+        mv_cell = result.rows[0].cells[1].content
+        assert isinstance(mv_cell, ft.Container)
+        assert mv_cell.alignment == ft.Alignment.CENTER_RIGHT
+        assert isinstance(mv_cell.content, ft.Text)
+        assert mv_cell.content.font_family == "Roboto Mono, monospace"
+        assert mv_cell.content.color == AppColors.TABLE_CELL_NUMERIC
+        # 未标注 numeric 的同类单位值维持原有文本列推断（左对齐）
+        vol_cell = result.rows[0].cells[2].content
+        assert isinstance(vol_cell, ft.Container)
+        assert vol_cell.alignment == ft.Alignment.CENTER_LEFT
+
+    def test_explicit_numeric_header_alignment(self, mock_i18n_state, mock_app_colors_state):
+        """D3-13: 数值列表头右对齐，文本列维持左对齐。"""
+        columns = [
+            {"id": "name", "label": "Name", "width": 200},
+            {"id": "total_mv", "label": "MV", "width": 100, "numeric": True},
+        ]
+        result = _render(rows=[{"name": "A", "total_mv": "3.5亿"}], columns=columns)
+        # 表头结构: 外层 Container(height) → Row[排序区 Container, 拖拽把手]
+        #          → 排序区 content Container(alignment, padding) → 文本
+        mv_label = result.columns[1].label
+        assert isinstance(mv_label, ft.Container)
+        mv_row = mv_label.content
+        assert isinstance(mv_row, ft.Row)
+        mv_inner = mv_row.controls[0].content
+        assert isinstance(mv_inner, ft.Container)
+        assert mv_inner.alignment == ft.Alignment.CENTER_RIGHT
+        name_label = result.columns[0].label
+        assert isinstance(name_label, ft.Container)
+        name_row = name_label.content
+        assert isinstance(name_row, ft.Row)
+        name_inner = name_row.controls[0].content
+        assert isinstance(name_inner, ft.Container)
+        assert name_inner.alignment == ft.Alignment.CENTER_LEFT
 
 
 # --- 4. 动作列 ---

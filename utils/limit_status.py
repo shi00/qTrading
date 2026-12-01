@@ -28,16 +28,25 @@ import math
 _PRICE_TOLERANCE = 0.005
 
 
+_SH_MAIN_PREFIXES = ("600", "601", "603", "605")
+_SH_STAR_PREFIXES = ("688", "689")
+_SZ_MAIN_PREFIXES = ("000", "001", "002", "003")
+_SZ_CHINEXT_PREFIXES = ("300", "301")
+_VALID_SUFFIXES = frozenset({"SH", "SZ", "BJ"})
+
+
 def get_limit_pct(ts_code: str, name: str = "") -> float | None:
     """返回降级路径用的涨跌停幅度（百分比），无法判定时返回 ``None``。
 
     判定顺序（**板块分支优先于 ST 分支**，这是与原实现的关键差异）：
 
-    1. 交易所后缀 ``.BJ`` → ``30.0``（北交所，含 ST，覆盖 ``8`` / ``4`` / ``920`` 开头）；
-    2. 代码前缀 ``688`` / ``689`` → ``20.0``（科创板，ST 同为 20%）；
-    3. 代码前缀 ``300`` / ``301`` → ``20.0``（创业板，ST 同为 20%）；
-    4. 后缀 ``.SH`` / ``.SZ``（主板，含原中小板）→ 风险警示股 ``5.0``，否则 ``10.0``；
-    5. 其余（无交易所后缀 / 未知板块）→ ``None``。
+    1. 先校验代码形态：``<6 位数字>.<SH|SZ|BJ>``，否则 ``None``；
+    2. 代码前缀必须与交易所后缀交叉匹配（R21：非法组合不猜）：
+       - ``.SH``：``600/601/603/605`` 主板；``688/689`` 科创板；其余 ``None``；
+       - ``.SZ``：``000/001/002/003`` 主板；``300/301`` 创业板；其余 ``None``；
+       - ``.BJ``：``8`` / ``4`` 开头或 ``920`` 前缀；其余 ``None``；
+    3. 科创板/创业板（注册制）→ ``20.0``；北交所 → ``30.0``（ST 与板块一致）；
+    4. 主板（含原中小板）→ 风险警示股 ``5.0``，否则 ``10.0``。
 
     Args:
         ts_code: 带交易所后缀的股票代码，如 ``600000.SH`` / ``300001.SZ`` / ``830001.BJ``。
@@ -47,22 +56,29 @@ def get_limit_pct(ts_code: str, name: str = "") -> float | None:
         涨跌停幅度（如 ``20.0`` 表示 ±20%），无法判定时为 ``None``。
     """
     code = (ts_code or "").strip().upper()
-    digits = code.split(".", 1)[0]
-    suffix = code.rsplit(".", 1)[-1] if "." in code else ""
+    if "." not in code:
+        return None
+    digits, suffix = code.split(".", 1)
+    if len(digits) != 6 or not digits.isdigit() or suffix not in _VALID_SUFFIXES:
+        return None
 
-    # 1. 北交所：按交易所后缀判定，覆盖 8/4/920 开头（ST 同为 30%）
+    # 1. 北交所：8/4 开头或 920 前缀（ST 同为 30%）
     if suffix == "BJ":
-        return 30.0
+        if digits.startswith(("8", "4")) or digits.startswith("920"):
+            return 30.0
+        return None
     # 2. 科创板（注册制，ST 同为 20%）
-    if digits.startswith(("688", "689")):
+    if suffix == "SH":
+        if digits.startswith(_SH_STAR_PREFIXES):
+            return 20.0
+        if digits.startswith(_SH_MAIN_PREFIXES):
+            return 5.0 if "ST" in (name or "").upper() else 10.0
+        return None
+    # 3. 创业板（注册制，ST 同为 20%）；其余深市前缀 → 主板
+    if digits.startswith(_SZ_CHINEXT_PREFIXES):
         return 20.0
-    # 3. 创业板（注册制，ST 同为 20%）
-    if digits.startswith(("300", "301")):
-        return 20.0
-    # 4. 主板（含原中小板）：风险警示股 ±5%，一般股 ±10%
-    if suffix in ("SH", "SZ"):
+    if digits.startswith(_SZ_MAIN_PREFIXES):
         return 5.0 if "ST" in (name or "").upper() else 10.0
-    # 5. 无法判定：不猜（R21）
     return None
 
 

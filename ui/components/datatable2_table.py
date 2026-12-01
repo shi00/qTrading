@@ -118,12 +118,17 @@ def _column_alignments(
 
     判定列是否「数值列」: 该列存在数值单元格且不存在非数值单元格 (缺失值 "-"/"" 跳过)。
     数值列右对齐, 其余左对齐; 动作列居中。缺失值随列对齐, 从而 "-" 与同列数字对齐一致。
+    列定义显式 ``numeric=True`` 时直接右对齐, 不再逐行推断 —— 覆盖带中文/英文单位后缀
+    （``亿`` / ``万手`` / ``B``）无法 ``float()`` 解析的数值列 (D3-13)。
     """
     alignments: dict[str, ft.Alignment] = {}
     for col in columns:
         col_id = str(col["id"])
         if col.get("action") == _DETAIL_ACTION:
             alignments[col_id] = ft.Alignment.CENTER
+            continue
+        if col.get("numeric") is True:
+            alignments[col_id] = ft.Alignment.CENTER_RIGHT
             continue
         saw_numeric = False
         saw_text = False
@@ -294,7 +299,8 @@ def _build_header_label(
         header_content = text
     content = ft.Container(
         content=header_content,
-        alignment=ft.Alignment.CENTER_LEFT,
+        # D3-13: 数值列表头与单元格同向右对齐；文本列维持左对齐
+        alignment=ft.Alignment.CENTER_RIGHT if col.get("numeric") is True else ft.Alignment.CENTER_LEFT,
         padding=ft.Padding.only(left=8, right=8),
     )
     if on_sort is not None and not is_action:
@@ -347,6 +353,9 @@ def _build_cell_content(
         is_numeric = True
     except ValueError:
         pass
+    # D3-13: 显式 numeric 列即使值带单位后缀（亿/万手/B）无法解析，也按数值列渲染
+    if col.get("numeric") is True:
+        is_numeric = True
 
     text_color = AppColors.TABLE_CELL_NUMERIC if is_numeric else AppColors.TABLE_CELL_TEXT
     if alignments is not None and col_id in alignments:

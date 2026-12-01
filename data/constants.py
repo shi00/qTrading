@@ -108,14 +108,14 @@ assert BOARD_BENCHMARK_STAR in MAJOR_INDICES, "科创50基准必须在 MAJOR_IND
 def board_benchmark_for(ts_code: str, default_index: str) -> str:
     """按股票代码所属板块返回复盘基准指数（MAJOR-02）。
 
-    创业板（300/301 开头）→ 创业板指；科创板（688 开头）→ 科创50；其余
-    （沪深主板/中小板/北交所等）沿用 ``default_index``（配置基准，默认沪深300）。
+    创业板（300/301 开头）→ 创业板指；科创板（688/689 开头，含 CDR）→ 科创50；
+    其余（沪深主板/中小板/北交所等）沿用 ``default_index``（配置基准，默认沪深300）。
     替代此前对一批预测统一使用单一股指的口径，避免把板块 beta 计为选股超额。
     """
     code = str(ts_code)
     if code.startswith(("300", "301")):
         return BOARD_BENCHMARK_CHINEXT
-    if code.startswith("688"):
+    if code.startswith(("688", "689")):
         return BOARD_BENCHMARK_STAR
     return default_index
 
