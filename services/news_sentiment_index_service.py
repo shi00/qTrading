@@ -76,6 +76,8 @@ class DailySentimentPoint:
 
     ``truncated``（D5-05）：当日样本来自命中查询硬上限的快讯窗口，样本可能不完整；
     消费方须显式呈现"覆盖被截断"，不得按完整样本解读（R21：不伪装完整）。
+    ``unscored_count``（D5-03）：当日归属但未完成情绪打分的文档数（聚合层已排除），
+    消费方须如实呈现"有文档但未评分"，不得把缺失指数伪装成"无新闻"。
     """
 
     trade_date: datetime.date
@@ -83,6 +85,7 @@ class DailySentimentPoint:
     sample_count: int
     sample_insufficient: bool
     truncated: bool = False
+    unscored_count: int = 0
 
 
 def _is_finite_number(value: object) -> bool:
@@ -150,6 +153,7 @@ def aggregate_daily(
 
     聚合口径：
     - 只统计 score 与 conf 均为有限数值的行（R21：缺失/NaN 不计入、不伪装）；
+      未评分行按交易日归属计入 ``unscored_count``（D5-03，暴露覆盖缺口）；
     - S = Σ(score×conf×w)/Σ(conf×w)；n=0 或分母 ≤ 0（conf 全 0）→ index=None；
     - n < 3 标 ``sample_insufficient``（index 仍给出，展示层标注样本不足）；
     - 归属（R24）：:func:`assign_trade_day`；日历不可得的行丢弃（debug 记数）；
@@ -168,14 +172,13 @@ def aggregate_daily(
         as_of_cst = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=CST_TZ)
         anchor_day = assign_trade_day(to_utc_for_db(as_of_cst), ordered)
 
-    # 桶：trade_date -> [(score, conf, 有效权重)]
+    # 桶：trade_date -> [(score, conf, 有效权重)]；未评分行按日计数（D5-03 覆盖缺口）。
     buckets: dict[datetime.date, list[tuple[float, float, float]]] = defaultdict(list)
+    unscored_counts: dict[datetime.date, int] = defaultdict(int)
     dropped_unassigned = 0
     for row in rows:
         score = row.get("sentiment_score")
         conf = row.get("sentiment_conf")
-        if not _is_finite_number(score) or not _is_finite_number(conf):
-            continue  # R21：缺失/非有限不计入、不伪装
         publish_utc = row.get("publish_time")
         publish_cst = from_utc_to_cst(publish_utc) if publish_utc is not None else None
         if publish_cst is None:
@@ -186,6 +189,9 @@ def aggregate_daily(
         assigned = assign_trade_day(publish_utc, ordered)
         if assigned is None:
             dropped_unassigned += 1
+            continue
+        if not _is_finite_number(score) or not _is_finite_number(conf):
+            unscored_counts[assigned] += 1  # R21：不计入指数，但如实计入覆盖缺口
             continue
         weight = SOURCE_WEIGHTS.get(row.get("source_kind") or "", _UNKNOWN_SOURCE_WEIGHT)
         if anchor_day is not None and as_of_cst is not None and assigned == anchor_day:
@@ -221,6 +227,7 @@ def aggregate_daily(
                 sample_count=n,
                 sample_insufficient=index is not None and n < MIN_SAMPLE_COUNT,
                 truncated=truncated,
+                unscored_count=unscored_counts.get(day, 0),
             )
         )
     return points

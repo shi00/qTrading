@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import datetime
 import logging
+import typing
 
 from services.news_sentiment_index_service import NewsSentimentIndexService
 from ui.viewmodels import Message
@@ -59,6 +60,7 @@ def _to_point(dp) -> SentimentDayPoint:
         sample_count=dp.sample_count,
         sample_insufficient=dp.sample_insufficient,
         truncated=getattr(dp, "truncated", False),
+        unscored_count=getattr(dp, "unscored_count", 0),
     )
 
 
@@ -84,10 +86,18 @@ def _rows_to_news_items(rows: list[dict]) -> tuple[SentimentNewsItem, ...]:
 class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
     """新闻情绪指数 ViewModel（可注入服务，非单例；构造注入便于测试隔离，R7）。"""
 
-    def __init__(self, service: NewsSentimentIndexService | None = None, days: int = 7) -> None:
+    def __init__(
+        self,
+        service: NewsSentimentIndexService | None = None,
+        days: int = 7,
+        scoring_service: typing.Any = None,
+    ) -> None:
         # R16：不在 __init__ 同步构造注册单例（UI handler 路径）；service 惰性到
         # 异步任务体内首次使用时构造（DCL 幂等、无 IO，非事件处理器同步段）。
         self._service: NewsSentimentIndexService | None = service
+        # D5-03：后台文档打分完成事件源（惰性订阅，见 _ensure_scoring_subscription）。
+        self._scoring_service: typing.Any = scoring_service
+        self._scoring_listener: typing.Callable[[frozenset[str]], None] | None = None
         self._days = days
         self._state = SentimentIndexState(days=days)
         self._init_mixin_fields()
@@ -155,9 +165,55 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
         self._cancel_detail()
 
     def dispose(self) -> None:
-        """卸载资源：取消在途任务并清理（MVVM 生命周期）。"""
+        """卸载资源：取消在途任务、退订打分完成事件并清理（MVVM 生命周期）。"""
         self.cancel()
+        self._unsubscribe_scoring()
         super().dispose()
+
+    # ------------------------------------------------------------------
+    # D5-03：后台打分完成 → 刷新当前股票情绪指数
+    # ------------------------------------------------------------------
+
+    def _ensure_scoring_subscription(self) -> None:
+        """惰性订阅打分完成事件（仅在异步任务体内调用，避免 UI handler 构造注册单例）。"""
+        if self._scoring_listener is not None:
+            return
+        try:
+            if self._scoring_service is None:
+                from services.news_document_scoring_service import (  # lazy-import: 同层服务延迟加载
+                    NewsDocumentScoringService,
+                )
+
+                self._scoring_service = NewsDocumentScoringService()
+            listener = self._on_documents_scored
+            self._scoring_service.add_listener(listener)
+            self._scoring_listener = listener
+        except Exception as e:
+            # 订阅失败不影响指数加载（仅失去自动刷新能力），显式记录不伪装。
+            logger.warning("[SentimentIndexVM] subscribe scoring events failed: %s", DataSanitizer.sanitize_error(e))
+
+    def _unsubscribe_scoring(self) -> None:
+        listener = self._scoring_listener
+        self._scoring_listener = None
+        if listener is None or self._scoring_service is None:
+            return
+        try:
+            self._scoring_service.remove_listener(listener)
+        except Exception as e:
+            logger.debug("[SentimentIndexVM] unsubscribe scoring events failed: %s", DataSanitizer.sanitize_error(e))
+
+    def _on_documents_scored(self, ts_codes: frozenset[str]) -> None:
+        """打分回填完成：当前股票命中则重载指数（不切回 loading，避免面板闪烁）。"""
+        ts_code = self._state.ts_code
+        if not ts_code or ts_code not in ts_codes or self._state.phase != PHASE_READY:
+            return
+        loop = self._get_loop_or_none()
+        if loop is None:
+            return
+        self._cancel_index()
+        task = loop.create_task(self._load_index_task(ts_code, self._state.stock_name))
+        self._index_task = task
+        task.add_done_callback(self._on_task_done)
 
     # ------------------------------------------------------------------
     # 内部异步任务（子任务，R2：CancelledError 一律 raise）
@@ -165,6 +221,7 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
 
     async def _load_index_task(self, ts_code: str, stock_name: str) -> None:
         """指数加载子任务（loading → ready/error）。"""
+        self._ensure_scoring_subscription()
         try:
             points = await self._require_service().get_stock_daily_index(
                 ts_code, stock_name or None, days=self._days, as_of=None

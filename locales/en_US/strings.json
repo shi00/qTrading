@@ -2860,6 +2860,8 @@
     "sentiment_index_insufficient": "Low sample ({count} items)",
     "sentiment_index_day_news_title": "News on {date}",
     "sentiment_index_no_news": "No scored news on that day",
+    "sentiment_index_unscored": "{count} news item(s) not yet scored; excluded from the index",
+    "sentiment_index_unscored_only": "{count} news item(s) on that day are not yet scored (index unavailable)",
     "sentiment_index_score_label": "Score",
     "sentiment_index_conf_label": "Confidence",
     "sentiment_index_latest": "7d sentiment {value} ({count} items)",
