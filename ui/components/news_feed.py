@@ -36,6 +36,7 @@ from ui.viewmodels.multi_subject_research_view_model import (
     SubjectCandidate,
 )
 from ui.components.multi_subject_research_panel import MultiSubjectResearchPanel
+from utils.config_models import NEWS_CATEGORY_MAP
 from utils.time_utils import from_utc_to_cst, get_now
 
 # 情感着色数据源：入库 ``market_news.sentiment``（见 ``NewsRow.sentiment``），
@@ -77,17 +78,189 @@ def _sentiment_style(sentiment: str | None) -> str:
     return "neutral"
 
 
+# D5-07：标签持久化格式 `<emoji>|<category_code>`（services 层产出，语言无关）。
+# 渲染层按当前 locale 翻译分类码；规则回退码带 `rule:` 前缀（仅溯源，不影响展示）。
+_NEWS_TAG_SEPARATOR = "|"
+_NEWS_TAG_RULE_PREFIX = "rule:"
+_L2_TO_L1: dict[str, str] = {
+    l2_code: l1_code for l1_code, l2_codes in NEWS_CATEGORY_MAP.items() for l2_code in l2_codes
+}
+
+# 存量数据兼容（冻结别名，不随 locale 文案漂移）：旧实现把本地化展示文本写进
+# tags，新实现只写分类码；以下表把历史中文/英文标签映射回语言无关分类码/标签键。
+_LEGACY_TAG_KEY_BY_TOKEN: dict[str, str] = {
+    "policy": "tag_policy",
+    "政策": "tag_policy",
+    "global": "tag_global",
+    "外盘": "tag_global",
+    "macro": "tag_macro",
+    "宏观": "tag_macro",
+    "stock": "tag_stock",
+    "个股": "tag_stock",
+    "market": "tag_market",
+    "市场": "tag_market",
+    "international": "tag_international",
+    "国际": "tag_international",
+    "intl": "tag_international",
+}
+_LEGACY_L1_DISPLAY_TO_CODE: dict[str, str] = {
+    "金融核心": "finance",
+    "Finance": "finance",
+    "宏观经济": "macro_economy",
+    "Macro Economy": "macro_economy",
+    "国际地缘": "geopolitics",
+    "Geopolitics": "geopolitics",
+    "行业产业": "industry",
+    "Industry": "industry",
+    "其他人文": "other",
+    "Other": "other",
+}
+_LEGACY_L2_DISPLAY_TO_CODE: dict[str, str] = {
+    "A股市场": "finance.a_stock",
+    "A-Share Market": "finance.a_stock",
+    "港美股": "finance.hk_us",
+    "HK & US Markets": "finance.hk_us",
+    "期货市场": "finance.futures",
+    "Futures": "finance.futures",
+    "贵金属": "finance.precious_metals",
+    "Precious Metals": "finance.precious_metals",
+    "外汇市场": "finance.forex",
+    "Forex": "finance.forex",
+    "宏观政策": "finance.macro_policy",
+    "Macro Policy": "finance.macro_policy",
+    "宏观数据": "macro_economy.macro_data",
+    "Macro Data": "macro_economy.macro_data",
+    "财政政策": "macro_economy.fiscal_policy",
+    "Fiscal Policy": "macro_economy.fiscal_policy",
+    "国际宏观": "macro_economy.intl_macro",
+    "Intl Macro": "macro_economy.intl_macro",
+    "冲突与博弈": "geopolitics.conflict",
+    "Conflict & Game": "geopolitics.conflict",
+    "能源格局": "geopolitics.energy",
+    "Energy Landscape": "geopolitics.energy",
+    "科技板块": "industry.tech",
+    "Tech Sector": "industry.tech",
+    "消费板块": "industry.consumer",
+    "Consumer Sector": "industry.consumer",
+    "能源板块": "industry.energy_sector",
+    "Energy Sector": "industry.energy_sector",
+    "金融板块": "industry.financial_sector",
+    "Financial Sector": "industry.financial_sector",
+    "民生": "other.livelihood",
+    "Livelihood": "other.livelihood",
+    "娱乐": "other.entertainment",
+    "Entertainment": "other.entertainment",
+}
+_LEGACY_TAG_KEY_CASEFOLD: dict[str, str] = {k.casefold(): v for k, v in _LEGACY_TAG_KEY_BY_TOKEN.items()}
+_LEGACY_L1_CASEFOLD: dict[str, str] = {k.casefold(): v for k, v in _LEGACY_L1_DISPLAY_TO_CODE.items()}
+_LEGACY_L2_CASEFOLD: dict[str, str] = {k.casefold(): v for k, v in _LEGACY_L2_DISPLAY_TO_CODE.items()}
+
+# 旧实现把分类失败的伪标签数值/兜底文案直接落库（如 ``unknown`` / ``News`` / ``资讯``）。
+# 这些值不携带任何分类信息，按 R21 视为缺失，渲染时抑制而不是继续展示。
+_LEGACY_PSEUDO_TAGS: frozenset[str] = frozenset({"unknown", "news", "资讯"})
+
+
 def _translate_tag(raw_tag: str) -> str:
-    """Translate tag using I18n with fallback."""
+    """Translate stored tag to the current locale at render time.
+
+    新格式 ``<emoji>|<code>`` 按分类码翻译；存量本地化文本（含旧模板包裹形式）
+    经冻结别名表映射回分类码后重译，历史数据不改写。未知标签原样返回。
+    """
     if not raw_tag:
         return ""
     tags = [t.strip() for t in raw_tag.split(",") if t.strip()]
-    translated_parts = []
-    for t in tags:
-        tk = f"tag_{t.lower()}"
-        tv = I18n.get(tk, default=t)
-        translated_parts.append(tv)
-    return ",".join(translated_parts) if translated_parts else raw_tag
+    translated_parts = [rendered for t in tags if (rendered := _render_tag_token(t))]
+    return ",".join(translated_parts)
+
+
+def _render_tag_token(token: str) -> str:
+    if _NEWS_TAG_SEPARATOR in token:
+        emoji, _, spec = token.partition(_NEWS_TAG_SEPARATOR)
+        code = spec.strip()
+        if code.startswith(_NEWS_TAG_RULE_PREFIX):
+            code = code[len(_NEWS_TAG_RULE_PREFIX) :]
+        translated = _translate_category_code(code)
+        return _format_news_tag(emoji.strip(), translated) if translated else token
+
+    inner = _strip_tag_delimiters(token)
+    if inner.casefold() in _LEGACY_PSEUDO_TAGS:
+        return ""
+    tag_key = _LEGACY_TAG_KEY_CASEFOLD.get(inner.casefold())
+    if tag_key is not None:
+        return I18n.get(tag_key)
+
+    # 旧模板串：`<emoji> <本地化分类>`（emoji 与分类之间以空白分隔）
+    head, sep, tail = inner.partition(" ")
+    if sep:
+        tail = tail.strip()
+        if tail.casefold() in _LEGACY_PSEUDO_TAGS:
+            return ""
+        tail_key = _LEGACY_TAG_KEY_CASEFOLD.get(tail.casefold())
+        if tail_key is not None:
+            return _format_news_tag(head.strip(), I18n.get(tail_key))
+        code = _legacy_category_code(tail)
+        translated = _translate_category_code(code) if code else ""
+        if translated:
+            return _format_news_tag(head.strip(), translated)
+
+    code = _legacy_category_code(inner)
+    translated = _translate_category_code(code) if code else ""
+    if translated:
+        # 带旧模板括号的历史串补回本地化模板；纯分类文本只做翻译
+        return _format_news_tag("", translated) if inner != token else translated
+    return token
+
+
+def _strip_tag_delimiters(token: str) -> str:
+    if len(token) >= 2 and ((token[0] == "【" and token[-1] == "】") or (token[0] == "[" and token[-1] == "]")):
+        return token[1:-1].strip()
+    return token
+
+
+def _legacy_category_code(text: str) -> str | None:
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    direct = _LEGACY_L1_CASEFOLD.get(cleaned.casefold())
+    if direct is not None:
+        return direct
+    for l1_display, l1_code in _LEGACY_L1_DISPLAY_TO_CODE.items():
+        prefix = f"{l1_display}-"
+        if cleaned.casefold().startswith(prefix.casefold()):
+            remainder = cleaned[len(prefix) :].strip()
+            return _LEGACY_L2_CASEFOLD.get(remainder.casefold(), l1_code)
+    return _LEGACY_L2_CASEFOLD.get(cleaned.casefold())
+
+
+def _translate_category_code(code: str) -> str:
+    l1_code, _, l2_code = code.partition(".")
+    if l1_code in NEWS_CATEGORY_MAP:
+        translated_l1 = I18n.get(f"news_l1_{l1_code}", default=l1_code)
+        if not l2_code:
+            return translated_l1
+        if l2_code in NEWS_CATEGORY_MAP[l1_code]:
+            return f"{translated_l1}-{I18n.get(f'news_l2_{l2_code}', default=l2_code)}"
+        # 归属不一致（如旧映射把 macro_policy 记到 macro_economy）：以 L2 的实际归属为准。
+        owner = _L2_TO_L1.get(l2_code)
+        if owner is not None:
+            translated_owner = I18n.get(f"news_l1_{owner}", default=owner)
+            return f"{translated_owner}-{I18n.get(f'news_l2_{l2_code}', default=l2_code)}"
+        return translated_l1
+    if code and code in _L2_TO_L1:
+        return I18n.get(f"news_l2_{code}", default=code)
+    return ""
+
+
+def _format_news_tag(emoji: str, category: str) -> str:
+    """按当前 locale 组装标签；emoji 缺失（空串）时退化为纯分类文本模板。
+
+    emoji 仅来自持久化数据（新格式 ``<emoji>|<code>`` 或存量标签），源码不提供
+    兜底 emoji（P2-7：UI 源码禁止 emoji/dingbat 字面量）。
+    """
+    emoji = emoji.strip()
+    if emoji:
+        return I18n.get("news_tag_format", emoji=emoji, category=category)
+    return I18n.get("news_tag_format_text_only", category=category)
 
 
 def _translate_title_code(code: str) -> str:

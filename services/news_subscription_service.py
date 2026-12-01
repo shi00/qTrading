@@ -11,8 +11,8 @@ import threading
 import typing
 from collections import OrderedDict
 
-from core.i18n import I18n
 from utils.config_handler import ConfigHandler
+from utils.config_models import NEWS_CATEGORY_MAP
 from utils.error_classifier import classify_error, classify_severity
 from utils.log_decorators import PerfThreshold, log_async_operation
 from utils.loop_local import del_loop_local, get_loop_local
@@ -67,6 +67,86 @@ class _Unset:
 
 
 _AI_RESULT_UNSET: typing.Final[_Unset] = _Unset()
+
+# D5-07：标签持久化格式与分类码词表（语言无关，与 news_classifier 的
+# NEWS_CATEGORY_MAP L1/L2 码对齐）。服务层只落库 ``<emoji>|<code>``，
+# 由 UI 渲染层按当前 locale 翻译（禁止在本层调用 I18n.get 产生持久化文本）。
+_NEWS_TAG_SEPARATOR: typing.Final[str] = "|"
+_NEWS_TAG_RULE_PREFIX: typing.Final[str] = "rule:"
+_L2_TO_L1: typing.Final[dict[str, str]] = {
+    l2_code: l1_code for l1_code, l2_codes in NEWS_CATEGORY_MAP.items() for l2_code in l2_codes
+}
+
+# 关键词规则回退：命中即产出带 ``rule:`` 前缀的语言无关分类码（明确回退标识）。
+# 分类码与 AI 路径同形（``L1.L2``，取自 NEWS_CATEGORY_MAP），UI 渲染为对应 locale 文案。
+_NEWS_RULE_TAGS: typing.Final[tuple[tuple[tuple[str, ...], str, str], ...]] = (
+    (("央行", "证监会", "国务院", "财政部", "政策", "立案", "违规"), "finance.macro_policy", "🏛️"),
+    (("美联储", "欧佩克", "纳斯达克", "汇率", "外盘", "美元"), "macro_economy.intl_macro", "🌍"),
+    (("GDP", "CPI", "PPI", "PMI", "社融", "通胀"), "macro_economy.macro_data", "📈"),
+)
+
+
+def _coerce_ai_category_code(ai_result: dict | None) -> str | None:
+    """D5-07：从 classify_news 结果提取语言无关分类码（纯函数）。
+
+    与 :func:`_coerce_llm_sentiment` 同一守卫范式：``error`` 键或
+    ``category`` 缺失/空/``unknown`` 一律视为分类未完成（旧链与新链失败出口
+    返回非空字典，不能按真值判成功）。成功时优先使用原始 ``category_L1`` /
+    ``category_L2`` 码（``_parse_news_result`` 只改写 ``category`` 展示文本，
+    不改写码），并复用 classifier 的错位纠正/L2 反推语义。无合法码返回 ``None``。
+    """
+    if not isinstance(ai_result, dict) or not ai_result:
+        return None
+    if "error" in ai_result:
+        return None
+    category = ai_result.get("category")
+    if not isinstance(category, str) or not category.strip() or category.strip().lower() == "unknown":
+        return None
+
+    l1_code = str(ai_result.get("category_L1") or "").strip().lower()
+    l2_code = str(ai_result.get("category_L2") or "").strip().lower()
+    is_valid_l1 = l1_code in NEWS_CATEGORY_MAP
+    is_valid_l2 = l2_code in _L2_TO_L1
+    # 错位纠正：AI 把 L2 放到 L1 位置（与 news_classifier._parse_news_result 对齐）
+    if l1_code and l1_code in _L2_TO_L1 and not is_valid_l1:
+        if not l2_code:
+            l2_code = l1_code
+        l1_code = _L2_TO_L1[l1_code]
+        is_valid_l1 = True
+        is_valid_l2 = l2_code in _L2_TO_L1
+    # L2 推导 L1：L1 彻底错乱但 L2 合法
+    if is_valid_l2 and not is_valid_l1:
+        l1_code = _L2_TO_L1[l2_code]
+        is_valid_l1 = True
+    if not is_valid_l1:
+        fallback = category.strip().lower()
+        if fallback in NEWS_CATEGORY_MAP:
+            l1_code, l2_code = fallback, ""
+        elif fallback in _L2_TO_L1:
+            l1_code, l2_code = _L2_TO_L1[fallback], fallback
+        else:
+            return None
+    if not l2_code:
+        return l1_code
+    if l2_code not in NEWS_CATEGORY_MAP.get(l1_code, ()):
+        l2_code = ""
+    return f"{l1_code}.{l2_code}" if l2_code else l1_code
+
+
+def _coerce_ai_emoji(ai_result: dict) -> str:
+    """提取 AI 返回的裸 emoji；缺失/非法/含分隔符时回退默认图标。"""
+    emoji = ai_result.get("emoji")
+    if isinstance(emoji, str):
+        cleaned = emoji.strip()
+        if cleaned and _NEWS_TAG_SEPARATOR not in cleaned and "," not in cleaned:
+            return cleaned
+    return "📰"
+
+
+def _build_persisted_tag(emoji: str, category_code: str, *, rule_fallback: bool = False) -> str:
+    """构造语言无关的持久化标签：``<emoji>|<code>``（规则回退加 ``rule:`` 前缀）。"""
+    prefix = _NEWS_TAG_RULE_PREFIX if rule_fallback else ""
+    return f"{emoji}{_NEWS_TAG_SEPARATOR}{prefix}{category_code}"
 
 
 def _coerce_llm_sentiment(ai_result: dict | None) -> str | None:
@@ -668,30 +748,29 @@ class NewsSubscriptionService:
         S4（s4_plan §2.2）：入参三态区分「尚未调用」与「已调用无结果」——
         不传（哨兵）→ 内部单次调用 classify_news；显式 ``None`` → 已调用无
         结果，直接规则回退（规则 tags 不是模型成功证据，不重复请求）。
+
+        D5-07：分类失败字典（``error`` 键 / ``category`` 缺失或 ``unknown``）不得按
+        真值判成功；本方法只产出语言无关标签 ``<emoji>|<code>``（规则回退加
+        ``rule:`` 前缀），由 UI 按 locale 渲染。规则均未命中返回空串（R21：不落
+        伪标签 ``unknown``）；本层禁止调用 ``I18n.get`` 产生持久化文本。
         """
         clean_content = content.strip()
-        tag = ""
 
         # Try AI Classification first (caller-provided result wins; else fetch once)
         if isinstance(ai_result, _Unset):
             fetched = await self._classify_news_safe(clean_content)
         else:
             fetched = ai_result
-        if fetched:
-            emoji = fetched.get("emoji", "[NEWS]")
-            category = fetched.get("category", "News")
 
-            tag = I18n.get("news_tag_format", emoji=emoji, category=category)
-            return tag
+        if isinstance(fetched, dict):
+            category_code = _coerce_ai_category_code(fetched)
+            if category_code is not None:
+                return _build_persisted_tag(_coerce_ai_emoji(fetched), category_code)
 
-        if any(k in clean_content for k in ["央行", "证监会", "国务院", "财政部", "政策", "立案", "违规"]):
-            tag = I18n.get("news_tag_format", emoji="🏛️", category=I18n.get("tag_policy"))
-        elif any(k in clean_content for k in ["美联储", "欧佩克", "纳斯达克", "汇率", "外盘", "美元"]):
-            tag = I18n.get("news_tag_format", emoji="🌍", category=I18n.get("tag_global"))
-        elif any(k in clean_content for k in ["GDP", "CPI", "PPI", "PMI", "社融", "通胀"]):
-            tag = I18n.get("news_tag_format", emoji="📈", category=I18n.get("tag_macro"))
-
-        return tag
+        for keywords, rule_code, rule_emoji in _NEWS_RULE_TAGS:
+            if any(keyword in clean_content for keyword in keywords):
+                return _build_persisted_tag(rule_emoji, rule_code, rule_fallback=True)
+        return ""
 
     @log_async_operation(threshold_ms=PerfThreshold.AI_INFERENCE)
     async def _score_sentiment_result(self, content: str, llm_fallback: str | None = None) -> dict:
