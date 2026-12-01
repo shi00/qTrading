@@ -1158,8 +1158,8 @@ def _coverage_gap_controls(alpha: object, avg_daily_count: float) -> list[ft.Con
 def _build_review_stats_section(strategy_stats: tuple[StrategyStatRow, ...]) -> ft.Control:
     """history 侧栏「策略汇总」展开区 (UX-05, T4)。
 
-    按 (strategy_name, benchmark_code) 分组: 行内主指标 = T+1 Alpha / CI / 日序列 N +
-    胜率独立 N 角标 + 日均纳入股票数; T+5 为折叠内容并标注「无超额基准」; 基准未知组与
+    按 (strategy_name, benchmark_code) 分组: 行内主指标 = T+5 Alpha / CI / 日序列 N +
+    胜率独立 N 角标 + 日均纳入股票数; 折叠内容含 T+1/T+5 原始收益 (未计算 T+1 超额); 基准未知组与
     可比组强视觉分隔 (四审 L3)。纯声明式 (props 派生自 state.strategy_stats), 不持业务状态 (§3.2)。
     """
     tiles: list[ft.Control] = []
@@ -1210,8 +1210,13 @@ def _build_review_stats_section(strategy_stats: tuple[StrategyStatRow, ...]) -> 
         details.extend(_coverage_gap_controls(row.alpha, row.avg_daily_count))
         details.append(
             ft.Text(
-                f"{I18n.get('review_stats_t5')}: {_format_pct(row.t5.mean)} "
-                f"({I18n.get('review_stats_no_excess_benchmark')})",
+                f"{I18n.get('review_stats_t1')}: {_format_pct(row.t1.mean)} ({I18n.get('review_stats_t1_no_excess')})",
+                size=AppStyles.FONT_SIZE_CAPTION,
+            )
+        )
+        details.append(
+            ft.Text(
+                f"{I18n.get('review_stats_t5')}: {_format_pct(row.t5.mean)}",
                 size=AppStyles.FONT_SIZE_CAPTION,
             )
         )
@@ -1320,8 +1325,12 @@ def _build_ai_attribution_section(ai_attribution: tuple[AiAttributionRow, ...]) 
                             # 幸存者偏差放大影响，见 ADR-0009 自选择偏差与代理口径局限）。
                             *_coverage_gap_controls(row.alpha, row.avg_daily_count),
                             ft.Text(
-                                f"{I18n.get('review_stats_t5')}: {_format_pct(row.t5.mean)} "
-                                f"({I18n.get('review_stats_no_excess_benchmark')})",
+                                f"{I18n.get('review_stats_t1')}: {_format_pct(row.t1.mean)} "
+                                f"({I18n.get('review_stats_t1_no_excess')})",
+                                size=AppStyles.FONT_SIZE_CAPTION,
+                            ),
+                            ft.Text(
+                                f"{I18n.get('review_stats_t5')}: {_format_pct(row.t5.mean)}",
                                 size=AppStyles.FONT_SIZE_CAPTION,
                             ),
                         ],
