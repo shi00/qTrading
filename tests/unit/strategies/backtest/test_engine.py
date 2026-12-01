@@ -1224,6 +1224,24 @@ class TestCalcPeriodStats:
         assert result["benchmark_return"][0] is None, "基准覆盖多于策略时月度超额不可比"
         assert result["excess_return"][0] is None
 
+    def test_period_stats_empty_returns_yields_empty_frame(self):
+        """D4-05: 无交易日（策略收益为空）时不做 T0 拼接，直接返回空月度统计。"""
+        engine = self._make_engine()
+        empty = pl.Series([], dtype=pl.Float64)
+
+        result = engine._calc_period_stats(empty, empty, empty, [])
+
+        assert result.is_empty(), "无交易日不应产出任何月度行"
+        assert set(result.columns) == {
+            "year_month",
+            "monthly_return",
+            "benchmark_return",
+            "excess_return",
+            "start_nav",
+            "end_nav",
+        }, "空输入仍须保持与正常输出一致的列集"
+        assert result["monthly_return"].dtype == pl.Float64
+
     def test_period_stats_excludes_t0_benchmark_anchor(self):
         """D4-02: T0 是净值锚点（daily_return[0] 为 null），其基准当日涨跌不得计入首月乘积。"""
         engine = self._make_engine()
