@@ -192,7 +192,7 @@ class TechnicalAnalysis:
         return rsi
 
     @staticmethod
-    def analyze_rsi_oversold_features(close: pd.Series, period: int) -> dict:
+    def analyze_rsi_oversold_features(close: pd.Series, period: int, threshold: float = 30.0) -> dict:
         """
         分析 RSI 超卖特征，用于判断"黄金坑" vs "价值陷阱"。
 
@@ -200,36 +200,53 @@ class TechnicalAnalysis:
         （与 ``calculate_rsi_pandas`` / ``get_rsi_expr`` 统一无入口默认值），
         避免隐式周期把「同名不同义」从下层挪到本层。
 
+        D3-06 收敛：
+        - **不在 EWM 计算前截断**：先在完整 ``close`` 序列上计算 RSI 收敛，
+          再取「最近 60 个有效非空 RSI/价格」观察窗，避免破坏 ``period * 5``
+          收敛语义、与初筛 Polars RSI 口径分裂；
+        - 超卖阈值由 ``threshold`` 驱动（默认 30.0），与用户可调
+          ``rsi_threshold`` 一致，不再硬编码 ``< 30``；
+        - 前 ``period`` 根预热期 NaN 不计入观察天数。
+
         返回三个关键特征：
         1. consecutive_oversold_days: 连续超卖天数（衡量跌势持续性）
         2. days_since_healthy: 距上次多头状态的间隔天数（恐慌速跌 vs 阴跌耗损）
         3. stagnation_detected: 是否检测到超卖钝化（价格新低但 RSI 未新低）
 
         Args:
-            close: 收盘价序列（需按时间升序排列）
+            close: 收盘价序列（需按时间升序排列，且应为可证实的复权价）
             period: RSI 周期（必须显式给定，无隐式默认）
+            threshold: 超卖阈值（默认 30.0；由调用方透传用户实际参数）
 
         Returns:
             dict 包含特征值和描述文本
         """
-        lookback_days = max(60, period + 20)
-        if close is not None and len(close) > lookback_days:
-            close = close.tail(lookback_days)
+        insufficient = {
+            "consecutive_oversold_days": 0,
+            "days_since_healthy": None,
+            "stagnation_detected": False,
+            "feature_text": "RSI 状态: 最近历史数据不足，暂不解读超卖形态",
+        }
+        if close is None or len(close) < period + 1:
+            return insufficient
 
+        # 1) 在完整序列上计算 RSI（不预截断，保证 EWM 收敛窗口与初筛一致）
         rsi = TechnicalAnalysis.calculate_rsi_pandas(close, period)
+        if rsi.empty:
+            return insufficient
 
-        if rsi.empty or close is None or len(close) < max(20, period + 6):
-            return {
-                "consecutive_oversold_days": 0,
-                "days_since_healthy": None,
-                "stagnation_detected": False,
-                "feature_text": "RSI 状态: 最近历史数据不足，暂不解读超卖形态",
-            }
+        # 2) 有效非空 RSI 与价格按位置对齐，仅取最近 60 个有效交易日观察窗
+        valid_positions = np.flatnonzero(rsi.notna().to_numpy())
+        if len(valid_positions) < max(20, period + 6):
+            return insufficient
+        window_positions = valid_positions[-60:]
+        window_rsi = rsi.iloc[window_positions]
+        window_close = close.iloc[window_positions]
 
-        current_rsi = rsi.iloc[-1]
+        current_rsi = window_rsi.iloc[-1]
 
         consecutive_days = 0
-        oversold_mask = rsi < 30
+        oversold_mask = window_rsi < threshold
         if oversold_mask.iloc[-1]:
             for i in range(len(oversold_mask) - 1, -1, -1):
                 if oversold_mask.iloc[i]:
@@ -237,17 +254,17 @@ class TechnicalAnalysis:
                 else:
                     break
 
-        healthy_mask = rsi > 50
+        healthy_mask = window_rsi > 50
         days_since_healthy = None
-        if healthy_mask.any():
-            last_healthy_idx = healthy_mask[healthy_mask].index[-1]
-            days_since_healthy = len(rsi) - rsi.index.get_loc(last_healthy_idx) - 1  # type: ignore[union-attr]
+        healthy_positions = np.flatnonzero(healthy_mask.to_numpy())
+        if len(healthy_positions):
+            days_since_healthy = len(window_rsi) - int(healthy_positions[-1]) - 1
 
         stagnation_detected = False
-        recent_window = min(len(rsi), 20)
+        recent_window = min(len(window_rsi), 20)
         if recent_window >= 20:
-            recent_close = close.tail(recent_window)
-            recent_rsi = rsi.tail(recent_window)
+            recent_close = window_close.tail(recent_window)
+            recent_rsi = window_rsi.tail(recent_window)
 
             is_price_new_low = recent_close.iloc[-1] <= recent_close.iloc[:-1].min()
 
@@ -256,7 +273,7 @@ class TechnicalAnalysis:
                 rsi_deviation_pct = (current_rsi - rsi_min) / rsi_min * 100
                 stagnation_detected = is_price_new_low and (rsi_deviation_pct > 5)
 
-        healthy_text = f"近{len(rsi)}日内未回到多头状态(>50)"
+        healthy_text = f"近{len(window_rsi)}日内未回到多头状态(>50)"
         panic_str = ""
         if days_since_healthy is not None:
             panic_str = I18n.get("ai_panic_drop") if days_since_healthy <= 8 else I18n.get("ai_slow_decay")
@@ -264,7 +281,9 @@ class TechnicalAnalysis:
 
         stagnation_str = I18n.get("ai_rsi_oversold_stagnation") if stagnation_detected else ""
 
-        feature_text = f"近{len(rsi)}日观察: 已连续 {consecutive_days} 天处于超卖(<30)；{healthy_text}"
+        feature_text = (
+            f"近{len(window_rsi)}日观察: 已连续 {consecutive_days} 天处于超卖(<{threshold:g})；{healthy_text}"
+        )
         if stagnation_str:
             feature_text += f" {stagnation_str}"
 

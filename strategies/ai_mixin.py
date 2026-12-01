@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from cachetools import TTLCache
 
+import numpy as np
 import pandas as pd
 
 from core.i18n import I18n, Message
@@ -49,6 +50,7 @@ from utils.config_handler import ConfigHandler
 from utils.egress_ack import collect_cloud_ack_providers
 from utils.error_classifier import classify_severity, log_classified
 from utils.log_decorators import PerfThreshold, log_async_operation
+from utils.qfq import qfq_ratio_series, qfq_series_status
 from utils.sanitizers import DataSanitizer
 from utils.technical_analysis import TechnicalAnalysis
 from utils.time_utils import get_now, to_yyyymmdd_str
@@ -1942,15 +1944,44 @@ class AIStrategyMixin:
             tech_structure = _compute_technical_structure(history_df, vol_ratio_threshold=vol_ratio_threshold)
             tech_context.update(tech_structure)
 
-            # 2c. RSI Oversold Features (for oversold strategy enhancement)
-            if history_df is not None and not history_df.empty and len(history_df) >= 30:
+            # 2c. RSI Oversold Features —— 仅在可证实复权价与收敛窗口下计算（D3-06 / R21）
+            if history_df is not None and not history_df.empty:
+                rsi_period = int(row.get("_rsi_period", 14))
+                rsi_threshold = float(row.get("_rsi_threshold", 30.0))
                 df_sorted = history_df.sort_values("trade_date", ascending=True)
-                rsi_period = row.get("_rsi_period", 14)
-                rsi_features = TechnicalAnalysis.analyze_rsi_oversold_features(df_sorted["close"], period=rsi_period)
-                row["_rsi_feature_text"] = rsi_features.get("feature_text", "")
-                row["_rsi_consecutive_days"] = rsi_features.get("consecutive_oversold_days", 0)
-                row["_rsi_days_since_healthy"] = rsi_features.get("days_since_healthy")
-                row["_rsi_stagnation"] = rsi_features.get("stagnation_detected", False)
+                qfq_close: pd.Series | None = None
+                _skip_reason: str | None = None
+                if "adj_factor" not in df_sorted.columns:
+                    _skip_reason = "复权因子缺失"
+                elif len(df_sorted) < rsi_period * 5:
+                    _skip_reason = "未达 RSI 收敛窗口(period*5)"
+                else:
+                    adj = pd.to_numeric(df_sorted["adj_factor"], errors="coerce")
+                    if adj.isna().any() or not np.isfinite(adj.to_numpy(dtype=float)).all() or (adj <= 0).any():
+                        _skip_reason = "复权因子不可信(空/非有限/非正)"
+                    else:
+                        qfq_status = qfq_series_status(adj)
+                        if qfq_status == "identity":
+                            qfq_close = df_sorted["close"].astype(float)
+                        elif qfq_status == "adjusted":
+                            qfq_ratio = qfq_ratio_series(adj)
+                            if qfq_ratio is None:
+                                _skip_reason = "复权因子不可用"
+                            else:
+                                qfq_close = df_sorted["close"].astype(float) * qfq_ratio
+                        else:
+                            _skip_reason = "复权因子未知"
+                if _skip_reason is None and qfq_close is not None:
+                    rsi_features = TechnicalAnalysis.analyze_rsi_oversold_features(
+                        qfq_close, period=rsi_period, threshold=rsi_threshold
+                    )
+                    row["_rsi_feature_text"] = rsi_features.get("feature_text", "")
+                    row["_rsi_consecutive_days"] = rsi_features.get("consecutive_oversold_days", 0)
+                    row["_rsi_days_since_healthy"] = rsi_features.get("days_since_healthy")
+                    row["_rsi_stagnation"] = rsi_features.get("stagnation_detected", False)
+                else:
+                    # 跳过并标注；含「历史数据不足」以便 OversoldStrategy.get_ai_context 抑制该段
+                    row["_rsi_feature_text"] = f"RSI 状态: 历史数据不足（{_skip_reason}），暂不解读超卖形态"
             else:
                 row["_rsi_feature_text"] = ""
 
