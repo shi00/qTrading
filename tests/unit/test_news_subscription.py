@@ -394,10 +394,16 @@ class TestNewsSubscriptionServiceGenerateTags:
     async def test_ai_tagging_success(self, mock_ai_cls, mock_cache_cls):
         svc = NewsSubscriptionService()
         svc.ai_client = MagicMock()
-        svc.ai_client.classify_news = AsyncMock(return_value={"emoji": "[TEST]", "category": "Policy"})
-        with patch("core.i18n.I18n.get", return_value="政策"):
-            result = await svc._generate_tags("央行发布新政策")
-            assert "政策" in result
+        svc.ai_client.classify_news = AsyncMock(
+            return_value={
+                "emoji": "[TEST]",
+                "category": "Policy",
+                "category_L1": "finance",
+                "category_L2": "macro_policy",
+            }
+        )
+        result = await svc._generate_tags("央行发布新政策")
+        assert result == "[TEST]|finance.macro_policy"
 
     @pytest.mark.asyncio
     @patch("services.news_subscription_service.CacheManager")
@@ -406,9 +412,8 @@ class TestNewsSubscriptionServiceGenerateTags:
         svc = NewsSubscriptionService()
         svc.ai_client = MagicMock()
         svc.ai_client.classify_news = AsyncMock(side_effect=Exception("AI error"))
-        with patch("core.i18n.I18n.get", return_value="政策"):
-            result = await svc._generate_tags("央行发布新政策")
-            assert len(result) > 0
+        result = await svc._generate_tags("央行发布新政策")
+        assert result == "🏛️|rule:finance.macro_policy"
 
     @pytest.mark.asyncio
     @patch("services.news_subscription_service.CacheManager")
@@ -417,9 +422,8 @@ class TestNewsSubscriptionServiceGenerateTags:
         svc = NewsSubscriptionService()
         svc.ai_client = MagicMock()
         svc.ai_client.classify_news = AsyncMock(return_value=None)
-        with patch("core.i18n.I18n.get", return_value="政策"):
-            result = await svc._generate_tags("央行发布新政策")
-            assert len(result) > 0
+        result = await svc._generate_tags("央行发布新政策")
+        assert result == "🏛️|rule:finance.macro_policy"
 
     @pytest.mark.asyncio
     @patch("services.news_subscription_service.CacheManager")
@@ -428,9 +432,8 @@ class TestNewsSubscriptionServiceGenerateTags:
         svc = NewsSubscriptionService()
         svc.ai_client = MagicMock()
         svc.ai_client.classify_news = AsyncMock(return_value=None)
-        with patch("core.i18n.I18n.get", return_value="全球"):
-            result = await svc._generate_tags("美联储加息")
-            assert len(result) > 0
+        result = await svc._generate_tags("美联储加息")
+        assert result == "🌍|rule:macro_economy.intl_macro"
 
     @pytest.mark.asyncio
     @patch("services.news_subscription_service.CacheManager")
@@ -439,9 +442,8 @@ class TestNewsSubscriptionServiceGenerateTags:
         svc = NewsSubscriptionService()
         svc.ai_client = MagicMock()
         svc.ai_client.classify_news = AsyncMock(return_value=None)
-        with patch("core.i18n.I18n.get", return_value="宏观"):
-            result = await svc._generate_tags("GDP增长超预期")
-            assert len(result) > 0
+        result = await svc._generate_tags("GDP增长超预期")
+        assert result == "📈|rule:macro_economy.macro_data"
 
     @pytest.mark.asyncio
     @patch("services.news_subscription_service.CacheManager")
