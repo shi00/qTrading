@@ -1525,6 +1525,10 @@ class DataProcessor(HealthCheckMixin, CalendarMixin):
 
         context["screening_data"] = screening_data
         context["trade_date"] = resolved_trade_date
+        # D3-07（R24）：显式历史 as-of 标记。不传 trade_date 是实盘唯一入口（决策日=最新
+        # 收盘日/当前快照）；显式传参即调用方指定历史 as-of，AI 上下文须据此禁用当前快照
+        # 维度（如 stock_concepts）并收紧学习样本成熟性判定。
+        context["is_historical_as_of"] = not is_snapshot_as_of
         diagnostics["trade_date"] = resolved_trade_date
 
         base_complete = screening_data is not None and not screening_data.empty
