@@ -224,6 +224,33 @@ def attach_top_list_column_units(df):
     return attach_column_unit_sources(df, TOP_LIST_COLUMN_UNIT_SOURCES)
 
 
+# Tushare top_inst 官方契约（doc_id=107）：buy/sell/net_buy 单位为「元」。
+# 严禁未经核实按万元标注（R20）。
+TOP_INST_AMOUNT_UNIT = "yuan"
+TOP_INST_AMOUNT_UNIT_SOURCE = {
+    "provider": "tushare.top_inst",
+    "doc_url": "https://tushare.pro/document/2?doc_id=107",
+    "doc_field": "buy/sell/net_buy",
+    "doc_description": "龙虎榜机构席位买入额/卖出额/净成交额（元）",
+}
+TOP_INST_COLUMN_UNITS = {
+    "buy": TOP_INST_AMOUNT_UNIT,
+    "sell": TOP_INST_AMOUNT_UNIT,
+    "net_buy": TOP_INST_AMOUNT_UNIT,
+}
+TOP_INST_COLUMN_UNIT_SOURCES = {
+    "buy": TOP_INST_AMOUNT_UNIT_SOURCE,
+    "sell": TOP_INST_AMOUNT_UNIT_SOURCE,
+    "net_buy": TOP_INST_AMOUNT_UNIT_SOURCE,
+}
+
+
+def attach_top_inst_column_units(df):
+    """Declare known top_inst units and their upstream documentation without changing schema."""
+    df = attach_column_units(df, TOP_INST_COLUMN_UNITS)
+    return attach_column_unit_sources(df, TOP_INST_COLUMN_UNIT_SOURCES)
+
+
 HSGT_NORTH_MONEY_UNIT = "million_cny"
 HSGT_NORTH_MONEY_UNIT_SOURCE = {
     "provider": "tushare.moneyflow_hsgt",

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import logging
 import math
+import typing
 
 import pandas as pd
 
 from core.i18n import I18n
-from data.constants import TOP_LIST_NET_AMOUNT_UNIT, get_column_unit
+from data.constants import TOP_INST_AMOUNT_UNIT, TOP_LIST_NET_AMOUNT_UNIT, get_column_unit
 from strategies.ai_context.common import _build_stale_section
 from strategies.utils import safe_float
 from utils.sanitizers import DataSanitizer
@@ -132,12 +133,50 @@ def _build_capital_flow_text(ts_code: str, prefetched: dict, labels_out: list[st
             if not stock_ti.empty:
 
                 def _format_top_inst(df: pd.DataFrame) -> str:
-                    row = df.iloc[0]
-                    net_buy = parse_optional(row.get("net_buy"))
-                    return (
-                        f"{I18n.get('ai_top_inst_yes')} ({I18n.get('ai_net_buy')}: "
-                        f"{format_optional_amount(net_buy, TOP_LIST_NET_AMOUNT_UNIT)})"
-                    )
+                    # 官方契约（tushare top_inst doc_id=107）：buy/sell/net_buy 单位为元。
+                    unit = get_column_unit(df, "net_buy", TOP_INST_AMOUNT_UNIT) or TOP_INST_AMOUNT_UNIT
+
+                    def _date_text(value: typing.Any) -> str:
+                        dt = pd.to_datetime(value, errors="coerce")
+                        return dt.strftime("%Y-%m-%d") if pd.notna(dt) else unknown
+
+                    def _side(value: typing.Any) -> tuple[int, str]:
+                        # 官方 side：0=买入金额前五席位，1=卖出金额前五席位；兼容 B/S 表述。
+                        raw = "" if pd.isna(value) else str(value).strip()
+                        if raw in ("0", "B", "b"):
+                            return 0, I18n.get("ai_side_buy")
+                        if raw in ("1", "S", "s"):
+                            return 1, I18n.get("ai_side_sell")
+                        return 2, (raw or unknown)
+
+                    # 同一交易日可能因多个上榜 reason 各自上榜，同一席位会跨 reason 重复出现；
+                    # 严禁跨 reason 直接 SUM(net_buy)（会翻倍失真），只能按 (交易日, reason)
+                    # 分组完整罗列买方/卖方席位。每条均显式标注所属交易日，历史记录不得伪装为当日。
+                    groups: dict[tuple[str, str], list[tuple[int, str]]] = {}
+                    for _, row in df.iterrows():
+                        date_text = _date_text(row.get("trade_date"))
+                        reason = "" if pd.isna(row.get("reason")) else str(row.get("reason"))
+                        side_order, side_label = _side(row.get("side"))
+                        exalter = unknown if pd.isna(row.get("exalter")) else str(row.get("exalter"))
+                        buy = parse_optional(row.get("buy"))
+                        sell = parse_optional(row.get("sell"))
+                        net_buy = parse_optional(row.get("net_buy"))
+                        seat = (
+                            f"{side_label}·{exalter} ("
+                            f"{I18n.get('ai_buy_amount')}: {format_optional_amount(buy, unit)}, "
+                            f"{I18n.get('ai_sell_amount')}: {format_optional_amount(sell, unit)}, "
+                            f"{I18n.get('ai_net_buy')}: {format_optional_amount(net_buy, unit)})"
+                        )
+                        groups.setdefault((date_text, reason), []).append((side_order, seat))
+
+                    detail_groups: list[str] = []
+                    for (date_text, reason), seats in sorted(groups.items()):
+                        header = f"{I18n.get('ai_trade_date')}: {date_text}"
+                        if reason:
+                            header += f", {I18n.get('ai_reason')}: {reason}"
+                        ordered = "; ".join(seat for _, seat in sorted(seats))
+                        detail_groups.append(f"{header} | {ordered}")
+                    return f"{I18n.get('ai_top_inst_yes')} (" + "; ".join(detail_groups) + ")"
 
                 section = _build_stale_section("top_inst", stock_ti, _format_top_inst, date_column="trade_date")
                 if section:

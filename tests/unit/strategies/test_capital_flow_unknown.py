@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from core.i18n import I18n
+from data.constants import attach_column_units
 from strategies.ai_context import _build_capital_flow_text
 
 pytestmark = pytest.mark.unit
@@ -44,7 +45,7 @@ def _text(prefetched: dict) -> str:
 
 class TestMoneyflowMissing:
     def test_all_components_missing_render_unknown(self):
-        """NaN / None / inf / 非数值：主力与全市场净流入口径全部保持未知。"""
+        """NaN / None / inf / 非数值：主力与个股全单净流入口径全部保持未知。"""
         text = _text(
             {
                 "moneyflow_df": _mf_df(
@@ -101,7 +102,7 @@ class TestMoneyflowMissing:
         )
         # 主力净额 = (100+0)-(200+0) = -100 万元
         assert f"{I18n.get('ai_main_net_inflow')}: -100.00{I18n.get('ai_unit_ten_thousand')}" in text
-        # 全市场净流入 -10000 万元 = -1 亿元
+        # 个股全单净流入 -10000 万元 = -1 亿元
         assert f"{I18n.get('ai_total_net_inflow')}: -1.00{I18n.get('ai_unit_billion')}" in text
 
 
@@ -152,7 +153,125 @@ class TestPromptPayloadNoFabricatedZero:
             }
         )
         unknown = _unknown()
-        assert text.count(unknown) == 4  # 主力净流入 / 全市场净流入 / 北向股数 / 北向比例
+        assert text.count(unknown) == 4  # 主力净流入 / 个股全单净流入 / 北向股数 / 北向比例
         assert f"0{I18n.get('ai_unit_yuan')}" not in text
         assert f"0{I18n.get('ai_shares')}" not in text
         assert "0.00%" not in text
+
+
+def _top_inst_text(df: pd.DataFrame) -> str:
+    with patch(
+        "data.external.tushare_client.TushareClient.is_api_covered_by_tier",
+        return_value=True,
+    ):
+        return _text({"top_inst_df": df})
+
+
+class TestTopInstSeatFidelity:
+    def test_seller_seats_preserved(self):
+        """同日多家机构卖方席位不得被单条 net_buy 最大的买方席位抹去（D6-07 复核关键）。"""
+        df = pd.DataFrame(
+            [
+                {
+                    "ts_code": TS_CODE,
+                    "trade_date": "2024-01-18",
+                    "exalter": "机构买方",
+                    "side": "0",
+                    "buy": 1000.0,
+                    "sell": 0.0,
+                    "net_buy": 1000.0,
+                    "reason": "日涨幅偏离值达7%",
+                },
+                {
+                    "ts_code": TS_CODE,
+                    "trade_date": "2024-01-18",
+                    "exalter": "机构卖方",
+                    "side": "1",
+                    "buy": 0.0,
+                    "sell": 2000.0,
+                    "net_buy": -2000.0,
+                    "reason": "日涨幅偏离值达7%",
+                },
+            ]
+        )
+        text = _top_inst_text(df)
+        assert I18n.get("ai_side_buy") in text
+        assert I18n.get("ai_side_sell") in text
+        assert "机构买方" in text
+        assert "机构卖方" in text
+        assert "-2000元" in text
+
+    def test_multi_reason_not_summed(self):
+        """同一席位跨多个 reason 重复出现，严禁直接 SUM(net_buy) 翻倍失真。"""
+        df = pd.DataFrame(
+            [
+                {
+                    "ts_code": TS_CODE,
+                    "trade_date": "2024-01-18",
+                    "exalter": "机构X",
+                    "side": "0",
+                    "buy": 100000000.0,
+                    "sell": 0.0,
+                    "net_buy": 100000000.0,
+                    "reason": "理由A",
+                },
+                {
+                    "ts_code": TS_CODE,
+                    "trade_date": "2024-01-18",
+                    "exalter": "机构X",
+                    "side": "0",
+                    "buy": 100000000.0,
+                    "sell": 0.0,
+                    "net_buy": 100000000.0,
+                    "reason": "理由B",
+                },
+            ]
+        )
+        text = _top_inst_text(df)
+        assert "理由A" in text
+        assert "理由B" in text
+        # 两行各自净买入 1 亿；若盲目相加会出现 2 亿
+        assert text.count(f"{I18n.get('ai_net_buy')}: 1.00{I18n.get('ai_unit_billion')}") == 2
+        assert f"2.00{I18n.get('ai_unit_billion')}" not in text
+
+    def test_net_buy_unit_is_yuan_not_wan(self):
+        """官方 top_inst 单位是元：120000000 元 = 1.2 亿，不得误标万元（R20）。"""
+        df = attach_column_units(
+            pd.DataFrame(
+                [
+                    {
+                        "ts_code": TS_CODE,
+                        "trade_date": "2024-01-18",
+                        "exalter": "机构专用",
+                        "side": "0",
+                        "buy": 120000000.0,
+                        "sell": 0.0,
+                        "net_buy": 120000000.0,
+                        "reason": "日涨幅偏离值达7%",
+                    },
+                ]
+            ),
+            {"buy": "yuan", "sell": "yuan", "net_buy": "yuan"},
+        )
+        text = _top_inst_text(df)
+        assert f"1.20{I18n.get('ai_unit_billion')}" in text
+        assert "12000.00" not in text
+
+    def test_trade_date_explicitly_labeled(self):
+        """每条记录显式标注所属交易日，历史记录不得伪装为当日。"""
+        df = pd.DataFrame(
+            [
+                {
+                    "ts_code": TS_CODE,
+                    "trade_date": "2024-01-17",
+                    "exalter": "机构专用",
+                    "side": "0",
+                    "buy": 1000.0,
+                    "sell": 0.0,
+                    "net_buy": 1000.0,
+                    "reason": "理由",
+                },
+            ]
+        )
+        text = _top_inst_text(df)
+        assert f"{I18n.get('ai_trade_date')}: 2024-01-17" in text
