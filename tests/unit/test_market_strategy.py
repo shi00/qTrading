@@ -726,7 +726,7 @@ class TestBlockTradeStrategy:
         assert result.height == 0
 
     def test_aggregate_by_ts_code_and_sort_by_discount(self) -> None:
-        """SC-04: block_trade 按单笔 amount > target 过滤, 再 group_by 聚合。
+        """SC-04/D3-05: 先按 ts_code 聚合当日总额，再按总额 > target 过滤。
         VWAP=Σamount/Σvol 用 vol 作权重（修正 amount 权重系统性偏高），列名 block_vwap；
         按折价率降序（溢价/浅折价在前，方向与过滤一致），同折价率按 amount 降序。"""
         strategy = BlockTradeStrategy()
@@ -740,8 +740,8 @@ class TestBlockTradeStrategy:
                 "close": [10.0, 15.0],
             }
         )
-        # 000001.SZ 两笔 amount=1200/1500 均 > 1000 入选, 聚合 amount=2700, vol=300;
-        # 000002.SZ amount=500 < 1000 被剔除 (单笔过滤, 非聚合后过滤)
+        # 000001.SZ 两笔 amount=1200/1500 聚合总额=2700 > 1000 入选, vol=300;
+        # 000002.SZ 总额=500 < 1000 被剔除 (聚合后判定, 非单笔过滤)
         # amount(万)=price(元)×vol(万股)：1200=12×100, 1500=7.5×200 → VWAP=2700/300=9.0
         block_df = pd.DataFrame(
             {
@@ -759,6 +759,98 @@ class TestBlockTradeStrategy:
         assert abs(result["block_vwap"].to_list()[0] - 9.0) < 1e-6
         # 折价率 = (9.0 - 10)/10 × 100 = -10%，恰达默认 10% 剔除线（>= -10 保留）
         assert "price" not in result.columns
+
+    def test_aggregate_before_threshold_keeps_multi_small_trades(self) -> None:
+        """D3-05: 多笔小单合计超阈值应入选（先聚合后阈值，旧实现逐笔过滤会全部剔除）。"""
+        strategy = BlockTradeStrategy()
+        base_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "name": ["A"],
+                "industry_sw_l2": ["x"],
+                "pe_ttm": [10.0],
+                "total_mv": [100.0],
+                "close": [10.0],
+            }
+        )
+        # 三笔 400 万，单笔均 < 1000，合计 1200 > 1000；VWAP=1200/120=10 → 折价率 0
+        block_df = pd.DataFrame(
+            {"ts_code": ["000001.SZ"] * 3, "amount": [400.0, 400.0, 400.0], "vol": [40.0, 40.0, 40.0]}
+        )
+        lf = pl.from_pandas(base_df).lazy()
+        result = strategy._filter_logic(lf, {"block_trade": block_df, "params": {"block_amount_min": 1000}}).collect()
+        assert result["ts_code"].to_list() == ["000001.SZ"]
+        assert result["block_amount_wan"].to_list() == [1200.0]
+        assert abs(result["block_vwap"].to_list()[0] - 10.0) < 1e-6
+
+    def test_invalid_block_rows_mark_metrics_null_and_warn(self) -> None:
+        """D3-05: 含脏行（NaN 金额 / 非正成交量）的股票不静默丢弃部分笔，整股指标置 None 并告警。"""
+        strategy = BlockTradeStrategy()
+        base_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "name": ["A", "B"],
+                "industry_sw_l2": ["x", "y"],
+                "pe_ttm": [10.0, 20.0],
+                "total_mv": [100.0, 200.0],
+                "close": [10.0, 10.0],
+            }
+        )
+        block_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ"],
+                "amount": [1500.0, float("nan"), 1200.0],
+                "vol": [100.0, 50.0, 100.0],
+            }
+        )
+        context = {"block_trade": block_df, "params": {"block_amount_min": 1000}, "warnings": []}
+        result = strategy._filter_logic(pl.from_pandas(base_df).lazy(), context).collect()
+        # 000001.SZ 含脏行 → 聚合指标 None → 不通过总额门；000002.SZ 正常入选
+        assert result["ts_code"].to_list() == ["000002.SZ"]
+        invalid_msgs = [w for w in context["warnings"] if w.key == "strategy_block_trade_invalid_rows"]
+        assert len(invalid_msgs) == 1
+        assert invalid_msgs[0].params["count"] == 1
+
+    def test_close_zero_does_not_produce_inf_discount(self) -> None:
+        """D3-05: close=0 时不得产生 +inf 折价率通过过滤；置 None 并以 nulls_last 置末。"""
+        strategy = BlockTradeStrategy()
+        base_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "name": ["A"],
+                "industry_sw_l2": ["x"],
+                "pe_ttm": [10.0],
+                "total_mv": [100.0],
+                "close": [0.0],
+            }
+        )
+        block_df = pd.DataFrame({"ts_code": ["000001.SZ"], "amount": [1200.0], "vol": [100.0]})
+        lf = pl.from_pandas(base_df).lazy()
+        result = strategy._filter_logic(lf, {"block_trade": block_df, "params": {"block_amount_min": 1000}}).collect()
+        assert result.height == 1
+        assert result["block_discount_pct"].to_list() == [None]
+
+    def test_sort_nulls_last_for_missing_discount(self) -> None:
+        """D3-05: close 缺失产生的 null 折价率必须排末尾（nulls_last=True），不抢占头页。"""
+        strategy = BlockTradeStrategy()
+        base_df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "name": ["A", "B"],
+                "industry_sw_l2": ["x", "y"],
+                "pe_ttm": [10.0, 20.0],
+                "total_mv": [100.0, 200.0],
+                "close": [None, 10.0],
+            }
+        )
+        block_df = pd.DataFrame(
+            {"ts_code": ["000001.SZ", "000002.SZ"], "amount": [1200.0, 950.0], "vol": [100.0, 100.0]}
+        )
+        lf = pl.from_pandas(base_df).lazy()
+        result = strategy._filter_logic(lf, {"block_trade": block_df, "params": {"block_amount_min": 0}}).collect()
+        assert result["ts_code"].to_list() == ["000002.SZ", "000001.SZ"]
+        assert abs(result["block_discount_pct"].to_list()[0] + 5.0) < 1e-6
+        assert result["block_discount_pct"].to_list()[1] is None
 
     def test_vwap_uses_vol_weight_and_discount_filter(self) -> None:
         """SC-04: 同一股票两笔大宗 10元×100万股 + 12元×100万股 → VWAP=11.0（Σamount/Σvol），
