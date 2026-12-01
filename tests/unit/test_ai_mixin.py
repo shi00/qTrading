@@ -25,6 +25,7 @@ from strategies.ai_mixin import AIStrategyMixin
 from strategies.utils import safe_float
 from services.ai_service.output import validate_ai_analysis_response
 from utils.limit_status import get_limit_pct
+from utils.technical_analysis import TechnicalAnalysis
 
 pytestmark = pytest.mark.unit
 
@@ -2713,6 +2714,90 @@ class TestAIStrategyMixinAnalyzeSingle:
             await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched)
         # 强断言：异常确实来自 name_ranges 拉取，而非被降级吞没
         mock_dp.cache.stock_name_history_dao.get_name_ranges.assert_awaited_once()
+
+    # ---- D3-06：超跌特征仅用可证实复权价 + 收敛窗口 + 阈值透传 ----
+
+    @staticmethod
+    def _rsi_history(close: list[float], adj_factor: list[float | None]) -> pd.DataFrame:
+        rows = len(close)
+        return pd.DataFrame(
+            {
+                "trade_date": [f"2024{i:04d}" for i in range(rows)],
+                "open": close,
+                "high": [c * 1.01 for c in close],
+                "low": [c * 0.99 for c in close],
+                "close": close,
+                "vol": [1_000_000] * rows,
+                "pct_chg": [0.0] * rows,
+                "adj_factor": adj_factor,
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_rsi_feature_uses_qfq_adjusted_close(self, mock_strategy, mock_dp, mock_ai_client):
+        """D3-06：除权跳空不得被误判为超卖——按复权价计算 RSI。"""
+        n = 80
+        # 前 79 日缓慢上升，最后一日除权（价格减半、因子翻倍）；复权后连续上升。
+        raw = [100.0 + i * 0.1 for i in range(n - 1)] + [53.95]
+        adj = [1.0] * (n - 1) + [2.0]
+        history_df = self._rsi_history(raw, adj)
+        row = {"ts_code": "000001.SZ", "name": "平安银行", "close": raw[-1], "_rsi_period": 14}
+        prefetched = PreFetchedContext()
+        await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched, history_df=history_df)
+
+        # 未复权原价在除权日断崖 → 末值为超卖
+        raw_result = TechnicalAnalysis.analyze_rsi_oversold_features(pd.Series(raw), period=14)
+        assert raw_result["consecutive_oversold_days"] > 0
+        # 复权后连续上升 → 不构成超卖
+        assert row["_rsi_consecutive_days"] == 0
+
+    @pytest.mark.asyncio
+    async def test_rsi_feature_skips_when_adj_factor_unknown(self, mock_strategy, mock_dp, mock_ai_client):
+        """D3-06 / R21：复权因子未知时跳过并标注，绝不回退原价。"""
+        n = 80
+        history_df = self._rsi_history([100.0 + i * 0.1 for i in range(n)], [None] * n)
+        row = {"ts_code": "000001.SZ", "name": "平安银行", "close": 107.9, "_rsi_period": 14}
+        prefetched = PreFetchedContext()
+        await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched, history_df=history_df)
+
+        assert "历史数据不足" in row["_rsi_feature_text"]
+        assert "已连续" not in row["_rsi_feature_text"]
+        assert "_rsi_consecutive_days" not in row
+
+    @pytest.mark.asyncio
+    async def test_rsi_feature_skips_below_convergence_window(self, mock_strategy, mock_dp, mock_ai_client):
+        """D3-06：历史长度不足 period*5 收敛门槛时跳过并标注。"""
+        n = 60  # < 14 * 5
+        history_df = self._rsi_history([100.0 + i * 0.1 for i in range(n)], [1.0] * n)
+        row = {"ts_code": "000001.SZ", "name": "平安银行", "close": 105.9, "_rsi_period": 14}
+        prefetched = PreFetchedContext()
+        await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched, history_df=history_df)
+
+        assert "历史数据不足" in row["_rsi_feature_text"]
+
+    @pytest.mark.asyncio
+    async def test_rsi_feature_skips_when_adj_factor_nonpositive(self, mock_strategy, mock_dp, mock_ai_client):
+        """D3-06：复权因子含 0/非有限值时跳过并标注。"""
+        n = 80
+        adj: list[float | None] = [1.0] * n
+        adj[10] = 0.0
+        history_df = self._rsi_history([100.0 + i * 0.1 for i in range(n)], adj)
+        row = {"ts_code": "000001.SZ", "name": "平安银行", "close": 107.9, "_rsi_period": 14}
+        prefetched = PreFetchedContext()
+        await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched, history_df=history_df)
+
+        assert "历史数据不足" in row["_rsi_feature_text"]
+
+    @pytest.mark.asyncio
+    async def test_rsi_feature_threshold_passthrough(self, mock_strategy, mock_dp, mock_ai_client):
+        """D3-06：用户实际 _rsi_threshold 驱动超卖文案，不再硬编码 <30。"""
+        n = 80
+        history_df = self._rsi_history([100.0 + i * 0.1 for i in range(n)], [1.0] * n)
+        row = {"ts_code": "000001.SZ", "name": "平安银行", "close": 107.9, "_rsi_period": 14, "_rsi_threshold": 42}
+        prefetched = PreFetchedContext()
+        await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched, history_df=history_df)
+
+        assert "(<42)" in row["_rsi_feature_text"]
 
 
 class TestAIStrategyMixinBuildResultRowD36:

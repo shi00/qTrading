@@ -624,6 +624,30 @@ class TestRSIOversoldFeatures:
         assert "近60日内未回到多头状态" in result["feature_text"]
 
 
+class TestRSIOversoldRecencyWindowD306:
+    """D3-06：完整序列算 RSI 后取最近 60 有效窗、阈值可配置、预热 NaN 不计入。"""
+
+    def test_rsi_computed_on_full_series_then_last_60_window(self):
+        # 长序列（200）→ 观察窗截断为最近 60 个有效非空点
+        close = pd.Series([100.0 + i * 0.1 for i in range(200)])
+        result = TechnicalAnalysis.analyze_rsi_oversold_features(close, period=14)
+        assert result["feature_text"].startswith("近60日观察")
+
+    def test_threshold_parameter_controls_oversold_count(self):
+        # 缓慢下跌序列：阈值放宽到 40 时连续超卖天数不少于阈值 30
+        close = pd.Series([100.0 - i * 0.15 for i in range(120)])
+        strict = TechnicalAnalysis.analyze_rsi_oversold_features(close, period=14, threshold=30.0)
+        loose = TechnicalAnalysis.analyze_rsi_oversold_features(close, period=14, threshold=40.0)
+        assert loose["consecutive_oversold_days"] >= strict["consecutive_oversold_days"]
+        assert "(<40)" in loose["feature_text"]
+
+    def test_insufficient_valid_rsi_returns_placeholder(self):
+        # 30 根、period=14 → 有效非空 RSI < 20，按数据不足占位
+        close = pd.Series([20.0 - i * 0.5 for i in range(30)])
+        result = TechnicalAnalysis.analyze_rsi_oversold_features(close, period=14)
+        assert "暂不解读超卖形态" in result["feature_text"]
+
+
 class TestPolarsExpressions:
     def test_rsi_expr(self):
         import polars as pl
