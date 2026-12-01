@@ -221,6 +221,16 @@ class TestAddToWatchlistChecked:
         mock_cache.get_watchlist.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_checked_add_write_failure_returns_failed_without_refresh(self, vm, mock_cache):
+        """起点写入失败（DAO 整体回滚后抛错）→ VM 返回 failed 且不刷新（D5-04：不伪装成功）。"""
+        mock_cache.add_to_watchlist_checked.side_effect = RuntimeError("pin boom")
+        result = await vm.add_to_watchlist_checked("000001.SZ", "平安银行", "新备注", expected_note="旧备注")
+        assert result.status == "failed"
+        assert isinstance(result.message, Message)
+        mock_cache.get_watchlist.assert_not_awaited()
+        assert vm.state.load_error is None
+
+    @pytest.mark.asyncio
     async def test_checked_add_propagates_cancelled_error(self, vm, mock_cache):
         mock_cache.add_to_watchlist_checked.side_effect = asyncio.CancelledError()
         with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion CancelledError 传播契约：raises 即验证

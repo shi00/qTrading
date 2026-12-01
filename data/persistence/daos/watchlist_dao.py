@@ -9,6 +9,7 @@ IS NULL 守卫只写一次。
 import datetime
 import logging
 import math
+import typing
 
 import pandas as pd
 import sqlalchemy as sa
@@ -100,6 +101,11 @@ class WatchlistDao(BaseDao):
         先在 BTRIM 归一化口径下条件 UPDATE；影响 0 行时仅在该股票不存在时
         INSERT，仍为 0 行即视为并发变化 → 抛 ``WatchlistNoteConflictError``，
         本次不写入、原备注保持不变，绝不以成功收尾。
+
+        D5-04：CAS/插入、最近行情查询、观察起点固化（``_PIN_ORIGIN_SQL``）全部收敛
+        到同一个 ``_guarded_begin()`` 事务内——任一步失败整体回滚，不残留「关注/新备注
+        已提交但起点未写」的半写状态，保证库状态与调用方返回严格一致（写成功才返回
+        1，写失败则库中无本次变更）。行情读取复用同一事务连接，不另开连接。
         """
 
         expected = (expected_note or "").strip()
@@ -115,14 +121,20 @@ class WatchlistDao(BaseDao):
                     (ts_code, stock_name, note),
                 )
                 written = int(inserted.rowcount or 0)
+            if written == 1:
+                origin = await self._latest_quote(ts_code, conn=conn)
+                if origin is not None:
+                    await conn.exec_driver_sql(_PIN_ORIGIN_SQL, (ts_code, origin[0], origin[1]))
         if written != 1:
             raise WatchlistNoteConflictError(ts_code)
-        origin = await self._latest_quote(ts_code)
-        if origin is not None:
-            await self._write_db(_PIN_ORIGIN_SQL, (ts_code, origin[0], origin[1]))
         return written
 
-    async def _latest_quote(self, ts_code: str) -> tuple[datetime.date, float | None] | None:
+    async def _latest_quote(
+        self,
+        ts_code: str,
+        *,
+        conn: typing.Any = None,
+    ) -> tuple[datetime.date, float | None] | None:
         """解析该股最近行情作为观察起点（RV-05）。
 
         返回 (trade_date, 复权基准乘积)：价格列存 ``close × adj_factor``——复权因子
@@ -133,7 +145,8 @@ class WatchlistDao(BaseDao):
         未复权价与未来复权口径不可比，宁缺毋错，R21）；close 缺失/非正/非有限同样
         不写价格（0 或负值会被下游当作合法分母）。无行情记录时整体返回 None。
         查询走 daily_quotes 主键 (ts_code, trade_date) 前缀 + trade_date desc
-        limit 1，单行开销。
+        limit 1，单行开销。``conn`` 非 None 时在该事务连接上读取（D5-04：与
+        起点固化同一事务，不另开连接），否则走独立只读路径。
         """
         stmt = (
             sa.select(DailyQuotes.trade_date, DailyQuotes.close, DailyQuotes.adj_factor)
@@ -141,13 +154,20 @@ class WatchlistDao(BaseDao):
             .order_by(DailyQuotes.trade_date.desc())
             .limit(1)
         )
-        df = await self._read_db_select(stmt)
-        if df is None or df.empty:
-            return None
-        row = df.iloc[0]
-        trade_date = row["trade_date"]
-        close_raw = row["close"]
-        adj_raw = row["adj_factor"]
+        if conn is None:
+            df = await self._read_db_select(stmt)
+            if df is None or df.empty:
+                return None
+            row = df.iloc[0]
+            trade_date = row["trade_date"]
+            close_raw = row["close"]
+            adj_raw = row["adj_factor"]
+        else:
+            result = await conn.execute(stmt)
+            fetched = result.first()
+            if fetched is None:
+                return None
+            trade_date, close_raw, adj_raw = fetched[0], fetched[1], fetched[2]
         price: float | None = None
         if close_raw is not None and bool(pd.notna(close_raw)):
             close = float(close_raw)
