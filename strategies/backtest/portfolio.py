@@ -264,9 +264,12 @@ class PortfolioSimulator:
 
         if to_buy:
             # item1：以「真实可用现金」与「目标仓位上限」取小作为买入预算。
-            # investable 已按总资产口径扣过 cash_reserve，故这里直接用 self.cash，
-            # 避免二次扣减 reserve 造成过度缩仓；现金不足时触发等比缩放（确定性）。
-            budget = min(investable, self.cash)
+            # D4-03：可用现金必须显式扣除现金预留垫——旧仓因停牌/跌停无法卖出时
+            # self.cash 未回收，但其市值仍计入 total_assets，使 investable 大于真实
+            # 可动用现金；若直接取 min(investable, self.cash)，会把预留垫一并花掉，
+            # 现金比例可跌到 0%。spendable_cash 为 0 时本方法内一笔买入都不会发生。
+            spendable_cash = max(0.0, self.cash - total_assets * self.config.cash_reserve_pct)
+            budget = min(investable, spendable_cash)
             # BT-05: 信号强度降序序列（signal_rank 大 = 信号强，D1-M3 语义），
             # 供 _buy_to_target 补分配优先消费给信号强的标的；无 signal_rank 列时
             # 退化为 weights_df 行序（sizer 已按 signals_sorted 传入，同为降序兜底）。
@@ -670,6 +673,14 @@ class PortfolioSimulator:
         lot_indivisible_count: int = 0
         # 第一遍实际为各标的完成的投入金额（补分配按缺口续投，不突破目标与 max_single_weight）。
         spent_by_code: dict[str, float] = {code: 0.0 for code in buy_targets}
+        # D4-03：本轮剩余可动用现金（已扣现金预留垫）。主买入与补分配共同消耗该额度，
+        # 且消耗的是含佣金/过户费/印花税/滑点的 net_amount，杜绝费用把现金击穿预留线。
+        remaining_budget = max(0.0, budget)
+        # D4-03：新开仓槽位——冻结未卖出的旧仓已占用 positions 计数，只有剩余空位才能开新仓；
+        # 已有持仓加仓不消耗槽位。每次新开仓成交后实时扣减。
+        available_slots = max(0, self.config.max_position_count - len(self.positions))
+        # 主遍因槽位耗尽被拒绝的新开仓标的，补分配不得重复尝试（避免绕过槽位上限）。
+        slot_blocked: set[str] = set()
 
         def _record_skip(
             ts_code: str,
@@ -691,8 +702,24 @@ class PortfolioSimulator:
             # 由 UI 的 skipped_orders 明细（degraded）呈现，避免大面积判 unreliable。
             self.skipped_list.append(entry)
 
+        if remaining_budget <= 0:
+            # D4-03：可动用现金已低于预留线（如组合市值下跌或旧仓冻结未变现）——
+            # 不得开新仓或加仓；每个目标都进 skipped_list 留痕（R21：不静默丢弃）。
+            for code in order:
+                _record_skip(code, "cash_reserve_floor", 0, {"target_value": buy_targets[code]})
+            return
+
         for ts_code in order:
             delta_value = buy_targets[ts_code]
+            if remaining_budget <= 0:
+                _record_skip(ts_code, "cash_reserve_floor", 0, {"target_value": delta_value})
+                continue
+            # D4-03：新开仓受剩余槽位约束；已有持仓加仓不消耗新槽位。
+            is_new_position = ts_code not in self.positions
+            if is_new_position and available_slots <= 0:
+                _record_skip(ts_code, "position_slots_exhausted", 0, {"target_value": delta_value})
+                slot_blocked.add(ts_code)
+                continue
             quote = quotes_by_code.get(ts_code)
             if quote is None or quote.is_empty():
                 _record_skip(ts_code, "no_quote", 0)
@@ -771,10 +798,11 @@ class PortfolioSimulator:
                 _record_skip(ts_code, "invalid_price", volume)
                 continue
             # 名义申报量按「目标金额/名义价」取整后，费用可能把总支出顶过现金余额
-            # （尤其 cash_reserve=0 的全仓场景）；此时少买一手而不是整笔跳过。
+            # 或本轮可动用现金（尤其 cash_reserve=0 的全仓场景）；此时少买一手而不是整笔跳过。
+            # D4-03：可用额度取「现金余额」与「扣除预留垫后的剩余预算」的较小值。
             # D4-04②：按板块规则缩量后再次取整（科创板缩量后不足 200 股无法申报，
-            # 交由下方 insufficient_cash 处理，不伪造低于起点的申报量）。
-            if cost.net_amount > self.cash:
+            # 交由下方 insufficient_cash / cash_reserve_floor 处理，不伪造低于起点的申报量）。
+            if cost.net_amount > min(self.cash, remaining_budget):
                 reduced = round_buy_volume(ts_code, volume - _MAIN_BOARD_LOT)
                 if reduced > 0:
                     volume = reduced
@@ -794,6 +822,16 @@ class PortfolioSimulator:
             if cost.net_amount > self.cash:
                 _record_skip(ts_code, "insufficient_cash", volume)
                 continue
+            if cost.net_amount > remaining_budget + 1e-9:
+                # D4-03：现金余额仍够，但含费用支出会击穿现金预留垫 → 拒绝并留痕，
+                # 避免把预留现金一并花掉（R21：不静默丢弃目标）。
+                _record_skip(
+                    ts_code,
+                    "cash_reserve_floor",
+                    volume,
+                    {"target_value": target_value, "remaining_budget": remaining_budget},
+                )
+                continue
 
             self._apply_buy(
                 exec_date,
@@ -805,6 +843,9 @@ class PortfolioSimulator:
                 nominal_shares=volume,
             )
             spent_by_code[ts_code] += cost.net_amount
+            remaining_budget -= cost.net_amount
+            if is_new_position:
+                available_slots -= 1
 
         # 决策②: 整手取整失败的可执行建议（BT-05 建议3）不再写 data_warnings ——
         # 是配置侧优化建议，非数据质量缺陷；降为 engine 日志留存可审计。
@@ -821,8 +862,9 @@ class PortfolioSimulator:
             )
 
         # BT-05 建议2：预算回收——把「买不起一手」释放的预算按信号强度降序补分配。
-        # 仅当 reallocate_unfilled 开启且确实有释放预算与剩余现金时才执行（数值向后兼容）。
-        if self.config.reallocate_unfilled and lot_indivisible_budget > 0 and self.cash > 0:
+        # 仅当 reallocate_unfilled 开启、确有释放预算且仍有可动用现金时才执行（数值向后兼容）。
+        # D4-03：补分配与主买入共享剩余可动用现金与剩余槽位，不得击穿现金预留垫或持仓上限。
+        if self.config.reallocate_unfilled and lot_indivisible_budget > 0 and remaining_budget > 0:
             self._reallocate_unfilled_budget(
                 exec_date,
                 buy_targets,
@@ -830,6 +872,9 @@ class PortfolioSimulator:
                 order,
                 lot_indivisible_budget,
                 spent_by_code,
+                spendable_remaining=remaining_budget,
+                available_slots=available_slots,
+                slot_blocked=slot_blocked,
             )
 
     def _apply_buy(
@@ -898,6 +943,9 @@ class PortfolioSimulator:
         order: list[str],
         released_budget: float,
         spent_by_code: dict[str, float],
+        spendable_remaining: float,
+        available_slots: int,
+        slot_blocked: set[str],
     ) -> None:
         """BT-05 建议2：把整手取整释放的预算按信号强度降序补分配。
 
@@ -906,6 +954,11 @@ class PortfolioSimulator:
         （目标金额 = investable × weight <= investable × max_single_weight，
         因此补分配天然不突破 max_single_weight）。
 
+        D4-03：补分配与主买入共享同一预算约束——累计含费用支出同时受
+        ``released_budget`` 与 ``spendable_remaining``（已扣现金预留垫）限制；
+        新开仓标的仍受剩余槽位约束，主遍因槽位耗尽被拒绝的标的
+        （``slot_blocked``）不再补投。
+
         补分配会改变收益数值（闲置预算被用出），与默认配置结果不可比，
         故开启时在 engine 日志留存提示（MAJOR-01：配置侧补分配，非数据质量缺陷，
         不写入 data_warnings，避免误升级 UI 可信度级别）。
@@ -913,10 +966,18 @@ class PortfolioSimulator:
         reallocated_count = 0
         reallocated_amount = 0.0
         remaining_budget = released_budget
+        remaining_cash = max(0.0, spendable_remaining)
 
         for ts_code in order:
-            if remaining_budget <= 0 or self.cash <= 0:
+            if remaining_budget <= 0 or remaining_cash <= 0:
                 break
+            # 主遍已因槽位耗尽拒绝的新开仓标的，补分配不得绕过持仓上限。
+            if ts_code in slot_blocked:
+                continue
+            # D4-03：新开仓需有剩余槽位；已有持仓加仓不消耗新槽位。
+            is_new_position = ts_code not in self.positions
+            if is_new_position and available_slots <= 0:
+                continue
             quote = quotes_by_code.get(ts_code)
             if quote is None or quote.is_empty():
                 continue
@@ -955,7 +1016,8 @@ class PortfolioSimulator:
             if ratio is None:
                 continue
             # D4-04②：按板块申报规则取整（科创板 200 股起、1 股递增；主板 100 股整数倍）。
-            volume = round_buy_volume(ts_code, min(gap, remaining_budget) / raw_entry_price)
+            # D4-03：可用额度同时受释放预算与剩余可动用现金（含预留垫约束）限制。
+            volume = round_buy_volume(ts_code, min(gap, remaining_budget, remaining_cash) / raw_entry_price)
             if volume <= 0:
                 continue
 
@@ -971,7 +1033,7 @@ class PortfolioSimulator:
                 continue
             # D12-004: 成交记录与账务统一使用模型校验后的成交价（不再回退原价）。
             actual_price = cost.slippage_adjusted_price
-            if cost.net_amount > self.cash:
+            if cost.net_amount > self.cash or cost.net_amount > remaining_cash + 1e-9:
                 continue
 
             self._apply_buy(
@@ -985,6 +1047,9 @@ class PortfolioSimulator:
             )
             spent_by_code[ts_code] += cost.net_amount
             remaining_budget -= cost.net_amount
+            remaining_cash -= cost.net_amount
+            if is_new_position:
+                available_slots -= 1
             reallocated_count += 1
             reallocated_amount += cost.net_amount
 

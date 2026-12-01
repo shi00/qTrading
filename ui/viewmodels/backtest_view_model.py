@@ -47,6 +47,10 @@ _SKIP_REASON_I18N = {
     "missing_qfq_ratio": "backtest_skip_missing_qfq_ratio",
     # BT-05: 单笔预算不足一手（与现金余额无关），与 insufficient_cash 区分归因
     "lot_size_indivisible": "backtest_skip_lot_size_indivisible",
+    # D4-03: 可动用现金已低于现金预留线（含停牌/跌停冻结旧仓场景），不击穿预留垫
+    "cash_reserve_floor": "backtest_skip_cash_reserve_floor",
+    # D4-03: 新开仓槽位已耗尽（冻结旧仓占用 max_position_count），跳过新标的
+    "position_slots_exhausted": "backtest_skip_position_slots_exhausted",
 }
 _SKIP_REASON_UNKNOWN = "backtest_skip_unknown"
 
