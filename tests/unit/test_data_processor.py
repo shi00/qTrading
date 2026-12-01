@@ -1309,6 +1309,7 @@ class TestDataProcessorPrepareScreeningContext:
         result = await dp.prepare_screening_context(trade_date="20240614")
         assert "screening_data" in result
         assert "_diagnostics" in result
+        assert result["is_historical_as_of"] is True
 
     @pytest.mark.asyncio
     async def test_with_suspended_stocks(self):
@@ -1410,6 +1411,7 @@ class TestDataProcessorPrepareScreeningContext:
         assert result["_diagnostics"].get("st_excluded") == 1
         assert result["_diagnostics"].get("st_snapshot_backfilled") == 2
         assert result["_diagnostics"].get("is_snapshot_as_of") is True
+        assert result["is_historical_as_of"] is False
 
     @pytest.mark.asyncio
     async def test_fundamental_data_is_st_backfilled_on_live_snapshot(self):

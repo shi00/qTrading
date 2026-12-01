@@ -31,7 +31,6 @@ import pandas as pd
 
 from core.i18n import I18n, Message
 from core.model_management_types import StockAgentBatchIdentity, StockAgentCall, new_stock_agent_batch
-from data.constants import SAFE_BACKTEST_LEARNING_OFFSET_DAYS, SAFE_LIVE_LEARNING_OFFSET_DAYS
 from data.external.news_fetcher import NewsFetcher
 from services.ai_service import AIService
 from strategies.ai_context import (
@@ -59,6 +58,11 @@ if TYPE_CHECKING:
     from services.ai_service.scenario_dispatch import ScenarioDispatch
 
 logger = logging.getLogger(__name__)
+
+# D3-07（R24）：学习样本 T+5 成熟性的交易日口径。样本 T 的第 5 个后续交易日收盘须严格
+# 早于决策日；120 自然日回溯窗口足以覆盖 6 个前置交易日（含春节等长假）。
+_LEARNING_MATURITY_TRADE_DAYS = 5
+_LEARNING_CALENDAR_LOOKBACK_DAYS = 120
 
 
 def _dataframe_sizeof(value: Any) -> int:
@@ -318,48 +322,107 @@ class AIStrategyMixin:
         return end_date
 
     @staticmethod
-    def compute_learning_as_of(trade_date_raw, is_backtest: bool) -> date:
-        """Compute the exclusive learning-context cutoff (``trade_date < as_of``) date.
+    def compute_learning_as_of(
+        trade_date_raw,
+        *,
+        prior_trade_dates: list[date],
+        is_backtest: bool = False,
+    ) -> date | None:
+        """按交易日历计算学习样本的排他 cutoff（``trade_date < cutoff``）。
 
-        D4-M5 语义契约：本方法按**自然日**回退（``timedelta(days=N)``），而「T+5 收益已
-        回填」的实际前提是按**交易日**计数——长假期间 5 个交易日可跨 ~2 倍自然日，故自然日
-        偏移无法单独保证 T+5 复盘窗口已成熟，它只是一个**额外的冗余安全边界**，并非前视
-        防护的正主。真正的前视防护由 DAO 查询的硬性过滤保证（``screener_dao.
-        get_learning_context`` 的 ``review_status == REVIEW_STATUS_COMPLETED`` + ``t5_pct
-        IS NOT NULL``）：未完成 T+5 回填 / 未定稿标签的记录在取数时即被排除，天然不会泄漏
-        未来。因此：**放宽该 DAO 过滤条件（如为增加样本量而接受 T1_DONE）前，必须先把这个
-        自然日偏移改为交易日口径（经 TradeCalendarService 回退 N 个交易日）**，否则偏移
-        不足会立刻退化为真实的前视泄漏。
+        D3-07（R24）：样本的 T+5 实际收盘日必须**严格早于**决策日才可见。设决策日 D 之前
+        已确认的交易日为 ``prior``（升序，可含 D，内部过滤），则取 ``T_max = prior[-6]``：
+        T_max 之后的第 5 个交易日恰为 ``prior[-1]``（D 的前一交易日），其收盘价在 D 决策
+        前已可见。cutoff = ``T_max + 1 天``，使 ``trade_date < cutoff`` 恰好包含 T_max 及
+        更早样本。
+
+        无法证明成熟性（前置交易日不足 6 个）时返回 ``None``，由调用方关闭历史学习注入
+        并告警——**禁止用固定自然日偏移冒充安全兜底**。解析失败 / 决策日缺失：回测抛
+        ``ValueError``（fail-closed），实盘记 warning 后返回 ``None``。
         """
-        import datetime
+        from utils.time_utils import parse_date
 
-        from utils.time_utils import get_now, parse_date
-
-        as_of = None
+        decision: date | None = None
         if trade_date_raw is not None:
             try:
-                as_of = parse_date(str(trade_date_raw))
-                if isinstance(as_of, datetime.datetime):
-                    as_of = as_of.date()
+                parsed = parse_date(str(trade_date_raw))
             except (ValueError, TypeError) as e:
                 if is_backtest:
                     raise ValueError(
                         f"Cannot parse trade_date for backtest learning context: {trade_date_raw!r}. "
                         f"Refusing to use unbounded learning context to prevent lookahead bias."
                     ) from e
-                severity = classify_severity(e)
-                log_level = logger.error if severity == "system" else logger.warning
-                log_level("AI context error: %s", e, exc_info=True)
-        if as_of is None and is_backtest:
-            raise ValueError(
-                f"Cannot compute learning as_of for backtest: trade_date is {trade_date_raw!r}. "
-                f"Refusing to use unbounded learning context to prevent lookahead bias."
+                logger.warning("AI context error: %s", e, exc_info=True)
+                return None
+            if isinstance(parsed, datetime):
+                decision = parsed.date()
+            elif isinstance(parsed, date):
+                decision = parsed
+
+        if decision is None:
+            if is_backtest:
+                raise ValueError(
+                    f"Cannot compute learning as_of for backtest: trade_date is {trade_date_raw!r}. "
+                    f"Refusing to use unbounded learning context to prevent lookahead bias."
+                )
+            return None
+
+        prior = sorted(d for d in prior_trade_dates if d < decision)
+        required = _LEARNING_MATURITY_TRADE_DAYS + 1
+        if len(prior) < required:
+            return None
+        return prior[-required] + timedelta(days=1)
+
+    async def resolve_learning_cutoff(self, dp, context: dict) -> tuple[date | None, str | None]:
+        """按交易日历覆盖证据解析学习 cutoff；不可证明时返回 ``(None, reason)``。
+
+        R24：日历缺失 / 覆盖不完整 / 前置交易日不足时**关闭**历史学习注入，由调用方
+        写入 warnings 与 ``learning_meta.reason``（R21），不得自然日兜底。
+        """
+        calendar = getattr(dp, "trade_calendar", None)
+        if calendar is None:
+            return None, "calendar_unavailable"
+
+        from utils.time_utils import parse_date
+
+        try:
+            decision = parse_date(str(context.get("trade_date")))
+            if isinstance(decision, datetime):
+                decision = decision.date()
+        except (ValueError, TypeError) as e:
+            if context.get("is_backtest"):
+                raise ValueError(
+                    f"Cannot parse trade_date for backtest learning context: {context.get('trade_date')!r}. "
+                    f"Refusing to use unbounded learning context to prevent lookahead bias."
+                ) from e
+            logger.warning("AI context error: %s", e, exc_info=True)
+            return None, "decision_date_unparseable"
+
+        start = decision - timedelta(days=_LEARNING_CALENDAR_LOOKBACK_DAYS)
+        try:
+            coverage = await calendar.get_trade_dates_with_coverage(start, decision)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log_classified(
+                logger,
+                e,
+                "general",
+                "[AIStrategyMixin] Trade calendar lookup failed (%s): %s",
             )
-        if as_of is None:
-            as_of = get_now().date() - datetime.timedelta(days=SAFE_LIVE_LEARNING_OFFSET_DAYS)
-        elif is_backtest:
-            as_of = as_of - datetime.timedelta(days=SAFE_BACKTEST_LEARNING_OFFSET_DAYS)
-        return as_of
+            return None, "calendar_unavailable"
+
+        if not getattr(coverage, "complete", False):
+            return None, "calendar_coverage_incomplete"
+
+        cutoff = self.compute_learning_as_of(
+            decision,
+            prior_trade_dates=list(getattr(coverage, "dates", None) or []),
+            is_backtest=bool(context.get("is_backtest")),
+        )
+        if cutoff is None:
+            return None, "calendar_coverage_insufficient"
+        return cutoff, None
 
     def _begin_stock_agent_batch(self, context: dict) -> StockAgentBatchIdentity:
         """批次入口预存稳定调用身份（F34/AC23）：一次分配，整批与重试关联复用。
@@ -705,28 +768,45 @@ class AIStrategyMixin:
                 log_level("AI context error: %s", e, exc_info=True)
 
         # --- Fetch Global Context ONCE ---
+        # D3-07（R24）：历史时点判定统一由数据层标记驱动（回测或显式历史 as-of），
+        # 不再只看 is_backtest——实盘非回测但指定历史 trade_date 同样属历史时点。
+        is_historical = bool(context.get("is_historical_as_of", context.get("is_backtest", False)))
         # --- Pre-fetch Learning Context ONCE for the entire batch ---
         history_context = ""
         # D4-M3 可追溯：本批次注入的学习样本元数据（样本 ID / 学习开关状态），随结果落库。
         learning_meta: dict | None = None
         if self.should_include_learning_context():
-            try:
-                from data.persistence.review_manager import ReviewManager
+            as_of, disabled_reason = await self.resolve_learning_cutoff(dp, context)
+            if disabled_reason is not None:
+                # R24/R21：无法证明 T+5 成熟时关闭历史学习注入并显式告警，禁止自然日兜底。
+                # 无决策日（非选股链路的直接调用）不产用户可见警告，但仍由 learning_meta 显式记录未注入。
+                if context.get("trade_date") is not None:
+                    context.setdefault("warnings", []).append(
+                        Message("strategy_ai_learning_disabled_history", {"reason": disabled_reason})
+                    )
+                learning_meta = {
+                    "enabled": True,
+                    "injected": False,
+                    "reason": disabled_reason,
+                    "sample_ids": [],
+                }
+            else:
+                try:
+                    from data.persistence.review_manager import ReviewManager
 
-                rm = ReviewManager()
-                as_of = self.compute_learning_as_of(context.get("trade_date"), context.get("is_backtest", False))
-                # D4-M3: 传入 name_key 只取同策略 few-shot 样本，避免跨策略污染。
-                history_context, learning_meta = await rm.get_learning_context_with_meta(
-                    as_of=as_of,
-                    strategy_name=getattr(self, "name_key", None),
-                )
-            except Exception as e:
-                log_classified(
-                    logger,
-                    e,
-                    "llm",
-                    "[AIStrategyMixin] Failed to pre-fetch learning context: %s: %s",
-                )
+                    rm = ReviewManager()
+                    # D4-M3: 传入 name_key 只取同策略 few-shot 样本，避免跨策略污染。
+                    history_context, learning_meta = await rm.get_learning_context_with_meta(
+                        as_of=as_of,
+                        strategy_name=getattr(self, "name_key", None),
+                    )
+                except Exception as e:
+                    log_classified(
+                        logger,
+                        e,
+                        "llm",
+                        "[AIStrategyMixin] Failed to pre-fetch learning context: %s: %s",
+                    )
         else:
             # 学习开关关闭：仍记录开关状态，使「开启 vs 关闭学习」的效果差异可归因。
             learning_meta = {"enabled": False, "injected": False, "sample_ids": []}
@@ -744,11 +824,11 @@ class AIStrategyMixin:
                 )
 
         # --- Pre-fetch Concepts for all candidates (N+1 optimization) ---
-        # R24：stock_concepts 为当前快照（表无生效日期），回测历史决策不得注入——
-        # 否则 AI 会看到「后来才成立」的概念归属（前视）。实盘沿用当前快照属正常口径。
+        # R24：stock_concepts 为当前快照（表无生效日期），历史时点（回测或显式历史 as-of）
+        # 不得注入——否则 AI 会看到「后来才成立」的概念归属（前视）。实盘沿用当前快照属正常口径。
         concepts_map = {}
         all_ts_codes = candidates_df["ts_code"].tolist()
-        if not context.get("is_backtest"):
+        if not is_historical:
             try:
                 concepts_map = await dp.cache.get_concepts(all_ts_codes)  # type: ignore[union-attr]
             except Exception as e:
@@ -976,7 +1056,7 @@ class AIStrategyMixin:
             trade_date=trade_date,
             auxiliary_data=auxiliary_data,
             news_as_of=news_as_of,
-            is_backtest=bool(context.get("is_backtest")),
+            is_backtest=is_historical,
             limit_df=limit_df,
         )
 

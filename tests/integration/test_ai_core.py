@@ -9,6 +9,7 @@ Coverage Goal: >90%
 # pyright 无法验证替身类与生产类型的兼容性，统一在此文件局部禁用相关告警，
 # 测试行为由测试用例本身验证。
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
@@ -367,6 +368,25 @@ class TestBacktestIntegration:
         dp.trade_calendar = MagicMock()
         dp.trade_calendar.get_latest_trade_date = AsyncMock(return_value=pd.Timestamp("2024-06-15").date())
         dp.trade_calendar.get_start_date_by_trade_days = AsyncMock(return_value=pd.Timestamp("2024-01-15").date())
+        dp.trade_calendar.get_trade_dates_with_coverage = AsyncMock(
+            return_value=SimpleNamespace(
+                dates=[
+                    pd.Timestamp(d).date()
+                    for d in (
+                        "2024-06-03",
+                        "2024-06-04",
+                        "2024-06-05",
+                        "2024-06-06",
+                        "2024-06-07",
+                        "2024-06-11",
+                        "2024-06-12",
+                        "2024-06-13",
+                        "2024-06-14",
+                    )
+                ],
+                complete=True,
+            )
+        )
         dp.get_stock_history = AsyncMock(return_value=pd.DataFrame())
         from data.persistence.quality_gate import QualityTier
 
@@ -401,11 +421,10 @@ class TestBacktestIntegration:
 
     @pytest.mark.asyncio
     async def test_backtest_ai_uses_correct_as_of_for_learning(self, mock_cache, mock_dp):
-        """Task 3 (R4 verification): When disable_ai=False, get_learning_context uses trade_date - offset."""
-        from datetime import date, timedelta
+        """Task 3 (R4 verification): When disable_ai=False, get_learning_context uses trade-calendar T+5 cutoff."""
+        from datetime import date
         from unittest.mock import AsyncMock, patch
 
-        from data.constants import SAFE_BACKTEST_LEARNING_OFFSET_DAYS
         from strategies.backtest.data_provider import BacktestDataProvider
         from strategies.ai_strategy import AISelectionStrategy
 
@@ -432,7 +451,8 @@ class TestBacktestIntegration:
             candidates_df = pd.DataFrame([{"ts_code": "000001.SZ", "name": "平安银行", "close": 10.0}])
             await strategy.run_ai_analysis(candidates_df, context)
 
-            expected_as_of = trade_date - timedelta(days=SAFE_BACKTEST_LEARNING_OFFSET_DAYS)
+            # D3-07：prior[-6] = 2024-06-06，+1 天 → 2024-06-07（T+5 = 2024-06-14 < 决策日）。
+            expected_as_of = date(2024, 6, 7)
             # D4-M3: 回测路径同样按策略隔离 few-shot 样本，避免跨策略污染。
             mock_lc.assert_called_once_with(as_of=expected_as_of, strategy_name=strategy.name_key)
 

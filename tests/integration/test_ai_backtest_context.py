@@ -10,13 +10,13 @@ This module validates:
 """
 
 from datetime import date, timedelta
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 import pytest
 import pytest_asyncio
 
-from data.constants import SAFE_BACKTEST_LEARNING_OFFSET_DAYS
 from data.external.news_fetcher import NewsFetcher
 from strategies.oversold_strategy import OversoldStrategy
 
@@ -120,8 +120,26 @@ def mock_data_processor_for_backtest():
     async def mock_get_start_date(end_date_obj, trade_days):
         return end_date_obj - timedelta(days=trade_days * 2)
 
+    async def mock_get_trade_dates_with_coverage(start_date_obj, end_date_obj):
+        # D3-07：提供完整覆盖的交易日历，使 T+5 成熟性 cutoff 可解析。
+        return SimpleNamespace(
+            dates=[
+                date(2024, 6, 3),
+                date(2024, 6, 4),
+                date(2024, 6, 5),
+                date(2024, 6, 6),
+                date(2024, 6, 7),
+                date(2024, 6, 11),
+                date(2024, 6, 12),
+                date(2024, 6, 13),
+                date(2024, 6, 14),
+            ],
+            complete=True,
+        )
+
     mock_dp.trade_calendar.get_latest_trade_date = mock_get_latest_trade_date
     mock_dp.trade_calendar.get_start_date_by_trade_days = mock_get_start_date
+    mock_dp.trade_calendar.get_trade_dates_with_coverage = mock_get_trade_dates_with_coverage
 
     return mock_dp
 
@@ -423,10 +441,8 @@ class TestBacktestAIContextIntegration:
     ):
         """
         End-to-end Test: In backtest mode, ReviewManager.get_learning_context()
-        should receive as_of parameter that is trade_date - SAFE_BACKTEST_LEARNING_OFFSET_DAYS.
-
-        This validates compute_learning_as_of() is correctly called with
-        is_backtest=True and the offset is applied.
+        should receive the trade-calendar T+5 maturity cutoff (D3-07 / R24):
+        samples whose T+5 close is not strictly before the decision date are excluded.
 
         Note: We mock should_include_learning_context() to return True since
         OversoldStrategy returns False by default.
@@ -435,7 +451,8 @@ class TestBacktestAIContextIntegration:
         strategy.enable_ai_analysis = True
 
         trade_date = date(2024, 6, 15)
-        expected_as_of = trade_date - timedelta(days=SAFE_BACKTEST_LEARNING_OFFSET_DAYS)
+        # prior[-6] = 2024-06-06，+1 天 → 2024-06-07（其第 5 个后续交易日 = 2024-06-14 < 决策日）。
+        expected_as_of = date(2024, 6, 7)
 
         context = {
             "screening_data": sample_candidates_df,
@@ -485,9 +502,8 @@ class TestBacktestAIContextIntegration:
                 "get_learning_context should be called when should_include_learning_context=True. "
                 "This indicates the learning context pre-fetch path is not working correctly."
             )
-            assert captured_as_of <= expected_as_of, (
-                f"as_of should be <= {expected_as_of} (trade_date - {SAFE_BACKTEST_LEARNING_OFFSET_DAYS} days), "
-                f"got {captured_as_of}"
+            assert captured_as_of == expected_as_of, (
+                f"as_of should be the trade-calendar T+5 cutoff {expected_as_of}, got {captured_as_of}"
             )
 
     @pytest.mark.asyncio

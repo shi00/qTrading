@@ -6,6 +6,7 @@
 import pytest
 import asyncio
 import datetime
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock, AsyncMock
 import pandas as pd
 
@@ -233,6 +234,24 @@ def _make_mock_dp(*, is_cancelled: bool = False, trade_date: str | None = None) 
     dp.cache.get_shibor_latest = AsyncMock(return_value=None)
     dp.get_latest_trade_date = AsyncMock(return_value=trade_date or "20240118")
     dp.get_stock_history = AsyncMock(return_value=pd.DataFrame())
+    # D3-07：默认提供覆盖完整的交易日历，使学习样本 cutoff 按交易日口径可解析。
+    dp.trade_calendar = MagicMock()
+    dp.trade_calendar.get_latest_trade_date = AsyncMock(return_value=datetime.date(2024, 1, 18))
+    dp.trade_calendar.get_trade_dates_with_coverage = AsyncMock(
+        return_value=SimpleNamespace(
+            dates=[
+                datetime.date(2024, 1, 8),
+                datetime.date(2024, 1, 9),
+                datetime.date(2024, 1, 10),
+                datetime.date(2024, 1, 11),
+                datetime.date(2024, 1, 12),
+                datetime.date(2024, 1, 15),
+                datetime.date(2024, 1, 16),
+                datetime.date(2024, 1, 17),
+            ],
+            complete=True,
+        )
+    )
     return dp
 
 
@@ -5823,3 +5842,123 @@ class TestStockAgentCallIdentity:
             call_by_code[code].call_id
             for code in codes  # type: ignore[union-attr]
         }
+
+
+class TestLearningCutoffAndHistoricalGate:
+    """D3-07 / R24：交易日历 cutoff 与历史时点概念快照门控。"""
+
+    @pytest.mark.asyncio
+    async def test_historical_as_of_skips_current_concepts(self):
+        """非回测但显式历史 as-of：不得注入 stock_concepts 当前快照。"""
+        s = ConcreteStrategy()
+        dp = _make_mock_dp()
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+        context = {"data_processor": dp, "trade_date": "20240118", "is_historical_as_of": True}
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch(
+                "data.persistence.review_manager.ReviewManager.get_learning_context_with_meta",
+                new=AsyncMock(return_value=("", {})),
+            ),
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock(
+                return_value={"score": 50, "summary": "test", "decision": "Hold"}
+            )
+            mock_ai.return_value = mock_ai_instance
+            await s.run_ai_analysis(candidates, context)
+        dp.cache.get_concepts.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_resolve_learning_cutoff_reason_matrix(self):
+        s = ConcreteStrategy()
+        assert await s.resolve_learning_cutoff(SimpleNamespace(), {"trade_date": "20240118"}) == (
+            None,
+            "calendar_unavailable",
+        )
+
+        incomplete = SimpleNamespace(
+            trade_calendar=SimpleNamespace(
+                get_trade_dates_with_coverage=AsyncMock(return_value=SimpleNamespace(dates=[], complete=False))
+            )
+        )
+        assert await s.resolve_learning_cutoff(incomplete, {"trade_date": "20240118"}) == (
+            None,
+            "calendar_coverage_incomplete",
+        )
+
+        too_short = SimpleNamespace(
+            trade_calendar=SimpleNamespace(
+                get_trade_dates_with_coverage=AsyncMock(
+                    return_value=SimpleNamespace(
+                        dates=[datetime.date(2024, 1, d) for d in (8, 9, 10, 11, 12)],
+                        complete=True,
+                    )
+                )
+            )
+        )
+        assert await s.resolve_learning_cutoff(too_short, {"trade_date": "20240118"}) == (
+            None,
+            "calendar_coverage_insufficient",
+        )
+
+        complete = SimpleNamespace(
+            trade_calendar=SimpleNamespace(
+                get_trade_dates_with_coverage=AsyncMock(
+                    return_value=SimpleNamespace(
+                        dates=[datetime.date(2024, 1, d) for d in (8, 9, 10, 11, 12, 15, 16, 17)],
+                        complete=True,
+                    )
+                )
+            )
+        )
+        assert await s.resolve_learning_cutoff(complete, {"trade_date": "20240118"}) == (
+            datetime.date(2024, 1, 11),
+            None,
+        )
+
+    @pytest.mark.asyncio
+    async def test_learning_disabled_warns_when_calendar_incomplete(self):
+        """日历覆盖不足：关闭历史学习注入、写 warnings，不调用学习样本查询（R21/R24）。"""
+        s = ConcreteStrategy()
+        dp = _make_mock_dp()
+        dp.trade_calendar.get_trade_dates_with_coverage = AsyncMock(
+            return_value=SimpleNamespace(dates=[], complete=False)
+        )
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+        context = {"data_processor": dp, "trade_date": "20240118"}
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch(
+                "data.persistence.review_manager.ReviewManager.get_learning_context_with_meta",
+                new=AsyncMock(return_value=("", {})),
+            ) as mock_lc,
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock(
+                return_value={"score": 50, "summary": "test", "decision": "Hold"}
+            )
+            mock_ai.return_value = mock_ai_instance
+            await s.run_ai_analysis(candidates, context)
+
+        mock_lc.assert_not_awaited()
+        warnings = context.get("warnings") or []
+        assert any(
+            getattr(msg, "key", None) == "strategy_ai_learning_disabled_history"
+            and msg.params.get("reason") == "calendar_coverage_incomplete"
+            for msg in warnings
+        )
+
+    @pytest.mark.asyncio
+    async def test_resolve_learning_cutoff_propagates_cancelled_error(self):
+        """R2：交易日历查询被取消时必须上抛，不得吞成 calendar_unavailable。"""
+        s = ConcreteStrategy()
+        dp = SimpleNamespace(
+            trade_calendar=SimpleNamespace(
+                get_trade_dates_with_coverage=AsyncMock(side_effect=asyncio.CancelledError())
+            )
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await s.resolve_learning_cutoff(dp, {"trade_date": "20240118"})

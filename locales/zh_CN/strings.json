@@ -277,6 +277,7 @@
     "strategy_fundamental_data_missing": "财务数据缺失或覆盖率不足（{coverage}），无法执行基本面策略。请先同步财务数据后重试。",
     "screener_ai_failed_banner": "本次选股中 {count} 只股票的 AI 分析未能完成，结果仅反映数学筛选",
     "strategy_ai_candidate_truncated": "候选股票 {total} 只超出 AI 分析上限 {analyzed} 只，仅对前 {analyzed} 只进行分析",
+    "strategy_ai_learning_disabled_history": "交易日历覆盖不足，已关闭历史学习样例注入以避免前视（原因：{reason}）",
     "strategy_ai_legacy_stopped": "AI 调度已停接，{count} 只候选未完成 AI 分析（已在结果中标记为未完成，不参与复盘统计）",
     "strategy_excluded_st": "已排除 {count} 只风险警示股",
     "strategy_excluded_delisting": "已排除 {count} 只退市整理期股票",
