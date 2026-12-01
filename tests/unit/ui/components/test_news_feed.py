@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import flet as ft
 import pytest
 
-from ui.components.news_feed import _build_news_item, _extract_stock_codes
+from ui.components.news_feed import _build_news_item, _extract_stock_codes, _translate_tag
 from ui.viewmodels.home_view_model import NewsRow
 
 pytestmark = pytest.mark.unit
@@ -246,3 +246,112 @@ class TestNewsResearchEntry:
         buttons = [b for b in _collect_text_buttons(item) if b.content == "agent_research_start"]
         assert len(buttons) == 1
         assert buttons[0].disabled is True
+
+
+# ---------------------------------------------------------------------------
+# D5-07：标签渲染层 locale 化（持久化语言无关分类码 + 存量标签兼容）
+# ---------------------------------------------------------------------------
+
+_ZH_STRINGS = {
+    "news_tag_format": "【{emoji} {category}】",
+    "news_l1_finance": "金融核心",
+    "news_l1_macro_economy": "宏观经济",
+    "news_l2_precious_metals": "贵金属",
+    "news_l2_macro_policy": "宏观政策",
+    "tag_policy": "政策",
+    "tag_global": "外盘",
+    "tag_macro": "宏观",
+}
+
+_EN_STRINGS = {
+    "news_tag_format": "[{emoji} {category}]",
+    "news_l1_finance": "Finance",
+    "news_l1_macro_economy": "Macro Economy",
+    "news_l2_precious_metals": "Precious Metals",
+    "news_l2_macro_policy": "Macro Policy",
+    "tag_policy": "Policy",
+    "tag_global": "Global",
+    "tag_macro": "Macro",
+}
+
+
+def _fake_i18n(strings: dict[str, str]):
+    def _get(key, default=None, **kwargs):
+        if key == "news_tag_format":
+            try:
+                return strings[key].format(**kwargs)
+            except (KeyError, IndexError):
+                return strings[key]
+        if key in strings:
+            return strings[key]
+        return default if default is not None else key
+
+    return _get
+
+
+class TestTranslateTag:
+    """D5-07: 新格式分类码按当前 locale 渲染；存量本地化标签向后兼容重译。"""
+
+    def test_new_ai_tag_rendered_in_current_locale(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("🥇|finance.precious_metals") == "【🥇 金融核心-贵金属】"
+
+    def test_new_rule_fallback_tag_rendered_in_current_locale(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("🏛️|rule:macro_policy") == "【🏛️ 宏观政策】"
+
+    def test_same_tag_relocalized_after_locale_switch(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_EN_STRINGS)
+            assert _translate_tag("🥇|finance.precious_metals") == "[🥇 Finance-Precious Metals]"
+
+    def test_legacy_formatted_tag_relocalized(self):
+        """存量中文格式串在英文 locale 下重译为英文（不改历史数据）。"""
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_EN_STRINGS)
+            assert _translate_tag("【📰 金融核心-贵金属】") == "[📰 Finance-Precious Metals]"
+
+    def test_legacy_plain_category_relocalized(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_EN_STRINGS)
+            assert _translate_tag("金融核心-贵金属") == "Finance-Precious Metals"
+
+    def test_legacy_rule_code_translated(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_EN_STRINGS)
+            assert _translate_tag("policy") == "Policy"
+
+    def test_legacy_formatted_rule_tag_relocalized(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_EN_STRINGS)
+            assert _translate_tag("【🏛️ 政策】") == "[🏛️ Policy]"
+
+    def test_unknown_tag_kept_as_is(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("自定义标签") == "自定义标签"
+
+    def test_empty_tag_returns_empty(self):
+        assert _translate_tag("") == ""
+
+    def test_comma_separated_legacy_tags(self):
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("policy,宏观") == "政策,宏观"
+
+    def test_legacy_pseudo_tags_suppressed(self):
+        """旧实现落库的分类失败伪标签不携带分类信息，渲染时按缺失抑制（R21）。"""
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("【[NEWS] unknown】") == ""
+            assert _translate_tag("unknown") == ""
+            assert _translate_tag("【📰 News】") == ""
+            assert _translate_tag("资讯") == ""
+
+    def test_misowned_l2_code_uses_real_owner(self):
+        """L1/L2 归属不一致时按 L2 的实际归属渲染，不丢失分类。"""
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("📰|macro_economy.macro_policy") == "【📰 金融核心-宏观政策】"
