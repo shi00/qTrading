@@ -311,6 +311,11 @@ class ScreeningHistory(Base):
     # 追加在业务列末尾，保持既有 tuple 位置契约不被中间插入破坏。
     block_amount_wan = Column(Numeric(20, 4), info={"null_protected": True})
     block_vol_wanshare = Column(Numeric(20, 4), info={"null_protected": True})
+    # D3-01：AI 结论状态显式落库（analyzed / rejected），用于区分「AI 推荐」与「AI 明确
+    # 否决」。NULL = 未记录（旧调用方/存量行），不冒充具体状态（R21）；统计与学习分桶
+    # 据此隔离否决行，旧行以 conclusion_label='reject' 兜底。追加在业务列末尾，保持既有
+    # tuple 位置契约不被中间插入破坏。
+    ai_status = Column(String(20))
     created_at = Column(DateTime(timezone=False), server_default=text("now()"))
 
     __table_args__ = (

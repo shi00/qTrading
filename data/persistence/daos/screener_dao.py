@@ -84,6 +84,10 @@ def _build_learning_snapshot(
         t.c.strategy_name,
         # 快照需携带标签列供统计按 WIN/LOSS 计数（样本查询在快照外过滤标签）。
         t.c.prediction_result,
+        # D3-01：携带 AI 状态用于在快照**之外**隔离否决行（过滤须先取最近运行，
+        # 若在去重前过滤会让同键旧推荐在新否决后复活）。
+        t.c.ai_status,
+        t.c.conclusion_label,
     ).where(
         t.c.alpha.isnot(None),
         t.c.t5_pct.isnot(None),
@@ -100,6 +104,24 @@ def _build_learning_snapshot(
         stmt.ext(distinct_on(t.c.trade_date, t.c.strategy_name, t.c.ts_code))
         .order_by(t.c.trade_date, t.c.strategy_name, t.c.ts_code, t.c.id.desc())
         .subquery("latest_learning")
+    )
+
+
+def _recommended_scope(c: typing.Any) -> sa.ColumnElement[bool]:
+    """推荐（非否决）行作用域谓词——必须在「最近运行」快照**之外**施加（D3-01）。
+
+    - 新数据：``ai_status == 'rejected'`` 为 AI 明确否决；
+    - 旧数据：``ai_status IS NULL AND conclusion_label == 'reject'``（MINOR-03 语义兜底）；
+    - ``ai_status IS NULL`` 且结论非 ``reject``（含存量 ``ai_score=0`` 歧义行）不强行归类，
+      保持原口径（R21）。
+
+    使用 ``IS [NOT] DISTINCT FROM`` 而非裸等值：裸等值在 NULL 上产生三值逻辑，会把
+    「未记录状态」的历史行整行丢弃；本谓词对 NULL 输入确定返回 True（保留）。
+    过滤一律放在 DISTINCT ON 之后：若前移，同键旧推荐会在新一次否决后「复活」。
+    """
+    return sa.and_(
+        c.ai_status.is_distinct_from("rejected"),
+        sa.or_(c.ai_status.is_not(None), c.conclusion_label.is_distinct_from("reject")),
     )
 
 
@@ -510,6 +532,9 @@ class ScreenerDao(BaseDao):
         - 胜率：prediction_result 为 WIN/LOSS 的逐股计数（样例单位=股票行，跨日由消费端累计，
           与日序列 N 独立，四审 M2）。
         - NULL 基准：benchmark_code 为 NULL 的历史行自成一组（UI 归入「基准未知」组）。
+        - D3-01 否决隔离：AI 明确否决（``ai_status='rejected'``，旧行
+          ``conclusion_label='reject'``）的行在「最近运行」去重**之后**排除，不计入推荐
+          持仓的胜率/收益；去重前过滤会让同键旧推荐在新否决后复活。
         - 窗口：近 REVIEW_STATS_WINDOW_DAYS 天，与 get_history_tree 共用常量。
         全 SQLAlchemy Core（参数化 window_days），无 SQL 注入（R4）。
         """
@@ -525,6 +550,9 @@ class ScreenerDao(BaseDao):
                 sh.c.t5_pct,
                 sh.c.alpha,
                 sh.c.prediction_result,
+                # D3-01：否决行隔离所需的 AI 状态列（过滤在快照之外）。
+                sh.c.ai_status,
+                sh.c.conclusion_label,
             )
             .where(
                 sh.c.trade_date
@@ -552,6 +580,7 @@ class ScreenerDao(BaseDao):
                 sa.func.count().filter(latest.c.prediction_result == "LOSS").label("loss_cnt"),
             )
             .select_from(latest)
+            .where(_recommended_scope(latest.c))
             .group_by(latest.c.trade_date, latest.c.strategy_name, latest.c.benchmark_code)
             .order_by(latest.c.strategy_name, latest.c.benchmark_code, latest.c.trade_date)
         )
@@ -569,6 +598,9 @@ class ScreenerDao(BaseDao):
         - 指标独立 N：t1_pct / t5_pct / alpha 各以非 NULL 股票独立聚类求日组合均值与有效
           样本数（AVG/COUNT 自动忽略 NULL）。
         - 胜率：prediction_result 为 WIN/LOSS 的逐股计数。
+        - D3-01 否决隔离：AI 明确否决的行在「最近运行」去重**之后**排除，不进入 AI 组
+          （否则否决 0 分会拉低 AI 选股组 Alpha/胜率）；``has_ai`` 仍按 ``ai_score IS NOT
+          NULL`` 定义，只在推荐行上计算。
         - 窗口：近 REVIEW_STATS_WINDOW_DAYS 天。
         全 SQLAlchemy Core（参数化 window_days），无 SQL 注入（R4）。
         """
@@ -585,6 +617,9 @@ class ScreenerDao(BaseDao):
                 sh.c.t5_pct,
                 sh.c.alpha,
                 sh.c.prediction_result,
+                # D3-01：否决行隔离所需的 AI 状态列（has_ai 分组只在推荐行上计算）。
+                sh.c.ai_status,
+                sh.c.conclusion_label,
             )
             .where(
                 sh.c.trade_date
@@ -614,6 +649,7 @@ class ScreenerDao(BaseDao):
                 sa.func.count().filter(latest.c.prediction_result == "LOSS").label("loss_cnt"),
             )
             .select_from(latest)
+            .where(_recommended_scope(latest.c))
             .group_by(latest.c.trade_date, latest.c.strategy_name, latest.c.benchmark_code, has_ai)
             .order_by(latest.c.strategy_name, latest.c.benchmark_code, has_ai, latest.c.trade_date)
         )
@@ -1104,6 +1140,9 @@ class ScreenerDao(BaseDao):
         D03-F04：资格过滤与「最近一次运行」去重统一由 :func:`_build_learning_snapshot`
         承载，**WIN/LOSS 标签过滤放在快照之外**。若标签先于去重施加，同键旧 WIN 会在新
         LOSS 运行后仍被单独取出（旧标签复活），与总体统计口径分叉。
+
+        D3-01：AI 明确否决的行在快照之外经 :func:`_recommended_scope` 排除——否决股
+        （如被排雷后暴跌）不得作为「AI 选股失败样本」注入 few-shot，反向污染模型判断。
         """
         label = "WIN" if is_win else "LOSS"
         t = Base.metadata.tables["screening_history"]
@@ -1125,7 +1164,7 @@ class ScreenerDao(BaseDao):
             latest.c.index_pct,
             latest.c.ai_score,
             latest.c.benchmark_code,
-        ).where(latest.c.prediction_result == label)
+        ).where(latest.c.prediction_result == label, _recommended_scope(latest.c))
         # D4-M3: 次键与 alpha 同为 T+5 窗口，避免「T+5 超额 + T+1 单日」口径混排。
         stmt = stmt.order_by(order_dir(latest.c.alpha), order_dir(latest.c.t5_pct)).limit(limit)
         df = await self._read_db_select(stmt)
@@ -1145,19 +1184,26 @@ class ScreenerDao(BaseDao):
         D03-F04：统计与 :meth:`get_learning_context` 共用 :func:`_build_learning_snapshot`
         的「最近研究快照」关系与资格过滤，``total`` 计独立研究键而非重跑次数——否则同键
         30 次重跑会让 ``total`` 虚高穿透 ``REVIEW_MIN_SAMPLE`` 门槛。
+
+        D3-01：AI 明确否决的行在快照之外排除（与样本查询同一谓词），总体胜率/Alpha
+        不把否决股计入推荐表现。
         """
         t = Base.metadata.tables["screening_history"]
         if as_of is not None and isinstance(as_of, datetime.datetime):
             as_of = as_of.date()
         # 与样本查询同一关系：先按三键取最近一次运行，再对快照做 COUNT / 胜负 / 均值 / 中位数。
         latest = _build_learning_snapshot(t, as_of=as_of, strategy_name=strategy_name)
-        stmt = sa.select(
-            sa.func.count().label("total"),
-            sa.func.count().filter(latest.c.prediction_result == "WIN").label("win_cnt"),
-            sa.func.count().filter(latest.c.prediction_result == "LOSS").label("loss_cnt"),
-            sa.func.avg(latest.c.alpha).label("alpha_mean"),
-            sa.func.percentile_cont(0.5).within_group(latest.c.alpha).label("alpha_median"),
-        ).select_from(latest)
+        stmt = (
+            sa.select(
+                sa.func.count().label("total"),
+                sa.func.count().filter(latest.c.prediction_result == "WIN").label("win_cnt"),
+                sa.func.count().filter(latest.c.prediction_result == "LOSS").label("loss_cnt"),
+                sa.func.avg(latest.c.alpha).label("alpha_mean"),
+                sa.func.percentile_cont(0.5).within_group(latest.c.alpha).label("alpha_median"),
+            )
+            .select_from(latest)
+            .where(_recommended_scope(latest.c))
+        )
         df = await self._read_db_select(stmt)
         if df is None or df.empty:
             return None

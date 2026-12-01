@@ -607,6 +607,41 @@ class TestScreenerDaoGetLearningContext:
         assert "latest_learning.alpha" in sql
 
     @pytest.mark.asyncio
+    async def test_rejected_scope_applied_outside_latest_snapshot(self):
+        """D3-01：AI 否决行隔离必须作用在「最近运行」快照之外。
+
+        若把否决过滤前移到 DISTINCT ON 之前，同键旧推荐会在新一次否决后「复活」，
+        与总体统计口径分叉。
+        """
+        from sqlalchemy.dialects import postgresql
+
+        dao = ScreenerDao(MagicMock())
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_learning_context(limit=3, is_win=True)
+        stmt = dao._read_db_select.call_args[0][0]
+        sql = str(stmt.compile(dialect=postgresql.dialect()))
+        snapshot_sql, sep, outer_sql = sql.partition(") AS latest_learning")
+        assert sep, "样本查询必须基于 latest_learning 快照关系"
+        assert "IS DISTINCT FROM" not in snapshot_sql
+        assert "latest_learning.ai_status IS DISTINCT FROM" in outer_sql
+        assert "latest_learning.conclusion_label IS DISTINCT FROM" in outer_sql
+        assert {"rejected", "reject"} <= set(stmt.compile().params.values())
+
+    @pytest.mark.asyncio
+    async def test_learning_stats_exclude_rejected_outside_snapshot(self):
+        """D3-01：学习总体统计同样在快照之外排除否决行（推荐表现口径）。"""
+        from sqlalchemy.dialects import postgresql
+
+        dao = ScreenerDao(MagicMock())
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_learning_context_stats()
+        sql = str(dao._read_db_select.call_args[0][0].compile(dialect=postgresql.dialect()))
+        snapshot_sql, sep, outer_sql = sql.partition(") AS latest_learning")
+        assert sep
+        assert "IS DISTINCT FROM" not in snapshot_sql
+        assert "latest_learning.ai_status IS DISTINCT FROM" in outer_sql
+
+    @pytest.mark.asyncio
     async def test_stats_and_samples_share_scope_filters(self):
         """D03-F04：stats 与样本共用同一范围与资格关系（含 as_of / strategy_name）。
 
@@ -2216,6 +2251,23 @@ class TestScreenerDaoGetStrategyReviewStats:
         assert "GROUP BY" in sql
         assert "screening_history.benchmark_code" in sql
 
+    @pytest.mark.asyncio
+    async def test_rejected_scope_applied_outside_latest_snapshot(self):
+        """D3-01：策略复盘统计在「最近运行」去重之后隔离 AI 否决行。"""
+        from sqlalchemy.dialects import postgresql
+
+        dao = ScreenerDao(MagicMock())
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_strategy_review_stats()
+        stmt = dao._read_db_select.call_args.args[0]
+        sql = str(stmt.compile(dialect=postgresql.dialect()))
+        snapshot_sql, sep, outer_sql = sql.partition(") AS latest_review_stats")
+        assert sep, "统计查询必须基于 latest_review_stats 快照关系"
+        assert "IS DISTINCT FROM" not in snapshot_sql
+        assert "latest_review_stats.ai_status IS DISTINCT FROM" in outer_sql
+        assert "latest_review_stats.conclusion_label IS DISTINCT FROM" in outer_sql
+        assert {"rejected", "reject"} <= set(stmt.compile().params.values())
+
 
 class TestScreenerDaoGetAiAttributionStats:
     """BIZ-04 第二层: get_ai_attribution_stats 聚合 SQL 构建 (mock 读通道)。"""
@@ -2235,6 +2287,22 @@ class TestScreenerDaoGetAiAttributionStats:
         assert "loss_cnt" in sql
         assert "group by" in sql.lower()
         dao._read_db_select.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_rejected_scope_applied_outside_latest_snapshot(self) -> None:
+        """D3-01：AI 归因在「最近运行」去重之后隔离否决行，避免 0 分否决拉低 AI 组。"""
+        from sqlalchemy.dialects import postgresql
+
+        dao = ScreenerDao(MagicMock())
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_ai_attribution_stats()
+        stmt = dao._read_db_select.call_args[0][0]
+        sql = str(stmt.compile(dialect=postgresql.dialect()))
+        snapshot_sql, sep, outer_sql = sql.partition(") AS latest_ai_attribution")
+        assert sep, "AI 归因查询必须基于 latest_ai_attribution 快照关系"
+        assert "IS DISTINCT FROM" not in snapshot_sql
+        assert "latest_ai_attribution.ai_status IS DISTINCT FROM" in outer_sql
+        assert "latest_ai_attribution.conclusion_label IS DISTINCT FROM" in outer_sql
 
 
 class TestScreenerDaoScreeningDerivation:
