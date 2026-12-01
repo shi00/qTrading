@@ -44,6 +44,15 @@ _CNY_SCALE_BY_LOCALE: Mapping[str, float] = MappingProxyType(
         "en_US": 1_000_000_000.0,
     }
 )
+# 北向资金 north_money 原始单位为百万元（data.constants.HSGT_NORTH_MONEY_UNIT）。
+HSGT_MILLION_CNY = 1_000_000.0
+# 货币小单位量级（按 locale）：zh「万」=1e4，en「M」=1e6。
+_CNY_SMALL_SCALE_BY_LOCALE: Mapping[str, float] = MappingProxyType(
+    {
+        "zh_CN": 10_000.0,
+        "en_US": 1_000_000.0,
+    }
+)
 _LOT_SCALE = 10_000.0  # 手 → 万手
 
 
@@ -100,6 +109,23 @@ def display_scale(family: str) -> float:
     if family == "cny":
         return _CNY_SCALE_BY_LOCALE.get(I18n.current_locale(), _CNY_YI)
     return _LOT_SCALE
+
+
+def format_hsgt_amount(val: Any) -> str:
+    """北向资金净额（原始百万元）→ 当前 locale 展示（D5-09）。
+
+    展示口径：优先大单位（zh「亿」/ en「B」），绝对值不足大单位量级时
+    退到小单位（zh「万」/ en「M」）。缺失/非有限值返回 "-"（R21 不伪装为 0）。
+    本函数只做展示换算，locale 感知留在 UI 层，数据层保持语言无关。
+    """
+    if not is_valid_number(val):
+        return "-"
+    base = float(val) * HSGT_MILLION_CNY
+    big = display_scale("cny")
+    if abs(base) >= big:
+        return f"{base / big:.2f}{I18n.get('unit_yi')}"
+    small = _CNY_SMALL_SCALE_BY_LOCALE.get(I18n.current_locale(), 10_000.0)
+    return f"{base / small:.0f}{I18n.get('unit_wan')}"
 
 
 COLUMN_UNIT_SPECS: Mapping[str, ColumnUnitSpec] = MappingProxyType(

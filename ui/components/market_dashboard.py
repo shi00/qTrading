@@ -16,6 +16,7 @@ import typing
 
 import flet as ft
 
+from ui.components.unit_format import format_hsgt_amount, is_valid_number
 from ui.i18n import I18n, get_observable_state
 from ui.testing.anchor import anchored
 from ui.testing.e2e_ids import EIDS, Eid
@@ -58,12 +59,43 @@ def _has_index_data(info: MarketIndexRow) -> bool:
 
 
 def _has_hsgt_data(info: HsgtRow) -> bool:
-    """MINOR-12: 北向卡是否有数据 — value 非占位符 (与指数卡同款判定).
+    """MINOR-12: 北向卡是否有数据 — 净额有效（含真实零值）即有数据。
 
-    上游北向 0 值仍产出真实数值 (仅 color="grey"), 故判定必须基于 value
-    而非 color, 避免"真实零流向"被误判为无数据.
+    D5-09: 判定基于语言无关的原始净额；缺失/NaN/Inf 视为无数据（R21），
+    真实 0.0 属于合法零流向，不得误判为空态。
     """
-    return _has_value(info.value)
+    return is_valid_number(info.north_money)
+
+
+# D5-09: 流向语义枚举 → i18n 文案 key（渲染层按当前 locale 翻译）。
+_HSGT_FLOW_I18N: dict[str, str] = {
+    "inflow": "home_inflow",
+    "outflow": "home_outflow",
+    "flat": "home_hsgt_flat",
+}
+
+
+def _resolve_hsgt_flow(info: HsgtRow) -> str | None:
+    """解析流向枚举；上游缺枚举时按净额符号兜底，缺失返回 None（R21）。"""
+    if info.flow in _HSGT_FLOW_I18N:
+        return info.flow
+    amount = info.north_money
+    if amount is None:
+        return None
+    if amount > 0:
+        return "inflow"
+    if amount < 0:
+        return "outflow"
+    return "flat"
+
+
+def _hsgt_flow_color(flow: str | None) -> str:
+    """流向 → AppColors token（A股红涨绿跌，持平中性）。"""
+    if flow == "inflow":
+        return AppColors.UP_RED
+    if flow == "outflow":
+        return AppColors.DOWN_GREEN
+    return AppColors.TEXT_SECONDARY
 
 
 def _as_of_label(as_of: str | None, data_date: str) -> str | None:
@@ -149,30 +181,33 @@ def _build_index_card(title_key: str, info: MarketIndexRow, data_date: str = "--
 def _build_hsgt_card(info: HsgtRow, data_date: str = "--") -> ft.Container:
     """Build the northbound funds (HSGT) card — pure function.
 
-    MINOR-12: 无数据 (value 为占位符, 与指数卡 _has_index_data 同款判定) 时
-    渲染中性占位文案并省略 sub — 避免占位 "-" 被着色的"数值+流向"样式误读为
-    真实净流入/流出 (报告 MINOR-12: 北向缺"无数据"分支). 有数据时按流向着色.
+    MINOR-12: 无数据（净额缺失）时渲染中性占位文案并省略 sub — 避免空态被
+    着色的"数值+流向"样式误读为真实净流入/流出。有数据时按流向着色。
+
+    D5-09: 金额量级换算与流向文案在此按当前 I18n locale 动态完成；输入为
+    语言无关的原始净额（百万元）与语义枚举，locale 切换后卡片自动重渲染。
 
     UIR-F03-002: 分量 as_of 与页头主日期不同时追加日期提示行 (单分量回退场景)。
     """
     style = AppStyles.dashboard_card()
     has_data = _has_hsgt_data(info)
+    flow = _resolve_hsgt_flow(info)
     value_text = ft.Text(
-        info.value if has_data else I18n.get("home_index_empty"),
+        format_hsgt_amount(info.north_money) if has_data else I18n.get("home_index_empty"),
         size=AppStyles.FONT_SIZE_HEADLINE,
         weight=ft.FontWeight.BOLD,
-        color=_resolve_color(info.color) if has_data else AppColors.TEXT_SECONDARY,
+        color=_hsgt_flow_color(flow) if has_data else AppColors.TEXT_SECONDARY,
         no_wrap=True,  # 中文占位防折行 (与指数卡一致)
     )
     sub_controls = (
         [
             ft.Text(
-                info.sub,
+                I18n.get(_HSGT_FLOW_I18N[flow]),
                 size=AppStyles.FONT_SIZE_BODY_SM,
                 color=AppColors.TEXT_SECONDARY,
             )
         ]
-        if has_data
+        if has_data and flow is not None
         else []
     )
     # UIR-F03-002: 空卡（暂无数据）不渲染 as_of，避免「暂无数据 + 数据截至」自相矛盾（R21）。

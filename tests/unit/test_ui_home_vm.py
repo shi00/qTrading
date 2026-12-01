@@ -37,7 +37,8 @@ class TestHomeViewModelInit:
         assert vm.state.is_loading_more is False
         assert vm.state.news_rows == ()
         assert vm.state.market_indices == ()
-        assert vm.state.market_hsgt.value == "--"
+        assert vm.state.market_hsgt.north_money is None
+        assert vm.state.market_hsgt.flow is None
         assert vm.state.market_hot_concepts == ()
         assert vm.state.market_date == "--"
         assert vm.state.market_stale is False
@@ -147,7 +148,7 @@ class TestHomeViewModelMarketData:
         """从缓存加载市场数据"""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [{"name": "AI", "change": "+5%", "color": "red"}],
             "date": "2024-03-21",
             "stale": False,
@@ -161,7 +162,8 @@ class TestHomeViewModelMarketData:
             assert result == mock_data
             assert len(vm.state.market_indices) == 1
             assert vm.state.market_indices[0].value == "3000"
-            assert vm.state.market_hsgt.value == "100亿"
+            assert vm.state.market_hsgt.north_money == 10000.0
+            assert vm.state.market_hsgt.flow == "inflow"
             assert len(vm.state.market_hot_concepts) == 1
             assert vm.state.market_date == "2024-03-21"
 
@@ -170,7 +172,7 @@ class TestHomeViewModelMarketData:
         """市场数据重试逻辑"""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "2024-03-21",
             "stale": False,
@@ -207,7 +209,7 @@ class TestHomeViewModelMarketData:
         """获取缓存市场数据"""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "2024-03-21",
             "stale": False,
@@ -226,7 +228,7 @@ class TestHomeViewModelMarketData:
         """UIR-F03-002: 单分量回退 → 页头 key 为 market_data_mixed_dates, 行 as_of 分别归属."""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "80亿", "color": "GREEN", "sub": "净流出"},
+            "hsgt": {"north_money": 8000.0, "flow": "outflow"},
             "hot_concepts": [],
             "date": "20260615",
             "stale": True,
@@ -252,7 +254,7 @@ class TestHomeViewModelMarketData:
         """UIR-F03-002 对称: 指数回退、北向当日 → 混合 key 依然命中, 归属互换."""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "80亿", "color": "GREEN", "sub": "净流出"},
+            "hsgt": {"north_money": 8000.0, "flow": "outflow"},
             "hot_concepts": [],
             "date": "20260615",
             "stale": True,
@@ -274,7 +276,7 @@ class TestHomeViewModelMarketData:
         """UIR-F03-002: 旧缓存无分量日期键 → as_of 为 None, 页头退回 cached_at (不判混合)."""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "20260613",
             "stale": True,
@@ -297,7 +299,7 @@ class TestHomeViewModelMarketData:
         """UIR-F03-002: 回退仍空 (分量 as_of None) → 不伪称混合/更早, 退回 cached_at (R21)."""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "-", "color": "grey", "sub": "-"},
+            "hsgt": {"north_money": None, "flow": None, "trade_date": None},
             "hot_concepts": [],
             "date": "20260615",
             "stale": True,
@@ -318,7 +320,7 @@ class TestHomeViewModelMarketData:
         """UIR-F03-002: 新数据 (非 stale) → 页头 home_data_date, 分量日期与页头一致."""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "20260615",
             "stale": False,
@@ -341,7 +343,7 @@ class TestHomeViewModelMarketData:
         页头日期须为实际取到数据的交易日 D-1, 不能仍标名义日 D (R21/R24)。"""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "-", "color": "grey", "sub": "-"},
+            "hsgt": {"north_money": None, "flow": None, "trade_date": None},
             "hot_concepts": [],
             "date": "20260615",
             "stale": True,
@@ -578,7 +580,8 @@ class TestHomeViewModelStateManagement:
         assert vm.state.news_page == 0
         assert vm.state.news_rows == ()
         assert vm.state.market_indices == ()
-        assert vm.state.market_hsgt.value == "--"
+        assert vm.state.market_hsgt.north_money is None
+        assert vm.state.market_hsgt.flow is None
         assert vm.state.market_hot_concepts == ()
         # UIR-F03-002: 分量日期与页头 key 同步重置
         assert vm.state.market_indices_date is None
@@ -724,7 +727,7 @@ class TestHomeViewModelStateManagement:
         """市场服务更新: 更新 market_indices/hsgt/hot_concepts"""
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [{"name": "AI", "change": "+5%", "color": "red"}],
             "date": "2024-03-21",
             "stale": False,
@@ -738,7 +741,8 @@ class TestHomeViewModelStateManagement:
 
         assert len(vm.state.market_indices) == 1
         assert vm.state.market_indices[0].value == "3000"
-        assert vm.state.market_hsgt.value == "100亿"
+        assert vm.state.market_hsgt.north_money == 10000.0
+        assert vm.state.market_hsgt.flow == "inflow"
         assert any(len(s.market_indices) == 1 for s in snapshots)
 
     @pytest.mark.asyncio

@@ -24,6 +24,17 @@ from ui.viewmodels.home_view_model import HotConceptRow, HsgtRow, MarketIndexRow
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _reset_locale_zh():
+    """北向金额/文案断言依赖默认 zh 口径；用例结束归位，避免跨用例 locale 泄漏。"""
+    from ui.i18n import I18n
+
+    original = I18n.current_locale()
+    I18n.set_locale("zh_CN")
+    yield
+    I18n.set_locale(original)
+
+
 def _source_without_docstrings(source: str) -> str:
     """移除模块/函数/类 docstring 后的源码，用于契约守护检查。"""
     tree = ast.parse(source)
@@ -264,52 +275,59 @@ class TestHasIndexData:
 
 
 class TestHasHsgtData:
-    """MINOR-12: _has_hsgt_data 判定 — 与指数卡同款占位符判定, 0 值不误判。"""
+    """MINOR-12/D5-09: _has_hsgt_data 判定 — 有效净额即数据, 真实 0 值不误判。"""
 
     def test_has_data_true(self) -> None:
         from ui.components.market_dashboard import _has_hsgt_data
 
-        assert _has_hsgt_data(HsgtRow(value="100亿")) is True
+        assert _has_hsgt_data(HsgtRow(north_money=100.0)) is True
 
-    def test_has_data_false_single_dash(self) -> None:
-        """上游空数据占位符 '-' → 无数据."""
-        from ui.components.market_dashboard import _has_hsgt_data
-
-        assert _has_hsgt_data(HsgtRow(value="-")) is False
-
-    def test_has_data_false_default_double_dash(self) -> None:
-        """HsgtRow() 默认 '--' → 无数据."""
+    def test_has_data_false_default(self) -> None:
+        """HsgtRow() 默认净额 None → 无数据."""
         from ui.components.market_dashboard import _has_hsgt_data
 
         assert _has_hsgt_data(HsgtRow()) is False
 
-    def test_has_data_true_real_zero_flow(self) -> None:
-        """真实零流向 (color='grey' 但 value 非占位) 视为有数据 (不被灰色误判)."""
+    def test_has_data_false_none(self) -> None:
+        """显式 None（上游缺失）→ 无数据 (R21)."""
         from ui.components.market_dashboard import _has_hsgt_data
 
-        assert _has_hsgt_data(HsgtRow(value="0万", sub="流出", color="grey")) is True
+        assert _has_hsgt_data(HsgtRow(north_money=None, flow=None)) is False
+
+    def test_has_data_false_nan(self) -> None:
+        """NaN 非合法业务值 → 无数据 (R21 不伪装)."""
+        from ui.components.market_dashboard import _has_hsgt_data
+
+        assert _has_hsgt_data(HsgtRow(north_money=float("nan"))) is False
+
+    def test_has_data_true_real_zero_flow(self) -> None:
+        """真实零流向 (0.0 + flat) 视为有数据 (不被中性色误判)."""
+        from ui.components.market_dashboard import _has_hsgt_data
+
+        assert _has_hsgt_data(HsgtRow(north_money=0.0, flow="flat")) is True
 
 
 class TestBuildHsgtCard:
     """_build_hsgt_card 纯函数测试：验证北向资金卡片渲染。"""
 
     def test_full_info_renders_value_and_sub(self, mock_i18n_state, mock_app_colors_state) -> None:
-        """完整 info：value/sub 显示，color 解析。"""
+        """完整 info：原始净额按 locale 换算，flow 翻译为文案，颜色解析。"""
         from ui.components.market_dashboard import _build_hsgt_card
         from ui.i18n import I18n
         from ui.theme import AppColors
 
-        info = HsgtRow(value="100亿", sub="净流入", color="RED")
+        # 10000 百万元 = 100 亿元
+        info = HsgtRow(north_money=10000.0, flow="inflow")
         card = _build_hsgt_card(info)
 
         assert isinstance(card, ft.Container)
         col = card.content
         # 第 1 项：title = I18n.get("home_northbound")
         assert col.controls[0].value == I18n.get("home_northbound")
-        # 第 2 项：value
-        assert col.controls[1].value == "100亿"
-        # 第 3 项：sub
-        assert col.controls[2].value == "净流入"
+        # 第 2 项：value（按当前 locale 换算）
+        assert col.controls[1].value == "100.00亿"
+        # 第 3 项：sub（flow 翻译）
+        assert col.controls[2].value == I18n.get("home_inflow")
         # value 的 color 解析为 UP
         assert col.controls[1].color == AppColors.UP_RED
 
@@ -326,29 +344,102 @@ class TestBuildHsgtCard:
         assert col.controls[1].color == AppColors.TEXT_SECONDARY
         assert len(col.controls) == 2, "无数据卡仅标题+占位 (无 sub 行)"
 
-    def test_upstream_dash_value_shows_placeholder(self, mock_i18n_state, mock_app_colors_state) -> None:
-        """上游空数据占位符 '-' → 占位文案 (非着色数值), 省略 sub."""
+    def test_missing_amount_ignores_stale_flow(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """R21: 净额缺失时即使携带 flow 也不得渲染着色数值/流向 (空态优先)."""
         from ui.components.market_dashboard import _build_hsgt_card
         from ui.i18n import I18n
 
-        card = _build_hsgt_card(HsgtRow(value="-", sub="-", color="grey"))
+        card = _build_hsgt_card(HsgtRow(north_money=None, flow="inflow"))
 
         col = card.content
         assert col.controls[1].value == I18n.get("home_index_empty")
         assert len(col.controls) == 2
 
     def test_real_zero_flow_renders_value_not_placeholder(self, mock_i18n_state, mock_app_colors_state) -> None:
-        """真实零流向 (color='grey' 但 value 非占位) → 渲染数值+sub (非占位)."""
+        """真实零流向 (0.0 + flat) → 渲染数值+「持平」(非占位)."""
         from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
         from ui.theme import AppColors
 
-        card = _build_hsgt_card(HsgtRow(value="0万", sub="流出", color="grey"))
+        card = _build_hsgt_card(HsgtRow(north_money=0.0, flow="flat"))
 
         col = card.content
         assert col.controls[1].value == "0万"
-        assert col.controls[1].color == AppColors.TEXT_SECONDARY  # grey → 中性
-        assert col.controls[2].value == "流出"
+        assert col.controls[1].color == AppColors.TEXT_SECONDARY  # flat → 中性
+        assert col.controls[2].value == I18n.get("home_hsgt_flat")
         assert len(col.controls) == 3
+
+
+class TestHsgtLocaleRendering:
+    """D5-09: 北向金额量级与流向文案由渲染层按当前 locale 动态换算。"""
+
+    def test_zh_large_amount_uses_yi(self, mock_i18n_state, mock_app_colors_state) -> None:
+        from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
+
+        card = _build_hsgt_card(HsgtRow(north_money=500.0, flow="inflow"))
+        col = card.content
+        assert col.controls[1].value == f"5.00{I18n.get('unit_yi')}"
+        assert col.controls[2].value == I18n.get("home_inflow")
+
+    def test_zh_small_amount_uses_wan(self, mock_i18n_state, mock_app_colors_state) -> None:
+        from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
+
+        card = _build_hsgt_card(HsgtRow(north_money=50.0, flow="inflow"))
+        col = card.content
+        assert col.controls[1].value == f"5000{I18n.get('unit_wan')}"
+
+    def test_en_large_amount_uses_billion(self, mock_i18n_state, mock_app_colors_state) -> None:
+        from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
+
+        I18n.set_locale("en_US")
+        card = _build_hsgt_card(HsgtRow(north_money=1500.0, flow="inflow"))
+        col = card.content
+        assert col.controls[1].value == f"1.50{I18n.get('unit_yi')}"
+        assert col.controls[2].value == I18n.get("home_inflow")
+
+    def test_en_small_amount_uses_million(self, mock_i18n_state, mock_app_colors_state) -> None:
+        from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
+
+        I18n.set_locale("en_US")
+        card = _build_hsgt_card(HsgtRow(north_money=500.0, flow="inflow"))
+        col = card.content
+        assert col.controls[1].value == f"500{I18n.get('unit_wan')}"
+
+    def test_locale_switch_recomputes_from_same_raw_row(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """同一原始行在 zh/en 下渲染不同 —— 证明换算与翻译发生在渲染层而非缓存。"""
+        from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
+
+        info = HsgtRow(north_money=500.0, flow="inflow")
+        zh_col = _build_hsgt_card(info).content
+        I18n.set_locale("en_US")
+        en_col = _build_hsgt_card(info).content
+
+        assert zh_col.controls[1].value != en_col.controls[1].value
+        assert zh_col.controls[2].value != en_col.controls[2].value
+
+    def test_negative_flow_uses_down_green(self, mock_i18n_state, mock_app_colors_state) -> None:
+        from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
+        from ui.theme import AppColors
+
+        card = _build_hsgt_card(HsgtRow(north_money=-50.0, flow="outflow"))
+        col = card.content
+        assert col.controls[1].value == "-5000万"
+        assert col.controls[1].color == AppColors.DOWN_GREEN
+        assert col.controls[2].value == I18n.get("home_outflow")
+
+    def test_missing_flow_derives_from_amount_sign(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """上游缺 flow 枚举时按净额符号兜底（不伪装缺失）。"""
+        from ui.components.market_dashboard import _build_hsgt_card
+        from ui.i18n import I18n
+
+        card = _build_hsgt_card(HsgtRow(north_money=500.0, flow=None))
+        assert card.content.controls[2].value == I18n.get("home_inflow")
 
 
 class TestAsOfLabel:
@@ -443,7 +534,7 @@ class TestHsgtCardAsOfRow:
         from ui.i18n import I18n
         from ui.theme import AppColors
 
-        info = HsgtRow(value="80亿", sub="净流出", color="GREEN", as_of="20260614")
+        info = HsgtRow(north_money=8000.0, flow="outflow", as_of="20260614")
         card = _build_hsgt_card(info, data_date="20260615")
 
         col = card.content
@@ -455,7 +546,7 @@ class TestHsgtCardAsOfRow:
         """as_of == 页头日期 (双回退/新数据) → 无日期行, 保持 3 控件."""
         from ui.components.market_dashboard import _build_hsgt_card
 
-        info = HsgtRow(value="80亿", sub="净流出", color="GREEN", as_of="20260615")
+        info = HsgtRow(north_money=8000.0, flow="outflow", as_of="20260615")
         card = _build_hsgt_card(info, data_date="20260615")
 
         col = card.content
@@ -466,7 +557,7 @@ class TestHsgtCardAsOfRow:
         from ui.components.market_dashboard import _build_hsgt_card
         from ui.i18n import I18n
 
-        info = HsgtRow(value="-", sub="-", color="GREY", as_of="20260614")
+        info = HsgtRow(north_money=None, flow=None, as_of="20260614")
         card = _build_hsgt_card(info, data_date="20260615")
 
         col = card.content
@@ -649,7 +740,7 @@ class TestMarketDashboardBody:
             MarketIndexRow(value="10000", change="-0.5%", color="GREEN"),
             MarketIndexRow(value="2000", change="+0.3%", color="RED"),
         )
-        hsgt = HsgtRow(value="50亿", sub="净流入", color="RED")
+        hsgt = HsgtRow(north_money=5000.0, flow="inflow")
         hot_concepts = (
             HotConceptRow(name="AI", change="+3%", color="red"),
             HotConceptRow(name="新能源", change="-1%", color="green"),
@@ -676,7 +767,7 @@ class TestMarketDashboardBody:
             MarketIndexRow(value="10000", change="-0.5%", color="GREEN", as_of="20260615"),
             MarketIndexRow(value="2000", change="+0.3%", color="RED", as_of="20260615"),
         )
-        hsgt = HsgtRow(value="50亿", sub="净流入", color="RED", as_of="20260614")
+        hsgt = HsgtRow(north_money=5000.0, flow="inflow", as_of="20260614")
         component = make_component(MarketDashboard, indices=indices, hsgt=hsgt, hot_concepts=(), data_date="20260615")
         run_mount_effects(component)
         result = render_once(component)

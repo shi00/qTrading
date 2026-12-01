@@ -702,12 +702,11 @@ class TestMarketDataServiceFetchMarketDataIntegration:
 
         # Mock _get_hsgt: return empty for today, valid for yesterday
         hsgt_yesterday = {
-            "name": "HSGT",
-            "value": "1.50亿",
-            "sub": "inflow",
-            "color": "red",
+            "north_money": 150.0,
+            "flow": "inflow",
+            "trade_date": "20260614",
         }
-        hsgt_today = {"name": "HSGT", "value": "-", "sub": "-", "color": "grey"}
+        hsgt_today = MarketDataService._get_empty_hsgt_data_static()
 
         async def fake_get_hsgt(date_str):
             if date_str == "20260615":
@@ -740,6 +739,54 @@ class TestMarketDataServiceFetchMarketDataIntegration:
     @patch("data.domain_services.market_data_service.TushareClient")
     @patch("data.domain_services.market_data_service.CacheManager")
     @patch("data.domain_services.market_data_service.TradeCalendarService")
+    async def test_fetch_zero_north_money_not_treated_as_empty(self, mock_tc_cls, mock_cm_cls, mock_api_cls, mock_news):
+        """R21 反向不变量: north_money=0.0 是有效数据，不得触发前日回退。"""
+        import datetime
+
+        mock_cache = MagicMock()
+        mock_cm_cls.return_value = mock_cache
+        mock_tc = MagicMock()
+        mock_tc_cls.return_value = mock_tc
+
+        svc = MarketDataService()
+        svc.cache = mock_cache
+        svc.api = mock_api_cls.return_value
+
+        today = datetime.date(2026, 6, 15)
+        yesterday = datetime.date(2026, 6, 14)
+        mock_cal = MagicMock()
+        mock_cal.get_latest_trade_date = AsyncMock(return_value=today)
+        mock_cal.get_prev_trade_date = AsyncMock(return_value=yesterday)
+        svc.trade_calendar = mock_cal
+
+        indices_today = [{"name": "SH", "value": "3000.00", "change": "+1.00%", "color": "red"}]
+        zero_hsgt = {"north_money": 0.0, "flow": "flat", "trade_date": "20260615"}
+        requested_dates: list[str] = []
+
+        async def fake_get_hsgt(date_str):
+            requested_dates.append(date_str)
+            if date_str == "20260615":
+                return dict(zero_hsgt)
+            return MarketDataService._get_empty_hsgt_data_static()
+
+        svc._get_indices_batch = AsyncMock(return_value=indices_today)
+        svc._get_hsgt = AsyncMock(side_effect=fake_get_hsgt)
+        mock_news.get_hot_concepts = AsyncMock(return_value=[])
+
+        await svc._fetch_market_data()
+
+        cached_data = svc.get_cached_data()
+        assert cached_data is not None
+        assert requested_dates == ["20260615"], "零值不得触发前日回退"
+        assert cached_data["hsgt"] == zero_hsgt
+        assert cached_data["hsgt_date"] == "20260615"
+        assert cached_data["stale"] is False
+
+    @pytest.mark.asyncio
+    @patch("data.domain_services.market_data_service.NewsFetcher")
+    @patch("data.domain_services.market_data_service.TushareClient")
+    @patch("data.domain_services.market_data_service.CacheManager")
+    @patch("data.domain_services.market_data_service.TradeCalendarService")
     async def test_fetch_full_fallback_updates_date(self, mock_tc_cls, mock_cm_cls, mock_api_cls, mock_news):
         """全部回退时 date 应更新为 prev_str"""
         import datetime
@@ -763,10 +810,9 @@ class TestMarketDataServiceFetchMarketDataIntegration:
 
         indices_yesterday = [{"name": "SH", "value": "3000.00", "change": "+1.00%", "color": "red"}]
         hsgt_yesterday = {
-            "name": "HSGT",
-            "value": "1.50亿",
-            "sub": "inflow",
-            "color": "red",
+            "north_money": 150.0,
+            "flow": "inflow",
+            "trade_date": "20260613",
         }
 
         async def fake_get_indices_batch(codes, date_str):
@@ -863,7 +909,7 @@ class TestMarketDataServiceFetchMarketDataIntegration:
 
         indices_today = [{"name": "SH", "value": "-", "change": "-", "color": "grey"}]
         indices_yesterday = [{"name": "SH", "value": "3000.00", "change": "+1.00%", "color": "red"}]
-        hsgt_today = {"name": "HSGT", "value": "1.50亿", "sub": "inflow", "color": "red"}
+        hsgt_today = {"north_money": 150.0, "flow": "inflow", "trade_date": "20260615"}
 
         async def fake_get_indices_batch(codes, date_str):
             if date_str == "20260615":
@@ -1071,7 +1117,8 @@ class TestMarketDataServiceGetHsgt:
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=df)
         svc = MarketDataService()
         result = await svc._get_hsgt("20240614")
-        assert result["color"] == "red"
+        assert result["north_money"] == 500.0
+        assert result["flow"] == "inflow"
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
@@ -1087,13 +1134,14 @@ class TestMarketDataServiceGetHsgt:
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=df)
         svc = MarketDataService()
         result = await svc._get_hsgt("20240614")
-        assert result["color"] == "green"
+        assert result["north_money"] == -50.0
+        assert result["flow"] == "outflow"
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
     @patch("data.domain_services.market_data_service.CacheManager")
     @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_empty_returns_grey(self, mock_tc, mock_cache_cls, mock_api):
+    async def test_empty_returns_missing_not_zero(self, mock_tc, mock_cache_cls, mock_api):
         mock_cache = MagicMock()
         mock_cache_cls.return_value = mock_cache
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=None)
@@ -1103,7 +1151,8 @@ class TestMarketDataServiceGetHsgt:
         svc = MarketDataService()
         svc.api = mock_api_inst
         result = await svc._get_hsgt("20240614")
-        assert result["color"] == "grey"
+        assert result["north_money"] is None
+        assert result["flow"] is None
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
@@ -1131,142 +1180,97 @@ class TestMarketDataServiceGetHsgt:
                     "Display conversion may be incorrect.",
                     "yuan",
                 )
-                assert result["color"] == "red"
+                assert result["north_money"] == 500.0
+                assert result["flow"] == "inflow"
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
     @patch("data.domain_services.market_data_service.CacheManager")
     @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_none_north_money_returns_empty_card(self, mock_tc, mock_cache_cls, mock_api):
-        """R21: north_money=None → 空卡占位（value='-'），不伪装为 0 / 不误附「流出」。"""
+    async def test_none_north_money_returns_missing(self, mock_tc, mock_cache_cls, mock_api):
+        """R21: north_money=None → 原始净额与流向均为 None，不伪装为 0 / 「流入」。"""
         mock_cache = MagicMock()
         mock_cache_cls.return_value = mock_cache
         df = pd.DataFrame({"north_money": [None]})
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=df)
         svc = MarketDataService()
         result = await svc._get_hsgt("20240614")
-        assert result["value"] == "-"
-        assert result["sub"] == "-"
-        assert result["color"] == "grey"
+        assert result["north_money"] is None
+        assert result["flow"] is None
+        assert result["trade_date"] is None
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
     @patch("data.domain_services.market_data_service.CacheManager")
     @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_nan_north_money_returns_empty_card(self, mock_tc, mock_cache_cls, mock_api):
-        """R21: north_money=NaN → 空卡占位（value='-'）。"""
+    async def test_nan_north_money_returns_missing(self, mock_tc, mock_cache_cls, mock_api):
+        """R21: north_money=NaN → 缺失语义（None），不伪装为 0。"""
         mock_cache = MagicMock()
         mock_cache_cls.return_value = mock_cache
         df = pd.DataFrame({"north_money": [float("nan")]})
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=df)
         svc = MarketDataService()
         result = await svc._get_hsgt("20240614")
-        assert result["value"] == "-"
-        assert result["sub"] == "-"
+        assert result["north_money"] is None
+        assert result["flow"] is None
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
     @patch("data.domain_services.market_data_service.CacheManager")
     @patch("data.domain_services.market_data_service.TradeCalendarService")
     async def test_zero_north_money_is_real_zero_not_missing(self, mock_tc, mock_cache_cls, mock_api):
-        """R21 反向不变量: north_money=0 是合法真实零 → value='0万'（非空态）。"""
+        """R21 反向不变量: north_money=0 是合法真实零 → 0.0 + flat（非空态）。"""
         mock_cache = MagicMock()
         mock_cache_cls.return_value = mock_cache
         df = pd.DataFrame({"north_money": [0.0]})
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=df)
         svc = MarketDataService()
         result = await svc._get_hsgt("20240614")
-        assert result["value"] == f"0{I18n.get('unit_wan')}"
-        assert result["color"] == "grey"
-        assert result["value"] != "-"
-
-    @pytest.mark.asyncio
-    @patch("data.domain_services.market_data_service.TushareClient")
-    @patch("data.domain_services.market_data_service.CacheManager")
-    @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_zero_north_money_shows_flat_sub(self, mock_tc, mock_cache_cls, mock_api):
-        """F03-001 残余: north_money=0 (持平) → sub 三态为「持平」, 不误显示「流出」。"""
-        mock_cache = MagicMock()
-        mock_cache_cls.return_value = mock_cache
-        df = pd.DataFrame({"north_money": [0.0]})
-        mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=df)
-        svc = MarketDataService()
-        result = await svc._get_hsgt("20240614")
-        assert result["sub"] == I18n.get("home_hsgt_flat")
-        assert result["sub"] != I18n.get("home_outflow")
-        assert result["color"] == "grey"
-        assert result["value"] != "-"
+        assert result["north_money"] == 0.0
+        assert result["flow"] == "flat"
+        assert result["trade_date"] == "20240614"
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
     @patch("data.domain_services.market_data_service.CacheManager")
     @patch("data.domain_services.market_data_service.TradeCalendarService")
     async def test_negative_north_money_keeps_outflow(self, mock_tc, mock_cache_cls, mock_api):
-        """R21 反向不变量: north_money 负数（真实流出）保留 green 流向。"""
+        """R21 反向不变量: north_money 负数（真实流出）保留负值与 outflow 枚举。"""
         mock_cache = MagicMock()
         mock_cache_cls.return_value = mock_cache
         df = pd.DataFrame({"north_money": [-50.0]})
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=df)
         svc = MarketDataService()
         result = await svc._get_hsgt("20240614")
-        assert result["color"] == "green"
-        assert result["value"] != "-"
+        assert result["north_money"] == -50.0
+        assert result["flow"] == "outflow"
 
     @pytest.mark.asyncio
     @patch("data.domain_services.market_data_service.TushareClient")
     @patch("data.domain_services.market_data_service.CacheManager")
     @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_zh_cn_large_value_numeric_unit(self, mock_tc, mock_cache_cls, mock_api):
-        """M18 zh_CN: 500 百万元 = 5 亿元 → "5.00亿"（数值与「亿」量级一致）。"""
+    async def test_payload_is_locale_independent(self, mock_tc, mock_cache_cls, mock_api):
+        """D5-09: 数据层不预翻译/预换算 —— 切换 locale 不改变返回载荷。"""
         mock_cache = MagicMock()
         mock_cache_cls.return_value = mock_cache
         mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=pd.DataFrame({"north_money": [500.0]}))
+        svc = MarketDataService()
         I18n.set_locale("zh_CN")
-        svc = MarketDataService()
-        result = await svc._get_hsgt("20240614")
-        assert result["value"] == f"5.00{I18n.get('unit_yi')}"
-
-    @pytest.mark.asyncio
-    @patch("data.domain_services.market_data_service.TushareClient")
-    @patch("data.domain_services.market_data_service.CacheManager")
-    @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_zh_cn_small_value_numeric_unit(self, mock_tc, mock_cache_cls, mock_api):
-        """M18 zh_CN: 50 百万元 = 5000 万元 → "5000万"（数值与「万」量级一致）。"""
-        mock_cache = MagicMock()
-        mock_cache_cls.return_value = mock_cache
-        mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=pd.DataFrame({"north_money": [50.0]}))
-        I18n.set_locale("zh_CN")
-        svc = MarketDataService()
-        result = await svc._get_hsgt("20240614")
-        assert result["value"] == f"5000{I18n.get('unit_wan')}"
-
-    @pytest.mark.asyncio
-    @patch("data.domain_services.market_data_service.TushareClient")
-    @patch("data.domain_services.market_data_service.CacheManager")
-    @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_en_us_large_value_numeric_unit(self, mock_tc, mock_cache_cls, mock_api):
-        """M18 en_US: 1500 百万元 = 15 亿元 = 1.5 B → "1.50B"（B=1e9 量级）。"""
-        mock_cache = MagicMock()
-        mock_cache_cls.return_value = mock_cache
-        mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=pd.DataFrame({"north_money": [1500.0]}))
+        zh_payload = await svc._get_hsgt("20240614")
         I18n.set_locale("en_US")
-        svc = MarketDataService()
-        result = await svc._get_hsgt("20240614")
-        assert result["value"] == f"1.50{I18n.get('unit_yi')}"
+        en_payload = await svc._get_hsgt("20240614")
 
-    @pytest.mark.asyncio
-    @patch("data.domain_services.market_data_service.TushareClient")
-    @patch("data.domain_services.market_data_service.CacheManager")
-    @patch("data.domain_services.market_data_service.TradeCalendarService")
-    async def test_en_us_small_value_numeric_unit(self, mock_tc, mock_cache_cls, mock_api):
-        """M18 en_US: 500 百万元 = 5 亿元 = 500 M → "500M"（M=1e6 量级，非旧版 5000M）。"""
-        mock_cache = MagicMock()
-        mock_cache_cls.return_value = mock_cache
-        mock_cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=pd.DataFrame({"north_money": [500.0]}))
-        I18n.set_locale("en_US")
-        svc = MarketDataService()
-        result = await svc._get_hsgt("20240614")
-        assert result["value"] == f"500{I18n.get('unit_wan')}"
+        assert (
+            zh_payload
+            == en_payload
+            == {
+                "north_money": 500.0,
+                "flow": "inflow",
+                "trade_date": "20240614",
+            }
+        )
+        # 不得再输出预格式化展示字段（value/sub/color/name）
+        assert set(zh_payload) == {"north_money", "flow", "trade_date"}
 
 
 class TestMarketDataServiceStartStop:

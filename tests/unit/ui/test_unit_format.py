@@ -245,3 +245,37 @@ class TestCritical02ResidualColumns:
 
     def test_gpm_prev_missing_returns_dash(self):
         assert format_metadata_cell("gpm_prev", None) == "-"
+
+
+class TestHsgtAmount:
+    """D5-09: 北向资金（原始百万元）→ 当前 locale 展示量级。"""
+
+    def test_zh_large_uses_yi(self):
+        # 500 百万元 = 5 亿元
+        assert unit_format.format_hsgt_amount(500.0) == "5.00亿"
+
+    def test_zh_small_uses_wan(self):
+        # 50 百万元 = 5000 万元（不足 1 亿 → 退到万量级）
+        assert unit_format.format_hsgt_amount(50.0) == "5000万"
+
+    def test_zh_zero_is_real_zero(self):
+        # R21: 真实零值不得伪装为缺失
+        assert unit_format.format_hsgt_amount(0.0) == "0万"
+
+    def test_en_large_uses_billion(self):
+        I18n.set_locale("en_US")
+        # 1500 百万元 = 1.5e9 元 = 1.50B
+        assert unit_format.format_hsgt_amount(1500.0) == "1.50B"
+
+    def test_en_small_uses_million(self):
+        I18n.set_locale("en_US")
+        # 500 百万元 = 5e8 元 = 500M（英文无「亿」，退到 M）
+        assert unit_format.format_hsgt_amount(500.0) == "500M"
+
+    def test_negative_value_preserved(self):
+        assert unit_format.format_hsgt_amount(-50.0) == "-5000万"
+
+    def test_missing_returns_dash_not_zero(self):
+        assert unit_format.format_hsgt_amount(None) == "-"
+        assert unit_format.format_hsgt_amount(float("nan")) == "-"
+        assert unit_format.format_hsgt_amount(float("inf")) == "-"
