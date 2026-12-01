@@ -10,20 +10,36 @@ import pytest
 import ui.i18n as ui_i18n
 from core.i18n import I18n
 from strategies.backtest.config import BacktestConfig, BacktestResult
-from strategies.backtest.metrics import PROFIT_THRESHOLD
+from strategies.backtest.metrics import BacktestMetrics, PROFIT_THRESHOLD
 from strategies.backtest.report import BacktestReport
 
 
 def _trades_with_pnl(pnls: list[float | None]) -> pl.DataFrame:
-    """构造仅保留 format_trade_summary 所需列的 trades 表（realized_pnl 可含 None）。"""
+    """构造 format_trade_summary 所需的主动平仓 trades 表（realized_pnl 可含 None）。"""
     return pl.DataFrame(
         {
             "trade_date": [date(2024, 1, 2)] * len(pnls),
             "ts_code": ["000001.SZ"] * len(pnls),
             "action": ["sell"] * len(pnls),
+            "exit_reason": ["REBALANCE"] * len(pnls),
             "price": [10.0] * len(pnls),
             "volume": [1000] * len(pnls),
             "realized_pnl": pnls,
+        }
+    )
+
+
+def _trades_with_scope(rows: list[tuple[str, str | None, float | None]]) -> pl.DataFrame:
+    """构造含 action / exit_reason / realized_pnl 的 trades，用于验证主动平仓口径。"""
+    return pl.DataFrame(
+        {
+            "trade_date": [date(2024, 1, 2)] * len(rows),
+            "ts_code": ["000001.SZ"] * len(rows),
+            "action": [row[0] for row in rows],
+            "exit_reason": [row[1] for row in rows],
+            "price": [10.0] * len(rows),
+            "volume": [1000] * len(rows),
+            "realized_pnl": [row[2] for row in rows],
         }
     )
 
@@ -79,6 +95,7 @@ def backtest_result(backtest_config: BacktestConfig) -> BacktestResult:
                 "trade_date": [date(2024, 1, 2), date(2024, 1, 3)],
                 "ts_code": ["000001.SZ", "000001.SZ"],
                 "action": ["buy", "sell"],
+                "exit_reason": [None, "REBALANCE"],
                 "price": [10.0, 11.0],
                 "volume": [1000, 1000],
                 "realized_pnl": [0.0, 800.0],
@@ -304,6 +321,7 @@ class TestBacktestReport:
                 "trade_date": [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)],
                 "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ"],
                 "action": ["buy", "sell", "sell"],
+                "exit_reason": [None, "REBALANCE", "REBALANCE"],
                 "price": [10.0, 11.0, 9.0],
                 "volume": [1000, 1000, 1000],
                 "realized_pnl": [0.0, 800.0, -500.0],
@@ -571,6 +589,90 @@ class TestFormatTradeSummaryEmptyGroupAverages:
         assert f"{I18n.get('report_avg_profit')}: 37.50" in summary
         assert f"{I18n.get('report_avg_win')}: 125.00" in summary
         assert f"{I18n.get('report_avg_loss')}: -100.00" in summary
+
+
+class TestFormatTradeSummaryDecisionScope:
+    """D4-08: 主动平仓统计复用 metrics 白名单，buy/退市强平不混入；缺列时降级 N/A。"""
+
+    def test_buy_fill_excluded_even_with_nonzero_pnl(self, backtest_result: BacktestResult) -> None:
+        """buy 行即使携带非零 realized_pnl（异常数据）也按 action 白名单排除。"""
+        trades = _trades_with_scope([("buy", None, 999.0), ("sell", "REBALANCE", 100.0)])
+        summary = BacktestReport().format_trade_summary(dataclasses.replace(backtest_result, trades=trades))
+        assert f"{I18n.get('report_total_trades_count')}: 2" in summary
+        assert f"{I18n.get('report_active_close_count')}: 1" in summary
+        assert f"{I18n.get('report_winning_count')}: 1  {I18n.get('report_losing_count')}: 0" in summary
+        assert f"{I18n.get('report_avg_profit')}: 100.00" in summary
+        assert f"{I18n.get('report_max_win')}: 100.00" in summary
+        assert "999.00" not in summary
+
+    def test_delisted_liquidation_excluded_from_active_stats(self, backtest_result: BacktestResult) -> None:
+        """DELISTED 强平单不计入主动平仓笔数/均值/胜负，退市损失由 result 字段单独展示。"""
+        trades = _trades_with_scope([("sell", "REBALANCE", 200.0), ("sell", "DELISTED", -1000.0), ("buy", None, 0.0)])
+        summary = BacktestReport().format_trade_summary(dataclasses.replace(backtest_result, trades=trades))
+        assert f"{I18n.get('report_total_trades_count')}: 3" in summary
+        assert f"{I18n.get('report_active_close_count')}: 1" in summary
+        assert f"{I18n.get('report_winning_count')}: 1  {I18n.get('report_losing_count')}: 0" in summary
+        assert f"{I18n.get('report_avg_profit')}: 200.00" in summary
+        assert f"{I18n.get('report_max_win')}: 200.00" in summary
+        assert f"{I18n.get('report_max_loss')}: N/A" in summary
+        assert "-1,000.00" not in summary
+
+    def test_draw_counted_in_active_denominator_not_win_loss(self, backtest_result: BacktestResult) -> None:
+        """平局计入主动平仓总笔数分母，但不计盈利/亏损；均值包含平局样本。"""
+        trades = _trades_with_scope(
+            [("sell", "REBALANCE", 0.0), ("sell", "REBALANCE", 100.0), ("sell", "REBALANCE", -50.0)]
+        )
+        summary = BacktestReport().format_trade_summary(dataclasses.replace(backtest_result, trades=trades))
+        assert f"{I18n.get('report_active_close_count')}: 3" in summary
+        assert f"{I18n.get('report_winning_count')}: 1  {I18n.get('report_losing_count')}: 1" in summary
+        assert f"{I18n.get('report_avg_profit')}: 16.67" in summary
+        assert f"{I18n.get('report_max_win')}: 100.00" in summary
+        assert f"{I18n.get('report_max_loss')}: -50.00" in summary
+        # 与 metrics 胜率共用同一分母（3 笔主动平仓中 1 笔盈利）
+        assert BacktestMetrics.calc_win_rate(trades) == pytest.approx(1 / 3)
+
+    def test_no_active_close_renders_na_averages(self, backtest_result: BacktestResult) -> None:
+        """仅有 buy 与退市强平：主动平仓 0 笔是事实，均值/极值无定义渲染 N/A。"""
+        trades = _trades_with_scope([("buy", None, 0.0), ("sell", "DELISTED", -100.0)])
+        summary = BacktestReport().format_trade_summary(dataclasses.replace(backtest_result, trades=trades))
+        assert f"{I18n.get('report_total_trades_count')}: 2" in summary
+        assert f"{I18n.get('report_active_close_count')}: 0" in summary
+        assert f"{I18n.get('report_winning_count')}: 0  {I18n.get('report_losing_count')}: 0" in summary
+        assert f"{I18n.get('report_avg_profit')}: N/A" in summary
+        assert f"{I18n.get('report_max_win')}: N/A  {I18n.get('report_max_loss')}: N/A" in summary
+        # 列存在时「零主动平仓」是确定事实，不应出现缺列提示
+        assert I18n.get("report_active_close_unavailable_note") not in summary
+
+    def test_signal_reason_is_active_close(self, backtest_result: BacktestResult) -> None:
+        """SIGNAL 属主动平仓白名单，与 REBALANCE 同口径计入。"""
+        trades = _trades_with_scope([("sell", "SIGNAL", 100.0), ("sell", "DELISTED", -50.0)])
+        summary = BacktestReport().format_trade_summary(dataclasses.replace(backtest_result, trades=trades))
+        assert f"{I18n.get('report_active_close_count')}: 1" in summary
+        assert f"{I18n.get('report_winning_count')}: 1  {I18n.get('report_losing_count')}: 0" in summary
+        assert f"{I18n.get('report_avg_profit')}: 100.00" in summary
+
+    def test_missing_exit_reason_renders_na_and_note(self, backtest_result: BacktestResult) -> None:
+        """缺 exit_reason 列（历史持久化 trades）时主动平仓统计未知，全部 N/A 并给出提示。"""
+        trades = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2)],
+                "ts_code": ["000001.SZ"],
+                "action": ["sell"],
+                "price": [10.0],
+                "volume": [1000],
+                "realized_pnl": [100.0],
+            }
+        )
+        summary = BacktestReport().format_trade_summary(dataclasses.replace(backtest_result, trades=trades))
+        assert f"{I18n.get('report_total_trades_count')}: 1" in summary
+        assert f"{I18n.get('report_active_close_count')}: N/A" in summary
+        assert f"{I18n.get('report_winning_count')}: N/A  {I18n.get('report_losing_count')}: N/A" in summary
+        assert f"{I18n.get('report_avg_profit')}: N/A" in summary
+        assert f"{I18n.get('report_avg_win')}: N/A  {I18n.get('report_avg_loss')}: N/A" in summary
+        assert f"{I18n.get('report_max_win')}: N/A  {I18n.get('report_max_loss')}: N/A" in summary
+        assert I18n.get("report_active_close_unavailable_note") in summary
+        # 未知口径下不得把单行 100.00 伪装成完整统计
+        assert "100.00" not in summary
 
 
 class TestFormatSummaryMetricGuards:

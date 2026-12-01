@@ -212,11 +212,11 @@ class BacktestMetrics:
         return annualized_return / max_drawdown
 
     @staticmethod
-    def _decision_sells(trades: pl.DataFrame) -> pl.DataFrame | None:
-        """主动决策平仓样本：胜率与盈亏比必须共用同一口径。
+    def decision_sells(trades: pl.DataFrame) -> pl.DataFrame | None:
+        """主动决策平仓样本：胜率、盈亏比与报告交易统计必须共用同一口径。
 
-        退市强平（DELISTED）是非策略决策的强制簿记，计入会系统性恶化两个指标并
-        使策略间不可比（D4-6）；两个指标若口径不同，用户会把口径差异误读为
+        退市强平（DELISTED）是非策略决策的强制簿记，计入会系统性恶化指标并
+        使策略间不可比（D4-6）；各指标若口径不同，用户会把口径差异误读为
         「小赢大亏」之类的策略特征。无主动决策平仓或空 trades 时返回 None
         （指标无定义）。"""
         if len(trades) == 0 or "exit_reason" not in trades.columns:
@@ -238,7 +238,7 @@ class BacktestMetrics:
         语义一致，report 层渲染 N/A。盈亏阈值由 PROFIT_THRESHOLD 共享常量定义，
         与 report.py 保持一致。
         """
-        decision_sells = BacktestMetrics._decision_sells(trades)
+        decision_sells = BacktestMetrics.decision_sells(trades)
         if decision_sells is None:
             return None
         profitable = decision_sells.filter(pl.col("realized_pnl") > PROFIT_THRESHOLD)
@@ -256,7 +256,7 @@ class BacktestMetrics:
         不返回 inf —— inf 无法 JSON 序列化，且写入 numeric 列会被 PostgreSQL 拒绝
         （D4-5）。
         """
-        decision_sells = BacktestMetrics._decision_sells(trades)
+        decision_sells = BacktestMetrics.decision_sells(trades)
         if decision_sells is None:
             return None
         gross_profit_raw = decision_sells.filter(pl.col("realized_pnl") > 0)["realized_pnl"].sum()
