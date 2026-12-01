@@ -44,10 +44,11 @@ _COL_QUARTER = typing.cast("ft.ResponsiveNumber", AppStyles.COL_QUARTER)
 
 
 def _get_color_for_value(value: float) -> str:
+    """收益方向颜色：遵循 A 股红涨绿跌（正收益 UP_RED / 负收益 DOWN_GREEN）。"""
     if value > 0:
-        return AppColors.SUCCESS
+        return AppColors.UP_RED
     elif value < 0:
-        return AppColors.ERROR
+        return AppColors.DOWN_GREEN
     return AppColors.TEXT_PRIMARY
 
 
@@ -625,7 +626,8 @@ def _build_trades_table(
         action = trade.action
         action_color = AppColors.SUCCESS if action == "buy" else AppColors.ERROR
         pnl = trade.realized_pnl
-        pnl_color = AppColors.SUCCESS if pnl > 0 else AppColors.ERROR if pnl < 0 else AppColors.TEXT_PRIMARY
+        # 成交盈亏方向：A 股红涨绿跌（action 颜色保持买卖语义，不受此影响）
+        pnl_color = AppColors.UP_RED if pnl > 0 else AppColors.DOWN_GREEN if pnl < 0 else AppColors.TEXT_PRIMARY
 
         rows.append(
             ft.DataRow(

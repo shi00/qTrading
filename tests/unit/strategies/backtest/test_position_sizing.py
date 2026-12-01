@@ -4,6 +4,7 @@ TDD RED 阶段：先编写失败的测试，再实现功能。
 """
 
 from datetime import date
+from typing import Literal
 
 import polars as pl
 
@@ -165,19 +166,20 @@ class TestMarketCapWeightSizer:
     """测试市值加权分配器"""
 
     def test_market_cap_weight_distribution(self):
-        """测试市值加权分配：权重与市值成正比"""
+        """D4-07/R24：权重与**信号日**总市值成正比（不使用执行日行情市值）。"""
         from strategies.backtest.position_sizer import MarketCapWeightSizer
 
         signals = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
                 "signal_rank": [3, 2, 1],
+                "total_mv": [100.0, 200.0, 300.0],
             }
         )
+        # 执行日行情不含 total_mv：市值必须完全来自信号日快照
         quotes = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
-                "total_mv": [100, 200, 300],
             }
         )
         config = BacktestConfig(
@@ -195,6 +197,8 @@ class TestMarketCapWeightSizer:
         assert abs(w1 - 100 / total_mv) < 1e-6
         assert abs(w2 - 200 / total_mv) < 1e-6
         assert abs(w3 - 300 / total_mv) < 1e-6
+        # 市值加权成功：不得标记降级
+        assert sizer.degraded_reason is None
 
     def test_market_cap_weight_sum_to_one(self):
         """测试权重总和为 1"""
@@ -204,12 +208,12 @@ class TestMarketCapWeightSizer:
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"],
                 "signal_rank": [4, 3, 2, 1],
+                "total_mv": [500.0, 300.0, 150.0, 50.0],
             }
         )
         quotes = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"],
-                "total_mv": [500, 300, 150, 50],
             }
         )
         config = BacktestConfig(
@@ -224,19 +228,19 @@ class TestMarketCapWeightSizer:
         assert abs(weight_sum - 1.0) < 1e-6
 
     def test_market_cap_zero_fallback(self):
-        """测试总市值为零时回退到等权重"""
+        """测试总市值为零时回退到等权重，并记录降级原因（R21）"""
         from strategies.backtest.position_sizer import MarketCapWeightSizer
 
         signals = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ"],
                 "signal_rank": [2, 1],
+                "total_mv": [0.0, 0.0],
             }
         )
         quotes = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ"],
-                "total_mv": [0, 0],
             }
         )
         config = BacktestConfig(
@@ -249,9 +253,10 @@ class TestMarketCapWeightSizer:
 
         weights = result["weight"].to_list()
         assert all(abs(w - 0.5) < 1e-6 for w in weights)
+        assert sizer.degraded_reason == "no_valid_signal_date_total_mv"
 
     def test_market_cap_missing_column_fallback(self):
-        """测试缺失 total_mv 列时回退到等权重"""
+        """测试缺失 total_mv 列时回退到等权重，并记录降级原因（R21）"""
         from strategies.backtest.position_sizer import MarketCapWeightSizer
 
         signals = pl.DataFrame(
@@ -275,9 +280,14 @@ class TestMarketCapWeightSizer:
 
         weights = result["weight"].to_list()
         assert all(abs(w - 0.5) < 1e-6 for w in weights)
+        assert sizer.degraded_reason == "signal_date_total_mv_missing"
 
-    def test_market_cap_no_matching_quotes_fallback(self):
-        """测试无匹配行情时回退到等权重"""
+    def test_market_cap_does_not_use_execution_day_quotes_mv(self):
+        """D4-07/R24：信号侧无市值时，禁止回退执行日行情 total_mv（前视）。
+
+        行情侧 total_mv 是 T+1 收盘后信息；若被用于 T 日权重即前视偏差。
+        本用例要求：仍按等权执行，且显式记录降级原因。
+        """
         from strategies.backtest.position_sizer import MarketCapWeightSizer
 
         signals = pl.DataFrame(
@@ -288,8 +298,9 @@ class TestMarketCapWeightSizer:
         )
         quotes = pl.DataFrame(
             {
-                "ts_code": ["000003.SZ", "000004.SZ"],
-                "total_mv": [100, 200],
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                # 执行日市值：若被误用会得到 1/3、2/3
+                "total_mv": [100.0, 200.0],
             }
         )
         config = BacktestConfig(
@@ -301,7 +312,9 @@ class TestMarketCapWeightSizer:
         result = sizer.compute_weights(signals, quotes, config)
 
         weights = result["weight"].to_list()
+        # 必须是等权（不得出现 1/3、2/3 这类执行日市值权重）
         assert all(abs(w - 0.5) < 1e-6 for w in weights)
+        assert sizer.degraded_reason == "signal_date_total_mv_missing"
 
     def test_market_cap_with_signal_rank(self):
         """测试市值加权保留 signal_rank 列"""
@@ -311,12 +324,12 @@ class TestMarketCapWeightSizer:
             {
                 "ts_code": ["000001.SZ", "000002.SZ"],
                 "signal_rank": [2, 1],
+                "total_mv": [100.0, 200.0],
             }
         )
         quotes = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ"],
-                "total_mv": [100, 200],
             }
         )
         config = BacktestConfig(
@@ -338,12 +351,12 @@ class TestMarketCapWeightSizer:
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
                 "signal_rank": [3, 2, 1],
+                "total_mv": [100.0, -50.0, 300.0],
             }
         )
         quotes = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
-                "total_mv": [100, -50, 300],
             }
         )
         config = BacktestConfig(
@@ -373,12 +386,12 @@ class TestMarketCapWeightSizer:
             {
                 "ts_code": ["000001.SZ", "000002.SZ"],
                 "signal_rank": [2, 1],
+                "total_mv": [-100.0, -200.0],
             }
         )
         quotes = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ"],
-                "total_mv": [-100, -200],
             }
         )
         config = BacktestConfig(
@@ -392,6 +405,7 @@ class TestMarketCapWeightSizer:
         # 全部过滤后为空，fallback 到等权重
         weights = result["weight"].to_list()
         assert all(abs(w - 0.5) < 1e-6 for w in weights)
+        assert sizer.degraded_reason == "no_valid_signal_date_total_mv"
 
     def test_market_cap_prefers_signal_mv_over_quotes(self):
         """D1-M2：signals 自带 total_mv 时优先用信号日快照，不用执行日行情（防前视）。"""
@@ -471,20 +485,20 @@ class TestMarketCapWeightSizer:
             assert abs(w_reversed - w_shifted) < 1e-12
 
     def test_market_cap_missing_mv_keeps_signal(self):
-        """D1-M2：信号缺失总市值时不丢股，以候选等权均值市值兜底。"""
+        """D1-M2：信号日市值缺失的标的不丢股，以候选等权均值市值兜底。"""
         from strategies.backtest.position_sizer import MarketCapWeightSizer
 
         signals = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
                 "signal_rank": [3, 2, 1],
+                # 000001 信号日市值缺失（新股/未同步）→ null
+                "total_mv": [None, 200.0, 300.0],
             }
         )
-        # 000001 在行情中无 total_mv（新股/未同步），left join 后为 null
         quotes = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
-                "total_mv": [None, 200, 300],
             }
         )
         config = BacktestConfig(
@@ -501,6 +515,8 @@ class TestMarketCapWeightSizer:
         # 兜底均值 = (200+300)/2 = 250；总和 = 250+200+300 = 750
         w1 = float(result.filter(pl.col("ts_code") == "000001.SZ").select("weight").item())
         assert abs(w1 - 250 / 750) < 1e-6
+        # 部分缺失仍按市值加权（未整体降级）
+        assert sizer.degraded_reason is None
 
 
 class TestRankWeightedSizer:
@@ -922,3 +938,73 @@ class TestSlippageWithAvgDailyVolume:
         expected_slippage_cost = price * volume * expected_slippage_pct
 
         assert abs(cost.slippage_cost - expected_slippage_cost) < 1e-2
+
+
+class TestPortfolioPositionSizingDisclosure:
+    """D4-07：仓位分配降级必须在 portfolio 层可观测（告警 + 统计）。"""
+
+    @staticmethod
+    def _make_simulator(
+        position_sizing: Literal["market_cap_weight", "equal_weight"] = "market_cap_weight",
+    ):
+        from data.domain_services.transaction_cost import TransactionCostModel
+        from strategies.backtest.portfolio import PortfolioSimulator
+
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=1_000_000.0,
+            max_position_count=10,
+            position_sizing=position_sizing,
+        )
+        return PortfolioSimulator(config, TransactionCostModel(config.get_cost_config()))
+
+    @staticmethod
+    def _quotes() -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "raw_open": [10.0],
+                "raw_close": [10.0],
+                "qfq_open": [10.0],
+                "qfq_close": [10.0],
+                "is_tradable": [True],
+            }
+        )
+
+    def test_market_cap_degradation_emits_warning_and_counts(self):
+        sim = self._make_simulator()
+        # 信号不含信号日 total_mv → 市值加权无法执行
+        signals = pl.DataFrame(
+            {
+                "execution_date": [date(2024, 1, 2)],
+                "ts_code": ["000001.SZ"],
+                "signal_rank": [1],
+            }
+        )
+
+        sim._rebalance_diff(date(2024, 1, 2), signals, self._quotes())
+
+        assert sim.position_sizing_attempts == 1
+        assert sim.position_sizing_degraded_attempts == 1
+        degraded = [w for w in sim.warnings if w.startswith("[position_sizing_degraded]")]
+        assert len(degraded) == 1
+        assert "signal_date_total_mv_missing" in degraded[0]
+
+    def test_market_cap_with_signal_date_mv_not_degraded(self):
+        sim = self._make_simulator()
+        signals = pl.DataFrame(
+            {
+                "execution_date": [date(2024, 1, 2)],
+                "ts_code": ["000001.SZ"],
+                "signal_rank": [1],
+                "total_mv": [100.0],
+            }
+        )
+
+        sim._rebalance_diff(date(2024, 1, 2), signals, self._quotes())
+
+        assert sim.position_sizing_attempts == 1
+        assert sim.position_sizing_degraded_attempts == 0
+        assert not any(w.startswith("[position_sizing_degraded]") for w in sim.warnings)

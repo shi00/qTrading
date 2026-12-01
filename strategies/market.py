@@ -562,36 +562,89 @@ class BlockTradeStrategy(PolarsBaseStrategy):
         if block is None or block.empty:
             return lf.head(0)
 
-        if "amount" not in block.columns:
+        if "amount" not in block.columns or "vol" not in block.columns:
             return lf.head(0)
 
         try:
             block_lf = pl.from_pandas(block).lazy()
+            # D3-05: 逐笔有效性——amount/vol 必须有限且严格 > 0。脏行不得静默丢弃部分笔，
+            # 否则加总金额与 VWAP 失真；含脏行的股票聚合指标一律置 None 并写质量告警（R21）。
+            amount_num = pl.col("amount").cast(pl.Float64, strict=False).fill_nan(None)
+            vol_num = pl.col("vol").cast(pl.Float64, strict=False).fill_nan(None)
             # D2-M5: 保留 base 全部基础快照列（screening_history 需要完整快照）。
             # D06-R02: 大宗聚合列显式命名 block_amount_wan（万元）/ block_vol_wanshare（万股），
             # 不再占用 base 的 amount/vol 名——Polars join 的 suffix 只作用于右表（base），
             # 旧写法会让输出 amount/vol 携带大宗值、base 日线值被改名为 amount_base/vol_base，
             # 而 UI/持久化按「amount=千元 / vol=手」消费同名段，产生 10x/100x 单位错位。
+            agg_lf = (
+                block_lf.with_columns([amount_num.alias("_amount_num"), vol_num.alias("_vol_num")])
+                .with_columns(
+                    (
+                        pl.col("_amount_num").is_not_null()
+                        & pl.col("_amount_num").is_finite()
+                        & (pl.col("_amount_num") > 0)
+                        & pl.col("_vol_num").is_not_null()
+                        & pl.col("_vol_num").is_finite()
+                        & (pl.col("_vol_num") > 0)
+                    ).alias("_row_valid")
+                )
+                .group_by("ts_code")
+                .agg(
+                    [
+                        pl.col("_row_valid").all().alias("_all_valid"),
+                        pl.col("_amount_num").filter(pl.col("_row_valid")).sum().alias("_amount_sum"),
+                        pl.col("_vol_num").filter(pl.col("_row_valid")).sum().alias("_vol_sum"),
+                    ]
+                )
+                .with_columns(
+                    [
+                        pl.when(pl.col("_all_valid"))
+                        .then(pl.col("_amount_sum"))
+                        .otherwise(None)
+                        .alias("block_amount_wan"),
+                        pl.when(pl.col("_all_valid"))
+                        .then(pl.col("_vol_sum"))
+                        .otherwise(None)
+                        .alias("block_vol_wanshare"),
+                        pl.when(pl.col("_all_valid") & (pl.col("_vol_sum") > 0))
+                        .then(pl.col("_amount_sum") / pl.col("_vol_sum"))
+                        .otherwise(None)
+                        .alias("block_vwap"),
+                    ]
+                )
+            )
+            # 数据质量告警：含脏行的股票数（block_trade 为单日小表，一次 collect 成本可忽略）。
+            invalid_stock_count = agg_lf.filter(pl.col("_all_valid").not_()).select(pl.len()).collect().item()
+            if invalid_stock_count:
+                context.setdefault("warnings", []).append(
+                    Message("strategy_block_trade_invalid_rows", {"count": invalid_stock_count})
+                )
+            agg_lf = agg_lf.drop(["_all_valid", "_amount_sum", "_vol_sum"])
             # R20：amount 为红线列，禁止裸数值比较；经统一入口换算（block 无单位元数据时回退声明单位 wan_cny）。
             amount_threshold = threshold_in_data_unit(
                 block, "amount", BLOCK_TRADE_AMOUNT_UNIT, target_amount, "wan_cny"
             )
+            # D3-05: 先按 ts_code 聚合当日总额，再与总额阈值比较——单笔额度不再作为入选门槛，
+            # 避免多笔小单合计达标被漏选，或大单掩盖深折价小单而失真。
             # SC-04: VWAP 用成交量（vol）作权重——Σamount/Σvol 等价于 Σ(price×vol)/Σvol
             # （Tushare block_trade: amount≈price×vol，单位万元/万股=元），消除用金额作权重的
             # 系统性偏高（柯西不等式）。列名 price→block_vwap 消除与市场价的命名歧义。
+            close_num = pl.col("close").cast(pl.Float64, strict=False)
+            close_valid = close_num.is_not_null() & close_num.is_finite() & (close_num > 0)
+            vwap_valid = (
+                pl.col("block_vwap").is_not_null() & pl.col("block_vwap").is_finite() & (pl.col("block_vwap") > 0)
+            )
             return (
-                block_lf.filter(pl.col("amount") > amount_threshold)
-                .group_by("ts_code")
-                .agg(
-                    [
-                        pl.col("amount").sum().alias("block_amount_wan"),
-                        pl.col("vol").sum().alias("block_vol_wanshare"),
-                        (pl.col("amount").sum() / pl.col("vol").sum()).alias("block_vwap"),
-                    ],
-                )
-                .join(lf, on="ts_code", how="inner")
+                agg_lf.join(lf, on="ts_code", how="inner")
+                # 脏行股票 block_amount_wan=None（无法证实总额）→ 不通过阈值门，已由质量告警告知。
+                .filter(pl.col("block_amount_wan").is_not_null() & (pl.col("block_amount_wan") > amount_threshold))
+                # D3-05: 仅当 close 与 block_vwap 均有限且 > 0 时计算折价率；其余置 None，
+                # 阻断 vol=0/close=0 产生的 NaN / +inf 通过 >= 过滤（R21）。
                 .with_columns(
-                    ((pl.col("block_vwap") - pl.col("close")) / pl.col("close") * 100).alias("block_discount_pct")
+                    pl.when(close_valid & vwap_valid)
+                    .then((pl.col("block_vwap") - close_num) / close_num * 100)
+                    .otherwise(None)
+                    .alias("block_discount_pct")
                 )
                 .filter(
                     (pl.col("block_discount_pct").is_null())
@@ -599,8 +652,8 @@ class BlockTradeStrategy(PolarsBaseStrategy):
                 )
                 # SC-04: 排序方向须与过滤方向一致——block_discount_pct 为带符号溢价率
                 # (溢价>0/折价<0)，降序即溢价/浅折价优先、深折价(负面信号)置末；null
-                # (close 缺失)默认排末尾，不伪造方向(R21)。同折价率按大宗成交额降序。
-                .sort(["block_discount_pct", "block_amount_wan"], descending=[True, True])
+                # (close 缺失/无效)显式 nulls_last 置末，不伪造方向(R21)。同折价率按总额降序。
+                .sort(["block_discount_pct", "block_amount_wan"], descending=[True, True], nulls_last=True)
             )
         # NOTE(lazy): Polars 算子兜底（单次策略执行失败返回空 DataFrame 不阻塞选股流程）.
         #   ceiling: 单次策略执行 Polars 算子异常，返回 lf.head(0) 降级.
