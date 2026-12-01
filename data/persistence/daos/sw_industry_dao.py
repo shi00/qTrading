@@ -7,6 +7,7 @@ Tushare 原始值拆列输出，不再混列覆写）。
 """
 
 import asyncio
+import datetime
 import logging
 
 import pandas as pd
@@ -95,42 +96,83 @@ class SwIndustryMemberDao(BaseDao):
             )
             return pd.DataFrame()
 
-    async def get_sw_l2_mapping(self, ts_codes: list[str] | None = None) -> dict[str, str]:
+    async def get_sw_l2_mapping(
+        self,
+        ts_codes: list[str] | None = None,
+        as_of_date: datetime.date | None = None,
+    ) -> dict[str, str]:
         """批量查询 ts_code → 申万二级行业名（l2_name）映射。
 
         用于 ``prefetch_auxiliary_data`` 批量预取 AI 行业上下文。同一 ts_code 在
-        sw_industry_member（DATA-04 L2 后）可能因行业重分类对应多个 l2_name，此处取
-        当前有效（out_date IS NULL）记录，按 ts_code 去重取任一非空值即可。
+        sw_industry_member（DATA-04 L2 后）可能因行业重分类对应多个 l2_name。
+
+        R24 时点正确性：传入 ``as_of_date`` 时按 ``in_date <= as_of_date AND
+        (out_date IS NULL OR out_date > as_of_date)`` 还原该时点生效的行业归属，
+        避免历史回放/回测引用当前快照引入前视泄漏；``as_of_date=None`` 时回退为
+        仅取当前有效（out_date IS NULL）记录，保持既有调用语义。结果按
+        ``ts_code, l2_code`` 确定性排序，同一 ts_code 取首个非空 l2_name。
 
         Args:
             ts_codes: 股票代码列表，None 表示查询全表。
+            as_of_date: 截止日期（含），None 表示不限制（仅当前有效记录）。
 
         Returns:
             {ts_code: l2_name} 字典。无映射或不在此列表的 ts_code 不包含在结果中。
         """
+        as_of_param = self._to_db_date(as_of_date)
         try:
             if ts_codes is None:
-                df = await self._read_db(
-                    """
-                    SELECT DISTINCT ts_code, l2_name
-                    FROM sw_industry_member
-                    WHERE out_date IS NULL
-                      AND l2_name IS NOT NULL AND l2_name <> ''
-                    """,
-                )
+                if as_of_param is None:
+                    df = await self._read_db(
+                        """
+                        SELECT DISTINCT ts_code, l2_code, l2_name
+                        FROM sw_industry_member
+                        WHERE out_date IS NULL
+                          AND l2_name IS NOT NULL AND l2_name <> ''
+                        ORDER BY ts_code, l2_code
+                        """,
+                    )
+                else:
+                    df = await self._read_db(
+                        """
+                        SELECT DISTINCT ts_code, l2_code, l2_name
+                        FROM sw_industry_member
+                        WHERE in_date <= $1
+                          AND (out_date IS NULL OR out_date > $1)
+                          AND l2_name IS NOT NULL AND l2_name <> ''
+                        ORDER BY ts_code, l2_code
+                        """,
+                        (as_of_param,),
+                    )
             elif len(ts_codes) == 0:
                 return {}
-            else:
+            elif as_of_param is None:
                 df = await self.chunked_in_query(
                     self._read_db,
                     """
-                    SELECT DISTINCT ts_code, l2_name
+                    SELECT DISTINCT ts_code, l2_code, l2_name
                     FROM sw_industry_member
                     WHERE out_date IS NULL
                       AND l2_name IS NOT NULL AND l2_name <> ''
                       AND ts_code IN ({placeholders})
+                    ORDER BY ts_code, l2_code
                     """,
                     ts_codes,
+                )
+            else:
+                df = await self.chunked_in_query(
+                    self._read_db,
+                    """
+                    SELECT DISTINCT ts_code, l2_code, l2_name
+                    FROM sw_industry_member
+                    WHERE in_date <= $1
+                      AND (out_date IS NULL OR out_date > $1)
+                      AND l2_name IS NOT NULL AND l2_name <> ''
+                      AND ts_code IN ({placeholders})
+                    ORDER BY ts_code, l2_code
+                    """,
+                    ts_codes,
+                    extra_params=[as_of_param],
                 )
         except asyncio.CancelledError:
             raise
@@ -145,7 +187,13 @@ class SwIndustryMemberDao(BaseDao):
 
         if df is None or df.empty:
             return {}
-        return dict(zip(df["ts_code"], df["l2_name"], strict=False))
+        mapping: dict[str, str] = {}
+        for ts_code, l2_name in zip(df["ts_code"], df["l2_name"], strict=False):
+            key = str(ts_code)
+            if key in mapping or l2_name is None or str(l2_name) == "":
+                continue
+            mapping[key] = str(l2_name)
+        return mapping
 
 
 class StockNameHistoryDao(BaseDao):

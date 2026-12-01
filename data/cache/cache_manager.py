@@ -1133,7 +1133,7 @@ class CacheManager:
             # Phase 3E：stk_holdertrade 预取（近期增减持记录）
             self.stk_holdertrade_dao.get_stk_holdertrade_batch(ts_codes, as_of_date=as_of_date),
             # Phase 3F-2：申万二级行业名预取（双保险，与轨道 B 读时 JOIN 互补）
-            self.sw_industry_member_dao.get_sw_l2_mapping(ts_codes),
+            self.sw_industry_member_dao.get_sw_l2_mapping(ts_codes, as_of_date=as_of_date),
             # Phase 3G §4.3.4：业绩快报预取（早于正式财报 30-60 天）
             self.express_dao.get_express_batch(ts_codes, as_of_date=as_of_date),
         )
