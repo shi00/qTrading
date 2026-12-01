@@ -115,7 +115,8 @@ def _get_run_button(env: dict) -> ft.Button:
     """从渲染树中找到 run button (icon=PLAY_ARROW).
 
     源码中 ft.Row([export_btn, run_btn]) export_btn 在前, 需通过 icon 区分。
-    Task 3.2: loading=True 时 run_btn 切换为 STOP icon, 此 helper 仅在 loading=False 时可用。
+    Task 3.2 / D3-11: is_screening=True 时 run_btn 切换为 STOP icon, 此 helper 仅在
+    is_screening=False 时可用。
     """
     buttons = _get_buttons(env)
     ft_btns = [b for b in buttons if isinstance(b, ft.Button)]
@@ -128,7 +129,7 @@ def _get_run_button(env: dict) -> ft.Button:
 def _get_stop_button(env: dict) -> ft.Button:
     """从渲染树中找到 stop button (icon=STOP).
 
-    Task 3.2: state.loading=True 时 run_btn 切换为 STOP icon + cancel handler.
+    Task 3.2 / D3-11: state.is_screening=True 时 run_btn 切换为 STOP icon + cancel handler.
     """
     buttons = _get_buttons(env)
     ft_btns = [b for b in buttons if isinstance(b, ft.Button)]
@@ -4176,16 +4177,21 @@ class TestDerivedStateFromVM:
         ring = _get_status_progress_ring(env)
         assert ring.visible is False, "loading=False 时状态栏 ProgressRing 应不可见"
 
-    def test_run_button_becomes_stop_when_loading(self, screener_view_env) -> None:
-        """Task 3.2: state.loading=True → 按钮切换为 STOP icon + disabled=False (可点击取消)."""
+    def test_run_button_becomes_stop_when_screening(self, screener_view_env) -> None:
+        """D3-11: state.is_screening=True → 按钮切换为 STOP icon（与 loading 解耦）。"""
         env = screener_view_env
         fake_vm = env["fake_vm"]
 
-        fake_vm._set_state(loading=True, selected_strategy="value", strategies_loaded=True)
+        fake_vm._set_state(
+            loading=False,
+            is_screening=True,
+            selected_strategy="value",
+            strategies_loaded=True,
+        )
         _rerender(env)
 
         stop_btn = _get_stop_button(env)
-        assert stop_btn.disabled is False, "loading=True 时 STOP 按钮应启用 (可点击取消)"
+        assert stop_btn.disabled is False, "is_screening=True 时 STOP 按钮应启用 (可点击取消)"
         assert stop_btn.icon == ft.Icons.STOP
 
     def test_run_disabled_when_no_strategy(self, screener_view_env) -> None:
@@ -4248,29 +4254,34 @@ class TestDerivedStateFromVM:
         export_btn = _get_export_button(env)
         assert export_btn.disabled is False, "过滤无匹配但全量结果非空时 export button 应启用 (UX-04 解耦)"
 
-    def test_derived_state_auto_updates_on_loading_change(self, screener_view_env) -> None:
-        """DoD: loading 变化时按钮自动在 PLAY_ARROW/STOP 间切换 (Task 3.2)."""
+    def test_derived_state_auto_updates_on_screening_change(self, screener_view_env) -> None:
+        """D3-11: is_screening 变化时按钮自动在 PLAY_ARROW/STOP 间切换（loading 保持不变）。"""
         env = screener_view_env
         fake_vm = env["fake_vm"]
 
-        # 初始: loading=False, selected_strategy=value → PLAY_ARROW, disabled=False
-        fake_vm._set_state(loading=False, selected_strategy="value", strategies_loaded=True)
+        # 初始: is_screening=False, selected_strategy=value → PLAY_ARROW, disabled=False
+        fake_vm._set_state(
+            loading=False,
+            is_screening=False,
+            selected_strategy="value",
+            strategies_loaded=True,
+        )
         _rerender(env)
         run_btn = _get_run_button(env)
         assert run_btn.disabled is False
         assert run_btn.icon == ft.Icons.PLAY_ARROW
 
-        # 模拟 run_strategy 开始: VM 设置 loading=True → 切换为 STOP, disabled=False (可取消)
-        fake_vm._set_state(loading=True)
+        # 模拟 run_strategy 开始: VM 设置 is_screening=True → 切换为 STOP, disabled=False (可取消)
+        fake_vm._set_state(is_screening=True)
         _rerender(env)
         stop_btn = _get_stop_button(env)
-        assert stop_btn.disabled is False, "loading=True 后 STOP 按钮应启用 (可点击取消)"
+        assert stop_btn.disabled is False, "is_screening=True 后 STOP 按钮应启用 (可点击取消)"
 
-        # 模拟 run_strategy 结束: VM 设置 loading=False → 切换回 PLAY_ARROW, disabled=False
-        fake_vm._set_state(loading=False)
+        # 模拟 run_strategy 结束: VM 设置 is_screening=False → 切换回 PLAY_ARROW, disabled=False
+        fake_vm._set_state(is_screening=False)
         _rerender(env)
         run_btn = _get_run_button(env)
-        assert run_btn.disabled is False, "loading=False 后 PLAY_ARROW 按钮应启用"
+        assert run_btn.disabled is False, "is_screening=False 后 PLAY_ARROW 按钮应启用"
 
 
 # ============================================================================
