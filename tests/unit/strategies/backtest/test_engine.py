@@ -78,12 +78,14 @@ class TestIsRebalanceDay:
         engine.cost_model = TransactionCostModel(TransactionCostConfig())
         return engine
 
-    def test_daily_always_returns_true(self):
+    def test_daily_first_day_not_rebalance_then_every_day(self):
+        """D4-02: daily 下 T0 不可成交（不调仓、不计数），T1 起每日调仓（行为等价）。"""
         engine = self._make_engine(rebalance_freq="daily")
         trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
         signals_by_date: dict[tuple[date, ...], pl.DataFrame] = {}
 
-        for d in trade_dates:
+        assert engine._is_rebalance_day(trade_dates[0], trade_dates, signals_by_date, "daily") is False
+        for d in trade_dates[1:]:
             assert engine._is_rebalance_day(d, trade_dates, signals_by_date, "daily") is True
 
     def test_signal_with_signals_returns_true(self):
@@ -109,6 +111,7 @@ class TestIsRebalanceDay:
         assert engine._is_rebalance_day(date(2024, 1, 2), trade_dates, {}, "signal") is False
 
     def test_weekly_boundary_detection(self):
+        """D4-02: T0 只产信号；T1 为首个可执行建仓日；其后按周边界调仓。"""
         engine = self._make_engine(rebalance_freq="weekly")
         trade_dates = [
             date(2024, 1, 8),
@@ -120,11 +123,14 @@ class TestIsRebalanceDay:
         ]
         signals_by_date: dict[tuple[date, ...], pl.DataFrame] = {}
 
-        assert engine._is_rebalance_day(date(2024, 1, 8), trade_dates, signals_by_date, "weekly") is True
-        assert engine._is_rebalance_day(date(2024, 1, 9), trade_dates, signals_by_date, "weekly") is False
+        assert engine._is_rebalance_day(date(2024, 1, 8), trade_dates, signals_by_date, "weekly") is False
+        assert engine._is_rebalance_day(date(2024, 1, 9), trade_dates, signals_by_date, "weekly") is True
+        assert engine._is_rebalance_day(date(2024, 1, 10), trade_dates, signals_by_date, "weekly") is False
+        assert engine._is_rebalance_day(date(2024, 1, 12), trade_dates, signals_by_date, "weekly") is False
         assert engine._is_rebalance_day(date(2024, 1, 15), trade_dates, signals_by_date, "weekly") is True
 
     def test_monthly_boundary_detection(self):
+        """D4-02: T0 只产信号；T1 为首个可执行建仓日；其后按月份边界调仓。"""
         engine = self._make_engine(rebalance_freq="monthly")
         trade_dates = [
             date(2024, 1, 29),
@@ -135,16 +141,29 @@ class TestIsRebalanceDay:
         ]
         signals_by_date: dict[tuple[date, ...], pl.DataFrame] = {}
 
-        assert engine._is_rebalance_day(date(2024, 1, 29), trade_dates, signals_by_date, "monthly") is True
-        assert engine._is_rebalance_day(date(2024, 1, 30), trade_dates, signals_by_date, "monthly") is False
+        assert engine._is_rebalance_day(date(2024, 1, 29), trade_dates, signals_by_date, "monthly") is False
+        assert engine._is_rebalance_day(date(2024, 1, 30), trade_dates, signals_by_date, "monthly") is True
+        assert engine._is_rebalance_day(date(2024, 1, 31), trade_dates, signals_by_date, "monthly") is False
         assert engine._is_rebalance_day(date(2024, 2, 1), trade_dates, signals_by_date, "monthly") is True
+        assert engine._is_rebalance_day(date(2024, 2, 2), trade_dates, signals_by_date, "monthly") is False
 
-    def test_first_day_always_rebalance(self):
+    def test_weekly_first_trading_day_of_same_week_still_rebalances(self):
+        """D4-02 回归：T0 与 T1 同周时，首批信号必须在 T1 执行（不得整周踏空）。"""
         engine = self._make_engine(rebalance_freq="weekly")
         trade_dates = [date(2024, 1, 8), date(2024, 1, 9)]
         signals_by_date: dict[tuple[date, ...], pl.DataFrame] = {}
 
-        assert engine._is_rebalance_day(date(2024, 1, 8), trade_dates, signals_by_date, "weekly") is True
+        assert engine._is_rebalance_day(date(2024, 1, 8), trade_dates, signals_by_date, "weekly") is False
+        assert engine._is_rebalance_day(date(2024, 1, 9), trade_dates, signals_by_date, "weekly") is True
+
+    def test_monthly_first_trading_day_of_same_month_still_rebalances(self):
+        """D4-02 回归：T0 与 T1 同月时，首批信号必须在 T1 执行（不得整月踏空）。"""
+        engine = self._make_engine(rebalance_freq="monthly")
+        trade_dates = [date(2024, 1, 30), date(2024, 1, 31)]
+        signals_by_date: dict[tuple[date, ...], pl.DataFrame] = {}
+
+        assert engine._is_rebalance_day(trade_dates[0], trade_dates, signals_by_date, "monthly") is False
+        assert engine._is_rebalance_day(trade_dates[1], trade_dates, signals_by_date, "monthly") is True
 
     def test_date_not_in_trade_dates_returns_false(self):
         engine = self._make_engine(rebalance_freq="weekly")
@@ -175,13 +194,14 @@ class TestRebalancePlanConsistency:
         engine.cost_model = TransactionCostModel(TransactionCostConfig())
         return engine
 
-    def test_daily_plan_covers_every_trade_date(self):
+    def test_daily_plan_covers_every_executable_trade_date(self):
+        """D4-02: T0 不可成交，日频计划从 T1（首个可执行日）覆盖每个交易日。"""
         engine = self._make_engine(rebalance_freq="daily")
         trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
 
         plan = engine._build_rebalance_plan(trade_dates, {}, "daily")
 
-        assert plan == trade_dates
+        assert plan == trade_dates[1:]
         assert engine._next_rebalance_date_in_plan(plan, trade_dates[1]) == trade_dates[2]
         assert engine._next_rebalance_date_in_plan(plan, trade_dates[-1]) is None
 
@@ -199,7 +219,7 @@ class TestRebalancePlanConsistency:
 
         plan = engine._build_rebalance_plan(trade_dates, {}, "weekly")
 
-        assert plan == [date(2024, 1, 8), date(2024, 1, 15)]
+        assert plan == [date(2024, 1, 9), date(2024, 1, 15)]
         assert engine._next_rebalance_date_in_plan(plan, date(2024, 1, 9)) == date(2024, 1, 15)
 
     def test_monthly_plan_across_year_boundary(self):
@@ -209,7 +229,7 @@ class TestRebalancePlanConsistency:
 
         plan = engine._build_rebalance_plan(trade_dates, {}, "monthly")
 
-        assert plan == [date(2023, 12, 28), date(2024, 1, 2)]
+        assert plan == [date(2023, 12, 29), date(2024, 1, 2)]
         assert engine._next_rebalance_date_in_plan(plan, date(2023, 12, 29)) == date(2024, 1, 2)
 
     def test_weekly_last_incomplete_period_has_no_next_rebalance(self):
@@ -219,7 +239,7 @@ class TestRebalancePlanConsistency:
 
         plan = engine._build_rebalance_plan(trade_dates, {}, "weekly")
 
-        assert plan == [date(2024, 1, 8)]
+        assert plan == [date(2024, 1, 9)]
         assert engine._next_rebalance_date_in_plan(plan, date(2024, 1, 9)) is None
 
     def test_signal_plan_uses_only_execution_days_with_signals(self):
@@ -250,7 +270,7 @@ class TestRebalancePlanConsistency:
         plan = engine._build_rebalance_plan(trade_dates, {}, "weekly")
 
         assert all(type(d) is date for d in plan)
-        assert [d.isoformat() for d in plan] == ["2024-01-08", "2024-01-15"]
+        assert [d.isoformat() for d in plan] == ["2024-01-09", "2024-01-15"]
 
     def test_signal_freq_ic_exit_is_next_signal_execution_day(self, monkeypatch):
         """D12-006 回归：signal 频率 IC 用下一实际调仓执行价，而非次交易日。
@@ -1014,12 +1034,12 @@ class TestCalcPeriodStats:
         assert result["excess_return"][0] is None, "基准缺失时超额收益应为 None，不得等于策略自身收益"
 
     def test_period_stats_benchmark_partial_null_uses_valid_samples(self):
-        """BT-04: 基准部分缺失时按有效样本复利，不全缺失月保持数值行为。"""
+        """BT-04: 基准部分缺失时按有效样本复利，不全缺失月保持数值行为（T0 锚点除外）。"""
         engine = self._make_engine()
         trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
         nav_curve = pl.Series([100.0, 105.0, 102.9])
-        daily_returns = pl.Series([0.0, 0.05, -0.02])
-        benchmark_returns = pl.Series([0.03, None, None], dtype=pl.Float64)
+        daily_returns = pl.Series([None, 0.05, -0.02], dtype=pl.Float64)
+        benchmark_returns = pl.Series([None, 0.03, None], dtype=pl.Float64)
 
         result = engine._calc_period_stats(nav_curve, daily_returns, benchmark_returns, trade_dates)
 
@@ -1028,6 +1048,23 @@ class TestCalcPeriodStats:
         # 有效样本乘积：1.03 - 1 = 0.03（product 跳过缺失日，但该月仍视为有数据）
         assert bench_ret == pytest.approx(0.03, rel=1e-4)
         assert not math.isnan(bench_ret)
+
+    def test_period_stats_excludes_t0_benchmark_anchor(self):
+        """D4-02: T0 是净值锚点（daily_return[0] 为 null），其基准当日涨跌不得计入首月乘积。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        nav_curve = pl.Series([1.0, 1.10])
+        daily_returns = pl.Series([None, 0.10], dtype=pl.Float64)
+        benchmark_returns = pl.Series([0.05, 0.02])
+
+        result = engine._calc_period_stats(nav_curve, daily_returns, benchmark_returns, trade_dates)
+
+        assert result.height == 1
+        assert float(result["monthly_return"][0]) == pytest.approx(0.10, rel=1e-6)
+        # 首月基准只累计 T1 的 0.02，而不是 (1.05 * 1.02) - 1
+        assert float(result["benchmark_return"][0]) == pytest.approx(0.02, rel=1e-6)
+        assert result["benchmark_return"][0] is not None, "锚点排除不得被误判为基准缺失日"
+        assert float(result["excess_return"][0]) == pytest.approx(0.10 - 0.02, rel=1e-6)
 
 
 class TestGetNextRebalanceDate:
@@ -1066,19 +1103,21 @@ class TestGetNextRebalanceDate:
 
         assert result is None
 
-    def test_weekly_no_boundary_found(self):
+    def test_weekly_no_further_rebalance(self):
+        """D4-02: 首个可执行日之后再无周度边界 → 无下一调仓日。"""
         engine = self._make_engine()
         trade_dates = [date(2024, 1, 8), date(2024, 1, 9), date(2024, 1, 10)]
 
-        result = engine._get_next_rebalance_date(date(2024, 1, 8), trade_dates, "weekly")
+        result = engine._get_next_rebalance_date(date(2024, 1, 9), trade_dates, "weekly")
 
         assert result is None
 
-    def test_monthly_no_boundary_found(self):
+    def test_monthly_no_further_rebalance(self):
+        """D4-02: 首个可执行日之后再无月份边界 → 无下一调仓日。"""
         engine = self._make_engine()
         trade_dates = [date(2024, 1, 29), date(2024, 1, 30), date(2024, 1, 31)]
 
-        result = engine._get_next_rebalance_date(date(2024, 1, 29), trade_dates, "monthly")
+        result = engine._get_next_rebalance_date(date(2024, 1, 30), trade_dates, "monthly")
 
         assert result is None
 
@@ -2922,20 +2961,20 @@ class TestVectorizationEquivalence:
     def test_simulate_trades_delist_stats_on_liquidation(self):
         """BT-02: _simulate_trades 把退市清算分项统计填入 out-param delist_stats。"""
         engine = self._make_engine(rebalance_freq="daily")
-        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
         signals = pl.DataFrame(
             {
-                "signal_date": [date(2024, 1, 1)],
-                "execution_date": [date(2024, 1, 2)],
+                "signal_date": [date(2024, 1, 2)],
+                "execution_date": [date(2024, 1, 3)],
                 "ts_code": ["000001.SZ"],
                 "signal_rank": [1],
             }
         )
-        # Day1 有行情建仓；Day2 该标的退市后无行情（结算走 _last_known_prices）
+        # T1 有行情建仓；T2 该标的退市后无行情（结算走 _last_known_prices）
         quotes_df = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ"],
-                "trade_date": [date(2024, 1, 2)],
+                "trade_date": [date(2024, 1, 3)],
                 "raw_open": [10.0],
                 "raw_close": [10.5],
                 "qfq_open": [10.0],
@@ -2943,7 +2982,7 @@ class TestVectorizationEquivalence:
                 "is_tradable": [True],
             }
         )
-        stock_meta = {"000001.SZ": {"delist_date": date(2024, 1, 3)}}
+        stock_meta = {"000001.SZ": {"delist_date": date(2024, 1, 4)}}
 
         delist_stats: dict[str, float | int] = {}
         trades, positions, skipped, warnings, _ = engine._simulate_trades(
@@ -2991,6 +3030,62 @@ class TestVectorizationEquivalence:
         assert buy_trades["trade_date"][0] == date(2024, 1, 3)
         # R24: 撮合价必须取执行日（T+1）开盘价 10.5，而非信号日价格 10.0（前视偏差回归守卫）。
         assert float(buy_trades["price"][0]) == pytest.approx(10.5)
+
+    @pytest.mark.parametrize(
+        ("freq", "trade_dates"),
+        [
+            ("weekly", [date(2024, 1, 8), date(2024, 1, 9)]),
+            ("monthly", [date(2024, 1, 30), date(2024, 1, 31)]),
+        ],
+        ids=["weekly", "monthly"],
+    )
+    def test_first_executable_day_builds_position_without_t0_empty_count(self, freq, trade_dates):
+        """D4-02 回归：T0 与 T1 同周/同月时首批信号在 T1 建仓，T0 不得空转计入空信号天数。"""
+        engine = self._make_engine(rebalance_freq=freq)
+        signals = pl.DataFrame(
+            {
+                "signal_date": [trade_dates[0]],
+                "execution_date": [trade_dates[1]],
+                "ts_code": ["000001.SZ"],
+                "signal_rank": [1],
+            }
+        )
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ"],
+                "trade_date": trade_dates,
+                "raw_open": [10.0, 10.5],
+                "raw_close": [10.2, 10.8],
+                "qfq_open": [10.0, 10.5],
+                "qfq_close": [10.2, 10.8],
+                "is_tradable": [True, True],
+            }
+        )
+
+        trades, _, _, _, empty_signal_days = engine._simulate_trades(signals, quotes_df, trade_dates)
+
+        buy_trades = trades.filter(pl.col("action") == "buy")
+        assert buy_trades.height == 1
+        assert buy_trades["trade_date"][0] == trade_dates[1]
+        assert empty_signal_days == 0
+
+    @pytest.mark.parametrize(
+        ("freq", "trade_dates", "expected"),
+        [
+            ("daily", [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)], 2),
+            ("weekly", [date(2024, 1, 8), date(2024, 1, 9), date(2024, 1, 15)], 2),
+            ("monthly", [date(2024, 1, 30), date(2024, 1, 31), date(2024, 2, 1)], 2),
+            ("signal", [date(2024, 1, 2), date(2024, 1, 3)], 0),
+        ],
+        ids=["daily", "weekly", "monthly", "signal"],
+    )
+    def test_empty_signals_counts_rebalance_days_excluding_t0(self, freq, trade_dates, expected):
+        """D4-02: 全区间无信号时 empty_signal_days 与实际调仓日数一致，T0 不计入。"""
+        engine = self._make_engine(rebalance_freq=freq)
+
+        _, _, _, _, empty_signal_days = engine._simulate_trades(pl.DataFrame(), pl.DataFrame(), trade_dates)
+
+        assert empty_signal_days == expected
 
     def test_calc_ic_series_multi_date_matches_expected(self):
         """_calc_ic_series with multiple signal dates produces valid IC values
