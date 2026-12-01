@@ -1098,6 +1098,14 @@ class TestBacktestViewModelRunBacktest:
         assert vm.state.skipped_reasons == (("backtest_skip_lot_size_indivisible", 3),)
 
     @pytest.mark.asyncio
+    async def test_skipped_missing_qfq_ratio_mapped_to_i18n(self):
+        """D4-09: missing_qfq_ratio 映射到专用 i18n key（不落兜底「其他原因」）。"""
+        skipped = pl.DataFrame({"reason": ["missing_qfq_ratio", "missing_qfq_ratio"]})
+        vm = await self._exec_backtest(self._result_with(skipped_orders=skipped))
+
+        assert vm.state.skipped_reasons == (("backtest_skip_missing_qfq_ratio", 2),)
+
+    @pytest.mark.asyncio
     async def test_skipped_unknown_reason_mapped_and_merged(self):
         """UX-01 细化: 未知 reason 归并到通用 key, 避免产生多个无归属条目。"""
         skipped = pl.DataFrame({"reason": ["foo_unknown", "bar_unknown"]})

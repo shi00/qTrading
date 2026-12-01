@@ -43,6 +43,8 @@ _SKIP_REASON_I18N = {
     "up_limit": "backtest_skip_up_limit",
     "insufficient_cash": "backtest_skip_insufficient_cash",
     "invalid_price": "backtest_skip_invalid_price",
+    # 前复权比例缺失：portfolio 拒绝成交（避免未复权价被误当复权价），与价格无效区分归因
+    "missing_qfq_ratio": "backtest_skip_missing_qfq_ratio",
     # BT-05: 单笔预算不足一手（与现金余额无关），与 insufficient_cash 区分归因
     "lot_size_indivisible": "backtest_skip_lot_size_indivisible",
 }
