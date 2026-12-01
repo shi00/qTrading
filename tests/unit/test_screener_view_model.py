@@ -1,5 +1,7 @@
 import asyncio
+import csv
 import datetime
+import io
 import logging
 import os
 import tempfile
@@ -9,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
 import pytest
+from openpyxl import load_workbook
 
 from core.i18n import Message
 from strategies.attribution import ATTRIBUTION_COLUMN
@@ -751,6 +754,8 @@ class TestScreenerViewModelExport:
                 path, error = await vm.export_results(filepath)
                 assert path == filepath
                 assert error is None
+                # D3-12: 磁盘落盘走 IO 池 (纯内存序列化才用 CPU 池)
+                assert mock_tm.return_value.run_async.call_args.args[0] == TaskType.IO
 
     @pytest.mark.asyncio
     async def test_export_results_excel_no_data(self, vm, tmp_path):
@@ -760,23 +765,20 @@ class TestScreenerViewModelExport:
         assert error == "No data to export"
 
     @pytest.mark.asyncio
-    async def test_export_results_excel_success(self, vm):
+    async def test_export_results_excel_success(self, vm, tmp_path):
         vm._full_results = pd.DataFrame({"A": [1, 2, 3]})
-        with tempfile.TemporaryDirectory() as tmpdir:
-            filepath = os.path.join(tmpdir, "test_export.xlsx")
-            with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
-                mock_tm.return_value.run_async = AsyncMock(
-                    side_effect=lambda tt, func, *args, **kwargs: func(*args, **kwargs),
-                )
-                path, error = await vm.export_results_excel(filepath)
-                assert path == filepath
-                assert error is None
-                # 验证 to_excel 被调用 (通过 ThreadPoolManager.run_async 的调用参数)
-                call_args = mock_tm.return_value.run_async.call_args
-                assert call_args.args[0] == TaskType.CPU
-                assert call_args.args[1] == vm._full_results.to_excel
-                assert call_args.args[2] == filepath
-                assert call_args.kwargs == {"index": False, "engine": "openpyxl"}
+        filepath = str(tmp_path / "test_export.xlsx")
+        with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
+            mock_tm.return_value.run_async = AsyncMock(
+                side_effect=lambda tt, func, *args, **kwargs: func(*args, **kwargs),
+            )
+            path, error = await vm.export_results_excel(filepath)
+            assert path == filepath
+            assert error is None
+            call_args = mock_tm.return_value.run_async.call_args
+            assert call_args.args[0] == TaskType.IO  # D3-12: 磁盘落盘走 IO 池
+            assert call_args.args[3] == filepath
+        assert load_workbook(filepath).worksheets[0].cell(row=2, column=1).value == 1
 
     @pytest.mark.asyncio
     async def test_export_results_excel_exception_returns_sanitized_error(self, vm):
@@ -833,18 +835,13 @@ class TestScreenerViewModelExport:
             result, error = await vm.export_results_bytes("csv")
             assert error is None
             assert result is not None
-            # 解码后应包含 utf-8-sig BOM + "A"
-            decoded = result.decode("utf-8-sig")
-            assert "A" in decoded
-            # 验证 ThreadPoolManager 调用参数
-            call_args = mock_tm.return_value.run_async.call_args
-            assert call_args.args[0] == TaskType.CPU
-            assert call_args.args[1] == vm._full_results.to_csv
-            assert call_args.kwargs == {"index": False, "encoding": "utf-8-sig"}
+            # 验证 ThreadPoolManager 调用参数: 纯内存序列化仍走 CPU 池
+            assert mock_tm.return_value.run_async.call_args.args[0] == TaskType.CPU
+        assert result.decode("utf-8-sig").splitlines() == ["A", "1", "2", "3"]
 
     @pytest.mark.asyncio
     async def test_export_results_bytes_xlsx_success(self, vm):
-        """DoD: format_='xlsx' 时通过 ThreadPoolManager offload to_excel, 返回 xlsx bytes."""
+        """DoD: format_='xlsx' 时通过 ThreadPoolManager offload 序列化, 返回 xlsx bytes."""
         vm._full_results = pd.DataFrame({"A": [1, 2, 3]})
         with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
             mock_tm.return_value.run_async = AsyncMock(
@@ -855,11 +852,8 @@ class TestScreenerViewModelExport:
             assert result is not None
             # xlsx 文件以 PK\x03\x04 开头 (ZIP magic)
             assert result[:2] == b"PK"
-            # 验证 ThreadPoolManager 调用参数
-            call_args = mock_tm.return_value.run_async.call_args
-            assert call_args.args[0] == TaskType.CPU
-            assert call_args.args[1] == vm._full_results.to_excel
-            assert call_args.kwargs == {"index": False, "engine": "openpyxl"}
+            # 验证 ThreadPoolManager 调用参数: 纯内存序列化仍走 CPU 池
+            assert mock_tm.return_value.run_async.call_args.args[0] == TaskType.CPU
 
     @pytest.mark.asyncio
     async def test_export_results_bytes_exception_returns_sanitized_error(self, vm):
@@ -886,6 +880,111 @@ class TestScreenerViewModelExport:
             # 次数随日志级别/队列时序变化），故不断言精确次数。
             assert mock_sanitize.call_count >= 2
             assert any(call.args[0] is boom for call in mock_sanitize.call_args_list)
+
+
+class TestExportFormulaInjectionSafety:
+    """D3-12: 导出公式注入中和（CSV 文本前缀 / XLSX 显式字符串类型），真实数值保持不变。"""
+
+    @staticmethod
+    def _run_inline(mock_tm) -> None:
+        mock_tm.return_value.run_async = AsyncMock(
+            side_effect=lambda tt, func, *args, **kwargs: func(*args, **kwargs),
+        )
+
+    @staticmethod
+    def _dangerous_frame() -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "ai_reason": ["=1+1", "+1", "-1+1", "@SUM(A1)", " safe", "\t=1", "正常"],
+                "pct_chg": [-1.5, -2.5, 0.0, 1.25, -0.5, 3.0, -4.0],
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_csv_file_neutralizes_text_and_keeps_negative_numbers(self, vm, tmp_path):
+        vm._full_results = self._dangerous_frame()
+        filepath = str(tmp_path / "screener.csv")
+        with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
+            self._run_inline(mock_tm)
+            path, error = await vm.export_results(filepath)
+            assert path == filepath
+            assert error is None
+            assert mock_tm.return_value.run_async.call_args.args[0] == TaskType.IO
+        with open(filepath, encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+        assert rows[0] == ["ai_reason", "pct_chg"]
+        assert [row[0] for row in rows[1:]] == [
+            "'=1+1",
+            "'+1",
+            "'-1+1",
+            "'@SUM(A1)",
+            "' safe",
+            "'\t=1",
+            "正常",
+        ]
+        # 真实数值负值保持数值字面量（无文本前缀）
+        assert rows[1][1] == "-1.5"
+        # 导出不得改写宿主 VM 的全量结果
+        assert vm._full_results["ai_reason"].tolist()[0] == "=1+1"
+
+    @pytest.mark.asyncio
+    async def test_csv_bytes_neutralizes_text_and_keeps_negative_numbers(self, vm):
+        vm._full_results = self._dangerous_frame()
+        with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
+            self._run_inline(mock_tm)
+            result, error = await vm.export_results_bytes("csv")
+            assert error is None
+            assert result is not None
+            assert mock_tm.return_value.run_async.call_args.args[0] == TaskType.CPU
+        assert result.startswith(b"\xef\xbb\xbf")  # UTF-8 BOM 契约不变
+        rows = list(csv.reader(io.StringIO(result.decode("utf-8-sig"), newline="")))
+        assert rows[1][0] == "'=1+1"
+        assert rows[1][1] == "-1.5"
+
+    @pytest.mark.asyncio
+    async def test_xlsx_file_writes_text_cells_as_strings(self, vm, tmp_path):
+        vm._full_results = pd.DataFrame(
+            {"ai_reason": ["=SUM(A1)", "-1+1", "正常"], "pct_chg": [-1.5, 2.0, -0.25]},
+        )
+        filepath = str(tmp_path / "screener.xlsx")
+        with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
+            self._run_inline(mock_tm)
+            path, error = await vm.export_results_excel(filepath)
+            assert path == filepath
+            assert error is None
+            assert mock_tm.return_value.run_async.call_args.args[0] == TaskType.IO
+        sheet = load_workbook(filepath).worksheets[0]
+        assert sheet["A2"].value == "=SUM(A1)"
+        assert sheet["A2"].data_type == "s"  # 不被推断为公式
+        assert sheet["A2"].number_format == "@"
+        assert sheet["B2"].value == -1.5
+        assert sheet["B2"].data_type == "n"  # 真实负值保持数值
+        assert [cell.coordinate for row in sheet.iter_rows() for cell in row if cell.data_type == "f"] == []
+
+    @pytest.mark.asyncio
+    async def test_xlsx_bytes_writes_text_cells_as_strings(self, vm):
+        vm._full_results = pd.DataFrame({"ai_reason": ["=SUM(A1)"], "pct_chg": [-1.5]})
+        with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
+            self._run_inline(mock_tm)
+            result, error = await vm.export_results_bytes("xlsx")
+            assert error is None
+            assert result is not None
+            assert mock_tm.return_value.run_async.call_args.args[0] == TaskType.CPU
+        sheet = load_workbook(io.BytesIO(result)).worksheets[0]
+        assert sheet["A2"].value == "=SUM(A1)"
+        assert sheet["A2"].data_type == "s"
+        assert sheet["B2"].value == -1.5
+
+    @pytest.mark.asyncio
+    async def test_csv_neutralizes_column_names(self, vm, tmp_path):
+        vm._full_results = pd.DataFrame({"=evil": ["ok"]})
+        filepath = str(tmp_path / "screener.csv")
+        with patch("ui.viewmodels.export_mixin.ThreadPoolManager") as mock_tm:
+            self._run_inline(mock_tm)
+            await vm.export_results(filepath)
+        with open(filepath, encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+        assert rows[0] == ["'=evil"]
 
 
 class TestScreenerViewModelRunStrategy:
