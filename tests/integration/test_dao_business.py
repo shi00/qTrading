@@ -981,6 +981,9 @@ class TestScreenerDao:
             "execution_metadata",
             "block_amount_wan",
             "block_vol_wanshare",
+            # D3-01：显式 AI 状态（analyzed/rejected）追加在业务列末尾，保持既有 tuple
+            # 位置契约不被中间插入破坏。
+            "ai_status",
         ]
         assert all_cols == expected_order, f"Column order mismatch: {all_cols}"
 
