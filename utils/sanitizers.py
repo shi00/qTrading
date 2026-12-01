@@ -168,6 +168,13 @@ class DataSanitizer:
         re.IGNORECASE,
     )
 
+    # D6-04：现代供应商密钥常含 `-` / `_`（如 sk-proj-...），不落入仅连续
+    # 字母数字的裸 token 兜底；对已知密钥前缀形态直接遮蔽（无需先注册）。
+    _PATTERN_PREFIXED_API_KEY = re.compile(
+        r"(?<![A-Za-z0-9_-])(?:sk|pk|rk|key)-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])",
+        re.IGNORECASE,
+    )
+
     # URL userinfo：`user:pass@` 遮蔽密码（保留 user），仅 `user@`（token 常置于
     # 用户名位置，如 http://token@proxy:8080）遮蔽整个 userinfo，host:port/path 保留。
     # userinfo 限定在 `scheme://` 与首个 `@` 之间且不含 `/ ? #` 与空白，故
@@ -296,6 +303,8 @@ class DataSanitizer:
 
         msg = DataSanitizer._PATTERN_BEARER.sub("Bearer ***", msg)
 
+        msg = DataSanitizer._PATTERN_PREFIXED_API_KEY.sub("***", msg)
+
         msg = DataSanitizer._PATTERN_WIN_PATH.sub("<PATH>", msg)
 
         msg = DataSanitizer._PATTERN_UNIX_PATH.sub("<PATH>", msg)
@@ -336,6 +345,7 @@ class DataSanitizer:
                 line = DataSanitizer._PATTERN_SPACE_KEY_VALUE.sub(r"\1 ***", line)
                 line = DataSanitizer._PATTERN_URL_CREDENTIALS.sub(DataSanitizer._mask_url_userinfo, line)
                 line = DataSanitizer._PATTERN_BEARER.sub("Bearer ***", line)
+                line = DataSanitizer._PATTERN_PREFIXED_API_KEY.sub("***", line)
                 line = DataSanitizer._PATTERN_WIN_PATH.sub("<PATH>", line)
                 line = DataSanitizer._PATTERN_UNIX_PATH.sub("<PATH>", line)
                 # 精确替换已注册 secret（与主流程一致）

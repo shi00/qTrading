@@ -1307,6 +1307,21 @@ class TestBareTokenFallback:
         result = DataSanitizer.sanitize_error(ValueError(text))
         assert "11010119900101123X" not in result
 
+    def test_prefixed_modern_key_masked_without_registration(self):
+        """D6-04：含 - / _ 的现代密钥（如 sk-proj-...）即使未注册也须遮蔽。"""
+        key = "sk-proj-AbCdEf0123456789_xyz-ABCD"
+        result = DataSanitizer.sanitize_error(ValueError(f"AuthenticationError: Incorrect API key provided: {key}"))
+        assert key not in result
+        assert "***" in result
+
+    def test_prefixed_key_pattern_has_no_false_positive(self):
+        """D6-04：普通单词中的 sk- 片段（risk-/disk-）不得被误伤。"""
+        text = "risk-management and disk-usage-report are normal"
+        result = DataSanitizer.sanitize_error(ValueError(text))
+        assert "risk-management" in result
+        assert "disk-usage-report" in result
+        assert "***" not in result
+
 
 def test_sanitizers_import_does_not_load_pandas(tmp_path, monkeypatch):
     """PRF-01: utils.sanitizers 顶层不再因 pandas 而成为重依赖枢纽。

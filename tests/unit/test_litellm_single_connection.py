@@ -260,6 +260,34 @@ class TestResolveCredential:
         with pytest.raises(ValueError, match="empty variable name"):
             resolve_credential("env:")
 
+    def test_env_secret_registered_for_sanitization(self, monkeypatch: pytest.MonkeyPatch):
+        """D6-04（R9）：解析出的 env 密钥须注册至 DataSanitizer，异常含明文时被脱敏。"""
+        from utils.sanitizers import DataSanitizer
+
+        secret = "sk-proj-env-Key_123-456789"
+        monkeypatch.setenv("QTR_TEST_REG_ENV", secret)
+        DataSanitizer._reset_known_secrets()
+        try:
+            assert resolve_credential("env:QTR_TEST_REG_ENV") == secret
+            assert secret in DataSanitizer._known_secrets
+            assert secret not in DataSanitizer.sanitize_error(RuntimeError(f"gateway rejected {secret}"))
+        finally:
+            DataSanitizer._reset_known_secrets()
+
+    def test_keyring_secret_registered_for_sanitization(self, monkeypatch: pytest.MonkeyPatch):
+        """D6-04（R9）：解析出的 keyring 密钥同样注册。"""
+        import utils.config_handler as cfg
+        from utils.sanitizers import DataSanitizer
+
+        secret = "sk-proj-kr-Key_987-654321"
+        monkeypatch.setattr(cfg.keyring, "get_password", lambda service, item: secret)
+        DataSanitizer._reset_known_secrets()
+        try:
+            assert resolve_credential("keyring:model-connection-reg") == secret
+            assert secret in DataSanitizer._known_secrets
+        finally:
+            DataSanitizer._reset_known_secrets()
+
 
 # ---------------------------------------------------------------------------
 # invoke_single_connection（单连接契约）

@@ -270,7 +270,9 @@ def resolve_credential(credential_ref: str | None) -> str | None:
       （同步 IO，仅在线程池中执行）；
     - 其他 scheme → ValueError（配置校验失败，显式失败不静默降级）。
 
-    R9：异常消息只含引用形态与项名/变量名（非秘密），底层异常经 DataSanitizer 脱敏。
+    R9：异常消息只含引用形态与项名/变量名（非秘密），底层异常经 DataSanitizer 脱敏；
+    解析出的活跃密钥立即注册至 DataSanitizer（含 ``-`` / ``_`` 的现代密钥无法被通用
+    裸 token 规则覆盖，须经精确替换在网关报错 / traceback 中脱敏）。
     """
     if credential_ref is None:
         return None
@@ -281,6 +283,9 @@ def resolve_credential(credential_ref: str | None) -> str | None:
         value = os.environ.get(var_name)
         if value is None:
             raise ValueError(f"Credential environment variable not set: {var_name}")
+        import services.ai_service as _ai
+
+        _ai.DataSanitizer.register_secret(value)
         return value
     if credential_ref.startswith("keyring:"):
         item = credential_ref[len("keyring:") :]
@@ -297,6 +302,7 @@ def resolve_credential(credential_ref: str | None) -> str | None:
             ) from exc
         if secret is None:
             raise ValueError(f"Credential keyring item not found: {item}")
+        _ai.DataSanitizer.register_secret(secret)
         return secret
     scheme = credential_ref.split(":", 1)[0]
     raise ValueError(f"Unsupported credential_ref scheme: {scheme!r}")

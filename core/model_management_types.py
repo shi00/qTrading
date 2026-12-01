@@ -98,6 +98,24 @@ class ConfigurationSaveOutcome:
     last_config_commit: Mapping[str, Any] | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class CredentialReleaseOutcome:
+    """旧凭据释放结果（D6-04：连接清除 / 轮换凭据后的撤销与 keyring 清理）。
+
+    仅当已提交配置不再引用该凭据时才撤销版本并删除 keyring 项：
+
+    - ``released``：已确认无共享引用，版本已进入撤销列表（若为版本化凭据）
+      且 keyring 项删除已尝试；
+    - ``shared``：仍有其它连接引用同一凭据，保留撤销与 keyring 项；
+    - ``no_credential``：调用方未提供旧凭据；
+    - ``not_committed`` / ``commit_unknown`` / ``conflict``：撤销事务未确认，
+      调用方须保留待释放登记以便重试（不得据未知结果删除 keyring）。
+    """
+
+    status: Literal["released", "shared", "no_credential", "not_committed", "commit_unknown", "conflict"]
+    keyring_deleted: bool = False
+
+
 # ---------------------------------------------------------------------------
 # 快照族（§3.3）
 # ---------------------------------------------------------------------------
