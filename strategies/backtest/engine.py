@@ -1292,6 +1292,8 @@ class VectorBacktestEngine:
         4. 下一次调仓日由与撮合层同一调仓计划（``_build_rebalance_plan``）推导：
            ``signal`` 频率只取实际有信号的执行日，不再退化为「次交易日」；
            区间内无后续调仓日的信号按截尾跳过。
+        5. 只有调仓计划内的执行日才构成 IC 样本（D4-06）：周/月频下非调仓计划日
+           不发生交易，其「入场」是虚拟样本，不得进入 IC 序列。
 
         返回 ``(ic_values, ic_dates, ic_sample_sizes)``，``ic_dates[i]`` 为
         ``ic_values[i]`` 对应的信号日期（即 ``trade_dates[i]``，非执行日期），
@@ -1324,6 +1326,11 @@ class VectorBacktestEngine:
             signals_by_exec_date,
             self.config.rebalance_freq,
         )
+        # D4-06: 撮合层只在调仓计划日交易（portfolio 以 is_rebalance 控制调仓）。周/月频下
+        # 非计划执行日的「入场」从未发生，且调仓前一日信号只剩 1 天持有期、调仓首日为完整
+        # 周期，混入不等长窗口会扭曲 IC 均值与 IR；仅保留计划内执行日，使每期 IC 严格对应
+        # execution_date → next_rebalance_date 的真实持有窗口。
+        rebalance_set = set(rebalance_plan)
 
         ic_values = []
         ic_dates = []
@@ -1331,6 +1338,9 @@ class VectorBacktestEngine:
 
         for i, signal_date in enumerate(trade_dates[:-1]):
             execution_date = trade_dates[i + 1]
+
+            if execution_date not in rebalance_set:
+                continue
 
             day_signals = signals_by_date.get(signal_date, pl.DataFrame())
 
