@@ -101,8 +101,8 @@ def _sina_html_row(date_s: str, time_s: str, url: str, title: str) -> str:
 
 
 def _sina_html(rows: list[tuple[str, str, str, str]]) -> str:
-    """把 (日期, 时间, URL, 标题) 行列表拼为完整 HTML（供 mock fetch_page_sync 返回）。"""
-    return "".join(_sina_html_row(*row) for row in rows)
+    """把 (日期, 时间, URL, 标题) 行列表拼为完整 HTML（含 datelist 包络，供 mock fetch_page_sync 返回）。"""
+    return '<div class="datelist"><ul>' + "".join(_sina_html_row(*row) for row in rows) + "</ul></div>"
 
 
 pytestmark = [pytest.mark.unit, pytest.mark.no_auto_mock]
@@ -1696,9 +1696,13 @@ class TestNewsTimeCaliberConsistency:
                 "公告链接": ["http://cninfo/1"],
             }
         )
-        sina_html = _sina_html([(today.strftime("%Y-%m-%d"), "10:00", "http://sina/1", "银行股上涨")])
+        # D5-08：取「当前前 5 分钟」构造新浪行，避免被窗口上界（now_utc）剔除
+        news_dt = datetime.datetime.now() - datetime.timedelta(minutes=5)
+        sina_html = _sina_html(
+            [(news_dt.strftime("%Y-%m-%d"), news_dt.strftime("%H:%M"), "http://sina/1", "银行股上涨")]
+        )
         expected_ann = to_utc_for_db(datetime.datetime.combine(ann_date, datetime.time()))
-        expected_news = to_utc_for_db(datetime.datetime.combine(today, datetime.time(10, 0, 0)))
+        expected_news = to_utc_for_db(datetime.datetime.strptime(news_dt.strftime("%Y-%m-%d %H:%M"), "%Y-%m-%d %H:%M"))
 
         mock_tpm_instance = MagicMock()
         mock_tpm.return_value = mock_tpm_instance

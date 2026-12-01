@@ -208,7 +208,10 @@ def _fetch_stock_news_core(
     返回 ``(announcement_docs, news_docs, coverage)``：
     - 内部 doc 结构：``{"title", "publish_time"(UTC tz-naive datetime|None), "url", "content", "source_label"}``；
     - 不做 limit / 窗口过滤 / 空 title 过滤（由公开方法整形决定）；
-    - 单层失败返回该层空列表 + coverage 对应 ``"fail"``；日志文本经 ``log_prefix``
+    - 单层失败返回该层空列表 + coverage 对应 ``"fail"``；**合法空表**（巨潮查询成功但 0 条公告 /
+      新浪包络合法但 0 条新闻）置 ``"ok"``——「区间内真实无事件」不得伪装成采集故障（D5-08，R21）；
+      新浪响应缺少 ``class="datelist"`` 包络（登录/拦截/错误页）则判 ``"fail"``，不吞成 ok；
+    - 日志文本经 ``log_prefix``
       区分两个公开方法（``get_stock_news`` 传 ``""``，``get_stock_news_documents`` 传 ``"documents "``，
       与各自历史日志逐字一致）。
     - 本函数为**同步内核**（IO 线程池线程执行），不得套 async 装饰器（R16）。
@@ -243,29 +246,33 @@ def _fetch_stock_news_core(
             )
         )
 
-        if df_cninfo is not None and not df_cninfo.empty:
-            # Column names may vary by akshare version or encoding.
-            # Known structure: [代码, 简称, 公告标题, 公告时间, 公告链接]
-            # We use name-based lookup with positional fallback.
-            cols = list(df_cninfo.columns)
-            title_col = "公告标题" if "公告标题" in cols else (cols[2] if len(cols) > 2 else None)
-            time_col = "公告时间" if "公告时间" in cols else (cols[3] if len(cols) > 3 else None)
-            url_col = "公告链接" if "公告链接" in cols else None
-            if title_col:
-                for _, row in df_cninfo.iterrows():
-                    title = str(row.get(title_col, "") or "").strip()
-                    raw_date = str(row.get(time_col, "")) if time_col else ""
-                    announcement_docs.append(
-                        {
-                            "title": title,
-                            # 仅日期 → 补 00:00:00（CST）后转 UTC naive（统一时间口径，review08-D1）
-                            "publish_time": _parse_news_time(raw_date, day_only=True),
-                            "url": str(row.get(url_col, "")) if url_col else "",
-                            "content": "",
-                            "source_label": "巨潮公告",
-                        }
-                    )
+        if df_cninfo is not None:
+            if df_cninfo.empty:
+                # 合法空表：查询成功但区间内无公告 → 不是采集故障（D5-08，R21）
                 coverage["announcement"] = "ok"
+            else:
+                # Column names may vary by akshare version or encoding.
+                # Known structure: [代码, 简称, 公告标题, 公告时间, 公告链接]
+                # We use name-based lookup with positional fallback.
+                cols = list(df_cninfo.columns)
+                title_col = "公告标题" if "公告标题" in cols else (cols[2] if len(cols) > 2 else None)
+                time_col = "公告时间" if "公告时间" in cols else (cols[3] if len(cols) > 3 else None)
+                url_col = "公告链接" if "公告链接" in cols else None
+                if title_col:
+                    for _, row in df_cninfo.iterrows():
+                        title = str(row.get(title_col, "") or "").strip()
+                        raw_date = str(row.get(time_col, "")) if time_col else ""
+                        announcement_docs.append(
+                            {
+                                "title": title,
+                                # 仅日期 → 补 00:00:00（CST）后转 UTC naive（统一时间口径，review08-D1）
+                                "publish_time": _parse_news_time(raw_date, day_only=True),
+                                "url": str(row.get(url_col, "")) if url_col else "",
+                                "content": "",
+                                "source_label": "巨潮公告",
+                            }
+                        )
+                    coverage["announcement"] = "ok"
     except Exception as e:
         _log_with_severity(
             e,
@@ -284,21 +291,31 @@ def _fetch_stock_news_core(
             # 同步 httpx 直连（IO 线程池线程执行，R16）；解析复用 news_sources 内核：
             # 无秒时间补 :00 → UTC tz-naive（时间口径 §3.1，与 _parse_news_time 一致）
             html = sina_stock.fetch_page_sync(symbol_sina, page=1)
-            parsed = sina_stock.parse_news_list(html, symbol=symbol_sina)
-            # NOTE(lazy): content 置空串（列表页无正文，契约允许空串）. ceiling: 每条新闻一次
-            # 详情页 HTTP 的在线成本不划算，详情正文仅离线语料增强（N2-1）.
-            # upgrade: N5-2 情绪聚合需要正文级特征（标题+URL 不足）时，为 top-N 条目按需抓详情页.
-            for doc in parsed:
-                news_docs.append(
-                    {
-                        "title": doc["text"],
-                        "publish_time": doc["publish_time"],
-                        "url": doc["source_url"],
-                        "content": "",
-                        "source_label": "sina_stock",
-                    }
+            # 合法空页保留列表容器 ``class="datelist"``；登录/拦截/错误页不含 →
+            # 视为采集失败，而非「区间内无新闻」（D5-08，R21）
+            if not sina_stock.has_expected_envelope(html):
+                logger.warning(
+                    "[News] %sSina stock page missing expected envelope for %s "
+                    "(intercept/login page?), skipping news layer",
+                    log_prefix,
+                    ts_code,
                 )
-            if parsed:
+            else:
+                parsed = sina_stock.parse_news_list(html, symbol=symbol_sina)
+                # NOTE(lazy): content 置空串（列表页无正文，契约允许空串）. ceiling: 每条新闻一次
+                # 详情页 HTTP 的在线成本不划算，详情正文仅离线语料增强（N2-1）.
+                # upgrade: N5-2 情绪聚合需要正文级特征（标题+URL 不足）时，为 top-N 条目按需抓详情页.
+                for doc in parsed:
+                    news_docs.append(
+                        {
+                            "title": doc["text"],
+                            "publish_time": doc["publish_time"],
+                            "url": doc["source_url"],
+                            "content": "",
+                            "source_label": "sina_stock",
+                        }
+                    )
+                # 包络合法即采集成功：0 条为「区间内真实无新闻」，保住与采集故障的区分（D5-08）
                 coverage["news"] = "ok"
     except Exception as e:
         _log_with_severity(
@@ -533,8 +550,11 @@ class NewsFetcher:
         返回 ``{"docs": [...], "coverage": {"announcement": "ok"/"fail", "news": "ok"/"fail"}}``。
         每个 doc 含：ts_code / source_kind（announcement|news）/ title / publish_time（UTC tz-naive datetime，
         存库格式；公告仅日期已补 00:00:00）/ url（无则 None）/ content（可用正文或空串）。
+        ``"ok"`` 表示该层采集成功（含「区间内 0 条」），``"fail"`` 表示采集失败（D5-08，R21）。
 
-        解析顺序不依赖 ``head()``：收集两源 → 按 publish_time 降序 → 严格过滤到 window_days 窗口 → 再限量。
+        解析顺序不依赖 ``head()``：收集两源 → 按 publish_time 降序 → 严格过滤到窗口
+        ``[now - window_days, now]``（缺失 publish_time 或晚于窗口上界的异常条目被剔除，
+        并汇总一个丢弃计数告警，保证 fetched 计数与 docs 列表一致）→ 再限量。
         单源失败仍返回另一源结果 + coverage 状态；asyncio.CancelledError 必须传播（R2）。
         as_of 历史回放（look-ahead 防护）由时间窗口本身承担，本接口不做单独 as_of 判断。
         """
@@ -584,7 +604,26 @@ class NewsFetcher:
             docs.sort(key=lambda d: d["publish_time"] or datetime.datetime.min, reverse=True)  # noqa: DTZ901  # 哨兵边界（None 置尾），排序键不参与时区运算，与 naive publish_time 同口径
             now_utc = get_now().astimezone(datetime.UTC).replace(tzinfo=None)
             cutoff = now_utc - timedelta(days=window_days)
-            windowed = [d for d in docs if d["publish_time"] is None or d["publish_time"] >= cutoff]
+            # 抓取层剔除异常条目（缺失 publish_time / 晚于窗口上界），保证 fetched 计数与
+            # docs 列表一致（下游入库拒绝空时间；D5-08）；仅汇总一个计数告警，不逐条打印
+            windowed: list[dict] = []
+            dropped_missing = 0
+            dropped_future = 0
+            for d in docs:
+                publish_time = d["publish_time"]
+                if publish_time is None:
+                    dropped_missing += 1
+                elif publish_time > now_utc:
+                    dropped_future += 1
+                elif publish_time >= cutoff:
+                    windowed.append(d)
+            if dropped_missing or dropped_future:
+                logger.warning(
+                    "[News] Dropped %d documents with missing publish_time and %d beyond window upper bound for %s",
+                    dropped_missing,
+                    dropped_future,
+                    ts_code,
+                )
             return windowed[:limit], coverage
 
         try:
