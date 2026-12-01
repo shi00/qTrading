@@ -1421,7 +1421,8 @@ class LiteLLMClient:
         ``auto_router/`` 命中即零出站拒绝（本次连接即唯一候选，禁止静默换模型
         重发导致流式内容截断）。
 
-        - 门控与预算复用旧链同源语义：SEC-01 知情确认（零出站）、惰性加载、
+        - 门控与预算：SEC-01 本次尝试许可校验（D13-002，与
+          :meth:`invoke_single_connection` 同源，零出站）、惰性加载、
           deadline 单调预算（dispatch 前与凭据解析后双查，F29）、model 前缀
           （azure / LLM_PROVIDERS）、凭据租约一致性（F06，零出站零 keyring 读）；
         - 出口映射（§6.3）：``instructions`` 前置为 system 消息，``ChatMessage``
@@ -1441,7 +1442,8 @@ class LiteLLMClient:
         - ``asyncio.CancelledError`` 始终传播（R2），不包装。
 
         Raises:
-            AIPolicyNotAcknowledgedError: SEC-01 外发知情确认未通过（零出站）。
+            AIPolicyNotAcknowledgedError: SEC-01 本次尝试外发确认许可缺失 / 与本次
+                provider / 目标 / 调用身份 / 有效期不符 / provider 未确认（零出站）。
             ModelTurnProtocolError: 入站消息/工具协议非法、闭合参数非法 JSON、
                 图片分型不可解析、finish 缺失 / 未知、拒绝缺 refusal 文本。
             ValueError: adapter_kind 非 litellm_chat / credential 租约失配（F06）/
@@ -1458,26 +1460,27 @@ class LiteLLMClient:
                 f"invoke_chat_connection requires adapter_kind='litellm_chat', got {resolved_connection.adapter_kind!r}"
             )
 
-        # SEC-01（R06-D3）：与旧链出口同源门控，置于凭据解析 / litellm 加载 / 网络
-        # 之前（零 keyring 读、零 import、零出站的最早 fail-closed 点）。
-        if not is_egress_acknowledged():
-            logger.warning(
-                "[AIService] ChatTurn | Egress policy not acknowledged — refusing cloud chat turn "
-                "for model_call '%s' (no external requests initiated)",
-                request.model_call_id,
-            )
-            raise AIPolicyNotAcknowledgedError(
-                Message("ai_external_acknowledgment_prompt"),
-                detail="Unified chain cloud egress requires user acknowledgment (SEC-01); "
-                "no external request was initiated.",
-            )
+        # SEC-01（R06-D3 / D13-002）：与 invoke_single_connection 完全对齐——校验本次
+        # 尝试的许可（attempt / invocation / owner / 连接 / provider / 模型 / 目标 /
+        # scope_version / 有效期），而非旧的进程级全局确认。置于凭据解析 / litellm
+        # 加载 / 网络之前（零 keyring 读、零 import、零出站的最早 fail-closed 点）。
+        # 纯统一模型管理用户即便从未写过旧链全局确认项，只要本次许可与其 provider /
+        # 目标已确认即可出站；反之许可缺失 / 跨 attempt / 换目标 / 过期 / 未确认一律
+        # 拒绝（loopback 连接同样走统一门，不因地址为本地而豁免）。
+        loop = asyncio.get_running_loop()
+        verify_egress_ack_permit(
+            getattr(attempt_context, "egress_permit", None),
+            attempt_context=attempt_context,
+            resolved_connection=resolved_connection,
+            invocation_id=attempt_context.invocation_id,
+            now=loop.time(),
+        )
 
         import services.ai_service as _ai
 
         if not _ai._ensure_litellm_loaded():
             raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
 
-        loop = asyncio.get_running_loop()
         remaining = deadline - loop.time()
         if remaining <= 0:
             raise TimeoutError("Deadline exhausted before chat turn dispatch.")
