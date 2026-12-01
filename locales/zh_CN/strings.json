@@ -2579,6 +2579,7 @@
     "ds_task_type_system": "系统维护",
     "ds_internal_error": "内部系统错误，请检查系统日志。",
     "news_tag_format": "【{emoji} {category}】",
+    "news_tag_format_text_only": "【{category}】",
     "news_l1_finance": "金融核心",
     "news_l1_macro_economy": "宏观经济",
     "news_l1_geopolitics": "国际地缘",

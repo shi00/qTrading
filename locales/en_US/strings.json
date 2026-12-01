@@ -2579,6 +2579,7 @@
     "ds_task_type_system": "System Maintenance",
     "ds_internal_error": "Internal system error. Please check system logs.",
     "news_tag_format": "[{emoji} {category}]",
+    "news_tag_format_text_only": "[{category}]",
     "news_l1_finance": "Finance",
     "news_l1_macro_economy": "Macro Economy",
     "news_l1_geopolitics": "Geopolitics",

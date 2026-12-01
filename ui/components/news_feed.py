@@ -180,7 +180,7 @@ def _render_tag_token(token: str) -> str:
         if code.startswith(_NEWS_TAG_RULE_PREFIX):
             code = code[len(_NEWS_TAG_RULE_PREFIX) :]
         translated = _translate_category_code(code)
-        return _format_news_tag(emoji.strip() or "📰", translated) if translated else token
+        return _format_news_tag(emoji.strip(), translated) if translated else token
 
     inner = _strip_tag_delimiters(token)
     if inner.casefold() in _LEGACY_PSEUDO_TAGS:
@@ -197,17 +197,17 @@ def _render_tag_token(token: str) -> str:
             return ""
         tail_key = _LEGACY_TAG_KEY_CASEFOLD.get(tail.casefold())
         if tail_key is not None:
-            return _format_news_tag(head.strip() or "📰", I18n.get(tail_key))
+            return _format_news_tag(head.strip(), I18n.get(tail_key))
         code = _legacy_category_code(tail)
         translated = _translate_category_code(code) if code else ""
         if translated:
-            return _format_news_tag(head.strip() or "📰", translated)
+            return _format_news_tag(head.strip(), translated)
 
     code = _legacy_category_code(inner)
     translated = _translate_category_code(code) if code else ""
     if translated:
         # 带旧模板括号的历史串补回本地化模板；纯分类文本只做翻译
-        return _format_news_tag("📰", translated) if inner != token else translated
+        return _format_news_tag("", translated) if inner != token else translated
     return token
 
 
@@ -252,7 +252,15 @@ def _translate_category_code(code: str) -> str:
 
 
 def _format_news_tag(emoji: str, category: str) -> str:
-    return I18n.get("news_tag_format", emoji=emoji, category=category)
+    """按当前 locale 组装标签；emoji 缺失（空串）时退化为纯分类文本模板。
+
+    emoji 仅来自持久化数据（新格式 ``<emoji>|<code>`` 或存量标签），源码不提供
+    兜底 emoji（P2-7：UI 源码禁止 emoji/dingbat 字面量）。
+    """
+    emoji = emoji.strip()
+    if emoji:
+        return I18n.get("news_tag_format", emoji=emoji, category=category)
+    return I18n.get("news_tag_format_text_only", category=category)
 
 
 def _translate_title_code(code: str) -> str:

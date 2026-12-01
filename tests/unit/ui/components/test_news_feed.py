@@ -254,6 +254,7 @@ class TestNewsResearchEntry:
 
 _ZH_STRINGS = {
     "news_tag_format": "【{emoji} {category}】",
+    "news_tag_format_text_only": "【{category}】",
     "news_l1_finance": "金融核心",
     "news_l1_macro_economy": "宏观经济",
     "news_l2_precious_metals": "贵金属",
@@ -265,6 +266,7 @@ _ZH_STRINGS = {
 
 _EN_STRINGS = {
     "news_tag_format": "[{emoji} {category}]",
+    "news_tag_format_text_only": "[{category}]",
     "news_l1_finance": "Finance",
     "news_l1_macro_economy": "Macro Economy",
     "news_l2_precious_metals": "Precious Metals",
@@ -278,6 +280,11 @@ _EN_STRINGS = {
 def _fake_i18n(strings: dict[str, str]):
     def _get(key, default=None, **kwargs):
         if key == "news_tag_format":
+            try:
+                return strings[key].format(**kwargs)
+            except (KeyError, IndexError):
+                return strings[key]
+        if key == "news_tag_format_text_only":
             try:
                 return strings[key].format(**kwargs)
             except (KeyError, IndexError):
@@ -312,6 +319,32 @@ class TestTranslateTag:
         with patch("ui.components.news_feed.I18n") as m:
             m.get.side_effect = _fake_i18n(_EN_STRINGS)
             assert _translate_tag("【📰 金融核心-贵金属】") == "[📰 Finance-Precious Metals]"
+
+    def test_legacy_emoji_tag_keeps_original_emoji(self):
+        """P2-7: 存量标签自带 emoji 时原样保留（emoji 来自数据，不由源码兜底）。"""
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("【📰 金融核心-贵金属】") == "【📰 金融核心-贵金属】"
+
+    def test_legacy_tag_without_emoji_renders_text_only(self):
+        """P2-7: 存量标签无 emoji 时渲染为纯分类标签，不注入兜底 emoji。"""
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_ZH_STRINGS)
+            assert _translate_tag("【金融核心-贵金属】") == "【金融核心-贵金属】"
+            assert _translate_tag("金融核心-贵金属") == "金融核心-贵金属"
+
+    def test_new_format_without_emoji_renders_text_only(self):
+        """P2-7: 新格式 ``<emoji>|<code>`` emoji 段为空时退化为纯分类标签。"""
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_EN_STRINGS)
+            assert _translate_tag("|finance.precious_metals") == "[Finance-Precious Metals]"
+            assert _translate_tag("|rule:macro_policy") == "[Macro Policy]"
+
+    def test_legacy_tag_without_emoji_relocalized_to_en(self):
+        """无 emoji 存量标签在英文 locale 下使用语言无关模板（不残留中文/emoji）。"""
+        with patch("ui.components.news_feed.I18n") as m:
+            m.get.side_effect = _fake_i18n(_EN_STRINGS)
+            assert _translate_tag("【金融核心-贵金属】") == "[Finance-Precious Metals]"
 
     def test_legacy_plain_category_relocalized(self):
         with patch("ui.components.news_feed.I18n") as m:
