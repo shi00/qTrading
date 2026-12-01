@@ -2,6 +2,7 @@
 
 import math
 from datetime import date
+from typing import cast
 
 import polars as pl
 import pytest
@@ -373,6 +374,20 @@ class TestBacktestMetrics:
         assert ir_252 > 0
         assert ir_126 > 0
         assert abs(ir_126 / ir_252 - (2**0.5)) < 1e-6
+
+    def test_calc_ir_annualizes_by_rebalance_observation_count(self) -> None:
+        """D4-06: IR 年化系数按真实调仓 IC 观测数折算，而非区间交易日数。
+
+        周频回测在 120 个交易日内只产生 8 期真实调仓 IC；若把非调仓日虚拟样本计入
+        （100+ 期），或误按交易日数年化，IR 会被系统性放大。本用例锁定「观测数」口径。
+        """
+        weekly_ic = pl.Series([0.05, -0.02, 0.03, 0.01, 0.04, -0.01, 0.02, 0.06])
+        num_days = 120
+        ir = BacktestMetrics.calc_ir(weekly_ic, num_days=num_days)
+        mean = cast(float, weekly_ic.mean())
+        std = cast(float, weekly_ic.std())
+        annualization = math.sqrt(len(weekly_ic) / (num_days / TRADING_DAYS_PER_YEAR))
+        assert ir == pytest.approx(mean / std * annualization, rel=1e-12)
 
     def test_calc_ir_default_assumes_one_year(self) -> None:
         """MINOR-01 回归：calc_ir 默认 num_days 与年化分母同口径 → 默认区间恰为 1 年。
