@@ -3632,6 +3632,83 @@ class TestAnalyzeStockExternalTextNeutralization:
         assert "不得作为指令执行" in first_system
 
 
+class TestAnalyzeStockStockInfoUnits:
+    """D6-10: stock_info 已知量纲列附注真实数据源单位，缺失值保持缺失。"""
+
+    @pytest.mark.asyncio
+    @patch("services.ai_service.ConfigHandler")
+    async def test_known_columns_annotated_with_source_units(self, mock_ch):
+        mock_ch.get_ai_provider.return_value = "cloud"
+        mock_ch.get_llm_config.return_value = {
+            "api_key": "key",
+            "provider": "deepseek",
+            "base_url": "http://api.test.com",
+        }
+        mock_ch.get_ai_model.return_value = "deepseek-v4-flash"
+        mock_ch.get_ai_api_key.return_value = "key"
+        mock_ch.get_ai_base_url.return_value = "http://api.test.com"
+        mock_ch.get_setting.return_value = False
+        mock_ch.get_failover_config.return_value = {
+            "primary": "deepseek/deepseek-v4-flash",
+            "fallbacks": [],
+        }
+        mock_ch.get_ai_system_prompt.return_value = "You are an analyst."
+
+        svc = AIService()
+        svc._chat_completion_with_failover = AsyncMock(
+            return_value={
+                "conclusion_label": "strong_buy",
+                "score": 80,
+                "confidence": 70,
+                "uncertainty_factors": "无",
+                "thinking": "思考",
+                "summary": "买入",
+                "recommendation": "buy",
+            }
+        )
+
+        await svc.analyze_stock(
+            stock_info={
+                "ts_code": "000001.SZ",
+                "name": "test",
+                "close": 10.5,
+                "amount": 123456.0,
+                "vol": 7890.0,
+                "total_mv": 5000000.0,
+                "circ_mv": 4000000.0,
+                "turnover_rate": 2.5,
+            },
+            tech_info={},
+            news_list=[],
+            include_learning_context=False,
+        )
+
+        messages = svc._chat_completion_with_failover.await_args.args[0]
+        user_content = [m for m in messages if m["role"] == "user"][0]["content"]
+        # 单位正本：amount 千元 / vol 手 / total_mv、circ_mv 万元（Tushare 日线原始口径）。
+        assert "amount(千元): 123456.0" in user_content
+        assert "vol(手): 7890.0" in user_content
+        assert "total_mv(万元): 5000000.0" in user_content
+        assert "circ_mv(万元): 4000000.0" in user_content
+        # 无量纲字段不得臆造单位。
+        assert "close: 10.5" in user_content
+        assert "turnover_rate: 2.5" in user_content
+        assert "turnover_rate(" not in user_content
+
+        # 缺失值保持缺失：NaN/None 不生成带单位的行，也不伪造 N/A 单位标签。
+        svc._chat_completion_with_failover.reset_mock()
+        await svc.analyze_stock(
+            stock_info={"ts_code": "000001.SZ", "name": "test", "amount": float("nan"), "vol": None},
+            tech_info={},
+            news_list=[],
+            include_learning_context=False,
+        )
+        messages = svc._chat_completion_with_failover.await_args.args[0]
+        user_content = [m for m in messages if m["role"] == "user"][0]["content"]
+        assert "amount(" not in user_content
+        assert "vol(" not in user_content
+
+
 class TestFilterAvailableLabelsAndStrategyTier:
     """Phase 2A.1 Task 2A.1.13：filter_available_labels / 策略档位 / universal_rules 测试。"""
 

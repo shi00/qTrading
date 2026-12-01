@@ -324,5 +324,19 @@ class TestBuildHistoryTextLimitStatus:
         assert I18n.get("ai_limit_price_missing") not in result
 
 
+def test_kline_header_declares_price_and_volume_units():
+    """D6-10: 近 3 日 K 线表头须标明价格（元）与成交量（手）单位，避免裸数值被误读。"""
+    df = _make_history_df(
+        ["2024-06-10", "2024-06-11", "2024-06-12", "2024-06-13", "2024-06-14", "2024-06-17"],
+        last_pct_chg=1.0,
+    )
+    result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+
+    header = I18n.get("ai_kline_header")
+    assert header in result
+    assert "收盘(元)" in header
+    assert "成交量(手)" in header
+
+
 if __name__ == "__main__":
     test_ai_macro()
