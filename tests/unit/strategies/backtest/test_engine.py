@@ -1685,6 +1685,116 @@ class TestLoadQuotesQfqUnknownWarning:
         assert not [w for w in warnings if w.warning_type == "qfq_adjustment_unknown"]
 
 
+class TestLoadQuotesWarmup:
+    """D4-04①：回测起点前 20 交易日成交量预热，避免首日均量 null 导致滑点退化为 fixed_bps。"""
+
+    @staticmethod
+    def _fake_calendar(warmup_start, calls):
+        class _Fake:
+            async def get_start_date_by_trade_days(self, end_date, trade_days):
+                calls.append((end_date, trade_days))
+                return warmup_start
+
+        return _Fake()
+
+    @staticmethod
+    def _rows(code: str, dates, *, vol: float = 100.0, adj: float = 2.0, close: float = 10.0):
+        return [
+            {
+                "ts_code": code,
+                "trade_date": d,
+                "open": close,
+                "high": close,
+                "low": close,
+                "close": close,
+                "vol": vol,
+                "adj_factor": adj,
+            }
+            for d in dates
+        ]
+
+    def _engine(self, quotes_pd, calendar):
+        config = BacktestConfig(start_date=date(2024, 1, 1), end_date=date(2024, 1, 31))
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = config
+        engine.cache = MagicMock()
+        engine.cache.quote_dao.get_daily_quotes = AsyncMock(return_value=quotes_pd)
+        engine.trade_calendar = calendar
+        engine._enrich_suspend_status = AsyncMock(side_effect=lambda df, s, e: (df, None))
+        engine._enrich_limit_status = AsyncMock(side_effect=lambda df, s, e: (df, None))
+        return engine
+
+    @staticmethod
+    def _warmup_dates(n: int = 20):
+        return [date(2024, 1, 1 + i) for i in range(n)]  # 2024-01-01..2024-01-20
+
+    @pytest.mark.asyncio
+    async def test_warmup_makes_first_day_avg_non_null(self):
+        """预热 20 交易日后，回测首日 avg_daily_volume 非 null（滑点不再退化为 fixed_bps）。"""
+        import pandas as pd
+
+        calls: list = []
+        calendar = self._fake_calendar(date(2024, 1, 1), calls)
+        warmup = self._warmup_dates(20)
+        backtest = [date(2024, 1, 21), date(2024, 1, 22)]
+        engine = self._engine(pd.DataFrame(self._rows("000001.SZ", warmup + backtest)), calendar)
+
+        result, _ = await engine._load_quotes(backtest)
+
+        # 日历以「首日前一自然日」为回溯终点、回溯 20 个交易日
+        assert calls == [(date(2024, 1, 20), 20)]
+        # 预热区被过滤，结果只含回测区间
+        assert min(result["trade_date"].to_list()) == date(2024, 1, 21)
+        first_day = result.filter(pl.col("trade_date") == date(2024, 1, 21))
+        avg = first_day["avg_daily_volume"].to_list()
+        assert avg and avg[0] is not None
+        # 20 个预热日 vol=100 手 ×100 = 10000 股
+        assert avg[0] == pytest.approx(10000.0, rel=1e-9)
+        # 行情加载起点为预热起点
+        kwargs = engine.cache.quote_dao.get_daily_quotes.await_args.kwargs
+        assert kwargs["start_date"] == "20240101"
+        assert kwargs["end_date"] == "20240122"
+
+    @pytest.mark.asyncio
+    async def test_qfq_base_is_first_backtest_day_not_warmup(self):
+        """复权基准取回测首日 adj_factor（2.0），而非预热首日（4.0）——预热不得污染复权口径。"""
+        import pandas as pd
+
+        calendar = self._fake_calendar(date(2024, 1, 1), [])
+        warmup = self._warmup_dates(20)
+        backtest = [date(2024, 1, 21), date(2024, 1, 22)]
+        rows = self._rows("000001.SZ", warmup, adj=4.0)
+        rows += self._rows("000001.SZ", backtest, adj=2.0)
+        engine = self._engine(pd.DataFrame(rows), calendar)
+
+        result, _ = await engine._load_quotes(backtest)
+
+        first = result.filter(pl.col("trade_date") == date(2024, 1, 21))
+        assert first["qfq_ratio"].to_list()[0] == pytest.approx(1.0)
+        assert first["qfq_close"].to_list()[0] == pytest.approx(10.0)
+        assert first["raw_close"].to_list()[0] == pytest.approx(10.0)
+
+    @pytest.mark.asyncio
+    async def test_warmup_insufficient_emits_data_quality_warning(self):
+        """无预热的标的回测首日均量为 null → 产出 data_quality 告警，不得静默。"""
+        import pandas as pd
+
+        calendar = self._fake_calendar(date(2024, 1, 1), [])
+        warmup = self._warmup_dates(20)
+        backtest = [date(2024, 1, 21), date(2024, 1, 22)]
+        rows = self._rows("000001.SZ", warmup + backtest)  # 有完整预热
+        rows += self._rows("688001.SH", backtest)  # 无预热，首日均量 null
+        engine = self._engine(pd.DataFrame(rows), calendar)
+
+        _, warnings = await engine._load_quotes(backtest)
+
+        matched = [w for w in warnings if w.warning_type == "avg_daily_volume_warmup_insufficient"]
+        assert len(matched) == 1
+        assert matched[0].category == WarningCategory.DATA_QUALITY
+        assert matched[0].affected_stock_count == 1
+        assert "688001.SH" in matched[0].error_message
+
+
 class TestGenerateSignals:
     def _make_engine(self):
         config = BacktestConfig(

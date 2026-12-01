@@ -55,6 +55,9 @@ class DataWarning:
         # 未知 ≠ 合法的恒等复权：这些标的的复权价不可信（撮合层拒绝成交、IC 排除），
         # 结果必须标注，不得静默把未复权价当复权价使用。
         "qfq_adjustment_unknown",
+        # D4-04①：回测首日成交量预热不足（avg_daily_volume 为 null），滑点退化为
+        # fixed_bps。已知不可信不得静默伪装成「无问题」（R21）。
+        "avg_daily_volume_warmup_insufficient",
     ]
     start_date: str
     end_date: str
@@ -155,6 +158,8 @@ class WarningCategory:
         "st_asof_approximation": "asof_approximation",
         # UIR-X01-105：复权因子未知 → data_quality（未知按不可信处理，R21 fail-closed）。
         "qfq_adjustment_unknown": "data_quality",
+        # D4-04①：成交量预热不足 → data_quality（滑点退化属已知不可信，R21 fail-closed）。
+        "avg_daily_volume_warmup_insufficient": "data_quality",
     }
     # fail-closed 历史异常关键词白名单：无 [type] 前缀的真实异常一定能兜底归类，
     # 满足 R21 BT-03（不以「无前缀一律非 unreliable」为默认默认值）。

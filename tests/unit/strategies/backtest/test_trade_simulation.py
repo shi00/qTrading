@@ -1582,6 +1582,126 @@ class TestAdjustedUnitsContract:
         assert simulator.positions["000001.SZ"]["volume"] == pytest.approx(50.0)
 
 
+class TestBoardLotRules:
+    """D4-04②：主板 100 股整手 / 科创板 200 股起、1 股递增的申报股数规则。"""
+
+    @pytest.mark.parametrize(
+        ("ts_code", "raw", "expected"),
+        [
+            ("000001.SZ", 99, 0),
+            ("000001.SZ", 150, 100),
+            ("000001.SZ", 199, 100),
+            ("000001.SZ", 200, 200),
+            ("600000.SH", 250, 200),
+            ("688001.SH", 199, 0),
+            ("688001.SH", 200, 200),
+            ("688001.SH", 250, 250),
+            ("689009.SH", 1_000_000, 1_000_000),
+            ("688001.SH", 1_000_001, 1_000_000),
+        ],
+    )
+    def test_round_buy_volume(self, ts_code: str, raw: int, expected: int) -> None:
+        from strategies.backtest.portfolio import round_buy_volume
+
+        assert round_buy_volume(ts_code, raw) == expected
+
+    @pytest.mark.parametrize(
+        ("ts_code", "desired", "holding", "expected"),
+        [
+            # 主板：整手
+            ("000001.SZ", 60, 1000, 0),
+            ("000001.SZ", 150, 1000, 100),
+            ("000001.SZ", 260, 1000, 200),
+            ("000001.SZ", 499, 1000, 400),
+            ("000001.SZ", 1000, 1000, 1000),
+            # 主板：持仓纯零股，无法部分减持
+            ("000001.SZ", 60, 80, 0),
+            ("000001.SZ", 80, 80, 80),
+            # 科创板：1 股递增
+            ("688001.SH", 60, 500, 0),
+            ("688001.SH", 260, 500, 260),
+            ("688001.SH", 500, 500, 500),
+            # 科创板：持仓不足 200 股，无法部分减持
+            ("688001.SH", 60, 150, 0),
+            ("688001.SH", 150, 150, 150),
+        ],
+    )
+    def test_round_partial_sell_volume(self, ts_code: str, desired: float, holding: float, expected: int) -> None:
+        from strategies.backtest.portfolio import round_partial_sell_volume
+
+        assert round_partial_sell_volume(ts_code, desired, holding) == expected
+
+    @staticmethod
+    def _simulator() -> PortfolioSimulator:
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=100_000.0,
+            max_position_count=1,
+            cash_reserve_pct=0.0,
+            max_single_weight=1.0,
+        )
+        return PortfolioSimulator(config, TransactionCostModel(TransactionCostConfig(slippage_bps=0.0)))
+
+    @staticmethod
+    def _quote(ts_code: str, price: float = 10.0) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": [ts_code],
+                "raw_open": [price],
+                "raw_close": [price],
+                "qfq_open": [price],
+                "qfq_close": [price],
+                "qfq_ratio": [1.0],
+                "is_tradable": [True],
+            }
+        )
+
+    def test_star_board_buy_allows_one_share_increment(self) -> None:
+        """科创板目标 2500 元 @10 → 250 股（≥200、1 股递增，非 100 整数倍）。"""
+        sim = self._simulator()
+        sim._buy_to_target(
+            date(2024, 1, 2),
+            {"688001.SH": 2500.0},
+            {"688001.SH": self._quote("688001.SH")},
+            2500.0,
+        )
+        buy = sim.get_results()[0].filter(pl.col("action") == "buy")
+        assert not buy.is_empty()
+        assert buy["volume"][0] == 250
+
+    def test_star_board_buy_below_minimum_skipped(self) -> None:
+        """科创板目标 1500 元 @10 → 150 股 < 200 → 不申报，min_lot_cost=2000。"""
+        sim = self._simulator()
+        sim._buy_to_target(
+            date(2024, 1, 2),
+            {"688001.SH": 1500.0},
+            {"688001.SH": self._quote("688001.SH")},
+            1500.0,
+        )
+        assert sim.positions == {}
+        skipped = sim.get_results()[2]
+        lot = skipped.filter(pl.col("reason") == "lot_size_indivisible")
+        assert len(lot) == 1
+        assert lot["min_lot_cost"][0] == pytest.approx(2000.0)
+
+    def test_star_board_partial_sell_not_rounded_to_lot(self) -> None:
+        """科创板持仓 500 股，减持至目标 → 卖出 260 股（1 股递增，不取整到 100）。"""
+        sim = self._simulator()
+        sim.positions["688001.SH"] = {
+            "volume": 500,
+            "cost_basis": 5000.0,
+            "entry_date": date(2024, 1, 1),
+            "entry_price": 10.0,
+            "qfq_entry_price": 10.0,
+        }
+        sim._sell_position_to_value(date(2024, 1, 2), "688001.SH", self._quote("688001.SH"), target_value=2400.0)
+        sell = sim.get_results()[0].filter(pl.col("action") == "sell")
+        assert not sell.is_empty()
+        assert sell["volume"][0] == 260
+        assert sim.positions["688001.SH"]["volume"] == pytest.approx(240.0)
+
+
 class TestBuyInvalidPriceParity:
     """PORTFOLIO-01: 买入侧 NULL/NaN/±inf 执行价不得中断整次调仓。
 

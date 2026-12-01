@@ -1401,13 +1401,13 @@ class TestDiffRebalance:
         assert len(sells) == 1
         assert sells[0]["volume"] == 1000
 
-    def test_sell_position_to_value_odd_lot_allowed(self) -> None:
-        """BT-08: 卖出允许零股——减持 60 股（非 100 整数倍）直接成交，不做 100 股向下取整。
+    def test_sell_position_to_value_partial_below_one_lot_skips(self) -> None:
+        """D4-04②: 主板部分减持须为 100 股整数倍——减持 60 股（不足一手）跳过，不误清仓。
 
-        场景：持仓 1000 股@10（成本 10000），目标市值 9400 → 减持 60 股（600/10），
-        修复前会被取整为 0 → 误清仓整个持仓。
+        场景：持仓 1000 股@10（成本 10000），目标市值 9400 → 名义减持 60 股（不足一手），
+        按 A 股主板申报规则无法成单，须保持持仓不动，而非 BT-08 旧口径的零股成交。
         """
-        sim, config = self._make_simulator(cash_reserve_pct=0.1)
+        sim, _config = self._make_simulator(cash_reserve_pct=0.1)
         sim.cash = 0.0
         sim.positions["000001.SZ"] = {
             "volume": 1000,
@@ -1419,13 +1419,9 @@ class TestDiffRebalance:
         quote = self._quote(date(2024, 1, 2), price=10.0)
         sim._sell_position_to_value(date(2024, 1, 2), "000001.SZ", quote, target_value=9400.0)
 
-        sells = pl.DataFrame(sim.trades_list).filter(pl.col("action") == "sell") if sim.trades_list else pl.DataFrame()
-        assert len(sells) == 1
-        assert sells["volume"][0] == 60  # 零股可卖出，不再向下取整到 0
-        pos = sim.positions["000001.SZ"]
-        assert pos["volume"] == 940
-        # 平均成本摊销：成本按卖出比例摊销（60/1000）
-        assert pos["cost_basis"] == pytest.approx(10000.0 * 940 / 1000, abs=1e-6)
+        sells = [t for t in sim.trades_list if t["action"] == "sell"]
+        assert sells == []  # 不足一手的部分减持按规则跳过，不成交
+        assert sim.positions["000001.SZ"]["volume"] == 1000
 
     def test_sell_position_to_value_sub_one_share_skips_not_liquidates(self) -> None:
         """BT-08: 减持量不足 1 股市值时跳过减持（不误全额清仓）。
