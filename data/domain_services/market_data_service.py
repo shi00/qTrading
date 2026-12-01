@@ -33,16 +33,29 @@ from data.external.tushare_client import TushareClient
 
 logger = logging.getLogger(__name__)
 
-# north_money 原始单位为百万元（数据契约见 data.constants.HSGT_NORTH_MONEY_UNIT）。
-_HSGT_MILLION_CNY = 1_000_000.0
-# 展示量级（元）随 locale 变化，与 locales 中 unit_yi/unit_wan 的文案语义一一对应：
-#   zh_CN: unit_yi「亿」=1e8 / unit_wan「万」=1e4
-#   en_US: unit_yi「B」=1e9 / unit_wan「M」=1e6（英文无「亿」，项目以十亿 B 表达）
-# 未知 locale 回退 zh_CN 口径。元组为 (大单位量级, 小单位量级)。
-_HSGT_DISPLAY_SCALES: dict[str, tuple[float, float]] = {
-    "zh_CN": (1e8, 1e4),
-    "en_US": (1e9, 1e6),
-}
+# D5-09: 本层只产出语言无关的原始净额（north_money，单位百万元，数据契约见
+# data.constants.HSGT_NORTH_MONEY_UNIT）与语义流向枚举；金额量级换算与文案翻译
+# 由 UI 渲染层按当前 locale 动态完成，避免缓存预翻译文本导致切换语言后滞留旧语言。
+_HSGT_FLOW_INFLOW = "inflow"
+_HSGT_FLOW_OUTFLOW = "outflow"
+_HSGT_FLOW_FLAT = "flat"
+
+
+def _classify_hsgt_flow(north_money: float) -> str:
+    """按净额符号分类北向资金流向（语言无关语义枚举）。"""
+    if north_money > 0:
+        return _HSGT_FLOW_INFLOW
+    if north_money < 0:
+        return _HSGT_FLOW_OUTFLOW
+    return _HSGT_FLOW_FLAT
+
+
+def _hsgt_has_value(data: object) -> bool:
+    """判断北向数据是否含有效净额；缺失/NaN/Inf 视为无数据（R21：缺失 ≠ 0）。"""
+    if not isinstance(data, dict):
+        return False
+    value = data.get("north_money")
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
 @register_singleton
@@ -283,9 +296,7 @@ class MarketDataService:
         indices_empty = isinstance(results[0], Exception) or all(
             d.get("value") == "-" for d in (results[0] if not isinstance(results[0], Exception) else [])
         )
-        hsgt_empty = isinstance(results[1], Exception) or (
-            not isinstance(results[1], Exception) and results[1].get("value") == "-"
-        )
+        hsgt_empty = isinstance(results[1], Exception) or not _hsgt_has_value(results[1])
         # MKT-002: Data readiness fallback.
         # ``get_latest_trade_date()`` uses MARKET_CLOSE_HOUR (16) to decide
         # whether "today" is the latest trade date. Between 16:00 and the
@@ -322,7 +333,7 @@ class MarketDataService:
                     indices_date = prev_str if fb_indices_valid else None
                 if hsgt_empty:
                     results[1] = fb_results[1]
-                    fb_hsgt_valid = not isinstance(fb_results[1], Exception) and fb_results[1].get("value") != "-"
+                    fb_hsgt_valid = not isinstance(fb_results[1], Exception) and _hsgt_has_value(fb_results[1])
                     hsgt_date = prev_str if fb_hsgt_valid else None
                 # UIR-F03-002: 回退成功才把整批标记为“前日快照”（方案 b）；
                 # 回退仍空/失败不伪装为缓存数据（方案 d / R21）。
@@ -471,7 +482,11 @@ class MarketDataService:
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def _get_hsgt(self, date: str) -> dict:
-        """获取北向资金数据 - 优先从缓存获取，缓存无数据时调用 API"""
+        """获取北向资金数据 - 优先从缓存获取，缓存无数据时调用 API。
+
+        D5-09: 返回/缓存语言无关的原始净额与语义流向，不在此层做 locale 换算或翻译。
+        north_money 缺失保持 None，真实零值保持 0.0（R21：缺失 ≠ 0）。
+        """
         df = await self.cache.market_dao.get_moneyflow_hsgt(trade_date=date)
 
         if df is None or df.empty:
@@ -488,39 +503,21 @@ class MarketDataService:
                     unit,
                 )
             if val is None:
-                # R21: north_money 缺失 → 空卡占位, 不伪装为 0 (更不会误附「流出」方向)
+                # R21: north_money 缺失 → 空态, 不伪装为 0 (更不会误附「流入」方向)
                 return MarketDataService._get_empty_hsgt_data_static()
-            # north_money unit: 百万元 (1 Million CNY)：先归一到元，再按当前 locale 的
-            # 展示量级换算，避免写死「/100 亿」在 en_US 的 B(1e9)/M(1e6) 下量级错位。
-            base_yuan = val * _HSGT_MILLION_CNY
-            big_scale, small_scale = _HSGT_DISPLAY_SCALES.get(I18n.current_locale(), _HSGT_DISPLAY_SCALES["zh_CN"])
-            value = (
-                f"{base_yuan / big_scale:.2f}{I18n.get('unit_yi')}"
-                if abs(base_yuan) >= big_scale
-                else f"{base_yuan / small_scale:.0f}{I18n.get('unit_wan')}"
-            )
             return {
-                "name": I18n.get("home_northbound"),
-                "value": value,
-                # F03-001 残余: sub 与 color 对齐为三态 —— 零值 (持平) 不得落入「流出」分支。
-                "sub": (
-                    I18n.get("home_inflow")
-                    if val > 0
-                    else I18n.get("home_outflow")
-                    if val < 0
-                    else I18n.get("home_hsgt_flat")
-                ),
-                "color": "red" if val > 0 else "green" if val < 0 else "grey",
+                "north_money": val,
+                "flow": _classify_hsgt_flow(val),
+                "trade_date": date,
             }
         return MarketDataService._get_empty_hsgt_data_static()
 
     @staticmethod
     def _get_empty_hsgt_data_static() -> dict:
         return {
-            "name": I18n.get("home_northbound"),
-            "value": "-",
-            "sub": "-",
-            "color": "grey",
+            "north_money": None,
+            "flow": None,
+            "trade_date": None,
         }
 
     @staticmethod

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -53,11 +54,15 @@ class MarketIndexRow:
 
 @dataclass(frozen=True)
 class HsgtRow:
-    """北向资金行数据."""
+    """北向资金行数据（D5-09: 原始值与语义枚举，语言无关）。
 
-    value: str = "--"
-    color: str = ""
-    sub: str = "--"
+    VM 不感知 locale：金额换算与流向文案由 View 按当前 I18n locale 渲染。
+    """
+
+    # 北向净额，单位百万元（data.constants.HSGT_NORTH_MONEY_UNIT）。
+    north_money: float | None = None
+    # 语义流向："inflow" / "outflow" / "flat"；缺失为 None（R21: 不伪装流向）。
+    flow: str | None = None
     # UIR-F03-002: 该行数据所属交易日 (as_of)。None = 无数据或日期未知 (R21: 不伪称)。
     as_of: str | None = None
 
@@ -864,6 +869,26 @@ def _coerce_as_of(value: Any) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+# D5-09: 北向资金流向语义枚举（语言无关），由数据层产出。
+_HSGT_FLOWS = frozenset({"inflow", "outflow", "flat"})
+
+
+def _coerce_optional_float(value: Any) -> float | None:
+    """规整北向净额为有限 float 或 None（R21: 缺失/NaN/Inf 不得折叠为 0）。"""
+    if value is None:
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _coerce_hsgt_flow(value: Any) -> str | None:
+    """规整北向流向枚举；未知脏值归 None（由渲染层按净额符号兜底）。"""
+    return value if isinstance(value, str) and value in _HSGT_FLOWS else None
+
+
 def _coerce_pct_change(value: Any) -> str:
     """涨跌幅展示值规整（R21：未知用哨兵，不伪装平盘）.
 
@@ -900,9 +925,8 @@ def _market_data_to_state_fields(data: dict) -> dict[str, Any]:
     hsgt = data.get("hsgt") or {}
     hsgt_as_of = _coerce_as_of(data.get("hsgt_date"))
     market_hsgt = HsgtRow(
-        value=str(hsgt.get("value", "--")),
-        color=str(hsgt.get("color", "")),
-        sub=str(hsgt.get("sub", "--")),
+        north_money=_coerce_optional_float(hsgt.get("north_money")),
+        flow=_coerce_hsgt_flow(hsgt.get("flow")),
         as_of=hsgt_as_of,
     )
 

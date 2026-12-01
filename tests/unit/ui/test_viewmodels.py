@@ -127,7 +127,7 @@ class TestHomeViewModelServiceHandlers:
     def test_on_market_service_update_emits_state(self, home_vm, mock_market_service):
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [{"name": "AI", "change": "+5%", "color": "red"}],
             "date": "2024-03-21",
             "stale": False,
@@ -139,12 +139,15 @@ class TestHomeViewModelServiceHandlers:
         home_vm._on_market_service_update()
 
         assert len(home_vm.state.market_indices) == 1
+        # D5-09: 北向原始净额与流向枚举原样进入 state（渲染层再按 locale 换算）
+        assert home_vm.state.market_hsgt.north_money == 10000.0
+        assert home_vm.state.market_hsgt.flow == "inflow"
         assert any(len(s.market_indices) == 1 for s in snapshots)
 
     def test_on_market_service_update_without_subscribers(self, home_vm, mock_market_service):
         mock_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "2024-03-21",
             "stale": False,
@@ -166,7 +169,7 @@ class TestHomeViewModelLoadMarketData:
     async def test_returns_cached_data_immediately(self, home_vm, mock_market_service):
         fake_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "2024-03-21",
             "stale": False,
@@ -179,7 +182,7 @@ class TestHomeViewModelLoadMarketData:
     async def test_retries_until_data(self, home_vm, mock_market_service):
         fake_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "2024-03-21",
             "stale": False,
@@ -200,7 +203,7 @@ class TestHomeViewModelGetCachedMarketData:
     async def test_returns_data(self, home_vm, mock_market_service):
         fake_data = {
             "indices": [{"name": "SH", "value": "3000", "change": "+10", "color": "RED"}],
-            "hsgt": {"value": "100亿", "color": "RED", "sub": "净流入"},
+            "hsgt": {"north_money": 10000.0, "flow": "inflow", "trade_date": "2024-03-21"},
             "hot_concepts": [],
             "date": "2024-03-21",
             "stale": False,
