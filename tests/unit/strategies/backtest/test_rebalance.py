@@ -395,10 +395,10 @@ class TestLimitControl:
 
     def test_default_skip_limit_up_buy(self):
         engine = self._make_engine(rebalance_freq="daily", allow_limit_up_buy=False)
-        trade_dates = [date(2024, 1, 2)]
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
         signals = pl.DataFrame(
             {
-                "execution_date": [date(2024, 1, 2)],
+                "execution_date": [date(2024, 1, 3)],
                 "ts_code": ["000001.SZ"],
                 "signal_rank": [1],
             }
@@ -406,7 +406,7 @@ class TestLimitControl:
         quotes_df = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ"],
-                "trade_date": [date(2024, 1, 2)],
+                "trade_date": [date(2024, 1, 3)],
                 "raw_open": [10.0],
                 "raw_close": [10.5],
                 "qfq_open": [10.0],
@@ -421,10 +421,10 @@ class TestLimitControl:
 
     def test_allow_limit_up_buy(self):
         engine = self._make_engine(rebalance_freq="daily", allow_limit_up_buy=True)
-        trade_dates = [date(2024, 1, 2)]
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
         signals = pl.DataFrame(
             {
-                "execution_date": [date(2024, 1, 2)],
+                "execution_date": [date(2024, 1, 3)],
                 "ts_code": ["000001.SZ"],
                 "signal_rank": [1],
             }
@@ -432,7 +432,7 @@ class TestLimitControl:
         quotes_df = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ"],
-                "trade_date": [date(2024, 1, 2)],
+                "trade_date": [date(2024, 1, 3)],
                 "raw_open": [10.0],
                 "raw_close": [10.5],
                 "qfq_open": [10.0],
@@ -446,10 +446,10 @@ class TestLimitControl:
 
     def test_default_skip_limit_down_sell(self):
         engine = self._make_engine(rebalance_freq="daily", allow_limit_down_sell=False)
-        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
         signals = pl.DataFrame(
             {
-                "execution_date": [date(2024, 1, 2), date(2024, 1, 3)],
+                "execution_date": [date(2024, 1, 3), date(2024, 1, 4)],
                 "ts_code": ["000001.SZ", "000002.SZ"],
                 "signal_rank": [2, 1],
             }
@@ -457,7 +457,7 @@ class TestLimitControl:
         quotes_df = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ"],
-                "trade_date": [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 3)],
+                "trade_date": [date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 4)],
                 "raw_open": [10.0, 10.5, 20.0],
                 "raw_close": [10.5, 10.0, 20.5],
                 "qfq_open": [10.0, 10.5, 20.0],
@@ -474,10 +474,10 @@ class TestLimitControl:
 
     def test_allow_limit_down_sell(self):
         engine = self._make_engine(rebalance_freq="daily", allow_limit_down_sell=True, on_empty_signal="liquidate")
-        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
         signals = pl.DataFrame(
             {
-                "execution_date": [date(2024, 1, 2)],
+                "execution_date": [date(2024, 1, 3)],
                 "ts_code": ["000001.SZ"],
                 "signal_rank": [1],
             }
@@ -485,7 +485,7 @@ class TestLimitControl:
         quotes_df = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000001.SZ"],
-                "trade_date": [date(2024, 1, 2), date(2024, 1, 3)],
+                "trade_date": [date(2024, 1, 3), date(2024, 1, 4)],
                 "raw_open": [10.0, 10.5],
                 "raw_close": [10.5, 10.0],
                 "qfq_open": [10.0, 10.5],
@@ -588,7 +588,7 @@ class TestNextRebalanceDate:
             date(2024, 1, 15),
             date(2024, 1, 16),
         ]
-        next_rb = engine._get_next_rebalance_date(date(2024, 1, 8), trade_dates, "weekly")
+        next_rb = engine._get_next_rebalance_date(date(2024, 1, 9), trade_dates, "weekly")
         assert next_rb == date(2024, 1, 15)
 
     def test_monthly_next_rebalance_uses_calendar_not_fixed_offset(self):
@@ -600,7 +600,7 @@ class TestNextRebalanceDate:
             date(2024, 2, 1),
             date(2024, 2, 2),
         ]
-        next_rb = engine._get_next_rebalance_date(date(2024, 1, 29), trade_dates, "monthly")
+        next_rb = engine._get_next_rebalance_date(date(2024, 1, 30), trade_dates, "monthly")
         assert next_rb == date(2024, 2, 1)
 
     def test_daily_next_rebalance_is_next_day(self):
@@ -1087,22 +1087,22 @@ class TestDiffRebalance:
         """目标移除的持仓被清仓，重叠持仓不产生反向买卖。
 
         场景（weekly，平盘价无漂移）：
-        - 1/8 再平衡：目标 {A, B} → 建仓 A、B
+        - 1/9（T1，T0 信号的首个可执行日）再平衡：目标 {A, B} → 建仓 A、B
         - 1/15 再平衡：目标 {B} → A 被移除 → 卖出 A；B 保持
         """
         engine = self._make_engine(rebalance_freq="weekly")
-        trade_dates = [date(2024, 1, 8), date(2024, 1, 15)]
+        trade_dates = [date(2024, 1, 8), date(2024, 1, 9), date(2024, 1, 15)]
         signals = pl.DataFrame(
             {
-                "execution_date": [date(2024, 1, 8), date(2024, 1, 15)],
-                "ts_code": ["000001.SZ", "000002.SZ"],
-                "signal_rank": [1, 1],
+                "execution_date": [date(2024, 1, 9), date(2024, 1, 9), date(2024, 1, 15)],
+                "ts_code": ["000001.SZ", "000002.SZ", "000002.SZ"],
+                "signal_rank": [1, 2, 1],
             }
         )
         quotes_df = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ", "000002.SZ"],
-                "trade_date": [date(2024, 1, 8), date(2024, 1, 8), date(2024, 1, 15), date(2024, 1, 15)],
+                "trade_date": [date(2024, 1, 9), date(2024, 1, 9), date(2024, 1, 15), date(2024, 1, 15)],
                 "raw_open": [10.0, 10.0, 10.0, 10.0],
                 "raw_close": [10.0, 10.0, 10.0, 10.0],
                 "qfq_open": [10.0, 10.0, 10.0, 10.0],
@@ -1123,14 +1123,14 @@ class TestDiffRebalance:
         """新增目标被买入，重叠持仓被减持但不清仓（不重建）。
 
         场景（weekly，平盘价无漂移）：
-        - 1/8 再平衡：目标 {A} → 建仓 A
+        - 1/9（T1，T0 信号的首个可执行日）再平衡：目标 {A} → 建仓 A
         - 1/15 再平衡：目标 {A, B} → B 新增 → 买入 B；A 减持但保留
         """
-        engine = self._make_engine(rebalance_freq="weekly")
-        trade_dates = [date(2024, 1, 8), date(2024, 1, 15)]
+        engine = self._make_engine(rebalance_freq="weekly", max_single_weight=1.0)
+        trade_dates = [date(2024, 1, 8), date(2024, 1, 9), date(2024, 1, 15)]
         signals = pl.DataFrame(
             {
-                "execution_date": [date(2024, 1, 8), date(2024, 1, 15), date(2024, 1, 15)],
+                "execution_date": [date(2024, 1, 9), date(2024, 1, 15), date(2024, 1, 15)],
                 "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ"],
                 "signal_rank": [1, 1, 2],
             }
@@ -1138,7 +1138,7 @@ class TestDiffRebalance:
         quotes_df = pl.DataFrame(
             {
                 "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ", "000002.SZ"],
-                "trade_date": [date(2024, 1, 8), date(2024, 1, 8), date(2024, 1, 15), date(2024, 1, 15)],
+                "trade_date": [date(2024, 1, 9), date(2024, 1, 9), date(2024, 1, 15), date(2024, 1, 15)],
                 "raw_open": [10.0, 10.0, 10.0, 10.0],
                 "raw_close": [10.0, 10.0, 10.0, 10.0],
                 "qfq_open": [10.0, 10.0, 10.0, 10.0],
@@ -1148,11 +1148,15 @@ class TestDiffRebalance:
         )
         trades, positions, skipped, warnings, _ = engine._simulate_trades(signals, quotes_df, trade_dates)
         buys = trades.filter(pl.col("action") == "buy") if not trades.is_empty() else pl.DataFrame()
-        assert len(buys) >= 1
-        assert "000002.SZ" in set(buys["ts_code"].to_list())
+        sells = trades.filter(pl.col("action") == "sell") if not trades.is_empty() else pl.DataFrame()
+        assert set(buys["ts_code"].to_list()) == {"000001.SZ", "000002.SZ"}
+        # A 减持到目标权重但不清仓（不重建）
+        assert len(sells) == 1
+        assert sells["ts_code"][0] == "000001.SZ"
+        assert int(sells["volume"][0]) > 0
         final_pos = positions.tail(1)["positions"][0]
-        assert "000001.SZ" in final_pos
-        assert "000002.SZ" in final_pos
+        assert final_pos["000001.SZ"] is not None
+        assert final_pos["000002.SZ"] is not None
 
     def test_partial_sell_amortizes_cost_basis_and_records_trade(self) -> None:
         """部分减持记录 sell 交易并按平均成本摊销剩余 cost_basis（A7/A9）。

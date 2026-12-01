@@ -1037,11 +1037,14 @@ class VectorBacktestEngine:
         rebalance_freq: str,
     ) -> bool:
         if rebalance_freq == "daily":
-            return True
+            # D4-02: T0 只在收盘生成信号，最早于 T1 成交，故 T0 不是可执行调仓日（也不得
+            # 计入 empty_signal_days）；T1 起每日调仓，与修复前 idx >= 1 的判定等价，
+            # 且保持 O(1)/日（无需在交易日历上做线性查找）。
+            return not trade_dates or exec_date != trade_dates[0]
 
         if rebalance_freq == "signal":
             # D4-3: 复用 _simulate_trades 预构建的按日分区结构，O(1) 判定。
-            # 有信号即再平衡，键「执行日」语义与再平衡日严格等价。
+            # 契约不变：有信号即再平衡，无信号不调仓。
             return (exec_date,) in signals_by_date
 
         try:
@@ -1049,8 +1052,17 @@ class VectorBacktestEngine:
         except ValueError:
             return False
 
+        # D4-02: 周/月周期下 T0 只在收盘生成信号，该信号最早于 T1 成交；T1 是首个可
+        # 执行交易日，必须无条件建仓。否则 T0/T1 同周或同月时，周期边界判定会让首批
+        # 信号整周/整月无法执行（100% 空仓踏空）。
+        if rebalance_freq in ("weekly", "monthly"):
+            if idx == 0:
+                return False
+            if idx == 1:
+                return True
+
         if idx == 0:
-            return True
+            return True  # 未知频率沿用原行为
 
         prev_date = trade_dates[idx - 1]
 
@@ -1071,13 +1083,17 @@ class VectorBacktestEngine:
         delist_stats: dict[str, float | int] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[str], int]:
         if signals.is_empty():
+            # D4-02: 与有信号路径的统计口径一致——固定周期下每个调仓执行日都因无信号
+            # 计入 empty_signal_days（T0 不是调仓日，绝不计数）；signal 频率无信号即无
+            # 调仓日，计数为 0。
+            empty_rebalance_days = self._build_rebalance_plan(trade_dates, {}, self.config.rebalance_freq)
             self._last_sizing_stats = {"attempts": 0, "degraded": 0}
             return (
                 pl.DataFrame(),
                 pl.DataFrame(),
                 pl.DataFrame(),
                 [],
-                0,
+                len(empty_rebalance_days),
             )
 
         # BT-03 MAJOR-02: 透传区间停牌键，供 simulator 区分停牌/数据缺口。
@@ -1363,6 +1379,16 @@ class VectorBacktestEngine:
         trade_dates: list[date],
     ) -> pl.DataFrame:
         year_months = [f"{d.year}-{d.month:02d}" for d in trade_dates]
+
+        # D4-02: 对齐 calc_information_ratio / _calc_benchmark_returns 口径。T0 是净值
+        # 锚点（daily_return[0] 恒为 null，见 BacktestMetrics.calc_daily_returns），而
+        # benchmark_return[0] 来自 T0 当日 pct_chg 且非空；若参与首月乘积，基准会比策略
+        # 多算 T0 一天涨跌，使月度超额错位。此处显式排除 T0 基准收益——它是锚点而非
+        # 「基准缺失日」（缺失告警仍由 _calc_benchmark_returns 依据原始数据产出）。
+        if len(benchmark_returns) > 0:
+            benchmark_returns = pl.concat(
+                [pl.Series([None], dtype=pl.Float64), benchmark_returns[1:]],
+            )
 
         df = pl.DataFrame(
             {
