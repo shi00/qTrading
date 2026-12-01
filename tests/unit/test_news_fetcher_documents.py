@@ -2,6 +2,7 @@
 # 本文件含 mock/monkey-patch 模式，pyright 无法验证替身类兼容性；局部禁用告警。
 
 import datetime
+import logging
 
 import pytest
 import pandas as pd
@@ -14,6 +15,8 @@ pytestmark = [pytest.mark.unit, pytest.mark.no_auto_mock]
 
 # N3-4 patch 目标与 HTML 构造（与 test_news_fetcher.py 同款）
 _SINA_FETCH_SYNC = "data.external.news_sources.sina_stock.fetch_page_sync"
+_DATELIST_OPEN = '<div class="datelist"><ul>'
+_DATELIST_CLOSE = "</ul></div>"
 
 
 def _sina_html_row(date_s: str, time_s: str, url: str, title: str) -> str:
@@ -22,8 +25,14 @@ def _sina_html_row(date_s: str, time_s: str, url: str, title: str) -> str:
 
 
 def _sina_html(rows: list[tuple[str, str, str, str]]) -> str:
-    """把 (日期, 时间, URL, 标题) 行列表拼为完整 HTML（供 mock fetch_page_sync 返回）。"""
-    return "".join(_sina_html_row(*row) for row in rows)
+    """把 (日期, 时间, URL, 标题) 行列表拼为完整 HTML（含列表容器包络，供 mock fetch_page_sync 返回）。"""
+    return _DATELIST_OPEN + "".join(_sina_html_row(*row) for row in rows) + _DATELIST_CLOSE
+
+
+def _recent_row(minutes_ago: int, url: str, title: str) -> tuple[str, str, str, str]:
+    """构造「当前时刻前 N 分钟」的合法行，避免被窗口上界过滤剔除（D5-08）。"""
+    dt = datetime.datetime.now() - datetime.timedelta(minutes=minutes_ago)
+    return dt.strftime("%Y-%m-%d"), dt.strftime("%H:%M"), url, title
 
 
 @pytest.fixture(autouse=True)
@@ -98,9 +107,8 @@ class TestGetStockNewsDocuments:
             }
         )
         # N3-4：news 层为新浪个股列表页（content 恒空串，列表页无正文）
-        mock_sina_fetch.return_value = _sina_html(
-            [(today.strftime("%Y-%m-%d"), "10:00", "http://sina/1", "银行股上涨")]
-        )
+        news_row = _recent_row(5, "http://sina/1", "银行股上涨")
+        mock_sina_fetch.return_value = _sina_html([news_row])
         mock_ak.stock_zh_a_disclosure_report_cninfo.return_value = cninfo
 
         mock_tpm_instance = MagicMock()
@@ -126,8 +134,10 @@ class TestGetStockNewsDocuments:
         assert ann["publish_time"] == to_utc_for_db(datetime.datetime.combine(today - diff, datetime.time()))
         assert nws["url"] == "http://sina/1"
         assert nws["content"] == ""
-        # N3-4：新浪行内时间无秒补 :00，CST 10:00 → UTC naive 02:00
-        assert nws["publish_time"] == to_utc_for_db(datetime.datetime.combine(today, datetime.time(10, 0, 0)))
+        # N3-4：新浪行内时间无秒补 :00（CST）→ UTC naive；D5-08 取「当前前 5 分钟」避免窗口上界剔除
+        assert nws["publish_time"] == to_utc_for_db(
+            datetime.datetime.strptime(f"{news_row[0]} {news_row[1]}", "%Y-%m-%d %H:%M")
+        )
 
     @pytest.mark.asyncio
     @patch("data.external.news_fetcher.ThreadPoolManager")
@@ -137,13 +147,13 @@ class TestGetStockNewsDocuments:
     async def test_limits_after_window_filter(self, mock_get_ak, mock_sina_fetch, mock_run, mock_tpm):
         """排序降序 + 窗口过滤后限量。"""
         mock_ak = mock_get_ak.return_value  # review08-B5: 惰性导入缝（_get_akshare）→ akshare 模块 mock
-        today = datetime.date.today()
-        # N3-4：新浪层三行（列表页按时间降序给出），合并后仍按 publish_time 降序取前 2
+        # N3-4：新浪层三行（列表页按时间降序给出），合并后仍按 publish_time 降序取前 2；
+        # D5-08 用「当前前 N 分钟」构造，避免被窗口上界（now_utc）剔除
         mock_sina_fetch.return_value = _sina_html(
             [
-                (today.strftime("%Y-%m-%d"), "12:00", "http://e/1", "t1"),
-                (today.strftime("%Y-%m-%d"), "11:00", "http://e/2", "t2"),
-                (today.strftime("%Y-%m-%d"), "10:00", "http://e/3", "t3"),
+                _recent_row(5, "http://e/1", "t1"),
+                _recent_row(15, "http://e/2", "t2"),
+                _recent_row(25, "http://e/3", "t3"),
             ]
         )
         mock_ak.stock_zh_a_disclosure_report_cninfo.return_value = pd.DataFrame(
@@ -202,3 +212,96 @@ class TestGetStockNewsDocuments:
             result = await NewsFetcher.get_stock_news_documents("000001.SZ")
         assert result["docs"] == []
         assert result["coverage"] == {}
+
+
+# ---------- D5-08：coverage 合法空表语义与窗口过滤 ----------
+def _run_tpm_inline(mock_tpm) -> None:
+    """让 ThreadPoolManager.run_async 在事件循环线程直接执行内核闭包（既有测试同款）。"""
+    mock_tpm_instance = MagicMock()
+    mock_tpm.return_value = mock_tpm_instance
+    mock_tpm_instance.run_async = AsyncMock(side_effect=lambda task_type, fn, *a, **k: fn() or (None, None))
+
+
+class TestCoverageSemantics:
+    """D5-08：区间内真实无事件 ≠ 采集源故障（R21），拦截页 ≠ 合法空表。"""
+
+    @pytest.mark.asyncio
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("data.external.news_fetcher._run_with_python_string_storage", side_effect=lambda f: f())
+    @patch(_SINA_FETCH_SYNC)
+    @patch("data.external.news_fetcher._get_akshare")
+    async def test_legit_empty_sources_mark_coverage_ok(self, mock_get_ak, mock_sina_fetch, mock_run, mock_tpm):
+        mock_ak = mock_get_ak.return_value  # review08-B5: 惰性导入缝（_get_akshare）→ akshare 模块 mock
+        # 巨潮合法返回 0 条公告；新浪返回保留 datelist 包络的合法空列表
+        mock_ak.stock_zh_a_disclosure_report_cninfo.return_value = pd.DataFrame(
+            {"公告标题": [], "公告时间": [], "公告链接": []}
+        )
+        mock_sina_fetch.return_value = _sina_html([])
+        _run_tpm_inline(mock_tpm)
+
+        result = await NewsFetcher.get_stock_news_documents("600519.SH", window_days=30, limit=50)
+
+        assert result["coverage"] == {"announcement": "ok", "news": "ok"}
+        assert result["docs"] == []
+
+    @pytest.mark.asyncio
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("data.external.news_fetcher._run_with_python_string_storage", side_effect=lambda f: f())
+    @patch(_SINA_FETCH_SYNC)
+    @patch("data.external.news_fetcher._get_akshare")
+    async def test_sina_missing_envelope_marks_news_fail(self, mock_get_ak, mock_sina_fetch, mock_run, mock_tpm):
+        mock_ak = mock_get_ak.return_value  # review08-B5: 惰性导入缝（_get_akshare）→ akshare 模块 mock
+        mock_ak.stock_zh_a_disclosure_report_cninfo.return_value = pd.DataFrame()
+        # 无 datelist 包络的登录/拦截页：不得当作合法空表（禁止把异常吞成 ok）
+        mock_sina_fetch.return_value = "<html><body>请登录后查看</body></html>"
+        _run_tpm_inline(mock_tpm)
+
+        result = await NewsFetcher.get_stock_news_documents("600519.SH")
+
+        assert result["coverage"] == {"announcement": "ok", "news": "fail"}
+        assert result["docs"] == []
+
+    @pytest.mark.asyncio
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("data.external.news_fetcher._fetch_stock_news_core")
+    async def test_drops_missing_and_future_publish_time(self, mock_core, mock_tpm, caplog):
+        """抓取层剔除 publish_time is None / 晚于窗口上界的条目并汇总告警（D5-08）。"""
+        now_naive_utc = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
+        future = now_naive_utc + datetime.timedelta(days=1)
+        past = now_naive_utc - datetime.timedelta(days=1)
+        news_docs = [
+            {
+                "title": "缺时间",
+                "publish_time": None,
+                "url": "http://e/none",
+                "content": "",
+                "source_label": "sina_stock",
+            },
+            {
+                "title": "未来时间",
+                "publish_time": future,
+                "url": "http://e/future",
+                "content": "",
+                "source_label": "sina_stock",
+            },
+            {
+                "title": "窗口内",
+                "publish_time": past,
+                "url": "http://e/ok",
+                "content": "",
+                "source_label": "sina_stock",
+            },
+        ]
+        mock_core.return_value = ([], news_docs, {"announcement": "ok", "news": "ok"})
+        _run_tpm_inline(mock_tpm)
+
+        with caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"):
+            result = await NewsFetcher.get_stock_news_documents("000001.SZ", window_days=30, limit=50)
+
+        assert [d["title"] for d in result["docs"]] == ["窗口内"]
+        assert result["coverage"]["news"] == "ok"
+        assert any(
+            "Dropped 1 documents with missing publish_time and 1 beyond window upper bound for 000001.SZ"
+            in r.getMessage()
+            for r in caplog.records
+        )
