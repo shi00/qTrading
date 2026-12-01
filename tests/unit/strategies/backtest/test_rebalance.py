@@ -10,6 +10,7 @@ from data.domain_services.transaction_cost import (
 )
 from strategies.backtest.config import BacktestConfig
 from strategies.backtest.engine import VectorBacktestEngine
+from strategies.backtest.metrics import BacktestMetrics
 from strategies.backtest.portfolio import PortfolioSimulator
 
 pytestmark = pytest.mark.unit
@@ -765,6 +766,23 @@ class TestICCalculationWithRebalanceFreq:
         engine.cost_model = TransactionCostModel(TransactionCostConfig())
         return engine
 
+    @staticmethod
+    def _quotes(trade_dates: list[date], codes: list[str]) -> pl.DataFrame:
+        """构造全交易日行情：价格为 (交易日序号, signal_rank) 的确定性单调函数。"""
+        rows = [
+            (code, trade_date, 10.0 + day_idx * 0.5 + rank)
+            for day_idx, trade_date in enumerate(trade_dates)
+            for rank, code in enumerate(codes, start=1)
+        ]
+        return pl.DataFrame(
+            {
+                "ts_code": [r[0] for r in rows],
+                "trade_date": [r[1] for r in rows],
+                "qfq_open": [r[2] for r in rows],
+                "qfq_close": [r[2] for r in rows],
+            }
+        )
+
     def test_ic_with_daily_freq_uses_next_day_return(self) -> None:
         """测试 daily 频率下 IC 使用次日收益。
 
@@ -802,15 +820,11 @@ class TestICCalculationWithRebalanceFreq:
         assert len(ic_series) == 1
         assert not math.isnan(ic_series[0])
 
-    def test_ic_with_weekly_freq_uses_weekly_return(self) -> None:
-        """测试 weekly 频率下 IC 使用周度收益。
+    def test_ic_with_weekly_freq_uses_weekly_return(self, monkeypatch) -> None:
+        """周频 IC 只在调仓计划内的执行日入场，持有到下个调仓日。
 
-        场景：
-        - 信号日：2024-01-08（周一）
-        - 执行日：2024-01-09
-        - 下一次调仓日：2024-01-15（下周一）
-        - IC 应计算 01-09 open 到 01-15 open 的收益
-        F3-03: 使用 3 只股票满足 IC 计算最低要求。
+        D4-06：非调仓执行日不发生交易，其「入场」是虚拟样本，不得进入 IC。
+        期望窗口由 ``_build_rebalance_plan`` 派生，不硬编码首周/持有期天数。
         """
         engine = self._make_engine(rebalance_freq="weekly", min_ic_sample_size=3)
         trade_dates = [
@@ -820,116 +834,63 @@ class TestICCalculationWithRebalanceFreq:
             date(2024, 1, 11),
             date(2024, 1, 15),
             date(2024, 1, 16),
+            date(2024, 1, 17),
+            date(2024, 1, 18),
+            date(2024, 1, 22),
+            date(2024, 1, 23),
         ]
         codes = ["000001.SZ", "000002.SZ", "000003.SZ"]
+        plan = engine._build_rebalance_plan(trade_dates, None, "weekly")
+        plan_set = set(plan)
+        # 计划内且存在后续调仓日的执行日才是可测量窗口的入场日（末个调仓日截尾）
+        entries = [d for d in plan if engine._next_rebalance_date_in_plan(plan, d) is not None]
+        exec_date = entries[-1]
+        exit_date = engine._next_rebalance_date_in_plan(plan, exec_date)
+        assert exit_date is not None
+        signal_date = trade_dates[trade_dates.index(exec_date) - 1]
+        # 非调仓执行日：旧实现按「次交易日」近似为合法入场，新语义应剔除
+        non_plan_exec_date = next(d for d in trade_dates[1:] if d not in plan_set)
+        non_plan_signal_date = trade_dates[trade_dates.index(non_plan_exec_date) - 1]
+
         signals = pl.DataFrame(
             {
-                "signal_date": [date(2024, 1, 8)] * 3,
-                "execution_date": [date(2024, 1, 9)] * 3,
-                "ts_code": codes,
-                "signal_rank": [1, 2, 3],
+                "signal_date": [signal_date] * 3 + [non_plan_signal_date] * 3,
+                "execution_date": [exec_date] * 3 + [non_plan_exec_date] * 3,
+                "ts_code": codes * 2,
+                "signal_rank": [1, 2, 3] * 2,
             }
         )
-        # 3 只股票 × 6 个交易日 = 18 行
-        quotes_df = pl.DataFrame(
-            {
-                "ts_code": codes * 6,
-                "trade_date": [d for d in trade_dates for _ in range(3)],
-                "raw_open": [
-                    10.0,
-                    20.0,
-                    30.0,  # 1/8
-                    10.0,
-                    20.0,
-                    30.0,  # 1/9 exec
-                    10.2,
-                    20.3,
-                    30.4,  # 1/10
-                    10.3,
-                    20.4,
-                    30.5,  # 1/11
-                    10.5,
-                    20.8,
-                    31.0,  # 1/15 next rebalance
-                    10.6,
-                    20.9,
-                    31.1,  # 1/16
-                ],
-                "raw_close": [
-                    10.0,
-                    20.0,
-                    30.0,  # 1/8
-                    10.1,
-                    20.2,
-                    30.3,  # 1/9
-                    10.3,
-                    20.4,
-                    30.5,  # 1/10
-                    10.4,
-                    20.5,
-                    30.6,  # 1/11
-                    10.7,
-                    21.0,
-                    31.3,  # 1/15
-                    10.8,
-                    21.1,
-                    31.4,  # 1/16
-                ],
-                "qfq_open": [
-                    10.0,
-                    20.0,
-                    30.0,
-                    10.0,
-                    20.0,
-                    30.0,
-                    10.2,
-                    20.3,
-                    30.4,
-                    10.3,
-                    20.4,
-                    30.5,
-                    10.5,
-                    20.8,
-                    31.0,
-                    10.6,
-                    20.9,
-                    31.1,
-                ],
-                "qfq_close": [
-                    10.0,
-                    20.0,
-                    30.0,
-                    10.1,
-                    20.2,
-                    30.3,
-                    10.3,
-                    20.4,
-                    30.5,
-                    10.4,
-                    20.5,
-                    30.6,
-                    10.7,
-                    21.0,
-                    31.3,
-                    10.8,
-                    21.1,
-                    31.4,
-                ],
-            }
-        )
+        quotes_df = self._quotes(trade_dates, codes)
+
+        captured: list[pl.DataFrame] = []
+
+        def _fake_calc_ic(signal_rank: pl.Series, forward_return: pl.Series) -> float:
+            captured.append(pl.DataFrame({"signal_rank": signal_rank, "forward_return": forward_return}))
+            return 1.0
+
+        monkeypatch.setattr(BacktestMetrics, "calc_ic", staticmethod(_fake_calc_ic))
+
         ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, trade_dates)
-        # 仅 signal_date=1/8 有信号 → 1 个 IC
-        assert len(ic_series) == 1
-        assert not math.isnan(ic_series[0])
 
-    def test_ic_with_monthly_freq_uses_monthly_return(self) -> None:
-        """测试 monthly 频率下 IC 使用月度收益。
+        assert exec_date in plan_set
+        assert non_plan_exec_date not in plan_set
+        # 非调仓日入场被剔除；仅调仓日样本保留，且信号日精确对应
+        assert ic_dates == [signal_date]
+        assert ic_sample_sizes == [len(codes)]
+        assert ic_series.to_list() == pytest.approx([1.0])
+        # 持有窗口 = 执行日到下个调仓日（周度收益），而非次交易日
+        price = {(str(r["ts_code"]), r["trade_date"]): float(r["qfq_open"]) for r in quotes_df.iter_rows(named=True)}
+        expected_returns = [(price[(code, exit_date)] / price[(code, exec_date)] - 1) * 100 for code in codes]
+        assert len(captured) == 1
+        period = captured[0].sort("signal_rank")
+        assert period["signal_rank"].to_list() == [1, 2, 3]
+        assert period["forward_return"].to_list() == pytest.approx(expected_returns)
 
-        场景：
-        - 信号日：2024-01-29
-        - 执行日：2024-01-30
-        - 下一次调仓日：2024-02-01（下月初）
-        F3-03: 使用 3 只股票满足 IC 计算最低要求。
+    def test_ic_with_monthly_freq_uses_monthly_return(self, monkeypatch) -> None:
+        """月频 IC 只在调仓计划内的执行日入场，持有到下个调仓日。
+
+        D4-06：非调仓执行日不发生交易，其「入场」是虚拟样本，不得进入 IC。
+        期望窗口由 ``_build_rebalance_plan`` 派生，不硬编码首月/持有期天数。
         """
         engine = self._make_engine(rebalance_freq="monthly", min_ic_sample_size=3)
         trade_dates = [
@@ -938,95 +899,56 @@ class TestICCalculationWithRebalanceFreq:
             date(2024, 1, 31),
             date(2024, 2, 1),
             date(2024, 2, 2),
+            date(2024, 2, 5),
+            date(2024, 3, 1),
+            date(2024, 3, 4),
         ]
         codes = ["000001.SZ", "000002.SZ", "000003.SZ"]
+        plan = engine._build_rebalance_plan(trade_dates, None, "monthly")
+        plan_set = set(plan)
+        # 计划内且存在后续调仓日的执行日才是可测量窗口的入场日（末个调仓日截尾）
+        entries = [d for d in plan if engine._next_rebalance_date_in_plan(plan, d) is not None]
+        exec_date = entries[-1]
+        exit_date = engine._next_rebalance_date_in_plan(plan, exec_date)
+        assert exit_date is not None
+        signal_date = trade_dates[trade_dates.index(exec_date) - 1]
+        # 非调仓执行日：旧实现按「次交易日」近似为合法入场，新语义应剔除
+        non_plan_exec_date = next(d for d in trade_dates[1:] if d not in plan_set)
+        non_plan_signal_date = trade_dates[trade_dates.index(non_plan_exec_date) - 1]
+
         signals = pl.DataFrame(
             {
-                "signal_date": [date(2024, 1, 29)] * 3,
-                "execution_date": [date(2024, 1, 30)] * 3,
-                "ts_code": codes,
-                "signal_rank": [1, 2, 3],
+                "signal_date": [signal_date] * 3 + [non_plan_signal_date] * 3,
+                "execution_date": [exec_date] * 3 + [non_plan_exec_date] * 3,
+                "ts_code": codes * 2,
+                "signal_rank": [1, 2, 3] * 2,
             }
         )
-        # 3 只股票 × 5 个交易日 = 15 行
-        quotes_df = pl.DataFrame(
-            {
-                "ts_code": codes * 5,
-                "trade_date": [d for d in trade_dates for _ in range(3)],
-                "raw_open": [
-                    10.0,
-                    20.0,
-                    30.0,  # 1/29
-                    10.0,
-                    20.0,
-                    30.0,  # 1/30 exec
-                    10.1,
-                    20.1,
-                    30.1,  # 1/31
-                    10.5,
-                    20.6,
-                    30.7,  # 2/1 next rebalance
-                    10.6,
-                    20.7,
-                    30.8,  # 2/2
-                ],
-                "raw_close": [
-                    10.0,
-                    20.0,
-                    30.0,  # 1/29
-                    10.1,
-                    20.2,
-                    30.2,  # 1/30
-                    10.2,
-                    20.3,
-                    30.3,  # 1/31
-                    10.7,
-                    20.9,
-                    31.0,  # 2/1
-                    10.8,
-                    21.0,
-                    31.1,  # 2/2
-                ],
-                "qfq_open": [
-                    10.0,
-                    20.0,
-                    30.0,
-                    10.0,
-                    20.0,
-                    30.0,
-                    10.1,
-                    20.1,
-                    30.1,
-                    10.5,
-                    20.6,
-                    30.7,
-                    10.6,
-                    20.7,
-                    30.8,
-                ],
-                "qfq_close": [
-                    10.0,
-                    20.0,
-                    30.0,
-                    10.1,
-                    20.2,
-                    30.2,
-                    10.2,
-                    20.3,
-                    30.3,
-                    10.7,
-                    20.9,
-                    31.0,
-                    10.8,
-                    21.0,
-                    31.1,
-                ],
-            }
-        )
+        quotes_df = self._quotes(trade_dates, codes)
+
+        captured: list[pl.DataFrame] = []
+
+        def _fake_calc_ic(signal_rank: pl.Series, forward_return: pl.Series) -> float:
+            captured.append(pl.DataFrame({"signal_rank": signal_rank, "forward_return": forward_return}))
+            return 1.0
+
+        monkeypatch.setattr(BacktestMetrics, "calc_ic", staticmethod(_fake_calc_ic))
+
         ic_series, ic_dates, ic_sample_sizes = engine._calc_ic_series(signals, quotes_df, trade_dates)
-        # 仅 signal_date=1/29 有信号 → 1 个 IC
-        assert len(ic_series) == 1
-        assert not math.isnan(ic_series[0])
+
+        assert exec_date in plan_set
+        assert non_plan_exec_date not in plan_set
+        # 非调仓日入场被剔除；仅调仓日样本保留，且信号日精确对应
+        assert ic_dates == [signal_date]
+        assert ic_sample_sizes == [len(codes)]
+        assert ic_series.to_list() == pytest.approx([1.0])
+        # 持有窗口 = 执行日到下个调仓日（月度收益），而非次交易日
+        price = {(str(r["ts_code"]), r["trade_date"]): float(r["qfq_open"]) for r in quotes_df.iter_rows(named=True)}
+        expected_returns = [(price[(code, exit_date)] / price[(code, exec_date)] - 1) * 100 for code in codes]
+        assert len(captured) == 1
+        period = captured[0].sort("signal_rank")
+        assert period["signal_rank"].to_list() == [1, 2, 3]
+        assert period["forward_return"].to_list() == pytest.approx(expected_returns)
 
     def test_ic_returns_zero_for_insufficient_data(self) -> None:
         """测试数据不足时 IC 返回空序列。"""
