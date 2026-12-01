@@ -5,6 +5,9 @@
 - VM 只持有选择与对照状态，不 import flet、不感知 locale（只产出 i18n key）；
 - 选择按 ``object_kind:object_id`` 稳定身份去重，超上限不静默丢弃而是记入
   ``excluded_keys`` 并在提交后以「缺失」显式列出（R21）；
+- 不变量 ``selected_keys ∩ excluded_keys == ∅``：凡被勾入 ``selected_keys`` 的
+  key 立即从 ``excluded_keys`` 移除（用户显式勾入覆盖全选截断记录）；取消勾选
+  不回填排除集；未被手动勾入的其余排除项如实保留并在提交时仍列为超限缺失；
 - 提交只把所选标的交给宿主准备研究（宿主沿用既有单对象草稿路径），本 VM 不发送、
   不派发 workflow、不产生费用；
 - 对照骨架由服务层 ``build_pending_subject_comparison`` 生成：逐标的 ``pending``，
@@ -126,7 +129,11 @@ class MultiSubjectResearchViewModel(ObservableViewModelMixin[MultiSubjectResearc
         )
 
     def toggle(self, key: str) -> None:
-        """切换单个标的；超过上限时拒绝并提示（不静默挤掉已选项）。"""
+        """切换单个标的；超过上限时拒绝并提示（不静默挤掉已选项）。
+
+        勾入已排除的标的时立即从 ``excluded_keys`` 移除（不变量
+        ``selected_keys ∩ excluded_keys == ∅``）；取消勾选不回填排除集。
+        """
 
         state = self._state
         candidate = next((item for item in state.candidates if item.key == key), None)
@@ -141,7 +148,14 @@ class MultiSubjectResearchViewModel(ObservableViewModelMixin[MultiSubjectResearc
             self._set_state(notice_key=NOTICE_LIMIT_REACHED)
             return
         selected.append(key)
-        self._set_state(selected_keys=tuple(selected), notice_key=None, submitted=False, comparison=None)
+        excluded = tuple(item for item in state.excluded_keys if item != key)
+        self._set_state(
+            selected_keys=tuple(selected),
+            excluded_keys=excluded,
+            notice_key=None,
+            submitted=False,
+            comparison=None,
+        )
 
     def select_all(self) -> None:
         """全选可选标的；超过上限的部分记入 ``excluded_keys`` 并提示数量。"""
@@ -201,7 +215,11 @@ class MultiSubjectResearchViewModel(ObservableViewModelMixin[MultiSubjectResearc
             for item in state.candidates
             if not item.selectable
         ]
-        excluded = [item for item in state.candidates if item.key in state.excluded_keys]
+        # 不变量 selected_keys ∩ excluded_keys == ∅ 的提交边界兜底：正常路径下 toggle
+        # 已保证无交集，此处防御式过滤，防止同一标的既参与对照又列为超限缺失。
+        excluded = [
+            item for item in state.candidates if item.key in state.excluded_keys and item.key not in state.selected_keys
+        ]
         missing.extend(MissingSubject(item.display_name, SERVICE_MISSING_OVER_LIMIT) for item in excluded)
         selection = normalize_subjects(
             [ComparisonSubject(item.object_kind, item.object_id, item.display_name) for item in selected],
