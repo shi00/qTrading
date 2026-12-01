@@ -152,10 +152,12 @@ class TestColorHelpers:
     """颜色判断纯函数单测。"""
 
     def test_get_color_for_value_positive(self) -> None:
-        assert _get_color_for_value(0.1) == AppColors.SUCCESS
+        """正收益 → A 股红涨（UP_RED），非系统成功色。"""
+        assert _get_color_for_value(0.1) == AppColors.UP_RED
 
     def test_get_color_for_value_negative(self) -> None:
-        assert _get_color_for_value(-0.1) == AppColors.ERROR
+        """负收益 → A 股绿跌（DOWN_GREEN），非系统错误色。"""
+        assert _get_color_for_value(-0.1) == AppColors.DOWN_GREEN
 
     def test_get_color_for_value_zero(self) -> None:
         assert _get_color_for_value(0.0) == AppColors.TEXT_PRIMARY
@@ -400,7 +402,7 @@ class TestBuildMetricsSection:
         ]
 
     def test_present_metrics_unchanged(self) -> None:
-        """BRR-F1: 有值时格式与颜色保持既有行为。"""
+        """BRR-F1: 有值时格式不变；收益方向色遵循 A 股红涨绿跌（D4-09）。"""
         with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
             mock_i18n.return_value = "mock_text"
             content = _build_metrics_section(
@@ -417,7 +419,7 @@ class TestBuildMetricsSection:
         values = [card.content.content.controls[1] for card in cards]
         assert [v.value for v in values] == ["15.00%", "8.00%", "7", "3"]
         assert [v.color for v in values] == [
-            AppColors.SUCCESS,
+            AppColors.UP_RED,
             AppColors.WARNING,
             AppColors.TEXT_PRIMARY,
             AppColors.ERROR,
@@ -733,6 +735,52 @@ class TestBuildTradesTable:
 
         assert isinstance(container, ft.Container)
         assert isinstance(container.content, ft.Text)
+
+    def test_trades_table_pnl_uses_a_share_direction_colors(self) -> None:
+        """成交盈亏方向遵循 A 股红涨绿跌；买卖 action 语义色保持不变。"""
+        trades = (
+            TradeRow(
+                trade_date="2024-01-02",
+                ts_code="000001.SZ",
+                action="sell",
+                price=11.0,
+                volume=1000,
+                realized_pnl=100.0,
+            ),
+            TradeRow(
+                trade_date="2024-01-03",
+                ts_code="000002.SZ",
+                action="sell",
+                price=9.0,
+                volume=1000,
+                realized_pnl=-50.0,
+            ),
+            TradeRow(
+                trade_date="2024-01-04",
+                ts_code="000003.SZ",
+                action="buy",
+                price=10.0,
+                volume=1000,
+                realized_pnl=0.0,
+            ),
+        )
+        with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
+            mock_i18n.return_value = "mock_text"
+            container = _build_trades_table(trades, 0, MagicMock())
+
+        table = container.content.controls[0]
+        assert isinstance(table, ft.DataTable)
+        assert [row.cells[5].content.color for row in table.rows] == [
+            AppColors.UP_RED,
+            AppColors.DOWN_GREEN,
+            AppColors.TEXT_PRIMARY,
+        ]
+        # action 语义色（买=成功绿 / 卖=错误红）不在本报告范围，锁定其不被误改。
+        assert [row.cells[2].content.color for row in table.rows] == [
+            AppColors.ERROR,
+            AppColors.ERROR,
+            AppColors.SUCCESS,
+        ]
 
     def test_trades_pagination_prev_page_calls_setter(self) -> None:
         """分页 prev_button on_click 调用 set_trades_page(page-1)。"""
@@ -1210,6 +1258,21 @@ class TestBuildMonthlyTable:
         assert [t.value for t in texts] == ["2024-01", "0.00%", "0.00%", "0.00%"]
         assert texts[1].color == AppColors.TEXT_PRIMARY
         assert texts[3].color == AppColors.TEXT_PRIMARY
+
+    def test_monthly_return_direction_uses_a_share_colors(self) -> None:
+        """月表收益/超额方向遵循 A 股红涨绿跌（正 UP_RED / 负 DOWN_GREEN）。"""
+        with patch("ui.components.backtest.backtest_result_panel.I18n.get") as mock_i18n:
+            mock_i18n.return_value = "mock_text"
+            container = _build_monthly_table((("2024-01", 0.05, 0.01, 0.02), ("2024-02", -0.02, 0.01, -0.03)))
+
+        table = container.content
+        assert isinstance(table, ft.DataTable)
+        positive = [cell.content for cell in table.rows[0].cells]
+        negative = [cell.content for cell in table.rows[1].cells]
+        assert positive[1].color == AppColors.UP_RED
+        assert positive[3].color == AppColors.UP_RED
+        assert negative[1].color == AppColors.DOWN_GREEN
+        assert negative[3].color == AppColors.DOWN_GREEN
 
 
 class TestBacktestResultPanelContract:
