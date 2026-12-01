@@ -1184,6 +1184,59 @@ class TestLoadChartAsyncFunction:
         assert len(bar_ctrl.groups) == 2
 
     @pytest.mark.asyncio
+    async def test_success_labels_qfq_when_adj_factor_present(self):
+        """D5-01: adj_factor 有效时图表标注「前复权」。"""
+        import pandas as pd
+
+        from ui.components.stock_detail_dialog import _load_chart_async
+
+        df = pd.DataFrame(
+            {
+                "trade_date": pd.bdate_range("2024-01-02", periods=2),
+                "open": [10.0, 11.0],
+                "high": [10.5, 11.5],
+                "low": [9.5, 10.5],
+                "close": [10.2, 11.2],
+                "vol": [100, 200],
+                "adj_factor": [1.0, 2.0],
+            }
+        )
+        mock_dp = MagicMock(spec=DataProcessor)
+        mock_dp.get_stock_history = AsyncMock(return_value=df)
+
+        calls: list = []
+        await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
+
+        texts = [c.value for c in calls[-1].controls if isinstance(c, ft.Text)]
+        assert "detail_kline_qfq" in texts  # mock_i18n 返回 key
+
+    @pytest.mark.asyncio
+    async def test_success_labels_unadjusted_when_adj_factor_missing(self):
+        """D5-01 + R21: adj_factor 缺失时显式标注「未复权（复权因子缺失）」。"""
+        import pandas as pd
+
+        from ui.components.stock_detail_dialog import _load_chart_async
+
+        df = pd.DataFrame(
+            {
+                "trade_date": pd.bdate_range("2024-01-02", periods=2),
+                "open": [10.0, 11.0],
+                "high": [10.5, 11.5],
+                "low": [9.5, 10.5],
+                "close": [10.2, 11.2],
+                "vol": [100, 200],
+            }
+        )
+        mock_dp = MagicMock(spec=DataProcessor)
+        mock_dp.get_stock_history = AsyncMock(return_value=df)
+
+        calls: list = []
+        await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
+
+        texts = [c.value for c in calls[-1].controls if isinstance(c, ft.Text)]
+        assert "detail_kline_unadjusted_missing_adj" in texts  # mock_i18n 返回 key
+
+    @pytest.mark.asyncio
     async def test_is_valid_false_discards_all_writes(self):
         """is_valid 始终 False（组件已卸载 / 代次失效）时不写入任何 chart 状态。"""
         from ui.components.stock_detail_dialog import _load_chart_async

@@ -234,6 +234,107 @@ class TestGenerateKlineChartData:
         assert result.spots[2].open == 30.0
 
 
+class TestKlineChartDataAdjustment:
+    """D5-01: adj_factor 有效时按窗口最新因子前复权；缺失/异常时显式标注未复权（R21）。"""
+
+    def _make_df_with_adj(self, adj_factors):
+        df = _make_ohlcv_df(n=len(adj_factors))
+        df["adj_factor"] = adj_factors
+        return df
+
+    def test_qfq_applied_when_adj_factor_all_valid(self):
+        """adj_factor 全部有限且 >0 → 以最新因子为基准缩放 OHLC 并标记 qfq。"""
+        df = self._make_df_with_adj([1.0, 2.0, 4.0])
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "qfq"
+        # 最新因子 4.0 → ratio = [0.25, 0.5, 1.0]
+        assert result.spots[0].open == pytest.approx(10.0 * 0.25)
+        assert result.spots[0].high == pytest.approx(10.5 * 0.25)
+        assert result.spots[0].low == pytest.approx(9.5 * 0.25)
+        assert result.spots[0].close == pytest.approx(10.2 * 0.25)
+        # 最新交易日 ratio=1，保持原值
+        assert result.spots[-1].close == pytest.approx(10.2 + 0.2)
+
+    def test_qfq_removes_ex_dividend_gap(self):
+        """除权日复权后收盘价连续，不出现虚假跳空。"""
+        df = pd.DataFrame(
+            {
+                "trade_date": pd.bdate_range("2024-01-02", periods=2),
+                "open": [10.0, 5.0],
+                "high": [10.0, 5.0],
+                "low": [10.0, 5.0],
+                "close": [10.0, 5.0],
+                "vol": [1000, 1000],
+                "adj_factor": [1.0, 2.0],
+            }
+        )
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "qfq"
+        assert result.spots[0].close == pytest.approx(result.spots[1].close)
+
+    def test_qfq_ma_computed_on_adjusted_close(self):
+        """MA 基于复权后收盘价计算。"""
+        closes = [10.0 + i for i in range(5)]
+        df = pd.DataFrame(
+            {
+                "trade_date": pd.bdate_range("2024-01-02", periods=5),
+                "open": closes,
+                "high": [c + 0.5 for c in closes],
+                "low": [c - 0.5 for c in closes],
+                "close": closes,
+                "vol": [1000] * 5,
+                "adj_factor": [1.0, 1.0, 2.0, 2.0, 2.0],
+            }
+        )
+        result = generate_kline_chart_data(df)
+        adjusted = [10.0 * 0.5, 11.0 * 0.5, 12.0, 13.0, 14.0]
+        expected_ma5 = sum(adjusted) / 5
+        tooltip = str(result.spots[-1].tooltip)
+        assert f"MA5:{expected_ma5:.2f}" in tooltip
+
+    def test_missing_adj_factor_marks_unadjusted(self):
+        """无 adj_factor 列 → 原始价 + 显式未复权标记（不得冒充前复权）。"""
+        df = _make_ohlcv_df(n=3)
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "none"
+        assert result.spots[0].close == pytest.approx(df["close"].iloc[0])
+
+    def test_partial_nan_adj_factor_marks_unadjusted(self):
+        """部分 adj_factor 缺失 → 不缩放，显式未复权。"""
+        df = self._make_df_with_adj([1.0, float("nan"), 4.0])
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "none"
+        assert result.spots[0].close == pytest.approx(10.2)
+
+    def test_zero_adj_factor_marks_unadjusted(self):
+        """存在 0 因子 → 不缩放，显式未复权。"""
+        df = self._make_df_with_adj([1.0, 0.0, 4.0])
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "none"
+        assert result.spots[0].close == pytest.approx(10.2)
+
+    def test_negative_adj_factor_marks_unadjusted(self):
+        """存在负因子 → 不缩放，显式未复权。"""
+        df = self._make_df_with_adj([1.0, -2.0, 4.0])
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "none"
+        assert result.spots[0].close == pytest.approx(10.2)
+
+    def test_non_finite_adj_factor_marks_unadjusted(self):
+        """存在 inf 因子 → 不缩放，显式未复权。"""
+        df = self._make_df_with_adj([1.0, float("inf"), 4.0])
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "none"
+        assert result.spots[0].close == pytest.approx(10.2)
+
+    def test_all_nan_adj_factor_marks_unadjusted(self):
+        """adj_factor 全 NaN → 不缩放，显式未复权。"""
+        df = self._make_df_with_adj([float("nan")] * 3)
+        result = generate_kline_chart_data(df)
+        assert result.adjustment == "none"
+        assert result.spots[0].close == pytest.approx(10.2)
+
+
 class TestKlineChartDataNanBoundary:
     """NaN 边界防护 (M-UI-03): OHLC/Volume 含 NaN 的行整行剔除, 不污染 spots 与轴范围。"""
 

@@ -35,6 +35,7 @@ from ui.testing.anchor import anchored
 from ui.testing.e2e_ids import EIDS
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.business_research_view_model import OBJECT_KIND_STOCK, BusinessResearchRequest
+from ui.viewmodels.news_insight_view_model import NewsInsightViewModel
 from ui.viewmodels.sentiment_index_view_model import SentimentIndexViewModel
 from ui.viewmodels.watchlist_view_model import WatchlistMutationResult, WatchlistRow, WatchlistViewModel
 from utils.sanitizers import DataSanitizer
@@ -226,6 +227,9 @@ def WatchlistView(
     # UIR-F10-003：本页情绪 VM（N5-3/FR-UX-007）。经 use_viewmodel 持有，命令与 state
     # 与选股页同源（不复制算法/服务）；卸载时 hook 自动 dispose（取消在途任务）。
     sent_state, sent_vm = use_viewmodel(factory=lambda: SentimentIndexViewModel())
+    # D5-01：本页新闻风险洞察 VM（与 screener_view 同源接线）。经 use_viewmodel
+    # 持有，卸载时 hook 自动 dispose（取消在途任务）。
+    nis_state, news_vm = use_viewmodel(factory=lambda: NewsInsightViewModel())
 
     # i18n / theme 订阅
     ft.use_state(get_observable_state)
@@ -377,6 +381,8 @@ def WatchlistView(
             result = "failed"
         if result == "opened":
             sent_vm.select_stock(ts_code, stock_name)
+            # D5-01：详情有效打开后加载新闻风险证据（切股时 VM 自行取消旧任务）。
+            news_vm.select_stock(ts_code)
         elif result == "failed":
             page = _get_page()
             if page is not None:
@@ -396,8 +402,9 @@ def WatchlistView(
         page.run_task(_do_open_detail, ts_code, stock_name)
 
     def _on_close_detail() -> None:
-        """关闭详情：复位「来自成果定位」标注，再交由 VM 清空详情快照。"""
+        """关闭详情：复位「来自成果定位」标注，取消新闻在途任务，再交由 VM 清空详情快照。"""
         set_detail_from_origin(False)
+        news_vm.cancel()
         vm.close_stock_detail()
 
     def _apply_detail_request() -> None:
@@ -598,6 +605,11 @@ def WatchlistView(
             sentiment_state=sent_state,
             sentiment_on_select_day=sent_vm.select_day,
             sentiment_on_cancel=sent_vm.cancel,
+            # D5-01：新闻风险洞察区（与 screener_view 同源接线）。
+            news_state=nis_state,
+            news_on_generate=news_vm.generate,
+            news_on_retry=news_vm.retry,
+            news_on_cancel=news_vm.cancel,
             on_start_research=_on_detail_research if on_start_research is not None else None,
         )
 

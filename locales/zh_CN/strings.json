@@ -1380,6 +1380,8 @@
     "detail_no_history": "暂无历史数据",
     "detail_kline_rise": "涨",
     "detail_kline_fall": "跌",
+    "detail_kline_qfq": "前复权",
+    "detail_kline_unadjusted_missing_adj": "未复权（复权因子缺失）",
     "detail_chart_generated": "交互式K线图已生成",
     "detail_chart_browser_hint": "由于平台限制，请在浏览器中查看完整图表",
     "detail_open_browser": "打开图表 (浏览器)",

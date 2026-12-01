@@ -22,6 +22,7 @@ from flet.components.component import Component
 
 from ui.components.stock_detail_dialog import _build_title
 from ui.viewmodels import Message
+from ui.viewmodels.news_insight_types import NewsInsightState
 from ui.viewmodels.sentiment_index_types import SentimentIndexState
 from ui.viewmodels.watchlist_view_model import (
     DetailOpenResult,
@@ -176,6 +177,48 @@ class _FakeSentimentViewModel:
 
     def select_day(self, day: Any) -> None:
         self.select_day_calls.append(day)
+
+    def cancel(self) -> None:
+        self.cancel_calls += 1
+
+    def dispose(self) -> None:
+        self.dispose_called = True
+        self._subscribers.clear()
+
+
+class _FakeNewsInsightViewModel:
+    """满足 ``use_viewmodel`` 契约的 fake 新闻风险 VM（D5-01，不加载真实服务）。"""
+
+    def __init__(self) -> None:
+        self._state: NewsInsightState = NewsInsightState()
+        self._subscribers: list[Any] = []
+        self.dispose_called: bool = False
+        self.select_stock_calls: list[tuple[str | None, str | None]] = []
+        self.generate_calls: int = 0
+        self.retry_calls: int = 0
+        self.cancel_calls: int = 0
+
+    @property
+    def state(self) -> NewsInsightState:
+        return self._state
+
+    def subscribe(self, callback: Any) -> Any:
+        self._subscribers.append(callback)
+
+        def _unsubscribe() -> None:
+            if callback in self._subscribers:
+                self._subscribers.remove(callback)
+
+        return _unsubscribe
+
+    def select_stock(self, ts_code: str | None, stock_name: str | None = None) -> None:
+        self.select_stock_calls.append((ts_code, stock_name))
+
+    def generate(self) -> None:
+        self.generate_calls += 1
+
+    def retry(self) -> None:
+        self.retry_calls += 1
 
     def cancel(self) -> None:
         self.cancel_calls += 1
@@ -497,6 +540,11 @@ def mock_watchlist_vm(monkeypatch):
     fake_sent_vm = _FakeSentimentViewModel()
     monkeypatch.setattr(watchlist_view_module, "SentimentIndexViewModel", lambda: fake_sent_vm)
     fake_vm.fake_sent_vm = fake_sent_vm  # type: ignore[attr-defined]  # [reason: 测试桩动态挂载 fake 情绪 VM, 非 VM 契约属性]
+
+    # D5-01: 注入 fake 新闻风险 VM，替代真实 NewsInsightViewModel（避免触发真实取数服务）。
+    fake_news_vm = _FakeNewsInsightViewModel()
+    monkeypatch.setattr(watchlist_view_module, "NewsInsightViewModel", lambda: fake_news_vm)
+    fake_vm.fake_news_vm = fake_news_vm  # type: ignore[attr-defined]  # [reason: 测试桩动态挂载 fake 新闻 VM, 非 VM 契约属性]
 
     return fake_vm
 
@@ -1075,6 +1123,105 @@ class TestWatchlistViewViewStock:
         assert mock_watchlist_vm.fake_sent_vm.select_stock_calls == []
         _rerender(component)
         assert mock_watchlist_vm.captured_detail_kwargs.get("open_state") is None
+
+
+class TestWatchlistViewNewsWiring:
+    """D5-01: 自选详情接入新闻风险洞察（与 screener_view 同源接线）。"""
+
+    def test_view_stock_selects_news_with_code_and_wires_props(
+        self, mock_watchlist_vm, mock_i18n_for_view, mock_i18n_state, mock_app_colors_state
+    ):
+        from tests.unit.ui.component_renderer import (
+            FakePage,
+            make_component,
+            render_once,
+            run_mount_effects,
+        )
+
+        rows = (_make_row(ts_code="000001.SZ", stock_name="平安银行"),)
+        mock_watchlist_vm._state = WatchlistState(watchlist_rows=rows, is_loading=False)
+        component = make_component(WatchlistView, active=True)
+        page = FakePage()
+        page.run_task = lambda func, *args, **kwargs: asyncio.run(func(*args, **kwargs))  # type: ignore[assignment]
+        run_mount_effects(component, page=page)
+        result = render_once(component)
+
+        view_buttons = [
+            c
+            for c in _collect_all_controls(result)
+            if isinstance(c, ft.IconButton) and getattr(c, "icon", None) == ft.Icons.SEARCH_OUTLINED
+        ]
+        _click_icon_button(view_buttons[0])
+
+        news_vm = mock_watchlist_vm.fake_news_vm
+        assert news_vm.select_stock_calls == [("000001.SZ", None)]
+
+        _rerender(component)
+        kwargs = mock_watchlist_vm.captured_detail_kwargs
+        assert kwargs.get("news_state") is news_vm.state
+        assert kwargs.get("news_on_generate") == news_vm.generate
+        assert kwargs.get("news_on_retry") == news_vm.retry
+        assert kwargs.get("news_on_cancel") == news_vm.cancel
+
+    def test_view_stock_failed_does_not_select_news(
+        self, mock_watchlist_vm, mock_i18n_for_view, mock_i18n_state, mock_app_colors_state
+    ):
+        from tests.unit.ui.component_renderer import (
+            FakePage,
+            make_component,
+            render_once,
+            run_mount_effects,
+        )
+
+        rows = (_make_row(ts_code="000001.SZ", stock_name="平安银行"),)
+        mock_watchlist_vm._state = WatchlistState(watchlist_rows=rows, is_loading=False)
+        mock_watchlist_vm.detail_open_result = "failed"
+        component = make_component(WatchlistView, active=True)
+        page = FakePage()
+        page.toast = MagicMock()  # type: ignore[attr-defined]  # [reason: ToastManager 由 application.py 挂载到 page.toast]
+        page.run_task = lambda func, *args, **kwargs: asyncio.run(func(*args, **kwargs))  # type: ignore[assignment]
+        run_mount_effects(component, page=page)
+        result = render_once(component)
+
+        view_buttons = [
+            c
+            for c in _collect_all_controls(result)
+            if isinstance(c, ft.IconButton) and getattr(c, "icon", None) == ft.Icons.SEARCH_OUTLINED
+        ]
+        _click_icon_button(view_buttons[0])
+
+        assert mock_watchlist_vm.fake_news_vm.select_stock_calls == []
+
+    def test_close_detail_cancels_news(
+        self, mock_watchlist_vm, mock_i18n_for_view, mock_i18n_state, mock_app_colors_state
+    ):
+        from tests.unit.ui.component_renderer import (
+            FakePage,
+            make_component,
+            render_once,
+            run_mount_effects,
+        )
+
+        rows = (_make_row(ts_code="000001.SZ", stock_name="平安银行"),)
+        mock_watchlist_vm._state = WatchlistState(watchlist_rows=rows, is_loading=False)
+        component = make_component(WatchlistView, active=True)
+        page = FakePage()
+        page.run_task = lambda func, *args, **kwargs: asyncio.run(func(*args, **kwargs))  # type: ignore[assignment]
+        run_mount_effects(component, page=page)
+        result = render_once(component)
+
+        view_buttons = [
+            c
+            for c in _collect_all_controls(result)
+            if isinstance(c, ft.IconButton) and getattr(c, "icon", None) == ft.Icons.SEARCH_OUTLINED
+        ]
+        _click_icon_button(view_buttons[0])
+        _rerender(component)
+
+        on_close = mock_watchlist_vm.captured_detail_kwargs["on_close"]
+        on_close()
+        assert mock_watchlist_vm.fake_news_vm.cancel_calls >= 1
+        assert mock_watchlist_vm.state.detail_stock_data is None
 
 
 class TestWatchlistViewLoadEffect:
