@@ -573,24 +573,38 @@ class TestSafeFetchTask:
 class TestGenerateTags:
     @pytest.mark.asyncio
     async def test_ai_success(self, svc):
-        svc.ai_client.classify_news = AsyncMock(return_value={"emoji": "🚀", "category": "Tech"})
-        with patch("services.news_subscription_service.I18n.get", return_value="🚀 Tech"):
-            tag = await svc._generate_tags("some content")
-        assert tag == "🚀 Tech"
+        svc.ai_client.classify_news = AsyncMock(
+            return_value={
+                "emoji": "🚀",
+                "category": "行业产业-科技板块",
+                "category_L1": "industry",
+                "category_L2": "tech",
+            }
+        )
+        tag = await svc._generate_tags("some content")
+        # D5-07：持久化语言无关分类码，不落本地化展示文本
+        assert tag == "🚀|industry.tech"
+
+    @pytest.mark.asyncio
+    async def test_failure_dict_falls_back_to_rules(self, svc):
+        """D5-07：分类失败字典（category=unknown + error）按真值判真会落伪标签，必须规则回退。"""
+        svc.ai_client.classify_news = AsyncMock(
+            return_value={"category": "unknown", "sentiment": "neutral", "error": "all providers failed"}
+        )
+        tag = await svc._generate_tags("央行发布新政策")
+        assert tag == "🏛️|rule:finance.macro_policy"
 
     @pytest.mark.asyncio
     async def test_ai_returns_none_falls_back_to_rules(self, svc):
         svc.ai_client.classify_news = AsyncMock(return_value=None)
-        with patch("services.news_subscription_service.I18n.get", return_value="🏛️ Policy"):
-            tag = await svc._generate_tags("央行发布新政策")
-        assert tag == "🏛️ Policy"
+        tag = await svc._generate_tags("央行发布新政策")
+        assert tag == "🏛️|rule:finance.macro_policy"
 
     @pytest.mark.asyncio
     async def test_ai_exception_falls_back_to_rules(self, svc):
         svc.ai_client.classify_news = AsyncMock(side_effect=RuntimeError("AI down"))
-        with patch("services.news_subscription_service.I18n.get", return_value="🌍 Global"):
-            tag = await svc._generate_tags("美联储加息")
-        assert tag == "🌍 Global"
+        tag = await svc._generate_tags("美联储加息")
+        assert tag == "🌍|rule:macro_economy.intl_macro"
 
     @pytest.mark.asyncio
     async def test_no_keyword_match_returns_empty(self, svc):
@@ -601,16 +615,16 @@ class TestGenerateTags:
     @pytest.mark.asyncio
     async def test_macro_keyword(self, svc):
         svc.ai_client.classify_news = AsyncMock(side_effect=RuntimeError("AI down"))
-        with patch("services.news_subscription_service.I18n.get", return_value="📈 Macro"):
-            tag = await svc._generate_tags("GDP增长超预期")
-        assert tag == "📈 Macro"
+        tag = await svc._generate_tags("GDP增长超预期")
+        assert tag == "📈|rule:macro_economy.macro_data"
 
     @pytest.mark.asyncio
     async def test_strips_content(self, svc):
         """content 应被 strip() 后传给 AI。"""
-        svc.ai_client.classify_news = AsyncMock(return_value={"emoji": "📊", "category": "Data"})
-        with patch("services.news_subscription_service.I18n.get", return_value="📊 Data"):
-            await svc._generate_tags("  spaced content  ")
+        svc.ai_client.classify_news = AsyncMock(
+            return_value={"emoji": "📊", "category": "行业产业", "category_L1": "industry", "category_L2": ""}
+        )
+        await svc._generate_tags("  spaced content  ")
         svc.ai_client.classify_news.assert_called_once_with("spaced content")
 
     @pytest.mark.asyncio
@@ -624,20 +638,25 @@ class TestGenerateTags:
     @pytest.mark.asyncio
     async def test_explicit_none_skips_ai_call(self, svc):
         """S4（s4_plan §2.2）：显式 ai_result=None =「已调用无结果」→ 不再内部调用，规则回退。"""
-        svc.ai_client.classify_news = AsyncMock(return_value={"emoji": "🚀", "category": "Tech"})
-        with patch("services.news_subscription_service.I18n.get", return_value="🏛️ Policy"):
-            tag = await svc._generate_tags("央行发布新政策", ai_result=None)
+        svc.ai_client.classify_news = AsyncMock(return_value={"emoji": "🚀", "category": "行业产业"})
+        tag = await svc._generate_tags("央行发布新政策", ai_result=None)
         svc.ai_client.classify_news.assert_not_called()
-        assert tag == "🏛️ Policy"
+        assert tag == "🏛️|rule:finance.macro_policy"
 
     @pytest.mark.asyncio
     async def test_unset_fetches_result_once(self, svc):
         """S4：不传 ai_result（哨兵）→ 内部单次调用 classify_news（尚未调用语义保留）。"""
-        svc.ai_client.classify_news = AsyncMock(return_value={"emoji": "🚀", "category": "Tech"})
-        with patch("services.news_subscription_service.I18n.get", return_value="🚀 Tech"):
-            tag = await svc._generate_tags("some content")
+        svc.ai_client.classify_news = AsyncMock(
+            return_value={
+                "emoji": "🚀",
+                "category": "行业产业-科技板块",
+                "category_L1": "industry",
+                "category_L2": "tech",
+            }
+        )
+        tag = await svc._generate_tags("some content")
         svc.ai_client.classify_news.assert_called_once_with("some content")
-        assert tag == "🚀 Tech"
+        assert tag == "🚀|industry.tech"
 
 
 # ---------------------------------------------------------------------------

@@ -33,6 +33,7 @@ from services.ai_service.news_classifier import (
     _validate_sentiment_output,
 )
 from services.ai_service.scenario_executor import ScenarioOutput
+from services.news_subscription_service import _coerce_ai_category_code
 
 pytestmark = pytest.mark.unit
 
@@ -1109,3 +1110,39 @@ async def test_dedicated_sentiment_shares_frozen_deadline(monkeypatch):
     assert sentiment_call.args[0].task_id == "sentiment"
     # 同一冻结绝对截止（单调时钟值，非各任务独立起算的超时秒数）
     assert sentiment_call.args[0].deadline == topic_call.args[0].deadline
+
+
+# ---------------------------------------------------------------------------
+# D5-07：分类失败字典与标签持久化守卫（服务层不得把失败字典当真值）
+# ---------------------------------------------------------------------------
+
+
+class TestClassificationCompletenessGuard:
+    """news_classifier 失败出口（category=unknown + error）不得被当作 AI 成功。"""
+
+    def test_scenario_failure_dict_is_not_complete(self):
+        """新链全失败出口（_scenario_failure_result）不是可持久化的分类结果。"""
+        failure = {
+            "category": "unknown",
+            "sentiment": None,
+            "sentiment_status": "unavailable",
+            "sentiment_source": "dedicated:llm",
+            "error": "all candidates failed",
+            "execution_metadata": {"invocation_id": "inv-1"},
+        }
+        assert _coerce_ai_category_code(failure) is None
+
+    def test_legacy_chain_failure_dict_is_not_complete(self):
+        """旧链全供应商失败返回 {"category": "unknown", "error": ...} → 未完成。"""
+        assert _coerce_ai_category_code({"category": "unknown", "sentiment": "neutral", "error": "boom"}) is None
+
+    def test_parsed_success_result_yields_language_neutral_code(self):
+        """_parse_news_result 成功结果保留原始 L1/L2 码，可映射为语言无关标签码。"""
+        parsed = {
+            "category": "金融核心-贵金属",
+            "category_L1": "finance",
+            "category_L2": "precious_metals",
+            "sentiment": "Positive",
+            "emoji": "🥇",
+        }
+        assert _coerce_ai_category_code(parsed) == "finance.precious_metals"
