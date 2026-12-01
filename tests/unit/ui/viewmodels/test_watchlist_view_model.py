@@ -548,14 +548,21 @@ class TestOpenStockDetail:
         assert vm.state.detail_stock_data["name"] == "平安银行"
 
     @pytest.mark.asyncio
-    async def test_open_stock_detail_does_not_require_watchlist_row_but_falls_back_name(self, vm, mock_cache):
-        """未在关注行内也能打开（不依赖列表），name 缺失时回退空（服务层回退 ts_code）。"""
+    async def test_open_stock_detail_falls_back_name_when_only_quotes_hit(self, vm, mock_cache):
+        """部分源命中（仅行情、无 basic）仍可打开，name 回退 ts_code（服务层兜底）。"""
+        mock_cache.get_latest_quotes_bulk.return_value = pd.DataFrame([{"ts_code": "600519.SH", "close": 1700.0}])
         result = await vm.open_stock_detail("600519.SH")
         assert result == "opened"
         assert vm.state.detail_stock_data is not None
         assert vm.state.detail_stock_data["ts_code"] == "600519.SH"
-        # 无 basic 数据且无自选行 → name 回退为 ts_code（服务层 fallback_name or code）
         assert vm.state.detail_stock_data["name"] == "600519.SH"
+
+    @pytest.mark.asyncio
+    async def test_open_stock_detail_missing_stock_returns_failed(self, vm, mock_cache):
+        """D5-06: 五个源均无该标的记录 → failed（空壳成功不得伪装成打开成功）。"""
+        result = await vm.open_stock_detail("600519.SH")
+        assert result == "failed"
+        assert vm.state.detail_stock_data is None
 
     @pytest.mark.asyncio
     async def test_open_stock_detail_empty_code_returns_failed(self, vm, mock_cache):

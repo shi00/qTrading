@@ -215,6 +215,35 @@ class HomeViewModel(ObservableViewModelMixin[HomeState]):
         )
         return self._valid_stock_codes
 
+    def resolve_stock_ts_code(self, code: str) -> str | None:
+        """把快讯「查看个股」候选解析为权威 ts_code（D5-06）。
+
+        候选可能已是完整 ``CODE.EXCHANGE`` 或裸 6 位 symbol。身份集合源自
+        ``stock_basic``（与新闻链接校验同源），只有**唯一命中**才返回权威
+        ts_code；未加载/未命中/多义一律返回 ``None``，由调用方提示「未匹配标的」，
+        绝不按代码段猜测交易所后缀（R21：不伪造身份）。
+
+        Args:
+            code: 新闻链接携带的代码（完整 ts_code 或裸 6 位 symbol）。
+
+        Returns:
+            规范大写的权威 ts_code；无法唯一确定时为 ``None``。
+        """
+        candidate = (code or "").strip().upper()
+        if not candidate:
+            return None
+        valid = self._valid_stock_ts_codes
+        if not valid:
+            return None
+        if "." in candidate:
+            return candidate if candidate in valid else None
+        if len(candidate) != 6 or not candidate.isdigit():
+            return None
+        matches = [ts_code for ts_code in valid if ts_code.startswith(f"{candidate}.")]
+        if len(matches) != 1:
+            return None
+        return matches[0]
+
     def _invoke_single_subscriber(self, cb: Callable[[HomeState], None], snap: HomeState) -> None:
         """覆盖 per-cb 调用策略：HomeVM-specific try/except + warning logging。
 

@@ -8,7 +8,7 @@
 覆盖：
 1. 纯归一函数（_to_float / _normalize_cell / _index_rows_by_ts_code / _some_row_dict）边界；
 2. load_watchlist_quotes：批量合并、缺失保持 None（R21）、查询失败降级为无行情、CancelledError 传播；
-3. load_stock_detail：按代码组装 5 表、name 回退、失败返回 None、CancelledError 传播；
+3. load_stock_detail：按代码组装 5 表、name 回退、全源未命中/失败返回 None、CancelledError 传播；
 4. get_stock_history：转调 cache.get_recent_quotes（duck-typed data_processor）。
 """
 
@@ -224,15 +224,35 @@ class TestLoadStockDetail:
 
     @pytest.mark.asyncio
     async def test_name_falls_back_to_provided_name(self, service, mock_cache):
+        mock_cache.get_latest_quotes_bulk.return_value = pd.DataFrame([{"ts_code": "000001.SZ", "close": 12.34}])
         data = await service.load_stock_detail("000001.SZ", fallback_name="平安银行")
         assert data is not None
         assert data["name"] == "平安银行"
 
     @pytest.mark.asyncio
     async def test_name_falls_back_to_code(self, service, mock_cache):
+        mock_cache.get_latest_ai_reviews_bulk.return_value = pd.DataFrame([{"ts_code": "000001.SZ", "ai_score": 85}])
         data = await service.load_stock_detail("000001.SZ")
         assert data is not None
         assert data["name"] == "000001.SZ"
+
+    @pytest.mark.asyncio
+    async def test_all_sources_empty_returns_none(self, service, mock_cache):
+        """D5-06: 五个数据源均无该标的记录 → 显式 None（不返回仅含 ts_code/name 的空壳成功）."""
+        assert await service.load_stock_detail("000001.SZ") is None
+        assert await service.load_stock_detail("000001.SZ", fallback_name="平安银行") is None
+
+    @pytest.mark.asyncio
+    async def test_only_stock_basic_hit_returns_detail(self, service, mock_cache):
+        """部分命中（仅 stock_basic）仍返回详情，交由展示层渲染其余缺失字段（R21）。"""
+        mock_cache.get_stock_basic_bulk.return_value = pd.DataFrame(
+            [{"ts_code": "000001.SZ", "name": "平安银行", "industry": "银行"}]
+        )
+        data = await service.load_stock_detail("000001.SZ")
+        assert data is not None
+        assert data["ts_code"] == "000001.SZ"
+        assert data["name"] == "平安银行"
+        assert "close" not in data
 
     @pytest.mark.asyncio
     async def test_failure_returns_none(self, service, mock_cache):
