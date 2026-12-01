@@ -2165,3 +2165,76 @@ class TestRunConfigFrozenAtSubmit:
         assert calls_second == [True, True]
         assert context_second["exclude_st"] is True
         assert save_second["params_snapshot"]["global_config"] == {"exclude_st": True}
+
+
+class TestScreeningLifecycleAndBuffer:
+    """D3-11: 运行生命周期独立于 loading、flush 尊重排序列、历史往返缓冲合并。"""
+
+    @pytest.mark.asyncio
+    async def test_run_start_sets_is_screening_and_finish_clears(self, vm):
+        """运行入口置 is_screening=True；结束路径释放后复位 False。"""
+        _configure_strategy(vm)
+        with patch("ui.viewmodels.ai_stream_mixin.TaskManager") as mock_tm:
+            mock_tm.return_value.submit_task = MagicMock(return_value="t1")
+            await vm.run_strategy("k", save_results=False)
+
+        assert vm.state.is_screening is True
+        changes = vm._finish_run_loading(vm._run_loading_owner)
+        assert changes["is_screening"] is False
+        vm._set_state(**changes)
+        assert vm.state.is_screening is False
+
+    def test_sort_loading_release_does_not_clear_is_screening(self, vm):
+        """排序/历史加载抢占并释放 loading 时，运行生命周期 is_screening 不受影响。"""
+        vm._set_state(loading=True, is_screening=True)
+        sort_token = vm._begin_loading_operation()
+        vm._reset_loading_if_owner(sort_token)
+
+        assert vm.state.loading is False
+        assert vm.state.is_screening is True
+
+    @pytest.mark.asyncio
+    async def test_flush_respects_user_sort_column(self, vm):
+        """已选排序列时，流式 flush 不得固定按 ai_score 重排回退用户排序。"""
+        vm._full_results = pd.DataFrame({"name": ["A", "B"], "ai_score": [10.0, 20.0], "pct_chg": [5.0, 1.0]})
+        vm._set_state(sort_column="pct_chg", sort_ascending=True)
+        vm._ai_buffer.append({"name": "C", "ai_score": 99.0, "pct_chg": 0.5})
+
+        await vm._flush_ai_buffer()
+
+        assert list(vm._full_results["name"]) == ["C", "B", "A"]
+
+    @pytest.mark.asyncio
+    async def test_flush_defaults_to_ai_score_without_user_sort(self, vm):
+        """未选排序列时保持原「ai_score 降序置顶」展示。"""
+        vm._full_results = pd.DataFrame({"name": ["A"], "ai_score": [10.0]})
+        vm._ai_buffer.append({"name": "B", "ai_score": 90.0})
+
+        await vm._flush_ai_buffer()
+
+        assert list(vm._full_results["name"]) == ["B", "A"]
+
+    def test_switch_to_realtime_merges_inflight_and_discarded(self, vm):
+        """切回实时合并快照缓冲 + HISTORY 期间在途缓冲 + 已 flush 的 discarded。"""
+        vm._full_results = pd.DataFrame({"name": ["A"]})
+        vm._ai_buffer = [{"ts_code": "000001.SZ", "name": "A", "ai_score": 1}]
+        vm.switch_to_history()
+        vm._ai_buffer.append({"ts_code": "000002.SZ", "name": "B", "ai_score": 2})
+        vm._discarded_buffer.append({"ts_code": "000003.SZ", "name": "C", "ai_score": 3})
+
+        vm.switch_to_realtime()
+
+        assert [r["ts_code"] for r in vm._ai_buffer] == ["000001.SZ", "000003.SZ", "000002.SZ"]
+        assert vm._discarded_buffer == []
+
+    def test_switch_to_realtime_dedup_same_run_ts_code(self, vm):
+        """同 (run_id, ts_code) 仅保留最新一行（幂等，不重复追加）。"""
+        vm._full_results = pd.DataFrame({"name": ["A"]})
+        vm._ai_buffer = [{"run_id": "r1", "ts_code": "000001.SZ", "ai_score": 1}]
+        vm.switch_to_history()
+        vm._ai_buffer.append({"run_id": "r1", "ts_code": "000001.SZ", "ai_score": 9})
+
+        vm.switch_to_realtime()
+
+        assert len(vm._ai_buffer) == 1
+        assert vm._ai_buffer[0]["ai_score"] == 9

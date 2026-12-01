@@ -150,6 +150,8 @@ class ScreenerViewModel(
         # UX-2.3: 单株重试状态（实例属性，不进 state）
         self._last_ai_context: dict | None = None
         self._last_strategy_key: str | None = None
+        # D3-11: 最近一次运行的落库身份冻结（单股重试成功后幂等补写用，见 AIStreamMixin）
+        self._last_run_persist: dict | None = None
         self._retrying = False
         # 当前重试的股票名与重试前的错误文案（P1-1: select_strategy 取消重试时终结占位卡用）
         self._retrying_name: str | None = None
@@ -241,6 +243,7 @@ class ScreenerViewModel(
         # UX-2.3 v4 P2-2: 清空 retry 相关字段，避免 disposed 后残留状态
         self._last_ai_context = None
         self._last_strategy_key = None
+        self._last_run_persist = None
         self._retrying = False
         self._retrying_name = None
         self._retrying_prev_error = None
