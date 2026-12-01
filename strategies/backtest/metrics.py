@@ -29,6 +29,25 @@ CASH_DRAG_THRESHOLD: float = 0.8
 TRADING_DAYS_PER_YEAR: int = 243
 
 
+# D4-01: IC 序列的有效值掩码——null 与 NaN/±inf 同属「该期 IC 未测量」。NaN 由
+# 零方差/全等秩的 Spearman 相关产生，drop_nulls 不会剔除，若不显式过滤会把
+# ic_mean / ic_ir 一起污染成 NaN。
+def _finite_ic_values(ic_series: pl.Series) -> pl.Series:
+    """返回 IC 序列中仅含有限值的子序列（null/NaN/±inf 剔除）。
+
+    ``cast(Float64)`` 兼容空序列（Null dtype）与整型输入；调用方若需保持与
+    ``ic_sample_sizes`` 掩码对齐，应复用 :func:`_finite_ic_mask` 而非本函数。
+    """
+    casted = ic_series.cast(pl.Float64)
+    return casted.filter(_finite_ic_mask(casted))
+
+
+def _finite_ic_mask(ic_series: pl.Series) -> pl.Series:
+    """返回与 IC 序列等长的布尔掩码：True 表示该期 IC 为有限值（可参与统计）。"""
+    casted = ic_series.cast(pl.Float64)
+    return casted.is_not_null() & casted.is_finite()
+
+
 class ExitReason(enum.StrEnum):
     """平仓原因（D4-6）。
 
@@ -284,7 +303,12 @@ class BacktestMetrics:
             }
         )
         correlation = df.select(pl.corr("signal_rank", "forward_return", method="spearman")).item()
-        return float(correlation) if correlation is not None else None
+        if correlation is None:
+            return None
+        value = float(correlation)
+        # D4-01: 零方差/全等秩时 Spearman 返回 NaN（不是 None），NaN 不是可进入
+        # IC 序列的合法值，统一按「不可测量」返回 None（R21，不填 0.0）。
+        return value if math.isfinite(value) else None
 
     @staticmethod
     def calc_ir(
@@ -301,9 +325,10 @@ class BacktestMetrics:
         会把区间静默折算成非整数年。
         无定义（有效样本不足 / IC 零波动）时返回 None（R21）。"""
 
-        # R21: 先剔除「该期无法计算」（None → null）的无效样本；有效样本不足 2 个时
-        # IR 无定义，返回 None。若不剔除，全 null 序列会被误判为「信号无稳定性」(0.0)。
-        valid = ic_series.drop_nulls()
+        # R21 / D4-01: 先剔除「该期无法计算」的无效样本（None → null，NaN/±inf →
+        # 零方差/全等秩产物）；有效样本不足 2 个时 IR 无定义，返回 None。若不剔除，
+        # 全 null 序列会被误判为「信号无稳定性」(0.0)，NaN 会把 IR 污染成 NaN。
+        valid = _finite_ic_values(ic_series)
         if len(valid) < 2:
             return None
         ic_mean_raw = valid.mean()
@@ -403,16 +428,18 @@ class BacktestMetrics:
 
         information_ratio, tracking_error = BacktestMetrics.calc_information_ratio(daily_returns, benchmark_returns)
 
-        # R21: IC 序列中的 None（该期无法计算）剔除后取均值——否则样本不足的期数会把
-        # 均值系统性拉向 0，伪装成「信号无效」。全为 None 或空序列时均值无定义 → None。
-        _valid_ic = ic_series.drop_nulls()
+        # R21 / D4-01: IC 序列中的 None（该期无法计算）与 NaN/±inf（零方差/全等秩）
+        # 均剔除后取均值——否则样本不足的期数会把均值系统性拉向 0，伪装成「信号无效」，
+        # NaN 会把均值污染成 NaN。有效掩码同时用于 ic_sample_sizes，确保加权对齐。
+        _valid_mask = _finite_ic_mask(ic_series)
+        _valid_ic = ic_series.cast(pl.Float64).filter(_valid_mask)
         if len(_valid_ic) > 0:
             # BT-07: ic_mean 按样本数加权（Σ nᵢ·icᵢ / Σ nᵢ），让候选更充分的日期
             # 权重更高，噪声日（n 小）不再与 n 大的日子等权稀释结果。
             # ic_sample_sizes 缺省（None，历史调用方）时退化为等权，保持数值兼容。
             _ic_mean_raw: float | None
             if ic_sample_sizes is not None and len(ic_sample_sizes) == len(ic_series):
-                _valid_n = ic_sample_sizes.filter(ic_series.is_not_null())
+                _valid_n = ic_sample_sizes.filter(_valid_mask)
                 _n_sum = float(cast(float, _valid_n.sum())) if _valid_n.sum() is not None else None
                 _weighted_sum = float((_valid_ic * _valid_n).sum()) if _n_sum is not None else None
                 _ic_mean_raw = float(_weighted_sum / _n_sum) if _weighted_sum is not None and _n_sum else None

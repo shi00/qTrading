@@ -804,6 +804,24 @@ class TestBacktestViewModelRunBacktest:
         assert execution_result is not None
 
     @pytest.mark.asyncio
+    async def test_run_backtest_non_finite_ic_filtered_and_dates_aligned(self):
+        """D4-01: IC 序列含 None/NaN 时不得 float(None) 崩溃，过滤后与日期一一对应。"""
+        result = self._result_with(
+            ic_series=pl.Series([0.1, None, float("nan"), 0.2]),
+            ic_dates=pl.Series(
+                [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)],
+                dtype=pl.Date,
+            ),
+        )
+
+        vm = await self._exec_backtest(result)
+
+        assert vm.state.ic_series == (0.1, 0.2)
+        assert vm.state.ic_dates == ("2024-01-02", "2024-01-05")
+        assert vm.state.is_running is False
+        assert vm.state.status_color == "success"
+
+    @pytest.mark.asyncio
     async def test_run_backtest_success_sharpe_none_reports_na(self):
         """D5-C1: sharpe_ratio 无定义 (None) → backtest_success 消息 sharpe 渲染 N/A。"""
         vm, mock_result = self._make_vm_with_mocks()

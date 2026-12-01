@@ -1193,22 +1193,51 @@ class VectorBacktestEngine:
                 next_rebalance_quotes, on="ts_code", how="inner", suffix="_exit"
             )
 
-            # BT-07: 单日候选数低于 min_ic_sample_size（默认 10）时该期 IC 无统计意义
-            # （Spearman 秩相关在 n<10 时只能取少量离散值，是纯噪声而非弱信号），剔除。
-            if signal_quotes.is_empty() or len(signal_quotes) < self.config.min_ic_sample_size:
-                continue
-
             # D1-m2: 入场价与出场价均按 execution_price 对称选择列，避免
             # next_open 时「开盘买→收盘卖」的隔夜混合口径与撮合层（portfolio.py 变更同口径）
             # 不一致；next_close 时仍为「收盘买→收盘卖」，行为与修复前一致。
             use_open = self.config.execution_price != "next_close"
             entry_price_col = "qfq_open" if use_open else "qfq_close"
             exit_price_col = "qfq_open_exit" if use_open else "qfq_close_exit"
+
+            # D4-01: 先按「有效可交易样本」掩码过滤，再判样本量。join 后总行数包含
+            # 价格缺失/非正值、signal_rank 非有限、停牌（is_tradable=False）等无效行；
+            # 直接以总行数比较 min_ic_sample_size 会把无效样本计入统计门槛，并让
+            # 零方差/全等秩的 Spearman 返回 NaN 污染 ic_series。
+            # 入场/出场价须有限且为正（非正值收益无经济含义）；行情带 is_tradable
+            # 时（停牌 enrich 结果）入场与出场均须可交易，缺列（历史测试/无 enrich）
+            # 视为可交易，与撮合层乐观降级口径一致。
+            # 显式 cast(Float64, strict=False)：价格列在因子全缺分支可能为 Decimal，
+            # 直接 is_finite 会抛 InvalidOperationError；cast 后统一按浮点判定。
+            entry_price = pl.col(entry_price_col).cast(pl.Float64, strict=False)
+            exit_price = pl.col(exit_price_col).cast(pl.Float64, strict=False)
+            valid_mask = (
+                entry_price.is_not_null()
+                & entry_price.is_finite()
+                & (entry_price > 0)
+                & exit_price.is_not_null()
+                & exit_price.is_finite()
+                & (exit_price > 0)
+                & pl.col("signal_rank").is_not_null()
+                & pl.col("signal_rank").cast(pl.Float64, strict=False).is_finite()
+            )
+            if "is_tradable" in signal_quotes.columns:
+                valid_mask = valid_mask & pl.col("is_tradable").fill_null(True)
+            if "is_tradable_exit" in signal_quotes.columns:
+                valid_mask = valid_mask & pl.col("is_tradable_exit").fill_null(True)
+            signal_quotes = signal_quotes.filter(valid_mask)
+            n_valid = len(signal_quotes)
+
+            # BT-07 / D4-01: 有效样本数低于 max(3, min_ic_sample_size) 时该期 IC 无统计意义
+            # （Spearman 秩相关在 n<3 无定义；n<10 只能取少量离散值，是纯噪声而非弱信号），剔除。
+            if n_valid < max(3, self.config.min_ic_sample_size):
+                continue
+
             forward_return = signal_quotes.select(
                 [
                     "ts_code",
                     "signal_rank",
-                    ((pl.col(exit_price_col) / pl.col(entry_price_col) - 1) * 100).alias("fwd_ret"),
+                    ((exit_price / entry_price - 1) * 100).alias("fwd_ret"),
                 ]
             )
 
@@ -1216,12 +1245,17 @@ class VectorBacktestEngine:
                 forward_return["signal_rank"],
                 forward_return["fwd_ret"],
             )
+            # D4-01: 相关系数非有限（零方差/全等秩）时 calc_ic 返回 None，该期 IC 属
+            # 「未测量」，不得以 0.0/NaN 占位（R21）。三列共用同一有效掩码，仅在可测量
+            # 时同步追加，保证 ic_series / ic_dates / ic_sample_sizes 严格对齐。
+            if ic is None:
+                continue
             ic_values.append(ic)
             ic_dates.append(signal_date)  # 与 ic 同步记录信号日期（trade_dates[i]）
-            # BT-07: 记录该期候选样本数，供 ic_mean 按样本数加权与 ic_median_n 统计。
-            ic_sample_sizes.append(len(signal_quotes))
+            # BT-07: 记录该期有效样本数，供 ic_mean 按样本数加权与 ic_median_n 统计。
+            ic_sample_sizes.append(n_valid)
 
-        assert len(ic_values) == len(ic_dates)
+        assert len(ic_values) == len(ic_dates) == len(ic_sample_sizes)
         return pl.Series(ic_values, dtype=pl.Float64), ic_dates, ic_sample_sizes
 
     def _build_rebalance_plan(

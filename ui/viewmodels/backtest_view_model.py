@@ -875,7 +875,18 @@ class BacktestViewModel(ObservableViewModelMixin[BacktestState]):
                 benchmark_curve: tuple[float, ...] = ()
                 if nav_values and len(bench_returns) == len(nav_values):
                     benchmark_curve = _build_benchmark_curve(float(nav_values[0]), bench_returns)
-                ic_dates = _to_date_strings(result.ic_dates.to_list() if result.ic_dates is not None else None)
+                # D4-01: IC 序列与日期按同一有效掩码对齐过滤——None/NaN/±inf 属
+                # 「该期未测量」，既不能 float(None) 崩溃，也不能占位成 0（R21）。
+                # 逐索引配对，保证过滤后 ic_series 与 ic_dates 仍一一对应。
+                _raw_ic = result.ic_series.to_list()
+                _raw_ic_dates = result.ic_dates.to_list() if result.ic_dates is not None else []
+                _ic_pairs = [
+                    (raw_date, value)
+                    for raw_date, value in zip(_raw_ic_dates, _raw_ic, strict=False)
+                    if raw_date is not None and value is not None and math.isfinite(value)
+                ]
+                ic_series_values = tuple(float(value) for _, value in _ic_pairs)
+                ic_dates = _to_date_strings([raw_date for raw_date, _ in _ic_pairs])
 
                 # UX-01: 汇总回测可信度告警 (data_warnings / skipped_orders / failed_signal_dates)
                 credibility_level, warnings, skipped_order_count, failed_date_count = _assess_credibility(result)
@@ -912,7 +923,7 @@ class BacktestViewModel(ObservableViewModelMixin[BacktestState]):
                     trades=_to_trade_rows(result.trades),
                     run_id=result.run_id,
                     nav_curve=tuple(float(v) for v in nav_values),
-                    ic_series=tuple(float(v) for v in result.ic_series.to_list()),
+                    ic_series=ic_series_values,
                     period_stats=_to_period_stats_rows(result.period_stats),
                     nav_dates=nav_dates,
                     benchmark_curve=benchmark_curve,
