@@ -22,7 +22,6 @@ from collections.abc import Callable
 
 import pandas as pd
 from openpyxl import Workbook
-from openpyxl.utils.dataframe import dataframe_to_rows
 from pandas.api.types import is_string_dtype
 
 from ui.viewmodels.screener_types import ScreenerState
@@ -105,7 +104,8 @@ def _write_xlsx(frame: pd.DataFrame, target: str | io.BytesIO) -> None:
     """写 XLSX（同步，调用方经对应线程池提交）：文本单元格显式字符串类型，数值保持数值。"""
     workbook = Workbook()
     sheet = workbook.worksheets[0]
-    for row in dataframe_to_rows(frame, index=False, header=True):
+    sheet.append([_excel_cell(value) for value in frame.columns])
+    for row in frame.itertuples(index=False, name=None):
         sheet.append([_excel_cell(value) for value in row])
     for sheet_row in sheet.iter_rows():
         for cell in sheet_row:
