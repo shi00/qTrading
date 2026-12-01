@@ -314,6 +314,17 @@ class BacktestConfig:
             errors.append("max_single_weight must be in (0, 1]")
         if self.on_empty_signal not in ("liquidate", "hold"):
             errors.append("on_empty_signal must be one of 'liquidate' or 'hold'")
+        # D4-10: 枚举字段非法值在下游会静默回退默认分支（滑点→fixed_bps、
+        # 仓位分配→equal_weight、调仓节奏→每交易日、成交价→next_open），
+        # 必须在配置校验阶段显式拒绝，避免用户配置失效却无感知。
+        if self.slippage_model not in ("fixed_bps", "volume_ratio", "sqrt_volume"):
+            errors.append("slippage_model must be one of 'fixed_bps', 'volume_ratio' or 'sqrt_volume'")
+        if self.rebalance_freq not in ("daily", "weekly", "monthly", "signal"):
+            errors.append("rebalance_freq must be one of 'daily', 'weekly', 'monthly' or 'signal'")
+        if self.position_sizing not in ("equal_weight", "market_cap_weight", "rank_weighted"):
+            errors.append("position_sizing must be one of 'equal_weight', 'market_cap_weight' or 'rank_weighted'")
+        if self.execution_price not in ("next_open", "next_close"):
+            errors.append("execution_price must be one of 'next_open' or 'next_close'")
         if not math.isfinite(self.delist_recovery_rate) or not 0 < self.delist_recovery_rate <= 1:
             errors.append("delist_recovery_rate must be in (0, 1]")
         if not math.isfinite(self.cash_reserve_pct) or self.cash_reserve_pct < 0 or self.cash_reserve_pct >= 1:
@@ -326,6 +337,10 @@ class BacktestConfig:
             errors.append("min_rebalance_delta_pct must be in [0, 1)")
         if self.max_position_count <= 0:
             errors.append("max_position_count must be positive")
+        # D4-10: n<3 的 Spearman 秩相关无统计意义（见字段 docstring），
+        # 非法类型同样拒绝，避免下游比较/除法时抛错或静默失真。
+        if not isinstance(self.min_ic_sample_size, int) or self.min_ic_sample_size < 3:
+            errors.append("min_ic_sample_size must be an integer >= 3")
         if self.preload_max_days < 30:
             errors.append("preload_max_days must be at least 30")
         return errors

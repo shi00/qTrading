@@ -14,6 +14,7 @@ import polars as pl
 import pytest
 
 from data.constants import DEFAULT_BENCHMARK_INDEX
+from data.domain_services.transaction_cost import TransactionCostModel
 from services.backtest_service import BacktestService
 from services.task_manager import AppTask, TaskManager, TaskStatus
 from strategies.backtest.config import BacktestConfig, BacktestStatus, DataWarning
@@ -242,12 +243,40 @@ class TestBacktestViewModel:
         assert config.initial_capital == 1_000_000.0
         assert config.commission_rate == 3e-4
         assert config.commission_min == 5.0
-        assert config.stamp_duty_rate == 1e-3
+        # D4-10: 未显式传参时必须保持自动分段语义，不得固化千一税率。
+        assert config.stamp_duty_rate is None
         assert config.slippage_bps == 5.0
         assert config.rebalance_freq == "signal"
         assert config.max_position_count == 50
         assert config.benchmark_code == DEFAULT_BENCHMARK_INDEX  # D2-5: 单源基准正本
         assert config.risk_free_rate == 0.02
+
+    def test_create_config_default_stamp_duty_follows_auto_schedule(self):
+        """D4-10: 默认 None 应按交易日自动分段（2023-08-28 减半），而非固定千一。"""
+        vm = BacktestViewModel()
+        config = vm.create_config(
+            start_date=date(2023, 1, 1),
+            end_date=date(2023, 12, 31),
+            slippage_bps=0.0,
+        )
+        assert config.stamp_duty_rate is None
+
+        model = TransactionCostModel(config.get_cost_config())
+        before_halving = model.calculate(
+            price=10.0,
+            volume=1000,
+            is_buy=False,
+            trade_date=date(2023, 8, 25),
+        )
+        after_halving = model.calculate(
+            price=10.0,
+            volume=1000,
+            is_buy=False,
+            trade_date=date(2023, 8, 28),
+        )
+
+        assert before_halving.stamp_duty == pytest.approx(10_000.0 * 1e-3)
+        assert after_halving.stamp_duty == pytest.approx(10_000.0 * 5e-4)
 
     def test_create_config_custom_values(self):
         """测试创建配置自定义值。"""

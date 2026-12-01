@@ -721,7 +721,7 @@ class BacktestViewModel(ObservableViewModelMixin[BacktestState]):
         initial_capital: float = 1_000_000.0,
         commission_rate: float = 3e-4,
         commission_min: float = 5.0,
-        stamp_duty_rate: float = 1e-3,
+        stamp_duty_rate: float | None = None,
         slippage_bps: float = 5.0,
         rebalance_freq: str = "signal",
         max_position_count: int = 50,
@@ -729,7 +729,11 @@ class BacktestViewModel(ObservableViewModelMixin[BacktestState]):
         risk_free_rate: float = 0.02,
         on_empty_signal: str = "hold",
     ) -> BacktestConfig:
-        """创建回测配置。"""
+        """创建回测配置。
+
+        stamp_duty_rate 为 None 时按交易日自动分段（含 2023-08-28 减半），
+        避免未显式传参的编程式调用固化千一税率。
+        """
         return BacktestConfig(
             start_date=start_date,
             end_date=end_date,
