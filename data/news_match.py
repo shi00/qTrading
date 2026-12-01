@@ -12,6 +12,7 @@
 
 import datetime
 import re
+from collections.abc import Mapping
 
 from utils.time_utils import CST_TZ
 
@@ -150,10 +151,24 @@ def _unique_ts_suffixes(candidates: list[dict]) -> dict[str, str]:
     return mapping
 
 
-def match_news_to_stock(news_text: str | None, candidates: list[dict]) -> list[str]:
+def match_news_to_stock(
+    news_text: str | None,
+    candidates: list[dict],
+    *,
+    name_freq: Mapping[str, int] | None = None,
+) -> list[str]:
     """判定一条 market_news 文本是否直接关联到候选股，返回关联的 ts_code 列表。
 
-    candidates: list[dict]，每项含 ``ts_code`` 与 ``name``（股票名/简称，可为空）。
+    Args:
+        news_text: 新闻标题/正文拼接文本。
+        candidates: list[dict]，每项含 ``ts_code`` 与 ``name``（**股票简称**，可为空；
+            ``stock_basic.name`` 口径），可选 ``full_name``（公司法定全称，当前 DB 无此列，
+            缺省即不参与全称匹配）。
+        name_freq: 权威全市场简称频次索引（``stock_basic`` 按 ``name`` 分组的计数映射）。
+            提供时按全市场判定简称是否重名，避免"候选池只有单只股票"时把重名简称误判唯一；
+            简称不在索引内视为无法确认唯一性，退化为仅代码匹配（保守，宁漏勿错）。
+            ``None`` 时退化为仅按候选池内部频次判定（兼容既有调用方）。
+
     高精度规则（命中之一即关联）：
       1. 完整股票代码：``SH600519`` / ``600519.SH`` 等（大小写不敏感）；前缀形式
          须与候选 ts_code 的交易所一致，缺后缀/未知交易所的候选不猜测交易所；
@@ -161,8 +176,11 @@ def match_news_to_stock(news_text: str | None, candidates: list[dict]) -> list[s
          且落在候选股 ts_code 池；紧邻金额/数量单位的数值不是代码证据，被完整代码
          token 占用的跨度（如 ``000001.SH``）也不得降格为裸码（单位清单与位置判定契约
          见 :func:`_bare_code_tokens` 文档串）；
-      3. 公司全称（>= 4 汉字）直接出现在文本；
-      4. 简称在候选池唯一且 >= 3 汉字才直接匹配（歧义简称不关联）。
+      3. 公司**全称**（``full_name`` 字段，>= 4 汉字）直接出现在文本——全称具有强区分度，
+         允许无词边界子串匹配；
+      4. **简称**（``name`` 字段，>= 3 汉字）必须在权威索引中唯一才匹配。简称不再因长度
+         >= 4 而被当作全称做无边界子串匹配（D5-05：4 字简称如「中国石油」曾误命中
+         「中国石油化工」类跨主体文本）；重名简称只能靠显式股票代码关联。
     """
     text = (news_text or "").strip()
     if not text:
@@ -172,12 +190,17 @@ def match_news_to_stock(news_text: str | None, candidates: list[dict]) -> list[s
     bare_tokens = _bare_code_tokens(text)
     suffix_to_code = _unique_ts_suffixes(candidates)
 
-    # 名称出现频次（判定简称是否唯一）
-    name_count: dict[str, int] = {}
+    # 候选池内部名称频次（name_freq 缺省时的兜底口径）
+    local_name_count: dict[str, int] = {}
     for c in candidates:
         name = (c.get("name") or "").strip()
         if name:
-            name_count[name] = name_count.get(name, 0) + 1
+            local_name_count[name] = local_name_count.get(name, 0) + 1
+
+    def _name_is_unique(name: str) -> bool:
+        if name_freq is not None:
+            return int(name_freq.get(name, 0)) == 1
+        return local_name_count.get(name, 0) == 1
 
     matched: list[str] = []
     matched_codes: set[str] = set()
@@ -196,14 +219,15 @@ def match_news_to_stock(news_text: str | None, candidates: list[dict]) -> list[s
         # 2) 裸 6 位（命中候选池 + 排除段）
         elif suffix in bare_tokens and suffix in suffix_to_code and not _is_excluded_number(suffix):
             matched_by = "bare_code"
-        # 3) 公司全称 / 4) 唯一简称
         else:
-            name = (c.get("name") or "").strip()
-            if name in text:  # 全名或简称直接出现在文本
-                cn = _cn_len(name)
-                if cn >= _FULL_NAME_MIN_CN:
-                    matched_by = "full_name"
-                elif cn >= _SHORT_NAME_MIN_CN and name_count.get(name, 0) == 1:
+            # 3) 公司全称：仅显式 full_name 字段，允许子串匹配
+            full_name = (c.get("full_name") or "").strip()
+            if full_name and _cn_len(full_name) >= _FULL_NAME_MIN_CN and full_name in text:
+                matched_by = "full_name"
+            # 4) 简称：必须全市场唯一，4 字简称不再降级为全称匹配
+            else:
+                name = (c.get("name") or "").strip()
+                if name and _cn_len(name) >= _SHORT_NAME_MIN_CN and name in text and _name_is_unique(name):
                     matched_by = "unique_short_name"
 
         if matched_by and code not in matched_codes:

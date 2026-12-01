@@ -99,6 +99,7 @@ def _coverage_to_source(coverage: dict) -> tuple[SourceCoverage, ...]:
                 adopted=int((item or {}).get("adopted", 0) or 0),
                 earliest=(item or {}).get("earliest"),
                 latest=(item or {}).get("latest"),
+                truncated=bool((item or {}).get("truncated", False)),
             )
         )
     return tuple(out)

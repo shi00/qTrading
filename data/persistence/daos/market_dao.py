@@ -45,6 +45,20 @@ _MARKET_NEWS_BATCH_COLUMNS = [
 ]
 
 
+def _mark_truncation(df: pd.DataFrame, limit: int) -> pd.DataFrame:
+    """把「多取 1 行」探针结果归位：超限则截回 limit 行并置 ``attrs['truncated']=True``。
+
+    仅用于 ``detect_truncation=True`` 的读取；未截断时同样显式写 False，
+    让消费方无需区分「未设置」与「未截断」（R21：不把已知状态留成未知）。
+    """
+    truncated = df is not None and len(df) > limit
+    if truncated:
+        df = df.iloc[:limit].copy()
+    if df is not None:
+        df.attrs["truncated"] = bool(truncated)
+    return df
+
+
 def _row_to_dict(row: dict) -> dict:
     """清洗单行 dict：JSONB(id)/None 原样，float NaN→None，numpy 标量转原生类型。
 
@@ -399,6 +413,32 @@ class MarketDao(BaseDao):
         params.extend([limit, offset])
         return await self._read_db(sql, params, suppress_errors=suppress_errors)
 
+    async def get_stock_name_frequency(self, list_status: str = "L") -> dict[str, int]:
+        """读取全市场股票简称频次（``stock_basic.name`` 分组计数），供新闻-个股关联判重。
+
+        D5-05：快讯关联只传单只候选时，候选池内部频次恒为 1，无法发现「重名简称」；
+        由调用方取本索引后传入 ``match_news_to_stock(name_freq=...)`` 按全市场判定唯一性。
+        默认仅统计在市股票（``list_status='L'``）——新闻关联的目标是在市个股；退市股
+        作为历史主体不应参与「当前简称是否重名」的判定。
+
+        显式 ``suppress_errors=False``：索引读取失败必须传播，不得吞成空映射让调用方
+        误以为「全市场无同名简称」而放过跨主体误关联（R21 缺失值伪装）。
+        """
+        sql = "SELECT name, COUNT(*) AS cnt FROM stock_basic"
+        params: list = []
+        if list_status:
+            sql += " WHERE list_status = $1"
+            params.append(list_status)
+        sql += " GROUP BY name"
+        df = await self._read_db(sql, params, suppress_errors=False)
+        if df is None or df.empty:
+            return {}
+        return {
+            str(name): int(cnt)
+            for name, cnt in df.itertuples(index=False, name=None)
+            if isinstance(name, str) and name.strip()
+        }
+
     async def get_telegraph_news_for_stocks(
         self,
         ts_codes: list[str],
@@ -406,6 +446,9 @@ class MarketDao(BaseDao):
         start_time: typing.Any = None,
         end_time: typing.Any = None,
         limit: int = 200,
+        *,
+        exclude_content_prefix: str | None = None,
+        detect_truncation: bool = False,
     ):
         """按候选股池（ts_code / 已确认名称）参数化预筛首页快讯候选（B4）。
 
@@ -414,6 +457,13 @@ class MarketDao(BaseDao):
 
         构造规则：对每个候选 suffix6 代码与唯一名称（>=3 汉字）生成一个
         ``(title ILIKE $N OR content ILIKE $N+1)`` 条件并用 OR 连接，全部参数绑定（R4）。
+
+        ``exclude_content_prefix``（D5-05）：把「市场级快讯」前缀过滤前推至 SQL，避免
+        先截断再在内存过滤造成个股样本被市场新闻挤占；用 ``ltrim(content) NOT LIKE``
+        与内存 ``_is_market_scope_row`` 的"去前导空白后判定"口径一致。
+
+        ``detect_truncation``（D5-05）：为 True 时多取 1 行判定是否命中上限，命中则截回
+        ``limit`` 行并在 ``DataFrame.attrs["truncated"]`` 显式标记（R21：不得把截断伪装成完整）。
         """
         if not ts_codes and not names:
             return pd.DataFrame()
@@ -427,6 +477,10 @@ class MarketDao(BaseDao):
         if end_time is not None:
             sql += " AND publish_time <= $" + str(idx)
             params.append(end_time)
+            idx += 1
+        if exclude_content_prefix:
+            sql += " AND (content IS NULL OR ltrim(content) NOT LIKE $" + str(idx) + ")"
+            params.append(exclude_content_prefix + "%")
             idx += 1
 
         patterns: list[str] = []
@@ -450,11 +504,13 @@ class MarketDao(BaseDao):
                 params.extend([like, like])
                 idx += 2
             sql += " AND (" + " OR ".join(clauses) + ")"
+        fetch_limit = limit + 1 if detect_truncation else limit
         sql += " ORDER BY publish_time DESC LIMIT $" + str(idx)
-        params.append(limit)
+        params.append(fetch_limit)
         # 证据读取不得吞 DB 故障（§10.3）：_read_db 默认 suppress_errors=True 会把
         # 基础设施故障伪装成"空结果"，导致服务层误判 no_evidence（对抗性检视 Major①）。
-        return await self._read_db(sql, params, suppress_errors=False)
+        df = await self._read_db(sql, params, suppress_errors=False)
+        return _mark_truncation(df, limit) if detect_truncation else df
 
     async def get_market_news_documents(
         self,
@@ -526,11 +582,19 @@ class MarketDao(BaseDao):
         start_time: typing.Any = None,
         end_time: typing.Any = None,
         limit: int = 1000,
+        *,
+        content_prefix: str | None = None,
+        detect_truncation: bool = False,
     ):
-        """读取时间窗内全部 telegraph/存量快讯（N5-2 市场级情绪聚合用，无个股预筛）。
+        """读取时间窗内 telegraph/存量快讯（N5-2 市场级情绪聚合用，无个股预筛）。
 
         口径与 ``get_telegraph_news_for_stocks`` 一致（``source_kind = 'telegraph'
-        OR NULL``）；``【市场】`` 前缀过滤属业务语义，由服务层承担（DAO 保持通用）。
+        OR NULL``）。``content_prefix``（D5-05）把「``【市场】`` 前缀」这类窗口内固定
+        过滤前推至 SQL（``ltrim(content) LIKE``），避免先按错误口径截断再内存过滤导致
+        目标样本被挤掉；不传则保持"通用不筛业务前缀"的旧行为。
+
+        ``detect_truncation``（D5-05）：True 时多取 1 行判定上限命中，命中则截回
+        ``limit`` 行并在 ``DataFrame.attrs['truncated']`` 显式标记（R21）。
         """
         sql = "SELECT * FROM market_news WHERE (source_kind = $1 OR source_kind IS NULL)"
         params: list = ["telegraph"]
@@ -543,10 +607,16 @@ class MarketDao(BaseDao):
             sql += " AND publish_time <= $" + str(idx)
             params.append(end_time)
             idx += 1
+        if content_prefix:
+            sql += " AND ltrim(content) LIKE $" + str(idx)
+            params.append(content_prefix + "%")
+            idx += 1
+        fetch_limit = limit + 1 if detect_truncation else limit
         sql += " ORDER BY publish_time DESC LIMIT $" + str(idx)
-        params.append(limit)
+        params.append(fetch_limit)
         # 聚合读取不得吞 DB 故障（§10.3 同理由）：suppress_errors=False。
-        return await self._read_db(sql, params, suppress_errors=False)
+        df = await self._read_db(sql, params, suppress_errors=False)
+        return _mark_truncation(df, limit) if detect_truncation else df
 
     async def save_news_risk_brief(self, brief: dict) -> dict:
         """持久化 NewsRiskBrief 快照（S4 MM-06：Core 条件 upsert，s4_plan §4.3）。

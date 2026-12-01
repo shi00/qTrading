@@ -73,6 +73,8 @@ class SourceCoverage:
     adopted: int = 0
     earliest: str | None = None
     latest: str | None = None
+    # D5-05：来源查询命中硬上限，覆盖不完整（R21：不得按完整覆盖展示）
+    truncated: bool = False
 
 
 @dataclass(frozen=True)

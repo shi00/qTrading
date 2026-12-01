@@ -760,6 +760,46 @@ class TestMarketDaoGetTelegraphNewsForStocks:
             await dao.get_telegraph_news_for_stocks(["000001.SZ"], ["平安银行"], "2024-06-01", "2024-06-15")
 
 
+class TestMarketDaoTelegraphTruncationAndNameIndex:
+    """D5-05：截断探测（多取 1 行 + attrs 标记）与全市场简称频次索引。"""
+
+    @pytest.mark.asyncio
+    async def test_detect_truncation_marks_and_trims(self):
+        dao = MarketDao(MagicMock(spec=AsyncEngine))
+        dao._read_db = AsyncMock(return_value=pd.DataFrame({"id": [1, 2, 3]}))
+        df = await dao.get_telegraph_news_for_stocks(["000001.SZ"], [], limit=2, detect_truncation=True)
+        assert len(df) == 2
+        assert df.attrs.get("truncated") is True
+        assert dao._read_db.call_args.args[1][-1] == 3  # LIMIT 参数为 limit+1
+
+    @pytest.mark.asyncio
+    async def test_no_truncation_marks_false(self):
+        dao = MarketDao(MagicMock(spec=AsyncEngine))
+        dao._read_db = AsyncMock(return_value=pd.DataFrame({"id": [1, 2]}))
+        df = await dao.get_telegraph_news_for_stocks(["000001.SZ"], [], limit=2, detect_truncation=True)
+        assert df.attrs.get("truncated") is False
+
+    @pytest.mark.asyncio
+    async def test_window_prefix_pushed_to_sql(self):
+        dao = MarketDao(MagicMock(spec=AsyncEngine))
+        dao._read_db = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_telegraph_news_in_window(limit=1, content_prefix="【市场】", detect_truncation=True)
+        sql, params = dao._read_db.call_args.args[0], dao._read_db.call_args.args[1]
+        assert "ltrim(content) LIKE" in sql
+        assert "【市场】%" in params
+        assert params[-1] == 2  # limit+1
+
+    @pytest.mark.asyncio
+    async def test_stock_name_frequency_grouped(self):
+        dao = MarketDao(MagicMock(spec=AsyncEngine))
+        dao._read_db = AsyncMock(return_value=pd.DataFrame({"name": ["平安银行", "贵州茅台"], "cnt": [2, 1]}))
+        freq = await dao.get_stock_name_frequency()
+        assert freq == {"平安银行": 2, "贵州茅台": 1}
+        sql, params = dao._read_db.call_args.args[0], dao._read_db.call_args.args[1]
+        assert "GROUP BY name" in sql
+        assert params == ["L"]
+
+
 class TestMarketDaoGetMarketNewsDocuments:
     @pytest.mark.asyncio
     async def test_empty_ts_code_returns_empty(self):

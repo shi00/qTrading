@@ -445,6 +445,24 @@ class NewsInsightService:
     # 证据加载
     # ------------------------------------------------------------------
 
+    async def _load_name_frequency(self, stock_name: str | None) -> dict[str, int]:
+        """全市场简称频次索引（D5-05：单候选池判重的权威依据）。
+
+        读取失败时退化为空映射 → 简称不参与匹配（只保留代码关联），宁可漏报不误报；
+        显式记录故障，不把「索引不可得」伪装成「无重名」（R21）。
+        """
+        if not stock_name:
+            return {}
+        try:
+            return await self.dao.get_stock_name_frequency()
+        except EngineDisposedError:
+            raise  # R5：僵尸引擎错误须传播
+        except asyncio.CancelledError:
+            raise  # R2：取消须传播
+        except Exception as e:
+            log_classified(logger, e, "db", "[NewsInsight] load stock name index failed; names disabled")
+            return {}
+
     async def _load_evidence(
         self,
         ts_code: str,
@@ -462,7 +480,7 @@ class NewsInsightService:
         coverage: dict = {
             "announcement": {"status": "fail", "fetched": 0, "adopted": 0, "earliest": None, "latest": None},
             "news": {"status": "fail", "fetched": 0, "adopted": 0, "earliest": None, "latest": None},
-            "telegraph": {"status": "fail", "adopted": 0, "daily_counts": {}},
+            "telegraph": {"status": "fail", "adopted": 0, "daily_counts": {}, "truncated": False},
         }
 
         await self._maybe_cancel(cancel_event)
@@ -532,8 +550,11 @@ class NewsInsightService:
                 [stock_name] if stock_name else [],
                 window_start_utc,
                 window_end_utc,
+                exclude_content_prefix="【市场】",
+                detect_truncation=True,
             )
             coverage["telegraph"]["status"] = "ok"
+            coverage["telegraph"]["truncated"] = bool(getattr(df_t, "attrs", {}).get("truncated", False))
         except EngineDisposedError:
             raise  # R5：僵尸引擎错误须传播，不得吞成 db_error
         except asyncio.CancelledError:
@@ -546,10 +567,11 @@ class NewsInsightService:
             # DB 读取故障显式标记 db_error（非实时抓取失败；对抗性检视 Major①）
             coverage["telegraph"]["status"] = "db_error"
         if df_t is not None and not df_t.empty:
+            name_freq = await self._load_name_frequency(stock_name)
             candidates_pool = [{"ts_code": ts_code, "name": stock_name or ""}]
             for _, r in df_t.iterrows():
                 text = f"{r.get('title') or ''} {r.get('content') or ''}"
-                if ts_code in match_news_to_stock(text, candidates_pool):
+                if ts_code in match_news_to_stock(text, candidates_pool, name_freq=name_freq):
                     candidates.append(
                         {
                             "id": r["id"],

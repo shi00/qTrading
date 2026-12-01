@@ -323,6 +323,51 @@ class TestBareCodeFullCodeSpanIsolation:
         assert match_news_to_stock("600519.SH拟募集600519万元", cands) == ["600519.SH"]
 
 
+# ---------- 全市场名称频次索引（D5-05：重名简称 / 4 字简称 vs 全称） ----------
+class TestMatchNewsToStockNameIndex:
+    """单候选池下仍按全市场频次判重，4 字简称不得降级为全称无边界匹配。"""
+
+    def _candidates(self, name="中国石油", full_name=None):
+        cand = {"ts_code": "601857.SH", "name": name}
+        if full_name is not None:
+            cand["full_name"] = full_name
+        return [cand]
+
+    def test_unique_short_name_in_index_matches(self):
+        """全市场唯一简称（含 4 字）正常关联。"""
+        text = "中国石油发布公告"
+        assert match_news_to_stock(text, self._candidates(), name_freq={"中国石油": 1}) == ["601857.SH"]
+
+    def test_duplicate_short_name_in_index_not_matched(self):
+        """全市场重名简称：即使候选池只有一只，也不得按名称关联（仅代码）。"""
+        text = "中国石油发布公告"
+        assert match_news_to_stock(text, self._candidates(), name_freq={"中国石油": 2}) == []
+
+    def test_duplicate_short_name_still_matched_by_explicit_code(self):
+        """重名简称时显式股票代码仍可关联。"""
+        text = "中国石油（601857.SH）发布公告"
+        assert match_news_to_stock(text, self._candidates(), name_freq={"中国石油": 2}) == ["601857.SH"]
+
+    def test_four_char_short_name_not_treated_as_full_name(self):
+        """回归：4 字简称重名时不得再走「全称」无边界子串匹配（中国石油 ⊂ 中国石油化工）。"""
+        text = "中国石油化工集团发布业绩"
+        assert match_news_to_stock(text, self._candidates(), name_freq={"中国石油": 2}) == []
+
+    def test_name_absent_from_index_not_matched(self):
+        """简称不在权威索引内 → 无法确认唯一性，保守不按名称关联。"""
+        assert match_news_to_stock("中国石油发布公告", self._candidates(), name_freq={"贵州茅台": 1}) == []
+
+    def test_explicit_full_name_matches_even_short_name_too_short(self):
+        """显式 full_name（全称>=4 汉字）走全称分支；简称过短不影响。"""
+        cands = [{"ts_code": "600519.SH", "name": "茅台", "full_name": "贵州茅台酒股份有限公司"}]
+        assert match_news_to_stock("贵州茅台酒股份有限公司发布公告", cands) == ["600519.SH"]
+
+    def test_full_name_requires_explicit_field(self):
+        """未提供 full_name 时不得凭 4 字简称冒充全称（重名即仅代码匹配）。"""
+        cands = [{"ts_code": "601857.SH", "name": "中国石油"}]
+        assert match_news_to_stock("中国石油化工集团发布业绩", cands, name_freq={"中国石油": 2}) == []
+
+
 # ---------- 标题标准化 ----------
 class TestNormalizeTitle:
     def test_lowercase_and_collapse_whitespace(self):

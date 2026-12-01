@@ -58,6 +58,7 @@ def _to_point(dp) -> SentimentDayPoint:
         index=dp.index,
         sample_count=dp.sample_count,
         sample_insufficient=dp.sample_insufficient,
+        truncated=getattr(dp, "truncated", False),
     )
 
 
