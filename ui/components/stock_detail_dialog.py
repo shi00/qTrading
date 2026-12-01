@@ -332,6 +332,7 @@ _ATTR_FIELD_SUFFIX = {
     "or_yoy": "%",
     "netprofit_yoy": "%",
     "roe": "%",
+    "roe_annualized": "%",
     "debt_to_assets": "%",
 }
 
@@ -440,11 +441,13 @@ def _build_attribution_section(stock_data: dict, column_label_fn: Callable[[str]
 
     仅当行数据含结构化筛选归因时渲染；否则返回空 Container。
     归因 JSON 反序列化失败 / 无条件时安全跳过（不 raise）。
+    D3-09: 实时行用 ``_filter_attribution``，历史行（screening_history.filter_attribution）
+    用 ``filter_attribution``；依次解析并在前者解析失败/缺失时回退后者（不得用 ``or``
+    短路——pandas NaN 为 truthy 会阻断回退）。
     """
-    raw = stock_data.get("_filter_attribution")
-    if not raw:
-        return ft.Container()
-    attr = attribution_from_json(raw)  # 已解析 dict / JSON 串均安全
+    attr = attribution_from_json(stock_data.get("_filter_attribution"))
+    if attr is None:
+        attr = attribution_from_json(stock_data.get("filter_attribution"))
     if attr is None or not attr.conditions:
         return ft.Container()
 

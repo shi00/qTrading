@@ -128,6 +128,7 @@ PCT_COLS: frozenset[str] = SIGNED_PCT_COLS | frozenset(
         "turnover_rate",
         "dv_ttm",
         "roe",
+        "roe_annualized",
         "grossprofit_margin",
         "gpm_prev",
         "debt_to_assets",

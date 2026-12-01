@@ -121,6 +121,12 @@ class TestMetadataCellDispatch:
         assert COLUMN_UNIT_SPECS["amount"].raw_unit == "thousand_cny"
         assert COLUMN_UNIT_SPECS["vol"].raw_unit == "lot"
 
+    def test_roe_annualized_is_percent(self):
+        """D3-09: roe_annualized 登记为百分比列（与 roe 同口径，非 SIGNED 不带正号）。"""
+        assert format_metadata_cell("roe_annualized", 18.2) == "18.20%"
+        assert format_metadata_cell("roe_annualized", -5.5) == "-5.50%"
+        assert format_metadata_cell("roe_annualized", None) == "-"
+
 
 class TestBlockTradeUnits:
     """D06-R02: 大宗聚合列的真实展示单位（万元/万股 → 亿/万手）。"""

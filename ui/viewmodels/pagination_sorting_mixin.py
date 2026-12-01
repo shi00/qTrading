@@ -39,9 +39,10 @@ def _decode_cell(col: str, value) -> object:
     """UX-04: 把结果行单元格转为 row.values 中的可消费值。
 
     仅对归因列把 JSON 字符串反序列化为 dict (二次检视 m4)；其余列原样返回。
+    D3-09: 兼容实时列 ``_filter_attribution`` 与历史落库列 ``filter_attribution``。
     非法/缺失 JSON 安全降级为 None，不 raise，避免 HISTORY 等无归因列模式击穿。
     """
-    if col != ATTRIBUTION_COLUMN or value is None:
+    if col not in (ATTRIBUTION_COLUMN, "filter_attribution") or value is None:
         return value
     if isinstance(value, dict):  # 防御：已反序列化 (如某些路径)
         return value
