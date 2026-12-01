@@ -1153,21 +1153,96 @@ class TestCalcPeriodStats:
         assert result["benchmark_return"][0] is None, "基准整月无数据时应为 None，不得伪装成基准涨跌 0%"
         assert result["excess_return"][0] is None, "基准缺失时超额收益应为 None，不得等于策略自身收益"
 
-    def test_period_stats_benchmark_partial_null_uses_valid_samples(self):
-        """BT-04: 基准部分缺失时按有效样本复利，不全缺失月保持数值行为（T0 锚点除外）。"""
+    def test_period_stats_benchmark_partial_null_yields_none(self):
+        """D4-05: 基准部分交易日缺失时，月度基准/超额不可比，须置 None（R21 不伪造）。"""
         engine = self._make_engine()
         trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
         nav_curve = pl.Series([100.0, 105.0, 102.9])
         daily_returns = pl.Series([None, 0.05, -0.02], dtype=pl.Float64)
+        # 策略 2 个有效收益日，基准仅 T1 一天有效（T0 为锚点不计）
         benchmark_returns = pl.Series([None, 0.03, None], dtype=pl.Float64)
 
         result = engine._calc_period_stats(nav_curve, daily_returns, benchmark_returns, trade_dates)
 
         assert result.height == 1
-        bench_ret = float(result["benchmark_return"][0])
-        # 有效样本乘积：1.03 - 1 = 0.03（product 跳过缺失日，但该月仍视为有数据）
-        assert bench_ret == pytest.approx(0.03, rel=1e-4)
-        assert not math.isnan(bench_ret)
+        assert float(result["monthly_return"][0]) == pytest.approx(1.05 * 0.98 - 1, rel=1e-6)
+        assert result["benchmark_return"][0] is None, "基准仅 1/2 天有效，不得用残缺样本产出月度基准"
+        assert result["excess_return"][0] is None, "两侧有效交易日不等时超额不可比，不得与全月策略收益相减"
+
+    def test_period_stats_benchmark_full_coverage_numeric(self):
+        """D4-05: 策略与基准有效交易日完全一致时，月度基准与超额照常给出数值。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)]
+        nav_curve = pl.Series([100.0, 102.0, 100.98, 104.0094])
+        daily_returns = pl.Series([None, 0.02, -0.01, 0.03], dtype=pl.Float64)
+        # T0 两侧均为锚点不计；T1~T3 策略与基准均有效
+        benchmark_returns = pl.Series([0.05, 0.01, 0.02, -0.02])
+
+        result = engine._calc_period_stats(nav_curve, daily_returns, benchmark_returns, trade_dates)
+
+        expected_monthly = 1.02 * 0.99 * 1.03 - 1
+        expected_benchmark = 1.01 * 1.02 * 0.98 - 1
+        assert result.height == 1
+        assert float(result["monthly_return"][0]) == pytest.approx(expected_monthly, rel=1e-6)
+        assert result["benchmark_return"][0] is not None, "两侧覆盖一致时基准必须给出数值"
+        assert float(result["benchmark_return"][0]) == pytest.approx(expected_benchmark, rel=1e-6)
+        assert float(result["excess_return"][0]) == pytest.approx(expected_monthly - expected_benchmark, rel=1e-6)
+
+    def test_period_stats_benchmark_missing_month_only_null(self):
+        """D4-05: 逐月判定——1 月基准整月缺失置 None，2 月两侧齐全仍给出数值。"""
+        engine = self._make_engine()
+        trade_dates = [
+            date(2024, 1, 2),
+            date(2024, 1, 3),
+            date(2024, 2, 1),
+            date(2024, 2, 2),
+        ]
+        nav_curve = pl.Series([100.0, 101.0, 102.0, 103.02])
+        daily_returns = pl.Series([None, 0.01, 0.01, 0.01], dtype=pl.Float64)
+        benchmark_returns = pl.Series([0.02, None, 0.02, 0.01], dtype=pl.Float64)
+
+        result = engine._calc_period_stats(nav_curve, daily_returns, benchmark_returns, trade_dates)
+
+        jan = result.filter(pl.col("year_month") == "2024-01")
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(jan["monthly_return"][0]) == pytest.approx(0.01, rel=1e-6)
+        assert jan["benchmark_return"][0] is None, "1 月基准整月缺失"
+        assert jan["excess_return"][0] is None
+        assert float(feb["benchmark_return"][0]) == pytest.approx(1.02 * 1.01 - 1, rel=1e-6)
+        assert float(feb["excess_return"][0]) == pytest.approx((1.01 * 1.01 - 1) - (1.02 * 1.01 - 1), rel=1e-6)
+
+    def test_period_stats_strategy_missing_day_yields_none(self):
+        """D4-05: 基准覆盖多于策略（策略缺日，如爆仓日 null）时同样不可比，置 None。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        nav_curve = pl.Series([100.0, 105.0, 105.0])
+        daily_returns = pl.Series([None, 0.05, None], dtype=pl.Float64)
+        benchmark_returns = pl.Series([0.01, 0.02, 0.03])
+
+        result = engine._calc_period_stats(nav_curve, daily_returns, benchmark_returns, trade_dates)
+
+        assert result.height == 1
+        assert float(result["monthly_return"][0]) == pytest.approx(0.05, rel=1e-6)
+        assert result["benchmark_return"][0] is None, "基准覆盖多于策略时月度超额不可比"
+        assert result["excess_return"][0] is None
+
+    def test_period_stats_empty_returns_yields_empty_frame(self):
+        """D4-05: 无交易日（策略收益为空）时不做 T0 拼接，直接返回空月度统计。"""
+        engine = self._make_engine()
+        empty = pl.Series([], dtype=pl.Float64)
+
+        result = engine._calc_period_stats(empty, empty, empty, [])
+
+        assert result.is_empty(), "无交易日不应产出任何月度行"
+        assert set(result.columns) == {
+            "year_month",
+            "monthly_return",
+            "benchmark_return",
+            "excess_return",
+            "start_nav",
+            "end_nav",
+        }, "空输入仍须保持与正常输出一致的列集"
+        assert result["monthly_return"].dtype == pl.Float64
 
     def test_period_stats_excludes_t0_benchmark_anchor(self):
         """D4-02: T0 是净值锚点（daily_return[0] 为 null），其基准当日涨跌不得计入首月乘积。"""

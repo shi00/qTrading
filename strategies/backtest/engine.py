@@ -1535,6 +1535,15 @@ class VectorBacktestEngine:
                 [pl.Series([None], dtype=pl.Float64), benchmark_returns[1:]],
             )
 
+        # D4-05: 策略侧有效收益日计数同样排除 T0 锚点，与基准侧（上面已置 None）口径一致。
+        # 生产环境 daily_return[0] 按契约恒为 null，此处主要为显式契约对齐。
+        if len(daily_returns) > 0:
+            strat_returns_for_count = pl.concat(
+                [pl.Series([None], dtype=pl.Float64), daily_returns[1:]],
+            )
+        else:
+            strat_returns_for_count = daily_returns
+
         df = pl.DataFrame(
             {
                 "trade_date": trade_dates,
@@ -1542,19 +1551,24 @@ class VectorBacktestEngine:
                 "nav": nav_curve,
                 "daily_return": daily_returns,
                 "benchmark_return": benchmark_returns,
+                "_strat_return_for_count": strat_returns_for_count,
             }
         )
 
         # BT-04: 月度聚合必须区分「基准该月完全无数据」与「基准该月确实涨了 0%」。
         # polars `count()` 不计 null，`product()` 会跳过 null（空积为 1.0，减 1 得 0.0），
         # 若直接用 product 会把「基准缺失」伪装成「基准零涨跌」，使月度超额等于策略自身收益。
-        # 故将有效样本数 `_bm_valid_days` 与乘积 `_bm_raw` 分开算，全缺失月显式置 None。
+        # 故将有效样本数 `_bm_valid_days` 与乘积 `_bm_raw` 分开算。
+        # D4-05: 部分缺失同样不可比——monthly_return 复利全月策略收益，若基准只覆盖其中
+        # 若干天，两者相减即为伪造超额（R21）。因此只有两侧有效交易日数完全一致且基准
+        # 至少有一天时才给出基准收益，否则显式置 None（缺失不伪造）。
         monthly = (
             df.group_by("year_month")
             .agg(
                 [
                     ((pl.col("daily_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("monthly_return"),
                     pl.col("benchmark_return").count().alias("_bm_valid_days"),
+                    pl.col("_strat_return_for_count").count().alias("_strat_valid_days"),
                     ((pl.col("benchmark_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("_bm_raw"),
                     pl.col("nav").first().alias("start_nav"),
                     pl.col("nav").last().alias("end_nav"),
@@ -1562,14 +1576,18 @@ class VectorBacktestEngine:
             )
             .sort("year_month")
             .with_columns(
-                pl.when(pl.col("_bm_valid_days") == 0)
-                .then(None)
-                .otherwise(pl.col("_bm_raw"))
+                # 两侧有效交易日数任一方向不一致（基准缺日或策略缺日）都不给月度基准，
+                # excess_return 随 benchmark_return 为 null 而 null。
+                pl.when(
+                    (pl.col("_bm_valid_days") > 0) & (pl.col("_bm_valid_days") == pl.col("_strat_valid_days")),
+                )
+                .then(pl.col("_bm_raw"))
+                .otherwise(None)
                 .alias("benchmark_return"),
             )
             .with_columns((pl.col("monthly_return") - pl.col("benchmark_return")).alias("excess_return"))
             # 丢弃临时聚合列，保持列集与原实现一致（year_month/monthly_return/benchmark_return/excess_return/start_nav/end_nav）
-            .drop(["_bm_valid_days", "_bm_raw"])
+            .drop(["_bm_valid_days", "_strat_valid_days", "_bm_raw"])
         )
 
         return monthly
