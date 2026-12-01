@@ -55,6 +55,9 @@ class DataWarning:
         # 未知 ≠ 合法的恒等复权：这些标的的复权价不可信（撮合层拒绝成交、IC 排除），
         # 结果必须标注，不得静默把未复权价当复权价使用。
         "qfq_adjustment_unknown",
+        # D4-07 / R21：配置 position_sizing=market_cap_weight，但信号日市值缺失，
+        # 该调仓日实际按等权执行。必须显式披露，不得让结果继续宣称市值加权。
+        "position_sizing_degraded",
     ]
     start_date: str
     end_date: str
@@ -155,6 +158,8 @@ class WarningCategory:
         "st_asof_approximation": "asof_approximation",
         # UIR-X01-105：复权因子未知 → data_quality（未知按不可信处理，R21 fail-closed）。
         "qfq_adjustment_unknown": "data_quality",
+        # D4-07：市值加权降级为等权 → data_quality（实际执行与配置不符属产品结论失真）。
+        "position_sizing_degraded": "data_quality",
     }
     # fail-closed 历史异常关键词白名单：无 [type] 前缀的真实异常一定能兜底归类，
     # 满足 R21 BT-03（不以「无前缀一律非 unreliable」为默认默认值）。
@@ -314,6 +319,17 @@ class BacktestConfig:
             errors.append("max_single_weight must be in (0, 1]")
         if self.on_empty_signal not in ("liquidate", "hold"):
             errors.append("on_empty_signal must be one of 'liquidate' or 'hold'")
+        # D4-10: 枚举字段非法值在下游会静默回退默认分支（滑点→fixed_bps、
+        # 仓位分配→equal_weight、调仓节奏→每交易日、成交价→next_open），
+        # 必须在配置校验阶段显式拒绝，避免用户配置失效却无感知。
+        if self.slippage_model not in ("fixed_bps", "volume_ratio", "sqrt_volume"):
+            errors.append("slippage_model must be one of 'fixed_bps', 'volume_ratio' or 'sqrt_volume'")
+        if self.rebalance_freq not in ("daily", "weekly", "monthly", "signal"):
+            errors.append("rebalance_freq must be one of 'daily', 'weekly', 'monthly' or 'signal'")
+        if self.position_sizing not in ("equal_weight", "market_cap_weight", "rank_weighted"):
+            errors.append("position_sizing must be one of 'equal_weight', 'market_cap_weight' or 'rank_weighted'")
+        if self.execution_price not in ("next_open", "next_close"):
+            errors.append("execution_price must be one of 'next_open' or 'next_close'")
         if not math.isfinite(self.delist_recovery_rate) or not 0 < self.delist_recovery_rate <= 1:
             errors.append("delist_recovery_rate must be in (0, 1]")
         if not math.isfinite(self.cash_reserve_pct) or self.cash_reserve_pct < 0 or self.cash_reserve_pct >= 1:
@@ -326,6 +342,10 @@ class BacktestConfig:
             errors.append("min_rebalance_delta_pct must be in [0, 1)")
         if self.max_position_count <= 0:
             errors.append("max_position_count must be positive")
+        # D4-10: n<3 的 Spearman 秩相关无统计意义（见字段 docstring），
+        # 非法类型同样拒绝，避免下游比较/除法时抛错或静默失真。
+        if not isinstance(self.min_ic_sample_size, int) or self.min_ic_sample_size < 3:
+            errors.append("min_ic_sample_size must be an integer >= 3")
         if self.preload_max_days < 30:
             errors.append("preload_max_days must be at least 30")
         return errors
@@ -407,6 +427,12 @@ class BacktestResult:
     # 禁止把取消结果当成功样本落库或展示为「已完成」。
     status: Literal["COMPLETED", "CANCELLED"] = BacktestStatus.COMPLETED
 
+    # D4-07 / R21：实际生效的仓位分配方式（不等于 config.position_sizing 时必须显式
+    # 暴露）。取值：equal_weight / market_cap_weight / rank_weighted，以及
+    # market_cap_weight_partial（部分调仓日降级为等权，混合口径）。None=未记录
+    # （如取消结果），消费方不得据此宣称具体加权方式。
+    effective_position_sizing: str | None = None
+
     def with_warnings(self, warnings: list[str | DataWarning] | tuple[str | DataWarning, ...]) -> BacktestResult:
         warnings_tuple = tuple(warnings) if isinstance(warnings, list) else warnings
         return BacktestResult(
@@ -433,6 +459,7 @@ class BacktestResult:
             has_real_score=self.has_real_score,
             real_score_ratio=self.real_score_ratio,
             status=self.status,
+            effective_position_sizing=self.effective_position_sizing,
         )
 
     def as_cancelled(self) -> BacktestResult:
@@ -493,5 +520,8 @@ class BacktestResult:
                 "has_real_score": self.has_real_score,
                 # MINOR-02: 独立打分占比随可信度元数据落库，供历史记录区分纯真实/混合/排序口径。
                 "real_score_ratio": self.real_score_ratio,
+                # D4-07 / R21：实际生效加权方式随可信度元数据落库，避免「config_json 宣称
+                # 市值加权、实际等权」在持久化后继续误导（BT-03 变体）。
+                "effective_position_sizing": self.effective_position_sizing,
             },
         }

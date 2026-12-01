@@ -14,6 +14,7 @@ import polars as pl
 import pytest
 
 from data.constants import DEFAULT_BENCHMARK_INDEX
+from data.domain_services.transaction_cost import TransactionCostModel
 from services.backtest_service import BacktestService
 from services.task_manager import AppTask, TaskManager, TaskStatus
 from strategies.backtest.config import BacktestConfig, BacktestStatus, DataWarning
@@ -242,12 +243,40 @@ class TestBacktestViewModel:
         assert config.initial_capital == 1_000_000.0
         assert config.commission_rate == 3e-4
         assert config.commission_min == 5.0
-        assert config.stamp_duty_rate == 1e-3
+        # D4-10: 未显式传参时必须保持自动分段语义，不得固化千一税率。
+        assert config.stamp_duty_rate is None
         assert config.slippage_bps == 5.0
         assert config.rebalance_freq == "signal"
         assert config.max_position_count == 50
         assert config.benchmark_code == DEFAULT_BENCHMARK_INDEX  # D2-5: 单源基准正本
         assert config.risk_free_rate == 0.02
+
+    def test_create_config_default_stamp_duty_follows_auto_schedule(self):
+        """D4-10: 默认 None 应按交易日自动分段（2023-08-28 减半），而非固定千一。"""
+        vm = BacktestViewModel()
+        config = vm.create_config(
+            start_date=date(2023, 1, 1),
+            end_date=date(2023, 12, 31),
+            slippage_bps=0.0,
+        )
+        assert config.stamp_duty_rate is None
+
+        model = TransactionCostModel(config.get_cost_config())
+        before_halving = model.calculate(
+            price=10.0,
+            volume=1000,
+            is_buy=False,
+            trade_date=date(2023, 8, 25),
+        )
+        after_halving = model.calculate(
+            price=10.0,
+            volume=1000,
+            is_buy=False,
+            trade_date=date(2023, 8, 28),
+        )
+
+        assert before_halving.stamp_duty == pytest.approx(10_000.0 * 1e-3)
+        assert after_halving.stamp_duty == pytest.approx(10_000.0 * 5e-4)
 
     def test_create_config_custom_values(self):
         """测试创建配置自定义值。"""
@@ -775,6 +804,24 @@ class TestBacktestViewModelRunBacktest:
         assert execution_result is not None
 
     @pytest.mark.asyncio
+    async def test_run_backtest_non_finite_ic_filtered_and_dates_aligned(self):
+        """D4-01: IC 序列含 None/NaN 时不得 float(None) 崩溃，过滤后与日期一一对应。"""
+        result = self._result_with(
+            ic_series=pl.Series([0.1, None, float("nan"), 0.2]),
+            ic_dates=pl.Series(
+                [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)],
+                dtype=pl.Date,
+            ),
+        )
+
+        vm = await self._exec_backtest(result)
+
+        assert vm.state.ic_series == (0.1, 0.2)
+        assert vm.state.ic_dates == ("2024-01-02", "2024-01-05")
+        assert vm.state.is_running is False
+        assert vm.state.status_color == "success"
+
+    @pytest.mark.asyncio
     async def test_run_backtest_success_sharpe_none_reports_na(self):
         """D5-C1: sharpe_ratio 无定义 (None) → backtest_success 消息 sharpe 渲染 N/A。"""
         vm, mock_result = self._make_vm_with_mocks()
@@ -1067,6 +1114,14 @@ class TestBacktestViewModelRunBacktest:
         vm = await self._exec_backtest(self._result_with(skipped_orders=skipped))
 
         assert vm.state.skipped_reasons == (("backtest_skip_lot_size_indivisible", 3),)
+
+    @pytest.mark.asyncio
+    async def test_skipped_missing_qfq_ratio_mapped_to_i18n(self):
+        """D4-09: missing_qfq_ratio 映射到专用 i18n key（不落兜底「其他原因」）。"""
+        skipped = pl.DataFrame({"reason": ["missing_qfq_ratio", "missing_qfq_ratio"]})
+        vm = await self._exec_backtest(self._result_with(skipped_orders=skipped))
+
+        assert vm.state.skipped_reasons == (("backtest_skip_missing_qfq_ratio", 2),)
 
     @pytest.mark.asyncio
     async def test_skipped_unknown_reason_mapped_and_merged(self):

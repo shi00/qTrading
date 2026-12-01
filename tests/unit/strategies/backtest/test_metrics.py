@@ -388,6 +388,19 @@ class TestBacktestMetrics:
         assert ir is not None  # noqa: weak-assertion 返回类型已放宽为 float|None，is not None 为类型收窄守卫，数值断言见下
         assert ir == pytest.approx(4.8824, rel=1e-3)
 
+    def test_calc_ic_zero_variance_returns_none(self) -> None:
+        """D4-01: signal_rank 全等（零方差）时 Spearman 返回 NaN，须归一为 None。"""
+        assert BacktestMetrics.calc_ic(pl.Series([1, 1, 1]), pl.Series([1.0, 2.0, 3.0])) is None
+        # 收益率恒定（零方差）同理
+        assert BacktestMetrics.calc_ic(pl.Series([1, 2, 3]), pl.Series([5.0, 5.0, 5.0])) is None
+
+    def test_calc_ir_ignores_nan(self) -> None:
+        """D4-01: NaN（零方差产物）与 None 同属未测量，calc_ir 不得被污染成 NaN。"""
+        # 有效期同为 [0.05, 0.03]：均值 0.04、样本标准差 0.01414、年化系数 √2 →
+        # IR = 0.04 / 0.0141421 * √2 = 4.0；NaN 若参与会得到 NaN 而非 4.0。
+        assert BacktestMetrics.calc_ir(pl.Series([0.05, float("nan"), 0.03])) == pytest.approx(4.0, rel=1e-12)
+        assert BacktestMetrics.calc_ir(pl.Series([0.05, 0.03])) == pytest.approx(4.0, rel=1e-12)
+
     def test_calc_ir_zero_std(self) -> None:
         # D5-C1: IC 零波动（信号无稳定性）时 IR 无定义，返回 None
         ic_series = pl.Series([0.05, 0.05, 0.05])
@@ -602,6 +615,36 @@ class TestBacktestMetrics:
         )
         assert metrics["ic_mean"] == pytest.approx(0.04)
         assert metrics["ic_ir"] is not None  # noqa: weak-assertion ic_ir 由有效 IC 序列计算必为定义值，is not None 守卫类型收窄
+
+    def test_calc_all_metrics_ic_nan_not_pollute_and_masks_aligned(
+        self,
+        sample_nav_curve: pl.Series,
+        sample_daily_returns: pl.Series,
+        sample_benchmark_returns: pl.Series,
+    ) -> None:
+        """D4-01: NaN/None 不污染 ic_mean/ic_ir，且 ic_sample_sizes 掩码逐期对齐。"""
+        trades = pl.DataFrame({"action": ["sell"], "exit_reason": ["REBALANCE"], "realized_pnl": [100.0]})
+        ic_series = pl.Series([0.1, float("nan"), 0.0, None])
+        ic_sample_sizes = pl.Series([100, 50, 20, 7])
+        metrics = BacktestMetrics.calc_all_metrics(
+            sample_nav_curve,
+            sample_daily_returns,
+            sample_benchmark_returns,
+            trades,
+            ic_series,
+            risk_free_rate=0.02,
+            ic_sample_sizes=ic_sample_sizes,
+        )
+
+        # 有效期仅 (0.1, n=100) 与 (0.0, n=20)：加权均值 = 10 / 120（NaN 若占位会得 NaN）
+        assert metrics["ic_mean"] == pytest.approx(100 * 0.1 / 120, rel=1e-12)
+        assert metrics["ic_valid_days"] == 2
+        # 掩码对齐：只对有效期的 n 取中位数 → median([100, 20]) = 60
+        assert metrics["ic_median_n"] == pytest.approx(60.0)
+        # ic_ir 只基于有效 IC 序列计算，且与直接调用 calc_ir 完全一致（NaN 不参与）
+        expected_ir = BacktestMetrics.calc_ir(pl.Series([0.1, 0.0]), num_days=len(sample_nav_curve))
+        assert expected_ir is not None
+        assert metrics["ic_ir"] == pytest.approx(expected_ir, rel=1e-12)
 
     def test_calc_all_metrics_ic_mean_empty_series_is_none(
         self,

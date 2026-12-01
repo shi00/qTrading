@@ -908,8 +908,11 @@ class TestReviewStatsSectionPercentUnits:
             joined = _joined_texts(_build_review_stats_section(rows))
 
         assert "1.50%" in joined  # alpha 百分点
-        assert "2.00%" in joined  # t5 百分数
+        assert "2.00%" in joined  # t1/t5 百分数
         assert "60.0%" in joined  # win_rate 为分数 → 仍 ×100
+        assert "review_stats_t1" in joined  # D3-08: T+1 原始收益行已展示
+        assert "review_stats_t1_no_excess" in joined  # D3-08: 明确「未计算 T+1 超额」
+        assert "review_stats_no_excess_benchmark" not in joined  # D3-08: T+5 行不再误标缺基准
         assert "150.00%" not in joined
         assert "200.00%" not in joined
 
@@ -938,6 +941,9 @@ class TestReviewStatsSectionPercentUnits:
         assert "1.50%" in joined
         assert "2.00%" in joined
         assert "60.0%" in joined
+        assert "review_stats_t1" in joined  # D3-08: T+1 原始收益行已展示
+        assert "review_stats_t1_no_excess" in joined  # D3-08: 明确「未计算 T+1 超额」
+        assert "review_stats_no_excess_benchmark" not in joined  # D3-08: T+5 行不再误标缺基准
         assert "150.00%" not in joined
         assert "200.00%" not in joined
 
@@ -956,3 +962,4 @@ class TestReviewStatsSectionPercentUnits:
         # 基准未知组不渲染 alpha 行，但仍应显示 t5 的百分数
         assert "2.00%" in joined
         assert "0.00%" not in joined
+        assert "review_stats_no_excess_benchmark" in joined  # D3-08: 基准未知组保留无超额基准标注

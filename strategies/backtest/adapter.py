@@ -46,6 +46,7 @@ class BacktestStrategyAdapter:
         context: StrategyContext,
         signal_date: date,
         execution_date: date,
+        position_sizing: str | None = None,
     ) -> pl.DataFrame:
         """
         生成回测信号。
@@ -65,6 +66,7 @@ class BacktestStrategyAdapter:
             context: 策略上下文
             signal_date: 信号日期
             execution_date: 执行日期（T+1）
+            position_sizing: 仓位分配方式（market_cap_weight 时从信号日快照补齐 total_mv）
 
         Returns:
             标准信号 DataFrame，包含以下列：
@@ -121,11 +123,46 @@ class BacktestStrategyAdapter:
             logger.error(message)
             raise BacktestRequiredDataError(message)
 
-        return self._normalize_signal_output(
+        normalized = self._normalize_signal_output(
             result_df,
             signal_date,
             execution_date,
         )
+        # D4-07 / R24：市值加权所需 total_mv 必须取信号日（T）快照（screening_data 的
+        # daily_indicators 分量），不得使用执行日（T+1）收盘后市值。信号未自带时在此补齐。
+        if position_sizing == "market_cap_weight":
+            normalized = self._attach_signal_date_total_mv(normalized, context)
+        return normalized
+
+    @staticmethod
+    def _attach_signal_date_total_mv(signal_df: pl.DataFrame, context: StrategyContext) -> pl.DataFrame:
+        """从信号日 screening_data 快照按 ts_code 补齐 total_mv（D4-07）。
+
+        screening_data 由 data_provider 以 ``signal_date`` 为口径构建（daily_indicators
+        as-of T），属时点正确数据。仅补齐缺失值，不覆盖策略自身已给出的非空 total_mv；
+        无法补齐时保留 null，由 sizer 降级并显式披露（R21），不使用执行日行情冒充。
+        """
+        if signal_df.is_empty():
+            return signal_df
+        screening = context.get("screening_data")
+        if screening is None or bool(getattr(screening, "empty", True)):
+            return signal_df
+        if "ts_code" not in screening.columns or "total_mv" not in screening.columns:
+            return signal_df
+
+        snapshot = (
+            pl.from_pandas(screening[["ts_code", "total_mv"]])
+            .with_columns(pl.col("total_mv").cast(pl.Float64, strict=False).fill_nan(None))
+            .unique(subset=["ts_code"])
+        )
+        if "total_mv" in signal_df.columns:
+            # 策略已输出 total_mv：仅用信号日快照补齐缺失（null/NaN），不覆盖非空值。
+            signal_mv = pl.col("total_mv").cast(pl.Float64, strict=False).fill_nan(None)
+            merged = signal_df.join(snapshot.rename({"total_mv": "_snapshot_total_mv"}), on="ts_code", how="left")
+            return merged.with_columns(pl.coalesce([signal_mv, pl.col("_snapshot_total_mv")]).alias("total_mv")).drop(
+                "_snapshot_total_mv"
+            )
+        return signal_df.join(snapshot, on="ts_code", how="left")
 
     @staticmethod
     def _collect_required_data_failure(strategy: BaseStrategy, context: StrategyContext) -> str | None:
