@@ -670,38 +670,53 @@ def TaskCenterView(active: bool = True) -> ft.Container:
                 break  # pragma: no cover - 同上
 
     if details_row is not None:
+        # D08-11: error 字段存的是 i18n key（如 ``task_incomplete`` / classify_error 的
+        # message_key），必须经 I18n.get 翻译；历史非 key 文本未命中时原样回退。
+        error_text = I18n.get(details_row.error) if details_row.error else I18n.get("task_details_no_error")
+        details_content: list[ft.Control] = [
+            ft.Text(
+                f"{I18n.get('task_col_name')}: {_render_task_field(details_row.name)}",
+                size=AppStyles.FONT_SIZE_BODY,
+            ),
+            ft.Text(
+                f"{I18n.get('task_col_type')}: {_render_task_field(details_row.task_type)}",
+                size=AppStyles.FONT_SIZE_BODY,
+                color=AppColors.TEXT_SECONDARY,
+            ),
+            ft.Text(
+                f"{I18n.get('task_col_status')}: {_get_status_label(details_row.status)}",
+                size=AppStyles.FONT_SIZE_BODY,
+                color=_get_status_color(details_row.status),
+            ),
+            ft.Container(height=4),
+            ft.Text(
+                f"{I18n.get('task_details_error')}:",
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.TEXT_SECONDARY,
+            ),
+            ft.Text(
+                error_text,
+                size=AppStyles.FONT_SIZE_BODY,
+                color=AppColors.ERROR if details_row.error else AppColors.TEXT_HINT,
+                selectable=True,
+            ),
+        ]
+        # D08-11: TaskIncompleteError 把具体失败原因（如表名）保存在 description，
+        # 非空时补充展示，便于用户定位；复用 _render_task_field 渲染 Message。
+        if details_row.description:
+            details_content.append(
+                ft.Text(
+                    _render_task_field(details_row.description),
+                    size=AppStyles.FONT_SIZE_BODY_SM,
+                    color=AppColors.TEXT_SECONDARY,
+                    selectable=True,
+                )
+            )
         details_dialog = ft.AlertDialog(  # pragma: no cover - 详情对话框构建仅集成测试覆盖
             modal=True,
             title=ft.Text(I18n.get("task_details_title"), size=AppStyles.FONT_SIZE_TITLE, weight=ft.FontWeight.BOLD),
             content=ft.Column(
-                [
-                    ft.Text(
-                        f"{I18n.get('task_col_name')}: {_render_task_field(details_row.name)}",
-                        size=AppStyles.FONT_SIZE_BODY,
-                    ),
-                    ft.Text(
-                        f"{I18n.get('task_col_type')}: {_render_task_field(details_row.task_type)}",
-                        size=AppStyles.FONT_SIZE_BODY,
-                        color=AppColors.TEXT_SECONDARY,
-                    ),
-                    ft.Text(
-                        f"{I18n.get('task_col_status')}: {_get_status_label(details_row.status)}",
-                        size=AppStyles.FONT_SIZE_BODY,
-                        color=_get_status_color(details_row.status),
-                    ),
-                    ft.Container(height=4),
-                    ft.Text(
-                        f"{I18n.get('task_details_error')}:",
-                        size=AppStyles.FONT_SIZE_BODY_SM,
-                        color=AppColors.TEXT_SECONDARY,
-                    ),
-                    ft.Text(
-                        details_row.error or I18n.get("task_details_no_error"),
-                        size=AppStyles.FONT_SIZE_BODY,
-                        color=AppColors.ERROR if details_row.error else AppColors.TEXT_HINT,
-                        selectable=True,
-                    ),
-                ],
+                details_content,
                 tight=True,
                 spacing=6,
                 scroll=ft.ScrollMode.AUTO,

@@ -1406,6 +1406,69 @@ class TestTaskCenterViewComponentBody:
         _trigger_callback(dismiss_btn.on_click, MagicMock())
         assert ("cancel_task", {"task_id": "run-3"}) not in fake_vm.method_calls
 
+    # --- D08-11: 详情弹窗 error 翻译 + description 具体原因展示 ---
+
+    def test_details_dialog_translates_error_and_shows_description(self, monkeypatch):
+        """D08-11: 详情弹窗把 error 原始 i18n key 翻译为文案, 并展示 description 中的失败表名。"""
+        from core.i18n import Message
+
+        translations = {
+            "task_incomplete": "任务未完成",
+            "task_details_title": "任务详情",
+            "task_col_name": "名称",
+            "task_col_type": "类型",
+            "task_col_status": "状态",
+            "task_details_error": "错误信息",
+            "task_details_no_error": "无错误信息",
+            "task_status_failed": "失败",
+            "task_view_details": "查看详情",
+            "common_close": "关闭",
+        }
+
+        def _fake_get(key, *args, **kwargs):
+            if key == "sched_daily_incomplete":
+                return f"数据更新未完成：关键表 {kwargs.get('tables', '')} 同步失败"
+            return translations.get(key, key)
+
+        self.mock_i18n.get.side_effect = _fake_get
+        row = _make_task_row(
+            id="incomplete-1",
+            status=TaskStatus.FAILED,
+            error="task_incomplete",
+            description=Message("sched_daily_incomplete", {"tables": "daily_quotes"}),
+        )
+        component, result, _, page = self._mount_with_page(
+            monkeypatch, state=_FakeTaskCenterState(tasks=(row,), total_count=1)
+        )
+        btn = _find_textbutton_by_content(result, "查看详情")
+        assert isinstance(btn, ft.TextButton)
+        _trigger_callback(btn.on_click, MagicMock())
+        render_once(component)
+
+        dialog = next(c for c in page._dialogs.controls if isinstance(c, ft.AlertDialog))
+        texts = [getattr(t, "value", None) for t in _collect_all_controls(dialog.content) if isinstance(t, ft.Text)]
+        # error 已翻译为中文, 不再渲染字面 key
+        assert "任务未完成" in texts
+        assert "task_incomplete" not in texts
+        # description 中的具体失败表名被展示
+        assert any(text and "daily_quotes" in text for text in texts)
+
+    def test_details_dialog_falls_back_for_empty_error(self, monkeypatch):
+        """D08-11: error 为空时详情弹窗显示「无错误信息」, 而非空白。"""
+        self.mock_i18n.get.side_effect = lambda key, *a, **kw: "无错误信息" if key == "task_details_no_error" else key
+        row = _make_task_row(id="ok-1", status=TaskStatus.FAILED, error="", description="")
+        component, result, _, page = self._mount_with_page(
+            monkeypatch, state=_FakeTaskCenterState(tasks=(row,), total_count=1)
+        )
+        btn = _find_textbutton_by_content(result, "task_view_details")
+        assert isinstance(btn, ft.TextButton)
+        _trigger_callback(btn.on_click, MagicMock())
+        render_once(component)
+
+        dialog = next(c for c in page._dialogs.controls if isinstance(c, ft.AlertDialog))
+        texts = [getattr(t, "value", None) for t in _collect_all_controls(dialog.content) if isinstance(t, ft.Text)]
+        assert "无错误信息" in texts
+
     def test_ticker_not_started_without_running_task(self, monkeypatch):
         """无运行中任务时不启动 1s ticker (无定时器开销)。"""
         from tests.unit.ui.component_renderer import FakePage
