@@ -2,12 +2,14 @@
 
 自 ``services/ai_service.py`` 移出的 token 估算 / 模型上下文窗口解析 / 全局预算裁剪，
 优先经 ``litellm.token_counter(model=...)`` 按当前模型挑选对应 tokenizer 精确计数（oss-A3/C2），
-模块级失败标志（R7 测试隔离经 ``_reset_token_estimator``）。
+分词失败状态按规范化模型隔离并在冷却后自动重试（D6-13；R7 测试隔离经 ``_reset_token_estimator``）。
 """
 
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
@@ -65,13 +67,116 @@ def _estimate_tokens_fallback(text: str) -> int:
     return cjk_count + non_cjk_tokens
 
 
-_litellm_token_counter_error = False
+# 分词失败状态按规范化模型隔离：单一模型抛错不再连坐其它模型（D6-13）。
+# 冷却窗口内的瞬时异常记录保留以避免反复重试；窗口过后自动重试，异常可恢复。
+_TOKEN_COUNTER_RETRY_COOLDOWN_SECONDS = 60.0
+_token_counter_failures: dict[str, float] = {}
+_token_counter_lock = threading.Lock()
+
+
+def _normalize_model_key(model: str | None) -> str:
+    """规范化模型引用作为失败状态键（去空白、统一大小写）。"""
+    return (model or "").strip().lower()
 
 
 def _reset_token_estimator() -> None:
-    """清除 token 计数失败标志（测试隔离用，R7 合规）。"""
-    global _litellm_token_counter_error
-    _litellm_token_counter_error = False
+    """清除按模型隔离的 token 计数失败状态（测试隔离用，R7 合规）。"""
+    with _token_counter_lock:
+        _token_counter_failures.clear()
+
+
+def _litellm_token_count(text: str, model: str | None) -> int | None:
+    """经 ``litellm.token_counter`` 精确计数；失败返回 ``None`` 并记录该模型的失败时刻。
+
+    失败状态仅对规范化后的 ``model`` 生效（同一模型的其它调用连坐，但其它模型不受影响）；
+    冷却窗口过后重试，成功即清除失败记录，允许瞬时异常恢复（D6-13）。
+    """
+    key = _normalize_model_key(model)
+    now = time.monotonic()
+    with _token_counter_lock:
+        failed_at = _token_counter_failures.get(key)
+        if failed_at is not None and now - failed_at < _TOKEN_COUNTER_RETRY_COOLDOWN_SECONDS:
+            return None
+    try:
+        import litellm  # type: ignore[import-untyped]  # litellm 无类型存根，惰性加载
+
+        count = int(litellm.token_counter(model=model or "", text=text))
+    except Exception:
+        with _token_counter_lock:
+            _token_counter_failures[key] = time.monotonic()
+        return None
+    with _token_counter_lock:
+        _token_counter_failures.pop(key, None)
+    return count
+
+
+def _encoding_candidate_names(model: str) -> tuple[str, ...]:
+    """tiktoken 显式编码映射的候选模型名（含去掉 provider 前缀后的叶模型名）。"""
+    names = [model]
+    if "/" in model:
+        names.append(model.rsplit("/", 1)[1])
+    return tuple(dict.fromkeys(name for name in names if name))
+
+
+def _model_has_verified_encoder(model: str) -> bool:
+    """判断 ``model`` 是否真正映射到专属 tokenizer/编码器（D6-13 / R21）。
+
+    仅当 litellm 能为该模型解析到模型专属 HuggingFace tokenizer（离线词表实际加载
+    成功，未回退默认分词器），或 tiktoken 对该模型名存在显式编码映射时返回 ``True``。
+    ``litellm.model_cost`` 中仅有定价条目 **不构成** 编码器就绪证据；默认 cl100k 兜底
+    同样不算——未知编码器一律返回 ``False``。
+    """
+    model = model.strip()
+    if not model:
+        return False
+    try:
+        from litellm.utils import huggingface_tokenizer_kind, select_tokenizer
+    except Exception:
+        return False
+    try:
+        if huggingface_tokenizer_kind(model) is not None:
+            selected = select_tokenizer(model)
+            return isinstance(selected, Mapping) and selected.get("type") == "huggingface_tokenizer"
+    except Exception:
+        return False
+    try:
+        import tiktoken  # type: ignore[import-untyped]  # tiktoken 无类型存根，惰性加载
+    except Exception:
+        return False
+    for name in _encoding_candidate_names(model):
+        try:
+            tiktoken.encoding_name_for_model(name)
+        except Exception:
+            continue
+        return True
+    return False
+
+
+def _estimate_tokens_ex(text, model: str | None = None) -> tuple[int, bool]:
+    """返回 ``(token 数, 是否由 litellm 精确计数)`` 二元组（D6-13）。"""
+    if text is None:
+        return 0, True
+    if isinstance(text, list):
+        total = 0
+        verified = True
+        has_text = False
+        for part in text:
+            if not isinstance(part, dict):
+                continue
+            part_text = part.get("text")
+            count, part_verified = _estimate_tokens_ex(part_text, model)
+            total += count
+            verified = verified and part_verified
+            has_text = has_text or isinstance(part_text, str)
+        return total, verified if has_text else True
+    if not isinstance(text, str):
+        return 0, True
+    if not text:
+        return 0, True
+    count = _litellm_token_count(text, model)
+    if count is not None:
+        return count, True
+    return _estimate_tokens_fallback(text), False
 
 
 def _estimate_tokens(text, model: str | None = None) -> int:
@@ -83,37 +188,24 @@ def _estimate_tokens(text, model: str | None = None) -> int:
       cl100k_base 硬编码使 C2 消解）；不可用（litellm 未加载/离线/抛异常等）回退
       ``_estimate_tokens_fallback``（CJK 启发式）
     """
-    global _litellm_token_counter_error
-    if text is None:
-        return 0
-    if isinstance(text, list):
-        return sum(_estimate_tokens(part.get("text"), model) for part in text if isinstance(part, dict))
-    if not isinstance(text, str):
-        return 0
-    if not text:
-        return 0
-    if not _litellm_token_counter_error:
-        try:
-            import litellm  # type: ignore[import-untyped]  # litellm 无类型存根，惰性加载
-
-            return int(litellm.token_counter(model=model or "", text=text))
-        except Exception:
-            _litellm_token_counter_error = True
-    return _estimate_tokens_fallback(text)
+    return _estimate_tokens_ex(text, model)[0]
 
 
 def count_tokens_with_basis(text: object, model: str | None = None) -> tuple[int, bool]:
-    """按 ``model`` 的 tokenizer 计数，并如实回报是否已核（R21）。
+    """按 ``model`` 的 tokenizer 计数，并如实回报是否已核（R21 / D6-13）。
 
-    返回 ``(count, verified)``。``verified`` 仅在 ``model`` 为非空模型引用、且本次
-    计数确实由 ``litellm.token_counter`` 完成（未回退到字符启发式）时为 ``True``；
-    模型引用缺失或 tokenizer 不可用时为 ``False``——调用方不得把未核值当作按
-    该模型核定的精确值。空模型引用不得以默认分词器冒充「已核」。
+    返回 ``(count, verified)``。``verified`` 仅在同时满足以下条件时为 ``True``：
+    ① ``model`` 为非空模型引用；② 本次计数确实由 ``litellm.token_counter`` 完成
+    （未回退到字符启发式）；③ ``model`` 确有专属编码器映射证据（``_model_has_verified_encoder``）。
+    未知编码器（仅靠默认分词器兜底）一律 ``False``——调用方不得把未核值当作按该模型
+    核定的精确值。
     """
-    if not isinstance(model, str) or not model:
+    if not isinstance(model, str) or not model.strip():
         return _estimate_tokens(text, None), False
-    count = _estimate_tokens(text, model)
-    return count, not _litellm_token_counter_error
+    count, counted_by_litellm = _estimate_tokens_ex(text, model)
+    if not counted_by_litellm:
+        return count, False
+    return count, _model_has_verified_encoder(model)
 
 
 def _get_model_context_window(llm_config: dict, model_override: str | None = None) -> int:

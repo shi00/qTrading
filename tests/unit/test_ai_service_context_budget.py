@@ -92,24 +92,50 @@ class TestEstimateTokens:
             cjk = "平安银行股份有限公司"  # 9 个 CJK 字符
             assert _estimate_tokens(cjk, model="deepseek-chat") >= len(cjk)
 
-    def test_fallback_caches_error(self):
-        """首次 token_counter 失败后置 error 标志，后续走回退不再重复尝试。"""
+    def test_fallback_caches_error_per_model_within_cooldown(self):
+        """单个模型失败后在冷却窗口内不再重复调用 token_counter，走回退估算。"""
         with patch("litellm.token_counter", side_effect=RuntimeError("offline")):
             _reset_token_estimator()
             _estimate_tokens("abc", model="m")
-            assert token_budget._litellm_token_counter_error is True
-            # 第二次：即使 token_counter 恢复，仍走回退（error 已缓存，不再调用）
+            assert "m" in token_budget._token_counter_failures
+            # 第二次：即使 token_counter 恢复，冷却窗口内仍走回退（不再调用）
             with patch("litellm.token_counter") as mock_tc:
                 assert _estimate_tokens("abc", model="m") == 1  # heuristic: (3+3)//4=1
                 mock_tc.assert_not_called()
 
-    def test_reset_clears_error_flag(self):
+    def test_failure_isolated_per_model(self):
+        """一个模型分词失败不得连坐其它模型（D6-13）。"""
+        _reset_token_estimator()
+
+        def _flaky(*, model, text):
+            raise RuntimeError("broken model")
+
+        with patch("litellm.token_counter", side_effect=_flaky):
+            assert _estimate_tokens("abc", model="broken") == 1
+        assert "broken" in token_budget._token_counter_failures
+        with patch("litellm.token_counter", return_value=9) as mock_tc:
+            assert _estimate_tokens("abc", model="healthy") == 9
+        mock_tc.assert_called_once_with(model="healthy", text="abc")
+
+    def test_failure_recovers_after_cooldown(self, monkeypatch):
+        """冷却窗口过后自动重试，瞬时异常可恢复（D6-13）。"""
+        monkeypatch.setattr(token_budget, "_TOKEN_COUNTER_RETRY_COOLDOWN_SECONDS", 0.0)
         with patch("litellm.token_counter", side_effect=RuntimeError("offline")):
             _reset_token_estimator()
             _estimate_tokens("abc", model="m")
-            assert token_budget._litellm_token_counter_error is True
+            assert "m" in token_budget._token_counter_failures
+        with patch("litellm.token_counter", return_value=5) as mock_tc:
+            assert _estimate_tokens("abc", model="m") == 5
+        mock_tc.assert_called_once_with(model="m", text="abc")
+        assert "m" not in token_budget._token_counter_failures
+
+    def test_reset_clears_failure_state(self):
+        with patch("litellm.token_counter", side_effect=RuntimeError("offline")):
+            _reset_token_estimator()
+            _estimate_tokens("abc", model="m")
+            assert "m" in token_budget._token_counter_failures
         _reset_token_estimator()
-        assert token_budget._litellm_token_counter_error is False
+        assert token_budget._token_counter_failures == {}
 
 
 class TestTokenEstimatorFallbackCJK:
@@ -173,6 +199,41 @@ class TestCountTokensWithBasis:
 
         assert count == _estimate_tokens_fallback("你好世界")
         assert verified is False
+
+    def test_known_openai_encoding_is_verified(self):
+        """OpenAI 模型有 tiktoken 显式编码映射时，计数成功即视为已核。"""
+        with patch("litellm.token_counter", return_value=11):
+            count, verified = count_tokens_with_basis("hello", "openai/gpt-4o")
+
+        assert count == 11
+        assert verified is True
+
+    def test_unknown_encoder_is_not_verified(self):
+        """未知编码器（仅默认分词器兜底）即便计数成功也不得标为已核（R21 / D6-13）。"""
+        for model in ("ollama/qwen3:8b", "custom/mystery-xyz"):
+            with patch("litellm.token_counter", return_value=7):
+                count, verified = count_tokens_with_basis("你好世界", model)
+
+            assert count == 7
+            assert verified is False
+
+    def test_failure_isolated_per_model_in_verified_basis(self):
+        """一个模型分词失败不影响其它模型的 verified 判定（D6-13）。"""
+        _reset_token_estimator()
+
+        def _flaky(*, model, text):
+            if model == "deepseek/deepseek-chat":
+                raise RuntimeError("broken model")
+            return 13
+
+        with patch("litellm.token_counter", side_effect=_flaky):
+            bad_count, bad_verified = count_tokens_with_basis("你好", "deepseek/deepseek-chat")
+            good_count, good_verified = count_tokens_with_basis("hello", "openai/gpt-4o")
+
+        assert bad_count == _estimate_tokens_fallback("你好")
+        assert bad_verified is False
+        assert good_count == 13
+        assert good_verified is True
 
 
 # ---------------------------------------------------------------------------
