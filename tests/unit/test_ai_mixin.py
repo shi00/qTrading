@@ -3225,7 +3225,7 @@ class TestBuildCapitalFlowText:
             },
         )
         assert "主力净流入: 1700.00万元" in text
-        assert "全市场净流入: 2500.00万元" in text
+        assert "个股全单净流入: 2500.00万元" in text
 
     def test_prefers_top_list_unit_metadata_over_default_assumption(self):
         top_list_df = attach_column_units(

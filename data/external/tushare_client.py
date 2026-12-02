@@ -9,7 +9,12 @@ from collections.abc import Callable
 import pandas as pd
 import tushare as ts
 
-from data.constants import TUSHARE_POINT_TIERS, attach_hsgt_column_units, attach_top_list_column_units
+from data.constants import (
+    TUSHARE_POINT_TIERS,
+    attach_hsgt_column_units,
+    attach_top_inst_column_units,
+    attach_top_list_column_units,
+)
 from data.external.tushare import CapabilityProbeService, TushareApiWrapper, TushareRateLimiter
 from utils.config_handler import ConfigHandler
 from utils.loop_local import get_loop_local
@@ -1162,11 +1167,12 @@ class TushareClient:
         Phase 2E §3.2.7：激活已封装 API，挂 @log_async_operation（由 _handle_api_call 提供）+ 显式 fields。
         """
 
-        return await self._handle_api_call(
+        df = await self._handle_api_call(
             self.pro.top_inst,
             trade_date=trade_date,
             fields="trade_date,ts_code,exalter,side,buy,buy_rate,sell,sell_rate,net_buy,reason",
         )
+        return attach_top_inst_column_units(df)
 
     async def get_stk_limit(self, trade_date: str | None):
         """Daily Limit Up/Down Price.

@@ -91,8 +91,8 @@ class TestGetTopInstBatch:
         dao.chunked_in_query.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_get_top_inst_batch_with_as_of_date_passes_param(self):
-        """as_of_date 非空时使用带 trade_date <= $N 过滤的 SQL 模板。"""
+    async def test_get_top_inst_batch_with_as_of_date_restricts_to_exact_trade_date(self):
+        """as_of_date 非空时精确定位当日（trade_date = $N），不得回退历史旧榜。"""
         dao = _make_dao()
         expected = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20240614"]})
         dao.chunked_in_query = AsyncMock(return_value=expected)
@@ -103,10 +103,13 @@ class TestGetTopInstBatch:
         dao.chunked_in_query.assert_awaited_once()
         call_args = dao.chunked_in_query.call_args
         sql_template = call_args.args[1]
-        # DISTINCT ON 确定性（DAT-09）：net_buy DESC 必须显式 NULLS LAST，
-        # 否则 PostgreSQL DESC 默认 NULLS FIRST 会选到 net_buy 为空的席位行。
-        sql = sql_template("$1", 2, 2)
-        assert "net_buy DESC NULLS LAST" in sql
+        sql = sql_template("$1,$2", 2, 1)
+        # 当日精确匹配：trade_date = $3（占位符数 2 + start_idx 1）
+        assert "trade_date = $3" in sql
+        assert "trade_date <=" not in sql
+        # 完整席位明细：不得用 DISTINCT ON 单条择取丢弃卖方席位
+        assert "DISTINCT ON" not in sql
+        assert "ORDER BY ts_code, reason, side, exalter" in sql
         call_kwargs = call_args.kwargs
         # params_fn 应返回 [as_of_date]（DAT-26: DAO 边界统一 date 对象）
         params_fn = call_kwargs["params_fn"]
@@ -126,8 +129,31 @@ class TestGetTopInstBatch:
         call_args = dao.chunked_in_query.call_args
         call_kwargs = call_args.kwargs
         assert "params_fn" not in call_kwargs
-        # 无 as-of 分支同样需要 NULLS LAST 保证 DISTINCT ON 的确定性
-        assert "net_buy DESC NULLS LAST" in call_args.args[1]
+        sql = call_args.args[1]
+        assert "DISTINCT ON" not in sql
+        assert "ORDER BY ts_code, trade_date DESC, reason, side, exalter" in sql
+
+    @pytest.mark.asyncio
+    async def test_get_top_inst_batch_attaches_yuan_units(self):
+        """查询结果必须附加 top_inst 官方单位（元）元数据，供上层换算标注（R20）。"""
+        dao = _make_dao()
+        expected = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [datetime.date(2024, 6, 14)],
+                "buy": [1000.0],
+                "sell": [200.0],
+                "net_buy": [800.0],
+            }
+        )
+        dao.chunked_in_query = AsyncMock(return_value=expected)
+
+        result = await dao.get_top_inst_batch(["000001.SZ"], as_of_date="20240614")
+
+        units = result.attrs["column_units"]
+        assert units["buy"] == "yuan"
+        assert units["sell"] == "yuan"
+        assert units["net_buy"] == "yuan"
 
     @pytest.mark.asyncio
     async def test_get_top_inst_batch_exception_returns_empty_df(self):

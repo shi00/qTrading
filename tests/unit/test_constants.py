@@ -31,9 +31,12 @@ from data.constants import (
     indices_to_sync,
     TOP_LIST_COLUMN_UNIT_SOURCES,
     TOP_LIST_NET_AMOUNT_UNIT,
+    TOP_INST_AMOUNT_UNIT,
+    TOP_INST_COLUMN_UNITS,
     attach_column_units,
     attach_column_unit_sources,
     attach_daily_quotes_column_units,
+    attach_top_inst_column_units,
     attach_top_list_column_units,
     board_benchmark_for,
     get_column_unit,
@@ -91,6 +94,17 @@ class TestAttachTopListColumnUnits:
         result = attach_top_list_column_units(df)
         assert result.attrs["column_units"]["net_amount"] == "yuan"
         assert "net_amount" in result.attrs["column_unit_sources"]
+
+
+class TestAttachTopInstColumnUnits:
+    def test_attaches_yuan_units_and_sources(self):
+        """top_inst 官方单位是元（doc_id=107），三个金额列均标注 yuan。"""
+        df = pd.DataFrame({"buy": [1.0], "sell": [2.0], "net_buy": [3.0]})
+        result = attach_top_inst_column_units(df)
+        assert TOP_INST_AMOUNT_UNIT == "yuan"
+        assert TOP_INST_COLUMN_UNITS == {"buy": "yuan", "sell": "yuan", "net_buy": "yuan"}
+        assert result.attrs["column_units"]["net_buy"] == "yuan"
+        assert result.attrs["column_unit_sources"]["net_buy"]["provider"] == "tushare.top_inst"
 
 
 class TestAttachHsgtColumnUnits:
