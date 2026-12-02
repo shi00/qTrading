@@ -11,6 +11,7 @@ RV-04: job 经 TaskManager 提交（结果对用户可见），测试捕获 coro
 手动执行以验证回填顺序、结果描述与基准诊断拼接。
 """
 
+from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
@@ -18,6 +19,10 @@ import pytest
 from core.i18n import I18n, Message
 from data.persistence.daos.base_dao import DatabaseQueryError
 from services.scheduled_jobs.review_backfill import build_review_backfill_job
+from services.task_manager import EXCLUSIVE_GROUP_MARKET_SYNC
+
+if TYPE_CHECKING:
+    from utils.scheduler_service import SchedulerService
 
 pytestmark = pytest.mark.unit
 
@@ -60,13 +65,17 @@ def _make_mock_rm(
 async def _submit_and_run(job, mock_tm_cls) -> str:
     """执行 job（提交任务）并模拟任务中心执行 coroutine_factory，返回结果字符串。
 
-    同时锁定提交契约（unique_key / 不可取消 / 任务类型），防止注册键漂移或误改为可取消
-    （回填进行中取消会留下半完成状态）。
+    同时锁定提交契约（unique_key / 不可取消 / 任务类型 / 行情同步互斥组），防止注册键
+    漂移、误改为可取消（回填进行中取消会留下半完成状态）或丢失与行情同步的互斥约束。
     """
-    await job(_FakeSvc())
+    with patch("services.scheduled_jobs.review_backfill.ConfigHandler") as mock_ch:
+        mock_ch.is_auto_update_enabled.return_value = True
+        await job(_FakeSvc())
     submit_kwargs = mock_tm_cls.return_value.submit_task.call_args.kwargs
     assert submit_kwargs["unique_key"] == "review_backfill"
     assert submit_kwargs["cancellable"] is False
+    # D08-03: 回填读日更/补偿同步写入的行情表，必须入同组串行，避免读半成品快照。
+    assert submit_kwargs["exclusive_group"] == EXCLUSIVE_GROUP_MARKET_SYNC
     # D8-05: 任务名/task_type 为 Message 结构化对象（非 I18n.get 预翻译文本），
     # 切换语言后任务中心可重译。
     assert submit_kwargs["task_type"] == Message("task_type_data_sync")
@@ -240,3 +249,36 @@ class TestBuildReviewBackfillJob:
             mock_rm_cls.return_value = mock_rm
             result = await _submit_and_run(job, mock_tm_cls)
         assert "—" not in result
+
+    @pytest.mark.asyncio
+    async def test_job_skips_submission_when_auto_update_disabled(self):
+        """D08-03: 关闭自动更新时不提交回填任务，也不实例化 ReviewManager（不读陈旧/半成品快照）。"""
+        job = build_review_backfill_job()
+        svc = _FakeSvc()
+        with (
+            patch("services.scheduled_jobs.review_backfill.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.review_backfill.ReviewManager") as mock_rm_cls,
+            patch("services.scheduled_jobs.review_backfill.TaskManager") as mock_tm_cls,
+        ):
+            mock_ch.is_auto_update_enabled.return_value = False
+            await job(cast("SchedulerService", svc))
+        mock_tm_cls.return_value.submit_task.assert_not_called()
+        mock_rm_cls.assert_not_called()
+        assert svc.noted_tasks == []
+
+    @pytest.mark.asyncio
+    async def test_job_submits_into_market_sync_group_when_enabled(self):
+        """D08-03: 开启自动更新时提交照旧（unique_key/名称不变），并携带行情同步互斥组。"""
+        job = build_review_backfill_job()
+        with (
+            patch("services.scheduled_jobs.review_backfill.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.review_backfill.ReviewManager") as mock_rm_cls,
+            patch("services.scheduled_jobs.review_backfill.TaskManager") as mock_tm_cls,
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            mock_rm_cls.return_value = _make_mock_rm()
+            result = await _submit_and_run(job, mock_tm_cls)
+        submit_kwargs = mock_tm_cls.return_value.submit_task.call_args.kwargs
+        assert submit_kwargs["unique_key"] == "review_backfill"
+        assert submit_kwargs["exclusive_group"] == EXCLUSIVE_GROUP_MARKET_SYNC
+        assert "T+1 backfilled" in result
