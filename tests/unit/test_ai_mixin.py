@@ -201,6 +201,23 @@ class TestBuildResultRowFailureClassification:
         assert row["confidence"] is None
         assert "仅本地模式下不支持个股深度分析" in row["ai_reason"]
 
+    @pytest.mark.parametrize("status", ["budget_blocked", "policy_blocked", "unavailable"])
+    def test_new_track_explicit_status_not_overwritten_as_failed(self, status):
+        """D6-05/R21: 新链显式枚举状态带 error 字段时不得被覆写为 "failed"。"""
+        res = {
+            "ai_status": status,
+            "score": None,
+            "confidence": None,
+            "conclusion_label": "buy",  # 不应残留：显式状态分支结论不适用
+            "error": "scenario chain reason",
+        }
+        row = AIStrategyMixin._build_result_row(self._row(), res)
+        assert row["ai_status"] == status
+        assert row["ai_score"] is None
+        assert row["confidence"] is None
+        assert row["conclusion_label"] is None
+        assert row["ai_reason"] == "scenario chain reason"
+
 
 class ConcreteStrategy(AIStrategyMixin):
     key = "test_strategy"
@@ -4750,6 +4767,55 @@ class TestRunAiAnalysisConcurrency:
 
         assert result["name"].tolist() == ["S1", "S0", "S2", "S3"]
         assert result["ai_status"].tolist() == ["analyzed", "analyzed", "rejected", "failed"]
+
+    @pytest.mark.asyncio
+    async def test_result_sorted_new_track_explicit_statuses(self):
+        """D6-05: 新链显式枚举状态纳入排序键，按 unsupported → budget_blocked →
+        policy_blocked → unavailable 置于 failed 之后、legacy_stopped 之前。"""
+        s = self._make_strategy()
+        candidates = await self._make_candidates(7)
+        context = self._make_context()
+
+        async def mixed(*args, **kwargs):
+            name = args[0]["name"]
+            if name == "S0":
+                return {"score": 10, "summary": "ok"}  # analyzed
+            if name == "S1":
+                return {"ai_status": "budget_blocked", "score": None, "error": "budget blocked"}
+            if name == "S2":
+                return {"ai_status": "policy_blocked", "score": None, "error": "authorize denied"}
+            if name == "S3":
+                return {"ai_status": "unavailable", "score": None, "error": "no adapter"}
+            if name == "S4":
+                return {"ai_status": "unsupported", "score": None, "error": "local only"}
+            if name == "S5":
+                return {"score": 0, "summary": "veto"}  # rejected
+            raise RuntimeError("boom")  # S6 → failed
+
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch(
+                "strategies.ai_mixin.ConfigHandler.get_ai_max_concurrent_analysis",
+                return_value=2,
+            ),
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai.return_value = mock_ai_instance
+
+            with patch.object(s, "_mixin_analyze_single", mixed):
+                result = await s.run_ai_analysis(candidates, context)
+
+        assert result["name"].tolist() == ["S0", "S5", "S6", "S4", "S1", "S2", "S3"]
+        assert result["ai_status"].tolist() == [
+            "analyzed",
+            "rejected",
+            "failed",
+            "unsupported",
+            "budget_blocked",
+            "policy_blocked",
+            "unavailable",
+        ]
 
     @pytest.mark.asyncio
     async def test_cancelled_error_propagates(self):

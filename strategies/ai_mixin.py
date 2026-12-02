@@ -1307,7 +1307,9 @@ class AIStrategyMixin:
                         "[AIStrategyMixin] cost diff negative (model changed): %s",
                         diff_cost,
                     )
-                if ai_usage_cluster["calls"] > usage_snapshot[0]:
+                # D6-05：新轨用量/成本已由 Executor 账本逐次落账，不再写旧 tracker
+                # （避免双记账 / 封口期噪音）；旧轨维持增量落账。
+                if batch_dispatch is None and ai_usage_cluster["calls"] > usage_snapshot[0]:
                     try:
                         await self._track_cost(
                             diff_cost,
@@ -1443,7 +1445,13 @@ class AIStrategyMixin:
             "rejected": 1,
             "failed": 2,
             "budget_exceeded": 3,
-            "legacy_stopped": 4,
+            # S4 新链显式枚举状态（D6-05）：必须收录，否则排序键为 NaN 落到末尾，
+            # 与既有「未完成」分区次序不一致。
+            "unsupported": 4,
+            "budget_blocked": 5,
+            "policy_blocked": 6,
+            "unavailable": 7,
+            "legacy_stopped": 8,
         }
         order_series = result_df["ai_status"].map(_AI_STATUS_ORDER)
 
@@ -1501,14 +1509,42 @@ class AIStrategyMixin:
             if self._last_stock_agent_batch is not None and _retry_code
             else None
         )
-        # D4-M2: 重试同样必须通过云端/政策/预算 guard——若跳过预算检查，预算上限可被
-        # 点击次数无限突破；跳过 provider 确认则数据可能外发至未授权对象。
-        block_reason = await self._preflight_cloud_call(context)
-        if block_reason is not None:
-            logger.warning("[AIStrategyMixin] retry_single blocked by guard: %s", block_reason)
+        # F04/D6-05：重试与批量同源判定执行轨道——统一调度链 active 且场景路由启用时
+        # 走新轨（候选资格 / 逐次外发授权 / 月度预算门由 Executor 承担），不再套旧链
+        # _preflight_cloud_call 的旧全局 ai_api_key / 旧 AIUsageTracker 门控，否则
+        # 纯新轨用户点击单股重试会被直接拒绝。
+        from core.model_management_types import LegacyDispatchBlockedError  # lazy-import
+        from services.ai_service.scenario_dispatch import resolve_analysis_track  # lazy-import
+
+        retry_dispatch: ScenarioDispatch | None
+        try:
+            retry_dispatch = await resolve_analysis_track()
+        except asyncio.CancelledError:
+            raise
+        except LegacyDispatchBlockedError as e:
+            # 分派/准入明确阻断（draining_stop / refused / read_failed / route_incomplete）：
+            # AI 功能明确不可用——显式失败，不降级伪装成功（R21）。
+            logger.info(
+                "[AIStrategyMixin] retry_single dispatch stopped (admission=%s)",
+                e.admission,
+            )
             if on_card_error:
-                on_card_error(stock_name, I18n.get(block_reason))
+                dispatch_key = (
+                    "ai_dispatch_route_incomplete"
+                    if e.admission == "route_incomplete"
+                    else "ai_legacy_dispatch_stopped"
+                )
+                on_card_error(stock_name, I18n.get(dispatch_key))
             return
+        if retry_dispatch is None:
+            # D4-M2: 旧轨重试同样必须通过云端/政策/预算 guard——若跳过预算检查，预算
+            # 上限可被点击次数无限突破；跳过 provider 确认则数据可能外发至未授权对象。
+            block_reason = await self._preflight_cloud_call(context)
+            if block_reason is not None:
+                logger.warning("[AIStrategyMixin] retry_single blocked by guard: %s", block_reason)
+                if on_card_error:
+                    on_card_error(stock_name, I18n.get(block_reason))
+                return
         # P1-1: retry_single 不调用 on_card_start（避免重复建卡）。
         # 调用方（ScreenerViewModel.retry_single_stock）已先将失败卡复用为占位卡；
         # 重试语义是"更新已有卡"，此处再触发 on_card_start（start_stream_card 追加）
@@ -1586,6 +1622,8 @@ class AIStrategyMixin:
                 # 同一批次内 AI 结论口径漂移）。
                 ui_prompt_override=self._resolve_ui_prompt_override(context),
                 vol_ratio_threshold=context.get("params", {}).get("vol_ratio_threshold", 1.7),
+                # F04/D6-05：重试复用本次轨道判定快照，同请求单轨不混版。
+                scenario_dispatch=retry_dispatch,
                 agent_call=retry_agent_call,
             )
             if res is None:
@@ -1593,9 +1631,11 @@ class AIStrategyMixin:
                     on_card_error(name_str, I18n.get("ai_card_analysis_failed"))
                 return
             result_row = self._attach_stock_agent_call(self._build_result_row(row_data, res), retry_agent_call)
-            # D4-M2: 重试成功同样计入月度成本与不可计价量
+            # D4-M2: 旧轨重试成功同样计入旧 tracker 的月度成本与不可计价量
             # （与 run_ai_analysis 收尾 _track_cost 同口径）。failed 路径不产生有效调用，不计费。
-            if isinstance(res, dict) and res.get("ai_status") != "failed":
+            # D6-05：新轨（retry_dispatch 非 None）的用量与成本已由 Executor 账本逐次
+            # 落账，此处不得再次写入旧 AIUsageTracker（避免双记账 / 封口期噪音）。
+            if retry_dispatch is None and isinstance(res, dict) and res.get("ai_status") != "failed":
                 cluster = {
                     "calls": 0,
                     "tokens": 0,
@@ -1770,14 +1810,22 @@ class AIStrategyMixin:
         if not usage or not isinstance(usage, dict):
             return
         ai_usage_cluster["calls"] += 1
-        ai_usage_cluster["tokens"] += int(usage.get("total_tokens", 0) or 0)
+        # D6-05/R21：新链 usage 可能显式携带 total_tokens=None（上游未报告完整用量）。
+        # 此时不得按 0 累加 token（把「未知」伪装成「零」），仅计数 calls。
+        raw_tokens = usage.get("total_tokens")
+        total_tokens = (
+            int(raw_tokens) if isinstance(raw_tokens, (int, float)) and not isinstance(raw_tokens, bool) else None
+        )
+        if total_tokens is not None:
+            ai_usage_cluster["tokens"] += total_tokens
         cost = res.get("cost")
         if cost is not None and isinstance(cost, (int, float)):
             ai_usage_cluster["cost_cny"] += float(cost)
         else:
             # SEC/R21: 不可计价（cost None / 非数值）必须计数，否则「不可计量」被呈现为「零成本」。
             ai_usage_cluster["unpriced_calls"] += 1
-            ai_usage_cluster["unpriced_tokens"] += int(usage.get("total_tokens", 0) or 0)
+            if total_tokens is not None:
+                ai_usage_cluster["unpriced_tokens"] += total_tokens
             # Mi2（review-pr1073）：model→calls 明细计数（litellm_client result 带 model 键）。
             model = res.get("model")
             if isinstance(model, str) and model:
@@ -1844,6 +1892,9 @@ class AIStrategyMixin:
                                 （ai_status="unsupported"，如仅本地模式下个股深度分析
                                 不可用），ai_score=None，ai_reason 承载能力边界说明
                                 （R21：不把"能力边界不支持"伪装成"失败/无结果"）
+        - ai_status="budget_blocked" / "policy_blocked" / "unavailable": S4 新链候选
+                                预算 / 外发授权 / 可用性拦截的显式枚举状态，原样保留
+                                （R21：不覆写为 "failed"），conclusion_label=None
 
         MAJOR-01（输出契约统一）：额外写入 ``conclusion_label``（模型结论枚举，由
         ``validate_ai_analysis_response`` 规范化）。失败/未打分路径置 None（R21），正常
@@ -1869,17 +1920,22 @@ class AIStrategyMixin:
             row_dict["conclusion_label"] = None
             return row_dict
 
-        # MAJOR-04（review09-24 维度04）：能力边界「不支持」路径（如仅本地模式下个体
-        # 深度分析不可用）由 stock_analysis 显式标记 ai_status="unsupported"。必须先于
-        # 下方 error 字段判定处理，避免把「能力边界不支持」误判为「分析失败」（R21：
-        # 不把已知的能力边界伪装成失败/无结果）。
-        if isinstance(res, dict) and res.get("ai_status") == "unsupported":
-            row_dict["ai_status"] = "unsupported"
-            row_dict["ai_score"] = None
-            row_dict["ai_reason"] = str(res.get("error") or error_reason or "")
-            row_dict["thinking"] = ""
-            row_dict["confidence"] = None
-            return row_dict
+        # MAJOR-04 / D6-05：程序判定的显式枚举状态必须原样保留，不得被下方 error
+        # 字段判定覆写为运行异常 "failed"（R21）：
+        # - unsupported：能力边界（如仅本地模式下个股深度分析不可用）；
+        # - budget_blocked / policy_blocked / unavailable：S4 新链候选预算 / 外发授权 /
+        #   可用性拦截（stock_analysis._scenario_ai_status）。
+        # 这些分支的 score/confidence 均为 None，conclusion_label 不适用 → None。
+        if isinstance(res, dict):
+            explicit_status = res.get("ai_status")
+            if explicit_status in {"unsupported", "budget_blocked", "policy_blocked", "unavailable"}:
+                row_dict["ai_status"] = explicit_status
+                row_dict["ai_score"] = None
+                row_dict["ai_reason"] = str(res.get("error") or error_reason or "")
+                row_dict["thinking"] = ""
+                row_dict["confidence"] = None
+                row_dict["conclusion_label"] = None
+                return row_dict
 
         # 失败 dict 路径（stock_analysis 失败分支返回）：显式标记 ai_status="failed"
         # 或携带 error 字段（如 "All LLM providers unavailable" / "Analysis timeout"）。

@@ -15,6 +15,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pandas as pd
 import pytest
 
+from core.i18n import I18n
+from core.model_management_types import LegacyDispatchBlockedError
 from strategies.ai_mixin import AIStrategyMixin, PreFetchedContext
 
 pytestmark = pytest.mark.unit
@@ -143,6 +145,61 @@ class TestRetrySingleNoCachedState:
         context = {}
 
         await s.retry_single("贵州茅台", context)
+
+
+class TestRetrySingleTrackDispatch:
+    """D6-05: retry_single 与批量同源判定轨道，纯新轨用户不再被旧门控拒绝。"""
+
+    @pytest.mark.asyncio
+    async def test_new_track_skips_legacy_preflight_and_uses_dispatch(self):
+        s = ConcreteStrategy()
+        s._last_candidates_df = _make_candidates_df()
+        s._last_prefetched = _make_prefetched()
+        on_result = MagicMock()
+        context = {"on_result": on_result, "data_processor": MagicMock()}
+        dispatch = MagicMock(name="scenario_dispatch")
+        analyze = AsyncMock(return_value={"score": 70, "summary": "ok"})
+
+        with (
+            patch(
+                "services.ai_service.scenario_dispatch.resolve_analysis_track",
+                new=AsyncMock(return_value=dispatch),
+            ),
+            patch.object(s, "_preflight_cloud_call", new=AsyncMock(return_value="blocked")) as preflight,
+            patch("strategies.ai_mixin.AIService"),
+            patch.object(s, "_mixin_analyze_single", new=analyze),
+        ):
+            await s.retry_single("贵州茅台", context)
+
+        # 新轨：不套旧链 guard，且把冻结快照透传给单股分析。
+        preflight.assert_not_awaited()
+        assert analyze.call_args.kwargs["scenario_dispatch"] is dispatch
+        emitted_row = on_result.call_args.args[0]
+        assert emitted_row["name"] == "贵州茅台"
+        assert emitted_row["ai_status"] == "analyzed"
+        assert emitted_row["ai_score"] == 70
+
+    @pytest.mark.asyncio
+    async def test_dispatch_blocked_calls_on_card_error_without_analysis(self):
+        s = ConcreteStrategy()
+        s._last_candidates_df = _make_candidates_df()
+        s._last_prefetched = _make_prefetched()
+        on_card_error = MagicMock()
+        context = {"on_card_error": on_card_error, "data_processor": MagicMock()}
+        analyze = AsyncMock()
+
+        with (
+            patch(
+                "services.ai_service.scenario_dispatch.resolve_analysis_track",
+                new=AsyncMock(side_effect=LegacyDispatchBlockedError("refused")),
+            ),
+            patch("strategies.ai_mixin.AIService"),
+            patch.object(s, "_mixin_analyze_single", new=analyze),
+        ):
+            await s.retry_single("贵州茅台", context)
+
+        analyze.assert_not_awaited()
+        on_card_error.assert_called_once_with("贵州茅台", I18n.get("ai_legacy_dispatch_stopped"))
 
 
 class TestRetrySingleStockNotFound:

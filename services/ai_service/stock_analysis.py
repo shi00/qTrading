@@ -22,8 +22,9 @@ import os
 import re
 import uuid
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING, cast
+from collections.abc import Awaitable, Callable, Mapping
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import pandas as pd
@@ -33,8 +34,11 @@ from core.model_management_types import (
     AdapterResponse,
     InferenceRequest,
     ModelOutputValidationError,
+    NormalizedLLMUsage,
+    ScenarioExecutionResult,
     ValidatedBusinessOutput,
 )
+from services.ai_service.connection_pricing import compute_cost_cny, pricing_from_metadata
 from services.ai_service.labels import filter_available_labels
 from services.ai_service.litellm_client import AIServiceUnavailableError, DEFAULT_ANALYSIS_TIMEOUT
 from services.ai_service.output import (
@@ -111,6 +115,41 @@ def _scenario_ai_status(reason: str) -> str:
     if any(marker in reason for marker in _UNAVAILABLE_REASON_MARKERS):
         return "unavailable"
     return "failed"
+
+
+def _scenario_usage_cost(
+    exec_result: ScenarioExecutionResult,
+    meta: Mapping[str, Any],
+) -> tuple[dict[str, int | None] | None, float | None]:
+    """新链成功结果的用量/费用摘要（D6-05），供 ``_accumulate_usage`` / UI 汇总。
+
+    - token：按 Executor 报告的**真实** usage 汇总（input_total + output）；任一分量
+      未报告 → ``total_tokens=None``（R21：未知不伪装为 0）；
+    - 费用：按执行侧冻结计价快照（``meta["pricing"]``，F17）与真实 usage 计算；
+      计价快照 / 单价 / 用量任一未知 → ``None``（未知费用不得填 0）；encoder 计价
+      连接取 ``meta["encoder_input_tokens"]``（真实报告值，缺失保持未知）。
+    """
+    usages = [u for u in (exec_result.actual_usage or ()) if isinstance(u, NormalizedLLMUsage)]
+    if not usages:
+        return None, None
+    total_tokens: int | None = 0
+    for usage in usages:
+        if usage.input_total_tokens is None or usage.output_tokens is None:
+            total_tokens = None
+            break
+        total_tokens += usage.input_total_tokens + usage.output_tokens
+    pricing = pricing_from_metadata(meta.get("pricing"))
+    raw_encoder_tokens = meta.get("encoder_input_tokens")
+    encoder_tokens = (
+        raw_encoder_tokens if isinstance(raw_encoder_tokens, int) and not isinstance(raw_encoder_tokens, bool) else None
+    )
+    costs: list[Decimal] = []
+    for usage in usages:
+        raw_cost = compute_cost_cny(pricing, usage, encoder_input_tokens=encoder_tokens)
+        if raw_cost is None:
+            return {"total_tokens": total_tokens}, None
+        costs.append(Decimal(raw_cost))
+    return {"total_tokens": total_tokens}, float(sum(costs, Decimal("0")))
 
 
 def _validate_analysis_output(response: AdapterResponse) -> ValidatedBusinessOutput:
@@ -1079,6 +1118,11 @@ class StockAnalysisService:
             "succeeded",
             agent_call=agent_call,
         )
+        # D6-05：回填展示用真实用量/费用（未知费用保持 None，R21 不伪装为 0）。
+        usage_summary, cost_cny = _scenario_usage_cost(exec_result, meta)
+        if usage_summary is not None:
+            output["usage"] = usage_summary
+            output["cost"] = cost_cny
         logger.debug(
             "[AIService] Analyze | Scenario ✅ score=%s conf=%s model=%s",
             output.get("score"),
@@ -1092,7 +1136,7 @@ class StockAnalysisService:
         invocation_id: str,
         dispatch: ScenarioDispatch,
         connection_id: str | None,
-        meta: dict | None,
+        meta: Mapping[str, Any] | None,
         usage_status: str,
         ai_status: str,
         *,
