@@ -941,11 +941,62 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
     )
 
     # --- SEC-03 第二步: 「数据出口」审计面板 (今日/本月按目的地聚合 + 会话指示) ---
-    # UIV-AI-01 (R21): loaded=False（初始未加载 / 读取失败）时审计状态未核实，
-    # 显示「未检查」提示而非空态文案与确定的零计数，避免用户把未核实状态误读为
-    # 「暂无外发」；仅 loaded=True 时才依据 rows 呈现真实空表或聚合表。
-    def _build_egress_table(dest_rows: Sequence[EgressAggRow], loaded: bool) -> ft.DataTable | ft.Column:
-        """构造今日/本月聚合表; 空 rows 时以空态文案替代表格。"""
+    # UIV-AI-01 + D8-07 (R21): 审计状态未核实（初始未加载 / 读取失败）或读取不完整
+    # （OSError / 损坏行）时，不得显示「暂无外发记录」或确定的零计数；仅完整扫描且
+    # 无记录时才呈现真实空态。分档计数单独展示，failed/cancelled 不混入成功外发。
+    def _egress_degraded_notices(*, degraded: bool, io_error: bool, corrupt_lines: int) -> list[ft.Control]:
+        """读取不完整提示（D8-07）：明确告知统计不可作为「零外发」依据。"""
+        if not degraded:
+            return []
+        notices: list[ft.Control] = []
+        if io_error:
+            notices.append(
+                ft.Text(
+                    I18n.get("egress_degraded_io"),
+                    size=AppStyles.FONT_SIZE_BODY_SM,
+                    color=AppColors.WARNING,
+                )
+            )
+        if corrupt_lines > 0:
+            notices.append(
+                ft.Text(
+                    I18n.get("egress_degraded_corrupt").format(count=corrupt_lines),
+                    size=AppStyles.FONT_SIZE_BODY_SM,
+                    color=AppColors.WARNING,
+                )
+            )
+        if not notices:
+            # 防御：degraded 但无具体原因码时仍不得静默当完整
+            notices.append(
+                ft.Text(
+                    I18n.get("egress_degraded_incomplete"),
+                    size=AppStyles.FONT_SIZE_BODY_SM,
+                    color=AppColors.WARNING,
+                )
+            )
+        return notices
+
+    def _build_egress_table(
+        dest_rows: Sequence[EgressAggRow],
+        *,
+        loaded: bool,
+        load_error: bool,
+        degraded: bool,
+        io_error: bool,
+        corrupt_lines: int,
+    ) -> ft.DataTable | ft.Column:
+        """构造今日/本月分档聚合表；空 rows 时按读取健康状态呈现空态/异常提示。"""
+        if load_error:
+            return ft.Column(
+                [
+                    ft.Text(
+                        I18n.get("egress_read_failed"),
+                        size=AppStyles.FONT_SIZE_BODY_SM,
+                        color=AppColors.WARNING,
+                    ),
+                ],
+                spacing=4,
+            )
         if not loaded:
             return ft.Column(
                 [
@@ -957,7 +1008,10 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
                 ],
                 spacing=4,
             )
+        notices = _egress_degraded_notices(degraded=degraded, io_error=io_error, corrupt_lines=corrupt_lines)
         if not dest_rows:
+            if notices:
+                return ft.Column(notices, spacing=4)
             return ft.Column(
                 [
                     ft.Text(
@@ -970,20 +1024,26 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
             )
         columns = [
             ft.DataColumn(label=ft.Text(I18n.get("egress_dest_col"))),
-            ft.DataColumn(label=ft.Text(I18n.get("egress_count_col")), numeric=True),
+            ft.DataColumn(label=ft.Text(I18n.get("egress_sent_col")), numeric=True),
+            ft.DataColumn(label=ft.Text(I18n.get("egress_unsent_col")), numeric=True),
+            ft.DataColumn(label=ft.Text(I18n.get("egress_unconfirmed_col")), numeric=True),
+            ft.DataColumn(label=ft.Text(I18n.get("egress_legacy_col")), numeric=True),
             ft.DataColumn(label=ft.Text(I18n.get("egress_bytes_col")), numeric=True),
         ]
         rows = [
             ft.DataRow(
                 cells=[
                     ft.DataCell(ft.Text(r.destination, size=AppStyles.FONT_SIZE_BODY_SM)),
-                    ft.DataCell(ft.Text(str(r.count), size=AppStyles.FONT_SIZE_BODY_SM)),
+                    ft.DataCell(ft.Text(str(r.sent_count), size=AppStyles.FONT_SIZE_BODY_SM)),
+                    ft.DataCell(ft.Text(str(r.unsent_count), size=AppStyles.FONT_SIZE_BODY_SM)),
+                    ft.DataCell(ft.Text(str(r.unconfirmed_count), size=AppStyles.FONT_SIZE_BODY_SM)),
+                    ft.DataCell(ft.Text(str(r.legacy_unknown_count), size=AppStyles.FONT_SIZE_BODY_SM)),
                     ft.DataCell(ft.Text(_format_bytes(r.payload_size_bytes), size=AppStyles.FONT_SIZE_BODY_SM)),
                 ],
             )
             for r in dest_rows
         ]
-        return ft.DataTable(
+        table = ft.DataTable(
             columns=columns,
             rows=rows,
             heading_row_color=AppColors.TABLE_HEADER_BG,
@@ -991,14 +1051,24 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
             border=ft.Border.all(1, AppColors.DIVIDER),
             vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
         )
+        if notices:
+            return ft.Column([*notices, table], spacing=4)
+        return table
 
-    # UIV-AI-01 (R21): 会话计数同按 loaded 分流——未核实时不呈现确定的零计数。
+    # UIV-AI-01 + D8-07 (R21): 会话计数按加载/读取健康状态分流；未核实或读取失败
+    # 不呈现确定的零计数，读取不完整时显式提示统计不完整。
     egress_loaded = egress_state.loaded
-    egress_session_text = (
-        I18n.get("ds_not_checked")
-        if not egress_loaded
-        else I18n.get("egress_session_indicator").format(count=egress_state.session_count)
-    )
+    egress_load_error = egress_state.load_error
+    if egress_load_error:
+        egress_session_text = I18n.get("egress_read_failed")
+    elif not egress_loaded:
+        egress_session_text = I18n.get("ds_not_checked")
+    else:
+        egress_session_text = I18n.get("egress_session_breakdown").format(
+            sent=egress_state.session_sent,
+            unsent=egress_state.session_unsent,
+            unconfirmed=egress_state.session_unconfirmed,
+        )
     card_egress = DashboardCard(
         content=ft.Column(
             [
@@ -1017,7 +1087,11 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
                 ft.Text(
                     egress_session_text,
                     size=AppStyles.FONT_SIZE_BODY_SM,
-                    color=AppColors.WARNING if not egress_loaded else AppColors.TEXT_PRIMARY,
+                    color=(
+                        AppColors.WARNING
+                        if (not egress_loaded or egress_load_error or egress_state.degraded)
+                        else AppColors.TEXT_PRIMARY
+                    ),
                     weight=ft.FontWeight.BOLD,
                 ),
                 ft.Divider(height=20, color=AppColors.BORDER),
@@ -1027,7 +1101,14 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
                     weight=ft.FontWeight.BOLD,
                     color=AppColors.TEXT_PRIMARY,
                 ),
-                _build_egress_table(egress_state.today_rows, egress_loaded),
+                _build_egress_table(
+                    egress_state.today_rows,
+                    loaded=egress_loaded,
+                    load_error=egress_load_error,
+                    degraded=egress_state.degraded,
+                    io_error=egress_state.io_error,
+                    corrupt_lines=egress_state.corrupt_lines,
+                ),
                 ft.Divider(height=20, color=AppColors.BORDER),
                 ft.Text(
                     I18n.get("egress_month_section"),
@@ -1035,7 +1116,14 @@ def AIBrainTab(show_snack_callback: Callable) -> ft.Container:
                     weight=ft.FontWeight.BOLD,
                     color=AppColors.TEXT_PRIMARY,
                 ),
-                _build_egress_table(egress_state.month_rows, egress_loaded),
+                _build_egress_table(
+                    egress_state.month_rows,
+                    loaded=egress_loaded,
+                    load_error=egress_load_error,
+                    degraded=egress_state.degraded,
+                    io_error=egress_state.io_error,
+                    corrupt_lines=egress_state.corrupt_lines,
+                ),
             ],
             spacing=8,
         ),

@@ -1436,11 +1436,12 @@ class TestLocalOnlySwitchAccessibility:
 
 
 class TestEgressPanelLoadedBranches:
-    """UIV-AI-01 (R21): 数据出口面板 loaded 分流。
+    """UIV-AI-01 + D8-07 (R21): 数据出口面板加载/降级分流。
 
-    loaded=False（初始未加载 / 读取失败——View 视角同态）不得呈现确定的零计数
-    或「暂无外发记录」空态文案，应显示「未检查」（ds_not_checked）；
-    loaded=True 才依据 rows / session_count 呈现真实空表、事实 0 次或聚合表。
+    loaded=False（初始未加载）显示「未检查」（ds_not_checked）；读取抛异常
+    （load_error=True）显示读取失败；二者均不得呈现确定的零计数或「暂无外发记录」。
+    loaded=True 且 degraded=True（IO 异常/损坏行）必须显示显式不完整提示，不得空态；
+    仅完整扫描（loaded=True, degraded=False）才依据分档 rows / 会话分档呈现空表或聚合表。
     """
 
     @staticmethod
@@ -1457,13 +1458,25 @@ class TestEgressPanelLoadedBranches:
         loaded: bool,
         today_rows: tuple = (),
         month_rows: tuple = (),
-        session_count: int = 0,
+        session_sent: int = 0,
+        session_unsent: int = 0,
+        session_unconfirmed: int = 0,
+        degraded: bool = False,
+        io_error: bool = False,
+        corrupt_lines: int = 0,
+        load_error: bool = False,
     ) -> None:
         state = env["fake_egress_vm"].state
         state.loaded = loaded
         state.today_rows = today_rows
         state.month_rows = month_rows
-        state.session_count = session_count
+        state.session_sent = session_sent
+        state.session_unsent = session_unsent
+        state.session_unconfirmed = session_unconfirmed
+        state.degraded = degraded
+        state.io_error = io_error
+        state.corrupt_lines = corrupt_lines
+        state.load_error = load_error
 
     def _rerender_with_egress_state(self, env: dict, **state_kwargs: Any) -> None:
         # _FakeVM.state 为同一 NonCallableMagicMock 实例（set_state 等值跳过调度），
@@ -1473,75 +1486,136 @@ class TestEgressPanelLoadedBranches:
         env["result"] = render_once(env["component"])
 
     def test_not_loaded_shows_not_checked_no_zero_count(self, ai_brain_tab_env) -> None:
-        """loaded=False（初始未加载 / 读取失败）→「未检查」×3；无空态文案、无确定计数。"""
+        """loaded=False 且未发生读取错误 →「未检查」×3；无空态文案、无确定计数。"""
         env = ai_brain_tab_env
         self._rerender_with_egress_state(env, loaded=False)
 
         values = self._text_values(env)
         assert values.count("i18n[ds_not_checked]") >= 3, "今日/本月表格区与会话计数行均应显示未检查"
         assert "i18n[egress_empty]" not in values, "未核实时不得显示「暂无外发记录」空态文案"
-        assert "i18n[egress_session_indicator]" not in values, "未核实时不得显示确定的会话计数"
+        assert "i18n[egress_session_breakdown]" not in values, "未核实时不得显示确定的会话计数"
+        assert "i18n[egress_read_failed]" not in values, "未尝试读取时不应显示读取失败"
+
+    def test_load_error_shows_read_failed_not_empty(self, ai_brain_tab_env) -> None:
+        """D8-07/R21：读取失败不得渲染为「暂无外发记录」或确定的零计数。"""
+        env = ai_brain_tab_env
+        self._rerender_with_egress_state(env, loaded=False, load_error=True)
+
+        values = self._text_values(env)
+        assert "i18n[egress_read_failed]" in values
+        assert "i18n[egress_empty]" not in values
+        assert "i18n[egress_session_breakdown]" not in values
+        assert "i18n[ds_not_checked]" not in values
 
     def test_loaded_empty_rows_shows_empty_state_and_real_count(self, ai_brain_tab_env) -> None:
-        """loaded=True + 空 rows + count=3 → 真实空态（egress_empty）+ 真实会话计数。"""
+        """loaded=True + 空 rows + 真实会话分档 → 空态文案 + 分档计数。"""
         env = ai_brain_tab_env
-        self._rerender_with_egress_state(env, loaded=True, session_count=3)
+        self._rerender_with_egress_state(env, loaded=True, session_sent=3, session_unconfirmed=1)
 
         values = self._text_values(env)
         assert "i18n[egress_empty]" in values, "已加载且真实空表应显示空态文案"
-        assert "i18n[egress_session_indicator]" in values, "已加载时应显示真实会话计数"
+        assert "i18n[egress_session_breakdown]" in values, "已加载时应显示真实会话分档"
         assert "i18n[ds_not_checked]" not in values, "已加载后不应再显示未检查"
 
     def test_loaded_zero_session_count_is_factual_zero(self, ai_brain_tab_env) -> None:
-        """loaded=True + 空 rows + count=0 → 事实零可如实呈现（R21 允许已核实的 0）。"""
+        """loaded=True + 空 rows + 全零 → 事实零可如实呈现（R21 允许已核实的 0）。"""
         env = ai_brain_tab_env
-        self._rerender_with_egress_state(env, loaded=True, session_count=0)
+        self._rerender_with_egress_state(env, loaded=True)
 
         values = self._text_values(env)
         assert "i18n[egress_empty]" in values
-        assert "i18n[egress_session_indicator]" in values
+        assert "i18n[egress_session_breakdown]" in values
+
+    def test_degraded_io_hides_empty_state(self, ai_brain_tab_env) -> None:
+        """D8-07/R21：IO 读取降级 + 无行 → 显示读取异常，禁止显示「暂无外发记录」。"""
+        env = ai_brain_tab_env
+        self._rerender_with_egress_state(env, loaded=True, degraded=True, io_error=True)
+
+        values = self._text_values(env)
+        assert "i18n[egress_degraded_io]" in values
+        assert "i18n[egress_empty]" not in values, "读取故障不得伪装为零外发"
+
+    def test_degraded_corrupt_lines_warns_incomplete(self, ai_brain_tab_env) -> None:
+        """D8-07：损坏行 → 显式不完整提示（保留已解析部分，但不宣称完整）。"""
+        env = ai_brain_tab_env
+        self._rerender_with_egress_state(env, loaded=True, degraded=True, corrupt_lines=3)
+
+        values = self._text_values(env)
+        assert "i18n[egress_degraded_corrupt]" in values
+        assert "i18n[egress_empty]" not in values
 
     def test_loaded_with_rows_shows_aggregate_table(self, ai_brain_tab_env) -> None:
-        """loaded=True + 非空 rows → DataTable 聚合表（含目的地行文本）。"""
+        """loaded=True + 非空 rows → DataTable 聚合表（含分档列与目的地行文本）。"""
         from ui.viewmodels.egress_audit_view_model import EgressAggRow
 
         env = ai_brain_tab_env
         self._rerender_with_egress_state(
             env,
             loaded=True,
-            today_rows=(EgressAggRow(destination="llm:model-a", count=2, payload_size_bytes=1024),),
-            session_count=2,
+            today_rows=(
+                EgressAggRow(
+                    destination="llm:model-a",
+                    sent_count=2,
+                    unsent_count=0,
+                    unconfirmed_count=1,
+                    legacy_unknown_count=0,
+                    payload_size_bytes=1024,
+                ),
+            ),
+            session_sent=2,
+            session_unconfirmed=1,
         )
 
         tables = [c for c in _walk_all_controls(env["result"]) if isinstance(c, ft.DataTable)]
         assert len(tables) >= 1, "已加载且非空 rows 应渲染聚合表"
-        assert "i18n[ds_not_checked]" not in self._text_values(env)
+        values = self._text_values(env)
+        assert "i18n[ds_not_checked]" not in values
+        header_values: list[str] = []
+        for table in tables:
+            for column in table.columns:
+                label = column.label
+                if isinstance(label, ft.Text) and isinstance(label.value, str):
+                    header_values.append(label.value)
+        for key in ("egress_sent_col", "egress_unsent_col", "egress_unconfirmed_col", "egress_legacy_col"):
+            assert f"i18n[{key}]" in header_values, f"聚合表应展示分档列 {key}"
 
     def test_reload_success_after_failure_shows_table(self, ai_brain_tab_env) -> None:
-        """失败后成功重试：loaded False→True → 聚合表替换「未检查」，会话计数恢复。"""
+        """失败后成功重试：load_error/loaded 分流 → 聚合表替换失败态，会话分档恢复。"""
         from ui.viewmodels.egress_audit_view_model import EgressAggRow
 
         env = ai_brain_tab_env
-        self._rerender_with_egress_state(env, loaded=False)
-        assert "i18n[ds_not_checked]" in self._text_values(env)
+        self._rerender_with_egress_state(env, loaded=False, load_error=True)
+        assert "i18n[egress_read_failed]" in self._text_values(env)
 
         self._rerender_with_egress_state(
             env,
             loaded=True,
-            today_rows=(EgressAggRow(destination="llm:model-b", count=1, payload_size_bytes=512),),
-            session_count=1,
+            today_rows=(
+                EgressAggRow(
+                    destination="llm:model-b",
+                    sent_count=1,
+                    unsent_count=0,
+                    unconfirmed_count=0,
+                    legacy_unknown_count=0,
+                    payload_size_bytes=512,
+                ),
+            ),
+            session_sent=1,
         )
         values = self._text_values(env)
         tables = [c for c in _walk_all_controls(env["result"]) if isinstance(c, ft.DataTable)]
         assert len(tables) >= 1
-        assert "i18n[ds_not_checked]" not in values
-        assert "i18n[egress_session_indicator]" in values
+        assert "i18n[egress_read_failed]" not in values
+        assert "i18n[egress_session_breakdown]" in values
 
-    def test_source_branches_on_loaded(self) -> None:
-        """契约守护：源码按 egress_state.loaded 分流并消费 ds_not_checked。"""
+    def test_source_branches_on_loaded_and_degraded(self) -> None:
+        """契约守护：源码按 loaded / degraded 分流并消费显式降级文案。"""
         source = _read_source()
         assert "egress_state.loaded" in source, "egress 面板必须消费 state.loaded 分支"
+        assert "egress_state.degraded" in source, "egress 面板必须消费 state.degraded 分支"
         assert 'I18n.get("ds_not_checked")' in source, "未核实态文案必须复用既有 i18n key"
+        assert 'I18n.get("egress_degraded_io")' in source
+        assert 'I18n.get("egress_degraded_corrupt")' in source
 
 
 # ============================================================================

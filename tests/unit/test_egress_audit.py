@@ -1,14 +1,16 @@
 """utils/egress_audit.py 单测 (SEC-03 数据出口集中审计).
 
-覆盖 (design §4):
+覆盖 (design §4 + D8-07):
 1. record 字段构造 / JSONL 落盘格式
 2. 今日/本月聚合 = 文件唯一事实源, 无双重计数 (多条 record 后聚合 = 文件全量)
-3. 会话计数单调 (进程内内存, 不受 deque maxlen 影响)
-4. 落盘失败降级 (会话计数仍 +1, 聚合低估, 不抛异常)
-5. 单例重置 (会话计数/缓冲清空; 落盘路径 override 保留)
-6. 并发追加无交错 (单例写锁)
-7. recent(N) 缓冲 maxlen 截断
-8. add_listener 订阅/退订 + 回调隔离
+3. 会话计数只计确认成功 (sent), 未出站/未确证分档单列
+4. 聚合按 status 分档: sent / 未出站 / 出站未确证 / 存量无 status 兼容
+5. 文件不存在 = 合法零记录; OSError/损坏行 = 显式 degraded, 不伪装为零
+6. 落盘失败降级 (会话计数仍 +1, 聚合低估, 不抛异常)
+7. 单例重置 (会话计数/缓冲清空; 落盘路径 override 保留)
+8. 并发追加无交错 (单例写锁)
+9. recent(N) 缓冲 maxlen 截断
+10. add_listener 订阅/退订 + 回调隔离
 """
 
 from __future__ import annotations
@@ -91,8 +93,59 @@ class TestRecordAndJsonl:
 
 
 # ============================================================================
-# 聚合 = 文件唯一事实源, 无双重计数
+# 会话计数语义：只有确认成功（sent）计入「外发次数」
 # ============================================================================
+
+
+class TestSessionCountSemantics:
+    async def test_session_count_only_confirmed_sent(self, _tmp_egress_path) -> None:
+        """D8-07: failed/cancelled 不混入「外发次数」；未确证出站单列（R21）。"""
+        audit = EgressAudit()
+        await audit.record(destination="llm:a/b", category="analysis", item_count=1, payload_size_bytes=10)
+        await audit.record(
+            destination="llm:a/b",
+            category="analysis",
+            item_count=1,
+            payload_size_bytes=10,
+            status="failed",
+            error_category="timeout",
+        )
+        await audit.record(
+            destination="llm:a/b",
+            category="analysis",
+            item_count=1,
+            payload_size_bytes=10,
+            status="cancelled",
+            error_category="cancelled",
+        )
+
+        assert audit.get_session_egress_count() == 1
+        breakdown = audit.get_session_breakdown()
+        assert (breakdown.sent, breakdown.unsent, breakdown.unconfirmed) == (1, 0, 2)
+
+    async def test_session_unsent_bucket_for_explicit_local_block(self, _tmp_egress_path) -> None:
+        """仅显式本地拦截分类码计入「未出站」；其余 failed 保守归入「未确证」。"""
+        audit = EgressAudit()
+        await audit.record(
+            destination="llm:a/b",
+            category="analysis",
+            item_count=1,
+            payload_size_bytes=10,
+            status="failed",
+            error_category="local_blocked",
+        )
+        breakdown = audit.get_session_breakdown()
+        assert (breakdown.sent, breakdown.unsent, breakdown.unconfirmed) == (0, 1, 0)
+        assert audit.get_session_egress_count() == 0
+
+
+# ============================================================================
+# 聚合 = 文件唯一事实源, 无双重计数 + status 分档
+# ============================================================================
+
+
+def _write_jsonl(path, lines: list[str]) -> None:
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 class TestAggregatesNoDoubleCount:
@@ -105,53 +158,63 @@ class TestAggregatesNoDoubleCount:
             )
         await audit.record(destination="llm:qwen/qwen-max", category="news", item_count=1, payload_size_bytes=50)
 
-        today_map, month_map = await audit.get_aggregates()
-        assert today_map["llm:deepseek/deepseek-chat"] == (3, 300)
-        assert today_map["llm:qwen/qwen-max"] == (1, 50)
-        assert month_map["llm:deepseek/deepseek-chat"] == (3, 300)
-
-    async def test_aggregates_ignore_failed_status(self, _tmp_egress_path) -> None:
-        """聚合统计所有落盘记录 (含 failed) — 元数据审计是'外发尝试'的全景."""
-        audit = EgressAudit()
-        await audit.record(
-            destination="llm:a/b", category="analysis", item_count=1, payload_size_bytes=10, status="failed"
+        result = await audit.get_aggregates()
+        assert result.degraded is False
+        deepseek = result.today["llm:deepseek/deepseek-chat"]
+        assert (deepseek.sent_count, deepseek.payload_size_bytes) == (3, 300)
+        assert (result.today["llm:qwen/qwen-max"].sent_count, result.today["llm:qwen/qwen-max"].payload_size_bytes) == (
+            1,
+            50,
         )
-        today_map, _ = await audit.get_aggregates()
-        assert today_map["llm:a/b"] == (1, 10)
+        assert result.month["llm:deepseek/deepseek-chat"].sent_count == 3
 
     async def test_aggregates_empty_when_no_file(self, _tmp_egress_path) -> None:
-        today_map, month_map = await EgressAudit().get_aggregates()
-        assert today_map == {}
-        assert month_map == {}
+        """文件尚未创建 = 合法零记录（非 degraded）。"""
+        result = await EgressAudit().get_aggregates()
+        assert result.today == {}
+        assert result.month == {}
+        assert result.degraded is False
+        assert result.io_error is False
+        assert result.corrupt_lines == 0
 
     async def test_aggregates_ignore_corrupt_lines(self, _tmp_egress_path) -> None:
         path = _tmp_egress_path / "egress_audit.jsonl"
         ts = get_now().date().isoformat()  # 须为今天 (CST get_now, 与生产 today 前缀一致)
-        path.write_text(
-            f'{{"timestamp": "{ts}T00:00:00", "destination": "llm:ok/ok"}}\nnot-json-line\n', encoding="utf-8"
+        _write_jsonl(
+            path,
+            [
+                json.dumps({"timestamp": f"{ts}T00:00:00", "destination": "llm:ok/ok", "status": "sent"}),
+                "not-json-line",
+            ],
         )
-        today_map, _ = await EgressAudit().get_aggregates()
-        assert today_map == {"llm:ok/ok": (1, 0)}
+        result = await EgressAudit().get_aggregates()
+        assert result.today["llm:ok/ok"].sent_count == 1
+        assert result.degraded is True
+        assert result.corrupt_lines == 1
+        assert result.io_error is False
 
     async def test_aggregates_skip_non_object_json_lines(self, _tmp_egress_path, caplog) -> None:
         """合法非对象 JSON（[]/null/数字/字符串）与半行只跳过，不清空有效聚合（D20-002）。"""
         path = _tmp_egress_path / "egress_audit.jsonl"
         ts = get_now().date().isoformat()
         valid = json.dumps(
-            {"timestamp": f"{ts}T00:00:00", "destination": "llm:ok/ok", "payload_size_bytes": 7},
+            {"timestamp": f"{ts}T00:00:00", "destination": "llm:ok/ok", "payload_size_bytes": 7, "status": "sent"},
             ensure_ascii=False,
         )
-        path.write_text(
-            "\n".join([valid, "[]", "null", "123", '"a string"', "[]", valid, '{"timestamp": "2026-']) + "\n",
-            encoding="utf-8",
+        _write_jsonl(
+            path,
+            [valid, "[]", "null", "123", '"a string"', "[]", valid, '{"timestamp": "2026-'],
         )
 
         with caplog.at_level(logging.WARNING, logger="utils.egress_audit"):
-            today_map, month_map = await EgressAudit().get_aggregates()
+            result = await EgressAudit().get_aggregates()
 
         # 有效行（损坏行前后各一条）全部保留，计数与字节数不被清空
-        assert today_map == {"llm:ok/ok": (2, 14)}
-        assert month_map == {"llm:ok/ok": (2, 14)}
+        assert (result.today["llm:ok/ok"].sent_count, result.today["llm:ok/ok"].payload_size_bytes) == (2, 14)
+        assert result.month["llm:ok/ok"].sent_count == 2
+        # 损坏行 → 显式 degraded（D8-07：不得把不完整统计伪装为完整）
+        assert result.degraded is True
+        assert result.corrupt_lines == 6
         messages = [r.getMessage() for r in caplog.records if r.name == "utils.egress_audit"]
         assert any("skipped 6 corrupt JSONL line(s)" in m for m in messages)
         # R9: 受控损坏计数不携带行内容/目的地
@@ -162,22 +225,143 @@ class TestAggregatesNoDoubleCount:
         path = _tmp_egress_path / "egress_audit.jsonl"
         ts = get_now().date().isoformat()
         lines = [
-            json.dumps({"timestamp": f"{ts}T01:00:00", "destination": "llm:ok/ok", "payload_size_bytes": 5}),
+            json.dumps(
+                {"timestamp": f"{ts}T01:00:00", "destination": "llm:ok/ok", "payload_size_bytes": 5, "status": "sent"}
+            ),
             json.dumps({"timestamp": f"{ts}T01:00:01", "destination": "llm:bad/payload", "payload_size_bytes": "abc"}),
             json.dumps({"timestamp": f"{ts}T01:00:02", "destination": 12345, "payload_size_bytes": 1}),
             json.dumps({"timestamp": 20260101, "destination": "llm:bad/ts", "payload_size_bytes": 1}),
             json.dumps({"timestamp": f"{ts}T01:00:03", "destination": "", "payload_size_bytes": 1}),
-            json.dumps({"timestamp": f"{ts}T01:00:04", "destination": "llm:ok/ok", "payload_size_bytes": 5}),
+            json.dumps(
+                {"timestamp": f"{ts}T01:00:04", "destination": "llm:ok/ok", "payload_size_bytes": 5, "status": "sent"}
+            ),
         ]
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _write_jsonl(path, lines)
 
-        today_map, _ = await EgressAudit().get_aggregates()
+        result = await EgressAudit().get_aggregates()
 
-        assert today_map == {"llm:ok/ok": (2, 10)}
+        assert (result.today["llm:ok/ok"].sent_count, result.today["llm:ok/ok"].payload_size_bytes) == (2, 10)
+        assert result.corrupt_lines == 4
+        assert result.degraded is True
 
     async def test_aggregates_empty_file_returns_empty_maps(self, _tmp_egress_path) -> None:
         (_tmp_egress_path / "egress_audit.jsonl").write_text("", encoding="utf-8")
-        assert await EgressAudit().get_aggregates() == ({}, {})
+        result = await EgressAudit().get_aggregates()
+        assert (result.today, result.month) == ({}, {})
+        assert result.degraded is False
+
+
+class TestAggregateStatusBuckets:
+    async def test_tiers_split_sent_failed_cancelled(self, _tmp_egress_path) -> None:
+        """sent / 未出站 / 出站未确证 三档分别计数（D8-07）。"""
+        path = _tmp_egress_path / "egress_audit.jsonl"
+        ts = get_now().date().isoformat()
+
+        def line(status: str | None, error_category: str | None, payload: int) -> str:
+            obj: dict = {
+                "timestamp": f"{ts}T00:00:00",
+                "destination": "llm:a/b",
+                "payload_size_bytes": payload,
+            }
+            if status is not None:
+                obj["status"] = status
+            if error_category is not None:
+                obj["error_category"] = error_category
+            return json.dumps(obj)
+
+        _write_jsonl(
+            path,
+            [
+                line("sent", None, 100),
+                line("failed", "timeout", 50),  # 请求可能已发出 → 未确证
+                line("failed", "local_blocked", 20),  # 显式本地拦截 → 未出站
+                line("cancelled", "cancelled", 30),  # 取消可能发生在发出后 → 未确证
+            ],
+        )
+
+        result = await EgressAudit().get_aggregates()
+        agg = result.today["llm:a/b"]
+        assert (agg.sent_count, agg.unsent_count, agg.unconfirmed_count, agg.legacy_unknown_count) == (1, 1, 2, 0)
+        assert agg.payload_size_bytes == 200
+        assert result.degraded is False
+
+    async def test_legacy_record_without_status_not_counted_as_sent(self, _tmp_egress_path) -> None:
+        """存量无 status 记录单列兼容，不臆断为已发送（R21）。"""
+        path = _tmp_egress_path / "egress_audit.jsonl"
+        ts = get_now().date().isoformat()
+        _write_jsonl(
+            path,
+            [json.dumps({"timestamp": f"{ts}T00:00:00", "destination": "llm:legacy/x", "payload_size_bytes": 9})],
+        )
+
+        agg = (await EgressAudit().get_aggregates()).today["llm:legacy/x"]
+        assert (agg.sent_count, agg.unsent_count, agg.unconfirmed_count, agg.legacy_unknown_count) == (0, 0, 0, 1)
+
+    async def test_unknown_status_or_null_not_counted_as_sent(self, _tmp_egress_path) -> None:
+        """未知/非法 status 归入未确证，绝不当作 sent。"""
+        path = _tmp_egress_path / "egress_audit.jsonl"
+        ts = get_now().date().isoformat()
+        _write_jsonl(
+            path,
+            [
+                json.dumps(
+                    {
+                        "timestamp": f"{ts}T00:00:00",
+                        "destination": "llm:x/x",
+                        "payload_size_bytes": 1,
+                        "status": "weird",
+                    }
+                ),
+                json.dumps(
+                    {"timestamp": f"{ts}T00:00:01", "destination": "llm:x/x", "payload_size_bytes": 1, "status": None}
+                ),
+            ],
+        )
+
+        agg = (await EgressAudit().get_aggregates()).today["llm:x/x"]
+        assert (agg.sent_count, agg.unconfirmed_count, agg.legacy_unknown_count) == (0, 2, 0)
+
+    async def test_all_corrupt_file_is_degraded_not_zero(self, _tmp_egress_path) -> None:
+        """全损坏：返回 degraded + 损坏行数，UI 可据此禁止显示「暂无外发记录」（R21）。"""
+        path = _tmp_egress_path / "egress_audit.jsonl"
+        _write_jsonl(path, ["garbage", "null", '{"timestamp": 1}'])
+
+        result = await EgressAudit().get_aggregates()
+        assert result.today == {}
+        assert result.degraded is True
+        assert result.corrupt_lines == 3
+
+    async def test_non_utf8_line_is_corrupt_and_later_lines_still_counted(self, _tmp_egress_path) -> None:
+        """半行/非 UTF-8 字节不中断整文件扫描，后续有效行仍计。"""
+        path = _tmp_egress_path / "egress_audit.jsonl"
+        ts = get_now().date().isoformat()
+        valid = json.dumps(
+            {"timestamp": f"{ts}T00:00:00", "destination": "llm:ok/ok", "payload_size_bytes": 4, "status": "sent"}
+        ).encode()
+        path.write_bytes(valid + b"\n" + b"\xff\xfe\n" + valid + b"\n")
+
+        result = await EgressAudit().get_aggregates()
+        assert result.today["llm:ok/ok"].sent_count == 2
+        assert result.corrupt_lines == 1
+        assert result.degraded is True
+
+
+class TestAggregateIoDegradation:
+    async def test_oserror_returns_degraded_not_empty_zero(self, _tmp_egress_path, caplog) -> None:
+        """读取失败（权限/目录等 OSError）→ degraded + io_error，不伪装为零外发（R21）。"""
+        # 让审计路径指向目录：open(dir) 在 Windows/Linux 均抛 OSError 子类
+        target = _tmp_egress_path / "egress_audit.jsonl"
+        target.mkdir()
+
+        with caplog.at_level(logging.WARNING, logger="utils.egress_audit"):
+            result = await EgressAudit().get_aggregates()
+
+        assert result.today == {}
+        assert result.month == {}
+        assert result.degraded is True
+        assert result.io_error is True
+        # R9: 日志不输出本地路径/记录内容
+        assert str(_tmp_egress_path) not in caplog.text
 
 
 # ============================================================================

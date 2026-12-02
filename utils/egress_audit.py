@@ -14,8 +14,11 @@
 - **JSONL 文件 = 今日/本月聚合的唯一事实源**。今日/本月聚合直接扫 JSONL 文件
   （经 ``ThreadPoolManager.run_async(IO)`` 归并，R16），**不叠加内存 deque**，
   从根本避免「record 内存+落盘文件被双计」。
-- **会话计数为内存独立 monotonically-incrementing counter**（进程内、重启归零），
-  供状态栏指示器；不受 deque maxlen 截断影响。
+- **会话计数为内存独立计数器**（进程内、重启归零），供状态栏指示器；不受 deque
+  maxlen 截断影响。D8-07 起只有确认成功（``sent``）计入「外发次数」，未出站/
+  未确证分档单列（``get_session_breakdown``），失败重试不混入成功外发。
+- **聚合按出站状态分档**（sent / unsent / unconfirmed / legacy），并为文件级读取失败
+  与损坏行返回显式 ``degraded``（R21：读取故障不得伪装为零外发）。
 - **deque 设 maxlen 仅作 recent(N) UI 明细缓冲**，不参与聚合、不无限增长。
 - **落盘用单例级写锁互斥**，避免 IO 线程池并发 open/write 同一 JSONL 造成
   Windows 文本模式行交错。
@@ -75,6 +78,120 @@ class EgressRecord:
     # 失败分类码（classify_error context="llm"，如 timeout/network/auth_failed/content_policy）；
     # 成功或取消时为 None（取消单独由 status="cancelled" 表达）
     error_category: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# 出站状态分档（D8-07）
+# ---------------------------------------------------------------------------
+# 记录/聚合不再把 failed / cancelled 与 sent 混同累加（R21：不得把「出站未确证」
+# 伪装成「已成功外发」或「未外发」）。四档语义：
+# - ``sent``：确认收到成功响应；
+# - ``unsent``：可确认连接前本地拦截 / 未出站（仅显式本地拦截分类码，见下）；
+# - ``unconfirmed``：请求可能已发出但成功未被证实（超时/取消/未知/服务端拒绝）；
+# - ``legacy``：存量记录无 ``status`` 字段，单列兼容，不臆断为未发送。
+EGRESS_BUCKET_SENT = "sent"
+EGRESS_BUCKET_UNSENT = "unsent"
+EGRESS_BUCKET_UNCONFIRMED = "unconfirmed"
+EGRESS_BUCKET_LEGACY = "legacy"
+
+# 只有「明确在连接前被本地拦截」的分类码才归入 unsent。当前 LLM 分类器不会为
+# cloud 出口产出这些码；其余 failed（timeout/network/auth_failed/content_policy/
+# unknown 等）可能发生在请求已发出之后，一律保守归入 unconfirmed，绝不声称未出站。
+_PRE_SEND_BLOCKED_ERROR_CATEGORIES = frozenset({"local_blocked", "config", "invalid_request"})
+
+
+@dataclass(frozen=True)
+class EgressAggregate:
+    """单个目的地的分档聚合（今日/本月）。"""
+
+    sent_count: int = 0
+    unsent_count: int = 0
+    unconfirmed_count: int = 0
+    legacy_unknown_count: int = 0
+    payload_size_bytes: int = 0
+
+    @property
+    def total_count(self) -> int:
+        """全部档位记录数（仅用于排序/展示总计，语义不等于「外发成功次数」）。"""
+        return self.sent_count + self.unsent_count + self.unconfirmed_count + self.legacy_unknown_count
+
+
+@dataclass(frozen=True)
+class EgressScanResult:
+    """JSONL 扫描结果（含显式降级状态，供 UI 区分「零记录」与「读取不完整」）。
+
+    - ``degraded``: 文件读取不完整（``OSError``）或存在损坏行；UI 不得渲染为「暂无外发」。
+    - ``io_error``: 文件级读取失败（权限/磁盘/路径为目录等）。
+    - ``corrupt_lines``: 被跳过的损坏行数（不携带行内容，R9）。
+    """
+
+    today: dict[str, EgressAggregate]
+    month: dict[str, EgressAggregate]
+    degraded: bool = False
+    io_error: bool = False
+    corrupt_lines: int = 0
+
+
+@dataclass(frozen=True)
+class EgressSessionBreakdown:
+    """本会话外发分档计数（进程内，重启归零）。"""
+
+    sent: int = 0
+    unsent: int = 0
+    unconfirmed: int = 0
+
+    @property
+    def total(self) -> int:
+        return self.sent + self.unsent + self.unconfirmed
+
+
+@dataclass
+class _AggregateAccumulator:
+    """扫描期内部可变累积器（扫描结束后冻结为 ``EgressAggregate``）。"""
+
+    sent_count: int = 0
+    unsent_count: int = 0
+    unconfirmed_count: int = 0
+    legacy_unknown_count: int = 0
+    payload_size_bytes: int = 0
+
+    def add(self, bucket: str, payload: int) -> None:
+        if bucket == EGRESS_BUCKET_SENT:
+            self.sent_count += 1
+        elif bucket == EGRESS_BUCKET_UNSENT:
+            self.unsent_count += 1
+        elif bucket == EGRESS_BUCKET_LEGACY:
+            self.legacy_unknown_count += 1
+        else:
+            self.unconfirmed_count += 1
+        self.payload_size_bytes += payload
+
+    def freeze(self) -> EgressAggregate:
+        return EgressAggregate(
+            sent_count=self.sent_count,
+            unsent_count=self.unsent_count,
+            unconfirmed_count=self.unconfirmed_count,
+            legacy_unknown_count=self.legacy_unknown_count,
+            payload_size_bytes=self.payload_size_bytes,
+        )
+
+
+def _bucket_for(*, has_status: bool, status: object, error_category: object) -> str:
+    """把一条记录的 ``status`` / ``error_category`` 映射到出站分档（D8-07）。"""
+    if not has_status:
+        return EGRESS_BUCKET_LEGACY
+    if status == "sent":
+        return EGRESS_BUCKET_SENT
+    if status == "failed":
+        if isinstance(error_category, str) and error_category in _PRE_SEND_BLOCKED_ERROR_CATEGORIES:
+            return EGRESS_BUCKET_UNSENT
+        return EGRESS_BUCKET_UNCONFIRMED
+    # cancelled / 未知状态 / null：出站是否发生无法确证，保守归入 unconfirmed
+    return EGRESS_BUCKET_UNCONFIRMED
+
+
+def _freeze_map(acc: dict[str, _AggregateAccumulator]) -> dict[str, EgressAggregate]:
+    return {dest: item.freeze() for dest, item in acc.items()}
 
 
 def destination_host_from_url(url: str | None) -> str | None:
@@ -153,7 +270,9 @@ class EgressAudit:
         with self._lock:
             if self._initialized:
                 return
-            self._session_egress_count = 0
+            self._session_sent_count = 0
+            self._session_unsent_count = 0
+            self._session_unconfirmed_count = 0
             self._recent_records: deque[EgressRecord] = deque(maxlen=_MAX_RECENT)
             self._listeners: list[Callable[[int], None]] = []
             self._state_lock = threading.Lock()  # 保护 session counter + recent deque + listeners
@@ -217,12 +336,19 @@ class EgressAudit:
             destination_host=destination_host,
             error_category=error_category,
         )
-        # 会话计数 + recent 缓冲（内存操作）
+        # 会话分档计数 + recent 缓冲（内存操作）。只有确认成功才计入「外发次数」；
+        # 未出站/未确证单列，避免把失败重试混入成功外发（D8-07/R21）。
+        bucket = _bucket_for(has_status=True, status=status, error_category=error_category)
         notified_count: int = 0
         listeners_snapshot: list[Callable[[int], None]] | None = None
         with self._state_lock:
-            self._session_egress_count += 1
-            notified_count = self._session_egress_count
+            if bucket == EGRESS_BUCKET_SENT:
+                self._session_sent_count += 1
+            elif bucket == EGRESS_BUCKET_UNSENT:
+                self._session_unsent_count += 1
+            else:
+                self._session_unconfirmed_count += 1
+            notified_count = self._session_sent_count
             self._recent_records.append(rec)
             listeners_snapshot = list(self._listeners) if self._listeners else None
 
@@ -255,9 +381,21 @@ class EgressAudit:
     # ------------------------------------------------------------------
 
     def get_session_egress_count(self) -> int:
-        """本次进程启动以来累计外发次数（内存单调计数，重启归零，不持久）。"""
+        """本次进程启动以来**确认成功**的外发次数（内存计数，重启归零，不持久）。
+
+        D8-07：failed/cancelled 不再混入本计数（未出站/未确证见 ``get_session_breakdown``）。
+        """
         with self._state_lock:
-            return self._session_egress_count
+            return self._session_sent_count
+
+    def get_session_breakdown(self) -> EgressSessionBreakdown:
+        """本会话外发分档计数（sent / unsent / unconfirmed）。"""
+        with self._state_lock:
+            return EgressSessionBreakdown(
+                sent=self._session_sent_count,
+                unsent=self._session_unsent_count,
+                unconfirmed=self._session_unconfirmed_count,
+            )
 
     def add_listener(self, callback: Callable[[int], None]) -> Callable[[], None]:
         """订阅会话计数变化，返回退订函数（供状态栏指示器实时刷新）。
@@ -280,41 +418,53 @@ class EgressAudit:
     # 今日/本月聚合（唯一事实源 = JSONL 文件）
     # ------------------------------------------------------------------
 
-    async def get_aggregates(self) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
-        """按目的地聚合今日/本月，返回 (today_map, month_map)。
+    async def get_aggregates(self) -> EgressScanResult:
+        """按目的地聚合今日/本月，并按出站状态分档（D8-07）。
 
-        today_map/month_map: ``{destination: (count, bytes)}``。经 IO 线程池扫 JSONL 文件
-        （唯一事实源），不叠加内存，避免双重计数。R16：不在事件循环线程同步扫盘。
+        经 IO 线程池扫 JSONL 文件（唯一事实源），不叠加内存，避免双重计数。
+        R16：不在事件循环线程同步扫盘。返回结构携带 ``degraded`` / ``io_error`` /
+        ``corrupt_lines``，供 UI 区分「合法零记录」与「读取不完整」（R21）。
         """
         from utils.thread_pool import TaskType, ThreadPoolManager
 
-        today_map, month_map = await ThreadPoolManager().run_async(
-            TaskType.IO,
-            self._scan_aggregates,
-        )
-        return today_map, month_map
+        return await ThreadPoolManager().run_async(TaskType.IO, self._scan_aggregates)
 
-    def _scan_aggregates(self) -> tuple[dict[str, tuple[int, int]], dict[str, tuple[int, int]]]:
+    def _scan_aggregates(self) -> EgressScanResult:
         """同步扫描 JSONL 文件聚合今日/本月（在 IO 线程池执行）。
 
-        容错契约：单行损坏只跳过该行并计入受控损坏计数，绝不清空同文件其它有效行的
-        聚合；仅文件级读取失败才整体降级（返回已聚合部分）。损坏行分类：
-        JSON 语法错误/半行、合法非对象（``[]`` / ``null`` / 数字 / 字符串）、
-        ``timestamp``/``destination`` 缺失或类型非法、``payload_size_bytes`` 无法转 int。
-        R9：只记录损坏行数，不记录行内容（行内可能含目的地等业务信息）。
+        容错契约（D8-07）：
+        - 文件不存在（``FileNotFoundError``）= 尚未创建，合法零记录，非降级；
+        - 其它 ``OSError``（权限/磁盘/路径为目录）或损坏行 → 显式 ``degraded``，
+          保留已解析部分，绝不把读取故障伪装为零外发（R21）；
+        - 单行损坏（JSON 语法/半行/非对象/字段非法/非 UTF-8）只跳过该行并计数，
+          不中断后续有效行。
+        R9：只记录损坏行数与异常类型名，不记录行内容或本地路径。
         """
         today_prefix = get_now().date().isoformat()  # "2026-09-14"
         month_prefix = get_now().strftime("%Y-%m")
-        today_map: dict[str, tuple[int, int]] = {}
-        month_map: dict[str, tuple[int, int]] = {}
+        today_acc: dict[str, _AggregateAccumulator] = {}
+        month_acc: dict[str, _AggregateAccumulator] = {}
         path = self._file_path()
-        if not os.path.isfile(path):
-            return today_map, month_map
         corrupt_lines = 0
+        io_error = False
+        # 需先区分 FileNotFoundError（尚未创建）与其它 OSError（读取故障），
+        # 故不在 try 内直接 with；句柄随后仍由 with 关闭。
         try:
-            with open(path, encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
+            handle = open(path, "rb")  # noqa: SIM115  # 先分流 FileNotFoundError，再由 with 关闭
+        except FileNotFoundError:
+            return EgressScanResult(today={}, month={})
+        except OSError as exc:
+            logger.warning("[EgressAudit] aggregation open failed (%s)", type(exc).__name__)
+            return EgressScanResult(today={}, month={}, degraded=True, io_error=True)
+        try:
+            with handle:
+                for raw_line in handle:
+                    try:
+                        line = raw_line.decode("utf-8").strip()
+                    except UnicodeDecodeError:
+                        # 半行/非 UTF-8 字节：跳过该行，后续行仍可解析
+                        corrupt_lines += 1
+                        continue
                     if not line:
                         continue
                     try:
@@ -337,20 +487,32 @@ class EgressAudit:
                     except (TypeError, ValueError):
                         corrupt_lines += 1
                         continue
+                    bucket = _bucket_for(
+                        has_status="status" in obj,
+                        status=obj.get("status"),
+                        error_category=obj.get("error_category"),
+                    )
                     rec_date = ts_str[:10]  # ISO 日期前缀
                     rec_month = ts_str[:7]
                     if rec_date == today_prefix:
-                        _agg_add(today_map, dest, payload)
+                        _accumulate(today_acc, dest, bucket, payload)
                     if rec_month == month_prefix:
-                        _agg_add(month_map, dest, payload)
-        except OSError:
-            return today_map, month_map
+                        _accumulate(month_acc, dest, bucket, payload)
+        except OSError as exc:
+            io_error = True
+            logger.warning("[EgressAudit] aggregation read failed (%s)", type(exc).__name__)
         if corrupt_lines:
             logger.warning(
                 "[EgressAudit] skipped %d corrupt JSONL line(s) during aggregation",
                 corrupt_lines,
             )
-        return today_map, month_map
+        return EgressScanResult(
+            today=_freeze_map(today_acc),
+            month=_freeze_map(month_acc),
+            degraded=io_error or corrupt_lines > 0,
+            io_error=io_error,
+            corrupt_lines=corrupt_lines,
+        )
 
     def recent(self, limit: int = 20) -> list[dict]:
         """最近 N 条外发记录（内存缓冲，非持久，不回溯历史文件）。"""
@@ -359,7 +521,15 @@ class EgressAudit:
         return [asdict(r) for r in items]
 
 
-def _agg_add(acc: dict[str, tuple[int, int]], dest: str, payload: int) -> None:
-    """累积器：count+1 / bytes+payload。"""
-    count, total = acc.get(dest, (0, 0))
-    acc[dest] = (count + 1, total + payload)
+def _accumulate(
+    acc: dict[str, _AggregateAccumulator],
+    dest: str,
+    bucket: str,
+    payload: int,
+) -> None:
+    """累积器：按目的地取/建分档累积器后累加。"""
+    item = acc.get(dest)
+    if item is None:
+        item = _AggregateAccumulator()
+        acc[dest] = item
+    item.add(bucket, payload)
