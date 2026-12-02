@@ -1332,6 +1332,16 @@ class TestAIServiceVerifyConnection:
 
 
 class TestAIServiceTestConnection:
+    @pytest.fixture(autouse=True)
+    def _isolate_egress_audit(self, tmp_path):
+        """D6-03：test_connection 成功/失败路径写 EgressAudit，隔离到临时文件。"""
+        from utils.egress_audit import EgressAudit
+
+        EgressAudit._reset_singleton()
+        EgressAudit._configure_for_tests(str(tmp_path / "egress_audit.jsonl"))
+        yield
+        EgressAudit._reset_singleton()
+
     @pytest.mark.asyncio
     async def test_no_api_key(self):
         result = await AIService.test_connection(api_key="")
@@ -1351,7 +1361,9 @@ class TestAIServiceTestConnection:
 
     @pytest.mark.asyncio
     @patch("services.ai_service.LITELLM_AVAILABLE", True)
-    async def test_success_with_usage(self):
+    @patch("utils.config_handler.ConfigHandler.is_ai_external_acknowledged", return_value=True)
+    @patch("utils.config_handler.ConfigHandler.is_ai_local_only_mode", return_value=False)
+    async def test_success_with_usage(self, _local_only, _acknowledged):
         """Successful connection returns usage stats."""
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
@@ -1377,7 +1389,9 @@ class TestAIServiceTestConnection:
 
     @pytest.mark.asyncio
     @patch("services.ai_service.LITELLM_AVAILABLE", True)
-    async def test_success_with_reasoning(self):
+    @patch("utils.config_handler.ConfigHandler.is_ai_external_acknowledged", return_value=True)
+    @patch("utils.config_handler.ConfigHandler.is_ai_local_only_mode", return_value=False)
+    async def test_success_with_reasoning(self, _local_only, _acknowledged):
         """Reasoning-capable model sets reasoning_supported flag."""
         mock_response = MagicMock()
         mock_response.choices = [MagicMock()]
@@ -1399,7 +1413,9 @@ class TestAIServiceTestConnection:
 
     @pytest.mark.asyncio
     @patch("services.ai_service.LITELLM_AVAILABLE", True)
-    async def test_exception_returns_error(self):
+    @patch("utils.config_handler.ConfigHandler.is_ai_external_acknowledged", return_value=True)
+    @patch("utils.config_handler.ConfigHandler.is_ai_local_only_mode", return_value=False)
+    async def test_exception_returns_error(self, _local_only, _acknowledged):
         """Connection failure returns structured error with error_code."""
         with (
             patch(

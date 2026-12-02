@@ -35,6 +35,7 @@ from core.model_management_types import (
     ResolvedConnection,
     SyntheticTestConsent,
     SyntheticTestContext,
+    normalize_egress_target,
 )
 from services.ai_service.model_compatibility import ModelCompatibilityService
 from ui.viewmodels.model_connections_view_model import (
@@ -121,6 +122,8 @@ def _make_service(snapshot: ModelManagementSnapshot | None = None) -> MagicMock:
     )
     svc.resolve_save_outcome = AsyncMock(return_value=ConfigurationSaveOutcome(status="committed", current_revision=2))
     svc.prepare_credential_version = AsyncMock(return_value=("keyring:new", "v-new"))
+    svc.discard_prepared_credential = AsyncMock()
+    svc.is_egress_acknowledged = MagicMock(return_value=True)
     svc.begin_synthetic_test = AsyncMock(
         return_value=SyntheticTestContext(
             test_operation_id="t1",
@@ -141,7 +144,8 @@ def _make_service(snapshot: ModelManagementSnapshot | None = None) -> MagicMock:
             target_fingerprint="tf",
             draft_fingerprint="fp",
             scope_version=1,
-            deadline=999.0,
+            # 无界期限：许可短 TTL 由被测代码按 _TEST_TIMEOUT_S 裁剪，测试不引入时钟耦合
+            deadline=float("inf"),
         )
     )
     svc.consume_synthetic_test_consent = MagicMock(side_effect=lambda consent, **kwargs: consent)
@@ -471,6 +475,7 @@ class TestSave:
         vm.start_add()
         vm.update_name("Added")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         await vm.save()
 
         payload, _revision, _op = svc.save_draft.await_args.args  # noqa: SLF001
@@ -1121,6 +1126,17 @@ class TestAdapterKindFields:
         errors = vm.validate_draft()
         assert errors  # 非空
 
+    def test_validation_requires_provider_for_litellm(self, vm):
+        """D6-02：litellm_chat 连接必须非空 provider（空 provider 在出站准备阶段
+        必抛 ValueError），创建即拦截，不允许保存后才失败。"""
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+
+        errors = vm.validate_draft()
+
+        assert "model_connection_error_provider_required" in errors
+
     async def test_validation_failure_blocks_save(self, vm):
         vm.start_add()
         ok = await vm.save()
@@ -1307,11 +1323,115 @@ class TestSyntheticTest:
         assert ok is True
         svc.prepare_credential_version.assert_awaited_once()
         assert svc.prepare_credential_version.call_args.args[1] == "sk-live-key"
+        # D6-03：未保存草稿密钥登记为临时版本，测试结束即清理（不残留孤儿 keyring 项）
+        assert svc.prepare_credential_version.call_args.kwargs["temporary"] is True
+        assert svc.discard_prepared_credential.await_args.args[0] == svc.prepare_credential_version.call_args.args[0]
         # 版本化凭据进入测试上下文与实际执行连接
         assert svc.begin_synthetic_test.call_args.kwargs["credential_version"] == "v-new"
         resolved = adapter.connections[0]
         assert resolved.credential_ref == "keyring:new"
         assert resolved.credential_version == "v-new"
+
+    async def test_egress_permit_bound_to_synthetic_attempt(self):
+        """D6-03：外发型单次测试签发一次性许可，绑定本次 invocation / 连接 / 目标 / 短 TTL。"""
+        svc = _make_service()
+        adapter = _StubAdapter()
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        vm.start_add()
+        vm.update_name("Probe")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_api_base("https://api.example.com/v1")
+
+        ok = await vm.test()
+
+        assert ok is True
+        attempt_context = adapter.attempt_contexts[0]
+        permit = attempt_context.egress_permit
+        assert permit is not None
+        assert permit.attempt_id == attempt_context.attempt_id
+        assert permit.invocation_id == svc.begin_synthetic_test.return_value.invocation_id
+        assert permit.owner_session_id == "synthetic-test:t1"
+        assert permit.connection_id == adapter.connections[0].connection_id
+        assert permit.provider == "openai"
+        assert permit.model == "gpt-4o"
+        assert permit.target_fingerprint == normalize_egress_target("https://api.example.com/v1")
+        # 短 TTL：不得复用长效许可（实际还会被 attempt / invocation 身份拒绝）
+        assert 0 < permit.expires_at - permit.issued_at <= 30.0
+
+    async def test_unacknowledged_provider_fails_before_any_egress(self):
+        """SEC-01：未确认的 provider 不得借单次测试外发；凭据 / 适配器均不触达。"""
+        svc = _make_service()
+        svc.is_egress_acknowledged = MagicMock(return_value=False)
+        adapter = _StubAdapter()
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        vm.start_add()
+        vm.update_name("Probe")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_api_base("https://api.example.com/v1")
+        vm.update_credential("sk-draft-key")
+
+        ok = await vm.test()
+
+        assert ok is False
+        assert vm.state.test_state == "failed"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "ai_external_acknowledgment_prompt"
+        assert adapter.requests == []
+        svc.prepare_credential_version.assert_not_awaited()
+        svc.begin_synthetic_test.assert_not_awaited()
+
+    async def test_gguf_test_skips_egress_permit(self):
+        """本地适配器不外发：不签发许可、不要求外发知情确认。"""
+        svc = _make_service()
+        adapter = _StubAdapter()
+        vm = _make_vm(svc, synthetic_adapters={"gguf_chat": adapter})
+        vm.start_add()
+        vm.update_name("Probe")
+        vm.update_model("small.gguf")
+        vm.update_adapter_kind("gguf_chat")
+        vm.update_dialog_model_path("models/small.gguf")
+
+        ok = await vm.test()
+
+        assert ok is True
+        assert adapter.attempt_contexts[0].egress_permit is None
+        svc.is_egress_acknowledged.assert_not_called()
+
+    async def test_temporary_credential_discarded_after_failure(self):
+        """D6-03：测试失败同样清理临时密钥（finally 覆盖非取消异常路径）。"""
+        svc = _make_service()
+        adapter = _StubAdapter(error=RuntimeError("connection refused"))
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        vm.start_add()
+        vm.update_name("Probe")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_credential("sk-draft-key")
+
+        ok = await vm.test()
+
+        assert ok is False
+        svc.discard_prepared_credential.assert_awaited_once_with(svc.prepare_credential_version.call_args.args[0])
+
+    async def test_temporary_credential_discarded_after_cancel(self):
+        """D6-03：取消路径同样清理临时密钥（finally 幂等清除，覆盖迟到写入竞态）。"""
+        svc = _make_service()
+        adapter = _GatedAdapter()
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        _fill_litellm(vm)
+        vm.update_credential("sk-draft-key")
+        gate = adapter.add_gate()
+        task = asyncio.create_task(vm.test())
+        await asyncio.wait_for(gate[0].wait(), timeout=5)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await task
+        assert excinfo.type is asyncio.CancelledError
+
+        svc.discard_prepared_credential.assert_awaited_once_with(svc.prepare_credential_version.call_args.args[0])
 
     async def test_blank_credential_uses_stored_version(self):
         """留空凭据：编辑既有连接时以已存版本参与测试，不重复创建 keyring 项。"""
@@ -1390,6 +1510,7 @@ class TestSyntheticTest:
         vm.start_add()
         vm.update_name("Probe")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
 
         with pytest.raises(asyncio.CancelledError) as exc_info:
             await vm.test()
@@ -2219,6 +2340,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_timeout_seconds("600")
 
         assert await vm.save() is True
@@ -2245,6 +2367,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
 
         assert await vm.save() is True
 
@@ -2259,6 +2382,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_timeout_seconds("0.2")
 
         assert await vm.save() is True
@@ -2275,6 +2399,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_timeout_seconds(raw)
 
         assert await vm.save() is True
@@ -2327,6 +2452,7 @@ class TestFormPayloadClosure:
         vm.start_add()
         vm.update_name("Cloud")
         vm.update_model("gpt-4o")
+        vm.update_provider("openai")
         vm.update_billing_mode("estimate_cost")
         vm.update_output_price("2.0")  # 只填输出价
 

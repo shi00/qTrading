@@ -1057,3 +1057,90 @@ class TestF29DeadlineRecheckAfterCredential:
         assert isinstance(timeout, httpx.Timeout)
         # 解析前 stale 预算 = 0.6；解析消耗 0.2s 后重裁剪 → read == 0.4（确定值，非近似上限）
         assert timeout.read is not None and timeout.read == pytest.approx(0.4)
+
+
+# ---------------------------------------------------------------------------
+# 旧链 LiteLLMClient.test_connection（D6-03）：本地模式禁令 / SEC-01 / 外发审计
+# ---------------------------------------------------------------------------
+class TestLegacyTestConnectionEgress:
+    """D6-03：旧链测试出口不得绕过本地模式禁令与外发知情确认，且全路径写审计。"""
+
+    @staticmethod
+    def _patch_gates(monkeypatch: pytest.MonkeyPatch, *, local_only: bool, acknowledged: bool) -> None:
+        monkeypatch.setattr("utils.config_handler.ConfigHandler.is_ai_local_only_mode", lambda: local_only)
+        monkeypatch.setattr(
+            "utils.config_handler.ConfigHandler.is_ai_external_acknowledged",
+            lambda provider=None, scope_version=None: acknowledged,
+        )
+
+    async def test_local_only_mode_refuses_without_request(self, monkeypatch: pytest.MonkeyPatch):
+        self._patch_gates(monkeypatch, local_only=True, acknowledged=True)
+        with patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac:
+            result = await LiteLLMClient.test_connection(
+                provider="deepseek", model="deepseek-chat", base_url="https://api.test.com", api_key="sk-test"
+            )
+        assert result == {"success": False, "message": "llm_test_local_only_blocked"}
+        mock_ac.assert_not_awaited()
+        assert EgressAudit().recent(5) == []
+
+    async def test_unacknowledged_provider_refuses_without_request(self, monkeypatch: pytest.MonkeyPatch):
+        self._patch_gates(monkeypatch, local_only=False, acknowledged=False)
+        with patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac:
+            result = await LiteLLMClient.test_connection(
+                provider="deepseek", model="deepseek-chat", base_url="https://api.test.com", api_key="sk-test"
+            )
+        assert result == {"success": False, "message": "ai_external_acknowledgment_prompt"}
+        mock_ac.assert_not_awaited()
+        assert EgressAudit().recent(5) == []
+
+    async def test_success_records_sent_audit(self, monkeypatch: pytest.MonkeyPatch):
+        self._patch_gates(monkeypatch, local_only=False, acknowledged=True)
+        response = SimpleNamespace(usage=None, model="deepseek/deepseek-chat")
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock, return_value=response),
+            patch("services.ai_service._check_reasoning_support", return_value=False),
+            patch("utils.proxy_manager.ProxyManager.litellm_env_context"),
+        ):
+            result = await LiteLLMClient.test_connection(
+                provider="deepseek", model="deepseek-chat", base_url="https://api.test.com", api_key="sk-test"
+            )
+        assert result["success"] is True
+        records = EgressAudit().recent(1)
+        assert records and records[0]["status"] == "sent"
+        assert records[0]["destination"] == "llm:deepseek/deepseek-chat"
+        assert records[0]["destination_host"] == "api.test.com"
+        assert records[0]["category"] == "verify"
+
+    async def test_failure_records_failed_audit_with_category(self, monkeypatch: pytest.MonkeyPatch):
+        self._patch_gates(monkeypatch, local_only=False, acknowledged=True)
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock, side_effect=RuntimeError("conn fail")),
+            patch("services.ai_service._check_reasoning_support", return_value=False),
+            patch("utils.proxy_manager.ProxyManager.litellm_env_context"),
+        ):
+            result = await LiteLLMClient.test_connection(
+                provider="deepseek", model="deepseek-chat", base_url="https://api.test.com", api_key="sk-test"
+            )
+        assert result["success"] is False
+        records = EgressAudit().recent(1)
+        assert records and records[0]["status"] == "failed"
+        assert records[0]["error_category"]
+
+    async def test_cancel_records_audit_then_raises(self, monkeypatch: pytest.MonkeyPatch):
+        """R2：取消先写 cancelled 审计再原样传播。"""
+        self._patch_gates(monkeypatch, local_only=False, acknowledged=True)
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock, side_effect=asyncio.CancelledError),
+            patch("services.ai_service._check_reasoning_support", return_value=False),
+            patch("utils.proxy_manager.ProxyManager.litellm_env_context"),
+        ):
+            with pytest.raises(asyncio.CancelledError) as excinfo:
+                await LiteLLMClient.test_connection(
+                    provider="deepseek", model="deepseek-chat", base_url="https://api.test.com", api_key="sk-test"
+                )
+        assert excinfo.type is asyncio.CancelledError
+        records = EgressAudit().recent(1)
+        assert records and records[0]["status"] == "cancelled"

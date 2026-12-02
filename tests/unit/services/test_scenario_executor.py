@@ -1451,6 +1451,65 @@ class TestInvocationAndReservation:
         assert "attempt registration unavailable: DB_UNAVAILABLE" in decision.reason
 
     @pytest.mark.asyncio
+    async def test_empty_provider_preparation_failure_releases_reservation(self):
+        """D6-02：自定义兼容连接 ``provider=""`` 使 bind_egress_ack_permit 抛
+        ValueError——出站前准备异常按零成本失败收敛：failed 终态携带预留 ID
+        （结算 settled），适配器零调用、attempt 未 begin，不留 held_unconfirmed。"""
+        adapter = _adapter_ok()
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder, validate=_validator_ok)
+        empty_provider = replace(_remote_conn(), provider="")
+        result = await executor.execute(
+            _request(), _snapshot((_candidate(0, "conn-remote"),), (empty_provider,)), _validator_ok
+        )
+        adapter.invoke.assert_not_awaited()
+        recorder.begin_attempt.assert_not_awaited()
+        recorder.submit_terminal.assert_awaited_once()
+        terminal = recorder.submit_terminal.await_args.args[0]
+        assert terminal.status == "failed"
+        assert terminal.reservation_id is not None
+        assert result.status == "failed"
+        decision = result.candidate_decisions[0]
+        assert decision.decision == "failed"
+        assert "pre-outbound preparation failed: ValueError" in decision.reason
+
+    @pytest.mark.asyncio
+    async def test_outbound_unconfirmed_keeps_reservation(self):
+        """D6-02 边界：已出站且结果未知（无公开分片的瞬态失败）不得按零成本释放——
+        failed 终态不带预留 ID（预留留 dispatched，租约到期转 held_unconfirmed）。"""
+        adapter = MagicMock()
+        adapter.invoke_chat = AsyncMock(side_effect=TimeoutError("upstream timed out"))
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        connection = dict(
+            dataclasses.asdict(_remote_conn()),
+            enabled=True,
+            capabilities={"stream": {"support": "supported", "source": "validation", "connection_revision": 1}},
+        )
+        request = ChatTurnRequest(
+            model_call_id="mc-d602",
+            messages=(ChatMessage(role="user", content_parts=(TextContentPart(text="研究问题"),)),),
+            instructions=("系统提示",),
+            tools=(),
+            output_schema=None,
+            frozen_params={},
+            max_output_tokens=256,
+            deadline=asyncio.get_running_loop().time() + _REQUEST_DEADLINE_BUDGET_S,
+        )
+        outcome = await executor.execute_chat_turn(
+            request,
+            _snapshot((_candidate(0, "conn-remote"),), (connection,)),
+            binding={"scenario_id": "news_sentiment", "task_id": "sentiment"},
+        )
+        adapter.invoke_chat.assert_awaited_once()
+        assert outcome.status == "failed"
+        assert outcome.error_code == "OUTBOUND_UNCONFIRMED"
+        recorder.submit_terminal.assert_awaited_once()
+        terminal = recorder.submit_terminal.await_args.args[0]
+        assert terminal.status == "cancelled"
+        assert terminal.reservation_id is None
+
+    @pytest.mark.asyncio
     async def test_usage_only_degrades_when_reserve_unavailable(self):
         """usage_only 预留不可用 → 降级进程内派发身份（reservation_id=None）执行成功。"""
         adapter = _adapter_ok()

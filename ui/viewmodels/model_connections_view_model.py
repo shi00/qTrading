@@ -60,6 +60,7 @@ from services.model_configuration_service import ModelConfigurationService
 from ui.viewmodels import Message
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 from utils.config_models import model_management_payload_fingerprint
+from utils.egress_ack import EGRESS_ACK_PERMIT_TTL_S, bind_egress_ack_permit
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
@@ -643,6 +644,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         elif draft.adapter_kind == ADAPTER_LITELLM:
             if not draft.model.strip():
                 errors.append("model_connection_error_model_required")
+            # D6-02：云端出站许可绑定要求非空 provider（空 provider 在派发准备阶段
+            # 必抛 ValueError），创建 / 编辑即拦截，不允许保存后再失败。
+            if not draft.provider.strip():
+                errors.append("model_connection_error_provider_required")
         elif draft.adapter_kind == ADAPTER_GGUF_CHAT:
             if not draft.dialog_model_path.strip():
                 errors.append("model_connection_error_dialog_required")
@@ -664,10 +669,13 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
     # ------------------------------------------------------------------
 
     async def _resolve_credential(
-        self, draft: ModelConnectionDraft, operation_id: str
+        self, draft: ModelConnectionDraft, operation_id: str, *, temporary: bool = False
     ) -> tuple[str | None, str | None]:
+        """草稿凭据解析；``temporary=True`` 时新填密钥登记为可清理的临时版本（D6-03）。"""
         api_key = (draft.credential_api_key or "").strip()
         if api_key:
+            if temporary:
+                return await self._service.prepare_credential_version(operation_id, api_key, temporary=True)
             return await self._service.prepare_credential_version(operation_id, api_key)
         if draft.credential_cleared:
             return None, None
@@ -1208,6 +1216,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         MC-03：结果（含失败）仅在操作身份仍为当前测试、且草稿代与编辑版本未漂移时
         写入 state；否则返回 False 且不触碰 state（旧测试不得覆盖新草稿 / 新测试）。
         MC-04：取消同样按该身份门控复位 idle（终态不留 running），同一草稿可重试。
+
+        D6-03（SEC-01）：合成测试不以「一次点击」替代外发知情确认——外发型连接须先
+        校验该 provider 已确认，再签发绑定唯一 invocation / 目标 / 短 TTL 的一次性
+        ``EgressAckPermit``；临时待测密钥在结束后幂等清除，不残留孤儿 keyring 项。
         """
         if self._state.test_state == TEST_RUNNING:
             return False
@@ -1228,6 +1240,18 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         # await 前登记并复用（凭据租约 / 合成上下文 / 结果门控同一身份）；成功 / 失败
         # 结果仅在操作仍是当前测试、且草稿代与编辑版本均未漂移时才写入 state
         draft = self._state.draft
+        requires_egress = adapter_kind_requires_egress(draft.adapter_kind)
+        # SEC-01（D6-03）：单次点击不是「外发知情确认」通道——不得用 SyntheticTestConsent
+        # 替代对该连接 provider 的既有确认。预检置于凭据写入 / 合成上下文 / 适配器之前
+        # （零外发、零 keyring 写）；未确认即诚实失败并引导用户先确认外发政策。
+        if requires_egress and not self._service.is_egress_acknowledged(draft.provider.strip()):
+            self._set_state(
+                test_state=TEST_FAILED,
+                message=Message("ai_external_acknowledgment_prompt"),
+            )
+            return False
+        # D6-03：未保存草稿新填的待测密钥为临时凭据，测试结束（成功/失败/取消）即清理
+        temporary_credential = bool((draft.credential_api_key or "").strip())
         operation_id = str(uuid.uuid4())
         op_generation = self._draft_generation
         op_edit_revision = self._draft_edit_revision
@@ -1243,9 +1267,11 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
 
         try:
             # 新填凭据参与测试（临时版本化 keyring 项——适配器唯一认可的凭据通道，
-            # R10 认可存储；测试不提交配置，孤儿项与 save not_committed 租约同型）；
+            # R10 认可存储；测试不提交配置，结束即经服务幂等清除，见 finally）；
             # 留空保持已存凭据，显式清除则无凭据执行
-            credential_ref, credential_version = await self._resolve_credential(draft, operation_id)
+            credential_ref, credential_version = await self._resolve_credential(
+                draft, operation_id, temporary=temporary_credential
+            )
             connection_payload = self._draft_to_connection_payload(draft, credential_ref, credential_version)
             ctx = await self._service.begin_synthetic_test(
                 connection_payload, task_id=_TEST_TASK_ID, credential_version=credential_version
@@ -1262,6 +1288,7 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             adapter = self._synthetic_adapters.get(connection_payload["adapter_kind"])
             if adapter is None:
                 raise LookupError(f"no synthetic adapter for kind {connection_payload['adapter_kind']!r}")
+            resolved_connection = self._resolved_test_connection(connection_payload)
             request = InferenceRequest(
                 scenario_id=_TEST_SCENARIO_ID,
                 task_id=ctx.task_id,
@@ -1271,16 +1298,31 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 ),  # 固定合成探针（无用户正文）
                 deadline=consent.deadline,
             )
+            # D6-03：为本次合成测试签发一次性外发确认许可——绑定唯一 attempt /
+            # invocation（服务生成的测试 invocation_id）、连接 / provider / 模型 /
+            # 规范化目标与短 TTL；适配器出站前现场复查用户确认，禁止跨测试复用。
+            attempt_context = AttemptContext(
+                owner_session_id=f"synthetic-test:{ctx.test_operation_id}",
+                owner_epoch=0,
+                invocation_id=ctx.invocation_id,
+                attempt_id=uuid.uuid4().hex,
+            )
+            if requires_egress:
+                attempt_context = replace(
+                    attempt_context,
+                    egress_permit=bind_egress_ack_permit(
+                        attempt_context=attempt_context,
+                        resolved_connection=resolved_connection,
+                        now=asyncio.get_running_loop().time(),
+                        deadline=consent.deadline,
+                        ttl_seconds=min(_TEST_TIMEOUT_S, EGRESS_ACK_PERMIT_TTL_S),
+                    ),
+                )
             response = await adapter.invoke(
                 request,
-                self._resolved_test_connection(connection_payload),
+                resolved_connection,
                 consent.deadline,
-                AttemptContext(
-                    owner_session_id="",
-                    owner_epoch=0,
-                    invocation_id=ctx.invocation_id,
-                    attempt_id=uuid.uuid4().hex,
-                ),
+                attempt_context,
             )
             # 统一协议校验：单次测试消费 AdapterResponse 本体（无业务输出契约，
             # 不复现校验器返回类型与消费者读取字段的错位——F15）
@@ -1313,6 +1355,22 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         finally:
             # 只释放自己的身份，不得清掉后继测试 B 的登记（B 已接管槽位）
             self._release_active_test_identity(operation_id)
+            if temporary_credential:
+                # D6-03：无论成功 / 失败 / 取消都幂等清除临时 keyring 项（服务等待
+                # 在途写入完成后删除，覆盖取消后迟到写入的孤儿密钥竞态）
+                await self._discard_temporary_credential(operation_id)
+
+    async def _discard_temporary_credential(self, operation_id: str) -> None:
+        """清理单次测试临时凭据（失败仅降级，不改变测试终态；R2 取消传播）。"""
+        try:
+            await self._service.discard_prepared_credential(operation_id)
+        except asyncio.CancelledError:
+            raise  # R2
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] discard temporary credential failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
 
     def _release_active_test_identity(self, operation_id: str) -> None:
         """释放单次测试身份（MC-03）：仅当槽位仍归属本操作时清空。"""
