@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Final
 
 from core.i18n import Message
 from core.model_management_types import (
@@ -29,6 +29,8 @@ from core.model_management_types import (
     MigrationTransitionError,
     ModelConfigurationConflictError,
     ModelManagementSnapshot,
+    adapter_kind_requires_egress,
+    normalize_egress_target,
 )
 from services.model_configuration_service import ModelConfigurationService
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
@@ -47,6 +49,20 @@ _SAVE_UNKNOWN = "commit_unknown"
 
 #: F13 新闻场景情绪模式合法域（与 utils.config_models 情绪 schema 对齐）。
 _SENTIMENT_MODES: tuple[str, str] = ("bundled", "dedicated")
+
+#: 情绪子任务 id（能力证据查询口径，与 ai_service ``task_id="sentiment"`` 一致）。
+_SENTIMENT_TASK_ID: Final[str] = "sentiment"
+
+#: 情绪专用适配器 kind：本地专用情绪链，无需聊天能力证据（D6-08）。
+_SENTIMENT_ADAPTER_KIND: Final[str] = "gguf_sentiment"
+
+#: 兼容情绪子任务的聊天适配器 kind（LLM 文本情绪，需能力证据非 unsupported）。
+_SENTIMENT_CHAT_ADAPTER_KINDS: Final[tuple[str, ...]] = ("litellm_chat", "gguf_chat")
+
+#: 候选选择器编辑目标（主路由 / 独立情绪子路由，D6-08）。
+_PICKER_TARGET_MAIN: Final[str] = "main"
+_PICKER_TARGET_SENTIMENT: Final[str] = "sentiment"
+_PICKER_TARGETS: Final[tuple[str, str]] = (_PICKER_TARGET_MAIN, _PICKER_TARGET_SENTIMENT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +127,8 @@ class ModelRoutesState:
     committed_routes: tuple[ScenarioRouteDraft, ...] = ()
     selected_scenario: str = SCENARIO_IDS[0]
     candidate_picker_open: bool = False
+    #: 选择器编辑目标："main"（主路由候选）| "sentiment"（独立情绪子候选，D6-08）。
+    candidate_picker_target: str = _PICKER_TARGET_MAIN
     available_connections: tuple[ConnectionOption, ...] = ()
     dirty_counts: tuple[tuple[str, int], ...] = ()
     undo_available: bool = False
@@ -200,14 +218,25 @@ def _pending_change_count(draft: tuple[str, ...], committed: tuple[str, ...]) ->
     return len(added) + len(removed)
 
 
+def _route_change_count(draft: ScenarioRouteDraft, committed: ScenarioRouteDraft | None) -> int:
+    """场景草稿未保存变更数：主候选 + 独立情绪子候选（D6-08 两者均计入徽标）。"""
+    if committed is None:
+        committed_candidates: tuple[str, ...] = ()
+        committed_sentiment: tuple[str, ...] = ()
+    else:
+        committed_candidates = committed.candidates
+        committed_sentiment = committed.sentiment_candidates
+    return _pending_change_count(draft.candidates, committed_candidates) + _pending_change_count(
+        draft.sentiment_candidates, committed_sentiment
+    )
+
+
 def _compute_dirty_counts(
     routes: tuple[ScenarioRouteDraft, ...],
     committed_routes: tuple[ScenarioRouteDraft, ...],
 ) -> tuple[tuple[str, int], ...]:
-    committed_by_id = {r.scenario_id: r.candidates for r in committed_routes}
-    return tuple(
-        (r.scenario_id, _pending_change_count(r.candidates, committed_by_id.get(r.scenario_id, ()))) for r in routes
-    )
+    committed_by_id = {r.scenario_id: r for r in committed_routes}
+    return tuple((r.scenario_id, _route_change_count(r, committed_by_id.get(r.scenario_id))) for r in routes)
 
 
 def _route_by_id(routes: tuple[ScenarioRouteDraft, ...], scenario_id: str) -> ScenarioRouteDraft | None:
@@ -320,6 +349,9 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         # 原始快照元数据（用于重建 CAS payload，不进 state）
         self._raw_connections: tuple[Mapping[str, Any], ...] = ()
         self._usage_policy: Mapping[str, Any] = {}
+        # D6-08 保存门事实源：目标级外发授权与当前授权范围世代（只读，随快照刷新）。
+        self._security_grants: tuple[Mapping[str, Any], ...] = ()
+        self._security_scope_version: int = 1
         # F01：每场景草稿编辑版本（单调递增，不进入 state）。保存发起时冻结版本，
         # 回执只在版本未变时对齐草稿，避免把保存等待期间产生的草稿 B 吸收为基线。
         self._draft_versions: dict[str, int] = dict.fromkeys(SCENARIO_IDS, 0)
@@ -385,6 +417,8 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         self._config_revision = snapshot.config_revision
         self._raw_connections = snapshot.connections
         self._usage_policy = snapshot.usage_policy
+        self._security_grants = snapshot.security_grants
+        self._security_scope_version = snapshot.security_scope_version
         self._undo = None
         # F13：load 重建快照选项列表，阶段内注入一并失效（重置追踪，不留恢复阴影）
         self._wizard_option_id = None
@@ -438,6 +472,8 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         self._config_revision = snapshot.config_revision
         self._raw_connections = snapshot.connections
         self._usage_policy = snapshot.usage_policy
+        self._security_grants = snapshot.security_grants
+        self._security_scope_version = snapshot.security_scope_version
         self._undo = None
         self._bump_all_draft_versions()  # 基线前移：在途保存视为已产生新版本（保守保留草稿）
         changes: dict[str, Any] = {
@@ -460,13 +496,27 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
     # ------------------------------------------------------------------
 
     def select_scenario(self, scenario_id: str) -> None:
-        """切换场景：保留各自草稿与未保存计数，仅改变当前选中。"""
+        """切换场景：保留各自草稿与未保存计数，仅改变当前选中。
+
+        选择器随场景切换关闭（选择器绑定当前场景草稿，跨场景保留会渲染错误
+        目标列表）。
+        """
         if scenario_id not in SCENARIO_IDS or scenario_id == self._state.selected_scenario:
             return
-        self._set_state(selected_scenario=scenario_id)
+        self._set_state(selected_scenario=scenario_id, candidate_picker_open=False)
 
-    def open_candidate_picker(self) -> None:
-        self._set_state(candidate_picker_open=True)
+    def open_candidate_picker(self, target: str = _PICKER_TARGET_MAIN) -> None:
+        """打开候选选择器；``target`` 指定编辑主路由还是独立情绪子路由（D6-08）。"""
+        if target not in _PICKER_TARGETS:
+            return
+        self._set_state(candidate_picker_open=True, candidate_picker_target=target)
+
+    def open_sentiment_candidate_picker(self) -> None:
+        """打开独立情绪子候选选择器（仅 news_annotation 独立模式使用）。"""
+        route = self.current_draft()
+        if route is None or route.scenario_id != "news_annotation":
+            return
+        self.open_candidate_picker(_PICKER_TARGET_SENTIMENT)
 
     def close_candidate_picker(self) -> None:
         self._set_state(candidate_picker_open=False)
@@ -517,6 +567,66 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         candidates[index + 1], candidates[index] = candidates[index], candidates[index + 1]
         self._undo = _PendingUndo(route.scenario_id, "move_down", connection_id, index)
         self._apply_current(route, tuple(candidates), undo_available=True)
+
+    # ------------------------------------------------------------------
+    # 独立情绪子候选编辑（D6-08：task_routes.sentiment.candidates）
+    # ------------------------------------------------------------------
+
+    def can_move_sentiment_up(self, connection_id: str) -> bool:
+        """独立情绪候选是否可上移（首行对应按钮禁用）。"""
+        route = self.current_draft()
+        if route is None or connection_id not in route.sentiment_candidates:
+            return False
+        return route.sentiment_candidates.index(connection_id) > 0
+
+    def can_move_sentiment_down(self, connection_id: str) -> bool:
+        """独立情绪候选是否可下移（末行对应按钮禁用）。"""
+        route = self.current_draft()
+        if route is None or connection_id not in route.sentiment_candidates:
+            return False
+        return route.sentiment_candidates.index(connection_id) < len(route.sentiment_candidates) - 1
+
+    def add_sentiment_candidate(self, connection_id: str) -> None:
+        """追加独立情绪子候选（仅新闻场景；已选连接不重复添加）。"""
+        route = self.current_draft()
+        if route is None or route.scenario_id != "news_annotation":
+            return
+        if connection_id in route.sentiment_candidates:
+            return
+        self._apply_sentiment_current(route, (*route.sentiment_candidates, connection_id))
+
+    def remove_sentiment_candidate(self, connection_id: str) -> None:
+        """移除独立情绪子候选（不删除连接定义）。"""
+        route = self.current_draft()
+        if route is None or connection_id not in route.sentiment_candidates:
+            return
+        index = route.sentiment_candidates.index(connection_id)
+        new_candidates = route.sentiment_candidates[:index] + route.sentiment_candidates[index + 1 :]
+        self._apply_sentiment_current(route, new_candidates)
+
+    def move_sentiment_up(self, connection_id: str) -> None:
+        """上移独立情绪子候选；首行时 no-op。"""
+        route = self.current_draft()
+        if route is None or connection_id not in route.sentiment_candidates:
+            return
+        index = route.sentiment_candidates.index(connection_id)
+        if index == 0:
+            return
+        candidates = list(route.sentiment_candidates)
+        candidates[index - 1], candidates[index] = candidates[index], candidates[index - 1]
+        self._apply_sentiment_current(route, tuple(candidates))
+
+    def move_sentiment_down(self, connection_id: str) -> None:
+        """下移独立情绪子候选；末行时 no-op。"""
+        route = self.current_draft()
+        if route is None or connection_id not in route.sentiment_candidates:
+            return
+        index = route.sentiment_candidates.index(connection_id)
+        if index >= len(route.sentiment_candidates) - 1:
+            return
+        candidates = list(route.sentiment_candidates)
+        candidates[index + 1], candidates[index] = candidates[index], candidates[index + 1]
+        self._apply_sentiment_current(route, tuple(candidates))
 
     def undo_last_move(self) -> None:
         """撤销最后一次移动 / 移除（单级，只改草稿）；无记录即 no-op。"""
@@ -684,6 +794,12 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         # 冻结发起时快照：A 的保存形态、payload、CAS 期望 revision 与本场景编辑版本。
         expected_revision = self._config_revision
         save_route = self._save_route_for(scenario_id)
+        # D6-08 保存门：独立情绪模式必须先具备合格且已授权（外发）的情绪候选，
+        # 否则落盘必然产出无候选可用的专用情绪链（R21 不把不可用伪装为可用）。
+        gate_message = self._sentiment_gate_message(save_route)
+        if gate_message is not None:
+            self._set_state(save_state=_SAVE_ERROR, message=gate_message)
+            return
         start_version = self._draft_version(scenario_id)
         payload = self._build_payload_with_route(scenario_id, save_route)
 
@@ -852,6 +968,16 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
             changes["undo_available"] = undo_available
         self._set_state(**changes)
 
+    def _apply_sentiment_current(self, route: ScenarioRouteDraft, sentiment_candidates: tuple[str, ...]) -> None:
+        """写入独立情绪子候选（只改草稿，递增编辑版本并重算未保存计数）。"""
+        new_route = replace(route, sentiment_candidates=sentiment_candidates)
+        new_routes = _replace_route(self._state.routes, route.scenario_id, new_route)
+        self._bump_draft_version(route.scenario_id)
+        self._set_state(
+            routes=new_routes,
+            dirty_counts=_compute_dirty_counts(new_routes, self._state.committed_routes),
+        )
+
     @staticmethod
     def _overlay_option(
         options: tuple[ConnectionOption, ...], injected: ConnectionOption
@@ -896,6 +1022,67 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         )
         if new_revision is not None and new_revision > self._config_revision:
             self._config_revision = new_revision
+
+    def _sentiment_gate_message(self, route: ScenarioRouteDraft) -> Message | None:
+        """独立情绪模式保存门（D6-08）：候选非空 + 适配器能力合格 + 远程已授权。
+
+        - 仅 ``news_annotation`` 且 ``sentiment_mode == "dedicated"`` 生效；
+        - 适配器资格：``gguf_sentiment`` 专用链，或 ``litellm_chat`` / ``gguf_chat``
+          且该连接对 ``task_id="sentiment"`` 的能力证据非 ``unsupported``（证据缺失
+          即 unknown，与 Executor 门控口径一致，不臆断禁用）；
+        - 外发授权：需要外发的候选必须有当前目标 + 当前授权范围世代的有效 grant
+          （与运行时 ``authorize_attempt`` 匹配口径同构）；本地 kind 不外发。
+
+        Returns:
+            ``None`` 表示通过；否则返回阻断保存的提示消息（不发起提交）。
+        """
+        if route.scenario_id != "news_annotation" or route.sentiment_mode != "dedicated":
+            return None
+        if not route.sentiment_candidates:
+            return Message("model_routes_sentiment_requires_candidates")
+        for connection_id in route.sentiment_candidates:
+            option = next(
+                (o for o in self._state.available_connections if o.connection_id == connection_id),
+                None,
+            )
+            if option is None or not option.enabled:
+                return Message("model_routes_sentiment_candidate_ineligible")
+            if not self._sentiment_capable(option):
+                return Message("model_routes_sentiment_candidate_ineligible")
+            if self._sentiment_requires_egress(option) and not self._sentiment_has_egress_grant(connection_id):
+                return Message("model_routes_sentiment_egress_required")
+        return None
+
+    @staticmethod
+    def _sentiment_capable(option: ConnectionOption) -> bool:
+        """连接是否可承载独立情绪子任务（D6-08 适配器能力资格）。"""
+        if option.adapter_kind == _SENTIMENT_ADAPTER_KIND:
+            return True
+        if option.adapter_kind in _SENTIMENT_CHAT_ADAPTER_KINDS:
+            return option.capability_for(_SENTIMENT_TASK_ID) != "unsupported"
+        return False  # 未知 kind fail-closed（不臆断可用）
+
+    @staticmethod
+    def _sentiment_requires_egress(option: ConnectionOption) -> bool:
+        """候选是否产生网络外发（未知 kind fail-closed 一律要求授权）。"""
+        return adapter_kind_requires_egress(option.adapter_kind)
+
+    def _sentiment_has_egress_grant(self, connection_id: str) -> bool:
+        """该情绪候选是否持有当前目标 + 当前授权范围世代的有效外发授权。"""
+        raw = next((c for c in self._raw_connections if str(c.get("connection_id")) == connection_id), None)
+        if raw is None:
+            return False
+        target = normalize_egress_target(raw.get("api_base"))
+        if target is None:
+            return False
+        return any(
+            str(grant.get("connection_id")) == connection_id
+            and grant.get("purpose") == "news_annotation"
+            and grant.get("target_fingerprint") == target
+            and grant.get("scope_version") == self._security_scope_version
+            and not grant.get("revoked_at")
+            for grant in self._security_grants
+        )
 
     def _save_route_for(self, scenario_id: str) -> ScenarioRouteDraft:
         """当前场景草稿的「保存形态」：语义相对已提交基线变化时递增 route_revision。
