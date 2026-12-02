@@ -69,6 +69,16 @@ STRATEGY_CONTEXT_MAX_LEN = 1600
 # analyze_stock 中新闻/概念列表截断长度
 NEWS_LIST_LIMIT = 5
 CONCEPTS_LIMIT = 8
+# D6-10：stock_info 中已知量纲列 → i18n 单位标签键。单位正本为 Tushare 日线原始口径
+# （见 ui/components/unit_format.py 的「Tushare 原始数据单位（真值，禁改）」与
+# data/constants.py 的 DAILY_QUOTES_COLUMN_UNITS）：amount=千元、vol=手、
+# total_mv / circ_mv=万元。仅对存在的字段附注，缺失值仍由 clean_stock_info 过滤。
+_STOCK_INFO_UNIT_LABEL_KEYS = {
+    "amount": "ai_unit_thousand",
+    "vol": "ai_unit_lot",
+    "total_mv": "ai_unit_ten_thousand",
+    "circ_mv": "ai_unit_ten_thousand",
+}
 
 
 def _news_date_label(item: dict) -> str:
@@ -545,7 +555,14 @@ class StockAnalysisService:
             # 剔除 name，保证回测分析基于历史时点可观测信息。
             clean_stock_info.pop("name", None)
 
-        stock_xml = "\n".join([f"  {k}: {v}" for k, v in clean_stock_info.items()])
+        # D6-10：已知量纲列附注真实数据源单位，避免与 <financials> 的亿元口径相差万倍被模型误读。
+        def _format_stock_info_line(key: str, value) -> str:
+            unit_key = _STOCK_INFO_UNIT_LABEL_KEYS.get(key)
+            if unit_key is None:
+                return f"  {key}: {value}"
+            return f"  {key}({I18n.get(unit_key)}): {value}"
+
+        stock_xml = "\n".join([_format_stock_info_line(k, v) for k, v in clean_stock_info.items()])
 
         # Fetch Learning Context (Few-Shot) — skip if caller pre-fetched
         # D4-M3 可追溯：直接分析路径（无批量预取）自取学习上下文时记录注入样本元数据。
