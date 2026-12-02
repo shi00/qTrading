@@ -462,6 +462,21 @@ def _rerender(env: dict) -> Any:
     return result
 
 
+def _run_settings_load(env: dict) -> None:
+    """驱动挂载后由 ``page.run_task`` 调度的 ``settings_vm.load()`` 并重渲染。
+
+    D8-06: 配置与 keyring 状态改为挂载后异步加载，横幅断言必须先等 load 完成。
+    """
+    load_handlers = [
+        call.args[0]
+        for call in env["page"].run_task.call_args_list
+        if call.args and getattr(call.args[0], "__name__", "") == "load"
+    ]
+    assert load_handlers, "SystemTab 挂载未调度 settings_vm.load"
+    asyncio.run(load_handlers[0]())
+    _rerender(env)
+
+
 @pytest.fixture
 def system_tab_env(mock_i18n_state, mock_app_colors_state, monkeypatch):
     """挂载 SystemTab,返回包含 component/page/result/mocks 的 dict。
@@ -1973,15 +1988,17 @@ class TestLegacyKeyWarningBanner:
     """
 
     def test_banner_rendered_when_legacy_key_present(self, legacy_key_present, system_tab_env) -> None:
-        """has_legacy_key_files=True → 渲染 legacy 密钥告警标题文本。"""
+        """has_legacy_key_files=True → 异步加载完成后渲染 legacy 密钥告警标题文本。"""
         env = system_tab_env
+        _run_settings_load(env)
         rendered = _walk_all_controls(env["result"])
         texts = [t.value for t in rendered if isinstance(t, ft.Text) and t.value]
         assert any("sys_legacy_key_warning_title" in str(d) for d in texts)
 
     def test_no_banner_when_no_legacy_key(self, legacy_key_absent, system_tab_env) -> None:
-        """has_legacy_key_files=False → 不渲染 legacy 密钥告警标题文本。"""
+        """has_legacy_key_files=False → 异步加载完成后不渲染 legacy 密钥告警标题文本。"""
         env = system_tab_env
+        _run_settings_load(env)
         rendered = _walk_all_controls(env["result"])
         texts = [t.value for t in rendered if isinstance(t, ft.Text) and t.value]
         assert not any("sys_legacy_key_warning_title" in str(d) for d in texts)
@@ -2015,16 +2032,28 @@ class TestKeyringUnavailableWarningBanner:
     在挂载前 patch 该函数，驱动告警条渲染/隐藏分支。
     """
 
-    def test_banner_rendered_when_keyring_unavailable(self, keyring_unavailable, system_tab_env) -> None:
-        """is_keyring_available=False → 渲染 keyring 不可用告警标题文本。"""
+    def test_no_banner_while_checking_even_if_probe_will_fail(self, keyring_unavailable, system_tab_env) -> None:
+        """加载中（keyring_checking=True）不误报不可用；load 完成后才渲染告警（R21）。"""
         env = system_tab_env
+        checking_texts = [t.value for t in _walk_all_controls(env["result"]) if isinstance(t, ft.Text) and t.value]
+        assert not any("sys_keyring_unavailable_title" in str(d) for d in checking_texts)
+
+        _run_settings_load(env)
+        loaded_texts = [t.value for t in _walk_all_controls(env["result"]) if isinstance(t, ft.Text) and t.value]
+        assert any("sys_keyring_unavailable_title" in str(d) for d in loaded_texts)
+
+    def test_banner_rendered_when_keyring_unavailable(self, keyring_unavailable, system_tab_env) -> None:
+        """is_keyring_available=False → 异步加载完成后渲染 keyring 不可用告警标题文本。"""
+        env = system_tab_env
+        _run_settings_load(env)
         rendered = _walk_all_controls(env["result"])
         texts = [t.value for t in rendered if isinstance(t, ft.Text) and t.value]
         assert any("sys_keyring_unavailable_title" in str(d) for d in texts)
 
     def test_no_banner_when_keyring_available(self, keyring_available, system_tab_env) -> None:
-        """is_keyring_available=True → 不渲染 keyring 不可用告警标题文本。"""
+        """is_keyring_available=True → 异步加载完成后不渲染 keyring 不可用告警标题文本。"""
         env = system_tab_env
+        _run_settings_load(env)
         rendered = _walk_all_controls(env["result"])
         texts = [t.value for t in rendered if isinstance(t, ft.Text) and t.value]
         assert not any("sys_keyring_unavailable_title" in str(d) for d in texts)
