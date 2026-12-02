@@ -2519,6 +2519,137 @@ class TestFormPayloadClosure:
         assert "model_connection_error_price_required" in errors
 
 
+# --- D6-06: output 单价必填 + 可选缓存价 / 汇率 ---
+
+
+class TestOptionalPricingFields:
+    """D6-06：llm_tokens 计价 output 单价必填；缓存价 / 汇率为可选（空 = 未知）。"""
+
+    @staticmethod
+    def _priced_litellm(vm: ModelConnectionsViewModel) -> None:
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_billing_mode("estimate_cost")
+
+    async def test_output_price_required_for_llm_tokens(self):
+        """只填输入价不满足必填：输出单价缺失须给出明确校验文案。"""
+        vm = _make_vm(_make_service())
+        await vm.load()
+        self._priced_litellm(vm)
+        vm.update_input_price("1.5")
+
+        errors = vm.validate_draft()
+
+        assert "model_connection_error_output_price_required" in errors
+
+    @pytest.mark.parametrize(
+        ("update_name", "value", "error_key"),
+        [
+            ("update_input_price", "-1", "model_connection_error_input_price_invalid"),
+            ("update_output_price", "abc", "model_connection_error_output_price_invalid"),
+            ("update_cache_read_price", "-0.1", "model_connection_error_cache_read_price_invalid"),
+            ("update_cache_write_price", "x", "model_connection_error_cache_write_price_invalid"),
+            ("update_fx_to_cny", "-7", "model_connection_error_fx_invalid"),
+        ],
+    )
+    async def test_invalid_amount_rejected(self, update_name, value, error_key):
+        """负数 / 非数值金额被拒绝（与持久化边界 validate_decimal_amount 同口径）。"""
+        vm = _make_vm(_make_service())
+        await vm.load()
+        self._priced_litellm(vm)
+        vm.update_input_price("1.5")
+        vm.update_output_price("3")
+        getattr(vm, update_name)(value)
+
+        assert error_key in vm.validate_draft()
+
+    async def test_optional_pricing_left_empty_is_unknown(self):
+        """缓存价 / 汇率留空可保存，且不写入业务合法默认（R21 未知语义）。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        self._priced_litellm(vm)
+        vm.update_input_price("1.5")
+        vm.update_output_price("3")
+
+        assert vm.validate_draft() == ()
+        assert await vm.save() is True
+
+        billing = svc.save_draft.await_args.args[0]["connections"][0]["billing"]
+        assert billing.get("cache_read_price_per_m") is None
+        assert billing.get("cache_write_price_per_m") is None
+        assert billing.get("fx_to_cny") is None
+
+    async def test_optional_pricing_passed_through(self):
+        """缓存价 / 汇率正确透传到 billing payload。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        self._priced_litellm(vm)
+        vm.update_input_price("1.5")
+        vm.update_output_price("3")
+        vm.update_cache_read_price("0.15")
+        vm.update_cache_write_price("0.2")
+        vm.update_fx_to_cny("7.2")
+
+        assert await vm.save() is True
+
+        billing = svc.save_draft.await_args.args[0]["connections"][0]["billing"]
+        assert billing["cache_read_price_per_m"] == "0.15"
+        assert billing["cache_write_price_per_m"] == "0.2"
+        assert billing["fx_to_cny"] == "7.2"
+
+    async def test_edit_loads_optional_pricing(self):
+        """编辑既有连接：缓存价 / 汇率回填草稿（可继续编辑，不丢失）。"""
+        raw = _conn(connection_id="c1", name="Existing")
+        raw["billing"] = {
+            "mode": "estimate_cost",
+            "pricing_unit": "llm_tokens",
+            "input_price_per_m": "1.5",
+            "output_price_per_m": "3",
+            "cache_read_price_per_m": "0.15",
+            "cache_write_price_per_m": "0.2",
+            "fx_to_cny": "7.2",
+        }
+        vm = _make_vm(_make_service(_snapshot(connections=(raw,))))
+        await vm.load()
+
+        vm.edit("c1")
+
+        assert vm.state.draft.cache_read_price_per_m == "0.15"
+        assert vm.state.draft.cache_write_price_per_m == "0.2"
+        assert vm.state.draft.fx_to_cny == "7.2"
+
+    async def test_clearing_optional_pricing_overrides_baseline(self):
+        """显式清空缓存价 / 汇率 → 写 None 覆盖旧基线，不让旧值复活（R21）。"""
+        raw = _conn(connection_id="c1", name="Existing")
+        raw["billing"] = {
+            "mode": "estimate_cost",
+            "pricing_unit": "llm_tokens",
+            "input_price_per_m": "1.5",
+            "output_price_per_m": "3",
+            "cache_read_price_per_m": "0.15",
+            "cache_write_price_per_m": "0.2",
+            "fx_to_cny": "7.2",
+        }
+        svc = _make_service(_snapshot(connections=(raw,)))
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_cache_read_price("")
+        vm.update_cache_write_price("")
+        vm.update_fx_to_cny("")
+
+        assert await vm.save() is True
+
+        billing = svc.save_draft.await_args.args[0]["connections"][0]["billing"]
+        assert billing["cache_read_price_per_m"] is None
+        assert billing["cache_write_price_per_m"] is None
+        assert billing["fx_to_cny"] is None
+
+
 # --- F30: 重基（rebase）---
 
 
