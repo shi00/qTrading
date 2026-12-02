@@ -19,6 +19,7 @@ import pytest
 from core.model_management_types import NormalizedLLMUsage
 from services.ai_service.connection_pricing import (
     ConnectionPricing,
+    _component_cost,
     compute_cost_cny,
     parse_connection_pricing,
     pricing_from_metadata,
@@ -127,6 +128,25 @@ class TestComputeCostCny:
         )
         assert cost == "4.0000"
 
+    def test_zero_cache_read_without_price_is_priced(self):
+        """D6-06：供应商返回 cached_tokens=0 而连接未配缓存单价 → 该分量确定为
+        零成本，整笔仍可计（不得因缺价落入 unpriced）。
+        uncached 1_000_000*2/1e6 + cache_read 0 + output 250_000*8/1e6 = 4。"""
+        cost = compute_cost_cny(
+            _pricing(cache_read_price_per_m=None),
+            _usage(cache_read_tokens=0),
+        )
+        assert cost == "4.0000"
+
+    def test_zero_cache_write_without_price_is_priced(self):
+        """D6-06 同源：cache_write_tokens=0 且无 cache_write 单价 → 确定零，不失效。
+        2 + 0.5 + 0 + 2 = 4.5。"""
+        cost = compute_cost_cny(
+            _pricing(cache_write_price_per_m=None),
+            _usage(cache_write_tokens=0),
+        )
+        assert cost == "4.5000"
+
     def test_cache_write_component_priced_when_reported(self):
         """缓存写分量防御性支持：报告 + 单价 → 计入。"""
         cost = compute_cost_cny(
@@ -165,6 +185,27 @@ class TestComputeCostCny:
         usage = _usage(uncached_input_tokens=50, cache_read_tokens=None, cache_write_tokens=None, output_tokens=50)
         # 50/1e6*1 + 50/1e6*0 = 0.00005 → HALF_UP → 0.0001
         assert compute_cost_cny(pricing, usage) == "0.0001"
+
+
+class TestComponentCost:
+    """``_component_cost`` 语义固化：已知零 / 未知 / 非法三者不可混淆（R21）。"""
+
+    def test_none_tokens_is_unknown(self):
+        """tokens=None（上游未返回该维度）→ None（未知，不静默当零成本）。"""
+        assert _component_cost(None, Decimal("2.00")) is None
+
+    def test_zero_tokens_is_known_zero_regardless_of_price(self):
+        """tokens==0 → 确定零，与单价是否配置无关（D6-06 核心）。"""
+        assert _component_cost(0, None) == Decimal("0")
+        assert _component_cost(0, Decimal("2.00")) == Decimal("0")
+
+    def test_positive_tokens_without_price_is_unknown(self):
+        """tokens>0 且单价缺失 → None（部分未知 = 整体未知）。"""
+        assert _component_cost(100, None) is None
+
+    def test_negative_tokens_is_unknown(self):
+        """负 token（非法用量）→ None。"""
+        assert _component_cost(-5, Decimal("2.00")) is None
 
 
 class TestParseConnectionPricing:

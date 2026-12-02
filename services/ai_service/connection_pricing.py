@@ -16,7 +16,8 @@ cost 与 usage 同源，避免观察时点计价在重试场景下与成功 atte
 分量语义（与 litellm_client 归一化一致，§9.1 ``input_total = uncached +
 cache_read + cache_write``）：缓存 token 字段为 None 表示供应商未报告该分量
 （uncached 已覆盖全部输入），该分量不计价；token 非 None 而对应单价缺失 →
-整体不可计价（部分未知 = 整体未知，不把未知分量伪装为 0）。
+整体不可计价（部分未知 = 整体未知，不把未知分量伪装为 0）。零用量
+（``tokens == 0``）恒为确定零成本，不因单价缺失而令整笔计价失效（D6-06）。
 """
 
 from __future__ import annotations
@@ -165,13 +166,35 @@ def pricing_from_metadata(snapshot: Any) -> ConnectionPricing | None:
 
 
 def _component_cost(tokens: int | None, price_per_m: Decimal | None) -> Decimal | None:
-    """单分量成本（token / 1e6 × 单价）；token 未报告 → 0（分量不存在），
-    token 报告而单价缺失 → None（部分未知 = 整体未知）。"""
+    """单分量成本（token / 1e6 × 单价，R21 未知不伪装）。
+
+    - ``tokens == 0``：确定为 ``Decimal("0")``——零用量零成本，与单价是否配置
+      无关（供应商报告 ``cached_tokens: 0`` 而连接未配缓存单价时，也不得因此
+      令整笔计价失效）；
+    - ``tokens is None``：上游未返回该维度用量 → 未知 ``None``（不静默当零成本）；
+    - ``tokens > 0`` 且单价缺失 → 未知 ``None``（部分未知 = 整体未知）；
+    - 负 token（非法用量）→ ``None``。
+    """
     if tokens is None:
+        return None
+    if tokens == 0:
         return Decimal("0")
     if tokens < 0 or price_per_m is None:
         return None
     return Decimal(tokens) / _TOKENS_PER_M * price_per_m
+
+
+def _cache_component_cost(tokens: int | None, price_per_m: Decimal | None) -> Decimal | None:
+    """缓存分量成本（cache_read / cache_write）。
+
+    归一化口径 ``input_total = uncached + cache_read + cache_write``：缓存 token
+    为 ``None`` 表示供应商未报告该分量、uncached 已覆盖全部输入，故该分量成本
+    **确定为** ``Decimal("0")``（分量不存在，而非未知）；报告值（含 ``0``）交由
+    :func:`_component_cost`：``0`` → 确定零，``> 0`` 而单价缺失 → 未知 ``None``。
+    """
+    if tokens is None:
+        return Decimal("0")
+    return _component_cost(tokens, price_per_m)
 
 
 def compute_cost_cny(
@@ -213,8 +236,8 @@ def compute_cost_cny(
         output = usage.output_tokens
         if uncached is None or output is None:
             return None
-        cache_read = _component_cost(usage.cache_read_tokens, pricing.cache_read_price_per_m)
-        cache_write = _component_cost(usage.cache_write_tokens, pricing.cache_write_price_per_m)
+        cache_read = _cache_component_cost(usage.cache_read_tokens, pricing.cache_read_price_per_m)
+        cache_write = _cache_component_cost(usage.cache_write_tokens, pricing.cache_write_price_per_m)
         input_cost = _component_cost(uncached, pricing.input_price_per_m)
         output_cost = _component_cost(output, pricing.output_price_per_m)
         if cache_read is None or cache_write is None or input_cost is None or output_cost is None:
