@@ -462,11 +462,15 @@ def ensure_defaults():
 
 
 def load_config():
-    """Load config with Read Lock and Validation."""
+    """Load config with Read Lock and Validation.
+
+    D8-06: 返回 ``_config_cache`` 的**深拷贝**——嵌套 dict/list 不得与全局缓存
+    共享引用，否则调用方原地修改会静默污染全局缓存（浅拷贝只隔离顶层）。
+    """
     _migrate_config_location()
     with cfg.ConfigHandler._lock.gen_rlock():
         if cfg.ConfigHandler._config_cache is not None:
-            return cfg.ConfigHandler._config_cache.copy()
+            return copy.deepcopy(cfg.ConfigHandler._config_cache)
 
         if os.path.exists(cfg.CONFIG_FILE):
             try:
@@ -490,14 +494,14 @@ def load_config():
                             DataSanitizer.sanitize_error(e),
                         )
                         cfg.ConfigHandler._config_cache = get_default_config()
-                        return cfg.ConfigHandler._config_cache.copy()
+                        return copy.deepcopy(cfg.ConfigHandler._config_cache)
                     validated = AppConfig.model_validate(raw_data)
                     cfg.ConfigHandler._config_cache = validated.model_dump()
-                    return cfg.ConfigHandler._config_cache.copy()
+                    return copy.deepcopy(cfg.ConfigHandler._config_cache)
             except ValidationError as e:
                 cfg.logger.warning("[ConfigHandler] Config validation failed: %s", DataSanitizer.sanitize_error(e))
                 cfg.ConfigHandler._config_cache = get_default_config()
-                return cfg.ConfigHandler._config_cache.copy()
+                return copy.deepcopy(cfg.ConfigHandler._config_cache)
             # NOTE(lazy): 配置文件 IO 失败兜底. ceiling: 系统级磁盘故障/权限拒绝. upgrade: 引入文件可读性预检或重试.
             except Exception as e:
                 cfg.logger.warning(
@@ -505,7 +509,7 @@ def load_config():
                     DataSanitizer.sanitize_error(e),
                 )
                 cfg.ConfigHandler._config_cache = get_default_config()
-                return cfg.ConfigHandler._config_cache.copy()
+                return copy.deepcopy(cfg.ConfigHandler._config_cache)
         return {}
 
 

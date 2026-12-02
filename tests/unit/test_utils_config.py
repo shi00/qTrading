@@ -40,6 +40,17 @@ class TestConfigHandler:
         config_data = ConfigHandler.load_config()
         assert config_data == {}
 
+    def test_load_config_returns_deep_copy_of_nested_structures(self, isolated_config):
+        """D8-06: load_config 必须深拷贝，调用方原地修改不得污染全局缓存。"""
+        assert ConfigHandler.save_config({"llm_failover_models": ["a", "b"], "llm_custom_models": {"p": ["m1"]}})
+        first = ConfigHandler.load_config()
+        first["llm_failover_models"].append("c")
+        first["llm_custom_models"]["p"].append("m2")
+
+        second = ConfigHandler.load_config()
+        assert second["llm_failover_models"] == ["a", "b"]
+        assert second["llm_custom_models"]["p"] == ["m1"]
+
     def test_save_and_load_config(self, isolated_config):
         test_data = {"test_key": "test_value"}
         result = ConfigHandler.save_config(test_data)
