@@ -1,5 +1,7 @@
 """ui/agent_decision_arbiter.py 单测（检视 P02：统一决定仲裁）。"""
 
+import asyncio
+from collections.abc import Iterator
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -12,9 +14,19 @@ from ui.agent_decision_arbiter import (
     DecisionArbiter,
     get_decision_arbiter,
     has_open_modal_dialog,
+    submit_arbitrated_action,
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _reset_global_arbiter() -> Iterator[None]:
+    """全局仲裁器非 register_singleton，需在此显式隔离，避免跨用例污染（R7）。"""
+
+    get_decision_arbiter().reset()
+    yield
+    get_decision_arbiter().reset()
 
 
 class TestDecisionArbiter:
@@ -126,3 +138,71 @@ class TestHasOpenModalDialog:
         page = MagicMock()
         page._dialogs.controls = []
         assert has_open_modal_dialog(page) is False
+
+
+class TestSubmitArbitratedAction:
+    """统一动作管线：占槽后调度不得留死锁（D09-04）。"""
+
+    def test_page_none_refuses_without_reserving_slot(self) -> None:
+        async def _action() -> None:  # pragma: no cover - 不应被调用
+            return None
+
+        refusal = submit_arbitrated_action(
+            page=None,
+            owner="owner-a",
+            decision_id="d-1",
+            execution_id="e-1",
+            round_id="r-1",
+            action=_action,
+        )
+
+        assert refusal == REFUSAL_BUSY
+        assert get_decision_arbiter().owner is None, "无页面时不得占用唯一槽位"
+
+    def test_scheduling_failure_releases_slot_and_propagates(self) -> None:
+        def _boom(_task: object) -> None:
+            raise RuntimeError("event loop closed")
+
+        page = SimpleNamespace(run_task=_boom)
+
+        async def _action() -> None:  # pragma: no cover - 不应被启动
+            return None
+
+        with pytest.raises(RuntimeError, match="event loop closed"):
+            submit_arbitrated_action(
+                page=page,
+                owner="owner-a",
+                decision_id="d-1",
+                execution_id="e-1",
+                round_id="r-1",
+                action=_action,
+            )
+
+        assert get_decision_arbiter().owner is None, "调度异常后必须释放槽位，避免全局永久死锁"
+
+    def test_scheduled_action_runs_once_and_releases_slot(self) -> None:
+        captured: dict[str, object] = {}
+
+        def _capture(task: object) -> None:
+            captured["task"] = task
+
+        page = SimpleNamespace(run_task=_capture)
+        ran: list[bool] = []
+
+        async def _action() -> None:
+            ran.append(True)
+
+        refusal = submit_arbitrated_action(
+            page=page,
+            owner="owner-a",
+            decision_id="d-1",
+            execution_id="e-1",
+            round_id="r-1",
+            action=_action,
+        )
+
+        assert refusal is None
+        assert get_decision_arbiter().owner == "owner-a", "受理后至动作完成前占用槽位"
+        asyncio.run(captured["task"]())  # type: ignore[operator]  # 回调为已捕获的协程函数
+        assert ran == [True]
+        assert get_decision_arbiter().owner is None, "动作完成后释放槽位"

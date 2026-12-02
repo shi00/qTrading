@@ -46,6 +46,7 @@ from ui.viewmodels.business_research_view_model import (
     shared_business_research,
 )
 from ui.viewmodels.decision_center_view_model import (
+    NOTICE_STALE,
     DecisionCenterService,
     resolve_tool_grant_revoker,
     shared_decision_center,
@@ -939,7 +940,8 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             return
         item = decision_vm.state.item_by_id(decision_id)
         if item is None:
-            page.run_task(action)
+            # 决定已移出待处理列表：不绕过单槽/模态仲裁执行远端写，如实提示过期。
+            decision_vm.report_refusal(NOTICE_STALE)
             return
         refusal = submit_arbitrated_action(
             page=page,
