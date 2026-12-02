@@ -1402,8 +1402,9 @@ class TestTaskManagerInitDb:
         cache = _make_init_db_cache(pd.DataFrame())
         cache.write_db = AsyncMock(side_effect=RuntimeError("boom"))
         with _patch_init_db_cache(cache):
-            with pytest.raises(RuntimeError):
+            with pytest.raises(RuntimeError) as exc_info:
                 await mgr.init_db()
+        assert str(exc_info.value) == "boom"
         assert mgr._db_ready is False
         assert mgr._admission_closed is True
 
