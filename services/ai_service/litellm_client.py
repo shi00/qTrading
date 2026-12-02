@@ -1308,7 +1308,8 @@ class LiteLLMClient:
             "destination": f"llm:{litellm_model}",
             "category": request.scenario_id,
             "item_count": len(messages),
-            "payload_size_bytes": sum(len(m.get("content") or "") for m in messages),
+            # D8-04/R21：按 UTF-8 真实字节计量，不用字符数冒充字节数。
+            "payload_size_bytes": _chat_payload_size_bytes(messages),
             "destination_host": destination_host_from_url(resolved_connection.api_base),
         }
 
@@ -1899,21 +1900,44 @@ class LiteLLMClient:
                     len(messages),
                 )
 
-                # SEC-03：集中出口元数据审计（共享 helper，单一事实源，见
-                # _record_cloud_egress 注释）。审计失败不阻断 AI 主流程。
-                await self._record_cloud_egress(messages, model=model, category=purpose)
-
+                # SEC-03（D8-04）：审计记录移至真实调用出口——只有拿到最终结果后
+                # 才按 sent / failed / cancelled 落一条记录，绝不「未发先记 sent」。
+                # 审计失败不阻断 AI 主流程（_record_cloud_egress 内部降级，R2 例外）。
+                base_url = self._service._litellm_config.get("base_url")
+                egress_kwargs: dict = {
+                    "model": model,
+                    "category": purpose,
+                    "destination_host": destination_host_from_url(base_url if isinstance(base_url, str) else None),
+                }
                 # 经组合根 (self._service) 调用：保证测试对 AIService 实例属性
                 # （如 `svc._chat_completion_litellm = AsyncMock(...)`）的 monkeypatch 生效。
-                result = await self._service._chat_completion_litellm(
-                    messages,
-                    on_chunk=on_chunk,
-                    model_override=model,
-                    temperature=temperature,
-                    timeout=timeout,
-                    response_format={"type": "json_object"} if json_mode else None,
-                    response_schema=response_schema if (json_mode and response_schema is not None) else None,
-                )
+                try:
+                    result = await self._service._chat_completion_litellm(
+                        messages,
+                        on_chunk=on_chunk,
+                        model_override=model,
+                        temperature=temperature,
+                        timeout=timeout,
+                        response_format={"type": "json_object"} if json_mode else None,
+                        response_schema=response_schema if (json_mode and response_schema is not None) else None,
+                    )
+                except asyncio.CancelledError:
+                    await self._record_cloud_egress(
+                        messages,
+                        status="cancelled",
+                        error_category="cancelled",
+                        **egress_kwargs,
+                    )
+                    raise  # R2: 取消必须传播
+                except Exception as exc:
+                    await self._record_cloud_egress(
+                        messages,
+                        status="failed",
+                        error_category=classify_error(exc, context="llm").get("code"),
+                        **egress_kwargs,
+                    )
+                    raise
+                await self._record_cloud_egress(messages, status="sent", **egress_kwargs)
                 # `or ""`：message.content 为 None（tool_calls/reasoning 响应合法形态）
                 # 时，None 直传会让下游 json.loads 抛 TypeError 绕过 "Invalid JSON"
                 # 收敛语义；归一为空串后统一走 JSONDecodeError → ValueError 收敛。
@@ -1966,32 +1990,43 @@ class LiteLLMClient:
         *,
         model: str | None,
         category: str,
+        status: str,
+        error_category: str | None = None,
+        destination_host: str | None = None,
     ) -> None:
         """SEC-03 集中云端外发元数据审计（各 cloud 出口路径共享的单一事实源）。
 
+        **按一次尝试的最终结果记录**（D8-04）：``status`` 必须由真实结局决定——
+        成功 ``sent``、失败/超时/内容拒绝 ``failed`` + ``error_category``、取消
+        ``cancelled``。禁止在发起网络请求前以默认 ``sent`` 预记（未证实的外发
+        不得伪装成功，R21）。
+
         记录时间/目的地/类别/载荷字节/条目数，**不记 prompt 内容本身**，避免二次泄露。
+        ``payload_size_bytes`` 按 UTF-8 真实字节计量（``_chat_payload_size_bytes``）。
         destination 用真实 effective model（含 failover cross-provider 前缀，经
-        ``_resolve_effective_model`` 单点解析），与本请求实际发送的 model 一致。
+        ``_resolve_effective_model`` 单点解析）；``destination_host`` 为已知出口主机，
+        无法确定时保持 ``None``（R21 不伪装）。
 
         仅 **cloud** 出口调用（local 分支数据不出本机，无需记录）。审计失败不阻断 AI
         主流程（R2：CancelledError 必须传播）。
         """
         try:
-            from utils.egress_audit import EgressAudit
-
             llm_config = self._service._litellm_config
             effective_model = _resolve_effective_model(llm_config, model)
-            await EgressAudit().record(
-                destination=f"llm:{effective_model}",
-                category=category,
-                item_count=len(messages),
-                # None/非 str content 兜底: 防 payload 计算抛错导致该次外发漏记
-                payload_size_bytes=sum(len(m.get("content") or "") for m in messages),
-            )
-        except asyncio.CancelledError:
-            raise  # R2: 必须传播
+            payload_size_bytes = _chat_payload_size_bytes(messages)
         except Exception:
-            pass
+            # 审计元数据构造失败（异常配置/不可序列化多模态分段）仅降级，
+            # 绝不因记账失败掩盖或阻断真实调用结果（R2 取消除外）。
+            return
+        await _audit_egress_outcome(
+            destination=f"llm:{effective_model}",
+            category=category,
+            item_count=len(messages),
+            payload_size_bytes=payload_size_bytes,
+            status=status,
+            destination_host=destination_host,
+            error_category=error_category,
+        )
 
     @log_async_operation(threshold_ms=PerfThreshold.AI_INFERENCE, log_args=False)
     async def _router_failover(
@@ -2094,10 +2129,10 @@ class LiteLLMClient:
                     context_window,
                 )
 
-            # SEC-03 入口审计：记 primary 意图（一次）。审计失败不阻断 AI 主流程
-            # （_record_cloud_egress 内部已吞异常，R2 CancelledError 除外）。
-            await self._record_cloud_egress(messages, model=primary, category=purpose)
-
+            # SEC-03（D8-04）：不再在调用前预记 primary 为 sent——审计移至结果确定后，
+            # 按 sent / failed / cancelled 落盘。Router 为黑盒：内部重试/中间 fallback
+            # 的真实子尝试次数不可观测，本层**不伪造精确尝试计数**；每条记录只表达
+            # 「本次外层分发的最终结局」，fallback 时补记实际生效目的地（见下）。
             stream = on_chunk is not None
             # Router 以池内 model_name 定位模型（build_router_model_list 的
             # model_name=primary）；timeout/temperature/response_format 与
@@ -2113,6 +2148,9 @@ class LiteLLMClient:
             if json_mode:
                 router_params["response_format"] = {"type": "json_object"}
 
+            # 审计幂等标记：网络结局一旦确定即置 True，后续 JSON 解析异常不得再补记
+            # 一条 failed（同一次尝试只落一条终态记录）。
+            egress_recorded = False
             try:
                 if stream:
                     # AI-01 计价链路（与 _chat_completion_litellm 同源）：流式无条件
@@ -2142,15 +2180,28 @@ class LiteLLMClient:
                             result["usage"]["completion_tokens"],
                         )
 
-                # SEC-03 补记：实际生效模型与 primary 不一致 → Router 已跨供应商
-                # fallback，补记真实目的地（双层审计落地）。
+                # SEC-03（D8-04）：按真实结局记录。实际生效模型与 primary 不一致
+                # 说明 Router 已跨供应商 fallback：primary 不再是 sent（记 failed；
+                # 其失败原因被 Router 吞没，分类码记 unknown，不猜具体错误），实际
+                # 目的地单独记 sent——双层审计保留真实目的地，success 计数不重复。
+                # Router 内部子尝试次数不可观测，本条记录 ≠ 精确单次尝试计数。
                 actual_model = result.get("model") or primary
+                egress_recorded = True
                 if actual_model != primary:
-                    await self._record_cloud_egress(messages, model=actual_model, category=purpose)
+                    await self._record_cloud_egress(
+                        messages,
+                        model=primary,
+                        category=purpose,
+                        status="failed",
+                        error_category="unknown",
+                    )
+                    await self._record_cloud_egress(messages, model=actual_model, category=purpose, status="sent")
                     logger.info(
                         "[AIService] Failover | ✅ Succeeded on fallback model: %s",
                         actual_model,
                     )
+                else:
+                    await self._record_cloud_egress(messages, model=primary, category=purpose, status="sent")
 
                 # --- JSON 解析（与 _chat_completion 同源语义，AI-01 计量元数据回填） ---
                 # litellm 层元数据（model/usage/cost/reasoning_content）随 result 携带，
@@ -2196,6 +2247,15 @@ class LiteLLMClient:
                 return {**llm_metadata, "content": response_content}
 
             except asyncio.CancelledError:
+                # R2：先按 cancelled 终态落审计，再原样传播取消。
+                if not egress_recorded:
+                    await self._record_cloud_egress(
+                        messages,
+                        model=primary,
+                        category=purpose,
+                        status="cancelled",
+                        error_category="cancelled",
+                    )
                 logger.debug("[AIService] Failover | Cancelled during Router invocation")
                 raise
             except LocalInferenceTimeoutError:
@@ -2212,6 +2272,16 @@ class LiteLLMClient:
                     "[AIService] Failover | Router invocation failed (%s): %s",
                     exc_info=True,
                 )
+                # 网络/路由结局已确定为失败（含 Router 内部重试/fallback 全败）：
+                # 落 failed 终态 + 分类码，绝不伪报 sent（D8-04/R21）。
+                if not egress_recorded:
+                    await self._record_cloud_egress(
+                        messages,
+                        model=primary,
+                        category=purpose,
+                        status="failed",
+                        error_category=error_info.get("code"),
+                    )
                 # System-level errors (MemoryError, etc.) must propagate at CRITICAL
                 if severity == "system":
                     raise
@@ -2482,7 +2552,8 @@ class LiteLLMClient:
             "destination": f"llm:{litellm_model}",
             "category": "verify",
             "item_count": len(test_messages),
-            "payload_size_bytes": sum(len(m.get("content") or "") for m in test_messages),
+            # D8-04/R21：UTF-8 真实字节（非 Unicode 字符数）。
+            "payload_size_bytes": _chat_payload_size_bytes(test_messages),
             "destination_host": destination_host_from_url(base_url),
         }
 
@@ -2614,15 +2685,34 @@ def _chat_tools_to_litellm(specs: Any) -> list[dict]:
 
 
 def _chat_payload_size_bytes(litellm_messages: list[dict]) -> int:
-    """出站 payload 体积估算（审计用）：文本内容长度合计，不含工具参数。"""
+    """出站 payload 体积（审计用）：按 UTF-8 编码字节数累计，不含工具参数。
+
+    R21/D8-04：``len(str)`` 是 Unicode 字符数，中文每字符占 3 个 UTF-8 字节，
+    直接相加会把外发流量系统性低估 2~3 倍。字符串内容必须按
+    ``len(text.encode("utf-8"))`` 计量。
+
+    多模态分段（content 为 list）：文本分段按 UTF-8 字节；非文本分段（image_url
+    等）无法从结构预测实际传输体积，按紧凑 JSON 序列化的 UTF-8 字节数给出**估算**
+    （审计口径明确为估算，不伪装精确）。
+    """
 
     total = 0
     for message in litellm_messages:
         content = message.get("content")
         if isinstance(content, str):
-            total += len(content)
+            total += len(content.encode("utf-8"))
         elif isinstance(content, list):
-            total += sum(len(segment.get("text", "")) for segment in content if isinstance(segment, dict))
+            for segment in content:
+                if isinstance(segment, str):
+                    total += len(segment.encode("utf-8"))
+                elif isinstance(segment, dict):
+                    text = segment.get("text")
+                    if isinstance(text, str):
+                        total += len(text.encode("utf-8"))
+                    else:
+                        total += len(
+                            json.dumps(segment, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+                        )
     return total
 
 
