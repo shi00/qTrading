@@ -1275,7 +1275,9 @@ class SchedulerService:
         # MAJOR-05: 存在失败日 → 不推进到末位，使失败日及其之后仍留在补偿区间内；
         # 若失败日之前有连续成功日，只推进到该日（水位单调由 _mark_daily_update_done_db
         # 的内存 max() + DB GREATEST 保证，R22），避免这些已成功日反复重试。
-        if failed_dates and contiguous_success_end is not None:
+        # D08-04: 未完整成功不一定伴随异常——某日仅 failed_critical_tables 非空时不会进入
+        # failed_dates，故不能以 failed_dates 作为推进前置条件，否则前面连续成功日的水位被整体丢弃。
+        if contiguous_success_end is not None:
             await self._mark_daily_update_done_db(contiguous_success_end.strftime("%Y%m%d"))
             logger.warning(
                 "[Scheduler] Catch-up partially advanced watermark to %s (failed days: %s), NOT marking last day done",
