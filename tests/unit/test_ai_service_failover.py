@@ -1248,8 +1248,8 @@ class TestRouterFailoverStream:
         assert any(is_reasoning for _text, is_reasoning in chunks)
 
     @pytest.mark.asyncio
-    async def test_stream_interruption_returns_partial(self):
-        """流中途网络中断 → 返回部分结果而非抛错（与 _chat_completion_litellm 同源降级）。"""
+    async def test_stream_interruption_raises_not_partial(self):
+        """D6-11（R21）：流中途网络中断必须如实失败，不得返回截断的半截结果。"""
         service = _cloud_ready_service()
         router = MagicMock()
 
@@ -1258,21 +1258,19 @@ class TestRouterFailoverStream:
             raise httpx.ReadTimeout("stream cut")
 
         router.acompletion = AsyncMock(return_value=stream())
-        with _router_failover_env(service, router) as egress:
-            result = await service._chat_completion_with_failover(
-                messages=[{"role": "user", "content": "test"}],
-                on_chunk=lambda text, is_reasoning: None,
-                json_mode=False,
-            )
-        assert result["content"] == "partial"
-        # 流中断但已确认 fallback 目的地（chunk.model）→ 补记审计仍须发生
-        # （部分结果也是真实消费，SEC-03 不漏记）
-        assert result["model"] == "qwen/qwen-max"
-        assert egress.await_count == 2
+        with _router_failover_env(service, router):
+            with pytest.raises(AIServiceUnavailableError) as exc_info:
+                await service._chat_completion_with_failover(
+                    messages=[{"role": "user", "content": "test"}],
+                    on_chunk=lambda text, is_reasoning: None,
+                    json_mode=False,
+                )
+        # 断流收敛为统一失败信号（真失败，而非返回截断的半截结果）
+        assert "All LLM providers failed" in str(exc_info.value)
 
     @pytest.mark.asyncio
-    async def test_stream_reasoning_only_content_fills_content(self):
-        """仅有 reasoning 且无 content 时，content 回填 reasoning（同 _chat_completion_litellm 语义）。"""
+    async def test_stream_reasoning_only_content_not_substituted(self):
+        """D6-11（R21）：仅有 reasoning 时 content 保持空，不顶替为正文。"""
         service = _cloud_ready_service()
         router = MagicMock()
 
@@ -1286,4 +1284,5 @@ class TestRouterFailoverStream:
                 on_chunk=lambda text, is_reasoning: None,
                 json_mode=False,
             )
-        assert result["content"] == "only reasoning text"
+        assert result["content"] == ""
+        assert result["reasoning_content"] == "only reasoning text"

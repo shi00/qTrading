@@ -569,11 +569,12 @@ class TestStreamUsageRequestAllModels:
         assert result["usage"] == {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
 
-class TestStreamInterruptPartialResult:
+class TestStreamInterruptFailsLoud:
     @pytest.mark.asyncio
     @patch("services.ai_service.ConfigHandler")
     @patch("services.ai_service.acompletion", new_callable=AsyncMock)
-    async def test_stream_interrupt_returns_partial(self, mock_acomp, mock_ch):
+    async def test_stream_interrupt_raises_not_fake_success(self, mock_acomp, mock_ch):
+        """D6-11（R21）：流中断不得返回看似成功的半截结果，必须如实抛出。"""
         mock_ch.get_ai_provider.return_value = "cloud"
         mock_ch.get_ai_model.return_value = "gpt-4"
         mock_ch.get_ai_api_key.return_value = "key"
@@ -586,9 +587,9 @@ class TestStreamInterruptPartialResult:
         }
         mock_ch.get_setting.return_value = False
 
+        # 单块 > 50 字符：断流前已经 on_chunk 公开（缓冲已 flush），仍不得当成功返回
         chunks = [
-            MagicMock(choices=[MagicMock(delta=MagicMock(content="Hello "))]),
-            MagicMock(choices=[MagicMock(delta=MagicMock(content="wor"))]),
+            MagicMock(choices=[MagicMock(delta=MagicMock(content="Hello " * 20))]),
         ]
 
         class BrokenStream:
@@ -604,14 +605,14 @@ class TestStreamInterruptPartialResult:
 
         received_chunks = []
         svc = AIService()
-        result = await svc._chat_completion_litellm(
-            messages=[{"role": "user", "content": "hi"}],
-            on_chunk=lambda content, is_reasoning: received_chunks.append(content),
-        )
-        assert "content" in result
-        assert "Hello wor" in result["content"]
-        assert len(received_chunks) > 0
-        assert "Hello wor" in "".join(received_chunks)
+        with pytest.raises(httpx.ReadTimeout) as exc_info:
+            await svc._chat_completion_litellm(
+                messages=[{"role": "user", "content": "hi"}],
+                on_chunk=lambda content, is_reasoning: received_chunks.append(content),
+            )
+        assert "connection lost" in str(exc_info.value)
+        # 已公开分片保持公开，但调用本身以失败结束，不伪造成功
+        assert received_chunks
 
 
 class TestValidateAiAnalysisResponseContinued:
@@ -3198,8 +3199,8 @@ class TestAIServiceChatCompletionLitellmStream:
             assert result["content"] == "Response text"
 
     @pytest.mark.asyncio
-    async def test_stream_only_reasoning_fills_content(self):
-        """When only reasoning_content is present, content is filled from reasoning."""
+    async def test_stream_only_reasoning_not_substituted_as_content(self):
+        """D6-11（R21）：仅有 reasoning_content 时不顶替为正文，content 保持空。"""
         svc = _make_svc_with_cloud()
         chunk1 = MagicMock()
         chunk1.choices = [MagicMock()]
@@ -3220,7 +3221,8 @@ class TestAIServiceChatCompletionLitellmStream:
                 messages=[{"role": "user", "content": "hello"}],
                 on_chunk=MagicMock(),
             )
-            assert result["content"] == "deep thought"
+            assert result["content"] == ""
+            assert result["reasoning_content"] == "deep thought"
 
 
 class TestAIServiceAnalyzeStockDeepBranches:

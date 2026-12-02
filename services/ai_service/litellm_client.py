@@ -1088,11 +1088,15 @@ class LiteLLMClient:
                     OSError,
                     TimeoutError,
                 ) as stream_err:
+                    # D6-11（R21）：断流不得把半截/空 content 伪装成成功返回。已公开
+                    # 分片已由 on_chunk 出站，本调用如实向上抛出失败（费用保持未知），
+                    # 由调用方按失败处理，不再以「partial result」伪装成功。
                     logger.warning(
-                        "[AIService] Stream interrupted after %d chars: %s. Returning partial result.",
+                        "[AIService] Stream interrupted after %d chars: %s. Propagating failure.",
                         len(response_content),
                         _ai.DataSanitizer.sanitize_error(stream_err),
                     )
+                    raise
 
                 try:
                     _flush_content_buf()
@@ -1106,9 +1110,9 @@ class LiteLLMClient:
                         exc_info=True,
                     )
 
-                if not response_content and reasoning_content:
-                    response_content = reasoning_content
-
+                # D6-11（R21）：取消 reasoning_content → content 的跨信道顶替；模型
+                # 未产出正文即保持空内容，推理草稿仅供 reasoning_content 字段使用，
+                # 不得被解析为正式结论。
                 result = {"content": response_content}
                 # Mi2（review-pr1073）：携带生效模型 id，供上层 unpriced 明细（model→calls）聚合。
                 result["model"] = effective_model
@@ -2317,11 +2321,15 @@ class LiteLLMClient:
             OSError,
             TimeoutError,
         ) as stream_err:
+            # D6-11（R21）：断流不得把半截/空 content 伪装成成功返回。已公开分片
+            # 已由 on_chunk 出站，本调用如实向上抛出失败（费用保持未知），由上层
+            # 按失败收敛；禁止把断流的半截结果当成功结果继续解析。
             logger.warning(
-                "[AIService] Stream interrupted after %d chars: %s. Returning partial result.",
+                "[AIService] Stream interrupted after %d chars: %s. Propagating failure.",
                 len(response_content),
                 _ai.DataSanitizer.sanitize_error(stream_err),
             )
+            raise
 
         try:
             _flush_content_buf()
@@ -2335,9 +2343,8 @@ class LiteLLMClient:
                 exc_info=True,
             )
 
-        if not response_content and reasoning_content:
-            response_content = reasoning_content
-
+        # D6-11（R21）：取消 reasoning_content → content 的跨信道顶替；模型未产出
+        # 正文即保持空内容，不得把推理草稿解析为正式结论。
         result = {"content": response_content}
         # Mi2 语义同源：携带生效模型 id，供上层 unpriced 明细（model→calls）聚合。
         result["model"] = actual_model
