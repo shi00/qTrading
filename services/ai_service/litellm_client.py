@@ -2402,10 +2402,10 @@ class LiteLLMClient:
         Returns:
             {"success": bool, "message": str, "usage": dict}
 
-        D6-03：出站前强制本地模式禁令（SEC-03）与外发知情确认（SEC-01）——两者均
-        置于 litellm 加载 / 网络之前（零出站）；成功 / 失败 / 取消全路径以真实目标
-        （实际 provider/model + 出口主机）写一条 ``EgressAudit`` 终态记录（R2：取消先
-        审计后 raise）。
+        D6-03：出站前强制本地模式禁令（SEC-03）与外发知情确认（SEC-01）——均为零出站
+        校验；依赖可用性（litellm 是否安装）优先于知情确认判定（缺依赖不应误报为待确认
+        外发）。成功 / 失败 / 取消全路径以真实目标（实际 provider/model + 出口主机）写
+        一条 ``EgressAudit`` 终态记录（R2：取消先审计后 raise）。
         """
         if not api_key:
             return {"success": False, "message": "llm_test_need_key"}
@@ -2413,7 +2413,7 @@ class LiteLLMClient:
         if not model:
             return {"success": False, "message": "llm_test_need_model"}
 
-        # SEC-03 / SEC-01：旧链测试出口不经业务门控，必须在任何出站前自校验
+        # SEC-03：旧链测试出口不经业务门控，必须在任何出站前自校验本地模式禁令。
         from utils.config_handler import ConfigHandler
 
         if ConfigHandler.is_ai_local_only_mode():
@@ -2421,14 +2421,11 @@ class LiteLLMClient:
                 "[AIService] TestConn | Local-only mode is enabled — cloud test refused (no external requests initiated)"
             )
             return {"success": False, "message": "llm_test_local_only_blocked"}
-        if not ConfigHandler.is_ai_external_acknowledged(provider=provider):
-            logger.warning(
-                "[AIService] TestConn | Egress acknowledgment missing for provider '%s' — cloud test refused "
-                "(no external requests initiated)",
-                provider,
-            )
-            return {"success": False, "message": "ai_external_acknowledgment_prompt"}
 
+        # 依赖可用性优先判定：litellm 未安装时无法发起任何测试（零出站），应早于
+        # 外发知情确认返回 llm_err_litellm_not_installed，避免把「缺依赖」误报为
+        # 「待确认外发」。
+        #
         # 经组合根模块属性访问：保证测试 patch services.ai_service._ensure_litellm_loaded /
         # _check_reasoning_support / acompletion 生效。sys.modules 而非 import 避免触发
         # builtins.__import__（与 _ensure_litellm_loaded 约定一致）。
@@ -2437,6 +2434,15 @@ class LiteLLMClient:
 
         if not _ai._ensure_litellm_loaded():
             return {"success": False, "message": "llm_err_litellm_not_installed"}
+
+        # SEC-01：外发知情确认缺失则拒绝（零出站）。
+        if not ConfigHandler.is_ai_external_acknowledged(provider=provider):
+            logger.warning(
+                "[AIService] TestConn | Egress acknowledgment missing for provider '%s' — cloud test refused "
+                "(no external requests initiated)",
+                provider,
+            )
+            return {"success": False, "message": "ai_external_acknowledgment_prompt"}
 
         try:
             test_config = {
