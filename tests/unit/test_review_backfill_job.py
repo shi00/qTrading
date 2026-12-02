@@ -11,6 +11,7 @@ RV-04: job 经 TaskManager 提交（结果对用户可见），测试捕获 coro
 手动执行以验证回填顺序、结果描述与基准诊断拼接。
 """
 
+import asyncio
 from typing import TYPE_CHECKING, cast
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -34,6 +35,9 @@ class _FakeSvc:
         self.job: object = None
         # D11-S01: 记录被接纳的 task_id（job 提交后回调）。
         self.noted_tasks: list[tuple[str, str]] = []
+        # D08-08: 失败原因登记/清除调用记录。
+        self.failure_records: list[tuple[str, BaseException]] = []
+        self.cleared: list[str] = []
 
     def register(self, job) -> None:
         self.job = job
@@ -41,6 +45,12 @@ class _FakeSvc:
     def note_submitted_task(self, job_id: str, task_id: str | None) -> None:
         if task_id:
             self.noted_tasks.append((job_id, task_id))
+
+    def record_job_failure(self, job_id: str, exc: BaseException) -> None:
+        self.failure_records.append((job_id, exc))
+
+    def clear_job_failure(self, job_id: str) -> None:
+        self.cleared.append(job_id)
 
 
 def _make_mock_rm(
@@ -282,3 +292,75 @@ class TestBuildReviewBackfillJob:
         assert submit_kwargs["unique_key"] == "review_backfill"
         assert submit_kwargs["exclusive_group"] == EXCLUSIVE_GROUP_MARKET_SYNC
         assert "T+1 backfilled" in result
+
+
+class TestJobFailureRecordingWrapper:
+    """D08-08: 回填 job 异步执行包装登记失败原因 / 成功清除，取消原样传播。"""
+
+    @pytest.mark.asyncio
+    async def test_factory_records_failure_on_exception(self):
+        """用例 A：异步执行体抛普通异常 → 经包装登记失败原因。"""
+        job = build_review_backfill_job()
+        svc = _FakeSvc()
+        mock_rm = _make_mock_rm()
+        mock_rm.backfill_t1_returns = AsyncMock(side_effect=RuntimeError("db down"))
+        mock_tm = MagicMock()
+        with (
+            patch("services.scheduled_jobs.review_backfill.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.review_backfill.ReviewManager", return_value=mock_rm),
+            patch("services.scheduled_jobs.review_backfill.TaskManager", return_value=mock_tm),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            await job(cast("SchedulerService", svc))
+            factory = mock_tm.submit_task.call_args.kwargs["coroutine_factory"]
+            with pytest.raises(RuntimeError, match="db down"):
+                await factory("task-1")
+
+        assert len(svc.failure_records) == 1
+        assert svc.failure_records[0][0] == "review_backfill"
+        assert "db down" in str(svc.failure_records[0][1])
+        assert svc.cleared == []
+
+    @pytest.mark.asyncio
+    async def test_factory_clears_failure_on_success(self):
+        """用例 B：任务成功 → 清除失败状态。"""
+        job = build_review_backfill_job()
+        svc = _FakeSvc()
+        mock_tm = MagicMock()
+        with (
+            patch("services.scheduled_jobs.review_backfill.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.review_backfill.ReviewManager", return_value=_make_mock_rm()),
+            patch("services.scheduled_jobs.review_backfill.TaskManager", return_value=mock_tm),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            await job(cast("SchedulerService", svc))
+            factory = mock_tm.submit_task.call_args.kwargs["coroutine_factory"]
+            await factory("task-1")
+
+        assert svc.cleared == ["review_backfill"]
+        assert svc.failure_records == []
+
+    @pytest.mark.asyncio
+    async def test_factory_propagates_cancelled_error_without_recording(self):
+        """用例 C：asyncio.CancelledError 原样传播且不计为失败（R2）。"""
+        job = build_review_backfill_job()
+        svc = _FakeSvc()
+        mock_tm = MagicMock()
+        with (
+            patch("services.scheduled_jobs.review_backfill.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.review_backfill.ReviewManager"),
+            patch("services.scheduled_jobs.review_backfill.TaskManager", return_value=mock_tm),
+            patch(
+                "services.scheduled_jobs.review_backfill._review_backfill_logic",
+                new=AsyncMock(side_effect=asyncio.CancelledError()),
+            ),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            await job(cast("SchedulerService", svc))
+            factory = mock_tm.submit_task.call_args.kwargs["coroutine_factory"]
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await factory("task-1")
+
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+        assert svc.failure_records == []
+        assert svc.cleared == []

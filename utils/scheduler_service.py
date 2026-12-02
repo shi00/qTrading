@@ -246,6 +246,29 @@ class SchedulerService:
             return
         self._job_last_task_id[job_id] = task_id
 
+    def record_job_failure(self, job_id: str, exc: BaseException) -> None:
+        """D08-08: 登记经 TaskManager 异步提交的定时任务失败原因（面板可读，R9 脱敏）。
+
+        ``nightly_prediction`` / ``review_backfill`` 等 job 仅向 ``TaskManager`` 提交协程，
+        真正的业务执行发生在异步任务内，失败不经过 APScheduler 的 ``EVENT_JOB_ERROR``
+        通路，调度面板因此拿不到失败原因。由其执行包装在捕获业务失败时显式调用本方法。
+
+        取消类异常不算失败：``asyncio.CancelledError`` 由调用方原样 re-raise（R2），
+        ``TaskCancelledError`` 映射 CANCELLED 终态（协作取消），二者均不写入失败状态，
+        避免面板把正常取消显示成故障。异常消息经 ``DataSanitizer`` 脱敏后存储。
+        """
+        if isinstance(exc, asyncio.CancelledError):
+            return
+        from services.task_manager import TaskCancelledError  # lazy-import: R1 例外 EX-0007
+
+        if isinstance(exc, TaskCancelledError):
+            return
+        self._job_last_failure_reason[job_id] = DataSanitizer.sanitize_error(exc)
+
+    def clear_job_failure(self, job_id: str) -> None:
+        """D08-08: 任务成功后清除该 job 的失败状态，避免面板残留旧失败原因。"""
+        self._job_last_failure_reason.pop(job_id, None)
+
     @staticmethod
     def _persist_run_date(config_key: str, value: str | None):
         ConfigHandler.save_config({config_key: value or ""})
