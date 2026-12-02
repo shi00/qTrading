@@ -20,7 +20,7 @@ from services.task_manager import (
     TaskStatus,
 )
 from tests.conftest import singleton_state
-from utils.time_utils import get_now
+from utils.time_utils import get_now, to_utc_for_db
 
 # P2-5: 仅含真实 asyncio.sleep 的测试类标注 slow；其余测试可在 "not slow" 下运行
 pytestmark = pytest.mark.unit
@@ -1364,9 +1364,48 @@ class TestTaskManagerInitDb:
         assert mock_cache.read_db.call_args.args[0] == ("SELECT * FROM task_history ORDER BY created_at DESC LIMIT 200")
         # 30 天过期清理：单参数、失败可容忍（suppress_errors=True）。
         purge_call = mock_cache.write_db.call_args_list[1]
-        assert purge_call.args[0] == "DELETE FROM task_history WHERE completed_at < $1"
+        assert purge_call.args[0] == "DELETE FROM task_history WHERE COALESCE(completed_at, created_at) < $1"
         assert len(purge_call.args[1]) == 1
         assert purge_call.kwargs == {"suppress_errors": True}
+
+    @pytest.mark.asyncio
+    async def test_init_db_backfill_sets_completed_at_when_missing(self, monkeypatch):
+        """D08-10 用例 A：遗留 RUNNING/QUEUED 回填 INTERRUPTED 时补齐 completed_at。
+
+        ``completed_at`` 只在对方为 NULL 时补齐（COALESCE），并用本次 ``get_now()``
+        经 ``to_utc_for_db`` 的 UTC 值，与既有写入口径一致。
+        """
+        fixed_now = datetime.datetime(2026, 12, 2, 10, 30, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
+        monkeypatch.setattr("services.task_manager.get_now", lambda: fixed_now)
+        mgr = TaskManager()
+        cache = _make_init_db_cache(pd.DataFrame())
+        with _patch_init_db_cache(cache):
+            await mgr.init_db()
+
+        backfill_sql, backfill_params = cache.write_db.call_args_list[0].args
+        assert "status IN ('RUNNING', 'QUEUED')" in backfill_sql
+        assert "completed_at = COALESCE(completed_at, $3)" in backfill_sql
+        assert backfill_params[0] == TaskStatus.INTERRUPTED.value
+        assert backfill_params[2] == to_utc_for_db(fixed_now)
+
+    @pytest.mark.asyncio
+    async def test_init_db_purge_uses_coalesce_completed_at_created_at(self, monkeypatch):
+        """D08-10 用例 B/C：completed_at 为 NULL 的历史行按 created_at 判定超期。
+
+        ``completed_at`` 为 NULL 的行不会被旧的 ``completed_at < $1`` 命中；改用
+        ``COALESCE(completed_at, created_at)`` 后由 created_at 兜底，cutoff 仍为
+        ``get_now() - 30 天`` 的 UTC 值。
+        """
+        fixed_now = datetime.datetime(2026, 12, 2, 10, 30, tzinfo=datetime.timezone(datetime.timedelta(hours=8)))
+        monkeypatch.setattr("services.task_manager.get_now", lambda: fixed_now)
+        mgr = TaskManager()
+        cache = _make_init_db_cache(pd.DataFrame())
+        with _patch_init_db_cache(cache):
+            await mgr.init_db()
+
+        purge_call = cache.write_db.call_args_list[1]
+        assert "COALESCE(completed_at, created_at) < $1" in purge_call.args[0]
+        assert purge_call.args[1] == (to_utc_for_db(fixed_now - datetime.timedelta(days=30)),)
 
     @pytest.mark.asyncio
     async def test_init_db_repeated_calls_do_not_duplicate_history(self):
