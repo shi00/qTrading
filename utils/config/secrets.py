@@ -257,14 +257,14 @@ def get_db_password():
     # 1. 环境变量优先（最高优先级）
     env_password = os.environ.get(cfg.ENV_FALLBACK_MAP["db_password"])
     if env_password:
-        cfg.DataSanitizer.register_secret(env_password)
+        cfg.DataSanitizer.register_secret(env_password, sensitive_slot=True)
         return env_password
 
     # 2. keyring
     try:
         password = cfg.keyring.get_password(cfg.KEYRING_SERVICE_NAME, "db_password")
         if password:
-            cfg.DataSanitizer.register_secret(password)
+            cfg.DataSanitizer.register_secret(password, sensitive_slot=True)
             return password
     # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
     except Exception as e:
@@ -277,7 +277,7 @@ def get_db_password():
     encrypted = user_config.get("db_password_encrypted", "")
     if encrypted:
         decrypted = cfg.ConfigHandler._try_decrypt(encrypted)
-        cfg.DataSanitizer.register_secret(decrypted)
+        cfg.DataSanitizer.register_secret(decrypted, sensitive_slot=True)
         return decrypted
     return ""
 

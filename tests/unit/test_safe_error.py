@@ -148,6 +148,26 @@ class TestSafeErrorTracebackSanitization:
         assert "***" in result
 
 
+class TestSafeErrorShortManagedPassword:
+    """D8-02: 受管密码槽位的 <8 位口令在异常/traceback 中按 token 边界遮蔽。"""
+
+    def test_sanitize_error_masks_exact_short_managed_password(self):
+        DataSanitizer.register_secret("abc123", sensitive_slot=True)
+        result = safe_error(RuntimeError("abc123"))
+        assert result == "***"
+
+    def test_traceback_masks_short_managed_password(self):
+        DataSanitizer.register_secret("abc123", sensitive_slot=True)
+        try:
+            raise RuntimeError("db auth failed: abc123")
+        except RuntimeError as e:
+            result = safe_error(e, show_traceback=True)
+
+        assert "abc123" not in result
+        assert "***" in result
+        assert "Traceback" in result
+
+
 class TestSafeErrorBackwardCompat:
     """向后兼容性: 现有 safe_error(e) 调用行为不变。"""
 
