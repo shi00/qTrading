@@ -700,6 +700,24 @@ class TestPreferredConnectionSelection:
 
         assert captured == ["conn-session"]
 
+    def test_default_wiring_forwards_role_catalog(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """D07-05：默认装配把角色目录原文传给叶主体工厂。"""
+
+        captured: dict[str, Any] = {}
+        sentinel_runner = SimpleNamespace()
+
+        def _build(_dao: Any, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return sentinel_runner
+
+        monkeypatch.setattr("services.agent_service.leaf_agent.build_leaf_agent_runner", _build)
+        catalog = cast(Any, object())
+
+        wiring = default_leaf_runtime(None, role_catalog=catalog)
+
+        assert wiring.agent_runner is sentinel_runner
+        assert captured["role_catalog"] is catalog
+
 
 class TestResolveComparisonLaneFreeze:
     @pytest.mark.asyncio
