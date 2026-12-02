@@ -3060,3 +3060,146 @@ class TestRoleCatalogAndSkillScope:
         await first
 
         assert intake.skill_calls == [()]
+
+
+def _usage_snapshot(
+    *,
+    cost_state: str = "unknown",
+    attempt_count: int = 1,
+    active_ms: int | None = 1000,
+) -> Any:
+    """用量投影快照替身：仅提供费用/耗时解算所需字段。"""
+
+    return SimpleNamespace(
+        usage=SimpleNamespace(cost_state=cost_state, model_attempt_count=attempt_count, active_ms=active_ms),
+        operation_summaries=(),
+        execution=SimpleNamespace(created_at=None, ended_at=None),
+        decisions=(),
+        messages_page=SimpleNamespace(items=()),
+        artifacts_page=SimpleNamespace(items=()),
+    )
+
+
+class _GatedUsageService(_FakeService):
+    """``get_snapshot`` 按执行门控返回（验证旧响应不覆盖新会话/新执行）。"""
+
+    def __init__(self, snapshots: dict[str, Any], *, blocked: frozenset[str]) -> None:
+        super().__init__()
+        self.snapshots = snapshots
+        self.started = {execution_id: asyncio.Event() for execution_id in snapshots}
+        self.gates = {execution_id: asyncio.Event() for execution_id in blocked}
+        self.snapshot_calls: list[str] = []
+
+    async def get_snapshot(self, execution_id: str, **kwargs: Any) -> Any:
+        self.snapshot_calls.append(execution_id)
+        started = self.started.get(execution_id)
+        if started is not None:
+            started.set()
+        gate = self.gates.get(execution_id)
+        if gate is not None:
+            await gate.wait()
+        return self.snapshots[execution_id]
+
+
+class _GatedArtifactService(_FakeService):
+    """``read_artifact`` 阻塞到放行（验证读取返回前切会话时旧成果被丢弃）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.started = asyncio.Event()
+        self.gate = asyncio.Event()
+
+    async def read_artifact(self, query: Any, *, user_scope: str) -> Any:
+        self.artifact_calls.append((query, user_scope))
+        self.started.set()
+        await self.gate.wait()
+        if self.artifact_error is not None:
+            raise self.artifact_error
+        return self.artifact_read
+
+
+class TestUsageSessionGuard:
+    """D09-07：用量投影/成果读取的旧响应不得覆写新会话（票据 + 会话归属）。"""
+
+    @pytest.mark.asyncio
+    async def test_slow_execution_switch_keeps_latest_usage(self) -> None:
+        service = _GatedUsageService(
+            {
+                "e-a": _usage_snapshot(cost_state="unknown"),
+                "e-b": _usage_snapshot(cost_state="known", attempt_count=0),
+            },
+            blocked=frozenset({"e-a"}),
+        )
+        vm = ResearchObserverViewModel(service)
+        vm._set_state(session_id="s-1", executions=(("e-b", "running"),), selected_execution_id="e-a")
+
+        slow = asyncio.create_task(vm.refresh_usage())
+        await asyncio.wait_for(service.started["e-a"].wait(), timeout=2)
+        vm._set_state(selected_execution_id="e-b")
+        fast = asyncio.create_task(vm.refresh_usage())
+        await fast
+
+        assert vm.state.durations_execution_id == "e-b"
+        assert vm.state.usage_round is not None and vm.state.usage_round.state == "known"
+
+        service.gates["e-a"].set()
+        await slow
+
+        assert vm.state.durations_execution_id == "e-b", "慢 A 的旧响应不得覆盖已展示的 B"
+        assert vm.state.usage_round is not None and vm.state.usage_round.state == "known"
+
+    @pytest.mark.asyncio
+    async def test_slow_session_response_dropped_after_session_switch(self) -> None:
+        service = _GatedUsageService(
+            {
+                "e-a": _usage_snapshot(cost_state="unknown"),
+                "e-b": _usage_snapshot(cost_state="known", attempt_count=0),
+            },
+            blocked=frozenset({"e-a"}),
+        )
+        vm = ResearchObserverViewModel(service)
+        vm._set_state(session_id="s-1", executions=(("e-a", "running"),), selected_execution_id="e-a")
+
+        slow = asyncio.create_task(vm.refresh_usage())
+        await asyncio.wait_for(service.started["e-a"].wait(), timeout=2)
+        vm._set_state(session_id="s-2", executions=(("e-b", "running"),), selected_execution_id="e-b")
+        fast = asyncio.create_task(vm.refresh_usage())
+        await fast
+
+        assert vm.state.durations_execution_id == "e-b"
+
+        service.gates["e-a"].set()
+        await slow
+
+        assert vm.state.durations_execution_id == "e-b", "旧会话 A 的响应不得覆写新会话 B"
+
+    @pytest.mark.asyncio
+    async def test_slow_artifact_success_dropped_after_session_switch(self) -> None:
+        service = _GatedArtifactService()
+        vm = ResearchObserverViewModel(service)
+        vm._set_state(session_id="s-1")
+
+        task = asyncio.create_task(vm.load_artifact("a-1", 1, "e-1", "r-1"))
+        await asyncio.wait_for(service.started.wait(), timeout=2)
+        vm._set_state(session_id="s-2", artifact_bodies=(), artifact_body_pending_keys=(), last_error_code=None)
+        service.gate.set()
+        await task
+
+        assert vm.state.artifact_bodies == (), "旧会话成果正文不得写入新会话"
+        assert vm.state.last_error_code is None
+
+    @pytest.mark.asyncio
+    async def test_slow_artifact_error_dropped_after_session_switch(self) -> None:
+        service = _GatedArtifactService()
+        vm = ResearchObserverViewModel(service)
+        vm._set_state(session_id="s-1")
+
+        task = asyncio.create_task(vm.load_artifact("a-1", 1, "e-1", "r-1"))
+        await asyncio.wait_for(service.started.wait(), timeout=2)
+        vm._set_state(session_id="s-2", artifact_bodies=(), artifact_body_pending_keys=(), last_error_code=None)
+        service.artifact_error = _FakeError("PERSISTENCE_UNAVAILABLE")
+        service.gate.set()
+        await task
+
+        assert vm.state.last_error_code is None, "旧会话读取错误不得污染新会话错误态"
+        assert vm.state.artifact_bodies == ()

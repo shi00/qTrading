@@ -2655,6 +2655,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         self._session_cleaned = False
         #: 预算估算票据：文本变化期间的旧估算结果不得覆盖新估算。
         self._budget_ticket = 0
+        #: 用量投影票据：切会话/切执行期间的旧费用与耗时结果不得覆盖当前展示。
+        self._usage_ticket = 0
         change_session = getattr(service, "change_session", None) if service is not None else None
         branch_available = callable(change_session)
         edit_available = branch_available and intake is not None
@@ -4477,6 +4479,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
 
         if self._service is None or not self._state.available:
             return
+        # 会话归属：切走后迟到的旧成果正文/错误态不得污染新会话（直接丢弃）。
+        origin_session_id = self._state.session_id
         key = f"{artifact_id}:{artifact_version}"
         if self._state.artifact_body_for(artifact_id, artifact_version) is not None:
             return
@@ -4500,13 +4504,16 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             )
         except asyncio.CancelledError:
             # R2：取消必须传播；先移除在途标记，避免该成果永久停在「读取中」。
-            self._set_state(
-                artifact_body_pending_keys=tuple(
-                    pending for pending in self._state.artifact_body_pending_keys if pending != key
+            if self._state.session_id == origin_session_id:
+                self._set_state(
+                    artifact_body_pending_keys=tuple(
+                        pending for pending in self._state.artifact_body_pending_keys if pending != key
+                    )
                 )
-            )
             raise
         except Exception as e:
+            if self._state.session_id != origin_session_id:
+                return
             self._set_state(
                 artifact_body_pending_keys=tuple(
                     pending for pending in self._state.artifact_body_pending_keys if pending != key
@@ -4521,6 +4528,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             unavailable_reason=getattr(read, "unavailable_reason", None),
             truncated=getattr(read, "next_cursor", None) is not None,
         )
+        if self._state.session_id != origin_session_id:
+            # 读取期间已切走会话：旧会话的成果正文不得写入新会话（直接丢弃）。
+            return
         if self._session_cleaned or self._artifact_is_cleaned(key):
             # 清理事实先于本次读取到达：读回的是清理前内容，不得作为当前可读正文
             # 重画（T-05；并发刷新竞态）。
@@ -5590,8 +5600,15 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
     # -- 费用与耗时分段（F27/NFR-P06） -------------------------------------
 
     async def refresh_usage(self) -> None:
-        """读取本轮与累计费用、五段耗时（只读投影；读取面不可用如实未知）。"""
+        """读取本轮与累计费用、五段耗时（只读投影；读取面不可用如实未知）。
 
+        会话/执行快速切换时以最新票据与当前会话为准：跨多次 ``await`` 的旧响应
+        不得覆盖新会话的展示（旧结果直接丢弃，不落过期费用/耗时/错误态）。
+        """
+
+        self._usage_ticket += 1
+        ticket = self._usage_ticket
+        origin_session_id = self._state.session_id
         service = self._service
         reader = getattr(service, "get_snapshot", None) if service is not None else None
         if not callable(reader):
@@ -5621,6 +5638,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if not self._usage_write_is_current(ticket, origin_session_id):
+                return
             self._set_state(
                 usage_round=unavailable_cost_view(self._error_code(e)),
                 usage_cumulative=None,
@@ -5629,8 +5648,14 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 usage_error_key="agent_research_usage_error",
             )
             return
+        if not self._usage_write_is_current(ticket, origin_session_id):
+            return
         round_view = await self._project_execution_cost(snapshot)
+        if not self._usage_write_is_current(ticket, origin_session_id):
+            return
         cumulative = await self._project_cumulative_cost(executions, prefetched={target: round_view})
+        if not self._usage_write_is_current(ticket, origin_session_id):
+            return
         values = derive_duration_values(snapshot)
         self._set_state(
             usage_round=round_view,
@@ -5645,6 +5670,11 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             ),
             durations_execution_id=target,
         )
+
+    def _usage_write_is_current(self, ticket: int, origin_session_id: str | None) -> bool:
+        """用量投影结果仍属于当前票据与当前会话（旧响应直接丢弃）。"""
+
+        return ticket == self._usage_ticket and self._state.session_id == origin_session_id
 
     async def _project_execution_cost(self, snapshot: Any) -> CostUsageView:
         """单个执行快照 → 费用投影（未知/未计价/预留分列，不拼成伪零）。"""
