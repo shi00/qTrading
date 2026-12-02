@@ -748,6 +748,44 @@ class TaskManager:
         task._asyncio_task = coro_task
         self._background_tasks.add(coro_task)
         coro_task.add_done_callback(self._background_tasks.discard)
+        # D08-07: 统一完成回调。runner 在进入 try 之前早退、或在协程尚未首步即被
+        # 取消时，_task_runner 的 finally 不会执行；仅靠 finally 清理会让任务永久
+        # 残留在 _tasks（_asyncio_task 悬挂、未记入 _finished_order），并使
+        # _get_active_task_count() 永不归零，推迟的信号量重置（CON-05）恒不生效。
+        coro_task.add_done_callback(lambda _done, task_id=task.id: self._on_runner_done(task_id, _done))
+
+    def _on_runner_done(self, task_id: str, coro_task: asyncio.Task) -> None:
+        """D08-07: runner 结束后的统一收敛点（正常结束、早退、未启动即取消）。
+
+        事件循环线程执行（asyncio done callback）。与 _task_runner 的 finally 保持幂等：
+        正常结束时 finally 已完成清理，此处仅重复登记（无副作用）；异常终止路径
+        （finally 未执行）补齐终态、去重键释放、持久化与通知，最后收敛推迟的信号量重置。
+        """
+        with self._tasks_lock:
+            task = self._tasks.get(task_id)
+            if task is not None and task._asyncio_task is coro_task:
+                task._asyncio_task = None
+
+        if task is None:
+            # 已被 clear_finished 移除；仍需让推迟的信号量重置有机会生效。
+            self._check_and_reset_semaphore_if_needed()
+            return
+
+        # 终态未落定 = runner 未进入 try 或首步前被取消，finally 未执行。
+        # 此时 runner 已结束，不会与 finally 并发；按取消语义收敛。
+        if task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING):
+            task.status = TaskStatus.CANCELLED
+            task.description = Message("task_cancelled_desc")
+            if task.completed_at is None:
+                task.completed_at = get_now()
+            self._release_active_key(task.unique_key, task.id)
+            self._unregister_active_producer(task.id)
+            self._persist_task(task)
+            self._notify_subscribers()
+
+        # 幂等：正常路径 finally 已登记，重复登记仅刷新完成顺序。
+        self._evict_on_complete(task.id)
+        self._check_and_reset_semaphore_if_needed()
 
     def update_progress(self, task_id: str, progress: float, description: Message | str | None = None) -> bool:
         """Allow the executing coroutine to report its progress (0.0 - 1.0).
