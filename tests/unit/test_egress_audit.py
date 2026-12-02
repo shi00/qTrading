@@ -67,6 +67,21 @@ class TestRecordAndJsonl:
         lines = (_tmp_egress_path / "egress_audit.jsonl").read_text(encoding="utf-8").strip().splitlines()
         assert json.loads(lines[0])["status"] == "failed"
 
+    async def test_record_status_cancelled_with_error_category(self, _tmp_egress_path) -> None:
+        """D8-04：取消尝试按 ``cancelled`` 终态落盘（不伪报 sent），分类码可追溯。"""
+        await EgressAudit().record(
+            destination="llm:deepseek/deepseek-chat",
+            category="analysis",
+            item_count=1,
+            payload_size_bytes=18,
+            status="cancelled",
+            error_category="cancelled",
+        )
+        line = (_tmp_egress_path / "egress_audit.jsonl").read_text(encoding="utf-8").strip()
+        obj = json.loads(line)
+        assert obj["status"] == "cancelled"
+        assert obj["error_category"] == "cancelled"
+
     async def test_record_increments_session_count(self, _tmp_egress_path) -> None:
         audit = EgressAudit()
         assert audit.get_session_egress_count() == 0

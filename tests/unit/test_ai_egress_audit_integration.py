@@ -25,12 +25,13 @@ from __future__ import annotations
 import asyncio
 import json
 
+import httpx
 import pytest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from services.ai_service import AIService
-from services.ai_service.litellm_client import _resolve_effective_model
+from services.ai_service import AIService, AIServiceUnavailableError
+from services.ai_service.litellm_client import _chat_payload_size_bytes, _resolve_effective_model
 from utils.egress_audit import EgressAudit
 
 pytestmark = pytest.mark.unit
@@ -157,6 +158,109 @@ class TestCloudCallRecordsEgress:
 
 
 # ============================================================================
+# D8-04：按真实结果记录 status（不得未发先记 sent）
+# ============================================================================
+
+
+class TestCloudCallOutcomeStatus:
+    @pytest.mark.asyncio
+    async def test_network_failure_records_failed_not_sent(self, _tmp_egress_path, monkeypatch) -> None:
+        """网络未送达/连接拒绝：落盘 failed（含分类码），绝不伪报 sent。"""
+        svc = _make_cloud_service(monkeypatch)
+        svc._chat_completion_litellm = AsyncMock(side_effect=httpx.ConnectError("connection refused"))
+
+        with pytest.raises(httpx.ConnectError) as excinfo:
+            await svc._chat_completion(
+                messages=[{"role": "user", "content": "x"}],
+                provider="cloud",
+            )
+        assert "connection refused" in str(excinfo.value)
+
+        records = _read_records(_tmp_egress_path)
+        assert len(records) == 1
+        assert records[0]["destination"] == "llm:deepseek/deepseek-v4-flash"
+        assert records[0]["status"] == "failed"
+        assert records[0]["error_category"]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_records_cancelled_then_propagates(self, _tmp_egress_path, monkeypatch) -> None:
+        """协程取消：先落盘 cancelled 终态，再原样传播 CancelledError（R2）。"""
+        svc = _make_cloud_service(monkeypatch)
+        svc._chat_completion_litellm = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as excinfo:
+            await svc._chat_completion(
+                messages=[{"role": "user", "content": "x"}],
+                provider="cloud",
+            )
+        assert isinstance(excinfo.value, asyncio.CancelledError)
+
+        records = _read_records(_tmp_egress_path)
+        assert len(records) == 1
+        assert records[0]["status"] == "cancelled"
+        assert records[0]["error_category"] == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_success_records_sent(self, _tmp_egress_path, monkeypatch) -> None:
+        """成功路径恰好一条 sent 记录（无意图+结果双记）。"""
+        svc = _make_cloud_service(monkeypatch)
+        svc._chat_completion_litellm = AsyncMock(return_value={"content": '{"ok": true}'})
+
+        await svc._chat_completion(
+            messages=[{"role": "user", "content": "x"}],
+            provider="cloud",
+            json_mode=True,
+        )
+
+        records = _read_records(_tmp_egress_path)
+        assert len(records) == 1
+        assert records[0]["status"] == "sent"
+
+
+class TestPayloadByteAccounting:
+    """payload_size_bytes 必须按 UTF-8 真实字节计量（非 Unicode 字符数）。"""
+
+    def test_chinese_content_counted_as_utf8_bytes(self) -> None:
+        text = "行情分析"
+        assert len(text) == 4
+        assert _chat_payload_size_bytes([{"role": "user", "content": text}]) == len(text.encode("utf-8")) == 12
+
+    def test_mixed_messages_accumulate_utf8_bytes(self) -> None:
+        messages = [
+            {"role": "system", "content": "系统"},
+            {"role": "user", "content": "abc"},
+        ]
+        assert _chat_payload_size_bytes(messages) == len("系统".encode()) + 3
+
+    def test_multimodal_text_segment_uses_utf8_bytes(self) -> None:
+        """多模态 text 分段按 UTF-8 字节；非文本分段按紧凑 JSON 序列化估算。"""
+        text_segment = {"type": "text", "text": "行情"}
+        image_segment = {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}
+
+        size = _chat_payload_size_bytes([{"role": "user", "content": [text_segment, image_segment]}])
+
+        expected_image = len(json.dumps(image_segment, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        assert size == len("行情".encode()) + expected_image
+
+    @pytest.mark.asyncio
+    async def test_cloud_call_records_utf8_bytes(self, _tmp_egress_path, monkeypatch) -> None:
+        """真实出口审计 payload_size_bytes = 中文 prompt 的 UTF-8 字节数。"""
+        svc = _make_cloud_service(monkeypatch)
+        svc._chat_completion_litellm = AsyncMock(return_value={"content": '{"ok": true}'})
+        text = "分析这支股票"
+
+        await svc._chat_completion(
+            messages=[{"role": "user", "content": text}],
+            provider="cloud",
+            json_mode=True,
+        )
+
+        records = _read_records(_tmp_egress_path)
+        assert records[0]["payload_size_bytes"] == len(text.encode("utf-8"))
+        assert records[0]["payload_size_bytes"] == 18
+
+
+# ============================================================================
 # failover 每次云端尝试均记录
 # ============================================================================
 
@@ -194,6 +298,12 @@ class TestFailoverRecordsEachAttempt:
         dests = sorted(r["destination"] for r in records)
         assert dests == ["llm:deepseek/deepseek-v4-flash", "llm:qwen/qwen-max"]
         assert all(r["category"] == "analysis" for r in records)
+        # D8-04：primary 不再伪报 sent；实际生效模型才是唯一 sent 记录
+        status_by_dest = {r["destination"]: r["status"] for r in records}
+        assert status_by_dest == {
+            "llm:deepseek/deepseek-v4-flash": "failed",
+            "llm:qwen/qwen-max": "sent",
+        }
 
     @pytest.mark.asyncio
     async def test_failover_primary_success_single_record(self, _tmp_egress_path, monkeypatch) -> None:
@@ -224,6 +334,62 @@ class TestFailoverRecordsEachAttempt:
         records = _read_records(_tmp_egress_path)
         assert len(records) == 1
         assert records[0]["destination"] == "llm:deepseek/deepseek-v4-flash"
+        assert records[0]["status"] == "sent"
+
+    @pytest.mark.asyncio
+    async def test_failover_all_failed_records_failed(self, _tmp_egress_path, monkeypatch) -> None:
+        """Router 内部重试/fallback 全部失败：只落一条 failed（不伪报 sent）。"""
+        svc = _make_cloud_service(monkeypatch)
+        monkeypatch.setattr(
+            "utils.config_handler.ConfigHandler.get_failover_config",
+            staticmethod(lambda: {"primary": "deepseek/deepseek-v4-flash", "fallbacks": ["qwen/qwen-max"]}),
+        )
+        router = MagicMock()
+        router.acompletion = AsyncMock(side_effect=httpx.ConnectError("all providers down"))
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service._ensure_router_loaded", return_value=True),
+            patch("services.ai_service._litellm_router", router),
+            pytest.raises(AIServiceUnavailableError) as excinfo,
+        ):
+            await svc._chat_completion_with_failover(
+                messages=[{"role": "user", "content": "x"}],
+                json_mode=True,
+            )
+        assert "All LLM providers failed" in str(excinfo.value)
+
+        records = _read_records(_tmp_egress_path)
+        assert len(records) == 1
+        assert records[0]["destination"] == "llm:deepseek/deepseek-v4-flash"
+        assert records[0]["status"] == "failed"
+        assert records[0]["error_category"]
+
+    @pytest.mark.asyncio
+    async def test_failover_cancelled_records_cancelled(self, _tmp_egress_path, monkeypatch) -> None:
+        """Router 调用被取消：落一条 cancelled 后传播 CancelledError（R2）。"""
+        svc = _make_cloud_service(monkeypatch)
+        monkeypatch.setattr(
+            "utils.config_handler.ConfigHandler.get_failover_config",
+            staticmethod(lambda: {"primary": "deepseek/deepseek-v4-flash", "fallbacks": []}),
+        )
+        router = MagicMock()
+        router.acompletion = AsyncMock(side_effect=asyncio.CancelledError())
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service._ensure_router_loaded", return_value=True),
+            patch("services.ai_service._litellm_router", router),
+            pytest.raises(asyncio.CancelledError) as excinfo,
+        ):
+            await svc._chat_completion_with_failover(
+                messages=[{"role": "user", "content": "x"}],
+                json_mode=True,
+            )
+        assert isinstance(excinfo.value, asyncio.CancelledError)
+
+        records = _read_records(_tmp_egress_path)
+        assert len(records) == 1
+        assert records[0]["status"] == "cancelled"
+        assert records[0]["error_category"] == "cancelled"
 
 
 # ============================================================================
@@ -327,6 +493,7 @@ class TestAuditFailureDegradation:
                 messages=[{"role": "user", "content": "x"}],
                 model=None,
                 category="analysis",
+                status="sent",
             )
         assert excinfo.type is asyncio.CancelledError  # R2: 取消必须传播而非吞没
 
@@ -345,6 +512,7 @@ class TestAuditFailureDegradation:
             messages=[{"role": "user", "content": "x"}],
             model=None,
             category="analysis",
+            status="sent",
         )
 
 
