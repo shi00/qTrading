@@ -55,6 +55,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from core.i18n import Message
+from ui.viewmodels._export_utils import _csv_safe_text
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 from utils.thread_pool import TaskType, ThreadPoolManager
 from utils.time_utils import get_now
@@ -382,8 +383,16 @@ _USAGE_FILTER_FIELDS: frozenset[str] = frozenset(f.name for f in fields(UsageFil
 
 
 def _csv_cell(value: Any) -> str:
-    """CSV 单元格：None / 缺失 → 空串（未知不伪装为 0，R21）。"""
-    return "" if value is None else str(value)
+    """CSV 单元格：None / 缺失 → 空串（未知不伪装为 0，R21）。
+
+    仅字符串做公式前缀中和（``=``/``+``/``-``/``@`` 等开头不得按公式执行，
+    对齐 ``_export_utils._csv_safe_text``）；数值保持原始字面量。
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return _csv_safe_text(value)
+    return str(value)
 
 
 def _write_csv_text(filepath: str, text: str) -> None:
