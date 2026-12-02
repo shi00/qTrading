@@ -1296,6 +1296,45 @@ class TestTaskManagerPersistSeq:
         assert "persist_seq < EXCLUDED.persist_seq" in sql
 
 
+def _init_db_history_rows(ids: list[str]) -> pd.DataFrame:
+    """构造 init_db 可反序列化的 task_history 行（最小列集）。"""
+    return pd.DataFrame(
+        [
+            {
+                "id": tid,
+                "name": f"task-{tid}",
+                "task_type": "System",
+                "status": TaskStatus.COMPLETED.value,
+                "progress": 1.0,
+                "description": "",
+                "error": "",
+                "result": None,
+                "created_at": None,
+                "started_at": None,
+                "completed_at": None,
+            }
+            for tid in ids
+        ]
+    )
+
+
+def _make_init_db_cache(read_returns):
+    """构造 init_db 的 CacheManager 替身；read_returns 可为单个 DataFrame 或按序返回的列表。"""
+    cache = MagicMock()
+    cache.write_db = AsyncMock()
+    if isinstance(read_returns, list):
+        cache.read_db = AsyncMock(side_effect=read_returns)
+    else:
+        cache.read_db = AsyncMock(return_value=read_returns)
+    return cache
+
+
+def _patch_init_db_cache(cache):
+    """把 init_db 内 ``from data.cache.cache_manager import CacheManager`` 重定向到替身。"""
+    cache_cls = MagicMock(return_value=cache)
+    return patch.dict("sys.modules", {"data.cache.cache_manager": MagicMock(CacheManager=cache_cls)})
+
+
 class TestTaskManagerInitDb:
     @pytest.mark.asyncio
     async def test_init_db(self):
@@ -1328,6 +1367,62 @@ class TestTaskManagerInitDb:
         assert purge_call.args[0] == "DELETE FROM task_history WHERE completed_at < $1"
         assert len(purge_call.args[1]) == 1
         assert purge_call.kwargs == {"suppress_errors": True}
+
+    @pytest.mark.asyncio
+    async def test_init_db_repeated_calls_do_not_duplicate_history(self):
+        """D08-06 用例 A：重复 init_db 只保留本批历史，不重复累积。"""
+        mgr = TaskManager()
+        cache = _make_init_db_cache(_init_db_history_rows(["h1", "h2"]))
+        with _patch_init_db_cache(cache):
+            await mgr.init_db()
+            await mgr.init_db()
+        assert [h.id for h in mgr._history] == ["h1", "h2"]
+
+    @pytest.mark.asyncio
+    async def test_init_db_switch_db_discards_old_history(self):
+        """D08-06 用例 B：切库后 _history 只含新库内容，无旧库残留。"""
+        mgr = TaskManager()
+        cache = _make_init_db_cache(
+            [
+                _init_db_history_rows(["old1", "old2"]),
+                _init_db_history_rows(["new1"]),
+            ]
+        )
+        with _patch_init_db_cache(cache):
+            await mgr.init_db()
+            await mgr.init_db()
+        assert [h.id for h in mgr._history] == ["new1"]
+
+    @pytest.mark.asyncio
+    async def test_init_db_failure_resets_db_ready_and_closes_admission(self):
+        """D08-06 用例 C：初始化内部失败须复位 _db_ready 并关闭准入后原样传播。"""
+        mgr = TaskManager()
+        mgr._db_ready = True
+        mgr.reopen_admission()
+        cache = _make_init_db_cache(pd.DataFrame())
+        cache.write_db = AsyncMock(side_effect=RuntimeError("boom"))
+        with _patch_init_db_cache(cache):
+            with pytest.raises(RuntimeError):
+                await mgr.init_db()
+        assert mgr._db_ready is False
+        assert mgr._admission_closed is True
+
+    @pytest.mark.asyncio
+    async def test_init_db_reopens_admission_after_db_ready(self, monkeypatch):
+        """D08-06 用例 D：成功路径 reopen_admission 必须发生在 _db_ready=True 之后。"""
+        mgr = TaskManager()
+        observed: dict[str, bool] = {}
+        original_reopen = mgr.reopen_admission
+
+        def _spy() -> None:
+            observed["db_ready_at_reopen"] = mgr._db_ready
+            original_reopen()
+
+        monkeypatch.setattr(mgr, "reopen_admission", _spy)
+        cache = _make_init_db_cache(_init_db_history_rows(["h1"]))
+        with _patch_init_db_cache(cache):
+            await mgr.init_db()
+        assert observed["db_ready_at_reopen"] is True
 
 
 class TestAppTaskInit:

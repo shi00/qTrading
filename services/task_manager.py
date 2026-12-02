@@ -1325,10 +1325,6 @@ class TaskManager:
             raise InstanceOwnershipConflictError()
 
         try:
-            # D03-001: 启动/重启边界重新开放业务提交准入（递增代际，拒绝上一代际遗留的
-            # 延迟 _enqueue 闭包）。停机路径由 close_admission 关闭。
-            self.reopen_admission()
-
             # Wait for database schema to be ready (handled safely by CacheManager)
 
             # 2. Mark stale RUNNING/QUEUED from last session as INTERRUPTED
@@ -1348,6 +1344,10 @@ class TaskManager:
             df = await cache.read_db(
                 "SELECT * FROM task_history ORDER BY created_at DESC LIMIT 200",
             )
+            # D08-06：先局部构造本次加载结果，再在同一把 _tasks_lock 内整体替换
+            # _history。重复 init_db 不得追加重复记录，切库后不得残留旧库历史；
+            # 读取为空同样替换为空列表，确保旧库内容不混显。
+            loaded_history: list[AppTask] = []
             if df is not None and not df.empty:
                 for _, row in df.iterrows():
                     try:
@@ -1365,8 +1365,7 @@ class TaskManager:
                             completed_at=self._safe_dt(row.get("completed_at")),
                         )
                         self._rehydrate_retry_info(t, row)
-                        with self._tasks_lock:
-                            self._history.append(t)
+                        loaded_history.append(t)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -1377,11 +1376,12 @@ class TaskManager:
                             "[TaskManager] Skipping malformed history row (%s): %s",
                             exc_info=True,
                         )
-                with self._tasks_lock:
-                    history_count = len(self._history)
+            with self._tasks_lock:
+                self._history = loaded_history
+            if loaded_history:
                 logger.info(
                     "[TaskManager] Loaded %s historical task(s) from DB.",
-                    history_count,
+                    len(loaded_history),
                 )
 
             # 4. Purge old records (>30 days)
@@ -1395,10 +1395,16 @@ class TaskManager:
             )
 
             self._db_ready = True
+            # D03-001：持久层（历史原子替换 + 清理）完全就绪后才开放业务提交准入；
+            # D08-06：闸门不再提前打开，避免“准入已开但持久层未就绪”的窗口。
+            self.reopen_admission()
             logger.info("[TaskManager] Persistence layer initialized.")
         except BaseException:
             # D1-03：取锁后任何初始化失败（含取消，R2）都必须先放弃所有权再原样传播——
             # 否则残留锁会让本进程在库实际不可用时继续冒充「唯一存活执行者」。
+            # D08-06：同时复位持久层就绪标志并关闭准入，失败后不得继续接受业务提交。
+            self._db_ready = False
+            self.close_admission()
             await self.release_ownership_async()
             raise
 
