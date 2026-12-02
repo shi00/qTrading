@@ -1,12 +1,19 @@
 """SEC-010: Tests for safe_open_url whitelist enforcement on ft.Markdown on_tap_link."""
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import webbrowser
 
 from ui.components._markdown_safe import (
     ALLOWED_DOMAINS,
+    BLOCKED_CREDENTIALS,
+    BLOCKED_DOMAIN,
+    BLOCKED_HOST,
+    BLOCKED_INVALID,
+    BLOCKED_SCHEME,
+    _classify_url,
     _is_allowed_domain,
     _open_url_async,
     safe_open_url,
@@ -327,3 +334,112 @@ class TestOpenUrlAsync:
             mock_tp.run_async = AsyncMock(side_effect=asyncio.CancelledError())
             with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 守卫：CancelledError 透传即契约，无附加状态可断言
                 await _open_url_async(url)
+
+
+class TestClassifyUrl:
+    """D8-08: 判定返回固定原因码，作为拦截日志的唯一内容来源。"""
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://eastmoney.com/a", None),
+            ("https://finance.sina.com.cn/news", None),
+            ("javascript:alert(document.cookie)//sina.com.cn", BLOCKED_SCHEME),
+            ("file:///C:/Users/alice/secrets/report.pdf", BLOCKED_SCHEME),
+            ("//sina.com.cn/news", BLOCKED_SCHEME),
+            ("https://user:pass@sina.com.cn/news", BLOCKED_CREDENTIALS),
+            ("https://attacker@sina.com.cn/news", BLOCKED_CREDENTIALS),
+            ("https:///news", BLOCKED_HOST),
+            ("https://.sina.com.cn/news", BLOCKED_HOST),
+            ("https://evil.example/phish", BLOCKED_DOMAIN),
+            ("", BLOCKED_INVALID),
+            ("not a url", BLOCKED_INVALID),
+            ("https://sina.com.cn\x00.evil.com/news", BLOCKED_INVALID),
+        ],
+    )
+    def test_reason_codes(self, url, expected):
+        assert _classify_url(url) == expected
+
+
+class TestBlockedUrlLogRedaction:
+    """D8-08 (R9): 拦截日志只记录原因码，不得出现原始 URL 的 path/query/userinfo。"""
+
+    LOGGER_NAME = "ui.components._markdown_safe"
+
+    @staticmethod
+    def _make_no_page_event(url):
+        e = MagicMock()
+        e.data = url
+        e.control = None
+        e.page = None
+        return e
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_no_page_log_omits_query_token_and_path(self, mock_open, caplog):
+        url = "https://evil.example/private/report?token=TOPSECRET123&email=alice@corp.example#frag"
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            safe_open_url(self._make_no_page_event(url))
+        mock_open.assert_not_called()
+        assert "reason=blocked_domain" in caplog.text
+        for fragment in ("evil.example", "private/report", "TOPSECRET123", "alice@corp.example", "frag"):
+            assert fragment not in caplog.text
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_toast_failure_log_omits_userinfo(self, mock_open, caplog):
+        url = "https://attacker:Pa55w0rdZ@sina.com.cn/private/path?token=TOPSECRET123"
+        e = MagicMock()
+        e.data = url
+        e.control = MagicMock()
+        e.control.page.toast.show.side_effect = RuntimeError("page closed")
+        e.page = None
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            safe_open_url(e)
+        mock_open.assert_not_called()
+        assert "reason=blocked_credentials" in caplog.text
+        for fragment in ("attacker", "Pa55w0rdZ", "sina.com.cn", "private/path", "TOPSECRET123"):
+            assert fragment not in caplog.text
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_local_path_scheme_log_omits_path(self, mock_open, caplog):
+        url = "file:///C:/Users/alice/secrets/report.pdf"
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            safe_open_url(self._make_no_page_event(url))
+        mock_open.assert_not_called()
+        assert "reason=blocked_scheme" in caplog.text
+        for fragment in ("alice", "secrets", "report.pdf"):
+            assert fragment not in caplog.text
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_control_char_url_log_omits_payload(self, mock_open, caplog):
+        url = "https://sina.com.cn\x00.evil.com/token=TOPSECRET123"
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            safe_open_url(self._make_no_page_event(url))
+        mock_open.assert_not_called()
+        assert "reason=blocked_invalid" in caplog.text
+        assert "TOPSECRET123" not in caplog.text
+        assert "\x00" not in caplog.text
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_oversized_url_log_is_bounded(self, mock_open, caplog):
+        secret = "TOPSECRET" + "x" * 4000
+        url = f"https://evil.example/{secret}"
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            safe_open_url(self._make_no_page_event(url))
+        mock_open.assert_not_called()
+        records = [r for r in caplog.records if r.name == self.LOGGER_NAME]
+        assert len(records) == 1
+        assert records[0].getMessage() == "[MarkdownSafe] Blocked non-whitelisted URL: reason=blocked_domain"
+        assert secret not in caplog.text
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_toast_success_branch_logs_nothing(self, mock_open, caplog):
+        url = "https://evil.example/phish?token=TOPSECRET123"
+        e = MagicMock()
+        e.data = url
+        e.control = MagicMock()
+        e.page = None
+        with caplog.at_level(logging.WARNING, logger=self.LOGGER_NAME):
+            safe_open_url(e)
+        mock_open.assert_not_called()
+        assert [r for r in caplog.records if r.name == self.LOGGER_NAME] == []
+        assert "TOPSECRET123" not in caplog.text
