@@ -571,6 +571,35 @@ class TestPreciseSessionNavigation:
         assert vm.state.error_key == UNAVAILABLE_NOT_WIRED
 
 
+class _CancelOnceService(_FakeService):
+    """首次答复/投递抛 ``CancelledError``，之后按正常路径返回（验证提交锁复位后可再提交）。"""
+
+    def __init__(
+        self,
+        *,
+        cancel_answer: bool = False,
+        cancel_delivery: bool = False,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._cancel_answer = cancel_answer
+        self._cancel_delivery = cancel_delivery
+
+    async def answer(self, request: Any) -> Any:
+        if self._cancel_answer:
+            self._cancel_answer = False
+            self.answer_calls.append(request)
+            raise asyncio.CancelledError
+        return await super().answer(request)
+
+    async def deliver_answer(self, request: Any) -> Any:
+        if self._cancel_delivery:
+            self._cancel_delivery = False
+            self.deliver_calls.append(request)
+            raise asyncio.CancelledError
+        return await super().deliver_answer(request)
+
+
 class TestDraftAndSubmit:
     @pytest.mark.asyncio
     async def test_draft_survives_refresh_and_state_updates(self) -> None:
@@ -686,6 +715,39 @@ class TestDraftAndSubmit:
 
         assert vm.state.error_key == "agent_research_decision_expired"
         assert service.answer_calls == []
+
+    @pytest.mark.asyncio
+    async def test_submit_answer_cancellation_resets_lock_and_allows_resubmit(self) -> None:
+        service = _CancelOnceService(cancel_answer=True, read=_session_read(decisions=(_decision("d-1"),)))
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        vm.set_answer_draft("d-1", "选择第一家")
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await vm.submit_answer("d-1", execution_id="e-1", round_id="r-1")
+
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消必须原样传播（R2）"
+        assert vm.state.submitting is False, "取消传播前必须复位提交锁（R2 + 可恢复性）"
+        await vm.submit_answer("d-1", execution_id="e-1", round_id="r-1")
+        assert len(service.answer_calls) == 2, "锁复位后必须允许再次提交"
+        assert vm.state.submitting is False
+
+    @pytest.mark.asyncio
+    async def test_attempt_delivery_cancellation_resets_lock_and_pending(self) -> None:
+        service = _CancelOnceService(cancel_delivery=True, read=_session_read(decisions=(_decision("d-1"),)))
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        vm.set_answer_draft("d-1", "选择第一家")
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await vm.submit_answer("d-1", execution_id="e-1", round_id="r-1")
+
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消必须原样传播（R2）"
+        assert vm.state.submitting is False
+        assert vm.state.answer_delivery_pending_command is None
+        await vm.submit_answer("d-1", execution_id="e-1", round_id="r-1")
+        assert len(service.deliver_calls) == 2, "投递阶段取消后必须允许再次提交"
+        assert vm.state.submitting is False
 
 
 class _SessionOnlyService:

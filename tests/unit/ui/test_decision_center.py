@@ -538,6 +538,127 @@ class TestFailurePaths:
         assert vm.state.notice_key == "agent_decision_busy"
 
 
+class _CancelOnceService(_FakeService):
+    """首次答复/投递抛 ``CancelledError``，之后按正常路径返回（验证锁复位后可再提交）。"""
+
+    def __init__(
+        self,
+        facts: tuple[Any, ...] = (),
+        *,
+        cancel_answer: bool = False,
+        cancel_delivery: bool = False,
+    ) -> None:
+        super().__init__(facts)
+        self._cancel_answer = cancel_answer
+        self._cancel_delivery = cancel_delivery
+
+    async def answer(self, request: Any) -> Any:
+        if self._cancel_answer:
+            self._cancel_answer = False
+            self.answer_calls.append(request)
+            raise asyncio.CancelledError
+        return await super().answer(request)
+
+    async def deliver_answer(self, request: Any) -> Any:
+        if self._cancel_delivery:
+            self._cancel_delivery = False
+            self.delivery_calls.append(request)
+            raise asyncio.CancelledError
+        return await super().deliver_answer(request)
+
+
+class TestSubmitLockCancellation:
+    """取消路径必须先复位提交锁再传播（R2 + 跨页共享 VM 可恢复性）。"""
+
+    def test_answer_cancellation_resets_lock_and_allows_resubmit(self) -> None:
+        service = _CancelOnceService((_fact("d-text"),), cancel_answer=True)
+        vm = DecisionCenterViewModel(service)
+        _run(vm.refresh())
+        vm.set_answer_draft("d-text", "选 A")
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            _run(vm.submit_answer("d-text"))
+
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消必须原样传播（R2）"
+        assert vm.state.submitting_decision_id is None
+        assert vm.state.submitting_action is None
+        _run(vm.submit_answer("d-text"))
+        assert len(service.answer_calls) == 2, "锁复位后必须允许再次提交"
+        assert vm.state.submitting_decision_id is None
+
+    def test_answer_delivery_cancellation_resets_lock_and_allows_resubmit(self) -> None:
+        service = _CancelOnceService((_fact("d-text"),), cancel_delivery=True)
+        vm = DecisionCenterViewModel(service)
+        _run(vm.refresh())
+        vm.set_answer_draft("d-text", "选 A")
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            _run(vm.submit_answer("d-text"))
+
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消必须原样传播（R2）"
+        assert vm.state.submitting_decision_id is None
+        assert vm.state.submitting_action is None
+        _run(vm.submit_answer("d-text"))
+        assert len(service.delivery_calls) == 2, "投递阶段取消后必须允许再次提交"
+        assert vm.state.submitting_decision_id is None
+
+    def test_retry_delivery_cancellation_resets_lock_and_allows_retry(self) -> None:
+        service = _CancelOnceService(
+            (
+                _fact(
+                    "d-del",
+                    stage="delivery",
+                    command_record_id="cmd-9",
+                    delivery_state=SimpleNamespace(value="not_delivered"),
+                ),
+            ),
+            cancel_delivery=True,
+        )
+        vm = DecisionCenterViewModel(service)
+        _run(vm.refresh())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            _run(vm.retry_delivery("d-del"))
+
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消必须原样传播（R2）"
+        assert vm.state.submitting_decision_id is None
+        assert vm.state.submitting_action is None
+        _run(vm.retry_delivery("d-del"))
+        assert len(service.delivery_calls) == 2, "重试投递取消后必须允许再次重试"
+        assert vm.state.submitting_decision_id is None
+
+    def test_revoke_cancellation_resets_lock_and_allows_retry(self) -> None:
+        class _CancelOnceRevoker(_FakeRevoker):
+            def __init__(self) -> None:
+                super().__init__()
+                self._cancel_once = True
+
+            async def revoke_tool_grant(self, request: Any) -> Any:
+                if self._cancel_once:
+                    self._cancel_once = False
+                    self.calls.append(request)
+                    raise asyncio.CancelledError
+                return await super().revoke_tool_grant(request)
+
+        revoker = _CancelOnceRevoker()
+        service = _FakeService(facts=(_fact("d-auth", decision_kind="tool_permission"),))
+        service.summaries = (SimpleNamespace(decision_id="d-auth", grant_state="pending", grant_revision=5),)
+        vm = DecisionCenterViewModel(service, revoker=revoker)
+        _run(vm.refresh())
+        _run(vm.load_authorization_detail("d-auth"))
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            _run(vm.revoke("d-auth"))
+
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消必须原样传播（R2）"
+        assert vm.state.submitting_decision_id is None
+        assert vm.state.submitting_action is None
+        _run(vm.revoke("d-auth"))
+        assert revoker.calls[1].decision_id == "d-auth", "撤销取消后必须允许再次撤销"
+        assert revoker.calls[1].expected_grant_revision == 5
+        assert vm.state.submitting_decision_id is None
+
+
 class TestPayloadHelpers:
     def test_expiry_and_payload_helpers_are_conservative(self) -> None:
         assert vm_mod._parse_moment(None) is None

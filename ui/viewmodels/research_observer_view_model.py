@@ -6051,6 +6051,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 )
             )
         except asyncio.CancelledError:
+            # R2：取消原样传播前先复位提交锁，避免跨页共享 VM 永久锁死。
+            self._set_state(submitting=False)
             raise
         except Exception as e:
             self._set_state(submitting=False, last_error_code=self._error_code(e))
@@ -6138,6 +6140,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 AnswerDeliveryRequest(user_scope=self._user_scope, command_record_id=command_record_id)
             )
         except asyncio.CancelledError:
+            # R2：取消原样传播前先复位提交锁与待交付命令，避免跨页共享 VM 永久锁死。
+            self._set_state(submitting=False, answer_delivery_pending_command=None)
             raise
         except Exception as e:
             code = self._error_code(e)
