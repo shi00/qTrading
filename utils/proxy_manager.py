@@ -5,6 +5,7 @@ import threading
 import typing
 from collections.abc import Generator
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 from utils.config_handler import ConfigHandler
 from utils.sanitizers import DataSanitizer
@@ -185,21 +186,118 @@ class ProxyManager:
         return ",".join(sorted(domains)) if domains else ""
 
     @staticmethod
-    def should_bypass_proxy(hostname: str) -> bool:
+    def _normalize_host(host: str) -> str:
+        """归一化主机名：去空白、转小写、去除尾部点（FQDN 根点）。"""
+        return host.strip().lower().rstrip(".")
+
+    @staticmethod
+    def _split_authority(raw: str) -> tuple[str, int | None]:
+        """把 URL / ``host:port`` / ``[ipv6]:port`` / 裸 IPv6 拆成 (归一化主机, 端口)。
+
+        - 完整 URL（含 ``://``）经 ``urlsplit`` 解析主机名并通过 scheme 推断默认端口
+          （http=80 / https=443），无显式端口时返回默认端口；
+        - IPv6 方括号剥离后参与匹配，方括号内的冒号不作为端口分隔；
+        - 端口无法确定时返回 ``None``（调用方据此不误匹配带端口规则）。
         """
-        Check if a given hostname should bypass the proxy.
+        token = raw.strip()
+        if not token:
+            return "", None
+
+        if "://" in token:
+            try:
+                parts = urlsplit(token)
+            except ValueError:
+                return ProxyManager._normalize_host(token), None
+            host = ProxyManager._normalize_host(parts.hostname or "")
+            try:
+                port = parts.port
+            except ValueError:
+                port = None
+            if port is None:
+                port = {"http": 80, "https": 443}.get(parts.scheme.lower())
+            return host, port
+
+        # 去掉无 scheme 时的 path/query 尾巴，仅保留 authority 部分
+        if "/" in token:
+            token = token.split("/", 1)[0]
+        if not token:
+            return "", None
+
+        # 方括号 IPv6：[::1] 或 [::1]:8080
+        if token.startswith("["):
+            end = token.find("]")
+            if end != -1:
+                host = ProxyManager._normalize_host(token[1:end])
+                rest = token[end + 1 :]
+                if rest.startswith(":") and rest[1:].isdigit():
+                    return host, int(rest[1:])
+                return host, None
+            return ProxyManager._normalize_host(token), None
+
+        # 恰好一个冒号且右侧为纯数字 → host:port；否则视为裸 IPv6 或普通主机名
+        if token.count(":") == 1:
+            host, _, maybe_port = token.partition(":")
+            if maybe_port.isdigit():
+                return ProxyManager._normalize_host(host), int(maybe_port)
+            return ProxyManager._normalize_host(token), None
+
+        return ProxyManager._normalize_host(token), None
+
+    @staticmethod
+    def should_bypass_proxy(target_host_or_url: str, port: int | None = None) -> bool:
+        """Check if a target should bypass the proxy per standard ``NO_PROXY`` semantics.
 
         Args:
-            hostname: The hostname to check (e.g. 'api.tushare.pro').
+            target_host_or_url: 目标，可为纯主机名（``api.tushare.pro``）、
+                ``host:port``、IPv6 方括号形式（``[::1]:8080``）或完整 URL
+                （``https://money.sina.com.cn/quote``）。
+            port: 请求实际端口。若为 ``None``，则采用目标中解析出的端口
+                （完整 URL 按 scheme 推断默认端口）；始终未知时返回 ``None``，
+                此时不匹配带端口规则（避免误旁路同主机其他端口）。
 
         Returns:
-            True if the hostname matches any NO_PROXY domain.
+            True if the target matches any NO_PROXY rule.
+
+        匹配规则（逐条解析 ``NO_PROXY``）：
+        - ``"*"``：全旁路；
+        - 规则带 ``:port``：仅当请求端口已知且相等时命中（端口未知不命中）；
+        - 剥离前导 ``"*."`` 或 ``"."`` 后，按精确相等或子域后缀
+          ``endswith("." + domain)`` 匹配；主机与规则均小写归一、去尾部点。
         """
-        if not hostname:
+        if not target_host_or_url:
             return False
 
-        domains = ProxyManager.get_no_proxy_domains()
-        return any(hostname == domain or hostname.endswith("." + domain) for domain in domains)
+        host, parsed_port = ProxyManager._split_authority(target_host_or_url)
+        if not host:
+            return False
+        request_port = port if port is not None else parsed_port
+
+        for raw_rule in ProxyManager.get_no_proxy_domains():
+            if not raw_rule:
+                continue
+            rule = raw_rule.strip()
+            if not rule:
+                continue
+            if rule == "*":
+                return True
+
+            rule_host, rule_port = ProxyManager._split_authority(rule)
+            if rule_host.startswith("*."):
+                rule_host = rule_host[2:]
+            elif rule_host.startswith("."):
+                rule_host = rule_host[1:]
+            rule_host = rule_host.rstrip(".")
+            if not rule_host:
+                continue
+
+            if rule_port is not None:
+                if request_port is None or request_port != rule_port:
+                    continue
+
+            if host == rule_host or host.endswith("." + rule_host):
+                return True
+
+        return False
 
     @staticmethod
     def get_httpx_proxy_config() -> dict:
