@@ -219,6 +219,11 @@ class SchedulerService:
             # 补跑协程由 _run_misfire_guarded 拒绝（重启只接受新代际 callback）。
             self._accepting_misfire = True
             self._run_generation = 0
+            # D08-09: APScheduler 3.11.x 的 BaseScheduler.add_listener 无条件 append，
+            # 且 shutdown() 不清空 _listeners；启动期部分服务失败回滚 stop() 后用户
+            # Retry 再次 start() 会重复注册，使单次 EVENT_JOB_MISSED/EVENT_JOB_ERROR
+            # 触发多次回调。listener 仅在首次 start() 注册，此后复用。
+            self._listeners_registered = False
             self._initialized = True
             logger.info("[Scheduler] Initialized (APScheduler, Timezone: Asia/Shanghai)")
 
@@ -320,10 +325,14 @@ class SchedulerService:
 
         self._schedule_jobs()
 
-        from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
+        # D08-09: 幂等注册——scheduler.shutdown() 不清空 _listeners，重复 start()
+        # 只注册一次，避免同一事件触发多次回调。
+        if not self._listeners_registered:
+            from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
 
-        self.scheduler.add_listener(self._on_job_missed, EVENT_JOB_MISSED)
-        self.scheduler.add_listener(self._on_job_error, EVENT_JOB_ERROR)
+            self.scheduler.add_listener(self._on_job_missed, EVENT_JOB_MISSED)
+            self.scheduler.add_listener(self._on_job_error, EVENT_JOB_ERROR)
+            self._listeners_registered = True
 
         # D03-001: 每次启动即新一轮运行代际（重启）：递增代际并重新开放 misfire 准入，
         # 上一代际遗留的补跑 callback 在新代际下被拒绝。

@@ -1412,6 +1412,41 @@ class TestStartDeep:
         svc.scheduler.start.assert_called_once()
 
 
+class TestSchedulerListenerIdempotency:
+    """D08-09: APScheduler shutdown() 不清空 _listeners，重复 start() 不得重复注册监听器。"""
+
+    @staticmethod
+    def _count(listeners, callback, event_type):
+        # 按回调身份与事件类型计数（绑定方法相等性按 __self__/__func__ 比较）。
+        return sum(1 for cb, mask in listeners if cb == callback and mask == event_type)
+
+    @patch("utils.scheduler_service.ConfigHandler")
+    def test_start_stop_start_registers_listeners_once(self, mock_ch):
+        from apscheduler.events import EVENT_JOB_ERROR, EVENT_JOB_MISSED
+
+        mock_ch.get_setting.return_value = None
+        mock_ch.get_auto_update_time.return_value = "16:30"
+        mock_ch.get_concept_schedule_time.return_value = "10:00"
+        mock_ch.get_nightly_prediction_time.return_value = "20:30"
+
+        svc = SchedulerService()
+        svc.register_job("nightly_prediction", _dummy_job)
+        # 不真实启动事件循环：add_listener/shutdown 保留真实实现，仅跳过调度执行，
+        # 以便直接断言 scheduler._listeners 的注册结果。
+        svc.scheduler.start = MagicMock()
+
+        svc.start()
+        assert self._count(svc.scheduler._listeners, svc._on_job_missed, EVENT_JOB_MISSED) == 1
+        assert self._count(svc.scheduler._listeners, svc._on_job_error, EVENT_JOB_ERROR) == 1
+
+        svc.stop()
+        svc.start()
+
+        listeners = svc.scheduler._listeners
+        assert self._count(listeners, svc._on_job_missed, EVENT_JOB_MISSED) == 1
+        assert self._count(listeners, svc._on_job_error, EVENT_JOB_ERROR) == 1
+
+
 class TestWatchConfigChangesDeep:
     @pytest.mark.asyncio
     @patch("utils.scheduler_service.ConfigHandler")
