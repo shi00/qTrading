@@ -2862,15 +2862,15 @@ class TestCatchupLogic:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("not_ready_reason", ["empty", "permission", "short_write"])
     async def test_critical_not_ready_does_not_advance_watermark(self, not_ready_reason):
-        """UIR-F14-001 Given 关键表因 EMPTY / 权限拒绝 / 严格短写被登记为不可就绪
+        """UIR-F14-001 Given 首日关键表因 EMPTY / 权限拒绝 / 严格短写被登记为不可就绪
         （同步层写入 failed_critical_tables），When 补偿逐日同步结束，
-        Then is_complete=False，水位不前移且记录失败退避。"""
+        Then is_complete=False，无可推进的连续成功日 → 水位不前移且记录失败退避。"""
         svc = _make_svc()
         calls = {"n": 0}
 
         async def _sync(trade_date=None, sync_result=None):
             calls["n"] += 1
-            if calls["n"] == 2:
+            if calls["n"] == 1:
                 sync_result.failed_critical_tables.append("daily_quotes")
 
         mock_dp_instance = MagicMock()
@@ -2896,6 +2896,50 @@ class TestCatchupLogic:
         svc._mark_daily_update_done_db.assert_not_called()
         assert svc._last_update_date is None
         assert svc._catchup_consecutive_failures == 1
+
+    @pytest.mark.asyncio
+    async def test_critical_only_failure_after_success_advances_watermark_to_last_success(self):
+        """D08-04/R22: d1 完整成功、d2 仅关键表失败（不抛异常，故不在 failed_dates 中）——
+        水位必须推进到 d1（既不滞留原值，也不越过 d2），且仍抛 TaskIncompleteError 告警。"""
+        svc = _make_svc()
+
+        async def _sync(trade_date=None, sync_result=None):
+            if trade_date == date(2024, 6, 13):
+                # historical.py 仅 quotes+basic 同时失败才 raise；仅其一失败时无异常、只登记失败表
+                sync_result.failed_critical_tables.append("daily_quotes")
+
+        mock_dp_instance = MagicMock()
+        mock_dp_instance.sync_daily_market_snapshot = AsyncMock(side_effect=_sync)
+        mock_tm_instance = MagicMock()
+        mock_tm_instance.update_progress.return_value = True
+        fixed_now = datetime(2024, 6, 15, 12, 0, 0)
+        with (
+            patch("utils.scheduler_service.get_now", return_value=fixed_now),
+            patch("data.data_processor.DataProcessor", return_value=mock_dp_instance),
+            patch("services.task_manager.TaskManager", return_value=mock_tm_instance),
+            patch("data.sync.base.SyncResult", return_value=SyncResult()),
+            patch("utils.scheduler_service.logger.warning"),
+        ):
+            svc._persist_run_date_db = AsyncMock()
+            # d2 未完整成功仍须告警（不得伪成功）
+            with pytest.raises(TaskIncompleteError) as exc_info:
+                await svc._catchup_logic("task1", [date(2024, 6, 12), date(2024, 6, 13)])
+            assert exc_info.value.description.key == "sched_catchup_partial"
+            assert "daily_quotes" in (exc_info.value.reason or "")
+
+        # 水位推进到最后一个连续成功日 d1，不推进到 d2
+        svc._persist_run_date_db.assert_awaited_once_with(
+            "sched_last_daily_update",
+            "scheduler_last_daily_update",
+            "20240612",
+        )
+        assert svc._last_update_date == "20240612"
+        # 水位推进先于记失败：退避未被清零，本次失败仍被记录
+        assert svc._catchup_consecutive_failures == 1
+        assert svc._catchup_next_retry_at == fixed_now + timedelta(seconds=30)
+        # R22 单调性：乱序写入更旧水位不得使内存水位倒退
+        await svc._mark_daily_update_done_db("20240610")
+        assert svc._last_update_date == "20240612"
 
     @pytest.mark.asyncio
     async def test_optional_sparse_empty_does_not_block_watermark(self):
