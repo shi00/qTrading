@@ -43,9 +43,12 @@ SSE 兼容模式下若服务端上报的消息端点路径与配置端点不同�
 ----------------------------
 - HTTP / SSE：响应字节先经 :class:`_BudgetedInboundStream`（替换 ``httpx2.Response.stream``，
   SDK 的 event source 从同一响应迭代）计入 ``receive_bytes`` 并以增量扫描器判定
-  ``structure_depth``，超限即拒绝，**完整消息对象从未被构造**；streamable HTTP 另把
-  已冻结的 ``receive_bytes`` 传给 SDK 的 ``max_sse_event_size``，形成解析前的第二道
-  上限。压缩响应（非 identity 编码）无法前置判定帧长/深度，一律拒绝而非放行。
+  ``structure_depth``，超限即拒绝，**完整消息对象从未被构造**；按响应 ``Content-Type``
+  分别扫描：``text/event-stream`` 只计 ``data:`` 载荷（跳过注释与 ``event`` / ``id`` /
+  ``retry`` 字段），同一事件内多行 ``data`` 连续累计、空行（事件边界）复位；JSON 响应
+  整块连续扫描。streamable HTTP 另把已冻结的 ``receive_bytes`` 传给 SDK 的
+  ``max_sse_event_size``，形成解析前的第二道上限。压缩响应（非 identity 编码）无法
+  前置判定帧长/深度，一律拒绝而非放行。
 - stdio：``BudgetedStdioTransport`` 自管子进程，把 stdout 原始字节块先交给
   ``_BudgetedLineReader.feed``：``receive_bytes`` 按块计入、``structure_depth`` 由增量
   扫描器判定，二者都在切行/解码/解析之前执行，超限块不进入缓冲区，**完整消息对象从未
@@ -443,21 +446,82 @@ class _BudgetedInboundStream(httpx2.AsyncByteStream):
     包装底层响应字节流：每块在交回 SDK 之前先计入接收字节、再以增量扫描器判定
     结构深度；任一超限即抛出 ``BUDGET_BLOCKED``，**该块不会交到 SDK**，故完整消息
     对象从未被构造。取消（``CancelledError``）原样传播，不吞。
+
+    结构深度按响应形态分别扫描（D07-01）：
+
+    - JSON 响应：整块连续扫描，同一文档跨块时状态必须连续；
+    - ``text/event-stream``：只扫描 ``data:`` 字段载荷（跳过注释行与 ``event`` /
+      ``id`` / ``retry`` 字段），同一事件内多行 ``data`` 连续累计，空行（事件边界）
+      复位扫描器——注释或上一事件里的未闭合引号不得污染后续事件。
     """
 
-    def __init__(self, inner: httpx2.AsyncByteStream, *, guard: MCPBudgetGuard) -> None:
+    def __init__(self, inner: httpx2.AsyncByteStream, *, guard: MCPBudgetGuard, sse: bool = False) -> None:
         self._inner = inner
         self._guard = guard
+        self._sse = sse
         self._scanner = JsonDepthScanner()
+        self._line_buffer = b""
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         async for chunk in self._inner:
             self._guard.receive_bytes(len(chunk))
-            self._guard.structure_depth(self._scanner.feed(chunk))
+            if self._sse:
+                self._scan_event_stream(chunk)
+            else:
+                self._guard.structure_depth(self._scanner.feed(chunk))
             yield chunk
 
     async def aclose(self) -> None:
         await self._inner.aclose()
+
+    # -- SSE 扫描 -----------------------------------------------------------
+
+    def _scan_event_stream(self, chunk: bytes) -> None:
+        """逐行扫描 SSE：仅 ``data:`` 载荷计入深度，空行（事件边界）复位。"""
+
+        buffer = self._line_buffer + chunk
+        start = 0
+        length = len(buffer)
+        while start < length:
+            terminator = self._find_line_end(buffer, start)
+            if terminator is None:
+                break
+            index, width = terminator
+            self._scan_event_line(buffer[start:index])
+            start = index + width
+        self._line_buffer = buffer[start:]
+
+    @staticmethod
+    def _find_line_end(buffer: bytes, start: int) -> tuple[int, int] | None:
+        """返回 (行终止符位置, 长度)；``\\r`` 是块尾且无法判定 CR/CRLF 时返回 ``None``。
+
+        ``\\r`` 也是合法行终止符（SSE 规范）：若只按 ``\\n`` 切行，``\\r`` 会被并入
+        下一行并可能把 ``data:`` 行误判为注释（前缀变成 ``:``），从而跳过深度判定。
+        """
+
+        carriage_return = buffer.find(b"\r", start)
+        line_feed = buffer.find(b"\n", start)
+        if carriage_return < 0 and line_feed < 0:
+            return None
+        if line_feed < 0 or (0 <= carriage_return < line_feed):
+            if carriage_return + 1 >= len(buffer):
+                return None  # 可能是 CRLF 的前半：等下一块再判定
+            return (carriage_return, 2 if buffer[carriage_return + 1] == 0x0A else 1)
+        return (line_feed, 1)
+
+    def _scan_event_line(self, line: bytes) -> None:
+        if not line:
+            # 空行 = 事件边界：上一事件（含注释/未闭合字符串）不得影响下一事件。
+            self._scanner.reset()
+            return
+        if line.startswith(b":"):
+            return  # 注释行（含未闭合引号）不参与深度判定
+        field, separator, value = line.partition(b":")
+        if not separator or field != b"data":
+            return  # event / id / retry 等字段与无值字段不计
+        if value.startswith(b" "):
+            value = value[1:]
+        self._guard.structure_depth(self._scanner.feed(value))
 
 
 class _GuardedHTTPTransport(httpx2.AsyncBaseTransport):
@@ -518,7 +582,16 @@ class _GuardedHTTPTransport(httpx2.AsyncBaseTransport):
                 "mcp inbound limits cannot be verified on a non-async response stream",
                 self._identity,
             )
-        response.stream = _BudgetedInboundStream(stream, guard=self._inbound)
+        # 与 SDK 同一判据：取分号前的媒体类型精确比较（``mcp.client.streamable_http``
+        # 对 ``application/json`` / ``text/event-stream`` 分流，其他类型直接报错）。
+        # 用子串匹配会让 ``application/json; x=text/event-stream`` 被误当 SSE 扫描，
+        # 从而跳过 JSON 体的深度判定。
+        media_type = response.headers.get("content-type", "").partition(";")[0].strip().lower()
+        response.stream = _BudgetedInboundStream(
+            stream,
+            guard=self._inbound,
+            sse=media_type == "text/event-stream",
+        )
         return response
 
     async def aclose(self) -> None:

@@ -112,6 +112,24 @@ class TestStructureDepth:
         assert scanner.max_depth == 3
         assert scanner.depth == 0
 
+    def test_reset_clears_string_state_so_next_frame_is_scanned(self) -> None:
+        """D07-01：未闭合引号状态不得跨帧延续，否则后续括号全部不计。"""
+
+        scanner = JsonDepthScanner()
+        scanner.feed(b'"unterminated')
+        scanner.reset()
+        assert scanner.feed(b'{"a":1}') == 1
+        assert scanner.depth == 0
+
+    def test_reset_clears_observed_max_depth(self) -> None:
+        scanner = JsonDepthScanner()
+        scanner.feed(b'{"a":{"b":1}}')
+        assert scanner.max_depth == 2
+        scanner.reset()
+        assert scanner.max_depth == 0
+        assert scanner.depth == 0
+        assert scanner.feed(b'{"a":1}') == 1
+
 
 class TestCatalogAndSchema:
     def test_catalog_items_exact_and_plus_one(self) -> None:
