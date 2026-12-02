@@ -364,7 +364,7 @@ def _register_url_password(url: str) -> None:
     except ValueError:
         return
     if password:
-        DataSanitizer.register_secret(unquote(password))
+        DataSanitizer.register_secret(unquote(password), sensitive_slot=True)
 
 
 def describe_db_env_override() -> str | None:

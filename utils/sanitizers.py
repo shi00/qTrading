@@ -13,6 +13,8 @@ from __future__ import annotations
 import logging
 import re
 import sys
+import threading
+from collections import deque
 from typing import TYPE_CHECKING, Any, ClassVar, TypeGuard, cast
 
 if TYPE_CHECKING:
@@ -36,39 +38,141 @@ def _is_dataframe(obj: object) -> TypeGuard[pd.DataFrame]:
 class DataSanitizer:
     """统一的数据脱敏工具类"""
 
-    # 已注册的 secret 值集合，用于 sanitize_error 中的精确替换。
-    # 设有上限以避免内存泄漏（token 轮换/测试场景下重复注册不同值）。
+    # 当前活跃受管密钥（长度 >= _MIN_SECRET_LEN），用于精确替换。
+    # 容量上限按引用生命周期设置（512），达上限时最旧条目转入退役环形缓冲而非丢弃新值。
+    # 变量名保留 `_known_secrets` 以兼容既有测试与调用方。
     _known_secrets: ClassVar[set[str]] = set()
-    _MAX_KNOWN_SECRETS = 50
+    _MAX_KNOWN_SECRETS = 512
+    # 历史轮换退役凭据的有界环形缓冲：仍在近期日志中的旧密钥继续被脱敏，但内存有界。
+    _MAX_RETIRED_SECRETS = 128
+    _retired_secrets: ClassVar[deque[str]] = deque(maxlen=_MAX_RETIRED_SECRETS)
+    # 受管密码槽位的短口令（< _MIN_SECRET_LEN）仅做字段/词边界遮蔽，避免全局子串误伤。
+    _short_secrets: ClassVar[set[str]] = set()
+    _MAX_SHORT_SECRETS = 64
     # 注册的最小长度阈值，过短的值易在 str.replace 时产生误替换。
     _MIN_SECRET_LEN = 8
+    _SHORT_SECRET_MIN_LEN = 2
+    # 高误报短口令：纯单字符、"true"、"123" 等业务常见词不进入短口令表。
+    _SHORT_SECRET_STOPLIST: ClassVar[frozenset[str]] = frozenset(
+        {
+            "true",
+            "false",
+            "none",
+            "null",
+            "yes",
+            "no",
+            "on",
+            "off",
+            "test",
+            "password",
+            "passwd",
+            "pwd",
+            "pass",
+            "admin",
+            "root",
+            "guest",
+            "user",
+            "default",
+            "secret",
+            "changeme",
+            "123",
+            "1234",
+            "12345",
+            "123456",
+            "1234567",
+            "0000",
+            "1111",
+        }
+    )
+
+    # 并发注册与快照生成的互斥锁。仅保护类级表与缓存，不包裹正则替换。
+    _secret_lock: ClassVar[threading.Lock] = threading.Lock()
+    _active_order: ClassVar[deque[str]] = deque()
+    _short_order: ClassVar[deque[str]] = deque()
+    # 长度降序快照与短口令边界正则缓存（注册变更时置空重建）。
+    _secret_snapshot: ClassVar[tuple[str, ...] | None] = None
+    _short_patterns: ClassVar[tuple[re.Pattern[str], ...] | None] = None
 
     @classmethod
-    def register_secret(cls, value: str) -> None:
-        """注册已知 secret 值，供 sanitize_error 做精确替换。
+    def register_secret(cls, value: str, *, sensitive_slot: bool = False) -> None:
+        """注册已知 secret 值，供脱敏入口做精确替换。
 
         Args:
-            value: secret 原始值（如 token、API key、DB 密码）
+            value: secret 原始值（如 token、API key、DB 密码）。
+            sensitive_slot: 该值来自受管密码槽位时为 True。长度 < ``_MIN_SECRET_LEN``
+                的非空口令不会被全局精确替换（易误伤），而是按词边界/字段级遮蔽降级；
+                常规调用方保持默认 False 的既有行为。
         """
-        if not value or not isinstance(value, str) or len(value) < cls._MIN_SECRET_LEN:
+        if not isinstance(value, str) or not value:
             return
-        if len(cls._known_secrets) >= cls._MAX_KNOWN_SECRETS:
-            # R9: 达上限时 emit warning 让运维可感知（避免静默失败导致后续密码泄露）
-            # 注：传 len(cls._known_secrets)（当前数量，int）而非 cls._MAX_KNOWN_SECRETS，
-            # 因后者变量名含 "SECRET" 子串会触发 CodeQL py/clear-text-logging-sensitive-data
-            # 误报（实际值是整数常量 50，非 secret 值）。
-            _logger.warning(
-                "DataSanitizer._known_secrets reached cap (current size=%d); "
-                "skip registering new entry, existing entries still protected",
-                len(cls._known_secrets),
-            )
+        if len(value) >= cls._MIN_SECRET_LEN:
+            with cls._secret_lock:
+                if value in cls._known_secrets:
+                    return  # 幂等刷新：已存在密钥不告警、不改变容量
+                if value in cls._retired_secrets:
+                    cls._retired_secrets.remove(value)  # 重新启用：从退役缓冲提升
+                cls._known_secrets.add(value)
+                cls._active_order.append(value)
+                while len(cls._known_secrets) > cls._MAX_KNOWN_SECRETS:
+                    oldest = cls._active_order.popleft()
+                    cls._known_secrets.discard(oldest)
+                    cls._retired_secrets.append(oldest)
+                    # R9: 告警只含容量整数（经活跃队列长度转出，避免变量名触发 CodeQL
+                    # py/clear-text-logging-sensitive-data 误报），不含密钥明文
+                    _logger.warning(
+                        "DataSanitizer active secret capacity (%d) reached; "
+                        "oldest entry moved to bounded retired buffer",
+                        len(cls._active_order),
+                    )
+                cls._secret_snapshot = None
             return
-        cls._known_secrets.add(value)
+        if not sensitive_slot or len(value) < cls._SHORT_SECRET_MIN_LEN:
+            return
+        if not value.strip() or value.strip().lower() in cls._SHORT_SECRET_STOPLIST:
+            return
+        with cls._secret_lock:
+            if value in cls._short_secrets:
+                return
+            cls._short_secrets.add(value)
+            cls._short_order.append(value)
+            while len(cls._short_secrets) > cls._MAX_SHORT_SECRETS:
+                cls._short_secrets.discard(cls._short_order.popleft())
+            cls._short_patterns = None
 
     @classmethod
     def _reset_known_secrets(cls) -> None:
-        """清空已注册 secret 集合。仅供测试隔离使用。"""
-        cls._known_secrets.clear()
+        """清空已注册 secret 与缓存。仅供测试隔离使用。"""
+        with cls._secret_lock:
+            cls._known_secrets.clear()
+            cls._active_order.clear()
+            cls._retired_secrets.clear()
+            cls._short_secrets.clear()
+            cls._short_order.clear()
+            cls._secret_snapshot = None
+            cls._short_patterns = None
+
+    @classmethod
+    def _secret_values(cls) -> tuple[str, ...]:
+        """返回活跃 + 退役密钥的长度降序快照（锁内生成并缓存）。"""
+        with cls._secret_lock:
+            cached = cls._secret_snapshot
+            if cached is None:
+                cached = tuple(sorted({*cls._known_secrets, *cls._retired_secrets}, key=len, reverse=True))
+                cls._secret_snapshot = cached
+            return cached
+
+    @classmethod
+    def _short_secret_patterns(cls) -> tuple[re.Pattern[str], ...]:
+        """返回短口令的词边界正则（长度降序，锁内生成并缓存）。"""
+        with cls._secret_lock:
+            cached = cls._short_patterns
+            if cached is None:
+                cached = tuple(
+                    re.compile(rf"(?<![A-Za-z0-9]){re.escape(secret)}(?![A-Za-z0-9])")
+                    for secret in sorted(cls._short_secrets, key=len, reverse=True)
+                )
+                cls._short_patterns = cached
+            return cached
 
     @staticmethod
     def sanitize_token(token: str) -> str:
@@ -301,10 +405,7 @@ class DataSanitizer:
         msg = DataSanitizer._PATTERN_UNIX_PATH.sub("<PATH>", msg)
 
         # 邻接模式匹配后，对已注册 secret 做精确替换（兜底裸 token 泄露）
-        # 使用 list() 快照避免迭代期间其他线程 register_secret 修改集合
-        for secret in list(DataSanitizer._known_secrets):
-            if secret in msg:
-                msg = msg.replace(secret, "***")
+        msg = DataSanitizer._replace_known_secrets(msg)
 
         # PII 检测: 手机号/身份证/邮箱
         msg = DataSanitizer._sanitize_pii_text(msg)
@@ -339,9 +440,7 @@ class DataSanitizer:
                 line = DataSanitizer._PATTERN_WIN_PATH.sub("<PATH>", line)
                 line = DataSanitizer._PATTERN_UNIX_PATH.sub("<PATH>", line)
                 # 精确替换已注册 secret（与主流程一致）
-                for secret in list(DataSanitizer._known_secrets):
-                    if secret in line:
-                        line = line.replace(secret, "***")
+                line = DataSanitizer._replace_known_secrets(line)
                 # PII 检测
                 line = DataSanitizer._sanitize_pii_text(line)
                 # 兜底裸 token（review05-E8，与主流程一致）
@@ -428,10 +527,17 @@ class DataSanitizer:
 
     @classmethod
     def _replace_known_secrets(cls, text: str) -> str:
-        """精确替换已注册 secret（最先执行，保持既有替换优先级）。"""
-        for secret in list(cls._known_secrets):
+        """精确替换已注册 secret，覆盖字符串/字典/异常脱敏入口。
+
+        - 长密钥按长度降序替换，防止短密钥为长密钥前缀时截断并残留后缀明文；
+        - 受管密码槽位的短口令在长密钥之后按词边界遮蔽，避免全局子串误伤；
+        - 使用锁内生成的不可变快照，替换过程不持有锁。
+        """
+        for secret in cls._secret_values():
             if secret in text:
                 text = text.replace(secret, "***")
+        for pattern in cls._short_secret_patterns():
+            text = pattern.sub("***", text)
         return text
 
     @classmethod

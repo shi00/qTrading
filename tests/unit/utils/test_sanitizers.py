@@ -441,32 +441,134 @@ class TestRegisterSecret:
         assert s1 not in result
         assert s2 not in result
 
-    def test_register_secret_cap(self):
-        """达到上限后跳过新注册，避免内存泄漏"""
-        # 填满到上限
-        for i in range(DataSanitizer._MAX_KNOWN_SECRETS):
-            DataSanitizer.register_secret(f"secret_value_{i:03d}_padding")
-        assert len(DataSanitizer._known_secrets) == DataSanitizer._MAX_KNOWN_SECRETS
-        # 尝试注册新值，应被跳过
-        DataSanitizer.register_secret("new_secret_overflow_xyz")
-        assert "new_secret_overflow_xyz" not in DataSanitizer._known_secrets
-        assert len(DataSanitizer._known_secrets) == DataSanitizer._MAX_KNOWN_SECRETS
+    def test_register_secret_capacity_rotates_to_retired_buffer(self):
+        """D8-02: 活跃容量满后不得丢弃新密钥，最旧条目转入有界退役缓冲且仍被脱敏。"""
+        cap = DataSanitizer._MAX_KNOWN_SECRETS
+        oldest = "first_secret_value_000_padding"
+        DataSanitizer.register_secret(oldest)
+        for i in range(1, cap):
+            DataSanitizer.register_secret(f"filler_secret_value_{i:04d}_padding")
+        assert len(DataSanitizer._known_secrets) == cap
 
-    def test_register_secret_cap_emits_warning(self, caplog):
-        """R-Sec-1: 达上限时 emit warning 让运维可感知（避免静默失败导致后续密码泄露）。"""
-        # 填满到上限
-        for i in range(DataSanitizer._MAX_KNOWN_SECRETS):
-            DataSanitizer.register_secret(f"secret_value_{i:03d}_padding")
-        assert len(DataSanitizer._known_secrets) == DataSanitizer._MAX_KNOWN_SECRETS
+        overflow = "overflow_secret_value_xyz_padding"
+        DataSanitizer.register_secret(overflow)
 
-        # 达上限后再注册新值，应 emit warning
+        assert len(DataSanitizer._known_secrets) == cap
+        assert overflow in DataSanitizer._known_secrets
+        assert oldest not in DataSanitizer._known_secrets
+        assert oldest in DataSanitizer._retired_secrets
+        result = DataSanitizer.sanitize_error(ValueError(f"{oldest} and {overflow}"))
+        assert oldest not in result
+        assert overflow not in result
+
+    def test_register_secret_capacity_overflow_warns_without_leaking(self, caplog):
+        """D8-02: 容量轮换需可观测告警，且告警文本不含密钥明文（R9）。"""
+        cap = DataSanitizer._MAX_KNOWN_SECRETS
+        for i in range(cap):
+            DataSanitizer.register_secret(f"secret_value_{i:04d}_padding")
+        assert len(DataSanitizer._known_secrets) == cap
+
+        overflow = "new_secret_overflow_xyz_padding"
         with caplog.at_level(logging.WARNING, logger="utils.sanitizers"):
-            DataSanitizer.register_secret("new_secret_overflow_xyz")
+            DataSanitizer.register_secret(overflow)
 
-        assert any("reached cap" in r.message and "skip registering new entry" in r.message for r in caplog.records), (
-            f"期望 WARNING 日志含 'reached cap' 与 'skip registering new entry'，实际：{[r.message for r in caplog.records]}"
+        assert any("capacity" in r.message.lower() for r in caplog.records), (
+            f"期望 WARNING 日志含 'capacity'，实际：{[r.message for r in caplog.records]}"
         )
-        assert "new_secret_overflow_xyz" not in DataSanitizer._known_secrets
+        assert all(overflow not in r.message for r in caplog.records)
+        assert overflow in DataSanitizer._known_secrets
+
+    def test_duplicate_registration_is_idempotent_and_silent(self, caplog):
+        """D8-02: 已存在密钥重复注册幂等且不告警。"""
+        token = "duplicate_secret_value_12345"
+        DataSanitizer.register_secret(token)
+        DataSanitizer.register_secret(token)
+        with caplog.at_level(logging.WARNING, logger="utils.sanitizers"):
+            DataSanitizer.register_secret(token)
+        assert not caplog.records
+        assert len(DataSanitizer._known_secrets) == 1
+
+    def test_longer_secret_replaced_before_shorter_prefix(self):
+        """D8-02: 短密钥是长密钥前缀时按长度降序替换，不残留长密钥后缀明文。"""
+        short = "prefixsecret123"
+        long = "prefixsecret123ABCDEF"
+        DataSanitizer.register_secret(short)
+        DataSanitizer.register_secret(long)
+        result = DataSanitizer.sanitize_error(ValueError(f"token {long} rejected"))
+        assert long not in result
+        assert "ABCDEF" not in result
+
+    def test_concurrent_registration_and_sanitize(self):
+        """D8-02: 注册与替换并发读写不抛异常，全部已注册密钥最终都被脱敏。"""
+        import threading
+
+        worker_count = 8
+        per_worker = 40
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(worker_count + 1)
+
+        def _register(worker: int) -> None:
+            barrier.wait()
+            try:
+                for i in range(per_worker):
+                    DataSanitizer.register_secret(f"concurrent_secret_{worker:02d}_{i:03d}_padding")
+                    DataSanitizer.sanitize_error(ValueError(f"probe {worker}-{i}"))
+            except BaseException as exc:  # noqa: BLE001 - 汇总子线程异常供主线程断言
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_register, args=(w,)) for w in range(worker_count)]
+        for thread in threads:
+            thread.start()
+        barrier.wait()
+        for thread in threads:
+            thread.join()
+
+        assert not errors, f"并发注册/脱敏抛出异常: {errors}"
+        sample = "concurrent_secret_03_017_padding"
+        assert sample in DataSanitizer._known_secrets
+        assert sample not in DataSanitizer.sanitize_error(ValueError(f"leak {sample}"))
+
+
+class TestRegisterSecretShortPasswordSlots:
+    """D8-02: 受管密码槽位的 <8 位口令提供字段级遮蔽降级，禁止裸奔。"""
+
+    def test_short_password_sensitive_slot_masks_exact_field(self):
+        DataSanitizer.register_secret("abc123", sensitive_slot=True)
+        assert "abc123" in DataSanitizer._short_secrets
+        assert DataSanitizer.sanitize_dict({"conn": "abc123"})["conn"] == "***"
+        args, _ = DataSanitizer.sanitize_args("abc123")
+        assert args[0] == "***"
+
+    def test_short_password_masked_in_error_message_token_boundary(self):
+        """短口令按非字母数字边界脱敏；更长标识符中的子串不得误伤。"""
+        DataSanitizer.register_secret("abc123", sensitive_slot=True)
+        assert DataSanitizer.sanitize_error(ValueError("db auth failed: abc123")) == "db auth failed: ***"
+        assert DataSanitizer.sanitize_error(ValueError("id abc12345 ok")) == "id abc12345 ok"
+
+    @pytest.mark.parametrize("value", ["x", "true", "TRUE", "123", "pwd", "root", " "])
+    def test_high_false_positive_short_password_not_registered(self, value):
+        DataSanitizer.register_secret(value, sensitive_slot=True)
+        assert DataSanitizer._short_secrets == set()
+
+    def test_short_password_without_sensitive_slot_not_registered(self):
+        DataSanitizer.register_secret("abc123")
+        assert DataSanitizer._short_secrets == set()
+        assert DataSanitizer.sanitize_error(ValueError("abc123")) == "abc123"
+
+    def test_sensitive_slot_ignores_non_string_and_empty(self):
+        DataSanitizer.register_secret(None, sensitive_slot=True)  # type: ignore[arg-type]
+        DataSanitizer.register_secret(12345678, sensitive_slot=True)  # type: ignore[arg-type]
+        DataSanitizer.register_secret("", sensitive_slot=True)
+        assert DataSanitizer._short_secrets == set()
+        assert DataSanitizer._known_secrets == set()
+
+    def test_reset_clears_short_and_retired_buffers(self):
+        DataSanitizer.register_secret("abc123", sensitive_slot=True)
+        DataSanitizer.register_secret("long_secret_value_12345")
+        DataSanitizer._reset_known_secrets()
+        assert DataSanitizer._short_secrets == set()
+        assert list(DataSanitizer._retired_secrets) == []
+        assert DataSanitizer._known_secrets == set()
 
 
 class TestSanitizeDict:

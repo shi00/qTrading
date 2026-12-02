@@ -142,9 +142,11 @@ class _SecretRecorder:
 
     def __init__(self) -> None:
         self.values: list[str] = []
+        self.sensitive_slots: list[bool] = []
 
-    def register_secret(self, value: str) -> None:
+    def register_secret(self, value: str, *, sensitive_slot: bool = False) -> None:
         self.values.append(value)
+        self.sensitive_slots.append(sensitive_slot)
 
     def sanitize_error(self, error: Exception | str) -> str:
         return str(error)
@@ -163,6 +165,8 @@ class TestAgentMigrationCredentials:
 
         assert db_mod.get_agent_migration_db_url() == url
         assert recorder.values == ["p@ss"]
+        # D8-02/R19: 密码槽位必须以 sensitive_slot=True 注册，使 <8 位口令走字段级遮蔽降级
+        assert recorder.sensitive_slots == [True]
 
     def test_keyring_fallback(self, monkeypatch) -> None:
         from utils.config import db as db_mod
