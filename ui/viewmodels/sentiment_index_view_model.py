@@ -7,6 +7,8 @@
   （输出仅展示用途，ADR-0008 / N3-7 边界；strategies 层读取被守护）
 - 索引加载与当日明细加载为两个独立任务槽位，互不取消踩踏；
   ``select_day`` 单飞 + 同日再点收起
+- D09-03：换股/重载/切换/取消均推进代次，两个任务写 state 前核对代次与
+  ``ts_code``（明细另核对 ``selected_day``），旧请求迟到结果不串到新股票
 - 不 import flet（R16 / 宪法：VM 层禁止 flet）；不呼叫 ``page.update()``
 
 红线自检：
@@ -104,6 +106,10 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
 
         self._index_task: asyncio.Task | None = None
         self._detail_task: asyncio.Task | None = None
+        # D09-03：单调代次。每次换股/重载/取消/收起推进对应代次，任务写 state 前
+        # 须同时核对「代次未变」与「状态仍指向该 ts_code」，防止旧请求迟到串数据。
+        self._index_generation = 0
+        self._detail_generation = 0
 
     # ------------------------------------------------------------------
     # state 只读访问（契约）
@@ -137,7 +143,7 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
         if loop is None:
             self._set_state(phase=PHASE_ERROR, message=Message("sentiment_index_err_no_loop"))
             return
-        task = loop.create_task(self._load_index_task(ts_code, stock_name or ""))
+        task = loop.create_task(self._load_index_task(ts_code, stock_name or "", self._index_generation))
         self._index_task = task
         task.add_done_callback(self._on_task_done)
 
@@ -146,7 +152,8 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
         if day is None or not self._state.ts_code or not self._state.points:
             return
         if self._state.selected_day == day:
-            # 收起（不取消明细任务：其完成回写有 selected_day 守卫，不会误写）
+            # 收起：推进代次，令在途同日明细的迟到结果失效（不主动取消任务）。
+            self._detail_generation += 1
             self._set_state(selected_day=None, day_news=(), day_news_loading=False, message=None)
             return
         self._cancel_detail()
@@ -155,7 +162,9 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
         if loop is None:
             self._set_state(phase=PHASE_ERROR, message=Message("sentiment_index_err_no_loop"))
             return
-        task = loop.create_task(self._load_detail_task(self._state.ts_code, self._state.stock_name, day))
+        task = loop.create_task(
+            self._load_detail_task(self._state.ts_code, self._state.stock_name, day, self._detail_generation)
+        )
         self._detail_task = task
         task.add_done_callback(self._on_task_done)
 
@@ -211,7 +220,7 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
         if loop is None:
             return
         self._cancel_index()
-        task = loop.create_task(self._load_index_task(ts_code, self._state.stock_name))
+        task = loop.create_task(self._load_index_task(ts_code, self._state.stock_name, self._index_generation))
         self._index_task = task
         task.add_done_callback(self._on_task_done)
 
@@ -219,8 +228,8 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
     # 内部异步任务（子任务，R2：CancelledError 一律 raise）
     # ------------------------------------------------------------------
 
-    async def _load_index_task(self, ts_code: str, stock_name: str) -> None:
-        """指数加载子任务（loading → ready/error）。"""
+    async def _load_index_task(self, ts_code: str, stock_name: str, generation: int) -> None:
+        """指数加载子任务（loading → ready/error）；代次或股票已变则丢弃迟到结果。"""
         self._ensure_scoring_subscription()
         try:
             points = await self._require_service().get_stock_daily_index(
@@ -230,16 +239,20 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
             raise
         except Exception as e:
             logger.error("[SentimentIndexVM] load index failed (%s): %s", ts_code, DataSanitizer.sanitize_error(e))
+            if not self._is_current_index(ts_code, generation):
+                return  # 已换股/重载：旧请求失败不得污染当前股票
             self._set_state(phase=PHASE_ERROR, message=Message("sentiment_index_err", params={"ts_code": ts_code}))
             return
+        if not self._is_current_index(ts_code, generation):
+            return  # 已换股/重载：迟到结果丢弃（代次 + ts_code 双守卫）
         self._set_state(
             phase=PHASE_READY,
             points=tuple(_to_point(p) for p in points),
             message=Message("sentiment_index_empty") if not points else None,
         )
 
-    async def _load_detail_task(self, ts_code: str, stock_name: str, day: datetime.date) -> None:
-        """当日明细子任务（day_news_loading → 写回；selected_day 已变则丢弃）。"""
+    async def _load_detail_task(self, ts_code: str, stock_name: str, day: datetime.date, generation: int) -> None:
+        """当日明细子任务；代次、股票或选日已变则丢弃迟到结果。"""
         try:
             rows = await self._require_service().get_stock_day_news(ts_code, stock_name or None, day)
         except asyncio.CancelledError:
@@ -251,13 +264,27 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
                 day,
                 DataSanitizer.sanitize_error(e),
             )
-            if self._state.selected_day != day:
-                return  # 用户已切换/收起：迟到失败同样丢弃，不污染当前选日状态
-            self._set_state(day_news=(), day_news_loading=False, message=Message("sentiment_index_err"))
+            if not self._is_current_detail(ts_code, day, generation):
+                return  # 用户已换股/切换/收起：迟到失败同样丢弃，不污染当前展示态
+            self._set_state(
+                day_news=(),
+                day_news_loading=False,
+                message=Message("sentiment_index_err", params={"ts_code": ts_code}),
+            )
             return
-        if self._state.selected_day != day:
-            return  # 用户已切换/收起：迟到结果丢弃（代次守卫）
+        if not self._is_current_detail(ts_code, day, generation):
+            return  # 用户已换股/切换/收起：迟到结果丢弃（代次 + ts_code + selected_day 守卫）
         self._set_state(day_news=_rows_to_news_items(rows), day_news_loading=False)
+
+    def _is_current_index(self, ts_code: str, generation: int) -> bool:
+        """指数请求仍属当前代次且状态仍指向该股票。"""
+        return generation == self._index_generation and self._state.ts_code == ts_code
+
+    def _is_current_detail(self, ts_code: str, day: datetime.date, generation: int) -> bool:
+        """明细请求仍属当前代次、当前股票且仍选中该交易日。"""
+        return (
+            generation == self._detail_generation and self._state.ts_code == ts_code and self._state.selected_day == day
+        )
 
     # ------------------------------------------------------------------
     # 内部工具
@@ -270,14 +297,16 @@ class SentimentIndexViewModel(ObservableViewModelMixin[SentimentIndexState]):
         return self._service
 
     def _cancel_index(self) -> None:
-        """取消指数任务（幂等）。"""
+        """取消指数任务并推进代次（幂等）。"""
+        self._index_generation += 1
         task = self._index_task
         self._index_task = None
         if task is not None and not task.done():
             task.cancel()
 
     def _cancel_detail(self) -> None:
-        """取消明细任务（幂等）。"""
+        """取消明细任务并推进代次（幂等）。"""
+        self._detail_generation += 1
         task = self._detail_task
         self._detail_task = None
         if task is not None and not task.done():

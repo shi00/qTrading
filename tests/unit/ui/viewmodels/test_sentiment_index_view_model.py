@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from core.i18n import I18n
 from services.news_sentiment_index_service import DailySentimentPoint
 from ui.viewmodels.sentiment_index_types import PHASE_ERROR, PHASE_IDLE, PHASE_READY, SentimentIndexState
 from ui.viewmodels.sentiment_index_view_model import SentimentIndexViewModel, _rows_to_news_items
@@ -112,6 +113,45 @@ class TestSelectStock:
         assert vm.state.points == ()
         assert vm.state.message is not None and vm.state.message.key == "sentiment_index_empty"
 
+    @pytest.mark.asyncio
+    async def test_late_index_from_previous_stock_dropped(self, vm_factory):
+        """A→B 换股后，A 迟到的指数成功/失败均不得覆盖 B 股 state。"""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        svc = MagicMock()
+
+        async def _index(ts_code, stock_name, days, as_of):
+            if ts_code == "600519.SH":
+                started.set()
+                await release.wait()
+                return [_dp(index=0.9)]
+            return [_dp(index=0.1)]
+
+        svc.get_stock_daily_index = AsyncMock(side_effect=_index)
+        vm = vm_factory(svc)
+        vm.select_stock("600519.SH", "贵州茅台")
+        old_task = vm._index_task
+        old_generation = vm._index_generation
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        vm.select_stock("000001.SZ", "平安银行")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        assert vm.state.ts_code == "000001.SZ"
+        assert vm.state.points[0].index == pytest.approx(0.1)
+        release.set()
+        await asyncio.gather(old_task, return_exceptions=True)
+        # 以旧代次直接驱动 A 的迟到成功路径
+        await vm._load_index_task("600519.SH", "贵州茅台", old_generation)
+        assert vm.state.ts_code == "000001.SZ"
+        assert vm.state.stock_name == "平安银行"
+        assert len(vm.state.points) == 1
+        assert vm.state.points[0].index == pytest.approx(0.1)
+        assert vm.state.phase == PHASE_READY
+        # 以旧代次驱动 A 的迟到失败路径：不得把 B 股置为 error
+        svc.get_stock_daily_index = AsyncMock(side_effect=RuntimeError("late failure"))
+        await vm._load_index_task("600519.SH", "贵州茅台", old_generation)
+        assert vm.state.phase == PHASE_READY
+        assert vm.state.message is None
+
 
 class TestSelectDay:
     @pytest.mark.asyncio
@@ -168,7 +208,13 @@ class TestSelectDay:
         vm.select_day(DAY)
         await asyncio.sleep(0)
         assert vm.state.day_news_loading is False
-        assert vm.state.message is not None and vm.state.message.key == "sentiment_index_err"
+        message = vm.state.message
+        assert message is not None and message.key == "sentiment_index_err"
+        # D09-03：失败文案必须带 ts_code 参数，渲染不得裸露占位符
+        assert message.params == {"ts_code": "600519.SH"}
+        rendered = I18n.get(message.key, **message.params)
+        assert "{ts_code}" not in rendered
+        assert "600519.SH" in rendered
 
     @pytest.mark.asyncio
     async def test_cancel_after_detail_started_drops_late_success(self, vm_factory):
@@ -235,7 +281,8 @@ class TestSelectDay:
             vm.select_stock("600519.SH")
             await asyncio.wait_for(vm._index_task, timeout=1.0)
             # 直接驱动旧 DAY 请求（模拟绕过任务取消的迟到成功），停在服务入口
-            old_task = asyncio.create_task(vm._load_detail_task("600519.SH", "", DAY))
+            old_generation = vm._detail_generation
+            old_task = asyncio.create_task(vm._load_detail_task("600519.SH", "", DAY, old_generation))
             await asyncio.wait_for(started.wait(), timeout=1.0)
             assert not old_task.done()
             # 旧请求在途时切到新 day 并完成其明细加载
@@ -274,15 +321,55 @@ class TestSelectDay:
         vm = vm_factory(svc)
         vm.select_stock("600519.SH")
         await asyncio.sleep(0)
+        old_generation = vm._detail_generation
         vm.select_day(DAY2)
         await asyncio.sleep(0)  # DAY2 明细加载完成（day_news=()，message=None）
         assert vm.state.selected_day == DAY2
         assert vm.state.message is None
         # 直接驱动 DAY 任务的失败路径（模拟绕过任务取消的迟到失败）
-        await vm._load_detail_task("600519.SH", "", DAY)
+        await vm._load_detail_task("600519.SH", "", DAY, old_generation)
         assert vm.state.selected_day == DAY2
         assert vm.state.message is None  # DAY 的失败不得写进 DAY2 展示态
         assert vm.state.day_news == ()
+
+    @pytest.mark.asyncio
+    async def test_late_detail_from_previous_stock_dropped_on_same_day(self, vm_factory):
+        """A→B 且两股同日点击：A 迟到的明细失败不得覆盖 B 的当日明细。"""
+        started = asyncio.Event()
+        release = asyncio.Event()
+        svc = MagicMock()
+        svc.get_stock_daily_index = AsyncMock(return_value=[_dp()])
+
+        async def _day_news(ts_code, stock_name, day):
+            if ts_code == "600519.SH":
+                started.set()
+                await release.wait()
+                raise RuntimeError("late failure")
+            return [_news_row("B 当日新闻")]
+
+        svc.get_stock_day_news = AsyncMock(side_effect=_day_news)
+        vm = vm_factory(svc)
+        vm.select_stock("600519.SH")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        vm.select_day(DAY)
+        old_task = vm._detail_task
+        old_generation = vm._detail_generation
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        vm.select_stock("000001.SZ")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        vm.select_day(DAY)
+        await asyncio.wait_for(vm._detail_task, timeout=1.0)
+        assert vm.state.ts_code == "000001.SZ"
+        assert [item.title for item in vm.state.day_news] == ["B 当日新闻"]
+        release.set()
+        await asyncio.gather(old_task, return_exceptions=True)
+        # 旧股旧代次的迟到失败不得写入 B 股展示态
+        await vm._load_detail_task("600519.SH", "", DAY, old_generation)
+        assert vm.state.ts_code == "000001.SZ"
+        assert vm.state.selected_day == DAY
+        assert [item.title for item in vm.state.day_news] == ["B 当日新闻"]
+        assert vm.state.message is None
+        assert vm.state.day_news_loading is False
 
 
 class TestNewsItemMapping:
