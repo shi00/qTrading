@@ -44,7 +44,7 @@ QUEUED → RUNNING → COMPLETED / FAILED / CANCELLED
 
 - `factory_key`：可重建工厂的注册键（经 `register_retryable_factory` 登记），重启后按键从注册表回填 `_coroutine_factory`；未命中注册表则保持不可重试；
 - `retry_kwargs`：`submit_task(**kwargs)` 的原始关键字参数经 `_serialize_retry_kwargs` 做 `json.dumps` 序列化，**仅支持 JSON 标量/容器**（字符串、数值、布尔、null、list、dict，tuple 退化为 list）。仅当 `factory_key` 非空才写入；不可序列化时写 NULL，重启后该任务不可重试（进程内仍可重试，因内存中保留 factory 与 kwargs）；
-- `unique_key`：原始去重键，重试时复用原键，使重试任务与其它提交路径共享同一去重占位（`retry_task`，LIFE-01）；
+- `unique_key`：原始去重键，重试时复用原键，使重试任务与其它提交路径共享同一去重占位（`retry_task`，LIFE-01）；源任务无 `unique_key`（如回测）时，`retry_task` 改用派生键 `retry:<source_task_id>`（D08-05），保证同一源失败任务的重试在途期间不可并发重入，重试任务到达终态后释放该键；
 - `status` / `progress` / `description`：任务状态与展示信息（`Message` 经 `_serialize_msg_field` 持久化）；另持久化 `name` / `task_type` / `error` / `result` 与时间戳，供历史面板展示。
 
 **不持久化内容**（无对应 DB 列，重启后不可恢复）：

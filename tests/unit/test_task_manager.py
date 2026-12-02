@@ -3439,6 +3439,91 @@ class TestTaskManagerLife01RetryableFactory:
         assert TaskManager._serialize_retry_kwargs(t) is None
 
 
+class TestTaskManagerThreadSafety:
+    """D08-05: _tasks/_history 并发快照与 retry 去重。"""
+
+    @staticmethod
+    async def _wait_terminal(mgr: TaskManager, task_id: str, timeout: float = 2.0) -> AppTask:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while loop.time() < deadline:
+            task = mgr.get_task(task_id)
+            if task is not None and task.status in TERMINAL_STATUSES:
+                return task
+            await asyncio.sleep(0.01)
+        raise AssertionError(f"task {task_id} did not reach a terminal state within {timeout}s")
+
+    def test_concurrent_snapshot_and_clear_no_runtime_error(self):
+        """并发增删 _tasks 与 get_all_tasks 不得触发 "dictionary changed size during iteration"。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            errors: list[BaseException] = []
+            iterations = 400
+
+            def _writer():
+                try:
+                    for i in range(iterations):
+                        task = AppTask(name=f"w{i}", status=TaskStatus.RUNNING)
+                        with mgr._tasks_lock:
+                            mgr._tasks[task.id] = task
+                        task.status = TaskStatus.COMPLETED
+                        mgr._clear_finished_impl()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _reader():
+                try:
+                    for _ in range(iterations):
+                        mgr.get_all_tasks()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            # 隔离墓碑/延迟删除协程，仅验证 _tasks/_history 的并发读写安全
+            with patch.object(mgr, "_register_deletion_barrier", return_value=[]):
+                threads = [threading.Thread(target=_writer) for _ in range(2)] + [
+                    threading.Thread(target=_reader) for _ in range(2)
+                ]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=10)
+
+            assert not any(th.is_alive() for th in threads)
+            assert errors == []
+
+    @pytest.mark.asyncio
+    async def test_retry_without_unique_key_dedups_inflight_and_releases_on_terminal(self):
+        """unique_key=None 的失败任务重试在途期间去重，首次终态后可再次提交。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            mgr._loop = asyncio.get_running_loop()
+            gate = asyncio.Event()
+
+            async def factory(*, task_id: str):
+                await gate.wait()
+                return "done"
+
+            source = AppTask(name="RetrySource", task_type="Data", status=TaskStatus.FAILED)
+            source._coroutine_factory = factory
+            source._coroutine_kwargs = {}
+            mgr._tasks[source.id] = source
+
+            first = mgr.retry_task(source.id)
+            assert first is not None
+            assert first != source.id
+            # 首次重试尚未进入终态：派生键 retry:<source_id> 去重，第二次返回 None
+            assert mgr.retry_task(source.id) is None
+
+            gate.set()
+            first_task = await self._wait_terminal(mgr, first)
+            assert first_task.status == TaskStatus.COMPLETED
+
+            # 首次终态后派生键释放，第三次可正常提交
+            third = mgr.retry_task(source.id)
+            assert third is not None
+            await self._wait_terminal(mgr, third)
+
+
 class TestTaskManagerQueuedCancellation:
     """CON-04 & 检视修复: 排队期取消、热更新与 RUNNING 状态语义校准测试。"""
 

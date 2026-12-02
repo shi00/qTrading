@@ -319,7 +319,9 @@ class TaskManager:
         if is_graceful_shutdown_completed():
             return
         if inst is not None:
-            for task in list(inst._tasks.values()):
+            with inst._tasks_lock:
+                pending_tasks = list(inst._tasks.values())
+            for task in pending_tasks:
                 if task._asyncio_task and not task._asyncio_task.done():
                     task._asyncio_task.cancel()
 
@@ -329,6 +331,14 @@ class TaskManager:
                 return
 
             self._tasks: dict[str, AppTask] = {}
+            # D08-05: 保护 _tasks / _history 的并发访问。事件循环线程独占写入
+            # （_enqueue / _clear_finished_impl / _evict_on_complete），而 Flet 工作线程会经
+            # get_all_tasks / retry_task / get_task 并发读取；无锁迭代与修改并发会触发
+            # "dictionary changed size during iteration"。RLock 允许同线程内组合读
+            # （如 _notify_subscribers → get_all_tasks）；**严禁持锁调用** _notify_subscribers
+            # 或 submit_task，固定顺序为「先释放 _tasks_lock，再取 _active_keys_lock」，
+            # 避免与 _active_keys_lock 交叉死锁。
+            self._tasks_lock = threading.RLock()
             # UIR-F12-001: unique_key → 持有该占位的 task_id。只判「键是否存在」会让旧任务
             # （A 取消或被清理）的迟到释放抹掉同键新任务（B）的占位，故释放前必须核对 owner。
             self._active_keys: dict[str, str] = {}
@@ -385,7 +395,8 @@ class TaskManager:
 
     def _get_active_task_count(self) -> int:
         """Count active tasks that are either running or queued (holding or waiting for semaphore)."""
-        return sum(1 for t in self._tasks.values() if t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED))
+        with self._tasks_lock:
+            return sum(1 for t in self._tasks.values() if t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED))
 
     def close_admission(self) -> None:
         """D03-001: 关闭业务提交准入（停机在取消快照之前调用）。
@@ -587,14 +598,18 @@ class TaskManager:
 
     def get_all_tasks(self) -> list[AppTask]:
         """Return a snapshot of all tracked tasks + loaded history, ordered by creation."""
-        active = list(self._tasks.values())
-        active_ids = {t.id for t in active}
-        # Append history items not already in active set
-        combined = active + [h for h in self._history if h.id not in active_ids]
+        # D08-05: 与事件循环线程的 _tasks/_history 修改互斥，避免跨线程迭代时
+        # "dictionary changed size during iteration"。
+        with self._tasks_lock:
+            active = list(self._tasks.values())
+            active_ids = {t.id for t in active}
+            # Append history items not already in active set
+            combined = active + [h for h in self._history if h.id not in active_ids]
         return sorted(combined, key=lambda t: t.created_at, reverse=True)
 
     def get_task(self, task_id: str) -> AppTask | None:
-        return self._tasks.get(task_id)
+        with self._tasks_lock:
+            return self._tasks.get(task_id)
 
     def is_unique_key_active(self, unique_key: str) -> bool:
         """D8-05: 查询某个 ``unique_key`` 当前是否被排队/运行中的任务占位。
@@ -691,7 +706,8 @@ class TaskManager:
                     name,
                 )
                 return
-            self._tasks[task.id] = task
+            with self._tasks_lock:
+                self._tasks[task.id] = task
             self._register_and_run(task)
 
         try:
@@ -745,7 +761,8 @@ class TaskManager:
         Task 3.1: ``description`` 接受 ``Message | str``, 调用方 (VM) 传 Message
         (i18n key + params), TaskManager 不调 ``I18n.get()``.
         """
-        task = self._tasks.get(task_id)
+        with self._tasks_lock:
+            task = self._tasks.get(task_id)
         if not task or task.status != TaskStatus.RUNNING:
             if task and task.status == TaskStatus.CANCELLED:
                 logger.debug(
@@ -799,7 +816,8 @@ class TaskManager:
     def is_cancelled(self, task_id: str) -> bool:
         """B-P1-5: Check if a task has been cancelled. Workers should call this
         periodically to detect cancellation and exit early."""
-        task = self._tasks.get(task_id)
+        with self._tasks_lock:
+            task = self._tasks.get(task_id)
         return task is not None and task.status == TaskStatus.CANCELLED
 
     def get_cancel_event(self, task_id: str) -> threading.Event | None:
@@ -809,7 +827,8 @@ class TaskManager:
         项目内存硬约束）。Event 在 _task_runner 中懒初始化。
         调用方应优先使用此访问器，而非穿透 task._cancel_event 私有字段。
         """
-        task = self._tasks.get(task_id)
+        with self._tasks_lock:
+            task = self._tasks.get(task_id)
         return task._cancel_event if task else None
 
     def cancel_task(self, task_id: str):
@@ -819,7 +838,8 @@ class TaskManager:
 
     def _cancel_task_impl(self, task_id: str):
         """Actual cancellation logic. Runs on event loop thread."""
-        task = self._tasks.get(task_id)
+        with self._tasks_lock:
+            task = self._tasks.get(task_id)
         if not task:
             return
 
@@ -867,13 +887,18 @@ class TaskManager:
         并复用原 ``unique_key`` 防止并发重推——重推任务与数据源页等其它提交路径共享
         同一唯一键，先提交者持有键、后提交者被去重，避免两个并发同步写入同一批数据。
 
-        The new task gets a fresh task_id and inherits the original ``unique_key``.
+        The new task gets a fresh task_id and inherits the original ``unique_key``;
+        when the source has no ``unique_key`` (e.g. backtest), a derived key
+        ``retry:<source_task_id>`` is used so repeated retries cannot run concurrently.
 
         Returns:
             New task_id if retry was submitted, None if task not found, not retryable,
             or missing stored factory.
         """
-        task = self._tasks.get(task_id) or next((h for h in self._history if h.id == task_id), None)
+        # D08-05: _tasks/_history 读取与事件循环线程的修改互斥；仅在锁内取快照，
+        # 出锁后再调用 submit_task（避免与 _active_keys_lock 交叉死锁）。
+        with self._tasks_lock:
+            task = self._tasks.get(task_id) or next((h for h in self._history if h.id == task_id), None)
         if task is None or task.status not in _RETRYABLE_STATUSES:
             logger.warning("[TaskManager] Retry skipped: task %s not found or not retryable", task_id)
             return None
@@ -884,12 +909,16 @@ class TaskManager:
         # submission path that shares the same key (e.g. data-source page "开始同步").
         # UIR-F12-001: 原任务的键只在其为 owner 时才被释放，若同键已被其它活动任务持有，
         # submit_task 会判为重复并返回 None（去重契约不被旧任务的迟到清理破坏）。
+        # D08-05: 源任务无 unique_key（如回测）时派生 ``retry:<source_id>``——同一源失败
+        # 任务的重试在途期间不可并发重入（双击重试会复用同一 run_token，后完成的终态
+        # 会覆盖先完成的结果）。重试任务到达终态后经 _release_active_key 释放该键。
+        effective_key = task.unique_key or f"retry:{task.id}"
         return self.submit_task(
             name=task.name,
             task_type=task.task_type,
             coroutine_factory=task._coroutine_factory,
             cancellable=task.cancellable,
-            unique_key=task.unique_key,
+            unique_key=effective_key,
             # LIFE-01: 透传 factory_key，使重试后的任务本身仍可再崩溃恢复（重试链不断裂）。
             factory_key=task.factory_key,
             # D7-5: 透传组归属（内存中的 task 仍持有），维持同组互斥语义。
@@ -899,20 +928,25 @@ class TaskManager:
 
     def _clear_finished_impl(self):
         """Actual clearing logic. Runs on event loop thread."""
-        to_delete = [tid for tid, t in self._tasks.items() if t.status in TERMINAL_STATUSES]
-        for tid in to_delete:
-            task = self._tasks[tid]
+        # D08-05: 迭代与分析/删除在 _tasks_lock 内完成，避免与工作线程的 get_all_tasks
+        # / retry_task 并发迭代冲突。释放锁后再做 _release_active_key / 墓碑 / 通知
+        # （_active_keys_lock 与 _notify_subscribers 不得在持锁期间调用）。
+        with self._tasks_lock:
+            to_delete = [tid for tid, t in self._tasks.items() if t.status in TERMINAL_STATUSES]
+            deleted_tasks: list[AppTask] = []
+            for tid in to_delete:
+                task = self._tasks.pop(tid)
+                deleted_tasks.append(task)
+                # Release finished-order slot if still tracked (stale keys would
+                # otherwise falsely occupy the _MAX_FINISHED_HISTORY cap)
+                self._finished_order.pop(tid, None)
+            # Also clear matching items from history
+            history_to_clear = [h.id for h in self._history if h.status in TERMINAL_STATUSES]
+            self._history = [h for h in self._history if h.status not in TERMINAL_STATUSES]
+        for task in deleted_tasks:
             # Safety-net: release dedup key if this task still owns it (UIR-F12-001)
             self._release_active_key(task.unique_key, task.id)
-            del self._tasks[tid]
-            # Release finished-order slot if still tracked (stale keys would
-            # otherwise falsely occupy the _MAX_FINISHED_HISTORY cap)
-            self._finished_order.pop(tid, None)
-        # Also clear matching items from history
-        delete_set = set(to_delete)
-        history_to_clear = [h.id for h in self._history if h.status in TERMINAL_STATUSES]
-        self._history = [h for h in self._history if h.status not in TERMINAL_STATUSES]
-        all_clear_ids = list(delete_set | set(history_to_clear))
+        all_clear_ids = list(set(to_delete) | set(history_to_clear))
         # UIR-F12-002: 先同步立墓碑（含历史未确认删除项），阻断该 ID 的迟到/在途旧快照，
         # 再由独立协程等待在途写归零后执行 DELETE；DELETE 失败保留待重试项，不报成功。
         delete_ids = self._register_deletion_barrier(all_clear_ids)
@@ -932,11 +966,12 @@ class TaskManager:
             persist_timeout: Max seconds to wait for task persistence writes
                 (CON-03). Prevents unbounded blocking if DB pool is congested.
         """
-        active_ids = [tid for tid, t in self._tasks.items() if t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)]
+        with self._tasks_lock:
+            active_tasks = [t for t in self._tasks.values() if t.status in (TaskStatus.RUNNING, TaskStatus.QUEUED)]
+        active_ids = [t.id for t in active_tasks]
         persist_coros = []
         tasks_to_join: list[asyncio.Task] = []
-        for tid in active_ids:
-            task = self._tasks[tid]
+        for task in active_tasks:
             task.status = TaskStatus.CANCELLED
             task.description = Message("task_cancelled_desc")
             task.completed_at = get_now()
@@ -1005,28 +1040,30 @@ class TaskManager:
         Uses _finished_order OrderedDict to track completion order,
         avoiding O(n) scan of all tasks on each completion.
         """
-        task = self._tasks.get(task_id)
-        if task is None or task.status not in TERMINAL_STATUSES:
-            return
-        completed_time = task.completed_at or datetime.datetime.min  # noqa: DTZ901  # 哨兵边界（None 用 min），仅作有序历史排序键，未参与 tz-aware 算术
-        self._finished_order[task_id] = completed_time
-        self._finished_order.move_to_end(task_id)
-        while len(self._finished_order) > self._MAX_FINISHED_HISTORY:
-            oldest_tid, _ = self._finished_order.popitem(last=False)
-            if oldest_tid in self._tasks:
-                task = self._tasks.pop(oldest_tid)
-                # LIFE-05: 移入 _history 而非直接丢弃，避免"本会话消失、重启再现"
-                self._history.append(task)
-                # 有界：超限时移除 _history 中最旧的一条（按 id 过滤，避免 dataclass 同值误删）
-                if len(self._history) > self._MAX_FINISHED_HISTORY:
-                    oldest_h = min(self._history, key=lambda h: h.created_at)
-                    self._history = [h for h in self._history if h.id != oldest_h.id]
+        with self._tasks_lock:
+            task = self._tasks.get(task_id)
+            if task is None or task.status not in TERMINAL_STATUSES:
+                return
+            completed_time = task.completed_at or datetime.datetime.min  # noqa: DTZ901  # 哨兵边界（None 用 min），仅作有序历史排序键，未参与 tz-aware 算术
+            self._finished_order[task_id] = completed_time
+            self._finished_order.move_to_end(task_id)
+            while len(self._finished_order) > self._MAX_FINISHED_HISTORY:
+                oldest_tid, _ = self._finished_order.popitem(last=False)
+                if oldest_tid in self._tasks:
+                    task = self._tasks.pop(oldest_tid)
+                    # LIFE-05: 移入 _history 而非直接丢弃，避免"本会话消失、重启再现"
+                    self._history.append(task)
+                    # 有界：超限时移除 _history 中最旧的一条（按 id 过滤，避免 dataclass 同值误删）
+                    if len(self._history) > self._MAX_FINISHED_HISTORY:
+                        oldest_h = min(self._history, key=lambda h: h.created_at)
+                        self._history = [h for h in self._history if h.id != oldest_h.id]
 
     # --- Internal Runner ---
 
     async def _task_runner(self, task_id: str):
         """The actual wrapper that executes the user coroutine and handles state transitions."""
-        task = self._tasks.get(task_id)
+        with self._tasks_lock:
+            task = self._tasks.get(task_id)
         if not task:
             return
 
@@ -1266,7 +1303,8 @@ class TaskManager:
                             completed_at=self._safe_dt(row.get("completed_at")),
                         )
                         self._rehydrate_retry_info(t, row)
-                        self._history.append(t)
+                        with self._tasks_lock:
+                            self._history.append(t)
                     except asyncio.CancelledError:
                         raise
                     except Exception as e:
@@ -1277,9 +1315,11 @@ class TaskManager:
                             "[TaskManager] Skipping malformed history row (%s): %s",
                             exc_info=True,
                         )
+                with self._tasks_lock:
+                    history_count = len(self._history)
                 logger.info(
                     "[TaskManager] Loaded %s historical task(s) from DB.",
-                    len(self._history),
+                    history_count,
                 )
 
             # 4. Purge old records (>30 days)
@@ -1518,7 +1558,8 @@ class TaskManager:
         墓碑最终被淘汰后，INSERT 会复活已删除记录（DELETE 之后已无旧行可被 persist_seq
         的 WHERE 守卫保护）。正常完成任务先进入 ``_finished_order``/``_history``，不会误判。
         """
-        return task_id in self._tasks or any(h.id == task_id for h in self._history)
+        with self._tasks_lock:
+            return task_id in self._tasks or any(h.id == task_id for h in self._history)
 
     def _persist_task(self, task: AppTask):
         """Fire-and-forget async write to DB. Snapshots values at call time
