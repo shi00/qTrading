@@ -28,6 +28,8 @@ from core.agent_types import (
     decode_exact_number,
     decode_json_doc,
     derive_accept_identity,
+    derive_retry_workflow_id,
+    derive_round_id,
     encode_exact_number,
     frozen_command_input_digest,
     frozen_manifest_inconsistency,
@@ -219,6 +221,20 @@ class TestStableId:
         with pytest.raises(AgentValidationError) as exc:
             stable_id("intent", ("u1", "", "r1"))
         assert code_of(exc) == "invalid_identity"
+
+
+class TestDeriveRetryWorkflowId:
+    def test_deterministic_and_command_scoped(self) -> None:
+        first = derive_retry_workflow_id(user_scope="u1", execution_id="e1", client_command_id="c1")
+        assert first == derive_retry_workflow_id(user_scope="u1", execution_id="e1", client_command_id="c1")
+        assert first.startswith("retry_workflow_")
+        assert derive_retry_workflow_id(user_scope="u1", execution_id="e1", client_command_id="c2") != first
+
+    def test_round_identity_derives_from_retry_workflow(self) -> None:
+        workflow_id = derive_retry_workflow_id(user_scope="u1", execution_id="e1", client_command_id="c1")
+        assert derive_round_id(user_scope="u1", execution_id="e1", workflow_id=workflow_id) != (
+            stable_id("round", ("u1", "e1", "c1"))
+        )
 
 
 # ---------------------------------------------------------------------------

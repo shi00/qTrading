@@ -573,9 +573,9 @@ class _NativeRetryLauncher:
 
     - 门闩关闭（未 launch / 关闭链已关派发）→ ``(False, "dispatch_closed")``，
       不提交任何 workflow；
-    - workflow 身份由 ``(user_scope, execution_id, 新轮 round_id)`` 稳定派生，
-      宿主入口以 ``return-existing`` 启动 → 同轮重投命中原执行，不重复研究
-      （幂等投递靠身份而非进程内缓存）；
+    - ``workflow_id`` 已由服务按命令键稳定派生（不在此二次派生，避免与父入口
+      的轮次派生口径分裂）；宿主入口以 ``return-existing`` 启动 → 同键重投命中
+      原执行，不重复研究（幂等投递靠身份而非进程内缓存）；
     - 成功仅表示「已交持久 workflow」，叶是否重跑由父 workflow 推进，不在此冒充。
     """
 
@@ -587,13 +587,10 @@ class _NativeRetryLauncher:
         self,
         payload: dict[str, object],
         *,
-        user_scope: str,
-        execution_id: str,
-        round_id: str,
+        workflow_id: str,
     ) -> tuple[bool, str | None]:
         if self._gate.dispatch_closed():
             return False, "dispatch_closed"
-        workflow_id = stable_id("retry_workflow", [user_scope, execution_id, round_id])
         await self._submit(workflow_id, cast(dict[str, Any], payload))
         return True, None
 

@@ -115,6 +115,8 @@ from core.agent_types import (
     SubmissionReceipt,
     ToolGrantFact,
     derive_accept_identity,
+    derive_retry_workflow_id,
+    derive_round_id,
     json_doc,
     plan_spec_digest,
     sha256_hex,
@@ -1719,7 +1721,17 @@ class AgentService:
             for execution in session.executions
             if execution.parent_execution_id == request.execution_id
         }
-        new_round_id = stable_id("round", [request.user_scope, request.execution_id, request.client_command_id])
+        # 身份链：命令键 → 重试 workflow 身份 → 轮次身份（与父入口/绑定同口径）。
+        retry_workflow_id = derive_retry_workflow_id(
+            user_scope=request.user_scope,
+            execution_id=request.execution_id,
+            client_command_id=request.client_command_id,
+        )
+        new_round_id = derive_round_id(
+            user_scope=request.user_scope,
+            execution_id=request.execution_id,
+            workflow_id=retry_workflow_id,
+        )
         digest = plan_spec_digest(plan)
         retry_plan = plan_retry(
             plan,
@@ -1752,9 +1764,7 @@ class AgentService:
         try:
             submitted, reason = await launcher.launch(
                 retry_plan.payload,
-                user_scope=request.user_scope,
-                execution_id=request.execution_id,
-                round_id=new_round_id,
+                workflow_id=retry_workflow_id,
             )
         except asyncio.CancelledError:
             raise

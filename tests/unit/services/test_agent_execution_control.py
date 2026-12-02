@@ -24,12 +24,15 @@ from core.agent_types import (
     RetryCommandRecord,
     RetryExecutionReceipt,
     RetryExecutionRequest,
+    derive_retry_workflow_id,
+    derive_round_id,
     json_doc,
     plan_control_transition,
     stable_id,
     validate_control_request,
 )
 from services.agent_service.control import plan_retry
+from services.agent_service.leaf_runtime import build_actual_input_binder
 from services.agent_service.service import AgentService
 from services.agent_service.workflows import (
     ParentBindIdentity,
@@ -535,6 +538,28 @@ class _RetryDao:
         )
 
 
+class _BinderDao:
+    """最小绑定 DAO：按 workflow 身份回出轮次，供身份链端到端核对。"""
+
+    def __init__(self, *, input_revision: int = 1) -> None:
+        self._input_revision = input_revision
+        self.bind_requests: list[Any] = []
+
+    async def bind_actual_input(self, request: Any) -> SimpleNamespace:
+        self.bind_requests.append(request)
+        return SimpleNamespace(
+            round_id=derive_round_id(
+                user_scope=request.user_scope,
+                execution_id=request.execution_id,
+                workflow_id=request.workflow_id,
+            ),
+            input_revision=self._input_revision,
+        )
+
+    async def read_leaf_dispatch_facts(self, execution_id: str, round_id: str) -> SimpleNamespace:
+        return SimpleNamespace(input_revision=self._input_revision, owner_epoch=1)
+
+
 class _RetryLauncherStub:
     def __init__(
         self,
@@ -552,16 +577,12 @@ class _RetryLauncherStub:
         self,
         payload: dict[str, object],
         *,
-        user_scope: str,
-        execution_id: str,
-        round_id: str,
+        workflow_id: str,
     ) -> tuple[bool, str | None]:
         self.calls.append(
             {
                 "payload": payload,
-                "user_scope": user_scope,
-                "execution_id": execution_id,
-                "round_id": round_id,
+                "workflow_id": workflow_id,
             }
         )
         if self.error is not None:
@@ -581,8 +602,14 @@ def _retry_request() -> RetryExecutionRequest:
     )
 
 
+def _expected_workflow_id() -> str:
+    return derive_retry_workflow_id(
+        user_scope=_USER_SCOPE, execution_id=_EXECUTION_ID, client_command_id=_CLIENT_COMMAND_ID
+    )
+
+
 def _expected_round_id() -> str:
-    return stable_id("round", [_USER_SCOPE, _EXECUTION_ID, _CLIENT_COMMAND_ID])
+    return derive_round_id(user_scope=_USER_SCOPE, execution_id=_EXECUTION_ID, workflow_id=_expected_workflow_id())
 
 
 _BINDING = ParentBindIdentity(
@@ -626,12 +653,8 @@ class TestServiceRetryDispatch:
         assert receipt.dispatch_state == "submitted"
         assert receipt.dispatch_reason is None
         assert dao.recorded[0].targets == ("step-1",)
-        assert len(launcher.calls) == 1
-        assert launcher.calls[0]["round_id"] == receipt.new_round_id
+        assert [call["workflow_id"] for call in launcher.calls] == [_expected_workflow_id()]
         call = launcher.calls[0]
-        assert call["user_scope"] == _USER_SCOPE
-        assert call["execution_id"] == _EXECUTION_ID
-        assert call["round_id"] == receipt.new_round_id
         payload = cast(dict[str, Any], call["payload"])
         assert payload["round_id"] == receipt.new_round_id
         assert [node["node_id"] for node in payload["nodes"]] == ["step-1", "step-2"]
@@ -646,6 +669,40 @@ class TestServiceRetryDispatch:
             preserved=decoded.preserved,
         )
         assert decoded.binding_identity == _BINDING
+
+    async def test_retry_identity_chain_is_accepted_by_actual_input_binder(self) -> None:
+        """命令键派生的 workflow/round 身份与父入口绑定同口径（不再零叶派发）。"""
+
+        dao = _RetryDao()
+        launcher = _RetryLauncherStub()
+        service = _service(dao, launcher)
+
+        receipt = await service.retry_execution(_retry_request())
+
+        workflow_id = cast(str, launcher.calls[0]["workflow_id"])
+        binder_dao = _BinderDao(input_revision=_BINDING.expected_input_revision)
+        binder = build_actual_input_binder(binder_dao)
+        wire = await binder(
+            {
+                "user_scope": _USER_SCOPE,
+                "session_id": "s1",
+                "execution_id": _EXECUTION_ID,
+                "round_id": receipt.new_round_id,
+                "plan_digest": receipt.plan_digest,
+                "workflow_id": workflow_id,
+                "workflow_code_version": _BINDING.workflow_code_version,
+                "run_epoch": _BINDING.run_epoch,
+                "expected_input_revision": _BINDING.expected_input_revision,
+                "frozen_manifest": "{}",
+                "actual_input": "{}",
+                "input_digests": {"step-1": "a" * 64},
+            }
+        )
+
+        assert wire["round_id"] == receipt.new_round_id
+        assert derive_round_id(user_scope=_USER_SCOPE, execution_id=_EXECUTION_ID, workflow_id=workflow_id) == (
+            receipt.new_round_id
+        )
 
     async def test_refused_launch_keeps_persisted_fact_and_marks_failed(self) -> None:
         dao = _RetryDao()
@@ -689,7 +746,7 @@ class TestServiceRetryDispatch:
         second = await service.retry_execution(_retry_request())
 
         assert second.replayed is True
-        assert [call["round_id"] for call in launcher.calls] == [first.new_round_id, second.new_round_id]
+        assert [call["workflow_id"] for call in launcher.calls] == [_expected_workflow_id()] * 2
         assert first.new_round_id == second.new_round_id == _expected_round_id()
 
     async def test_retry_launch_cancellation_propagates(self) -> None:
