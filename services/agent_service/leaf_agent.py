@@ -77,6 +77,7 @@ from services.agent_service.leaf_runtime import (
     require_leaf_turn_timeout,
 )
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
+from services.agent_service.roles import RoleCatalogService
 from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS, ToolRunScope, ToolRuntimeFactory
 from services.agent_service.workflows import NodeOutcome
 from utils.config.llm import (
@@ -284,44 +285,56 @@ def _frozen_role_prompt_ref(manifest_payload: str, role_key: str) -> _FrozenRole
     return _FrozenRolePromptRef(version=version, identity=RolePromptIdentity(text=text, version=version))
 
 
-def build_frozen_role_prompt_provider(dao: Any | None) -> FrozenRolePromptProvider:
+def build_frozen_role_prompt_provider(
+    dao: Any | None, *, role_catalog: RoleCatalogService | None = None
+) -> FrozenRolePromptProvider:
     """生产冻结角色 Prompt 来源：只读受理时冻结的权威 manifest（不读运行期设置冒充）。
 
-    - 有正文快照（受理时为内置角色写入）：直接使用快照正文与冻结版本；
-    - 无正文快照（旧 manifest / 比较组 manifest）：读当前设置值，但**必须**与冻结
-      版本一致，否则显式失败——不以改后的正文冒充受理时快照。
+    - 内置角色有正文快照（受理时写入）：直接使用快照正文与冻结版本；
+    - 内置角色无正文快照（旧 manifest / 比较组 manifest）：读当前设置值，但**必须**
+      与冻结版本一致，否则显式失败——不以改后的正文冒充受理时快照；
+    - 自定义角色：经 ``role_catalog.resolve`` 取当前定义，按冻结 ``role_version``
+      校验（停用/版本漂移/缺失均显式失败）；未接线 ``role_catalog`` 时 fail-closed。
     """
 
     async def _provide(context: LeafExecutionContext) -> RolePromptIdentity:
+        role_key = context.node.role_key
         source = _resolve_agent_dao(dao)
         if source is None:
             raise AgentServiceError(
-                AgentErrorCode.CONFIG_UNAVAILABLE, "role prompt snapshot source unavailable", context.node.role_key
+                AgentErrorCode.CONFIG_UNAVAILABLE, "role prompt snapshot source unavailable", role_key
             )
         facts = await source.read_leaf_dispatch_facts(context.execution_id, context.round_id)
         manifest = await source.read_authoritative_manifest(
             user_scope=facts.user_scope, execution_id=context.execution_id
         )
         if not isinstance(manifest, str) or not manifest:
-            raise AgentServiceError(
-                AgentErrorCode.CONFIG_UNAVAILABLE, "frozen manifest unavailable", context.node.role_key
-            )
-        ref = _frozen_role_prompt_ref(manifest, context.node.role_key)
+            raise AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "frozen manifest unavailable", role_key)
+        ref = _frozen_role_prompt_ref(manifest, role_key)
         from utils.config.llm import RESEARCH_ROLE_KEYS
 
-        # 正文快照只对内置角色成立；自定义角色必须走冻结定义 + 版本校验路径。
-        if ref.identity is not None and context.node.role_key in RESEARCH_ROLE_KEYS:
-            return ref.identity
-        from utils.thread_pool import TaskType, ThreadPoolManager
+        if role_key in RESEARCH_ROLE_KEYS:
+            # 正文快照只对内置角色成立；无快照时读设置值并核对冻结版本。
+            if ref.identity is not None:
+                return ref.identity
+            from utils.thread_pool import TaskType, ThreadPoolManager
 
-        current = await ThreadPoolManager().run_async(TaskType.IO, _read_saved_role_prompt, context.node.role_key)
-        if current.version != ref.version:
-            raise AgentServiceError(
-                AgentErrorCode.CONFIG_UNAVAILABLE,
-                f"role prompt version changed after acceptance: {current.version} != {ref.version}",
-                context.node.role_key,
-            )
-        return RolePromptIdentity(text=current.text, version=ref.version)
+            current = await ThreadPoolManager().run_async(TaskType.IO, _read_saved_role_prompt, role_key)
+            if current.version != ref.version:
+                raise AgentServiceError(
+                    AgentErrorCode.CONFIG_UNAVAILABLE,
+                    f"role prompt version changed after acceptance: {current.version} != {ref.version}",
+                    role_key,
+                )
+            return RolePromptIdentity(text=current.text, version=ref.version)
+
+        # 自定义角色：冻结定义来自角色目录（async-native 读取，不套线程池）。
+        if role_catalog is None:
+            raise AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "role catalog unavailable", role_key)
+        definition = await role_catalog.resolve(role_key)
+        if definition is None:
+            raise AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "custom role definition missing", role_key)
+        return _read_saved_role_prompt(role_key, definition=definition, expected_version=ref.version)
 
     return _provide
 
@@ -1203,6 +1216,7 @@ def build_leaf_agent_runner(
     *,
     tool_runtime_factory: ToolRuntimeFactory | None = None,
     role_prompt_reader: RolePromptReader | None = None,
+    role_catalog: RoleCatalogService | None = None,
     on_event: LeafEventHandler | None = None,
     memory_services: Any | None = None,
 ) -> LeafAgentRunner:
@@ -1237,7 +1251,11 @@ def build_leaf_agent_runner(
             )
             return _failed(context, LEAF_ATTRIBUTION_UNAVAILABLE)
         # 未显式注入读取端口时，按受理冻结 manifest 解析角色正文（生产默认）。
-        frozen_provider = None if role_prompt_reader is not None else build_frozen_role_prompt_provider(resolved)
+        frozen_provider = (
+            None
+            if role_prompt_reader is not None
+            else build_frozen_role_prompt_provider(resolved, role_catalog=role_catalog)
+        )
         return await run_leaf_agent(
             model,
             context,

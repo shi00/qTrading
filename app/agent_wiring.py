@@ -1211,6 +1211,7 @@ async def wire_agent_runtime(
             dao,
             tool_runtime_factory=tool_factory,
             preferred_connection_provider=_build_preferred_connection_provider(dao, role_catalog, session_models),
+            role_catalog=role_catalog,
             memory_services=memory_services,
         )
     try:

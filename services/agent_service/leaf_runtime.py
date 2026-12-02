@@ -39,6 +39,7 @@ from services.agent_service.comparison import (
     require_lane_parameters,
 )
 from services.agent_service.model import ChatTurnExecutor, GatewayModel, derive_model_call_id
+from services.agent_service.roles import RoleCatalogService
 from services.agent_service.tool_runtime import ToolRuntimeFactory
 from services.agent_service.workflows import (
     ActualInputBinder,
@@ -654,6 +655,7 @@ def default_leaf_runtime(
     *,
     tool_runtime_factory: ToolRuntimeFactory | None = None,
     preferred_connection_provider: PreferredConnectionProvider | None = None,
+    role_catalog: RoleCatalogService | None = None,
     memory_services: Any | None = None,
 ) -> LeafRuntimeWiring:
     """生产默认装配：真实场景路由解析 + 资料许可提供者 + 真实叶 Agent 主体。
@@ -663,6 +665,8 @@ def default_leaf_runtime(
     ``preferred_connection_provider`` 提供受理时冻结的会话/角色模型选择；缺省
     （``None``）由场景路由默认顺序决定。比较路的独立冻结连接优先级不受其影响
     （见 :func:`resolve_agent_model_binding`）。
+    ``role_catalog`` 为自定义角色定义来源；缺省时自定义角色叶 fail-closed，
+    内置角色路径不受影响。
     """
 
     provider: DataConsentProvider = (
@@ -691,7 +695,10 @@ def default_leaf_runtime(
     return LeafRuntimeWiring(
         model_binding=_model_binding,
         agent_runner=build_leaf_agent_runner(
-            dao, tool_runtime_factory=tool_runtime_factory, memory_services=memory_services
+            dao,
+            tool_runtime_factory=tool_runtime_factory,
+            role_catalog=role_catalog,
+            memory_services=memory_services,
         ),
         data_consent_provider=provider,
         tool_runtime_factory=tool_runtime_factory,

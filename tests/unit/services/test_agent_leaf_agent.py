@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import time
 from datetime import datetime
@@ -45,6 +46,7 @@ from core.agent_types import (
     AgentServiceError,
     PlanNodeSpec,
     ResearchResult,
+    RoleDefinition,
     SourceKind,
     SourceVersionRef,
     decode_role_definition,
@@ -83,6 +85,7 @@ from services.agent_service.leaf_agent import (
 )
 from services.agent_service.leaf_runtime import LeafModelBinding
 from services.agent_service.model import GatewayModel
+from services.agent_service.roles import RoleCatalogService, RoleCatalogStore
 from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS
 from services.agent_service.workflows import LeafExecutionContext
 
@@ -226,17 +229,18 @@ class _ManifestDao(_Dao):
 
 def _frozen_manifest(
     *,
+    role_key: str = "main",
     version: str = "v-frozen",
     snapshot_text: str | None = "受理时冻结的角色正文",
     snapshot_version: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "schema_version": 1,
-        "role_prompt_refs": [["main", version]],
+        "role_prompt_refs": [[role_key, version]],
     }
     if snapshot_text is not None:
         payload["role_prompt_snapshots"] = [
-            {"role_id": "main", "version": snapshot_version or version, "text": snapshot_text}
+            {"role_id": role_key, "version": snapshot_version or version, "text": snapshot_text}
         ]
     return json_doc(payload)
 
@@ -1054,6 +1058,23 @@ class TestBuildLeafAgentRunner:
         assert "受理时冻结的角色正文" in instructions
         assert "改后正文" not in instructions
 
+    async def test_runner_forwards_role_catalog_for_custom_role(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """D07-05：生产工厂把角色目录传给冻结提供者，自定义角色可正常解析。"""
+
+        monkeypatch.setattr(leaf_agent, "_read_saved_role_prompt", _ORIGINAL_READ_SAVED_ROLE_PROMPT)
+        definition = decode_role_definition(_wire(role_version="r2", prompt_body="自定义角色正文"))
+        catalog = _memory_role_catalog(definition)
+        dao = _ManifestDao(_frozen_manifest(role_key="risk_reviewer", version="r2", snapshot_text=None))
+
+        outcome = await build_leaf_agent_runner(dao, role_catalog=catalog)(
+            _model(), _context(role_key="risk_reviewer"), _binding()
+        )
+
+        assert outcome.state == "complete"
+        assert "自定义角色正文" in _fake_agent.instances[0].kwargs["instructions"]
+
 
 class _ToolRuntimeStub:
     def __init__(self, tool_names: tuple[str, ...] = ("search",)) -> None:
@@ -1215,6 +1236,24 @@ def _wire(**overrides: Any) -> dict[str, Any]:
     return wire
 
 
+def _memory_role_catalog(definition: RoleDefinition) -> RoleCatalogService:
+    """只读内存角色目录（真实 ``RoleCatalogService`` + 单条定义）。"""
+
+    text = json.dumps(definition.wire(), ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    data = {RoleCatalogStore.key_for(definition.role_id): text}
+
+    async def _read(key: str) -> str | None:
+        return data.get(key)
+
+    async def _write_if(key: str, expected: str | None, value: str) -> bool:
+        raise AssertionError("read-only test catalog")
+
+    async def _scan(prefix: str) -> dict[str, str]:
+        return {key: value for key, value in data.items() if key.startswith(prefix)}
+
+    return RoleCatalogService(RoleCatalogStore(read=_read, write_if=_write_if, scan=_scan))
+
+
 class TestCustomRolePrompt:
     """Task 5：自定义角色按冻结的 ``(role_id, role_version)`` 定义取正文。"""
 
@@ -1306,6 +1345,129 @@ class TestCustomRolePrompt:
 
         assert identity.text == default_text
         assert identity.version == "v-saved"
+
+
+class TestCustomRoleFrozenProvider:
+    """D07-05：自定义角色经 ``RoleCatalogService`` 取冻结定义，不再必然失败。"""
+
+    async def test_custom_role_resolves_definition_and_freezes_prompt(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(leaf_agent, "_read_saved_role_prompt", _ORIGINAL_READ_SAVED_ROLE_PROMPT)
+        definition = decode_role_definition(_wire(role_version="r3", prompt_body="自定义冻结正文"))
+        catalog = _memory_role_catalog(definition)
+        dao = _ManifestDao(_frozen_manifest(role_key="risk_reviewer", version="r3", snapshot_text=None))
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(role_key="risk_reviewer"),
+            _binding(),
+            dao=dao,
+            frozen_role_prompt_provider=leaf_agent.build_frozen_role_prompt_provider(dao, role_catalog=catalog),
+        )
+
+        assert outcome.state == "complete"
+        assert "自定义冻结正文" in _fake_agent.instances[0].kwargs["instructions"]
+
+    async def test_custom_role_version_drift_fails_closed(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(leaf_agent, "_read_saved_role_prompt", _ORIGINAL_READ_SAVED_ROLE_PROMPT)
+        definition = decode_role_definition(_wire(role_version="r3", prompt_body="自定义正文"))
+        catalog = _memory_role_catalog(definition)
+        dao = _ManifestDao(_frozen_manifest(role_key="risk_reviewer", version="r4", snapshot_text=None))
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(role_key="risk_reviewer"),
+            _binding(),
+            dao=dao,
+            frozen_role_prompt_provider=leaf_agent.build_frozen_role_prompt_provider(dao, role_catalog=catalog),
+        )
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_ROLE_PROMPT_UNAVAILABLE
+        assert _fake_agent.instances == []
+
+    async def test_custom_role_disabled_fails_closed(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(leaf_agent, "_read_saved_role_prompt", _ORIGINAL_READ_SAVED_ROLE_PROMPT)
+        definition = decode_role_definition(_wire(status="disabled"))
+        catalog = _memory_role_catalog(definition)
+        dao = _ManifestDao(_frozen_manifest(role_key="risk_reviewer", version="r1", snapshot_text=None))
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(role_key="risk_reviewer"),
+            _binding(),
+            dao=dao,
+            frozen_role_prompt_provider=leaf_agent.build_frozen_role_prompt_provider(dao, role_catalog=catalog),
+        )
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_ROLE_PROMPT_UNAVAILABLE
+        assert _fake_agent.instances == []
+
+    async def test_custom_role_missing_definition_fails_closed(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(leaf_agent, "_read_saved_role_prompt", _ORIGINAL_READ_SAVED_ROLE_PROMPT)
+        other = decode_role_definition(_wire(role_id="other_role", prompt_body="其他角色正文"))
+        catalog = _memory_role_catalog(other)
+        dao = _ManifestDao(_frozen_manifest(role_key="risk_reviewer", version="r1", snapshot_text=None))
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(role_key="risk_reviewer"),
+            _binding(),
+            dao=dao,
+            frozen_role_prompt_provider=leaf_agent.build_frozen_role_prompt_provider(dao, role_catalog=catalog),
+        )
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_ROLE_PROMPT_UNAVAILABLE
+        assert _fake_agent.instances == []
+
+    async def test_custom_role_without_catalog_fails_closed(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(leaf_agent, "_read_saved_role_prompt", _ORIGINAL_READ_SAVED_ROLE_PROMPT)
+        dao = _ManifestDao(_frozen_manifest(role_key="risk_reviewer", version="r1", snapshot_text=None))
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(role_key="risk_reviewer"),
+            _binding(),
+            dao=dao,
+            frozen_role_prompt_provider=leaf_agent.build_frozen_role_prompt_provider(dao),
+        )
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_ROLE_PROMPT_UNAVAILABLE
+        assert _fake_agent.instances == []
+
+    async def test_builtin_role_does_not_consult_catalog(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class _ExplodingCatalog:
+            async def resolve(self, role_id: str) -> RoleDefinition | None:
+                raise AssertionError("builtin role must not consult role catalog")
+
+        dao = _ManifestDao(_frozen_manifest(role_key="main", snapshot_text="内置冻结正文"))
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(role_key="main"),
+            _binding(),
+            dao=dao,
+            frozen_role_prompt_provider=leaf_agent.build_frozen_role_prompt_provider(
+                dao, role_catalog=cast(Any, _ExplodingCatalog())
+            ),
+        )
+
+        assert outcome.state == "complete"
+        assert "内置冻结正文" in _fake_agent.instances[0].kwargs["instructions"]
 
 
 def _question_request() -> AskUserRequest:
