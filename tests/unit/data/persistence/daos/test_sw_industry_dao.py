@@ -235,6 +235,9 @@ class TestGetSwL2Mapping:
         sql_arg = dao._read_db.call_args.args[0]
         # None 分支：SQL 不含 IN ({placeholders}) 占位符
         assert "{placeholders}" not in sql_arg
+        # as_of_date=None 回退当前有效语义（兼容），不引入时点参数
+        assert "out_date IS NULL" in sql_arg
+        assert "in_date" not in sql_arg
         # 全表查询无 WHERE 参数：_read_db 仅接收 SQL 一个位置参数
         assert len(dao._read_db.call_args.args) == 1
 
@@ -269,6 +272,54 @@ class TestGetSwL2Mapping:
         assert dao.chunked_in_query.call_args.args[2] == ["000001.SZ", "000002.SZ"]
         # _read_db 不应被直接调用（由 chunked_in_query 内部调用）
         dao._read_db.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_none_ts_codes_with_as_of_date_binds_asof_param(self):
+        """传 as_of_date 时按生效区间还原历史时点行业，日期归一为 date 后参数化绑定。"""
+        dao = _make_member_dao()
+        dao._read_db = AsyncMock(return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "l2_name": ["种植业"]}))
+
+        result = await dao.get_sw_l2_mapping(None, as_of_date="20240701")
+
+        assert result == {"000001.SZ": "种植业"}
+        sql_arg = dao._read_db.call_args.args[0]
+        assert "in_date <= $1" in sql_arg
+        assert "(out_date IS NULL OR out_date > $1)" in sql_arg
+        # 8 位日期串经 _to_db_date 归一为 datetime.date 后绑定
+        assert dao._read_db.call_args.args[1] == (datetime.date(2024, 7, 1),)
+
+    @pytest.mark.asyncio
+    async def test_chunked_query_passes_as_of_date_via_extra_params(self):
+        """非空 ts_codes + as_of_date：分块查询以 extra_params 前置时点参数（$1）。"""
+        dao = _make_member_dao()
+        expected_df = pd.DataFrame({"ts_code": ["000001.SZ"], "l2_name": ["种植业"]})
+        dao.chunked_in_query = AsyncMock(return_value=expected_df)
+
+        result = await dao.get_sw_l2_mapping(["000001.SZ"], as_of_date=datetime.date(2024, 7, 1))
+
+        assert result == {"000001.SZ": "种植业"}
+        sql_template = dao.chunked_in_query.call_args.args[1]
+        assert "in_date <= $1" in sql_template
+        assert "(out_date IS NULL OR out_date > $1)" in sql_template
+        assert "ts_code IN ({placeholders})" in sql_template
+        assert dao.chunked_in_query.call_args.kwargs["extra_params"] == [datetime.date(2024, 7, 1)]
+
+    @pytest.mark.asyncio
+    async def test_duplicate_ts_code_takes_first_l2_deterministically(self):
+        """同一 ts_code 多行时按 ts_code, l2_code 排序取首个 l2_name（确定性，不随机覆盖）。"""
+        dao = _make_member_dao()
+        dao._read_db = AsyncMock(
+            return_value=pd.DataFrame(
+                {
+                    "ts_code": ["000001.SZ", "000001.SZ"],
+                    "l2_name": ["种植业", "渔业"],
+                }
+            )
+        )
+
+        result = await dao.get_sw_l2_mapping(None)
+
+        assert result == {"000001.SZ": "种植业"}
 
     @pytest.mark.asyncio
     async def test_cancelled_error_propagates(self):

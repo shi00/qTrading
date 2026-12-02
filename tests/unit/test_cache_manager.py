@@ -1732,6 +1732,8 @@ class TestCacheManagerPrefetchAuxiliaryData:
         mgr.financial_dao.get_fina_mainbz_batch.assert_called_with(["000001.SZ"], as_of_date="20240701")
         mgr.financial_dao.get_financial_reports_history_batch.assert_called_with(["000001.SZ"], as_of_date="20240701")
         mgr.holder_dao.get_stk_holdernumber_batch.assert_called_with(["000001.SZ"], as_of_date="20240701")
+        # D6-09/R24：申万 L2 行业映射必须透传 as_of_date，防止历史回放注入当前行业
+        mgr.sw_industry_member_dao.get_sw_l2_mapping.assert_called_with(["000001.SZ"], as_of_date="20240701")
 
     @pytest.mark.asyncio
     async def test_prefetch_without_as_of_date(self):
@@ -1749,6 +1751,8 @@ class TestCacheManagerPrefetchAuxiliaryData:
         result = await mgr.prefetch_auxiliary_data(["000001.SZ"], as_of_date=None)
         assert "000001.SZ" in result
         mgr.financial_dao.get_fina_audit_batch.assert_called_with(["000001.SZ"], as_of_date=None)
+        # D6-09：无时点约束时显式透传 None，保持既有「当前有效」回退语义
+        mgr.sw_industry_member_dao.get_sw_l2_mapping.assert_called_with(["000001.SZ"], as_of_date=None)
 
 
 class TestCacheManagerMaintenanceEvent:
