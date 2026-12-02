@@ -44,8 +44,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dt_time
 from pathlib import PurePosixPath
-from typing import Any, Final
+from typing import IO, Any, Final
 from xml.etree import ElementTree
+from xml.parsers import expat
 
 from PIL import Image
 from pypdf import PdfReader
@@ -711,6 +712,10 @@ MAX_XLSX_TOTAL_BYTES: Final = 256 * 1024 * 1024
 MAX_XLSX_METADATA_BYTES: Final = 8 * 1024 * 1024
 MAX_XLSX_SHARED_STRINGS_BYTES: Final = 32 * 1024 * 1024
 MAX_XLSX_STYLES_BYTES: Final = 16 * 1024 * 1024
+#: 允许的 ZIP 压缩算法（OOXML 仅使用 store/deflate）。ZIP_LZMA / ZIP_BZIP2 等
+#: 解压放大比远高于 deflate，且 zipfile 对非 deflate 分支一次性解压整段压缩
+#: 数据，伪造 file_size 即可无界膨胀；必须在打开任何条目之前按中央目录声明拒绝。
+_ALLOWED_XLSX_COMPRESSION: Final = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,11 +760,48 @@ def _check_xlsx_entry_name(name: str) -> str:
     return "/".join(pure.parts)
 
 
+#: 实体门流式扫描的块大小（内存上限为单块）。
+_XML_ENTITY_SCAN_CHUNK: Final = 1024 * 1024
+
+
+def _stream_xml_entity_gate(handle: IO[bytes], *, limit: int | None = None) -> int:
+    """流式解析 XML，遇 DTD/实体声明立即以 ``invalid_structure`` 拒绝。
+
+    用 expat 而非字节子串判断：expat 按 BOM / XML 声明的 encoding 自识别
+    UTF-8/16/32，声明的放置位置也不再受限（长注释之后同样命中）。注释、
+    CDATA 与转义文本中的同名标记不会被误判为声明。
+
+    返回实读字节数；``limit`` 给定时超出即中止并拒绝（伪造 ``file_size``
+    时以实读量为准，读取量有界）。
+    """
+
+    parser = expat.ParserCreate()
+
+    def _reject(*_args: object) -> None:
+        raise AttachmentParseError("invalid_structure", "XLSX XML entities are rejected")
+
+    parser.StartDoctypeDeclHandler = _reject
+    parser.EntityDeclHandler = _reject
+    total = 0
+    while True:
+        chunk = handle.read(_XML_ENTITY_SCAN_CHUNK)
+        if not chunk:
+            break
+        total += len(chunk)
+        if limit is not None and total > limit:
+            raise AttachmentParseError("invalid_structure", "XLSX entry expands beyond the per-entry limit")
+        parser.Parse(chunk, False)
+    parser.Parse(b"", True)
+    return total
+
+
 def _reject_xlsx_xml_entities(payload: bytes) -> None:
     """元数据解析前拒绝 DTD/实体声明（与 worksheet 探测的实体门一致）。"""
 
-    if b"<!DOCTYPE" in payload or b"<!ENTITY" in payload:
-        raise AttachmentParseError("invalid_structure", "XLSX XML entities are rejected")
+    try:
+        _stream_xml_entity_gate(io.BytesIO(payload))
+    except expat.ExpatError as exc:
+        raise AttachmentParseError("invalid_structure", "XLSX workbook metadata is unreadable") from exc
 
 
 def _read_xlsx_part(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
@@ -781,9 +823,6 @@ def _read_xlsx_part(archive: zipfile.ZipFile, name: str, limit: int) -> bytes:
     return payload
 
 
-_XML_ENTITY_MARKERS: Final = (b"<!DOCTYPE", b"<!ENTITY")
-
-
 def _reject_xlsx_xml_entity_declarations(archive: zipfile.ZipFile, names: tuple[str, ...]) -> None:
     """在 openpyxl 解析前逐条流式扫描 XML 部件，拒绝 DTD/实体声明（I85）。
 
@@ -793,26 +832,24 @@ def _reject_xlsx_xml_entity_declarations(archive: zipfile.ZipFile, names: tuple[
     （实测可把 ``&injected;`` 展开进单元格文本）。因此本层必须在自身边界内
     做与解析器无关的拒绝，不只检查前 8 KiB（声明可放在长注释之后）。
 
-    逐条流式读取，内存为单块大小；总量受容器前置预算约束。
+    逐条流式读取，内存为单块大小；同时按实读字节复核部件/总量限额：
+    中央目录声明的 ``file_size`` 可被伪造，实读量才是解压膨胀的真实上界。
     """
 
-    overlap = max(len(marker) for marker in _XML_ENTITY_MARKERS) - 1
+    total_read = 0
     for name in names:
         try:
             with archive.open(name) as handle:
-                tail = b""
-                while True:
-                    chunk = handle.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    window = tail + chunk
-                    if any(marker in window for marker in _XML_ENTITY_MARKERS):
-                        raise AttachmentParseError("invalid_structure", "XLSX XML entities are rejected")
-                    tail = window[-overlap:] if overlap else b""
+                part_read = _stream_xml_entity_gate(handle, limit=MAX_XLSX_ENTRY_BYTES)
         except AttachmentParseError:
             raise
+        except expat.ExpatError as exc:
+            raise AttachmentParseError("invalid_structure", "XLSX workbook metadata is unreadable") from exc
         except (zipfile.BadZipFile, OSError) as exc:
             raise AttachmentParseError("invalid_structure", "XLSX workbook metadata is unreadable") from exc
+        total_read += part_read
+        if total_read > MAX_XLSX_TOTAL_BYTES:
+            raise AttachmentParseError("invalid_structure", "XLSX entries expand beyond the total limit")
 
 
 def _inspect_xlsx_container(data: bytes) -> XlsxMetadata:
@@ -844,6 +881,10 @@ def _inspect_xlsx_container(data: bytes) -> XlsxMetadata:
             mode = info.external_attr >> 16
             if mode and (mode & 0o170000) == 0o120000:
                 raise AttachmentParseError("invalid_structure", "XLSX container has symbolic link entries")
+            if info.compress_type not in _ALLOWED_XLSX_COMPRESSION:
+                # 非 deflate 分支（LZMA/BZIP2）一次性解压整段数据，伪造 file_size
+                # 即可在单次 read 内无界膨胀；必须在解压前按中央目录声明拒绝。
+                raise AttachmentParseError("invalid_structure", "XLSX entry uses an unsupported compression method")
             if info.file_size > MAX_XLSX_ENTRY_BYTES:
                 raise AttachmentParseError("invalid_structure", "XLSX entry expands beyond the per-entry limit")
             total_declared += info.file_size
@@ -864,9 +905,10 @@ def _inspect_xlsx_container(data: bytes) -> XlsxMetadata:
             raise AttachmentParseError("invalid_structure", "XLSX styles part exceeds the preflight limit")
 
         # 实体门必须在 openpyxl 之前：解析器的实体保护取决于可选依赖（见 helper 文档）。
+        # 扩展名按大小写无关匹配：openpyxl 按关系目标读取部件，``.XML`` 同样会被加载。
         _reject_xlsx_xml_entity_declarations(
             archive,
-            tuple(name for name in sorted(by_name) if name.endswith((".xml", ".rels"))),
+            tuple(name for name in sorted(by_name) if name.lower().endswith((".xml", ".rels"))),
         )
 
         workbook_bytes = _read_xlsx_part(archive, "xl/workbook.xml", MAX_XLSX_METADATA_BYTES)
@@ -960,11 +1002,26 @@ class XlsxCacheProbe:
         #: 每表隐藏行列取证结果；None 表示结构超界/不可读（未知，不等于可见）。
         #: 键为 (工作表, 所选行区间)：隐藏行样本按选区取证，避免区外样本占满（N41）。
         self._hidden: dict[tuple[str, tuple[int, int] | None], dict[str, Any] | None] = {}
+        #: 已通过实体门的部件（同一部件多次读取只做一次 expat 扫描）。
+        self._entity_checked: set[str] = set()
         self._probed_cells = 0
         self.date_epoch = metadata.date_epoch
 
     def close(self) -> None:
         self._zip.close()
+
+    def _ensure_entity_free(self, path: str) -> None:
+        """部件实体门：整段 expat 扫描，遇 DTD/实体声明抛出 ``invalid_structure``。
+
+        与容器前置门同一实现（覆盖 UTF-16/32 与任意声明位置）；前置门已扫描过
+        全部 XML 部件时这里只做一次性复核，结果按部件缓存。
+        """
+
+        if path in self._entity_checked:
+            return
+        with self._zip.open(path) as handle:
+            _stream_xml_entity_gate(handle)
+        self._entity_checked.add(path)
 
     def probe(self, sheet: str, cell: str) -> dict[str, Any] | None:
         """返回 ``{"t":..., "has_v":..., "v_text":...}``；结构不可读/超界返回 None。"""
@@ -985,7 +1042,7 @@ class XlsxCacheProbe:
                 self._cache[key] = None
                 return None
             found = self._scan_sheet(path, {cell})
-        except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, OSError):
+        except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, expat.ExpatError, OSError):
             self._cache[key] = None
             return None
         self._cache[key] = found.get(cell)
@@ -1007,7 +1064,7 @@ class XlsxCacheProbe:
             if info.file_size > MAX_SHEET_XML_BYTES:
                 raise KeyError(path)
             found = self._scan_sheet(path, pending)
-        except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, OSError):
+        except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, expat.ExpatError, OSError):
             for cell in pending:
                 self._cache[(sheet, cell)] = None
             return
@@ -1039,11 +1096,8 @@ class XlsxCacheProbe:
                 info = self._zip.getinfo(path)
                 if info.file_size > MAX_SHEET_XML_BYTES:
                     raise KeyError(path)
+                self._ensure_entity_free(path)
                 with self._zip.open(path) as handle:
-                    head = handle.read(8192)
-                    if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
-                        raise AttachmentParseError("invalid_structure", "XLSX XML entities are rejected")
-                    handle.seek(0)
                     best = 0
                     current = 0
                     scanned = 0
@@ -1081,7 +1135,7 @@ class XlsxCacheProbe:
                         "columns": tuple(merged_columns[:MAX_REPORTED_HIDDEN_COLUMNS]),
                         "columns_truncated": len(merged_columns) > MAX_REPORTED_HIDDEN_COLUMNS,
                     }
-            except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, OSError):
+            except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, expat.ExpatError, OSError):
                 # 结构不可核：行范围与隐藏属性都按未知上报，不冒充「可见/已读」。
                 extent = None
                 self._hidden[hidden_key] = None
@@ -1096,11 +1150,8 @@ class XlsxCacheProbe:
     def _scan_sheet(self, path: str, targets: set[str]) -> dict[str, dict[str, Any]]:
         found: dict[str, dict[str, Any]] = {}
         remaining = set(targets)
+        self._ensure_entity_free(path)
         with self._zip.open(path) as handle:
-            head = handle.read(8192)
-            if b"<!DOCTYPE" in head or b"<!ENTITY" in head:
-                raise AttachmentParseError("invalid_structure", "XLSX XML entities are rejected")
-            handle.seek(0)
             for _event, element in ElementTree.iterparse(handle, events=("end",)):
                 if element.tag != f"{_NS_MAIN}c":
                     continue
