@@ -15,7 +15,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 
-from core.i18n import I18n
+from core.i18n import I18n, Message
 from data.persistence.daos.base_dao import DatabaseQueryError
 from services.scheduled_jobs.review_backfill import build_review_backfill_job
 
@@ -67,7 +67,11 @@ async def _submit_and_run(job, mock_tm_cls) -> str:
     submit_kwargs = mock_tm_cls.return_value.submit_task.call_args.kwargs
     assert submit_kwargs["unique_key"] == "review_backfill"
     assert submit_kwargs["cancellable"] is False
-    assert submit_kwargs["task_type"] == I18n.get("task_type_data_sync")
+    # D8-05: 任务名/task_type 为 Message 结构化对象（非 I18n.get 预翻译文本），
+    # 切换语言后任务中心可重译。
+    assert submit_kwargs["task_type"] == Message("task_type_data_sync")
+    assert submit_kwargs["name"].key == "sched_task_review_backfill"
+    assert "date" in submit_kwargs["name"].params
     assert callable(submit_kwargs["coroutine_factory"])
     return await submit_kwargs["coroutine_factory"]("task-1")
 

@@ -3340,9 +3340,10 @@ class TestNightlyPredictionCatchup:
     _NOW = datetime(2024, 6, 15, 21, 0, 0)  # 已过默认 20:30
     _TODAY = "20240615"
 
-    def _svc_with_job(self):
+    def _svc_with_job(self, task_id: str | None = "pred-task-1"):
+        """构造已注册 nightly_prediction 的 svc；job 返回被接纳的 task_id（None=未接纳）。"""
         svc = _make_svc()
-        svc._registered_jobs["nightly_prediction"] = AsyncMock()
+        svc._registered_jobs["nightly_prediction"] = AsyncMock(return_value=task_id)
         svc._last_update_date = self._TODAY
         return svc
 
@@ -3362,6 +3363,29 @@ class TestNightlyPredictionCatchup:
             # 也不重复补触发（避免每 30 秒重跑付费 AI 选股）。
             await svc._catch_up_nightly_prediction()
             job.assert_awaited_once_with(svc)
+
+    @pytest.mark.asyncio
+    async def test_does_not_consume_mark_when_task_not_accepted(self):
+        """D8-05: 同名任务在途（TaskManager 去重返回 None）时不消耗当日补偿机会。
+
+        旧实现在提交前先写 _nightly_catchup_triggered_date，cron 任务运行期间被看门狗
+        耗尽；原任务稍后失败时当日再无补偿。现改为仅在 job 返回被接纳的 task_id 时记录。
+        """
+        svc = self._svc_with_job(task_id=None)
+        with (
+            patch("utils.scheduler_service.ConfigHandler") as mock_ch,
+            patch("utils.scheduler_service.get_now", return_value=self._NOW),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            await svc._catch_up_nightly_prediction()
+            job = svc._registered_jobs["nightly_prediction"]
+            job.assert_awaited_once_with(svc)
+            assert svc._nightly_catchup_triggered_date is None
+            # 在途任务结束后（下一次返回被接纳的 task_id）仍可正常补偿。
+            job.return_value = "pred-task-2"
+            await svc._catch_up_nightly_prediction()
+            assert job.await_count == 2
+            assert svc._nightly_catchup_triggered_date == self._TODAY
 
     @pytest.mark.asyncio
     async def test_no_trigger_after_prediction_done(self):

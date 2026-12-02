@@ -87,14 +87,32 @@ async def _prediction_logic(
 
     context["on_progress"] = _ai_progress
 
+    # D8-05: 付费 AI 前置日期门——上下文交易日必须是今日，否则说明本轮行情尚未同步到
+    # 今日（回退到上一交易日）。此时不得运行付费 AI 选股、不得写今日完成水位（R21）：
+    # 旧交易日结果落库后若仍以 today_str 标记完成，水位前移会让真数据到位后今日不再预测。
+    analysis_trade_date = context.get("trade_date")
+    if not analysis_trade_date:
+        raise RuntimeError("Nightly prediction context missing trade_date; refusing to save results")
+    if analysis_trade_date != today_str:
+        logger.warning(
+            "[Scheduler] Nightly prediction skipped: context trade_date %s != today %s "
+            "(market data not synced to today), paid AI not run and completion watermark not written",
+            analysis_trade_date,
+            today_str,
+        )
+        raise TaskIncompleteError(
+            Message(
+                "sched_pred_skipped_stale_data",
+                {"analysis_date": analysis_trade_date, "today": today_str},
+            ),
+            reason=f"context trade_date {analysis_trade_date} != today {today_str}",
+        )
+
     result_df: pd.DataFrame | None = await runner(context)
 
     if result_df is not None and not result_df.empty:
         tm.update_progress(task_id, 0.9, Message("sched_pred_saving"))
         rm = ReviewManager()
-        analysis_trade_date = context.get("trade_date")
-        if not analysis_trade_date:
-            raise RuntimeError("Nightly prediction context missing trade_date; refusing to save results")
 
         # F34/AC23：沿用批次预存的调用身份作运行身份（与模型账本费用链同源可回查）；
         # AI 未运行时无身份，仍按原方式生成（不伪造批次身份）。
@@ -141,24 +159,36 @@ async def _prediction_logic(
                 I18n.get("sched_pred_done_empty"),
                 reason="persisted 0 records",
             )
-        await svc._mark_nightly_prediction_done_db(today_str)
+        await svc._mark_nightly_prediction_done_db(analysis_trade_date)
         return I18n.get("sched_pred_done_found", count=saved)
 
     logger.info("[Scheduler] Nightly prediction found no candidates, NOT marking done to allow retry")
     return I18n.get("sched_pred_done_empty")
 
 
-async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunner) -> None:
-    """夜间 AI 预测 job：enabled/idempotency/交易日检查 + TaskManager 提交。"""
+async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunner) -> str | None:
+    """夜间 AI 预测 job：enabled/idempotency/交易日检查 + TaskManager 提交。
+
+    返回 TaskManager 接纳的 task_id；None 表示未提交（开关关闭/非交易日/同步未完成/
+    同名任务在途去重/准入关闭），供看门狗判定是否消耗当日补偿机会（D8-05）。
+    """
     ensure_correlation_id()
 
     if not ConfigHandler.is_auto_update_enabled():
-        return
+        return None
+
+    # D8-05: 在途实例探测必须在任何 IO（交易日历查询）之前——cron 任务运行期间看门狗每
+    # 30 秒进入本方法时直接跳过，不消耗补偿机会、也不打重复提交告警。竞态窗口（探测后
+    # 才被占位）由 submit_task 的 unique_key 去重兜底（返回 None，同样不消耗标记）。
+    tm = TaskManager()
+    if tm.is_unique_key_active("nightly_prediction"):
+        logger.info("[Scheduler] Prediction skipped (previous instance still queued/running)")
+        return None
 
     today = get_now().date()
     today_str = today.strftime("%Y%m%d")
     if svc._last_pred_date == today_str:
-        return
+        return None
 
     try:
         processor = DataProcessor()
@@ -168,13 +198,13 @@ async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunn
                 "[Scheduler] Prediction skipped (%s is not a trading day)",
                 today_str,
             )
-            return
+            return None
         if is_trading is None:
             logger.warning(
                 "[Scheduler] Prediction skipped (%s status unknown: offline calendar beyond trusted interval, D2-7)",
                 today_str,
             )
-            return
+            return None
     except Exception as e:
         log_classified(
             logger,
@@ -193,13 +223,13 @@ async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunn
                 "[Scheduler] 离线日历判定 %s 非交易日，跳过预测",
                 today,
             )
-            return
+            return None
         if offline_result is None:
             # 离线日历超可信区间（D2-7）：无法判定，保守跳过；由看门狗在数据就绪后补触发。
             logger.warning(
                 "[Scheduler] 预测交易日无法判定（离线日历超可信区间），跳过本次",
             )
-            return
+            return None
         # offline_result is True → 继续执行
 
     # D7-3/MINOR-01: 前置条件从「行情表里有今天的数据」改为「当日同步完整成功」。
@@ -214,14 +244,16 @@ async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunn
             today_str,
             svc._last_update_date or "<none>",
         )
-        return
+        return None
 
     async def _factory(task_id: str, **kwargs) -> str:
         return await _prediction_logic(svc, runner, today_str, task_id, **kwargs)
 
-    task_id = TaskManager().submit_task(
-        name=I18n.get("sched_task_prediction", date=today_str),
-        task_type=I18n.get("task_type_ai_screening"),
+    # D8-05: 任务名/task_type 传 Message 结构化对象（而非 I18n.get 预翻译文本），
+    # 任务中心按当前 locale 渲染，切换语言后可重译。
+    task_id = tm.submit_task(
+        name=Message("sched_task_prediction", {"date": today_str}),
+        task_type=Message("task_type_ai_screening"),
         coroutine_factory=_factory,
         cancellable=False,
         unique_key="nightly_prediction",
@@ -229,16 +261,21 @@ async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunn
     # D11-S01: 仅在被接纳时记录最近 task_id；None 表示未提交，不伪装成成功。
     if task_id is not None:
         svc.note_submitted_task("nightly_prediction", task_id)
+    return task_id
 
 
-def build_nightly_prediction_job(runner: AISelectionRunner) -> Callable[[SchedulerService], Awaitable[None]]:
+def build_nightly_prediction_job(
+    runner: AISelectionRunner,
+) -> Callable[[SchedulerService], Awaitable[str | None]]:
     """构造夜间预测 job，供 SchedulerService.register_job("nightly_prediction") 注册。
 
     Args:
         runner: AI 选股执行器，由 app 层注入（services 禁入 strategies，R1: layered dependencies 契约）。
+
+    返回值为被 TaskManager 接纳的 task_id（None = 未提交），供看门狗判定补偿机会。
     """
 
-    async def _job(svc: SchedulerService) -> None:
-        await _run_nightly_prediction(svc, runner)
+    async def _job(svc: SchedulerService) -> str | None:
+        return await _run_nightly_prediction(svc, runner)
 
     return _job

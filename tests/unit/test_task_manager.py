@@ -387,6 +387,24 @@ class TestTaskManagerGetTask:
         assert mgr.get_task("nonexistent") is None
 
 
+class TestTaskManagerIsUniqueKeyActive:
+    """D8-05: 调度器在提交补偿任务前探测 unique_key 是否被在途任务占位。"""
+
+    def test_active_key_returns_true(self):
+        mgr = TaskManager()
+        mgr._active_keys["nightly_prediction"] = "task-1"
+        assert mgr.is_unique_key_active("nightly_prediction") is True
+
+    def test_free_key_returns_false(self):
+        mgr = TaskManager()
+        assert mgr.is_unique_key_active("nightly_prediction") is False
+
+    def test_empty_key_returns_false(self):
+        mgr = TaskManager()
+        mgr._active_keys["nightly_prediction"] = "task-1"
+        assert mgr.is_unique_key_active("") is False
+
+
 class TestTaskManagerSubmitTask:
     def test_no_event_loop(self):
         mgr = TaskManager()

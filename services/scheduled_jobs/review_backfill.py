@@ -21,7 +21,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
 
-from core.i18n import I18n
+from core.i18n import I18n, Message
 from data.persistence.review_manager import ReviewManager
 from services.task_manager import TaskManager
 from utils.correlation import ensure_correlation_id
@@ -85,9 +85,11 @@ async def _run_review_backfill(svc: SchedulerService) -> None:
     async def _factory(task_id: str, **kwargs) -> str:
         return await _review_backfill_logic(svc, task_id, **kwargs)
 
+    # D8-05: 任务名/task_type 传 Message 结构化对象（而非 I18n.get 预翻译文本），
+    # 任务中心按当前 locale 渲染，切换语言后可重译。
     task_id = TaskManager().submit_task(
-        name=I18n.get("sched_task_review_backfill", date=today_str),
-        task_type=I18n.get("task_type_data_sync"),
+        name=Message("sched_task_review_backfill", {"date": today_str}),
+        task_type=Message("task_type_data_sync"),
         coroutine_factory=_factory,
         cancellable=False,
         unique_key="review_backfill",

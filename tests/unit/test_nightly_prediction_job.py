@@ -47,6 +47,13 @@ class _FakeSvc:
             self.noted_tasks.append((job_id, task_id))
 
 
+def _accepting_task_manager() -> MagicMock:
+    """TaskManager 替身：无在途实例（is_unique_key_active=False），允许正常提交。"""
+    tm = MagicMock()
+    tm.is_unique_key_active.return_value = False
+    return tm
+
+
 def _make_job(svc: _FakeSvc, runner=None):
     """构造 job（注入 runner），返回可调用 job。"""
     if runner is None:
@@ -131,7 +138,10 @@ class TestRunNightlyPrediction:
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
             patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
             patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
-            patch("services.scheduled_jobs.nightly_prediction.TaskManager") as mock_tm,
+            patch(
+                "services.scheduled_jobs.nightly_prediction.TaskManager",
+                return_value=_accepting_task_manager(),
+            ) as mock_tm,
             patch("services.scheduled_jobs.nightly_prediction.OfflineCalendar") as mock_offline,
             patch("services.scheduled_jobs.nightly_prediction.logger.info") as mock_info,
         ):
@@ -159,7 +169,10 @@ class TestRunNightlyPrediction:
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
             patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
             patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
-            patch("services.scheduled_jobs.nightly_prediction.TaskManager") as mock_tm,
+            patch(
+                "services.scheduled_jobs.nightly_prediction.TaskManager",
+                return_value=_accepting_task_manager(),
+            ) as mock_tm,
             patch("services.scheduled_jobs.nightly_prediction.OfflineCalendar") as mock_offline,
         ):
             mock_ch.is_auto_update_enabled.return_value = True
@@ -184,7 +197,10 @@ class TestRunNightlyPrediction:
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
             patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
             patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
-            patch("services.scheduled_jobs.nightly_prediction.TaskManager") as mock_tm,
+            patch(
+                "services.scheduled_jobs.nightly_prediction.TaskManager",
+                return_value=_accepting_task_manager(),
+            ) as mock_tm,
             patch("services.scheduled_jobs.nightly_prediction.OfflineCalendar") as mock_offline,
             patch("services.scheduled_jobs.nightly_prediction.logger.warning") as mock_warn,
         ):
@@ -212,7 +228,10 @@ class TestRunNightlyPrediction:
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
             patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
             patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
-            patch("services.scheduled_jobs.nightly_prediction.TaskManager") as mock_tm,
+            patch(
+                "services.scheduled_jobs.nightly_prediction.TaskManager",
+                return_value=_accepting_task_manager(),
+            ) as mock_tm,
             patch("services.scheduled_jobs.nightly_prediction.OfflineCalendar") as mock_offline,
         ):
             mock_ch.is_auto_update_enabled.return_value = True
@@ -238,7 +257,10 @@ class TestRunNightlyPrediction:
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
             patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
             patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
-            patch("services.scheduled_jobs.nightly_prediction.TaskManager") as mock_tm,
+            patch(
+                "services.scheduled_jobs.nightly_prediction.TaskManager",
+                return_value=_accepting_task_manager(),
+            ) as mock_tm,
         ):
             mock_ch.is_auto_update_enabled.return_value = True
             mock_dp_instance = MagicMock()
@@ -246,7 +268,7 @@ class TestRunNightlyPrediction:
             mock_dp_instance.trade_calendar.is_trading_day = AsyncMock(return_value=True)
             mock_dp.return_value = mock_dp_instance
             mock_now.return_value.date.return_value = date(2024, 6, 15)
-            mock_tm_instance = MagicMock()
+            mock_tm_instance = _accepting_task_manager()
             mock_tm_instance.submit_task.return_value = "pred-task-1"
             mock_tm.return_value = mock_tm_instance
             await job(svc)
@@ -255,8 +277,33 @@ class TestRunNightlyPrediction:
             assert submit_kwargs.get("unique_key") == "nightly_prediction"
             assert submit_kwargs.get("cancellable") is False
             assert callable(submit_kwargs.get("coroutine_factory"))
+            # D8-05: 任务名/task_type 传 Message 结构化对象，切换语言后任务中心可重译。
+            assert submit_kwargs.get("name") == Message("sched_task_prediction", {"date": "20240615"})
+            assert submit_kwargs.get("task_type") == Message("task_type_ai_screening")
             # D11-S01: 被接纳的 task_id 回传给调度快照
             assert svc.noted_tasks == [("nightly_prediction", "pred-task-1")]
+
+    @pytest.mark.asyncio
+    async def test_in_flight_instance_skips_without_submit(self):
+        """D8-05: 同名任务仍在排队/运行时直接跳过（不查日历、不提交、不消耗补偿机会）。"""
+        svc = _FakeSvc()
+        svc._last_update_date = "20240615"
+        job, _ = _make_job(svc)
+        in_flight = MagicMock()
+        in_flight.is_unique_key_active.return_value = True
+        with (
+            patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.nightly_prediction.TaskManager", return_value=in_flight),
+            patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
+            patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            mock_now.return_value.date.return_value = date(2024, 6, 15)
+            result = await job(svc)
+        assert result is None
+        in_flight.submit_task.assert_not_called()
+        mock_dp.assert_not_called()  # 在途探测先于交易日历查询
+        assert svc.marked_dates == []
 
     @pytest.mark.asyncio
     async def test_sync_incomplete_skips_submit(self):
@@ -269,7 +316,10 @@ class TestRunNightlyPrediction:
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
             patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
             patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
-            patch("services.scheduled_jobs.nightly_prediction.TaskManager") as mock_tm,
+            patch(
+                "services.scheduled_jobs.nightly_prediction.TaskManager",
+                return_value=_accepting_task_manager(),
+            ) as mock_tm,
             patch("services.scheduled_jobs.nightly_prediction.logger.warning") as mock_warn,
         ):
             mock_ch.is_auto_update_enabled.return_value = True
@@ -296,7 +346,10 @@ class TestRunNightlyPrediction:
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
             patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
             patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
-            patch("services.scheduled_jobs.nightly_prediction.TaskManager") as mock_tm,
+            patch(
+                "services.scheduled_jobs.nightly_prediction.TaskManager",
+                return_value=_accepting_task_manager(),
+            ) as mock_tm,
             patch("services.scheduled_jobs.nightly_prediction.logger.warning") as mock_warn,
         ):
             mock_ch.is_auto_update_enabled.return_value = True
@@ -388,16 +441,38 @@ class TestNightlyPredictionLogicClosure:
     @pytest.mark.asyncio
     async def test_prediction_logic_with_empty_result(self):
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         runner = AsyncMock(return_value=pd.DataFrame())
         await self._execute_logic(svc, runner, mock_tm)
         # 空结果 → 不标记 done（允许重试）
         assert svc.marked_dates == []
 
     @pytest.mark.asyncio
+    async def test_stale_analysis_date_skips_paid_runner_and_watermark(self):
+        """D8-05: 上下文交易日非今日（行情未同步到今日、回退上一交易日）时——
+
+        付费 AI runner 之前的前置日期门直接失败：不运行 AI、不落库、不写今日完成水位
+        （R21：禁止把旧交易日结果伪装为今日已完成）。
+        """
+        svc = _FakeSvc()
+        mock_tm = _accepting_task_manager()
+        runner = AsyncMock(return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]}))
+        with pytest.raises(TaskIncompleteError) as exc_info:
+            await self._execute_logic(
+                svc,
+                runner,
+                mock_tm,
+                get_strategy_data={"trade_date": "20240613"},
+            )
+        assert isinstance(exc_info.value.description, Message)
+        assert exc_info.value.description.key == "sched_pred_skipped_stale_data"
+        runner.assert_not_awaited()
+        assert svc.marked_dates == []
+
+    @pytest.mark.asyncio
     async def test_prediction_logic_with_results(self):
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]})
         runner = AsyncMock(return_value=result_df)
         mock_rm = MagicMock()
@@ -413,7 +488,7 @@ class TestNightlyPredictionLogicClosure:
         """D05-001: 成功文案与完成标记基于 DAO 的真实落库数（同键去重后 1），
         而非输入候选数（2）——避免「宣称保存 2 条、实际只落 1 条」。"""
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ", "000002.SZ"], "score": [80, 70]})
         runner = AsyncMock(return_value=result_df)
         mock_rm = MagicMock()
@@ -428,7 +503,7 @@ class TestNightlyPredictionLogicClosure:
     async def test_prediction_logic_save_failure_does_not_mark_done(self):
         """D05-001: save_results 抛异常（SQL 失败）时任务失败，不得发成功文案或标记完成。"""
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]})
         runner = AsyncMock(return_value=result_df)
         mock_rm = MagicMock()
@@ -443,7 +518,7 @@ class TestNightlyPredictionLogicClosure:
         """CRITICAL-02 (R21/BT-03): 夜间预测须把执行期 warnings 透传 save_results，
         否则该路径产出的历史记录会被历史回看标为「未记录执行上下文」。"""
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]})
         warning = Message("strategy_ai_risk_check_skipped")
 
@@ -462,7 +537,7 @@ class TestNightlyPredictionLogicClosure:
         """D4-C1/D11-F03: save_results 落库 0 条（预算超限/政策未确认/AI 全失败）→
         抛 TaskIncompleteError（映射 FAILED），不标记完成，允许重试。"""
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         # 非空 df 但全被 ai_status 过滤 → save_results 返回 0
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ai_status": ["budget_exceeded"]})
         runner = AsyncMock(return_value=result_df)
@@ -484,7 +559,7 @@ class TestNightlyPredictionLogicClosure:
         svc = _FakeSvc()
         # D7-3/MINOR-01: 前置条件为当日同步完整成功（与 mock_now 同源）。
         svc._last_update_date = "20240614"
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ai_status": ["budget_unpriced_prompt"]})
 
         async def _runner_unpriced_blocked(context):
@@ -522,7 +597,7 @@ class TestNightlyPredictionLogicClosure:
     async def test_scheduler_stores_i18n_key(self):
         """R.3.1: nightly_prediction 应存储 "strategy_ai_nightly_name" (i18n key) 而非 identifier。"""
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]})
         runner = AsyncMock(return_value=result_df)
         mock_rm = MagicMock()
@@ -538,7 +613,7 @@ class TestNightlyPredictionLogicClosure:
     async def test_nightly_prediction_ai_progress_forwards_message(self):
         """D7(E4): _ai_progress 将 runner 的 Message 透传给 update_progress，不拼接前缀。"""
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]})
 
         async def _runner_with_progress(context):
@@ -557,7 +632,7 @@ class TestNightlyPredictionLogicClosure:
     @pytest.mark.asyncio
     async def test_prediction_logic_no_context_raises(self):
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         runner = AsyncMock(return_value=pd.DataFrame())
         with pytest.raises(RuntimeError) as exc_info:
             await self._execute_logic(svc, runner, mock_tm, get_strategy_data=None)
@@ -572,7 +647,7 @@ class TestNightlyPredictionLogicClosure:
         svc = _FakeSvc()
         # D7-3/MINOR-01: 前置条件为当日同步完整成功（与 mock_now 同源）。
         svc._last_update_date = "20240614"
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         runner = AsyncMock(return_value=pd.DataFrame())
 
         async def _fail_get_strategy_data() -> None:
@@ -609,10 +684,10 @@ class TestNightlyPredictionLogicClosure:
     @pytest.mark.asyncio
     async def test_prediction_logic_no_trade_date_raises(self):
         svc = _FakeSvc()
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]})
         runner = AsyncMock(return_value=result_df)
-        # 非空 context（避免触发 no_context 分支）但缺 trade_date → 应拒绝保存
+        # 非空 context（避免触发 no_context 分支）但缺 trade_date → 应在付费 AI 之前拒绝保存
         with pytest.raises(RuntimeError, match="missing trade_date"):
             await self._execute_logic(
                 svc,
@@ -620,6 +695,8 @@ class TestNightlyPredictionLogicClosure:
                 mock_tm,
                 get_strategy_data={"screening_data": pd.DataFrame({"ts_code": ["000001.SZ"]})},
             )
+        runner.assert_not_awaited()
+        assert svc.marked_dates == []
 
     @pytest.mark.asyncio
     async def test_prediction_calendar_fails_uses_offline_fallback(self):
@@ -629,7 +706,7 @@ class TestNightlyPredictionLogicClosure:
         """
         svc = _FakeSvc()
         job, _ = _make_job(svc)
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         today = date(2024, 6, 12)
         # D7-3/MINOR-01: 前置条件为当日同步完整成功（与 mock_now 同源）。
         svc._last_update_date = "20240612"
@@ -660,7 +737,7 @@ class TestNightlyPredictionLogicClosure:
         """D11-F03: 合法空候选（result_df 为空）经真实 _task_runner 后仍 COMPLETED、progress=1。"""
         svc = _FakeSvc()
         svc._last_update_date = "20240614"
-        mock_tm = MagicMock()
+        mock_tm = _accepting_task_manager()
         runner = AsyncMock(return_value=pd.DataFrame())
         job = build_nightly_prediction_job(runner)
         with (

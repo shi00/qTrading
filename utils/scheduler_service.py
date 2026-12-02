@@ -934,6 +934,10 @@ class SchedulerService:
         一处再触发者；30 秒看门狗即该触发者。每日进程内至多补触发一次
         （``_nightly_catchup_triggered_date``）——预测因无候选/预算超限而"不标记完成、
         允许重试"时，避免看门狗每 30 秒重跑付费 AI 选股。
+
+        D8-05: 该标记只在 job 返回「已被 TaskManager 接纳」的 task_id 后写入；在途实例
+        （同名去重返回 None）直接跳过且不消耗标记——避免 cron 任务运行期间被看门狗误耗尽
+        补偿机会。
         """
         if "nightly_prediction" not in self._registered_jobs:
             return
@@ -948,12 +952,26 @@ class SchedulerService:
             return
         if not self._is_past_nightly_prediction_time():
             return
+        # D8-05: 补偿机会必须在「任务被 TaskManager 正式接纳」后才消耗。
+        # 旧实现在提交前先写 _nightly_catchup_triggered_date，若 20:30 cron 任务仍在运行，
+        # 看门狗先耗尽当日补偿机会、随后命中同名去重返回 None；原 cron 任务稍后失败时
+        # 当日再无补偿（付费预测永久缺失）。改为以 job 返回的 task_id 判定接纳：
+        # - None（同名在途去重 / 准入关闭 / 前置检查未通过）→ 不记录，下个周期重判；
+        # - 非 None（已进入 TaskManager）→ 记录，当日至多一次补偿（进程内状态，重启重置）。
+        # 上界固定为「每日一次补偿」，无需额外退避：补偿任务自身失败后仍需人工重试或次日重跑，
+        # 换取的是绝不出现看门狗 30 秒频率的重复付费 AI 运行。
+        task_id = await self._run_nightly_prediction()
+        if task_id is None:
+            logger.info(
+                "[Scheduler] 夜间预测补偿未被接纳（在途去重或前置检查跳过，%s），不消耗当日补偿机会",
+                today_str,
+            )
+            return
         self._nightly_catchup_triggered_date = today_str
         logger.warning(
             "[Scheduler] 夜间预测未在计划时刻执行且当日数据已就绪（%s），补触发一次（D7-3/MINOR-01）",
             today_str,
         )
-        await self._run_nightly_prediction()
 
     async def _catch_up_missed_updates(self, include_today: bool = False, *, bypass_backoff: bool = False) -> None:
         """D6-1 启动/周期/misfire 补偿：检查自 _last_update_date 以来是否有遗漏交易日并回补。
@@ -1511,8 +1529,10 @@ class SchedulerService:
             logger.warning(
                 "[Scheduler] nightly_prediction job not registered (call SchedulerService.register_job)",
             )
-            return
-        await job_fn(self)
+            return None
+        # D8-05: 透传 job 返回的 task_id（None = 未被 TaskManager 接纳），供看门狗判定
+        # 是否消耗当日补偿机会；cron 路径忽略该返回值。
+        return await job_fn(self)
 
     async def _run_review_backfill(self):
         """D2-4: 调度 T+5 延迟回填 job（review_backfill 注册于 services/scheduled_jobs/review_backfill.py）。"""

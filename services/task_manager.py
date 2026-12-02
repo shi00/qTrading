@@ -596,6 +596,18 @@ class TaskManager:
     def get_task(self, task_id: str) -> AppTask | None:
         return self._tasks.get(task_id)
 
+    def is_unique_key_active(self, unique_key: str) -> bool:
+        """D8-05: 查询某个 ``unique_key`` 当前是否被排队/运行中的任务占位。
+
+        供调度器在提交补偿任务前探测在途实例（如在途则直接跳过、不消耗补偿机会），
+        避免每个看门狗周期打一条「Duplicate task skipped」告警。仅表示占位存在，
+        不代表业务成功；空键恒返回 False。与 ``submit_task`` 共用同一把锁，读取原子。
+        """
+        if not unique_key:
+            return False
+        with self._active_keys_lock:
+            return unique_key in self._active_keys
+
     def submit_task(
         self,
         name: Message | str,
