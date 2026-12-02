@@ -18,17 +18,38 @@ logger = logging.getLogger(__name__)
 # 白名单域名：金融数据相关站点，hostname 以这些域名结尾（含子域名）即放行。
 ALLOWED_DOMAINS: tuple[str, ...] = ("eastmoney.com", "sina.com.cn", "tushare.pro")
 
+# 仅放行 http/https：file://、javascript: 及自定义本地协议可绕过 hostname 白名单唤起本机处理器。
+ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
+
 
 def _is_allowed_domain(url: str) -> bool:
-    """检查 URL 的 hostname 是否在白名单中（子域名也算）。"""
+    """检查 URL 是否为 http/https 且 hostname 在白名单中（子域名也算）。
+
+    放行判定顺序：字符串类型/非空 → 无控制字符与空白 → scheme 白名单 →
+    无内嵌凭据（userinfo）→ hostname 非空 → 尾点归一化与标签完整性 →
+    白名单精确/子域边界匹配。任一环节不通过即拒绝。
+    """
+    if not isinstance(url, str) or not url:
+        return False
+    # urlparse 会静默丢弃部分控制字符（如 \t\r\n），必须在解析前拦截以免解析歧义
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
     try:
-        hostname = urlparse(url).hostname
+        parsed = urlparse(url)
+        if parsed.scheme.lower() not in ALLOWED_SCHEMES:
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        hostname = parsed.hostname
     except Exception as e:
         logger.debug("[MarkdownSafe] urlparse failed: %s", DataSanitizer.sanitize_error(e), exc_info=True)
         return False
     if not hostname:
         return False
-    hostname = hostname.lower()
+    hostname = hostname.lower().rstrip(".")
+    # 拒绝空标签（前导/连续句点）等异常 hostname 形态
+    if not hostname or any(not label for label in hostname.split(".")):
+        return False
     return hostname in ALLOWED_DOMAINS or any(hostname.endswith("." + allowed) for allowed in ALLOWED_DOMAINS)
 
 

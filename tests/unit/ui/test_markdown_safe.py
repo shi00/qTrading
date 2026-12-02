@@ -61,6 +61,75 @@ class TestIsAllowedDomain:
     def test_uppercase_hostname_matched(self):
         assert _is_allowed_domain("https://EASTMONEY.COM/stock") is True
 
+    def test_http_scheme_allowed(self):
+        assert _is_allowed_domain("http://sina.com.cn/news") is True
+
+    def test_uppercase_scheme_allowed(self):
+        assert _is_allowed_domain("HTTPS://SINA.COM.CN/news") is True
+
+    def test_file_scheme_rejected(self):
+        # 文件协议 + 白名单 hostname 不得放行
+        assert _is_allowed_domain("file://sina.com.cn/share/payload") is False
+
+    def test_javascript_scheme_rejected(self):
+        assert _is_allowed_domain("javascript:alert(document.cookie)//sina.com.cn") is False
+
+    def test_custom_scheme_rejected(self):
+        assert _is_allowed_domain("custom-proto://sina.com.cn/payload") is False
+
+    def test_ftp_scheme_rejected(self):
+        assert _is_allowed_domain("ftp://sina.com.cn/file") is False
+
+    def test_protocol_relative_url_rejected(self):
+        assert _is_allowed_domain("//sina.com.cn/news") is False
+
+    def test_userinfo_credentials_rejected(self):
+        assert _is_allowed_domain("https://user:pass@sina.com.cn/news") is False
+
+    def test_username_only_rejected(self):
+        assert _is_allowed_domain("https://attacker@sina.com.cn/news") is False
+
+    def test_trailing_dot_normalized(self):
+        assert _is_allowed_domain("https://sina.com.cn./news") is True
+
+    def test_trailing_dot_lookalike_rejected(self):
+        assert _is_allowed_domain("https://sina.com.cn..evil.com/news") is False
+
+    def test_empty_leading_label_rejected(self):
+        assert _is_allowed_domain("https://.sina.com.cn/news") is False
+
+    def test_subdomain_boundary_rejected(self):
+        # eve.sina.com.cn 合法；sina.com.cn.evil.com 不合法
+        assert _is_allowed_domain("https://eve.sina.com.cn/news") is True
+        assert _is_allowed_domain("https://sina.com.cn.evil.com/news") is False
+
+    def test_nul_control_char_rejected(self):
+        assert _is_allowed_domain("https://sina.com.cn\x00.evil.com/news") is False
+
+    def test_del_control_char_rejected(self):
+        assert _is_allowed_domain("https://sina.com.cn\x7f.evil.com/news") is False
+
+    def test_newline_injected_rejected(self):
+        assert _is_allowed_domain("https://sina.com.cn\n.evil.com/news") is False
+
+    def test_tab_injected_rejected(self):
+        assert _is_allowed_domain("https://sina.com.cn\t.evil.com/news") is False
+
+    def test_leading_whitespace_rejected(self):
+        assert _is_allowed_domain(" https://sina.com.cn/news") is False
+
+    def test_trailing_whitespace_rejected(self):
+        assert _is_allowed_domain("https://sina.com.cn/news ") is False
+
+    def test_unicode_nbsp_rejected(self):
+        assert _is_allowed_domain("https://sina.com.cn\u00a0.evil.com/news") is False
+
+    def test_empty_hostname_rejected(self):
+        assert _is_allowed_domain("https:///news") is False
+
+    def test_percent_encoded_host_rejected(self):
+        assert _is_allowed_domain("https://%73ina.com.cn/news") is False
+
 
 class TestSafeOpenUrl:
     def _make_event(self, url):
@@ -136,6 +205,27 @@ class TestSafeOpenUrl:
             # R16: webbrowser.open 通过 page.run_task 调度，不直接调用
             mock_open.assert_not_called()
             e.control.page.run_task.assert_called_once_with(_open_url_async, url)
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_file_scheme_with_whitelisted_host_not_opened(self, mock_open):
+        e = self._make_event("file://sina.com.cn/share/payload")
+        safe_open_url(e)
+        assert mock_open.call_count == 0
+        assert e.control.page.run_task.call_count == 0
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_userinfo_url_not_opened(self, mock_open):
+        e = self._make_event("https://user:pass@sina.com.cn/news")
+        safe_open_url(e)
+        assert mock_open.call_count == 0
+        assert e.control.page.run_task.call_count == 0
+
+    @patch("ui.components._markdown_safe.webbrowser.open")
+    def test_control_char_url_not_opened(self, mock_open):
+        e = self._make_event("https://sina.com.cn\x00.evil.com/news")
+        safe_open_url(e)
+        assert mock_open.call_count == 0
+        assert e.control.page.run_task.call_count == 0
 
 
 class TestSafeOpenUrlToast:
