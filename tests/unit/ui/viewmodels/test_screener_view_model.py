@@ -2053,6 +2053,105 @@ class TestEgressAckBridge:
         arbiter.end_submit("research_observer")
 
 
+class TestDisposeSettlesPendingAckFutures:
+    """D09-06: dispose 以 fail-closed(False) 结算挂起的运行期确认 Future。
+
+    策略任务由全局 TaskManager 运行（不在 ``_background_tasks`` 内），dispose 仅
+    释放仲裁槽位会让协程永远等待已销毁对话框的点击，持续占用 TaskManager 槽位。
+    """
+
+    @pytest.mark.asyncio
+    async def test_dispose_settles_pending_egress_ack_and_releases_permit(self, vm):
+        task = asyncio.create_task(vm._request_egress_ack("preview", "deepseek"))
+        await asyncio.sleep(0)
+        arbiter = get_decision_arbiter()
+        assert arbiter.owner == vm._runtime_ack_owner("egress")
+
+        vm.dispose()
+
+        assert await asyncio.wait_for(task, timeout=1.0) is False
+        assert vm._egress_ack_future is None
+        assert arbiter.owner is None
+
+    @pytest.mark.asyncio
+    async def test_dispose_settles_pending_unpriced_ack_and_releases_permit(self, vm):
+        task = asyncio.create_task(vm._request_unpriced_ack())
+        await asyncio.sleep(0)
+        arbiter = get_decision_arbiter()
+        assert arbiter.owner == vm._runtime_ack_owner("unpriced")
+
+        vm.dispose()
+
+        assert await asyncio.wait_for(task, timeout=1.0) is False
+        assert vm._unpriced_ack_future is None
+        assert arbiter.owner is None
+
+    @pytest.mark.asyncio
+    async def test_ack_requests_after_dispose_fail_closed_without_arming(self, vm):
+        """dispose 后再请求确认不得重新挂起（state/对话框均已销毁）。"""
+        vm.dispose()
+
+        assert await vm._request_egress_ack("preview", "deepseek") is False
+        assert await vm._request_unpriced_ack() is False
+        assert vm._egress_ack_future is None
+        assert vm._unpriced_ack_future is None
+        assert get_decision_arbiter().owner is None
+
+    def test_settle_helper_keeps_already_done_future_result(self):
+        """已结算 Future 不被 fail-closed 覆盖（dispose 与点击竞态先到为准）。"""
+        from ui.viewmodels.ai_stream_mixin import _settle_ack_future_fail_closed
+
+        loop = asyncio.new_event_loop()
+        try:
+            future = loop.create_future()
+            future.set_result(True)
+            _settle_ack_future_fail_closed(future)
+            assert future.result() is True
+        finally:
+            loop.close()
+
+    def test_settle_skips_non_future_and_closed_loop(self, vm):
+        """非 Future 字段跳过；Future 所属 loop 已关闭时跳过（不投递、不结算）。"""
+        vm._egress_ack_future = object()
+        closed_loop = asyncio.new_event_loop()
+        closed_future = closed_loop.create_future()
+        closed_loop.close()
+        vm._unpriced_ack_future = closed_future
+
+        vm._settle_pending_runtime_ack_futures()
+
+        assert vm._egress_ack_future is None
+        assert vm._unpriced_ack_future is None
+        assert closed_future.done() is False
+
+    def test_settle_without_running_loop_dispatches_to_future_loop(self, vm):
+        """无运行中 loop 时经 call_soon_threadsafe 投递到 Future 所属 loop 结算。"""
+        other_loop = asyncio.new_event_loop()
+        try:
+            future = other_loop.create_future()
+            vm._egress_ack_future = future
+
+            vm._settle_pending_runtime_ack_futures()
+
+            assert vm._egress_ack_future is None
+            other_loop.run_until_complete(asyncio.sleep(0))
+            assert future.done() is True
+            assert future.result() is False
+        finally:
+            other_loop.close()
+
+    def test_settle_skips_future_when_loop_unavailable(self, vm):
+        """Future.get_loop() 抛 RuntimeError（loop 已不可用）时跳过结算。"""
+        broken = MagicMock(spec=asyncio.Future)
+        broken.done.return_value = False
+        broken.get_loop.side_effect = RuntimeError("loop gone")
+        vm._egress_ack_future = broken
+
+        vm._settle_pending_runtime_ack_futures()
+
+        assert vm._egress_ack_future is None
+
+
 # --- UIR-F07-001: 运行配置在提交时刻冻结（提交后编辑不得影响已提交任务）---
 
 
