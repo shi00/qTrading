@@ -62,6 +62,22 @@ _RUNTIME_EGRESS_DECISION_ID = "runtime-egress-ack"
 _RUNTIME_UNPRICED_DECISION_ID = "runtime-unpriced-ack"
 
 
+def _settle_ack_future_fail_closed(future: asyncio.Future) -> None:
+    """D09-06: 以 fail-closed（``False``）结算待决确认 Future。
+
+    跨线程经 ``loop.call_soon_threadsafe`` 投递后可能已由 View 点击并发结算，
+    因此回调内复查 ``done()`` 并容忍 ``InvalidStateError``（先到结果为准）。
+    """
+
+    if future.done():
+        return
+    try:
+        future.set_result(False)
+    except asyncio.InvalidStateError:
+        # 并发 resolve 已结算（dispose 与点击竞态）：保留先到结果，不覆盖。
+        return
+
+
 def _build_ai_failed_banner_message(result_df: pd.DataFrame | None) -> Message | None:
     """UX-02: 整批 AI 分析失败占比超阈值时产出结果页横幅 Message (仅产 i18n key)。
 
@@ -589,6 +605,40 @@ class AIStreamMixin:
         arbiter.end_submit(self._runtime_ack_owner("egress"))
         arbiter.end_submit(self._runtime_ack_owner("unpriced"))
 
+    def _settle_pending_runtime_ack_futures(self) -> None:
+        """D09-06: dispose 时以 fail-closed（``False``）结算并清空两个待决确认 Future。
+
+        选股任务由全局 ``TaskManager`` 运行（不在 ``_background_tasks`` 内），
+        可能正挂起在 ``await _egress_ack_future`` / ``await _unpriced_ack_future``。
+        仅释放仲裁槽位而不结算会让该协程永远等待已销毁对话框的点击，持续占用
+        ``TaskManager`` 槽位直至进程退出。此处先置空字段再结算，等待方 ``finally``
+        因身份不匹配跳过许可释放（许可由 ``_release_runtime_ack_permits`` 统一释放）。
+        不无条件取消策略任务：避免误伤无需确认的后台在途任务。
+        """
+
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        for attr in ("_egress_ack_future", "_unpriced_ack_future"):
+            future = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if not isinstance(future, asyncio.Future) or future.done():
+                continue
+            try:
+                loop = future.get_loop()
+            except RuntimeError:
+                continue
+            if loop.is_closed():
+                continue
+            if loop is running_loop:
+                _settle_ack_future_fail_closed(future)
+                continue
+            try:
+                loop.call_soon_threadsafe(_settle_ack_future_fail_closed, future)
+            except RuntimeError:
+                logger.debug("[ScreenerVM] dispose ack settle skipped (loop closed)", exc_info=True)
+
     async def _request_egress_ack(self, preview: str, provider: str) -> bool:
         """SEC-01 gap3: 运行时 AI 外发确认桥接（由策略层经 context 注入回调调用）。
 
@@ -602,6 +652,10 @@ class AIStreamMixin:
 
         CancelledError 直接传播（R2：调取方/停机路径需要感知取消，不能吞没）。
         """
+        # D09-06: dispose 后不再新建待决确认（对话框已销毁、state 已冻结），
+        # 直接 fail-closed，避免策略协程在销毁后再次永久挂起。
+        if self._disposed:
+            return False
         arbiter = get_decision_arbiter()
         owner = self._runtime_ack_owner("egress")
         # 若上一个确认尚未结算（异常路径残留），先按拒绝关闭并释放其许可。
@@ -652,6 +706,9 @@ class AIStreamMixin:
 
         R2：CancelledError 直接传播（不吞没）。
         """
+        # D09-06: dispose 后不再新建待决确认，直接 fail-closed（同 _request_egress_ack）。
+        if self._disposed:
+            return False
         arbiter = get_decision_arbiter()
         owner = self._runtime_ack_owner("unpriced")
         prev = self._unpriced_ack_future

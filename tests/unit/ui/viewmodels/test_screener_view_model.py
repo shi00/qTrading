@@ -2053,6 +2053,51 @@ class TestEgressAckBridge:
         arbiter.end_submit("research_observer")
 
 
+class TestDisposeSettlesPendingAckFutures:
+    """D09-06: dispose 以 fail-closed(False) 结算挂起的运行期确认 Future。
+
+    策略任务由全局 TaskManager 运行（不在 ``_background_tasks`` 内），dispose 仅
+    释放仲裁槽位会让协程永远等待已销毁对话框的点击，持续占用 TaskManager 槽位。
+    """
+
+    @pytest.mark.asyncio
+    async def test_dispose_settles_pending_egress_ack_and_releases_permit(self, vm):
+        task = asyncio.create_task(vm._request_egress_ack("preview", "deepseek"))
+        await asyncio.sleep(0)
+        arbiter = get_decision_arbiter()
+        assert arbiter.owner == vm._runtime_ack_owner("egress")
+
+        vm.dispose()
+
+        assert await asyncio.wait_for(task, timeout=1.0) is False
+        assert vm._egress_ack_future is None
+        assert arbiter.owner is None
+
+    @pytest.mark.asyncio
+    async def test_dispose_settles_pending_unpriced_ack_and_releases_permit(self, vm):
+        task = asyncio.create_task(vm._request_unpriced_ack())
+        await asyncio.sleep(0)
+        arbiter = get_decision_arbiter()
+        assert arbiter.owner == vm._runtime_ack_owner("unpriced")
+
+        vm.dispose()
+
+        assert await asyncio.wait_for(task, timeout=1.0) is False
+        assert vm._unpriced_ack_future is None
+        assert arbiter.owner is None
+
+    @pytest.mark.asyncio
+    async def test_ack_requests_after_dispose_fail_closed_without_arming(self, vm):
+        """dispose 后再请求确认不得重新挂起（state/对话框均已销毁）。"""
+        vm.dispose()
+
+        assert await vm._request_egress_ack("preview", "deepseek") is False
+        assert await vm._request_unpriced_ack() is False
+        assert vm._egress_ack_future is None
+        assert vm._unpriced_ack_future is None
+        assert get_decision_arbiter().owner is None
+
+
 # --- UIR-F07-001: 运行配置在提交时刻冻结（提交后编辑不得影响已提交任务）---
 
 
