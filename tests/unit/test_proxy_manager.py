@@ -264,6 +264,91 @@ class TestProxyManagerShouldBypassProxy:
         assert ProxyManager.should_bypass_proxy("localhost") is True
 
 
+class TestProxyManagerShouldBypassProxySemantics:
+    """D8-03：NO_PROXY 标准语义（前导点 / 通配 / 端口 / IPv6 / 大小写 / 尾点）。"""
+
+    def setup_method(self):
+        ProxyManager._reset_singleton()
+
+    @staticmethod
+    def _set_domains(*domains: str) -> None:
+        ProxyManager._no_proxy_domains = set(domains)
+        ProxyManager._initialized = True
+
+    def test_leading_dot_rule_matches_root_and_subdomain(self):
+        self._set_domains(".sina.com.cn")
+        assert ProxyManager.should_bypass_proxy("sina.com.cn") is True
+        assert ProxyManager.should_bypass_proxy("money.finance.sina.com.cn") is True
+
+    def test_leading_dot_rule_excludes_suffix_lookalike(self):
+        self._set_domains(".sina.com.cn")
+        assert ProxyManager.should_bypass_proxy("notsina.com.cn") is False
+
+    def test_leading_dot_rule_matches_normal_subdomain(self):
+        self._set_domains(".sina.com.cn")
+        assert ProxyManager.should_bypass_proxy("eve.sina.com.cn") is True
+
+    def test_wildcard_prefix_rule(self):
+        self._set_domains("*.tushare.pro")
+        assert ProxyManager.should_bypass_proxy("tushare.pro") is True
+        assert ProxyManager.should_bypass_proxy("api.tushare.pro") is True
+        assert ProxyManager.should_bypass_proxy("badtushare.pro") is False
+
+    def test_global_wildcard_bypasses_everything(self):
+        self._set_domains("*")
+        assert ProxyManager.should_bypass_proxy("example.com") is True
+        assert ProxyManager.should_bypass_proxy("1.2.3.4") is True
+
+    def test_case_insensitive_and_trailing_dot(self):
+        self._set_domains(".Sina.com.cn")
+        assert ProxyManager.should_bypass_proxy("Money.Sina.Com.Cn") is True
+        assert ProxyManager.should_bypass_proxy("money.sina.com.cn.") is True
+
+    def test_full_url_target_extracts_host(self):
+        self._set_domains(".sina.com.cn")
+        assert ProxyManager.should_bypass_proxy("https://money.finance.sina.com.cn/quote?a=1") is True
+        assert ProxyManager.should_bypass_proxy("https://www.example.com/x") is False
+
+    def test_rule_with_port_requires_matching_port(self):
+        self._set_domains("sina.com.cn:443")
+        assert ProxyManager.should_bypass_proxy("sina.com.cn:443") is True
+        assert ProxyManager.should_bypass_proxy("sina.com.cn:8080") is False
+        # 端口未知时不误匹配带端口规则
+        assert ProxyManager.should_bypass_proxy("sina.com.cn") is False
+        assert ProxyManager.should_bypass_proxy("sina.com.cn", port=443) is True
+        assert ProxyManager.should_bypass_proxy("sina.com.cn", port=8080) is False
+
+    def test_full_url_default_port_matches_port_rule(self):
+        self._set_domains("sina.com.cn:443")
+        assert ProxyManager.should_bypass_proxy("https://sina.com.cn/x") is True
+        assert ProxyManager.should_bypass_proxy("http://sina.com.cn/x") is False
+
+    def test_rule_without_port_ignores_request_port(self):
+        self._set_domains("sina.com.cn")
+        assert ProxyManager.should_bypass_proxy("sina.com.cn:8080") is True
+        assert ProxyManager.should_bypass_proxy("sina.com.cn", port=443) is True
+
+    def test_ipv6_with_port(self):
+        self._set_domains("[::1]:8080")
+        assert ProxyManager.should_bypass_proxy("[::1]:8080") is True
+        assert ProxyManager.should_bypass_proxy("[::1]:9090") is False
+        assert ProxyManager.should_bypass_proxy("[::1]") is False
+        assert ProxyManager.should_bypass_proxy("http://[::1]:8080/path") is True
+
+    def test_bare_ipv6_without_port(self):
+        self._set_domains("::1")
+        assert ProxyManager.should_bypass_proxy("::1") is True
+        assert ProxyManager.should_bypass_proxy("[::1]") is True
+
+    def test_rule_with_surrounding_whitespace(self):
+        self._set_domains("  .sina.com.cn  ")
+        assert ProxyManager.should_bypass_proxy("money.sina.com.cn") is True
+
+    def test_empty_rule_set(self):
+        self._set_domains()
+        assert ProxyManager.should_bypass_proxy("sina.com.cn") is False
+
+
 class TestProxyManagerGetHttpxProxyConfig:
     def test_no_proxy_env_returns_empty(self):
         ProxyManager._no_proxy_domains = set()
