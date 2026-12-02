@@ -7,16 +7,19 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
 from core.agent_types import AgentServiceError, MCPBudgetProfile
 from mcp.shared.message import SessionMessage
+from services.agent_service import mcp_stdio_transport
 from services.agent_service.mcp_budget import MCPBudgetExceeded, MCPBudgetGuard
 from services.agent_service.mcp_stdio_transport import _BudgetedLineReader
 
 _IDENTITY = "svc-stdio@1"
 _ECHO_RESPONSE = b'{"jsonrpc":"2.0","id":1,"result":{}}\n'
+_DEEP_JSON = b'{"a":' * 200 + b"null" + b"}" * 200
 
 
 def _budget(**overrides: int | None) -> MCPBudgetProfile:
@@ -101,6 +104,43 @@ class TestLineAssembly:
         reader, _guard = _reader()
 
         messages = reader.feed(b"not-json\n" + _ECHO_RESPONSE)
+
+        assert len(messages) == 2
+        assert isinstance(messages[0], Exception)
+        assert isinstance(messages[1], SessionMessage)
+
+
+class TestLineBoundaryReset:
+    """D07-01：上一行未闭合的引号不得污染下一行的结构深度判定。"""
+
+    def test_quote_in_previous_line_cannot_hide_later_deep_json(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        reader, _guard = _reader(receive_bytes=10_000, structure_depth=8)
+        parsed: list[str] = []
+        adapter = SimpleNamespace(validate_json=lambda text, by_name=False: parsed.append(text))
+        monkeypatch.setattr(mcp_stdio_transport, "types", SimpleNamespace(jsonrpc_message_adapter=adapter))
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            reader.feed(b'"\n' + _DEEP_JSON + b"\n")
+
+        assert exc.value.family == "structure_depth"
+        # 拒绝发生在切行/解析之前：非法行从未送入 validate_json。
+        assert parsed == []
+
+    def test_quote_line_across_chunks_does_not_pollute_following_line(self) -> None:
+        reader, _guard = _reader(receive_bytes=10_000, structure_depth=8)
+
+        assert reader.feed(b'"') == []
+        # 换行补全非法行：该行以异常值返回，但仍必须复位扫描器。
+        assert isinstance(reader.feed(b"\n")[0], Exception)
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            reader.feed(_DEEP_JSON + b"\n")
+
+        assert exc.value.family == "structure_depth"
+
+    def test_invalid_quote_line_does_not_block_normal_frame(self) -> None:
+        reader, _guard = _reader(receive_bytes=1000, structure_depth=8)
+
+        messages = reader.feed(b'"\n' + _ECHO_RESPONSE)
 
         assert len(messages) == 2
         assert isinstance(messages[0], Exception)

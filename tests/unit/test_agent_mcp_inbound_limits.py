@@ -209,6 +209,119 @@ class TestPreParseLimits:
         assert stream.yielded == 1
 
 
+def _deep_json(depth: int) -> bytes:
+    """构造 ``depth`` 层嵌套的合法 JSON 文档。"""
+
+    return b'{"a":' * depth + b"null" + b"}" * depth
+
+
+_SSE_HEADERS = {"content-type": "text/event-stream"}
+
+
+class TestSseStructureDepth:
+    """D07-01：SSE 只计 ``data:`` 载荷，注释/字段行与事件边界不得污染深度判定。"""
+
+    async def test_comment_quote_cannot_hide_deep_json_event(self) -> None:
+        """注释行里的未闭合引号不得让后续事件的深层 JSON 逃过扫描。"""
+
+        body = _ChunkedBody([b': "\n', b"data: " + _deep_json(200) + b"\n\n"])
+        client, diagnostics = _client(
+            body, guard=_guard(receive_bytes=100_000, structure_depth=8), headers=_SSE_HEADERS
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+        assert len(body.pulled) == 2
+        # 拒绝发生在解析之前（不是 JSONDecodeError/ValidationError）。
+        assert not isinstance(exc.value, ValueError)
+        assert diagnostics.protocol_errors == []
+
+    async def test_event_boundary_resets_after_unterminated_data_string(self) -> None:
+        """上一事件 data 载荷中的未闭合引号，不得污染下一事件的深度判定。"""
+
+        body = _ChunkedBody([b'data: "\n\n', b"data: " + _deep_json(200) + b"\n\n"])
+        client, _diagnostics = _client(
+            body, guard=_guard(receive_bytes=100_000, structure_depth=8), headers=_SSE_HEADERS
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+
+    async def test_depth_accumulates_across_data_lines_within_one_event(self) -> None:
+        """事件内多行 data 会被 SDK 拼接为同一载荷：深度必须连续累计。"""
+
+        body = _ChunkedBody(
+            [
+                b'data: {"a":{"b":\n',
+                b'data: {"c":{"d":1}}\n',
+                b"\n",
+            ]
+        )
+        client, _diagnostics = _client(body, guard=_guard(receive_bytes=1000, structure_depth=3), headers=_SSE_HEADERS)
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+
+    async def test_normal_sse_is_delivered_without_false_positive(self) -> None:
+        """注释、event/id/retry 字段与字符串内的括号都不得触发误报。"""
+
+        frames = [
+            b": keep-alive {{{{{{\n",
+            b"event: message\n",
+            b"id: 1\n",
+            b"retry: 1000\n",
+            b'data: {"jsonrpc":"2.0","id":1,"result":{"text":"[[[[{{{{"}}\n',
+            b"\n",
+        ]
+        body = _ChunkedBody(list(frames))
+        client, _diagnostics = _client(body, guard=_guard(receive_bytes=1000, structure_depth=4), headers=_SSE_HEADERS)
+
+        async with client:
+            response = await client.get(_URL)
+            payload = await response.aread()
+
+        assert payload == b"".join(frames)
+
+    async def test_comment_line_with_cr_terminator_cannot_swallow_data(self) -> None:
+        """``\\r`` 也是合法行终止符：它后面的 ``data:`` 必须仍被扫描。"""
+
+        body = _ChunkedBody([b": ignore\rdata: " + _deep_json(200) + b"\r\r"])
+        client, _diagnostics = _client(
+            body, guard=_guard(receive_bytes=100_000, structure_depth=8), headers=_SSE_HEADERS
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+
+    async def test_json_content_type_with_sse_parameter_is_still_scanned_as_json(self) -> None:
+        """媒体类型按分号前精确判定，参数里出现 ``text/event-stream`` 不得改走 SSE 扫描。"""
+
+        body = _ChunkedBody([_deep_json(200)])
+        client, _diagnostics = _client(
+            body,
+            guard=_guard(receive_bytes=100_000, structure_depth=8),
+            headers={"content-type": "application/json; x=text/event-stream"},
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+
+
 def _identity() -> MCPServiceIdentity:
     return MCPServiceIdentity(service_id="svc-local-fs", config_version=1)
 

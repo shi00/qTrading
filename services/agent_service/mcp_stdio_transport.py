@@ -13,11 +13,13 @@
 :meth:`_BudgetedLineReader.feed` 对每个到达的字节块依次执行：
 
 1. ``guard.receive_bytes(len(chunk))`` —— 超限立即抛 ``MCPBudgetExceeded``，该块不进入缓冲区；
-2. ``guard.structure_depth(scanner.feed(chunk))`` —— 超限同样立即抛出；
+2. ``guard.structure_depth(scanner.feed(segment))`` —— 按 ``\n`` 分段判定，超限同样立即抛出；
 3. 通过后才并入缓冲区、按 ``\n`` 切行、解码并解析。
 
 因此超限帧的完整消息对象从未被构造，缓冲区上界也由 ``receive_bytes`` 保证。
-深度扫描器复用 :class:`JsonDepthScanner`（增量、字符串内括号与转义不计），跨块连续。
+深度扫描器复用 :class:`JsonDepthScanner`（增量、字符串内括号与转义不计）：同一行跨块
+连续，**每遇换行立即复位**——上一行未闭合的字符串/转义不得污染下一条 JSON-RPC 消息
+（D07-01）。
 
 超限后的失败语义（fail-closed，不得宣称以原异常类型抵达调用方）
 ----------------------------------------------------------------
@@ -96,7 +98,7 @@ class _BudgetedLineReader:
 
         # 1/2：限额先于切行与解析——超限块不进入缓冲区，消息对象从未被构造。
         self._guard.receive_bytes(len(chunk))
-        self._guard.structure_depth(self._scanner.feed(chunk))
+        self._scan_lines(chunk)
         self._buffer += chunk
         messages: list[SessionMessage | Exception] = []
         while True:
@@ -106,6 +108,23 @@ class _BudgetedLineReader:
             line = self._buffer[:index]
             self._buffer = self._buffer[index + 1 :]
             messages.append(self._parse_line(line))
+
+    def _scan_lines(self, chunk: bytes) -> None:
+        """按 ``\\n`` 分段判定结构深度，每遇换行复位扫描器。
+
+        行边界复位是本传输的合同：上一行未闭合的引号/转义若延续到下一行，后续深层
+        JSON 的括号会被当作字符串内容而不计入 ``structure_depth``（D07-01）。
+        """
+
+        start = 0
+        while True:
+            index = chunk.find(b"\n", start)
+            if index < 0:
+                self._guard.structure_depth(self._scanner.feed(chunk[start:]))
+                return
+            self._guard.structure_depth(self._scanner.feed(chunk[start:index]))
+            self._scanner.reset()
+            start = index + 1
 
     def _parse_line(self, line: bytes) -> SessionMessage | Exception:
         """与 SDK ``_parse_line`` 同语义：解析失败以异常值返回，不抛出。"""

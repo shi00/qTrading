@@ -201,6 +201,10 @@ class JsonDepthScanner:
 
     字节级扫描是安全的：UTF-8 多字节序列的续字节均 ≥ 0x80，不会与
     ``"`` ``\\`` ``{`` ``}`` ``[`` ``]`` 的 ASCII 码冲突。
+
+    扫描器在一条连接内复用，故**必须在帧/事件边界调用 :meth:`reset`**：未闭合的
+    字符串或转义状态若跨边界延续，会吞掉后续文档的全部括号，使深度限额失效
+    （D07-01）。
     """
 
     _QUOTE = 0x22
@@ -222,9 +226,17 @@ class JsonDepthScanner:
 
     @property
     def max_depth(self) -> int:
-        """自构造以来观测到的最大嵌套层数。"""
+        """自上次 :meth:`reset` 以来观测到的最大嵌套层数。"""
 
         return self._max_depth
+
+    def reset(self) -> None:
+        """复位到初始状态（含 ``max_depth``），用于帧/行/SSE 事件等边界。"""
+
+        self._depth = 0
+        self._max_depth = 0
+        self._in_string = False
+        self._escaped = False
 
     def feed(self, data: bytes) -> int:
         """消费一段字节，返回更新后的最大嵌套层数。"""
