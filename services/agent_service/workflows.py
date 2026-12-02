@@ -1720,6 +1720,14 @@ LeafPreflight = Callable[[PlanNodeSpec], str | None]
 """
 
 
+def _leaf_preflight_reason(binding: ActualInputBinding, node: PlanNodeSpec) -> str | None:
+    """绑定未覆盖该节点即必败：在认领前阻断，避免占用并发槽位（D07-06）。"""
+
+    if binding.leaf(node.node_id) is None:
+        return f"actual_input_binding_incomplete:{node.node_id}"
+    return None
+
+
 async def _default_wait_first(handles: tuple[WorkflowHandleAsync[Any], ...]) -> WorkflowHandleAsync[Any]:
     """默认批量等待：DBOS 原生开源实现（``suspend=False``，禁用商业版挂起）。"""
 
@@ -2221,12 +2229,6 @@ async def run_research_workflow(payload: dict[str, Any]) -> dict[str, Any]:
         leases[node.node_id] = lease
         return None
 
-    def preflight_leaf(node: PlanNodeSpec) -> str | None:
-        # 绑定未覆盖该节点即必败：在认领前阻断，避免占用并发槽位（D07-06）。
-        if binding.leaf(node.node_id) is None:
-            return f"actual_input_binding_incomplete:{node.node_id}"
-        return None
-
     async def release_leaf(node: PlanNodeSpec, exit_verified: bool) -> None:
         lease = leases.pop(node.node_id, None)
         if lease is None:
@@ -2249,7 +2251,7 @@ async def run_research_workflow(payload: dict[str, Any]) -> dict[str, Any]:
         preserved=decoded.preserved,
         manifest=admission.manifest,
         preserved_expected=admission.preserved_expected,
-        preflight_leaf=preflight_leaf,
+        preflight_leaf=lambda node: _leaf_preflight_reason(binding, node),
         claim_leaf=claim_leaf,
         release_leaf=release_leaf,
         drain_answers=drain_answers,

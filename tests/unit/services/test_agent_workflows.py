@@ -50,6 +50,7 @@ from services.agent_service.workflows import (
     PlanAdmission,
     PlanRunSummary,
     TerminalStateDaoRegistry,
+    _leaf_preflight_reason,
     _leaf_step_evidence,
     _terminal_outcome,
     _default_wait_first,
@@ -1577,6 +1578,13 @@ def test_drive_claims_and_releases_each_leaf_once_on_normal_path() -> None:
     assert claimed == ["a", "b"]
     assert releases == [("a", True), ("b", True)]
     assert summary.succeeded == ("a", "b")
+
+
+def test_leaf_preflight_reason_matches_binding_coverage() -> None:
+    """绑定未覆盖的节点在认领前给出必败原因；已覆盖节点返回 None（D07-06）。"""
+    binding = _binding(_plan(_node("a")))
+    assert _leaf_preflight_reason(binding, _node("a")) is None
+    assert _leaf_preflight_reason(binding, _node("c")) == "actual_input_binding_incomplete:c"
 
 
 def test_ticket_gate_registry_requires_install() -> None:
