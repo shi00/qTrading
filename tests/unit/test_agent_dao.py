@@ -86,6 +86,21 @@ class TestAgentDaoEngineGuard:
             await dao._read_db_select(sa.select(sa.literal(1)))
         assert "AgentDao" in str(excinfo.value)
 
+    @pytest.mark.asyncio
+    async def test_read_cleanup_content_manifest_disposed_rejected_without_db_calls(self):
+        # D07-08：read_cleanup_content_manifest 与其他公开 async 方法一致，
+        # 引擎已释放时入口即拒绝（R5），不得先建立连接再返回空清单。
+        engine = MagicMock(spec=AsyncEngine)
+        engine_provider.set_engine(engine)
+        engine_provider.mark_disposed(True)
+        try:
+            with pytest.raises(EngineDisposedError, match="Engine disposed") as excinfo:
+                await AgentDao(engine).read_cleanup_content_manifest("u1", "job-1")
+            assert "AgentDao" in str(excinfo.value)
+            engine.connect.assert_not_called()
+        finally:
+            engine_provider.reset_engine_provider()
+
 
 def _batch_engine(marker_row: object | None) -> tuple[MagicMock, MagicMock]:
     """engine.begin() 风格的假引擎：select 返回指定 marker 行，记录 conn 调用。"""
