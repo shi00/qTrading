@@ -1333,10 +1333,12 @@ class TaskManager:
             from services import task_rebuild  # noqa: F401  # (LIFE-01) side-effect: register built-in retryable factories
 
             await cache.write_db(
-                "UPDATE task_history SET status = $1, description = $2 WHERE status IN ('RUNNING', 'QUEUED')",
+                "UPDATE task_history SET status = $1, description = $2, "
+                "completed_at = COALESCE(completed_at, $3) WHERE status IN ('RUNNING', 'QUEUED')",
                 (
                     TaskStatus.INTERRUPTED.value,
                     _serialize_msg_field(Message("task_interrupted_desc")),
+                    to_utc_for_db(get_now()),
                 ),
             )
 
@@ -1388,8 +1390,9 @@ class TaskManager:
             # H1 举一反三 fix: 与 completed_at (UTC tz-naive) 时区一致，避免 8 小时偏差
             cutoff_date = cast(datetime.datetime, to_utc_for_db(get_now() - datetime.timedelta(days=30)))
             # review03-C12: 清理失败可容忍（不阻断 init_db）——显式打开吞错，_write_db 内部有 warning 日志
+            # D08-10: completed_at 为 NULL 的历史行永不命中，按 created_at 兜底。
             await cache.write_db(
-                "DELETE FROM task_history WHERE completed_at < $1",
+                "DELETE FROM task_history WHERE COALESCE(completed_at, created_at) < $1",
                 (cutoff_date,),
                 suppress_errors=True,
             )
