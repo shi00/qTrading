@@ -2704,6 +2704,7 @@
     "tab_backtest_results": "回测结果",
     "failover_confirm_delete": "确定删除该供应商吗？",
     "ai_failover_missing_credential": "备用供应商 {provider} 未配置专属 API Key，已拒绝发送请求。请为该供应商单独配置凭证。",
+    "ai_failover_missing_api_version": "供应商 {provider} 未配置 API 版本（api_version），已拒绝路由该模型。请为该供应商补充 API 版本配置。",
     "report_strategy": "策略",
     "report_run_id": "运行ID",
     "report_backtest_range": "回测区间",

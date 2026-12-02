@@ -1073,12 +1073,31 @@ class TestAIServiceBuildLiteLLMParamsAzure:
             "api_key": "key",
             "base_url": "http://custom.azure.com",
             "azure_resource_name": "",
+            "api_version": "2024-02-01",
         }
         params = AIService._build_litellm_params(
             llm_config=llm_config,
             messages=[{"role": "user", "content": "hi"}],
         )
         assert params["api_base"] == "http://custom.azure.com"
+
+    def test_azure_missing_api_version_raises(self):
+        """R21: Azure 连接缺 api_version 视为配置错误，不静默填默认版本。"""
+        from core.errors import AIConfigError
+
+        llm_config = {
+            "provider": "azure",
+            "model": "mydeploy",
+            "api_key": "key",
+            "azure_resource_name": "myresource",
+            "base_url": "",
+        }
+        with pytest.raises(AIConfigError) as exc_info:
+            AIService._build_litellm_params(
+                llm_config=llm_config,
+                messages=[{"role": "user", "content": "hi"}],
+            )
+        assert exc_info.value.to_error_info()["message_key"] == "ai_failover_missing_api_version"
 
 
 class TestAIServiceBuildLiteLLMParamsProviderPrefix:
