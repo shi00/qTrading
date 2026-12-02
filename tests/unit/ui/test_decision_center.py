@@ -1095,6 +1095,31 @@ def test_center_shell_callbacks_cover_all_actions(
     assert vm.state.submitting_decision_id is None or vm.state.submitting_decision_id == "d-auth"
 
 
+def test_stale_center_action_reports_expired_without_bypassing_arbitration(
+    monkeypatch: Any, mock_i18n_state: Any, mock_app_colors_state: Any
+) -> None:
+    """决定移出待处理列表后点击旧面板按钮：只上报过期，不绕过仲裁执行动作（D09-04）。"""
+
+    service = _FakeService(facts=(_fact("d-auth", decision_kind="tool_permission", question_payload=_auth_payload()),))
+    env = _mount_layout(monkeypatch, service)
+    vm = vm_mod._shared_vm
+    assert isinstance(vm, DecisionCenterViewModel)
+    _run(vm.refresh())
+    panel = _open_center(env)
+
+    # 该决定已移出待处理列表（item 不再存在）
+    service.facts = ()
+    _run(vm.refresh())
+    assert vm.state.item_by_id("d-auth") is None
+    env["page"].run_task.reset_mock()
+
+    _click(_buttons(panel)["agent_decision_allow"])
+
+    names = [getattr(call.args[0], "__name__", "") for call in env["page"].run_task.call_args_list if call.args]
+    assert "_run_action" not in names, "过期决定不得绕过单槽/模态仲裁执行"
+    assert vm.state.notice_key == vm_mod.NOTICE_STALE
+
+
 def test_pending_reminder_locate_returns_to_source_session(
     monkeypatch: Any, mock_i18n_state: Any, mock_app_colors_state: Any
 ) -> None:

@@ -173,6 +173,9 @@ def submit_arbitrated_action(
     意向）。返回 ``None`` 表示已受理（完成后释放仲裁）；返回 i18n key 表示拒绝。
     """
 
+    if page is None:
+        return REFUSAL_BUSY  # 无页面可调度：不占槽直接拒绝，避免占槽后无法释放
+
     arbiter = get_decision_arbiter()
     refusal = arbiter.begin_submit(
         owner,
@@ -192,7 +195,12 @@ def submit_arbitrated_action(
         finally:
             arbiter.end_submit(owner)
 
-    page.run_task(_run_action)
+    try:
+        page.run_task(_run_action)
+    except BaseException:
+        # 调度失败时任务不会启动，finally 不执行；此处释放槽位，避免全局永久死锁。
+        arbiter.end_submit(owner)
+        raise
     return None
 
 
