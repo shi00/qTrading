@@ -300,6 +300,32 @@ class TestConnect:
         assert manager.residue_retries == 1
 
 
+class _IdentityAwareManager(_Manager):
+    """按身份记录存活会话，模拟某服务子进程自行退出后管理器的现状。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.live: set[str] = set()
+
+    async def connect(self, identity: MCPServiceIdentity) -> None:
+        self.connect_calls += 1
+        self.live.add(identity.stable_key())
+
+    async def disconnect(self, identity: MCPServiceIdentity) -> None:
+        self.disconnect_calls += 1
+        if self.disconnect_error is not None:
+            raise self.disconnect_error
+        self.live.discard(identity.stable_key())
+
+    def is_connected(self, identity: MCPServiceIdentity) -> bool:
+        return identity.stable_key() in self.live
+
+    def frozen_catalog(self, identity: MCPServiceIdentity) -> tuple[MCPToolDescriptor, ...]:
+        if not self.is_connected(identity):
+            raise AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "not connected", identity.stable_key())
+        return self.catalog
+
+
 class TestActiveIdentity:
     async def test_zero_connected_returns_none(self) -> None:
         lifecycle, _, _ = await _lifecycle()
@@ -313,6 +339,21 @@ class TestActiveIdentity:
 
         assert lifecycle.active_identity() is None
         assert len(lifecycle.connected_identities()) == 2
+
+    async def test_lost_identity_is_dropped_from_lifecycle_view(self) -> None:
+        other = MCPServiceIdentity(service_id="svc-other", config_version=1)
+        manager = _IdentityAwareManager()
+        lifecycle, manager, _ = await _lifecycle(manager, configs=(_config(), _config(other)))
+        await lifecycle.connect(_IDENTITY, approved_tools=["search"], test_receipt=_receipt(manager))
+        await lifecycle.connect(other, approved_tools=["search"], test_receipt=_receipt(manager, _config(other)))
+
+        manager.live.discard(_IDENTITY.stable_key())  # 子进程自行退出：管理器已摘除该会话
+
+        assert lifecycle.is_connected(_IDENTITY) is False
+        assert lifecycle.active_identity() == other
+        assert lifecycle.connected_identities() == (other,)
+        assert lifecycle.tool_sets(_IDENTITY) is None
+        assert _IDENTITY.stable_key() not in lifecycle._grant_cache
 
 
 class TestDisconnect:

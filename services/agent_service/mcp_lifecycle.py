@@ -384,19 +384,20 @@ class MCPServiceLifecycle:
     def is_connected(self, identity: MCPServiceIdentity) -> bool:
         """本进程是否经显式启连建立了该连接（不含管理器的外部登记）。"""
 
-        return identity.stable_key() in self._connected and self._manager.is_connected(identity)
+        return identity.stable_key() in self._live_connected()
 
     def active_identity(self) -> MCPServiceIdentity | None:
         """当前唯一已连接服务；0 个或多个均返回 ``None``（不猜、不随机挑选）。"""
 
-        if len(self._connected) != 1:
+        live = self._live_connected()
+        if len(live) != 1:
             return None
-        return next(iter(self._connected.values()))
+        return next(iter(live.values()))
 
     def connected_identities(self) -> tuple[MCPServiceIdentity, ...]:
         """本进程经显式启连建立的连接（关闭链逐个断开用）。"""
 
-        return tuple(sorted(self._connected.values(), key=lambda item: item.stable_key()))
+        return tuple(sorted(self._live_connected().values(), key=lambda item: item.stable_key()))
 
     def tool_sets(self, identity: MCPServiceIdentity) -> MCPToolSets | None:
         """本次运行可用的工具三集合；未连接/无授权/目录漂移一律 ``None``（零工具）。"""
@@ -416,6 +417,21 @@ class MCPServiceLifecycle:
         return MCPToolSets.from_grant(grant)
 
     # -- 内部 ---------------------------------------------------------------
+
+    def _live_connected(self) -> dict[str, MCPServiceIdentity]:
+        """仍由共享管理器登记的连接；顺带清理已失联条目及其授权缓存。
+
+        子进程自行退出时管理器在同步段摘除会话（``_on_session_lost``），但本门面的
+        ``_connected`` 只在显式断开/删除时更新。若读取点不按管理器现状过滤，失联
+        条目会使 ``active_identity`` 误判为「多个已连接」而恒为 ``None``，关闭链也
+        会对已退出连接重复断开。此处仅做内存判定，无阻塞 IO。
+        """
+
+        stale = [label for label, identity in self._connected.items() if not self._manager.is_connected(identity)]
+        for label in stale:
+            self._connected.pop(label, None)
+            self._grant_cache.pop(label, None)
+        return self._connected
 
     async def _disconnect_quietly(self, identity: MCPServiceIdentity, label: str) -> None:
         """失败路径的收尾断开：不让收尾异常覆盖主原因，但也不吞取消。"""
