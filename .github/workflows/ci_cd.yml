@@ -2414,7 +2414,10 @@ jobs:
         with:
           cuda: '12.4.1'
           method: 'network'
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvrtc", "nvrtc_dev", "visual_studio_integration"]'
+          # nvml_dev：llama-cpp-python 0.3.38 起 vendored llama.cpp 在 ggml-cuda.cu 中无条件
+          # `#include <nvml.h>`（编译期只为通过 LoadLibrary 动态调用 nvml.dll），该头文件仅由
+          # CUDA Toolkit 的 nvml_dev 子包提供；缺失时 nvcc 报 C1083，内联源码编译整轮作废。
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvrtc", "nvrtc_dev", "nvml_dev", "visual_studio_integration"]'
           use-github-cache: false
 
       - name: Verify CUDA Toolkit (CUDA variants only)
