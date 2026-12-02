@@ -281,7 +281,8 @@ class TestTaskManagerCancel:
 
 
 class TestTaskManagerClearFinished:
-    def test_clear_finished_tasks(self):
+    @pytest.mark.asyncio
+    async def test_clear_finished_tasks(self):
         manager = TaskManager()
         manager._loop = MagicMock()
         manager._loop.is_running.return_value = True
@@ -294,12 +295,14 @@ class TestTaskManagerClearFinished:
             patch.object(manager, "_clear_finished_db") as mock_clear_db,
         ):
             manager._clear_finished_impl()
-        # DELETE 经 _clear_finished_db 发起并由 _schedule_coro 调度：校验触达 ID 与调度接线
-        mock_clear_db.assert_called_once_with(["task2", "task3"])
-        assert mock_schedule.call_count == 1
-        coro = mock_schedule.call_args.args[0]
-        assert inspect.iscoroutine(coro)
-        coro.close()  # 测试中不真正调度，close 释放协程避免未 await 告警
+            # DELETE 经包装协程调度（D08-01 在途删除计入持久化待办）：校验触达 ID 与调度接线。
+            # 必须在 mock 生效期间驱动包装协程；若放在 with 之外，patch 已还原为真实
+            # _clear_finished_db，AsyncMock 永不记录调用（CI 曾因此断言 0 调用失败）。
+            assert mock_schedule.call_count == 1
+            coro = mock_schedule.call_args.args[0]
+            assert inspect.iscoroutine(coro)
+            await coro
+            mock_clear_db.assert_called_once_with(["task2", "task3"])
         assert "task1" in manager._tasks
         assert "task2" not in manager._tasks
         assert "task3" not in manager._tasks
