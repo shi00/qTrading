@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import collections
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import flet as ft
@@ -1486,3 +1486,111 @@ class TestInflightTaskLifecycle:
             await task
         assert isinstance(exc_info.value, asyncio.CancelledError)
         assert task.cancelled()
+
+
+# ============================================================
+# D08-12：update_state 原子读-改-写
+# ============================================================
+
+
+class TestUpdateState:
+    """``_update_state``：锁内基于最新 state 的读-改-写（TOCTOU 修复）。"""
+
+    def test_update_state_applies_transform_and_notifies(self):
+        """transform 收到最新 state；订阅者收到新快照。"""
+        vm = _DefaultVM()
+        snapshots: list[_DummyState] = []
+        vm.subscribe(lambda s: snapshots.append(s))
+
+        vm._update_state(lambda s: replace(s, count=s.count + 1))
+
+        assert vm.state.count == 1
+        assert len(snapshots) == 1
+        assert snapshots[0] is vm.state
+
+    def test_update_state_none_means_no_change_and_no_notify(self):
+        """transform 返回 None：state 不变、不通知、不消耗序号。"""
+        vm = _DefaultVM()
+        snapshots: list[_DummyState] = []
+        vm.subscribe(lambda s: snapshots.append(s))
+        original = vm.state
+        seq_before = vm._notifier._notify_seq
+
+        vm._update_state(lambda s: None)
+
+        assert vm.state is original
+        assert snapshots == []
+        assert vm._notifier._notify_seq == seq_before
+
+    def test_update_state_after_dispose_does_not_call_transform(self):
+        """disposed 后不执行 transform（避免副作用），不抛异常。"""
+        vm = _DefaultVM()
+        vm.dispose()
+        calls: list[int] = []
+
+        def _transform(s: _DummyState) -> _DummyState:
+            calls.append(1)
+            return replace(s, count=99)
+
+        vm._update_state(_transform)
+
+        assert calls == []
+        assert vm.state.count == 0
+
+    def test_update_state_transform_exception_leaves_state_and_releases_lock(self):
+        """transform 抛异常：state/序号不变，锁已释放（后续写入不死锁）。"""
+        vm = _DefaultVM()
+        snapshots: list[_DummyState] = []
+        vm.subscribe(lambda s: snapshots.append(s))
+        seq_before = vm._notifier._notify_seq
+
+        def _boom(s: _DummyState) -> _DummyState:
+            raise ValueError("transform boom")
+
+        with pytest.raises(ValueError, match="transform boom"):
+            vm._update_state(_boom)
+
+        assert vm.state.count == 0
+        assert snapshots == []
+        assert vm._notifier._notify_seq == seq_before
+
+        # 锁未被异常泄漏：后续更新可正常完成
+        vm._update_state(lambda s: replace(s, count=7))
+        assert vm.state.count == 7
+
+    def test_update_state_serializes_concurrent_read_modify_write(self):
+        """并发读-改-写被同一临界区串行化，两次递增不丢失（无 lost update）。"""
+        import threading
+        import time
+
+        vm = _DefaultVM()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_increment(s: _DummyState) -> _DummyState:
+            entered.set()
+            assert release.wait(timeout=2.0), "release 未被置位（测试卡死）"
+            return replace(s, count=s.count + 1)
+
+        t1 = threading.Thread(target=lambda: vm._update_state(_slow_increment), daemon=True)
+        t1.start()
+        assert entered.wait(timeout=2.0), "第一个 transform 未进入"
+
+        t2_started = threading.Event()
+
+        def _second_increment() -> None:
+            t2_started.set()
+            vm._update_state(lambda s: replace(s, count=s.count + 10))
+
+        t2 = threading.Thread(target=_second_increment, daemon=True)
+        t2.start()
+        assert t2_started.wait(timeout=2.0)
+        time.sleep(0.05)
+        # 第二个 update 必须阻塞在锁上——证明读-改-写不可交错
+        assert t2.is_alive(), "第二个 update_state 未被串行化（锁失效）"
+
+        release.set()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+        assert not t1.is_alive() and not t2.is_alive()
+        assert vm.state.count == 11

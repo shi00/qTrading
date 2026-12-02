@@ -148,6 +148,37 @@ class ViewModelNotifier[T]:
                 owner_tid_captured = self._owner_tid
         self._finish_notify(subs_snapshot, state_snapshot, loop_captured, owner_tid_captured, my_seq)
 
+    def update_state(self, transform: Callable[[T], T | None]) -> None:
+        """原子：在临界区内基于最新 ``owner._state`` 做读-改-写 + 捕获快照 + 分配序号。
+
+        供「翻页/依赖既有字段的派生更新」等需要先读后写的场景使用：``transform`` 在
+        ``_shutdown_lock`` + ``_subscribers_lock`` 临界区内接收**最新** state，返回新
+        state；返回 ``None`` 表示无变化（不写 state、不消耗序号、不通知）。这消除了
+        「锁外读 state → 锁内写」的 TOCTOU（并发写者插入后旧值覆盖新值）窗口。
+
+        约束：
+        - ``transform`` 必须是纯计算，**不得**回调 ``_set_state`` / ``update_state`` /
+          ``notify`` 等状态变更方法（``_shutdown_lock`` 非重入，会自锁死）；
+        - 通知分发在锁外执行（``_finish_notify``），送达快照==本次写入 state（CON-03）;
+        - ``transform`` 抛出异常时不写 state、不消耗序号，异常向调用方传播。
+        """
+        owner = cast(Any, self._owner)
+        with self._shutdown_lock:
+            if self._disposed:
+                return
+            with self._subscribers_lock:
+                new_state = transform(cast(T, owner._state))
+                if new_state is None:
+                    return
+                owner._state = new_state
+                self._notify_seq += 1
+                my_seq = self._notify_seq
+                subs_snapshot: list[Callable[[T], None]] = list(self._subscribers)
+                state_snapshot = new_state
+                loop_captured = self._main_loop
+                owner_tid_captured = self._owner_tid
+        self._finish_notify(subs_snapshot, state_snapshot, loop_captured, owner_tid_captured, my_seq)
+
     def notify(self) -> None:
         """state 变化后通知所有订阅者（直接 _notify 路径；锁内读 state + 分配序号原子绑定）。
 
@@ -605,3 +636,12 @@ class ObservableViewModelMixin[T]:
         if self._notifier.disposed:
             return
         self._notifier.set_state_and_notify(changes)
+
+    def _update_state(self, transform: Callable[[T], T | None]) -> None:
+        """原子读-改-写 state 并通知（委托 ``ViewModelNotifier.update_state``）。
+
+        用于「先读最新 state 再派生写」的场景（如翻页依赖 total_pages、刷新需
+        clamp 当前页），避免锁外读 + 锁内写的 TOCTOU。``transform`` 返回 ``None``
+        表示无变化不通知；不得在 ``transform`` 内回调状态变更方法（见 notifier 文档）。
+        """
+        self._notifier.update_state(transform)
