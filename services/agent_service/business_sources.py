@@ -120,7 +120,8 @@ async def read_backtest_snapshot(
                 missing_reason=_AVAILABILITY_ZONE_UNKNOWN if zone_unknown else "available_at_unknown",
             )
         available_dt = _parse_timestamp(available_at, identity)
-        if available_dt is None or available_dt > cutoff_dt:
+        # 排他上界：恰在截止界的披露同样视为不可见（与 sources._ensure_visible_at 对齐，R24）。
+        if available_dt is None or available_dt >= cutoff_dt:
             return BusinessSnapshotRead(
                 source=None, read_state=ReadState.UNAVAILABLE, missing_reason="available_after_cutoff"
             )

@@ -118,6 +118,32 @@ class TestBacktestSnapshotRead:
         assert result.read_state is ReadState.READY
 
     @pytest.mark.asyncio
+    async def test_cutoff_equal_to_available_at_is_unavailable(self) -> None:
+        """R24：截止界为排他上界——恰在截止时点的披露不可见（与 _ensure_visible_at 对齐）。"""
+        result = await read_backtest_snapshot(
+            FakeReader(row=_row()),
+            user_scope="u1",
+            result_id="run-1",
+            cutoff="2026-01-02T03:04:05.000000Z",
+        )
+        assert result.source is None
+        assert result.read_state is ReadState.UNAVAILABLE
+        assert result.missing_reason == "available_after_cutoff"
+
+    @pytest.mark.asyncio
+    async def test_cutoff_just_after_available_at_keeps_source(self) -> None:
+        """紧邻正边界：可及时点严格早于截止界即可见。"""
+        result = await read_backtest_snapshot(
+            FakeReader(row=_row()),
+            user_scope="u1",
+            result_id="run-1",
+            cutoff="2026-01-02T03:04:05.000001Z",
+        )
+        assert result.source is not None
+        assert result.read_state is ReadState.READY
+        assert result.missing_reason is None
+
+    @pytest.mark.asyncio
     async def test_unknown_available_at_with_cutoff_is_not_mislabeled(self) -> None:
         # R21：时点未知 ≠ 晚于截止；必须给可审计的独立原因。
         row = _row()
