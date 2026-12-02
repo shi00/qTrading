@@ -4549,3 +4549,72 @@ class TestTaskManagerAdmissionGate:
         assert mgr._persist_pending_count == 1
         # 关闭未执行的持久化协程，避免 "coroutine was never awaited"
         mgr._schedule_coro.call_args.args[0].close()
+
+
+class TestTaskRunnerDoneCallbackConvergence:
+    """D08-07: runner done callback 统一收敛未清理任务与推迟的信号量重置。
+
+    覆盖：提交后未启动即取消（finally 不执行）仍完成清理；热重载推迟的信号量
+    重置在最后一个 QUEUED/RUNNING 任务被取消后生效（守卫不再恒死）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_cancel_before_runner_starts_releases_task(self):
+        """用例 A：submit 后不 yield 直接 cancel，未启动即取消也不泄漏。"""
+        mgr = TaskManager()
+        mgr._loop = asyncio.get_running_loop()
+
+        executed = False
+
+        async def _worker(task_id: str):
+            nonlocal executed
+            executed = True
+
+        tid = mgr.submit_task("PreStartCancel", "test", _worker, cancellable=True)
+        assert isinstance(tid, str)
+
+        # 不 yield：_cancel_task_impl 先于 runner 首步执行，协程从未启动
+        mgr.cancel_task(tid)
+        for _ in range(3):
+            await asyncio.sleep(0)
+
+        task = mgr.get_task(tid)
+        assert isinstance(task, AppTask)
+        assert executed is False
+        assert tid in mgr._finished_order
+        assert task._asyncio_task is None
+
+    @pytest.mark.asyncio
+    async def test_deferred_semaphore_reset_after_queued_runner_cancelled_before_start(self):
+        """用例 B：取消未启动的在途任务后，推迟的信号量重置必须生效。"""
+        with patch("services.task_manager.ConfigHandler") as mock_ch:
+            mock_ch.get_max_concurrent_tasks.return_value = 1
+            mgr = TaskManager()
+            mgr._loop = asyncio.get_running_loop()
+            sem_old = mgr._get_semaphore()
+            assert sem_old._value == 1
+
+            async def _worker(task_id: str):
+                await asyncio.sleep(3600)
+
+            task = AppTask(name="QueuedInFlight", task_type="test", cancellable=True)
+            task._coroutine_gen = lambda: _worker(task.id)
+            mgr._tasks[task.id] = task
+            mgr._register_and_run(task)
+            runner = task._asyncio_task
+            assert isinstance(runner, asyncio.Task)
+
+            # 改变并发上限：存在 QUEUED 活动任务 → 推迟重置
+            mock_ch.get_max_concurrent_tasks.return_value = 4
+            mgr.reload_config()
+            assert mgr._semaphore_needs_reset is True
+
+            # 模拟热重载/loop teardown：runner 尚未首步即被取消（finally 不会执行）
+            runner.cancel()
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+            assert mgr._semaphore_needs_reset is False
+            sem_new = mgr._get_semaphore()
+            assert sem_new is not sem_old
+            assert sem_new._value == 4
