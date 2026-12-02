@@ -53,6 +53,10 @@ _SCHEDULED_JOB_IDS: tuple[str, ...] = (
     "nightly_prediction",
 )
 
+# D08-02: 内部维护 job（非业务数据任务）。其 misfire 不代表业务任务丢失，
+# 不得落入 _on_job_missed 的 else 分支误发行情补偿。
+_INTERNAL_JOB_IDS: frozenset[str] = frozenset({"config_watchdog", "load_db_state"})
+
 
 @dataclass(frozen=True)
 class ScheduledJobStatus:
@@ -432,6 +436,19 @@ class SchedulerService:
                 exc_info=True,
             )
 
+    def _is_today_misfire(self, run_time: object) -> bool:
+        """D08-02: misfire 的计划执行时刻是否落在「今天」（调度器时区）。
+
+        APScheduler 的 ``scheduled_run_time`` 为带时区 datetime；跨夜休眠后次日唤醒时，
+        CronTrigger 只可能产出昨日时刻。无法判定（缺失/非 datetime）时按非今日处理，
+        宁可少补当日（由当日正式 cron 兜底）也不在盘中请求未收盘行情。
+        """
+        if not isinstance(run_time, datetime.datetime):
+            return False
+        if run_time.tzinfo is None:
+            run_time = run_time.replace(tzinfo=self.scheduler.timezone)
+        return run_time.astimezone(self.scheduler.timezone).date() == get_now().date()
+
     def _on_job_missed(self, event):
         """Handle missed job events with clear logging + per-job recovery trigger (D6-1/D11-F04).
 
@@ -442,6 +459,15 @@ class SchedulerService:
         """
         job_id = event.job_id
         run_time = event.scheduled_run_time
+        # D08-02: 内部 job（配置看门狗/DB 状态加载）没有业务数据补跑语义，
+        # 其 misfire 直接忽略，避免落入下方 else 分支误发行情补偿。
+        if job_id in _INTERNAL_JOB_IDS:
+            logger.debug(
+                "[Scheduler] Ignoring missed internal job '%s' (Scheduled: %s)",
+                job_id,
+                run_time,
+            )
+            return
         logger.warning(
             "[Scheduler] ⚠️ JOB MISSED: '%s' was skipped because the system was busy (Scheduled: %s). "
             "Triggering catch-up check.",
@@ -465,6 +491,22 @@ class SchedulerService:
             logger.debug("[Scheduler] No running loop for catch-up on job missed, skipping")
             return
 
+        is_today_misfire = self._is_today_misfire(run_time)
+        # D08-02: 跨夜休眠后次日唤醒时，CronTrigger 只会产出昨日的 scheduled_run_time；
+        # 业务 job 的迟到事件不得在次日盘中补跑（会与当日正式 cron 并发，且概念同步
+        # 可能用盘中半成品推进「今日已同步」水位，使收盘后的正式 cron 被幂等跳过）。
+        if not is_today_misfire and job_id in (
+            "concept_sync_daily_refresh",
+            "review_backfill",
+            "nightly_prediction",
+        ):
+            logger.info(
+                "[Scheduler] Ignoring cross-day misfire for '%s' (Scheduled: %s); today's regular cron will handle it.",
+                job_id,
+                run_time,
+            )
+            return
+
         if job_id == "concept_sync_daily_refresh":
             # 概念同步/回填/夜间预测沿用各自协程内部开关与幂等判定（不额外加全局开关），
             # 故日更已完成（水位为今天）时依旧补跑，同日重复 misfire 由 unique_key 去重。
@@ -480,11 +522,11 @@ class SchedulerService:
                     job_id,
                 )
             # daily_update 与未知 job：行情补偿。
-            # include_today=True（D6-1 Q21）：misfire 已过计划时刻+宽限（已收盘），
-            # 若仅补到昨天则"当天永久跳过"依旧存在。
+            # include_today=（D08-02）仅当 misfire 属于今日时才回补今天；跨日迟到事件
+            # （次日盘中唤醒）只补到昨日，未收盘的当日行情交由当日 cron。
             # bypass_backoff=True（D7-1）：misfire 为每天每 job 至多一次的一次性事件，
             # 不受 30 秒看门狗退避约束，避免当天数据永久丢失。
-            coro = self._catch_up_missed_updates(include_today=True, bypass_backoff=True)
+            coro = self._catch_up_missed_updates(include_today=is_today_misfire, bypass_backoff=True)
 
         try:
             # D03-001: 补跑协程交由代际守卫持有——停机在「创建任务」与「首次执行」

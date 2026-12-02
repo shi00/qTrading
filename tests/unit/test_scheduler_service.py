@@ -260,7 +260,7 @@ class TestSchedulerServiceOnJobEvents:
         svc = SchedulerService()
         event = MagicMock()
         event.job_id = "test_job"
-        event.scheduled_run_time = "2024-01-01"
+        event.scheduled_run_time = datetime(2024, 1, 1, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
         svc._on_job_missed(event)
 
     @pytest.mark.asyncio
@@ -276,8 +276,14 @@ class TestSchedulerServiceOnJobEvents:
         svc = SchedulerService()
         event = MagicMock()
         event.job_id = "daily_update"
-        event.scheduled_run_time = "2026-09-22"
-        with patch.object(svc, "_catch_up_missed_updates", new=AsyncMock()) as mock_catchup:
+        event.scheduled_run_time = datetime(2026, 9, 22, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with (
+            patch(
+                "utils.scheduler_service.get_now",
+                return_value=datetime(2026, 9, 22, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
+            ),
+            patch.object(svc, "_catch_up_missed_updates", new=AsyncMock()) as mock_catchup,
+        ):
             svc._on_job_missed(event)
             assert len(svc._catchup_tasks) == 1, "补偿任务必须被实例集合持引用"
             task = next(iter(svc._catchup_tasks))
@@ -293,8 +299,14 @@ class TestSchedulerServiceOnJobEvents:
         svc = SchedulerService()
         event = MagicMock()
         event.job_id = "test_job"
-        event.scheduled_run_time = "2026-09-22"
-        with patch.object(svc, "_catch_up_missed_updates", new=AsyncMock()) as mock_catchup:
+        event.scheduled_run_time = datetime(2026, 9, 22, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with (
+            patch(
+                "utils.scheduler_service.get_now",
+                return_value=datetime(2026, 9, 22, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
+            ),
+            patch.object(svc, "_catch_up_missed_updates", new=AsyncMock()) as mock_catchup,
+        ):
             svc._on_job_missed(event)
             assert len(svc._catchup_tasks) == 1
             await asyncio.gather(*list(svc._catchup_tasks))
@@ -2343,7 +2355,7 @@ class TestAutoUpdateGating:
         svc, mock_dp, mock_tm = self._build_missed_setup()
         event = MagicMock()
         event.job_id = "daily_update"
-        event.scheduled_run_time = "2024-06-15"
+        event.scheduled_run_time = datetime(2024, 6, 15, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
         with (
             patch("utils.scheduler_service.ConfigHandler.is_auto_update_enabled", return_value=False),
             patch("data.data_processor.DataProcessor", return_value=mock_dp),
@@ -2960,11 +2972,17 @@ class TestOnJobMissedCatchup:
         svc = _make_svc()
         event = MagicMock()
         event.job_id = "daily_update"
-        event.scheduled_run_time = "2024-01-01"
+        event.scheduled_run_time = datetime(2024, 1, 1, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
         mock_loop = MagicMock()
         created_task = MagicMock()
         mock_loop.create_task.return_value = created_task
-        with patch("utils.scheduler_service.asyncio.get_running_loop", return_value=mock_loop):
+        with (
+            patch(
+                "utils.scheduler_service.get_now",
+                return_value=datetime(2024, 1, 1, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
+            ),
+            patch("utils.scheduler_service.asyncio.get_running_loop", return_value=mock_loop),
+        ):
             svc._on_job_missed(event)
         # D03-001: create_task 接收代际守卫协程，业务补跑协程作为其参数持有。
         guard = mock_loop.create_task.call_args.args[0]
@@ -2982,10 +3000,16 @@ class TestOnJobMissedCatchup:
         svc = _make_svc()
         event = MagicMock()
         event.job_id = "some_other_job"
-        event.scheduled_run_time = "2024-01-01"
+        event.scheduled_run_time = datetime(2024, 1, 1, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
         mock_loop = MagicMock()
         mock_loop.create_task.return_value = MagicMock()
-        with patch("utils.scheduler_service.asyncio.get_running_loop", return_value=mock_loop):
+        with (
+            patch(
+                "utils.scheduler_service.get_now",
+                return_value=datetime(2024, 1, 1, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai")),
+            ),
+            patch("utils.scheduler_service.asyncio.get_running_loop", return_value=mock_loop),
+        ):
             svc._on_job_missed(event)
         guard = mock_loop.create_task.call_args.args[0]
         assert guard.cr_code.co_name == "_run_misfire_guarded"
@@ -3004,11 +3028,19 @@ class TestOnJobMissedDispatch:
     misfire 被静默吞掉。本类验证分派、未知 job 回落、开关关闭与无 loop 路径。
     """
 
-    @staticmethod
-    def _event(job_id: str) -> MagicMock:
+    _NOW = datetime(2024, 6, 15, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    @pytest.fixture(autouse=True)
+    def _fixed_now(self):
+        """D08-02: misfire 跨日守卫依赖「今天」，本类统一固定到 _NOW 当日。"""
+        with patch("utils.scheduler_service.get_now", return_value=self._NOW):
+            yield
+
+    @classmethod
+    def _event(cls, job_id: str) -> MagicMock:
         event = MagicMock()
         event.job_id = job_id
-        event.scheduled_run_time = "2026-09-22 16:30:00"
+        event.scheduled_run_time = cls._NOW
         return event
 
     @staticmethod
@@ -3143,6 +3175,105 @@ class TestOnJobMissedDispatch:
             svc._on_job_missed(self._event("concept_sync_daily_refresh"))
         assert svc._catchup_tasks == set()
         mock_debug.assert_called_once_with("[Scheduler] No running loop for catch-up on job missed, skipping")
+
+
+class TestMisfireCrossDayGuard:
+    """D08-02: 跨夜休眠、次日盘中唤醒时，昨日 misfire 不得按「今日任务」补偿。
+
+    复现条件：CronTrigger 只产出昨日 scheduled_run_time，超过 1800s 宽限后必发
+    EVENT_JOB_MISSED。若不校验日期，daily_update 会在盘中请求未收盘当日行情，
+    概念同步可能用半成品推进「今日已同步」水位使收盘正更被幂等跳过，
+    内部 job 也会误落入行情补偿分支。
+    """
+
+    _TODAY = datetime(2024, 6, 16, 10, 0, tzinfo=ZoneInfo("Asia/Shanghai"))  # 次日盘中
+    _YESTERDAY_RUN = datetime(2024, 6, 15, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+
+    @classmethod
+    def _event(cls, job_id: str, run_time: datetime | None = None) -> MagicMock:
+        event = MagicMock()
+        event.job_id = job_id
+        event.scheduled_run_time = cls._YESTERDAY_RUN if run_time is None else run_time
+        return event
+
+    @staticmethod
+    async def _drain(svc) -> None:
+        tasks = list(svc._catchup_tasks)
+        if tasks:
+            await asyncio.gather(*tasks)
+
+    @staticmethod
+    def _patch_business(svc) -> dict[str, AsyncMock]:
+        mocks: dict[str, AsyncMock] = {}
+        for attr in ("_run_concept_sync", "_run_review_backfill", "_run_nightly_prediction"):
+            mock = AsyncMock()
+            setattr(svc, attr, mock)
+            mocks[attr] = mock
+        return mocks
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("job_id", ["daily_update", "future_job"])
+    async def test_yesterday_misfire_excludes_today_from_market_catchup(self, job_id):
+        """昨日 daily_update/未知 job：仅补到昨日，不在盘中回补未收盘的今日行情。"""
+        svc = _make_svc()
+        svc._catch_up_missed_updates = AsyncMock()
+        with patch("utils.scheduler_service.get_now", return_value=self._TODAY):
+            svc._on_job_missed(self._event(job_id))
+            await self._drain(svc)
+        svc._catch_up_missed_updates.assert_awaited_once_with(include_today=False, bypass_backoff=True)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "job_id",
+        ["concept_sync_daily_refresh", "review_backfill", "nightly_prediction"],
+    )
+    async def test_yesterday_business_misfire_is_skipped(self, job_id):
+        """昨日概念同步/回填/夜间预测：跳过补跑，交由当日正式 cron。"""
+        svc = _make_svc()
+        svc._catch_up_missed_updates = AsyncMock()
+        mocks = self._patch_business(svc)
+        with patch("utils.scheduler_service.get_now", return_value=self._TODAY):
+            svc._on_job_missed(self._event(job_id))
+            await self._drain(svc)
+        assert svc._catchup_tasks == set()
+        for mock in mocks.values():
+            mock.assert_not_awaited()
+        svc._catch_up_missed_updates.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("job_id", ["load_db_state", "config_watchdog"])
+    async def test_internal_job_misfire_is_ignored(self, job_id):
+        """内部 job（DateTrigger/IntervalTrigger）misfire 不具备业务补跑语义。"""
+        svc = _make_svc()
+        svc._catch_up_missed_updates = AsyncMock()
+        mocks = self._patch_business(svc)
+        with (
+            patch("utils.scheduler_service.get_now", return_value=self._TODAY),
+            patch("utils.scheduler_service.logger.debug") as mock_debug,
+        ):
+            svc._on_job_missed(self._event(job_id))
+            await self._drain(svc)
+        assert svc._catchup_tasks == set()
+        svc._catch_up_missed_updates.assert_not_awaited()
+        for mock in mocks.values():
+            mock.assert_not_awaited()
+        assert any("internal job" in str(call.args[0]) for call in mock_debug.call_args_list)
+
+    @pytest.mark.asyncio
+    async def test_same_day_misfire_still_includes_today(self):
+        """同日 misfire（已过计划时刻+宽限、已收盘）仍须回补今天。"""
+        svc = _make_svc()
+        svc._catch_up_missed_updates = AsyncMock()
+        svc._run_concept_sync = AsyncMock()
+        run_time = datetime(2024, 6, 15, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
+        now = datetime(2024, 6, 15, 17, 10, tzinfo=ZoneInfo("Asia/Shanghai"))
+        with patch("utils.scheduler_service.get_now", return_value=now):
+            svc._on_job_missed(self._event("daily_update", run_time=run_time))
+            await self._drain(svc)
+            svc._on_job_missed(self._event("concept_sync_daily_refresh", run_time=run_time))
+            await self._drain(svc)
+        svc._catch_up_missed_updates.assert_awaited_once_with(include_today=True, bypass_backoff=True)
+        svc._run_concept_sync.assert_awaited_once()
 
 
 class TestMisfireGraceTime:
@@ -3826,7 +3957,7 @@ class TestSchedulerEntryLevel:
     def _missed_event(job_id: str):
         event = MagicMock()
         event.job_id = job_id
-        event.scheduled_run_time = "2024-06-15 16:30:00"
+        event.scheduled_run_time = datetime(2024, 6, 15, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
         return event
 
     class _TaskObserver:
@@ -4332,7 +4463,7 @@ class TestSchedulerShutdownAdmissionGate:
     def _misfire_event(job_id: str = "daily_update") -> MagicMock:
         event = MagicMock()
         event.job_id = job_id
-        event.scheduled_run_time = "2026-09-22 16:30:00"
+        event.scheduled_run_time = datetime(2024, 6, 15, 16, 30, tzinfo=ZoneInfo("Asia/Shanghai"))
         return event
 
     @pytest.mark.asyncio
@@ -4340,6 +4471,7 @@ class TestSchedulerShutdownAdmissionGate:
         """停触发后取消在途补跑并 drain；停机后到达的 misfire 不再投递。"""
         svc = _make_svc()
         svc.scheduler = MagicMock()
+        svc.scheduler.timezone = ZoneInfo("Asia/Shanghai")
         svc.scheduler.running = True
         entered = asyncio.Event()
         release = asyncio.Event()
@@ -4383,6 +4515,7 @@ class TestSchedulerShutdownAdmissionGate:
         """
         svc = _make_svc()
         svc.scheduler = MagicMock()
+        svc.scheduler.timezone = ZoneInfo("Asia/Shanghai")
         svc.scheduler.running = True
         svc._last_update_date = "20240610"
         calendar_entered = asyncio.Event()
