@@ -42,6 +42,7 @@ from services.agent_service.mcp import (
     config_snapshot_digest,
     validate_transport_config,
 )
+from services.agent_service.mcp_usage import DaoMCPDispatchGate
 
 _FINGERPRINT = sha256_hex(b"mcp-local-implementation")
 _SCHEMA = '{"type":"object","properties":{}}'
@@ -199,6 +200,7 @@ class _FakeGate:
 
     def __init__(self, error: Exception | None = None) -> None:
         self.error = error
+        self.resume_error: BaseException | None = None
         self.stops = 0
         self.resumes = 0
 
@@ -209,6 +211,32 @@ class _FakeGate:
 
     async def resume(self, identity: MCPServiceIdentity) -> None:
         self.resumes += 1
+        if self.resume_error is not None:
+            raise self.resume_error
+
+
+class _DispatchGateDao:
+    """门 + 派发认领替身（认领签名简化为身份键）：stopped 时 claim 拒绝（同生产 DAO 语义）。"""
+
+    def __init__(self) -> None:
+        self.states: dict[str, str] = {}
+        self.claims: list[str] = []
+
+    async def stop_mcp_dispatch_gate(self, identity: MCPServiceIdentity, *, reason: str = "disconnect") -> None:
+        self.states[identity.stable_key()] = "stopped"
+
+    async def resume_mcp_dispatch_gate(self, identity: MCPServiceIdentity) -> None:
+        self.states[identity.stable_key()] = "active"
+
+    async def claim_tool_dispatch(self, service_key: str) -> str:
+        if self.states.get(service_key) != "active":
+            raise AgentServiceError(
+                AgentErrorCode.POLICY_DENIED,
+                "dispatch claim rejected: mcp service dispatch is stopped",
+                service_key,
+            )
+        self.claims.append(service_key)
+        return "claimed"
 
 
 def _manager(
@@ -931,7 +959,7 @@ class TestFrozenUsageGuard:
         await manager.disconnect(_identity())
 
         assert gate.stops == 1
-        assert gate.resumes == 0
+        assert gate.resumes == 1  # 启连时恢复门（D07-03），断开只停用
         assert session.closed is True
 
     @pytest.mark.asyncio
@@ -952,7 +980,7 @@ class TestFrozenUsageGuard:
         assert exc.value.code is AgentErrorCode.POLICY_DENIED
         assert manager.is_connected(_identity()) is True
         assert session.closed is False
-        assert gate.resumes == 0  # 停用未提交（DAO 未写状态），无需恢复
+        assert gate.resumes == 1  # 仅启连时恢复过；停用未提交（DAO 未写状态），无需再恢复
 
     @pytest.mark.asyncio
     async def test_disconnect_rechecks_in_flight_after_usage_query(self) -> None:
@@ -1018,6 +1046,88 @@ class TestFrozenUsageGuard:
         assert receipt.connections_opened == 0
         new_identity = _identity(config_version=2)
         assert await store.load(new_identity) == _config(identity=new_identity, audit=_audit(new_identity))
+
+
+class TestReconnectResumesDispatchGate:
+    """D07-03：disconnect 置 stopped 后，重连必须在登记会话前恢复持久化派发门。
+
+    否则重连成功但所有工具认领永久被拒，且 ``is_connected`` 仍为真（假成功）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_reconnect_resumes_persisted_gate_and_claim_succeeds(self) -> None:
+        dao = _DispatchGateDao()
+        manager, _store, _factory, _probe = _manager(dispatch_gate=DaoMCPDispatchGate(dao))
+        await manager.save_config(_config())
+        key = _identity().stable_key()
+
+        await manager.connect(_identity())
+        assert dao.states[key] == "active"  # 首连同样按 active 落定（幂等恢复）
+        await manager.disconnect(_identity())
+        assert dao.states[key] == "stopped"
+        with pytest.raises(AgentServiceError) as refused:
+            await dao.claim_tool_dispatch(key)
+        assert refused.value.code is AgentErrorCode.POLICY_DENIED
+
+        await manager.connect(_identity())
+
+        assert manager.is_connected(_identity()) is True
+        assert dao.states[key] == "active"
+        assert await dao.claim_tool_dispatch(key) == "claimed"
+
+    @pytest.mark.asyncio
+    async def test_reconnect_fails_closed_when_gate_resume_fails(self) -> None:
+        factory = _GatedFactory()
+        factory.gate(_identity().stable_key()).set()
+        gate = _FakeGate()
+        manager = SharedMCPConnectionManager(
+            store=_FakeStore(),
+            factory=factory,
+            probe=_FakeProbe(_FINGERPRINT),
+            usage=_FrozenUsers(),
+            dispatch_gate=gate,
+        )
+        await manager.save_config(_config())
+        await manager.connect(_identity())
+        await manager.disconnect(_identity())
+        gate.resume_error = AgentServiceError(
+            AgentErrorCode.PERSISTENCE_UNAVAILABLE, "mcp dispatch gate is unavailable", "svc"
+        )
+
+        with pytest.raises(AgentServiceError) as exc:
+            await manager.connect(_identity())
+
+        assert exc.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+        assert manager.is_connected(_identity()) is False
+        # 本次新开会话已关闭，不登记「已连接但派发已停」
+        assert [session.closed for session in factory.sessions] == [True, True]
+        with pytest.raises(AgentServiceError) as state_exc:
+            manager.frozen_catalog(_identity())
+        assert state_exc.value.code is AgentErrorCode.CONFIG_UNAVAILABLE  # 目录/代次均未登记
+
+    @pytest.mark.asyncio
+    async def test_gate_resume_cancellation_propagates_and_closes_session(self) -> None:
+        factory = _GatedFactory()
+        factory.gate(_identity().stable_key()).set()
+        gate = _FakeGate()
+        manager = SharedMCPConnectionManager(
+            store=_FakeStore(),
+            factory=factory,
+            probe=_FakeProbe(_FINGERPRINT),
+            usage=_FrozenUsers(),
+            dispatch_gate=gate,
+        )
+        await manager.save_config(_config())
+        await manager.connect(_identity())
+        await manager.disconnect(_identity())
+        gate.resume_error = asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await manager.connect(_identity())
+
+        assert isinstance(cancelled.value, asyncio.CancelledError)
+        assert manager.is_connected(_identity()) is False
+        assert [session.closed for session in factory.sessions] == [True, True]
 
 
 class TestConnectTotalDeadline:
