@@ -27,6 +27,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -293,6 +294,23 @@ def test_build_timeout_env_has_single_source(workflow: dict[str, Any]) -> None:
     """预算单源：env 定义一处，Build 步骤 timeout-minutes 与 summary 判定都引用它。"""
     budget = int(workflow["env"]["LLAMA_CUDA_BUILD_TIMEOUT_MIN"])
     assert _step(workflow, "Build CUDA wheel")["timeout-minutes"] == budget
+
+
+def test_cuda_toolkit_installs_nvml_dev_headers(workflow: dict[str, Any], ci_workflow: dict[str, Any]) -> None:
+    """llama-cpp-python 0.3.38 起 vendored llama.cpp 无条件 ``#include <nvml.h>``。
+
+    该头文件仅由 CUDA Toolkit 的 ``nvml_dev`` 子包提供；预热与 ``build-windows`` 的 cuda 腿
+    各自安装 Toolkit（子包清单双写），任一侧缺失都会在冷构建时报 C1083 并整轮作废。
+    """
+
+    def sub_packages(steps: list[dict[str, Any]]) -> list[str]:
+        step = next(s for s in steps if s.get("name", "").startswith("Install CUDA Toolkit"))
+        return json.loads(step["with"]["sub-packages"])
+
+    warmup_packages = sub_packages(_job(workflow)["steps"])
+    ci_packages = sub_packages(ci_workflow["jobs"]["build-windows"]["steps"])
+    assert "nvml_dev" in warmup_packages, "预热 job 的 CUDA Toolkit 子包缺少 nvml_dev（nvml.h 缺失会导致 C1083）"
+    assert "nvml_dev" in ci_packages, "build-windows cuda 腿的 CUDA Toolkit 子包缺少 nvml_dev（内联编译会 C1083）"
 
 
 def test_restore_steps_share_one_composite_action(workflow: dict[str, Any], ci_workflow: dict[str, Any]) -> None:
