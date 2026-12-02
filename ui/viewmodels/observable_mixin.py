@@ -85,7 +85,9 @@ class ViewModelNotifier[T]:
         """订阅 state 变化，返回退订函数。
 
         每次 subscribe 刷新 _owner_tid + 尝试捕获 loop（Skeptic P1 #8）。
-        捕获成功则立即 flush 堆积的 pending 通知。
+        谁在锁内置换走 pending 队列，谁就负责 flush（D09-09）——即使本次并未
+        首次捕获 loop（`_main_loop` 已由并发 subscribe / get_loop_or_none 设置），
+        缓冲通知也不会被静默丢弃。
         """
         with self._subscribers_lock:
             self._subscribers.append(callback)
@@ -96,27 +98,28 @@ class ViewModelNotifier[T]:
         except RuntimeError:
             loop = None
 
-        captured_first_time = False
-        if loop is not None:
-            with self._shutdown_lock:
-                if self._main_loop is None and not self._disposed:
-                    self._main_loop = loop
-                    captured_first_time = True
-
+        # 锁顺序 shutdown → subscribers，与 set_state_and_notify / notify / dispose /
+        # get_loop_or_none 一致；loop 与 owner_tid 在同一临界区内成对快照，避免与
+        # 并发 dispose 清零 _main_loop/_owner_tid 交错出不一致的 flush 参数（D09-09）。
         pending_to_flush: deque | None = None
-        if self._main_loop is not None and self._pending_notifications:
-            with self._subscribers_lock:
-                if self._pending_notifications:
-                    pending_to_flush = self._pending_notifications
-                    self._pending_notifications = deque(maxlen=_MAX_PENDING)
+        flush_loop: asyncio.AbstractEventLoop | None = None
+        flush_tid = -1
+        with self._shutdown_lock:
+            if loop is not None and self._main_loop is None and not self._disposed:
+                self._main_loop = loop
+            if self._main_loop is not None and not self._disposed:
+                with self._subscribers_lock:
+                    if self._pending_notifications:
+                        pending_to_flush = self._pending_notifications
+                        self._pending_notifications = deque(maxlen=_MAX_PENDING)
+                        flush_loop = self._main_loop
+                        flush_tid = self._owner_tid
 
-        if pending_to_flush is not None and captured_first_time:
-            flush_loop = self._main_loop
-            flush_tid = self._owner_tid
-            if flush_loop is not None:
-                # flush 透传缓冲项原始 seq（CON-03 P1-1），避免重分配更高序号压制新通知
-                for subs_snap, state_snap, seq in pending_to_flush:
-                    self._dispatch_notification_impl(subs_snap, state_snap, flush_loop, flush_tid, seq)
+        if pending_to_flush is not None and flush_loop is not None:
+            # flush 透传缓冲项原始 seq（CON-03 P1-1），避免重分配更高序号压制新通知；
+            # 仅在锁外分发，规避持锁回调引发的重入死锁。
+            for subs_snap, state_snap, seq in pending_to_flush:
+                self._dispatch_notification_impl(subs_snap, state_snap, flush_loop, flush_tid, seq)
 
         def _unsubscribe() -> None:
             with self._subscribers_lock:

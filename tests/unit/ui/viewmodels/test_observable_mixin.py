@@ -731,6 +731,38 @@ class TestCrossThreadNotification:
         unsub()
 
     @pytest.mark.asyncio
+    async def test_t8b_subscribe_flushes_pending_when_loop_already_captured(self):
+        """D09-09 回归守卫: 并发首订交错不得丢弃缓冲通知。
+
+        构造：无 loop 状态缓冲 2 条通知 → 模拟另一路已捕获 `_main_loop`
+        （本次 subscribe 的 `captured_first_time=False`）→ subscribe 取走 pending
+        必须 flush 全部缓冲项且不重复。旧代码在 `captured_first_time` 门控下置换
+        后静默丢弃，订阅者收不到任何缓冲通知 → 红。
+        """
+        vm = _DefaultVM()
+        received: list[_DummyState] = []
+        with vm._subscribers_lock:
+            vm._subscribers.append(lambda s: received.append(s))
+
+        # 无 loop / owner_tid=-1 场景：两条通知进入 pending
+        vm._set_state(name="buffered_1", count=1)
+        vm._set_state(name="buffered_2", count=2)
+        assert len(vm._notifier._pending_notifications) == 2
+
+        # 交错路径：`_main_loop` 已由另一路设置，本次 subscribe 不构成首次捕获
+        vm._notifier._main_loop = asyncio.get_running_loop()
+        vm.subscribe(lambda s: None)
+
+        assert [s.name for s in received] == ["buffered_1", "buffered_2"], (
+            f"缓冲通知应精确送达且不重复, 实际 {[s.name for s in received]!r}"
+        )
+        assert len(vm._notifier._pending_notifications) == 0
+
+        # 再次 subscribe 不得重复 flush 已消费的缓冲项
+        vm.subscribe(lambda s: None)
+        assert len(received) == 2
+
+    @pytest.mark.asyncio
     async def test_t9_throttle_keeps_only_latest_notification(self):
         """T9: loop 忙时跨线程连续 N 次 _set_state 只送达最后 1 次通知。
 
