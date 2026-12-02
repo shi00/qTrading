@@ -2097,6 +2097,60 @@ class TestDisposeSettlesPendingAckFutures:
         assert vm._unpriced_ack_future is None
         assert get_decision_arbiter().owner is None
 
+    def test_settle_helper_keeps_already_done_future_result(self):
+        """已结算 Future 不被 fail-closed 覆盖（dispose 与点击竞态先到为准）。"""
+        from ui.viewmodels.ai_stream_mixin import _settle_ack_future_fail_closed
+
+        loop = asyncio.new_event_loop()
+        try:
+            future = loop.create_future()
+            future.set_result(True)
+            _settle_ack_future_fail_closed(future)
+            assert future.result() is True
+        finally:
+            loop.close()
+
+    def test_settle_skips_non_future_and_closed_loop(self, vm):
+        """非 Future 字段跳过；Future 所属 loop 已关闭时跳过（不投递、不结算）。"""
+        vm._egress_ack_future = object()
+        closed_loop = asyncio.new_event_loop()
+        closed_future = closed_loop.create_future()
+        closed_loop.close()
+        vm._unpriced_ack_future = closed_future
+
+        vm._settle_pending_runtime_ack_futures()
+
+        assert vm._egress_ack_future is None
+        assert vm._unpriced_ack_future is None
+        assert closed_future.done() is False
+
+    def test_settle_without_running_loop_dispatches_to_future_loop(self, vm):
+        """无运行中 loop 时经 call_soon_threadsafe 投递到 Future 所属 loop 结算。"""
+        other_loop = asyncio.new_event_loop()
+        try:
+            future = other_loop.create_future()
+            vm._egress_ack_future = future
+
+            vm._settle_pending_runtime_ack_futures()
+
+            assert vm._egress_ack_future is None
+            other_loop.run_until_complete(asyncio.sleep(0))
+            assert future.done() is True
+            assert future.result() is False
+        finally:
+            other_loop.close()
+
+    def test_settle_skips_future_when_loop_unavailable(self, vm):
+        """Future.get_loop() 抛 RuntimeError（loop 已不可用）时跳过结算。"""
+        broken = MagicMock(spec=asyncio.Future)
+        broken.done.return_value = False
+        broken.get_loop.side_effect = RuntimeError("loop gone")
+        vm._egress_ack_future = broken
+
+        vm._settle_pending_runtime_ack_futures()
+
+        assert vm._egress_ack_future is None
+
 
 # --- UIR-F07-001: 运行配置在提交时刻冻结（提交后编辑不得影响已提交任务）---
 
