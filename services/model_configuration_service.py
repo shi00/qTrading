@@ -260,6 +260,11 @@ class ModelConfigurationService:
         # 同 operation_id 的安全重试复用同一凭据版本（MM-12）：进程内租约映射，
         # 不持久化；服务实例销毁即释放（keyring 项由保守清理策略保留）。
         self._credential_leases: dict[str, tuple[str, str]] = {}
+        # D6-03：临时（单次测试）凭据版本登记 + 在途写入任务。版本号在写入前登记，
+        # 使调用方取消后仍可定位并幂等删除 keyring 项；写入任务由 shield 保活，
+        # 清理方等待其完成后再删除，覆盖「取消后迟到写入」的孤儿密钥竞态。
+        self._temporary_credential_versions: dict[str, str] = {}
+        self._pending_credential_writes: dict[str, asyncio.Task[None]] = {}
         # F15：单次测试许可注册表（一次性消费事实源）：create 时登记、consume 时
         # 出示即移除；实例级（服务非单例）且纯内存。业务授权通道 authorize_attempt
         # 不读取本注册表——业务调用不能借用测试许可（业务 grant 与测试 consent 两通道）。
@@ -920,11 +925,18 @@ class ModelConfigurationService:
     # 凭据版本编排（§5.2：版本标识独立 UUID；同 operation_id 复用不重复创建）
     # ------------------------------------------------------------------
 
-    async def prepare_credential_version(self, operation_id: str, api_key: str) -> tuple[str, str]:
+    async def prepare_credential_version(
+        self, operation_id: str, api_key: str, *, temporary: bool = False
+    ) -> tuple[str, str]:
         """写入版本化 keyring 项并返回 (credential_ref, credential_version)。
 
         同 operation_id 的安全重试复用该新引用，不重复创建版本（MM-12）；
         配置原子提交成功后才生效，not_committed 时调用方保留旧引用即可。
+
+        ``temporary=True``（单次测试未保存草稿凭据，D6-03）：版本号在写入前登记，
+        写入任务经 ``asyncio.shield`` 保活——调用方取消不会中断后台 keyring 写入，
+        否则「清理先行、迟到写入落盘」会留下无法定位的孤儿密钥；调用方须在
+        ``finally`` 经 :meth:`discard_prepared_credential` 幂等清除。
 
         T4 并发幂等：检查（lease）-创建-登记（lease）整体处于 per-operation_id
         锁内——查与写之间唯一的 await 点（keyring 线程池写入）期间，同 id 第二个
@@ -938,15 +950,75 @@ class ModelConfigurationService:
             if existing is not None:
                 return existing
 
-            def _write() -> tuple[str, str]:
-                version = str(uuid.uuid4())
-                item = f"model-connection-{version}"
-                cfg.keyring.set_password(cfg.KEYRING_SERVICE_NAME, item, api_key)
-                return f"keyring:{item}", version
+            version = str(uuid.uuid4())
+            item = f"model-connection-{version}"
 
-            ref_version = await ThreadPoolManager().run_async(TaskType.IO, _write)
+            def _write() -> None:
+                cfg.keyring.set_password(cfg.KEYRING_SERVICE_NAME, item, api_key)
+
+            if not temporary:
+                await ThreadPoolManager().run_async(TaskType.IO, _write)
+                ref_version = (f"keyring:{item}", version)
+                self._credential_leases[operation_id] = ref_version
+                return ref_version
+
+            # D6-03：临时凭据——版本先行登记（取消后清理方可定位），写入 shield 保活
+            self._temporary_credential_versions[operation_id] = version
+            write_task: asyncio.Task[None] = asyncio.create_task(ThreadPoolManager().run_async(TaskType.IO, _write))
+            self._pending_credential_writes[operation_id] = write_task
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                # R2：写入任务由 shield 保活，留给 discard_prepared_credential 等待并删除
+                raise
+            except BaseException:
+                # 写入失败：本无落盘项，清除登记避免误导清理方
+                self._pending_credential_writes.pop(operation_id, None)
+                self._temporary_credential_versions.pop(operation_id, None)
+                raise
+            self._pending_credential_writes.pop(operation_id, None)
+            ref_version = (f"keyring:{item}", version)
             self._credential_leases[operation_id] = ref_version
             return ref_version
+
+    async def discard_prepared_credential(self, operation_id: str) -> None:
+        """幂等清除 ``temporary=True`` 准备的临时版本化凭据（D6-03）。
+
+        单次测试结束（成功 / 失败 / 取消）后调用，避免未保存草稿密钥永久残留在
+        OS keyring。覆盖取消竞态：等待在途 keyring 写入任务完成后才删除，防止
+        「先删后写」的迟到写入留下孤儿项；重复调用 / 无登记均为无操作。
+        删除经 IO 线程池执行（R16），失败仅降级记录（不改变测试终态，R9 脱敏）。
+        """
+        async with self._get_prepare_lock(operation_id):
+            write_task = self._pending_credential_writes.pop(operation_id, None)
+            version = self._temporary_credential_versions.pop(operation_id, None)
+            if version is not None:
+                # 仅清理临时登记；保存路径（非 temporary）的凭据租约不受影响
+                self._credential_leases.pop(operation_id, None)
+        if write_task is not None:
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                if not write_task.cancelled():
+                    raise  # R2：调用方取消须传播
+                # 写入任务自身被取消：无可靠落盘结果，继续尝试删除
+            except Exception:
+                pass  # 写入失败：无落盘项可删
+        if version is None:
+            return
+        item = f"model-connection-{version}"
+
+        def _delete() -> None:
+            try:
+                cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, item)
+            except Exception as del_err:  # 缺项 / keyring 不可用：不阻断测试终态
+                cfg.logger.debug(
+                    "Temporary credential keyring item %s not deleted: %s",
+                    item,
+                    cfg.DataSanitizer.sanitize_error(del_err),
+                )
+
+        await ThreadPoolManager().run_async(TaskType.IO, _delete)
 
     def _get_prepare_lock(self, operation_id: str) -> asyncio.Lock:
         """按 operation_id 取绑定当前事件循环的准备锁（R11：loop-local，
@@ -961,6 +1033,15 @@ class ModelConfigurationService:
     # ------------------------------------------------------------------
     # 单次测试上下文（§4.4，MM-09：不写 grants、不改 config_revision、不落盘）
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def is_egress_acknowledged(provider: str) -> bool:
+        """SEC-01：该 provider 在当前外发范围版本下是否已由用户完成外发知情确认。
+
+        供单次测试预检（VM 不直接触 ConfigHandler）；确认记录为持久配置，撤销即时
+        生效；适配器出站前另有 ``verify_egress_ack_permit`` 对实际 provider 现场复查。
+        """
+        return cfg.ConfigHandler.is_ai_external_acknowledged(provider=provider)
 
     async def begin_synthetic_test(
         self,

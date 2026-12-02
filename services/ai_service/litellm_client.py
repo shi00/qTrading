@@ -2401,12 +2401,33 @@ class LiteLLMClient:
 
         Returns:
             {"success": bool, "message": str, "usage": dict}
+
+        D6-03：出站前强制本地模式禁令（SEC-03）与外发知情确认（SEC-01）——两者均
+        置于 litellm 加载 / 网络之前（零出站）；成功 / 失败 / 取消全路径以真实目标
+        （实际 provider/model + 出口主机）写一条 ``EgressAudit`` 终态记录（R2：取消先
+        审计后 raise）。
         """
         if not api_key:
             return {"success": False, "message": "llm_test_need_key"}
 
         if not model:
             return {"success": False, "message": "llm_test_need_model"}
+
+        # SEC-03 / SEC-01：旧链测试出口不经业务门控，必须在任何出站前自校验
+        from utils.config_handler import ConfigHandler
+
+        if ConfigHandler.is_ai_local_only_mode():
+            logger.warning(
+                "[AIService] TestConn | Local-only mode is enabled — cloud test refused (no external requests initiated)"
+            )
+            return {"success": False, "message": "llm_test_local_only_blocked"}
+        if not ConfigHandler.is_ai_external_acknowledged(provider=provider):
+            logger.warning(
+                "[AIService] TestConn | Egress acknowledgment missing for provider '%s' — cloud test refused "
+                "(no external requests initiated)",
+                provider,
+            )
+            return {"success": False, "message": "ai_external_acknowledgment_prompt"}
 
         # 经组合根模块属性访问：保证测试 patch services.ai_service._ensure_litellm_loaded /
         # _check_reasoning_support / acompletion 生效。sys.modules 而非 import 避免触发
@@ -2429,33 +2450,15 @@ class LiteLLMClient:
             litellm_model = f"{provider}/{model}" if provider else model
             supports_reasoning = _ai._check_reasoning_support(litellm_model)
 
+            test_messages = [{"role": "user", "content": "Hi"}]
             request_params = LiteLLMClient._build_litellm_params(
                 test_config,
-                [{"role": "user", "content": "Hi"}],
+                test_messages,
                 max_tokens=1,
                 timeout=DEFAULT_VERIFY_TIMEOUT,
             )
-
-            from utils.proxy_manager import ProxyManager
-
-            with ProxyManager.litellm_env_context():
-                response = await _ai.acompletion(**request_params)
-
-            result = {"success": True, "message": "Connection successful"}
-
-            if hasattr(response, "usage") and response.usage:  # type: ignore[union-attr]
-                result["usage"] = {
-                    "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),  # type: ignore[union-attr]
-                    "completion_tokens": getattr(response.usage, "completion_tokens", 0),  # type: ignore[union-attr]
-                    "total_tokens": getattr(response.usage, "total_tokens", 0),  # type: ignore[union-attr]
-                }
-
-            if supports_reasoning:
-                result["reasoning_supported"] = True
-
-            return result
-
         except Exception as e:
+            # 参数构建失败即零出站：不写外发审计（未发生的尝试不得伪装为 failed 外发）
             error_info = log_classified(
                 logger,
                 e,
@@ -2468,6 +2471,52 @@ class LiteLLMClient:
                 "message": error_info["message_key"],
                 "error_code": error_info["code"],
             }
+
+        audit_kwargs: dict = {
+            "destination": f"llm:{litellm_model}",
+            "category": "verify",
+            "item_count": len(test_messages),
+            "payload_size_bytes": sum(len(m.get("content") or "") for m in test_messages),
+            "destination_host": destination_host_from_url(base_url),
+        }
+
+        from utils.proxy_manager import ProxyManager
+
+        try:
+            with ProxyManager.litellm_env_context():
+                response = await _ai.acompletion(**request_params)
+        except asyncio.CancelledError:
+            await _audit_egress_outcome(status="cancelled", error_category="cancelled", **audit_kwargs)
+            raise  # R2: 先审计后传播
+        except Exception as e:
+            error_info = log_classified(
+                logger,
+                e,
+                "llm",
+                "[AIService] TestConn | Test connection failed (%s): %s",
+                exc_info=True,
+            )
+            await _audit_egress_outcome(status="failed", error_category=error_info["code"], **audit_kwargs)
+            return {
+                "success": False,
+                "message": error_info["message_key"],
+                "error_code": error_info["code"],
+            }
+
+        result = {"success": True, "message": "Connection successful"}
+
+        if hasattr(response, "usage") and response.usage:  # type: ignore[union-attr]
+            result["usage"] = {
+                "prompt_tokens": getattr(response.usage, "prompt_tokens", 0),  # type: ignore[union-attr]
+                "completion_tokens": getattr(response.usage, "completion_tokens", 0),  # type: ignore[union-attr]
+                "total_tokens": getattr(response.usage, "total_tokens", 0),  # type: ignore[union-attr]
+            }
+
+        if supports_reasoning:
+            result["reasoning_supported"] = True
+
+        await _audit_egress_outcome(status="sent", **audit_kwargs)
+        return result
 
 
 # ---------------------------------------------------------------------------
