@@ -19,7 +19,9 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TypeVar
 
 from core.i18n import LOCALE_MAP, SUPPORTED_LOCALES
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
@@ -30,6 +32,8 @@ from utils.security_utils import SecurityManager
 from utils.thread_pool import TaskType, ThreadPoolManager
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
 
 
 # --- Validation bounds (与原 system_tab 一致) ---
@@ -103,6 +107,27 @@ class SystemSettingsState:
     # F4（检视 06）：系统 keyring 后端不可用时为 False，View 据此在设置页顶部显示
     # 安全告警，提示凭证将降级到 AES 加密配置（较低安全级别），推荐改用环境变量。
     keyring_available: bool = True
+    # D8-06：keyring 可用性异步探测中为 True。避免在探测结果未知时把「未探测」
+    # 渲染为「无问题」（R21）；View 仅在探测完成后按 keyring_available 决策告警。
+    keyring_checking: bool = True
+
+
+@dataclass(frozen=True)
+class _ConfigSnapshot:
+    """IO 线程池读取的配置 + keyring 可用性快照（不可变，跨线程传递）。"""
+
+    locale: str
+    theme: str
+    log_level: str
+    concurrency: int
+    pool_size: int
+    db_overflow: int
+    db_timeout: int
+    io_workers: int
+    cpu_workers: int
+    no_proxy: tuple[str, ...]
+    using_legacy_key: bool
+    keyring_available: bool
 
 
 class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
@@ -120,8 +145,9 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
     """
 
     def __init__(self) -> None:
-        # 默认使用模块级 ConfigHandler/ThreadPoolManager（与原 system_tab 行为一致）
-        # 通过 _load_config_to_state 同步初始化 state
+        # D8-06: 构造期不做任何同步 IO（配置读盘 / keyring 探测）。初始 state 为
+        # 默认值且 keyring_checking=True，挂载后由 View 经 page.run_task 调 load()
+        # 在 IO 线程池异步加载（R16）。
         self._state = SystemSettingsState()
         self._init_mixin_fields()
         # MAJOR-08: 记录最近一次已派发的保存 (签名 + 时刻)。Enter 提交会使
@@ -129,7 +155,8 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
         # 用该记录在 _SAVE_DEDUP_WINDOW_S 窗口内去重, 避免重复写入 / 重复线程池
         # 重载 / 伪 "保存失败" 吐司。空 dict 起步 (首次保存一律放行)。
         self._last_save_signature: dict[str, tuple[str, float]] = {}
-        self._load_config_to_state()
+        # D8-06: 加载代次，防止并发 load / dispose 后的迟到快照覆盖新状态。
+        self._load_generation = 0
 
     # --- Config loading ---
 
@@ -152,12 +179,59 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
                 return mapped
         return default
 
-    def _load_config_to_state(self) -> None:
-        """从 ConfigHandler 加载配置到 state（同步, 仅在 __init__ 调用一次）。"""
+    async def load(self) -> None:
+        """异步加载配置与 keyring 可用性（挂载后由 View 经 ``page.run_task`` 触发）。
+
+        所有同步读盘与 keyring 探测都在 IO 线程池执行（R16），不阻塞事件循环线程。
+        R2：取消时显式传播。并发/迟到快照经 ``_load_generation`` 丢弃。
+        """
+        self._track_inflight_cancellable()
+        self._load_generation += 1
+        generation = self._load_generation
+        self._set_state(keyring_checking=True)
+        try:
+            snapshot = await ThreadPoolManager().run_async(TaskType.IO, self._read_config_snapshot)
+        except asyncio.CancelledError:
+            raise  # R2: 必须传播
+        except Exception as ex:
+            logger.error(
+                "[SystemSettingsVM] Config load failed: %s",
+                DataSanitizer.sanitize_error(ex),
+                exc_info=True,
+            )
+            if generation == self._load_generation and not self._disposed:
+                # 无法确定 keyring 可用性时按不可用处理（fail closed），避免把
+                # 「未知」渲染成「无问题」（R21）。
+                self._set_state(keyring_checking=False, keyring_available=False)
+            return
+        if generation != self._load_generation or self._disposed:
+            return
+        self._apply_config_snapshot(snapshot)
+
+    @staticmethod
+    def _read_config_snapshot() -> _ConfigSnapshot:
+        """在 IO 线程池读取配置与 keyring 可用性（同步阻塞，禁止在事件循环线程调用）。"""
+        return _ConfigSnapshot(
+            locale=ConfigHandler.get_locale(),
+            theme=ConfigHandler.get_theme_name(),
+            log_level=ConfigHandler.get_log_level(),
+            concurrency=ConfigHandler.get_sync_max_concurrent_heavy(),
+            pool_size=ConfigHandler.get_db_connection_pool_size(),
+            db_overflow=ConfigHandler.get_db_max_overflow(),
+            db_timeout=ConfigHandler.get_db_pool_timeout(),
+            io_workers=ConfigHandler.get_max_io_workers(),
+            cpu_workers=ConfigHandler.get_max_cpu_workers(),
+            no_proxy=tuple(ConfigHandler.get_no_proxy_domains()),
+            using_legacy_key=SecurityManager.has_legacy_key_files(),
+            keyring_available=is_keyring_available(),
+        )
+
+    def _apply_config_snapshot(self, snapshot: _ConfigSnapshot) -> None:
+        """把已加载快照规范化后写入 state（含 Dropdown 非法值兜底）。"""
         # 规范化 Dropdown 绑定的枚举值, 防止 config 非法值致客户端崩溃 (FIX: system-tab index 崩溃)
-        raw_locale = ConfigHandler.get_locale()
-        raw_theme = ConfigHandler.get_theme_name()
-        raw_log = ConfigHandler.get_log_level()
+        raw_locale = snapshot.locale
+        raw_theme = snapshot.theme
+        raw_log = snapshot.log_level
         language_value = self._normalize_dropdown_value(raw_locale, SUPPORTED_LOCALES, "zh_CN", alias=LOCALE_MAP)
         theme_value = self._normalize_dropdown_value(raw_theme, _VALID_THEMES, "dark")
         log_level_value = self._normalize_dropdown_value(raw_log, _VALID_LOG_LEVELS, "INFO")
@@ -179,25 +253,56 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
                 raw_log,
                 log_level_value,
             )
-        self._state = SystemSettingsState(
+        self._set_state(
             language_value=language_value,
             theme_value=theme_value,
-            concurrency_value=str(ConfigHandler.get_sync_max_concurrent_heavy()),
+            concurrency_value=str(snapshot.concurrency),
             log_level_value=log_level_value,
-            pool_size_value=str(ConfigHandler.get_db_connection_pool_size()),
-            db_overflow_value=str(ConfigHandler.get_db_max_overflow()),
-            db_timeout_value=str(ConfigHandler.get_db_pool_timeout()),
-            io_workers_value=str(ConfigHandler.get_max_io_workers()),
-            cpu_workers_value=str(ConfigHandler.get_max_cpu_workers()),
-            no_proxy_value=",".join(ConfigHandler.get_no_proxy_domains()),
+            pool_size_value=str(snapshot.pool_size),
+            db_overflow_value=str(snapshot.db_overflow),
+            db_timeout_value=str(snapshot.db_timeout),
+            io_workers_value=str(snapshot.io_workers),
+            cpu_workers_value=str(snapshot.cpu_workers),
+            no_proxy_value=",".join(snapshot.no_proxy),
             # F3（检视 06）：过渡期安全告警——仍存在 legacy 明文密钥文件即提示，
             # 引导用户迁移到 keyring / 环境变量。
-            using_legacy_key=SecurityManager.has_legacy_key_files(),
-            # F4（检视 06）：keyring 可用性（启动期已预检并缓存），不可用即提示
+            using_legacy_key=snapshot.using_legacy_key,
+            # F4（检视 06）：keyring 可用性（IO 线程池探测），不可用即提示
             # 凭证将降级存储，推荐改用环境变量。
-            keyring_available=is_keyring_available(),
-            is_saving=False,
+            keyring_available=snapshot.keyring_available,
+            keyring_checking=False,
         )
+
+    # --- Persist coordination (R16 + 取消时等底层写入结果确定) ---
+
+    async def _run_persist(self, func: Callable[..., T], *args: object) -> T:
+        """在 IO 线程池执行同步落盘，取消时等底层写入结果确定后再协调 UI 状态。
+
+        - 正常完成：返回写入结果，``is_saving`` 由调用方 finally 释放。
+        - 外层被取消：``asyncio.shield`` 保证底层 persist task 继续执行；注册完成
+          回调，仅在底层写入真正终结后释放 ``is_saving``（避免后台迟到写入与 UI
+          状态分裂 / 并发第二次写），随后传播 CancelledError（R2）。
+        """
+        persist_task = asyncio.create_task(ThreadPoolManager().run_async(TaskType.IO, func, *args))
+        try:
+            return await asyncio.shield(persist_task)
+        except asyncio.CancelledError:
+            persist_task.add_done_callback(self._release_saving_when_settled)
+            raise  # R2: 必须传播
+
+    def _release_saving_when_settled(self, task: asyncio.Task[T]) -> None:
+        """persist task 终结回调：记录迟到失败并在写入落定后释放 ``is_saving``。"""
+        if task.cancelled():
+            logger.debug("[SystemSettingsVM] persist cancelled before settling")
+        else:
+            exc = task.exception()
+            if exc is not None:
+                logger.error(
+                    "[SystemSettingsVM] Late persist failed: %s",
+                    DataSanitizer.sanitize_error(exc),
+                    exc_info=exc,
+                )
+        self._set_state(is_saving=False)
 
     # --- Update commands (View 通过 set_* 更新本地 state) ---
 
@@ -312,8 +417,13 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
         if self._state.is_saving:
             return False
         self._set_state(is_saving=True)
+        persist_cancelled = False
         try:
-            success = await ThreadPoolManager().run_async(TaskType.IO, ConfigHandler.set_locale, new_locale)
+            try:
+                success = await self._run_persist(ConfigHandler.set_locale, new_locale)
+            except asyncio.CancelledError:
+                persist_cancelled = True
+                raise
             if not success:
                 logger.warning(
                     "[SystemSettingsVM] set_locale returned False for locale=%s",
@@ -329,15 +439,21 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
             )
             return False
         finally:
-            self._set_state(is_saving=False)
+            if not persist_cancelled:
+                self._set_state(is_saving=False)
 
     async def save_theme(self, new_theme: str) -> bool:
         """保存主题配置。"""
         if self._state.is_saving:
             return False
         self._set_state(is_saving=True)
+        persist_cancelled = False
         try:
-            success = await ThreadPoolManager().run_async(TaskType.IO, ConfigHandler.set_theme_name, new_theme)
+            try:
+                success = await self._run_persist(ConfigHandler.set_theme_name, new_theme)
+            except asyncio.CancelledError:
+                persist_cancelled = True
+                raise
             if not success:
                 logger.warning(
                     "[SystemSettingsVM] set_theme_name returned False for theme=%s",
@@ -353,15 +469,21 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
             )
             return False
         finally:
-            self._set_state(is_saving=False)
+            if not persist_cancelled:
+                self._set_state(is_saving=False)
 
     async def save_log_level(self, new_level: str) -> bool:
         """保存日志级别配置。"""
         if self._state.is_saving:
             return False
         self._set_state(is_saving=True)
+        persist_cancelled = False
         try:
-            success = await ThreadPoolManager().run_async(TaskType.IO, ConfigHandler.set_log_level, new_level)
+            try:
+                success = await self._run_persist(ConfigHandler.set_log_level, new_level)
+            except asyncio.CancelledError:
+                persist_cancelled = True
+                raise
             if not success:
                 # 与 save_language/save_theme 同契约: set_typed 返回 False (校验/落盘失败)
                 # 时不得伪装成功, 运行时级别保持与磁盘一致 (避免重启后回退漂移)。
@@ -379,7 +501,8 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
             )
             return False
         finally:
-            self._set_state(is_saving=False)
+            if not persist_cancelled:
+                self._set_state(is_saving=False)
 
     async def save_concurrency(self, raw_val: str) -> bool:
         """保存同步重任务并发数 (范围 1-32)。
@@ -396,8 +519,13 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
         if not (_CONCURRENCY_MIN <= val <= _CONCURRENCY_MAX):
             return False
         self._set_state(is_saving=True)
+        persist_cancelled = False
         try:
-            success = await ThreadPoolManager().run_async(TaskType.IO, ConfigHandler.set_sync_max_concurrent_heavy, val)
+            try:
+                success = await self._run_persist(ConfigHandler.set_sync_max_concurrent_heavy, val)
+            except asyncio.CancelledError:
+                persist_cancelled = True
+                raise
             if not success:
                 # UIR-F22-001: 落盘失败时不得伪装成功（否则 UI 提示已保存而配置未生效）。
                 logger.warning("[SystemSettingsVM] set_sync_max_concurrent_heavy returned False for value=%s", val)
@@ -411,7 +539,8 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
             )
             return False
         finally:
-            self._set_state(is_saving=False)
+            if not persist_cancelled:
+                self._set_state(is_saving=False)
 
     async def save_db_pool(self, pool_size_str: str, max_overflow_str: str, timeout_str: str) -> bool:
         """保存 DB 连接池配置 (pool_size 1-50, overflow 0-50, timeout 5-300)。
@@ -451,16 +580,22 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
                 return False
             return True
 
+        persist_cancelled = False
         try:
-            # UIR-F22-001: 任一 setter 落盘失败即返回 False（失败项已由闭包内 warning 记录）。
-            return await ThreadPoolManager().run_async(TaskType.IO, _save_db_pool_sync)
+            try:
+                # UIR-F22-001: 任一 setter 落盘失败即返回 False（失败项已由闭包内 warning 记录）。
+                return await self._run_persist(_save_db_pool_sync)
+            except asyncio.CancelledError:
+                persist_cancelled = True
+                raise
         except asyncio.CancelledError:
             raise  # R2
         except Exception as ex:
             logger.error("[SystemSettingsVM] DBPool | Save failed: %s", DataSanitizer.sanitize_error(ex), exc_info=True)
             return False
         finally:
-            self._set_state(is_saving=False)
+            if not persist_cancelled:
+                self._set_state(is_saving=False)
 
     async def save_thread_pool(self, io_str: str, cpu_str: str) -> bool:
         """保存线程池配置 (io 4-512, cpu 1-64), 仅保存成功才 reload ThreadPoolManager。
@@ -493,8 +628,13 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
                 return False
             return True
 
+        persist_cancelled = False
         try:
-            saved = await ThreadPoolManager().run_async(TaskType.IO, _save_thread_pool_sync)
+            try:
+                saved = await self._run_persist(_save_thread_pool_sync)
+            except asyncio.CancelledError:
+                persist_cancelled = True
+                raise
             if not saved:
                 # UIR-F22-001: 落盘失败不得重载 —— 重载会把旧配置的池按新值重建或与磁盘不一致。
                 return False
@@ -509,7 +649,8 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
             )
             return False
         finally:
-            self._set_state(is_saving=False)
+            if not persist_cancelled:
+                self._set_state(is_saving=False)
 
     async def save_no_proxy(self, raw_text: str) -> bool:
         """保存 no-proxy 域名列表 (逗号分隔), 仅保存成功才 reapply proxy policy。
@@ -524,8 +665,13 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
         else:
             domains = [d.strip() for d in raw_text.split(",") if d.strip()]
         self._set_state(is_saving=True)
+        persist_cancelled = False
         try:
-            saved = await ThreadPoolManager().run_async(TaskType.IO, ConfigHandler.set_no_proxy_domains, domains)
+            try:
+                saved = await self._run_persist(ConfigHandler.set_no_proxy_domains, domains)
+            except asyncio.CancelledError:
+                persist_cancelled = True
+                raise
             if not saved:
                 # UIR-F22-001: 落盘失败时不重应用代理策略（否则运行时策略与磁盘配置漂移）。
                 logger.warning("[SystemSettingsVM] set_no_proxy_domains returned False for domains=%s", domains)
@@ -543,4 +689,5 @@ class SystemSettingsViewModel(ObservableViewModelMixin[SystemSettingsState]):
             )
             return False
         finally:
-            self._set_state(is_saving=False)
+            if not persist_cancelled:
+                self._set_state(is_saving=False)

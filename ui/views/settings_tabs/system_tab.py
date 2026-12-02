@@ -270,6 +270,14 @@ def SystemTab(show_snack_callback: Callable) -> ft.Container:
     # --- SystemSettingsViewModel for ConfigHandler-driven settings (Task 5.2) ---
     settings_state, settings_vm = use_viewmodel(factory=lambda: SystemSettingsViewModel())
 
+    def _trigger_settings_load() -> None:
+        """挂载后触发配置/keyring 异步加载 (D8-06: 读盘与 keyring 探测走 IO 线程池)。"""
+        page = _get_page()
+        if page is not None:
+            page.run_task(settings_vm.load)
+
+    ft.use_effect(_trigger_settings_load, dependencies=[])
+
     # --- Pure UI state (diagnostics_exporting 为纯 UI state, 不下沉 VM) ---
     # 其余字段直接消费 settings_state.* (VM 单一真值源, set_* 触发 _notify → 重渲染)
     diagnostics_exporting, set_diagnostics_exporting = ft.use_state(False)
@@ -1042,8 +1050,9 @@ def SystemTab(show_snack_callback: Callable) -> ft.Container:
             ]
         )
     # F4（检视 06）：keyring 后端不可用告警——凭证将降级到 AES 加密配置
-    # （较低安全级别），提示改为环境变量方式保存凭证。
-    if not settings_state.keyring_available:
+    # （较低安全级别），提示改为环境变量方式保存凭证。D8-06: 探测完成前
+    # (keyring_checking=True) 不渲染告警，避免把「未探测」误渲染为「无问题」。
+    if not settings_state.keyring_checking and not settings_state.keyring_available:
         core_config_controls.extend(
             [
                 ft.Container(height=10),

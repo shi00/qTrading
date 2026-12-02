@@ -87,6 +87,27 @@ def _hermetic_keyring_probe():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _passthrough_thread_pool():
+    """D8-06: 默认把 ThreadPoolManager 替换为同步 passthrough，供同步用例
+    ``asyncio.run(vm.load())`` 使用；异步用例的 ``mock_thread_pool`` 内层覆盖。"""
+
+    async def _passthrough(task_type, func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    mock_tpm = MagicMock()
+    mock_tpm.run_async = AsyncMock(side_effect=_passthrough)
+    mock_tpm.reload_config = MagicMock()
+    mock_tpm.submit = MagicMock()
+    with patch("ui.viewmodels.system_settings_view_model.ThreadPoolManager", return_value=mock_tpm):
+        yield mock_tpm
+
+
+def _load_sync(vm: SystemSettingsViewModel) -> None:
+    """同步用例中加载配置（D8-06: load 为异步命令）。"""
+    asyncio.run(vm.load())
+
+
 # --- State immutability ---
 
 
@@ -441,11 +462,9 @@ class TestConstructorInjection:
         custom_ch.get_max_io_workers.return_value = 12
         custom_ch.get_max_cpu_workers.return_value = 6
         custom_ch.get_no_proxy_domains.return_value = ["x.com"]
-        with (
-            patch("ui.viewmodels.system_settings_view_model.ConfigHandler", custom_ch),
-            patch("ui.viewmodels.system_settings_view_model.ThreadPoolManager"),
-        ):
+        with patch("ui.viewmodels.system_settings_view_model.ConfigHandler", custom_ch):
             vm = SystemSettingsViewModel()
+            _load_sync(vm)
             assert vm.state.language_value == "en_US"
             assert vm.state.theme_value == "navy"
             assert vm.state.concurrency_value == "2"
@@ -652,11 +671,13 @@ class TestUsingLegacyKey:
     @patch("ui.viewmodels.system_settings_view_model.SecurityManager.has_legacy_key_files", return_value=True)
     def test_true_when_legacy_key_files_exist(self, mock_has, mock_config_handler):
         vm = _make_vm(mock_config_handler)
+        _load_sync(vm)
         assert vm.state.using_legacy_key is True
 
     @patch("ui.viewmodels.system_settings_view_model.SecurityManager.has_legacy_key_files", return_value=False)
     def test_false_when_no_legacy_key_files(self, mock_has, mock_config_handler):
         vm = _make_vm(mock_config_handler)
+        _load_sync(vm)
         assert vm.state.using_legacy_key is False
 
     def test_default_state_field_exists(self, mock_config_handler):
@@ -670,11 +691,13 @@ class TestKeyringAvailable:
     def test_true_when_keyring_available(self, mock_config_handler):
         with patch("ui.viewmodels.system_settings_view_model.is_keyring_available", return_value=True):
             vm = _make_vm(mock_config_handler)
+            _load_sync(vm)
         assert vm.state.keyring_available is True
 
     def test_false_when_keyring_unavailable(self, mock_config_handler):
         with patch("ui.viewmodels.system_settings_view_model.is_keyring_available", return_value=False):
             vm = _make_vm(mock_config_handler)
+            _load_sync(vm)
         assert vm.state.keyring_available is False
 
     def test_default_state_field_exists(self):
@@ -697,7 +720,9 @@ class TestDropdownValueNormalization:
         """按需覆写 getter 后构造 VM。"""
         for name, value in overrides.items():
             getattr(mock_config_handler, name).return_value = value
-        return SystemSettingsViewModel(), mock_config_handler
+        vm = SystemSettingsViewModel()
+        _load_sync(vm)
+        return vm, mock_config_handler
 
     def test_invalid_theme_falls_back_to_default(self, mock_config_handler):
         vm, _ = self._vm_with(mock_config_handler, **{"get_theme_name": "system"})
@@ -766,3 +791,83 @@ class TestDropdownValueNormalization:
         """alias 未命中且不在合法集合时回落 default。"""
         normalize = SystemSettingsViewModel._normalize_dropdown_value
         assert normalize("en-GB", ["zh_CN", "en_US"], "zh_CN", alias={"en": "en_US"}) == "zh_CN"
+
+
+# --- D8-06: 异步加载配置与 keyring 可用性 (R16) ---
+
+
+class TestAsyncConfigLoad:
+    """构造期不做同步 IO；挂载后 load() 经 IO 线程池读取（R16）。"""
+
+    def test_constructor_does_not_read_config(self, mock_config_handler):
+        vm = SystemSettingsViewModel()
+        mock_config_handler.get_locale.assert_not_called()
+        mock_config_handler.get_theme_name.assert_not_called()
+        assert vm.state.keyring_checking is True
+
+    @pytest.mark.asyncio
+    async def test_load_offloads_to_io_pool_and_applies(self, mock_config_handler, mock_thread_pool):
+        mock_config_handler.get_theme_name.return_value = "navy"
+        vm = SystemSettingsViewModel()
+        await vm.load()
+        args, _ = mock_thread_pool[0].run_async.call_args
+        assert args[0] is TaskType.IO
+        assert vm.state.theme_value == "navy"
+        assert vm.state.keyring_checking is False
+
+    @pytest.mark.asyncio
+    async def test_load_failure_clears_checking(self, mock_config_handler, mock_thread_pool):
+        mock_thread_pool[0].run_async = AsyncMock(side_effect=RuntimeError("disk unavailable"))
+        vm = SystemSettingsViewModel()
+        await vm.load()
+        assert vm.state.keyring_checking is False
+        # 无法判定可用性时 fail closed，不得渲染为「无问题」（R21）。
+        assert vm.state.keyring_available is False
+
+    @pytest.mark.asyncio
+    async def test_load_cancelled_propagates(self, mock_config_handler, mock_thread_pool):
+        mock_thread_pool[0].run_async = AsyncMock(side_effect=asyncio.CancelledError())
+        vm = SystemSettingsViewModel()
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await vm.load()
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+
+
+# --- D8-06: 取消时等底层写入结果确定后再协调 is_saving ---
+
+
+class TestPersistCancellationSettlement:
+    """取消只终止等待；is_saving 保持到 IO 写入真正终结，防迟到写入与状态分裂。"""
+
+    @pytest.mark.asyncio
+    async def test_cancel_keeps_saving_until_persist_settles(self, mock_config_handler, mock_thread_pool):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow_run_async(task_type, func, *args, **kwargs):
+            started.set()
+            await release.wait()
+            return func(*args, **kwargs)
+
+        mock_thread_pool[0].run_async = AsyncMock(side_effect=_slow_run_async)
+        vm = SystemSettingsViewModel()
+        task = asyncio.create_task(vm.save_language("en_US"))
+        await started.wait()
+        assert vm.state.is_saving is True
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await task
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+
+        # 底层写入尚未终结：is_saving 必须保持 True，阻止并发第二次写。
+        assert vm.state.is_saving is True
+        assert await vm.save_theme("light") is False
+
+        release.set()
+        for _ in range(100):
+            if not vm.state.is_saving:
+                break
+            await asyncio.sleep(0)
+        assert vm.state.is_saving is False
+        mock_config_handler.set_locale.assert_called_once_with("en_US")
