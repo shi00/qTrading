@@ -874,6 +874,26 @@ class TestDecisionCenterPanel:
         assert "agent_decision_submitting" in _buttons(_panel(state))
 
 
+class TestFormatFallback:
+    def test_missing_param_keeps_placeholder_without_keyerror(self) -> None:
+        """缺参时复用 I18n.get 内置兜底返回原模板，不抛 KeyError（D09-08）。"""
+
+        from ui.views import decision_center_panel as panel_mod
+
+        rendered = panel_mod._format("agent_decision_scope_fmt", (("execution", "e-1"),))
+        assert isinstance(rendered, str)
+        assert "{round}" in rendered and "{stage}" in rendered, "缺参应保留原占位而非崩溃"
+
+    def test_clarification_without_round_renders_sentinel_not_none(self) -> None:
+        """无轮澄清（round_id=None）渲染缺失值哨兵，不出现英文 'None' 字面量（D09-08）。"""
+
+        item = replace(_auth_item(), round_id=None)
+        texts = _texts(_panel(DecisionCenterState(available=True, items=(item,))))
+        scope = next(text for text in texts if "e-1" in text)
+        assert "None" not in scope, "round_id 缺失不得渲染为英文 None 字面量"
+        assert "—" in scope, "round_id 缺失应以哨兵呈现"
+
+
 # ---------------------------------------------------------------------------
 # 双语 i18n
 # ---------------------------------------------------------------------------

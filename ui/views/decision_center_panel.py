@@ -31,10 +31,9 @@ _STAGE_KEYS = {
 
 
 def _format(key: str, params: tuple[tuple[str, str], ...] = ()) -> str:
-    """按 key + 参数渲染本地化文案（参数缺失保持原占位，不猜）。"""
+    """按 key + 参数渲染本地化文案（复用 I18n.get 内置占位异常兜底）。"""
 
-    text = I18n.get(key)
-    return text.format(**dict(params)) if params else text
+    return I18n.get(key, **dict(params)) if params else I18n.get(key)
 
 
 def _session_label(title: str | None) -> str:
@@ -153,7 +152,7 @@ def _build_item(
                 "agent_decision_scope_fmt",
                 (
                     ("execution", item.execution_id),
-                    ("round", item.round_id),
+                    ("round", item.round_id or "—"),
                     ("stage", I18n.get(_STAGE_KEYS.get(item.stage, "agent_decision_stage_unknown"))),
                 ),
             ),
