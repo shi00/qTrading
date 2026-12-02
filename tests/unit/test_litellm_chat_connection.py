@@ -10,8 +10,8 @@
   闭合且校验通过才派发 tool_call_closed；缺结束标记（断流）不得因迭代耗尽
   而成功；
 - usage 经 ``normalize_litellm_usage`` 归一化，缺失保 None 不倒灌 0（R21）；
-- deadline 预算、凭据租约一致性（F06）、SEC-01 零出站门、CancelledError 传播
-  （R2）；
+- deadline 预算、凭据租约一致性（F06）、SEC-01 本次尝试许可门（D13-002，零出站）、
+  CancelledError 传播（R2）；
 - ``ChatInferenceAdapter`` 聊天适配器协议（云实现委托单连接入口）。
 
 非目标：ScenarioExecutor 路由/候选/结算（B-02-3）、GatewayModel SDK 映射
@@ -24,6 +24,7 @@ import asyncio
 import base64
 import io
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -47,17 +48,19 @@ from core.model_management_types import (
     TextContentPart,
 )
 from services.ai_service.litellm_client import LiteLLMChatAdapter, LiteLLMClient
+from utils.egress_ack import bind_egress_ack_permit, verify_egress_ack_permit
 
 
 @pytest.fixture(autouse=True)
-def _ack_egress_and_isolate_audit(tmp_path):
-    """SEC-01 门控默认视为已确认（门控拒绝语义由专项用例覆盖）；审计落盘隔离到临时目录。"""
+def _gate_and_audit_isolation(tmp_path):
+    """SEC-01 许可门控默认放行（门控绑定语义由 TestInvokeChatConnectionGates 以真实
+    实现专项覆盖）；审计落盘隔离到临时目录。"""
 
     from utils.egress_audit import EgressAudit
 
     EgressAudit._reset_singleton()
     EgressAudit._configure_for_tests(str(tmp_path / "egress_audit.jsonl"))
-    with patch("services.ai_service.litellm_client.is_egress_acknowledged", return_value=True):
+    with patch("services.ai_service.litellm_client.verify_egress_ack_permit"):
         yield
 
 
@@ -71,6 +74,19 @@ def _attempt_context() -> AttemptContext:
         invocation_id="inv-1",
         attempt_id="att-1",
     )
+
+
+def _permit_context(connection: ResolvedConnection) -> AttemptContext:
+    """构造绑定本次尝试 / 连接 / 目标 / 有效期的外发确认许可（D13-002）。"""
+    loop = asyncio.get_running_loop()
+    base = _attempt_context()
+    permit = bind_egress_ack_permit(
+        attempt_context=base,
+        resolved_connection=connection,
+        now=loop.time(),
+        deadline=loop.time() + 60.0,
+    )
+    return replace(base, egress_permit=permit)
 
 
 def _connection(**overrides: Any) -> ResolvedConnection:
@@ -991,22 +1007,100 @@ class TestInvokeChatConnectionStreamDeadline:
 # 门控与预算（SEC-01 / deadline / F06 租约）
 # ---------------------------------------------------------------------------
 class TestInvokeChatConnectionGates:
-    async def test_sec01_unacknowledged_zero_outbound(self):
-        """SEC-01 未确认 → AIPolicyNotAcknowledgedError，零出站。"""
+    async def test_missing_permit_fails_closed(self):
+        """D6-01：未绑定本次许可 → AIPolicyNotAcknowledgedError，零出站。
+
+        与 invoke_single_connection 同源 fail-closed：不得回退到旧链进程级全局确认。
+        """
 
         request = _chat_request()
         acompletion = AsyncMock(return_value=_nonstream_response())
         with (
-            patch("services.ai_service.litellm_client.is_egress_acknowledged", return_value=False),
+            patch(
+                "services.ai_service.litellm_client.verify_egress_ack_permit",
+                wraps=verify_egress_ack_permit,
+            ),
+            patch("utils.egress_ack.ConfigHandler.is_ai_external_acknowledged", return_value=True),
             patch("services.ai_service.acompletion", acompletion),
         ):
             from core.errors import AIPolicyNotAcknowledgedError
 
-            with pytest.raises(AIPolicyNotAcknowledgedError) as excinfo:
+            with pytest.raises(AIPolicyNotAcknowledgedError, match="missing or invalid permit") as excinfo:
                 await LiteLLMClient(MagicMock()).invoke_chat_connection(
                     request, _connection(), request.deadline, _attempt_context(), stream=False
                 )
         assert excinfo.value.info.code == "ai_policy_not_acknowledged"
+        assert excinfo.value.message.key == "ai_external_acknowledgment_prompt"
+        assert acompletion.await_count == 0
+
+    async def test_valid_permit_dispatches_without_legacy_global_ack(self):
+        """D6-01 回归：本次许可有效 + provider 已确认即出站，不再依赖旧链全局确认。
+
+        纯统一模型管理用户从未写过旧链全局确认项（``is_egress_acknowledged()`` 恒 False）
+        时，聊天回合不得被误拒。
+        """
+
+        request = _chat_request()
+        connection = _connection()
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        with (
+            patch(
+                "services.ai_service.litellm_client.verify_egress_ack_permit",
+                wraps=verify_egress_ack_permit,
+            ),
+            patch("services.ai_service.litellm_client.is_egress_acknowledged", return_value=False),
+            patch("utils.egress_ack.ConfigHandler.is_ai_external_acknowledged", return_value=True),
+            patch("services.ai_service.acompletion", acompletion),
+        ):
+            result = await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _permit_context(connection), stream=False
+            )
+        assert result.finish_reason == "final"
+        assert acompletion.await_count == 1
+
+    async def test_permit_provider_not_acknowledged_denied(self):
+        """本次许可绑定 provider 未确认 → 拒绝零出站（撤销即时生效）。"""
+
+        request = _chat_request()
+        connection = _connection()
+        acompletion = AsyncMock(return_value=_nonstream_response())
+        with (
+            patch(
+                "services.ai_service.litellm_client.verify_egress_ack_permit",
+                wraps=verify_egress_ack_permit,
+            ),
+            patch("utils.egress_ack.ConfigHandler.is_ai_external_acknowledged", return_value=False),
+            patch("services.ai_service.acompletion", acompletion),
+        ):
+            from core.errors import AIPolicyNotAcknowledgedError
+
+            with pytest.raises(AIPolicyNotAcknowledgedError, match="not acknowledged"):
+                await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                    request, connection, request.deadline, _permit_context(connection), stream=False
+                )
+        assert acompletion.await_count == 0
+
+    async def test_permit_bound_to_other_target_rejected(self):
+        """许可目标与本次连接不一致 → 拒绝（换目标不可复用）。"""
+
+        request = _chat_request()
+        permit_context = _permit_context(_connection())
+        other_target = _connection(api_base="https://api.other.com/v1")
+        acompletion = AsyncMock(return_value=_nonstream_response())
+        with (
+            patch(
+                "services.ai_service.litellm_client.verify_egress_ack_permit",
+                wraps=verify_egress_ack_permit,
+            ),
+            patch("utils.egress_ack.ConfigHandler.is_ai_external_acknowledged", return_value=True),
+            patch("services.ai_service.acompletion", acompletion),
+        ):
+            from core.errors import AIPolicyNotAcknowledgedError
+
+            with pytest.raises(AIPolicyNotAcknowledgedError, match="egress target mismatch"):
+                await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                    request, other_target, request.deadline, permit_context, stream=False
+                )
         assert acompletion.await_count == 0
 
     async def test_deadline_exhausted_before_dispatch(self):
