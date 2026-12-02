@@ -29,6 +29,7 @@ from core.model_management_types import (
     AdapterResponse,
     AttemptContext,
     ConfigurationSaveOutcome,
+    CredentialReleaseOutcome,
     InferenceRequest,
     ModelConfigurationConflictError,
     ModelManagementSnapshot,
@@ -123,6 +124,7 @@ def _make_service(snapshot: ModelManagementSnapshot | None = None) -> MagicMock:
     svc.resolve_save_outcome = AsyncMock(return_value=ConfigurationSaveOutcome(status="committed", current_revision=2))
     svc.prepare_credential_version = AsyncMock(return_value=("keyring:new", "v-new"))
     svc.discard_prepared_credential = AsyncMock()
+    svc.release_credential = AsyncMock(return_value=CredentialReleaseOutcome(status="released", keyring_deleted=True))
     svc.is_egress_acknowledged = MagicMock(return_value=True)
     svc.begin_synthetic_test = AsyncMock(
         return_value=SyntheticTestContext(
@@ -1071,6 +1073,63 @@ class TestCredential:
         assert conn["credential_ref"] is None
         assert conn["credential_version"] is None
         svc.prepare_credential_version.assert_not_awaited()
+
+
+class TestCredentialReleaseOnSave:
+    """D6-04：清除 / 轮换凭据保存后，主保存确认 committed 才释放旧凭据。"""
+
+    async def test_rotate_after_commit_releases_old_credential(self):
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_credential("sk-new")
+
+        assert await vm.save() is True
+
+        svc.release_credential.assert_awaited_once()
+        args = svc.release_credential.await_args.args
+        assert args[0] == "keyring:old"
+        assert args[1] == "v-old"
+        assert vm._pending_credential_release == {}  # noqa: SLF001
+
+    async def test_unchanged_credential_is_not_released(self):
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+
+        await vm.save()
+
+        svc.release_credential.assert_not_awaited()
+
+    async def test_not_committed_keeps_old_credential(self):
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        svc.save_draft.return_value = ConfigurationSaveOutcome(status="not_committed", current_revision=1)
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_credential_cleared(True)
+
+        assert await vm.save() is False
+
+        svc.release_credential.assert_not_awaited()
+        assert vm._pending_credential_release == {}  # noqa: SLF001
+
+    async def test_commit_unknown_defers_release_until_receipt_confirmed(self):
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        svc.save_draft.return_value = ConfigurationSaveOutcome(status="commit_unknown", current_revision=1)
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_credential_cleared(True)
+
+        assert await vm.save() is False
+        svc.release_credential.assert_not_awaited()
+
+        assert await vm.resolve_commit_unknown() is True
+        svc.release_credential.assert_awaited_once()
+        assert vm._pending_credential_release == {}  # noqa: SLF001
 
 
 # --- Adapter kind conditional fields ---

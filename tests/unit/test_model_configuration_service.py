@@ -63,10 +63,19 @@ from services.model_configuration_service import (
     _parse_utc_lease,
 )
 from utils.config_models import ModelManagementSaveResult
+from utils.sanitizers import DataSanitizer
 import utils.config_handler as cfg_mod
 
 CONN_A = "11111111-1111-4111-8111-111111111111"
 CONN_B = "22222222-2222-4222-8222-222222222222"
+
+
+@pytest.fixture(autouse=True)
+def _reset_known_secrets():
+    """D6-04：prepare_credential_version 会注册密钥；测试间隔离全局脱敏集合。"""
+    DataSanitizer._reset_known_secrets()
+    yield
+    DataSanitizer._reset_known_secrets()
 
 
 @pytest.fixture()
@@ -446,6 +455,84 @@ class TestTemporaryCredentialDiscard:
         assert kr.get_password(cfg_mod.KEYRING_SERVICE_NAME, item) == "sk-save"
         assert service._credential_leases["op-save"] == (ref, ver)
         assert kr.deleted == []
+
+
+def _conn_with_credential(conn_id: str, ref: str | None, version: str | None) -> dict:
+    conn = _base_connection(conn_id, "https://api.deepseek.com")
+    conn["credential_ref"] = ref
+    conn["credential_version"] = version
+    return conn
+
+
+class TestCredentialRelease:
+    """D6-04：连接清除 / 轮换凭据后的旧版本撤销与 keyring 清理。"""
+
+    @pytest.mark.asyncio
+    async def test_release_revokes_and_deletes_keyring_when_unreferenced(self, service, monkeypatch):
+        """无共享引用：撤销版本（阻断在途快照取得新许可）并删除 keyring 项。"""
+        kr = _TrackingKeyring()
+        monkeypatch.setattr(cfg_mod, "keyring", kr)
+        ref, version = await service.prepare_credential_version("op-rel", "sk-proj-abc-123_XYZ")
+        item = ref.split(":", 1)[1]
+
+        mm = _load_mm()
+        mm["connections"] = [_conn_with_credential(CONN_A, "keyring:newer", "v-newer")]
+        await service.save_draft(mm, mm["config_revision"], "op-rel-save")
+
+        outcome = await service.release_credential(ref, version, "op-rel")
+
+        assert outcome.status == "released"
+        assert outcome.keyring_deleted is True
+        assert kr.get_password(cfg_mod.KEYRING_SERVICE_NAME, item) is None
+        security = _load_mm()["security_state"]
+        assert any(r["credential_version"] == version for r in security["revoked_credential_versions"])
+        with pytest.raises(PermissionError, match="已撤销"):
+            await service.authorize_attempt(
+                CONN_A, "https://api.deepseek.com:443", "stock_analysis", 1, version, "attempt-revoked"
+            )
+
+    @pytest.mark.asyncio
+    async def test_release_keeps_credential_shared_by_other_connection(self, service, monkeypatch):
+        """共享引用：仍有连接引用同一凭据版本时不得撤销、不得删除 keyring。"""
+        kr = _TrackingKeyring()
+        monkeypatch.setattr(cfg_mod, "keyring", kr)
+        ref, version = await service.prepare_credential_version("op-shared", "sk-proj-shared-key-1")
+
+        mm = _load_mm()
+        mm["connections"] = [
+            _conn_with_credential(CONN_A, ref, version),
+            _conn_with_credential(CONN_B, ref, version),
+        ]
+        await service.save_draft(mm, mm["config_revision"], "op-shared-save")
+
+        outcome = await service.release_credential(ref, version, "op-shared")
+
+        assert outcome.status == "shared"
+        assert outcome.keyring_deleted is False
+        item = ref.split(":", 1)[1]
+        assert kr.get_password(cfg_mod.KEYRING_SERVICE_NAME, item) == "sk-proj-shared-key-1"
+        revoked = _load_mm()["security_state"]["revoked_credential_versions"]
+        assert all(r["credential_version"] != version for r in revoked)
+
+    @pytest.mark.asyncio
+    async def test_release_without_credential_is_noop(self, service):
+        outcome = await service.release_credential(None, None, "op-none")
+        assert outcome.status == "no_credential"
+
+
+class TestCredentialSecretRegistration:
+    """D6-04：凭据写入点必须把活跃密钥注册至 DataSanitizer（含 - / _ 的现代密钥）。"""
+
+    @pytest.mark.asyncio
+    async def test_prepare_registers_modern_key_for_sanitization(self, service, monkeypatch):
+        monkeypatch.setattr(cfg_mod, "keyring", _TrackingKeyring())
+        secret = "sk-proj-AbC_123-XYZ-0987654321"
+
+        await service.prepare_credential_version("op-reg", secret)
+
+        assert secret in DataSanitizer._known_secrets
+        message = f"AuthenticationError: Incorrect API key provided: {secret}"
+        assert secret not in DataSanitizer.sanitize_error(message)
 
 
 class TestEgressGrantAndAuthorize:

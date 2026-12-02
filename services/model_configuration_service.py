@@ -48,6 +48,7 @@ from core.agent_types import (
 from core.model_management_types import (
     AttemptPermit,
     ConfigurationSaveOutcome,
+    CredentialReleaseOutcome,
     MigrationTransitionError,
     ModelConfigurationConflictError,
     ModelManagementSnapshot,
@@ -74,6 +75,35 @@ _MONTH_SEAL_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _LEGACY_COST_KEY_PREFIX: Final[str] = "ai_cost"
 _LEGACY_UNPRICED_CALLS_KEY_PREFIX: Final[str] = "ai_unpriced_calls"
 _LEGACY_UNPRICED_TOKENS_KEY_PREFIX: Final[str] = "ai_unpriced_tokens"
+
+
+def _keyring_item_from_ref(credential_ref: str | None) -> str | None:
+    """``keyring:<item>`` → item；其它形态（None / env:）无物理 keyring 项。"""
+    if not credential_ref or not credential_ref.startswith("keyring:"):
+        return None
+    item = credential_ref[len("keyring:") :]
+    return item or None
+
+
+def _credential_still_referenced(connections: Any, credential_ref: str | None, credential_version: str | None) -> bool:
+    """是否有连接仍引用该凭据版本 / 引用（共享凭据不撤销、不删除）。"""
+    for connection in connections or ():
+        if not isinstance(connection, Mapping):
+            continue
+        if credential_version is not None and connection.get("credential_version") == credential_version:
+            return True
+        if credential_ref is not None and connection.get("credential_ref") == credential_ref:
+            return True
+    return False
+
+
+def _credential_version_revoked(model_management: Mapping[str, Any], credential_version: str) -> bool:
+    """新鲜读取的 security_state 是否已含该撤销版本（回执恢复确认用）。"""
+    security = model_management.get("security_state") or {}
+    return any(
+        isinstance(record, Mapping) and record.get("credential_version") == credential_version
+        for record in security.get("revoked_credential_versions") or ()
+    )
 
 
 class _FrozenMapping(dict):
@@ -447,6 +477,85 @@ class ModelConfigurationService:
             )
 
         return _outcome_from_cas(await ThreadPoolManager().run_async(TaskType.IO, _revoke), expected_revision)
+
+    async def release_credential(
+        self,
+        credential_ref: str | None,
+        credential_version: str | None,
+        operation_id: str,
+        *,
+        max_attempts: int = 3,
+    ) -> CredentialReleaseOutcome:
+        """连接清除 / 轮换凭据后释放旧凭据（D6-04）。
+
+        调用时机：**配置 CAS 已确认 committed**（旧凭据不再被磁盘配置引用）之后。
+        本方法在 IO 线程池内以新鲜磁盘状态完成三件事，保证与配置提交协调：
+
+        1. **共享引用检查**：任一连接仍引用同一 ``credential_version`` /
+           ``credential_ref`` 即不撤销、不删 keyring（多连接共享凭据不误删）；
+        2. **版本撤销**：追加 ``revoked_credential_versions`` 并递增
+           ``security_revision``（阻断持有冻结快照的在途任务在
+           ``authorize_attempt`` 取得新许可）；CAS revision 冲突时重读并重试
+           （有界），无法确认（``commit_unknown``）时不删除 keyring 并回报未确认；
+        3. **keyring 物理删除**：仅在撤销确认 / 已撤销且删除前复查仍无引用时执行，
+           删除本身也在 IO 线程池内（R16）；失败仅降级记录（撤销已生效）。
+
+        ``credential_version`` 为 ``None``（旧式无版本 keyring 引用）时跳过撤销，
+        仍按无共享引用删除 keyring 项。
+        """
+
+        if credential_ref is None and credential_version is None:
+            return CredentialReleaseOutcome(status="no_credential")
+        item = _keyring_item_from_ref(credential_ref)
+
+        def _release() -> CredentialReleaseOutcome:
+            for _ in range(max(1, max_attempts)):
+                mm = dict(cfg.ConfigHandler.read_model_management_fresh()["model_management"])
+                if _credential_still_referenced(mm.get("connections"), credential_ref, credential_version):
+                    return CredentialReleaseOutcome(status="shared")
+
+                if credential_version is not None and not _credential_version_revoked(mm, credential_version):
+                    security = dict(mm["security_state"])
+                    revoked = list(security["revoked_credential_versions"])
+                    revoked.append({"credential_version": credential_version, "revoked_at": _utc_now_iso()})
+                    security["revoked_credential_versions"] = revoked
+                    security["security_revision"] = int(security["security_revision"]) + 1
+                    mm["security_state"] = security
+                    result = cfg.ConfigHandler.compare_and_save_model_management(
+                        int(mm["config_revision"]),
+                        mm,
+                        f"{operation_id}:release-credential",
+                        update_security_state=True,
+                    )
+                    if result.status == "revision_conflict":
+                        # 并发保存推进了修订：重读最新引用与修订后重试
+                        continue
+                    if result.status == "commit_unknown":
+                        confirmed = cfg.ConfigHandler.read_model_management_fresh()["model_management"]
+                        if not _credential_version_revoked(confirmed, credential_version):
+                            return CredentialReleaseOutcome(status="commit_unknown")
+                    elif result.status != "committed":
+                        return CredentialReleaseOutcome(status="not_committed")
+
+                # 删除前复查：并发保存可能在撤销后新增对该凭据的引用（共享即保留）
+                latest = cfg.ConfigHandler.read_model_management_fresh()["model_management"]
+                if _credential_still_referenced(latest.get("connections"), credential_ref, credential_version):
+                    return CredentialReleaseOutcome(status="shared")
+                if item is None:
+                    return CredentialReleaseOutcome(status="released")
+                try:
+                    cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, item)
+                except Exception as del_err:  # 缺项 / keyring 不可用：撤销已生效，不阻断
+                    cfg.logger.debug(
+                        "Credential keyring item %s not deleted: %s",
+                        item,
+                        cfg.DataSanitizer.sanitize_error(del_err),
+                    )
+                    return CredentialReleaseOutcome(status="released", keyring_deleted=False)
+                return CredentialReleaseOutcome(status="released", keyring_deleted=True)
+            return CredentialReleaseOutcome(status="conflict")
+
+        return await ThreadPoolManager().run_async(TaskType.IO, _release)
 
     # ------------------------------------------------------------------
     # 迁移切换（S6 D4，§12.2：begin / seal / activate 全经 compare_and_save CAS）
@@ -944,7 +1053,12 @@ class ModelConfigurationService:
         不重复创建 keyring 项。创建失败时 lease 未登记且锁随 ``async with`` 释放，
         无占位残留，后续同 id 调用可重新创建。锁经 ``get_loop_local`` 绑定当前
         事件循环（R11），锁内不触碰文件锁 / RWLock，不与既有锁顺序（F10）交互。
+
+        R9（D6-04）：写入前将活跃密钥注册至 ``DataSanitizer``——含 ``-`` / ``_``
+        的现代密钥无法被通用裸 token 规则覆盖，须经精确替换在日志 / traceback 中
+        脱敏。
         """
+        cfg.DataSanitizer.register_secret(api_key)
         async with self._get_prepare_lock(operation_id):
             existing = self._credential_leases.get(operation_id)
             if existing is not None:

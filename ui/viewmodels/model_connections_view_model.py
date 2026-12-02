@@ -48,6 +48,7 @@ from core.model_management_types import (
     AdapterResponse,
     AttemptContext,
     ConfigurationSaveOutcome,
+    CredentialReleaseOutcome,
     InferenceAdapter,
     InferenceRequest,
     ModelConfigurationConflictError,
@@ -319,6 +320,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         # MC-03：单次测试的在途操作身份（私有，不进入 state / schema）。测试结果仅在
         # 该身份仍是当前测试、且草稿代与编辑版本未漂移时才写入 state
         self._active_test_operation_id: str | None = None
+        # D6-04：保存提交后待释放的旧凭据（operation_id → (旧 ref, 旧 version)）。
+        # 仅当主保存确认 committed 后执行撤销 + keyring 删除；commit_unknown 保留登记
+        # 待回执恢复确认，not_committed 丢弃（旧凭据仍被磁盘配置引用，不得撤销）。
+        self._pending_credential_release: dict[str, tuple[str | None, str | None]] = {}
 
     # ------------------------------------------------------------------
     # 查询 / 选择命令
@@ -881,6 +886,69 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             self._pending_operation_edit_revision = edit_revision
             self._pending_operation_kind = "draft"
 
+    def _committed_credential(self, connection_id: str) -> tuple[str | None, str | None]:
+        """已提交连接的旧凭据 ``(credential_ref, credential_version)``（D6-04）。"""
+        raw = self._raw_connection(connection_id)
+        if raw is None:
+            return None, None
+        return raw.get("credential_ref"), raw.get("credential_version")
+
+    def _track_credential_release(
+        self,
+        operation_id: str,
+        old_ref: str | None,
+        old_version: str | None,
+        connection_payload: Mapping[str, Any],
+    ) -> None:
+        """凭据被清除 / 轮换时登记待释放旧凭据；保留不变则不登记（D6-04）。"""
+        if old_ref is None and old_version is None:
+            return
+        if old_ref == connection_payload.get("credential_ref") and old_version == connection_payload.get(
+            "credential_version"
+        ):
+            return
+        self._pending_credential_release[operation_id] = (old_ref, old_version)
+
+    async def _release_rotated_credential(self, operation_id: str) -> None:
+        """主保存确认 committed 后撤销旧凭据并删除其 keyring 项（D6-04）。
+
+        失败仅降级记录，不改变已提交的保存终态；取消传播（R2）并保留登记，
+        由回执恢复 / 后续保存重试。未确认（commit_unknown / not_committed /
+        conflict）时不删除 keyring，避免据未知结果误删仍可能被引用的密钥。
+        """
+        pending = self._pending_credential_release.get(operation_id)
+        if pending is None:
+            return
+        old_ref, old_version = pending
+        try:
+            outcome = await self._service.release_credential(old_ref, old_version, operation_id)
+        except asyncio.CancelledError:
+            raise  # R2：保留待释放登记
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] release rotated credential failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
+            return
+        if isinstance(outcome, CredentialReleaseOutcome) and outcome.status in (
+            "released",
+            "shared",
+            "no_credential",
+        ):
+            self._pending_credential_release.pop(operation_id, None)
+
+    async def _flush_stale_credential_releases(self, current_operation_id: str) -> None:
+        """重试此前未确认的旧凭据释放（D6-04）。
+
+        取消后槽位被后继保存接管 / 回执恢复前草稿换代时，前序操作的结果无法经
+        回执槽位确认，其待释放登记可能滞留。后继保存确认 committed 时磁盘已前进，
+        逐条重试是安全的：服务层以新鲜配置重做共享引用检查——前序保存实际未提交
+        （旧凭据仍被引用）即返回 ``shared`` 保留，已提交则正常撤销。
+        """
+        stale_ids = [oid for oid in self._pending_credential_release if oid != current_operation_id]
+        for operation_id in stale_ids:
+            await self._release_rotated_credential(operation_id)
+
     def _restore_save_after_cancel(
         self, committing: bool, operation_id: str, op_generation: int, op_edit_revision: int
     ) -> None:
@@ -909,6 +977,8 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 )
             return
         self._release_pending_save_identity(operation_id)
+        # D6-04：写未发出（可证明未提交）→ 旧凭据仍被磁盘配置引用，丢弃待释放登记
+        self._pending_credential_release.pop(operation_id, None)
         if op_generation == self._draft_generation:
             self._set_state(save_state=SAVE_IDLE)
 
@@ -940,6 +1010,8 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         draft = self._state.draft
         op_generation = self._draft_generation
         op_edit_revision = self._draft_edit_revision
+        # D6-04：首个 await 前捕获已提交连接的旧凭据，供提交确认后撤销 / 删除
+        old_credential_ref, old_credential_version = self._committed_credential(draft.connection_id)
         # CAS 基线同样在首个 await 前捕获：等待期间若有其它保存提交并刷新了已提交
         # 修订，旧草稿不得以新基线提交（否则静默覆盖对方已提交配置）
         expected_revision = self._state.config_revision
@@ -958,6 +1030,8 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 raise ModelConfigurationConflictError(expected_revision, self._state.config_revision)
             connection_payload = self._draft_to_connection_payload(draft, credential_ref, credential_version)
             connection_payload["connection_revision"] = self._next_connection_revision(connection_payload)
+            # D6-04：凭据被清除 / 轮换时登记待释放旧凭据（提交确认后才真正撤销）
+            self._track_credential_release(operation_id, old_credential_ref, old_credential_version, connection_payload)
             payload = self._build_payload(connection_payload, expected_revision)
             # F40：进入提交阶段——dispose 不再取消本任务（写可能经线程池最终落库，
             # 取消后宣称未提交即掩盖事实；CancelledError 传播不写任何状态，磁盘为 SSOT）。
@@ -969,12 +1043,15 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             raise  # R2
         except ModelConfigurationConflictError:
             self._release_pending_save_identity(operation_id)
+            # D6-04：未写盘 → 旧凭据仍在磁盘配置中被引用，丢弃待释放登记
+            self._pending_credential_release.pop(operation_id, None)
             if op_generation == self._draft_generation:
                 # 冲突：保留草稿，不覆盖磁盘旧配置
                 self._set_state(save_state=SAVE_CONFLICT, message=Message("model_connection_save_conflict"))
             return False
         except Exception as ex:
             self._release_pending_save_identity(operation_id)
+            self._pending_credential_release.pop(operation_id, None)
             logger.error(
                 "[ModelConnectionsVM] save failed: %s",
                 DataSanitizer.sanitize_error(ex),
@@ -1034,6 +1111,9 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 )
             # 磁盘可能已变化：刷新快照维持行 / CAS 基线新鲜；状态先于 refresh 应用，
             # refresh 期间的取消 / 草稿重置不再被旧回执的状态写入覆盖
+            # D6-04：提交已确认 → 旧凭据不再被引用，撤销并删除 keyring（失败仅降级）
+            await self._release_rotated_credential(operation_id)
+            await self._flush_stale_credential_releases(operation_id)
             await self._safe_refresh_snapshot()
             return content_current
         if outcome.status == "commit_unknown":
@@ -1052,6 +1132,8 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                     )
             return False
         self._release_pending_save_identity(operation_id)
+        # D6-04：确定未提交 → 旧凭据仍被磁盘配置引用，丢弃待释放登记
+        self._pending_credential_release.pop(operation_id, None)
         if generation_current:
             self._set_state(save_state=SAVE_NOT_COMMITTED, message=Message("model_connection_save_not_committed"))
         return False
@@ -1097,6 +1179,9 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             if not still_owner:
                 # F03：槽位已属后继保存 B——A 的回执只确认磁盘结果，不清 B 的恢复旗标、
                 # 不覆盖 B 的消息、不改 B 的 save_state / dirty（B 仍按自身回执恢复）
+                # D6-04：A 已确认提交 → 其旧凭据仍须释放（归属与状态槽位无关）
+                await self._release_rotated_credential(resolved_operation_id)
+                await self._flush_stale_credential_releases(resolved_operation_id)
                 await self._safe_refresh_snapshot()
                 return True
             if pending_kind == "egress":
@@ -1135,6 +1220,9 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 # 新草稿的 save_state / dirty 归重置命令所有，不在此覆盖
                 self._set_state(commit_unknown_pending=False, message=Message("model_connection_saved"))
             # 状态先于 refresh 应用：refresh 期间取消 / 草稿重置不再悬挂恢复态
+            # D6-04：回执确认 committed → 释放该操作登记的旧凭据
+            await self._release_rotated_credential(resolved_operation_id)
+            await self._flush_stale_credential_releases(resolved_operation_id)
             await self._safe_refresh_snapshot()
             return True
         # 仍未确认：保持可恢复；槽位被后继保存接管时不再回写（后写者优先）
