@@ -9,6 +9,7 @@
 6. cancel 取消在途任务，无迟到更新（R2）
 7. CancelledError 传播（R2）
 8. VM 无 flet import（R16/宪法）
+9. D09-02：跨股切票后旧请求迟到返回/异常不污染新标的 state；旧取消事件不被新请求清空
 """
 
 from __future__ import annotations
@@ -330,18 +331,7 @@ class TestDispose:
         assert vm.state.phase == PHASE_IDLE
         assert vm._active_task is None
         assert vm._selected_ts_code == ""
-
-    async def test_dispose_cleans_loop_local_event(self, fake_service):
-        """验证 dispose 卸载时清理 loop-local 取消事件，避免残留无用映射。"""
-        from utils.loop_local import get_loop_local
-
-        vm = NewsInsightViewModel(service=fake_service)
-        key = vm._cancel_event_key
-        event_before = vm._cancel_event()
-        vm.dispose()
-        # 卸载后通过相同 key 获取应生成全新的 Event 实例
-        event_after = get_loop_local(key, asyncio.Event)
-        assert event_after is not event_before
+        assert vm._active_cancel_event is None
 
 
 class TestLoadEvidenceError:
@@ -386,44 +376,61 @@ class TestDbError:
 
 
 class TestCancelEventWiring:
-    async def test_cancel_sets_event(self, fake_service):
-        """对抗性检视 Minor：取消置位取消事件，服务层 _maybe_cancel 边界检查真实生效。"""
-        vm = NewsInsightViewModel(service=fake_service)
-        vm._cancel_active()
-        assert vm._cancel_event().is_set()
+    async def test_cancel_sets_active_event(self, fake_service):
+        """取消置位本次请求的取消事件，服务层 _maybe_cancel 边界检查真实生效。"""
+        captured: dict[str, asyncio.Event | None] = {}
+        started = asyncio.Event()
 
-    async def test_new_operation_clears_event(self, fake_service):
-        """对抗性检视 Minor：新操作（select_stock）启动时清除取消残留，陈旧信号不中断新任务。"""
+        async def blocking_analyze(*args, **kwargs):
+            captured["event"] = kwargs.get("cancel_event")
+            started.set()
+            await asyncio.Event().wait()
+
+        fake_service.analyze = AsyncMock(side_effect=blocking_analyze)
         vm = NewsInsightViewModel(service=fake_service)
-        vm._cancel_active()
-        assert vm._cancel_event().is_set()
         vm.select_stock("000001.SZ")
-        await asyncio.sleep(0)  # 让 _load_evidence_task 执行 cancel_event.clear()
-        assert not vm._cancel_event().is_set()
         await _drain(vm)
-        assert vm.state.phase == PHASE_EVIDENCE_READY
+        vm.generate()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        vm.cancel()
+        event = captured["event"]
+        assert event is not None and event.is_set()
+        await asyncio.sleep(0)
+
+    async def test_new_request_does_not_clear_old_event(self, fake_service):
+        """D09-02：新请求不 clear 旧请求的取消事件，旧请求协同取消信号不被抹掉。"""
+        captured: dict[str, asyncio.Event | None] = {}
+        started = asyncio.Event()
+
+        async def blocking_analyze(*args, **kwargs):
+            captured["event"] = kwargs.get("cancel_event")
+            started.set()
+            await asyncio.Event().wait()
+
+        fake_service.analyze = AsyncMock(side_effect=blocking_analyze)
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await _drain(vm)
+        vm.generate()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        old_event = captured["event"]
+        vm.select_stock("000002.SZ")  # 取消旧分析并启动新证据加载
+        await _drain(vm)
+        assert old_event is not None and old_event.is_set()
+        assert vm._active_cancel_event is not old_event
 
     async def test_cancel_isolation_between_instances(self, fake_service):
         """验证同一事件循环内两个独立 VM 实例并发时，取消实例 A 不得误伤实例 B。"""
         vm_a = NewsInsightViewModel(service=fake_service)
         vm_b = NewsInsightViewModel(service=fake_service)
-
-        event_a = vm_a._cancel_event()
-        event_b = vm_b._cancel_event()
-        assert event_a is not event_b, "两个独立 VM 实例必须拥有独立的取消事件"
-
-        b_cancelled = False
+        b_event: dict[str, asyncio.Event | None] = {}
         started = asyncio.Event()
 
         async def b_analyze(*args, **kwargs):
-            cancel_event = kwargs.get("cancel_event")
+            b_event["event"] = kwargs.get("cancel_event")
             started.set()
             for _ in range(5):
                 await asyncio.sleep(0.01)
-                if cancel_event is not None and cancel_event.is_set():
-                    nonlocal b_cancelled
-                    b_cancelled = True
-                    raise asyncio.CancelledError()
             return NewsInsightOutcome(result=_make_result(), reused=False)
 
         fake_service.analyze = AsyncMock(side_effect=b_analyze)
@@ -437,8 +444,89 @@ class TestCancelEventWiring:
         vm_a.cancel()
 
         await _drain(vm_b)
-        assert not b_cancelled, "vm_a 取消不应误伤在途运行的 vm_b"
+        assert b_event["event"] is not None and not b_event["event"].is_set()
         assert vm_b.state.phase == PHASE_READY
+
+
+class TestStaleRequestGuard:
+    """D09-02：A→B 切股后，A 的迟到返回（正常/异常）不得污染 B 股 state。"""
+
+    async def test_late_evidence_result_dropped(self, fake_service):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_evidence(ts_code, stock_name, *, cancel_event=None):
+            if ts_code == "000001.SZ":
+                started.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    pass  # 模拟服务层吞掉取消后迟到返回
+                return [_make_evidence()], {"announcement": {"status": "ok"}}
+            return [], {}
+
+        fake_service.load_evidence_preview = AsyncMock(side_effect=slow_evidence)
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await asyncio.wait_for(started.wait(), timeout=1)
+        vm.select_stock("000002.SZ")  # 取消旧任务；B 无证据 → degraded
+        await _drain(vm)
+        release.set()
+        await asyncio.sleep(0.05)  # 让 A 迟到返回并尝试写 state
+        assert vm.state.ts_code == "000002.SZ"
+        assert vm.state.phase == PHASE_DEGRADED
+        assert vm.state.evidence == ()
+
+    async def test_stale_analyze_error_dropped(self, fake_service):
+        started = asyncio.Event()
+        never = asyncio.Event()
+
+        async def analyze_a(ts_code, stock_name, *, cancel_event=None):
+            started.set()
+            try:
+                await never.wait()
+            except asyncio.CancelledError:
+                raise RuntimeError("late boom") from None
+            return NewsInsightOutcome(result=_make_result(), reused=False)
+
+        fake_service.analyze = AsyncMock(side_effect=analyze_a)
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await _drain(vm)
+        vm.generate()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        vm.select_stock("000002.SZ")
+        await _drain(vm)
+        await asyncio.sleep(0.05)
+        assert vm.state.ts_code == "000002.SZ"
+        assert vm.state.phase == PHASE_EVIDENCE_READY
+
+    async def test_stale_analyze_success_dropped(self, fake_service):
+        started = asyncio.Event()
+        never = asyncio.Event()
+        stale_result = _make_result(risk_level="critical", confidence=99)
+        stale_result.summary = "A 股结论"
+
+        async def analyze_a(ts_code, stock_name, *, cancel_event=None):
+            started.set()
+            try:
+                await never.wait()
+            except asyncio.CancelledError:
+                return NewsInsightOutcome(result=stale_result, reused=False)
+
+        fake_service.analyze = AsyncMock(side_effect=analyze_a)
+        vm = NewsInsightViewModel(service=fake_service)
+        vm.select_stock("000001.SZ")
+        await _drain(vm)
+        vm.generate()
+        await asyncio.wait_for(started.wait(), timeout=1)
+        vm.select_stock("000002.SZ")
+        await _drain(vm)
+        await asyncio.sleep(0.05)
+        assert vm.state.ts_code == "000002.SZ"
+        assert vm.state.phase == PHASE_EVIDENCE_READY
+        assert vm.state.risk_level is None
+        assert vm.state.summary is None
 
 
 class TestApplyOutcomeFailed:

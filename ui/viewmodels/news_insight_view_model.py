@@ -13,7 +13,8 @@
 
 红线自检：
 - R2：子任务 ``CancelledError`` 一律 ``raise`` 重新抛出，不吞没
-- R11：单飞用 ``get_loop_local()`` 获取 ``asyncio.Event``，绑定当前循环；按实例隔离 key 避免多实例取消串扰
+- R11：取消事件按请求在运行中循环内构造独立 ``asyncio.Event``，用后即弃，不跨循环复用
+- D09-02：单调 ``_request_generation`` + ``ts_code`` 守卫，迟到的旧请求结果不写入新标的 state
 - R21：无置信度/无风险等级用 ``None`` 表示未知，不填充低风险
 """
 
@@ -21,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import datetime
-import itertools
 import logging
 
 from services.news_insight_models import EvidenceDocument
@@ -41,13 +41,9 @@ from ui.viewmodels.news_insight_types import (
     SourceCoverage,
 )
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
-from utils.loop_local import del_loop_local, get_loop_local
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
-
-# 实例自增计数器：为每个 VM 实例生成唯一的 loop-local cancel event key，隔离跨实例取消信号（R11 合规）
-_instance_counter = itertools.count()
 
 # 服务层成功分析态（单一数据源）
 _SUCCESS = frozenset({"analyzed_with_events", "analyzed_no_event"})
@@ -191,7 +187,10 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
 
         self._active_task: asyncio.Task | None = None
         self._selected_ts_code: str = ""
-        self._cancel_event_key: str = f"news_insight_vm_cancel_event_{next(_instance_counter)}"
+        # D09-02：请求代次（单调递增）。取消/切股即推进，迟到的旧请求据此丢弃结果。
+        self._request_generation: int = 0
+        # D09-02：当前在途请求的取消事件（按请求独立构造，不跨请求共享）。
+        self._active_cancel_event: asyncio.Event | None = None
 
     # ------------------------------------------------------------------
     # state 只读访问（契约）
@@ -227,7 +226,9 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
         if loop is None:
             self._set_state(phase=PHASE_ERROR, message=Message("news_insight_err_no_loop"))
             return
-        task = loop.create_task(self._analyze_task(self._selected_ts_code))
+        ts_code = self._selected_ts_code
+        generation = self._request_generation
+        task = loop.create_task(self._analyze_task(ts_code, generation))
         self._active_task = task
         task.add_done_callback(self._on_task_done)
 
@@ -244,7 +245,6 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
         self._cancel_active()
         self._selected_ts_code = ""
         self._state = NewsInsightState()
-        del_loop_local(self._cancel_event_key)
         super().dispose()
 
     # ------------------------------------------------------------------
@@ -277,14 +277,18 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
         if loop is None:
             self._set_state(phase=PHASE_ERROR, message=Message("news_insight_err_no_loop"))
             return
-        task = loop.create_task(self._load_evidence_task(ts_code, stock_name))
+        generation = self._request_generation
+        task = loop.create_task(self._load_evidence_task(ts_code, stock_name, generation))
         self._active_task = task
         task.add_done_callback(self._on_task_done)
 
-    async def _load_evidence_task(self, ts_code: str, stock_name: str) -> None:
-        """证据加载子任务（不触发 AI）。"""
-        cancel_event = self._cancel_event()
-        cancel_event.clear()  # 清除上次取消残留，保证本次操作不被陈旧取消信号中断
+    async def _load_evidence_task(self, ts_code: str, stock_name: str, generation: int) -> None:
+        """证据加载子任务（不触发 AI）；写 state 前校验代次与标的。"""
+        if self._request_is_stale(generation, ts_code):
+            return
+        # D09-02：按请求独立构造取消事件（运行中循环内创建，符合 R11），不与其他请求共享。
+        cancel_event = asyncio.Event()
+        self._active_cancel_event = cancel_event
         try:
             evidence, coverage = await self._service.load_evidence_preview(
                 ts_code, stock_name or None, cancel_event=cancel_event
@@ -294,6 +298,8 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
         except NewsInsightSourceDbError as e:
             # 对抗性检视 Major①：DB 读取故障 → error 可重试，不得降级为 no_evidence 文案
             logger.error("[NewsInsightVM] evidence DB read failed (%s): %s", ts_code, DataSanitizer.sanitize_error(e))
+            if self._request_is_stale(generation, ts_code):
+                return
             self._set_state(
                 phase=PHASE_ERROR,
                 message=Message("news_insight_db_error", params={"ts_code": ts_code}),
@@ -301,10 +307,14 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
             return
         except Exception as e:
             logger.error("[NewsInsightVM] load evidence failed (%s): %s", ts_code, DataSanitizer.sanitize_error(e))
+            if self._request_is_stale(generation, ts_code):
+                return
             self._set_state(
                 phase=PHASE_ERROR,
                 message=Message("news_insight_err_evidence", params={"ts_code": ts_code}),
             )
+            return
+        if self._request_is_stale(generation, ts_code):
             return
         has_evidence = bool(evidence)
         self._set_state(
@@ -314,17 +324,23 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
             message=Message("news_insight_no_evidence") if not has_evidence else None,
         )
 
-    async def _analyze_task(self, ts_code: str) -> None:
-        """分析子任务（ready/error；缓存命中直接 ready 并标注复用）。"""
-        cancel_event = self._cancel_event()
-        cancel_event.clear()  # 清除上次取消残留，保证本次操作不被陈旧取消信号中断
+    async def _analyze_task(self, ts_code: str, generation: int) -> None:
+        """分析子任务（ready/error；缓存命中直接 ready 并标注复用）；写 state 前校验代次与标的。"""
+        if self._request_is_stale(generation, ts_code):
+            return
+        # D09-02：按请求独立构造取消事件，避免新请求 clear 旧请求的取消信号。
+        cancel_event = asyncio.Event()
+        self._active_cancel_event = cancel_event
+        stock_name = self._state.stock_name
         try:
-            outcome = await self._service.analyze(ts_code, self._state.stock_name or None, cancel_event=cancel_event)
+            outcome = await self._service.analyze(ts_code, stock_name or None, cancel_event=cancel_event)
         except asyncio.CancelledError:
             raise
         except NewsInsightSourceDbError as e:
             # 对抗性检视 Major①：DB 读取故障 → error 可重试，不得伪装 no_evidence
             logger.error("[NewsInsightVM] analyze DB read failed (%s): %s", ts_code, DataSanitizer.sanitize_error(e))
+            if self._request_is_stale(generation, ts_code):
+                return
             self._set_state(
                 phase=PHASE_ERROR,
                 message=Message("news_insight_db_error", params={"ts_code": ts_code}),
@@ -332,10 +348,14 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
             return
         except Exception as e:
             logger.error("[NewsInsightVM] analyze failed (%s): %s", ts_code, DataSanitizer.sanitize_error(e))
+            if self._request_is_stale(generation, ts_code):
+                return
             self._set_state(
                 phase=PHASE_ERROR,
                 message=Message("news_insight_err_analyze", params={"ts_code": ts_code}),
             )
+            return
+        if self._request_is_stale(generation, ts_code):
             return
         self._apply_outcome(outcome)
 
@@ -406,17 +426,24 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
             logger.debug("[NewsInsightVM] now failed: %s", DataSanitizer.sanitize_error(e))
             return ""
 
-    def _cancel_event(self) -> asyncio.Event:
-        """取消边界原语：经 get_loop_local 绑定当前循环（R11），避免跨循环复用；按实例隔离 key，避免跨实例串扰。"""
-        return get_loop_local(self._cancel_event_key, asyncio.Event)
+    def _request_is_stale(self, generation: int, ts_code: str) -> bool:
+        """写 state 前的代次/标的校验（D09-02）。
+
+        取消、切股或启动新请求都会推进 ``_request_generation``；旧请求在 ``await``
+        返回边界（正常/异常分支）据此丢弃结果，避免 A 股结论错写到 B 股。
+        """
+        return generation != self._request_generation or ts_code != self._selected_ts_code
 
     def _cancel_active(self) -> None:
-        """取消在途任务（幂等）：任务级取消 + 事件级协同检查点（§12 第 6 步）。
+        """取消在途请求（幂等）：推进代次、置位该请求的取消事件并取消任务（§12 第 6 步）。
 
-        对抗性检视 Minor（cancel_event 恒假守卫）：置位取消事件，让服务层 ``_maybe_cancel``
-        边界检查真实生效；新操作（select_stock/generate）在任务启动时 ``clear`` 清除残留。
+        D09-02：取消事件按请求独立持有，置位后即丢弃（``_active_cancel_event = None``），
+        新请求不会 ``clear`` 旧事件，旧请求的协同取消信号不会被新请求抹掉。
         循环外（同步上下文 dispose 等）仅靠 ``task.cancel()`` 传播取消。
         """
+        self._request_generation += 1
+        event = self._active_cancel_event
+        self._active_cancel_event = None
         task = self._active_task
         self._active_task = None
         try:
@@ -424,7 +451,8 @@ class NewsInsightViewModel(ObservableViewModelMixin[NewsInsightState]):
         except RuntimeError:
             pass
         else:
-            self._cancel_event().set()
+            if event is not None:
+                event.set()
         if task is not None and not task.done():
             task.cancel()
 
