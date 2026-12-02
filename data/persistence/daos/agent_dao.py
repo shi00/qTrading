@@ -5137,7 +5137,10 @@ class AgentDao(BaseDao):
             )
 
     async def resume_mcp_dispatch_gate(self, identity: MCPServiceIdentity) -> None:
-        """恢复派发门（P1-10）：停用未真正完成时回退，避免永久拒绝新 claim。"""
+        """恢复派发门（P1-10）：停用失败回退，或启连（重连）在登记会话前恢复（D07-03）。
+
+        幂等写 ``active``，避免断开后重连仍永久拒绝新 claim。
+        """
 
         self._check_engine("mcp dispatch resume")
         service_key = identity.stable_key()

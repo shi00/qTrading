@@ -394,7 +394,8 @@ class MCPDispatchGatePort(Protocol):
 
     ``stop`` 必须在单事务内锁定门行、复核持久化冻结使用者并写 ``stopped``；
     使用者存在即拒绝（不写状态）。认领侧在同一行锁下读门状态：停用先提交 →
-    零新 claim；任一方先胜即唯一合法顺序。
+    零新 claim；任一方先胜即唯一合法顺序。``resume`` 写 ``active``（幂等），
+    由停用失败回退与启连（重连）恢复共用：连接建立即门必须可用。
     """
 
     async def stop(self, identity: MCPServiceIdentity) -> None: ...
@@ -784,7 +785,11 @@ class SharedMCPConnectionManager:
         await asyncio.shield(pending)
 
     async def _open_shared(self, identity: MCPServiceIdentity, label: str) -> None:
-        """single-flight 的实际启连：准入通过才 open，发现成功后才在同一同步段登记归属。"""
+        """single-flight 的实际启连：准入通过才 open，发现成功后才在同一同步段登记归属。
+
+        登记前先恢复持久化派发门（disconnect 成功会置 stopped）：恢复失败即关闭本次
+        会话并传播，不登记「已连接但派发已停」的会话（fail-closed）。
+        """
 
         config = await self._require_config(identity)
         if not config.budget.is_admitted():
@@ -814,6 +819,16 @@ class SharedMCPConnectionManager:
         if label in self._sessions:  # 已有 owner：回收本次 client，绝不覆盖
             await self._close_quietly(label, session)
             return
+        # disconnect 成功即把持久化派发门置 stopped，重连必须在此恢复，否则新会话
+        # 下所有工具 claim 会永久被拒（P1/D07-03）。恢复失败即关闭本次会话并传播
+        # （fail-closed，取消照常传播），不得登记「已连接但派发已停」的会话。
+        # 已有会话直返分支无需恢复：会话存在即门为 active（停用先于摘会话提交）。
+        if self._dispatch_gate is not None:
+            try:
+                await self._dispatch_gate.resume(identity)
+            except BaseException:
+                await self._close_quietly(label, session)
+                raise
         self._sessions[label] = session
         self._configs[label] = config
         self._guards[label] = guard
