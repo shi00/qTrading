@@ -694,18 +694,25 @@ def build_router_model_list(
             failover_credentials=failover_credentials,
         )
 
+    def _to_litellm_params(params: dict) -> dict:
+        """候选解析结果 → Router litellm_params。
+
+        D6-12：已解析的 ``api_version`` 必须原样透传（Azure 同 provider 多版本路由
+        依赖它），非 Azure 候选不引入该键；缺失即视为上游配置错误（不在此填默认值）。
+        """
+        litellm_params: dict = {
+            "model": params.get("model"),
+            "api_key": params.get("api_key"),
+            "api_base": params.get("api_base"),
+        }
+        api_version = params.get("api_version")
+        if api_version is not None:
+            litellm_params["api_version"] = api_version
+        return litellm_params
+
     if primary:
         params = _resolve(primary, is_primary=True)
-        model_list.append(
-            {
-                "model_name": primary,
-                "litellm_params": {
-                    "model": params.get("model"),
-                    "api_key": params.get("api_key"),
-                    "api_base": params.get("api_base"),
-                },
-            }
-        )
+        model_list.append({"model_name": primary, "litellm_params": _to_litellm_params(params)})
 
     for fb in fallbacks:
         if not fb:
@@ -713,19 +720,11 @@ def build_router_model_list(
         try:
             params = _resolve(fb, is_primary=False)
         except AIConfigError:
-            # D8-1：缺专属 key → 排除该项，不静默回退全局 key；不阻断 primary 与其他 fallback
+            # D8-1：缺专属 key / Azure 缺 api_version → 排除该项，不静默回退；
+            # 不阻断 primary 与其他 fallback。
             excluded.append(fb)
             continue
-        model_list.append(
-            {
-                "model_name": fb,
-                "litellm_params": {
-                    "model": params.get("model"),
-                    "api_key": params.get("api_key"),
-                    "api_base": params.get("api_base"),
-                },
-            }
-        )
+        model_list.append({"model_name": fb, "litellm_params": _to_litellm_params(params)})
 
     return model_list, excluded
 
@@ -817,6 +816,31 @@ def _ensure_router_loaded(failover_credentials: dict[str, dict] | None = None) -
         return False
 
 
+def _resolve_azure_api_base(config: dict) -> str:
+    """解析 Azure 候选自身 endpoint（优先 resource_name，其次连接 base_url）。"""
+    resource_name = config.get("azure_resource_name", "")
+    if resource_name:
+        return f"https://{resource_name}.openai.azure.com"
+    return config.get("base_url", "")
+
+
+def _require_azure_api_version(config: dict, provider: str) -> str:
+    """取 Azure 候选自身 api_version；缺失即配置错误（R21：不填默认值掩盖未知）。"""
+    api_version = config.get("api_version")
+    if not api_version:
+        raise AIConfigError(
+            Message(
+                "ai_failover_missing_api_version",
+                {"provider": provider},
+            ),
+            detail=(
+                f"Azure candidate provider '{provider}' has no api_version configured; "
+                "refusing to route without an explicit API version"
+            ),
+        )
+    return api_version
+
+
 class LiteLLMClient:
     """LiteLLM 云端 LLM 调用子模块（review01-A5b-2）。
 
@@ -877,13 +901,14 @@ class LiteLLMClient:
                 request_params["api_base"] = f"https://{azure_resource_name}.openai.azure.com"
             else:
                 request_params["api_base"] = llm_config.get("base_url", "")
-            from utils.llm_providers import AZURE_DEFAULT_API_VERSION
-
-            request_params["api_version"] = llm_config.get("api_version", AZURE_DEFAULT_API_VERSION)
+            # R21：缺 api_version 的 Azure 连接不填默认值掩盖，直接判为配置错误。
+            request_params["api_version"] = _require_azure_api_version(llm_config, provider)
         elif model_has_prefix:
             request_params["model"] = model
+            override_provider = model.split("/")[0]
             if is_cross_provider:
-                override_provider = model.split("/")[0]
+                # D6-12：fallback 必须按**自身 provider 配置**解析 endpoint/api_version，
+                # 不得先套用 primary_config 再假装成 fallback 供应商。
                 # Use pre-loaded failover credentials cache to avoid keyring calls on hot path
                 override_llm_config = (failover_credentials or {}).get(
                     override_provider
@@ -905,20 +930,39 @@ class LiteLLMClient:
                             "dedicated API key; refusing to reuse the global api_key"
                         ),
                     )
-                # Prefer credential's base_url, fallback to LLM_PROVIDERS default
-                override_base_url = override_llm_config.get("base_url")
-                if override_base_url:
-                    request_params["api_base"] = override_base_url
-                else:
-                    # Fallback to default base_url from LLM_PROVIDERS configuration
-                    from utils.llm_providers import LLM_PROVIDERS
+                if override_provider == "azure":
+                    # Azure 终点优先按候选自身 resource_name 构造，其次凭证 base_url。
+                    api_base = _resolve_azure_api_base(override_llm_config)
+                    if not api_base:
+                        from utils.llm_providers import LLM_PROVIDERS
 
-                    default_base_url = LLM_PROVIDERS.get(override_provider, {}).get("base_url", "")
-                    if default_base_url:
-                        request_params["api_base"] = default_base_url
+                        api_base = LLM_PROVIDERS.get(override_provider, {}).get("base_url", "")
+                    if api_base:
+                        request_params["api_base"] = api_base
+                    # 缺 api_version 的 Azure 候选即配置错误（不静默缺省），
+                    # 由 build_router_model_list 捕获并排除该项。
+                    request_params["api_version"] = _require_azure_api_version(override_llm_config, override_provider)
+                else:
+                    # Prefer credential's base_url, fallback to LLM_PROVIDERS default
+                    override_base_url = override_llm_config.get("base_url")
+                    if override_base_url:
+                        request_params["api_base"] = override_base_url
+                    else:
+                        # Fallback to default base_url from LLM_PROVIDERS configuration
+                        from utils.llm_providers import LLM_PROVIDERS
+
+                        default_base_url = LLM_PROVIDERS.get(override_provider, {}).get("base_url", "")
+                        if default_base_url:
+                            request_params["api_base"] = default_base_url
             else:
+                # 同 provider fallback：凭据/endpoint 复用主配置，但 Azure 仍需补齐
+                # 该连接解析出的 api_version（同 provider 不同版本的多模型路由）。
                 request_params["api_key"] = llm_config.get("api_key")
-                request_params["api_base"] = llm_config.get("base_url", "")
+                if override_provider == "azure":
+                    request_params["api_base"] = _resolve_azure_api_base(llm_config)
+                    request_params["api_version"] = _require_azure_api_version(llm_config, override_provider)
+                else:
+                    request_params["api_base"] = llm_config.get("base_url", "")
         else:
             from utils.llm_providers import LLM_PROVIDERS
 
@@ -1088,11 +1132,15 @@ class LiteLLMClient:
                     OSError,
                     TimeoutError,
                 ) as stream_err:
+                    # D6-11（R21）：断流不得把半截/空 content 伪装成成功返回。已公开
+                    # 分片已由 on_chunk 出站，本调用如实向上抛出失败（费用保持未知），
+                    # 由调用方按失败处理，不再以「partial result」伪装成功。
                     logger.warning(
-                        "[AIService] Stream interrupted after %d chars: %s. Returning partial result.",
+                        "[AIService] Stream interrupted after %d chars: %s. Propagating failure.",
                         len(response_content),
                         _ai.DataSanitizer.sanitize_error(stream_err),
                     )
+                    raise
 
                 try:
                     _flush_content_buf()
@@ -1106,9 +1154,9 @@ class LiteLLMClient:
                         exc_info=True,
                     )
 
-                if not response_content and reasoning_content:
-                    response_content = reasoning_content
-
+                # D6-11（R21）：取消 reasoning_content → content 的跨信道顶替；模型
+                # 未产出正文即保持空内容，推理草稿仅供 reasoning_content 字段使用，
+                # 不得被解析为正式结论。
                 result = {"content": response_content}
                 # Mi2（review-pr1073）：携带生效模型 id，供上层 unpriced 明细（model→calls）聚合。
                 result["model"] = effective_model
@@ -2317,11 +2365,15 @@ class LiteLLMClient:
             OSError,
             TimeoutError,
         ) as stream_err:
+            # D6-11（R21）：断流不得把半截/空 content 伪装成成功返回。已公开分片
+            # 已由 on_chunk 出站，本调用如实向上抛出失败（费用保持未知），由上层
+            # 按失败收敛；禁止把断流的半截结果当成功结果继续解析。
             logger.warning(
-                "[AIService] Stream interrupted after %d chars: %s. Returning partial result.",
+                "[AIService] Stream interrupted after %d chars: %s. Propagating failure.",
                 len(response_content),
                 _ai.DataSanitizer.sanitize_error(stream_err),
             )
+            raise
 
         try:
             _flush_content_buf()
@@ -2335,9 +2387,8 @@ class LiteLLMClient:
                 exc_info=True,
             )
 
-        if not response_content and reasoning_content:
-            response_content = reasoning_content
-
+        # D6-11（R21）：取消 reasoning_content → content 的跨信道顶替；模型未产出
+        # 正文即保持空内容，不得把推理草稿解析为正式结论。
         result = {"content": response_content}
         # Mi2 语义同源：携带生效模型 id，供上层 unpriced 明细（model→calls）聚合。
         result["model"] = actual_model
