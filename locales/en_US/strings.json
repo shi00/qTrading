@@ -2704,6 +2704,7 @@
     "tab_backtest_results": "Backtest Results",
     "failover_confirm_delete": "Remove this provider?",
     "ai_failover_missing_credential": "Backup provider {provider} has no dedicated API key; request refused. Please configure dedicated credentials for this provider.",
+    "ai_failover_missing_api_version": "Provider {provider} has no API version (api_version); routing this model is refused. Please configure the API version for this provider.",
     "report_strategy": "Strategy",
     "report_run_id": "Run ID",
     "report_backtest_range": "Backtest Range",
