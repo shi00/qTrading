@@ -1995,6 +1995,68 @@ class TestTaskManagerDeletionBarrier:
         assert any("revoked" in r.message for r in caplog.records)
 
 
+class TestTaskManagerClearFinishedNotify:
+    """D08-01: DELETE 成功后再次广播，使任务中心清除假告警，且在途删除计入 flush。"""
+
+    @pytest.mark.asyncio
+    async def test_clear_finished_rebroadcasts_and_resets_pending_after_delete(self):
+        from ui.viewmodels.task_center_view_model import TaskCenterState
+
+        mgr = TaskManager()
+        mgr._db_ready = True
+        mgr._loop = asyncio.get_running_loop()
+        db = _BarrierFakeDb()
+        db.engine = _BarrierFakeEngine(db)
+        db.gate.set()  # 本用例不阻塞写，关注清理后的二次通知与计数归零
+
+        done = AppTask(name="done", status=TaskStatus.COMPLETED)
+        mgr._tasks = {done.id: done}
+        db.rows[done.id] = "COMPLETED"
+
+        snapshots: list = []
+        second_notify = asyncio.Event()
+
+        def _watch(_tasks):
+            status = mgr.get_persistence_pending_snapshot()
+            snapshots.append(status)
+            if len(snapshots) >= 2:
+                second_notify.set()
+
+        mgr.subscribe(_watch)
+        # subscribe 会立即推送一次初始快照，剔除后仅统计本次清理产生的通知
+        snapshots.clear()
+        try:
+            with (
+                patch("data.cache.cache_manager.CacheManager") as mock_cm,
+                _patch_task_history_ids(),
+            ):
+                mock_cm._instance = db
+                mock_cm.return_value = db
+                mgr.clear_finished()  # 真实入口：call_soon_threadsafe 调度 _clear_finished_impl
+                await asyncio.wait_for(second_notify.wait(), timeout=2.0)
+        finally:
+            mgr.unsubscribe(_watch)
+
+        # 首次快照：本地已移除但 DELETE 未确认 → 待删 > 0（告警显示）
+        assert snapshots[0].pending_deletions == 1
+        assert TaskCenterState(persist_pending_deletions=snapshots[0].pending_deletions).persist_cleanup_pending is True
+        # 第二次快照：DELETE 已提交 → 待删归零，告警由 True 翻回 False
+        assert snapshots[1].pending_deletions == 0
+        assert (
+            TaskCenterState(persist_pending_deletions=snapshots[1].pending_deletions).persist_cleanup_pending is False
+        )
+
+        # 在途删除已从持久化待办计数释放（停机 flush 可放行），DB 行已删除
+        for _ in range(100):
+            if mgr._persist_pending_count == 0:
+                break
+            await asyncio.sleep(0.01)
+        assert mgr.get_persistence_pending_snapshot().pending_deletions == 0
+        assert mgr._persist_pending_count == 0
+        assert done.id not in db.rows
+        assert done.id not in mgr._pending_db_deletions
+
+
 class TestTaskManagerQueuePersistSnapshot:
     def test_no_loop_drops(self):
         mgr = TaskManager()

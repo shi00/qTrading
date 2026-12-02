@@ -951,8 +951,32 @@ class TaskManager:
         # 再由独立协程等待在途写归零后执行 DELETE；DELETE 失败保留待重试项，不报成功。
         delete_ids = self._register_deletion_barrier(all_clear_ids)
         if delete_ids:
-            self._schedule_coro(self._clear_finished_db(delete_ids))
+            self._schedule_clear_finished_db(delete_ids)
         self._notify_subscribers()
+
+    def _schedule_clear_finished_db(self, task_ids: list[str]) -> None:
+        """D08-01: 调度持久 DELETE，并把在途删除纳入 ``_persist_pending_count``。
+
+        复用 ``_queue_persist_snapshot`` 的 reservation + ``on_drop`` 单一释放点模式：
+        调度前先 +1，``_tracked_clear`` 的 ``finally``（已调度并执行完）或 ``on_drop``
+        （loop 关闭/启动失败被丢弃）二者之一负责 -1。这样停机 Step 2 的
+        ``flush_persistence`` 会等待在途 DELETE 完成后才放行，避免其被 Step 3b 的
+        ``engine.dispose()`` 中断。调用方不得再按 ``_schedule_coro`` 返回值补偿。
+        """
+        with self._persist_counter_lock:
+            self._persist_pending_count += 1
+
+        def _release() -> None:
+            with self._persist_counter_lock:
+                self._persist_pending_count = max(0, self._persist_pending_count - 1)
+
+        async def _tracked_clear() -> None:
+            try:
+                await self._clear_finished_db(task_ids)
+            finally:
+                _release()
+
+        self._schedule_coro(_tracked_clear(), on_drop=_release)
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_BULK_IO)
     async def cancel_all_running_async(self, join_timeout: float = 2.5, persist_timeout: float = 1.0):
@@ -1879,4 +1903,7 @@ class TaskManager:
             )
             return False
         self._mark_db_deleted(targets)
+        # D08-01: DELETE 成功后重新广播快照。否则任务中心只在「登记待删」时收到一次
+        # pending_deletions > 0 的快照，黄色告警横幅会滞留到下一次无关任务事件才消失。
+        self._notify_subscribers()
         return True
