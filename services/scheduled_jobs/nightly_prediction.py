@@ -10,6 +10,7 @@ enabled/idempotency/交易日检查 → TaskManager 提交 → AI 选股 → 结
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Callable, Awaitable
@@ -47,7 +48,6 @@ class AISelectionRunner(Protocol):
 async def _prediction_logic(
     svc: SchedulerService,
     runner: AISelectionRunner,
-    today_str: str,
     task_id: str,
     **kwargs,
 ) -> str:
@@ -58,6 +58,9 @@ async def _prediction_logic(
     - R.3.1：存储 i18n key ``"strategy_ai_nightly_name"``（非 identifier）
     - idempotency：结果保存成功后经 svc 标记今日已完成
     """
+    # D08-08: 交易日取执行期日期，而非提交时固化值——异步任务若跨日重试（次日重试
+    # FAILED 任务），沿用提交日会与执行期行情交易日不匹配而误判为陈旧数据。
+    today_str = get_now().strftime("%Y%m%d")
     tm = TaskManager()
     tm.update_progress(task_id, 0.1, Message("sched_pred_init"))
     processor = DataProcessor()
@@ -247,7 +250,17 @@ async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunn
         return None
 
     async def _factory(task_id: str, **kwargs) -> str:
-        return await _prediction_logic(svc, runner, today_str, task_id, **kwargs)
+        try:
+            result = await _prediction_logic(svc, runner, task_id, **kwargs)
+        except asyncio.CancelledError:
+            raise  # R2: 取消原样传播，不计为失败
+        except Exception as e:
+            # D08-08: 异步执行体失败不经 APScheduler EVENT_JOB_ERROR，显式登记供面板展示。
+            svc.record_job_failure("nightly_prediction", e)
+            raise
+        else:
+            svc.clear_job_failure("nightly_prediction")
+            return result
 
     # D8-05: 任务名/task_type 传 Message 结构化对象（而非 I18n.get 预翻译文本），
     # 任务中心按当前 locale 渲染，切换语言后可重译。

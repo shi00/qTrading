@@ -1356,8 +1356,10 @@ class TestSyntheticTest:
         assert permit.provider == "openai"
         assert permit.model == "gpt-4o"
         assert permit.target_fingerprint == normalize_egress_target("https://api.example.com/v1")
-        # 短 TTL：不得复用长效许可（实际还会被 attempt / invocation 身份拒绝）
-        assert 0 < permit.expires_at - permit.issued_at <= 30.0
+        # 短 TTL：不得复用长效许可（实际还会被 attempt / invocation 身份拒绝）。
+        # 浮点容差：issued_at 来自真实单调时钟，expires_at = issued_at + 30.0 的二进制
+        # 表示可能使相减结果为 30.00000000000001（Windows 偶发），加 1e-6 容差避免误报。
+        assert 0 < permit.expires_at - permit.issued_at <= 30.0 + 1e-6
 
     async def test_unacknowledged_provider_fails_before_any_egress(self):
         """SEC-01：未确认的 provider 不得借单次测试外发；凭据 / 适配器均不触达。"""

@@ -10,6 +10,7 @@ patch 目标从 ``utils.scheduler_service.*`` 改为 ``services.scheduled_jobs.n
 AI 策略执行经 ``AISelectionRunner`` 注入（app 层），测试用替身 runner 验证编排行为。
 """
 
+import asyncio
 from datetime import date, datetime
 import threading
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -38,6 +39,9 @@ class _FakeSvc:
         self.marked_dates: list[str] = []
         # D11-S01: 记录被接纳的 task_id（job 提交后回调）。
         self.noted_tasks: list[tuple[str, str]] = []
+        # D08-08: 失败原因登记/清除调用记录。
+        self.failure_records: list[tuple[str, BaseException]] = []
+        self.cleared: list[str] = []
 
     async def _mark_nightly_prediction_done_db(self, today_str: str) -> None:
         self.marked_dates.append(today_str)
@@ -45,6 +49,12 @@ class _FakeSvc:
     def note_submitted_task(self, job_id: str, task_id: str | None) -> None:
         if task_id:
             self.noted_tasks.append((job_id, task_id))
+
+    def record_job_failure(self, job_id: str, exc: BaseException) -> None:
+        self.failure_records.append((job_id, exc))
+
+    def clear_job_failure(self, job_id: str) -> None:
+        self.cleared.append(job_id)
 
 
 def _accepting_task_manager() -> MagicMock:
@@ -774,3 +784,136 @@ class TestNightlyPredictionLogicClosure:
 
         assert task.status == TaskStatus.COMPLETED
         assert task.progress == 1.0
+
+
+class TestJobFailureRecordingWrapper:
+    """D08-08: job 的异步执行包装登记失败原因 / 成功清除，且按执行期取交易日。"""
+
+    @staticmethod
+    def _mock_processor(mock_dp) -> MagicMock:
+        inst = MagicMock()
+        inst.trade_calendar = MagicMock()
+        inst.trade_calendar.is_trading_day = AsyncMock(return_value=True)
+        inst.init_data = AsyncMock()
+        inst.prepare_market_data = AsyncMock()
+        inst.get_strategy_data = AsyncMock(return_value={"trade_date": "20240614"})
+        mock_dp.return_value = inst
+        return inst
+
+    @pytest.mark.asyncio
+    async def test_factory_records_failure_on_exception(self):
+        """用例 A：异步执行体抛普通异常 → 经包装登记失败原因（面板可读）。"""
+        svc = _FakeSvc()
+        svc._last_update_date = "20240614"
+        mock_tm = _accepting_task_manager()
+        job = build_nightly_prediction_job(AsyncMock())
+        with (
+            patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
+            patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
+            patch("services.scheduled_jobs.nightly_prediction.TaskManager", return_value=mock_tm),
+            patch("services.scheduled_jobs.nightly_prediction.ReviewManager"),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            processor = self._mock_processor(mock_dp)
+            processor.init_data = AsyncMock(side_effect=RuntimeError("db down"))
+            mock_now.return_value = datetime(2024, 6, 14, 20, 30)
+            await job(svc)
+            factory = mock_tm.submit_task.call_args.kwargs["coroutine_factory"]
+            with pytest.raises(RuntimeError, match="db down"):
+                await factory("task-1")
+
+        assert len(svc.failure_records) == 1
+        assert svc.failure_records[0][0] == "nightly_prediction"
+        assert "db down" in str(svc.failure_records[0][1])
+        assert svc.cleared == []
+
+    @pytest.mark.asyncio
+    async def test_factory_clears_failure_on_success(self):
+        """用例 B：任务成功 → 清除失败状态。"""
+        svc = _FakeSvc()
+        svc._last_update_date = "20240614"
+        mock_tm = _accepting_task_manager()
+        job = build_nightly_prediction_job(AsyncMock(return_value=pd.DataFrame()))
+        with (
+            patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
+            patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
+            patch("services.scheduled_jobs.nightly_prediction.TaskManager", return_value=mock_tm),
+            patch("services.scheduled_jobs.nightly_prediction.ReviewManager"),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            self._mock_processor(mock_dp)
+            mock_now.return_value = datetime(2024, 6, 14, 20, 30)
+            await job(svc)
+            factory = mock_tm.submit_task.call_args.kwargs["coroutine_factory"]
+            await factory("task-1")
+
+        assert svc.cleared == ["nightly_prediction"]
+        assert svc.failure_records == []
+
+    @pytest.mark.asyncio
+    async def test_factory_propagates_cancelled_error_without_recording(self):
+        """用例 C：asyncio.CancelledError 原样传播且不计为失败（R2）。"""
+        svc = _FakeSvc()
+        svc._last_update_date = "20240614"
+        mock_tm = _accepting_task_manager()
+        job = build_nightly_prediction_job(AsyncMock())
+        with (
+            patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
+            patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
+            patch("services.scheduled_jobs.nightly_prediction.TaskManager", return_value=mock_tm),
+            patch("services.scheduled_jobs.nightly_prediction.ReviewManager"),
+            patch(
+                "services.scheduled_jobs.nightly_prediction._prediction_logic",
+                new=AsyncMock(side_effect=asyncio.CancelledError()),
+            ),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            self._mock_processor(mock_dp)
+            mock_now.return_value = datetime(2024, 6, 14, 20, 30)
+            await job(svc)
+            factory = mock_tm.submit_task.call_args.kwargs["coroutine_factory"]
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await factory("task-1")
+
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+        assert svc.failure_records == []
+        assert svc.cleared == []
+
+    @pytest.mark.asyncio
+    async def test_factory_uses_execution_date_not_submission_date(self):
+        """用例 D：跨日重试按执行期日期判定，而非提交时固化日期。
+
+        提交日 20240614，执行日 20240615（行情同步到 20240615）：若仍用提交日，
+        会因 ``trade_date(20240615) != today(20240614)`` 误判陈旧数据而失败；
+        执行期取日期后应正常落库并以执行日标记完成水位。
+        """
+        svc = _FakeSvc()
+        svc._last_update_date = "20240614"
+        runner = AsyncMock(return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]}))
+        mock_tm = _accepting_task_manager()
+        job = build_nightly_prediction_job(runner)
+        mock_rm = MagicMock()
+        mock_rm.save_results = AsyncMock(return_value=1)
+        with (
+            patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
+            patch("services.scheduled_jobs.nightly_prediction.DataProcessor") as mock_dp,
+            patch("services.scheduled_jobs.nightly_prediction.get_now") as mock_now,
+            patch("services.scheduled_jobs.nightly_prediction.TaskManager", return_value=mock_tm),
+            patch("services.scheduled_jobs.nightly_prediction.ReviewManager", return_value=mock_rm),
+        ):
+            mock_ch.is_auto_update_enabled.return_value = True
+            processor = self._mock_processor(mock_dp)
+            # 提交发生在 2024-06-14
+            mock_now.return_value = datetime(2024, 6, 14, 20, 30)
+            await job(svc)
+            factory = mock_tm.submit_task.call_args.kwargs["coroutine_factory"]
+            # 跨日重试：执行期已到 2024-06-15，行情数据同步到 20240615
+            mock_now.return_value = datetime(2024, 6, 15, 9, 0)
+            processor.get_strategy_data = AsyncMock(return_value={"trade_date": "20240615"})
+            await factory("task-1")
+
+        # 使用执行日（20240615）落库并推进水位，而非提交日（20240614）
+        assert svc.marked_dates == ["20240615"]

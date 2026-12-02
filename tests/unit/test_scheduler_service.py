@@ -3964,6 +3964,52 @@ class TestGetJobsStatusSnapshot:
         assert svc._job_last_failure_reason == {}
 
 
+class TestJobFailureRecording:
+    """D08-08: 异步提交任务失败原因登记（record/clear），供调度面板读取。
+
+    nightly_prediction / review_backfill 经 ``TaskManager`` 异步执行，失败不经过
+    APScheduler 的 ``EVENT_JOB_ERROR`` 通路；由 job 包装显式登记。取消类异常不算失败。
+    """
+
+    def test_record_sanitizes_and_snapshot_reads(self):
+        """用例 A：普通异常 → 面板可读到脱敏后的失败原因。"""
+        svc = _make_svc()
+        svc.scheduler.get_job = MagicMock(return_value=None)
+        svc.record_job_failure("nightly_prediction", ValueError("nightly run failed api_key=supersecret123"))
+
+        reason = next(s for s in svc.get_jobs_status_snapshot() if s.job_id == "nightly_prediction").last_failure_reason
+        assert reason is not None
+        assert "nightly run failed" in reason
+        # R9：敏感值必须脱敏，不得明文落状态
+        assert "supersecret123" not in reason
+
+    def test_clear_removes_failure(self):
+        """用例 B：任务成功后清除失败状态。"""
+        svc = _make_svc()
+        svc.scheduler.get_job = MagicMock(return_value=None)
+        svc.record_job_failure("review_backfill", ValueError("boom"))
+        svc.clear_job_failure("review_backfill")
+
+        reason = next(s for s in svc.get_jobs_status_snapshot() if s.job_id == "review_backfill").last_failure_reason
+        assert reason is None
+
+    def test_record_skips_cancelled_error(self):
+        """用例 C：asyncio.CancelledError 不计为失败（R2）。"""
+        svc = _make_svc()
+        svc.scheduler.get_job = MagicMock(return_value=None)
+        svc.record_job_failure("nightly_prediction", asyncio.CancelledError())
+
+        assert svc._job_last_failure_reason == {}
+
+    def test_record_skips_task_cancelled_error(self):
+        """用例 C（协作取消）：TaskCancelledError 映射 CANCELLED，不记为失败。"""
+        svc = _make_svc()
+        svc.scheduler.get_job = MagicMock(return_value=None)
+        svc.record_job_failure("review_backfill", TaskCancelledError(Message("task_cancelled_desc")))
+
+        assert svc._job_last_failure_reason == {}
+
+
 class TestSchedulerEntryLevel:
     """D11-T04: 入口级串联——从真实入口驱动，经真实 TaskManager.submit_task → _task_runner 到任务终态。
 
