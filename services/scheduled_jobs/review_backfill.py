@@ -23,7 +23,8 @@ from typing import TYPE_CHECKING
 
 from core.i18n import I18n, Message
 from data.persistence.review_manager import ReviewManager
-from services.task_manager import TaskManager
+from services.task_manager import EXCLUSIVE_GROUP_MARKET_SYNC, TaskManager
+from utils.config_handler import ConfigHandler
 from utils.correlation import ensure_correlation_id
 from utils.error_classifier import log_classified
 from utils.time_utils import get_now
@@ -77,8 +78,16 @@ async def _review_backfill_logic(svc: SchedulerService, task_id: str, **kwargs) 
 
 
 async def _run_review_backfill(svc: SchedulerService) -> None:
-    """延迟回填 job：TaskManager 提交（结果对用户可见），实际逻辑在 coroutine_factory 内。"""
+    """延迟回填 job：TaskManager 提交（结果对用户可见），实际逻辑在 coroutine_factory 内。
+
+    D08-03: 未开启自动更新时直接跳过——本 job 消费日更产出的行情表，关闭自动更新后
+    仍每日运行会读到陈旧/半成品快照，并在缺指数时触发外网 API。
+    """
     ensure_correlation_id()
+
+    if not ConfigHandler.is_auto_update_enabled():
+        logger.info("[Scheduler] Review backfill skipped (Auto-update disabled)")
+        return
 
     today_str = get_now().strftime("%Y%m%d")
 
@@ -93,6 +102,10 @@ async def _run_review_backfill(svc: SchedulerService) -> None:
         coroutine_factory=_factory,
         cancellable=False,
         unique_key="review_backfill",
+        # D08-03: 与日更/补偿同步串行——17:00 触发时若行情同步仍在进行（用户调晚日更、
+        # 超时或补偿跨 17:00），回填会读到已提交 daily_quotes 但未提交 stk_limit 等的
+        # 半成品快照，导致 T+1/T+5 误判并永久定稿。
+        exclusive_group=EXCLUSIVE_GROUP_MARKET_SYNC,
     )
     # D11-S01: 仅在被接纳时记录最近 task_id；None 表示未提交，不伪装成成功。
     if task_id is not None:
