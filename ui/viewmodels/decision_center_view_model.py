@@ -613,6 +613,8 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
                 )
             )
         except asyncio.CancelledError:
+            # R2：取消原样传播前先复位提交锁，避免跨页共享 VM 永久锁死。
+            self._set_state(submitting_decision_id=None, submitting_action=None)
             raise
         except Exception as e:
             self._set_state(
@@ -624,7 +626,12 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
         command_record_id = getattr(receipt, "command_record_id", None)
         if item.round_id is not None and isinstance(command_record_id, str) and command_record_id:
             # 有轮答复才走原生投递；无轮澄清答复在下一轮受理时消费。
-            await self._attempt_delivery(command_record_id)
+            try:
+                await self._attempt_delivery(command_record_id)
+            except asyncio.CancelledError:
+                # 投递阶段同样属提交窗口：取消前复位锁再传播（R2）。
+                self._set_state(submitting_decision_id=None, submitting_action=None)
+                raise
         if action == ACTION_ANSWER:
             self._set_state(
                 answer_drafts=tuple((key, value) for key, value in self._state.answer_drafts if key != decision_id)
@@ -672,8 +679,11 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
             notice_key=None,
             notice_params=(),
         )
-        await self._attempt_delivery(item.command_record_id)
-        self._set_state(submitting_decision_id=None, submitting_action=None)
+        try:
+            await self._attempt_delivery(item.command_record_id)
+        finally:
+            # 取消/异常均复位提交锁后再按原语义传播（R2）。
+            self._set_state(submitting_decision_id=None, submitting_action=None)
         await self.refresh()
 
     # ------------------------------------------------------------------
@@ -751,6 +761,8 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
                 )
             )
         except asyncio.CancelledError:
+            # R2：取消原样传播前先复位提交锁，避免跨页共享 VM 永久锁死。
+            self._set_state(submitting_decision_id=None, submitting_action=None)
             raise
         except Exception as e:
             self._set_state(
