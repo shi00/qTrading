@@ -72,6 +72,9 @@ KEY_TIMEOUT = "model_connection_field_timeout"
 KEY_CONCURRENCY = "model_connection_field_concurrency"
 KEY_INPUT_PRICE = "model_connection_field_input_price"
 KEY_OUTPUT_PRICE = "model_connection_field_output_price"
+KEY_CACHE_READ_PRICE = "model_connection_field_cache_read_price"
+KEY_CACHE_WRITE_PRICE = "model_connection_field_cache_write_price"
+KEY_FX_TO_CNY = "model_connection_field_fx_to_cny"
 KEY_ENCODER_PRICE = "model_connection_field_encoder_price"
 KEY_DIALOG_PATH = "model_connection_field_dialog_model_path"
 KEY_ENCODER_PATH = "model_connection_field_encoder_model_path"
@@ -375,8 +378,16 @@ def ModelConnectionForm(
         else:
             billing_group.extend(
                 [
-                    _text_field(KEY_INPUT_PRICE, draft.input_price_per_m, vm.update_input_price),
-                    _text_field(KEY_OUTPUT_PRICE, draft.output_price_per_m, vm.update_output_price),
+                    _text_field(KEY_INPUT_PRICE, draft.input_price_per_m, vm.update_input_price, number=True),
+                    _text_field(KEY_OUTPUT_PRICE, draft.output_price_per_m, vm.update_output_price, number=True),
+                    # D6-06：缓存价 / 汇率为可选，留空即未知（R21，不填业务合法默认）
+                    _text_field(
+                        KEY_CACHE_READ_PRICE, draft.cache_read_price_per_m, vm.update_cache_read_price, number=True
+                    ),
+                    _text_field(
+                        KEY_CACHE_WRITE_PRICE, draft.cache_write_price_per_m, vm.update_cache_write_price, number=True
+                    ),
+                    _text_field(KEY_FX_TO_CNY, draft.fx_to_cny, vm.update_fx_to_cny, number=True),
                 ]
             )
 

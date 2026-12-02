@@ -60,7 +60,7 @@ from core.model_management_types import (
 from services.model_configuration_service import ModelConfigurationService
 from ui.viewmodels import Message
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
-from utils.config_models import model_management_payload_fingerprint
+from utils.config_models import model_management_payload_fingerprint, validate_decimal_amount
 from utils.egress_ack import EGRESS_ACK_PERMIT_TTL_S, bind_egress_ack_permit
 from utils.sanitizers import DataSanitizer
 
@@ -108,7 +108,8 @@ _TEST_PROBE_PAYLOADS: Final[dict[str, dict[str, Any]]] = {
 
 # §3.1：「执行、凭据、能力或计费改变时单调递增；仅改显示名不改变推理指纹」。
 # 修订指纹只取影响执行 / 凭据 / 能力的字段（+ billing 受管子键），排除显示名与
-# billing 中本表单不管理的书签字段（price_source / 缓存价 / 汇率 / 生效信息）。
+# billing 中的价格元数据（price_source / 缓存价 / 汇率 / 生效信息），价格单独调整
+# 不虚增修订号。
 _REVISION_FINGERPRINT_FIELDS: Final[tuple[str, ...]] = (
     "enabled",
     "adapter_kind",
@@ -127,6 +128,13 @@ _BILLING_FINGERPRINT_FIELDS: Final[tuple[str, ...]] = (
     "input_price_per_m",
     "output_price_per_m",
     "encoder_price_per_m",
+)
+# 可选计价元数据（D6-06）：未填写即未知（R21），新建 / 切换计量方式时不写入空键；
+# 同计量方式下显式清空则写 None 覆盖磁盘旧值，避免基线合并把旧价复活。
+_OPTIONAL_BILLING_FIELDS: Final[tuple[str, ...]] = (
+    "cache_read_price_per_m",
+    "cache_write_price_per_m",
+    "fx_to_cny",
 )
 
 # F32：分类费用型计量单位（编码器输入 token 计价，与 model_connection_form.py 同判据）
@@ -152,6 +160,21 @@ def _revision_fingerprint(connection: Mapping[str, Any]) -> dict[str, Any]:
 def _is_encoder_priced(draft: ModelConnectionDraft) -> bool:
     """分类费用型判据：编码器 kind 或显式选择编码器计量单位（与表单显示一致）。"""
     return draft.adapter_kind == ADAPTER_GGUF_SENTIMENT or draft.billing_unit == _PRICE_UNIT_ENCODER
+
+
+def _amount_invalid(text: str) -> bool:
+    """可选金额字段合法性：空串视为未填（未知，R21）；非空须为合法非负十进制数。
+
+    校验正本复用 ``validate_decimal_amount``（禁负数 / 非数值 / NaN / Infinity /
+    超上界），与持久化边界同源，避免校验口径漂移。
+    """
+    if not text.strip():
+        return False
+    try:
+        validate_decimal_amount(text)
+    except ValueError:
+        return True
+    return False
 
 
 def _format_timeout_text(value: Any) -> str:
@@ -232,6 +255,10 @@ class ModelConnectionDraft:
     billing_unit: str = "llm_tokens"
     input_price_per_m: str = ""
     output_price_per_m: str = ""
+    # 可选计价元数据（D6-06）：空串 = 未知（R21），不得以业务合法默认值掩盖
+    cache_read_price_per_m: str = ""
+    cache_write_price_per_m: str = ""
+    fx_to_cny: str = ""
     encoder_price_per_m: str = ""
     timeout_seconds: str = ""
     concurrency_limit: str = "1"
@@ -466,6 +493,15 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
     def update_output_price(self, value: str) -> None:
         self._update_draft(output_price_per_m=value or "")
 
+    def update_cache_read_price(self, value: str) -> None:
+        self._update_draft(cache_read_price_per_m=value or "")
+
+    def update_cache_write_price(self, value: str) -> None:
+        self._update_draft(cache_write_price_per_m=value or "")
+
+    def update_fx_to_cny(self, value: str) -> None:
+        self._update_draft(fx_to_cny=value or "")
+
     def update_encoder_price(self, value: str) -> None:
         self._update_draft(encoder_price_per_m=value or "")
 
@@ -620,6 +656,9 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             billing_unit=str(billing.get("pricing_unit", "llm_tokens")),
             input_price_per_m=str(billing.get("input_price_per_m") or ""),
             output_price_per_m=str(billing.get("output_price_per_m") or ""),
+            cache_read_price_per_m=str(billing.get("cache_read_price_per_m") or ""),
+            cache_write_price_per_m=str(billing.get("cache_write_price_per_m") or ""),
+            fx_to_cny=str(billing.get("fx_to_cny") or ""),
             encoder_price_per_m=str(billing.get("encoder_price_per_m") or ""),
             context_window=str(raw.get("context_window") or ""),
             concurrency_limit=str(raw.get("concurrency_limit", 1)),
@@ -665,8 +704,25 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             if _is_encoder_priced(draft):
                 if not draft.encoder_price_per_m.strip():
                     errors.append("model_connection_error_price_required")
-            elif not draft.input_price_per_m.strip():
-                errors.append("model_connection_error_price_required")
+                elif _amount_invalid(draft.encoder_price_per_m):
+                    errors.append("model_connection_error_encoder_price_invalid")
+            else:
+                # D6-06：llm_tokens 计价输入 / 输出单价均为必填；输出单价此前漏校验
+                if not draft.input_price_per_m.strip():
+                    errors.append("model_connection_error_price_required")
+                elif _amount_invalid(draft.input_price_per_m):
+                    errors.append("model_connection_error_input_price_invalid")
+                if not draft.output_price_per_m.strip():
+                    errors.append("model_connection_error_output_price_required")
+                elif _amount_invalid(draft.output_price_per_m):
+                    errors.append("model_connection_error_output_price_invalid")
+                # 可选缓存价 / 汇率：留空即未知（R21），填了则须为合法非负十进制数
+                if _amount_invalid(draft.cache_read_price_per_m):
+                    errors.append("model_connection_error_cache_read_price_invalid")
+                if _amount_invalid(draft.cache_write_price_per_m):
+                    errors.append("model_connection_error_cache_write_price_invalid")
+                if _amount_invalid(draft.fx_to_cny):
+                    errors.append("model_connection_error_fx_invalid")
         return tuple(errors)
 
     # ------------------------------------------------------------------
@@ -752,6 +808,16 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         if draft.adapter_kind in (ADAPTER_GGUF_CHAT, ADAPTER_GGUF_SENTIMENT):
             # F32：n_ctx 显式化落盘（磁盘已有合法值保留，缺失补默认），兼容服务不再因缺失拒绝
             adapter_options["n_ctx"] = self._resolve_gguf_n_ctx(draft.connection_id)
+        # kind 变化：旧 kind 的汇率 / 缓存单价不跨 kind 携带（与 D16-002 计价元数据
+        # 移除语义一致；仅同 kind 编辑才视为用户可见且应保留的表单值）
+        billing_draft = draft
+        if raw is not None and not same_kind:
+            billing_draft = replace(
+                draft,
+                cache_read_price_per_m="",
+                cache_write_price_per_m="",
+                fx_to_cny="",
+            )
         return {
             "connection_id": draft.connection_id or str(uuid.uuid4()),
             "name": draft.name.strip(),
@@ -765,7 +831,9 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             "adapter_options": adapter_options,
             "context_window": self._to_int_or_none(draft.context_window),
             "concurrency_limit": self._to_int_or_none(draft.concurrency_limit) or 1,
-            "billing": self._billing_payload(draft, raw.get("billing") if same_kind and raw is not None else None),
+            "billing": self._billing_payload(
+                billing_draft, raw.get("billing") if same_kind and raw is not None else None
+            ),
             "connection_revision": max(1, int(draft.connection_revision or 1)),
         }
 
@@ -775,12 +843,19 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         # 计量方式不变（mode + 有效 pricing_unit 相同）才以磁盘为基线保留未建模键；
         # 变化时旧汇率 / 缓存单价不再适用，显式丢弃（不恢复旧计费元数据）。
         if not isinstance(baseline, Mapping):
-            return managed
+            return ModelConnectionsViewModel._strip_unset_optional(managed)
         if baseline.get("mode") != managed["mode"] or baseline.get("pricing_unit") != managed["pricing_unit"]:
-            return managed
+            return ModelConnectionsViewModel._strip_unset_optional(managed)
         merged = copy.deepcopy(dict(baseline))
         merged.update(managed)
         return merged
+
+    @staticmethod
+    def _strip_unset_optional(billing: dict[str, Any]) -> dict[str, Any]:
+        """无基线可合并时省略未填的可选计价键（未知语义由缺失表达，R21）。"""
+        return {
+            key: value for key, value in billing.items() if key not in _OPTIONAL_BILLING_FIELDS or value is not None
+        }
 
     @staticmethod
     def _managed_billing(draft: ModelConnectionDraft) -> dict[str, Any]:
@@ -792,6 +867,8 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                     "pricing_unit": _PRICE_UNIT_ENCODER,
                     "input_price_per_m": None,
                     "output_price_per_m": None,
+                    "cache_read_price_per_m": None,
+                    "cache_write_price_per_m": None,
                     "encoder_price_per_m": draft.encoder_price_per_m.strip() or None,
                 }
             return {
@@ -799,7 +876,11 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 "pricing_unit": draft.billing_unit,
                 "input_price_per_m": draft.input_price_per_m.strip() or None,
                 "output_price_per_m": draft.output_price_per_m.strip() or None,
+                # D6-06：缓存价 / 汇率为可选（空 = 未知 None），有基线时显式 None 覆盖旧值
+                "cache_read_price_per_m": draft.cache_read_price_per_m.strip() or None,
+                "cache_write_price_per_m": draft.cache_write_price_per_m.strip() or None,
                 "encoder_price_per_m": None,
+                "fx_to_cny": draft.fx_to_cny.strip() or None,
             }
         return {"mode": "usage_only", "pricing_unit": draft.billing_unit}
 

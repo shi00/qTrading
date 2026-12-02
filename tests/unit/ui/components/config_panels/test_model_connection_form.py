@@ -60,6 +60,9 @@ LABEL_TIMEOUT = "model_connection_field_timeout"
 LABEL_CONCURRENCY = "model_connection_field_concurrency"
 LABEL_INPUT_PRICE = "model_connection_field_input_price"
 LABEL_OUTPUT_PRICE = "model_connection_field_output_price"
+LABEL_CACHE_READ_PRICE = "model_connection_field_cache_read_price"
+LABEL_CACHE_WRITE_PRICE = "model_connection_field_cache_write_price"
+LABEL_FX_TO_CNY = "model_connection_field_fx_to_cny"
 LABEL_ENCODER_PRICE = "model_connection_field_encoder_price"
 LABEL_DIALOG_PATH = "model_connection_field_dialog_model_path"
 LABEL_ENCODER_PATH = "model_connection_field_encoder_model_path"
@@ -82,6 +85,9 @@ _VM_COMMANDS = (
     "update_context_window",
     "update_input_price",
     "update_output_price",
+    "update_cache_read_price",
+    "update_cache_write_price",
+    "update_fx_to_cny",
     "update_encoder_price",
     "update_dialog_model_path",
     "update_encoder_model_path",
@@ -341,7 +347,14 @@ class TestBillingPricingFields:
         _, _, result, _ = _render_form(state, editor_step=2)
 
         labels = _text_field_labels(result)
-        assert labels >= {LABEL_INPUT_PRICE, LABEL_OUTPUT_PRICE}
+        # D6-06：可选缓存价 / 汇率亦可在 llm_tokens 计价组编辑
+        assert labels >= {
+            LABEL_INPUT_PRICE,
+            LABEL_OUTPUT_PRICE,
+            LABEL_CACHE_READ_PRICE,
+            LABEL_CACHE_WRITE_PRICE,
+            LABEL_FX_TO_CNY,
+        }
         assert LABEL_ENCODER_PRICE not in labels
 
     def test_encoder_pricing_shows_only_encoder_price(self, mock_i18n_state, mock_app_colors_state) -> None:
@@ -357,6 +370,22 @@ class TestBillingPricingFields:
         assert _find_text_field(result, LABEL_ENCODER_PRICE) is not None
         assert _find_text_field(result, LABEL_INPUT_PRICE) is None
         assert _find_text_field(result, LABEL_OUTPUT_PRICE) is None
+        assert _find_text_field(result, LABEL_CACHE_READ_PRICE) is None
+        assert _find_text_field(result, LABEL_FX_TO_CNY) is None
+
+    def test_optional_pricing_events_call_vm_commands(self, mock_i18n_state, mock_app_colors_state) -> None:
+        state = ModelConnectionsState(
+            draft=_draft(adapter_kind=ADAPTER_LITELLM, billing_mode="estimate_cost", billing_unit="llm_tokens")
+        )
+        vm, _, result, _ = _render_form(state, editor_step=2)
+
+        _invoke(_require_text_field(result, LABEL_CACHE_READ_PRICE).on_change, _make_event("0.15"))
+        _invoke(_require_text_field(result, LABEL_CACHE_WRITE_PRICE).on_change, _make_event("0.2"))
+        _invoke(_require_text_field(result, LABEL_FX_TO_CNY).on_change, _make_event("7.2"))
+
+        vm.update_cache_read_price.assert_called_once_with("0.15")
+        vm.update_cache_write_price.assert_called_once_with("0.2")
+        vm.update_fx_to_cny.assert_called_once_with("7.2")
 
     def test_usage_only_hides_price_fields(self, mock_i18n_state, mock_app_colors_state) -> None:
         state = ModelConnectionsState(draft=_draft(adapter_kind=ADAPTER_LITELLM, billing_mode="usage_only"))
@@ -365,6 +394,8 @@ class TestBillingPricingFields:
         assert _find_radio_group(result) is not None
         assert _find_text_field(result, LABEL_INPUT_PRICE) is None
         assert _find_text_field(result, LABEL_OUTPUT_PRICE) is None
+        assert _find_text_field(result, LABEL_CACHE_READ_PRICE) is None
+        assert _find_text_field(result, LABEL_FX_TO_CNY) is None
 
 
 # ============================================================================
