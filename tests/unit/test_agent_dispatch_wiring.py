@@ -33,6 +33,7 @@ from core.agent_types import (
     PlanNodeSpec,
     PlanSpecProposal,
     SubmissionReceipt,
+    derive_retry_workflow_id,
     derive_round_id,
     json_doc,
     plan_spec_digest,
@@ -330,8 +331,6 @@ def test_gateway_model_uses_bound_alias() -> None:
 
 
 def test_derive_round_id_matches_dispatch_formula() -> None:
-    from core.agent_types import stable_id
-
     assert derive_round_id(user_scope=_USER_SCOPE, execution_id=_EXECUTION_ID, workflow_id=_WORKFLOW_ID) == stable_id(
         "round", [_USER_SCOPE, _EXECUTION_ID, _WORKFLOW_ID]
     )
@@ -780,11 +779,13 @@ def test_accept_commits_without_dispatching() -> None:
 
 # --- 单任务重试投递端口（W-01 / D7-06） ---------------------------------------
 
-_RETRY_ROUND_ID = "round-retry-2"
+_RETRY_WORKFLOW_ID = derive_retry_workflow_id(
+    user_scope=_USER_SCOPE, execution_id=_EXECUTION_ID, client_command_id="cmd-retry-2"
+)
 _RETRY_PAYLOAD: dict[str, Any] = {
     "payload_version": 1,
     "execution_id": _EXECUTION_ID,
-    "round_id": _RETRY_ROUND_ID,
+    "round_id": derive_round_id(user_scope=_USER_SCOPE, execution_id=_EXECUTION_ID, workflow_id=_RETRY_WORKFLOW_ID),
     "plan_digest": "d" * 64,
     "nodes": [],
     "preserved_outcomes": [],
@@ -795,18 +796,10 @@ def test_retry_launcher_submits_with_stable_new_round_identity() -> None:
     submit = _RecordingSubmitter()
     launcher = _NativeRetryLauncher(gate=_FakeGate(closed=False), submit=submit)
 
-    submitted, reason = asyncio.run(
-        launcher.launch(
-            _RETRY_PAYLOAD,
-            user_scope=_USER_SCOPE,
-            execution_id=_EXECUTION_ID,
-            round_id=_RETRY_ROUND_ID,
-        )
-    )
+    submitted, reason = asyncio.run(launcher.launch(_RETRY_PAYLOAD, workflow_id=_RETRY_WORKFLOW_ID))
 
     assert (submitted, reason) == (True, None)
-    expected_workflow_id = stable_id("retry_workflow", [_USER_SCOPE, _EXECUTION_ID, _RETRY_ROUND_ID])
-    assert submit.calls == [(expected_workflow_id, _RETRY_PAYLOAD)]
+    assert submit.calls == [(_RETRY_WORKFLOW_ID, _RETRY_PAYLOAD)]
 
 
 def test_retry_launcher_reuses_workflow_identity_on_reentry() -> None:
@@ -817,32 +810,18 @@ def test_retry_launcher_reuses_workflow_identity_on_reentry() -> None:
 
     async def _twice() -> None:
         for _ in range(2):
-            await launcher.launch(
-                _RETRY_PAYLOAD,
-                user_scope=_USER_SCOPE,
-                execution_id=_EXECUTION_ID,
-                round_id=_RETRY_ROUND_ID,
-            )
+            await launcher.launch(_RETRY_PAYLOAD, workflow_id=_RETRY_WORKFLOW_ID)
 
     asyncio.run(_twice())
 
-    assert [workflow_id for workflow_id, _ in submit.calls] == [
-        stable_id("retry_workflow", [_USER_SCOPE, _EXECUTION_ID, _RETRY_ROUND_ID])
-    ] * 2
+    assert [workflow_id for workflow_id, _ in submit.calls] == [_RETRY_WORKFLOW_ID] * 2
 
 
 def test_retry_launcher_refuses_when_dispatch_closed() -> None:
     submit = _RecordingSubmitter()
     launcher = _NativeRetryLauncher(gate=_FakeGate(closed=True), submit=submit)
 
-    submitted, reason = asyncio.run(
-        launcher.launch(
-            _RETRY_PAYLOAD,
-            user_scope=_USER_SCOPE,
-            execution_id=_EXECUTION_ID,
-            round_id=_RETRY_ROUND_ID,
-        )
-    )
+    submitted, reason = asyncio.run(launcher.launch(_RETRY_PAYLOAD, workflow_id=_RETRY_WORKFLOW_ID))
 
     assert (submitted, reason) == (False, "dispatch_closed")
     assert submit.calls == []
@@ -853,28 +832,14 @@ def test_retry_launcher_propagates_submit_failure_and_cancellation() -> None:
         gate=_FakeGate(closed=False), submit=_RecordingSubmitter(error=RuntimeError("dbos down"))
     )
     with pytest.raises(RuntimeError) as exc_info:
-        asyncio.run(
-            failing.launch(
-                _RETRY_PAYLOAD,
-                user_scope=_USER_SCOPE,
-                execution_id=_EXECUTION_ID,
-                round_id=_RETRY_ROUND_ID,
-            )
-        )
+        asyncio.run(failing.launch(_RETRY_PAYLOAD, workflow_id=_RETRY_WORKFLOW_ID))
     assert str(exc_info.value) == "dbos down"
 
     cancelled = _NativeRetryLauncher(
         gate=_FakeGate(closed=False), submit=_RecordingSubmitter(error=asyncio.CancelledError())
     )
     with pytest.raises(asyncio.CancelledError) as cancel_info:
-        asyncio.run(
-            cancelled.launch(
-                _RETRY_PAYLOAD,
-                user_scope=_USER_SCOPE,
-                execution_id=_EXECUTION_ID,
-                round_id=_RETRY_ROUND_ID,
-            )
-        )
+        asyncio.run(cancelled.launch(_RETRY_PAYLOAD, workflow_id=_RETRY_WORKFLOW_ID))
     assert isinstance(cancel_info.value, asyncio.CancelledError)
 
 

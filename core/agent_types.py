@@ -2530,6 +2530,24 @@ def derive_round_id(*, user_scope: str, execution_id: str, workflow_id: str) -> 
     )
 
 
+def derive_retry_workflow_id(*, user_scope: str, execution_id: str, client_command_id: str) -> str:
+    """单任务重试的持久 workflow 身份（W-01）：命令键幂等，同键重投命中同一 workflow。
+
+    重试轮的 ``round_id`` 必须由本身份经 :func:`derive_round_id` 派生，
+    与父 workflow 入口（``DBOS.workflow_id``）及 ``bind_actual_input`` 同口径；
+    不得按命令键直接派生 ``round_id``（否则入口派生不一致，零叶派发）。
+    """
+
+    return stable_id(
+        "retry_workflow",
+        [
+            _require_str(user_scope, "$.user_scope"),
+            _require_str(execution_id, "$.execution_id"),
+            _require_str(client_command_id, "$.client_command_id"),
+        ],
+    )
+
+
 # ---------------------------------------------------------------------------
 # §9.13 DAO 事务输入/事实类型（C-02-3）
 # ---------------------------------------------------------------------------

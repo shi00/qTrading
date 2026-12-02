@@ -50,6 +50,10 @@ from services.agent_service.workflows import (
 class RetryLauncher(Protocol):
     """重试载荷的原生投递端口（未注入时服务只落重试事实，不伪造已重跑）。
 
+    ``workflow_id`` 由服务按 ``(user_scope, execution_id, client_command_id)``
+    稳定派生（:func:`core.agent_types.derive_retry_workflow_id`），端口只原样
+    提交、不二次派生，确保父入口 ``DBOS.workflow_id`` 与轮次绑定身份同口径。
+
     返回 ``(submitted, reason)``：``submitted=False`` 时 ``reason`` 说明未投递
     的真实原因（调用方记 ``dispatch_state=failed``）；异常表示投递状态未知（调用
     方经 ``classify_error`` 记 ``dispatch_state=unknown``，不冒充未投递）。
@@ -59,9 +63,7 @@ class RetryLauncher(Protocol):
         self,
         payload: dict[str, object],
         *,
-        user_scope: str,
-        execution_id: str,
-        round_id: str,
+        workflow_id: str,
     ) -> tuple[bool, str | None]: ...
 
 
