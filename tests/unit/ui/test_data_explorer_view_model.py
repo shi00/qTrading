@@ -7,8 +7,10 @@ VM 改造后(CLAUDE.md §3.2 + CONTRIBUTING.md L771):
 """
 
 import asyncio
+import csv
 import functools
 import inspect
+import io
 from dataclasses import replace
 from types import MappingProxyType
 from typing import Any
@@ -16,9 +18,11 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pandas as pd
 import pytest
+from openpyxl import load_workbook
 
 from data.persistence.data_explorer_query_client import DataExplorerQueryClient, FilterValidationError
 from ui.viewmodels import Message
+from ui.viewmodels._export_utils import _csv_bytes, _xlsx_bytes
 from ui.viewmodels.data_explorer_view_model import (
     DataExplorerState,
     DataExplorerViewModel,
@@ -1311,52 +1315,86 @@ class TestTableGenerationGuard:
         assert vm.state.is_loading is False
 
 
-class TestWriteExcel:
-    async def test_write_excel_calls_to_excel_with_correct_args(self, vm, mock_tp):
-        """write_excel 通过 ThreadPoolManager 调用 df.to_excel(filepath, index=False, engine='openpyxl') (R16)."""
-        df = MagicMock()
-        filepath = "/tmp/test.xlsx"
-        await vm.write_excel(df, filepath)
-        df.to_excel.assert_called_once_with(filepath, index=False, engine="openpyxl")
-        # R16: 必须 offload 到 CPU 线程池
-        call_args = mock_tp.run_async.call_args
-        assert call_args[0][0] is TaskType.CPU
+class TestWriteCsv:
+    async def test_write_csv_neutralizes_text_and_uses_io_pool(self, vm, mock_tp, tmp_path):
+        """write_csv: 公式前缀文本加 '，数值保持数值字面量，落盘走 IO 线程池 (R16)."""
+        df = pd.DataFrame({"note": ["=CMD|' /C calc'!A0", "+1+1", "@SUM(A1)", "正常", -1.5]})
+        filepath = str(tmp_path / "data.csv")
+        await vm.write_csv(df, filepath)
+        assert mock_tp.run_async.call_args[0][0] is TaskType.IO
+        with open(filepath, encoding="utf-8-sig", newline="") as handle:
+            rows = list(csv.reader(handle))
+        assert rows[0] == ["note"]
+        assert [row[0] for row in rows[1:]] == [
+            "'=CMD|' /C calc'!A0",
+            "'+1+1",
+            "'@SUM(A1)",
+            "正常",
+            "-1.5",
+        ]
 
     async def test_cancelled_error_propagates(self, vm, mock_tp):
         """R2: CancelledError 必须重新 raise, 不可吞没."""
         mock_tp.run_async = AsyncMock(side_effect=asyncio.CancelledError())
-        df = MagicMock()
         with pytest.raises(asyncio.CancelledError):
-            await vm.write_excel(df, "/tmp/test.xlsx")
+            await vm.write_csv(pd.DataFrame({"A": [1]}), "/tmp/test.csv")
 
-    async def test_success_returns_none(self, vm, mock_tp):
+
+class TestWriteExcel:
+    async def test_write_excel_writes_text_cells_as_strings_and_uses_io_pool(self, vm, mock_tp, tmp_path):
+        """write_excel: 文本单元格 data_type='s' 且 number_format='@'，落盘走 IO 线程池 (R16)."""
+        df = pd.DataFrame({"ai_reason": ["=SUM(A1)", "-1+1", "正常"], "pct_chg": [-1.5, 2.0, -0.25]})
+        filepath = str(tmp_path / "data.xlsx")
+        await vm.write_excel(df, filepath)
+        assert mock_tp.run_async.call_args[0][0] is TaskType.IO
+        sheet = load_workbook(filepath).worksheets[0]
+        assert sheet["A2"].value == "=SUM(A1)"
+        assert sheet["A2"].data_type == "s"  # 不被推断为公式
+        assert sheet["A2"].number_format == "@"
+        assert sheet["B2"].value == -1.5
+        assert sheet["B2"].data_type == "n"  # 真实负值保持数值
+        assert [cell.coordinate for row in sheet.iter_rows() for cell in row if cell.data_type == "f"] == []
+
+    async def test_cancelled_error_propagates(self, vm, mock_tp):
+        """R2: CancelledError 必须重新 raise, 不可吞没."""
+        mock_tp.run_async = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            await vm.write_excel(pd.DataFrame({"A": [1]}), "/tmp/test.xlsx")
+
+    async def test_success_returns_none(self, vm, mock_tp, tmp_path):
         """成功路径返回 None, 与 write_csv 一致."""
-        df = MagicMock()
-        result = await vm.write_excel(df, "/tmp/test.xlsx")
+        result = await vm.write_excel(pd.DataFrame({"A": [1]}), str(tmp_path / "test.xlsx"))
         assert result is None
 
 
 class TestExportDataBytes:
     """export_data_bytes: Web FilePicker src_bytes 序列化 (ADD-UI-001, R16)."""
 
-    async def test_csv_returns_utf8_sig_bytes(self, vm, mock_tp):
-        """CSV: CPU 线程池 offload to_csv, 返回带 UTF-8 BOM 的 bytes."""
-        df = pd.DataFrame({"name": ["中文"], "value": [1]})
+    async def test_csv_returns_utf8_sig_bytes_and_neutralizes_text(self, vm, mock_tp):
+        """CSV: CPU 线程池序列化，返回带 UTF-8 BOM 的 bytes，公式前缀已中和."""
+        df = pd.DataFrame({"name": ["=SUM(A1)", "中文"], "value": [-1.5, 2.0]})
         result = await vm.export_data_bytes(df, "csv")
         assert result.startswith(b"\xef\xbb\xbf")
-        assert "中文" in result.decode("utf-8-sig")
+        rows = list(csv.reader(io.StringIO(result.decode("utf-8-sig"), newline="")))
+        assert rows[0] == ["name", "value"]
+        assert rows[1] == ["'=SUM(A1)", "-1.5"]
+        assert rows[2] == ["中文", "2.0"]
         call_args = mock_tp.run_async.call_args
         assert call_args[0][0] is TaskType.CPU
-        assert call_args[0][1].keywords == {"index": False, "encoding": "utf-8-sig"}
+        assert call_args[0][1] is _csv_bytes
 
-    async def test_xlsx_returns_zip_bytes(self, vm, mock_tp):
-        """Excel: CPU 线程池写 BytesIO, 返回 ZIP magic 开头的 xlsx bytes."""
-        df = pd.DataFrame({"A": [1, 2]})
+    async def test_xlsx_returns_zip_bytes_with_string_text_cells(self, vm, mock_tp):
+        """Excel: CPU 线程池序列化，返回 ZIP magic 开头的 xlsx bytes，文本单元格为字符串."""
+        df = pd.DataFrame({"text": ["=SUM(A1)"], "num": [2]})
         result = await vm.export_data_bytes(df, "xlsx")
         assert result[:2] == b"PK"
+        sheet = load_workbook(io.BytesIO(result)).worksheets[0]
+        assert sheet["A2"].value == "=SUM(A1)"
+        assert sheet["A2"].data_type == "s"
+        assert sheet["B2"].value == 2
         call_args = mock_tp.run_async.call_args
         assert call_args[0][0] is TaskType.CPU
-        assert call_args[0][1].keywords == {"index": False, "engine": "openpyxl"}
+        assert call_args[0][1] is _xlsx_bytes
 
     async def test_serialization_error_propagates(self, vm, mock_tp):
         """序列化失败必须传播, 由 View 提示导出失败 (不得静默返回空 bytes)."""

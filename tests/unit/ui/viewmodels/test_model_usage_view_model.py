@@ -705,6 +705,33 @@ async def test_export_csv_monthly_summary_granularity():
     assert "0.05" in text
 
 
+@pytest.mark.asyncio
+async def test_export_csv_neutralizes_formula_text_and_keeps_numeric_and_none():
+    """D09-01: 文本单元格公式前缀中和；数值原样、None 仍为空串（R21）。"""
+    formulas = ["=CMD|' /C calc'!A0", "+1+1", "@SUM(A1)", " normal"]
+    rows = [
+        {"invocation_id": f"inv-{i}", "task_summary": text, "total_duration_ms": 1500, "known_cost_cny": None}
+        for i, text in enumerate(formulas)
+    ]
+    dao = _dao(rows=rows, total=len(rows))
+    vm = _vm(dao)
+    await vm.load()
+    text = await vm.export_csv()
+    parsed = list(csv.reader(io.StringIO(text)))
+    header = parsed[0]
+    summary_idx = header.index("task_summary")
+    duration_idx = header.index("total_duration_ms")
+    cost_idx = header.index("known_cost_cny")
+    assert [row[summary_idx] for row in parsed[1:]] == [
+        "'=CMD|' /C calc'!A0",
+        "'+1+1",
+        "'@SUM(A1)",
+        "' normal",
+    ]
+    assert [row[duration_idx] for row in parsed[1:]] == ["1500"] * len(rows)
+    assert [row[cost_idx] for row in parsed[1:]] == [""] * len(rows)
+
+
 # ---------------------------------------------------------------------------
 # F36：月度预算录入 + 历史月汇总（与当前月分离）
 # ---------------------------------------------------------------------------
@@ -1655,7 +1682,7 @@ async def test_export_csv_monthly_summary_missing_budget_writes_empty_cells():
     text = await vm.export_csv()
 
     cells = text.splitlines()[1].split(",")
-    assert cells[0] == "202601"  # 查看月仍在（不为空月伪装数据）
+    assert cells[0] == "'202601"  # 查看月仍在（数字词法文本前缀，D09-01 不为空月伪装数据）
     assert cells[1] == "" and cells[2] == "" and cells[3] == ""
 
 

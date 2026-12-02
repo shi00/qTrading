@@ -1,7 +1,6 @@
 import asyncio
 import datetime
 import functools
-import io
 import logging
 import re
 import typing
@@ -25,6 +24,7 @@ from utils.time_utils import get_now
 from data.persistence.data_explorer_query_client import DataExplorerQueryClient, FilterValidationError
 from data.sync.base import safe_error  # F5-P3: R9 异常脱敏
 from ui.viewmodels import Message
+from ui.viewmodels._export_utils import _csv_bytes, _export_csv, _write_xlsx, _xlsx_bytes
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 
 logger = logging.getLogger(__name__)
@@ -565,7 +565,10 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
             raise
 
     async def write_csv(self, df: pd.DataFrame, filepath: str) -> None:
-        """将 DataFrame 写入 CSV 文件 (CPU 密集操作, 下沉到 VM 以符合 MVVM 契约).
+        """将 DataFrame 写入 CSV 文件 (阻塞磁盘 IO, 下沉到 VM 以符合 MVVM 契约).
+
+        列名与文本单元格做公式前缀中和（见 ``_export_utils``），经 ``TaskType.IO``
+        线程池写盘（R16：磁盘 IO 与纯 CPU 序列化分池）。
 
         Args:
             df: 待写入的 DataFrame
@@ -575,13 +578,13 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
             asyncio.CancelledError: 取消时传播 (R2)
             Exception: 文件写入失败时传播, 由调用方处理 UI 反馈
         """
-        await self._tp.run_async(
-            TaskType.CPU,
-            functools.partial(df.to_csv, filepath, index=False, encoding="utf-8-sig"),
-        )
+        await self._tp.run_async(TaskType.IO, _export_csv, df, filepath)
 
     async def write_excel(self, df: pd.DataFrame, filepath: str) -> None:
-        """将 DataFrame 写入 Excel 文件 (CPU 密集操作, 下沉到 VM 以符合 MVVM 契约).
+        """将 DataFrame 写入 Excel 文件 (阻塞磁盘 IO, 下沉到 VM 以符合 MVVM 契约).
+
+        文本单元格显式写为字符串类型（列名同受保护，避免 ``openpyxl`` 按公式落盘），
+        经 ``TaskType.IO`` 线程池写盘（R16）。
 
         Args:
             df: 待写入的 DataFrame
@@ -591,16 +594,16 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
             asyncio.CancelledError: 取消时传播 (R2)
             Exception: 文件写入失败时传播, 由调用方处理 UI 反馈
         """
-        await self._tp.run_async(
-            TaskType.CPU,
-            functools.partial(df.to_excel, filepath, index=False, engine="openpyxl"),
-        )
+        await self._tp.run_async(TaskType.IO, _write_xlsx, df, filepath)
 
     async def export_data_bytes(self, df: pd.DataFrame, format_: str) -> bytes:
         """将本次已取得的导出 DataFrame 序列化为浏览器下载所需 bytes (R16 线程池).
 
         Flet 1.1.0 ``FilePicker.save_file`` 在 Web 模式下缺少 ``src_bytes`` 会抛
         ValueError, 故由 VM 统一序列化后交给 View 传入; 桌面仍走 write_csv/write_excel.
+
+        列名与文本单元格做公式前缀中和（CSV/XLSX 均同），纯内存序列化经
+        ``TaskType.CPU`` 线程池提交，与磁盘落盘（IO 池）分池（R16）。
 
         Args:
             df: 本次导出已取得的 DataFrame
@@ -614,18 +617,8 @@ class DataExplorerViewModel(ObservableViewModelMixin[DataExplorerState]):
             Exception: 序列化失败时传播, 由 View 提示「导出失败」
         """
         if format_ == "csv":
-            csv_str = await self._tp.run_async(
-                TaskType.CPU,
-                functools.partial(df.to_csv, index=False, encoding="utf-8-sig"),
-            )
-            assert csv_str is not None
-            return csv_str.encode("utf-8-sig")
-        buf = io.BytesIO()
-        await self._tp.run_async(
-            TaskType.CPU,
-            functools.partial(df.to_excel, buf, index=False, engine="openpyxl"),
-        )
-        return buf.getvalue()
+            return await self._tp.run_async(TaskType.CPU, _csv_bytes, df)
+        return await self._tp.run_async(TaskType.CPU, _xlsx_bytes, df)
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_BULK_IO)
     async def execute_sql(self, sql: str) -> dict:
