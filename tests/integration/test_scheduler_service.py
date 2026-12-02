@@ -217,6 +217,9 @@ async def test_nightly_prediction_passes_trade_date_to_save_results(monkeypatch,
             return len(result_df)
 
     class _FakeTaskManager:
+        def is_unique_key_active(self, _unique_key):
+            return False
+
         def update_progress(self, *_args, **_kwargs):
             return None
 
@@ -317,6 +320,9 @@ async def test_nightly_prediction_raises_when_trade_date_missing(monkeypatch):
             holder["save_called"] = True
 
     class _FakeTaskManager:
+        def is_unique_key_active(self, _unique_key):
+            return False
+
         def update_progress(self, *_args, **_kwargs):
             return None
 
@@ -345,6 +351,97 @@ async def test_nightly_prediction_raises_when_trade_date_missing(monkeypatch):
     with pytest.raises(RuntimeError, match="missing trade_date"):
         await holder["factory"]("task-id")
     assert holder["save_called"] is False
+
+
+@pytest.mark.asyncio
+async def test_catch_up_skips_without_consuming_mark_when_instance_in_flight(monkeypatch):
+    """D8-05: 同名任务在途时，看门狗跳过补偿且不消耗当日补偿标记。"""
+    import services.scheduled_jobs.nightly_prediction as np_mod
+    import utils.scheduler_service as sched_mod
+
+    sched_mod.SchedulerService._reset_singleton()
+    service = sched_mod.SchedulerService()
+    service._last_update_date = "20260423"
+    service._last_pred_date = None
+    service._nightly_catchup_triggered_date = None
+
+    fake_now = datetime.datetime(2026, 4, 23, 21, 0, 0)
+    monkeypatch.setattr(sched_mod, "get_now", lambda: fake_now)
+    monkeypatch.setattr(sched_mod.ConfigHandler, "is_auto_update_enabled", staticmethod(lambda: True))
+
+    submitted: list[dict[str, typing.Any]] = []
+
+    class _InFlightTaskManager:
+        def is_unique_key_active(self, unique_key):
+            return unique_key == "nightly_prediction"
+
+        def update_progress(self, *_args, **_kwargs):
+            return None
+
+        def submit_task(self, **kwargs):
+            submitted.append(kwargs)
+            return "task-id"
+
+    monkeypatch.setattr(np_mod, "TaskManager", _InFlightTaskManager)
+
+    async def _runner(_context):
+        raise AssertionError("paid runner must not run when the same task is in flight")
+
+    service.register_job("nightly_prediction", build_nightly_prediction_job(_runner))
+    await service._catch_up_nightly_prediction()
+
+    assert submitted == [], "in-flight instance must not be submitted again"
+    assert service._nightly_catchup_triggered_date is None, "in-flight skip must not consume the daily catch-up mark"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("accepted_task_id, should_mark", [("task-id", True), (None, False)])
+async def test_catch_up_marks_only_after_task_accepted(monkeypatch, accepted_task_id, should_mark):
+    """D8-05: 补偿机会仅在 TaskManager 正式接纳（返回非 None task_id）后置位。"""
+    import services.scheduled_jobs.nightly_prediction as np_mod
+    import utils.scheduler_service as sched_mod
+
+    sched_mod.SchedulerService._reset_singleton()
+    service = sched_mod.SchedulerService()
+    service._last_update_date = "20260423"
+    service._last_pred_date = None
+    service._nightly_catchup_triggered_date = None
+
+    fake_now = datetime.datetime(2026, 4, 23, 21, 0, 0)
+    monkeypatch.setattr(sched_mod, "get_now", lambda: fake_now)
+    # job 模块使用自身 import 的 get_now，需同步 patch 以免 today_str 退化为真实日期。
+    monkeypatch.setattr("services.scheduled_jobs.nightly_prediction.get_now", lambda: fake_now)
+    monkeypatch.setattr(sched_mod.ConfigHandler, "is_auto_update_enabled", staticmethod(lambda: True))
+
+    class _FakeTradeCalendar:
+        async def is_trading_day(self, _today):
+            return True
+
+    class _FakeProcessor:
+        def __init__(self):
+            self.trade_calendar = _FakeTradeCalendar()
+
+    class _FakeTaskManager:
+        def is_unique_key_active(self, _unique_key):
+            return False
+
+        def update_progress(self, *_args, **_kwargs):
+            return None
+
+        def submit_task(self, **_kwargs):
+            return accepted_task_id
+
+    monkeypatch.setattr(np_mod, "TaskManager", _FakeTaskManager)
+    monkeypatch.setattr(np_mod, "DataProcessor", _FakeProcessor)
+
+    async def _runner(_context):
+        raise AssertionError("compensation coroutine must not run in this test")
+
+    service.register_job("nightly_prediction", build_nightly_prediction_job(_runner))
+    await service._catch_up_nightly_prediction()
+
+    expected = "20260423" if should_mark else None
+    assert service._nightly_catchup_triggered_date == expected
 
 
 def test_scheduler_loads_persisted_idempotency_dates(monkeypatch):
