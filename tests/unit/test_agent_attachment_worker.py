@@ -625,9 +625,9 @@ def _xlsx_bytes(
     *,
     sheets: int = 1,
     date1904: bool = True,
-    shared_strings: str | None = None,
-    styles: str | None = None,
-    sheet1: str | None = None,
+    shared_strings: str | bytes | None = None,
+    styles: str | bytes | None = None,
+    sheet1: str | bytes | None = None,
     sheet_state: str | None = None,
 ) -> bytes:
     state = f' state="{sheet_state}"' if sheet_state else ""
@@ -1464,6 +1464,66 @@ _ENTITY_SHEET_AFTER_HEADER = (
     "</row></sheetData></worksheet>"
 )
 
+_ENTITY_SHARED_STRINGS_UTF16 = (
+    '<?xml version="1.0" encoding="UTF-16" standalone="yes"?>\n'
+    '<!DOCTYPE sst [<!ENTITY injected "INJECTED">]>\n'
+    f"<sst {_NS}><si><t>&injected;</t></si></sst>"
+)
+
+
+def _utf16_document(text: str, *, big_endian: bool) -> bytes:
+    """把 XML 文本编码为带 BOM 的 UTF-16LE/BE（实体门必须按声明/BOM 自识别）。"""
+
+    label = "utf-16-be" if big_endian else "utf-16-le"
+    bom = b"\xfe\xff" if big_endian else b"\xff\xfe"
+    return bom + text.encode(label)
+
+
+def _rename_xlsx_entry(data: bytes, *, old: str, new: str) -> bytes:
+    """改写容器条目名（模拟 openpyxl 关系目标使用大写扩展名的部件）。"""
+
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as source, zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            target.writestr(new if info.filename == old else info.filename, source.read(info))
+    return buffer.getvalue()
+
+
+def _forge_central_directory_size(data: bytes, *, entry: str, declared: int) -> bytes:
+    """把中央目录中指定条目的解压尺寸改为 ``declared``（模拟伪造 file_size 的炸弹）。"""
+
+    marker = entry.encode("utf-8")
+    buffer = bytearray(data)
+    index = 0
+    while True:
+        index = buffer.find(b"PK\x01\x02", index)
+        if index < 0:
+            raise AssertionError(f"central directory entry not found: {entry}")
+        name_length = int.from_bytes(buffer[index + 28 : index + 30], "little")
+        name_start = index + 46
+        if bytes(buffer[name_start : name_start + name_length]) == marker:
+            buffer[index + 24 : index + 28] = declared.to_bytes(4, "little")
+            return bytes(buffer)
+        index = name_start
+
+
+def _lzma_xlsx(*, forged_declared_size: int | None) -> bytes:
+    """构造 ZIP_LZMA 容器（解压放大比高）；可按需把 sheet 声明尺寸改为很小。"""
+
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        f"<worksheet {_NS}><sheetData>" + "<row/>" * 200_000 + "</sheetData></worksheet>"
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(_xlsx_bytes(sheet1=sheet))) as source:
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_LZMA) as target:
+            for info in source.infolist():
+                target.writestr(info.filename, source.read(info))
+    data = buffer.getvalue()
+    if forged_declared_size is None:
+        return data
+    return _forge_central_directory_size(data, entry="xl/worksheets/sheet1.xml", declared=forged_declared_size)
+
 
 class TestXlsxXmlEntityGate:
     def test_shared_strings_entity_rejected_before_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1506,6 +1566,81 @@ class TestXlsxXmlEntityGate:
             declared_total = sum(info.file_size for info in archive.infolist())
         monkeypatch.setattr(attachment_worker, "MAX_XLSX_TOTAL_BYTES", declared_total - 1)
         _assert_rejected_before_load(monkeypatch, data)
+
+    def test_utf16le_entity_rejected_before_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # UTF-16LE + BOM：按字节比较 ASCII 标记的门会漏掉，expat 依 BOM/声明自识别。
+        shared_strings = _utf16_document(_ENTITY_SHARED_STRINGS_UTF16, big_endian=False)
+        _assert_rejected_before_load(monkeypatch, _xlsx_bytes(shared_strings=shared_strings))
+
+    def test_utf16be_entity_rejected_before_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        shared_strings = _utf16_document(_ENTITY_SHARED_STRINGS_UTF16, big_endian=True)
+        _assert_rejected_before_load(monkeypatch, _xlsx_bytes(shared_strings=shared_strings))
+
+    def test_uppercase_xml_extension_entity_rejected_before_load(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # openpyxl 按关系目标读部件，``.XML`` 同样会被加载，扩展名匹配必须大小写无关。
+        entity_sheet = _utf16_document(
+            '<?xml version="1.0" encoding="UTF-16" standalone="yes"?>\n'
+            '<!DOCTYPE worksheet [<!ENTITY injected "INJECTED">]>\n'
+            f'<worksheet {_NS}><sheetData><row r="1">'
+            '<c r="A1" t="inlineStr"><is><t>&injected;</t></is></c>'
+            "</row></sheetData></worksheet>",
+            big_endian=False,
+        )
+        data = _rename_xlsx_entry(
+            _xlsx_bytes(sheet1=entity_sheet),
+            old="xl/worksheets/sheet1.xml",
+            new="xl/worksheets/SHEET1.XML",
+        )
+        _assert_rejected_before_load(monkeypatch, data)
+
+    def test_lzma_entry_rejected_without_decompression(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # ZIP_LZMA 非 deflate：伪造小 file_size 时 zipfile 仍会在单次 read 内整段解压，
+        # 必须在打开任何条目之前按中央目录声明拒绝（读取量为 0）。
+        data = _lzma_xlsx(forged_declared_size=128)
+        opened: list[str] = []
+
+        def _tracking_open(_archive: zipfile.ZipFile, name: Any, *_args: Any, **_kwargs: Any) -> Any:
+            opened.append(str(name))
+            raise AssertionError("compression must be rejected before any entry is opened")
+
+        monkeypatch.setattr(zipfile.ZipFile, "open", _tracking_open)
+        # 直测容器前置门：断言拒绝发生在任何条目解压之前。
+        with pytest.raises(AttachmentParseError) as exc:
+            attachment_worker._inspect_xlsx_container(data)  # noqa: SLF001
+        assert exc.value.code == "invalid_structure"
+        assert "compression" in exc.value.message
+        assert opened == []
+
+    def test_doctype_marker_in_comment_is_not_rejected(self) -> None:
+        # 合法 XLSX 的注释里出现同名文本不是声明：expat 门不得误报（字节子串门会误拒）。
+        sheet = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+            "<!-- <!DOCTYPE text; <!ENTITY text -->\n"
+            f'<worksheet {_NS}><sheetData><row r="1"><c r="A1"><v>7</v></c></row></sheetData></worksheet>'
+        )
+        parsed = _parse(AttachmentKind.XLSX, _xlsx_bytes(sheet1=sheet))
+        assert parsed.read_state is ReadState.READY
+        assert _xlsx_cells(parsed)["A1"]["value"]["lexeme"] == "7"
+
+    def test_stream_gate_stops_at_actual_byte_limit(self) -> None:
+        # 伪造小 file_size 时以实读量为准：超限在流式扫描中即中止。
+        payload = io.BytesIO(b"<x>" + b" " * 64 + b"</x>")
+        with pytest.raises(AttachmentParseError) as exc:
+            attachment_worker._stream_xml_entity_gate(payload, limit=16)  # noqa: SLF001
+        assert exc.value.code == "invalid_structure"
+        assert "per-entry limit" in exc.value.message
+
+    def test_cumulative_actual_bytes_limit_covers_all_parts(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        data = _xlsx_bytes(shared_strings=_SHARED_STRINGS)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            names = tuple(
+                info.filename for info in archive.infolist() if info.filename.lower().endswith((".xml", ".rels"))
+            )
+            monkeypatch.setattr(attachment_worker, "MAX_XLSX_TOTAL_BYTES", 16)
+            with pytest.raises(AttachmentParseError) as exc:
+                attachment_worker._reject_xlsx_xml_entity_declarations(archive, names)  # noqa: SLF001
+        assert exc.value.code == "invalid_structure"
+        assert "total limit" in exc.value.message
 
 
 class TestXlsxBadCacheStableErrors:
