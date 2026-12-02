@@ -14,7 +14,7 @@
 
 import datetime
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from core.i18n import Message
 from services.task_manager import AppTask, TaskManager, TaskStatus
@@ -132,34 +132,52 @@ class TaskCenterViewModel(ObservableViewModelMixin[TaskCenterState]):
         total = len(rows)
         running = sum(1 for r in rows if r.status == TaskStatus.RUNNING)
         total_pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
-        current_page = max(1, min(self._state.current_page, total_pages))
         # D11-S01: 持久化计数为 TaskManager 自有状态的只读快照（纯内存，无 IO）。
         pending = self._task_manager.get_persistence_pending_snapshot()
         pending_writes = max(0, pending.pending_writes)
         pending_deletions = max(0, pending.pending_deletions)
-        # 经 _set_state 原子绑定（写 state + 捕获快照 + 分配序号），避免跨线程
-        # 直写 + _notify() 的「高序号携带旧快照」窗口（CON-03 R2 P1）
-        self._set_state(
-            tasks=rows,
-            total_count=total,
-            running_count=running,
-            total_pages=total_pages,
-            current_page=current_page,
-            persist_pending_writes=pending_writes,
-            persist_pending_deletions=pending_deletions,
-        )
+
+        def _apply(state: TaskCenterState) -> TaskCenterState:
+            # 在锁内基于最新 state 读取 current_page 并 clamp 到 [1, total_pages]：
+            # 与工作线程的翻页命令交错时不会用旧页码覆盖新页码，也不会写出越界页码。
+            return replace(
+                state,
+                tasks=rows,
+                total_count=total,
+                running_count=running,
+                total_pages=total_pages,
+                current_page=max(1, min(state.current_page, total_pages)),
+                persist_pending_writes=pending_writes,
+                persist_pending_deletions=pending_deletions,
+            )
+
+        # 经 update_state 原子「读最新 state + 写 state + 捕获快照 + 分配序号」
+        # （CON-03），避免锁外读页码 + 锁内写的 TOCTOU。
+        self._update_state(_apply)
 
     # --- Pagination commands ---
 
     def go_prev(self) -> None:
-        """Navigate to previous page if not on first."""
-        if self._state.current_page > 1:
-            self._set_state(current_page=self._state.current_page - 1)
+        """Navigate to previous page if not on first（原子读取最新页码后 clamp）。"""
+
+        def _prev(state: TaskCenterState) -> TaskCenterState | None:
+            target = max(1, min(state.current_page - 1, state.total_pages))
+            if target == state.current_page:
+                return None
+            return replace(state, current_page=target)
+
+        self._update_state(_prev)
 
     def go_next(self) -> None:
-        """Navigate to next page if not on last."""
-        if self._state.current_page < self._state.total_pages:
-            self._set_state(current_page=self._state.current_page + 1)
+        """Navigate to next page if not on last（原子读取最新页码后 clamp）。"""
+
+        def _next(state: TaskCenterState) -> TaskCenterState | None:
+            target = max(1, min(state.current_page + 1, state.total_pages))
+            if target == state.current_page:
+                return None
+            return replace(state, current_page=target)
+
+        self._update_state(_next)
 
     # --- Task commands ---
 

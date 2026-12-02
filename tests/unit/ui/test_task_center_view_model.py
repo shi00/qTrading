@@ -16,13 +16,15 @@
 # 测试行为由测试用例本身验证。
 
 import contextlib
+import threading
+import time
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from core.i18n import Message
 from services.task_manager import AppTask, PersistPendingStatus, TaskStatus
-from ui.viewmodels.task_center_view_model import TaskCenterViewModel
+from ui.viewmodels.task_center_view_model import PAGE_SIZE, TaskCenterViewModel
 
 pytestmark = pytest.mark.unit
 
@@ -189,3 +191,85 @@ class TestRetryTask:
         vm = TaskCenterViewModel()
         vm.retry_task("tid_123")
         self.mock_tm.retry_task.assert_called_once_with("tid_123")
+
+
+class TestPaginationConcurrency:
+    """D08-12: 刷新与翻页并发时不丢页码更新、不写出越界页码。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, mock_i18n, mock_app_colors):
+        self.mock_tm = _build_mock_task_manager()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("ui.viewmodels.task_center_view_model.TaskManager", return_value=self.mock_tm))
+            yield
+
+    def test_refresh_does_not_overwrite_concurrent_page_change(self):
+        """刷新读取页码后、写回前并发 go_next：不得用旧页码覆盖新页码（TOCTOU）。"""
+        vm = TaskCenterViewModel()
+        tasks = [_make_task() for _ in range(PAGE_SIZE * 5)]  # 5 页
+        vm._refresh_from_tasks(tasks)
+        assert vm.state.current_page == 1
+
+        fired = {"done": False}
+
+        def _snapshot_with_concurrent_page_change():
+            if not fired["done"]:
+                fired["done"] = True
+                # 模拟「刷新已读页码、尚未写回」时工作线程翻页
+                vm.go_next()
+            return PersistPendingStatus(0, 0)
+
+        self.mock_tm.get_persistence_pending_snapshot.side_effect = _snapshot_with_concurrent_page_change
+
+        vm._refresh_from_tasks(tasks)
+
+        # 新实现：transform 在锁内读最新页码 → 保留第 2 页；旧实现会覆盖回第 1 页
+        assert vm.state.current_page == 2
+        assert 1 <= vm.state.current_page <= vm.state.total_pages
+
+    def test_concurrent_refresh_and_navigation_keep_page_in_range(self):
+        """后台线程反复刷新 + 工作线程翻页：页码恒在 [1, total_pages] 且翻页不丢失。"""
+        vm = TaskCenterViewModel()
+        tasks = [_make_task() for _ in range(PAGE_SIZE * 6)]  # 6 页
+        vm._refresh_from_tasks(tasks)
+        snapshots: list = []
+        vm.subscribe(snapshots.append)
+
+        stop = threading.Event()
+        errors: list[Exception] = []
+
+        def _refresher() -> None:
+            try:
+                while not stop.wait(0.0005):
+                    vm._refresh_from_tasks(tasks)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        def _navigator() -> None:
+            try:
+                for _ in range(5):
+                    vm.go_next()  # 1 → 6
+                    time.sleep(0.001)
+                for _ in range(2):
+                    vm.go_prev()  # 6 → 4
+                    time.sleep(0.001)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+        t_refresh = threading.Thread(target=_refresher, daemon=True)
+        t_nav = threading.Thread(target=_navigator, daemon=True)
+        t_refresh.start()
+        t_nav.start()
+        t_nav.join(timeout=5.0)
+        stop.set()
+        t_refresh.join(timeout=5.0)
+
+        assert not t_refresh.is_alive() and not t_nav.is_alive()
+        assert errors == [], f"并发操作不应抛异常: {errors!r}"
+        # 7 次翻页全部生效（刷新页码 clamp 不会把新页码改回旧值）
+        assert vm.state.current_page == 4
+        assert snapshots, "翻页/刷新应产生通知"
+        for snap in snapshots:
+            assert 1 <= snap.current_page <= snap.total_pages, (
+                f"越界页码: current_page={snap.current_page}, total_pages={snap.total_pages}"
+            )
