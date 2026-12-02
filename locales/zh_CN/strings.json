@@ -75,6 +75,7 @@
     "sched_pred_done_found": "AI 预测完成，筛选出 {count} 只标的",
     "sched_pred_done_empty": "AI 预测完成，未匹配到标的",
     "sched_pred_done_unpriced_blocked": "AI 预测完成，但本月存在无法计价的 AI 调用且未经确认，已保守跳过（未匹配到标的）",
+    "sched_pred_skipped_stale_data": "夜间 AI 预测跳过：最新行情交易日 {analysis_date} 非今日（{today}），本次不运行付费 AI，也不写入今日完成水位",
     "sched_task_prediction": "AI 夜间自动预测 ({date})",
     "sched_task_review_backfill": "复盘延迟回填 ({date})",
     "review_benchmark_degraded": "基准指数 {configured} 无数据，已降级使用 {fallback} 计算超额收益",

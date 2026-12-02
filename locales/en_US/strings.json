@@ -74,6 +74,7 @@
     "sched_pred_done_found": "AI prediction complete, {count} candidates found",
     "sched_pred_done_empty": "AI prediction complete, no candidates found",
     "sched_pred_done_unpriced_blocked": "AI prediction complete, but unconformable AI calls this month were not confirmed so analysis was conservatively skipped (no candidates)",
+    "sched_pred_skipped_stale_data": "Nightly AI prediction skipped: latest market data trade date {analysis_date} is not today ({today}); paid AI not run and today's completion watermark not written",
     "sched_task_prediction": "AI Nightly Prediction ({date})",
     "sched_task_review_backfill": "Review Backfill ({date})",
     "review_benchmark_degraded": "Benchmark index {configured} has no data; degraded to {fallback} for excess return",
