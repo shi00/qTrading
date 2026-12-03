@@ -1007,6 +1007,23 @@ class TestDiffRebalance:
             }
         )
 
+    @staticmethod
+    def _quote_with_ratio(exec_date: date, price: float, qfq_ratio: float) -> pl.DataFrame:
+        """构造带非整数 qfq_ratio 的单标的行情（名义股数 = 复权单位 × ratio）。"""
+        return pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [exec_date],
+                "raw_open": [price],
+                "raw_close": [price],
+                "qfq_open": [price * qfq_ratio],
+                "qfq_close": [price * qfq_ratio],
+                "qfq_ratio": [qfq_ratio],
+                "is_tradable": [True],
+                "avg_daily_volume": [5_000_000.0],
+            }
+        )
+
     def test_dropped_position_sold_and_overlap_kept(self) -> None:
         """目标移除的持仓被清仓，重叠持仓不产生反向买卖。
 
@@ -1328,6 +1345,30 @@ class TestDiffRebalance:
         sells = [t for t in sim.trades_list if t["action"] == "sell"]
         assert len(sells) == 1
         assert sells[0]["volume"] == 1000
+
+    def test_sell_position_to_value_fractional_holding_full_liquidation(self) -> None:
+        """D05-04：非整数名义持仓（ratio=1.0325 → 1032.5 股）目标归零须彻底清仓。
+
+        旧实现 int(1032.5)=1032 落到整手部分减持，残留碎股永久占槽位；
+        修复后按容差判定全清并复用 _sell_position，按完整名义股数成交。
+        """
+        sim, _config = self._make_simulator(cash_reserve_pct=0.1)
+        sim.cash = 0.0
+        sim.positions["000001.SZ"] = {
+            "volume": 1000.0,
+            "cost_basis": 10000.0,
+            "entry_date": date(2024, 1, 1),
+            "entry_price": 10.0,
+            "qfq_entry_price": 10.0,
+        }
+        quote = self._quote_with_ratio(date(2024, 1, 2), 10.0, 1.0325)
+        sim._sell_position_to_value(date(2024, 1, 2), "000001.SZ", quote, target_value=0.0)
+
+        assert "000001.SZ" not in sim.positions  # 彻底移除，无残留碎股
+        sells = [t for t in sim.trades_list if t["action"] == "sell"]
+        assert len(sells) == 1
+        assert sells[0]["volume"] == pytest.approx(1032.5)
+        assert sim.cash == pytest.approx(sells[0]["net_amount"])
 
     def test_sell_position_to_value_partial_below_one_lot_skips(self) -> None:
         """D4-04②: 主板部分减持须为 100 股整数倍——减持 60 股（不足一手）跳过，不误清仓。

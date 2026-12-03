@@ -1583,6 +1583,76 @@ class TestAdjustedUnitsContract:
         # 剩余 100 名义股 = 50 复权单位（ratio=2）
         assert simulator.positions["000001.SZ"]["volume"] == pytest.approx(50.0)
 
+    def test_fractional_nominal_holding_full_liquidation_no_residual(self) -> None:
+        """D05-04：ratio=1.0325 时名义持仓 1032.5，目标归零须全清、不留碎股。
+
+        旧实现 int(1032.5)=1032 与整手取整只卖出 1000（或 1032）股，永久残留
+        0.5~32.5 股碎股占槽位。修复后按容差判定全清并复用 _sell_position，
+        交易量取完整名义股数 1032.5。
+        """
+        simulator = self._make_simulator(cash_reserve_pct=0.1)
+        simulator.cash = 0.0
+        simulator.positions["000001.SZ"] = {
+            "volume": 1000.0,
+            "cost_basis": 10000.0,
+            "entry_date": date(2024, 1, 1),
+            "entry_price": 10.0,
+            "qfq_entry_price": 10.0,
+        }
+
+        simulator._sell_position_to_value(date(2024, 1, 2), "000001.SZ", self._quote(10.0, 1.0325), 0.0)
+
+        assert "000001.SZ" not in simulator.positions  # 彻底移除，无残留碎股
+        sells = [t for t in simulator.trades_list if t["action"] == "sell"]
+        assert len(sells) == 1
+        assert sells[0]["volume"] == pytest.approx(1032.5)  # 完整名义股数
+        assert sells[0]["price"] == pytest.approx(10.0)
+        assert sells[0]["realized_pnl"] == pytest.approx(sells[0]["net_amount"] - 10000.0)
+        assert simulator.cash == pytest.approx(sells[0]["net_amount"])
+
+    def test_fractional_nominal_holding_partial_sell_keeps_lot_rule(self) -> None:
+        """D05-04：非整数持仓上的正常部分减持仍按主板 100 股整手，不清仓。"""
+        simulator = self._make_simulator(cash_reserve_pct=0.1)
+        simulator.cash = 0.0
+        simulator.positions["000001.SZ"] = {
+            "volume": 1000.0,
+            "cost_basis": 10000.0,
+            "entry_date": date(2024, 1, 1),
+            "entry_price": 10.0,
+            "qfq_entry_price": 10.0,
+        }
+
+        # 名义市值 1032.5×10=10325，目标 5325 → 减持 500 名义股（整手）
+        simulator._sell_position_to_value(date(2024, 1, 2), "000001.SZ", self._quote(10.0, 1.0325), 5325.0)
+
+        sells = [t for t in simulator.trades_list if t["action"] == "sell"]
+        assert len(sells) == 1
+        assert sells[0]["volume"] == 500
+        pos = simulator.positions["000001.SZ"]
+        remaining_fraction = 1.0 - 500 / 1032.5
+        assert pos["volume"] == pytest.approx(1000.0 * remaining_fraction)
+        assert pos["cost_basis"] == pytest.approx(10000.0 * remaining_fraction)
+
+    def test_fractional_nominal_holding_star_board_full_liquidation(self) -> None:
+        """D05-04：科创板非整数名义持仓目标归零同样全清（零股一次性卖出）。"""
+        simulator = self._make_simulator(cash_reserve_pct=0.1)
+        simulator.cash = 0.0
+        simulator.positions["688001.SH"] = {
+            "volume": 1000.0,
+            "cost_basis": 10000.0,
+            "entry_date": date(2024, 1, 1),
+            "entry_price": 10.0,
+            "qfq_entry_price": 10.0,
+        }
+        quote = self._quote(10.0, 1.0325).with_columns(pl.lit("688001.SH").alias("ts_code"))
+
+        simulator._sell_position_to_value(date(2024, 1, 2), "688001.SH", quote, 0.0)
+
+        assert "688001.SH" not in simulator.positions
+        sells = [t for t in simulator.trades_list if t["action"] == "sell"]
+        assert len(sells) == 1
+        assert sells[0]["volume"] == pytest.approx(1032.5)
+
 
 class TestBoardLotRules:
     """D4-04②：主板 100 股整手 / 科创板 200 股起、1 股递增的申报股数规则。"""
@@ -1619,10 +1689,21 @@ class TestBoardLotRules:
             # 主板：持仓纯零股，无法部分减持
             ("000001.SZ", 60, 80, 0),
             ("000001.SZ", 80, 80, 80),
+            # 主板：非整数名义持仓（qfq 换算产生碎股）
+            # D05-04：目标减持量覆盖全部持仓 → 返回 int(holding)，调用方路由到
+            # _sell_position 按完整名义股数全清；容差内（1e-9）同样视为全清。
+            ("000001.SZ", 1032.5, 1032.5, 1032),
+            ("000001.SZ", 1032.4999999995, 1032.5, 1032),
+            # 明显低于持仓 → 仍按 100 股整数倍部分减持
+            ("000001.SZ", 1032.4, 1032.5, 1000),
             # 科创板：1 股递增
             ("688001.SH", 60, 500, 0),
             ("688001.SH", 260, 500, 260),
             ("688001.SH", 500, 500, 500),
+            # 科创板：非整数名义持仓全清 → 调用方路由到 _sell_position
+            ("688001.SH", 1032.5, 1032.5, 1032),
+            # 科创板：非整数持仓上的部分减持仍按 1 股递增
+            ("688001.SH", 250.7, 1032.5, 250),
             # 科创板：持仓不足 200 股，无法部分减持
             ("688001.SH", 60, 150, 0),
             ("688001.SH", 150, 150, 150),
