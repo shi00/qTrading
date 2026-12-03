@@ -15,6 +15,16 @@ from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
 
+# 项目标准金额单位 → 元 的换算倍率（data/constants.py 单位约定）。
+# 未知单位不得回退为「元」：会静默缩水/放大 1e4 倍（R20），调用方须渲染「未知」（R21）。
+_AMOUNT_UNIT_MULTIPLIERS: dict[str, float] = {
+    "yuan": 1.0,
+    "wan_cny": 1e4,
+    "wan_yuan": 1e4,  # 历史别名，与 wan_cny 等价
+    "million_cny": 1e6,
+    "yi_cny": 1e8,
+}
+
 
 def _build_capital_flow_text(ts_code: str, prefetched: dict, labels_out: list[str] | None = None) -> str:
     """
@@ -39,8 +49,18 @@ def _build_capital_flow_text(ts_code: str, prefetched: dict, labels_out: list[st
             fval = sf(value, default=float("nan"))
             return fval if math.isfinite(fval) else None
 
-        def format_amount(amount: float, source_unit: str) -> str:
-            amount_yuan = amount * 10000 if source_unit == "wan_yuan" else amount
+        def format_amount(amount: float, source_unit: str | None) -> str:
+            multiplier = _AMOUNT_UNIT_MULTIPLIERS.get(source_unit or "")
+            if multiplier is None:
+                # 未知单位不得按「元」渲染（R20），也不得用 0 冒充（R21）。
+                logger.warning(
+                    "[ai_context] Unknown amount unit %r for %s; rendering %s",
+                    source_unit,
+                    ts_code,
+                    unknown,
+                )
+                return unknown
+            amount_yuan = amount * multiplier
             abs_amount = abs(amount_yuan)
             if abs_amount >= 1e8:
                 return f"{amount_yuan / 1e8:.2f}{I18n.get('ai_unit_billion')}"
@@ -48,7 +68,7 @@ def _build_capital_flow_text(ts_code: str, prefetched: dict, labels_out: list[st
                 return f"{amount_yuan / 1e4:.2f}{I18n.get('ai_unit_ten_thousand')}"
             return f"{amount_yuan:.0f}{I18n.get('ai_unit_yuan')}"
 
-        def format_optional_amount(amount: float | None, source_unit: str) -> str:
+        def format_optional_amount(amount: float | None, source_unit: str | None) -> str:
             return unknown if amount is None else format_amount(amount, source_unit)
 
         mf_df = prefetched.get("moneyflow_df")
@@ -91,7 +111,7 @@ def _build_capital_flow_text(ts_code: str, prefetched: dict, labels_out: list[st
                     entries.append((reason, net_amt))
                 detail = "; ".join(
                     f"{I18n.get('ai_reason')}: {reason or 'N/A'}, {I18n.get('ai_net_buy')}: "
-                    f"{'N/A' if net_amt is None else format_amount(net_amt, net_amount_unit)}"  # type: ignore[arg-type]  # get_column_unit 返回 str | None，format_amount 需 str
+                    f"{'N/A' if net_amt is None else format_amount(net_amt, net_amount_unit)}"
                     for reason, net_amt in sorted(
                         entries, key=lambda item: (item[0], item[1] if item[1] is not None else float("inf"))
                     )
@@ -132,11 +152,52 @@ def _build_capital_flow_text(ts_code: str, prefetched: dict, labels_out: list[st
             if not stock_ti.empty:
 
                 def _format_top_inst(df: pd.DataFrame) -> str:
-                    row = df.iloc[0]
-                    net_buy = parse_optional(row.get("net_buy"))
+                    # 只统计最近一个上榜交易日的席位明细，历史买单不得伪装为当日机构行为。
+                    day_df = df
+                    date_text = unknown
+                    if "trade_date" in df.columns:
+                        dates = pd.to_datetime(df["trade_date"], errors="coerce")
+                        if dates.notna().any():
+                            latest = dates.max()
+                            day_df = df[dates == latest]
+                            date_text = latest.strftime("%Y-%m-%d")
+
+                    if "exalter" in day_df.columns:
+                        # 仅聚合「机构专用」席位（R21：不得把其他营业部或缺失席位冒充机构）。
+                        seats = day_df[day_df["exalter"].astype("string").str.strip().eq("机构专用").fillna(False)]
+                        # 同一席位因多个上榜理由会重复出现（TopInst 主键含 reason），
+                        # 按席位与金额列去重，避免跨理由重复求和。
+                        dedup_cols = [
+                            col for col in ("exalter", "side", "buy", "sell", "net_buy") if col in seats.columns
+                        ]
+                        if dedup_cols:
+                            seats = seats.drop_duplicates(subset=dedup_cols)
+                    else:
+                        # 缺少席位名称列时无法区分席位类型，按整表明细聚合（top_inst 本身即机构席位明细）。
+                        seats = day_df
+
+                    def _total(column: str) -> float | None:
+                        if column not in seats.columns:
+                            return None
+                        total = 0.0
+                        for value in seats[column]:
+                            parsed = parse_optional(value)
+                            if parsed is None:
+                                return None
+                            total += parsed
+                        return total
+
+                    if seats.empty:
+                        return f"{I18n.get('ai_top_inst_no_institution')} ({I18n.get('ai_trade_date')}: {date_text})"
+
                     return (
-                        f"{I18n.get('ai_top_inst_yes')} ({I18n.get('ai_net_buy')}: "
-                        f"{format_optional_amount(net_buy, TOP_LIST_NET_AMOUNT_UNIT)})"
+                        f"{I18n.get('ai_top_inst_yes')} ({I18n.get('ai_trade_date')}: {date_text}, "
+                        f"{I18n.get('ai_buy_amount')}: "
+                        f"{format_optional_amount(_total('buy'), TOP_LIST_NET_AMOUNT_UNIT)}, "
+                        f"{I18n.get('ai_sell_amount')}: "
+                        f"{format_optional_amount(_total('sell'), TOP_LIST_NET_AMOUNT_UNIT)}, "
+                        f"{I18n.get('ai_net_buy')}: "
+                        f"{format_optional_amount(_total('net_buy'), TOP_LIST_NET_AMOUNT_UNIT)})"
                     )
 
                 section = _build_stale_section("top_inst", stock_ti, _format_top_inst, date_column="trade_date")

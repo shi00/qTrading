@@ -39,8 +39,9 @@ class TopInstDao(BaseDao):
                 None 时不过滤日期。
 
         Returns:
-            DataFrame，每个 ts_code 取最近一条 trade_date 的净买入最大席位（DAT-09：
-            DISTINCT ON 语义稳定化，避免同日多席位行取任意行）。
+            DataFrame，每个 ts_code 返回其最近一个 trade_date 的**全部席位行**
+            （不再以 DISTINCT ON 只取单条：同日买卖席位都必须保留，供上层聚合机构
+            买卖总额，避免把单个席位误读为机构整体行为）。
         """
 
         def sql_fn(as_of):
@@ -48,25 +49,35 @@ class TopInstDao(BaseDao):
                 return (
                     lambda placeholders, chunk_len, start_idx: (
                         f"""
-                        SELECT DISTINCT ON (ts_code)
-                            ts_code, trade_date, exalter, side, buy, buy_rate,
-                            sell, sell_rate, net_buy, reason
-                        FROM top_inst
-                        WHERE ts_code IN ({placeholders})
-                          AND trade_date <= ${start_idx + chunk_len}
-                        ORDER BY ts_code, trade_date DESC, net_buy DESC NULLS LAST
+                        SELECT ts_code, trade_date, exalter, side, buy, buy_rate,
+                               sell, sell_rate, net_buy, reason
+                        FROM (
+                            SELECT ts_code, trade_date, exalter, side, buy, buy_rate,
+                                   sell, sell_rate, net_buy, reason,
+                                   MAX(trade_date) OVER (PARTITION BY ts_code) AS latest_trade_date
+                            FROM top_inst
+                            WHERE ts_code IN ({placeholders})
+                              AND trade_date <= ${start_idx + chunk_len}
+                        ) AS ranked
+                        WHERE trade_date = latest_trade_date
+                        ORDER BY ts_code, trade_date DESC, reason, side, exalter
                         """
                     ),
                     lambda chunk: [as_of],
                 )
             return (
                 """
-                SELECT DISTINCT ON (ts_code)
-                    ts_code, trade_date, exalter, side, buy, buy_rate,
-                    sell, sell_rate, net_buy, reason
-                FROM top_inst
-                WHERE ts_code IN ({placeholders})
-                ORDER BY ts_code, trade_date DESC, net_buy DESC NULLS LAST
+                SELECT ts_code, trade_date, exalter, side, buy, buy_rate,
+                       sell, sell_rate, net_buy, reason
+                FROM (
+                    SELECT ts_code, trade_date, exalter, side, buy, buy_rate,
+                           sell, sell_rate, net_buy, reason,
+                           MAX(trade_date) OVER (PARTITION BY ts_code) AS latest_trade_date
+                    FROM top_inst
+                    WHERE ts_code IN ({placeholders})
+                ) AS ranked
+                WHERE trade_date = latest_trade_date
+                ORDER BY ts_code, trade_date DESC, reason, side, exalter
                 """,
                 None,
             )
