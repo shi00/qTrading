@@ -483,10 +483,14 @@ class NewsSentimentScorer:
             self._req_counter = itertools.count()
             self._model_path: str = ""
             self._paths_stat: tuple = (0, 0)
+            # 三文件路径快照（model, head, tokenizer）：参与 _ensure_ready 头复用判定
+            # ——仅比对 stat 会让「不同路径但 (mtime, size) 相同」的产物被误复用。
+            self._source_paths: tuple[str, str, str] = ("", "", "")
             # R06-D1: worker 持有产物的指纹（model+tokenizer 两文件的 (mtime, size)），
             # 参与 _ensure_worker_impl 复用判定——同路径换产物必须 respawn（F25 同型）。
             self._worker_stat: tuple = ((0, 0), (0, 0))
-            self._core_signature: tuple[int, int] = (0, 0)
+            # 核心参数签名（n_ctx, n_threads, max_length）：任一变更须重启 worker。
+            self._core_signature: tuple[int, int, int] = (0, 0, 0)
             self._head: dict[str, Any] | None = None
             self._clock = clock or time.monotonic
             self._config_reader = config_reader or self._read_config
@@ -696,8 +700,9 @@ class NewsSentimentScorer:
             self._shutdown_worker_locked(force=force)
             self._model_path = ""
             self._paths_stat = (0, 0)
+            self._source_paths = ("", "", "")
             self._worker_stat = ((0, 0), (0, 0))
-            self._core_signature = (0, 0)
+            self._core_signature = (0, 0, 0)
             self._head = None
         logger.info("[NewsSentiment] Scoring model unloaded (worker terminated).")
 
@@ -714,9 +719,10 @@ class NewsSentimentScorer:
         原子读取（锁序只允许 ``_worker_lock → _quarantine_lock``）。``attempt``
         收编本次调用实际 spawn 的 generation，供取消处理器调度清理。
         """
-        # 核心参数签名：n_threads / max_length 变更须重启 worker（模型已按旧参数
-        # 构造，热改不生效；N3-6 设置页修改后经此路径生效）。
+        # 核心参数签名：n_ctx / n_threads / max_length 变更须重启 worker（模型已按
+        # 旧参数构造，热改不生效；N3-6 设置页与连接快照修改后经此路径生效）。
         signature = (
+            int(core_config.get("n_ctx", _DEFAULT_N_CTX)),
             int(core_config.get("n_threads", _DEFAULT_N_THREADS)),
             int(core_config.get("max_length", _DEFAULT_MAX_LENGTH)),
         )
@@ -738,6 +744,7 @@ class NewsSentimentScorer:
                 and self._worker_proc.is_alive()
                 and worker_ready
                 and self._model_path == model_path
+                and self._source_paths[2] == tokenizer_path
                 and self._worker_stat == worker_stat
                 and self._core_signature == signature
                 # quarantined：worker 状态未知（取消/超时后可能仍在推理），
@@ -926,7 +933,9 @@ class NewsSentimentScorer:
 
         try:
             current_stat = self._stat_of(paths["model_path"], paths["head_path"], paths["tokenizer_path"])
+            source_paths = (paths["model_path"], paths["head_path"], paths["tokenizer_path"])
             signature = (
+                int(core_config.get("n_ctx", _DEFAULT_N_CTX)),
                 int(core_config.get("n_threads", _DEFAULT_N_THREADS)),
                 int(core_config.get("max_length", _DEFAULT_MAX_LENGTH)),
             )
@@ -942,6 +951,7 @@ class NewsSentimentScorer:
                 worker_ready
                 and not quarantined
                 and self._model_path == paths["model_path"]
+                and self._source_paths == source_paths
                 and self._paths_stat == current_stat
                 and self._head is not None
                 and self._core_signature == signature
@@ -983,6 +993,7 @@ class NewsSentimentScorer:
 
             self._model_path = paths["model_path"]
             self._paths_stat = current_stat
+            self._source_paths = source_paths
             self._head = head
             logger.info("[NewsSentiment] Scoring model loaded (head mode=%s).", head["mode"])
             return self._head
@@ -1385,11 +1396,11 @@ class NewsSentimentScorer:
         """统一单连接情绪打分：不读全局配置、不返回 None。
 
         - ``resolved_connection.model`` = 模型路径；``adapter_options`` 携带
-          head_path / tokenizer_path / n_threads / max_length——配置快照语义由
-          调用方（S3 ScenarioExecutor）保证，本方法不读 ConfigHandler；
+          head_path / tokenizer_path / n_ctx / n_threads / max_length / timeout——
+          配置快照语义由调用方（S3 ScenarioExecutor）保证，本方法不读 ConfigHandler；
         - deadline 为单调时钟截止值（loop.time() 口径）：ready 等待 =
-          min(180, remaining)，单块轮询 = min(30, remaining)；块循环预算耗尽 →
-          已完成块以 partial 返回（零完成 → timeout）；
+          min(180, remaining)，单块轮询 = min(连接快照 timeout（默认 30）, remaining)；
+          块循环预算耗尽 → 已完成块以 partial 返回（零完成 → timeout）；
         - 不可用（adapter_kind 不符 / 依赖缺失 / 路径缺失 / 文件校验失败）→
           unavailable；ready 失败 → worker_error；worker 请求级失败 →
           worker_error + 已完成块；
@@ -1460,13 +1471,15 @@ class NewsSentimentScorer:
                 usage=None,
             )
 
+        n_ctx = max(16, int(adapter_options.get("n_ctx", _DEFAULT_N_CTX)))
         core_config = {
-            "n_ctx": _DEFAULT_N_CTX,
+            "n_ctx": n_ctx,
             "n_threads": max(1, int(adapter_options.get("n_threads", _DEFAULT_N_THREADS))),
             # 上限 clamp 至 n_ctx-8：max_length 超过上下文容量会使 add_sequence
             # 反复溢出 → worker 崩溃（与 _core_config 同口径）。
-            "max_length": min(_DEFAULT_N_CTX - 8, max(8, int(adapter_options.get("max_length", _DEFAULT_MAX_LENGTH)))),
+            "max_length": min(n_ctx - 8, max(8, int(adapter_options.get("max_length", _DEFAULT_MAX_LENGTH)))),
         }
+        chunk_timeout = float(adapter_options.get("timeout", _SCORE_CHUNK_TIMEOUT_S) or _SCORE_CHUNK_TIMEOUT_S)
 
         async with self._get_lock():
             remaining = deadline - loop.time()
@@ -1512,7 +1525,7 @@ class NewsSentimentScorer:
             outcome_reason: str | None = None
 
             for chunk in _chunked(texts, _SCORE_CHUNK_SIZE):
-                chunk_budget = min(_SCORE_CHUNK_TIMEOUT_S, deadline - loop.time())
+                chunk_budget = min(chunk_timeout, deadline - loop.time())
                 if chunk_budget <= 0:
                     outcome_status = "timeout" if not results else "partial"
                     outcome_reason = "Deadline exhausted during chunked scoring."
