@@ -867,7 +867,11 @@ class NewsInsightService:
                 curr_ids = {ev.news_id for ev in evidence}
                 snap_ids = set(latest.get("evidence_news_ids") or [])
                 has_db_error = any(isinstance(c, dict) and c.get("status") == "db_error" for c in coverage.values())
-                if curr_ids < snap_ids and has_db_error:
+                # D06-07：子集复用只能发生在同一配置指纹与 Prompt 版本下；切换模型配置或
+                # 升级 Prompt 后旧快照不得静默复用（缺失版本字段的旧行按不匹配处理）。
+                same_profile = latest.get("analysis_profile") == analysis_profile
+                same_prompt_version = latest.get("prompt_version") == NEWS_RISK_PROMPT_VERSION
+                if curr_ids < snap_ids and has_db_error and same_profile and same_prompt_version:
                     return NewsInsightOutcome(
                         result=self._row_to_result(latest, coverage),
                         reused=True,
