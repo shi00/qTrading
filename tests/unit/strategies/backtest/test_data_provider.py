@@ -489,6 +489,17 @@ class TestBacktestQualityProxy:
         assert len(screening_data) == 1
         assert screening_data.iloc[0]["ts_code"] == "000001.SZ"
 
+    def test_clear_preloaded_releases_cache_and_is_idempotent(self) -> None:
+        """D05-13: clear_preloaded 置空预载缓存，重复调用保持 None。"""
+        provider = BacktestDataProvider(MagicMock())
+        provider._preloaded = {"screening_data": {}}
+
+        provider.clear_preloaded()
+        assert provider._preloaded is None
+
+        provider.clear_preloaded()
+        assert provider._preloaded is None
+
     @pytest.mark.asyncio
     async def test_preload_range_fallback(self) -> None:
         """验证在预加载抛出异常时，能够优雅降级回单日查询逻辑。"""
