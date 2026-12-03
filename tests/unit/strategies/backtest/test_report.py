@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from datetime import date, datetime
 import dataclasses
 from decimal import Decimal
-from typing import cast
+from typing import Literal, cast
 
 import polars as pl
 import pytest
@@ -738,3 +738,139 @@ class TestFormatSummaryMetricGuards:
     ) -> None:
         summary = self._summary_with_metrics(backtest_result, {**backtest_result.metrics, key: value})
         assert self._rendered_line(summary, key) == f"{I18n.get(f'report_{key}')}: N/A"
+
+
+class TestBacktestReportCredibilityFields:
+    """D05-08 / R21(BT-03): 导出报告必须披露取消态、失败交易日、IC 口径、
+    实际生效加权方式与被跳过订单，不得把「不可信/已取消」导出为「无任何问题」。"""
+
+    @staticmethod
+    def _make_result(
+        backtest_result: BacktestResult,
+        *,
+        status: Literal["COMPLETED", "CANCELLED"] = "COMPLETED",
+        real_score_ratio: float = 1.0,
+        effective_position_sizing: str | None = None,
+        failed_signal_dates: tuple[dict, ...] = (),
+        skipped_orders: pl.DataFrame | None = None,
+        position_sizing: Literal["equal_weight", "market_cap_weight", "rank_weighted"] = "market_cap_weight",
+    ) -> BacktestResult:
+        config = dataclasses.replace(backtest_result.config, position_sizing=position_sizing)
+        return dataclasses.replace(
+            backtest_result,
+            config=config,
+            status=status,
+            real_score_ratio=real_score_ratio,
+            effective_position_sizing=effective_position_sizing,
+            failed_signal_dates=failed_signal_dates,
+            skipped_orders=skipped_orders if skipped_orders is not None else pl.DataFrame(),
+        )
+
+    def test_cancelled_failed_dates_and_credibility_fields(self, backtest_result: BacktestResult) -> None:
+        failed = tuple({"date": date(2024, 1, day), "error": f"boom-{day}"} for day in range(1, 13))
+        skipped = pl.DataFrame({"reason": ["no_quote", "no_quote", "down_limit", "weird_reason"]})
+        result = self._make_result(
+            backtest_result,
+            status="CANCELLED",
+            real_score_ratio=0.0,
+            effective_position_sizing="market_cap_weight_partial",
+            failed_signal_dates=failed,
+            skipped_orders=skipped,
+        )
+        report = BacktestReport()
+        summary = report.format_summary(result)
+
+        # 1) 取消态首行醒目提示（不得导出为「已完成」）。
+        assert summary.splitlines()[0] == I18n.get("report_status_cancelled")
+        # 2) 失败交易日总数 + 前 10 条明细，第 11 条起不再展开。
+        assert I18n.get("report_failed_signal_dates", count=12) in summary
+        assert "boom-10" in summary
+        assert "boom-11" not in summary
+        # 3) 排序 IC 口径与「配置 ≠ 实际」的加权方式。
+        assert I18n.get("report_ic_basis_sort") in summary
+        sizing_note = I18n.get(
+            "report_position_sizing_note",
+            effective=I18n.get("report_position_sizing_market_cap_weight_partial"),
+            configured=I18n.get("report_position_sizing_market_cap_weight"),
+        )
+        assert sizing_note in summary
+        # 4) 跳过订单总笔数 + 按 reason 聚合（未知原因归并）。
+        assert I18n.get("report_skipped_orders", count=4) in summary
+        assert I18n.get("backtest_skip_no_quote", count=2) in summary
+        assert I18n.get("backtest_skip_down_limit", count=1) in summary
+        assert I18n.get("backtest_skip_unknown", count=1) in summary
+
+        # format_summary 与 to_markdown 口径一致（markdown 内嵌 summary）。
+        md = report.to_markdown(result)
+        for expected in (
+            I18n.get("report_status_cancelled"),
+            I18n.get("report_failed_signal_dates", count=12),
+            I18n.get("report_ic_basis_sort"),
+            sizing_note,
+            I18n.get("report_skipped_orders", count=4),
+        ):
+            assert expected in md
+
+    @pytest.mark.parametrize(("ratio", "percent"), [(0.5, 50), (0.999, 99)])
+    def test_mixed_ic_basis_uses_floored_percentage(
+        self, backtest_result: BacktestResult, ratio: float, percent: int
+    ) -> None:
+        result = self._make_result(backtest_result, real_score_ratio=ratio)
+        summary = BacktestReport().format_summary(result)
+        assert I18n.get("report_ic_basis_mixed", percent=percent) in summary
+
+    def test_non_finite_real_score_ratio_marked_unknown(self, backtest_result: BacktestResult) -> None:
+        result = self._make_result(backtest_result, real_score_ratio=float("nan"))
+        summary = BacktestReport().format_summary(result)
+        assert I18n.get("report_ic_basis_unknown") in summary
+
+    def test_completed_result_has_no_cancel_marker(self, backtest_result: BacktestResult) -> None:
+        summary = BacktestReport().format_summary(backtest_result)
+        md = BacktestReport().to_markdown(backtest_result)
+        assert I18n.get("report_status_cancelled") not in summary
+        assert I18n.get("report_status_cancelled") not in md
+
+    def test_empty_failed_dates_no_block(self, backtest_result: BacktestResult) -> None:
+        summary = BacktestReport().format_summary(self._make_result(backtest_result))
+        assert I18n.get("report_failed_signal_dates", count=0) not in summary
+
+    def test_skipped_orders_without_reason_column(self, backtest_result: BacktestResult) -> None:
+        skipped = pl.DataFrame({"trade_date": [date(2024, 1, 2), date(2024, 1, 3)]})
+        summary = BacktestReport().format_summary(self._make_result(backtest_result, skipped_orders=skipped))
+        assert I18n.get("report_skipped_orders", count=2) in summary
+        assert I18n.get("report_skipped_reasons_unavailable") in summary
+
+    def test_failed_error_sanitized_and_truncated(self, backtest_result: BacktestResult) -> None:
+        result = self._make_result(
+            backtest_result,
+            failed_signal_dates=({"date": date(2024, 1, 2), "error": "token=SECRET123 " + "x" * 200},),
+        )
+        summary = BacktestReport().format_summary(result)
+        assert "SECRET123" not in summary
+        assert "x" * 121 not in summary
+
+    def test_effective_sizing_equal_to_config_not_flagged(self, backtest_result: BacktestResult) -> None:
+        result = self._make_result(
+            backtest_result,
+            effective_position_sizing="market_cap_weight",
+            position_sizing="market_cap_weight",
+        )
+        summary = BacktestReport().format_summary(result)
+        assert I18n.get("report_position_sizing_market_cap_weight") not in summary
+        assert I18n.get("report_position_sizing_unrecorded") not in summary
+
+    def test_unrecorded_effective_sizing_flagged(self, backtest_result: BacktestResult) -> None:
+        result = self._make_result(
+            backtest_result,
+            effective_position_sizing=None,
+            position_sizing="market_cap_weight",
+        )
+        summary = BacktestReport().format_summary(result)
+        assert (
+            I18n.get(
+                "report_position_sizing_note",
+                effective=I18n.get("report_position_sizing_unrecorded"),
+                configured=I18n.get("report_position_sizing_market_cap_weight"),
+            )
+            in summary
+        )
