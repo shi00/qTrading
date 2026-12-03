@@ -496,7 +496,9 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
                     start_date = await dp.trade_calendar.get_start_date_by_trade_days(end_date, 30)
                     if not start_date:
                         # Fallback: 30 trading days ≈ 50 calendar days (conservative buffer for holidays/weekends)
-                        start_date = end_date - datetime.timedelta(days=50)  # type: ignore[operator]
+                        # D04-03: end_date 恒为 YYYYMMDD 字符串，须先归一为 date 再减日历日；
+                        # 解析失败时 to_date 抛 ValueError，由外层 except 记录 warning（不静默吞没）。
+                        start_date = to_date(end_date) - datetime.timedelta(days=50)
                         context.setdefault("_metadata", {})["calendar_fallback"] = True
                     prefetched.indicators = await dp.cache.get_daily_indicators_bulk(
                         ts_code_list=ts_codes,
@@ -522,7 +524,8 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
                     start_date = await dp.trade_calendar.get_start_date_by_trade_days(trade_date, 30)
                     if not start_date:
                         # Fallback: 30 trading days ≈ 50 calendar days (conservative buffer for holidays/weekends)
-                        start_date = trade_date - datetime.timedelta(days=50)  # type: ignore[operator]
+                        # D04-03: 同换手率分支，trade_date 恒为 YYYYMMDD 字符串，须先归一为 date。
+                        start_date = to_date(trade_date) - datetime.timedelta(days=50)
                         context.setdefault("_metadata", {})["calendar_fallback"] = True
 
                     indices = SENTIMENT_INDICES
