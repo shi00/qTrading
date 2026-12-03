@@ -689,12 +689,16 @@ class NewsSentimentScorer:
         Args:
             force: True 时跳过 sentinel 直接 terminate（关机路径使用）。
         """
-        self._shutdown_worker(force=force)
-        self._model_path = ""
-        self._paths_stat = (0, 0)
-        self._worker_stat = ((0, 0), (0, 0))
-        self._core_signature = (0, 0)
-        self._head = None
+        # D06-11: 在生命周期锁内 shutdown 并原子清空加载元数据——与并发
+        # _ensure_worker_impl（同持 _worker_lock）互斥，避免 shutdown 释放锁后、
+        # 元数据重置前被新加载覆写。
+        with self._worker_lock:
+            self._shutdown_worker_locked(force=force)
+            self._model_path = ""
+            self._paths_stat = (0, 0)
+            self._worker_stat = ((0, 0), (0, 0))
+            self._core_signature = (0, 0)
+            self._head = None
         logger.info("[NewsSentiment] Scoring model unloaded (worker terminated).")
 
     def _ensure_worker_impl(

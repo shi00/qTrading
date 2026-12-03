@@ -978,6 +978,30 @@ class TestUnloadModel:
         assert mgr._worker_proc is None
         assert mgr._worker_ready is False
 
+    def test_unload_resets_state_while_holding_worker_lock(self):
+        """D06-11：shutdown 与加载元数据清空在 _worker_lock 内原子完成。"""
+        mgr = _make_mgr()
+        mgr._model_path = "model.gguf"
+        mgr._paths_stat = ((1.0, 2), (3.0, 4))
+        mgr._core_signature = (6, 128)
+        mgr._head = {"mode": "linear"}
+        observed: dict = {}
+
+        def _fake_locked(*, force=False, generation=None):
+            observed["locked"] = mgr._worker_lock.locked()
+            observed["model_path_before_reset"] = mgr._model_path
+
+        with patch.object(mgr, "_shutdown_worker_locked", side_effect=_fake_locked):
+            mgr.unload_model()
+
+        assert observed["locked"] is True
+        assert observed["model_path_before_reset"] == "model.gguf"
+        assert mgr._model_path == ""
+        assert mgr._paths_stat == (0, 0)
+        assert mgr._worker_stat == ((0, 0), (0, 0))
+        assert mgr._core_signature == (0, 0)
+        assert mgr._head is None
+
 
 # --------------------------------------------------------------------------- #
 # 单例生命周期（R15 / R7）

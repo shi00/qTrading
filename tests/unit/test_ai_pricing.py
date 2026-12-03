@@ -106,10 +106,10 @@ def test_configured_rate_takes_precedence():
 
 
 def test_invalid_configured_rate_falls_back():
-    """review-pr1073 M3：配置汇率非法（0/负/非数字）→ 回退默认 7.2（防展示失真）。"""
+    """review-pr1073 M3：配置汇率非法（0/负/非数字/bool/非有限值）→ 回退默认 7.2（防展示失真）。"""
     from utils.config_handler import ConfigHandler
 
-    for bad in (0, -1.0, "abc", None):
+    for bad in (0, -1.0, "abc", None, True, False, float("inf"), float("-inf"), float("nan")):
         with (
             patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost,
             patch.object(ConfigHandler, "get_setting", return_value=bad),
@@ -121,6 +121,19 @@ def test_invalid_configured_rate_falls_back():
             completion_tokens=100,
         )
         assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+
+
+def test_non_finite_cost_returns_none():
+    """D06-11：换算后成本非有限（inf/nan）→ None（成本未知），不把异常数值当可信成本。"""
+    for bad_usd in ((float("inf"), 0.0), (0.0, float("nan"))):
+        with patch("litellm.cost_per_token", return_value=bad_usd):
+            assert estimate_cost("deepseek/deepseek-chat", 100, 100) is None
+
+
+def test_negative_cost_returns_none():
+    """D06-11：换算后成本为负（异常数值）→ None。"""
+    with patch("litellm.cost_per_token", return_value=(-0.001, 0.0)):
+        assert estimate_cost("deepseek/deepseek-chat", 100, 100) is None
 
 
 def test_configuration_error_still_falls_back():

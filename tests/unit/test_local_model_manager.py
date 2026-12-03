@@ -86,7 +86,7 @@ class TestLocalModelManagerUnloadModel:
         mgr = LocalModelManager()
         mgr._worker_ready = True
         mgr._model_path = "/path/to/model.gguf"
-        with patch.object(mgr, "_shutdown_worker"):
+        with patch.object(mgr, "_shutdown_worker_locked"):
             mgr.unload_model()
         assert mgr._model_path == ""
         assert mgr._model_sha256 == ""
@@ -364,15 +364,39 @@ class TestPersistentWorkerShutdownWorker:
 
     def test_unload_model_calls_shutdown_worker(self):
         mgr = LocalModelManager()
-        with patch.object(mgr, "_shutdown_worker") as mock_sw:
+        with patch.object(mgr, "_shutdown_worker_locked") as mock_sw:
             mgr.unload_model()
             mock_sw.assert_called_once_with(force=False)
 
     def test_unload_model_force_propagates(self):
         mgr = LocalModelManager()
-        with patch.object(mgr, "_shutdown_worker") as mock_sw:
+        with patch.object(mgr, "_shutdown_worker_locked") as mock_sw:
             mgr.unload_model(force=True)
             mock_sw.assert_called_once_with(force=True)
+
+    def test_unload_model_resets_state_while_holding_worker_lock(self):
+        """D06-11：shutdown 与元数据清空在 _worker_lock 内原子完成。"""
+        mgr = LocalModelManager()
+        mgr._model_path = "/path/to/model.gguf"
+        mgr._model_sha256 = "abc"
+        mgr._last_config = {"n_threads": 4}
+        mgr._pending_identity = ("p", (1, 2), {})
+        observed: dict = {}
+
+        def _fake_locked(*, force=False, generation=None):
+            observed["locked"] = mgr._worker_lock.locked()
+            observed["model_path_before_reset"] = mgr._model_path
+
+        with patch.object(mgr, "_shutdown_worker_locked", side_effect=_fake_locked):
+            mgr.unload_model()
+
+        assert observed["locked"] is True
+        assert observed["model_path_before_reset"] == "/path/to/model.gguf"
+        assert mgr._model_path == ""
+        assert mgr._model_sha256 == ""
+        assert mgr._model_stat == (0, 0)
+        assert mgr._last_config == {}
+        assert mgr._pending_identity is None
 
     def test_shutdown_worker_force_skips_sentinel(self):
         """force=True 时不发送 sentinel，直接 terminate。"""
@@ -906,7 +930,7 @@ class TestLocalModelManagerRunInferenceWithModel:
                     await mgr.run_inference("test prompt")
                 assert isinstance(exc_info.value, LocalInferenceTimeoutError)
 
-                mgr._shutdown_worker.assert_called_once_with()
+                mgr._shutdown_worker.assert_called_once_with(force=True)
 
     @pytest.mark.asyncio
     async def test_run_inference_error_response(self):
@@ -999,14 +1023,14 @@ class TestLocalModelManagerUnloadSetsCancel:
     def test_unload_leaves_cancel_event_set(self):
         mgr = LocalModelManager()
         mgr._cancel_event.clear()
-        with patch.object(mgr, "_shutdown_worker"):
+        with patch.object(mgr, "_shutdown_worker_locked"):
             mgr.unload_model()
         assert mgr._cancel_event.is_set()
 
     def test_unload_no_model_still_sets_cancel(self):
         mgr = LocalModelManager()
         mgr._cancel_event.clear()
-        with patch.object(mgr, "_shutdown_worker"):
+        with patch.object(mgr, "_shutdown_worker_locked"):
             mgr.unload_model()
         assert mgr._cancel_event.is_set()
 
@@ -1157,7 +1181,7 @@ class TestLocalModelManagerSubprocessCleanup:
                     await mgr.run_inference("test prompt")
                 assert isinstance(exc_info.value, LocalInferenceTimeoutError)
 
-                mgr._shutdown_worker.assert_called_once_with()
+                mgr._shutdown_worker.assert_called_once_with(force=True)
 
     @pytest.mark.asyncio
     async def test_worker_exits_without_result(self):
@@ -2016,7 +2040,7 @@ class TestF4S1ShutdownWorkerOffloaded:
                 patch("services.local_model_manager.ConfigHandler") as mock_ch,
                 patch.object(mgr, "_ensure_worker", new=AsyncMock(return_value=True)),
                 patch.object(mgr, "_await_worker_ready", return_value=True),
-                patch.object(mgr, "_shutdown_worker"),
+                patch.object(mgr, "_shutdown_worker") as mock_sw,
                 patch("services.local_model_manager.ThreadPoolManager") as mock_tpm_cls,
             ):
                 mock_tpm = MagicMock()
@@ -2040,8 +2064,14 @@ class TestF4S1ShutdownWorkerOffloaded:
                 with pytest.raises(LocalInferenceTimeoutError, match="timed out"):
                     await mgr.run_inference("test prompt")
 
-                # F4-S-1: TimeoutError 分支也应 offload
-                mock_tpm.run_async.assert_called_once_with(TaskType.IO, mgr._shutdown_worker)
+                # F4-S-1 + D06-11: TimeoutError 分支 offload，且以 force=True 直接关闭 worker
+                call_args = mock_tpm.run_async.await_args
+                assert call_args is not None
+                assert call_args.args[0] is TaskType.IO
+                offload = call_args.args[1]
+                assert callable(offload)
+                offload()
+                mock_sw.assert_called_once_with(force=True)
 
     @pytest.mark.asyncio
     async def test_await_worker_ready_cancel_offloads_shutdown(self):
