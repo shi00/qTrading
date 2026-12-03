@@ -9,6 +9,7 @@ I03 起 stdio 已有解析前限额插入点并可准入，``TestRealStdioToolCh
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -78,10 +79,19 @@ def _config() -> MCPServerConfig:
     )
 
 
+def _config_for(identity: MCPServiceIdentity) -> MCPServerConfig:
+    """同内容的另一服务身份配置（审核记录绑定到该身份）。"""
+
+    base = _config()
+    assert base.audit is not None
+    return replace(base, identity=identity, audit=replace(base.audit, service=identity))
+
+
 class _Session:
     def __init__(self) -> None:
         self.closed = False
         self.list_calls = 0
+        self._lost_handler: Any = None
 
     async def list_tools(self, *, deadline_s: int) -> tuple[MCPToolDescriptor, ...]:
         self.list_calls += 1
@@ -93,6 +103,15 @@ class _Session:
     async def aclose(self) -> None:
         self.closed = True
 
+    def set_lost_handler(self, notify: Any) -> None:
+        self._lost_handler = notify
+
+    def mark_lost(self) -> None:
+        """模拟子进程自行退出：经已绑定回调在同步段揭示失联。"""
+
+        if self._lost_handler is not None:
+            self._lost_handler()
+
 
 class _Factory:
     def __init__(self) -> None:
@@ -102,6 +121,18 @@ class _Factory:
     async def open(self, config: MCPServerConfig, *, guard: Any = None) -> _Session:
         self.opened += 1
         return self.session
+
+
+class _PerOpenFactory:
+    """每次 open 返回独立会话，便于模拟某一身份的进程自行退出。"""
+
+    def __init__(self) -> None:
+        self.sessions: list[_Session] = []
+
+    async def open(self, config: MCPServerConfig, *, guard: Any = None) -> _Session:
+        session = _Session()
+        self.sessions.append(session)
+        return session
 
 
 class _Probe:
@@ -237,6 +268,60 @@ class TestLifecycleFlow:
 
         assert exc.value.code is AgentErrorCode.POLICY_DENIED
         assert lifecycle.manager.is_connected(_IDENTITY) is True
+
+
+class TestSessionLossDropsStaleLifecycleEntry:
+    """A 进程自行退出后，门面缓存必须不再遮蔽唯一在线服务 B（D07-07）。"""
+
+    async def test_active_identity_and_factory_follow_surviving_service(self) -> None:
+        identity_b = MCPServiceIdentity(service_id="svc-flow-b", config_version=1)
+        memory = _Memory()
+        factory = _PerOpenFactory()
+        manager = SharedMCPConnectionManager(
+            store=manager_store(memory),
+            factory=factory,
+            probe=_Probe(),
+            usage=_Usage(),
+        )
+        lifecycle = MCPServiceLifecycle(
+            manager=manager,
+            configs=manager_store(memory),
+            grants=AppStateMCPGrantStore(read=memory.read, write=memory.write),
+        )
+        scope = ToolRunScope(
+            user_scope="user-1",
+            session_id="session-1",
+            execution_id="execution-1",
+            round_id="round-1",
+            node_id="n1",
+        )
+
+        await lifecycle.save_config(_config())
+        await lifecycle.save_config(_config_for(identity_b))
+        receipt_a = await lifecycle.connection_test(_IDENTITY)
+        await lifecycle.connect(_IDENTITY, approved_tools=["search"], test_receipt=receipt_a)
+
+        # A 子进程自行退出：经真实失联回调在同步段摘除管理器会话。
+        factory.sessions[-1].mark_lost()
+        assert manager.is_connected(_IDENTITY) is False
+
+        receipt_b = await lifecycle.connection_test(identity_b)
+        await lifecycle.connect(identity_b, approved_tools=["search"], test_receipt=receipt_b)
+
+        assert lifecycle.is_connected(_IDENTITY) is False
+        assert lifecycle.active_identity() == identity_b
+        assert lifecycle.connected_identities() == (identity_b,)
+
+        tool_factory = build_tool_runtime_factory(dao=_Dao(), lifecycle=lifecycle)
+        runtime = tool_factory(scope)
+        assert runtime is not None
+        assert runtime.identity == identity_b
+        assert [tool.name for tool in runtime.build_tools()] == ["search"]
+
+        # 关闭链输入只含存活服务：断开后归零、工厂回到零工具。
+        await lifecycle.disconnect(identity_b)
+        assert lifecycle.connected_identities() == ()
+        assert tool_factory(scope) is None
 
 
 #: 真实 stdio 服务：一个在审核范围内（echo），一个范围外（hidden）。
