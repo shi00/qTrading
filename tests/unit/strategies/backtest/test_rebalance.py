@@ -2024,6 +2024,63 @@ class TestDiffRebalance:
         total_assets = sim.cash + sum(p["volume"] * p["qfq_entry_price"] for p in sim.positions.values())
         assert sim.cash / total_assets >= config.cash_reserve_pct - 1e-9
 
+    def test_frozen_slots_do_not_shrink_executable_buy_budget(self) -> None:
+        """D05-02：8 只冻结旧仓只剩 2 槽时，缩放分母不含超槽位新信号。
+
+        期初 100 万、现金 20 万、8 只旧仓各 10 万（停牌冻结），10 只新信号等权 10%
+        （目标各 10 万）。可用槽位 2、可动用预算 20 万：修复后前 2 只各约 10 万建仓；
+        修复前 10 只全部计入分母（scale=0.2），每只仅 2 万、大量现金闲置。
+        """
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=1_000_000.0,
+            cash_reserve_pct=0.0,
+            max_position_count=10,
+            max_single_weight=0.1,
+            min_rebalance_delta_pct=0.0,
+            rebalance_freq="weekly",
+        )
+        sim = PortfolioSimulator(
+            config,
+            TransactionCostModel(
+                TransactionCostConfig(
+                    commission_rate=0.0,
+                    commission_min=0.0,
+                    stamp_duty_rate=0.0,
+                    transfer_fee_rate=0.0,
+                    slippage_bps=0.0,
+                )
+            ),
+        )
+        sim.cash = 200_000.0
+        old_codes = [f"0000{i:02d}.SZ" for i in range(1, 9)]
+        for code in old_codes:
+            self._add_pos(sim, code, 10_000, 10.0)  # 每只 10 万
+
+        new_codes = [f"6001{i:02d}.SH" for i in range(10)]
+        signals = pl.DataFrame(
+            {
+                "execution_date": [date(2024, 1, 8)] * 10,
+                "ts_code": new_codes,
+                "signal_rank": list(range(10, 0, -1)),
+            }
+        )
+        quotes = self._multi_quote([(c, False) for c in old_codes] + [(c, True) for c in new_codes])
+        sim._rebalance_diff(date(2024, 1, 8), signals, quotes)
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert len(buys) == 2
+        # 每只约 10 万（而非修复前的 2 万），预算充分投出
+        assert all(t["gross_amount"] > 80_000.0 for t in buys)
+        assert sum(t["gross_amount"] for t in buys) > 180_000.0
+        # 冻结旧仓因停牌未卖出，仍占槽位
+        assert set(old_codes).issubset(sim.positions)
+        assert len(sim.positions) == 10
+        # 预算用满后，剩余新信号仍按槽位耗尽被拒，且不突破上限
+        slot_skips = {r["ts_code"] for r in sim.skipped_list if r["reason"] == "position_slots_exhausted"}
+        assert slot_skips == set(new_codes) - {t["ts_code"] for t in buys}
+
     def test_sparse_signal_cap_appends_warning(self) -> None:
         """D1-M3：候选数 N < 1/max_single_weight 时向 warnings 注入仓位上限告警。"""
         sim, _config = self._make_simulator(rebalance_freq="weekly", max_single_weight=0.1)

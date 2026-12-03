@@ -624,6 +624,58 @@ class PortfolioSimulator:
         pos["cost_basis"] -= allocated_cost
         self.cash += cost.net_amount
 
+    def _buy_execution_status(self, quote: pl.DataFrame | None) -> tuple[str | None, float, float, float | None]:
+        """无状态判定买入候选在执行时是否可成交（D05-02 预筛）。
+
+        返回 ``(skip_reason, raw_price, qfq_price, ratio)``：``skip_reason`` 为 None
+        表示可进入撮合，否则为与主遍一致的跳过归因（``no_quote`` / ``suspended`` /
+        ``invalid_price`` / ``up_limit`` / ``missing_qfq_ratio``）。价格无法取得时
+        返回 0.0（调用方不会使用）；``missing_qfq_ratio`` 仍返回有效名义价供提示
+        ``min_lot_cost``。
+
+        该判定只读行情、无副作用，供「缩放分母」与「实际撮合」共用，避免两遍判定
+        漂移；缩放时据此排除必然不可成交的候选，从而保留涨停/停牌顺延语义。
+        """
+        if quote is None or quote.is_empty():
+            return "no_quote", 0.0, 0.0, None
+
+        is_tradable = quote.select("is_tradable").item() if "is_tradable" in quote.columns else True
+        if is_tradable is False:
+            return "suspended", 0.0, 0.0, None
+
+        # 数据损坏防护：NULL 报价会让 float(None) 抛 TypeError；NaN/±inf 能绕过
+        # ``<= 0`` 校验并在后续 ``int(target / NaN / 100)`` 抛 ValueError，中断整次
+        # 调仓。统一在此拦截为 invalid_price，保证一只坏报价不拖垮其余标的。
+        try:
+            raw_entry_price = self._exec_nominal_price(quote)
+            qfq_entry_price = self._exec_price(quote)
+        except (TypeError, ValueError):
+            return "invalid_price", 0.0, 0.0, None
+
+        if (
+            not math.isfinite(raw_entry_price)
+            or not math.isfinite(qfq_entry_price)
+            or raw_entry_price <= 0
+            or qfq_entry_price <= 0
+        ):
+            return "invalid_price", 0.0, 0.0, None
+
+        up_price = quote.select("limit_up_price").item() if "limit_up_price" in quote.columns else None
+        if up_price is not None and not self.config.allow_limit_up_buy:
+            try:
+                up_price_value = float(up_price)
+            except (TypeError, ValueError):
+                # D05-02：预筛会检查全部候选（含最终超槽位者），畸形涨跌停价不得中断整轮；
+                # 无法判定是否涨停时按坏报价跳过该标的（R21：不按未知价成交）。
+                return "invalid_price", 0.0, 0.0, None
+            if raw_entry_price >= up_price_value - 1e-6:
+                return "up_limit", 0.0, 0.0, None
+
+        ratio = self._qfq_ratio(quote)
+        if ratio is None:
+            return "missing_qfq_ratio", raw_entry_price, qfq_entry_price, None
+        return None, raw_entry_price, qfq_entry_price, ratio
+
     def _buy_to_target(
         self,
         exec_date: date,
@@ -653,6 +705,13 @@ class PortfolioSimulator:
           金额排序仍是确定性排序（满足「消除与策略无关的随机性」），但淘汰落在
           「目标金额最小」而非「代码靠后」的标的上。
 
+        D05-02: 缩放分母按可执行集合计算——
+        - 缩放前按 ``order`` 做无状态可执行预筛（无报价/停牌/坏价/涨停/缺复权因子的
+          候选先排除，保留涨停/停牌顺延语义）；
+        - 分母只计入「全部已有持仓加仓标的 + 前 ``available_slots`` 个可新开仓标的」，
+          ``scale = min(1.0, budget / 可执行目标合计)``；超槽位候选仍按
+          ``position_slots_exhausted`` 留痕并计入 ``slot_blocked``。
+
         Args:
             exec_date: 执行日。
             buy_targets: {ts_code: 目标买入金额}。
@@ -661,13 +720,35 @@ class PortfolioSimulator:
             signal_order: 信号从强到弱的 ts_code 序列，供补分配按信号强度降序
                 消费释放预算；缺省 None 时按目标金额降序（确定性兜底）。
         """
-        if budget > 0:
-            total_target = sum(buy_targets.values())
-            if total_target > budget:
-                scale = budget / total_target
-                buy_targets = {code: v * scale for code, v in buy_targets.items()}
-
+        # D4-03：新开仓槽位——冻结未卖出的旧仓已占用 positions 计数，只有剩余空位才能开新仓；
+        # 已有持仓加仓不消耗槽位。每次新开仓成交后实时扣减。
+        # D05-02：槽位须在缩放前确定，用于把「必然超槽位」的候选排除出缩放分母。
+        available_slots = max(0, self.config.max_position_count - len(self.positions))
+        # 遍历顺序：``signal_order``（信号强度降序）优先，否则「目标金额降序 + ts_code
+        # 升序」兜底。等比缩放对所有标的乘同一正比例，不改变顺序，故可提前计算。
         order = signal_order if signal_order else sorted(buy_targets.keys(), key=lambda c: (-buy_targets[c], c))
+        # D05-02：无状态可执行预筛（无副作用），缩放分母与主遍共用同一判定，避免漂移。
+        exec_status = {code: self._buy_execution_status(quotes_by_code.get(code)) for code in buy_targets}
+        if budget > 0:
+            # D05-02：缩放分母只计入可执行标的——全部已有持仓加仓 + 前 ``available_slots``
+            # 个可新开仓标的。旧仓因停牌/跌停冻结时，超出槽位的候选本就不可能成交，若仍
+            # 计入分母会把其余标的等比腰斩、造成资金闲置。超槽位候选仍会在主遍记
+            # ``position_slots_exhausted`` 并入 ``slot_blocked``，顺延与补分配语义不变。
+            exec_target_sum = 0.0
+            exec_new_slots = 0
+            for ts_code in order:
+                if exec_status[ts_code][0] is not None:
+                    continue
+                if ts_code in self.positions:
+                    exec_target_sum += buy_targets[ts_code]
+                elif exec_new_slots < available_slots:
+                    exec_target_sum += buy_targets[ts_code]
+                    exec_new_slots += 1
+            if exec_target_sum > 0:
+                scale = min(1.0, budget / exec_target_sum)
+                if scale < 1.0:
+                    buy_targets = {code: v * scale for code, v in buy_targets.items()}
+
         # BT-05: 统计整手取整失败（买不起一手）释放的预算与笔数，供补分配/提示。
         lot_indivisible_budget: float = 0.0
         lot_indivisible_count: int = 0
@@ -676,9 +757,6 @@ class PortfolioSimulator:
         # D4-03：本轮剩余可动用现金（已扣现金预留垫）。主买入与补分配共同消耗该额度，
         # 且消耗的是含佣金/过户费/印花税/滑点的 net_amount，杜绝费用把现金击穿预留线。
         remaining_budget = max(0.0, budget)
-        # D4-03：新开仓槽位——冻结未卖出的旧仓已占用 positions 计数，只有剩余空位才能开新仓；
-        # 已有持仓加仓不消耗槽位。每次新开仓成交后实时扣减。
-        available_slots = max(0, self.config.max_position_count - len(self.positions))
         # 主遍因槽位耗尽被拒绝的新开仓标的，补分配不得重复尝试（避免绕过槽位上限）。
         slot_blocked: set[str] = set()
 
@@ -711,59 +789,37 @@ class PortfolioSimulator:
 
         for ts_code in order:
             delta_value = buy_targets[ts_code]
-            if remaining_budget <= 0:
-                _record_skip(ts_code, "cash_reserve_floor", 0, {"target_value": delta_value})
-                continue
-            # D4-03：新开仓受剩余槽位约束；已有持仓加仓不消耗新槽位。
+            # D05-02：槽位判定先于预算判定——超槽位的新开仓标的本就不可能成交，
+            # 统一记 position_slots_exhausted 并进 slot_blocked，不被预算耗尽掩盖归因。
             is_new_position = ts_code not in self.positions
             if is_new_position and available_slots <= 0:
                 _record_skip(ts_code, "position_slots_exhausted", 0, {"target_value": delta_value})
                 slot_blocked.add(ts_code)
                 continue
-            quote = quotes_by_code.get(ts_code)
-            if quote is None or quote.is_empty():
-                _record_skip(ts_code, "no_quote", 0)
+            if remaining_budget <= 0:
+                _record_skip(ts_code, "cash_reserve_floor", 0, {"target_value": delta_value})
+                continue
+            # D05-02：复用预筛判定（无报价/停牌/坏价/涨停/缺复权因子），与缩放
+            # 分母同源，避免两遍判定漂移。D4-1 / UIR-F11-002 的执行价口径见 helper。
+            status_reason, raw_entry_price, qfq_entry_price, ratio = exec_status[ts_code]
+            if status_reason is not None:
+                extra = None
+                if status_reason == "missing_qfq_ratio":
+                    # 不伪造 ratio=1（R21）：复权因子不可得与未除权是两件事。
+                    extra = {
+                        "target_value": delta_value,
+                        "min_lot_cost": raw_entry_price * min_buy_shares(ts_code),
+                    }
+                _record_skip(ts_code, status_reason, 0, extra)
                 continue
 
-            is_tradable = quote.select("is_tradable").item() if "is_tradable" in quote.columns else True
-            if is_tradable is False:
-                _record_skip(ts_code, "suspended", 0)
-                continue
-
-            # 数据损坏防护：停牌检查后、涨停比较前先读取执行价。NULL 报价会让
-            # float(None) 抛 TypeError；NaN/±inf 能绕过 ``<= 0`` 校验，并在后续
-            # ``int(target / NaN / 100)`` 抛 ValueError，中断整次调仓。统一在此拦截为
-            # invalid_price 并继续，保证一只坏报价不拖垮其余标的。
-            # D4-1: 差异化调仓买入同样统一使用 qfq 复权口径，避免除权交易日虚假损益。
-            # UIR-F11-002: 复权价不是真实成交价——整手与费用按名义价/名义股数计算，
-            # 再按 ratio 换算为复权单位记账，账面市值仍用 qfq 口径。
-            try:
-                raw_entry_price = self._exec_nominal_price(quote)
-                qfq_entry_price = self._exec_price(quote)
-            except (TypeError, ValueError):
-                _record_skip(ts_code, "invalid_price", 0)
-                continue
-
-            if (
-                not math.isfinite(raw_entry_price)
-                or not math.isfinite(qfq_entry_price)
-                or raw_entry_price <= 0
-                or qfq_entry_price <= 0
-            ):
-                _record_skip(ts_code, "invalid_price", 0)
-                continue
-
-            up_price = quote.select("limit_up_price").item() if "limit_up_price" in quote.columns else None
-            if up_price is not None and not self.config.allow_limit_up_buy:
-                if raw_entry_price >= float(up_price) - 1e-6:
-                    _record_skip(ts_code, "up_limit", 0)
-                    continue
-
+            # 预筛 status_reason 为 None → 行情存在且可执行，直接取用（无 None）。
+            quote = quotes_by_code[ts_code]
             target_value = delta_value
-            ratio = self._qfq_ratio(quote)
             min_lot_cost = raw_entry_price * min_buy_shares(ts_code)
             if ratio is None:
-                # 不伪造 ratio=1（R21）：复权因子不可得与未除权是两件事
+                # 预筛已排除缺失复权因子的标的；此分支仅用于类型收窄与防御，
+                # 归因与主遍一致（不伪造 ratio=1，R21）。
                 _record_skip(
                     ts_code,
                     "missing_qfq_ratio",
