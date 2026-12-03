@@ -2721,11 +2721,30 @@ class TestSlippageDegradedWarning:
         assert matched[0].category == WarningCategory.DATA_QUALITY
 
 
+class _PreloadTrackingProvider:
+    """D05-13 测试替身：以真实属性承载 _preloaded，验证信号生成结束即释放缓存。"""
+
+    def __init__(self, *, preload_error: Exception | None = None):
+        self._preloaded: dict | None = {"screening_data": {}}
+        self.preload_error = preload_error
+
+    async def preload_range(self, _start: date, _end: date) -> None:
+        if self.preload_error is not None:
+            raise self.preload_error
+
+    async def build_context(self, _signal_date: date, disable_ai: bool = False) -> dict:
+        return {}
+
+    def clear_preloaded(self) -> None:
+        self._preloaded = None
+
+
 class TestGenerateSignals:
-    def _make_engine(self):
+    def _make_engine(self, *, fail_fast: bool = False):
         config = BacktestConfig(
             start_date=date(2024, 1, 1),
             end_date=date(2024, 1, 31),
+            fail_fast=fail_fast,
         )
         engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
         engine.config = config
@@ -2733,6 +2752,61 @@ class TestGenerateSignals:
         engine.data_provider.preload_range = AsyncMock()
         engine.strategy_adapter = MagicMock()
         return engine
+
+    @pytest.mark.asyncio
+    async def test_releases_preloaded_after_normal_return(self):
+        """D05-13: 信号生成正常返回后立即释放预载缓存。"""
+        engine = self._make_engine()
+        provider = _PreloadTrackingProvider()
+        engine.data_provider = provider
+        engine.strategy_adapter.generate_signal = AsyncMock(return_value=pl.DataFrame())
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+
+        await engine._generate_signals(strategy=MagicMock(), params={}, trade_dates=trade_dates)
+
+        assert provider._preloaded is None
+
+    @pytest.mark.asyncio
+    async def test_releases_preloaded_when_strategy_raises(self):
+        """D05-13: fail_fast 策略异常中止时同样释放预载缓存。"""
+        engine = self._make_engine(fail_fast=True)
+        provider = _PreloadTrackingProvider()
+        engine.data_provider = provider
+        engine.strategy_adapter.generate_signal = AsyncMock(side_effect=RuntimeError("strategy error"))
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+
+        with pytest.raises(RuntimeError, match="strategy error"):
+            await engine._generate_signals(strategy=MagicMock(), params={}, trade_dates=trade_dates)
+
+        assert provider._preloaded is None
+
+    @pytest.mark.asyncio
+    async def test_releases_preloaded_when_cancelled(self):
+        """D05-13: 取消（CancelledError 传播）路径仍释放预载缓存，且异常不被吞没（R2）。"""
+        engine = self._make_engine()
+        provider = _PreloadTrackingProvider()
+        engine.data_provider = provider
+        engine.strategy_adapter.generate_signal = AsyncMock(side_effect=asyncio.CancelledError())
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await engine._generate_signals(strategy=MagicMock(), params={}, trade_dates=trade_dates)
+
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+        assert provider._preloaded is None
+
+    @pytest.mark.asyncio
+    async def test_releases_preloaded_when_preload_raises(self):
+        """D05-13: 预载本身失败时 finally 仍覆盖（finally 包住 preload）。"""
+        engine = self._make_engine()
+        provider = _PreloadTrackingProvider(preload_error=RuntimeError("db down"))
+        engine.data_provider = provider
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+
+        with pytest.raises(RuntimeError, match="db down"):
+            await engine._generate_signals(strategy=MagicMock(), params={}, trade_dates=trade_dates)
+
+        assert provider._preloaded is None
 
     @pytest.mark.asyncio
     async def test_cancel_check_stops_generation(self):

@@ -1238,54 +1238,63 @@ class VectorBacktestEngine:
         else:
             signal_indices = list(range(len(trade_dates) - 1))
 
-        if trade_dates:
-            # Preload all required tables for the backtest date range
-            await self.data_provider.preload_range(trade_dates[0], trade_dates[-1])
+        # D05-13: 预载缓存仅在信号生成阶段被 build_context 消费；后续 get_stock_meta/
+        # 行情加载/撮合/绩效均不再读取。无论正常返回、策略异常还是取消（CancelledError），
+        # 退出本方法前都立即释放，避免大区间预载与全区间 quotes/positions 同驻内存
+        # 直至引擎实例回收。
+        try:
+            if trade_dates:
+                # Preload all required tables for the backtest date range
+                await self.data_provider.preload_range(trade_dates[0], trade_dates[-1])
 
-        total_tasks = len(signal_indices)
-        for seq, i in enumerate(signal_indices):
-            signal_date = trade_dates[i]
-            if cancel_check and cancel_check():
-                logger.warning("[VectorBacktestEngine] Cancelled during signal generation at %s", signal_date)
-                break
+            total_tasks = len(signal_indices)
+            for seq, i in enumerate(signal_indices):
+                signal_date = trade_dates[i]
+                if cancel_check and cancel_check():
+                    logger.warning("[VectorBacktestEngine] Cancelled during signal generation at %s", signal_date)
+                    break
 
-            try:
-                context = await self.data_provider.build_context(
-                    signal_date,
-                    disable_ai=self.config.disable_ai,
-                )
-                context["params"] = params or {}
+                try:
+                    context = await self.data_provider.build_context(
+                        signal_date,
+                        disable_ai=self.config.disable_ai,
+                    )
+                    context["params"] = params or {}
 
-                execution_date = trade_dates[i + 1]
-                signal_df = await self.strategy_adapter.generate_signal(
-                    strategy=strategy,
-                    context=context,
-                    signal_date=signal_date,
-                    execution_date=execution_date,
-                    position_sizing=self.config.position_sizing,
-                )
+                    execution_date = trade_dates[i + 1]
+                    signal_df = await self.strategy_adapter.generate_signal(
+                        strategy=strategy,
+                        context=context,
+                        signal_date=signal_date,
+                        execution_date=execution_date,
+                        position_sizing=self.config.position_sizing,
+                    )
 
-                if signal_df is not None and not signal_df.is_empty():
-                    signals_list.append(signal_df)
-            except asyncio.CancelledError:
-                raise
-            # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 该 try 块抛出信号生成异常. upgrade: 策略层重构时统一走 classify_error.
-            except Exception as e:
-                sanitized_msg = DataSanitizer.sanitize_error(e)
-                logger.warning("[Backtest] Strategy failed on %s: %s", signal_date, sanitized_msg)
-                if failed_signal_dates is not None:
-                    failed_signal_dates.append({"date": signal_date, "error": sanitized_msg})
-                if self.config.fail_fast:
+                    if signal_df is not None and not signal_df.is_empty():
+                        signals_list.append(signal_df)
+                except asyncio.CancelledError:
                     raise
+                # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 该 try 块抛出信号生成异常. upgrade: 策略层重构时统一走 classify_error.
+                except Exception as e:
+                    sanitized_msg = DataSanitizer.sanitize_error(e)
+                    logger.warning("[Backtest] Strategy failed on %s: %s", signal_date, sanitized_msg)
+                    if failed_signal_dates is not None:
+                        failed_signal_dates.append({"date": signal_date, "error": sanitized_msg})
+                    if self.config.fail_fast:
+                        raise
 
-            if progress_callback and seq % 10 == 0:
-                progress = 0.1 + 0.4 * (seq / total_tasks)
-                progress_callback(progress, Message("backtest_progress_processing", {"date": signal_date.isoformat()}))
+                if progress_callback and seq % 10 == 0:
+                    progress = 0.1 + 0.4 * (seq / total_tasks)
+                    progress_callback(
+                        progress, Message("backtest_progress_processing", {"date": signal_date.isoformat()})
+                    )
 
-        if not signals_list:
-            return pl.DataFrame()
+            if not signals_list:
+                return pl.DataFrame()
 
-        return pl.concat(signals_list)
+            return pl.concat(signals_list)
+        finally:
+            self.data_provider.clear_preloaded()
 
     def _is_rebalance_day(
         self,
