@@ -409,6 +409,15 @@ class BacktestDataProvider:
             # 保证失败区间不因未预载而完全丧失缺口可见性。
             await self.evaluate_range_quality(start_date_obj, end_date_obj)
 
+    def clear_preloaded(self) -> None:
+        """释放区间预载缓存。
+
+        D05-13：预载数据仅在信号生成阶段（build_context 取数）被消费，此后撮合/绩效
+        不再读取；不再需要时立即置空，避免百万行缓存与全区间 quotes/positions 同驻
+        内存直至引擎实例回收。
+        """
+        self._preloaded = None
+
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def evaluate_range_quality(
         self,
