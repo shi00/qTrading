@@ -8,15 +8,23 @@ Prompt 数据声明校验器
 清理见 ``services/ai_service.validate_ai_analysis_response``。
 """
 
+import datetime
 import random
 import typing
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass
+
+import pandas as pd
 
 from utils.error_classifier import classify_error, classify_severity
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
+
+# 财务声明批次标记：同一批次内共享一次 stock_basic 抽样与一次批量财报查询。
+FINANCIAL_BATCH = "financial"
+_FALLBACK_PROBE_CODE = "000001.SZ"
 
 
 @dataclass
@@ -27,6 +35,87 @@ class DataDeclaration:
     prompt_claim: str
     injector: typing.Callable[[], typing.Awaitable[bool]]
     status: str = "unknown"
+    batch_group: str = ""
+
+
+@dataclass
+class _FinancialSnapshot:
+    """批次内共享的财务样本快照"""
+
+    codes: list[str]
+    reports: typing.Any
+    available: bool = True
+
+
+_financial_snapshot: ContextVar["_FinancialSnapshot | None"] = ContextVar(
+    "prompt_validator_financial_snapshot", default=None
+)
+
+
+def _select_sample_codes(stock_basic: typing.Any) -> list[str]:
+    """从 stock_basic 抽取共享样本：剔除退市/非上市状态，优先上市满 1 年。"""
+    if stock_basic is None or stock_basic.empty or "ts_code" not in stock_basic.columns:
+        return [_FALLBACK_PROBE_CODE]
+
+    candidates = stock_basic
+    if "list_status" in candidates.columns:
+        active = candidates[candidates["list_status"] == "L"]
+        if active.empty:
+            return [_FALLBACK_PROBE_CODE]
+        candidates = active
+
+    if "list_date" in candidates.columns:
+        cutoff = pd.Timestamp(datetime.datetime.now(datetime.UTC).date()) - pd.Timedelta(days=365)
+        list_dates = pd.to_datetime(candidates["list_date"], errors="coerce")
+        seasoned = candidates[list_dates.notna() & (list_dates <= cutoff)]
+        if not seasoned.empty:
+            candidates = seasoned
+
+    codes = [str(code) for code in candidates["ts_code"].dropna().tolist() if str(code).strip()]
+    if not codes:
+        return [_FALLBACK_PROBE_CODE]
+    return random.sample(codes, min(5, len(codes)))
+
+
+async def _build_financial_snapshot() -> _FinancialSnapshot:
+    """构建批次共享快照：1 次全表抽样 + 1 次批量多期财报查询。"""
+    from data.cache.cache_manager import CacheManager
+
+    cache = CacheManager()
+    stock_basic = await cache.stock_dao.get_stock_basic()
+    codes = _select_sample_codes(stock_basic)
+    reports = await cache.get_financial_reports_history_batch(codes, periods=8)
+    return _FinancialSnapshot(codes=codes, reports=reports)
+
+
+async def _get_financial_snapshot() -> _FinancialSnapshot:
+    snapshot = _financial_snapshot.get()
+    if snapshot is not None:
+        return snapshot
+    return await _build_financial_snapshot()
+
+
+def _snapshot_has_field(snapshot: _FinancialSnapshot, field: str, require_non_null: bool) -> bool:
+    """按单股多数通过（>=ceil(n/2)）判定字段可用性。"""
+    if not snapshot.available:
+        return False
+
+    by_code: dict[str, typing.Any] = {}
+    reports = snapshot.reports
+    if reports is not None and not reports.empty and "ts_code" in reports.columns:
+        by_code = {str(code): rows for code, rows in reports.groupby("ts_code")}
+
+    passed = 0
+    for code in snapshot.codes:
+        rows = by_code.get(code)
+        if rows is None or rows.empty or field not in rows.columns:
+            continue
+        if require_non_null and rows[field].isna().all():
+            continue
+        passed += 1
+
+    threshold = (len(snapshot.codes) + 1) // 2
+    return passed >= threshold
 
 
 async def validate_prompt_declarations(
@@ -38,6 +127,28 @@ async def validate_prompt_declarations(
     Returns:
         {declaration_name: is_valid}
     """
+    if not any(decl.batch_group == FINANCIAL_BATCH for decl in declarations):
+        return await _validate_declarations(declarations)
+
+    try:
+        snapshot = await _build_financial_snapshot()
+    except Exception as e:
+        logger.debug(
+            "[PromptValidator] Financial snapshot build failed: %s",
+            DataSanitizer.sanitize_error(e),
+        )
+        snapshot = _FinancialSnapshot(codes=[], reports=None, available=False)
+
+    token = _financial_snapshot.set(snapshot)
+    try:
+        return await _validate_declarations(declarations)
+    finally:
+        _financial_snapshot.reset(token)
+
+
+async def _validate_declarations(
+    declarations: list[DataDeclaration],
+) -> dict[str, bool]:
     results = {}
     for decl in declarations:
         try:
@@ -79,43 +190,15 @@ async def check_multi_period_data(field: str) -> bool:
     """
     检查多期财务数据是否可用。
 
-    L1 修复：使用随机抽样代替硬编码探针股票，避免单只股票数据异常导致误判。
+    使用共享样本池（剔除退市/次新）与批次内单次批量财报查询，
     抽样 5 只股票，多数（>=3）通过即判定为 available。
     """
-    from data.cache.cache_manager import CacheManager
-
-    cache = CacheManager()
-
     try:
-        all_stocks_df = await cache.stock_dao.get_stock_basic()
-        if all_stocks_df is None or all_stocks_df.empty:
-            sample_codes = ["000001.SZ"]
-        else:
-            all_stocks = all_stocks_df["ts_code"].tolist()
-            sample_codes = random.sample(all_stocks, min(5, len(all_stocks)))
-
-        passed = 0
-        for ts_code in sample_codes:
-            try:
-                df = await cache.get_financial_reports_history(ts_code, periods=8)
-                if df is not None and not df.empty:
-                    if field in df.columns and not df[field].isna().all():  # type: ignore[union-attr]
-                        passed += 1
-            # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 该 try 块抛出字段 populous 校验异常. upgrade: 策略层重构时统一走 classify_error.
-            except Exception as e:
-                logger.debug(
-                    "[PromptValidator] check_field_populous sample %s failed: %s",
-                    ts_code,
-                    DataSanitizer.sanitize_error(e),
-                )
-                continue
-
-        threshold = (len(sample_codes) + 1) // 2
-        return passed >= threshold
-
+        snapshot = await _get_financial_snapshot()
+        return _snapshot_has_field(snapshot, field, require_non_null=True)
     # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 该 try 块抛出字段 populous 校验异常. upgrade: 策略层重构时统一走 classify_error.
     except Exception as e:
-        logger.debug("[PromptValidator] check_field_populous failed: %s", DataSanitizer.sanitize_error(e))
+        logger.debug("[PromptValidator] check_multi_period_data failed: %s", DataSanitizer.sanitize_error(e))
         return False
 
 
@@ -123,38 +206,11 @@ async def check_field_exists(field: str) -> bool:
     """
     检查指定字段是否存在于财务数据中。
 
-    L1 修复：使用随机抽样代替硬编码探针股票。
+    与多期校验共享同一批次样本快照，避免重复全表查询与 N+1 单股查询。
     """
-    from data.cache.cache_manager import CacheManager
-
-    cache = CacheManager()
-
     try:
-        all_stocks_df = await cache.stock_dao.get_stock_basic()
-        if all_stocks_df is None or all_stocks_df.empty:
-            sample_codes = ["000001.SZ"]
-        else:
-            all_stocks = all_stocks_df["ts_code"].tolist()
-            sample_codes = random.sample(all_stocks, min(5, len(all_stocks)))
-
-        passed = 0
-        for ts_code in sample_codes:
-            try:
-                df = await cache.get_financial_reports_history(ts_code, periods=1)
-                if df is not None and not df.empty and field in df.columns:
-                    passed += 1
-            # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 该 try 块抛出字段存在性校验异常. upgrade: 策略层重构时统一走 classify_error.
-            except Exception as e:
-                logger.debug(
-                    "[PromptValidator] check_field_exists sample %s failed: %s",
-                    ts_code,
-                    DataSanitizer.sanitize_error(e),
-                )
-                continue
-
-        threshold = (len(sample_codes) + 1) // 2
-        return passed >= threshold
-
+        snapshot = await _get_financial_snapshot()
+        return _snapshot_has_field(snapshot, field, require_non_null=False)
     # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 该 try 块抛出字段存在性校验异常. upgrade: 策略层重构时统一走 classify_error.
     except Exception as e:
         logger.debug("[PromptValidator] check_field_exists failed: %s", DataSanitizer.sanitize_error(e))
@@ -207,41 +263,49 @@ def _init_declarations() -> list[DataDeclaration]:
             name="multi_period_roe",
             prompt_claim="近8季度ROE趋势",
             injector=lambda: check_multi_period_data("roe"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="multi_period_gross_margin",
             prompt_claim="近8季度毛利率趋势",
             injector=lambda: check_multi_period_data("grossprofit_margin"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="multi_period_revenue_yoy",
             prompt_claim="近8季度营收增速趋势",
             injector=lambda: check_multi_period_data("or_yoy"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="multi_period_profit_yoy",
             prompt_claim="近8季度净利润增速趋势",
             injector=lambda: check_multi_period_data("netprofit_yoy"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="cashflow_vs_profit",
             prompt_claim="经营现金流与净利润对比",
             injector=lambda: check_field_exists("n_cashflow_act"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="goodwill_ratio",
             prompt_claim="商誉占总资产比例",
             injector=lambda: check_field_exists("goodwill"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="total_assets",
             prompt_claim="总资产规模",
             injector=lambda: check_field_exists("total_assets"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="debt_ratio",
             prompt_claim="负债率趋势",
             injector=lambda: check_multi_period_data("debt_to_assets"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="audit_opinion",
@@ -322,10 +386,12 @@ def _init_declarations() -> list[DataDeclaration]:
             name="monetary_capital",
             prompt_claim="货币资金余额",
             injector=lambda: check_field_exists("money_cap"),
+            batch_group=FINANCIAL_BATCH,
         ),
         DataDeclaration(
             name="accounts_receivable",
             prompt_claim="应收账款规模",
             injector=lambda: check_field_exists("accounts_receiv"),
+            batch_group=FINANCIAL_BATCH,
         ),
     ]
