@@ -57,9 +57,10 @@ MARKET_SCOPE_PREFIX = "【市场】"
 _TELEGRAPH_LIMIT = 500
 _MARKET_LIMIT = 1000
 
-# 交易日历查询缓冲：向前多取 10 天（收盘后新闻归属次一交易日需未来日历），
-# 向后按 days×2+15 自然日取（覆盖长假 + 保证 days 个历史交易日）。
-_FORWARD_CALENDAR_DAYS = 10
+# 交易日历查询缓冲：向后多取 20 天（收盘后新闻归属次一交易日需未来日历；
+# A 股春节连休可达 11 个自然日，10 天会在节前收盘后无法归属到节后首个交易日），
+# 向前按 days×2+15 自然日取（覆盖长假 + 保证 days 个历史交易日）。
+_FORWARD_CALENDAR_DAYS = 20
 
 
 class NewsCalendarWindowUncoveredError(RuntimeError):
@@ -160,7 +161,8 @@ def aggregate_daily(
     - 衰减：仅 as_of 提供时，对 as_of 所属交易日桶内行乘 0.5^(Δt/4h)；发布时刻
       晚于 as_of 的行（时钟偏移）剔除；其余（历史）桶不衰减；
     - 输出 = 最后 days 个 ≤ as_of 日的交易日（无数据日填充 index=None）+
-      归属到未来交易日且有数据的尾部桶（收盘后新闻，R24）。
+      归属到未来交易日且存在文档的尾部桶（收盘后新闻，含仅有未评分文档的交易日，
+      R21/R24）。
     """
     ordered = sorted(set(trade_days))
     if not ordered:
@@ -204,10 +206,11 @@ def aggregate_daily(
             dropped_unassigned,
         )
 
-    # 输出日期序列：历史（≤ as_of 日，含无数据日填 None）+ 未来尾部有数据桶
+    # 输出日期序列：历史（≤ as_of 日，含无数据日填 None）+ 未来尾部有文档的桶
+    # （已评分桶 ∪ 仅未评分桶：盘后未评分公告不得因 index 缺失而从结果中消失，R21）
     as_of_date = as_of_cst.date() if as_of_cst is not None else ordered[-1]
     history = [d for d in ordered if d <= as_of_date][-days:] if days > 0 else []
-    future = sorted(d for d in buckets if d > as_of_date)
+    future = sorted(d for d in ({*buckets} | {*unscored_counts}) if d > as_of_date)
     output_dates = list(dict.fromkeys(history + future))
 
     points: list[DailySentimentPoint] = []
