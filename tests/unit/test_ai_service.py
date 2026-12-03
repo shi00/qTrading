@@ -592,6 +592,9 @@ class TestStreamInterruptPartialResult:
         ]
 
         class BrokenStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
             def __aiter__(self):
                 return self._gen()
 
@@ -600,7 +603,8 @@ class TestStreamInterruptPartialResult:
                     yield c
                 raise httpx.ReadTimeout("connection lost")
 
-        mock_acomp.return_value = BrokenStream()
+        broken = BrokenStream()
+        mock_acomp.return_value = broken
 
         received_chunks = []
         svc = AIService()
@@ -612,6 +616,38 @@ class TestStreamInterruptPartialResult:
         assert "Hello wor" in result["content"]
         assert len(received_chunks) > 0
         assert "Hello wor" in "".join(received_chunks)
+        # M17：partial 降级路径仍须关闭真实流（finally）
+        assert broken.aclose.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stream_interrupt_json_mode_reraises_and_closes(self):
+        """json_mode=True 断流 → 重抛原始网络异常（不返回 partial）并关闭真实流。"""
+        svc = _make_svc_with_cloud()
+
+        class BrokenStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield MagicMock(choices=[MagicMock(delta=MagicMock(content="partial"))])
+                raise httpx.ReadTimeout("connection lost")
+
+        broken = BrokenStream()
+        with (
+            patch("services.ai_service.acompletion", AsyncMock(return_value=broken)),
+            patch("utils.proxy_manager.ProxyManager.litellm_env_context"),
+        ):
+            with pytest.raises(httpx.ReadTimeout) as exc_info:
+                await svc._chat_completion_litellm(
+                    messages=[{"role": "user", "content": "hi"}],
+                    on_chunk=lambda content, is_reasoning: None,
+                    response_format={"type": "json_object"},
+                )
+            assert "connection lost" in str(exc_info.value)
+        assert broken.aclose.await_count == 1
 
 
 class TestValidateAiAnalysisResponseContinued:

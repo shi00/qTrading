@@ -2,6 +2,8 @@
 P1-12: 测试 AI 服务多供应商 fallback 功能（L4: 手写 failover 循环 → litellm.Router）
 """
 
+import asyncio
+
 import pytest
 from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
@@ -38,6 +40,13 @@ def _cloud_ready_service() -> AIService:
 
 
 @contextmanager
+def _recording_proxy_context(record: list[bool]):
+    """记录进入次数的代理上下文替身（用于强断言真实进入 ``with``）。"""
+    record.append(True)
+    yield
+
+
+@contextmanager
 def _router_failover_env(service: AIService, router: Any):
     """为 _router_failover 测试搭建环境：门控链全部放行，注入假 Router。
 
@@ -55,6 +64,8 @@ def _router_failover_env(service: AIService, router: Any):
         stack.enter_context(patch("services.ai_service._ensure_litellm_loaded", return_value=True))
         stack.enter_context(patch("services.ai_service._ensure_router_loaded", return_value=True))
         stack.enter_context(patch("services.ai_service._litellm_router", router))
+        # 代理上下文不落真实 os.environ（断言进入与否由具体用例单独 patch）。
+        stack.enter_context(patch("utils.proxy_manager.ProxyManager.litellm_env_context"))
         # _record_cloud_egress 是 LiteLLMClient 的方法（self 为 client 实例），patch 类方法
         stack.enter_context(patch.object(LiteLLMClient, "_record_cloud_egress", egress))
         yield egress
@@ -147,6 +158,28 @@ class TestChatCompletionWithFailover:
         # primary 实际生效：仅入口审计一次（不补记）
         egress.assert_awaited_once()
         assert egress.await_args.kwargs["model"] == "deepseek/deepseek-v4-flash"
+
+    @pytest.mark.asyncio
+    async def test_router_call_enters_proxy_context(self):
+        """Router 调用必须挂 ProxyManager.litellm_env_context（与其余 4 处云端出口一致）。"""
+        service = _cloud_ready_service()
+        router = MagicMock()
+        router.acompletion = AsyncMock(
+            return_value=_ok_resp(
+                '{"score": 85, "recommendation": "buy"}',
+                model="deepseek/deepseek-v4-flash",
+            )
+        )
+        entered: list[bool] = []
+        with _router_failover_env(service, router):
+            with patch(
+                "utils.proxy_manager.ProxyManager.litellm_env_context",
+                new=lambda: _recording_proxy_context(entered),
+            ):
+                await service._chat_completion_with_failover(
+                    messages=[{"role": "user", "content": "test"}],
+                )
+        assert entered == [True]
 
     @pytest.mark.asyncio
     async def test_router_fallback_destination_audited(self):
@@ -1446,6 +1479,102 @@ class TestRouterFailoverStream:
         # （部分结果也是真实消费，SEC-03 不漏记）
         assert result["model"] == "qwen/qwen-max"
         assert egress.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_stream_interruption_partial_mode_closes_stream(self):
+        """json_mode=False 断流保留 partial 降级契约，且真实流经 finally 关闭（M17）。"""
+        service = _cloud_ready_service()
+        router = MagicMock()
+
+        class _BrokenStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield TestRouterFailoverStream._chunk(content="partial", model="qwen/qwen-max")
+                raise httpx.ReadTimeout("stream cut")
+
+        broken = _BrokenStream()
+        router.acompletion = AsyncMock(return_value=broken)
+        with _router_failover_env(service, router):
+            result = await service._chat_completion_with_failover(
+                messages=[{"role": "user", "content": "test"}],
+                on_chunk=lambda text, is_reasoning: None,
+                json_mode=False,
+            )
+        assert result["content"] == "partial"
+        assert broken.aclose.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stream_interruption_json_mode_reraises_without_sent_audit(self):
+        """json_mode=True 断流 → 重抛网络异常（落 failed，不落 sent），并关闭真实流。"""
+        service = _cloud_ready_service()
+        router = MagicMock()
+
+        class _BrokenStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield TestRouterFailoverStream._chunk(content="partial", model="qwen/qwen-max")
+                raise httpx.ReadTimeout("stream cut")
+
+        broken = _BrokenStream()
+        router.acompletion = AsyncMock(return_value=broken)
+        entered: list[bool] = []
+        with _router_failover_env(service, router) as egress:
+            with patch(
+                "utils.proxy_manager.ProxyManager.litellm_env_context",
+                new=lambda: _recording_proxy_context(entered),
+            ):
+                with pytest.raises(AIServiceUnavailableError) as exc_info:
+                    await service._chat_completion_with_failover(
+                        messages=[{"role": "user", "content": "test"}],
+                        on_chunk=lambda text, is_reasoning: None,
+                        json_mode=True,
+                    )
+        assert isinstance(exc_info.value.__cause__, httpx.ReadTimeout)
+        assert broken.aclose.await_count == 1
+        assert entered == [True]
+        egress.assert_awaited_once()
+        assert egress.await_args.kwargs["status"] == "failed"
+        assert egress.await_args.kwargs["error_category"] == "timeout"
+
+    @pytest.mark.asyncio
+    async def test_stream_cancellation_propagates_and_closes(self):
+        """流消费中取消 → R2 传播，且真实流被关闭。"""
+        service = _cloud_ready_service()
+        router = MagicMock()
+
+        class _CancelledStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield TestRouterFailoverStream._chunk(content="partial", model="qwen/qwen-max")
+                raise asyncio.CancelledError()
+
+        cancelled = _CancelledStream()
+        router.acompletion = AsyncMock(return_value=cancelled)
+        with _router_failover_env(service, router) as egress:
+            with pytest.raises(asyncio.CancelledError):
+                await service._chat_completion_with_failover(
+                    messages=[{"role": "user", "content": "test"}],
+                    on_chunk=lambda text, is_reasoning: None,
+                    json_mode=True,
+                )
+        assert cancelled.aclose.await_count == 1
+        egress.assert_awaited_once()
+        assert egress.await_args.kwargs["status"] == "cancelled"
 
     @pytest.mark.asyncio
     async def test_stream_reasoning_only_content_fills_content(self):
