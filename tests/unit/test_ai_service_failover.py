@@ -12,6 +12,7 @@ import httpx
 from core.errors import AIConfigError
 from services.ai_service import AIService, AIServiceUnavailableError
 from services.ai_service.litellm_client import LiteLLMClient
+from utils.llm_providers import AZURE_DEFAULT_API_VERSION
 
 pytestmark = pytest.mark.unit
 
@@ -453,7 +454,8 @@ class TestFailoverModelPropagation:
             return_value={"api_key": "sk-qwen-key", "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"},
         ):
             params_override = AIService._build_litellm_params(llm_config, messages, model_override="qwen/qwen-max")
-        assert params_override["model"] == "qwen/qwen-max"
+        # D06-03：qwen 的 litellm_prefix 为 openai，跨供应商候选必须重写前缀
+        assert params_override["model"] == "openai/qwen-max"
 
     @pytest.mark.asyncio
     async def test_model_override_none_uses_config_default(self):
@@ -639,7 +641,8 @@ class TestCrossProviderFailoverCredentials:
             return_value=mock_credential,
         ):
             params = AIService._build_litellm_params(llm_config, messages, model_override="qwen/qwen-max")
-        assert params["model"] == "qwen/qwen-max"
+        # D06-03：qwen → openai 前缀重写
+        assert params["model"] == "openai/qwen-max"
         assert params["api_key"] == "sk-qwen-from-credentials"
         assert params["api_base"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
 
@@ -809,9 +812,130 @@ class TestCrossProviderBaseUrlFallback:
             return_value=mock_credential,
         ):
             params = AIService._build_litellm_params(llm_config, messages, model_override="custom/my-model")
-        assert params["model"] == "custom/my-model"
+        # D06-03：custom 的 litellm_prefix 为 openai
+        assert params["model"] == "openai/my-model"
         # custom 供应商在 LLM_PROVIDERS 中 base_url 为空，不应设置 api_base
         assert "api_base" not in params
+
+
+class TestCrossProviderPrefixRewrite:
+    """D06-03: 跨供应商 failover 按目标供应商 litellm_prefix 重写模型前缀。"""
+
+    def _primary_config(self) -> dict:
+        return {
+            "provider": "deepseek",
+            "model": "deepseek-v4-flash",
+            "api_key": "sk-deepseek-key",
+            "base_url": "https://api.deepseek.com",
+        }
+
+    def test_qwen_prefix_rewritten_to_openai(self):
+        messages = [{"role": "user", "content": "test"}]
+        creds = {"qwen": {"api_key": "sk-qwen-key", "base_url": ""}}
+        params = AIService._build_litellm_params(
+            self._primary_config(),
+            messages,
+            model_override="qwen/qwen-max",
+            failover_credentials=creds,
+        )
+        assert params["model"] == "openai/qwen-max"
+        # 凭证无 base_url 时回退 LLM_PROVIDERS 默认端点
+        assert params["api_base"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+    def test_google_prefix_rewritten_to_gemini(self):
+        messages = [{"role": "user", "content": "test"}]
+        creds = {"google": {"api_key": "sk-google-key", "base_url": ""}}
+        params = AIService._build_litellm_params(
+            self._primary_config(),
+            messages,
+            model_override="google/gemini-2.5-flash",
+            failover_credentials=creds,
+        )
+        assert params["model"] == "gemini/gemini-2.5-flash"
+        assert params["api_base"] == "https://generativelanguage.googleapis.com/v1beta"
+
+    def test_cross_provider_azure_builds_endpoint_and_default_api_version(self):
+        messages = [{"role": "user", "content": "test"}]
+        creds = {"azure": {"api_key": "sk-azure-key", "base_url": "https://backup.openai.azure.com"}}
+        params = AIService._build_litellm_params(
+            self._primary_config(),
+            messages,
+            model_override="azure/deploy-backup",
+            failover_credentials=creds,
+        )
+        assert params["model"] == "azure/deploy-backup"
+        assert params["api_base"] == "https://backup.openai.azure.com"
+        # 凭证未声明 api_version 时使用默认版本
+        assert params["api_version"] == AZURE_DEFAULT_API_VERSION
+
+    def test_cross_provider_azure_prefers_resource_name_and_keeps_version(self):
+        messages = [{"role": "user", "content": "test"}]
+        creds = {
+            "azure": {
+                "api_key": "sk-azure-key",
+                "azure_resource_name": "backup-resource",
+                "api_version": "2024-06-01",
+            }
+        }
+        params = AIService._build_litellm_params(
+            self._primary_config(),
+            messages,
+            model_override="azure/deploy-backup",
+            failover_credentials=creds,
+        )
+        assert params["model"] == "azure/deploy-backup"
+        assert params["api_base"] == "https://backup-resource.openai.azure.com"
+        assert params["api_version"] == "2024-06-01"
+
+    def test_same_provider_prefixed_model_uses_primary_credentials(self):
+        """同供应商 failover（qwen 主供应商）同样按 litellm_prefix 重写。"""
+        llm_config = {
+            "provider": "qwen",
+            "model": "qwen-max",
+            "api_key": "sk-qwen-primary",
+            "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        }
+        params = AIService._build_litellm_params(
+            llm_config,
+            [{"role": "user", "content": "test"}],
+            model_override="qwen/qwen-plus",
+        )
+        assert params["model"] == "openai/qwen-plus"
+        assert params["api_key"] == "sk-qwen-primary"
+        assert params["api_base"] == "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+    def test_same_provider_azure_prefixed_model_keeps_version(self):
+        """同供应商 Azure failover 复用主配置 endpoint 与 api_version。"""
+        llm_config = {
+            "provider": "azure",
+            "model": "deploy-primary",
+            "api_key": "sk-azure-primary",
+            "azure_resource_name": "primary-resource",
+            "api_version": "2024-02-01",
+            "base_url": "",
+        }
+        params = AIService._build_litellm_params(
+            llm_config,
+            [{"role": "user", "content": "test"}],
+            model_override="azure/deploy-second",
+        )
+        assert params["model"] == "azure/deploy-second"
+        assert params["api_base"] == "https://primary-resource.openai.azure.com"
+        assert params["api_version"] == "2024-02-01"
+
+    def test_unregistered_prefix_raw_model_preserved(self):
+        """custom 供应商下含 "/" 的原始模型 id（前缀非注册供应商）保持原样透传。"""
+        llm_config = {
+            "provider": "custom",
+            "model": "deepseek-ai/DeepSeek-V3",
+            "api_key": "sk-custom-key",
+            "base_url": "https://api.siliconflow.cn/v1",
+        }
+        params = AIService._build_litellm_params(
+            llm_config,
+            [{"role": "user", "content": "test"}],
+        )
+        assert params["model"] == "deepseek-ai/DeepSeek-V3"
 
 
 class TestUnifiedFailoverErrorClassification:
@@ -975,6 +1099,59 @@ class TestBuildRouterModelList:
         model_list, excluded = build_router_model_list(failover)
         assert excluded == []
         assert model_list[0]["litellm_params"]["model"] == "deepseek/deepseek-v4-flash"
+
+    def test_primary_azure_passes_through_api_version(self):
+        """D06-03: primary 候选已解析的 api_version 必须进入 Router litellm_params。"""
+        from services.ai_service.litellm_client import build_router_model_list
+
+        failover = {
+            "primary": "azure/deploy-primary",
+            "fallbacks": [],
+            "primary_config": {
+                "provider": "azure",
+                "model": "deploy-primary",
+                "api_key": "sk-azure-primary",
+                "azure_resource_name": "primary-resource",
+                "api_version": "2024-02-01",
+                "base_url": "",
+            },
+        }
+        model_list, excluded = build_router_model_list(failover)
+        assert excluded == []
+        params = model_list[0]["litellm_params"]
+        assert params["model"] == "azure/deploy-primary"
+        assert params["api_base"] == "https://primary-resource.openai.azure.com"
+        assert params["api_version"] == "2024-02-01"
+
+    def test_azure_fallback_passes_through_api_version(self):
+        """D06-03: fallback 候选的 api_version 同样透传，不被构造逻辑丢弃。"""
+        from services.ai_service.litellm_client import build_router_model_list
+
+        failover = {
+            "primary": "deepseek/deepseek-v4-flash",
+            "fallbacks": ["azure/deploy-backup"],
+            "primary_config": self._primary_cfg(),
+        }
+        creds = {
+            "azure": {
+                "api_key": "sk-azure-backup",
+                "base_url": "https://backup.openai.azure.com",
+                "api_version": "2024-06-01",
+            }
+        }
+        model_list, excluded = build_router_model_list(failover, failover_credentials=creds)
+        assert excluded == []
+        fb = model_list[1]["litellm_params"]
+        assert fb["model"] == "azure/deploy-backup"
+        assert fb["api_base"] == "https://backup.openai.azure.com"
+        assert fb["api_version"] == "2024-06-01"
+
+    def test_non_azure_candidate_has_no_api_version_key(self):
+        from services.ai_service.litellm_client import build_router_model_list
+
+        failover = {"primary": "deepseek/deepseek-v4-flash", "fallbacks": [], "primary_config": self._primary_cfg()}
+        model_list, _ = build_router_model_list(failover)
+        assert "api_version" not in model_list[0]["litellm_params"]
 
 
 class TestCrossProviderFailoverLogWording:
