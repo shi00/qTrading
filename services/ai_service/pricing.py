@@ -25,6 +25,7 @@ from __future__ import annotations
 from datetime import date
 
 import logging
+import math
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,9 @@ def _get_usd_to_cny_rate() -> float:
         from utils.config_handler import ConfigHandler  # lazy-import: services 可依赖 utils
 
         rate = ConfigHandler.get_setting(_USD_TO_CNY_RATE_KEY)
-        if isinstance(rate, (int, float)) and rate > 0:
+        # D06-11：bool 是 int 子类（True > 0 会产出错误汇率 1.0），非有限值（inf/nan）
+        # 会透传为 inf 成本；二者均视为非法配置，回退默认汇率。
+        if not isinstance(rate, bool) and isinstance(rate, (int, float)) and math.isfinite(rate) and rate > 0:
             return float(rate)
     except Exception as e:
         # 配置读取/校验失败回退默认汇率（降级不阻断成本估算）；日志记录异常类型（R2 AST
@@ -70,8 +73,9 @@ def estimate_cost(
         output_tokens: completion 侧 token 数。
 
     Returns:
-        估算成本（元）。模型不在 litellm 价格表（cost_per_token 抛异常）或 token 数为负时
-        返回 None（不猜价格，成本未知）；免费模型返回 0.0（非 None，属已计价）。
+        估算成本（元）。模型不在 litellm 价格表（cost_per_token 抛异常）、token 数为负，
+        或换算后成本为非有限/负值时返回 None（不猜价格，成本未知）；免费模型返回 0.0
+        （非 None，属已计价）。
 
     Raises:
         无。纯函数，非 None 返回时调用方可直接使用。
@@ -113,4 +117,7 @@ def estimate_cost(
         return None
 
     cost = (in_usd + out_usd) * _get_usd_to_cny_rate()
+    # D06-11：非有限/负成本属异常数值，返回 None（成本未知），不把异常透出为可信成本。
+    if not math.isfinite(cost) or cost < 0:
+        return None
     return round(cost, 4)

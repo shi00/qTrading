@@ -1047,8 +1047,10 @@ class LocalModelManager:
                     timeout_val,
                     elapsed,
                 )
-                # F4-S-1: offload 到线程池避免阻塞事件循环 (R16)
-                await ThreadPoolManager().run_async(TaskType.IO, self._shutdown_worker)
+                # F4-S-1: offload 到线程池避免阻塞事件循环 (R16)；D06-11: 超时后 worker
+                # 可能仍阻塞于 C++ 推理，sentinel 无法及时处理，force=True 直接 terminate，
+                # 避免在 _worker_lock 内空等 2s sentinel + 5s join。
+                await ThreadPoolManager().run_async(TaskType.IO, lambda: self._shutdown_worker(force=True))
                 raise LocalInferenceTimeoutError(
                     f"Local inference timed out ({timeout_val}s). Worker terminated, will restart on next call.",
                 ) from te
@@ -1507,12 +1509,15 @@ class LocalModelManager:
             force: True 时强制 terminate 而非等待优雅关闭（关机路径使用）。
         """
         self._cancel_event.set()
-        self._shutdown_worker(force=force)
-        self._model_path = ""
-        self._model_sha256 = ""
-        self._model_stat = (0, 0)
-        self._last_config = {}
-        self._pending_identity = None  # F25: 卸载后不残留暂存身份
+        # D06-11: 在生命周期锁内 shutdown 并原子清空元数据——与并发 _ensure_worker_impl
+        # （同持 _worker_lock）互斥，避免 shutdown 释放锁后、元数据重置前被新加载覆写。
+        with self._worker_lock:
+            self._shutdown_worker_locked(force=force)
+            self._model_path = ""
+            self._model_sha256 = ""
+            self._model_stat = (0, 0)
+            self._last_config = {}
+            self._pending_identity = None  # F25: 卸载后不残留暂存身份
         logger.info("[LocalModel] Model unloaded (worker terminated).")
 
     def commit_verification(self):
