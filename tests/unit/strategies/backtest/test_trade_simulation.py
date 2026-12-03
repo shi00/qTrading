@@ -1934,3 +1934,80 @@ class TestCashReserveAndSlotGuard:
         assert sim.trades_list == []
         assert len(sim.positions) == 2
         assert {r["ts_code"] for r in sim.skipped_list if r["reason"] == "position_slots_exhausted"} == set(targets)
+
+    def test_slot_pruning_excludes_unfillable_targets_from_scale(self) -> None:
+        """D05-02：旧仓冻结只剩 2 槽时，缩放分母不含必然超槽位的候选。
+
+        max_position_count=10、8 只冻结旧仓、10 只新信号（各 9 万）、预算 18 万：
+        修复前把 10 只都计入分母（90 万）→ scale=0.2，每只仅 1.8 万；
+        修复后分母只取前 2 只可新开仓标的（18 万）→ scale=1.0，前 2 只各约 9 万建仓。
+        """
+        sim = self._simulator(max_position_count=10)
+        sim.cash = 180_000.0
+        for i in range(1, 9):
+            self._add_pos(sim, f"0000{i:02d}.SZ", 100, 10.0)
+        targets = {f"6001{i:02d}.SH": 90_000.0 for i in range(10)}
+        quotes = {code: self._quote(code) for code in targets}
+        signal_order = list(targets)
+
+        sim._buy_to_target(date(2024, 1, 8), targets, quotes, budget=180_000.0, signal_order=signal_order)
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert {t["ts_code"] for t in buys} == set(signal_order[:2])
+        # 每只接近 9 万（而非修复前的 1.8 万）；含费用时第二只可能少买一手
+        assert all(t["gross_amount"] > 80_000.0 for t in buys)
+        assert sum(t["gross_amount"] for t in buys) > 170_000.0
+        # 超槽位的后 8 只仍留痕
+        exhausted = {r["ts_code"] for r in sim.skipped_list if r["reason"] == "position_slots_exhausted"}
+        assert exhausted == set(signal_order[2:])
+        assert len(sim.positions) == 10
+
+    def test_up_limit_candidate_slot_is_backfilled_from_executable_set(self) -> None:
+        """D05-02：首只新信号涨停跳过时，第 3 只仍可顺延占用槽位并按满额建仓。
+
+        8 只冻结旧仓 + 2 槽位 + 10 只新信号、预算 18 万；第 1 只涨停。预筛把它排除出
+        分母后，取第 2、3 只可执行标的（18 万）→ scale=1.0；主遍跳过第 1 只后，
+        第 2、3 只各约 9 万成交（顺延语义未被静态裁剪破坏）。
+        """
+        sim = self._simulator(max_position_count=10)
+        sim.cash = 180_000.0
+        for i in range(1, 9):
+            self._add_pos(sim, f"0000{i:02d}.SZ", 100, 10.0)
+        targets = {f"6001{i:02d}.SH": 90_000.0 for i in range(10)}
+        quotes = {code: self._quote(code) for code in targets}
+        signal_order = list(targets)
+        limit_code = signal_order[0]
+        quotes[limit_code] = quotes[limit_code].with_columns(pl.lit(10.0).alias("limit_up_price"))
+
+        sim._buy_to_target(date(2024, 1, 8), targets, quotes, budget=180_000.0, signal_order=signal_order)
+
+        assert any(r["ts_code"] == limit_code and r["reason"] == "up_limit" for r in sim.skipped_list)
+        buys = {t["ts_code"]: t for t in sim.trades_list if t["action"] == "buy"}
+        assert set(buys) == set(signal_order[1:3])
+        assert all(t["gross_amount"] > 80_000.0 for t in buys.values())
+
+    def test_malformed_limit_price_on_over_slot_candidate_does_not_abort(self) -> None:
+        """D05-02：预筛检查全部候选；超槽位候选的畸形 limit_up_price 不得中断整轮调仓。
+
+        修复前超槽位候选在读取涨跌停价前就被槽位判定跳过；预筛提前读取后必须
+        容错（按 invalid_price 跳过），不能因一只坏元数据拖垮正常标的的买入。
+        """
+        sim = self._simulator(max_position_count=3)
+        self._add_pos(sim, "000001.SZ", 100, 10.0)
+        self._add_pos(sim, "000002.SZ", 100, 10.0)  # 2 只旧仓 → 仅剩 1 槽
+        sim.cash = 100_000.0
+        targets = {"000003.SZ": 10_000.0, "000004.SZ": 10_000.0}
+        quotes = {code: self._quote(code) for code in targets}
+        quotes["000004.SZ"] = quotes["000004.SZ"].with_columns(pl.lit("bad").alias("limit_up_price"))
+
+        sim._buy_to_target(
+            date(2024, 1, 8),
+            targets,
+            quotes,
+            budget=100_000.0,
+            signal_order=["000003.SZ", "000004.SZ"],
+        )
+
+        # 000003 正常成交；000004 超槽位被跳过；全程不抛异常
+        assert {t["ts_code"] for t in sim.trades_list if t["action"] == "buy"} == {"000003.SZ"}
+        assert any(r["ts_code"] == "000004.SZ" and r["reason"] == "position_slots_exhausted" for r in sim.skipped_list)
