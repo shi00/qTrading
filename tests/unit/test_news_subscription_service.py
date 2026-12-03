@@ -475,6 +475,68 @@ class TestStartStop:
         assert svc._processing_task is None
         assert svc._last_news_time is None
 
+    # ------------------------------------------------------------------
+    # D06-04/R11: stop()/stop_async() 解绑 loop-local 队列
+    # ------------------------------------------------------------------
+
+    @pytest.mark.asyncio
+    async def test_stop_then_start_uses_new_queue(self, svc):
+        """stop() 快照后必须解绑 loop-local 队列，stop() → start() 不得复用同一队列。
+
+        复用同一队列会让旧 `_finalize_stop` 与新 `_processing_loop` 并发消费，
+        造成重复消费/消息丢失。
+        """
+        await svc.start()
+        old_queue = svc.processing_queue
+        assert isinstance(old_queue, asyncio.Queue)
+
+        svc.stop()
+        await asyncio.sleep(0)
+
+        await svc.start()
+        new_queue = svc.processing_queue
+        assert isinstance(new_queue, asyncio.Queue)
+        assert new_queue is not old_queue
+        await svc.stop_async(drain_timeout=0.2)
+
+    @pytest.mark.asyncio
+    async def test_stop_async_then_start_uses_new_queue(self, svc):
+        """stop_async() 清理末尾必须解绑 loop-local 队列，重启获得全新队列。"""
+        await svc.start()
+        old_queue = svc.processing_queue
+        assert isinstance(old_queue, asyncio.Queue)
+
+        await svc.stop_async(drain_timeout=0.2)
+        assert svc.processing_queue is None
+
+        await svc.start()
+        new_queue = svc.processing_queue
+        assert isinstance(new_queue, asyncio.Queue)
+        assert new_queue is not old_queue
+        await svc.stop_async(drain_timeout=0.2)
+
+    @pytest.mark.asyncio
+    async def test_stop_async_drain_timeout_then_restart_not_blocked(self, svc):
+        """drain 超时残留未完成条目后重启：新会话不得继承旧队列的 unfinished_tasks。"""
+        svc._running = True
+        svc._queue_active = True
+        old_queue = svc.processing_queue
+        assert isinstance(old_queue, asyncio.Queue)
+        old_queue.put_nowait({"content": "stuck"})
+
+        # 无 consumer，join 超时，旧队列残留 unfinished_tasks=1
+        await svc.stop_async(drain_timeout=0.05)
+        assert old_queue.qsize() == 1
+
+        await svc.start()
+        new_queue = svc.processing_queue
+        assert isinstance(new_queue, asyncio.Queue)
+        assert new_queue is not old_queue
+        assert new_queue.qsize() == 0
+
+        # 若继承脏队列，第二次 stop_async 的 join 会等到超时
+        await asyncio.wait_for(svc.stop_async(drain_timeout=0.2), timeout=1.0)
+
 
 # ---------------------------------------------------------------------------
 # _poll_loop / _safe_fetch_task

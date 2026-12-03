@@ -512,6 +512,12 @@ class NewsSubscriptionService:
         self._news_window_oldest_covered = None
         self._news_window_missing_before = None
 
+        # D06-04/R11：解绑 loop-local 队列与写锁。drain 超时后旧队列可能残留
+        # unfinished_tasks，若不复用隔离，下次 start() 会拿到同一脏队列并使后续
+        # stop_async() 的 join() 等不到 task_done。
+        del_loop_local("news_processing_queue")
+        del_loop_local("news_queue_put_lock")
+
         logger.info("[NewsService] Stopped news polling service (async graceful)")
 
     async def _cancel_and_wait(self, task: typing.Any, timeout: float) -> None:
@@ -627,6 +633,13 @@ class NewsSubscriptionService:
         self._poll_task = None
         self._current_fetch_task = None
         self._processing_task = None
+
+        # D06-04/R11：快照后立即解绑 loop-local 队列与写锁。延迟清理只持有旧
+        # queue 快照（旧 _processing_loop 也在启动时快照了队列），故解绑不破坏
+        # 其 drain 隔离语义；stop() → start() 时 start() 经 get_loop_local 获得
+        # 全新队列，避免新旧 _processing_loop 并发消费同一队列。
+        del_loop_local("news_processing_queue")
+        del_loop_local("news_queue_put_lock")
 
         # fetch 立即取消（止损）；其余交给延迟清理
         if fetch_task is not None and not fetch_task.done():
