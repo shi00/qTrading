@@ -1,12 +1,14 @@
 import datetime
 import logging
 import math
+import typing
 
 import pandas as pd
 import polars as pl
 
 from data.constants import SENTIMENT_INDEX_NAMES, SENTIMENT_INDICES
 from data.persistence.quality_gate import QualityGateError, QualityTier, require_quality
+from strategies.ai_context.common import _finite_float
 from strategies.ai_mixin import AIStrategyMixin, PreFetchedContext
 from strategies.base_strategy import BaseStrategy, register_strategy
 from strategies.utils import StrategyContext, filter_exclude_delisting, filter_exclude_st
@@ -23,6 +25,19 @@ logger = logging.getLogger(__name__)
 # MAJOR-02: 取数窗口须与过滤门槛 day_count >= rsi_period * 5 保持一致，否则高周期档位
 # （rsi_period >= 25，滑块 max=30）恒返回空集。窗口 = max(基线下限, period*5 + 停牌缓冲)。
 _RSI_HISTORY_BUFFER_DAYS = 10
+
+
+def _normalize_industry(value: typing.Any) -> str:
+    """将申万行业值归一为展示文本；``None`` / ``NaN`` / 空白串统一为「未知」(D04-08/R21)。"""
+    if value is None:
+        return "未知"
+    try:
+        if pd.isna(value):
+            return "未知"
+    except (TypeError, ValueError):
+        pass
+    text = str(value).strip()
+    return text or "未知"
 
 
 def _qfq_vol_expr() -> pl.Expr:
@@ -559,7 +574,7 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
                                 )
                                 continue
 
-                            pct_chg = current_row["pct_chg"].iloc[0] if "pct_chg" in current_row.columns else 0
+                            pct_chg = current_row["pct_chg"].iloc[0] if "pct_chg" in current_row.columns else None
 
                             ma20 = None
                             trend = "未知"
@@ -575,7 +590,9 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
                                         trend = "震荡整理"
 
                             market_context[idx_code] = {
-                                "pct_chg": pct_chg if not pd.isna(pct_chg) else 0,
+                                # D04-08(R21)：缺失/非有限涨跌幅保留 None，渲染阶段输出 N/A，
+                                # 不回填 0（否则伪装成「平盘」）。
+                                "pct_chg": _finite_float(pct_chg),
                                 "ma20": ma20,
                                 "trend": trend,
                             }
@@ -673,18 +690,20 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
             (text, is_valid)：始终返回 is_valid=True，因为即使无数据也展示行业信息。
         """
         sector_stats = prefetched.sector_stats
-        industry = row.get("industry_sw_l2", "")
+        # D04-08(R21)：None/NaN/空白串统一归一为「未知」，避免输出 "行业统计: nan"。
+        industry = _normalize_industry(row.get("industry_sw_l2"))
 
         if not sector_stats or industry not in sector_stats:
-            return (f"行业统计: {industry or '未知'} (暂无数据)", True)
+            return (f"行业统计: {industry} (暂无数据)", True)
 
         stats = sector_stats[industry]
         parts = [f"行业: {industry}"]
         parts.append(f"行业内股票数: {stats.get('count', 0)}")
         parts.append(f"上涨家数: {stats.get('up_count', 0)}")
         parts.append(f"下跌家数: {stats.get('down_count', 0)}")
-        avg_pct = stats.get("avg_pct_chg") or 0
-        parts.append(f"平均涨跌幅: {avg_pct:.2f}%")
+        # D04-08(R21)：平均涨跌幅缺失/非有限保留 None，渲染为 N/A，不回填 0.00%。
+        avg_pct = _finite_float(stats.get("avg_pct_chg"))
+        parts.append(f"平均涨跌幅: {avg_pct:.2f}%" if avg_pct is not None else "平均涨跌幅: N/A")
 
         return ("\n".join(parts), True)
 
@@ -712,9 +731,13 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
                 continue
 
             name = index_names.get(idx_code, idx_code)
-            pct_chg = data.get("pct_chg") or 0
+            pct_chg = _finite_float(data.get("pct_chg"))
             trend = data.get("trend", "未知")
 
+            if pct_chg is None:
+                # D04-08(R21)：涨跌幅缺失/非有限时输出 N/A，不得伪装成「+0.00% (平盘)」。
+                parts.append(f"{name}: N/A ({trend})")
+                continue
             direction = "上涨" if pct_chg > 0 else "下跌" if pct_chg < 0 else "平盘"
             parts.append(f"{name}: {pct_chg:+.2f}% ({direction}, {trend})")
 

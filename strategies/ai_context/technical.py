@@ -7,6 +7,7 @@ import logging
 import pandas as pd
 
 from core.i18n import I18n
+from strategies.ai_context.common import _finite_float
 from utils.error_classifier import classify_severity
 from utils.technical_analysis import TechnicalAnalysis
 
@@ -106,15 +107,19 @@ def _compute_technical_structure(history_df, vol_ratio_threshold: float = 1.7) -
         # 5-day Price Trend
         if len(df) >= 5:
             price_5d_ago = close.iloc[-5]
-            # F4-ST-003: NaN 防御，避免输出 "nan%" 到 AI prompt
-            if price_5d_ago != 0 and not pd.isna(price_5d_ago) and not pd.isna(current_price):
-                pct_5d = ((current_price - price_5d_ago) / price_5d_ago) * 100
+            # F4-ST-003 / D04-08(R21): NaN/非有限防御，缺失保留 None 并渲染 N/A，
+            # 不回填 0.0（否则会把缺失伪装成「5 日持平」）。
+            base_price = _finite_float(price_5d_ago)
+            latest_price = _finite_float(current_price)
+            if base_price is not None and base_price != 0 and latest_price is not None:
+                pct_5d = ((latest_price - base_price) / base_price) * 100
             else:
-                pct_5d = 0.0
+                pct_5d = None
+            pct_5d_text = f"{pct_5d:+.1f}%" if pct_5d is not None else "N/A"
             # F4-ST-003: 过滤 NaN closes 避免 "nan" 出现在 close 序列
             closes_5d = ", ".join([f"{c:.2f}" for c in close.tail(5).tolist() if not pd.isna(c)])
             result["price_trend_5d"] = (
-                f"{I18n.get('ai_price_trend_5d')} {pct_5d:+.1f}% ({I18n.get('ai_close_series')}: {closes_5d})"
+                f"{I18n.get('ai_price_trend_5d')} {pct_5d_text} ({I18n.get('ai_close_series')}: {closes_5d})"
             )
         else:
             result["price_trend_5d"] = I18n.get("ai_data_insufficient")

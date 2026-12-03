@@ -9,6 +9,7 @@ import math
 import pandas as pd
 
 from core.i18n import I18n
+from strategies.ai_context.common import _finite_float
 from utils.limit_status import classify_limit_status, get_limit_pct
 from utils.qfq import qfq_ratio_series
 from utils.sanitizers import DataSanitizer
@@ -212,14 +213,24 @@ def _build_history_text(
         has_pct_chg = "pct_chg" in df.columns
 
         # 2. Trend & Swing Factors (with division-by-zero guards)
-        # F8(M17)：current_close 为 NaN 时 f"{nan:+.2f}%" 输出 "+nan%"（首值/5日前值
-        # NaN 已由 `> 0` 拦截），显式 notna 拦截后降级 0.0（与 consec 的 NaN→0 口径一致）。
+        # F8(M17) / D04-08(R21)：current_close 为 NaN 时 f"{nan:+.2f}%" 输出 "+nan%"；
+        # 缺失或非有限（NaN/±inf）一律保留 None，渲染阶段输出 N/A，不得回填 0.0
+        # 伪装成「持平」。
         first_close = close.iloc[0]
         fifth_ago_close = close.iloc[-5]
         current_close = close.iloc[-1]
-        pct_all = ((current_close / first_close) - 1) * 100 if first_close > 0 and pd.notna(current_close) else 0.0
+        first_valid = _finite_float(first_close)
+        fifth_valid = _finite_float(fifth_ago_close)
+        current_valid = _finite_float(current_close)
+        pct_all = (
+            ((current_valid / first_valid) - 1) * 100
+            if first_valid is not None and first_valid > 0 and current_valid is not None
+            else None
+        )
         pct_5d = (
-            ((current_close / fifth_ago_close) - 1) * 100 if fifth_ago_close > 0 and pd.notna(current_close) else 0.0
+            ((current_valid / fifth_valid) - 1) * 100
+            if fifth_valid is not None and fifth_valid > 0 and current_valid is not None
+            else None
         )
 
         # 20-Day MA Bias
@@ -286,6 +297,10 @@ def _build_history_text(
                 ratio=f"{vol_ratio_5d:.2f}",
             )
 
+        # D04-08(R21)：缺失/非有限收益保留 None，渲染为 N/A，不伪装成 +0.00%。
+        pct_all_text = f"{pct_all:+.2f}%" if pct_all is not None else "N/A"
+        pct_5d_text = f"{pct_5d:+.2f}%" if pct_5d is not None else "N/A"
+
         lines = [
             I18n.get(
                 "ai_macro_cycle_header", title=I18n.get("ai_macro_cycle"), baseline=I18n.get("ai_config_baseline")
@@ -298,8 +313,8 @@ def _build_history_text(
                 days=len(df),
                 unit=I18n.get("ai_trading_days"),
             ),
-            f"- {I18n.get('ai_volatility')}: {I18n.get('ai_total_return')} {pct_all:+.2f}%，{I18n.get('ai_max_drawdown')} {mdd:.2f}%。",
-            f"- {I18n.get('ai_short_momentum')}: {I18n.get('ai_5d_return')} {pct_5d:+.2f}%，{I18n.get('ai_current')} {consec_str}。",
+            f"- {I18n.get('ai_volatility')}: {I18n.get('ai_total_return')} {pct_all_text}，{I18n.get('ai_max_drawdown')} {mdd:.2f}%。",
+            f"- {I18n.get('ai_short_momentum')}: {I18n.get('ai_5d_return')} {pct_5d_text}，{I18n.get('ai_current')} {consec_str}。",
             f"- {I18n.get('ai_ma20_bias')}: {bias_str}。",
             "",
             I18n.get("ai_section_wrapper", title=I18n.get("ai_volume_price")),

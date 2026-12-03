@@ -2,9 +2,25 @@
 
 from __future__ import annotations
 
+import math
 import typing
 
 import pandas as pd
+
+
+def _finite_float(value: typing.Any) -> float | None:
+    """将数值归一为有限 ``float``；缺失/非有限/不可转换一律返回 ``None``（R21）。
+
+    供 AI 上下文渲染统一处理 ``None`` / ``NaN`` / ``±inf`` / ``pd.NA``，避免
+    ``f"{nan:+.2f}%"`` 输出 ``"nan%"``，也避免把缺失回填成业务合法的 ``0.0``。
+    """
+    if value is None:
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
 
 
 def _build_stale_section(
