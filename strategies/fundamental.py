@@ -118,15 +118,23 @@ class ValueStrategy(PolarsBaseStrategy):
         pe = fv(row.get("pe_ttm"))
         pb = fv(row.get("pb"))
         dv = fv(row.get("dv_ttm"))
-        roe = fv(row.get("roe"))
+        # CRIT-01/D04-12: 展示年化 ROE 并标注报告期，避免一季报累计口径（约全年 1/4）
+        # 被 AI 误读为盈利能力恶化（与 Growth/CashFlow 同口径）。
+        roe = fv(row.get("roe_annualized"))
         debt = fv(row.get("debt_to_assets"))
+        period = row.get("fin_end_date")
+        period_text = str(period) if period is not None and not pd.isnull(period) else "N/A"
         return (
             f"该股票由价值投资策略筛选，满足低估值+高分红条件。\n"
-            f"PE(TTM)={pe}, PB={pb}, 股息率(TTM)={dv}%, ROE={roe}%, 资产负债率={debt}%\n"
+            f"PE(TTM)={pe}, PB={pb}, 股息率(TTM)={dv}%, 年化ROE={roe}%(报告期={period_text}), 资产负债率={debt}%\n"
             f"请通过 ROE 水平代理评估护城河厚度；通过资产负债率结合 PB 评估是否存在高杠杆换取的虚假繁荣。\n"
             f"如果 ROE 方差较大但当前 PE 极低，请定性为'周期股'而非'价值股'；\n"
             f"如果不仅高股息且 PB<1，研判是否存在'价值陷阱'的财务特征（如经营现金流/净利润 < 1）。"
         )
+
+    def _preprocess_lf(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
+        """CRIT-01: 注入年化 ROE 派生列，供 get_ai_context 展示报告期可比口径。"""
+        return _ensure_annualized_roe(lf)
 
     def _filter_logic(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
         p = context.get("params", {})
@@ -147,6 +155,19 @@ class ValueStrategy(PolarsBaseStrategy):
         )
 
     attribution_enabled = True  # UX-04
+
+    def declared_conditions(self, context) -> tuple[FilterCondition, ...]:
+        """SC-07/D04-12: 空集归因——声明 _filter_logic 的参数条件，供逐条件回溯。"""
+        p = context.get("params", {})
+        pe_min = float(p.get("pe_min", 5))
+        pe_max = float(p.get("pe_max", 20))
+        pb_max = float(p.get("pb_max", 3))
+        dv_min = float(p.get("dv_min", 2))
+        return (
+            FilterCondition("pe_ttm", "between", (pe_min, pe_max)),
+            FilterCondition("pb", "between", (0.0, pb_max)),
+            FilterCondition("dv_ttm", "gt", dv_min),
+        )
 
     def build_attribution(self, row: dict, total_candidates: int, context) -> FilterAttribution:
         p = context.get("params", {})
@@ -332,14 +353,21 @@ class DividendStrategy(PolarsBaseStrategy):
         dv = fv(row.get("dv_ttm"))
         pe = fv(row.get("pe_ttm"))
         or_yoy = fv(row.get("or_yoy"))
-        roe = fv(row.get("roe"))
+        # CRIT-01/D04-12: 展示年化 ROE 并标注报告期，避免一季报累计口径被误读为恶化。
+        roe = fv(row.get("roe_annualized"))
+        period = row.get("fin_end_date")
+        period_text = str(period) if period is not None and not pd.isnull(period) else "N/A"
         return (
             f"该股票由高股息策略筛选，以持续高分红为核心筛选条件。\n"
-            f"股息率(TTM)={dv}%, PE(TTM)={pe}, 营收YOY={or_yoy}%, ROE={roe}%\n"
+            f"股息率(TTM)={dv}%, PE(TTM)={pe}, 营收YOY={or_yoy}%, 年化ROE={roe}%(报告期={period_text})\n"
             f"请判断分红的底气（自由现金流vs变卖资产）和分红的意愿（历史稳定性）。\n"
             f"严查'假高息'：如果当前超高股息率是由近一年股价暴跌被动造成的，\n"
             f"且最新财报显示 ROE 和营收增速均恶化，请直接判定为雷区并 reject。"
         )
+
+    def _preprocess_lf(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
+        """CRIT-01: 注入年化 ROE 派生列，供 get_ai_context 展示报告期可比口径。"""
+        return _ensure_annualized_roe(lf)
 
     def _filter_logic(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
         p = context.get("params", {})
@@ -358,12 +386,35 @@ class DividendStrategy(PolarsBaseStrategy):
 
     attribution_enabled = True  # UX-04
 
+    def declared_conditions(self, context) -> tuple[FilterCondition, ...]:
+        """SC-07/D04-12: 空集归因——声明 _filter_logic 的硬条件（含 SC-02 假高息防护）。
+
+        注：``roe``/``or_yoy`` 防护为 null 放行语义（财报缺失不剔除，R21 精神），
+        ``FilterCondition`` 无法表达「null 或 >阈值」；当全部候选两列均为 null 时
+        本诊断可能把空集归因到该条件，属已知近似（null 行实际不会被该条件排除）。
+        """
+        p = context.get("params", {})
+        dv_min = float(p.get("dv_min", 4))
+        return (
+            FilterCondition("dv_ttm", "gt", dv_min),
+            FilterCondition("roe", "gt", 0.0),
+            FilterCondition("or_yoy", "gt", -20.0),
+        )
+
     def build_attribution(self, row: dict, total_candidates: int, context) -> FilterAttribution:
         p = context.get("params", {})
         dv_min = p.get("dv_min", 4)
-        conditions = (FilterCondition("dv_ttm", "gt", float(dv_min), fnum(row.get("dv_ttm"))),)
+        conditions = [FilterCondition("dv_ttm", "gt", float(dv_min), fnum(row.get("dv_ttm")))]
+        # D04-12: SC-02 假高息防护亦实际参与筛选，归因须补齐；仅在实际值非空时声明，
+        # 避免对 null 放行行渲染「ROE > 0」通过的误导条件（R21）。
+        roe_actual = fnum(row.get("roe"))
+        if roe_actual is not None:
+            conditions.append(FilterCondition("roe", "gt", 0.0, roe_actual))
+        or_yoy_actual = fnum(row.get("or_yoy"))
+        if or_yoy_actual is not None:
+            conditions.append(FilterCondition("or_yoy", "gt", -20.0, or_yoy_actual))
         return FilterAttribution(
-            conditions=conditions,
+            conditions=tuple(conditions),
             rank=RankAttribution(field="dv_ttm", value=fnum(row.get("dv_ttm")), total=total_candidates),
         )
 
@@ -436,6 +487,16 @@ class CashFlowStrategy(PolarsBaseStrategy):
         return result_lf
 
     attribution_enabled = True  # UX-04
+
+    def declared_conditions(self, context) -> tuple[FilterCondition, ...]:
+        """SC-07/D04-12: 空集归因——声明 _filter_logic 的负债率与年化 ROE 条件。"""
+        p = context.get("params", {})
+        debt_max = float(p.get("debt_max", 50))
+        roe_min = float(p.get("roe_min", 10))
+        return (
+            FilterCondition("debt_to_assets", "lt", debt_max),
+            FilterCondition("roe_annualized", "gt", roe_min),
+        )
 
     def build_attribution(self, row: dict, total_candidates: int, context) -> FilterAttribution:
         p = context.get("params", {})

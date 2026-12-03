@@ -28,7 +28,7 @@ from strategies.attribution import (
     condition_to_expr,
     fnum,
 )
-from strategies.fundamental import DividendStrategy, GrowthStrategy, ValueStrategy
+from strategies.fundamental import CashFlowStrategy, DividendStrategy, GrowthStrategy, ValueStrategy
 from strategies.market import VolumeBreakoutStrategy
 from strategies.polars_base import _build_attributions
 from ui.viewmodels.pagination_sorting_mixin import _decode_cell
@@ -357,6 +357,33 @@ class TestStrategyBuildAttribution:
         assert rank.field == "dv_ttm"
         assert rank.value == 5.0
 
+    def test_dividend_attribution_includes_roe_and_or_yoy(self):
+        """D04-12: SC-02 假高息防护（roe>0 / or_yoy>-20）实际生效，归因须补齐。"""
+        s = DividendStrategy()
+        attr = cast(
+            FilterAttribution,
+            s.build_attribution(
+                {"dv_ttm": 5.0, "roe": 12.0, "or_yoy": 3.0}, total_candidates=10, context={"params": {}}
+            ),
+        )
+        by_col = {c.column: c for c in attr.conditions}
+        assert set(by_col) == {"dv_ttm", "roe", "or_yoy"}
+        assert by_col["roe"].threshold == 0.0
+        assert by_col["roe"].actual == 12.0
+        assert by_col["or_yoy"].threshold == -20.0
+        assert by_col["or_yoy"].actual == 3.0
+
+    def test_dividend_attribution_skips_null_guard_conditions(self):
+        """D04-12: null 放行（R21 精神）行不渲染「ROE > 0」通过的误导条件。"""
+        s = DividendStrategy()
+        attr = cast(
+            FilterAttribution,
+            s.build_attribution(
+                {"dv_ttm": 5.0, "roe": None, "or_yoy": None}, total_candidates=10, context={"params": {}}
+            ),
+        )
+        assert [c.column for c in attr.conditions] == ["dv_ttm"]
+
     def test_volume_breakout_uses_effective_thresholds(self):
         s = VolumeBreakoutStrategy()
         context = {"params": {}}
@@ -444,6 +471,60 @@ class TestEmptyDiagnose:
         df = pl.DataFrame({"total_mv": [1.0], "pe_ttm": [5.0]})
         msgs = s._diagnose_empty_batch(df.lazy(), df.lazy(), {"params": {}})
         assert msgs == []
+
+    def test_value_declared_conditions_reflect_params(self):
+        """D04-12: ValueStrategy 声明全部参数条件（与 _filter_logic 一致）。"""
+        s = ValueStrategy()
+        conds = s.declared_conditions({"params": {"pe_min": 8, "pe_max": 12, "pb_max": 2, "dv_min": 3}})
+        assert {c.column for c in conds} == {"pe_ttm", "pb", "dv_ttm"}
+        assert conds[0].threshold == (8.0, 12.0)
+        assert conds[1].threshold == (0.0, 2.0)
+        assert conds[2].threshold == 3.0
+
+    def test_value_empty_batch_diagnoses_dividend_condition(self):
+        """D04-12: 空集时定位把候选池砍到 0 的条件。"""
+        s = ValueStrategy()
+        df = pl.DataFrame({"pe_ttm": [8.0, 10.0], "pb": [1.0, 2.0], "dv_ttm": [3.0, 4.0]})
+        msgs = s._diagnose_empty_batch(df.lazy(), df.lazy(), {"params": {"dv_min": 100}})
+        assert len(msgs) == 1
+        assert msgs[0].key == "strategy_condition_excludes_all"
+        assert msgs[0].params["column"] == "dv_ttm"
+
+    def test_dividend_declared_conditions_reflect_params(self):
+        """D04-12: DividendStrategy 声明股息率与 SC-02 假高息防护条件。"""
+        s = DividendStrategy()
+        conds = s.declared_conditions({"params": {"dv_min": 6}})
+        assert {c.column for c in conds} == {"dv_ttm", "roe", "or_yoy"}
+        assert conds[0].threshold == 6.0
+        assert conds[1].threshold == 0.0
+        assert conds[2].threshold == -20.0
+
+    def test_dividend_empty_batch_diagnoses_yield_condition(self):
+        """D04-12: 高股息策略空集时产出 strategy_condition_excludes_all 告警。"""
+        s = DividendStrategy()
+        df = pl.DataFrame({"dv_ttm": [5.0, 6.0], "roe": [10.0, 12.0], "or_yoy": [5.0, 8.0]})
+        msgs = s._diagnose_empty_batch(df.lazy(), df.lazy(), {"params": {"dv_min": 100}})
+        assert len(msgs) == 1
+        assert msgs[0].key == "strategy_condition_excludes_all"
+        assert msgs[0].params["column"] == "dv_ttm"
+
+    def test_cashflow_declared_conditions_reflect_params(self):
+        """D04-12: CashFlowStrategy 声明负债率与年化 ROE 条件。"""
+        s = CashFlowStrategy()
+        conds = s.declared_conditions({"params": {"debt_max": 40, "roe_min": 12}})
+        assert {c.column for c in conds} == {"debt_to_assets", "roe_annualized"}
+        assert conds[0].threshold == 40.0
+        assert conds[1].threshold == 12.0
+
+    def test_cashflow_empty_batch_diagnoses_debt_condition(self):
+        """D04-12: 现金流策略空集时（年化 ROE 列经 _preprocess_lf 注入）产出告警。"""
+        s = CashFlowStrategy()
+        df = pl.DataFrame({"debt_to_assets": [30.0, 40.0], "roe": [15.0, 20.0]})
+        base_lf = s._preprocess_lf(df.lazy(), {"params": {}})
+        msgs = s._diagnose_empty_batch(base_lf, base_lf, {"params": {"debt_max": 10}})
+        assert len(msgs) == 1
+        assert msgs[0].key == "strategy_condition_excludes_all"
+        assert msgs[0].params["column"] == "debt_to_assets"
 
 
 # ============================================================================
