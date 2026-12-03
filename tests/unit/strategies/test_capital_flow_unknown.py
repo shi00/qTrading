@@ -1,8 +1,9 @@
-"""D13-003：资金流缺失值必须渲染为「未知」，不得伪装成业务合法的 0（R21）。
+"""D13-003 / D04-07：资金流缺失值与单位必须诚实渲染（R20/R21）。
 
-覆盖：全缺失 / 部分缺失 / 真实 0 / 负值 / 非数值，以及注入 LLM 的上下文文本断言。
+覆盖：全缺失 / 部分缺失 / 真实 0 / 负值 / 非数值、金额单位换算、top_inst 全席位聚合。
 """
 
+import logging
 from unittest.mock import patch
 
 import pandas as pd
@@ -156,3 +157,166 @@ class TestPromptPayloadNoFabricatedZero:
         assert f"0{I18n.get('ai_unit_yuan')}" not in text
         assert f"0{I18n.get('ai_shares')}" not in text
         assert "0.00%" not in text
+
+
+class TestAmountUnitConversion:
+    @pytest.mark.parametrize(
+        ("unit", "amount", "expected_unit_key", "expected_value"),
+        [
+            ("yuan", 100_000_000.0, "ai_unit_billion", "1.00"),
+            ("wan_cny", 5000.0, "ai_unit_ten_thousand", "5000.00"),
+            ("wan_yuan", 5000.0, "ai_unit_ten_thousand", "5000.00"),
+            ("million_cny", 120.0, "ai_unit_billion", "1.20"),
+            ("yi_cny", 1.2, "ai_unit_billion", "1.20"),
+        ],
+    )
+    def test_known_units_converted_by_multiplier(
+        self, unit: str, amount: float, expected_unit_key: str, expected_value: str
+    ):
+        """D04-07：已知单位按统一倍率映射换算，wan_cny 不得被当作「元」缩水 1e4 倍。"""
+        tl_df = pd.DataFrame([{"ts_code": TS_CODE, "reason": "日涨幅偏离值达7%", "net_amount": amount}])
+        with patch("strategies.ai_context.capital_flow.get_column_unit", return_value=unit):
+            text = _text({"top_list_df": tl_df})
+        expected = f"{expected_value}{I18n.get(expected_unit_key)}"
+        assert f"{I18n.get('ai_net_buy')}: {expected}" in text
+
+    def test_unknown_unit_renders_unknown_and_warns(self, caplog: pytest.LogCaptureFixture):
+        """未知单位不得静默按「元」渲染，也不得用 0 冒充（R20/R21）。"""
+        tl_df = pd.DataFrame([{"ts_code": TS_CODE, "reason": "日涨幅偏离值达7%", "net_amount": 5000.0}])
+        with (
+            patch("strategies.ai_context.capital_flow.get_column_unit", return_value="furlong"),
+            caplog.at_level(logging.WARNING, logger="strategies.ai_context.capital_flow"),
+        ):
+            text = _text({"top_list_df": tl_df})
+        assert f"{I18n.get('ai_net_buy')}: {_unknown()}" in text
+        assert f"{I18n.get('ai_net_buy')}: 0" not in text
+        assert any("furlong" in record.getMessage() for record in caplog.records)
+
+
+class TestTopInstAggregation:
+    def _ti_text(self, rows: list[dict]) -> str:
+        ti_df = pd.DataFrame(rows)
+        with patch(
+            "data.external.tushare_client.TushareClient.is_api_covered_by_tier",
+            return_value=True,
+        ):
+            return _text({"top_inst_df": ti_df})
+
+    @staticmethod
+    def _seat(
+        *,
+        trade_date: str,
+        exalter: str,
+        side: str,
+        buy: float,
+        sell: float,
+        net_buy: float,
+        reason: str,
+    ) -> dict:
+        return {
+            "ts_code": TS_CODE,
+            "trade_date": trade_date,
+            "exalter": exalter,
+            "side": side,
+            "buy": buy,
+            "sell": sell,
+            "net_buy": net_buy,
+            "reason": reason,
+        }
+
+    def test_aggregates_institutional_seats_and_outputs_trade_date(self):
+        """D04-07 DoD：1 机构买 3000 万 + 2 机构卖 1 亿 → 净卖出 7000 万，且含上榜交易日。"""
+        reason = "日涨幅偏离值达7%"
+        rows = [
+            self._seat(
+                trade_date="20240118",
+                exalter="机构专用",
+                side="0",
+                buy=30_000_000.0,
+                sell=0.0,
+                net_buy=30_000_000.0,
+                reason=reason,
+            ),
+            self._seat(
+                trade_date="20240118",
+                exalter="机构专用",
+                side="1",
+                buy=0.0,
+                sell=60_000_000.0,
+                net_buy=-60_000_000.0,
+                reason=reason,
+            ),
+            self._seat(
+                trade_date="20240118",
+                exalter="机构专用",
+                side="1",
+                buy=0.0,
+                sell=40_000_000.0,
+                net_buy=-40_000_000.0,
+                reason=reason,
+            ),
+            # 同一席位因另一个上榜理由重复出现，金额完全一致，不得重复求和。
+            self._seat(
+                trade_date="20240118",
+                exalter="机构专用",
+                side="0",
+                buy=30_000_000.0,
+                sell=0.0,
+                net_buy=30_000_000.0,
+                reason="连续三个交易日内涨幅偏离值累计达20%",
+            ),
+        ]
+        text = self._ti_text(rows)
+
+        assert "2024-01-18" in text
+        assert f"{I18n.get('ai_buy_amount')}: 3000.00{I18n.get('ai_unit_ten_thousand')}" in text
+        assert f"{I18n.get('ai_sell_amount')}: 1.00{I18n.get('ai_unit_billion')}" in text
+        assert f"{I18n.get('ai_net_buy')}: -7000.00{I18n.get('ai_unit_ten_thousand')}" in text
+
+    def test_only_latest_trade_date_used(self):
+        """历史旧榜不得与当日记录混合：只取最近一个上榜交易日。"""
+        rows = [
+            self._seat(
+                trade_date="20240117",
+                exalter="机构专用",
+                side="0",
+                buy=100_000_000.0,
+                sell=0.0,
+                net_buy=100_000_000.0,
+                reason="日涨幅偏离值达7%",
+            ),
+            self._seat(
+                trade_date="20240118",
+                exalter="机构专用",
+                side="0",
+                buy=10_000_000.0,
+                sell=0.0,
+                net_buy=10_000_000.0,
+                reason="日涨幅偏离值达7%",
+            ),
+        ]
+        text = self._ti_text(rows)
+
+        assert "2024-01-18" in text
+        assert "2024-01-17" not in text
+        assert f"{I18n.get('ai_net_buy')}: 1000.00{I18n.get('ai_unit_ten_thousand')}" in text
+
+    def test_no_institutional_seat_is_reported_honestly(self):
+        """无「机构专用」席位时如实标注，不得把其他营业部冒充机构，也不得输出 0 净买入。"""
+        rows = [
+            self._seat(
+                trade_date="20240118",
+                exalter="某证券营业部",
+                side="0",
+                buy=10_000_000.0,
+                sell=0.0,
+                net_buy=10_000_000.0,
+                reason="日涨幅偏离值达7%",
+            )
+        ]
+        text = self._ti_text(rows)
+
+        assert I18n.get("ai_top_inst_no_institution") in text
+        assert "2024-01-18" in text
+        assert f"{I18n.get('ai_net_buy')}: {_unknown()}" not in text
+        assert f"{I18n.get('ai_net_buy')}: 0" not in text

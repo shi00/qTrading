@@ -103,10 +103,12 @@ class TestGetTopInstBatch:
         dao.chunked_in_query.assert_awaited_once()
         call_args = dao.chunked_in_query.call_args
         sql_template = call_args.args[1]
-        # DISTINCT ON 确定性（DAT-09）：net_buy DESC 必须显式 NULLS LAST，
-        # 否则 PostgreSQL DESC 默认 NULLS FIRST 会选到 net_buy 为空的席位行。
+        # D04-07：返回每股最近一个 trade_date 的全部席位行，不再 DISTINCT ON 丢弃同日其他席位。
         sql = sql_template("$1", 2, 2)
-        assert "net_buy DESC NULLS LAST" in sql
+        assert "DISTINCT ON" not in sql
+        assert "MAX(trade_date) OVER (PARTITION BY ts_code)" in sql
+        assert "trade_date <= $4" in sql
+        assert "WHERE trade_date = latest_trade_date" in sql
         call_kwargs = call_args.kwargs
         # params_fn 应返回 [as_of_date]（DAT-26: DAO 边界统一 date 对象）
         params_fn = call_kwargs["params_fn"]
@@ -126,8 +128,11 @@ class TestGetTopInstBatch:
         call_args = dao.chunked_in_query.call_args
         call_kwargs = call_args.kwargs
         assert "params_fn" not in call_kwargs
-        # 无 as-of 分支同样需要 NULLS LAST 保证 DISTINCT ON 的确定性
-        assert "net_buy DESC NULLS LAST" in call_args.args[1]
+        # 无 as-of 分支同样只取每股最近一个交易日的全部席位行
+        sql = call_args.args[1]
+        assert "DISTINCT ON" not in sql
+        assert "MAX(trade_date) OVER (PARTITION BY ts_code)" in sql
+        assert "WHERE trade_date = latest_trade_date" in sql
 
     @pytest.mark.asyncio
     async def test_get_top_inst_batch_exception_returns_empty_df(self):
