@@ -21,15 +21,24 @@ class TechnicalAnalysis:
         不再按恒等 1.0 原样返回（那会让上层把未复权价当复权价算指标）。
         此时价格列显式置 NaN，使 ``get_macd`` / ``get_kdj`` / AI 结构摘要
         走各自的「缺失 → UNKNOWN / 数据不足」分支，结果不伪装成正常值。
+
+        D04-05：返回帧统一按 ``trade_date`` 升序（无该列时保持原序）。排序前移到
+        ``adj_factor`` 判断之前，故「无 adj_factor 列」「``identity``」「ratio 为
+        None/异常」分支同样返回升序帧——``get_macd`` / ``get_kdj`` 只取末值，若这些
+        分支返回未排序原帧，降序/乱序入参会使指标倒序失真。
         """
-        if df is None or df.empty or "adj_factor" not in df.columns:
+        if df is None or df.empty:
             return df
 
+        df_adj = df
         try:
             if "trade_date" in df.columns:
                 df_adj = df.sort_values("trade_date").copy()
             else:
                 df_adj = df.copy()
+
+            if "adj_factor" not in df_adj.columns:
+                return df_adj
 
             status = qfq_series_status(df_adj["adj_factor"])
             if status == "unknown":
@@ -38,11 +47,11 @@ class TechnicalAnalysis:
                         df_adj[price_col] = np.nan
                 return df_adj
             if status == "identity":
-                return df
+                return df_adj
 
             ratio = qfq_ratio_series(df_adj["adj_factor"])
             if ratio is None:
-                return df
+                return df_adj
 
             df_adj["close"] = df_adj["close"] * ratio
             df_adj["high"] = df_adj["high"] * ratio
@@ -56,7 +65,8 @@ class TechnicalAnalysis:
 
             return df_adj
         except (ValueError, TypeError, KeyError):
-            return df
+            # 排序本身失败时 df_adj 仍指向原帧（无法可靠升序），与其余分支保持同一入口。
+            return df_adj
 
     @staticmethod
     def get_macd(df, fast=12, slow=26, sign=9):
