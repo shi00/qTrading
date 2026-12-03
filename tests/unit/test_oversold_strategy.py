@@ -13,6 +13,7 @@ import pandas as pd
 import polars as pl
 import pytest
 
+from data.constants import SENTIMENT_INDICES
 from data.persistence.quality_gate import QualityGateError, QualityTier
 from strategies.ai_mixin import PreFetchedContext
 from strategies.backtest.data_provider import BacktestDataProvider
@@ -589,6 +590,34 @@ async def test_prefetch_market_no_start_date():
     prefetched.trade_date = datetime.date(2024, 6, 14)
     context = {"data_processor": dp}
     await s._prefetch_strategy_specific(candidates, context, prefetched)
+
+
+async def test_prefetch_calendar_fallback_with_yyyymmdd_trade_date():
+    """D04-03: 日历查询返回 None 时，YYYYMMDD 字符串须归一为 date 再减 50 日历日。"""
+    s = OversoldStrategy()
+    dp = _make_dp_for_prefetch()
+    dp.trade_calendar.get_start_date_by_trade_days = AsyncMock(return_value=None)
+    dp.cache.get_daily_indicators_bulk = AsyncMock(return_value=pd.DataFrame())
+    dp.cache.get_index_daily_range = AsyncMock(return_value=pd.DataFrame())
+    candidates = pd.DataFrame({"ts_code": ["000001.SZ"]})
+    prefetched = PreFetchedContext()
+    prefetched.trade_date = "20250410"
+    context = {"data_processor": dp}
+
+    await s._prefetch_strategy_specific(candidates, context, prefetched)
+
+    expected_start = datetime.date(2025, 2, 19)
+    dp.cache.get_daily_indicators_bulk.assert_awaited_once_with(
+        ts_code_list=["000001.SZ"],
+        start_date=expected_start,
+        end_date="20250410",
+    )
+    dp.cache.get_index_daily_range.assert_awaited_once_with(
+        ts_code_list=list(SENTIMENT_INDICES),
+        start_date=expected_start,
+        end_date="20250410",
+    )
+    assert context["_metadata"]["calendar_fallback"] is True
 
 
 async def test_prefetch_market_trend_bullish():
