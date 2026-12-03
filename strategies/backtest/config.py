@@ -380,6 +380,19 @@ class BacktestStatus:
     CANCELLED: Final = "CANCELLED"
 
 
+# D05-10：引擎 metrics 产出、但既无独立 ORM 列也未随 quality_json 落库的诊断指标。
+# UI 归因（如 avg_invested_pct < 0.7 的现金稀释告警）依赖这些值，历史记录必须可读；
+# 缺失键写 None（R21：不得填 0 伪装「无闲置 / 无 IC」）。
+_EXTRA_METRIC_KEYS: Final[tuple[str, ...]] = (
+    "avg_invested_pct",
+    "min_invested_pct",
+    "cash_drag_days",
+    "empty_signal_days",
+    "ic_valid_days",
+    "ic_median_n",
+)
+
+
 @dataclass(frozen=True)
 class BacktestResult:
     """回测结果（不可变，确保回测可复现）"""
@@ -477,6 +490,22 @@ class BacktestResult:
             return self
         return replace(self, status=BacktestStatus.CANCELLED)
 
+    def _skipped_reason_counts(self) -> dict[str, int] | None:
+        """按 reason 聚合跳单原因分布（D05-10，随 quality_json 落库）。
+
+        空 DataFrame → ``{}``（已确认无跳单）；非空但缺 ``reason`` 列 → ``None``
+        （原因未知，R21 不得以 ``{}`` 冒充「无跳单」）。
+        """
+        if self.skipped_orders.is_empty():
+            return {}
+        if "reason" not in self.skipped_orders.columns:
+            return None
+        counts: dict[str, int] = {}
+        for reason in self.skipped_orders.get_column("reason").to_list():
+            key = reason if isinstance(reason, str) and reason else "unknown"
+            counts[key] = counts.get(key, 0) + 1
+        return counts
+
     def to_persist_dict(self) -> dict:
         """生成持久化所需的字典（不含 app_version，由调用方补充）。
 
@@ -528,5 +557,10 @@ class BacktestResult:
                 # D4-07 / R21：实际生效加权方式随可信度元数据落库，避免「config_json 宣称
                 # 市值加权、实际等权」在持久化后继续误导（BT-03 变体）。
                 "effective_position_sizing": self.effective_position_sizing,
+                # D05-10：诊断指标在 metrics 中存在但无 ORM 列，此前落库即丢失；
+                # 固定保留 6 个键，缺失写 None（R21）。
+                "extra_metrics": {key: self.metrics.get(key) for key in _EXTRA_METRIC_KEYS},
+                # D05-10：跳单原因分布，让「为何少成交」在历史记录中可归因。
+                "skipped_reason_counts": self._skipped_reason_counts(),
             },
         }
