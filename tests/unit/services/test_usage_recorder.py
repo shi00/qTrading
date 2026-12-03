@@ -13,6 +13,8 @@
 - 结算失败保留观察与终态记录（不再以「内存清空」为正确断言），账本恢复后重放移除；
 - 重放走 DAO usage_revision 水位（usage_revision 不变），不与 F19 防双计语义冲突；
 - 不可恢复错误（METADATA_INCOMPLETE / OWNER_LEASE_LOST = 已结算或旧修订）确认丢弃；
+- 重放与 submit_terminal 分支对齐：仅可恢复错误重新入队，不可恢复错误出队并告警，
+  退避指数截断至上限（不因 attempts 增长抛 OverflowError，D06-02）；
 - 保留队列有界（溢出 FIFO 逐出最旧 + 告警），账本持续不可达时不立即重放；
 - aclose 全量 flush：保留条目原始重放 / 无终态观察合成 cancelled 补交 / 全窗口收口；
 - aclose flush 失败不抛且如实告警（R21），CancelledError 传播（R2）。
@@ -50,6 +52,7 @@ import pytest
 from core.model_management_types import NormalizedLLMUsage, PersistenceOutcome
 from services.ai_service.usage_recorder import (
     _RETRY_BACKOFF_BASE_S,
+    _RETRY_BACKOFF_CAP_S,
     AttemptTerminalRecord,
     AttemptUsageObservation,
     ReservationOutcome,
@@ -932,6 +935,53 @@ class TestSubmitTerminalRetention:
         outcome = await recorder.submit_terminal(_terminal("att-nomonth"))
         assert outcome == PersistenceOutcome(persisted=False, error_code="METADATA_INCOMPLETE")
         assert recorder.pending_observation_count() == 0
+
+    @pytest.mark.asyncio
+    async def test_replay_unrecoverable_outcome_drops_entry_without_retry(self, caplog):
+        """D06-02：重放返回 OWNER_LEASE_LOST 时立即出队并告警，不再无限重排（防 64 槽饿死）。
+
+        修复前 ``_drain_pending_settle`` 未比对 ``_RETAINABLE_ERROR_CODES``，不可恢复
+        错误每次重放都无条件 ``_retain``，永久占槽并 FIFO 挤出可恢复记录。
+        """
+        dao = _dao_mock()
+        dao.settle_attempt_usage = AsyncMock(side_effect=[RuntimeError("boom"), True, False, True])
+        now = 0.0
+        recorder = UsageRecorder(dao_provider=lambda: dao, clock=lambda: now)
+        recorder.observe_usage(_observation("att-1"))
+        assert (await recorder.submit_terminal(_terminal("att-1"))).persisted is False
+        assert "att-1" in recorder._pending_settle
+        # 退避到期 + 新落账成功 = 账本可达 → 顺带重放 att-1，重放返回 False（失权）
+        now = _RETRY_BACKOFF_BASE_S
+        with caplog.at_level(logging.WARNING):
+            recorder.observe_usage(_observation("att-2"))
+            assert (await recorder.submit_terminal(_terminal("att-2"))).persisted is True
+        assert "att-1" not in recorder._pending_settle
+        assert recorder.pending_observation_count() == 0
+        assert "pending settle not recoverable" in caplog.text
+        assert "OWNER_LEASE_LOST" in caplog.text
+        # 后续成功落账不再重放该不可恢复条目
+        now = 120.0
+        recorder.observe_usage(_observation("att-3"))
+        assert (await recorder.submit_terminal(_terminal("att-3"))).persisted is True
+        attempted_ids = [call.kwargs["attempt_id"] for call in dao.settle_attempt_usage.await_args_list]
+        assert attempted_ids == ["att-1", "att-2", "att-1", "att-3"]
+
+    def test_retain_backoff_exponent_clamped_without_overflow(self):
+        """D06-02：连续 _retain > 1030 次退避恒为上限 30s，不抛 OverflowError。
+
+        修复前 ``2 ** (attempts - 1)`` 无上限，attempts 达 1025（2 ** 1024）时
+        float 转换抛 ``OverflowError``，后续 ``submit_terminal`` 落账全部中断。
+        """
+        now = 0.0
+        recorder = UsageRecorder(dao_provider=lambda: _dao_mock(), clock=lambda: now)
+        record = _terminal("att-1")
+        recorder._retain(record)
+        assert recorder._pending_settle["att-1"].next_retry_at == now + _RETRY_BACKOFF_BASE_S
+        for _ in range(1029):
+            recorder._retain(record)
+        pending = recorder._pending_settle["att-1"]
+        assert pending.attempts == 1030
+        assert pending.next_retry_at == now + _RETRY_BACKOFF_CAP_S
 
 
 class TestPendingSettleQueueBounded:

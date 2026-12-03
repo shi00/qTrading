@@ -71,6 +71,9 @@ _MAX_DRAIN_PER_SWEEP = 8
 # F20：重放指数退避（2s 起 ×2 递增，上限 30s；防止账本抖动时高频无效重试）
 _RETRY_BACKOFF_BASE_S = 2.0
 _RETRY_BACKOFF_CAP_S = 30.0
+# D06-02：指数截断（2^0..2^10 × 2s 已达上限 30s）——无上限时 attempts 达 1025
+# （2 ** 1024）float 转换抛 OverflowError，后续落账全部中断
+_RETRY_BACKOFF_MAX_EXPONENT = 10
 
 
 def _naive_utc_now() -> datetime.datetime:
@@ -633,7 +636,8 @@ class UsageRecorder:
                     self._max_pending_settle,
                     evicted_id[:8],
                 )
-        backoff = min(_RETRY_BACKOFF_BASE_S * (2 ** (attempts - 1)), _RETRY_BACKOFF_CAP_S)
+        exponent = min(attempts - 1, _RETRY_BACKOFF_MAX_EXPONENT)
+        backoff = min(_RETRY_BACKOFF_BASE_S * (2**exponent), _RETRY_BACKOFF_CAP_S)
         self._pending_settle[record.attempt_id] = _PendingSettle(
             record=record,
             attempts=attempts,
@@ -642,6 +646,11 @@ class UsageRecorder:
 
     async def _drain_pending_settle(self) -> None:
         """F20 顺带重放：重试队列中退避到期的条目逐条重试（无后台 timer，D6）。
+
+        分支语义与 ``submit_terminal`` 对齐（D06-02）：仅可恢复失败
+        （``_RETAINABLE_ERROR_CODES``）重新入队；不可恢复错误（如
+        ``OWNER_LEASE_LOST`` 事实已在账本 / 确定性拒绝）出队并如实告警——
+        修复前无条件重排让不可恢复条目永久占满队列并 FIFO 挤出可恢复记录。
 
         取消安全（R2）：不预先移除条目——CancelledError 中途到达时未处理条目
         保留在队列；并发 / 重复重放由 DAO usage_revision 水位幂等兜底（F19 防双计）。
@@ -660,8 +669,19 @@ class UsageRecorder:
             if outcome.persisted:
                 self._pending_settle.pop(attempt_id, None)
                 self._observations.pop(attempt_id, None)
-            else:
+            elif outcome.error_code in _RETAINABLE_ERROR_CODES:
                 self._retain(pending.record)
+            else:
+                # D06-02：不可恢复重放失败与 submit_terminal 同分支处理——
+                # 重试结果不变（事实已在账本 / 确定性拒绝 / 无新事实来源），
+                # 出队防 64 槽饿死，如实告警不伪装
+                self._pending_settle.pop(attempt_id, None)
+                self._observations.pop(attempt_id, None)
+                logger.warning(
+                    "[UsageRecorder] pending settle not recoverable (%s), dropping attempt=%s...",
+                    outcome.error_code,
+                    attempt_id[:8],
+                )
 
     async def _scan_expired_windows(self) -> None:
         """惰性扫描：批量收口到期用量窗口（无后台 timer，D6）。
