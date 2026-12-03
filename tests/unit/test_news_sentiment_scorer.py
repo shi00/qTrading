@@ -658,7 +658,8 @@ class TestEnsureWorkerImpl:
         mgr._worker_proc.is_alive.return_value = True
         mgr._worker_ready = True
         mgr._model_path = "model.gguf"
-        mgr._core_signature = (_DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+        mgr._source_paths = ("model.gguf", "head.npz", "tokenizer.json")
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
         # R06-D1: 文件不存在 → stat (0,0)，与初始指纹一致；显式声明复用前提
         mgr._worker_stat = mgr._stat_of("model.gguf", "tokenizer.json")
 
@@ -675,7 +676,8 @@ class TestEnsureWorkerImpl:
         mgr._worker_proc.is_alive.return_value = True
         mgr._worker_ready = True
         mgr._model_path = str(model)
-        mgr._core_signature = (_DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+        mgr._source_paths = (str(model), "head.npz", str(tok))
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
         mgr._worker_stat = ((0.0, 0), (0.0, 0))  # 过期指纹
 
         with (
@@ -745,7 +747,8 @@ class TestEnsureWorkerImpl:
         mgr._worker_proc.is_alive.return_value = True
         mgr._worker_ready = True
         mgr._model_path = "model.gguf"
-        mgr._core_signature = (6, 128)
+        mgr._source_paths = ("model.gguf", "head.npz", "tokenizer.json")
+        mgr._core_signature = (_DEFAULT_N_CTX, 6, 128)
 
         with (
             patch.object(mgr, "_shutdown_worker_locked") as sw,
@@ -760,7 +763,59 @@ class TestEnsureWorkerImpl:
             # 模型路径不变，仅核心参数变更 → 仍须重启
             assert mgr._ensure_worker_impl("model.gguf", "tokenizer.json", {"n_threads": 2, "max_length": 64}) is True
             sw.assert_called_once_with()
-            assert mgr._core_signature == (2, 64)
+            assert mgr._core_signature == (_DEFAULT_N_CTX, 2, 64)
+
+    def test_restarts_when_n_ctx_changed(self):
+        # D06-09：连接快照 n_ctx 变更不重启则旧上下文窗口继续生效，
+        # core_signature 含 n_ctx 后必须触发 respawn。
+        mgr = _make_mgr()
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+        mgr._worker_ready = True
+        mgr._model_path = "model.gguf"
+        mgr._source_paths = ("model.gguf", "head.npz", "tokenizer.json")
+        mgr._worker_stat = mgr._stat_of("model.gguf", "tokenizer.json")
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+
+        with (
+            patch.object(mgr, "_shutdown_worker_locked") as sw,
+            patch("services.news_sentiment_scorer.multiprocessing.Process") as mock_proc_cls,
+            patch("services.news_sentiment_scorer.multiprocessing.Queue") as mock_queue_cls,
+        ):
+            mock_queue_cls.side_effect = [MagicMock(spec=_RealQueue), MagicMock(spec=_RealQueue)]
+            mock_proc = MagicMock(spec=_RealProcess)
+            mock_proc.is_alive.return_value = True
+            mock_proc_cls.return_value = mock_proc
+
+            core_config = {"n_ctx": 1024, "n_threads": _DEFAULT_N_THREADS, "max_length": _DEFAULT_MAX_LENGTH}
+            assert mgr._ensure_worker_impl("model.gguf", "tokenizer.json", core_config) is True
+            sw.assert_called_once_with()
+            assert mgr._core_signature == (1024, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+
+    def test_restarts_when_tokenizer_path_changed(self):
+        # D06-09：tokenizer 路径本身参与复用判定（路径不同但 stat 相同的产物
+        # 不得被当作同一 worker 继续使用）。
+        mgr = _make_mgr()
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+        mgr._worker_ready = True
+        mgr._model_path = "model.gguf"
+        mgr._source_paths = ("model.gguf", "head.npz", "old_tokenizer.json")
+        mgr._worker_stat = ((0, 0), (0, 0))
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+
+        with (
+            patch.object(mgr, "_shutdown_worker_locked") as sw,
+            patch("services.news_sentiment_scorer.multiprocessing.Process") as mock_proc_cls,
+            patch("services.news_sentiment_scorer.multiprocessing.Queue") as mock_queue_cls,
+        ):
+            mock_queue_cls.side_effect = [MagicMock(spec=_RealQueue), MagicMock(spec=_RealQueue)]
+            mock_proc = MagicMock(spec=_RealProcess)
+            mock_proc.is_alive.return_value = True
+            mock_proc_cls.return_value = mock_proc
+
+            assert mgr._ensure_worker_impl("model.gguf", "new_tokenizer.json", {}) is True
+            sw.assert_called_once_with()
 
 
 class TestAwaitWorkerReady:
@@ -931,7 +986,8 @@ class TestUnloadModel:
         mgr._worker_ready = True
         mgr._model_path = "model.gguf"
         mgr._paths_stat = ((1.0, 2), (3.0, 4))
-        mgr._core_signature = (6, 128)
+        mgr._source_paths = ("model.gguf", "head.npz", "tokenizer.json")
+        mgr._core_signature = (512, 6, 128)
         mgr._head = {"mode": "linear"}
 
         mgr.unload_model(force=True)
@@ -940,8 +996,9 @@ class TestUnloadModel:
         proc.kill.assert_not_called()
         assert mgr._model_path == ""
         assert mgr._paths_stat == (0, 0)
+        assert mgr._source_paths == ("", "", "")
         assert mgr._worker_stat == ((0, 0), (0, 0))
-        assert mgr._core_signature == (0, 0)
+        assert mgr._core_signature == (0, 0, 0)
         assert mgr._head is None
         assert mgr._worker_proc is None
         assert mgr._worker_ready is False
@@ -999,7 +1056,7 @@ class TestUnloadModel:
         assert mgr._model_path == ""
         assert mgr._paths_stat == (0, 0)
         assert mgr._worker_stat == ((0, 0), (0, 0))
-        assert mgr._core_signature == (0, 0)
+        assert mgr._core_signature == (0, 0, 0)
         assert mgr._head is None
 
 
@@ -1235,6 +1292,67 @@ class TestScoreForConnection:
     @pytest.mark.asyncio
     @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
     @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_adapter_options_drive_core_config_and_chunk_budget(self):
+        """D06-09：连接快照的 n_ctx / max_length / timeout 必须传入 worker 与块预算，
+        不得回落硬编码默认值（512 / 30s）。"""
+        mgr = _make_mgr()
+        mgr._validate_input_files = lambda paths: True
+        ensure = AsyncMock(return_value=_head("linear"))
+        mgr._ensure_ready = ensure
+        timeouts: list[float] = []
+
+        async def fake_chunk(chunk, *, timeout_s, generation):
+            timeouts.append(timeout_s)
+            return np.zeros((len(chunk), _EMBEDDING_DIM), dtype=np.float32), {"processed": len(chunk)}
+
+        mgr._score_chunk = fake_chunk
+        conn = _conn(
+            adapter_options={
+                "head_path": "C:/models/head.npz",
+                "tokenizer_path": "C:/models/tokenizer.json",
+                "n_ctx": 1024,
+                "max_length": 768,
+                "timeout": 12.0,
+            }
+        )
+        loop = asyncio.get_running_loop()
+        outcome = await mgr.score_for_connection(["文本"], conn, loop.time() + 30.0, _ctx())
+
+        assert outcome.status == "success"
+        core_config = ensure.call_args.kwargs["core_config"]
+        assert core_config["n_ctx"] == 1024
+        assert core_config["max_length"] == 768
+        assert len(timeouts) == 1
+        assert 11.9 < timeouts[0] <= 12.0
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_adapter_n_ctx_clamps_max_length(self):
+        """D06-09：max_length 继续以连接 n_ctx - 8 为上限（防止上下文越界）。"""
+        mgr = _make_mgr()
+        mgr._validate_input_files = lambda paths: True
+        ensure = AsyncMock(return_value=_head("linear"))
+        mgr._ensure_ready = ensure
+        mgr._score_chunk = AsyncMock(return_value=(np.zeros((1, _EMBEDDING_DIM), dtype=np.float32), {"processed": 1}))
+        conn = _conn(
+            adapter_options={
+                "head_path": "C:/models/head.npz",
+                "tokenizer_path": "C:/models/tokenizer.json",
+                "n_ctx": 64,
+                "max_length": 768,
+            }
+        )
+        loop = asyncio.get_running_loop()
+        await mgr.score_for_connection(["文本"], conn, loop.time() + 30.0, _ctx())
+
+        core_config = ensure.call_args.kwargs["core_config"]
+        assert core_config["n_ctx"] == 64
+        assert core_config["max_length"] == 56
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
     async def test_connection_switch_reloads_new_paths_and_head(self, tmp_path):
         """场景②跨连接三文件与 head 切换：conn1 取消后 conn2 提交，
         真实 _ensure_ready 按新三文件路径走完整重载链并换用新 head。"""
@@ -1460,6 +1578,33 @@ class TestArtifactHotSwap:
             assert mgr._paths_stat == mgr._stat_of(str(model), str(head_path), str(tokenizer))
 
     @pytest.mark.asyncio
+    async def test_head_path_change_invalidates_fast_path_even_with_same_stat(self, tmp_path):
+        """D06-09：head 路径本身参与头复用判定——不同路径但 (mtime, size) 相同时，
+        不得复用旧 head（仅比对 stat 会张冠李戴）。"""
+        model, head_path, tokenizer = _make_hot_files(tmp_path)
+        other_head = tmp_path / "other_head.npz"
+        _write_npz(other_head, "bert")
+        mgr = _make_mgr()
+        with _hot_swap_env(mgr) as (mock_proc_cls, mock_queue_cls):
+            with patch.object(mgr, "_await_worker_ready", _install_ready_wait(mgr)):
+                assert (
+                    await mgr._ensure_ready(_hot_paths(model, head_path, tokenizer), core_config=mgr._core_config())
+                    is not None
+                )
+            # 模拟「三文件 stat 完全一致」：路径变化是唯一可区分信号
+            mgr._stat_of = lambda *args, **kwargs: tuple((1.0, 1) for _ in args)
+            mgr._paths_stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+            mgr._worker_stat = ((1.0, 1), (1.0, 1))
+            with patch.object(mgr, "_await_worker_ready", AsyncMock()) as aw2:
+                head2 = await mgr._ensure_ready(
+                    _hot_paths(model, other_head, tokenizer), core_config=mgr._core_config()
+                )
+            assert head2 is not None and head2["mode"] == "bert"
+            aw2.assert_not_called()
+            assert mock_proc_cls.call_count == 1  # model/tokenizer 未变 → 复用 worker
+            assert mgr._source_paths[1] == str(other_head)
+
+    @pytest.mark.asyncio
     async def test_model_only_change_restarts_and_awaits_fresh_ready(self, tmp_path):
         model, head_path, tokenizer = _make_hot_files(tmp_path)
         mgr = _make_mgr()
@@ -1577,7 +1722,8 @@ class TestQuarantineLockIsolation:
         mgr._worker_proc.is_alive.return_value = True
         mgr._worker_ready = True
         mgr._model_path = "model.gguf"
-        mgr._core_signature = (_DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+        mgr._source_paths = ("model.gguf", "head.npz", "tokenizer.json")
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
         mgr._worker_stat = mgr._stat_of("model.gguf", "tokenizer.json")
         mgr._quarantined_generations.add(0)
         mgr._worker_state = "stopped"  # 模拟 shutdown 覆写后的状态
@@ -1678,8 +1824,9 @@ class TestQuarantineLockIsolation:
         mgr._worker_state = "stopped"
         mgr._model_path = paths["model_path"]
         mgr._paths_stat = stat
+        mgr._source_paths = (paths["model_path"], paths["head_path"], paths["tokenizer_path"])
         mgr._head = head
-        mgr._core_signature = (_DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
         mgr._stat_of = lambda *args, **kwargs: stat
         mgr._quarantined_generations.add(1)
         mgr._validate_input_files = lambda paths: True
