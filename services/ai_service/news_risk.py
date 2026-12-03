@@ -37,6 +37,7 @@ from services.ai_service.scenario_executor import ScenarioOutput
 from services.ai_service.stock_analysis import _scenario_ai_status
 from utils.error_classifier import log_classified
 from utils.log_decorators import PerfThreshold, log_async_operation
+from utils.prompt_guard import neutralize_external_text
 from services.news_insight_models import (
     EvidenceDocument,
     NewsInsightRequest,
@@ -264,17 +265,21 @@ class NewsRiskAnalyzer:
 
     @staticmethod
     def _build_user_prompt(request: NewsInsightRequest) -> str:
+        # D06-07：标题与股票名同为外部不可信文本，进 Prompt 前须与 quoteable_text 同款
+        # 中和（尖括号/零宽字符/PII）并限长，防止恶意标题绕过结构中和注入指令。
+        safe_name = neutralize_external_text(request.stock_name or "", max_len=200)
         lines = [
-            f"股票：{request.stock_name or request.ts_code}（{request.ts_code}）",
+            f"股票：{safe_name or request.ts_code}（{request.ts_code}）",
             f"分析窗口：{request.window_start.date()} ~ {request.window_end.date()}（最近 30 天内证据）",
             "证据列表（只能引用其中的 news_id）：",
         ]
         body_len = 0
         for i, ev in enumerate(request.evidence, start=1):
+            safe_title = neutralize_external_text(ev.title or "", max_len=200)
             block = (
                 f"[{i}] id={ev.news_id} source={ev.source_kind or ''} "
                 f"time={ev.publish_time.isoformat() if ev.publish_time else ''}\n"
-                f"title: {ev.title or ''}\n"
+                f"title: {safe_title}\n"
                 f"quoteable_text: {ev.quoteable_text}"
             )
             body_len += len(ev.quoteable_text or "")
@@ -378,7 +383,17 @@ class NewsRiskAnalyzer:
         from services.ai_service.output import _sanitize_free_text
 
         summary = _sanitize_free_text(validated["summary"]) if validated.get("summary") else None
-        valid_events = validated["events"]
+        # D06-07：事件自由文本同属模型输出（不可信），与 summary 同款清洗——剥离控制字符、
+        # 中和尖括号并按配置限长，避免标签/控制字符入库与入 UI。
+        valid_events = [
+            {
+                **ev,
+                "fact": _sanitize_free_text(ev["fact"]),
+                "impact_reasoning": _sanitize_free_text(ev["impact_reasoning"]),
+                "uncertainty": _sanitize_free_text(ev["uncertainty"]),
+            }
+            for ev in validated["events"]
+        ]
         dropped = validated.get("dropped") or []
         evidence_ids = [ev.news_id for ev in request.evidence]
 

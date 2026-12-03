@@ -1411,6 +1411,8 @@ class TestAnalyze:
 
     def test_subset_reuse_restores_events_dropped_warning(self, monkeypatch):
         """D14-002：子集复用同样从快照回读剔除摘要。"""
+        monkeypatch.setattr(ConfigHandler, "get_llm_config", lambda: {"provider": "deepseek", "model": "chat"})
+        monkeypatch.setattr(ConfigHandler, "get_setting", lambda key, default=None: None)
         latest = {
             "analysis_status": "analyzed_with_events",
             "risk_level": "medium",
@@ -1419,6 +1421,8 @@ class TestAnalyze:
             "events": [],
             "evidence_news_ids": [1, 2, 3],
             "model_id": "local",
+            "analysis_profile": "cloud:deepseek/chat",
+            "prompt_version": NEWS_RISK_PROMPT_VERSION,
             "generated_at": datetime.datetime(2026, 9, 8, 6, 30, 0),
             "coverage": {
                 "event_validation": {"dropped": [{"drop_reason": "no_valid_evidence_quote", "dropped_count": 3}]}
@@ -1512,6 +1516,8 @@ class TestDocumentScoringSubmission:
 
     def test_subset_reuse(self, monkeypatch):
         # UIR-F05-003：子集复用同样必须回读快照生成时点 t0。
+        monkeypatch.setattr(ConfigHandler, "get_llm_config", lambda: {"provider": "deepseek", "model": "chat"})
+        monkeypatch.setattr(ConfigHandler, "get_setting", lambda key, default=None: None)
         t0 = datetime.datetime(2026, 9, 8, 6, 30, 0)
         latest = {
             "analysis_status": "analyzed_with_events",
@@ -1521,6 +1527,8 @@ class TestDocumentScoringSubmission:
             "events": [],
             "evidence_news_ids": [1, 2, 3],
             "model_id": "local",
+            "analysis_profile": "cloud:deepseek/chat",
+            "prompt_version": NEWS_RISK_PROMPT_VERSION,
             "generated_at": t0,
         }
         dao = _make_dao()
@@ -1561,6 +1569,43 @@ class TestDocumentScoringSubmission:
             dao=dao,
             evidence=[EvidenceDocument(news_id=1, content_hash="h")],
             coverage={"announcement": {"status": "ok"}, "news": {"status": "ok"}, "telegraph": {"status": "ok"}},
+        )
+        outcome = asyncio.run(svc.analyze("000001.SZ"))
+        assert outcome.reused is False
+        assert outcome.reuse_type == "none"
+        ai.analyze_news_risk.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "override",
+        [
+            {"analysis_profile": "cloud:other/model"},
+            {"prompt_version": "news-risk-old"},
+        ],
+    )
+    def test_no_subset_when_profile_or_prompt_version_mismatch(self, monkeypatch, override):
+        """D06-07：切换模型配置或升级 Prompt 版本后，旧快照不得静默子集复用。"""
+        monkeypatch.setattr(ConfigHandler, "get_llm_config", lambda: {"provider": "deepseek", "model": "chat"})
+        monkeypatch.setattr(ConfigHandler, "get_setting", lambda key, default=None: None)
+        latest = {
+            "analysis_status": "analyzed_with_events",
+            "risk_level": "medium",
+            "confidence": 60,
+            "summary": "旧版本",
+            "events": [],
+            "evidence_news_ids": [1, 2, 3],
+            "model_id": "local",
+            "analysis_profile": "cloud:deepseek/chat",
+            "prompt_version": NEWS_RISK_PROMPT_VERSION,
+        }
+        latest.update(override)
+        dao = _make_dao()
+        dao.get_news_risk_brief = AsyncMock(return_value=None)
+        dao.get_latest_success_brief = AsyncMock(return_value=latest)
+        svc, _, ai = _make_svc_with_fake_load(
+            monkeypatch,
+            dao=dao,
+            evidence=[EvidenceDocument(news_id=1, content_hash="h")],
+            coverage={"announcement": {"status": "db_error"}, "news": {"status": "ok"}, "telegraph": {"status": "ok"}},
         )
         outcome = asyncio.run(svc.analyze("000001.SZ"))
         assert outcome.reused is False
