@@ -688,18 +688,22 @@ def build_router_model_list(
             failover_credentials=failover_credentials,
         )
 
+    def _to_litellm_params(params: dict) -> dict:
+        """候选解析结果 → Router litellm_params（含已解析的 api_version 透传）。"""
+        litellm_params: dict = {
+            "model": params.get("model"),
+            "api_key": params.get("api_key"),
+            "api_base": params.get("api_base"),
+        }
+        # D06-03：Azure 路由依赖 api_version，非空时原样透传；非 Azure 候选不引入该键。
+        api_version = params.get("api_version")
+        if api_version:
+            litellm_params["api_version"] = api_version
+        return litellm_params
+
     if primary:
         params = _resolve(primary, is_primary=True)
-        model_list.append(
-            {
-                "model_name": primary,
-                "litellm_params": {
-                    "model": params.get("model"),
-                    "api_key": params.get("api_key"),
-                    "api_base": params.get("api_base"),
-                },
-            }
-        )
+        model_list.append({"model_name": primary, "litellm_params": _to_litellm_params(params)})
 
     for fb in fallbacks:
         if not fb:
@@ -710,16 +714,7 @@ def build_router_model_list(
             # D8-1：缺专属 key → 排除该项，不静默回退全局 key；不阻断 primary 与其他 fallback
             excluded.append(fb)
             continue
-        model_list.append(
-            {
-                "model_name": fb,
-                "litellm_params": {
-                    "model": params.get("model"),
-                    "api_key": params.get("api_key"),
-                    "api_base": params.get("api_base"),
-                },
-            }
-        )
+        model_list.append({"model_name": fb, "litellm_params": _to_litellm_params(params)})
 
     return model_list, excluded
 
@@ -811,6 +806,14 @@ def _ensure_router_loaded(failover_credentials: dict[str, dict] | None = None) -
         return False
 
 
+def _azure_endpoint(config: dict) -> str:
+    """Azure endpoint：优先 resource_name，其次连接 base_url。"""
+    azure_resource_name = config.get("azure_resource_name", "")
+    if azure_resource_name:
+        return f"https://{azure_resource_name}.openai.azure.com"
+    return config.get("base_url", "")
+
+
 class LiteLLMClient:
     """LiteLLM 云端 LLM 调用子模块（review01-A5b-2）。
 
@@ -866,18 +869,18 @@ class LiteLLMClient:
         if provider == "azure" and not model_has_prefix:
             request_params["model"] = f"azure/{model}"
             request_params["api_key"] = llm_config.get("api_key")
-            azure_resource_name = llm_config.get("azure_resource_name", "")
-            if azure_resource_name:
-                request_params["api_base"] = f"https://{azure_resource_name}.openai.azure.com"
-            else:
-                request_params["api_base"] = llm_config.get("base_url", "")
+            request_params["api_base"] = _azure_endpoint(llm_config)
             from utils.llm_providers import AZURE_DEFAULT_API_VERSION
 
             request_params["api_version"] = llm_config.get("api_version", AZURE_DEFAULT_API_VERSION)
         elif model_has_prefix:
-            request_params["model"] = model
+            # failover 候选格式为 "<provider_id>/<model>"（get_failover_config 约定）：
+            # litellm 路由前缀必须按目标供应商的 litellm_prefix 重写（qwen→openai、
+            # google→gemini、azure→azure），不可把 provider_id 直接当 litellm 前缀透传。
+            from utils.llm_providers import LLM_PROVIDERS
+
+            override_provider, _, sub_model = model.partition("/")
             if is_cross_provider:
-                override_provider = model.split("/")[0]
                 # Use pre-loaded failover credentials cache to avoid keyring calls on hot path
                 override_llm_config = (failover_credentials or {}).get(
                     override_provider
@@ -899,20 +902,38 @@ class LiteLLMClient:
                             "dedicated API key; refusing to reuse the global api_key"
                         ),
                     )
-                # Prefer credential's base_url, fallback to LLM_PROVIDERS default
-                override_base_url = override_llm_config.get("base_url")
-                if override_base_url:
-                    request_params["api_base"] = override_base_url
+                if override_provider == "azure":
+                    request_params["api_base"] = _azure_endpoint(override_llm_config)
                 else:
-                    # Fallback to default base_url from LLM_PROVIDERS configuration
-                    from utils.llm_providers import LLM_PROVIDERS
-
-                    default_base_url = LLM_PROVIDERS.get(override_provider, {}).get("base_url", "")
-                    if default_base_url:
-                        request_params["api_base"] = default_base_url
+                    # Prefer credential's base_url, fallback to LLM_PROVIDERS default
+                    override_base_url = override_llm_config.get("base_url")
+                    if override_base_url:
+                        request_params["api_base"] = override_base_url
+                    else:
+                        # Fallback to default base_url from LLM_PROVIDERS configuration
+                        default_base_url = LLM_PROVIDERS.get(override_provider, {}).get("base_url", "")
+                        if default_base_url:
+                            request_params["api_base"] = default_base_url
             else:
+                # 同供应商 fallback：凭据/endpoint 复用主配置。
+                override_llm_config = llm_config
                 request_params["api_key"] = llm_config.get("api_key")
-                request_params["api_base"] = llm_config.get("base_url", "")
+                if override_provider == "azure":
+                    request_params["api_base"] = _azure_endpoint(llm_config)
+                else:
+                    request_params["api_base"] = llm_config.get("base_url", "")
+
+            if override_provider == "azure":
+                from utils.llm_providers import AZURE_DEFAULT_API_VERSION
+
+                request_params["model"] = f"azure/{sub_model}"
+                request_params["api_version"] = override_llm_config.get("api_version") or AZURE_DEFAULT_API_VERSION
+            elif override_provider in LLM_PROVIDERS:
+                prefix = LLM_PROVIDERS[override_provider].get("litellm_prefix", "openai")
+                request_params["model"] = f"{prefix}/{sub_model}"
+            else:
+                # 未注册前缀（如 custom 供应商下含 "/" 的原始模型 id）：保持原样透传。
+                request_params["model"] = model
         else:
             from utils.llm_providers import LLM_PROVIDERS
 
