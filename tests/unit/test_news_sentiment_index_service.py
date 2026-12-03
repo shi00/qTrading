@@ -534,7 +534,7 @@ _HISTORY_TO_AS_OF = [
     datetime.date(2026, 10, 30),
     datetime.date(2026, 11, 2),
 ]
-_TAIL_DATES = [datetime.date(2026, 11, d) for d in range(3, 13)]
+_TAIL_DATES = [datetime.date(2026, 11, d) for d in range(3, 23)]  # 覆盖 _FORWARD_CALENDAR_DAYS=20 的未来窗口
 
 
 def _history_df() -> pd.DataFrame:
@@ -625,6 +625,46 @@ class TestCalendarTailCoverageIntegration:
         # 归属不可确定时在查询新闻前即中断：不查新闻、不聚合，避免伪造 0 指数。
         mdao.get_scored_stock_news.assert_not_awaited()
         mdao.get_telegraph_news_for_stocks.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# D06-08：长假前收盘后的未来日历覆盖（_FORWARD_CALENDAR_DAYS）
+# ---------------------------------------------------------------------------
+
+_SPRING_FESTIVAL_TRADE_DAYS = [
+    datetime.date(2026, 2, 10),
+    datetime.date(2026, 2, 11),
+    datetime.date(2026, 2, 12),
+    datetime.date(2026, 2, 13),
+    datetime.date(2026, 2, 24),  # 春节 11 个自然日连休后的首个交易日
+    datetime.date(2026, 2, 25),
+]
+
+
+async def _trade_days_within(start: datetime.date, end: datetime.date) -> list[datetime.date]:
+    """按请求窗口过滤合成交易日历（窗口未覆盖的日期不可见，模拟真实查询）。"""
+    return [d for d in _SPRING_FESTIVAL_TRADE_DAYS if start <= d <= end]
+
+
+class TestLongHolidayForwardWindow:
+    @pytest.mark.asyncio
+    async def test_post_close_before_spring_festival_resolves_next_trade_day(self):
+        """D06-08：节前最后交易日收盘后，未来缓冲须覆盖节后首交易日（不抛不可用）。"""
+        cache = MagicMock()
+        calendar = MagicMock()
+        calendar.get_trade_dates = AsyncMock(side_effect=_trade_days_within)
+        svc = NewsSentimentIndexService(cache=cache, trade_calendar=calendar)
+        mdao = cache.market_dao
+        mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([]))
+        mdao.get_stock_name_frequency = AsyncMock(return_value={"贵州茅台": 1})
+        mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
+
+        points = await svc.get_stock_daily_index("600519.SH", "贵州茅台", days=7, as_of=_cst(2026, 2, 13, 16, 0))
+
+        assert points  # 未抛 NewsCalendarWindowUncoveredError
+        cal_end = calendar.get_trade_dates.await_args.args[1]
+        assert cal_end >= datetime.date(2026, 2, 24)
+        assert points[-1].trade_date == datetime.date(2026, 2, 13)
 
 
 # ---------------------------------------------------------------------------
@@ -765,3 +805,16 @@ def test_future_unscored_rows_not_counted_when_as_of():
     points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 12, 15, 0), days=7)
     target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
     assert target.unscored_count == 0
+
+
+def test_post_close_unscored_only_exposed_for_next_trade_day():
+    """D06-08：收盘后仅未评分公告 → 次一交易日仍输出点位（R21：不伪装为无新闻）。
+
+    该日不在 ``buckets``（无可用分数），若输出日期只取 ``buckets`` 会整点消失。
+    """
+    rows = [_row(_cst(2026, 10, 13, 16, 0), None, None, "announcement")]  # ≥15:00 → 10-14
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 16, 0), days=7)
+    assert points[-1].trade_date == datetime.date(2026, 10, 14)
+    assert points[-1].index is None
+    assert points[-1].sample_count == 0
+    assert points[-1].unscored_count == 1
