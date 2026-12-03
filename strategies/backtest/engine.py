@@ -294,6 +294,10 @@ class VectorBacktestEngine:
                     category=WarningCategory.DATA_QUALITY,
                 )
             )
+        # D05-06 / R21：成交量滑点模型在实际成交时因均量缺失/非正而退化 → 结果级告警。
+        slippage_warning = self._slippage_degraded_warning(trades, quotes_df, trade_dates)
+        if slippage_warning is not None:
+            all_warnings.append(slippage_warning)
         # D1-M1: 基准缺失/部分缺失告警接入 all_warnings，自动进入
         # backtest_view_model 的 `unreliable` 判定，让相对指标降级在 UI 可见。
         if benchmark_warning is not None:
@@ -553,11 +557,19 @@ class VectorBacktestEngine:
         start_str = first_date.strftime("%Y%m%d")
         end_str = trade_dates[-1].strftime("%Y%m%d")
 
-        # D4-04①：多加载回测起点前若干交易日的行情用于预热 avg_daily_volume，
-        # 避免起点首几日均量为 null 导致滑点静默退化为 fixed_bps。日历不可得或
-        # 回溯失败时退回回测起点（等价旧行为，不伪造自然日起点）。
-        warmup_start = await self._resolve_warmup_start(first_date)
-        load_start_str = warmup_start.strftime("%Y%m%d") if warmup_start is not None else start_str
+        # D4-04① / D05-06：仅成交量滑点模型且在启用滑点（slippage_bps>0）时才读取
+        # avg_daily_volume，需要加载预热区。fixed_bps 或零滑点不读该列，无条件回溯预热
+        # 会多加载 20 日行情 IO，并对次新股产出无业务含义的「预热不足」告警
+        # （误报 → UI 误判 unreliable）。
+        needs_volume_warmup = self.config.slippage_model != "fixed_bps" and self.config.slippage_bps > 0
+        if needs_volume_warmup:
+            # 多加载回测起点前若干交易日的行情用于预热 avg_daily_volume，避免起点
+            # 首几日均量为 null 导致滑点静默退化为 fixed_bps。日历不可得或回溯失败时
+            # 退回回测起点（等价旧行为，不伪造自然日起点）。
+            warmup_start = await self._resolve_warmup_start(first_date)
+            load_start_str = warmup_start.strftime("%Y%m%d") if warmup_start is not None else start_str
+        else:
+            load_start_str = start_str
 
         # D4-9: 传 ts_code_list 裁剪为信号涉及标的，避免全市场行情一次入内存；
         # None/空时由 DAO 判定为不带 ts_code_list 条件（等价全市场旧行为）。
@@ -586,11 +598,14 @@ class VectorBacktestEngine:
         if quotes_df.is_empty():
             raise ValueError("No quotes data found")
 
-        # D4-04①：即使已预热，新股/长期停牌等仍可能首日均量为 null → 显式告警，
-        # 不得让滑点静默退化为 fixed_bps（R21：已知不可信不得伪装成无信息）。
-        warmup_warning = self._warmup_insufficient_warning(quotes_df, start_str, end_str)
-        if warmup_warning:
-            data_warnings.append(warmup_warning)
+        # D4-04① / D05-06：仅成交量滑点模型需要该告警；fixed_bps 的滑点与均量无关，
+        # 对次新股告警属误报。
+        if needs_volume_warmup:
+            # 即使已预热，新股/长期停牌等仍可能首日均量为 null → 显式告警，
+            # 不得让滑点静默退化为 fixed_bps（R21：已知不可信不得伪装成无信息）。
+            warmup_warning = self._warmup_insufficient_warning(quotes_df, start_str, end_str)
+            if warmup_warning:
+                data_warnings.append(warmup_warning)
 
         quotes_df, suspend_warning = await self._enrich_suspend_status(quotes_df, start_str, end_str)
         if suspend_warning:
@@ -728,6 +743,75 @@ class VectorBacktestEngine:
                 "这些标的的滑点退化为固定 bps（未计入成交量冲击）。"
                 "常见于新上市 / 长期停牌或交易日历回溯不足，请补齐历史行情后重跑。"
             ),
+        )
+
+    def _slippage_degraded_warning(
+        self,
+        trades: pl.DataFrame,
+        quotes_df: pl.DataFrame,
+        trade_dates: list[date],
+    ) -> DataWarning | None:
+        """成交量滑点模型在实际成交时因均量不可用而退化 → 结果级告警（D05-06 / R21）。
+
+        volume_ratio / sqrt_volume 读取 ``avg_daily_volume``；该值为 null / 非有限 /
+        <=0 时 ``TransactionCostModel`` 会静默退回 fixed_bps。首日检查
+        （:meth:`_warmup_insufficient_warning`）只覆盖回测首日，无法发现首日后上市的
+        次新股，或 vol 缺失使均量为 0 的标的——这些成交的冲击成本被静默低估。此处按
+        实际成交逐笔核对均量，把已知退化如实披露（R21：已知不可信不得伪装成无信息）。
+
+        退市清算（``exit_reason=DELISTED``）按设计无成交量，显式传
+        ``avg_daily_volume=None`` 退化为固定滑点，属假设而非数据缺陷，排除以免误报。
+        """
+        # slippage_bps=0 时两种模型均为零滑点，均量退化不改变结果，告警只会误报。
+        if self.config.slippage_model == "fixed_bps" or self.config.slippage_bps <= 0 or trades.is_empty():
+            return None
+        if "ts_code" not in trades.columns or "trade_date" not in trades.columns:
+            return None
+
+        date_key = pl.col("trade_date").cast(pl.Utf8).str.replace_all("-", "").str.slice(0, 8)
+        selected = [pl.col("ts_code"), date_key.alias("date_key")]
+        if "exit_reason" in trades.columns:
+            selected.append(pl.col("exit_reason"))
+        trade_keys = trades.select(selected)
+        if "exit_reason" in trade_keys.columns:
+            trade_keys = trade_keys.filter(
+                pl.col("exit_reason").is_null() | (pl.col("exit_reason") != "DELISTED")
+            ).drop("exit_reason")
+
+        if "avg_daily_volume" in quotes_df.columns:
+            avg = quotes_df.select(
+                pl.col("ts_code"),
+                date_key.alias("date_key"),
+                pl.col("avg_daily_volume").cast(pl.Float64, strict=False).alias("avg_daily_volume"),
+            ).unique(subset=["ts_code", "date_key"], keep="first")
+            joined = trade_keys.join(avg, on=["ts_code", "date_key"], how="left")
+            avg_ok = (
+                pl.col("avg_daily_volume").is_not_null()
+                & pl.col("avg_daily_volume").is_finite()
+                & (pl.col("avg_daily_volume") > 0)
+            ).fill_null(False)
+            degraded = joined.filter(~avg_ok)
+        else:
+            # 无均量列时成本模型对每笔成交都拿不到 avg_daily_volume → 全部退化。
+            degraded = trade_keys
+        if degraded.is_empty():
+            return None
+
+        codes = sorted(degraded["ts_code"].unique().to_list())
+        sample = "、".join(codes[:5])
+        more = f" 等共 {len(codes)} 只" if len(codes) > 5 else ""
+        return DataWarning(
+            warning_type="slippage_cost_degraded",
+            start_date=trade_dates[0].strftime("%Y%m%d"),
+            end_date=trade_dates[-1].strftime("%Y%m%d"),
+            affected_stock_count=len(codes),
+            error_message=(
+                f"成交量滑点模型（{self.config.slippage_model}）在 {degraded.height} 笔成交中"
+                f"因平均成交量（avg_daily_volume）缺失、非有限或非正而退化为固定 bps 滑点：{sample}{more}。"
+                "这些成交的冲击成本未计入成交量，常见于首日后上市、长期停牌或 vol 缺失的标的，"
+                "请补齐历史行情后重跑。"
+            ),
+            category=WarningCategory.DATA_QUALITY,
         )
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)

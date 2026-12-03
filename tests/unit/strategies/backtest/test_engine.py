@@ -5,6 +5,7 @@ import asyncio
 import math
 from dataclasses import replace
 from datetime import date, datetime
+from typing import Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pandas as pd
@@ -2211,8 +2212,20 @@ class TestLoadQuotesWarmup:
             for d in dates
         ]
 
-    def _engine(self, quotes_pd, calendar):
-        config = BacktestConfig(start_date=date(2024, 1, 1), end_date=date(2024, 1, 31))
+    def _engine(
+        self,
+        quotes_pd,
+        calendar,
+        slippage_model: Literal["fixed_bps", "volume_ratio", "sqrt_volume"] = "volume_ratio",
+        slippage_bps: float = 5.0,
+    ):
+        # D05-06：预热只服务于成交量滑点模型，本类用例显式使用 volume_ratio 验证预热链路。
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            slippage_model=slippage_model,
+            slippage_bps=slippage_bps,
+        )
         engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
         engine.config = config
         engine.cache = MagicMock()
@@ -2293,6 +2306,50 @@ class TestLoadQuotesWarmup:
         assert "688001.SH" in matched[0].error_message
 
     @pytest.mark.asyncio
+    async def test_fixed_bps_skips_warmup_io_and_warning(self):
+        """D05-06：fixed_bps 不读 avg_daily_volume，不得回溯预热或对次新股误报预热不足。
+
+        误报会经 data_quality 告警把正常回测判为 unreliable；同时无谓多加载 20 日行情。
+        """
+        import pandas as pd
+
+        calls: list = []
+        calendar = self._fake_calendar(date(2024, 1, 1), calls)
+        backtest = [date(2024, 1, 21), date(2024, 1, 22)]
+        rows = self._rows("000001.SZ", backtest) + self._rows("688001.SH", backtest)
+        engine = self._engine(pd.DataFrame(rows), calendar, slippage_model="fixed_bps")
+
+        _result, warnings = await engine._load_quotes(backtest)
+
+        # 未触发日历回溯预热（省 IO），行情加载起点即回测起点
+        assert calls == []
+        kwargs = engine.cache.quote_dao.get_daily_quotes.await_args.kwargs
+        assert kwargs["start_date"] == "20240121"
+        # 次新股首日均量为 null 也不得产出成交量预热告警（fixed_bps 与之无关）
+        assert not [w for w in warnings if w.warning_type == "avg_daily_volume_warmup_insufficient"]
+
+    @pytest.mark.asyncio
+    async def test_zero_slippage_bps_skips_warmup_without_warning(self):
+        """slippage_bps=0 时成交量模型同为无滑点，预热与告警均无业务含义，不得误报。"""
+        import pandas as pd
+
+        calls: list = []
+        calendar = self._fake_calendar(date(2024, 1, 1), calls)
+        backtest = [date(2024, 1, 21), date(2024, 1, 22)]
+        engine = self._engine(
+            pd.DataFrame(self._rows("688001.SH", backtest)),
+            calendar,
+            slippage_model="volume_ratio",
+            slippage_bps=0.0,
+        )
+
+        _, warnings = await engine._load_quotes(backtest)
+
+        assert calls == []
+        assert engine.cache.quote_dao.get_daily_quotes.await_args.kwargs["start_date"] == "20240121"
+        assert not [w for w in warnings if w.warning_type == "avg_daily_volume_warmup_insufficient"]
+
+    @pytest.mark.asyncio
     async def test_calendar_dataframe_result_is_normalized_to_scalar(self):
         """真实路径：trade_cal 返回 DataFrame 时归一为标量日期，预热生效且仍过滤回区间（D4-04 回归）。
 
@@ -2343,7 +2400,12 @@ class TestWarmupHelpers:
     @staticmethod
     def _engine_with_calendar(calendar) -> VectorBacktestEngine:
         engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
-        engine.config = BacktestConfig(start_date=date(2024, 1, 1), end_date=date(2024, 1, 31))
+        # D05-06：预热链路仅对成交量滑点模型生效。
+        engine.config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            slippage_model="volume_ratio",
+        )
         engine.cache = MagicMock()
         engine.trade_calendar = calendar
         return engine
@@ -2476,6 +2538,187 @@ class TestWarmupHelpers:
         )
 
         assert engine._warmup_insufficient_warning(frame, "20240121", "20240122") is None
+
+
+class TestSlippageDegradedWarning:
+    """D05-06：成交量滑点模型在实际成交时因均量缺失/非正退化，必须落为结果级告警。"""
+
+    _DATES = [date(2024, 1, 22), date(2024, 1, 23)]
+
+    @staticmethod
+    def _engine(
+        slippage_model: Literal["fixed_bps", "volume_ratio", "sqrt_volume"],
+        slippage_bps: float = 5.0,
+    ) -> VectorBacktestEngine:
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            slippage_model=slippage_model,
+            slippage_bps=slippage_bps,
+        )
+        return engine
+
+    @staticmethod
+    def _trades(*entries: tuple[str, date, str | None]) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "trade_date": [e[1] for e in entries],
+                "ts_code": [e[0] for e in entries],
+                "action": ["buy" if e[2] is None else "sell" for e in entries],
+                "exit_reason": [e[2] for e in entries],
+            },
+            schema={"trade_date": pl.Date, "ts_code": pl.Utf8, "action": pl.Utf8, "exit_reason": pl.Utf8},
+        )
+
+    @staticmethod
+    def _quotes(rows: list[tuple[str, date, float | None]]) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": [r[0] for r in rows],
+                "trade_date": [r[1] for r in rows],
+                "avg_daily_volume": [r[2] for r in rows],
+            },
+            schema={"ts_code": pl.Utf8, "trade_date": pl.Date, "avg_daily_volume": pl.Float64},
+        )
+
+    def test_volume_ratio_flags_trade_after_listing(self):
+        """首日后上市的次新股成交：首日检查覆盖不到，须在实际成交时补报（漏报修复）。"""
+        engine = self._engine("volume_ratio")
+        trades = self._trades(("688001.SH", date(2024, 1, 22), None))
+        quotes = self._quotes([("000001.SZ", date(2024, 1, 22), 1_000_000.0), ("688001.SH", date(2024, 1, 22), None)])
+
+        warning = engine._slippage_degraded_warning(trades, quotes, self._DATES)
+
+        assert warning is not None
+        assert warning.warning_type == "slippage_cost_degraded"
+        assert warning.category == WarningCategory.DATA_QUALITY
+        assert warning.affected_stock_count == 1
+        assert "688001.SH" in warning.error_message
+        assert "1 笔" in warning.error_message
+
+    def test_zero_or_nan_avg_flags_degradation(self):
+        """vol 缺失使均量为 0 / NaN 时同样退化为 fixed_bps，须计入受影响笔数。"""
+        engine = self._engine("sqrt_volume")
+        trades = self._trades(
+            ("000001.SZ", date(2024, 1, 22), None),
+            ("000002.SZ", date(2024, 1, 23), None),
+        )
+        quotes = self._quotes([("000001.SZ", date(2024, 1, 22), 0.0), ("000002.SZ", date(2024, 1, 23), float("nan"))])
+
+        warning = engine._slippage_degraded_warning(trades, quotes, self._DATES)
+
+        assert warning is not None
+        assert warning.affected_stock_count == 2
+        assert "2 笔" in warning.error_message
+
+    def test_healthy_avg_produces_no_warning(self):
+        """均量有效时不产告警（避免对正常回测误报 unreliable）。"""
+        engine = self._engine("volume_ratio")
+        trades = self._trades(("000001.SZ", date(2024, 1, 22), None))
+        quotes = self._quotes([("000001.SZ", date(2024, 1, 22), 1_000_000.0)])
+
+        assert engine._slippage_degraded_warning(trades, quotes, self._DATES) is None
+
+    def test_fixed_bps_never_warns(self):
+        """fixed_bps 不读均量，均量为空也不构成退化（误报修复）。"""
+        engine = self._engine("fixed_bps")
+        trades = self._trades(("688001.SH", date(2024, 1, 22), None))
+        quotes = self._quotes([("688001.SH", date(2024, 1, 22), None)])
+
+        assert engine._slippage_degraded_warning(trades, quotes, self._DATES) is None
+
+    def test_zero_slippage_bps_produces_no_warning(self):
+        """slippage_bps=0 时成交量模型与 fixed_bps 同为零滑点，退化不改变结果，不得误报。"""
+        engine = self._engine("volume_ratio", slippage_bps=0.0)
+        trades = self._trades(("688001.SH", date(2024, 1, 22), None))
+        quotes = self._quotes([("688001.SH", date(2024, 1, 22), None)])
+
+        assert engine._slippage_degraded_warning(trades, quotes, self._DATES) is None
+
+    def test_delisted_liquidation_excluded(self):
+        """退市清算按设计无成交量（avg=None 属假设），不得误报为数据质量退化。"""
+        engine = self._engine("volume_ratio")
+        trades = self._trades(("000001.SZ", date(2024, 1, 22), "DELISTED"))
+        quotes = self._quotes([])
+
+        assert engine._slippage_degraded_warning(trades, quotes, self._DATES) is None
+
+    def test_missing_avg_column_marks_all_trades_degraded(self):
+        """行情缺 avg_daily_volume 列时成本模型拿不到均量 → 全部成交退化。"""
+        engine = self._engine("volume_ratio")
+        trades = self._trades(("000001.SZ", date(2024, 1, 22), None))
+        quotes = pl.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [date(2024, 1, 22)]})
+
+        warning = engine._slippage_degraded_warning(trades, quotes, self._DATES)
+
+        assert warning is not None
+        assert warning.warning_type == "slippage_cost_degraded"
+        assert warning.category == WarningCategory.DATA_QUALITY
+        assert warning.affected_stock_count == 1
+        assert "1 笔" in warning.error_message
+
+    @pytest.mark.asyncio
+    async def test_run_merges_slippage_degraded_warning(self, monkeypatch):
+        """run() 必须把成交时的滑点退化汇入 result.data_warnings（端到端接线）。"""
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 5),
+            slippage_model="volume_ratio",
+        )
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = config
+        engine.cost_model = MagicMock()
+        engine.data_provider = MagicMock()
+        engine.data_provider.get_stock_meta = AsyncMock(return_value={})
+        engine.strategy_adapter = MagicMock()
+
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        empty_signals = pl.DataFrame({"ts_code": [], "trade_date": [], "signal_rank": []})
+        trades = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 3)],
+                "ts_code": ["688001.SH"],
+                "action": ["buy"],
+                "exit_reason": [None],
+            },
+            schema={"trade_date": pl.Date, "ts_code": pl.Utf8, "action": pl.Utf8, "exit_reason": pl.Utf8},
+        )
+        quotes = self._quotes([("688001.SH", date(2024, 1, 3), None)])
+
+        monkeypatch.setattr(engine, "_get_trade_dates", AsyncMock(return_value=trade_dates))
+        monkeypatch.setattr(engine, "_load_benchmark", AsyncMock(return_value=pl.DataFrame()))
+        monkeypatch.setattr(engine, "_generate_signals", AsyncMock(return_value=empty_signals))
+        monkeypatch.setattr(engine, "_load_quotes", AsyncMock(return_value=(quotes, [])))
+        monkeypatch.setattr(
+            engine,
+            "_simulate_trades",
+            MagicMock(return_value=(trades, pl.DataFrame(), pl.DataFrame(), [], 0)),
+        )
+        monkeypatch.setattr(
+            engine, "_calc_ic_series", MagicMock(return_value=(pl.Series([], dtype=pl.Float64), [], []))
+        )
+        monkeypatch.setattr(engine, "_calc_benchmark_returns", MagicMock(return_value=(pl.DataFrame(), None)))
+        monkeypatch.setattr(engine, "_calc_period_stats", MagicMock(return_value={}))
+        monkeypatch.setattr(
+            BacktestMetrics, "calc_nav_curve", MagicMock(return_value=pl.Series([0.0, 0.0], dtype=pl.Float64))
+        )
+        monkeypatch.setattr(
+            BacktestMetrics, "calc_daily_returns", MagicMock(return_value=pl.Series([0.0, 0.0], dtype=pl.Float64))
+        )
+        monkeypatch.setattr(BacktestMetrics, "calc_all_metrics", MagicMock(return_value={}))
+        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", MagicMock(return_value={}))
+
+        strategy = MagicMock()
+        strategy.name = "mock_strategy"
+
+        result = await engine.run(strategy=strategy)
+
+        matched = [
+            w for w in result.data_warnings if isinstance(w, DataWarning) and w.warning_type == "slippage_cost_degraded"
+        ]
+        assert len(matched) == 1
+        assert matched[0].category == WarningCategory.DATA_QUALITY
 
 
 class TestGenerateSignals:

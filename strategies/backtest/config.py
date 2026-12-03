@@ -58,6 +58,9 @@ class DataWarning:
         # D4-04①：回测首日成交量预热不足（avg_daily_volume 为 null），滑点退化为
         # fixed_bps。已知不可信不得静默伪装成「无问题」（R21）。
         "avg_daily_volume_warmup_insufficient",
+        # D05-06 / R21：成交量滑点模型在实际成交时因 avg_daily_volume 缺失/非正
+        # （首日后上市、长停、vol 缺失）退化为 fixed_bps，须按成交逐笔披露。
+        "slippage_cost_degraded",
         # D4-07 / R21：配置 position_sizing=market_cap_weight，但信号日市值缺失，
         # 该调仓日实际按等权执行。必须显式披露，不得让结果继续宣称市值加权。
         "position_sizing_degraded",
@@ -163,6 +166,8 @@ class WarningCategory:
         "qfq_adjustment_unknown": "data_quality",
         # D4-04①：成交量预热不足 → data_quality（滑点退化属已知不可信，R21 fail-closed）。
         "avg_daily_volume_warmup_insufficient": "data_quality",
+        # D05-06：成交时均量缺失/非正导致滑点退化 → data_quality（R21 fail-closed）。
+        "slippage_cost_degraded": "data_quality",
         # D4-07：市值加权降级为等权 → data_quality（实际执行与配置不符属产品结论失真）。
         "position_sizing_degraded": "data_quality",
     }
