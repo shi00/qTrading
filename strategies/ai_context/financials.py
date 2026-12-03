@@ -88,6 +88,11 @@ async def _build_multi_period_financials(
         if df is None or df.empty:
             return ("", False)
 
+        # 统一按报告期降序（与 _latest_aligned_values 口径一致）：趋势类指标取
+        # 最新 4 期、单值指标取最新一期，不得依赖预取/缓存帧的输入行序。
+        if "end_date" in df.columns:
+            df = df.sort_values("end_date", ascending=False, na_position="last", kind="stable")
+
         parts = []
 
         if "roe" in df.columns:
@@ -317,11 +322,15 @@ def _format_holder_trade_section(df: pd.DataFrame) -> str:
     入参 df 由 ``get_stk_holdertrade_batch`` 返回，包含近期增减持记录。
     最多展示 3 条最近记录。
 
-    格式示例：``- 股东增减持: 2024-06-01 张三 增持 100.00 万股（增持比例 0.5%）``
+    格式示例：``- 股东增减持: 2024-06-01 张三 增持 100.00 股（增持比例 0.5%）``
+    ``change_vol`` 为 Tushare ``stk_holdertrade`` 原始值，单位为「股」。
     """
     if df is None or df.empty:
         return ""
-    recent = df.sort_values("ann_date", ascending=False).head(3)
+    if "ann_date" in df.columns:
+        recent = df.sort_values("ann_date", ascending=False).head(3)
+    else:
+        recent = df.head(3)
     items: list[str] = []
     for _, row in recent.iterrows():
         ann_date = row.get("ann_date")
