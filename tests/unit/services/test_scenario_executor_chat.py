@@ -653,7 +653,8 @@ class TestChatStreamFailureExposure:
             binding=_binding(),
         )
         assert outcome.status == "failed"
-        assert outcome.transport_state == "failed"
+        # D06-06：已公开分片后断流——传输事实未知，不得折叠为确认失败（R21）
+        assert outcome.transport_state == "unknown"
         assert outcome.partial_text == "ab"
         assert outcome.response is None
         assert "public fragments" in (outcome.error_code or "")
@@ -682,6 +683,8 @@ class TestChatStreamFailureExposure:
         )
         assert outcome.status == "failed"
         assert outcome.error_code == "OUTBOUND_UNCONFIRMED"
+        # D06-06：未确认外发——响应缺失但传输事实未知（不得折叠为确认失败，R21）
+        assert outcome.transport_state == "unknown"
         assert outcome.settlement_state == "unknown"  # 费用无法证明，不伪装 settled
         assert len(adapter.invoke_calls) == 1  # 不自动重试
         terminal = recorder.submit_terminal.await_args.args[0]
@@ -895,6 +898,32 @@ class TestChatCancelPropagation:
         assert type(excinfo.value) is asyncio.CancelledError  # R2：不包装不吞没
         terminal = recorder.submit_terminal.await_args.args[0]
         assert terminal.status == "cancelled"
+
+    @pytest.mark.asyncio
+    async def test_strict_cancel_before_begin_does_not_insert_attempt_row(self):
+        """D06-06 / T-04：严格路径在 ``begin_attempt`` 前取消——cancelled 终态只
+        转换预留（``insert_if_missing=False``），不得由结算凭活跃预留补写未经
+        ``begin_attempt`` 的 attempt 行（与其余前置失败分支同口径）。"""
+        adapter = _ScriptedChatAdapter([((), None, _chat_ok_response())])
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+
+        async def _cancel(*args: Any, **kwargs: Any) -> None:
+            raise asyncio.CancelledError()
+
+        # 预留 / 派发绑定成功后、begin_attempt 前于授权处取消
+        executor._config_service.authorize_attempt = AsyncMock(side_effect=_cancel)
+        with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2
+            await executor.execute_chat_turn(
+                _chat_request(),
+                _snapshot((_candidate(0, "conn-remote"),), (_remote_conn(),)),
+                binding=_binding(),
+            )
+        recorder.begin_attempt.assert_not_awaited()
+        terminal = recorder.submit_terminal.await_args.args[0]
+        assert terminal.status == "cancelled"
+        assert terminal.insert_if_missing is False  # 不靠预留背书补写 attempt 行
+        assert terminal.reservation_id is not None  # 外发未开始 → 携带预留 token
 
 
 class TestChatAdapterProtocolGate:

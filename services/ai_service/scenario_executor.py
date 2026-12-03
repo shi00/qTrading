@@ -617,6 +617,9 @@ class ScenarioExecutor:
                 usages=(),
                 attempt_id=scope.attempt_id,
                 partial_text=exposure.partial_text,
+                # D06-06：已公开分片后断流——传输未完成，事实为未知（不得折叠为
+                # 确认失败，R21）。
+                transport_state="unknown",
                 stop_traversal=True,
             )
 
@@ -662,7 +665,11 @@ class ScenarioExecutor:
         # 失败终态：拒绝回合（完整 response，传输事实成立）、分片后失败
         # （partial/unknown）与确认失败分别承载（INV-07，R21 不伪装）。
         transport: ChatTurnTransportState = "failed"
-        if candidate is not None and candidate.chat_response is not None:
+        if candidate is not None and candidate.transport_state is not None:
+            # D06-06：响应缺失但传输事实显式承载（已公开分片后断流 / 未确认外发）
+            # → 原样投影 unknown，不折叠为确认失败（R21）。
+            transport = candidate.transport_state
+        elif candidate is not None and candidate.chat_response is not None:
             # M09：传输事实原样投影（拒绝回合 ok；传输未完成 failed / unknown）
             transport = candidate.chat_response.transport_state
         outcome = ChatTurnOutcome(
@@ -1651,6 +1658,8 @@ class ScenarioExecutor:
                             reservation_id,
                             metadata=attempt_metadata,
                             ledger=ledger,
+                            # D06-06：拒绝尝试真实耗时（尝试起点 → 终态构造）。
+                            duration_ms=_elapsed_ms(clock, attempt_started_at),
                         )
                         return _CandidateOutcome(
                             status="failed",
@@ -1696,6 +1705,9 @@ class ScenarioExecutor:
                             usages=(),
                             halt_candidates=True,
                             attempt_id=attempt_id,
+                            # D06-06：外发已发起而提供方是否处理不可证明——传输
+                            # 事实未知（不得折叠为确认失败，R21）。
+                            transport_state="unknown",
                         )
                     last_reason = _adapter_failure_reason(e)
                     # F18：失败尝试即时收敛（结算该次预留 + 记失败事实，R21 不静默），
@@ -1764,6 +1776,8 @@ class ScenarioExecutor:
                     ledger=ledger,
                     metadata=attempt_metadata,
                     duration_ms=_elapsed_ms(clock, attempt_started_at),
+                    # T-04：严格路径未 begin 的取消只转换预留，不补写 attempt 行。
+                    insert_if_missing=not policy.strict_required_registration,
                 )
                 raise
 
@@ -2043,6 +2057,7 @@ class ScenarioExecutor:
         ledger: _AttemptLedgerState,
         metadata: dict[str, Any],
         duration_ms: float | None = None,
+        insert_if_missing: bool = True,
     ) -> None:
         """取消传播边界的受限清理（F19）：尽力收敛终态后由调用方 re-raise。
 
@@ -2063,6 +2078,10 @@ class ScenarioExecutor:
           被上游消费）→ 不携带预留 ID（R21：禁止记 settled 伪装费用确定），预留
           留 dispatched 经 F23 租约到期自愈为 held_unconfirmed（「结果未知」占用，
           人工处置）——对齐 F11 commit_unknown「无法证明即标注未知」精神。
+
+        T-04：``insert_if_missing`` 透传终态记录——严格路径（Agent 聊天回合）
+        在 ``begin_attempt`` 前取消时传 ``False``，只转换预留、不由结算凭活跃预留
+        补写未经 begin 的 attempt 行（与其余前置失败分支同口径）。
         """
         if ledger.concluded:
             return
@@ -2080,6 +2099,7 @@ class ScenarioExecutor:
                 reservation_id=None if outbound_started else reservation_token,
                 metadata=dict(metadata),
                 duration_ms=duration_ms,
+                insert_if_missing=insert_if_missing,
             )
         try:
             outcome = await asyncio.wait_for(
@@ -2791,6 +2811,8 @@ class _CandidateOutcome:
     B-02-3 扩展（共享执行段出口统一投影，旧入口不消费）：
     ``attempt_id`` / ``settlement_state``（ChatTurnOutcome 身份关联与结算事实）、
     ``chat_response``（chat 回合最终响应，拒绝回合随 failed 终态承载）、
+    ``transport_state``（D06-06：响应缺失时的显式传输事实——已公开分片后断流 /
+    未确认外发为 ``"unknown"``，入口不得折叠为确认失败，R21）、
     ``partial_text``（§6.4-5 已公开分片证据）、``stop_traversal``（已公开分片后
     失败——中断遍历，属连接侧事实沿常规失败路径进冷却）。
     """
@@ -2804,6 +2826,7 @@ class _CandidateOutcome:
     attempt_id: str | None = None
     settlement_state: ChatTurnSettlementState | None = None
     chat_response: ChatTurnResponse | None = None
+    transport_state: ChatTurnTransportState | None = None
     partial_text: str | None = None
     stop_traversal: bool = False
 
