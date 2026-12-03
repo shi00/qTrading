@@ -41,6 +41,32 @@ def test_ai_macro():
     print("-" * 50)
 
 
+def test_history_tail_nan_renders_na_not_flat():
+    """D04-08/R21：尾日 close 缺失时累计/5 日收益渲染 N/A，不伪装成 +0.00%。"""
+    n = 30
+    closes = list(np.linspace(10.0, 12.0, n - 5)) + [float("nan")] * 5
+    df = pd.DataFrame(
+        {
+            "trade_date": [datetime.date(2024, 1, 1) + datetime.timedelta(days=i) for i in range(n)],
+            "close": closes,
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "vol": [1000] * n,
+            "pct_chg": [0.0] * (n - 1) + [float("nan")],
+        }
+    )
+    labels: list[str] = []
+
+    result = _build_history_text(df, ts_code="000001.SZ", stock_name="测试", labels_out=labels)
+
+    assert "nan" not in result.lower()
+    # 累计收益 / 5 日收益两行须显式为 N/A，而不是 +0.00%（K 线逐日 pct_chg=0.0
+    # 是真实平盘，不属于缺失伪装，故只校验这两个汇总字段）。
+    assert f"{I18n.get('ai_total_return')} N/A" in result
+    assert f"{I18n.get('ai_5d_return')} N/A" in result
+
+
 def _make_history_df(trade_dates, last_pct_chg):
     """构造 >5 行历史 DataFrame，最后一天 pct_chg=last_pct_chg（其余为 0），trade_date 为 date 对象。"""
     n = len(trade_dates)

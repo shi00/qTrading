@@ -121,6 +121,24 @@ class TestBuildSectorContext(unittest.TestCase):
         self.assertIn("下跌家数", result_text)
         self.assertIn("平均涨跌幅", result_text)
 
+    def test_build_sector_context_nan_avg_pct_renders_na(self):
+        """D04-08/R21：行业平均涨跌幅为 NaN/非有限时输出 N/A，不伪装成 +0.00%。"""
+
+        for bad_value in (float("nan"), float("inf"), None):
+            with self.subTest(avg_pct_chg=bad_value):
+                prefetched = PreFetchedContext()
+                prefetched.sector_stats = {
+                    "电子": {"count": 10, "up_count": 3, "down_count": 7, "avg_pct_chg": bad_value},
+                }
+                row = {"ts_code": "000001.SZ", "industry_sw_l2": "电子", "close": 10.0}
+
+                result_text, result_valid = self.strategy._build_sector_context(row, prefetched)
+
+                self.assertTrue(result_valid)
+                self.assertIn("平均涨跌幅: N/A", result_text)
+                self.assertNotIn("nan", result_text.lower())
+                self.assertNotIn("+0.00%", result_text)
+
     def test_build_sector_context_missing(self):
         """行业不存在时返回"暂无数据" """
 
@@ -912,6 +930,26 @@ class TestBuildMarketContext(unittest.TestCase):
 
         self.assertIn("空头趋势", result_text)
 
+    def test_build_market_context_missing_pct_renders_na(self):
+        """D04-08/R21：指数涨跌幅缺失/非有限时输出 N/A，不伪装成 +0.00% (平盘)。"""
+
+        market_data = {
+            "000001.SH": {"pct_chg": float("nan"), "ma20": 3100.0, "trend": "震荡整理"},
+            "399001.SZ": {"pct_chg": float("inf"), "ma20": 9500.0, "trend": "未知"},
+        }
+
+        prefetched = PreFetchedContext()
+        prefetched.market_context = market_data
+
+        row = {"ts_code": "000001.SZ", "close": 10.0}
+        result_text, result_valid = self.strategy._build_market_context(row, prefetched)
+
+        self.assertTrue(result_valid)
+        self.assertIn("N/A", result_text)
+        self.assertNotIn("nan", result_text.lower())
+        self.assertNotIn("+0.00%", result_text)
+        self.assertNotIn("平盘", result_text)
+
     def test_build_market_context_empty(self):
         """大盘数据不可用时返回提示"""
 
@@ -1214,6 +1252,9 @@ class TestComputeSectorStats(unittest.TestCase):
 
         self.assertTrue(result_valid)
         self.assertIn("暂无数据", result_text)
+        # D04-08/R21：NaN 行业归一为「未知」，不得出现 "行业统计: nan"。
+        self.assertIn("未知", result_text)
+        self.assertNotIn("nan", result_text.lower())
 
     def test_compute_sector_stats_empty_df(self):
         """空 DataFrame 返回空字典"""
@@ -1393,6 +1434,21 @@ class TestPrefetchMarketContextDateComparison(unittest.TestCase):
         prefetched = asyncio.run(self._run_prefetch(idx_df))
         self.assertNotIn("000001.SH", prefetched.market_context, "当天缺行时不得用别的日期兜底")
         self.assertIn("399001.SZ", prefetched.market_context, "其它当天有行的指数正常注入")
+
+    def test_market_context_missing_pct_kept_none(self):
+        """D04-08/R21：当天行情涨跌幅为 NaN 时保留 None，不回填 0。"""
+        idx_df = pd.DataFrame(
+            [
+                {
+                    "ts_code": "000001.SH",
+                    "trade_date": datetime.date(2024, 3, 21),
+                    "pct_chg": float("nan"),
+                    "close": 3045.0,
+                },
+            ]
+        )
+        prefetched = asyncio.run(self._run_prefetch(idx_df))
+        self.assertIsNone(prefetched.market_context["000001.SH"]["pct_chg"])
 
     def test_market_context_str_trade_date_normalized(self):
         """trade_date 传入 YYYYMMDD 字符串（真实运行形态）时仍能命中当天日期行。"""

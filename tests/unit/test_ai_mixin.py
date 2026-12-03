@@ -752,6 +752,9 @@ class TestComputeTechnicalStructure:
         # F4-ST-003: 任何字段都不应含 "nan"
         for key, value in result.items():
             assert "nan" not in str(value).lower(), f"F4-ST-003 违规：{key} 含 'nan': {value}"
+        # D04-08/R21: 尾日价格缺失时 5 日涨跌保留缺失语义，渲染 N/A 而非 0.0%
+        assert "N/A" in result["price_trend_5d"]
+        assert "+0.0%" not in result["price_trend_5d"]
 
 
 class TestGetLimitPct:
