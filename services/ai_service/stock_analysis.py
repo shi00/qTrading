@@ -55,8 +55,6 @@ from utils.log_decorators import PerfThreshold, log_async_operation
 from utils.prompt_guard import (
     neutralize_external_text,
     neutralize_structural_tags,
-    sanitize_prompt,
-    validate_prompt,
 )
 from utils.time_utils import from_utc_to_cst
 
@@ -620,6 +618,9 @@ class StockAnalysisService:
         from core.prompt_base import _UNIVERSAL_RULES, build_analysis_role_prompt, get_base_prompt
 
         if ui_prompt_override and ui_prompt_override.strip():
+            # 函数内导入以保持测试对 utils.prompt_guard 的 monkeypatch 生效（D04-04 回归修复）
+            from utils.prompt_guard import sanitize_prompt, validate_prompt
+
             raw_prompt = ui_prompt_override.strip()
             is_valid, warning = validate_prompt(raw_prompt)
             if not is_valid:
