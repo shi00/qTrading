@@ -1895,6 +1895,49 @@ class TestCashReserveAndSlotGuard:
         assert len(buys) == 1
         assert sum(t["net_amount"] for t in buys) <= 40_000.0 + 1e-6
 
+    def test_reallocate_unfilled_headroom_bounded_by_single_stock_cap(self) -> None:
+        """D05-03: 补分配按单股硬上限余量续投；硬上限已满时不再越界买入。"""
+        sim = self._simulator(max_position_count=10, reallocate_unfilled=True)
+        sim.cash = 100_000.0
+        quotes = {"000002.SZ": self._quote("000002.SZ", 10.0)}
+        buy_targets = {"000002.SZ": 50_000.0}
+        spent_by_code = {"000002.SZ": 20_000.0}
+        exec_date = date(2024, 1, 8)
+
+        # 硬上限 3 万、已投入 2 万 → 余量 1 万 → 补 1000 股（10 元）
+        sim._reallocate_unfilled_budget(
+            exec_date,
+            buy_targets,
+            quotes,
+            ["000002.SZ"],
+            30_000.0,
+            spent_by_code,
+            spendable_remaining=50_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+            current_values={"000002.SZ": 0.0},
+            max_single_value=30_000.0,
+        )
+        assert sim.positions["000002.SZ"]["volume"] == 1000
+        assert sim.positions["000002.SZ"]["volume"] * 10.0 <= 30_000.0 + 1e-6
+
+        # 已有持仓 2.5 万 + 已投入 1 万已超硬上限 → 余量 <= 0，不再成交
+        buys_before = [t for t in sim.trades_list if t["action"] == "buy"]
+        sim._reallocate_unfilled_budget(
+            exec_date,
+            buy_targets,
+            quotes,
+            ["000002.SZ"],
+            30_000.0,
+            spent_by_code,
+            spendable_remaining=50_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+            current_values={"000002.SZ": 25_000.0},
+            max_single_value=30_000.0,
+        )
+        assert [t for t in sim.trades_list if t["action"] == "buy"] == buys_before
+
     def test_new_positions_respect_remaining_slots(self) -> None:
         """槽位耗尽后跳过新标的并留痕；已有持仓加仓不消耗新槽位。"""
         sim = self._simulator(max_position_count=1)

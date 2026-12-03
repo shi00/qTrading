@@ -295,9 +295,10 @@ class BacktestConfig:
     默认 False：保持旧行为——`lot_size_indivisible` 标的被跳过、预算闲置，
     数值与既有回测完全一致（向后兼容）。
 
-    True：按信号强度降序对高价位标的按原目标金额重新尝试买入，把整手取整
-    释放的预算重新投入组合。会改变收益数值（释放的闲置预算被用出），
-    与默认配置的结果不可比；开启时每次补分配都追加 data_warning 提示。
+    True：按信号强度降序，把整手取整释放的预算在未触及单股硬上限
+    （investable × max_single_weight）的标的上补投，重新投入组合。会改变收益数值
+    （释放的闲置预算被用出），与默认配置的结果不可比；开启时补分配仅写 engine
+    日志留存审计，不追加 data_warning（配置侧补分配，非数据质量缺陷）。
     """
 
     def validate(self) -> list[str]:

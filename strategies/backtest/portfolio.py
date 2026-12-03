@@ -281,7 +281,20 @@ class PortfolioSimulator:
             else:
                 order_full = [r["ts_code"] for r in weights_df.iter_rows(named=True)]
             signal_order = [c for c in order_full if c in to_buy]
-            self._buy_to_target(exec_date, to_buy, quotes_by_code, budget, signal_order=signal_order)
+            # D05-03：补分配的可投空间必须以「单股硬上限」而非第一遍的目标差额为基准——
+            # 真实路径下 sum(to_buy) <= budget，第一遍每个标的的 target 差额都已被买到
+            # 不足一手以内（或高价股 target < 1 手），按 target 计算的缺口恒不足以再买
+            # 一手，补分配会退化为 NO-OP。
+            max_single_value = investable * self.config.max_single_weight
+            self._buy_to_target(
+                exec_date,
+                to_buy,
+                quotes_by_code,
+                budget,
+                signal_order=signal_order,
+                current_values=current_values,
+                max_single_value=max_single_value,
+            )
 
     def _handle_empty_signal(
         self,
@@ -683,6 +696,8 @@ class PortfolioSimulator:
         quotes_by_code: dict[str, pl.DataFrame],
         budget: float,
         signal_order: list[str] | None = None,
+        current_values: dict[str, float] | None = None,
+        max_single_value: float | None = None,
     ) -> None:
         """对指定标的按目标买入金额建仓/加仓。
 
@@ -719,6 +734,10 @@ class PortfolioSimulator:
             budget: 买入总预算上限。
             signal_order: 信号从强到弱的 ts_code 序列，供补分配按信号强度降序
                 消费释放预算；缺省 None 时按目标金额降序（确定性兜底）。
+            current_values: {ts_code: 调仓前持仓市值}，供补分配按单股硬上限计算可投空间；
+                缺省 None 视为无既有持仓（向后兼容直测调用）。
+            max_single_value: 单股硬上限（investable × max_single_weight）；缺省 None 时
+                补分配退化为按第一遍目标差额续投（旧语义），避免直调方语义漂移。
         """
         # D4-03：新开仓槽位——冻结未卖出的旧仓已占用 positions 计数，只有剩余空位才能开新仓；
         # 已有持仓加仓不消耗槽位。每次新开仓成交后实时扣减。
@@ -931,6 +950,8 @@ class PortfolioSimulator:
                 spendable_remaining=remaining_budget,
                 available_slots=available_slots,
                 slot_blocked=slot_blocked,
+                current_values=current_values,
+                max_single_value=max_single_value,
             )
 
     def _apply_buy(
@@ -1002,13 +1023,22 @@ class PortfolioSimulator:
         spendable_remaining: float,
         available_slots: int,
         slot_blocked: set[str],
+        current_values: dict[str, float] | None = None,
+        max_single_value: float | None = None,
     ) -> None:
         """BT-05 建议2：把整手取整释放的预算按信号强度降序补分配。
 
-        对第一遍已部分成交/现金被占的候选，按缺口（target_value - 已投入）续投，
-        累计新增投入不超过 released_budget，且单标的投入不突破其目标金额
-        （目标金额 = investable × weight <= investable × max_single_weight，
-        因此补分配天然不突破 max_single_weight）。
+        对第一遍已部分成交/现金被占的候选，按可投空间续投，累计新增投入不超过
+        released_budget，且与主买入共享现金预留垫与剩余槽位约束。
+
+        D05-03：可投空间由「单股硬上限」而非第一遍目标差额决定——
+        ``cap_value = max_single_value if max_single_value is not None else buy_targets[ts_code]``，
+        ``headroom = cap_value - current_values[ts_code] - spent_by_code[ts_code]``。
+        真实 ``_rebalance_diff`` 路径下 ``sum(buy_targets) <= budget``，第一遍每个标的
+        离目标差额均不足一手（或高价股 target < 1 手），按目标差额计算的缺口恒不足以
+        再买一手，补分配会退化为 NO-OP；改为按硬上限余量续投后，释放预算才能真正
+        用出，同时单股总持仓仍不超过 ``investable × max_single_weight``。
+        ``max_single_value`` 缺省 None 时回退到目标差额（旧语义，兼容直测调用）。
 
         D4-03：补分配与主买入共享同一预算约束——累计含费用支出同时受
         ``released_budget`` 与 ``spendable_remaining``（已扣现金预留垫）限制；
@@ -1062,9 +1092,12 @@ class PortfolioSimulator:
                 if raw_entry_price >= float(up_price) - 1e-6:
                     continue
 
-            # 缺口 = 目标金额 - 第一遍已投入；已满额标的跳过，避免二次超买。
-            gap = buy_targets[ts_code] - spent_by_code.get(ts_code, 0.0)
-            if gap <= 0:
+            # D05-03：可投空间按单股硬上限余量计算（见方法 docstring）；
+            # max_single_value 缺省时回退到第一遍目标差额，保持直测调用旧语义。
+            cap_value = max_single_value if max_single_value is not None else buy_targets[ts_code]
+            position_value = (current_values or {}).get(ts_code, 0.0)
+            headroom = cap_value - position_value - spent_by_code.get(ts_code, 0.0)
+            if headroom <= 0:
                 continue
 
             # UIR-F11-002: 整手按名义价/名义股数计算，记账再换算回复权单位。
@@ -1073,7 +1106,7 @@ class PortfolioSimulator:
                 continue
             # D4-04②：按板块申报规则取整（科创板 200 股起、1 股递增；主板 100 股整数倍）。
             # D4-03：可用额度同时受释放预算与剩余可动用现金（含预留垫约束）限制。
-            volume = round_buy_volume(ts_code, min(gap, remaining_budget, remaining_cash) / raw_entry_price)
+            volume = round_buy_volume(ts_code, min(headroom, remaining_budget, remaining_cash) / raw_entry_price)
             if volume <= 0:
                 continue
 
