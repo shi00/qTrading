@@ -1,6 +1,7 @@
 """交易成本模型单元测试"""
 
 from datetime import date
+from typing import Literal
 
 import pytest
 
@@ -257,8 +258,14 @@ class TestInvalidTradeInputsRejected:
             model.calculate(price=10.0, volume=1_000_000, is_buy=False, avg_daily_volume=100.0)
 
     def test_non_positive_avg_daily_volume_falls_back_to_fixed(self) -> None:
-        """avg_daily_volume 为 0/NaN/负时退回固定滑点，不产生负滑点或除零。"""
-        for avg in (0.0, -100.0, float("nan")):
-            model = TransactionCostModel(TransactionCostConfig(slippage_model="sqrt_volume", slippage_bps=5.0))
-            cost = model.calculate(price=10.0, volume=1000, is_buy=False, avg_daily_volume=avg)
-            assert cost.slippage_adjusted_price == pytest.approx(10.0 * (1 - 5 / 10000))
+        """avg_daily_volume 为 0/NaN/负时两种成交量模型都退回固定滑点，不产生负滑点或除零。
+
+        D05-06：engine 侧按实际成交补报该退化（slippage_cost_degraded），此处锁定模型
+        层的退化语义不变。
+        """
+        model_names: tuple[Literal["sqrt_volume", "volume_ratio"], ...] = ("sqrt_volume", "volume_ratio")
+        for model_name in model_names:
+            for avg in (0.0, -100.0, float("nan")):
+                model = TransactionCostModel(TransactionCostConfig(slippage_model=model_name, slippage_bps=5.0))
+                cost = model.calculate(price=10.0, volume=1000, is_buy=False, avg_daily_volume=avg)
+                assert cost.slippage_adjusted_price == pytest.approx(10.0 * (1 - 5 / 10000))
