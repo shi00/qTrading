@@ -1209,13 +1209,25 @@ class VectorBacktestEngine:
         cancel_check: Callable[[], bool] | None = None,
     ) -> pl.DataFrame:
         signals_list = []
-        total_dates = len(trade_dates)
+        # D05-09：weekly/monthly 的撮合（_simulate_trades）与 IC（_calc_ic_series）只消费
+        # _build_rebalance_plan 推导的执行日；信号层必须同口径。逐日跑策略会让非调仓日的
+        # 标的污染 target_codes 行情裁剪（limit_coverage/qfq/预热告警误判为数据不可信），
+        # 其策略失败还会进入 failed_signal_dates / fail_fast，并产生成倍冗余开销。
+        # daily 频率逐日不变；signal 频率的调仓日依赖实际信号，无法静态预判，同样保持逐日。
+        if self.config.rebalance_freq in ("weekly", "monthly"):
+            # signals_by_date 对周/月频不参与判定（仅 signal 频率需要），传 None 即可。
+            rebalance_set = set(self._build_rebalance_plan(trade_dates, None, self.config.rebalance_freq))
+            signal_indices = [i for i in range(len(trade_dates) - 1) if trade_dates[i + 1] in rebalance_set]
+        else:
+            signal_indices = list(range(len(trade_dates) - 1))
 
         if trade_dates:
             # Preload all required tables for the backtest date range
             await self.data_provider.preload_range(trade_dates[0], trade_dates[-1])
 
-        for i, signal_date in enumerate(trade_dates[:-1]):
+        total_tasks = len(signal_indices)
+        for seq, i in enumerate(signal_indices):
+            signal_date = trade_dates[i]
             if cancel_check and cancel_check():
                 logger.warning("[VectorBacktestEngine] Cancelled during signal generation at %s", signal_date)
                 break
@@ -1249,8 +1261,8 @@ class VectorBacktestEngine:
                 if self.config.fail_fast:
                     raise
 
-            if progress_callback and i % 10 == 0:
-                progress = 0.1 + 0.4 * (i / total_dates)
+            if progress_callback and seq % 10 == 0:
+                progress = 0.1 + 0.4 * (seq / total_tasks)
                 progress_callback(progress, Message("backtest_progress_processing", {"date": signal_date.isoformat()}))
 
         if not signals_list:

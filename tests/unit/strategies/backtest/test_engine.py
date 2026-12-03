@@ -2838,6 +2838,213 @@ class TestGenerateSignals:
         assert len(failed_signal_dates) == 1
 
 
+class TestGenerateSignalsRebalanceDates:
+    """D05-09：weekly/monthly 只在调仓计划的执行日生成信号，与撮合/IC 口径一致。
+
+    信号层逐日跑策略会让非调仓日的标的污染 target_codes（行情裁剪告警误判）并把
+    非调仓日的策略失败写入 failed_signal_dates；daily/signal 频率必须保持逐日不变。
+    """
+
+    # 20 个交易日，跨 2024-01 / 2024-02：月度计划执行日为 T1（01-09，首建仓）
+    # 与跨月首日 02-01；周度计划执行日为 T1 与每周首个交易日。
+    TRADE_DATES = [
+        date(2024, 1, 8),
+        date(2024, 1, 9),
+        date(2024, 1, 10),
+        date(2024, 1, 11),
+        date(2024, 1, 12),
+        date(2024, 1, 15),
+        date(2024, 1, 16),
+        date(2024, 1, 17),
+        date(2024, 1, 18),
+        date(2024, 1, 19),
+        date(2024, 1, 22),
+        date(2024, 1, 23),
+        date(2024, 1, 24),
+        date(2024, 1, 25),
+        date(2024, 1, 26),
+        date(2024, 1, 29),
+        date(2024, 1, 30),
+        date(2024, 1, 31),
+        date(2024, 2, 1),
+        date(2024, 2, 2),
+    ]
+
+    @staticmethod
+    def _signal_for(signal_date: date, execution_date: date) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "signal_date": [signal_date],
+                "execution_date": [execution_date],
+                "ts_code": [f"{signal_date:%m%d}.SZ"],
+                "signal_rank": [1],
+            }
+        )
+
+    def _make_engine(
+        self,
+        *,
+        rebalance_freq: Literal["daily", "weekly", "monthly", "signal"],
+        side_effect,
+        fail_fast: bool = False,
+    ) -> VectorBacktestEngine:
+        config = BacktestConfig(
+            start_date=self.TRADE_DATES[0],
+            end_date=self.TRADE_DATES[-1],
+            rebalance_freq=rebalance_freq,
+            fail_fast=fail_fast,
+        )
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = config
+        engine.data_provider = MagicMock()
+        engine.data_provider.preload_range = AsyncMock()
+        engine.data_provider.build_context = AsyncMock(return_value={})
+        engine.strategy_adapter = MagicMock()
+        engine.strategy_adapter.generate_signal = AsyncMock(side_effect=side_effect)
+        return engine
+
+    @pytest.mark.asyncio
+    async def test_monthly_only_generates_signals_before_plan_execution_days(self):
+        calls: list[tuple[date, date]] = []
+
+        def _side_effect(**kwargs):
+            calls.append((kwargs["signal_date"], kwargs["execution_date"]))
+            return self._signal_for(kwargs["signal_date"], kwargs["execution_date"])
+
+        engine = self._make_engine(rebalance_freq="monthly", side_effect=_side_effect)
+        progress: list[float] = []
+
+        signals = await engine._generate_signals(
+            strategy=MagicMock(),
+            params={},
+            trade_dates=self.TRADE_DATES,
+            progress_callback=lambda p, _m: progress.append(p),
+        )
+
+        assert calls == [
+            (date(2024, 1, 8), date(2024, 1, 9)),
+            (date(2024, 1, 31), date(2024, 2, 1)),
+        ]
+        assert sorted(signals["ts_code"].to_list()) == ["0108.SZ", "0131.SZ"]
+        # 进度按有效任务序号推进，不随被跳过的交易日虚增。
+        assert progress and all(0.1 <= p < 0.5 for p in progress)
+
+    @pytest.mark.asyncio
+    async def test_monthly_non_rebalance_day_failure_does_not_pollute_failed_dates(self):
+        expected_tasks = {
+            (date(2024, 1, 8), date(2024, 1, 9)),
+            (date(2024, 1, 31), date(2024, 2, 1)),
+        }
+        attempted: list[date] = []
+
+        def _side_effect(**kwargs):
+            attempted.append(kwargs["signal_date"])
+            if (kwargs["signal_date"], kwargs["execution_date"]) not in expected_tasks:
+                raise RuntimeError("non-rebalance day must not be processed")
+            return self._signal_for(kwargs["signal_date"], kwargs["execution_date"])
+
+        # fail_fast=True：非调仓日若被误执行并抛错，这里会直接中止测试。
+        engine = self._make_engine(rebalance_freq="monthly", side_effect=_side_effect, fail_fast=True)
+        failed_signal_dates: list[dict] = []
+
+        signals = await engine._generate_signals(
+            strategy=MagicMock(),
+            params={},
+            trade_dates=self.TRADE_DATES,
+            failed_signal_dates=failed_signal_dates,
+        )
+
+        assert attempted == [date(2024, 1, 8), date(2024, 1, 31)]
+        assert failed_signal_dates == []
+        assert signals.height == 2
+
+    @pytest.mark.asyncio
+    async def test_weekly_signal_dates_follow_rebalance_plan(self):
+        engine = self._make_engine(
+            rebalance_freq="weekly",
+            side_effect=lambda **kwargs: self._signal_for(kwargs["signal_date"], kwargs["execution_date"]),
+        )
+        plan = set(engine._build_rebalance_plan(self.TRADE_DATES, None, "weekly"))
+        expected = [
+            (self.TRADE_DATES[i], self.TRADE_DATES[i + 1])
+            for i in range(len(self.TRADE_DATES) - 1)
+            if self.TRADE_DATES[i + 1] in plan
+        ]
+
+        await engine._generate_signals(strategy=MagicMock(), params={}, trade_dates=self.TRADE_DATES)
+
+        calls = [
+            (c.kwargs["signal_date"], c.kwargs["execution_date"])
+            for c in engine.strategy_adapter.generate_signal.await_args_list
+        ]
+        assert calls == expected
+        assert len(calls) < len(self.TRADE_DATES) - 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("rebalance_freq", ["daily", "signal"])
+    async def test_daily_and_signal_frequencies_still_scan_every_signal_date(
+        self, rebalance_freq: Literal["daily", "signal"]
+    ):
+        """daily/signal 的调仓日无法静态预判（signal 依赖实际信号），必须保持逐日生成。"""
+        engine = self._make_engine(
+            rebalance_freq=rebalance_freq,
+            side_effect=lambda **kwargs: self._signal_for(kwargs["signal_date"], kwargs["execution_date"]),
+        )
+
+        await engine._generate_signals(strategy=MagicMock(), params={}, trade_dates=self.TRADE_DATES)
+
+        calls = [c.kwargs["signal_date"] for c in engine.strategy_adapter.generate_signal.await_args_list]
+        assert calls == self.TRADE_DATES[:-1]
+
+    @pytest.mark.asyncio
+    async def test_run_target_codes_exclude_non_rebalance_day_stocks(self, monkeypatch):
+        """月度调仓下行情裁剪只取调仓信号的标的，不拉入非调仓日标的。"""
+        engine = self._make_engine(
+            rebalance_freq="monthly",
+            side_effect=lambda **kwargs: self._signal_for(kwargs["signal_date"], kwargs["execution_date"]),
+        )
+        engine.cost_model = MagicMock()
+        engine.data_provider.validate_history_capabilities = MagicMock()
+        engine.data_provider.range_preload_warnings = []
+        engine.data_provider.get_stock_meta = AsyncMock(return_value={})
+        engine.data_provider.delisting_flag_seen = False
+        engine.data_provider.st_name_fallback_seen = False
+
+        load_quotes = AsyncMock(return_value=(pl.DataFrame(), []))
+        monkeypatch.setattr(engine, "_get_trade_dates", AsyncMock(return_value=self.TRADE_DATES))
+        monkeypatch.setattr(engine, "_load_benchmark", AsyncMock(return_value=pl.DataFrame()))
+        monkeypatch.setattr(engine, "_load_quotes", load_quotes)
+        monkeypatch.setattr(
+            engine, "_simulate_trades", MagicMock(return_value=(pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), [], 0))
+        )
+        monkeypatch.setattr(
+            engine, "_calc_ic_series", MagicMock(return_value=(pl.Series([], dtype=pl.Float64), [], []))
+        )
+        monkeypatch.setattr(
+            engine, "_calc_benchmark_returns", MagicMock(return_value=(pl.Series([], dtype=pl.Float64), None))
+        )
+        monkeypatch.setattr(engine, "_calc_period_stats", MagicMock(return_value={}))
+        monkeypatch.setattr(
+            BacktestMetrics,
+            "calc_nav_curve",
+            MagicMock(return_value=pl.Series([0.0] * len(self.TRADE_DATES), dtype=pl.Float64)),
+        )
+        monkeypatch.setattr(
+            BacktestMetrics, "calc_daily_returns", MagicMock(return_value=pl.Series([0.0, 0.0], dtype=pl.Float64))
+        )
+        monkeypatch.setattr(BacktestMetrics, "calc_all_metrics", MagicMock(return_value={}))
+        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", MagicMock(return_value={}))
+
+        strategy = MagicMock()
+        strategy.name = "mock_strategy"
+
+        await engine.run(strategy=strategy)
+
+        assert len(load_quotes.await_args_list) == 1
+        target_codes = load_quotes.await_args_list[0].args[1]
+        assert set(target_codes) == {"0108.SZ", "0131.SZ"}
+
+
 class TestSimulateTrades:
     def _make_engine(self):
         config = BacktestConfig(
