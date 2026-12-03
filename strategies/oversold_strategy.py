@@ -14,6 +14,7 @@ from strategies.base_strategy import BaseStrategy, register_strategy
 from strategies.utils import StrategyContext, filter_exclude_delisting, filter_exclude_st
 from core.i18n import I18n, Message
 from utils.log_decorators import PerfThreshold, log_async_operation
+from utils.prompt_guard import neutralize_external_text
 from utils.qfq import qfq_ratio_expr, qfq_ratio_series, qfq_series_status
 from utils.sanitizers import DataSanitizer
 from utils.technical_analysis import TechnicalAnalysis
@@ -25,6 +26,10 @@ logger = logging.getLogger(__name__)
 # MAJOR-02: 取数窗口须与过滤门槛 day_count >= rsi_period * 5 保持一致，否则高周期档位
 # （rsi_period >= 25，滑块 max=30）恒返回空集。窗口 = max(基线下限, period*5 + 停牌缓冲)。
 _RSI_HISTORY_BUFFER_DAYS = 10
+
+
+#: 行业名称展示上限（申万二级行业名通常远短于此）；外部文本中和后仍限长。
+_SECTOR_INDUSTRY_MAX_LEN = 64
 
 
 def _normalize_industry(value: typing.Any) -> str:
@@ -692,12 +697,15 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
         sector_stats = prefetched.sector_stats
         # D04-08(R21)：None/NaN/空白串统一归一为「未知」，避免输出 "行业统计: nan"。
         industry = _normalize_industry(row.get("industry_sw_l2"))
+        # SEC-001 / D04-04：industry_sw_l2 为外部行业分类文本，会拼入 Prompt 最高权重的
+        # <strategy_context>；展示前按外部文本中和（查找仍用未中和原值匹配 sector_stats 键）。
+        industry_display = neutralize_external_text(industry, max_len=_SECTOR_INDUSTRY_MAX_LEN)
 
         if not sector_stats or industry not in sector_stats:
-            return (f"行业统计: {industry} (暂无数据)", True)
+            return (f"行业统计: {industry_display} (暂无数据)", True)
 
         stats = sector_stats[industry]
-        parts = [f"行业: {industry}"]
+        parts = [f"行业: {industry_display}"]
         parts.append(f"行业内股票数: {stats.get('count', 0)}")
         parts.append(f"上涨家数: {stats.get('up_count', 0)}")
         parts.append(f"下跌家数: {stats.get('down_count', 0)}")

@@ -52,6 +52,10 @@ from services.ai_service.token_budget import _apply_context_budget, _unified_con
 from services.local_model_manager import LocalInferenceTimeoutError
 from utils.error_classifier import log_classified
 from utils.log_decorators import PerfThreshold, log_async_operation
+from utils.prompt_guard import (
+    neutralize_external_text,
+    neutralize_structural_tags,
+)
 from utils.time_utils import from_utc_to_cst
 
 if TYPE_CHECKING:
@@ -95,6 +99,17 @@ def _news_date_label(item: dict) -> str:
         cst = from_utc_to_cst(pt)
         return cst.strftime("%Y-%m-%d") if cst else ""
     return str(pt)[:10] if pt else ""
+
+
+def _build_strategy_context_block(strategy_context: str) -> str:
+    """构建 ``<strategy_context>`` 容器文本（SEC-001 / D04-04 边界兜底）。
+
+    该区块位于 Prompt 最底端最高权重区，外部自由文本（龙虎榜 ``reason``、申万行业名）
+    已在源头中和；本层再剥离零宽/控制字符，并仅中和 ``</strategy_context>`` /
+    ``</?system>`` 这类可逃逸结构边界的标签，保留策略指令中的合法数学不等号
+    （``PE 极高(>60)``、``经营现金流/净利润 < 1``）与容器引用（``<market_data>``）。
+    """
+    return f"<strategy_context>\n{neutralize_structural_tags(strategy_context)}\n</strategy_context>"
 
 
 def _write_prompt_dump(dump_file: str, content: str) -> None:
@@ -601,9 +616,11 @@ class StockAnalysisService:
 
         # Load System Prompt
         from core.prompt_base import _UNIVERSAL_RULES, build_analysis_role_prompt, get_base_prompt
-        from utils.prompt_guard import neutralize_external_text, sanitize_prompt, validate_prompt
 
         if ui_prompt_override and ui_prompt_override.strip():
+            # 函数内导入以保持测试对 utils.prompt_guard 的 monkeypatch 生效（D04-04 回归修复）
+            from utils.prompt_guard import sanitize_prompt, validate_prompt
+
             raw_prompt = ui_prompt_override.strip()
             is_valid, warning = validate_prompt(raw_prompt)
             if not is_valid:
@@ -792,7 +809,9 @@ class StockAnalysisService:
                     "strategy_context",
                     0,
                     False,
-                    f"<strategy_context>\n{self._service._safe_truncate(strategy_context, STRATEGY_CONTEXT_MAX_LEN)}\n</strategy_context>",
+                    _build_strategy_context_block(
+                        self._service._safe_truncate(strategy_context, STRATEGY_CONTEXT_MAX_LEN)
+                    ),
                     None,
                     None,
                 )
