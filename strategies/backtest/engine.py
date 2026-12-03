@@ -741,8 +741,8 @@ class VectorBacktestEngine:
         为行情数据增加停牌状态 (is_tradable)。
 
         is_tradable 值：
-        - True: 可交易（不在 suspend_d 表中）
-        - False: 停牌（在 suspend_d 表中）
+        - True: 可交易（无 suspend_d 停牌记录；复牌（R）记录不算停牌）
+        - False: 停牌（存在 suspend_type='S' 或 suspend_type 未知的记录）
 
         失败时乐观降级策略：
         - 所有股票标记为可交易 (is_tradable=True)
@@ -793,7 +793,24 @@ class VectorBacktestEngine:
                 return quotes_df.with_columns(pl.lit(True).alias("is_tradable")), warning
 
             suspend_df = pl.from_pandas(suspend_pd)
-            suspend_df = suspend_df.select(["ts_code", "trade_date"]).with_columns(pl.lit(False).alias("is_tradable"))
+            # D05-11：suspend_d 同时含停牌（S）与复牌（R）行，复牌日行情仍可交易；
+            # 历史旧库/外部导入可能未按 suspend_type 预过滤，故此处显式只认 S
+            # （与 QuoteDao.get_suspend_flags 同口径，NULL 视为未知并保守按停牌处理）。
+            if "suspend_type" in suspend_df.columns:
+                suspend_type = pl.col("suspend_type")
+                suspend_df = suspend_df.filter(suspend_type.is_null() | (suspend_type.cast(pl.String) == "S"))
+
+            if suspend_df.is_empty():
+                # 原表非空但过滤后为空 ⇒ 区间内确有停牌表记录、只是没有停牌（全为 R），
+                # 不属于数据缺失，不得误报 suspend_data_absent；空集合表示「已知无停牌」。
+                self._suspended_keys = set()
+                return quotes_df.with_columns(pl.lit(True).alias("is_tradable")), None
+
+            suspend_df = (
+                suspend_df.select(["ts_code", "trade_date"])
+                .unique(subset=["ts_code", "trade_date"])
+                .with_columns(pl.lit(False).alias("is_tradable"))
+            )
             # BT-03 MAJOR-02: 构建区间内停牌键集合，供 PortfolioSimulator 在无行情估值时
             # 区分「正常停牌」（命中）与「本地数据缺口」（未命中，首日即告警）。
             self._suspended_keys = self._build_suspended_keys(suspend_df)

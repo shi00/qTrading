@@ -311,6 +311,9 @@ _SCREENING_SQL_TEMPLATE = """
                             LIMIT 1
                         ) nh ON TRUE
                         LEFT JOIN suspend_d s ON b.ts_code = s.ts_code AND s.trade_date = $6
+                                                  -- D05-11: 只认停牌（S）行，复牌（R）行不得把可交易日误标停牌；
+                                                  -- suspend_type 为空的旧库/外部导入行保守按停牌处理。
+                                                  AND (s.suspend_type IS NULL OR s.suspend_type = 'S')
                WHERE __CLOSE_COND__b.list_date <= $4
                  AND __STOCK_ALIVE_CONDITION__
               """
@@ -414,6 +417,8 @@ _SCREENING_SQL_RANGE_TEMPLATE = """
                             LIMIT 1
                         ) nh ON TRUE
                         LEFT JOIN suspend_d s ON b.ts_code = s.ts_code AND s.trade_date = cal.cal_date
+                                                  -- D05-11: 同单日模板，只认停牌（S）行。
+                                                  AND (s.suspend_type IS NULL OR s.suspend_type = 'S')
                WHERE __CLOSE_COND__b.list_date <= cal.cal_date
                  AND __STOCK_ALIVE_CONDITION__
               """

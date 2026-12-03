@@ -3114,6 +3114,102 @@ class TestEnrichSuspendStatus:
         assert warning is None
 
     @pytest.mark.asyncio
+    async def test_suspend_type_filters_reopen_rows(self):
+        """D05-11: 仅 suspend_type=S 计入停牌；同区间复牌（R）行不得把可交易日误标停牌。"""
+        import pandas as pd
+
+        engine = self._make_engine()
+        engine.cache = MagicMock()
+        suspend_pd = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ"],
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 2), date(2024, 1, 2)],
+                "suspend_timing": ["09:30", "15:00", "09:30"],
+                "suspend_type": ["S", "S", "R"],
+            }
+        )
+        engine.cache.quote_dao.get_suspend_d = AsyncMock(return_value=suspend_pd)
+
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 2)],
+                "close": [10.0, 20.0],
+            }
+        )
+
+        result, warning = await engine._enrich_suspend_status(quotes_df, "20240102", "20240131")
+
+        assert warning is None
+        # 重复 S 行去重后不得因 JOIN 放大行情行数
+        assert result.height == 2
+        assert result["is_tradable"].to_list() == [False, True]
+        assert engine._suspended_keys == {("000001.SZ", date(2024, 1, 2))}
+
+    @pytest.mark.asyncio
+    async def test_only_reopen_rows_not_reported_as_data_absent(self):
+        """D05-11: 区间内仅有复牌（R）记录 ⇒ 已知无停牌，不得误报 suspend_data_absent。"""
+        import pandas as pd
+
+        engine = self._make_engine()
+        engine.cache = MagicMock()
+        suspend_pd = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "suspend_timing": ["09:30"],
+                "suspend_type": ["R"],
+            }
+        )
+        engine.cache.quote_dao.get_suspend_d = AsyncMock(return_value=suspend_pd)
+        engine._suspended_keys = {("999999.SZ", date(2024, 1, 2))}  # 预置脏值
+
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "close": [10.0],
+            }
+        )
+
+        result, warning = await engine._enrich_suspend_status(quotes_df, "20240102", "20240131")
+
+        assert warning is None
+        assert result["is_tradable"].to_list() == [True]
+        assert engine._suspended_keys == set()
+
+    @pytest.mark.asyncio
+    async def test_null_suspend_type_treated_as_suspended(self):
+        """D05-11: 旧库/外部导入 suspend_type 为空 ⇒ 保守按停牌处理（与 QuoteDao 口径一致）。"""
+        import pandas as pd
+
+        engine = self._make_engine()
+        engine.cache = MagicMock()
+        suspend_pd = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "suspend_timing": ["09:30"],
+                "suspend_type": [None],
+            }
+        )
+        engine.cache.quote_dao.get_suspend_d = AsyncMock(return_value=suspend_pd)
+
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 2)],
+                "close": [10.0, 20.0],
+            }
+        )
+
+        result, warning = await engine._enrich_suspend_status(quotes_df, "20240102", "20240131")
+
+        assert warning is None
+        assert result["is_tradable"].to_list() == [False, True]
+        assert engine._suspended_keys == {("000001.SZ", date(2024, 1, 2))}
+
+    @pytest.mark.asyncio
     async def test_suspend_data_builds_suspended_keys(self):
         """BT-03 MAJOR-02: 成功 enrich 时构建 (ts_code, trade_date) 停牌键集合供撮合层区分停牌/数据缺口。"""
         import pandas as pd
