@@ -13783,6 +13783,7 @@ class AgentDao(BaseDao):
         清单缺失或不可解释时返回 ``None``，由准入端口按 fail-closed 处理。
         """
 
+        self._check_engine("cleanup content manifest")
         engine = self._require_async_engine()
         async with engine.connect() as conn:
             value = (
