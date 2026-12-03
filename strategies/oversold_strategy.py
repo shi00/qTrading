@@ -25,6 +25,26 @@ logger = logging.getLogger(__name__)
 _RSI_HISTORY_BUFFER_DAYS = 10
 
 
+def _qfq_vol_expr() -> pl.Expr:
+    """前复权成交量表达式：``qfq_ratio`` 为空/非有限/非正时置 null，不回退未复权 ``vol``。
+
+    R21 / D04-01：复权因子未知（整组无有效值、基准行无效、前导缺口）时 ``qfq_ratio``
+    为 null，此时原始 ``vol`` 同样不是复权口径；回退成未复权量会让量比在「复权不可信」
+    的标的上显得正常，与 ``_build_support_context`` 的失败关闭口径不一致。此处显式置
+    null，使下游 ``vol_ratio_5d`` 随之为 null，由量比门槛排除该标的。
+
+    ``is_finite()`` 是必要项：Polars 中 ``NaN > 0`` 为 True，仅比较 ``> 0`` 会让 NaN
+    比率进入除法，产出 NaN 成交量。
+    """
+    ratio = pl.col("qfq_ratio")
+    return (
+        pl.when(ratio.is_finite() & (ratio > 0))
+        .then(pl.col("vol") / ratio)
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+        .alias("qfq_vol")
+    )
+
+
 def _compute_rsi_filter(
     history_pdf: pd.DataFrame,
     snapshot_df: pd.DataFrame,
@@ -68,13 +88,7 @@ def _compute_rsi_filter(
     if "adj_factor" in df.columns:
         qfq_ratio = qfq_ratio_expr("adj_factor", "ts_code")
         qfq_close_expr = (pl.col("close") * pl.col("qfq_ratio")).alias("qfq_close")
-        qfq_vol_expr = (
-            pl.when(pl.col("qfq_ratio") > 0)
-            .then(pl.col("vol") / pl.col("qfq_ratio"))
-            .otherwise(pl.col("vol"))
-            .alias("qfq_vol")
-        )
-        df_lazy = df_lazy.with_columns([qfq_ratio]).with_columns([qfq_close_expr, qfq_vol_expr])
+        df_lazy = df_lazy.with_columns([qfq_ratio]).with_columns([qfq_close_expr, _qfq_vol_expr()])
     else:
         df_lazy = df_lazy.with_columns([pl.col("close").alias("qfq_close"), pl.col("vol").alias("qfq_vol")])
 

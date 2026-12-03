@@ -15,7 +15,8 @@ import pytest
 from data.persistence.quality_gate import QualityGateError, QualityTier
 from strategies.ai_mixin import PreFetchedContext
 from strategies.backtest.data_provider import BacktestDataProvider
-from strategies.oversold_strategy import OversoldStrategy, _compute_rsi_filter
+from strategies.oversold_strategy import OversoldStrategy, _compute_rsi_filter, _qfq_vol_expr
+from utils.qfq import qfq_ratio_expr
 from utils.thread_pool import TaskType, ThreadPoolManager
 
 pytestmark = pytest.mark.unit
@@ -326,6 +327,89 @@ def test_vol_ratio_excludes_current_day_from_denominator():
     assert not result.empty
     ratio = result.iloc[0]["vol_ratio_5d"]
     assert ratio == pytest.approx(3.0), f"vol_ratio_5d 应为 3.0（前5日均量不含当日），实际 {ratio}"
+
+
+@pytest.mark.parametrize("dirty", [float("nan"), float("inf"), float("-inf"), 0.0, -3.0])
+def test_qfq_vol_null_not_raw_vol_when_adj_factor_invalid(dirty):
+    """D04-01 / R21: adj_factor 非有限或 <= 0 时 qfq_vol 为 null，不回退未复权 vol。
+
+    前导脏因子经清洗后 ``qfq_ratio`` 为 null（该行无历史因子可前向填充），此时不得
+    把未复权 ``vol`` 回退成复权量；次日因子有效则正常缩放。
+    """
+    df = pl.DataFrame(
+        {
+            "ts_code": ["000001.SZ", "000001.SZ"],
+            "adj_factor": [dirty, 2.0],
+            "vol": [100.0, 200.0],
+        }
+    )
+    result = df.with_columns(qfq_ratio_expr("adj_factor", "ts_code")).with_columns(_qfq_vol_expr())
+
+    assert result["qfq_ratio"].to_list() == [None, 1.0]
+    qfq_vol = result["qfq_vol"].to_list()
+    assert qfq_vol[0] is None
+    assert qfq_vol[0] != result["vol"].to_list()[0]
+    assert qfq_vol[1] == pytest.approx(200.0)
+
+
+def test_qfq_vol_null_when_all_adj_factors_invalid():
+    """D04-01: 整组因子无有效值（NaN + 0）时 qfq_vol 全 null，不等于原始 vol。"""
+    df = pl.DataFrame(
+        {
+            "ts_code": ["000001.SZ", "000001.SZ"],
+            "adj_factor": [float("nan"), 0.0],
+            "vol": [100.0, 200.0],
+        }
+    )
+    result = df.with_columns(qfq_ratio_expr("adj_factor", "ts_code")).with_columns(_qfq_vol_expr())
+
+    assert result["qfq_ratio"].to_list() == [None, None]
+    assert result["qfq_vol"].to_list() == [None, None]
+
+
+def test_qfq_vol_treats_nan_and_non_positive_ratio_as_missing():
+    """D04-01 防御性：qfq_ratio 直接为 NaN/±inf/<=0 时同样置 null（Polars 中 NaN > 0 为 True）。"""
+    df = pl.DataFrame(
+        {
+            "qfq_ratio": [float("nan"), float("inf"), float("-inf"), -1.0, 0.0, 2.0],
+            "vol": [100.0] * 6,
+        }
+    )
+    result = df.with_columns(_qfq_vol_expr())
+
+    assert result["qfq_vol"].to_list()[:5] == [None] * 5
+    assert result["qfq_vol"].to_list()[5] == pytest.approx(50.0)
+
+
+def test_dirty_adj_factor_leading_row_blocks_vol_ratio():
+    """D04-01 集成：前导脏因子所在行进入量比窗口时，vol_ratio_5d 为 null → 标的被排除。
+
+    6 日窗口、RSI 周期 1（门槛 day_count >= 5）：首行 adj_factor 为 NaN，旧实现把该行
+    成交量回退为未复权 100，末日量比 = 300 / mean(前5日 100) = 3.0 → 被误选；修复后
+    首行 qfq_vol 为 null，rolling_mean 窗口含 null → 量比缺失 → 显式排除。
+    """
+    n_days = 6
+    dates = [datetime.date(2024, 6, 14) - datetime.timedelta(days=i) for i in range(n_days)]
+    dates.reverse()
+    history_pdf = pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"] * n_days,
+            "trade_date": [d.strftime("%Y%m%d") for d in dates],
+            "open": [10.0] * n_days,
+            "high": [10.5] * n_days,
+            "low": [9.5] * n_days,
+            "close": [10.0 + (i % 7) * 0.1 for i in range(n_days)],
+            "vol": [100.0] * (n_days - 1) + [300.0],
+            "adj_factor": [float("nan")] + [1.0] * (n_days - 1),
+            "amount": [10000.0] * n_days,
+            "pct_chg": [-0.5] * n_days,
+        }
+    )
+    snapshot = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["Test"], "close": [10.5]})
+
+    result = _compute_rsi_filter(history_pdf, snapshot, datetime.date(2024, 6, 14), 1, 101, 1.0)
+
+    assert result.empty
 
 
 def test_flat_close_rsi_missing_is_excluded_not_admitted_as_neutral():
