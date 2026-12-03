@@ -624,3 +624,124 @@ class TestAnalyzeOneCardError:
         on_card_error.assert_called_once()  # noqa: weak-assertion params verified below
         assert on_card_error.call_args.args[0] == "测试"
         assert isinstance(on_card_error.call_args.args[1], str)
+
+
+# ============================================================================
+# D04-11: 批次运行态按 batch_id 隔离（并发/交错批次互不覆盖）
+# ============================================================================
+
+
+class TestBatchStateIsolation:
+    """D04-11：单例上的批次态（candidates/prefetched/身份/确认）按批次隔离。"""
+
+    @pytest.mark.asyncio
+    async def test_concurrent_batches_keep_separate_batch_state(self):
+        """两个并发批次各自持有 BatchRunState，后完成者不覆盖前者的候选/预取。"""
+        s = ConcreteStrategy()
+        df_a = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["甲"], "close": [10.0]})
+        df_b = pd.DataFrame({"ts_code": ["000002.SZ"], "name": ["乙"], "close": [20.0]})
+        ctx_a = {"data_processor": _make_mock_dp_with_cache()}
+        ctx_b = {"data_processor": _make_mock_dp_with_cache()}
+
+        arrived = 0
+        both_arrived = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _barrier(candidates_df, context, prefetched):
+            nonlocal arrived
+            arrived += 1
+            if arrived == 2:
+                both_arrived.set()
+            # 两个批次都进入预取 hook 后一起放行，确保预取完成后交错写回各自状态。
+            await release.wait()
+            return prefetched
+
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch.object(s, "_prefetch_strategy_specific", new=_barrier),
+            patch.object(
+                s,
+                "_mixin_analyze_single",
+                new=AsyncMock(return_value={"score": 70, "summary": "ok"}),
+            ),
+        ):
+            mock_ai.return_value.is_cloud_available.return_value = True
+            tasks = [
+                asyncio.create_task(s.run_ai_analysis(df_a, ctx_a)),
+                asyncio.create_task(s.run_ai_analysis(df_b, ctx_b)),
+            ]
+            await asyncio.wait_for(both_arrived.wait(), timeout=5)
+            release.set()
+            await asyncio.gather(*tasks)
+
+        batch_a = str(ctx_a["_ai_operation_id"])
+        batch_b = str(ctx_b["_ai_operation_id"])
+        assert batch_a != batch_b
+        state_a = s._batch_states[batch_a]
+        state_b = s._batch_states[batch_b]
+        assert state_a is not state_b
+        assert state_a.candidates_df is not None
+        assert state_a.candidates_df["ts_code"].tolist() == ["000001.SZ"]
+        assert state_b.candidates_df is not None
+        assert state_b.candidates_df["ts_code"].tolist() == ["000002.SZ"]
+        assert state_a.prefetched is not state_b.prefetched
+        # 后进入的批次为默认（无批次身份）回退对象。
+        assert s._latest_batch_id == batch_b
+
+    @pytest.mark.asyncio
+    async def test_retry_with_explicit_batch_id_uses_that_batch(self):
+        """retry_single 以 context 的批次身份取运行态，不串用最新批次的 prefetched。"""
+        from strategies.ai_mixin import BatchRunState
+
+        s = ConcreteStrategy()
+        df_old = pd.DataFrame({"ts_code": ["600519.SH"], "name": ["茅台"], "close": [1500.0]})
+        df_new = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安"], "close": [10.0]})
+        s._remember_batch_state(
+            BatchRunState(batch_id="batch-old", candidates_df=df_old, prefetched=_make_prefetched())
+        )
+        s._remember_batch_state(
+            BatchRunState(batch_id="batch-new", candidates_df=df_new, prefetched=_make_prefetched())
+        )
+        on_result = MagicMock()
+        context = {
+            "_ai_operation_id": "batch-old",
+            "on_result": on_result,
+            "data_processor": MagicMock(),
+        }
+
+        with (
+            patch("strategies.ai_mixin.AIService"),
+            patch.object(
+                s,
+                "_mixin_analyze_single",
+                new=AsyncMock(return_value={"score": 80, "summary": "ok"}),
+            ),
+        ):
+            await s.retry_single("600519.SH", context)
+
+        assert on_result.call_count == 1
+        assert on_result.call_args.args[0]["ts_code"] == "600519.SH"
+
+    @pytest.mark.asyncio
+    async def test_retry_single_without_name_column_matches_ts_code(self):
+        """候选表仅含 ts_code（最小快照/回测）时按 ts_code 定位，不抛 KeyError。"""
+        s = ConcreteStrategy()
+        s._last_candidates_df = pd.DataFrame({"ts_code": ["600519.SH"], "close": [1500.0]})
+        s._last_prefetched = _make_prefetched()
+        on_result = MagicMock()
+        on_card_error = MagicMock()
+        context = {"on_result": on_result, "on_card_error": on_card_error, "data_processor": MagicMock()}
+
+        with (
+            patch("strategies.ai_mixin.AIService"),
+            patch.object(
+                s,
+                "_mixin_analyze_single",
+                new=AsyncMock(return_value={"score": 80, "summary": "ok"}),
+            ),
+        ):
+            await s.retry_single("600519.SH", context)
+
+        on_card_error.assert_not_called()
+        assert on_result.call_count == 1
+        assert on_result.call_args.args[0]["ts_code"] == "600519.SH"

@@ -19,7 +19,9 @@ The Mixin handles:
 import asyncio
 import logging
 import sys
+from collections import OrderedDict
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -77,6 +79,24 @@ def _dataframe_sizeof(value: Any) -> int:
         except Exception:
             return max(1, sys.getsizeof(value, 1024))
     return max(1, sys.getsizeof(value, 1024))
+
+
+@dataclass
+class BatchRunState:
+    """单次 ``run_ai_analysis`` 批次的运行态（D04-11）。
+
+    策略单例被 UI 选股 / 单股重试 / 回测 / 定时任务共享，批次态若直接挂实例会被
+    后一批次覆盖（``retry_single`` 串用其它批次的 prefetched / as_of）。按
+    ``batch_id``（= 批次 ``operation_id``）隔离存储后，重试经 context 的
+    ``_ai_operation_id`` 命中所属批次；无身份时回退到最新批次。
+    """
+
+    batch_id: str
+    candidates_df: pd.DataFrame | None = None
+    prefetched: PreFetchedContext | None = None
+    data_processor: object | None = None
+    stock_agent_batch: StockAgentBatchIdentity | None = None
+    unpriced_acknowledged: bool = False
 
 
 def _build_egress_prompt_preview(
@@ -175,11 +195,17 @@ class AIStrategyMixin:
     _HISTORY_CACHE_MAX_BYTES = 128 * 1024 * 1024  # 128MB
     _HISTORY_CACHE_TTL = 120
 
+    # D04-11: 按 batch_id 隔离的批次运行态上限（有界 OrderedDict，超出淘汰最旧批次，
+    # 避免长进程内批次态无界增长）；重试命中的批次若已被淘汰则安全失败，不串用其它批次。
+    _BATCH_STATE_MAX = 4
+
     # AI-01: 预算护栏「不可计价调用」保守提示的**本次运行**一次性确认标记。
     # 本次运行内用户确认后置 True，同批次的后续批次/重试不再重复弹提示；
     # 每次 run_ai_analysis 开启新运行时重置为 False（review09-24 维度04 MINOR-02），
     # 使确认有效期止于本次运行而非整个进程——避免「一次点击确认后本进程内
     # 不可计价调用始终不受预算护栏约束、花费无上限」。
+    # D04-11: 权威值在 ``BatchRunState.unpriced_acknowledged``（按批次隔离）；本属性
+    # 仅作为「最新批次」镜像与无批次态时的兼容回退（测试/旧调用语义）。
     _ai_unpriced_acknowledged = False
 
     def __init__(self, *args, **kwargs):
@@ -190,12 +216,81 @@ class AIStrategyMixin:
             ttl=self._HISTORY_CACHE_TTL,
             getsizeof=_dataframe_sizeof,
         )
-        # UX-2.3: 供 retry_single 复用（_last_prefetched 避免重新预取 news）
-        self._last_candidates_df: pd.DataFrame | None = None
-        self._last_prefetched: PreFetchedContext | None = None
-        self._last_dp = None
-        # F34/AC23：本批次预存的稳定调用身份（重试经 new_turn 关联原批次/原股）
-        self._last_stock_agent_batch: StockAgentBatchIdentity | None = None
+        # UX-2.3: 供 retry_single 复用（_last_prefetched 避免重新预取 news）。
+        # D04-11: 批次态按 batch_id 隔离存放，latest 仅作为无批次身份时的默认回退。
+        self._batch_states: OrderedDict[str, BatchRunState] = OrderedDict()
+        self._latest_batch_id: str | None = None
+
+    # --- D04-11: 批次运行态隔离（并发/交错批次互不覆盖） ---
+
+    def _latest_batch_state(self) -> BatchRunState | None:
+        if self._latest_batch_id is None:
+            return None
+        return self._batch_states.get(self._latest_batch_id)
+
+    def _remember_batch_state(self, state: BatchRunState) -> None:
+        """登记批次态并设为本轮最新；超出上限淘汰最旧批次（释放引用）。"""
+        self._batch_states[state.batch_id] = state
+        self._batch_states.move_to_end(state.batch_id)
+        while len(self._batch_states) > self._BATCH_STATE_MAX:
+            self._batch_states.popitem(last=False)
+        self._latest_batch_id = state.batch_id
+
+    def _ensure_latest_batch_state(self) -> BatchRunState:
+        """无批次态时惰性创建（兼容直接写 ``_last_*`` 属性的旧调用/测试）。"""
+        state = self._latest_batch_state()
+        if state is not None:
+            return state
+        state = BatchRunState(batch_id=f"local-{id(self):x}")
+        self._remember_batch_state(state)
+        return state
+
+    def _resolve_batch_state(self, context: dict | None = None) -> BatchRunState | None:
+        """按 context 的批次身份定位运行态；显式身份未命中时返回 None（不串用其它批次）。
+
+        无 ``_ai_operation_id``（旧调用/直接注入缓存）时回退到最新批次。
+        """
+        batch_id = (context or {}).get("_ai_operation_id")
+        if batch_id:
+            return self._batch_states.get(str(batch_id))
+        return self._latest_batch_state()
+
+    @property
+    def _last_candidates_df(self) -> pd.DataFrame | None:
+        state = self._latest_batch_state()
+        return state.candidates_df if state is not None else None
+
+    @_last_candidates_df.setter
+    def _last_candidates_df(self, value: pd.DataFrame | None) -> None:
+        self._ensure_latest_batch_state().candidates_df = value
+
+    @property
+    def _last_prefetched(self) -> PreFetchedContext | None:
+        state = self._latest_batch_state()
+        return state.prefetched if state is not None else None
+
+    @_last_prefetched.setter
+    def _last_prefetched(self, value: PreFetchedContext | None) -> None:
+        self._ensure_latest_batch_state().prefetched = value
+
+    @property
+    def _last_dp(self) -> object | None:
+        state = self._latest_batch_state()
+        return state.data_processor if state is not None else None
+
+    @_last_dp.setter
+    def _last_dp(self, value: object | None) -> None:
+        self._ensure_latest_batch_state().data_processor = value
+
+    # F34/AC23：本批次预存的稳定调用身份（重试经 new_turn 关联原批次/原股）
+    @property
+    def _last_stock_agent_batch(self) -> StockAgentBatchIdentity | None:
+        state = self._latest_batch_state()
+        return state.stock_agent_batch if state is not None else None
+
+    @_last_stock_agent_batch.setter
+    def _last_stock_agent_batch(self, value: StockAgentBatchIdentity | None) -> None:
+        self._ensure_latest_batch_state().stock_agent_batch = value
 
     def register_context_builder(self, name: str, builder: ContextBuilder) -> None:
         """
@@ -440,7 +535,9 @@ class AIStrategyMixin:
             turn_id=context.get("agent_turn_id"),
             operation_id=context.get("_ai_operation_id"),
         )
-        self._last_stock_agent_batch = batch
+        # D04-11: 批次态以 operation_id 为 batch_id 登记；同 id 复用（夜间任务透传）
+        # 时以新状态覆盖，保证新运行不继承上一轮预取/确认态。
+        self._remember_batch_state(BatchRunState(batch_id=batch.operation_id, stock_agent_batch=batch))
         context["_ai_operation_id"] = batch.operation_id
         return batch
 
@@ -529,13 +626,9 @@ class AIStrategyMixin:
         on_progress = context.get("on_progress")
         on_result = context.get("on_stream_result") or context.get("on_result")
 
-        # P1-2: 新批次开始时清空 retry 复用缓存，避免预取失败时 retry_single
-        # 跨"代"复用上一批次的 _last_candidates_df/_last_prefetched（状态错配）。
-        # 仅批量预取完成后才重新赋值，保证 _last_ai_context 与数据同源。
-        self._last_candidates_df = None
-        self._last_prefetched = None
-        self._last_dp = None
-        self._last_stock_agent_batch = None
+        # D04-11: 不同批次的运行态按 batch_id 隔离，互不清空/覆盖；本批次状态在
+        # ``_begin_stock_agent_batch`` 登记，预取失败时保持空态，retry_single 命中该
+        # 批次会安全失败而不会复用其它批次的 prefetched（状态错配）。
 
         # AI-01（review09-24 维度04 MINOR-02）：每次批量运行开启新的「不可计价调用」
         # 确认范围，重置确认标记，使确认有效期止于本次运行而非整个进程（否则一次确认后
@@ -713,7 +806,7 @@ class AIStrategyMixin:
         # --- Guard: 本次不可计价调用保守提示 (AI-01 / R21) ---
         # 预算已设但本月存在不可计价调用（cost 为 None）时，即便未超限也应先向用户确认，
         # 否则不可计量调用可绕过预算护栏。与 retry_single 共用 _confirm_unpriced，语义一致。
-        if await self._should_prompt_unpriced():
+        if await self._should_prompt_unpriced(context):
             if not await self._confirm_unpriced(context):
                 # B1（review-pr1073）：拒绝原因写 context 标志，夜间 _prediction_logic 据此
                 # 返回专门消息（"因 unpriced 保守拒绝"），与"无候选"可区分，避免静默失败+每日重试刷日志。
@@ -1062,10 +1155,13 @@ class AIStrategyMixin:
 
         # --- Strategy-specific prefetch hook ---
         prefetched = await self._prefetch_strategy_specific(candidates_df, context, prefetched)
-        # UX-2.3: 保留 batch state 供 retry_single 复用（避免重新预取 news/history）
-        self._last_candidates_df = candidates_df
-        self._last_prefetched = prefetched
-        self._last_dp = dp
+        # UX-2.3 / D04-11: 仅写入本批次状态，供 retry_single 复用（避免重新预取
+        # news/history）；并发/交错批次各自持有 prefetched，不会相互覆盖。
+        batch_state = self._resolve_batch_state(context)
+        if batch_state is not None:
+            batch_state.candidates_df = candidates_df
+            batch_state.prefetched = prefetched
+            batch_state.data_processor = dp
 
         # D7: Prefetch macro_context once before concurrent loop to avoid thundering herd
         try:
@@ -1479,18 +1575,26 @@ class AIStrategyMixin:
     async def retry_single(self, stock_name: str, context: dict) -> None:
         """UX-2.3: 重试单股 AI 分析。
 
-        v3: 不走 run_ai_analysis（会覆盖 _last_candidates_df 与 _last_prefetched），
-        改为复用 _last_prefetched 直接调 _mixin_analyze_single。
-        避免重新预取 news/history（节省网络开销）+ 避免 _last_candidates_df 被覆盖。
+        v3: 不走 run_ai_analysis（会覆盖本批次缓存），改为按 context 的批次身份
+        （``_ai_operation_id``）复用所属批次的 prefetched 直接调 ``_mixin_analyze_single``。
+        避免重新预取 news/history（节省网络开销）+ 避免批次态被其它批次覆盖。
         """
         on_card_error = context.get("on_card_error")  # R1-7: 前移到早退检查之前
-        if self._last_candidates_df is None or self._last_prefetched is None:
+        # D04-11: 按批次身份取运行态，禁止串用其它批次的 candidates/prefetched（as_of 错配）。
+        batch_state = self._resolve_batch_state(context)
+        if batch_state is None or batch_state.candidates_df is None or batch_state.prefetched is None:
             logger.warning("[AIStrategyMixin] retry_single: no cached batch state")
             if on_card_error:
                 on_card_error(stock_name, I18n.get("ai_card_analysis_failed"))
             return
-        df = self._last_candidates_df
-        mask = (df["name"] == stock_name) | (df["ts_code"] == stock_name)
+        df = batch_state.candidates_df
+        # 最小快照/回测候选表可能无 name 列：优先按 ts_code 匹配，name 存在时再补充匹配。
+        if "ts_code" in df.columns:
+            mask = df["ts_code"] == stock_name
+            if "name" in df.columns:
+                mask = mask | (df["name"] == stock_name)
+        else:
+            mask = pd.Series(False, index=df.index, dtype=bool)
         single_records = df.loc[mask].to_dict("records")
         if not single_records:
             logger.warning("[AIStrategyMixin] retry_single: stock %s not found", stock_name)
@@ -1498,15 +1602,15 @@ class AIStrategyMixin:
                 on_card_error(stock_name, I18n.get("ai_card_analysis_failed"))
             return
         row_data = single_records[0]
-        prefetched = self._last_prefetched
+        prefetched = batch_state.prefetched
         ai_client = AIService()
-        dp = context.get("data_processor") or self._last_dp
+        dp = context.get("data_processor") or batch_state.data_processor
         # F34/AC23：重试 = 原批次下的新轮次调用（同一 operation_id 关联原股，
         # 新 turn/call_id 形成独立费用链；无缓存批次身份时不伪造身份）。
         _retry_code = str(row_data.get("ts_code") or "")
         retry_agent_call = (
-            self._last_stock_agent_batch.for_stock(_retry_code, new_turn=True)
-            if self._last_stock_agent_batch is not None and _retry_code
+            batch_state.stock_agent_batch.for_stock(_retry_code, new_turn=True)
+            if batch_state.stock_agent_batch is not None and _retry_code
             else None
         )
         # F04/D6-05：重试与批量同源判定执行轨道——统一调度链 active 且场景路由启用时
@@ -1701,7 +1805,7 @@ class AIStrategyMixin:
         await self._ensure_cost_tracker_engine()
         if await self._ai_budget_exhausted():
             return "ai_budget_exceeded"
-        if await self._should_prompt_unpriced():
+        if await self._should_prompt_unpriced(context):
             # 保守提示：预算已设且本月存在不可计价调用 → 先向用户确认（本次运行一次）。
             # 有确认能力（UI 注入 on_ai_unpriced_ack_request）→ 用户确认后放行并置本次运行
             # 标记；无法确认（夜间任务 / 无 UI）→ 保守拒绝，不静默放行不可计量调用（R21）。
@@ -1740,16 +1844,20 @@ class AIStrategyMixin:
         month_cost_cents = await AIUsageTracker().get_month_cost_cents()
         return month_cost_cents >= round(limit_cny * 100)
 
-    async def _should_prompt_unpriced(self) -> bool:
+    async def _should_prompt_unpriced(self, context: dict | None = None) -> bool:
         """是否应弹出「本月存在不可计价调用」保守确认提示。
 
         语义（用户拍板「保守 —— 提示确认」）：预算已设置（``ai_cost_limit_cny>0``）且
         本月存在不可计价调用时，即便未超限也要先向用户确认（不可计价量可能绕过预算护栏）。
-        确认动作由 UI 层触发；确认标记 ``_ai_unpriced_acknowledged`` 的作用域为**本次运行**
-        ——同一运行内确认一次即不再重复提示，但下次 ``run_ai_analysis`` 会重置该标记并重新
-        提示（review09-24 维度04 MINOR-02），避免「一次点击后本进程内花费无上限」。
+        确认动作由 UI 层触发；确认标记的作用域为**本次运行**——同一运行内确认一次即不再
+        重复提示，但下次 ``run_ai_analysis`` 会重置该标记并重新提示
+        （review09-24 维度04 MINOR-02），避免「一次点击后本进程内花费无上限」。
+        D04-11：确认标记按批次隔离（``BatchRunState.unpriced_acknowledged``），
+        并发批次的确认互不放行；无批次态时回退到 ``_ai_unpriced_acknowledged``。
         """
-        if self._ai_unpriced_acknowledged:
+        state = self._resolve_batch_state(context)
+        acknowledged = state.unpriced_acknowledged if state is not None else self._ai_unpriced_acknowledged
+        if acknowledged:
             return False
         limit_cny = ConfigHandler.get_setting("ai_cost_limit_cny")
         if not limit_cny or limit_cny <= 0:
@@ -1764,7 +1872,7 @@ class AIStrategyMixin:
 
         经 context 注入的 ``on_ai_unpriced_ack_request`` 协程（由 UI ViewModel 提供，
         与 SEC-01 的 ``on_ai_egress_ack_request`` 桥接同构）挂起等待用户决策：
-        - 确认 ⇒ UI 置 ``_ai_unpriced_acknowledged = True`` 后返回 True（本次运行不再弹）；
+        - 确认 ⇒ 置所属批次确认标记后返回 True（本次运行不再弹）；
         - 拒绝 ⇒ 返回 False；
         - 无确认能力（夜间任务 / 未注入回调）⇒ 返回 False（保守拒绝，不静默放行，R21）。
         R2：asyncio.CancelledError 直接传播，不被 except Exception 吞没。
@@ -1786,7 +1894,12 @@ class AIStrategyMixin:
             )
             return False
         if confirmed:
-            self._ai_unpriced_acknowledged = True
+            state = self._resolve_batch_state(context)
+            if state is not None:
+                state.unpriced_acknowledged = True
+            if state is None or state.batch_id == self._latest_batch_id:
+                # 兼容镜像：无批次态或确认的是最新批次时同步旧属性（测试/旧调用语义）。
+                self._ai_unpriced_acknowledged = True
         return confirmed
 
     @staticmethod
