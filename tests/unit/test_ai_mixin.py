@@ -3339,6 +3339,26 @@ class TestBuildFinancialsText:
         result = _build_financials_text(row)
         assert "PE(TTM)" in result
 
+    def test_roe_annualized_annotates_report_period(self):
+        """D04-12: 优先展示年化 ROE 并标注报告期（避免一季报累计口径误导 AI）。"""
+        row = {"roe": 4.0, "roe_annualized": 16.0, "fin_end_date": datetime.date(2025, 3, 31)}
+        result = _build_financials_text(row)
+        assert I18n.get("ai_roe_annualized") in result
+        assert "16.00%" in result
+        assert "2025-03-31" in result
+
+    def test_roe_cumulative_fallback_annotates_basis_and_period(self):
+        """D04-12: 无年化列时回退累计口径原值，但必须标注口径与报告期。"""
+        row = {"roe": 4.0, "fin_end_date": datetime.date(2025, 3, 31)}
+        result = _build_financials_text(row)
+        assert I18n.get("ai_roe_cumulative") in result
+        assert "2025-03-31" in result
+
+    def test_roe_missing_period_marked_unknown(self):
+        """D04-12: 有 ROE 但缺报告期时显式标注未知，不静默省略。"""
+        result = _build_financials_text({"roe": 12.0})
+        assert I18n.get("ai_unknown") in result
+
 
 class TestBuildMultiPeriodFinancials:
     @pytest.mark.asyncio

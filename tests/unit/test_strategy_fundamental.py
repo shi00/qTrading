@@ -924,5 +924,46 @@ class TestAnnualizedRoePeriodUniformity(unittest.TestCase):
         self.assertNotIn("_roe_annualized_injected", ctx)
 
 
+class TestAiContextReportPeriod:
+    """D04-12: Value/Dividend AI 上下文展示年化 ROE 并标注报告期。
+
+    累计 YTD ROE（一季报约为全年 1/4）若不标报告期，易被 AI 误读为盈利能力恶化。
+    """
+
+    def test_value_ai_context_annotates_annualized_roe_period(self):
+        text = ValueStrategy().get_ai_context(
+            {
+                "pe_ttm": 6.5,
+                "pb": 0.8,
+                "dv_ttm": 3.5,
+                "roe": 4.0,
+                "roe_annualized": 16.0,
+                "fin_end_date": datetime.date(2025, 3, 31),
+                "debt_to_assets": 40.0,
+            }
+        )
+        assert "年化ROE=16%" in text
+        assert "报告期=2025-03-31" in text
+
+    def test_dividend_ai_context_annotates_annualized_roe_period(self):
+        text = DividendStrategy().get_ai_context(
+            {
+                "dv_ttm": 5.5,
+                "pe_ttm": 8.0,
+                "or_yoy": 10.0,
+                "roe": 4.0,
+                "roe_annualized": 16.0,
+                "fin_end_date": datetime.date(2025, 3, 31),
+            }
+        )
+        assert "年化ROE=16%" in text
+        assert "报告期=2025-03-31" in text
+
+    def test_ai_context_without_period_marks_unknown(self):
+        """报告期缺失时不静默省略，显式标注 N/A。"""
+        text = ValueStrategy().get_ai_context({"roe_annualized": 16.0})
+        assert "报告期=N/A" in text
+
+
 if __name__ == "__main__":
     unittest.main()

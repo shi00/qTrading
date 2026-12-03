@@ -430,7 +430,33 @@ def _build_financials_text(row: dict, labels_out: list[str] | None = None) -> st
 
         parts.append(f"{I18n.get('ai_pe_ttm')}: {fmt_val(row.get('pe_ttm'))}")
         parts.append(f"{I18n.get('ai_pb')}: {fmt_val(row.get('pb'))}")
-        parts.append(f"{I18n.get('ai_roe')}: {fmt_val(row.get('roe'), suffix='%')}")
+        # CRIT-01/D04-12: ROE 展示须标注报告期与口径——优先年化口径（与基本面策略
+        # 筛选同源），否则回退累计 YTD 原值并显式标注，禁止静默展示未标期间的累计值
+        # （一季报约为全年 1/4，易误导 AI 低估盈利能力）。
+        roe_annualized = safe_float(row.get("roe_annualized"), default=None)
+        roe_cumulative = safe_float(row.get("roe"), default=None)
+        if roe_annualized is not None:
+            roe_label = I18n.get("ai_roe_annualized")
+            roe_value = roe_annualized
+        elif roe_cumulative is not None:
+            roe_label = I18n.get("ai_roe_cumulative")
+            roe_value = roe_cumulative
+        else:
+            roe_label = I18n.get("ai_roe")
+            roe_value = None
+        if roe_value is None:
+            parts.append(f"{roe_label}: N/A")
+        else:
+            period = row.get("fin_end_date")
+            period_text = str(period) if period is not None and not pd.isna(period) else I18n.get("ai_unknown")
+            parts.append(
+                I18n.get(
+                    "ai_roe_with_period",
+                    label=roe_label,
+                    value=fmt_val(roe_value, suffix="%"),
+                    period=period_text,
+                )
+            )
         parts.append(f"{I18n.get('ai_gross_margin')}: {fmt_val(row.get('grossprofit_margin'), suffix='%')}")
         parts.append(f"{I18n.get('ai_debt_ratio')}: {fmt_val(row.get('debt_to_assets'), suffix='%')}")
         parts.append(f"{I18n.get('ai_revenue_yoy')}: {fmt_val(row.get('or_yoy'), suffix='%')}")
