@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import math
 import typing
@@ -7,7 +8,7 @@ import polars as pl
 
 from core.i18n import Message
 from data.constants import BLOCK_TRADE_AMOUNT_UNIT, HSGT_NORTH_MONEY_UNIT, TOP_LIST_NET_AMOUNT_UNIT
-from data.persistence.quality_gate import QualityTier
+from data.persistence.quality_gate import QualityGateError, QualityTier, require_quality
 from strategies.attribution import FilterAttribution, FilterCondition, RankAttribution, fnum
 from strategies.base_strategy import register_strategy
 from strategies.polars_base import PolarsBaseStrategy
@@ -240,8 +241,29 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
             },
         ]
 
+    @require_quality(from_attr="required_quality_tier")
     async def filter(self, context: StrategyContext):
-        """Override filter to add northbound flow gating before _filter_logic."""
+        """Override filter to add northbound flow gating before _filter_logic.
+
+        D04-06: 门控早退（flow_df 缺失/为空或门控未通过）不得绕过父类 filter 的前置
+        步骤——质量门控装饰器、`_empty_reason`/`warnings` 重置与 `check_dependencies`。
+        否则低于 SILVER 的数据不抛 `QualityGateError`，且跨策略复用 context 时残留
+        前序 `_empty_reason`/`warnings`，上层误判空态原因与依赖状态。
+        """
+        # DS-04/D04-06: 入口统一重置空态原因与告警通道，避免复用 context 残留。
+        context["_empty_reason"] = "no_match"
+        context["warnings"] = []
+        dep_result = self.check_dependencies(context)
+        context["_dependency_status"] = dep_result
+        if dep_result["status"] == "unready":
+            logger.warning(
+                "[%s] dependencies unready, missing_keys=%s, missing_tables=%s",
+                self.name,
+                dep_result["missing_keys"],
+                dep_result["missing_tables"],
+            )
+            return pd.DataFrame()
+
         flow_df = context.get("northbound_flow_data")
         p = context.get("params", {})
         target_flow = p.get("nb_flow_min", 50)
@@ -251,7 +273,16 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
             return pd.DataFrame()
 
         try:
-            flow_lf = pl.from_pandas(flow_df).lazy()
+            flow_source = flow_df
+            # R24: 上游指定决策日时，剔除晚于决策日的资金流行，避免未来数据参与门控。
+            trade_date_limit = context.get("trade_date")
+            if trade_date_limit and "trade_date" in flow_source.columns:
+                flow_dates = pd.to_datetime(flow_source["trade_date"], errors="coerce")
+                limit_ts = pd.to_datetime(str(trade_date_limit), errors="coerce")
+                if not pd.isna(limit_ts):
+                    flow_source = flow_source[flow_dates.notna() & (flow_dates <= limit_ts)]
+
+            flow_lf = pl.from_pandas(flow_source).lazy()
             gated_lf = flow_lf.sort("trade_date", descending=True).select(pl.col("north_money").first())
             # Offload CPU-intensive collect to thread pool
             collected = await ThreadPoolManager().run_async(TaskType.CPU, gated_lf.collect)
@@ -261,7 +292,13 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
             # 修复 100 倍单位错位；未知单位抛 StrategyParamError → 拒绝 gating（catch→空）。
             threshold = threshold_in_data_unit(flow_df, "north_money", HSGT_NORTH_MONEY_UNIT, target_flow, "yi_cny")
 
-            if north_money_val is None or north_money_val <= threshold:
+            # D04-06: ±inf/非数值不得因 `inf <= threshold` 为 False 被错误放行（R21 缺失值不伪装）。
+            if (
+                north_money_val is None
+                or not isinstance(north_money_val, (int, float))
+                or not math.isfinite(north_money_val)
+                or north_money_val <= threshold
+            ):
                 logger.debug(
                     "[%s] Gating: north_money=%s, threshold=%s (%s). Returning empty (market sentiment insufficient).",
                     self.name,
@@ -270,6 +307,9 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
                     HSGT_NORTH_MONEY_UNIT,
                 )
                 return pd.DataFrame()
+        # D04-06: 取消与质量门控异常必须显式传播，不得被下方 except Exception 吞没。
+        except (asyncio.CancelledError, QualityGateError):
+            raise
         # NOTE(lazy): except Exception 保留(已合理日志). ceiling: 该 try 块抛出北向资金过滤异常. upgrade: 策略层重构时统一走 classify_error.
         except Exception as e:
             logger.warning("[%s] Gating check failed: %s", self.name, DataSanitizer.sanitize_error(e), exc_info=True)

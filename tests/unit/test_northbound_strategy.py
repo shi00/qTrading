@@ -27,7 +27,7 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from data.persistence.quality_gate import QualityTier
+from data.persistence.quality_gate import QualityGateError, QualityTier
 from strategies.market import NorthboundFlowStrategy
 from utils.thread_pool import ThreadPoolManager
 
@@ -273,6 +273,70 @@ class TestNorthboundFlowStrategy:
             "screening_data": _make_screening_df(),
             "params": {"nb_flow_min": 50, "total_mv_min": 100},
             "data_processor": _make_dp(),
+        }
+        out = await strat.filter(ctx)
+        assert out.empty
+
+    # ----- D04-06: 门控不绕过质量门控/依赖检查/上下文重置/有限性/R24 -----
+
+    async def test_empty_flow_still_enforces_quality_gate(self):
+        """D04-06: flow_df 为空时门控早退不得绕过质量门控——低于 SILVER 仍抛 QualityGateError."""
+        strat = NorthboundFlowStrategy()
+        ctx = {
+            "northbound_flow_data": pd.DataFrame(),
+            "screening_data": _make_screening_df(),
+            "params": {"nb_flow_min": 50},
+            "data_processor": _make_dp(QualityTier.BRONZE),
+        }
+        with pytest.raises(QualityGateError):  # noqa: weak-assertion D04-06 门控抛错类型本身即充分断言
+            await strat.filter(ctx)
+
+    async def test_gating_rejects_non_finite_north_money(self):
+        """D04-06: north_money=+inf 时不得因 `inf <= threshold` 为 False 而错误放行。"""
+        flow_df = _make_flow_df(north_money=float("inf"))
+        strat = NorthboundFlowStrategy()
+        ctx = {
+            "northbound_flow_data": flow_df,
+            "screening_data": _make_screening_df(),
+            "params": {"nb_flow_min": 50, "total_mv_min": 100},
+            "data_processor": _make_dp(),
+        }
+        out = await strat.filter(ctx)
+        assert out.empty
+
+    async def test_gating_resets_stale_context_state(self):
+        """D04-06: 复用带旧 _empty_reason/warnings 的 context 时入口重置为初始态。"""
+        flow_df = _make_flow_df(north_money=3000.0)  # 30亿 < 50亿 → 门控失败早退
+        strat = NorthboundFlowStrategy()
+        ctx = {
+            "northbound_flow_data": flow_df,
+            "screening_data": _make_screening_df(),
+            "params": {"nb_flow_min": 50},
+            "data_processor": _make_dp(),
+            "_empty_reason": "fundamental_data_missing",
+            "warnings": ["stale_warning"],
+        }
+        out = await strat.filter(ctx)
+        assert out.empty
+        assert ctx["_empty_reason"] == "no_match"
+        assert ctx["warnings"] == []
+
+    async def test_gating_excludes_rows_after_context_trade_date(self):
+        """D04-06/R24: 上游指定决策日时，晚于决策日的资金流行不得参与门控。"""
+        flow_df = pd.DataFrame(
+            [
+                {"trade_date": "20240101", "north_money": 3000.0},  # 30亿 < 50亿
+                {"trade_date": "20240105", "north_money": 9000.0},  # 未来 90亿，应剔除
+            ]
+        )
+        flow_df.attrs["column_units"] = {"north_money": "million_cny"}
+        strat = NorthboundFlowStrategy()
+        ctx = {
+            "northbound_flow_data": flow_df,
+            "screening_data": _make_screening_df(),
+            "params": {"nb_flow_min": 50, "total_mv_min": 100},
+            "data_processor": _make_dp(),
+            "trade_date": "20240102",
         }
         out = await strat.filter(ctx)
         assert out.empty
