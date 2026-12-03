@@ -57,6 +57,8 @@ def mock_cache():
     cache.get_latest_financials_bulk = AsyncMock(return_value=pd.DataFrame())
     cache.get_stock_basic_bulk = AsyncMock(return_value=pd.DataFrame())
     cache.get_recent_quotes = AsyncMock(return_value=pd.DataFrame())
+    # D04-09：StockDetailService 合并前查询申万映射，mock 需返回 awaitable。
+    cache.get_sw_l2_mapping = AsyncMock(return_value={})
     return cache
 
 
