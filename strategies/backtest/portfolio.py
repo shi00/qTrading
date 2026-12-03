@@ -25,6 +25,9 @@ _MAIN_BOARD_LOT = 100
 _STAR_BOARD_MIN_LOT = 200
 _STAR_BOARD_PREFIXES = ("688", "689")
 _STAR_BOARD_MAX_BUY = 1_000_000
+# 复权换算后的名义股数可能带小数（如 1000 复权单位 × ratio 1.0325 = 1032.5）。
+# 判定「减持量已覆盖全部持仓」时用该容差吸收浮点误差，避免 int 截断永久残留碎股。
+_SHARE_EPS = 1e-9
 
 
 def is_star_board(ts_code: str) -> bool:
@@ -54,14 +57,18 @@ def round_buy_volume(ts_code: str, raw_volume: float) -> int:
 def round_partial_sell_volume(ts_code: str, desired: float, holding: float) -> int:
     """按板块规则计算部分减持的可申报股数（D4-04②）。
 
-    - ``desired >= holding``：全部卖出（含零股一次性卖出）。
+    - ``desired >= holding - 1e-9``：全部卖出（含零股一次性卖出）。
     - 科创板：持仓不足 200 股（纯零股）无法部分减持 → 0；减持量不足 200 股 → 0；
       否则按 1 股取整。
     - 主板：持仓不足 100 股（纯零股）无法部分减持 → 0；否则向下取整为 100 股整数倍。
+
+    D05-04：``holding`` 可能是复权换算产生的非整数名义股数（如 1032.5），此分支返回
+    ``int(holding)`` 仍会残留碎股。调用方须在进入本函数前用同一容差判定「目标减持量
+    覆盖全部持仓」并路由到 ``_sell_position``，按完整名义股数全额清仓。
     """
-    desired_int = int(desired)
-    if desired_int >= holding:
+    if desired >= holding - _SHARE_EPS:
         return int(holding)
+    desired_int = int(desired)
     if is_star_board(ts_code):
         if holding < _STAR_BOARD_MIN_LOT or desired_int < _STAR_BOARD_MIN_LOT:
             return 0
@@ -568,6 +575,12 @@ class PortfolioSimulator:
         # 旧 BT-08 允许主板减持任意零股（如 1000→卖 60），不符合申报规则，已收紧。
         # UIR-F11-002: 减持量按名义股数（真实可卖股数）取整。
         desired_volume = sell_value / exit_price
+        # D05-04：qfq_ratio 非整数时名义持仓带小数（如 1032.5），目标减持量覆盖全部
+        # 持仓时须按完整名义股数全额清仓，否则整手取整会把不足一手的碎股永久留在
+        # 仓位里占槽位。容差判定后路由到 _sell_position（含记账与零股一次性卖出）。
+        if desired_volume >= nominal_total - _SHARE_EPS:
+            self._sell_position(exec_date, ts_code, pos, quote)
+            return
         volume = round_partial_sell_volume(ts_code, desired_volume, nominal_total)
 
         if volume <= 0:
