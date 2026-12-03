@@ -13,11 +13,13 @@ P1-19 fix: Renamed TechnicalBreakoutStrategy to VolumeBreakoutStrategy.
 
 import asyncio
 import unittest
+from unittest.mock import MagicMock
 
 import pandas as pd
 import polars as pl
 
 from core.i18n import Message
+from data.persistence.quality_gate import QualityTier
 from strategies.market import (
     BlockTradeStrategy,
     InstitutionalStrategy,
@@ -29,6 +31,13 @@ import pytest
 
 
 pytestmark = pytest.mark.unit
+
+
+def _make_flow_dp(tier: QualityTier = QualityTier.GOLD) -> MagicMock:
+    """构造满足质量门控的 DataProcessor mock（D04-06: filter 入口已挂 require_quality）。"""
+    dp = MagicMock()
+    dp._quality_tier = tier
+    return dp
 
 
 class TestVolumeBreakoutStrategy(unittest.TestCase):
@@ -650,6 +659,7 @@ class TestNorthboundFlowStrategy(unittest.TestCase):
             "northbound_flow_data": flow_df,
             "screening_data": screening_data,
             "params": {"nb_flow_min": 50},
+            "data_processor": _make_flow_dp(),
         }
         out = asyncio.run(strat.filter(ctx))
         assert len(out) == 0
@@ -677,6 +687,7 @@ class TestNorthboundFlowStrategy(unittest.TestCase):
             "northbound_flow_data": flow_df,
             "screening_data": screening_data,
             "params": {"nb_flow_min": 50},
+            "data_processor": _make_flow_dp(),
         }
         out = asyncio.run(strat.filter(ctx))
         assert len(out) == 0
@@ -775,6 +786,7 @@ class TestNorthboundFlowStrategy(unittest.TestCase):
             "northbound_flow_data": flow_df,
             "screening_data": screening_data,
             "params": {"nb_flow_min": 50},
+            "data_processor": _make_flow_dp(),
         }
         out = asyncio.run(strat.filter(ctx))
         assert len(out) == 0
