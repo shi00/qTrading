@@ -739,3 +739,50 @@ class TestPolarsExpressions:
         lf = pl.from_pandas(df).lazy()
         result = lf.with_columns(TechnicalAnalysis.get_kdj_expr()).collect()
         assert "kdj_struct" in result.columns
+
+
+class TestNonAscendingInputOrderInvariance:
+    """D04-05：`_get_qfq_df` 的「无 adj_factor 列」「identity」分支也必须返回
+    按 ``trade_date`` 升序的帧。
+
+    回归背景：排序曾被放在 ``adj_factor`` 判断之后，上述分支返回未排序原帧；
+    而 ``get_macd`` / ``get_kdj`` 直接取末值，降序/乱序入参（如 Tushare 原始
+    降序帧、新调用方）会使指标倒序失真。本类以升序帧为基准，断言降序与乱序
+    入参得到完全一致的指标返回值。
+    """
+
+    @staticmethod
+    def _ascending_frame(with_adj_factor: bool) -> pd.DataFrame:
+        n = 40  # >= get_macd 的 min_bars=34 且 >= get_kdj 的 n=9
+        idx = np.arange(n, dtype=float)
+        close = 10.0 + 0.3 * idx + 1.5 * np.sin(idx / 3.0)
+        data = {
+            "trade_date": pd.date_range("2024-01-01", periods=n),
+            "open": close,
+            "high": close + 0.5,
+            "low": close - 0.5,
+            "close": close,
+        }
+        if with_adj_factor:
+            data["adj_factor"] = np.ones(n)  # 整段恒定 → identity 分支
+        return pd.DataFrame(data)
+
+    @pytest.mark.parametrize(
+        "with_adj_factor",
+        [True, False],
+        ids=["identity_adj_factor", "no_adj_factor_column"],
+    )
+    def test_macd_kdj_invariant_to_input_order(self, with_adj_factor):
+        ascending = self._ascending_frame(with_adj_factor)
+        descending = ascending.iloc[::-1].reset_index(drop=True)
+        shuffled = ascending.sample(frac=1.0, random_state=7).reset_index(drop=True)
+
+        expected_macd = TechnicalAnalysis.get_macd(ascending)
+        expected_kdj = TechnicalAnalysis.get_kdj(ascending)
+        # 基准必须为真实数值（非 UNKNOWN 哨兵），否则顺序不变性断言无意义
+        assert expected_macd[0] != "UNKNOWN"
+        assert expected_macd[1] is not None
+
+        for frame in (descending, shuffled):
+            assert TechnicalAnalysis.get_macd(frame) == expected_macd
+            assert TechnicalAnalysis.get_kdj(frame) == expected_kdj
