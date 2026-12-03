@@ -66,6 +66,12 @@ def _compute_rsi_filter(
     """
     history_pdf = history_pdf.copy()
 
+    # D04-10 / R21：缺复权因子列即无复权证据，与 _build_support_context 同口径失败关闭；
+    # 不得回退未复权 close/vol 计算 RSI/量比（除权跳空会被误判为极端超跌）。
+    if "adj_factor" not in history_pdf.columns:
+        logger.warning("[OversoldStrategy] RSI filter skipped: adj_factor column missing, qfq status unknown")
+        return pd.DataFrame()
+
     for col in history_pdf.select_dtypes(include=["Int64"]).columns:
         history_pdf[col] = history_pdf[col].astype("float64")
 
@@ -85,12 +91,9 @@ def _compute_rsi_filter(
     # Calculate QFQ Close (前复权收盘价)
     # UIR-X01-105：复权因子未知（全空 / 基准为 0）时 qfq_ratio 为 null → qfq_close 为 null
     # → RSI 无法计算 → 下方 R21 过滤显式排除该标的（不再用未复权价算出「看似正常」的 RSI）。
-    if "adj_factor" in df.columns:
-        qfq_ratio = qfq_ratio_expr("adj_factor", "ts_code")
-        qfq_close_expr = (pl.col("close") * pl.col("qfq_ratio")).alias("qfq_close")
-        df_lazy = df_lazy.with_columns([qfq_ratio]).with_columns([qfq_close_expr, _qfq_vol_expr()])
-    else:
-        df_lazy = df_lazy.with_columns([pl.col("close").alias("qfq_close"), pl.col("vol").alias("qfq_vol")])
+    qfq_ratio = qfq_ratio_expr("adj_factor", "ts_code")
+    qfq_close_expr = (pl.col("close") * pl.col("qfq_ratio")).alias("qfq_close")
+    df_lazy = df_lazy.with_columns([qfq_ratio]).with_columns([qfq_close_expr, _qfq_vol_expr()])
 
     # Calculate Dynamic RSI
     rsi_col_name = f"rsi_{rsi_period}"
@@ -371,20 +374,13 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
 
         context_trade_date = context.get("trade_date")
         if context_trade_date:
-            if isinstance(context_trade_date, str):
-                for fmt in ("%Y%m%d", "%Y-%m-%d"):
-                    try:
-                        end_date_obj = datetime.datetime.strptime(context_trade_date, fmt).date()  # noqa: DTZ007  交易日字符串无时区语义，尝试多格式容错解析
-                        break
-                    except ValueError:
-                        continue
-                else:
-                    logger.warning("[OversoldStrategy] Cannot parse trade_date: %s", context_trade_date)
-                    return pd.DataFrame()
-            elif isinstance(context_trade_date, datetime.date):
-                end_date_obj = context_trade_date
-            else:
-                end_date_obj = context_trade_date
+            # D04-10: 统一归一为 datetime.date——datetime.datetime 是 date 子类且可能带时间部分，
+            # 直接透传后与 pl.Date 列比较会静默返回 0 行；解析失败按 R21 失败关闭。
+            try:
+                end_date_obj = to_date(context_trade_date)
+            except ValueError:
+                logger.warning("[OversoldStrategy] Cannot parse trade_date: %s", context_trade_date)
+                return pd.DataFrame()
         else:
             end_date_obj = await dp.trade_calendar.get_latest_trade_date()
         if not end_date_obj:
