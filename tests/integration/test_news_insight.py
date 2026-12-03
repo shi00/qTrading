@@ -50,7 +50,7 @@ def _row(ts_code=_TS, source_kind="telegraph", content="test body", title="test 
     return row
 
 
-def _success_result(coverage=None, evidence_news_ids=None):
+def _success_result(coverage=None, evidence_news_ids=None, analysis_profile="cloud:test/none"):
     return NewsInsightResult(
         analysis_status="analyzed_with_events",
         risk_level="medium",
@@ -60,7 +60,7 @@ def _success_result(coverage=None, evidence_news_ids=None):
         evidence_news_ids=evidence_news_ids or [],
         coverage=coverage or {},
         model_id="mock-model",
-        analysis_profile="cloud:test/none",
+        analysis_profile=analysis_profile,
         prompt_version=NEWS_RISK_PROMPT_VERSION,
     )
 
@@ -227,6 +227,7 @@ class TestNewsInsightIntegration(TestDatabaseBase):
             side_effect=lambda req: _success_result(
                 coverage=req.coverage,
                 evidence_news_ids=[ev.news_id for ev in req.evidence],
+                analysis_profile=req.analysis_profile,
             )
         )
         svc = NewsInsightService(market_dao=self.dao, ai_service=ai)
