@@ -2166,6 +2166,9 @@ class TestF27FailureClassification:
         assert terminal_call is not None
         assert terminal_call.args[0].status == "failed"
         assert terminal_call.args[0].error_code == "CONTENT_REFUSED"
+        # D06-06：拒绝终态携带真实耗时（尝试起点 → 终态构造，非恒 None）
+        assert terminal_call.args[0].duration_ms is not None
+        assert terminal_call.args[0].duration_ms > 0
 
     @pytest.mark.asyncio
     async def test_content_policy_code_via_classifier_halts_too(self):
