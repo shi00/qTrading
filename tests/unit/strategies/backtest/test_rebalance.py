@@ -1480,14 +1480,15 @@ class TestDiffRebalance:
         assert any(r["reason"] == "insufficient_cash" for r in sim.skipped_list)
         assert not any(r["reason"] == "lot_size_indivisible" for r in sim.skipped_list)
 
-    def test_buy_to_target_reduced_volume_cost_failure_skips_invalid_price(self) -> None:
-        """D4-04②: 缩量重算费用失败（成本模型拒绝）→ 记 invalid_price 跳过，不落成交。
+    def test_buy_to_target_shrink_cost_failure_falls_back_to_cash_attribution(self) -> None:
+        """D05-07: 缩量试探各档位费用模型均不可用 → 不中断整轮，按资金不足归因。
 
-        首笔申报按目标金额取整为 10000 股，费用使净支出超过现金 → 缩量一手为 9900 股；
-        重算抛 ValueError 时须复用 invalid_price 归因（含缩量后的成交量），而不是中断整轮。
+        首笔申报 10000 股（净支出 101000）超过现金 2000 → 比例缩放试探 100 股；
+        成本模型对这些档位持续拒绝时，循环结束仍以原成本走 insufficient_cash 留痕
+        （保留原申报量），而不是抛错或静默跳过。
         """
         sim, _config = self._make_simulator()
-        sim.cash = 100.0
+        sim.cash = 2000.0
         targets = {"000001.SZ": 100000.0}
         quotes_by_code = {"000001.SZ": self._quote(date(2024, 1, 8), 10.0)}
         first_cost = TransactionCost(
@@ -1510,13 +1511,71 @@ class TestDiffRebalance:
         with patch.object(sim.cost_model, "calculate", side_effect=_fake_calculate):
             sim._buy_to_target(date(2024, 1, 8), targets, quotes_by_code, budget=100000.0)
 
-        assert calls == [10000.0, 9900.0]
+        # 首笔 10000 股 + 至少一次比例缩量试探
+        assert calls[0] == 10000.0
+        assert len(calls) > 1
         skips = [r for r in sim.skipped_list if r["ts_code"] == "000001.SZ"]
         assert len(skips) == 1
-        assert skips[0]["reason"] == "invalid_price"
-        assert skips[0]["intended_volume"] == 9900.0
+        assert skips[0]["reason"] == "insufficient_cash"
+        assert skips[0]["intended_volume"] == 10000.0
         assert "000001.SZ" not in sim.positions
         assert sim.trades_list == []
+
+    def test_buy_to_target_star_board_shrinks_one_share_instead_of_rejecting(self) -> None:
+        """D05-07: 科创板 205 股含费略超现金 → 缩量为 204 股成交，而非整笔拒单。
+
+        旧实现 `volume - 100 = 105` 经 round_buy_volume 归 0（不足 200 股起点），
+        把本可减 1 股成交的订单误判为资金不足；新实现按可用额度比例缩放后
+        以 1 股步长收敛到可负担档位。
+        """
+        sim, _config = self._make_simulator()
+        sim.cash = 2050.0
+        quotes_by_code = {
+            "688001.SH": self._quote(date(2024, 1, 8), 10.0).with_columns(pl.lit("688001.SH").alias("ts_code"))
+        }
+        # 目标 2050 元 @10 → 205 股（科创板 ≥200、1 股递增）
+        sim._buy_to_target(date(2024, 1, 8), {"688001.SH": 2050.0}, quotes_by_code, budget=sim.cash)
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert len(buys) == 1
+        assert buys[0]["volume"] == 204
+        assert sim.positions["688001.SH"]["volume"] == 204
+        assert sim.skipped_list == []
+
+    def test_buy_to_target_star_board_below_min_lot_after_shrink_rejects(self) -> None:
+        """D05-07: 缩放后不足科创板 200 股起点 → 仍按资金不足拒单并留痕（不伪造申报量）。"""
+        sim, _config = self._make_simulator()
+        sim.cash = 1000.0
+        quotes_by_code = {
+            "688001.SH": self._quote(date(2024, 1, 8), 10.0).with_columns(pl.lit("688001.SH").alias("ts_code"))
+        }
+        sim._buy_to_target(date(2024, 1, 8), {"688001.SH": 2050.0}, quotes_by_code, budget=100000.0)
+
+        assert sim.trades_list == []
+        assert "688001.SH" not in sim.positions
+        skips = [r for r in sim.skipped_list if r["ts_code"] == "688001.SH"]
+        assert len(skips) == 1
+        assert skips[0]["reason"] == "insufficient_cash"
+        assert skips[0]["intended_volume"] == 205
+
+    def test_buy_to_target_main_board_high_slippage_scales_proportionally(self) -> None:
+        """D05-07: 主板高滑点下单次减一手仍超预算 → 按比例缩量多手后成交。
+
+        10% 滑点、申报 10 万股 @1 元：含滑点净支出 110034 超过现金 109000。
+        旧实现仅减 100 股（约 110 元）仍超预算 → 整笔拒单；新实现比例缩量到
+        99000 股（净支出约 108934）成交。
+        """
+        cost_config = TransactionCostConfig(slippage_bps=1000.0)
+        sim, _config = self._make_simulator(cost_config=cost_config)
+        sim.cash = 109000.0
+        quotes_by_code = {"000001.SZ": self._quote(date(2024, 1, 8), 1.0)}
+        sim._buy_to_target(date(2024, 1, 8), {"000001.SZ": 100000.0}, quotes_by_code, budget=sim.cash)
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert len(buys) == 1
+        assert buys[0]["volume"] == 99000
+        assert not any(r["reason"] == "insufficient_cash" for r in sim.skipped_list)
+        assert sim.cash >= -1e-6
 
     def test_buy_to_target_reallocate_unfilled_closes_gap(self) -> None:
         """BT-05: reallocate_unfilled=True 时，高价股释放的预算按信号强度降序补分配到
