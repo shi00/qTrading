@@ -5,8 +5,9 @@
 - 免费：价格事实为 0 → 已知零 "0.0000"（非未知）；
 - 未知：usage_only / billing 缺失 / 单价或用量缺失 → None（R21 禁止 0 伪装）；
 - 缓存 token：报告而单价缺失 → 整体未知；未报告（None）→ 分量跳过
-  （litellm_client 归一化语义：uncached 已覆盖全部输入）；
+  （litellm_client 归一化语义：uncached 已覆盖全部输入）；报告为 0 → 已知零；
 - encoder 计价单位：单价 × encoder_input_tokens；token 未知 → None；
+  零 token + 缺单价 → None（不判免费），零 token + 有单价 → 已知零；
 - 汇率与舍入：fx_to_cny 乘数；quantize 4 位 ROUND_HALF_UP；
 - 快照解析：billing 缺失 / 非 mapping / 畸形金额降级 + metadata 往返保精度。
 """
@@ -127,6 +128,15 @@ class TestComputeCostCny:
         )
         assert cost == "4.0000"
 
+    def test_cache_read_zero_tokens_without_price_is_known_zero(self):
+        """缓存报告 0 token 而单价缺失：零用量成本已知为零，不拖累整笔计价。"""
+        cost = compute_cost_cny(
+            _pricing(cache_read_price_per_m=None),
+            _usage(cache_read_tokens=0, cache_write_tokens=None, input_total_tokens=1_000_000),
+        )
+        # 1_000_000*2/1e6 + 250_000*8/1e6 = 2 + 2 = 4
+        assert cost == "4.0000"
+
     def test_cache_write_component_priced_when_reported(self):
         """缓存写分量防御性支持：报告 + 单价 → 计入。"""
         cost = compute_cost_cny(
@@ -155,6 +165,16 @@ class TestComputeCostCny:
     def test_encoder_unit_missing_price_is_unknown(self):
         pricing = _pricing(pricing_unit="encoder_input_tokens", encoder_price_per_m=None)
         assert compute_cost_cny(pricing, _usage(), encoder_input_tokens=100) is None
+
+    def test_encoder_unit_zero_tokens_without_price_is_unknown(self):
+        """encoder 0 token 但单价缺失：未知，不判免费（与 llm 分支对称）。"""
+        pricing = _pricing(pricing_unit="encoder_input_tokens", encoder_price_per_m=None)
+        assert compute_cost_cny(pricing, _usage(), encoder_input_tokens=0) is None
+
+    def test_encoder_unit_zero_tokens_with_price_is_known_zero(self):
+        """encoder 0 token 且单价已知：已知零（免费边界）。"""
+        pricing = _pricing(pricing_unit="encoder_input_tokens", encoder_price_per_m="1.50")
+        assert compute_cost_cny(pricing, _usage(), encoder_input_tokens=0) == "0.0000"
 
     def test_unknown_pricing_unit_returns_none(self):
         assert compute_cost_cny(_pricing(pricing_unit="weird_unit"), _usage()) is None

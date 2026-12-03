@@ -15,8 +15,9 @@ cost 与 usage 同源，避免观察时点计价在重试场景下与成功 atte
 
 分量语义（与 litellm_client 归一化一致，§9.1 ``input_total = uncached +
 cache_read + cache_write``）：缓存 token 字段为 None 表示供应商未报告该分量
-（uncached 已覆盖全部输入），该分量不计价；token 非 None 而对应单价缺失 →
-整体不可计价（部分未知 = 整体未知，不把未知分量伪装为 0）。
+（uncached 已覆盖全部输入），该分量不计价；token 为 0 表示该分量零用量，
+成本已知为零（与单价是否配置无关）；token 为正而对应单价缺失 → 整体不可
+计价（部分未知 = 整体未知，不把未知分量伪装为 0）。
 """
 
 from __future__ import annotations
@@ -165,9 +166,12 @@ def pricing_from_metadata(snapshot: Any) -> ConnectionPricing | None:
 
 
 def _component_cost(tokens: int | None, price_per_m: Decimal | None) -> Decimal | None:
-    """单分量成本（token / 1e6 × 单价）；token 未报告 → 0（分量不存在），
-    token 报告而单价缺失 → None（部分未知 = 整体未知）。"""
-    if tokens is None:
+    """单分量成本（token / 1e6 × 单价）。
+
+    token 未报告（None）→ 0（分量不存在）；token 为 0 → 0（零用量已知零，
+    与单价是否配置无关）；token 为正而单价缺失 → None（部分未知 = 整体未知）。
+    """
+    if tokens is None or tokens == 0:
         return Decimal("0")
     if tokens < 0 or price_per_m is None:
         return None
@@ -189,9 +193,9 @@ def compute_cost_cny(
     - ``fx_to_cny``：非 None 为换算乘数（单价为外币申报）；None 乘数 1
       （单价视为人民币申报）；0 为无效折算配置 → 不可计价。
     - ``llm_tokens``：uncached_input / output 必需（缺失 → 未知）；缓存分量
-      token 未报告跳过、报告而单价缺失 → 未知。
+      token 未报告跳过、为 0 视为零成本、为正而单价缺失 → 未知。
     - ``encoder_input_tokens``：encoder_price_per_m × encoder_input_tokens
-      （token 或单价缺失 → 未知）。
+      （token 或单价缺失 → 未知；单价缺失时即使 token 为 0 也不判免费）。
     """
     if pricing is None or pricing.mode != "estimate_cost":
         return None
@@ -201,7 +205,7 @@ def compute_cost_cny(
     if fx <= 0:
         return None
     if pricing.pricing_unit == "encoder_input_tokens":
-        if encoder_input_tokens is None:
+        if pricing.encoder_price_per_m is None or encoder_input_tokens is None:
             return None
         total = _component_cost(encoder_input_tokens, pricing.encoder_price_per_m)
         if total is None:
