@@ -84,6 +84,32 @@ class TestBacktestMetrics:
         returns = pl.Series([0.01, 0.01, 0.01])
         assert BacktestMetrics.calc_sharpe_ratio(returns, 0.02) is None
 
+    @pytest.mark.parametrize("num_days", [20, 60, 243])
+    def test_calc_sharpe_ratio_empty_positions_returns_none(self, num_days: int) -> None:
+        """D05-01: 空仓（日收益恒 0）在任意样本长度下夏普无定义，返回 None。
+
+        修复前用 `== 0` 精确判零；std 若为浮点残差则会被放大成极端有限值。
+        """
+        returns = pl.Series([0.0] * num_days)
+        assert BacktestMetrics.calc_sharpe_ratio(returns, risk_free_rate=0.02) is None
+
+    def test_calc_sharpe_ratio_sub_epsilon_std_returns_none(self) -> None:
+        """D05-01: std 低于 _ZERO_STD_EPS 的浮点残差视为零波动，返回 None。
+
+        构造均值 1e-3、样本 std ≈1e-12 的序列：修复前 sharpe 可达 ~1e13（有限但远超
+        Numeric(12, 6) 上限 999999.999999），落库触发 NumericValueOutOfRangeError。
+        """
+        returns = pl.Series([0.001 + (1e-12 if i % 2 else -1e-12) for i in range(243)])
+        assert BacktestMetrics.calc_sharpe_ratio(returns, risk_free_rate=0.02) is None
+
+    def test_calc_sharpe_ratio_low_volatility_still_finite(self) -> None:
+        """D05-01: 正常低波动（std=1e-4）不能被零波动阈值误杀，仍返回合法数值。"""
+        returns = pl.Series([2e-4 if i % 2 else 0.0 for i in range(243)])
+        sharpe = BacktestMetrics.calc_sharpe_ratio(returns, risk_free_rate=0.0)
+        assert sharpe is not None  # noqa: weak-assertion 返回类型已放宽为 float|None，is not None 为类型收窄守卫，数值断言见下
+        assert math.isfinite(sharpe)
+        assert sharpe == pytest.approx(math.sqrt(TRADING_DAYS_PER_YEAR), rel=1e-2)
+
     def test_calc_max_drawdown(self) -> None:
         nav = pl.Series([100.0, 110.0, 105.0, 95.0, 100.0, 90.0, 95.0])
         max_dd, peak_idx, trough_idx = BacktestMetrics.calc_max_drawdown(nav)
@@ -469,6 +495,35 @@ class TestBacktestMetrics:
         )
         assert ir == pytest.approx(ir_expected)
         assert te == pytest.approx(te_expected)
+
+    def test_calc_information_ratio_zero_tracking_error_returns_none(self) -> None:
+        """D05-01: 恒定非零日超额（243 日）跟踪误差为 0，IR/跟踪误差均无定义。"""
+        ir, te = BacktestMetrics.calc_information_ratio(
+            pl.Series([0.001] * 243),
+            pl.Series([0.0] * 243),
+        )
+        assert ir is None
+        assert te is None
+
+    def test_calc_information_ratio_sub_epsilon_tracking_error_returns_none(self) -> None:
+        """D05-01: 跟踪误差为浮点残差（< _ZERO_STD_EPS）时同样无定义，不返回极端值。"""
+        daily = pl.Series([0.001 + (1e-12 if i % 2 else -1e-12) for i in range(243)])
+        benchmark = pl.Series([0.0] * 243)
+        ir, te = BacktestMetrics.calc_information_ratio(daily, benchmark)
+        assert ir is None
+        assert te is None
+
+    def test_calc_information_ratio_low_volatility_still_finite(self) -> None:
+        """D05-01: 正常低波动（跟踪误差 std=1e-4）仍返回有限合法 IR/跟踪误差。"""
+        daily = pl.Series([2e-4 if i % 2 else 0.0 for i in range(243)])
+        benchmark = pl.Series([0.0] * 243)
+        ir, te = BacktestMetrics.calc_information_ratio(daily, benchmark)
+        assert ir is not None  # noqa: weak-assertion 返回类型已放宽为 float|None，is not None 为类型收窄守卫，数值断言见下
+        assert te is not None  # noqa: weak-assertion 返回类型已放宽为 float|None，is not None 为类型收窄守卫，数值断言见下
+        assert math.isfinite(ir)
+        assert math.isfinite(te)
+        assert ir == pytest.approx(math.sqrt(TRADING_DAYS_PER_YEAR), rel=1e-2)
+        assert te == pytest.approx(1e-4 * math.sqrt(TRADING_DAYS_PER_YEAR), rel=1e-2)
 
     def test_annualization_factors_use_ashare_trading_days(
         self,
