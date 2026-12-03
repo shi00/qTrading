@@ -20,20 +20,22 @@ class TestQFQ:
             }
         )
 
-        # MKT-001: Base is "latest" (1.0)
-        # Day 1: None -> bfill to 2.0. Ratio: 2.0 / 1.0 = 2.0
-        # Day 2: 2.0. Ratio: 2.0 / 1.0 = 2.0
+        # D05-12：前导 null 无历史因子可前向填充，不做 bfill（未来因子倒填 = 前视偏差 R24）
+        # Day 1: None -> 保持未知（ratio=null）
+        # Day 2: 2.0. Ratio: 2.0 / 1.0 = 2.0（baseline 取末个有效因子）
         # Day 3: 1.0. Ratio: 1.0 / 1.0 = 1.0
 
         result = df.with_columns(qfq_ratio_expr())
         ratios = result["qfq_ratio"].to_list()
-        assert ratios == pytest.approx([2.0, 2.0, 1.0])
+        assert ratios[0] is None
+        assert ratios[1:] == pytest.approx([2.0, 1.0])
 
     def test_qfq_ratio_series_pandas(self):
         series = pd.Series([None, 2.0, 1.0])
         result = qfq_ratio_series(series)
         assert result is not None
-        assert result.tolist() == pytest.approx([2.0, 2.0, 1.0])
+        assert result.isna().tolist() == [True, False, False]
+        assert result.iloc[1:].tolist() == pytest.approx([2.0, 1.0])
 
     def test_qfq_ratio_series_returns_none(self):
         # All same factors should return None for optimization
@@ -52,16 +54,18 @@ class TestQFQ:
         )
 
         # For 000001.SZ: [2.0, 1.0]. Latest: 1.0. Ratios: [2.0, 1.0]
-        # For 000002.SZ: [None, 3.0] -> bfill to [3.0, 3.0]. Latest: 3.0. Ratios: [1.0, 1.0]
+        # For 000002.SZ: [None, 3.0] -> 前导 null 保持未知（D05-12 不做 bfill）。Latest 有效: 3.0.
         # Expected ratios in order of df:
         # Row 0 (000001.SZ, 20240101): 2.0 / 1.0 = 2.0
-        # Row 1 (000002.SZ, 20240101): 3.0 / 3.0 = 1.0
+        # Row 1 (000002.SZ, 20240101): 前导缺口 -> null
         # Row 2 (000001.SZ, 20240102): 1.0 / 1.0 = 1.0
         # Row 3 (000002.SZ, 20240102): 3.0 / 3.0 = 1.0
 
         result = df.with_columns(qfq_ratio_expr())
         ratios = result["qfq_ratio"].to_list()
-        assert ratios == pytest.approx([2.0, 1.0, 1.0, 1.0])
+        assert ratios[0] == pytest.approx(2.0)
+        assert ratios[1] is None
+        assert ratios[2:] == pytest.approx([1.0, 1.0])
 
     def test_qfq_ratio_expr_all_null(self):
         """UIR-X01-105 / R21：复权因子全空是「未知」，不得静默当作恒等 1.0。"""
@@ -133,8 +137,10 @@ class TestQFQ:
         )
         result = df.with_columns(qfq_ratio_expr(ref="first"))
         ratios = result["qfq_ratio"].to_list()
-        # 首行 None 经 bfill → [2.0, 2.0, 1.0]；base=2.0 => [2/2, 2/2, 1/2]
-        assert ratios == pytest.approx([1.0, 1.0, 0.5])
+        # D05-12：首行 None 不做 bfill（未来因子倒填 = 前视偏差），保持未知；
+        # base 取首个有效因子 2.0 => [None, 2/2, 1/2]
+        assert ratios[0] is None
+        assert ratios[1:] == pytest.approx([1.0, 0.5])
 
     def test_qfq_ratio_expr_pit_absolute_invariance(self):
         # PIT 起点基准：追加未来除权记录不改变历史绝对量纲（可复现）；
@@ -186,12 +192,72 @@ class TestQFQ:
         assert list(first_ratio) == pytest.approx([1.0, 1.0, 4.0])
 
     def test_qfq_ratio_series_pandas_leading_null_ref_first(self):
-        """前导 NULL 经 bfill 后不得让整组退化为未知；ref='first' 基准取 bfill 首值。"""
+        """D05-12：前导 NULL 不回填（避免未来因子倒填），该行 NaN 显式未知；基准取首个有效值。"""
         series = pd.Series([None, 2.0, 1.0])
         assert qfq_series_status(series, ref="first") == "adjusted"
         ratio = qfq_ratio_series(series, ref="first")
         assert ratio is not None
-        assert ratio.tolist() == pytest.approx([1.0, 1.0, 0.5])
+        assert ratio.isna().tolist() == [True, False, False]
+        assert ratio.iloc[1:].tolist() == pytest.approx([1.0, 0.5])
+
+    @pytest.mark.parametrize("dirty", [float("nan"), 0.0, -1.0, float("inf"), float("-inf")])
+    def test_qfq_ratio_expr_dirty_middle_factor_cleaned(self, dirty):
+        """D05-12：中间日 NaN / 0 / 负值 / inf 视为缺失并按前向有效因子延续，不产出 NaN/0/-1 比率。"""
+        df = pl.DataFrame({"ts_code": ["000001.SZ"] * 3, "adj_factor": [1.0, dirty, 2.0]})
+        result = df.with_columns([qfq_ratio_expr(), qfq_unknown_expr()])
+        assert result["qfq_ratio"].to_list() == pytest.approx([0.5, 0.5, 1.0])
+        assert result["qfq_adjustment_unknown"].to_list() == [False, False, False]
+
+    def test_qfq_ratio_expr_leading_dirty_is_unknown(self):
+        """D05-12：前导脏值无历史因子可延续 → 逐行标记未知（不得用未来因子倒填）。"""
+        df = pl.DataFrame({"ts_code": ["000001.SZ"] * 4, "adj_factor": [None, 0.0, 2.0, 4.0]})
+        result = df.with_columns([qfq_ratio_expr(), qfq_unknown_expr()])
+        ratios = result["qfq_ratio"].to_list()
+        assert ratios[0] is None and ratios[1] is None
+        assert ratios[2:] == pytest.approx([0.5, 1.0])
+        assert result["qfq_adjustment_unknown"].to_list() == [True, True, False, False]
+
+    def test_qfq_unknown_expr_all_dirty_group(self):
+        """D05-12：整组无有效因子（NaN / 0 / 负数）→ 全组未知，ratio 全 null。"""
+        df = pl.DataFrame({"ts_code": ["000001.SZ"] * 3, "adj_factor": [float("nan"), 0.0, -1.0]})
+        result = df.with_columns([qfq_ratio_expr(), qfq_unknown_expr()])
+        assert result["qfq_ratio"].to_list() == [None, None, None]
+        assert result["qfq_adjustment_unknown"].to_list() == [True, True, True]
+
+    def test_qfq_ratio_expr_no_group_leading_null_unknown(self):
+        """D05-12：无分组（group_col=None）时同样不做 bfill，前导缺口逐行未知。"""
+        df = pl.DataFrame({"adj_factor": [None, 2.0, 1.0]})
+        result = df.with_columns([qfq_ratio_expr(group_col=None), qfq_unknown_expr(group_col=None)])
+        ratios = result["qfq_ratio"].to_list()
+        assert ratios[0] is None
+        assert ratios[1:] == pytest.approx([2.0, 1.0])
+        assert result["qfq_adjustment_unknown"].to_list() == [True, False, False]
+
+    def test_qfq_ratio_expr_dirty_ref_row_is_unknown(self):
+        """D05-12：基准时点原始值 <= 0（数据损坏）→ 整组不可解，不得用前一有效因子近似当恒等。"""
+        df = pl.DataFrame({"ts_code": ["000001.SZ"] * 2, "adj_factor": [2.0, -1.0]})
+        result = df.with_columns([qfq_ratio_expr(), qfq_unknown_expr()])
+        assert result["qfq_ratio"].to_list() == [None, None]
+        assert result["qfq_adjustment_unknown"].to_list() == [True, True]
+
+    @pytest.mark.parametrize("dirty", [float("nan"), 0.0, -1.0, float("inf")])
+    def test_qfq_ratio_series_pandas_dirty_middle_factor_cleaned(self, dirty):
+        """D05-12：pandas 侧脏值清洗与 Polars 同口径（中间脏值 → ffill 延续）。"""
+        series = pd.Series([1.0, dirty, 2.0])
+        assert qfq_series_status(series) == "adjusted"
+        result = qfq_ratio_series(series)
+        assert result is not None
+        assert result.tolist() == pytest.approx([0.5, 0.5, 1.0])
+
+    def test_qfq_ratio_series_pandas_all_dirty_unknown(self):
+        series = pd.Series([float("nan"), 0.0, -1.0])
+        assert qfq_series_status(series) == "unknown"
+        assert qfq_ratio_series(series) is None
+
+    def test_qfq_ratio_series_pandas_dirty_ref_row_unknown(self):
+        assert qfq_series_status(pd.Series([2.0, -1.0])) == "unknown"
+        assert qfq_series_status(pd.Series([2.0, 0.0])) == "unknown"
+        assert qfq_series_status(pd.Series([float("inf"), 2.0]), ref="first") == "unknown"
 
 
 class TestQfqSeriesStatus:

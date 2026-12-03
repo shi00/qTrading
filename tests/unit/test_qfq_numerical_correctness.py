@@ -86,6 +86,22 @@ class TestQfqNumericalCorrectness(unittest.TestCase):
         result = TechnicalAnalysis._get_qfq_df(df)
         self.assertTrue(result["close"].isna().all())
 
+    def test_qfq_dirty_middle_factor_cleaned(self):
+        """D05-12：中间日 0 / 负值 / NaN 视为缺失并按前向有效因子延续，不产出 NaN / 负比率。"""
+        for dirty in (0.0, -1.0, np.nan):
+            df = pd.DataFrame(
+                {
+                    "open": [10.0, 11.0, 12.0],
+                    "high": [10.5, 11.5, 12.5],
+                    "low": [9.5, 10.5, 11.5],
+                    "close": [10.0, 11.0, 12.0],
+                    "adj_factor": [1.0, dirty, 1.2],
+                }
+            )
+            result = TechnicalAnalysis._get_qfq_df(df)
+            self.assertFalse(result["close"].isna().any())
+            np.testing.assert_almost_equal(result["close"].iloc[1], 11.0 * 1.0 / 1.2)
+
     def test_qfq_all_same_factor_returns_original(self):
         df = pd.DataFrame(
             {

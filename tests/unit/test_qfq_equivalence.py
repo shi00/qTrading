@@ -15,6 +15,8 @@ D4 修复（本测试配套验证的目标契约）：
 - 随机因子 / 含 null 首值 / 多 ts_code 组，在 ``ref`` 取 "last" / "first"
   两种基准下，pandas 侧逐组 ``qfq_ratio_series(s, ref)`` 与 Polars 侧
   ``df.select(qfq_ratio_expr(ref=ref))`` 逐元素等价。
+- D05-12：非有限 / <= 0 的脏值按缺失清洗、仅前向填充；前导缺口两侧都输出缺失
+  （pandas NaN / Polars null），等价断言以 ``equal_nan=True`` 对齐。
 
 返回契约分叉（组 B 显式固化，非等价断言；数值等价但返回形态不同）：
 - B1 ``base == 0``（latest=0 或 first=0）：pandas 返 ``None`` vs Polars 内联 null
@@ -61,13 +63,22 @@ def _pandas_per_group(ts_code: list[str], factors: list[float], ref: str) -> pd.
 
 
 def _assert_equivalent(ts_code: list[str], factors: list[float], ref: str) -> None:
-    """组 A：排除已知分叉（base==0/全 null/全相同）的前提下逐元素 allclose。"""
+    """组 A：排除已知分叉（基准行无效/全 null/全相同）的前提下逐元素 allclose。
+
+    D05-12：前导缺口两侧都为缺失（pandas NaN / Polars null → NaN），故 ``equal_nan=True``。
+    """
     pl_df = pl.DataFrame({"ts_code": ts_code, "adj_factor": factors})
     pl_ratio = pl_df.with_columns(qfq_ratio_expr("adj_factor", "ts_code", ref=ref))["qfq_ratio"].to_pandas()
 
     pd_ratio = _pandas_per_group(ts_code, factors, ref)
 
-    assert np.allclose(pd_ratio.to_numpy(dtype=float), pl_ratio.to_numpy(dtype=float), rtol=RTOL, atol=ATOL)
+    assert np.allclose(
+        pd_ratio.to_numpy(dtype=float),
+        pl_ratio.to_numpy(dtype=float),
+        rtol=RTOL,
+        atol=ATOL,
+        equal_nan=True,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -84,9 +95,25 @@ class TestQfqEquivalenceDomain:
 
     @pytest.mark.parametrize("ref", ["last", "first"])
     def test_leading_null_single_group(self, ref: str):
-        # 首值为 None，需 bfill；base 在 "first" 下为首个非 null 填充值
+        # 首值为 None：D05-12 不做 bfill（避免未来因子倒填），首行两侧均为缺失；
+        # base 在 "first" 下取首个有效因子
         ts_code = ["000001.SZ"] * 5
         factors = [None, 2.0, 1.0, 1.5, 1.2]
+        _assert_equivalent(ts_code, factors, ref)
+
+    @pytest.mark.parametrize("ref", ["last", "first"])
+    @pytest.mark.parametrize("dirty", [float("nan"), 0.0, -1.0, float("inf")])
+    def test_dirty_middle_factor(self, ref: str, dirty: float):
+        # D05-12：中间脏值两侧同口径清洗后按前向有效因子延续
+        ts_code = ["000001.SZ"] * 5
+        factors = [1.5, 2.0, dirty, 2.0, 1.2]
+        _assert_equivalent(ts_code, factors, ref)
+
+    @pytest.mark.parametrize("ref", ["last", "first"])
+    def test_leading_dirty_then_valid(self, ref: str):
+        # D05-12：前导 null / 0 均无历史因子可延续 → 两侧都输出缺失，后续按首个有效因子归一
+        ts_code = ["000001.SZ"] * 5
+        factors = [None, 0.0, 2.0, 1.0, 1.5]
         _assert_equivalent(ts_code, factors, ref)
 
     @pytest.mark.parametrize("ref", ["last", "first"])

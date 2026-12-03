@@ -157,7 +157,8 @@ class TestGetQfqDf:
         assert len(result) == 3
         assert result["close"].iloc[-1] == pytest.approx(10.0, rel=1e-2)
 
-    def test_qfq_null_adj_factor_degradation(self):
+    def test_qfq_null_adj_factor_leading_unknown_not_backfilled(self):
+        """D05-12：前导 NULL 无历史因子可前向填充，显式置缺（NaN），不得用未来因子倒填。"""
         df = pd.DataFrame(
             [
                 {
@@ -187,7 +188,9 @@ class TestGetQfqDf:
             ]
         )
         result = TechnicalAnalysis._get_qfq_df(df)
-        assert not result["close"].isna().any(), "NULL adj_factor should be degraded, not produce NaN prices"
+        assert pd.isna(result["close"].iloc[0])
+        assert result["close"].iloc[1] == pytest.approx(11.0 * 1.1 / 1.2, rel=1e-9)
+        assert result["close"].iloc[2] == pytest.approx(12.0, rel=1e-9)
 
     def test_qfq_all_null_adj_factor(self):
         """UIR-X01-105 / R21：复权因子全空 = 未知，价格显式缺失，不得伪装成未复权价。"""

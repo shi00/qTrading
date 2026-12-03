@@ -17,7 +17,7 @@
 import pandas as pd
 import pytest
 
-from utils.qfq import qfq_ratio_series
+from utils.qfq import qfq_ratio_series, qfq_series_status
 
 pytestmark = pytest.mark.unit
 
@@ -98,16 +98,33 @@ def test_qfq_ratio_consistency():
         assert result.iloc[i] == pytest.approx(val / latest)
 
 
-def test_qfq_ratio_negative_values():
-    """负值序列也能正确计算比率（qfq.py:57）。
+def test_qfq_ratio_negative_values_treated_as_missing():
+    """D05-12：非正因子视为缺失（脏值清洗），整组无有效值 → unknown / None。
 
-    覆盖 qfq.py:57 对负值的处理。
+    负值不是合法复权因子，用它算比率会产出负比率并被下游当作可信缩放。
     """
     series = pd.Series([-10.0, -20.0, -40.0])
+    assert qfq_series_status(series) == "unknown"
+    assert qfq_ratio_series(series) is None
+
+
+@pytest.mark.parametrize("dirty", [float("nan"), 0.0, -1.0, float("inf")])
+def test_qfq_ratio_dirty_middle_forward_filled(dirty):
+    """D05-12：中间日脏值清洗为缺失后按前向有效因子延续，不产出 NaN / 0 / 负比率。"""
+    series = pd.Series([1.0, dirty, 2.0])
+    assert qfq_series_status(series) == "adjusted"
     result = qfq_ratio_series(series)
     assert result is not None
+    assert result.tolist() == pytest.approx([0.5, 0.5, 1.0])
+
+
+def test_qfq_ratio_leading_dirty_stays_unknown():
+    """D05-12：前导缺口不做 bfill（未来因子倒填的前视偏差），对应行保持 NaN 未知。"""
+    series = pd.Series([None, 0.0, 2.0])
+    result = qfq_ratio_series(series)
+    assert result is not None
+    assert result.isna().tolist() == [True, True, False]
     assert result.iloc[-1] == pytest.approx(1.0)
-    assert result.iloc[0] == pytest.approx(0.25)  # -10 / -40 = 0.25
 
 
 def test_qfq_ratio_single_element():
