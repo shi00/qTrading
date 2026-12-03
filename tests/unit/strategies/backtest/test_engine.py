@@ -3013,6 +3013,12 @@ class TestRunPortfolioWipedOutWarning:
         assert any(str(w).startswith("[portfolio_wiped_out]") for w in result.data_warnings)
 
     @pytest.mark.asyncio
+    async def test_run_appends_wiped_out_warning_when_nav_negative(self, monkeypatch):
+        """D05-05: 净值由正跳负（负现金残留）同样属于爆仓，不得漏报。"""
+        result = await self._run_with_nav(monkeypatch, pl.Series([100.0, -2.0], dtype=pl.Float64))
+        assert any(str(w).startswith("[portfolio_wiped_out]") for w in result.data_warnings)
+
+    @pytest.mark.asyncio
     async def test_run_omits_warning_when_nav_never_zero(self, monkeypatch):
         """nav 全程为正（未爆仓）时，data_warnings 不含 portfolio_wiped_out。"""
         result = await self._run_with_nav(monkeypatch, pl.Series([100.0, 105.0], dtype=pl.Float64))

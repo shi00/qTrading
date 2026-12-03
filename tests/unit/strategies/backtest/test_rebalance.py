@@ -1188,6 +1188,28 @@ class TestDiffRebalance:
         assert "000001.SZ" in [t["ts_code"] for t in sim.trades_list if t["action"] == "sell"]
         assert "000002.SZ" not in sim.positions
 
+    def test_rebalance_skips_when_total_assets_non_positive(self) -> None:
+        """D05-05: total_assets <= 0 时不得除零、不得开新仓、不得反转阈值符号。
+
+        场景：微额卖出被最低佣金击穿后现金截断为 0 且无持仓——旧实现会以 0 为
+        分母计算漂移比例并抛 ZeroDivisionError。
+        """
+        sim, _config = self._make_simulator(cash_reserve_pct=0.0)
+        sim.cash = 0.0
+
+        signals = pl.DataFrame(
+            {
+                "execution_date": [date(2024, 1, 8)],
+                "ts_code": ["000001.SZ"],
+                "signal_rank": [1],
+            }
+        )
+        sim._rebalance_diff(date(2024, 1, 8), signals, self._quote(date(2024, 1, 8)))
+
+        assert sim.trades_list == []
+        assert sim.positions == {}
+        assert sim.cash == 0.0
+
     def test_empty_signal_hold_keeps_positions(self) -> None:
         """D1-M5：on_empty_signal="hold"（默认）时空信号再平衡日保留持仓、不产生交易。
 

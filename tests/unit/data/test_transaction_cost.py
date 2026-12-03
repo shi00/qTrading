@@ -146,6 +146,18 @@ class TestTransactionCostModel:
         expected_commission = 100000.0 * 3e-4
         assert cost.commission == pytest.approx(expected_commission, rel=0.01)
 
+    def test_micro_sell_net_amount_is_negative(self, config: TransactionCostConfig) -> None:
+        """D05-05: 最低佣金是真实业务规则——成交额小于佣金下限时卖出净额为负。
+
+        该测试固定该语义不被「修正」，负净额的账务后果须由回测撮合层（现金下限
+        守卫）承担，而非修改成本模型。
+        """
+        model = TransactionCostModel(config)
+        cost = model.calculate(price=3.0, volume=1, is_buy=False, trade_date=date(2024, 1, 2))
+        assert cost.gross_amount == pytest.approx(3.0 * (1 - 5e-4), rel=1e-9)
+        assert cost.commission == 5.0
+        assert cost.net_amount < 0.0
+
     def test_sell_stamp_duty(self, config: TransactionCostConfig) -> None:
         model = TransactionCostModel(config)
         cost = model.calculate(price=10.0, volume=1000, is_buy=False)

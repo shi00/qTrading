@@ -237,6 +237,18 @@ class PortfolioSimulator:
             current_values[ts_code] = pos["volume"] * px
 
         total_assets = self.cash + sum(current_values.values())
+        # D05-05: 微额卖出的最低佣金（真实业务规则）可使净收入为负，现金被截断到 0
+        # 后 total_assets 仍可能 <= 0（持仓市值亦为 0）。除零会抛 ZeroDivisionError，
+        # 负分母还会反转「漂移是否超阈值」的符号（越跌越买）。此时不开新仓、不做
+        # 阈值比较；清仓分支同样依赖该分母，故整体跳过。
+        if total_assets <= 0:
+            logger.warning(
+                "%s: 组合总资产 %.4f <= 0（现金 %.4f），跳过本轮再平衡，不开新仓",
+                exec_date,
+                total_assets,
+                self.cash,
+            )
+            return
         investable = total_assets * (1 - self.config.cash_reserve_pct)
         threshold = self.config.min_rebalance_delta_pct
 
@@ -462,7 +474,7 @@ class PortfolioSimulator:
             }
         )
 
-        self.cash += cost.net_amount
+        self._apply_sell_proceeds(cost.net_amount, exec_date, ts_code)
         del self.positions[ts_code]
         self._last_known_prices.pop(ts_code, None)
 
@@ -1233,9 +1245,30 @@ class PortfolioSimulator:
             }
         )
 
-        self.cash += cost.net_amount
+        self._apply_sell_proceeds(cost.net_amount, exec_date, ts_code)
         del self.positions[ts_code]
         self._last_known_prices.pop(ts_code, None)
+
+    def _apply_sell_proceeds(self, net_amount: float, exec_date: date, ts_code: str) -> None:
+        """卖出现金入账，并守住现金下限（D05-05）。
+
+        最低佣金 5 元是真实业务规则：微额卖出（gross_amount < 最低佣金）的
+        ``net_amount`` 为负。若该笔负净额把现金击穿为负值，负现金僵尸组合会让
+        ``total_assets`` 变为非正，使后续再平衡除零或净值指标符号反转。
+        仅在此边界把现金截断到 0.0 并记录清算亏损；正常卖出（净额非负，或净额
+        为负但现金仍充足）账务完全不变。
+        """
+        new_cash = self.cash + net_amount
+        if net_amount < 0 and new_cash < 0:
+            logger.warning(
+                "%s: 微额卖出净额 %.4f 击穿现金下限，现金 %.4f → 0.0（清算亏损 %.4f）",
+                ts_code,
+                net_amount,
+                self.cash,
+                -new_cash,
+            )
+            new_cash = 0.0
+        self.cash = new_cash
 
     def _calculate_cost(
         self,

@@ -107,11 +107,24 @@ class BacktestMetrics:
         抹成 0.0 会让 volatility 低估、sharpe 被高估，与 total_return / max_drawdown
         呈现的 -100% 自相矛盾。此处把爆仓日保留为 null（无定义），由调用方的
         drop_nulls 自然剔除，并由 engine 追加 DataWarning(portfolio_wiped_out)
-        让爆仓在 UI 可见（D5-M2）。"""
+        让爆仓在 UI 可见（D5-M2）。非正净值（含负净值）日的收益同样无定义，一并
+        置 null（D05-05，R21）。"""
         if len(nav_curve) <= 1:
             return pl.Series([0.0] * len(nav_curve))
-        returns = nav_curve.pct_change()
-        # 首项保持 null（pct_change 产生）；爆仓日（inf/nan）转 null 而非 0.0
+        # D05-05: 当前日或前一日净值 <= 0 时该日收益无定义——负→负的 pct_change 会
+        # 「负负得正」产出 +100% 之类的伪收益，污染波动率/夏普。统一置 null（R21），
+        # 由调用方 drop_nulls 剔除；爆仓日（inf/nan）同样转 null 而非 0.0。
+        returns = (
+            nav_curve.cast(pl.Float64)
+            .to_frame("_nav")
+            .select(
+                pl.when((pl.col("_nav") <= 0) | (pl.col("_nav").shift(1) <= 0))
+                .then(pl.lit(None, dtype=pl.Float64))
+                .otherwise(pl.col("_nav").pct_change())
+                .alias("_r")
+            )
+            .to_series()
+        )
         return (
             returns.to_frame("_r")
             .select(
@@ -209,7 +222,10 @@ class BacktestMetrics:
         if len(nav_curve) == 0:
             return 0.0, 0, 0
         cumulative_max = nav_curve.cum_max()
-        drawdown = ((cumulative_max - nav_curve) / cumulative_max).fill_nan(0.0)
+        # D05-05: 负净值会让 (cum_max - nav) / cum_max 超过 1（或为负），回撤被虚增。
+        # 回撤语义上界为 1.0（本金全损），下界为 0（无回撤），超出部分截断；
+        # 0/0 与负分母产生的 nan 仍收敛为 0.0。
+        drawdown = ((cumulative_max - nav_curve) / cumulative_max).clip(lower_bound=0.0, upper_bound=1.0).fill_nan(0.0)
         max_dd = float(cast(float, drawdown.max() or 0.0))
         # 无回撤统一收敛为 (0, 0, 0)：全 0 净值（爆仓后 NAV 恒 0）整段 0/0 经 fill_nan
         # 后会被 Polars 打上 SORTED_ASC 标记，arg_max 在并列 0 上可能返回末位，此短路
@@ -406,13 +422,17 @@ class BacktestMetrics:
         total = positions["total_value"].cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
         cash = positions["cash"].cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
         invested = total - cash
-        invested_pct = (invested / total).fill_nan(0.0).fill_null(0.0)
+        # D05-05: total_value <= 0（爆仓/负现金残留）时投资比例无定义，除法会产生
+        # ±inf 污染均值。这些日不参与三项统计（R21：无定义不伪装成合法比例）。
+        invested_pct = (invested / total).filter(total > 0)
+        if len(invested_pct) == 0:
+            return {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": 0}
         _mean = invested_pct.mean()
         _min = invested_pct.min()
         _drag = (invested_pct < CASH_DRAG_THRESHOLD).sum()
         return {
-            "avg_invested_pct": float(cast(float, _mean)) if len(invested_pct) > 0 else 0.0,
-            "min_invested_pct": float(cast(float, _min)) if len(invested_pct) > 0 else 0.0,
+            "avg_invested_pct": float(cast(float, _mean)) if _mean is not None else 0.0,
+            "min_invested_pct": float(cast(float, _min)) if _min is not None else 0.0,
             "cash_drag_days": int(cast(float, _drag) if _drag is not None else 0.0),
         }
 

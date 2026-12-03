@@ -1,5 +1,6 @@
 """交易模拟测试（涨跌停/停牌处理）"""
 
+import logging
 import math
 from datetime import date
 from dataclasses import replace
@@ -732,6 +733,47 @@ class TestDelistedLiquidation:
         # 断言：退市清算以结构化通道记录（MAJOR-01 起常规撮合提示不写 warnings，
         # 避免「退市清算」被误报为数据质量问题；以 exit_reason=DELISTED 的成交承载）
         assert sell_trades["exit_reason"][0] == "DELISTED"
+
+    def test_micro_liquidation_does_not_drive_cash_negative(self, caplog) -> None:
+        """D05-05: 退市强平 gross_amount=3.0 < 最低佣金 5.0 且现金为 0 时，
+
+        净收入为负不得把现金击穿为负（否则 total_assets<=0 会让再平衡除零、
+        净值指标符号反转）；现金截断到 0.0 并记录清算亏损，交易账务仍如实记录
+        负净额与亏损。
+        """
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=1.0,
+            delist_recovery_rate=1.0,
+        )
+        simulator = PortfolioSimulator(
+            config,
+            TransactionCostModel(TransactionCostConfig(slippage_bps=0.0)),
+        )
+        simulator.cash = 0.0
+        simulator.positions["000001.SZ"] = {
+            "volume": 1,
+            "cost_basis": 100.0,
+            "entry_date": date(2024, 1, 2),
+            "entry_price": 3.0,
+            "qfq_entry_price": 3.0,
+            "last_ratio": 1.0,
+        }
+        simulator._last_known_prices["000001.SZ"] = 3.0
+        assert simulator.cash == 0.0
+
+        with caplog.at_level(logging.WARNING):
+            simulator._liquidate_delisted_position("000001.SZ", simulator.positions["000001.SZ"], date(2024, 1, 16))
+
+        assert simulator.cash == 0.0
+        assert "000001.SZ" not in simulator.positions
+        trades = simulator.get_results()[0]
+        sell = trades.filter(pl.col("action") == "sell")
+        assert len(sell) == 1
+        assert float(sell["gross_amount"][0]) == pytest.approx(3.0)
+        assert float(sell["net_amount"][0]) < 0.0
+        assert "击穿现金下限" in caplog.text
 
     def test_liquidation_applies_recovery_and_cost(self) -> None:
         """BT-02: 退市清算应用可配置回收率、计交易成本，并累计分项统计。"""

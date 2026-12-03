@@ -847,6 +847,53 @@ class TestBacktestMetrics:
         assert not returns.is_infinite().any()
         assert not returns.is_nan().any()
 
+    def test_calc_daily_returns_non_positive_nav_is_null(self) -> None:
+        """D05-05: 非正净值日的收益无定义，不得「负负得正」产出伪正收益。
+
+        nav 由 100 跌到 -5 再回到 -10：pct_change 会给出约 -105% 与 +100%，
+        后者是两个负值的比值，不是真实收益。R21 要求无定义用 null 表示。
+        """
+        nav = pl.Series([100.0, -5.0, -10.0])
+        returns = BacktestMetrics.calc_daily_returns(nav)
+        assert returns[0] is None
+        assert returns[1] is None  # 当前日净值 <= 0
+        assert returns[2] is None  # 前一日净值 <= 0，负→负无定义
+        assert not returns.is_infinite().any()
+        assert not returns.is_nan().any()
+
+    def test_calc_max_drawdown_capped_at_one_for_negative_nav(self) -> None:
+        """D05-05: 负净值不得把最大回撤放大到 >100%（本金最多全损）。"""
+        max_dd, peak_idx, trough_idx = BacktestMetrics.calc_max_drawdown(pl.Series([100.0, -20.0, 50.0]))
+        assert max_dd == pytest.approx(1.0)
+        assert 0.0 <= max_dd <= 1.0
+        assert (peak_idx, trough_idx) == (0, 1)
+
+    def test_calc_investment_metrics_ignores_non_positive_total(self) -> None:
+        """D05-05: total_value <= 0 的日子投资比例无定义，不参与统计且不产生 inf。"""
+        positions = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)],
+                "cash": [400_000.0, 0.0, -10.0],
+                "total_value": [1_000_000.0, 0.0, -5.0],
+            }
+        )
+        m = BacktestMetrics.calc_investment_metrics(positions)
+        assert m["avg_invested_pct"] == pytest.approx(0.6)
+        assert m["min_invested_pct"] == pytest.approx(0.6)
+        assert m["cash_drag_days"] == 1
+
+    def test_calc_investment_metrics_all_non_positive_total_returns_zeros(self) -> None:
+        """D05-05: 全部为非正净值日时指标无定义，沿用空表语义返回 0，不得输出 inf/nan。"""
+        positions = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2)],
+                "cash": [0.0],
+                "total_value": [0.0],
+            }
+        )
+        m = BacktestMetrics.calc_investment_metrics(positions)
+        assert m == {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": 0}
+
     def test_calc_investment_metrics_avg_min_drag(self) -> None:
         """BT-03: 基于每日持仓快照正确计算平均/最低投资比例与现金拖累天数。"""
         positions = pl.DataFrame(
