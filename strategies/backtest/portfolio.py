@@ -898,24 +898,31 @@ class PortfolioSimulator:
                 _record_skip(ts_code, "invalid_price", volume)
                 continue
             # 名义申报量按「目标金额/名义价」取整后，费用可能把总支出顶过现金余额
-            # 或本轮可动用现金（尤其 cash_reserve=0 的全仓场景）；此时少买一手而不是整笔跳过。
+            # 或本轮可动用现金（尤其 cash_reserve=0 的全仓场景）；此时缩量而不是整笔跳过。
             # D4-03：可用额度取「现金余额」与「扣除预留垫后的剩余预算」的较小值。
-            # D4-04②：按板块规则缩量后再次取整（科创板缩量后不足 200 股无法申报，
-            # 交由下方 insufficient_cash / cash_reserve_floor 处理，不伪造低于起点的申报量）。
-            if cost.net_amount > min(self.cash, remaining_budget):
-                reduced = round_buy_volume(ts_code, volume - _MAIN_BOARD_LOT)
-                if reduced > 0:
-                    volume = reduced
-                    cost = self._calculate_cost(
+            # D05-07：先按可用额度比例缩放，再按板块步长（科创板 1 股、主板 100 股）
+            # 向下试探可成交档位——避免科创板 200~299 股因 `volume - 100 < 200` 被
+            # 归零误拒、volume >= 300 时白砍近 100 股，以及主板高滑点下单次减一手仍
+            # 超预算而整笔拒单。循环内重算费用，命中首个可负担档位即成交；若始终无法
+            # 收敛（含科创板不足 200 股起点的情形），保留原成本交由下方
+            # insufficient_cash / cash_reserve_floor 准确归因，不静默吞掉。
+            avail = min(self.cash, remaining_budget)
+            if cost.net_amount > avail and avail > 0:
+                step = 1 if is_star_board(ts_code) else _MAIN_BOARD_LOT
+                reduced = round_buy_volume(ts_code, volume * (avail / cost.net_amount))
+                while reduced > 0:
+                    candidate = self._calculate_cost(
                         price=raw_entry_price,
-                        volume=volume,
+                        volume=reduced,
                         is_buy=True,
                         avg_daily_volume=self._get_avg_daily_volume(quote),
                         trade_date=exec_date,
                     )
-                    if cost is None:
-                        _record_skip(ts_code, "invalid_price", volume)
-                        continue
+                    if candidate is not None and candidate.net_amount <= avail + 1e-9:
+                        volume = reduced
+                        cost = candidate
+                        break
+                    reduced = round_buy_volume(ts_code, reduced - step)
             # D12-004: 成交记录与账务统一使用模型校验后的成交价（不再回退原价）。
             actual_price = cost.slippage_adjusted_price
 

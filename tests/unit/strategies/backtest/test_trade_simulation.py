@@ -1796,6 +1796,25 @@ class TestBoardLotRules:
         assert not buy.is_empty()
         assert buy["volume"][0] == 250
 
+    def test_star_board_buy_shrinks_to_affordable_increment(self) -> None:
+        """D05-07: 科创板 205 股含费略超现金 → 缩量 204 股成交（1 股步长，不归零拒单）。
+
+        旧实现 `205 - 100 = 105` 经 round_buy_volume 归 0（不足 200 股起点）→ 整笔拒单；
+        新实现按可用额度比例缩放并以 1 股步长收敛到可负担档位。
+        """
+        sim = self._simulator()
+        sim.cash = 2050.0
+        sim._buy_to_target(
+            date(2024, 1, 2),
+            {"688001.SH": 2050.0},
+            {"688001.SH": self._quote("688001.SH")},
+            sim.cash,
+        )
+        buy = sim.get_results()[0].filter(pl.col("action") == "buy")
+        assert not buy.is_empty()
+        assert buy["volume"][0] == 204
+        assert sim.get_results()[2].is_empty()
+
     def test_star_board_buy_below_minimum_skipped(self) -> None:
         """科创板目标 1500 元 @10 → 150 股 < 200 → 不申报，min_lot_cost=2000。"""
         sim = self._simulator()
