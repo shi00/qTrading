@@ -223,18 +223,28 @@ class AIStrategyMixin:
 
     # --- D04-11: 批次运行态隔离（并发/交错批次互不覆盖） ---
 
+    def _batch_states_map(self) -> OrderedDict[str, BatchRunState]:
+        """惰性取得批次态表（兼容未执行 ``__init__`` 的构造路径，如测试 ``__new__``）。"""
+        states = self.__dict__.get("_batch_states")
+        if states is None:
+            states = OrderedDict()
+            self.__dict__["_batch_states"] = states
+        return states
+
     def _latest_batch_state(self) -> BatchRunState | None:
-        if self._latest_batch_id is None:
+        latest_id = self.__dict__.get("_latest_batch_id")
+        if latest_id is None:
             return None
-        return self._batch_states.get(self._latest_batch_id)
+        return self._batch_states_map().get(latest_id)
 
     def _remember_batch_state(self, state: BatchRunState) -> None:
         """登记批次态并设为本轮最新；超出上限淘汰最旧批次（释放引用）。"""
-        self._batch_states[state.batch_id] = state
-        self._batch_states.move_to_end(state.batch_id)
-        while len(self._batch_states) > self._BATCH_STATE_MAX:
-            self._batch_states.popitem(last=False)
-        self._latest_batch_id = state.batch_id
+        states = self._batch_states_map()
+        states[state.batch_id] = state
+        states.move_to_end(state.batch_id)
+        while len(states) > self._BATCH_STATE_MAX:
+            states.popitem(last=False)
+        self.__dict__["_latest_batch_id"] = state.batch_id
 
     def _ensure_latest_batch_state(self) -> BatchRunState:
         """无批次态时惰性创建（兼容直接写 ``_last_*`` 属性的旧调用/测试）。"""
@@ -252,7 +262,7 @@ class AIStrategyMixin:
         """
         batch_id = (context or {}).get("_ai_operation_id")
         if batch_id:
-            return self._batch_states.get(str(batch_id))
+            return self._batch_states_map().get(str(batch_id))
         return self._latest_batch_state()
 
     @property
