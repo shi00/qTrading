@@ -26,6 +26,15 @@ _ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad\u2060-\u2064\u180e
 #: 破坏结构化标记或日志/导出。
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
+#: 可伪造/闭合 prompt 结构边界的标签（大小写、标签内空白、属性变体均覆盖）。
+#: 仅用于 ``strategy_context`` 这类混有系统指令（含合法 ``<``/``>`` 文案）的容器兜底：
+#: 全量替换尖括号会破坏 ``PE 极高(>60)`` / ``经营现金流/净利润 < 1`` / ``<market_data>``，
+#: 故只中和 ``</strategy_context>`` 与 ``</?system>`` 这类可逃逸边界的标签。
+_DANGEROUS_STRUCTURAL_TAG_RE = re.compile(
+    r"<\s*(/?)\s*(?:strategy_context|system)\b[^<>]*>",
+    re.IGNORECASE,
+)
+
 _INJECTION_PATTERNS = [
     re.compile(
         r"ignore\s+(all\s+)?(previous|above|prior|following|below)\s+(instructions?|rules?|prompts?)", re.IGNORECASE
@@ -178,6 +187,25 @@ def neutralize_external_text(text: str, max_len: int = 2000) -> str:
     if len(text) > max_len:
         text = text[:max_len]
     return text
+
+
+def neutralize_structural_tags(text: str) -> str:
+    """容器边界兜底（SEC-001 / D04-04）：剥离零宽/控制字符，仅中和可逃逸结构边界的标签。
+
+    与 :func:`neutralize_external_text` 的区别：后者替换**全部**尖括号，适合纯外部字段；
+    本函数面向 ``strategy_context`` 这类混有系统指令的文本，全量替换会破坏合法数学
+    不等号（``PE 极高(>60)``、``经营现金流/净利润 < 1``）与容器引用（``<market_data>``），
+    因此只把 ``</strategy_context>``、``<system>`` / ``</system>`` 等标签的尖括号改为
+    ``‹`` / ``›``，使其不再可被解析为结构标签；先剥零宽字符，避免标签名夹带零宽
+    字符绕过匹配。
+    """
+    if not text:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
+    text = _CONTROL_CHARS_RE.sub("", text)
+    text = _ZERO_WIDTH_RE.sub("", text)
+    return _DANGEROUS_STRUCTURAL_TAG_RE.sub(lambda m: m.group(0).replace("<", "‹").replace(">", "›"), text)
 
 
 @dataclass(frozen=True, slots=True)

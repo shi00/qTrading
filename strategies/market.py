@@ -13,6 +13,7 @@ from strategies.base_strategy import register_strategy
 from strategies.polars_base import PolarsBaseStrategy
 from strategies.utils import StrategyContext, safe_float, threshold_in_data_unit
 from utils.error_classifier import classify_severity
+from utils.prompt_guard import neutralize_external_text
 from utils.sanitizers import DataSanitizer
 from utils.thread_pool import TaskType, ThreadPoolManager
 
@@ -339,13 +340,20 @@ def classify_lhb_reason_window(reason: object) -> str:
 
 
 def _normalize_lhb_reason(reason: object) -> str:
-    """归一化上榜理由（压缩空白并限长），避免外部数据污染 AI prompt。"""
+    """归一化上榜理由（压缩空白、中和外部文本并限长），避免污染 AI prompt。
+
+    SEC-001 / D04-04：``top_list.reason`` 为公告侧外部自由文本，会经
+    ``lhb_reason_detail`` 拼入 Prompt 最高权重的 ``<strategy_context>``；仅折叠空白
+    与限长不足以阻止 ``</strategy_context><system>...`` 或零宽字符逃逸结构边界，
+    故此处按外部文本中和（剥零宽、尖括号改 ``‹``/``›``、PII 脱敏）。
+    """
     if reason is None:
         return "（理由缺失）"
     text = " ".join(str(reason).split())
     if not text or text.lower() in {"nan", "none"}:
         return "（理由缺失）"
-    return text[:_LHB_REASON_MAX_LEN]
+    normalized = neutralize_external_text(text, max_len=_LHB_REASON_MAX_LEN)
+    return normalized or "（理由缺失）"
 
 
 def _format_lhb_net_wan(value: object) -> str:
