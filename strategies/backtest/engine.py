@@ -364,7 +364,7 @@ class VectorBacktestEngine:
         # D5-M2: 净值归零（爆仓）检测——不是数值噪声，必须让爆仓在 UI 可见。
         # daily_returns 已把爆仓日转为 null（无定义）供 drop_nulls 剔除，此处显式追加
         # DataWarning 进入 unreliable 判定，避免波动率低估/夏普被高估被静默掩盖。
-        if bool((nav_curve == 0).any()):
+        if bool((nav_curve <= 0).any()):
             all_warnings.append(
                 DataWarning(
                     warning_type="portfolio_wiped_out",
