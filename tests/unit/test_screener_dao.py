@@ -1268,6 +1268,16 @@ class TestScreenerDaoBuildScreeningSql:
         sql = dao._build_screening_sql()
         assert "is_tradable" in sql
 
+    def test_build_sql_filters_suspend_type(self):
+        """D05-11: 停牌 LEFT JOIN 只认 S 行，复牌（R）行不得把可交易日误标为不可交易。"""
+        dao = ScreenerDao(MagicMock())
+        expected = "AND (s.suspend_type IS NULL OR s.suspend_type = 'S')"
+        for sql in (dao._build_screening_sql(), dao._build_screening_sql_range()):
+            assert expected in sql
+            # 条件必须挂在 suspend_d JOIN 的 ON 子句内（先于后续 WHERE）
+            join_idx = sql.index("LEFT JOIN suspend_d s")
+            assert join_idx < sql.index(expected) < sql.index("WHERE ", join_idx)
+
     def test_build_sql_contains_financial_subquery(self):
         dao = ScreenerDao(MagicMock())
         sql = dao._build_screening_sql()
