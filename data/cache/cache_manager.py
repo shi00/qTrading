@@ -999,6 +999,12 @@ class CacheManager:
         """获取多期财务报告历史"""
         return await self.financial_dao.get_financial_reports_history(ts_code, periods, as_of_date=as_of_date)
 
+    async def get_financial_reports_history_batch(
+        self, ts_codes: list[str], periods: int = 8, as_of_date=None
+    ) -> pd.DataFrame:
+        """批量获取多期财务报告历史（避免逐股 N+1 查询）"""
+        return await self.financial_dao.get_financial_reports_history_batch(ts_codes, periods, as_of_date=as_of_date)
+
     async def get_fina_audit(self, ts_code: str, as_of_date=None) -> pd.DataFrame:
         """获取审计意见"""
         return await self.financial_dao.get_fina_audit_batch([ts_code], as_of_date=as_of_date)
