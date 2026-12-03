@@ -879,6 +879,50 @@ class TestAnnualizedRoePeriodUniformity(unittest.TestCase):
         result = s._filter_logic(base_lf, ctx).collect()
         self.assertEqual(result["ts_code"].to_list(), ["E"])  # F 年化 8% < 10%
 
+    def test_same_context_reused_across_strategies_and_reruns(self):
+        """D04-02: 同一 context 串跑 Growth→CashFlow→Growth 均注入 roe_annualized。
+
+        修复前幂等标记写入 context，第二次执行跳过注入导致 ``ColumnNotFoundError``。
+        """
+        df = pd.DataFrame(
+            [
+                {**self._row("A", 16.0, datetime.date(2025, 12, 31)), "debt_to_assets": 30.0},
+                {**self._row("B", 4.0, datetime.date(2026, 3, 31)), "debt_to_assets": 30.0},
+            ]
+        )
+        dp = MagicMock()
+        dp._quality_tier = QualityTier.GOLD
+        ctx: StrategyContext = {
+            "screening_data": df,
+            "fundamental_screening_data": df,
+            "data_processor": dp,
+            "params": {
+                "revenue_growth_min": 0,
+                "profit_growth_min": 0,
+                "roe_min": 10,
+                "debt_max": 50,
+            },
+        }
+        growth, cashflow = GrowthStrategy(), CashFlowStrategy()
+        growth.enable_ai_analysis = False
+        cashflow.enable_ai_analysis = False
+        ready = {"status": "ready", "missing_keys": [], "missing_tables": []}
+
+        with (
+            patch.object(growth, "check_dependencies", return_value=ready),
+            patch.object(cashflow, "check_dependencies", return_value=ready),
+        ):
+            first = asyncio.run(growth.filter(ctx))
+            second = asyncio.run(cashflow.filter(ctx))
+            third = asyncio.run(growth.filter(ctx))
+
+        for result in (first, second, third):
+            self.assertIn("roe_annualized", result.columns)
+        self.assertEqual(set(first["ts_code"].to_list()), {"A", "B"})
+        self.assertEqual(set(second["ts_code"].to_list()), {"A", "B"})
+        self.assertEqual(set(third["ts_code"].to_list()), {"A", "B"})
+        self.assertNotIn("_roe_annualized_injected", ctx)
+
 
 if __name__ == "__main__":
     unittest.main()
