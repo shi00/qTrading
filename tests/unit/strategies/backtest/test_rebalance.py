@@ -1592,39 +1592,113 @@ class TestDiffRebalance:
         # reallocate 提示只落 engine 日志（配置侧补分配，非数据质量缺陷）。
         assert sim.cash >= -1e-6
 
-    def test_buy_to_target_reallocate_unfilled_fills_insufficient_target(self) -> None:
-        """BT-05: 补分配的缺口续投——低价标的现金不足未满额、高价标释放预算时，
-        释放预算被续投到信号更强的标的（B），且不突破目标金额。"""
-        sim, _config = self._make_simulator(reallocate_unfilled=True)
-        # B 目标 5 万但现金仅 4.5 万（第一遍 B 现金不足被跳过，产生 5 万缺口）；
-        # A 高价（500 元/股）目标 3 万不足一手 → 释放 3 万预算。
-        sim.cash = 45000.0
-        low_price = 10.0
-        high_price = 500.0
-        targets = {"000001.SZ": 30000.0, "000002.SZ": 50000.0}
-        q_high = self._quote(date(2024, 1, 8), high_price)
-        q_low = self._quote(date(2024, 1, 8), low_price).with_columns(pl.lit("000002.SZ").alias("ts_code"))
-        quotes_by_code = {"000001.SZ": q_high, "000002.SZ": q_low}
-        signal_order = ["000002.SZ", "000001.SZ"]  # B 信号强
-        sim._buy_to_target(
-            date(2024, 1, 8),
-            targets,
-            quotes_by_code,
-            budget=80000.0,  # 不触发等比缩放（total_target 8 万 == budget）
-            signal_order=signal_order,
+    def test_rebalance_reallocate_unfilled_uses_single_stock_headroom(self) -> None:
+        """D05-03：经真实 ``_rebalance_diff`` 路径，补分配按单股硬上限余量续投。
+
+        场景：initial_capital=30000、cash_reserve_pct=0、max_single_weight=0.5、
+        reallocate_unfilled=True，三只等权（200/10/10 元）。200 元股目标 1 万不足一手
+        → 释放 1 万；两只 10 元股第一遍各买 1000 股（1 万），距 1.5 万单股上限各余 5 千，
+        补分配各再买 500 股，合计多买 1000 股，单股总持仓恰为硬上限且不突破。
+
+        修复前补分配以第一遍 buy_targets 为上限（每只缺口不足一手），恒为 NO-OP，
+        合计仅 2000 股。
+        """
+        zero_cost = TransactionCostConfig(
+            commission_rate=0.0,
+            commission_min=0.0,
+            transfer_fee_rate=0.0,
+            slippage_bps=0.0,
         )
-        # A 高价股 lot_size_indivisible 跳过
-        assert any(s["ts_code"] == "000001.SZ" and s["reason"] == "lot_size_indivisible" for s in sim.skipped_list)
-        # 补分配把 A 释放的预算续投给 B（第一遍 B 现金不足被跳过，未满额）
-        b_trades = [t for t in sim.trades_list if t["ts_code"] == "000002.SZ"]
-        assert len(b_trades) == 1
-        b_spent_cash = sum(t["net_amount"] for t in b_trades)
-        assert b_spent_cash <= 50000.0 + 1e-6  # 不突破 B 的目标金额
-        assert sim.cash >= -1e-6
-        # 补分配确实发生——第一遍 B 因现金不足被跳过（留下 5 万缺口），A 释放预算后
-        # B 最终成 1 笔买入（该笔即来自 reallocate 补分配）。MAJOR-01 起该提示仅落
-        # engine 日志，此处以成交结构证明补分配已生效。
-        assert any(r["ts_code"] == "000002.SZ" and r["reason"] == "insufficient_cash" for r in sim.skipped_list)
+        sim, _config = self._make_simulator(
+            cost_config=zero_cost,
+            initial_capital=30_000.0,
+            cash_reserve_pct=0.0,
+            max_single_weight=0.5,
+            reallocate_unfilled=True,
+        )
+        exec_date = date(2024, 1, 8)
+        prices = {"600000.SH": 200.0, "000001.SZ": 10.0, "000002.SZ": 10.0}
+        signals = pl.DataFrame(
+            {
+                "execution_date": [exec_date] * 3,
+                "ts_code": list(prices),
+                "signal_rank": [1, 2, 3],
+            }
+        )
+        quotes = pl.DataFrame(
+            {
+                "ts_code": list(prices),
+                "trade_date": [exec_date] * 3,
+                "raw_open": list(prices.values()),
+                "raw_close": list(prices.values()),
+                "qfq_open": list(prices.values()),
+                "qfq_close": list(prices.values()),
+                "is_tradable": [True] * 3,
+                "avg_daily_volume": [5_000_000.0] * 3,
+            }
+        )
+
+        sim._rebalance_diff(exec_date, signals, quotes)
+
+        # 高价股买不起一手 → lot_size_indivisible；补分配只投向两只 10 元股
+        assert any(r["ts_code"] == "600000.SH" and r["reason"] == "lot_size_indivisible" for r in sim.skipped_list)
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert {t["ts_code"] for t in buys} == {"000001.SZ", "000002.SZ"}
+        volumes = {code: sum(t["volume"] for t in buys if t["ts_code"] == code) for code in ("000001.SZ", "000002.SZ")}
+        # 第一遍各 1000 股 + 补分配各 500 股 → 合计多买约 1000 股
+        assert volumes["000001.SZ"] == 1500
+        assert volumes["000002.SZ"] == 1500
+        assert sum(volumes.values()) - 2000 == pytest.approx(1000.0, abs=100.0)
+        # 单股总持仓市值不超过 investable × max_single_weight（30000 × 0.5 = 15000）
+        max_single_value = 30_000.0 * 0.5
+        for code in ("000001.SZ", "000002.SZ"):
+            pos_value = sim.positions[code]["volume"] * prices[code]
+            assert pos_value <= max_single_value + 1e-6
+
+    def test_rebalance_reallocate_unfilled_disabled_keeps_idle_cash(self) -> None:
+        """D05-03：reallocate_unfilled=False 时行为不变——释放预算闲置，不产生补分配。"""
+        zero_cost = TransactionCostConfig(
+            commission_rate=0.0,
+            commission_min=0.0,
+            transfer_fee_rate=0.0,
+            slippage_bps=0.0,
+        )
+        sim, _config = self._make_simulator(
+            cost_config=zero_cost,
+            initial_capital=30_000.0,
+            cash_reserve_pct=0.0,
+            max_single_weight=0.5,
+            reallocate_unfilled=False,
+        )
+        exec_date = date(2024, 1, 8)
+        prices = {"600000.SH": 200.0, "000001.SZ": 10.0, "000002.SZ": 10.0}
+        signals = pl.DataFrame(
+            {
+                "execution_date": [exec_date] * 3,
+                "ts_code": list(prices),
+                "signal_rank": [1, 2, 3],
+            }
+        )
+        quotes = pl.DataFrame(
+            {
+                "ts_code": list(prices),
+                "trade_date": [exec_date] * 3,
+                "raw_open": list(prices.values()),
+                "raw_close": list(prices.values()),
+                "qfq_open": list(prices.values()),
+                "qfq_close": list(prices.values()),
+                "is_tradable": [True] * 3,
+                "avg_daily_volume": [5_000_000.0] * 3,
+            }
+        )
+
+        sim._rebalance_diff(exec_date, signals, quotes)
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert {t["ts_code"] for t in buys} == {"000001.SZ", "000002.SZ"}
+        # 无补分配：每只仅第一遍的 1000 股，高价股释放的 1 万闲置
+        assert all(t["volume"] == 1000 for t in buys)
+        assert sim.cash == pytest.approx(10_000.0, abs=1e-6)
 
     @staticmethod
     def _quote_values(ts_code: str, raw: float | None, qfq: float | None) -> pl.DataFrame:
