@@ -1008,6 +1008,10 @@ class LiteLLMClient:
             request_params["response_format"] = schema_override
 
         stream = kwargs.get("stream", False) or on_chunk is not None
+        # json_mode 由调用方经 response_format / response_schema 契约传入（_chat_completion
+        # 同源）：仅 json_mode 下把流中断视为失败重抛，避免把截断文本误判为 Invalid JSON
+        # 并先落 sent 审计（R21）。
+        json_mode = kwargs.get("response_format") is not None or kwargs.get("response_schema") is not None
 
         with ProxyManager.litellm_env_context():
             if stream:
@@ -1017,7 +1021,10 @@ class LiteLLMClient:
                 # stream_options 的 provider（静默丢弃参数，行为退化为现状不报错）。
                 request_params["stream_options"] = {"include_usage": True}
 
-                response = await _ai.acompletion(stream=True, **request_params)
+                # M17：真流收尾必须关流。预算与请求超时同源（绝对单调截止值），
+                # 预算耗尽时 `_close_chat_stream` 取最短宽限，不漏关也不无限挂起。
+                response: Any = None
+                deadline = asyncio.get_running_loop().time() + float(kwargs.get("timeout", DEFAULT_CLOUD_TIMEOUT))
                 response_content = ""
                 reasoning_content = ""
                 usage = None
@@ -1039,6 +1046,7 @@ class LiteLLMClient:
                     _reasoning_buf = []
 
                 try:
+                    response = await _ai.acompletion(stream=True, **request_params)
                     async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
                         if not chunk.choices:
                             if hasattr(chunk, "usage") and chunk.usage:
@@ -1082,11 +1090,18 @@ class LiteLLMClient:
                     OSError,
                     TimeoutError,
                 ) as stream_err:
+                    if json_mode:
+                        # json_mode 下断流即失败：重抛原始网络/超时异常，由上层按
+                        # failed 落审计（不得把截断文本当成功 sent，也不得误判为
+                        # "Invalid JSON"，R21）。
+                        raise
                     logger.warning(
                         "[AIService] Stream interrupted after %d chars: %s. Returning partial result.",
                         len(response_content),
                         _ai.DataSanitizer.sanitize_error(stream_err),
                     )
+                finally:
+                    await _close_chat_stream(response, deadline)
 
                 try:
                     _flush_content_buf()
@@ -2072,6 +2087,8 @@ class LiteLLMClient:
 
         import services.ai_service as _ai
 
+        from utils.proxy_manager import ProxyManager
+
         # SEC-01：与 _chat_completion 保持同一外发知情确认门控——news 通道未确认
         # 绝不外发（非交互降级为默认分类）。
         if purpose == "news" and not is_egress_acknowledged():
@@ -2148,6 +2165,10 @@ class LiteLLMClient:
             if json_mode:
                 router_params["response_format"] = {"type": "json_object"}
 
+            # M17：真流收尾预算（绝对单调截止值），与请求超时同源；预算耗尽时
+            # `_close_chat_stream` 取最短宽限。
+            deadline = asyncio.get_running_loop().time() + float(timeout)
+
             # 审计幂等标记：网络结局一旦确定即置 True，后续 JSON 解析异常不得再补记
             # 一条 failed（同一次尝试只落一条终态记录）。
             egress_recorded = False
@@ -2158,9 +2179,20 @@ class LiteLLMClient:
                     # usage 缺失 → 零记账。drop_params=True 兜底不支持 stream_options
                     # 的 provider（静默丢弃，行为退化为现状）。
                     router_params["stream_options"] = {"include_usage": True}
-                    result = await self._consume_router_stream(router, router_params, on_chunk, primary)
+                    # 与其他 4 处云端出口一致：Router 调用同样须挂代理环境上下文，
+                    # 否则开启全局代理时 failover 流量无法按 NO_PROXY 规则直连。
+                    with ProxyManager.litellm_env_context():
+                        result = await self._consume_router_stream(
+                            router,
+                            router_params,
+                            on_chunk,
+                            primary,
+                            json_mode=json_mode,
+                            deadline=deadline,
+                        )
                 else:
-                    response = await router.acompletion(**router_params)
+                    with ProxyManager.litellm_env_context():
+                        response = await router.acompletion(**router_params)
                     content = response.choices[0].message.content  # type: ignore[union-attr]
                     result = {"content": content}
                     # 非流式 response.model 为实际调用模型（Router fallback 后为备选模型）
@@ -2303,6 +2335,9 @@ class LiteLLMClient:
         router_params: dict,
         on_chunk,
         primary: str,
+        *,
+        json_mode: bool,
+        deadline: float,
     ) -> dict:
         """消费 Router 流式响应，返回与 _chat_completion_litellm 同构的 result dict（L4）。
 
@@ -2316,7 +2351,8 @@ class LiteLLMClient:
         """
         import services.ai_service as _ai
 
-        response = await router.acompletion(**router_params)
+        # M17：真流收尾必须关流（正常结束 / 断流 / 取消均经 finally 关闭）。
+        response: Any = None
         response_content = ""
         reasoning_content = ""
         usage = None
@@ -2339,6 +2375,7 @@ class LiteLLMClient:
             _reasoning_buf = []
 
         try:
+            response = await router.acompletion(**router_params)
             async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
                 if not chunk.choices:
                     if hasattr(chunk, "usage") and chunk.usage:
@@ -2381,11 +2418,17 @@ class LiteLLMClient:
             OSError,
             TimeoutError,
         ) as stream_err:
+            if json_mode:
+                # json_mode 下断流即失败：重抛原始网络/超时异常，由 `_router_failover`
+                # 落 failed 审计；禁止返回截断文本后先落 sent 再误报 Invalid JSON（R21）。
+                raise
             logger.warning(
                 "[AIService] Stream interrupted after %d chars: %s. Returning partial result.",
                 len(response_content),
                 _ai.DataSanitizer.sanitize_error(stream_err),
             )
+        finally:
+            await _close_chat_stream(response, deadline)
 
         try:
             _flush_content_buf()
