@@ -24,6 +24,7 @@ from services.stock_detail_service import (
     StockDetailService,
     StockQuote,
     _index_rows_by_ts_code,
+    _merge_row,
     _normalize_cell,
     _some_row_dict,
     _to_float,
@@ -40,6 +41,8 @@ def mock_cache() -> MagicMock:
     cache.get_latest_indicators_bulk = AsyncMock(return_value=pd.DataFrame())
     cache.get_latest_financials_bulk = AsyncMock(return_value=pd.DataFrame())
     cache.get_stock_basic_bulk = AsyncMock(return_value=pd.DataFrame())
+    cache.get_latest_ai_reviews_bulk = AsyncMock(return_value=pd.DataFrame())
+    cache.get_sw_l2_mapping = AsyncMock(return_value={})
     cache.get_recent_quotes = AsyncMock(return_value=pd.DataFrame())
     return cache
 
@@ -139,6 +142,26 @@ class TestSomeRowDict:
         assert result["note"] is None
 
 
+class TestMergeRow:
+    """D04-09：合并规则——目标键缺失或新值非 None 才写入，禁止 None 覆写有效值。"""
+
+    def test_none_does_not_overwrite_existing_value(self):
+        data = {"trade_date": "2025-04-10"}
+        _merge_row(data, {"trade_date": None, "close": 1.0})
+        assert data["trade_date"] == "2025-04-10"
+        assert data["close"] == 1.0
+
+    def test_missing_key_none_is_written(self):
+        data: dict = {}
+        _merge_row(data, {"trade_date": None})
+        assert data == {"trade_date": None}
+
+    def test_non_none_overwrites(self):
+        data = {"close": 1.0}
+        _merge_row(data, {"close": 2.0})
+        assert data["close"] == 2.0
+
+
 # --- load_watchlist_quotes ---
 
 
@@ -194,6 +217,50 @@ class TestLoadWatchlistQuotes:
 
 
 class TestLoadStockDetail:
+    @pytest.mark.asyncio
+    async def test_quotes_trade_date_wins_and_indicator_date_renamed(self, service, mock_cache):
+        """D04-09: 行情 trade_date 不被指标表覆盖，指标日期改名 indicator_trade_date。"""
+        mock_cache.get_latest_quotes_bulk.return_value = pd.DataFrame(
+            [{"ts_code": "000001.SZ", "trade_date": "2025-04-10", "close": 12.34}]
+        )
+        mock_cache.get_latest_indicators_bulk.return_value = pd.DataFrame(
+            [{"ts_code": "000001.SZ", "trade_date": "2025-04-09", "pe_ttm": 8.1}]
+        )
+        mock_cache.get_stock_basic_bulk.return_value = pd.DataFrame(
+            [{"ts_code": "000001.SZ", "name": "平安银行", "industry": "银行"}]
+        )
+        mock_cache.get_sw_l2_mapping.return_value = {"000001.SZ": "股份制银行"}
+        data = await service.load_stock_detail("000001.SZ")
+        assert data is not None
+        assert data["trade_date"] == "2025-04-10"
+        assert data["indicator_trade_date"] == "2025-04-09"
+        assert data["industry_sw_l2"] == "股份制银行"
+        assert data["industry_tushare"] == "银行"
+
+    @pytest.mark.asyncio
+    async def test_none_from_later_source_does_not_overwrite_quote_value(self, service, mock_cache):
+        """D04-09: 后表 None 不覆写前表有效值；指标日期缺失时仍保留键为 None。"""
+        mock_cache.get_latest_quotes_bulk.return_value = pd.DataFrame(
+            [{"ts_code": "000001.SZ", "trade_date": "2025-04-10", "close": 12.34, "pct_chg": 1.5}]
+        )
+        mock_cache.get_latest_indicators_bulk.return_value = pd.DataFrame(
+            [{"ts_code": "000001.SZ", "trade_date": None, "pe_ttm": 8.1, "pct_chg": None}]
+        )
+        data = await service.load_stock_detail("000001.SZ")
+        assert data is not None
+        assert data["trade_date"] == "2025-04-10"
+        assert data["indicator_trade_date"] is None
+        assert data["pct_chg"] == 1.5
+
+    @pytest.mark.asyncio
+    async def test_missing_sw_mapping_keeps_key_none(self, service, mock_cache):
+        """D04-09: 申万映射缺失时仍输出 industry_sw_l2 键（展示层渲染 '-'，与选股页双列一致）。"""
+        mock_cache.get_latest_quotes_bulk.return_value = pd.DataFrame([{"ts_code": "000001.SZ", "close": 12.34}])
+        data = await service.load_stock_detail("000001.SZ")
+        assert data is not None
+        assert data["industry_sw_l2"] is None
+        assert data["industry_tushare"] is None
+
     @pytest.mark.asyncio
     async def test_empty_code_returns_none(self, service, mock_cache):
         assert await service.load_stock_detail("") is None

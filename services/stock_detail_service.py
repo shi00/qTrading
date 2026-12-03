@@ -75,6 +75,17 @@ def _some_row_dict(df: pd.DataFrame | None) -> dict[str, typing.Any]:
     return {str(k): _normalize_cell(v) for k, v in row.items()}
 
 
+def _merge_row(data: dict[str, typing.Any], row: dict[str, typing.Any]) -> None:
+    """把单行字典合并进 ``data``：目标键缺失或新值非 ``None`` 时才写入。
+
+    各表按各自的最新日期独立取行（行情与指标可能落在不同交易日），后表同名列
+    的缺失值不得抹掉前表有效值（R21），故禁止 ``None`` 覆写已有值。
+    """
+    for key, value in row.items():
+        if key not in data or value is not None:
+            data[key] = value
+
+
 def _index_rows_by_ts_code(df: pd.DataFrame | None) -> dict[str, dict[str, typing.Any]]:
     """把 DataFrame 按 ``ts_code`` 列索引为 ``{ts_code: row_dict}``；缺列/空表返回 ``{}``。"""
     if df is None or df.empty or "ts_code" not in df.columns:
@@ -152,8 +163,14 @@ class StockDetailService:
         """按 ts_code 组装个股详情字典（供 ``StockDetailDialog`` 直接渲染）。
 
         不依赖选股结果集：依次取行情 / 指标 / 财报 / 基础信息 / AI 评分（各传
-        ``[ts_code]``，均按代码批量查询），合并为单一字典。``name`` 缺失时回退
-        ``fallback_name``（调用方持有的股票名），保证对话框标题为该股名称。
+        ``[ts_code]``，均按代码批量查询）与申万二级行业映射，合并为单一字典。
+        ``name`` 缺失时回退 ``fallback_name``（调用方持有的股票名），保证对话框
+        标题为该股名称。
+
+        ``trade_date`` 以行情为准；指标表的同名列改名 ``indicator_trade_date``，
+        避免两表按不同交易日独立取最新行时互相覆盖。合并时 ``None`` 不覆写前表
+        有效值（R21）。``industry_sw_l2`` 与 ``industry_tushare`` 双列输出，与
+        选股页行业口径一致。
 
         返回 ``None`` 表示未取得该标的任何记录（确认不存在）或取数失败；``ts_code``
         为空亦返回 ``None``。五个数据源全部无记录时不得返回仅含 ``ts_code``/``name``
@@ -170,6 +187,7 @@ class StockDetailService:
             financials_df = await self.cache.get_latest_financials_bulk(codes)
             basic_df = await self.cache.get_stock_basic_bulk(codes)
             ai_df = await self.cache.get_latest_ai_reviews_bulk(codes)
+            sw_l2_mapping = await self.cache.get_sw_l2_mapping(codes)
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -181,9 +199,23 @@ class StockDetailService:
             # 确认无记录（区别于异常路径：异常已在上面降级为 None）。
             return None
 
+        # 指标表与行情表各自带 trade_date 且可能落在不同交易日，改名保留行情为主键。
+        indicators_row = _some_row_dict(indicators_df)
+        if "trade_date" in indicators_row:
+            indicators_row["indicator_trade_date"] = indicators_row.pop("trade_date")
+
         data: dict[str, typing.Any] = {"ts_code": code}
-        for df in sources:
-            data.update(_some_row_dict(df))
+        for row in (
+            _some_row_dict(quotes_df),
+            indicators_row,
+            _some_row_dict(financials_df),
+            _some_row_dict(basic_df),
+            _some_row_dict(ai_df),
+        ):
+            _merge_row(data, row)
+        # DAT-08③：申万二级与 Tushare 行业拆分输出，与选股页双列口径一致。
+        data["industry_sw_l2"] = sw_l2_mapping.get(code)
+        data["industry_tushare"] = data.get("industry")
         if not data.get("name"):
             data["name"] = fallback_name or code
         return data
