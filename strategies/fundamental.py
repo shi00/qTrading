@@ -10,7 +10,7 @@ from strategies.polars_base import PolarsBaseStrategy
 from strategies.utils import fmt_val, threshold_in_data_unit
 
 
-def _ensure_annualized_roe(lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
+def _ensure_annualized_roe(lf: pl.LazyFrame) -> pl.LazyFrame:
     """CRIT-01: 累计口径 ROE 年化——Q1×4 / H1×2 / Q3×4/3 / 年报×1，跨披露期可比。
 
     Tushare ``fina_indicator.roe`` 为报告期累计口径（YTD）：一季报仅约全年的 1/4
@@ -21,11 +21,12 @@ def _ensure_annualized_roe(lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
     - ``fin_end_date`` 列缺失或非日期类型（测试数据/旧数据源）：注入
       ``roe_annualized = roe`` 等价列，保持既有行为不变（降级不改语义）；
     - ``fin_end_date`` 为空的脏数据行：退回未年化原值（不伪造期间、不排除行）；
-    - 幂等：``_preprocess_lf`` 注入与 ``_filter_logic`` 内直调兜底共用 context 标记。
+    - 幂等：以 ``lf`` 自身 schema 是否已有 ``roe_annualized`` 判定（纯函数，不写
+      ``context``）——同一 ``context`` 跨策略/重复执行时由新 ``LazyFrame`` 自行重建。
     """
-    if context.get("_roe_annualized_injected"):
-        return lf
     schema = lf.collect_schema()
+    if "roe_annualized" in schema.names():
+        return lf
     end_dtype = schema["fin_end_date"] if "fin_end_date" in schema.names() else None
     if end_dtype in (pl.Date, pl.Datetime):
         quarter = (pl.col("fin_end_date").dt.month() - 1) // 3 + 1
@@ -37,7 +38,6 @@ def _ensure_annualized_roe(lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
         )
     else:
         expr = pl.col("roe").alias("roe_annualized")
-    context["_roe_annualized_injected"] = True
     return lf.with_columns(expr)
 
 
@@ -230,7 +230,7 @@ class GrowthStrategy(PolarsBaseStrategy):
 
     def _preprocess_lf(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
         """CRIT-01: 注入年化 ROE 派生列，统一报告期口径（见 _ensure_annualized_roe）。"""
-        return _ensure_annualized_roe(lf, context)
+        return _ensure_annualized_roe(lf)
 
     def _filter_logic(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
         p = context.get("params", {})
@@ -238,7 +238,7 @@ class GrowthStrategy(PolarsBaseStrategy):
         profit = p.get("profit_growth_min", 25)
         roe = p.get("roe_min", 15)
         # CRIT-01: 直调兜底（_preprocess_lf 已注入时为幂等空操作）。
-        lf = _ensure_annualized_roe(lf, context)
+        lf = _ensure_annualized_roe(lf)
         # SC-03: netprofit_yoy 基期（上年同期）亏损时无业务含义（Tushare 公式分母为 |上年同期净利|）。
         # ① 绝对盈利下限 n_income > 0 兜底（null 缺失放行，不伪造，R21）；
         # ② 增长质量存疑降权而非硬过滤：利润增速远超营收增速（> 2 倍）且毛利率未改善
@@ -417,14 +417,14 @@ class CashFlowStrategy(PolarsBaseStrategy):
 
     def _preprocess_lf(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
         """CRIT-01: 注入年化 ROE 派生列，统一报告期口径（见 _ensure_annualized_roe）。"""
-        return _ensure_annualized_roe(lf, context)
+        return _ensure_annualized_roe(lf)
 
     def _filter_logic(self, lf: pl.LazyFrame, context: dict) -> pl.LazyFrame:
         p = context.get("params", {})
         debt_max = p.get("debt_max", 50)
         roe_min = p.get("roe_min", 10)
         # CRIT-01: 直调兜底（_preprocess_lf 已注入时为幂等空操作）。
-        lf = _ensure_annualized_roe(lf, context)
+        lf = _ensure_annualized_roe(lf)
         result_lf = (
             lf.drop_nulls(subset=["debt_to_assets", "roe"])
             .filter(pl.col("debt_to_assets") < debt_max)
