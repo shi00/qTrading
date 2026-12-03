@@ -1712,6 +1712,21 @@ LeafTicketRelease = Callable[[PlanNodeSpec, bool], Awaitable[None]]
 """叶终态后的票据释放：第二参数为实际退出是否已核（未核保持占用）。
 """
 
+LeafPreflight = Callable[[PlanNodeSpec], str | None]
+"""启动叶前的确定性前置校验：返回阻断原因（``None`` = 可继续认领/启动）。
+
+只承载不依赖运行时结果的判定（如绑定未覆盖该节点）；**必须在票据认领前执行**，
+使必然失败路径不占用并发槽位（D07-06）。
+"""
+
+
+def _leaf_preflight_reason(binding: ActualInputBinding, node: PlanNodeSpec) -> str | None:
+    """绑定未覆盖该节点即必败：在认领前阻断，避免占用并发槽位（D07-06）。"""
+
+    if binding.leaf(node.node_id) is None:
+        return f"actual_input_binding_incomplete:{node.node_id}"
+    return None
+
 
 async def _default_wait_first(handles: tuple[WorkflowHandleAsync[Any], ...]) -> WorkflowHandleAsync[Any]:
     """默认批量等待：DBOS 原生开源实现（``suspend=False``，禁用商业版挂起）。"""
@@ -1737,6 +1752,7 @@ async def drive_leaf_dag(
     preserved: tuple[NodeOutcome, ...] = (),
     manifest: ActualInputManifest | None = None,
     preserved_expected: Mapping[str, str] | None = None,
+    preflight_leaf: LeafPreflight | None = None,
     claim_leaf: LeafTicketClaim | None = None,
     release_leaf: LeafTicketRelease | None = None,
     drain_answers: Callable[[], Awaitable[None]] | None = None,
@@ -1761,6 +1777,10 @@ async def drive_leaf_dag(
     ``drain_answers`` 为每轮推进前的答复消费入口（生产为原生 ``recv``，无答复
     即空转）：只消费本执行/本轮的答复，不阻塞叶推进；缺省不接收答复（纯逻辑
     调用）。
+
+    确定性门控（输入指纹可核、前置成果可核、``preflight_leaf``）全部先于
+    ``claim_leaf``：必然失败路径在认领前阻断，不占并发槽位也不泄漏票据（D07-06）。
+    ``preflight_leaf`` 缺省不做额外校验（由 ``start_leaf`` 自行拒绝不可启动叶）。
     """
 
     wait = _default_wait_first if wait_first is None else wait_first
@@ -1773,19 +1793,25 @@ async def drive_leaf_dag(
             await drain_answers()
         for node_id in scheduler.ready():
             node = scheduler.node(node_id)
+            # 确定性门控全部先于票据认领：必然失败路径不得占用并发槽位（D07-06）。
             if manifest is not None and manifest.digest_for(node_id) is None:
                 # 输入指纹不可核（清单未记录）的节点不得派发：其叶无法回报可核输入。
                 scheduler.block(node_id, f"input_manifest_unresolved:{node_id}")
                 continue
+            predecessor_artifacts = scheduler.predecessor_artifacts(node_id)
+            if predecessor_artifacts is None:
+                scheduler.block(node_id, f"predecessor_artifact_missing:{node_id}")
+                continue
+            if preflight_leaf is not None:
+                blocked_reason = preflight_leaf(node)
+                if blocked_reason is not None:
+                    scheduler.block(node_id, blocked_reason)
+                    continue
             if claim_leaf is not None:
                 blocked_reason = await claim_leaf(node)
                 if blocked_reason is not None:
                     scheduler.block(node_id, blocked_reason)
                     continue
-            predecessor_artifacts = scheduler.predecessor_artifacts(node_id)
-            if predecessor_artifacts is None:
-                scheduler.block(node_id, f"predecessor_artifact_missing:{node_id}")
-                continue
             scheduler.start(node_id)
             running[node_id] = await start_leaf(node, predecessor_artifacts)
         if scheduler.converged():
@@ -2225,6 +2251,7 @@ async def run_research_workflow(payload: dict[str, Any]) -> dict[str, Any]:
         preserved=decoded.preserved,
         manifest=admission.manifest,
         preserved_expected=admission.preserved_expected,
+        preflight_leaf=lambda node: _leaf_preflight_reason(binding, node),
         claim_leaf=claim_leaf,
         release_leaf=release_leaf,
         drain_answers=drain_answers,

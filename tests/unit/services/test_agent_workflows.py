@@ -50,6 +50,7 @@ from services.agent_service.workflows import (
     PlanAdmission,
     PlanRunSummary,
     TerminalStateDaoRegistry,
+    _leaf_preflight_reason,
     _leaf_step_evidence,
     _terminal_outcome,
     _default_wait_first,
@@ -1481,6 +1482,109 @@ def test_drive_blocks_successor_when_predecessor_artifact_missing() -> None:
     assert harness.started == ["a"]
     assert summary.blocked == ("b",)
     assert summary.block_reasons == (("b", "predecessor_artifact_missing:b"),)
+
+
+def test_drive_does_not_claim_successor_when_predecessor_artifact_missing() -> None:
+    """前置无成果的下游被阻断，且该节点在认领前即阻断（不泄漏并发槽位，D07-06）。"""
+    plan = _plan(_node("a"), _node("b", ("a",)))
+    harness = _DagHarness()
+    claimed: list[str] = []
+
+    async def verify(node: PlanNodeSpec, handle: _FakeHandle) -> NodeOutcome:
+        return _outcome(node.node_id, artifact_ref=None)
+
+    async def claim(node: PlanNodeSpec) -> str | None:
+        claimed.append(node.node_id)
+        return None
+
+    async def scenario() -> PlanRunSummary:
+        task = asyncio.ensure_future(
+            drive_leaf_dag(
+                plan,
+                harness.start,
+                verify,
+                claim_leaf=claim,
+                wait_first=harness.wait_first,
+            )
+        )
+        await _wait_until(lambda: harness.started == ["a"])
+        harness.gate("a").set()
+        return await task
+
+    summary = asyncio.run(scenario())
+    # 前置 a 正常认领一次；被前置成果门控阻断的 b 认领 0 次。
+    assert claimed == ["a"]
+    assert summary.blocked == ("b",)
+    assert summary.block_reasons == (("b", "predecessor_artifact_missing:b"),)
+
+
+def test_drive_does_not_claim_leaf_rejected_by_preflight() -> None:
+    """绑定未覆盖的叶在认领前阻断：不以必败路径占用并发槽位（D07-06）。"""
+    plan = _plan(_node("a"), _node("b", ("a",)))
+    harness = _DagHarness()
+    claimed: list[str] = []
+
+    async def claim(node: PlanNodeSpec) -> str | None:
+        claimed.append(node.node_id)
+        return None
+
+    def preflight(node: PlanNodeSpec) -> str | None:
+        if node.node_id == "a":
+            return "actual_input_binding_incomplete:a"
+        return None
+
+    summary = asyncio.run(_drive(harness, plan, preflight_leaf=preflight, claim_leaf=claim))
+    assert claimed == []
+    assert harness.started == []
+    assert summary.blocked == ("a", "b")
+    assert summary.block_reasons == (
+        ("a", "actual_input_binding_incomplete:a"),
+        ("b", "blocked_by:a"),
+    )
+
+
+def test_drive_claims_and_releases_each_leaf_once_on_normal_path() -> None:
+    """正常路径每叶认领一次、按已核终态释放一次（无重复认领/释放，D07-06）。"""
+    plan = _plan(_node("a"), _node("b", ("a",)))
+    harness = _DagHarness()
+    claimed: list[str] = []
+    releases: list[tuple[str, bool]] = []
+
+    async def claim(node: PlanNodeSpec) -> str | None:
+        claimed.append(node.node_id)
+        return None
+
+    async def release(node: PlanNodeSpec, exit_verified: bool) -> None:
+        releases.append((node.node_id, exit_verified))
+
+    async def scenario() -> PlanRunSummary:
+        task = asyncio.ensure_future(
+            drive_leaf_dag(
+                plan,
+                harness.start,
+                harness.verify,
+                claim_leaf=claim,
+                release_leaf=release,
+                wait_first=harness.wait_first,
+            )
+        )
+        await _wait_until(lambda: harness.started == ["a"])
+        harness.gate("a").set()
+        await _wait_until(lambda: "b" in harness.started)
+        harness.gate("b").set()
+        return await task
+
+    summary = asyncio.run(scenario())
+    assert claimed == ["a", "b"]
+    assert releases == [("a", True), ("b", True)]
+    assert summary.succeeded == ("a", "b")
+
+
+def test_leaf_preflight_reason_matches_binding_coverage() -> None:
+    """绑定未覆盖的节点在认领前给出必败原因；已覆盖节点返回 None（D07-06）。"""
+    binding = _binding(_plan(_node("a")))
+    assert _leaf_preflight_reason(binding, _node("a")) is None
+    assert _leaf_preflight_reason(binding, _node("c")) == "actual_input_binding_incomplete:c"
 
 
 def test_ticket_gate_registry_requires_install() -> None:
