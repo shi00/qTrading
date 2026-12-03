@@ -5,6 +5,7 @@
 
 import asyncio
 import datetime
+import logging
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -249,6 +250,7 @@ async def test_rsi_filter_with_data():
         "low": [9.5] * n_days,
         "close": [10.0 - i * 0.05 for i in range(n_days)],
         "vol": [1000.0 + i * 50 for i in range(n_days)],
+        "adj_factor": [1.0] * n_days,
         "amount": [10000.0 + i * 500 for i in range(n_days)],
         "pct_chg": [-0.5] * n_days,
     }
@@ -279,6 +281,7 @@ async def test_rsi_filter_no_candidates():
         "low": [9.5] * n_days,
         "close": [10.0 + i * 0.05 for i in range(n_days)],
         "vol": [1000.0] * n_days,
+        "adj_factor": [1.0] * n_days,
         "amount": [10000.0] * n_days,
         "pct_chg": [0.5] * n_days,
     }
@@ -317,6 +320,7 @@ def test_vol_ratio_excludes_current_day_from_denominator():
         "low": [9.5] * n_days,
         "close": closes,
         "vol": vols,
+        "adj_factor": [1.0] * n_days,
         "amount": [10000.0] * n_days,
         "pct_chg": [-0.5] * n_days,
     }
@@ -432,6 +436,7 @@ def test_flat_close_rsi_missing_is_excluded_not_admitted_as_neutral():
             "low": [10.0] * n_days,
             "close": [10.0] * n_days,  # 全平盘：无涨无跌 → rs = 0/0 → RSI 无定义
             "vol": [100.0] * n_days,
+            "adj_factor": [1.0] * n_days,
             "amount": [10000.0] * n_days,
             "pct_chg": [0.0] * n_days,
         }
@@ -1051,6 +1056,7 @@ def _make_history_pdf_for_rsi():
             "low": [9.5] * n_days,
             "close": [10.0 - i * 0.05 for i in range(n_days)],
             "vol": [1000.0 + i * 50 for i in range(n_days)],
+            "adj_factor": [1.0] * n_days,
             "amount": [10000.0 + i * 500 for i in range(n_days)],
             "pct_chg": [-0.5] * n_days,
         }
@@ -1408,6 +1414,7 @@ def _make_long_history_pdf(n_days: int, end_date: datetime.date = datetime.date(
             "low": [9.5] * n_days,
             "close": [10.0 - i * 0.05 for i in range(n_days)],
             "vol": [1000.0 + i * 50 for i in range(n_days)],
+            "adj_factor": [1.0] * n_days,
             "amount": [10000.0 + i * 500 for i in range(n_days)],
             "pct_chg": [-0.5] * n_days,
         }
@@ -1485,6 +1492,7 @@ async def test_math_filter_no_history_warning_when_bars_sufficient():
             "low": [9.5] * n_days,
             "close": [10.0 + i * 0.05 for i in range(n_days)],  # 单调上涨 → RSI 高
             "vol": [1000.0] * n_days,
+            "adj_factor": [1.0] * n_days,
             "amount": [10000.0] * n_days,
             "pct_chg": [0.5] * n_days,
         }
@@ -1564,6 +1572,67 @@ async def test_calendar_unavailable_yields_explicit_insufficient_history_warning
     assert context.get("_metadata", {}).get("calendar_fallback") is True
     keys = [w.key for w in context.get("warnings", [])]
     assert "strategy_oversold_insufficient_history" in keys
+
+
+# --- D04-10: datetime 型 trade_date 归一 + 缺 adj_factor 失败关闭 ---
+
+
+def _make_date_dtype_history_pdf(n_days: int, end_date: datetime.date) -> pd.DataFrame:
+    """构造 trade_date 为 ``datetime.date`` 的下跌行情，使 Polars 推断为 ``pl.Date``。"""
+    dates = [end_date - datetime.timedelta(days=i) for i in range(n_days)]
+    dates.reverse()
+    return pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"] * n_days,
+            "trade_date": dates,  # datetime.date → Polars 推断为 pl.Date
+            "open": [10.0] * n_days,
+            "high": [10.5] * n_days,
+            "low": [9.5] * n_days,
+            "close": [10.0 - i * 0.05 for i in range(n_days)],
+            "vol": [1000.0 + i * 50 for i in range(n_days)],
+            "adj_factor": [1.0] * n_days,
+            "amount": [10000.0 + i * 500 for i in range(n_days)],
+            "pct_chg": [-0.5] * n_days,
+        }
+    )
+
+
+async def test_math_filter_datetime_trade_date_with_time_matches_date_column():
+    """D04-10: datetime.datetime（date 子类且带时间部分）经 to_date 归一后正常匹配 pl.Date。
+
+    修复前 ``datetime.datetime(2025, 4, 10, 15, 0)`` 直接与 ``pl.Date`` 列比较静默返回 0 行。
+    """
+    s = OversoldStrategy()
+    dp = _make_dp_for_math_filter()
+    end_date = datetime.date(2025, 4, 10)
+    history_pdf = _make_date_dtype_history_pdf(75, end_date)
+    assert pl.from_pandas(history_pdf)["trade_date"].dtype == pl.Date
+    dp.cache.quote_dao.get_daily_quotes = AsyncMock(return_value=history_pdf)
+    snapshot = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["Test"], "close": [7.0]})
+    context = _make_context_for_math_filter(dp, snapshot, datetime.datetime(2025, 4, 10, 15, 0))
+
+    result = await s._math_filter(context, 14, 30, 0.5)
+
+    assert not result.empty, "datetime 型 trade_date 不应被归一缺失而过滤为空"
+    assert result["ts_code"].tolist() == ["000001.SZ"]
+
+
+def test_compute_rsi_filter_missing_adj_factor_returns_empty(caplog):
+    """D04-10 / R21: 缺 adj_factor 列时按失败关闭返回空表，不得回退未复权价筛选。"""
+    end_date = datetime.date(2024, 6, 14)
+    history_pdf = _make_date_dtype_history_pdf(75, end_date)
+    snapshot = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["Test"], "close": [7.0]})
+
+    # 正对照：含 adj_factor 时同一数据可选出超跌标的
+    control = _compute_rsi_filter(history_pdf, snapshot, end_date, 14, 30, 0.5)
+    assert not control.empty
+
+    history_without_adj = history_pdf.drop(columns=["adj_factor"])
+    with caplog.at_level(logging.WARNING, logger="strategies.oversold_strategy"):
+        result = _compute_rsi_filter(history_without_adj, snapshot, end_date, 14, 30, 0.5)
+
+    assert result.empty, "缺 adj_factor 时必须失败关闭，不得用未复权价计算 RSI"
+    assert any("adj_factor" in rec.getMessage() for rec in caplog.records), "缺 adj_factor 须记录 warning"
 
 
 if __name__ == "__main__":

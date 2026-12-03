@@ -36,7 +36,7 @@ _SPLIT_SAMPLE_ROWS = 15
 _SPLIT_DATES = [datetime.date(2026, 4, 1) + datetime.timedelta(days=i) for i in range(_SPLIT_SAMPLE_ROWS)]
 
 
-def _build_split_history(*, with_adj_factor: bool) -> pd.DataFrame:
+def _build_split_history(*, with_adj_factor: bool, identity_adj_factor: bool = False) -> pd.DataFrame:
     """构造 2 拆 1 拆股序列：拆股日原始价减半、原始量翻倍、复权因子翻倍。"""
     split_ratio = 2.0
     raw_closes = [10.0 - i * 0.1 for i in range(_SPLIT_SAMPLE_ROWS - 1)]
@@ -55,7 +55,11 @@ def _build_split_history(*, with_adj_factor: bool) -> pd.DataFrame:
     ]
     if with_adj_factor:
         for i, row in enumerate(rows):
-            row["adj_factor"] = split_ratio if i == _SPLIT_SAMPLE_ROWS - 1 else 1.0
+            if identity_adj_factor:
+                # 未复权对照：显式提供恒为 1.0 的复权因子，满足缺列失败关闭的前提。
+                row["adj_factor"] = 1.0
+            else:
+                row["adj_factor"] = split_ratio if i == _SPLIT_SAMPLE_ROWS - 1 else 1.0
     return pd.DataFrame(rows)
 
 
@@ -211,9 +215,11 @@ class TestOversoldVolumeThreshold:
         )
         assert out.empty, "Split-only raw volume spike should be neutralized by adjusted volume basis"
 
-        # 对照组：同一行情的 split 日不提供 adj_factor 时，原始量比 2.0 应通过 1.5 阈值，
-        # 证明空集由复权口径而非样本不足造成。
-        dp.cache.quote_dao.get_daily_quotes = AsyncMock(return_value=_build_split_history(with_adj_factor=False))
+        # 对照组：同一行情的 split 日使用恒为 1.0 的 adj_factor（未复权口径）时，
+        # 原始量比 2.0 应通过 1.5 阈值，证明空集由复权口径而非样本不足造成。
+        dp.cache.quote_dao.get_daily_quotes = AsyncMock(
+            return_value=_build_split_history(with_adj_factor=True, identity_adj_factor=True)
+        )
         raw_unadjusted = await strategy._math_filter(
             context=context,
             rsi_period=2,
