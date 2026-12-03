@@ -47,6 +47,18 @@ def _serialize_jsonb_value(value: Any) -> Any:
     return _sanitize_non_finite(value)
 
 
+def _quality_has_warnings(quality: Any) -> bool:
+    """判断 quality_json（JSONB）是否携带可信度告警。
+
+    JSONB 列在边界上不保证为 dict：存量脏数据可能是 list/str/bool，空值或
+    NaN 经 pandas 读回也可能出现非 dict 形态。非 dict 一律视为「无告警信号可读」，
+    不得对其调用 ``.get()``（D05-10）。
+    """
+    if not isinstance(quality, dict):
+        return False
+    return bool(quality.get("data_warnings") or quality.get("failed_signal_dates"))
+
+
 class BacktestDAO(BaseDao):
     """回测结果数据访问对象"""
 
@@ -209,10 +221,8 @@ class BacktestDAO(BaseDao):
                 "executed_at": r["executed_at"],
                 # BT-03: 可信度标记。quality_json 为 NULL（存量记录）或 quality 信号为空 → 无警告。
                 # 覆盖 data_warnings（数据质量告警）与 failed_signal_dates（策略运行失败日）。
-                "has_warnings": bool(
-                    r.get("quality_json")
-                    and (r["quality_json"].get("data_warnings") or r["quality_json"].get("failed_signal_dates"))
-                ),
+                # D05-10: 显式校验 dict 形态，避免非 dict JSONB（list/str/bool/NaN）触发 AttributeError。
+                "has_warnings": _quality_has_warnings(r.get("quality_json")),
             }
             for r in results.to_dict("records")
         ]

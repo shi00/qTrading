@@ -560,6 +560,66 @@ class TestBacktestResultToPersistDict:
         d = result.to_persist_dict()
         assert d["quality_json"]["skipped_order_count"] == 1
 
+    def test_to_persist_dict_quality_json_extra_metrics(self) -> None:
+        """D05-10: 6 项无独立列诊断指标必须随 quality_json 完整落库。"""
+        result = _make_result(
+            metrics={
+                "avg_invested_pct": 0.65,
+                "min_invested_pct": 0.3,
+                "cash_drag_days": 12,
+                "empty_signal_days": 3,
+                "ic_valid_days": 20.0,
+                "ic_median_n": 42.0,
+            },
+        )
+        extra = result.to_persist_dict()["quality_json"]["extra_metrics"]
+        assert extra == {
+            "avg_invested_pct": 0.65,
+            "min_invested_pct": 0.3,
+            "cash_drag_days": 12,
+            "empty_signal_days": 3,
+            "ic_valid_days": 20.0,
+            "ic_median_n": 42.0,
+        }
+
+    def test_to_persist_dict_extra_metrics_missing_keys_are_none(self) -> None:
+        """D05-10 / R21: metrics 缺诊断指标时写 None，不得填 0 伪装「无闲置 / 无 IC」。"""
+        result = _make_result()
+        extra = result.to_persist_dict()["quality_json"]["extra_metrics"]
+        assert set(extra) == {
+            "avg_invested_pct",
+            "min_invested_pct",
+            "cash_drag_days",
+            "empty_signal_days",
+            "ic_valid_days",
+            "ic_median_n",
+        }
+        assert all(value is None for value in extra.values())
+
+    def test_to_persist_dict_quality_json_skipped_reason_counts(self) -> None:
+        """D05-10: 跳单按 reason 聚合计数落库。"""
+        result = _make_result(
+            skipped_orders=pl.DataFrame(
+                {
+                    "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                    "reason": ["up_limit", "up_limit", "suspended"],
+                }
+            ),
+        )
+        counts = result.to_persist_dict()["quality_json"]["skipped_reason_counts"]
+        assert counts == {"up_limit": 2, "suspended": 1}
+
+    def test_to_persist_dict_skipped_reason_counts_empty_is_empty_dict(self) -> None:
+        """D05-10: 无跳单是「已知为空」，落空 dict 而非 None。"""
+        counts = _make_result().to_persist_dict()["quality_json"]["skipped_reason_counts"]
+        assert counts == {}
+
+    def test_to_persist_dict_skipped_reason_counts_missing_reason_is_none(self) -> None:
+        """D05-10 / R21: 有跳单但缺 reason 列时原因未知，写 None 而非 {}。"""
+        result = _make_result(skipped_orders=pl.DataFrame({"ts_code": ["000001.SZ"]}))
+        counts = result.to_persist_dict()["quality_json"]["skipped_reason_counts"]
+        assert counts is None
+
     def test_to_persist_dict_excludes_no_persist_column_flatten_fields(self) -> None:
         """BT-09: to_persist_dict 不得含无落库列的平铺配置字段（历史死代码 on_empty_signal）。
 

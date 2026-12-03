@@ -677,6 +677,32 @@ class TestBacktestDAOJsonbSerialization:
 
         assert results[0]["has_warnings"] is False
 
+    @pytest.mark.parametrize("quality", [float("nan"), [], "broken", True, 0])
+    @pytest.mark.asyncio
+    async def test_list_results_has_warnings_false_when_quality_not_dict(
+        self,
+        dao: BacktestDAO,
+        quality: object,
+    ) -> None:
+        """D05-10: 非 dict JSONB（NaN/list/str/bool）不得触发 AttributeError。"""
+        mock_df = pd.DataFrame(
+            {
+                "run_id": ["run1"],
+                "strategy_name": ["strategy1"],
+                "start_date": [date(2024, 1, 1)],
+                "end_date": [date(2024, 1, 31)],
+                "sharpe_ratio": [1.5],
+                "max_drawdown": [0.05],
+                "executed_at": [datetime(2024, 1, 31)],
+                "quality_json": [quality],
+            }
+        )
+        dao._read_db_select = AsyncMock(return_value=mock_df)
+
+        results = await dao.list_results()
+
+        assert results[0]["has_warnings"] is False
+
     @pytest.mark.asyncio
     async def test_save_result_empty_data_unaffected(
         self,
