@@ -28,6 +28,13 @@ CASH_DRAG_THRESHOLD: float = 0.8
 #   upgrade: 需支持非 A 股市场，或年化需精确到区间实际交易日数时，改由 TradeCalendarService 推导并透传.
 TRADING_DAYS_PER_YEAR: int = 243
 
+# D05-01: 日频收益/超额收益的零波动判定阈值。理论上恒定的序列，浮点 std 未必精确
+# 等于 0（可为 ~1e-20 的舍入残差），`== 0` 判零会漏判，随后 均值/std 被放大成
+# ±1e13 量级——数值有限因而绕过 _sanitize_non_finite，写入 Numeric(12, 6)
+# （上限 999999.999999）触发 NumericValueOutOfRangeError，UI 亦展示荒谬值。
+# 低于此阈值视为零波动（指标无定义，R21 返回 None）。
+_ZERO_STD_EPS: float = 1e-10
+
 
 # D4-01: IC 序列的有效值掩码——null 与 NaN/±inf 同属「该期 IC 未测量」。NaN 由
 # 零方差/全等秩的 Spearman 相关产生，drop_nulls 不会剔除，若不显式过滤会把
@@ -174,7 +181,7 @@ class BacktestMetrics:
         if excess_std is None or not isinstance(excess_std, (int, float)):
             return None
         excess_std_float = float(excess_std)
-        if excess_std_float == 0:
+        if not math.isfinite(excess_std_float) or excess_std_float < _ZERO_STD_EPS:
             return None
 
         excess_mean = excess_returns.mean()
@@ -337,7 +344,7 @@ class BacktestMetrics:
         if ic_std_val is None:
             return None
         ic_std_float = float(cast(float, ic_std_val))
-        if ic_std_float < 1e-10:
+        if ic_std_float < _ZERO_STD_EPS:
             return None
         if ic_mean is None:
             return None
@@ -368,7 +375,7 @@ class BacktestMetrics:
         if tracking_error is None:
             return None, None
         tracking_error_float = float(cast(float, tracking_error))
-        if tracking_error_float == 0:
+        if not math.isfinite(tracking_error_float) or tracking_error_float < _ZERO_STD_EPS:
             return None, None
 
         excess_mean = excess_returns.mean()
