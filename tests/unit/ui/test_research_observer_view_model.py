@@ -1704,6 +1704,16 @@ class TestComposer:
         assert vm.state.deep_review_enabled is True
         assert vm.state.deep_review_frozen is True
 
+    def test_deep_review_toggle_ignored_while_composer_pending(self) -> None:
+        """首问发送中不再接受开关变更（避免状态与实际冻结不一致）。"""
+
+        vm = ResearchObserverViewModel(_FakeService(), intake=_FakeIntake())
+        vm._set_state(composer_pending=True)
+
+        vm.toggle_deep_review()
+
+        assert vm.state.deep_review_enabled is False
+
     @pytest.mark.asyncio
     async def test_default_closed_dispatch_reason_is_explainable(self) -> None:
         """门闩默认关闭：零派发但原因是可 i18n 的结构化状态（非自由文本）。"""
@@ -2310,6 +2320,39 @@ class TestStreamingAndCatchUp:
         await asyncio.sleep(0.1)
 
         assert vm.state.stream_text == "新尝试"
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_stream_hub_thinking_and_compaction_are_temporary_channels(self) -> None:
+        """F-06：思考摘要/压缩提示只进临时通道，回合结束即清空（不入历史，E4）。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish("s-1", SessionStreamEvent(kind="thinking_summary", text_delta="先想"))
+        hub.publish("s-1", SessionStreamEvent(kind="thinking_summary", text_delta="再想"))
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(kind="compaction_start", compaction_reason="threshold", messages_before=8),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_thinking_summary == "先想再想"
+        assert vm.state.stream_text == "", "思考摘要不得混入可见正文"
+        assert vm.state.stream_fragments == (), "临时通道不得生成历史片段"
+        assert vm.state.stream_compaction_kind == "compaction_start"
+        assert vm.state.stream_compaction_reason == "threshold"
+        assert vm.state.stream_compaction_messages_before == 8
+
+        hub.publish("s-1", SessionStreamEvent(kind="finish"))
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_thinking_summary == ""
+        assert vm.state.stream_compaction_kind is None
+        assert vm.state.stream_compaction_reason is None
+        assert vm.state.stream_compaction_messages_before is None
         vm._stop_stream_watch()
         await asyncio.sleep(0)
 

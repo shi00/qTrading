@@ -1054,6 +1054,46 @@ class TestStreamPath:
         assert response.state == "complete"
 
     @pytest.mark.asyncio
+    async def test_stream_thinking_summary_maps_to_thinking_part(self):
+        events = (
+            ChatStreamEvent(sequence=1, kind="thinking_summary", text_delta="先想"),
+            ChatStreamEvent(sequence=2, kind="text", text_delta="答案"),
+            ChatStreamEvent(sequence=3, kind="finish", finish_reason="final", usage=_USAGE),
+        )
+        executor = _FakeExecutor(_succeeded_outcome(model_call_id="mc-t"), events=events)
+        model = _gateway(executor)
+        thinking: list[str] = []
+        answer: list[str] = []
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params()
+        ) as streamed:
+            async for event in streamed:
+                if isinstance(event, PartStartEvent) and isinstance(event.part, ThinkingPart):
+                    thinking.append(event.part.content)
+                elif isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
+                    answer.append(event.part.content)
+                elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
+                    answer.append(event.delta.content_delta)
+        assert "".join(thinking) == "先想"
+        assert "".join(answer) == "答案"
+
+    @pytest.mark.asyncio
+    async def test_stream_thinking_summary_requires_text_delta(self):
+        """思考摘要事件缺文本即协议失败（不静默产出空 ThinkingPart）。"""
+
+        events = (ChatStreamEvent(sequence=1, kind="thinking_summary", text_delta=None),)
+        executor = _FakeExecutor(_succeeded_outcome(model_call_id="mc-t2"), events=events)
+        model = _gateway(executor)
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            async with model.request_stream(
+                [ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params()
+            ) as streamed:
+                async for _event in streamed:
+                    pass
+        assert excinfo.value.code == "invalid_field"
+        assert excinfo.value.field_path == "$.text_delta"
+
+    @pytest.mark.asyncio
     async def test_stream_failure_does_not_end_cleanly(self):
         """§6.4-4：失败回合不因迭代耗尽成功——分片后失败就地抛出。"""
         events = (ChatStreamEvent(sequence=1, kind="text", text_delta="part"),)

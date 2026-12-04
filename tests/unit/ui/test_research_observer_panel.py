@@ -1610,7 +1610,13 @@ def test_compaction_notice_finished_and_absent() -> None:
 
 def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
     toggled: list[bool] = []
-    state = ResearchObserverState(available=True, composer_available=True)
+    state = ResearchObserverState(
+        available=True,
+        composer_available=True,
+        stream_thinking_summary="思考摘要",
+        stream_compaction_kind="compaction_end",
+        stream_compaction_messages_before=4,
+    )
 
     control = build_composer_dock(
         state,
@@ -1629,6 +1635,9 @@ def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
         isinstance(item, ft.Text) and item.value == I18n.get("agent_research_deep_review_hint")
         for item in _walk(control)
     )
+    assert any(
+        isinstance(item, ft.ExpansionTile) and item.key == "agent_research_thinking_summary" for item in _walk(control)
+    )
     cast(Any, checkbox.on_change)(None)
     assert toggled == [True]
 
@@ -1646,6 +1655,25 @@ def test_panel_default_callbacks_and_session_model_text_are_safe() -> None:
     assert unavailable == I18n.get("agent_research_session_model_unavailable")
     inherit = panel_module._session_model_text(ResearchObserverState(session_model_available=True))
     assert inherit == I18n.get("agent_research_session_model_inherit")
+
+
+def test_composer_renders_thinking_and_compaction_temporary_channels() -> None:
+    state = ResearchObserverState(
+        stream_thinking_summary="思考摘要",
+        stream_compaction_kind="compaction_start",
+        stream_compaction_reason="threshold",
+        stream_compaction_messages_before=6,
+    )
+
+    control = _build_composer(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+    )
+
+    nodes = list(_walk(control))
+    assert any(isinstance(item, ft.Text) and item.key == "agent_research_compaction_notice" for item in nodes)
 
 
 def test_thinking_summary_renders_only_when_present_and_starts_collapsed() -> None:

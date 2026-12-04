@@ -155,6 +155,68 @@ class TestFrozenSkills:
         with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
             store.read_verified_version(ref)
 
+    def test_verified_version_rejects_unreadable_manifest(self, tmp_path: Path) -> None:
+        (tmp_path / "skill-abc" / "1").mkdir(parents=True)
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            ManagedSkillStore(str(tmp_path)).read_verified_version(SkillVersionRef(skill_id="skill-abc", version=1))
+
+    def test_verified_version_rejects_missing_declared_file(self, tmp_path: Path) -> None:
+        store = ManagedSkillStore(str(tmp_path))
+        ref = _write_skill_version(tmp_path, skill_id="skill-abc")
+        manifest_path = tmp_path / "skill-abc" / "1" / VERSION_MANIFEST_FILENAME
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payload["files"].append(["NOTES.md", 4, "0" * 64])
+        manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            store.read_verified_version(ref)
+
+    def test_verified_version_rejects_content_digest_mismatch(self, tmp_path: Path) -> None:
+        store = ManagedSkillStore(str(tmp_path))
+        ref = _write_skill_version(tmp_path, skill_id="skill-abc")
+        manifest_path = tmp_path / "skill-abc" / "1" / VERSION_MANIFEST_FILENAME
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payload["content_digest"] = "0" * 64
+        manifest_path.write_text(json.dumps(payload), encoding="utf-8")
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            store.read_verified_version(ref)
+
+    def test_verified_version_rejects_missing_skill_md(self, tmp_path: Path) -> None:
+        directory = tmp_path / "skill-abc" / "1"
+        directory.mkdir(parents=True)
+        (directory / VERSION_MANIFEST_FILENAME).write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "content_digest": content_digest_of_files([]),
+                    "files": [],
+                    "directories": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            ManagedSkillStore(str(tmp_path)).read_verified_version(SkillVersionRef(skill_id="skill-abc", version=1))
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"schema_version": 1, "files": [["SKILL.md", 4, "0" * 64], ["SKILL.md", 4, "0" * 64]], "directories": []},
+            {"schema_version": 1, "files": [], "directories": ["dup", "dup"]},
+        ],
+        ids=["duplicate-file", "duplicate-directory"],
+    )
+    def test_verified_version_rejects_duplicate_entries(self, tmp_path: Path, payload: object) -> None:
+        directory = tmp_path / "skill-abc" / "1"
+        directory.mkdir(parents=True)
+        (directory / VERSION_MANIFEST_FILENAME).write_text(json.dumps(payload), encoding="utf-8")
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            ManagedSkillStore(str(tmp_path)).read_verified_version(SkillVersionRef(skill_id="skill-abc", version=1))
+
     @pytest.mark.parametrize(
         ("payload", "extra_file", "extra_dir"),
         [
@@ -167,6 +229,7 @@ class TestFrozenSkills:
             ({"schema_version": 1, "files": [["SKILL.md", 1, "0" * 64]], "directories": []}, None, None),
             ({"schema_version": 1, "files": [], "directories": []}, "extra.txt", None),
             ({"schema_version": 1, "files": [], "directories": []}, None, "extra-dir"),
+            ({"schema_version": 1, "files": [], "directories": ["extra-dir"]}, None, "extra-dir"),
         ],
     )
     def test_verified_version_rejects_malformed_manifests(

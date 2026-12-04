@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import builtins
 import io
 from collections.abc import AsyncIterator
 from dataclasses import replace
@@ -467,6 +468,19 @@ class TestInvokeChatConnectionNonStream:
             "budget_tokens": 1499,
             "display": "summarized",
         }
+
+    def test_thinking_summary_request_returns_none_when_constants_unavailable(self, monkeypatch):
+        """常量导入失败即放弃摘要请求（回落既有 reasoning_effort 路径，不发未知参数）。"""
+
+        real_import = builtins.__import__
+
+        def _fail(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "litellm.constants":
+                raise ImportError("constants unavailable")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", _fail)
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 16000) is None
 
     async def test_cache_policy_injected_only_for_explicit_cache_providers(self):
         """§3.1-2：仅显式缓存点供应商注入 cache_control_injection_points。"""
