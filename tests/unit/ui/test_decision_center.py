@@ -291,6 +291,47 @@ class TestDecisionActions:
         assert service.answer_calls == []
         assert vm.state.notice_key == "agent_research_leaf_answer_incomplete"
 
+    def test_leaf_custom_draft_and_invalid_selection_paths(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {"header": "口径", "question": "用哪个口径？", "options": ["前复权", "不复权"]},
+                    {"header": "补充", "question": "补充说明", "options": []},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        vm, service = _vm(facts=(_fact("d-leaf", decision_kind="leaf_clarification", question_payload=payload),))
+        _run(vm.refresh())
+
+        vm.set_decision_option("d-leaf", "不存在", "x")
+        vm.set_decision_option("d-leaf", "补充", "不存在的选项")
+        assert vm.state.selected_options("d-leaf", "补充") == (), "非法题/非法选项不得写入选择"
+
+        vm.set_decision_option("d-leaf", "口径", "前复权")
+        vm.set_decision_option("d-leaf", "口径", "不复权")
+        assert vm.state.selected_options("d-leaf", "口径") == ("不复权",), "单选应替换而非累加"
+
+        vm.set_decision_question_draft("d-leaf", "补充", "  自定义理由  ")
+        assert vm.state.question_draft_for("d-leaf", "补充").strip() == "自定义理由"
+        assert vm.state.selected_options("d-leaf", "补充") == (), "填写文本应清空该题选项"
+
+        _run(vm.submit_answer("d-leaf"))
+        assert len(service.answer_calls) == 1
+        assert json.loads(service.answer_calls[0].answer_payload) == {
+            "answers": [
+                {"header": "口径", "selected": ["不复权"]},
+                {"header": "补充", "custom_answer": "自定义理由"},
+            ]
+        }
+
+    def test_submit_answer_for_missing_item_reports_stale(self) -> None:
+        vm, service = _vm()
+        _run(vm.submit_answer("d-missing"))
+        assert service.answer_calls == []
+        assert vm.state.notice_key == vm_mod.NOTICE_STALE
+
     def test_defer_keeps_item_and_expiry_without_write(self) -> None:
         expires = "2026-11-25T00:00:00.000000Z"
         vm, service = _vm(facts=(_fact("d-auth", decision_kind="tool_permission", expires_at=expires),))
@@ -866,6 +907,30 @@ def key_i18n(monkeypatch: Any) -> None:
 
 
 class TestDecisionCenterPanel:
+    def test_leaf_question_controls_render_single_multi_and_draft(self, key_i18n: None) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {"header": "口径", "question": "用哪个口径？", "options": ["前复权", "不复权"]},
+                    {"header": "范围", "question": "包含哪些？", "options": ["A", "B"], "multi_select": True},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        vm, _ = _vm(facts=(_fact("d-leaf", decision_kind="leaf_clarification", question_payload=payload),))
+        _run(vm.refresh())
+        panel = _panel(vm.state)
+        controls = list(_iter_controls(panel))
+        assert any(isinstance(control, ft.Checkbox) for control in controls), "多选应渲染 Checkbox"
+        assert any(isinstance(control, ft.RadioGroup) for control in controls), "单选应渲染 RadioGroup"
+        drafts = [
+            control
+            for control in controls
+            if isinstance(control, ft.TextField) and str(control.key or "").startswith("agent_decision_question_")
+        ]
+        assert len(drafts) == 2, "每题应提供自定义文本输入"
+
     def test_authorization_renders_three_actions_and_scope(self, key_i18n: None) -> None:
         panel = _panel(DecisionCenterState(available=True, items=(_auth_item(),)))
         buttons = _buttons(panel)
