@@ -10,6 +10,7 @@ import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
 import pandas as pd
 import sqlalchemy as sa
+from sqlalchemy import create_engine as _real_create_engine
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import operators
 
@@ -116,6 +117,23 @@ class TestEnsureEngine:
         assert "+asyncpg" not in call_url
         # D2-13: 连接建立超时经 connect_args 注入（libpq connect_timeout）
         assert mock_create.call_args.kwargs["connect_args"]["connect_timeout"] > 0
+
+    @patch("data.persistence.data_explorer_query_client.get_db_pool_config")
+    @patch("data.persistence.data_explorer_query_client.sa.create_engine")
+    @patch("data.persistence.data_explorer_query_client.ConfigHandler")
+    def test_hide_parameters_enabled(self, mock_ch, mock_create, mock_pool_config):
+        """D02-02 / R9：同步引擎必须隐藏绑定参数，异常消息不得回显筛选值。"""
+        mock_ch.get_db_url.return_value = "postgresql+asyncpg://user:pass@host/db"
+        mock_pool_config.return_value = {}
+
+        def _fake_create(_url, **kwargs):
+            # 用真实 Engine 承接生产参数，断言可观测的公共属性而非 mock 内部状态
+            return _real_create_engine("sqlite://", hide_parameters=kwargs["hide_parameters"])
+
+        mock_create.side_effect = _fake_create
+        dm = DataExplorerQueryClient()
+        dm._ensure_engine()
+        assert dm._engine.hide_parameters is True
 
     def test_already_initialized(self):
         dm = _make_dm()
@@ -1120,6 +1138,72 @@ class TestExecuteSqlManagedTableIsolation:
 
         assert result["success"] is True
         assert not any("SET LOCAL ROLE" in text for text in executed)
+
+
+class TestAppStateManagedTableIsolation:
+    """D02-02: app_state 属受管表，目录与 SQL 控制台统一隔离。"""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT * FROM app_state",
+            "select * from APP_STATE",
+            "SELECT * FROM App_State",
+            'SELECT * FROM "app_state"',
+            'SELECT * FROM "APP_STATE"',
+            "SELECT * FROM public.app_state",
+            'SELECT * FROM public."App_State"',
+            'SELECT * FROM "public"."app_state"',
+            "SELECT * FROM stock_basic WHERE ts_code IN (SELECT config_key FROM app_state)",
+            "WITH x AS (SELECT * FROM app_state) SELECT * FROM x",
+            "SELECT * FROM (TABLE app_state) t",
+        ],
+    )
+    def test_validator_rejects_app_state_variants(self, sql):
+        """大小写、双引号、schema 限定与嵌套引用形态一律前置拒绝。"""
+        error = validate_read_only_sql(sql)
+        assert isinstance(error, str)
+        assert error.startswith("Security Alert")
+        assert "app_state" in error.lower()
+
+    def test_execute_sql_rejects_app_state_without_touching_db(self):
+        dm = _make_dm()
+        result = dm.execute_sql("SELECT * FROM app_state")
+        assert result["success"] is False
+        assert result["data"] is None
+        assert result["error"].startswith("Security Alert")
+        dm._engine.connect.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT * FROM stock_basic WHERE note = 'app_state'",
+            "SELECT 'app_state' AS label",
+            "SELECT 1 -- app_state",
+            "SELECT 1 /* app_state */",
+        ],
+    )
+    def test_literal_and_comment_mentions_not_blocked(self, sql):
+        """字面量/注释里的 app_state 只是文本，不构成越界读取（避免误伤）。"""
+        assert validate_read_only_sql(sql) is None
+
+    def test_similar_table_name_not_blocked(self):
+        """同前缀表名不是受管表本身，词边界匹配不得误伤。"""
+        assert validate_read_only_sql("SELECT * FROM app_state_archive") is None
+
+    def test_catalog_excludes_app_state(self):
+        """数据页目录（浏览/导出共用）不得列出 app_state。"""
+        dm = _make_dm()
+        mock_insp = MagicMock()
+        mock_insp.get_table_names.return_value = [
+            "stock_basic",
+            "app_state",
+            "APP_STATE",
+            "app_state_archive",
+            "agent_message",
+        ]
+        with patch("data.persistence.data_explorer_query_client.sa.inspect", return_value=mock_insp):
+            assert dm.get_all_tables() == ["app_state_archive", "stock_basic"]
 
 
 class TestValidateReadOnlySqlLexer:
