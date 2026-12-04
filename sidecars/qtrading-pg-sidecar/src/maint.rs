@@ -1603,6 +1603,52 @@ fn claim_default_restore_dir(base: &Path) -> Result<RestoreDir, u8> {
     Err(exit_codes::DUMP_RESTORE_FAILED)
 }
 
+/// 备份目录名的换名上限（`<data>.bak-<ts>` 被占时依次尝试 `-1`…）。
+const BACKUP_DIR_ATTEMPTS: u8 = 16;
+
+/// 选择本次切换可用的备份目录名：`<base>` 被占时换名 `-1`、`-2`…，
+/// 返回首个 `symlink_metadata` 为 `NotFound` 的候选（D02-12）。
+///
+/// 目录/文件/符号链接（含悬空链接）都算占名——切换会把源 PGDATA 整体 rename 到该路径，
+/// 复用既有 `.bak-*` 会覆盖/污染上一次恢复保留的原目录。同秒重复恢复或时钟回拨都会
+/// 产生同名候选，必须与 `claim_default_restore_dir` 一样换名而不是硬拼。
+fn pick_unused_backup_path(base: &Path) -> Result<PathBuf, u8> {
+    for attempt in 0..BACKUP_DIR_ATTEMPTS {
+        let candidate = if attempt == 0 {
+            base.to_path_buf()
+        } else {
+            sibling_with_suffix(base, &format!("-{attempt}"))
+        };
+        match std::fs::symlink_metadata(&candidate) {
+            // 已被目录/文件/符号链接（含悬空）占用：不得覆盖，继续换名。
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if attempt > 0 {
+                    eprintln!(
+                        "[sidecar] 备份目录 {} 已存在，改用 {}（不覆盖既有备份）",
+                        base.display(),
+                        candidate.display()
+                    );
+                }
+                return Ok(candidate);
+            }
+            Err(e) => {
+                eprintln!(
+                    "[sidecar] 备份目录状态读取失败 {}: {e}",
+                    candidate.display()
+                );
+                return Err(exit_codes::DUMP_RESTORE_FAILED);
+            }
+        }
+    }
+    eprintln!(
+        "[sidecar] 连续 {} 个备份目录名均被占用，无法切换：{}",
+        BACKUP_DIR_ATTEMPTS,
+        base.display()
+    );
+    Err(exit_codes::DUMP_RESTORE_FAILED)
+}
+
 /// 申请显式恢复目标：不存在时原子创建；已存在时只接受真实空目录。
 ///
 /// 拒绝符号链接别名（清理与写入会转发到链接目标）、非目录与非空目录（§12.2 不覆盖）。
@@ -1753,6 +1799,9 @@ fn finalize_target_credentials(
 pub async fn restore(args: cli::RestoreArgs) -> Result<(), u8> {
     logging::init(None);
     validate_database_name(&args.database)?;
+    // D02-12：用户名会进入 initdb -U 与连接串/psql 参数，入口先做白名单校验（加锁前，
+    // 非法输入不产生任何副作用），与 reset-password / Python 侧校验保持一致。
+    validate_username(&args.username)?;
     let layout = Layout::from_data_dir(&args.data_dir, args.install_dir.as_deref(), None, None);
 
     if !args.input.exists() {
@@ -1837,7 +1886,15 @@ pub async fn restore(args: cli::RestoreArgs) -> Result<(), u8> {
             .file_name()
             .unwrap_or_default()
             .to_string_lossy();
-        let bak = layout.data_dir.with_file_name(format!("{name}.bak-{ts}"));
+        let bak_base = layout.data_dir.with_file_name(format!("{name}.bak-{ts}"));
+        // D02-12：`.bak-<ts>` 可能被上次恢复/时钟回拨占用，硬拼会让 rename 失败；
+        // 先选未占用的备份名，再交给原子切换（回滚与退出码契约不变）。
+        let bak = pick_unused_backup_path(&bak_base).inspect_err(|_| {
+            eprintln!(
+                "[sidecar] 未切换目录：已完成的恢复目录保留于 {}，源 PGDATA 未改动",
+                restore_dir.path.display()
+            );
+        })?;
         swap_restore_dir(&layout.data_dir, &restore_dir.path, &bak)?;
         // cluster 身份已更换：重置 state 避免残留旧实例的 running/port 误导 status
         let mut st = state::read(&layout.state_file).unwrap_or_default();
@@ -2081,6 +2138,8 @@ pub async fn maintenance_shell(args: cli::MaintenanceShellArgs) -> Result<(), u8
     logging::init(None);
     // D07-005：库名会进入连接串/psql 提示，先校验再获取维护锁（不在错误输入上产生副作用）
     validate_database_name(&args.database)?;
+    // D02-12：用户名同样进入连接串/psql 提示与临时实例角色，与库名同点校验。
+    validate_username(&args.username)?;
     let layout = Layout::from_data_dir(&args.data_dir, args.install_dir.as_deref(), None, None);
 
     let _lock = acquire_lock(&layout)?;
@@ -2741,6 +2800,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// D02-12：`restore --username` 白名单外的值在获取维护锁/创建恢复目录前即拒绝，
+    /// 且不留下任何 `.restore-*` / `.bak-*` 副作用。
+    #[tokio::test]
+    async fn restore_rejects_invalid_username_before_lock() {
+        for bad in ["", "bad;drop", "a b"] {
+            let dir = unique_tmp("restore-baduser");
+            let data_dir = dir.join("postgres/16/data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::write(data_dir.join("PG_VERSION"), "16\n").unwrap();
+            let input = dir.join("in.dump");
+            std::fs::write(&input, b"dump").unwrap();
+            let layout = Layout::from_data_dir(&data_dir, None, None, None);
+
+            let args = cli::RestoreArgs {
+                data_dir: data_dir.clone(),
+                install_dir: None,
+                input,
+                target_data_dir: None,
+                database: DEFAULT_DATABASE.to_string(),
+                username: bad.to_string(),
+            };
+            assert_eq!(
+                restore(args).await,
+                Err(exit_codes::ARGUMENT_ERROR),
+                "{bad:?} 应被拒绝"
+            );
+            assert!(
+                !MaintenanceLock::is_held(&layout.lock_file),
+                "非法用户名不得获取维护锁"
+            );
+            let siblings: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with("data.restore-") || n.starts_with("data.bak-"))
+                .collect();
+            assert!(siblings.is_empty(), "非法用户名不得创建恢复/备份目录");
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     #[tokio::test]
     async fn dump_rejects_uninitialized_dir() {
         let dir = unique_tmp("dump-fresh");
@@ -3326,6 +3427,104 @@ mod tests {
             .unwrap()
             .file_type()
             .is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-12：`<data>.bak-<ts>` 已被既有备份占用时必须换名到 `-1`，既有备份不被动。
+    #[test]
+    fn pick_unused_backup_path_skips_existing_backup() {
+        let dir = unique_tmp("d0212-pick-bak");
+        let base = dir.join("data.bak-20260101T000000Z");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("keep"), b"original").unwrap();
+
+        let picked = pick_unused_backup_path(&base).unwrap();
+        assert_eq!(picked, dir.join("data.bak-20260101T000000Z-1"));
+        assert!(!picked.exists(), "选中的备份路径必须尚不存在");
+        assert_eq!(
+            std::fs::read(base.join("keep")).unwrap(),
+            b"original",
+            "既有备份不得被改动"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-12：符号链接（含悬空）也算占名，不得把源目录 rename 到链接目标上。
+    #[cfg(unix)]
+    #[test]
+    fn pick_unused_backup_path_skips_symlink_occupant() {
+        use std::os::unix::fs::symlink;
+
+        let dir = unique_tmp("d0212-pick-symlink");
+        let base = dir.join("data.bak-20260101T000000Z");
+        let real = dir.join("real-backup");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("keep"), b"original").unwrap();
+        symlink(&real, &base).unwrap();
+
+        let picked = pick_unused_backup_path(&base).unwrap();
+        assert_eq!(picked, dir.join("data.bak-20260101T000000Z-1"));
+        assert!(
+            std::fs::symlink_metadata(&base)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "既有符号链接不得被替换"
+        );
+        assert_eq!(std::fs::read(real.join("keep")).unwrap(), b"original");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-12：`-1..-15` 全被占用时在切换前失败（exit 30），不触碰源数据目录。
+    #[test]
+    fn pick_unused_backup_path_errors_when_exhausted() {
+        let dir = unique_tmp("d0212-pick-exhausted");
+        let base = dir.join("data.bak-20260101T000000Z");
+        for attempt in 0..BACKUP_DIR_ATTEMPTS {
+            let candidate = if attempt == 0 {
+                base.clone()
+            } else {
+                sibling_with_suffix(&base, &format!("-{attempt}"))
+            };
+            std::fs::create_dir_all(&candidate).unwrap();
+        }
+
+        assert_eq!(
+            pick_unused_backup_path(&base),
+            Err(exit_codes::DUMP_RESTORE_FAILED)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-12：同秒重复恢复时，选中 `-1` 备份名后原子切换仍成功，既有 `.bak` 不动。
+    #[test]
+    fn swap_restore_dir_uses_picked_backup_when_timestamp_collides() {
+        let dir = unique_tmp("d0212-swap-picked");
+        let data_dir = dir.join("data");
+        let restore_dir = dir.join("data.restore-20260101T000000Z");
+        let bak_base = dir.join("data.bak-20260101T000000Z");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&restore_dir).unwrap();
+        std::fs::create_dir_all(&bak_base).unwrap();
+        std::fs::write(data_dir.join("marker"), b"source").unwrap();
+        std::fs::write(restore_dir.join("marker"), b"restored").unwrap();
+        std::fs::write(bak_base.join("marker"), b"old-bak").unwrap();
+
+        let bak = pick_unused_backup_path(&bak_base).unwrap();
+        assert_eq!(bak, dir.join("data.bak-20260101T000000Z-1"));
+        assert_eq!(swap_restore_dir(&data_dir, &restore_dir, &bak), Ok(()));
+
+        assert_eq!(std::fs::read(data_dir.join("marker")).unwrap(), b"restored");
+        assert_eq!(std::fs::read(bak.join("marker")).unwrap(), b"source");
+        assert_eq!(
+            std::fs::read(bak_base.join("marker")).unwrap(),
+            b"old-bak",
+            "既有备份必须原地保留"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4480,6 +4679,35 @@ mod tests {
             assert!(
                 !MaintenanceLock::is_held(&layout.lock_file),
                 "非法库名不得获取维护锁"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// D02-12：`maintenance-shell --username` 白名单外的值在获取维护锁/启动临时实例前拒绝，
+    /// 连接串与 psql 提示不得被非法用户名破坏。
+    #[tokio::test]
+    async fn maintenance_shell_rejects_invalid_username_before_side_effects() {
+        for bad in ["", "bad;drop", "a b"] {
+            let dir = unique_tmp("shell-baduser");
+            let data_dir = dir.join("postgres/16/data");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::write(data_dir.join("PG_VERSION"), "16\n").unwrap();
+            let layout = Layout::from_data_dir(&data_dir, None, None, None);
+            let args = cli::MaintenanceShellArgs {
+                data_dir,
+                install_dir: None,
+                database: DEFAULT_DATABASE.to_string(),
+                username: bad.to_string(),
+            };
+            assert_eq!(
+                maintenance_shell(args).await,
+                Err(exit_codes::ARGUMENT_ERROR),
+                "{bad:?} 应被拒绝"
+            );
+            assert!(
+                !MaintenanceLock::is_held(&layout.lock_file),
+                "非法用户名不得获取维护锁"
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
