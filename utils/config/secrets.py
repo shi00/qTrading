@@ -8,7 +8,6 @@
 
 from __future__ import annotations
 
-import copy
 import os
 import time
 
@@ -338,6 +337,11 @@ def save_db_password(password: str) -> SaveOutcome:
     )
 
 
+def _save_outcome_from_mutation(outcome: config_storage.ConfigMutationOutcome) -> SaveOutcome:
+    """配置写三态 → 字段保存结果：``NOT_APPLIED``（目标状态已满足）视为成功。"""
+    return SaveOutcome.FAILED if outcome is config_storage.ConfigMutationOutcome.FAILED else SaveOutcome.SAVED
+
+
 def save_provider_credential(
     provider: str,
     api_key: str | None = None,
@@ -349,6 +353,11 @@ def save_provider_credential(
     按字段（base_url / models / api_key）独立保存并各自报告结果，使 UI 能
     区分"全部失败 / 部分失败 / 未修改"，避免 api_key 无法安全存储时连带
     回滚 base_url / models 的修改且无任何可操作指引（D8-3 / D8-5）。
+
+    D01-07：所有配置修改均经 ``update_config_key_outcome`` 在「文件锁 → RWLock」
+    内按单个 provider 局部合并，不再以锁外读到的整张字典回写，避免并发修改不同
+    provider 时互相覆盖；keyring 成功后清除该 provider 的旧磁盘密文，降级 AES 前
+    先删除旧 keyring 条目，与 ``_store_secret`` 的降级链保持对称。
 
     Provider key 的环境变量语义与全局凭证不同：``get_provider_credential``
     仅在供应商专属 key 缺失时回退到全局，全局 ``AI_API_KEY`` 环境变量存在
@@ -364,39 +373,59 @@ def save_provider_credential(
     Returns:
         CredentialSaveResult: 各字段独立结果（None 表示本次未修改该字段）。
     """
-    config = cfg.ConfigHandler.load_config()
-
-    provider_credentials = copy.deepcopy(config.get("llm_provider_credentials", {}))
-    if not isinstance(provider_credentials, dict):
-        provider_credentials = {}
-
-    cred = provider_credentials.get(provider, {})
-
     result = CredentialSaveResult()
 
+    def _update_provider_credential(mutate: Callable[[dict], bool]) -> SaveOutcome:
+        return _save_outcome_from_mutation(config_storage.update_config_key_outcome("llm_provider_credentials", mutate))
+
     if base_url is not None:
-        if base_url:
-            cred["base_url"] = base_url
-        elif "base_url" in cred:
-            del cred["base_url"]
-        provider_credentials[provider] = cred
-        ok = cfg.ConfigHandler.save_config({"llm_provider_credentials": provider_credentials})
-        result = replace(result, base_url=SaveOutcome.SAVED if ok else SaveOutcome.FAILED)
+
+        def _merge_base_url(section: dict) -> bool:
+            cred = section.get(provider)
+            merged = dict(cred) if isinstance(cred, dict) else {}
+            if base_url:
+                if merged.get("base_url") == base_url:
+                    return False
+                merged["base_url"] = base_url
+            else:
+                # 以真值判定「有内容需清除」：持久化层默认值为空串，删除后仍会
+                # 归一化为 ``""``，若按键存在性判定将永远无法幂等。
+                if not merged.get("base_url"):
+                    return False
+                merged.pop("base_url", None)
+            section[provider] = merged
+            return True
+
+        result = replace(result, base_url=_update_provider_credential(_merge_base_url))
 
     if models is not None:
-        custom_models = copy.deepcopy(config.get("llm_custom_models", {}))
-        updated_models = list(models)
-        if len(updated_models) > 50:
-            updated_models = updated_models[-50:]
-        custom_models[provider] = updated_models
-        ok = cfg.ConfigHandler.save_config({"llm_custom_models": custom_models})
-        result = replace(result, models=SaveOutcome.SAVED if ok else SaveOutcome.FAILED)
+        updated_models = list(models)[-50:]
+
+        def _merge_models(section: dict) -> bool:
+            if section.get(provider) == updated_models:
+                return False
+            section[provider] = updated_models
+            return True
+
+        outcome = config_storage.update_config_key_outcome("llm_custom_models", _merge_models)
+        result = replace(result, models=_save_outcome_from_mutation(outcome))
 
     if api_key is not None:
+
+        def _drop_ciphertext(section: dict) -> bool:
+            cred = section.get(provider)
+            # 以真值判定：持久化层默认 ``api_key_encrypted=""``，仅按键存在性判定
+            # 会导致每次 keyring 成功都触发一次无意义的配置写（非幂等）。
+            if not isinstance(cred, dict) or not cred.get("api_key_encrypted"):
+                return False
+            merged = dict(cred)
+            merged.pop("api_key_encrypted", None)
+            section[provider] = merged
+            return True
+
         if api_key:
             try:
                 cfg.keyring.set_password(cfg.KEYRING_SERVICE_NAME, f"ai_api_key_{provider}", api_key)
-                result = replace(result, api_key=SaveOutcome.SAVED)
             # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
             except Exception as e:
                 cfg.logger.error(
@@ -404,14 +433,34 @@ def save_provider_credential(
                     provider,
                     cfg.DataSanitizer.sanitize_error(e),
                 )
+                # H-3 对称：降级 AES 前清除陈旧 keyring 条目，防止 keyring 恢复后
+                # 旧值覆盖新写入的加密值（对齐 _store_secret 的既有实现）。
+                try:
+                    cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, f"ai_api_key_{provider}")
+                # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
+                except Exception as del_err:
+                    cfg.logger.debug(
+                        "Keyring ai_api_key_%s deletion skipped: %s",
+                        provider,
+                        cfg.DataSanitizer.sanitize_error(del_err),
+                        exc_info=True,
+                    )
                 try:
                     # D02-F01：与 legacy 密钥清理串行（加密 + 提交配置在同一临界区）。
                     with cfg.SecurityManager.credential_write_lock():
                         encrypted_key = cfg.SecurityManager.encrypt_data(api_key)
-                        cred["api_key_encrypted"] = encrypted_key
-                        provider_credentials[provider] = cred
-                        ok = cfg.ConfigHandler.save_config({"llm_provider_credentials": provider_credentials})
-                        result = replace(result, api_key=SaveOutcome.SAVED if ok else SaveOutcome.FAILED)
+
+                        def _merge_encrypted(section: dict) -> bool:
+                            cred = section.get(provider)
+                            merged = dict(cred) if isinstance(cred, dict) else {}
+                            if merged.get("api_key_encrypted") == encrypted_key:
+                                return False
+                            merged["api_key_encrypted"] = encrypted_key
+                            section[provider] = merged
+                            return True
+
+                        outcome = config_storage.update_config_key_outcome("llm_provider_credentials", _merge_encrypted)
+                    result = replace(result, api_key=_save_outcome_from_mutation(outcome))
                 except cfg.SecurityError as se:
                     # 与 save_token/save_db_password 保持一致：SecurityError 携带完整
                     # 解决指引（keyring 安装 / 环境变量），必须传递到 UI 而非降级为通用错误。
@@ -429,6 +478,10 @@ def save_provider_credential(
                         cfg.DataSanitizer.sanitize_error(enc_err),
                     )
                     result = replace(result, api_key=SaveOutcome.FAILED)
+            else:
+                # keyring 成功后清除该 provider 的旧磁盘密文：否则 keyring 后续故障时
+                # 读路径会回落到过期密文，且 purge_legacy_key_if_safe() 永不清理。
+                result = replace(result, api_key=_update_provider_credential(_drop_ciphertext))
         else:
             try:
                 cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, f"ai_api_key_{provider}")
@@ -441,13 +494,7 @@ def save_provider_credential(
                     cfg.DataSanitizer.sanitize_error(e),
                     exc_info=True,
                 )
-            if "api_key_encrypted" in cred:
-                del cred["api_key_encrypted"]
-                provider_credentials[provider] = cred
-                ok = cfg.ConfigHandler.save_config({"llm_provider_credentials": provider_credentials})
-                result = replace(result, api_key=SaveOutcome.SAVED if ok else SaveOutcome.FAILED)
-            else:
-                result = replace(result, api_key=SaveOutcome.SAVED)
+            result = replace(result, api_key=_update_provider_credential(_drop_ciphertext))
 
     return result
 

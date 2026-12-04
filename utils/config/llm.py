@@ -90,6 +90,17 @@ def save_llm_config(provider: str, model: str, base_url: str, api_key: str | Non
                 cfg.logger.warning(
                     "Keyring save failed: %s. Falling back to SecurityManager.", cfg.DataSanitizer.sanitize_error(e)
                 )
+                # H-3 对称：降级 AES 前清除陈旧 keyring 条目，防止 keyring 恢复后
+                # 旧值覆盖新写入的加密值（对齐 _store_secret 的既有实现）。
+                try:
+                    cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, "ai_api_key")
+                # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
+                except Exception as del_err:
+                    cfg.logger.debug(
+                        "Keyring ai_api_key deletion skipped: %s",
+                        cfg.DataSanitizer.sanitize_error(del_err),
+                        exc_info=True,
+                    )
                 try:
                     # D02-F01：与 legacy 密钥清理串行（加密 + 提交配置在同一临界区）。
                     with cfg.SecurityManager.credential_write_lock():
@@ -105,6 +116,12 @@ def save_llm_config(provider: str, model: str, base_url: str, api_key: str | Non
                 # NOTE(lazy): 加密/解密失败兜底(密钥变化/数据损坏). ceiling: SecurityManager 密钥未初始化或数据损坏. upgrade: 引入密钥迁移机制或显式提示用户重置.
                 except Exception as enc_err:
                     cfg.logger.error("Failed to encrypt ai_api_key: %s", cfg.DataSanitizer.sanitize_error(enc_err))
+                    return False
+            else:
+                # keyring 写入成功后清除磁盘残留密文：否则 purge_legacy_key_if_safe()
+                # 永远看到 ai_api_key 密文字段而不清理明文密钥文件，且 keyring 故障时
+                # 读路径会回落到过期密文（对齐 _store_secret 的 clear_config 语义）。
+                if not cfg.ConfigHandler.save_config({"ai_api_key": ""}):
                     return False
         elif not api_key and not os.environ.get(cfg.ENV_FALLBACK_MAP["ai_api_key"]):
             try:
