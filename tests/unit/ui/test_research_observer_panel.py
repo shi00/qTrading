@@ -1631,6 +1631,21 @@ def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
     assert toggled == [True]
 
 
+def test_panel_default_callbacks_and_session_model_text_are_safe() -> None:
+    from ui.views import research_observer_panel as panel_module
+
+    assert panel_module._ignore_text_pair("a", "b") is None
+    assert panel_module._ignore_optional_text(None) is None
+    assert panel_module._ignore_mode("discuss") is None
+    assert panel_module._ignore_decision("decision") is None
+    assert panel_module._ignore_three_texts("a", "b", "c") is None
+    assert panel_module._ignore_tab(1) is None
+    unavailable = panel_module._session_model_text(ResearchObserverState())
+    assert unavailable == I18n.get("agent_research_session_model_unavailable")
+    inherit = panel_module._session_model_text(ResearchObserverState(session_model_available=True))
+    assert inherit == I18n.get("agent_research_session_model_inherit")
+
+
 def test_skill_selection_renders_authorized_options_and_binds_toggle() -> None:
     toggled: list[tuple[str, str]] = []
     option = SkillOption(skill_id="skill-1", version="2", display_name="财报拆解")
