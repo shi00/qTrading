@@ -271,6 +271,38 @@ class TestDecisionActions:
             ]
         }
 
+    def test_user_choice_questions_are_structured_and_answerable(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {"header": "口径", "question": "用哪个口径？", "options": ["前复权", "不复权"]},
+                    {"header": "范围", "question": "包含哪些？", "options": ["A", "B", "C"], "multi_select": True},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        vm, service = _vm(facts=(_fact("d-main", decision_kind="user_choice", question_payload=payload),))
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-main")
+        assert item is not None
+        assert item.clarification_actionable is True
+        assert [question.header for question in item.questions] == ["口径", "范围"]
+        assert item.questions[1].options == ("A", "B", "C")
+
+        vm.set_decision_option("d-main", "口径", "不复权")
+        vm.set_decision_option("d-main", "范围", "A")
+        vm.set_decision_option("d-main", "范围", "C")
+        _run(vm.submit_answer("d-main"))
+
+        assert len(service.answer_calls) == 1
+        assert json.loads(service.answer_calls[0].answer_payload) == {
+            "answers": [
+                {"header": "口径", "selected": ["不复权"]},
+                {"header": "范围", "selected": ["A", "C"]},
+            ]
+        }
+
     def test_leaf_incomplete_questions_are_not_submitted(self) -> None:
         payload = json.dumps(
             {

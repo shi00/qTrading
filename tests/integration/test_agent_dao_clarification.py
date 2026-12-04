@@ -33,6 +33,7 @@ from core.agent_types import (
     AgentServiceError,
     BindActualInputRequest,
     ClarificationFact,
+    LeafQuestionSpec,
     Mode,
     Purpose,
     SaveAnswerRequest,
@@ -120,6 +121,7 @@ def _clarification_request(
     options: tuple[str, ...] = ("行业景气", "个股估值"),
     impact: str = "决定后续分析口径",
     expires_at: datetime | None = None,
+    questions: tuple[LeafQuestionSpec, ...] = (),
 ) -> SaveClarificationDecisionRequest:
     return SaveClarificationDecisionRequest(
         user_scope=_USER_SCOPE,
@@ -130,6 +132,7 @@ def _clarification_request(
         options=options,
         impact=impact,
         expires_at=_wire(expires_at or datetime.now(UTC) + timedelta(days=1)),
+        questions=questions,
     )
 
 
@@ -199,6 +202,64 @@ class TestSaveClarificationDecision:
         assert row.question_payload["question"] == "你关注行业景气还是个股估值？"
         assert row.question_payload["options"] == ["行业景气", "个股估值"]
         assert row.answer_schema["required"] == ["text"]
+        await dao.engine.dispose()  # type: ignore[union-attr]
+
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_structured_questions_preserve_options_and_compose_consumed_answer(
+        self, real_embedded_pg: ConnectionInfo
+    ) -> None:
+        """主回合多问澄清：逐题候选落库，结构化答复消费为可读多行文本。"""
+
+        dao = await _setup(real_embedded_pg.url)
+        receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
+        questions = (
+            LeafQuestionSpec("口径", "行业还是个股？", ("行业", "个股")),
+            LeafQuestionSpec("周期", "选哪些周期？", ("日线", "周线", "月线"), True),
+            LeafQuestionSpec("范围", "包含哪些板块？", ("主板", "创业板"), True),
+        )
+        fact = await dao.save_clarification_decision(
+            _clarification_request(receipt, question="三问", options=(), questions=questions)
+        )
+
+        async with dao.engine.connect() as conn:  # type: ignore[union-attr]
+            row = (
+                await conn.execute(
+                    sa.select(AgentDecision.question_payload, AgentDecision.answer_schema).where(
+                        AgentDecision.decision_id == fact.decision_id
+                    )
+                )
+            ).one()
+        assert row.question_payload["questions"][1] == {
+            "header": "周期",
+            "question": "选哪些周期？",
+            "options": ["日线", "周线", "月线"],
+            "multi_select": True,
+        }
+        assert "anyOf" in row.answer_schema
+
+        await dao.save_answer(
+            SaveAnswerRequest(
+                user_scope=_USER_SCOPE,
+                decision_id=fact.decision_id,
+                client_command_id="ans-structured",
+                expected_decision_revision=1,
+                expected_execution_id=receipt.execution_id,
+                expected_round_id=None,
+                answer_payload=json_doc(
+                    {
+                        "answers": [
+                            {"header": "口径", "selected": ["个股"]},
+                            {"header": "周期", "selected": ["日线", "月线"]},
+                            {"header": "范围", "custom_answer": "只看创业板"},
+                        ]
+                    }
+                ),
+            )
+        )
+        consumed = await dao.consume_clarification(user_scope=_USER_SCOPE, session_id=receipt.session_id)
+
+        assert [item.decision_id for item in consumed] == [fact.decision_id]
+        assert consumed[0].answer_text == "口径: 个股\n周期: 日线、月线\n范围: 只看创业板"
         await dao.engine.dispose()  # type: ignore[union-attr]
 
     @pytest.mark.asyncio(loop_scope="session")

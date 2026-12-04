@@ -55,6 +55,7 @@ from core.agent_types import (
     EventFact,
     EventKind,
     EventPayloadKind,
+    LeafQuestionSpec,
     MessageRole,
     Mode,
     PlanNodeSpec,
@@ -204,11 +205,16 @@ class LoopIdentity:
 
 @dataclass(frozen=True, slots=True)
 class ClarificationProposal:
-    """澄清提案：可读问题 + 候选选项 + 影响说明（选项可为空集）。"""
+    """澄清提案：可读问题 + 候选选项 + 影响说明 + 原生逐题结构（均可为空）。
+
+    ``questions`` 保留每个问题的 ``header`` / 正文 / 候选 / 是否多选；多问题场景
+    不再把候选压平成空集，UI 可逐题渲染可点选控件。
+    """
 
     text: str
     options: tuple[str, ...] = ()
     impact: str = ""
+    questions: tuple[LeafQuestionSpec, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.text, str) or not self.text.strip():
@@ -217,6 +223,10 @@ class ClarificationProposal:
             raise ValueError("clarification options must be a tuple of non-empty text")
         if not isinstance(self.impact, str):
             raise ValueError("clarification impact must be text")
+        if not isinstance(self.questions, tuple) or any(
+            not isinstance(item, LeafQuestionSpec) for item in self.questions
+        ):
+            raise ValueError("clarification questions must be a tuple of LeafQuestionSpec")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1315,6 +1325,7 @@ class MainTurnIntake:
                 options=options,
                 impact=impact,
                 expires_at=_clarification_expiry(),
+                questions=decision.questions,
             )
         )
         return fact.decision_id

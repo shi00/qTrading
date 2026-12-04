@@ -19,6 +19,7 @@ from core.agent_types import (
     AgentErrorCode,
     AgentServiceError,
     ClarificationAnswerFact,
+    LeafQuestionSpec,
     Mode,
     SourceKind,
     SourceVersionRef,
@@ -176,7 +177,11 @@ async def test_ask_user_deferred_projects_to_clarification_proposal() -> None:
     )
 
     assert result.state is LoopRunState.CLARIFIED
-    assert result.clarification == ClarificationProposal(text="口径: 关注行业还是个股？", options=("行业", "个股"))
+    assert result.clarification == ClarificationProposal(
+        text="口径: 关注行业还是个股？",
+        options=("行业", "个股"),
+        questions=(LeafQuestionSpec(header="口径", question="关注行业还是个股？", options=("行业", "个股")),),
+    )
 
 
 @pytest.mark.asyncio
@@ -209,6 +214,53 @@ async def test_multiple_questions_are_all_projected() -> None:
     assert result.clarification is not None
     assert result.clarification.text == "口径: 行业还是个股？\n周期: 日线还是周线？"
     assert result.clarification.options == ()
+    assert result.clarification.questions == (
+        LeafQuestionSpec(header="口径", question="行业还是个股？", options=("行业", "个股")),
+        LeafQuestionSpec(header="周期", question="日线还是周线？", options=("日线", "周线")),
+    )
+
+
+@pytest.mark.asyncio
+async def test_three_multi_select_questions_keep_every_option() -> None:
+    call = ToolCallPart(
+        tool_name="ask_user_question",
+        args={
+            "questions": [
+                {
+                    "header": "口径",
+                    "question": "行业还是个股？",
+                    "options": [{"label": "行业"}, {"label": "个股"}],
+                },
+                {
+                    "header": "周期",
+                    "question": "选哪些周期？",
+                    "options": [{"label": "日线"}, {"label": "周线"}, {"label": "月线"}],
+                    "multi_select": True,
+                },
+                {
+                    "header": "范围",
+                    "question": "包含哪些板块？",
+                    "options": [{"label": "主板"}, {"label": "创业板"}],
+                    "multi_select": True,
+                },
+            ]
+        },
+        tool_call_id="q3",
+    )
+    result = await run_governed_turn(
+        _request(),
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=_Invoker(DeferredToolRequests(calls=[call], _kinds={"q3": "question"})),
+    )
+
+    assert result.clarification is not None
+    assert result.clarification.options == ()
+    assert [question.header for question in result.clarification.questions] == ["口径", "周期", "范围"]
+    assert result.clarification.questions[1].options == ("日线", "周线", "月线")
+    assert result.clarification.questions[1].multi_select is True
+    assert result.clarification.questions[2].options == ("主板", "创业板")
+    assert result.clarification.questions[2].multi_select is True
 
 
 def test_read_tool_whitelist_is_enforced() -> None:
