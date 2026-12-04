@@ -15,8 +15,6 @@ from data.persistence.models import (
 )
 from data.sync.base import safe_error
 from utils.log_decorators import PerfThreshold, log_async_operation
-from utils.thread_pool import TaskType, ThreadPoolManager
-from utils.time_utils import get_now, to_utc_for_db
 
 from .base_dao import BaseDao, EngineDisposedError
 
@@ -330,27 +328,16 @@ class StockDao(BaseDao):
 
         删除谓词限定 ``TS_`` 前缀（Tushare 概念同步自有行），不再误删东财 ``EM_`` /
         涨停 ``LIMIT_`` 行；删除与新数据写入在同一事务内完成。
+        新数据经 ``_save_upsert``（``ON CONFLICT`` 主键 ``(ts_code, concept_id)``）
+        落库（R8），同一主键重复行由 UPSERT 合并，不再因裸 ``INSERT`` 抛唯一约束。
         LIKE 中的下划线经 ``\\_`` 转义并配合 ``ESCAPE '\\'``，避免 ``_`` 被当作单字符
         通配符把前缀匹配范围放大（否则 ``TS_%`` 会误匹配 ``TSX…`` 类非自有行）。
         """
         if df is None or df.empty:
             return 0
 
-        cols = get_model_columns(StockConcepts, exclude=set())
-        df = df.copy()
-        # T4 fix: 与 server_default=now() 保持 UTC 一致（S1-6 fix 模式），避免 tz-naive CST 与 DB 比较偏差 8 小时
-        df["updated_at"] = typing.cast(datetime.datetime, to_utc_for_db(get_now()))
-
-        params = await ThreadPoolManager().run_async(
-            TaskType.CPU, self._prepare_data_params, df, cols, "stock_concepts"
-        )
-
-        col_str = self._quote_columns(cols)
-        # review03-C7: 列名来自 ORM 元数据（_quote_columns），占位符编号为确定性整数，
-        # 普通拼接避免 f-string 拼 SQL 模式（列名非用户输入）。
-        placeholders = ",".join("$" + str(i + 1) for i in range(len(cols)))
-        sql_insert = "INSERT INTO stock_concepts (" + col_str + ") VALUES (" + placeholders + ")"
-
+        cols = get_model_columns(StockConcepts)
+        pk_columns = get_model_pk_columns(StockConcepts)
         # 仅删除 Tushare 自有行；下划线转义为字面量（ESCAPE '\'）
         ts_like_pattern = _literal_like_prefix(self.TS_CONCEPT_PREFIX)
 
@@ -362,11 +349,16 @@ class StockDao(BaseDao):
                     [ts_like_pattern],
                 )
 
-                # 2. Insert new data
-                if params:
-                    await conn.exec_driver_sql(sql_insert, params)
+                # 2. UPSERT new data in the same transaction (R8: 批量写入必须经 _save_upsert)
+                saved = await self._save_upsert(
+                    df,
+                    "stock_concepts",
+                    cols,
+                    pk_columns=pk_columns,
+                    conn=conn,
+                )
 
-            return len(params)  # type: ignore[untyped]
+            return saved
         except asyncio.CancelledError:
             logger.warning("[StockDao] Cancelled during overwrite_concepts.")
             raise
