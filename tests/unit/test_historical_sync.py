@@ -6,7 +6,12 @@ from unittest.mock import MagicMock, AsyncMock, PropertyMock, patch
 import pandas as pd
 
 from core.i18n import Message
-from data.constants import SYNC_RESULT_EMPTY, SYNC_RESULT_FETCH_FAILED
+from data.constants import (
+    SYNC_RESULT_EMPTY,
+    SYNC_RESULT_FETCH_FAILED,
+    SYNC_RESULT_SAVE_FAILED,
+    SYNC_RESULT_SKIPPED_PERMISSION,
+)
 from data.persistence.daos.base_dao import EngineDisposedError
 from data.sync.historical import HistoricalSyncStrategy
 from data.sync.base import SyncResult, SyncStatus
@@ -343,6 +348,81 @@ class TestHistoricalSyncNorthbound:
         strategy = HistoricalSyncStrategy(ctx)
         with pytest.raises(TimeoutError):
             await strategy.sync_northbound(datetime.date(2024, 6, 14))
+
+
+class TestHistoricalSyncNorthboundResultStatus:
+    """D03-05：north_result 必须携带 result_status，权限拒绝/失败不得伪装成功（R21）。"""
+
+    @staticmethod
+    def _north_status_call(ctx):
+        calls = [c for c in ctx.cache.sync_dao.update_sync_status.await_args_list if c.args[0] == "northbound_holding"]
+        assert calls, "应更新 northbound_holding 的 sync_status"
+        return calls[-1]
+
+    @pytest.mark.asyncio
+    async def test_permission_denied_marks_skipped_permission(self):
+        """权限拒绝（data_map=None 且不进 error_map）→ skipped_permission，不登记失败表。"""
+        from data.external.tushare_client import TushareAPIPermissionError
+
+        ctx = make_ctx()
+        ctx.api.get_hk_hold = AsyncMock(side_effect=TushareAPIPermissionError("hk_hold", "no permission"))
+        strategy = HistoricalSyncStrategy(ctx)
+        sr = SyncResult()
+        result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
+        assert result is True
+        call = self._north_status_call(ctx)
+        assert call.kwargs["status"] == "skipped_permission"
+        assert call.kwargs["last_result_status"] == SYNC_RESULT_SKIPPED_PERMISSION
+        # 权限不可用仅降级，不计入可选表失败清单，也不得登记为合法空。
+        assert "northbound_holding" not in sr.failed_optional_tables
+        assert "northbound_holding" not in [c.args[0] for c in ctx.cache.sync_dao.mark_empty_days.await_args_list]
+
+    @pytest.mark.asyncio
+    async def test_fetch_failed_marks_fetch_failed_and_registers_optional(self):
+        """取数异常 → fetch_failed，且登记到 failed_optional_tables（不伪装成功空）。"""
+        ctx = make_ctx()
+        ctx.api.get_hk_hold = AsyncMock(side_effect=RuntimeError("north fetch failed"))
+        strategy = HistoricalSyncStrategy(ctx)
+        sr = SyncResult()
+        result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
+        assert result is True
+        call = self._north_status_call(ctx)
+        assert call.kwargs["status"] == "fetch_failed"
+        assert call.kwargs["last_result_status"] == SYNC_RESULT_FETCH_FAILED
+        assert "northbound_holding" in sr.failed_optional_tables
+        assert "northbound_holding" not in [c.args[0] for c in ctx.cache.sync_dao.mark_empty_days.await_args_list]
+
+    @pytest.mark.asyncio
+    async def test_save_exception_marks_save_failed_and_registers_optional(self):
+        """落库异常 → save_failed（而非 fetch_failed），且登记到 failed_optional_tables。"""
+        ctx = make_ctx()
+        ctx.api.get_hk_hold = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20240614"]})
+        )
+        ctx.cache.quote_dao.save_northbound = AsyncMock(side_effect=RuntimeError("north save failed"))
+        strategy = HistoricalSyncStrategy(ctx)
+        sr = SyncResult()
+        result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
+        assert result is True
+        call = self._north_status_call(ctx)
+        assert call.kwargs["status"] == "save_failed"
+        assert call.kwargs["last_result_status"] == SYNC_RESULT_SAVE_FAILED
+        assert "northbound_holding" in sr.failed_optional_tables
+
+    @pytest.mark.asyncio
+    async def test_save_none_does_not_fall_back_to_fetched(self):
+        """CRITICAL-02：save_northbound 返回 None（未知）时不回退为 len(df) 计入落库行数。"""
+        ctx = make_ctx()
+        ctx.api.get_hk_hold = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20240614"]})
+        )
+        ctx.cache.quote_dao.save_northbound = AsyncMock(return_value=None)
+        strategy = HistoricalSyncStrategy(ctx)
+        sr = SyncResult()
+        result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
+        assert result is True
+        # saved 未知不计入 rows_written；回退为 len(df)=1 会让计数变为 21。
+        assert sr.rows_written == 20
 
 
 class TestHistoricalSyncCancel:
