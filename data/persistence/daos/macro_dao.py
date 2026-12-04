@@ -66,6 +66,22 @@ def _build_macro_economy_latest_stmt(as_of_date: datetime.date | None = None) ->
     return sa.union(monthly_stmt.subquery().select(), gdp_stmt.subquery().select()).limit(2)
 
 
+def _build_macro_monthly_latest_stmt() -> sa.Select:
+    """构造月度指标（m2/cpi/ppi）各自最新 period 的聚合查询（D03-09）。
+
+    ``macro_economy`` 同表混存月度行与季度 GDP 行。全表 ``MAX(period)`` 会被
+    季度 GDP 行或领先发布的单一月度指标（如 M2 先于 CPI/PPI）推进，使滞后指标的
+    续传窗口被永久跳过（R22）。此处按列非空（合法 0 值不算缺失，仅 NULL 视为
+    缺口）分别取 ``MAX(period)``，仅含 GDP 的季度行不会影响任何月度水位。
+    """
+    t = MacroEconomy.__table__
+    return sa.select(
+        sa.func.max(sa.case((t.c.m2.is_not(None), t.c.period), else_=None)).label("m2"),
+        sa.func.max(sa.case((t.c.cpi.is_not(None), t.c.period), else_=None)).label("cpi"),
+        sa.func.max(sa.case((t.c.ppi.is_not(None), t.c.period), else_=None)).label("ppi"),
+    )
+
+
 class MacroDao(BaseDao):
     """DAO for Macroeconomic data (M2, CPI, PPI) and Interbank Rates (Shibor)."""
 
@@ -133,6 +149,42 @@ class MacroDao(BaseDao):
         df = await self._read_db("SELECT MAX(period) as max_date FROM macro_economy")
         if not df.empty and df.iloc[0]["max_date"]:
             return df.iloc[0]["max_date"]
+        return None
+
+    async def get_macro_monthly_latest_dates(self) -> dict[str, datetime.date | None]:
+        """返回 m2/cpi/ppi 各自的最新月度 period（无数据为 None，D03-09）。
+
+        与全表 ``MAX(period)`` 不同：季度 GDP 行或领先发布的单一指标不会推进
+        其他指标的水位，滞后指标仍能从自身缺口续传（R22）。
+        """
+        df = await self._read_db_select(_build_macro_monthly_latest_stmt())
+        latest: dict[str, datetime.date | None] = {"m2": None, "cpi": None, "ppi": None}
+        if df is None or df.empty:
+            return latest
+        row = df.iloc[0]
+        for key in latest:
+            value = row.get(key)
+            if value is None or pd.isna(value):
+                continue
+            latest[key] = value.date() if isinstance(value, datetime.datetime) else value
+        return latest
+
+    async def get_lpr_latest_date(self) -> datetime.date | None:
+        """返回 ``lpr_1y`` 非空的最新 record_date（D03-09）。
+
+        LPR 与 Shibor 同表，但 Shibor 落库会把全表 ``MAX(record_date)`` 推至
+        最新交易日。为 LPR 建立独立水位后，瞬时失败不会导致 LPR 永久漏数（R22）。
+        """
+        t = ShiborDaily.__table__
+        stmt = sa.select(sa.func.max(t.c.record_date)).where(t.c.lpr_1y.is_not(None))
+        df = await self._read_db_select(stmt)
+        if df is None or df.empty:
+            return None
+        value = df.iloc[0, 0]
+        if isinstance(value, datetime.datetime):
+            return value.date()
+        if isinstance(value, datetime.date):
+            return value
         return None
 
     async def get_gdp_periods(

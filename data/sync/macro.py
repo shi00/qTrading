@@ -283,16 +283,23 @@ class MacroSyncStrategy(ISyncStrategy):
         Merging in-memory avoids INSERT OR REPLACE wiping other columns.
         """
         try:
-            latest = await self.dao.get_macro_latest_date()
-            start_m = _period_to_yyyymm(latest)
+            # D03-09：月度指标按自身列非空水位续传（R22）。全表 MAX(period) 会被
+            # 季度 GDP 行或领先发布的单一指标（如 M2 先于 CPI/PPI）推进，导致滞后
+            # 指标窗口被永久跳过；此处 m2/cpi/ppi 各自使用独立起点。
+            monthly_latest = await self.dao.get_macro_monthly_latest_dates()
+            start_m_by_api = {
+                "cn_m": _period_to_yyyymm(monthly_latest.get("m2")),
+                "cn_cpi": _period_to_yyyymm(monthly_latest.get("cpi")),
+                "cn_ppi": _period_to_yyyymm(monthly_latest.get("ppi")),
+            }
 
-            df_m2 = await self.context.api.get_macro_data("cn_m", start_m=start_m)
+            df_m2 = await self.context.api.get_macro_data("cn_m", start_m=start_m_by_api["cn_m"])
             if self._check_cancelled(result):
                 return
-            df_cpi = await self.context.api.get_macro_data("cn_cpi", start_m=start_m)
+            df_cpi = await self.context.api.get_macro_data("cn_cpi", start_m=start_m_by_api["cn_cpi"])
             if self._check_cancelled(result):
                 return
-            df_ppi = await self.context.api.get_macro_data("cn_ppi", start_m=start_m)
+            df_ppi = await self.context.api.get_macro_data("cn_ppi", start_m=start_m_by_api["cn_ppi"])
             if self._check_cancelled(result):
                 return
 
@@ -560,23 +567,19 @@ class MacroSyncStrategy(ISyncStrategy):
     @log_async_operation(threshold_ms=PerfThreshold.DB_BULK_IO)
     async def _sync_shibor_daily(self, result: typing.Any):
         try:
+            # D03-09：Shibor 与 LPR 使用独立水位（R22）。LPR 同存于 shibor_daily，
+            # 但 Shibor 落库会把全表 MAX(record_date) 推至最新交易日；若 LPR 复用
+            # 该水位，瞬时失败会造成 LPR 永久漏数。LPR 仅以 lpr_1y 非空行计数。
             latest = await self.dao.get_shibor_latest_date()
+            lpr_latest = await self.dao.get_lpr_latest_date()
             today = await self._get_effective_trade_date()
 
-            if not latest:
-                from utils.config_handler import ConfigHandler
+            initial_start: datetime.date | None = None
+            if not latest or not lpr_latest:
+                initial_start = await self._initial_sync_start(today)
 
-                years = ConfigHandler.get_init_history_years()
-                rough_start_date = today - datetime.timedelta(days=int(250 * years * 2.0))
-                all_dates = await self.context.processor.trade_calendar.get_trade_dates(  # type: ignore[union-attr]
-                    start_date=rough_start_date,
-                    end_date=today,
-                )
-                start_date = (
-                    all_dates[-(250 * years)]
-                    if len(all_dates) >= (250 * years)
-                    else (all_dates[0] if all_dates else (today - datetime.timedelta(days=365 * years)))
-                )
+            if not latest:
+                start_date = initial_start or (today - datetime.timedelta(days=_SHIBOR_FALLBACK_LOOKBACK_DAYS))
             else:
                 try:
                     last_dt = parse_date(latest)
@@ -588,40 +591,67 @@ class MacroSyncStrategy(ISyncStrategy):
                     )
                     start_date = today - datetime.timedelta(days=_SHIBOR_FALLBACK_LOOKBACK_DAYS)
 
-            if start_date > today:
-                logger.debug("[MacroSync] Shibor already up to date.")
+            if not lpr_latest:
+                lpr_start_date = initial_start or (today - datetime.timedelta(days=_SHIBOR_FALLBACK_LOOKBACK_DAYS))
+            else:
+                try:
+                    lpr_last_dt = parse_date(lpr_latest)
+                    lpr_start_date = lpr_last_dt.date() + datetime.timedelta(days=_SHIBOR_RESUME_OFFSET_DAYS)
+                except ValueError:
+                    logger.warning(
+                        "[MacroSync] Invalid LPR latest date '%s', fallback to 1 year.",
+                        lpr_latest,
+                    )
+                    lpr_start_date = today - datetime.timedelta(days=_SHIBOR_FALLBACK_LOOKBACK_DAYS)
+
+            # 任一数据集仍有缺口即继续；Shibor 已补齐但 LPR 落后时不得提前返回，
+            # 否则独立 LPR 水位无法补拉。
+            if start_date > today and lpr_start_date > today:
+                logger.debug("[MacroSync] Shibor and LPR already up to date.")
                 return
 
-            start_str = start_date.strftime("%Y%m%d") if hasattr(start_date, "strftime") else str(start_date)
             end_str = today.strftime("%Y%m%d") if hasattr(today, "strftime") else str(today)
-            df = await self.context.api.get_shibor(
-                start_date=start_str,
-                end_date=end_str,
-            )
-            if self._check_cancelled(result):
-                return
 
-            # Phase 3G §4.3.4：同时拉取 LPR 数据，按 date 合并到同一 df 后入库
-            # LPR 权限不足时降级为仅同步 shibor（与 shibor 同档位 points_120，通常一并可用）
-            lpr_df: pd.DataFrame | None = None
-            try:
-                lpr_df = await self.context.api.get_shibor_lpr(
+            df = None
+            if start_date <= today:
+                start_str = start_date.strftime("%Y%m%d") if hasattr(start_date, "strftime") else str(start_date)
+                df = await self.context.api.get_shibor(
                     start_date=start_str,
                     end_date=end_str,
                 )
-            except TushareAPIPermissionError:
-                logger.warning("[MacroSync] Shibor | ⛔ Permission denied for shibor_lpr API")
-            except Exception as lpr_err:
-                severity = classify_severity(lpr_err, context="general")
-                log_classified(
-                    logger,
-                    lpr_err,
-                    "general",
-                    "[MacroSync] Shibor | LPR fetch failed, continuing with shibor only (%s): %s",
-                    exc_info=True,
+                if self._check_cancelled(result):
+                    return
+
+            # Phase 3G §4.3.4：LPR 按自身水位独立拉取后独立入库。
+            # 权限不足时降级为仅同步 shibor（与 shibor 同档位 points_120，通常一并可用）。
+            lpr_df: pd.DataFrame | None = None
+            if lpr_start_date <= today:
+                lpr_start_str = (
+                    lpr_start_date.strftime("%Y%m%d") if hasattr(lpr_start_date, "strftime") else str(lpr_start_date)
                 )
-                if severity == "system":
-                    raise
+                try:
+                    lpr_df = await self.context.api.get_shibor_lpr(
+                        start_date=lpr_start_str,
+                        end_date=end_str,
+                    )
+                except TushareAPIPermissionError:
+                    # 权限不足属既有降级语义，不计入错误、不标记 partial
+                    logger.warning("[MacroSync] Shibor | ⛔ Permission denied for shibor_lpr API")
+                except Exception as lpr_err:
+                    severity = classify_severity(lpr_err, context="general")
+                    log_classified(
+                        logger,
+                        lpr_err,
+                        "general",
+                        "[MacroSync] Shibor | LPR fetch failed (%s): %s",
+                        exc_info=True,
+                    )
+                    if severity == "system":
+                        raise
+                    # D03-09：LPR 漏数必须如实标记 partial；独立水位未推进，下轮仍会补拉。
+                    result.errors.append(f"Shibor LPR: {safe_error(lpr_err)}")
+                    if result.status not in ("failed", "cancelled"):
+                        result.status = SyncStatus.PARTIAL.value
 
             if self._check_cancelled(result):
                 return
@@ -687,6 +717,22 @@ class MacroSyncStrategy(ISyncStrategy):
             # 避免「有错误但 status=success」误导消费方（对齐 _sync_index_weights 循环分支）。
             if result.status not in ("failed", "cancelled"):
                 result.status = SyncStatus.PARTIAL.value
+
+    async def _initial_sync_start(self, today: datetime.date) -> datetime.date:
+        """无水位时（Shibor 或 LPR 首跑）的历史窗口起点，沿用原 Shibor 建仓逻辑。"""
+        from utils.config_handler import ConfigHandler
+
+        years = ConfigHandler.get_init_history_years()
+        rough_start_date = today - datetime.timedelta(days=int(250 * years * 2.0))
+        all_dates = await self.context.processor.trade_calendar.get_trade_dates(  # type: ignore[union-attr]
+            start_date=rough_start_date,
+            end_date=today,
+        )
+        return (
+            all_dates[-(250 * years)]
+            if len(all_dates) >= (250 * years)
+            else (all_dates[0] if all_dates else (today - datetime.timedelta(days=365 * years)))
+        )
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_BULK_IO)
     async def _sync_index_weights(self, result: typing.Any):
