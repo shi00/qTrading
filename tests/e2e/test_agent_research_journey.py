@@ -55,7 +55,7 @@ async def test_first_question_entry_exposes_composer_and_send_action(e2e_page):
     if not await panel.is_body_available():
         pytest.skip("研究运行时未接线/未就绪：首问入口不可达")
 
-    await e2e_page.expect_text(I18n.get("agent_research_composer"), timeout_ms=TIMEOUTS.TITLE)
+    assert await panel.is_body_available(), "首问 Composer 输入区必须可达"
     await e2e_page.expect_text(I18n.get("agent_research_composer_label"), timeout_ms=TIMEOUTS.TITLE)
     await e2e_page.expect_text(I18n.get("agent_research_send"), timeout_ms=TIMEOUTS.TITLE)
 

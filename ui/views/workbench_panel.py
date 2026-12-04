@@ -37,7 +37,7 @@ from ui.viewmodels.research_workbench_view_model import (
 )
 from ui.views.workbench_command_menu import build_command_reference_menu
 
-PANEL_WIDTH = 380
+PANEL_WIDTH = 440
 
 
 def _noop_text(_value: str) -> None:
@@ -212,6 +212,7 @@ def WorkbenchPanel(
     state: ResearchObserverState,
     workbench_state: ResearchWorkbenchState,
     *,
+    width: int = PANEL_WIDTH,
     on_close: Callable[[], None] = _noop,
     on_perspective: Callable[[str], None] = _noop_text,
     on_overview_query: Callable[[str], None] = _noop_text,
@@ -252,7 +253,7 @@ def WorkbenchPanel(
     )
     return ft.Container(
         content=ft.Column([header, ft.Divider(height=1, color=AppColors.BORDER), body], spacing=AppStyles.SPACING_SM),
-        width=PANEL_WIDTH,
+        width=width,
         padding=AppStyles.SPACING_SM,
         bgcolor=AppColors.SURFACE,
         border=ft.Border(left=ft.BorderSide(1, AppColors.BORDER)),

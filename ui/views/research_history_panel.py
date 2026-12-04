@@ -25,7 +25,7 @@ from ui.viewmodels.research_observer_view_model import (
 )
 from ui.views.research_observer_widgets import error_text, hint_text, section_card, section_title
 
-PANEL_WIDTH = 400
+PANEL_WIDTH = 440
 
 _SCOPE_LABEL_KEYS = {
     "all": "agent_research_history_scope_all",
@@ -292,6 +292,7 @@ def _build_stop_source_card(
 def build_history_panel(
     state: ResearchObserverState,
     *,
+    width: int = PANEL_WIDTH,
     on_close: Callable[[], None],
     on_query_text: Callable[[str], None],
     on_scope_filter: Callable[[str], None],
@@ -334,7 +335,7 @@ def build_history_panel(
         rows.append(_build_usage_card(state, on_refresh_usage=on_refresh_usage))
         return ft.Container(
             content=ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO),
-            width=PANEL_WIDTH,
+            width=width,
             padding=AppStyles.SPACING_SM,
             bgcolor=AppColors.SURFACE,
             border=ft.Border(left=ft.BorderSide(1, AppColors.BORDER)),
@@ -428,7 +429,7 @@ def build_history_panel(
     )
     return ft.Container(
         content=ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO),
-        width=PANEL_WIDTH,
+        width=width,
         padding=AppStyles.SPACING_SM,
         bgcolor=AppColors.SURFACE,
         border=ft.Border(left=ft.BorderSide(1, AppColors.BORDER)),
@@ -439,6 +440,7 @@ def build_history_panel(
 def ResearchHistoryPanel(
     state: ResearchObserverState,
     *,
+    width: int = PANEL_WIDTH,
     on_close: Callable[[], None],
     on_query_text: Callable[[str], None],
     on_scope_filter: Callable[[str], None],
@@ -458,6 +460,7 @@ def ResearchHistoryPanel(
 
     return build_history_panel(
         state,
+        width=width,
         on_close=on_close,
         on_query_text=on_query_text,
         on_scope_filter=on_scope_filter,

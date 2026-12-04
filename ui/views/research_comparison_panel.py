@@ -383,6 +383,7 @@ def _build_actions(
 def ResearchComparisonPanel(
     state: ResearchComparisonState,
     *,
+    width: int = PANEL_WIDTH,
     on_close: Callable[[], None],
     on_lane: Callable[[str, str | None], None],
     on_text: Callable[[str], None],
@@ -405,7 +406,7 @@ def ResearchComparisonPanel(
                 color=AppColors.TEXT_HINT,
             )
         )
-        return _panel_container(rows)
+        return _panel_container(rows, width=width)
 
     rows.append(
         _build_composer(
@@ -444,13 +445,13 @@ def ResearchComparisonPanel(
         rows.append(_build_actions(state, on_refresh=on_refresh, on_stop=on_stop, on_mcp_disconnect=on_mcp_disconnect))
     else:
         rows.append(_caption(I18n.get("agent_comparison_no_group")))
-    return _panel_container(rows)
+    return _panel_container(rows, width=width)
 
 
-def _panel_container(rows: list[ft.Control]) -> ft.Container:
+def _panel_container(rows: list[ft.Control], *, width: int = PANEL_WIDTH) -> ft.Container:
     return ft.Container(
         content=ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO),
-        width=PANEL_WIDTH,
+        width=width,
         padding=AppStyles.SPACING_SM,
         bgcolor=AppColors.SURFACE,
         border=ft.Border(left=ft.BorderSide(1, AppColors.BORDER)),

@@ -1152,8 +1152,18 @@ class ResearchPanelPage:
         await self.page.expect_text_gone(I18n.get("agent_research_title"), timeout_ms=timeout_ms)
 
     async def is_body_available(self) -> bool:
-        """面板主体是否可用（首问区渲染 vs 仅渲染不可用原因）。"""
-        return await self.page.has_text(I18n.get("agent_research_composer"))
+        """面板主体是否可用（Composer 输入区渲染 vs 仅渲染不可用原因）。
+
+        F-09 三段式后 Composer 固定于底部、不再渲染「开始研究」小节标题；
+        以实际输入控件（textarea/input aria-label）为可用性判据，比标题文案更贴近能力契约。
+        """
+
+        try:
+            await self.page.expect_text(I18n.get("agent_research_send"), timeout_ms=TIMEOUTS.TITLE)
+            return True
+        except AssertionError:
+            pass
+        return await self.page.has_text(I18n.get("agent_research_composer_label"))
 
     def _composer_field(self):
         """首问输入框（multiline TextField 渲染为 textarea；兼容 input 语义节点）。"""
