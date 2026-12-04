@@ -800,10 +800,27 @@ class MacroSyncStrategy(ISyncStrategy):
                     )
 
                     if df is not None and not df.empty:
-                        count = await self.context.cache.market_dao.save_index_weights(df)
-                        if count:
-                            iw_saved += count
-                            result.added += count
+                        if df.attrs.get("truncated") is True:
+                            # D03-01：index_weight 的续传水位取自该指数已落库的
+                            # MAX(trade_date)（get_latest_index_weight_dates）。截断结果只含
+                            # 最新若干页（接口倒序），落库会把水位推进到截断点，使更早历史
+                            # 永久无法补齐（R24）。故截断时不落库、记失败，per-index MAX 停在
+                            # 上一完整区间，下轮从缺口起点重拉。
+                            logger.warning(
+                                "[MacroSync] IndexWeight | %s 分页结果被截断（窗口 %s~%s），"
+                                "为免水位越过缺口本轮放弃落库，记失败待下轮重拉。",
+                                idx_code,
+                                start_str,
+                                end_str,
+                            )
+                            failed_indices.append(idx_code)
+                            result.status = SyncStatus.PARTIAL.value
+                            result.errors.append(f"index_code={idx_code}: paginated result truncated")
+                        else:
+                            count = await self.context.cache.market_dao.save_index_weights(df)
+                            if count:
+                                iw_saved += count
+                                result.added += count
                 except EngineDisposedError:
                     raise
                 except TushareAPIPermissionError:

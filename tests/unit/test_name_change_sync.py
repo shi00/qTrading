@@ -92,6 +92,22 @@ class TestNameChangeSyncRun:
         strategy.dao.save_stock_name_history.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_truncated_marks_partial_without_success_watermark(self):
+        """D03-01：分页截断时落库已抓部分，但记 partial 且不写 success 水位（R22/R24）。"""
+        strategy = _make_strategy()
+        df = _make_name_df()
+        df.attrs["truncated"] = True
+        strategy.context.api.get_namechange = AsyncMock(return_value=df)
+
+        result = await strategy._run_impl()
+
+        strategy.dao.save_stock_name_history.assert_awaited_once()
+        assert result.status == SyncStatus.PARTIAL.value
+        assert any("truncated" in e for e in result.errors)
+        call = strategy.context.cache.sync_dao.update_sync_status.call_args
+        assert call.kwargs.get("status") == "partial"
+
+    @pytest.mark.asyncio
     async def test_cancelled_before_fetch_returns(self):
         """_check_cancelled 在拉取前为 True 时直接返回 result。"""
         strategy = _make_strategy()
