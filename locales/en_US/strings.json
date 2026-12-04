@@ -1045,6 +1045,7 @@
     "agent_research_progress_next_wait": "Wait for the execution result",
     "agent_research_progress_next_idle": "Ask a follow-up or start a new round",
     "agent_research_stream": "Live output",
+    "agent_research_stream_tool_active_fmt": "Calling tool: {tool}",
     "agent_research_stream_no_model_text": "No model text received yet (placeholder only)",
     "agent_research_stream_synthetic_badge": "Contains system-synthesized placeholder text, not a model conclusion",
     "agent_research_observation_back": "Back one level",

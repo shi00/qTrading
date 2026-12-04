@@ -1029,6 +1029,30 @@ class TestLeafDeadlineAndPublicEvents:
         assert [event.text_delta for event in seen if event.kind == "text_delta"] == ["新尝试"]
         assert [event.sequence for event in seen] == [1, 2]
 
+    async def test_newer_attempt_emits_reset_with_session_routing(self, _fake_agent: type[_FakeAgent]) -> None:
+        """F-02：旧尝试先到、新尝试后到时必须先发 reset，且事件携带会话路由事实。"""
+
+        from pydantic_ai.messages import ModelResponseOrigin
+
+        old = ModelResponseOrigin(run_id="run-1", run_step=0, attempt=1)
+        new = ModelResponseOrigin(run_id="run-1", run_step=0, attempt=2)
+        _fake_agent.handler_events = [
+            PartStartEvent(index=0, part=TextPart(content="旧尝试"), origin=old),
+            PartStartEvent(index=0, part=TextPart(content="新尝试"), origin=new),
+            FinalResultEvent(tool_name=None, tool_call_id=None, origin=new),
+        ]
+        seen: list[Any] = []
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), on_event=seen.append)
+
+        assert outcome.state == "complete"
+        assert [event.kind for event in seen] == ["text_delta", "reset", "text_delta", "finish"]
+        reset = seen[1]
+        assert reset.session_id == "session-1"
+        assert reset.execution_id == "execution-1"
+        assert reset.node_id == "n1"
+        assert seen[2].text_delta == "新尝试"
+
 
 class TestBuildLeafAgentRunner:
     async def test_runner_without_dao_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:

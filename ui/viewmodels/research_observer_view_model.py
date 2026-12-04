@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -90,6 +91,8 @@ if TYPE_CHECKING:
 #: 桌面单用户域（与 app.agent_wiring 的默认 user_scope 保持一致；UI 层不 import app）。
 LOCAL_DESKTOP_USER_SCOPE = "local-desktop"
 
+logger = logging.getLogger(__name__)
+
 #: 只有「用户选择/澄清」类决定允许经本观察层作答；授权类决定必须走专用界面。
 _ANSWERABLE_DECISION_KINDS = frozenset({"user_choice", LEAF_CLARIFICATION_DECISION_KIND})
 
@@ -130,6 +133,8 @@ SESSION_MODEL_SOURCE_DEFAULT: Final[str] = "agent_research_session_model_source_
 SESSION_MODEL_UNAVAILABLE_KEY: Final[str] = "agent_research_session_model_unavailable"
 #: 精确导航目标在读取期间被更新的最大重读次数（超过则如实报码，不落过期会话）。
 _REFRESH_TARGET_ATTEMPTS: Final[int] = 3
+#: F-02 流展示合并窗口：单 token 不触发整树重绘（一批最多约 20 次/秒）。
+_STREAM_FLUSH_SECONDS: Final[float] = 0.05
 
 # --- 研究资料（添加资料 / 已读未读 / 三类时点 / 草稿转入既有研究） ---
 
@@ -1111,6 +1116,8 @@ class ResearchObserverState:
     stream_fragments: tuple[StreamedTextFragment, ...] = ()
     stream_text: str = ""
     stream_synthetic_visible: bool = False
+    #: 当前正在调用的工具名（F-02 仅展示；工具返回/回合结束即清空，不伪造调用事实）。
+    stream_tool_name: str | None = None
     #: 返焦/重连权威核对水位（0 表示尚未核对）；持久事件为权威，内存增量不得替代。
     authoritative_seq: int = 0
     last_catch_up_error_code: str | None = None
@@ -2650,6 +2657,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         cleanup_unavailable_reason: str | None = None,
         session_models: SessionModelStore | None = None,
         role_model_resolver: Callable[[str], str | None] | None = None,
+        stream_hub: Any | None = None,
     ) -> None:
         self._service = service
         self._user_scope = user_scope
@@ -2661,6 +2669,15 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         self._session_models = session_models
         #: 角色覆盖连接解析（默认 None → 不可能出现「角色继承」来源）。
         self._role_model_resolver = role_model_resolver
+        #: 会话级流展示通道（F-02；缺省 None → 不订阅、不建后台任务，行为与之前一致）。
+        self._stream_hub = stream_hub
+        #: 流展示订阅任务/订阅键（``None`` 键 = 新会话待采纳的全会话订阅）。
+        self._stream_subscription: Any | None = None
+        self._stream_task: asyncio.Task[None] | None = None
+        self._stream_loop: asyncio.AbstractEventLoop | None = None
+        self._stream_watch_started = False
+        self._stream_watch_key: str | None = None
+        self._stream_adopted_session: str | None = None
         #: 既有模型连接目录（缺省按 ``ModelConfigurationService`` 只读快照；UI 不 import app）。
         self._model_catalog = model_catalog if model_catalog is not None else _default_model_catalog()
         #: 正文 token 计数（可注入替身；生产按 litellm tokenizer，经 CPU 池执行）。
@@ -2746,6 +2763,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 if self._preferred_session_id is not None and self._preferred_session_id != chosen:
                     continue  # 读取期间目标已更新：以最新目标重读，不落过期会话
                 self._apply_session_read(chosen, read, overview=overview, overview_error=overview_error)
+                # F-02：活跃会话打开即订阅会话流展示通道（切会话时替换旧订阅）。
+                self._start_stream_watch(chosen)
                 # 会话级模型选择是只读附加读面：读取失败只标注错误，不清会话快照（R21）。
                 await self.load_session_model(chosen)
                 if self._preferred_session_id == chosen:
@@ -3962,6 +3981,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
     def _clear_session_state(self, read_moment: str | None) -> None:
         """无任何会话时的空状态（如实无研究，不保留上一会话残影）。"""
 
+        self._stop_stream_watch()
         self._raw_executions = ()
         self._raw_messages = ()
         self._raw_artifacts = ()
@@ -4013,6 +4033,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             stream_fragments=(),
             stream_text="",
             stream_synthetic_visible=False,
+            stream_tool_name=None,
             authoritative_seq=0,
             last_catch_up_error_code=None,
             progress=_UNKNOWN_PROGRESS,
@@ -4235,6 +4256,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             stream_fragments=(),
             stream_text="",
             stream_synthetic_visible=False,
+            stream_tool_name=None,
             progress=_progress_summary(
                 session_known=True,
                 executions=self._raw_executions,
@@ -4362,6 +4384,10 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             project_stream_text_fragment,
         )
 
+        if getattr(event, "kind", None) == "reset":
+            # 2.77.0 attempt 取代：旧尝试分片必须整体清空，避免与新分片混排。
+            self.reset_stream()
+            return
         fragment = project_stream_text_fragment(
             event,
             source=STREAM_SOURCE_SYNTHETIC if synthetic else STREAM_SOURCE_MODEL,
@@ -4400,28 +4426,221 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
     def _merge_stream_fragment(self, fragment: StreamedTextFragment) -> None:
         """按序号幂等合并（重复序号覆盖为同一片段，乱序按序插入）。"""
 
+        self._set_state(**self._stream_merge_changes(fragment))
+
+    def _stream_merge_changes(self, fragment: StreamedTextFragment) -> dict[str, Any]:
+        """计算并合并片段后的 state 变更（供单片段与 50ms 批合并共用一次通知）。"""
+
         # N01：惰性导入，避免 UI 模块导入期拉入 ``services.agent_service`` 重依赖。
         from services.agent_service.model import STREAM_SOURCE_MODEL
 
         fragments = [item for item in self._state.stream_fragments if item.sequence != fragment.sequence]
         fragments.append(fragment)
         fragments.sort(key=lambda item: item.sequence)
-        self._set_state(
-            stream_fragments=tuple(fragments),
-            stream_text="".join(item.text for item in fragments if item.source == STREAM_SOURCE_MODEL),
-            stream_synthetic_visible=any(item.synthetic for item in fragments),
+        return {
+            "stream_fragments": tuple(fragments),
+            "stream_text": "".join(item.text for item in fragments if item.source == STREAM_SOURCE_MODEL),
+            "stream_synthetic_visible": any(item.synthetic for item in fragments),
             **self._progress_changes(streaming=True),
-        )
+        }
 
     def reset_stream(self) -> None:
-        """清空内存增量片段（断线/切会话；不影响持久化消息与执行）。"""
+        """清空内存增量片段（断线/切会话/attempt 取代；不影响持久化消息与执行）。"""
 
         self._set_state(
             stream_fragments=(),
             stream_text="",
             stream_synthetic_visible=False,
+            stream_tool_name=None,
             **self._progress_changes(streaming=False),
         )
+
+    # ------------------------------------------------------------------
+    # F-02：会话流展示通道订阅（50ms 批合并；仅展示，不落库）
+    # ------------------------------------------------------------------
+
+    def _start_stream_watch(self, session_id: str | None) -> None:
+        """订阅会话流（``None`` = 新会话待采纳的全会话订阅）；未接线时零副作用。"""
+
+        hub = self._stream_hub
+        if hub is None:
+            return
+        if self._stream_watch_started and self._stream_watch_key == session_id:
+            return
+        self._stop_stream_watch()
+        try:
+            subscription = hub.subscribe(session_id)
+        except Exception as e:  # 展示通道故障不得影响受理/读取（只记录类型名）
+            logger.warning("[ResearchObserverVM] stream hub subscribe failed: %s", type(e).__name__)
+            return
+        self._stream_subscription = subscription
+        self._stream_watch_key = session_id
+        self._stream_adopted_session = None
+        self._stream_watch_started = True
+        self._stream_loop = asyncio.get_running_loop()
+        try:
+            self._stream_task = asyncio.create_task(self._consume_stream(subscription))
+        except RuntimeError:  # 无运行循环（同步测试/关闭中）：不建任务，不伪造订阅
+            self._stream_watch_started = False
+            self._stream_subscription = None
+            self._stream_loop = None
+            subscription.close()
+
+    def _stop_stream_watch(self) -> None:
+        """停止当前订阅（幂等；取消任务并向 Hub 注销）。"""
+
+        task = self._stream_task
+        subscription = self._stream_subscription
+        loop = self._stream_loop
+        self._stream_task = None
+        self._stream_subscription = None
+        self._stream_loop = None
+        self._stream_watch_started = False
+        self._stream_adopted_session = None
+        if task is not None:
+            self._cancel_stream_task(task, loop if loop is not None else self._get_loop_or_none())
+        if subscription is not None:
+            try:
+                subscription.close()
+            except Exception as e:  # 注销失败不影响关闭流程（幂等 close）
+                logger.warning("[ResearchObserverVM] stream unsubscribe failed: %s", type(e).__name__)
+
+    @staticmethod
+    def _cancel_stream_task(task: asyncio.Task[None], loop: asyncio.AbstractEventLoop | None) -> None:
+        if task.done():
+            return
+        try:
+            if loop is not None and not loop.is_closed():
+                loop.call_soon_threadsafe(task.cancel)
+            else:
+                task.cancel()
+        except RuntimeError:
+            return
+
+    async def _consume_stream(self, subscription: Any) -> None:
+        """消费会话流：text_delta 50ms 合并为一次 state 通知；取消原样传播（R2）。"""
+
+        # N01：惰性导入，避免 UI 模块导入期拉入 ``services.agent_service`` 重依赖。
+        from services.agent_service.model import STREAM_SOURCE_MODEL, StreamedTextFragment
+
+        loop = asyncio.get_running_loop()
+        buffer: list[str] = []
+        tool_name: str | None = None
+        tool_changed = False
+        flush_handle: asyncio.TimerHandle | None = None
+
+        def _flush() -> None:
+            nonlocal flush_handle, tool_name, tool_changed
+            flush_handle = None
+            if self._stream_subscription is not subscription:
+                # 旧订阅（已切会话/销毁）的计时器不得写 state。
+                return
+            text = "".join(buffer)
+            buffer.clear()
+            pending_tool = tool_name
+            should_update_tool = tool_changed
+            tool_changed = False
+            changes: dict[str, Any] = {}
+            if text:
+                changes.update(
+                    self._stream_merge_changes(
+                        StreamedTextFragment(
+                            sequence=self._next_stream_sequence(),
+                            text=text,
+                            source=STREAM_SOURCE_MODEL,
+                        )
+                    )
+                )
+            if should_update_tool and pending_tool != self._state.stream_tool_name:
+                changes["stream_tool_name"] = pending_tool
+            if changes:
+                self._set_state(**changes)
+
+        cancelled = False
+        stale = False
+        try:
+            while True:
+                event = await subscription.get()
+                if event is None:
+                    break
+                if self._stream_subscription is not subscription:
+                    # 已切到新会话/新订阅：旧消费者不得再写 state。
+                    stale = True
+                    break
+                kind = getattr(event, "kind", None)
+                event_session = getattr(event, "session_id", None)
+                if self._stream_watch_key is None:
+                    # 新会话：只采纳主回合事件以对接会话 id，避免误采纳其他会话的叶流。
+                    expected = self._stream_adopted_session
+                    if expected is None:
+                        if getattr(event, "source", None) != "main_turn":
+                            continue
+                        if not isinstance(event_session, str) or not event_session:
+                            continue
+                        self._stream_adopted_session = event_session
+                        expected = event_session
+                    if isinstance(event_session, str) and event_session != expected:
+                        continue
+                if kind == "reset":
+                    if flush_handle is not None:
+                        flush_handle.cancel()
+                        flush_handle = None
+                    buffer.clear()
+                    tool_name = None
+                    tool_changed = False
+                    self.reset_stream()
+                    continue
+                if kind in ("text_delta", "text"):
+                    delta = getattr(event, "text_delta", None)
+                    if isinstance(delta, str) and delta:
+                        buffer.append(delta)
+                elif kind == "tool_call":
+                    name = getattr(event, "tool_name", None)
+                    if isinstance(name, str) and name:
+                        tool_name = name
+                        tool_changed = True
+                elif kind in ("tool_result", "finish"):
+                    tool_name = None
+                    tool_changed = True
+                if (buffer or tool_changed) and flush_handle is None:
+                    flush_handle = loop.call_later(_STREAM_FLUSH_SECONDS, _flush)
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+        finally:
+            if flush_handle is not None:
+                flush_handle.cancel()
+            if not cancelled and not stale:
+                # 取消/过期订阅不再写 state，避免旧会话尾片段落入新会话。
+                _flush()
+            try:
+                subscription.close()
+            except Exception as e:  # 关闭失败不掩盖取消/异常
+                logger.warning("[ResearchObserverVM] stream close failed: %s", type(e).__name__)
+
+    def _on_after_dispose(
+        self,
+        subs_snapshot: list[Callable[[ResearchObserverState], None]],
+        pending_snapshot: Any,
+        captured_loop: asyncio.AbstractEventLoop | None,
+    ) -> None:
+        """销毁后取消流订阅任务（跨线程安全）；不得留下后台消费者。"""
+
+        task = self._stream_task
+        subscription = self._stream_subscription
+        loop = self._stream_loop
+        self._stream_task = None
+        self._stream_subscription = None
+        self._stream_loop = None
+        self._stream_watch_started = False
+        self._stream_adopted_session = None
+        if task is not None:
+            self._cancel_stream_task(task, loop if loop is not None else captured_loop)
+        if subscription is not None:
+            try:
+                subscription.close()
+            except Exception as e:
+                logger.warning("[ResearchObserverVM] stream close on dispose failed: %s", type(e).__name__)
 
     def _next_stream_sequence(self) -> int:
         fragments = self._state.stream_fragments
@@ -5855,7 +6074,14 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             return
         self._track_inflight_cancellable()
         # 先置 pending 再等待授权读取：避免两个并发首问在读取窗口内重复受理（重入保护）。
-        self._set_state(composer_pending=True, composer_error_key=None, last_dispatch_reason=None)
+        self._set_state(
+            composer_pending=True,
+            composer_error_key=None,
+            last_dispatch_reason=None,
+            stream_tool_name=None,
+        )
+        # F-02：新会话在受理内才会生成 id；先订阅全会话，仅采纳主回合事件完成对接。
+        self._start_stream_watch(self._state.session_id)
         skill_refs: tuple[tuple[str, str], ...] = ()
         selection: tuple[MCPServiceIdentity, ...] = ()
         try:
@@ -5900,6 +6126,10 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         except Exception as e:
             self._set_state(composer_pending=False, composer_error_key=self._error_code(e))
             return
+        # F-02：新会话 id 已生成并落库；改为精确会话订阅（后续叶流按该 id 分发）。
+        returned_session_id = getattr(result, "session_id", None)
+        if isinstance(returned_session_id, str) and returned_session_id:
+            self._start_stream_watch(returned_session_id)
         main_turn = getattr(result, "main_turn", None)
         changes: dict[str, Any] = {
             "composer_pending": False,
@@ -6347,6 +6577,7 @@ def shared_research_observer(
     cleanup: HistoryCleanupGateway | None = None,
     cleanup_unavailable_reason: str | None = None,
     session_models: SessionModelStore | None = None,
+    stream_hub: Any | None = None,
 ) -> ResearchObserverViewModel:
     """取本会话共享的观察层 VM（同一 facade/受理/清理端口复用；变化或已销毁则重建）。"""
 
@@ -6365,6 +6596,8 @@ def shared_research_observer(
         or _shared_vm._cleanup is not cleanup
         # 会话模型存储变化必须重建：否则会话级模型选择端口停留旧接线（R21）。
         or _shared_vm._session_models is not session_models
+        # F-02：流展示通道变化必须重建订阅（未接线 → 接线后原地生效）。
+        or _shared_vm._stream_hub is not stream_hub
     ):
         stale = _shared_vm
         _shared_vm = ResearchObserverViewModel(
@@ -6379,6 +6612,7 @@ def shared_research_observer(
             cleanup=cleanup,
             cleanup_unavailable_reason=cleanup_unavailable_reason,
             session_models=session_models,
+            stream_hub=stream_hub,
         )
         if stale is not None and not stale.disposed:
             stale.dispose()

@@ -40,6 +40,7 @@ from services.agent_service.comparison import (
 )
 from services.agent_service.model import ChatTurnExecutor, GatewayModel, derive_model_call_id
 from services.agent_service.roles import RoleCatalogService
+from services.agent_service.stream_events import SessionStreamHub, session_event_from_stream
 from services.agent_service.tool_runtime import ToolRuntimeFactory
 from services.agent_service.workflows import (
     ActualInputBinder,
@@ -657,6 +658,7 @@ def default_leaf_runtime(
     preferred_connection_provider: PreferredConnectionProvider | None = None,
     role_catalog: RoleCatalogService | None = None,
     memory_services: Any | None = None,
+    stream_hub: SessionStreamHub | None = None,
 ) -> LeafRuntimeWiring:
     """生产默认装配：真实场景路由解析 + 资料许可提供者 + 真实叶 Agent 主体。
 
@@ -667,6 +669,8 @@ def default_leaf_runtime(
     （见 :func:`resolve_agent_model_binding`）。
     ``role_catalog`` 为自定义角色定义来源；缺省时自定义角色叶 fail-closed，
     内置角色路径不受影响。
+    ``stream_hub`` 注入后叶回合公开事件实时发布到会话展示通道（仅展示，不落库；
+    缺省 ``None`` 保持原非流式路径，不改执行事实）。
     """
 
     provider: DataConsentProvider = (
@@ -692,6 +696,18 @@ def default_leaf_runtime(
     # lazy-import：leaf_agent 依赖本模块的类型与常量，模块级互引会成环。
     from services.agent_service.leaf_agent import build_leaf_agent_runner
 
+    def _publish_leaf_event(event: Any) -> None:
+        """叶公开事件 → 会话展示通道（无归属会话/未知类别不伪造）。"""
+
+        if stream_hub is None:
+            return
+        session_id = getattr(event, "session_id", None)
+        if not isinstance(session_id, str) or not session_id:
+            return
+        mapped = session_event_from_stream(event)
+        if mapped is not None:
+            stream_hub.publish(session_id, mapped)
+
     return LeafRuntimeWiring(
         model_binding=_model_binding,
         agent_runner=build_leaf_agent_runner(
@@ -699,6 +715,7 @@ def default_leaf_runtime(
             tool_runtime_factory=tool_runtime_factory,
             role_catalog=role_catalog,
             memory_services=memory_services,
+            on_event=_publish_leaf_event if stream_hub is not None else None,
         ),
         data_consent_provider=provider,
         tool_runtime_factory=tool_runtime_factory,

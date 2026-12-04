@@ -35,6 +35,7 @@ from services.agent_service.main_turn_model import (
     build_governed_turn_factory,
     run_governed_turn,
 )
+from services.agent_service.stream_events import SessionStreamEvent, SessionStreamHub
 
 _IDENTITY = LoopIdentity(
     user_scope="u1",
@@ -401,6 +402,52 @@ async def test_turn_factory_wires_request_plan_store_and_tools() -> None:
     assert invoker.calls[0]["read_tools"] is tools
 
 
+@pytest.mark.asyncio
+async def test_governed_turn_forwards_on_event_to_invoker() -> None:
+    invoker = _Invoker("直接回答")
+    seen: list[SessionStreamEvent] = []
+
+    def _sink(event: SessionStreamEvent) -> None:
+        seen.append(event)
+
+    await run_governed_turn(
+        _request(),
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=invoker,
+        on_event=_sink,
+    )
+
+    assert invoker.calls[0]["on_event"] is _sink
+
+
+@pytest.mark.asyncio
+async def test_turn_factory_publishes_to_stream_hub_with_identity() -> None:
+    hub = SessionStreamHub()
+    subscription = hub.subscribe("s1")
+    invoker = _Invoker("直接回答")
+    factory = build_governed_turn_factory(
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=invoker,
+        stream_hub=hub,
+    )
+
+    await factory(_request(), None, None)()
+
+    on_event = invoker.calls[0]["on_event"]
+    assert callable(on_event)
+    on_event(SessionStreamEvent(kind="text_delta", text_delta="流"))
+
+    event = await asyncio.wait_for(subscription.get(), timeout=0.2)
+    assert event is not None
+    assert event.text_delta == "流"
+    assert event.session_id == "s1"
+    assert event.execution_id == "execution-1"
+    assert event.node_id == "root"
+    assert event.source == "main_turn"
+
+
 def _capability_names(agent: Any) -> list[str]:
     return [type(capability).__name__ for capability in getattr(agent.root_capability, "capabilities", [])]
 
@@ -659,6 +706,29 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
     assert usage_limits.tool_calls_limit == 20
     assert model_settings == {"timeout": timeout}
     assert timeout is not None and 0 < timeout <= 30
+
+
+def test_invoke_agent_passes_event_stream_handler_when_on_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: dict[str, Any] = {}
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    def _sink(_event: SessionStreamEvent) -> None:
+        return None
+
+    output = asyncio.run(main_turn_model._invoke_agent(object(), request=_request(), on_event=_sink))
+
+    assert output == "回答"
+    handler = captured["event_stream_handler"]
+    assert callable(handler)
+    assert handler.__name__ == "_handler"
 
 
 def test_malformed_write_plan_arguments_are_repaired() -> None:
