@@ -922,19 +922,20 @@ class TestEmbeddedPgMaintenanceServiceArgv:
 
 
 class TestRunSidecarTimeout:
-    """review03-C19: subprocess.TimeoutExpired 必须包装为 EmbeddedPgMaintenanceError（可操作提示）。
-
-    CON-04 起改用 Popen（非 run）：超时路径须 kill 子进程并回收输出，避免泄漏。
-    """
+    """review03-C19 / D02-10: 超时必须包装为业务异常，且终止整棵进程树后有限回收输出。"""
 
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_timeout_wrapped_as_business_error(self, maintenance_service) -> None:
+    async def test_timeout_terminates_process_tree_and_bounds_reclaim(self, maintenance_service) -> None:
+        """D02-10: 超时按进程树强杀（Job/进程组），不再只 kill wrapper。"""
         import subprocess
 
-        from services.embedded_pg_maintenance_service import EmbeddedPgMaintenanceError
+        from services.embedded_pg_maintenance_service import (
+            _CANCEL_KILL_GRACE_S,
+            EmbeddedPgMaintenanceError,
+            _SignalOutcome,
+        )
 
         proc_mock = MagicMock()
-        # 第一次 communicate 抛 TimeoutExpired，第二次（kill 后回收输出）返回空
         proc_mock.communicate = MagicMock(
             side_effect=[subprocess.TimeoutExpired(cmd="sidecar", timeout=3600), ("", "")]
         )
@@ -949,21 +950,36 @@ class TestRunSidecarTimeout:
                 "services.embedded_pg_maintenance_service.subprocess.Popen",
                 return_value=proc_mock,
             ),
+            patch(
+                "services.embedded_pg_maintenance_service._signal_process_tree",
+                return_value=_SignalOutcome.DELIVERED,
+            ) as signal_mock,
+            patch(
+                "services.embedded_pg_maintenance_service._wait_process_tree_exit",
+                return_value=True,
+            ) as wait_mock,
         ):
             with pytest.raises(EmbeddedPgMaintenanceError, match="超时"):
                 await maintenance_service._run_sidecar(["sidecar", "doctor"])
 
-        proc_mock.kill.assert_called_once_with()
+        signal_mock.assert_called_once_with(proc_mock, force=True, job=None)
+        wait_mock.assert_called_once_with(proc_mock, _CANCEL_KILL_GRACE_S, job=None)
+        # 强杀已送达时不得再退化为单进程 kill
+        proc_mock.kill.assert_not_called()
+        # 第二次回收必须带有限超时，避免孤儿进程持有管道永久阻塞工作线程
+        assert proc_mock.communicate.call_args_list[1].kwargs["timeout"] == 5
 
     @pytest.mark.asyncio(loop_scope="function")
-    async def test_timeout_kill_oserror_still_raises_business_error(self, maintenance_service) -> None:
-        """对抗性检视：进程在超时与 kill 竞态窗口自然退出时，kill 抛 OSError 不得掩盖业务异常。"""
+    async def test_timeout_unproven_identity_falls_back_to_kill(self, maintenance_service) -> None:
+        """对抗性检视：无受控身份时回退 proc.kill()；竞态窗口 kill 抛 OSError 不掩盖超时异常。"""
         import subprocess
 
-        from services.embedded_pg_maintenance_service import EmbeddedPgMaintenanceError
+        from services.embedded_pg_maintenance_service import EmbeddedPgMaintenanceError, _SignalOutcome
 
         proc_mock = MagicMock()
-        proc_mock.communicate = MagicMock(side_effect=[subprocess.TimeoutExpired(cmd="sidecar", timeout=3600)])
+        proc_mock.communicate = MagicMock(
+            side_effect=[subprocess.TimeoutExpired(cmd="sidecar", timeout=3600), ("", "")]
+        )
         proc_mock.kill = MagicMock(side_effect=OSError("no such process"))
 
         with (
@@ -975,11 +991,55 @@ class TestRunSidecarTimeout:
                 "services.embedded_pg_maintenance_service.subprocess.Popen",
                 return_value=proc_mock,
             ),
+            patch(
+                "services.embedded_pg_maintenance_service._signal_process_tree",
+                return_value=_SignalOutcome.IDENTITY_UNPROVEN,
+            ),
+            patch(
+                "services.embedded_pg_maintenance_service._wait_process_tree_exit",
+                return_value=True,
+            ),
         ):
             with pytest.raises(EmbeddedPgMaintenanceError, match="超时"):
                 await maintenance_service._run_sidecar(["sidecar", "doctor"])
 
         proc_mock.kill.assert_called_once_with()
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_timeout_reclaim_communicate_timeout_does_not_hang(self, maintenance_service) -> None:
+        """对抗性检视：残留孤儿持有管道导致二次 communicate 再次超时，也不得挂住工作线程。"""
+        import subprocess
+
+        from services.embedded_pg_maintenance_service import EmbeddedPgMaintenanceError, _SignalOutcome
+
+        proc_mock = MagicMock()
+        proc_mock.communicate = MagicMock(
+            side_effect=[
+                subprocess.TimeoutExpired(cmd="sidecar", timeout=3600),
+                subprocess.TimeoutExpired(cmd="sidecar", timeout=5),
+            ]
+        )
+
+        with (
+            patch(
+                "services.embedded_pg_maintenance_service.ThreadPoolManager",
+                return_value=_DirectTP(),
+            ),
+            patch(
+                "services.embedded_pg_maintenance_service.subprocess.Popen",
+                return_value=proc_mock,
+            ),
+            patch(
+                "services.embedded_pg_maintenance_service._signal_process_tree",
+                return_value=_SignalOutcome.DELIVERED,
+            ),
+            patch(
+                "services.embedded_pg_maintenance_service._wait_process_tree_exit",
+                return_value=False,
+            ),
+        ):
+            with pytest.raises(EmbeddedPgMaintenanceError, match="超时"):
+                await maintenance_service._run_sidecar(["sidecar", "restore"])
 
 
 class TestRunSidecarCreationFlags:
@@ -1353,13 +1413,15 @@ class TestRunSidecarCancelAllowed:
             await maintenance_service._run_sidecar(["sidecar", "doctor"], cancel_allowed=False)
 
         assert maintenance_service._active_proc is None
+        # D02-10: Job/进程句柄只对可取消命令暴露，restore 等不得被 request_cancel 命中
+        assert maintenance_service._active_job is None
 
     @pytest.mark.asyncio(loop_scope="function")
     async def test_timeout_with_cancel_allowed_clears_active_proc(self, maintenance_service) -> None:
-        """cancel_allowed=True 超时路径（kill 后回收输出）也应清空 _active_proc（finally 兜底）。"""
+        """cancel_allowed=True 超时路径（进程树强杀后回收输出）也应清空 _active_proc（finally 兜底）。"""
         import subprocess
 
-        from services.embedded_pg_maintenance_service import EmbeddedPgMaintenanceError
+        from services.embedded_pg_maintenance_service import EmbeddedPgMaintenanceError, _SignalOutcome
 
         proc_mock = MagicMock()
         proc_mock.communicate = MagicMock(
@@ -1376,11 +1438,20 @@ class TestRunSidecarCancelAllowed:
                 "services.embedded_pg_maintenance_service.subprocess.Popen",
                 return_value=proc_mock,
             ),
+            patch(
+                "services.embedded_pg_maintenance_service._signal_process_tree",
+                return_value=_SignalOutcome.DELIVERED,
+            ) as signal_mock,
+            patch(
+                "services.embedded_pg_maintenance_service._wait_process_tree_exit",
+                return_value=True,
+            ),
         ):
             with pytest.raises(EmbeddedPgMaintenanceError, match="超时"):
                 await maintenance_service._run_sidecar(["sidecar", "dump"], cancel_allowed=True)
 
-        proc_mock.kill.assert_called_once_with()
+        signal_mock.assert_called_once_with(proc_mock, force=True, job=None)
+        proc_mock.kill.assert_not_called()
         # 注册路径的 finally 在超时异常后仍清空句柄（吸收对抗性检视 P2-4 测试缺口）
         assert maintenance_service._active_proc is None
         assert maintenance_service._dump_task_reserved is False
@@ -1443,7 +1514,7 @@ class TestDumpCancellationIntegrity:
         """已请求取消但超时仍未退出：报「状态未知/仍可能运行」，不报普通超时。"""
         import subprocess
 
-        from services.embedded_pg_maintenance_service import EmbeddedPgMaintenanceCancelUnprovenError
+        from services.embedded_pg_maintenance_service import _SignalOutcome, EmbeddedPgMaintenanceCancelUnprovenError
 
         proc_mock = MagicMock()
         calls = {"n": 0}
@@ -1466,6 +1537,10 @@ class TestDumpCancellationIntegrity:
             patch(
                 "services.embedded_pg_maintenance_service.subprocess.Popen",
                 return_value=proc_mock,
+            ),
+            patch(
+                "services.embedded_pg_maintenance_service._signal_process_tree",
+                return_value=_SignalOutcome.DELIVERED,
             ),
         ):
             with pytest.raises(EmbeddedPgMaintenanceCancelUnprovenError, match="可能仍在运行"):
@@ -2375,6 +2450,49 @@ class TestWindowsJobObject:
         assert captured["job"] is None
         assert captured["proc"] is proc_mock
         job.close.assert_called_once_with()
+
+    @pytest.mark.asyncio(loop_scope="function")
+    async def test_non_cancellable_command_binds_job_without_exposing_it(
+        self, maintenance_service, monkeypatch
+    ) -> None:
+        """D02-10: cancel_allowed=False（restore）也创建并绑定 Job，但不暴露给 request_cancel。"""
+        from services.embedded_pg_maintenance_service import _WindowsJob
+
+        monkeypatch.setattr(os, "name", "nt")
+        job = MagicMock()
+        job.assign.return_value = True
+        proc_mock = MagicMock()
+        proc_mock.returncode = 0
+        captured: dict[str, object] = {}
+
+        def _communicate(timeout=None):
+            captured["job"] = maintenance_service._active_job
+            captured["proc"] = maintenance_service._active_proc
+            return ("", "")
+
+        proc_mock.communicate = MagicMock(side_effect=_communicate)
+
+        with (
+            patch.object(_WindowsJob, "create", return_value=job),
+            patch(
+                "services.embedded_pg_maintenance_service.ThreadPoolManager",
+                return_value=_DirectTP(),
+            ),
+            patch(
+                "services.embedded_pg_maintenance_service.subprocess.Popen",
+                return_value=proc_mock,
+            ),
+        ):
+            exit_code, _stdout, _stderr = await maintenance_service._run_sidecar(
+                ["sidecar", "restore"], cancel_allowed=False
+            )
+
+        assert exit_code == 0
+        job.assign.assert_called_once_with(proc_mock)
+        job.close.assert_called_once_with()
+        # 未预留的可取消语义不变：restore 不暴露句柄/Job，停机不可中断
+        assert captured["job"] is None
+        assert captured["proc"] is None
 
 
 # =============================================================================
