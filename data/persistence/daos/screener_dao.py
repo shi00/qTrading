@@ -1333,8 +1333,16 @@ class ScreenerDao(BaseDao):
             # D03-F05: review_status 不写入（见上），重放不得重置既有复盘状态。
             enriched_records.append(tuple(row.get(c) for c in all_cols))
             if thinking_text:
+                # D02-09: thinking 记录须携带与主表一致的完整 4 键，反查 history_id 时才不会
+                # 被同 run_id 下的其他策略/交易日记录覆盖；trade_date 在 DAO 边界归一为 date。
                 thinking_records.append(
-                    {"run_id": row.get("run_id"), "ts_code": row.get("ts_code"), "thinking": str(thinking_text)}
+                    {
+                        "trade_date": self._to_db_date(row.get("trade_date")),
+                        "strategy_name": row.get("strategy_name"),
+                        "ts_code": row.get("ts_code"),
+                        "run_id": row.get("run_id"),
+                        "thinking": str(thinking_text),
+                    }
                 )
 
         df = pd.DataFrame(enriched_records, columns=all_cols)
@@ -1345,30 +1353,66 @@ class ScreenerDao(BaseDao):
         _pk = ["trade_date", "strategy_name", "ts_code", "run_id"]
         df = df.drop_duplicates(subset=_pk, keep="last")
 
-        saved = await self._save_upsert(
-            df=df,
-            table_name="screening_history",
-            columns=all_cols,
-            pk_columns=_pk,
-        )
-
+        # D02-09: thinking 与主表同 4 键预去重（keep="last"），否则主表合并重复键后
+        # 可能出现多条 thinking 争抢同一 history_id（后者覆盖前者）。
         if thinking_records:
-            await self._save_thinking(thinking_records)
+            deduped_thinking: dict[tuple, dict] = {}
+            for rec in thinking_records:
+                key = (rec["trade_date"], rec["strategy_name"], rec["ts_code"], rec["run_id"])
+                deduped_thinking[key] = rec
+            thinking_records = list(deduped_thinking.values())
+
+        # D02-09: 主表 upsert、反查 ID、写思考表收敛到同一事务。反查必须复用同一 conn：
+        # _read_db 另起连接在 READ COMMITTED 下读不到本事务未提交的主表行。
+        async with self._guarded_begin() as conn:
+            saved = await self._save_upsert(
+                df=df,
+                table_name="screening_history",
+                columns=all_cols,
+                pk_columns=_pk,
+                conn=conn,
+            )
+
+            if thinking_records:
+                await self._save_thinking(thinking_records, conn)
 
         return saved
 
-    async def _save_thinking(self, thinking_records: list[dict]):
-        ids_sql = "SELECT id, run_id, ts_code FROM screening_history WHERE run_id = ANY($1)"
-        run_ids = list({r["run_id"] for r in thinking_records})
-        id_df = await self._read_db(ids_sql, (run_ids,))
-        if id_df is None or id_df.empty:
+    async def _save_thinking(self, thinking_records: list[dict], conn: typing.Any):
+        """D02-09: 在同一事务连接上按 4 键反查 history_id 并写 screening_thinking。
+
+        thinking_records 须携带完整 (trade_date, strategy_name, ts_code, run_id) 四键；
+        仅按 (run_id, ts_code) 反查会在同 run_id 多策略/多交易日时错挂 history_id。
+        """
+        if not thinking_records:
             return
-        lookup = {(row["run_id"], row["ts_code"]): row["id"] for row in id_df.to_dict("records")}
+        ids_sql = "SELECT id, trade_date, strategy_name, ts_code, run_id FROM screening_history WHERE run_id = ANY($1)"
+        run_ids = list({r["run_id"] for r in thinking_records})
+        result = await conn.exec_driver_sql(ids_sql, (run_ids,))
+        id_rows = result.fetchall()
+        if not id_rows:
+            return
+        id_cols = list(result.keys())
+        lookup = {}
+        for id_row in id_rows:
+            row = dict(zip(id_cols, id_row, strict=True))
+            key = (row["trade_date"], row["strategy_name"], row["ts_code"], row["run_id"])
+            lookup[key] = row["id"]
+
         rows = []
+        unmatched = 0
         for rec in thinking_records:
-            history_id = lookup.get((rec["run_id"], rec["ts_code"]))
+            key = (rec["trade_date"], rec["strategy_name"], rec["ts_code"], rec["run_id"])
+            history_id = lookup.get(key)
             if history_id:
                 rows.append((history_id, rec["thinking"]))
+            else:
+                unmatched += 1
+        if unmatched:
+            logger.warning(
+                "[ScreenerDao] %d 条 thinking 未能按四键匹配 screening_history，已跳过",
+                unmatched,
+            )
         if not rows:
             return
         df = pd.DataFrame(rows, columns=["history_id", "thinking"])
@@ -1377,4 +1421,5 @@ class ScreenerDao(BaseDao):
             table_name="screening_thinking",
             columns=["history_id", "thinking"],
             pk_columns=["history_id"],
+            conn=conn,
         )
