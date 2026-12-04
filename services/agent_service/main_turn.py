@@ -39,6 +39,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any, Final, Protocol, cast
 
+from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai_harness.planning import PlanStore
 
 from core.agent_types import (
@@ -706,6 +707,23 @@ def build_role_capability_provider(dao: _ManifestReader) -> RoleCapabilityProvid
 # ---------------------------------------------------------------------------
 
 
+class SessionHistoryReader(Protocol):
+    """本会话有序公开历史的读取端口（生产为 ``AgentDaoHistorySource``）。
+
+    ``cutoff_message_id`` 为修订/分支保留的最后一条消息（含该条）；
+    ``source_message_id`` 为被编辑/分支的源消息，仅在未显式给截点时用于取
+    「严格早于源消息」的前缀。端口负责按用户域只读公开投影（R9 脱敏）。
+    """
+
+    async def run_history(
+        self,
+        *,
+        run_id: str,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> Sequence[ModelMessage]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class MainTurnRequest:
     """一次主回合的冻结身份、模式与提示（模式只由用户选择，模型不得切换）。"""
@@ -720,6 +738,8 @@ class MainTurnRequest:
     clarification_answers: tuple[ClarificationAnswerFact, ...] = ()
     #: 会话/角色层解析出的首选模型连接；``None`` 表示继承场景路由默认顺序。
     preferred_connection_id: str | None = None
+    #: 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀的因果截断结果）。
+    history_messages: tuple[ModelMessage, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, LoopIdentity):
@@ -740,6 +760,10 @@ class MainTurnRequest:
             not isinstance(item, ClarificationAnswerFact) for item in self.clarification_answers
         ):
             raise ValueError("main turn clarification_answers must be a tuple of ClarificationAnswerFact")
+        if not isinstance(self.history_messages, tuple) or any(
+            not isinstance(item, (ModelRequest, ModelResponse)) for item in self.history_messages
+        ):
+            raise ValueError("main turn history_messages must be a tuple of ModelMessage")
 
 
 @dataclass(frozen=True, slots=True)
@@ -923,6 +947,7 @@ class MainTurnIntake:
         main_turn: MainTurnRunner | None = None,
         dispatcher: ResearchDispatcher | None = None,
         session_models: SessionModelStore | None = None,
+        history_source: SessionHistoryReader | None = None,
     ) -> None:
         self._facade = facade
         self._manifest_reader = manifest_reader
@@ -932,6 +957,7 @@ class MainTurnIntake:
         self._main_turn = main_turn
         self._dispatcher = dispatcher
         self._session_models = session_models
+        self._history_source = history_source
 
     async def start_question(
         self,
@@ -955,7 +981,9 @@ class MainTurnIntake:
         Skill/MCP 时是已核准的零能力集（纯分析可执行）；角色缺失/歧义才是未知，
         由能力来源 fail-closed（``None``）；不由本入口补默认角色/能力。
         可选修订声明：仅编辑并重发旧问题时声明，随新意图在同一受理事务内原子
-        切换因果头（不覆盖原消息历史）；缺省表示普通新问题。
+        切换因果头（不覆盖原消息历史）；缺省表示普通新问题。主回合请求在受理前
+        冻结本会话前序公开消息（分支/修订按因果截点截断）作为 ``message_history``；
+        读取失败原样传播（含 ``CancelledError``，R2），不以「无历史」掩盖不可得（R21）。
 
         ``model_connection_id`` 为本次显式模型选择：非 ``None`` 时先写入会话键
         （未注入会话模型存储即显式失败，不静默丢弃用户选择）；``None`` 时读该
@@ -977,6 +1005,7 @@ class MainTurnIntake:
                 self._user_scope,
             )
         target_session = session_id
+        created_session = target_session is None
         revision = 0 if expected_revision is None else expected_revision
         if target_session is None:
             target_session = f"session-{uuid.uuid4().hex}"
@@ -1012,6 +1041,14 @@ class MainTurnIntake:
             skill_refs=skill_refs,
             mcp_selection=mcp_selection,
         )
+        # 受理前冻结前序公开历史：新会话必为空；修订/分支由端口按因果截点投影。
+        history_messages: tuple[ModelMessage, ...] = ()
+        if self._main_turn is not None and not created_session:
+            history_messages = await self._freeze_history(
+                target_session,
+                cutoff_message_id=revise_causal_cutoff_message_id,
+                source_message_id=revise_source_message_id,
+            )
         if mode is Mode.EXECUTE:
             return await self._start_execute_question(
                 target_session,
@@ -1021,6 +1058,7 @@ class MainTurnIntake:
                 preferred_connection_id=preferred_connection_id,
                 revise_source_message_id=revise_source_message_id,
                 revise_causal_cutoff_message_id=revise_causal_cutoff_message_id,
+                history_messages=history_messages,
             )
         result = await self._submit(
             target_session,
@@ -1042,6 +1080,7 @@ class MainTurnIntake:
                     prompt_text=question,
                     clarification_answers=clarification_answers,
                     preferred_connection_id=preferred_connection_id,
+                    history_messages=history_messages,
                 )
             )
         except asyncio.CancelledError:
@@ -1061,6 +1100,29 @@ class MainTurnIntake:
             plan_reference=turn_outcome.plan_reference or result.plan_reference,
             clarification_decision_id=clarification_decision_id,
         )
+
+    async def _freeze_history(
+        self,
+        session_id: str,
+        *,
+        cutoff_message_id: str | None,
+        source_message_id: str | None,
+    ) -> tuple[ModelMessage, ...]:
+        """受理前读取并冻结本会话前序公开消息（未知会话为空，不伪造历史）。
+
+        端口负责用户域隔离、分支前缀与因果截断；读取失败原样传播（含
+        ``CancelledError``，R2），不以「无历史」掩盖不可得（R21）。
+        """
+
+        source = self._history_source
+        if source is None:
+            return ()
+        messages = await source.run_history(
+            run_id=session_id,
+            cutoff_message_id=cutoff_message_id,
+            source_message_id=source_message_id,
+        )
+        return tuple(messages)
 
     async def _resolve_preferred_connection(self, session_id: str, model_connection_id: str | None) -> str | None:
         """解析本回合首选模型连接：显式选择即写入会话键，否则沿用既有会话值。
@@ -1096,6 +1158,7 @@ class MainTurnIntake:
         preferred_connection_id: str | None = None,
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
+        history_messages: tuple[ModelMessage, ...] = (),
     ) -> MainTurnIntakeResult:
         """执行模式首问：受理（不自动派发）→ 主回合产出计划 → 显式派发。
 
@@ -1130,6 +1193,7 @@ class MainTurnIntake:
                     prompt_text=question,
                     clarification_answers=clarification_answers,
                     preferred_connection_id=preferred_connection_id,
+                    history_messages=history_messages,
                 )
             )
         except asyncio.CancelledError:

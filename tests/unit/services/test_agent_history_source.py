@@ -45,13 +45,23 @@ class _FakeDao:
         self._messages = messages
         self.session_calls: list[tuple[str, int]] = []
         self.message_calls: list[tuple[str, str, int]] = []
+        self.marker_calls: list[tuple[str | None, str | None]] = []
 
     async def list_history_sessions(self, *, user_scope: str, limit: int) -> list[_SessionRow]:
         self.session_calls.append((user_scope, limit))
         return self._sessions
 
-    async def read_history_messages(self, *, user_scope: str, session_id: str, limit: int) -> list[_MessageRow]:
+    async def read_history_messages(
+        self,
+        *,
+        user_scope: str,
+        session_id: str,
+        limit: int,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> list[_MessageRow]:
         self.message_calls.append((user_scope, session_id, limit))
+        self.marker_calls.append((cutoff_message_id, source_message_id))
         return self._messages.get(session_id, [])
 
 
@@ -140,6 +150,15 @@ class TestRunHistory:
         await AgentDaoHistorySource(dao, user_scope="scope-b", max_messages=7).run_history(run_id="s-9")
 
         assert dao.message_calls == [("scope-b", "s-9", 7)]
+
+    async def test_cutoff_and_source_markers_are_forwarded_only_when_set(self) -> None:
+        dao = _FakeDao([], {})
+        source = AgentDaoHistorySource(dao, user_scope="scope-a")
+
+        await source.run_history(run_id="s-1", cutoff_message_id="m2", source_message_id="m3")
+        await source.run_history(run_id="s-1")
+
+        assert dao.marker_calls == [("m2", "m3"), (None, None)]
 
 
 class TestConstruction:

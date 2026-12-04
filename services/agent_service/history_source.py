@@ -95,16 +95,32 @@ class AgentDaoHistorySource:
             for row in rows
         ]
 
-    async def run_history(self, *, run_id: str) -> list[ModelMessage]:
-        """返回一个会话的公开消息语料（升序）；未知/已清理会话返回空列表。"""
+    async def run_history(
+        self,
+        *,
+        run_id: str,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> list[ModelMessage]:
+        """返回一个会话的公开消息语料（升序）；未知/已清理会话返回空列表。
+
+        ``cutoff_message_id`` 为因果前缀末条（含该条），``source_message_id``
+        为未显式给截点时的源消息（取严格早于它的前缀）。二者皆空时由 DAO
+        按会话自身（分支会话含继承前缀）投影。
+        """
 
         if not isinstance(run_id, str) or not run_id:
             return []
-        rows = await self._dao.read_history_messages(
-            user_scope=self._user_scope,
-            session_id=run_id,
-            limit=self._max_messages,
-        )
+        read_kwargs: dict[str, Any] = {
+            "user_scope": self._user_scope,
+            "session_id": run_id,
+            "limit": self._max_messages,
+        }
+        if cutoff_message_id is not None:
+            read_kwargs["cutoff_message_id"] = cutoff_message_id
+        if source_message_id is not None:
+            read_kwargs["source_message_id"] = source_message_id
+        rows = await self._dao.read_history_messages(**read_kwargs)
         messages: list[ModelMessage] = []
         for row in rows:
             content = row.text

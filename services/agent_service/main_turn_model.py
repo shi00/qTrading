@@ -252,7 +252,9 @@ async def _invoke_agent(
     )
     run_kwargs: dict[str, Any] = {
         # 与旧 ExecutionLoop 的 LoopLimits 对齐：模型请求 24 次、工具调用 20 次后显式失败。
-        "usage_limits": UsageLimits(request_limit=MAIN_TURN_MAX_REQUESTS, tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS)
+        "usage_limits": UsageLimits(request_limit=MAIN_TURN_MAX_REQUESTS, tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS),
+        # 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀）；空集等价于旧行为。
+        "message_history": list(request.history_messages),
     }
     if deadline is not None:
         # 桥层 model_settings 与 SDK 运行期限同取冻结绝对期限的剩余秒数（§3.1-1）。
