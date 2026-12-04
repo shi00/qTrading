@@ -79,6 +79,13 @@ _DYNAMIC_KEY_ALLOWLIST: frozenset[str] = frozenset(
         "quality_tier_1",
         "quality_tier_2",
         "quality_tier_3",
+        # ui/views/decision_center_panel.py: I18n.get(f"agent_decision_consent_state_{state}")
+        # 枚举源 DataConsentState 取值域（pending/approved/revoked/expired）；
+        # unknown 为静态引用（同文件 _consent_state_label 回退分支），不登记在此
+        "agent_decision_consent_state_pending",
+        "agent_decision_consent_state_approved",
+        "agent_decision_consent_state_revoked",
+        "agent_decision_consent_state_expired",
     }
 )
 
