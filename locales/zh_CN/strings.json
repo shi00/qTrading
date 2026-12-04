@@ -962,8 +962,6 @@
     "agent_research_artifact_truncated": "正文较长，当前仅显示首批内容",
     "agent_research_artifact_brief_copy": "复制摘要/条件",
     "agent_research_artifact_brief_copy_hint": "仅复制摘要与条件（对象/来源/版本/时点/缺口），不自动分享、不写库",
-    "agent_research_artifact_brief_copied": "摘要/条件已复制到剪贴板",
-    "agent_research_artifact_brief_copy_failed": "复制失败，请检查剪贴板权限后重试",
     "agent_research_artifact_open_report": "回原报告",
     "agent_research_artifact_view_current_stock": "查看当前个股",
     "agent_research_artifact_open_watchlist": "打开关注列表",

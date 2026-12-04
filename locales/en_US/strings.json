@@ -1091,8 +1091,6 @@
     "agent_research_artifact_truncated": "Body is long; only the first batch is shown",
     "agent_research_artifact_brief_copy": "Copy summary/conditions",
     "agent_research_artifact_brief_copy_hint": "Copies only the summary and conditions (object/source/version/timing/gaps); never shares or writes to storage",
-    "agent_research_artifact_brief_copied": "Summary/conditions copied to clipboard",
-    "agent_research_artifact_brief_copy_failed": "Copy failed; check clipboard permission and retry",
     "agent_research_artifact_open_report": "Back to source report",
     "agent_research_artifact_view_current_stock": "View current stock",
     "agent_research_artifact_open_watchlist": "Open watchlist",
