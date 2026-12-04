@@ -503,6 +503,8 @@ fn test_restore_default_dir_never_reuses_or_deletes_existing_recovery_point() {
         .arg("restore")
         .arg("--data-dir")
         .arg(&data_dir)
+        .arg("--database")
+        .arg(TEST_DATABASE)
         .arg("--input")
         .arg(&dump_path)
         .env(INJECT_INITDB_FAIL_ENV, "1")
