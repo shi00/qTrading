@@ -4,11 +4,13 @@
 import datetime
 import logging
 
+import numpy as np
 import pytest
 import pandas as pd
 from unittest.mock import patch, MagicMock, AsyncMock
 
-from data.external.news_fetcher import NewsFetcher, _parse_news_time
+from data.external.news_fetcher import NewsFetcher, _cell_str, _parse_news_time
+from data.news_match import dedupe_documents
 from utils.time_utils import to_utc_for_db
 
 pytestmark = [pytest.mark.unit, pytest.mark.no_auto_mock]
@@ -49,6 +51,23 @@ def _mock_akshare_shared_limiter():
     mock_limiter.consume = MagicMock()
     with patch("data.external.news_fetcher.get_akshare_rate_limiter", return_value=mock_limiter):
         yield
+
+
+# ---------- D03-07：巨潮公告单元格清洗（NaN/None 不得字符串化为 "nan"/"None"） ----------
+class TestCellStr:
+    def test_missing_column_returns_empty(self):
+        row = pd.Series({"公告标题": "标题"})
+        assert _cell_str(row, None) == ""
+        assert _cell_str(row, "不存在的列") == ""
+
+    def test_none_and_nan_return_empty(self):
+        row = pd.Series({"公告链接": None, "公告标题": float("nan")})
+        assert _cell_str(row, "公告链接") == ""
+        assert _cell_str(row, "公告标题") == ""
+
+    def test_normal_value_stripped(self):
+        row = pd.Series({"公告链接": "  http://cninfo/a  "})
+        assert _cell_str(row, "公告链接") == "http://cninfo/a"
 
 
 # ---------- _parse_news_time 时间口径 ----------
@@ -197,6 +216,40 @@ class TestGetStockNewsDocuments:
         assert result["coverage"]["announcement"] == "fail"
         assert result["coverage"]["news"] == "ok"
         assert [d["source_kind"] for d in result["docs"]] == ["news"]
+
+    @pytest.mark.asyncio
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("data.external.news_fetcher._run_with_python_string_storage", side_effect=lambda f: f())
+    @patch(_SINA_FETCH_SYNC)
+    @patch("data.external.news_fetcher._get_akshare")
+    async def test_missing_cninfo_url_stays_none_and_dedup_keeps_all(
+        self, mock_get_ak, mock_sina_fetch, mock_run, mock_tpm
+    ):
+        """D03-07：缺失「公告链接」清洗为 None，不同公告不再按 URL 误去重。"""
+        mock_ak = mock_get_ak.return_value  # review08-B5: 惰性导入缝（_get_akshare）→ akshare 模块 mock
+        diff = datetime.timedelta(days=1)
+        cninfo = pd.DataFrame(
+            {
+                "代码": ["600519", "600519"],
+                "简称": ["贵州茅台", "贵州茅台"],
+                "公告标题": ["公告甲", "公告乙"],
+                "公告时间": [(datetime.date.today() - diff).strftime("%Y-%m-%d")] * 2,
+                # 缺失链接：NaN 与 None 均不得字符串化为 "nan"/"None"
+                "公告链接": [np.nan, None],
+            }
+        )
+        mock_ak.stock_zh_a_disclosure_report_cninfo.return_value = cninfo
+        mock_sina_fetch.return_value = _sina_html([])
+        _run_tpm_inline(mock_tpm)
+
+        result = await NewsFetcher.get_stock_news_documents("600519.SH", window_days=30, limit=50)
+
+        ann_docs = [d for d in result["docs"] if d["source_kind"] == "announcement"]
+        assert len(ann_docs) == 2
+        assert all(d["url"] is None for d in ann_docs)
+        kept, dropped = dedupe_documents(result["docs"])
+        assert {d["title"] for d in kept} == {"公告甲", "公告乙"}
+        assert dropped == []
 
     @pytest.mark.asyncio
     @patch("data.external.news_fetcher.ThreadPoolManager")
