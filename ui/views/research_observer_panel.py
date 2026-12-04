@@ -477,7 +477,9 @@ def _build_body(
                     on_toggle_progress=on_toggle_progress,
                 ),
                 ft.Text(
-                    I18n.get(state.unavailable_reason_key),
+                    # VM 在「服务存在但运行时就绪探测失败」时可能给出空 key；
+                    # 不能因此渲染空白，回退到「未就绪」明确告知用户。
+                    I18n.get(state.unavailable_reason_key or "agent_research_not_ready"),
                     size=AppStyles.FONT_SIZE_CAPTION,
                     color=AppColors.TEXT_HINT,
                 ),
