@@ -141,21 +141,21 @@ class TestHistoricalSyncDailySnapshot:
 
     @pytest.mark.asyncio
     async def test_quotes_failure_does_not_raise(self):
-        """S8: quotes fetch 失败不再 raise，仅当所有 critical 表失败才 raise。"""
+        """S8/D03-04: 单个 quotes 失败不 raise（错误隔离），但须返回 False 令调用方降级。"""
         ctx = make_ctx()
         ctx.api.get_daily_quotes = AsyncMock(side_effect=Exception("API error"))
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
-        assert result is True
+        assert result is False
 
     @pytest.mark.asyncio
     async def test_basic_failure_does_not_raise(self):
-        """S8: basic fetch 失败不再 raise，仅当所有 critical 表失败才 raise。"""
+        """S8/D03-04: 单个 basic 失败不 raise（错误隔离），但须返回 False 令调用方降级。"""
         ctx = make_ctx()
         ctx.api.get_daily_basic = AsyncMock(side_effect=Exception("API error"))
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
-        assert result is True
+        assert result is False
 
     @pytest.mark.asyncio
     async def test_northbound_filter(self):
@@ -604,19 +604,21 @@ class TestHistoricalSyncRunD1:
 class TestHistoricalSyncDailySnapshotExtended:
     @pytest.mark.asyncio
     async def test_empty_quotes(self):
+        """D03-04: df=None 属 FETCH_FAILED（非合法空），关键表不可就绪须返回 False。"""
         ctx = make_ctx()
         ctx.api.get_daily_quotes = AsyncMock(return_value=None)
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
-        assert result is True
+        assert result is False
 
     @pytest.mark.asyncio
     async def test_empty_basic(self):
+        """D03-04: df=None 属 FETCH_FAILED（非合法空），关键表不可就绪须返回 False。"""
         ctx = make_ctx()
         ctx.api.get_daily_basic = AsyncMock(return_value=None)
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
-        assert result is True
+        assert result is False
 
     @pytest.mark.asyncio
     async def test_with_limit_list_data(self):
@@ -707,12 +709,12 @@ class TestHistoricalSyncDailySnapshotExtended:
 
     @pytest.mark.asyncio
     async def test_save_if_ok_critical_save_exception_does_not_raise(self):
-        """S8: 单个 critical 表 save 失败不再 raise，仅记错误并返回 True。"""
+        """S8/D03-04: 单个 critical 表 save 失败不 raise（错误隔离），但须返回 False。"""
         ctx = make_ctx()
         ctx.cache.quote_dao.save_daily_quotes = AsyncMock(side_effect=Exception("critical save err"))
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
-        assert result is True
+        assert result is False
 
     @pytest.mark.asyncio
     async def test_northbound_all_filtered_sample_codes(self):
@@ -1060,7 +1062,8 @@ class TestDailySnapshotCompleteness:
 
     @pytest.mark.asyncio
     async def test_single_critical_table_failure_fills_failed_critical(self):
-        """quotes 失败（single critical）→ failed_critical_tables=["daily_quotes"]，is_complete False，仍返回 True。"""
+        """D03-04: quotes 失败（single critical）→ failed_critical_tables=["daily_quotes"]，
+        is_complete False，且返回 False 令调用方进入 failed_dates/重试与降级（不伪装成功）。"""
         ctx = make_ctx()
         ctx.api.get_daily_quotes = AsyncMock(side_effect=RuntimeError("quotes fetch failed"))
         ctx.api.get_index_daily = AsyncMock(
@@ -1069,9 +1072,51 @@ class TestDailySnapshotCompleteness:
         strategy = HistoricalSyncStrategy(ctx)
         sr = SyncResult()
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
-        assert result is True  # 仅单关键表失败不 raise（S8 错误隔离）
+        assert result is False  # 单关键表失败不 raise（S8 错误隔离）
         assert sr.failed_critical_tables == ["daily_quotes"]
         assert sr.is_complete is False
+
+    @pytest.mark.asyncio
+    async def test_critical_fetch_failure_degrades_batch_to_partial(self):
+        """D03-04: quotes 连续失败而 basic 成功 → 该日进入 failed_dates（重试后仍失败），
+        批终态为 partial 而非 success（R21：不得伪装初始化成功）。"""
+        ctx = make_ctx()
+        ctx.api.get_daily_quotes = AsyncMock(side_effect=RuntimeError("quotes fetch failed"))
+        strategy = HistoricalSyncStrategy(ctx)
+        result = SyncResult()
+        with (
+            patch("utils.config_handler.ConfigHandler.get_sync_retry_count", return_value=0),
+            patch("data.sync.historical.asyncio.sleep", new_callable=AsyncMock),
+            patch("data.sync.historical.asyncio.wait_for", side_effect=_timeout_without_wait),
+        ):
+            await strategy._run_historical_sync(5, None, result)
+        assert result.status == SyncStatus.PARTIAL.value
+        assert result.is_complete is False
+        assert "daily_quotes" in result.failed_critical_tables
+        assert any("dates failed after retries" in e for e in result.errors)
+
+    @pytest.mark.asyncio
+    async def test_critical_not_ready_without_failed_dates_degrades_to_partial(self):
+        """D03-04: 关键表 EMPTY/权限不可用等未就绪不触发熔断（failed_dates 为空），
+        批终态仍须由 failed_critical_tables 兜底降级为 partial（R21）。"""
+        ctx = make_ctx()
+        strategy = HistoricalSyncStrategy(ctx)
+
+        async def not_ready_day(trade_date=None, force=False, sync_result=None, **kwargs):
+            if sync_result is not None and "daily_quotes" not in sync_result.failed_critical_tables:
+                sync_result.failed_critical_tables.append("daily_quotes")
+            return True
+
+        strategy.sync_daily_market_snapshot = AsyncMock(side_effect=not_ready_day)
+        result = SyncResult()
+        with (
+            patch("utils.config_handler.ConfigHandler.get_sync_retry_count", return_value=0),
+            patch("data.sync.historical.asyncio.sleep", new_callable=AsyncMock),
+        ):
+            await strategy._run_historical_sync(5, None, result)
+        assert result.status == SyncStatus.PARTIAL.value
+        assert result.is_complete is False
+        assert any("critical tables not ready" in w for w in result.warnings)
 
     @pytest.mark.asyncio
     async def test_optional_table_failure_only_fills_optional(self):
@@ -1925,22 +1970,22 @@ class TestCriticalTableErrorIsolation:
 
     @pytest.mark.asyncio
     async def test_quotes_fetch_failure_continues_sync(self):
-        """quotes fetch 失败，basic 成功，不 raise，返回 True，basic save 仍执行"""
+        """D03-04: quotes 失败、basic 成功 → 不 raise（错误隔离），basic 仍落库，但返回 False。"""
         ctx = make_ctx()
         ctx.api.get_daily_quotes = AsyncMock(side_effect=Exception("quotes fetch err"))
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
-        assert result is True
+        assert result is False
         ctx.cache.market_dao.save_daily_indicators.assert_awaited()
 
     @pytest.mark.asyncio
     async def test_basic_save_failure_continues_sync(self):
-        """basic save 失败，quotes 成功，不 raise，返回 True，sync_status 仍更新"""
+        """D03-04: basic save 失败、quotes 成功 → 不 raise，sync_status 仍更新，但返回 False。"""
         ctx = make_ctx()
         ctx.cache.market_dao.save_daily_indicators = AsyncMock(side_effect=Exception("basic save err"))
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
-        assert result is True
+        assert result is False
         # 验证 basic 被标记为 save_failed（方法执行到 sync_status 更新阶段）
         update_calls = ctx.cache.sync_dao.update_sync_status.await_args_list
         basic_calls = [c for c in update_calls if c.args[0] == "daily_indicators"]
@@ -1968,15 +2013,24 @@ class TestCriticalTableErrorIsolation:
             await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
 
     @pytest.mark.asyncio
-    async def test_single_critical_failure_does_not_trigger_circuit_breaker(self):
-        """单个 critical 表失败不触发 circuit breaker（不 raise，不计入 consecutive_failures）"""
+    async def test_single_critical_failure_counts_toward_circuit_breaker(self):
+        """D03-04: 单关键表失败不得被当成成功；须计入熔断窗口，连续失败触发 circuit breaker。"""
         ctx = make_ctx()
+        ctx.processor.trade_calendar.get_trade_dates = AsyncMock(
+            return_value=["20240614", "20240613", "20240612", "20240611", "20240607", "20240606"]
+        )
         ctx.api.get_daily_quotes = AsyncMock(side_effect=Exception("quotes err"))
         strategy = HistoricalSyncStrategy(ctx)
         result = SyncResult()
-        with patch("utils.config_handler.ConfigHandler.get_sync_max_concurrent_heavy", return_value=1):
+        with (
+            patch("utils.config_handler.ConfigHandler.get_sync_max_concurrent_heavy", return_value=1),
+            patch("utils.config_handler.ConfigHandler.get_sync_retry_count", return_value=0),
+            patch("data.sync.historical.asyncio.sleep", new_callable=AsyncMock),
+            patch("data.sync.historical.asyncio.wait_for", side_effect=_timeout_without_wait),
+        ):
             await strategy._run_historical_sync(5, None, result)
-        assert not any("Circuit breaker" in e for e in result.errors)
+        assert any("Circuit breaker triggered" in e for e in result.errors)
+        assert result.status == SyncStatus.FAILED.value
 
 
 class TestFetchIndicesPermissionError:

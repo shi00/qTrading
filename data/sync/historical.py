@@ -857,6 +857,12 @@ class HistoricalSyncStrategy(ISyncStrategy):
             # cancelled/failed 主导，is_complete 对该二者恒为假。
             if result.status not in (SyncStatus.FAILED, SyncStatus.CANCELLED):
                 result.status = SyncStatus.PARTIAL.value
+        elif result.status == SyncStatus.SUCCESS.value and result.failed_critical_tables:
+            # D03-04：关键表 EMPTY / 权限不可用 / 严格短写等「未就绪」不触发熔断与重试
+            # （避免把合法空日当失败），故 failed_dates 可能为空；此处按完整性兜底降级，
+            # 防止批终态停留在 success 而被下游误报为初始化成功（R21）。
+            result.status = SyncStatus.PARTIAL.value
+            result.warnings.append(f"critical tables not ready: {', '.join(result.failed_critical_tables)}")
 
         if result.status == "failed":
             pass  # Already logged by CircuitBreaker ERROR above
@@ -1500,8 +1506,13 @@ class HistoricalSyncStrategy(ISyncStrategy):
                 if _saved:
                     sync_result.rows_written += _saved
 
-        # S8: 仅当所有 critical 表（quotes + basic）都失败时才 raise，触发 circuit breaker
-        # 单个 critical 表失败不阻断其他表同步（错误隔离）
+        # S8: 仅当所有 critical 表（quotes + basic）都失败时才 raise，触发 circuit breaker；
+        # 单个 critical 表失败不阻断其他表同步（错误隔离）。
+        # D03-04：错误隔离不等于伪装成功——关键表取数/落库失败时返回 False，令调用方把
+        # 该日计入 failed_dates（触发 Smart Retry 与熔断计数）并降级批终态（R21）。
+        # 仅 FETCH_FAILED/SAVE_FAILED 触发；合法空 EMPTY / 权限不可用等未就绪态不在此
+        # 熔断（避免把合法空日当失败），由 _run_historical_sync 依据 failed_critical_tables
+        # 兜底降级为 partial。
         critical_failure_statuses = (SYNC_RESULT_FETCH_FAILED, SYNC_RESULT_SAVE_FAILED)
         quotes_failed = quotes_rows.get("result_status") in critical_failure_statuses
         basic_failed = basic_rows.get("result_status") in critical_failure_statuses
@@ -1562,7 +1573,9 @@ class HistoricalSyncStrategy(ISyncStrategy):
             if north_result.get("saved") == 0:
                 await _record_empty("northbound_holding", trade_date)
 
-        return True
+        # D03-04：关键表（quotes/basic）任一取数/落库失败即本日不可就绪，返回 False。
+        # 本地统计、错误隔离落库与稀疏表水位登记均已在上面完成，不影响其他表同步。
+        return not (quotes_failed or basic_failed)
 
     async def _record_attempted_upto(self, table: str, trade_date: datetime.date | None) -> None:
         """为稀疏表写入"已尝试水位"（D1-1）。
