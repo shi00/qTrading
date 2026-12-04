@@ -197,6 +197,22 @@ def _parse_us_change_pct(raw: Any) -> float | None:
     return pct if math.isfinite(pct) else None
 
 
+def _cell_str(row: pd.Series, col: str | None) -> str:
+    """读取 DataFrame 单元格并清洗为字符串（D03-07，R21）。
+
+    巨潮公告表可能含 NaN / None（如缺失的「公告链接」），直接 ``str()`` 会产出字面
+    "nan"/"None"：这些值是非空真值，会被下游当作有效 URL，使不同公告在
+    ``news_match.dedupe_documents`` 中因 URL 相同被误去重。此处统一语义：
+    列缺失 / None / NaN → 空串，其余 ``strip()`` 后返回。
+    """
+    if not col:
+        return ""
+    val = row.get(col)
+    if val is None or pd.isna(val):
+        return ""
+    return str(val).strip()
+
+
 def _fetch_stock_news_core(
     symbol: str,
     ts_code: str,
@@ -260,14 +276,15 @@ def _fetch_stock_news_core(
                 url_col = "公告链接" if "公告链接" in cols else None
                 if title_col:
                     for _, row in df_cninfo.iterrows():
-                        title = str(row.get(title_col, "") or "").strip()
-                        raw_date = str(row.get(time_col, "")) if time_col else ""
+                        title = _cell_str(row, title_col)
+                        raw_date = _cell_str(row, time_col)
                         announcement_docs.append(
                             {
                                 "title": title,
                                 # 仅日期 → 补 00:00:00（CST）后转 UTC naive（统一时间口径，review08-D1）
                                 "publish_time": _parse_news_time(raw_date, day_only=True),
-                                "url": str(row.get(url_col, "")) if url_col else "",
+                                # 缺失链接清洗为空串 → get_stock_news_documents 统一转 None（D03-07）
+                                "url": _cell_str(row, url_col),
                                 "content": "",
                                 "source_label": "巨潮公告",
                             }
