@@ -1256,10 +1256,47 @@ class HistoricalSyncStrategy(ISyncStrategy):
         if self._shutdown_event.is_set():
             return _abort_not_ready("(shutdown signaled before northbound)")
 
-        north_result = {"saved": None, "fetched": 0, "success": False}
+        # 北向结果必须携带 result_status（与 save_if_ok 语义一致）：safe_update_status 与末尾
+        # 统一登记据此区分权限拒绝 / 取数失败 / 落库失败 / 合法空，避免无权限或失败被伪装成
+        # 成功空（R21），并让真实失败能进入 failed_optional_tables。
+        north_result = {
+            "saved": None,
+            "fetched": 0,
+            "success": False,
+            "result_status": SYNC_RESULT_FETCH_FAILED,
+        }
         try:
             df_north = data_map.get("north")
-            if df_north is not None and not df_north.empty:
+            # 权限拒绝优先判定：fetch_wrapper 对权限错误返回 None，且只落 permission_denied_map、
+            # 不进 error_map；若不前置判定会落入下方"无数据即成功"分支伪装成功（R21）。
+            if "north" in permission_denied_map:
+                north_result = {
+                    "saved": None,
+                    "fetched": 0,
+                    "success": False,
+                    "result_status": SYNC_RESULT_SKIPPED_PERMISSION,
+                    "error_type": "permission_denied",
+                }
+            elif df_north is None:
+                # 取数失败（error_map 命中）或 API 无异常却返回 None（未知失败）：均不得视作
+                # 合法空，统一标记 FETCH_FAILED（与 save_if_ok 对 None 的处理保持一致）。
+                if "north" in error_map:
+                    logger.warning("[HistoricalSync] DaySync | ⚠️ Fetch failed for north, skipping sync_status update")
+                north_result = {
+                    "saved": None,
+                    "fetched": 0,
+                    "success": False,
+                    "result_status": SYNC_RESULT_FETCH_FAILED,
+                }
+            elif df_north.empty:
+                # fetch 成功但当日无任何北向记录：合法空（登记 empty day，不参与失败清单）。
+                north_result = {
+                    "saved": 0,
+                    "fetched": 0,
+                    "success": True,
+                    "result_status": SYNC_RESULT_EMPTY,
+                }
+            else:
                 original_count = len(df_north)
                 df_north = df_north[df_north["ts_code"].astype(str).str.endswith((".SH", ".SZ"))]
                 filtered_count = original_count - len(df_north)
@@ -1279,21 +1316,22 @@ class HistoricalSyncStrategy(ISyncStrategy):
                         )
                 if not df_north.empty:
                     north_rows = await cache.quote_dao.save_northbound(df_north)
+                    # CRITICAL-02：saved 取 save 实际返回值，None 表示未知，不回退为 len(df)；
+                    # 回退会让 verify_data_integrity 的行数完整性校验形同虚设。
                     north_result = {
-                        "saved": north_rows if north_rows is not None else len(df_north),
+                        "saved": north_rows,
                         "fetched": len(df_north),
                         "success": True,
+                        "result_status": SYNC_RESULT_HAS_DATA,
                     }
                 else:
+                    # 全部为南向港股被过滤：API 成功返回但本表无 A 股数据，属合法空。
                     north_result = {
                         "saved": 0,
                         "fetched": 0,
                         "success": True,
+                        "result_status": SYNC_RESULT_EMPTY,
                     }
-            elif df_north is None and "north" in error_map:
-                north_result = {"saved": None, "fetched": 0, "success": False}
-            else:
-                north_result = {"saved": 0, "fetched": 0, "success": True}
         except EngineDisposedError:
             raise
         except Exception as e:
@@ -1307,7 +1345,14 @@ class HistoricalSyncStrategy(ISyncStrategy):
             )
             if severity == "system":
                 raise
-            north_result = {"saved": None, "fetched": 0, "success": False}
+            # 落库（或过滤）阶段异常：明确标记 SAVE_FAILED，避免被 safe_update_status 误标
+            # 为 fetch_failed，进而失真地进入失败统计。
+            north_result = {
+                "saved": None,
+                "fetched": 0,
+                "success": False,
+                "result_status": SYNC_RESULT_SAVE_FAILED,
+            }
 
         async def safe_update_status(table_name: str, result: typing.Any, trade_date: str | datetime.date | None):
             saved = result.get("saved") if isinstance(result, dict) else result
@@ -1557,6 +1602,10 @@ class HistoricalSyncStrategy(ISyncStrategy):
             (index_result, "index_daily"),
             (index_basic_result, "index_dailybasic"),
             (stk_limit_result, "stk_limit"),
+            # D03-05：north_result 已携带 result_status，并入统一判定；仅 EMPTY 登记合法空，
+            # HAS_DATA 的 0 行落库（短写）不冒充合法空，真实失败（FETCH_FAILED/SAVE_FAILED）
+            # 由上方 _record_not_ready 统一计入 failed_optional_tables。
+            (north_result, "northbound_holding"),
         ):
             if not isinstance(_res, dict):
                 continue
@@ -1565,13 +1614,6 @@ class HistoricalSyncStrategy(ISyncStrategy):
                 await _record(_tbl, trade_date)
             if _status == SYNC_RESULT_EMPTY:
                 await _record_empty(_tbl, trade_date)
-        # northbound 无统一 result_status，单独判定：仅当确实 fetch 到 df（data_map 非 None）
-        # 且成功、落库 0 行时登记为合法空；排除"df is None 且无异常"的疑似失败日
-        # （该分支在 north_result 中被误判为成功空，不可作豁免依据）。
-        if data_map.get("north") is not None and north_result.get("success"):
-            await _record("northbound_holding", trade_date)
-            if north_result.get("saved") == 0:
-                await _record_empty("northbound_holding", trade_date)
 
         # D03-04：关键表（quotes/basic）任一取数/落库失败即本日不可就绪，返回 False。
         # 本地统计、错误隔离落库与稀疏表水位登记均已在上面完成，不影响其他表同步。
