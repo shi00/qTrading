@@ -621,8 +621,29 @@ def _build_body(
         ),
     ]
     safe_index = selected_tab if 0 <= selected_tab < len(tab_pages) else 0
-    # 仅当前页可见：不可见页不在布局中，不会占用主轴，也不会进入语义树；
-    # 同时保留三页控件对象，便于单测直接断言各页内容。
+    # 不用 ft.Tabs/TabBarView：前者要求子类型为 TabBarView，抽屉场景下移除后
+    # 客户端报类型错误；后者 page-view 在无界主轴下布局崩溃。改为自绘标签栏 +
+    # 三页可见栈（仅当前页 visible），切换由 on_tab_change 驱动重渲染。
+    tab_labels = (
+        I18n.get("agent_research_tab_conversation"),
+        I18n.get("agent_research_tab_execution"),
+        I18n.get("agent_research_tab_artifacts"),
+    )
+    tab_header = ft.Row(
+        [
+            ft.TextButton(
+                content=ft.Text(
+                    label,
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    weight=ft.FontWeight.BOLD if index == safe_index else ft.FontWeight.NORMAL,
+                    color=AppColors.TEXT_PRIMARY if index == safe_index else AppColors.TEXT_HINT,
+                ),
+                on_click=lambda _e, target=index: on_tab_change(target),
+            )
+            for index, label in enumerate(tab_labels)
+        ],
+        spacing=AppStyles.SPACING_XS,
+    )
     tab_stack = ft.Column(
         expand=True,
         controls=[
@@ -630,27 +651,8 @@ def _build_body(
             for index, page in enumerate(tab_pages)
         ],
     )
-    tabs = ft.Tabs(
-        length=3,
-        selected_index=safe_index,
-        animation_duration=300,
-        expand=True,
-        on_change=lambda e: on_tab_change(int(getattr(e.control, "selected_index", 0) or 0)),
-        content=ft.Column(
-            expand=True,
-            controls=[
-                ft.TabBar(
-                    tabs=[
-                        ft.Tab(label=I18n.get("agent_research_tab_conversation")),
-                        ft.Tab(label=I18n.get("agent_research_tab_execution")),
-                        ft.Tab(label=I18n.get("agent_research_tab_artifacts")),
-                    ],
-                ),
-                tab_stack,
-            ],
-        ),
-    )
-    rows.append(tabs)
+    rows.append(tab_header)
+    rows.append(tab_stack)
     rows.append(composer)
     return ft.Column(rows, spacing=AppStyles.SPACING_SM, expand=True)
 

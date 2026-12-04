@@ -1511,15 +1511,19 @@ def test_body_three_segment_layout_has_expanding_tabs_and_fixed_composer() -> No
 
     assert isinstance(body, ft.Column)
     assert isinstance(body.controls[0], ft.Container), "首段为顶部固定条"
-    tabs = body.controls[1]
-    assert isinstance(tabs, ft.Tabs)
-    assert tabs.expand is True, "主区必须 expand 占满剩余高度"
-    assert tabs.selected_index == 0, "默认进入对话 Tab"
-    assert isinstance(tabs.content, ft.Column)
-    tab_bar = tabs.content.controls[0]
-    tab_stack = tabs.content.controls[1]
-    assert isinstance(tab_bar, ft.TabBar)
-    # 不用 TabBarView（规避 page-view 无界主轴崩溃）：三页均构建、仅当前页可见。
+    # 自绘标签栏（不用 Tabs/TabBarView，规避客户端类型错误与 page-view 布局崩溃）。
+    tab_header = body.controls[1]
+    assert isinstance(tab_header, ft.Row)
+    tab_buttons = [control for control in tab_header.controls if isinstance(control, ft.TextButton)]
+    assert len(tab_buttons) == 3
+    assert [
+        cast(Any, button.content).value if isinstance(button.content, ft.Text) else None for button in tab_buttons
+    ] == [
+        I18n.get("agent_research_tab_conversation"),
+        I18n.get("agent_research_tab_execution"),
+        I18n.get("agent_research_tab_artifacts"),
+    ]
+    tab_stack = body.controls[2]
     assert isinstance(tab_stack, ft.Column)
     pages = tab_stack.controls
     assert len(pages) == 3, "三个轻量 Tab"
@@ -1532,11 +1536,6 @@ def test_body_three_segment_layout_has_expanding_tabs_and_fixed_composer() -> No
     composer = body.controls[-1]
     assert isinstance(composer, ft.Container), "Composer 固定在底部"
     assert composer.border is not None
-    assert [tab.label for tab in tab_bar.tabs] == [
-        I18n.get("agent_research_tab_conversation"),
-        I18n.get("agent_research_tab_execution"),
-        I18n.get("agent_research_tab_artifacts"),
-    ]
 
 
 def test_top_bar_has_session_dropdown_and_progress_capsule() -> None:
