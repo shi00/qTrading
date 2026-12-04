@@ -202,11 +202,13 @@ class TestAssignBasicTier:
         proc = FakeProcessor()
         proc.cache.sync_dao.get_sync_status = AsyncMock(side_effect=Exception("DB error"))
         await proc._assign_basic_tier()
-        assert proc._quality_tier == 1
+        # R21: 元数据读取崩溃属「未知」，不得伪装为可放行 BRONZE。
+        assert proc._quality_tier == 0
+        assert proc._quality_tier_by_table == {}
 
     @pytest.mark.asyncio
     async def test_latest_quote_date_none_string(self):
-        """When last_data_date is 'None' string, to_yyyymmdd_str returns None and tier degrades."""
+        """When last_data_date is 'None' string, to_yyyymmdd_str returns None and tier is CRITICAL."""
         proc = FakeProcessor()
         sync_df = pd.DataFrame(
             {
@@ -221,7 +223,8 @@ class TestAssignBasicTier:
         with patch("data.mixins.health_mixin.get_now") as mock_now:
             mock_now.return_value = datetime.datetime(2024, 6, 14)
             await proc._assign_basic_tier()
-            assert proc._quality_tier == 1
+            # R21: 日期不可解析属「未知」，不得伪装为可放行 BRONZE。
+            assert proc._quality_tier == 0
 
     @pytest.mark.asyncio
     async def test_last_date_nan_string(self):
@@ -240,8 +243,8 @@ class TestAssignBasicTier:
         with patch("data.mixins.health_mixin.get_now") as mock_now:
             mock_now.return_value = datetime.datetime(2024, 6, 14)
             await proc._assign_basic_tier()
-            # nan date should degrade tier
-            assert proc._quality_tier == 1
+            # nan date is unparseable → CRITICAL (R21), not a permissive BRONZE.
+            assert proc._quality_tier == 0
 
     @pytest.mark.asyncio
     async def test_fin_date_nat_string(self):
@@ -264,6 +267,60 @@ class TestAssignBasicTier:
                 # Should not raise any exception
                 await proc._assign_basic_tier()
                 assert proc._quality_tier is not None
+
+    @pytest.mark.asyncio
+    async def test_financial_reports_uses_financial_freshness_threshold(self):
+        """D02-04: 财报 15 天滞后不得按行情 5 天阈值误判 stale → 全局 SILVER。
+
+        财报正常同步周期为 7~30 天；阈值应为 TIER_FINANCIAL_FRESHNESS_DAYS。
+        """
+        proc = FakeProcessor()
+        sync_df = pd.DataFrame(
+            {
+                "table_name": ["daily_quotes", "financial_reports", "daily_indicators", "moneyflow_daily"],
+                "last_data_date": ["20240613", "20240530", "20240613", "20240613"],
+                "status": ["success"] * 4,
+                "last_result_status": ["success"] * 4,
+                "record_count": [5000, 100, 5000, 5000],
+            }
+        )
+        proc.cache.sync_dao.get_sync_status = AsyncMock(return_value=sync_df)
+        # get_now 必须与 parse_date 产出一致（CST 时区），否则 naive-aware 相减抛 TypeError。
+        with patch(
+            "data.mixins.health_mixin.get_now",
+            return_value=datetime.datetime(2024, 6, 14, tzinfo=datetime.timezone(datetime.timedelta(hours=8))),
+        ):
+            await proc._assign_basic_tier()
+        # 行情 lag=1、财报 lag=15，各自均未越阈值 → 全局 SILVER(2)。
+        assert proc._quality_tier == 2
+        assert proc._quality_tier_by_table["daily_quotes"] == 3
+        assert proc._quality_tier_by_table["financial_reports"] == 2
+
+    @pytest.mark.asyncio
+    async def test_engine_disposed_propagates_from_sync_status(self):
+        """R5: 引擎释放异常必须原样上抛，不得被 fast-path 吞没。"""
+        proc = FakeProcessor()
+        proc.cache.sync_dao.get_sync_status = AsyncMock(side_effect=EngineDisposedError("disposed"))
+        with pytest.raises(EngineDisposedError, match="disposed"):
+            await proc._assign_basic_tier()
+
+    @pytest.mark.asyncio
+    async def test_engine_disposed_propagates_from_quote_fallback(self):
+        """R5: 行情日期兜底查询遇 EngineDisposedError 必须上抛。"""
+        proc = FakeProcessor()
+        sync_df = pd.DataFrame(
+            {
+                "table_name": ["daily_quotes"],
+                "last_data_date": [""],
+                "status": ["success"],
+                "last_result_status": ["success"],
+                "record_count": [5000],
+            }
+        )
+        proc.cache.sync_dao.get_sync_status = AsyncMock(return_value=sync_df)
+        proc.cache.quote_dao.get_latest_trade_date = AsyncMock(side_effect=EngineDisposedError("disposed"))
+        with pytest.raises(EngineDisposedError, match="disposed"):
+            await proc._assign_basic_tier()
 
 
 class TestCheckDataHealth:
@@ -439,6 +496,16 @@ class TestCheckDataHealth:
         proc.cache.quote_dao.get_cached_trade_dates = AsyncMock(side_effect=Exception("DB error"))
         result = await proc.check_data_health()
         assert result["status"] == "red"
+
+    @pytest.mark.asyncio
+    async def test_engine_disposed_propagates(self):
+        """R5: check_data_health 的 DB 异常分支不得吞没 EngineDisposedError。"""
+        proc = FakeProcessor()
+        proc._health_cache = {"time": 0, "data": None}
+        proc.cache.quote_dao.get_cached_trade_dates = AsyncMock(side_effect=EngineDisposedError("disposed"))
+        with patch("data.mixins.health_mixin.get_now", return_value=datetime.datetime(2024, 6, 14)):
+            with pytest.raises(EngineDisposedError, match="disposed"):
+                await proc.check_data_health()
 
 
 class TestCrossValidationChecks:
@@ -937,6 +1004,60 @@ class TestRunQualityScan:
         assert any("adj_factor 非单调" in r.getMessage() for r in caplog.records)
         assert any("adj_factor 缺失率" in r.getMessage() for r in caplog.records)
 
+    @staticmethod
+    def _scan_ready_proc() -> FakeProcessor:
+        """构造一份深扫全部数据源就绪的 FakeProcessor（四个 critical 表均健康）。"""
+        proc = FakeProcessor()
+        proc.cache.stock_dao.get_stock_basic = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "list_status": ["L"]})
+        )
+        crit = ("daily_quotes", "financial_reports", "daily_indicators", "moneyflow_daily")
+        proc.cache.check_comprehensive_health = AsyncMock(
+            return_value={"tables": {t: {"ratio": 0.9} for t in crit}, "global_trade_days": 500}
+        )
+        proc.cache.quote_dao.get_daily_quotes = AsyncMock(
+            return_value=pd.DataFrame(
+                {"ts_code": ["000001.SZ"], "trade_date": ["20240614"], "close": [10.0], "vol": [1000]}
+            )
+        )
+        proc.cache.quote_dao.get_latest_trade_date = AsyncMock(return_value="20240614")
+        proc.cache.get_field_completeness = AsyncMock(return_value={"eps": 0.9})
+        proc.cache.sync_dao.get_sync_status = AsyncMock(
+            return_value=pd.DataFrame({"table_name": ["financial_reports"], "last_data_date": ["20240610"]})
+        )
+        proc.trade_calendar.get_trade_cal_df = AsyncMock(
+            return_value=pd.DataFrame({"cal_date": ["20240614"], "is_open": [1]})
+        )
+        return proc
+
+    @pytest.mark.asyncio
+    async def test_engine_disposed_propagates(self):
+        """R5: 深扫抽样入口的 EngineDisposedError 必须上抛。"""
+        proc = FakeProcessor()
+        proc.cache.stock_dao.get_stock_basic = AsyncMock(side_effect=EngineDisposedError("disposed"))
+        with pytest.raises(EngineDisposedError, match="disposed"):
+            await proc.run_quality_scan()
+
+    @pytest.mark.asyncio
+    async def test_scan_refreshes_tier_by_table(self):
+        """D02-04: 深扫成功后必须刷新 _quality_tier_by_table（与全局 tier 同口径）。"""
+        proc = self._scan_ready_proc()
+        with patch("data.mixins.health_mixin.get_now", return_value=datetime.datetime(2024, 6, 14)):
+            result = await proc.run_quality_scan(sample_size=1)
+        assert result["tier"] == proc._quality_tier
+        assert proc._quality_tier_by_table["daily_quotes"] == 3
+        assert proc._quality_tier_by_table["financial_reports"] == 3
+
+    @pytest.mark.asyncio
+    async def test_scan_marks_write_degraded_critical(self):
+        """D02-04: WriteQuality.is_degraded 的关键表必须纳入表级门控并落 CRITICAL。"""
+        WriteQuality().record_write("daily_indicators", rows=100, coerced_rows=10)
+        proc = self._scan_ready_proc()
+        with patch("data.mixins.health_mixin.get_now", return_value=datetime.datetime(2024, 6, 14)):
+            result = await proc.run_quality_scan(sample_size=1)
+        assert result["tier"] == 0
+        assert proc._quality_tier_by_table["daily_indicators"] == 0
+
 
 class TestAssignBasicTierExtended:
     @pytest.mark.asyncio
@@ -975,7 +1096,8 @@ class TestAssignBasicTierExtended:
         proc.cache.sync_dao.get_sync_status = AsyncMock(return_value=sync_df)
         proc.cache.quote_dao.get_latest_trade_date = AsyncMock(side_effect=Exception("DB error"))
         await proc._assign_basic_tier()
-        assert proc._quality_tier == 1
+        # R21: 无法确认行情日期（同步元数据为空且 DB 兜底失败）→ CRITICAL，不得放行 BRONZE。
+        assert proc._quality_tier == 0
 
     @pytest.mark.asyncio
     async def test_stale_quotes_with_db_fallback(self):
@@ -1059,7 +1181,8 @@ class TestAssignBasicTierExtended:
             with patch("data.mixins.health_mixin.parse_date") as mock_parse:
                 mock_parse.side_effect = ValueError("bad date")
                 await proc._assign_basic_tier()
-                assert proc._quality_tier == 1
+                # R21: 日期解析失败属「未知」→ CRITICAL。
+                assert proc._quality_tier == 0
 
 
 class TestCheckDataHealthExtended:
@@ -2221,6 +2344,8 @@ class TestRunQualityScanDeepBranches:
             mock_now.return_value = datetime.datetime(2024, 6, 14)
             result = await proc.run_quality_scan(sample_size=5)
             assert "score" in result
+            # 覆盖度快照不可用时不得落宽松表级等级，表级门控回退全局 tier。
+            assert proc._quality_tier_by_table == {}
 
     @pytest.mark.asyncio
     async def test_scan_latest_trade_date_exception(self):
@@ -2598,12 +2723,16 @@ class TestTierByTableCoverageIsolation:
 
     @pytest.mark.asyncio
     async def test_fast_path_stale_critical_not_overwritten(self):
-        """fast-path: 已判 stale 的 financial_reports 不得被后续新鲜度分类抬升。"""
+        """fast-path: 已判 stale 的 financial_reports 不得被后续新鲜度分类抬升。
+
+        财报阈值已按表区分为 TIER_FINANCIAL_FRESHNESS_DAYS（100 天），因此这里
+        必须构造超过 100 天的财报滞后，才能命中「stale」而非被误判为新鲜。
+        """
         proc = FakeProcessor()
         sync_df = pd.DataFrame(
             {
                 "table_name": list(self._CRIT),
-                "last_data_date": ["20240614", "20240601", "20240614", "20240614"],
+                "last_data_date": ["20240614", "20230101", "20240614", "20240614"],
                 "status": ["success"] * 4,
                 "last_result_status": ["success"] * 4,
                 "record_count": [5000, 100, 5000, 5000],
