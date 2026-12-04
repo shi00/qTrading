@@ -22,6 +22,11 @@ from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
 
+# R9 / D01-06: DataSanitizer.sanitize_args 仅在 sensitive_patterns 为 None 时启用
+# 默认敏感键表。自定义 sanitize_params 必须与其取并集，避免覆盖基础脱敏键导致
+# 默认脱敏失效；显式空列表同样不得关闭默认脱敏。
+_DEFAULT_SENSITIVE_PARAMS: tuple[str, ...] = ("token", "password", "key", "secret")
+
 
 class PerfThreshold:
     """标准性能红线界定（毫秒）"""
@@ -116,7 +121,8 @@ def log_async_operation(
 
     Args:
         operation_name: 操作名称(默认使用函数名)
-        sanitize_params: 需要脱敏的参数名列表
+        sanitize_params: 需要脱敏的参数名列表；为 None 时使用 DataSanitizer 默认
+            敏感键表，传入自定义键时与默认键取并集（空列表亦无法关闭默认脱敏）
         log_args: 是否记录参数
         log_result: 是否记录返回值
         log_exceptions: 是否记录异常
@@ -128,6 +134,14 @@ def log_async_operation(
         async def sync_daily_market_snapshot(self, trade_date=None):
             ...
     """
+
+    # None 交由 sanitize_args 启用默认敏感键表；自定义键与默认键并集（R9 / D01-06）。
+    effective_sanitize_params: list[str] | None = None
+    if sanitize_params is not None:
+        effective_sanitize_params = list(_DEFAULT_SENSITIVE_PARAMS)
+        effective_sanitize_params.extend(
+            pattern for pattern in sanitize_params if pattern not in effective_sanitize_params
+        )
 
     def decorator(func: F) -> F:
         # 确定操作名称
@@ -147,7 +161,7 @@ def log_async_operation(
 
                 clean_args, clean_kwargs = DataSanitizer.sanitize_args(
                     *(args[1:] if has_self and args else args),
-                    sensitive_patterns=sanitize_params or [],
+                    sensitive_patterns=effective_sanitize_params,
                     **kwargs,
                 )
 

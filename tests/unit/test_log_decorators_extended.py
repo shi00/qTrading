@@ -201,6 +201,51 @@ class TestLogAsyncOperation:
         assert "secret_token_12345" not in log_capture.text
 
     @pytest.mark.asyncio
+    async def test_log_args_default_sanitizes_sensitive_kwargs(self, log_capture):
+        """未传 sanitize_params 时，默认敏感键（api_key/password）不得明文落日志（D01-06 / R9）。"""
+
+        @log_async_operation(operation_name="test_default_sanitize", log_args=True)
+        async def func_with_credentials(api_key: str, password: str):
+            return "done"
+
+        await func_with_credentials(api_key="sk-secret", password="pwd")
+
+        assert "sk-secret" not in log_capture.text
+        assert "pwd" not in log_capture.text
+        # 键名仍应保留，证明参数日志本身未被跳过
+        assert "api_key" in log_capture.text
+        assert "password" in log_capture.text
+
+    @pytest.mark.asyncio
+    async def test_custom_sanitize_params_keeps_default_keys(self, log_capture):
+        """自定义 sanitize_params 与默认敏感键取并集，不得覆盖默认脱敏键（D01-06 / R9）。"""
+
+        @log_async_operation(
+            operation_name="test_custom_sanitize",
+            log_args=True,
+            sanitize_params=["custom_field"],
+        )
+        async def func_with_custom_field(custom_field: str, api_key: str):
+            return "done"
+
+        await func_with_custom_field(custom_field="custom-secret-value", api_key="sk-secret")
+
+        assert "custom-secret-value" not in log_capture.text
+        assert "sk-secret" not in log_capture.text
+
+    @pytest.mark.asyncio
+    async def test_empty_sanitize_params_keeps_default_keys(self, log_capture):
+        """显式空列表不得关闭默认敏感键脱敏（D01-06 / R9）。"""
+
+        @log_async_operation(operation_name="test_empty_sanitize", log_args=True, sanitize_params=[])
+        async def func_with_secret(token: str):
+            return "done"
+
+        await func_with_secret(token="secret_token_12345")
+
+        assert "secret_token_12345" not in log_capture.text
+
+    @pytest.mark.asyncio
     async def test_exception_logging(self, log_capture):
         """被装饰函数抛异常时应记录 failed 日志并包含异常类型，随后重新抛出。"""
 
