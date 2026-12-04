@@ -100,7 +100,8 @@ fn acquire_lock(layout: &Layout) -> Result<MaintenanceLock, u8> {
     }
 }
 
-/// D16-F03：restore 前确认源 PGDATA 没有仍在运行的实例。
+/// D16-F03 / D02-07：restore、maintenance-shell 等维护流程在 setup/initdb/目录切换
+/// 或启动临时实例前，确认源 PGDATA 没有仍在运行的实例。
 ///
 /// 维护锁只排除协作进程（qTrading / 其他 sidecar）。sidecar 崩溃或被 kill 后锁由
 /// OS 释放，但 postgres 可能仍在运行；锁可获取 ≠ 源集群已停止。因此必须在任何
@@ -118,7 +119,7 @@ fn ensure_source_cluster_idle(layout: &Layout, phase: &str) -> Result<(), u8> {
     };
     if !pgbin::process_alive(info.pid) {
         tracing::warn!(
-            "stale postmaster.pid (pid {}) ignored before restore ({phase})",
+            "stale postmaster.pid (pid {}) ignored before maintenance ({phase})",
             info.pid
         );
         return Ok(());
@@ -136,7 +137,7 @@ fn ensure_source_cluster_idle(layout: &Layout, phase: &str) -> Result<(), u8> {
         Ok(identity) => {
             eprintln!(
                 "[sidecar] {phase}：源 PGDATA 仍有 PostgreSQL 实例在运行（pid {}，启动于 {}）。\
-                 restore 不会自动停止或切换正在使用的数据目录；{stop_hint}。",
+                 本维护流程不会自动停止或切换正在使用的数据目录；{stop_hint}。",
                 identity.pid, identity.postmaster_started_at
             );
             Err(exit_codes::LOCK_CONFLICT)
@@ -144,7 +145,7 @@ fn ensure_source_cluster_idle(layout: &Layout, phase: &str) -> Result<(), u8> {
         // 存活探测与身份读取之间进程已退出（含僵尸）：按已停止处理，绝不发送信号。
         Err(e) if e.is_not_running() => {
             tracing::warn!(
-                "postgres pid {} exited during restore guard ({phase}): {e}",
+                "postgres pid {} exited during maintenance guard ({phase}): {e}",
                 info.pid
             );
             Ok(())
@@ -152,7 +153,7 @@ fn ensure_source_cluster_idle(layout: &Layout, phase: &str) -> Result<(), u8> {
         Err(e) => {
             eprintln!(
                 "[sidecar] {phase}：PID {} 在运行但无法证明其属于源 PGDATA {}（{e}）。\
-                 restore 按 fail closed 拒绝切换，不会向该 PID 发送信号；{stop_hint}，\
+                 本维护流程按 fail closed 拒绝继续，不会向该 PID 发送信号；{stop_hint}，\
                  或人工确认该进程归属后重试。",
                 info.pid,
                 layout.data_dir.display()
@@ -2092,6 +2093,30 @@ pub async fn maintenance_shell(args: cli::MaintenanceShellArgs) -> Result<(), u8
             );
             return Err(exit_codes::DATA_DIR_ABNORMAL);
         }
+    }
+    // D02-07：维护锁只排除协作进程，sidecar 崩溃后锁由 OS 释放但 postgres 可能仍在运行。
+    // 启动临时实例前必须确认源集群空闲：活 PID（含无法证明归属）→ LOCK_CONFLICT，
+    // 不得进入 TempInstance::start；其启动失败分支会 graded_stop 停掉该活实例。
+    ensure_source_cluster_idle(&layout, "maintenance-shell 开始前")?;
+    if let Some(info) = pgbin::read_postmaster_pid(&layout.data_dir) {
+        if pgbin::process_alive(info.pid) {
+            // 守卫返回后到此处之间可能有外部实例写入新 pid（或 PID 被复用）：仍 fail closed，
+            // 不清理、不启动，避免后续失败补偿误停不属于本次的实例。
+            eprintln!(
+                "[sidecar] maintenance-shell 开始前检测到 PID {} 存活，拒绝启动第二实例；\
+                 请先执行 `qtrading-pg-sidecar stop --data-dir {}` 并确认实例已停止",
+                info.pid,
+                layout.data_dir.display()
+            );
+            return Err(exit_codes::LOCK_CONFLICT);
+        }
+        // 只有「PID 已死」可证明 pid 文件 stale 时才清理（与 reset-password 同款）；
+        // 否则 pg_ctl start 会因残留 pid 文件拒绝启动。
+        tracing::warn!(
+            "stale postmaster.pid (pid {}) removed before maintenance-shell",
+            info.pid
+        );
+        let _ = std::fs::remove_file(layout.data_dir.join("postmaster.pid"));
     }
     let password = load_password(&layout)?;
     setup::ensure_binaries(&layout, &|msg| tracing::info!("{msg}")).await?;
@@ -4458,6 +4483,64 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// D02-07：`maintenance-shell` 开始前遇活实例（无法证明归属的活 PID）→ LOCK_CONFLICT，
+    /// 不改写/删除 pid 文件，也不进入 `TempInstance::start`（其失败补偿会 graded_stop 活实例）。
+    #[tokio::test]
+    async fn maintenance_shell_rejects_alive_postgres_without_removing_pid() {
+        let dir = unique_tmp("shell-alive");
+        let data_dir = dir.join("postgres/16/data");
+        // 必须先建立完整 cluster，否则 guard_data_dir 先返回 DATA_DIR_ABNORMAL(40)。
+        make_fake_cluster(&data_dir);
+        write_postmaster_pid(&data_dir, std::process::id(), 1_784_505_600);
+        let pid_path = data_dir.join("postmaster.pid");
+        let before = std::fs::read(&pid_path).unwrap();
+
+        let args = cli::MaintenanceShellArgs {
+            data_dir: data_dir.clone(),
+            install_dir: None,
+            database: DEFAULT_DATABASE.to_string(),
+            username: DEFAULT_USERNAME.to_string(),
+        };
+        assert_eq!(
+            maintenance_shell(args).await,
+            Err(exit_codes::LOCK_CONFLICT),
+            "活实例必须 fail closed，不得启动第二实例或停止它"
+        );
+        assert_eq!(
+            std::fs::read(&pid_path).unwrap(),
+            before,
+            "拒绝路径不得改写/删除源 postmaster.pid"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-07：可证明 stale（PID 已死）的 pid 文件在启动前被清理，随后进入既有密码前置检查。
+    #[tokio::test]
+    async fn maintenance_shell_clears_stale_dead_pid_then_checks_password() {
+        let dir = unique_tmp("shell-stale");
+        let data_dir = dir.join("postgres/16/data");
+        make_fake_cluster(&data_dir);
+        write_postmaster_pid(&data_dir, 4_000_000, 1_234_567_890);
+
+        let args = cli::MaintenanceShellArgs {
+            data_dir: data_dir.clone(),
+            install_dir: None,
+            database: DEFAULT_DATABASE.to_string(),
+            username: DEFAULT_USERNAME.to_string(),
+        };
+        // 故意不写 password file：清理 stale pid 后应停在密码前置检查（exit 16），
+        // 证明守卫已放行而不是停留在 LOCK_CONFLICT。
+        assert_eq!(
+            maintenance_shell(args).await,
+            Err(exit_codes::PASSWORD_FAILED)
+        );
+        assert!(
+            !data_dir.join("postmaster.pid").exists(),
+            "PID 已死可证明 stale 时必须清理 pid 文件，否则 pg_ctl start 会拒绝启动"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ---- P3-Rust-Coverage-D38: 补充 doctor 残留物报告与边界分支 ----
