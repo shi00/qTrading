@@ -191,6 +191,8 @@ def SettingsView(
     current_tab, set_current_tab = ft.use_state(0)
     visited_tabs, set_visited_tabs = ft.use_state({0})
     ft.use_state(get_observable_state)
+    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
 
     # --- UX-01: 应用外部导航深链的子页激活请求 ---
     def _apply_target_subtab() -> None:

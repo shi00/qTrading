@@ -1018,6 +1018,8 @@ def StockDetailDialog(
     """
     # --- i18n 订阅（locale 切换自动重渲染）---
     ft.use_state(get_observable_state)
+    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
 
     # --- dialog 显隐 state（从 prop 初始化）---
     open_, set_open = ft.use_state(open_state)

@@ -306,7 +306,7 @@ class TestResearchConfigCardWiring:
         import flet as ft
 
         import ui.views.settings_tabs.research_config_card as card_mod
-        from tests.unit.ui.render_helper import render_component
+        from tests.unit.ui.component_renderer import make_component, render_once
         from ui.viewmodels.ai_brain_settings_view_model import AIBrainSettingsState
 
         # SectionHeader 内部用 ft.use_state、DashboardCard 为 @ft.component（需 page 上下文），
@@ -325,13 +325,15 @@ class TestResearchConfigCardWiring:
             research_model_label="openai/gpt-x",
         )
 
-        control = render_component(
-            card_mod.ResearchConfigCard,
-            state=state,
-            vm=vm,
-            budget_text="100",
-            on_save=lambda: requested.append("save"),
-            on_request_reset_prompt=lambda: requested.append("reset"),
+        control = render_once(
+            make_component(
+                card_mod.ResearchConfigCard,
+                state=state,
+                vm=vm,
+                budget_text="100",
+                on_save=lambda: requested.append("save"),
+                on_request_reset_prompt=lambda: requested.append("reset"),
+            )
         )
 
         widgets = list(_walk(control))
