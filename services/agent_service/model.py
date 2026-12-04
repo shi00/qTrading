@@ -1,7 +1,7 @@
 """Agent 模型桥（B-02-4，DD §10.1 / HANDOFF §6.2-6.3）：GatewayModel。
 
-pydantic-ai 固定框架（pydantic-ai-slim==2.66.0）与 ScenarioExecutor 聊天链的
-唯一桥接层（§2 扩展清单：模型桥唯一性）：
+pydantic-ai 固定框架（pydantic-ai-slim，版本以 pyproject.toml 锁定值为准）与
+ScenarioExecutor 聊天链的唯一桥接层（§2 扩展清单：模型桥唯一性）：
 
 - **GatewayModel**（Model 子类）：``prepare_request`` / ``prepare_messages``
   沿 SDK 基类（超类钩子语义，不旁路）；SDK 消息 → core ``ChatTurnRequest``
