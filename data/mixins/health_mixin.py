@@ -256,6 +256,8 @@ class HealthCheckMixin:
                     db_max_date = await self.cache.quote_dao.get_latest_trade_date()
                     if db_max_date:
                         latest_quote_date = str(db_max_date)
+            except EngineDisposedError:
+                raise
             except Exception as e:
                 logger.error(
                     "[DataProcessor] FastCheck | ❌ Deep DB fallback totally failed: %s",
@@ -264,18 +266,24 @@ class HealthCheckMixin:
                 )
 
             if not latest_quote_date:
-                self._quality_tier = 1
-                logger.debug(
-                    "[DataProcessor] FastCheck | No last quote explicitly set in stats. Attempting verify...",
+                # R21: 无法确认任何行情日期属「未知」，不得伪装为可放行的 BRONZE(1)。
+                # docstring 已声明「daily_quotes never synced → CRITICAL(0)」，此处对齐。
+                self._quality_tier = 0
+                self._quality_tier_by_table = {}
+                logger.warning(
+                    "[DataProcessor] FastCheck | ⚠️ No quote date available from metadata or DB. "
+                    "Degrading Tier to CRITICAL (0)",
                 )
                 return
 
             try:
                 normalized = to_yyyymmdd_str(latest_quote_date)
                 if not normalized:
-                    self._quality_tier = 1
+                    # R21: 日期非法/不可解析属「未知」，保守落 CRITICAL(0) 而非可放行 BRONZE。
+                    self._quality_tier = 0
+                    self._quality_tier_by_table = {}
                     logger.warning(
-                        "[DataProcessor] FastCheck | ⚠️ Invalid quote date '%s'. Degrading to BRONZE.",
+                        "[DataProcessor] FastCheck | ⚠️ Invalid quote date '%s'. Degrading to CRITICAL (0).",
                         latest_quote_date,
                     )
                     return
@@ -300,6 +308,8 @@ class HealthCheckMixin:
                                 "[DataProcessor] FastCheck | DB MAX swept. Lag settled as %sd",
                                 days_lag,
                             )
+                    except EngineDisposedError:
+                        raise
                     except Exception as e:
                         logger.warning(
                             "[DataProcessor] FastCheck | ⚠️ Fallback DB query aborted: %s",
@@ -307,9 +317,11 @@ class HealthCheckMixin:
                         )
 
             except (ValueError, TypeError):
-                self._quality_tier = 1
+                # R21: 日期不可解析属「未知」，保守落 CRITICAL(0) 而非可放行 BRONZE。
+                self._quality_tier = 0
+                self._quality_tier_by_table = {}
                 logger.warning(
-                    "[DataProcessor] FastCheck | ⚠️ Malformed date '%s'. Degrading to BRONZE.",
+                    "[DataProcessor] FastCheck | ⚠️ Malformed date '%s'. Degrading to CRITICAL (0).",
                     latest_quote_date,
                 )
                 return
@@ -340,7 +352,14 @@ class HealthCheckMixin:
                     if normalized:
                         try:
                             table_lag = (get_now() - parse_date(normalized, "%Y%m%d")).days
-                            if table_lag > TIER_QUOTE_FRESHNESS_DAYS:
+                            # D02-04: 财报正常同步周期为 7~30 天，不得沿用行情 5 天阈值；
+                            # 其余 critical 表按行情新鲜度判定。
+                            threshold = (
+                                TIER_FINANCIAL_FRESHNESS_DAYS
+                                if table == "financial_reports"
+                                else TIER_QUOTE_FRESHNESS_DAYS
+                            )
+                            if table_lag > threshold:
                                 stale_critical.append(table)
                         except (ValueError, TypeError):
                             stale_critical.append(table)
@@ -410,14 +429,18 @@ class HealthCheckMixin:
                 "[DataProcessor] FastCheck | Derived fast Tier parameter = %s",
                 self._quality_tier,
             )
+        except EngineDisposedError:
+            raise
         except Exception as e:
             logger.error(
                 "[DataProcessor] FastCheck | ❌ Critical crash during evaluate: %s",
                 DataSanitizer.sanitize_error(e),
                 exc_info=True,
             )
-            # If we can't even read metadata, be conservative but don't block everything
-            self._quality_tier = 1
+            # R21: 元数据读取崩溃属「未知」，不得伪装为可放行 BRONZE；同时清空
+            # per-table 门控，避免上一轮残留的宽松表级等级绕过全局 CRITICAL。
+            self._quality_tier = 0
+            self._quality_tier_by_table = {}
 
     @log_async_operation(
         operation_name="probe_api_trade_calendar",
@@ -550,6 +573,8 @@ class HealthCheckMixin:
             # 1.5 Concept Health
             try:
                 concept_count = await self.cache.get_concept_count()
+            except EngineDisposedError:
+                raise
             except Exception as e:
                 logger.error(
                     "[DataProcessor] QualityScan | ❌ Concept sweep crash: %s",
@@ -712,6 +737,8 @@ class HealthCheckMixin:
                     if fc:
                         valid_values = [v for v in fc.values() if v is not None]
                         avg_fund = sum(valid_values) / len(valid_values) if valid_values else None
+            except EngineDisposedError:
+                raise
             except Exception as e:
                 logger.debug("[DataProcessor] HealthCheck | Field completeness check skipped: %s", e)
             try:
@@ -791,6 +818,8 @@ class HealthCheckMixin:
             }
             self._health_cache = {"time": now, "data": result_dict}
             return result_dict
+        except EngineDisposedError:
+            raise
         except Exception as e:
             # R9: 用 DataSanitizer.sanitize_error 脱敏，避免异常对象泄露 DB 密码/API token
             safe = DataSanitizer.sanitize_error(e)
@@ -1014,17 +1043,34 @@ class HealthCheckMixin:
 
             deep_health = {}
             fin_fresh_ratio = 0.0
-            missing_critical = False
+            critical_tables = [
+                name for name, meta in TABLE_DEFINITIONS.items() if meta.get("quality_config", {}).get("critical")
+            ]
+            # D02-04: 保存具体缺失/降级的表名（而非仅 bool），供本轮表级门控落表。
+            missing_critical_tables: list[str] = []
+            coverage_ok = False
             try:
                 deep_health = await self.cache.check_comprehensive_health(cancel_event=self._get_cancel_event())  # type: ignore[attr-defined]  # mixin 依赖宿主 DataProcessor 提供 _get_cancel_event
                 tables = deep_health.get("tables", {}) if isinstance(deep_health, dict) else {}
                 fin_fresh_ratio = tables.get("financial_reports", {}).get("ratio", 0.0)
-                critical_tables = [
-                    name for name, meta in TABLE_DEFINITIONS.items() if meta.get("quality_config", {}).get("critical")
-                ]
-                missing_critical = any(tables.get(t, {}).get("ratio", 0.0) < 0.1 for t in critical_tables)
+                missing_critical_tables = [t for t in critical_tables if tables.get(t, {}).get("ratio", 0.0) < 0.1]
+                coverage_ok = True
+            except EngineDisposedError:
+                raise
             except Exception as e:
                 logger.debug("[DataProcessor] QualityScan | Coverage snapshot skipped: %s", e)
+            # DAT-03: 关键表最近一次写入日期 coerce 率超阈值 → 视为质量降级，
+            # 与 check_data_health 同口径纳入 missing_critical，阻断依赖策略。
+            # 该判定不依赖覆盖度快照，故独立于上方 try 执行。
+            write_quality = WriteQuality()
+            for t in critical_tables:
+                if t not in missing_critical_tables and write_quality.is_degraded(t):
+                    missing_critical_tables.append(t)
+                    logger.warning(
+                        "[DataProcessor] QualityScan | ⚠️ 关键表 %s 最近一次写入日期字段 coerce 率超阈值，视为质量降级。",
+                        t,
+                    )
+            missing_critical = bool(missing_critical_tables)
 
             # 2. Prepare Context
             scan_results = {"continuity": [], "recency": [], "nulls": []}
@@ -1041,6 +1087,8 @@ class HealthCheckMixin:
                     end_date_obj = parse_date(str(latest_closed_trade_date))
                 else:
                     end_date_obj = get_now().date()
+            except EngineDisposedError:
+                raise
             except Exception as e:
                 logger.debug("[DataProcessor] QualityScan | Latest trade date fallback: %s", e)
                 end_date_obj = get_now().date()
@@ -1148,6 +1196,8 @@ class HealthCheckMixin:
                 latest_td = await self.cache.quote_dao.get_latest_trade_date()
                 if latest_td:
                     fundamental_completeness = await self.cache.get_field_completeness(latest_td)
+            except EngineDisposedError:
+                raise
             except Exception as e:
                 logger.debug("[DataProcessor] QualityScan | Fundamental completeness check skipped: %s", e)
 
@@ -1199,6 +1249,21 @@ class HealthCheckMixin:
             )
 
             self._quality_tier = tier
+            # D02-04: 深扫后按 check_data_health 同口径刷新表级门控，避免沿用上一轮
+            # 陈旧值；缺失/降级的 critical 表显式 CRITICAL(0)，其余按新鲜度分类。
+            # 覆盖度快照不可用时（coverage_ok=False）不落宽松等级，表级门控回退全局 tier。
+            self._quality_tier_by_table = {}
+            if coverage_ok:
+                if "daily_quotes" not in missing_critical_tables:
+                    self._quality_tier_by_table["daily_quotes"] = _classify_table_tier(lag_days=int(avg_recency))
+                if "financial_reports" not in missing_critical_tables:
+                    self._quality_tier_by_table["financial_reports"] = _classify_table_tier(
+                        fin_lag_days=fin_lag_days,
+                        is_financial=True,
+                        avg_fundamental=avg_fundamental if fundamental_completeness else None,
+                    )
+            for _t in missing_critical_tables:
+                self._quality_tier_by_table[_t] = 0
             fin_score_str = f"{fundamental_score:.0f}" if fundamental_score is not None else "N/A"
             logger.info(
                 "[DataProcessor] QualityScan | ✅ Thorough evaluation complete. "
@@ -1226,6 +1291,8 @@ class HealthCheckMixin:
                 progress_callback(100, 100, Message("scan_complete"))
             return result
 
+        except EngineDisposedError:
+            raise
         except Exception as e:
             # R9: 用 DataSanitizer.sanitize_error 脱敏，避免异常对象泄露 DB 密码/API token
             safe = DataSanitizer.sanitize_error(e)
