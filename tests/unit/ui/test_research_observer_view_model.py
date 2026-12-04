@@ -657,6 +657,79 @@ class TestDraftAndSubmit:
         assert vm.state.draft_for("d-1") == ""
 
     @pytest.mark.asyncio
+    async def test_leaf_questions_are_answerable_and_multi_select_keeps_all_choices(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {
+                        "header": "口径",
+                        "question": "用哪个口径？",
+                        "options": ["前复权", "不复权"],
+                        "multi_select": False,
+                    },
+                    {
+                        "header": "范围",
+                        "question": "包含哪些？",
+                        "options": ["A", "B", "C"],
+                        "multi_select": True,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        service = _FakeService(
+            read=_session_read(decisions=(_decision("d-1", kind="leaf_clarification", question_payload=payload),))
+        )
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        decision = vm.state.decisions[0]
+
+        assert decision.answerable is True
+        assert [question.header for question in decision.questions] == ["口径", "范围"]
+        vm.set_decision_option("d-1", "口径", "前复权")
+        vm.set_decision_option("d-1", "口径", "不复权")
+        assert vm.state.selected_options("d-1", "口径") == ("不复权",)
+        vm.set_decision_option("d-1", "范围", "A")
+        vm.set_decision_option("d-1", "范围", "C")
+        assert vm.state.selected_options("d-1", "范围") == ("A", "C")
+
+        await vm.submit_answer("d-1", execution_id="e-1", round_id="r-1")
+
+        assert len(service.answer_calls) == 1
+        sent = json.loads(service.answer_calls[0].answer_payload)
+        assert sent == {
+            "answers": [
+                {"header": "口径", "selected": ["不复权"]},
+                {"header": "范围", "selected": ["A", "C"]},
+            ]
+        }
+
+    @pytest.mark.asyncio
+    async def test_leaf_incomplete_questions_block_submit(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {"header": "口径", "question": "用哪个口径？", "options": ["前复权", "不复权"]},
+                    {"header": "范围", "question": "包含哪些？", "options": ["A", "B"]},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        service = _FakeService(
+            read=_session_read(decisions=(_decision("d-1", kind="leaf_clarification", question_payload=payload),))
+        )
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        vm.set_decision_option("d-1", "口径", "前复权")
+
+        await vm.submit_answer("d-1", execution_id="e-1", round_id="r-1")
+
+        assert vm.state.error_key == "agent_research_leaf_answer_incomplete"
+        assert service.answer_calls == []
+
+    @pytest.mark.asyncio
     async def test_submit_without_round_skips_delivery_and_hints_next_turn(self) -> None:
         """派发前澄清答复没有可投递轮次：保存即完成，明确提示下一轮带上。"""
 

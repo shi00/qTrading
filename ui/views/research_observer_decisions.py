@@ -9,6 +9,7 @@ from collections.abc import Callable
 
 import flet as ft
 
+from core.agent_types import LEAF_CLARIFICATION_DECISION_KIND
 from ui.i18n import I18n
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.research_observer_view_model import (
@@ -28,17 +29,82 @@ _PENDING_STAGE_KEYS = {
 }
 
 
+def _build_leaf_question_controls(
+    decision: PendingDecision,
+    state: ResearchObserverState,
+    *,
+    on_option_toggle: Callable[[str, str, str], None],
+    on_question_draft_change: Callable[[str, str, str], None],
+) -> list[ft.Control]:
+    """叶内追问逐题控件：单选 RadioGroup / 多选 Checkbox + 自定义文本（互斥）。"""
+
+    rows: list[ft.Control] = []
+    for question in decision.questions:
+        rows.append(
+            ft.Text(
+                f"{question.header}: {question.question}",
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                weight=ft.FontWeight.BOLD,
+                color=AppColors.TEXT_PRIMARY,
+            )
+        )
+        selected = state.selected_options(decision.decision_id, question.header)
+        if question.options:
+            if question.multi_select:
+                rows.extend(
+                    ft.Checkbox(
+                        label=option,
+                        value=option in selected,
+                        on_change=lambda _e, d=decision.decision_id, h=question.header, o=option: on_option_toggle(
+                            d, h, o
+                        ),
+                    )
+                    for option in question.options
+                )
+            else:
+                rows.append(
+                    ft.RadioGroup(
+                        value=selected[0] if selected else None,
+                        content=ft.Column(
+                            [ft.Radio(value=option, label=option) for option in question.options],
+                            spacing=AppStyles.SPACING_XS,
+                        ),
+                        on_change=lambda e, d=decision.decision_id, h=question.header: on_option_toggle(
+                            d, h, e.control.value or ""
+                        ),
+                    )
+                )
+        rows.append(
+            ft.TextField(
+                key=f"agent_research_question_{decision.decision_id}_{question.header}",
+                value=state.question_draft_for(decision.decision_id, question.header),
+                label=I18n.get("agent_research_leaf_custom_label"),
+                hint_text=I18n.get("agent_research_answer_hint"),
+                multiline=True,
+                min_lines=1,
+                max_lines=3,
+                text_size=AppStyles.FONT_SIZE_BODY_SM,
+                on_change=lambda e, d=decision.decision_id, h=question.header: on_question_draft_change(
+                    d, h, e.control.value or ""
+                ),
+            )
+        )
+    return rows
+
+
 def build_decision_card(
     decision: PendingDecision,
     *,
-    draft: str,
+    state: ResearchObserverState,
     submitting: bool,
     on_draft_change: Callable[[str, str], None],
     on_submit: Callable[[str, str, str | None], None],
+    on_option_toggle: Callable[[str, str, str], None],
+    on_question_draft_change: Callable[[str, str, str], None],
 ) -> ft.Control:
     """单个必要决定的阅读卡（授权类只读，不给提交入口）。"""
 
-    is_clarification = decision.decision_kind == "user_choice"
+    is_clarification = decision.decision_kind in ("user_choice", LEAF_CLARIFICATION_DECISION_KIND)
     title_key = "agent_research_clarification_title" if is_clarification else "agent_research_decision_fmt"
     if is_clarification:
         title = I18n.get(title_key)
@@ -52,7 +118,7 @@ def build_decision_card(
             color=AppColors.TEXT_PRIMARY,
         )
     ]
-    if decision.question_text:
+    if decision.question_text and not decision.questions:
         rows.append(
             ft.Text(
                 decision.question_text,
@@ -60,7 +126,7 @@ def build_decision_card(
                 color=AppColors.TEXT_PRIMARY,
             )
         )
-    if is_clarification:
+    if is_clarification and decision.options and not decision.questions:
         for option in decision.options:
             rows.append(
                 ft.Text(
@@ -69,14 +135,14 @@ def build_decision_card(
                     color=AppColors.TEXT_PRIMARY,
                 )
             )
-        if decision.impact is not None:
-            rows.append(
-                ft.Text(
-                    I18n.get("agent_research_clarification_impact").format(impact=decision.impact),
-                    size=AppStyles.FONT_SIZE_CAPTION,
-                    color=AppColors.TEXT_HINT,
-                )
+    if is_clarification and decision.impact is not None:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_clarification_impact").format(impact=decision.impact),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
             )
+        )
     if decision.expires_at is not None:
         rows.append(
             ft.Text(
@@ -86,24 +152,34 @@ def build_decision_card(
             )
         )
     if decision.answerable:
-        rows.append(
-            ft.TextField(
-                # 输入态（含未上屏的输入法组合串与光标/选区）跟随决定归属，而不是
-                # 列表位置：决定列表增删后同位置控件不再是同一张卡。
-                key=f"agent_research_answer_{decision.decision_id}",
-                value=draft,
-                label=I18n.get("agent_research_answer_label"),
-                hint_text=I18n.get("agent_research_answer_hint"),
-                multiline=True,
-                min_lines=2,
-                max_lines=4,
-                text_size=AppStyles.FONT_SIZE_BODY_SM,
-                on_change=lambda e, decision_id=decision.decision_id: on_draft_change(
-                    decision_id,
-                    e.control.value or "",
-                ),
+        if decision.questions:
+            rows.extend(
+                _build_leaf_question_controls(
+                    decision,
+                    state,
+                    on_option_toggle=on_option_toggle,
+                    on_question_draft_change=on_question_draft_change,
+                )
             )
-        )
+        else:
+            rows.append(
+                ft.TextField(
+                    # 输入态（含未上屏的输入法组合串与光标/选区）跟随决定归属，而不是
+                    # 列表位置：决定列表增删后同位置控件不再是同一张卡。
+                    key=f"agent_research_answer_{decision.decision_id}",
+                    value=state.draft_for(decision.decision_id),
+                    label=I18n.get("agent_research_answer_label"),
+                    hint_text=I18n.get("agent_research_answer_hint"),
+                    multiline=True,
+                    min_lines=2,
+                    max_lines=4,
+                    text_size=AppStyles.FONT_SIZE_BODY_SM,
+                    on_change=lambda e, decision_id=decision.decision_id: on_draft_change(
+                        decision_id,
+                        e.control.value or "",
+                    ),
+                )
+            )
         rows.append(
             ft.TextButton(
                 content=ft.Text(
@@ -231,6 +307,8 @@ def build_decisions_section(
     *,
     on_draft_change: Callable[[str, str], None],
     on_submit: Callable[[str, str, str | None], None],
+    on_option_toggle: Callable[[str, str, str], None] = lambda *_a: None,
+    on_question_draft_change: Callable[[str, str, str], None] = lambda *_a: None,
 ) -> list[ft.Control]:
     """待处理事项（必要决定逐卡）+ 最近一次答复交付状态。"""
 
@@ -241,10 +319,12 @@ def build_decisions_section(
         rows.append(
             build_decision_card(
                 decision,
-                draft=state.draft_for(decision.decision_id),
+                state=state,
                 submitting=state.submitting,
                 on_draft_change=on_draft_change,
                 on_submit=on_submit,
+                on_option_toggle=on_option_toggle,
+                on_question_draft_change=on_question_draft_change,
             )
         )
     if state.answer_notice_key:

@@ -238,6 +238,59 @@ class TestDecisionActions:
         assert service.answer_calls == []
         assert vm.state.notice_key == NOTICE_EMPTY_ANSWER
 
+    def test_leaf_questions_answer_builds_answers_and_multi_select_keeps_all_choices(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {"header": "口径", "question": "用哪个口径？", "options": ["前复权", "不复权"]},
+                    {"header": "范围", "question": "包含哪些？", "options": ["A", "B", "C"], "multi_select": True},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        vm, service = _vm(facts=(_fact("d-leaf", decision_kind="leaf_clarification", question_payload=payload),))
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-leaf")
+        assert item is not None
+        assert item.clarification_actionable is True
+        assert [question.header for question in item.questions] == ["口径", "范围"]
+
+        vm.set_decision_option("d-leaf", "口径", "前复权")
+        vm.set_decision_option("d-leaf", "范围", "A")
+        vm.set_decision_option("d-leaf", "范围", "C")
+        assert vm.state.selected_options("d-leaf", "范围") == ("A", "C")
+
+        _run(vm.submit_answer("d-leaf"))
+
+        assert len(service.answer_calls) == 1
+        assert json.loads(service.answer_calls[0].answer_payload) == {
+            "answers": [
+                {"header": "口径", "selected": ["前复权"]},
+                {"header": "范围", "selected": ["A", "C"]},
+            ]
+        }
+
+    def test_leaf_incomplete_questions_are_not_submitted(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {"header": "口径", "question": "用哪个口径？", "options": ["前复权", "不复权"]},
+                    {"header": "范围", "question": "包含哪些？", "options": ["A", "B"]},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        vm, service = _vm(facts=(_fact("d-leaf", decision_kind="leaf_clarification", question_payload=payload),))
+        _run(vm.refresh())
+        vm.set_decision_option("d-leaf", "口径", "前复权")
+
+        _run(vm.submit_answer("d-leaf"))
+
+        assert service.answer_calls == []
+        assert vm.state.notice_key == "agent_research_leaf_answer_incomplete"
+
     def test_defer_keeps_item_and_expiry_without_write(self) -> None:
         expires = "2026-11-25T00:00:00.000000Z"
         vm, service = _vm(facts=(_fact("d-auth", decision_kind="tool_permission", expires_at=expires),))

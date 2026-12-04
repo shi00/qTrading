@@ -2628,6 +2628,88 @@ CLARIFICATION_ANSWER_SCHEMA: Final[CanonicalJson] = json_doc(
 
 
 @dataclass(frozen=True, slots=True)
+class LeafQuestionSpec:
+    """叶内追问的单题结构化规格（人答侧按题渲染单选/多选/自定义文本）。
+
+    ``options`` 为空表示该题只接受自由文本；``multi_select=False`` 时最多选一项。
+    字段与原生 ``AskUser`` 的 ``Question`` 对齐（header/question/options/multi_select）。
+    """
+
+    header: str
+    question: str
+    options: tuple[str, ...] = ()
+    multi_select: bool = False
+
+
+def parse_leaf_questions(payload: object) -> tuple[LeafQuestionSpec, ...]:
+    """从 ``question_payload`` 提取叶内逐题规格（坏项跳过，不补默认，R21）。
+
+    仅接受非空 ``header``/``question`` 文本；选项仅取非空文本；``multi_select``
+    仅接受 ``bool``。缺失、结构不合法或不可解释即返回空元组（不回填伪造题目）。
+    """
+
+    if not isinstance(payload, Mapping):
+        return ()
+    raw = payload.get("questions")
+    if not isinstance(raw, list):
+        return ()
+    specs: list[LeafQuestionSpec] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        header = item.get("header")
+        question = item.get("question")
+        if not isinstance(header, str) or not header.strip():
+            continue
+        if not isinstance(question, str) or not question.strip():
+            continue
+        raw_options = item.get("options")
+        options = (
+            tuple(option for option in raw_options if isinstance(option, str) and option.strip())
+            if isinstance(raw_options, list)
+            else ()
+        )
+        multi_select = item.get("multi_select")
+        specs.append(
+            LeafQuestionSpec(
+                header=header,
+                question=question,
+                options=options,
+                multi_select=multi_select if isinstance(multi_select, bool) else False,
+            )
+        )
+    return tuple(specs)
+
+
+#: 叶内追问答复 schema：既接受逐题结构化 ``{"answers": [...]}``，也接受兼容的
+#: 纯文本 ``{"text": ...}``；两者至少出现一个（单题自定义文本仍可作答）。
+LEAF_CLARIFICATION_ANSWER_SCHEMA: Final[CanonicalJson] = json_doc(
+    {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "minLength": 1},
+            "answers": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "required": ["header"],
+                    "properties": {
+                        "header": {"type": "string", "minLength": 1},
+                        "selected": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                        "custom_answer": {"type": "string", "minLength": 1},
+                    },
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "anyOf": [{"required": ["text"]}, {"required": ["answers"]}],
+        "additionalProperties": False,
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
 class SaveClarificationDecisionRequest:
     """澄清决定保存输入（派发前提问；``round_id`` 尚无）。
 
@@ -2686,6 +2768,8 @@ class SaveLeafQuestionDecisionRequest:
     impact: str
     resume_token: str
     expires_at: str
+    #: 逐题结构化规格（原生 ``AskUser`` 的原样投影；空元组表示仅文本兼容）。
+    questions: tuple[LeafQuestionSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2808,6 +2892,8 @@ class AnswerCommandFact:
     decision_kind: str
     #: 原生 external event 令牌；非原生等待决定（如 user_choice 文本回复）为 ``None``。
     resume_token: str | None
+    #: 叶内追问的逐题结构化规格（非叶决定为空元组；供投递侧构造原生答复）。
+    leaf_questions: tuple[LeafQuestionSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

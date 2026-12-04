@@ -66,6 +66,10 @@ def _ignore_two_texts(_first: str, _second: str) -> None:
     pass
 
 
+def _ignore_three_texts(_first: str, _second: str, _third: str) -> None:
+    pass
+
+
 def _build_body(
     state: ResearchObserverState,
     *,
@@ -119,6 +123,8 @@ def _build_body(
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
+    on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
+    on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
 ) -> ft.Control:
     """面板主体：会话列表 / 首问 / 计划预览 / 主会话 / 子任务树 / 成果 / 待处理决定。"""
 
@@ -241,7 +247,15 @@ def _build_body(
             on_cancel_export=on_cancel_export,
         )
     )
-    rows.extend(build_decisions_section(state, on_draft_change=on_draft_change, on_submit=on_submit))
+    rows.extend(
+        build_decisions_section(
+            state,
+            on_draft_change=on_draft_change,
+            on_submit=on_submit,
+            on_option_toggle=on_option_toggle,
+            on_question_draft_change=on_question_draft_change,
+        )
+    )
     # --- 跨会话待处理（P1-05）：记录/交付/消费分列，不只取首条会话 ---
     rows.append(build_pending_overview(state, on_retry_delivery=on_retry_delivery))
     if state.last_updated_at:
@@ -316,6 +330,8 @@ def ResearchObserverPanel(
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
+    on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
+    on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
 ) -> ft.Container:
     """非模态研究观察层（右侧公共区；收起只隐藏，不卸载业务页、不清草稿）。"""
 
@@ -432,6 +448,8 @@ def ResearchObserverPanel(
             on_confirm_export=on_confirm_export,
             on_cancel_export=on_cancel_export,
             message_handlers=message_handlers,
+            on_option_toggle=on_option_toggle,
+            on_question_draft_change=on_question_draft_change,
         )
     )
     return ft.Container(
