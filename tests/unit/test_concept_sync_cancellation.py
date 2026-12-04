@@ -9,6 +9,7 @@
 DataProcessor.run_concept_sync 的取消由 test_data_processor_concept_sync.py 覆盖。
 """
 
+import asyncio
 import gc
 import warnings
 
@@ -333,3 +334,72 @@ class TestLimitListStoppedCancellation:
             assert mock_check.call_count == 1  # 仅入口检查点（停写后无循环检查点）
             ctx.cache.stock_dao.clear_all_limit_concepts.assert_awaited_once()
             ctx.cache.stock_dao.overwrite_limit_concepts.assert_not_called()
+
+
+class TestAKShareHostCancelEvent:
+    """D03-08：仅置位宿主 context.cancel_event（不调 cancel()）时的协作取消。
+
+    修复前 _run_impl 未先判 _host_cancelled() 且未复位 _cancelled；耗时数百秒的
+    sync_one_board 仅判 self._cancelled，导致宿主取消被完全忽略。
+    """
+
+    @pytest.mark.asyncio
+    async def test_cancel_event_cancels_at_entry(self):
+        """入口置位宿主 cancel_event：不取板块列表，直接返回 cancelled。"""
+        ctx = _make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        ctx.cancel_event.set()
+
+        with patch("data.sync.concept_sync.AkshareConceptClient") as MockClient:
+            strategy = AKShareConceptSyncStrategy(ctx)
+            result = await strategy.run()
+
+            assert result.status == "cancelled"
+            MockClient.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_cancel_event_during_execution_stops_boards(self):
+        """执行中置位宿主 cancel_event：后续并发 board 任务入口即返回，整体 cancelled 不落库。"""
+        ctx = _make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        ctx.cache.stock_dao.get_ts_code_map = AsyncMock(return_value={"000001": "000001.SZ"})
+        ctx.cache.stock_dao.overwrite_em_concepts = AsyncMock(return_value=1)
+        boards_df = _make_boards_df(6)
+        cons_df = pd.DataFrame({"代码": ["000001"], "名称": ["A"]})
+
+        async def _fetch_then_cancel(board_name):
+            # 第 1 个真正执行的 board 抓取时置位宿主信号，模拟执行中取消。
+            ctx.cancel_event.set()
+            return cons_df
+
+        with patch("data.sync.concept_sync.AkshareConceptClient") as MockClient:
+            MockClient.return_value.get_concept_list = AsyncMock(return_value=boards_df)
+            MockClient.return_value.get_concept_constituents = AsyncMock(side_effect=_fetch_then_cancel)
+            strategy = AKShareConceptSyncStrategy(ctx)
+            result = await strategy.run()
+
+        assert result.status == "cancelled"
+        # 取消后不得把可能不完整的 records 落库。
+        ctx.cache.stock_dao.overwrite_em_concepts.assert_not_awaited()
+        # 受并发上限约束，取消后剩余 board 不再发起请求（6 > 并发 3）。
+        assert MockClient.return_value.get_concept_constituents.await_count < len(boards_df)
+
+    @pytest.mark.asyncio
+    async def test_instance_reuse_resets_cancelled_flag(self):
+        """实例复用：上一轮取消后，下一轮未被取消时应正常完成（复位 _cancelled）。"""
+        ctx = _make_ctx()
+        ctx.cache.stock_dao.get_ts_code_map = AsyncMock(return_value={"000001": "000001.SZ"})
+        ctx.cache.stock_dao.overwrite_em_concepts = AsyncMock(return_value=1)
+        boards_df = _make_boards_df(1)
+        cons_df = pd.DataFrame({"代码": ["000001"], "名称": ["A"]})
+
+        strategy = AKShareConceptSyncStrategy(ctx)
+        strategy._cancelled = True  # 模拟上一轮已取消的残留状态
+
+        with patch("data.sync.concept_sync.AkshareConceptClient") as MockClient:
+            MockClient.return_value.get_concept_list = AsyncMock(return_value=boards_df)
+            MockClient.return_value.get_concept_constituents = AsyncMock(return_value=cons_df)
+            result = await strategy.run()
+
+        assert result.status == "success"
+        assert strategy._cancelled is False
