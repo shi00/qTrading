@@ -1012,8 +1012,12 @@ class TushareClient:
 
         Returns:
             DataFrame，包含 ts_code/name/start_date/end_date/ann_date/change_reason。
+            分页不完整时 ``df.attrs["truncated"] is True``，调用方须据此记 partial
+            且不得推进 success 水位（D03-01）。
         """
-        return await self._handle_api_call(
+        # D03-01：全市场历史更名/ST 记录远超单次调用上限，必须分页拉取；
+        # 否则静默截断会让 as-of 名称/ST 还原缺失（R24）。
+        return await self._handle_api_call_paginated(
             self.pro.namechange,  # type: ignore[reportAttributeAccessIssue]  # tushare 动态 API：TushareProApi stub 未声明所有接口
             fields="ts_code,name,start_date,end_date,ann_date,change_reason",
         )
@@ -1496,8 +1500,11 @@ class TushareClient:
 
         Phase 3D §3.2：限售解禁，挂 @log_async_operation（由 _handle_api_call 提供）
         + 显式 fields。DAT-09：fields 改为官方契约（doc_id=160，含 holder_name/share_type）。
+
+        D03-01：全市场区间查询可能超过单次上限，改走分页；分页不完整时
+        ``df.attrs["truncated"] is True``，调用方须记失败且不推进 success 水位。
         """
-        return await self._handle_api_call(
+        return await self._handle_api_call_paginated(
             self.pro.share_float,
             ts_code=ts_code,
             start_date=start_date,
@@ -1515,8 +1522,11 @@ class TushareClient:
 
         Phase 3E §3.2：股东增减持，挂 @log_async_operation（由 _handle_api_call 提供）
         + 显式 fields。返回产业资本（高管/公司）增减持行为数据。
+
+        D03-01：全市场区间查询可能超过单次上限（官方约 3000 行），改走分页；
+        分页不完整时 ``df.attrs["truncated"] is True``，调用方须记失败且不推进水位。
         """
-        return await self._handle_api_call(
+        return await self._handle_api_call_paginated(
             self.pro.stk_holdertrade,
             ts_code=ts_code,
             start_date=start_date,
@@ -1677,8 +1687,12 @@ class TushareClient:
         start_date: str | None = None,
         end_date: str | None = None,
     ):
-        """Get Index Component Weights"""
-        return await self._handle_api_call(
+        """Get Index Component Weights
+
+        D03-01：多年窗口（如中证 1000 三年约 3.6 万行）超过单次上限；
+        改走分页，否则倒序返回的最新数月会掩盖历史缺口（R24）。
+        """
+        return await self._handle_api_call_paginated(
             self.pro.index_weight,
             index_code=index_code,
             trade_date=trade_date,

@@ -628,6 +628,25 @@ class TestHolderSyncShareFloat:
         ctx.cache.save_share_float.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_truncated_saves_partial_returns_error(self):
+        """D03-01：分页截断 → 已抓部分幂等落库，但返回 -1 让上层记失败、不推进水位。"""
+        ctx = MagicMock()
+        ctx.api = MagicMock()
+        truncated_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": [datetime.date(2024, 6, 1)]})
+        truncated_df.attrs["truncated"] = True
+        ctx.api.get_share_float = AsyncMock(return_value=truncated_df)
+        ctx.cache = MagicMock()
+        ctx.cache.save_share_float = AsyncMock()
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+
+        count, date = await strategy._sync_share_float()
+
+        assert count == -1
+        assert date == datetime.date(2024, 6, 14)
+        ctx.cache.save_share_float.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_no_data(self):
         ctx = MagicMock()
         ctx.api = MagicMock()
@@ -1001,6 +1020,25 @@ class TestHolderSyncStkHoldertrade:
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         count, date = await strategy._sync_stk_holdertrade()
         assert count == 1
+        assert date == datetime.date(2024, 6, 14)
+        ctx.cache.save_stk_holdertrade.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_truncated_saves_partial_returns_error(self):
+        """D03-01：分页截断 → 已抓部分幂等落库，但返回 -1 让上层记失败、不推进水位。"""
+        ctx = MagicMock()
+        ctx.api = MagicMock()
+        truncated_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": [datetime.date(2024, 6, 1)]})
+        truncated_df.attrs["truncated"] = True
+        ctx.api.get_stk_holdertrade = AsyncMock(return_value=truncated_df)
+        ctx.cache = MagicMock()
+        ctx.cache.save_stk_holdertrade = AsyncMock()
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+
+        count, date = await strategy._sync_stk_holdertrade()
+
+        assert count == -1
         assert date == datetime.date(2024, 6, 14)
         ctx.cache.save_stk_holdertrade.assert_awaited_once()
 

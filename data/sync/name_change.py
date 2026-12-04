@@ -62,24 +62,50 @@ class NameChangeSyncStrategy(ISyncStrategy):
                 logger.info("[NameChangeSync] No name change data returned")
                 return result
 
+            # D03-01：分页拉取仍可能因中途失败 / max_pages 截断（attrs["truncated"]）。
+            # 截断结果可幂等落库已抓部分，但必须如实记 partial 且不推进 success 水位
+            # （update_sync_status 仅在 status="success" 时推进 last_data_date，R22/R24）。
+            truncated = df.attrs.get("truncated") is True
             df = self._clean_null_values(df)
             # 主键 (ts_code, start_date)，全量 UPSERT 天然幂等
             count = await self.dao.save_stock_name_history(df)
             result.added += count or 0
-            await self.context.cache.sync_dao.update_sync_status(
-                "stock_name_history",
-                get_now().date(),
-                count or 0,
-            )
+            if truncated:
+                logger.warning(
+                    "[NameChangeSync] ⚠️ 分页结果被截断（仅 %s 行），已幂等落库部分数据，"
+                    "本轮记 partial 且不推进 success 水位，等待下次重跑补齐。",
+                    len(df),
+                )
+                result.status = SyncStatus.PARTIAL.value
+                result.errors.append("NameChange: paginated result truncated")
+                await self.context.cache.sync_dao.update_sync_status(
+                    "stock_name_history",
+                    get_now().date(),
+                    count or 0,
+                    status="partial",
+                )
+            else:
+                await self.context.cache.sync_dao.update_sync_status(
+                    "stock_name_history",
+                    get_now().date(),
+                    count or 0,
+                )
 
             if self._cancelled and result.status not in ("failed", "cancelled"):
                 result.status = "cancelled"
 
-            logger.info(
-                "[NameChangeSync] ✅ Complete. Added=%s, Errors=%s",
-                result.added,
-                len(result.errors),
-            )
+            if result.status == SyncStatus.PARTIAL.value:
+                logger.warning(
+                    "[NameChangeSync] ⚠️ Partial. Added=%s, Errors=%s",
+                    result.added,
+                    len(result.errors),
+                )
+            else:
+                logger.info(
+                    "[NameChangeSync] ✅ Complete. Added=%s, Errors=%s",
+                    result.added,
+                    len(result.errors),
+                )
         except EngineDisposedError:
             # R5：EngineDisposedError 必须抛出或传播（禁止在已释放引擎上继续/伪成功），
             # 与 concept/sw_industry/holder/macro/historical 的统一处理对齐。

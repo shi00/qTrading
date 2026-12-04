@@ -882,6 +882,40 @@ class TestMacroSyncSyncIndexWeights:
             assert call_args[0][2] == 14
 
     @pytest.mark.asyncio
+    async def test_truncated_not_saved_and_partial_status(self):
+        """D03-01：index_weight 分页截断不得落库（避免 MAX(trade_date) 越过缺口），
+        并记 partial（不推进 success 水位，R21/R24）。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.engine = MagicMock()
+        ctx.cache.market_dao = MagicMock()
+        # 仅第一个指数无水位，其余视为已最新，缩小断言范围
+        latest = {code: "2024-06-13" for code in MAJOR_INDICES[1:]}
+        ctx.cache.market_dao.get_latest_index_weight_dates = AsyncMock(return_value=latest)
+        ctx.cache.market_dao.save_index_weights = AsyncMock(return_value=5)
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.api = MagicMock()
+        truncated_df = pd.DataFrame({"index_code": [MAJOR_INDICES[0]]})
+        truncated_df.attrs["truncated"] = True
+        ctx.api.get_index_weight = AsyncMock(return_value=truncated_df)
+        strategy = MacroSyncStrategy(ctx)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+        with patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1):
+            ctx.processor = MagicMock()
+            ctx.processor.trade_calendar.get_trade_dates = AsyncMock(
+                return_value=[datetime.date(2023, 1, 1), datetime.date(2024, 6, 14)]
+            )
+            result = SyncResult()
+            await strategy._sync_index_weights(result)
+
+        ctx.cache.market_dao.save_index_weights.assert_not_awaited()
+        assert result.added == 0
+        assert result.status == SyncStatus.PARTIAL.value
+        assert any("truncated" in e for e in result.errors)
+        call = ctx.cache.sync_dao.update_sync_status.call_args
+        assert call.kwargs.get("status") == "partial"
+
+    @pytest.mark.asyncio
     async def test_cancel_in_loop_skips_update_sync_status(self):
         """P3-MacroSync-BreakReturn-Inconsistency 回归：循环内取消时跳过 update_sync_status。
 

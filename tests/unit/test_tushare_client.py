@@ -470,6 +470,56 @@ class TestTushareClientHandleApiCallPaginated:
         client._handle_api_call.assert_not_called()
 
 
+class TestPaginatedEndpointsUsePagination:
+    """D03-01：全量 / 长窗口接口必须走分页，避免单次上限静默截断。"""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "method_name",
+        ["get_namechange", "get_share_float", "get_stk_holdertrade", "get_index_weight"],
+    )
+    async def test_uses_paginated_call(self, tushare_client_mocks, method_name):
+        client, _, _ = tushare_client_mocks
+        client._handle_api_call_paginated = AsyncMock(return_value=pd.DataFrame())
+        client._handle_api_call = AsyncMock(side_effect=AssertionError("必须走分页调用"))
+
+        await getattr(client, method_name)()
+
+        client._handle_api_call_paginated.assert_awaited_once()
+        client._handle_api_call.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_mid_failure_sets_truncated_attr(self, tushare_client_mocks):
+        """分页中途失败须在结果上打 attrs["truncated"]，供同步层拒绝推进水位。"""
+        client, _, _ = tushare_client_mocks
+        call_count = [0]
+
+        async def mock_handle(func, **kwargs):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return pd.DataFrame({"a": list(range(10))})
+            raise RuntimeError("page 2 failed")
+
+        client._handle_api_call = mock_handle
+        result = await client._handle_api_call_paginated(MagicMock(), max_pages=10)
+
+        assert isinstance(result, pd.DataFrame)
+        assert list(result["a"]) == list(range(10))
+        assert result.attrs.get("truncated") is True
+
+    @pytest.mark.asyncio
+    async def test_max_pages_sets_truncated_attr(self, tushare_client_mocks):
+        """达到 max_pages 上限同样属于不完整结果，须打 truncated 标记。"""
+        client, _, _ = tushare_client_mocks
+        client._handle_api_call = AsyncMock(return_value=pd.DataFrame({"a": list(range(10))}))
+
+        result = await client._handle_api_call_paginated(MagicMock(), max_pages=1)
+
+        assert isinstance(result, pd.DataFrame)
+        assert list(result["a"]) == list(range(10))
+        assert result.attrs.get("truncated") is True
+
+
 class TestPaginatedPermissionErrorPropagation:
     """B10 修复：分页中途 TushareAPIPermissionError 向上传播（不视为普通分页失败吞掉）。
 
@@ -1028,8 +1078,8 @@ class TestTushareClientApiMethods:
         assert call_args.kwargs["l3_code"] is None
 
     @pytest.mark.asyncio
-    async def test_get_namechange_wrapper_delegates_to_handle_api_call(self, tushare_client_mocks):
-        """DATA-04 L3：get_namechange 委托 _handle_api_call，显式 fields（namechange 真实输出列）。"""
+    async def test_get_namechange_wrapper_delegates_to_paginated_call(self, tushare_client_mocks):
+        """DATA-04 L3 + D03-01：get_namechange 走分页调用，显式 fields（namechange 真实输出列）。"""
         client, _, _ = tushare_client_mocks
         expected_df = pd.DataFrame(
             {
@@ -1041,13 +1091,12 @@ class TestTushareClientApiMethods:
                 "change_reason": ["连续亏损实行退市风险警示"],
             }
         )
-        client._handle_api_call = AsyncMock(return_value=expected_df)
+        client._handle_api_call_paginated = AsyncMock(return_value=expected_df)
         result = await client.get_namechange()
 
         assert isinstance(result, pd.DataFrame)
         assert not result.empty
-        client._handle_api_call.assert_called_once()
-        call_args = client._handle_api_call.call_args
+        call_args = client._handle_api_call_paginated.call_args
         # 第一个位置参数是 pro.namechange callable
         assert callable(call_args.args[0])
         # kwargs 含 fields，且不含日期区间（tushare #1858 全量拉取避免隐式过滤）
@@ -1844,7 +1893,7 @@ class TestTushareClientSimpleApiMethods:
                 "get_index_weight",
                 {"index_code": "000001.SH"},
                 {"index_code": "000001.SH"},
-                False,
+                True,
             ),
             (
                 "get_stk_holdernumber",

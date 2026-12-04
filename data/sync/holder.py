@@ -862,6 +862,18 @@ class HolderSyncStrategy(ISyncStrategy):
                     end_date,
                     len(df),
                 )
+                if df.attrs.get("truncated") is True:
+                    # D03-01：分页中途失败 / max_pages 截断（同 MAJOR-07 模式）。已抓部分
+                    # UPSERT 幂等落库，但返回 -1 让 _run_impl 记失败、不推进 success 水位，
+                    # 下轮重拉整个窗口补齐（R21/R24）。
+                    logger.warning(
+                        "[HolderSync] share_float ann_date %s~%s: 分页结果被截断仅得 %s 行（不完整），"
+                        "已落库部分数据但不推进水位。",
+                        start_date,
+                        end_date,
+                        len(df),
+                    )
+                    return -1, today
                 return len(df), today
 
             logger.debug(
@@ -1104,6 +1116,18 @@ class HolderSyncStrategy(ISyncStrategy):
                     end_date,
                     len(df),
                 )
+                if df.attrs.get("truncated") is True:
+                    # D03-01：分页中途失败 / max_pages 截断（同 MAJOR-07 模式）。已抓部分
+                    # UPSERT 幂等落库，但返回 -1 让 _run_impl 记失败、不推进 success 水位，
+                    # 下轮重拉整个窗口补齐（R21/R24）。
+                    logger.warning(
+                        "[HolderSync] stk_holdertrade ann_date %s~%s: 分页结果被截断仅得 %s 行（不完整），"
+                        "已落库部分数据但不推进水位。",
+                        start_date,
+                        end_date,
+                        len(df),
+                    )
+                    return -1, today
                 return len(df), today
 
             logger.debug(
