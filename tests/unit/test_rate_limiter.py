@@ -84,7 +84,8 @@ class TestTokenBucketConstruction:
         tb = TokenBucket(start_tokens=0, capacity=0, rate=0)
         assert tb.capacity == 1.0
         assert tb.rate == 1.0
-        assert tb.min_rate >= 0.5
+        # D01-04：min_rate 不应超过纠正后的 rate（原断言硬编码 >= 0.5 反而放过了升速缺陷）
+        assert 0 < tb.min_rate <= tb.rate
 
     def test_start_tokens_above_capacity_clamped(self):
         """起始余额超过容量时按容量封顶（E5 属性测试发现的构造器越界缺陷）。"""
@@ -95,6 +96,52 @@ class TestTokenBucketConstruction:
         """起始余额在容量内时保持原值。"""
         tb = TokenBucket(start_tokens=3.0, capacity=10.0, rate=1.0)
         assert tb.tokens == 3.0
+
+
+class TestTokenBucketMinRateInvariant:
+    """D01-04：恒有 0 < min_rate <= rate，且 reduce_rate 严格单调不增。"""
+
+    def test_low_rate_bucket_halves_without_speeding_up(self):
+        tb = TokenBucket(5, 5, rate=0.25)
+        assert tb.min_rate <= tb.rate
+        tb.reduce_rate(0.5)
+        assert tb.rate == pytest.approx(0.125)
+
+    @pytest.mark.parametrize("rate", [0.001, 0.01, 0.1, 0.25, 0.4, 0.5, 1.0, 60.0])
+    def test_min_rate_never_exceeds_rate(self, rate):
+        tb = TokenBucket(5, 5, rate=rate)
+        assert 0 < tb.min_rate <= tb.rate
+
+    def test_zero_rate_syncs_original_rate(self):
+        tb = TokenBucket(5, 5, rate=0)
+        assert tb.rate == 1.0
+        assert tb.original_rate == 1.0
+        assert 0 < tb.min_rate <= tb.rate
+
+    def test_reconfigure_low_rate_does_not_speed_up_on_reduce(self):
+        tb = TokenBucket(5, 5, rate=5.0)
+        tb.reconfigure(rate=0.2)
+        tb.reduce_rate(0.5)
+        assert tb.rate < 0.2
+        assert tb.rate >= tb.min_rate
+
+    def test_factor_non_positive_keeps_rate(self):
+        tb = TokenBucket(5, 5, rate=2.0)
+        tb.reduce_rate(0)
+        assert tb.rate == 2.0
+        tb.reduce_rate(-1.0)
+        assert tb.rate == 2.0
+
+    def test_reduce_rate_never_increases_for_factor_above_one(self):
+        tb = TokenBucket(5, 5, rate=2.0)
+        tb.reduce_rate(3.0)
+        assert tb.rate == 2.0
+
+    def test_explicit_min_rate_clamped_to_rate(self):
+        tb = TokenBucket(5, 5, rate=1.0, min_rate=5.0)
+        assert tb.min_rate == 1.0
+        tb.reduce_rate(0.5)
+        assert tb.rate == 1.0
 
 
 class TestConsumeContextGuard:

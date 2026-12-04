@@ -28,7 +28,8 @@ class TokenBucket:
         rate (float): Current rate (tokens/sec). Adjusted adaptively.
         original_rate (float): The initial configured rate (tokens/sec).
         capacity (float): Maximum tokens the bucket can hold.
-        min_rate (float): Floor rate to prevent over-reduction.
+        min_rate (float): Floor rate to prevent over-reduction. Always satisfies
+            ``0 < min_rate <= rate`` so that ``reduce_rate()`` never speeds up.
     """
 
     _RECOVERY_STEP = 0.1
@@ -36,7 +37,6 @@ class TokenBucket:
 
     def __init__(self, start_tokens, capacity, rate, min_rate=None):
         self.capacity = float(capacity)
-        self.original_rate = float(rate)
         self.rate = float(rate)
 
         if self.capacity <= 0:
@@ -44,7 +44,14 @@ class TokenBucket:
         if self.rate <= 0:
             self.rate = 1.0
 
-        self.min_rate = float(min_rate) if min_rate else max(0.5, self.rate * 0.1)
+        # D01-04：original_rate 必须与纠正后的初始 rate 一致（rate<=0 时同步为 1.0）
+        self.original_rate = self.rate
+
+        # D01-04：恒有 0 < min_rate <= rate，避免低速率桶降速时反向升速
+        if min_rate is not None and float(min_rate) > 0:
+            self.min_rate = min(self.rate, float(min_rate))
+        else:
+            self.min_rate = min(self.rate, max(0.05, self.rate * 0.1))
 
         # tokens 上限归一化：起始余额不得超过容量，维持不变式 0 <= tokens <= capacity
         # （E5 属性测试发现：start_tokens > capacity 时构造后余额越界）
@@ -120,10 +127,14 @@ class TokenBucket:
 
         Args:
             factor: Multiplier to reduce rate by. 0.5 = halve the rate.
+                Non-positive values are ignored (no state change).
         """
+        if factor <= 0:
+            return
         with self.lock:
             old_rate = self.rate
-            self.rate = max(self.min_rate, self.rate * factor)
+            # D01-04：min(old_rate, ...) 保证严格单调不增（factor>1 时也不升速）
+            self.rate = min(old_rate, max(self.min_rate, old_rate * factor))
             self._consecutive_successes = 0
             if old_rate != self.rate:
                 logger.info(
@@ -181,7 +192,8 @@ class TokenBucket:
                     new_rate = 1.0
                 self.rate = new_rate
                 self.original_rate = new_rate
-                self.min_rate = max(0.5, new_rate * 0.1)
+                # D01-04：保持 0 < min_rate <= new_rate
+                self.min_rate = min(new_rate, max(0.05, new_rate * 0.1))
             if capacity is not None:
                 new_cap = float(capacity)
                 if new_cap <= 0:
