@@ -57,6 +57,7 @@ from core.agent_types import (
     AgentErrorCode,
     AgentServiceError,
     ArtifactReadQuery,
+    LeafQuestionSpec,
     ResearchResult,
     ResearchResultDraft,
     RoleDefinition,
@@ -758,6 +759,15 @@ def _leaf_token_answerer(
                 impact=LEAF_QUESTION_IMPACT,
                 resume_token=token,
                 expires_at=expires_at,
+                questions=tuple(
+                    LeafQuestionSpec(
+                        header=question.header,
+                        question=question.question,
+                        options=tuple(option.label for option in question.options),
+                        multi_select=bool(question.multi_select),
+                    )
+                    for question in request.questions
+                ),
             )
         )
         logger.debug(

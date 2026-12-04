@@ -966,6 +966,8 @@
     "agent_research_clarification_impact": "Impact: {impact}",
     "agent_research_clarification_option_fmt": "Option: {option}",
     "agent_research_clarification_next_turn": "Answer saved; it will be included with your next question",
+    "agent_research_leaf_answer_incomplete": "Some questions are unanswered; choose an option or enter custom text",
+    "agent_research_leaf_custom_label": "Custom answer (exclusive with options)",
     "agent_research_answer_hint": "Type your answer",
     "agent_research_answer_label": "Answer",
     "agent_research_submit": "Submit answer",

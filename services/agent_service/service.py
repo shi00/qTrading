@@ -80,6 +80,7 @@ from core.agent_types import (
     HistoryPage,
     HistoryQuery,
     LEAF_CLARIFICATION_DECISION_KIND,
+    LeafQuestionSpec,
     MarkAnswerDeliveredRequest,
     OperationRead,
     OperationReadQuery,
@@ -181,6 +182,14 @@ from services.agent_service.skills import (
 from services.agent_service.sources import BusinessSourceService
 from pydantic_ai.exceptions import UserError
 from pydantic_ai.external_events import resolve_external_event
+from pydantic_ai_harness.ask_user import (
+    AskUserAnswer,
+    AskUserRequest,
+    AskUserResponse,
+    Question,
+    QuestionOption,
+    check_response,
+)
 
 from utils.error_classifier import classify_error, classify_severity
 from utils.loop_local import get_loop_local
@@ -1965,6 +1974,10 @@ class AgentService:
             raise AgentServiceError(AgentErrorCode.OPERATION_UNKNOWN, "answer payload is not json", identity) from exc
         if not isinstance(payload, dict):
             raise AgentServiceError(AgentErrorCode.OPERATION_UNKNOWN, "answer payload must be an object", identity)
+        if fact.decision_kind == LEAF_CLARIFICATION_DECISION_KIND:
+            event_payload = self._leaf_answer_event_payload(fact, payload, identity)
+        else:
+            event_payload = {**payload, "decision_id": fact.decision_id}
         consumed = await self._dao.consume_answer(
             ConsumeAnswerRequest(user_scope=user_scope, command_record_id=fact.command_record_id)
         )
@@ -1972,7 +1985,7 @@ class AgentService:
             MarkAnswerDeliveredRequest(user_scope=user_scope, command_record_id=fact.command_record_id)
         )
         try:
-            resolve_external_event(token, {**payload, "decision_id": fact.decision_id})
+            resolve_external_event(token, event_payload)
         except UserError:
             # 等待者已超时/已重放：答复已消费并核定交付，不伪造「唤醒成功」。
             logger.warning("[AgentService] native answer event is no longer waiting: %s", fact.decision_id)
@@ -1984,6 +1997,107 @@ class AgentService:
             reason=None,
             verified_at=delivered.verified_at,
         )
+
+    def _leaf_answer_event_payload(
+        self, fact: AnswerCommandFact, payload: dict[str, Any], identity: str
+    ) -> dict[str, Any]:
+        """把叶内追问答复规范为原生 ``AskUserResponse`` 结构（不猜题目，R21）。
+
+        结构化 ``answers`` 原样转写；仅文本时只允许映射到唯一一题的自定义答复，
+        多题或无题目结构一律拒绝（不把文本硬塞给未知题目）。构造与校验都发生在
+        消费之前，避免「已消费但无法唤醒」。
+        """
+
+        answers = payload.get("answers")
+        if isinstance(answers, list) and answers:
+            event_answers = [self._leaf_answer_entry(item, identity) for item in answers]
+        else:
+            text = payload.get("text")
+            if not isinstance(text, str) or not text.strip():
+                raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "leaf answer payload is empty", identity)
+            questions = fact.leaf_questions
+            if not questions:
+                raise AgentServiceError(
+                    AgentErrorCode.OPERATION_UNKNOWN,
+                    "leaf text answer cannot map to questions without structure",
+                    identity,
+                )
+            if len(questions) != 1:
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID,
+                    "leaf text answer cannot cover multiple questions",
+                    identity,
+                )
+            event_answers = [{"header": questions[0].header, "custom_answer": text}]
+        event_payload = {"answers": event_answers, "cancelled": False}
+        self._validate_leaf_answer(fact.leaf_questions, event_payload, identity)
+        return event_payload
+
+    @staticmethod
+    def _leaf_answer_entry(item: object, identity: str) -> dict[str, Any]:
+        """单题答复 → 原生 ``AskUserAnswer`` wire 结构（选项与自定义文本互斥）。"""
+
+        if not isinstance(item, dict):
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "leaf answer entry must be an object", identity)
+        header = item.get("header")
+        if not isinstance(header, str) or not header.strip():
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "leaf answer header is required", identity)
+        entry: dict[str, Any] = {"header": header}
+        selected = item.get("selected")
+        if selected is not None:
+            if not isinstance(selected, list) or any(
+                not isinstance(label, str) or not label.strip() for label in selected
+            ):
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID, "leaf answer selected must be non-empty text list", identity
+                )
+            entry["selected"] = list(selected)
+        custom = item.get("custom_answer")
+        if custom is not None:
+            if not isinstance(custom, str) or not custom.strip():
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID, "leaf custom answer must be non-empty text", identity
+                )
+            entry["custom_answer"] = custom
+        return entry
+
+    @staticmethod
+    def _validate_leaf_answer(
+        questions: tuple[LeafQuestionSpec, ...], event_payload: dict[str, Any], identity: str
+    ) -> None:
+        """用原生 ``check_response`` 预校验候选答复（题目规格可完整重建时才执行）。"""
+
+        if not questions or not all(2 <= len(question.options) <= 6 for question in questions):
+            return
+        try:
+            request = AskUserRequest(
+                questions=tuple(
+                    Question(
+                        header=question.header,
+                        question=question.question,
+                        options=tuple(QuestionOption(label=option) for option in question.options),
+                        multi_select=question.multi_select,
+                    )
+                    for question in questions
+                )
+            )
+            response = AskUserResponse(
+                answers=tuple(
+                    AskUserAnswer(
+                        header=answer["header"],
+                        selected=tuple(answer.get("selected", ())),
+                        custom_answer=answer.get("custom_answer"),
+                    )
+                    for answer in event_payload["answers"]
+                )
+            )
+            check_response(request, response)
+        except Exception as exc:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "leaf answer does not match the asked questions",
+                identity,
+            ) from exc
 
     async def stop_using(self, request: SourceStopCommand) -> SourceStopReceipt:
         """停止使用来源入口（§4.1 ``stop_using``）：委托源禁用事务，零新出站。

@@ -63,6 +63,7 @@ from core.agent_types import (
     ClarificationAnswerFact,
     ClarificationFact,
     CLARIFICATION_ANSWER_SCHEMA,
+    LEAF_CLARIFICATION_ANSWER_SCHEMA,
     CommandReceipt,
     CommandRef,
     CommitState,
@@ -208,7 +209,9 @@ from core.agent_types import (
     StartupIsolationRecord,
     SubmissionReceipt,
     LeafQuestionDecisionFact,
+    LeafQuestionSpec,
     SaveLeafQuestionDecisionRequest,
+    parse_leaf_questions,
     ToolGrantFact,
     ToolGrantState,
     USER_CHOICE_DECISION_KIND,
@@ -681,6 +684,21 @@ def _wire_to_dt(value: str | None) -> datetime | None:
     if value is None:
         return None
     return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+
+
+def _leaf_question_wire(question: LeafQuestionSpec) -> dict[str, Any]:
+    """叶内追问单题 → ``question_payload["questions"]`` 元素（持久化与重放比对同构）。"""
+
+    return {
+        "header": question.header,
+        "question": question.question,
+        "options": list(question.options),
+        "multi_select": question.multi_select,
+    }
+
+
+def _leaf_questions_wire(questions: tuple[LeafQuestionSpec, ...]) -> list[dict[str, Any]]:
+    return [_leaf_question_wire(question) for question in questions]
 
 
 #: 工具许可答复 schema（P1-10）：本次人答必须显式给出批准/拒绝布尔值。
@@ -4259,11 +4277,14 @@ class AgentDao(BaseDao):
                 "leaf question decision requires a bounded validity window (expires_at)",
                 identity,
             )
-        question_payload = {
+        question_payload: dict[str, Any] = {
             "question": request.question_text,
             "impact": request.impact,
             "resume_token": request.resume_token,
         }
+        leaf_questions_wire = _leaf_questions_wire(request.questions)
+        if leaf_questions_wire:
+            question_payload["questions"] = leaf_questions_wire
         engine = self.engine
         assert isinstance(engine, AsyncEngine)
         async with engine.begin() as conn:
@@ -4292,6 +4313,7 @@ class AgentDao(BaseDao):
                     or existing.round_id != request.round_id
                     or existing.node_id != request.node_id
                     or stored.get("question") != request.question_text
+                    or (stored.get("questions") or []) != leaf_questions_wire
                 ):
                     raise AgentServiceError(
                         AgentErrorCode.INPUT_CONFLICT,
@@ -4348,7 +4370,7 @@ class AgentDao(BaseDao):
                         node_id=request.node_id,
                         decision_kind=LEAF_CLARIFICATION_DECISION_KIND,
                         question_payload=question_payload,
-                        answer_schema=json.loads(CLARIFICATION_ANSWER_SCHEMA),
+                        answer_schema=json.loads(LEAF_CLARIFICATION_ANSWER_SCHEMA),
                         expires_at=expires_at,
                         presentation_batch_seq=presentation_batch_seq,
                         updated_at=occurred,
@@ -5020,6 +5042,9 @@ class AgentDao(BaseDao):
             token = question_payload.get("resume_token")
             if isinstance(token, str) and token != "":
                 resume_token = token
+        leaf_questions = (
+            parse_leaf_questions(question_payload) if decision_kind == LEAF_CLARIFICATION_DECISION_KIND else ()
+        )
         workflow_id = row.round_workflow_id
         if not isinstance(workflow_id, str) or workflow_id == "":
             # 无持久 workflow 身份 → 无原生投递目的地：不可读成「可投递」。
@@ -5043,6 +5068,7 @@ class AgentDao(BaseDao):
             verified_at=_wire_time(row.verified_at) if row.verified_at is not None else None,
             decision_kind=decision_kind,
             resume_token=resume_token,
+            leaf_questions=leaf_questions,
         )
 
     async def claim_tool_dispatch(self, request: GrantRevisionRequest) -> ToolGrantFact:

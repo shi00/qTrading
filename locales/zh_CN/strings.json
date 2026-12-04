@@ -837,6 +837,8 @@
     "agent_research_clarification_impact": "影响：{impact}",
     "agent_research_clarification_option_fmt": "备选：{option}",
     "agent_research_clarification_next_turn": "答复已保存，将在下一次提问时带上",
+    "agent_research_leaf_answer_incomplete": "还有问题未作答，请选择选项或填写自定义答复",
+    "agent_research_leaf_custom_label": "自定义答复（与选项互斥）",
     "agent_research_answer_hint": "输入答复",
     "agent_research_answer_label": "答复内容",
     "agent_research_submit": "提交答复",

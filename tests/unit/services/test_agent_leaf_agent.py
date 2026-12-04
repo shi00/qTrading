@@ -1537,6 +1537,9 @@ class TestLeafAskUser:
         assert request.impact == LEAF_QUESTION_IMPACT
         assert "用哪个口径复盘？" in request.question_text
         assert "前复权" in request.question_text
+        assert [(question.header, question.options) for question in request.questions] == [
+            ("口径", ("前复权", "不复权"))
+        ]
         # 有效期上限与 AskUser.timeout 同源，且为可解析的 UTC 微秒线上格式。
         parsed = datetime.strptime(request.expires_at, "%Y-%m-%dT%H:%M:%S.%fZ")
         assert parsed.tzinfo is None
