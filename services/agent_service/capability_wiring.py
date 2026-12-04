@@ -2,14 +2,18 @@
 
 生产消费方：:func:`services.agent_service.leaf_agent.run_leaf_agent` 构造
 pydantic-ai ``Agent`` 时把 :func:`build_leaf_request_capabilities` 的产物装入
-``capabilities``，严格按 ``2.77.0`` 真实钩子序正交装配（禁用源零外发 + 窗口守窗 +
-原生压缩），不再保留自研压缩器或包装能力。
+``capabilities``，严格按 pyproject.toml 锁定版本的真实钩子序正交装配（禁用源零外发 +
+窗口守窗 + 原生压缩），不再保留自研压缩器或包装能力。
 
 本模块只做装配与事实读取，不授权（授权仍在派发点按最新事实核定）。
 
-C5 空闲压缩：本版本 ``Agent`` 未暴露可证明的 ``compact_history`` 入口，服务层也无
-长期存活的 Agent 实例，故**不提供** ``compact_session``（不造假方法）；运行中压缩
-由原生 ``CompactOnRequest`` / ``TieredCompaction`` 承担。
+C5 空闲压缩：锁定版本的 ``Agent`` 已暴露 ``compact_history``（用于用户空闲等场景：
+对既有消息历史单独发起压缩、不续聊），``Agent.run(compact=True | CompactionOptions)``
+亦可在首次模型请求前压缩历史，运行中还可经 ``RunContext.request_compaction`` 请求
+压缩；但服务层不持有长期存活的 ``Agent`` 实例，故**不提供** ``compact_session``
+（不造假方法）。生产装配的运行中压缩由原生 ``CompactOnRequest`` /
+``TieredCompaction`` 及 :class:`OverflowCompactionBridge` 的 ``compact_history``
+钩子承担。
 """
 
 from __future__ import annotations
@@ -461,7 +465,7 @@ def build_leaf_request_capabilities(
     thinking_policy: Mapping[str, Any] | None = None,
     tool_budget_total: int | None = None,
 ) -> tuple[AbstractCapability[Any], ...]:
-    """叶请求能力按 ``2.77.0`` 真实钩子序装配（S3；不造包装类）。
+    """叶请求能力按 pyproject.toml 锁定版本的真实钩子序装配（S3；不造包装类）。
 
     1. ``prepare_tools``：原生 ``PrepareTools`` 按 ``Mode`` 过滤 + 原生
        ``PruneToolResults()``；
