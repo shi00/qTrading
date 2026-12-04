@@ -250,8 +250,7 @@ def test_body_default_callbacks_are_safe_noops() -> None:
         control_reason_kind="terminate",
         control_reason_text="",
     )
-    body = _build_body(
-        state,
+    body_kwargs = dict(
         on_draft_change=lambda _d, _t: None,
         on_submit=lambda _d, _e, _r: None,
         on_toggle_execution=lambda _e: None,
@@ -271,19 +270,22 @@ def test_body_default_callbacks_are_safe_noops() -> None:
             ),
         ),
     )
+    # 条件渲染当前页：执行 Tab 的控件需以 selected_tab=1 构建后查找。
+    conv_body = _build_body(state, **body_kwargs)
+    exec_body = _build_body(state, selected_tab=1, **body_kwargs)
 
-    pause = _find_text_button(body, I18n.get("agent_research_control_pause"))
+    pause = _find_text_button(exec_body, I18n.get("agent_research_control_pause"))
     assert cast(Any, pause.on_click)(SimpleNamespace()) is None
 
-    confirm = _find_text_button(body, I18n.get("agent_research_control_confirm"))
+    confirm = _find_text_button(exec_body, I18n.get("agent_research_control_confirm"))
     assert cast(Any, confirm.on_click)(SimpleNamespace()) is None
 
-    switch = _find_text_button(body, I18n.get("agent_research_session_switch"))
+    switch = _find_text_button(conv_body, I18n.get("agent_research_session_switch"))
     assert cast(Any, switch.on_click)(SimpleNamespace(control=SimpleNamespace(value="s-1"))) is None
 
     mode = next(
         item
-        for item in _walk(body)
+        for item in _walk(conv_body)
         if isinstance(item, (ft.FilledButton, ft.OutlinedButton))
         and isinstance(item.content, ft.Text)
         and item.content.value == I18n.get("agent_research_mode_discuss")
@@ -1515,15 +1517,18 @@ def test_body_three_segment_layout_has_expanding_tabs_and_fixed_composer() -> No
     assert tabs.selected_index == 0, "默认进入对话 Tab"
     assert isinstance(tabs.content, ft.Column)
     tab_bar = tabs.content.controls[0]
-    tab_bar_view = tabs.content.controls[1]
+    tab_stack = tabs.content.controls[1]
     assert isinstance(tab_bar, ft.TabBar)
-    assert isinstance(tab_bar_view, ft.TabBarView)
-    assert tab_bar_view.expand is True
-    assert len(tab_bar_view.controls) == 3, "三个轻量 Tab"
-    for page in tab_bar_view.controls:
-        assert isinstance(page, ft.Column)
-        assert page.expand is True
-        assert page.scroll == ft.ScrollMode.AUTO
+    # 不用 TabBarView（规避 page-view 无界主轴崩溃）：三页均构建、仅当前页可见。
+    assert isinstance(tab_stack, ft.Column)
+    pages = tab_stack.controls
+    assert len(pages) == 3, "三个轻量 Tab"
+    assert [page.visible for page in pages] == [True, False, False]
+    for page in pages:
+        assert isinstance(page, ft.Container)
+        assert isinstance(page.content, ft.Column)
+        assert page.content.expand is True
+        assert page.content.scroll == ft.ScrollMode.AUTO
     composer = body.controls[-1]
     assert isinstance(composer, ft.Container), "Composer 固定在底部"
     assert composer.border is not None

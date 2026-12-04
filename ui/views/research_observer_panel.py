@@ -566,9 +566,73 @@ def _build_body(
         rows.append(composer)
         return ft.Column(rows, spacing=AppStyles.SPACING_SM, expand=True)
 
+    # 不用 ft.TabBarView：其 Flutter 侧是 page-view viewport，要求有界主轴；
+    # 观察层处于抽屉布局，若约束传递不到会布局崩溃（NaN 沿父链传染、整层不绘制，
+    # 桌面 release 吞掉异常，仅语义树残留局部节点）。与 model_management_panel 一致，
+    # 改为 TabBar + 条件渲染当前页，切换由 selected_tab 驱动重渲染。
+    tab_pages: list[ft.Control] = [
+        _build_conversation_tab(
+            state,
+            on_draft_change=on_draft_change,
+            on_submit=on_submit,
+            on_option_toggle=on_option_toggle,
+            on_question_draft_change=on_question_draft_change,
+            on_load_draft=on_load_draft,
+            on_start_plan=on_start_plan,
+            message_handlers=message_handlers,
+            on_retry_delivery=on_retry_delivery,
+            on_open_session=on_open_session,
+            on_new_session_title=on_new_session_title,
+            on_create_session=on_create_session,
+            on_begin_rename=on_begin_rename,
+            on_rename_text=on_rename_text,
+            on_commit_rename=on_commit_rename,
+            on_cancel_rename=on_cancel_rename,
+            on_pin_session=on_pin_session,
+            on_archive_session=on_archive_session,
+        ),
+        _build_execution_tab(
+            state,
+            on_toggle_execution=on_toggle_execution,
+            on_select_execution=on_select_execution,
+            control_actions=control_actions,
+            on_control_execution=on_control_execution,
+            on_retry_execution=on_retry_execution,
+            on_prompt_control_reason=on_prompt_control_reason,
+            on_control_reason_change=on_control_reason_change,
+            on_control_reason_submit=on_control_reason_submit,
+            on_control_reason_cancel=on_control_reason_cancel,
+        ),
+        _build_artifacts_tab(
+            state,
+            on_load_artifact=on_load_artifact,
+            on_toggle_artifact_selection=on_toggle_artifact_selection,
+            on_select_all_artifacts=on_select_all_artifacts,
+            on_clear_artifact_selection=on_clear_artifact_selection,
+            on_artifact_format_change=on_artifact_format_change,
+            on_artifact_target_path_change=on_artifact_target_path_change,
+            on_preview_artifact=on_preview_artifact,
+            on_copy_artifacts=on_copy_artifacts,
+            on_artifact_copy_done=on_artifact_copy_done,
+            on_artifact_copy_failed=on_artifact_copy_failed,
+            on_request_export=on_request_export,
+            on_confirm_export=on_confirm_export,
+            on_cancel_export=on_cancel_export,
+        ),
+    ]
+    safe_index = selected_tab if 0 <= selected_tab < len(tab_pages) else 0
+    # 仅当前页可见：不可见页不在布局中，不会占用主轴，也不会进入语义树；
+    # 同时保留三页控件对象，便于单测直接断言各页内容。
+    tab_stack = ft.Column(
+        expand=True,
+        controls=[
+            ft.Container(content=page, expand=True, visible=(index == safe_index))
+            for index, page in enumerate(tab_pages)
+        ],
+    )
     tabs = ft.Tabs(
         length=3,
-        selected_index=selected_tab if 0 <= selected_tab < 3 else 0,
+        selected_index=safe_index,
         animation_duration=300,
         expand=True,
         on_change=lambda e: on_tab_change(int(getattr(e.control, "selected_index", 0) or 0)),
@@ -582,59 +646,7 @@ def _build_body(
                         ft.Tab(label=I18n.get("agent_research_tab_artifacts")),
                     ],
                 ),
-                ft.TabBarView(
-                    expand=True,
-                    controls=[
-                        _build_conversation_tab(
-                            state,
-                            on_draft_change=on_draft_change,
-                            on_submit=on_submit,
-                            on_option_toggle=on_option_toggle,
-                            on_question_draft_change=on_question_draft_change,
-                            on_load_draft=on_load_draft,
-                            on_start_plan=on_start_plan,
-                            message_handlers=message_handlers,
-                            on_retry_delivery=on_retry_delivery,
-                            on_open_session=on_open_session,
-                            on_new_session_title=on_new_session_title,
-                            on_create_session=on_create_session,
-                            on_begin_rename=on_begin_rename,
-                            on_rename_text=on_rename_text,
-                            on_commit_rename=on_commit_rename,
-                            on_cancel_rename=on_cancel_rename,
-                            on_pin_session=on_pin_session,
-                            on_archive_session=on_archive_session,
-                        ),
-                        _build_execution_tab(
-                            state,
-                            on_toggle_execution=on_toggle_execution,
-                            on_select_execution=on_select_execution,
-                            control_actions=control_actions,
-                            on_control_execution=on_control_execution,
-                            on_retry_execution=on_retry_execution,
-                            on_prompt_control_reason=on_prompt_control_reason,
-                            on_control_reason_change=on_control_reason_change,
-                            on_control_reason_submit=on_control_reason_submit,
-                            on_control_reason_cancel=on_control_reason_cancel,
-                        ),
-                        _build_artifacts_tab(
-                            state,
-                            on_load_artifact=on_load_artifact,
-                            on_toggle_artifact_selection=on_toggle_artifact_selection,
-                            on_select_all_artifacts=on_select_all_artifacts,
-                            on_clear_artifact_selection=on_clear_artifact_selection,
-                            on_artifact_format_change=on_artifact_format_change,
-                            on_artifact_target_path_change=on_artifact_target_path_change,
-                            on_preview_artifact=on_preview_artifact,
-                            on_copy_artifacts=on_copy_artifacts,
-                            on_artifact_copy_done=on_artifact_copy_done,
-                            on_artifact_copy_failed=on_artifact_copy_failed,
-                            on_request_export=on_request_export,
-                            on_confirm_export=on_confirm_export,
-                            on_cancel_export=on_cancel_export,
-                        ),
-                    ],
-                ),
+                tab_stack,
             ],
         ),
     )
