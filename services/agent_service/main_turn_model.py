@@ -33,7 +33,7 @@ from pydantic_ai_harness.ask_user import AskUser, AskUserRequest
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.planning import Planning, PlanStore
 
-from core.agent_types import AgentErrorCode, AgentServiceError, Mode, stable_id
+from core.agent_types import AgentErrorCode, AgentServiceError, LeafQuestionSpec, Mode, stable_id
 from services.agent_service.capability_wiring import build_main_turn_capabilities
 
 #: 主回合模型请求上限（对齐旧 ``ExecutionLoop`` 的 24 回合上限）。
@@ -279,12 +279,15 @@ async def _confirmed_plan_revision(plan_store: PlanStore | None, execution_id: s
 def _clarification_from_deferred(output: DeferredToolRequests, execution_id: str) -> ClarificationProposal:
     """``AskUser`` 的 ``DeferredToolRequests`` → 既有澄清提案（无阻塞两回合澄清）。
 
-    多问题时把全部问题文本按顺序合并为一条待答复文本（不丢弃任何问题）；仅单个
-    问题时保留其候选标签，多问题时候选标签为空（无法无歧义合并）。不猜测未给出
-    的影响说明（``impact`` 为空），问题结构非法即类型化拒绝。
+    逐题保留原生 ``AskUser`` 的结构（header/正文/候选/是否多选）：多问题场景合并
+    可读文本，但每题候选不再被压平丢弃；仅单问题时顶层 ``options`` 同步保留该题
+    候选（兼容旧消费者），多问题时顶层 ``options`` 为空以避免无歧义合并。不猜测
+    未给出的影响说明（``impact`` 为空），问题结构非法即类型化拒绝。
     """
 
-    proposals: list[ClarificationProposal] = []
+    texts: list[str] = []
+    questions: list[LeafQuestionSpec] = []
+    seen_headers: set[str] = set()
     for call in output.calls:
         if output.kind(call.tool_call_id) != "question":
             continue
@@ -297,21 +300,36 @@ def _clarification_from_deferred(output: DeferredToolRequests, execution_id: str
                 execution_id,
             ) from exc
         for question in ask_request.questions:
-            text = f"{question.header}: {question.question}" if question.header else question.question
-            options = tuple(option.label for option in question.options if option.label)
-            proposals.append(ClarificationProposal(text=text, options=options))
-    if not proposals:
+            texts.append(f"{question.header}: {question.question}" if question.header else question.question)
+            # 多调用携带同名 header 时加稳定序号，避免 UI 逐题选择状态互相覆盖。
+            header = question.header
+            suffix = 2
+            while header in seen_headers:
+                header = f"{question.header} ({suffix})"
+                suffix += 1
+            seen_headers.add(header)
+            questions.append(
+                LeafQuestionSpec(
+                    header=header,
+                    question=question.question,
+                    options=tuple(option.label for option in question.options if option.label),
+                    multi_select=question.multi_select,
+                )
+            )
+    if not questions:
         raise AgentServiceError(
             AgentErrorCode.OPERATION_UNKNOWN,
             "clarification deferred without questions",
             execution_id,
         )
-    if len(proposals) == 1:
-        return proposals[0]
+    if len(questions) == 1:
+        only = questions[0]
+        return ClarificationProposal(text=texts[0], options=only.options, questions=(only,))
     return ClarificationProposal(
-        text="\n".join(proposal.text for proposal in proposals),
+        text="\n".join(texts),
         options=(),
         impact="",
+        questions=tuple(questions),
     )
 
 

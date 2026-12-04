@@ -93,6 +93,43 @@ def test_non_clarification_card_keeps_kind_title_and_dedicated_hint() -> None:
     ]
 
 
+def test_user_choice_question_card_renders_selectable_controls() -> None:
+    """主回合澄清（user_choice）保留逐题结构后同样渲染可点选控件。"""
+
+    decision = PendingDecision(
+        decision_id="d-main",
+        execution_id="execution-1",
+        round_id=None,
+        decision_kind="user_choice",
+        revision=1,
+        created_at="2026-01-01T00:00:00.000000Z",
+        expires_at=None,
+        question_text="口径: 用哪个？\n范围: 包含哪些？",
+        questions=(
+            LeafQuestionSpec("口径", "用哪个口径？", ("前复权", "不复权")),
+            LeafQuestionSpec("范围", "包含哪些？", ("A", "B", "C"), True),
+        ),
+    )
+    control = build_decision_card(
+        decision,
+        state=ResearchObserverState(decisions=(decision,)),
+        submitting=False,
+        on_draft_change=_noop_draft,
+        on_submit=_noop_submit,
+        on_option_toggle=_noop_toggle,
+        on_question_draft_change=_noop_toggle,
+    )
+    assert isinstance(control, ft.Container)
+    column = control.content
+    assert isinstance(column, ft.Column)
+
+    radio_groups = [item for item in column.controls if isinstance(item, ft.RadioGroup)]
+    assert len(radio_groups) == 1
+    assert [option.value for option in radio_groups[0].content.controls] == ["前复权", "不复权"]
+    assert [item.label for item in column.controls if isinstance(item, ft.Checkbox)] == ["A", "B", "C"]
+    assert len([item for item in column.controls if isinstance(item, ft.TextField)]) == 2
+
+
 def test_leaf_question_card_renders_single_choice_multi_choice_and_custom_fields() -> None:
     decision = PendingDecision(
         decision_id="d-leaf",
