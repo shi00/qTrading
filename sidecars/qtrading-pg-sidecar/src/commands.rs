@@ -72,8 +72,8 @@ fn derive_status(
 }
 
 /// 组装 status JSON（不写 stdout），供 CLI 输出与单测断言复用。
-fn build_status_json(data_dir: &Path) -> StatusJson {
-    let layout = Layout::from_data_dir(data_dir, None, None, None);
+fn build_status_json(data_dir: &Path, install_dir: Option<&Path>) -> StatusJson {
+    let layout = Layout::from_data_dir(data_dir, install_dir, None, None);
     let (state_cond, st) = state_file_condition(&layout);
     let pm = pgbin::read_postmaster_pid(&layout.data_dir);
     let alive = pm.as_ref().is_some_and(|i| pgbin::process_alive(i.pid));
@@ -112,8 +112,8 @@ fn build_status_json(data_dir: &Path) -> StatusJson {
     }
 }
 
-pub fn status(data_dir: &Path) -> Result<(), u8> {
-    let json = build_status_json(data_dir);
+pub fn status(data_dir: &Path, install_dir: Option<&Path>) -> Result<(), u8> {
+    let json = build_status_json(data_dir, install_dir);
     protocol::print_json_line(&json).map_err(|e| {
         eprintln!("[sidecar] status JSON 输出失败: {e}");
         exit_codes::ARGUMENT_ERROR
@@ -139,8 +139,8 @@ fn cleanup_stale(layout: &Layout, pid: Option<u32>) -> Result<(), u8> {
     Ok(())
 }
 
-pub async fn stop(data_dir: &Path) -> Result<(), u8> {
-    let layout = Layout::from_data_dir(data_dir, None, None, None);
+pub async fn stop(data_dir: &Path, install_dir: Option<&Path>) -> Result<(), u8> {
+    let layout = Layout::from_data_dir(data_dir, install_dir, None, None);
     logging::init(Some(&layout.sidecar_log));
 
     // PGDATA 级操作：sidecar（qTrading 运行中）持锁 → 拒绝越权停止（§13.3）
@@ -362,7 +362,7 @@ mod tests {
         // fresh 目录：not_initialized，无 state，无锁；所有运行态字段应为未知（None/false）。
         let dir = unique_tmp("status-fresh");
         let data_dir = dir.join("postgres/16/data");
-        let json = build_status_json(&data_dir);
+        let json = build_status_json(&data_dir, None);
         assert_eq!(json.schema, protocol::STATUS_SCHEMA);
         assert_eq!(json.status, "not_initialized");
         assert!(!json.postgres_alive);
@@ -401,7 +401,7 @@ mod tests {
         )
         .unwrap();
 
-        let json = build_status_json(&data_dir);
+        let json = build_status_json(&data_dir, None);
         assert_eq!(json.state_file, "corrupted");
         assert_eq!(json.status, "stopped");
         assert!(!json.postgres_alive);
@@ -416,7 +416,7 @@ mod tests {
     async fn stop_on_fresh_dir_is_noop_ok() {
         let dir = unique_tmp("stop-noop");
         let data_dir = dir.join("postgres/16/data");
-        assert!(stop(&data_dir).await.is_ok());
+        assert!(stop(&data_dir, None).await.is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -426,7 +426,7 @@ mod tests {
         let data_dir = dir.join("postgres/16/data");
         let layout = Layout::from_data_dir(&data_dir, None, None, None);
         let _lock = MaintenanceLock::try_acquire(&layout.lock_file).unwrap();
-        assert_eq!(stop(&data_dir).await, Err(exit_codes::LOCK_CONFLICT));
+        assert_eq!(stop(&data_dir, None).await, Err(exit_codes::LOCK_CONFLICT));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

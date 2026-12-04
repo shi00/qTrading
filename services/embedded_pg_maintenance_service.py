@@ -839,9 +839,22 @@ class EmbeddedPgMaintenanceService:
             return []
         return ["--username", username]
 
+    def _install_dir_args(self) -> list[str]:
+        """返回 ``--install-dir`` 参数（仅配置自定义安装根目录时），兼容旧 sidecar。
+
+        D02-06：``run`` 已按 ``embedded_pg_install_root`` 在自定义目录解压并启动 PG；
+        维护/控制命令若不透传同一目录，会按默认 ``<data_dir>/../install`` 找错二进制
+        （doctor 误报 install 不完整、stop/dump 身份校验失败、离线命令重复解压）。
+        默认空配置不传该参数，保持对旧 sidecar 的兼容。
+        """
+        config = AppConfig.model_validate(ConfigHandler.load_config())
+        if not config.embedded_pg_install_root:
+            return []
+        return ["--install-dir", str(Path(config.embedded_pg_install_root))]
+
     def _build_doctor_argv(self) -> list[str]:
         sidecar_path, data_dir = self._get_sidecar_path_and_data_dir()
-        return [sidecar_path, "doctor", "--data-dir", data_dir]
+        return [sidecar_path, "doctor", "--data-dir", data_dir, *self._install_dir_args()]
 
     def _build_dump_argv(self, output_path: Path) -> list[str]:
         sidecar_path, data_dir = self._get_sidecar_path_and_data_dir()
@@ -850,6 +863,7 @@ class EmbeddedPgMaintenanceService:
             "dump",
             "--data-dir",
             data_dir,
+            *self._install_dir_args(),
             "--database",
             self._get_database_name(),
             "--output",
@@ -864,6 +878,7 @@ class EmbeddedPgMaintenanceService:
             "restore",
             "--data-dir",
             data_dir,
+            *self._install_dir_args(),
             "--input",
             str(input_path),
             "--database",
@@ -886,6 +901,7 @@ class EmbeddedPgMaintenanceService:
             "maintenance-shell",
             "--data-dir",
             data_dir,
+            *self._install_dir_args(),
             "--database",
             self._get_database_name(),
             *self._username_args(),
@@ -894,7 +910,14 @@ class EmbeddedPgMaintenanceService:
     def _build_reset_password_argv(self) -> list[str]:
         """reset-password argv：自定义超级用户名必须透传，否则 ALTER USER 作用于不存在的角色。"""
         sidecar_path, data_dir = self._get_sidecar_path_and_data_dir()
-        return [sidecar_path, "reset-password", "--data-dir", data_dir, *self._username_args()]
+        return [
+            sidecar_path,
+            "reset-password",
+            "--data-dir",
+            data_dir,
+            *self._install_dir_args(),
+            *self._username_args(),
+        ]
 
     # ---- subprocess 调用 ----
 
