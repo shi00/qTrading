@@ -589,6 +589,70 @@ class TestCollapseKeepsDraftAndExecution:
         assert layout_env["service"] is not None
         assert layout_env["service"].answer_calls == [], "收起不得触发任何决定/控制写调用"
 
+    def test_switching_drawer_keeps_shared_vm_draft(self, layout_env) -> None:
+        """F-09: 切到其它抽屉再切回，共享 VM 草稿仍在（面板卸载不销毁 VM）。"""
+
+        _open_panel(layout_env)
+        vm = _shared_vm()
+        vm.set_answer_draft("d-1", "我的草稿")
+
+        _invoke(_comparison_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+        comparison = _observation_control(layout_env)
+        assert type(comparison).__name__ == "Component" and "on_lane" in comparison.kwargs
+
+        _invoke(_research_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+        panel = _observation_control(layout_env)
+        assert type(panel).__name__ == "Component" and "on_draft_change" in panel.kwargs
+        assert vm.state.draft_for("d-1") == "我的草稿", "切换抽屉不得清稿"
+
+    def test_narrow_viewport_keeps_single_drawer(self, layout_env) -> None:
+        """F-09: 1024px 最小宽度下同时请求两个抽屉只保留一个（不挤破布局）。"""
+
+        page = layout_env["page"]
+        page.width = 1024
+        _rerender(layout_env)
+
+        _invoke(_research_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+        _invoke(_comparison_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+
+        components = [control for control in _body_row(layout_env).controls if type(control).__name__ == "Component"]
+        assert len(components) == 1, "窄视口只允许单槽抽屉"
+        assert "on_lane" in components[0].kwargs, "新入口自动切换为当前抽屉"
+
+    def test_wide_viewport_allows_dual_drawers(self, layout_env) -> None:
+        """F-09: ≥1600px 视口允许双抽屉并排，宽度回落到标准档位。"""
+
+        page = layout_env["page"]
+        page.width = 1700
+        _rerender(layout_env)
+
+        _invoke(_research_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+        _invoke(_workbench_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+
+        components = [control for control in _body_row(layout_env).controls if type(control).__name__ == "Component"]
+        assert len(components) == 2, "宽视口允许第二槽并排"
+        assert {control.kwargs["width"] for control in components} == {440}
+
+    def test_wide_viewport_single_drawer_uses_wide_tier(self, layout_env) -> None:
+        """F-09: 单抽屉 + 宽视口使用 600px 宽幅档位。"""
+
+        page = layout_env["page"]
+        page.width = 1700
+        _rerender(layout_env)
+
+        _invoke(_research_button(layout_env).on_click, MagicMock())
+        _rerender(layout_env)
+
+        panel = _observation_control(layout_env)
+        assert type(panel).__name__ == "Component", "观察层应以子组件挂载"
+        assert panel.kwargs["width"] == 600
+
     def test_same_tab_click_still_collapses(self, layout_env) -> None:
         _open_panel(layout_env)
         handler = _nav_rail(layout_env).on_change

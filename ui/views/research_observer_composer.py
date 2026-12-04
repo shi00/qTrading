@@ -393,6 +393,110 @@ def build_composer(
     return section_card(rows)
 
 
+def build_composer_dock(
+    state: ResearchObserverState,
+    *,
+    on_composer_text: Callable[[str], None],
+    on_composer_mode: Callable[[str], None],
+    on_send: Callable[[], None],
+    on_toggle_mcp_scope: Callable[[str], None] = _ignore_text,
+    on_select_model: Callable[[str], None] = _ignore_text,
+    on_select_role: Callable[[str], None] = _ignore_text,
+    options_expanded: bool = False,
+    on_toggle_options: Callable[[], None] = _ignore_click,
+    extra_options: list[ft.Control] | None = None,
+) -> ft.Container:
+    """底部固定 Composer：输入 + 模式切换 + 发送，低频参数收纳到折叠工具条。
+
+    与 ``build_composer`` 的差异仅在布局：常用路径（输入/模式/发送）常驻，
+    模型选择 / MCP 范围 / 预算与费用默认折叠，避免窄观察层被低频区块撑满。
+    """
+
+    rows: list[ft.Control] = []
+    if not state.composer_available:
+        rows.append(hint_text("agent_research_composer_unavailable"))
+    rows.append(
+        ft.TextField(
+            key="agent_research_composer_input",
+            value=state.composer_text,
+            label=I18n.get("agent_research_composer_label"),
+            hint_text=I18n.get("agent_research_composer_hint"),
+            multiline=True,
+            min_lines=1,
+            max_lines=4,
+            text_size=AppStyles.FONT_SIZE_BODY_SM,
+            disabled=not state.composer_available or state.composer_pending,
+            on_change=lambda e: on_composer_text(e.control.value or ""),
+        )
+    )
+    mode_row: list[ft.Control] = []
+    for mode in COMPOSER_MODES:
+        selected = state.composer_mode == mode
+        button_cls = ft.FilledButton if selected else ft.OutlinedButton
+        mode_row.append(
+            button_cls(
+                content=ft.Text(
+                    I18n.get(_MODE_LABEL_KEYS[mode]),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                ),
+                disabled=not state.composer_available or state.composer_pending,
+                on_click=lambda _e, value=mode: on_composer_mode(value),
+            )
+        )
+    send_label = "agent_research_sending" if state.composer_pending else "agent_research_send"
+    rows.append(
+        ft.Row(
+            [
+                *mode_row,
+                ft.Container(expand=True),
+                ft.IconButton(
+                    icon=ft.Icons.EXPAND_LESS if options_expanded else ft.Icons.TUNE,
+                    icon_size=AppStyles.FONT_SIZE_TITLE,
+                    tooltip=I18n.get("agent_research_composer_options"),
+                    on_click=lambda _e: on_toggle_options(),
+                ),
+                ft.FilledButton(
+                    content=ft.Text(I18n.get(send_label), size=AppStyles.FONT_SIZE_BODY_SM),
+                    disabled=not state.composer_available or state.composer_pending,
+                    on_click=lambda _e: on_send(),
+                ),
+            ],
+            spacing=AppStyles.SPACING_XS,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+    )
+    if state.composer_error_key:
+        rows.append(
+            ft.Text(
+                I18n.get(state.composer_error_key),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.ERROR,
+            )
+        )
+    if state.last_dispatch_reason:
+        rows.append(
+            ft.Text(
+                dispatch_reason_text(state.last_dispatch_reason),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    if options_expanded:
+        rows.append(build_model_selection(state, on_select_model=on_select_model, on_select_role=on_select_role))
+        if extra_options:
+            rows.extend(extra_options)
+        if state.mcp_scope_available:
+            rows.extend(build_mcp_scope(state, on_toggle_mcp_scope))
+        rows.extend(build_budget_rows(state))
+        rows.extend(build_usage_rows(state))
+    return ft.Container(
+        content=ft.Column(rows, spacing=AppStyles.SPACING_XS),
+        padding=AppStyles.SPACING_SM,
+        bgcolor=AppColors.SURFACE,
+        border=ft.Border(top=ft.BorderSide(1, AppColors.BORDER)),
+    )
+
+
 def build_answer_preview(state: ResearchObserverState) -> ft.Control:
     """主回合直答展示：只显示真实产出，不占位、不伪装已取数。"""
 

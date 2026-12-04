@@ -22,12 +22,18 @@ from ui.i18n import I18n
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.research_observer_view_model import ControlActionView, ResearchObserverState
 from ui.views.research_observer_artifacts import build_artifacts_section
-from ui.views.research_observer_composer import build_answer_preview, build_composer, build_plan_preview
+from ui.views.research_observer_composer import (
+    build_answer_preview,
+    build_composer_dock,
+    build_plan_preview,
+    build_usage_rows,
+)
 from ui.views.research_observer_controls import build_control_section
 from ui.views.research_observer_conversation import (
     MessageActionHandlers,
     build_execution_section,
     build_messages_section,
+    build_progress_section,
     build_session_draft_card,
     build_session_model_bar,
 )
@@ -35,7 +41,7 @@ from ui.views.research_observer_decisions import build_decisions_section, build_
 from ui.views.research_observer_materials import build_materials_section
 from ui.views.research_observer_session_list import build_session_list
 
-PANEL_WIDTH = 340
+PANEL_WIDTH = 440
 
 
 def _ignore_text(_value: str) -> None:
@@ -66,9 +72,320 @@ def _ignore_two_texts(_first: str, _second: str) -> None:
     pass
 
 
+def _ignore_tab(_index: int) -> None:
+    pass
+
+
+def _session_model_text(state: ResearchObserverState) -> str:
+    """会话模型胶囊文案：继承 / 当前连接名 / 未知连接原值（不伪装继承）。"""
+
+    if not state.session_model_available:
+        return I18n.get("agent_research_session_model_unavailable")
+    connection_id = state.session_model_connection_id
+    if connection_id is None:
+        return I18n.get("agent_research_session_model_inherit")
+    option = state.model_option(connection_id)
+    return option.display_name if option is not None else connection_id
+
+
+def _session_dropdown(state: ResearchObserverState, on_open_session: Callable[[str], None]) -> ft.Control:
+    """顶部会话下拉：只做切换；新建/改名/置顶等低频动作收在折叠会话管理区。"""
+
+    options = [
+        ft.dropdown.Option(
+            key=item.session_id,
+            text=item.title or I18n.get("agent_research_session_untitled"),
+        )
+        for item in state.sessions
+    ]
+    if state.session_id is not None and all(item.session_id != state.session_id for item in state.sessions):
+        options.insert(
+            0,
+            ft.dropdown.Option(
+                key=state.session_id,
+                text=state.session_title or state.session_id,
+            ),
+        )
+    return ft.Dropdown(
+        key="agent_research_session_select",
+        value=state.session_id if state.session_id is not None else None,
+        options=options,
+        label=I18n.get("agent_research_sessions"),
+        dense=True,
+        text_size=AppStyles.FONT_SIZE_CAPTION,
+        disabled=not state.available or state.sessions_loading or not options,
+        on_select=lambda e: on_open_session(e.control.value or ""),
+        expand=True,
+    )
+
+
+def _capsule(content: ft.Control) -> ft.Container:
+    """顶部胶囊容器（统一边框/内距；颜色字号全部使用设计令牌，R23）。"""
+
+    return ft.Container(
+        content=content,
+        padding=ft.Padding.symmetric(horizontal=AppStyles.SPACING_XS, vertical=0),
+        bgcolor=AppColors.BACKGROUND,
+        border_radius=8,
+        border=ft.Border.all(1, AppColors.BORDER),
+    )
+
+
+def _build_top_bar(
+    state: ResearchObserverState,
+    *,
+    on_open_session: Callable[[str], None],
+    on_refresh: Callable[[], None],
+    on_close: Callable[[], None],
+    progress_expanded: bool,
+    on_toggle_progress: Callable[[], None],
+) -> ft.Container:
+    """顶部固定条：会话下拉 + 会话模型胶囊 + 进度胶囊（默认 1 行，可展开费用/耗时）。"""
+
+    session_caption: ft.Control | None = None
+    if state.session_id is not None:
+        session_caption = ft.Text(
+            I18n.get("agent_research_session_fmt").format(title=state.session_title or state.session_id),
+            key="agent_research_session_title",
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_HINT,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
+    title_column: list[ft.Control] = [
+        ft.Text(
+            I18n.get("agent_research_title"),
+            size=AppStyles.FONT_SIZE_TITLE,
+            weight=ft.FontWeight.BOLD,
+            color=AppColors.TEXT_PRIMARY,
+        )
+    ]
+    if session_caption is not None:
+        title_column.append(session_caption)
+    rows: list[ft.Control] = [
+        ft.Row(
+            [
+                ft.Column(title_column, spacing=0, expand=True),
+                ft.IconButton(
+                    icon=ft.Icons.REFRESH,
+                    icon_size=AppStyles.FONT_SIZE_TITLE,
+                    tooltip=I18n.get("agent_research_refresh"),
+                    on_click=lambda _e: on_refresh(),
+                ),
+                ft.IconButton(
+                    icon=ft.Icons.CLOSE,
+                    icon_size=AppStyles.FONT_SIZE_TITLE,
+                    tooltip=I18n.get("agent_research_close"),
+                    on_click=lambda _e: on_close(),
+                ),
+            ],
+            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+            spacing=AppStyles.SPACING_SM,
+        ),
+        ft.Row(
+            [
+                _session_dropdown(state, on_open_session),
+                _capsule(
+                    ft.Row(
+                        [
+                            ft.Icon(ft.Icons.SMART_TOY, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.TEXT_HINT),
+                            ft.Text(
+                                _session_model_text(state),
+                                size=AppStyles.FONT_SIZE_CAPTION,
+                                color=AppColors.TEXT_PRIMARY,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
+                        ],
+                        spacing=AppStyles.SPACING_XS,
+                        tight=True,
+                    )
+                ),
+                _capsule(
+                    ft.Row(
+                        [
+                            ft.Icon(ft.Icons.TIMELINE, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.TEXT_HINT),
+                            ft.Text(
+                                I18n.get(state.progress.doing_key),
+                                size=AppStyles.FONT_SIZE_CAPTION,
+                                color=AppColors.TEXT_PRIMARY,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.EXPAND_LESS if progress_expanded else ft.Icons.EXPAND_MORE,
+                                icon_size=AppStyles.FONT_SIZE_BODY_SM,
+                                tooltip=I18n.get("agent_research_progress"),
+                                on_click=lambda _e: on_toggle_progress(),
+                            ),
+                        ],
+                        spacing=0,
+                        tight=True,
+                    )
+                ),
+            ],
+            spacing=AppStyles.SPACING_XS,
+            wrap=True,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+    ]
+    if progress_expanded:
+        rows.append(
+            ft.Column(
+                [*build_progress_section(state), *build_usage_rows(state)],
+                spacing=AppStyles.SPACING_XS,
+            )
+        )
+    return ft.Container(content=ft.Column(rows, spacing=AppStyles.SPACING_XS))
+
+
+def _build_conversation_tab(
+    state: ResearchObserverState,
+    *,
+    on_draft_change: Callable[[str, str], None],
+    on_submit: Callable[[str, str, str | None], None],
+    on_load_draft: Callable[[str, int], None],
+    on_start_plan: Callable[[], None],
+    message_handlers: MessageActionHandlers | None,
+    on_retry_delivery: Callable[[str], None],
+    on_open_session: Callable[[str], None],
+    on_new_session_title: Callable[[str], None],
+    on_create_session: Callable[[], None],
+    on_begin_rename: Callable[[str], None],
+    on_rename_text: Callable[[str], None],
+    on_commit_rename: Callable[[], None],
+    on_cancel_rename: Callable[[], None],
+    on_pin_session: Callable[[str], None],
+    on_archive_session: Callable[[str], None],
+) -> ft.Column:
+    """对话 Tab（默认）：会话管理折叠 + 草稿 + 消息/进度 + 计划/直答 + 待处理决定。"""
+
+    session_id = state.session_id
+    rows: list[ft.Control] = [
+        ft.ExpansionTile(
+            title=ft.Text(
+                I18n.get("agent_research_sessions"),
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.TEXT_PRIMARY,
+            ),
+            controls=[
+                build_session_list(
+                    state,
+                    on_open_session=on_open_session,
+                    on_new_session_title=on_new_session_title,
+                    on_create_session=on_create_session,
+                    on_begin_rename=on_begin_rename,
+                    on_rename_text=on_rename_text,
+                    on_commit_rename=on_commit_rename,
+                    on_cancel_rename=on_cancel_rename,
+                    on_pin_session=on_pin_session,
+                    on_archive_session=on_archive_session,
+                )
+            ],
+            dense=True,
+            maintain_state=True,
+        )
+    ]
+    if session_id is not None and state.session_draft_revision > 0:
+        rows.append(build_session_draft_card(state, session_id=session_id, on_load_draft=on_load_draft))
+    rows.extend(build_messages_section(state, handlers=message_handlers))
+    preview = build_plan_preview(state, on_start_plan=on_start_plan)
+    if preview is not None:
+        rows.append(preview)
+    if state.last_answer_text:
+        rows.append(build_answer_preview(state))
+    rows.extend(build_decisions_section(state, on_draft_change=on_draft_change, on_submit=on_submit))
+    rows.append(build_pending_overview(state, on_retry_delivery=on_retry_delivery))
+    if state.last_updated_at:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_last_update_fmt").format(time=state.last_updated_at),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    return ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO, expand=True)
+
+
+def _build_execution_tab(
+    state: ResearchObserverState,
+    *,
+    on_toggle_execution: Callable[[str], None],
+    on_select_execution: Callable[[str | None], None],
+    control_actions: Callable[[str], tuple[ControlActionView, ...]],
+    on_control_execution: Callable[[str, str], None],
+    on_retry_execution: Callable[[str, str], None],
+    on_prompt_control_reason: Callable[[str, str], None],
+    on_control_reason_change: Callable[[str], None],
+    on_control_reason_submit: Callable[[], None],
+    on_control_reason_cancel: Callable[[], None],
+) -> ft.Column:
+    """执行与控制 Tab：子任务树 + 显式控制命令（全部只经注入回调）。"""
+
+    rows = list(
+        build_execution_section(
+            state,
+            on_toggle_execution=on_toggle_execution,
+            on_select_execution=on_select_execution,
+        )
+    )
+    rows.extend(
+        build_control_section(
+            state,
+            control_actions=control_actions,
+            on_control=on_control_execution,
+            on_retry=on_retry_execution,
+            on_prompt_reason=on_prompt_control_reason,
+            on_reason_change=on_control_reason_change,
+            on_reason_submit=on_control_reason_submit,
+            on_reason_cancel=on_control_reason_cancel,
+        )
+    )
+    return ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO, expand=True)
+
+
+def _build_artifacts_tab(
+    state: ResearchObserverState,
+    *,
+    on_load_artifact: Callable[[str, int, str, str], None],
+    on_toggle_artifact_selection: Callable[[str], None] | None,
+    on_select_all_artifacts: Callable[[], None] | None,
+    on_clear_artifact_selection: Callable[[], None] | None,
+    on_artifact_format_change: Callable[[str], None] | None,
+    on_artifact_target_path_change: Callable[[str], None] | None,
+    on_preview_artifact: Callable[[], Awaitable[None]] | None,
+    on_copy_artifacts: Callable[[], str | None] | None,
+    on_artifact_copy_done: Callable[[], None] | None,
+    on_artifact_copy_failed: Callable[[], None] | None,
+    on_request_export: Callable[[], Awaitable[None]] | None,
+    on_confirm_export: Callable[[], Awaitable[None]] | None,
+    on_cancel_export: Callable[[], None] | None,
+) -> ft.Column:
+    """成果与导出 Tab：成果卡、按需正文读取、选择/复制/导出入口。"""
+
+    rows = build_artifacts_section(
+        state,
+        on_load_artifact=on_load_artifact,
+        on_toggle_artifact_selection=on_toggle_artifact_selection,
+        on_select_all_artifacts=on_select_all_artifacts,
+        on_clear_artifact_selection=on_clear_artifact_selection,
+        on_artifact_format_change=on_artifact_format_change,
+        on_artifact_target_path_change=on_artifact_target_path_change,
+        on_preview_artifact=on_preview_artifact,
+        on_copy_artifacts=on_copy_artifacts,
+        on_artifact_copy_done=on_artifact_copy_done,
+        on_artifact_copy_failed=on_artifact_copy_failed,
+        on_request_export=on_request_export,
+        on_confirm_export=on_confirm_export,
+        on_cancel_export=on_cancel_export,
+    )
+    return ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO, expand=True)
+
+
 def _build_body(
     state: ResearchObserverState,
     *,
+    notice: str | None = None,
     on_draft_change: Callable[[str, str], None],
     on_submit: Callable[[str, str, str | None], None],
     on_toggle_execution: Callable[[str], None],
@@ -119,51 +436,48 @@ def _build_body(
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
-) -> ft.Control:
-    """面板主体：会话列表 / 首问 / 计划预览 / 主会话 / 子任务树 / 成果 / 待处理决定。"""
+    selected_tab: int = 0,
+    on_tab_change: Callable[[int], None] = _ignore_tab,
+    progress_expanded: bool = False,
+    on_toggle_progress: Callable[[], None] = _ignore_click,
+    composer_options_expanded: bool = False,
+    on_toggle_composer_options: Callable[[], None] = _ignore_click,
+    on_refresh: Callable[[], None] = _ignore_click,
+    on_close: Callable[[], None] = _ignore_click,
+) -> ft.Column:
+    """观察层三段式主体：顶部固定条 / 中部 expand 主区三 Tab / 底部固定 Composer。"""
 
     if not state.available:
-        return ft.Text(
-            I18n.get(state.unavailable_reason_key),
-            size=AppStyles.FONT_SIZE_CAPTION,
-            color=AppColors.TEXT_HINT,
+        return ft.Column(
+            [
+                ft.Text(
+                    I18n.get(state.unavailable_reason_key),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_HINT,
+                )
+            ],
+            spacing=AppStyles.SPACING_SM,
+            expand=True,
         )
+
     rows: list[ft.Control] = [
-        build_session_list(
+        _build_top_bar(
             state,
             on_open_session=on_open_session,
-            on_new_session_title=on_new_session_title,
-            on_create_session=on_create_session,
-            on_begin_rename=on_begin_rename,
-            on_rename_text=on_rename_text,
-            on_commit_rename=on_commit_rename,
-            on_cancel_rename=on_cancel_rename,
-            on_pin_session=on_pin_session,
-            on_archive_session=on_archive_session,
-        ),
-        build_composer(
-            state,
-            on_composer_text=on_composer_text,
-            on_composer_mode=on_composer_mode,
-            on_send=on_send,
-            on_toggle_mcp_scope=on_toggle_mcp_scope,
-            on_select_model=on_select_model,
-            on_select_role=on_select_role,
-        ),
-        build_materials_section(
-            state,
-            on_add_click=on_add_materials,
-            on_remove=on_remove_material,
-            on_select_target=on_select_material_target,
-            on_add_to_session=on_add_materials_to_session,
-            on_transfer=on_transfer_draft,
-        ),
+            on_refresh=on_refresh,
+            on_close=on_close,
+            progress_expanded=progress_expanded,
+            on_toggle_progress=on_toggle_progress,
+        )
     ]
-    preview = build_plan_preview(state, on_start_plan=on_start_plan)
-    if preview is not None:
-        rows.append(preview)
-    if state.last_answer_text:
-        rows.append(build_answer_preview(state))
+    if notice:
+        rows.append(
+            ft.Text(
+                notice,
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.ERROR,
+            )
+        )
     if state.loading:
         rows.append(ft.ProgressRing(width=16, height=16, stroke_width=2))
     if state.error_key:
@@ -182,6 +496,34 @@ def _build_body(
                 color=AppColors.ERROR,
             )
         )
+
+    composer = build_composer_dock(
+        state,
+        on_composer_text=on_composer_text,
+        on_composer_mode=on_composer_mode,
+        on_send=on_send,
+        on_toggle_mcp_scope=on_toggle_mcp_scope,
+        on_select_model=on_select_model,
+        on_select_role=on_select_role,
+        options_expanded=composer_options_expanded,
+        on_toggle_options=on_toggle_composer_options,
+        extra_options=[
+            build_session_model_bar(
+                state,
+                on_select_model=on_select_session_model,
+                on_clear_model=on_clear_session_model,
+            ),
+            build_materials_section(
+                state,
+                on_add_click=on_add_materials,
+                on_remove=on_remove_material,
+                on_select_target=on_select_material_target,
+                on_add_to_session=on_add_materials_to_session,
+                on_transfer=on_transfer_draft,
+            ),
+        ],
+    )
+
     session_id = state.session_id
     if session_id is None:
         if not state.loading:
@@ -192,67 +534,83 @@ def _build_body(
                     color=AppColors.TEXT_HINT,
                 )
             )
-        return ft.Column(rows, spacing=AppStyles.SPACING_SM)
-    if state.session_draft_revision > 0:
-        rows.append(build_session_draft_card(state, session_id=session_id, on_load_draft=on_load_draft))
-    # 会话头的会话级模型选择（切换只对新回合生效；未接线如实显示）。
-    rows.append(
-        build_session_model_bar(
-            state,
-            on_select_model=on_select_session_model,
-            on_clear_model=on_clear_session_model,
-        )
+        rows.append(ft.Container(expand=True))
+        rows.append(composer)
+        return ft.Column(rows, spacing=AppStyles.SPACING_SM, expand=True)
+
+    tabs = ft.Tabs(
+        length=3,
+        selected_index=selected_tab if 0 <= selected_tab < 3 else 0,
+        animation_duration=300,
+        expand=True,
+        on_change=lambda e: on_tab_change(int(getattr(e.control, "selected_index", 0) or 0)),
+        content=ft.Column(
+            expand=True,
+            controls=[
+                ft.TabBar(
+                    tabs=[
+                        ft.Tab(label=I18n.get("agent_research_tab_conversation")),
+                        ft.Tab(label=I18n.get("agent_research_tab_execution")),
+                        ft.Tab(label=I18n.get("agent_research_tab_artifacts")),
+                    ],
+                ),
+                ft.TabBarView(
+                    expand=True,
+                    controls=[
+                        _build_conversation_tab(
+                            state,
+                            on_draft_change=on_draft_change,
+                            on_submit=on_submit,
+                            on_load_draft=on_load_draft,
+                            on_start_plan=on_start_plan,
+                            message_handlers=message_handlers,
+                            on_retry_delivery=on_retry_delivery,
+                            on_open_session=on_open_session,
+                            on_new_session_title=on_new_session_title,
+                            on_create_session=on_create_session,
+                            on_begin_rename=on_begin_rename,
+                            on_rename_text=on_rename_text,
+                            on_commit_rename=on_commit_rename,
+                            on_cancel_rename=on_cancel_rename,
+                            on_pin_session=on_pin_session,
+                            on_archive_session=on_archive_session,
+                        ),
+                        _build_execution_tab(
+                            state,
+                            on_toggle_execution=on_toggle_execution,
+                            on_select_execution=on_select_execution,
+                            control_actions=control_actions,
+                            on_control_execution=on_control_execution,
+                            on_retry_execution=on_retry_execution,
+                            on_prompt_control_reason=on_prompt_control_reason,
+                            on_control_reason_change=on_control_reason_change,
+                            on_control_reason_submit=on_control_reason_submit,
+                            on_control_reason_cancel=on_control_reason_cancel,
+                        ),
+                        _build_artifacts_tab(
+                            state,
+                            on_load_artifact=on_load_artifact,
+                            on_toggle_artifact_selection=on_toggle_artifact_selection,
+                            on_select_all_artifacts=on_select_all_artifacts,
+                            on_clear_artifact_selection=on_clear_artifact_selection,
+                            on_artifact_format_change=on_artifact_format_change,
+                            on_artifact_target_path_change=on_artifact_target_path_change,
+                            on_preview_artifact=on_preview_artifact,
+                            on_copy_artifacts=on_copy_artifacts,
+                            on_artifact_copy_done=on_artifact_copy_done,
+                            on_artifact_copy_failed=on_artifact_copy_failed,
+                            on_request_export=on_request_export,
+                            on_confirm_export=on_confirm_export,
+                            on_cancel_export=on_cancel_export,
+                        ),
+                    ],
+                ),
+            ],
+        ),
     )
-    rows.extend(build_messages_section(state, handlers=message_handlers))
-    rows.extend(
-        build_execution_section(
-            state,
-            on_toggle_execution=on_toggle_execution,
-            on_select_execution=on_select_execution,
-        )
-    )
-    rows.extend(
-        build_control_section(
-            state,
-            control_actions=control_actions,
-            on_control=on_control_execution,
-            on_retry=on_retry_execution,
-            on_prompt_reason=on_prompt_control_reason,
-            on_reason_change=on_control_reason_change,
-            on_reason_submit=on_control_reason_submit,
-            on_reason_cancel=on_control_reason_cancel,
-        )
-    )
-    rows.extend(
-        build_artifacts_section(
-            state,
-            on_load_artifact=on_load_artifact,
-            on_toggle_artifact_selection=on_toggle_artifact_selection,
-            on_select_all_artifacts=on_select_all_artifacts,
-            on_clear_artifact_selection=on_clear_artifact_selection,
-            on_artifact_format_change=on_artifact_format_change,
-            on_artifact_target_path_change=on_artifact_target_path_change,
-            on_preview_artifact=on_preview_artifact,
-            on_copy_artifacts=on_copy_artifacts,
-            on_artifact_copy_done=on_artifact_copy_done,
-            on_artifact_copy_failed=on_artifact_copy_failed,
-            on_request_export=on_request_export,
-            on_confirm_export=on_confirm_export,
-            on_cancel_export=on_cancel_export,
-        )
-    )
-    rows.extend(build_decisions_section(state, on_draft_change=on_draft_change, on_submit=on_submit))
-    # --- 跨会话待处理（P1-05）：记录/交付/消费分列，不只取首条会话 ---
-    rows.append(build_pending_overview(state, on_retry_delivery=on_retry_delivery))
-    if state.last_updated_at:
-        rows.append(
-            ft.Text(
-                I18n.get("agent_research_last_update_fmt").format(time=state.last_updated_at),
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_HINT,
-            )
-        )
-    return ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO, expand=True)
+    rows.append(tabs)
+    rows.append(composer)
+    return ft.Column(rows, spacing=AppStyles.SPACING_SM, expand=True)
 
 
 @ft.component
@@ -316,9 +674,15 @@ def ResearchObserverPanel(
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
+    width: int = PANEL_WIDTH,
 ) -> ft.Container:
     """非模态研究观察层（右侧公共区；收起只隐藏，不卸载业务页、不清草稿）。"""
 
+    # 纯 UI 局部状态（非业务状态）：当前 Tab / 进度胶囊展开 / Composer 低频参数折叠。
+    # 放在组件 hook 内，面板重渲染不重置用户选择。
+    tab_index, set_tab_index = ft.use_state(0)
+    progress_expanded, set_progress_expanded = ft.use_state(False)
+    composer_options_expanded, set_composer_options_expanded = ft.use_state(False)
     ft.use_effect(lambda: on_load_mcp_scope(), dependencies=[])
     ft.use_effect(lambda: on_load_sessions(), dependencies=[])
     # W-12: 模型/角色目录只读加载；会话或选中执行变化时刷新费用与耗时；正文或
@@ -333,110 +697,71 @@ def ResearchObserverPanel(
         dependencies=[state.composer_text, state.model_selection],
     )
 
-    title_rows: list[ft.Control] = [
-        ft.Text(
-            I18n.get("agent_research_title"),
-            size=AppStyles.FONT_SIZE_TITLE,
-            weight=ft.FontWeight.BOLD,
-            color=AppColors.TEXT_PRIMARY,
-        )
-    ]
-    if state.session_id is not None:
-        # 当前会话标题在面板标题区常驻展示（不依赖主体滚动位置）。
-        title_rows.append(
-            ft.Text(
-                I18n.get("agent_research_session_fmt").format(title=state.session_title or state.session_id),
-                key="agent_research_session_title",
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_HINT,
-            )
-        )
-    header = ft.Row(
-        [
-            ft.Column(title_rows, spacing=0, expand=True),
-            ft.IconButton(
-                icon=ft.Icons.REFRESH,
-                icon_size=AppStyles.FONT_SIZE_TITLE,
-                tooltip=I18n.get("agent_research_refresh"),
-                on_click=lambda _e: on_refresh(),
-            ),
-            ft.IconButton(
-                icon=ft.Icons.CLOSE,
-                icon_size=AppStyles.FONT_SIZE_TITLE,
-                tooltip=I18n.get("agent_research_close"),
-                on_click=lambda _e: on_close(),
-            ),
-        ],
-        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        spacing=AppStyles.SPACING_SM,
-    )
-    body: list[ft.Control] = [header]
-    if notice:
-        body.append(
-            ft.Text(
-                notice,
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.ERROR,
-            )
-        )
-    body.append(
-        _build_body(
-            state,
-            on_draft_change=on_draft_change,
-            on_submit=on_submit,
-            on_toggle_execution=on_toggle_execution,
-            on_select_execution=on_select_execution,
-            on_load_artifact=on_load_artifact,
-            on_load_draft=on_load_draft,
-            on_composer_text=on_composer_text,
-            on_composer_mode=on_composer_mode,
-            on_send=on_send,
-            on_start_plan=on_start_plan,
-            on_retry_delivery=on_retry_delivery,
-            on_toggle_mcp_scope=on_toggle_mcp_scope,
-            on_select_model=on_select_model,
-            on_select_role=on_select_role,
-            on_select_session_model=on_select_session_model,
-            on_clear_session_model=on_clear_session_model,
-            on_add_materials=on_add_materials,
-            on_remove_material=on_remove_material,
-            on_select_material_target=on_select_material_target,
-            on_add_materials_to_session=on_add_materials_to_session,
-            on_transfer_draft=on_transfer_draft,
-            on_open_session=on_open_session,
-            on_new_session_title=on_new_session_title,
-            on_create_session=on_create_session,
-            on_begin_rename=on_begin_rename,
-            on_rename_text=on_rename_text,
-            on_commit_rename=on_commit_rename,
-            on_cancel_rename=on_cancel_rename,
-            on_pin_session=on_pin_session,
-            on_archive_session=on_archive_session,
-            control_actions=control_actions,
-            on_control_execution=on_control_execution,
-            on_retry_execution=on_retry_execution,
-            on_prompt_control_reason=on_prompt_control_reason,
-            on_control_reason_change=on_control_reason_change,
-            on_control_reason_submit=on_control_reason_submit,
-            on_control_reason_cancel=on_control_reason_cancel,
-            on_toggle_artifact_selection=on_toggle_artifact_selection,
-            on_select_all_artifacts=on_select_all_artifacts,
-            on_clear_artifact_selection=on_clear_artifact_selection,
-            on_artifact_format_change=on_artifact_format_change,
-            on_artifact_target_path_change=on_artifact_target_path_change,
-            on_preview_artifact=on_preview_artifact,
-            on_copy_artifacts=on_copy_artifacts,
-            on_artifact_copy_done=on_artifact_copy_done,
-            on_artifact_copy_failed=on_artifact_copy_failed,
-            on_request_export=on_request_export,
-            on_confirm_export=on_confirm_export,
-            on_cancel_export=on_cancel_export,
-            message_handlers=message_handlers,
-        )
+    body = _build_body(
+        state,
+        notice=notice,
+        on_draft_change=on_draft_change,
+        on_submit=on_submit,
+        on_toggle_execution=on_toggle_execution,
+        on_select_execution=on_select_execution,
+        on_load_artifact=on_load_artifact,
+        on_load_draft=on_load_draft,
+        on_composer_text=on_composer_text,
+        on_composer_mode=on_composer_mode,
+        on_send=on_send,
+        on_start_plan=on_start_plan,
+        on_retry_delivery=on_retry_delivery,
+        on_toggle_mcp_scope=on_toggle_mcp_scope,
+        on_select_model=on_select_model,
+        on_select_role=on_select_role,
+        on_select_session_model=on_select_session_model,
+        on_clear_session_model=on_clear_session_model,
+        on_add_materials=on_add_materials,
+        on_remove_material=on_remove_material,
+        on_select_material_target=on_select_material_target,
+        on_add_materials_to_session=on_add_materials_to_session,
+        on_transfer_draft=on_transfer_draft,
+        on_open_session=on_open_session,
+        on_new_session_title=on_new_session_title,
+        on_create_session=on_create_session,
+        on_begin_rename=on_begin_rename,
+        on_rename_text=on_rename_text,
+        on_commit_rename=on_commit_rename,
+        on_cancel_rename=on_cancel_rename,
+        on_pin_session=on_pin_session,
+        on_archive_session=on_archive_session,
+        control_actions=control_actions,
+        on_control_execution=on_control_execution,
+        on_retry_execution=on_retry_execution,
+        on_prompt_control_reason=on_prompt_control_reason,
+        on_control_reason_change=on_control_reason_change,
+        on_control_reason_submit=on_control_reason_submit,
+        on_control_reason_cancel=on_control_reason_cancel,
+        on_toggle_artifact_selection=on_toggle_artifact_selection,
+        on_select_all_artifacts=on_select_all_artifacts,
+        on_clear_artifact_selection=on_clear_artifact_selection,
+        on_artifact_format_change=on_artifact_format_change,
+        on_artifact_target_path_change=on_artifact_target_path_change,
+        on_preview_artifact=on_preview_artifact,
+        on_copy_artifacts=on_copy_artifacts,
+        on_artifact_copy_done=on_artifact_copy_done,
+        on_artifact_copy_failed=on_artifact_copy_failed,
+        on_request_export=on_request_export,
+        on_confirm_export=on_confirm_export,
+        on_cancel_export=on_cancel_export,
+        message_handlers=message_handlers,
+        on_refresh=on_refresh,
+        on_close=on_close,
+        selected_tab=int(tab_index),
+        on_tab_change=set_tab_index,
+        progress_expanded=bool(progress_expanded),
+        on_toggle_progress=lambda: set_progress_expanded(not progress_expanded),
+        composer_options_expanded=bool(composer_options_expanded),
+        on_toggle_composer_options=lambda: set_composer_options_expanded(not composer_options_expanded),
     )
     return ft.Container(
-        content=ft.Column(body, spacing=AppStyles.SPACING_SM, expand=True),
-        width=PANEL_WIDTH,
+        content=body,
+        width=width,
         padding=AppStyles.SPACING_MD,
         bgcolor=AppColors.SURFACE,
         border=ft.Border(left=ft.BorderSide(1, AppColors.BORDER)),

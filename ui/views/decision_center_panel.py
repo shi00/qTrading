@@ -343,6 +343,7 @@ def _build_reminder(
 def build_decision_center_panel(
     state: DecisionCenterState,
     *,
+    width: int = PANEL_WIDTH,
     on_close: Callable[[], None],
     on_refresh: Callable[[], None],
     on_allow: Callable[[str], None],
@@ -452,7 +453,7 @@ def build_decision_center_panel(
     rows.append(hint_text("agent_decision_center_scope_note"))
     return ft.Container(
         content=ft.Column(rows, spacing=AppStyles.SPACING_XS, scroll=ft.ScrollMode.AUTO, expand=True),
-        width=PANEL_WIDTH,
+        width=width,
         padding=AppStyles.SPACING_MD,
         bgcolor=AppColors.SURFACE,
         border=ft.Border(left=ft.BorderSide(1, AppColors.BORDER)),

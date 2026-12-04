@@ -1414,3 +1414,69 @@ def test_execution_row_with_children_exposes_expand_toggle() -> None:
 
     toggle = _find_icon_button(rows, I18n.get("agent_research_collapse"))
     assert toggle.icon == ft.Icons.EXPAND_LESS
+
+
+def _build_three_segment_body() -> ft.Column:
+    state = ResearchObserverState(available=True, composer_available=True, session_id="s1")
+    return _build_body(
+        state,
+        on_draft_change=lambda _d, _t: None,
+        on_submit=lambda _d, _e, _r: None,
+        on_toggle_execution=lambda _e: None,
+        on_select_execution=lambda _e: None,
+        on_load_artifact=lambda _a, _v, _e, _r: None,
+        on_load_draft=lambda _s, _r: None,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+        on_start_plan=_noop,
+    )
+
+
+def test_body_three_segment_layout_has_expanding_tabs_and_fixed_composer() -> None:
+    """F-09: 顶部固定条 / 中部 expand 三 Tab / 底部固定 Composer。"""
+
+    body = _build_three_segment_body()
+
+    assert isinstance(body, ft.Column)
+    assert isinstance(body.controls[0], ft.Container), "首段为顶部固定条"
+    tabs = body.controls[1]
+    assert isinstance(tabs, ft.Tabs)
+    assert tabs.expand is True, "主区必须 expand 占满剩余高度"
+    assert tabs.selected_index == 0, "默认进入对话 Tab"
+    assert isinstance(tabs.content, ft.Column)
+    tab_bar = tabs.content.controls[0]
+    tab_bar_view = tabs.content.controls[1]
+    assert isinstance(tab_bar, ft.TabBar)
+    assert isinstance(tab_bar_view, ft.TabBarView)
+    assert tab_bar_view.expand is True
+    assert len(tab_bar_view.controls) == 3, "三个轻量 Tab"
+    for page in tab_bar_view.controls:
+        assert isinstance(page, ft.Column)
+        assert page.expand is True
+        assert page.scroll == ft.ScrollMode.AUTO
+    composer = body.controls[-1]
+    assert isinstance(composer, ft.Container), "Composer 固定在底部"
+    assert composer.border is not None
+    assert [tab.label for tab in tab_bar.tabs] == [
+        I18n.get("agent_research_tab_conversation"),
+        I18n.get("agent_research_tab_execution"),
+        I18n.get("agent_research_tab_artifacts"),
+    ]
+
+
+def test_top_bar_has_session_dropdown_and_progress_capsule() -> None:
+    """F-09: 顶部固定条默认一行：会话下拉 + 会话模型胶囊 + 进度胶囊。"""
+
+    body = _build_three_segment_body()
+    top_bar = body.controls[0]
+    assert isinstance(top_bar, ft.Container)
+    dropdown = next(control for control in _walk(top_bar) if isinstance(control, ft.Dropdown))
+    assert dropdown.key == "agent_research_session_select"
+    assert any(
+        isinstance(control, ft.IconButton) and control.tooltip == I18n.get("agent_research_progress")
+        for control in _walk(top_bar)
+    )
+    assert any(
+        isinstance(control, ft.Text) and control.key == "agent_research_session_title" for control in _walk(top_bar)
+    )
