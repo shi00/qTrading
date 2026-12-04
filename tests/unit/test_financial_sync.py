@@ -1059,7 +1059,7 @@ class TestFinancialDedupWithAnnDate:
 
     @pytest.mark.asyncio
     async def test_dedup_with_update_flag(self):
-        """DATA-05: 相同 (end_date, ann_date) 的 update_flag 版本折叠为一行（keep=last）。"""
+        """DATA-05/D03-02: 相同 (end_date, ann_date) 时确定性保留 update_flag 更正版本。"""
         ctx = make_ctx()
         ctx.api.get_income = AsyncMock(
             return_value=pd.DataFrame(
@@ -1079,13 +1079,14 @@ class TestFinancialDedupWithAnnDate:
         ctx.api.get_fina_audit = AsyncMock(return_value=None)
         strategy = FinancialSyncStrategy(ctx)
         df, _aux = await strategy._fetch_comprehensive_financial_data("000001.SZ", period="20240331")
-        # 完全相同版本 (end_date, ann_date) 折叠为一行，keep=last 保留最后一行
+        # D03-02: 不再依赖上游行序，update_flag="1" 的更正版本优先（与输入顺序无关）
         assert len(df) == 1
-        assert df.iloc[0]["revenue"] == 200.0
+        assert df.iloc[0]["update_flag"] == "1"
+        assert df.iloc[0]["revenue"] == 150.0
 
     @pytest.mark.asyncio
     async def test_dedup_ann_date_and_update_flag_combined(self):
-        """DATA-05: 不同 ann_date 版本全部保留；ann_date 相同的 update_flag 行折叠。"""
+        """DATA-05/D03-02: 不同 ann_date 版本全部保留；同版本内优先 update_flag="1"。"""
         ctx = make_ctx()
         ctx.api.get_income = AsyncMock(
             return_value=pd.DataFrame(
@@ -1105,11 +1106,11 @@ class TestFinancialDedupWithAnnDate:
         ctx.api.get_fina_audit = AsyncMock(return_value=None)
         strategy = FinancialSyncStrategy(ctx)
         df, _aux = await strategy._fetch_comprehensive_financial_data("000001.SZ", period="20240331")
-        # 04-28 三个 update_flag 行折叠为一行（revenue 200.0），加 04-30 版本共 2 行
+        # 04-28 三个 update_flag 行折叠为更正版（revenue 150.0），加 04-30 版本共 2 行
         assert len(df) == 2
         versions = df.sort_values("ann_date").reset_index(drop=True)
         assert versions.iloc[0]["ann_date"] == "20240428"
-        assert versions.iloc[0]["revenue"] == 200.0
+        assert versions.iloc[0]["revenue"] == 150.0
         assert versions.iloc[1]["ann_date"] == "20240430"
         assert versions.iloc[1]["revenue"] == 250.0
 
@@ -2259,6 +2260,59 @@ class TestDedupFinancialDfUpdateFlag:
         # DATA-05: 三个不同 ann_date 版本全部保留
         assert len(result) == 3
         assert set(result["ann_date"]) == {"20240425", "20240428", "20240430"}
+
+    def test_update_flag_preferred_regardless_of_row_order(self):
+        """D03-02: 乱序输入时确定性保留 update_flag="1" 的更正版本。"""
+        from data.sync.financial import _dedup_financial_df
+
+        df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"] * 2,
+                "end_date": ["20240331", "20240331"],
+                "ann_date": ["20240428", "20240428"],
+                "update_flag": ["1", "0"],
+                "revenue": [150.0, 100.0],
+            }
+        )
+        result = _dedup_financial_df(df)
+        assert len(result) == 1
+        assert result.iloc[0]["update_flag"] == "1"
+        assert result.iloc[0]["revenue"] == 150.0
+
+    def test_report_type_prefers_merged_statement(self):
+        """D03-02: 同一版本混入合并/单季/母公司口径时只保留 report_type="1"。"""
+        from data.sync.financial import _dedup_financial_df
+
+        df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"] * 3,
+                "end_date": ["20240331", "20240331", "20240331"],
+                "ann_date": ["20240428", "20240428", "20240428"],
+                "report_type": ["6", "2", "1"],
+                "revenue": [300.0, 200.0, 100.0],
+            }
+        )
+        result = _dedup_financial_df(df)
+        assert len(result) == 1
+        assert result.iloc[0]["report_type"] == "1"
+        assert result.iloc[0]["revenue"] == 100.0
+
+    def test_report_type_without_merged_keeps_other_versions(self):
+        """D03-02: 无合并口径（显式请求其他报表类型）时不误删数据。"""
+        from data.sync.financial import _dedup_financial_df
+
+        df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"] * 2,
+                "end_date": ["20240331", "20240331"],
+                "ann_date": ["20240428", "20240430"],
+                "report_type": [2, 6],
+                "revenue": [200.0, 300.0],
+            }
+        )
+        result = _dedup_financial_df(df)
+        assert len(result) == 2
+        assert set(result["ann_date"]) == {"20240428", "20240430"}
 
 
 class TestIncrementalBatchStatus:

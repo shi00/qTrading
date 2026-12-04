@@ -1104,15 +1104,30 @@ class TushareClient:
         start_date: str | None = None,
         end_date: str | None = None,
         ts_code: str | None = None,
+        report_type: str | None = "1",
     ):
-        """Get income statement data"""
+        """Get income statement data.
+
+        D03-02: 默认只取合并报表（report_type="1"）。Tushare 对同一
+        (ts_code, end_date, ann_date) 会同时返回 1（合并）/2（单季）/4（调整合并）/
+        6（母公司）等多口径行，混合落库会污染营收、归母净利润等指标。
+        显式传 ``report_type=None`` 时不过滤，保持向后兼容。
+        """
+        kwargs = {
+            "period": period,
+            "start_date": start_date,
+            "end_date": end_date,
+            "ts_code": ts_code,
+        }
+        if report_type is not None:
+            kwargs["report_type"] = report_type
         return await self._handle_api_call(
             self.pro.income,
-            period=period,
-            start_date=start_date,
-            end_date=end_date,
-            ts_code=ts_code,
-            fields="ts_code,end_date,ann_date,report_type,n_income,revenue,operate_profit,total_revenue,n_income_attr_p",
+            **kwargs,
+            fields=(
+                "ts_code,end_date,ann_date,report_type,update_flag,n_income,revenue,"
+                "operate_profit,total_revenue,n_income_attr_p"
+            ),
         )
 
     async def get_cashflow(
@@ -1121,15 +1136,27 @@ class TushareClient:
         start_date: str | None = None,
         end_date: str | None = None,
         ts_code: str | None = None,
+        report_type: str | None = "1",
     ):
-        """Get cashflow statement data"""
+        """Get cashflow statement data.
+
+        D03-02: 默认只取合并报表（report_type="1"），显式传 None 时不过滤。
+        fields 统一包含 report_type / update_flag，供去重时区分口径与更正版本。
+        """
+        kwargs = {
+            "period": period,
+            "start_date": start_date,
+            "end_date": end_date,
+            "ts_code": ts_code,
+        }
+        if report_type is not None:
+            kwargs["report_type"] = report_type
         return await self._handle_api_call(
             self.pro.cashflow,
-            period=period,
-            start_date=start_date,
-            end_date=end_date,
-            ts_code=ts_code,
-            fields="ts_code,ann_date,end_date,n_cashflow_act,c_cashflow_return_pay,n_cashflow_inv",
+            **kwargs,
+            fields=(
+                "ts_code,ann_date,end_date,report_type,update_flag,n_cashflow_act,c_cashflow_return_pay,n_cashflow_inv"
+            ),
         )
 
     async def get_balancesheet(
@@ -1138,15 +1165,28 @@ class TushareClient:
         start_date: str | None = None,
         end_date: str | None = None,
         ts_code: str | None = None,
+        report_type: str | None = "1",
     ):
-        """Get balance sheet data"""
+        """Get balance sheet data.
+
+        D03-02: 默认只取合并报表（report_type="1"），显式传 None 时不过滤。
+        fields 统一包含 report_type / update_flag，供去重时区分口径与更正版本。
+        """
+        kwargs = {
+            "period": period,
+            "start_date": start_date,
+            "end_date": end_date,
+            "ts_code": ts_code,
+        }
+        if report_type is not None:
+            kwargs["report_type"] = report_type
         return await self._handle_api_call(
             self.pro.balancesheet,
-            period=period,
-            start_date=start_date,
-            end_date=end_date,
-            ts_code=ts_code,
-            fields="ts_code,ann_date,end_date,total_assets,total_liab,total_hldr_eqy_exc_min_int,goodwill,money_cap,accounts_receiv",
+            **kwargs,
+            fields=(
+                "ts_code,ann_date,end_date,report_type,update_flag,total_assets,total_liab,"
+                "total_hldr_eqy_exc_min_int,goodwill,money_cap,accounts_receiv"
+            ),
         )
 
     async def get_top_list(self, trade_date: str | None):

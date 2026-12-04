@@ -566,3 +566,34 @@ class TestClassVariableDirtyDataFix:
         """类级别不应有可变状态（_trade_cal_cache, _loaded_years）"""
         assert not hasattr(TushareClient, "_trade_cal_cache")
         assert not hasattr(TushareClient, "_loaded_years")
+
+
+class TestFinancialReportTypeDefaults:
+    """D03-02: 财报三表默认只取合并口径，并请求 update_flag 供去重排序。"""
+
+    @patch("tushare.pro_api")
+    @patch("tushare.set_token")
+    async def test_financial_wrappers_default_to_merged_report_type(self, mock_set_token, mock_pro_api):
+        mock_pro_api.return_value = MagicMock()
+        client = TushareClient(token="dummy")
+        client._handle_api_call = AsyncMock(return_value=pd.DataFrame())
+
+        for method_name in ("get_income", "get_cashflow", "get_balancesheet"):
+            await getattr(client, method_name)(ts_code="000001.SZ", period="20231231")
+            call_kwargs = client._handle_api_call.await_args.kwargs
+            assert call_kwargs["report_type"] == "1"
+            fields = call_kwargs["fields"].split(",")
+            assert "report_type" in fields
+            assert "update_flag" in fields
+
+    @patch("tushare.pro_api")
+    @patch("tushare.set_token")
+    async def test_financial_wrappers_explicit_none_skips_report_type(self, mock_set_token, mock_pro_api):
+        mock_pro_api.return_value = MagicMock()
+        client = TushareClient(token="dummy")
+        client._handle_api_call = AsyncMock(return_value=pd.DataFrame())
+
+        await client.get_income(ts_code="000001.SZ", report_type=None)
+        call_kwargs = client._handle_api_call.await_args.kwargs
+        assert "report_type" not in call_kwargs
+        assert "update_flag" in call_kwargs["fields"]
