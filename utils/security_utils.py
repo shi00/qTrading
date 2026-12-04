@@ -6,6 +6,7 @@ import os
 import platform
 import secrets
 import shutil
+import tempfile
 import threading
 import typing
 
@@ -136,6 +137,31 @@ def _hide_file_windows(filepath):
             os.chmod(filepath, 0o600)
         except OSError as e:
             logger.debug("Failed to set permissions on %s: %s", filepath, e, exc_info=True)
+
+
+def _write_restricted_atomic(target: str, data: bytes) -> None:
+    """以仅属主可读的权限原子写入 ``target``（D01-08）。
+
+    POSIX 下临时文件由 :func:`tempfile.mkstemp` 创建，内核从第一字节起即以
+    ``0o600`` 打开，不存在「默认 umask 落盘 → 稍后 chmod」之间同机其他用户
+    可读的窗口；随机临时文件名同时消除固定 ``.tmp`` 名的并发写冲突。
+    写入并 ``fsync`` 后经 ``os.replace`` 原子替换目标，最后设置隐藏属性
+    （Windows）/复核属主权限（POSIX）。
+    """
+    parent = os.path.dirname(target) or "."
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".sec_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+        raise
+    _hide_file_windows(target)
 
 
 class DecryptionError(Exception):
@@ -349,20 +375,24 @@ class SecurityManager:
             True 若有任一 legacy 密钥文件被删除，否则 False。
         """
         removed = False
-        for path in (cls.KEY_FILE, cls.KEY_FILE_BAK, _LEGACY_MARKER):
-            if os.path.exists(path):
-                try:
-                    os.remove(path)
-                    removed = True
-                except OSError as e:
-                    log_classified(
-                        logger,
-                        e,
-                        "general",
-                        "Failed to remove legacy key file (%s): %s",
-                        exc_info=True,
-                    )
-        cls._key = None
+        # D01-08：与 get_key/_get_key_inner 共用同一把进程内锁，避免删除期间
+        # 并发 get_key 从残留备份「复活」明文密钥文件。先删备份再删主文件，
+        # 保证中途失败/崩溃时不会留下「主文件已删、备份仍在」可被恢复的状态。
+        with cls._key_lock:
+            for path in (cls.KEY_FILE_BAK, cls.KEY_FILE, _LEGACY_MARKER):
+                if os.path.exists(path):
+                    try:
+                        os.remove(path)
+                        removed = True
+                    except OSError as e:
+                        log_classified(
+                            logger,
+                            e,
+                            "general",
+                            "Failed to remove legacy key file (%s): %s",
+                            exc_info=True,
+                        )
+            cls._key = None
         return removed
 
     @classmethod
@@ -463,14 +493,9 @@ class SecurityManager:
                 logger.debug("[SecurityManager] Salt file read failed, will generate: %s", exc, exc_info=True)
 
         salt = secrets.token_bytes(32)
-        tmp_file = _MACHINE_SALT_FILE + ".tmp"
         try:
-            with open(tmp_file, "wb") as f:
-                f.write(salt)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_file, _MACHINE_SALT_FILE)
-            _hide_file_windows(_MACHINE_SALT_FILE)
+            # D01-08：经受限原子写落盘，避免默认 umask 权限窗口与固定 .tmp 名冲突。
+            _write_restricted_atomic(_MACHINE_SALT_FILE, salt)
         except Exception as e:
             log_classified(
                 logger,
@@ -479,9 +504,6 @@ class SecurityManager:
                 "Error saving salt file (%s): %s",
                 exc_info=True,
             )
-            if os.path.exists(tmp_file):
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_file)
             raise
         return salt
 
@@ -496,26 +518,12 @@ class SecurityManager:
 
     @classmethod
     def _save_key(cls, key_bytes):
-        """Atomic write of key file"""
-        os.makedirs(USER_DATA_ROOT, exist_ok=True)
+        """Atomic write of key file and its backup with owner-only permissions."""
         encoded = base64.b64encode(key_bytes)
-
-        # Atomic write: Write to tmp -> Flush -> Sync -> Rename
-        tmp_file = cls.KEY_FILE + ".tmp"
         try:
-            with open(tmp_file, "wb") as f:
-                f.write(encoded)
-                f.flush()
-                os.fsync(f.fileno())
-
-            os.replace(tmp_file, cls.KEY_FILE)
-
-            # Create backup immediately
-            cls._copy_file(cls.KEY_FILE, cls.KEY_FILE_BAK)
-
-            # Hide the files on Windows
-            _hide_file_windows(cls.KEY_FILE)
-            _hide_file_windows(cls.KEY_FILE_BAK)
+            # D01-08：主键与备份均经受限原子写，POSIX 下创建即 0o600。
+            _write_restricted_atomic(cls.KEY_FILE, encoded)
+            _write_restricted_atomic(cls.KEY_FILE_BAK, encoded)
         except Exception as e:
             log_classified(
                 logger,
@@ -524,9 +532,6 @@ class SecurityManager:
                 "Error saving key (%s): %s",
                 exc_info=True,
             )
-            if os.path.exists(tmp_file):
-                with contextlib.suppress(OSError):
-                    os.remove(tmp_file)
             raise
 
     @staticmethod

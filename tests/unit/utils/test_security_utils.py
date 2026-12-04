@@ -1,10 +1,14 @@
 import base64
 import os
+import stat
+import threading
+import time
 
 import pytest
 from unittest.mock import patch, MagicMock
 
 from utils.security_utils import (
+    SecurityError,
     SecurityManager,
     DecryptionError,
     EncryptionError,
@@ -175,21 +179,14 @@ class TestSecurityManagerSalt:
             result = SecurityManager._get_or_create_salt()
             assert result == salt_content
 
-    @patch("utils.security_utils.os.path.exists")
-    def test_create_new_salt_when_missing(self, mock_exists):
-        mock_exists.return_value = False
-
-        with (
-            patch("builtins.open", MagicMock()),
-            patch("utils.security_utils.os.makedirs"),
-            patch("utils.security_utils.os.replace"),
-            patch("utils.security_utils.os.fsync"),
-            patch("utils.security_utils._hide_file_windows"),
-        ):
-            SecurityManager._key = None
+    def test_create_new_salt_when_missing(self, tmp_path, monkeypatch):
+        """salt 文件缺失 → 经受限原子写生成 32 字节 salt 并落盘。"""
+        salt_path = tmp_path / ".secret.salt"
+        monkeypatch.setattr("utils.security_utils._MACHINE_SALT_FILE", str(salt_path))
+        with patch("utils.security_utils.secrets.token_bytes", return_value=b"n" * 32):
             salt = SecurityManager._get_or_create_salt()
-            assert isinstance(salt, bytes)
-            assert len(salt) == 32
+        assert salt == b"n" * 32
+        assert salt_path.read_bytes() == b"n" * 32
 
 
 class TestSecurityManagerEncryptDecrypt:
@@ -234,28 +231,24 @@ class TestSecurityManagerEncryptDecrypt:
 
 
 class TestSecurityManagerSaveKey:
-    def test_save_key_atomic_write(self):
-        SecurityManager._key = None
-        with (
-            patch("builtins.open", MagicMock()),
-            patch("utils.security_utils.os.replace"),
-            patch("utils.security_utils.os.fsync"),
-            patch.object(SecurityManager, "_copy_file"),
-            patch("utils.security_utils.os.path.exists", return_value=False),
-        ):
+    def test_save_key_atomic_write(self, tmp_path, monkeypatch):
+        key_file = tmp_path / ".secret.key"
+        bak_file = tmp_path / ".secret.key.bak"
+        monkeypatch.setattr(SecurityManager, "KEY_FILE", str(key_file))
+        monkeypatch.setattr(SecurityManager, "KEY_FILE_BAK", str(bak_file))
+        with patch("utils.security_utils._hide_file_windows"):
             SecurityManager._save_key(b"test_key_32bytes_long_enough!!!")
+        assert key_file.exists()
+        assert bak_file.exists()
 
-    def test_save_key_cleanup_on_failure(self):
-        tmp_file = SecurityManager.KEY_FILE + ".tmp"
-        with (
-            patch("builtins.open", side_effect=OSError("write error")),
-            patch("utils.security_utils.os.makedirs"),
-            patch("utils.security_utils.os.path.exists", return_value=True),
-            patch("utils.security_utils.os.remove") as mock_remove,
-        ):
+    def test_save_key_cleanup_on_failure(self, tmp_path, monkeypatch):
+        """受限原子写失败 → 临时文件被清理且异常向上传播。"""
+        monkeypatch.setattr(SecurityManager, "KEY_FILE", str(tmp_path / ".secret.key"))
+        monkeypatch.setattr(SecurityManager, "KEY_FILE_BAK", str(tmp_path / ".secret.key.bak"))
+        with patch("utils.security_utils.os.fsync", side_effect=OSError("write error")):
             with pytest.raises(OSError, match="write error"):
                 SecurityManager._save_key(b"test_key_32bytes_long_enough!!!")
-            mock_remove.assert_any_call(tmp_file)
+        assert list(tmp_path.glob(".sec_*.tmp")) == []
 
 
 class TestSecurityManagerCopyFile:
@@ -649,6 +642,49 @@ class TestPurgeLegacyKeyFiles:
         assert not paths["marker"].exists()
         assert SecurityManager._key is None
 
+    def test_purge_blocks_concurrent_key_recovery(self, tmp_path, monkeypatch):
+        """D01-08：purge 全程持 _key_lock，删除期间并发 get_key 不得从备份复活明文密钥。"""
+        paths = self._redirect_legacy_paths(monkeypatch, tmp_path, key=True, bak=True, marker=True)
+        valid_key = b"k" * 32
+        paths["key"].write_bytes(base64.b64encode(valid_key))
+        paths["bak"].write_bytes(base64.b64encode(valid_key))
+        monkeypatch.setattr(SecurityManager, "_key", None)
+
+        lock_states: list[bool] = []
+        errors: list[Exception] = []
+        worker_done = threading.Event()
+        real_remove = os.remove
+
+        def _worker():
+            try:
+                SecurityManager.get_key()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+            finally:
+                worker_done.set()
+
+        def _hooked_remove(path):
+            lock_states.append(SecurityManager._key_lock.locked())
+            if path == str(paths["bak"]):
+                threading.Thread(target=_worker, daemon=True).start()
+                # 给并发 get_key 推进窗口：未持锁时会在此期间从备份恢复密钥。
+                time.sleep(0.05)
+            real_remove(path)
+
+        monkeypatch.setattr("utils.security_utils.os.remove", _hooked_remove)
+
+        removed = SecurityManager.purge_legacy_key_files()
+
+        assert worker_done.wait(5.0) is True
+        assert removed is True
+        assert not paths["key"].exists()
+        assert not paths["bak"].exists()
+        assert not paths["marker"].exists()
+        assert SecurityManager._key is None
+        assert lock_states == [True, True, True]
+        assert len(errors) == 1
+        assert isinstance(errors[0], SecurityError)
+
 
 class TestStaleLegacyKeyCache:
     """D02-F01：legacy 密钥文件被其他进程清理后，本进程不得继续使用陈旧内存 key。
@@ -1002,45 +1038,35 @@ class TestGetOrCreateSaltCorrupted:
     def setup_method(self):
         SecurityManager._key = None
 
-    @patch("utils.security_utils.os.path.exists", return_value=True)
-    def test_short_salt_regenerates(self, mock_exists):
+    def test_short_salt_regenerates(self, tmp_path, monkeypatch):
         """salt 文件内容过短（<16 bytes）→ 重新生成"""
-        from unittest.mock import mock_open
-
-        m = mock_open(read_data=b"short")
-        with (
-            patch("builtins.open", m),
-            patch("utils.security_utils.os.makedirs"),
-            patch("utils.security_utils.secrets.token_bytes", return_value=b"n" * 32),
-            patch("utils.security_utils.os.replace"),
-            patch("utils.security_utils.os.fsync"),
-            patch("utils.security_utils._hide_file_windows"),
-        ):
+        salt_path = tmp_path / ".secret.salt"
+        salt_path.write_bytes(b"short")
+        monkeypatch.setattr("utils.security_utils._MACHINE_SALT_FILE", str(salt_path))
+        with patch("utils.security_utils.secrets.token_bytes", return_value=b"n" * 32):
             salt = SecurityManager._get_or_create_salt()
-            assert salt == b"n" * 32
+        assert salt == b"n" * 32
+        assert salt_path.read_bytes() == b"n" * 32
 
-    @patch("utils.security_utils.os.path.exists", return_value=True)
-    def test_salt_read_oserror_regenerates(self, mock_exists):
+    def test_salt_read_oserror_regenerates(self, tmp_path, monkeypatch):
         """salt 文件读取 OSError → 重新生成"""
-        from unittest.mock import mock_open
-
-        write_mock = mock_open()
+        salt_path = tmp_path / ".secret.salt"
+        salt_path.write_bytes(b"s" * 32)
+        monkeypatch.setattr("utils.security_utils._MACHINE_SALT_FILE", str(salt_path))
+        real_open = open
 
         def open_side_effect(path, mode="r", *args, **kwargs):
             if "rb" in str(mode):
                 raise OSError("io error")
-            return write_mock.return_value
+            return real_open(path, mode, *args, **kwargs)
 
         with (
             patch("builtins.open", side_effect=open_side_effect),
-            patch("utils.security_utils.os.makedirs"),
             patch("utils.security_utils.secrets.token_bytes", return_value=b"m" * 32),
-            patch("utils.security_utils.os.replace"),
-            patch("utils.security_utils.os.fsync"),
-            patch("utils.security_utils._hide_file_windows"),
         ):
             salt = SecurityManager._get_or_create_salt()
-            assert salt == b"m" * 32
+        assert salt == b"m" * 32
+        assert salt_path.read_bytes() == b"m" * 32
 
 
 class TestLoadKeyFile:
@@ -1113,6 +1139,32 @@ class TestCopyFileErrors:
         src.write_bytes(b"data")
         dst = tmp_path / "nonexistent_dir" / "dst"
         SecurityManager._copy_file(str(src), str(dst))
+
+
+class TestRestrictedAtomicWrite:
+    """D01-08：受限原子写（POSIX 创建即 0o600，无固定 .tmp 名冲突）。"""
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX 权限语义在 Windows 上不适用")
+    def test_saved_key_and_backup_are_owner_only(self, tmp_path, monkeypatch):
+        key_file = tmp_path / ".secret.key"
+        bak_file = tmp_path / ".secret.key.bak"
+        monkeypatch.setattr(SecurityManager, "KEY_FILE", str(key_file))
+        monkeypatch.setattr(SecurityManager, "KEY_FILE_BAK", str(bak_file))
+        with patch("utils.security_utils._hide_file_windows"):
+            SecurityManager._save_key(b"k" * 32)
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(bak_file.stat().st_mode) == 0o600
+        assert list(tmp_path.glob(".sec_*.tmp")) == []
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX 权限语义在 Windows 上不适用")
+    def test_saved_salt_is_owner_only(self, tmp_path, monkeypatch):
+        salt_path = tmp_path / ".secret.salt"
+        monkeypatch.setattr("utils.security_utils._MACHINE_SALT_FILE", str(salt_path))
+        with patch("utils.security_utils._hide_file_windows"):
+            salt = SecurityManager._get_or_create_salt()
+        assert len(salt) == 32
+        assert stat.S_IMODE(salt_path.stat().st_mode) == 0o600
+        assert list(tmp_path.glob(".sec_*.tmp")) == []
 
 
 class TestEncryptDecryptAdditional:
