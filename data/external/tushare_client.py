@@ -604,7 +604,7 @@ class TushareClient:
         """
         Set token and clear capability cache (async, loop-local lock protected).
 
-        _token_invalid 读写经 _get_token_local_lock() 串行化，避免旧协程在 set_token
+        _token_invalid 读写经 _get_token_invalid_lock() 串行化，避免旧协程在 set_token
         后将 _token_invalid 覆盖为 True（P3-Tushare-Token-Invalid-Race 修复）。
 
         Args:
@@ -619,27 +619,30 @@ class TushareClient:
             which schedules this coroutine via run_coroutine_threadsafe.
         """
         self._capture_loop()
-        # token 字符串与 capability_cache 操作走 threading.Lock（与原 set_token 一致，
-        # 保护 _capability_cache dict 与 rate_limiter 引用替换）。
-        # _token_invalid 重置走 loop-local asyncio.Lock（与 _handle_api_call 写入路径互斥）。
-        with self._lock:
-            if token == self.token:
-                # 同 token 提交时也重置熔断标志：用户可能在 Tushare 官网修复了 token 权限但 token 字符串不变
-                lock = self._get_token_invalid_lock()
-                async with lock:
+        # 锁序（D03-06）：外层 loop-local asyncio.Lock、内层 threading.Lock。
+        # 原实现"threading.Lock 临界区内 await asyncio.Lock"会在等待异步锁时让出事件循环
+        # 却仍持有 self._lock；同循环上任何同步获取 self._lock 的路径（__init__ /
+        # reload_rate_limiters）将阻塞事件循环线程，造成永久死锁。调换后等待异步锁期间
+        # 不再持有 self._lock。api_wrapper 持 token_invalid_lock 期间不获取 self._lock，
+        # 不存在反向锁序。
+        lock = self._get_token_invalid_lock()
+        async with lock:
+            # token 字符串与 capability_cache 操作走 threading.Lock（与原 set_token 一致，
+            # 保护 _capability_cache dict 与 rate_limiter 引用替换）。
+            with self._lock:
+                if token == self.token:
+                    # 同 token 提交时也重置熔断标志：用户可能在 Tushare 官网修复了 token 权限但 token 字符串不变
                     if self._token_invalid:
                         self._token_invalid = False
                         logger.info("[API] Token breaker reset (same token resubmitted)")
-                logger.debug("[API] Token unchanged, skipping cache clear")
-                return False
+                    logger.debug("[API] Token unchanged, skipping cache clear")
+                    return False
 
-            # 不同 token：替换 token、重建 pro_api、清空 cache（核心逻辑同步，可被 __init__ 复用）
-            self._set_token_core(token)
-            # 新 token 提交，重置熔断标志（经 loop-local lock 保护，与 _handle_api_call 写入互斥）
-            lock = self._get_token_invalid_lock()
-            async with lock:
+                # 不同 token：替换 token、重建 pro_api、清空 cache（核心逻辑同步，可被 __init__ 复用）
+                self._set_token_core(token)
+                # 新 token 提交，重置熔断标志（与 _handle_api_call 写入路径互斥）
                 self._token_invalid = False
-            return True
+                return True
 
     def set_token(self, token: str | None) -> bool:
         """

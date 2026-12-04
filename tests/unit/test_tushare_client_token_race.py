@@ -9,6 +9,7 @@
 1. 旧协程在 set_token 后不应将 _token_invalid 覆盖为 True（并发竞态修复）
 2. 事件循环未运行时 set_token 抛 RuntimeError（避免静默失败）
 3. _token_invalid 读写经 get_loop_local(asyncio.Lock) 保护（R11 强制）
+4. set_token_async 等待 token_invalid_lock 期间不持有 threading.Lock（D03-06 锁序）
 """
 
 import asyncio
@@ -400,3 +401,48 @@ class TestStaleRequestCapabilityPollution:
         assert api_name not in client._capability_runtime_marks
         assert client.get_capability_cache()[api_name] is False
         persist_mock.assert_not_awaited()
+
+
+class TestSetTokenAsyncLockOrder:
+    """D03-06：set_token_async 等待异步锁期间不得持有 threading.Lock。
+
+    原实现为"threading.Lock 临界区内 await asyncio.Lock"：协程持有 self._lock 后挂起
+    等待 token_invalid_lock，任何需要 self._lock 的同步路径（TushareClient 构造 /
+    reload_rate_limiters）会被同步阻塞，事件循环线程随之死锁。
+    修复后锁序为外层 asyncio.Lock、内层 threading.Lock，等待期间 self._lock 空闲。
+    """
+
+    @staticmethod
+    def _probe_threading_lock_paths(client: TushareClient) -> None:
+        """在独立线程执行需要 self._lock 的同步路径，用于探测该锁是否被占用。"""
+        TushareClient()  # 单例构造（实例已存在时经 __new__ 直接返回）
+        client.reload_rate_limiters()  # 内部 with self._lock
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("same_token", [True, False], ids=["same-token", "different-token"])
+    async def test_no_threading_lock_held_while_waiting_token_invalid_lock(
+        self, tushare_client_mocks, same_token: bool
+    ) -> None:
+        client, _, _ = tushare_client_mocks
+        token = client.token if same_token else "new_token_for_lock_order"
+        lock = client._get_token_invalid_lock()
+
+        async with lock:
+            set_token_task = asyncio.create_task(client.set_token_async(token))
+            # 让 set_token_async 运行到等待 token_invalid_lock 的挂起点
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not set_token_task.done(), "set_token_async 应阻塞在已持有的 token_invalid_lock 上"
+            # 等待异步锁期间 self._lock 不应被占用（旧实现会在此失败）
+            assert not client._lock.locked(), "等待 token_invalid_lock 期间不得持有 self._lock"
+
+            # 事件循环仍可执行需要 self._lock 的同步路径（旧实现会因 _lock 被占用而超时）
+            await asyncio.wait_for(
+                asyncio.to_thread(self._probe_threading_lock_paths, client),
+                timeout=2.0,
+            )
+
+        expected = not same_token
+        assert await asyncio.wait_for(set_token_task, timeout=2.0) is expected
+        assert client.token == token
+        assert client.is_token_invalid is False
