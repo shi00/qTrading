@@ -829,6 +829,20 @@ class TestProxyManagerRegistersProxyCredentials:
         assert "http://user:s3cret@proxy:8080" in known
         assert "user:s3cret" in known
 
+    def test_registers_password_containing_at_sign(self):
+        """D01-05（R9）：密码含 `@` 时完整注册 userinfo，脱敏不残留后半段明文。"""
+        ProxyManager._register_proxy_credentials("http://user:p@ssw0rd@proxy:8080")
+        known = DataSanitizer._known_secrets.copy()
+        assert "http://user:p@ssw0rd@proxy:8080" in known
+        assert "user:p@ssw0rd" in known
+        out = DataSanitizer.sanitize_dict({"proxy": "http://user:p@ssw0rd@proxy:8080"})
+        assert "p@ssw0rd" not in out["proxy"]
+
+    def test_registers_percent_decoded_password_fragment(self):
+        """D01-05（R9）：百分号编码密码须补注册解码后片段。"""
+        ProxyManager._register_proxy_credentials("http://user:p%40ssw0rd@proxy:8080")
+        assert "p@ssw0rd" in DataSanitizer._known_secrets
+
     def test_ignores_proxy_without_credentials(self):
         DataSanitizer._reset_known_secrets()
         ProxyManager._register_proxy_credentials("http://proxy:8080")

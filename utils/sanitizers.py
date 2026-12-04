@@ -274,10 +274,11 @@ class DataSanitizer:
 
     # URL userinfo：`user:pass@` 遮蔽密码（保留 user），仅 `user@`（token 常置于
     # 用户名位置，如 http://token@proxy:8080）遮蔽整个 userinfo，host:port/path 保留。
-    # userinfo 限定在 `scheme://` 与首个 `@` 之间且不含 `/ ? #` 与空白，故
-    # `http://host/path@x`、`http://host?q=a@b` 等路径/查询中的 @ 不会被误判。
+    # 密码字符类不排除 `@`（口令中 `@` 合法，如 postgres://u:p@ss@host），贪婪回溯至
+    # authority 内最后一个 `@`；因不跨 `/ ? #` 与空白，故 `http://host/path@x`、
+    # `http://host?q=a@b` 等路径/查询/片段中的 @ 不会被误判。
     _PATTERN_URL_CREDENTIALS = re.compile(
-        r"([a-z][a-z0-9+.\-]*)://([^:@/?#\s]*)(?::([^@/?#\s]*))?@",
+        r"([a-z][a-z0-9+.\-]*)://([^:@/?#\s]*)(?::([^/?#\s]*))?@",
         re.IGNORECASE,
     )
 
@@ -542,14 +543,22 @@ class DataSanitizer:
 
     @classmethod
     def _apply_text_rules(cls, text: str) -> str:
-        """对字符串叶子应用 PII 与 URL 规则。
+        """对字符串叶子应用 PII、URL 与键值/Bearer 凭据规则。
 
         顺序为 PII 先于 URL：保持 sanitize_dict 既有脱敏结果（诊断包 env 导出
-        依赖 "PII 邮箱规则先于 URL 凭证规则" 的既有口径）；不做路径清洗。
+        依赖 "PII 邮箱规则先于 URL 凭证规则" 的既有口径）；随后补齐与
+        sanitize_error 同口径的键值（``api_key=`` / ``token:`` / JSON / 空格分隔）
+        与 Bearer 规则，避免未预注册 secret 时明文进入日志或诊断包（R9）。
+        不做路径清洗。
         """
         text = cls._sanitize_pii_text(text)
         text = cls._PATTERN_URL_CREDENTIALS.sub(cls._mask_url_userinfo, text)
         text = cls._PATTERN_URL_QUERY_KEY.sub(r"\1\2=***", text)
+        text = cls._PATTERN_STANDALONE_KEY_VALUE.sub(r"\1=***", text)
+        text = cls._PATTERN_COLON_KEY_VALUE.sub(r"\1: ***", text)
+        text = cls._PATTERN_JSON_KEY_VALUE.sub(r'"\1": "***"', text)
+        text = cls._PATTERN_SPACE_KEY_VALUE.sub(r"\1 ***", text)
+        text = cls._PATTERN_BEARER.sub("Bearer ***", text)
         return text
 
     @classmethod
@@ -642,8 +651,8 @@ class DataSanitizer:
         字典脱敏处理
 
         递归处理 dict/list/tuple/set 容器内的字符串叶子（D20-004）：已注册
-        secret 精确替换、PII 与 URL 规则对所有深度生效，避免仅顶层与非敏感
-        key 的字符串被脱敏。
+        secret 精确替换、PII、URL 与键值/Bearer 凭据规则对所有深度生效，避免仅
+        顶层与非敏感 key 的字符串被漏脱敏。
 
         Args:
             data: 原始字典
@@ -669,6 +678,9 @@ class DataSanitizer:
                 "refresh_token",
                 "private_key",
                 "passphrase",
+                "authorization",
+                "cookie",
+                "set-cookie",
             ]
 
         return cast(dict, DataSanitizer._sanitize_value(data, sensitive_keys))
@@ -680,7 +692,7 @@ class DataSanitizer:
 
         用于装饰器自动脱敏参数。关键字参数经 ``sanitize_dict`` 递归脱敏；
         位置参数（字符串与容器）应用同一字符串规则链（已注册 secret 精确替换
-        → PII → URL），容器按 dict/list/tuple/set 递归（D20-004）。
+        → PII → URL/键值/Bearer），容器按 dict/list/tuple/set 递归（D20-004）。
 
         Args:
             *args: 位置参数

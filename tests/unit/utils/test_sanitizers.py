@@ -373,6 +373,49 @@ class TestUrlUserinfoOnlyCredentials:
         assert "tokenvalue789" not in result
 
 
+class TestUrlPasswordWithAtSign:
+    """D01-05（R9）：URL 密码含 `@` 时不得在首个 `@` 截断泄露后半段明文。"""
+
+    def test_password_with_at_sign_fully_masked(self):
+        """密码 `p@ssword123` 整体遮蔽，host/db 保留"""
+        err = ValueError("DB connect: postgresql://postgres:p@ssword123@127.0.0.1:5432/db")
+        result = DataSanitizer.sanitize_error(err)
+        assert result == "DB connect: postgresql://postgres:***@127.0.0.1:5432/db"
+        assert "ssword123" not in result
+
+    def test_two_credential_urls_same_line_not_crossing(self):
+        """同一行两个含 `@` 密码的 URL 各自脱敏，不跨串、不吞 host"""
+        text = "a http://u1:p@ss@h1:8080/db b http://u2:q@ss@h2:9090/db"
+        result = DataSanitizer.sanitize_error(ValueError(text))
+        assert "p@ss" not in result
+        assert "q@ss" not in result
+        assert "h1:8080/db" in result
+        assert "h2:9090/db" in result
+
+    def test_empty_password_with_at_sign_delimiter(self):
+        """空密码（user:@host）仍按 user:***@ 形态遮蔽"""
+        err = ValueError("redis://user:@host:6379/0")
+        result = DataSanitizer.sanitize_error(err)
+        assert result == "redis://user:***@host:6379/0"
+
+    def test_uppercase_scheme_password_with_at_sign_masked(self):
+        """scheme/host 大小写不敏感，含 `@` 密码整段遮蔽"""
+        err = ValueError("POSTGRESQL://User:P@ssWord9@Host:5432/db")
+        result = DataSanitizer.sanitize_error(err)
+        assert "P@ssWord9" not in result
+        assert "Host:5432" in result
+
+    def test_at_in_path_not_masked_by_dict_rules(self):
+        """路径中的 `@` 不是 userinfo，sanitize_dict 不得误伤"""
+        out = DataSanitizer.sanitize_dict({"url": "https://example.com/docs@v2/readme"})
+        assert out["url"] == "https://example.com/docs@v2/readme"
+
+    def test_at_in_query_not_masked_by_dict_rules(self):
+        """查询串中的 `@` 不是 userinfo，sanitize_dict 不得误伤"""
+        out = DataSanitizer.sanitize_dict({"url": "https://example.com/list?q=name@x"})
+        assert out["url"] == "https://example.com/list?q=name@x"
+
+
 class TestRegisterSecret:
     """SEC-007: register_secret + sanitize_error 精确替换"""
 
@@ -740,6 +783,38 @@ class TestSanitizeDict:
             value = [value]
         result = DataSanitizer.sanitize_dict({"deep": value})
         assert "13812345678" not in repr(result)
+
+    def test_headers_authorization_and_kv_leaks_masked(self):
+        """D01-05（R9）：Authorization 头与 api_key= kv 文本均须遮蔽。"""
+        data = {"headers": {"Authorization": "Bearer sk-123"}, "msg": "api_key=sk-456"}
+        result = DataSanitizer.sanitize_dict(data)
+        assert result["headers"]["Authorization"] == "***"
+        assert "sk-456" not in result["msg"]
+        assert "***" in result["msg"]
+
+    def test_cookie_and_set_cookie_keys_masked(self):
+        """D01-05（R9）：Cookie / Set-Cookie 默认按敏感键脱敏。"""
+        data = {
+            "headers": {
+                "Cookie": "session=abc123",
+                "Set-Cookie": "sid=xyz789; HttpOnly",
+            }
+        }
+        result = DataSanitizer.sanitize_dict(data)
+        assert result["headers"]["Cookie"] == "***"
+        assert result["headers"]["Set-Cookie"] == "***"
+
+    def test_kv_and_bearer_text_in_non_sensitive_key_masked(self):
+        """D01-05（R9）：非敏感 key 的字符串叶子补齐键值/Bearer 规则。"""
+        data = {
+            "detail": "api_key=sk-live-456 token: sk-live-789",
+            "auth": "Authorization: Bearer sk-live-abc",
+        }
+        result = DataSanitizer.sanitize_dict(data)
+        assert "sk-live-456" not in result["detail"]
+        assert "sk-live-789" not in result["detail"]
+        assert "sk-live-abc" not in result["auth"]
+        assert "Bearer ***" in result["auth"]
 
 
 class TestSanitizeDictPwdPassKeys:
