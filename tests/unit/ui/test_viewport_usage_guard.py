@@ -36,6 +36,11 @@ ALLOWED_VIEWPORT_USAGE: dict[str, dict[str, int]] = {
     "views/screener_view.py": {"ListView": 1},
     # ListView 外层 Container(expand=True) 无 scroll（任务中心页骨架）。
     "views/task_center_view.py": {"ListView": 1},
+    # TabBarView 父链: body_region Container(expand=True, 高度有界)
+    # → Row(expand=True, vertical_alignment=STRETCH) → 面板 Container(width=抽屉宽度)
+    # → Column(expand=True) → Tabs(expand=True) → Column(expand=True)，全程无 scrollable；
+    # 抽屉宽度固定 DRAWER_WIDTH_STANDARD/WIDE，主轴（高度）由 STRETCH 拉伸有界，判定有界。
+    "views/research_observer_panel.py": {"TabBarView": 1},
     # 设置页签: 宿主 SettingsView Stack 有界；各 tab 用户实测正常渲染。
     "views/settings_tabs/data_source_tab.py": {"ListView": 1},
     "views/settings_tabs/system_tab.py": {"ListView": 1},

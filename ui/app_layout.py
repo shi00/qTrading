@@ -1735,7 +1735,13 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
     body_controls: list[ft.Control] = [nav_rail, ft.VerticalDivider(width=1), body, *drawer_panels]
     body_region = ft.Container(
-        content=ft.Row(safe_controls(body_controls), expand=True),
+        # STRETCH：让右侧抽屉面板获得与主体区一致的有界高度，避免 Tabs/TabBarView
+        # 在无界主轴下布局退化（F-09 三段式主区依赖有界高度）。
+        content=ft.Row(
+            safe_controls(body_controls),
+            expand=True,
+            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+        ),
         expand=True,
     )
 
