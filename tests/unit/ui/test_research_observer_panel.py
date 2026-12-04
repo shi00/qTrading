@@ -51,8 +51,10 @@ from ui.views.research_observer_composer import (
     build_composer_dock,
     build_plan_preview as _build_plan_preview,
     build_skill_selection,
+    build_thinking_summary,
     dispatch_reason_text,
 )
+from ui.views.research_observer_composer import _ignore_text_pair as _composer_ignore_text_pair
 from ui.views import research_observer_conversation as conversation_mod
 from ui.views.research_observer_conversation import (
     MessageActionHandlers,
@@ -1644,6 +1646,36 @@ def test_panel_default_callbacks_and_session_model_text_are_safe() -> None:
     assert unavailable == I18n.get("agent_research_session_model_unavailable")
     inherit = panel_module._session_model_text(ResearchObserverState(session_model_available=True))
     assert inherit == I18n.get("agent_research_session_model_inherit")
+
+
+def test_thinking_summary_renders_only_when_present_and_starts_collapsed() -> None:
+    assert build_thinking_summary(ResearchObserverState()) is None
+
+    control = build_thinking_summary(ResearchObserverState(stream_thinking_summary="摘要正文"))
+
+    assert isinstance(control, ft.ExpansionTile)
+    assert control.expanded is False
+    assert isinstance(control.controls[0], ft.Text)
+    assert control.controls[0].value == "摘要正文"
+
+
+def test_composer_ignore_text_pair_is_noop() -> None:
+    assert _composer_ignore_text_pair("a", "b") is None
+
+
+def test_skill_selection_without_options_shows_empty_hint() -> None:
+    frozen_state = ResearchObserverState(skill_selection_frozen=(("skill-1", "1"),))
+
+    control = build_skill_selection(frozen_state)
+
+    assert not any(isinstance(item, ft.Checkbox) for item in _walk(control))
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_skill_empty") for item in _walk(control)
+    )
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_skill_frozen_fmt").format(count=1)
+        for item in _walk(control)
+    )
 
 
 def test_skill_selection_renders_authorized_options_and_binds_toggle() -> None:

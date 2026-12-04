@@ -460,6 +460,8 @@ class TestInvokeChatConnectionNonStream:
     def test_thinking_summary_request_requires_supported_model_and_budget(self):
         assert _thinking_summary_request("high", "openai/gpt-4o-mini", 16000) is None
         assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", None) is None
+        assert _thinking_summary_request("unknown", "anthropic/claude-sonnet-4-5", 16000) is None
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1000) is None
         assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1500) == {
             "type": "enabled",
             "budget_tokens": 1499,

@@ -12,8 +12,10 @@ from pydantic_ai.messages import (
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    PartDeltaEvent,
     PartStartEvent,
     ThinkingPart,
+    ThinkingPartDelta,
 )
 
 from core.agent_types import AgentValidationError, SkillVersionRef, stable_id
@@ -115,6 +117,17 @@ def _write_skill_version(root: Path, *, skill_id: str, version: int = 1, tamper:
     return SkillVersionRef(skill_id=skill_id, version=version)
 
 
+def _valid_skill_manifest(data: bytes) -> dict:
+    entry = SkillFileEntry(name="SKILL.md", size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    return {
+        "schema_version": 1,
+        "source_kind": "zip",
+        "content_digest": content_digest_of_files([entry]),
+        "files": [["SKILL.md", entry.size, entry.sha256]],
+        "directories": [],
+    }
+
+
 class TestFrozenSkills:
     def test_frozen_refs_parse_and_reject_malformed(self) -> None:
         ref = SkillVersionRef(skill_id="s1", version=2)
@@ -141,6 +154,38 @@ class TestFrozenSkills:
 
         with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
             store.read_verified_version(ref)
+
+    @pytest.mark.parametrize(
+        ("payload", "extra_file", "extra_dir"),
+        [
+            ([], None, None),
+            ({"schema_version": 2}, None, None),
+            ({"schema_version": 1, "files": "bad", "directories": []}, None, None),
+            ({"schema_version": 1, "files": [["SKILL.md"]], "directories": []}, None, None),
+            ({"schema_version": 1, "files": [["SKILL.md", True, "0" * 64]], "directories": []}, None, None),
+            ({"schema_version": 1, "files": [["SKILL.md", 1, "bad"]], "directories": []}, None, None),
+            ({"schema_version": 1, "files": [["SKILL.md", 1, "0" * 64]], "directories": []}, None, None),
+            ({"schema_version": 1, "files": [], "directories": []}, "extra.txt", None),
+            ({"schema_version": 1, "files": [], "directories": []}, None, "extra-dir"),
+        ],
+    )
+    def test_verified_version_rejects_malformed_manifests(
+        self, tmp_path: Path, payload: object, extra_file: str | None, extra_dir: str | None
+    ) -> None:
+        skill_id = "skill-bad"
+        directory = tmp_path / skill_id / "1"
+        directory.mkdir(parents=True)
+        body = b"---\nname: demo-skill\ndescription: d\nlicense: MIT\n---\n"
+        (directory / "SKILL.md").write_bytes(body)
+        (directory / VERSION_MANIFEST_FILENAME).write_text(json.dumps(payload), encoding="utf-8")
+        if extra_file is not None:
+            (directory / extra_file).write_text("extra", encoding="utf-8")
+        if extra_dir is not None:
+            (directory / extra_dir).mkdir()
+        store = ManagedSkillStore(str(tmp_path))
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            store.read_verified_version(SkillVersionRef(skill_id=skill_id, version=1))
 
     @pytest.mark.asyncio
     async def test_materialized_session_loads_native_skills(self, tmp_path: Path) -> None:
@@ -186,3 +231,44 @@ def test_thinking_part_maps_to_thinking_summary_stream_event() -> None:
     assert mapped.kind == "thinking_summary"
     assert mapped.text_delta == "思考摘要"
     assert {"thinking_summary"} <= stream_events._KNOWN_KINDS
+
+
+def test_thinking_delta_and_compaction_events_map_to_session_events() -> None:
+    delta = stream_events._map_sdk_event(PartDeltaEvent(index=0, delta=ThinkingPartDelta(content_delta="续写")))
+    assert (delta.kind, delta.text_delta) == ("thinking_summary", "续写")
+
+    start = stream_events._map_sdk_event(
+        CompactionStartEvent(
+            reason="threshold",
+            model_name="m",
+            provider_name="p",
+            messages_before=8,
+            tokens_before=512,
+        )
+    )
+    assert (start.kind, start.compaction_reason, start.messages_before, start.tokens_before) == (
+        "compaction_start",
+        "threshold",
+        8,
+        512,
+    )
+
+    record = CompactionRecord(
+        part=CompactionPart(content="摘要"),
+        handler="summarizing",
+        reason="manual",
+        model_name="m",
+        provider_name="p",
+        messages_before=8,
+        messages_after=2,
+        kept_from=1,
+        part_message_index=0,
+        part_index=0,
+    )
+    end = stream_events._map_sdk_event(CompactionEndEvent(record=record, tokens_before=512))
+    assert (end.kind, end.compaction_reason, end.messages_before, end.tokens_before) == (
+        "compaction_end",
+        "manual",
+        8,
+        512,
+    )
