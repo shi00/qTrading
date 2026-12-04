@@ -39,6 +39,7 @@ from core.agent_types import (
     GrantRevisionRequest,
     HistoryQuery,
     HistoryRoundSelection,
+    LeafQuestionSpec,
     Mode,
     PendingAnswerPage,
     Purpose,
@@ -985,6 +986,7 @@ def _answer_command_fact(
     decision_kind: str = "user_choice",
     resume_token: str | None = None,
     request_payload: str | None = None,
+    leaf_questions: tuple[LeafQuestionSpec, ...] = (),
 ) -> AnswerCommandFact:
     return AnswerCommandFact(
         command_record_id="cmd-1",
@@ -1001,6 +1003,7 @@ def _answer_command_fact(
         verified_at=None,
         decision_kind=decision_kind,
         resume_token=resume_token,
+        leaf_questions=leaf_questions,
     )
 
 
@@ -1069,6 +1072,102 @@ class TestPendingAnswersAndDelivery:
 
         assert outcome.delivery_state is DeliveryState.DELIVERED
         assert captured == [("token-1", {"approve": True, "decision_id": "decision-1"})]
+
+    @pytest.mark.asyncio
+    async def test_leaf_structured_answers_forwarded_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """叶内追问：逐题 answers 原样转标准 AskUserResponse（多选不丢选项）。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="leaf_clarification",
+            resume_token="token-1",
+            request_payload={
+                "answers": [
+                    {"header": "口径", "selected": ["前复权"]},
+                    {"header": "范围", "selected": ["A", "C"]},
+                ]
+            },
+            leaf_questions=(
+                LeafQuestionSpec("口径", "用哪个口径？", ("前复权", "不复权")),
+                LeafQuestionSpec("范围", "包含哪些？", ("A", "B", "C"), True),
+            ),
+        )
+        captured: list[tuple[str, Any]] = []
+        monkeypatch.setattr(
+            "services.agent_service.service.resolve_external_event",
+            lambda token, payload: captured.append((token, payload)),
+        )
+
+        outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+
+        assert outcome.delivery_state is DeliveryState.DELIVERED
+        assert captured == [
+            (
+                "token-1",
+                {
+                    "answers": [
+                        {"header": "口径", "selected": ["前复权"]},
+                        {"header": "范围", "selected": ["A", "C"]},
+                    ],
+                    "cancelled": False,
+                },
+            )
+        ]
+
+    @pytest.mark.asyncio
+    async def test_leaf_text_answer_maps_to_single_question(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """纯文本兜底：仅唯一一题时映射为该题 custom_answer。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="leaf_clarification",
+            resume_token="token-1",
+            request_payload={"text": "前复权"},
+            leaf_questions=(LeafQuestionSpec("口径", "用哪个口径？", ("前复权", "不复权")),),
+        )
+        captured: list[tuple[str, Any]] = []
+        monkeypatch.setattr(
+            "services.agent_service.service.resolve_external_event",
+            lambda token, payload: captured.append((token, payload)),
+        )
+
+        outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+
+        assert outcome.delivery_state is DeliveryState.DELIVERED
+        assert captured == [
+            ("token-1", {"answers": [{"header": "口径", "custom_answer": "前复权"}], "cancelled": False})
+        ]
+
+    @pytest.mark.asyncio
+    async def test_leaf_text_answer_with_multiple_questions_is_rejected_before_consume(self) -> None:
+        """多题只给纯文本：不可猜映射，消费前拒绝（零消费、零投递）。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="leaf_clarification",
+            resume_token="token-1",
+            request_payload={"text": "都行"},
+            leaf_questions=(
+                LeafQuestionSpec("口径", "用哪个口径？", ("前复权", "不复权")),
+                LeafQuestionSpec("范围", "包含哪些？", ("A", "B"), True),
+            ),
+        )
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+        assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+        assert [call[0] for call in fake.calls] == ["read_answer_command"]
+
+    @pytest.mark.asyncio
+    async def test_leaf_single_select_rejects_multiple_choices_before_consume(self) -> None:
+        """单选题目给出多项：原生 check_response 预校验拒绝，消费前失败。"""
+        fake = _FakeDao()
+        fake.answer_command = _answer_command_fact(
+            decision_kind="leaf_clarification",
+            resume_token="token-1",
+            request_payload={"answers": [{"header": "口径", "selected": ["前复权", "不复权"]}]},
+            leaf_questions=(LeafQuestionSpec("口径", "用哪个口径？", ("前复权", "不复权")),),
+        )
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
+        assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+        assert [call[0] for call in fake.calls] == ["read_answer_command"]
 
     @pytest.mark.asyncio
     async def test_native_decision_without_token_is_unknown(self) -> None:

@@ -830,6 +830,12 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     def _on_draft_change(decision_id: str, text: str) -> None:
         research_vm.set_answer_draft(decision_id, text)
 
+    def _toggle_observer_option(decision_id: str, header: str, option: str) -> None:
+        research_vm.set_decision_option(decision_id, header, option)
+
+    def _set_observer_question_draft(decision_id: str, header: str, text: str) -> None:
+        research_vm.set_decision_question_draft(decision_id, header, text)
+
     def _start_research(request: BusinessResearchRequest, reader: Any | None = None) -> None:
         """业务入口发起准备（异步调度；事件处理器内不做同步 IO，R16）。"""
         page = _get_page()
@@ -1073,6 +1079,12 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
     def _answer_decision(decision_id: str) -> None:
         _submit_center_action(decision_id, lambda: decision_vm.submit_answer(decision_id))
+
+    def _toggle_decision_option(decision_id: str, header: str, option: str) -> None:
+        decision_vm.set_decision_option(decision_id, header, option)
+
+    def _set_decision_question_draft(decision_id: str, header: str, text: str) -> None:
+        decision_vm.set_decision_question_draft(decision_id, header, text)
 
     def _defer_decision(decision_id: str) -> None:
         """「稍后」只降噪，不写服务、不移出待处理（期限不变）。"""
@@ -1554,6 +1566,8 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
                 on_refresh=_refresh_research,
                 on_draft_change=_on_draft_change,
                 on_submit=_submit_decision,
+                on_option_toggle=_toggle_observer_option,
+                on_question_draft_change=_set_observer_question_draft,
                 on_toggle_execution=_toggle_execution,
                 on_select_execution=_select_execution,
                 on_load_artifact=_load_artifact,
@@ -1648,6 +1662,8 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
                 on_defer=_defer_decision,
                 on_submit_answer=_answer_decision,
                 on_draft_change=decision_vm.set_answer_draft,
+                on_option_toggle=_toggle_decision_option,
+                on_question_draft_change=_set_decision_question_draft,
                 on_retry_delivery=_retry_center_delivery,
                 on_load_detail=_load_authorization_scope,
                 on_revoke=_revoke_authorization,

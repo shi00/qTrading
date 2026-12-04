@@ -53,7 +53,22 @@ def _request(mode: Mode = Mode.DISCUSS, **overrides: Any) -> MainTurnRequest:
 
 class _Route:
     executor = object()
-    snapshot = SimpleNamespace(routes=())
+    total_timeout_seconds = 60.0
+    snapshot = SimpleNamespace(
+        routes=(
+            {
+                "scenario_id": "agent_research",
+                "candidates": ({"connection_id": "conn-1"},),
+            },
+        ),
+        connections=(
+            {
+                "connection_id": "conn-1",
+                "context_window": 8192,
+                "thinking": {"effort": "low"},
+            },
+        ),
+    )
 
 
 _MISSING = object()
@@ -95,6 +110,10 @@ class _PlanStore:
 
     async def get_items(self) -> tuple[object, ...]:
         return self._items
+
+    async def set_items(self, items: tuple[object, ...]) -> None:
+        self._items = tuple(items)
+        self.revision = max(self.revision, 1)
 
 
 def _question_output() -> DeferredToolRequests:
@@ -492,13 +511,150 @@ def test_build_agent_plan_narrows_write_plan_tool() -> None:
     assert list(planning.tools) == ["write_plan"]
 
 
+_MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
+    {
+        "CurrentTime",
+        "RepairToolArguments",
+        "ReportToolErrors",
+        "DetectLoops",
+        "WrapUpAtLimits",
+        "LabelCrossModelHistory",
+        "Thinking",
+        "ToolGuardrail",
+        "OutputGuardrail",
+        "TieredCompaction",
+        "ContextWindowGate",
+    }
+)
+
+
+def _main_turn_capabilities() -> tuple[Any, ...]:
+    from services.agent_service.capability_wiring import build_main_turn_capabilities
+    from services.agent_service.leaf_runtime import AGENT_RESEARCH_SCENARIO_ID
+
+    return build_main_turn_capabilities(_Route.snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID)
+
+
+def test_main_turn_capabilities_cover_full_stack() -> None:
+    from pydantic_ai.models.test import TestModel
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    agent = _build_agent(
+        TestModel(),
+        request=_request(Mode.PLAN),
+        plan_store=_PlanStore(revision=1),
+        read_tools=None,
+        base_capabilities=_main_turn_capabilities(),
+    )
+
+    names = set(_capability_names(agent))
+    assert names >= _MAIN_TURN_CAPABILITY_NAMES
+    assert {"Planning", "AskUser"} <= names
+
+
+@pytest.mark.asyncio
+async def test_governed_turn_wires_deadline_to_model_and_invoker() -> None:
+    factory = _ModelFactory()
+    invoker = _Invoker("回答")
+
+    await run_governed_turn(
+        _request(),
+        resolve_route=_RouteResolver(),
+        build_model=factory,
+        invoke_agent=invoker,
+    )
+
+    provider = factory.calls[0][1]["default_timeout_provider"]
+    assert callable(provider)
+    remaining = cast(float, provider())
+    assert 0 < remaining <= _Route.total_timeout_seconds
+    deadline = invoker.calls[0]["deadline"]
+    assert isinstance(deadline, float)
+    assert deadline > asyncio.get_running_loop().time()
+    assert {
+        type(capability).__name__ for capability in invoker.calls[0]["base_capabilities"]
+    } >= _MAIN_TURN_CAPABILITY_NAMES
+
+
+def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.agent_service.main_turn_model as main_turn_model
+
+    calls: list[tuple[Any, dict[str, Any] | None, float | None]] = []
+
+    class _Agent:
+        async def run(
+            self,
+            prompt: str,
+            *,
+            usage_limits: Any,
+            message_history: list[Any] | None = None,
+            model_settings: dict[str, Any] | None = None,
+            timeout: float | None = None,
+        ) -> Any:
+            calls.append((usage_limits, model_settings, timeout))
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    async def _run() -> Any:
+        deadline = asyncio.get_running_loop().time() + 30
+        return await main_turn_model._invoke_agent(object(), request=_request(), deadline=deadline)
+
+    assert asyncio.run(_run()) == "回答"
+    usage_limits, model_settings, timeout = calls[0]
+    assert usage_limits.request_limit == 24
+    assert usage_limits.tool_calls_limit == 20
+    assert model_settings == {"timeout": timeout}
+    assert timeout is not None and 0 < timeout <= 30
+
+
+def test_malformed_write_plan_arguments_are_repaired() -> None:
+    from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
+    from pydantic_ai.models.function import FunctionModel
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    store = _PlanStore(revision=0)
+
+    def _model(messages: list[Any], _info: Any) -> ModelResponse:
+        seen_tool_return = any(
+            isinstance(part, ToolReturnPart) for message in messages for part in getattr(message, "parts", ())
+        )
+        if not seen_tool_return:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        tool_name="write_plan",
+                        args='{"items": [{"content": "步骤一",}]}',
+                        tool_call_id="w1",
+                    )
+                ]
+            )
+        return ModelResponse(parts=[TextPart(content="计划正文")])
+
+    agent = _build_agent(
+        FunctionModel(_model),
+        request=_request(Mode.PLAN),
+        plan_store=store,  # type: ignore[arg-type]  # 测试替身只需 get_items/set_items
+        read_tools=None,
+        base_capabilities=_main_turn_capabilities(),
+    )
+
+    result = asyncio.run(agent.run("写计划"))
+
+    assert result.output == "计划正文"
+    items = asyncio.run(store.get_items())
+    assert [cast(Any, item).content for item in items] == ["步骤一"]
+
+
 def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     import services.agent_service.main_turn_model as main_turn_model
 
     calls: list[tuple[str, Any]] = []
 
     class _Agent:
-        async def run(self, prompt: str, *, usage_limits: Any) -> Any:
+        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None) -> Any:
             calls.append((prompt, usage_limits))
             return SimpleNamespace(output="回答")
 
@@ -513,6 +669,32 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
     assert calls[0][0] == "研究问题"
     assert calls[0][1].request_limit == 24
     assert calls[0][1].tool_calls_limit == 20
+
+
+def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.agent_service.main_turn_model as main_turn_model
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    captured: list[Any] = []
+
+    class _Agent:
+        async def run(
+            self,
+            prompt: str,
+            *,
+            usage_limits: Any,
+            message_history: list[Any] | None = None,
+        ) -> Any:
+            captured.append(message_history)
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+    history = (ModelRequest(parts=[UserPromptPart(content="上一问")]),)
+
+    output = asyncio.run(main_turn_model._invoke_agent(object(), request=_request(history_messages=history)))
+
+    assert output == "回答"
+    assert captured == [list(history)]
 
 
 def test_clarification_rejects_deferred_without_questions() -> None:

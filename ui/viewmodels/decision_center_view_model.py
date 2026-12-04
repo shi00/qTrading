@@ -33,11 +33,14 @@ from core.agent_types import (
     AnswerReceipt,
     DecisionSummary,
     GrantRevisionRequest,
+    LEAF_CLARIFICATION_DECISION_KIND,
+    LeafQuestionSpec,
     PendingAnswerFact,
     PendingAnswerPage,
     SaveAnswerRequest,
     SessionReadQuery,
     json_doc,
+    parse_leaf_questions,
 )
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 from ui.viewmodels.research_observer_view_model import (
@@ -50,8 +53,8 @@ from ui.viewmodels.research_observer_view_model import (
 AUTHORIZATION_DECISION_KINDS: Final[frozenset[str]] = frozenset({"tool_permission"})
 #: 可在本界面直接允许/拒绝的授权类决定（其余授权类型仍只读）。
 AUTHORIZATION_ACTIONABLE_KINDS: Final[frozenset[str]] = frozenset({"tool_permission"})
-#: 可在本界面直接文本答复的澄清类决定。
-CLARIFICATION_DECISION_KINDS: Final[frozenset[str]] = frozenset({"user_choice"})
+#: 可在本界面直接作答的澄清类决定。
+CLARIFICATION_DECISION_KINDS: Final[frozenset[str]] = frozenset({"user_choice", LEAF_CLARIFICATION_DECISION_KIND})
 #: 无轮澄清答复的提示 key：答复将在下一次提问时带上（不冒充已投递）。
 CLARIFICATION_NEXT_TURN_KEY: Final[str] = "agent_research_clarification_next_turn"
 #: 问题正文提取候选键（其余结构化参数不展开，避免把授权参数当普通文本展示）。
@@ -69,6 +72,7 @@ NOTICE_STALE = "agent_decision_stale"
 NOTICE_EXPIRED = "agent_decision_expired"
 NOTICE_READ_ONLY_KIND = "agent_decision_read_only_kind"
 NOTICE_EMPTY_ANSWER = "agent_decision_empty_answer"
+NOTICE_LEAF_INCOMPLETE = "agent_research_leaf_answer_incomplete"
 NOTICE_SAVED = "agent_decision_action_saved"
 NOTICE_SCOPE_FIRST = "agent_decision_scope_required"
 NOTICE_REVOKE_UNAVAILABLE = "agent_decision_revoke_unavailable"
@@ -130,6 +134,8 @@ class DecisionItemView:
     command_record_id: str | None
     delivery_state: str | None
     consumption_state: str | None
+    #: 叶内追问的逐题结构化规格（空元组表示仅兼容单文本作答）。
+    questions: tuple[LeafQuestionSpec, ...] = ()
 
     @property
     def is_authorization(self) -> bool:
@@ -210,6 +216,10 @@ class DecisionCenterState:
     submitting_decision_id: str | None = None
     submitting_action: str | None = None
     answer_drafts: tuple[tuple[str, str], ...] = ()
+    #: 叶内追问逐题选择（key=(decision_id, header) → 选中项有序元组）。
+    decision_option_selections: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+    #: 叶内追问逐题自定义文本（key=(decision_id, header) → 文本）。
+    decision_question_drafts: tuple[tuple[str, str, str], ...] = ()
     deferred_ids: tuple[str, ...] = ()
     details: tuple[AuthorizationDetail, ...] = ()
     reminders: tuple[ReminderView, ...] = ()
@@ -232,6 +242,22 @@ class DecisionCenterState:
         """读取某决定的答复草稿（收起/重渲染后仍在）。"""
 
         return next((value for key, value in self.answer_drafts if key == decision_id), "")
+
+    def selected_options(self, decision_id: str, header: str) -> tuple[str, ...]:
+        """读取叶内某题的已选选项（未选返回空元组）。"""
+
+        for key_decision, key_header, values in self.decision_option_selections:
+            if key_decision == decision_id and key_header == header:
+                return values
+        return ()
+
+    def question_draft_for(self, decision_id: str, header: str) -> str:
+        """读取叶内某题的自定义文本草稿（未填写返回空串）。"""
+
+        for key_decision, key_header, value in self.decision_question_drafts:
+            if key_decision == decision_id and key_header == header:
+                return value
+        return ""
 
     def detail_for(self, decision_id: str) -> AuthorizationDetail | None:
         """读取已加载的授权范围详情（未加载返回 None）。"""
@@ -338,6 +364,7 @@ def _item_view(fact: PendingAnswerFact, *, now: datetime) -> DecisionItemView:
         command_record_id=fact.command_record_id,
         delivery_state=_tag_text(fact.delivery_state),
         consumption_state=_tag_text(fact.consumption_state),
+        questions=(parse_leaf_questions(payload) if fact.decision_kind == LEAF_CLARIFICATION_DECISION_KIND else ()),
     )
 
 
@@ -543,13 +570,84 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
         await self._answer(decision_id, action=ACTION_DENY, payload={"approve": False})
 
     async def submit_answer(self, decision_id: str) -> None:
-        """提交澄清答复（文本）；空答复不提交。"""
+        """提交澄清答复：逐题结构化 answers，或兼容的单文本 text（缺题不补默认）。"""
 
-        text = self._state.draft_for(decision_id).strip()
-        if not text:
-            self._set_state(notice_key=NOTICE_EMPTY_ANSWER, notice_params=())
+        item = self._state.item_by_id(decision_id)
+        if item is None:
+            self._set_state(notice_key=NOTICE_STALE, notice_params=())
             return
-        await self._answer(decision_id, action=ACTION_ANSWER, payload={"text": text})
+        payload, notice_key = self._answer_payload(item)
+        if payload is None:
+            self._set_state(notice_key=notice_key or NOTICE_EMPTY_ANSWER, notice_params=())
+            return
+        await self._answer(decision_id, action=ACTION_ANSWER, payload=payload)
+
+    def set_decision_option(self, decision_id: str, header: str, option: str) -> None:
+        """选择叶内某题选项：单选替换、多选增删；选择即清空该题自定义文本。"""
+
+        item = self._state.item_by_id(decision_id)
+        if item is None:
+            return
+        spec = next((question for question in item.questions if question.header == header), None)
+        if spec is None or option not in spec.options:
+            return
+        current = self._state.selected_options(decision_id, header)
+        if spec.multi_select:
+            updated = tuple(value for value in current if value != option)
+            if option not in current:
+                updated = (*current, option)
+        else:
+            updated = (option,)
+        selections = tuple(
+            entry
+            for entry in self._state.decision_option_selections
+            if not (entry[0] == decision_id and entry[1] == header)
+        )
+        self._set_state(
+            decision_option_selections=(*selections, (decision_id, header, updated)),
+            decision_question_drafts=tuple(
+                entry
+                for entry in self._state.decision_question_drafts
+                if not (entry[0] == decision_id and entry[1] == header)
+            ),
+        )
+
+    def set_decision_question_draft(self, decision_id: str, header: str, text: str) -> None:
+        """填写叶内某题自定义文本；填写即清空该题选项（两者互斥）。"""
+
+        drafts = tuple(
+            entry
+            for entry in self._state.decision_question_drafts
+            if not (entry[0] == decision_id and entry[1] == header)
+        )
+        self._set_state(
+            decision_question_drafts=(*drafts, (decision_id, header, text)),
+            decision_option_selections=tuple(
+                entry
+                for entry in self._state.decision_option_selections
+                if not (entry[0] == decision_id and entry[1] == header)
+            ),
+        )
+
+    def _answer_payload(self, item: DecisionItemView) -> tuple[dict[str, Any] | None, str | None]:
+        """构造答复载荷：结构化逐题 answers，或兼容的单文本 text（缺题不补默认）。"""
+
+        if not item.questions:
+            text = self._state.draft_for(item.decision_id).strip()
+            if not text:
+                return None, NOTICE_EMPTY_ANSWER
+            return {"text": text}, None
+        answers: list[dict[str, Any]] = []
+        for question in item.questions:
+            selected = self._state.selected_options(item.decision_id, question.header)
+            custom = self._state.question_draft_for(item.decision_id, question.header).strip()
+            if selected:
+                answers.append({"header": question.header, "selected": list(selected)})
+            elif custom:
+                answers.append({"header": question.header, "custom_answer": custom})
+            else:
+                return None, NOTICE_LEAF_INCOMPLETE
+        return {"answers": answers}, None
 
     def defer(self, decision_id: str) -> None:
         """「稍后」只暂缓提醒（不写服务、不延长期限、不从待处理移除）。"""
@@ -634,7 +732,13 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
                 raise
         if action == ACTION_ANSWER:
             self._set_state(
-                answer_drafts=tuple((key, value) for key, value in self._state.answer_drafts if key != decision_id)
+                answer_drafts=tuple((key, value) for key, value in self._state.answer_drafts if key != decision_id),
+                decision_option_selections=tuple(
+                    entry for entry in self._state.decision_option_selections if entry[0] != decision_id
+                ),
+                decision_question_drafts=tuple(
+                    entry for entry in self._state.decision_question_drafts if entry[0] != decision_id
+                ),
             )
         self._set_state(
             submitting_decision_id=None,

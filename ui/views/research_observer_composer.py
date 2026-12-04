@@ -21,7 +21,7 @@ from ui.viewmodels.research_observer_view_model import (
     PlanStepView,
     ResearchObserverState,
 )
-from ui.views.research_observer_widgets import hint_text, section_card, section_title
+from ui.views.research_observer_widgets import assistant_markdown, hint_text, section_card, section_title
 
 #: 零派发原因码 → i18n key（未知码回落通用「未派发」文案，不丢原因）。
 _DISPATCH_REASON_KEYS: dict[str, str] = {
@@ -503,12 +503,7 @@ def build_answer_preview(state: ResearchObserverState) -> ft.Control:
     return section_card(
         [
             section_title("agent_research_answer_preview"),
-            ft.Text(
-                state.last_answer_text,
-                size=AppStyles.FONT_SIZE_BODY_SM,
-                color=AppColors.TEXT_PRIMARY,
-                selectable=True,
-            ),
+            assistant_markdown(state.last_answer_text),
         ]
     )
 

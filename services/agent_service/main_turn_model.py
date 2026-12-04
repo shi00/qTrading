@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Final, Protocol
 
@@ -33,6 +34,7 @@ from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.planning import Planning, PlanStore
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode, stable_id
+from services.agent_service.capability_wiring import build_main_turn_capabilities
 
 #: 主回合模型请求上限（对齐旧 ``ExecutionLoop`` 的 24 回合上限）。
 MAIN_TURN_MAX_REQUESTS: Final[int] = 24
@@ -64,6 +66,9 @@ class _ResolvedRoute(Protocol):
 
     @property
     def snapshot(self) -> Any: ...
+
+    @property
+    def total_timeout_seconds(self) -> float: ...
 
 
 class RouteResolver(Protocol):
@@ -139,13 +144,16 @@ def _build_agent(
     plan_store: PlanStore | None,
     read_tools: Sequence[Any] | None,
     unattended: bool = False,
+    base_capabilities: Sequence[Any] | None = None,
     extra_capabilities: Sequence[Any] | None = None,
 ) -> Agent[Any, Any]:
     """按模式装配原生 Agent：讨论 = 只读工具 + AskUser；计划 = Planning + AskUser。
 
-    ``unattended`` 为无 UI 场景预留装配位，额外挂原生 ``DenyUnanswered``：无人可答
-    的提问/审批在输出阶段即被拒绝，不产出无人消费的 ``DeferredToolRequests``。
-    当前生产 S04 夜间预测不经 Agent 主回合，待后续叶级/夜间 Agent 入口接入时启用。
+    ``base_capabilities`` 为主回合通用能力栈（容错 / Thinking / C7 / 守窗），在模式
+    能力之后、组合根注入项之前追加；``unattended`` 为无 UI 场景预留装配位，额外挂
+    原生 ``DenyUnanswered``：无人可答的提问/审批在输出阶段即被拒绝，不产出无人消费
+    的 ``DeferredToolRequests``。当前生产 S04 夜间预测不经 Agent 主回合，待后续叶级/
+    夜间 Agent 入口接入时启用。
     """
 
     if request.mode is Mode.PLAN:
@@ -169,6 +177,9 @@ def _build_agent(
         capabilities = [AskUser(answerer=None)]
         instructions = _DISCUSS_INSTRUCTIONS
         tools = _filter_read_tools(request, read_tools)
+    # 主回合通用能力栈（零研究动作，只做容错 / 护栏 / 守窗）。
+    if base_capabilities:
+        capabilities.extend(base_capabilities)
     # 组合根注入的内部能力（跨会话记忆/历史召回）；不新增外部取数或委派。
     if extra_capabilities:
         capabilities.extend(extra_capabilities)
@@ -187,6 +198,36 @@ def _build_agent(
     )
 
 
+def _turn_deadline(total_timeout: Any, execution_id: str) -> float:
+    """按冻结路由总时限换算单调时钟绝对期限；缺失/非法即零外发（R21）。"""
+
+    if (
+        isinstance(total_timeout, bool)
+        or not isinstance(total_timeout, int | float)
+        or not math.isfinite(float(total_timeout))
+        or float(total_timeout) <= 0
+    ):
+        raise AgentServiceError(
+            AgentErrorCode.CONFIG_UNAVAILABLE,
+            f"{AGENT_RESEARCH_SCENARIO_ID} route total_timeout_seconds missing or invalid, zero model dispatch",
+            execution_id,
+        )
+    return asyncio.get_running_loop().time() + float(total_timeout)
+
+
+def _remaining_turn_timeout(deadline: float, execution_id: str) -> float:
+    """绝对期限剩余秒数（桥层与 SDK 同源）；耗尽即不再发起模型请求。"""
+
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        raise AgentServiceError(
+            AgentErrorCode.OPERATION_UNKNOWN,
+            "main turn deadline exhausted, zero further model dispatch",
+            execution_id,
+        )
+    return remaining
+
+
 async def _invoke_agent(
     model: Any,
     *,
@@ -194,6 +235,8 @@ async def _invoke_agent(
     plan_store: PlanStore | None = None,
     read_tools: Sequence[Any] | None = None,
     unattended: bool = False,
+    base_capabilities: Sequence[Any] | None = None,
+    deadline: float | None = None,
     extra_capabilities: Sequence[Any] | None = None,
 ) -> Any:
     """受治理单次原生 Agent 运行：无研究工具、无委派，固定指令与输出。"""
@@ -204,13 +247,21 @@ async def _invoke_agent(
         plan_store=plan_store,
         read_tools=read_tools,
         unattended=unattended,
+        base_capabilities=base_capabilities,
         extra_capabilities=extra_capabilities,
     )
-    # 与旧 ExecutionLoop 的 LoopLimits 对齐：模型请求 24 次、工具调用 20 次后显式失败。
-    result = await agent.run(
-        _turn_prompt(request),
-        usage_limits=UsageLimits(request_limit=MAIN_TURN_MAX_REQUESTS, tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS),
-    )
+    run_kwargs: dict[str, Any] = {
+        # 与旧 ExecutionLoop 的 LoopLimits 对齐：模型请求 24 次、工具调用 20 次后显式失败。
+        "usage_limits": UsageLimits(request_limit=MAIN_TURN_MAX_REQUESTS, tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS),
+        # 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀）；空集等价于旧行为。
+        "message_history": list(request.history_messages),
+    }
+    if deadline is not None:
+        # 桥层 model_settings 与 SDK 运行期限同取冻结绝对期限的剩余秒数（§3.1-1）。
+        timeout = _remaining_turn_timeout(deadline, request.identity.execution_id)
+        run_kwargs["model_settings"] = {"timeout": timeout}
+        run_kwargs["timeout"] = timeout
+    result = await agent.run(_turn_prompt(request), **run_kwargs)
     return result.output
 
 
@@ -308,6 +359,12 @@ async def run_governed_turn(
             "agent_research route unavailable, zero model dispatch",
             identity.execution_id,
         )
+    deadline = _turn_deadline(route.total_timeout_seconds, identity.execution_id)
+    base_capabilities = build_main_turn_capabilities(
+        route.snapshot,
+        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+        connection_id=effective_connection_id,
+    )
     binding: dict[str, Any] = {
         "scenario_id": AGENT_RESEARCH_SCENARIO_ID,
         "task_id": identity.node_id,
@@ -324,6 +381,8 @@ async def run_governed_turn(
         ),
         # §3.1-3：主回合同样按冻结连接证据显式注入 Profile（窗口/视觉/内联系统提示）
         profile=model_profile_for_connection(route.snapshot, effective_connection_id),
+        # 原生内部子请求（摘要压缩等）不带 timeout 时共享同一冻结绝对期限的剩余秒数。
+        default_timeout_provider=lambda: _remaining_turn_timeout(deadline, identity.execution_id),
     )
     try:
         invoke_kwargs: dict[str, Any] = {
@@ -331,6 +390,8 @@ async def run_governed_turn(
             "plan_store": plan_store,
             "read_tools": read_tools,
             "unattended": unattended,
+            "base_capabilities": base_capabilities,
+            "deadline": deadline,
         }
         if extra_capabilities:
             # 仅在确有额外能力时透传，保持既有 invoke_agent 替身签名兼容。

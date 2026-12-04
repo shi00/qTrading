@@ -123,6 +123,67 @@ def _build_authorization_detail(
     return rows
 
 
+def _build_clarification_question_controls(
+    state: DecisionCenterState,
+    item: DecisionItemView,
+    *,
+    on_option_toggle: Callable[[str, str, str], None],
+    on_question_draft_change: Callable[[str, str, str], None],
+) -> list[ft.Control]:
+    """叶内追问逐题控件：单选 RadioGroup / 多选 Checkbox + 自定义文本（互斥）。"""
+
+    rows: list[ft.Control] = []
+    for question in item.questions:
+        rows.append(
+            ft.Text(
+                f"{question.header}: {question.question}",
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                weight=ft.FontWeight.BOLD,
+                color=AppColors.TEXT_PRIMARY,
+            )
+        )
+        selected = state.selected_options(item.decision_id, question.header)
+        if question.options:
+            if question.multi_select:
+                rows.extend(
+                    ft.Checkbox(
+                        label=option,
+                        value=option in selected,
+                        on_change=lambda _e, d=item.decision_id, h=question.header, o=option: on_option_toggle(d, h, o),
+                    )
+                    for option in question.options
+                )
+            else:
+                rows.append(
+                    ft.RadioGroup(
+                        value=selected[0] if selected else None,
+                        content=ft.Column(
+                            [ft.Radio(value=option, label=option) for option in question.options],
+                            spacing=AppStyles.SPACING_XS,
+                        ),
+                        on_change=lambda e, d=item.decision_id, h=question.header: on_option_toggle(
+                            d, h, e.control.value or ""
+                        ),
+                    )
+                )
+        rows.append(
+            ft.TextField(
+                key=f"agent_decision_question_{item.decision_id}_{question.header}",
+                value=state.question_draft_for(item.decision_id, question.header),
+                label=I18n.get("agent_research_leaf_custom_label"),
+                hint_text=I18n.get("agent_research_answer_hint"),
+                multiline=True,
+                min_lines=1,
+                max_lines=3,
+                text_size=AppStyles.FONT_SIZE_BODY_SM,
+                on_change=lambda e, d=item.decision_id, h=question.header: on_question_draft_change(
+                    d, h, e.control.value or ""
+                ),
+            )
+        )
+    return rows
+
+
 def _build_item(
     state: DecisionCenterState,
     item: DecisionItemView,
@@ -135,6 +196,8 @@ def _build_item(
     on_retry_delivery: Callable[[str], None],
     on_load_detail: Callable[[str], None],
     on_revoke: Callable[[str], None],
+    on_option_toggle: Callable[[str, str, str], None] = lambda *_a: None,
+    on_question_draft_change: Callable[[str, str, str], None] = lambda *_a: None,
 ) -> ft.Control:
     """单个待处理决定（源会话/影响范围/期限 + 三动作或文本答复）。"""
 
@@ -251,23 +314,33 @@ def _build_item(
             )
         )
     elif item.clarification_actionable:
-        rows.append(
-            ft.TextField(
-                # 输入态跟随决定归属而非列表位置（同观察层契约）。
-                key=f"agent_decision_answer_{item.decision_id}",
-                value=state.draft_for(item.decision_id),
-                label=I18n.get("agent_research_answer_label"),
-                hint_text=I18n.get("agent_research_answer_hint"),
-                multiline=True,
-                min_lines=2,
-                max_lines=4,
-                text_size=AppStyles.FONT_SIZE_BODY_SM,
-                on_change=lambda e, decision_id=item.decision_id: on_draft_change(
-                    decision_id,
-                    e.control.value or "",
-                ),
+        if item.questions:
+            rows.extend(
+                _build_clarification_question_controls(
+                    state,
+                    item,
+                    on_option_toggle=on_option_toggle,
+                    on_question_draft_change=on_question_draft_change,
+                )
             )
-        )
+        else:
+            rows.append(
+                ft.TextField(
+                    # 输入态跟随决定归属而非列表位置（同观察层契约）。
+                    key=f"agent_decision_answer_{item.decision_id}",
+                    value=state.draft_for(item.decision_id),
+                    label=I18n.get("agent_research_answer_label"),
+                    hint_text=I18n.get("agent_research_answer_hint"),
+                    multiline=True,
+                    min_lines=2,
+                    max_lines=4,
+                    text_size=AppStyles.FONT_SIZE_BODY_SM,
+                    on_change=lambda e, decision_id=item.decision_id: on_draft_change(
+                        decision_id,
+                        e.control.value or "",
+                    ),
+                )
+            )
         rows.append(
             ft.Row(
                 [
@@ -356,6 +429,8 @@ def build_decision_center_panel(
     on_revoke: Callable[[str], None],
     on_locate: Callable[[str], None],
     on_dismiss_reminder: Callable[[int], None],
+    on_option_toggle: Callable[[str, str, str], None] = lambda *_a: None,
+    on_question_draft_change: Callable[[str, str, str], None] = lambda *_a: None,
 ) -> ft.Container:
     """统一决定面板（右侧非模态栏；任意业务页均从壳层入口打开）。"""
 
@@ -436,6 +511,8 @@ def build_decision_center_panel(
                 on_retry_delivery=on_retry_delivery,
                 on_load_detail=on_load_detail,
                 on_revoke=on_revoke,
+                on_option_toggle=on_option_toggle,
+                on_question_draft_change=on_question_draft_change,
             )
         )
     if state.truncated:

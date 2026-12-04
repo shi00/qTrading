@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from core.agent_types import (
     AgentErrorCode,
@@ -929,6 +930,105 @@ class _MainTurnRunnerStub:
             plan_reference=self._plan_reference,
             clarification=self._clarification,
         )
+
+
+class _HistorySource:
+    def __init__(self, messages: tuple[Any, ...]) -> None:
+        self.messages = messages
+        self.calls: list[dict[str, Any]] = []
+
+    async def run_history(
+        self,
+        *,
+        run_id: str,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> tuple[Any, ...]:
+        self.calls.append(
+            {
+                "run_id": run_id,
+                "cutoff_message_id": cutoff_message_id,
+                "source_message_id": source_message_id,
+            }
+        )
+        return self.messages
+
+
+def _history() -> tuple[Any, ...]:
+    return (
+        ModelRequest(parts=[UserPromptPart(content="第一问")]),
+        ModelResponse(parts=[TextPart(content="第一答")]),
+    )
+
+
+@pytest.mark.asyncio
+async def test_intake_second_turn_freezes_session_history() -> None:
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    history = _history()
+    source = _HistorySource(history)
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+    )
+
+    await intake.start_question("继续追问", mode=Mode.DISCUSS, session_id="s1", expected_revision=1)
+
+    assert runner.requests[0].history_messages == history
+    assert source.calls == [{"run_id": "s1", "cutoff_message_id": None, "source_message_id": None}]
+
+
+@pytest.mark.asyncio
+async def test_intake_revise_freezes_prefix_before_cutoff() -> None:
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    prefix = (ModelRequest(parts=[UserPromptPart(content="保留的问")]),)
+    source = _HistorySource(prefix)
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+    )
+
+    await intake.start_question(
+        "修订后的问题",
+        mode=Mode.DISCUSS,
+        session_id="s1",
+        expected_revision=1,
+        revise_source_message_id="m3",
+        revise_causal_cutoff_message_id="m2",
+    )
+
+    assert runner.requests[0].history_messages == prefix
+    assert source.calls == [{"run_id": "s1", "cutoff_message_id": "m2", "source_message_id": "m3"}]
+
+
+@pytest.mark.asyncio
+async def test_intake_branch_first_question_freezes_inherited_prefix() -> None:
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    inherited = (
+        ModelRequest(parts=[UserPromptPart(content="原会话问")]),
+        ModelResponse(parts=[TextPart(content="原会话答")]),
+    )
+    source = _HistorySource(inherited)
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+    )
+
+    await intake.start_question("分支后首问", mode=Mode.DISCUSS, session_id="s-branch", expected_revision=0)
+
+    assert runner.requests[0].history_messages == inherited
+    assert source.calls == [{"run_id": "s-branch", "cutoff_message_id": None, "source_message_id": None}]
 
 
 @pytest.mark.asyncio

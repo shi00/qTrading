@@ -72,6 +72,10 @@ def _ignore_two_texts(_first: str, _second: str) -> None:
     pass
 
 
+def _ignore_three_texts(_first: str, _second: str, _third: str) -> None:
+    pass
+
+
 def _ignore_tab(_index: int) -> None:
     pass
 
@@ -244,6 +248,8 @@ def _build_conversation_tab(
     *,
     on_draft_change: Callable[[str, str], None],
     on_submit: Callable[[str, str, str | None], None],
+    on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
+    on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
     on_load_draft: Callable[[str, int], None],
     on_start_plan: Callable[[], None],
     message_handlers: MessageActionHandlers | None,
@@ -294,7 +300,15 @@ def _build_conversation_tab(
         rows.append(preview)
     if state.last_answer_text:
         rows.append(build_answer_preview(state))
-    rows.extend(build_decisions_section(state, on_draft_change=on_draft_change, on_submit=on_submit))
+    rows.extend(
+        build_decisions_section(
+            state,
+            on_draft_change=on_draft_change,
+            on_submit=on_submit,
+            on_option_toggle=on_option_toggle,
+            on_question_draft_change=on_question_draft_change,
+        )
+    )
     rows.append(build_pending_overview(state, on_retry_delivery=on_retry_delivery))
     if state.last_updated_at:
         rows.append(
@@ -436,6 +450,8 @@ def _build_body(
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
+    on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
+    on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
     selected_tab: int = 0,
     on_tab_change: Callable[[int], None] = _ignore_tab,
     progress_expanded: bool = False,
@@ -561,6 +577,8 @@ def _build_body(
                             state,
                             on_draft_change=on_draft_change,
                             on_submit=on_submit,
+                            on_option_toggle=on_option_toggle,
+                            on_question_draft_change=on_question_draft_change,
                             on_load_draft=on_load_draft,
                             on_start_plan=on_start_plan,
                             message_handlers=message_handlers,
@@ -674,6 +692,8 @@ def ResearchObserverPanel(
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
+    on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
+    on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
     width: int = PANEL_WIDTH,
 ) -> ft.Container:
     """非模态研究观察层（右侧公共区；收起只隐藏，不卸载业务页、不清草稿）。"""
@@ -702,6 +722,8 @@ def ResearchObserverPanel(
         notice=notice,
         on_draft_change=on_draft_change,
         on_submit=on_submit,
+        on_option_toggle=on_option_toggle,
+        on_question_draft_change=on_question_draft_change,
         on_toggle_execution=on_toggle_execution,
         on_select_execution=on_select_execution,
         on_load_artifact=on_load_artifact,

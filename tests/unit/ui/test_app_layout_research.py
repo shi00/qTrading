@@ -415,7 +415,7 @@ def _find_icon_button(panel: ft.Container, tooltip: str) -> ft.IconButton:
 
 def _assert_text_present(panel: ft.Container, value: str) -> None:
     for control in _iter_controls(panel):
-        if isinstance(control, ft.Text) and control.value == value:
+        if isinstance(control, (ft.Text, ft.Markdown)) and control.value == value:
             return
     raise AssertionError(f"未找到文本 {value}")
 

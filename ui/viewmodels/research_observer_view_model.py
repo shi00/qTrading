@@ -46,6 +46,8 @@ from core.agent_types import (
     HistoryPage,
     HistoryQuery,
     HistoryRoundSelection,
+    LEAF_CLARIFICATION_DECISION_KIND,
+    LeafQuestionSpec,
     MCPServiceIdentity,
     MessageRole,
     Mode,
@@ -69,6 +71,7 @@ from core.agent_types import (
     SourceStopReceipt,
     WITHDRAWABLE_DISPLAY_STATES,
     json_doc,
+    parse_leaf_questions,
 )
 from services.agent_history import CleanupJobPreview, CleanupOutcome, HistoryCleanupGateway
 from ui.viewmodels.ai_brain_settings_view_model import ROLE_PROMPT_NAME_KEYS
@@ -87,8 +90,8 @@ if TYPE_CHECKING:
 #: 桌面单用户域（与 app.agent_wiring 的默认 user_scope 保持一致；UI 层不 import app）。
 LOCAL_DESKTOP_USER_SCOPE = "local-desktop"
 
-#: 只有「用户选择/澄清」类决定允许经本观察层以文本答复；授权类决定必须走专用界面。
-_ANSWERABLE_DECISION_KINDS = frozenset({"user_choice"})
+#: 只有「用户选择/澄清」类决定允许经本观察层作答；授权类决定必须走专用界面。
+_ANSWERABLE_DECISION_KINDS = frozenset({"user_choice", LEAF_CLARIFICATION_DECISION_KIND})
 
 #: 问题正文提取的候选键（其余结构化参数保持不展开，避免把授权参数当普通文本展示）。
 _QUESTION_KEYS = ("question", "prompt", "text", "title", "label", "description")
@@ -626,6 +629,8 @@ class PendingDecision:
     options: tuple[str, ...] = ()
     #: 澄清类决定的影响说明（``None`` 表示未提供，不伪造说明）。
     impact: str | None = None
+    #: 叶内追问的逐题结构化规格（空元组表示仅兼容单文本作答）。
+    questions: tuple[LeafQuestionSpec, ...] = ()
 
     @property
     def answerable(self) -> bool:
@@ -1008,6 +1013,10 @@ class ResearchObserverState:
     error_key: str | None = None
     last_error_code: str | None = None
     answer_drafts: tuple[tuple[str, str], ...] = ()
+    #: 叶内追问逐题选择（key=(decision_id, header) → 选中项有序元组）。
+    decision_option_selections: tuple[tuple[str, str, tuple[str, ...]], ...] = ()
+    #: 叶内追问逐题自定义文本（key=(decision_id, header) → 文本）。
+    decision_question_drafts: tuple[tuple[str, str, str], ...] = ()
     last_updated_at: str | None = None
     last_answer_delivery_state: str | None = None
     #: 最近一次交付失败原因码（未交付才能重试；None 表示无失败或已交付）。
@@ -1268,6 +1277,22 @@ class ResearchObserverState:
                 return value
         return ""
 
+    def selected_options(self, decision_id: str, header: str) -> tuple[str, ...]:
+        """读取叶内某题的已选选项（未选返回空元组）。"""
+
+        for key_decision, key_header, values in self.decision_option_selections:
+            if key_decision == decision_id and key_header == header:
+                return values
+        return ()
+
+    def question_draft_for(self, decision_id: str, header: str) -> str:
+        """读取叶内某题的自定义文本草稿（未填写返回空串）。"""
+
+        for key_decision, key_header, value in self.decision_question_drafts:
+            if key_decision == decision_id and key_header == header:
+                return value
+        return ""
+
     def is_collapsed(self, execution_id: str) -> bool:
         """子任务节点是否处于收起态（展开态由共享 VM 持久化，切页不丢）。"""
 
@@ -1385,6 +1410,11 @@ def _pending_decisions(read: SessionRead) -> tuple[PendingDecision, ...]:
                 question_text=_extract_question_text(decision.question_payload),
                 options=_extract_question_options(decision.question_payload),
                 impact=_extract_question_impact(decision.question_payload),
+                questions=(
+                    parse_leaf_questions(_decode_question_payload(decision.question_payload))
+                    if decision.decision_kind == LEAF_CLARIFICATION_DECISION_KIND
+                    else ()
+                ),
             )
         )
     return tuple(pending)
@@ -6015,6 +6045,83 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         drafts = tuple((key, value) for key, value in self._state.answer_drafts if key != decision_id)
         self._set_state(answer_drafts=(*drafts, (decision_id, text)))
 
+    def set_decision_option(self, decision_id: str, header: str, option: str) -> None:
+        """选择叶内某题选项：单选替换、多选增删；选择即清空该题自定义文本。"""
+
+        decision = next((item for item in self._state.decisions if item.decision_id == decision_id), None)
+        if decision is None:
+            return
+        spec = next((question for question in decision.questions if question.header == header), None)
+        if spec is None or option not in spec.options:
+            return
+        current = self._state.selected_options(decision_id, header)
+        if spec.multi_select:
+            updated = tuple(value for value in current if value != option)
+            if option not in current:
+                updated = (*current, option)
+        else:
+            updated = (option,)
+        selections = tuple(
+            item
+            for item in self._state.decision_option_selections
+            if not (item[0] == decision_id and item[1] == header)
+        )
+        self._set_state(
+            decision_option_selections=(*selections, (decision_id, header, updated)),
+            decision_question_drafts=tuple(
+                item
+                for item in self._state.decision_question_drafts
+                if not (item[0] == decision_id and item[1] == header)
+            ),
+        )
+
+    def set_decision_question_draft(self, decision_id: str, header: str, text: str) -> None:
+        """填写叶内某题自定义文本；填写即清空该题选项（两者互斥）。"""
+
+        drafts = tuple(
+            item for item in self._state.decision_question_drafts if not (item[0] == decision_id and item[1] == header)
+        )
+        self._set_state(
+            decision_question_drafts=(*drafts, (decision_id, header, text)),
+            decision_option_selections=tuple(
+                item
+                for item in self._state.decision_option_selections
+                if not (item[0] == decision_id and item[1] == header)
+            ),
+        )
+
+    def _answer_payload(self, decision: PendingDecision) -> tuple[dict[str, Any] | None, str | None]:
+        """构造答复载荷：结构化逐题 answers，或兼容的单文本 text（缺题不补默认）。"""
+
+        if not decision.questions:
+            text = self._state.draft_for(decision.decision_id).strip()
+            if not text:
+                return None, "agent_research_empty_draft"
+            return {"text": text}, None
+        answers: list[dict[str, Any]] = []
+        for question in decision.questions:
+            selected = self._state.selected_options(decision.decision_id, question.header)
+            custom = self._state.question_draft_for(decision.decision_id, question.header).strip()
+            if selected:
+                answers.append({"header": question.header, "selected": list(selected)})
+            elif custom:
+                answers.append({"header": question.header, "custom_answer": custom})
+            else:
+                return None, "agent_research_leaf_answer_incomplete"
+        return {"answers": answers}, None
+
+    def _cleared_question_state(self, decision_id: str) -> dict[str, Any]:
+        """清空某决定的逐题选择与自定义文本（提交成功后调用）。"""
+
+        return {
+            "decision_option_selections": tuple(
+                item for item in self._state.decision_option_selections if item[0] != decision_id
+            ),
+            "decision_question_drafts": tuple(
+                item for item in self._state.decision_question_drafts if item[0] != decision_id
+            ),
+        }
+
     async def submit_answer(self, decision_id: str, *, execution_id: str, round_id: str | None) -> None:
         """提交答复：唯一写入口经 facade ``answer``（统一决定，不直连 DAO）。
 
@@ -6058,9 +6165,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         if _is_expired(decision.expires_at):
             self._set_state(error_key="agent_research_decision_expired")
             return
-        text = self._state.draft_for(decision_id).strip()
-        if not text:
-            self._set_state(error_key="agent_research_empty_draft")
+        payload, payload_error = self._answer_payload(decision)
+        if payload is None:
+            self._set_state(error_key=payload_error or "agent_research_empty_draft")
             return
         if self._state.submitting:
             return
@@ -6077,7 +6184,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                     expected_decision_revision=decision.revision,
                     expected_execution_id=execution_id,
                     expected_round_id=round_id,
-                    answer_payload=json_doc({"text": text}),
+                    answer_payload=json_doc(payload),
                 )
             )
         except asyncio.CancelledError:
@@ -6097,6 +6204,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 answer_notice_key="agent_research_clarification_next_turn",
                 last_answer_delivery_state=None,
                 last_answer_delivery_reason=None,
+                **self._cleared_question_state(decision_id),
             )
             await self.refresh()
             return
@@ -6194,6 +6302,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             changes["answer_drafts"] = tuple(
                 (key, value) for key, value in self._state.answer_drafts if key != decision_id
             )
+            changes.update(self._cleared_question_state(decision_id))
         self._set_state(**changes)
         return delivery_state == "delivered"
 

@@ -8,11 +8,13 @@ from collections.abc import Iterator
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import flet as ft
 import pytest
 
 from services.agent_service.model import STREAM_SOURCE_SYNTHETIC, StreamedTextFragment
+from ui.components._markdown_safe import safe_open_url
 from ui.i18n import I18n
 from ui.viewmodels.research_observer_view_model import (
     CATCH_UP_INCOMPLETE,
@@ -295,8 +297,12 @@ def test_answer_preview_renders_real_text_only() -> None:
     control = _build_answer_preview(state)
 
     assert isinstance(control, ft.Container)
-    texts = [child.value for child in control.content.controls if isinstance(child, ft.Text)]
-    assert "银行股要看息差" in texts
+    markdowns = [child for child in control.content.controls if isinstance(child, ft.Markdown)]
+    assert len(markdowns) == 1
+    assert markdowns[0].value == "银行股要看息差"
+    assert markdowns[0].extension_set is ft.MarkdownExtensionSet.GITHUB_WEB
+    assert markdowns[0].selectable is True
+    assert markdowns[0].on_tap_link is safe_open_url
 
 
 def test_body_omits_answer_preview_when_empty() -> None:
@@ -867,7 +873,7 @@ def test_composer_budget_unknown_never_renders_zero() -> None:
 
 
 def _control_texts(root: Any) -> list[str]:
-    return [control.value for control in _walk(root) if isinstance(control, ft.Text)]
+    return [control.value for control in _walk(root) if isinstance(control, (ft.Text, ft.Markdown))]
 
 
 def test_progress_section_shows_four_questions_with_explicit_unknown() -> None:
@@ -915,9 +921,11 @@ def test_stream_section_keeps_synthetic_text_out_of_conclusion() -> None:
         stream_synthetic_visible=True,
     )
 
-    texts = _control_texts(build_messages_section(state))
+    rows = build_messages_section(state)
+    texts = _control_texts(rows)
 
     assert "真实结论" in texts
+    assert any(isinstance(item, ft.Markdown) for item in _walk(rows))
     assert "占位文本" not in texts, "合成片段不得渲染成模型结论正文"
     assert I18n.get("agent_research_stream_synthetic_badge") in texts
 
@@ -1103,6 +1111,67 @@ def test_message_selection_forwards_text_and_normalizes_non_string_payload() -> 
     _invoke(area.on_change, SimpleNamespace(data=None))
 
     assert calls == [("select", "m-1", " 选中片段 "), ("select", "m-1", "")]
+
+
+def _assistant_state(body_text: str) -> ResearchObserverState:
+    return _w15_state(
+        messages=(
+            SessionMessageView(
+                message_id="m-1",
+                role="assistant",
+                body_text=body_text,
+                body_available=True,
+                execution_id=None,
+                occurred_at="2026-11-17T01:00:00.000000Z",
+            ),
+        )
+    )
+
+
+def test_assistant_message_body_renders_safe_markdown() -> None:
+    state = _assistant_state("**答复**")
+
+    rows = build_messages_section(state)
+    markdowns = [item for item in _walk(rows) if isinstance(item, ft.Markdown)]
+
+    assert len(markdowns) == 1
+    markdown = markdowns[0]
+    assert markdown.value == "**答复**"
+    assert markdown.selectable is True
+    assert markdown.extension_set is ft.MarkdownExtensionSet.GITHUB_WEB
+    assert markdown.auto_follow_links is False
+    assert markdown.on_tap_link is safe_open_url
+
+
+def test_user_message_body_stays_plain_text() -> None:
+    rows = build_messages_section(_w15_state(), handlers=_message_handlers())
+
+    assert [item for item in _walk(rows) if isinstance(item, ft.Markdown)] == []
+    assert "原提问" in _control_texts(rows)
+    assert any(isinstance(item, ft.SelectionArea) for item in _walk(rows))
+
+
+def test_assistant_markdown_selection_forwards_selected_text() -> None:
+    calls: list[Any] = []
+    rows = build_messages_section(_assistant_state("**答复**"), handlers=_message_handlers(calls))
+    markdown = next(item for item in _walk(rows) if isinstance(item, ft.Markdown))
+
+    _invoke(markdown.on_selection_change, SimpleNamespace(selected_text="答复"))
+
+    assert calls == [("select", "m-1", "答复")]
+
+
+def test_assistant_markdown_never_auto_follows_dangerous_link() -> None:
+    rows = build_messages_section(_assistant_state("[危险](javascript:alert(1))"))
+    markdown = next(item for item in _walk(rows) if isinstance(item, ft.Markdown))
+
+    assert markdown.auto_follow_links is False
+    with patch("ui.components._markdown_safe.webbrowser.open") as mock_open:
+        _invoke(
+            markdown.on_tap_link,
+            SimpleNamespace(data="javascript:alert(1)", control=None, page=None),
+        )
+    mock_open.assert_not_called()
 
 
 def test_message_row_hides_edit_for_assistant_and_shows_branch_pending_ring() -> None:
