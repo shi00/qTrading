@@ -81,8 +81,6 @@ from utils.log_decorators import UILogger
 
 logger = logging.getLogger(__name__)
 
-# Tab 切换防抖 (ms) — 快速连续点击导航时, 最后一次点击生效
-DEBOUNCE_MS = 50
 # 应用级待处理提醒轮询间隔（只读聚合查询，不触碰执行；跨页提醒的兜底刷新）
 DECISION_CENTER_POLL_SECONDS = 30.0
 
@@ -1107,7 +1105,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     current_tab, set_current_tab = ft.use_state(NavTabs.MARKET)
     nav_collapsed, set_nav_collapsed = ft.use_state(False)
     # APP-F1: current_tab 跨渲染镜像 ref —— use_effect(dependencies=[]) 的长期订阅
-    # 闭包 (_on_navigate → _apply_navigate) 与防抖协程 (_do_tab_switch) 捕获的是
+    # 闭包 (_on_navigate → _apply_navigate) 捕获的是
     # 挂载时 state 快照, 同页判断读闭包 current_tab 会拿到 stale 值 (先切走再导航
     # 回初始 tab 被误判 same-tab 吞掉)。经 use_ref 每渲染同步最新 tab, 长期闭包
     # 只读 ref 不读 stale state (与 shortcut_dispatch_holder / navigate_page_holder
@@ -1130,20 +1128,16 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     backtest_prefill_request: int | None = None
     backtest_prefill_request, set_backtest_prefill_request = ft.use_state(backtest_prefill_request)
 
-    # --- Tab 切换 (防抖, R2: CancelledError 必须 raise) ---
-    async def _do_tab_switch(new_tab: int) -> None:
-        try:
-            await asyncio.sleep(DEBOUNCE_MS / 1000)
-        except asyncio.CancelledError:
-            raise  # R2: 必须传播
+    # --- Tab 切换 (同步生效; 同页判断读 ref) ---
+    def _do_tab_switch(new_tab: int) -> None:
         # APP-F1: 同页判断读 ref 最新值, 不读闭包捕获的 stale current_tab
         # (订阅闭包/旧渲染闭包捕获的是挂载时快照, 先切走再切回会被误判 same-tab 吞掉)
         if new_tab != current_tab_ref.current:
             tab_name = NavTabs(new_tab).name.lower()
             UILogger.log_action("AppLayout", "Navigate", f"tab={tab_name}")
             set_current_tab(NavTabs(new_tab))
-            # APP-F1: set 后立即同步 ref —— 重渲染调度存在延迟窗口, 窗口内并发
-            # 防抖 task 读 ref 须拿到最新值, 保证「快速连续点击最后一次生效」
+            # APP-F1: set 后立即同步 ref —— 重渲染调度存在延迟窗口, 窗口内
+            # 后续切页调用读 ref 须拿到最新值, 保证「快速连续点击最后一次生效」
             current_tab_ref.current = new_tab
 
     def _on_nav_change(e: ft.ControlEvent) -> None:
@@ -1153,9 +1147,9 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         selected = get_control_attr(e.control, ft.NavigationRail, "selected_index")
         if selected == int(current_tab):
             return
-        page = _get_page()
-        if page is not None:
-            page.run_task(_do_tab_switch, selected)
+        if _get_page() is None:
+            return
+        _do_tab_switch(selected)
 
     def _toggle_nav(e: ft.ControlEvent) -> None:
         set_nav_collapsed(not nav_collapsed)
@@ -1179,7 +1173,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             _note_nav_intent()
             _collapse_research()
             target = int(action[len(SHORTCUT_TAB_PREFIX) :])
-            page.run_task(_do_tab_switch, target)
+            _do_tab_switch(target)
         elif action == SHORTCUT_FOCUS_NAV:
             toggle = nav_toggle_holder.current
             if toggle is not None:
@@ -1286,7 +1280,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         if target_tab == current_tab_ref.current:
             # same-tab: 深链/透传请求已先行 set (见上), 不重复切页/日志
             return
-        await _do_tab_switch(target_tab)
+        _do_tab_switch(target_tab)
 
     def _on_navigate(topic: str, message: str) -> None:
         """TOPIC_NAVIGATE 事件处理: 解析导航消息并调度切页 (UX-01 深链协议).
