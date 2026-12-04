@@ -59,6 +59,7 @@ from core.agent_types import (
     SkillUninstallReceipt,
     SkillVersionRef,
     SkillVersionView,
+    is_digest,
     json_doc,
     require_identity,
     resolve_skill_selection,
@@ -904,6 +905,92 @@ class ManagedSkillStore:
         ref.stable_key()  # 触发身份/版本校验
         return self._root / _require_skill_id(ref.skill_id) / str(ref.version)
 
+    def read_verified_version(self, ref: SkillVersionRef) -> tuple[Path, SkillManifest]:
+        """加载前核验不可变版本的完整摘要，返回（版本目录, SKILL.md 元数据）。
+
+        F-06 叶装配只接受已核验目录：逐文件回读字节数/内容摘要，核对版本
+        manifest 的文件集与目录集（拒绝符号链接与额外文件），再重算整包
+        ``content_digest``；任一不自洽即 ``skill_version_unverifiable`` 失败，
+        调用方据此零外发（不加载来源不明 Skill）。
+        """
+
+        directory = self.version_dir(ref)
+        manifest_path = directory / VERSION_MANIFEST_FILENAME
+        try:
+            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise AgentValidationError("skill_version_unverifiable", "$.skill.version") from exc
+        if not isinstance(payload, dict) or payload.get("schema_version") != 1:
+            raise AgentValidationError("skill_version_unverifiable", "$.skill.version")
+        raw_files = payload.get("files")
+        raw_dirs = payload.get("directories")
+        if not isinstance(raw_files, list) or not isinstance(raw_dirs, list):
+            raise AgentValidationError("skill_version_unverifiable", "$.skill.version")
+
+        expected_files: dict[str, tuple[int, str]] = {}
+        for item in raw_files:
+            if not isinstance(item, list) or len(item) != 3:
+                raise AgentValidationError("skill_version_unverifiable", "$.skill.version.files")
+            name, size, digest = item
+            if not isinstance(size, int) or isinstance(size, bool) or size < 0:
+                raise AgentValidationError("skill_version_unverifiable", "$.skill.version.files")
+            if not isinstance(digest, str) or not is_digest(digest):
+                raise AgentValidationError("skill_version_unverifiable", "$.skill.version.files")
+            safe_name = _require_safe_entry_name(name)
+            if safe_name in expected_files:
+                raise AgentValidationError("skill_version_unverifiable", "$.skill.version.files")
+            expected_files[safe_name] = (size, digest)
+        expected_dirs: set[str] = set()
+        for item in raw_dirs:
+            safe_dir = _require_safe_entry_name(item)
+            if safe_dir in expected_dirs:
+                raise AgentValidationError("skill_version_unverifiable", "$.skill.version.directories")
+            expected_dirs.add(safe_dir)
+
+        actual_files: dict[str, SkillFileEntry] = {}
+        actual_dirs: set[str] = set()
+        try:
+            for path in directory.rglob("*"):
+                relative = path.relative_to(directory)
+                if path.is_symlink():
+                    raise AgentValidationError("skill_version_unverifiable", "$.skill.version.symlink")
+                safe_name = _require_safe_entry_name(relative.as_posix())
+                if path.is_dir():
+                    if safe_name not in expected_dirs:
+                        # 发布清单未声明的目录不可信（可能夹带未核验内容）。
+                        raise AgentValidationError("skill_version_unverifiable", "$.skill.version.directories")
+                    actual_dirs.add(safe_name)
+                    continue
+                if not path.is_file():
+                    raise AgentValidationError("skill_version_unverifiable", "$.skill.version.entry")
+                if safe_name == VERSION_MANIFEST_FILENAME:
+                    continue
+                if safe_name not in expected_files:
+                    raise AgentValidationError("skill_version_unverifiable", "$.skill.version.files")
+                hasher = hashlib.sha256()
+                size = 0
+                with path.open("rb") as handle:
+                    for chunk in iter(lambda: handle.read(_READ_CHUNK), b""):
+                        size += len(chunk)
+                        hasher.update(chunk)
+                expected_size, expected_digest = expected_files[safe_name]
+                if size != expected_size or hasher.hexdigest() != expected_digest:
+                    raise AgentValidationError("skill_version_unverifiable", "$.skill.version.files")
+                actual_files[safe_name] = SkillFileEntry(name=safe_name, size=size, sha256=expected_digest)
+        except OSError as exc:
+            raise AgentValidationError("skill_version_unverifiable", "$.skill.version") from exc
+
+        if set(actual_files) != set(expected_files) or actual_dirs != expected_dirs:
+            raise AgentValidationError("skill_version_unverifiable", "$.skill.version")
+        content_digest = content_digest_of_files(tuple(actual_files.values()))
+        if content_digest != payload.get("content_digest"):
+            raise AgentValidationError("skill_version_unverifiable", "$.skill.version.content_digest")
+        try:
+            skill_md = (directory / "SKILL.md").read_bytes()
+        except OSError as exc:
+            raise AgentValidationError("skill_version_unverifiable", "$.skill.version.SKILL.md") from exc
+        return directory, parse_skill_manifest(skill_md, directory_name=ref.skill_id)
+
     def current_version(self, skill_id: str) -> int | None:
         base = self._root / _require_skill_id(skill_id)
         if not base.is_dir():
@@ -1216,6 +1303,12 @@ class SkillCatalogService:
         self._clock = clock
         self._cancel_exit_timeout = cancel_exit_timeout
         self._operation_factory = operation_factory
+
+    @property
+    def store(self) -> ManagedSkillStore:
+        """受管版本目录（叶装配复用同一 store 做加载前 digest 核验）。"""
+
+        return self._store
 
     async def import_package(self, request: SkillPackageImportRequest) -> SkillImportReceipt:
         """预检（ZIP/目录统一计量）→ 同名判定 → （发布 + 登记）。

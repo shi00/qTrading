@@ -47,7 +47,11 @@ from core.model_management_types import (
     ResolvedConnection,
     TextContentPart,
 )
-from services.ai_service.litellm_client import LiteLLMChatAdapter, LiteLLMClient
+from services.ai_service.litellm_client import (
+    LiteLLMChatAdapter,
+    LiteLLMClient,
+    _thinking_summary_request,
+)
 from utils.egress_ack import bind_egress_ack_permit, verify_egress_ack_permit
 
 
@@ -431,6 +435,37 @@ class TestInvokeChatConnectionNonStream:
         assert kwargs["reasoning_effort"] == "high"
         assert "thinking_summary" not in kwargs
 
+    async def test_thinking_summary_maps_to_anthropic_display(self):
+        """F-06：受支持的 Anthropic 4.5+ 显式请求可读摘要，不再发 reasoning_effort。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=16000,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-5-20250929")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["thinking"] == {
+            "type": "enabled",
+            "budget_tokens": kwargs["thinking"]["budget_tokens"],
+            "display": "summarized",
+        }
+        assert kwargs["thinking"]["budget_tokens"] < 16000
+        assert "reasoning_effort" not in kwargs
+
+    def test_thinking_summary_request_requires_supported_model_and_budget(self):
+        assert _thinking_summary_request("high", "openai/gpt-4o-mini", 16000) is None
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", None) is None
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1500) == {
+            "type": "enabled",
+            "budget_tokens": 1499,
+            "display": "summarized",
+        }
+
     async def test_cache_policy_injected_only_for_explicit_cache_providers(self):
         """§3.1-2：仅显式缓存点供应商注入 cache_control_injection_points。"""
 
@@ -658,6 +693,39 @@ class TestInvokeChatConnectionStream:
         assert result.finish_reason == "tool_calls"
         assert result.usage_observed is True
         result.ensure_valid()
+
+    async def test_stream_emits_thinking_summary_only_when_requested(self):
+        """F-06：仅显式摘要请求时把 reasoning_content 投影为临时 thinking_summary 事件。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=16000,
+        )
+        thinking_delta = SimpleNamespace(content="正文", refusal=None, tool_calls=None, reasoning_content="摘要")
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=thinking_delta, finish_reason=None)],
+                usage=None,
+            ),
+            _text_delta("", finish_reason="stop"),
+        ]
+        events: list[ChatStreamEvent] = []
+        acompletion = AsyncMock(return_value=_stream_chunks(chunks))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-5-20250929")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                connection,
+                request.deadline,
+                _attempt_context(),
+                stream=True,
+                on_event=_events_from(events),
+            )
+
+        kinds = [event.kind for event in events]
+        assert "thinking_summary" in kinds
+        summary = next(event for event in events if event.kind == "thinking_summary")
+        assert summary.text_delta == "摘要"
 
     async def test_stream_missing_finish_fails_loud(self):
         """断流（迭代耗尽无结束标记）不得成功——协议失败而非空结果（§6.4-4）。"""

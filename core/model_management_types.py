@@ -895,7 +895,7 @@ class ChatStreamEvent:
     """
 
     sequence: int
-    kind: Literal["text", "tool_call_delta", "tool_call_closed", "finish"]
+    kind: Literal["text", "thinking_summary", "tool_call_delta", "tool_call_closed", "finish"]
     call_index: int | None = None
     call_id: str | None = None
     name: str | None = None
@@ -908,7 +908,7 @@ class ChatStreamEvent:
     def ensure_valid(self) -> None:
         if isinstance(self.sequence, bool) or not isinstance(self.sequence, int) or self.sequence < 1:
             raise _invalid("invalid_field", "$.sequence")
-        if self.kind == "text":
+        if self.kind in ("text", "thinking_summary"):
             if not isinstance(self.text_delta, str):
                 raise _invalid("invalid_field", "$.text_delta")
             return

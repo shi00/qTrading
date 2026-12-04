@@ -1116,6 +1116,8 @@ class ResearchObserverState:
     #: 合成/占位片段以 ``stream_synthetic_visible`` 单独标记（不与真实输出混淆）。
     stream_fragments: tuple[StreamedTextFragment, ...] = ()
     stream_text: str = ""
+    #: 本轮思考摘要（F-06 仅临时通道；不落库/导出，回合结束清空）。
+    stream_thinking_summary: str = ""
     stream_synthetic_visible: bool = False
     #: 当前正在调用的工具名（F-02 仅展示；工具返回/回合结束即清空，不伪造调用事实）。
     stream_tool_name: str | None = None
@@ -4042,6 +4044,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             # W-13：流式增量、权威水位、进度与观察现场随会话消失（不保留上一会话残影）。
             stream_fragments=(),
             stream_text="",
+            stream_thinking_summary="",
             stream_synthetic_visible=False,
             stream_tool_name=None,
             stream_compaction_kind=None,
@@ -4268,6 +4271,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             # 持久化首读为权威：内存增量片段被快照取代（返焦/重连不得只靠内存增量）。
             stream_fragments=(),
             stream_text="",
+            stream_thinking_summary="",
             stream_synthetic_visible=False,
             stream_tool_name=None,
             stream_compaction_kind=None,
@@ -4466,6 +4470,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         self._set_state(
             stream_fragments=(),
             stream_text="",
+            stream_thinking_summary="",
             stream_synthetic_visible=False,
             stream_tool_name=None,
             stream_compaction_kind=None,
@@ -4613,6 +4618,11 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                     delta = getattr(event, "text_delta", None)
                     if isinstance(delta, str) and delta:
                         buffer.append(delta)
+                elif kind == "thinking_summary":
+                    delta = getattr(event, "text_delta", None)
+                    if isinstance(delta, str) and delta:
+                        # 只并入临时折叠区；不入 stream_fragments/历史/导出（E4）。
+                        self._set_state(stream_thinking_summary=self._state.stream_thinking_summary + delta)
                 elif kind == "tool_call":
                     name = getattr(event, "tool_name", None)
                     if isinstance(name, str) and name:
@@ -4621,6 +4631,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 elif kind in ("tool_result", "finish"):
                     tool_name = None
                     tool_changed = True
+                    if kind == "finish" and self._state.stream_thinking_summary:
+                        self._set_state(stream_thinking_summary="")
                     if kind == "finish" and self._state.stream_compaction_kind is not None:
                         # 压缩提示属临时通道：回合结束即收起，避免「正在整理」常驻误导。
                         self._set_state(
@@ -4752,7 +4764,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         }
         if cursor > after_seq:
             # 持久事件确认了更新事实：内存增量被权威快照取代（后续 refresh 投影）。
-            changes.update(stream_fragments=(), stream_text="", stream_synthetic_visible=False)
+            changes.update(
+                stream_fragments=(), stream_text="", stream_thinking_summary="", stream_synthetic_visible=False
+            )
         self._set_state(**changes)
 
     async def load_artifact(

@@ -34,6 +34,8 @@ from pydantic_ai.messages import (
     PartStartEvent,
     TextPart,
     TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
 )
 
 __all__ = [
@@ -52,6 +54,7 @@ logger = logging.getLogger(__name__)
 #: 公开展示事件类别（不含思考、工具参数、供应商载荷）。
 SessionStreamEventKind = Literal[
     "text_delta",
+    "thinking_summary",
     "tool_call",
     "tool_result",
     "compaction_start",
@@ -63,6 +66,7 @@ SessionStreamEventKind = Literal[
 _KNOWN_KINDS: Final[frozenset[str]] = frozenset(
     {
         "text_delta",
+        "thinking_summary",
         "tool_call",
         "tool_result",
         "compaction_start",
@@ -278,6 +282,12 @@ def _map_sdk_event(event: object) -> SessionStreamEvent | None:
     if isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
         delta = event.delta.content_delta
         return SessionStreamEvent(kind="text_delta", text_delta=delta) if delta else None
+    if isinstance(event, PartStartEvent) and isinstance(event.part, ThinkingPart):
+        content = event.part.content
+        return SessionStreamEvent(kind="thinking_summary", text_delta=content) if content else None
+    if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta):
+        delta = event.delta.content_delta
+        return SessionStreamEvent(kind="thinking_summary", text_delta=delta) if delta else None
     if isinstance(event, FunctionToolCallEvent):
         return SessionStreamEvent(kind="tool_call", tool_name=event.part.tool_name)
     if isinstance(event, FunctionToolResultEvent):

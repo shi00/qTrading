@@ -38,6 +38,7 @@ from ui.viewmodels.research_observer_view_model import (
     ResearchObserverState,
     RoleOption,
     SessionListItemView,
+    SkillOption,
     SessionMessageView,
     build_duration_segments,
     cost_state_view,
@@ -49,6 +50,7 @@ from ui.views.research_observer_composer import (
     build_composer as _build_composer,
     build_composer_dock,
     build_plan_preview as _build_plan_preview,
+    build_skill_selection,
     dispatch_reason_text,
 )
 from ui.views import research_observer_conversation as conversation_mod
@@ -1627,6 +1629,38 @@ def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
     )
     cast(Any, checkbox.on_change)(None)
     assert toggled == [True]
+
+
+def test_skill_selection_renders_authorized_options_and_binds_toggle() -> None:
+    toggled: list[tuple[str, str]] = []
+    option = SkillOption(skill_id="skill-1", version="2", display_name="财报拆解")
+    state = ResearchObserverState(
+        skill_options=(option,),
+        skill_selection=(option.key,),
+    )
+
+    control = build_skill_selection(
+        state, on_toggle_role_skill=lambda skill_id, version: toggled.append((skill_id, version))
+    )
+
+    checkbox = next(item for item in _walk(control) if isinstance(item, ft.Checkbox))
+    assert checkbox.key == "agent_research_skill_skill-1_2"
+    assert checkbox.value is True
+    assert checkbox.label == I18n.get("agent_research_skill_option_fmt").format(name="财报拆解", version="2")
+    cast(Any, checkbox.on_change)(None)
+    assert toggled == [("skill-1", "2")]
+
+
+def test_skill_selection_reports_scope_error_without_options() -> None:
+    state = ResearchObserverState(skill_scope_error_key="agent_research_skill_scope_error")
+
+    control = build_skill_selection(state)
+
+    assert not any(isinstance(item, ft.Checkbox) for item in _walk(control))
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_skill_scope_error")
+        for item in _walk(control)
+    )
 
 
 def test_composer_dock_shows_frozen_deep_review_hint() -> None:

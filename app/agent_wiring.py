@@ -1218,6 +1218,7 @@ async def wire_agent_runtime(
             tool_runtime_factory=tool_factory,
             preferred_connection_provider=_build_preferred_connection_provider(dao, role_catalog, session_models),
             role_catalog=role_catalog,
+            skill_store=None if skills is None else skills.store,
             memory_services=memory_services,
             stream_hub=stream_hub,
         )

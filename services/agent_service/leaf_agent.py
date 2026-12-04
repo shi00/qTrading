@@ -25,9 +25,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+import shutil
+import sys
+import tempfile
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast
 
 from pydantic_ai import Agent, RunContext, UnexpectedModelBehavior
@@ -50,6 +54,8 @@ from pydantic_ai.messages import (
     PartStartEvent,
     TextPart,
     TextPartDelta,
+    ThinkingPart,
+    ThinkingPartDelta,
 )
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
@@ -69,6 +75,7 @@ from core.agent_types import (
 )
 from core.model_management_types import ModelTurnProtocolError
 from services.agent_service.capability_wiring import build_leaf_request_capabilities, resolve_leaf_thinking_policy
+from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
 from services.agent_service.guardrail_wiring import build_leaf_guardrails
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
@@ -113,6 +120,7 @@ __all__ = [
     "LEAF_RESULT_SAVE_UNCONFIRMED",
     "LEAF_ROLE_PROMPT_KEY",
     "LEAF_ROLE_PROMPT_UNAVAILABLE",
+    "LEAF_SKILL_UNAVAILABLE",
     "LEAF_TIMEOUT_UNAVAILABLE",
     "LEAF_TOOL_BUDGET_EXCEEDED",
     "LEAF_TOOL_RESULT_NOT_SAVED",
@@ -121,6 +129,8 @@ __all__ = [
     "DaoLeafAttributionReader",
     "DaoLeafResultStore",
     "FrozenDeepReviewProvider",
+    "FrozenSkillProvider",
+    "FrozenSkillSession",
     "LeafAgentDeps",
     "LeafAttributionFacts",
     "LeafEventHandler",
@@ -129,6 +139,7 @@ __all__ = [
     "RolePromptIdentity",
     "RolePromptReader",
     "build_frozen_deep_review_provider",
+    "build_frozen_skill_provider",
     "build_leaf_agent_runner",
     "build_leaf_ask_user",
     "run_leaf_agent",
@@ -156,6 +167,7 @@ LEAF_RESULT_SAVE_FAILED: Final[str] = "leaf_result_save_failed"
 #: 保存确认丢失且按原成果身份无法证明已保存（未知，不固化失败，R21）。
 LEAF_RESULT_SAVE_UNCONFIRMED: Final[str] = "leaf_result_save_unconfirmed"
 LEAF_ROLE_PROMPT_UNAVAILABLE: Final[str] = "leaf_role_prompt_unavailable"
+LEAF_SKILL_UNAVAILABLE: Final[str] = "leaf_skill_unavailable"
 LEAF_TOOL_SETUP_FAILED: Final[str] = "leaf_tool_setup_failed"
 LEAF_TOOL_BUDGET_EXCEEDED: Final[str] = "tool_budget_exceeded"
 LEAF_TOOL_RESULT_NOT_SAVED: Final[str] = "tool_result_not_saved"
@@ -186,6 +198,7 @@ LEAF_QUESTION_IMPACT: Final[str] = (
 #: 叶模型回合公开事件的受治理类别（不含思考、工具参数、供应商载荷）。
 LeafStreamEventKind = Literal[
     "text_delta",
+    "thinking_summary",
     "tool_call",
     "compaction_start",
     "compaction_end",
@@ -241,6 +254,8 @@ _ROLE_PROMPT_REFS_KEY: Final = "role_prompt_refs"
 _ROLE_PROMPT_SNAPSHOTS_KEY: Final = "role_prompt_snapshots"
 #: 深度复核开关在冻结 manifest 中的共享段键（与受理侧写入键一致；缺省 = 未开启）。
 DEEP_REVIEW_KEY: Final[str] = "deep_review"
+#: Skill 版本引用在冻结 manifest 中的键（[[skill_id, version], ...]）。
+_SKILL_REFS_KEY: Final[str] = "skill_refs"
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +426,125 @@ def build_frozen_deep_review_provider(dao: Any | None) -> FrozenDeepReviewProvid
                 AgentErrorCode.CONFIG_UNAVAILABLE, "frozen manifest unavailable", context.node.role_key
             )
         return _frozen_deep_review(manifest)
+
+    return _provide
+
+
+@dataclass(slots=True)
+class FrozenSkillSession:
+    """已核验冻结 Skill 的原生能力与临时只读视图（运行结束即清理）。"""
+
+    capability: Any
+    view_root: Path
+    names: tuple[str, ...]
+
+    async def aclose(self) -> None:
+        await asyncio.to_thread(shutil.rmtree, self.view_root, True)
+
+
+#: 冻结 Skill 能力提供者：只读 manifest 的 ``skill_refs``，核验后装配原生 ``Skills``。
+FrozenSkillProvider = Callable[["LeafExecutionContext", "LeafAttributionFacts"], Awaitable[FrozenSkillSession | None]]
+
+
+def _frozen_skill_refs(manifest_payload: str) -> tuple[SkillVersionRef, ...]:
+    """解析冻结 manifest 的 Skill 版本引用；格式不自洽即抛错（不猜、不降级）。"""
+
+    manifest = decode_json_doc(manifest_payload)
+    if not isinstance(manifest, Mapping):
+        raise ValueError("frozen manifest is not an object")
+    raw = _manifest_section(manifest).get(_SKILL_REFS_KEY)
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("frozen skill_refs is not a list")
+    refs: list[SkillVersionRef] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise ValueError("frozen skill ref is not [skill_id, version]")
+        skill_id, version = item
+        if not isinstance(skill_id, str) or not skill_id:
+            raise ValueError("frozen skill id is invalid")
+        if isinstance(version, bool) or not isinstance(version, (str, int)):
+            raise ValueError("frozen skill version is invalid")
+        try:
+            ref = SkillVersionRef(skill_id=skill_id, version=int(version))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("frozen skill version is invalid") from exc
+        refs.append(ref)
+    if len({ref.stable_key() for ref in refs}) != len(refs):
+        raise ValueError("frozen skill refs contain duplicates")
+    return tuple(refs)
+
+
+def _materialize_skill_session(store: ManagedSkillStore, refs: Sequence[SkillVersionRef]) -> FrozenSkillSession:
+    """核验每个冻结版本并生成只读视图，供原生 ``Skills`` 按技能名发现。
+
+    ``ManagedSkillStore`` 目录名是稳定 hash + 版本号，而原生 API 要求技能目录名
+    等于 frontmatter ``name``；故在系统临时目录生成仅含已核验 ``SKILL.md`` 的
+    只读视图（运行结束删除），不修改 store 布局。
+    """
+
+    verified: list[tuple[Path, SkillManifest]] = [store.read_verified_version(ref) for ref in refs]
+    names = [manifest.name for _, manifest in verified]
+    if len(set(names)) != len(names):
+        raise ValueError("frozen skills contain duplicate names")
+    view_root = Path(tempfile.mkdtemp(prefix="qtrading-skill-view-"))
+    try:
+        for directory, manifest in verified:
+            target = view_root / manifest.name
+            target.mkdir()
+            shutil.copyfile(directory / "SKILL.md", target / "SKILL.md")
+        from pydantic_ai.workspaces import LocalWorkspaceBackend, WindowsWorkspaceBackend
+        from pydantic_ai_harness.skills import Skills
+
+        # 原生 LocalWorkspaceBackend 在 POSIX 才允许；Windows 桌面使用官方 Windows 实现。
+        workspace = WindowsWorkspaceBackend(view_root) if sys.platform == "win32" else LocalWorkspaceBackend(view_root)
+        capability = Skills(
+            ".",
+            include=set(names),
+            workspace=workspace,
+            missing_directories="error",
+            duplicate_names="error",
+            unknown_names="error",
+            read_files=False,
+        )
+    except BaseException:
+        shutil.rmtree(view_root, ignore_errors=True)
+        raise
+    return FrozenSkillSession(capability=capability, view_root=view_root, names=tuple(names))
+
+
+def build_frozen_skill_provider(dao: Any | None, store: ManagedSkillStore | None) -> FrozenSkillProvider:
+    """生产冻结 Skill 来源：读受理 manifest → digest 核验 → 原生 Skills（失败零外发）。"""
+
+    async def _provide(context: LeafExecutionContext, facts: LeafAttributionFacts) -> FrozenSkillSession | None:
+        source = _resolve_agent_dao(dao)
+        if source is None:
+            raise AgentServiceError(
+                AgentErrorCode.CONFIG_UNAVAILABLE, "frozen manifest source unavailable", context.node.role_key
+            )
+        manifest = await source.read_authoritative_manifest(
+            user_scope=facts.user_scope, execution_id=context.execution_id
+        )
+        if not isinstance(manifest, str) or not manifest:
+            raise AgentServiceError(
+                AgentErrorCode.CONFIG_UNAVAILABLE, "frozen manifest unavailable", context.node.role_key
+            )
+        refs = _frozen_skill_refs(manifest)
+        if not refs:
+            return None
+        if store is None:
+            raise AgentServiceError(
+                AgentErrorCode.CONFIG_UNAVAILABLE, "managed skill store unavailable", context.node.role_key
+            )
+        session = await asyncio.to_thread(_materialize_skill_session, store, refs)
+        try:
+            # 原生目录发现/解析前置核验：不可加载即失败，不把问题留到外发之后。
+            await session.capability.load()
+        except BaseException:
+            await session.aclose()
+            raise
+        return session
 
     return _provide
 
@@ -653,6 +787,10 @@ def _leaf_stream_event(event: Any, sequence: int) -> LeafStreamEvent | None:
         return LeafStreamEvent(kind="text_delta", sequence=sequence, text_delta=event.part.content)
     if isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
         return LeafStreamEvent(kind="text_delta", sequence=sequence, text_delta=event.delta.content_delta)
+    if isinstance(event, PartStartEvent) and isinstance(event.part, ThinkingPart):
+        return LeafStreamEvent(kind="thinking_summary", sequence=sequence, text_delta=event.part.content)
+    if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta):
+        return LeafStreamEvent(kind="thinking_summary", sequence=sequence, text_delta=event.delta.content_delta)
     if isinstance(event, FunctionToolCallEvent):
         return LeafStreamEvent(kind="tool_call", sequence=sequence, tool_name=event.part.tool_name)
     if isinstance(event, CompactionStartEvent):
@@ -940,6 +1078,7 @@ async def run_leaf_agent(
     on_event: LeafEventHandler | None = None,
     deep_review: bool = False,
     frozen_deep_review_provider: FrozenDeepReviewProvider | None = None,
+    frozen_skill_provider: FrozenSkillProvider | None = None,
     memory_services: Any | None = None,
 ) -> NodeOutcome:
     """执行一次叶 Agent 回合并保存成果；失败如实返回 ``failed``（R21）。
@@ -1060,6 +1199,22 @@ async def run_leaf_agent(
             )
             deep_review = False
 
+    skill_session: FrozenSkillSession | None = None
+    if frozen_skill_provider is not None:
+        # 冻结 Skill：只认受理时选中的版本；digest/目录不可核验即零外发失败。
+        try:
+            skill_session = await frozen_skill_provider(context, facts)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "[LeafAgent] frozen skills unavailable, leaf fails without outbound: %s (execution=%s node=%s)",
+                type(e).__name__,
+                context.execution_id,
+                context.node.node_id,
+            )
+            return _failed(context, LEAF_SKILL_UNAVAILABLE)
+
     try:
         parent_artifact_refs, predecessor_summaries = await _read_predecessor_artifacts(dao, context, facts)
     except asyncio.CancelledError:
@@ -1133,17 +1288,8 @@ async def run_leaf_agent(
     # C3 跨会话记忆与历史召回：能力按用户域隔离；服务未接线即不挂（不伪造）。
     if memory_services is not None:
         capabilities = (*capabilities, *memory_services.capabilities(facts.user_scope))
-    agent: Agent[LeafAgentDeps, Any] = Agent(
-        model,
-        name=LEAF_AGENT_NAME,
-        deps_type=LeafAgentDeps,
-        output_type=str,
-        defer_model_check=True,
-        retries=0,
-        instructions=_leaf_instructions(context, role_prompt),
-        tools=tools,
-        capabilities=capabilities,
-    )
+    if skill_session is not None:
+        capabilities = (*capabilities, skill_session.capability)
     deps = LeafAgentDeps(
         user_scope=facts.user_scope,
         execution_id=context.execution_id,
@@ -1168,6 +1314,17 @@ async def run_leaf_agent(
         else None
     )
     try:
+        agent: Agent[LeafAgentDeps, Any] = Agent(
+            model,
+            name=LEAF_AGENT_NAME,
+            deps_type=LeafAgentDeps,
+            output_type=str,
+            defer_model_check=True,
+            retries=0,
+            instructions=_leaf_instructions(context, role_prompt),
+            tools=tools,
+            capabilities=capabilities,
+        )
         settings = _turn_model_settings()
         result = await agent.run(
             _leaf_prompt(context, predecessor_summaries),
@@ -1252,6 +1409,9 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_MODEL_FAILED)
+    finally:
+        if skill_session is not None:
+            await skill_session.aclose()
 
     text = result.output if isinstance(result.output, str) else ""
     if not text.strip():
@@ -1386,6 +1546,7 @@ def build_leaf_agent_runner(
     tool_runtime_factory: ToolRuntimeFactory | None = None,
     role_prompt_reader: RolePromptReader | None = None,
     role_catalog: RoleCatalogService | None = None,
+    skill_store: ManagedSkillStore | None = None,
     on_event: LeafEventHandler | None = None,
     memory_services: Any | None = None,
 ) -> LeafAgentRunner:
@@ -1435,6 +1596,7 @@ def build_leaf_agent_runner(
             frozen_role_prompt_provider=frozen_provider,
             on_event=on_event,
             frozen_deep_review_provider=build_frozen_deep_review_provider(resolved),
+            frozen_skill_provider=build_frozen_skill_provider(resolved, skill_store),
             memory_services=memory_services,
         )
 

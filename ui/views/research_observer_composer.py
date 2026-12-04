@@ -46,6 +46,10 @@ _MODE_LABEL_KEYS = {
 }
 
 
+def _ignore_text_pair(_first: str, _second: str) -> None:
+    return None
+
+
 def _ignore_text(_value: str) -> None:
     """缺省回调（未传入 MCP 范围回调时不绑定动作）。"""
 
@@ -248,6 +252,71 @@ _COMPACTION_REASON_KEYS: dict[str, str] = {
     "model_requested": "agent_research_compaction_reason_model_requested",
     "model_switch": "agent_research_compaction_reason_model_switch",
 }
+
+
+def build_skill_selection(
+    state: ResearchObserverState,
+    *,
+    on_toggle_role_skill: Callable[[str, str], None] = lambda _skill_id, _version: None,
+) -> ft.Control:
+    """当前角色已授权的 Skill 多选（只渲染授权项，手选随首问冻结）。"""
+
+    rows: list[ft.Control] = [section_title("agent_research_skill_title")]
+    if state.skill_scope_error_key:
+        rows.append(
+            ft.Text(
+                I18n.get(state.skill_scope_error_key),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.WARNING,
+            )
+        )
+    elif not state.skill_options:
+        rows.append(hint_text("agent_research_skill_empty"))
+    else:
+        selected = set(state.skill_selection)
+        for option in state.skill_options:
+            rows.append(
+                ft.Checkbox(
+                    key=f"agent_research_skill_{option.skill_id}_{option.version}",
+                    label=I18n.get("agent_research_skill_option_fmt").format(
+                        name=option.display_name, version=option.version
+                    ),
+                    value=option.key in selected,
+                    disabled=state.composer_pending,
+                    on_change=lambda _e, skill_id=option.skill_id, version=option.version: on_toggle_role_skill(
+                        skill_id, version
+                    ),
+                )
+            )
+    if state.skill_selection_frozen:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_skill_frozen_fmt").format(count=len(state.skill_selection_frozen)),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    return ft.Column(rows, spacing=AppStyles.SPACING_XS)
+
+
+def build_thinking_summary(state: ResearchObserverState) -> ft.Control | None:
+    """折叠态思考摘要（仅临时展示通道；无摘要时不渲染）。"""
+
+    if not state.stream_thinking_summary:
+        return None
+    return ft.ExpansionTile(
+        key="agent_research_thinking_summary",
+        title=ft.Text(I18n.get("agent_research_thinking_summary_title"), size=AppStyles.FONT_SIZE_CAPTION),
+        controls=[
+            ft.Text(
+                state.stream_thinking_summary,
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        ],
+        expanded=False,
+        maintain_state=False,
+    )
 
 
 def build_compaction_notice(state: ResearchObserverState) -> ft.Control | None:
@@ -475,6 +544,7 @@ def build_composer_dock(
     on_select_model: Callable[[str], None] = _ignore_text,
     on_select_role: Callable[[str], None] = _ignore_text,
     on_toggle_deep_review: Callable[[], None] = _ignore_click,
+    on_toggle_role_skill: Callable[[str, str], None] = _ignore_text_pair,
     options_expanded: bool = False,
     on_toggle_options: Callable[[], None] = _ignore_click,
     extra_options: list[ft.Control] | None = None,
@@ -554,6 +624,9 @@ def build_composer_dock(
                 color=AppColors.TEXT_HINT,
             )
         )
+    thinking_summary = build_thinking_summary(state)
+    if thinking_summary is not None:
+        rows.append(thinking_summary)
     compaction_notice = build_compaction_notice(state)
     if compaction_notice is not None:
         rows.append(compaction_notice)
@@ -567,6 +640,7 @@ def build_composer_dock(
                 show_deep_review=True,
             )
         )
+        rows.append(build_skill_selection(state, on_toggle_role_skill=on_toggle_role_skill))
         if extra_options:
             rows.extend(extra_options)
         if state.mcp_scope_available:

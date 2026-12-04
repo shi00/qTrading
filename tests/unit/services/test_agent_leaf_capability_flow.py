@@ -2,17 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from pathlib import Path
 
+import pytest
 from pydantic_ai.messages import (
     CompactionEndEvent,
     CompactionPart,
     CompactionRecord,
     CompactionStartEvent,
+    PartStartEvent,
+    ThinkingPart,
 )
 
-from services.agent_service import leaf_agent
+from core.agent_types import AgentValidationError, SkillVersionRef, stable_id
+from services.agent_service import leaf_agent, stream_events
 from services.agent_service.leaf_agent import LeafStreamEvent
+from services.agent_service.skills import (
+    VERSION_MANIFEST_FILENAME,
+    ManagedSkillStore,
+    SkillFileEntry,
+    content_digest_of_files,
+)
 from services.agent_service.stream_events import session_event_from_stream
 
 
@@ -83,6 +95,69 @@ class TestLeafCompactionEvents:
         assert mapped.tokens_before == 4096
 
 
+def _write_skill_version(root: Path, *, skill_id: str, version: int = 1, tamper: bool = False) -> SkillVersionRef:
+    directory = root / skill_id / str(version)
+    directory.mkdir(parents=True)
+    body = "---\nname: demo-skill\ndescription: 演示\nlicense: MIT\n---\n正文\n"
+    data = body.encode("utf-8")
+    (directory / "SKILL.md").write_bytes(data)
+    entry = SkillFileEntry(name="SKILL.md", size=len(data), sha256=hashlib.sha256(data).hexdigest())
+    manifest = {
+        "schema_version": 1,
+        "source_kind": "zip",
+        "content_digest": content_digest_of_files([entry]),
+        "files": [["SKILL.md", entry.size, entry.sha256]],
+        "directories": [],
+    }
+    (directory / VERSION_MANIFEST_FILENAME).write_text(json.dumps(manifest), encoding="utf-8")
+    if tamper:
+        (directory / "SKILL.md").write_bytes((body + "篡改").encode("utf-8"))
+    return SkillVersionRef(skill_id=skill_id, version=version)
+
+
+class TestFrozenSkills:
+    def test_frozen_refs_parse_and_reject_malformed(self) -> None:
+        ref = SkillVersionRef(skill_id="s1", version=2)
+
+        assert leaf_agent._frozen_skill_refs(json.dumps({"skill_refs": [["s1", "2"]]})) == (ref,)
+        assert leaf_agent._frozen_skill_refs(json.dumps({})) == ()
+        with pytest.raises(ValueError, match="frozen skill ref"):
+            leaf_agent._frozen_skill_refs(json.dumps({"skill_refs": [["s1"]]}))
+        with pytest.raises(ValueError, match="duplicates"):
+            leaf_agent._frozen_skill_refs(json.dumps({"skill_refs": [["s1", "2"], ["s1", "2"]]}))
+
+    def test_verified_version_accepts_intact_package(self, tmp_path: Path) -> None:
+        store = ManagedSkillStore(str(tmp_path))
+        ref = _write_skill_version(tmp_path, skill_id="skill-abc")
+
+        directory, manifest = store.read_verified_version(ref)
+
+        assert directory == tmp_path / "skill-abc" / "1"
+        assert manifest.name == "demo-skill"
+
+    def test_verified_version_rejects_tampered_package(self, tmp_path: Path) -> None:
+        store = ManagedSkillStore(str(tmp_path))
+        ref = _write_skill_version(tmp_path, skill_id="skill-abc", tamper=True)
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            store.read_verified_version(ref)
+
+    @pytest.mark.asyncio
+    async def test_materialized_session_loads_native_skills(self, tmp_path: Path) -> None:
+        store = ManagedSkillStore(str(tmp_path))
+        ref = _write_skill_version(tmp_path, skill_id=stable_id("skill", ["scope", "demo-skill"]))
+
+        session = leaf_agent._materialize_skill_session(store, [ref])
+        try:
+            await session.capability.load()
+            assert session.names == ("demo-skill",)
+            assert (session.view_root / "demo-skill" / "SKILL.md").is_file()
+        finally:
+            await session.aclose()
+
+        assert not session.view_root.exists()
+
+
 def test_session_event_from_leaf_stream_keeps_compaction_facts() -> None:
     leaf_event = LeafStreamEvent(
         kind="compaction_start",
@@ -100,3 +175,14 @@ def test_session_event_from_leaf_stream_keeps_compaction_facts() -> None:
     assert projected.messages_before == 5
     assert projected.tokens_before == 1024
     assert projected.source == "leaf"
+
+
+def test_thinking_part_maps_to_thinking_summary_stream_event() -> None:
+    mapped = stream_events._map_sdk_event(
+        PartStartEvent(index=0, part=ThinkingPart(content="思考摘要", id="t1", signature=None))
+    )
+
+    assert mapped is not None
+    assert mapped.kind == "thinking_summary"
+    assert mapped.text_delta == "思考摘要"
+    assert {"thinking_summary"} <= stream_events._KNOWN_KINDS

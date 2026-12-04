@@ -40,6 +40,7 @@ from services.agent_service.comparison import (
 )
 from services.agent_service.model import ChatTurnExecutor, GatewayModel, derive_model_call_id
 from services.agent_service.roles import RoleCatalogService
+from services.agent_service.skills import ManagedSkillStore
 from services.agent_service.stream_events import SessionStreamHub, session_event_from_stream
 from services.agent_service.tool_runtime import ToolRuntimeFactory
 from services.agent_service.workflows import (
@@ -657,6 +658,7 @@ def default_leaf_runtime(
     tool_runtime_factory: ToolRuntimeFactory | None = None,
     preferred_connection_provider: PreferredConnectionProvider | None = None,
     role_catalog: RoleCatalogService | None = None,
+    skill_store: ManagedSkillStore | None = None,
     memory_services: Any | None = None,
     stream_hub: SessionStreamHub | None = None,
 ) -> LeafRuntimeWiring:
@@ -714,6 +716,7 @@ def default_leaf_runtime(
             dao,
             tool_runtime_factory=tool_runtime_factory,
             role_catalog=role_catalog,
+            skill_store=skill_store,
             memory_services=memory_services,
             on_event=_publish_leaf_event if stream_hub is not None else None,
         ),
