@@ -20,9 +20,11 @@ import flet as ft
 import flet_charts as fch
 import polars as pl
 import pytest
+from flet_datatable2 import DataTable2
 
 from strategies.backtest.config import BacktestConfig, BacktestResult
 from ui.components.backtest.backtest_result_panel import (
+    _TRADES_PAGE_SIZE,
     BacktestResultPanel,
     _build_chart_summary,
     _build_empty_content,
@@ -1273,6 +1275,68 @@ class TestBuildMonthlyTable:
         assert positive[3].color == AppColors.UP_RED
         assert negative[1].color == AppColors.DOWN_GREEN
         assert negative[3].color == AppColors.DOWN_GREEN
+
+
+class TestDataTable2Migration:
+    """P1-03: 月度表/成交表迁移到 DataTable2（sticky header + 双向滚动）。
+
+    - 长周期月度表（60 个月）末行必须可渲染，不被 TabBarView 裁切；
+    - 表格须固定表头（fixed_top_rows=1）且 expand=True（否则行不构建）；
+    - build_rows_on_demand 随 E2E 模式切换（E2E 全量构建保语义树确定）。
+    """
+
+    @staticmethod
+    def _monthly_stats(count: int) -> tuple[tuple[str, float, float, float], ...]:
+        return tuple(
+            (
+                f"{2024 + i // 12}-{i % 12 + 1:02d}",
+                0.01 * ((i % 5) - 2),
+                0.005,
+                0.01 * ((i % 5) - 2) - 0.005,
+            )
+            for i in range(count)
+        )
+
+    def test_monthly_60_rows_uses_datatable2_and_last_row_renderable(self) -> None:
+        stats = self._monthly_stats(60)
+        container = _build_monthly_table(stats)
+
+        table = container.content
+        assert isinstance(table, DataTable2)
+        assert table.expand is True
+        assert table.fixed_top_rows == 1
+        assert len(table.rows) == 60
+        # 末行（2028-12）必须存在于渲染结果中（长周期不再被裁切）
+        last_row = table.rows[-1]
+        assert last_row.cells[0].content.value == "2028-12"
+        assert last_row.cells[0].content.color == AppColors.TEXT_PRIMARY
+
+    def test_trades_200_rows_uses_datatable2_with_sticky_header(self) -> None:
+        container = _build_trades_table(_make_trades(200), 0, MagicMock())
+
+        assert isinstance(container.content, ft.Column)
+        table = container.content.controls[0]
+        assert isinstance(table, DataTable2)
+        assert table.expand is True
+        assert table.fixed_top_rows == 1
+        # 分页切片：首页 50 行（内部滚动由 DataTable2 承载，表头固定）
+        assert len(table.rows) == _TRADES_PAGE_SIZE
+        assert table.rows[0].cells[1].content.value == "OLD00000.SZ"
+
+    @pytest.mark.parametrize(("e2e", "expected"), [(False, True), (True, False)])
+    def test_build_rows_on_demand_follows_e2e_mode(
+        self, monkeypatch: pytest.MonkeyPatch, e2e: bool, expected: bool
+    ) -> None:
+        """非 E2E 按视口构建；E2E 全量构建保证语义树确定性。"""
+        monkeypatch.setattr("ui.components.backtest.backtest_result_panel.is_e2e_mode", lambda: e2e)
+
+        monthly = _build_monthly_table(self._monthly_stats(2)).content
+        assert isinstance(monthly, DataTable2)
+        assert monthly.build_rows_on_demand is expected
+
+        trades = _build_trades_table(_make_trades(2), 0, MagicMock()).content.controls[0]
+        assert isinstance(trades, DataTable2)
+        assert trades.build_rows_on_demand is expected
 
 
 class TestBacktestResultPanelContract:
