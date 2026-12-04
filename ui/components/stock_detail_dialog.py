@@ -551,7 +551,7 @@ def _themed_volume_groups(chart_data: KlineChartData) -> list[fch.BarChartGroup]
     """按当前主题 token 重建成交量柱。
 
     ``generate_kline_chart_data`` 在生成时把 ``AppColors.UP_RED`` / ``DOWN_GREEN``
-    烘焙进 ``BarChartRod.color``，切主题后需按涨跌方向重新着色（P2-05）。
+    烘焙进 ``BarChartRod.color``，切主题后需按涨跌方向重新着色。
     """
     groups: list[fch.BarChartGroup] = []
     for group, spot in zip(chart_data.volume_groups, chart_data.spots, strict=False):
@@ -947,7 +947,7 @@ async def _load_chart_async(
 
     纯逻辑函数（接收 ``set_chart_state`` 回调），可独立单测。
     state 仅含 ``(status, payload)`` 纯数据，控件树由 ``_render_chart_state``
-    在渲染期按当前主题/i18n 生成，避免切换主题/语言后停留旧控件（P2-05）。
+    在渲染期按当前主题/i18n 生成，避免切换主题/语言后停留旧控件。
     ``is_valid`` 为代次校验回调：每次写入前及 ``await`` 耗时点后调用，
     返回 False 时跳过写入，使弹窗关闭 / 股票切换 / 组件卸载后的迟到结果失效，
     避免更新已卸载组件（F05）。

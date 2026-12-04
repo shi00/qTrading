@@ -1306,7 +1306,7 @@ class TestLoadChartAsyncFunction:
 
 
 # ---------------------------------------------------------------------------
-# P2-05: K 线纯数据状态 → 渲染期控件树（切主题/语言即时重建）
+# K 线纯数据状态 → 渲染期控件树（切主题/语言即时重建）
 # ---------------------------------------------------------------------------
 def _make_kline_data(*, with_volume: bool = True, adjustment: str = "qfq") -> KlineChartData:
     """构造最小 KlineChartData（spot0 涨 / spot1 跌，成交量柱颜色为旧主题烘焙值）。"""
@@ -1425,7 +1425,7 @@ class TestRenderChartState:
 
 
 class TestChartStateRerender:
-    """P2-05: state 只存纯数据；切主题/语言时图表控件树按新 token/文案重建。"""
+    """state 只存纯数据；切主题/语言时图表控件树按新 token/文案重建。"""
 
     @pytest.fixture(autouse=True)
     def _setup(self, mock_i18n_state, mock_app_colors_state, monkeypatch):
