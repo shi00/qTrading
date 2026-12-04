@@ -78,6 +78,10 @@ class ThreadPoolManager:
             self._io_max_workers = 0
             self._cpu_max_workers = 0
             self._shutdown_event = threading.Event()
+            # D01-09: 保护「检查 _shutdown_event + 交换/摘除池引用 + 同步 worker 数快照」
+            # 短临界区，避免 reload_config 与 shutdown 交错导致新池永久泄漏。
+            # 注意：executor.shutdown() 一律不得在持锁时调用（可能阻塞或 worker 自 join）。
+            self._pool_lock = threading.Lock()
 
             self._init_pools()
             self._initialized = True
@@ -136,29 +140,40 @@ class ThreadPoolManager:
             max_workers=io_workers if io_workers > 0 else None,
             thread_name_prefix="IO_Worker",
         )
-        new_cpu_pool = concurrent.futures.ThreadPoolExecutor(
-            max_workers=cpu_workers if cpu_workers > 0 else None,
-            thread_name_prefix="CPU_Worker",
-        )
+        try:
+            new_cpu_pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=cpu_workers if cpu_workers > 0 else None,
+                thread_name_prefix="CPU_Worker",
+            )
+        except BaseException:
+            # 第二个池创建失败时释放已创建的 IO 池，避免半成品泄漏后异常上抛。
+            new_io_pool.shutdown(wait=False, cancel_futures=True)
+            raise
 
-        # 2. Re-check shutdown before swapping (CON-05): 收窄「检查通过后、并发停机
-        #    置位 _shutdown_event」的 TOCTOU 窗口，命中则释放刚建的新池并早退，
-        #    避免新池泄漏。
-        if self._shutdown_event.is_set():
+        # 2. Re-check shutdown and swap under _pool_lock (CON-05 / D01-09): 判定
+        #    「是否已停机」与交换池引用必须原子，否则 shutdown 可在两者之间置位并
+        #    摘除池引用，reload 随后把新池写回已停机实例 → 新池永远不被 shutdown()、
+        #    永久泄漏；两个并发 reload 也会互相覆盖新建池。
+        with self._pool_lock:
+            if self._shutdown_event.is_set():
+                aborted = True
+            else:
+                aborted = False
+                old_io_pool = self._io_pool
+                old_cpu_pool = self._cpu_pool
+
+                self._io_pool = new_io_pool
+                self._cpu_pool = new_cpu_pool
+                # CON-10: 字段赋值紧跟 swap（早退分支不触碰字段，保持与 pool 一致）
+                self._io_max_workers = io_workers if io_workers > 0 else 0
+                self._cpu_max_workers = cpu_workers if cpu_workers > 0 else 0
+
+        # executor 关闭一律留锁外，避免持锁阻塞或在 worker 内自 join 死锁。
+        if aborted:
             new_io_pool.shutdown(wait=False, cancel_futures=True)
             new_cpu_pool.shutdown(wait=False, cancel_futures=True)
             logger.debug("Ignoring reload_config: shutdown started during pool creation (idempotent)")
             return
-
-        # 3. Swap references (Atomic in Python GIL)
-        old_io_pool = self._io_pool
-        old_cpu_pool = self._cpu_pool
-
-        self._io_pool = new_io_pool
-        self._cpu_pool = new_cpu_pool
-        # CON-10: 字段赋值紧跟 swap（早退分支不触碰字段，保持与 pool 一致）
-        self._io_max_workers = io_workers if io_workers > 0 else 0
-        self._cpu_max_workers = cpu_workers if cpu_workers > 0 else 0
 
         logger.info(
             "Thread Pools swapped. New sizes: IO=%s, CPU=%s",
@@ -166,7 +181,7 @@ class ThreadPoolManager:
             cpu_workers,
         )
 
-        # 4. Graceful shutdown of old pools in background thread to avoid blocking reload
+        # 3. Graceful shutdown of old pools in background thread to avoid blocking reload
         def shutdown_old_pools():
             # D7-2: 热重载关闭旧池用 cancel_futures=False —— 已排队、尚未启动的工作不被取消，
             # 在旧池内自然执行完（新提交走新池）。根因：reload_config 由「保存线程池设置」触发，
@@ -329,29 +344,35 @@ class ThreadPoolManager:
         For now, we trust the executor's shutdown mechanism.
         S3-1 fix: Added idempotent guard to prevent double shutdown.
         """
-        if self._shutdown_event.is_set():
-            return
-        self._shutdown_event.set()
+        # D01-09: 检查幂等标志、置位 _shutdown_event 与摘除池引用必须在同一锁内
+        # 原子完成，否则 reload_config 可在「置位」与「摘除」之间把新池写回实例，
+        # 造成永久泄漏。executor.shutdown() 留锁外执行，避免持锁阻塞或 worker 自 join 死锁。
+        with self._pool_lock:
+            if self._shutdown_event.is_set():
+                return
+            self._shutdown_event.set()
+            io_pool = getattr(self, "_io_pool", None)
+            cpu_pool = getattr(self, "_cpu_pool", None)
+            self._io_pool = None
+            self._cpu_pool = None
 
         shutdown_performed = False
-        if hasattr(self, "_io_pool") and self._io_pool:
+        if io_pool:
             if not _quiet:
                 try:
                     logger.info("Shutting down IO Pool...")
                 except (ValueError, OSError):
                     pass
-            self._io_pool.shutdown(wait=wait, cancel_futures=True)
-            self._io_pool = None
+            io_pool.shutdown(wait=wait, cancel_futures=True)
             shutdown_performed = True
 
-        if hasattr(self, "_cpu_pool") and self._cpu_pool:
+        if cpu_pool:
             if not _quiet:
                 try:
                     logger.info("Shutting down CPU Pool...")
                 except (ValueError, OSError):
                     pass
-            self._cpu_pool.shutdown(wait=wait, cancel_futures=True)
-            self._cpu_pool = None
+            cpu_pool.shutdown(wait=wait, cancel_futures=True)
             shutdown_performed = True
 
         if shutdown_performed and not _quiet:
