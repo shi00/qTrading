@@ -28,8 +28,10 @@ async fn main() -> ExitCode {
     let parsed = cli::Cli::parse();
     let result: Result<(), u8> = match parsed.command {
         cli::Command::Run(args) => run::run(args).await,
-        cli::Command::Status(args) => commands::status(&args.data_dir),
-        cli::Command::Stop(args) => commands::stop(&args.data_dir).await,
+        cli::Command::Status(args) => commands::status(&args.data_dir, args.install_dir.as_deref()),
+        cli::Command::Stop(args) => {
+            commands::stop(&args.data_dir, args.install_dir.as_deref()).await
+        }
         cli::Command::Doctor(args) => maint::doctor(&args),
         cli::Command::Dump(args) => maint::dump(args).await,
         cli::Command::Restore(args) => maint::restore(args).await,

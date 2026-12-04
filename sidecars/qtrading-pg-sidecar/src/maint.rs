@@ -397,6 +397,7 @@ fn runtime_port(pm: Option<&pgbin::PostmasterInfo>, postgres_alive: bool) -> Opt
 }
 
 /// 组装 doctor 诊断 JSON（不写 stdout），供 CLI 输出与单测断言复用。
+#[cfg(test)]
 fn build_doctor_json(data_dir: &Path) -> DoctorJson {
     build_doctor_json_with_fs(data_dir, preflight::FsKind::from_env_override())
 }
@@ -405,11 +406,20 @@ fn build_doctor_json(data_dir: &Path) -> DoctorJson {
 ///
 /// 生产路径经 `QTRADING_PG_SIDECAR_FORCE_FS_KIND` 覆盖；该 env 是进程全局状态，
 /// 单测注入可避免并行测试串扰（见 preflight 的 env 覆盖测试）。
+#[cfg(test)]
 fn build_doctor_json_with_fs(
     data_dir: &Path,
     fs_override: Option<preflight::FsKind>,
 ) -> DoctorJson {
     let layout = Layout::from_data_dir(data_dir, None, None, None);
+    build_doctor_json_for_layout(&layout, fs_override)
+}
+
+/// 按给定布局组装 doctor JSON（自定义 `--install-dir` 的诊断入口）。
+fn build_doctor_json_for_layout(
+    layout: &Layout,
+    fs_override: Option<preflight::FsKind>,
+) -> DoctorJson {
     let mut issues: Vec<Issue> = Vec::new();
     let error = |code: &'static str, message: String| Issue {
         code,
@@ -607,7 +617,7 @@ fn build_doctor_json_with_fs(
     }
 
     // -- runtime state --
-    let (state_cond, st) = state_file_condition(&layout);
+    let (state_cond, st) = state_file_condition(layout);
     if state_cond == "corrupted" {
         issues.push(warning(
             "state_corrupted",
@@ -632,7 +642,7 @@ fn build_doctor_json_with_fs(
     // §13.7.44 / §7.5 残留物扫描：兄弟目录中 `<data_dir_name>.restore-*` 与 `*.partial`
     // 由 dump/restore 中断产生，doctor 只读列出，不自动清理（用户确认后手动删除）。
     // D1-05：initdb 被强杀/断电遗留的明文 pwfile 同样只读上报（cleanup 由持锁启动路径完成）。
-    let (restore_residuals, dump_partials, initdb_pwfiles) = scan_residuals(&layout);
+    let (restore_residuals, dump_partials, initdb_pwfiles) = scan_residuals(layout);
     if !restore_residuals.is_empty() {
         issues.push(warning(
             "restore_residual",
@@ -700,7 +710,8 @@ fn build_doctor_json_with_fs(
 
 pub fn doctor(args: &cli::DoctorArgs) -> Result<(), u8> {
     logging::init(None);
-    let mut json = build_doctor_json(&args.data_dir);
+    let layout = Layout::from_data_dir(&args.data_dir, args.install_dir.as_deref(), None, None);
+    let mut json = build_doctor_json_for_layout(&layout, preflight::FsKind::from_env_override());
     append_identifier_compat_hint(
         &mut json,
         args.database.as_deref(),
@@ -1112,7 +1123,7 @@ pub async fn dump(args: cli::DumpArgs) -> Result<(), u8> {
     // 传给 pg_dump/psql，放行以保证备份/导出迁移路径不被锁死。
     validate_dump_identifier(&args.database, "数据库名")?;
     validate_dump_identifier(&args.username, "用户名")?;
-    let layout = Layout::from_data_dir(&args.data_dir, None, None, None);
+    let layout = Layout::from_data_dir(&args.data_dir, args.install_dir.as_deref(), None, None);
 
     if !layout.data_dir.join("PG_VERSION").exists() {
         eprintln!(
@@ -1741,7 +1752,7 @@ fn finalize_target_credentials(
 pub async fn restore(args: cli::RestoreArgs) -> Result<(), u8> {
     logging::init(None);
     validate_database_name(&args.database)?;
-    let layout = Layout::from_data_dir(&args.data_dir, None, None, None);
+    let layout = Layout::from_data_dir(&args.data_dir, args.install_dir.as_deref(), None, None);
 
     if !args.input.exists() {
         eprintln!("[sidecar] 备份文件不存在：{}", args.input.display());
@@ -2069,7 +2080,7 @@ pub async fn maintenance_shell(args: cli::MaintenanceShellArgs) -> Result<(), u8
     logging::init(None);
     // D07-005：库名会进入连接串/psql 提示，先校验再获取维护锁（不在错误输入上产生副作用）
     validate_database_name(&args.database)?;
-    let layout = Layout::from_data_dir(&args.data_dir, None, None, None);
+    let layout = Layout::from_data_dir(&args.data_dir, args.install_dir.as_deref(), None, None);
 
     let _lock = acquire_lock(&layout)?;
     match setup::guard_data_dir(&layout.data_dir)? {
@@ -2182,7 +2193,7 @@ async fn wait_for_enter_reader<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) 
 pub async fn reset_password(args: cli::ResetPasswordArgs) -> Result<(), u8> {
     logging::init(None);
     validate_username(&args.username)?;
-    let layout = Layout::from_data_dir(&args.data_dir, None, None, None);
+    let layout = Layout::from_data_dir(&args.data_dir, args.install_dir.as_deref(), None, None);
 
     let _lock = acquire_lock(&layout)?;
     match setup::guard_data_dir(&layout.data_dir)? {
@@ -2395,6 +2406,7 @@ mod tests {
     fn reset_password_args(data_dir: PathBuf) -> cli::ResetPasswordArgs {
         cli::ResetPasswordArgs {
             data_dir,
+            install_dir: None,
             username: DEFAULT_USERNAME.to_string(),
         }
     }
@@ -2454,6 +2466,35 @@ mod tests {
 
         assert_issue(&doc, "install_incomplete", "warning");
         assert_no_error_issues(&doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-06：doctor 必须按 `--install-dir` 诊断，而不是默认 `<data_dir>/../install`。
+    #[test]
+    fn doctor_honours_custom_install_dir() {
+        let dir = unique_tmp("doctor-custom-install");
+        let data_dir = dir.join("postgres/16/data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let custom_install = dir.join("custom-install");
+        std::fs::create_dir_all(custom_install.join("bin")).unwrap();
+        for tool in pgbin::REQUIRED_TOOLS {
+            std::fs::write(pgbin::tool_path(&custom_install, tool), b"x").unwrap();
+        }
+        std::fs::write(custom_install.join(setup::SETUP_COMPLETE_MARKER), b"{}").unwrap();
+
+        let layout = Layout::from_data_dir(&data_dir, Some(&custom_install), None, None);
+        let doc = build_doctor_json_for_layout(&layout, None);
+        assert!(
+            doc.install_dir_complete,
+            "自定义 install dir 应被诊断采用: {:?}",
+            doc.issues
+        );
+        assert!(find_issue(&doc, "install_incomplete").is_none());
+
+        // 默认布局 <data_dir>/../install 不存在 → 仍应报告 install 不完整。
+        let default_doc = build_doctor_json_with_fs(&data_dir, None);
+        assert!(!default_doc.install_dir_complete);
+        assert_issue(&default_doc, "install_incomplete", "warning");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2634,6 +2675,7 @@ mod tests {
         let data_dir = dir.join("postgres/16/data");
         let args = cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output: dir.join("out.dump"),
             database: "bad\nname".to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -2650,6 +2692,7 @@ mod tests {
         let data_dir = dir.join("postgres/16/data");
         let args = cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output: dir.join("out.dump"),
             database: "my-db".to_string(),
             username: "my-admin".to_string(),
@@ -2663,6 +2706,7 @@ mod tests {
         let dir = unique_tmp("restore-baddb");
         let args = cli::RestoreArgs {
             data_dir: dir.join("postgres/16/data"),
+            install_dir: None,
             input: dir.join("nope.dump"),
             target_data_dir: None,
             database: "a;drop".to_string(),
@@ -2678,6 +2722,7 @@ mod tests {
         let data_dir = dir.join("postgres/16/data");
         let args = cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output: dir.join("out.dump"),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -2695,6 +2740,7 @@ mod tests {
         make_fake_cluster(&data_dir);
         let args = cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output: dir.join("out.dump"),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -2713,6 +2759,7 @@ mod tests {
         std::fs::write(&output, b"old backup").unwrap();
         let args = cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output: output.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -2740,6 +2787,7 @@ mod tests {
         std::fs::write(&foreign_partial, b"foreign partial").unwrap();
         let args = cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output: output.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -2760,6 +2808,7 @@ mod tests {
     fn dump_args(data_dir: PathBuf, output: PathBuf) -> cli::DumpArgs {
         cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output,
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -3112,6 +3161,7 @@ mod tests {
         let dir = unique_tmp("restore-noinput");
         let args = cli::RestoreArgs {
             data_dir: dir.join("postgres/16/data"),
+            install_dir: None,
             input: dir.join("nope.dump"),
             target_data_dir: None,
             database: DEFAULT_DATABASE.to_string(),
@@ -3137,6 +3187,7 @@ mod tests {
         password::write_password_file(&layout.password_file, "TestPwd-1_2.3~xxxx").unwrap();
         let args = cli::RestoreArgs {
             data_dir,
+            install_dir: None,
             input,
             target_data_dir: Some(target),
             database: DEFAULT_DATABASE.to_string(),
@@ -3554,6 +3605,7 @@ mod tests {
 
         let args = cli::RestoreArgs {
             data_dir,
+            install_dir: None,
             input,
             target_data_dir: Some(target),
             database: DEFAULT_DATABASE.to_string(),
@@ -3582,6 +3634,7 @@ mod tests {
         let target = dir.join("restored");
         let args = cli::RestoreArgs {
             data_dir,
+            install_dir: None,
             input,
             target_data_dir: Some(target.clone()),
             database: DEFAULT_DATABASE.to_string(),
@@ -3604,6 +3657,7 @@ mod tests {
         let _lock = MaintenanceLock::try_acquire(&layout.lock_file).unwrap();
         let args = cli::RestoreArgs {
             data_dir,
+            install_dir: None,
             input,
             target_data_dir: None,
             database: DEFAULT_DATABASE.to_string(),
@@ -3683,6 +3737,7 @@ mod tests {
         // 故意不写 password file：须先命中活实例守卫（exit 50），而非密码错误（exit 16）。
         let args = cli::RestoreArgs {
             data_dir: data_dir.clone(),
+            install_dir: None,
             input,
             target_data_dir: None,
             database: DEFAULT_DATABASE.to_string(),
@@ -3713,6 +3768,7 @@ mod tests {
         write_postmaster_pid(&data_dir, 4_000_000, 1_234_567_890);
         let args = cli::RestoreArgs {
             data_dir: data_dir.clone(),
+            install_dir: None,
             input,
             target_data_dir: None,
             database: DEFAULT_DATABASE.to_string(),
@@ -3797,6 +3853,7 @@ mod tests {
 
         let args = cli::ResetPasswordArgs {
             data_dir: data_dir.clone(),
+            install_dir: None,
             username: "bad;drop".to_string(),
         };
         assert_eq!(reset_password(args).await, Err(exit_codes::ARGUMENT_ERROR));
@@ -4284,6 +4341,7 @@ mod tests {
         std::fs::write(&blocker, b"file").unwrap();
         let args = cli::DumpArgs {
             data_dir,
+            install_dir: None,
             output: blocker.join("out.dump"),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -4303,6 +4361,7 @@ mod tests {
         // 故意不写 password file
         let args = cli::RestoreArgs {
             data_dir,
+            install_dir: None,
             input,
             target_data_dir: None,
             database: DEFAULT_DATABASE.to_string(),
@@ -4340,6 +4399,7 @@ mod tests {
         let data_dir = dir.join("postgres/16/data");
         let args = cli::MaintenanceShellArgs {
             data_dir,
+            install_dir: None,
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
         };
@@ -4361,6 +4421,7 @@ mod tests {
         let _lock = MaintenanceLock::try_acquire(&layout.lock_file).unwrap();
         let args = cli::MaintenanceShellArgs {
             data_dir,
+            install_dir: None,
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
         };
@@ -4382,6 +4443,7 @@ mod tests {
             let layout = Layout::from_data_dir(&data_dir, None, None, None);
             let args = cli::MaintenanceShellArgs {
                 data_dir,
+                install_dir: None,
                 database: bad.to_string(),
                 username: DEFAULT_USERNAME.to_string(),
             };
@@ -4813,6 +4875,7 @@ mod tests {
         let dump_path = layout.data_dir.parent().unwrap().join("test.dump");
         let args = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: dump_path.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -4827,6 +4890,7 @@ mod tests {
         // D16-F06: 同一输出再次 dump → 明确拒绝，已成功备份的 hash 保持不变
         let second_args = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: dump_path.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -4837,12 +4901,14 @@ mod tests {
         let concurrent_path = layout.data_dir.parent().unwrap().join("concurrent.dump");
         let concurrent_a = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: concurrent_path.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
         };
         let concurrent_b = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: concurrent_path.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -4866,12 +4932,14 @@ mod tests {
         let parallel_b_path = layout.data_dir.parent().unwrap().join("parallel-b.dump");
         let parallel_a = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: parallel_a_path.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
         };
         let parallel_b = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: parallel_b_path.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -4887,6 +4955,7 @@ mod tests {
         std::fs::write(&foreign_partial, b"foreign partial").unwrap();
         let failure_args = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: failure_output.clone(),
             database: "no_such_database".to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -4987,6 +5056,7 @@ mod tests {
         let dump_path = layout.data_dir.parent().unwrap().join("test.dump");
         let dump_args = cli::DumpArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             output: dump_path.clone(),
             database: DEFAULT_DATABASE.to_string(),
             username: DEFAULT_USERNAME.to_string(),
@@ -5003,6 +5073,7 @@ mod tests {
         let target = dir.join("second/postgres/16/data");
         let restore_args = cli::RestoreArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             input: dump_path.clone(),
             target_data_dir: Some(target.clone()),
             database: DEFAULT_DATABASE.to_string(),
@@ -5106,6 +5177,7 @@ mod tests {
 
         let args = cli::ResetPasswordArgs {
             data_dir: layout.data_dir.clone(),
+            install_dir: None,
             username: CUSTOM_USER.to_string(),
         };
         let result = reset_password(args).await;

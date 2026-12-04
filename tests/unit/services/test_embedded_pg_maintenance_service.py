@@ -120,6 +120,17 @@ def _patch_run_async(exit_code: int, stdout: str, stderr: str = ""):
     )
 
 
+def _all_maintenance_argvs(svc, tmp_path: Path) -> dict[str, list[str]]:
+    """构造 5 个维护命令 argv（D02-06：统一断言 --install-dir 透传）。"""
+    return {
+        "doctor": svc._build_doctor_argv(),
+        "dump": svc._build_dump_argv(tmp_path / "backup.dump"),
+        "restore": svc._build_restore_argv(tmp_path / "backup.dump", None),
+        "maintenance-shell": svc._build_maintenance_shell_argv(),
+        "reset-password": svc._build_reset_password_argv(),
+    }
+
+
 class _DirectTP:
     """ThreadPoolManager 替身：run_async 直接同步执行 func（用于测试闭包内异常路径）。"""
 
@@ -607,6 +618,31 @@ class TestEmbeddedPgMaintenanceServiceArgv:
         # data_dir = <data_root>/data
         data_dir_idx = argv.index("--data-dir") + 1
         assert argv[data_dir_idx].endswith("data")
+
+    def test_all_argv_pass_install_dir_when_configured(self, maintenance_service, tmp_path: Path) -> None:
+        """D02-06：配置 embedded_pg_install_root 时 5 个维护命令均透传 --install-dir。"""
+        argvs = _all_maintenance_argvs(maintenance_service, tmp_path)
+        expected = str(Path("/fake/install_root"))
+        for name, argv in argvs.items():
+            assert "--install-dir" in argv, name
+            install_idx = argv.index("--install-dir") + 1
+            assert argv[install_idx] == expected, name
+
+    def test_all_argv_omit_install_dir_when_unset(
+        self,
+        maintenance_service,
+        mock_config_dict: dict[str, object],
+        tmp_path: Path,
+    ) -> None:
+        """D02-06：未配置 install root 时不传 --install-dir，兼容旧 sidecar 的默认推导。"""
+        config = {**mock_config_dict, "embedded_pg_install_root": ""}
+        with patch(
+            "services.embedded_pg_maintenance_service.ConfigHandler.load_config",
+            return_value=config,
+        ):
+            argvs = _all_maintenance_argvs(maintenance_service, tmp_path)
+        for name, argv in argvs.items():
+            assert "--install-dir" not in argv, name
 
     def test_build_doctor_argv_resolves_major_when_data_root_empty(self, tmp_path: Path) -> None:
         """data_root 为空时，经 resolve_pg_major_version 动态解析 PG 主版本生成 data_dir。"""

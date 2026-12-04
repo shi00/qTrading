@@ -59,6 +59,10 @@ pub struct DataDirArgs {
     /// PGDATA 目录（<app data>/postgres/16/data）
     #[arg(long)]
     pub data_dir: PathBuf,
+    /// PostgreSQL binaries 安装目录（默认 <data-dir>/../install；
+    /// 自定义 `embedded_pg_install_root` 时须与 `run` 一致，否则进程身份校验/停止会指向错误二进制）
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -66,6 +70,10 @@ pub struct DoctorArgs {
     /// PGDATA 目录（<app data>/postgres/16/data）
     #[arg(long)]
     pub data_dir: PathBuf,
+    /// PostgreSQL binaries 安装目录（默认 <data-dir>/../install；
+    /// 自定义 `embedded_pg_install_root` 时必须透传，否则诊断会按默认路径误报 install 不完整）
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
     /// 业务库名（可选；提供时诊断其是否满足维护命令标识符契约，
     /// 用于存量非标名称集群的兼容迁移提示）
     #[arg(long)]
@@ -79,6 +87,10 @@ pub struct DoctorArgs {
 pub struct ResetPasswordArgs {
     #[arg(long)]
     pub data_dir: PathBuf,
+    /// PostgreSQL binaries 安装目录（默认 <data-dir>/../install；
+    /// 自定义 `embedded_pg_install_root` 时必须与 `run` 一致）
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
     /// 超级用户名（须与 `run --username` / `AppConfig.embedded_pg_username` 一致，
     /// 否则 ALTER USER 作用在不存在的角色上，改密无效；缺省 postgres）
     #[arg(long, default_value = DEFAULT_USERNAME)]
@@ -119,6 +131,10 @@ pub struct RunArgs {
 pub struct DumpArgs {
     #[arg(long)]
     pub data_dir: PathBuf,
+    /// PostgreSQL binaries 安装目录（默认 <data-dir>/../install；
+    /// 自定义 `embedded_pg_install_root` 时必须与 `run` 一致，否则在线身份校验/离线实例会找错二进制）
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
     /// 输出备份文件（PostgreSQL custom format；先写 <output>.partial 再原子改名）
     #[arg(long)]
     pub output: PathBuf,
@@ -137,6 +153,10 @@ pub struct DumpArgs {
 pub struct RestoreArgs {
     #[arg(long)]
     pub data_dir: PathBuf,
+    /// PostgreSQL binaries 安装目录（默认 <data-dir>/../install；
+    /// 自定义 `embedded_pg_install_root` 时必须与 `run` 一致）
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
     /// 输入备份文件
     #[arg(long)]
     pub input: PathBuf,
@@ -161,6 +181,10 @@ pub struct RestoreArgs {
 pub struct MaintenanceShellArgs {
     #[arg(long)]
     pub data_dir: PathBuf,
+    /// PostgreSQL binaries 安装目录（默认 <data-dir>/../install；
+    /// 自定义 `embedded_pg_install_root` 时必须与 `run` 一致）
+    #[arg(long)]
+    pub install_dir: Option<PathBuf>,
     /// 业务库名（必填；用于连接串与 psql 提示，须为 `AppConfig.embedded_pg_database`）
     ///
     /// 不提供默认值：自定义库部署下静默显示 `qtrading` 会误导连接/恢复操作（D07-005）。
@@ -307,6 +331,174 @@ mod tests {
             rendered.contains(DEFAULT_USERNAME),
             "help 须列出默认值 {DEFAULT_USERNAME}"
         );
+    }
+
+    /// D02-06：全部控制/维护子命令均接受 `--install-dir`，并驱动 Layout 使用该目录。
+    #[test]
+    fn maintenance_commands_parse_install_dir() {
+        macro_rules! assert_install_layout {
+            ($args:expr) => {{
+                let layout = crate::paths::Layout::from_data_dir(
+                    &$args.data_dir,
+                    $args.install_dir.as_deref(),
+                    None,
+                    None,
+                );
+                assert_eq!(layout.install_dir, PathBuf::from("/i"));
+            }};
+        }
+
+        let cli = parse(&[
+            "qtrading-pg-sidecar",
+            "status",
+            "--data-dir",
+            "/d",
+            "--install-dir",
+            "/i",
+        ])
+        .unwrap();
+        let Command::Status(args) = cli.command else {
+            panic!("expect status")
+        };
+        assert_eq!(
+            args.install_dir.as_deref(),
+            Some(std::path::Path::new("/i"))
+        );
+        assert_install_layout!(args);
+
+        let cli = parse(&[
+            "qtrading-pg-sidecar",
+            "stop",
+            "--data-dir",
+            "/d",
+            "--install-dir",
+            "/i",
+        ])
+        .unwrap();
+        let Command::Stop(args) = cli.command else {
+            panic!("expect stop")
+        };
+        assert_eq!(
+            args.install_dir.as_deref(),
+            Some(std::path::Path::new("/i"))
+        );
+        assert_install_layout!(args);
+
+        let cli = parse(&[
+            "qtrading-pg-sidecar",
+            "doctor",
+            "--data-dir",
+            "/d",
+            "--install-dir",
+            "/i",
+        ])
+        .unwrap();
+        let Command::Doctor(args) = cli.command else {
+            panic!("expect doctor")
+        };
+        assert_eq!(
+            args.install_dir.as_deref(),
+            Some(std::path::Path::new("/i"))
+        );
+        assert_install_layout!(args);
+
+        let cli = parse(&[
+            "qtrading-pg-sidecar",
+            "dump",
+            "--data-dir",
+            "/d",
+            "--install-dir",
+            "/i",
+            "--output",
+            "/b/x.dump",
+            "--database",
+            "qtrading",
+        ])
+        .unwrap();
+        let Command::Dump(args) = cli.command else {
+            panic!("expect dump")
+        };
+        assert_eq!(
+            args.install_dir.as_deref(),
+            Some(std::path::Path::new("/i"))
+        );
+        assert_install_layout!(args);
+
+        let cli = parse(&[
+            "qtrading-pg-sidecar",
+            "restore",
+            "--data-dir",
+            "/d",
+            "--install-dir",
+            "/i",
+            "--input",
+            "/b/x.dump",
+            "--database",
+            "qtrading",
+        ])
+        .unwrap();
+        let Command::Restore(args) = cli.command else {
+            panic!("expect restore")
+        };
+        assert_eq!(
+            args.install_dir.as_deref(),
+            Some(std::path::Path::new("/i"))
+        );
+        assert_install_layout!(args);
+
+        let cli = parse(&[
+            "qtrading-pg-sidecar",
+            "maintenance-shell",
+            "--data-dir",
+            "/d",
+            "--install-dir",
+            "/i",
+            "--database",
+            "qtrading",
+        ])
+        .unwrap();
+        let Command::MaintenanceShell(args) = cli.command else {
+            panic!("expect maintenance-shell")
+        };
+        assert_eq!(
+            args.install_dir.as_deref(),
+            Some(std::path::Path::new("/i"))
+        );
+        assert_install_layout!(args);
+
+        let cli = parse(&[
+            "qtrading-pg-sidecar",
+            "reset-password",
+            "--data-dir",
+            "/d",
+            "--install-dir",
+            "/i",
+        ])
+        .unwrap();
+        let Command::ResetPassword(args) = cli.command else {
+            panic!("expect reset-password")
+        };
+        assert_eq!(
+            args.install_dir.as_deref(),
+            Some(std::path::Path::new("/i"))
+        );
+        assert_install_layout!(args);
+    }
+
+    /// 未传 `--install-dir` 时保持旧行为（None，由 Layout 派生默认目录）。
+    #[test]
+    fn maintenance_commands_install_dir_defaults_to_none() {
+        let cli = parse(&["qtrading-pg-sidecar", "status", "--data-dir", "/d"]).unwrap();
+        let Command::Status(args) = cli.command else {
+            panic!("expect status")
+        };
+        assert!(args.install_dir.is_none());
+
+        let cli = parse(&["qtrading-pg-sidecar", "doctor", "--data-dir", "/d"]).unwrap();
+        let Command::Doctor(args) = cli.command else {
+            panic!("expect doctor")
+        };
+        assert!(args.install_dir.is_none());
     }
 
     #[test]
