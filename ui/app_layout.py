@@ -25,6 +25,7 @@ import flet as ft
 
 from services.agent_history import HistoryCleanupGateway
 from ui.agent_decision_arbiter import submit_arbitrated_action, submit_decision
+from ui.app_services import get_app_services
 from ui.components.flet_type_helpers import (
     get_control_attr,
     safe_controls,
@@ -933,22 +934,20 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         page = _get_page()
         if page is None or not research_vm.state.available:
             return
-        page.run_task(_pick_materials_async, page)
+        page.run_task(_pick_materials_async)
 
-    async def _pick_materials_async(page: ft.Page) -> None:
-        picker = ft.FilePicker()
-        page.services.append(picker)
+    async def _pick_materials_async() -> None:
+        services = get_app_services()
+        if services is None:
+            return
         try:
-            picked = await picker.pick_files(
+            picked = await services.file_picker.pick_files(
                 dialog_title=I18n.get("agent_research_materials_add"),
                 allow_multiple=True,
                 with_data=True,
             )
         except Exception:
             return
-        finally:
-            if picker in page.services:
-                page.services.remove(picker)
         candidates: list[MaterialCandidate] = []
         for picked_file in picked:
             # 原生选择已在 with_data=True 下读入字节；缺失则如实留空 → VM 拒绝并给原因码。

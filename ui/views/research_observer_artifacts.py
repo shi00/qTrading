@@ -15,6 +15,7 @@ from pathlib import PureWindowsPath
 
 import flet as ft
 
+from ui.app_services import get_app_services
 from ui.i18n import I18n
 from ui.pubsub_topics import TOPIC_NAVIGATE
 from ui.theme import AppColors, AppStyles
@@ -184,54 +185,6 @@ def artifact_brief_lines(origin: SessionOriginView | None, artifact: SessionArti
     ]
 
 
-async def _write_clipboard_text(text: str) -> bool | None:
-    """把文本写入系统剪贴板：无渲染上下文返回 None，成功 True，失败 False。
-
-    CancelledError 必须传播（R2）；剪贴板 service 无论成败都从页面移除。
-    """
-
-    page = _get_page()
-    if page is None:
-        return None
-    clipboard = ft.Clipboard()
-    page.services.append(clipboard)
-    try:
-        await clipboard.set(text)
-    except asyncio.CancelledError:
-        raise
-    except Exception:
-        return False
-    finally:
-        try:
-            page.services.remove(clipboard)
-        except ValueError:
-            pass
-    return True
-
-
-async def _copy_brief_and_toast(text: str) -> None:
-    """写入摘要文本并按结果给成功/失败 toast（不写库、不自动分享）。"""
-
-    result = await _write_clipboard_text(text)
-    if result is None:
-        return
-    page = _get_page()
-    if page is None:
-        return
-    if result:
-        page.toast.show(I18n.get("agent_research_artifact_brief_copied"), "success")  # type: ignore[attr-defined]  # [reason: page.toast 由 application.py 动态挂载, ft.Page 存根未声明]
-    else:
-        page.toast.show(I18n.get("agent_research_artifact_brief_copy_failed"), "error")  # type: ignore[attr-defined]  # [reason: page.toast 由 application.py 动态挂载, ft.Page 存根未声明]
-
-
-def _queue_brief_copy(text: str) -> None:
-    """事件处理器内只调度任务（R16：不在事件循环线程做同步阻塞操作）。"""
-
-    page = _get_page()
-    if page is not None:
-        page.run_task(_copy_brief_and_toast, text)
-
-
 def _publish_navigation(message: str) -> None:
     """发送业务页定位消息（仅定位：不重跑、不预填、不自动保存）。"""
 
@@ -241,7 +194,12 @@ def _publish_navigation(message: str) -> None:
 
 
 def _brief_action_button(
-    label_key: str, icon: str, tooltip_key: str, on_click: Callable[[ft.ControlEvent], None]
+    label_key: str,
+    icon: str,
+    tooltip_key: str,
+    on_click: Callable[[ft.ControlEvent], None] | None = None,
+    *,
+    action: ft.ClientAction | None = None,
 ) -> ft.TextButton:
     """成果卡动作按钮（颜色/字号统一走 AppStyles/AppColors，R23）。"""
 
@@ -251,6 +209,7 @@ def _brief_action_button(
         tooltip=I18n.get(tooltip_key),
         style=ft.ButtonStyle(color=AppColors.PRIMARY),
         on_click=on_click,
+        action=action,
     )
 
 
@@ -261,7 +220,8 @@ def build_artifact_origin_actions(
     """成果卡动作行：复制摘要/条件 / 回原报告 / 查看当前个股 / 打开关注列表 / 打开选股方案。
 
     全部为只读定位或复制：不重跑筛选/回测、不预填参数、不自动关注/保存方案，
-    也不显示未发生的成功提示。
+    也不显示未发生的成功提示。摘要文本在渲染期已确定，复制经客户端动作完成，
+    不产生 Python 往返。
     """
 
     buttons: list[ft.TextButton] = [
@@ -269,7 +229,7 @@ def build_artifact_origin_actions(
             "agent_research_artifact_brief_copy",
             ft.Icons.CONTENT_COPY,
             "agent_research_artifact_brief_copy_hint",
-            lambda _e: _queue_brief_copy("\n".join(artifact_brief_lines(origin, artifact))),
+            action=ft.CopyToClipboard("\n".join(artifact_brief_lines(origin, artifact))),
         )
     ]
     report_tab = origin_report_navigate(origin)
@@ -707,25 +667,18 @@ def build_artifacts_section(
         text = on_copy_artifacts()
         if text is None:
             return  # VM 已给出拒绝原因（空选择/未载入/已清理/分批未读完）
-        page = _get_page()
-        if page is None:
+        services = get_app_services()
+        if services is None:
             # 无渲染上下文（单元测试）不冒充「已复制」：只保留 VM 的正文就绪事实。
             return
-        clipboard = ft.Clipboard()
-        page.services.append(clipboard)
         try:
-            await clipboard.set(text)
+            await services.clipboard.set(text)
         except asyncio.CancelledError:
             raise
         except Exception:
             if on_artifact_copy_failed is not None:
                 on_artifact_copy_failed()
             return
-        finally:
-            try:
-                page.services.remove(clipboard)
-            except ValueError:
-                pass
         if on_artifact_copy_done is not None:
             on_artifact_copy_done()
 

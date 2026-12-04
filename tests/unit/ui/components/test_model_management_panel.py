@@ -1161,25 +1161,6 @@ class TestGetPage:
         assert panel_module._get_page() is page
 
 
-class TestSyncFilePickerService:
-    def test_detach_removes_existing_picker(self):
-        page = MagicMock(name="page")
-        page.services = [MagicMock(), "picker"]
-        panel_module._sync_file_picker_service(page, "picker", attach=False)
-        assert "picker" not in page.services
-
-    def test_attach_skips_when_already_registered(self):
-        page = MagicMock(name="page")
-        picker = object()
-        page.services = [picker]
-        panel_module._sync_file_picker_service(page, picker, attach=True)
-        assert page.services == [picker]
-
-    def test_noop_when_page_or_picker_none(self):
-        panel_module._sync_file_picker_service(None, object(), attach=True)
-        panel_module._sync_file_picker_service(MagicMock(name="page"), None, attach=False)
-
-
 class TestExportCsvFailurePaths:
     @pytest.mark.asyncio
     async def test_export_cancelled_propagates(self):
@@ -1323,12 +1304,9 @@ class TestModelManagementPanelRuntime:
         assert isinstance(current_page, ft.Column)
         assert current_page.scroll == ft.ScrollMode.AUTO
 
-    def test_file_picker_effect_runs_on_mount_only(self, monkeypatch: pytest.MonkeyPatch):
-        """FilePicker 服务只在挂载注册一次：重渲染不得 cleanup+setup 抖动服务。"""
+    def test_file_picker_reuses_page_shared_service(self, monkeypatch: pytest.MonkeyPatch):
+        """FilePicker 为页面级共享实例：重渲染不新增/移除服务（无手动挂载）。"""
         page = FakePage()
-        sync = MagicMock()
-        monkeypatch.setattr(panel_module, "_get_page", lambda: page)
-        monkeypatch.setattr(panel_module, "_sync_file_picker_service", sync)
         component = make_component(
             panel_module.ModelManagementPanel,
             connections_vm=ModelConnectionsViewModel(MagicMock()),
@@ -1338,12 +1316,10 @@ class TestModelManagementPanelRuntime:
             compact=False,
         )
         run_mount_effects(component, page=page)
-        # 仅挂载期 attach 一次
-        assert sync.call_count == 1
-        assert sync.call_args.args[2] is True
+        pickers = [s for s in page.services if isinstance(s, ft.FilePicker)]
+        assert len(pickers) == 1
         run_render_effects(component)
-        # dependencies=[] → 重渲染不再 cleanup(False)+setup(True)
-        assert sync.call_count == 1
+        assert [s for s in page.services if isinstance(s, ft.FilePicker)] == pickers
 
     def test_tab_switch_rerenders_selected_page(self, monkeypatch: pytest.MonkeyPatch):
         """on_change 驱动 set_selected_tab 重渲染：单页条件切换、无 TabBarView。"""
