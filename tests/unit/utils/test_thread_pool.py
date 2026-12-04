@@ -823,3 +823,156 @@ class TestThreadPoolManagerRunAsyncCancelSemantics:
                 break
             await asyncio.sleep(0.05)
         assert result_box.get("value") == "worker-completed-after-await-cancel"
+
+
+def _all_pools_shutdown(pools: list[ThreadPoolExecutor], timeout: float = 5.0) -> bool:
+    """等待给定线程池全部进入 shutdown 状态（后台关闭线程可能异步执行）。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if all(pool._shutdown for pool in pools):
+            return True
+        time.sleep(0.01)
+    return False
+
+
+class _RaceShutdownEvent(threading.Event):
+    """D01-09 测试夹具：在 reload 的第二次 is_set 检查处注入一次并发 shutdown。
+
+    reload_config/shutdown 只用到 `_shutdown_event` 的 `is_set`/`set`，故可继承
+    threading.Event 并覆写 is_set，确定性复刻「检查通过后、swap 前并发停机」的 TOCTOU 时序。
+    """
+
+    def __init__(self, manager: ThreadPoolManager):
+        super().__init__()
+        self._manager = manager
+        self.owner: int | None = None
+        self._owner_checks = 0
+        self.shutdown_thread: threading.Thread | None = None
+
+    def is_set(self) -> bool:
+        if self.owner is not None and threading.get_ident() == self.owner:
+            self._owner_checks += 1
+            if self._owner_checks == 2:
+                self.shutdown_thread = threading.Thread(
+                    target=self._manager.shutdown,
+                    kwargs={"wait": False},
+                )
+                self.shutdown_thread.start()
+                # 无锁实现下 shutdown 会在此窗口内完成置位+摘除；有锁实现下它阻塞在
+                # _pool_lock，join 超时后由 reload 继续完成交换，随后 shutdown 再摘除新池。
+                self.shutdown_thread.join(timeout=0.2)
+                # 强制「检查已通过」：模拟竞态中 reload 仍看到未停机。
+                return False
+        return super().is_set()
+
+    def real_is_set(self) -> bool:
+        """绕过 owner 注入逻辑读取真实状态（供断言使用）。"""
+        return super().is_set()
+
+
+class TestThreadPoolManagerPoolLockInterleaving:
+    """D01-09: reload_config 与 shutdown 的池引用交换/摘除必须互斥（无永久泄漏）。"""
+
+    @patch("utils.thread_pool.ConfigHandler")
+    def test_shutdown_between_recheck_and_swap_no_pool_leak(self, mock_ch):
+        """re-check 通过后、swap 前并发 shutdown：新池不得写回已停机实例。"""
+        mock_ch.get_max_io_workers.return_value = 2
+        mock_ch.get_max_cpu_workers.return_value = 2
+        ThreadPoolManager._reset_singleton()
+        tpm = ThreadPoolManager()
+        assert tpm._io_pool is not None
+        assert tpm._cpu_pool is not None
+
+        created: list[ThreadPoolExecutor] = [tpm._io_pool, tpm._cpu_pool]
+        created_lock = threading.Lock()
+        real_init = ThreadPoolExecutor.__init__
+
+        def tracking_init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            with created_lock:
+                created.append(self)
+
+        fake_event = _RaceShutdownEvent(tpm)
+        tpm._shutdown_event = fake_event
+        errors: list[BaseException] = []
+
+        def do_reload():
+            fake_event.owner = threading.get_ident()
+            try:
+                with patch.object(ThreadPoolExecutor, "__init__", tracking_init):
+                    tpm.reload_config()
+            except BaseException as exc:
+                errors.append(exc)
+
+        try:
+            reload_thread = threading.Thread(target=do_reload)
+            reload_thread.start()
+            reload_thread.join(timeout=10)
+            assert not reload_thread.is_alive(), "reload_config 未在超时内返回"
+            assert not errors, errors
+
+            shutdown_thread = fake_event.shutdown_thread
+            assert shutdown_thread is not None, "未注入并发 shutdown"
+            shutdown_thread.join(timeout=10)
+            assert not shutdown_thread.is_alive(), "并发 shutdown 未在超时内返回"
+
+            assert fake_event.real_is_set()
+            assert tpm._io_pool is None
+            assert tpm._cpu_pool is None
+            assert _all_pools_shutdown(created), "存在未被 shutdown 的线程池（泄漏）"
+        finally:
+            tpm.shutdown(wait=False)
+            ThreadPoolManager._reset_singleton()
+            for pool in created:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+    @patch("utils.thread_pool.ConfigHandler")
+    def test_concurrent_reloads_do_not_lose_new_pools(self, mock_ch):
+        """并发 reload 串行交换：被覆盖的中间池必须全部被关闭，不永久泄漏。"""
+        mock_ch.get_max_io_workers.return_value = 3
+        mock_ch.get_max_cpu_workers.return_value = 2
+        ThreadPoolManager._reset_singleton()
+        tpm = ThreadPoolManager()
+        assert tpm._io_pool is not None
+        assert tpm._cpu_pool is not None
+
+        created: list[ThreadPoolExecutor] = [tpm._io_pool, tpm._cpu_pool]
+        created_lock = threading.Lock()
+        real_init = ThreadPoolExecutor.__init__
+
+        def tracking_init(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            with created_lock:
+                created.append(self)
+
+        workers = 4
+        barrier = threading.Barrier(workers)
+        errors: list[BaseException] = []
+
+        def do_reload():
+            try:
+                barrier.wait(timeout=10)
+                tpm.reload_config()
+            except BaseException as exc:
+                errors.append(exc)
+
+        try:
+            with patch.object(ThreadPoolExecutor, "__init__", tracking_init):
+                threads = [threading.Thread(target=do_reload) for _ in range(workers)]
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=10)
+
+            assert all(not thread.is_alive() for thread in threads), "reload_config 未在超时内返回"
+            assert not errors, errors
+            assert len(created) == 2 + 2 * workers
+
+            current = {id(tpm._io_pool), id(tpm._cpu_pool)}
+            displaced = [pool for pool in created if id(pool) not in current]
+            assert _all_pools_shutdown(displaced), "并发 reload 互相覆盖导致线程池泄漏"
+        finally:
+            tpm.shutdown(wait=False)
+            ThreadPoolManager._reset_singleton()
+            for pool in created:
+                pool.shutdown(wait=False, cancel_futures=True)
