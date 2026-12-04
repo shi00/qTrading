@@ -28,6 +28,7 @@ import datetime
 import json
 import logging
 import math
+import re
 import threading
 from datetime import date, timedelta
 from typing import Any
@@ -156,6 +157,10 @@ def _ensure_dataframe(result, source: str = "") -> pd.DataFrame | None:
     return None
 
 
+# D03-10：允许可选的 1~3 位毫秒后缀（新浪部分源返回 `.000` 等），解析时截取前 19 位。
+_NEWS_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,3})?$")
+
+
 def _parse_news_time(raw: str | None, *, day_only: bool = False) -> datetime.datetime | None:
     """把公历时间字符串解析为存库格式：CST 本地化后转 UTC tz-naive（参考 CLS 时间戳/DB 存储口径）。
 
@@ -167,11 +172,11 @@ def _parse_news_time(raw: str | None, *, day_only: bool = False) -> datetime.dat
     if not raw_text:
         return None
     text = f"{raw_text} 00:00:00" if day_only and len(raw_text) <= 10 else raw_text
+    # D03-10：先按正则校验整体格式（含可选毫秒），再截取秒级前缀解析；带毫秒不得整条丢弃。
+    if not _NEWS_TIME_RE.match(text):
+        return None
     try:
-        if len(text) >= 19 and len(text) <= 23:
-            parsed = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007  巨潮发布时间为 CST 本地时间文本，无时区字面量；下方 to_utc_for_db 按 CST 归属
-        else:
-            return None
+        parsed = datetime.datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007  巨潮发布时间为 CST 本地时间文本，无时区字面量；下方 to_utc_for_db 按 CST 归属
     except ValueError:
         return None
     # 无 tz 的巨潮时间为 CST 本地时间 → 本地化后转 UTC naive 存库
@@ -384,6 +389,10 @@ async def _fetch_sina_7x24_fallback(limit: int | None = 20, page: int = 1) -> li
                 page=page,
                 page_size=limit if limit is not None else sina_7x24.DEFAULT_PAGE_SIZE,
             )
+        # D03-10：HTTP 200 也可能是拦截页 / 错误 JSON；包络非法必须走异常路径递增失败计数，
+        # 不得清零熔断器（合法空 feed 由 has_expected_envelope 判为 True，正常闭合）。
+        if not sina_7x24.has_expected_envelope(payload):
+            raise ValueError("Sina 7x24 response missing expected envelope")
         docs, _page_info = sina_7x24.parse_feed_payload(payload)
 
         # 请求成功，闭合熔断器并清空计数（F5-P1: 锁内重置，锁外记日志）
@@ -903,6 +912,8 @@ class NewsFetcher:
             proxy_cfg = ProxyManager.get_httpx_proxy_kwargs("stock.finance.sina.com.cn")
             async with httpx.AsyncClient(timeout=10, **proxy_cfg) as client:
                 resp = await client.get(url, params=params, headers=headers)
+                # D03-10：HTTP 5xx/429 等必须抛错触发外层指数退避重试，不得当成空数据短路。
+                resp.raise_for_status()
                 content = resp.text
 
                 start = content.find("(")
@@ -918,14 +929,16 @@ class NewsFetcher:
                             # F5-P1: 锁内递增，锁外无 IO
                             with _SINA_STATE_LOCK:
                                 _SINA_CONSECUTIVE_EMPTY["us_api"] += 1
-                            return []
+                            # D03-10：结构非法返回 None（触发重试），区别于合法空列表。
+                            return None
                         result = data.get("data", [])
                         if not isinstance(result, list):
                             logger.warning("[News] Sina US API 'data' field is not a list, skipping")
                             # F5-P1: 锁内递增
                             with _SINA_STATE_LOCK:
                                 _SINA_CONSECUTIVE_EMPTY["us_api"] += 1
-                            return []
+                            # D03-10：结构非法返回 None（触发重试）。
+                            return None
                         if result:
                             # F5-P1: 锁内重置
                             with _SINA_STATE_LOCK:
@@ -953,14 +966,16 @@ class NewsFetcher:
                             "[News] Failed to decode JSON from Sina US API (consecutive: %d)",
                             count,
                         )
-                        return []
+                        # D03-10：JSONP 截断/解析失败返回 None（触发重试），不得伪装成空数据。
+                        return None
             # F5-P1: read-modify-write 同临界区，logger 移出锁外
             with _SINA_STATE_LOCK:
                 _SINA_CONSECUTIVE_EMPTY["us_api"] += 1
                 count = _SINA_CONSECUTIVE_EMPTY["us_api"]
             log_fn = logger.error if count >= _SINA_EMPTY_THRESHOLD else logger.warning
             log_fn("[News] Sina US API JSONP structure invalid (consecutive: %d)", count)
-            return []
+            # D03-10：JSONP 包络缺失返回 None（触发重试）。
+            return None
 
         data_list = None
         last_error = None
