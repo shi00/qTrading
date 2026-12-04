@@ -3,8 +3,9 @@
 变更要点（Phase 3.2.7）：
 - 旧命令式 ``ft.AlertDialog`` 子类 → ``@ft.component def StockDetailDialog(...)``
 - ``use_state(open)`` 控制 dialog 显隐，``ft.use_dialog`` 自动挂载/卸载到 page overlay
-- i18n 通过 ``ft.use_state(get_observable_state)`` 自动重渲染
-- K 线图通过 ``use_effect`` 异步加载，``chart_content`` state 驱动渲染
+- i18n/theme 通过 ``ft.use_state(*.get_observable_state)`` 自动重渲染
+- K 线图通过 ``use_effect`` 异步加载纯数据状态（``chart_state``），
+  ``use_memo`` 在渲染期按当前主题/i18n 生成控件树（切主题/语言即时生效）
 - 移除命令式生命周期回调、手动 update、``show_dialog``/``pop_dialog``、
   ``refresh_locale``、``update_data``
 - 实例方法转为模块级纯函数（``_format_val``/``_info_chip``/``_build_title``/``_build_content``/
@@ -13,6 +14,7 @@
   声明式重写后改为父组件 state 驱动）
 """
 
+import dataclasses
 import datetime
 import json
 import logging
@@ -24,7 +26,7 @@ import flet as ft
 import flet_charts as fch
 
 from ui.components._markdown_safe import safe_open_url
-from ui.components.chart_utils import generate_kline_chart_data
+from ui.components.chart_utils import KlineChartData, generate_kline_chart_data
 from ui.components.flet_type_helpers import safe_on_click
 from ui.components.news_insight_panel import NewsInsightPanel
 from ui.components.risk_disclaimer import build_risk_disclaimer
@@ -47,6 +49,11 @@ from strategies.attribution import FilterCondition, RankAttribution, attribution
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
+
+# K 线图状态：status + payload 纯数据（View = f(state)，控件树不入 state）。
+ChartStatus = typing.Literal["loading", "empty", "ready", "error"]
+ChartPayload = KlineChartData | str | None
+ChartState = tuple[ChartStatus, ChartPayload]
 
 # 单位换算与数值格式化统一由 ui/components/unit_format.py 承载（CRITICAL-02：
 # 结果表与详情框共用同一「列 → 原始单位 → 展示单位」元数据，杜绝两套口径）。
@@ -491,13 +498,13 @@ def _build_title(stock_data: dict) -> ft.Row:
     )
 
 
-def _initial_chart_content() -> ft.Control:
-    """K 线图初始占位（加载中）。"""
+def _chart_loading_content(text_key: str) -> ft.Control:
+    """K 线图加载中占位（文案 key 在渲染期解析，locale 切换即时生效）。"""
     return ft.Column(
         [
             ft.ProgressRing(),
             ft.Text(
-                I18n.get("detail_loading_chart"),
+                I18n.get(text_key),
                 size=AppStyles.FONT_SIZE_BODY_SM,
                 color=AppColors.TEXT_SECONDARY,
             ),
@@ -505,6 +512,126 @@ def _initial_chart_content() -> ft.Control:
         alignment=ft.MainAxisAlignment.CENTER,
         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
     )
+
+
+def _initial_chart_content() -> ft.Control:
+    """K 线图初始占位（加载中）。"""
+    return _chart_loading_content("detail_loading_chart")
+
+
+def _initial_chart_state() -> ChartState:
+    """K 线图初始状态（纯数据，控件树在渲染期由 ``_render_chart_state`` 生成）。"""
+    return ("loading", None)
+
+
+def _build_chart_legend() -> ft.Control:
+    """P3-15 色盲友好: K 线图例文字标注涨/跌, 不依赖颜色区分（渲染期取色/文案）。"""
+    return ft.Row(
+        [
+            ft.Icon(ft.Icons.CIRCLE, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.UP_RED),
+            ft.Text(
+                I18n.get("detail_kline_rise"),
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.TEXT_SECONDARY,
+            ),
+            ft.Container(width=AppStyles.SPACING_MD),
+            ft.Icon(ft.Icons.CIRCLE, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.DOWN_GREEN),
+            ft.Text(
+                I18n.get("detail_kline_fall"),
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.TEXT_SECONDARY,
+            ),
+        ],
+        alignment=ft.MainAxisAlignment.CENTER,
+        spacing=AppStyles.SPACING_XS,
+    )
+
+
+def _themed_volume_groups(chart_data: KlineChartData) -> list[fch.BarChartGroup]:
+    """按当前主题 token 重建成交量柱。
+
+    ``generate_kline_chart_data`` 在生成时把 ``AppColors.UP_RED`` / ``DOWN_GREEN``
+    烘焙进 ``BarChartRod.color``，切主题后需按涨跌方向重新着色（P2-05）。
+    """
+    groups: list[fch.BarChartGroup] = []
+    for group, spot in zip(chart_data.volume_groups, chart_data.spots, strict=False):
+        color = AppColors.UP_RED if spot.close >= spot.open else AppColors.DOWN_GREEN
+        groups.append(
+            dataclasses.replace(
+                group,
+                rods=[dataclasses.replace(rod, color=color) for rod in group.rods],
+            )
+        )
+    return groups
+
+
+def _build_chart_controls(chart_data: KlineChartData) -> ft.Control:
+    """由纯数据构建 K 线主图 + 成交量副图 + 图例 + 复权标注（渲染期执行）。"""
+    chart_controls: list[ft.Control] = [
+        fch.CandlestickChart(
+            spots=chart_data.spots,
+            interactive=True,
+            min_x=chart_data.min_x,
+            max_x=chart_data.max_x,
+            min_y=chart_data.min_y,
+            max_y=chart_data.max_y,
+            bottom_axis=fch.ChartAxis(labels=chart_data.date_labels),
+            tooltip=fch.CandlestickChartTooltip(max_width=200),
+            expand=2,
+        ),
+    ]
+
+    # 成交量副图（仅有量数据时显示）
+    volume_groups = _themed_volume_groups(chart_data)
+    if volume_groups:
+        chart_controls.append(
+            fch.BarChart(
+                groups=volume_groups,
+                interactive=True,
+                min_y=0,
+                max_y=chart_data.max_volume * 1.1,
+                bottom_axis=fch.ChartAxis(labels=chart_data.date_labels),
+                expand=True,
+            )
+        )
+
+    chart_controls.append(_build_chart_legend())
+
+    # D5-01: 复权口径显式标注——adj_factor 缺失/异常时不得冒充前复权（R21）。
+    adjustment_key = "detail_kline_qfq" if chart_data.adjustment == "qfq" else "detail_kline_unadjusted_missing_adj"
+    chart_controls.append(
+        ft.Text(
+            I18n.get(adjustment_key),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_SECONDARY,
+        )
+    )
+
+    return ft.Column(
+        chart_controls,
+        expand=True,
+        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+
+
+def _render_chart_state(state: ChartState) -> ft.Control:
+    """把 K 线纯数据状态渲染为控件树（每帧按当前主题/i18n 生成）。"""
+    status, payload = state
+    if status == "loading":
+        return _chart_loading_content(payload if isinstance(payload, str) else "detail_loading_chart")
+    if status == "empty":
+        return ft.Text(
+            I18n.get(payload if isinstance(payload, str) else "detail_no_history"),
+            color=AppColors.TEXT_HINT,
+        )
+    if status == "error":
+        return ft.Text(
+            I18n.get(payload if isinstance(payload, str) else "detail_err_chart_unknown"),
+            color=AppColors.ERROR,
+        )
+    if isinstance(payload, KlineChartData):
+        return _build_chart_controls(payload)
+    return _chart_loading_content("detail_loading_chart")
 
 
 def _dialog_size(page: ft.Page | None) -> tuple[int, int]:
@@ -813,48 +940,32 @@ async def _load_chart_async(
     data_processor,
     stock_data: dict,
     ts_code: str,
-    set_chart_content: Callable[[ft.Control], None],
+    set_chart_state: Callable[[ChartState], None],
     is_valid: Callable[[], bool],
 ) -> None:
-    """异步加载 K 线图并通过 set_chart_content 更新状态。
+    """异步加载 K 线纯数据并通过 ``set_chart_state`` 更新状态。
 
-    纯逻辑函数（接收 set_chart_content 回调），可独立单测。
+    纯逻辑函数（接收 ``set_chart_state`` 回调），可独立单测。
+    state 仅含 ``(status, payload)`` 纯数据，控件树由 ``_render_chart_state``
+    在渲染期按当前主题/i18n 生成，避免切换主题/语言后停留旧控件（P2-05）。
     ``is_valid`` 为代次校验回调：每次写入前及 ``await`` 耗时点后调用，
     返回 False 时跳过写入，使弹窗关闭 / 股票切换 / 组件卸载后的迟到结果失效，
     避免更新已卸载组件（F05）。
     CancelledError（BaseException）不被 ``except Exception`` 捕获，自动传播（R2）。
     """
 
-    def _commit(control: ft.Control) -> None:
+    def _commit(status: ChartStatus, payload: ChartPayload = None) -> None:
         """仅在代次仍有效时提交图表状态写入（失效则丢弃迟到结果）。"""
         if is_valid():
-            set_chart_content(control)
+            set_chart_state((status, payload))
 
     if not data_processor:
-        _commit(
-            ft.Text(
-                I18n.get("detail_err_no_processor"),
-                color=AppColors.ERROR,
-            )
-        )
+        _commit("error", "detail_err_no_processor")
         return
 
     try:
         # 显示加载中
-        _commit(
-            ft.Column(
-                [
-                    ft.ProgressRing(),
-                    ft.Text(
-                        I18n.get("detail_loading_history"),
-                        size=AppStyles.FONT_SIZE_BODY_SM,
-                        color=AppColors.TEXT_SECONDARY,
-                    ),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            )
-        )
+        _commit("loading", "detail_loading_history")
 
         # 拉取历史数据（365 天）
         df = await data_processor.get_stock_history(ts_code, days=365)
@@ -864,12 +975,7 @@ async def _load_chart_async(
             return
 
         if df.empty:
-            _commit(
-                ft.Text(
-                    I18n.get("detail_no_history"),
-                    color=AppColors.TEXT_HINT,
-                )
-            )
+            _commit("empty", "detail_no_history")
             return
 
         # 确保 vol 列存在
@@ -880,91 +986,14 @@ async def _load_chart_async(
 
         # 数据转换为 flet-charts 原生数据结构（纯内存操作，无需 ThreadPoolManager）
         chart_data = generate_kline_chart_data(df, title=chart_title)
-
-        # 构建 K 线主图 + 成交量副图
-        chart_controls: list[ft.Control] = [
-            fch.CandlestickChart(
-                spots=chart_data.spots,
-                interactive=True,
-                min_x=chart_data.min_x,
-                max_x=chart_data.max_x,
-                min_y=chart_data.min_y,
-                max_y=chart_data.max_y,
-                bottom_axis=fch.ChartAxis(labels=chart_data.date_labels),
-                tooltip=fch.CandlestickChartTooltip(max_width=200),
-                expand=2,
-            ),
-        ]
-
-        # 成交量副图（仅有量数据时显示）
-        if chart_data.volume_groups:
-            chart_controls.append(
-                fch.BarChart(
-                    groups=chart_data.volume_groups,
-                    interactive=True,
-                    min_y=0,
-                    max_y=chart_data.max_volume * 1.1,
-                    bottom_axis=fch.ChartAxis(labels=chart_data.date_labels),
-                    expand=True,
-                )
-            )
-
-        # P3-15 色盲友好: K 线图例文字标注涨/跌, 不依赖颜色区分
-        chart_controls.append(
-            ft.Row(
-                [
-                    ft.Icon(ft.Icons.CIRCLE, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.UP_RED),
-                    ft.Text(
-                        I18n.get("detail_kline_rise"),
-                        size=AppStyles.FONT_SIZE_BODY_SM,
-                        color=AppColors.TEXT_SECONDARY,
-                    ),
-                    ft.Container(width=AppStyles.SPACING_MD),
-                    ft.Icon(ft.Icons.CIRCLE, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.DOWN_GREEN),
-                    ft.Text(
-                        I18n.get("detail_kline_fall"),
-                        size=AppStyles.FONT_SIZE_BODY_SM,
-                        color=AppColors.TEXT_SECONDARY,
-                    ),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=AppStyles.SPACING_XS,
-            )
-        )
-
-        # D5-01: 复权口径显式标注——adj_factor 缺失/异常时不得冒充前复权（R21）。
-        adjustment_label = (
-            I18n.get("detail_kline_qfq")
-            if chart_data.adjustment == "qfq"
-            else I18n.get("detail_kline_unadjusted_missing_adj")
-        )
-        chart_controls.append(
-            ft.Text(
-                adjustment_label,
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_SECONDARY,
-            )
-        )
-
-        _commit(
-            ft.Column(
-                chart_controls,
-                expand=True,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            )
-        )
+        _commit("ready", chart_data)
 
     except Exception as e:
-        from utils.error_classifier import classify_error, get_error_message
+        from utils.error_classifier import classify_error
 
         logger.error("Error loading chart: %s", DataSanitizer.sanitize_error(e), exc_info=True)
         error_info = classify_error(e, context="chart")
-        _commit(
-            ft.Text(
-                get_error_message(error_info),
-                color=AppColors.ERROR,
-            )
-        )
+        _commit("error", error_info.get("message_key", "detail_err_chart_unknown"))
 
 
 @ft.component
@@ -990,8 +1019,9 @@ def StockDetailDialog(
 
     CLAUDE.md §3.2 MVVM + §3.3 声明式范式 + Phase 3.0.2 spike 模式：
     - ``use_state(open)`` 控制 dialog 显隐，``ft.use_dialog`` 自动挂载/卸载到 page overlay
-    - i18n 通过 ``ft.use_state(get_observable_state)`` 自动重渲染
-    - K 线图通过 ``use_effect`` 异步加载，``chart_content`` state 驱动渲染
+    - i18n / theme 通过 ``ft.use_state(*.get_observable_state)`` 自动重渲染
+    - K 线图通过 ``use_effect`` 异步加载纯数据状态，``use_memo`` 按当前
+      主题/i18n 在渲染期生成控件树（切主题/语言即时生效）
     - 无 ``did_mount``/``will_unmount``/手动 update/``show_dialog``/``pop_dialog``
 
     Args:
@@ -1016,16 +1046,15 @@ def StockDetailDialog(
         context_note: 标题下方提示条文案（如「当前资料」标注）；None 时不渲染
             （既有调用点零变化）。
     """
-    # --- i18n 订阅（locale 切换自动重渲染）---
-    ft.use_state(get_observable_state)
-    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
-    ft.use_state(AppColors.get_observable_state)
+    # --- i18n / theme 订阅（locale 或主题切换自动重渲染）---
+    i18n_state, _ = ft.use_state(get_observable_state)
+    theme_state, _ = ft.use_state(AppColors.get_observable_state)
 
     # --- dialog 显隐 state（从 prop 初始化）---
     open_, set_open = ft.use_state(open_state)
 
-    # --- K 线图加载状态 ---
-    chart_content, set_chart_content = ft.use_state(_initial_chart_content)
+    # --- K 线图加载状态（纯数据，控件树在渲染期生成）---
+    chart_state, set_chart_state = ft.use_state(_initial_chart_state)
 
     data = stock_data or {}
 
@@ -1058,7 +1087,7 @@ def StockDetailDialog(
             data_processor,
             data,
             ts_code,
-            set_chart_content,
+            set_chart_state,
             _is_valid,
         )
 
@@ -1114,6 +1143,12 @@ def StockDetailDialog(
         SentimentBar(sentiment_state=sentiment_state, on_select_day=sentiment_on_select_day)
         if sentiment_state is not None
         else None
+    )
+
+    # --- K 线控件按图表状态 + 当前主题/i18n 渲染（切主题/语言重建，其余渲染命中缓存）---
+    chart_content = ft.use_memo(
+        lambda: _render_chart_state(chart_state),
+        dependencies=[chart_state, theme_state.theme_name, i18n_state.locale],
     )
 
     # --- 条件渲染 dialog + use_dialog 自动挂载/卸载 ---
