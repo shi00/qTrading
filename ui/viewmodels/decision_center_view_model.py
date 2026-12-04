@@ -1055,12 +1055,7 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
             self._set_state(notice_key=NOTICE_EXPIRED, notice_params=())
             return
         binding = item.consent_binding
-        if (
-            binding is None
-            or item.node_id is None
-            or item.consent_state != "pending"
-            or binding.consent_revision != item.revision
-        ):
+        if binding is None or not self._consent_identity_matches(item, binding) or item.consent_state != "pending":
             # 载荷不可解码/身份不全/版本不一致：不猜状态、不提交（R21）。
             self._set_state(notice_key=NOTICE_CONSENT_UNKNOWN, notice_params=())
             return
@@ -1123,9 +1118,8 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
         binding = item.consent_binding
         if (
             binding is None
-            or item.node_id is None
+            or not self._consent_identity_matches(item, binding)
             or item.consent_state not in DATA_CONSENT_MUTABLE_STATES
-            or binding.consent_revision != item.revision
         ):
             self._set_state(notice_key=NOTICE_CONSENT_UNKNOWN, notice_params=())
             return
@@ -1167,6 +1161,18 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
             notice_params=(),
         )
         await self.refresh()
+
+    def _consent_identity_matches(self, item: DecisionItemView, binding: DataConsentBinding) -> bool:
+        """许可绑定与决定行身份/版本一致（不一致视为未知，不提交）。"""
+
+        return (
+            item.node_id is not None
+            and binding.consent_id == item.decision_id
+            and binding.user_scope == self._user_scope
+            and binding.execution_id == item.execution_id
+            and binding.round_id == (item.round_id or "")
+            and binding.consent_revision == item.revision
+        )
 
     def _consent_command_ref(self, item: DecisionItemView, *, action: str, expected_revision: int) -> CommandRef:
         """构造资料许可命令身份（同一决定/动作/版本稳定，重放查回原回执）。"""
