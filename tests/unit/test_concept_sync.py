@@ -1,5 +1,6 @@
 """Unit tests for concept sync strategies (AKShare + LimitList)."""
 
+import asyncio
 import contextlib
 
 import pandas as pd
@@ -292,13 +293,17 @@ class TestAKShareConceptSync:
     async def test_cancel_returns_cancelled(self):
         ctx = _make_ctx()
         ctx.cache.stock_dao.overwrite_em_concepts = AsyncMock(return_value=0)
+        # D03-08 / D2-08：宿主取消经 context.cancel_event 注入。_run_impl 入口会复位
+        # 实例级 _cancelled（避免实例复用后永久 cancelled），故预调用 cancel() 不再
+        # 作为跨轮次取消通道。
+        ctx.cancel_event = asyncio.Event()
+        ctx.cancel_event.set()
 
         client = AkshareConceptClient()
         client.get_concept_list = AsyncMock(return_value=_make_concept_list_df())
         client.get_concept_constituents = AsyncMock(return_value=_make_constituents_df())
 
         strategy = AKShareConceptSyncStrategy(ctx)
-        strategy.cancel()
         result = await strategy.run()
 
         assert result.status == SyncStatus.CANCELLED.value

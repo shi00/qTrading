@@ -727,7 +727,11 @@ class TestHolderSyncPledgeDetail:
 
     @pytest.mark.asyncio
     async def test_partial_day_failure_continues(self):
-        """单日 API 失败不中断整批：其余日期数据仍保存（逐条错误隔离，对齐 top10/members）。"""
+        """单日 API 失败不中断整批：其余日期数据仍保存，但不推进成功水位。
+
+        D03-08：90 天窗口内任一日失败即存在缺口，已抓分片继续落库（UPSERT 幂等），
+        但返回 (-1, None) 让 _run_impl 记失败、不推进 pledge_detail 水位（R21/R22）。
+        """
         good_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": [datetime.date(2024, 6, 28)]})
         ctx = self._make_ctx_with_trade_dates([datetime.date(2024, 6, 27), datetime.date(2024, 6, 28)])
         ctx.api.get_pledge_detail = AsyncMock(side_effect=[Exception("day1 down"), good_df])
@@ -736,9 +740,10 @@ class TestHolderSyncPledgeDetail:
 
         count, date = await strategy._sync_pledge_detail()
 
-        assert count == 1
-        assert date == datetime.date(2024, 6, 30)
+        assert count == -1
+        assert date is None
         assert ctx.api.get_pledge_detail.await_count == 2
+        # 已抓分片仍落库，等待下次重跑补齐失败日。
         ctx.cache.save_pledge_detail.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -812,6 +817,32 @@ class TestHolderSyncPledgeDetail:
         count, date = await strategy._sync_pledge_detail()
         assert count == -1
         assert date is None
+
+    @pytest.mark.asyncio
+    async def test_host_cancel_mid_batch_saves_partial_without_watermark(self):
+        """D03-08：仅置位 context.cancel_event（不调 cancel()）也须中途中止。
+
+        第 1 天抓取成功后宿主信号置位：第 2 天不再发请求，已抓分片落库，但返回
+        (-1, None) 不推进 pledge_detail 成功水位。
+        """
+        ctx = self._make_ctx_with_trade_dates([datetime.date(2024, 6, 27), datetime.date(2024, 6, 28)])
+        ctx.cancel_event = asyncio.Event()
+        good_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": [datetime.date(2024, 6, 27)]})
+
+        async def _fetch_then_cancel(ann_date):
+            ctx.cancel_event.set()
+            return good_df
+
+        ctx.api.get_pledge_detail = AsyncMock(side_effect=_fetch_then_cancel)
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 30))
+
+        count, date = await strategy._sync_pledge_detail()
+
+        assert count == -1
+        assert date is None
+        assert ctx.api.get_pledge_detail.await_count == 1
+        ctx.cache.save_pledge_detail.assert_awaited_once()
 
 
 class TestHolderSyncSyncStkHoldernumber:

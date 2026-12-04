@@ -136,6 +136,14 @@ class AKShareConceptSyncStrategy(ISyncStrategy):
     )
     async def _run_impl(self, **kwargs: typing.Any) -> SyncResult:
         result = SyncResult()
+        # D2-08 / D03-08：先判宿主轮次 cancel_event 再复位实例级 _cancelled。
+        # DataProcessor 复用本策略实例；若不复位，上一轮取消会让后续普通 run 永久
+        # 处于 cancelled（P2 缺陷）。而若不先判宿主信号就复位，则会抹掉已生效的取消。
+        if self._host_cancelled():
+            result.status = SyncStatus.CANCELLED.value
+            logger.info("[AKShareConceptSync] Run | ⏹️ 轮次取消信号已置位，跳过本轮同步。")
+            return result
+        self._cancelled = False
         try:
             if self._check_cancelled(result):
                 return result
@@ -177,10 +185,13 @@ class AKShareConceptSyncStrategy(ISyncStrategy):
             # upgrade: 需要全量对账（库内 EM_ 板块集合 vs 当前板块列表 diff）时.
 
             async def sync_one_board(board_name: str, board_code: str) -> None:
-                if self._cancelled:
+                # D03-08：单个 board 抓取可能耗时数秒，且并发任务在 gather 阶段才真正
+                # 执行，构造循环里的 2s 轮询几乎不会覆盖到这里。必须在任务入口与重试
+                # 退避前直接读取宿主 context.cancel_event，才能「执行中」及时中止。
+                if self._cancelled or self._host_cancelled():
                     return
                 async with semaphore:
-                    if self._cancelled:
+                    if self._cancelled or self._host_cancelled():
                         return
                     for attempt in range(_AKSHARE_MAX_RETRIES):
                         try:
@@ -270,6 +281,9 @@ class AKShareConceptSyncStrategy(ISyncStrategy):
                                     attempt + 1,
                                     exc_info=True,
                                 )
+                                # D03-08：退避等待前先响应取消，避免取消后仍无谓 sleep 数秒。
+                                if self._cancelled or self._host_cancelled():
+                                    return
                                 await asyncio.sleep(delay)
                             else:
                                 failed_boards.append(f"{board_name}: {safe_error(e)}")

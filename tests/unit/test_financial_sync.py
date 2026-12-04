@@ -188,6 +188,34 @@ class TestFinancialSyncCancel:
             mock_evt.side_effect = RuntimeError("no event loop")
             strategy.cancel()
 
+    @pytest.mark.asyncio
+    async def test_cancel_requested_reads_host_event(self):
+        """D03-08：_cancel_requested() 同时响应 _shutdown_event 与宿主 cancel_event。"""
+        ctx = make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        strategy = FinancialSyncStrategy(ctx)
+
+        assert strategy._cancel_requested() is False
+        ctx.cancel_event.set()
+        assert strategy._cancel_requested() is True
+
+    @pytest.mark.asyncio
+    async def test_host_cancel_event_cancels_run_at_entry(self):
+        """D03-08：仅置位 context.cancel_event（不调用 cancel()）时入口即 cancelled。
+
+        验证 _run_impl 先判 _host_cancelled() 再 clear()，不会抹掉宿主取消信号后
+        继续发起取数请求。
+        """
+        ctx = make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        ctx.cancel_event.set()
+        strategy = FinancialSyncStrategy(ctx)
+
+        result = await strategy.run(force=True)
+
+        assert result.status == "cancelled"
+        ctx.cache.stock_dao.get_stock_basic.assert_not_awaited()
+
 
 class TestFinancialSyncGetEffectiveTradeDate:
     @pytest.mark.asyncio

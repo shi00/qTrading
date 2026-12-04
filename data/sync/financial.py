@@ -307,13 +307,17 @@ class FinancialSyncStrategy(ISyncStrategy):
         return ConfigHandler.get_sync_request_delay(is_heavy=is_heavy)
 
     def _cancel_requested(self) -> bool:
-        """协作取消信号（与循环内既有 2s 检查同一来源）。
+        """协作取消信号（本地 shutdown 事件 + 宿主轮次 cancel_event）。
 
         只读 ``_shutdown_event``：它在 ``_run_impl`` 开头 clear，并按事件循环隔离。
         不参与判定基类 ``_cancelled``——该标志在 cancel() 后不会复位（策略对象随
         DataProcessor 复用），纳入判定会让后续普通 run 永久 cancelled。
+
+        D03-08：宿主 ``initialize_system`` / ``stop()`` 仅向 ``context.cancel_event``
+        注入取消信号（不调用 ``cancel()``），故必须同时读取 ``_host_cancelled()``，
+        否则本策略完全无法响应宿主轮次取消。
         """
-        return self._shutdown_event.is_set()
+        return self._shutdown_event.is_set() or self._host_cancelled()
 
     def _mark_cancelled(self, result: SyncResult, stage: str) -> None:
         """把协作退出统一映射为 ``SyncResult(cancelled)``（ADR-0018 C14）。
@@ -386,6 +390,13 @@ class FinancialSyncStrategy(ISyncStrategy):
         Main entry point. Decides between Full vs Incremental sync.
         Note: Cancellation is handled via cancel() method called by DataProcessor.request_cancel()
         """
+        # D2-08 / D03-08：宿主轮次 cancel_event 已置位时直接以 cancelled 终态返回，
+        # 不得先 clear() 本地事件再继续（会抹掉已生效的取消，继续发起请求）。
+        if self._host_cancelled():
+            result = SyncResult()
+            result.status = SyncStatus.CANCELLED.value
+            logger.info("[FinancialSync] Run | ⏹️ 轮次取消信号已置位，跳过本轮同步。")
+            return result
         self._shutdown_event.clear()
         result = SyncResult()
 

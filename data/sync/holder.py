@@ -936,7 +936,7 @@ class HolderSyncStrategy(ISyncStrategy):
             today = await self._get_effective_trade_date()
             start_date = today - datetime.timedelta(days=90)
 
-            if self._cancelled:
+            if self._cancelled or self._host_cancelled():
                 logger.debug("[HolderSync] pledge_detail | Cancelled before API call.")
                 return -1, None
 
@@ -949,11 +949,17 @@ class HolderSyncStrategy(ISyncStrategy):
 
             frames: list[pd.DataFrame] = []
             # 对齐 _sync_pledge_stat 的 all_api_failed 模式：单日 API 失败不再让整批
-            # 直接 (-1, None)（与 _sync_top10_holders/_sync_members 的逐条错误隔离一致）；
-            # 仅当全部日期都失败时才上报失败等待重跑。
+            # 直接 (-1, None)（与 _sync_top10_holders/_sync_members 的逐条错误隔离一致）。
             all_api_failed = True
+            # D03-08：统计失败天数与中途取消。90 天窗口内任一日失败/取消都意味着存在
+            # 缺口；已抓分片仍落库（UPSERT 幂等、重跑收敛），但不得返回成功水位，否则
+            # _run_impl 会以 success 推进 pledge_detail 水位并永久漏掉该缺口
+            # （R21 缺失值伪装 / R22 水位不得跨洞推进）。
+            failed_days = 0
+            cancelled_mid_batch = False
             for day in trade_dates:
-                if self._cancelled:
+                if self._cancelled or self._host_cancelled():
+                    cancelled_mid_batch = True
                     break
                 try:
                     df = await self.context.api.get_pledge_detail(ann_date=day.strftime("%Y%m%d"))
@@ -972,6 +978,7 @@ class HolderSyncStrategy(ISyncStrategy):
                     )
                     if severity == "system":
                         raise
+                    failed_days += 1
                     continue
                 all_api_failed = False
                 if df is not None and not df.empty:
@@ -984,15 +991,35 @@ class HolderSyncStrategy(ISyncStrategy):
                         )
                     frames.append(df)
 
+            # 先落库已抓分片（UPSERT 幂等），再决定是否推进水位。
             if frames:
                 combined = pd.concat(frames, ignore_index=True)
                 await self.context.cache.save_pledge_detail(combined)
                 logger.debug(
-                    "[HolderSync] Table | pledge_detail ann_date %s~%s: %s records",
+                    "[HolderSync] Table | pledge_detail ann_date %s~%s: %s records（%s 天失败，取消=%s）",
                     start_date.strftime("%Y%m%d"),
                     today.strftime("%Y%m%d"),
                     len(combined),
+                    failed_days,
+                    cancelled_mid_batch,
                 )
+
+            if cancelled_mid_batch:
+                logger.warning(
+                    "[HolderSync] pledge_detail | 中途取消：已保存 %s 天分片，不推进水位等待重跑。",
+                    len(frames),
+                )
+                return -1, None
+
+            if failed_days > 0:
+                logger.warning(
+                    "[HolderSync] pledge_detail | %s 天取数失败：已保存 %s 天分片，不推进水位等待重跑。",
+                    failed_days,
+                    len(frames),
+                )
+                return -1, None
+
+            if frames:
                 return len(combined), today
 
             if all_api_failed:
