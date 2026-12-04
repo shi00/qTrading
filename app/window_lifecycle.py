@@ -16,7 +16,7 @@ import flet as ft
 from app.error_logging import log_exception_with_severity
 from core.i18n import I18n
 from utils.log_decorators import UILogger
-from utils.shutdown import ShutdownCoordinator
+from utils.shutdown import ShutdownCoordinator, flush_log_handlers
 
 logger = logging.getLogger(__name__)
 
@@ -214,8 +214,9 @@ async def perform_window_shutdown(
     except asyncio.CancelledError:
         # do_cleanup 被取消（如 session 断开/外部取消）：走失败路径强制退出，
         # 避免对话框残留 + 进程悬挂 + shutdown_requested 被重置后重入。
+        # D01-10：此处不得含 await——task 若被二次取消，await 会跳过 force_exit 导致进程残留。
         logger.warning("[Main] do_cleanup was cancelled, forcing process exit.")
-        await asyncio.sleep(0.2)
+        flush_log_handlers()
         coordinator.force_exit(1)
         raise  # R2: 不吞没 CancelledError（force_exit 被替换为非强退实现时兜底）
     except Exception as e:
@@ -288,9 +289,9 @@ async def perform_upgrade_exit(
     except asyncio.CancelledError:
         # R2 红线：CancelledError 必须 raise；但在此之前调用 force_exit 避免进程悬挂
         # （do_cleanup 透传 CancelledError 时 force_exit 未被调用，进程会卡死）。
-        # 与 perform_window_shutdown 的处理模式对齐。
+        # D01-10：此处不得含 await——task 若被二次取消，await 会跳过 force_exit 导致进程残留。
         logger.warning("[Main] Upgrade exit cleanup was cancelled, forcing process exit.")
-        await asyncio.sleep(0.2)
+        flush_log_handlers()
         coordinator.force_exit(1)
         raise
     if not cleanup_ok:
@@ -339,9 +340,9 @@ async def handle_disconnect(
     except asyncio.CancelledError:
         # R2 红线：CancelledError 必须 raise；但在此之前调用 force_exit 避免进程悬挂
         # （do_cleanup 透传 CancelledError 时 force_exit 未被调用，进程会卡死）。
-        # 与 perform_window_shutdown 的处理模式对齐。
+        # D01-10：此处不得含 await——task 若被二次取消，await 会跳过 force_exit 导致进程残留。
         logger.warning("[Main] Disconnect cleanup was cancelled, forcing process exit.")
-        await asyncio.sleep(0.2)
+        flush_log_handlers()
         coordinator.force_exit(1)
         raise
     if cleanup_ok:

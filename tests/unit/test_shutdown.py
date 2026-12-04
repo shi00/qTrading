@@ -1722,21 +1722,23 @@ class TestDefaultForceExit:
             mock_os_exit.assert_called_once_with(1)
 
     def test_default_force_exit_flushes_handlers(self):
-        """_default_force_exit 应尝试 flush 所有 root handlers。"""
+        """_default_force_exit 应在记录 critical 日志前后各 flush 一次 root handlers。"""
         import logging
 
-        flushed: list[bool] = []
+        events: list[str] = []
 
         class FakeHandler(logging.Handler):
             def flush(self):
-                flushed.append(True)
+                events.append("flush")
 
             def emit(self, record):
-                pass
+                events.append(f"emit:{record.levelname}")
 
         original_handlers = logging.root.handlers[:]
+        original_level = logging.root.level
         try:
             logging.root.handlers = [FakeHandler()]
+            logging.root.setLevel(logging.DEBUG)
             with (
                 patch("sys.exit", side_effect=SystemExit(1)),
                 patch("os._exit"),
@@ -1745,9 +1747,11 @@ class TestDefaultForceExit:
                     ShutdownCoordinator._default_force_exit(1)
                 except SystemExit:
                     pass
-                assert flushed == [True]
+                # D01-10：先 flush 已缓冲日志 → 记录 critical → 再 flush 确保退出日志落盘
+                assert events == ["flush", "emit:CRITICAL", "flush"]
         finally:
             logging.root.handlers = original_handlers
+            logging.root.setLevel(original_level)
 
     def test_default_force_exit_handler_flush_error_swallowed(self):
         """handler.flush() 抛 OSError/ValueError 时应被吞掉。"""

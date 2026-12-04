@@ -15,6 +15,19 @@ from utils.singleton_registry import mark_graceful_shutdown_completed
 logger = logging.getLogger(__name__)
 
 
+def flush_log_handlers() -> None:
+    """同步 flush 全部 root 日志 handler，确保强退前的关键日志落盘（D01-10）。
+
+    ``asyncio.CancelledError`` 处理分支不得含 ``await``（二次取消会跳过强退），
+    因此强退前只能同步 flush；flush 失败（OSError/ValueError）不阻断退出。
+    """
+    for handler in logging.root.handlers:
+        try:
+            handler.flush()
+        except (OSError, ValueError):
+            pass
+
+
 @dataclass
 class StepResult:
     name: str
@@ -133,15 +146,14 @@ class ShutdownCoordinator:
     def _default_force_exit(code: int) -> None:
         import sys
 
-        for handler in logging.root.handlers:
-            try:
-                handler.flush()
-            except (OSError, ValueError):
-                pass
+        # D01-10：先 flush 已缓冲日志，再记录 critical 后补一次 flush，
+        # 保证强退原因本身也落盘（此前 critical 之后不再 flush）。
+        flush_log_handlers()
         logger.critical(
             "[Shutdown] Force-exiting process with code %s. Call stack and cleanup state have been logged above.",
             code,
         )
+        flush_log_handlers()
         try:
             sys.exit(code)
         except SystemExit:
