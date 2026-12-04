@@ -96,7 +96,7 @@ def _session_dropdown(state: ResearchObserverState, on_open_session: Callable[[s
     """顶部会话下拉：只做切换；新建/改名/置顶等低频动作收在折叠会话管理区。"""
 
     options = [
-        ft.dropdown.Option(
+        ft.DropdownOption(
             key=item.session_id,
             text=item.title or I18n.get("agent_research_session_untitled"),
         )
@@ -105,7 +105,7 @@ def _session_dropdown(state: ResearchObserverState, on_open_session: Callable[[s
     if state.session_id is not None and all(item.session_id != state.session_id for item in state.sessions):
         options.insert(
             0,
-            ft.dropdown.Option(
+            ft.DropdownOption(
                 key=state.session_id,
                 text=state.session_title or state.session_id,
             ),
