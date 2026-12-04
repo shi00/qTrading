@@ -1824,6 +1824,8 @@ def _build_screener_sections_card(
                     ),
                     on_row_research=on_row_research,
                     col_widths_key=_VT_COL_WIDTHS_KEY,
+                    # 宽表水平滚动时冻结代码/名称两列 (列序: ts_code, name 居首)
+                    fixed_left_columns=2,
                     on_load_col_widths=on_load_col_widths,
                     on_persist_col_widths=on_persist_col_widths,
                 ),
@@ -2430,6 +2432,8 @@ def _build_screener_table_card(
                         ),
                         on_row_research=None if interaction_disabled else on_row_research,
                         col_widths_key=_VT_COL_WIDTHS_KEY,
+                        # 宽表水平滚动时冻结代码/名称两列 (列序: ts_code, name 居首)
+                        fixed_left_columns=2,
                         on_load_col_widths=on_load_col_widths,
                         on_persist_col_widths=on_persist_col_widths,
                     ),

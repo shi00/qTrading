@@ -60,6 +60,9 @@ from utils.time_utils import get_now
 
 logger = logging.getLogger(__name__)
 
+# SQL 控制台单次展示上限: 500 行 (非 E2E 下 DataTable2 按视口构建, 不再全量建控件).
+_SQL_CONSOLE_MAX_ROWS = 500
+
 
 # ============================================================================
 # Module-level pure helpers
@@ -1096,7 +1099,7 @@ def SQLConsoleTab(state: DataExplorerState, vm: DataExplorerViewModel) -> ft.Col
             if s.sql_success:
                 row_count = len(s.sql_result_rows)
                 if row_count > 0:
-                    MAX_ROWS_UI = 100
+                    MAX_ROWS_UI = _SQL_CONSOLE_MAX_ROWS
                     if row_count > MAX_ROWS_UI:
                         set_status_message(
                             Message(
@@ -1135,7 +1138,7 @@ def SQLConsoleTab(state: DataExplorerState, vm: DataExplorerViewModel) -> ft.Col
         set_sql_text(sql)
 
     # --- 派生渲染数据 (声明式: 从 state 读取, L771 合规) ---
-    MAX_ROWS_UI = 100
+    MAX_ROWS_UI = _SQL_CONSOLE_MAX_ROWS
     all_sql_rows = state.sql_result_rows
     has_data = state.sql_success and bool(all_sql_rows)
     if has_data:

@@ -18,6 +18,7 @@ import pytest
 from flet_datatable2 import DataTable2
 
 from tests.unit.ui.component_renderer import make_component, render_once, run_mount_effects
+from ui.components.datatable2_table import DataTable2Table as MemoizedDataTable2Table
 from ui.components.datatable2_table import (
     DETAIL_COL_ID,
     DETAIL_COL_WIDTH,
@@ -26,7 +27,7 @@ from ui.components.datatable2_table import (
     MIN_COL_WIDTH,
     MIN_TABLE_WIDTH,
     ROW_HEIGHT,
-    DataTable2Table,
+    _DataTable2Table as DataTable2Table,
     _assert_table_positive_size,
     _clamp_width,
     _column_alignments,
@@ -114,7 +115,7 @@ def _trigger_callback(cb, event) -> None:
 
 class TestSignatureContract:
     def test_contract_params_frozen(self):
-        """适配层参数集合固定为旧 PaginatedTable 的 14 个 (迁移契约, 不依赖旧模块)。"""
+        """适配层参数集合固定为旧 PaginatedTable 的 14 个 + fixed_left_columns (15 个)。"""
         expected = {
             "rows",
             "columns",
@@ -130,6 +131,7 @@ class TestSignatureContract:
             "col_widths_key",
             "on_load_col_widths",
             "on_persist_col_widths",
+            "fixed_left_columns",
         }
         assert set(inspect.signature(DataTable2Table).parameters) == expected
 
@@ -152,6 +154,18 @@ class TestSignatureContract:
         ):
             assert params[name].default is None
         assert params["sort_asc"].default is True
+        assert params["fixed_left_columns"].default == 0
+
+    def test_exported_symbol_is_memoized(self):
+        """外层导出必须是 ft.memo 包装: 调用生成 memoized=True 的组件节点。"""
+        from flet.components.component import Component, Renderer
+
+        component = make_component(DataTable2Table, rows=[_make_row()], columns=_make_columns())
+        renderer = Renderer(component)
+        with renderer.with_context(), renderer._Frame(renderer, component):
+            node = MemoizedDataTable2Table(rows=[_make_row()], columns=_make_columns())
+        assert isinstance(node, Component)
+        assert node.memoized is True
 
 
 # --- 2. 纯函数 ---
@@ -342,6 +356,64 @@ class TestRenderStructure:
         name_inner = name_row.controls[0].content
         assert isinstance(name_inner, ft.Container)
         assert name_inner.alignment == ft.Alignment.CENTER_LEFT
+
+
+# --- 3b. P2-02: memo / 冻结列 / 按需构建 ---
+
+
+class TestMemoAndFixedColumns:
+    def test_fixed_left_columns_passthrough_and_colors(self, mock_i18n_state, mock_app_colors_state):
+        result = _render(rows=[_make_row()], columns=_make_columns(), fixed_left_columns=2)
+        assert result.fixed_left_columns == 2
+        # 冻结列/角底色必须走主题 token (Layer-1 SURFACE + 表头业务色)
+        assert result.fixed_columns_color == AppColors.SURFACE
+        assert result.fixed_corner_color == AppColors.TABLE_HEADER_BG
+
+    def test_fixed_left_columns_defaults_to_zero(self, mock_i18n_state, mock_app_colors_state):
+        result = _render(rows=[_make_row()], columns=_make_columns())
+        assert result.fixed_left_columns == 0
+
+    @pytest.mark.parametrize(("e2e", "expected"), [(False, True), (True, False)])
+    def test_build_rows_on_demand_follows_e2e_mode(
+        self, monkeypatch, mock_i18n_state, mock_app_colors_state, e2e: bool, expected: bool
+    ):
+        """非 E2E 按视口构建; E2E 显式全量构建以保证语义树确定性。"""
+        monkeypatch.setattr("ui.components.datatable2_table.is_e2e_mode", lambda: e2e)
+        result = _render(rows=[_make_row()], columns=_make_columns())
+        assert result.build_rows_on_demand is expected
+
+    def test_width_drag_rebuilds_columns_but_reuses_data_rows(self, mock_i18n_state, mock_app_colors_state):
+        """拖拽列宽只改 col_widths: data_columns 重建, data_rows 复用同一对象。"""
+        component = make_component(DataTable2Table, rows=[_make_row()], columns=_make_columns())
+        run_mount_effects(component)
+        first = render_once(component)
+        assert isinstance(first, DataTable2)
+        rows_before = first.rows
+
+        handle = _header_handle(first, 0)  # ts_code 默认 120
+        _trigger_callback(handle.on_horizontal_drag_start, MagicMock())
+        e = MagicMock()
+        e.primary_delta = 40
+        _trigger_callback(handle.on_horizontal_drag_update, e)
+        _trigger_callback(handle.on_horizontal_drag_end, MagicMock())
+
+        second = render_once(component)
+        assert isinstance(second, DataTable2)
+        assert second.rows is rows_before
+        assert second.columns[0].fixed_width == 160
+
+    def test_theme_change_rebuilds_data_rows(self, mock_i18n_state, mock_app_colors_state):
+        """theme_name 是 data_rows 的 memo 依赖: 切主题必须重建行 (行底色随主题)。"""
+        component = make_component(DataTable2Table, rows=[_make_row()], columns=_make_columns())
+        run_mount_effects(component)
+        first = render_once(component)
+        assert isinstance(first, DataTable2)
+        rows_before = first.rows
+
+        mock_app_colors_state.theme_name = "light"
+        second = render_once(component)
+        assert isinstance(second, DataTable2)
+        assert second.rows is not rows_before
 
 
 # --- 4. 动作列 ---
