@@ -4,6 +4,7 @@
 # 测试行为由测试用例本身验证。
 
 import datetime
+import sqlite3
 
 import pytest
 from unittest.mock import MagicMock, AsyncMock
@@ -671,6 +672,16 @@ class TestGetFinaMainbz:
         assert "ann_date <=" not in sql
 
     @pytest.mark.asyncio
+    async def test_order_by_bz_sales_nulls_last_both_branches(self):
+        """D02-11: 两个分支的 ORDER BY 均须 NULLS LAST，避免 bz_sales IS NULL 行挤占 LIMIT 10。"""
+        dao = _make_dao()
+        dao._read_db = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_fina_mainbz("000001.SZ", as_of_date="20240701")
+        assert "ORDER BY bz_sales DESC NULLS LAST" in dao._read_db.call_args.args[0]
+        await dao.get_fina_mainbz("000001.SZ", as_of_date=None)
+        assert "ORDER BY bz_sales DESC NULLS LAST" in dao._read_db.call_args.args[0]
+
+    @pytest.mark.asyncio
     async def test_limit_confined_to_latest_period(self):
         """最新期行数不足 LIMIT 10 时不得混入次新报告期行（与 batch 版 DENSE_RANK dr=1 语义对齐）。"""
         dao = _make_dao()
@@ -761,6 +772,107 @@ class TestGetFinaMainbzBatch:
         assert "dr" not in result.columns
         sql = dao._read_db.call_args[0][0]
         assert "ann_date <=" not in sql
+
+    @pytest.mark.asyncio
+    async def test_order_by_bz_sales_nulls_last_both_branches(self):
+        """D02-11: 两个分支的 ORDER BY 均须 NULLS LAST，避免下游 head(3) 被 NULL 行挤占。"""
+        dao = _make_dao()
+        dao._read_db = AsyncMock(return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "dr": [1]}))
+        await dao.get_fina_mainbz_batch(["000001.SZ"], as_of_date="20240701")
+        assert "ORDER BY ts_code, bz_sales DESC NULLS LAST" in dao._read_db.call_args.args[0]
+        await dao.get_fina_mainbz_batch(["000001.SZ"], as_of_date=None)
+        assert "ORDER BY ts_code, bz_sales DESC NULLS LAST" in dao._read_db.call_args.args[0]
+
+
+class TestFinaMainbzNullsLastOrdering:
+    """D02-11: 用内存 SQLite 执行 DAO 实际产出的 SQL，验证 NULL 排最后（无 PG 时的最小替身）。
+
+    注意：SQLite 对 ``DESC`` 的默认 NULL 顺序恰好是 NULLS LAST，与 PostgreSQL 的
+    NULLS FIRST 相反，故直接执行无法区分修复前后。这里额外以 ``NULLS FIRST`` 显式模拟
+    PG 默认语义，证明本用例在缺少 ``NULLS LAST`` 时能观察到 NULL 挤占首位。
+    仅验证排序语义与窗口/LIMIT 组合效果，不替代 PG 集成测试。
+    """
+
+    @staticmethod
+    def _bind(params) -> dict[str, object]:
+        # SQLite 以 ``$N`` 命名参数绑定时用 ``{"N": value}``；date 转为 YYYYMMDD 文本比较。
+        return {str(i + 1): p.strftime("%Y%m%d") if isinstance(p, datetime.date) else p for i, p in enumerate(params)}
+
+    @staticmethod
+    def _seed(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE fina_mainbz ("
+            "ts_code TEXT, end_date TEXT, ann_date TEXT, bz_item TEXT, "
+            "bz_sales REAL, bz_profit REAL, bz_cost REAL, curr_type TEXT)"
+        )
+        null_row = (None, None, None, None, "CNY")
+        rows = [
+            ("000001.SZ", "20240630", "20240630", *null_row),
+            ("000001.SZ", "20240630", "20240630", "B", 500.0, None, None, "CNY"),
+            ("000001.SZ", "20240630", "20240630", "C", 0.0, None, None, "CNY"),
+            ("000001.SZ", "20240630", "20240630", "D", -5.0, None, None, "CNY"),
+            ("000001.SZ", "20240630", "20240630", "E", 300.0, None, None, "CNY"),
+            # 次新报告期的大额营收不得混入（DENSE_RANK dr=1 过滤）
+            ("000001.SZ", "20240331", "20240331", "OLD", 9999.0, None, None, "CNY"),
+            ("000002.SZ", "20240630", "20240630", *null_row),
+            ("000002.SZ", "20240630", "20240630", "F", 200.0, None, None, "CNY"),
+        ]
+        conn.executemany(
+            "INSERT INTO fina_mainbz "
+            "(ts_code, end_date, ann_date, bz_item, bz_sales, bz_profit, bz_cost, curr_type) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            rows,
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_of_date", ["20240701", None])
+    async def test_single_stock_nulls_last(self, as_of_date):
+        dao = _make_dao()
+        dao._read_db = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_fina_mainbz("000001.SZ", as_of_date=as_of_date)
+        sql, params = dao._read_db.call_args.args
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            self._seed(conn)
+            sales = [row[4] for row in conn.execute(sql, self._bind(params)).fetchall()]
+            # 模拟 PG 的 DESC 默认 NULLS FIRST：若排序缺 NULLS LAST，NULL 会挤占首位。
+            pg_default_sql = sql.replace(" NULLS LAST", " NULLS FIRST")
+            pg_default_sales = [row[4] for row in conn.execute(pg_default_sql, self._bind(params)).fetchall()]
+        finally:
+            conn.close()
+
+        assert sales[0] == 500.0
+        assert sales[-1] is None
+        assert 9999.0 not in sales
+        assert sales.index(300.0) < sales.index(0.0) < sales.index(-5.0)
+        assert pg_default_sales[0] is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("as_of_date", ["20240701", None])
+    async def test_batch_nulls_last_per_ts_code(self, as_of_date):
+        dao = _make_dao()
+        dao._read_db = AsyncMock(return_value=pd.DataFrame())
+        await dao.get_fina_mainbz_batch(["000001.SZ", "000002.SZ"], as_of_date=as_of_date)
+        sql, params = dao._read_db.call_args.args
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            self._seed(conn)
+            rows = conn.execute(sql, self._bind(params)).fetchall()
+            pg_default_sql = sql.replace(" NULLS LAST", " NULLS FIRST")
+            pg_default_rows = conn.execute(pg_default_sql, self._bind(params)).fetchall()
+        finally:
+            conn.close()
+
+        by_code: dict[str, list[float | None]] = {}
+        for row in rows:
+            by_code.setdefault(row[0], []).append(row[4])
+        assert by_code["000001.SZ"] == [500.0, 300.0, 0.0, -5.0, None]
+        assert by_code["000002.SZ"] == [200.0, None]
+        assert 9999.0 not in by_code["000001.SZ"]
+        # 模拟 PG 默认 NULLS FIRST 时，每组首条均为 NULL，说明 NULLS LAST 是本用例的判别项。
+        assert [row[4] for row in pg_default_rows if row[0] == "000001.SZ"][0] is None
 
 
 class TestVerifyStockFinancialIntegrity:
