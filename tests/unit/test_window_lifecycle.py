@@ -704,6 +704,62 @@ class TestPerformWindowShutdownStep8FailureIntegration:
 
 
 # ============================================================================
+# D01-10: CancelledError 处理期间的二次取消
+# ============================================================================
+
+
+class _SecondCancelFakeCoordinator(_FakeCoordinator):
+    """do_cleanup 被取消后立即对当前 task 发起二次取消的替身（D01-10 回归用）."""
+
+    def __init__(self) -> None:
+        super().__init__(cleanup_ok=True)
+        self.entered = asyncio.Event()
+
+    async def do_cleanup(self, **kwargs: Any) -> bool:
+        self.do_cleanup_calls += 1
+        self.do_cleanup_kwargs = dict(kwargs)
+        self.entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            assert current is not None
+            # 模拟外部在 CancelledError 处理期间再次取消：处理分支若含 await，
+            # 二次取消会在该 await 处抛出并跳过 force_exit(1)，导致进程残留。
+            current.cancel()
+            raise
+        return True
+
+
+class TestSecondCancellationStillForceExits:
+    """D01-10：CancelledError 处理分支不得含 await，二次取消仍须 force_exit(1) 并上抛."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("entry", ["window_shutdown", "upgrade_exit", "disconnect"])
+    async def test_second_cancel_still_forces_exit_and_reraises(self, entry: str) -> None:
+        page = _make_page()
+        coordinator = _SecondCancelFakeCoordinator()
+        if entry == "window_shutdown":
+            coro = perform_window_shutdown(coordinator, page, is_web_mode_fn=lambda: False)
+        elif entry == "upgrade_exit":
+            coro = perform_upgrade_exit(coordinator, page, is_web_mode_fn=lambda: False)
+        else:
+            coro = handle_disconnect(coordinator)
+
+        task = asyncio.create_task(coro)
+        try:
+            await coordinator.entered.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 红线契约仅验证 CancelledError 类型传播即可；块外 force_exit_codes 已强断言
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+
+        assert coordinator.force_exit_codes == [1]
+
+
+# ============================================================================
 # perform_upgrade_exit
 # ============================================================================
 
