@@ -26,7 +26,9 @@ from data.constants import (
     board_benchmark_for,
 )
 from data.external.tushare_client import TushareClient
+from data.persistence import engine_provider
 from data.persistence.daos.base_dao import DatabaseQueryError, EngineDisposedError
+from data.persistence.daos.screener_dao import ScreenerDao
 from data.persistence.review_manager import (
     ReviewManager,
     _finite_positive_price,
@@ -84,6 +86,22 @@ def _stub_review_terminal_evidence(monkeypatch):
     monkeypatch.setattr(ReviewManager, "_prefetch_suspend_flags", _no_suspend)
     monkeypatch.setattr(ReviewManager, "_load_stock_lifecycle", _no_lifecycle)
     monkeypatch.setattr(ReviewManager, "_latest_market_trade_date", _no_latest)
+
+
+def _install_guarded_begin(mock_cache) -> None:
+    """把 MagicMock DAO 的 ``_guarded_begin`` 桥接到 ``mock_cache.engine.begin()``。
+
+    D02-03：生产实现改由 ``BaseDao._guarded_begin`` 守卫。本文件多数用例用
+    MagicMock DAO 模拟事务边界与逐条降级，此处保留既有 engine 替身语义；
+    engine 为 None 时与 ``BaseDao._check_engine`` 一致抛 RuntimeError。
+    """
+
+    def _guarded_begin(*args, **kwargs):
+        if mock_cache.engine is None:
+            raise RuntimeError("[ScreenerDao] Engine not initialized. Call CacheManager.init_db() first.")
+        return mock_cache.engine.begin(*args, **kwargs)
+
+    mock_cache.screener_dao._guarded_begin = _guarded_begin
 
 
 class TestReviewManagerInit:
@@ -1762,6 +1780,7 @@ class TestReviewManagerRv04Decouple:
     def _make_rm(mock_cm):
         mock_cache = MagicMock()
         mock_cm.return_value = mock_cache
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
         # 全部基准候选（配置 + MAJOR_INDICES）探测不可得 → _resolve_benchmark 返回配置基准 + 诊断
@@ -2016,7 +2035,7 @@ class TestReviewManagerRv04Decouple:
         rm, mock_cache = self._make_rm(mock_cm)
         mock_cache.engine = None
         mock_cache.screener_dao.finalize_prediction_label = AsyncMock()
-        with pytest.raises(RuntimeError, match="Engine not available"):
+        with pytest.raises(RuntimeError, match="after per-record fallback"):
             await rm._batch_finalize_labels([self._finalize_update(1)])
         mock_cache.screener_dao.finalize_prediction_label.assert_not_called()
 
@@ -3459,6 +3478,7 @@ class TestReviewManagerEngineDisposedErrorR5:
         mock_engine.begin = MagicMock(side_effect=EngineDisposedError("engine disposed"))
         mock_cache.engine = mock_engine
         mock_cache.screener_dao = MagicMock()
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
         updates = [
@@ -3485,9 +3505,10 @@ class TestReviewManagerEngineDisposedErrorR5:
         mock_cm.return_value = mock_cache
         mock_cache.engine = None
         mock_cache.screener_dao = MagicMock()
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
-        with pytest.raises(RuntimeError, match="Engine not available"):
+        with pytest.raises(RuntimeError, match="after per-record fallback"):
             await rm._batch_update_results([{"record_id": 1, "pct": 1.0}])
 
     @pytest.mark.asyncio
@@ -3500,6 +3521,7 @@ class TestReviewManagerEngineDisposedErrorR5:
         mock_cache.engine = MagicMock()
         mock_cache.engine.begin = MagicMock(side_effect=asyncio.CancelledError())
         mock_cache.screener_dao = MagicMock()
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
         with pytest.raises(asyncio.CancelledError) as exc_info:
@@ -3529,6 +3551,7 @@ class TestReviewManagerEngineDisposedErrorR5:
         mock_cache.engine = MagicMock()
         mock_cache.engine.begin = flaky_begin
         mock_cache.screener_dao = MagicMock()
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
         rm._update_result = AsyncMock(side_effect=RuntimeError("row failed"))
@@ -3574,6 +3597,7 @@ class TestReviewManagerEngineDisposedErrorR5:
         mock_engine.begin = flaky_begin
         mock_cache.engine = mock_engine
         mock_cache.screener_dao = MagicMock()
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
         rm._update_result = AsyncMock(side_effect=EngineDisposedError("engine disposed"))
@@ -3591,6 +3615,95 @@ class TestReviewManagerEngineDisposedErrorR5:
         ]
         with pytest.raises(EngineDisposedError):
             await rm._batch_update_results(updates)
+
+
+class TestReviewManagerBatchGuardedBeginWindow:
+    """D02-03: ``CacheManager.close()`` 在 ``mark_disposed(True)`` 后、``engine = None`` 前的窗口。
+
+    四个批量写入方法统一经 ``dao._guarded_begin()``：此时 ``cache.engine`` 仍非 None，
+    但引擎已被 ``engine_provider`` 标记 disposed，必须直接抛 ``EngineDisposedError``，
+    不得触碰 ``engine.begin()``，也不得进入逐条降级重试。
+    """
+
+    _UPDATE_RESULT = {
+        "record_id": 1,
+        "pct": 1.0,
+        "label": "WIN",
+        "t1_price": 10.0,
+        "t5_pct": 2.0,
+        "t5_price": 10.5,
+        "index_pct": 0.5,
+        "alpha": 0.5,
+    }
+
+    @staticmethod
+    def _make_rm(mock_cm):
+        mock_cache = MagicMock()
+        mock_cm.return_value = mock_cache
+        engine = MagicMock()
+        dao = ScreenerDao(engine)
+        dao.backfill_t5_prediction = AsyncMock()
+        dao.finalize_prediction_label = AsyncMock()
+        dao.mark_review_terminal = AsyncMock()
+        dao.update_prediction_result = AsyncMock()
+        mock_cache.engine = engine
+        mock_cache.screener_dao = dao
+        rm = ReviewManager()
+        rm.cache = mock_cache
+        # 模拟 mark_disposed(True) 已执行，但 close() 尚未把 self.engine 置 None。
+        engine_provider.set_engine(engine)
+        engine_provider.mark_disposed(True)
+        return rm, dao, engine
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_batch_backfill_t5_raises_without_fallback(self, mock_cm, mock_tc):
+        rm, dao, engine = self._make_rm(mock_cm)
+        with pytest.raises(EngineDisposedError):
+            await rm._batch_backfill_t5([{"record_id": 1, "t5_pct": 1.0, "t5_price": 10.0}])
+        dao.backfill_t5_prediction.assert_not_awaited()
+        engine.begin.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_batch_finalize_labels_raises_without_fallback(self, mock_cm, mock_tc):
+        rm, dao, engine = self._make_rm(mock_cm)
+        with pytest.raises(EngineDisposedError):
+            await rm._batch_finalize_labels(
+                [
+                    {
+                        "record_id": 1,
+                        "label": "WIN",
+                        "index_pct": 1.0,
+                        "benchmark_code": "000300.SH",
+                        "alpha": 4.0,
+                    }
+                ]
+            )
+        dao.finalize_prediction_label.assert_not_awaited()
+        engine.begin.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_batch_mark_terminal_raises_without_fallback(self, mock_cm, mock_tc):
+        rm, dao, engine = self._make_rm(mock_cm)
+        with pytest.raises(EngineDisposedError):
+            await rm._batch_mark_terminal([{"record_id": 1, "review_status": REVIEW_STATUS_SUSPENDED_AT_T5}])
+        dao.mark_review_terminal.assert_not_awaited()
+        engine.begin.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch("data.persistence.review_manager.TushareClient")
+    @patch("data.persistence.review_manager.CacheManager")
+    async def test_batch_update_results_raises_without_fallback(self, mock_cm, mock_tc):
+        rm, dao, engine = self._make_rm(mock_cm)
+        with pytest.raises(EngineDisposedError):
+            await rm._batch_update_results([self._UPDATE_RESULT])
+        dao.update_prediction_result.assert_not_awaited()
+        engine.begin.assert_not_called()
 
 
 class TestReviewManagerSystemLevelError:
@@ -4223,6 +4336,7 @@ class TestReviewManagerBackfillBatch:
         mock_cache.screener_dao = MagicMock()
         mock_cache.screener_dao.backfill_t5_prediction = AsyncMock(side_effect=backfill_t5_side_effect)
         mock_cache.engine = MagicMock()
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
         return rm, mock_cache
@@ -4250,7 +4364,7 @@ class TestReviewManagerBackfillBatch:
         """engine 不可用 → 抛可分类 RuntimeError，不得静默返回（否则调用方谎报回填成功）。"""
         rm, mock_cache = self._make_rm(mock_cm)
         mock_cache.engine = None
-        with pytest.raises(RuntimeError, match="Engine not available"):
+        with pytest.raises(RuntimeError, match="after per-record fallback"):
             await rm._batch_backfill_t5([{"record_id": 1, "t5_pct": 1.0, "t5_price": 10.0}])
         mock_cache.screener_dao.backfill_t5_prediction.assert_not_called()
 
@@ -4400,7 +4514,7 @@ class TestReviewManagerBackfillBatch:
         rm._resolve_benchmark = AsyncMock(return_value=None)
         rm._prefetch_benchmark_caches = AsyncMock(return_value=({}, {}))
         rm._prefetch_limit_up_cache = AsyncMock(return_value={})
-        with pytest.raises(RuntimeError, match="Engine not available"):
+        with pytest.raises(RuntimeError, match="after per-record fallback"):
             await rm.backfill_horizon_returns()
 
 
@@ -4659,6 +4773,7 @@ class TestReviewManagerT1Backfill:
         mock_cache.quote_dao.get_index_daily = AsyncMock(
             return_value=index_daily if index_daily is not None else pd.DataFrame({"close": [100.0], "pct_chg": [2.0]})
         )
+        _install_guarded_begin(mock_cache)
         rm = ReviewManager()
         rm.cache = mock_cache
         rm._batch_update_results = AsyncMock()
@@ -4798,7 +4913,7 @@ class TestReviewManagerT1Backfill:
         )
         del rm._batch_update_results  # 恢复真实 helper，闭合“故障→公开计数”链路
         mock_cache.engine = None
-        with pytest.raises(RuntimeError, match="Engine not available"):
+        with pytest.raises(RuntimeError, match="after per-record fallback"):
             await rm.backfill_t1_returns()
 
     @pytest.mark.asyncio

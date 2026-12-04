@@ -103,6 +103,15 @@ def _make_engine():
     return engine
 
 
+def _install_guarded_begin(cache) -> None:
+    """D02-03: 桥接 BaseDao._guarded_begin 到 engine 替身（MagicMock DAO 无真实守卫）。"""
+
+    def _guarded_begin(*args, **kwargs):
+        return cache.engine.begin(*args, **kwargs)
+
+    cache.screener_dao._guarded_begin = _guarded_begin
+
+
 class TestReviewManagerInit(unittest.TestCase):
     """测试初始化"""
 
@@ -1164,6 +1173,7 @@ class TestReviewPredictionsCore(unittest.TestCase):
         mock_cache_instance.screener_dao.get_unfilled_t1_predictions = AsyncMock(return_value=candidate)
         mock_cache_instance.screener_dao.update_prediction_result = AsyncMock()
         mock_cache_instance.engine = _make_engine()
+        _install_guarded_begin(mock_cache_instance)
         manager = self._make_manager(mock_cache_instance, mock_api_instance)
 
         result = asyncio.run(manager.backfill_t1_returns())
@@ -1183,6 +1193,7 @@ class TestReviewPredictionsCore(unittest.TestCase):
         mock_cache_instance.screener_dao.get_unlabeled_predictions = AsyncMock(return_value=[])
         mock_cache_instance.screener_dao.backfill_t5_prediction = AsyncMock()
         mock_cache_instance.engine = _make_engine()
+        _install_guarded_begin(mock_cache_instance)
         # D4-M4: backfill_horizon_returns 解析 T+5 基准指数以定稿标签。
         mock_cache_instance.get_index_daily_range = AsyncMock(return_value=None)
         mock_cache_instance.quote_dao.get_index_daily = AsyncMock(return_value=index_df)
@@ -1225,6 +1236,7 @@ class TestReviewPredictionsCore(unittest.TestCase):
         )
         mock_cache_instance.screener_dao.update_prediction_result = AsyncMock()
         mock_cache_instance.engine = _make_engine()
+        _install_guarded_begin(mock_cache_instance)
         mock_api_instance = MagicMock()
         mock_api_instance.get_index_daily = AsyncMock(
             return_value=pd.DataFrame({"open": [100.0], "close": [100.0], "pct_chg": [1.0]})
