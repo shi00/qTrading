@@ -337,7 +337,7 @@ class TestMacroSyncSyncMacroMonthly:
         ctx.api.get_cn_gdp = AsyncMock(return_value=None)
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
-        strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_gdp_periods = AsyncMock(return_value=[])
         strategy.dao.save_macro_economy = AsyncMock(return_value=1)
         result = SyncResult()
@@ -353,7 +353,7 @@ class TestMacroSyncSyncMacroMonthly:
         ctx.api.get_macro_data = AsyncMock(side_effect=Exception("API error"))
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
-        strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         result = SyncResult()
         await strategy._sync_macro_monthly(result)
         assert len(result.errors) > 0
@@ -386,7 +386,13 @@ class TestMacroSyncSyncMacroMonthly:
         )
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
-        strategy.dao.get_macro_latest_date = AsyncMock(return_value=datetime.date(2024, 12, 1))
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(
+            return_value={
+                "m2": datetime.date(2024, 12, 1),
+                "cpi": datetime.date(2024, 12, 1),
+                "ppi": datetime.date(2024, 12, 1),
+            }
+        )
         strategy.dao.get_gdp_periods = AsyncMock(return_value=list(existing_periods))
         strategy.dao.save_macro_economy = AsyncMock(return_value=2)
         return strategy, ctx
@@ -497,7 +503,13 @@ class TestMacroSyncSyncMacroMonthly:
         ctx.api.get_cn_gdp = AsyncMock(side_effect=TushareAPIPermissionError("cn_gdp", "no permission"))
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
-        strategy.dao.get_macro_latest_date = AsyncMock(return_value=datetime.date(2024, 12, 1))
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(
+            return_value={
+                "m2": datetime.date(2024, 12, 1),
+                "cpi": datetime.date(2024, 12, 1),
+                "ppi": datetime.date(2024, 12, 1),
+            }
+        )
         strategy.dao.get_gdp_periods = AsyncMock(return_value=[])
         strategy.dao.save_macro_economy = AsyncMock(return_value=1)
 
@@ -510,6 +522,63 @@ class TestMacroSyncSyncMacroMonthly:
         assert all("Macro Monthly" not in e or "permission" not in e.lower() for e in result.errors)
 
 
+class TestMacroSyncMonthlyWatermarks:
+    """D03-09：月度指标使用各自独立水位，领先指标/季末 GDP 行不得越过滞后指标。"""
+
+    @staticmethod
+    def _make_strategy(monthly_latest):
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.engine = MagicMock()
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.api = MagicMock()
+        ctx.api.get_macro_data = AsyncMock(
+            return_value=pd.DataFrame({"period": ["202411"], "m2": [100.0], "cpi": [0.2], "ppi": [-1.0]})
+        )
+        ctx.api.get_cn_gdp = AsyncMock(return_value=None)
+        strategy = MacroSyncStrategy(ctx)
+        strategy.dao = MagicMock()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value=monthly_latest)
+        strategy.dao.get_gdp_periods = AsyncMock(return_value=[])
+        strategy.dao.save_macro_economy = AsyncMock(return_value=1)
+        return strategy, ctx
+
+    @pytest.mark.asyncio
+    async def test_each_indicator_uses_own_start_m(self):
+        """M2 领先一月时，cn_cpi/cn_ppi 的 start_m 仍从自身水位开始。"""
+        strategy, ctx = self._make_strategy(
+            {
+                "m2": datetime.date(2024, 12, 1),
+                "cpi": datetime.date(2024, 10, 1),
+                "ppi": datetime.date(2024, 9, 1),
+            }
+        )
+        result = SyncResult()
+        with (
+            patch("data.sync.macro.get_now", return_value=datetime.datetime(2024, 12, 15)),
+            patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1),
+        ):
+            await strategy._sync_macro_monthly(result)
+
+        calls = {c.args[0]: c.kwargs["start_m"] for c in ctx.api.get_macro_data.call_args_list}
+        assert calls == {"cn_m": "202412", "cn_cpi": "202410", "cn_ppi": "202409"}
+        assert result.status == SyncStatus.SUCCESS.value
+
+    @pytest.mark.asyncio
+    async def test_gdp_only_history_falls_back_to_full_window(self):
+        """库内仅有季度 GDP 行时三个月度指标均无水位 → 全历史拉取（start_m=None）。"""
+        strategy, ctx = self._make_strategy({"m2": None, "cpi": None, "ppi": None})
+        result = SyncResult()
+        with (
+            patch("data.sync.macro.get_now", return_value=datetime.datetime(2024, 12, 15)),
+            patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1),
+        ):
+            await strategy._sync_macro_monthly(result)
+
+        calls = {c.args[0]: c.kwargs["start_m"] for c in ctx.api.get_macro_data.call_args_list}
+        assert calls == {"cn_m": None, "cn_cpi": None, "cn_ppi": None}
+
+
 class TestMacroSyncSyncShiborDaily:
     @pytest.mark.asyncio
     async def test_with_data(self):
@@ -519,10 +588,13 @@ class TestMacroSyncSyncShiborDaily:
         ctx.cache.sync_dao.update_sync_status = AsyncMock()
         ctx.api = MagicMock()
         ctx.api.get_shibor = AsyncMock(return_value=pd.DataFrame({"date": ["20240614"], "shibor": [2.0]}))
+        ctx.api.get_shibor_lpr = AsyncMock(return_value=pd.DataFrame())
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
+        strategy.dao.save_lpr_daily = AsyncMock(return_value=0)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         with patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1):
             ctx.processor = MagicMock()
@@ -532,19 +604,26 @@ class TestMacroSyncSyncShiborDaily:
             result = SyncResult()
             await strategy._sync_shibor_daily(result)
             assert result.added >= 0
+            assert result.status == SyncStatus.SUCCESS.value
 
     @pytest.mark.asyncio
     async def test_already_up_to_date(self):
         ctx = MagicMock()
         ctx.cache = MagicMock()
         ctx.cache.engine = MagicMock()
+        ctx.api = MagicMock()
+        ctx.api.get_shibor = AsyncMock()
+        ctx.api.get_shibor_lpr = AsyncMock()
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value="2024-06-15")
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=datetime.date(2024, 6, 15))
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         result = SyncResult()
         await strategy._sync_shibor_daily(result)
         assert result.added == 0
+        ctx.api.get_shibor.assert_not_awaited()
+        ctx.api.get_shibor_lpr.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_error(self):
@@ -596,6 +675,7 @@ class TestMacroSyncSyncShiborDailyWithLpr:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
         strategy.dao.save_lpr_daily = AsyncMock(return_value=1)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
@@ -635,6 +715,7 @@ class TestMacroSyncSyncShiborDailyWithLpr:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         with patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1):
@@ -650,8 +731,68 @@ class TestMacroSyncSyncShiborDailyWithLpr:
         saved_df: pd.DataFrame = strategy.dao.save_shibor_daily.call_args.args[0]
         # LPR 列不应出现（未 merge）
         assert "lpr_1y" not in saved_df.columns
-        # result 不应包含 LPR 权限错误（降级处理，不抛错）
+        # 权限不足属既有降级语义，不应标记 partial 也不写入错误
+        assert result.status == SyncStatus.SUCCESS.value
         assert not any("shibor_lpr" in err for err in result.errors)
+
+    @pytest.mark.asyncio
+    async def test_lpr_transient_failure_marks_partial_and_keeps_shibor(self):
+        """D03-09：非权限原因 LPR 失败必须标记 partial，Shibor 数据仍正常落库。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.engine = MagicMock()
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.api = MagicMock()
+        ctx.api.get_shibor = AsyncMock(return_value=pd.DataFrame({"record_date": ["20240614"], "on_rate": [1.8]}))
+        ctx.api.get_shibor_lpr = AsyncMock(side_effect=RuntimeError("lpr network down"))
+        strategy = MacroSyncStrategy(ctx)
+        strategy.dao = MagicMock()
+        strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
+        strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
+        strategy.dao.save_lpr_daily = AsyncMock(return_value=0)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+        with patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1):
+            ctx.processor = MagicMock()
+            ctx.processor.trade_calendar.get_trade_dates = AsyncMock(
+                return_value=[datetime.date(2023, 1, 1), datetime.date(2024, 6, 14)]
+            )
+            result = SyncResult()
+            await strategy._sync_shibor_daily(result)
+
+        strategy.dao.save_shibor_daily.assert_awaited_once()
+        strategy.dao.save_lpr_daily.assert_not_awaited()
+        assert result.status == SyncStatus.PARTIAL.value
+        assert any("Shibor LPR" in err for err in result.errors)
+
+    @pytest.mark.asyncio
+    async def test_lpr_resumes_from_independent_watermark_when_shibor_uptodate(self):
+        """D03-09：Shibor 已补齐但 LPR 落后时，仍从 LPR 自身水位补拉。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.engine = MagicMock()
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.api = MagicMock()
+        ctx.api.get_shibor = AsyncMock()
+        ctx.api.get_shibor_lpr = AsyncMock(
+            return_value=pd.DataFrame({"record_date": ["20240611"], "lpr_1y": [3.4], "lpr_5y": [3.9]})
+        )
+        strategy = MacroSyncStrategy(ctx)
+        strategy.dao = MagicMock()
+        strategy.dao.get_shibor_latest_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=datetime.date(2024, 6, 10))
+        strategy.dao.save_shibor_daily = AsyncMock(return_value=0)
+        strategy.dao.save_lpr_daily = AsyncMock(return_value=1)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+        result = SyncResult()
+        await strategy._sync_shibor_daily(result)
+
+        # Shibor 无缺口：不重复拉取
+        ctx.api.get_shibor.assert_not_awaited()
+        # LPR 从自身水位次日（06-11）续传
+        ctx.api.get_shibor_lpr.assert_awaited_once_with(start_date="20240611", end_date="20240614")
+        strategy.dao.save_lpr_daily.assert_awaited_once()
+        assert result.status == SyncStatus.SUCCESS.value
 
 
 class TestMacroSyncSyncIndexWeights:
@@ -993,9 +1134,16 @@ class TestMacroSyncStrategyRun:
         strategy = MacroSyncStrategy(ctx)
         strategy._cancelled = True
         mock_dao_instance = MagicMock()
+        mock_dao_instance.get_macro_monthly_latest_dates = AsyncMock(
+            return_value={"m2": None, "cpi": None, "ppi": None}
+        )
         mock_dao_instance.get_macro_latest_date = AsyncMock(return_value=None)
+        mock_dao_instance.get_gdp_periods = AsyncMock(return_value=[])
         mock_dao_instance.save_macro_economy = AsyncMock(return_value=0)
+        mock_dao_instance.get_shibor_latest_date = AsyncMock(return_value=datetime.date(2024, 6, 15))
+        mock_dao_instance.get_lpr_latest_date = AsyncMock(return_value=datetime.date(2024, 6, 15))
         strategy.dao = mock_dao_instance
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         ctx.api = MagicMock()
         ctx.api.get_macro_data = AsyncMock(return_value=None)
         result = await strategy.run()
@@ -1008,7 +1156,11 @@ class TestMacroSyncStrategyRun:
         ctx.cache.engine = MagicMock()
         strategy = MacroSyncStrategy(ctx)
         mock_dao_instance = MagicMock()
+        mock_dao_instance.get_macro_monthly_latest_dates = AsyncMock(
+            return_value={"m2": None, "cpi": None, "ppi": None}
+        )
         mock_dao_instance.get_macro_latest_date = AsyncMock(return_value=None)
+        mock_dao_instance.get_gdp_periods = AsyncMock(return_value=[])
         mock_dao_instance.save_macro_economy = AsyncMock(return_value=0)
         mock_dao_instance.get_shibor_latest_date = AsyncMock(side_effect=RuntimeError("fatal db error"))
         strategy.dao = mock_dao_instance
@@ -1050,6 +1202,7 @@ class TestMacroSyncStrategySyncShibor:
         mock_dao_instance = MagicMock()
         today = datetime.date(2024, 6, 15)
         mock_dao_instance.get_shibor_latest_date = AsyncMock(return_value="20240616")
+        mock_dao_instance.get_lpr_latest_date = AsyncMock(return_value="20240616")
         strategy.dao = mock_dao_instance
         strategy._get_effective_trade_date = AsyncMock(return_value=today)
         result = SyncResult()
@@ -1066,12 +1219,15 @@ class TestMacroSyncStrategySyncShibor:
         strategy = MacroSyncStrategy(ctx)
         mock_dao_instance = MagicMock()
         mock_dao_instance.get_shibor_latest_date = AsyncMock(return_value=None)
+        mock_dao_instance.get_lpr_latest_date = AsyncMock(return_value=None)
         mock_dao_instance.save_shibor_daily = AsyncMock(return_value=10)
+        mock_dao_instance.save_lpr_daily = AsyncMock(return_value=0)
         strategy.dao = mock_dao_instance
         today = datetime.date(2024, 6, 15)
         strategy._get_effective_trade_date = AsyncMock(return_value=today)
         ctx.api = MagicMock()
         ctx.api.get_shibor = AsyncMock(return_value=pd.DataFrame({"record_date": ["20240615"], "on_rate": [2.0]}))
+        ctx.api.get_shibor_lpr = AsyncMock(return_value=pd.DataFrame())
         ctx.processor = MagicMock()
         ctx.processor.trade_calendar.get_trade_dates = AsyncMock(return_value=[datetime.date(2024, 1, 1)])
         result = SyncResult()
@@ -1152,7 +1308,7 @@ class TestMacroSyncEngineDisposedError:
         ctx.api.get_macro_data = AsyncMock(side_effect=EngineDisposedError("Engine disposed"))
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
-        strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         result = SyncResult()
         with pytest.raises(EngineDisposedError):
             await strategy._sync_macro_monthly(result)
@@ -1167,6 +1323,7 @@ class TestMacroSyncEngineDisposedError:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         with patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1):
             ctx.processor = MagicMock()
@@ -1239,6 +1396,7 @@ class TestMacroSyncTusharePermissionError:
         ctx.api.get_macro_data = AsyncMock(side_effect=TushareAPIPermissionError("macro_data", "Permission denied"))
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_macro_latest_date = AsyncMock(return_value="20240601")
         result = SyncResult()
         await strategy._sync_macro_monthly(result)
@@ -1258,6 +1416,7 @@ class TestMacroSyncTusharePermissionError:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         with patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1):
             ctx.processor = MagicMock()
@@ -1316,14 +1475,40 @@ class TestMacroSyncShiborDateParsing:
         ctx.cache.sync_dao.update_sync_status = AsyncMock()
         ctx.api = MagicMock()
         ctx.api.get_shibor = AsyncMock(return_value=pd.DataFrame({"record_date": ["20240614"], "on_rate": [2.0]}))
+        ctx.api.get_shibor_lpr = AsyncMock(return_value=pd.DataFrame())
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value="invalid-date-format")
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=datetime.date(2024, 6, 13))
         strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
+        strategy.dao.save_lpr_daily = AsyncMock(return_value=0)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         result = SyncResult()
         await strategy._sync_shibor_daily(result)
         assert result.added == 1
+
+    @pytest.mark.asyncio
+    async def test_lpr_invalid_date_fallback_does_not_block_shibor(self):
+        """D03-09：LPR 水位解析失败时回退一年窗口，不阻断 Shibor 同步。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.engine = MagicMock()
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.api = MagicMock()
+        ctx.api.get_shibor = AsyncMock(return_value=pd.DataFrame({"record_date": ["20240614"], "on_rate": [2.0]}))
+        ctx.api.get_shibor_lpr = AsyncMock(return_value=pd.DataFrame())
+        strategy = MacroSyncStrategy(ctx)
+        strategy.dao = MagicMock()
+        strategy.dao.get_shibor_latest_date = AsyncMock(return_value=datetime.date(2024, 6, 13))
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value="invalid-lpr-date")
+        strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
+        strategy.dao.save_lpr_daily = AsyncMock(return_value=0)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
+        result = SyncResult()
+        await strategy._sync_shibor_daily(result)
+        assert result.added == 1
+        ctx.api.get_shibor_lpr.assert_awaited_once()
+        assert ctx.api.get_shibor_lpr.call_args.kwargs["end_date"] == "20240614"
 
 
 class TestMacroSyncIndexWeightsIndividualError:
@@ -1544,6 +1729,7 @@ class TestMacroSyncMonthlyWithSkippedPermission:
         ctx.api.get_macro_data = AsyncMock(side_effect=TushareAPIPermissionError("macro_data", "Permission denied"))
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
         result = SyncResult()
         await strategy._sync_macro_monthly(result)
@@ -1560,6 +1746,7 @@ class TestMacroSyncMonthlyWithSkippedPermission:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         with patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1):
             ctx.processor = MagicMock()
@@ -1646,7 +1833,13 @@ class TestMacroSyncMonthlyUsesYyyymm:
         ctx.api.get_cn_gdp = AsyncMock(return_value=None)
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
-        strategy.dao.get_macro_latest_date = AsyncMock(return_value=pd.Timestamp("2024-06-01"))
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(
+            return_value={
+                "m2": pd.Timestamp("2024-06-01"),
+                "cpi": pd.Timestamp("2024-05-01"),
+                "ppi": pd.Timestamp("2024-05-01"),
+            }
+        )
         strategy.dao.get_gdp_periods = AsyncMock(return_value=[])
         strategy.dao.save_macro_economy = AsyncMock(return_value=1)
         result = SyncResult()
@@ -1684,11 +1877,15 @@ class TestMacroSyncPartialFailure:
         ctx.api = MagicMock()
         ctx.api.get_macro_data = AsyncMock(side_effect=RuntimeError("Macro API error"))
         ctx.api.get_shibor = AsyncMock(return_value=pd.DataFrame({"record_date": ["20240614"], "on_rate": [2.0]}))
+        ctx.api.get_shibor_lpr = AsyncMock(return_value=pd.DataFrame())
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy.dao.save_shibor_daily = AsyncMock(return_value=5)
+        strategy.dao.save_lpr_daily = AsyncMock(return_value=0)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         ctx.cache.market_dao = MagicMock()
         ctx.cache.market_dao.get_latest_index_weight_dates = AsyncMock(
@@ -1727,6 +1924,7 @@ class TestMacroSubSyncOuterPartialStatus:
         ctx.api.get_macro_data = AsyncMock(side_effect=RuntimeError("Macro API error"))
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
 
         result = SyncResult()
@@ -1747,6 +1945,7 @@ class TestMacroSubSyncOuterPartialStatus:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
         ctx.processor = MagicMock()
         ctx.processor.trade_calendar.get_trade_dates = AsyncMock(return_value=[datetime.date(2024, 6, 14)])
@@ -1816,6 +2015,7 @@ class TestLprWeekendPersistence:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
         strategy.dao.save_lpr_daily = AsyncMock(return_value=1)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 15))
@@ -1853,6 +2053,7 @@ class TestLprWeekendPersistence:
         strategy = MacroSyncStrategy(ctx)
         strategy.dao = MagicMock()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy.dao.save_shibor_daily = AsyncMock(return_value=1)
         strategy.dao.save_lpr_daily = AsyncMock(return_value=0)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
@@ -1897,6 +2098,7 @@ class TestMacroSyncCancellationPoints:
     async def test_sync_macro_monthly_cancel_after_cn_m(self):
         """L269: cn_m 拉取后触发取消 → return（后续 cn_cpi/cn_ppi 未调用）。"""
         strategy, cancel_event = self._make_strategy_with_cancel_event()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
 
         async def _set_cancel_after_cn_m(*args, **kwargs):
@@ -1917,6 +2119,7 @@ class TestMacroSyncCancellationPoints:
     async def test_sync_macro_monthly_cancel_after_cn_cpi(self):
         """L272: cn_cpi 拉取后触发取消 → return（后续 cn_ppi 未调用）。"""
         strategy, cancel_event = self._make_strategy_with_cancel_event()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
 
         call_count = [0]
@@ -1940,6 +2143,7 @@ class TestMacroSyncCancellationPoints:
     async def test_sync_macro_monthly_cancel_after_cn_ppi(self):
         """L275: cn_ppi 拉取后触发取消 → return（cn_gdp 未调用）。"""
         strategy, cancel_event = self._make_strategy_with_cancel_event()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value={"m2": None, "cpi": None, "ppi": None})
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
 
         call_count = [0]
@@ -1966,6 +2170,13 @@ class TestMacroSyncCancellationPoints:
     async def test_sync_macro_monthly_cancel_after_cn_gdp(self):
         """L319: cn_gdp 处理后触发取消 → return（save_macro_economy 未调用）。"""
         strategy, cancel_event = self._make_strategy_with_cancel_event()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(
+            return_value={
+                "m2": datetime.date(2024, 12, 1),
+                "cpi": datetime.date(2024, 12, 1),
+                "ppi": datetime.date(2024, 12, 1),
+            }
+        )
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=datetime.date(2024, 12, 1))
         strategy.dao.get_gdp_periods = AsyncMock(return_value=[])
 
@@ -1991,6 +2202,7 @@ class TestMacroSyncCancellationPoints:
         """L549: get_shibor 后触发取消 → return（save_shibor_daily 未调用）。"""
         strategy, cancel_event = self._make_strategy_with_cancel_event()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
 
         async def _set_cancel_after_get_shibor(*args, **kwargs):
@@ -2012,6 +2224,7 @@ class TestMacroSyncCancellationPoints:
         """L587: LPR 处理后触发取消 → return（save_shibor_daily 未调用）。"""
         strategy, cancel_event = self._make_strategy_with_cancel_event()
         strategy.dao.get_shibor_latest_date = AsyncMock(return_value=None)
+        strategy.dao.get_lpr_latest_date = AsyncMock(return_value=None)
         strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 14))
 
         strategy.context.api.get_shibor = AsyncMock(

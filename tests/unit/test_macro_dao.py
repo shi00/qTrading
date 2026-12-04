@@ -13,7 +13,11 @@ import sqlalchemy as sa
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from data.persistence.daos.base_dao import EngineDisposedError
-from data.persistence.daos.macro_dao import MacroDao, _build_macro_economy_latest_stmt
+from data.persistence.daos.macro_dao import (
+    MacroDao,
+    _build_macro_economy_latest_stmt,
+    _build_macro_monthly_latest_stmt,
+)
 from data.persistence.models import MacroEconomy
 
 pytestmark = pytest.mark.unit
@@ -442,3 +446,106 @@ class TestMacroDaoMixedFrequencySelection:
         assert len(result) == 1
         assert result[0]["period"] == datetime.date(2024, 6, 1)
         assert float(result[0]["m2_yoy"]) == pytest.approx(8.4)
+
+
+class TestMacroDaoMonthlyWatermarks:
+    """D03-09：季度 GDP 行/领先指标不得推进其他月度指标水位（R22）。
+
+    用 SQLite 内存库执行 DAO 生成的真实 SQL，验证 m2/cpi/ppi 各自按列非空取
+    MAX(period)，仅含 GDP 的季度行被排除，合法 0 值不算缺失。
+    """
+
+    @staticmethod
+    def _row(period, **values):
+        row = {c.name: None for c in MacroEconomy.__table__.columns}
+        row.update(period=period, publish_date=period)
+        row.update(values)
+        return row
+
+    @staticmethod
+    def _execute(rows):
+        engine = sa.create_engine("sqlite://")
+        MacroEconomy.__table__.create(engine)
+        with engine.begin() as conn:
+            conn.execute(MacroEconomy.__table__.insert(), rows)
+        with engine.connect() as conn:
+            return conn.execute(_build_macro_monthly_latest_stmt()).mappings().one()
+
+    def test_gdp_only_quarter_does_not_advance_monthly(self):
+        rows = [
+            self._row(datetime.date(2024, 12, 31), gdp=35000000.0),
+            self._row(datetime.date(2024, 12, 1), m2=100.0, ppi=0.0),
+            self._row(datetime.date(2024, 11, 1), m2=99.0, cpi=0.3),
+            self._row(datetime.date(2024, 10, 1), cpi=0.2, ppi=-1.0),
+        ]
+        result = self._execute(rows)
+        # 季末 GDP 行（2024-12-31）不得把任何月度水位推过各自最新月度行
+        assert result["m2"] == datetime.date(2024, 12, 1)
+        assert result["cpi"] == datetime.date(2024, 11, 1)
+        # 合法 0 值不算缺失，ppi 水位应到 2024-12
+        assert result["ppi"] == datetime.date(2024, 12, 1)
+
+    def test_gdp_only_table_yields_no_monthly_watermark(self):
+        rows = [self._row(datetime.date(2024, 12, 31), gdp=35000000.0)]
+        result = self._execute(rows)
+        assert result["m2"] is None
+        assert result["cpi"] is None
+        assert result["ppi"] is None
+
+
+class TestMacroDaoGetMacroMonthlyLatestDates:
+    @pytest.mark.asyncio
+    async def test_normalizes_values(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(
+            return_value=pd.DataFrame(
+                {
+                    "m2": [datetime.datetime(2024, 12, 1, 0, 0)],
+                    "cpi": [None],
+                    "ppi": [float("nan")],
+                }
+            )
+        )
+        result = await dao.get_macro_monthly_latest_dates()
+        assert result == {
+            "m2": datetime.date(2024, 12, 1),
+            "cpi": None,
+            "ppi": None,
+        }
+
+    @pytest.mark.asyncio
+    async def test_empty_result(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        result = await dao.get_macro_monthly_latest_dates()
+        assert result == {"m2": None, "cpi": None, "ppi": None}
+
+
+class TestMacroDaoGetLprLatestDate:
+    @pytest.mark.asyncio
+    async def test_with_data(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [datetime.date(2024, 6, 20)]}))
+        result = await dao.get_lpr_latest_date()
+        assert result == datetime.date(2024, 6, 20)
+
+    @pytest.mark.asyncio
+    async def test_empty_result(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+        assert await dao.get_lpr_latest_date() is None
+
+    @pytest.mark.asyncio
+    async def test_null_result(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [None]}))
+        assert await dao.get_lpr_latest_date() is None
+
+    @pytest.mark.asyncio
+    async def test_filters_lpr_non_null_rows(self):
+        """LPR 水位必须排除仅有 Shibor 的行（独立水位，R22）。"""
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [datetime.date(2024, 6, 20)]}))
+        await dao.get_lpr_latest_date()
+        stmt = dao._read_db_select.call_args[0][0]
+        assert "lpr_1y IS NOT NULL" in str(stmt)
