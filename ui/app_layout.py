@@ -351,7 +351,7 @@ def _build_nav_destinations(running_count: int = 0) -> list[ft.NavigationRailDes
 
     Args:
         running_count: TaskManager 中 RUNNING 状态任务数 (Phase 6.1, FR-UX-006)。
-            ``nav_tasks`` 项 icon 上叠加数字角标, >0 时显示。
+            ``nav_tasks`` 项的 ``icon`` 与 ``selected_icon`` 均挂载数字角标, >0 时显示。
     """
     nav_items = [
         (ft.Icons.DASHBOARD_OUTLINED, ft.Icons.DASHBOARD, "nav_market"),
@@ -364,10 +364,13 @@ def _build_nav_destinations(running_count: int = 0) -> list[ft.NavigationRailDes
     ]
     destinations: list[ft.NavigationRailDestination] = []
     for icon, selected_icon, label_key in nav_items:
-        # Phase 6.1 FR-UX-006: nav_tasks icon 上叠加 running_count 角标
-        icon_content: ft.IconData | ft.Stack = icon
+        # Phase 6.1 FR-UX-006: nav_tasks 的未选中/选中图标均挂载 running_count 角标,
+        # 保证进入任务中心后选中态仍显示运行中任务数 (两处须为独立控件实例)。
+        icon_content: ft.IconData | ft.Icon = icon
+        selected_icon_content: ft.IconData | ft.Icon = selected_icon
         if label_key == "nav_tasks" and running_count > 0:
             icon_content = _build_nav_badge_icon(icon, running_count)
+            selected_icon_content = _build_nav_badge_icon(selected_icon, running_count)
         # PR-4 Task 4.0/4.1: nav label anchor 化 (LABEL kind, 走 textContent 通道)
         # Task 4.0 PoC 验证 T-3: 折叠态 (extended=False) 下 anchor 是否仍暴露到 DOM
         label_control = anchored(
@@ -381,48 +384,32 @@ def _build_nav_destinations(running_count: int = 0) -> list[ft.NavigationRailDes
         destinations.append(
             ft.NavigationRailDestination(
                 icon=icon_content,
-                selected_icon=selected_icon,
+                selected_icon=selected_icon_content,
                 label=label_control,
             )
         )
     return destinations
 
 
-def _build_nav_badge_icon(icon: ft.IconData, running_count: int) -> ft.Stack:
+def _build_nav_badge_icon(icon: ft.IconData, running_count: int) -> ft.Icon:
     """构造带运行中任务数角标的 nav_tasks icon (Phase 6.1, FR-UX-006).
 
-    ``ft.Badge`` 在 NavigationRailDestination 上无 ``badge`` 属性可挂载,
-    故用 ``ft.Stack`` 在 icon 右上角叠加数字小圆点。``running_count`` 上限
-    99, 超过显示 "99+"。
+    Flet 1.1 起 ``ft.Icon`` 原生支持 ``badge`` 属性, 直接用 ``ft.Badge`` 挂载,
+    无需手工 ``ft.Stack`` 叠加。``running_count`` 上限 99, 超过显示 "99+"。
 
     Args:
         icon: 基础 icon (ft.Icons.FORMAT_LIST_BULLETED_OUTLINED 等)。
         running_count: RUNNING 状态任务数 (>0 由调用方保证)。
     """
-    badge_text = str(running_count) if running_count <= 99 else "99+"  # pragma: no cover
-    # 数字宽度自适应: 1 位数 16px, 2 位数/99+ 用 22px
-    badge_w = 16 if len(badge_text) == 1 else 22  # pragma: no cover
-    controls: list[ft.Control] = [
-        ft.Icon(icon, size=AppStyles.FONT_SIZE_LG),
-        ft.Container(
-            content=ft.Text(
-                badge_text,
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.ON_ERROR,
-                text_align=ft.TextAlign.CENTER,
-                weight=ft.FontWeight.BOLD,
-            ),
-            width=badge_w,
-            height=16,
-            border_radius=8,
+    badge_text = str(running_count) if running_count <= 99 else "99+"
+    return ft.Icon(
+        icon,
+        badge=ft.Badge(
+            label=badge_text,
             bgcolor=AppColors.ERROR,
-            alignment=ft.Alignment.CENTER,
-            left=12,
-            top=-2,
-            padding=ft.Padding.symmetric(horizontal=2, vertical=0),
+            text_color=AppColors.ON_ERROR,
         ),
-    ]
-    return ft.Stack(controls, width=24, height=24)  # pragma: no cover
+    )
 
 
 @ft.component
@@ -1394,6 +1381,9 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         extended=not nav_collapsed,
         min_width=80,
         min_extended_width=180,
+        # 窗口最小高度 640 (app/window_lifecycle.py): brand_header 固定在顶部,
+        # 目的地区在高度不足时滚动, 避免 7 项在底部溢出不可达。
+        scrollable=True,
         bgcolor=AppColors.SURFACE,
         indicator_color=AppColors.PRIMARY,
         indicator_shape=ft.RoundedRectangleBorder(radius=4),
