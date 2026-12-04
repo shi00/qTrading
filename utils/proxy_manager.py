@@ -5,7 +5,7 @@ import threading
 import typing
 from collections.abc import Generator
 from contextlib import contextmanager
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from utils.config_handler import ConfigHandler
 from utils.sanitizers import DataSanitizer
@@ -154,17 +154,24 @@ class ProxyManager:
 
         认证代理 URL（http://user:pass@host:port）内含密码。仅靠 sanitize_error 的
         URL-credentials 正则不足：sanitize_dict/sanitize_args 对非敏感 key（如 proxy）
-        下的 URL 不会正则去码。此处把完整 URL 与其 userinfo 前缀注册进 `_known_secrets`，
-        使日志脱敏走精确替换兜底（R9）。
+        下的 URL 不会正则去码。此处把完整 URL、userinfo 及其百分号解码后的密码片段
+        注册进 `_known_secrets`，使日志脱敏走精确替换兜底（R9）。
         """
         if not proxy_url:
             return
-        match = re.match(r"(?:[a-z][a-z0-9+.\-]*)://([^/@\s]+)@", proxy_url, re.IGNORECASE)
+        # 密码字符类不排除 `@`（口令中 `@` 合法），贪婪回溯至 authority 内最后一个 `@`；
+        # 因不跨 `/ ? #` 与空白，故 host:port/path 中的 `@` 不会被误判为凭据。
+        match = re.match(r"(?:[a-z][a-z0-9+.\-]*)://([^/?#\s]+)@", proxy_url, re.IGNORECASE)
         if not match:
             # 无 user:pass@ 认证信息时无需注册（host/port 非敏感，注册会污染 _known_secrets）
             return
+        userinfo = match.group(1)
         DataSanitizer.register_secret(proxy_url)
-        DataSanitizer.register_secret(match.group(1))
+        DataSanitizer.register_secret(userinfo)
+        # 百分号编码的密码在异常/第三方库消息中可能以解码形式回显，补注册解码片段（R9）。
+        if ":" in userinfo:
+            _, _, password = userinfo.partition(":")
+            DataSanitizer.register_secret(unquote(password))
 
     @staticmethod
     def _resolve_proxy_env() -> tuple[str, str]:
