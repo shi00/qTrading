@@ -6,10 +6,39 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import flet as ft
 
+from ui.components._markdown_safe import safe_open_url
 from ui.i18n import I18n
 from ui.theme import AppColors, AppStyles
+
+
+def assistant_markdown(value: str, *, on_selection: Callable[[str], None] | None = None) -> ft.Markdown:
+    """助手产出正文的 Markdown 渲染：可选中、不自动跳转、外链仅经白名单打开。
+
+    仅用于模型/助手产出；用户输入保持纯文本，避免把用户内容当 Markdown 解析。
+    ``on_selection`` 提供选中文本回调（供局部复制工具栏使用），缺省时不订阅。
+    """
+
+    on_selection_change: Callable[[ft.TextSelectionChangeEvent[ft.Markdown]], None] | None = None
+    if on_selection is not None:
+        callback = on_selection
+
+        def _handle_selection(event: ft.TextSelectionChangeEvent[ft.Markdown]) -> None:
+            callback(event.selected_text)
+
+        on_selection_change = _handle_selection
+
+    return ft.Markdown(
+        value,
+        selectable=True,
+        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+        auto_follow_links=False,
+        on_tap_link=safe_open_url,
+        on_selection_change=on_selection_change,
+    )
 
 
 def section_title(key: str) -> ft.Text:
