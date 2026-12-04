@@ -150,6 +150,7 @@ from services.agent_service.workflows import (
     install_terminal_state_dao,
     submit_research_workflow,
 )
+from services.model_configuration_service import ModelConfigurationService
 from utils.config.db import (
     AGENT_MIGRATION_DB_URL_ENV,
     DatabaseMode,
@@ -277,6 +278,8 @@ class AgentWiring:
     role_catalog: RoleCatalogService | None = None
     #: 会话级模型选择存储（主回合首选连接；未接线为 ``None``，不伪装可选）。
     session_models: SessionModelStore | None = None
+    #: 资料外发许可保存/撤销端口（§9.8；未接线为 ``None``，UI 如实禁用动作）。
+    data_consent: ModelConfigurationService | None = None
     _close_command: CloseCommandIdentity | None = None
     _receipt: CloseReadinessReceipt | None = None
     #: MCP 关停未核事实（连接未确认断开）：进入关闭回执阻塞项，不得报「已安全关闭」。
@@ -1448,6 +1451,7 @@ async def wire_agent_runtime(
         delivery=_build_artifact_delivery(dao=dao, user_scope=user_scope),
         role_catalog=role_catalog,
         session_models=session_models,
+        data_consent=ModelConfigurationService(agent_dao=dao),
     )
 
 
