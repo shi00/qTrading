@@ -6,10 +6,13 @@
 
 契约 (CLAUDE.md §3.2 MVVM + §3.3 声明式 UI, 修复报告 04 D1):
 - ``@ft.component`` 声明式函数组件，返回 ``ft.Column``，无 class 子类
-- 受控组件：``value`` prop 由父级驱动，``on_change`` 上抛新值
+- 受控组件：``value`` prop 由父级驱动；Slider 拖动中由局部 ``slider_value``
+  state 承接实时反馈（仅本组件重渲染），松手（``on_change_end``）时一次性
+  上抛 ``on_change``，避免每步拖动触发父级全量重渲染；``commit_on_drag=True``
+  退化为每次 ``on_change`` 即时上抛
 - 编辑中间态由 ``use_state`` 的 ``draft`` 承载：TextField 光标输入中不即时
   上抛（blur/submit 时 commit），避免每次按键触发 re-render 重建控件丢焦点；
-  父级 ``value`` prop 变化经 ``use_effect([value])`` 同步到 draft
+  父级 ``value`` prop 变化经 ``use_effect([value])`` 同步到 draft 与 slider_value
 - 零命令式 ``.update()`` / ``.value = `` 赋值（全部由状态驱动）
 - 颜色全部使用 ``AppColors`` 语义 token，订阅 ``AppColors.get_observable_state`` 自动重渲染
 """
@@ -99,6 +102,7 @@ def SliderInput(
     label: str | None = None,
     accessible_name: str | None = None,
     expand: bool = False,
+    commit_on_drag: bool = False,
 ) -> ft.Column:
     """Slider + TextField 联动组件 (UX 3.2)。
 
@@ -119,6 +123,9 @@ def SliderInput(
             语义名称（读屏朗读 + 悬停辅助，不改变静态布局）；None 时回退到 ``label``。
             参数较多时用于区分同页同名 SliderInput 实例。
         expand: 是否在父容器中扩展填充（``Column(expand=True)``）。
+        commit_on_drag: 为 True 时 Slider 每次 ``on_change`` 即时上抛 ``on_change``
+            （兼容需要拖动中即时联动的调用方）；默认 False 时拖动中仅更新局部
+            状态，松手（``on_change_end``）后一次性上抛。
     """
     # i18n 变更自动重渲染（错误提示文案随 locale 切换）。
     ft.use_state(get_observable_state)
@@ -131,25 +138,49 @@ def SliderInput(
     draft, set_draft = ft.use_state(lambda: _default_fmt(value))
     # 非法/越界输入的可见反馈；空串表示无错误（不静默还原用户输入）。
     error_text, set_error_text = ft.use_state(lambda: "")
+    # 拖动中的实时值：父级 value 在松手前保持不变，Slider 与 draft 由本 state 驱动。
+    slider_value, set_slider_value = ft.use_state(float(value))
 
-    def _sync_draft_from_value(new_value: float) -> None:
+    def _sync_from_value(new_value: float) -> None:
         set_draft(_default_fmt(new_value))
         set_error_text("")
+        set_slider_value(float(new_value))
 
-    ft.use_effect(lambda: _sync_draft_from_value(value), [value])
+    ft.use_effect(lambda: _sync_from_value(value), [value])
 
     if divisions is None:
         divisions = round((max_val - min_val) / step) if step > 0 else None  # RUF046: round 已返回 int，无需再 int()
 
-    def _on_slider_change(e: ft.ControlEvent) -> None:
-        raw = get_control_value(e.control, ft.Slider) if e and e.control else value
+    def _resolve_slider_value(e: ft.ControlEvent) -> float | None:
+        """从事件读取并 snap + clamp Slider 值；无法解析时返回 None。"""
+        raw = get_control_value(e.control, ft.Slider) if e and e.control else slider_value
         try:
-            new_val = _snap_to_step(float(raw), min_val, max_val, step)
+            return _snap_to_step(float(raw), min_val, max_val, step)
         except (TypeError, ValueError):
+            return None
+
+    def _on_slider_change(e: ft.ControlEvent) -> None:
+        """拖动中更新局部状态（实时反馈），默认不在松手前上抛。"""
+        new_val = _resolve_slider_value(e)
+        if new_val is None:
             return
+        set_slider_value(new_val)
         set_draft(_default_fmt(new_val))
         set_error_text("")
-        if on_change is not None:
+        if commit_on_drag and on_change is not None:
+            on_change(new_val)
+
+    def _on_slider_change_end(e: ft.ControlEvent) -> None:
+        """松手（拖动/点击/键盘调整结束）时一次性提交父级 ``on_change``。"""
+        if commit_on_drag:
+            return
+        new_val = _resolve_slider_value(e)
+        if new_val is None:
+            return
+        set_slider_value(new_val)
+        set_draft(_default_fmt(new_val))
+        set_error_text("")
+        if new_val != value and on_change is not None:
             on_change(new_val)
 
     def _commit_text(raw: str | None) -> None:
@@ -222,7 +253,7 @@ def SliderInput(
     slider = ft.Slider(
         min=min_val,
         max=max_val,
-        value=value,
+        value=slider_value,
         divisions=divisions,
         label=slider_label,
         tooltip=semantic_name,
@@ -230,6 +261,7 @@ def SliderInput(
         expand=True,
         disabled=disabled,
         on_change=safe_on_change(_on_slider_change),
+        on_change_end=safe_on_change(_on_slider_change_end),
     )
 
     column_controls: list = []
