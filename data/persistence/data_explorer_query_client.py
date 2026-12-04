@@ -29,8 +29,8 @@ SQL 控制台的越界直读防护分两层，**两层必须同时在位**：
    每次迁移新增表后重跑「收回 + 逐表授予」块（默认权限会覆盖新表，故需重跑）。
 
 2. **应用层前置校验（快失败提示，非安全边界）**：``validate_read_only_sql`` 拒绝
-   多语句、非 SELECT、危险关键字、受管标识符（``agent_*``／``pg_catalog``／
-   ``information_schema``）与任意执行/文件/大对象/改角色函数（``query_to_*``、
+   多语句、非 SELECT、危险关键字、受管标识符（``agent_*``／``app_state``／
+   ``pg_catalog``／``information_schema``）与任意执行/文件/大对象/改角色函数（``query_to_*``、
    ``table_to_*``、``lo_*``、``pg_*``、``dblink*``、``set_config``）。
    词法扫描遵循 PostgreSQL ``standard_conforming_strings = on`` 语义界定字面量
    （``'...'`` 内仅 ``''`` 转义、``E'...'`` 的 ``\\`` 转义、``$tag$...$tag$``、
@@ -76,6 +76,12 @@ _CONNECT_TIMEOUT_SECONDS = 10
 # ``model_text`` 模型可见），故浏览与导出共用的目录校验统一排除（fail closed）。
 _AGENT_MANAGED_TABLE_PREFIX = "agent_"
 
+# 其余受管表（精确表名）：``app_state`` 存放应用配置与断点续传水位线等内部状态
+# （R22），不属于通用数据页。浏览/导出的目录校验与 SQL 控制台应用层校验统一按
+# 本集合排除（fail closed）。目录名比对统一转小写，兼容以引号创建的大小写变体，
+# 与校验器的大小写不敏感语义一致。
+_BLOCKED_TABLE_NAMES: frozenset[str] = frozenset({"app_state"})
+
 # 数据浏览器专用只读角色的会话名（D2-01）。角色由部署流程创建（见模块 docstring），
 # 存在时 execute_sql 以 SET LOCAL ROLE 切到该角色；不存在时跳过，不破坏既有初始化。
 _EXPLORER_ROLE = "qtrading_explorer_ro"
@@ -83,6 +89,13 @@ _EXPLORER_ROLE = "qtrading_explorer_ro"
 # 应用层前置校验（快失败提示，非安全边界；安全边界见模块 docstring 第 1 层）。
 _BLOCKED_IDENTIFIER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bagent_\w*", re.IGNORECASE),  # Agent 受管表（迁移 0048 三表示）
+    # 受管表名由 _BLOCKED_TABLE_NAMES 派生，避免两处清单漂移；\b 边界保证
+    # schema 限定（public.app_state）与双引号形态（去引号后）均命中，且不误伤
+    # app_state_xxx 一类同前缀表名。
+    re.compile(
+        r"\b(?:" + "|".join(re.escape(name) for name in sorted(_BLOCKED_TABLE_NAMES)) + r")\b",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bpg_catalog\b", re.IGNORECASE),  # 系统目录
     re.compile(r"\binformation_schema\b", re.IGNORECASE),  # 标准元数据视图
 )
@@ -437,6 +450,8 @@ class DataExplorerQueryClient:
                 DataExplorerQueryClient._shared_engine = sa.create_engine(
                     db_url_sync,
                     echo=False,
+                    # R9：StatementError 等异常消息/日志不得回显绑定参数（筛选值可能含敏感信息）
+                    hide_parameters=True,
                     connect_args={"connect_timeout": _CONNECT_TIMEOUT_SECONDS},
                     **pool_config,
                 )
@@ -481,9 +496,10 @@ class DataExplorerQueryClient:
         """
         Get a list of all tables in the database.
 
-        Agent 受管表（``agent_`` 前缀）不纳入通用数据页目录：其公开表示由 Agent
-        读取 API 提供（三表示见迁移 0048），原始全列读取会把未公开表示（原值/
-        模型可见）带进浏览与导出。浏览（schema/rows）与导出共用本目录校验。
+        受管表不纳入通用数据页目录：``agent_`` 前缀表的公开表示由 Agent 读取 API
+        提供（三表示见迁移 0048），原始全列读取会把未公开表示（原值/模型可见）
+        带进浏览与导出；``app_state``（应用配置/断点续传水位线）同属受管表。
+        浏览（schema/rows）与导出共用本目录校验。
         Returns:
             list[str]: List of table names.
         """
@@ -491,7 +507,11 @@ class DataExplorerQueryClient:
         try:
             assert self._engine is not None
             insp = sa.inspect(self._engine)
-            return sorted(name for name in insp.get_table_names() if not name.startswith(_AGENT_MANAGED_TABLE_PREFIX))
+            return sorted(
+                name
+                for name in insp.get_table_names()
+                if not name.startswith(_AGENT_MANAGED_TABLE_PREFIX) and name.lower() not in _BLOCKED_TABLE_NAMES
+            )
         except Exception as e:
             logger.error("Error fetching tables: %s", safe_error(e))
             return []
