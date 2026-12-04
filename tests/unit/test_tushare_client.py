@@ -1580,6 +1580,66 @@ class TestTushareClientHandleApiCallErrors:
                 assert isinstance(result, pd.DataFrame)
 
     @pytest.mark.asyncio
+    async def test_rate_limit_last_attempt_skips_backoff_sleep(self, tushare_client_mocks):
+        """D03-11: 限流末次重试失败后不应再退避睡眠，直接抛 RuntimeError 并链入原始错误。"""
+        client, _, _ = tushare_client_mocks
+        client.max_retries = 2
+        # 隔离限速器，避免 consume_async 内部 sleep 干扰对退避调用次数的断言
+        client._rate_limiter = None
+        client._api_limiters = {}
+        last_error = Exception("每分钟最多访问120次")
+
+        async def mock_wait_for(coro, timeout=None):
+            raise last_error
+
+        with patch("data.external.tushare_client.asyncio.wait_for", side_effect=mock_wait_for):
+            with patch("data.external.tushare_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+                with pytest.raises(RuntimeError, match="retries exhausted") as exc_info:
+                    await client._handle_api_call(MagicMock())
+
+        # max_retries=2：仅首次失败后退避一次，末次失败不再无谓 sleep
+        mock_sleep.assert_awaited_once()
+        assert exc_info.value.__cause__ is last_error
+
+    @pytest.mark.asyncio
+    async def test_network_error_last_attempt_skips_backoff_sleep(self, tushare_client_mocks):
+        """D03-11: 网络错误末次重试失败后不应再退避睡眠，cause 为最后一次原始异常。"""
+        client, _, _ = tushare_client_mocks
+        client.max_retries = 2
+        client._rate_limiter = None
+        client._api_limiters = {}
+        last_error = requests.exceptions.ConnectionError("connection refused")
+
+        async def mock_wait_for(coro, timeout=None):
+            raise last_error
+
+        with patch("data.external.tushare_client.asyncio.wait_for", side_effect=mock_wait_for):
+            with patch("data.external.tushare_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+                with pytest.raises(RuntimeError, match="retries exhausted") as exc_info:
+                    await client._handle_api_call(MagicMock())
+
+        mock_sleep.assert_awaited_once()
+        assert exc_info.value.__cause__ is last_error
+
+    @pytest.mark.asyncio
+    async def test_single_retry_does_not_sleep_before_failure(self, tushare_client_mocks):
+        """D03-11: max_retries=1 边界，唯一一次尝试失败后不退避，直接抛 RuntimeError。"""
+        client, _, _ = tushare_client_mocks
+        client.max_retries = 1
+        client._rate_limiter = None
+        client._api_limiters = {}
+
+        async def mock_wait_for(coro, timeout=None):
+            raise requests.exceptions.ConnectionError("connection refused")
+
+        with patch("data.external.tushare_client.asyncio.wait_for", side_effect=mock_wait_for):
+            with patch("data.external.tushare_client.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+                with pytest.raises(RuntimeError, match="retries exhausted"):
+                    await client._handle_api_call(MagicMock())
+
+        mock_sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_retry_exhausted_on_last_attempt(self, tushare_client_mocks):
         """Unknown error should be re-raised on the last retry attempt."""
         client, _, _ = tushare_client_mocks

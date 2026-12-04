@@ -216,6 +216,10 @@ class TushareApiWrapper:
                 else:
                     log_level = logging.ERROR
 
+                # D03-11：末次尝试失败后重试已耗尽，不应再无谓退避睡眠（限流分支会白等
+                # 5~25s、网络分支白等 1~1.5s 后才抛错），直接跳出循环走统一的 RuntimeError 路径。
+                is_last_attempt = i == self.client.max_retries - 1
+
                 if is_permission_error:
                     # runtime=True：单次调用报错得出的负缓存可能是关键字误判（服务端临时
                     # 报错文案恰好含权限字样），标记为运行时负缓存，仅短期生效且不落库，
@@ -291,33 +295,37 @@ class TushareApiWrapper:
                     current_rpm = global_limiter.current_rate_per_min if global_limiter else 0
                     logger.log(
                         log_level,
-                        "[tushare_api] RATE_LIMITED (%s, type=%s): adaptive slowdown -> %.0f/min, backoff=%.1fs (attempt %d/%d)",
+                        "[tushare_api] RATE_LIMITED (%s, type=%s): adaptive slowdown -> %.0f/min, %s (attempt %d/%d)",
                         api_name,
                         error_info.get("code", "unknown"),
                         current_rpm,
-                        sleep_time,
+                        "final attempt, no backoff" if is_last_attempt else f"backoff={sleep_time:.1f}s",
                         i + 1,
                         self.client.max_retries,
                     )
-                    await asyncio.sleep(sleep_time)
+                    # 末次重试不再睡眠，交由循环外统一 RuntimeError 抛出
+                    if not is_last_attempt:
+                        await asyncio.sleep(sleep_time)
                     continue
 
                 if is_network_error:
                     sleep_time = 1 * (i + 1) + random.uniform(0.1, 0.5)
                     logger.log(
                         log_level,
-                        "[tushare_api] CONNECTION_ERROR (%s, type=%s): %s - retry in %.2fs (attempt %d/%d)",
+                        "[tushare_api] CONNECTION_ERROR (%s, type=%s): %s - %s (attempt %d/%d)",
                         api_name,
                         error_info.get("code", "unknown"),
                         type(e).__name__,
-                        sleep_time,
+                        "final attempt, no backoff" if is_last_attempt else f"retry in {sleep_time:.2f}s",
                         i + 1,
                         self.client.max_retries,
                     )
-                    await asyncio.sleep(sleep_time)
+                    # 末次重试不再睡眠，交由循环外统一 RuntimeError 抛出
+                    if not is_last_attempt:
+                        await asyncio.sleep(sleep_time)
                     continue
 
-                if i == self.client.max_retries - 1:
+                if is_last_attempt:
                     logger.log(
                         log_level,
                         "[tushare_api] RETRY_EXHAUSTED (%s, type=%s): %s",
