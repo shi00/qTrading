@@ -371,6 +371,12 @@ class TestShowToast:
 
 
 class TestBuildWatchlistRow:
+    def test_row_has_stable_business_key(self) -> None:
+        """P2-03: 行使用 ts_code 作为稳定 key，列表 diff 不因位置变化重建。"""
+        row = _make_row(ts_code="600519.SH")
+        container = _build_watchlist_row(row, MagicMock())
+        assert container.key == "wl_600519.SH"
+
     def test_with_note(self) -> None:
         row = _make_row(note="重点关注")
         on_remove = MagicMock()

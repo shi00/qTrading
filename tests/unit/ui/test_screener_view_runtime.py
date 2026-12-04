@@ -160,6 +160,18 @@ def _walk_all_controls(root: Any) -> list:
             found.append(c)
         if isinstance(c, Component):
             found.append(c)
+            # 嵌套声明式组件（如流式卡片）在父级 render_once 后 body 尚未构建；
+            # 渲染其 body 后继续下潜，保证控件结构断言覆盖组件内部。
+            body = getattr(c, "_b", None)
+            if body is None:
+                try:
+                    c._state.mounted = True
+                    body = render_once(c)
+                    c._b = body
+                except Exception:  # noqa: BLE001  # 结构遍历辅助：无法渲染的组件跳过，不影响其余断言
+                    body = None
+            if body is not None:
+                _walk(body)
             for v in list(c.args) + list(c.kwargs.values()):
                 if v is not None:
                     _walk(v)
@@ -416,6 +428,10 @@ class _FakeScreenerViewModel:
 
     def update_strategy_desc(self, key: str | None, params: dict | None = None) -> None:
         self.method_calls.append(f"update_strategy_desc:{key}")
+
+    def schedule_retry(self, name: str) -> None:
+        """Stream card retry callback (View 直接绑定该已绑定方法以保持 memo props 稳定)."""
+        self.method_calls.append(f"schedule_retry:{name}")
 
     # --- D3: 策略参数草稿命令 (镜像真实 VM) ---
 
