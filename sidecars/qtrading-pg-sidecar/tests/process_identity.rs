@@ -407,8 +407,8 @@ fn write_runtime_password(data_dir: &Path) {
     }
 }
 
-/// TempInstance 路径（maintenance-shell）：pid 文件指向受控非 PG 进程 → 身份失配硬失败，
-/// 实例句柄析构不得向该 PID 发停止信号。
+/// maintenance-shell 路径：pid 文件指向受控非 PG 进程 → 前置 idle 守卫按 fail closed 返回
+/// `LOCK_CONFLICT` 硬失败（不进入 TempInstance 启动），且不得向该 PID 发停止信号。
 ///
 /// 仅 Unix：Windows `pg_ctl start` 会把残留 lock file 当作 stale 并重写 pid 文件，
 /// 无法据此构造「活 pid 文件 + 身份失配」窗口（与既有 PID 复用用例同因 Unix-only）。
@@ -437,8 +437,8 @@ fn test_maintenance_shell_does_not_signal_reused_pid_on_drop() {
     );
 
     assert_eq!(
-        code, 12,
-        "TempInstance 启动失败且身份失配必须以 START_FAILED 硬退出；stderr:\n{stderr}"
+        code, 50,
+        "身份失配必须以 LOCK_CONFLICT(50) fail closed 硬退出；stderr:\n{stderr}"
     );
     assert!(
         process_alive(helper_pid),
