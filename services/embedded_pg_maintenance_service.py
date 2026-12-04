@@ -80,6 +80,10 @@ _SIDECAR_CREATION_FLAGS = (
 _CANCEL_GRACE_S = 3.0
 _CANCEL_KILL_GRACE_S = 1.5
 
+# D02-10: 超时后终止整棵进程树，再以有限超时回收 stdout/stderr。
+# 残留孤儿进程可能仍持有管道写端，无超时的 ``communicate()`` 会永久阻塞工作线程。
+_TIMEOUT_RECLAIM_S = 5.0
+
 # D1-04: Windows 取消以 Job Object 身份（句柄）为准，不再对裸 PID 执行 taskkill：
 # ``proc.poll()`` 预检与真正发信号之间存在 PID 复用窗口，强杀裸 PID 可能误杀无关进程。
 # 下列常量为 CreateJobObjectW / SetInformationJobObject 所需 winnt.h 取值。
@@ -929,11 +933,15 @@ class EmbeddedPgMaintenanceService:
           D07-007: 进程以独立进程组（POSIX ``start_new_session`` / Windows
           ``CREATE_NEW_PROCESS_GROUP``）启动，使取消信号能到达 sidecar 内部再拉起的
           pg_dump/pg_restore，而不是只杀 wrapper 留下孤儿写目标文件。
-        - TimeoutExpired 时 kill 子进程（subprocess.run 超时不杀进程会泄漏）；若此前已请求
-          取消，则报告「状态未知/仍可能运行」，不按普通超时或成功处理。
+        - TimeoutExpired 时终止整棵进程树（Windows 受控 Job / POSIX 进程组），而不只是
+          wrapper：否则 sidecar 内部拉起的 pg_dump/pg_restore 会成为孤儿继续写目标文件；
+          随后以有限超时回收输出，避免残留句柄永久阻塞工作线程。若此前已请求取消，则报告
+          「状态未知/仍可能运行」，不按普通超时或成功处理。
         - ``cancel_allowed=True`` 仅 dump 类可安全中断操作（restore 拒绝取消，数据一致性优先）。
         - ``cancel_allowed=True`` 时先在锁内预留单任务状态，再启动子进程；第二个并发调用
           在 Popen 之前即被拒绝，任何情况下（含 Popen 抛错）都会在 ``finally`` 释放预留位。
+        - D02-10: Windows 上所有维护子进程（不仅可取消的 dump）都创建并登记受控 Job，
+          使超时清理与 ``finally`` 的 KILL_ON_JOB_CLOSE 兜底能覆盖整棵进程树。
         """
 
         def _run() -> tuple[int, str, str]:
@@ -955,8 +963,8 @@ class EmbeddedPgMaintenanceService:
                     self._cancel_requested_generation = None
                     reserved = True
             try:
-                if reserved:
-                    job = self._create_windows_job()
+                # D02-10: 所有维护命令统一创建 Job（移入 try 保证 Popen 失败时 finally 仍关闭）。
+                job = self._create_windows_job()
                 proc = subprocess.Popen(
                     argv,
                     stdout=subprocess.PIPE,
@@ -972,13 +980,16 @@ class EmbeddedPgMaintenanceService:
                     # D07-007: 独立进程组，取消时整组终止（Windows 下该参数被忽略）
                     start_new_session=os.name != "nt",
                 )
+                # D02-10: 所有命令都在 Popen 后立即登记 Job（不依赖 reserved），使超时清理
+                # 与 finally 的 KILL_ON_JOB_CLOSE 能终止整棵进程树。登记失败显式降级为
+                # 「无受控身份」，超时清理只能单进程兜底，不得误以为已覆盖 pg 子进程。
+                if job is not None and not job.assign(proc):
+                    job.close()
+                    job = None
                 if reserved and generation is not None:
                     # D1-04: 先把子进程登记进受控 Job，再向 request_cancel 暴露句柄——保证它
                     # 只可能看到「已归属可证明身份的 Job」与「明确无 Job」两种状态，不会看到
                     # 尚未登记的中间态（否则可能对空 Job 报「已取消」而真实子进程仍在跑）。
-                    if job is not None and not job.assign(proc):
-                        job.close()
-                        job = None
                     with self._lock:
                         # 预留位保证此处无第二个任务；登记句柄供 request_cancel() 终止。
                         self._active_proc = proc
@@ -988,14 +999,28 @@ class EmbeddedPgMaintenanceService:
                 try:
                     stdout, stderr = proc.communicate(timeout=3600)
                 except subprocess.TimeoutExpired as exc:
-                    # review03-C19: 超时经业务异常包装；同时 kill 子进程回收输出，避免泄漏。
-                    # kill/communicate 合并容错：进程在超时与 kill 竞态窗口自然退出时，
-                    # kill 抛 ProcessLookupError(OSError)，忽略清理异常、保留超时业务异常。
+                    # review03-C19 / D02-10: 超时先终止整棵进程树，而非只杀 wrapper：
+                    # POSIX 下 pg_dump/pg_restore 继承独立进程组，只 terminate wrapper 会留下
+                    # 孤儿继续写目标文件；Windows 下未绑定 Job 时 proc.kill() 同样到不了子进程。
+                    outcome = _signal_process_tree(proc, force=True, job=job)
+                    if outcome is _SignalOutcome.IDENTITY_UNPROVEN:
+                        # 无法证明目标身份（如 Windows Job 不可用）：只能单进程兜底。
+                        # 进程在超时与 kill 竞态窗口自然退出时 kill 抛 OSError，忽略清理异常、
+                        # 保留超时业务异常。
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    if not _wait_process_tree_exit(proc, _CANCEL_KILL_GRACE_S, job=job):
+                        logger.warning(
+                            "[embedded_pg_maintenance] timed-out sidecar process tree may still be running: %s",
+                            DataSanitizer.sanitize_error(str(argv[:2])),
+                        )
+                    # D02-10: 有限超时回收输出，残留孤儿进程持有管道写端时不会永久阻塞工作线程。
                     try:
-                        proc.kill()
-                        proc.communicate()
-                    except OSError:
-                        pass  # 进程已被回收，忽略输出回收异常
+                        proc.communicate(timeout=_TIMEOUT_RECLAIM_S)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass  # 管道回收失败不得掩盖超时/取消业务异常
                     if self._is_cancel_requested(generation):
                         # D07-007: 已请求取消但 3600s 内仍未退出——状态未知，不得报超时/成功
                         logger.error(
@@ -1052,9 +1077,9 @@ class EmbeddedPgMaintenanceService:
 
     @staticmethod
     def _create_windows_job() -> _WindowsJob | None:
-        """Windows：为可取消维护命令创建受控 Job Object。
+        """Windows：为维护命令（含不可取消的 restore/doctor 等）创建受控 Job Object。
 
-        创建失败不阻断命令（备份仍可执行），但取消随之降级为「未证明身份」，
+        创建失败不阻断命令（备份仍可执行），但超时/取消清理随之降级为「未证明身份」，
         ``request_cancel`` 只能返回 ``UNPROVEN``，绝不退回裸 PID 强杀。
         """
         if os.name != "nt":
