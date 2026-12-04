@@ -98,6 +98,101 @@ class TestOverwriteConceptsDeleteScope:
         assert delete_call.args[1] == [StockDao.TS_CONCEPT_PREFIX.replace("_", "\\_") + "%"]
 
 
+class TestOverwriteConceptsSaveUpsert:
+    """D02-08（R8）: overwrite_concepts 必须经 _save_upsert，禁止裸 INSERT / 死代码 updated_at"""
+
+    async def _run(self, dao, df):
+        mock_conn = AsyncMock()
+        mock_conn.exec_driver_sql = AsyncMock()
+        dao.engine.begin = MagicMock()
+        dao.engine.begin.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
+        dao.engine.begin.return_value.__aexit__ = AsyncMock(return_value=False)
+        result = await dao.overwrite_concepts(df)
+        return result, mock_conn
+
+    @pytest.mark.asyncio
+    async def test_duplicate_pk_delegated_to_save_upsert_and_returns_saved(self):
+        """同一 (ts_code, concept_id) 对应不同 concept_name：整表交 _save_upsert 合并，返回 saved 行数"""
+        dao = _make_dao()
+        df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ"],
+                "concept_id": ["TS_C1", "TS_C1"],
+                "concept_name": ["概念A", "概念B"],
+            }
+        )
+        # 2 行同主键经 ON CONFLICT 合并为 1 行
+        dao._save_upsert = AsyncMock(return_value=1)
+        result, mock_conn = await self._run(dao, df)
+
+        assert result == 1
+        # 仅执行 DELETE，无裸 INSERT（R8）
+        sql_calls = [c.args[0] for c in mock_conn.exec_driver_sql.call_args_list]
+        assert len(sql_calls) == 1
+        assert sql_calls[0].strip().upper().startswith("DELETE")
+        assert not any("INSERT" in s.upper() for s in sql_calls)
+
+        # 原始 df 保真传入（含重复主键两行），合并由 ON CONFLICT 负责
+        dao._save_upsert.assert_called_once()
+        args, kwargs = dao._save_upsert.call_args
+        passed_df = args[0]
+        assert len(passed_df) == 2
+        assert passed_df["concept_name"].tolist() == ["概念A", "概念B"]
+        assert args[1] == "stock_concepts"
+        # 写入列不含 updated_at（死代码已移除），冲突键为 (ts_code, concept_id)
+        assert "updated_at" not in args[2]
+        assert set(kwargs["pk_columns"]) == {"ts_code", "concept_id"}
+        # DELETE 与 UPSERT 共享同一事务连接（原子性）
+        assert kwargs["conn"] is mock_conn
+        # DELETE 仅命中 TS_ 前缀行
+        _, delete_params = mock_conn.exec_driver_sql.call_args.args[:2]
+        assert delete_params == [_literal_like_prefix(StockDao.TS_CONCEPT_PREFIX)]
+
+    @pytest.mark.asyncio
+    async def test_empty_df_short_circuits_without_db(self):
+        """空输入直接返回 0，不开事务、不删除、不写库"""
+        dao = _make_dao()
+        result = await dao.overwrite_concepts(pd.DataFrame())
+        assert result == 0
+        dao.engine.begin.assert_not_called()
+        dao._save_upsert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_upsert_failure_propagates_after_delete(self):
+        """upsert 异常必须传播（由事务上下文回滚 DELETE），DELETE 先于 upsert 执行"""
+        dao = _make_dao()
+        df = pd.DataFrame({"ts_code": ["000001.SZ"], "concept_id": ["TS_C1"], "concept_name": ["概念1"]})
+        dao._save_upsert = AsyncMock(side_effect=RuntimeError("upsert boom"))
+        with pytest.raises(RuntimeError, match="upsert boom"):
+            await self._run(dao, df)
+
+    @pytest.mark.asyncio
+    async def test_propagates_cancelled_error(self):
+        """CancelledError 必须传播（R2）"""
+        dao = _make_dao()
+        dao._guarded_begin = MagicMock()
+        dao._guarded_begin.return_value.__aenter__ = AsyncMock(side_effect=asyncio.CancelledError())
+        dao._guarded_begin.return_value.__aexit__ = AsyncMock(return_value=False)
+        with pytest.raises(asyncio.CancelledError):
+            await dao.overwrite_concepts(
+                pd.DataFrame({"ts_code": ["000001.SZ"], "concept_id": ["TS_C1"], "concept_name": ["概念1"]})
+            )
+
+    @pytest.mark.asyncio
+    async def test_propagates_engine_disposed(self):
+        """EngineDisposedError 必须传播（R5）"""
+        from data.persistence.daos.base_dao import EngineDisposedError
+
+        dao = _make_dao()
+        dao._guarded_begin = MagicMock()
+        dao._guarded_begin.return_value.__aenter__ = AsyncMock(side_effect=EngineDisposedError())
+        dao._guarded_begin.return_value.__aexit__ = AsyncMock(return_value=False)
+        with pytest.raises(EngineDisposedError):
+            await dao.overwrite_concepts(
+                pd.DataFrame({"ts_code": ["000001.SZ"], "concept_id": ["TS_C1"], "concept_name": ["概念1"]})
+            )
+
+
 class TestOverwriteEmConcepts:
     """review09-24 MAJOR-06: overwrite_em_concepts 按板块「删除-重建」东财概念"""
 

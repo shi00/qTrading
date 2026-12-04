@@ -257,7 +257,8 @@ class TestOverwriteConcepts:
         with patch("utils.thread_pool.ThreadPoolManager") as mock_tpm:
             mock_tpm.return_value.run_async = AsyncMock(return_value=[["val1"]])
             result = await dao.overwrite_concepts(df)
-            assert result == 1
+            # D02-08: 行数语义改为 _save_upsert 的「实际落库行数」（mock 返回 5）
+            assert result == 5
 
     @pytest.mark.asyncio
     async def test_exception(self):
