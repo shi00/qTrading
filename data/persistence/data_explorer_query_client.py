@@ -32,8 +32,12 @@ SQL 控制台的越界直读防护分两层，**两层必须同时在位**：
    多语句、非 SELECT、危险关键字、受管标识符（``agent_*``／``pg_catalog``／
    ``information_schema``）与任意执行/文件/大对象/改角色函数（``query_to_*``、
    ``table_to_*``、``lo_*``、``pg_*``、``dblink*``、``set_config``）。
-   纯 sqlparse 词法检查**不完备**——``query_to_xml('SELECT ... FROM agent_message', ...)``
-   把 SQL 藏在字符串常量里，词法上只是普通字面量；因此必须依赖第 1 层兜底。
+   词法扫描遵循 PostgreSQL ``standard_conforming_strings = on`` 语义界定字面量
+   （``'...'`` 内仅 ``''`` 转义、``E'...'`` 的 ``\\`` 转义、``$tag$...$tag$``、
+   嵌套 ``/* */``、``--`` 行注释、``"..."`` 标识符）；字面量与注释外的分号若后接
+   有效内容即按多语句拒绝。该检查**不完备**——``query_to_xml('SELECT ... FROM
+   agent_message', ...)`` 把 SQL 藏在字符串常量里，词法上只是普通字面量；因此必须
+   依赖第 1 层兜底。
 
 角色不存在时第 1 层自动跳过（不破坏既有初始化），此时只剩应用层校验——这正是
 应用层不能省、但也不能单独承担安全边界的原因。若角色已创建但运行时角色不是其成员，
@@ -50,7 +54,6 @@ import typing
 
 import pandas as pd
 import sqlalchemy as sa
-import sqlparse
 
 from data.sync.base import safe_error
 from utils.config_handler import ConfigHandler
@@ -100,81 +103,198 @@ _FUNCTION_CALL_PATTERN = re.compile(r"\b([a-z_][a-z0-9_$]*)\s*\(", re.IGNORECASE
 # U&"..." 可用 \005f 之类的转义拼出 agent_message，词法上与受管标识符不同名，故整体禁用。
 _UNICODE_ESCAPE_IDENTIFIER_PATTERN = re.compile(r"\bu&\s*\"", re.IGNORECASE)
 # 危险关键字：词边界匹配，防制表符/换行/注释分隔绕过（P0-2）。
+# D02-01：补齐事务/会话控制与过程调用类语句，防止单条 SELECT 后的分号语句回切角色或提交只读事务。
 _DANGEROUS_KEYWORD_PATTERN = re.compile(
-    r"\b(DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|TRUNCATE|EXECUTE|GRANT|REVOKE|INTO|COPY)\b",
+    r"\b(DROP|DELETE|INSERT|UPDATE|ALTER|CREATE|TRUNCATE|EXECUTE|GRANT|REVOKE|INTO|COPY|"
+    r"SET|RESET|COMMIT|ROLLBACK|BEGIN|START|SAVEPOINT|DO|CALL|DISCARD|LOAD|LOCK|"
+    r"PREPARE|DEALLOCATE|LISTEN|NOTIFY|VACUUM|ANALYZE|CLUSTER|REINDEX|REFRESH|CHECKPOINT)\b",
     re.IGNORECASE,
 )
+# 语句首关键字（与词法剥离后的代码匹配，``WITH`` 保留以支持 CTE）。
+_SQL_WORD_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+# 允许的只读语句首关键字：SELECT 与 WITH（CTE 最终仍须是 SELECT / 只读查询）。
+_ALLOWED_STATEMENT_KEYWORDS = frozenset({"SELECT", "WITH"})
+_DOLLAR_QUOTE_TAG_PATTERN = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 
 
-def _statement_code_without_literals(statement: typing.Any) -> str:
-    """语句 → 去掉注释与字面量常量后的代码文本（保留双引号标识符原样）。
+class _SqlLexError(ValueError):
+    """SQL 词法扫描失败（未闭合字符串/注释/标识符），由调用方按 fail-closed 拒绝。"""
 
-    字面量（单引号、``$$...$$`` dollar-quoted、数值）内的文本不参与标识符/函数匹配
-    （它只是被服务器当参数传递的文本）；双引号是标识符引用（``Literal.String.Symbol``），
-    内容需参与匹配。
+
+def _is_identifier_char(ch: str) -> bool:
+    """字符是否可为 PostgreSQL 未加引号标识符的一部分（含 ``$`` 与非 ASCII 字母数字）。
+
+    ``E'...'`` 前缀与 ``$tag$`` dollar-quote 只有出现在 token 起始位置才生效；紧跟在
+    标识符字符之后时应视为标识符内容（如 ``foo$bar$`` 是一个标识符），否则会把
+    ``; DROP ...`` 之类的真实语句误吞进「字面量」。
     """
-    parts: list[str] = []
-    for token in statement.flatten():
-        ttype = token.ttype
-        if ttype is not None and (ttype in sqlparse.tokens.Comment or ttype in sqlparse.tokens.Literal):
-            # 双引号标识符（Literal.String.Symbol）保留内容参与匹配，其余字面量/注释整体抹去
-            parts.append(token.value if ttype in sqlparse.tokens.Literal.String.Symbol else " ")
-            continue
-        parts.append(token.value)
-    return "".join(parts)
+    return len(ch) == 1 and (ch.isalnum() or ch in "_$" or ord(ch) >= 0x80)
 
 
-def _has_effective_content(statement: typing.Any) -> bool:
-    """语句是否含有效内容（忽略空白、注释与多余分号，如 ``SELECT 1;;`` 的尾项）。"""
-    for token in statement.flatten():
-        ttype = token.ttype
-        if ttype is not None and (ttype in sqlparse.tokens.Comment or ttype in sqlparse.tokens.Whitespace):
+def _skip_single_quoted(sql: str, quote_start: int, *, backslash_escapes: bool) -> int:
+    """返回单引号字符串结束后的下标；未闭合抛 :class:`_SqlLexError`。
+
+    ``backslash_escapes`` 仅对 ``E'...'`` 为真（``\\`` 转义下一字符）；普通字符串按
+    ``standard_conforming_strings = on`` 语义只认 ``''`` 转义。
+    """
+    i = quote_start + 1
+    length = len(sql)
+    while i < length:
+        ch = sql[i]
+        if backslash_escapes and ch == "\\":
+            i += 2
             continue
-        if token.value.strip(" ;\t\r\n") == "":
+        if ch == "'":
+            if i + 1 < length and sql[i + 1] == "'":
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    raise _SqlLexError("unterminated string literal")
+
+
+def _skip_quoted_identifier(sql: str, quote_start: int) -> int:
+    """返回双引号标识符结束后的下标（``""`` 为转义）；未闭合抛 :class:`_SqlLexError`。"""
+    i = quote_start + 1
+    length = len(sql)
+    while i < length:
+        if sql[i] == '"':
+            if i + 1 < length and sql[i + 1] == '"':
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    raise _SqlLexError("unterminated quoted identifier")
+
+
+def _skip_block_comment(sql: str, comment_start: int) -> int:
+    """返回 PostgreSQL 嵌套块注释结束后的下标；未闭合抛 :class:`_SqlLexError`。"""
+    depth = 1
+    i = comment_start + 2
+    length = len(sql)
+    while i < length and depth:
+        if sql.startswith("/*", i):
+            depth += 1
+            i += 2
+        elif sql.startswith("*/", i):
+            depth -= 1
+            i += 2
+        else:
+            i += 1
+    if depth:
+        raise _SqlLexError("unterminated block comment")
+    return i
+
+
+def _scan_sql_literals(sql: str) -> tuple[str, str]:
+    """按 PostgreSQL 词法返回 ``(code, keyword_code)``。
+
+    - ``code``：注释与字符串/数值字面量抹为空格，双引号标识符原样保留（用于受管标识符、
+      执行/文件/改角色函数与 Unicode 标识符检查）。
+    - ``keyword_code``：在 ``code`` 基础上再抹去双引号标识符，仅保留裸代码（用于危险
+      关键字与多语句检查，避免字面量/标识符内的关键字造成误伤）。
+
+    字面量界定遵循 ``standard_conforming_strings = on``：``'...'`` 内仅 ``''`` 转义；
+    ``E'...'`` 额外支持 ``\\`` 转义；``$tag$...$tag$`` 与嵌套 ``/* */`` 整体视为字面量/
+    注释；行注释以 ``\\n`` 或 ``\\r`` 结束（与 PostgreSQL 词法一致）。
+    """
+    code_parts: list[str] = []
+    keyword_parts: list[str] = []
+    i = 0
+    length = len(sql)
+    while i < length:
+        ch = sql[i]
+        if sql.startswith("--", i):
+            end_of_line = length
+            for terminator in ("\n", "\r"):
+                position = sql.find(terminator, i + 2)
+                if position != -1:
+                    end_of_line = min(end_of_line, position)
+            i = end_of_line
+            code_parts.append(" ")
+            keyword_parts.append(" ")
             continue
-        return True
-    return False
+        if sql.startswith("/*", i):
+            i = _skip_block_comment(sql, i)
+            code_parts.append(" ")
+            keyword_parts.append(" ")
+            continue
+        if ch == '"':
+            end = _skip_quoted_identifier(sql, i)
+            code_parts.append(sql[i:end])
+            keyword_parts.append(" ")
+            i = end
+            continue
+        if ch == "$":
+            previous = sql[i - 1] if i > 0 else ""
+            if not _is_identifier_char(previous):
+                tag_match = _DOLLAR_QUOTE_TAG_PATTERN.match(sql, i)
+                if tag_match is not None:
+                    tag = tag_match.group(0)
+                    closing = sql.find(tag, tag_match.end())
+                    if closing == -1:
+                        raise _SqlLexError("unterminated dollar-quoted string")
+                    i = closing + len(tag)
+                    code_parts.append(" ")
+                    keyword_parts.append(" ")
+                    continue
+        if ch == "'":
+            i = _skip_single_quoted(sql, i, backslash_escapes=False)
+            code_parts.append(" ")
+            keyword_parts.append(" ")
+            continue
+        if ch in "Ee" and i + 1 < length and sql[i + 1] == "'":
+            previous = sql[i - 1] if i > 0 else ""
+            if not _is_identifier_char(previous):
+                i = _skip_single_quoted(sql, i + 1, backslash_escapes=True)
+                code_parts.append(" ")
+                keyword_parts.append(" ")
+                continue
+        code_parts.append(ch)
+        keyword_parts.append(ch)
+        i += 1
+    return "".join(code_parts), "".join(keyword_parts)
 
 
 def validate_read_only_sql(sql_query: str) -> str | None:
     """SQL 控制台应用层前置校验：通过返回 None，否则返回错误消息。
 
-    规则：单条语句 + 仅 SELECT + 无危险关键字 + 无受管表/系统目录标识符 +
+    规则：单条语句 + 仅 SELECT（含 CTE）+ 无危险关键字 + 无受管表/系统目录标识符 +
     无任意执行/文件/大对象/改角色函数。仅为快失败提示，安全边界见模块 docstring
     第 1 层（会话级只读低权限角色）。
     """
     if not isinstance(sql_query, str) or not sql_query.strip():
         return "Empty query"
     try:
-        parsed = sqlparse.parse(sql_query)
-    except Exception as e:
+        code, keyword_code = _scan_sql_literals(sql_query)
+    except _SqlLexError as e:
         # F5-P2: R9 脱敏
         return f"SQL Parse Error: {safe_error(e)}"
 
-    statements = [statement for statement in parsed if _has_effective_content(statement)]
+    statements = [part for part in keyword_code.split(";") if part.strip()]
     if not statements:
         return "Empty query"
     if len(statements) > 1:
         return "Security Alert: Only a single SQL statement is allowed."
 
-    statement = statements[0]
-    if statement.get_type() != "SELECT":
-        return f"Security Alert: Only SELECT statements are allowed. Found: {statement.get_type()}"
+    first_word = _SQL_WORD_PATTERN.match(statements[0].strip())
+    statement_type = first_word.group(0).upper() if first_word is not None else "UNKNOWN"
+    if statement_type not in _ALLOWED_STATEMENT_KEYWORDS:
+        return f"Security Alert: Only SELECT statements are allowed. Found: {statement_type}"
 
-    keyword = _DANGEROUS_KEYWORD_PATTERN.search(sql_query)
+    keyword = _DANGEROUS_KEYWORD_PATTERN.search(keyword_code)
     if keyword:
         return f"Security Alert: Dangerous keyword '{keyword.group(1).upper()}' detected in query."
 
-    code_with_quotes = _statement_code_without_literals(statement)
-    if _UNICODE_ESCAPE_IDENTIFIER_PATTERN.search(code_with_quotes):
+    if _UNICODE_ESCAPE_IDENTIFIER_PATTERN.search(code):
         return "Security Alert: Unicode-escaped identifiers are not allowed."
-    code = code_with_quotes.replace('"', "")
+    code_without_quotes = code.replace('"', "")
     for pattern in _BLOCKED_IDENTIFIER_PATTERNS:
-        identifier = pattern.search(code)
+        identifier = pattern.search(code_without_quotes)
         if identifier:
             return f"Security Alert: Access to managed identifier '{identifier.group(0)}' is not allowed."
 
-    for function_name in _FUNCTION_CALL_PATTERN.findall(code):
+    for function_name in _FUNCTION_CALL_PATTERN.findall(code_without_quotes):
         lowered = function_name.lower()
         if lowered in _BLOCKED_FUNCTION_NAMES or lowered.startswith(_BLOCKED_FUNCTION_PREFIXES):
             return f"Security Alert: Function '{lowered}' is not allowed in the SQL console."
@@ -624,7 +744,7 @@ class DataExplorerQueryClient:
         # 2. Execute with strictly Read-Only transaction and Memory Protection
         # P0-1: Use REPEATABLE READ + SET TRANSACTION READ ONLY instead of
         # AUTOCOMMIT.  AUTOCOMMIT is NOT read-only — it auto-commits every
-        # statement, allowing writes to slip through if keyword/sqlparse checks
+        # statement, allowing writes to slip through if the keyword/lexer checks
         # are bypassed (e.g. SELECT ... INTO, COPY ... TO PROGRAM).
         conn = None
         try:
