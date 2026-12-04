@@ -229,7 +229,6 @@ def _build_top_bar(
                 ),
             ],
             spacing=AppStyles.SPACING_XS,
-            wrap=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         ),
     ]
