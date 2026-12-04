@@ -440,7 +440,7 @@ class FinancialDao(BaseDao):
                         WHERE ts_code = $1 AND ann_date IS NOT NULL AND ann_date <= $2
                     ) sub
                     WHERE sub.dr = 1
-                    ORDER BY bz_sales DESC
+                    ORDER BY bz_sales DESC NULLS LAST
                     LIMIT 10
                     """,
                     (ts_code, self._to_db_date(as_of_date)),
@@ -455,7 +455,7 @@ class FinancialDao(BaseDao):
                         WHERE ts_code = $1 AND ann_date IS NOT NULL
                     ) sub
                     WHERE sub.dr = 1
-                    ORDER BY bz_sales DESC
+                    ORDER BY bz_sales DESC NULLS LAST
                     LIMIT 10
                     """,
                     (ts_code,),
@@ -487,7 +487,7 @@ class FinancialDao(BaseDao):
                             WHERE ts_code IN ({placeholders}) AND ann_date IS NOT NULL AND ann_date <= ${start_idx + chunk_len}
                         ) sub
                         WHERE sub.dr = 1
-                        ORDER BY ts_code, bz_sales DESC
+                        ORDER BY ts_code, bz_sales DESC NULLS LAST
                     """
                     ),
                     lambda chunk: [as_of],
@@ -501,7 +501,7 @@ class FinancialDao(BaseDao):
                     WHERE ts_code IN ({placeholders}) AND ann_date IS NOT NULL
                 ) sub
                 WHERE sub.dr = 1
-                ORDER BY ts_code, bz_sales DESC
+                ORDER BY ts_code, bz_sales DESC NULLS LAST
                 """,
                 None,
             )
