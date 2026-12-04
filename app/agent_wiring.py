@@ -134,6 +134,7 @@ from services.agent_service.recovery import (
 )
 from services.agent_service.roles import RoleCatalogService, RoleCatalogStore
 from services.agent_service.session_model import SessionModelStore
+from services.agent_service.stream_events import SessionStreamHub
 from services.agent_service.runtime import (
     RUNTIME_DB_NAME,
     CloseCommandIdentity,
@@ -280,6 +281,8 @@ class AgentWiring:
     session_models: SessionModelStore | None = None
     #: 资料外发许可保存/撤销端口（§9.8；未接线为 ``None``，UI 如实禁用动作）。
     data_consent: ModelConfigurationService | None = None
+    #: 会话级流展示通道（F-02；进程内、仅临时展示、不落库；未接线为 ``None``）。
+    stream_hub: SessionStreamHub | None = None
     _close_command: CloseCommandIdentity | None = None
     _receipt: CloseReadinessReceipt | None = None
     #: MCP 关停未核事实（连接未确认断开）：进入关闭回执阻塞项，不得报「已安全关闭」。
@@ -1171,6 +1174,8 @@ async def wire_agent_runtime(
 
     #: 角色目录与会话模型选择复用共享 ``app_state`` 配置域（纯构造、零 IO）。
     role_catalog, session_models = _build_role_services(engine)
+    #: F-02 会话级流展示通道：进程内有界广播（仅展示不落库）；主回合与叶共用。
+    stream_hub = SessionStreamHub()
 
     usage_dao = getattr(cache_manager, "ai_usage_dao", None)
     skills = _build_skill_catalog(dao, skills_root)
@@ -1214,6 +1219,7 @@ async def wire_agent_runtime(
             preferred_connection_provider=_build_preferred_connection_provider(dao, role_catalog, session_models),
             role_catalog=role_catalog,
             memory_services=memory_services,
+            stream_hub=stream_hub,
         )
     try:
         install_leaf_runtime(leaf_runtime)
@@ -1407,7 +1413,8 @@ async def wire_agent_runtime(
         (lambda _request, _plan_store, _read_tools: main_turn_turn)
         if main_turn_turn is not None
         else build_governed_turn_factory(
-            extra_capabilities=lambda request: memory_services.capabilities(request.identity.user_scope)
+            extra_capabilities=lambda request: memory_services.capabilities(request.identity.user_scope),
+            stream_hub=stream_hub,
         )
     )
     main_turn = MainTurnRunner(
@@ -1452,6 +1459,7 @@ async def wire_agent_runtime(
         role_catalog=role_catalog,
         session_models=session_models,
         data_consent=ModelConfigurationService(agent_dao=dao),
+        stream_hub=stream_hub,
     )
 
 

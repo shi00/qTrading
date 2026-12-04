@@ -26,7 +26,7 @@ import asyncio
 import inspect
 import logging
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, Protocol, cast
 
@@ -179,7 +179,7 @@ LEAF_QUESTION_IMPACT: Final[str] = (
 
 
 #: 叶模型回合公开事件的受治理类别（不含思考、工具参数、供应商载荷）。
-LeafStreamEventKind = Literal["text_delta", "tool_call", "finish"]
+LeafStreamEventKind = Literal["text_delta", "tool_call", "finish", "reset"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,14 +187,18 @@ class LeafStreamEvent:
     """叶模型回合的受治理公开事件。
 
     只承载展示所需事实：``text_delta`` 为最终将被保存的正文分片，``tool_name``
-    仅为已公开的工具名；不含模型调用身份 / attempt / 工具参数 / 思考内容 /
-    供应商载荷（不泄漏内部状态）。
+    仅为已公开的工具名；``reset`` 表示同一请求步骤的新 attempt 取代旧 attempt，
+    消费方应先清空旧临时文本。``session_id``/``execution_id``/``node_id`` 仅用于
+    会话级展示路由；不含模型调用身份 / attempt / 工具参数 / 思考内容 / 供应商载荷。
     """
 
     kind: LeafStreamEventKind
     sequence: int
     text_delta: str | None = None
     tool_name: str | None = None
+    session_id: str | None = None
+    execution_id: str | None = None
+    node_id: str | None = None
 
 
 #: 事件回调（可返回可等待对象，消费方 await 透传背压；异常被隔离，不影响成果）。
@@ -585,29 +589,68 @@ def _leaf_stream_event(event: Any, sequence: int) -> LeafStreamEvent | None:
     return None
 
 
-def _event_stream_handler(on_event: LeafEventHandler) -> EventStreamHandler[LeafAgentDeps]:
+def _event_stream_handler(
+    on_event: LeafEventHandler,
+    *,
+    session_id: str | None,
+    execution_id: str,
+    node_id: str,
+) -> EventStreamHandler[LeafAgentDeps]:
     """公开事件回调装配：回调异常隔离（记录类型名后继续），取消照常传播（R2）。
 
     回调只具观察语义：失败不得改变模型回合与成果事实；可等待返回值按背压 await。
     ``2.77.0`` ``ModelResponseOrigin``（#14402）：被重试取代的旧 attempt 分片不再
-    透出（避免同一回合的旧文本与新文本混排），按 ``origin.supersedes`` 判定。
+    透出（避免同一回合的旧文本与新文本混排），按 ``origin.supersedes`` 判定；
+    同一步骤的新 attempt 首次出现时先发 ``reset``，消费方据此清空旧分片。
+    事件同时携带会话/执行/节点路由事实（仅展示，不参与执行与结算）。
     """
 
     sequence = 0
-    current_origin: ModelResponseOrigin | None = None
+    latest_origins: dict[tuple[str, int], ModelResponseOrigin] = {}
 
     async def _handler(_run_context: Any, stream: Any) -> None:
-        nonlocal sequence, current_origin
+        nonlocal sequence
         async for event in stream:
             origin = getattr(event, "origin", None)
+            reset_needed = False
             if isinstance(origin, ModelResponseOrigin):
-                if current_origin is not None and current_origin.supersedes(origin):
+                key = (origin.run_id, origin.run_step)
+                prior = latest_origins.get(key)
+                if prior is not None and prior.supersedes(origin):
                     continue
-                current_origin = origin
+                reset_needed = prior is not None and origin.supersedes(prior)
+                latest_origins[key] = origin
+            if reset_needed:
+                sequence += 1
+                try:
+                    outcome = on_event(
+                        LeafStreamEvent(
+                            kind="reset",
+                            sequence=sequence,
+                            session_id=session_id,
+                            execution_id=execution_id,
+                            node_id=node_id,
+                        )
+                    )
+                    if inspect.isawaitable(outcome):
+                        await outcome
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        "[LeafAgent] event callback failed (kind=reset): %s",
+                        type(e).__name__,
+                    )
             mapped = _leaf_stream_event(event, sequence + 1)
             if mapped is None:
                 continue
             sequence += 1
+            mapped = replace(
+                mapped,
+                session_id=session_id,
+                execution_id=execution_id,
+                node_id=node_id,
+            )
             try:
                 outcome = on_event(mapped)
                 if inspect.isawaitable(outcome):
@@ -1007,7 +1050,16 @@ async def run_leaf_agent(
 
         return {"timeout": require_leaf_turn_timeout(binding)}
 
-    event_stream_handler = _event_stream_handler(on_event) if on_event is not None else None
+    event_stream_handler = (
+        _event_stream_handler(
+            on_event,
+            session_id=facts.session_id,
+            execution_id=context.execution_id,
+            node_id=context.node.node_id,
+        )
+        if on_event is not None
+        else None
+    )
     try:
         settings = _turn_model_settings()
         result = await agent.run(

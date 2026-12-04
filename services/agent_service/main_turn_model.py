@@ -26,6 +26,7 @@ import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from typing import Any, Final, Protocol
 
 from pydantic_ai import Agent, DeferredToolRequests, UsageLimits
@@ -50,6 +51,11 @@ from services.agent_service.main_turn import (
     GovernedTurnResult,
     LoopRunState,
     MainTurnRequest,
+)
+from services.agent_service.stream_events import (
+    SessionStreamEvent,
+    SessionStreamHub,
+    build_sdk_event_stream_handler,
 )
 from utils.sanitizers import DataSanitizer
 
@@ -86,6 +92,8 @@ class RouteResolver(Protocol):
 ModelFactory = Callable[..., Any]
 #: 单次原生 Agent 运行（测试注入替身；默认构造并运行原生 ``pydantic_ai.Agent``）。
 AgentInvoker = Callable[..., Awaitable[Any]]
+#: 主回合展示流回调（仅观察语义；不参与执行与结算）。
+StreamEventHandler = Callable[[SessionStreamEvent], object]
 
 
 _DISCUSS_INSTRUCTIONS: Final[str] = (
@@ -238,6 +246,7 @@ async def _invoke_agent(
     base_capabilities: Sequence[Any] | None = None,
     deadline: float | None = None,
     extra_capabilities: Sequence[Any] | None = None,
+    on_event: StreamEventHandler | None = None,
 ) -> Any:
     """受治理单次原生 Agent 运行：无研究工具、无委派，固定指令与输出。"""
 
@@ -261,6 +270,10 @@ async def _invoke_agent(
         timeout = _remaining_turn_timeout(deadline, request.identity.execution_id)
         run_kwargs["model_settings"] = {"timeout": timeout}
         run_kwargs["timeout"] = timeout
+    if on_event is not None:
+        # 显式 event_stream_handler 驱动 SDK 走 request_stream（F-02）：主回合
+        # 增量文本/工具/压缩事件实时透出；未订阅时保持原非流式路径不变。
+        run_kwargs["event_stream_handler"] = build_sdk_event_stream_handler(on_event)
     result = await agent.run(_turn_prompt(request), **run_kwargs)
     return result.output
 
@@ -343,6 +356,7 @@ async def run_governed_turn(
     invoke_agent: AgentInvoker = _invoke_agent,
     unattended: bool = False,
     extra_capabilities: Sequence[Any] | None = None,
+    on_event: StreamEventHandler | None = None,
 ) -> GovernedTurnResult:
     """一次主回合的受治理原生 Agent 调用（讨论/计划零研究动作，fail-closed）。
 
@@ -414,6 +428,9 @@ async def run_governed_turn(
         if extra_capabilities:
             # 仅在确有额外能力时透传，保持既有 invoke_agent 替身签名兼容。
             invoke_kwargs["extra_capabilities"] = extra_capabilities
+        if on_event is not None:
+            # 仅在确有展示订阅通道时透传，未接线路径保持原非流式行为。
+            invoke_kwargs["on_event"] = on_event
         output = await invoke_agent(model, **invoke_kwargs)
     except asyncio.CancelledError:
         raise
@@ -456,11 +473,13 @@ def build_governed_turn_factory(
     invoke_agent: AgentInvoker = _invoke_agent,
     unattended: bool = False,
     extra_capabilities: Callable[[MainTurnRequest], Sequence[Any]] | None = None,
+    stream_hub: SessionStreamHub | None = None,
 ) -> Callable[[MainTurnRequest, PlanStore | None, Sequence[Any] | None], Callable[[], Any]]:
     """生产主回合端口工厂：组合根注入后，每次回合按请求执行原生 Agent 调用。
 
     ``extra_capabilities`` 按请求解析内部能力（组合根用于注入跨会话记忆/历史召回）；
-    缺省不追加，行为与之前一致。
+    缺省不追加，行为与之前一致。``stream_hub`` 注入后本次回合的展示事件实时
+    发布到会话通道（仅展示，不落库、不参与结算）。
     """
 
     def _factory(
@@ -470,6 +489,23 @@ def build_governed_turn_factory(
     ) -> Callable[[], Any]:
         async def _turn() -> GovernedTurnResult:
             resolved_extra = tuple(extra_capabilities(request)) if extra_capabilities is not None else ()
+            on_event: StreamEventHandler | None = None
+            if stream_hub is not None:
+                hub = stream_hub
+                identity = request.identity
+
+                def _publish(event: SessionStreamEvent) -> None:
+                    hub.publish(
+                        identity.session_id,
+                        replace(
+                            event,
+                            execution_id=identity.execution_id,
+                            node_id=identity.node_id,
+                            source="main_turn",
+                        ),
+                    )
+
+                on_event = _publish
             return await run_governed_turn(
                 request,
                 plan_store=plan_store,
@@ -479,6 +515,7 @@ def build_governed_turn_factory(
                 invoke_agent=invoke_agent,
                 unattended=unattended,
                 extra_capabilities=resolved_extra,
+                on_event=on_event,
             )
 
         return _turn

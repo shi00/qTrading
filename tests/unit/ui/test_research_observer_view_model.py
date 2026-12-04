@@ -19,6 +19,12 @@ from core.agent_types import (
     SessionAction,
     SkillVersionRef,
 )
+from pydantic_ai.messages import PartDeltaEvent, TextPartDelta
+from services.agent_service.stream_events import (
+    SessionStreamEvent,
+    SessionStreamHub,
+    build_sdk_event_stream_handler,
+)
 from ui.viewmodels.research_observer_view_model import (
     CATCH_UP_INCOMPLETE,
     MESSAGE_BRANCH_UNAVAILABLE_KEY,
@@ -2214,6 +2220,109 @@ class TestStreamingAndCatchUp:
         assert vm.state.stream_text == ""
         assert vm.state.stream_synthetic_visible is False
         assert vm.state.progress.doing_key == PROGRESS_DOING_RUNNING
+
+    @pytest.mark.asyncio
+    async def test_stream_hub_updates_state_within_100ms(self) -> None:
+        """F-02：主回合/叶流事件经 Hub 在 100ms 内落到 stream_text。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish("s-1", SessionStreamEvent(kind="text_delta", text_delta="实时输出"))
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_text == "实时输出"
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_main_turn_sdk_delta_reaches_state_within_100ms(self) -> None:
+        """F-02：主回合 SDK PartDeltaEvent 经投影 + Hub 在 100ms 内落到 stream_text。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+        handler = build_sdk_event_stream_handler(lambda event: hub.publish("s-1", event))
+
+        async def _stream() -> Any:
+            yield PartDeltaEvent(index=0, delta=TextPartDelta(content_delta="主回合增量"))
+
+        await handler(None, _stream())
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_text == "主回合增量"
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_stream_hub_batches_deltas_and_shows_tool_name(self) -> None:
+        """F-02：50ms 内的多个 text_delta 合并为一次 state 更新，并显示当前工具名。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish("s-1", SessionStreamEvent(kind="tool_call", tool_name="web_search"))
+        hub.publish("s-1", SessionStreamEvent(kind="text_delta", text_delta="你"))
+        hub.publish("s-1", SessionStreamEvent(kind="text_delta", text_delta="好"))
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_text == "你好"
+        assert vm.state.stream_tool_name == "web_search"
+        assert len(vm.state.stream_fragments) == 1, "批合并不得为每个 token 生成片段/重绘"
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_stream_hub_reset_clears_old_attempt_text(self) -> None:
+        """F-02：重试取代旧 attempt 时先清空旧分片，不拼接脏片段。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish("s-1", SessionStreamEvent(kind="text_delta", text_delta="旧尝试"))
+        await asyncio.sleep(0.1)
+        assert vm.state.stream_text == "旧尝试"
+
+        hub.publish("s-1", SessionStreamEvent(kind="reset"))
+        hub.publish("s-1", SessionStreamEvent(kind="text_delta", text_delta="新尝试"))
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_text == "新尝试"
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_wildcard_stream_adopts_only_main_turn_session(self) -> None:
+        """F-02：新会话未知 id 时只采纳主回合事件，避免误采纳其他会话的叶流。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        vm._start_stream_watch(None)
+
+        hub.publish(
+            "s-other",
+            SessionStreamEvent(kind="text_delta", text_delta="别的叶", session_id="s-other", source="leaf"),
+        )
+        hub.publish(
+            "s-new",
+            SessionStreamEvent(kind="text_delta", text_delta="主回合", session_id="s-new", source="main_turn"),
+        )
+        hub.publish(
+            "s-new",
+            SessionStreamEvent(kind="text_delta", text_delta="本会话叶", session_id="s-new", source="leaf"),
+        )
+        hub.publish(
+            "s-other",
+            SessionStreamEvent(kind="text_delta", text_delta="别的叶2", session_id="s-other", source="leaf"),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_text == "主回合本会话叶"
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
 
     @pytest.mark.asyncio
     async def test_catch_up_uses_persisted_events_and_is_idempotent(self) -> None:

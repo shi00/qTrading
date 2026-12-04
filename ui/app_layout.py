@@ -487,6 +487,8 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             cleanup=cleanup_gateway,
             cleanup_unavailable_reason=str(getattr(agent_wiring, "cleanup_failure", "") or "") or None,
             session_models=getattr(agent_wiring, "session_models", None),
+            # F-02：会话级临时流展示通道（进程内、不落库）；未接线时为 None。
+            stream_hub=getattr(agent_wiring, "stream_hub", None),
         )
     )
     # F-09: 右侧抽屉收敛为「单槽互斥 + 宽视口第二槽」。

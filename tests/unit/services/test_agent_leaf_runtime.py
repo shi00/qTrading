@@ -57,6 +57,7 @@ from services.agent_service.leaf_runtime import (
     resolve_leaf_data_consent,
 )
 from services.agent_service.model import derive_model_call_id
+from services.agent_service.stream_events import SessionStreamHub
 from services.agent_service.workflows import (
     ActualInputBinderRegistry,
     LeafExecutionContext,
@@ -860,6 +861,47 @@ class TestLeafTicketGate:
 
 
 class TestInstallLeafRuntime:
+    async def test_default_wiring_injects_stream_publisher(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """F-02：默认装配把叶公开事件发布到会话流通道（携带出的会话 id 决定分发）。"""
+
+        from services.agent_service import leaf_agent as leaf_agent_module
+
+        captured: dict[str, Any] = {}
+
+        def _fake_build(_dao: Any, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+
+            async def _runner(*_args: Any, **_kwargs: Any) -> Any:  # pragma: no cover - 仅装配断言
+                raise AssertionError("runner not invoked")
+
+            return _runner
+
+        monkeypatch.setattr(leaf_agent_module, "build_leaf_agent_runner", _fake_build)
+        hub = SessionStreamHub()
+        subscription = hub.subscribe("session-1")
+        default_leaf_runtime(None, stream_hub=hub)
+
+        publisher = captured["on_event"]
+        assert callable(publisher)
+        publisher(
+            leaf_agent_module.LeafStreamEvent(
+                kind="text_delta",
+                sequence=1,
+                text_delta="叶分片",
+                session_id="session-1",
+                execution_id="execution-1",
+                node_id="n1",
+            )
+        )
+
+        event = await asyncio.wait_for(subscription.get(), timeout=0.2)
+        assert event is not None
+        assert event.text_delta == "叶分片"
+        assert event.session_id == "session-1"
+        assert event.execution_id == "execution-1"
+        assert event.node_id == "n1"
+        assert event.source == "leaf"
+
     def test_install_registers_binder_and_ticket_gate(self) -> None:
         dao = _FakeDao()
         ActualInputBinderRegistry._reset_singleton()

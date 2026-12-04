@@ -327,12 +327,21 @@ def build_progress_section(state: ResearchObserverState) -> list[ft.Control]:
 def build_stream_section(state: ResearchObserverState) -> list[ft.Control]:
     """增量流式呈现（真实模型片段与合成/占位片段分列，不混排为结论正文）。"""
 
-    if not state.stream_fragments:
+    if not state.stream_fragments and state.stream_tool_name is None:
         return []
     rows: list[ft.Control] = [section_title("agent_research_stream")]
+    if state.stream_tool_name:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_stream_tool_active_fmt").format(tool=state.stream_tool_name),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
     if state.stream_text:
         rows.append(assistant_markdown(state.stream_text))
-    else:
+    elif state.stream_fragments:
+        # 有片段但没有真实模型正文（如仅占位）时如实提示；仅工具名时不误报占位。
         rows.append(hint_text("agent_research_stream_no_model_text"))
     if state.stream_synthetic_visible:
         rows.append(
