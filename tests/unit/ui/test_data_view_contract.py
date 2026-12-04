@@ -1211,6 +1211,101 @@ class TestSQLConsoleTabComponentBody:
 
 
 # ============================================================================
+# 结果表稳定性: SQLConsoleTab 编辑不清空表格 (P1-02)
+# ============================================================================
+
+
+class TestSQLConsoleTabResultMemo:
+    """P1-02: SQL 文本编辑触发重渲染时，结果表行/列对象身份必须保持稳定。
+
+    ``DataTable2`` 的 key 为 ``f"dt2_{id(rows_list)}"``；行 list 每次重渲染重建会让
+    Flutter 端整表卸载重建（翻页/滚动位置归零 + 打字卡顿）。``on_change`` 只改
+    sql_text，不应影响结果表 key。
+    """
+
+    @staticmethod
+    def _probe_paginated_table(captured: list[dict[str, Any]]) -> Any:
+        """记录 PaginatedTable 实参的替身 (返回占位控件)。"""
+
+        def _probe(**kwargs: Any) -> ft.Control:
+            captured.append(kwargs)
+            return ft.Container()
+
+        return _probe
+
+    @staticmethod
+    def _mount_with_sql_result() -> tuple[Any, list[dict[str, Any]]]:
+        """挂载带查询结果的 SQLConsoleTab, 返回 (component, PaginatedTable 实参记录)。"""
+        from ui.views.data_view import SQLConsoleTab
+
+        vm = _FakeDataExplorerViewModel()
+        vm._set_state(
+            sql_success=True,
+            sql_result_columns=("col1",),
+            sql_result_rows=(SqlResultRow(values=(1,)), SqlResultRow(values=(2,))),
+            sql_error=None,
+        )
+        component = make_component(SQLConsoleTab, state=vm.state, vm=vm)
+        captured: list[dict[str, Any]] = []
+
+        with patch("ui.views.data_view.PaginatedTable", TestSQLConsoleTabResultMemo._probe_paginated_table(captured)):
+            _mount(component)
+        return component, captured
+
+    @staticmethod
+    def _data_table_key(rows: Any, columns: Any) -> Any:
+        """用真实 DataTable2Table 渲染, 返回 DataTable2.key (与生产同一构建路径)。"""
+        from ui.components.datatable2_table import DataTable2Table
+
+        component = make_component(DataTable2Table, rows=rows, columns=columns)
+        run_mount_effects(component)
+        return render_once(component).key
+
+    def test_editor_change_keeps_data_table_key(
+        self,
+        mock_i18n_state,
+        mock_app_colors_state,
+        mock_metadata,
+    ):
+        """on_change 触发重渲染后, 结果行/列仍是同一对象, DataTable2.key 不变。"""
+        component, captured = self._mount_with_sql_result()
+        key_before = self._data_table_key(captured[-1]["rows"], captured[-1]["columns"])
+        rows_before = captured[-1]["rows"]
+        cols_before = captured[-1]["columns"]
+
+        with patch("ui.views.data_view.PaginatedTable", TestSQLConsoleTabResultMemo._probe_paginated_table(captured)):
+            result = render_once(component)
+            editor = _find_by_type(result, fce.CodeEditor)[0]
+            editor.on_change(MagicMock(data="SELECT 1"))
+            render_once(component)
+
+        assert captured[-1]["rows"] is rows_before, "按键编辑不得重建结果行 list"
+        assert captured[-1]["columns"] is cols_before, "按键编辑不得重建结果列 list"
+        key_after = self._data_table_key(captured[-1]["rows"], captured[-1]["columns"])
+        assert key_after == key_before, "DataTable2.key 必须保持稳定, 否则整表卸载重建"
+
+    def test_locale_change_rebuilds_columns_only(
+        self,
+        mock_i18n_state,
+        mock_app_colors_state,
+        mock_metadata,
+    ):
+        """locale 变化需重建列 (列名翻译), 但行数据与 locale 无关应命中缓存。"""
+        from core.i18n import I18n
+
+        component, captured = self._mount_with_sql_result()
+        rows_before = captured[-1]["rows"]
+        cols_before = captured[-1]["columns"]
+
+        I18n.set_locale("en_US")
+        with patch("ui.views.data_view.PaginatedTable", TestSQLConsoleTabResultMemo._probe_paginated_table(captured)):
+            render_once(component)
+
+        assert captured[-1]["rows"] is rows_before, "locale 变化不应重建行数据"
+        assert captured[-1]["columns"] is not cols_before, "locale 变化必须重建列名翻译"
+
+
+# ============================================================================
 # 文案一致性: SQL 执行按钮快捷键声明 (ADD-UI-005)
 # ============================================================================
 
