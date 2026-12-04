@@ -2621,7 +2621,9 @@ class TestFinancialDisclosureCheckpoint:
         day19_calls = _financial_status_calls(ctx, datetime.date(2024, 10, 19))
         assert any(c.kwargs.get("status") == "failed" for c in day19_calls)
         day20_calls = _financial_status_calls(ctx, datetime.date(2024, 10, 20))
-        assert day20_calls and "status" not in day20_calls[0].kwargs
+        # D03-03/R22：20 日自身虽成功，但更早的 19 日仍未解决，不得以 success 推进
+        # last_data_date（否则冷启动回落到该水位会永久跳过 19 日）。
+        assert day20_calls and day20_calls[0].kwargs.get("status") == "partial"
 
         # 第二轮：A 仍失败，检查点不得跨过 19 日，pending 依旧保留
         ctx.cache.sync_dao.update_sync_status.reset_mock()
@@ -2781,6 +2783,83 @@ class TestFinancialDisclosureCheckpoint:
 
         assert store.values["financial_disclosure_checkpoint"] == "20241025"
         ctx.api.get_disclosure_date.assert_not_awaited()
+
+
+class TestFinancialDisclosureColdStartWatermark:
+    """D03-03/R22: 冷启动首日披露失败不得被后续成功日推进的 last_data_date 永久越过。"""
+
+    @pytest.mark.asyncio
+    async def test_cold_start_failed_disclosure_day_is_persisted_and_retried(self):
+        from data.sync.financial import (
+            _FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY,
+            _load_disclosure_failed_days,
+        )
+
+        ctx = make_ctx()
+        # 无披露检查点、且无已确认 last_data_date：增量窗口从 30 天回看底线起算。
+        ctx.cache.sync_dao.get_sync_status = AsyncMock(
+            return_value={
+                "last_sync_date": datetime.datetime(2024, 11, 19),
+                "last_data_date": None,
+                "status": "partial",
+            }
+        )
+        _wire_per_stock_core_apis(ctx)
+        ctx.api.get_fina_mainbz = AsyncMock(return_value=pd.DataFrame())
+        ctx.api.get_fina_audit = AsyncMock(return_value=pd.DataFrame())
+
+        def disclosure(date=None, **kwargs):
+            if date == "20241020":
+                raise TimeoutError("simulated disclosure failure for 20241020")
+            return None
+
+        ctx.api.get_disclosure_date = AsyncMock(side_effect=disclosure)
+        store = _FakeAppStateStore()
+        strategy = FinancialSyncStrategy(ctx)
+
+        # 第 1 轮：窗口 [20241020, 20241119]，首日 D0=20241020 披露接口失败。
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 11, 19, 16)),
+        ):
+            await strategy.run()
+
+        # D0 失败被持久化；D1 自身正常但存在更早缺口 → 不得以 success 推进 last_data_date。
+        assert _load_disclosure_failed_days(store.values.get(_FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY)) == {
+            datetime.date(2024, 10, 20)
+        }
+        day0_calls = _financial_status_calls(ctx, datetime.date(2024, 10, 20))
+        assert any(c.kwargs.get("status") == "failed" for c in day0_calls)
+        day1_calls = _financial_status_calls(ctx, datetime.date(2024, 10, 21))
+        assert day1_calls and day1_calls[0].kwargs.get("status") == "partial"
+        assert "financial_disclosure_checkpoint" not in store.values
+
+        # 第 2 轮：时钟推进，D0 已滑出 30 天回看窗口；仍必须经持久化失败日重试 D0。
+        ctx.api.get_disclosure_date.reset_mock()
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 12, 1, 16)),
+        ):
+            await strategy.run()
+
+        retried_dates = {c.kwargs.get("date") for c in ctx.api.get_disclosure_date.await_args_list}
+        assert "20241020" in retried_dates
+        # 仍失败：失败日保留，检查点/水位不推进。
+        assert _load_disclosure_failed_days(store.values.get(_FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY)) == {
+            datetime.date(2024, 10, 20)
+        }
+        assert "financial_disclosure_checkpoint" not in store.values
+
+    def test_load_disclosure_failed_days_fails_open_on_invalid_payload(self):
+        from data.sync.financial import _dump_disclosure_failed_days, _load_disclosure_failed_days
+
+        assert _load_disclosure_failed_days(None) == set()
+        assert _load_disclosure_failed_days("") == set()
+        assert _load_disclosure_failed_days("not-json") == set()
+        assert _load_disclosure_failed_days("{}") == set()
+        parsed = _load_disclosure_failed_days('["20241020", "bogus", "20241021"]')
+        assert parsed == {datetime.date(2024, 10, 20), datetime.date(2024, 10, 21)}
+        assert _load_disclosure_failed_days(_dump_disclosure_failed_days(parsed)) == parsed
 
 
 def _make_stateful_step4(ctx, initial: set[str] | None = None) -> set[str]:
