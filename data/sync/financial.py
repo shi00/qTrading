@@ -241,7 +241,14 @@ def _dedup_financial_df(df: pd.DataFrame) -> pd.DataFrame:
     去重，使财报更正/追溯调整能被持久化而非 UPSERT 覆盖。主键已扩展为
     (ts_code, end_date, ann_date)，同一 (end_date, ann_date) 只保留一行即可。
 
-    For DataFrames with 'ann_date' column, sorts by [end_date, ann_date] ascending
+    D03-02: Tushare 财报对同一 (ts_code, end_date, ann_date) 会返回合并（1）/
+    单季（2/4）/母公司（6）等多口径行，更正版本另以 update_flag=1 标记。
+    ``financial_reports`` 主键不含 report_type，因此：
+    1. 存在 report_type 列且含合并口径时，先过滤为 "1"（防御上游混合口径数据）；
+    2. 存在 update_flag 列时将其加入排序键，升序 keep="last" 确定性保留更正后的
+       合并报表，消除对上游行序的依赖（R24 数据正确性）。
+
+    For DataFrames with 'ann_date' column, sorts by [end_date, ann_date, ...] ascending
     and keeps the last row per (end_date, ann_date). This preserves every disclosed
     version; identical duplicated rows (same end_date + ann_date) collapse to one.
 
@@ -251,12 +258,33 @@ def _dedup_financial_df(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
         return df
 
+    if "report_type" in df.columns:
+        # Tushare 以字符串返回；兼容上游/测试可能出现的数值类型（1 / 1.0 / "1"）。
+        is_merged = pd.to_numeric(df["report_type"], errors="coerce") == 1
+        if bool(is_merged.any()):
+            df = df.loc[is_merged.to_numpy()]
+
     if "ann_date" in df.columns:
         sort_cols = ["end_date", "ann_date"]
-        ascending = [True, True]
-        return df.sort_values(by=sort_cols, ascending=ascending, na_position="first").drop_duplicates(
+        ordered = df
+        temp_cols: list[str] = []
+        if "report_type" in ordered.columns:
+            # 过滤后仅在无合并口径的兜底数据中仍可能多值；数值化后排序避免混合类型比较异常。
+            ordered = ordered.assign(__d03_02_report_type_sort=pd.to_numeric(ordered["report_type"], errors="coerce"))
+            sort_cols.append("__d03_02_report_type_sort")
+            temp_cols.append("__d03_02_report_type_sort")
+        if "update_flag" in ordered.columns:
+            # 统一转字符串排序，避免混合类型比较异常；na_position="first" 使缺失
+            # 标志排在前，keep="last" 优先保留非空/更正（"1"）版本。
+            ordered = ordered.assign(__d03_02_update_flag_sort=ordered["update_flag"].astype("string"))
+            sort_cols.append("__d03_02_update_flag_sort")
+            temp_cols.append("__d03_02_update_flag_sort")
+        result = ordered.sort_values(by=sort_cols, ascending=True, na_position="first").drop_duplicates(
             subset=["end_date", "ann_date"], keep="last"
         )
+        if temp_cols:
+            result = result.drop(columns=temp_cols)
+        return result
     return df.sort_values("end_date").drop_duplicates(subset=["end_date"], keep="last")
 
 
