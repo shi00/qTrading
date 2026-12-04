@@ -35,6 +35,7 @@ from ui.viewmodels.task_center_view_model import (
     TaskStatus,
 )
 from utils.log_decorators import UILogger
+from utils.app_env import is_e2e_mode
 from utils.time_utils import get_now
 
 logger = logging.getLogger(__name__)
@@ -127,6 +128,57 @@ def _task_time_summary(row: TaskRow, now: datetime.datetime | None) -> str | Non
     return f"{elapsed_text} · {I18n.get('task_remaining_fmt', duration=_format_duration(remaining))}"
 
 
+@ft.component
+def _RunningElapsedText(row: TaskRow, active: bool = True) -> ft.Control:
+    """运行中任务的「已耗时 · 预计剩余」叶子组件（1s ticker 局部化）。
+
+    ticker 只驱动本叶子重渲染，父级任务列表不再每秒全量重建。
+    ``active=False``（页面不可见）时不启动 ticker；切回激活后由 props 变化重建，
+    渲染时按墙钟即时计算，不累计隐藏期间的假时间。
+    """
+    _tick_count, set_tick_count = ft.use_state(0)
+    tick_counter_ref = ft.use_ref(0)
+    ticker_task_ref = ft.use_ref(None)
+
+    def _setup_ticker() -> None:
+        # 仅页面可见时启动 1s ticker；隐藏页不参与每秒唤醒。
+        if not active:
+            return
+        page = _get_page()
+        # FakePage（单测）无 run_task 时跳过，避免测试上下文报错
+        if page is None or not hasattr(page, "run_task"):
+            return
+
+        async def _tick() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(1)
+                    tick_counter_ref.current = (tick_counter_ref.current or 0) + 1
+                    set_tick_count(tick_counter_ref.current)
+            except asyncio.CancelledError:
+                raise  # R2: 必须传播，配合优雅停机
+
+        ticker_task_ref.current = page.run_task(_tick)
+
+    def _cleanup_ticker() -> None:
+        # 置 None 保证重复 cleanup 不重复 cancel，重激活只建一个 ticker。
+        if ticker_task_ref.current is not None:
+            ticker_task_ref.current.cancel()
+            ticker_task_ref.current = None
+
+    ft.use_effect(_setup_ticker, dependencies=[active], cleanup=_cleanup_ticker)
+
+    summary = _task_time_summary(row, get_now())
+    if summary is None:
+        return ft.Container()
+    return ft.Text(
+        summary,
+        size=AppStyles.FONT_SIZE_CAPTION,
+        color=AppColors.INFO,
+        italic=True,
+    )
+
+
 def _get_status_label(status: TaskStatus) -> str:
     return I18n.get(_STATUS_I18N_MAP.get(status, "task_status_queued"), status.value)
 
@@ -163,6 +215,7 @@ def _build_task_card(
     on_view_details: Callable[[str], None] | None = None,
     on_reopen_source: Callable[[str], None] | None = None,
     now: datetime.datetime | None = None,
+    elapsed_factory: Callable[[TaskRow], ft.Control] | None = None,
 ) -> ft.Control:
     """Build a single task card with status badge, progress, and actions.
 
@@ -305,18 +358,23 @@ def _build_task_card(
         color=AppColors.TEXT_HINT,
         italic=True,
     )
-    # MINOR-11: 运行中任务追加「已耗时 · 预计剩余」文本 (now 参数保持纯函数可测)。
-    time_summary = _task_time_summary(row, now)
-    if time_summary is not None:
+    # MINOR-11: 运行中任务追加「已耗时 · 预计剩余」文本。生产侧经 ``elapsed_factory``
+    # 注入带 1s ticker 的叶子组件（只局部重渲染）；未注入时退回静态文本，保持纯函数可测。
+    if row.status == TaskStatus.RUNNING and row.started_at is not None and now is not None:
+        elapsed_control = (
+            elapsed_factory(row)
+            if elapsed_factory is not None
+            else ft.Text(
+                _task_time_summary(row, now) or "",
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.INFO,
+                italic=True,
+            )
+        )
         time_text = ft.Row(
             [
                 time_text,
-                ft.Text(
-                    time_summary,
-                    size=AppStyles.FONT_SIZE_CAPTION,
-                    color=AppColors.INFO,
-                    italic=True,
-                ),
+                elapsed_control,
             ],
             spacing=10,
             tight=True,
@@ -405,6 +463,7 @@ def _build_task_card(
     left_border_color = status_color if row.status == TaskStatus.RUNNING else AppColors.TRANSPARENT
 
     card = ft.Container(
+        key=f"task_{row.id}",
         content=ft.Column(
             [
                 top_row,
@@ -448,49 +507,6 @@ def TaskCenterView(active: bool = True) -> ft.Container:
     details_task_id, set_details_task_id = ft.use_state(None)
     # MINOR-11: 取消确认对话框状态 (待取消的 task_id, None = 关闭)
     pending_cancel_id, set_pending_cancel_id = ft.use_state(None)
-
-    # MINOR-11: 每秒刷新运行中任务的「已耗时 / 预计剩余」文本。
-    # F10: ticker 仅在「页面可见(active) 且 存在运行中任务」时启用——生产七页常驻时
-    # 切到别页不卸载组件，旧实现只按 running_count>0 启停，隐藏页只要有运行任务就
-    # 每秒唤醒重渲染任务中心。deps 同时含 active 与 has_running，任一变化即经统一
-    # cleanup 路径取消旧 ticker 并按需重建（重激活只建一个）。耗时文本按墙钟即时计算
-    # （_task_time_summary 以渲染时 get_now() 差值计），切回页面因 active 变化触发
-    # 重渲染即显示最新时长，不以隐藏期间暂停的 tick 累计假时间。
-    _tick_count, set_tick_count = ft.use_state(0)
-    tick_counter_ref = ft.use_ref(0)
-    ticker_task_ref = ft.use_ref(None)
-    has_running = state.running_count > 0
-    ticker_enabled = active and has_running
-
-    def _setup_ticker() -> None:
-        # F10: use_effect 的 setup 在 deps 变化时必被调用 (与 deps 取值无关)，因此需
-        # 显式守卫——仅页面可见且确有运行中任务时启动 1s ticker，否则不创建循环。
-        if not ticker_enabled:
-            return
-        page = _get_page()
-        # FakePage（单测）无 run_task 时跳过，避免测试上下文报错
-        if page is None or not hasattr(page, "run_task"):
-            return
-
-        async def _tick() -> None:
-            try:
-                while True:
-                    await asyncio.sleep(1)
-                    tick_counter_ref.current = (tick_counter_ref.current or 0) + 1
-                    set_tick_count(tick_counter_ref.current)
-            except asyncio.CancelledError:
-                raise  # R2: 必须传播，配合优雅停机
-
-        ticker_task_ref.current = page.run_task(_tick)
-
-    def _cleanup_ticker() -> None:
-        # F10: 切离页面 (active→False)、任务归零 (has_running→False)、组件卸载均经此
-        # 统一清理路径；置 None 保证重复 cleanup 不重复 cancel，重激活只建一个 ticker。
-        if ticker_task_ref.current is not None:
-            ticker_task_ref.current.cancel()
-            ticker_task_ref.current = None
-
-    ft.use_effect(_setup_ticker, dependencies=[active, has_running], cleanup=_cleanup_ticker)
 
     # --- Handlers ---
     def _on_cancel(task_id: str) -> None:
@@ -620,6 +636,11 @@ def TaskCenterView(active: bool = True) -> ft.Container:
                 on_view_details=_on_view_details,
                 on_reopen_source=_on_reopen_source,
                 now=get_now(),
+                elapsed_factory=lambda r: _RunningElapsedText(
+                    row=r,
+                    active=active,
+                    key=f"elapsed_{r.id}",  # type: ignore[reportCallIssue]  # Flet component wrapper 运行时提取 key
+                ),
             )
             for row in page_rows
         ]
@@ -629,6 +650,8 @@ def TaskCenterView(active: bool = True) -> ft.Container:
         expand=True,
         spacing=0,
         padding=ft.Padding.only(top=8),
+        # E2E 需要完整语义树（全部卡片可被 anchor 定位），故仅在非 E2E 模式按需构建。
+        build_controls_on_demand=not is_e2e_mode(),
     )
     # PR-4 Task 4.1 P2-3: 任务列表区域 anchor 化 (LABEL kind, E2E 探测任务列表存在性)
     scroll_area = anchored(EIDS.TASK_CENTER.TASK_LIST, scroll_area)

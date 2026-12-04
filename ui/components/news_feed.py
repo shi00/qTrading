@@ -482,9 +482,21 @@ def _build_date_separator(date_obj: datetime.date, today: datetime.date) -> ft.C
     )
 
 
+def _news_row_key(row: NewsRow) -> str:
+    """资讯行的稳定业务键（列表 diff 用）：优先入库 ``news_id``，缺失时用复合键。
+
+    实时推送项尚未回读 DB 时 ``news_id`` 为 None，此时用 ``(publish_time, content)``
+    复合键——与 HomeViewModel 无 id 行的幂等合并身份一致，避免位置下标导致顶部前插
+    后所有已有项 key 变化而全量 patch。
+    """
+    if row.news_id is not None:
+        return f"news_{row.news_id}"
+    return f"news_fb_{row.publish_time}_{hash(row.content)}"
+
+
 def _build_news_item(
     row: NewsRow,
-    news_id: str,
+    item_key: str,
     on_view_stock: Callable[[str], None] | None = None,
     today: datetime.date | None = None,
     valid_stock_codes: frozenset[str] | None = None,
@@ -494,7 +506,7 @@ def _build_news_item(
 ) -> ft.Container:
     """Build a single news item container (pure function).
 
-    Receives a NewsRow + key, no state dependency.
+    Receives a NewsRow + stable ``item_key``, no state dependency.
     ``today`` 用于判定"今日/非今日"显示格式；缺省取 ``get_now().date()``
     （测试应显式注入固定日期，与生产取日期同源）。
     ``valid_stock_codes`` 为有效 6 位股票代码集合 (stock_basic)，用于校验括号内
@@ -584,7 +596,7 @@ def _build_news_item(
             )
 
     return ft.Container(
-        key=news_id,
+        key=item_key,
         content=ft.Column(
             [
                 ft.Row(tag_row_controls, alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
@@ -615,7 +627,7 @@ def _build_news_controls(
     """
     controls: list[ft.Control] = []
     current_date: datetime.date | None = None
-    for i, row in enumerate(news_rows):
+    for row in news_rows:
         parsed = _parse_publish_time(row.publish_time)
         row_date = parsed.date() if parsed is not None else None
         if row_date is not None and row_date != current_date:
@@ -624,7 +636,7 @@ def _build_news_controls(
         controls.append(
             _build_news_item(
                 row,
-                str(i),
+                _news_row_key(row),
                 on_view_stock=on_view_stock,
                 today=today,
                 valid_stock_codes=valid_stock_codes,
