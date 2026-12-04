@@ -109,6 +109,46 @@ class TestNewsInsightIntegration(TestDatabaseBase):
             assert (df["source_kind"] == r["source_kind"]).any()
         assert await self._count(MarketNews) == 2
 
+    async def test_batch_repeat_write_preserves_scored_fields(self):
+        """D02-05：同键重复批量写入的 None 不得清空已打分/已分类字段。"""
+        stamp = datetime.datetime(2024, 6, 15, 10, 0, 0)
+        first = _row(
+            source_kind="news",
+            content="已打分新闻正文",
+            title="已打分新闻标题",
+            publish_time=stamp,
+            sentiment="positive",
+            category_l1="财务",
+            category_l2="财报",
+            tags="财报,业绩",
+        )
+        ids = await self.dao.save_market_news_batch([first])
+        assert len(ids) == 1
+        # 实时抓取重放：同键但打分/分类字段缺失（None），不得覆盖既有结果
+        replay = _row(
+            source_kind="news",
+            content="已打分新闻正文",
+            title="已打分新闻标题",
+            publish_time=stamp,
+        )
+        ids2 = await self.dao.save_market_news_batch([replay])
+        assert ids2 == ids
+        async with self.engine.begin() as conn:
+            result = await conn.execute(
+                select(
+                    MarketNews.sentiment,
+                    MarketNews.category_l1,
+                    MarketNews.category_l2,
+                    MarketNews.tags,
+                ).where(MarketNews.id == ids[0])
+            )
+            stored = result.mappings().one()
+        assert stored["sentiment"] == "positive"
+        assert stored["category_l1"] == "财务"
+        assert stored["category_l2"] == "财报"
+        assert stored["tags"] == "财报,业绩"
+        assert await self._count(MarketNews) == 1
+
     async def test_home_filter_excludes_announcement_news_and_keeps_null(self):
         """首页快讯查询不返回 announcement/news，仍返回源 source_kind IS NULL 行；limit/offset 生效。"""
         base = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
