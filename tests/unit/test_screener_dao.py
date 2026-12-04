@@ -4,6 +4,7 @@
 # 测试行为由测试用例本身验证。
 
 import asyncio
+import contextlib
 import datetime
 import re
 
@@ -1069,7 +1070,44 @@ class TestQuoteDaoGetSuspendFlags:
         assert await dao.get_suspend_flags(["000001.SZ"], [datetime.date(2024, 6, 17)]) == set()
 
 
+def _stub_guarded_begin(dao, conn=None, *, rollbacks: list | None = None):
+    """D02-09: 以假事务上下文替换 _guarded_begin；异常穿出上下文即视为回滚。"""
+    tx_conn = conn if conn is not None else MagicMock()
+
+    @contextlib.asynccontextmanager
+    async def _fake(conn_arg=None):
+        try:
+            yield tx_conn
+        except Exception:
+            if rollbacks is not None:
+                rollbacks.append(True)
+            raise
+
+    dao._guarded_begin = _fake  # type: ignore[method-assign]  # 测试替身：隔离真实事务
+    return tx_conn
+
+
+def _fake_query_result(rows: list[tuple]):
+    """构造 conn.exec_driver_sql 返回的类 CursorResult（keys + fetchall）。"""
+    result = MagicMock()
+    result.keys.return_value = ["id", "trade_date", "strategy_name", "ts_code", "run_id"]
+    result.fetchall.return_value = rows
+    return result
+
+
 class TestScreenerDaoSaveScreeningResults:
+    @staticmethod
+    def _record(**overrides):
+        base = {
+            "run_id": "r1",
+            "strategy_name": "strategy_ai_active_name",
+            "ts_code": "000001.SZ",
+            "trade_date": "20240615",
+            "name": "Test",
+        }
+        base.update(overrides)
+        return base
+
     @pytest.mark.asyncio
     async def test_empty_records(self):
         dao = ScreenerDao(MagicMock())
@@ -1088,50 +1126,39 @@ class TestScreenerDaoSaveScreeningResults:
     async def test_with_dict_records(self):
         dao = ScreenerDao(MagicMock())
         dao._save_upsert = AsyncMock(return_value=1)
-        records = [
-            {
-                "run_id": "r1",
-                "ts_code": "000001.SZ",
-                "name": "Test",
-                "trade_date": "20240615",
-            }
-        ]
-        await dao.save_screening_results(records)
-        dao._save_upsert.assert_called_once()
+        conn = _stub_guarded_begin(dao)
+        await dao.save_screening_results([self._record()])
+        dao._save_upsert.assert_awaited_once()
+        assert dao._save_upsert.call_args.kwargs["conn"] is conn
 
     @pytest.mark.asyncio
     async def test_with_thinking(self):
         dao = ScreenerDao(MagicMock())
         dao._save_upsert = AsyncMock(return_value=1)
+        conn = _stub_guarded_begin(dao)
         dao._save_thinking = AsyncMock()
-        records = [
+        await dao.save_screening_results([self._record(thinking="AI analysis")])
+        dao._save_thinking.assert_awaited_once()
+        thinking_records, tx_conn = dao._save_thinking.call_args.args
+        assert tx_conn is conn
+        assert thinking_records == [
             {
-                "run_id": "r1",
+                "trade_date": datetime.date(2024, 6, 15),
+                "strategy_name": "strategy_ai_active_name",
                 "ts_code": "000001.SZ",
-                "name": "Test",
-                "trade_date": "20240615",
+                "run_id": "r1",
                 "thinking": "AI analysis",
             }
         ]
-        await dao.save_screening_results(records)
-        dao._save_thinking.assert_called_once()
 
     @pytest.mark.asyncio
     async def test_uses_three_field_pk_columns(self):
         """RV-03: save_screening_results 应以 (trade_date, strategy_name, ts_code, run_id) 为主键传参。"""
         dao = ScreenerDao(MagicMock())
         dao._save_upsert = AsyncMock(return_value=1)
-        records = [
-            {
-                "run_id": "r1",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "Test",
-            }
-        ]
-        await dao.save_screening_results(records)
-        dao._save_upsert.assert_called_once()
+        _stub_guarded_begin(dao)
+        await dao.save_screening_results([self._record()])
+        dao._save_upsert.assert_awaited_once()
         call_kwargs = dao._save_upsert.call_args.kwargs
         assert call_kwargs["pk_columns"] == ["trade_date", "strategy_name", "ts_code", "run_id"]
 
@@ -1141,29 +1168,12 @@ class TestScreenerDaoSaveScreeningResults:
         不同 run_id 各自保留（不再覆盖）。"""
         dao = ScreenerDao(MagicMock())
         dao._save_upsert = AsyncMock(return_value=1)
+        _stub_guarded_begin(dao)
         records = [
-            {
-                "run_id": "r1",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "First",
-            },
-            {
-                "run_id": "r2",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "Latest",
-            },
+            self._record(run_id="r1", name="First"),
+            self._record(run_id="r2", name="Latest"),
             # 同 (4 键) 重复行：预去重保留最新
-            {
-                "run_id": "r2",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "Latest2",
-            },
+            self._record(run_id="r2", name="Latest2"),
         ]
         await dao.save_screening_results(records)
         df = dao._save_upsert.call_args.kwargs["df"]
@@ -1178,22 +1188,8 @@ class TestScreenerDaoSaveScreeningResults:
         而非输入条数（2）——调用方据此发「已保存 N 条」并推进完成标记。"""
         dao = ScreenerDao(MagicMock())
         dao._save_upsert = AsyncMock(return_value=1)
-        records = [
-            {
-                "run_id": "r1",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "First",
-            },
-            {
-                "run_id": "r1",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "Latest",
-            },
-        ]
+        _stub_guarded_begin(dao)
+        records = [self._record(name="First"), self._record(name="Latest")]
         result = await dao.save_screening_results(records)
         assert len(dao._save_upsert.call_args.kwargs["df"]) == 1
         assert result == 1
@@ -1203,22 +1199,8 @@ class TestScreenerDaoSaveScreeningResults:
         """D05-001: 不同 run_id 各自成行，返回值等于 _save_upsert 的实际落库数（2）。"""
         dao = ScreenerDao(MagicMock())
         dao._save_upsert = AsyncMock(return_value=2)
-        records = [
-            {
-                "run_id": "r1",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "First",
-            },
-            {
-                "run_id": "r2",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "Second",
-            },
-        ]
+        _stub_guarded_begin(dao)
+        records = [self._record(run_id="r1", name="First"), self._record(run_id="r2", name="Second")]
         assert await dao.save_screening_results(records) == 2
         assert len(dao._save_upsert.call_args.kwargs["df"]) == 2
 
@@ -1227,17 +1209,90 @@ class TestScreenerDaoSaveScreeningResults:
         """D05-001: 写库异常必须上抛，调用方不得拿到「已落库条数」而误判成功。"""
         dao = ScreenerDao(MagicMock())
         dao._save_upsert = AsyncMock(side_effect=RuntimeError("boom"))
-        records = [
-            {
-                "run_id": "r1",
-                "strategy_name": "strategy_ai_active_name",
-                "ts_code": "000001.SZ",
-                "trade_date": "20240615",
-                "name": "First",
-            }
-        ]
+        rollbacks: list[bool] = []
+        _stub_guarded_begin(dao, rollbacks=rollbacks)
         with pytest.raises(RuntimeError, match="boom"):
-            await dao.save_screening_results(records)
+            await dao.save_screening_results([self._record(name="First")])
+        assert rollbacks == [True]
+
+    @pytest.mark.asyncio
+    async def test_same_run_id_two_strategies_link_own_history_id(self):
+        """D02-09: 同 run_id + 同 ts_code 下两条不同 strategy_name 各自精准关联 history_id。"""
+        dao = ScreenerDao(MagicMock())
+        dao._read_db = AsyncMock(side_effect=AssertionError("反查不得另起 _read_db 连接"))
+        dao._save_upsert = AsyncMock(return_value=2)
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock(
+            return_value=_fake_query_result(
+                [
+                    (11, datetime.date(2024, 6, 15), "strategy_a", "000001.SZ", "r1"),
+                    (22, datetime.date(2024, 6, 15), "strategy_b", "000001.SZ", "r1"),
+                ]
+            )
+        )
+        _stub_guarded_begin(dao, conn)
+        records = [
+            self._record(strategy_name="strategy_a", thinking="A reasoning"),
+            self._record(strategy_name="strategy_b", thinking="B reasoning"),
+        ]
+        assert await dao.save_screening_results(records) == 2
+
+        assert dao._save_upsert.await_count == 2
+        thinking_calls = [
+            call for call in dao._save_upsert.call_args_list if call.kwargs["table_name"] == "screening_thinking"
+        ]
+        assert len(thinking_calls) == 1
+        thinking_df = thinking_calls[0].kwargs["df"]
+        assert thinking_calls[0].kwargs["conn"] is conn
+        assert dict(zip(thinking_df["history_id"], thinking_df["thinking"], strict=True)) == {
+            11: "A reasoning",
+            22: "B reasoning",
+        }
+        sql, params = conn.exec_driver_sql.call_args.args
+        assert "$1" in sql and "%s" not in sql
+        assert params == (["r1"],)
+
+    @pytest.mark.asyncio
+    async def test_thinking_duplicate_four_keys_keep_last(self):
+        """D02-09: 批内同 4 键的 thinking 预去重保留最新，不产生两条争抢同一 history_id。"""
+        dao = ScreenerDao(MagicMock())
+        dao._save_upsert = AsyncMock(return_value=1)
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock(
+            return_value=_fake_query_result(
+                [(7, datetime.date(2024, 6, 15), "strategy_ai_active_name", "000001.SZ", "r1")]
+            )
+        )
+        _stub_guarded_begin(dao, conn)
+        records = [self._record(thinking="first"), self._record(thinking="second")]
+        await dao.save_screening_results(records)
+
+        thinking_call = [
+            call for call in dao._save_upsert.call_args_list if call.kwargs["table_name"] == "screening_thinking"
+        ][0]
+        thinking_df = thinking_call.kwargs["df"]
+        assert thinking_df.to_dict("records") == [{"history_id": 7, "thinking": "second"}]
+
+    @pytest.mark.asyncio
+    async def test_thinking_write_failure_rolls_back_main_table(self):
+        """D02-09: 思考表写入失败时异常穿出同一事务，主表写入同步回滚。"""
+        dao = ScreenerDao(MagicMock())
+        dao._save_upsert = AsyncMock(side_effect=[3, RuntimeError("thinking write failed")])
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock(
+            return_value=_fake_query_result(
+                [(5, datetime.date(2024, 6, 15), "strategy_ai_active_name", "000001.SZ", "r1")]
+            )
+        )
+        rollbacks: list[bool] = []
+        _stub_guarded_begin(dao, conn, rollbacks=rollbacks)
+        with pytest.raises(RuntimeError, match="thinking write failed"):
+            await dao.save_screening_results([self._record(thinking="analysis")])
+
+        assert rollbacks == [True]
+        main_call = dao._save_upsert.call_args_list[0]
+        assert main_call.kwargs["table_name"] == "screening_history"
+        assert main_call.kwargs["conn"] is conn
 
 
 class TestScreenerDaoBuildScreeningSql:
@@ -1825,31 +1880,90 @@ class TestScreenerDaoSaveScreeningResultsTuple:
 
 class TestScreenerDaoSaveThinking:
     @pytest.mark.asyncio
+    async def test_save_thinking_empty_input_skips_query(self):
+        dao = ScreenerDao(MagicMock())
+        dao._save_upsert = AsyncMock(return_value=0)
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock()
+        await dao._save_thinking([], conn)
+        conn.exec_driver_sql.assert_not_awaited()
+        dao._save_upsert.assert_not_called()
+
+    @staticmethod
+    def _thinking_record(**overrides):
+        base = {
+            "trade_date": datetime.date(2024, 6, 15),
+            "strategy_name": "strategy_ai_active_name",
+            "ts_code": "000001.SZ",
+            "run_id": "r1",
+            "thinking": "analysis",
+        }
+        base.update(overrides)
+        return base
+
+    @pytest.mark.asyncio
     async def test_save_thinking_with_matching_ids(self):
         dao = ScreenerDao(MagicMock())
-        dao._read_db = AsyncMock(return_value=pd.DataFrame({"id": [1], "run_id": ["r1"], "ts_code": ["000001.SZ"]}))
+        dao._read_db = AsyncMock(side_effect=AssertionError("_save_thinking 必须复用事务连接"))
         dao._save_upsert = AsyncMock(return_value=1)
-        thinking_records = [{"run_id": "r1", "ts_code": "000001.SZ", "thinking": "analysis"}]
-        await dao._save_thinking(thinking_records)
-        dao._save_upsert.assert_called_once()
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock(
+            return_value=_fake_query_result(
+                [(11, datetime.date(2024, 6, 15), "strategy_ai_active_name", "000001.SZ", "r1")]
+            )
+        )
+        await dao._save_thinking([self._thinking_record()], conn)
+        dao._save_upsert.assert_awaited_once()
+        kwargs = dao._save_upsert.call_args.kwargs
+        assert kwargs["conn"] is conn
+        assert kwargs["df"].to_dict("records") == [{"history_id": 11, "thinking": "analysis"}]
+        sql, params = conn.exec_driver_sql.call_args.args
+        assert "$1" in sql and "%s" not in sql
+        assert params == (["r1"],)
 
     @pytest.mark.asyncio
     async def test_save_thinking_no_matching_ids(self):
         dao = ScreenerDao(MagicMock())
-        dao._read_db = AsyncMock(return_value=pd.DataFrame({"id": [1], "run_id": ["r2"], "ts_code": ["000002.SZ"]}))
         dao._save_upsert = AsyncMock(return_value=0)
-        thinking_records = [{"run_id": "r1", "ts_code": "000001.SZ", "thinking": "analysis"}]
-        await dao._save_thinking(thinking_records)
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock(
+            return_value=_fake_query_result(
+                [(12, datetime.date(2024, 6, 15), "strategy_ai_active_name", "000002.SZ", "r2")]
+            )
+        )
+        await dao._save_thinking([self._thinking_record()], conn)
         dao._save_upsert.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_save_thinking_empty_read(self):
         dao = ScreenerDao(MagicMock())
-        dao._read_db = AsyncMock(return_value=pd.DataFrame())
         dao._save_upsert = AsyncMock(return_value=0)
-        thinking_records = [{"run_id": "r1", "ts_code": "000001.SZ", "thinking": "analysis"}]
-        await dao._save_thinking(thinking_records)
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock(return_value=_fake_query_result([]))
+        await dao._save_thinking([self._thinking_record()], conn)
         dao._save_upsert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_save_thinking_distinguishes_same_run_id_strategies(self):
+        """D02-09: 同 run_id + 同 ts_code 的两策略必须按 strategy_name 关联到各自 history_id。"""
+        dao = ScreenerDao(MagicMock())
+        dao._save_upsert = AsyncMock(return_value=2)
+        conn = MagicMock()
+        conn.exec_driver_sql = AsyncMock(
+            return_value=_fake_query_result(
+                [
+                    (21, datetime.date(2024, 6, 15), "strategy_a", "000001.SZ", "r1"),
+                    (22, datetime.date(2024, 6, 15), "strategy_b", "000001.SZ", "r1"),
+                ]
+            )
+        )
+        records = [
+            self._thinking_record(strategy_name="strategy_a", thinking="A"),
+            self._thinking_record(strategy_name="strategy_b", thinking="B"),
+        ]
+        await dao._save_thinking(records, conn)
+        df = dao._save_upsert.call_args.kwargs["df"]
+        assert dict(zip(df["history_id"], df["thinking"], strict=True)) == {21: "A", 22: "B"}
 
 
 class TestScreenerDaoBuildScreeningSqlRange:
