@@ -60,6 +60,7 @@ from services.agent_service.capabilities import (
     build_summarizing_compaction,
     is_valid_summary_prompt,
 )
+from services.agent_service.guardrail_wiring import build_output_guardrail, build_tool_argument_guardrail
 from services.agent_service.overflow_store import LeafOverflowStore
 from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
 
@@ -70,9 +71,10 @@ __all__ = [
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
     "ResearchBoundaryRunScope",
+    "build_agent_resilience_capabilities",
     "build_leaf_boundary",
     "build_leaf_request_capabilities",
-    "build_leaf_resilience_capabilities",
+    "build_main_turn_capabilities",
     "build_research_boundary",
     "resolve_leaf_context_window",
     "resolve_leaf_context_windows",
@@ -99,8 +101,8 @@ def _format_tool_error(_ctx: Any, info: Any) -> str:
     return f"工具 {info.name} 调用失败（{type(info.error).__name__}），请调整参数或改用其它工具。"
 
 
-def build_leaf_resilience_capabilities(*, tool_budget_total: int | None = None) -> tuple[AbstractCapability[Any], ...]:
-    """C8 容错护栏（原生能力正交装配；顺序不敏感，全部为逐调用/逐请求钩子）。
+def build_agent_resilience_capabilities(*, tool_budget_total: int | None = None) -> tuple[AbstractCapability[Any], ...]:
+    """C8 容错护栏（叶与主回合共用；正交装配，全部为逐调用/逐请求钩子）。
 
     - ``RepairToolArguments``：参数不合 schema 时让模型修复重试，不直接失败；
     - ``ReportToolErrors``：工具异常按最小事实回给模型（零异常正文外泄，R9）；
@@ -122,6 +124,61 @@ def build_leaf_resilience_capabilities(*, tool_budget_total: int | None = None) 
         CurrentTime(timezone=AGENT_TIMEZONE),
         LabelCrossModelHistory(),
     )
+
+
+def build_main_turn_capabilities(
+    snapshot: ExecutionSnapshot,
+    *,
+    scenario_id: str,
+    connection_id: str | None = None,
+) -> tuple[AbstractCapability[Any], ...]:
+    """主回合（讨论/计划）能力栈：与叶同源的容错、护栏与守窗装配。
+
+    只追加与具体任务无关的可靠性能力，**不新增研究动作**（主回合仍不注册研究
+    工具、不提供委派端口）：
+
+    - C8 容错族（:func:`build_agent_resilience_capabilities`：参数修复 / 工具错误
+      最小化 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型历史标注）；
+    - ``Thinking``：仅在冻结连接显式声明 ``thinking`` 档位时挂载；
+    - C7 护栏：``ToolGuardrail``（工具参数不可见字符审查）+ ``OutputGuardrail``
+      （成果文本清理）；
+    - 窗口已知时挂 ``TieredCompaction`` + ``ContextWindowGate``（取路由内最严窗口，
+      输入另预留 ``OUTPUT_RESERVE_TOKENS``）；窗口不可知时不挂，由调用方按既有
+      fail-closed 语义处理，不猜默认窗口（R21）。
+    """
+
+    capabilities: list[AbstractCapability[Any]] = list(build_agent_resilience_capabilities())
+    thinking_policy = resolve_leaf_thinking_policy(snapshot, scenario_id=scenario_id, connection_id=connection_id)
+    if thinking_policy is not None:
+        capabilities.append(
+            Thinking(
+                effort=thinking_policy.get("effort", True),
+                summary=thinking_policy.get("summary"),
+            )
+        )
+    window, candidate_windows = resolve_leaf_context_windows(
+        snapshot, scenario_id=scenario_id, connection_id=connection_id
+    )
+    if window is not None:
+        strictest = min((window, *candidate_windows))
+        target_tokens = max(strictest - OUTPUT_RESERVE_TOKENS, 1)
+        capabilities.append(
+            TieredCompaction(
+                [ClearToolResults(), SlidingWindowCompaction(receipts=True)],
+                target_tokens=target_tokens,
+            )
+        )
+        capabilities.append(
+            ContextWindowGate(
+                window_tokens=strictest,
+                output_reserve_tokens=OUTPUT_RESERVE_TOKENS,
+                tokenizer_model=resolve_leaf_tokenizer_model(
+                    snapshot, scenario_id=scenario_id, connection_id=connection_id
+                ),
+            )
+        )
+    capabilities.extend([build_tool_argument_guardrail(), build_output_guardrail()])
+    return tuple(capabilities)
 
 
 def _build_tool_output_limits() -> ToolOutputLimits[Any]:
@@ -478,7 +535,7 @@ def build_leaf_request_capabilities(
     4. ``compact_history``：:class:`OverflowCompactionBridge` 委托原生
        ``SummarizingCompaction``。
 
-    另外装配 C8 容错护栏（:func:`build_leaf_resilience_capabilities`：参数修复 /
+    另外装配 C8 容错护栏（:func:`build_agent_resilience_capabilities`：参数修复 /
     工具错误最小化 / 工具预算 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型
     历史标注）与 C6 思考控制（``thinking_policy`` 显式给出时才挂 ``Thinking``）。
 
@@ -497,7 +554,7 @@ def build_leaf_request_capabilities(
         PrepareTools(_mode_tool_filter(mode, allowed_tool_names)),
         PruneToolResults(),
         _build_tool_output_limits(),
-        *build_leaf_resilience_capabilities(tool_budget_total=tool_budget_total),
+        *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total),
     ]
     if thinking_policy is not None:
         capabilities.append(
