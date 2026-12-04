@@ -1592,6 +1592,68 @@ class TestRunCleanupStepsDeep:
             assert r.ok is True
 
 
+class TestRunCleanupStepsTotalBudget:
+    """D01-03：total_timeout_s 硬截止预算，防止单步超时后仍按满额预算串行拖延、击穿外层 wait_for 上限。"""
+
+    @staticmethod
+    def _install_blocking_steps(coord: ShutdownCoordinator, step8_called: dict[str, bool]) -> None:
+        async def blocking_step0():
+            await asyncio.sleep(2.0)
+
+        async def ok():
+            return None
+
+        async def blocking_step8():
+            step8_called["v"] = True
+            await asyncio.sleep(2.0)
+
+        coord._step0_cancel_tasks = blocking_step0
+        coord._step1_stop_services = ok
+        coord._step2_flush_db_writes = ok
+        coord._step3_stop_processor_workers = ok
+        coord._step3a_release_ownership = ok
+        coord._step3b_dispose_async_engine = ok
+        coord._step4_clear_toast = ok
+        coord._step5_unload_ai_model = ok
+        coord._step5b_stop_sentiment_scorer = ok
+        coord._step6_shutdown_thread_pools = ok
+        coord._step7_close_database_managers = ok
+        coord._step8_stop_embedded_postgres = blocking_step8
+
+    @pytest.mark.asyncio
+    async def test_total_budget_breaks_loop_and_skips_remaining_steps(self):
+        """总预算耗尽后立即结束循环，Step 0 钳制到剩余预算并超时，Step 8 不执行。"""
+        coord = ShutdownCoordinator(service_stop_delay=0)
+        step8_called: dict[str, bool] = {"v": False}
+        self._install_blocking_steps(coord, step8_called)
+
+        start = time.monotonic()
+        results = await coord._run_cleanup_steps(step_timeout_s=2.0, total_timeout_s=0.3)
+        elapsed = time.monotonic() - start
+
+        assert elapsed < 0.6
+        assert step8_called["v"] is False
+        assert all(r.name != "Step 8" for r in results)
+        assert results[0].name == "Step 0"
+        assert results[0].timed_out is True
+
+    @pytest.mark.asyncio
+    async def test_do_cleanup_total_timeout_returns_false_without_step8(self):
+        """do_cleanup(timeout_s=0.3, step_timeout_s=2.0) 应在 <0.6s 返回 False 且不执行 Step 8。"""
+        coord = ShutdownCoordinator(service_stop_delay=0)
+        step8_called: dict[str, bool] = {"v": False}
+        self._install_blocking_steps(coord, step8_called)
+
+        start = time.monotonic()
+        result = await coord.do_cleanup(timeout_s=0.3, step_timeout_s=2.0)
+        elapsed = time.monotonic() - start
+
+        assert result is False
+        assert elapsed < 0.6
+        assert step8_called["v"] is False
+        assert coord.cleanup_done is True
+
+
 class TestDoCleanupConcurrent:
     """覆盖 do_cleanup() 中"已有 cleanup_task 在运行"分支（L187-L190）。"""
 

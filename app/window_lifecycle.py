@@ -281,6 +281,8 @@ async def perform_upgrade_exit(
     # upgrade exit 路径：属于异常终止的快速退出模式，timeout_s=5.0 是整个 cleanup 链的硬上限（asyncio.wait_for 总超时）。
     # step_timeout_s=10.0 通过 min(default_timeout, step_timeout_s) 作用于各步骤（Step 0 为 6.0s，Step 8 为 10.0s，
     # 其余步骤保持其默认值）。各步骤与 Step 8 实际能执行的时长均受 5.0s 总时长硬性钳制，以确保升级失败后能够迅速退出。
+    # D01-03：cleanup 前启用进程级看门狗兜底，避免内部步骤异常拖慢时 5.0s 硬上限被击穿后进程悬挂。
+    coordinator.start_watchdog(10.0)
     try:
         cleanup_ok = await coordinator.do_cleanup(timeout_s=5.0, step_timeout_s=10.0)
     except asyncio.CancelledError:

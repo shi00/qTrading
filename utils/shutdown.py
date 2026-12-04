@@ -262,7 +262,7 @@ class ShutdownCoordinator:
     async def _execute_cleanup(self, timeout_s: float, step_timeout_s: float) -> bool:
         try:
             self._step_results = await asyncio.wait_for(
-                self._run_cleanup_steps(step_timeout_s=step_timeout_s),
+                self._run_cleanup_steps(step_timeout_s=step_timeout_s, total_timeout_s=timeout_s),
                 timeout=timeout_s,
             )
             critical_failures = [r for r in self._step_results if r.critical and not r.ok]
@@ -305,17 +305,45 @@ class ShutdownCoordinator:
                 except (OSError, ValueError):
                     pass
 
-    async def _run_cleanup_steps(self, step_timeout_s: float = 2.0) -> list[StepResult]:
+    async def _run_cleanup_steps(
+        self, step_timeout_s: float = 2.0, total_timeout_s: float | None = None
+    ) -> list[StepResult]:
+        """按序执行清理步骤。
+
+        ``total_timeout_s``（D01-03）为外层硬截止预算：非 None 时用单调时钟计算
+        截止时间，每步（含动态回调）执行前检查剩余预算，耗尽即 ``break``，且每步
+        有效超时被钳制到剩余预算，避免单步超时后仍按满额预算串行拖延、击穿调用方
+        的 ``asyncio.wait_for(timeout=...)`` 硬上限。为 None 时行为保持原状
+        （外部取消后收尾并 re-raise 的既有契约不变）。
+        """
         results: list[StepResult] = []
         cancelled = False
+        deadline = time.monotonic() + total_timeout_s if total_timeout_s is not None else None
+
+        def _budget_left() -> float | None:
+            """返回剩余总预算秒数；未设置总预算时返回 None。"""
+            return None if deadline is None else deadline - time.monotonic()
+
         for step_def in _CLEANUP_STEPS:
             name, method_name, critical, default_timeout = step_def[0], step_def[1], step_def[2], step_def[3]
+            # D01-03：总预算耗尽则立即结束循环，让外层 wait_for 及时抛出 TimeoutError
+            remaining = _budget_left()
+            if remaining is not None and remaining <= 0:
+                break
             # S3（D8）/D02-F02：动态清理回调在 Step 3 后、Step 3b（engine dispose）前穿插执行
             # D1-03：穿插点绑定在 Step 3a（释放所有权锁）之前——回调（如 Recorder 最终落账）
             # 仍需持有业务库唯一所有权，释放后即不再允许新增写库。
             if method_name == "_step3a_release_ownership" and self._dynamic_cleanup_callbacks:
                 for dyn_name, dyn_callback, dyn_critical, dyn_timeout in self._dynamic_cleanup_callbacks:
+                    remaining = _budget_left()
+                    if remaining is not None and remaining <= 0:
+                        break
                     start_dyn = time.perf_counter()
+                    dyn_effective_timeout = (
+                        min(dyn_timeout, step_timeout_s)
+                        if remaining is None
+                        else min(dyn_timeout, step_timeout_s, remaining)
+                    )
 
                     # S3（D8）：sync/async callable 统一适配为 awaitable step
                     # （_run_async_step 以 await asyncio.wait_for(step()) 执行，sync
@@ -329,7 +357,7 @@ class ShutdownCoordinator:
                         dyn_result = await self._run_async_step(
                             name=dyn_name,
                             step=dyn_step,
-                            step_timeout_s=min(dyn_timeout, step_timeout_s),
+                            step_timeout_s=dyn_effective_timeout,
                             critical=dyn_critical,
                         )
                     except asyncio.CancelledError as dyn_cancel:
@@ -352,8 +380,19 @@ class ShutdownCoordinator:
                             "[Shutdown] Critical dynamic step '%s' failed. Continuing remaining steps.",
                             dyn_name,
                         )
-            # Use the smaller of per-step default and caller-provided step_timeout_s
-            effective_timeout = min(default_timeout, step_timeout_s)
+                # D01-03：动态回调耗尽总预算后，不再执行本轮静态步骤
+                remaining = _budget_left()
+                if remaining is not None and remaining <= 0:
+                    break
+            # Use the smaller of per-step default, caller-provided step_timeout_s and remaining budget
+            remaining = _budget_left()
+            if remaining is not None and remaining <= 0:
+                break
+            effective_timeout = (
+                min(default_timeout, step_timeout_s)
+                if remaining is None
+                else min(default_timeout, step_timeout_s, remaining)
+            )
             step_func = getattr(self, method_name)
             start = time.perf_counter()
             try:
