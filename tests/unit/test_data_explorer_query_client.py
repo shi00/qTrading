@@ -13,7 +13,11 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.sql import operators
 
-from data.persistence.data_explorer_query_client import DataExplorerQueryClient, FilterValidationError
+from data.persistence.data_explorer_query_client import (
+    DataExplorerQueryClient,
+    FilterValidationError,
+    validate_read_only_sql,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -860,15 +864,20 @@ class TestExecuteSql:
         assert result["success"] is True
         assert "truncated" in result["error"].lower()
 
-    def test_sql_parse_error(self):
+    def test_unterminated_literal_rejected(self):
+        """D02-01: 未闭合字符串在词法扫描阶段 fail-closed 拒绝，且不触库。"""
         dm = _make_dm()
-        with patch(
-            "data.persistence.data_explorer_query_client.sqlparse.parse",
-            side_effect=Exception("parse error"),
-        ):
-            result = dm.execute_sql("SELECT 1")
-            assert result["success"] is False
-            assert "Parse" in result["error"]
+        result = dm.execute_sql("SELECT 'unterminated")
+        assert result["success"] is False
+        assert "Parse" in result["error"]
+        dm._engine.connect.assert_not_called()
+
+    def test_unterminated_block_comment_rejected(self):
+        dm = _make_dm()
+        result = dm.execute_sql("SELECT 1 /* unterminated")
+        assert result["success"] is False
+        assert "Parse" in result["error"]
+        dm._engine.connect.assert_not_called()
 
     def test_execution_error(self):
         dm = _make_dm()
@@ -962,7 +971,7 @@ class TestExecuteSql:
         """P1-2: SELECT...INTO 被关键字检查拦截（第一道防线）。
 
         SELECT INTO 在 PostgreSQL 中创建新表，属于 DDL 操作。
-        sqlparse 将其分类为 SELECT，因此关键字检查是唯一的第一道防线。
+        语句首关键字仍是 SELECT，因此危险关键字检查是唯一的第一道防线。
         """
         dm = _make_dm()
         result = dm.execute_sql("SELECT * INTO temp_table FROM stock_basic")
@@ -970,11 +979,11 @@ class TestExecuteSql:
         assert "INTO" in result["error"]
 
     def test_copy_blocked(self):
-        """P1-2: COPY 被安全检查拦截（sqlparse 或关键字检查）。
+        """P1-2: COPY 被安全检查拦截（语句首关键字或危险关键字检查）。
 
         COPY TO/FROM 可访问文件系统，是 PostgreSQL 特有的高危操作。
-        sqlparse 将 COPY 分类为 UNKNOWN（非 SELECT），在第一步即被拦截；
-        关键字检查作为 defense-in-depth，防止 sqlparse 误分类。
+        语句首关键字 COPY 不在只读白名单内，在第一步即被拦截；
+        关键字检查作为 defense-in-depth，防止首关键字误判。
         """
         dm = _make_dm()
         result = dm.execute_sql("COPY stock_basic TO '/tmp/data.csv'")
@@ -1111,6 +1120,114 @@ class TestExecuteSqlManagedTableIsolation:
 
         assert result["success"] is True
         assert not any("SET LOCAL ROLE" in text for text in executed)
+
+
+class TestValidateReadOnlySqlLexer:
+    """D02-01: 按 PostgreSQL 词法（standard_conforming_strings=on）阻断 \\' 失同步与多语句逃逸。"""
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            r"SELECT 'a\' || (SELECT count(*) FROM agent_message) || 'b'",
+            r"SELECT 'a\' || set_config('role', 'none', true) || 'b'",
+            r"SELECT 'a\' || pg_read_file('PG_VERSION') || 'b'",
+            r"SELECT 'a\'; RESET ROLE; SELECT * FROM agent_message; --'",
+            r"SELECT 'a\'; COMMIT; BEGIN; DO $$ BEGIN PERFORM pg_sleep(1); END $$; --'",
+        ],
+    )
+    def test_backslash_quote_payloads_rejected(self, sql):
+        error = validate_read_only_sql(sql)
+        assert isinstance(error, str)
+        assert error.startswith("Security Alert")
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            # E'...' 中 \\ 为字面反斜杠，其后的 ' 才是真正的收尾引号
+            r"SELECT E'a\\'; RESET ROLE; SELECT * FROM agent_message; --'",
+            r"SELECT E'a\\'; COMMIT; BEGIN; --'",
+            "SELECT $$abc$$; RESET ROLE; --",
+            "SELECT $tag$abc$tag$; COMMIT; --",
+            # 嵌套块注释必须完整闭合，注释后的分号语句才是真实语句
+            "SELECT 1 /* /* nested */ */; ROLLBACK; --",
+            # 标识符允许内嵌 $（foo$bar$ 是一个标识符），不得误当 dollar-quote 吞掉后续语句
+            "SELECT 1 AS foo$bar$; RESET ROLE; --",
+            "SELECT 1 AS foo$$; COMMIT; --",
+            # PostgreSQL 标识符允许任意非 ASCII 字节，非字母数字的非 ASCII 字符后同样不能开 dollar-quote
+            "SELECT 1 AS a\u00b7$bar$; RESET ROLE; --",
+        ],
+    )
+    def test_escaped_and_quoted_literal_variants_rejected(self, sql):
+        error = validate_read_only_sql(sql)
+        assert isinstance(error, str)
+        assert error.startswith("Security Alert")
+
+    def test_line_comment_ends_at_carriage_return(self):
+        """PostgreSQL 行注释以 \\n 或 \\r 结束；\\r 后的分号语句必须按多语句拒绝。"""
+        error = validate_read_only_sql("SELECT 1 --\r; DROP TABLE stock_basic;")
+        assert isinstance(error, str)
+        assert error.startswith("Security Alert")
+
+    @pytest.mark.parametrize("sql", ['SELECT "unterminated', "SELECT $tag$unterminated"])
+    def test_unterminated_constructs_fail_closed(self, sql):
+        error = validate_read_only_sql(sql)
+        assert isinstance(error, str)
+        assert "Parse" in error
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SET ROLE postgres",
+            "RESET ROLE",
+            "COMMIT",
+            "ROLLBACK",
+            "BEGIN",
+            "START TRANSACTION",
+            "SAVEPOINT s1",
+            "DO $$ BEGIN END $$",
+            "CALL p()",
+            "DISCARD ALL",
+            "LOCK TABLE stock_basic",
+            "PREPARE p AS SELECT 1",
+            "DEALLOCATE p",
+            "LISTEN chan",
+            "NOTIFY chan",
+            "VACUUM stock_basic",
+            "ANALYZE stock_basic",
+            "CLUSTER stock_basic",
+            "REINDEX TABLE stock_basic",
+            "REFRESH MATERIALIZED VIEW mv",
+            "CHECKPOINT",
+        ],
+    )
+    def test_extended_dangerous_statements_rejected(self, sql):
+        error = validate_read_only_sql(sql)
+        assert isinstance(error, str)
+        assert error.startswith("Security Alert")
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            r"SELECT 'a\' AS x",
+            "SELECT 'a''b' AS x",
+            r"SELECT E'a\'b' AS x",
+            "SELECT $$a;b$$ AS x",
+            "SELECT $tag$a;b$tag$ AS x",
+            "SELECT foo$bar$ FROM stock_basic",
+            "SELECT 1 /* /* nested */ */",
+            "SELECT 1 /* /* DROP TABLE stock_basic */ */",
+            "SELECT 1 -- DROP TABLE stock_basic",
+            "SELECT 'DROP TABLE stock_basic' AS x",
+            "SELECT 'SET ROLE postgres' AS x",
+            'SELECT 1 AS "a;b"',
+            "SELECT 1;",
+            "SELECT 1;;",
+            "WITH x AS (SELECT 1) SELECT * FROM x",
+        ],
+    )
+    def test_legal_read_only_queries_pass(self, sql):
+        """字面量/注释/标识符内的分号与关键字不得误伤合法单条 SELECT。"""
+        assert validate_read_only_sql(sql) is None
 
 
 class TestDatabaseConfigServiceSQLInjection:
