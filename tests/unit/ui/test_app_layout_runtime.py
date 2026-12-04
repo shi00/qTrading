@@ -65,15 +65,46 @@ def _await_run_task_handler(page: Any) -> tuple[Any, tuple, dict]:
     return handler, args, kwargs
 
 
+def _host_component(app_result: Any) -> Any:
+    """AppLayout 返回 Container(content=AgentDrawersHost 子组件)，取出壳层宿主。"""
+    from flet.components.component import Component
+
+    host = app_result.content
+    assert isinstance(host, Component), "AppLayout 应挂载 AgentDrawersHost 壳层宿主"
+    return host
+
+
 def _rerender(env: dict) -> Any:
     """重新渲染组件并更新 env['result'].
 
     声明式范式下, on_change 触发 set_state 后需手动 render_once 让闭包捕获新 state,
     否则 event handler 中的 state 变量仍是旧值。
+
+    P1-01: 壳层状态已下沉到 ``AgentDrawersHost`` 子组件；重渲染时须在新旧宿主实例间
+    迁移 hook state（等价 Flet 真实 diff 的 ``_migrate_state``），否则子组件 state 丢失。
     """
-    result = render_once(env["component"])
+    app_result = render_once(env["component"])
+    host = _host_component(app_result)
+    old_host = env.get("host_component")
+    if old_host is not None and old_host is not host:
+        host._migrate_state(old_host)
+    env["host_component"] = host
+    result = render_once(host)
     env["result"] = result
     return result
+
+
+def _render_nested(env: dict, key: str, component: Any) -> Any:
+    """渲染壳层内的子组件（NavRailShell / StatusBarShell），并跨重渲染迁移 state。"""
+    old = env.get(key)
+    if old is component:
+        return render_once(component)
+    if old is not None:
+        component._migrate_state(old)
+    env[key] = component
+    if old is None:
+        run_mount_effects(component, page=env["page"])
+    return render_once(component)
 
 
 def _make_fake_page() -> FakePage:
@@ -131,11 +162,27 @@ def app_layout_env(mock_i18n_state, mock_app_colors_state, monkeypatch):
     component = make_component(mod.AppLayout)
     page = _make_fake_page()
     run_mount_effects(component, page=page)
-    result = render_once(component)
+    host = _host_component(render_once(component))
+    run_mount_effects(host, page=page)
+    result = render_once(host)
+    column = result.content
+    assert isinstance(column, ft.Column)
+    body_region = cast(Any, column.controls[0])
+    row = body_region.content
+    assert isinstance(row, ft.Row)
+    nav_shell = cast(Any, row.controls[0])
+    run_mount_effects(nav_shell, page=page)
+    render_once(nav_shell)
+    status_shell = cast(Any, column.controls[-1])
+    run_mount_effects(status_shell, page=page)
+    render_once(status_shell)
 
     return {
         "mod": mod,
         "component": component,
+        "host_component": host,
+        "nav_shell": nav_shell,
+        "status_shell": status_shell,
         "page": page,
         "result": result,
         "mock_i18n": mock_i18n,
@@ -157,18 +204,20 @@ def _get_nav_rail(env: dict) -> ft.NavigationRail:
     assert isinstance(body_region, ft.Container)
     row = body_region.content
     assert isinstance(row, ft.Row)
-    nav_rail = row.controls[0]
+    # P1-01: 导航栏为 NavRailShell 子组件，渲染后得到 NavigationRail
+    nav_rail = _render_nested(env, "nav_shell", row.controls[0])
     assert isinstance(nav_rail, ft.NavigationRail)
     return nav_rail
 
 
 def _get_status_bar(env: dict) -> ft.Container:
-    """从渲染树提取底部状态栏 (root.content.controls[1], Column 第二行)。"""
+    """从渲染树提取底部状态栏 (root.content.controls[-1], Column 末行)。"""
     result = env["result"]
     assert isinstance(result, ft.Container)
     column = result.content
     assert isinstance(column, ft.Column)
-    status_bar = column.controls[1]
+    # P1-01: 状态栏为 StatusBarShell 子组件，渲染后得到 Container
+    status_bar = _render_nested(env, "status_shell", column.controls[-1])
     assert isinstance(status_bar, ft.Container)
     return status_bar
 
@@ -812,7 +861,16 @@ class TestOnNavigateThreadPoolContext:
 
     def _render_pages_stack(self, env: dict) -> MagicMock:
         """重渲染并展开 _build_pages_stack 子组件 (与 TestOnNavigateDeepLink 同款)。"""
-        result = render_once(env["component"])
+        from flet.components.component import Component
+
+        app_result = render_once(env["component"])
+        host = app_result.content
+        assert isinstance(host, Component)
+        old_host = env.get("host_component")
+        if old_host is not None and old_host is not host:
+            host._migrate_state(old_host)
+        env["host_component"] = host
+        result = render_once(host)
         env["result"] = result
         column = result.content
         body_region = column.controls[0]
@@ -950,17 +1008,29 @@ class TestEgressListenerLifecycle:
 
         component = make_component(mod.AppLayout)
         page = _make_fake_page()
-        run_mount_effects(component, page=page)  # render #1 + 挂载 effect (setup 注册 listener)
-        render_once(component)  # render #2: use_effect 重写 hook.cleanup 为最新闭包
+        run_mount_effects(component, page=page)
+        host = _host_component(render_once(component))
+        run_mount_effects(host, page=page)
+        host_result = render_once(host)
+        column = host_result.content
+        assert isinstance(column, ft.Column)
+        status_component = column.controls[-1]
+        run_mount_effects(status_component, page=page)  # 挂载状态栏壳层 (setup 注册 listener)
+        render_once(status_component)  # render #2: use_effect 重写 hook.cleanup 为最新闭包
 
-        return {"component": component, "add_listener": add_listener, "unsub": unsub}
+        return {
+            "component": component,
+            "status_component": status_component,
+            "add_listener": add_listener,
+            "unsub": unsub,
+        }
 
     def test_unsubscribe_called_once_after_rerender(self, egress_env) -> None:
         """重渲染后卸载: 挂载时注册的退订句柄被调用, 且恰好一次 (无参调用)。"""
         unsub = egress_env["unsub"]
         unsub.assert_not_called()
 
-        run_unmount_effects(egress_env["component"])
+        run_unmount_effects(egress_env["status_component"])
 
         unsub.assert_called_once_with()
 
@@ -973,7 +1043,7 @@ class TestEgressListenerLifecycle:
     def test_double_unmount_does_not_repeat_unsubscribe(self, egress_env) -> None:
         """重复卸载: 退订句柄仍只调用一次 (cleanup 读后即清空 holder, 不会二次调用)。"""
         unsub = egress_env["unsub"]
-        component = egress_env["component"]
+        component = egress_env["status_component"]
 
         run_unmount_effects(component)
         run_unmount_effects(component)
@@ -1038,9 +1108,18 @@ class TestOnNavigateDeepLink:
         render_once 不递归渲染子 Component, 需手动渲染 _build_pages_stack
         才会调用 SettingsView/ScreenerView mock (携带最新 request props)。
         """
-        result = render_once(env["component"])
+        from flet.components.component import Component
+
+        app_result = render_once(env["component"])
+        host = app_result.content
+        assert isinstance(host, Component)
+        old_host = env.get("host_component")
+        if old_host is not None and old_host is not host:
+            host._migrate_state(old_host)
+        env["host_component"] = host
+        result = render_once(host)
         env["result"] = result
-        # Container > Column[ Container(Row([nav_rail, VerticalDivider, body])), 状态栏 ]
+        # Container > Column[ Container(Row([NavRailShell, VerticalDivider, body])), 状态栏 ]
         column = result.content
         body_region = column.controls[0]
         main_row = body_region.content

@@ -191,10 +191,28 @@ def _mount(
     component = make_component(mod.AppLayout, agent_wiring=agent_wiring)
     page = _make_fake_page()
     run_mount_effects(component, page=page)
-    result = render_once(component)
+    app_result = render_once(component)
+    host = app_result.content
+    assert type(host).__name__ == "Component", "AppLayout 应挂载 AgentDrawersHost 壳层宿主"
+    run_mount_effects(host, page=page)
+    result = render_once(host)
+    column = result.content
+    assert isinstance(column, ft.Column)
+    body_region = cast(Any, column.controls[0])
+    row = body_region.content
+    assert isinstance(row, ft.Row)
+    nav_shell = cast(Any, row.controls[0])
+    run_mount_effects(nav_shell, page=page)
+    render_once(nav_shell)
+    status_shell = cast(Any, column.controls[-1])
+    run_mount_effects(status_shell, page=page)
+    render_once(status_shell)
     return {
         "mod": mod,
         "component": component,
+        "host_component": host,
+        "nav_shell": nav_shell,
+        "status_shell": status_shell,
         "page": page,
         "result": result,
         "service": service,
@@ -202,7 +220,14 @@ def _mount(
 
 
 def _rerender(env: dict) -> Any:
-    env["result"] = render_once(env["component"])
+    app_result = render_once(env["component"])
+    host = app_result.content
+    assert type(host).__name__ == "Component"
+    old_host = env.get("host_component")
+    if old_host is not None and old_host is not host:
+        host._migrate_state(old_host)
+    env["host_component"] = host
+    env["result"] = render_once(host)
     return env["result"]
 
 
@@ -216,10 +241,29 @@ def _body_row(env: dict) -> ft.Row:
     return row
 
 
+def _render_nested(env: dict, key: str, component: Any) -> Any:
+    """渲染壳层内子组件（NavRailShell / StatusBarShell），跨重渲染迁移 state。"""
+    old = env.get(key)
+    if old is component:
+        return render_once(component)
+    if old is not None:
+        component._migrate_state(old)
+    env[key] = component
+    if old is None:
+        run_mount_effects(component, page=env["page"])
+    return render_once(component)
+
+
 def _nav_rail(env: dict) -> ft.NavigationRail:
-    rail = _body_row(env).controls[0]
+    rail = _render_nested(env, "nav_shell", _body_row(env).controls[0])
     assert isinstance(rail, ft.NavigationRail)
     return rail
+
+
+def _status_shell(env: dict) -> ft.Container:
+    column = env["result"].content
+    assert isinstance(column, ft.Column)
+    return cast(ft.Container, _render_nested(env, "status_shell", column.controls[-1]))
 
 
 def _brand_column(env: dict) -> ft.Column:
@@ -447,8 +491,7 @@ class TestShellResearchEntry:
         _open_panel(layout_env)
         _drive_last_run_task(layout_env)
         _rerender(layout_env)
-        column = layout_env["result"].content
-        status_bar = column.controls[1]
+        status_bar = _status_shell(layout_env)
         values = [getattr(c, "value", None) for c in _iter_controls(status_bar)]
         assert "agent_research_pending_fmt" in values
 
@@ -2035,9 +2078,8 @@ class TestHistoryEntry:
     """W-04：历史面板入口（目录/检索/清理/停止使用）可展开收起，且不新增导航。"""
 
     def _history_button(self, env: dict) -> ft.IconButton:
-        column = env["result"].content
-        assert isinstance(column, ft.Column)
-        status_bar = column.controls[1]
+        # P1-01: 历史入口位于 StatusBarShell 子组件内，先渲染嵌套壳层再检索控件。
+        status_bar = _status_shell(env)
         for control in _iter_controls(status_bar):
             if isinstance(control, ft.IconButton) and control.tooltip == "agent_research_history_toggle":
                 return control
@@ -2106,8 +2148,7 @@ def test_history_callbacks_are_no_ops_when_research_unwired(
         mock_app_colors_state=mock_app_colors_state,
         monkeypatch=monkeypatch,
     )
-    column = env["result"].content
-    status_bar = column.controls[1]
+    status_bar = _status_shell(env)
     button = next(
         control
         for control in _iter_controls(status_bar)

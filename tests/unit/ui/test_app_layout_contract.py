@@ -185,14 +185,16 @@ class TestAppLayoutContract:
         active prop 的 kwargs 验证由 test_app_layout_runtime.py 的深链测试覆盖。
         """
         source = _code_source()
+        # P1-01: 7 个常驻视图统一经 ft.memo 包裹（渲染防火墙），调用点形如
+        # ``ft.memo(HomeView)(active=...)``；仍为函数调用消费，非条件创建。
         for view_name in [
-            "HomeView(active=",
-            "ScreenerView(",
-            "BacktestView(",
-            "DataExplorerView(active=",
-            "TaskCenterView(active=",
-            "SettingsView(",
-            "WatchlistView(",
+            "ft.memo(HomeView)(active=",
+            "ft.memo(ScreenerView)(",
+            "ft.memo(BacktestView)(",
+            "ft.memo(DataExplorerView)(active=",
+            "ft.memo(TaskCenterView)(active=",
+            "ft.memo(SettingsView)(",
+            "ft.memo(WatchlistView)(",
         ]:
             assert view_name in source, f"必须函数调用消费 {view_name}"
 
@@ -277,13 +279,13 @@ class TestBuildPagesStack:
         """
         source = _code_source()
         for view_name in [
-            "HomeView(active=",
-            "ScreenerView(",
-            "BacktestView(",
-            "DataExplorerView(active=",
-            "TaskCenterView(active=",
-            "SettingsView(",
-            "WatchlistView(",
+            "ft.memo(HomeView)(active=",
+            "ft.memo(ScreenerView)(",
+            "ft.memo(BacktestView)(",
+            "ft.memo(DataExplorerView)(active=",
+            "ft.memo(TaskCenterView)(active=",
+            "ft.memo(SettingsView)(",
+            "ft.memo(WatchlistView)(",
         ]:
             assert view_name in source, f"_build_pages_stack 必须预创建 {view_name}"
 

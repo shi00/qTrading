@@ -264,10 +264,17 @@ def _build_pages_stack(
     # R2-I06: 仅在接线上存在准备入口时注入（未接线不改变既有视图构造契约）
     research_props = {"on_start_research": on_start_research} if on_start_research is not None else {}
 
+    # P1-01 渲染防火墙: 7 个常驻视图统一经 ``ft.memo`` 包裹。壳层任一局部状态
+    # （研究面板打字 / 决策轮询 / 外发计数 / 角标 / 折叠侧栏）触发的重渲染，只要
+    # 视图自身 props 未变且自身未被 subscribe 标脏，就在 ``Component.before_update``
+    # 处短路，不再级联重建隐藏视图。memo 包装器每次渲染新建：``memo_wrapper`` 仅设置
+    # 本次渲染的 memo 标志后转调组件函数，真正参与状态迁移的 ``Component.fn`` 仍是
+    # 稳定的视图函数（见 flet ``memo`` / ``render_component`` 源码），故 use_state
+    # 跨渲染保持。
     pages = [
         ft.Container(
             content=_make_content(
-                lambda: HomeView(active=current_tab == NavTabs.MARKET, **research_props),
+                lambda: ft.memo(HomeView)(active=current_tab == NavTabs.MARKET, **research_props),
                 current_tab == NavTabs.MARKET,
             ),
             expand=True,
@@ -275,7 +282,7 @@ def _build_pages_stack(
         ),
         ft.Container(
             content=_make_content(
-                lambda: ScreenerView(
+                lambda: ft.memo(ScreenerView)(
                     active=current_tab == NavTabs.SCREENER,
                     stock_filter_request=screener_stock_request,
                     **research_props,
@@ -287,7 +294,7 @@ def _build_pages_stack(
         ),
         ft.Container(
             content=_make_content(
-                lambda: BacktestView(
+                lambda: ft.memo(BacktestView)(
                     active=current_tab == NavTabs.BACKTEST,
                     prefill_request=backtest_prefill_request,
                     **research_props,
@@ -299,7 +306,7 @@ def _build_pages_stack(
         ),
         ft.Container(
             content=_make_content(
-                lambda: DataExplorerView(active=current_tab == NavTabs.DATA),
+                lambda: ft.memo(DataExplorerView)(active=current_tab == NavTabs.DATA),
                 current_tab == NavTabs.DATA,
             ),
             expand=True,
@@ -307,7 +314,7 @@ def _build_pages_stack(
         ),
         ft.Container(
             content=_make_content(
-                lambda: TaskCenterView(active=current_tab == NavTabs.TASKS),
+                lambda: ft.memo(TaskCenterView)(active=current_tab == NavTabs.TASKS),
                 current_tab == NavTabs.TASKS,
             ),
             expand=True,
@@ -315,7 +322,7 @@ def _build_pages_stack(
         ),
         ft.Container(
             content=_make_content(
-                lambda: SettingsView(
+                lambda: ft.memo(SettingsView)(
                     active=current_tab == NavTabs.SETTINGS,
                     target_subtab=settings_subtab_request,
                     mcp_lifecycle=mcp_lifecycle,
@@ -330,7 +337,7 @@ def _build_pages_stack(
         ),
         ft.Container(
             content=_make_content(
-                lambda: WatchlistView(
+                lambda: ft.memo(WatchlistView)(
                     active=current_tab == NavTabs.WATCHLIST,
                     stock_detail_request=watchlist_stock_request,
                     **research_props,
@@ -425,32 +432,257 @@ def _build_nav_badge_icon(icon: ft.IconData, running_count: int) -> ft.Stack:
     return ft.Stack(controls, width=24, height=24)  # pragma: no cover
 
 
+# ============================================================================
+# P1-01 状态源下沉：壳层局部状态隔离
+# ============================================================================
+
+
 @ft.component
-def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
-    """主应用布局 (声明式).
+def NavRailShell(
+    current_tab: int,
+    nav_badge_vm: NavBadgeViewModel,
+    on_nav_change: Any,
+    research_open: bool,
+    comparison_open: bool,
+    workbench_open: bool,
+    decision_open: bool,
+    on_toggle_research: Any,
+    on_toggle_comparison: Any,
+    on_toggle_workbench: Any,
+    on_toggle_decision: Any,
+    research_toggle_holder: Any,
+    nav_toggle_holder: Any,
+) -> ft.NavigationRail:
+    """导航栏壳层（P1-01）：独占 ``nav_collapsed`` 与 ``nav_badge_vm`` 订阅。
 
-    CLAUDE.md §3.2 MVVM + §3.3 声明式 UI:
-    - i18n/theme 通过 ``ft.use_state(*.get_observable_state)`` 自动重渲染
-    - 状态驱动: current_tab / nav_collapsed 用 ``use_state`` (纯 UI 状态, YAGNI 不建 VM)
-    - page 访问: ``ft.context.page`` (try/except 守卫), 不持有 page 引用
-    - 子视图直接函数调用消费 (无 use_ref cache), 每次重渲染重新构造
-    - 异步任务: ``page.run_task`` 调度; R2 CancelledError 必须 raise
-
-    P02（检视）: 壳层公共区挂非模态研究观察层 + 统一必要决定。
-    - ``agent_wiring`` 为 P01 组合根接线结果（结构与 app.agent_wiring.AgentWiring 一致，
-      UI 不 import app 层）；未接线/未就绪时观察层如实显示不可用（R21）。
-    - 七项业务导航不变；导航点击 / Ctrl+1—7 只收起观察层：不清稿、不停止/取消研究。
-    - 答复提交唯一路径：仲裁层（``ui.agent_decision_arbiter``）→ 共享 VM →
-      ``agent_wiring.service``（facade），UI 不直连 DAO。
+    折叠态、任务角标、待处理角标的变更只重渲染本组件，不再触达 7 个常驻视图；
+    ``current_tab`` / 抽屉开合态 / 回调由 ``AgentDrawersHost`` 以 props 下发。
     """
-    # --- Subscribe to i18n + theme changes (auto-rerender) ---
+    ft.use_state(get_observable_state)
+    ft.use_state(AppColors.get_observable_state)
+    nav_collapsed, set_nav_collapsed = ft.use_state(False)
+    nav_badge_state, _ = use_viewmodel(vm=nav_badge_vm)
+
+    def _toggle_nav(_e: ft.ControlEvent | None = None) -> None:
+        set_nav_collapsed(lambda collapsed: not collapsed)
+
+    collapse_btn = ft.IconButton(
+        icon=ft.Icons.MENU_OPEN,
+        selected=nav_collapsed,
+        selected_icon=ft.Icons.MENU,
+        on_click=safe_on_click(_toggle_nav),
+        tooltip=I18n.get("nav_toggle_collapse"),
+        icon_size=AppStyles.FONT_SIZE_HEADLINE,
+    )
+    # MINOR-10: 刷新导航栏切换按钮引用 (供键盘 Ctrl+F 聚焦最新实例)
+    nav_toggle_holder.current = collapse_btn
+    # P02: 公共区研究入口（不新增第八业务导航；展开非模态观察层）
+    research_toggle = ft.IconButton(
+        icon=ft.Icons.SCIENCE_OUTLINED,
+        selected=research_open,
+        selected_icon=ft.Icons.SCIENCE,
+        icon_size=AppStyles.FONT_SIZE_HEADLINE,
+        tooltip=I18n.get("agent_research_toggle"),
+        on_click=safe_on_click(on_toggle_research),
+    )
+    research_toggle_holder.current = research_toggle
+    # W-18: 公共区研究工作台入口（四视角只读投影；不新增业务导航）
+    workbench_toggle = ft.IconButton(
+        icon=ft.Icons.DASHBOARD_OUTLINED,
+        selected=workbench_open,
+        selected_icon=ft.Icons.DASHBOARD,
+        icon_size=AppStyles.FONT_SIZE_HEADLINE,
+        tooltip=I18n.get("agent_workbench_toggle"),
+        on_click=safe_on_click(on_toggle_workbench),
+    )
+    # F37: 公共区多模型对比入口（独立面板；两路连接选择 + 只读组投影）
+    comparison_toggle = ft.IconButton(
+        icon=ft.Icons.COMPARE_ARROWS,
+        selected=comparison_open,
+        icon_size=AppStyles.FONT_SIZE_HEADLINE,
+        tooltip=I18n.get("agent_comparison_toggle"),
+        on_click=safe_on_click(on_toggle_comparison),
+    )
+    # W-07: 任意页可达的统一决定/授权入口（非第八业务导航；角标=待处理决定数）
+    decision_toggle = ft.IconButton(
+        icon=ft.Icons.PENDING_ACTIONS,
+        selected=decision_open,
+        icon_size=AppStyles.FONT_SIZE_HEADLINE,
+        tooltip=I18n.get("agent_decision_center_open"),
+        badge=ft.Badge(label=str(nav_badge_state.pending_decisions)) if nav_badge_state.pending_decisions > 0 else None,
+        on_click=safe_on_click(on_toggle_decision),
+    )
+    brand_text = ft.Text(
+        I18n.get("app_brand"),
+        size=AppStyles.FONT_SIZE_LG,
+        weight=ft.FontWeight.BOLD,
+        color=AppColors.TEXT_PRIMARY,
+        visible=not nav_collapsed,
+    )
+    brand_header = ft.Container(
+        content=ft.Column(
+            [
+                collapse_btn,
+                ft.Image(
+                    src="/icon.png",
+                    width=48,
+                    height=48,
+                    fit=ft.BoxFit.CONTAIN,
+                ),
+                brand_text,
+                # P02: 公共区研究入口（不新增第八业务导航；展开非模态观察层）
+                research_toggle,
+                comparison_toggle,
+                decision_toggle,
+                workbench_toggle,
+            ],
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=5,
+        ),
+        padding=ft.Padding.only(top=10, bottom=10),
+    )
+
+    return ft.NavigationRail(
+        selected_index=int(current_tab),
+        label_type=ft.NavigationRailLabelType.ALL,
+        extended=not nav_collapsed,
+        min_width=80,
+        min_extended_width=180,
+        bgcolor=AppColors.SURFACE,
+        indicator_color=AppColors.PRIMARY,
+        indicator_shape=ft.RoundedRectangleBorder(radius=4),
+        leading=brand_header,
+        destinations=_build_nav_destinations(running_count=nav_badge_state.running_count),
+        on_change=safe_on_change(on_nav_change),
+    )
+
+
+@ft.component
+def StatusBarShell(
+    research_vm: Any,
+    on_toggle_decision: Any,
+    on_toggle_history: Any,
+) -> ft.Container:
+    """底部状态栏壳层（P1-01）：独占外发计数与待处理计数的订阅。
+
+    会话外发计数 / 待处理决定数变化只重渲染本组件，不再级联 7 个常驻视图。
+    """
     ft.use_state(get_observable_state)
     ft.use_state(AppColors.get_observable_state)
     # SEC-03: 状态栏「本会话外发 N 次」指示器数据源 (会话计数变化自动重渲染)
     egress_status_state, _ = ft.use_state(get_egress_status_state)
+    # W-07/F31: 持续待处理指示（跨页可见；只订阅待处理计数所在 VM）
+    research_state, _ = use_viewmodel(vm=research_vm)
+
+    # --- SEC-03 状态栏指示器: 注册 EgressAudit 会话计数 listener (挂载即订阅, 卸载退订) ---
+    # 与 _setup_navigate 的 pubsub 订阅不同, add_listener 返回非对称退订句柄,
+    # 须用方法级 holder 在 setup/cleanup 间传递 (Flet use_effect cleanup 不接收
+    # setup 返回值, 见 mcp_flet use_effect 签名)。
+    # UIR-X01-001: holder 必须跨渲染稳定 —— 锁定版本 use_effect 每次渲染把 hook.cleanup
+    # 重写为最新渲染的闭包 (dependencies=[] 只跳过 setup 重跑, 见 flet use_effect 源码),
+    # 若 holder 是普通局部变量 (如 list), 卸载时执行的新轮 cleanup 闭包捕获的是新一轮
+    # 渲染的新容器, 挂载时写入的退订句柄永远取不到 (listener 泄漏 + 重复 mount 叠加)。
+    # use_ref(None) 返回的 MutableRef 由组件 hook 跨渲染持有同一实例, setup 写入与
+    # cleanup 读取同一 .current。
+    egress_unsub_holder: Any = ft.use_ref(None)
+
+    def _setup_egress_listener() -> None:
+        from utils.egress_audit import EgressAudit
+
+        egress_unsub_holder.current = EgressAudit().add_listener(notify_egress_count)
+
+    def _cleanup_egress_listener() -> None:
+        # 读后即清空 holder: 同一 effect 的 cleanup 若被重复调度 (重复卸载 / 依赖变化前
+        # 清理), 也不会二次调用已失效的退订句柄
+        unsub = egress_unsub_holder.current
+        egress_unsub_holder.current = None
+        if unsub is not None:
+            unsub()
+
+    ft.use_effect(_setup_egress_listener, dependencies=[], cleanup=_cleanup_egress_listener)
+
+    # --- SEC-03 状态栏指示器: 底部轻量「本会话外发 N 次」---
+    # 数据源 egress_status_state.count（内存读, 无阻塞, R16）; 会话计数进程内单调、重启归零。
+    status_bar_items: list[ft.Control] = [
+        ft.Icon(
+            ft.Icons.SHIELD,
+            size=AppStyles.FONT_SIZE_BODY_SM,
+            color=AppColors.TEXT_HINT,
+        ),
+        ft.Text(
+            I18n.get("egress_session_indicator").format(count=egress_status_state.count),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_HINT,
+        ),
+    ]
+    # W-07/F31: 持续待处理指示（任意页可见；非抢焦点，显式点击打开统一决定界面）
+    pending_badge_count = research_state.pending_count
+    if pending_badge_count > 0:
+        status_bar_items.append(ft.Container(expand=True))
+        status_bar_items.append(
+            ft.TextButton(
+                content=ft.Row(
+                    [
+                        ft.Icon(
+                            ft.Icons.NOTIFICATIONS_OUTLINED,
+                            size=AppStyles.FONT_SIZE_BODY_SM,
+                            color=AppColors.ERROR,
+                        ),
+                        ft.Text(
+                            I18n.get("agent_research_pending_fmt").format(count=pending_badge_count),
+                            size=AppStyles.FONT_SIZE_CAPTION,
+                            color=AppColors.ERROR,
+                        ),
+                    ],
+                    spacing=AppStyles.SPACING_XS,
+                ),
+                tooltip=I18n.get("agent_decision_center_open"),
+                on_click=safe_on_click(on_toggle_decision),
+            )
+        )
+    status_bar_items.append(
+        ft.IconButton(
+            icon=ft.Icons.HISTORY,
+            icon_size=AppStyles.FONT_SIZE_BODY_SM,
+            tooltip=I18n.get("agent_research_history_toggle"),
+            on_click=safe_on_click(on_toggle_history),
+        )
+    )
+    return ft.Container(
+        content=ft.Row(status_bar_items, spacing=6),
+        padding=ft.Padding.only(left=16, right=16, top=6, bottom=6),
+        bgcolor=AppColors.SURFACE,
+        border=ft.Border(top=ft.BorderSide(1, AppColors.BORDER)),
+    )
+
+
+@ft.component
+def AgentDrawersHost(
+    agent_wiring: Any | None,
+    body: ft.Control,
+    current_tab: int,
+    current_tab_ref: Any,
+    nav_intent_seq_ref: Any,
+    nav_intent_holder: Any,
+    start_research_holder: Any,
+    research_toggle_holder: Any,
+    nav_toggle_holder: Any,
+    on_nav_change: Any,
+) -> ft.Container:
+    """壳层宿主（P1-01）：独占研究/对比/工作台/决定 VM 及各自开合态。
+
+    - 研究面板打字、决策轮询、抽屉开合只重渲染本组件与其抽屉，7 个常驻视图
+      经 ``ft.memo`` 防火墙短路（props 不变即跳过）。
+    - ``start_research`` 经 ``start_research_holder`` 暴露给 ``AppLayout`` 的稳定
+      回调（业务视图注入的回调引用不随渲染变化）。
+    - 业务导航 / 快捷键 / 深链的「收起观察层 + 导航意图」经 ``nav_intent_holder``
+      暴露给 ``AppLayout``，保证 N08 迟到回执判定读取同一序号。
+    """
+    ft.use_state(get_observable_state)
+    ft.use_state(AppColors.get_observable_state)
 
     # --- Phase 6.1 FR-UX-006: nav_tasks 运行中任务数角标 (TaskManager.subscribe 驱动) ---
-    nav_badge_state, nav_badge_vm = use_viewmodel(factory=NavBadgeViewModel)
+    _, nav_badge_vm = use_viewmodel(factory=NavBadgeViewModel)
 
     # --- P02: 壳层公共研究观察层（跨页共享 VM；观察不控制执行） ---
     research_service, research_unavailable_key = resolve_agent_research_service(agent_wiring)
@@ -519,19 +751,17 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     # use_ref 仅允许 None 初始值，这里存可见性布尔快照。
     research_open_ref: Any = ft.use_ref(None)
     research_open_ref.current = research_open
-    # 观察入口按钮引用（每渲染刷新）：显式关闭观察层后把焦点还给入口，避免焦点
-    # 随观察层卸载丢失（返焦）。
-    research_toggle_holder: Any = ft.use_ref(None)
-    # N08: 导航意图序号 —— 业务导航 / 快捷键切页 / 深链导航同步递增；建稿回执
-    # 迟到时据此核对用户是否已离开发起页，不据过期操作重开观察层。
-    nav_intent_seq_ref: Any = ft.use_ref(None)
-    if nav_intent_seq_ref.current is None:
-        nav_intent_seq_ref.current = 0
 
     def _note_nav_intent() -> None:
         """登记一次导航意图（同步递增，供迟到回执判定用户是否已离开）。"""
 
         nav_intent_seq_ref.current = int(nav_intent_seq_ref.current or 0) + 1
+
+    def _refresh_research() -> None:
+        """只读刷新观察层（不停止/取消任何研究）。"""
+        page = _get_page()
+        if page is not None and research_vm.state.available:
+            page.run_task(research_vm.refresh)
 
     def _collapse_research() -> None:
         """只收起观察层：不清空草稿、不停止/取消研究（观察不控制执行）。
@@ -544,6 +774,15 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             research_open_ref.current = False
             set_research_open(False)
         _refresh_research()
+
+    def _handle_nav_intent() -> None:
+        """导航意图 + 收起观察层（壳层导航副作用统一入口）。"""
+
+        _note_nav_intent()
+        _collapse_research()
+
+    # 暴露给 AppLayout 的键盘/深链/导航切换：长期闭包经 holder 取最新实现。
+    nav_intent_holder.current = _handle_nav_intent
 
     def _return_focus_to_toggle() -> None:
         """把焦点还给观察入口按钮（返焦；观察层非模态，不抢占业务导航焦点）。"""
@@ -561,12 +800,6 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             return
         set_decision_notice(None)
         _refresh_research()
-
-    def _refresh_research() -> None:
-        """只读刷新观察层（不停止/取消任何研究）。"""
-        page = _get_page()
-        if page is not None and research_vm.state.available:
-            page.run_task(research_vm.refresh)
 
     def _load_mcp_scope() -> None:
         """观察层挂载时读取 MCP 服务目录（只读；不连接任何服务）。"""
@@ -754,6 +987,9 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         research_open_ref.current = True
         await research_vm.open_session(prepared_session_id)
 
+    # 曝光给 AppLayout 的稳定回调（AppLayout 经 use_callback 保持引用稳定）。
+    start_research_holder.current = _start_research
+
     def _toggle_execution(execution_id: str) -> None:
         """只改子任务树展开态（共享 VM 持久化，切页不丢；不控制执行）。"""
         research_vm.toggle_execution(execution_id)
@@ -856,7 +1092,6 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
     def _transfer_draft() -> None:
         """把资料包作为草稿转移到目标会话（不发送；失败如实报码）。"""
-
         page = _get_page()
         if page is not None and research_vm.state.materials_transfer_available:
             page.run_task(research_vm.transfer_draft_to_target)
@@ -992,269 +1227,6 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         research_open_ref.current = True
         _open_session(session_id)
 
-    # --- Pure UI state ---
-
-    current_tab, set_current_tab = ft.use_state(NavTabs.MARKET)
-    nav_collapsed, set_nav_collapsed = ft.use_state(False)
-    # APP-F1: current_tab 跨渲染镜像 ref —— use_effect(dependencies=[]) 的长期订阅
-    # 闭包 (_on_navigate → _apply_navigate) 与防抖协程 (_do_tab_switch) 捕获的是
-    # 挂载时 state 快照, 同页判断读闭包 current_tab 会拿到 stale 值 (先切走再导航
-    # 回初始 tab 被误判 same-tab 吞掉)。经 use_ref 每渲染同步最新 tab, 长期闭包
-    # 只读 ref 不读 stale state (与 shortcut_dispatch_holder / navigate_page_holder
-    # 的跨 effect 引用惯例一致)。ref 统一存 int, 避免枚举/整型混比歧义。
-    current_tab_ref: Any = ft.use_ref(None)
-    # 每渲染同步 (hook 体内赋值, 与 nav_toggle_holder.current = collapse_btn 同款);
-    # 兜底覆盖 ref 初始化与其他潜在 state 写入路径, 保证 ref 与 state 渲染值一致。
-    current_tab_ref.current = int(current_tab)
-    # UX-01 导航深链: settings 子页请求 (subtab_key, seq), seq 递增使重复深链可重触发
-    settings_subtab_request: tuple[str, int] | None = None
-    settings_subtab_request, set_settings_subtab_request = ft.use_state(settings_subtab_request)
-    # UX-04 导航深链: screener 股票代码过滤请求 (code, seq), seq 递增使重复深链可重触发
-    screener_stock_request: tuple[str, int] | None = None
-    screener_stock_request, set_screener_stock_request = ft.use_state(screener_stock_request)
-    # 成果卡深链: 关注页「查看当前个股」请求 (code, seq), seq 递增使重复深链可重触发
-    watchlist_stock_request: tuple[str, int] | None = None
-    watchlist_stock_request, set_watchlist_stock_request = ft.use_state(watchlist_stock_request)
-    # F13 常驻回测页透传: 回测导航请求序号 (单调递增), seq 变化使「已挂载/同 tab」的
-    # 回测页仍触发现有 pending prefill 消费 (函数式更新防订阅时闭包 stale 快照)
-    backtest_prefill_request: int | None = None
-    backtest_prefill_request, set_backtest_prefill_request = ft.use_state(backtest_prefill_request)
-
-    # --- Tab 切换 (防抖, R2: CancelledError 必须 raise) ---
-    async def _do_tab_switch(new_tab: int) -> None:
-        try:
-            await asyncio.sleep(DEBOUNCE_MS / 1000)
-        except asyncio.CancelledError:
-            raise  # R2: 必须传播
-        # APP-F1: 同页判断读 ref 最新值, 不读闭包捕获的 stale current_tab
-        # (订阅闭包/旧渲染闭包捕获的是挂载时快照, 先切走再切回会被误判 same-tab 吞掉)
-        if new_tab != current_tab_ref.current:
-            tab_name = NavTabs(new_tab).name.lower()
-            UILogger.log_action("AppLayout", "Navigate", f"tab={tab_name}")
-            set_current_tab(NavTabs(new_tab))
-            # APP-F1: set 后立即同步 ref —— 重渲染调度存在延迟窗口, 窗口内并发
-            # 防抖 task 读 ref 须拿到最新值, 保证「快速连续点击最后一次生效」
-            current_tab_ref.current = new_tab
-
-    def _on_nav_change(e: ft.ControlEvent) -> None:
-        # P02: 业务导航（含当前业务项）只收起观察层，不清稿、不控制执行
-        _note_nav_intent()
-        _collapse_research()
-        selected = get_control_attr(e.control, ft.NavigationRail, "selected_index")
-        if selected == int(current_tab):
-            return
-        page = _get_page()
-        if page is not None:
-            page.run_task(_do_tab_switch, selected)
-
-    def _toggle_nav(e: ft.ControlEvent) -> None:
-        set_nav_collapsed(not nav_collapsed)
-
-    # --- MINOR-10 键盘快捷键: Ctrl+1..7 切页 / Ctrl+F 聚焦导航栏 ---
-    # holder 持有「每渲染刷新的最新动作分派器」与「导航栏切换按钮」引用:
-    # use_effect(dependencies=[]) 只在挂载时执行一次, 其闭包捕获挂载时快照;
-    # 经 holder 每渲染刷新引用, 键盘回调始终派发到最新闭包 (避免 stale current_tab)。
-    shortcut_dispatch_holder: Any = ft.use_ref(None)
-    nav_toggle_holder: Any = ft.use_ref(None)
-    # holder 持有安装时的 page: cleanup 阶段 ft.context.page 不可用时不漏清键盘回调
-    keyboard_page_holder: Any = ft.use_ref(None)
-
-    def _dispatch_shortcut(action: str) -> None:
-        """执行 shell 级快捷键动作 (每次渲染重建, 闭包捕获最新 state / 控件)。"""
-        page = _get_page()
-        if page is None:
-            return
-        if action.startswith(SHORTCUT_TAB_PREFIX):
-            # P02: Ctrl+1—7（含当前业务项）只收起观察层，不清稿、不控制执行
-            _note_nav_intent()
-            _collapse_research()
-            target = int(action[len(SHORTCUT_TAB_PREFIX) :])
-            page.run_task(_do_tab_switch, target)
-        elif action == SHORTCUT_FOCUS_NAV:
-            toggle = nav_toggle_holder.current
-            if toggle is not None:
-                UILogger.log_action("AppLayout", "Shortcut", "focus_nav")
-                page.run_task(toggle.focus)
-
-    # 每渲染刷新分派器引用 (键盘回调经 holder 取最新闭包)
-    shortcut_dispatch_holder.current = _dispatch_shortcut
-
-    def _on_keyboard(e: ft.KeyboardEvent) -> None:
-        """Page 级键盘回调: 解析快捷键后派发到最新分派器。"""
-        action = _resolve_shortcut(e)
-        if action is None:
-            return
-        dispatch = shortcut_dispatch_holder.current
-        if dispatch is not None:
-            dispatch(action)
-
-    def _setup_keyboard() -> None:
-        page = _get_page()
-        if page is None:
-            return
-        keyboard_page_holder.current = page
-        page.on_keyboard_event = _on_keyboard
-        page.schedule_update()
-
-    def _cleanup_keyboard() -> None:
-        page = keyboard_page_holder.current
-        keyboard_page_holder.current = None
-        if page is not None:
-            page.on_keyboard_event = None
-            page.schedule_update()
-
-    ft.use_effect(_setup_keyboard, dependencies=[], cleanup=_cleanup_keyboard)
-
-    # NOTE(lazy): 「刷新」(F5/Ctrl+R) 快捷键未接线. ceiling: shell 层无「无破坏性全局
-    # 刷新」原语 —— 复用 cache_cleared 信号会误清空首页状态, 重挂载当前页会取消运行中的
-    # 回测 (BacktestViewModel.dispose → cancel_backtest). upgrade: 各子视图暴露统一 reload
-    # 命令后接线 (需改动 ui/views/**, 超出 MINOR-10 文件白名单).
-
-    # --- PubSub 导航订阅 (P1-3 批次 2 #55): home_view ErrorState CTA 通过 TOPIC_NAVIGATE 广播 ---
-
-    # holder 持有订阅时捕获的 page 引用: Flet PubSubHub 对 sync handler 经
-    # ThreadPoolExecutor 分发 (生产入口恒配 executor), 回调在池线程执行,
-    # ContextVar (ft.context.page) 不跨线程传播 → 池线程内 _get_page() 恒为 None,
-    # 且池线程内禁止直接调用 hook state setter (setter → _schedule_update →
-    # context.page 抛 RuntimeError, 即 F07-FULLMOUNT-1)。经 holder 取订阅时的
-    # page + page.run_task 调度, 把上下文依赖段 (_apply_navigate) 送回事件循环
-    # task 执行 (与 shortcut_dispatch_holder 的跨 effect 引用传递惯例一致)。
-    navigate_page_holder: Any = ft.use_ref(None)
-
-    async def _apply_navigate(target_tab: int, subtab: str | None) -> None:
-        """TOPIC_NAVIGATE 上下文依赖段: hook setter 分派 + 切页 (事件循环 task 中执行).
-
-        由 _on_navigate 经 page.run_task 调度, 本协程运行在事件循环上且
-        ft.context.page 可用, hook state setter (→ _schedule_update →
-        context.page) 才能安全执行 (F07-FULLMOUNT-1)。
-
-        Args:
-            target_tab: 目标 NavTabs 的 int 值。
-            subtab: 深链 subtab 段 (settings=子页 key / screener=股票代码 /
-                watchlist=个股代码), 无深链时为 None。
-
-        Note:
-            本协程闭包捕获的是订阅时 (use_effect(dependencies=[]) 只执行一次)
-            的 state 快照 → 同页判断禁止读闭包 current_tab (stale, 会把「先切走
-            再导航回初始 tab」误判 same-tab 吞掉), 须经 current_tab_ref 读最新
-            值 (APP-F1); state 写入保持函数式更新。
-        """
-        # 业务导航（含深链）一律先收起观察层：不清稿、不停止/取消研究
-        _note_nav_intent()
-        _collapse_research()
-        # F13: 每次 backtest 导航递增透传请求序号 (函数式更新, 防闭包 stale 快照)。
-        # 置于 same-tab 早返回之前 —— 即使回测页已挂载或当前 tab 相同, 新序号仍触发
-        # BacktestView 消费 pending prefill (常驻页不重新 mount, 仅靠序号驱动)。
-        if target_tab == int(NavTabs.BACKTEST):
-            set_backtest_prefill_request(lambda old: (old + 1) if old is not None else 1)
-        # UX-01/UX-04: 深链 subtab 分派 (settings=子页 key / screener=股票代码);
-        # 未知/越页子页降级为切主 tab (不吞导航)
-        subtab_handled = False
-        if subtab is not None and target_tab == int(NavTabs.SETTINGS):
-            if subtab in SETTINGS_SUBTAB_INDEX:
-                # 函数式更新: 读取 hook.value 动态值递增 seq, 防闭包 stale 快照
-                set_settings_subtab_request(lambda old: (subtab, (old[1] + 1) if old else 1))
-                subtab_handled = True
-            # settings 未知子页 → 落入下方 warning 降级
-        elif subtab is not None and target_tab == int(NavTabs.SCREENER):
-            # UX-04: screener 段语义 = 股票代码 (任意非空字符串, 无白名单)
-            set_screener_stock_request(lambda old: (subtab, (old[1] + 1) if old else 1))
-            subtab_handled = True
-        elif subtab is not None and target_tab == int(NavTabs.WATCHLIST):
-            # 成果卡「查看当前个股」: 关注页按代码打开当前资料 (代码消费端 upper 归一)
-            set_watchlist_stock_request(lambda old: (subtab, (old[1] + 1) if old else 1))
-            subtab_handled = True
-        if subtab is not None and not subtab_handled:
-            logger.warning(
-                "[AppLayout] Unknown subtab %r for tab %s, fallback to main tab",
-                subtab,
-                NavTabs(target_tab).name.lower(),
-            )
-            subtab = None
-        # APP-F1: 同页判断读 ref 最新值, 不读订阅闭包捕获的 stale current_tab ——
-        # 旧实现与挂载时 MARKET 快照比较, 先切走再导航回初始 tab 被误判 same-tab 吞掉
-        if target_tab == current_tab_ref.current:
-            # same-tab: 深链/透传请求已先行 set (见上), 不重复切页/日志
-            return
-        await _do_tab_switch(target_tab)
-
-    def _on_navigate(topic: str, message: str) -> None:
-        """TOPIC_NAVIGATE 事件处理: 解析导航消息并调度切页 (UX-01 深链协议).
-
-        消息格式: "<tab>" 或 "<tab>:<subtab>" (subtab 段语义由目标 tab 定义:
-        settings = 子页 key 白名单, screener = 股票代码任意非空段 UX-04,
-        watchlist = 个股代码任意非空段)。
-        未知子页降级为切主 tab, 不吞导航; 格式非法整体忽略。
-
-        Note:
-            本 handler 是订阅时闭包 (use_effect(dependencies=[]) 只执行一次)。
-            Flet PubSubHub 对 sync handler 经 ThreadPoolExecutor 分发 (生产入口
-            恒配 executor), 本函数运行在池线程 —— ft.context.page 不可用
-            (ContextVar 不跨线程传播), 因此此处只做纯解析 (无 context 依赖),
-            上下文依赖段 (hook state setter / 切页) 一律经 page.run_task 调度到
-            _apply_navigate 在事件循环 task 中执行 (F07-FULLMOUNT-1)。
-            page 引用经 navigate_page_holder 取订阅时快照, 不依赖执行线程。
-        """
-        if topic != TOPIC_NAVIGATE:
-            return
-        tab_name, subtab = _parse_navigate_message(message)
-        if not tab_name:
-            logger.warning("[AppLayout] Invalid navigation message format: %s", message)
-            return
-        try:
-            target_tab = NavTabs[tab_name.upper()]
-        except KeyError:
-            logger.warning("[AppLayout] Unknown navigation target: %s", message)
-            return
-        page = navigate_page_holder.current
-        if page is None:
-            return
-        page.run_task(_apply_navigate, int(target_tab), subtab)
-
-    def _setup_navigate() -> None:
-        page = _get_page()
-        if page is None:
-            return
-        navigate_page_holder.current = page
-        page.pubsub.subscribe_topic(TOPIC_NAVIGATE, _on_navigate)
-
-    def _cleanup_navigate() -> None:
-        # 用订阅时捕获的 page 退订: cleanup 阶段 ft.context.page 可能不可用,
-        # 仅靠 _get_page() 会漏退订, 使 handler 残留在 PubSubHub。
-        page = navigate_page_holder.current
-        navigate_page_holder.current = None
-        if page is not None:
-            page.pubsub.unsubscribe_topic(TOPIC_NAVIGATE)
-
-    ft.use_effect(_setup_navigate, dependencies=[], cleanup=_cleanup_navigate)
-
-    # --- SEC-03 状态栏指示器: 注册 EgressAudit 会话计数 listener (挂载即订阅, 卸载退订) ---
-    # 与 _setup_navigate 的 pubsub 订阅不同, add_listener 返回非对称退订句柄,
-    # 须用方法级 holder 在 setup/cleanup 间传递 (Flet use_effect cleanup 不接收
-    # setup 返回值, 见 mcp_flet use_effect 签名)。
-    # UIR-X01-001: holder 必须跨渲染稳定 —— 锁定版本 use_effect 每次渲染把 hook.cleanup
-    # 重写为最新渲染的闭包 (dependencies=[] 只跳过 setup 重跑, 见 flet use_effect 源码),
-    # 若 holder 是普通局部变量 (如 list), 卸载时执行的新轮 cleanup 闭包捕获的是新一轮
-    # 渲染的新容器, 挂载时写入的退订句柄永远取不到 (listener 泄漏 + 重复 mount 叠加)。
-    # use_ref(None) 返回的 MutableRef 由组件 hook 跨渲染持有同一实例, setup 写入与
-    # cleanup 读取同一 .current。
-    egress_unsub_holder: Any = ft.use_ref(None)
-
-    def _setup_egress_listener() -> None:
-        from utils.egress_audit import EgressAudit
-
-        egress_unsub_holder.current = EgressAudit().add_listener(notify_egress_count)
-
-    def _cleanup_egress_listener() -> None:
-        # 读后即清空 holder: 同一 effect 的 cleanup 若被重复调度 (重复卸载 / 依赖变化前
-        # 清理), 也不会二次调用已失效的退订句柄
-        unsub = egress_unsub_holder.current
-        egress_unsub_holder.current = None
-        if unsub is not None:
-            unsub()
-
-    ft.use_effect(_setup_egress_listener, dependencies=[], cleanup=_cleanup_egress_listener)
-
     # --- W-07: 统一决定界面的跨页提醒（只读轮询 + 非抢焦点读屏公告） ---
     decision_poll_holder: Any = ft.use_ref(None)
     decision_announce_service: Any = ft.use_ref(None)
@@ -1293,7 +1265,6 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
     def _announce_decision_change() -> None:
         """新增/解除阻塞时经平台语义服务礼仪式播报（不抢焦点、不弹窗）。"""
-
         announcement = decision_vm.state.announcement
         if announcement is None:
             return
@@ -1312,112 +1283,26 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     ft.use_effect(_announce_decision_change, dependencies=[decision_state.announcement_seq])
 
     # --- 渲染 ---
-    collapse_btn = ft.IconButton(
-        icon=ft.Icons.MENU_OPEN,
-        selected=nav_collapsed,
-        selected_icon=ft.Icons.MENU,
-        on_click=safe_on_click(_toggle_nav),
-        tooltip=I18n.get("nav_toggle_collapse"),
-        icon_size=AppStyles.FONT_SIZE_HEADLINE,
-    )
-    # MINOR-10: 刷新导航栏切换按钮引用 (供键盘 Ctrl+F 聚焦最新实例)
-    nav_toggle_holder.current = collapse_btn
-    # P02: 公共区研究入口（不新增第八业务导航；展开非模态观察层）
-    research_toggle = ft.IconButton(
-        icon=ft.Icons.SCIENCE_OUTLINED,
-        selected=research_open,
-        selected_icon=ft.Icons.SCIENCE,
-        icon_size=AppStyles.FONT_SIZE_HEADLINE,
-        tooltip=I18n.get("agent_research_toggle"),
-        on_click=safe_on_click(_toggle_research),
-    )
-    research_toggle_holder.current = research_toggle
-    # W-18: 公共区研究工作台入口（四视角只读投影；不新增业务导航）
-    workbench_toggle = ft.IconButton(
-        icon=ft.Icons.DASHBOARD_OUTLINED,
-        selected=workbench_open,
-        selected_icon=ft.Icons.DASHBOARD,
-        icon_size=AppStyles.FONT_SIZE_HEADLINE,
-        tooltip=I18n.get("agent_workbench_toggle"),
-        on_click=safe_on_click(_toggle_workbench),
-    )
-    # F37: 公共区多模型对比入口（独立面板；两路连接选择 + 只读组投影）
-    comparison_toggle = ft.IconButton(
-        icon=ft.Icons.COMPARE_ARROWS,
-        selected=comparison_open,
-        icon_size=AppStyles.FONT_SIZE_HEADLINE,
-        tooltip=I18n.get("agent_comparison_toggle"),
-        on_click=safe_on_click(_toggle_comparison),
-    )
-    # W-07: 任意页可达的统一决定/授权入口（非第八业务导航；角标=待处理决定数）
-    decision_toggle = ft.IconButton(
-        icon=ft.Icons.PENDING_ACTIONS,
-        selected=decision_open,
-        icon_size=AppStyles.FONT_SIZE_HEADLINE,
-        tooltip=I18n.get("agent_decision_center_open"),
-        badge=ft.Badge(label=str(nav_badge_state.pending_decisions)) if nav_badge_state.pending_decisions > 0 else None,
-        on_click=safe_on_click(_toggle_decision_center),
-    )
-    brand_text = ft.Text(
-        I18n.get("app_brand"),
-        size=AppStyles.FONT_SIZE_LG,
-        weight=ft.FontWeight.BOLD,
-        color=AppColors.TEXT_PRIMARY,
-        visible=not nav_collapsed,
-    )
-    brand_header = ft.Container(
-        content=ft.Column(
-            [
-                collapse_btn,
-                ft.Image(
-                    src="/icon.png",
-                    width=48,
-                    height=48,
-                    fit=ft.BoxFit.CONTAIN,
-                ),
-                brand_text,
-                # P02: 公共区研究入口（不新增第八业务导航；展开非模态观察层）
-                research_toggle,
-                comparison_toggle,
-                decision_toggle,
-                workbench_toggle,
-            ],
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            spacing=5,
-        ),
-        padding=ft.Padding.only(top=10, bottom=10),
-    )
+    def _on_nav_change_with_intent(e: ft.ControlEvent) -> None:
+        """业务导航：先收起观察层并登记意图，再交给 AppLayout 切页。"""
 
-    nav_rail = ft.NavigationRail(
-        selected_index=int(current_tab),
-        label_type=ft.NavigationRailLabelType.ALL,
-        extended=not nav_collapsed,
-        min_width=80,
-        min_extended_width=180,
-        bgcolor=AppColors.SURFACE,
-        indicator_color=AppColors.PRIMARY,
-        indicator_shape=ft.RoundedRectangleBorder(radius=4),
-        leading=brand_header,
-        destinations=_build_nav_destinations(running_count=nav_badge_state.running_count),
-        on_change=safe_on_change(_on_nav_change),
-    )
+        _handle_nav_intent()
+        on_nav_change(e)
 
-    body = ft.Container(
-        content=_build_pages_stack(
-            int(current_tab),
-            settings_subtab_request,
-            screener_stock_request,
-            backtest_prefill_request,
-            _start_research,
-            getattr(agent_wiring, "mcp_lifecycle", None),
-            getattr(agent_wiring, "service", None),
-            str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
-            watchlist_stock_request=watchlist_stock_request,
-            roles_catalog=getattr(agent_wiring, "role_catalog", None),
-        ),
-        expand=True,
-        padding=AppStyles.SPACING_XL,
-        bgcolor=AppColors.BACKGROUND,
+    nav_rail = NavRailShell(
+        current_tab=current_tab,
+        nav_badge_vm=nav_badge_vm,
+        on_nav_change=_on_nav_change_with_intent,
+        research_open=research_open,
+        comparison_open=comparison_open,
+        workbench_open=workbench_open,
+        decision_open=decision_open,
+        on_toggle_research=_toggle_research,
+        on_toggle_comparison=_toggle_comparison,
+        on_toggle_workbench=_toggle_workbench,
+        on_toggle_decision=_toggle_decision_center,
+        research_toggle_holder=research_toggle_holder,
+        nav_toggle_holder=nav_toggle_holder,
     )
 
     # P02: 非模态研究观察层（展开时占用右侧公共区；业务页仍常驻，不销毁现场）
@@ -1566,60 +1451,6 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         else None
     )
 
-    # --- SEC-03 状态栏指示器: 底部轻量「本会话外发 N 次」---
-    # 数据源 egress_status_state.count（内存读, 无阻塞, R16）; 会话计数进程内单调、重启归零。
-    status_bar_items: list[ft.Control] = [
-        ft.Icon(
-            ft.Icons.SHIELD,
-            size=AppStyles.FONT_SIZE_BODY_SM,
-            color=AppColors.TEXT_HINT,
-        ),
-        ft.Text(
-            I18n.get("egress_session_indicator").format(count=egress_status_state.count),
-            size=AppStyles.FONT_SIZE_CAPTION,
-            color=AppColors.TEXT_HINT,
-        ),
-    ]
-    # W-07/F31: 持续待处理指示（任意页可见；非抢焦点，显式点击打开统一决定界面）
-    pending_badge_count = research_state.pending_count
-    if pending_badge_count > 0:
-        status_bar_items.append(ft.Container(expand=True))
-        status_bar_items.append(
-            ft.TextButton(
-                content=ft.Row(
-                    [
-                        ft.Icon(
-                            ft.Icons.NOTIFICATIONS_OUTLINED,
-                            size=AppStyles.FONT_SIZE_BODY_SM,
-                            color=AppColors.ERROR,
-                        ),
-                        ft.Text(
-                            I18n.get("agent_research_pending_fmt").format(count=pending_badge_count),
-                            size=AppStyles.FONT_SIZE_CAPTION,
-                            color=AppColors.ERROR,
-                        ),
-                    ],
-                    spacing=AppStyles.SPACING_XS,
-                ),
-                tooltip=I18n.get("agent_decision_center_open"),
-                on_click=safe_on_click(_toggle_decision_center),
-            )
-        )
-    status_bar_items.append(
-        ft.IconButton(
-            icon=ft.Icons.HISTORY,
-            icon_size=AppStyles.FONT_SIZE_BODY_SM,
-            tooltip=I18n.get("agent_research_history_toggle"),
-            on_click=safe_on_click(_toggle_history),
-        )
-    )
-    status_bar_egress = ft.Container(
-        content=ft.Row(status_bar_items, spacing=6),
-        padding=ft.Padding.only(left=16, right=16, top=6, bottom=6),
-        bgcolor=AppColors.SURFACE,
-        border=ft.Border(top=ft.BorderSide(1, AppColors.BORDER)),
-    )
-
     body_controls: list[ft.Control] = [nav_rail, ft.VerticalDivider(width=1), body]
     if research_panel is not None:
         body_controls.append(research_panel)
@@ -1673,13 +1504,326 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             [
                 body_region,
                 *([shell_notice] if shell_notice is not None else []),
-                status_bar_egress,
+                StatusBarShell(
+                    research_vm=research_vm,
+                    on_toggle_decision=_toggle_decision_center,
+                    on_toggle_history=_toggle_history,
+                ),
             ],
             spacing=0,
             expand=True,
             # MINOR-10: STRETCH 保证两行均撑满宽度 (Flet Column 默认 START 只给
             # 子控件固有宽度, 与 data_view.py 经验一致), 保持原 Stack 全宽表现。
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        ),
+        expand=True,
+    )
+
+
+@ft.component
+def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
+    """主应用布局 (声明式).
+
+    CLAUDE.md §3.2 MVVM + §3.3 声明式 UI:
+    - i18n/theme 通过 ``ft.use_state(*.get_observable_state)`` 自动重渲染
+    - 状态驱动: current_tab 用 ``use_state`` (纯 UI 状态, YAGNI 不建 VM)
+    - page 访问: ``ft.context.page`` (try/except 守卫), 不持有 page 引用
+    - 子视图直接函数调用消费 (无 use_ref cache), 每次重渲染重新构造
+    - 异步任务: ``page.run_task`` 调度; R2 CancelledError 必须 raise
+
+    P1-01（检视）: 状态源下沉 + 渲染防火墙。
+    - 壳层局部状态（导航折叠/角标、外发计数、研究/对比/工作台/决定抽屉）下沉到
+      ``NavRailShell`` / ``StatusBarShell`` / ``AgentDrawersHost``，变更只重渲染局部；
+    - 7 个常驻视图经 ``ft.memo`` 包裹，props 不变时跳过重渲染；
+    - ``start_research`` 经 ``ft.use_callback(dependencies=[])`` 保持引用稳定，
+      避免每次壳层渲染产生新回调击穿 memo。
+    """
+    # --- Subscribe to i18n + theme changes (auto-rerender) ---
+    ft.use_state(get_observable_state)
+    ft.use_state(AppColors.get_observable_state)
+
+    # --- Pure UI state ---
+    current_tab, set_current_tab = ft.use_state(NavTabs.MARKET)
+    # APP-F1: current_tab 跨渲染镜像 ref —— use_effect(dependencies=[]) 的长期订阅
+    # 闭包 (_on_navigate → _apply_navigate) 与防抖协程 (_do_tab_switch) 捕获的是
+    # 挂载时 state 快照, 同页判断读闭包 current_tab 会拿到 stale 值 (先切走再导航
+    # 回初始 tab 被误判 same-tab 吞掉)。经 use_ref 每渲染同步最新 tab, 长期闭包
+    # 只读 ref 不读 stale state (与 shortcut_dispatch_holder / navigate_page_holder
+    # 的跨 effect 引用惯例一致)。ref 统一存 int, 避免枚举/整型混比歧义。
+    current_tab_ref: Any = ft.use_ref(None)
+    # 每渲染同步 (hook 体内赋值, 与 nav_toggle_holder.current = collapse_btn 同款);
+    # 兜底覆盖 ref 初始化与其他潜在 state 写入路径, 保证 ref 与 state 渲染值一致。
+    current_tab_ref.current = int(current_tab)
+    # UX-01 导航深链: settings 子页请求 (subtab_key, seq), seq 递增使重复深链可重触发
+    settings_subtab_request: tuple[str, int] | None = None
+    settings_subtab_request, set_settings_subtab_request = ft.use_state(settings_subtab_request)
+    # UX-04 导航深链: screener 股票代码过滤请求 (code, seq), seq 递增使重复深链可重触发
+    screener_stock_request: tuple[str, int] | None = None
+    screener_stock_request, set_screener_stock_request = ft.use_state(screener_stock_request)
+    # 成果卡深链: 关注页「查看当前个股」请求 (code, seq), seq 递增使重复深链可重触发
+    watchlist_stock_request: tuple[str, int] | None = None
+    watchlist_stock_request, set_watchlist_stock_request = ft.use_state(watchlist_stock_request)
+    # F13 常驻回测页透传: 回测导航请求序号 (单调递增), seq 变化使「已挂载/同 tab」的
+    # 回测页仍触发现有 pending prefill 消费 (函数式更新防订阅时闭包 stale 快照)
+    backtest_prefill_request: int | None = None
+    backtest_prefill_request, set_backtest_prefill_request = ft.use_state(backtest_prefill_request)
+
+    # N08: 导航意图序号 —— 业务导航 / 快捷键切页 / 深链导航同步递增；建稿回执
+    # 迟到时据此核对用户是否已离开发起页，不据过期操作重开观察层。
+    nav_intent_seq_ref: Any = ft.use_ref(None)
+    if nav_intent_seq_ref.current is None:
+        nav_intent_seq_ref.current = 0
+    # 壳层导航副作用（收起观察层 + 导航意图）与 start_research 的跨组件桥：
+    # 长期闭包（键盘 / pubsub / 视图回调）经 holder 取壳层最新实现。
+    nav_intent_holder: Any = ft.use_ref(None)
+    start_research_holder: Any = ft.use_ref(None)
+    research_toggle_holder: Any = ft.use_ref(None)
+    nav_toggle_holder: Any = ft.use_ref(None)
+
+    # --- Tab 切换 (防抖, R2: CancelledError 必须 raise) ---
+    async def _do_tab_switch(new_tab: int) -> None:
+        try:
+            await asyncio.sleep(DEBOUNCE_MS / 1000)
+        except asyncio.CancelledError:
+            raise  # R2: 必须传播
+        # APP-F1: 同页判断读 ref 最新值, 不读闭包捕获的 stale current_tab
+        # (订阅闭包/旧渲染闭包捕获的是挂载时快照, 先切走再切回会被误判 same-tab 吞掉)
+        if new_tab != current_tab_ref.current:
+            tab_name = NavTabs(new_tab).name.lower()
+            UILogger.log_action("AppLayout", "Navigate", f"tab={tab_name}")
+            set_current_tab(NavTabs(new_tab))
+            # APP-F1: set 后立即同步 ref —— 重渲染调度存在延迟窗口, 窗口内并发
+            # 防抖 task 读 ref 须拿到最新值, 保证「快速连续点击最后一次生效」
+            current_tab_ref.current = new_tab
+
+    def _on_nav_change(e: ft.ControlEvent) -> None:
+        # P02: 业务导航（含当前业务项）的收起观察层 / 导航意图已由 Host 处理
+        selected = get_control_attr(e.control, ft.NavigationRail, "selected_index")
+        if selected == current_tab_ref.current:
+            return
+        page = _get_page()
+        if page is not None:
+            page.run_task(_do_tab_switch, selected)
+
+    # --- MINOR-10 键盘快捷键: Ctrl+1..7 切页 / Ctrl+F 聚焦导航栏 ---
+    # holder 持有「每渲染刷新的最新动作分派器」与「导航栏切换按钮」引用:
+    # use_effect(dependencies=[]) 只在挂载时执行一次, 其闭包捕获挂载时快照;
+    # 经 holder 每渲染刷新引用, 键盘回调始终派发到最新闭包 (避免 stale current_tab)。
+    shortcut_dispatch_holder: Any = ft.use_ref(None)
+    # holder 持有安装时的 page: cleanup 阶段 ft.context.page 不可用时不漏清键盘回调
+    keyboard_page_holder: Any = ft.use_ref(None)
+
+    def _dispatch_shortcut(action: str) -> None:
+        """执行 shell 级快捷键动作 (每次渲染重建, 闭包捕获最新 state / 控件)。"""
+        page = _get_page()
+        if page is None:
+            return
+        if action.startswith(SHORTCUT_TAB_PREFIX):
+            # P02: Ctrl+1—7（含当前业务项）只收起观察层，不清稿、不控制执行
+            handler = nav_intent_holder.current
+            if handler is not None:
+                handler()
+            target = int(action[len(SHORTCUT_TAB_PREFIX) :])
+            page.run_task(_do_tab_switch, target)
+        elif action == SHORTCUT_FOCUS_NAV:
+            toggle = nav_toggle_holder.current
+            if toggle is not None:
+                UILogger.log_action("AppLayout", "Shortcut", "focus_nav")
+                page.run_task(toggle.focus)
+
+    # 每渲染刷新分派器引用 (键盘回调经 holder 取最新闭包)
+    shortcut_dispatch_holder.current = _dispatch_shortcut
+
+    def _on_keyboard(e: ft.KeyboardEvent) -> None:
+        """Page 级键盘回调: 解析快捷键后派发到最新分派器。"""
+        action = _resolve_shortcut(e)
+        if action is None:
+            return
+        dispatch = shortcut_dispatch_holder.current
+        if dispatch is not None:
+            dispatch(action)
+
+    def _setup_keyboard() -> None:
+        page = _get_page()
+        if page is None:
+            return
+        keyboard_page_holder.current = page
+        page.on_keyboard_event = _on_keyboard
+        page.schedule_update()
+
+    def _cleanup_keyboard() -> None:
+        page = keyboard_page_holder.current
+        keyboard_page_holder.current = None
+        if page is not None:
+            page.on_keyboard_event = None
+            page.schedule_update()
+
+    ft.use_effect(_setup_keyboard, dependencies=[], cleanup=_cleanup_keyboard)
+
+    # NOTE(lazy): 「刷新」(F5/Ctrl+R) 快捷键未接线. ceiling: shell 层无「无破坏性全局
+    # 刷新」原语 —— 复用 cache_cleared 信号会误清空首页状态, 重挂载当前页会取消运行中的
+    # 回测 (BacktestViewModel.dispose → cancel_backtest). upgrade: 各子视图暴露统一 reload
+    # 命令后接线 (需改动 ui/views/**, 超出 MINOR-10 文件白名单).
+
+    # --- PubSub 导航订阅 (P1-3 批次 2 #55): home_view ErrorState CTA 通过 TOPIC_NAVIGATE 广播 ---
+
+    # holder 持有订阅时捕获的 page 引用: Flet PubSubHub 对 sync handler 经
+    # ThreadPoolExecutor 分发 (生产入口恒配 executor), 回调在池线程执行,
+    # ContextVar (ft.context.page) 不跨线程传播 → 池线程内 _get_page() 恒为 None,
+    # 且池线程内禁止直接调用 hook state setter (setter → _schedule_update →
+    # context.page 抛 RuntimeError, 即 F07-FULLMOUNT-1)。
+    # 经 holder 取订阅时的 page + page.run_task 调度, 把上下文依赖段 (_apply_navigate)
+    # 送回事件循环 task 执行 (与 shortcut_dispatch_holder 的跨 effect 引用传递惯例一致)。
+    navigate_page_holder: Any = ft.use_ref(None)
+
+    async def _apply_navigate(target_tab: int, subtab: str | None) -> None:
+        """TOPIC_NAVIGATE 上下文依赖段: hook setter 分派 + 切页 (事件循环 task 中执行).
+
+        由 _on_navigate 经 page.run_task 调度, 本协程运行在事件循环上且
+        ft.context.page 可用, hook state setter (→ _schedule_update →
+        context.page) 才能安全执行 (F07-FULLMOUNT-1)。
+
+        Args:
+            target_tab: 目标 NavTabs 的 int 值。
+            subtab: 深链 subtab 段 (settings=子页 key / screener=股票代码 /
+                watchlist=个股代码), 无深链时为 None。
+
+        Note:
+            本协程闭包捕获的是订阅时 (use_effect(dependencies=[]) 只执行一次)
+            的 state 快照 → 同页判断禁止读闭包 current_tab (stale, 会把「先切走
+            再导航回初始 tab」误判 same-tab 吞掉), 须经 current_tab_ref 读最新
+            值 (APP-F1); state 写入保持函数式更新。
+        """
+        # 业务导航（含深链）一律先收起观察层：不清稿、不停止/取消研究
+        handler = nav_intent_holder.current
+        if handler is not None:
+            handler()
+        # F13: 每次 backtest 导航递增透传请求序号 (函数式更新, 防闭包 stale 快照)。
+        # 置于 same-tab 早返回之前 —— 即使回测页已挂载或当前 tab 相同, 新序号仍触发
+        # BacktestView 消费 pending prefill (常驻页不重新 mount, 仅靠序号驱动)。
+        if target_tab == int(NavTabs.BACKTEST):
+            set_backtest_prefill_request(lambda old: (old + 1) if old is not None else 1)
+        # UX-01/UX-04: 深链 subtab 分派 (settings=子页 key / screener=股票代码);
+        # 未知/越页子页降级为切主 tab (不吞导航)
+        subtab_handled = False
+        if subtab is not None and target_tab == int(NavTabs.SETTINGS):
+            if subtab in SETTINGS_SUBTAB_INDEX:
+                # 函数式更新: 读取 hook.value 动态值递增 seq, 防闭包 stale 快照
+                set_settings_subtab_request(lambda old: (subtab, (old[1] + 1) if old else 1))
+                subtab_handled = True
+            # settings 未知子页 → 落入下方 warning 降级
+        elif subtab is not None and target_tab == int(NavTabs.SCREENER):
+            # UX-04: screener 段语义 = 股票代码 (任意非空字符串, 无白名单)
+            set_screener_stock_request(lambda old: (subtab, (old[1] + 1) if old else 1))
+            subtab_handled = True
+        elif subtab is not None and target_tab == int(NavTabs.WATCHLIST):
+            # 成果卡「查看当前个股」: 关注页按代码打开当前资料 (代码消费端 upper 归一)
+            set_watchlist_stock_request(lambda old: (subtab, (old[1] + 1) if old else 1))
+            subtab_handled = True
+        if subtab is not None and not subtab_handled:
+            logger.warning(
+                "[AppLayout] Unknown subtab %r for tab %s, fallback to main tab",
+                subtab,
+                NavTabs(target_tab).name.lower(),
+            )
+            subtab = None
+        # APP-F1: 同页判断读 ref 最新值, 不读订阅闭包捕获的 stale current_tab ——
+        # 旧实现与挂载时 MARKET 快照比较, 先切走再导航回初始 tab 被误判 same-tab 吞掉
+        if target_tab == current_tab_ref.current:
+            # same-tab: 深链/透传请求已先行 set (见上), 不重复切页/日志
+            return
+        await _do_tab_switch(target_tab)
+
+    def _on_navigate(topic: str, message: str) -> None:
+        """TOPIC_NAVIGATE 事件处理: 解析导航消息并调度切页 (UX-01 深链协议).
+
+        消息格式: "<tab>" 或 "<tab>:<subtab>" (subtab 段语义由目标 tab 定义:
+        settings = 子页 key 白名单, screener = 股票代码任意非空段 UX-04,
+        watchlist = 个股代码任意非空段)。
+        未知子页降级为切主 tab, 不吞导航; 格式非法整体忽略。
+
+        Note:
+            本 handler 是订阅时闭包 (use_effect(dependencies=[]) 只执行一次)。
+            Flet PubSubHub 对 sync handler 经 ThreadPoolExecutor 分发 (生产入口
+            恒配 executor), 本函数运行在池线程 —— ft.context.page 不可用
+            (ContextVar 不跨线程传播), 因此此处只做纯解析 (无 context 依赖),
+            上下文依赖段 (hook state setter / 切页) 一律经 page.run_task 调度到
+            _apply_navigate 在事件循环 task 中执行 (F07-FULLMOUNT-1)。
+            page 引用经 navigate_page_holder 取订阅时快照, 不依赖执行线程。
+        """
+        if topic != TOPIC_NAVIGATE:
+            return
+        tab_name, subtab = _parse_navigate_message(message)
+        if not tab_name:
+            logger.warning("[AppLayout] Invalid navigation message format: %s", message)
+            return
+        try:
+            target_tab = NavTabs[tab_name.upper()]
+        except KeyError:
+            logger.warning("[AppLayout] Unknown navigation target: %s", message)
+            return
+        page = navigate_page_holder.current
+        if page is None:
+            return
+        page.run_task(_apply_navigate, int(target_tab), subtab)
+
+    def _setup_navigate() -> None:
+        page = _get_page()
+        if page is None:
+            return
+        navigate_page_holder.current = page
+        page.pubsub.subscribe_topic(TOPIC_NAVIGATE, _on_navigate)
+
+    def _cleanup_navigate() -> None:
+        # 用订阅时捕获的 page 退订: cleanup 阶段 ft.context.page 可能不可用,
+        # 仅靠 _get_page() 会漏退订, 使 handler 残留在 PubSubHub。
+        page = navigate_page_holder.current
+        navigate_page_holder.current = None
+        if page is not None:
+            page.pubsub.unsubscribe_topic(TOPIC_NAVIGATE)
+
+    ft.use_effect(_setup_navigate, dependencies=[], cleanup=_cleanup_navigate)
+
+    # P1-01: 业务视图注入的 start_research 引用必须跨渲染稳定，否则每次壳层渲染
+    # 都会击穿 7 个视图的 memo。实现体由 AgentDrawersHost 每渲染写入 holder，
+    # 本 trampoline 只读 holder（不捕获任何易变状态），dependencies=[] 恒定复用。
+    def _start_research_trampoline(request: BusinessResearchRequest, reader: Any | None = None) -> None:
+        handler = start_research_holder.current
+        if handler is not None:
+            handler(request, reader)
+
+    start_research = ft.use_callback(_start_research_trampoline, dependencies=[])
+
+    body = ft.Container(
+        content=_build_pages_stack(
+            int(current_tab),
+            settings_subtab_request,
+            screener_stock_request,
+            backtest_prefill_request,
+            start_research,
+            getattr(agent_wiring, "mcp_lifecycle", None),
+            getattr(agent_wiring, "service", None),
+            str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
+            watchlist_stock_request=watchlist_stock_request,
+            roles_catalog=getattr(agent_wiring, "role_catalog", None),
+        ),
+        expand=True,
+        padding=AppStyles.SPACING_XL,
+        bgcolor=AppColors.BACKGROUND,
+    )
+
+    return ft.Container(
+        content=AgentDrawersHost(
+            agent_wiring=agent_wiring,
+            body=body,
+            current_tab=int(current_tab),
+            current_tab_ref=current_tab_ref,
+            nav_intent_seq_ref=nav_intent_seq_ref,
+            nav_intent_holder=nav_intent_holder,
+            start_research_holder=start_research_holder,
+            research_toggle_holder=research_toggle_holder,
+            nav_toggle_holder=nav_toggle_holder,
+            on_nav_change=_on_nav_change,
         ),
         expand=True,
     )

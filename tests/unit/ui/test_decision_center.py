@@ -1092,27 +1092,76 @@ def _mount_layout(monkeypatch: Any, service: _FakeService) -> dict[str, Any]:
     component = make_component(mod.AppLayout, agent_wiring=SimpleNamespace(service=service, ready=True))
     page = _make_fake_page()
     run_mount_effects(component, page=page)
-    result = render_once(component)
-    return {"mod": mod, "component": component, "page": page, "result": result, "service": service}
+    app_result = render_once(component)
+    # P1-01: 决定 VM 与抽屉/状态栏下沉到 AgentDrawersHost；单测须挂载壳层宿主。
+    host = cast(Any, app_result.content)
+    run_mount_effects(host, page=page)
+    result = render_once(host)
+    return {
+        "mod": mod,
+        "component": component,
+        "host_component": host,
+        "page": page,
+        "result": result,
+        "service": service,
+    }
 
 
 def _render(env: dict[str, Any]) -> ft.Container:
     """重渲染并执行 deps 变化的 effect（读屏公告/角标同步在此触发）。"""
 
-    run_render_effects(env["component"])
-    env["result"] = render_once(env["component"])
+    app_result = render_once(env["component"])
+    host = cast(Any, app_result.content)
+    old_host = env.get("host_component")
+    if old_host is not None and old_host is not host:
+        host._migrate_state(old_host)
+    env["host_component"] = host
+    run_render_effects(host)
+    env["result"] = render_once(host)
     return env["result"]
 
 
-def _leading_buttons(env: dict[str, Any]) -> list[Any]:
+def _body_row(env: dict[str, Any]) -> ft.Row:
     body_region = env["result"].content.controls[0]
-    rail = body_region.content.controls[0]
-    return rail.leading.content.controls
+    row = body_region.content
+    assert isinstance(row, ft.Row)
+    return row
+
+
+def _nav_shell(env: dict[str, Any]) -> Any:
+    shell = cast(Any, _body_row(env).controls[0])
+    old = env.get("nav_shell")
+    if old is not shell:
+        if old is not None:
+            shell._migrate_state(old)
+        env["nav_shell"] = shell
+        if old is None:
+            run_mount_effects(shell, page=env["page"])
+    rail = render_once(shell)
+    assert isinstance(rail, ft.NavigationRail)
+    return rail
+
+
+def _status_shell(env: dict[str, Any]) -> ft.Control:
+    column = env["result"].content
+    assert isinstance(column, ft.Column)
+    shell = cast(Any, column.controls[-1])
+    old = env.get("status_shell")
+    if old is not shell:
+        if old is not None:
+            shell._migrate_state(old)
+        env["status_shell"] = shell
+        if old is None:
+            run_mount_effects(shell, page=env["page"])
+    return render_once(shell)
+
+
+def _leading_buttons(env: dict[str, Any]) -> list[Any]:
+    return _nav_shell(env).leading.content.controls
 
 
 def _tail_control(env: dict[str, Any]) -> Any:
-    body_region = env["result"].content.controls[0]
-    return body_region.content.controls[-1]
+    return _body_row(env).controls[-1]
 
 
 def test_decision_center_reachable_from_any_page(
@@ -1123,8 +1172,7 @@ def test_decision_center_reachable_from_any_page(
     decision_toggle = buttons[5]
     assert decision_toggle.tooltip == "agent_decision_center_open"
 
-    body_region = env["result"].content.controls[0]
-    rail = body_region.content.controls[0]
+    rail = _nav_shell(env)
     assert len(rail.destinations) == 7, "不得新增第八业务导航"
 
     decision_toggle.on_click(MagicMock())
@@ -1306,7 +1354,7 @@ def test_empty_pending_hides_status_indicator_and_read_failure_is_quiet(
     env = _mount_layout(monkeypatch, _FakeService(facts=()))
     pending_labels = [
         control
-        for control in _iter_controls(env["result"])
+        for control in _iter_controls(_status_shell(env))
         if isinstance(control, ft.Text) and control.value == "agent_research_pending_fmt"
     ]
     assert pending_labels == [], "无待处理时不应出现待处理指示"
@@ -1351,7 +1399,7 @@ def test_poll_tick_stops_on_cancellation_and_unmount_cancels_task(
     assert sleeps["count"] >= 2, "首轮轮询应真正执行一次刷新后再进入下一轮"
 
     mount_task = env["page"].run_task.return_value
-    run_unmount_effects(env["component"])
+    run_unmount_effects(env["host_component"])
     assert mount_task.cancel.call_count >= 1, "卸载应取消轮询任务（不泄漏后台任务）"
 
 
