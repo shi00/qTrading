@@ -1203,13 +1203,8 @@ class ReviewManager:
     async def _batch_backfill_t5(self, updates: list[dict]) -> None:
         """单事务批量回填 T+5（对齐 _batch_update_results 的事务与逐条降级语义）。"""
         dao = self.cache.screener_dao
-        engine = self.cache.engine
-        if engine is None:
-            # 引擎缺失属于调用方可分类失败，不得静默返回（否则公开方法会把计划条数当成功计数）。
-            raise RuntimeError("[Review] Engine not available for T+5 backfill; write result unknown.")
-
         try:
-            async with engine.begin() as conn:
+            async with dao._guarded_begin() as conn:
                 for u in updates:
                     await dao.backfill_t5_prediction(
                         u["record_id"],
@@ -1230,7 +1225,7 @@ class ReviewManager:
             for u in updates:
                 try:
                     # 逐条事务仍传真实 conn：DAO 的无连接分支会吞掉普通错误，导致 fallback 假成功。
-                    async with engine.begin() as conn:
+                    async with dao._guarded_begin() as conn:
                         await dao.backfill_t5_prediction(
                             u["record_id"],
                             u["t5_pct"],
@@ -1259,13 +1254,8 @@ class ReviewManager:
     async def _batch_finalize_labels(self, label_updates: list[dict]) -> None:
         """RV-04: 单事务批量补定稿标签（对齐 _batch_backfill_t5 的事务与逐条降级语义）。"""
         dao = self.cache.screener_dao
-        engine = self.cache.engine
-        if engine is None:
-            # 引擎缺失属于调用方可分类失败，不得静默返回（否则公开方法会把计划条数当成功计数）。
-            raise RuntimeError("[Review] Engine not available for label finalization; write result unknown.")
-
         try:
-            async with engine.begin() as conn:
+            async with dao._guarded_begin() as conn:
                 for u in label_updates:
                     await dao.finalize_prediction_label(
                         u["record_id"],
@@ -1287,7 +1277,7 @@ class ReviewManager:
             for u in label_updates:
                 try:
                     # 逐条事务仍传真实 conn：DAO 的无连接分支会吞掉普通错误，导致 fallback 假成功。
-                    async with engine.begin() as conn:
+                    async with dao._guarded_begin() as conn:
                         await dao.finalize_prediction_label(
                             u["record_id"],
                             label=u["label"],
@@ -1359,12 +1349,8 @@ class ReviewManager:
         普通异常逐条降级后聚合 ``RuntimeError``。
         """
         dao = self.cache.screener_dao
-        engine = self.cache.engine
-        if engine is None:
-            raise RuntimeError("[Review] Engine not available for terminal marking; write result unknown.")
-
         try:
-            async with engine.begin() as conn:
+            async with dao._guarded_begin() as conn:
                 for u in updates:
                     await dao.mark_review_terminal(
                         u["record_id"],
@@ -1383,7 +1369,7 @@ class ReviewManager:
             failed = 0
             for u in updates:
                 try:
-                    async with engine.begin() as conn:
+                    async with dao._guarded_begin() as conn:
                         await dao.mark_review_terminal(
                             u["record_id"],
                             u["review_status"],
@@ -1648,13 +1634,8 @@ class ReviewManager:
         为主路径与逐条降级两条写入路径统一加 T+1 幂等守卫。
         """
         dao = self.cache.screener_dao
-        engine = self.cache.engine
-        if engine is None:
-            # 引擎缺失属于调用方可分类失败，不得静默返回（否则调用方会把计划条数当成功计数）。
-            raise RuntimeError("[Review] Engine not available for batch update; write result unknown.")
-
         try:
-            async with engine.begin() as conn:
+            async with dao._guarded_begin() as conn:
                 for u in updates:
                     await dao.update_prediction_result(
                         u["record_id"],
@@ -1679,7 +1660,7 @@ class ReviewManager:
             for u in updates:
                 try:
                     # 逐条事务仍传真实 conn：DAO 的无连接分支会吞掉普通错误，导致 fallback 假成功。
-                    async with engine.begin() as conn:
+                    async with dao._guarded_begin() as conn:
                         await self._update_result(
                             u["record_id"],
                             u["pct"],

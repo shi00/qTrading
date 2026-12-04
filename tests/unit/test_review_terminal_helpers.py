@@ -42,6 +42,14 @@ class _BeginCM:
 def _make_rm(mock_cm):
     mock_cache = MagicMock()
     mock_cm.return_value = mock_cache
+
+    def _guarded_begin(*args, **kwargs):
+        """D02-03: 桥接 BaseDao._guarded_begin 到 engine 替身（MagicMock DAO 无真实守卫）。"""
+        if mock_cache.engine is None:
+            raise RuntimeError("[ScreenerDao] Engine not initialized. Call CacheManager.init_db() first.")
+        return mock_cache.engine.begin(*args, **kwargs)
+
+    mock_cache.screener_dao._guarded_begin = _guarded_begin
     rm = ReviewManager()
     rm.cache = mock_cache
     return rm, mock_cache
@@ -137,7 +145,7 @@ class TestBatchMarkTerminal:
     async def test_engine_missing_raises(self, mock_cm, mock_tc):
         rm, cache = _make_rm(mock_cm)
         cache.engine = None
-        with pytest.raises(RuntimeError, match="Engine not available"):
+        with pytest.raises(RuntimeError, match="after per-record fallback"):
             await rm._batch_mark_terminal(self._UPDATES)
 
     @pytest.mark.asyncio
