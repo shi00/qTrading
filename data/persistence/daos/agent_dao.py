@@ -899,6 +899,12 @@ def _pending_answer_facts(rows: Sequence[Any], *, stage: str) -> list[PendingAns
                 command_record_id=getattr(row, "command_record_id", None),
                 delivery_state=DeliveryState(delivery_state) if delivery_state is not None else None,
                 consumption_state=ConsumptionState(consumption_state) if consumption_state is not None else None,
+                node_id=getattr(row, "node_id", None),
+                data_consent_payload=(
+                    json_doc(row.data_consent_payload)
+                    if getattr(row, "data_consent_payload", None) is not None
+                    else None
+                ),
             )
         )
     return facts
@@ -4870,11 +4876,13 @@ class AgentDao(BaseDao):
             AgentDecision.decision_id,
             AgentDecision.execution_id,
             AgentDecision.round_id,
+            AgentDecision.node_id,
             AgentDecision.decision_kind,
             AgentDecision.revision,
             AgentDecision.created_at,
             AgentDecision.expires_at,
             AgentDecision.question_payload,
+            AgentDecision.data_consent_payload,
             AgentSession.title.label("session_title"),
         )
         order_by = (AgentDecision.created_at.desc(), AgentDecision.decision_id.asc())
@@ -4906,6 +4914,15 @@ class AgentDao(BaseDao):
                 AgentDecision.user_scope == user_scope,
                 AgentDecision.answer_command_id.is_(None),
                 sa.or_(AgentDecision.expires_at.is_(None), AgentDecision.expires_at > occurred),
+                # 资料许可只在待批准/已批准时可操作；撤销/过期终态离开待处理列表
+                # （仍可按原决定身份查询与审计）。不可解码载荷不隐藏，交由 UI
+                # 如实标注未知（R21）。
+                sa.or_(
+                    AgentDecision.decision_kind != "data_consent",
+                    AgentDecision.data_consent_payload.is_(None),
+                    AgentDecision.data_consent_payload["state"].astext.is_(None),
+                    AgentDecision.data_consent_payload["state"].astext.in_(("pending", "approved")),
+                ),
                 # 有轮：轮仍活动、未停轮且仍为执行当前轮；无轮（派发前澄清）：
                 # 执行尚未绑定轮次，问题在「下一轮之前」仍可答。
                 sa.or_(

@@ -178,6 +178,8 @@ MATERIALS_UNAVAILABLE_NOT_WIRED: Final[str] = "agent_research_materials_unavaila
 MATERIALS_UNAVAILABLE_EMPTY: Final[str] = "agent_research_materials_unavailable_empty"
 MATERIALS_UNAVAILABLE_NO_TARGET: Final[str] = "agent_research_materials_unavailable_no_target"
 MATERIALS_UNAVAILABLE_TARGET_REVISION: Final[str] = "agent_research_materials_unavailable_target_revision"
+#: 待发资料缺少资料外发许可时的显式引导（不静默丢弃资料/不伪造已发送）。
+MATERIALS_CONSENT_REQUIRED_KEY: Final[str] = "agent_research_materials_consent_required"
 
 #: 会话列表：历史扫描上限（HistoryQuery.limit 硬上界 50）。
 _SESSION_SCAN_LIMIT: Final[int] = 50
@@ -5820,6 +5822,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         未接线受理端口时如实给出不可用 key（R21），不伪造已发送；取消继续传播
         （R2）；空正文不提交。本次手选的 MCP 服务子集与角色随首问冻结进 manifest；
         角色/连接选择非法时显式拒绝发送（不静默回退默认角色或默认模型）。
+
+        带资料首问：主回合尚无资料外发许可通道，必须显式提示先在决定中心确认
+        consent；本次不发送、不清空资料（不静默丢弃）。
         """
 
         intake = self._intake
@@ -5844,6 +5849,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 return
             role_refs = ((role_key, role_option.version),)
         if self._state.composer_pending:
+            return
+        if self._state.materials:
+            self._set_state(composer_error_key=MATERIALS_CONSENT_REQUIRED_KEY)
             return
         self._track_inflight_cancellable()
         # 先置 pending 再等待授权读取：避免两个并发首问在读取窗口内重复受理（重入保护）。

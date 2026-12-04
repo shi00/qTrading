@@ -2850,6 +2850,10 @@ class PendingAnswerFact:
     command_record_id: str | None
     delivery_state: DeliveryState | None
     consumption_state: ConsumptionState | None
+    #: 决定行所属叶节点（仅 data_consent 决策保存命令需要；其他类型为 None）。
+    node_id: str | None = None
+    #: data_consent 决定行的冻结绑定载荷（未保存/其他类型为 None，不猜默认）。
+    data_consent_payload: CanonicalJson | None = None
 
 
 @dataclass(frozen=True, slots=True)

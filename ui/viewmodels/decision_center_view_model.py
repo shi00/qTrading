@@ -23,7 +23,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
 
@@ -31,6 +31,11 @@ from core.agent_types import (
     AnswerDeliveryOutcome,
     AnswerDeliveryRequest,
     AnswerReceipt,
+    CommandRef,
+    DataConsentBinding,
+    DataConsentCommand,
+    DataConsentRevokeCommand,
+    DataConsentState,
     DecisionSummary,
     GrantRevisionRequest,
     LEAF_CLARIFICATION_DECISION_KIND,
@@ -39,6 +44,7 @@ from core.agent_types import (
     PendingAnswerPage,
     SaveAnswerRequest,
     SessionReadQuery,
+    decode_data_consent_binding,
     json_doc,
     parse_leaf_questions,
 )
@@ -53,6 +59,10 @@ from ui.viewmodels.research_observer_view_model import (
 AUTHORIZATION_DECISION_KINDS: Final[frozenset[str]] = frozenset({"tool_permission"})
 #: 可在本界面直接允许/拒绝的授权类决定（其余授权类型仍只读）。
 AUTHORIZATION_ACTIONABLE_KINDS: Final[frozenset[str]] = frozenset({"tool_permission"})
+#: 资料外发许可决定（§9.8）：卡片展示连接/用途/资料/期限，并支持允许/拒绝/撤销。
+DATA_CONSENT_DECISION_KIND: Final[str] = "data_consent"
+#: 资料许可可撤销/可拒绝的状态（终态 revoked/expired 不再可操作）。
+DATA_CONSENT_MUTABLE_STATES: Final[frozenset[str]] = frozenset({"pending", "approved"})
 #: 可在本界面直接作答的澄清类决定。
 CLARIFICATION_DECISION_KINDS: Final[frozenset[str]] = frozenset({"user_choice", LEAF_CLARIFICATION_DECISION_KIND})
 #: 无轮澄清答复的提示 key：答复将在下一次提问时带上（不冒充已投递）。
@@ -77,6 +87,11 @@ NOTICE_SAVED = "agent_decision_action_saved"
 NOTICE_SCOPE_FIRST = "agent_decision_scope_required"
 NOTICE_REVOKE_UNAVAILABLE = "agent_decision_revoke_unavailable"
 NOTICE_REVOKE_DONE = "agent_decision_revoke_done"
+NOTICE_CONSENT_SAVED = "agent_decision_consent_saved"
+NOTICE_CONSENT_DENIED = "agent_decision_consent_denied"
+NOTICE_CONSENT_UNAVAILABLE = "agent_decision_consent_unavailable"
+NOTICE_CONSENT_UNKNOWN = "agent_decision_consent_unknown_hint"
+NOTICE_CONSENT_REVOKED = "agent_decision_consent_revoked"
 
 REMINDER_RESOLVED = "agent_decision_reminder_resolved_fmt"
 REMINDER_DELIVERY = "agent_decision_reminder_delivery_fmt"
@@ -110,6 +125,30 @@ class ToolGrantRevokerPort(Protocol):
     async def revoke_tool_grant(self, request: GrantRevisionRequest) -> Any: ...
 
 
+class DataConsentPort(Protocol):
+    """资料许可保存/撤销端口（组合根注入；UI 不 import services 实现）。"""
+
+    async def save_data_consent(self, command: DataConsentCommand) -> DataConsentBinding: ...
+
+    async def revoke_data_consent(self, command: DataConsentRevokeCommand) -> Any: ...
+
+
+@dataclass(frozen=True)
+class ConsentMaterialView:
+    """资料许可涉及的源项摘要（类别/身份/版本/选定范围；不含正文）。"""
+
+    source_kind: str
+    source_id: str
+    source_version: str
+    selection_kind: str
+
+    @property
+    def label(self) -> str:
+        """稳定展示身份（kind:id@version），不依赖显示名。"""
+
+        return f"{self.source_kind}:{self.source_id}@{self.source_version}"
+
+
 @dataclass(frozen=True)
 class DecisionItemView:
     """跨会话待处理决定的只读投影（授权范围以摘要呈现，不回显原始参数）。"""
@@ -136,6 +175,51 @@ class DecisionItemView:
     consumption_state: str | None
     #: 澄清类决定的逐题结构化规格（空元组表示仅兼容单文本作答）。
     questions: tuple[LeafQuestionSpec, ...] = ()
+    #: 决定所属叶节点（资料许可保存命令需要；其他类型/读取缺失为 None）。
+    node_id: str | None = None
+    #: 资料许可摘要（state/连接/用途/目的地/源项；未知保持 None，不猜默认）。
+    consent_state: str | None = None
+    consent_connection_id: str | None = None
+    consent_target_fingerprint: str | None = None
+    consent_purpose: str | None = None
+    consent_scope_version: int | None = None
+    consent_requires_egress_grant: bool | None = None
+    consent_materials: tuple[ConsentMaterialView, ...] = ()
+    #: 已解码的完整绑定（保存/撤销命令的输入）；不可解码时为 None 且带错误码。
+    consent_binding: DataConsentBinding | None = None
+    consent_error_code: str | None = None
+
+    @property
+    def is_data_consent(self) -> bool:
+        """是否为资料外发许可决定（专用卡片：连接/用途/资料/期限）。"""
+
+        return self.decision_kind == DATA_CONSENT_DECISION_KIND
+
+    @property
+    def data_consent_actionable(self) -> bool:
+        """是否可在本界面批准（仅待批准、未过期、载荷可解码且节点身份齐全）。"""
+
+        return (
+            self.is_data_consent
+            and self.stage == "answer"
+            and self.consent_state == "pending"
+            and not self.expired
+            and self.consent_binding is not None
+            and self.node_id is not None
+        )
+
+    @property
+    def data_consent_revocable(self) -> bool:
+        """是否可拒绝/撤销（pending/approved 且有可解码绑定与节点身份）。"""
+
+        return (
+            self.is_data_consent
+            and self.stage == "answer"
+            and self.consent_state in DATA_CONSENT_MUTABLE_STATES
+            and not self.expired
+            and self.consent_binding is not None
+            and self.node_id is not None
+        )
 
     @property
     def is_authorization(self) -> bool:
@@ -226,12 +310,18 @@ class DecisionCenterState:
     announcement: AnnouncementView | None = None
     announcement_seq: int = 0
     revoke_available: bool = False
+    #: 资料许可保存/撤销入口是否接线（未接线时如实禁用，不假装已提交）。
+    consent_available: bool = False
 
     @property
     def pending_count(self) -> int:
-        """可操作待处理数（待答复 + 待交付；待消费不计入操作数）。"""
+        """可操作待处理数（待答复 + 待交付；待消费与已批准许可不计入操作数）。"""
 
-        return sum(1 for item in self.items if item.stage in ("answer", "delivery"))
+        return sum(
+            1
+            for item in self.items
+            if item.stage in ("answer", "delivery") and not (item.is_data_consent and item.consent_state != "pending")
+        )
 
     def item_by_id(self, decision_id: str) -> DecisionItemView | None:
         """按决定身份取投影（不存在返回 None，不猜）。"""
@@ -338,6 +428,45 @@ def _parse_moment(value: str | None) -> datetime | None:
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
+def _wire_moment(moment: datetime) -> str:
+    """本地构造的许可时刻 → 线上 UTC 微秒 Z 形态（与 decode 严格格式一致）。"""
+
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _consent_fields(fact: PendingAnswerFact) -> dict[str, Any]:
+    """资料许可决定 → 卡片摘要（载荷不可解码时保留错误码，不伪装为无许可）。"""
+
+    if fact.decision_kind != DATA_CONSENT_DECISION_KIND:
+        return {}
+    raw = getattr(fact, "data_consent_payload", None)
+    if raw is None:
+        return {"consent_error_code": "data_consent_payload_unavailable"}
+    try:
+        payload = json.loads(raw) if isinstance(raw, str) else raw
+        binding = decode_data_consent_binding(payload, "$.data_consent_payload")
+    except Exception as e:
+        return {"consent_error_code": str(getattr(e, "code", None) or type(e).__name__)}
+    return {
+        "consent_state": _tag_text(binding.state),
+        "consent_connection_id": binding.connection_authorization_ref.connection_id,
+        "consent_target_fingerprint": binding.target_fingerprint,
+        "consent_purpose": binding.purpose,
+        "consent_scope_version": binding.scope_version,
+        "consent_requires_egress_grant": binding.requires_egress_grant,
+        "consent_materials": tuple(
+            ConsentMaterialView(
+                source_kind=_tag_text(item.source_kind) or "unknown",
+                source_id=item.source_id,
+                source_version=item.source_version,
+                selection_kind=item.selected_range.selection.kind,
+            )
+            for item in binding.source_selections
+        ),
+        "consent_binding": binding,
+    }
+
+
 def _item_view(fact: PendingAnswerFact, *, now: datetime) -> DecisionItemView:
     """聚合事实 → 只读投影（阶段/命令态原样保留，未知不猜）。"""
 
@@ -365,6 +494,8 @@ def _item_view(fact: PendingAnswerFact, *, now: datetime) -> DecisionItemView:
         delivery_state=_tag_text(fact.delivery_state),
         consumption_state=_tag_text(fact.consumption_state),
         questions=(parse_leaf_questions(payload) if fact.decision_kind in CLARIFICATION_DECISION_KINDS else ()),
+        node_id=getattr(fact, "node_id", None),
+        **_consent_fields(fact),
     )
 
 
@@ -398,16 +529,19 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
         user_scope: str = LOCAL_DESKTOP_USER_SCOPE,
         unavailable_reason_key: str = UNAVAILABLE_NOT_WIRED,
         revoker: ToolGrantRevokerPort | None = None,
+        data_consent: DataConsentPort | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self._service = service
         self._user_scope = user_scope
         self._revoker = revoker
+        self._data_consent = data_consent
         self._now = now or (lambda: datetime.now(UTC))
         self._state = DecisionCenterState(
             available=service is not None,
             unavailable_reason_key=unavailable_reason_key,
             revoke_available=revoker is not None,
+            consent_available=data_consent is not None,
         )
         self._known_ids: set[str] | None = None
         self._known_sessions: dict[str, tuple[str, str | None]] = {}
@@ -560,13 +694,21 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
     # 三动作：允许 / 拒绝 / 稍后
     # ------------------------------------------------------------------
     async def allow(self, decision_id: str) -> None:
-        """允许授权（approve=true）；仅可答复阶段的工具授权。"""
+        """允许授权（工具 approve=true；资料许可保存为 approved）。"""
 
+        item = self._state.item_by_id(decision_id)
+        if item is not None and item.is_data_consent:
+            await self._approve_data_consent(item)
+            return
         await self._answer(decision_id, action=ACTION_ALLOW, payload={"approve": True})
 
     async def deny(self, decision_id: str) -> None:
-        """拒绝授权（approve=false）；旧项零批准、不重放。"""
+        """拒绝授权（工具 approve=false；资料许可立即撤销为 revoked）。"""
 
+        item = self._state.item_by_id(decision_id)
+        if item is not None and item.is_data_consent:
+            await self._revoke_data_consent(item, denied=True)
+            return
         await self._answer(decision_id, action=ACTION_DENY, payload={"approve": False})
 
     async def submit_answer(self, decision_id: str) -> None:
@@ -825,8 +967,15 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
         self._set_state(details=(*details, detail))
 
     async def revoke(self, decision_id: str) -> None:
-        """撤销工具许可（精确 CAS；未加载详情/未接线时如实拒绝）。"""
+        """撤销工具许可（精确 CAS；未加载详情/未接线时如实拒绝）。
 
+        资料许可走同一入口：按决定行当前版本发撤销命令（pending/approved 可撤）。
+        """
+
+        item = self._state.item_by_id(decision_id)
+        if item is not None and item.is_data_consent:
+            await self._revoke_data_consent(item, denied=False)
+            return
         if self._service is None or not self._state.available:
             self._set_state(notice_key=self._state.unavailable_reason_key, notice_params=())
             return
@@ -894,6 +1043,150 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
         await self.refresh()
 
     # ------------------------------------------------------------------
+    # 资料许可（data_consent）：允许本次外发 / 拒绝 / 撤销
+    # ------------------------------------------------------------------
+    async def _approve_data_consent(self, item: DecisionItemView) -> None:
+        """批准资料许可：按原绑定 CAS 保存为 approved（不扩大范围/不改期限）。"""
+
+        if self._data_consent is None:
+            self._set_state(notice_key=NOTICE_CONSENT_UNAVAILABLE, notice_params=())
+            return
+        if item.expired:
+            self._set_state(notice_key=NOTICE_EXPIRED, notice_params=())
+            return
+        binding = item.consent_binding
+        if binding is None or not self._consent_identity_matches(item, binding) or item.consent_state != "pending":
+            # 载荷不可解码/身份不全/版本不一致：不猜状态、不提交（R21）。
+            self._set_state(notice_key=NOTICE_CONSENT_UNKNOWN, notice_params=())
+            return
+        if self._state.submitting_decision_id is not None:
+            return
+        approved = replace(
+            binding,
+            state=DataConsentState.APPROVED,
+            consent_revision=item.revision + 1,
+            approver_ref=self._user_scope,
+            valid_from=_wire_moment(self._now()),
+        )
+        command = DataConsentCommand(
+            command=self._consent_command_ref(item, action="approve", expected_revision=item.revision),
+            consent_id=item.decision_id,
+            session_id=item.session_id,
+            execution_id=approved.execution_id,
+            round_id=approved.round_id,
+            node_id=item.node_id,
+            binding=approved,
+        )
+        self._set_state(
+            submitting_decision_id=item.decision_id,
+            submitting_action=ACTION_ALLOW,
+            notice_key=None,
+            notice_params=(),
+            error_code=None,
+        )
+        self._mark_inflight_committing()
+        try:
+            await self._data_consent.save_data_consent(command)
+        except asyncio.CancelledError:
+            # R2：取消原样传播前先复位提交锁，避免跨页共享 VM 永久锁死。
+            self._set_state(submitting_decision_id=None, submitting_action=None)
+            raise
+        except Exception as e:
+            self._set_state(
+                submitting_decision_id=None,
+                submitting_action=None,
+                error_code=self._error_code(e),
+            )
+            return
+        self._set_state(
+            submitting_decision_id=None,
+            submitting_action=None,
+            notice_key=NOTICE_CONSENT_SAVED,
+            notice_params=(),
+        )
+        await self.refresh()
+
+    async def _revoke_data_consent(self, item: DecisionItemView, *, denied: bool) -> None:
+        """拒绝/撤销资料许可：按决定行当前版本发撤销命令（先胜零新外发）。"""
+
+        if self._data_consent is None:
+            self._set_state(notice_key=NOTICE_CONSENT_UNAVAILABLE, notice_params=())
+            return
+        if item.expired:
+            self._set_state(notice_key=NOTICE_EXPIRED, notice_params=())
+            return
+        binding = item.consent_binding
+        if (
+            binding is None
+            or not self._consent_identity_matches(item, binding)
+            or item.consent_state not in DATA_CONSENT_MUTABLE_STATES
+        ):
+            self._set_state(notice_key=NOTICE_CONSENT_UNKNOWN, notice_params=())
+            return
+        if self._state.submitting_decision_id is not None:
+            return
+        command = DataConsentRevokeCommand(
+            command=self._consent_command_ref(
+                item,
+                action="deny" if denied else "revoke",
+                expected_revision=item.revision,
+            ),
+            consent_id=item.decision_id,
+        )
+        self._set_state(
+            submitting_decision_id=item.decision_id,
+            submitting_action=ACTION_DENY if denied else ACTION_REVOKE,
+            notice_key=None,
+            notice_params=(),
+            error_code=None,
+        )
+        self._mark_inflight_committing()
+        try:
+            await self._data_consent.revoke_data_consent(command)
+        except asyncio.CancelledError:
+            # R2：取消原样传播前先复位提交锁，避免跨页共享 VM 永久锁死。
+            self._set_state(submitting_decision_id=None, submitting_action=None)
+            raise
+        except Exception as e:
+            self._set_state(
+                submitting_decision_id=None,
+                submitting_action=None,
+                error_code=self._error_code(e),
+            )
+            return
+        self._set_state(
+            submitting_decision_id=None,
+            submitting_action=None,
+            notice_key=NOTICE_CONSENT_DENIED if denied else NOTICE_CONSENT_REVOKED,
+            notice_params=(),
+        )
+        await self.refresh()
+
+    def _consent_identity_matches(self, item: DecisionItemView, binding: DataConsentBinding) -> bool:
+        """许可绑定与决定行身份/版本一致（不一致视为未知，不提交）。"""
+
+        return (
+            item.node_id is not None
+            and binding.consent_id == item.decision_id
+            and binding.user_scope == self._user_scope
+            and binding.execution_id == item.execution_id
+            and binding.round_id == (item.round_id or "")
+            and binding.consent_revision == item.revision
+        )
+
+    def _consent_command_ref(self, item: DecisionItemView, *, action: str, expected_revision: int) -> CommandRef:
+        """构造资料许可命令身份（同一决定/动作/版本稳定，重放查回原回执）。"""
+
+        command_id = f"ui-consent-{action}:{item.decision_id}:{expected_revision}"
+        return CommandRef(
+            user_scope=self._user_scope,
+            source_module="ui.decision_center",
+            business_request_id=command_id,
+            command_id=command_id,
+            expected_revision=expected_revision,
+        )
+
+    # ------------------------------------------------------------------
     # 提醒
     # ------------------------------------------------------------------
     def dismiss_reminder(self, seq: int) -> None:
@@ -931,8 +1224,9 @@ def shared_decision_center(
     user_scope: str = LOCAL_DESKTOP_USER_SCOPE,
     unavailable_reason_key: str = UNAVAILABLE_NOT_WIRED,
     revoker: ToolGrantRevokerPort | None = None,
+    data_consent: DataConsentPort | None = None,
 ) -> DecisionCenterViewModel:
-    """取本会话共享的统一决定 VM（同一 facade/撤销端口复用；变化或已销毁则重建）。"""
+    """取本会话共享的统一决定 VM（同一 facade/撤销/许可端口复用；变化或已销毁则重建）。"""
 
     global _shared_vm
     vm = _shared_vm
@@ -941,6 +1235,7 @@ def shared_decision_center(
         and not vm.disposed
         and vm._service is service
         and vm._revoker is revoker
+        and vm._data_consent is data_consent
         and vm._user_scope == user_scope
     ):
         return vm
@@ -951,6 +1246,7 @@ def shared_decision_center(
         user_scope=user_scope,
         unavailable_reason_key=unavailable_reason_key,
         revoker=revoker,
+        data_consent=data_consent,
     )
     return _shared_vm
 

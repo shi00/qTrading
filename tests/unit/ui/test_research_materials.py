@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -13,6 +14,7 @@ from ui.viewmodels.research_observer_view_model import (
     MATERIAL_READ_PARTIAL,
     MATERIAL_READ_READY,
     MATERIAL_READ_UNREAD,
+    MATERIALS_CONSENT_REQUIRED_KEY,
     MaterialCandidate,
     RejectedMaterialView,
     ResearchMaterialView,
@@ -535,3 +537,40 @@ def test_materials_section_formats_byte_sizes_across_units():
     assert "字符 11 · 2.5 KB" in texts
     assert "字符 11 · 2.50 MB" in texts
     assert "字符 未知 · 未知" in texts
+
+
+class _IntakeRecorder:
+    """受理端口替身：记录首问调用，不产生业务结果。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def start_question(self, text: str, **kwargs: Any) -> Any:
+        self.calls.append((text, kwargs))
+        return SimpleNamespace(main_turn=None)
+
+
+def test_send_first_question_with_materials_requires_consent_and_keeps_them():
+    intake = _IntakeRecorder()
+    vm = ResearchObserverViewModel(None, intake=cast(Any, intake))
+    vm._set_state(available=True, composer_available=True, composer_text="解读这份资料", composer_pending=False)
+    vm.attach_materials([_text_material()])
+
+    asyncio.run(vm.send_first_question())
+
+    assert intake.calls == [], "缺资料外发许可时不得受理首问（不静默外发/不静默丢弃）"
+    assert vm.state.composer_error_key == MATERIALS_CONSENT_REQUIRED_KEY
+    assert vm.state.composer_text == "解读这份资料", "资料已保留时不得清空用户正文"
+    assert len(vm.state.materials) == 1, "资料必须保留，不得静默丢弃"
+
+
+def test_send_first_question_without_materials_reaches_intake():
+    intake = _IntakeRecorder()
+    vm = ResearchObserverViewModel(None, intake=cast(Any, intake))
+    vm._set_state(available=True, composer_available=True, composer_text="你好", composer_pending=False)
+
+    asyncio.run(vm.send_first_question())
+
+    assert len(intake.calls) == 1
+    assert intake.calls[0][0] == "你好"
+    assert vm.state.composer_error_key is None

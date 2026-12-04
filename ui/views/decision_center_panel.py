@@ -184,6 +184,96 @@ def _build_clarification_question_controls(
     return rows
 
 
+def _short_identity(value: str, limit: int = 24) -> str:
+    """身份/指纹展示：超长截断并保留省略标记（不伪造完整值）。"""
+
+    return value if len(value) <= limit else f"{value[:limit]}…"
+
+
+def _consent_state_label(item: DecisionItemView) -> str:
+    """许可状态文案（未知保持「未知」，不默认为待批准/已批准）。"""
+
+    if item.consent_error_code is not None or item.consent_state is None:
+        return I18n.get("agent_decision_consent_state_unknown")
+    return I18n.get(f"agent_decision_consent_state_{item.consent_state}")
+
+
+def _build_consent_detail(item: DecisionItemView) -> list[ft.Control]:
+    """资料许可卡片明细：连接/用途/目的地/资料清单/是否需连接授权。"""
+
+    rows: list[ft.Control] = [
+        ft.Text(
+            _format("agent_decision_consent_state_fmt", (("state", _consent_state_label(item)),)),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_PRIMARY,
+        )
+    ]
+    if item.consent_connection_id:
+        rows.append(
+            ft.Text(
+                _format(
+                    "agent_decision_consent_connection_fmt",
+                    (("connection", _short_identity(item.consent_connection_id)),),
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    if item.consent_purpose:
+        rows.append(
+            ft.Text(
+                _format("agent_decision_consent_purpose_fmt", (("purpose", item.consent_purpose),)),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    if item.consent_target_fingerprint:
+        rows.append(
+            ft.Text(
+                _format(
+                    "agent_decision_consent_target_fmt",
+                    (("target", _short_identity(item.consent_target_fingerprint)),),
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    if item.consent_materials:
+        rows.append(
+            ft.Text(
+                _format(
+                    "agent_decision_consent_materials_fmt",
+                    (("count", str(len(item.consent_materials))),),
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+        rows.extend(
+            ft.Text(
+                f"• {_short_identity(material.label, limit=48)}",
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_PRIMARY,
+            )
+            for material in item.consent_materials
+        )
+    if item.consent_requires_egress_grant is not None:
+        rows.append(
+            ft.Text(
+                I18n.get(
+                    "agent_decision_consent_egress_grant_required"
+                    if item.consent_requires_egress_grant
+                    else "agent_decision_consent_no_egress_grant"
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    if item.consent_error_code is not None:
+        rows.append(hint_text("agent_decision_consent_unknown_hint"))
+    return rows
+
+
 def _build_item(
     state: DecisionCenterState,
     item: DecisionItemView,
@@ -223,9 +313,13 @@ def _build_item(
             color=AppColors.TEXT_HINT,
         ),
         ft.Text(
-            I18n.get("agent_decision_kind_authorization")
-            if item.is_authorization
-            else _format("agent_decision_kind_fmt", (("kind", item.decision_kind),)),
+            I18n.get("agent_decision_kind_data_consent")
+            if item.is_data_consent
+            else (
+                I18n.get("agent_decision_kind_authorization")
+                if item.is_authorization
+                else _format("agent_decision_kind_fmt", (("kind", item.decision_kind),))
+            ),
             size=AppStyles.FONT_SIZE_CAPTION,
             color=AppColors.TEXT_HINT,
         ),
@@ -266,6 +360,8 @@ def _build_item(
                     color=AppColors.TEXT_HINT,
                 )
             )
+    if item.is_data_consent:
+        rows.extend(_build_consent_detail(item))
     if item.expires_at is not None:
         rows.append(
             ft.Text(
@@ -288,7 +384,43 @@ def _build_item(
     if state.is_deferred(item.decision_id):
         rows.append(hint_text("agent_decision_deferred_hint"))
 
-    if item.authorization_actionable:
+    if item.is_data_consent:
+        if item.data_consent_actionable:
+            rows.append(
+                ft.Row(
+                    [
+                        _action_button(
+                            "agent_decision_submitting"
+                            if submitting_here and state.submitting_action == ACTION_ALLOW
+                            else "agent_decision_consent_allow",
+                            lambda: on_allow(item.decision_id),
+                            disabled=busy or item.expired or not state.consent_available,
+                        ),
+                        _action_button(
+                            "agent_decision_consent_deny",
+                            lambda: on_deny(item.decision_id),
+                            disabled=busy or item.expired or not state.consent_available,
+                        ),
+                        _action_button(
+                            "agent_decision_later",
+                            lambda: on_defer(item.decision_id),
+                            disabled=busy,
+                        ),
+                    ],
+                    spacing=AppStyles.SPACING_XS,
+                )
+            )
+        elif item.data_consent_revocable:
+            rows.append(
+                _action_button(
+                    "agent_decision_consent_revoke",
+                    lambda: on_revoke(item.decision_id),
+                    disabled=busy or not state.consent_available,
+                )
+            )
+        if not state.consent_available:
+            rows.append(hint_text("agent_decision_consent_unavailable"))
+    elif item.authorization_actionable:
         rows.append(
             ft.Row(
                 [

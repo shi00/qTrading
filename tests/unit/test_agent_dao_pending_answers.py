@@ -74,6 +74,9 @@ def _row(
     command_record_id: str | None = None,
     delivery_state: str | None = None,
     consumption_state: str | None = None,
+    decision_kind: str = "user_choice",
+    node_id: str | None = None,
+    data_consent_payload: dict[str, Any] | None = None,
 ) -> Any:
     return SimpleNamespace(
         session_id=session_id,
@@ -81,11 +84,13 @@ def _row(
         decision_id=decision_id,
         execution_id="e-1",
         round_id="r-1",
-        decision_kind="user_choice",
+        node_id=node_id,
+        decision_kind=decision_kind,
         revision=2,
         created_at=created_at,
         expires_at=None,
-        question_payload={"question": "选哪个候选？"},
+        question_payload={"question": "选哪个候选？"} if decision_kind != "data_consent" else None,
+        data_consent_payload=data_consent_payload,
         command_record_id=command_record_id,
         delivery_state=delivery_state,
         consumption_state=consumption_state,
@@ -121,6 +126,20 @@ class TestReadPendingAnswers:
         assert by_stage["delivery"].delivery_state is DeliveryState.NOT_DELIVERED
         assert by_stage["consumption"].consumption_state is ConsumptionState.NOT_CONSUMED
         assert json.loads(by_stage["answer"].question_payload or "{}") == {"question": "选哪个候选？"}
+
+    @pytest.mark.asyncio
+    async def test_maps_data_consent_node_and_payload(self) -> None:
+        payload = {"state": "pending", "consent_id": "d-c"}
+        conn = _PendingConn(
+            answer_rows=(_row("d-c", decision_kind="data_consent", node_id="n-1", data_consent_payload=payload),)
+        )
+
+        page = await _dao(conn).read_pending_answers(user_scope="u1")
+
+        fact = page.items[0]
+        assert fact.node_id == "n-1"
+        assert json.loads(fact.data_consent_payload or "{}") == payload
+        assert fact.question_payload is None
 
     @pytest.mark.asyncio
     async def test_marks_truncation_when_any_stage_hits_limit(self) -> None:

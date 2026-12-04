@@ -518,6 +518,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             user_scope=str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
             unavailable_reason_key=research_unavailable_key,
             revoker=resolve_tool_grant_revoker(agent_wiring),
+            data_consent=getattr(agent_wiring, "data_consent", None),
         )
     )
     # W-04: 历史面板（目录/检索/用量/清理确认/停止使用来源；与观察层同一 VM）

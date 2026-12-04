@@ -38,6 +38,9 @@ from ui.viewmodels.decision_center_view_model import (
     ANNOUNCE_RESOLVED,
     NOTICE_EMPTY_ANSWER,
     NOTICE_EXPIRED,
+    NOTICE_CONSENT_DENIED,
+    NOTICE_CONSENT_SAVED,
+    NOTICE_CONSENT_UNKNOWN,
     NOTICE_REVOKE_DONE,
     NOTICE_REVOKE_UNAVAILABLE,
     NOTICE_SCOPE_FIRST,
@@ -69,6 +72,8 @@ def _fact(
     consumption_state: Any = None,
     question_payload: str | None = '{"question": "选哪个？"}',
     round_id: str | None = "r-1",
+    node_id: str | None = None,
+    data_consent_payload: str | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         session_id=session_id,
@@ -76,16 +81,114 @@ def _fact(
         decision_id=decision_id,
         execution_id="e-1",
         round_id=round_id,
+        node_id=node_id,
         decision_kind=decision_kind,
         revision=2,
         created_at="2026-11-24T01:00:00.000000Z",
         expires_at=expires_at,
         question_payload=question_payload,
+        data_consent_payload=data_consent_payload,
         stage=stage,
         command_record_id=command_record_id,
         delivery_state=delivery_state,
         consumption_state=consumption_state,
     )
+
+
+def _consent_json(*, state: str = "pending", expires_at: str | None = None) -> str:
+    """最小合法 data_consent 绑定（源项沿用 §9.8 文档向量，digest 必须自洽）。"""
+
+    source_item = {
+        "locator": {
+            "locator_kind": "source_range",
+            "origin_ref": {
+                "source_digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "source_id": "资料-A",
+                "source_kind": "attachment",
+                "source_version": "v1",
+            },
+            "selection": {"kind": "all"},
+        },
+        "provenance_refs": [],
+        "representation_digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "representation_version": "utf8-v1",
+        "selected_range": {
+            "accepted_limited_version": None,
+            "limitations": [],
+            "read_ranges": [{"kind": "all"}],
+            "selection": {"kind": "all"},
+            "stats": {"chars": 3, "pages": None, "rows": None, "sheets": None, "source_bytes": 3},
+            "unread_ranges": [],
+        },
+        "selected_range_digest": "548d12d686601e50452f7cd140e44b26138e8c0f41dc52a68a32081cf8e34f31",
+        "source_digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        "source_id": "资料-A",
+        "source_kind": "attachment",
+        "source_version": "v1",
+    }
+    payload = {
+        "schema_version": 1,
+        "consent_id": "d-consent",
+        "consent_revision": 2,
+        "state": state,
+        "approver_ref": "local-desktop" if state == "approved" else None,
+        "user_scope": "local-desktop",
+        "execution_id": "e-1",
+        "round_id": "r-1",
+        "valid_from": "2026-11-24T00:00:00.000000Z" if state == "approved" else None,
+        "expires_at": expires_at,
+        "requires_egress_grant": True,
+        "connection_authorization_ref": {
+            "connection_id": "conn-1",
+            "target_fingerprint": "connection-fp-1",
+            "purpose": "agent_research",
+            "scope_version": 1,
+            "verified_connection_grant_id": "grant-1",
+        },
+        "connection_revision": 2,
+        "security_revision": 0,
+        "credential_version": None,
+        "target_fingerprint": "connection-fp-1",
+        "purpose": "agent_research",
+        "scope_version": 1,
+        "source_selections": [source_item],
+        "source_scope_digest": "29aa96ad9f423ef236d5e2b8b06f566cbc69ac5385ef10d6dcd6e36dc44f83fa",
+    }
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _consent_fact(
+    *,
+    decision_id: str = "d-consent",
+    state: str = "pending",
+    expires_at: str | None = None,
+    node_id: str | None = "n-1",
+    payload: str | None = None,
+) -> SimpleNamespace:
+    return _fact(
+        decision_id,
+        decision_kind="data_consent",
+        question_payload=None,
+        expires_at=expires_at,
+        node_id=node_id,
+        data_consent_payload=_consent_json(state=state, expires_at=expires_at) if payload is None else payload,
+    )
+
+
+class _FakeDataConsent:
+    """资料许可端口替身：记录保存/撤销命令。"""
+
+    def __init__(self) -> None:
+        self.saved: list[Any] = []
+        self.revoked: list[Any] = []
+
+    async def save_data_consent(self, command: Any) -> Any:
+        self.saved.append(command)
+        return command.binding
+
+    async def revoke_data_consent(self, command: Any) -> Any:
+        self.revoked.append(command)
+        return SimpleNamespace(consent_id=command.consent_id)
 
 
 def _auth_payload() -> str:
@@ -142,11 +245,15 @@ def _vm(
     *,
     facts: tuple[Any, ...] = (),
     revoker: Any = None,
+    data_consent: Any = None,
     now: datetime | None = None,
 ) -> tuple[DecisionCenterViewModel, _FakeService]:
     service = _FakeService(facts)
     current = now or datetime(2026, 11, 24, 12, 0, tzinfo=UTC)
-    return DecisionCenterViewModel(service, revoker=revoker, now=lambda: current), service
+    return (
+        DecisionCenterViewModel(service, revoker=revoker, data_consent=data_consent, now=lambda: current),
+        service,
+    )
 
 
 def _run(coro: Any) -> Any:
@@ -463,6 +570,135 @@ class TestAuthorizationDetail:
         detail = vm.state.detail_for("d-auth")
         assert detail is not None and detail.grant_state == "revoked"
         assert vm.state.notice_key == NOTICE_REVOKE_DONE
+
+
+# ---------------------------------------------------------------------------
+# VM：资料外发许可（data_consent）
+# ---------------------------------------------------------------------------
+
+
+class TestDataConsent:
+    def test_pending_consent_projects_scope_and_actions(self) -> None:
+        vm, _service = _vm(facts=(_consent_fact(),), data_consent=_FakeDataConsent())
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-consent")
+        assert item is not None
+        assert item.is_data_consent is True
+        assert item.consent_state == "pending"
+        assert item.consent_connection_id == "conn-1"
+        assert item.consent_purpose == "agent_research"
+        assert item.consent_target_fingerprint == "connection-fp-1"
+        assert [material.label for material in item.consent_materials] == ["attachment:资料-A@v1"]
+        assert item.data_consent_actionable is True
+        assert item.data_consent_revocable is True
+        assert vm.state.pending_count == 1
+
+    def test_allow_saves_approved_binding_with_cas(self) -> None:
+        port = _FakeDataConsent()
+        vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)
+        _run(vm.refresh())
+        _run(vm.allow("d-consent"))
+
+        assert len(port.saved) == 1
+        command = port.saved[0]
+        assert command.consent_id == "d-consent"
+        assert command.node_id == "n-1"
+        assert command.session_id == "s-1"
+        assert command.command.expected_revision == 2
+        assert command.binding.state.value == "approved"
+        assert command.binding.consent_revision == 3
+        assert command.binding.approver_ref == "local-desktop"
+        assert command.binding.valid_from == "2026-11-24T12:00:00.000000Z"
+        assert command.binding.expires_at is None
+        assert vm.state.notice_key == NOTICE_CONSENT_SAVED
+        assert vm.state.error_code is None
+
+    def test_deny_revokes_pending_consent(self) -> None:
+        port = _FakeDataConsent()
+        vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)
+        _run(vm.refresh())
+        _run(vm.deny("d-consent"))
+
+        assert port.saved == []
+        assert len(port.revoked) == 1
+        assert port.revoked[0].consent_id == "d-consent"
+        assert port.revoked[0].command.expected_revision == 2
+        assert vm.state.notice_key == NOTICE_CONSENT_DENIED
+
+    def test_revoke_approved_consent_uses_current_revision(self) -> None:
+        port = _FakeDataConsent()
+        vm, _service = _vm(facts=(_consent_fact(state="approved"),), data_consent=port)
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-consent")
+        assert item is not None and item.data_consent_actionable is False
+        assert item.data_consent_revocable is True
+
+        _run(vm.revoke("d-consent"))
+        assert len(port.revoked) == 1
+        assert port.revoked[0].command.expected_revision == 2
+        assert vm.state.notice_key == "agent_decision_consent_revoked"
+
+    def test_unknown_payload_is_not_actionable_and_never_submits(self) -> None:
+        port = _FakeDataConsent()
+        vm, _service = _vm(facts=(_consent_fact(payload="{bad json"),), data_consent=port)
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-consent")
+        assert item is not None
+        assert item.consent_binding is None
+        assert item.consent_error_code is not None
+        assert item.data_consent_actionable is False
+        assert item.data_consent_revocable is False
+
+        _run(vm.allow("d-consent"))
+        assert port.saved == []
+        assert vm.state.notice_key == NOTICE_CONSENT_UNKNOWN
+
+    def test_expired_consent_is_not_actionable(self) -> None:
+        port = _FakeDataConsent()
+        vm, _service = _vm(
+            facts=(_consent_fact(expires_at="2026-11-24T09:00:00.000000Z"),),
+            data_consent=port,
+        )
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-consent")
+        assert item is not None and item.expired is True
+        assert item.data_consent_actionable is False
+        assert item.data_consent_revocable is False
+
+        _run(vm.allow("d-consent"))
+        assert port.saved == []
+        assert vm.state.notice_key == NOTICE_EXPIRED
+
+    def test_without_port_actions_are_honest(self) -> None:
+        vm, _service = _vm(facts=(_consent_fact(),))
+        _run(vm.refresh())
+        assert vm.state.consent_available is False
+        _run(vm.allow("d-consent"))
+        assert vm.state.notice_key == "agent_decision_consent_unavailable"
+
+    def test_approval_cancellation_resets_lock(self) -> None:
+        class _CancelOnce(_FakeDataConsent):
+            def __init__(self) -> None:
+                super().__init__()
+                self._cancel_once = True
+
+            async def save_data_consent(self, command: Any) -> Any:
+                if self._cancel_once:
+                    self._cancel_once = False
+                    raise asyncio.CancelledError
+                return await super().save_data_consent(command)
+
+        port = _CancelOnce()
+        vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)
+        _run(vm.refresh())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            _run(vm.allow("d-consent"))
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消必须原样传播（R2）"
+        assert vm.state.submitting_decision_id is None
+
+        _run(vm.allow("d-consent"))
+        assert len(port.saved) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -1088,6 +1324,39 @@ class TestDecisionCenterPanel:
         unknown = replace(item, delivery_state="delivery_unknown")
         panel = _panel(DecisionCenterState(available=True, items=(unknown,)))
         assert "agent_decision_retry_delivery" not in _buttons(panel)
+
+    def test_data_consent_card_renders_scope_and_actions(self, key_i18n: None) -> None:
+        vm, _service = _vm(facts=(_consent_fact(),), data_consent=_FakeDataConsent())
+        _run(vm.refresh())
+        panel = _panel(vm.state)
+
+        texts = _texts(panel)
+        assert "agent_decision_kind_data_consent" in texts
+        assert "agent_decision_consent_state_fmt" in texts
+        assert "agent_decision_consent_connection_fmt" in texts
+        assert "agent_decision_consent_purpose_fmt" in texts
+        assert "agent_decision_consent_materials_fmt" in texts
+        assert any("attachment:资料-A@v1" in text for text in texts), "资料清单须可见"
+
+        buttons = _buttons(panel)
+        assert "agent_decision_consent_allow" in buttons
+        assert "agent_decision_consent_deny" in buttons
+        assert "agent_decision_consent_revoke" not in buttons
+
+    def test_approved_consent_only_offers_revoke(self, key_i18n: None) -> None:
+        vm, _service = _vm(facts=(_consent_fact(state="approved"),), data_consent=_FakeDataConsent())
+        _run(vm.refresh())
+        buttons = _buttons(_panel(vm.state))
+        assert "agent_decision_consent_revoke" in buttons
+        assert "agent_decision_consent_allow" not in buttons
+
+    def test_consent_actions_disabled_when_port_missing(self, key_i18n: None) -> None:
+        vm, _service = _vm(facts=(_consent_fact(),))
+        _run(vm.refresh())
+        panel = _panel(vm.state)
+        buttons = _buttons(panel)
+        assert buttons["agent_decision_consent_allow"].disabled is True
+        assert "agent_decision_consent_unavailable" in _texts(panel)
 
     def test_reminder_without_session_cannot_locate(self, key_i18n: None) -> None:
         state = DecisionCenterState(
