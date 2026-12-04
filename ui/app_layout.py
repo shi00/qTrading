@@ -85,6 +85,19 @@ DEBOUNCE_MS = 50
 # 应用级待处理提醒轮询间隔（只读聚合查询，不触碰执行；跨页提醒的兜底刷新）
 DECISION_CENTER_POLL_SECONDS = 30.0
 
+# --- F-09: 右侧抽屉单槽互斥 + 宽度档位 ---
+DRAWER_RESEARCH = "research"
+DRAWER_WORKBENCH = "workbench"
+DRAWER_COMPARISON = "comparison"
+DRAWER_DECISION = "decision"
+DRAWER_HISTORY = "history"
+#: 标准档位宽度（单抽屉 / 窄视口 / 双抽屉并排时使用）。
+DRAWER_WIDTH_STANDARD = 440
+#: 宽幅档位宽度（单抽屉且视口足够宽时使用）。
+DRAWER_WIDTH_WIDE = 600
+#: 允许双抽屉并排的最小视口宽度（低于该值只保留单槽，避免 1024 最小宽度被挤破）。
+DUAL_DRAWER_MIN_WIDTH = 1600.0
+
 
 class NavTabs(IntEnum):
     # MINOR-10: 导航顺序调整为「行情 / 自选 / 选股 / 回测 / 任务 / 数据 / 设置」
@@ -476,7 +489,18 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             session_models=getattr(agent_wiring, "session_models", None),
         )
     )
-    research_open, set_research_open = ft.use_state(False)
+    # F-09: 右侧抽屉收敛为「单槽互斥 + 宽视口第二槽」。
+    # 各抽屉共享 VM 常驻于组件 hook（不随面板卸载销毁），切换抽屉不丢草稿。
+    active_drawer, set_active_drawer = ft.use_state(None)
+    secondary_drawer, set_secondary_drawer = ft.use_state(None)
+    # 事件/效果闭包读取最新槽位（避免 stale 快照）；use_ref 仅允许 None 初始值。
+    active_drawer_ref: Any = ft.use_ref(None)
+    secondary_drawer_ref: Any = ft.use_ref(None)
+    active_drawer_ref.current = active_drawer
+    secondary_drawer_ref.current = secondary_drawer
+    # 视口宽度（page.on_resize 驱动；初值从 page.width 读取，<1600 只允许单抽屉）。
+    viewport_width, set_viewport_width = ft.use_state(0.0)
+    resize_prev_holder: Any = ft.use_ref(None)
     # F37: 多模型对比接线（独立面板；不改动研究观察层热点文件）
     comparison_state, comparison_vm = use_viewmodel(
         factory=lambda: ResearchComparisonViewModel(
@@ -485,10 +509,8 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             unavailable_reason_key=research_unavailable_key,
         )
     )
-    comparison_open, set_comparison_open = ft.use_state(False)
     # W-18: 研究工作台（非模态四视角；只读投影研究观察快照，不派发研究）
     workbench_state, workbench_vm = use_viewmodel(factory=ResearchWorkbenchViewModel)
-    workbench_open, set_workbench_open = ft.use_state(False)
     # W-07: 应用级统一决定/授权界面（跨页可达；与观察层共用同一 facade）
     decision_state, decision_vm = use_viewmodel(
         factory=lambda: shared_decision_center(
@@ -499,12 +521,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             data_consent=getattr(agent_wiring, "data_consent", None),
         )
     )
-    decision_open, set_decision_open = ft.use_state(False)
-    # 事件/效果闭包读取最新可见性（避免 stale 快照）
-    decision_open_ref: Any = ft.use_ref(None)
-    decision_open_ref.current = decision_open
     # W-04: 历史面板（目录/检索/用量/清理确认/停止使用来源；与观察层同一 VM）
-    history_open, set_history_open = ft.use_state(False)
     decision_notice: str | None = None
     decision_notice, set_decision_notice = ft.use_state(lambda: decision_notice)
     # R2-I06: 业务对象 → 研究草稿准备（只准备不发送；与观察层共用同一 facade）
@@ -516,10 +533,6 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             unavailable_reason_key=business_unavailable_key,
         )
     )
-    # 跨 effect/事件闭包读取最新可见性（导航订阅是 mount 期闭包，避免 stale 快照）；
-    # use_ref 仅允许 None 初始值，这里存可见性布尔快照。
-    research_open_ref: Any = ft.use_ref(None)
-    research_open_ref.current = research_open
     # 观察入口按钮引用（每渲染刷新）：显式关闭观察层后把焦点还给入口，避免焦点
     # 随观察层卸载丢失（返焦）。
     research_toggle_holder: Any = ft.use_ref(None)
@@ -534,6 +547,96 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
         nav_intent_seq_ref.current = int(nav_intent_seq_ref.current or 0) + 1
 
+    def _effective_viewport_width() -> float:
+        """当前视口宽度：优先实时 page.width，回退到 on_resize 最近一次上报值。"""
+
+        page = _get_page()
+        live = getattr(page, "width", None) if page is not None else None
+        if isinstance(live, int | float) and float(live) > 0:
+            return float(live)
+        return float(viewport_width or 0.0)
+
+    def _dual_drawers_allowed() -> bool:
+        """仅宽视口允许双抽屉并排（1024 最小宽度只保留单槽）。"""
+
+        return _effective_viewport_width() >= DUAL_DRAWER_MIN_WIDTH
+
+    def _drawer_slots() -> tuple[str | None, str | None]:
+        return active_drawer_ref.current, secondary_drawer_ref.current
+
+    def _set_drawer_slots(primary: str | None, secondary: str | None) -> None:
+        # 先同步 ref 再 set state：重渲染调度存在延迟窗口，窗口内的事件读取须拿最新槽位。
+        active_drawer_ref.current = primary
+        secondary_drawer_ref.current = secondary
+        cast(Any, set_active_drawer)(primary)
+        cast(Any, set_secondary_drawer)(secondary)
+
+    def _drawer_active(kind: str) -> bool:
+        return kind in _drawer_slots()
+
+    def _drawer_visible(kind: str) -> bool:
+        """按钮选中态：窄视口只认主槽（第二槽隐藏时不再显示为选中）。"""
+
+        primary, secondary = _drawer_slots()
+        if kind == primary:
+            return True
+        return kind == secondary and _dual_drawers_allowed()
+
+    def _close_drawer(kind: str) -> None:
+        """关闭指定抽屉；主槽关闭时把第二槽提升为主槽（不丢可见面）。"""
+
+        primary, secondary = _drawer_slots()
+        if primary == kind:
+            _set_drawer_slots(secondary, None)
+        elif secondary == kind:
+            _set_drawer_slots(primary, None)
+
+    def _drawer_open_effects(kind: str) -> None:
+        """抽屉打开时的只读加载（不控制执行、不自动弹窗）。"""
+
+        if kind == DRAWER_RESEARCH:
+            set_decision_notice(None)
+            _refresh_research()
+        elif kind == DRAWER_COMPARISON:
+            comparison_vm.set_session(research_state.session_id)
+            page = _get_page()
+            if page is not None and comparison_state.available:
+                page.run_task(comparison_vm.load_connections)
+                if comparison_state.group_ref:
+                    page.run_task(comparison_vm.refresh)
+        elif kind == DRAWER_HISTORY:
+            if not research_vm.state.available:
+                return
+            research_vm.refresh_history_usage()
+            page = _get_page()
+            if page is not None and not research_vm.state.sessions:
+                page.run_task(research_vm.load_sessions)
+        elif kind == DRAWER_DECISION:
+            _refresh_decisions()
+
+    def _open_drawer(kind: str) -> None:
+        """显式打开抽屉（已在第二槽时提升为主槽；不改变其他槽内容）。"""
+
+        primary, secondary = _drawer_slots()
+        if secondary == kind:
+            _set_drawer_slots(kind, primary)
+            return
+        if primary == kind:
+            return
+        if primary is not None and _dual_drawers_allowed():
+            _set_drawer_slots(kind, primary)
+        else:
+            _set_drawer_slots(kind, None)
+        _drawer_open_effects(kind)
+
+    def _toggle_drawer(kind: str) -> None:
+        """切换抽屉：已打开则关闭；新入口自动切换，窄视口只保留一个。"""
+
+        if _drawer_active(kind):
+            _close_drawer(kind)
+            return
+        _open_drawer(kind)
+
     def _collapse_research() -> None:
         """只收起观察层：不清空草稿、不停止/取消研究（观察不控制执行）。
 
@@ -541,9 +644,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         无需手动点刷新即可进入徽标（P1-05 导航补齐；仍不控制任何执行）。
         """
 
-        if research_open_ref.current:
-            research_open_ref.current = False
-            set_research_open(False)
+        _close_drawer(DRAWER_RESEARCH)
         _refresh_research()
 
     def _return_focus_to_toggle() -> None:
@@ -554,14 +655,47 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             page.run_task(toggle.focus)
 
     def _toggle_research(_e: ft.ControlEvent | None = None) -> None:
-        opening = not bool(research_open_ref.current)
-        research_open_ref.current = opening
-        set_research_open(opening)
-        if not opening:
+        if _drawer_active(DRAWER_RESEARCH):
+            _close_drawer(DRAWER_RESEARCH)
             _return_focus_to_toggle()
             return
-        set_decision_notice(None)
-        _refresh_research()
+        _open_drawer(DRAWER_RESEARCH)
+
+    def _close_research_from_panel() -> None:
+        """面板关闭按钮：关闭观察层并把焦点还给入口（与切换按钮关闭一致）。"""
+
+        _close_drawer(DRAWER_RESEARCH)
+        _return_focus_to_toggle()
+
+    def _setup_resize() -> None:
+        """挂载 page.on_resize（链式保留 prev），宽视口判定随窗口变化更新。"""
+
+        page = _get_page()
+        if page is None:
+            return
+        resize_prev_holder.current = getattr(page, "on_resize", None)
+
+        def _on_resize(e: Any) -> None:
+            prev = resize_prev_holder.current
+            if callable(prev):
+                prev(e)
+            width = getattr(e, "width", None)
+            if isinstance(width, int | float) and float(width) > 0:
+                set_viewport_width(float(width))
+                if float(width) < DUAL_DRAWER_MIN_WIDTH and secondary_drawer_ref.current is not None:
+                    # 视口收窄：自动收起第二槽，避免继续并排挤破 1024 最小宽度。
+                    _set_drawer_slots(active_drawer_ref.current, None)
+
+        page.on_resize = _on_resize
+
+    def _cleanup_resize() -> None:
+        page = _get_page()
+        prev = resize_prev_holder.current
+        resize_prev_holder.current = None
+        if page is not None:
+            page.on_resize = prev
+
+    ft.use_effect(_setup_resize, dependencies=[], cleanup=_cleanup_resize)
 
     def _refresh_research() -> None:
         """只读刷新观察层（不停止/取消任何研究）。"""
@@ -649,16 +783,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
     def _toggle_history(_e: ft.ControlEvent | None = None) -> None:
         """展开/收起历史面板；展开时刷新占用摘要并按需读取会话目录（只读）。"""
-        opening = not history_open
-        set_history_open(opening)
-        if not opening:
-            return
-        page = _get_page()
-        if page is None or not research_vm.state.available:
-            return
-        research_vm.refresh_history_usage()
-        if not research_vm.state.sessions:
-            page.run_task(research_vm.load_sessions)
+        _toggle_drawer(DRAWER_HISTORY)
 
     def _history_search() -> None:
         page = _get_page()
@@ -691,16 +816,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     def _toggle_comparison(_e: ft.ControlEvent | None = None) -> None:
         """展开/收起对比面板；展开时只读加载连接目录并同步当前会话。"""
 
-        opening = not comparison_open
-        set_comparison_open(opening)
-        if not opening:
-            return
-        comparison_vm.set_session(research_state.session_id)
-        page = _get_page()
-        if page is not None and comparison_state.available:
-            page.run_task(comparison_vm.load_connections)
-            if comparison_state.group_ref:
-                page.run_task(comparison_vm.refresh)
+        _toggle_drawer(DRAWER_COMPARISON)
 
     def _schedule_comparison(command: Any, *args: Any) -> None:
         """异步命令统一经 page.run_task 调度（事件处理器内不做同步 IO，R16）。"""
@@ -710,7 +826,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
     def _toggle_workbench(_e: ft.ControlEvent | None = None) -> None:
         """展开/收起研究工作台（纯视图层；不改研究观察层热点文件）。"""
-        set_workbench_open(not workbench_open)
+        _toggle_drawer(DRAWER_WORKBENCH)
 
     def _on_draft_change(decision_id: str, text: str) -> None:
         research_vm.set_answer_draft(decision_id, text)
@@ -757,8 +873,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             # N08: 用户已离开发起页（或有新的导航意图）：不重开观察层、不代用户导航。
             return
         # 草稿已可见：展开观察层并导航到回执给出的精确会话（不以历史首条代替）
-        set_research_open(True)
-        research_open_ref.current = True
+        _open_drawer(DRAWER_RESEARCH)
         await research_vm.open_session(prepared_session_id)
 
     def _toggle_execution(execution_id: str) -> None:
@@ -933,11 +1048,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     def _toggle_decision_center(_e: ft.ControlEvent | None = None) -> None:
         """打开/关闭统一决定面板（用户显式点击；新事项不自动弹出）。"""
 
-        opening = not bool(decision_open_ref.current)
-        decision_open_ref.current = opening
-        set_decision_open(opening)
-        if opening:
-            _refresh_decisions()
+        _toggle_drawer(DRAWER_DECISION)
 
     def _submit_center_action(decision_id: str, action: Any) -> None:
         """统一决定界面的写入动作：单槽仲裁 → 事件循环任务内执行一次。"""
@@ -999,10 +1110,8 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
 
         if not session_id:
             return
-        decision_open_ref.current = False
-        set_decision_open(False)
-        set_research_open(True)
-        research_open_ref.current = True
+        _close_drawer(DRAWER_DECISION)
+        _open_drawer(DRAWER_RESEARCH)
         _open_session(session_id)
 
     # --- Pure UI state ---
@@ -1338,7 +1447,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     # P02: 公共区研究入口（不新增第八业务导航；展开非模态观察层）
     research_toggle = ft.IconButton(
         icon=ft.Icons.SCIENCE_OUTLINED,
-        selected=research_open,
+        selected=_drawer_visible(DRAWER_RESEARCH),
         selected_icon=ft.Icons.SCIENCE,
         icon_size=AppStyles.FONT_SIZE_HEADLINE,
         tooltip=I18n.get("agent_research_toggle"),
@@ -1348,7 +1457,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     # W-18: 公共区研究工作台入口（四视角只读投影；不新增业务导航）
     workbench_toggle = ft.IconButton(
         icon=ft.Icons.DASHBOARD_OUTLINED,
-        selected=workbench_open,
+        selected=_drawer_visible(DRAWER_WORKBENCH),
         selected_icon=ft.Icons.DASHBOARD,
         icon_size=AppStyles.FONT_SIZE_HEADLINE,
         tooltip=I18n.get("agent_workbench_toggle"),
@@ -1357,7 +1466,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     # F37: 公共区多模型对比入口（独立面板；两路连接选择 + 只读组投影）
     comparison_toggle = ft.IconButton(
         icon=ft.Icons.COMPARE_ARROWS,
-        selected=comparison_open,
+        selected=_drawer_visible(DRAWER_COMPARISON),
         icon_size=AppStyles.FONT_SIZE_HEADLINE,
         tooltip=I18n.get("agent_comparison_toggle"),
         on_click=safe_on_click(_toggle_comparison),
@@ -1365,7 +1474,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     # W-07: 任意页可达的统一决定/授权入口（非第八业务导航；角标=待处理决定数）
     decision_toggle = ft.IconButton(
         icon=ft.Icons.PENDING_ACTIONS,
-        selected=decision_open,
+        selected=_drawer_visible(DRAWER_DECISION),
         icon_size=AppStyles.FONT_SIZE_HEADLINE,
         tooltip=I18n.get("agent_decision_center_open"),
         badge=ft.Badge(label=str(nav_badge_state.pending_decisions)) if nav_badge_state.pending_decisions > 0 else None,
@@ -1433,155 +1542,159 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         bgcolor=AppColors.BACKGROUND,
     )
 
-    # P02: 非模态研究观察层（展开时占用右侧公共区；业务页仍常驻，不销毁现场）
-    # R2-I06: 准备结果的显式提示（来源失效/重复发起都保留原稿，只改提示不伪装）
+    # F-09: 非模态右侧抽屉（展开时占用右侧公共区；业务页仍常驻，不销毁现场）。
+    # 单槽互斥：新入口自动切换；仅 ≥1600px 视口允许第二槽并排。各面板共享 VM
+    # 常驻于组件 hook，切换抽屉不清稿、不停止研究。
     business_notice_text = I18n.get(business_state.notice_key) if business_state.notice_key else None
-    research_panel = (
-        ResearchObserverPanel(
-            state=research_state,
-            notice=business_notice_text or decision_notice,
-            on_close=lambda: _toggle_research(None),
-            on_refresh=_refresh_research,
-            on_draft_change=_on_draft_change,
-            on_submit=_submit_decision,
-            on_option_toggle=_toggle_observer_option,
-            on_question_draft_change=_set_observer_question_draft,
-            on_toggle_execution=_toggle_execution,
-            on_select_execution=_select_execution,
-            on_load_artifact=_load_artifact,
-            on_load_draft=_load_draft,
-            on_toggle_artifact_selection=research_vm.toggle_artifact_selection,
-            on_select_all_artifacts=research_vm.select_all_artifacts,
-            on_clear_artifact_selection=research_vm.clear_artifact_selection,
-            on_artifact_format_change=research_vm.set_artifact_export_format,
-            on_artifact_target_path_change=research_vm.set_artifact_export_target_path,
-            on_preview_artifact=research_vm.preview_selected_artifact,
-            on_copy_artifacts=research_vm.copy_selected_artifacts,
-            on_artifact_copy_done=research_vm.confirm_artifact_copy,
-            on_artifact_copy_failed=research_vm.note_artifact_copy_failed,
-            on_request_export=research_vm.request_selected_export,
-            on_confirm_export=research_vm.confirm_selected_export,
-            on_cancel_export=research_vm.cancel_selected_export,
-            on_composer_text=research_vm.set_composer_text,
-            on_composer_mode=research_vm.set_composer_mode,
-            on_send=_send_first_question,
-            on_start_plan=_start_confirmed_plan,
-            message_handlers=message_handlers,
-            on_retry_delivery=_retry_delivery,
-            on_toggle_mcp_scope=research_vm.toggle_mcp_scope,
-            on_load_mcp_scope=_load_mcp_scope,
-            on_select_model=_select_model,
-            on_select_session_model=_select_session_model,
-            on_clear_session_model=_clear_session_model,
-            on_select_role=research_vm.select_role,
-            on_add_materials=_pick_materials,
-            on_remove_material=_remove_material,
-            on_select_material_target=research_vm.select_materials_target,
-            on_add_materials_to_session=_add_materials_to_session,
-            on_transfer_draft=_transfer_draft,
-            on_load_model_selection=_load_model_selection,
-            on_refresh_usage=_refresh_usage,
-            on_refresh_budget=_refresh_budget,
-            on_load_sessions=_load_sessions,
-            on_open_session=_open_session,
-            on_new_session_title=research_vm.set_new_session_title,
-            on_create_session=_create_session,
-            on_begin_rename=research_vm.begin_rename,
-            on_rename_text=research_vm.set_rename_text,
-            on_commit_rename=_commit_rename,
-            on_cancel_rename=research_vm.cancel_rename,
-            on_pin_session=_pin_session,
-            on_archive_session=_archive_session,
-            control_actions=research_vm.control_actions,
-            on_control_execution=_control_execution,
-            on_retry_execution=_retry_execution,
-            on_prompt_control_reason=_prompt_control_reason,
-            on_control_reason_change=research_vm.update_control_reason,
-            on_control_reason_submit=_control_reason_submit,
-            on_control_reason_cancel=research_vm.cancel_control_reason,
-        )
-        if research_open
-        else None
+    # 视口不足 1600 时即便状态里残留第二槽也不渲染（防止窗口缩小时仍并排挤破）。
+    primary_slot, secondary_slot = _drawer_slots()
+    if not _dual_drawers_allowed():
+        secondary_slot = None
+    open_drawers = [kind for kind in (primary_slot, secondary_slot) if kind is not None]
+    drawer_width = (
+        DRAWER_WIDTH_WIDE
+        if len(open_drawers) == 1 and _effective_viewport_width() >= DUAL_DRAWER_MIN_WIDTH
+        else DRAWER_WIDTH_STANDARD
     )
-    # W-18: 研究工作台面板（非模态；四视角共享同一研究观察快照，只读投影）
-    workbench_panel = (
-        WorkbenchPanel(
-            state=research_state,
-            workbench_state=workbench_state,
-            on_close=lambda: set_workbench_open(False),
-            on_perspective=workbench_vm.set_perspective,
-            on_overview_query=workbench_vm.set_overview_query,
-            on_select_evidence=lambda row_id: workbench_vm.select_evidence(row_id),
-            on_command=lambda: workbench_vm.insert_query_token("/"),
-            on_reference=lambda: workbench_vm.insert_query_token("@"),
-            on_skill=lambda: workbench_vm.insert_query_token("@skill"),
-            on_mcp=lambda: workbench_vm.insert_query_token("@mcp"),
-        )
-        if workbench_open
-        else None
-    )
-    # F37: 对比面板（并列/表格；动作全部显式点击，异步命令经 run_task 调度）
-    comparison_panel = (
-        ResearchComparisonPanel(
-            state=comparison_state,
-            on_close=lambda: _toggle_comparison(None),
-            on_lane=comparison_vm.set_lane,
-            on_text=comparison_vm.set_text,
-            on_mode=comparison_vm.set_mode,
-            on_view_mode=comparison_vm.set_view_mode,
-            on_submit=lambda: _schedule_comparison(comparison_vm.submit),
-            on_refresh=lambda: _schedule_comparison(comparison_vm.refresh),
-            on_retry_lane=lambda lane_ref: _schedule_comparison(comparison_vm.retry_lane, lane_ref),
-            on_stop=lambda: _schedule_comparison(comparison_vm.stop_group),
-            on_mcp_disconnect=comparison_vm.report_shared_mcp_disconnect,
-        )
-        if comparison_open
-        else None
-    )
-    # W-07: 统一决定/授权面板（非模态；源会话/影响范围/三动作/授权范围与撤销）
-    decision_panel = (
-        build_decision_center_panel(
-            decision_state,
-            on_close=lambda: _toggle_decision_center(None),
-            on_refresh=_refresh_decisions,
-            on_allow=_allow_decision,
-            on_deny=_deny_decision,
-            on_defer=_defer_decision,
-            on_submit_answer=_answer_decision,
-            on_draft_change=decision_vm.set_answer_draft,
-            on_option_toggle=_toggle_decision_option,
-            on_question_draft_change=_set_decision_question_draft,
-            on_retry_delivery=_retry_center_delivery,
-            on_load_detail=_load_authorization_scope,
-            on_revoke=_revoke_authorization,
-            on_locate=_locate_source_session,
-            on_dismiss_reminder=decision_vm.dismiss_reminder,
-        )
-        if decision_open
-        else None
-    )
-    # W-04: 历史面板（目录/检索/占用/清理确认/停止使用来源；动作全部显式点击）
-    history_panel = (
-        ResearchHistoryPanel(
-            state=research_state,
-            on_close=lambda: _toggle_history(None),
-            on_query_text=research_vm.set_history_query,
-            on_scope_filter=research_vm.set_history_scope_filter,
-            on_status_filter=research_vm.set_session_status_filter,
-            on_search=_history_search,
-            on_load_more=_history_load_more,
-            on_refresh_usage=_history_refresh_usage,
-            on_open_session=_open_session,
-            on_begin_cleanup=_history_begin_cleanup,
-            on_confirm_cleanup=_history_confirm_cleanup,
-            on_cancel_cleanup=research_vm.cancel_cleanup,
-            on_stop_source_id=research_vm.set_stop_source_id,
-            on_stop_source_version=research_vm.set_stop_source_version,
-            on_stop_using=_history_stop_source,
-        )
-        if history_open
-        else None
-    )
+
+    def _build_drawer_panel(kind: str) -> ft.Control | None:
+        if kind == DRAWER_RESEARCH:
+            return ResearchObserverPanel(
+                state=research_state,
+                notice=business_notice_text or decision_notice,
+                width=drawer_width,
+                on_close=_close_research_from_panel,
+                on_refresh=_refresh_research,
+                on_draft_change=_on_draft_change,
+                on_submit=_submit_decision,
+                on_option_toggle=_toggle_observer_option,
+                on_question_draft_change=_set_observer_question_draft,
+                on_toggle_execution=_toggle_execution,
+                on_select_execution=_select_execution,
+                on_load_artifact=_load_artifact,
+                on_load_draft=_load_draft,
+                on_toggle_artifact_selection=research_vm.toggle_artifact_selection,
+                on_select_all_artifacts=research_vm.select_all_artifacts,
+                on_clear_artifact_selection=research_vm.clear_artifact_selection,
+                on_artifact_format_change=research_vm.set_artifact_export_format,
+                on_artifact_target_path_change=research_vm.set_artifact_export_target_path,
+                on_preview_artifact=research_vm.preview_selected_artifact,
+                on_copy_artifacts=research_vm.copy_selected_artifacts,
+                on_artifact_copy_done=research_vm.confirm_artifact_copy,
+                on_artifact_copy_failed=research_vm.note_artifact_copy_failed,
+                on_request_export=research_vm.request_selected_export,
+                on_confirm_export=research_vm.confirm_selected_export,
+                on_cancel_export=research_vm.cancel_selected_export,
+                on_composer_text=research_vm.set_composer_text,
+                on_composer_mode=research_vm.set_composer_mode,
+                on_send=_send_first_question,
+                on_start_plan=_start_confirmed_plan,
+                message_handlers=message_handlers,
+                on_retry_delivery=_retry_delivery,
+                on_toggle_mcp_scope=research_vm.toggle_mcp_scope,
+                on_load_mcp_scope=_load_mcp_scope,
+                on_select_model=_select_model,
+                on_select_session_model=_select_session_model,
+                on_clear_session_model=_clear_session_model,
+                on_select_role=research_vm.select_role,
+                on_add_materials=_pick_materials,
+                on_remove_material=_remove_material,
+                on_select_material_target=research_vm.select_materials_target,
+                on_add_materials_to_session=_add_materials_to_session,
+                on_transfer_draft=_transfer_draft,
+                on_load_model_selection=_load_model_selection,
+                on_refresh_usage=_refresh_usage,
+                on_refresh_budget=_refresh_budget,
+                on_load_sessions=_load_sessions,
+                on_open_session=_open_session,
+                on_new_session_title=research_vm.set_new_session_title,
+                on_create_session=_create_session,
+                on_begin_rename=research_vm.begin_rename,
+                on_rename_text=research_vm.set_rename_text,
+                on_commit_rename=_commit_rename,
+                on_cancel_rename=research_vm.cancel_rename,
+                on_pin_session=_pin_session,
+                on_archive_session=_archive_session,
+                control_actions=research_vm.control_actions,
+                on_control_execution=_control_execution,
+                on_retry_execution=_retry_execution,
+                on_prompt_control_reason=_prompt_control_reason,
+                on_control_reason_change=research_vm.update_control_reason,
+                on_control_reason_submit=_control_reason_submit,
+                on_control_reason_cancel=research_vm.cancel_control_reason,
+            )
+        if kind == DRAWER_WORKBENCH:
+            return WorkbenchPanel(
+                state=research_state,
+                workbench_state=workbench_state,
+                width=drawer_width,
+                on_close=lambda: _close_drawer(DRAWER_WORKBENCH),
+                on_perspective=workbench_vm.set_perspective,
+                on_overview_query=workbench_vm.set_overview_query,
+                on_select_evidence=lambda row_id: workbench_vm.select_evidence(row_id),
+                on_command=lambda: workbench_vm.insert_query_token("/"),
+                on_reference=lambda: workbench_vm.insert_query_token("@"),
+                on_skill=lambda: workbench_vm.insert_query_token("@skill"),
+                on_mcp=lambda: workbench_vm.insert_query_token("@mcp"),
+            )
+        if kind == DRAWER_COMPARISON:
+            return ResearchComparisonPanel(
+                state=comparison_state,
+                width=drawer_width,
+                on_close=lambda: _close_drawer(DRAWER_COMPARISON),
+                on_lane=comparison_vm.set_lane,
+                on_text=comparison_vm.set_text,
+                on_mode=comparison_vm.set_mode,
+                on_view_mode=comparison_vm.set_view_mode,
+                on_submit=lambda: _schedule_comparison(comparison_vm.submit),
+                on_refresh=lambda: _schedule_comparison(comparison_vm.refresh),
+                on_retry_lane=lambda lane_ref: _schedule_comparison(comparison_vm.retry_lane, lane_ref),
+                on_stop=lambda: _schedule_comparison(comparison_vm.stop_group),
+                on_mcp_disconnect=comparison_vm.report_shared_mcp_disconnect,
+            )
+        if kind == DRAWER_DECISION:
+            return build_decision_center_panel(
+                decision_state,
+                width=drawer_width,
+                on_close=lambda: _close_drawer(DRAWER_DECISION),
+                on_refresh=_refresh_decisions,
+                on_allow=_allow_decision,
+                on_deny=_deny_decision,
+                on_defer=_defer_decision,
+                on_submit_answer=_answer_decision,
+                on_draft_change=decision_vm.set_answer_draft,
+                on_option_toggle=_toggle_decision_option,
+                on_question_draft_change=_set_decision_question_draft,
+                on_retry_delivery=_retry_center_delivery,
+                on_load_detail=_load_authorization_scope,
+                on_revoke=_revoke_authorization,
+                on_locate=_locate_source_session,
+                on_dismiss_reminder=decision_vm.dismiss_reminder,
+            )
+        if kind == DRAWER_HISTORY:
+            return ResearchHistoryPanel(
+                state=research_state,
+                width=drawer_width,
+                on_close=lambda: _close_drawer(DRAWER_HISTORY),
+                on_query_text=research_vm.set_history_query,
+                on_scope_filter=research_vm.set_history_scope_filter,
+                on_status_filter=research_vm.set_session_status_filter,
+                on_search=_history_search,
+                on_load_more=_history_load_more,
+                on_refresh_usage=_history_refresh_usage,
+                on_open_session=_open_session,
+                on_begin_cleanup=_history_begin_cleanup,
+                on_confirm_cleanup=_history_confirm_cleanup,
+                on_cancel_cleanup=research_vm.cancel_cleanup,
+                on_stop_source_id=research_vm.set_stop_source_id,
+                on_stop_source_version=research_vm.set_stop_source_version,
+                on_stop_using=_history_stop_source,
+            )
+        return None
+
+    drawer_panels: list[ft.Control] = [
+        panel for panel in (_build_drawer_panel(kind) for kind in open_drawers) if panel is not None
+    ]
 
     # --- SEC-03 状态栏指示器: 底部轻量「本会话外发 N 次」---
     # 数据源 egress_status_state.count（内存读, 无阻塞, R16）; 会话计数进程内单调、重启归零。
@@ -1637,19 +1750,15 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
         border=ft.Border(top=ft.BorderSide(1, AppColors.BORDER)),
     )
 
-    body_controls: list[ft.Control] = [nav_rail, ft.VerticalDivider(width=1), body]
-    if research_panel is not None:
-        body_controls.append(research_panel)
-    if workbench_panel is not None:
-        body_controls.append(workbench_panel)
-    if comparison_panel is not None:
-        body_controls.append(comparison_panel)
-    if decision_panel is not None:
-        body_controls.append(decision_panel)
-    if history_panel is not None:
-        body_controls.append(history_panel)
+    body_controls: list[ft.Control] = [nav_rail, ft.VerticalDivider(width=1), body, *drawer_panels]
     body_region = ft.Container(
-        content=ft.Row(safe_controls(body_controls), expand=True),
+        # STRETCH：让右侧抽屉面板获得与主体区一致的有界高度，避免 Tabs/TabBarView
+        # 在无界主轴下布局退化（F-09 三段式主区依赖有界高度）。
+        content=ft.Row(
+            safe_controls(body_controls),
+            expand=True,
+            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+        ),
         expand=True,
     )
 
@@ -1678,7 +1787,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
             bgcolor=AppColors.SURFACE,
             border=ft.Border(top=ft.BorderSide(1, AppColors.BORDER)),
         )
-        if decision_notice and not research_open
+        if decision_notice and not _drawer_active(DRAWER_RESEARCH)
         else None
     )
 

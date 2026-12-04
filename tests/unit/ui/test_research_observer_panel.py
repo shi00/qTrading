@@ -250,8 +250,7 @@ def test_body_default_callbacks_are_safe_noops() -> None:
         control_reason_kind="terminate",
         control_reason_text="",
     )
-    body = _build_body(
-        state,
+    body_kwargs = dict(
         on_draft_change=lambda _d, _t: None,
         on_submit=lambda _d, _e, _r: None,
         on_toggle_execution=lambda _e: None,
@@ -271,19 +270,22 @@ def test_body_default_callbacks_are_safe_noops() -> None:
             ),
         ),
     )
+    # 条件渲染当前页：执行 Tab 的控件需以 selected_tab=1 构建后查找。
+    conv_body = _build_body(state, **body_kwargs)
+    exec_body = _build_body(state, selected_tab=1, **body_kwargs)
 
-    pause = _find_text_button(body, I18n.get("agent_research_control_pause"))
+    pause = _find_text_button(exec_body, I18n.get("agent_research_control_pause"))
     assert cast(Any, pause.on_click)(SimpleNamespace()) is None
 
-    confirm = _find_text_button(body, I18n.get("agent_research_control_confirm"))
+    confirm = _find_text_button(exec_body, I18n.get("agent_research_control_confirm"))
     assert cast(Any, confirm.on_click)(SimpleNamespace()) is None
 
-    switch = _find_text_button(body, I18n.get("agent_research_session_switch"))
+    switch = _find_text_button(conv_body, I18n.get("agent_research_session_switch"))
     assert cast(Any, switch.on_click)(SimpleNamespace(control=SimpleNamespace(value="s-1"))) is None
 
     mode = next(
         item
-        for item in _walk(body)
+        for item in _walk(conv_body)
         if isinstance(item, (ft.FilledButton, ft.OutlinedButton))
         and isinstance(item.content, ft.Text)
         and item.content.value == I18n.get("agent_research_mode_discuss")
@@ -1483,3 +1485,71 @@ def test_execution_row_with_children_exposes_expand_toggle() -> None:
 
     toggle = _find_icon_button(rows, I18n.get("agent_research_collapse"))
     assert toggle.icon == ft.Icons.EXPAND_LESS
+
+
+def _build_three_segment_body() -> ft.Column:
+    state = ResearchObserverState(available=True, composer_available=True, session_id="s1")
+    return _build_body(
+        state,
+        on_draft_change=lambda _d, _t: None,
+        on_submit=lambda _d, _e, _r: None,
+        on_toggle_execution=lambda _e: None,
+        on_select_execution=lambda _e: None,
+        on_load_artifact=lambda _a, _v, _e, _r: None,
+        on_load_draft=lambda _s, _r: None,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+        on_start_plan=_noop,
+    )
+
+
+def test_body_three_segment_layout_has_expanding_tabs_and_fixed_composer() -> None:
+    """F-09: 顶部固定条 / 中部 expand 三 Tab / 底部固定 Composer。"""
+
+    body = _build_three_segment_body()
+
+    assert isinstance(body, ft.Column)
+    assert isinstance(body.controls[0], ft.Container), "首段为顶部固定条"
+    # 自绘标签栏（不用 Tabs/TabBarView，规避客户端类型错误与 page-view 布局崩溃）。
+    tab_header = body.controls[1]
+    assert isinstance(tab_header, ft.Row)
+    tab_buttons = [control for control in tab_header.controls if isinstance(control, ft.TextButton)]
+    assert len(tab_buttons) == 3
+    assert [
+        cast(Any, button.content).value if isinstance(button.content, ft.Text) else None for button in tab_buttons
+    ] == [
+        I18n.get("agent_research_tab_conversation"),
+        I18n.get("agent_research_tab_execution"),
+        I18n.get("agent_research_tab_artifacts"),
+    ]
+    tab_stack = body.controls[2]
+    assert isinstance(tab_stack, ft.Column)
+    pages = tab_stack.controls
+    assert len(pages) == 3, "三个轻量 Tab"
+    assert [page.visible for page in pages] == [True, False, False]
+    for page in pages:
+        assert isinstance(page, ft.Container)
+        assert isinstance(page.content, ft.Column)
+        assert page.content.expand is True
+        assert page.content.scroll == ft.ScrollMode.AUTO
+    composer = body.controls[-1]
+    assert isinstance(composer, ft.Container), "Composer 固定在底部"
+    assert composer.border is not None
+
+
+def test_top_bar_has_session_dropdown_and_progress_capsule() -> None:
+    """F-09: 顶部固定条默认一行：会话下拉 + 会话模型胶囊 + 进度胶囊。"""
+
+    body = _build_three_segment_body()
+    top_bar = body.controls[0]
+    assert isinstance(top_bar, ft.Container)
+    dropdown = next(control for control in _walk(top_bar) if isinstance(control, ft.Dropdown))
+    assert dropdown.key == "agent_research_session_select"
+    assert any(
+        isinstance(control, ft.IconButton) and control.tooltip == I18n.get("agent_research_progress")
+        for control in _walk(top_bar)
+    )
+    assert any(
+        isinstance(control, ft.Text) and control.key == "agent_research_session_title" for control in _walk(top_bar)
+    )

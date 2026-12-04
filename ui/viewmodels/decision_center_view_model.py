@@ -173,7 +173,7 @@ class DecisionItemView:
     command_record_id: str | None
     delivery_state: str | None
     consumption_state: str | None
-    #: 叶内追问的逐题结构化规格（空元组表示仅兼容单文本作答）。
+    #: 澄清类决定的逐题结构化规格（空元组表示仅兼容单文本作答）。
     questions: tuple[LeafQuestionSpec, ...] = ()
     #: 决定所属叶节点（资料许可保存命令需要；其他类型/读取缺失为 None）。
     node_id: str | None = None
@@ -493,7 +493,7 @@ def _item_view(fact: PendingAnswerFact, *, now: datetime) -> DecisionItemView:
         command_record_id=fact.command_record_id,
         delivery_state=_tag_text(fact.delivery_state),
         consumption_state=_tag_text(fact.consumption_state),
-        questions=(parse_leaf_questions(payload) if fact.decision_kind == LEAF_CLARIFICATION_DECISION_KIND else ()),
+        questions=(parse_leaf_questions(payload) if fact.decision_kind in CLARIFICATION_DECISION_KINDS else ()),
         node_id=getattr(fact, "node_id", None),
         **_consent_fields(fact),
     )

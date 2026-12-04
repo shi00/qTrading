@@ -378,6 +378,38 @@ class TestDecisionActions:
             ]
         }
 
+    def test_user_choice_questions_are_structured_and_answerable(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "两问",
+                "questions": [
+                    {"header": "口径", "question": "用哪个口径？", "options": ["前复权", "不复权"]},
+                    {"header": "范围", "question": "包含哪些？", "options": ["A", "B", "C"], "multi_select": True},
+                ],
+            },
+            ensure_ascii=False,
+        )
+        vm, service = _vm(facts=(_fact("d-main", decision_kind="user_choice", question_payload=payload),))
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-main")
+        assert item is not None
+        assert item.clarification_actionable is True
+        assert [question.header for question in item.questions] == ["口径", "范围"]
+        assert item.questions[1].options == ("A", "B", "C")
+
+        vm.set_decision_option("d-main", "口径", "不复权")
+        vm.set_decision_option("d-main", "范围", "A")
+        vm.set_decision_option("d-main", "范围", "C")
+        _run(vm.submit_answer("d-main"))
+
+        assert len(service.answer_calls) == 1
+        assert json.loads(service.answer_calls[0].answer_payload) == {
+            "answers": [
+                {"header": "口径", "selected": ["不复权"]},
+                {"header": "范围", "selected": ["A", "C"]},
+            ]
+        }
+
     def test_leaf_incomplete_questions_are_not_submitted(self) -> None:
         payload = json.dumps(
             {
@@ -1517,7 +1549,7 @@ def test_decision_center_reachable_from_any_page(
     decision_toggle.on_click(MagicMock())
     _render(env)
     assert isinstance(_tail_control(env), ft.Container), "展开后应挂非模态统一决定面板"
-    assert _tail_control(env).width == 340
+    assert _tail_control(env).width == 440
 
     # 切到另一业务页后入口仍在（跨页可达）
     rail.on_change(SimpleNamespace(control=SimpleNamespace(selected_index=2)))
@@ -1539,7 +1571,7 @@ def test_new_pending_does_not_auto_open_and_announces_politely(
     _run(vm.refresh())
     _render(env)
 
-    assert getattr(_tail_control(env), "width", None) != 340, "新事项不得自动打开面板"
+    assert getattr(_tail_control(env), "width", None) != 440, "新事项不得自动打开面板"
     announced = [
         call.args
         for call in env["page"].run_task.call_args_list
@@ -1579,7 +1611,7 @@ def _open_center(env: dict[str, Any]) -> ft.Container:
     _click(_leading_buttons(env)[5])
     _render(env)
     panel = _tail_control(env)
-    assert isinstance(panel, ft.Container) and panel.width == 340
+    assert isinstance(panel, ft.Container) and panel.width == 440
     return panel
 
 
@@ -1751,11 +1783,11 @@ def test_shell_sidebar_toggles_keep_panels_mutually_usable(
     comparison_toggle = _leading_buttons(env)[4]
     _click(comparison_toggle)
     _render(env)
-    assert getattr(_tail_control(env), "width", None) != 340, "对比面板与决定面板互不串位"
+    assert getattr(_tail_control(env), "width", None) != 440, "对比面板与决定面板互不串位"
 
     _click(_leading_buttons(env)[4])
     _render(env)
-    assert getattr(_tail_control(env), "width", None) != 340, "关闭对比后不得残留决定面板"
+    assert getattr(_tail_control(env), "width", None) != 440, "关闭对比后不得残留决定面板"
     assert _leading_buttons(env)[5].tooltip == "agent_decision_center_open"
 
 

@@ -631,7 +631,7 @@ class PendingDecision:
     options: tuple[str, ...] = ()
     #: 澄清类决定的影响说明（``None`` 表示未提供，不伪造说明）。
     impact: str | None = None
-    #: 叶内追问的逐题结构化规格（空元组表示仅兼容单文本作答）。
+    #: 澄清类决定的逐题结构化规格（空元组表示仅兼容单文本作答）。
     questions: tuple[LeafQuestionSpec, ...] = ()
 
     @property
@@ -1414,7 +1414,7 @@ def _pending_decisions(read: SessionRead) -> tuple[PendingDecision, ...]:
                 impact=_extract_question_impact(decision.question_payload),
                 questions=(
                     parse_leaf_questions(_decode_question_payload(decision.question_payload))
-                    if decision.decision_kind == LEAF_CLARIFICATION_DECISION_KIND
+                    if decision.decision_kind in _ANSWERABLE_DECISION_KINDS
                     else ()
                 ),
             )

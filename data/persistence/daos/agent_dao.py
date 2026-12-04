@@ -830,14 +830,40 @@ def _clarification_question_text(question_payload: Any) -> str | None:
 
 
 def _clarification_answer_text(request_payload: Any) -> str | None:
-    """澄清答复载荷 → 可读答复文本（不可解释/空即 ``None``，不伪造）。"""
+    """澄清答复载荷 → 可读答复文本（不可解释/空即 ``None``，不伪造）。
+
+    兼容两种形态：旧 ``{"text": ...}``；逐题 ``{"answers": [{header, selected|custom_answer}]}``
+    （主回合澄清保留逐题结构后的作答）。逐题形态要求每条含可读答案，任一条不可
+    解释即整体返回 ``None``，不把部分未答伪装成已澄清（R21）。
+    """
 
     if not isinstance(request_payload, dict):
         return None
     text = request_payload.get("text")
     if isinstance(text, str) and text.strip():
         return text
-    return None
+    answers = request_payload.get("answers")
+    if not isinstance(answers, list) or not answers:
+        return None
+    lines: list[str] = []
+    for answer in answers:
+        if not isinstance(answer, dict):
+            return None
+        header = answer.get("header")
+        if not isinstance(header, str) or not header.strip():
+            return None
+        selected = answer.get("selected")
+        custom = answer.get("custom_answer")
+        if isinstance(selected, list):
+            labels = [item.strip() for item in selected if isinstance(item, str) and item.strip()]
+            if labels:
+                lines.append(f"{header}: {'、'.join(labels)}")
+                continue
+        if isinstance(custom, str) and custom.strip():
+            lines.append(f"{header}: {custom.strip()}")
+            continue
+        return None
+    return "\n".join(lines) if lines else None
 
 
 #: 跨会话待处理聚合的单类上限（P1-05）：达到上限标记截断，不冒充完整集合。
@@ -4114,8 +4140,9 @@ class AgentDao(BaseDao):
 
         单事务写 ``agent_decision``：``round_id`` 为空（执行尚未绑定轮次，
         问题只在「下一轮之前」可答）、``node_id`` 记提问节点；``question_payload``
-        为 ``{question, options, impact}``，``answer_schema`` 与 UI 文本答复
-        ``{"text": ...}`` 对齐；``presentation_batch_seq`` 取该执行 max+1。
+        为 ``{question, options, impact}``，另有逐题 ``questions`` 时一并保留；
+        ``answer_schema`` 无逐题结构时与 UI 文本答复 ``{"text": ...}`` 对齐，有
+        逐题结构时接受 ``{"answers": [...]}``；``presentation_batch_seq`` 取该执行 max+1。
 
         ``decision_id`` 由 ``(user_scope, execution_id, node_id, question digest)``
         稳定派生：同问题重放查回原事实、零新行；同身份异归属/异问题 →
@@ -4137,6 +4164,10 @@ class AgentDao(BaseDao):
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid clarification options", identity)
         if not isinstance(request.impact, str):
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid clarification impact", identity)
+        if not isinstance(request.questions, tuple) or any(
+            not isinstance(question, LeafQuestionSpec) for question in request.questions
+        ):
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid clarification questions", identity)
         _require_text_field(request.expires_at, "expires_at", identity)
         expires_at = _wire_to_dt(request.expires_at)
         if expires_at is None:
@@ -4145,11 +4176,14 @@ class AgentDao(BaseDao):
                 "clarification decision requires a bounded validity window (expires_at)",
                 identity,
             )
-        question_payload = {
+        question_payload: dict[str, Any] = {
             "question": request.question_text,
             "options": list(request.options),
             "impact": request.impact,
         }
+        questions_wire = _leaf_questions_wire(request.questions)
+        if questions_wire:
+            question_payload["questions"] = questions_wire
         question_digest = sha256_hex(json_doc(question_payload))
         decision_id = stable_id(
             "decision",
@@ -4175,16 +4209,14 @@ class AgentDao(BaseDao):
                 )
             ).first()
             if existing is not None:
-                stored_digest = (
-                    sha256_hex(json_doc(existing.question_payload))
-                    if isinstance(existing.question_payload, dict)
-                    else None
-                )
+                stored = existing.question_payload if isinstance(existing.question_payload, dict) else {}
+                stored_digest = sha256_hex(json_doc(stored)) if isinstance(existing.question_payload, dict) else None
                 if (
                     existing.decision_kind != USER_CHOICE_DECISION_KIND
                     or existing.execution_id != request.execution_id
                     or existing.node_id != request.node_id
                     or stored_digest != question_digest
+                    or (stored.get("questions") or []) != questions_wire
                 ):
                     raise AgentServiceError(
                         AgentErrorCode.INPUT_CONFLICT,
@@ -4232,7 +4264,9 @@ class AgentDao(BaseDao):
                         node_id=request.node_id,
                         decision_kind=USER_CHOICE_DECISION_KIND,
                         question_payload=question_payload,
-                        answer_schema=json.loads(CLARIFICATION_ANSWER_SCHEMA),
+                        answer_schema=json.loads(
+                            LEAF_CLARIFICATION_ANSWER_SCHEMA if questions_wire else CLARIFICATION_ANSWER_SCHEMA
+                        ),
                         expires_at=expires_at,
                         presentation_batch_seq=presentation_batch_seq,
                         updated_at=occurred,
@@ -4401,8 +4435,9 @@ class AgentDao(BaseDao):
         只选「已真实答复（``answer_command_id`` 非空）且未消费」的
         ``user_choice`` 决定，且原问题未过期；同一决定用
         ``answer_consumed_at IS NULL`` CAS 单胜者，命令态同转 ``consumed``。
-        载荷不可解释（缺问题文本或答复文本）的行不消费、不编造内容（R21），
-        保持其原状态。已消费决定不再返回（``answer_consumed_at`` 只落一次）。
+        答复兼容单文本与逐题结构化（逐题合成为可读多行文本）；载荷不可解释
+        （缺问题文本或答复文本）的行不消费、不编造内容（R21），保持其原状态。
+        已消费决定不再返回（``answer_consumed_at`` 只落一次）。
         """
 
         self._check_engine("clarification consume")

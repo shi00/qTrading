@@ -769,6 +769,60 @@ class TestDraftAndSubmit:
         assert service.answer_calls == []
 
     @pytest.mark.asyncio
+    async def test_user_choice_structured_questions_keep_all_options_and_submit_answers(self) -> None:
+        payload = json.dumps(
+            {
+                "question": "三问",
+                "questions": [
+                    {
+                        "header": "口径",
+                        "question": "行业还是个股？",
+                        "options": ["行业", "个股"],
+                    },
+                    {
+                        "header": "周期",
+                        "question": "选哪些周期？",
+                        "options": ["日线", "周线", "月线"],
+                        "multi_select": True,
+                    },
+                    {
+                        "header": "范围",
+                        "question": "包含哪些板块？",
+                        "options": ["主板", "创业板"],
+                        "multi_select": True,
+                    },
+                ],
+            },
+            ensure_ascii=False,
+        )
+        service = _FakeService(
+            read=_session_read(decisions=(_decision("d-1", kind="user_choice", question_payload=payload),))
+        )
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        decision = vm.state.decisions[0]
+
+        assert decision.answerable is True
+        assert [question.header for question in decision.questions] == ["口径", "周期", "范围"]
+        assert decision.questions[1].options == ("日线", "周线", "月线")
+        assert decision.questions[2].options == ("主板", "创业板")
+
+        vm.set_decision_option("d-1", "口径", "个股")
+        vm.set_decision_option("d-1", "周期", "日线")
+        vm.set_decision_option("d-1", "周期", "月线")
+        vm.set_decision_option("d-1", "范围", "创业板")
+        await vm.submit_answer("d-1", execution_id="e-1", round_id="r-1")
+
+        assert len(service.answer_calls) == 1
+        assert json.loads(service.answer_calls[0].answer_payload) == {
+            "answers": [
+                {"header": "口径", "selected": ["个股"]},
+                {"header": "周期", "selected": ["日线", "月线"]},
+                {"header": "范围", "selected": ["创业板"]},
+            ]
+        }
+
+    @pytest.mark.asyncio
     async def test_submit_without_round_skips_delivery_and_hints_next_turn(self) -> None:
         """派发前澄清答复没有可投递轮次：保存即完成，明确提示下一轮带上。"""
 

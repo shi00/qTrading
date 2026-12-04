@@ -2629,7 +2629,7 @@ CLARIFICATION_ANSWER_SCHEMA: Final[CanonicalJson] = json_doc(
 
 @dataclass(frozen=True, slots=True)
 class LeafQuestionSpec:
-    """叶内追问的单题结构化规格（人答侧按题渲染单选/多选/自定义文本）。
+    """澄清追问的单题结构化规格（叶内追问与主回合澄清共用；人答侧逐题渲染单选/多选/自定义文本）。
 
     ``options`` 为空表示该题只接受自由文本；``multi_select=False`` 时最多选一项。
     字段与原生 ``AskUser`` 的 ``Question`` 对齐（header/question/options/multi_select）。
@@ -2642,7 +2642,7 @@ class LeafQuestionSpec:
 
 
 def parse_leaf_questions(payload: object) -> tuple[LeafQuestionSpec, ...]:
-    """从 ``question_payload`` 提取叶内逐题规格（坏项跳过，不补默认，R21）。
+    """从 ``question_payload`` 提取澄清逐题规格（坏项跳过，不补默认，R21）。
 
     仅接受非空 ``header``/``question`` 文本；选项仅取非空文本；``multi_select``
     仅接受 ``bool``。缺失、结构不合法或不可解释即返回空元组（不回填伪造题目）。
@@ -2714,9 +2714,10 @@ class SaveClarificationDecisionRequest:
     """澄清决定保存输入（派发前提问；``round_id`` 尚无）。
 
     ``question_text`` / ``options`` / ``impact`` 组成用户可读问题载荷（选项可为
-    空集，不伪造候选）；``expires_at`` 必须给出有界人答窗口（``None`` 等同
-    「永久可答」，DAO 以 ``INPUT_INVALID`` 拒绝）。决定身份由 DAO 按
-    ``(user_scope, execution_id, node_id, question digest)`` 稳定派生。
+    空集，不伪造候选）；``questions`` 保留原生 ``AskUser`` 的逐题结构（多问题
+    场景不丢候选），空元组表示仅兼容单文本作答。``expires_at`` 必须给出有界人答
+    窗口（``None`` 等同「永久可答」，DAO 以 ``INPUT_INVALID`` 拒绝）。决定身份由
+    DAO 按 ``(user_scope, execution_id, node_id, question digest)`` 稳定派生。
     """
 
     user_scope: str
@@ -2727,6 +2728,8 @@ class SaveClarificationDecisionRequest:
     options: tuple[str, ...]
     impact: str
     expires_at: str
+    #: 原生 ``AskUser`` 的逐题规格（多问题时保留每题候选；空元组仅文本兼容）。
+    questions: tuple[LeafQuestionSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
