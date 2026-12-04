@@ -40,6 +40,8 @@ from pydantic_ai.exceptions import (
     RunTimedOut,
 )
 from pydantic_ai.messages import (
+    CompactionEndEvent,
+    CompactionStartEvent,
     FinalResultEvent,
     FunctionToolCallEvent,
     ModelResponse,
@@ -90,6 +92,7 @@ from utils.config.llm import (
 logger = logging.getLogger(__name__)
 
 __all__ = [
+    "DEEP_REVIEW_KEY",
     "LEAF_AGENT_NAME",
     "LEAF_ATTRIBUTION_UNAVAILABLE",
     "LEAF_BINDING_REVISION_STALE",
@@ -117,6 +120,7 @@ __all__ = [
     "LEAF_WRAPPED_UP_BY_LIMIT",
     "DaoLeafAttributionReader",
     "DaoLeafResultStore",
+    "FrozenDeepReviewProvider",
     "LeafAgentDeps",
     "LeafAttributionFacts",
     "LeafEventHandler",
@@ -124,6 +128,7 @@ __all__ = [
     "LeafStreamEvent",
     "RolePromptIdentity",
     "RolePromptReader",
+    "build_frozen_deep_review_provider",
     "build_leaf_agent_runner",
     "build_leaf_ask_user",
     "run_leaf_agent",
@@ -179,7 +184,14 @@ LEAF_QUESTION_IMPACT: Final[str] = (
 
 
 #: 叶模型回合公开事件的受治理类别（不含思考、工具参数、供应商载荷）。
-LeafStreamEventKind = Literal["text_delta", "tool_call", "finish", "reset"]
+LeafStreamEventKind = Literal[
+    "text_delta",
+    "tool_call",
+    "compaction_start",
+    "compaction_end",
+    "finish",
+    "reset",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +208,10 @@ class LeafStreamEvent:
     sequence: int
     text_delta: str | None = None
     tool_name: str | None = None
+    #: 压缩事件：原因码 + 压缩前消息数（缺失为 None，不填 0 冒充已知）。
+    compaction_reason: str | None = None
+    messages_before: int | None = None
+    tokens_before: int | None = None
     session_id: str | None = None
     execution_id: str | None = None
     node_id: str | None = None
@@ -223,6 +239,8 @@ RolePromptReader = Callable[[str], RolePromptIdentity]
 #: 受理冻结的 manifest 中角色 Prompt 引用/正文快照键（比较组取 ``shared`` 段）。
 _ROLE_PROMPT_REFS_KEY: Final = "role_prompt_refs"
 _ROLE_PROMPT_SNAPSHOTS_KEY: Final = "role_prompt_snapshots"
+#: 深度复核开关在冻结 manifest 中的共享段键（与受理侧写入键一致；缺省 = 未开启）。
+DEEP_REVIEW_KEY: Final[str] = "deep_review"
 
 
 @dataclass(frozen=True, slots=True)
@@ -340,6 +358,59 @@ def build_frozen_role_prompt_provider(
         if definition is None:
             raise AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "custom role definition missing", role_key)
         return _read_saved_role_prompt(role_key, definition=definition, expected_version=ref.version)
+
+    return _provide
+
+
+#: 冻结深度复核开关提供者：只读受理时冻结的 manifest，返回是否多一轮自查。
+FrozenDeepReviewProvider = Callable[["LeafExecutionContext", "LeafAttributionFacts"], Awaitable[bool]]
+
+
+def _frozen_deep_review(manifest_payload: str) -> bool:
+    """从冻结 manifest 解析深度复核开关。
+
+    缺省键 = 未开启（旧 manifest 向后兼容）；显式 ``true`` 才开启；非布尔值视为
+    不可核验，按未开启处理并记录类型（fail-closed：不因损坏载荷多花一轮费用）。
+    """
+
+    try:
+        manifest = decode_json_doc(manifest_payload)
+    except Exception:  # 非规范字节按不可用处理，不猜语义（R21）
+        logger.warning("[LeafAgent] frozen manifest unreadable for deep review; treating as disabled")
+        return False
+    if not isinstance(manifest, Mapping):
+        logger.warning("[LeafAgent] frozen manifest not an object for deep review; treating as disabled")
+        return False
+    value = _manifest_section(manifest).get(DEEP_REVIEW_KEY)
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        logger.warning("[LeafAgent] frozen deep review flag is not a bool; treating as disabled")
+        return False
+    return value
+
+
+def build_frozen_deep_review_provider(dao: Any | None) -> FrozenDeepReviewProvider:
+    """生产冻结深度复核来源：只读受理时冻结的权威 manifest（不读运行期设置冒充）。
+
+    读取失败由 :func:`run_leaf_agent` 收敛为「未开启」并告警；生产路径上角色
+    Prompt 同一 manifest 不可读也会显式失败，故不会以默认设置继续。
+    """
+
+    async def _provide(context: LeafExecutionContext, facts: LeafAttributionFacts) -> bool:
+        source = _resolve_agent_dao(dao)
+        if source is None:
+            raise AgentServiceError(
+                AgentErrorCode.CONFIG_UNAVAILABLE, "frozen manifest source unavailable", context.node.role_key
+            )
+        manifest = await source.read_authoritative_manifest(
+            user_scope=facts.user_scope, execution_id=context.execution_id
+        )
+        if not isinstance(manifest, str) or not manifest:
+            raise AgentServiceError(
+                AgentErrorCode.CONFIG_UNAVAILABLE, "frozen manifest unavailable", context.node.role_key
+            )
+        return _frozen_deep_review(manifest)
 
     return _provide
 
@@ -584,6 +655,23 @@ def _leaf_stream_event(event: Any, sequence: int) -> LeafStreamEvent | None:
         return LeafStreamEvent(kind="text_delta", sequence=sequence, text_delta=event.delta.content_delta)
     if isinstance(event, FunctionToolCallEvent):
         return LeafStreamEvent(kind="tool_call", sequence=sequence, tool_name=event.part.tool_name)
+    if isinstance(event, CompactionStartEvent):
+        return LeafStreamEvent(
+            kind="compaction_start",
+            sequence=sequence,
+            compaction_reason=str(event.reason),
+            messages_before=event.messages_before,
+            tokens_before=event.tokens_before,
+        )
+    if isinstance(event, CompactionEndEvent):
+        record = event.record
+        return LeafStreamEvent(
+            kind="compaction_end",
+            sequence=sequence,
+            compaction_reason=str(record.reason),
+            messages_before=record.messages_before,
+            tokens_before=event.tokens_before,
+        )
     if isinstance(event, FinalResultEvent):
         return LeafStreamEvent(kind="finish", sequence=sequence)
     return None
@@ -851,6 +939,7 @@ async def run_leaf_agent(
     frozen_role_prompt_provider: FrozenRolePromptProvider | None = None,
     on_event: LeafEventHandler | None = None,
     deep_review: bool = False,
+    frozen_deep_review_provider: FrozenDeepReviewProvider | None = None,
     memory_services: Any | None = None,
 ) -> NodeOutcome:
     """执行一次叶 Agent 回合并保存成果；失败如实返回 ``failed``（R21）。
@@ -859,6 +948,8 @@ async def run_leaf_agent(
     在归属事实可知后构造 runtime，并走 Deferred 工具循环。``role_prompt_reader``
     与 ``frozen_role_prompt_provider`` 缺省时读设置页已保存的角色 Prompt
     （默认正文 + 追加），读不到即失败不放行；生产装配接线前者为受理冻结 manifest。
+    ``frozen_deep_review_provider`` 提供受理时冻结的深度复核开关，不可核验即按
+    未开启处理（不因损坏载荷额外外发自查回合）。
 
     期限：每个模型回合的 ``ModelSettings['timeout']`` 与 SDK 运行期限都取自绑定
     冻结绝对期限的剩余秒数（``require_leaf_turn_timeout``）；期限不可核验 / 已耗尽
@@ -952,6 +1043,22 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_BINDING_REVISION_STALE)
+
+    if frozen_deep_review_provider is not None:
+        # 深度复核开关随首问冻结：只认受理时写入的 manifest 值，不被运行期设置改写。
+        try:
+            deep_review = await frozen_deep_review_provider(context, facts)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # 不可核验时按未开启处理（fail-closed：不因损坏载荷多外发一轮自查）。
+            logger.warning(
+                "[LeafAgent] frozen deep review unavailable, treating as disabled: %s (execution=%s node=%s)",
+                type(e).__name__,
+                context.execution_id,
+                context.node.node_id,
+            )
+            deep_review = False
 
     try:
         parent_artifact_refs, predecessor_summaries = await _read_predecessor_artifacts(dao, context, facts)
@@ -1327,6 +1434,7 @@ def build_leaf_agent_runner(
             role_prompt_reader=role_prompt_reader,
             frozen_role_prompt_provider=frozen_provider,
             on_event=on_event,
+            frozen_deep_review_provider=build_frozen_deep_review_provider(resolved),
             memory_services=memory_services,
         )
 

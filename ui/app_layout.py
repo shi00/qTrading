@@ -1599,6 +1599,7 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
                 on_select_session_model=_select_session_model,
                 on_clear_session_model=_clear_session_model,
                 on_select_role=research_vm.select_role,
+                on_toggle_deep_review=research_vm.toggle_deep_review,
                 on_add_materials=_pick_materials,
                 on_remove_material=_remove_material,
                 on_select_material_target=research_vm.select_materials_target,

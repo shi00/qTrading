@@ -1611,6 +1611,7 @@ class _FakeIntake:
         self.plan_calls: list[tuple[Any, str, int]] = []
         self.revise_calls: list[tuple[str | None, str | None]] = []
         self.model_connection_calls: list[str | None] = []
+        self.deep_review_calls: list[bool] = []
 
     async def start_question(
         self,
@@ -1623,10 +1624,12 @@ class _FakeIntake:
         role_prompt_refs: Any = (),
         skill_refs: Any = (),
         mcp_selection: tuple[Any, ...] = (),
+        deep_review: bool = False,
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
     ) -> Any:
+        self.deep_review_calls.append(deep_review)
         self.question_calls.append((text, mode, session_id, expected_revision, mcp_selection))
         self.revise_calls.append((revise_source_message_id, revise_causal_cutoff_message_id))
         self.model_connection_calls.append(model_connection_id)
@@ -1684,6 +1687,22 @@ class TestComposer:
         assert vm.state.composer_text == ""
         assert vm.state.composer_pending is False
         assert vm.state.last_dispatch_reason == DispatchReasonView(code="mode_research_disabled")
+
+    @pytest.mark.asyncio
+    async def test_deep_review_toggle_is_frozen_with_first_question(self) -> None:
+        intake = _FakeIntake(
+            dispatch=SimpleNamespace(submitted=False, reason_code="mode_research_disabled", reason_params=())
+        )
+        vm = ResearchObserverViewModel(_FakeService(), intake=intake)
+        vm.set_composer_text("研究银行股")
+        vm.set_composer_mode("discuss")
+
+        vm.toggle_deep_review()
+        await vm.send_first_question()
+
+        assert intake.deep_review_calls == [True]
+        assert vm.state.deep_review_enabled is True
+        assert vm.state.deep_review_frozen is True
 
     @pytest.mark.asyncio
     async def test_default_closed_dispatch_reason_is_explainable(self) -> None:

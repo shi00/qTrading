@@ -159,6 +159,18 @@ def test_base_manifest_freezes_builtin_role_prompt_snapshot() -> None:
     assert manifest["role_prompt_snapshots"] == [{"role_id": "main", "version": "v-1", "text": "冻结正文"}]
 
 
+def test_base_manifest_deep_review_frozen_only_when_enabled() -> None:
+    intake = object.__new__(MainTurnIntake)
+
+    enabled = json.loads(
+        intake._base_manifest(text="研究问题", mode=Mode.EXECUTE, purpose=Purpose.CONCEPT, deep_review=True)
+    )
+    disabled = json.loads(intake._base_manifest(text="研究问题", mode=Mode.EXECUTE, purpose=Purpose.CONCEPT))
+
+    assert enabled["deep_review"] is True
+    assert "deep_review" not in disabled
+
+
 def test_capture_role_prompt_snapshot_only_builtin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("utils.config.llm.read_research_role_prompt", lambda role_key: (f"正文-{role_key}", "v-1"))
 

@@ -191,6 +191,7 @@ class _RecordingIntake:
         role_prompt_refs: Any = (),
         skill_refs: Any = (),
         mcp_selection: Any = (),
+        deep_review: bool = False,
         model_connection_id: str | None = None,
     ) -> Any:
         self.calls.append(
@@ -201,6 +202,7 @@ class _RecordingIntake:
                 "expected_revision": expected_revision,
                 "role_prompt_refs": tuple(role_prompt_refs),
                 "mcp_selection": tuple(mcp_selection),
+                "deep_review": deep_review,
                 "model_connection_id": model_connection_id,
             }
         )
@@ -462,6 +464,7 @@ class TestFirstQuestionPassesSessionModel:
                 "expected_revision": 0,
                 "role_prompt_refs": (),
                 "mcp_selection": (),
+                "deep_review": False,
                 "model_connection_id": "conn-a",
             }
         ]

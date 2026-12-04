@@ -303,6 +303,7 @@ class MainTurnIntakePort(Protocol):
         role_prompt_refs: Sequence[tuple[str, str]] = (),
         skill_refs: Sequence[tuple[str, str]] = (),
         mcp_selection: tuple[MCPServiceIdentity, ...] = (),
+        deep_review: bool = False,
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
@@ -1118,6 +1119,11 @@ class ResearchObserverState:
     stream_synthetic_visible: bool = False
     #: 当前正在调用的工具名（F-02 仅展示；工具返回/回合结束即清空，不伪造调用事实）。
     stream_tool_name: str | None = None
+    #: 上下文压缩展示（仅临时通道，不落库）：``compaction_start``/``compaction_end``
+    #: + 原因码 + 压缩前消息数（缺失保持 None，不填 0 冒充已知）。
+    stream_compaction_kind: str | None = None
+    stream_compaction_reason: str | None = None
+    stream_compaction_messages_before: int | None = None
     #: 返焦/重连权威核对水位（0 表示尚未核对）；持久事件为权威，内存增量不得替代。
     authoritative_seq: int = 0
     last_catch_up_error_code: str | None = None
@@ -1193,10 +1199,13 @@ class ResearchObserverState:
     #: 用户是否显式选择过模型（自动默认不写会话键；仅显式选择随首问落键）。
     model_selection_explicit: bool = False
     role_selection: str | None = None
+    #: 深度复核（+1 轮自查）开关：仅随首问冻结，不静默继承上一次选择。
+    deep_review_enabled: bool = False
     #: 已随首问冻结的选择（首问成功后记录；同会话内不再静默改写）。
     model_selection_frozen: str | None = None
     role_selection_frozen: str | None = None
     skill_selection_frozen: tuple[tuple[str, str], ...] = ()
+    deep_review_frozen: bool = False
     budget: BudgetEstimate | None = None
     usage_round: CostUsageView | None = None
     usage_cumulative: CostUsageView | None = None
@@ -4025,6 +4034,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             model_selection_frozen=None,
             model_selection_explicit=False,
             role_selection_frozen=None,
+            deep_review_frozen=False,
             # 会话级模型选择随会话消失，避免旧会话残影（R21）。
             session_model_connection_id=None,
             session_model_source_key=SESSION_MODEL_SOURCE_DEFAULT,
@@ -4034,6 +4044,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             stream_text="",
             stream_synthetic_visible=False,
             stream_tool_name=None,
+            stream_compaction_kind=None,
+            stream_compaction_reason=None,
+            stream_compaction_messages_before=None,
             authoritative_seq=0,
             last_catch_up_error_code=None,
             progress=_UNKNOWN_PROGRESS,
@@ -4257,6 +4270,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             stream_text="",
             stream_synthetic_visible=False,
             stream_tool_name=None,
+            stream_compaction_kind=None,
+            stream_compaction_reason=None,
+            stream_compaction_messages_before=None,
             progress=_progress_summary(
                 session_known=True,
                 executions=self._raw_executions,
@@ -4452,6 +4468,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             stream_text="",
             stream_synthetic_visible=False,
             stream_tool_name=None,
+            stream_compaction_kind=None,
+            stream_compaction_reason=None,
+            stream_compaction_messages_before=None,
             **self._progress_changes(streaming=False),
         )
 
@@ -4602,6 +4621,23 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 elif kind in ("tool_result", "finish"):
                     tool_name = None
                     tool_changed = True
+                    if kind == "finish" and self._state.stream_compaction_kind is not None:
+                        # 压缩提示属临时通道：回合结束即收起，避免「正在整理」常驻误导。
+                        self._set_state(
+                            stream_compaction_kind=None,
+                            stream_compaction_reason=None,
+                            stream_compaction_messages_before=None,
+                        )
+                elif kind in ("compaction_start", "compaction_end"):
+                    reason = getattr(event, "compaction_reason", None)
+                    messages_before = getattr(event, "messages_before", None)
+                    self._set_state(
+                        stream_compaction_kind=kind,
+                        stream_compaction_reason=reason if isinstance(reason, str) else None,
+                        stream_compaction_messages_before=messages_before
+                        if isinstance(messages_before, int) and not isinstance(messages_before, bool)
+                        else None,
+                    )
                 if (buffer or tool_changed) and flush_handle is None:
                     flush_handle = loop.call_later(_STREAM_FLUSH_SECONDS, _flush)
         except asyncio.CancelledError:
@@ -5600,6 +5636,13 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             skill_selection=selected,
         )
 
+    def toggle_deep_review(self) -> None:
+        """切换本次首问的深度复核开关（纯状态；随首问冻结进 manifest）。"""
+
+        if self._state.composer_pending:
+            return
+        self._set_state(deep_review_enabled=not self._state.deep_review_enabled)
+
     def toggle_role_skill(self, skill_id: str, version: str) -> None:
         """勾选/取消本次允许的 Skill：只接受当前角色已授权选项（不越权手选）。"""
 
@@ -6118,6 +6161,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 role_prompt_refs=role_refs,
                 skill_refs=skill_refs,
                 mcp_selection=selection,
+                deep_review=self._state.deep_review_enabled,
                 model_connection_id=preferred,
             )
         except asyncio.CancelledError:
@@ -6138,6 +6182,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             "model_selection_frozen": self._state.model_selection,
             "role_selection_frozen": self._state.role_selection,
             "skill_selection_frozen": skill_refs,
+            "deep_review_frozen": self._state.deep_review_enabled,
         }
         if main_turn is None:
             changes["last_dispatch_reason"] = self._dispatch_reason(result)

@@ -90,6 +90,10 @@ class SessionStreamEvent:
     sequence: int = 0
     text_delta: str | None = None
     tool_name: str | None = None
+    #: 压缩事件：原因码 + 压缩前消息数/上下文大小（缺失为 None，不填 0 冒充已知）。
+    compaction_reason: str | None = None
+    messages_before: int | None = None
+    tokens_before: int | None = None
     session_id: str | None = None
     execution_id: str | None = None
     node_id: str | None = None
@@ -280,9 +284,20 @@ def _map_sdk_event(event: object) -> SessionStreamEvent | None:
         tool_name = getattr(event.part, "tool_name", None)
         return SessionStreamEvent(kind="tool_result", tool_name=tool_name if isinstance(tool_name, str) else None)
     if isinstance(event, CompactionStartEvent):
-        return SessionStreamEvent(kind="compaction_start")
+        return SessionStreamEvent(
+            kind="compaction_start",
+            compaction_reason=str(event.reason),
+            messages_before=event.messages_before,
+            tokens_before=event.tokens_before,
+        )
     if isinstance(event, CompactionEndEvent):
-        return SessionStreamEvent(kind="compaction_end")
+        record = event.record
+        return SessionStreamEvent(
+            kind="compaction_end",
+            compaction_reason=str(record.reason),
+            messages_before=record.messages_before,
+            tokens_before=event.tokens_before,
+        )
     if isinstance(event, FinalResultEvent):
         return SessionStreamEvent(kind="finish")
     return None
@@ -356,12 +371,20 @@ def session_event_from_stream(event: object) -> SessionStreamEvent | None:
         return None
     text = getattr(event, "text_delta", None)
     tool_name = getattr(event, "tool_name", None)
+    reason = getattr(event, "compaction_reason", None)
+    messages_before = getattr(event, "messages_before", None)
+    tokens_before = getattr(event, "tokens_before", None)
     execution_id = getattr(event, "execution_id", None)
     node_id = getattr(event, "node_id", None)
     return SessionStreamEvent(
         kind=cast(SessionStreamEventKind, kind),
         text_delta=text if isinstance(text, str) else None,
         tool_name=tool_name if isinstance(tool_name, str) else None,
+        compaction_reason=reason if isinstance(reason, str) else None,
+        messages_before=messages_before
+        if isinstance(messages_before, int) and not isinstance(messages_before, bool)
+        else None,
+        tokens_before=tokens_before if isinstance(tokens_before, int) and not isinstance(tokens_before, bool) else None,
         execution_id=execution_id if isinstance(execution_id, str) else None,
         node_id=node_id if isinstance(node_id, str) else None,
         source="leaf",

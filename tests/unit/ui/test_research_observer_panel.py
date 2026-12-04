@@ -45,7 +45,9 @@ from ui.viewmodels.research_observer_view_model import (
 from ui.views.research_observer_artifacts import build_comparison_entry
 from ui.views.research_observer_composer import (
     build_answer_preview as _build_answer_preview,
+    build_compaction_notice,
     build_composer as _build_composer,
+    build_composer_dock,
     build_plan_preview as _build_plan_preview,
     dispatch_reason_text,
 )
@@ -1552,4 +1554,93 @@ def test_top_bar_has_session_dropdown_and_progress_capsule() -> None:
     )
     assert any(
         isinstance(control, ft.Text) and control.key == "agent_research_session_title" for control in _walk(top_bar)
+    )
+
+
+def test_compaction_notice_renders_reason_and_counts() -> None:
+    state = ResearchObserverState(
+        stream_compaction_kind="compaction_start",
+        stream_compaction_reason="threshold",
+        stream_compaction_messages_before=12,
+    )
+
+    control = build_compaction_notice(state)
+
+    assert isinstance(control, ft.Text)
+    expected = I18n.get("agent_research_compaction_started_fmt").format(
+        reason=I18n.get("agent_research_compaction_reason_threshold"), messages="12"
+    )
+    assert control.value == expected
+
+
+def test_compaction_notice_unknown_reason_and_missing_count_uses_unknown() -> None:
+    state = ResearchObserverState(
+        stream_compaction_kind="compaction_start",
+        stream_compaction_reason="oops",
+        stream_compaction_messages_before=None,
+    )
+
+    control = build_compaction_notice(state)
+
+    assert isinstance(control, ft.Text)
+    expected = I18n.get("agent_research_compaction_started_fmt").format(
+        reason=I18n.get("agent_research_compaction_reason_unknown"),
+        messages=I18n.get("model_usage_unknown"),
+    )
+    assert control.value == expected
+
+
+def test_compaction_notice_finished_and_absent() -> None:
+    assert build_compaction_notice(ResearchObserverState()) is None
+
+    control = build_compaction_notice(
+        ResearchObserverState(
+            stream_compaction_kind="compaction_end",
+            stream_compaction_messages_before=3,
+        )
+    )
+
+    assert isinstance(control, ft.Text)
+    assert control.value == I18n.get("agent_research_compaction_finished_fmt").format(messages="3")
+
+
+def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
+    toggled: list[bool] = []
+    state = ResearchObserverState(available=True, composer_available=True)
+
+    control = build_composer_dock(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+        on_toggle_deep_review=lambda: toggled.append(True),
+        options_expanded=True,
+    )
+
+    checkbox = next(item for item in _walk(control) if isinstance(item, ft.Checkbox))
+    assert checkbox.key == "agent_research_deep_review_toggle"
+    assert checkbox.value is False
+    assert checkbox.label == I18n.get("agent_research_deep_review_toggle")
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_deep_review_hint")
+        for item in _walk(control)
+    )
+    cast(Any, checkbox.on_change)(None)
+    assert toggled == [True]
+
+
+def test_composer_dock_shows_frozen_deep_review_hint() -> None:
+    state = ResearchObserverState(available=True, composer_available=True, deep_review_frozen=True)
+
+    control = build_composer_dock(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+        options_expanded=True,
+    )
+
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_deep_review_frozen")
+        for item in _walk(control)
     )

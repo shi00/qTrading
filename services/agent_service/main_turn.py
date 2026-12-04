@@ -130,6 +130,8 @@ PLAN_REFERENCE_KEY: Final[str] = "plan_ref"
 PLAN_SOURCE_KEY: Final[str] = "plan_source"
 #: 自动规划来源取值（仅执行模式首问冻结；其余入口仍只认显式 ``plan_ref``）。
 PLAN_SOURCE_AUTO: Final[str] = "auto"
+#: 深度复核开关在冻结 manifest 中的共享段键（仅显式开启时写入；缺省表示未开启）。
+DEEP_REVIEW_KEY: Final[str] = "deep_review"
 
 _PLAN_REFERENCE_KEYS: Final[frozenset[str]] = frozenset({"execution_id", "plan_revision"})
 
@@ -980,6 +982,7 @@ class MainTurnIntake:
         role_prompt_refs: Sequence[tuple[str, str]] = (),
         skill_refs: Sequence[tuple[str, str]] = (),
         mcp_selection: Sequence[MCPServiceIdentity] = (),
+        deep_review: bool = False,
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
@@ -994,6 +997,9 @@ class MainTurnIntake:
         切换因果头（不覆盖原消息历史）；缺省表示普通新问题。主回合请求在受理前
         冻结本会话前序公开消息（分支/修订按因果截点截断）作为 ``message_history``；
         读取失败原样传播（含 ``CancelledError``，R2），不以「无历史」掩盖不可得（R21）。
+
+        ``deep_review`` 为本次显式手选的深度复核开关，随同一 manifest 冻结；缺省
+        （``False``）不加一轮自查，叶侧据冻结值挂 ``RefineOutput``，不猜用户意图。
 
         ``model_connection_id`` 为本次显式模型选择：非 ``None`` 时先写入会话键
         （未注入会话模型存储即显式失败，不静默丢弃用户选择）；``None`` 时读该
@@ -1050,6 +1056,7 @@ class MainTurnIntake:
             role_prompt_snapshots=role_prompt_snapshots,
             skill_refs=skill_refs,
             mcp_selection=mcp_selection,
+            deep_review=deep_review,
         )
         # 受理前冻结前序公开历史：新会话必为空；修订/分支由端口按因果截点投影。
         history_messages: tuple[ModelMessage, ...] = ()
@@ -1540,6 +1547,7 @@ class MainTurnIntake:
         role_prompt_snapshots: Sequence[Mapping[str, str]] = (),
         skill_refs: Sequence[tuple[str, str]] = (),
         mcp_selection: Sequence[MCPServiceIdentity] = (),
+        deep_review: bool = False,
     ) -> CanonicalJson:
         """首问冻结 manifest（仅写入调用方显式手选集合；能力来源据此 fail-closed）。
 
@@ -1550,6 +1558,8 @@ class MainTurnIntake:
         按服务身份排序冻结并写入规范摘要 ``mcp_scope_digest``，供能力策略派生
         ``mcp_scope:<digest>``。``role_prompt_snapshots`` 为受理时捕获的内置角色
         正文快照（版本 + 正文），叶执行据此还原受理时 Prompt，不读改后的设置值。
+        ``deep_review`` 仅显式开启时写入共享段（缺省不写 = 未开启），叶按冻结值
+        决定是否多一轮自查，不把「未选择」猜测为开启。
         """
 
         selected = {identity.stable_key(): identity for identity in mcp_selection}
@@ -1578,6 +1588,8 @@ class MainTurnIntake:
             "mcp_scope_digest": digest,
             "output_requirements": {},
         }
+        if deep_review:
+            manifest[DEEP_REVIEW_KEY] = True
         if role_prompt_snapshots:
             manifest["role_prompt_snapshots"] = [
                 {"role_id": item["role_id"], "version": item["version"], "text": item["text"]}
