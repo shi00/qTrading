@@ -464,13 +464,23 @@ def _build_body(
     """观察层三段式主体：顶部固定条 / 中部 expand 主区三 Tab / 底部固定 Composer。"""
 
     if not state.available:
+        # 不可用时仍渲染顶部固定条：标题/关闭/刷新必须常驻，否则入口点开后
+        # 用户与 E2E 都看不到「研究观察」，等同面板未打开。
         return ft.Column(
             [
+                _build_top_bar(
+                    state,
+                    on_open_session=on_open_session,
+                    on_refresh=on_refresh,
+                    on_close=on_close,
+                    progress_expanded=progress_expanded,
+                    on_toggle_progress=on_toggle_progress,
+                ),
                 ft.Text(
                     I18n.get(state.unavailable_reason_key),
                     size=AppStyles.FONT_SIZE_CAPTION,
                     color=AppColors.TEXT_HINT,
-                )
+                ),
             ],
             spacing=AppStyles.SPACING_SM,
             expand=True,
