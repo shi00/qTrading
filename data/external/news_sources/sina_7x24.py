@@ -78,6 +78,8 @@ _INDEX_PATTERNS = (
     re.compile(r"^sz399\d{3}$"),  # 深证指数系列（sz399006 创业板指 / sz399417 新能源车）
     re.compile(r"^bj899\d{3}$"),  # 北证指数系列（bj899050 北证50）
 )
+# D03-10：create_time 允许可选的 1~3 位毫秒后缀（部分条目返回 `.000`），解析时截取前 19 位。
+_CREATE_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,3})?$")
 
 
 def build_feed_params(
@@ -196,14 +198,15 @@ def parse_publish_time(raw: object) -> datetime.datetime | None:
     """``create_time``（``YYYY-MM-DD HH:MM:SS``，北京时间）→ UTC tz-naive。
 
     口径与 ``news_fetcher._parse_news_time`` 一致：无时区文本按 CST 归属后转 UTC 去 tzinfo；
-    长度不在 19~23 位或格式不符返回 ``None``（调用方按缺失时间处理）。
+    支持可选的 1~3 位毫秒后缀，格式不符返回 ``None``（调用方按缺失时间处理）。
     """
     text = str(raw).strip() if raw is not None else ""
-    if len(text) < 19 or len(text) > 23:
+    # D03-10：先按正则校验整体格式（含可选毫秒），再截取秒级前缀解析；带毫秒不得整条丢弃。
+    if not _CREATE_TIME_RE.match(text):
         return None
     try:
         # create_time 为北京时间文本、无时区字面量；下方 to_utc_for_db 按 CST 归属
-        parsed = datetime.datetime.strptime(text, "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007  CST 本地时间文本无时区字面量
+        parsed = datetime.datetime.strptime(text[:19], "%Y-%m-%d %H:%M:%S")  # noqa: DTZ007  CST 本地时间文本无时区字面量
     except ValueError:
         return None
     return to_utc_for_db(parsed)

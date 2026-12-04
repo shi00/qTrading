@@ -189,7 +189,26 @@ def test_parse_publish_time_cst_to_utc_naive():
     assert result is not None and result.tzinfo is None
 
 
-@pytest.mark.parametrize("raw", [None, "", "2026-10-08", "2026/10/08 19:22:23", "not-a-time", 20261008])
+def test_parse_publish_time_with_milliseconds():
+    # D03-10：带毫秒后缀仍按秒级前缀解析为 UTC naive，不得整条丢弃。
+    result = sina_7x24.parse_publish_time("2026-04-01 09:30:00.123")
+    assert result == datetime.datetime(2026, 4, 1, 1, 30, 0)  # noqa: DTZ001 - 期望为 UTC naive 字面量
+    assert result is not None and result.tzinfo is None
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        None,
+        "",
+        "2026-10-08",
+        "2026/10/08 19:22:23",
+        "not-a-time",
+        20261008,
+        "2026-10-08 19:22:23.",
+        "2026-10-08 19:22:23.1234",
+    ],
+)
 def test_parse_publish_time_invalid_returns_none(raw):
     assert sina_7x24.parse_publish_time(raw) is None
 

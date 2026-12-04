@@ -93,6 +93,8 @@ _SINA_FETCH_SYNC = "data.external.news_sources.sina_stock.fetch_page_sync"
 _SINA_7X24_FETCH = "data.external.news_sources.sina_7x24.fetch_page"
 _SINA_7X24_PARSE = "data.external.news_sources.sina_7x24.parse_feed_payload"
 _S7X24_FALLBACK = "data.external.news_fetcher._fetch_sina_7x24_fallback"
+# D03-10：合法空 feed 包络（区别于 HTTP 200 拦截页 / 错误 JSON），供成功路径用例复用。
+_S7X24_VALID_PAYLOAD = {"result": {"data": {"feed": {"list": []}}}}
 
 
 def _sina_html_row(date_s: str, time_s: str, url: str, title: str) -> str:
@@ -901,6 +903,56 @@ class TestGetUsMajorMoves:
 
         result = await NewsFetcher.get_us_major_moves()
         assert isinstance(result, str)
+
+
+class TestGetUsMajorMovesRetryRobustness:
+    """D03-10：HTTP 5xx / 非法 JSONP 必须重试；合法空列表不重试。"""
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_http_500_retries_three_times(self, mock_client):
+        """HTTP 500 经 raise_for_status 抛错 → MAX_RETRIES=3 次重试，最终返回不可用。"""
+        mock_resp = MagicMock()
+        mock_resp.text = 'IO({"data": []});'  # 文本本身合法：未走 raise_for_status 时会被误当成空数据
+        request = httpx.Request("GET", "https://stock.finance.sina.com.cn/usstock/api/jsonp.php/IO/x")
+        mock_resp.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "500", request=request, response=httpx.Response(500, request=request)
+        )
+        _wire_http_get(mock_client, mock_resp)
+
+        with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock):
+            result = await NewsFetcher.get_us_major_moves()
+
+        assert "unavailable" in result
+        assert mock_client.return_value.get.await_count == 3
+        assert mock_resp.raise_for_status.call_count == 3
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_invalid_jsonp_structure_retries_three_times(self, mock_client):
+        """JSONP 包络缺失 → 返回 None 触发重试，不得伪装成合法空数据。"""
+        mock_resp = MagicMock()
+        mock_resp.text = "no jsonp structure here"
+        _wire_http_get(mock_client, mock_resp)
+
+        with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock):
+            result = await NewsFetcher.get_us_major_moves()
+
+        assert "unavailable" in result
+        assert mock_client.return_value.get.await_count == 3
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_legal_empty_list_does_not_retry(self, mock_client):
+        """合法空列表是成功响应（不重试），仅按现有契约返回不可用文案。"""
+        mock_resp = MagicMock()
+        mock_resp.text = 'IO({"data": []});'
+        _wire_http_get(mock_client, mock_resp)
+
+        result = await NewsFetcher.get_us_major_moves()
+
+        assert "unavailable" in result
+        assert mock_client.return_value.get.await_count == 1
 
 
 class TestUsMajorMovesUnknownChange:
@@ -2183,7 +2235,7 @@ class TestSina7x24Fallback:
     async def test_success_maps_source_time_and_title_code(self, mock_fetch, mock_parse):
         """成功映射：title/content 同 rich_text、time 为 CST 文本、source=sina_7x24、计数清零。"""
         nf_mod._S7X24_CONSECUTIVE_FAILURES = 2
-        mock_fetch.return_value = {}
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         # 2024-06-14 02:00 UTC == CST 10:00；时间降序排列（与 CLS 主源一致）
         utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
         mock_parse.return_value = (
@@ -2203,7 +2255,7 @@ class TestSina7x24Fallback:
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
     async def test_empty_text_maps_no_title_code(self, mock_fetch, mock_parse):
         """rich_text 为空 → title_code 业务码 "no_title"（data 层不感知 locale）。"""
-        mock_fetch.return_value = {}
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
         mock_parse.return_value = (_s7x24_docs([("", utc)]), {})
         result = await nf_mod._fetch_sina_7x24_fallback(limit=5)
@@ -2215,7 +2267,7 @@ class TestSina7x24Fallback:
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
     async def test_publish_time_none_is_skipped_with_warning(self, mock_fetch, mock_parse, caplog):
         """publish_time 缺失 → 条目排除并告警，不得伪造成当前时间（NI-F01）。"""
-        mock_fetch.return_value = {}
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         mock_parse.return_value = (_s7x24_docs([("无时间戳", None)]), {})
         with caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"):
             result = await nf_mod._fetch_sina_7x24_fallback(limit=5)
@@ -2227,7 +2279,7 @@ class TestSina7x24Fallback:
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
     async def test_mixed_missing_time_only_valid_kept_and_source_id_passthrough(self, mock_fetch, mock_parse, caplog):
         """混合批次：仅保留时间可用条目，并透传稳定 source_id（不参与当前 hash 身份）。"""
-        mock_fetch.return_value = {}
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
         mock_parse.return_value = (_s7x24_docs([("坏时间", None), ("好时间", utc)]), {})
         with caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"):
@@ -2240,11 +2292,38 @@ class TestSina7x24Fallback:
     @patch(_SINA_7X24_PARSE)
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
     async def test_limit_truncates(self, mock_fetch, mock_parse):
-        mock_fetch.return_value = {}
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
         mock_parse.return_value = (_s7x24_docs([(f"新闻{i}", utc) for i in range(10)]), {})
         result = await nf_mod._fetch_sina_7x24_fallback(limit=3)
         assert len(result) == 3
+
+    @pytest.mark.asyncio
+    @patch(_SINA_7X24_PARSE)
+    @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
+    async def test_invalid_envelope_increments_failure_count(self, mock_fetch, mock_parse):
+        """D03-10：HTTP 200 拦截页（缺 result.data.feed 包络）走异常路径，失败计数递增不归零。"""
+        nf_mod._S7X24_CONSECUTIVE_FAILURES = 2
+        mock_fetch.return_value = {"result": {"data": {}}}  # 缺 feed 层：拦截页 / 错误 JSON
+        mock_parse.return_value = ([], {})
+
+        result = await nf_mod._fetch_sina_7x24_fallback(limit=5)
+
+        assert result == []
+        assert nf_mod._S7X24_CONSECUTIVE_FAILURES == 3
+        mock_parse.assert_not_called()
+
+    @pytest.mark.asyncio
+    @patch(_SINA_7X24_PARSE)
+    @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
+    async def test_legal_empty_envelope_resets_failure_count(self, mock_fetch, mock_parse):
+        """D03-10：合法空 feed（区间内真实无快讯）仍清零失败计数，不误触发熔断。"""
+        nf_mod._S7X24_CONSECUTIVE_FAILURES = 2
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
+        mock_parse.return_value = ([], {})
+
+        assert await nf_mod._fetch_sina_7x24_fallback(limit=5) == []
+        assert nf_mod._S7X24_CONSECUTIVE_FAILURES == 0
 
     @pytest.mark.asyncio
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock, side_effect=Exception("sina 7x24 down"))
@@ -2277,6 +2356,7 @@ class TestSina7x24Fallback:
         base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
         nf_mod._S7X24_CONSECUTIVE_FAILURES = 3
         nf_mod._S7X24_CIRCUIT_OPENED_AT = base_time.timestamp()
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
         mock_parse.return_value = (_s7x24_docs([("探活成功", utc)]), {})
 
@@ -2335,7 +2415,7 @@ class TestGlobalNewsHistoryPaging:
     async def test_fallback_passes_page_to_feed_request(self, mock_fetch, mock_parse):
         """分页参数透传到源 feed 请求（page_size 与 limit 一致）。"""
         nf_mod._S7X24_CONSECUTIVE_FAILURES = 0
-        mock_fetch.return_value = {}
+        mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
         mock_parse.return_value = (_s7x24_docs([("历史页", utc)]), {})
         result = await nf_mod._fetch_sina_7x24_fallback(limit=5, page=4)
@@ -2707,7 +2787,8 @@ class TestHttpxProxyKwargs:
     async def test_us_moves_uses_sina_host(self, mock_client):
         """新浪美股行情：host 判定用 stock.finance.sina.com.cn，kwargs 透传。"""
         mock_resp = MagicMock()
-        mock_resp.text = "__cb([]);"
+        # 合法 dict JSONP（data 为空列表）：避免结构非法触发重试，保持单次调用。
+        mock_resp.text = 'IO({"data": []});'
         _wire_http_get(mock_client, mock_resp)
         with patch(
             "utils.proxy_manager.ProxyManager.get_httpx_proxy_kwargs",

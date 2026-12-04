@@ -98,6 +98,19 @@ class TestParseNewsTime:
     def test_bad_format_returns_none(self):
         assert _parse_news_time("not-a-time") is None
 
+    def test_millisecond_suffix_parsed_to_utc_naive(self):
+        # D03-10：带毫秒后缀不得整条丢弃；截取秒级前缀后按 CST → UTC 转换。
+        dt = _parse_news_time("2026-04-01 09:30:00.123")
+        assert dt == datetime.datetime(2026, 4, 1, 1, 30, 0)  # noqa: DTZ001 - UTC naive 期望值
+        assert dt is not None and dt.tzinfo is None
+
+    @pytest.mark.parametrize(
+        "raw",
+        ["2026-04-01 09:30:00.", "2026-04-01 09:30:00.1234", "2026-04-01T09:30:00", "2026-04-01 09:30:00.abc"],
+    )
+    def test_malformed_suffix_returns_none(self, raw):
+        assert _parse_news_time(raw) is None
+
 
 # ---------- get_stock_news_documents 合并双源 ----------
 class TestGetStockNewsDocuments:
