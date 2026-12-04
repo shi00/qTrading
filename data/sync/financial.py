@@ -48,6 +48,12 @@ _CANCEL_CHECK_INTERVAL_SECONDS = 2.0
 # - last_sync_date 仅作遥测（最近尝试时间），不再作为增量窗口完成水位。
 _FINANCIAL_DISCLOSURE_CHECKPOINT_KEY = "financial_disclosure_checkpoint"
 _FINANCIAL_DISCLOSURE_PENDING_KEY = "financial_disclosure_pending"
+# D03-03: 披露清单拉取失败（`disclosure_failed`）的日期集合。
+# 这类日子当次 `day_targets` 可能为空，无法经 pending（(ts_code, period) 目标）持久化；
+# 若只留在内存 blocking_days，重启后会被后续成功日的 last_data_date 永久越过。这里以
+# 独立 app_state 键持久化，启动时并入待处理窗口，成功拉取清单后清除。该集合是重试
+# 工作列表（非水位），故用覆盖写而非 `set_app_state_max`；水位单调性由检查点保证。
+_FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY = "financial_disclosure_failed_days"
 # 无检查点（升级/新建）时选定的历史补抓窗口，避免沿用「最近尝试时间」直接跳过旧失败日。
 _LEGACY_DISCLOSURE_BACKFILL_DAYS = 30
 
@@ -176,6 +182,29 @@ def _dump_pending_disclosure_targets(pending: dict[str, set[tuple[str, str]]]) -
         },
         ensure_ascii=False,
     )
+
+
+def _load_disclosure_failed_days(raw) -> set[datetime.date]:
+    """Load persisted days whose disclosure-list fetch failed and must be re-fetched.
+
+    Invalid/legacy payloads degrade to an empty set (fail-open: the disclosure
+    checkpoint is not advanced past an unresolved day, so the next round re-attempts
+    it from the checkpoint window).
+    """
+    if not isinstance(raw, str) or not raw:
+        return set()
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError):
+        logger.warning("[FinancialSync] Checkpoint | Invalid disclosure failed-days payload, resetting to empty.")
+        return set()
+    if not isinstance(payload, list):
+        return set()
+    return {d for d in (_parse_disclosure_day(day) for day in payload if isinstance(day, str)) if d is not None}
+
+
+def _dump_disclosure_failed_days(days: set[datetime.date]) -> str:
+    return json.dumps(sorted(day.strftime("%Y%m%d") for day in days), ensure_ascii=False)
 
 
 def _status_data_date(status: dict | None) -> datetime.date | None:
@@ -798,6 +827,11 @@ class FinancialSyncStrategy(ISyncStrategy):
         status = await self.context.cache.sync_dao.get_sync_status("financial_reports")
         checkpoint = _parse_disclosure_checkpoint(await get_app_state(engine, _FINANCIAL_DISCLOSURE_CHECKPOINT_KEY))
         pending = _load_pending_disclosure_targets(await get_app_state(engine, _FINANCIAL_DISCLOSURE_PENDING_KEY))
+        # D03-03: 上次披露清单拉取失败的日期必须持久恢复，否则无检查点冷启动时会被
+        # 后续成功日推进的 last_data_date 永久越过（全市场披露财报漏同步）。
+        disclosure_failed_days = _load_disclosure_failed_days(
+            await get_app_state(engine, _FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY)
+        )
         # D05-F02: 企业行动 pending 与披露检查点独立；即使窗口为空也必须先恢复，
         # 否则检查点越过失败日后旧失败表永远不再补抓。
         corporate_pending = _load_pending_corporate_targets(
@@ -831,7 +865,7 @@ class FinancialSyncStrategy(ISyncStrategy):
             curr_date += datetime.timedelta(days=1)
 
         pending_days = {d for d in (_parse_disclosure_day(day) for day in pending) if d is not None}
-        days_to_process = sorted(set(window_days) | pending_days)
+        days_to_process = sorted(set(window_days) | pending_days | disclosure_failed_days)
         if not days_to_process and not corporate_pending:
             logger.debug("[FinancialSync] Incremental | Data already up-to-date")
             return
@@ -928,6 +962,7 @@ class FinancialSyncStrategy(ISyncStrategy):
         # 本轮已处理但未解决的披露日，用于阻止检查点跨过失败日。
         blocking_days: set[datetime.date] = set()
         pending_dirty = False
+        failed_days_dirty = False
         cancelled = False
 
         try:
@@ -968,6 +1003,16 @@ class FinancialSyncStrategy(ISyncStrategy):
                         raise
                     disclosure_failed = True
                     df_disclosure = None
+
+                # D03-03: 披露清单拉取失败必须持久化，供下次启动重拉；成功拉到清单后
+                # 该日不再需要重拉（当日具体未解决 target 由 pending 独立追踪）。
+                if disclosure_failed:
+                    if day not in disclosure_failed_days:
+                        disclosure_failed_days.add(day)
+                        failed_days_dirty = True
+                elif day in disclosure_failed_days:
+                    disclosure_failed_days.discard(day)
+                    failed_days_dirty = True
 
                 if df_disclosure is not None and not df_disclosure.empty:
                     for item in df_disclosure[["ts_code", "end_date"]].drop_duplicates().to_dict("records"):
@@ -1025,6 +1070,10 @@ class FinancialSyncStrategy(ISyncStrategy):
                     pending_dirty = True
 
                 pending_days = {d for d in (_parse_disclosure_day(key) for key in pending) if d is not None}
+                # D03-03/R22：是否存在更早的未解决披露日（本轮失败或跨轮 pending/failed）。
+                # 存在时即便当日全部成功，也不得以 success 推进 last_data_date——否则
+                # 冷启动回落到该水位会永久跳过更早的失败日。
+                has_earlier_blocker = any(d <= day for d in blocking_days) or any(d <= day for d in pending_days)
 
                 day_has_error = disclosure_failed or bool(unresolved)
                 if cancelled_mid_day:
@@ -1053,11 +1102,21 @@ class FinancialSyncStrategy(ISyncStrategy):
                         status="partial",
                     )
                 else:
-                    await self.context.cache.sync_dao.update_sync_status(
-                        "financial_reports",
-                        day,
-                        day_saved,
-                    )
+                    # D03-03: 存在更早的未解决日时以 partial 写入（不推进 last_data_date），
+                    # 保持「已确认数据水位」不被跨越；无更早缺口时才写成功。
+                    if has_earlier_blocker:
+                        await self.context.cache.sync_dao.update_sync_status(
+                            "financial_reports",
+                            day,
+                            day_saved,
+                            status="partial",
+                        )
+                    else:
+                        await self.context.cache.sync_dao.update_sync_status(
+                            "financial_reports",
+                            day,
+                            day_saved,
+                        )
 
                 # 检查点仅在「早于该日的所有披露目标均已解决」时推进（R22 单调写）。
                 if day_has_error:
@@ -1080,6 +1139,15 @@ class FinancialSyncStrategy(ISyncStrategy):
                         strict=True,
                     )
                     pending_dirty = False
+
+                if failed_days_dirty:
+                    await set_app_state(
+                        engine,
+                        _FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY,
+                        _dump_disclosure_failed_days(disclosure_failed_days),
+                        strict=True,
+                    )
+                    failed_days_dirty = False
 
                 # S17 同模式：当日 fetch/save 失败必须反映到 SyncResult，
                 # 避免「sync_status 表已记 failed/partial 但 SyncResult 仍 success」
@@ -1112,6 +1180,20 @@ class FinancialSyncStrategy(ISyncStrategy):
                 except EngineDisposedError:
                     logger.warning(
                         "[FinancialSync] Incremental | Engine disposed while persisting pending targets; "
+                        "checkpoint not advanced, retry from previous checkpoint."
+                    )
+            # D03-03：披露清单拉取失败的日期同样必须在取消/异常时持久化，
+            # 否则重启后该日无法从 pending 恢复（pending 只承载具体 target）。
+            if failed_days_dirty:
+                try:
+                    await set_app_state(
+                        engine,
+                        _FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY,
+                        _dump_disclosure_failed_days(disclosure_failed_days),
+                    )
+                except EngineDisposedError:
+                    logger.warning(
+                        "[FinancialSync] Incremental | Engine disposed while persisting disclosure failed days; "
                         "checkpoint not advanced, retry from previous checkpoint."
                     )
 
