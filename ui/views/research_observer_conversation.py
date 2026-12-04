@@ -21,7 +21,7 @@ from ui.viewmodels.research_observer_view_model import (
     SessionDraftView,
     SessionMessageView,
 )
-from ui.views.research_observer_widgets import error_text, hint_text, section_title
+from ui.views.research_observer_widgets import assistant_markdown, error_text, hint_text, section_title
 
 _ROLE_KEYS = {
     "user": "agent_research_role_user",
@@ -168,18 +168,31 @@ def build_message_row(
             )
         )
     elif message.body_available:
-        body: ft.Control = ft.Text(
-            message.body_text or "",
-            size=AppStyles.FONT_SIZE_BODY_SM,
-            color=AppColors.TEXT_PRIMARY,
-        )
-        if state is not None and handlers is not None:
-            bound_handlers = handlers
+        body: ft.Control
+        if message.role == "assistant":
+            selection_handler: Callable[[str], None] | None = None
+            if state is not None and handlers is not None:
+                bound_handlers = handlers
 
-            def _on_selection(event: ft.Event[ft.SelectionArea], *, mid: str = message.message_id) -> None:
-                bound_handlers.on_selection(mid, _selection_text(event))
+                def _on_markdown_selection(text: str, *, mid: str = message.message_id) -> None:
+                    bound_handlers.on_selection(mid, text)
 
-            body = ft.SelectionArea(content=body, on_change=_on_selection)
+                selection_handler = _on_markdown_selection
+            body = assistant_markdown(message.body_text or "", on_selection=selection_handler)
+        else:
+            text_body = ft.Text(
+                message.body_text or "",
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.TEXT_PRIMARY,
+            )
+            body = text_body
+            if state is not None and handlers is not None:
+                bound_handlers = handlers
+
+                def _on_selection(event: ft.Event[ft.SelectionArea], *, mid: str = message.message_id) -> None:
+                    bound_handlers.on_selection(mid, _selection_text(event))
+
+                body = ft.SelectionArea(content=text_body, on_change=_on_selection)
         rows.append(body)
     else:
         rows.append(
@@ -318,13 +331,7 @@ def build_stream_section(state: ResearchObserverState) -> list[ft.Control]:
         return []
     rows: list[ft.Control] = [section_title("agent_research_stream")]
     if state.stream_text:
-        rows.append(
-            ft.Text(
-                state.stream_text,
-                size=AppStyles.FONT_SIZE_BODY_SM,
-                color=AppColors.TEXT_PRIMARY,
-            )
-        )
+        rows.append(assistant_markdown(state.stream_text))
     else:
         rows.append(hint_text("agent_research_stream_no_model_text"))
     if state.stream_synthetic_visible:
