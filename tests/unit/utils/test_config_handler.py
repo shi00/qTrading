@@ -1009,6 +1009,24 @@ class TestF10StartupPreserveCorruption:
         # 清理语义不失效：真正的未知/废弃键仍被移除
         assert "obsolete_deprecated_key" not in raw
 
+    def test_ensure_defaults_preserves_ai_role_prompts(self, isolated_config):
+        """研究角色追加 Prompt 与版本绑定（ai_role_prompt_*）跨重启保留（D01-01）。
+
+        回归：save_ai_role_prompts 写入的 ai_role_prompt_append_* /
+        ai_role_prompt_version_* 既不在 AppConfig 字段也不在保留集合/豁免前缀，
+        启动清理按未知键删除并写回磁盘，用户保存的研究角色 Prompt 每次重启即丢失。
+        """
+        assert cfg_mod.ConfigHandler.save_ai_role_prompts({"main": "追加规则"}, {"main": "v2"}) is True
+        cfg_mod.ConfigHandler.ensure_defaults()
+
+        raw = json.loads(isolated_config.read_text(encoding="utf-8"))
+        assert raw["ai_role_prompt_append_main"] == "追加规则"
+        assert raw["ai_role_prompt_version_main"] == "v2"
+        # 读路径同样保留（重启后经 load_config 读到同一内容）
+        cfg_mod.ConfigHandler._clear_cache()
+        assert cfg_mod.ConfigHandler.get_ai_role_prompt_append("main") == "追加规则"
+        assert cfg_mod.ConfigHandler.get_ai_role_prompt_version("main") == "v2"
+
 
 class TestConfigHandlerGetTokenKeyringMigration:
     @patch.object(cfg_mod.keyring, "get_password", return_value=None)

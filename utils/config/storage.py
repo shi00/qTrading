@@ -54,6 +54,21 @@ _PRESERVED_RUNTIME_CONFIG_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# 动态用户键前缀（同样非 AppConfig 显式字段，经 extra="allow" 落盘）保留集。
+# 这些键由业务模块以 ``前缀 + 业务键`` 形式写入并跨重启读取，属用户资产，
+# 启动清理不得按「未知键」删除：
+# - ai_strategy_prompt_*：单策略自定义 Prompt；
+# - strategy_presets_*：策略命名参数预设（Task 4.1）；
+# - ai_role_prompt_append_* / ai_role_prompt_version_*：研究角色追加内容与
+#   绑定版本（utils/config/llm.py::save_ai_role_prompts，F35 / J26）。
+# 新增同类动态键时须在此登记前缀。
+_PRESERVED_RUNTIME_CONFIG_PREFIXES: tuple[str, ...] = (
+    "ai_strategy_prompt_",
+    "strategy_presets_",
+    "ai_role_prompt_append_",
+    "ai_role_prompt_version_",
+)
+
 
 class ConfigFreshReadError(RuntimeError):
     """新鲜读取时磁盘损坏 / 不可读 / 校验失败（§5.1：禁止静默落默认）。"""
@@ -428,11 +443,9 @@ def ensure_defaults():
                 removed_keys: list[str] = []
 
                 for key in existing_keys:
-                    if key.startswith("ai_strategy_prompt_"):
-                        continue
-                    if key.startswith("strategy_presets_"):
-                        # Task 4.1 策略预设为用户数据（动态键），与 ai_strategy_prompt_
-                        # 同语义：启动清理只针对废弃的固定配置键，不得删除用户资产。
+                    if key.startswith(_PRESERVED_RUNTIME_CONFIG_PREFIXES):
+                        # 动态用户键（策略 Prompt / 策略预设 / 研究角色 Prompt 与
+                        # 版本绑定）：启动清理只针对废弃的固定配置键，不得删除用户资产。
                         continue
                     if key in _PRESERVED_RUNTIME_CONFIG_KEYS:
                         # 运行期扩展键（非 AppConfig 字段）同样属用户数据/完整性基线，
