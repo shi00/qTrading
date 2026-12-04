@@ -4,6 +4,7 @@ import os
 import shutil
 
 from utils import config_handler as cfg_mod
+from utils.config.storage import ConfigMutationOutcome
 from utils.config_handler import ConfigHandler
 from utils.config.secrets import SaveOutcome
 from utils.config_models import PresetDeleteOutcome
@@ -11,6 +12,22 @@ import pytest
 
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def isolated_provider_config(tmp_path, monkeypatch):
+    """D01-07：把 CONFIG_FILE 指向临时文件并清空缓存。
+
+    ``save_provider_credential`` 改为经 ``update_config_key_outcome`` 在锁内直接
+    读写磁盘，无法再用 ``patch(load_config/save_config)`` 隔离，故需真实临时文件。
+    """
+    config_file = tmp_path / "user_settings.json"
+    monkeypatch.setattr(cfg_mod, "CONFIG_FILE", str(config_file))
+    # 声明外部覆盖：禁用 legacy 配置位置迁移，避免 APP_ROOT 旧文件被复制进临时文件。
+    monkeypatch.setenv("ASTOCK_CONFIG_FILE", str(config_file))
+    cfg_mod.ConfigHandler._clear_cache()
+    yield config_file
+    cfg_mod.ConfigHandler._clear_cache()
 
 
 class TestConfigHandlerDefaults:
@@ -1461,9 +1478,8 @@ class TestGetMaxIoWorkersUsesDefaultConfig:
 class TestMultiProviderCredentials:
     """P0-8: 多供应商凭证存储与读取测试"""
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "set_password")
-    def test_save_provider_credential(self, mock_set, mock_save):
+    def test_save_provider_credential(self, mock_set, isolated_provider_config):
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             api_key="qwen_key_123",
@@ -1517,14 +1533,8 @@ class TestMultiProviderCredentials:
         assert result["model"] == "qwen-plus"
         assert result["api_key"] == "qwen_key"
 
-    @patch.object(
-        cfg_mod.ConfigHandler,
-        "load_config",
-        return_value={"llm_custom_models": {}, "llm_provider_credentials": {}},
-    )
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "set_password")
-    def test_save_provider_credential_without_base_url_registers_provider(self, mock_set, mock_save, mock_load):
+    def test_save_provider_credential_without_base_url_persists_models(self, mock_set, isolated_provider_config):
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             api_key="qwen_key",
@@ -1532,22 +1542,14 @@ class TestMultiProviderCredentials:
             models=["qwen-plus"],
         )
         assert result.all_ok is True
-        # D8-5：按字段独立保存，base_url 与 models 各触发一次 save_config
-        saved_configs = [c.args[0] for c in mock_save.call_args_list]
-        assert any("qwen" in sc.get("llm_provider_credentials", {}) for sc in saved_configs)
-        assert any(sc.get("llm_custom_models", {}).get("qwen") == ["qwen-plus"] for sc in saved_configs)
+        # D01-07：按字段在锁内局部合并——models 落 llm_custom_models；
+        # 空 base_url 且原无该字段时不再写入无意义的空 provider 条目。
+        config = cfg_mod.ConfigHandler.load_config()
+        assert config.get("llm_custom_models", {}).get("qwen") == ["qwen-plus"]
+        assert "qwen" not in config.get("llm_provider_credentials", {})
 
-    @patch.object(
-        cfg_mod.ConfigHandler,
-        "load_config",
-        return_value={
-            "llm_custom_models": {},
-            "llm_provider_credentials": {"qwen": {}},
-        },
-    )
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "set_password")
-    def test_save_provider_credential_models_limit_50(self, mock_set, mock_save, mock_load):
+    def test_save_provider_credential_models_limit_50(self, mock_set, isolated_provider_config):
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             api_key="qwen_key",
@@ -1555,8 +1557,8 @@ class TestMultiProviderCredentials:
             models=[f"model-{i}" for i in range(53)],
         )
         assert result.all_ok is True
-        saved_config = mock_save.call_args[0][0]
-        models_list = saved_config["llm_custom_models"]["qwen"]
+        config = cfg_mod.ConfigHandler.load_config()
+        models_list = config["llm_custom_models"]["qwen"]
         assert len(models_list) == 50
         assert models_list == [f"model-{i}" for i in range(3, 53)]
 
@@ -1909,42 +1911,41 @@ class TestAiPrompts:
 class TestSaveProviderCredentialEncrypt:
     """测试 save_provider_credential 加密 fallback 路径"""
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "set_password", side_effect=RuntimeError("keyring unavailable"))
     @patch.object(cfg_mod.SecurityManager, "encrypt_data", return_value="ENCRYPTED_KEY")
-    def test_keyring_fallback_to_encrypt(self, mock_encrypt, mock_keyring, mock_save):
+    def test_keyring_fallback_to_encrypt(self, mock_encrypt, mock_keyring, isolated_provider_config):
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             api_key="qwen_secret_key",
         )
         assert result.api_key is SaveOutcome.SAVED
         mock_encrypt.assert_called_once_with("qwen_secret_key")
+        config = cfg_mod.ConfigHandler.load_config()
+        assert config["llm_provider_credentials"]["qwen"]["api_key_encrypted"] == "ENCRYPTED_KEY"
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "set_password", side_effect=RuntimeError("keyring unavailable"))
     @patch.object(
         cfg_mod.SecurityManager,
         "encrypt_data",
         side_effect=RuntimeError("encrypt failed"),
     )
-    def test_encrypt_failure_returns_false(self, mock_encrypt, mock_keyring, mock_save):
+    def test_encrypt_failure_returns_false(self, mock_encrypt, mock_keyring, isolated_provider_config):
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             api_key="qwen_secret_key",
         )
         assert result.api_key is SaveOutcome.FAILED
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "set_password")
-    def test_with_models_limits_to_50(self, mock_keyring, mock_save):
+    def test_with_models_limits_to_50(self, mock_keyring, isolated_provider_config):
         models = [f"model_{i}" for i in range(60)]
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             models=models,
         )
         assert result.all_ok is True
-        saved_config = mock_save.call_args[0][0]
-        assert len(saved_config["llm_custom_models"]["qwen"]) == 50
+        config = cfg_mod.ConfigHandler.load_config()
+        assert len(config["llm_custom_models"]["qwen"]) == 50
 
 
 class TestGetProviderCredentialFallback:
@@ -2531,8 +2532,8 @@ class TestConfigReviewFixes:
 
     # === F3: save_provider_credential 不污染 _config_cache ===
 
-    def test_save_provider_credential_does_not_pollute_cache_on_validation_failure(self):
-        """F3: save_config 验证失败时，_config_cache 中的 llm_provider_credentials 不被污染"""
+    def test_save_provider_credential_does_not_pollute_cache_on_storage_failure(self):
+        """F3/D01-07: 存储失败时 _config_cache 中的 provider 数据不被污染"""
         original_credentials = {"existing_provider": {"base_url": "https://original.example.com"}}
         cfg_mod.ConfigHandler._config_cache = {
             "llm_provider_credentials": original_credentials,
@@ -2540,7 +2541,10 @@ class TestConfigReviewFixes:
         }
         try:
             with (
-                patch.object(cfg_mod.ConfigHandler, "save_config", return_value=False),
+                patch(
+                    "utils.config.storage.update_config_key_outcome",
+                    return_value=ConfigMutationOutcome.FAILED,
+                ),
                 patch.object(cfg_mod.keyring, "set_password"),
             ):
                 cfg_mod.ConfigHandler.save_provider_credential(
@@ -2558,15 +2562,18 @@ class TestConfigReviewFixes:
         finally:
             cfg_mod.ConfigHandler._clear_cache()
 
-    def test_save_provider_credential_returns_false_when_save_config_fails(self):
-        """N1: save_provider_credential 必须传播 save_config 的返回值（False），不能无条件返回 True"""
-        cfg_mod.ConfigHandler._config_cache = {
-            "llm_provider_credentials": {},
-            "llm_custom_models": {},
-        }
+    def test_save_provider_credential_returns_false_when_storage_fails(self):
+        """N1/D01-07: 存储失败必须传播为 FAILED，不能无条件返回成功。
+
+        keyring 已写入但旧密文清除失败时 api_key 亦报 FAILED——否则 keyring 后续
+        故障会回落到过期密文（D01-07 根因）。
+        """
         try:
             with (
-                patch.object(cfg_mod.ConfigHandler, "save_config", return_value=False),
+                patch(
+                    "utils.config.storage.update_config_key_outcome",
+                    return_value=ConfigMutationOutcome.FAILED,
+                ),
                 patch.object(cfg_mod.keyring, "set_password"),
             ):
                 result = cfg_mod.ConfigHandler.save_provider_credential(
@@ -2575,23 +2582,21 @@ class TestConfigReviewFixes:
                     base_url="https://new.example.com",
                     models=["model-b"],
                 )
-                # api_key 走 keyring（成功）；base_url/models 各自 save_config（失败）
-                assert result.api_key is SaveOutcome.SAVED
+                assert result.api_key is SaveOutcome.FAILED
                 assert result.base_url is SaveOutcome.FAILED
                 assert result.models is SaveOutcome.FAILED
                 assert result.all_ok is False
         finally:
             cfg_mod.ConfigHandler._clear_cache()
 
-    def test_save_provider_credential_returns_true_when_save_config_succeeds(self):
-        """N1: save_provider_credential 在 save_config 成功时返回全字段 SAVED"""
-        cfg_mod.ConfigHandler._config_cache = {
-            "llm_provider_credentials": {},
-            "llm_custom_models": {},
-        }
+    def test_save_provider_credential_returns_true_when_storage_committed(self):
+        """N1/D01-07: 存储提交成功（含 NOT_APPLIED 幂等）时返回全字段 SAVED。"""
         try:
             with (
-                patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True),
+                patch(
+                    "utils.config.storage.update_config_key_outcome",
+                    return_value=ConfigMutationOutcome.COMMITTED,
+                ),
                 patch.object(cfg_mod.keyring, "set_password"),
             ):
                 result = cfg_mod.ConfigHandler.save_provider_credential(
@@ -2826,9 +2831,8 @@ class TestSaveProviderCredentialClearSemantics:
     - 其他值表示更新该字段
     """
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "delete_password")
-    def test_empty_api_key_deletes_keyring(self, mock_del, mock_save):
+    def test_empty_api_key_deletes_keyring(self, mock_del, isolated_provider_config):
         """空字符串 api_key 应删除 keyring 条目"""
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
@@ -2838,27 +2842,22 @@ class TestSaveProviderCredentialClearSemantics:
         assert result.all_ok is True
         mock_del.assert_called_once_with(cfg_mod.KEYRING_SERVICE_NAME, "ai_api_key_qwen")
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
-    @patch.object(
-        cfg_mod.ConfigHandler,
-        "load_config",
-        return_value={"llm_provider_credentials": {"qwen": {}}},
-    )
-    def test_empty_base_url_clears_config(self, mock_load, mock_save):
+    @patch.object(cfg_mod.keyring, "set_password")
+    def test_empty_base_url_clears_config(self, mock_set, isolated_provider_config):
         """空字符串 base_url 应清除配置中的 base_url 字段"""
+        cfg_mod.ConfigHandler.save_config({"llm_provider_credentials": {"qwen": {"base_url": "https://old.url"}}})
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             api_key="test_key",
             base_url="",
         )
         assert result.all_ok is True
-        saved_config = mock_save.call_args[0][0]
-        qwen_cred = saved_config["llm_provider_credentials"]["qwen"]
-        assert "base_url" not in qwen_cred
+        config = cfg_mod.ConfigHandler.load_config()
+        # AppConfig 落盘时会为凭据子域补默认空字段，故校验空值而非键不存在。
+        assert config["llm_provider_credentials"]["qwen"].get("base_url") == ""
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(cfg_mod.keyring, "set_password")
-    def test_none_api_key_does_not_modify_keyring(self, mock_set, mock_save):
+    def test_none_api_key_does_not_modify_keyring(self, mock_set, isolated_provider_config):
         """None api_key 不应修改 keyring"""
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
@@ -2868,24 +2867,173 @@ class TestSaveProviderCredentialClearSemantics:
         assert result.all_ok is True
         mock_set.assert_not_called()
 
-    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
-    @patch.object(
-        cfg_mod.ConfigHandler,
-        "load_config",
-        return_value={"llm_provider_credentials": {"qwen": {"base_url": "https://old.url"}}},
-    )
-    def test_none_base_url_preserves_existing(self, mock_load, mock_save):
+    @patch.object(cfg_mod.keyring, "set_password")
+    def test_none_base_url_preserves_existing(self, mock_set, isolated_provider_config):
         """None base_url 应保留配置中的已有值"""
+        cfg_mod.ConfigHandler.save_config({"llm_provider_credentials": {"qwen": {"base_url": "https://old.url"}}})
         result = cfg_mod.ConfigHandler.save_provider_credential(
             provider="qwen",
             api_key="test_key",
             base_url=None,
         )
-        # base_url=None 表示不修改：不应触发 provider_credentials 的 config 保存，
-        # 从侧面证明已有 base_url 未被覆盖。
+        # base_url=None 表示不修改：磁盘已有值保持不变，结果字段为 None。
         assert result.base_url is None
         assert result.api_key is SaveOutcome.SAVED
-        mock_save.assert_not_called()
+        config = cfg_mod.ConfigHandler.load_config()
+        assert config["llm_provider_credentials"]["qwen"]["base_url"] == "https://old.url"
+
+
+class TestCredentialStorageSymmetry:
+    """D01-07：凭据降级链对称（清旧密文/删旧 keyring）与并发局部合并回归。"""
+
+    def test_keyring_success_clears_legacy_ciphertext(self, isolated_provider_config, monkeypatch):
+        """① AES 旧密文 → keyring 新 key：磁盘密文清空，legacy key 可被安全清理。"""
+        from utils.config.secrets import purge_legacy_key_if_safe
+
+        cfg_mod.ConfigHandler.save_config({"ai_api_key": "OLD_CIPHERTEXT"})
+        stored: dict[str, str] = {}
+
+        def _set_password(service: str, item: str, value: str) -> None:
+            stored[item] = value
+
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", _set_password)
+
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            base_url="https://api.deepseek.com",
+            api_key="new-key",
+        )
+
+        assert result is True
+        assert stored["ai_api_key"] == "new-key"
+        config = cfg_mod.ConfigHandler.load_config()
+        assert config.get("ai_api_key") == ""
+
+        with (
+            patch.object(cfg_mod.SecurityManager, "has_legacy_key_files", return_value=True),
+            patch.object(cfg_mod.SecurityManager, "purge_legacy_key_files", return_value=True) as purge,
+        ):
+            assert purge_legacy_key_if_safe() is True
+        purge.assert_called_once_with()
+
+    def test_provider_keyring_success_clears_legacy_ciphertext(self, isolated_provider_config, monkeypatch):
+        """①（provider）：AES 旧密文 → keyring 存新 key：清除该 provider 的磁盘密文。"""
+        cfg_mod.ConfigHandler.save_config(
+            {
+                "llm_provider_credentials": {
+                    "qwen": {"base_url": "https://qwen.example", "api_key_encrypted": "OLD_CIPHERTEXT"}
+                }
+            }
+        )
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", MagicMock())
+
+        result = cfg_mod.ConfigHandler.save_provider_credential(provider="qwen", api_key="new-key")
+
+        assert result.api_key is SaveOutcome.SAVED
+        config = cfg_mod.ConfigHandler.load_config()
+        cred = config["llm_provider_credentials"]["qwen"]
+        # 持久化层会以默认空串归一化缺失字段，故断言密文已清空而非键不存在。
+        assert not cred.get("api_key_encrypted")
+        assert cred["base_url"] == "https://qwen.example"
+
+    def test_aes_fallback_deletes_stale_provider_keyring(self, isolated_provider_config, monkeypatch):
+        """② keyring 旧 key → 降级 AES 存新 key：先删除旧 keyring 条目再落密文。"""
+        deleted: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            cfg_mod.keyring,
+            "set_password",
+            MagicMock(side_effect=RuntimeError("keyring unavailable")),
+        )
+        monkeypatch.setattr(
+            cfg_mod.keyring,
+            "delete_password",
+            lambda service, item: deleted.append((service, item)),
+        )
+        monkeypatch.setattr(cfg_mod.SecurityManager, "encrypt_data", lambda value: "NEW_CIPHERTEXT")
+
+        result = cfg_mod.ConfigHandler.save_provider_credential(provider="qwen", api_key="new-key")
+
+        assert result.api_key is SaveOutcome.SAVED
+        assert deleted == [(cfg_mod.KEYRING_SERVICE_NAME, "ai_api_key_qwen")]
+        config = cfg_mod.ConfigHandler.load_config()
+        assert config["llm_provider_credentials"]["qwen"]["api_key_encrypted"] == "NEW_CIPHERTEXT"
+
+    def test_save_llm_config_aes_fallback_deletes_stale_keyring(self, isolated_provider_config, monkeypatch):
+        """②（全局 key）：save_llm_config 降级 AES 前同样删除旧 keyring 条目。"""
+        deleted: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            cfg_mod.keyring,
+            "set_password",
+            MagicMock(side_effect=RuntimeError("keyring unavailable")),
+        )
+        monkeypatch.setattr(
+            cfg_mod.keyring,
+            "delete_password",
+            lambda service, item: deleted.append((service, item)),
+        )
+        monkeypatch.setattr(cfg_mod.SecurityManager, "encrypt_data", lambda value: "ENC_GLOBAL")
+
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            base_url="https://api.deepseek.com",
+            api_key="new-key",
+        )
+
+        assert result is True
+        assert (cfg_mod.KEYRING_SERVICE_NAME, "ai_api_key") in deleted
+        config = cfg_mod.ConfigHandler.load_config()
+        assert config["ai_api_key"] == "ENC_GLOBAL"
+
+    def test_concurrent_provider_saves_do_not_overwrite(self, isolated_provider_config, monkeypatch):
+        """③ 并发保存不同 provider：锁内按 provider 局部合并，互不覆盖。"""
+        import threading
+
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", MagicMock())
+        barrier = threading.Barrier(2)
+        errors: list[Exception] = []
+
+        def _save(provider: str, base_url: str, models: list[str]) -> None:
+            try:
+                barrier.wait(5)
+                cfg_mod.ConfigHandler.save_provider_credential(
+                    provider=provider,
+                    base_url=base_url,
+                    models=models,
+                )
+            except Exception as exc:  # 收集线程内异常供主线程断言
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_save, args=("qwen", "https://qwen.example", ["qwen-max"])),
+            threading.Thread(target=_save, args=("deepseek", "https://deepseek.example", ["deepseek-chat"])),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+
+        assert errors == []
+        config = cfg_mod.ConfigHandler.load_config()
+        assert config["llm_provider_credentials"]["qwen"]["base_url"] == "https://qwen.example"
+        assert config["llm_provider_credentials"]["deepseek"]["base_url"] == "https://deepseek.example"
+        assert config["llm_custom_models"]["qwen"] == ["qwen-max"]
+        assert config["llm_custom_models"]["deepseek"] == ["deepseek-chat"]
+
+    def test_repeat_save_maps_not_applied_to_saved(self, isolated_provider_config, monkeypatch):
+        """④ 幂等重复写：目标状态已满足（NOT_APPLIED）视为成功，不算存储失败。"""
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", MagicMock())
+
+        first = cfg_mod.ConfigHandler.save_provider_credential(
+            provider="qwen", base_url="https://qwen.example", models=["qwen-max"]
+        )
+        second = cfg_mod.ConfigHandler.save_provider_credential(
+            provider="qwen", base_url="https://qwen.example", models=["qwen-max"]
+        )
+
+        assert first.all_ok is True
+        assert second.all_ok is True
 
 
 class TestConfigHandlerConceptSchedule:
