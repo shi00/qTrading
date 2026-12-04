@@ -113,6 +113,7 @@ from services.agent_service.dispatch import (
     RootWorkflowSubmitter,
     build_binding_identity_provider,
 )
+from services.agent_service.history_source import AgentDaoHistorySource
 from services.agent_service.leaf_runtime import default_leaf_runtime
 from services.agent_service.main_turn import (
     DiscussionAnswerRecorder,
@@ -1425,6 +1426,8 @@ async def wire_agent_runtime(
         dispatcher=dispatcher,
         # 会话级模型选择：首问首选连接经该存储读写（未注入即按默认继承）。
         session_models=session_models,
+        # 主回合多轮上下文：受理前按用户域读取会话/分支因果前缀的公开历史（R9 脱敏）。
+        history_source=AgentDaoHistorySource(dao, user_scope=user_scope),
     )
     return AgentWiring(
         service=facade,

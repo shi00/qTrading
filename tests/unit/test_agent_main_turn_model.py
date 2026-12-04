@@ -588,6 +588,7 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
             prompt: str,
             *,
             usage_limits: Any,
+            message_history: list[Any] | None = None,
             model_settings: dict[str, Any] | None = None,
             timeout: float | None = None,
         ) -> Any:
@@ -653,7 +654,7 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
     calls: list[tuple[str, Any]] = []
 
     class _Agent:
-        async def run(self, prompt: str, *, usage_limits: Any) -> Any:
+        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None) -> Any:
             calls.append((prompt, usage_limits))
             return SimpleNamespace(output="回答")
 
@@ -668,6 +669,32 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
     assert calls[0][0] == "研究问题"
     assert calls[0][1].request_limit == 24
     assert calls[0][1].tool_calls_limit == 20
+
+
+def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    import services.agent_service.main_turn_model as main_turn_model
+    from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+    captured: list[Any] = []
+
+    class _Agent:
+        async def run(
+            self,
+            prompt: str,
+            *,
+            usage_limits: Any,
+            message_history: list[Any] | None = None,
+        ) -> Any:
+            captured.append(message_history)
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+    history = (ModelRequest(parts=[UserPromptPart(content="上一问")]),)
+
+    output = asyncio.run(main_turn_model._invoke_agent(object(), request=_request(history_messages=history)))
+
+    assert output == "回答"
+    assert captured == [list(history)]
 
 
 def test_clarification_rejects_deferred_without_questions() -> None:

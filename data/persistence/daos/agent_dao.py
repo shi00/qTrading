@@ -8129,7 +8129,13 @@ class AgentDao(BaseDao):
         )
 
     async def read_history_messages(
-        self, *, user_scope: str, session_id: str, limit: int = 2000
+        self,
+        *,
+        user_scope: str,
+        session_id: str,
+        limit: int = 2000,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
     ) -> tuple[HistoryMessageRow, ...]:
         """读取一个会话的公开历史语料（最多 ``limit`` 条，按 ``session_seq`` 升序返回）。
 
@@ -8137,6 +8143,14 @@ class AgentDao(BaseDao):
         / ``model_text``，避免私有原文进入召回。过滤 ``event_kind='public_message_saved'``
         与 ``role ∈ {user, assistant}``；已清理会话或未知会话返回空语料
         （``HistorySource.run_history`` 的未知 run 语义）。
+
+        因果/分支截断：
+
+        - ``cutoff_message_id`` 为保留的最后一条消息（含该条）；未给截点但给
+          ``source_message_id`` 时取严格早于源消息的前缀；
+        - 分支会话不复制正文，故按其 ``branch_metadata`` 读取源会话的因果前缀，
+          再接上分支会话自身后来产生的公开消息；分支截点为空表示空前缀；
+        - 所有查询都按 ``user_scope`` 隔离；元数据不可靠即显式失败，不猜历史（R21）。
         """
         self._check_engine()
         identity_str = f"{user_scope}/{session_id}"
@@ -8146,45 +8160,195 @@ class AgentDao(BaseDao):
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "session_id must be non-empty text", identity_str)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "limit must be a positive int", identity_str)
+        for name, value in (("cutoff_message_id", cutoff_message_id), ("source_message_id", source_message_id)):
+            if value is not None and (not isinstance(value, str) or value == ""):
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID, f"{name} must be non-empty text or None", identity_str
+                )
         engine = self.engine
         assert isinstance(engine, AsyncEngine)
         async with engine.connect() as conn:
-            session_exists = (
+            session_row = (
                 await conn.execute(
-                    sa.select(sa.literal(1)).where(
+                    sa.select(
+                        AgentSession.parent_session_id,
+                        AgentSession.branch_metadata,
+                        AgentSession.cleaned_at,
+                    ).where(
                         AgentSession.user_scope == user_scope,
                         AgentSession.session_id == session_id,
-                        AgentSession.cleaned_at.is_(None),
                     )
                 )
             ).first()
-            if session_exists is None:
+            if session_row is None or session_row.cleaned_at is not None:
                 return ()
-            rows = (
-                await conn.execute(
-                    sa.select(
-                        AgentMessage.role,
-                        AgentMessage.search_text,
-                        AgentMessage.occurred_at,
-                    )
-                    .where(
-                        AgentMessage.user_scope == user_scope,
-                        AgentMessage.session_id == session_id,
-                        AgentMessage.event_kind == "public_message_saved",
-                        AgentMessage.search_text.is_not(None),
-                        AgentMessage.role.in_(("user", "assistant")),
-                    )
-                    # 先取最近 ``limit`` 条再反转为时间序：超长会话召回以近期语料为先。
-                    .order_by(AgentMessage.session_seq.desc())
-                    .limit(limit)
+
+            inherited_session_id, inherited_before_seq = await self._branch_history_prefix(
+                conn,
+                user_scope=user_scope,
+                parent_session_id=session_row.parent_session_id,
+                branch_metadata=session_row.branch_metadata,
+                identity_str=identity_str,
+            )
+            own_before_seq: int | None = None
+            if cutoff_message_id is not None:
+                marker = await self._resolve_history_marker(
+                    conn,
+                    user_scope=user_scope,
+                    message_id=cutoff_message_id,
+                    identity_str=identity_str,
                 )
-            ).all()
-            rows = list(reversed(rows))
+                if marker.session_id == session_id:
+                    own_before_seq = int(marker.session_seq) + 1
+                elif inherited_session_id is not None and marker.session_id == inherited_session_id:
+                    inherited_before_seq = int(marker.session_seq) + 1
+                else:
+                    raise AgentServiceError(
+                        AgentErrorCode.INPUT_INVALID,
+                        "history cutoff message does not belong to session",
+                        identity_str,
+                    )
+            elif source_message_id is not None:
+                marker = await self._resolve_history_marker(
+                    conn,
+                    user_scope=user_scope,
+                    message_id=source_message_id,
+                    identity_str=identity_str,
+                )
+                if marker.session_id != session_id:
+                    raise AgentServiceError(
+                        AgentErrorCode.INPUT_INVALID,
+                        "history source message does not belong to session",
+                        identity_str,
+                    )
+                # 源消息本身不进入新回合前缀（编辑重发只保留其之前的历史）。
+                own_before_seq = int(marker.session_seq)
+
+            rows: list[Any] = []
+            # 上界为 1 表示空前缀（session_seq 从 1 起），无需触库。
+            if inherited_session_id is not None and inherited_before_seq is not None and inherited_before_seq > 1:
+                rows.extend(
+                    await self._read_public_history_rows(
+                        conn,
+                        user_scope=user_scope,
+                        session_id=inherited_session_id,
+                        before_seq=inherited_before_seq,
+                        limit=limit,
+                    )
+                )
+            rows.extend(
+                await self._read_public_history_rows(
+                    conn,
+                    user_scope=user_scope,
+                    session_id=session_id,
+                    before_seq=own_before_seq,
+                    limit=limit,
+                )
+            )
+            # 组合后仍以近期语料为先：超限时保留最后 ``limit`` 条。
+            if len(rows) > limit:
+                rows = rows[-limit:]
         return tuple(
             HistoryMessageRow(role=row.role, text=row.search_text, occurred_at=row.occurred_at)
             for row in rows
             if row.search_text
         )
+
+    async def _branch_history_prefix(
+        self,
+        conn: AsyncConnection,
+        *,
+        user_scope: str,
+        parent_session_id: str | None,
+        branch_metadata: Any,
+        identity_str: str,
+    ) -> tuple[str | None, int | None]:
+        """解析分支会话的继承前缀（源会话 + 前缀上界）；非分支返回 ``(None, None)``。
+
+        分支不复制正文：``branch_metadata`` 冻结源会话与截点，缺失/非法即
+        ``OPERATION_UNKNOWN``（不把损坏元数据伪装成「无历史」）。截点为空表示
+        源消息之前没有保留消息，前缀为空。
+        """
+
+        if parent_session_id is None:
+            return None, None
+        if not isinstance(branch_metadata, dict):
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN, "branch metadata unavailable for history read", identity_str
+            )
+        source_session_id = branch_metadata.get("source_session_id")
+        if not isinstance(source_session_id, str) or source_session_id == "":
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN, "branch source session unavailable for history read", identity_str
+            )
+        cutoff_message_id = branch_metadata.get("causal_cutoff_message_id")
+        if cutoff_message_id is None:
+            # 源消息之前没有保留消息：空前缀（上界 1，不含任何 session_seq ≥ 1 的行）。
+            return source_session_id, 1
+        if not isinstance(cutoff_message_id, str) or cutoff_message_id == "":
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN, "branch causal cutoff invalid for history read", identity_str
+            )
+        marker = await self._resolve_history_marker(
+            conn,
+            user_scope=user_scope,
+            message_id=cutoff_message_id,
+            identity_str=identity_str,
+        )
+        if marker.session_id != source_session_id:
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "branch causal cutoff does not belong to source session",
+                identity_str,
+            )
+        return source_session_id, int(marker.session_seq) + 1
+
+    @staticmethod
+    async def _resolve_history_marker(
+        conn: AsyncConnection, *, user_scope: str, message_id: str, identity_str: str
+    ) -> Any:
+        """按用户域定位消息身份（会话 + 序号）；不存在即 ``INPUT_INVALID``。"""
+
+        row = (
+            await conn.execute(
+                sa.select(AgentMessage.session_id, AgentMessage.session_seq).where(
+                    AgentMessage.user_scope == user_scope,
+                    AgentMessage.message_id == message_id,
+                )
+            )
+        ).first()
+        if row is None:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "history marker message does not exist in user scope", identity_str
+            )
+        return row
+
+    @staticmethod
+    async def _read_public_history_rows(
+        conn: AsyncConnection,
+        *,
+        user_scope: str,
+        session_id: str,
+        before_seq: int | None,
+        limit: int,
+    ) -> list[Any]:
+        """读取会话公开投影（``session_seq < before_seq``，升序；先取最近 ``limit`` 条）。"""
+
+        stmt = sa.select(
+            AgentMessage.role,
+            AgentMessage.search_text,
+            AgentMessage.occurred_at,
+        ).where(
+            AgentMessage.user_scope == user_scope,
+            AgentMessage.session_id == session_id,
+            AgentMessage.event_kind == "public_message_saved",
+            AgentMessage.search_text.is_not(None),
+            AgentMessage.role.in_(("user", "assistant")),
+        )
+        if before_seq is not None:
+            stmt = stmt.where(AgentMessage.session_seq < before_seq)
+        rows = (await conn.execute(stmt.order_by(AgentMessage.session_seq.desc()).limit(limit))).all()
+        return list(reversed(rows))
 
     async def get_session_read(self, query: SessionReadQuery, *, user_scope: str) -> SessionRead:
         """会话首读（§4.2 read_session + §9.13）：一致读取截点下的五要素组装。
