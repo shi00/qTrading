@@ -138,8 +138,12 @@ class MarketDao(BaseDao):
         """批量落库 news 文档并返回成功写入/命中的 market_news.id 列表（R8 合规）。
 
         - content_hash 由 build_content_hash 按来源分口径计算（R8 批量写入必须 _save_upsert）。
-        - 冲突键 (content_hash, publish_time)，写入后按 `(content_hash, publish_time) IN (($1,$2),...)`
+        - 冲突键 (content_hash, publish_time)，写入后按
+          `(content_hash, publish_time) IN (SELECT * FROM UNNEST($1::text[], $2::timestamp[]))`
           一次反查 id，返回与输入 docs 同序的 id（未命中入库的行略过）。
+          R4：SQL 为常量文本，键集合经两个数组参数绑定（非逐行展开占位符）。
+        - 反查参数个数恒为 2，不随文档数增长，规避 asyncpg 3.2 万参数上限；显式
+          ``suppress_errors=False`` 让反查失败上抛，不得伪装成「未命中入库」。
         - publish_time 须传 naive datetime（DB 存 UTC naive），否则反查匹配不到。
         """
         if not docs:
@@ -184,14 +188,18 @@ class MarketDao(BaseDao):
             pk_columns=["content_hash", "publish_time"],
             conflict_columns=["content_hash", "publish_time"],
         )
-        # 反查 id：平铺 $N 占位符 + 全部参数绑定（R4：占位符编号为代码自增整数，
-        # 经普通字符串拼接写入 SQL 文本，禁用 f-string / .format 拼 SQL；值一律走 $N 参数绑定）。
+        # 反查 id：键集合作为两个数组参数绑定给 UNNEST（R4：SQL 为常量文本，值走 $N 绑定）。
+        # 单批参数恒为 2 个，不随文档数线性增长，规避 asyncpg 参数数上限（32767）；
+        # suppress_errors=False：反查失败必须上抛，不得把基础设施故障伪装成「无 id」。
         pairs = [(r["content_hash"], r["publish_time"]) for r in rows]
-        placeholders = ",".join("($" + str(2 * i + 1) + ",$" + str(2 * i + 2) + ")" for i in range(len(pairs)))
-        flat_params: list = [v for pair in pairs for v in pair]
-        sql = "SELECT id, content_hash, publish_time FROM market_news "
-        sql += "WHERE (content_hash, publish_time) IN (" + placeholders + ")"
-        df_ids = await self._read_db(sql, flat_params)
+        content_hashes = [pair[0] for pair in pairs]
+        publish_times = [pair[1] for pair in pairs]
+        sql = (
+            "SELECT id, content_hash, publish_time FROM market_news "
+            "WHERE (content_hash, publish_time) IN "
+            "(SELECT * FROM UNNEST($1::text[], $2::timestamp[]))"
+        )
+        df_ids = await self._read_db(sql, (content_hashes, publish_times), suppress_errors=False)
         lookup: dict = {}
         if df_ids is not None and not df_ids.empty:
             for _, r in df_ids.iterrows():

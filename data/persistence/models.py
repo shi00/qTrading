@@ -378,7 +378,12 @@ class MarketNews(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     content = Column(String)
     content_hash = Column(String(64), nullable=False)
-    tags = Column(String)
+    # D02-05：tags / category_l1 / category_l2 / sentiment 为「后续打分/分类补写」字段。
+    # 批量 UPSERT（save_market_news_batch）重复写入同键行时，实时抓取文档缺失这些字段
+    # （None）不得覆盖既有已打分/已分类结果——null_protected 使 ON CONFLICT 更新分支使用
+    # COALESCE(EXCLUDED.col, table.col)，与单条 save_market_news 的 COALESCE 语义一致。
+    # 需要显式清空时走 save_market_news / update_market_news_analysis 的专用分支，不经批量路径。
+    tags = Column(String, info={"null_protected": True})
     publish_time = Column(DateTime(timezone=False), nullable=False)
     source = Column(String)
     # 新闻风险解读（Phase A）新增可空字段
@@ -386,9 +391,9 @@ class MarketNews(Base):
     title = Column(String)
     url = Column(String)
     source_kind = Column(String(32))
-    category_l1 = Column(String(32))
-    category_l2 = Column(String(64))
-    sentiment = Column(String(16))
+    category_l1 = Column(String(32), info={"null_protected": True})
+    category_l2 = Column(String(64), info={"null_protected": True})
+    sentiment = Column(String(16), info={"null_protected": True})
     # 新闻情绪打分（新闻达标模型 M5 Phase 5）新增可空字段：未打分历史保持 NULL（R21）
     sentiment_score = Column(Double)
     sentiment_conf = Column(Double)

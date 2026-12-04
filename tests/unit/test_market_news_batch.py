@@ -10,7 +10,9 @@ import pandas as pd
 from unittest.mock import MagicMock, AsyncMock
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from data.persistence.daos.base_dao import DatabaseQueryError
 from data.persistence.daos.market_dao import MarketDao
+from data.persistence.models import MarketNews
 from data.news_match import match_news_to_stock, dedupe_documents
 
 pytestmark = pytest.mark.unit
@@ -88,31 +90,63 @@ class TestSaveMarketNewsBatch:
         assert isinstance(ids, list)
 
     @pytest.mark.asyncio
-    async def test_requery_sql_is_parameterized_pairwise(self):
+    async def test_requery_sql_uses_unnest_array_params(self):
+        """D02-05：反查改为 UNNEST 数组参数（R4 常量 SQL + $N 绑定，参数数不随行数增长）。"""
         dao = self._dao()
         dao._read_db = AsyncMock(return_value=pd.DataFrame())
-        await dao.save_market_news_batch(
-            [
-                {
-                    "ts_code": "600519.SH",
-                    "source_kind": "news",
-                    "title": "a",
-                    "publish_time": datetime.datetime(2024, 6, 15),
-                },
-                {
-                    "ts_code": "000001.SZ",
-                    "source_kind": "news",
-                    "title": "b",
-                    "publish_time": datetime.datetime(2024, 6, 15),
-                },
-            ]
-        )
-        sql = dao._read_db.call_args[0][0]
+        ts_a = datetime.datetime(2024, 6, 15)
+        ts_b = datetime.datetime(2024, 6, 16)
+        docs = [
+            {"ts_code": "600519.SH", "source_kind": "news", "title": "a", "publish_time": ts_a},
+            {"ts_code": "000001.SZ", "source_kind": "news", "title": "b", "publish_time": ts_b},
+        ]
+        await dao.save_market_news_batch(docs)
+        call = dao._read_db.call_args
+        sql = call[0][0]
+        params = call[0][1]
+        assert "UNNEST($1::text[], $2::timestamp[])" in sql
+        assert isinstance(params, tuple) and len(params) == 2
+        hashes, times = params
+        expected_hashes = [MarketDao.build_content_hash("news", "", d["title"], d["ts_code"]) for d in docs]
+        assert hashes == expected_hashes
+        assert times == [ts_a, ts_b]
+        # 反查失败不得被吞成「无 id」（R21：查询故障 ≠ 未命中）
+        assert call.kwargs["suppress_errors"] is False
+
+    @pytest.mark.asyncio
+    async def test_requery_error_propagates(self):
+        """D02-05：反查 DB 故障必须上抛，不得返回部分/空 id 列表伪装成功。"""
+        dao = self._dao()
+        dao._read_db = AsyncMock(side_effect=DatabaseQueryError("boom"))
+        with pytest.raises(DatabaseQueryError) as exc_info:
+            await dao.save_market_news_batch(
+                [
+                    {
+                        "ts_code": "600519.SH",
+                        "source_kind": "news",
+                        "title": "a",
+                        "publish_time": datetime.datetime(2024, 6, 15),
+                    }
+                ]
+            )
+        assert "boom" in str(exc_info.value)
+        assert dao._save_upsert.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_large_batch_requery_keeps_two_params(self):
+        """D02-05：大批量反查参数恒为 2 个数组，不会触发 asyncpg 参数数上限。"""
+        dao = self._dao()
+        dao._read_db = AsyncMock(return_value=pd.DataFrame())
+        base = datetime.datetime(2024, 6, 15)
+        docs = [
+            {"ts_code": f"{i:06d}.SZ", "source_kind": "news", "title": f"t{i}", "publish_time": base}
+            for i in range(20000)
+        ]
+        await dao.save_market_news_batch(docs)
         params = dao._read_db.call_args[0][1]
-        # 复合冲突键 IN 条件：2 条 → 2 组 $N 占位符（R4 参数化，无字符串拼接用户输入）
-        assert "WHERE (content_hash, publish_time) IN (($1,$2),($3,$4))" in sql
-        # 平铺参数：hash/hash(2条) + 2× publish_time，均为绑定值（非拼入 SQL）
-        assert len(params) == 4
+        assert len(params) == 2
+        assert len(params[0]) == 20000
+        assert len(params[1]) == 20000
 
     @pytest.mark.asyncio
     async def test_returns_ids_in_doc_order_from_requery(self):
@@ -162,10 +196,32 @@ class TestSaveMarketNewsBatch:
                 },
             ]
         )
-        # 只有第二个 doc 进入反查 → 单组占位符
+        # 只有第二个 doc 进入反查 → 数组参数各含 1 个元素
         sql = dao._read_db.call_args[0][0]
-        assert "IN (($1,$2))" in sql
+        params = dao._read_db.call_args[0][1]
+        assert "UNNEST($1::text[], $2::timestamp[])" in sql
+        assert len(params[0]) == 1 and len(params[1]) == 1
         assert result == []
+
+
+class TestMarketNewsNullProtectedColumns:
+    """D02-05：MarketNews 已打分/已分类字段须声明 null_protected，批量 UPSERT 用 COALESCE 保护。"""
+
+    def test_scored_and_category_fields_declare_null_protected(self):
+        table = MarketNews.__table__
+        expected = {"tags", "category_l1", "category_l2", "sentiment"}
+        actual = {c.name for c in table.columns if c.info.get("null_protected", False)}
+        assert expected <= actual
+
+    def test_null_protected_does_not_alter_column_types_or_nullability(self):
+        """info 仅影响 UPSERT 更新分支，不进入 DDL（无需 Alembic 迁移）。"""
+        table = MarketNews.__table__
+        assert table.c.sentiment.type.length == 16
+        assert table.c.category_l1.type.length == 32
+        assert table.c.category_l2.type.length == 64
+        assert table.c.tags.type.length is None
+        for name in ("tags", "category_l1", "category_l2", "sentiment"):
+            assert table.c[name].nullable is True
 
 
 # ---------- B4 match_news_to_stock 直接关联（§15.1 用例） ----------

@@ -677,7 +677,8 @@ class TestMarketDaoSaveMarketNewsBatch:
         assert result == [101]
         dao._save_upsert.assert_called_once()  # noqa: weak-assertion upsert 走批量路径由下行 _read_db call_args 的 SQL 形状强断言
         call_args = dao._read_db.call_args
-        assert "IN (($1,$2))" in call_args[0][0]
+        assert "UNNEST($1::text[], $2::timestamp[])" in call_args[0][0]
+        assert call_args.kwargs["suppress_errors"] is False
 
     @pytest.mark.asyncio
     async def test_lookup_empty_returns_empty(self):
