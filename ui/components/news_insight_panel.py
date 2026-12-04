@@ -442,6 +442,8 @@ def NewsInsightPanel(
 ) -> ft.Container:  # pragma: no cover  # UI 组件闭包（hooks/事件处理器）不可无头单测
     """新闻风险解读面板（按 phase 渲染；不创建业务 VM）。"""
     ft.use_state(get_observable_state)
+    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
 
     expanded_idx, set_expanded_idx = ft.use_state(-1)
 

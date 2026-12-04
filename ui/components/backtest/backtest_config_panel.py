@@ -197,6 +197,8 @@ def BacktestConfigPanel(
     """
     # --- Subscribe to i18n changes (auto-rerender on locale switch) ---
     ft.use_state(get_observable_state)
+    # --- Subscribe to theme changes (auto-rerender on theme switch) ---
+    ft.use_state(AppColors.get_observable_state)
 
     # --- UI state (pure UI state, no VM) ---
     today = get_now().date()

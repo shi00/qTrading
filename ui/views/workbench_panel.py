@@ -223,6 +223,9 @@ def WorkbenchPanel(
     on_mcp: Callable[[], None] = _noop,
 ) -> ft.Container:
     """非模态研究工作台外壳（标题 / 关闭 / 四视角主体）。"""
+    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
+
     header = ft.Row(
         [
             ft.Text(

@@ -254,6 +254,8 @@ def TierApiPanel(system_vm: SystemViewModel) -> ft.Column:
 
     # --- 订阅 i18n 变更（自动重渲染）---
     ft.use_state(get_observable_state)
+    # --- 订阅主题变更（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
 
     # --- 局部状态 ---
     current_tier = vm.get_current_tier()

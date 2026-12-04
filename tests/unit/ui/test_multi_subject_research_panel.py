@@ -22,7 +22,7 @@ from services.agent_service.workflows import (
     build_subject_comparison,
     normalize_subjects,
 )
-from tests.unit.ui.render_helper import render_component
+from tests.unit.ui.component_renderer import make_component, render_once
 from ui.viewmodels.multi_subject_research_view_model import (
     MultiSubjectResearchState,
     SubjectCandidate,
@@ -124,7 +124,7 @@ def test_component_is_declarative() -> None:
 
 
 def test_renders_candidates_and_selected_count() -> None:
-    control = render_component(MultiSubjectResearchPanel, state=_pending_state(), **_callbacks())
+    control = render_once(make_component(MultiSubjectResearchPanel, state=_pending_state(), **_callbacks()))
 
     texts = _texts(control)
     assert "agent_multi_subject_title" in texts
@@ -133,7 +133,7 @@ def test_renders_candidates_and_selected_count() -> None:
 
 
 def test_pending_comparison_shows_no_conclusion_not_zero() -> None:
-    control = render_component(MultiSubjectResearchPanel, state=_pending_state(), **_callbacks())
+    control = render_once(make_component(MultiSubjectResearchPanel, state=_pending_state(), **_callbacks()))
 
     texts = _texts(control)
     joined = "\n".join(texts)
@@ -143,7 +143,7 @@ def test_pending_comparison_shows_no_conclusion_not_zero() -> None:
 
 
 def test_missing_subject_is_listed_in_partial_banner_and_row() -> None:
-    control = render_component(MultiSubjectResearchPanel, state=_missing_state(), **_callbacks())
+    control = render_once(make_component(MultiSubjectResearchPanel, state=_missing_state(), **_callbacks()))
 
     texts = _texts(control)
     joined = "\n".join(texts)
@@ -154,7 +154,7 @@ def test_missing_subject_is_listed_in_partial_banner_and_row() -> None:
 
 
 def test_comparison_table_renders_one_row_per_subject() -> None:
-    control = render_component(MultiSubjectResearchPanel, state=_missing_state(), **_callbacks())
+    control = render_once(make_component(MultiSubjectResearchPanel, state=_missing_state(), **_callbacks()))
 
     tables = [node for node in _walk(control) if isinstance(node, ft.DataTable)]
     assert len(tables) == 1

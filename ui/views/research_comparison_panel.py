@@ -396,6 +396,8 @@ def ResearchComparisonPanel(
     on_mcp_disconnect: Callable[[], None],
 ) -> ft.Container:
     """多模型对比面板（并列 / 表格两种对照，动作全部显式点击）。"""
+    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
 
     rows: list[ft.Control] = [_build_header(state, on_close=on_close)]
     if not state.available:
