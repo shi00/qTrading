@@ -1158,7 +1158,7 @@ class ResearchPanelPage:
         以实际输入控件（textarea/input aria-label）为可用性判据，比标题文案更贴近能力契约。
         """
 
-        if await self._composer_field().count() > 0:
+        if await self.page.has_text(I18n.get("agent_research_composer_label")):
             return True
         return await self.page.has_text(I18n.get("agent_research_composer"))
 
