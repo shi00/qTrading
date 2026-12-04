@@ -36,10 +36,11 @@ import flet as ft
 from flet_datatable2 import DataColumn2, DataRow2, DataTable2
 
 from ui.components.flet_type_helpers import safe_controls
-from ui.i18n import I18n
+from ui.i18n import I18n, get_observable_state
 from ui.testing.anchor import anchored
 from ui.testing.e2e_ids import Eid
 from ui.theme import AppColors, AppStyles
+from utils.app_env import is_e2e_mode
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
@@ -501,7 +502,7 @@ def _build_row_cells(
 
 
 @ft.component
-def DataTable2Table(
+def _DataTable2Table(
     rows: list[dict[str, Any]] | None = None,
     columns: list[dict[str, Any]] | None = None,
     sort_col: str | None = None,
@@ -516,8 +517,9 @@ def DataTable2Table(
     col_widths_key: str | None = None,
     on_load_col_widths: Callable[[], dict[str, int] | None] | None = None,
     on_persist_col_widths: Callable[[dict[str, int]], None] | None = None,
+    fixed_left_columns: int = 0,
 ) -> ft.Control:
-    """DataTable2 适配层表格 — 参数与 ``PaginatedTable`` 完全一致, 行为等价。
+    """DataTable2 适配层表格 — 参数与 ``PaginatedTable`` 一致 (新增 ``fixed_left_columns``)。
 
     Args:
         rows: 当页行数据 (dict 列表); ``DataTable2`` 原生按需构建可见行。
@@ -534,12 +536,18 @@ def DataTable2Table(
         col_widths_key: 列宽持久化键; 变化时经 use_effect 重新加载。
         on_load_col_widths: 列宽读取回调 (返回 {col_id: width} 或 None); 父 VM 同步返回。
         on_persist_col_widths: 列宽写入回调 (drag end 时上抛); 父 VM 异步写盘 (R16 合规)。
+        fixed_left_columns: 左侧冻结列数 (DataTable2 原生 sticky columns); 宽表用于冻结
+            代码/名称等首列, 0 表示不冻结。
 
     Returns:
         ``DataTable2`` (``expand=True`` — PoC 硬约束 1, 否则行完全不构建)。
     """
-    # theme 订阅 (表格色随主题自动重渲染)
-    ft.use_state(AppColors.get_observable_state)
+    # theme / i18n 订阅: 表格业务色 (Layer-2) 与表头/动作列文案随主题、locale 自动重渲染。
+    # 二者同时作为 use_memo 依赖 (theme_name / locale), 避免切主题/语言后命中旧缓存。
+    theme_state, _ = ft.use_state(AppColors.get_observable_state)
+    i18n_state, _ = ft.use_state(get_observable_state)
+    theme_name = theme_state.theme_name
+    locale = i18n_state.locale
 
     rows_list = rows or []
     cols_list = columns or []
@@ -599,19 +607,33 @@ def DataTable2Table(
 
     # 动作列: on_row_detail / on_row_research 非空时追加到列尾, 参与宽度/对齐计算。
     # 同时有「详情」与「发起研究」时列宽加倍, 保证两个键盘可达入口不互相挤压。
-    effective_cols: list[dict[str, Any]] = cols_list
-    if on_row_detail is not None or on_row_research is not None:
-        effective_cols = [
+    has_detail = on_row_detail is not None
+    has_research = on_row_research is not None
+
+    def _compute_effective_cols() -> list[dict[str, Any]]:
+        if not has_detail and not has_research:
+            return cols_list
+        return [
             *cols_list,
             {
                 "id": DETAIL_COL_ID,
-                "label": I18n.get("col_actions" if on_row_research is not None else "col_details"),
-                "width": DETAIL_COL_WIDTH * (2 if on_row_research is not None else 1),
+                "label": I18n.get("col_actions" if has_research else "col_details"),
+                "width": DETAIL_COL_WIDTH * (2 if has_research else 1),
                 "action": _DETAIL_ACTION,
             },
         ]
+
+    # 列集只在列定义/动作列开关/locale (动作列 label) 变化时重建。
+    effective_cols = ft.use_memo(
+        _compute_effective_cols,
+        dependencies=[columns, has_detail, has_research, locale],
+    )
     data_cols, action_cols = _split_action_columns(effective_cols)
-    col_alignments = _column_alignments(effective_cols, rows_list)
+    # 对齐推断只依赖列集与行数据; 与主题/locale/列宽无关, 拖拽列宽不重算。
+    col_alignments = ft.use_memo(
+        lambda: _column_alignments(effective_cols, rows_list),
+        dependencies=[effective_cols, rows],
+    )
     # 与旧表 list_view_key 等价: 行集合对象变化即重建, 避免翻页后沿用上一页的滚动偏移
     rows_token = id(rows_list)
 
@@ -685,29 +707,49 @@ def DataTable2Table(
         for col in effective_cols
     ]
 
-    data_rows = [
-        DataRow2(
-            cells=_build_row_cells(
-                row_data,
-                data_cols,
-                action_cols,
-                col_alignments,
-                row_anchor,
-                on_row_detail,
-                detail_anchor,
-                on_row_research,
-                has_row_click=on_row_click is not None,
-            ),
-            on_tap=_make_row_click_handler(on_row_click, row_data) if on_row_click is not None else None,
-            # 行级 color 会覆盖表级 data_row_color (datatable2 取 row.color ?? data_row_color),
-            # 故 hover 态必须同时在行级声明, 否则斑马底色会让 hover 高亮失效 (审查 Important-1)。
-            color={
-                ft.ControlState.DEFAULT: AppStyles.data_table_row(abs_idx),
-                ft.ControlState.HOVERED: AppStyles.data_table_row(abs_idx, is_hovered=True),
-            },
-        )
-        for abs_idx, row_data in enumerate(rows_list)
-    ]
+    def _build_data_rows() -> list[DataRow2]:
+        has_row_click = on_row_click is not None
+        return [
+            DataRow2(
+                cells=_build_row_cells(
+                    row_data,
+                    data_cols,
+                    action_cols,
+                    col_alignments,
+                    row_anchor,
+                    on_row_detail,
+                    detail_anchor,
+                    on_row_research,
+                    has_row_click=has_row_click,
+                ),
+                on_tap=_make_row_click_handler(on_row_click, row_data) if on_row_click is not None else None,
+                # 行级 color 会覆盖表级 data_row_color (datatable2 取 row.color ?? data_row_color),
+                # 故 hover 态必须同时在行级声明, 否则斑马底色会让 hover 高亮失效 (审查 Important-1)。
+                color={
+                    ft.ControlState.DEFAULT: AppStyles.data_table_row(abs_idx),
+                    ft.ControlState.HOVERED: AppStyles.data_table_row(abs_idx, is_hovered=True),
+                },
+            )
+            for abs_idx, row_data in enumerate(rows_list)
+        ]
+
+    # 行控件只在行数据/列集/对齐/主题/locale/回调变化时重建; 拖拽列宽只改 col_widths,
+    # 不入依赖 → 仅重建轻量 data_columns, 跳过全部 DataRow2/DataCell/Container 重建。
+    data_rows = ft.use_memo(
+        _build_data_rows,
+        dependencies=[
+            rows,
+            effective_cols,
+            col_alignments,
+            theme_name,
+            locale,
+            on_row_click,
+            row_anchor,
+            on_row_detail,
+            detail_anchor,
+            on_row_research,
+        ],
+    )
 
     return DataTable2(
         columns=data_columns,
@@ -717,6 +759,13 @@ def DataTable2Table(
         # PoC 硬约束 1: expand=True 必须, 否则行完全不构建 (实测 0 行)
         expand=True,
         fixed_top_rows=1,
+        # 宽表水平滚动时冻结首列 (配合 fixed_columns_color: 冻结列底色与表体一致)
+        fixed_left_columns=fixed_left_columns,
+        fixed_columns_color=AppColors.SURFACE,
+        fixed_corner_color=AppColors.TABLE_HEADER_BG,
+        # 视口按需构建 (行数≥100 且等高且 fixed_top_rows>=1); E2E 下显式关闭,
+        # 保证语义树中所有行控件确定存在、选择器可稳定定位。
+        build_rows_on_demand=not is_e2e_mode(),
         min_width=total_w,
         # 列宽语义对齐旧表: 列宽已含单元格 padding, 关闭主题默认的列间距/水平外边距,
         # 否则每列实际可用宽度比旧表少约 20px (持久化列宽会显得变窄、更早省略)
@@ -732,3 +781,8 @@ def DataTable2Table(
         heading_row_color=AppColors.TABLE_HEADER_BG,
         visible_horizontal_scroll_bar=True,
     )
+
+
+# 外层 memo: props (rows/columns/回调等) 未变化且组件未被主题/locale/列宽状态置脏时跳过重渲染。
+# 注意: ft.memo 包装器不保留函数签名, 单测以 ``_DataTable2Table`` 作为可渲染入口。
+DataTable2Table = ft.memo(_DataTable2Table)
