@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import flet as ft
 import pytest
@@ -1726,3 +1726,61 @@ def test_composer_dock_shows_frozen_deep_review_hint() -> None:
         isinstance(item, ft.Text) and item.value == I18n.get("agent_research_deep_review_frozen")
         for item in _walk(control)
     )
+
+
+class TestBudgetRefreshDebounce:
+    """P2-07: 正文/模型变化触发的预算重算必须防抖，仅到期后提交一次。"""
+
+    def test_expired_timer_refreshes_once(self, monkeypatch) -> None:
+        from ui.views import research_observer_panel as panel_mod
+
+        monkeypatch.setattr(panel_mod, "BUDGET_DEBOUNCE_SECONDS", 0.01)
+        calls: list[str] = []
+
+        async def _run() -> None:
+            await panel_mod._refresh_budget_after_debounce(lambda: calls.append("budget"))
+
+        asyncio.run(_run())
+        assert calls == ["budget"], "防抖到期后应且仅应刷新一次"
+
+    def test_cancelled_timer_skips_refresh_and_propagates(self, monkeypatch) -> None:
+        """R2: 未到期 timer 被取消时不再刷新，CancelledError 必须传播。"""
+        from ui.views import research_observer_panel as panel_mod
+
+        monkeypatch.setattr(panel_mod, "BUDGET_DEBOUNCE_SECONDS", 10)
+        calls: list[str] = []
+
+        async def _run() -> None:
+            task = asyncio.create_task(panel_mod._refresh_budget_after_debounce(lambda: calls.append("budget")))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await task
+            assert isinstance(exc_info.value, asyncio.CancelledError), "取消须以 CancelledError 传播"
+            assert task.cancelled(), "被取消的 timer 任务应处于 cancelled 状态"
+
+        asyncio.run(_run())
+        assert calls == [], "未到期即取消的 timer 不得触发刷新"
+
+    def test_schedule_runs_task_and_returns_timer_cancel(self) -> None:
+        from ui.views import research_observer_panel as panel_mod
+
+        page = MagicMock()
+        timer = MagicMock()
+        page.run_task.return_value = timer
+        callback = MagicMock()
+
+        with patch.object(panel_mod, "_get_page", return_value=page):
+            cleanup = panel_mod._schedule_budget_refresh(callback)
+
+        assert page.run_task.call_count == 1, "每个依赖变化只提交一个防抖 timer"
+        assert page.run_task.call_args.args == (panel_mod._refresh_budget_after_debounce, callback)
+        assert callable(cleanup), "cleanup 必须取消未到期 timer"
+        cleanup()
+        timer.cancel.assert_called_once_with()
+
+    def test_schedule_without_page_is_noop(self) -> None:
+        from ui.views import research_observer_panel as panel_mod
+
+        with patch.object(panel_mod, "_get_page", return_value=None):
+            assert panel_mod._schedule_budget_refresh(lambda: None) is None
