@@ -1611,6 +1611,7 @@ class _FakeIntake:
         self.plan_calls: list[tuple[Any, str, int]] = []
         self.revise_calls: list[tuple[str | None, str | None]] = []
         self.model_connection_calls: list[str | None] = []
+        self.deep_review_calls: list[bool] = []
 
     async def start_question(
         self,
@@ -1623,10 +1624,12 @@ class _FakeIntake:
         role_prompt_refs: Any = (),
         skill_refs: Any = (),
         mcp_selection: tuple[Any, ...] = (),
+        deep_review: bool = False,
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
     ) -> Any:
+        self.deep_review_calls.append(deep_review)
         self.question_calls.append((text, mode, session_id, expected_revision, mcp_selection))
         self.revise_calls.append((revise_source_message_id, revise_causal_cutoff_message_id))
         self.model_connection_calls.append(model_connection_id)
@@ -1684,6 +1687,32 @@ class TestComposer:
         assert vm.state.composer_text == ""
         assert vm.state.composer_pending is False
         assert vm.state.last_dispatch_reason == DispatchReasonView(code="mode_research_disabled")
+
+    @pytest.mark.asyncio
+    async def test_deep_review_toggle_is_frozen_with_first_question(self) -> None:
+        intake = _FakeIntake(
+            dispatch=SimpleNamespace(submitted=False, reason_code="mode_research_disabled", reason_params=())
+        )
+        vm = ResearchObserverViewModel(_FakeService(), intake=intake)
+        vm.set_composer_text("研究银行股")
+        vm.set_composer_mode("discuss")
+
+        vm.toggle_deep_review()
+        await vm.send_first_question()
+
+        assert intake.deep_review_calls == [True]
+        assert vm.state.deep_review_enabled is True
+        assert vm.state.deep_review_frozen is True
+
+    def test_deep_review_toggle_ignored_while_composer_pending(self) -> None:
+        """首问发送中不再接受开关变更（避免状态与实际冻结不一致）。"""
+
+        vm = ResearchObserverViewModel(_FakeService(), intake=_FakeIntake())
+        vm._set_state(composer_pending=True)
+
+        vm.toggle_deep_review()
+
+        assert vm.state.deep_review_enabled is False
 
     @pytest.mark.asyncio
     async def test_default_closed_dispatch_reason_is_explainable(self) -> None:
@@ -2291,6 +2320,39 @@ class TestStreamingAndCatchUp:
         await asyncio.sleep(0.1)
 
         assert vm.state.stream_text == "新尝试"
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_stream_hub_thinking_and_compaction_are_temporary_channels(self) -> None:
+        """F-06：思考摘要/压缩提示只进临时通道，回合结束即清空（不入历史，E4）。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish("s-1", SessionStreamEvent(kind="thinking_summary", text_delta="先想"))
+        hub.publish("s-1", SessionStreamEvent(kind="thinking_summary", text_delta="再想"))
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(kind="compaction_start", compaction_reason="threshold", messages_before=8),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_thinking_summary == "先想再想"
+        assert vm.state.stream_text == "", "思考摘要不得混入可见正文"
+        assert vm.state.stream_fragments == (), "临时通道不得生成历史片段"
+        assert vm.state.stream_compaction_kind == "compaction_start"
+        assert vm.state.stream_compaction_reason == "threshold"
+        assert vm.state.stream_compaction_messages_before == 8
+
+        hub.publish("s-1", SessionStreamEvent(kind="finish"))
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_thinking_summary == ""
+        assert vm.state.stream_compaction_kind is None
+        assert vm.state.stream_compaction_reason is None
+        assert vm.state.stream_compaction_messages_before is None
         vm._stop_stream_watch()
         await asyncio.sleep(0)
 

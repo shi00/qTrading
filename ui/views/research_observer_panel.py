@@ -44,6 +44,10 @@ from ui.views.research_observer_session_list import build_session_list
 PANEL_WIDTH = 440
 
 
+def _ignore_text_pair(_first: str, _second: str) -> None:
+    return None
+
+
 def _ignore_text(_value: str) -> None:
     pass
 
@@ -413,6 +417,8 @@ def _build_body(
     on_toggle_mcp_scope: Callable[[str], None] = _ignore_text,
     on_select_model: Callable[[str], None] = _ignore_text,
     on_select_role: Callable[[str], None] = _ignore_text,
+    on_toggle_deep_review: Callable[[], None] = _ignore_click,
+    on_toggle_role_skill: Callable[[str, str], None] = _ignore_text_pair,
     on_select_session_model: Callable[[str], None] = _ignore_text,
     on_clear_session_model: Callable[[], None] = _ignore_click,
     on_add_materials: Callable[[], None] = _ignore_click,
@@ -532,6 +538,8 @@ def _build_body(
         on_toggle_mcp_scope=on_toggle_mcp_scope,
         on_select_model=on_select_model,
         on_select_role=on_select_role,
+        on_toggle_deep_review=on_toggle_deep_review,
+        on_toggle_role_skill=on_toggle_role_skill,
         options_expanded=composer_options_expanded,
         on_toggle_options=on_toggle_composer_options,
         extra_options=[
@@ -677,6 +685,8 @@ def ResearchObserverPanel(
     on_load_mcp_scope: Callable[[], None] = _ignore_click,
     on_select_model: Callable[[str], None] = _ignore_text,
     on_select_role: Callable[[str], None] = _ignore_text,
+    on_toggle_deep_review: Callable[[], None] = _ignore_click,
+    on_toggle_role_skill: Callable[[str, str], None] = _ignore_text_pair,
     on_select_session_model: Callable[[str], None] = _ignore_text,
     on_clear_session_model: Callable[[], None] = _ignore_click,
     on_add_materials: Callable[[], None] = _ignore_click,
@@ -761,6 +771,8 @@ def ResearchObserverPanel(
         on_toggle_mcp_scope=on_toggle_mcp_scope,
         on_select_model=on_select_model,
         on_select_role=on_select_role,
+        on_toggle_deep_review=on_toggle_deep_review,
+        on_toggle_role_skill=on_toggle_role_skill,
         on_select_session_model=on_select_session_model,
         on_clear_session_model=on_clear_session_model,
         on_add_materials=on_add_materials,

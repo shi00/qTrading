@@ -38,6 +38,7 @@ from ui.viewmodels.research_observer_view_model import (
     ResearchObserverState,
     RoleOption,
     SessionListItemView,
+    SkillOption,
     SessionMessageView,
     build_duration_segments,
     cost_state_view,
@@ -45,10 +46,15 @@ from ui.viewmodels.research_observer_view_model import (
 from ui.views.research_observer_artifacts import build_comparison_entry
 from ui.views.research_observer_composer import (
     build_answer_preview as _build_answer_preview,
+    build_compaction_notice,
     build_composer as _build_composer,
+    build_composer_dock,
     build_plan_preview as _build_plan_preview,
+    build_skill_selection,
+    build_thinking_summary,
     dispatch_reason_text,
 )
+from ui.views.research_observer_composer import _ignore_text_pair as _composer_ignore_text_pair
 from ui.views import research_observer_conversation as conversation_mod
 from ui.views.research_observer_conversation import (
     MessageActionHandlers,
@@ -1552,4 +1558,198 @@ def test_top_bar_has_session_dropdown_and_progress_capsule() -> None:
     )
     assert any(
         isinstance(control, ft.Text) and control.key == "agent_research_session_title" for control in _walk(top_bar)
+    )
+
+
+def test_compaction_notice_renders_reason_and_counts() -> None:
+    state = ResearchObserverState(
+        stream_compaction_kind="compaction_start",
+        stream_compaction_reason="threshold",
+        stream_compaction_messages_before=12,
+    )
+
+    control = build_compaction_notice(state)
+
+    assert isinstance(control, ft.Text)
+    expected = I18n.get("agent_research_compaction_started_fmt").format(
+        reason=I18n.get("agent_research_compaction_reason_threshold"), messages="12"
+    )
+    assert control.value == expected
+
+
+def test_compaction_notice_unknown_reason_and_missing_count_uses_unknown() -> None:
+    state = ResearchObserverState(
+        stream_compaction_kind="compaction_start",
+        stream_compaction_reason="oops",
+        stream_compaction_messages_before=None,
+    )
+
+    control = build_compaction_notice(state)
+
+    assert isinstance(control, ft.Text)
+    expected = I18n.get("agent_research_compaction_started_fmt").format(
+        reason=I18n.get("agent_research_compaction_reason_unknown"),
+        messages=I18n.get("model_usage_unknown"),
+    )
+    assert control.value == expected
+
+
+def test_compaction_notice_finished_and_absent() -> None:
+    assert build_compaction_notice(ResearchObserverState()) is None
+
+    control = build_compaction_notice(
+        ResearchObserverState(
+            stream_compaction_kind="compaction_end",
+            stream_compaction_messages_before=3,
+        )
+    )
+
+    assert isinstance(control, ft.Text)
+    assert control.value == I18n.get("agent_research_compaction_finished_fmt").format(messages="3")
+
+
+def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
+    toggled: list[bool] = []
+    state = ResearchObserverState(
+        available=True,
+        composer_available=True,
+        stream_thinking_summary="思考摘要",
+        stream_compaction_kind="compaction_end",
+        stream_compaction_messages_before=4,
+    )
+
+    control = build_composer_dock(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+        on_toggle_deep_review=lambda: toggled.append(True),
+        options_expanded=True,
+    )
+
+    checkbox = next(item for item in _walk(control) if isinstance(item, ft.Checkbox))
+    assert checkbox.key == "agent_research_deep_review_toggle"
+    assert checkbox.value is False
+    assert checkbox.label == I18n.get("agent_research_deep_review_toggle")
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_deep_review_hint")
+        for item in _walk(control)
+    )
+    assert any(
+        isinstance(item, ft.ExpansionTile) and item.key == "agent_research_thinking_summary" for item in _walk(control)
+    )
+    cast(Any, checkbox.on_change)(None)
+    assert toggled == [True]
+
+
+def test_panel_default_callbacks_and_session_model_text_are_safe() -> None:
+    from ui.views import research_observer_panel as panel_module
+
+    assert panel_module._ignore_text_pair("a", "b") is None
+    assert panel_module._ignore_optional_text(None) is None
+    assert panel_module._ignore_mode("discuss") is None
+    assert panel_module._ignore_decision("decision") is None
+    assert panel_module._ignore_three_texts("a", "b", "c") is None
+    assert panel_module._ignore_tab(1) is None
+    unavailable = panel_module._session_model_text(ResearchObserverState())
+    assert unavailable == I18n.get("agent_research_session_model_unavailable")
+    inherit = panel_module._session_model_text(ResearchObserverState(session_model_available=True))
+    assert inherit == I18n.get("agent_research_session_model_inherit")
+
+
+def test_composer_renders_thinking_and_compaction_temporary_channels() -> None:
+    state = ResearchObserverState(
+        stream_thinking_summary="思考摘要",
+        stream_compaction_kind="compaction_start",
+        stream_compaction_reason="threshold",
+        stream_compaction_messages_before=6,
+    )
+
+    control = _build_composer(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+    )
+
+    nodes = list(_walk(control))
+    assert any(isinstance(item, ft.Text) and item.key == "agent_research_compaction_notice" for item in nodes)
+
+
+def test_thinking_summary_renders_only_when_present_and_starts_collapsed() -> None:
+    assert build_thinking_summary(ResearchObserverState()) is None
+
+    control = build_thinking_summary(ResearchObserverState(stream_thinking_summary="摘要正文"))
+
+    assert isinstance(control, ft.ExpansionTile)
+    assert control.expanded is False
+    assert isinstance(control.controls[0], ft.Text)
+    assert control.controls[0].value == "摘要正文"
+
+
+def test_composer_ignore_text_pair_is_noop() -> None:
+    assert _composer_ignore_text_pair("a", "b") is None
+
+
+def test_skill_selection_without_options_shows_empty_hint() -> None:
+    frozen_state = ResearchObserverState(skill_selection_frozen=(("skill-1", "1"),))
+
+    control = build_skill_selection(frozen_state)
+
+    assert not any(isinstance(item, ft.Checkbox) for item in _walk(control))
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_skill_empty") for item in _walk(control)
+    )
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_skill_frozen_fmt").format(count=1)
+        for item in _walk(control)
+    )
+
+
+def test_skill_selection_renders_authorized_options_and_binds_toggle() -> None:
+    toggled: list[tuple[str, str]] = []
+    option = SkillOption(skill_id="skill-1", version="2", display_name="财报拆解")
+    state = ResearchObserverState(
+        skill_options=(option,),
+        skill_selection=(option.key,),
+    )
+
+    control = build_skill_selection(
+        state, on_toggle_role_skill=lambda skill_id, version: toggled.append((skill_id, version))
+    )
+
+    checkbox = next(item for item in _walk(control) if isinstance(item, ft.Checkbox))
+    assert checkbox.key == "agent_research_skill_skill-1_2"
+    assert checkbox.value is True
+    assert checkbox.label == I18n.get("agent_research_skill_option_fmt").format(name="财报拆解", version="2")
+    cast(Any, checkbox.on_change)(None)
+    assert toggled == [("skill-1", "2")]
+
+
+def test_skill_selection_reports_scope_error_without_options() -> None:
+    state = ResearchObserverState(skill_scope_error_key="agent_research_skill_scope_error")
+
+    control = build_skill_selection(state)
+
+    assert not any(isinstance(item, ft.Checkbox) for item in _walk(control))
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_skill_scope_error")
+        for item in _walk(control)
+    )
+
+
+def test_composer_dock_shows_frozen_deep_review_hint() -> None:
+    state = ResearchObserverState(available=True, composer_available=True, deep_review_frozen=True)
+
+    control = build_composer_dock(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+        options_expanded=True,
+    )
+
+    assert any(
+        isinstance(item, ft.Text) and item.value == I18n.get("agent_research_deep_review_frozen")
+        for item in _walk(control)
     )

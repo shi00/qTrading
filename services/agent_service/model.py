@@ -116,6 +116,8 @@ _SKIPPED_RESPONSE_PART_KINDS: Final[tuple[str, ...]] = ("thinking",)
 
 #: 流事件工具分片的 vendor id 前缀（_parts_manager 按 vendor id 聚合增量）
 _TOOL_VENDOR_PREFIX: Final[str] = "tool"
+#: 思考摘要分片的稳定 vendor id（单回合单 ThinkingPart，仅临时展示）。
+_THINKING_VENDOR_PREFIX: Final[str] = "thinking"
 
 #: 模型调用身份派生类型标签（``stable_id`` 的身份域，发布后不得改写）
 _MODEL_CALL_ID_KIND: Final[str] = "chat_turn"
@@ -891,6 +893,15 @@ class GatewayStreamedResponse(StreamedResponse):
                     if item.text_delta is None:
                         raise ModelTurnProtocolError("invalid_field", "$.text_delta")
                     for event in self._parts_manager.handle_text_delta(vendor_part_id=None, content=item.text_delta):
+                        yield event
+                case "thinking_summary":
+                    # 只读思考摘要（E4）：仅临时展示通道；历史映射跳过 ThinkingPart，
+                    # 不进入公开桥/导出。无摘要请求时不产生该事件。
+                    if item.text_delta is None:
+                        raise ModelTurnProtocolError("invalid_field", "$.text_delta")
+                    for event in self._parts_manager.handle_thinking_delta(
+                        vendor_part_id=_THINKING_VENDOR_PREFIX, content=item.text_delta
+                    ):
                         yield event
                 case "tool_call_delta":
                     # M04：SDK 语义（锁定版 ToolCallPartDelta.apply）——tool_name 是

@@ -563,6 +563,67 @@ def _assert_fixed_candidate_egress(litellm_model: str, bare_model: str, attempt_
         )
 
 
+def _supports_anthropic_thinking_summary(model: str) -> bool:
+    """Anthropic 4.5+ 才接受显式 ``thinking.display="summarized"``（按模型名保守判定）。"""
+
+    lowered = model.lower()
+    if not lowered.startswith(("anthropic/", "bedrock/", "vertex_ai/")):
+        return False
+    return any(
+        token in lowered
+        for token in (
+            "claude-sonnet-4-5",
+            "claude-opus-4-5",
+            "claude-haiku-4-5",
+            "claude-sonnet-4-6",
+            "claude-opus-4-6",
+            "claude-haiku-4-6",
+        )
+    )
+
+
+def _thinking_summary_request(effort: str, model: str, max_output_tokens: int | None) -> dict[str, Any] | None:
+    """按供应商把 ``thinking_policy.summary`` 转译为可读摘要请求（不可判定即 None）。
+
+    只对明确支持 ``display`` 的 Anthropic 4.5+ 显式请求摘要；预算取 litellm 官方
+    努力档常量，并保证 ``budget_tokens < max_tokens``（Anthropic 硬约束）。其他
+    供应商/模型保持既有 ``reasoning_effort`` 路径，不发送未知参数。
+    """
+
+    if max_output_tokens is None or not _supports_anthropic_thinking_summary(model):
+        return None
+    try:
+        from litellm.constants import (
+            DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+            DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+            DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
+            DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+            DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
+            DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
+        )
+    except Exception:
+        return None
+    budgets = {
+        "minimal": DEFAULT_REASONING_EFFORT_MINIMAL_THINKING_BUDGET,
+        "low": DEFAULT_REASONING_EFFORT_LOW_THINKING_BUDGET,
+        "medium": DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
+        "high": DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
+        "xhigh": DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
+        "max": DEFAULT_REASONING_EFFORT_MAX_THINKING_BUDGET,
+    }
+    budget = budgets.get(effort)
+    if not isinstance(budget, int):
+        return None
+    available = max_output_tokens - 1
+    if available < 1024:  # ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+        return None
+    return {
+        "type": "enabled",
+        "budget_tokens": min(budget, available),
+        "display": "summarized",
+    }
+
+
 def _check_reasoning_support(model: str) -> bool:
     """检查模型是否支持推理增强 (reasoning_content)
 
@@ -1614,10 +1675,18 @@ class LiteLLMClient:
                 and _check_prompt_caching_support(litellm_model)
             ):
                 request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
+        thinking_summary_requested = False
         if request.thinking_policy is not None:
             effort = request.thinking_policy.get("effort")
-            if isinstance(effort, str) and effort and _check_reasoning_support(litellm_model):
-                request_params["reasoning_effort"] = effort
+            if isinstance(effort, str) and effort:
+                summary = request.thinking_policy.get("summary")
+                thinking = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
+                if summary is True and thinking is not None:
+                    # 显式请求可读摘要（仅受支持的 Anthropic 4.5+）；不发送私有载荷。
+                    request_params["thinking"] = thinking
+                    thinking_summary_requested = True
+                elif _check_reasoning_support(litellm_model):
+                    request_params["reasoning_effort"] = effort
         if stream:
             request_params["stream"] = True
             request_params["stream_options"] = {"include_usage": True}
@@ -1645,7 +1714,9 @@ class LiteLLMClient:
                     api_version=api_version,
                 ) as strict_guard:
                     if stream:
-                        chat_response = await self._consume_chat_stream(request_params, on_event, deadline)
+                        chat_response = await self._consume_chat_stream(
+                            request_params, on_event, deadline, thinking_summary=thinking_summary_requested
+                        )
                     else:
                         chat_response = _interpret_chat_response(await _ai.acompletion(**request_params))
         except asyncio.CancelledError:
@@ -1671,6 +1742,8 @@ class LiteLLMClient:
         request_params: dict,
         on_event: ChatStreamEventHandler | None,
         deadline: float,
+        *,
+        thinking_summary: bool = False,
     ) -> ChatTurnResponse:
         """消费真流 chunk（§6.4）：真实 delta 逐事件产出，finish/usage 分步确认。
 
@@ -1732,6 +1805,12 @@ class LiteLLMClient:
                             text_parts.append(content)
                             sequence += 1
                             await _emit(ChatStreamEvent(sequence=sequence, kind="text", text_delta=content))
+                        reasoning = getattr(delta, "reasoning_content", None)
+                        if thinking_summary and isinstance(reasoning, str) and reasoning:
+                            sequence += 1
+                            await _emit(
+                                ChatStreamEvent(sequence=sequence, kind="thinking_summary", text_delta=reasoning)
+                            )
                         refusal_delta = getattr(delta, "refusal", None)
                         if isinstance(refusal_delta, str) and refusal_delta:
                             refusal_parts.append(refusal_delta)
