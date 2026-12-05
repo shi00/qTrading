@@ -1138,16 +1138,28 @@ def SQLConsoleTab(state: DataExplorerState, vm: DataExplorerViewModel) -> ft.Col
         set_sql_text(sql)
 
     # --- 派生渲染数据 (声明式: 从 state 读取, L771 合规) ---
+    # P1-02: 与 TableViewerTab rows_data 同型 memo — CodeEditor.on_change 每次按键都会触发
+    # 重渲染；若每次重建行/列 list，DataTable2 key (= id(rows_list)) 随之变化，Flutter 端
+    # 整表卸载重建（滚动位置归零 + 打字卡顿）。sql_text 编辑不参与依赖，故按键命中缓存。
     MAX_ROWS_UI = _SQL_CONSOLE_MAX_ROWS
     all_sql_rows = state.sql_result_rows
     has_data = state.sql_success and bool(all_sql_rows)
-    if has_data:
-        display_rows = all_sql_rows[:MAX_ROWS_UI] if len(all_sql_rows) > MAX_ROWS_UI else all_sql_rows
-        result_cols = _build_sql_columns_spec(state.sql_result_columns, vm)
-        result_rows = _sql_rows_to_paginated_rows(display_rows, state.sql_result_columns)
-    else:
-        result_cols = []
-        result_rows = []
+    result_rows = ft.use_memo(
+        lambda: (
+            _sql_rows_to_paginated_rows(
+                all_sql_rows[:MAX_ROWS_UI] if len(all_sql_rows) > MAX_ROWS_UI else all_sql_rows,
+                state.sql_result_columns,
+            )
+            if has_data
+            else []
+        ),
+        dependencies=[has_data, all_sql_rows, state.sql_result_columns],
+    )
+    # 列名经 vm.get_column_alias 翻译（locale 相关），故 locale 变化需重建；行格式化与 locale 无关。
+    result_cols = ft.use_memo(
+        lambda: _build_sql_columns_spec(state.sql_result_columns, vm) if has_data else [],
+        dependencies=[has_data, state.sql_result_columns, get_observable_state().locale],
+    )
 
     is_executing = state.sql_is_executing
 
