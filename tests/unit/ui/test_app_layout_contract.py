@@ -186,15 +186,15 @@ class TestAppLayoutContract:
         """
         source = _code_source()
         for view_name in [
-            "HomeView(active=",
-            "ScreenerView(",
-            "BacktestView(",
-            "DataExplorerView(active=",
-            "TaskCenterView(active=",
-            "SettingsView(",
-            "WatchlistView(",
+            "ft.memo(HomeView)",
+            "ft.memo(ScreenerView)",
+            "ft.memo(BacktestView)",
+            "ft.memo(DataExplorerView)",
+            "ft.memo(TaskCenterView)",
+            "ft.memo(SettingsView)",
+            "ft.memo(WatchlistView)",
         ]:
-            assert view_name in source, f"必须函数调用消费 {view_name}"
+            assert view_name in source, f"必须函数调用消费（P1-01 记忆化）{view_name}"
 
     def test_no_change_tab_method(self):
         """DoD: 禁止命令式 change_tab / _execute_tab_switch (声明式用 use_state)。"""
@@ -277,15 +277,15 @@ class TestBuildPagesStack:
         """
         source = _code_source()
         for view_name in [
-            "HomeView(active=",
-            "ScreenerView(",
-            "BacktestView(",
-            "DataExplorerView(active=",
-            "TaskCenterView(active=",
-            "SettingsView(",
-            "WatchlistView(",
+            "ft.memo(HomeView)",
+            "ft.memo(ScreenerView)",
+            "ft.memo(BacktestView)",
+            "ft.memo(DataExplorerView)",
+            "ft.memo(TaskCenterView)",
+            "ft.memo(SettingsView)",
+            "ft.memo(WatchlistView)",
         ]:
-            assert view_name in source, f"_build_pages_stack 必须预创建 {view_name}"
+            assert view_name in source, f"_build_pages_stack 必须预创建（P1-01 记忆化）{view_name}"
 
 
 class TestBuildNavDestinations:

@@ -1511,21 +1511,55 @@ def _mount_layout(monkeypatch: Any, service: _FakeService) -> dict[str, Any]:
     component = make_component(mod.AppLayout, agent_wiring=SimpleNamespace(service=service, ready=True))
     page = _make_fake_page()
     run_mount_effects(component, page=page)
-    result = render_once(component)
-    return {"mod": mod, "component": component, "page": page, "result": result, "service": service}
+    app_result = render_once(component)
+    host = app_result.content
+    assert type(host).__name__ == "Component", "AppLayout 应挂载 AgentDrawersHost 壳层宿主"
+    run_mount_effects(host, page=page)
+    result = render_once(host)
+    nav_shell = result.content.controls[0].content.controls[0]
+    run_mount_effects(nav_shell, page=page)
+    render_once(nav_shell)
+    return {
+        "mod": mod,
+        "component": component,
+        "host_component": host,
+        "nav_shell": nav_shell,
+        "page": page,
+        "result": result,
+        "service": service,
+    }
 
 
 def _render(env: dict[str, Any]) -> ft.Container:
-    """重渲染并执行 deps 变化的 effect（读屏公告/角标同步在此触发）。"""
+    """重渲染并执行 deps 变化的 effect（读屏公告/角标同步在宿主内触发）。"""
 
-    run_render_effects(env["component"])
-    env["result"] = render_once(env["component"])
+    app_result = render_once(env["component"])
+    host = app_result.content
+    assert type(host).__name__ == "Component"
+    old_host = env.get("host_component")
+    if old_host is not None and old_host is not host:
+        host._migrate_state(old_host)
+    env["host_component"] = host
+    run_render_effects(host)
+    env["result"] = render_once(host)
     return env["result"]
 
 
+def _nav_shell_render(env: dict[str, Any]) -> Any:
+    """渲染 NavRailShell 子组件（P1-01 壳层拆分），跨重渲染迁移 state。"""
+
+    component = env["result"].content.controls[0].content.controls[0]
+    old = env.get("nav_shell")
+    if old is not None and old is not component:
+        component._migrate_state(old)
+    env["nav_shell"] = component
+    if old is None:
+        run_mount_effects(component, page=env["page"])
+    return render_once(component)
+
+
 def _leading_buttons(env: dict[str, Any]) -> list[Any]:
-    body_region = env["result"].content.controls[0]
-    rail = body_region.content.controls[0]
+    rail = _nav_shell_render(env)
     return rail.leading.content.controls
 
 
@@ -1542,8 +1576,7 @@ def test_decision_center_reachable_from_any_page(
     decision_toggle = buttons[5]
     assert decision_toggle.tooltip == "agent_decision_center_open"
 
-    body_region = env["result"].content.controls[0]
-    rail = body_region.content.controls[0]
+    rail = _nav_shell_render(env)
     assert len(rail.destinations) == 7, "不得新增第八业务导航"
 
     decision_toggle.on_click(MagicMock())
@@ -1770,7 +1803,7 @@ def test_poll_tick_stops_on_cancellation_and_unmount_cancels_task(
     assert sleeps["count"] >= 2, "首轮轮询应真正执行一次刷新后再进入下一轮"
 
     mount_task = env["page"].run_task.return_value
-    run_unmount_effects(env["component"])
+    run_unmount_effects(env["host_component"])
     assert mount_task.cancel.call_count >= 1, "卸载应取消轮询任务（不泄漏后台任务）"
 
 
