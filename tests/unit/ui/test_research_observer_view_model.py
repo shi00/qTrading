@@ -2570,6 +2570,88 @@ class TestLiveSync:
         assert vm.state.stream_fragments == ()
         await _cancel_and_assert_closed(watch, service)
 
+    @pytest.mark.asyncio
+    async def test_subscribe_failure_degrades_without_raising(self) -> None:
+        class _SubscribeFails(_FakeService):
+            def __init__(self) -> None:
+                super().__init__()
+                self.observe_calls = 0
+
+            def observe_session(self, *_args: Any, **_kwargs: Any) -> Any:
+                self.observe_calls += 1
+                raise _FakeError("PERSISTENCE_UNAVAILABLE")
+
+        service = _SubscribeFails()
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+
+        await asyncio.wait_for(vm.watch_live_events(), timeout=1)
+
+        assert service.observe_calls == 1
+        assert vm.state.session_title == "研究 A", "订阅失败不得清空既有快照或向上抛错"
+
+    @pytest.mark.asyncio
+    async def test_event_iteration_failure_degrades_and_closes_iterator(self) -> None:
+        class _IterationFails(_FakeService):
+            def __init__(self) -> None:
+                super().__init__()
+                self.closed = False
+
+            def observe_session(self, *_args: Any, **_kwargs: Any) -> Any:
+                async def _events() -> Any:
+                    try:
+                        raise _FakeError("PERSISTENCE_UNAVAILABLE")
+                        yield  # pragma: no cover - 生成器形态，实际不会到达
+                    finally:
+                        self.closed = True
+
+                return _events()
+
+        service = _IterationFails()
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+
+        await asyncio.wait_for(vm.watch_live_events(), timeout=1)
+
+        assert service.closed is True
+        assert vm.state.session_title == "研究 A", "读取面故障应降级为手动刷新，不得清空快照"
+
+    @pytest.mark.asyncio
+    async def test_iterator_exhaustion_ends_watch_without_cancel(self) -> None:
+        class _OneShot(_FakeService):
+            def observe_session(self, *_args: Any, **_kwargs: Any) -> Any:
+                async def _events() -> Any:
+                    yield SimpleNamespace(session_seq=1)
+
+                return _events()
+
+        service = _OneShot()
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        service.read = _session_read(title="研究 B")
+
+        await asyncio.wait_for(vm.watch_live_events(), timeout=1)
+
+        assert vm.state.session_title == "研究 B"
+
+    @pytest.mark.asyncio
+    async def test_session_change_exits_watch_loop(self) -> None:
+        service = _LiveEventsService()
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        assert vm.state.session_id == "s-1"
+
+        watch = asyncio.create_task(vm.watch_live_events())
+        await asyncio.sleep(0.01)
+        vm._preferred_session_id = "s-2"  # 模拟观察层切到另一会话
+        service.queue.put_nowait(SimpleNamespace(session_seq=1))
+        service.queue.put_nowait(SimpleNamespace(session_seq=2))
+
+        await asyncio.wait_for(watch, timeout=1)
+
+        assert vm.state.session_id == "s-2", "切会话后旧迭代器必须退出并交由订阅方重订"
+        assert service.closed is True
+
 
 class TestProgressSummary:
     """W-13：首层进度四问的文案状态（含显式未知，R21）。"""

@@ -4808,7 +4808,13 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
 
         loop = asyncio.get_running_loop()
         last_refresh_at: float | None = None
-        async for _event in iterator:
+        while True:
+            try:
+                # 事件内容不直接投影：它只是「有新持久事实」的唤醒信号，
+                # 权威内容统一由 refresh 从读取面重读（避免两套投影口径）。
+                await anext(iterator)
+            except StopAsyncIteration:
+                return
             if self._state.session_id != session_id:
                 return  # 已切会话：旧会话事件不得继续驱动刷新（订阅方会按新会话重订）
             if last_refresh_at is not None:
