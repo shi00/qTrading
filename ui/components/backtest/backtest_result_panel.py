@@ -26,15 +26,23 @@ from collections.abc import Callable
 
 import flet as ft
 import flet_charts as fch
+from flet_datatable2 import DataTable2
 
+from ui.components.datatable2_table import HEADER_HEIGHT as _TABLE_HEADING_HEIGHT
+from ui.components.datatable2_table import ROW_HEIGHT as _TABLE_ROW_HEIGHT
 from ui.components.flet_type_helpers import safe_controls
 from ui.i18n import I18n, get_observable_state, translate_strategy_name
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.backtest_view_model import TradeRow
+from utils.app_env import is_e2e_mode
 
 logger = logging.getLogger(__name__)
 
 _TRADES_PAGE_SIZE = 50
+
+# 表格最小宽度（触发水平滚动阈值；低于该宽度时 DataTable2 内部横向滚动）
+_TRADES_TABLE_MIN_WIDTH = 720
+_MONTHLY_TABLE_MIN_WIDTH = 520
 
 # AppStyles.COL_QUARTER 推断为 dict[str, int]，与 ft.ResponsiveNumber 不兼容，cast 一次复用
 _COL_QUARTER = typing.cast("ft.ResponsiveNumber", AppStyles.COL_QUARTER)
@@ -680,18 +688,27 @@ def _build_trades_table(
         content=ft.Column(
             controls=safe_controls(
                 [
-                    ft.DataTable(
+                    # DataTable2: 原生 sticky header + 双向滚动 (expand=True 必须, PoC 硬约束),
+                    # 表头不再随行滚动移出；不再外包 Column(scroll=AUTO)（会与内部滚动叠加）。
+                    DataTable2(
                         columns=columns,
                         rows=rows,
+                        expand=True,
+                        fixed_top_rows=1,
+                        data_row_height=_TABLE_ROW_HEIGHT,
+                        heading_row_height=_TABLE_HEADING_HEIGHT,
+                        min_width=_TRADES_TABLE_MIN_WIDTH,
+                        visible_horizontal_scroll_bar=True,
                         heading_row_color=AppColors.TABLE_HEADER_BG,
                         data_row_color={ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER},
                         border=ft.Border.all(1, AppColors.DIVIDER),
                         vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+                        # 视口按需构建行；E2E 下显式全量构建，保证语义树行控件确定性。
+                        build_rows_on_demand=not is_e2e_mode(),
                     ),
                     pagination,
                 ]
             ),
-            scroll=ft.ScrollMode.AUTO,
             expand=True,
         ),
         padding=AppStyles.SPACING_LG,
@@ -837,13 +854,23 @@ def _build_monthly_table(
         )
 
     return ft.Container(
-        content=ft.DataTable(
+        # DataTable2: 原生 sticky header + 内部纵向滚动，长周期（如 60 个月）末行不再被裁切；
+        # expand=True 必须（PoC 硬约束：否则行完全不构建），min_width 触发窄窗口水平滚动。
+        content=DataTable2(
             columns=columns,
             rows=rows,
+            expand=True,
+            fixed_top_rows=1,
+            data_row_height=_TABLE_ROW_HEIGHT,
+            heading_row_height=_TABLE_HEADING_HEIGHT,
+            min_width=_MONTHLY_TABLE_MIN_WIDTH,
+            visible_horizontal_scroll_bar=True,
             heading_row_color=AppColors.TABLE_HEADER_BG,
             data_row_color={ft.ControlState.HOVERED: AppColors.TABLE_ROW_HOVER},
             border=ft.Border.all(1, AppColors.DIVIDER),
             vertical_lines=ft.BorderSide(1, AppColors.DIVIDER),
+            # 视口按需构建行；E2E 下显式全量构建，保证语义树行控件确定性。
+            build_rows_on_demand=not is_e2e_mode(),
         ),
         padding=AppStyles.SPACING_LG,
         expand=True,
