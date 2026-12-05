@@ -46,7 +46,7 @@ import ast
 import asyncio
 import re
 from pathlib import Path
-from typing import TypeGuard
+from typing import TypeGuard, cast
 from unittest.mock import AsyncMock, MagicMock
 
 import flet as ft
@@ -698,7 +698,7 @@ class TestStockDetailDialogChartErrorPath:
 
     def test_chart_error_message_does_not_leak_token(self):
         """注入含 token 的异常到 _load_chart_async, 渲染的 ft.Text 不含明文 token。"""
-        from ui.components.stock_detail_dialog import _load_chart_async
+        from ui.components.stock_detail_dialog import _load_chart_async, _render_chart_state
 
         # mock data_processor.get_stock_history 抛出含明文 token 的异常
         mock_processor = MagicMock()
@@ -706,24 +706,27 @@ class TestStockDetailDialogChartErrorPath:
             side_effect=RuntimeError(f"API call failed: token={_SENSITIVE_TOKEN}")
         )
 
-        captured: list[ft.Control] = []
+        captured: list[tuple[str, object]] = []
 
-        def set_chart_content(control: ft.Control) -> None:
-            captured.append(control)
+        def set_chart_state(chart_state: tuple[str, object]) -> None:
+            captured.append(chart_state)
 
         asyncio.run(
             _load_chart_async(
                 data_processor=mock_processor,
                 stock_data={"ts_code": "000001.SZ", "name": "Test"},
                 ts_code="000001.SZ",
-                set_chart_content=set_chart_content,
+                set_chart_state=set_chart_state,
                 is_valid=lambda: True,
             )
         )
 
-        # 至少捕获到 progress 占位 + error 文本
+        # 至少捕获到 loading 纯数据 + error 纯数据
         assert len(captured) >= 2
-        error_control = captured[-1]
+        status, payload = captured[-1]
+        assert status == "error"
+        # 渲染期才解析 i18n 文案；error_classifier 返回通用 key，不含原始异常 str
+        error_control = _render_chart_state((status, cast(str, payload)))
         assert isinstance(error_control, ft.Text)
         rendered_text = str(error_control.value)
         # UI 渲染的 error message 不含明文 token(error_classifier 返回 i18n key)
