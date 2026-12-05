@@ -20,8 +20,14 @@ from ui.viewmodels.research_observer_view_model import ResearchObserverState
 from ui.viewmodels.research_workbench_view_model import (
     PERSPECTIVE_EVIDENCE,
     PERSPECTIVE_OVERVIEW,
+    QUERY_CANDIDATES_TITLE_KEY,
+    QueryCandidate,
     ResearchWorkbenchState,
+    WorkbenchFact,
+    WorkbenchRow,
     build_perspective_view,
+    build_query_palette,
+    parse_workbench_query,
 )
 from ui.views.workbench_command_menu import build_command_reference_menu
 from ui.views.workbench_panel import (
@@ -29,10 +35,10 @@ from ui.views.workbench_panel import (
     build_facts_section,
     build_perspective_content,
     build_perspective_tabs,
+    build_query_palette_section,
     build_rows_section,
     build_workbench_body,
 )
-from ui.viewmodels.research_workbench_view_model import WorkbenchFact, WorkbenchRow
 from tests.unit.ui.component_renderer import make_component, render_once
 
 pytestmark = pytest.mark.unit
@@ -177,3 +183,99 @@ def test_workbench_panel_shell_renders_title_and_close() -> None:
     assert header.controls[0].value == I18n.get("agent_workbench_title")
     header.controls[1].on_click(MagicMock())
     assert closed == [True]
+
+
+def _walk(control: Any) -> list[Any]:
+    items: list[Any] = [control]
+    for attr in ("controls", "items"):
+        children = getattr(control, attr, None)
+        if isinstance(children, list | tuple):
+            for child in children:
+                items.extend(_walk(child))
+    content = getattr(control, "content", None)
+    if content is not None:
+        items.extend(_walk(content))
+    return items
+
+
+def _skill_option(skill_id: str, display_name: str) -> Any:
+    from ui.viewmodels.research_observer_view_model import SkillOption
+
+    return SkillOption(skill_id=skill_id, version="1.0", display_name=display_name)
+
+
+def test_body_renders_query_candidates_and_dispatches_selection() -> None:
+    state = ResearchObserverState(
+        available=True,
+        skill_scope_available=True,
+        skill_options=(
+            _skill_option("fundamental", "基本面分析"),
+            _skill_option("valuation", "Valuation"),
+        ),
+    )
+    selected: list[QueryCandidate] = []
+
+    control = build_workbench_body(
+        state,
+        ResearchWorkbenchState(overview_query="@skill 基本"),
+        on_perspective=_noop_text,
+        on_overview_query=_noop_text,
+        on_select_evidence=_noop_id,
+        on_query_candidate=selected.append,
+    )
+
+    texts = [item.value for item in _walk(control) if isinstance(item, ft.Text)]
+    assert I18n.get(QUERY_CANDIDATES_TITLE_KEY) in texts
+    assert "基本面分析" in texts
+    assert "Valuation" not in texts, "term 应过滤掉不匹配候选"
+
+    buttons = [
+        item
+        for item in _walk(control)
+        if isinstance(item, ft.TextButton)
+        and any(isinstance(child, ft.Text) and child.value == "基本面分析" for child in _walk(item))
+    ]
+    assert len(buttons) == 1
+    cast(Any, buttons[0].on_click)(MagicMock())
+    assert selected == [
+        QueryCandidate(kind="skill", candidate_id="fundamental@1.0", label="基本面分析", subtitle="1.0")
+    ]
+
+
+def test_query_palette_without_candidates_shows_explicit_hint() -> None:
+    query = parse_workbench_query("/plan")
+    section = build_query_palette_section(
+        query,
+        build_query_palette(ResearchObserverState(available=True), query),
+        on_select=cast(Any, _noop),
+    )
+
+    assert isinstance(section, ft.Column)
+    texts = [item.value for item in _walk(section) if isinstance(item, ft.Text)]
+    assert I18n.get("agent_workbench_query_plan_empty") in texts
+
+
+def test_query_palette_unknown_command_reports_token() -> None:
+    query = parse_workbench_query("/deploy 银行")
+    section = build_query_palette_section(
+        query,
+        build_query_palette(ResearchObserverState(available=True), query),
+        on_select=cast(Any, _noop),
+    )
+
+    assert isinstance(section, ft.Column)
+    texts = [item.value for item in _walk(section) if isinstance(item, ft.Text)]
+    assert I18n.get("agent_workbench_query_unknown_command").format(command="/deploy") in texts
+
+
+def test_plain_text_query_has_no_palette() -> None:
+    query = parse_workbench_query("银行")
+
+    assert (
+        build_query_palette_section(
+            query,
+            build_query_palette(ResearchObserverState(available=True), query),
+            on_select=cast(Any, _noop),
+        )
+        is None
+    )

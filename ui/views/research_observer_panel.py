@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 import flet as ft
 
+from ui.hooks import use_viewmodel
 from ui.i18n import I18n
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.research_observer_view_model import ControlActionView, ResearchObserverState
@@ -37,6 +39,7 @@ from ui.views.research_observer_conversation import (
     build_progress_section,
     build_session_draft_card,
     build_session_model_bar,
+    build_stream_section,
 )
 from ui.views.research_observer_decisions import build_decisions_section, build_pending_overview
 from ui.views.research_observer_materials import build_materials_section
@@ -175,6 +178,129 @@ def _capsule(content: ft.Control) -> ft.Container:
     )
 
 
+def _build_composer_dock_block(
+    state: ResearchObserverState,
+    *,
+    on_composer_text: Callable[[str], None],
+    on_composer_mode: Callable[[str], None],
+    on_send: Callable[[], None],
+    on_toggle_mcp_scope: Callable[[str], None],
+    on_select_model: Callable[[str], None],
+    on_select_role: Callable[[str], None],
+    on_toggle_deep_review: Callable[[], None],
+    on_toggle_role_skill: Callable[[str, str], None],
+    on_select_session_model: Callable[[str], None],
+    on_clear_session_model: Callable[[], None],
+    on_add_materials: Callable[[], None],
+    on_remove_material: Callable[[str], None],
+    on_select_material_target: Callable[[str | None], None],
+    on_add_materials_to_session: Callable[[], None],
+    on_transfer_draft: Callable[[], None],
+    options_expanded: bool,
+    on_toggle_options: Callable[[], None],
+) -> ft.Container:
+    """Composer 主体（含会话模型条与资料区），供全量/切片两条渲染路径复用。"""
+
+    return build_composer_dock(
+        state,
+        on_composer_text=on_composer_text,
+        on_composer_mode=on_composer_mode,
+        on_send=on_send,
+        on_toggle_mcp_scope=on_toggle_mcp_scope,
+        on_select_model=on_select_model,
+        on_select_role=on_select_role,
+        on_toggle_deep_review=on_toggle_deep_review,
+        on_toggle_role_skill=on_toggle_role_skill,
+        options_expanded=options_expanded,
+        on_toggle_options=on_toggle_options,
+        extra_options=[
+            build_session_model_bar(
+                state,
+                on_select_model=on_select_session_model,
+                on_clear_model=on_clear_session_model,
+            ),
+            build_materials_section(
+                state,
+                on_add_click=on_add_materials,
+                on_remove=on_remove_material,
+                on_select_target=on_select_material_target,
+                on_add_to_session=on_add_materials_to_session,
+                on_transfer=on_transfer_draft,
+            ),
+        ],
+    )
+
+
+@ft.component
+def ComposerSliceSection(
+    slice_vm: Any,
+    *,
+    on_composer_text: Callable[[str], None],
+    on_composer_mode: Callable[[str], None],
+    on_send: Callable[[], None],
+    on_toggle_mcp_scope: Callable[[str], None],
+    on_select_model: Callable[[str], None],
+    on_select_role: Callable[[str], None],
+    on_toggle_deep_review: Callable[[], None],
+    on_toggle_role_skill: Callable[[str, str], None],
+    on_select_session_model: Callable[[str], None],
+    on_clear_session_model: Callable[[], None],
+    on_add_materials: Callable[[], None],
+    on_remove_material: Callable[[str], None],
+    on_select_material_target: Callable[[str | None], None],
+    on_add_materials_to_session: Callable[[], None],
+    on_transfer_draft: Callable[[], None],
+    options_expanded: bool,
+    on_toggle_options: Callable[[], None],
+    on_refresh_budget: Callable[[], None],
+) -> ft.Container:
+    """只订阅 Composer 切片的子树（输入/预算/模型/资料高频更新不重渲染整层面板）。"""
+
+    ft.use_state(AppColors.get_observable_state)
+    state, _ = use_viewmodel(vm=slice_vm)
+    ft.use_effect(
+        lambda: _schedule_budget_refresh(on_refresh_budget),
+        dependencies=[state.composer_text, state.model_selection],
+    )
+    return _build_composer_dock_block(
+        state,
+        on_composer_text=on_composer_text,
+        on_composer_mode=on_composer_mode,
+        on_send=on_send,
+        on_toggle_mcp_scope=on_toggle_mcp_scope,
+        on_select_model=on_select_model,
+        on_select_role=on_select_role,
+        on_toggle_deep_review=on_toggle_deep_review,
+        on_toggle_role_skill=on_toggle_role_skill,
+        on_select_session_model=on_select_session_model,
+        on_clear_session_model=on_clear_session_model,
+        on_add_materials=on_add_materials,
+        on_remove_material=on_remove_material,
+        on_select_material_target=on_select_material_target,
+        on_add_materials_to_session=on_add_materials_to_session,
+        on_transfer_draft=on_transfer_draft,
+        options_expanded=options_expanded,
+        on_toggle_options=on_toggle_options,
+    )
+
+
+@ft.component
+def StreamSliceSection(slice_vm: Any) -> ft.Control:
+    """只订阅流式切片的子树（50ms 增量片段不触发整层面板重渲染）。"""
+
+    ft.use_state(AppColors.get_observable_state)
+    state, _ = use_viewmodel(vm=slice_vm)
+    return ft.Column(build_stream_section(state), spacing=AppStyles.SPACING_XS)
+
+
+@ft.component
+def UsageSliceSection(slice_vm: Any) -> ft.Control:
+    """只订阅执行/费用切片的子树（费用与耗时刷新不触发整层面板重渲染）。"""
+
+    state, _ = use_viewmodel(vm=slice_vm)
+    return ft.Column(build_usage_rows(state), spacing=AppStyles.SPACING_XS)
+
+
 def _build_top_bar(
     state: ResearchObserverState,
     *,
@@ -183,6 +309,7 @@ def _build_top_bar(
     on_close: Callable[[], None],
     progress_expanded: bool,
     on_toggle_progress: Callable[[], None],
+    slices: Any | None = None,
 ) -> ft.Container:
     """顶部固定条：会话下拉 + 会话模型胶囊 + 进度胶囊（默认 1 行，可展开费用/耗时）。"""
 
@@ -273,9 +400,14 @@ def _build_top_bar(
         ),
     ]
     if progress_expanded:
+        usage_rows: ft.Control = (
+            ft.Column(build_usage_rows(state), spacing=AppStyles.SPACING_XS)
+            if slices is None
+            else UsageSliceSection(slices.execution)
+        )
         rows.append(
             ft.Column(
-                [*build_progress_section(state), *build_usage_rows(state)],
+                [*build_progress_section(state), usage_rows],
                 spacing=AppStyles.SPACING_XS,
             )
         )
@@ -302,6 +434,7 @@ def _build_conversation_tab(
     on_cancel_rename: Callable[[], None],
     on_pin_session: Callable[[str], None],
     on_archive_session: Callable[[str], None],
+    slices: Any | None = None,
 ) -> ft.Column:
     """对话 Tab（默认）：会话管理折叠 + 草稿 + 消息/进度 + 计划/直答 + 待处理决定。"""
 
@@ -334,6 +467,8 @@ def _build_conversation_tab(
     if session_id is not None and state.session_draft_revision > 0:
         rows.append(build_session_draft_card(state, session_id=session_id, on_load_draft=on_load_draft))
     rows.extend(build_messages_section(state, handlers=message_handlers))
+    if slices is not None:
+        rows.append(StreamSliceSection(slices.stream))
     preview = build_plan_preview(state, on_start_plan=on_start_plan)
     if preview is not None:
         rows.append(preview)
@@ -462,6 +597,7 @@ def _build_body(
     on_select_material_target: Callable[[str | None], None] = _ignore_optional_text,
     on_add_materials_to_session: Callable[[], None] = _ignore_click,
     on_transfer_draft: Callable[[], None] = _ignore_click,
+    on_refresh_budget: Callable[[], None] = _ignore_click,
     on_open_session: Callable[[str], None] = _ignore_text,
     on_new_session_title: Callable[[str], None] = _ignore_text,
     on_create_session: Callable[[], None] = _ignore_click,
@@ -501,6 +637,7 @@ def _build_body(
     on_toggle_composer_options: Callable[[], None] = _ignore_click,
     on_refresh: Callable[[], None] = _ignore_click,
     on_close: Callable[[], None] = _ignore_click,
+    slices: Any | None = None,
 ) -> ft.Column:
     """观察层三段式主体：顶部固定条 / 中部 expand 主区三 Tab / 底部固定 Composer。"""
 
@@ -516,6 +653,7 @@ def _build_body(
                     on_close=on_close,
                     progress_expanded=progress_expanded,
                     on_toggle_progress=on_toggle_progress,
+                    slices=slices,
                 ),
                 ft.Text(
                     # VM 在「服务存在但运行时就绪探测失败」时可能给出空 key；
@@ -537,6 +675,7 @@ def _build_body(
             on_close=on_close,
             progress_expanded=progress_expanded,
             on_toggle_progress=on_toggle_progress,
+            slices=slices,
         )
     ]
     if notice:
@@ -566,34 +705,49 @@ def _build_body(
             )
         )
 
-    composer = build_composer_dock(
-        state,
-        on_composer_text=on_composer_text,
-        on_composer_mode=on_composer_mode,
-        on_send=on_send,
-        on_toggle_mcp_scope=on_toggle_mcp_scope,
-        on_select_model=on_select_model,
-        on_select_role=on_select_role,
-        on_toggle_deep_review=on_toggle_deep_review,
-        on_toggle_role_skill=on_toggle_role_skill,
-        options_expanded=composer_options_expanded,
-        on_toggle_options=on_toggle_composer_options,
-        extra_options=[
-            build_session_model_bar(
-                state,
-                on_select_model=on_select_session_model,
-                on_clear_model=on_clear_session_model,
-            ),
-            build_materials_section(
-                state,
-                on_add_click=on_add_materials,
-                on_remove=on_remove_material,
-                on_select_target=on_select_material_target,
-                on_add_to_session=on_add_materials_to_session,
-                on_transfer=on_transfer_draft,
-            ),
-        ],
-    )
+    if slices is not None:
+        composer = ComposerSliceSection(
+            slices.composer,
+            on_composer_text=on_composer_text,
+            on_composer_mode=on_composer_mode,
+            on_send=on_send,
+            on_toggle_mcp_scope=on_toggle_mcp_scope,
+            on_select_model=on_select_model,
+            on_select_role=on_select_role,
+            on_toggle_deep_review=on_toggle_deep_review,
+            on_toggle_role_skill=on_toggle_role_skill,
+            on_select_session_model=on_select_session_model,
+            on_clear_session_model=on_clear_session_model,
+            on_add_materials=on_add_materials,
+            on_remove_material=on_remove_material,
+            on_select_material_target=on_select_material_target,
+            on_add_materials_to_session=on_add_materials_to_session,
+            on_transfer_draft=on_transfer_draft,
+            options_expanded=composer_options_expanded,
+            on_toggle_options=on_toggle_composer_options,
+            on_refresh_budget=on_refresh_budget,
+        )
+    else:
+        composer = _build_composer_dock_block(
+            state,
+            on_composer_text=on_composer_text,
+            on_composer_mode=on_composer_mode,
+            on_send=on_send,
+            on_toggle_mcp_scope=on_toggle_mcp_scope,
+            on_select_model=on_select_model,
+            on_select_role=on_select_role,
+            on_toggle_deep_review=on_toggle_deep_review,
+            on_toggle_role_skill=on_toggle_role_skill,
+            on_select_session_model=on_select_session_model,
+            on_clear_session_model=on_clear_session_model,
+            on_add_materials=on_add_materials,
+            on_remove_material=on_remove_material,
+            on_select_material_target=on_select_material_target,
+            on_add_materials_to_session=on_add_materials_to_session,
+            on_transfer_draft=on_transfer_draft,
+            options_expanded=composer_options_expanded,
+            on_toggle_options=on_toggle_composer_options,
+        )
 
     session_id = state.session_id
     if session_id is None:
@@ -633,6 +787,7 @@ def _build_body(
             on_cancel_rename=on_cancel_rename,
             on_pin_session=on_pin_session,
             on_archive_session=on_archive_session,
+            slices=slices,
         ),
         _build_execution_tab(
             state,
@@ -766,6 +921,7 @@ def ResearchObserverPanel(
     on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
     on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
     width: int = PANEL_WIDTH,
+    slices: Any | None = None,
 ) -> ft.Container:
     """非模态研究观察层（右侧公共区；收起只隐藏，不卸载业务页、不清草稿）。"""
 
@@ -817,6 +973,7 @@ def ResearchObserverPanel(
         on_select_material_target=on_select_material_target,
         on_add_materials_to_session=on_add_materials_to_session,
         on_transfer_draft=on_transfer_draft,
+        on_refresh_budget=on_refresh_budget,
         on_open_session=on_open_session,
         on_new_session_title=on_new_session_title,
         on_create_session=on_create_session,
@@ -854,6 +1011,7 @@ def ResearchObserverPanel(
         on_toggle_progress=lambda: set_progress_expanded(not progress_expanded),
         composer_options_expanded=bool(composer_options_expanded),
         on_toggle_composer_options=lambda: set_composer_options_expanded(not composer_options_expanded),
+        slices=slices,
     )
     return ft.Container(
         content=body,

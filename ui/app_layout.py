@@ -697,8 +697,8 @@ def StatusBarShell(
     ft.use_state(AppColors.get_observable_state)
     # SEC-03: 状态栏「本会话外发 N 次」指示器数据源 (会话计数变化自动重渲染)
     egress_status_state, _ = ft.use_state(get_egress_status_state)
-    # W-07/F31: 持续待处理指示（跨页可见；只订阅待处理计数所在 VM）
-    research_state, _ = use_viewmodel(vm=research_vm)
+    # W-07/F31: 持续待处理指示（跨页可见；只订阅待处理计数所在切片）
+    research_state, _ = use_viewmodel(vm=research_vm.execution_slice)
 
     # --- SEC-03 状态栏指示器: 注册 EgressAudit 会话计数 listener (挂载即订阅, 卸载退订) ---
     # 与 _setup_navigate 的 pubsub 订阅不同, add_listener 返回非对称退订句柄,
@@ -820,22 +820,26 @@ def AgentDrawersHost(
         if cleanup_wiring is not None
         else None
     )
-    research_state, research_vm = use_viewmodel(
-        factory=lambda: shared_research_observer(
-            research_service,
-            user_scope=str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
-            unavailable_reason_key=research_unavailable_key,
-            intake=main_turn_intake,
-            mcp_catalog=getattr(agent_wiring, "mcp_lifecycle", None),
-            role_catalog=getattr(agent_wiring, "role_catalog", None),
-            delivery=resolve_artifact_delivery(agent_wiring),
-            cleanup=cleanup_gateway,
-            cleanup_unavailable_reason=str(getattr(agent_wiring, "cleanup_failure", "") or "") or None,
-            session_models=getattr(agent_wiring, "session_models", None),
-            # F-02：会话级临时流展示通道（进程内、不落库）；未接线时为 None。
-            stream_hub=getattr(agent_wiring, "stream_hub", None),
-        )
+    research_vm = shared_research_observer(
+        research_service,
+        user_scope=str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),
+        unavailable_reason_key=research_unavailable_key,
+        intake=main_turn_intake,
+        mcp_catalog=getattr(agent_wiring, "mcp_lifecycle", None),
+        role_catalog=getattr(agent_wiring, "role_catalog", None),
+        delivery=resolve_artifact_delivery(agent_wiring),
+        cleanup=cleanup_gateway,
+        cleanup_unavailable_reason=str(getattr(agent_wiring, "cleanup_failure", "") or "") or None,
+        session_models=getattr(agent_wiring, "session_models", None),
+        # F-02：会话级临时流展示通道（进程内、不落库）；未接线时为 None。
+        stream_hub=getattr(agent_wiring, "stream_hub", None),
     )
+    # F-12：壳层只订阅粗粒度 panel 切片（剔除流式/预算/费用高频态）；
+    # 高频子树在 ResearchObserverPanel 内经各自切片局部订阅。
+    research_state, _ = use_viewmodel(vm=research_vm.slices.panel)
+    # F-12：工作台需要计划/Skill/MCP 候选与模型/角色/费用等字段（panel 切片已剔除），
+    # 用独立工作台切片订阅，保证候选与配置事实完整且不接收高频流式广播。
+    workbench_source_state, _ = use_viewmodel(vm=research_vm.slices.workbench)
     # F-09: 右侧抽屉收敛为「单槽互斥 + 宽视口第二槽」。
     # 各抽屉共享 VM 常驻于组件 hook（不随面板卸载销毁），切换抽屉不丢草稿。
     active_drawer, set_active_drawer = ft.use_state(None)
@@ -1608,6 +1612,7 @@ def AgentDrawersHost(
         if kind == DRAWER_RESEARCH:
             return ResearchObserverPanel(
                 state=research_state,
+                slices=research_vm.slices,
                 notice=business_notice_text or decision_notice,
                 width=drawer_width,
                 on_close=_close_research_from_panel,
@@ -1674,7 +1679,7 @@ def AgentDrawersHost(
             )
         if kind == DRAWER_WORKBENCH:
             return WorkbenchPanel(
-                state=research_state,
+                state=workbench_source_state,
                 workbench_state=workbench_state,
                 width=drawer_width,
                 on_close=lambda: _close_drawer(DRAWER_WORKBENCH),
@@ -1685,6 +1690,7 @@ def AgentDrawersHost(
                 on_reference=lambda: workbench_vm.insert_query_token("@"),
                 on_skill=lambda: workbench_vm.insert_query_token("@skill"),
                 on_mcp=lambda: workbench_vm.insert_query_token("@mcp"),
+                on_query_candidate=workbench_vm.select_query_candidate,
             )
         if kind == DRAWER_COMPARISON:
             return ResearchComparisonPanel(

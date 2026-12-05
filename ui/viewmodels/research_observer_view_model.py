@@ -77,6 +77,11 @@ from core.agent_types import (
 from services.agent_history import CleanupJobPreview, CleanupOutcome, HistoryCleanupGateway
 from ui.viewmodels.ai_brain_settings_view_model import ROLE_PROMPT_NAME_KEYS
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
+from ui.viewmodels.research_observer_slices import (
+    ResearchObserverSlice,
+    ResearchObserverSlices,
+    project_state,
+)
 from utils.config_handler import ConfigHandler
 from utils.config_models import ROLE_PROMPT_DEFAULTS
 from utils.thread_pool import TaskType, ThreadPoolManager
@@ -2751,6 +2756,59 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             else (MESSAGE_TOOLS_UNAVAILABLE_KEY if service is not None else unavailable_reason_key),
         )
         self._init_mixin_fields()
+        # F-12：按更新频率切分的可观察切片；订阅者只感知自己负责的字段。
+        self._slices = ResearchObserverSlices(self._state)
+
+    # ------------------------------------------------------------------
+    # F-12：可观察切片
+    # ------------------------------------------------------------------
+
+    @property
+    def slices(self) -> ResearchObserverSlices:
+        """按更新频率切分的同构切片 + 粗粒度 panel / 工作台切片。"""
+
+        return self._slices
+
+    @property
+    def stream_slice(self) -> ResearchObserverSlice:
+        return self._slices.stream
+
+    @property
+    def composer_slice(self) -> ResearchObserverSlice:
+        return self._slices.composer
+
+    @property
+    def execution_slice(self) -> ResearchObserverSlice:
+        return self._slices.execution
+
+    @property
+    def artifact_slice(self) -> ResearchObserverSlice:
+        return self._slices.artifact
+
+    def _set_state(self, **changes: Any) -> None:
+        """写 state 后按字段差异只通知受影响的切片（保持既有单 state 广播契约）。"""
+
+        if self._notifier.disposed:
+            return
+        before = self._state
+        self._notifier.set_state_and_notify(changes)
+        after = self._state
+        if after is before:
+            return
+        self._sync_slices(before, after)
+
+    def _sync_slices(self, before: ResearchObserverState, after: ResearchObserverState) -> None:
+        for _name, slice_vm, owned in self._slices.named_slices():
+            if any(getattr(before, field_name) != getattr(after, field_name) for field_name in owned):
+                slice_vm.update(project_state(after, owned))
+
+    def dispose(self) -> None:
+        """销毁切片订阅后关闭主 state notifier（幂等）。"""
+
+        slices = getattr(self, "_slices", None)
+        if slices is not None:
+            slices.dispose()
+        super().dispose()
 
     # ------------------------------------------------------------------
     # 命令

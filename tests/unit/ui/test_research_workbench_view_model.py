@@ -18,19 +18,40 @@ from ui.viewmodels.research_observer_view_model import (
     CostUsageView,
     ExecutionNodeView,
     ModelConnectionOption,
+    PlanStepView,
     ResearchObserverState,
     RoleOption,
     SessionArtifactView,
+    SkillOption,
 )
 from ui.viewmodels.research_workbench_view_model import (
     PERSPECTIVE_CONFIG,
     PERSPECTIVE_CONCLUSION,
     PERSPECTIVE_EVIDENCE,
     PERSPECTIVE_OVERVIEW,
+    QUERY_COMMAND_INCOMPLETE,
+    QUERY_COMMAND_MCP,
+    QUERY_COMMAND_PLAN,
+    QUERY_COMMAND_SKILL,
+    QUERY_COMMAND_UNKNOWN,
+    QUERY_INCOMPLETE_KEY,
+    QUERY_MCP_EMPTY_KEY,
+    QUERY_MCP_UNAVAILABLE_KEY,
+    QUERY_NO_MATCH_KEY,
+    QUERY_PLAN_EMPTY_KEY,
+    QUERY_PLAN_PENDING_KEY,
+    QUERY_SKILL_EMPTY_KEY,
+    QUERY_SKILL_UNAVAILABLE_KEY,
+    QUERY_UNKNOWN_KEY,
+    QueryCandidate,
     ResearchWorkbenchState,
     ResearchWorkbenchViewModel,
+    WorkbenchReference,
     build_all_perspective_views,
     build_perspective_view,
+    build_query_candidates,
+    build_query_palette,
+    parse_workbench_query,
 )
 
 pytestmark = pytest.mark.unit
@@ -235,3 +256,233 @@ class TestProjection:
 
     def test_default_state_is_overview(self) -> None:
         assert ResearchWorkbenchState().perspective == PERSPECTIVE_OVERVIEW
+
+
+def _query_state() -> ResearchObserverState:
+    return ResearchObserverState(
+        available=True,
+        session_id="s1",
+        session_title="银行研究",
+        plan_steps=(
+            PlanStepView(step_id="p1", content="校验息差数据", depends_on=("p0",)),
+            PlanStepView(step_id="p2", content="生成结论", depends_on=()),
+        ),
+        plan_reference=("e1", 3),
+        skill_scope_available=True,
+        skill_options=(
+            SkillOption(skill_id="fundamental", version="1.0", display_name="基本面分析"),
+            SkillOption(skill_id="valuation", version="1.0", display_name="Valuation"),
+        ),
+        mcp_scope_available=True,
+        mcp_scope_options=(("mcp:market", "行情服务"), ("mcp:news", "News Feed")),
+        execution_nodes=(_execution(),),
+        artifacts=(_artifact(),),
+    )
+
+
+class TestQueryParsing:
+    def test_parse_known_commands_is_case_insensitive(self) -> None:
+        assert parse_workbench_query("/plan 校验").command == QUERY_COMMAND_PLAN
+        assert parse_workbench_query("/PLAN 校验").command == QUERY_COMMAND_PLAN
+        assert parse_workbench_query("@skill 基本").command == QUERY_COMMAND_SKILL
+        assert parse_workbench_query("@MCP 新闻").command == QUERY_COMMAND_MCP
+        assert parse_workbench_query("/plan 银行 息差").term == "银行 息差"
+
+    def test_parse_plain_text_and_middle_states(self) -> None:
+        plain = parse_workbench_query("银行 息差")
+        assert plain.command is None
+        assert plain.term == "银行 息差"
+
+        assert parse_workbench_query("").command is None
+        assert parse_workbench_query("/").command == QUERY_COMMAND_INCOMPLETE
+        assert parse_workbench_query("@").command == QUERY_COMMAND_INCOMPLETE
+        unknown = parse_workbench_query("/unknown 词")
+        assert unknown.command == QUERY_COMMAND_UNKNOWN
+        assert unknown.unknown_token == "/unknown"
+
+
+class TestQueryCandidates:
+    def test_plan_candidates_carry_execution_target_and_filter(self) -> None:
+        state = _query_state()
+
+        candidates = build_query_candidates(state, parse_workbench_query("/plan 息差"))
+
+        assert [item.candidate_id for item in candidates] == ["p1"]
+        assert candidates[0].kind == QUERY_COMMAND_PLAN
+        assert candidates[0].target_execution_id == "e1"
+        assert candidates[0].subtitle == "p0"
+
+    def test_skill_and_mcp_candidates_filter_case_insensitively(self) -> None:
+        state = _query_state()
+
+        skills = build_query_candidates(state, parse_workbench_query("@skill valuation"))
+        assert [item.candidate_id for item in skills] == ["valuation@1.0"]
+
+        mcp = build_query_candidates(state, parse_workbench_query("@mcp news"))
+        assert [item.candidate_id for item in mcp] == ["mcp:news"]
+
+    def test_palette_reports_unavailable_and_no_match_honestly(self) -> None:
+        empty = ResearchObserverState(available=True)
+        assert build_query_palette(empty, parse_workbench_query("/plan")).hint_key == QUERY_PLAN_EMPTY_KEY
+        assert build_query_palette(empty, parse_workbench_query("@skill")).hint_key == QUERY_SKILL_UNAVAILABLE_KEY
+        assert build_query_palette(empty, parse_workbench_query("@mcp")).hint_key == QUERY_MCP_UNAVAILABLE_KEY
+        assert build_query_palette(empty, parse_workbench_query("/")).hint_key == QUERY_INCOMPLETE_KEY
+
+        state = _query_state()
+        assert build_query_palette(state, parse_workbench_query("/plan 不存在")).hint_key == QUERY_NO_MATCH_KEY
+        assert build_query_palette(state, parse_workbench_query("@mcp 不存在")).hint_key == QUERY_NO_MATCH_KEY
+
+        wired_mcp_empty = ResearchObserverState(available=True, mcp_scope_available=True)
+        assert build_query_palette(wired_mcp_empty, parse_workbench_query("@mcp")).hint_key == QUERY_MCP_EMPTY_KEY
+        wired_skill_empty = ResearchObserverState(available=True, skill_scope_available=True)
+        assert build_query_palette(wired_skill_empty, parse_workbench_query("@skill")).hint_key == QUERY_SKILL_EMPTY_KEY
+        assert build_query_palette(state, parse_workbench_query("/unknown")).hint_key == QUERY_UNKNOWN_KEY
+
+        pending = ResearchObserverState(available=True, plan_pending=True)
+        assert build_query_palette(pending, parse_workbench_query("/plan")).hint_key == QUERY_PLAN_PENDING_KEY
+        failed = ResearchObserverState(available=True, plan_error_key="agent_research_plan_failed")
+        assert build_query_palette(failed, parse_workbench_query("/plan")).hint_key == "agent_research_plan_failed"
+
+
+class TestQuerySelection:
+    def test_select_plan_navigates_to_evidence_and_selects_execution(self) -> None:
+        vm = ResearchWorkbenchViewModel()
+        candidate = QueryCandidate(
+            kind=QUERY_COMMAND_PLAN,
+            candidate_id="p1",
+            label="校验息差数据",
+            subtitle="p0",
+            target_execution_id="e1",
+        )
+
+        vm.select_query_candidate(candidate)
+
+        assert vm.state.overview_query == "/plan 校验息差数据"
+        assert vm.state.perspective == PERSPECTIVE_EVIDENCE
+        assert vm.state.evidence_selected_id == "e1"
+        assert vm.state.query_reference == WorkbenchReference(
+            kind=QUERY_COMMAND_PLAN,
+            key="p1",
+            label="校验息差数据",
+            detail="p0",
+        )
+
+    def test_select_skill_and_mcp_switch_to_config_and_keep_reference(self) -> None:
+        vm = ResearchWorkbenchViewModel()
+
+        vm.select_query_candidate(
+            QueryCandidate(kind=QUERY_COMMAND_SKILL, candidate_id="fundamental@1.0", label="基本面分析", subtitle="1.0")
+        )
+        assert vm.state.perspective == PERSPECTIVE_CONFIG
+        assert vm.state.overview_query == "@skill 基本面分析"
+        assert vm.state.query_reference is not None
+        assert vm.state.query_reference.kind == QUERY_COMMAND_SKILL
+
+        vm.select_query_candidate(QueryCandidate(kind=QUERY_COMMAND_MCP, candidate_id="mcp:news", label="News Feed"))
+        assert vm.state.overview_query == "@mcp News Feed"
+        assert vm.state.query_reference is not None
+        assert vm.state.query_reference.key == "mcp:news"
+
+    def test_manual_query_edit_clears_applied_reference(self) -> None:
+        vm = ResearchWorkbenchViewModel()
+        vm.select_query_candidate(QueryCandidate(kind=QUERY_COMMAND_MCP, candidate_id="mcp:news", label="News Feed"))
+
+        vm.set_overview_query("@mcp News")
+
+        assert vm.state.query_reference is None
+        assert vm.state.overview_query == "@mcp News"
+
+    def test_invalid_candidate_is_ignored(self) -> None:
+        vm = ResearchWorkbenchViewModel()
+        before = vm.state
+
+        vm.select_query_candidate(QueryCandidate(kind="unknown", candidate_id="x", label="x"))
+        vm.select_query_candidate(QueryCandidate(kind=QUERY_COMMAND_PLAN, candidate_id="", label="x"))
+        vm.set_overview_query("")
+
+        assert vm.state == before
+
+    def test_plan_without_execution_reference_stays_on_current_view(self) -> None:
+        vm = ResearchWorkbenchViewModel()
+
+        vm.select_query_candidate(QueryCandidate(kind=QUERY_COMMAND_PLAN, candidate_id="p1", label="校验息差数据"))
+
+        assert vm.state.perspective == PERSPECTIVE_OVERVIEW
+        assert vm.state.query_reference is not None
+        assert vm.state.evidence_selected_id is None
+
+    def test_clear_query_reference_keeps_text(self) -> None:
+        vm = ResearchWorkbenchViewModel()
+        vm.select_query_candidate(QueryCandidate(kind=QUERY_COMMAND_MCP, candidate_id="mcp:news", label="News Feed"))
+
+        vm.clear_query_reference()
+        vm.clear_query_reference()
+
+        assert vm.state.query_reference is None
+        assert vm.state.overview_query == "@mcp News Feed"
+
+
+class TestQueryFilterProjection:
+    def test_plain_term_filters_facts_and_rows(self) -> None:
+        state = _query_state()
+
+        overview = build_perspective_view(state, PERSPECTIVE_OVERVIEW, query=parse_workbench_query("银行研究"))
+        assert all(fact.literal == "银行研究" for fact in overview.facts)
+
+        evidence = build_perspective_view(state, PERSPECTIVE_EVIDENCE, query=parse_workbench_query("银行"))
+        assert [row.row_id for row in evidence.rows] == ["artifact:a1:2"]
+
+    def test_no_match_is_explicit_not_empty_state(self) -> None:
+        state = _query_state()
+
+        view = build_perspective_view(state, PERSPECTIVE_EVIDENCE, query=parse_workbench_query("不存在"))
+
+        assert view.rows == ()
+        assert view.empty_key == QUERY_NO_MATCH_KEY
+
+    def test_command_term_filters_candidates_but_not_data_rows(self) -> None:
+        state = _query_state()
+
+        evidence = build_perspective_view(
+            state, PERSPECTIVE_EVIDENCE, query=parse_workbench_query("/plan 校验息差数据")
+        )
+
+        assert len(evidence.rows) == 2, "指令 term 只过滤候选，不得过滤导航目标数据"
+
+    def test_reference_fact_visible_in_overview_and_config(self) -> None:
+        state = _query_state()
+        reference = WorkbenchReference(
+            kind=QUERY_COMMAND_SKILL, key="fundamental@1.0", label="基本面分析", detail="1.0"
+        )
+
+        overview = build_perspective_view(
+            state,
+            PERSPECTIVE_OVERVIEW,
+            query=parse_workbench_query("@skill 基本面分析"),
+            reference=reference,
+        )
+        config = build_perspective_view(state, PERSPECTIVE_CONFIG, reference=reference)
+
+        assert overview.facts[0].label_key == "agent_workbench_fact_skill_ref"
+        assert overview.facts[0].literal == "基本面分析 (1.0)"
+        assert config.facts[0].label_key == "agent_workbench_fact_skill_ref"
+
+        plan_config = build_perspective_view(
+            state,
+            PERSPECTIVE_CONFIG,
+            reference=WorkbenchReference(kind=QUERY_COMMAND_PLAN, key="p1", label="校验息差数据"),
+        )
+        assert plan_config.facts[0].label_key != "agent_workbench_fact_skill_ref"
+
+    def test_all_perspective_views_accept_query_and_reference(self) -> None:
+        state = _query_state()
+
+        views = build_all_perspective_views(
+            state,
+            query=parse_workbench_query("银行"),
+            reference=WorkbenchReference(kind=QUERY_COMMAND_MCP, key="mcp:news", label="News Feed"),
+        )
+
+        assert len(views) == 4
+        config = next(view for view in views if view.perspective == PERSPECTIVE_CONFIG)
+        assert config.facts[0].label_key == "agent_workbench_fact_mcp_ref"
