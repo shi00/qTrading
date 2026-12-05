@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -552,6 +553,65 @@ class TestCostProjection:
         assert vm.state.usage_cumulative is not None
         assert vm.state.usage_cumulative.state == "known"
         assert vm.state.usage_cumulative.known_cny == Decimal("1.0")
+
+    @pytest.mark.asyncio
+    async def test_cumulative_usage_reads_executions_concurrently(self) -> None:
+        """F-08：10 个执行的累计费用读取并发进行（不再逐个串行 20 次往返）。"""
+
+        class _Concurrent(_Service):
+            def __init__(self, **kwargs: Any) -> None:
+                super().__init__(**kwargs)
+                self.snapshot_inflight = 0
+                self.snapshot_peak = 0
+                self.projection_inflight = 0
+                self.projection_peak = 0
+
+            async def get_snapshot(self, execution_id: str, **kwargs: Any) -> Any:
+                self.snapshot_inflight += 1
+                self.snapshot_peak = max(self.snapshot_peak, self.snapshot_inflight)
+                try:
+                    await asyncio.sleep(0.01)
+                    return await super().get_snapshot(execution_id, **kwargs)
+                finally:
+                    self.snapshot_inflight -= 1
+
+            async def read_cost_projection(self, *, ledger_refs: tuple[str, ...]) -> Any:
+                self.projection_inflight += 1
+                self.projection_peak = max(self.projection_peak, self.projection_inflight)
+                try:
+                    await asyncio.sleep(0.01)
+                    return await super().read_cost_projection(ledger_refs=ledger_refs)
+                finally:
+                    self.projection_inflight -= 1
+
+        executions = tuple(
+            SimpleNamespace(
+                execution_id=f"e-{index}",
+                display_state="succeeded",
+                parent_execution_id=None,
+                model_attempt_count=1,
+                tool_call_count=0,
+                active_ms=100,
+                goal_coverage="unknown",
+                ended_at=None,
+            )
+            for index in range(10)
+        )
+        service = _Concurrent(
+            read=_session_read(executions=executions),
+            snapshots={f"e-{index}": _execution_snapshot(invocation_ids=(f"inv-{index}",)) for index in range(10)},
+        )
+        vm = _make_vm(service, model_catalog=_Catalog())
+
+        await vm.refresh("s-1")
+
+        assert service.snapshot_peak >= 2, "累计费用快照应并发读取，不得逐个串行"
+        assert service.projection_peak >= 2, "账本投影应并发读取，不得逐个串行"
+        assert len(service.snapshot_calls) == 10
+        assert len(service.projection_calls) == 10
+        cumulative = vm.state.usage_cumulative
+        assert cumulative is not None and cumulative.state == "known"
+        assert cumulative.known_cny == Decimal("5.0")
 
     @pytest.mark.asyncio
     async def test_cumulative_with_unpriced_execution_is_partial(self) -> None:

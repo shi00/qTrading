@@ -17,7 +17,9 @@
 """
 
 import asyncio
+import inspect
 import logging
+from collections.abc import Callable
 from enum import IntEnum
 from typing import Any, cast
 
@@ -429,6 +431,128 @@ def _build_nav_badge_icon(icon: ft.IconData, running_count: int) -> ft.Icon:
             text_color=AppColors.ON_ERROR,
         ),
     )
+
+
+def _live_watch_session_id(*, drawer_visible: bool, session_id: str | None) -> str | None:
+    """F-08：观察层可见且有会话时返回持久事件订阅目标，否则 None（无会话零副作用）。"""
+
+    if not drawer_visible or session_id is None:
+        return None
+    return session_id
+
+
+def _should_start_live_watch(*, session_id: str | None, vm_available: bool) -> bool:
+    """仅当目标会话存在且观察 VM 可用时建立持久事件订阅。"""
+
+    return session_id is not None and vm_available
+
+
+def _should_refresh_decision_center(*, has_active_executions: bool, decision_available: bool) -> bool:
+    """有活跃执行才在实时刷新后同步决定中心（缩短叶工具审批发现延迟）。"""
+
+    return has_active_executions and decision_available
+
+
+def _start_live_watch(
+    *,
+    session_id: str | None,
+    vm_available: bool,
+    page: Any,
+    research_vm: Any,
+    decision_available: bool,
+    decision_refresh: Callable[[], Any],
+) -> Any | None:
+    """F-08：启动持久事件订阅任务；无会话/VM 不可用/无 page 时返回 None（零副作用）。
+
+    仅做编排：节流、取消与失败降级由 ``ResearchObserverViewModel.watch_live_events`` 负责。
+    """
+
+    if page is None or not _should_start_live_watch(session_id=session_id, vm_available=vm_available):
+        return None
+
+    def _on_live_activity() -> None:
+        if _should_refresh_decision_center(
+            has_active_executions=bool(research_vm.state.has_active_executions),
+            decision_available=decision_available,
+        ):
+            decision_refresh()
+
+    async def _watch() -> None:
+        await research_vm.watch_live_events(on_activity=_on_live_activity)
+
+    return page.run_task(_watch)
+
+
+def _cancel_live_watch(task: Any | None) -> bool:
+    """取消订阅任务；返回是否确实调用了 cancel（无任务/无 cancel 能力时不报错）。"""
+
+    cancel = getattr(task, "cancel", None)
+    if not callable(cancel):
+        return False
+    cancel()
+    return True
+
+
+def _is_window_focus_event(event: Any) -> bool:
+    """Flet 窗口事件是否为 FOCUS（缺失 type 时按非 FOCUS 处理）。"""
+
+    return getattr(event, "type", None) == ft.WindowEventType.FOCUS
+
+
+async def _dispatch_previous_window_event(previous: Callable[[Any], Any] | None, event: Any) -> None:
+    """链式转发应用层既有 ``window.on_event``；async handler 必须 await，异常原样传播。"""
+
+    if not callable(previous):
+        return
+    outcome = previous(event)
+    if inspect.isawaitable(outcome):
+        await outcome
+
+
+def _should_catch_up_on_focus(*, event: Any, drawer_visible: bool, vm_available: bool) -> bool:
+    """F-08：仅 FOCUS 且观察层打开、观察 VM 可用时追平持久水位。"""
+
+    return _is_window_focus_event(event) and drawer_visible and vm_available
+
+
+def _install_window_focus_handler(
+    *,
+    page: Any,
+    drawer_visible: Callable[[], bool],
+    vm_available: Callable[[], bool],
+    request_catch_up: Callable[[], Any],
+) -> Any:
+    """安装 FOCUS→catch_up 处理器并返回原处理器（供 cleanup 恢复）。
+
+    ``drawer_visible`` / ``vm_available`` 以回调形式在事件发生时求值，避免安装时快照过期。
+    """
+
+    window = getattr(page, "window", None) if page is not None else None
+    if window is None:
+        return None
+    previous = getattr(window, "on_event", None)
+
+    async def _on_window_event(event: Any) -> None:
+        await _dispatch_previous_window_event(previous, event)
+        if _should_catch_up_on_focus(
+            event=event,
+            drawer_visible=drawer_visible(),
+            vm_available=vm_available(),
+        ):
+            request_catch_up()
+
+    window.on_event = _on_window_event
+    return previous
+
+
+def _restore_window_event_handler(*, page: Any | None, previous: Any) -> bool:
+    """恢复原 ``window.on_event``；page/window 不可用时返回 False（不抛错）。"""
+
+    window = getattr(page, "window", None) if page is not None else None
+    if window is None:
+        return False
+    window.on_event = previous
+    return True
 
 
 # ============================================================================
@@ -1391,6 +1515,57 @@ def AgentDrawersHost(
     ft.use_effect(_setup_decision_poll, dependencies=[decision_state.available], cleanup=_cleanup_decision_poll)
     ft.use_effect(_sync_decision_badge, dependencies=[decision_state.pending_count])
     ft.use_effect(_announce_decision_change, dependencies=[decision_state.announcement_seq])
+
+    # --- F-08: 观察层实时同步（持久事件订阅）---
+    # 观察层打开且已有会话时订阅 ``observe_session``（持久事件，非 F-02 的进程内展示流），
+    # 收到事件即节流触发只读 refresh，把执行推进/成果落库/新审批同步到 UI（≤300ms）；
+    # 关闭抽屉或切会话即退订（cleanup 取消任务并关闭迭代器）。无会话时零副作用。
+    live_watch_holder: Any = ft.use_ref(None)
+    live_watch_session = _live_watch_session_id(
+        drawer_visible=_drawer_visible(DRAWER_RESEARCH),
+        session_id=research_state.session_id,
+    )
+
+    def _setup_live_sync() -> None:
+        page = _get_page()
+        live_watch_holder.current = _start_live_watch(
+            session_id=live_watch_session,
+            vm_available=research_vm.state.available,
+            page=page,
+            research_vm=research_vm,
+            decision_available=decision_state.available,
+            decision_refresh=lambda: page.run_task(decision_vm.refresh) if page is not None else None,
+        )
+
+    def _cleanup_live_sync() -> None:
+        _cancel_live_watch(live_watch_holder.current)
+        live_watch_holder.current = None
+
+    ft.use_effect(_setup_live_sync, dependencies=[live_watch_session], cleanup=_cleanup_live_sync)
+
+    # --- F-08: 窗口返焦追平（观察层打开时 focus → catch_up）---
+    # 链式保留应用层已有的 window.on_event（关闭确认等），仅追加 FOCUS 分支；
+    # 切回窗口时以持久事件水位 + 会话快照追平，避免停在失焦前的旧状态。
+    window_event_prev_holder: Any = ft.use_ref(None)
+    window_page_holder: Any = ft.use_ref(None)
+
+    def _setup_window_focus() -> None:
+        page = _get_page()
+        window_page_holder.current = page
+        window_event_prev_holder.current = _install_window_focus_handler(
+            page=page,
+            drawer_visible=lambda: _drawer_visible(DRAWER_RESEARCH),
+            vm_available=lambda: research_vm.state.available,
+            request_catch_up=lambda: page.run_task(research_vm.catch_up) if page is not None else None,
+        )
+
+    def _cleanup_window_focus() -> None:
+        # 用 setup 时捕获的 page 恢复：cleanup 阶段 ft.context.page 可能不可用。
+        _restore_window_event_handler(page=window_page_holder.current, previous=window_event_prev_holder.current)
+        window_page_holder.current = None
+        window_event_prev_holder.current = None
+
+    ft.use_effect(_setup_window_focus, dependencies=[], cleanup=_cleanup_window_focus)
 
     # --- 渲染 ---
     def _on_nav_change_with_intent(e: ft.ControlEvent) -> None:
