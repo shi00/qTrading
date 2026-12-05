@@ -8,7 +8,7 @@ from collections.abc import Iterator
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import flet as ft
 import pytest
@@ -1362,20 +1362,17 @@ def test_write_clipboard_returns_false_without_render_context() -> None:
     assert asyncio.run(conversation_mod._write_clipboard("文本")) is False
 
 
-def test_write_clipboard_sets_and_removes_service(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_write_clipboard_uses_shared_service(monkeypatch: pytest.MonkeyPatch) -> None:
     written: list[str] = []
 
     class _Clipboard:
         async def set(self, text: str) -> None:
             written.append(text)
 
-    page = SimpleNamespace(services=[])
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: page)
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
+    monkeypatch.setattr(conversation_mod, "get_app_services", lambda: SimpleNamespace(clipboard=_Clipboard()))
 
     assert asyncio.run(conversation_mod._write_clipboard("文本")) is True
     assert written == ["文本"]
-    assert page.services == [], "写入完成后应移除临时剪贴板服务"
 
 
 def test_write_clipboard_reports_failure_when_set_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1383,30 +1380,9 @@ def test_write_clipboard_reports_failure_when_set_raises(monkeypatch: pytest.Mon
         async def set(self, _text: str) -> None:
             raise RuntimeError("clipboard denied")
 
-    page = SimpleNamespace(services=[])
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: page)
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
+    monkeypatch.setattr(conversation_mod, "get_app_services", lambda: SimpleNamespace(clipboard=_Clipboard()))
 
     assert asyncio.run(conversation_mod._write_clipboard("文本")) is False
-    assert page.services == []
-
-
-def test_write_clipboard_tolerates_missing_service_on_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _Clipboard:
-        async def set(self, _text: str) -> None:
-            return None
-
-    class _Services:
-        def append(self, _item: Any) -> None:
-            return None
-
-        def remove(self, _item: Any) -> None:
-            raise ValueError("service not registered")
-
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: SimpleNamespace(services=_Services()))
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
-
-    assert asyncio.run(conversation_mod._write_clipboard("文本")) is True
 
 
 def test_write_clipboard_propagates_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1414,14 +1390,11 @@ def test_write_clipboard_propagates_cancellation(monkeypatch: pytest.MonkeyPatch
         async def set(self, _text: str) -> None:
             raise asyncio.CancelledError()
 
-    page = SimpleNamespace(services=[])
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: page)
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
+    monkeypatch.setattr(conversation_mod, "get_app_services", lambda: SimpleNamespace(clipboard=_Clipboard()))
 
     with pytest.raises(asyncio.CancelledError) as exc_info:
         asyncio.run(conversation_mod._write_clipboard("文本"))
     assert str(exc_info.value) == ""
-    assert page.services == []
 
 
 def test_message_row_unknown_role_is_labelled_not_faked_as_user() -> None:
@@ -1753,3 +1726,61 @@ def test_composer_dock_shows_frozen_deep_review_hint() -> None:
         isinstance(item, ft.Text) and item.value == I18n.get("agent_research_deep_review_frozen")
         for item in _walk(control)
     )
+
+
+class TestBudgetRefreshDebounce:
+    """P2-07: 正文/模型变化触发的预算重算必须防抖，仅到期后提交一次。"""
+
+    def test_expired_timer_refreshes_once(self, monkeypatch) -> None:
+        from ui.views import research_observer_panel as panel_mod
+
+        monkeypatch.setattr(panel_mod, "BUDGET_DEBOUNCE_SECONDS", 0.01)
+        calls: list[str] = []
+
+        async def _run() -> None:
+            await panel_mod._refresh_budget_after_debounce(lambda: calls.append("budget"))
+
+        asyncio.run(_run())
+        assert calls == ["budget"], "防抖到期后应且仅应刷新一次"
+
+    def test_cancelled_timer_skips_refresh_and_propagates(self, monkeypatch) -> None:
+        """R2: 未到期 timer 被取消时不再刷新，CancelledError 必须传播。"""
+        from ui.views import research_observer_panel as panel_mod
+
+        monkeypatch.setattr(panel_mod, "BUDGET_DEBOUNCE_SECONDS", 10)
+        calls: list[str] = []
+
+        async def _run() -> None:
+            task = asyncio.create_task(panel_mod._refresh_budget_after_debounce(lambda: calls.append("budget")))
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await task
+            assert isinstance(exc_info.value, asyncio.CancelledError), "取消须以 CancelledError 传播"
+            assert task.cancelled(), "被取消的 timer 任务应处于 cancelled 状态"
+
+        asyncio.run(_run())
+        assert calls == [], "未到期即取消的 timer 不得触发刷新"
+
+    def test_schedule_runs_task_and_returns_timer_cancel(self) -> None:
+        from ui.views import research_observer_panel as panel_mod
+
+        page = MagicMock()
+        timer = MagicMock()
+        page.run_task.return_value = timer
+        callback = MagicMock()
+
+        with patch.object(panel_mod, "_get_page", return_value=page):
+            cleanup = panel_mod._schedule_budget_refresh(callback)
+
+        assert page.run_task.call_count == 1, "每个依赖变化只提交一个防抖 timer"
+        assert page.run_task.call_args.args == (panel_mod._refresh_budget_after_debounce, callback)
+        assert callable(cleanup), "cleanup 必须取消未到期 timer"
+        cleanup()
+        timer.cancel.assert_called_once_with()
+
+    def test_schedule_without_page_is_noop(self) -> None:
+        from ui.views import research_observer_panel as panel_mod
+
+        with patch.object(panel_mod, "_get_page", return_value=None):
+            assert panel_mod._schedule_budget_refresh(lambda: None) is None

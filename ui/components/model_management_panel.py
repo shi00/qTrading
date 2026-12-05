@@ -29,6 +29,7 @@ from zoneinfo import ZoneInfo
 
 import flet as ft
 
+from ui.app_services import get_app_services
 from ui.components.config_panels.model_connection_form import ModelConnectionForm
 from ui.components.config_panels.scenario_route_editor import ScenarioRouteEditor
 from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click
@@ -186,15 +187,6 @@ def _get_page() -> ft.Page | None:
         return None
 
 
-def _sync_file_picker_service(page: ft.Page | None, picker: ft.FilePicker | None, attach: bool) -> None:
-    """注册 / 移除 FilePicker 服务（沿 screener_view 既有模式）。"""
-    if page is not None and picker is not None:
-        if attach and picker not in page.services:
-            page.services.append(picker)
-        elif not attach and picker in page.services:
-            page.services.remove(picker)
-
-
 def _parse_date_filter(value: str, *, end_of_day: bool) -> dt.datetime | None:
     """用户输入的本地日期（``YYYY-MM-DD``, Asia/Shanghai）→ ``created_at`` 的 naive UTC 墙钟边界。
 
@@ -257,7 +249,6 @@ async def _export_csv_and_notify(
     page = _get_page()
     if file_picker is None or page is None:
         return
-    _sync_file_picker_service(page, file_picker, True)
     try:
         if page.web:
             await file_picker.save_file(
@@ -1306,15 +1297,9 @@ def ModelManagementPanel(
     ft.use_state(get_observable_state)
     ft.use_state(AppColors.get_observable_state)
 
-    # --- FilePicker（CSV 导出落盘；经 page.services 注册，沿 screener_view 模式） ---
-    file_picker = ft.use_ref(lambda: ft.FilePicker()).current
-    # 仅挂载时注册 / 卸载时移除: 无 dependencies 会让每次重渲染都先 cleanup（移出
-    # page.services）再 setup（重新加入），在导出 FilePicker 打开期间造成服务抖动。
-    ft.use_effect(
-        lambda: _sync_file_picker_service(_get_page(), file_picker, True),
-        dependencies=[],
-        cleanup=lambda: _sync_file_picker_service(_get_page(), file_picker, False),
-    )
+    # --- FilePicker（CSV 导出落盘）：页面级共享实例，Flet 1.1 自动注册 ---
+    app_services = get_app_services()
+    file_picker = app_services.file_picker if app_services is not None else None
 
     selected_tab, set_selected_tab = ft.use_state(_TAB_CONNECTIONS)
 

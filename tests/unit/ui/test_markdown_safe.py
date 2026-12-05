@@ -1,6 +1,7 @@
 """SEC-010: Tests for safe_open_url whitelist enforcement on ft.Markdown on_tap_link."""
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import webbrowser
@@ -305,6 +306,23 @@ class TestSafeOpenUrlToast:
 
 class TestOpenUrlAsync:
     """R16: _open_url_async 通过 ThreadPoolManager offload webbrowser.open。"""
+
+    @pytest.mark.asyncio
+    async def test_uses_shared_url_launcher_when_page_context_available(self):
+        """有渲染上下文 → 复用页面级 UrlLauncher（客户端打开，无同步阻塞 IO）。"""
+        url = "https://eastmoney.com/stock"
+        launcher = MagicMock()
+        launcher.launch_url = AsyncMock(return_value=None)
+        with (
+            patch(
+                "ui.components._markdown_safe.get_app_services",
+                return_value=SimpleNamespace(url_launcher=launcher),
+            ),
+            patch("ui.components._markdown_safe.ThreadPoolManager") as mock_tp_cls,
+        ):
+            await _open_url_async(url)
+        launcher.launch_url.assert_awaited_once_with(url)
+        mock_tp_cls.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_open_url_async_calls_webbrowser_via_threadpool(self):

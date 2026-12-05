@@ -1,9 +1,9 @@
 """ui/app_layout.py 组件运行时测试 (Task 4.1).
 
 覆盖:
-1. R2/R16 红线守卫: CancelledError raise / page.run_task 调度
-2. _do_tab_switch: 防抖完成后切换 tab / CancelledError raise / new_tab == current_tab 早返回
-3. _on_nav_change: page None / page.run_task / selected == current_tab 早返回
+1. R2/R16 红线守卫: CancelledError raise / 切页不在事件处理器内做阻塞工作
+2. _do_tab_switch: 同步切换 tab / new_tab == current_tab 早返回 / 无防抖延迟
+3. _on_nav_change: page None / 同步切换 / selected == current_tab 早返回
 4. _toggle_nav: nav_collapsed 状态切换
 
 测试范式参考 test_system_tab.py (FakePage + component_renderer + _invoke helper +
@@ -65,15 +65,46 @@ def _await_run_task_handler(page: Any) -> tuple[Any, tuple, dict]:
     return handler, args, kwargs
 
 
+def _host_component(app_result: Any) -> Any:
+    """AppLayout 返回 Container(content=AgentDrawersHost 子组件)，取出壳层宿主。"""
+    from flet.components.component import Component
+
+    host = app_result.content
+    assert isinstance(host, Component), "AppLayout 应挂载 AgentDrawersHost 壳层宿主"
+    return host
+
+
 def _rerender(env: dict) -> Any:
     """重新渲染组件并更新 env['result'].
 
     声明式范式下, on_change 触发 set_state 后需手动 render_once 让闭包捕获新 state,
     否则 event handler 中的 state 变量仍是旧值。
+
+    P1-01: 壳层状态已下沉到 ``AgentDrawersHost`` 子组件；重渲染时须在新旧宿主实例间
+    迁移 hook state（等价 Flet 真实 diff 的 ``_migrate_state``），否则子组件 state 丢失。
     """
-    result = render_once(env["component"])
+    app_result = render_once(env["component"])
+    host = _host_component(app_result)
+    old_host = env.get("host_component")
+    if old_host is not None and old_host is not host:
+        host._migrate_state(old_host)
+    env["host_component"] = host
+    result = render_once(host)
     env["result"] = result
     return result
+
+
+def _render_nested(env: dict, key: str, component: Any) -> Any:
+    """渲染壳层内的子组件（NavRailShell / StatusBarShell），并跨重渲染迁移 state。"""
+    old = env.get(key)
+    if old is component:
+        return render_once(component)
+    if old is not None:
+        component._migrate_state(old)
+    env[key] = component
+    if old is None:
+        run_mount_effects(component, page=env["page"])
+    return render_once(component)
 
 
 def _make_fake_page() -> FakePage:
@@ -131,11 +162,27 @@ def app_layout_env(mock_i18n_state, mock_app_colors_state, monkeypatch):
     component = make_component(mod.AppLayout)
     page = _make_fake_page()
     run_mount_effects(component, page=page)
-    result = render_once(component)
+    host = _host_component(render_once(component))
+    run_mount_effects(host, page=page)
+    result = render_once(host)
+    column = result.content
+    assert isinstance(column, ft.Column)
+    body_region = cast(Any, column.controls[0])
+    row = body_region.content
+    assert isinstance(row, ft.Row)
+    nav_shell = cast(Any, row.controls[0])
+    run_mount_effects(nav_shell, page=page)
+    render_once(nav_shell)
+    status_shell = cast(Any, column.controls[-1])
+    run_mount_effects(status_shell, page=page)
+    render_once(status_shell)
 
     return {
         "mod": mod,
         "component": component,
+        "host_component": host,
+        "nav_shell": nav_shell,
+        "status_shell": status_shell,
         "page": page,
         "result": result,
         "mock_i18n": mock_i18n,
@@ -157,18 +204,20 @@ def _get_nav_rail(env: dict) -> ft.NavigationRail:
     assert isinstance(body_region, ft.Container)
     row = body_region.content
     assert isinstance(row, ft.Row)
-    nav_rail = row.controls[0]
+    # P1-01: 导航栏为 NavRailShell 子组件，渲染后得到 NavigationRail
+    nav_rail = _render_nested(env, "nav_shell", row.controls[0])
     assert isinstance(nav_rail, ft.NavigationRail)
     return nav_rail
 
 
 def _get_status_bar(env: dict) -> ft.Container:
-    """从渲染树提取底部状态栏 (root.content.controls[1], Column 第二行)。"""
+    """从渲染树提取底部状态栏 (root.content.controls[-1], Column 末行)。"""
     result = env["result"]
     assert isinstance(result, ft.Container)
     column = result.content
     assert isinstance(column, ft.Column)
-    status_bar = column.controls[1]
+    # P1-01: 状态栏为 StatusBarShell 子组件，渲染后得到 Container
+    status_bar = _render_nested(env, "status_shell", column.controls[-1])
     assert isinstance(status_bar, ft.Container)
     return status_bar
 
@@ -191,10 +240,10 @@ def _get_collapse_btn(env: dict) -> ft.IconButton:
 
 
 class TestAppLayoutR2R16Compliance:
-    """R2/R16 红线: CancelledError raise / page.run_task 调度."""
+    """R2/R16 红线: CancelledError raise / 切页同步生效不阻塞."""
 
     def test_r2_cancelled_error_raise_guards(self) -> None:
-        """R2: _do_tab_switch 必须有 CancelledError raise 守卫."""
+        """R2: 常驻轮询协程必须有 CancelledError raise 守卫 (切页已无异步防抖)."""
         from pathlib import Path
 
         import ui.app_layout as mod
@@ -205,14 +254,16 @@ class TestAppLayoutR2R16Compliance:
         assert cancelled_count >= 1, f"应有 ≥1 处 CancelledError 守卫, 实际 {cancelled_count}"
         assert raise_count >= 1, f"应有 ≥1 处 raise # R2, 实际 {raise_count}"
 
-    def test_r16_on_nav_change_uses_run_task(self) -> None:
-        """R16: _on_nav_change 必须用 page.run_task 调度 _do_tab_switch."""
+    def test_tab_switch_has_no_debounce_delay(self) -> None:
+        """P2-07: 切页不得再经 asyncio.sleep 人为延迟."""
         from pathlib import Path
 
         import ui.app_layout as mod
 
         source = Path(mod.__file__).read_text(encoding="utf-8")
-        assert "page.run_task(_do_tab_switch" in source, "_on_nav_change 必须用 page.run_task 调度"
+        assert "DEBOUNCE_MS" not in source, "切页防抖常量应已移除"
+        assert "asyncio.sleep(DEBOUNCE" not in source, "切页不得再 sleep 延迟"
+        assert "page.run_task(_do_tab_switch" not in source, "切页须同步生效, 不再调度协程"
 
 
 # ============================================================================
@@ -245,126 +296,84 @@ class TestOnNavChange:
             _invoke(nav_rail.on_change, _make_event(selected_index=1))
         assert not page.run_task.called, "page=None 应早返回"
 
-    def test_page_available_invokes_run_task(self, app_layout_env) -> None:
-        """page 可用且 selected != current_tab → page.run_task(_do_tab_switch, selected)."""
+    def test_page_available_switches_synchronously(self, app_layout_env) -> None:
+        """page 可用且 selected != current_tab → 立即切页 (不调度协程)."""
         env = app_layout_env
         nav_rail = _get_nav_rail(env)
         page = env["page"]
         page.run_task.reset_mock()
 
         _invoke(nav_rail.on_change, _make_event(selected_index=1))
-        handler, args, _ = _await_run_task_handler(page)
-        assert inspect.iscoroutinefunction(handler), "handler 必须为协程函数"
-        assert args == (1,), f"应传 selected=1, 实际 args={args}"
+        assert not page.run_task.called, "切页应同步生效, 不再经 run_task 调度"
+
+        _rerender(env)
+        assert _get_nav_rail(env).selected_index == 1, "on_change 后应立即切到 WATCHLIST"
 
 
 # ============================================================================
-# _do_tab_switch 测试: 防抖完成 / CancelledError R2 守卫 / new_tab == current_tab
+# _do_tab_switch 测试: 同步切换 / new_tab == current_tab / 快速连续点击最后一次生效
 # ============================================================================
 
 
 class TestDoTabSwitch:
-    """_do_tab_switch 异步 handler 测试."""
-
-    def _trigger(self, env, selected: int = 1) -> tuple:
-        nav_rail = _get_nav_rail(env)
-        page = env["page"]
-        page.run_task.reset_mock()
-        _invoke(nav_rail.on_change, _make_event(selected_index=selected))
-        return _await_run_task_handler(page)
+    """_do_tab_switch 同步 handler 测试."""
 
     def test_success_path_switches_tab(self, app_layout_env) -> None:
-        """防抖完成后真正切换 tab: set_current_tab(new_tab) + UILogger.log_action."""
+        """同步切换 tab: set_current_tab(new_tab) + UILogger.log_action."""
         env = app_layout_env
-        handler, args, _ = self._trigger(env, selected=2)
-        asyncio.run(handler(*args))
 
-        # 重新渲染让 state 变化反映到控件树
+        _invoke(_get_nav_rail(env).on_change, _make_event(selected_index=2))
+
         _rerender(env)
         nav_rail = _get_nav_rail(env)
         assert nav_rail.selected_index == 2, "set_current_tab(2) 后 selected_index 应为 2"
         env["mod"].UILogger.log_action.assert_called_with("AppLayout", "Navigate", "tab=screener")
 
-    def test_cancelled_error_propagates(self, app_layout_env) -> None:
-        """R2: CancelledError 必须传播, 不被吞没."""
+    def test_rapid_consecutive_switches_last_wins(self, app_layout_env) -> None:
+        """快速连续切页: ref 即时同步, 最后一次点击生效."""
         env = app_layout_env
-        handler, args, _ = self._trigger(env, selected=1)
-        with patch("ui.app_layout.asyncio.sleep", side_effect=asyncio.CancelledError()):
-            with pytest.raises(asyncio.CancelledError):
-                asyncio.run(handler(*args))
+        nav_rail = _get_nav_rail(env)
+        env["mod"].UILogger.log_action.reset_mock()
+
+        _invoke(nav_rail.on_change, _make_event(selected_index=1))
+        _invoke(nav_rail.on_change, _make_event(selected_index=2))  # 未重渲染, 同一闭包
+
+        _rerender(env)
+        assert _get_nav_rail(env).selected_index == 2, "最后一次点击应生效"
+        assert env["mod"].UILogger.log_action.call_count == 2, "两次切页各记录一次 Navigate 日志"
 
     def test_same_tab_does_not_switch(self, app_layout_env) -> None:
-        """new_tab == current_tab 时不切换: set_current_tab 不被调用 (防抖完成后早返回)."""
+        """new_tab == current_tab 时不切换: 不重复 set / 不重复日志."""
         env = app_layout_env
-        # current_tab 默认为 0 (MARKET); 模拟防抖期间用户取消, new_tab 仍是 0
-        # 通过直接 await handler(0) 验证 (绕过 _on_nav_change 的 selected==current 早返回)
-        nav_rail = _get_nav_rail(env)
-        page = env["page"]
-        page.run_task.reset_mock()
-        # 用一个非 0 的 selected 触发 _on_nav_change (绕过外层早返回)
-        _invoke(nav_rail.on_change, _make_event(selected_index=1))
-        handler, _, _ = _await_run_task_handler(page)
+        _invoke(_get_nav_rail(env).on_change, _make_event(selected_index=1))
+        _rerender(env)
 
-        # patch current_tab 为 1, 然后 await handler(1) 验证 new_tab == current_tab 不切换
-        # 但 current_tab 是闭包变量, 难以 patch。改用直接调用 handler(current_tab) 验证
-        # handler 内部 if new_tab != current_tab 检查; current_tab 默认 0, 调 handler(0) 不切换
         env["mod"].UILogger.log_action.reset_mock()
-        asyncio.run(handler(0))  # new_tab == current_tab (0) → 不切换
+        _invoke(_get_nav_rail(env).on_change, _make_event(selected_index=1))
         assert not env["mod"].UILogger.log_action.called, "new_tab == current_tab 不应调用 log_action"
 
-    def test_switch_back_to_initial_tab_via_stale_closure(self, app_layout_env) -> None:
-        """APP-F1 回归 (_do_tab_switch 侧): 旧渲染闭包在 ref 更新后仍能切回初始 tab.
+    def test_switch_back_to_initial_tab_via_stale_subscription(self, app_layout_env) -> None:
+        """APP-F1 回归: 挂载时订阅闭包仍能切回初始 tab (同页判断读 ref 而非 stale state).
 
-        缺陷机理: _do_tab_switch 由长期闭包 (_apply_navigate / 订阅渲染轮) 持有时,
-        同页判断读闭包捕获的初始 current_tab=MARKET 快照 → 先切走后, 用同一旧闭包
-        调 handler(MARKET) 会因 new_tab != stale current_tab 为 False 不 set,
-        无法返回行情。修复后判断读 current_tab_ref 最新值。
-
-        修复前行为: 第二次 asyncio.run(handler(0)) 读闭包 current_tab=0 → 0!=0
-        False → 不切换, selected_index 停在 SCREENER → 断言失败。
+        缺陷机理: _apply_navigate 由 use_effect(dependencies=[]) 长期闭包持有,
+        捕获挂载时 MARKET 快照 → 先切走再导航回初始 tab 会被误判 same-tab 吞掉;
+        修复后同页判断读 current_tab_ref 最新值。
         """
         env = app_layout_env
-        nav_rail = _get_nav_rail(env)
-        page = env["page"]
-
-        # 1) 用初始渲染轮的 _do_tab_switch 闭包切到 SCREENER (2)
-        page.run_task.reset_mock()
-        _invoke(nav_rail.on_change, _make_event(selected_index=2))
-        handler, args, _ = _await_run_task_handler(page)
-        asyncio.run(handler(*args))
+        _invoke(_get_nav_rail(env).on_change, _make_event(selected_index=2))
         _rerender(env)
         assert _get_nav_rail(env).selected_index == int(env["mod"].NavTabs.SCREENER)
 
-        # 2) 用同一旧闭包切回初始 MARKET (0): 须读 ref 最新值 (2) 而非闭包快照 (0)
-        env["mod"].UILogger.log_action.reset_mock()
-        asyncio.run(handler(0))
+        page = env["page"]
+        page.run_task.reset_mock()
+        _get_navigate_handler(env)(env["mod"].TOPIC_NAVIGATE, "market")
+        apply_fn, apply_args, _ = _await_run_task_handler(page)
+        asyncio.run(apply_fn(*apply_args))
+
         _rerender(env)
         assert _get_nav_rail(env).selected_index == int(env["mod"].NavTabs.MARKET), (
-            "旧闭包经 ref 重判后应能切回初始 tab (stale 快照判断会吞掉本次切换)"
+            "旧订阅闭包经 ref 重判后应能切回初始 tab"
         )
-        env["mod"].UILogger.log_action.assert_called_with("AppLayout", "Navigate", "tab=market")
-
-    def test_stale_closure_rereads_ref_no_repeat_switch_log(self, app_layout_env) -> None:
-        """APP-F1: 旧闭包对已生效 tab 的重复调用不重复切换/日志 (ref 同页判断).
-
-        第一次 handler(1) 切到 WATCHLIST 后 (ref 已同步为 1), 再用同一初始渲染轮
-        旧闭包调 handler(1): 修复前读闭包 current_tab=0 → 1!=0 → 重复 set + 重复
-        Navigate 日志; 修复后读 ref=1 → same-tab 早返回, 无日志。
-        """
-        env = app_layout_env
-        nav_rail = _get_nav_rail(env)
-        page = env["page"]
-
-        # 用初始渲染轮闭包切到 WATCHLIST (1)
-        page.run_task.reset_mock()
-        _invoke(nav_rail.on_change, _make_event(selected_index=1))
-        handler, args, _ = _await_run_task_handler(page)
-        asyncio.run(handler(*args))
-
-        # 同一旧闭包再次 handler(1): ref 已是 1 → 不重复切换/日志
-        env["mod"].UILogger.log_action.reset_mock()
-        asyncio.run(handler(1))
-        assert not env["mod"].UILogger.log_action.called, "ref 判 same-tab 不应重复 log_action"
 
 
 # ============================================================================
@@ -689,11 +698,8 @@ class TestOnNavigate:
         nav_rail = _get_nav_rail(env)
         page = env["page"]
 
-        # 1) 经导航切到 SCREENER (2)
-        page.run_task.reset_mock()
+        # 1) 经导航同步切到 SCREENER (2)
         _invoke(nav_rail.on_change, _make_event(selected_index=2))
-        handler, args, _ = _await_run_task_handler(page)
-        asyncio.run(handler(*args))
         _rerender(env)
         assert _get_nav_rail(env).selected_index == int(env["mod"].NavTabs.SCREENER)
 
@@ -721,11 +727,8 @@ class TestOnNavigate:
         nav_rail = _get_nav_rail(env)
         page = env["page"]
 
-        # 1) 切到 SCREENER 再经导航返回 MARKET (见核心回归用例)
-        page.run_task.reset_mock()
+        # 1) 同步切到 SCREENER 再经导航返回 MARKET (见核心回归用例)
         _invoke(nav_rail.on_change, _make_event(selected_index=2))
-        handler, args, _ = _await_run_task_handler(page)
-        asyncio.run(handler(*args))
         _rerender(env)
         nav_handler = _get_navigate_handler(env)
         page.run_task.reset_mock()
@@ -824,7 +827,13 @@ class TestOnNavigateThreadPoolContext:
 
     def _render_pages_stack(self, env: dict) -> MagicMock:
         """重渲染并展开 _build_pages_stack 子组件 (与 TestOnNavigateDeepLink 同款)。"""
-        result = render_once(env["component"])
+        app_result = render_once(env["component"])
+        host = _host_component(app_result)
+        old_host = env.get("host_component")
+        if old_host is not None and old_host is not host:
+            host._migrate_state(old_host)
+        env["host_component"] = host
+        result = render_once(host)
         env["result"] = result
         column = result.content
         body_region = column.controls[0]
@@ -962,17 +971,29 @@ class TestEgressListenerLifecycle:
 
         component = make_component(mod.AppLayout)
         page = _make_fake_page()
-        run_mount_effects(component, page=page)  # render #1 + 挂载 effect (setup 注册 listener)
-        render_once(component)  # render #2: use_effect 重写 hook.cleanup 为最新闭包
+        run_mount_effects(component, page=page)
+        host = _host_component(render_once(component))
+        run_mount_effects(host, page=page)
+        host_result = render_once(host)
+        column = host_result.content
+        assert isinstance(column, ft.Column)
+        status_shell = cast(Any, column.controls[-1])
+        run_mount_effects(status_shell, page=page)  # setup 注册 listener
+        render_once(status_shell)  # render #2: use_effect 重写 hook.cleanup 为最新闭包
 
-        return {"component": component, "add_listener": add_listener, "unsub": unsub}
+        return {
+            "component": component,
+            "status_shell": status_shell,
+            "add_listener": add_listener,
+            "unsub": unsub,
+        }
 
     def test_unsubscribe_called_once_after_rerender(self, egress_env) -> None:
         """重渲染后卸载: 挂载时注册的退订句柄被调用, 且恰好一次 (无参调用)。"""
         unsub = egress_env["unsub"]
         unsub.assert_not_called()
 
-        run_unmount_effects(egress_env["component"])
+        run_unmount_effects(egress_env["status_shell"])
 
         unsub.assert_called_once_with()
 
@@ -985,10 +1006,10 @@ class TestEgressListenerLifecycle:
     def test_double_unmount_does_not_repeat_unsubscribe(self, egress_env) -> None:
         """重复卸载: 退订句柄仍只调用一次 (cleanup 读后即清空 holder, 不会二次调用)。"""
         unsub = egress_env["unsub"]
-        component = egress_env["component"]
+        status_shell = egress_env["status_shell"]
 
-        run_unmount_effects(component)
-        run_unmount_effects(component)
+        run_unmount_effects(status_shell)
+        run_unmount_effects(status_shell)
 
         unsub.assert_called_once_with()
 
@@ -1050,9 +1071,15 @@ class TestOnNavigateDeepLink:
         render_once 不递归渲染子 Component, 需手动渲染 _build_pages_stack
         才会调用 SettingsView/ScreenerView mock (携带最新 request props)。
         """
-        result = render_once(env["component"])
+        app_result = render_once(env["component"])
+        host = _host_component(app_result)
+        old_host = env.get("host_component")
+        if old_host is not None and old_host is not host:
+            host._migrate_state(old_host)
+        env["host_component"] = host
+        result = render_once(host)
         env["result"] = result
-        # Container > Column[ Container(Row([nav_rail, VerticalDivider, body])), 状态栏 ]
+        # Container > Column[ Container(Row([NavRailShell, VerticalDivider, body])), 状态栏 ]
         column = result.content
         body_region = column.controls[0]
         main_row = body_region.content
@@ -1389,7 +1416,7 @@ class TestKeyboardTabShortcut:
     """DoD: 切页快捷键真实生效 (改变当前页)。"""
 
     def test_ctrl_digit_switches_tab(self, app_layout_env) -> None:
-        """Ctrl+4 (回测) → run_task(_do_tab_switch, 4) → rerender 后 selected_index 变化。"""
+        """Ctrl+4 (回测) → 同步切页 (不调度协程) → rerender 后 selected_index 变化。"""
         env = app_layout_env
         page = env["page"]
         page.run_task.reset_mock()
@@ -1397,11 +1424,7 @@ class TestKeyboardTabShortcut:
         on_keyboard = page.on_keyboard_event
         on_keyboard(_make_key_event("4", ctrl=True))
 
-        handler, args, _ = _await_run_task_handler(page)
-        assert inspect.iscoroutinefunction(handler), "handler 必须为协程函数"
-        assert args == (int(env["mod"].NavTabs.BACKTEST),), f"应切到 BACKTEST, 实际 {args}"
-
-        asyncio.run(handler(*args))
+        assert not page.run_task.called, "切页应同步生效, 不再经 run_task 调度"
         _rerender(env)
         nav_rail = _get_nav_rail(env)
         assert nav_rail.selected_index == int(env["mod"].NavTabs.BACKTEST), "快捷键应切换当前页"

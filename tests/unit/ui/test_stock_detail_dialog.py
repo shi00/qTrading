@@ -20,6 +20,7 @@ import flet_charts as fch
 import pytest
 
 from data.data_processor import DataProcessor
+from ui.components.chart_utils import KlineChartData
 
 pytestmark = pytest.mark.unit
 
@@ -1056,7 +1057,7 @@ def _collect_markdown_controls(control, found):
 class TestLoadChartAsyncFunction:
     """模块级 _load_chart_async(...) 纯函数测试。
 
-    接收 set_chart_content 回调，可独立单测（无需实例化 StockDetailDialog）。
+    接收 set_chart_state 回调并只提交 (status, payload) 纯数据，可独立单测。
     """
 
     patches: list
@@ -1075,16 +1076,15 @@ class TestLoadChartAsyncFunction:
             yield
 
     @pytest.mark.asyncio
-    async def test_no_processor_sets_error_text(self):
+    async def test_no_processor_sets_error_state(self):
         from ui.components.stock_detail_dialog import _load_chart_async
 
         calls: list = []
         await _load_chart_async(None, {}, "000001.SZ", calls.append, lambda: True)
-        assert len(calls) == 1
-        assert isinstance(calls[0], ft.Text)
+        assert calls == [("error", "detail_err_no_processor")]
 
     @pytest.mark.asyncio
-    async def test_empty_dataframe_sets_no_history_text(self):
+    async def test_empty_dataframe_sets_no_history_state(self):
         import pandas as pd
 
         from ui.components.stock_detail_dialog import _load_chart_async
@@ -1094,12 +1094,10 @@ class TestLoadChartAsyncFunction:
 
         calls: list = []
         await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
-        # 第一次：loading（ProgressRing），第二次：no_history（Text）
-        assert len(calls) == 2
-        assert isinstance(calls[1], ft.Text)
+        assert calls == [("loading", "detail_loading_history"), ("empty", "detail_no_history")]
 
     @pytest.mark.asyncio
-    async def test_exception_sets_error_text(self):
+    async def test_exception_sets_error_state(self):
         from ui.components.stock_detail_dialog import _load_chart_async
 
         mock_dp = MagicMock(spec=DataProcessor)
@@ -1107,14 +1105,14 @@ class TestLoadChartAsyncFunction:
 
         calls: list = []
         await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
-        # 第一次：loading，第二次：error
-        assert len(calls) == 2
-        assert isinstance(calls[1], ft.Text)
+        assert calls[0] == ("loading", "detail_loading_history")
+        assert calls[1] == ("error", "detail_err_chart_network")
 
     @pytest.mark.asyncio
-    async def test_success_sets_candlestick_chart(self):
+    async def test_success_sets_ready_chart_data(self):
         import pandas as pd
 
+        from ui.components.chart_utils import KlineChartData
         from ui.components.stock_detail_dialog import _load_chart_async
 
         # 非空 DataFrame，无 vol 列（覆盖添加 vol 列分支）
@@ -1134,19 +1132,18 @@ class TestLoadChartAsyncFunction:
         calls: list = []
         await _load_chart_async(mock_dp, {"name": "测试股票"}, "000001.SZ", calls.append, lambda: True)
 
-        # set_chart_content 为 ft.Column (含 CandlestickChart + K 线图例 Row)
-        assert isinstance(calls[-1], ft.Column)
-        chart_ctrl = next(
-            (c for c in calls[-1].controls if isinstance(c, fch.CandlestickChart)),
-            None,
-        )
-        assert chart_ctrl is not None
-        assert len(chart_ctrl.spots) == 3
+        status, payload = calls[-1]
+        assert status == "ready"
+        assert isinstance(payload, KlineChartData)
+        assert len(payload.spots) == 3
+        # vol 全为 0 → 无成交量副图数据
+        assert payload.volume_groups == []
 
     @pytest.mark.asyncio
     async def test_success_with_existing_vol_column(self):
         import pandas as pd
 
+        from ui.components.chart_utils import KlineChartData
         from ui.components.stock_detail_dialog import _load_chart_async
 
         # 非空 DataFrame，已有 vol 列
@@ -1167,27 +1164,20 @@ class TestLoadChartAsyncFunction:
         calls: list = []
         await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
 
-        assert isinstance(calls[-1], ft.Column)
-        chart_ctrl = next(
-            (c for c in calls[-1].controls if isinstance(c, fch.CandlestickChart)),
-            None,
-        )
-        assert chart_ctrl is not None
+        status, payload = calls[-1]
+        assert status == "ready"
+        assert isinstance(payload, KlineChartData)
         # vol 列已存在，不应被覆盖
         assert list(df["vol"]) == [100, 200]
-        # 成交量副图应存在
-        bar_ctrl = next(
-            (c for c in calls[-1].controls if isinstance(c, fch.BarChart)),
-            None,
-        )
-        assert bar_ctrl is not None
-        assert len(bar_ctrl.groups) == 2
+        # 成交量副图数据应存在
+        assert len(payload.volume_groups) == 2
 
     @pytest.mark.asyncio
     async def test_success_labels_qfq_when_adj_factor_present(self):
         """D5-01: adj_factor 有效时图表标注「前复权」。"""
         import pandas as pd
 
+        from ui.components.chart_utils import KlineChartData
         from ui.components.stock_detail_dialog import _load_chart_async
 
         df = pd.DataFrame(
@@ -1207,14 +1197,17 @@ class TestLoadChartAsyncFunction:
         calls: list = []
         await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
 
-        texts = [c.value for c in calls[-1].controls if isinstance(c, ft.Text)]
-        assert "detail_kline_qfq" in texts  # mock_i18n 返回 key
+        status, payload = calls[-1]
+        assert status == "ready"
+        assert isinstance(payload, KlineChartData)
+        assert payload.adjustment == "qfq"
 
     @pytest.mark.asyncio
     async def test_success_labels_unadjusted_when_adj_factor_missing(self):
         """D5-01 + R21: adj_factor 缺失时显式标注「未复权（复权因子缺失）」。"""
         import pandas as pd
 
+        from ui.components.chart_utils import KlineChartData
         from ui.components.stock_detail_dialog import _load_chart_async
 
         df = pd.DataFrame(
@@ -1233,8 +1226,10 @@ class TestLoadChartAsyncFunction:
         calls: list = []
         await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
 
-        texts = [c.value for c in calls[-1].controls if isinstance(c, ft.Text)]
-        assert "detail_kline_unadjusted_missing_adj" in texts  # mock_i18n 返回 key
+        status, payload = calls[-1]
+        assert status == "ready"
+        assert isinstance(payload, KlineChartData)
+        assert payload.adjustment == "none"
 
     @pytest.mark.asyncio
     async def test_is_valid_false_discards_all_writes(self):
@@ -1274,22 +1269,22 @@ class TestLoadChartAsyncFunction:
 
         calls: list = []
 
-        def _record(control):
-            calls.append(control)
+        def _record(chart_state):
+            calls.append(chart_state)
             # 首次写入（loading，在 await 之前）后模拟卸载，令迟到图表结果失效
             state["valid"] = False
 
         await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", _record, _is_valid)
 
         # 仅 loading 写入；K 线图结果被丢弃
-        assert len(calls) == 1
-        assert not any(isinstance(c, fch.CandlestickChart) for c in calls[0].controls)
+        assert calls == [("loading", "detail_loading_history")]
 
     @pytest.mark.asyncio
     async def test_is_valid_true_commits_chart(self):
         """is_valid 恒 True（代次有效）时正常提交 chart（回归保护）。"""
         import pandas as pd
 
+        from ui.components.chart_utils import KlineChartData
         from ui.components.stock_detail_dialog import _load_chart_async
 
         df = pd.DataFrame(
@@ -1306,7 +1301,195 @@ class TestLoadChartAsyncFunction:
 
         calls: list = []
         await _load_chart_async(mock_dp, {"name": "测试"}, "000001.SZ", calls.append, lambda: True)
-        assert any(isinstance(c, fch.CandlestickChart) for c in calls[-1].controls)
+        assert calls[-1][0] == "ready"
+        assert isinstance(calls[-1][1], KlineChartData)
+
+
+# ---------------------------------------------------------------------------
+# K 线纯数据状态 → 渲染期控件树（切主题/语言即时重建）
+# ---------------------------------------------------------------------------
+def _make_kline_data(*, with_volume: bool = True, adjustment: str = "qfq") -> KlineChartData:
+    """构造最小 KlineChartData（spot0 涨 / spot1 跌，成交量柱颜色为旧主题烘焙值）。"""
+    spots = [
+        fch.CandlestickChartSpot(x=0.0, open=10.0, high=11.0, low=9.5, close=10.8),
+        fch.CandlestickChartSpot(x=1.0, open=11.0, high=11.5, low=10.0, close=10.2),
+    ]
+    volume_groups = (
+        [
+            fch.BarChartGroup(x=0, rods=[fch.BarChartRod(from_y=0, to_y=100, color="#baked")]),
+            fch.BarChartGroup(x=1, rods=[fch.BarChartRod(from_y=0, to_y=200, color="#baked")]),
+        ]
+        if with_volume
+        else []
+    )
+    return KlineChartData(
+        spots=spots,
+        volume_groups=volume_groups,
+        date_labels=[],
+        min_x=0.0,
+        max_x=1.0,
+        min_y=9.0,
+        max_y=12.0,
+        max_volume=200.0,
+        adjustment=adjustment,
+    )
+
+
+class TestRenderChartState:
+    """_render_chart_state 三态 + ready 控件树（i18n 文案/主题色在渲染期解析）。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, mock_i18n, mock_app_colors):
+        self.mock_i18n = mock_i18n
+        self.mock_ac = mock_app_colors
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch("ui.components.stock_detail_dialog.I18n", self.mock_i18n))
+            stack.enter_context(patch("ui.components.stock_detail_dialog.AppColors", self.mock_ac))
+            yield
+
+    def test_loading_default_key(self):
+        from ui.components.stock_detail_dialog import _render_chart_state
+
+        content = _render_chart_state(("loading", None))
+        assert isinstance(content, ft.Column)
+        assert any(isinstance(c, ft.ProgressRing) for c in content.controls)
+        assert "detail_loading_chart" in _collect_all_texts(content)
+
+    def test_loading_with_history_key(self):
+        from ui.components.stock_detail_dialog import _render_chart_state
+
+        content = _render_chart_state(("loading", "detail_loading_history"))
+        assert "detail_loading_history" in _collect_all_texts(content)
+
+    def test_empty_renders_hint_text(self):
+        from ui.components.stock_detail_dialog import _render_chart_state
+
+        content = _render_chart_state(("empty", "detail_no_history"))
+        assert isinstance(content, ft.Text)
+        assert content.value == "detail_no_history"
+        assert content.color == self.mock_ac.TEXT_HINT
+
+    def test_error_renders_error_text(self):
+        from ui.components.stock_detail_dialog import _render_chart_state
+
+        content = _render_chart_state(("error", "detail_err_chart_network"))
+        assert isinstance(content, ft.Text)
+        assert content.value == "detail_err_chart_network"
+        assert content.color == self.mock_ac.ERROR
+
+    def test_ready_builds_full_chart_tree(self):
+        from ui.components.stock_detail_dialog import _render_chart_state
+
+        content = _render_chart_state(("ready", _make_kline_data()))
+        assert isinstance(content, ft.Column)
+        chart = next((c for c in content.controls if isinstance(c, fch.CandlestickChart)), None)
+        assert chart is not None
+        assert len(chart.spots) == 2
+        bar = next((c for c in content.controls if isinstance(c, fch.BarChart)), None)
+        assert bar is not None
+        assert len(bar.groups) == 2
+        texts = _collect_all_texts(content)
+        assert "detail_kline_rise" in texts
+        assert "detail_kline_fall" in texts
+        assert "detail_kline_qfq" in texts
+
+    def test_ready_without_volume_has_no_bar_chart(self):
+        from ui.components.stock_detail_dialog import _render_chart_state
+
+        content = _render_chart_state(("ready", _make_kline_data(with_volume=False)))
+        assert isinstance(content, ft.Column)
+        assert not any(isinstance(c, fch.BarChart) for c in content.controls)
+
+    def test_ready_unadjusted_label(self):
+        from ui.components.stock_detail_dialog import _render_chart_state
+
+        content = _render_chart_state(("ready", _make_kline_data(adjustment="none")))
+        assert "detail_kline_unadjusted_missing_adj" in _collect_all_texts(content)
+
+    def test_volume_rods_recolored_by_current_theme(self):
+        """切主题后按 spots 涨跌方向用当前 token 重着色，且不就地修改纯数据。"""
+        from ui.components.stock_detail_dialog import _themed_volume_groups
+
+        data = _make_kline_data()
+        self.mock_ac.UP_RED = "#111111"
+        self.mock_ac.DOWN_GREEN = "#222222"
+
+        groups = _themed_volume_groups(data)
+        assert groups[0].rods[0].color == "#111111"  # spot0 close >= open
+        assert groups[1].rods[0].color == "#222222"  # spot1 close < open
+        # 纯数据保持烘焙值不变（主题切换靠重建，而非改写 state）
+        assert data.volume_groups[0].rods[0].color == "#baked"
+
+        self.mock_ac.UP_RED = "#333333"
+        assert _themed_volume_groups(data)[0].rods[0].color == "#333333"
+
+
+class TestChartStateRerender:
+    """state 只存纯数据；切主题/语言时图表控件树按新 token/文案重建。"""
+
+    @pytest.fixture(autouse=True)
+    def _setup(self, mock_i18n_state, mock_app_colors_state, monkeypatch):
+        self.i18n_state = mock_i18n_state
+        self.theme_state = mock_app_colors_state
+        mock_i18n = MagicMock()
+        mock_i18n.get.side_effect = lambda key, *a, **kw: key
+        monkeypatch.setattr("ui.components.stock_detail_dialog.I18n", mock_i18n)
+
+    @staticmethod
+    def _find_chart(root):
+        return next((c for c in _iter_controls(root) if isinstance(c, fch.CandlestickChart)), None)
+
+    def test_chart_controls_rebuilt_on_theme_and_locale_change(self):
+        import pandas as pd
+
+        from tests.unit.ui.component_renderer import FakePage, make_component, render_once, run_mount_effects
+        from ui.components import stock_detail_dialog as mod
+
+        df = pd.DataFrame(
+            {
+                "trade_date": pd.bdate_range("2024-01-02", periods=2),
+                "open": [10.0, 11.0],
+                "high": [10.5, 11.5],
+                "low": [9.5, 10.5],
+                "close": [10.2, 11.2],
+                "vol": [100, 200],
+            }
+        )
+        data_processor = MagicMock()
+        data_processor.get_stock_history = AsyncMock(return_value=df)
+
+        component = make_component(
+            mod.StockDetailDialog,
+            stock_data={"ts_code": "000001.SZ", "name": "测试"},
+            data_processor=data_processor,
+            page=None,
+            open_state=True,
+            on_close=MagicMock(),
+        )
+        page = FakePage()
+        run_mount_effects(component, page=page)
+        render_once(component)
+
+        chart_ready = self._find_chart(page._dialogs.controls[-1])
+        assert isinstance(chart_ready, fch.CandlestickChart)
+
+        # 依赖未变 → memo 命中，返回同一控件对象
+        render_once(component)
+        assert self._find_chart(page._dialogs.controls[-1]) is chart_ready
+
+        # 切主题 → 按新 token 重建
+        self.theme_state.theme_name = "light"
+        render_once(component)
+        chart_after_theme = self._find_chart(page._dialogs.controls[-1])
+        assert isinstance(chart_after_theme, fch.CandlestickChart)
+        assert chart_after_theme is not chart_ready
+
+        # 切语言 → 再次重建
+        self.i18n_state.locale = "en_US"
+        render_once(component)
+        chart_after_locale = self._find_chart(page._dialogs.controls[-1])
+        assert isinstance(chart_after_locale, fch.CandlestickChart)
+        assert chart_after_locale is not chart_after_theme
 
 
 # ---------------------------------------------------------------------------

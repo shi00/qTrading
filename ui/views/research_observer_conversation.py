@@ -11,6 +11,7 @@ from dataclasses import dataclass
 
 import flet as ft
 
+from ui.app_services import get_app_services
 from ui.i18n import I18n
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.research_observer_view_model import (
@@ -29,15 +30,6 @@ _ROLE_KEYS = {
     "tool": "agent_research_role_tool",
     "public_status": "agent_research_role_public_status",
 }
-
-
-def _get_page() -> ft.Page | None:
-    """安全获取 ``ft.context.page``；未在渲染上下文（单元测试）时返回 None。"""
-
-    try:
-        return ft.context.page
-    except RuntimeError:
-        return None
 
 
 def _selection_text(event: ft.Event[ft.SelectionArea]) -> str:
@@ -216,22 +208,15 @@ def build_message_row(
 async def _write_clipboard(text: str) -> bool:
     """写入系统剪贴板；无渲染上下文或写入异常返回 ``False``（不伪装成功）。"""
 
-    page = _get_page()
-    if page is None:
+    services = get_app_services()
+    if services is None:
         return False
-    clipboard = ft.Clipboard()
-    page.services.append(clipboard)
     try:
-        await clipboard.set(text)
+        await services.clipboard.set(text)
     except asyncio.CancelledError:
         raise
     except Exception:
         return False
-    finally:
-        try:
-            page.services.remove(clipboard)
-        except ValueError:
-            pass
     return True
 
 

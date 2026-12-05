@@ -95,8 +95,8 @@ class FakePage:
     execute_tasks: bool = False
 
     def __post_init__(self) -> None:
-        self._services = FakeServiceRegistry()
         self.services: list[Any] = []
+        self._services = FakeServiceRegistry(self.services)
         self._dialogs: _FakeDialogList = _FakeDialogList()
 
     def run_task(self, handler: Any, *args: Any, **kwargs: Any) -> Any:
@@ -122,10 +122,18 @@ class FakePage:
 
 
 class FakeServiceRegistry:
-    """伪造的 ServiceRegistry，吸收 register_service/unregister_services 调用。"""
+    """伪造的 ServiceRegistry，记录 Flet 自动注册的服务实例。
 
-    def register_service(self, service: Any) -> None:  # noqa: ARG002
-        pass
+    Flet 1.1 的 ``Service._auto_register`` 在构造时把服务注册到
+    ``page._services``；这里同步记录到 ``FakePage.services``，使测试能像
+    真实页面一样通过 ``page.services`` 找到服务，而无需生产代码手动挂载。
+    """
+
+    def __init__(self, services: list[Any] | None = None) -> None:
+        self._services: list[Any] = services if services is not None else []
+
+    def register_service(self, service: Any) -> None:
+        self._services.append(service)
 
     def unregister_services(self) -> None:
         pass

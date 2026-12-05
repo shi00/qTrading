@@ -19,7 +19,6 @@ View 渲染时 I18n.get(msg.key, **msg.params)。动态错误消息用 _RAW_MSG_
 import asyncio
 import logging
 import os
-import webbrowser
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from functools import cached_property
@@ -39,8 +38,6 @@ if TYPE_CHECKING:
     from data.external.tushare_client import TushareClient
 
 logger = logging.getLogger(__name__)
-
-_TUSHARE_REGISTER_URL = "https://tushare.pro/register?reg=728426"
 
 # E2E 假验证边界（D21-OTHER-003）：Flet 子进程独立于 pytest 进程，
 # Playwright page.route 只能拦截浏览器请求，无法拦截 Python 侧 Tushare 调用。
@@ -164,14 +161,6 @@ class TushareConfigPanelViewModel(ConfigPanelViewModelBase[TushareConfigState]):
         """触发 on_save 回调（同步，由消费方处理实际异步保存）。"""
         if self._on_save:
             self._on_save(self.get_current_config())
-
-    async def open_registration_url(self) -> None:
-        """在系统默认浏览器打开 Tushare 注册页（R16: webbrowser 同步 IO offload）。
-
-        Raises:
-            asyncio.CancelledError: 取消时显式传播 (R2).
-        """
-        await ThreadPoolManager().run_async(TaskType.IO, webbrowser.open_new_tab, _TUSHARE_REGISTER_URL)
 
     # --- Status helpers ---
 
