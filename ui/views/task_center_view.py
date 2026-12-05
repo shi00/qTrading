@@ -137,6 +137,8 @@ def _RunningElapsedText(row: TaskRow, active: bool = True) -> ft.Control:
     渲染时按墙钟即时计算，不累计隐藏期间的假时间。
     """
     _tick_count, set_tick_count = ft.use_state(0)
+    # 主题订阅：本组件引用 Layer-2 业务色（AppColors.INFO），须随主题切换重渲染。
+    ft.use_state(AppColors.get_observable_state)
     tick_counter_ref = ft.use_ref(0)
     ticker_task_ref = ft.use_ref(None)
 
