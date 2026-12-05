@@ -27,6 +27,7 @@ from services.agent_service.stream_events import (
 )
 from ui.viewmodels.research_observer_view_model import (
     CATCH_UP_INCOMPLETE,
+    LOCAL_DESKTOP_USER_SCOPE,
     MESSAGE_BRANCH_UNAVAILABLE_KEY,
     MESSAGE_COPY_DONE_KEY,
     MESSAGE_COPY_EMPTY_KEY,
@@ -2424,6 +2425,150 @@ class _FailingEventsService(_FakeService):
 
     async def read_events(self, query: Any) -> Any:
         raise _FakeError("PERSISTENCE_UNAVAILABLE")
+
+
+async def _wait_until(predicate: Any, *, timeout: float) -> bool:
+    """轮询等待状态变化（测试实时同步的端到端时延）。"""
+
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(0.01)
+    return predicate()
+
+
+async def _cancel_and_assert_closed(watch: Any, service: Any) -> None:
+    """取消订阅并验证取消传播 + 迭代器关闭（不留后台订阅）。"""
+
+    watch.cancel()
+    with pytest.raises(asyncio.CancelledError) as exc_info:
+        await watch
+    assert isinstance(exc_info.value, asyncio.CancelledError)
+    assert service.closed is True
+
+
+class _LiveEventsService(_FakeService):
+    """持久观察替身：队列驱动事件 + 可变首读（模拟 DAO 写入后事件到达）。"""
+
+    def __init__(self, *, read: Any | None = None) -> None:
+        super().__init__(read=read)
+        self.queue: asyncio.Queue[Any] = asyncio.Queue()
+        self.observe_calls: list[tuple[str, str, int]] = []
+        self.closed = False
+
+    def observe_session(
+        self,
+        session_id: str,
+        *,
+        user_scope: str,
+        after_seq: int = 0,
+        poll_interval_s: float = 0.25,
+    ) -> Any:
+        self.observe_calls.append((session_id, user_scope, after_seq))
+
+        async def _events() -> Any:
+            try:
+                while True:
+                    event = await self.queue.get()
+                    if event is None:
+                        return
+                    yield event
+            finally:
+                self.closed = True
+
+        return _events()
+
+
+class TestLiveSync:
+    """F-08：观察层打开期间持久事件 → 权威刷新（≤300ms，取消传播，零副作用）。"""
+
+    @pytest.mark.asyncio
+    async def test_live_event_refreshes_state_within_500ms(self) -> None:
+        service = _LiveEventsService()
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        assert vm.state.session_title == "研究 A"
+
+        watch = asyncio.create_task(vm.watch_live_events())
+        await asyncio.sleep(0.01)
+        service.read = _session_read(title="研究 B")  # 模拟 DAO 写入后的新快照
+        service.queue.put_nowait(SimpleNamespace(session_seq=1))
+
+        assert await _wait_until(lambda: vm.state.session_title == "研究 B", timeout=0.5)
+        assert vm.state.session_title == "研究 B"
+        assert service.observe_calls == [("s-1", LOCAL_DESKTOP_USER_SCOPE, 0)]
+
+        await _cancel_and_assert_closed(watch, service)
+
+    @pytest.mark.asyncio
+    async def test_no_session_has_zero_side_effects(self) -> None:
+        service = _LiveEventsService()
+        vm = ResearchObserverViewModel(service)
+
+        await vm.watch_live_events()
+
+        assert service.observe_calls == [], "无会话不得建立持久订阅"
+        assert vm.state.session_id is None
+
+    @pytest.mark.asyncio
+    async def test_missing_observer_port_returns_without_background_task(self) -> None:
+        vm = ResearchObserverViewModel(_FakeService())
+        await vm.refresh()
+
+        await vm.watch_live_events()
+
+        assert vm.state.session_id == "s-1", "未接线观察端口时保持既有快照与手动刷新行为"
+
+    @pytest.mark.asyncio
+    async def test_active_execution_triggers_decision_refresh_hook(self) -> None:
+        service = _LiveEventsService()  # 默认首读含 running 执行
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        assert vm.state.has_active_executions is True
+        calls: list[int] = []
+
+        watch = asyncio.create_task(vm.watch_live_events(on_activity=lambda: calls.append(1)))
+        await asyncio.sleep(0.01)
+        service.queue.put_nowait(SimpleNamespace(session_seq=1))
+
+        assert await _wait_until(lambda: bool(calls), timeout=0.5), "有活跃执行时应同步刷新决定中心"
+        assert calls == [1]
+        await _cancel_and_assert_closed(watch, service)
+
+    @pytest.mark.asyncio
+    async def test_live_refresh_keeps_inflight_stream_text(self) -> None:
+        service = _LiveEventsService()
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        vm.apply_stream_text("仍在输出")
+
+        watch = asyncio.create_task(vm.watch_live_events())
+        await asyncio.sleep(0.01)
+        service.read = _session_read(revision=4)
+        service.queue.put_nowait(SimpleNamespace(session_seq=1))
+
+        assert await _wait_until(lambda: vm.state.session_revision == 4, timeout=0.5)
+        assert vm.state.session_revision == 4
+        assert vm.state.stream_text == "仍在输出", "实时同步不得把仍在输出的正文短暂清空"
+        await _cancel_and_assert_closed(watch, service)
+
+    @pytest.mark.asyncio
+    async def test_live_refresh_clears_stream_after_execution_ends(self) -> None:
+        service = _LiveEventsService()
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        vm.apply_stream_text("上一回合正文")
+
+        watch = asyncio.create_task(vm.watch_live_events())
+        await asyncio.sleep(0.01)
+        service.read = _session_read(executions=(_execution(display_state="succeeded"),))
+        service.queue.put_nowait(SimpleNamespace(session_seq=1))
+
+        assert await _wait_until(lambda: vm.state.stream_text == "", timeout=0.5), "执行收尾后不得残留临时正文"
+        assert vm.state.stream_fragments == ()
+        await _cancel_and_assert_closed(watch, service)
 
 
 class TestProgressSummary:

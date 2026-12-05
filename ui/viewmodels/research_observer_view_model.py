@@ -25,7 +25,7 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
@@ -135,6 +135,11 @@ SESSION_MODEL_UNAVAILABLE_KEY: Final[str] = "agent_research_session_model_unavai
 _REFRESH_TARGET_ATTEMPTS: Final[int] = 3
 #: F-02 流展示合并窗口：单 token 不触发整树重绘（一批最多约 20 次/秒）。
 _STREAM_FLUSH_SECONDS: Final[float] = 0.05
+#: F-08 持久事件 → 权威刷新的最小间隔（事件到 UI ≤300ms；突发事件合并为一次读取）。
+_LIVE_SYNC_MIN_INTERVAL_SECONDS: Final[float] = 0.2
+#: F-08 手动刷新在途时的有限等待（避免与其重入；超时后交由 refresh 自行早返回）。
+_LIVE_SYNC_LOADING_WAIT_SECONDS: Final[float] = 0.05
+_LIVE_SYNC_LOADING_WAIT_ATTEMPTS: Final[int] = 20
 
 # --- 研究资料（添加资料 / 已读未读 / 三类时点 / 草稿转入既有研究） ---
 
@@ -1317,6 +1322,12 @@ class ResearchObserverState:
         """子任务节点是否处于收起态（展开态由共享 VM 持久化，切页不丢）。"""
 
         return execution_id in self.collapsed_execution_ids
+
+    @property
+    def has_active_executions(self) -> bool:
+        """是否存在在途执行（排队/运行/等待/暂停/收尾；决定中心据此同步刷新）。"""
+
+        return any(display_state in _ACTIVE_DISPLAY_STATES for _execution_id, display_state in self.executions)
 
     def filtered_sessions(self) -> tuple[SessionListItemView, ...]:
         """按状态筛选会话目录（``all`` 不过滤；未知状态不冒充正常/归档）。"""
@@ -2717,6 +2728,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         self._budget_ticket = 0
         #: 用量投影票据：切会话/切执行期间的旧费用与耗时结果不得覆盖当前展示。
         self._usage_ticket = 0
+        #: 刷新在途标记（含 silent 实时刷新；避免同帧重入，不依赖 loading 展示位）。
+        self._refresh_inflight = False
         change_session = getattr(service, "change_session", None) if service is not None else None
         branch_available = callable(change_session)
         edit_available = branch_available and intake is not None
@@ -2743,22 +2756,34 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
     # 命令
     # ------------------------------------------------------------------
 
-    async def refresh(self, session_id: str | None = None) -> None:
+    async def refresh(
+        self,
+        session_id: str | None = None,
+        *,
+        preserve_stream: bool = False,
+        silent: bool = False,
+    ) -> None:
         """重新读取当前（或指定）研究会话与待处理决定（只读；不触碰执行状态）。
 
         ``session_id`` 为精确导航目标（建稿回执驱动）：传入时读取该会话，不以
         「历史首条」替代；不传时沿用当前已选会话，仅在首次进入（无会话）时取
         历史最新一条。读取期间目标被更新会重读，保证落 state 的会话与目标一致。
+
+        ``preserve_stream`` / ``silent`` 供观察层实时同步使用：同一会话且有在途
+        增量片段时保留临时流通道，且不切换 ``loading``（避免每次事件都闪进度环）；
+        手动刷新 / 返焦追平仍以持久快照为权威并显示加载态。
         """
 
         if self._service is None or not self._state.available:
             return
         if session_id is not None:
             self._preferred_session_id = session_id
-        if self._state.loading:
+        if self._state.loading or self._refresh_inflight:
             return
+        self._refresh_inflight = True
         self._track_inflight_cancellable()
-        self._set_state(loading=True, error_key=None, last_error_code=None)
+        if not silent:
+            self._set_state(loading=True, error_key=None, last_error_code=None)
         try:
             for _attempt in range(_REFRESH_TARGET_ATTEMPTS):
                 chosen = await self._resolve_session(self._preferred_session_id)
@@ -2773,7 +2798,13 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 )
                 if self._preferred_session_id is not None and self._preferred_session_id != chosen:
                     continue  # 读取期间目标已更新：以最新目标重读，不落过期会话
-                self._apply_session_read(chosen, read, overview=overview, overview_error=overview_error)
+                self._apply_session_read(
+                    chosen,
+                    read,
+                    overview=overview,
+                    overview_error=overview_error,
+                    preserve_stream=preserve_stream,
+                )
                 # F-02：活跃会话打开即订阅会话流展示通道（切会话时替换旧订阅）。
                 self._start_stream_watch(chosen)
                 # 会话级模型选择是只读附加读面：读取失败只标注错误，不清会话快照（R21）。
@@ -2792,6 +2823,8 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         except Exception as e:  # facade 已脱敏的类型化错误；未知错误如实报码，不伪装空结果
             # 断线不清空既有快照：保留上次已知状态，只如实报错（R21）。
             self._set_state(loading=False, last_error_code=self._error_code(e))
+        finally:
+            self._refresh_inflight = False
 
     async def open_session(self, session_id: str) -> None:
         """导航到精确会话（建稿回执驱动；不退回历史首条、不派发研究）。"""
@@ -4101,11 +4134,14 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         *,
         overview: PendingAnswerPage | None = None,
         overview_error: str | None = None,
+        preserve_stream: bool = False,
     ) -> None:
         """把会话首读投影到 state（纯展示，不触碰执行）。
 
         待处理徽标优先取跨会话聚合；聚合未接线/失败时退回本会话集合，并把
         ``pending_scope`` 如实标为 ``session_only``（不冒充全局完整）。
+        ``preserve_stream`` 仅在同一会话且有在途增量片段时保留临时流通道
+        （实时同步不打断仍在输出的正文；换会话/清理/手动刷新仍按权威快照清空）。
         """
 
         pending = _pending_decisions(read)
@@ -4239,6 +4275,31 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 "copy_selection_text": self._state.copy_selection_text if copy_target is not None else "",
             }
         )
+        # F-08：实时同步在途流时保留临时通道；其余刷新仍以持久快照为权威清空增量
+        # （返焦/重连/手动刷新不得只靠内存增量）。仅在会话仍有在途执行时保留，
+        # 避免执行收尾后把上一回合的临时正文长期残留在消息列表之外。
+        has_active = any(execution.display_state in _ACTIVE_DISPLAY_STATES for execution in read.executions)
+        keep_stream = (
+            preserve_stream
+            and not session_changed
+            and not session_cleaned
+            and has_active
+            and bool(self._state.stream_fragments)
+        )
+        stream_changes: dict[str, Any] = (
+            {}
+            if keep_stream
+            else {
+                "stream_fragments": (),
+                "stream_text": "",
+                "stream_thinking_summary": "",
+                "stream_synthetic_visible": False,
+                "stream_tool_name": None,
+                "stream_compaction_kind": None,
+                "stream_compaction_reason": None,
+                "stream_compaction_messages_before": None,
+            }
+        )
         self._set_state(
             loading=False,
             session_id=session_id,
@@ -4268,21 +4329,13 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
                 getattr(read.summary, "origin_ref", None),
             ),
             draft_error_code=None,
-            # 持久化首读为权威：内存增量片段被快照取代（返焦/重连不得只靠内存增量）。
-            stream_fragments=(),
-            stream_text="",
-            stream_thinking_summary="",
-            stream_synthetic_visible=False,
-            stream_tool_name=None,
-            stream_compaction_kind=None,
-            stream_compaction_reason=None,
-            stream_compaction_messages_before=None,
+            **stream_changes,
             progress=_progress_summary(
                 session_known=True,
                 executions=self._raw_executions,
                 pending_count=pending_count,
                 artifact_count=len(self._raw_artifacts),
-                streaming=False,
+                streaming=keep_stream,
             ),
             **self._observation_changes(selected),
             **switch_changes,
@@ -4693,6 +4746,88 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
     def _next_stream_sequence(self) -> int:
         fragments = self._state.stream_fragments
         return (max((item.sequence for item in fragments), default=0)) + 1
+
+    # ------------------------------------------------------------------
+    # F-08：观察层实时同步（持久事件订阅；仅触发只读刷新，不控制执行）
+    # ------------------------------------------------------------------
+
+    async def watch_live_events(self, *, on_activity: Callable[[], None] | None = None) -> None:
+        """订阅当前会话的持久事件并节流刷新（观察层打开期间；退订不影响执行）。
+
+        这是与 F-02 ``SessionStreamHub``（进程内展示流）并列的**持久事件**通道：
+        只读 ``observe_session``（PG LISTEN + 有界重查），收到事件后按最小间隔
+        （≤300ms）触发一次权威 ``refresh``，把执行推进/成果落库/新审批同步到 UI。
+        未接线观察端口或无会话时直接返回（零副作用）；取消原样传播（R2）。
+        """
+
+        service = self._service
+        session_id = self._state.session_id
+        if service is None or not self._state.available or session_id is None:
+            return
+        observer = getattr(service, "observe_session", None)
+        if not callable(observer):
+            # 未接线持久观察：保持既有手动刷新行为，不起后台任务、不伪造订阅。
+            return
+        try:
+            iterator = cast("Callable[..., AsyncIterator[Any]]", observer)(
+                session_id,
+                user_scope=self._user_scope,
+                after_seq=self._state.authoritative_seq,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning("[ResearchObserverVM] live subscribe failed: %s", type(e).__name__)
+            return
+        try:
+            await self._consume_live_events(iterator, session_id=session_id, on_activity=on_activity)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # 读取面故障降级为「不再实时刷新」，保留手动刷新与既有快照（不伪装成功）。
+            logger.warning("[ResearchObserverVM] live sync stopped: %s", type(e).__name__)
+        finally:
+            aclose = getattr(iterator, "aclose", None)
+            if callable(aclose):
+                close_iterator = cast("Callable[[], Awaitable[None]]", aclose)
+                try:
+                    await close_iterator()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    logger.warning("[ResearchObserverVM] live close failed: %s", type(e).__name__)
+
+    async def _consume_live_events(
+        self,
+        iterator: AsyncIterator[Any],
+        *,
+        session_id: str,
+        on_activity: Callable[[], None] | None = None,
+    ) -> None:
+        """消费持久事件：合并突发事件为一次权威刷新；切会话即退出（由订阅方重订）。"""
+
+        loop = asyncio.get_running_loop()
+        last_refresh_at: float | None = None
+        async for _event in iterator:
+            if self._state.session_id != session_id:
+                return  # 已切会话：旧会话事件不得继续驱动刷新（订阅方会按新会话重订）
+            if last_refresh_at is not None:
+                wait_s = _LIVE_SYNC_MIN_INTERVAL_SECONDS - (loop.time() - last_refresh_at)
+                if wait_s > 0:
+                    await asyncio.sleep(wait_s)
+            for _attempt in range(_LIVE_SYNC_LOADING_WAIT_ATTEMPTS):
+                if not self._state.loading:
+                    break
+                await asyncio.sleep(_LIVE_SYNC_LOADING_WAIT_SECONDS)
+            await self.refresh(preserve_stream=True, silent=True)
+            last_refresh_at = loop.time()
+            if on_activity is not None:
+                try:
+                    on_activity()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # 外部钩子（决定中心刷新）失败不影响实时同步
+                    logger.warning("[ResearchObserverVM] live activity hook failed: %s", type(e).__name__)
 
     # ------------------------------------------------------------------
     # 返焦/重连：以持久化事件为权威补齐（W-13）
@@ -6059,19 +6194,38 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         known_views = prefetched or {}
         limit = min(len(executions), CUMULATIVE_EXECUTION_LIMIT)
         truncated = len(executions) > limit
+        # F-08：未预取的执行并发读取（而非逐个串行 10 次往返），首屏费用/耗时不再
+        # 按执行数线性拖慢；仍逐个投影汇总，金额口径与串行版本一致。
+        pending_ids = [execution_id for execution_id, _label in executions[:limit] if execution_id not in known_views]
+        snapshot_results = await asyncio.gather(
+            *(get_snapshot(execution_id, user_scope=self._user_scope, limit=1) for execution_id in pending_ids),
+            return_exceptions=True,
+        )
+        for result in snapshot_results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result  # R2：子任务取消原样传播，不读成读取失败
+            if isinstance(result, BaseException):
+                error = result if isinstance(result, Exception) else RuntimeError(type(result).__name__)
+                return unavailable_cost_view(self._error_code(error))
+        view_results = await asyncio.gather(
+            *(self._project_execution_cost(snapshot) for snapshot in snapshot_results),
+            return_exceptions=True,
+        )
+        for result in view_results:
+            if isinstance(result, asyncio.CancelledError):
+                raise result
+            if isinstance(result, BaseException):
+                error = result if isinstance(result, Exception) else RuntimeError(type(result).__name__)
+                return unavailable_cost_view(self._error_code(error))
+        views = dict(known_views)
+        views.update(zip(pending_ids, cast("tuple[CostUsageView, ...]", view_results), strict=True))
         total: Decimal | None = None
         unpriced_total = 0
         complete = True
         for execution_id, _label in executions[:limit]:
-            view = known_views.get(execution_id)
+            view = views.get(execution_id)
             if view is None:
-                try:
-                    snapshot = await get_snapshot(execution_id, user_scope=self._user_scope, limit=1)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    return unavailable_cost_view(self._error_code(e))
-                view = await self._project_execution_cost(snapshot)
+                return unavailable_cost_view("ledger_unavailable")
             if view.state in ("failed", "unknown", "unpriced", "reserved"):
                 complete = False
                 if view.unpriced_attempts:

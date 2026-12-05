@@ -17,6 +17,7 @@
 """
 
 import asyncio
+import inspect
 import logging
 from enum import IntEnum
 from typing import Any, cast
@@ -1421,6 +1422,78 @@ def AppLayout(agent_wiring: Any | None = None) -> ft.Container:
     ft.use_effect(_setup_decision_poll, dependencies=[decision_state.available], cleanup=_cleanup_decision_poll)
     ft.use_effect(_sync_decision_badge, dependencies=[decision_state.pending_count])
     ft.use_effect(_announce_decision_change, dependencies=[decision_state.announcement_seq])
+
+    # --- F-08: 观察层实时同步（持久事件订阅）---
+    # 观察层打开且已有会话时订阅 ``observe_session``（持久事件，非 F-02 的进程内展示流），
+    # 收到事件即节流触发只读 refresh，把执行推进/成果落库/新审批同步到 UI（≤300ms）；
+    # 关闭抽屉或切会话即退订（cleanup 取消任务并关闭迭代器）。无会话时零副作用。
+    live_watch_holder: Any = ft.use_ref(None)
+    live_watch_session = research_state.session_id if _drawer_visible(DRAWER_RESEARCH) else None
+
+    def _setup_live_sync() -> None:
+        if live_watch_session is None or not research_vm.state.available:
+            return
+        page = _get_page()
+        if page is None:
+            return
+
+        def _on_live_activity() -> None:
+            # 有活跃执行时同步刷新决定中心：缩短叶工具审批的发现延迟（只读刷新，不控制执行）。
+            if research_vm.state.has_active_executions and decision_state.available:
+                page.run_task(decision_vm.refresh)
+
+        async def _watch() -> None:
+            await research_vm.watch_live_events(on_activity=_on_live_activity)
+
+        live_watch_holder.current = page.run_task(_watch)
+
+    def _cleanup_live_sync() -> None:
+        task = live_watch_holder.current
+        live_watch_holder.current = None
+        cancel = getattr(task, "cancel", None)
+        if callable(cancel):
+            cancel()
+
+    ft.use_effect(_setup_live_sync, dependencies=[live_watch_session], cleanup=_cleanup_live_sync)
+
+    # --- F-08: 窗口返焦追平（观察层打开时 focus → catch_up）---
+    # 链式保留应用层已有的 window.on_event（关闭确认等），仅追加 FOCUS 分支；
+    # 切回窗口时以持久事件水位 + 会话快照追平，避免停在失焦前的旧状态。
+    window_event_prev_holder: Any = ft.use_ref(None)
+    window_page_holder: Any = ft.use_ref(None)
+
+    def _setup_window_focus() -> None:
+        page = _get_page()
+        window = getattr(page, "window", None) if page is not None else None
+        if page is None or window is None:
+            return
+        window_page_holder.current = page
+        prev_handler = getattr(window, "on_event", None)
+        window_event_prev_holder.current = prev_handler
+
+        async def _on_window_event(e: Any) -> None:
+            if callable(prev_handler):
+                outcome = prev_handler(e)
+                if inspect.isawaitable(outcome):
+                    await outcome
+            if getattr(e, "type", None) != ft.WindowEventType.FOCUS:
+                return
+            if _drawer_visible(DRAWER_RESEARCH) and research_vm.state.available:
+                page.run_task(research_vm.catch_up)
+
+        window.on_event = _on_window_event
+
+    def _cleanup_window_focus() -> None:
+        # 用 setup 时捕获的 page 恢复：cleanup 阶段 ft.context.page 可能不可用。
+        page = window_page_holder.current
+        prev_handler = window_event_prev_holder.current
+        window_page_holder.current = None
+        window_event_prev_holder.current = None
+        window = getattr(page, "window", None) if page is not None else None
+        if window is not None:
+            window.on_event = prev_handler
+
+    ft.use_effect(_setup_window_focus, dependencies=[], cleanup=_cleanup_window_focus)
 
     # --- 渲染 ---
     collapse_btn = ft.IconButton(
