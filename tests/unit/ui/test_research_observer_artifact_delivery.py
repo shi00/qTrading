@@ -65,6 +65,19 @@ from ui.views.research_observer_artifacts import (
 
 pytestmark = pytest.mark.unit
 
+
+@pytest.fixture(autouse=True)
+def _page_context():
+    """成果卡静态复制动作（ft.CopyToClipboard）需页面上下文绑定共享服务。"""
+
+    from flet.controls.context import _context_page
+    from tests.unit.ui.component_renderer import FakePage
+
+    token = _context_page.set(FakePage())
+    yield
+    _context_page.reset(token)
+
+
 _LOCALES = Path(__file__).resolve().parents[3] / "locales"
 
 _W03_KEYS = (
@@ -839,7 +852,13 @@ def test_resolve_artifact_delivery_requires_ready_wiring_with_methods() -> None:
 
 
 def test_render_helpers_cover_unselected_unknown_and_meta() -> None:
-    assert _get_page() is None
+    from flet.controls.context import _context_page
+
+    token = _context_page.set(None)
+    try:
+        assert _get_page() is None
+    finally:
+        _context_page.reset(token)
     assert artifact_unavailable_text(None) == I18n.get("agent_research_artifact_body_unloaded")
     assert "custom_reason" in artifact_unavailable_text("custom_reason")
     assert artifact_selection_reason(ResearchObserverState()) == I18n.get("agent_research_no_artifacts")
@@ -1117,11 +1136,12 @@ def test_copy_handler_marks_done_only_after_clipboard_write(monkeypatch: pytest.
         async def set(self, value: str) -> None:
             raise RuntimeError("clipboard unavailable")
 
-    page = SimpleNamespace(services=[])
-
     def _build(clipboard: Any) -> list[Any]:
-        monkeypatch.setattr(artifacts_view, "_get_page", lambda: page)
-        monkeypatch.setattr(artifacts_view.ft, "Clipboard", lambda: clipboard)
+        monkeypatch.setattr(
+            artifacts_view,
+            "get_app_services",
+            lambda: SimpleNamespace(clipboard=clipboard),
+        )
         return build_artifacts_section(
             ResearchObserverState(
                 available=True,
@@ -1168,7 +1188,7 @@ def test_copy_handler_marks_done_only_after_clipboard_write(monkeypatch: pytest.
     assert failed == [True]
 
     controls = _build(clipboard)
-    monkeypatch.setattr(artifacts_view, "_get_page", lambda: None)
+    monkeypatch.setattr(artifacts_view, "get_app_services", lambda: None)
     copy_button = next(
         item
         for item in _walk(controls)

@@ -144,20 +144,18 @@ class TestScreenerViewContract:
         assert "use_viewmodel" in _raw_source(), "必须使用 use_viewmodel hook"
         assert "ScreenerViewModel" in _raw_source(), "必须消费 ScreenerViewModel"
 
-    def test_file_picker_uses_use_effect(self):
-        """DoD: FilePicker 必须通过 use_effect 注册到 page.services (含 cleanup)。"""
+    def test_file_picker_uses_shared_app_services(self):
+        """DoD: FilePicker 复用 ui.app_services 页面级共享实例，不手动挂载到 page.services。"""
         code = _code_source()
-        assert "ft.FilePicker()" in code, "必须实例化 ft.FilePicker"
-        assert "page.services" in code, "FilePicker 必须注册到 page.services"
-        # use_effect 携带 cleanup 参数 (注册/移除成对)
-        assert "cleanup=" in code, "FilePicker use_effect 必须含 cleanup"
+        assert "get_app_services" in code, "FilePicker 必须来自页面级共享服务"
+        assert "page.services.append" not in code, "不得手动挂载服务（Flet 1.1 自动注册）"
+        assert "page.services.remove" not in code, "不得手动移除共享服务"
 
     def test_pubsub_uses_use_effect_with_cleanup(self):
         """DoD: PubSub (TaskManager) 订阅必须通过 use_effect + cleanup 退订。"""
         code = _code_source()
         assert "use_effect" in code, "PubSub 必须用 use_effect 订阅"
-        # cleanup 函数成对出现 (FilePicker + PubSub 各一处 cleanup)
-        assert code.count("cleanup=") >= 2, "FilePicker + PubSub 各需一处 cleanup"
+        assert "unsubscribe_task_manager" in code, "PubSub 订阅必须配套退订"
 
     def test_stream_cards_state_driven(self):
         """DoD: 流式卡片必须从 state.stream_cards 渲染 (state-driven, 不用 ref buffer)。"""

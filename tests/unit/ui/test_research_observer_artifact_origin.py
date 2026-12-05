@@ -13,6 +13,7 @@ from typing import Any
 import flet as ft
 import pytest
 
+from tests.unit.ui.component_renderer import FakePage
 from ui.i18n import I18n
 from ui.pubsub_topics import TOPIC_NAVIGATE
 from ui.viewmodels.research_observer_view_model import SessionArtifactView, SessionOriginView
@@ -25,6 +26,17 @@ from ui.views.research_observer_artifacts import (
 )
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _page_context():
+    """成果卡静态复制动作（ft.CopyToClipboard）需页面上下文绑定共享服务。"""
+
+    from flet.controls.context import _context_page
+
+    token = _context_page.set(FakePage())
+    yield
+    _context_page.reset(token)
 
 
 def _origin(
@@ -248,21 +260,8 @@ def test_card_without_origin_only_copy_and_business_entry() -> None:
     ]
 
 
-def test_copy_button_writes_brief_text_and_toasts_success(monkeypatch: pytest.MonkeyPatch) -> None:
-    written: list[str] = []
-    toasts: list[tuple[str, str]] = []
-
-    class _Clipboard:
-        async def set(self, value: str) -> None:
-            written.append(value)
-
-    page = SimpleNamespace(
-        services=[],
-        toast=SimpleNamespace(show=lambda msg, kind="info": toasts.append((msg, kind))),
-        run_task=lambda fn, *args, **kwargs: asyncio.run(fn(*args, **kwargs)),
-    )
-    monkeypatch.setattr(artifacts_view, "_get_page", lambda: page)
-    monkeypatch.setattr(artifacts_view.ft, "Clipboard", lambda: _Clipboard())
+def test_copy_button_uses_client_action_with_brief_text() -> None:
+    """摘要复制在点击前文本已确定 → 客户端动作，避免点击时回调与 Python 往返。"""
 
     origin = _origin()
     artifact = _artifact()
@@ -273,39 +272,11 @@ def test_copy_button_writes_brief_text_and_toasts_success(monkeypatch: pytest.Mo
         on_load_artifact=lambda *_args: None,
         origin=origin,
     )
-    _run_handler(_button(card, "agent_research_artifact_brief_copy").on_click)
+    button = _button(card, "agent_research_artifact_brief_copy")
 
-    assert written == ["\n".join(artifact_brief_lines(origin, artifact))]
-    assert toasts == [(I18n.get("agent_research_artifact_brief_copied"), "success")]
-    assert page.services == [], "剪贴板 service 用完必须移除"
-
-
-def test_copy_button_reports_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    toasts: list[tuple[str, str]] = []
-
-    class _FailingClipboard:
-        async def set(self, value: str) -> None:
-            raise RuntimeError("clipboard unavailable")
-
-    page = SimpleNamespace(
-        services=[],
-        toast=SimpleNamespace(show=lambda msg, kind="info": toasts.append((msg, kind))),
-        run_task=lambda fn, *args, **kwargs: asyncio.run(fn(*args, **kwargs)),
-    )
-    monkeypatch.setattr(artifacts_view, "_get_page", lambda: page)
-    monkeypatch.setattr(artifacts_view.ft, "Clipboard", lambda: _FailingClipboard())
-
-    card = build_artifact_card(
-        _artifact(),
-        loaded=None,
-        loading=False,
-        on_load_artifact=lambda *_args: None,
-        origin=_origin(),
-    )
-    _run_handler(_button(card, "agent_research_artifact_brief_copy").on_click)
-
-    assert toasts == [(I18n.get("agent_research_artifact_brief_copy_failed"), "error")]
-    assert page.services == []
+    assert isinstance(button.action, ft.CopyToClipboard)
+    assert button.action.data == "\n".join(artifact_brief_lines(origin, artifact))
+    assert button.on_click is None
 
 
 def test_navigation_buttons_publish_locate_only_messages(monkeypatch: pytest.MonkeyPatch) -> None:

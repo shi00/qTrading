@@ -7,7 +7,7 @@
 - 命令式 ``class ScreenerView(ft.Container)`` → ``@ft.component def ScreenerView(...)``
 - VM 通过 ``use_viewmodel(factory=lambda: ScreenerViewModel())`` 内部模式消费
 - i18n/theme 通过 ``ft.use_state(*.get_observable_state)`` 订阅自动重渲染
-- FilePicker 通过 ``use_ref`` + ``use_effect`` 注册到 ``page.services``, cleanup 时移除
+- FilePicker 复用 ``ui.app_services`` 的页面级共享实例（Flet 1.1 自动注册，不手动挂载）
 - PubSub (TaskManager) 通过 ``use_effect(setup, [], cleanup=cleanup)`` 订阅/退订
 - LLM 流式 Markdown 卡片从 ``state.stream_cards`` 渲染 (VM 侧节流 flush, state-driven)
 - page 访问用 ``ft.context.page`` (try/except 守卫 RuntimeError)
@@ -27,6 +27,7 @@ import flet as ft
 import pandas as pd
 
 from data.domain_services import AiAttributionRow, SampleGrade, StrategyStatRow
+from ui.app_services import get_app_services
 from ui.components._markdown_safe import safe_open_url
 from ui.components.flet_type_helpers import (
     get_control_attr,
@@ -1710,15 +1711,6 @@ def _handle_update_param(
         set_err(None)
 
 
-def _sync_file_picker_service(page: ft.Page | None, picker: ft.FilePicker | None, attach: bool) -> None:
-    """注册或移除 FilePicker 服务."""
-    if page is not None and picker is not None:
-        if attach and picker not in page.services:
-            page.services.append(picker)
-        elif not attach and picker in page.services:
-            page.services.remove(picker)
-
-
 async def _debounced_desc_update(vm: ScreenerViewModel, strat: str) -> None:
     """B14: 参数拖动防抖更新策略描述."""
     try:
@@ -2759,7 +2751,8 @@ def ScreenerView(
     preset_inflight_ref = ft.use_ref(lambda: False)
     desc_timer_ref = ft.use_ref(lambda: None)
     table_memo_ref = ft.use_ref(lambda: typing.cast(tuple | None, None))
-    file_picker = ft.use_ref(lambda: ft.FilePicker()).current
+    app_services = get_app_services()
+    file_picker = app_services.file_picker if app_services is not None else None
 
     # MINOR-06: AI 流式卡片区滚动跟随状态。属「纯 UI 交互态」(滚动位置), 非业务状态,
     # 故留在 View 层 (MVVM 状态归属: View 仅禁持业务状态/双源真相, 不禁交互态)。
@@ -2783,12 +2776,6 @@ def ScreenerView(
         UILogger.log_action("ScreenerView", "Click", "ai_log_jump_to_latest")
         set_follow_log_latest(True)
         set_log_rebuild_token(log_rebuild_token + 1)
-
-    ft.use_effect(
-        lambda: _sync_file_picker_service(_get_page(), file_picker, True) if active else None,
-        dependencies=[active],
-        cleanup=lambda: _sync_file_picker_service(_get_page(), file_picker, False),
-    )
 
     ft.use_effect(
         lambda: vm.subscribe_task_manager() if active else None,

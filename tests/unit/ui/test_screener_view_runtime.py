@@ -1034,13 +1034,14 @@ class TestScreenerViewMount:
         run_unmount_effects(component)
         assert "unsubscribe_task_manager" in screener_view_env["fake_vm"].method_calls
 
-    def test_unmount_removes_file_picker_from_services(self, screener_view_env) -> None:
-        """卸载后 FilePicker 从 page.services 移除 (use_effect cleanup)."""
+    def test_unmount_keeps_shared_page_services(self, screener_view_env) -> None:
+        """共享服务生命周期与页面一致：卸载视图不得移除 Clipboard/FilePicker/UrlLauncher。"""
         component = screener_view_env["component"]
         page = screener_view_env["page"]
-        assert len(page.services) > 0
+        services_before = list(page.services)
+        assert len(services_before) > 0
         run_unmount_effects(component)
-        assert len(page.services) == 0
+        assert page.services == services_before
 
 
 # ============================================================================
@@ -3299,23 +3300,22 @@ class TestExecutePendingStrategy:
 
 
 class TestUseEffectCleanup:
-    """use_effect cleanup: FilePicker page.services + PubSub subscribe/unsubscribe."""
+    """use_effect cleanup: 共享服务不随视图卸载 + PubSub subscribe/unsubscribe."""
 
-    def test_file_picker_cleanup_removes_from_services(self, screener_view_env) -> None:
-        """卸载后 FilePicker 从 page.services 移除."""
+    def test_shared_services_survive_unmount(self, screener_view_env) -> None:
+        """共享服务由页面持有：卸载视图不新增/不移除服务实例。"""
         env = screener_view_env
         component = env["component"]
         page = env["page"]
 
-        # 挂载时 FilePicker 已注册
-        assert len(page.services) > 0
+        # 挂载时页面级服务已自动注册（每个类型一个）
         assert any(isinstance(s, ft.FilePicker) for s in page.services)
+        services_before = list(page.services)
 
         # 卸载
         run_unmount_effects(component)
 
-        # FilePicker 被移除
-        assert len(page.services) == 0
+        assert page.services == services_before
 
     def test_pubsub_cleanup_unsubscribes(self, screener_view_env) -> None:
         """卸载后 vm.unsubscribe_task_manager 被调用."""

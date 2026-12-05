@@ -44,6 +44,17 @@ def _reset_cache_cleared_state() -> Iterator[None]:
     _reset_state_for_test()
 
 
+@pytest.fixture(autouse=True)
+def _reset_app_services() -> Iterator[None]:
+    """每测前后清空页面级共享服务缓存（``ui.app_services``），R7 测试隔离。"""
+
+    from ui.app_services import reset_app_services_for_test
+
+    reset_app_services_for_test()
+    yield
+    reset_app_services_for_test()
+
+
 # 注：_reset_context_page fixture 已提升到 tests/conftest.py 项目根，覆盖所有目录
 # （含 tests/unit/test_main_prepare_db_retry.py 等非 ui/ 目录调用 attach_fake_page 的场景）。
 

@@ -10,7 +10,7 @@
   组件按步骤决定显示哪些分组，前后切换不丢输入（草稿由 VM 持有）。
 - 凭据不回显：输入框初始为空 + 占位「留空保持现有」；留空 ≠ 显式清除（清除走单独命令）。
 - 地址不擅自改 host / 端口 / ``/v1``（原样透传，仅经 VM 命令写回）。
-- FilePicker 注册 / cleanup 沿 ``page.services`` 生命周期（§11.2：不复制第二套实现）。
+- FilePicker 复用 ``ui.app_services`` 的页面级共享实例（Flet 1.1 自动注册，不手动挂载）。
 - Enter 提交由 ``enable_enter_submit`` 控制；内部保存按钮由 ``show_internal_save`` 控制
   （向导传 False，由宿主按钮推进）。
 
@@ -31,6 +31,7 @@ from collections.abc import Callable
 
 import flet as ft
 
+from ui.app_services import get_app_services
 from ui.components.flet_type_helpers import (
     get_control_value,
     safe_on_change,
@@ -195,27 +196,9 @@ def ModelConnectionForm(
     ft.use_state(get_observable_state)
     ft.use_state(AppColors.get_observable_state)
 
-    # --- FilePicker 生命周期：沿 page.services 注册 / cleanup（§11.2） ---
-    file_picker = ft.use_ref(ft.FilePicker).current
-
-    def _setup_file_picker() -> None:
-        try:
-            page = ft.context.page
-            if page is not None and file_picker is not None and file_picker not in page.services:
-                page.services.append(file_picker)
-        except RuntimeError:
-            logger.debug("[ModelConnectionForm] page not available for FilePicker setup")
-
-    def _cleanup_file_picker() -> None:
-        try:
-            page = ft.context.page
-            if page is not None and file_picker in page.services:
-                page.services.remove(file_picker)
-        except RuntimeError:
-            # 组件卸载时 page 上下文可能已不可用，FilePicker 随之销毁，无需再做清理
-            pass
-
-    ft.use_effect(_setup_file_picker, dependencies=[], cleanup=_cleanup_file_picker)
+    # --- FilePicker：页面级共享实例（Flet 1.1 自动注册，不手动挂载/移除） ---
+    app_services = get_app_services()
+    file_picker = app_services.file_picker if app_services is not None else None
 
     draft = state.draft
     is_editing = bool(state.selected_connection_id)

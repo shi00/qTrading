@@ -9,7 +9,7 @@
 - 子 Tab (TableViewerTab/SQLConsoleTab) 为纯 props 组件: state 由父组件唯一订阅后传入
   (D13: 消除同一 VM 三重订阅导致的三子树重复渲染), 不再 ``use_viewmodel(vm=)``
 - i18n/theme 通过 ``ft.use_state(*.get_observable_state)`` 自动重渲染
-- FilePicker 通过 ``use_ref`` + ``use_effect`` 注册到 ``page.services``, cleanup 时移除
+- FilePicker 复用 ``ui.app_services`` 的页面级共享实例（Flet 1.1 自动注册，不手动挂载）
 - PubSub 通过 ``use_effect(setup, [], cleanup=cleanup)`` 订阅/退订
 - page 访问用 ``ft.context.page`` (try/except 守卫 RuntimeError)
 - 异步任务用 ``page.run_task``, R2 CancelledError 必须 raise
@@ -29,6 +29,7 @@ import flet_code_editor as fce
 import pandas as pd
 
 from core.i18n import Message
+from ui.app_services import get_app_services
 from ui.components.flet_type_helpers import (
     get_control_attr,
     get_control_value,
@@ -462,7 +463,7 @@ def TableViewerTab(
     D13: 不再 ``use_viewmodel(vm=)`` 自订阅 — state 由父组件唯一订阅后经 props 传入
     (纯 props 子组件, 消除同一 VM 三重订阅导致的三子树重复渲染).
 
-    FilePicker 通过 ``use_ref`` + ``use_effect`` 注册到 ``page.services``。
+    FilePicker 复用 ``ui.app_services`` 的页面级共享实例（Flet 1.1 自动注册）。
 
     Args:
         state: 父组件传入的 VM state snapshot (DataExplorerView 唯一订阅).
@@ -483,22 +484,9 @@ def TableViewerTab(
         else (state.table_columns[0] if state.table_columns else None)
     )
 
-    # --- FilePicker 生命周期 (use_ref 持有 + use_effect 注册/移除) ---
-    file_picker = ft.use_ref(lambda: ft.FilePicker()).current
-
-    def _setup_file_picker() -> None:
-        if not active:
-            return
-        page = _get_page()
-        if page is not None and file_picker is not None and file_picker not in page.services:
-            page.services.append(file_picker)
-
-    def _cleanup_file_picker() -> None:
-        page = _get_page()
-        if page is not None and file_picker in page.services:
-            page.services.remove(file_picker)
-
-    ft.use_effect(_setup_file_picker, dependencies=[active], cleanup=_cleanup_file_picker)
+    # --- FilePicker：页面级共享实例（Flet 1.1 自动注册，不手动挂载/移除） ---
+    app_services = get_app_services()
+    file_picker = app_services.file_picker if app_services is not None else None
 
     # --- 异步加载逻辑 (R2: except Exception 不捕获 CancelledError) ---
     # PR-478 修复: 拆分为两个独立 effect, 避免 _init_tables 自取消.

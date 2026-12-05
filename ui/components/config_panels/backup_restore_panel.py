@@ -24,6 +24,7 @@ from pathlib import Path
 
 import flet as ft
 
+from ui.app_services import get_app_services
 from ui.components.flet_type_helpers import safe_on_click
 from ui.components.safe_wrap_row import SafeWrapRow
 from ui.components.toast_manager import show as show_toast
@@ -193,28 +194,9 @@ def BackupRestorePanel() -> ft.Container:
     # --- Subscribe to theme changes (auto-rerender on theme switch) ---
     ft.use_state(AppColors.get_observable_state)
 
-    # --- FilePicker lifecycle (Task 7.1: 恢复入口选文件) ---
-    # use_ref 持有 FilePicker 实例; use_effect 注册到 page.services + cleanup 时移除
-    # (与 local_model_config_panel.py 的 FilePicker 生命周期模式一致, R4 服务化挂载)
-    file_picker = ft.use_ref(lambda: ft.FilePicker()).current
-
-    def _setup_file_picker() -> None:
-        try:
-            page = ft.context.page
-            if page is not None and file_picker is not None and file_picker not in page.services:
-                page.services.append(file_picker)
-        except RuntimeError:
-            logger.debug("[BackupRestorePanel] page not available for FilePicker setup")
-
-    def _cleanup_file_picker() -> None:
-        try:
-            page = ft.context.page
-            if page is not None and file_picker in page.services:
-                page.services.remove(file_picker)
-        except RuntimeError:
-            pass
-
-    ft.use_effect(_setup_file_picker, dependencies=[], cleanup=_cleanup_file_picker)
+    # --- FilePicker：页面级共享实例（Flet 1.1 自动注册，不手动挂载/移除） ---
+    app_services = get_app_services()
+    file_picker = app_services.file_picker if app_services is not None else None
 
     # --- Title ---
     title_ctrl = ft.Text(

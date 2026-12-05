@@ -31,6 +31,7 @@ from tests.unit.ui.component_renderer import (
     make_component,
     render_once,
     run_mount_effects,
+    run_render_effects,
     run_unmount_effects,
 )
 from ui.components.config_panels import model_connection_form as form_module
@@ -285,7 +286,7 @@ class TestModelConnectionFormContract:
         text = pathlib.Path(source).read_text(encoding="utf-8")
         assert "use_viewmodel(vm=vm)" in text
         assert "ft.context.page" in text
-        assert "page.services.append" in text
+        assert "get_app_services" in text
 
 
 # ============================================================================
@@ -435,17 +436,25 @@ class TestCredentialHandling:
 
 
 class TestFilePickerLifecycle:
-    def test_setup_registers_picker_once(self, mock_i18n_state, mock_app_colors_state) -> None:
-        _, page, _, _ = _render_form(editor_step=1)
+    def test_mount_reuses_single_shared_picker(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """页面级共享 FilePicker：挂载后仅注册一个实例（Flet 1.1 自动注册，无手动挂载）。"""
+
+        _, page, _, component = _render_form(editor_step=1)
         pickers = [s for s in page.services if isinstance(s, ft.FilePicker)]
         assert len(pickers) == 1
 
-    def test_cleanup_removes_picker(self, mock_i18n_state, mock_app_colors_state) -> None:
+        run_render_effects(component)
+        assert [s for s in page.services if isinstance(s, ft.FilePicker)] == pickers
+
+    def test_unmount_does_not_unregister_shared_picker(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """共享服务生命周期与页面一致：组件卸载不得移除（否则其他视图复用会失效）。"""
+
         _, page, _, component = _render_form(editor_step=1)
-        assert len([s for s in page.services if isinstance(s, ft.FilePicker)]) == 1
+        pickers = [s for s in page.services if isinstance(s, ft.FilePicker)]
+        assert len(pickers) == 1
 
         run_unmount_effects(component)
-        assert [s for s in page.services if isinstance(s, ft.FilePicker)] == []
+        assert [s for s in page.services if isinstance(s, ft.FilePicker)] == pickers
 
 
 # ============================================================================

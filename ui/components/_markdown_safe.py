@@ -9,6 +9,7 @@ import logging
 import webbrowser
 from urllib.parse import urlparse
 
+from ui.app_services import get_app_services
 from ui.i18n import I18n
 from utils.sanitizers import DataSanitizer
 from utils.thread_pool import TaskType, ThreadPoolManager
@@ -66,9 +67,10 @@ def _show_blocked_toast(page) -> None:
 def safe_open_url(e) -> None:
     """``ft.Markdown`` 的 ``on_tap_link`` 回调：仅打开白名单域名的链接。
 
-    R16: ``webbrowser.open`` 是同步阻塞 IO，白名单 URL 通过 ``page.run_task``
-    调度异步包装函数 ``_open_url_async``，由 ThreadPoolManager offload 到 IO 线程池。
-    无 page 访问时降级为同步调用并 logger.warning（向后兼容，测试场景）。
+    R16: 白名单 URL 通过 ``page.run_task`` 调度异步包装函数 ``_open_url_async``，
+    经页面共享 ``UrlLauncher`` 在客户端打开（无同步阻塞 IO）。
+    无 page 访问时降级为 IO 线程池 + ``webbrowser.open`` 并 logger.warning
+    （向后兼容，测试场景）。
 
     非白名单链接会通过 toast 提示"链接已拦截"；若事件对象无法访问
     page，降级为 ``logger.warning``。
@@ -116,12 +118,18 @@ def safe_open_url(e) -> None:
 
 
 async def _open_url_async(url: str) -> None:
-    """异步打开 URL（R16: webbrowser.open 通过 ThreadPoolManager offload）。
+    """异步打开白名单 URL（已由 ``_is_allowed_domain`` 校验）。
 
-    由 ``safe_open_url`` 经 ``page.run_task`` 调度，在 IO 线程池执行
-    ``webbrowser.open``，避免阻塞 Flet 主循环。
+    有渲染上下文时复用页面级 ``UrlLauncher``，由客户端打开浏览器，避免
+    同步阻塞 Flet 主循环；无渲染上下文（测试/异常时态）降级为 IO 线程池执行
+    ``webbrowser.open``，仍不阻塞主循环（R16）。
 
     Raises:
         asyncio.CancelledError: R2 透传（由 ``await`` 自动传播）
     """
+    services = get_app_services()
+    if services is not None:
+        await services.url_launcher.launch_url(url)
+        return
+    logger.warning("[MarkdownSafe] page context unavailable, fallback to thread pool webbrowser.open")
     await ThreadPoolManager().run_async(TaskType.IO, webbrowser.open, url)

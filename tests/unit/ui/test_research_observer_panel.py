@@ -1362,20 +1362,17 @@ def test_write_clipboard_returns_false_without_render_context() -> None:
     assert asyncio.run(conversation_mod._write_clipboard("文本")) is False
 
 
-def test_write_clipboard_sets_and_removes_service(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_write_clipboard_uses_shared_service(monkeypatch: pytest.MonkeyPatch) -> None:
     written: list[str] = []
 
     class _Clipboard:
         async def set(self, text: str) -> None:
             written.append(text)
 
-    page = SimpleNamespace(services=[])
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: page)
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
+    monkeypatch.setattr(conversation_mod, "get_app_services", lambda: SimpleNamespace(clipboard=_Clipboard()))
 
     assert asyncio.run(conversation_mod._write_clipboard("文本")) is True
     assert written == ["文本"]
-    assert page.services == [], "写入完成后应移除临时剪贴板服务"
 
 
 def test_write_clipboard_reports_failure_when_set_raises(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1383,30 +1380,9 @@ def test_write_clipboard_reports_failure_when_set_raises(monkeypatch: pytest.Mon
         async def set(self, _text: str) -> None:
             raise RuntimeError("clipboard denied")
 
-    page = SimpleNamespace(services=[])
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: page)
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
+    monkeypatch.setattr(conversation_mod, "get_app_services", lambda: SimpleNamespace(clipboard=_Clipboard()))
 
     assert asyncio.run(conversation_mod._write_clipboard("文本")) is False
-    assert page.services == []
-
-
-def test_write_clipboard_tolerates_missing_service_on_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-    class _Clipboard:
-        async def set(self, _text: str) -> None:
-            return None
-
-    class _Services:
-        def append(self, _item: Any) -> None:
-            return None
-
-        def remove(self, _item: Any) -> None:
-            raise ValueError("service not registered")
-
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: SimpleNamespace(services=_Services()))
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
-
-    assert asyncio.run(conversation_mod._write_clipboard("文本")) is True
 
 
 def test_write_clipboard_propagates_cancellation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1414,14 +1390,11 @@ def test_write_clipboard_propagates_cancellation(monkeypatch: pytest.MonkeyPatch
         async def set(self, _text: str) -> None:
             raise asyncio.CancelledError()
 
-    page = SimpleNamespace(services=[])
-    monkeypatch.setattr(conversation_mod, "_get_page", lambda: page)
-    monkeypatch.setattr(conversation_mod.ft, "Clipboard", _Clipboard)
+    monkeypatch.setattr(conversation_mod, "get_app_services", lambda: SimpleNamespace(clipboard=_Clipboard()))
 
     with pytest.raises(asyncio.CancelledError) as exc_info:
         asyncio.run(conversation_mod._write_clipboard("文本"))
     assert str(exc_info.value) == ""
-    assert page.services == []
 
 
 def test_message_row_unknown_role_is_labelled_not_faked_as_user() -> None:
