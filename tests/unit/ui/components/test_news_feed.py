@@ -13,7 +13,13 @@ from unittest.mock import MagicMock, patch
 import flet as ft
 import pytest
 
-from ui.components.news_feed import _build_news_item, _extract_stock_codes, _translate_tag
+from ui.components.news_feed import (
+    _build_news_controls,
+    _build_news_item,
+    _extract_stock_codes,
+    _news_row_key,
+    _translate_tag,
+)
 from ui.viewmodels.home_view_model import NewsRow
 
 pytestmark = pytest.mark.unit
@@ -388,3 +394,34 @@ class TestTranslateTag:
         with patch("ui.components.news_feed.I18n") as m:
             m.get.side_effect = _fake_i18n(_ZH_STRINGS)
             assert _translate_tag("📰|macro_economy.macro_policy") == "【📰 金融核心-宏观政策】"
+
+
+class TestNewsRowStableKey:
+    """P2-03: 资讯列表使用稳定业务键，顶部前插新消息不再使已有项 key 全变。"""
+
+    def test_prefers_persisted_news_id(self):
+        row = NewsRow(news_id=42, content="贵州茅台发布公告", publish_time="2024-06-15 10:00:00")
+        assert _news_row_key(row) == "news_42"
+
+    def test_fallback_key_stable_without_news_id(self):
+        row = NewsRow(news_id=None, content="实时资讯未落库", publish_time="2024-06-15 10:00:00")
+        assert _news_row_key(row) == _news_row_key(row)
+        assert _news_row_key(row).startswith("news_fb_2024-06-15 10:00:00_")
+
+    def test_existing_item_keys_unchanged_when_prepending(self):
+        row_a = NewsRow(news_id=1, content="a", publish_time="2024-06-15 10:00:00")
+        row_b = NewsRow(news_id=2, content="b", publish_time="2024-06-15 10:00:00")
+        row_new = NewsRow(news_id=3, content="c", publish_time="2024-06-15 11:00:00")
+        before = [
+            ctrl.key
+            for ctrl in _build_news_controls((row_a, row_b), date(2024, 6, 15))
+            if str(ctrl.key).startswith("news_")
+        ]
+        after = [
+            ctrl.key
+            for ctrl in _build_news_controls((row_new, row_a, row_b), date(2024, 6, 15))
+            if str(ctrl.key).startswith("news_")
+        ]
+        assert before == ["news_1", "news_2"]
+        # 前插后已有两项 key 不变，仅新增一项
+        assert after == ["news_3", "news_1", "news_2"]

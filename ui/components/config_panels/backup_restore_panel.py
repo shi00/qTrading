@@ -190,6 +190,8 @@ def BackupRestorePanel() -> ft.Container:
 
     # --- Subscribe to i18n changes (auto-rerender on locale switch) ---
     ft.use_state(get_observable_state)
+    # --- Subscribe to theme changes (auto-rerender on theme switch) ---
+    ft.use_state(AppColors.get_observable_state)
 
     # --- FilePicker lifecycle (Task 7.1: 恢复入口选文件) ---
     # use_ref 持有 FilePicker 实例; use_effect 注册到 page.services + cleanup 时移除

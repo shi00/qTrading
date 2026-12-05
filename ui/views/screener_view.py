@@ -630,6 +630,20 @@ def build_stream_card(card: StreamCard, on_retry: typing.Callable[[str], None]) 
     )
 
 
+@ft.component
+def _stream_card_view(card: StreamCard, on_retry: typing.Callable[[str], None]) -> ft.Container:
+    """流式/占位卡的声明式包装（配合 ``ft.memo`` 局部化重渲染）。
+
+    token 流式期间仅当前卡片的 props 变化；已完成卡片 props 不变时由 memo 跳过重建，
+    避免每次 token 全量重建所有卡片。``key`` 由调用方以 ``stream_<name>`` 传入。
+    """
+    return build_stream_card(card, on_retry)
+
+
+# memo 包装（Flet 官方 `memo`：props 浅比较相等时跳过组件重建）。
+_MemoizedStreamCard = ft.memo(_stream_card_view)
+
+
 def _validate_strategy_params(params_def: list, params: typing.Mapping[str, typing.Any]) -> dict[str, Message]:
     """校验策略参数面板中的数值型参数 (UX-09 MINOR-07)。
 
@@ -1824,6 +1838,8 @@ def _build_screener_sections_card(
                     ),
                     on_row_research=on_row_research,
                     col_widths_key=_VT_COL_WIDTHS_KEY,
+                    # 宽表水平滚动时冻结代码/名称两列 (列序: ts_code, name 居首)
+                    fixed_left_columns=2,
                     on_load_col_widths=on_load_col_widths,
                     on_persist_col_widths=on_persist_col_widths,
                 ),
@@ -2430,6 +2446,8 @@ def _build_screener_table_card(
                         ),
                         on_row_research=None if interaction_disabled else on_row_research,
                         col_widths_key=_VT_COL_WIDTHS_KEY,
+                        # 宽表水平滚动时冻结代码/名称两列 (列序: ts_code, name 居首)
+                        fixed_left_columns=2,
                         on_load_col_widths=on_load_col_widths,
                         on_persist_col_widths=on_persist_col_widths,
                     ),
@@ -2533,7 +2551,14 @@ def _build_screener_log_card(
     log_column_controls.append(
         ft.Container(
             content=ft.Column(
-                [build_stream_card(c, on_retry_click) for c in stream_cards],
+                [
+                    _MemoizedStreamCard(
+                        card=c,
+                        on_retry=on_retry_click,
+                        key=f"stream_{c.name}",
+                    )
+                    for c in stream_cards
+                ],
                 expand=True,
                 spacing=4,
                 scroll=ft.ScrollMode.ALWAYS,
@@ -3419,7 +3444,9 @@ def ScreenerView(
         stream_cards_truncated=state.stream_cards_truncated,
         is_realtime=is_realtime,
         ai_usage_summary=state.ai_usage_summary,
-        on_retry_click=lambda name: vm.schedule_retry(name),
+        # 绑定已绑定方法而非每次新建 lambda：memo 依赖 props 浅比较（==），
+        # 新 lambda 每次渲染都不相等会使已完成卡片无法跳过重建。
+        on_retry_click=vm.schedule_retry,
         follow_latest=follow_log_latest,
         rebuild_token=log_rebuild_token,
         on_log_scroll=_on_log_scroll,

@@ -36,6 +36,9 @@ ALLOWED_VIEWPORT_USAGE: dict[str, dict[str, int]] = {
     "views/screener_view.py": {"ListView": 1},
     # ListView 外层 Container(expand=True) 无 scroll（任务中心页骨架）。
     "views/task_center_view.py": {"ListView": 1},
+    # P2-03: >50 行时切换的 ListView(expand=True) 宿主为 RefreshIndicator(expand=True)，
+    # 其外层页面 Container/Column 链有界（标题行 + 有界内容区），无 scrollable 直接父级。
+    "views/watchlist_view.py": {"ListView": 1},
     # 设置页签: 宿主 SettingsView Stack 有界；各 tab 用户实测正常渲染。
     "views/settings_tabs/data_source_tab.py": {"ListView": 1},
     "views/settings_tabs/system_tab.py": {"ListView": 1},

@@ -2962,10 +2962,10 @@ class TestSQLConsoleTabStatusReactivity:
                 "No matching rows.",
             ),
             (
-                {"success": True, "data": pd.DataFrame({"col": list(range(200))}), "error": None},
+                {"success": True, "data": pd.DataFrame({"col": list(range(600))}), "error": None},
                 "data_sql_success_truncated",
-                "显示前 100 行",
-                "Showing first 100 rows (Total 200).",
+                "显示前 500 行",
+                "Showing first 500 rows (Total 600).",
             ),
             (
                 {"success": False, "data": None, "error": None},

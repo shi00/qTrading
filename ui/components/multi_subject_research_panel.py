@@ -231,6 +231,8 @@ def MultiSubjectResearchPanel(
     on_close: Callable[[], None],
 ) -> ft.Container:
     """多标的多选与对照面板（全选/清空/上限提示/逐标的对照）。"""
+    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
 
     rows: list[ft.Control] = [
         ft.Row(

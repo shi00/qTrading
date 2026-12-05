@@ -160,6 +160,18 @@ def _walk_all_controls(root: Any) -> list:
             found.append(c)
         if isinstance(c, Component):
             found.append(c)
+            # 嵌套声明式组件（如流式卡片）在父级 render_once 后 body 尚未构建；
+            # 渲染其 body 后继续下潜，保证控件结构断言覆盖组件内部。
+            body = getattr(c, "_b", None)
+            if body is None:
+                try:
+                    c._state.mounted = True
+                    body = render_once(c)
+                    c._b = body
+                except Exception:  # noqa: BLE001  # 结构遍历辅助：无法渲染的组件跳过，不影响其余断言
+                    body = None
+            if body is not None:
+                _walk(body)
             for v in list(c.args) + list(c.kwargs.values()):
                 if v is not None:
                     _walk(v)
@@ -416,6 +428,10 @@ class _FakeScreenerViewModel:
 
     def update_strategy_desc(self, key: str | None, params: dict | None = None) -> None:
         self.method_calls.append(f"update_strategy_desc:{key}")
+
+    def schedule_retry(self, name: str) -> None:
+        """Stream card retry callback (View 直接绑定该已绑定方法以保持 memo props 稳定)."""
+        self.method_calls.append(f"schedule_retry:{name}")
 
     # --- D3: 策略参数草稿命令 (镜像真实 VM) ---
 
@@ -2253,10 +2269,11 @@ class TestUpdateParamAndSliderChange:
     """_update_param / _on_slider_change: 更新参数 + debounce 动态策略描述 (B14)."""
 
     def test_update_param_via_slider(self, screener_view_with_params_env, monkeypatch) -> None:
-        """_on_slider_change → _update_param 立即生效，update_strategy_desc 经 debounce 调度.
+        """拖动中不提交；松手（on_change_end）→ _update_param 一次，update_strategy_desc 经 debounce 调度.
 
         B14: 同步渲染环境无运行事件循环，patch asyncio.create_task 验证 debounce 调度；
-        update_strategy_desc 不再同步立即调用。
+        update_strategy_desc 不再同步立即调用。P2-04: SliderInput 拖动中仅局部重渲染，
+        松手才上抛父回调。
         """
         env = screener_view_with_params_env
         fake_vm = env["fake_vm"]
@@ -2277,13 +2294,15 @@ class TestUpdateParamAndSliderChange:
         sliders = [c for c in _walk_all_controls(slider_inputs[0]) if isinstance(c, ft.Slider)]
         assert sliders, "SliderInput 内部应有 ft.Slider"
         _invoke(sliders[0].on_change, _make_event(60))
-        assert len(created) == 1, "应调度一个 debounce task"
+        assert not created, "拖动中不应调度 debounce task"
+        _invoke(sliders[0].on_change_end, _make_event(60))
+        assert len(created) == 1, "松手后应调度一个 debounce task"
         assert not any("update_strategy_desc" in c for c in fake_vm.method_calls), (
             "debounce 期间不应立即调用 update_strategy_desc"
         )
 
     def test_slider_debounce_cancels_previous_task(self, screener_view_with_params_env, monkeypatch) -> None:
-        """连续拖动 → 前一个 debounce task 被 cancel，仅保留最新调度 (B14)."""
+        """两次拖动手势（各以 on_change_end 结束）→ 前一个 debounce task 被 cancel，仅保留最新调度 (B14)."""
         env = screener_view_with_params_env
         from ui.views import screener_view as mod
 
@@ -2302,13 +2321,13 @@ class TestUpdateParamAndSliderChange:
         sliders = [c for c in _walk_all_controls(slider_inputs[0]) if isinstance(c, ft.Slider)]
         assert sliders, "SliderInput 内部应有 ft.Slider"
         _invoke(sliders[0].on_change, _make_event(60))
+        _invoke(sliders[0].on_change_end, _make_event(60))
         _invoke(sliders[0].on_change, _make_event(70))
-        _invoke(sliders[0].on_change, _make_event(80))
+        _invoke(sliders[0].on_change_end, _make_event(70))
 
-        assert len(tasks) == 3, "每次 on_change 调度一个新 task"
+        assert len(tasks) == 2, "每次松手调度一个新 task"
         tasks[0].cancel.assert_called_once_with()
-        tasks[1].cancel.assert_called_once_with()
-        tasks[2].cancel.assert_not_called(), "最新 task 不应被 cancel"
+        tasks[1].cancel.assert_not_called()
 
 
 # ============================================================================

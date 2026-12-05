@@ -75,6 +75,9 @@ def ResearchConfigCard(
     on_request_reset_prompt: Callable[[], None] = lambda: None,
 ) -> ft.Control:
     """研究配置统一入口（角色 / 模型 / 预算 / 摘要策略集中一处）。"""
+    # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
+    ft.use_state(AppColors.get_observable_state)
+
     role_options = [
         ft.dropdown.Option(key=role_key, text=I18n.get(ROLE_PROMPT_NAME_KEYS[role_key]))
         for role_key in RESEARCH_ROLE_KEYS

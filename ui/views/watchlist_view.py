@@ -38,6 +38,7 @@ from ui.viewmodels.business_research_view_model import OBJECT_KIND_STOCK, Busine
 from ui.viewmodels.news_insight_view_model import NewsInsightViewModel
 from ui.viewmodels.sentiment_index_view_model import SentimentIndexViewModel
 from ui.viewmodels.watchlist_view_model import WatchlistMutationResult, WatchlistRow, WatchlistViewModel
+from utils.app_env import is_e2e_mode
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
@@ -157,6 +158,7 @@ def _build_watchlist_row(
     )
 
     return ft.Container(
+        key=f"wl_{row.ts_code}",
         content=ft.Row(
             [
                 ft.Icon(ft.Icons.STAR_OUTLINED, color=AppColors.PRIMARY, size=AppStyles.FONT_SIZE_LG),
@@ -514,13 +516,28 @@ def WatchlistView(
         )
     else:
         # FUP-013: 下拉手势仅在触屏生效；桌面/Web 由工具栏按钮经 show() 触发同一命令。
-        refresh_indicator = RefreshIndicator(
-            content=ft.Column(
-                [_build_watchlist_row(row, _on_remove, _on_view_stock) for row in state.watchlist_rows],
+        watch_rows: list[ft.Control] = [
+            _build_watchlist_row(row, _on_remove, _on_view_stock) for row in state.watchlist_rows
+        ]
+        # 超过 50 行时切换为按需构建的 ListView（虚拟化），避免一次性构建全部行；
+        # 行高随备注行数变化，故不设固定 item_extent（设置错误固定高度会裁切内容）。
+        rows_control: ft.Control = (
+            ft.ListView(
+                controls=watch_rows,
+                expand=True,
+                spacing=4,
+                build_controls_on_demand=not is_e2e_mode(),
+            )
+            if len(watch_rows) > 50
+            else ft.Column(
+                watch_rows,
                 scroll=ft.ScrollMode.AUTO,
                 expand=True,
                 spacing=4,
-            ),
+            )
+        )
+        refresh_indicator = RefreshIndicator(
+            content=rows_control,
             on_refresh=_on_refresh,
             tooltip=I18n.get("watchlist_reload_tooltip"),
             expand=True,

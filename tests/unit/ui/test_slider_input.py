@@ -332,13 +332,13 @@ class TestSliderInputDivisions:
 
 
 class TestSliderInputOnChange:
-    """SliderInput slider 事件测试（snap + clamp + draft 同步）。"""
+    """SliderInput slider 事件测试（snap + clamp + 拖动中局部状态 + 松手提交）。"""
 
-    def test_slider_on_change_triggers_callback(
+    def test_slider_drag_updates_draft_and_commits_once_on_end(
         self,
         mock_app_colors_state,
     ) -> None:
-        """slider 拖动 → on_change 被调用（snap 后的值），draft 同步更新。"""
+        """连续 20 次 on_change + 1 次 on_change_end → 父回调仅 1 次，拖动中文本实时显示。"""
         callback = MagicMock()
         component = make_component(
             SliderInput,
@@ -352,16 +352,25 @@ class TestSliderInputOnChange:
         result = render_once(component)
         slider = _find_control(result, ft.Slider)
 
-        _invoke(slider.on_change, _make_event(55.0))
+        for step_index in range(1, 21):
+            _invoke(slider.on_change, _make_event(step_index * 5.0))
 
-        callback.assert_called_once_with(60.0)
-        assert _find_control(_rerender(component), ft.TextField).value == "60"
+        callback.assert_not_called()
 
-    def test_slider_on_change_clamped_to_max(
+        # 拖动中仅本组件重渲染：文本与 Slider 均已显示最后一档 snap 后的值
+        dragging_result = _rerender(component)
+        assert _find_control(dragging_result, ft.TextField).value == "100"
+        assert _find_control(dragging_result, ft.Slider).value == 100.0
+
+        _invoke(slider.on_change_end, _make_event(100.0))
+
+        callback.assert_called_once_with(100.0)
+
+    def test_slider_on_change_end_clamped_to_max(
         self,
         mock_app_colors_state,
     ) -> None:
-        """slider 值超过 max → clamp 到 max。"""
+        """松手值超过 max → 仅松手时上抛 clamp 后的 max。"""
         callback = MagicMock()
         component = make_component(
             SliderInput,
@@ -376,14 +385,16 @@ class TestSliderInputOnChange:
         slider = _find_control(result, ft.Slider)
 
         _invoke(slider.on_change, _make_event(150.0))
+        callback.assert_not_called()
+        _invoke(slider.on_change_end, _make_event(150.0))
 
         callback.assert_called_once_with(100.0)
 
-    def test_slider_on_change_clamped_to_min(
+    def test_slider_on_change_end_clamped_to_min(
         self,
         mock_app_colors_state,
     ) -> None:
-        """slider 值低于 min → clamp 到 min。"""
+        """松手值低于 min → 仅松手时上抛 clamp 后的 min。"""
         callback = MagicMock()
         component = make_component(
             SliderInput,
@@ -398,14 +409,64 @@ class TestSliderInputOnChange:
         slider = _find_control(result, ft.Slider)
 
         _invoke(slider.on_change, _make_event(-5.0))
+        callback.assert_not_called()
+        _invoke(slider.on_change_end, _make_event(-5.0))
 
         callback.assert_called_once_with(10.0)
+
+    def test_slider_change_end_without_value_change_does_not_commit(
+        self,
+        mock_app_colors_state,
+    ) -> None:
+        """点击轨道但值未变化（松手值等于父 value）→ 不上抛。"""
+        callback = MagicMock()
+        component = make_component(
+            SliderInput,
+            value=50.0,
+            min_val=0,
+            max_val=100,
+            step=10.0,
+            on_change=callback,
+        )
+        run_mount_effects(component)
+        result = render_once(component)
+        slider = _find_control(result, ft.Slider)
+
+        _invoke(slider.on_change, _make_event(50.0))
+        _invoke(slider.on_change_end, _make_event(50.0))
+
+        callback.assert_not_called()
+
+    def test_commit_on_drag_true_calls_parent_immediately(
+        self,
+        mock_app_colors_state,
+    ) -> None:
+        """commit_on_drag=True → 每次 on_change 即时上抛，on_change_end 不重复提交。"""
+        callback = MagicMock()
+        component = make_component(
+            SliderInput,
+            value=0.0,
+            min_val=0,
+            max_val=100,
+            step=10.0,
+            on_change=callback,
+            commit_on_drag=True,
+        )
+        run_mount_effects(component)
+        result = render_once(component)
+        slider = _find_control(result, ft.Slider)
+
+        _invoke(slider.on_change, _make_event(55.0))
+        _invoke(slider.on_change, _make_event(75.0))
+        _invoke(slider.on_change_end, _make_event(75.0))
+
+        assert [c.args[0] for c in callback.call_args_list] == [60.0, 80.0]
 
     def test_slider_on_change_no_callback_when_none(
         self,
         mock_app_colors_state,
     ) -> None:
-        """on_change=None → 不抛异常。"""
+        """on_change=None → 拖动与松手均不抛异常。"""
         component = make_component(
             SliderInput,
             value=50.0,
@@ -419,6 +480,7 @@ class TestSliderInputOnChange:
         slider = _find_control(result, ft.Slider)
 
         _invoke(slider.on_change, _make_event(55.0))
+        _invoke(slider.on_change_end, _make_event(55.0))
 
 
 class TestSliderInputTextInput:

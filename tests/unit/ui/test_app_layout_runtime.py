@@ -397,6 +397,18 @@ class TestToggleNav:
 
 
 # ============================================================================
+# 窗口最小高度 640: 导航目的地区须可滚动
+# ============================================================================
+
+
+class TestNavRailScrollable:
+    """窗口 min_height=640 下目的地区可滚动, 避免 7 项底部溢出不可达。"""
+
+    def test_nav_rail_scrollable_enabled(self, app_layout_env) -> None:
+        assert _get_nav_rail(app_layout_env).scrollable is True
+
+
+# ============================================================================
 # E2E 模式: _build_pages_stack 只构造激活视图, 非激活视图用空 Container
 # ============================================================================
 
@@ -1297,28 +1309,47 @@ class TestBuildNavDestinationsWithBadge:
             yield
 
     def test_running_count_positive_adds_badge_to_nav_tasks(self):
-        """running_count > 0 时 nav_tasks 项 icon 为 ft.Stack (带角标), 其他项仍为 IconData."""
+        """running_count > 0 时 nav_tasks 的 icon/selected_icon 均挂 Badge, 其他项仍为 IconData."""
         from ui.app_layout import _build_nav_destinations
+        from ui.theme import AppColors
 
         destinations = _build_nav_destinations(running_count=5)
         assert len(destinations) == 7
 
-        # nav_tasks 是第 5 项 (index=4), running_count > 0 → icon 为 ft.Stack
+        # nav_tasks 是第 5 项 (index=4): 未选中与选中图标均须带原生 Badge
         nav_tasks_dest = destinations[4]
-        assert isinstance(nav_tasks_dest.icon, ft.Stack), "running_count > 0 时 nav_tasks icon 应为 ft.Stack (带角标)"
+        for variant in (nav_tasks_dest.icon, nav_tasks_dest.selected_icon):
+            assert isinstance(variant, ft.Icon), "running_count > 0 时 nav_tasks 图标应为挂角标的 ft.Icon"
+            assert isinstance(variant.badge, ft.Badge), "nav_tasks 图标须挂载 ft.Badge"
+            assert variant.badge.label == "5"
+            assert variant.badge.bgcolor == AppColors.ERROR
+            assert variant.badge.text_color == AppColors.ON_ERROR
 
-        # 其他项 icon 仍为 str (ft.IconData)
+        # 其他项 icon / selected_icon 仍为 IconData (无角标)
         for i, dest in enumerate(destinations):
             if i != 4:
-                assert not isinstance(dest.icon, ft.Stack), f"第 {i} 项不应有角标"
+                assert not isinstance(dest.icon, ft.Icon), f"第 {i} 项不应有角标"
+                assert not isinstance(dest.selected_icon, ft.Icon), f"第 {i} 项选中态不应有角标"
+
+    def test_running_count_over_99_caps_badge_label(self):
+        """running_count > 99 时角标文案截断为 99+ (图标与选中图标一致)."""
+        from ui.app_layout import _build_nav_destinations
+
+        destinations = _build_nav_destinations(running_count=100)
+        nav_tasks_dest = destinations[4]
+        for variant in (nav_tasks_dest.icon, nav_tasks_dest.selected_icon):
+            assert isinstance(variant, ft.Icon)
+            assert isinstance(variant.badge, ft.Badge)
+            assert variant.badge.label == "99+"
 
     def test_running_count_zero_no_badge(self):
-        """running_count=0 时所有项 icon 均为 IconData (无角标)."""
+        """running_count=0 时所有项 icon / selected_icon 均为 IconData (无角标)."""
         from ui.app_layout import _build_nav_destinations
 
         destinations = _build_nav_destinations(running_count=0)
         for dest in destinations:
-            assert not isinstance(dest.icon, ft.Stack), "running_count=0 时不应有角标"
+            assert not isinstance(dest.icon, ft.Icon), "running_count=0 时不应有角标"
+            assert not isinstance(dest.selected_icon, ft.Icon), "running_count=0 时选中态不应有角标"
 
 
 # ============================================================================

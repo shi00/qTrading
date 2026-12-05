@@ -18,7 +18,7 @@ import pytest
 
 import ui.viewmodels.research_comparison_view_model as comparison_vm_module
 import ui.views.research_comparison_panel as comparison_view_module
-from tests.unit.ui.render_helper import render_component
+from tests.unit.ui.component_renderer import make_component, render_once
 from ui.viewmodels.research_comparison_view_model import (
     VIEW_SIDE_BY_SIDE,
     VIEW_TABLE,
@@ -58,6 +58,11 @@ def _callbacks() -> dict[str, Any]:
         "on_stop": lambda: None,
         "on_mcp_disconnect": lambda: None,
     }
+
+
+def _render(state: ResearchComparisonState) -> ft.Control:
+    """在 Renderer 上下文中渲染组件（组件含 use_state hooks）。"""
+    return render_once(make_component(ResearchComparisonPanel, state=state, **_callbacks()))
 
 
 def _option(connection_id: str, name: str) -> ComparisonConnectionOption:
@@ -181,11 +186,7 @@ def test_component_is_declarative() -> None:
 
 
 def test_unavailable_state_renders_notice_without_composer() -> None:
-    control = render_component(
-        ResearchComparisonPanel,
-        state=ResearchComparisonState(available=False, unavailable_reason_key="agent_comparison_not_wired"),
-        **_callbacks(),
-    )
+    control = _render(ResearchComparisonState(available=False, unavailable_reason_key="agent_comparison_not_wired"))
 
     texts = _texts(control)
     assert "agent_comparison_title" in texts
@@ -194,11 +195,7 @@ def test_unavailable_state_renders_notice_without_composer() -> None:
 
 
 def test_side_by_side_shows_unknown_cost_not_zero() -> None:
-    control = render_component(
-        ResearchComparisonPanel,
-        state=_state(view_mode=VIEW_SIDE_BY_SIDE),
-        **_callbacks(),
-    )
+    control = _render(_state(view_mode=VIEW_SIDE_BY_SIDE))
 
     texts = _texts(control)
     joined = "\n".join(texts)
@@ -210,11 +207,7 @@ def test_side_by_side_shows_unknown_cost_not_zero() -> None:
 
 
 def test_table_mode_renders_data_table() -> None:
-    control = render_component(
-        ResearchComparisonPanel,
-        state=_state(view_mode=VIEW_TABLE),
-        **_callbacks(),
-    )
+    control = _render(_state(view_mode=VIEW_TABLE))
 
     tables = [node for node in _walk(control) if isinstance(node, ft.DataTable)]
     assert len(tables) == 1
@@ -223,11 +216,7 @@ def test_table_mode_renders_data_table() -> None:
 
 
 def test_retry_button_disabled_for_reliable_lane() -> None:
-    control = render_component(
-        ResearchComparisonPanel,
-        state=_state(view_mode=VIEW_SIDE_BY_SIDE),
-        **_callbacks(),
-    )
+    control = _render(_state(view_mode=VIEW_SIDE_BY_SIDE))
 
     buttons = [node for node in _walk(control) if isinstance(node, ft.TextButton)]
     retry_buttons = [
@@ -240,15 +229,13 @@ def test_retry_button_disabled_for_reliable_lane() -> None:
 
 
 def test_mcp_impact_text_rendered_for_lane() -> None:
-    control = render_component(
-        ResearchComparisonPanel,
-        state=_state(
+    control = _render(
+        _state(
             lanes=(
                 _lane_row("lane-1", "模型一", impact="preserve_result"),
                 _lane_row("lane-2", "模型二", retryable=True, impact="stop_new_dispatch"),
             )
-        ),
-        **_callbacks(),
+        )
     )
 
     texts = _texts(control)
@@ -326,7 +313,7 @@ def test_error_message_and_no_group_notice_render() -> None:
         selection_error_key="agent_comparison_no_session",
     )
 
-    control = render_component(ResearchComparisonPanel, state=state, **_callbacks())
+    control = _render(state)
 
     joined = "\n".join(_texts(control))
     assert "agent_comparison_error_generic (E_TEST)" in joined
@@ -355,7 +342,7 @@ def test_ineligible_option_and_duration_and_cost_extras_render() -> None:
         connections=(_option("c1", "模型一"), _option("c2", "模型二"), ineligible),
     )
 
-    control = render_component(ResearchComparisonPanel, state=state, **_callbacks())
+    control = _render(state)
 
     joined = "\n".join(_texts(control))
     dropdown_labels = [

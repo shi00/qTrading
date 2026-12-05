@@ -33,7 +33,7 @@ from ui.views.workbench_panel import (
     build_workbench_body,
 )
 from ui.viewmodels.research_workbench_view_model import WorkbenchFact, WorkbenchRow
-from tests.unit.ui.render_helper import render_component
+from tests.unit.ui.component_renderer import make_component, render_once
 
 pytestmark = pytest.mark.unit
 
@@ -163,11 +163,13 @@ def test_rows_section_click_selects_row() -> None:
 
 def test_workbench_panel_shell_renders_title_and_close() -> None:
     closed: list[bool] = []
-    container = render_component(
-        WorkbenchPanel,
-        state=ResearchObserverState(available=True, session_title="银行研究"),
-        workbench_state=ResearchWorkbenchState(),
-        on_close=lambda: closed.append(True),
+    container = render_once(
+        make_component(
+            WorkbenchPanel,
+            state=ResearchObserverState(available=True, session_title="银行研究"),
+            workbench_state=ResearchWorkbenchState(),
+            on_close=lambda: closed.append(True),
+        )
     )
 
     assert isinstance(container, ft.Container)

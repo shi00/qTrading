@@ -627,6 +627,7 @@ class TestOnStampDutyAutoChange:
         mid_result = _rerender(component)
         sliders = _find_sliders(mid_result)
         _invoke(sliders["stamp_duty"].on_change, _make_event(1.5))
+        _invoke(sliders["stamp_duty"].on_change_end, _make_event(1.5))
         # run 验证
         new_result = _rerender(component)
         run_btn = _find_run_button(new_result)
@@ -951,10 +952,10 @@ class TestFormControlsOnChange:
     1. initial_capital_input.on_change → set_initial_capital
     2. rebalance_dropdown.on_select → set_rebalance_freq
     3. max_position_input.on_change → set_max_positions
-    4. commission_slider.on_change → set_commission
+    4. commission_slider.on_change_end → set_commission
     5. stamp_duty_auto_checkbox.on_change → set_stamp_duty_auto
-    6. stamp_duty_slider.on_change → set_stamp_duty_rate
-    7. slippage_slider.on_change → set_slippage
+    6. stamp_duty_slider.on_change_end → set_stamp_duty_rate
+    7. slippage_slider.on_change_end → set_slippage
     8. start_date_btn.on_click → set_show_start_picker(True)
     9. end_date_btn.on_click → set_show_end_picker(True)
 
@@ -1004,10 +1005,11 @@ class TestFormControlsOnChange:
         assert config["max_position_count"] == 20
 
     def test_commission_slider_on_change_updates_state(self) -> None:
-        """commission_slider.on_change → set_commission。"""
+        """commission_slider 松手（on_change_end）→ set_commission。"""
         on_run, _, result, component = _render_panel()
         sliders = _find_sliders(result)
         _invoke(sliders["commission"].on_change, _make_event(7.0))
+        _invoke(sliders["commission"].on_change_end, _make_event(7.0))
         new_result = _rerender(component)
         new_sliders = _find_sliders(new_result)
         assert new_sliders["commission"].value == 7.0
@@ -1017,7 +1019,7 @@ class TestFormControlsOnChange:
         assert config["commission_rate"] == 7 / 10000
 
     def test_stamp_duty_slider_on_change_updates_state(self) -> None:
-        """stamp_duty_slider.on_change → set_stamp_duty_rate (需先 auto=False 解锁)。"""
+        """stamp_duty_slider 松手（on_change_end）→ set_stamp_duty_rate (需先 auto=False 解锁)。"""
         on_run, _, result, component = _render_panel()
         # 先解除 disabled
         checkbox = _find_checkbox(result)
@@ -1027,6 +1029,7 @@ class TestFormControlsOnChange:
         mid_result = _rerender(component)
         sliders = _find_sliders(mid_result)
         _invoke(sliders["stamp_duty"].on_change, _make_event(1.5))
+        _invoke(sliders["stamp_duty"].on_change_end, _make_event(1.5))
         new_result = _rerender(component)
         new_sliders = _find_sliders(new_result)
         assert new_sliders["stamp_duty"].value == 1.5
@@ -1036,10 +1039,11 @@ class TestFormControlsOnChange:
         assert config["stamp_duty_rate"] == 1.5 / 1000
 
     def test_slippage_slider_on_change_updates_state(self) -> None:
-        """slippage_slider.on_change → set_slippage。"""
+        """slippage_slider 松手（on_change_end）→ set_slippage。"""
         on_run, _, result, component = _render_panel()
         sliders = _find_sliders(result)
         _invoke(sliders["slippage"].on_change, _make_event(12.0))
+        _invoke(sliders["slippage"].on_change_end, _make_event(12.0))
         new_result = _rerender(component)
         new_sliders = _find_sliders(new_result)
         assert new_sliders["slippage"].value == 12.0

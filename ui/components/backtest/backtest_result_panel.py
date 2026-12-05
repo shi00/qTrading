@@ -982,6 +982,8 @@ def BacktestResultPanel(
     """
     # --- Subscribe to i18n changes (auto-rerender on locale switch) ---
     ft.use_state(get_observable_state)
+    # --- Subscribe to theme changes (auto-rerender on theme switch) ---
+    ft.use_state(AppColors.get_observable_state)
 
     # --- UI local state (trades pagination + selected tab) ---
     trades_page, set_trades_page = ft.use_state(0)
