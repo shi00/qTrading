@@ -26,6 +26,7 @@ import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
 
 from core.model_management_types import ExecutionSnapshot
@@ -37,6 +38,12 @@ from services.agent_service.comparison import (
     FrozenComparisonGroup,
     decode_comparison_manifest,
     require_lane_parameters,
+)
+from services.agent_service.data_consent import (
+    LEAF_DATA_CONSENT_REQUIRED,
+    consent_payload_covers_dispatch,
+    ensure_pending_data_consent,
+    is_data_consent_usable,
 )
 from services.agent_service.model import ChatTurnExecutor, GatewayModel, derive_model_call_id
 from services.agent_service.roles import RoleCatalogService
@@ -131,8 +138,13 @@ ModelBindingResolver = Callable[[LeafExecutionContext], Awaitable[LeafModelBindi
 #: 叶 Agent 主体：给定模型桥、叶上下文与冻结绑定产出叶终态事实（成果落库在其中）。
 LeafAgentRunner = Callable[[GatewayModel, LeafExecutionContext, LeafModelBinding], Awaitable[NodeOutcome]]
 
-#: 叶资料许可提供者（I43）：返回该叶的 15 键冻结资料上下文；``None`` = 无决定。
+#: 叶资料许可提供者（I43）：返回该叶 15 键冻结资料上下文；``None`` = 无有效许可
+#: （无决定行 / pending / 已过期 / 已撤销均不构成可派发许可）。
 DataConsentProvider = Callable[[LeafExecutionContext], Awaitable[Mapping[str, Any] | None]]
+
+#: 叶资料许可申请生产者（F-06-2b）：无有效许可时创建/复用 pending 决定，
+#: 供用户在决定中心审批；本身不产生任何模型外发。
+DataConsentProducer = Callable[[LeafExecutionContext, LeafModelBinding], Awaitable[None]]
 
 #: 会话/角色模型选择提供者：返回受理时冻结的首选连接；``None`` = 继承场景路由默认。
 #: 仅用于非比较执行——比较路以独立冻结连接为最高优先级，不被当前会话选择覆盖。
@@ -160,6 +172,8 @@ class LeafRuntimeWiring:
     agent_runner: LeafAgentRunner
     #: I43：资料许可逐 attempt 核权的决策来源（缺省不接线 = 无许可即拒绝）。
     data_consent_provider: DataConsentProvider | None = None
+    #: F-06-2b：无有效许可时创建/复用 pending 资料许可申请（缺省不接线 = 零决定）。
+    data_consent_producer: DataConsentProducer | None = None
     #: 工具 runtime 工厂（缺省 ``None`` = 零工具；MCP 管理器未装配前不伪造已接线）。
     tool_runtime_factory: ToolRuntimeFactory | None = None
     #: 父实际输入绑定器（缺省不接线 = 父零叶派发；建立真实应用轮次）。
@@ -341,12 +355,45 @@ def build_leaf_ticket_gate(dao: Any) -> LeafTicketGate:
     return DaoLeafTicketGate(dao)
 
 
+def _dispatchable_authority(
+    authority: Any | None,
+    *,
+    facts: Any,
+    context: LeafExecutionContext,
+    require_round: bool,
+) -> Any | None:
+    """校验决定作用域/摘要并仅返回「已批准且未过期」的权威绑定。
+
+    ``require_round=True`` 为同轮决定（round 必须严格相等）；``False`` 为跨轮
+    复用（仅要求同用户域同执行）。作用域不一致 / 摘要不自洽 → 抛错（装配期
+    fail-closed，零外发）；pending / 撤销 / 过期 → ``None``（交申请生产者）。
+    """
+
+    from core.agent_types import DataConsentState, data_consent_source_scope_digest
+
+    if authority is None:
+        return None
+    binding = authority.binding
+    if (
+        binding.user_scope != facts.user_scope
+        or binding.execution_id != context.execution_id
+        or (require_round and binding.round_id != context.round_id)
+    ):
+        raise ValueError("data consent binding scope does not match leaf execution")
+    if data_consent_source_scope_digest(binding.source_selections) != binding.source_scope_digest:
+        raise ValueError("data consent source scope digest does not match source selections")
+    if binding.state is not DataConsentState.APPROVED or not is_data_consent_usable(binding, datetime.now(UTC)):
+        return None
+    return authority
+
+
 async def resolve_leaf_data_consent(
     context: LeafExecutionContext, *, dao: Any | None = None
 ) -> Mapping[str, Any] | None:
     """生产默认资料许可提供者（I43）：按 execution/round/node 读权威决定。
 
-    无决定行 → ``None``（装配侧写入 ``require_data_consent``，执行器零外发拒绝）；
+    无决定行 / 决定尚为 pending / 已过期或已撤销 → ``None``（装配侧写入
+    ``require_data_consent``，执行器零外发拒绝；由申请生产者创建或复用待批决定）。
     决定行不可读 / 作用域不一致 / 摘要不自洽 → 抛错（装配期 fail-closed，零外发）。
     返回值恰为执行器 ``data_consent`` 契约的 15 键（不含 ``attempt_id``）；
     ``operation_id`` 为叶首回合派生身份占位——真实 operation 身份在执行器逐次
@@ -362,33 +409,31 @@ async def resolve_leaf_data_consent(
     if agent_dao is None:
         raise RuntimeError("agent dao unavailable (zero model dispatch)")
 
-    from core.agent_types import (
-        DATA_CONSENT_ROLE_PRIMARY,
-        data_consent_source_scope_digest,
-    )
+    from core.agent_types import DATA_CONSENT_ROLE_PRIMARY
     from services.ai_service.scenario_executor import DATA_CONSENT_BINDING_KEYS
 
     facts = await agent_dao.read_leaf_dispatch_facts(context.execution_id, context.round_id)
-    authority = await agent_dao.read_authoritative_data_consent(
+    current = await agent_dao.read_authoritative_data_consent(
         execution_id=context.execution_id,
         round_id=context.round_id,
         node_id=context.node.node_id,
     )
-    if authority is None:
+    chosen = _dispatchable_authority(current, facts=facts, context=context, require_round=True)
+    if chosen is None:
+        # 重试轮以新 round_id 重做同一叶：同 execution+node 的最近批准（若仍覆盖
+        # 当前冻结事实）可复用；事实分叉由 resolve_agent_model_binding 复核拒绝。
+        latest = await agent_dao.read_latest_node_data_consent(
+            execution_id=context.execution_id, node_id=context.node.node_id
+        )
+        if latest is not None and (current is None or latest.consent_id != current.consent_id):
+            chosen = _dispatchable_authority(latest, facts=facts, context=context, require_round=False)
+    if chosen is None:
         return None
-    binding = authority.binding
-    if (
-        binding.user_scope != facts.user_scope
-        or binding.execution_id != context.execution_id
-        or binding.round_id != context.round_id
-    ):
-        raise ValueError("data consent binding scope does not match leaf execution")
-    if data_consent_source_scope_digest(binding.source_selections) != binding.source_scope_digest:
-        raise ValueError("data consent source scope digest does not match source selections")
+    binding = chosen.binding
     payload: dict[str, Any] = {
         "user_scope": binding.user_scope,
         "operation_id": derive_model_call_id(leaf_call_identity(context), 0),
-        "consent_id": authority.consent_id,
+        "consent_id": chosen.consent_id,
         "expected_consent_revision": binding.consent_revision,
         "connection_id": binding.connection_authorization_ref.connection_id,
         "connection_revision": binding.connection_revision,
@@ -752,22 +797,34 @@ async def resolve_agent_model_binding(
         from services.ai_service.scenario_executor import DATA_CONSENT_BINDING_KEYS
 
         validated_consent = _validated_data_consent_payload(raw_consent)
-        # 执行器只接收 15 键主上下文；装配专用多连接表不进入外发合同。
-        binding["data_consent"] = {key: validated_consent[key] for key in DATA_CONSENT_BINDING_KEYS}
-        binding["data_operation_scope"] = {
-            "execution_id": context.execution_id,
-            "round_id": context.round_id,
-            "node_id": context.node.node_id,
-        }
-        # C2 比较路只允许本路冻结连接：命中 lane_freeze 时不挂会诊连接。
-        if lane_freeze is None:
-            advisor = _resolve_advisor_model_binding(
-                context,
-                snapshot=snapshot,
-                deadline=deadline,
-                executor=dispatch.executor,
-                validated_consent=validated_consent,
-            )
+        stale = lane_freeze is None and not consent_payload_covers_dispatch(
+            validated_consent,
+            snapshot=snapshot,
+            source_refs=context.node.source_refs,
+            scenario_id=str(binding.get("scenario_id") or ""),
+        )
+        if stale:
+            # 陈旧批准（连接/用途/目标/版本/资料集合漂移）不得带入外发：改按无许可
+            # 处理，由申请生产者按当前冻结事实重新取用户批准（fail-closed）。
+            raw_consent = None
+            binding["require_data_consent"] = True
+        else:
+            # 执行器只接收 15 键主上下文；装配专用多连接表不进入外发合同。
+            binding["data_consent"] = {key: validated_consent[key] for key in DATA_CONSENT_BINDING_KEYS}
+            binding["data_operation_scope"] = {
+                "execution_id": context.execution_id,
+                "round_id": context.round_id,
+                "node_id": context.node.node_id,
+            }
+            # C2 比较路只允许本路冻结连接：命中 lane_freeze 时不挂会诊连接。
+            if lane_freeze is None:
+                advisor = _resolve_advisor_model_binding(
+                    context,
+                    snapshot=snapshot,
+                    deadline=deadline,
+                    executor=dispatch.executor,
+                    validated_consent=validated_consent,
+                )
     return LeafModelBinding(
         executor=dispatch.executor,
         snapshot=snapshot,
@@ -891,6 +948,19 @@ def default_leaf_runtime(
         if mapped is not None:
             stream_hub.publish(session_id, mapped)
 
+    producer: DataConsentProducer | None = None
+    if dao is not None:
+
+        async def _produce(context: LeafExecutionContext, resolved: LeafModelBinding) -> None:
+            await ensure_pending_data_consent(
+                context,
+                snapshot=resolved.snapshot,
+                dao=dao,
+                scenario_id=str(resolved.binding.get("scenario_id") or ""),
+            )
+
+        producer = _produce
+
     return LeafRuntimeWiring(
         model_binding=_model_binding,
         agent_runner=build_leaf_agent_runner(
@@ -902,6 +972,7 @@ def default_leaf_runtime(
             on_event=_publish_leaf_event if stream_hub is not None else None,
         ),
         data_consent_provider=provider,
+        data_consent_producer=producer,
         tool_runtime_factory=tool_runtime_factory,
         actual_input_binder=None if dao is None else build_actual_input_binder(dao),
         leaf_ticket_gate=None if dao is None else build_leaf_ticket_gate(dao),
@@ -955,12 +1026,31 @@ def build_gateway_model(
 
 
 def build_leaf_runner(
-    *, model_binding: ModelBindingResolver, agent_runner: LeafAgentRunner, dao: Any | None = None
+    *,
+    model_binding: ModelBindingResolver,
+    agent_runner: LeafAgentRunner,
+    dao: Any | None = None,
+    data_consent_producer: DataConsentProducer | None = None,
 ) -> LeafRunner:
-    """组合叶 runner：解析冻结绑定 → 构造模型桥 → 交叶 Agent 主体。"""
+    """组合叶 runner：解析冻结绑定 → （无许可时申请）→ 构造模型桥 → 交叶 Agent 主体。
+
+    无有效资料许可（binding 写 ``require_data_consent``）时不构造模型桥、不调用
+    叶主体：先经 ``data_consent_producer`` 创建/复用待批决定（未接线则零决定），
+    再以稳定码 ``data_consent_required`` 如实失败（可重试、零外发）。
+    """
 
     async def _run(context: LeafExecutionContext) -> NodeOutcome:
         resolved = await model_binding(context)
+        if resolved.binding.get("require_data_consent") is True:
+            if data_consent_producer is not None:
+                await data_consent_producer(context, resolved)
+            logger.warning(
+                "[LeafRuntime] data consent required, leaf fails without outbound (execution=%s round=%s node=%s)",
+                context.execution_id,
+                context.round_id,
+                context.node.node_id,
+            )
+            return NodeOutcome(node_id=context.node.node_id, state="failed", error_code=LEAF_DATA_CONSENT_REQUIRED)
         model = build_gateway_model(context, resolved, dao=dao)
         return await agent_runner(model, context, resolved)
 
@@ -980,6 +1070,7 @@ def install_leaf_runtime(wiring: LeafRuntimeWiring | None = None) -> None:
             model_binding=runtime.model_binding,
             agent_runner=runtime.agent_runner,
             dao=runtime.dao,
+            data_consent_producer=runtime.data_consent_producer,
         )
     )
     if runtime.actual_input_binder is not None:

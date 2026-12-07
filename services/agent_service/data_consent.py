@@ -1,0 +1,542 @@
+"""叶执行前的资料许可申请生产者（F-06-2b）。
+
+职责：叶执行装配发现「无有效资料许可」时，按冻结执行事实创建一条 **pending**
+``data_consent`` 决定（主派发连接 + 已配置会诊连接），让用户在既有「待处理决定」
+界面审批；本次执行零模型外发、以稳定码 ``data_consent_required`` 可重试失败。
+
+事实来源（全部 fail-closed，不伪造、不默认授权）：
+
+- 归属/会话：``AgentDao.read_leaf_dispatch_facts``（DB 权威值）；
+- 资料来源：冻结 manifest 节点的 ``source_refs``，经
+  ``AgentDao.read_data_consent_source_items`` 读取已准备表示；
+- 连接事实：派发冻结快照 ``ExecutionSnapshot.routes`` 的候选证据 +
+  :class:`~services.model_configuration_service.ModelConfigurationService` 新鲜快照
+  （``connection_revision`` / ``security_revision`` / ``credential_version`` /
+  规范化外发目标 / 用途 / 范围版本），冻结与新鲜不一致即拒绝（瞬态，可重试）；
+- 有效期：pending 只落有界期限（30 分钟，覆盖审批 + 重试派发窗口），批准不延长。
+
+幂等：同一 execution/round/node 已有 pending（未过期）或 approved（未过期）决定时
+直接复用，不新建行；撤销/过期/期限不可核验后按既有决定身份确定性派生新决定 ID
+（新决定独立起版，revision 从 1 起）。并发双创建以确定性 consent ID + 命令键收敛，
+冲突后回读胜者；不引入任何绕过审批的放行路径。
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Final
+
+from core.agent_types import (
+    DATA_CONSENT_ROLE_ADVISOR,
+    AgentErrorCode,
+    AgentServiceError,
+    CommandRef,
+    ConnectionAuthorizationRef,
+    DataConsentBinding,
+    DataConsentCommand,
+    DataConsentConnectionAuthorization,
+    DataConsentSourceItem,
+    DataConsentState,
+    SourceVersionRef,
+    data_consent_source_scope_digest,
+    local_target_fingerprint,
+    stable_id,
+)
+from core.model_management_types import (
+    ExecutionSnapshot,
+    adapter_kind_requires_egress,
+    normalize_egress_target,
+)
+from services.agent_service.workflows import LeafExecutionContext
+
+logger = logging.getLogger(__name__)
+
+#: pending 资料申请的有效期（决定只落 pending 且有界；批准不延长、不跨执行迁移）。
+#: 覆盖「用户审批 + 既有重试新轮派发」的完整交互窗口；到期后按语义重新申请。
+# NOTE(lazy): 资料许可申请期限取模块常量 30 分钟. ceiling: 未接入配置项或轮次时限联动. upgrade: 设计正本或配置项给出权威期限来源时改为读取。
+DATA_CONSENT_PENDING_TTL: Final[timedelta] = timedelta(minutes=30)
+
+#: 资料许可缺失的可识别、可重试失败码（与执行器零外发原因码同值）。
+LEAF_DATA_CONSENT_REQUIRED: Final[str] = "data_consent_required"
+
+#: 申请命令的来源模块（审计身份，不是批准主体）。
+DATA_CONSENT_SOURCE_MODULE: Final[str] = "agent.leaf_runtime"
+
+#: 允许发起 Agent 会话的资料连接适配器（其余 kind 无法承载叶对话，直接失败）。
+_CHAT_ADAPTER_KINDS: Final[frozenset[str]] = frozenset({"litellm_chat", "gguf_chat"})
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectionFacts:
+    """单条实际外发连接的权威核权事实（申请与逐次核权共用同一组字段）。"""
+
+    connection_id: str
+    connection_revision: int
+    security_revision: int
+    credential_version: str | None
+    target_fingerprint: str
+    purpose: str
+    adapter_kind: str
+
+    @property
+    def requires_egress_grant(self) -> bool:
+        return adapter_kind_requires_egress(self.adapter_kind)
+
+
+#: 连接事实解析端口：给定用户域、冻结快照与候选证据，返回权威连接事实；
+#: 无法证明（连接缺失/已改版/无目标）返回 ``None`` 或抛错，调用方零许可。
+ConnectionFactsResolver = Callable[[str, ExecutionSnapshot, Mapping[str, Any]], Awaitable[ConnectionFacts | None]]
+
+
+def _new_config_service() -> Any:
+    """``ModelConfigurationService`` 构造点（测试 monkeypatch 锚，与分派同口径）。"""
+
+    from services.model_configuration_service import ModelConfigurationService
+
+    return ModelConfigurationService()
+
+
+def _require_text(value: object, name: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"data consent connection fact '{name}' must be non-empty text")
+    return value
+
+
+def _positive_int(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"data consent connection fact '{name}' must be a positive int")
+    return value
+
+
+def _frozen_connection(snapshot: ExecutionSnapshot, connection_id: str) -> Mapping[str, Any] | None:
+    for entry in snapshot.connections:
+        if isinstance(entry, Mapping) and str(entry.get("connection_id")) == connection_id:
+            return entry
+    return None
+
+
+async def resolve_connection_facts(
+    user_scope: str, snapshot: ExecutionSnapshot, candidate: Mapping[str, Any]
+) -> ConnectionFacts | None:
+    """生产默认连接事实解析：冻结候选 + 新鲜配置快照交叉核对。
+
+    仅当新鲜快照证明该连接仍存在、启用、与派发冻结版本/凭据一致，且目标可由
+    权威算法复算时返回事实；任一项不成立返回 ``None``（调用方整体 fail-closed，
+    不生成半套许可，不以默认值放行）。
+    """
+
+    connection_id = _require_text(candidate.get("connection_id"), "connection_id")
+    frozen = _frozen_connection(snapshot, connection_id)
+    if frozen is None:
+        return None
+    mm = await _new_config_service().get_snapshot()
+    entry = next(
+        (
+            item
+            for item in mm.connections
+            if isinstance(item, Mapping) and str(item.get("connection_id")) == connection_id
+        ),
+        None,
+    )
+    if entry is None or not bool(entry.get("enabled", True)):
+        return None
+    adapter_kind = _require_text(entry.get("adapter_kind"), "adapter_kind")
+    if adapter_kind not in _CHAT_ADAPTER_KINDS:
+        return None
+    connection_revision = _positive_int(entry.get("connection_revision"), "connection_revision")
+    # 派发冻结证据必须与新鲜快照同版：同 ID 版本切换瞬间属瞬态，拒绝而非换连接。
+    if _positive_int(frozen.get("connection_revision"), "frozen_connection_revision") != connection_revision:
+        return None
+    credential_version = entry.get("credential_version")
+    if credential_version is not None:
+        credential_version = _require_text(credential_version, "credential_version")
+    if frozen.get("credential_version") != credential_version:
+        return None
+    if str(frozen.get("adapter_kind")) != adapter_kind:
+        return None
+    if int(mm.security_scope_version) != int(snapshot.security_scope_version):
+        # 授权范围版本已变化：冻结申请不能代表当前授权域，交回调用方重试。
+        return None
+    purpose = _require_text(candidate.get("purpose"), "purpose")
+    if adapter_kind_requires_egress(adapter_kind):
+        fingerprint = normalize_egress_target(entry.get("api_base"))
+        if not fingerprint:
+            return None
+        frozen_fingerprint = candidate.get("target_fingerprint")
+        if frozen_fingerprint is not None and str(frozen_fingerprint) != fingerprint:
+            return None
+    else:
+        # M21：设备内目标由 owner 按冻结连接重算，不信任自报字符串。
+        fingerprint = local_target_fingerprint(user_scope, connection_id, connection_revision, adapter_kind)
+        frozen_fingerprint = candidate.get("target_fingerprint")
+        if frozen_fingerprint is not None and str(frozen_fingerprint) != fingerprint:
+            return None
+    return ConnectionFacts(
+        connection_id=connection_id,
+        connection_revision=connection_revision,
+        security_revision=int(mm.security_revision),
+        credential_version=credential_version,
+        target_fingerprint=fingerprint,
+        purpose=purpose,
+        adapter_kind=adapter_kind,
+    )
+
+
+def _route(snapshot: ExecutionSnapshot, scenario_id: str) -> Mapping[str, Any] | None:
+    for item in snapshot.routes:
+        if isinstance(item, Mapping) and item.get("scenario_id") == scenario_id:
+            return item
+    return None
+
+
+def _advisor_evidence(route: Mapping[str, Any], advisor_connection_id: str) -> Mapping[str, Any] | None:
+    candidates = route.get("candidates") or ()
+    for candidate in candidates:
+        if isinstance(candidate, Mapping) and str(candidate.get("connection_id")) == advisor_connection_id:
+            return candidate
+    evidence = route.get("advisor_candidate")
+    if isinstance(evidence, Mapping) and str(evidence.get("connection_id")) == advisor_connection_id:
+        return evidence
+    return None
+
+
+def _wire_moment(moment: datetime) -> str:
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _parse_wire_moment(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def is_data_consent_usable(binding: DataConsentBinding, moment: datetime) -> bool:
+    """绑定在 ``moment`` 是否可直接用于外发核权（pending 不构成「已批准」）。
+
+    - ``pending``：仅表示「可操作且未过期」（申请/复用判定），执行器仍会以
+      ``state_not_approved`` 拒绝，**不得**作为有效许可派发；
+    - ``approved``：必须带可核验且未过期的期限（期限未核定的批准会被执行器以
+      ``expiry_unverified`` 拒绝）；
+    - ``revoked`` / ``expired`` 终态一律不可用。
+    """
+
+    expires_at = _parse_wire_moment(binding.expires_at)
+    if binding.state is DataConsentState.PENDING:
+        return expires_at is None or expires_at > moment
+    if binding.state is DataConsentState.APPROVED:
+        return expires_at is not None and expires_at > moment
+    return False
+
+
+def _source_identity(item: DataConsentSourceItem) -> tuple[str, str, str, str]:
+    return (item.source_kind.value, item.source_id, item.source_version, item.source_digest)
+
+
+def consent_covers_dispatch(
+    binding: DataConsentBinding,
+    *,
+    snapshot: ExecutionSnapshot,
+    source_refs: Sequence[SourceVersionRef],
+    scenario_id: str,
+) -> bool:
+    """既有许可是否仍覆盖本次冻结派发（事实逐项核对，drift 即视为无许可）。
+
+    复用批准前必须证明「同一主连接 / 同一用途 / 同一范围版本 / 同一外发目标 /
+    同一连接版本与凭据 / 同一会诊连接 / 同一资料集合」；任一项分叉即返回
+    ``False``，由申请生产者按当前事实重新取批准——不回退旧批准、不默认放行。
+    """
+
+    route = _route(snapshot, scenario_id)
+    if route is None:
+        return False
+    candidates = tuple(item for item in (route.get("candidates") or ()) if isinstance(item, Mapping))
+    if not candidates:
+        return False
+    primary = candidates[0]
+    ref = binding.connection_authorization_ref
+    if str(primary.get("connection_id")) != ref.connection_id:
+        return False
+    if str(primary.get("purpose")) != binding.purpose:
+        return False
+    if int(snapshot.security_scope_version) != binding.scope_version:
+        return False
+    frozen_target = primary.get("target_fingerprint")
+    if frozen_target is not None and str(frozen_target) != binding.target_fingerprint:
+        return False
+    frozen = _frozen_connection(snapshot, ref.connection_id)
+    if frozen is not None:
+        revision = frozen.get("connection_revision")
+        if isinstance(revision, int) and not isinstance(revision, bool) and revision != binding.connection_revision:
+            return False
+        if "credential_version" in frozen and frozen.get("credential_version") != binding.credential_version:
+            return False
+    advisor_connection_id = route.get("advisor_connection_id")
+    if isinstance(advisor_connection_id, str) and advisor_connection_id:
+        if not any(
+            authorization.role == DATA_CONSENT_ROLE_ADVISOR and authorization.connection_id == advisor_connection_id
+            for authorization in binding.connection_authorizations
+        ):
+            return False
+    approved_sources = {_source_identity(item) for item in binding.source_selections}
+    wanted_sources = {
+        (ref.source_kind.value, ref.source_id, ref.source_version, ref.source_digest) for ref in source_refs
+    }
+    return approved_sources == wanted_sources
+
+
+def _usable(
+    authority: Any,
+    *,
+    snapshot: ExecutionSnapshot,
+    context: LeafExecutionContext,
+    scenario_id: str,
+    moment: datetime,
+) -> bool:
+    """既有决定是否可直接复用（可操作且仍覆盖本次冻结派发）。"""
+
+    if authority is None:
+        return False
+    binding: DataConsentBinding = authority.binding
+    return is_data_consent_usable(binding, moment) and consent_covers_dispatch(
+        binding, snapshot=snapshot, source_refs=context.node.source_refs, scenario_id=scenario_id
+    )
+
+
+def consent_payload_covers_dispatch(
+    raw: Mapping[str, Any],
+    *,
+    snapshot: ExecutionSnapshot,
+    source_refs: Sequence[SourceVersionRef],
+    scenario_id: str,
+) -> bool:
+    """装配期复核 15 键资料上下文是否仍覆盖本次冻结派发（同 :func:`consent_covers_dispatch`）。
+
+    用于「跨轮复用已批准许可」：批准时的连接/用途/目标/版本/资料集合必须与本次
+    冻结事实逐项一致；不一致即视为无有效许可（装配侧改写 ``require_data_consent``，
+    由申请生产者按当前事实重新取批准），不把陈旧批准带进外发。
+    """
+
+    route = _route(snapshot, scenario_id)
+    if route is None:
+        return False
+    candidates = tuple(item for item in (route.get("candidates") or ()) if isinstance(item, Mapping))
+    if not candidates:
+        return False
+    primary = candidates[0]
+    connection_id = raw.get("connection_id")
+    if not isinstance(connection_id, str) or connection_id != str(primary.get("connection_id")):
+        return False
+    if raw.get("purpose") != primary.get("purpose"):
+        return False
+    if raw.get("scope_version") != int(snapshot.security_scope_version):
+        return False
+    frozen_target = primary.get("target_fingerprint")
+    if frozen_target is not None and str(frozen_target) != raw.get("target_fingerprint"):
+        return False
+    frozen = _frozen_connection(snapshot, connection_id)
+    if frozen is not None:
+        revision = frozen.get("connection_revision")
+        if isinstance(revision, int) and not isinstance(revision, bool) and revision != raw.get("connection_revision"):
+            return False
+        if "credential_version" in frozen and frozen.get("credential_version") != raw.get("credential_version"):
+            return False
+    advisor_connection_id = route.get("advisor_connection_id")
+    if isinstance(advisor_connection_id, str) and advisor_connection_id:
+        consents = raw.get("connection_consents") or ()
+        if not any(
+            isinstance(item, Mapping)
+            and item.get("role") == DATA_CONSENT_ROLE_ADVISOR
+            and isinstance(item.get("consent"), Mapping)
+            and item["consent"].get("connection_id") == advisor_connection_id
+            for item in consents
+        ):
+            return False
+    selections = raw.get("source_selections")
+    if not isinstance(selections, tuple):
+        return False
+    approved_sources = {
+        (item.source_kind.value, item.source_id, item.source_version, item.source_digest)
+        for item in selections
+        if isinstance(item, DataConsentSourceItem)
+    }
+    wanted_sources = {
+        (ref.source_kind.value, ref.source_id, ref.source_version, ref.source_digest) for ref in source_refs
+    }
+    return approved_sources == wanted_sources
+
+
+def _next_consent_id(user_scope: str, context: LeafExecutionContext, authority: Any) -> str:
+    """确定性决定身份：首版按四元身份；终态后按既有决定身份 + 版本派生下一版。"""
+
+    parts = [user_scope, context.execution_id, context.round_id, context.node.node_id]
+    if authority is not None:
+        parts.extend([str(authority.consent_id), str(int(authority.revision))])
+    return stable_id("data_consent", parts)
+
+
+def _build_binding(
+    *,
+    consent_id: str,
+    facts: Any,
+    context: LeafExecutionContext,
+    primary: ConnectionFacts,
+    advisor: ConnectionFacts | None,
+    source_items: Sequence[DataConsentSourceItem],
+    scope_version: int,
+    moment: datetime,
+) -> DataConsentBinding:
+    authorizations: tuple[DataConsentConnectionAuthorization, ...] = ()
+    if advisor is not None:
+        authorizations = (
+            DataConsentConnectionAuthorization(
+                connection_id=advisor.connection_id,
+                connection_revision=advisor.connection_revision,
+                security_revision=advisor.security_revision,
+                credential_version=advisor.credential_version,
+                target_fingerprint=advisor.target_fingerprint,
+                purpose=advisor.purpose,
+                scope_version=scope_version,
+                role=DATA_CONSENT_ROLE_ADVISOR,
+            ),
+        )
+    selections = tuple(source_items)
+    return DataConsentBinding(
+        schema_version=2 if authorizations else 1,
+        consent_id=consent_id,
+        consent_revision=1,
+        state=DataConsentState.PENDING,
+        approver_ref=None,
+        user_scope=facts.user_scope,
+        execution_id=context.execution_id,
+        round_id=context.round_id,
+        valid_from=None,
+        expires_at=_wire_moment(moment + DATA_CONSENT_PENDING_TTL),
+        requires_egress_grant=primary.requires_egress_grant,
+        connection_authorization_ref=ConnectionAuthorizationRef(
+            connection_id=primary.connection_id,
+            target_fingerprint=primary.target_fingerprint,
+            purpose=primary.purpose,
+            scope_version=scope_version,
+            verified_connection_grant_id=None,
+        ),
+        connection_revision=primary.connection_revision,
+        security_revision=primary.security_revision,
+        credential_version=primary.credential_version,
+        target_fingerprint=primary.target_fingerprint,
+        purpose=primary.purpose,
+        scope_version=scope_version,
+        source_selections=selections,
+        source_scope_digest=data_consent_source_scope_digest(selections),
+        connection_authorizations=authorizations,
+    )
+
+
+async def ensure_pending_data_consent(
+    context: LeafExecutionContext,
+    *,
+    snapshot: ExecutionSnapshot,
+    dao: Any,
+    scenario_id: str,
+    connection_facts: ConnectionFactsResolver | None = None,
+    now: datetime | None = None,
+) -> DataConsentBinding:
+    """确保本叶存在可操作的资料许可申请；返回复用的既有绑定或新建的 pending。
+
+    Raises:
+        ValueError: 路由候选 / 会诊证据 / 连接事实不可证（整体 fail-closed，
+            零决定、零外发）；调用方按失败码收敛，不降级为无许可放行。
+        AgentServiceError: DAO 冲突 / 存储失败原样传播（R2 取消同样传播）。
+    """
+
+    moment = now if now is not None else datetime.now(UTC)
+    facts = await dao.read_leaf_dispatch_facts(context.execution_id, context.round_id)
+    authority = await dao.read_authoritative_data_consent(
+        execution_id=context.execution_id,
+        round_id=context.round_id,
+        node_id=context.node.node_id,
+    )
+    if _usable(authority, snapshot=snapshot, context=context, scenario_id=scenario_id, moment=moment):
+        return authority.binding
+
+    route = _route(snapshot, scenario_id)
+    if route is None:
+        raise ValueError("data consent route evidence unavailable (zero outbound)")
+    candidates = tuple(item for item in (route.get("candidates") or ()) if isinstance(item, Mapping))
+    if not candidates:
+        raise ValueError("data consent primary candidate unavailable (zero outbound)")
+    primary_candidate = candidates[0]
+    resolver = connection_facts if connection_facts is not None else resolve_connection_facts
+    primary = await resolver(facts.user_scope, snapshot, primary_candidate)
+    if primary is None:
+        raise ValueError("data consent primary connection facts unavailable (zero outbound)")
+
+    advisor: ConnectionFacts | None = None
+    advisor_connection_id = route.get("advisor_connection_id")
+    if isinstance(advisor_connection_id, str) and advisor_connection_id:
+        evidence = _advisor_evidence(route, advisor_connection_id)
+        if evidence is None:
+            # 路由声明了会诊但证据不可证：不生成缺会诊条目的半套许可。
+            raise ValueError("data consent advisor candidate unavailable (zero outbound)")
+        advisor = await resolver(facts.user_scope, snapshot, evidence)
+        if advisor is None:
+            raise ValueError("data consent advisor connection facts unavailable (zero outbound)")
+        if advisor.connection_id == primary.connection_id:
+            raise ValueError("data consent advisor connection must differ from primary (zero outbound)")
+
+    source_items = await dao.read_data_consent_source_items(
+        user_scope=facts.user_scope, refs=tuple(context.node.source_refs)
+    )
+    consent_id = _next_consent_id(facts.user_scope, context, authority)
+    binding = _build_binding(
+        consent_id=consent_id,
+        facts=facts,
+        context=context,
+        primary=primary,
+        advisor=advisor,
+        source_items=source_items,
+        scope_version=int(snapshot.security_scope_version),
+        moment=moment,
+    )
+    command = DataConsentCommand(
+        command=CommandRef(
+            user_scope=facts.user_scope,
+            source_module=DATA_CONSENT_SOURCE_MODULE,
+            business_request_id=f"leaf_data_consent:{consent_id}",
+            command_id=f"leaf_data_consent:{consent_id}",
+            expected_revision=0,
+        ),
+        consent_id=consent_id,
+        session_id=facts.session_id,
+        execution_id=context.execution_id,
+        round_id=context.round_id,
+        node_id=context.node.node_id,
+        binding=binding,
+    )
+    try:
+        saved = await dao.save_data_consent_decision(command)
+    except AgentServiceError as exc:
+        if exc.code is not AgentErrorCode.INPUT_CONFLICT:
+            raise
+        winner = await dao.read_authoritative_data_consent(
+            execution_id=context.execution_id,
+            round_id=context.round_id,
+            node_id=context.node.node_id,
+        )
+        if winner is None:
+            raise
+        return winner.binding
+    logger.info(
+        "[DataConsent] pending consent created (consent=%s execution=%s round=%s node=%s advisor=%s)",
+        consent_id,
+        context.execution_id,
+        context.round_id,
+        context.node.node_id,
+        advisor is not None,
+    )
+    return saved

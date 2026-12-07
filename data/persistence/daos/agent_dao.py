@@ -89,7 +89,9 @@ from core.agent_types import (
     DataConsentCommand,
     DataConsentDigestMatch,
     DataConsentRevokeCommand,
+    DataConsentSourceItem,
     DataConsentState,
+    DATA_CONSENT_REPRESENTATION_VERSION,
     DecisionBatchFact,
     DecisionSummary,
     DeliveryFact,
@@ -298,6 +300,7 @@ from core.agent_types import (
     normalize_cleanup_ids,
     research_result_digest,
     role_skill_assignment_digest,
+    selected_range_digest,
     sha256_hex,
     slice_body_page,
     stable_id,
@@ -7148,6 +7151,214 @@ class AgentDao(BaseDao):
             revision=int(chosen.revision),
             binding=binding,
         )
+
+    async def read_latest_node_data_consent(self, *, execution_id: str, node_id: str) -> DataConsentAuthority | None:
+        """按 execution+node 定位最近一条资料许可决定（跨轮，只读）。
+
+        重试轮会以新 ``round_id`` 重做同一叶（``control.plan_retry``），用户对同一
+        执行同一叶的一次明确批准应能在新轮复用于同一组冻结事实；本读取只取
+        **最近一条**决定的最近一次已提交 save，不跨决定挑选更旧的批准（旧批准被
+        新申请/撤销覆盖后不得回退）。最近决定为 pending/revoked/expired 时由消费
+        侧判为不可用（fail-closed），不在此处代判。
+        """
+
+        self._check_engine()
+        identity_str = f"{execution_id}/{node_id}"
+        _require_text_field(execution_id, "execution_id", identity_str)
+        _require_text_field(node_id, "node_id", identity_str)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.connect() as conn:
+            user_scope = (
+                await conn.execute(
+                    sa.select(AgentExecution.user_scope).where(AgentExecution.execution_id == execution_id)
+                )
+            ).scalar_one_or_none()
+            if user_scope is None:
+                raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "execution not found", identity_str)
+            row = (
+                await conn.execute(
+                    sa.select(
+                        AgentDecision.decision_id,
+                        AgentDecision.revision,
+                        AgentDecision.data_consent_payload,
+                    )
+                    .select_from(AgentDecision)
+                    .join(
+                        AgentCommand,
+                        sa.and_(
+                            AgentCommand.user_scope == AgentDecision.user_scope,
+                            AgentCommand.target_id == AgentDecision.decision_id,
+                            AgentCommand.command_kind == "data_consent_save",
+                            AgentCommand.commit_state == CommitState.COMMITTED.value,
+                        ),
+                    )
+                    .where(
+                        AgentDecision.user_scope == user_scope,
+                        AgentDecision.execution_id == execution_id,
+                        AgentDecision.node_id == node_id,
+                        AgentDecision.decision_kind == "data_consent",
+                    )
+                    .order_by(AgentCommand.created_at.desc().nulls_last(), AgentCommand.command_record_id.desc())
+                    .limit(1)
+                )
+            ).first()
+        if row is None:
+            return None
+        if row.data_consent_payload is None:
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "data consent payload cannot be reliably decoded",
+                identity_str,
+            )
+        binding = decode_data_consent_binding(row.data_consent_payload, "$")
+        return DataConsentAuthority(
+            consent_id=row.decision_id,
+            revision=int(row.revision),
+            binding=binding,
+        )
+
+    async def read_data_consent_source_items(
+        self, *, user_scope: str, refs: Sequence[SourceVersionRef]
+    ) -> tuple[DataConsentSourceItem, ...]:
+        """按源版引用读取资料许可源项（F-06-2b，只读、不伪造表示）。
+
+        请求来源只给四值源身份（冻结 manifest 的 ``source_refs``），定位与选定
+        范围取资产上冻结的来源事实；正文取已准备选定表示（``body_text`` 或受管
+        ``body_ref``），并核当前投影可用。表示版本固定为
+        :data:`DATA_CONSENT_REPRESENTATION_VERSION`（整体选定范围的 UTF-8 文本），
+        ``representation_digest`` 为该表示文本 UTF-8 字节的 SHA-256。
+
+        Fail-closed（不生成半套许可）：源版缺失 / 摘要不符 / 身份分叉 / 受限范围
+        （无树内节选提取器）/ 未读或不可用正文一律抛错；重复引用拒绝（不静默
+        去重）。
+        """
+
+        self._check_engine()
+        _require_text_field(user_scope, "user_scope", "data-consent-sources")
+        if isinstance(refs, str) or not isinstance(refs, Sequence):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "data consent source refs must be a sequence", "data-consent-sources"
+            )
+        if not refs:
+            return ()
+        seen: set[tuple[str, str, str]] = set()
+        for index, ref in enumerate(refs):
+            if not isinstance(ref, SourceVersionRef):
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID,
+                    f"data consent source refs[{index}] must be SourceVersionRef",
+                    "data-consent-sources",
+                )
+            key = (ref.source_kind.value, ref.source_id, ref.source_version)
+            if key in seen:
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID,
+                    f"data consent source refs[{index}] is duplicated",
+                    "data-consent-sources",
+                )
+            seen.add(key)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        items: list[DataConsentSourceItem] = []
+        async with engine.connect() as conn:
+            for ref in refs:
+                identity = f"{user_scope}/{ref.source_id}@{ref.source_version}"
+                row = (
+                    await conn.execute(
+                        sa.select(
+                            AgentAssetVersion.asset_id,
+                            AgentAssetVersion.asset_version,
+                            AgentAssetVersion.digest,
+                            AgentAssetVersion.display_name,
+                            AgentAssetVersion.metadata_payload,
+                            AgentAssetVersion.read_state,
+                            AgentAssetVersion.verification_state,
+                            AgentAssetVersion.body_text,
+                            AgentAssetVersion.body_ref,
+                            AgentAssetVersion.available_at,
+                            AgentAssetVersion.disabled_at,
+                            AgentAssetVersion.cleaned_at,
+                            AgentAssetVersion.tombstoned,
+                        ).where(
+                            AgentAssetVersion.user_scope == user_scope,
+                            AgentAssetVersion.asset_id == ref.source_id,
+                            AgentAssetVersion.asset_version == ref.source_version,
+                            AgentAssetVersion.asset_kind == "source",
+                        )
+                    )
+                ).first()
+                if row is None:
+                    raise AgentServiceError(
+                        AgentErrorCode.INPUT_INVALID, "consent source version not found in user scope", identity
+                    )
+                if row.digest != ref.source_digest:
+                    raise AgentServiceError(
+                        AgentErrorCode.REVISION_CONFLICT, "consent source digest mismatch", identity
+                    )
+                facts = await self._resolve_frozen_source_facts(conn, row=row, user_scope=user_scope, identity=identity)
+                source_ref = facts.source
+                origin = source_ref.locator.origin_ref
+                if (
+                    origin.source_kind is not ref.source_kind
+                    or origin.source_id != ref.source_id
+                    or origin.source_version != ref.source_version
+                    or origin.source_digest != ref.source_digest
+                ):
+                    raise AgentServiceError(
+                        AgentErrorCode.OPERATION_UNKNOWN, "consent source identity mismatch", identity
+                    )
+                if source_ref.locator.selection.kind != "all":
+                    # 节选表示需范围提取器；树内没有可信实现，不得以整体正文冒充。
+                    raise AgentServiceError(
+                        AgentErrorCode.INPUT_INVALID,
+                        "data consent representation requires full-source selection",
+                        identity,
+                    )
+                try:
+                    read_state = ReadState(row.read_state)
+                except ValueError as exc:
+                    raise AgentServiceError(
+                        AgentErrorCode.OPERATION_UNKNOWN,
+                        f"unreadable consent source read_state: {type(exc).__name__}",
+                        identity,
+                    ) from exc
+                body_text = facts.body_text
+                if read_state in (ReadState.UNREAD, ReadState.UNKNOWN):
+                    body_text = None
+                elif body_text is None and row.body_ref is not None:
+                    body_text = await self._read_body_text(
+                        conn,
+                        user_scope=user_scope,
+                        body_ref=row.body_ref,
+                        identity=identity,
+                        owner=("asset", ref.source_id, ref.source_version),
+                    )
+                available, _missing = self._source_projection(
+                    row, read_state, body_text=body_text, frozen_reason=source_ref.missing_reason
+                )
+                if not available or body_text is None:
+                    raise AgentServiceError(
+                        AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                        "consent source representation unavailable",
+                        identity,
+                    )
+                selected_range = self._source_selected_range(facts.metadata, source_ref, identity)
+                items.append(
+                    DataConsentSourceItem(
+                        source_kind=ref.source_kind,
+                        source_id=ref.source_id,
+                        source_version=ref.source_version,
+                        source_digest=ref.source_digest,
+                        selected_range=selected_range,
+                        locator=source_ref.locator,
+                        selected_range_digest=selected_range_digest(selected_range),
+                        representation_version=DATA_CONSENT_REPRESENTATION_VERSION,
+                        representation_digest=sha256_hex(body_text),
+                        provenance_refs=source_ref.provenance_refs,
+                    )
+                )
+        return tuple(items)
 
     async def ensure_model_operation(
         self,

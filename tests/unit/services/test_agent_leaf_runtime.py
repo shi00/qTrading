@@ -48,8 +48,10 @@ from services.agent_service.leaf_runtime import (
     FrozenLaneBinding,
     LeafDeadlineExhaustedError,
     LeafDeadlineUnavailableError,
+    LeafModelBinding,
     LeafRuntimeWiring,
     build_actual_input_binder,
+    build_leaf_runner,
     default_leaf_runtime,
     install_leaf_runtime,
     leaf_call_identity,
@@ -59,12 +61,14 @@ from services.agent_service.leaf_runtime import (
     resolve_comparison_lane_freeze,
     resolve_leaf_data_consent,
 )
+from services.agent_service.data_consent import LEAF_DATA_CONSENT_REQUIRED
 from services.agent_service.model import derive_model_call_id
 from services.agent_service.stream_events import SessionStreamHub
 from services.agent_service.workflows import (
     ActualInputBinderRegistry,
     LeafExecutionContext,
     LeafTicketGateRegistry,
+    NodeOutcome,
     leaf_ticket_slot_id,
 )
 from services.ai_service.scenario_dispatch import ScenarioDispatch
@@ -75,8 +79,27 @@ _SNAPSHOT = ExecutionSnapshot(
     snapshot_id="snap-1",
     run_id=None,
     config_revision=1,
-    routes=(),
-    connections=(),
+    routes=(
+        {
+            "scenario_id": AGENT_RESEARCH_SCENARIO_ID,
+            "route_revision": 1,
+            "transient_retries": 0,
+            "fallback_enabled": False,
+            "total_timeout_seconds": 30.0,
+            "candidates": (
+                {
+                    "candidate_index": 0,
+                    "task_id": AGENT_RESEARCH_SCENARIO_ID,
+                    "connection_id": "conn-local",
+                    "target_fingerprint": "fp-1",
+                    "purpose": AGENT_RESEARCH_SCENARIO_ID,
+                    "budget_limit_cny": None,
+                    "budget_policy_snapshot": None,
+                },
+            ),
+        },
+    ),
+    connections=({"connection_id": "conn-local", "connection_revision": 1, "credential_version": None},),
     business_contract_versions={},
     security_scope_version=1,
     created_at="2026-11-18T00:00:00.000000Z",
@@ -112,24 +135,27 @@ def _patch_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _binding(
     *,
+    consent_id: str = "dec-1",
     user_scope: str = "user-1",
     execution_id: str = "execution-1",
     round_id: str = "round-1",
     connection_id: str = "conn-local",
     revision: int = 1,
+    state: DataConsentState = DataConsentState.APPROVED,
+    expires_at: str | None = "2099-01-01T00:00:00.000000Z",
 ) -> DataConsentBinding:
     selections: tuple[Any, ...] = ()
     return DataConsentBinding(
         schema_version=1,
-        consent_id="dec-1",
+        consent_id=consent_id,
         consent_revision=revision,
-        state=DataConsentState.APPROVED,
+        state=state,
         approver_ref="user-1",
         user_scope=user_scope,
         execution_id=execution_id,
         round_id=round_id,
         valid_from="2026-11-18T00:00:00.000000Z",
-        expires_at=None,
+        expires_at=expires_at,
         requires_egress_grant=False,
         connection_authorization_ref=ConnectionAuthorizationRef(
             connection_id=connection_id,
@@ -215,6 +241,7 @@ class _FakeDao:
     def __init__(self, *, facts: _Facts | None = None, authority: Any | None = None) -> None:
         self.facts = facts or _Facts()
         self.authority = authority
+        self.node_authority: Any | None = None
         self.fact_calls = 0
         self.bind_requests: list[Any] = []
         self.claim_requests: list[Any] = []
@@ -228,6 +255,9 @@ class _FakeDao:
 
     async def read_authoritative_data_consent(self, *, execution_id: str, round_id: str, node_id: str) -> Any | None:
         return self.authority
+
+    async def read_latest_node_data_consent(self, *, execution_id: str, node_id: str) -> Any | None:
+        return self.node_authority
 
     async def bind_actual_input(self, request: Any) -> Any:
         self.bind_requests.append(request)
@@ -405,6 +435,36 @@ class TestResolveLeafDataConsent:
         with pytest.raises(ValueError) as excinfo:
             await resolve_leaf_data_consent(_context(), dao=dao)
         assert "scope does not match" in str(excinfo.value)
+
+    async def test_pending_authority_is_not_a_dispatchable_consent(self) -> None:
+        dao = _FakeDao(authority=_Authority(_binding(state=DataConsentState.PENDING)))
+        assert await resolve_leaf_data_consent(_context(), dao=dao) is None
+
+    async def test_expired_approved_authority_is_not_dispatchable(self) -> None:
+        dao = _FakeDao(authority=_Authority(_binding(expires_at="2020-01-01T00:00:00.000000Z")))
+        assert await resolve_leaf_data_consent(_context(), dao=dao) is None
+
+    async def test_approved_without_expiry_is_not_dispatchable(self) -> None:
+        dao = _FakeDao(authority=_Authority(_binding(expires_at=None)))
+        assert await resolve_leaf_data_consent(_context(), dao=dao) is None
+
+    async def test_reuses_approved_consent_from_prior_round(self) -> None:
+        """重试轮（新 round）复用同 execution+node 的已批准许可（一次批准一次有效）。"""
+
+        prior = _binding(consent_id="dec-prior", round_id="round-0", revision=2)
+        dao = _FakeDao(authority=None)
+        dao.node_authority = _Authority(prior, revision=2)
+        payload = await resolve_leaf_data_consent(_context(), dao=dao)
+
+        assert payload is not None
+        assert payload["consent_id"] == "dec-prior"
+        assert payload["expected_consent_revision"] == 2
+
+    async def test_unusable_prior_round_consent_is_not_reused(self) -> None:
+        prior = _binding(consent_id="dec-prior", round_id="round-0", expires_at="2020-01-01T00:00:00.000000Z")
+        dao = _FakeDao(authority=None)
+        dao.node_authority = _Authority(prior, revision=2)
+        assert await resolve_leaf_data_consent(_context(), dao=dao) is None
 
 
 class _ComparisonDao(_FakeDao):
@@ -1141,6 +1201,83 @@ class TestInstallLeafRuntime:
         assert event.execution_id == "execution-1"
         assert event.node_id == "n1"
         assert event.source == "leaf"
+
+
+class TestLeafRunnerDataConsentApplication:
+    async def test_requires_consent_applies_then_fails_without_outbound(self) -> None:
+        """F-06-2b：无有效许可 → 先创建/复用 pending，再以稳定码失败（零外发）。"""
+
+        produced: list[LeafModelBinding] = []
+        agent_calls: list[int] = []
+
+        async def _model_binding(_context: LeafExecutionContext) -> LeafModelBinding:
+            return LeafModelBinding(
+                executor=cast(Any, object()),
+                snapshot=_SNAPSHOT,
+                binding={"require_data_consent": True},
+                deadline=0.0,
+            )
+
+        async def _agent_runner(*_args: Any) -> Any:  # pragma: no cover - 断言不被调用
+            agent_calls.append(1)
+            raise AssertionError("leaf agent must not run without data consent")
+
+        async def _producer(_context: LeafExecutionContext, resolved: LeafModelBinding) -> None:
+            produced.append(resolved)
+
+        runner = build_leaf_runner(
+            model_binding=_model_binding,
+            agent_runner=_agent_runner,
+            data_consent_producer=_producer,
+        )
+        outcome = await runner(_context())
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_DATA_CONSENT_REQUIRED
+        assert len(produced) == 1
+        assert agent_calls == []
+
+    async def test_missing_producer_still_fails_closed(self) -> None:
+        async def _model_binding(_context: LeafExecutionContext) -> LeafModelBinding:
+            return LeafModelBinding(
+                executor=cast(Any, object()),
+                snapshot=_SNAPSHOT,
+                binding={"require_data_consent": True},
+                deadline=0.0,
+            )
+
+        async def _agent_runner(*_args: Any) -> Any:  # pragma: no cover - 断言不被调用
+            raise AssertionError("leaf agent must not run without data consent")
+
+        runner = build_leaf_runner(model_binding=_model_binding, agent_runner=_agent_runner)
+        outcome = await runner(_context())
+
+        assert outcome.error_code == LEAF_DATA_CONSENT_REQUIRED
+
+    async def test_consent_present_runs_agent(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        called: list[int] = []
+
+        async def _model_binding(_context: LeafExecutionContext) -> LeafModelBinding:
+            return LeafModelBinding(
+                executor=cast(Any, object()),
+                snapshot=_SNAPSHOT,
+                binding={"data_consent": {"consent_id": "dec-1"}},
+                deadline=0.0,
+            )
+
+        async def _agent_runner(*_args: Any) -> Any:
+            called.append(1)
+            return NodeOutcome(node_id="n1", state="complete")
+
+        def _fake_gateway(_context: Any, _resolved: Any, *, dao: Any = None) -> Any:
+            return object()
+
+        monkeypatch.setattr("services.agent_service.leaf_runtime.build_gateway_model", _fake_gateway)
+        runner = build_leaf_runner(model_binding=_model_binding, agent_runner=_agent_runner)
+        outcome = await runner(_context())
+
+        assert outcome.state == "complete"
+        assert called == [1]
 
     def test_install_registers_binder_and_ticket_gate(self) -> None:
         dao = _FakeDao()
