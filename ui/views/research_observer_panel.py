@@ -258,8 +258,10 @@ def ComposerSliceSection(
 
     ft.use_state(AppColors.get_observable_state)
     state, _ = use_viewmodel(vm=slice_vm)
+    # 预算重算的 300ms 防抖与等值跳过由 VM 的 refresh_budget_hint 统一承担，
+    # 切片层只按正文/模型变化触发，避免视图层再叠一层防抖（两次防抖叠加延迟）。
     ft.use_effect(
-        lambda: _schedule_budget_refresh(on_refresh_budget),
+        lambda: on_refresh_budget(),
         dependencies=[state.composer_text, state.model_selection],
     )
     return _build_composer_dock_block(

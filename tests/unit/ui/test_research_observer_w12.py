@@ -20,6 +20,7 @@ from typing import Any, cast
 
 import pytest
 
+import ui.viewmodels.research_observer_view_model as research_observer_vm_module
 from ui.viewmodels.research_observer_view_model import (
     AGENT_RESEARCH_SCENARIO_ID,
     BUDGET_ESTIMATED,
@@ -217,6 +218,18 @@ class _Intake:
 
 def _token_counter(_text: str, _model: str | None) -> tuple[int, bool]:
     return (max(1, len(_text)), True)
+
+
+def _billable_catalog() -> _Catalog:
+    """可估算连接目录（estimate_cost 计费，token 计数会被调用）。"""
+
+    billing = {
+        "mode": "estimate_cost",
+        "pricing_unit": "llm_tokens",
+        "input_price_per_m": "10",
+        "output_price_per_m": "20",
+    }
+    return _Catalog(_snapshot(connections=(_connection("conn-a", billing=billing),)))
 
 
 def _make_vm(service: Any, **kwargs: Any) -> ResearchObserverViewModel:
@@ -456,6 +469,86 @@ class TestBudgetEstimate:
         unpriced = vm.state.budget
         assert unpriced is not None and unpriced.state == BUDGET_UNPRICED
         assert unpriced.amount_cny is None
+
+
+class TestBudgetRefreshDebounce:
+    """F-07: 连续键入合并为单次 CPU 池计数，等价值不广播，dispose 取消在途防抖。"""
+
+    @pytest.mark.asyncio
+    async def test_rapid_input_coalesces_into_single_token_count(self) -> None:
+        calls: list[str] = []
+
+        def counter(text: str, _model: str | None) -> tuple[int, bool]:
+            calls.append(text)
+            return (max(1, len(text)), True)
+
+        vm = _make_vm(_Service(), model_catalog=_billable_catalog(), token_counter=counter)
+        await vm.load_model_selection()
+        tasks: list[asyncio.Task[None]] = []
+        for index in range(20):
+            vm.set_composer_text("x" * (index + 1))
+            tasks.append(asyncio.create_task(vm.refresh_budget_hint()))
+            await asyncio.sleep(0)
+
+        await tasks[-1]
+
+        assert len(calls) == 1, f"20 次连续触发只应计数一次，实际 {len(calls)} 次"
+        assert sum(1 for task in tasks[:-1] if task.cancelled()) == 19, "被新输入取代的防抖任务应取消"
+        assert vm.state.budget is not None
+
+    @pytest.mark.asyncio
+    async def test_equal_estimate_skips_state_broadcast(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(research_observer_vm_module, "BUDGET_DEBOUNCE_SECONDS", 0.01)
+        vm = _make_vm(_Service(), model_catalog=_billable_catalog())
+        await vm.load_model_selection()
+        vm.set_composer_text("研究一下估值")
+        await vm.refresh_budget_hint()
+        first = vm.state.budget
+        assert first is not None
+        notifications: list[object] = []
+        vm.subscribe(notifications.append)
+
+        await vm.refresh_budget_hint()
+
+        assert notifications == [], "等价值不得再次广播触发整层重渲染"
+        assert vm.state.budget == first
+
+    @pytest.mark.asyncio
+    async def test_missing_catalog_clears_stale_budget_without_rebroadcast(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(research_observer_vm_module, "BUDGET_DEBOUNCE_SECONDS", 0.01)
+        vm = _make_vm(_Service(), model_catalog=_billable_catalog())
+        await vm.load_model_selection()
+        vm.set_composer_text("abcd")
+        await vm.refresh_budget_hint()
+        assert vm.state.budget is not None
+        # 目录不可用时预算必须显式回到未知（R21），且再次调用不重复广播。
+        cast(Any, vm)._model_catalog = None
+        await vm.refresh_budget_hint()
+        assert vm.state.budget is None
+        notifications: list[object] = []
+        vm.subscribe(notifications.append)
+
+        await vm.refresh_budget_hint()
+
+        assert notifications == []
+
+    @pytest.mark.asyncio
+    async def test_dispose_cancels_pending_debounce(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(research_observer_vm_module, "BUDGET_DEBOUNCE_SECONDS", 10.0)
+        vm = _make_vm(_Service(), model_catalog=_Catalog())
+        await vm.load_model_selection()
+        vm.set_composer_text("待取消")
+        task = asyncio.create_task(vm.refresh_budget_hint())
+        await asyncio.sleep(0)
+
+        vm.dispose()
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await task
+        assert isinstance(exc_info.value, asyncio.CancelledError), "取消须以 CancelledError 传播"
+        assert task.cancelled(), "VM dispose 必须取消在途防抖任务"
 
 
 class TestCostProjection:
