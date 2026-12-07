@@ -139,16 +139,20 @@ def build_route_snapshot(
             f"route {scenario_id!r}: total_timeout_seconds missing or invalid "
             f"({total_timeout_seconds!r}); expected positive number"
         )
-    return _freeze_route_entry(
-        {
-            "scenario_id": scenario_id,
-            "route_revision": int(route.get("route_revision", 1)),
-            "candidates": candidates,
-            "transient_retries": retries,
-            "fallback_enabled": fallback_enabled,
-            "total_timeout_seconds": float(total_timeout_seconds),
-        }
-    )
+    entry: dict[str, Any] = {
+        "scenario_id": scenario_id,
+        "route_revision": int(route.get("route_revision", 1)),
+        "candidates": candidates,
+        "transient_retries": retries,
+        "fallback_enabled": fallback_enabled,
+        "total_timeout_seconds": float(total_timeout_seconds),
+    }
+    # C2：会诊连接由路由显式声明时随冻结条目透传（非空文本才进入执行快照；
+    # 未声明 / 空 / 非文本不伪造，advisor_wiring 解析为「不挂载」）。
+    advisor_connection_id = route.get("advisor_connection_id")
+    if isinstance(advisor_connection_id, str) and advisor_connection_id:
+        entry["advisor_connection_id"] = advisor_connection_id
+    return _freeze_route_entry(entry)
 
 
 def _freeze_route_entry(entry: dict[str, Any]) -> dict[str, Any]:

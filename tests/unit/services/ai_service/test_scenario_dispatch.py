@@ -452,6 +452,45 @@ def test_build_route_snapshot_whitelists_executable_fields():
     assert built["total_timeout_seconds"] == 30.0
 
 
+def test_build_route_snapshot_passes_declared_advisor_connection():
+    """C2：路由显式声明的会诊连接随冻结条目透传（否则 advisor_wiring 解析不到）。"""
+
+    built = scenario_dispatch.build_route_snapshot(
+        {
+            "scenario_id": _SCENARIO_ID,
+            "route_revision": 1,
+            "transient_retries": 0,
+            "fallback_enabled": False,
+            "total_timeout_seconds": 30,
+            "advisor_connection_id": "conn-advisor",
+        },
+        scenario_id=_SCENARIO_ID,
+        candidates=(),
+    )
+
+    assert built["advisor_connection_id"] == "conn-advisor"
+
+
+@pytest.mark.parametrize("value", [None, "", 1])
+def test_build_route_snapshot_omits_invalid_advisor_connection(value):
+    """未声明 / 空 / 非文本的会诊连接不进入执行快照（不伪造第二个模型）。"""
+
+    built = scenario_dispatch.build_route_snapshot(
+        {
+            "scenario_id": _SCENARIO_ID,
+            "route_revision": 1,
+            "transient_retries": 0,
+            "fallback_enabled": False,
+            "total_timeout_seconds": 30,
+            "advisor_connection_id": value,
+        },
+        scenario_id=_SCENARIO_ID,
+        candidates=(),
+    )
+
+    assert "advisor_connection_id" not in built
+
+
 def _budget_candidates() -> tuple[dict, ...]:
     """单候选 + 嵌套预算政策快照（M16：嵌套写用例的最小形态）。"""
     return (
