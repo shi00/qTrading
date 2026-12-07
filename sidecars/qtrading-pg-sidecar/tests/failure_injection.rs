@@ -13,6 +13,9 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
+/// 解压残留目录名用的虚构版本，与打包版本无关（真实版本唯一权威在 pyproject.toml）。
+const FIXTURE_PG_VERSION: &str = "0.0.0-fixture";
+
 /// #3 sidecar 崩溃后重启：doctor 检测 stale pid → 再次 run 成功（§17.6 #3）。
 #[test]
 fn test_inject_03_sidecar_crash_restart() {
@@ -432,7 +435,7 @@ fn test_inject_31_setup_extraction_interruption() {
         .parent()
         .unwrap()
         .join(format!("install.tmp-{}", 999999));
-    let tmp_version = tmp_residual.join("16.16.0");
+    let tmp_version = tmp_residual.join(FIXTURE_PG_VERSION);
     std::fs::create_dir_all(&tmp_version).unwrap();
     std::fs::write(tmp_version.join(".setup-owned"), b"owned\n").unwrap();
     std::fs::write(tmp_residual.join("junk"), b"x").unwrap();
