@@ -55,7 +55,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import AsyncGenerator, Callable
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import TextIO, Unpack
 
 import anyio
@@ -216,9 +216,13 @@ class BudgetedStdioTransport(ClientTransport):
                             try:
                                 messages = reader.feed(chunk)
                             except MCPBudgetExceeded as exc:
-                                # fail-closed：记录原因 → 把错误作为值交给会话 → 停止转发并关闭读流。
+                                # fail-closed：记录原因 → 把错误作为值交给会话 → 立即关闭读流。
+                                # 只停止转发而不关读流时，排空（finally）会一直等到子进程退出，
+                                # 期间在途请求挂到调用方 deadline、发送门仍放行——即「半开连接」。
                                 self._report_limit(exc.family)
-                                await read_stream_writer.send(exc)
+                                with suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                                    await read_stream_writer.send(exc)
+                                await read_stream_writer.aclose()
                                 return
                             for message in messages:
                                 await read_stream_writer.send(message)

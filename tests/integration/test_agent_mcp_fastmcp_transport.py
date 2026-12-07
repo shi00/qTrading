@@ -207,11 +207,16 @@ class TestPreParseInboundLimits:
         session = await factory.open(_config(server_script, budget=_budget(receive_bytes=6000)))
         try:
             with pytest.raises(Exception) as error:
-                async with asyncio.timeout(10):
+                async with asyncio.timeout(5):
                     await session.call_tool("big", {}, deadline_s=30)
-            # 预算错误不得伪装成取消（R2 语义边界）。
-            assert not isinstance(error.value, asyncio.CancelledError)
+            # fail-closed：超限必须在 5 秒外框内以连接错误结束，而不是挂到调用方 deadline。
+            assert not isinstance(error.value, (asyncio.CancelledError, TimeoutError))
             assert any("inbound_limit:receive_bytes" in entry for entry in session.diagnostics.protocol_errors)
+            # 读流已关闭：后续请求立即失败，不留「已连接但无响应」的半开连接。
+            with pytest.raises(Exception) as second:
+                async with asyncio.timeout(5):
+                    await session.call_tool("big", {}, deadline_s=30)
+            assert not isinstance(second.value, (asyncio.CancelledError, TimeoutError))
         finally:
             await session.aclose()
 
@@ -220,9 +225,10 @@ class TestPreParseInboundLimits:
         session = await factory.open(_config(server_script, budget=_budget(structure_depth=12)))
         try:
             with pytest.raises(Exception) as error:
-                async with asyncio.timeout(10):
+                async with asyncio.timeout(5):
                     await session.call_tool("deep", {}, deadline_s=30)
-            assert not isinstance(error.value, asyncio.CancelledError)
+            # 同大帧：深度超限同样必须在读流关闭后立即失败，不挂到调用方 deadline。
+            assert not isinstance(error.value, (asyncio.CancelledError, TimeoutError))
             assert any("inbound_limit:structure_depth" in entry for entry in session.diagnostics.protocol_errors)
         finally:
             await session.aclose()
