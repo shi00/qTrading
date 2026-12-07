@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
 import time
@@ -38,6 +39,7 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ToolCallPart,
 )
+from pydantic_ai_harness.advisor import Advisor
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, Question, QuestionOption
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
 
@@ -111,6 +113,30 @@ _SNAPSHOT = ExecutionSnapshot(
 )
 
 
+_ADVISOR_SNAPSHOT = ExecutionSnapshot(
+    snapshot_id="snap-adv",
+    run_id=None,
+    config_revision=1,
+    routes=(
+        {
+            "scenario_id": "agent_research",
+            "advisor_connection_id": "conn-advisor",
+            "candidates": (
+                {"connection_id": "conn-1", "target_fingerprint": "fp-1", "purpose": "agent_research"},
+                {"connection_id": "conn-advisor", "target_fingerprint": "fp-adv", "purpose": "agent_research"},
+            ),
+        },
+    ),
+    connections=(
+        {"connection_id": "conn-1", "context_window": 8192},
+        {"connection_id": "conn-advisor", "context_window": 128000},
+    ),
+    business_contract_versions={},
+    security_scope_version=1,
+    created_at="2026-11-20T00:00:00.000000Z",
+)
+
+
 def _context(
     *,
     input_digest: str | None = _DIGEST,
@@ -136,6 +162,15 @@ def _binding(*, deadline: float | None = None) -> LeafModelBinding:
         snapshot=_SNAPSHOT,
         binding={},
         deadline=time.monotonic() + 60.0 if deadline is None else deadline,
+    )
+
+
+def _advisor_binding() -> LeafModelBinding:
+    return LeafModelBinding(
+        executor=cast(Any, object()),
+        snapshot=_ADVISOR_SNAPSHOT,
+        binding={"scenario_id": "agent_research", "task_id": "n1"},
+        deadline=time.monotonic() + 60.0,
     )
 
 
@@ -585,6 +620,24 @@ class TestRunLeafAgentSuccess:
         assert names[0] == "ResearchAdmissionGuard"
         assert isinstance(capabilities[0], ResearchAdmissionGuard)
         assert {"PrepareTools", "PruneToolResults", "TieredCompaction", "ContextWindowGate"} <= set(names)
+
+    async def test_advisor_capability_mounted_from_binding(self, _fake_agent: type[_FakeAgent]) -> None:
+        """C2：绑定携带会诊连接时挂载原生 Advisor（预算常量上限）。"""
+
+        binding = dataclasses.replace(
+            _binding(),
+            snapshot=_ADVISOR_SNAPSHOT,
+            advisor=_advisor_binding(),
+        )
+
+        outcome = await run_leaf_agent(_model(), _context(), binding, dao=_Dao())
+
+        assert outcome.state == "complete"
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        advisors = [capability for capability in capabilities if isinstance(capability, Advisor)]
+        assert len(advisors) == 1
+        assert advisors[0].id == "c2_advisor"
+        assert advisors[0].max_uses == 1
 
     async def test_resilience_capabilities_wired_with_tool_budget(self, _fake_agent: type[_FakeAgent]) -> None:
         """C8：容错护栏与工具预算按运行装配（预算与 ``UsageLimits`` 同源）。"""

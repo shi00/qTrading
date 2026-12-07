@@ -175,6 +175,26 @@ def _consent_fact(
     )
 
 
+def _consent_v2_payload(*, state: str = "pending") -> str:
+    """v2 多连接许可载荷：主连接 conn-1 + 会诊连接 conn-advisor。"""
+
+    payload = json.loads(_consent_json(state=state))
+    payload["schema_version"] = 2
+    payload["connection_authorizations"] = [
+        {
+            "connection_id": "conn-advisor",
+            "connection_revision": 1,
+            "security_revision": 0,
+            "credential_version": None,
+            "target_fingerprint": "advisor-fp",
+            "purpose": "agent_research",
+            "scope_version": 1,
+            "role": "advisor",
+        }
+    ]
+    return json.dumps(payload, ensure_ascii=False)
+
+
 class _FakeDataConsent:
     """资料许可端口替身：记录保存/撤销命令。"""
 
@@ -592,6 +612,34 @@ class TestDataConsent:
         assert item.data_consent_actionable is True
         assert item.data_consent_revocable is True
         assert vm.state.pending_count == 1
+
+    def test_pending_v2_consent_projects_all_connections(self) -> None:
+        vm, _service = _vm(
+            facts=(_consent_fact(payload=_consent_v2_payload()),),
+            data_consent=_FakeDataConsent(),
+        )
+        _run(vm.refresh())
+        item = vm.state.item_by_id("d-consent")
+        assert item is not None
+        assert item.consent_connection_id == "conn-1"
+        assert [(connection.connection_id, connection.role) for connection in item.consent_connections] == [
+            ("conn-1", "primary"),
+            ("conn-advisor", "advisor"),
+        ]
+        assert item.consent_connections[1].purpose == "agent_research"
+        assert item.consent_connections[1].target_fingerprint == "advisor-fp"
+        assert item.data_consent_actionable is True
+
+    def test_allow_preserves_connection_authorizations(self) -> None:
+        port = _FakeDataConsent()
+        vm, _service = _vm(facts=(_consent_fact(payload=_consent_v2_payload()),), data_consent=port)
+        _run(vm.refresh())
+        _run(vm.allow("d-consent"))
+
+        assert len(port.saved) == 1
+        saved = port.saved[0].binding
+        assert saved.schema_version == 2
+        assert [authorization.connection_id for authorization in saved.connection_authorizations] == ["conn-advisor"]
 
     def test_allow_saves_approved_binding_with_cas(self) -> None:
         port = _FakeDataConsent()

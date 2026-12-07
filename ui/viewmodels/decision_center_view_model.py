@@ -31,6 +31,7 @@ from core.agent_types import (
     AnswerDeliveryOutcome,
     AnswerDeliveryRequest,
     AnswerReceipt,
+    DATA_CONSENT_ROLE_PRIMARY,
     CommandRef,
     DataConsentBinding,
     DataConsentCommand,
@@ -150,6 +151,16 @@ class ConsentMaterialView:
 
 
 @dataclass(frozen=True)
+class ConsentConnectionView:
+    """资料许可涉及的连接（主连接 + 会诊等附加连接；不含凭据）。"""
+
+    connection_id: str
+    purpose: str
+    role: str
+    target_fingerprint: str
+
+
+@dataclass(frozen=True)
 class DecisionItemView:
     """跨会话待处理决定的只读投影（授权范围以摘要呈现，不回显原始参数）。"""
 
@@ -185,6 +196,8 @@ class DecisionItemView:
     consent_scope_version: int | None = None
     consent_requires_egress_grant: bool | None = None
     consent_materials: tuple[ConsentMaterialView, ...] = ()
+    #: 全部涉及连接（主连接 + 会诊等附加连接；空元组表示仅主连接）。
+    consent_connections: tuple[ConsentConnectionView, ...] = ()
     #: 已解码的完整绑定（保存/撤销命令的输入）；不可解码时为 None 且带错误码。
     consent_binding: DataConsentBinding | None = None
     consent_error_code: str | None = None
@@ -447,6 +460,23 @@ def _consent_fields(fact: PendingAnswerFact) -> dict[str, Any]:
         binding = decode_data_consent_binding(payload, "$.data_consent_payload")
     except Exception as e:
         return {"consent_error_code": str(getattr(e, "code", None) or type(e).__name__)}
+    connections = [
+        ConsentConnectionView(
+            connection_id=binding.connection_authorization_ref.connection_id,
+            purpose=binding.purpose,
+            role=DATA_CONSENT_ROLE_PRIMARY,
+            target_fingerprint=binding.target_fingerprint,
+        )
+    ]
+    connections.extend(
+        ConsentConnectionView(
+            connection_id=authorization.connection_id,
+            purpose=authorization.purpose,
+            role=authorization.role,
+            target_fingerprint=authorization.target_fingerprint,
+        )
+        for authorization in binding.connection_authorizations
+    )
     return {
         "consent_state": _tag_text(binding.state),
         "consent_connection_id": binding.connection_authorization_ref.connection_id,
@@ -463,6 +493,7 @@ def _consent_fields(fact: PendingAnswerFact) -> dict[str, Any]:
             )
             for item in binding.source_selections
         ),
+        "consent_connections": tuple(connections),
         "consent_binding": binding,
     }
 

@@ -32,6 +32,7 @@ from utils.config_models import (
 )
 
 CONN_A = "11111111-1111-4111-8111-111111111111"
+CONN_B = "22222222-2222-4222-8222-222222222222"
 
 AGENT_RESEARCH = "agent_research"
 LEGACY_SCENARIOS = ("news_annotation", "stock_analysis", "news_risk")
@@ -225,8 +226,18 @@ class TestLegacyConfigRoundTrip:
         routes = {r["scenario_id"]: r for r in validated["scenario_routes"]}
         for legacy_route in legacy["scenario_routes"]:
             sid = legacy_route["scenario_id"]
-            # 逐字段相等：补行不得改动旧场景行的任何字段
-            assert routes[sid] == legacy_route, f"旧场景行被改动: {sid}"
+            # 新增可选键 advisor_connection_id 解码为 None，不属于旧行字段变更；
+            # 其余旧字段逐项相等（补行不得改动旧场景行的任何既有字段）。
+            normalized = {k: v for k, v in routes[sid].items() if k != "advisor_connection_id"}
+            assert normalized == legacy_route, f"旧场景行被改动: {sid}"
+            assert routes[sid]["advisor_connection_id"] is None
+
+    def test_legacy_config_advisor_defaults_to_none(self) -> None:
+        """旧配置无 advisor_connection_id 键：解码为 None，不启用会诊。"""
+
+        legacy = _legacy_payload()
+        rows = ModelManagementConfig.model_validate(legacy).scenario_routes
+        assert all(row.advisor_connection_id is None for row in rows)
 
     def test_legacy_grants_unchanged_after_validation(self) -> None:
         legacy = _legacy_payload()
@@ -269,6 +280,127 @@ class TestLegacyConfigRoundTrip:
         ]
         with pytest.raises(ValueError, match="重复"):
             ModelManagementConfig.model_validate(legacy)
+
+
+def _advisor_mm(*, advisor: str | None = None, candidates: list[str] | None = None) -> dict:
+    """含两条连接与一条 agent_research 路由的 model_management 域（会诊连接可配）。"""
+
+    return {
+        "schema_version": 1,
+        "config_revision": 1,
+        "migration_state": "pending",
+        "connections": [
+            _base_connection(CONN_A, "https://api.deepseek.com"),
+            _base_connection(CONN_B, "https://api.example.com"),
+        ],
+        "scenario_routes": [
+            {
+                "scenario_id": AGENT_RESEARCH,
+                "enabled": True,
+                "candidates": [CONN_A] if candidates is None else candidates,
+                "execution_options": {},
+                "total_timeout_seconds": 3600,
+                "transient_retries": 1,
+                "fallback_enabled": False,
+                "route_revision": 1,
+                "task_routes": {},
+                "advisor_connection_id": advisor,
+            }
+        ],
+        "usage_policy": {"detail_retention_days": 180},
+        "security_state": {
+            "security_revision": 0,
+            "scope_version": 1,
+            "grants": [],
+            "revoked_credential_versions": [],
+        },
+    }
+
+
+class TestAdvisorConnectionConfig:
+    """会诊连接（advisor_connection_id）配置字段与交叉校验（F-06-2 端到端）。"""
+
+    def test_route_accepts_advisor_connection(self) -> None:
+        route = ScenarioRouteConfig(
+            scenario_id=AGENT_RESEARCH,
+            total_timeout_seconds=60,
+            advisor_connection_id=CONN_B,
+        )
+        assert route.advisor_connection_id == CONN_B
+
+    def test_blank_advisor_rejected(self) -> None:
+        with pytest.raises(ValueError, match="advisor_connection_id"):
+            ScenarioRouteConfig(
+                scenario_id=AGENT_RESEARCH,
+                total_timeout_seconds=60,
+                advisor_connection_id="   ",
+            )
+
+    def test_model_roundtrip_preserves_advisor(self) -> None:
+        validated = ModelManagementConfig.model_validate(_advisor_mm(advisor=CONN_B)).model_dump()
+        row = next(r for r in validated["scenario_routes"] if r["scenario_id"] == AGENT_RESEARCH)
+        assert row["advisor_connection_id"] == CONN_B
+
+    def test_unknown_advisor_rejected(self) -> None:
+        with pytest.raises(ValueError, match="引用不存在的连接"):
+            ModelManagementConfig.model_validate(_advisor_mm(advisor="missing-conn"))
+
+    def test_advisor_must_not_be_candidate(self) -> None:
+        with pytest.raises(ValueError, match="不得与 candidates 重复"):
+            ModelManagementConfig.model_validate(_advisor_mm(advisor=CONN_A, candidates=[CONN_A]))
+
+    def test_advisor_must_not_be_sentiment_candidate(self) -> None:
+        payload = _advisor_mm(advisor=None)
+        payload["scenario_routes"].append(
+            {
+                "scenario_id": "news_annotation",
+                "enabled": True,
+                "candidates": [],
+                "execution_options": {},
+                "total_timeout_seconds": 45,
+                "transient_retries": 1,
+                "fallback_enabled": True,
+                "route_revision": 1,
+                "task_routes": {
+                    "sentiment": {
+                        "mode": "dedicated",
+                        "candidates": [CONN_A],
+                        "reuse_bundled_sentiment": False,
+                    }
+                },
+                "advisor_connection_id": CONN_A,
+            }
+        )
+        with pytest.raises(ValueError, match="子路由 candidates 重复"):
+            ModelManagementConfig.model_validate(payload)
+
+    @pytest.mark.asyncio
+    async def test_service_save_and_snapshot_roundtrip(self, service, isolated_config) -> None:
+        mm = dict(cfg_mod.ConfigHandler.read_model_management_fresh()["model_management"])
+        mm["connections"] = [
+            _base_connection(CONN_A, "https://api.deepseek.com"),
+            _base_connection(CONN_B, "https://api.example.com"),
+        ]
+        mm["scenario_routes"] = [
+            {**route, "candidates": [CONN_A], "advisor_connection_id": None}
+            if route["scenario_id"] == AGENT_RESEARCH
+            else route
+            for route in mm["scenario_routes"]
+        ]
+        target = next(r for r in mm["scenario_routes"] if r["scenario_id"] == AGENT_RESEARCH)
+        target["advisor_connection_id"] = CONN_B
+
+        outcome = await service.save_draft(mm, mm["config_revision"], "op-advisor-1")
+        assert outcome.status == "committed"
+
+        fresh = cfg_mod.ConfigHandler.read_model_management_fresh()["model_management"]
+        assert (
+            next(r for r in fresh["scenario_routes"] if r["scenario_id"] == AGENT_RESEARCH)["advisor_connection_id"]
+            == CONN_B
+        )
+        snapshot = await service.get_snapshot()
+        row = next(r for r in snapshot.scenario_routes if r["scenario_id"] == AGENT_RESEARCH)
+        assert row["advisor_connection_id"] == CONN_B
 
 
 class TestServiceLayerPurpose:

@@ -987,6 +987,61 @@ def _build_activation_section(state: ModelRoutesState, vm: ModelRoutesViewModel)
     )
 
 
+def _build_advisor_section(
+    draft: ScenarioRouteDraft,
+    state: ModelRoutesState,
+    vm: ModelRoutesViewModel,
+    *,
+    compact: bool,
+) -> ft.Container:
+    """会诊连接（可选）：与主候选/子候选不同的独立模型，用于快慢模型会诊。
+
+    Flet V1：``ft.Dropdown`` 不能放进 ``wrap=True`` 的 ``Row``（布局会被压缩），
+    故整体置于 ``Column`` 中。选项排除已作为主候选/子候选的连接（配置模型同样
+    拒绝重复）；空串表示「不启用」。
+    """
+    excluded = set(draft.candidates) | set(draft.sentiment_candidates)
+    options = [ft.DropdownOption(key="", text=I18n.get("model_routes_advisor_disabled"))]
+    options.extend(
+        ft.DropdownOption(
+            key=option.connection_id,
+            text=option.name or option.connection_id,
+        )
+        for option in state.available_connections
+        if option.connection_id not in excluded
+    )
+    spacing = AppStyles.SPACING_XS if compact else AppStyles.SPACING_SM
+    return ft.Container(
+        key="advisor_section",
+        content=ft.Column(
+            [
+                ft.Text(
+                    I18n.get("model_routes_advisor_section"),
+                    size=AppStyles.FONT_SIZE_BODY_SM,
+                    color=AppColors.TEXT_PRIMARY,
+                ),
+                ft.Text(
+                    I18n.get("model_routes_advisor_hint"),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_HINT,
+                ),
+                ft.Dropdown(
+                    key="advisor_connection_select",
+                    value=draft.advisor_connection_id or "",
+                    options=options,
+                    on_select=safe_on_change(
+                        lambda e: vm.set_advisor_connection(get_control_value(e.control, ft.Dropdown) or None)
+                    ),
+                ),
+            ],
+            spacing=spacing,
+        ),
+        padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+        border=ft.Border.all(1, AppColors.BORDER),
+        border_radius=6,
+    )
+
+
 @ft.component
 def ScenarioRouteEditor(
     vm: ModelRoutesViewModel, egress_vm: ModelConnectionsViewModel, *, compact: bool = False
@@ -1126,6 +1181,8 @@ def ScenarioRouteEditor(
         )
     if state.selected_scenario == "news_annotation" and draft is not None:
         children.append(_build_sentiment_section(draft, state, vm, add_ref=sentiment_add_ref, compact=compact))
+    if draft is not None:
+        children.append(_build_advisor_section(draft, state, vm, compact=compact))
     # 场景检查区（§4.3）：授权摘要——目标 / 任务 / 数据类别 + 授权 / 撤销。
     children.append(_build_egress_summary(draft, state.selected_scenario, egress_vm, compact=compact))
     # F13 首次配置激活区：active 徽标 / 屏障提示 / 一键激活。

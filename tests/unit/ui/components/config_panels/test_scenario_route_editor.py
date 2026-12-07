@@ -79,6 +79,7 @@ class _FakeRoutesVM:
         # F13 草稿字段命令 + 一键激活（激活区渲染时引用，缺属性会 AttributeError）
         self.set_route_enabled = MagicMock()
         self.set_sentiment_mode = MagicMock()
+        self.set_advisor_connection = MagicMock()
         self.activate_fresh_setup = AsyncMock(return_value=True)
 
     @property
@@ -729,6 +730,69 @@ class TestEgressSummary:
         assert _maybe_find(root, "egress_revoke_conn_b") is None
         # HTTP 目标连接显示规范化目标，而非「不外发」。
         assert _find(root, "egress_target_conn_a").value == "model_routes_egress_target"
+
+    def test_advisor_section_renders_dropdown_excluding_candidates(
+        self, mock_i18n_state, mock_app_colors_state
+    ) -> None:
+        """会诊连接下拉：默认「不启用」，且排除已作为主候选的连接。"""
+        news = ScenarioRouteDraft(scenario_id="news_annotation", candidates=("conn_a",))
+        stock = ScenarioRouteDraft(scenario_id="stock_analysis", candidates=())
+        risk = ScenarioRouteDraft(scenario_id="news_risk", candidates=())
+        vm = _FakeRoutesVM(_make_state(routes=(news, stock, risk), committed_routes=(news, stock, risk)))
+        root, _, _ = _render(vm)
+
+        assert isinstance(_find(root, "advisor_section"), ft.Container)
+        dropdown = _find(root, "advisor_connection_select")
+        assert isinstance(dropdown, ft.Dropdown)
+        assert [option.key for option in dropdown.options] == ["", "conn_b", "conn_c"]
+        assert dropdown.value == ""
+
+    def test_advisor_select_calls_vm(self, mock_i18n_state, mock_app_colors_state) -> None:
+        news = ScenarioRouteDraft(scenario_id="news_annotation", candidates=("conn_a",))
+        stock = ScenarioRouteDraft(scenario_id="stock_analysis", candidates=())
+        risk = ScenarioRouteDraft(scenario_id="news_risk", candidates=())
+        vm = _FakeRoutesVM(_make_state(routes=(news, stock, risk), committed_routes=(news, stock, risk)))
+        root, _, _ = _render(vm)
+        dropdown = _find(root, "advisor_connection_select")
+        dropdown.value = "conn_b"
+        event = _make_event()
+        event.control = dropdown
+
+        dropdown.on_select(event)
+
+        vm.set_advisor_connection.assert_called_once_with("conn_b")
+
+    def test_advisor_select_disabled_maps_to_none(self, mock_i18n_state, mock_app_colors_state) -> None:
+        news = ScenarioRouteDraft(scenario_id="news_annotation", candidates=("conn_a",), advisor_connection_id="conn_b")
+        stock = ScenarioRouteDraft(scenario_id="stock_analysis", candidates=())
+        risk = ScenarioRouteDraft(scenario_id="news_risk", candidates=())
+        vm = _FakeRoutesVM(_make_state(routes=(news, stock, risk), committed_routes=(news, stock, risk)))
+        root, _, _ = _render(vm)
+        dropdown = _find(root, "advisor_connection_select")
+        assert dropdown.value == "conn_b"
+        dropdown.value = ""
+        event = _make_event()
+        event.control = dropdown
+
+        dropdown.on_select(event)
+
+        vm.set_advisor_connection.assert_called_once_with(None)
+
+    def test_advisor_section_excludes_sentiment_candidates(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """会诊连接不得与子候选重复：独立情绪列表中的连接从下拉中排除。"""
+        news = ScenarioRouteDraft(
+            scenario_id="news_annotation",
+            candidates=("conn_a",),
+            sentiment_mode="dedicated",
+            sentiment_candidates=("conn_b",),
+        )
+        stock = ScenarioRouteDraft(scenario_id="stock_analysis", candidates=())
+        risk = ScenarioRouteDraft(scenario_id="news_risk", candidates=())
+        vm = _FakeRoutesVM(_make_state(routes=(news, stock, risk), committed_routes=(news, stock, risk)))
+        root, _, _ = _render(vm)
+
+        dropdown = _find(root, "advisor_connection_select")
+        assert [option.key for option in dropdown.options] == ["", "conn_c"]
 
     def test_invalid_target_on_egress_kind_renders_invalid_not_local(
         self, mock_i18n_state, mock_app_colors_state

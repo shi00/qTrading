@@ -86,6 +86,9 @@ class LeafModelBinding:
     deadline: float
     tool_schema_version: str = AGENT_TOOL_SCHEMA_VERSION
     profile: ModelProfile | None = None
+    #: C2 附加会诊连接绑定（快照收窄到会诊连接 + 其独立 15 键资料上下文）；
+    #: ``None`` = 未声明 / 未授权 / 比较路冻结，不挂载会诊（零外发）。
+    advisor: LeafModelBinding | None = None
 
 
 class LeafDeadlineUnavailableError(RuntimeError):
@@ -359,7 +362,10 @@ async def resolve_leaf_data_consent(
     if agent_dao is None:
         raise RuntimeError("agent dao unavailable (zero model dispatch)")
 
-    from core.agent_types import data_consent_source_scope_digest
+    from core.agent_types import (
+        DATA_CONSENT_ROLE_PRIMARY,
+        data_consent_source_scope_digest,
+    )
     from services.ai_service.scenario_executor import DATA_CONSENT_BINDING_KEYS
 
     facts = await agent_dao.read_leaf_dispatch_facts(context.execution_id, context.round_id)
@@ -399,26 +405,103 @@ async def resolve_leaf_data_consent(
     missing = [key for key in DATA_CONSENT_BINDING_KEYS if key not in payload]
     if missing:
         raise ValueError(f"data consent context missing keys: {', '.join(missing)}")
-    return payload
+    if not binding.connection_authorizations:
+        return payload
+    # C2：多连接许可 → 额外产出装配专用表（主连接 + 每个附加连接各自的 15 键
+    # 上下文）；真实外发仍逐次按对应连接的 15 键经执行器原样 T-04 核权。
+    connection_consents: list[dict[str, Any]] = [{"role": DATA_CONSENT_ROLE_PRIMARY, "consent": payload}]
+    for authorization in binding.connection_authorizations:
+        connection_consents.append(
+            {
+                "role": authorization.role,
+                "consent": {
+                    **payload,
+                    "connection_id": authorization.connection_id,
+                    "connection_revision": authorization.connection_revision,
+                    "security_revision": authorization.security_revision,
+                    "credential_version": authorization.credential_version,
+                    "target_fingerprint": authorization.target_fingerprint,
+                    "purpose": authorization.purpose,
+                    "scope_version": authorization.scope_version,
+                },
+            }
+        )
+    return {**payload, "connection_consents": tuple(connection_consents)}
 
 
-def _validated_data_consent_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
-    """校验装配侧资料上下文（I43）：15 键闭合 + 源项类型 + 摘要新鲜重算。"""
+#: 装配专用键：多连接资料上下文表（执行器只消费 15 键，不接收该键）。
+_CONNECTION_CONSENTS_KEY: Final = "connection_consents"
+
+
+def _validate_consent_context(raw: Mapping[str, Any], *, field_path: str) -> None:
+    """校验单个 15 键资料上下文：源项类型 + 摘要新鲜重算（不含额外键判定）。"""
 
     from core.agent_types import DataConsentSourceItem, data_consent_source_scope_digest
     from services.ai_service.scenario_executor import DATA_CONSENT_BINDING_KEYS
 
-    expected = set(DATA_CONSENT_BINDING_KEYS)
-    keys = set(raw)
-    if keys != expected:
-        missing = sorted(expected - keys)
-        extra = sorted(keys - expected)
-        raise ValueError(f"data consent keys mismatch (missing={missing}, extra={extra})")
+    missing = sorted(set(DATA_CONSENT_BINDING_KEYS) - set(raw))
+    if missing:
+        raise ValueError(f"data consent {field_path} missing keys: {', '.join(missing)}")
     selections = raw["source_selections"]
     if not isinstance(selections, tuple) or any(not isinstance(item, DataConsentSourceItem) for item in selections):
-        raise ValueError("data consent 'source_selections' must be a tuple of DataConsentSourceItem")
+        raise ValueError(f"data consent {field_path} 'source_selections' must be a tuple of DataConsentSourceItem")
     if data_consent_source_scope_digest(selections) != raw["source_scope_digest"]:
-        raise ValueError("data consent 'source_scope_digest' does not match source selections")
+        raise ValueError(f"data consent {field_path} 'source_scope_digest' does not match source selections")
+
+
+def _validated_data_consent_payload(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """校验装配侧资料上下文（I43）：15 键闭合 + 源项类型 + 摘要新鲜重算。
+
+    C2：多连接许可时额外允许装配专用键 ``connection_consents``（主连接 + 每个
+    附加连接各自的 15 键上下文）；嵌套逐项闭合校验（恰 ``role``/``consent``、
+    role 非空、consent 恰 15 键、connection_id 互异、primary 项与主上下文一致）。
+    执行器仍只接收 15 键主上下文（见 :func:`resolve_agent_model_binding`）。
+    """
+
+    from core.agent_types import DATA_CONSENT_ROLE_PRIMARY
+    from services.ai_service.scenario_executor import DATA_CONSENT_BINDING_KEYS
+
+    expected = set(DATA_CONSENT_BINDING_KEYS)
+    keys = set(raw)
+    missing = sorted(expected - keys)
+    extra = sorted(keys - expected - {_CONNECTION_CONSENTS_KEY})
+    if missing or extra:
+        raise ValueError(f"data consent keys mismatch (missing={missing}, extra={extra})")
+    _validate_consent_context(raw, field_path="primary")
+    connection_consents = raw.get(_CONNECTION_CONSENTS_KEY)
+    if connection_consents is None:
+        return dict(raw)
+    if not isinstance(connection_consents, tuple):
+        raise ValueError("data consent 'connection_consents' must be a tuple")
+    if not connection_consents:
+        raise ValueError("data consent 'connection_consents' must not be empty")
+    seen_connection_ids: set[str] = set()
+    primary_connection_id = raw["connection_id"]
+    for index, item in enumerate(connection_consents):
+        if not isinstance(item, Mapping) or set(item) != {"role", "consent"}:
+            raise ValueError(f"data consent 'connection_consents[{index}]' must have exactly role and consent")
+        role = item["role"]
+        if not isinstance(role, str) or not role:
+            raise ValueError(f"data consent 'connection_consents[{index}].role' must be non-empty text")
+        consent = item["consent"]
+        if not isinstance(consent, Mapping):
+            raise ValueError(f"data consent 'connection_consents[{index}].consent' must be a mapping")
+        if set(consent) != expected:
+            mismatch = sorted(set(consent) - expected | expected - set(consent))
+            raise ValueError(f"data consent 'connection_consents[{index}].consent' keys mismatch: {mismatch}")
+        _validate_consent_context(consent, field_path=f"connection_consents[{index}].consent")
+        connection_id = consent["connection_id"]
+        if connection_id in seen_connection_ids:
+            raise ValueError(f"data consent 'connection_consents[{index}].connection_id' must be unique")
+        seen_connection_ids.add(connection_id)
+        if role == DATA_CONSENT_ROLE_PRIMARY:
+            if connection_id != primary_connection_id:
+                raise ValueError("data consent primary connection_consents must match primary context")
+            for key in expected:
+                if consent[key] != raw[key]:
+                    raise ValueError(f"data consent primary connection_consents['{key}'] diverges from primary context")
+        elif connection_id == primary_connection_id:
+            raise ValueError("data consent non-primary connection_consents must not reuse primary connection")
     return dict(raw)
 
 
@@ -511,6 +594,89 @@ def _require_consent_connection(payload: Mapping[str, Any], parameters: Comparis
         )
 
 
+def _resolve_advisor_model_binding(
+    context: LeafExecutionContext,
+    *,
+    snapshot: ExecutionSnapshot,
+    deadline: float,
+    executor: Any,
+    validated_consent: Mapping[str, Any],
+) -> LeafModelBinding | None:
+    """装配会诊连接绑定（C2）：未声明 / 未授权 / 候选缺失 → ``None``（零外发）。
+
+    会诊连接由冻结快照路由的 ``advisor_connection_id`` 显式声明，且必须在多连接
+    资料许可中有一条 role=advisor、connection_id 精确匹配的 15 键上下文；其余
+    情况一律不挂载（不回退主连接 / 不伪造第二个模型）。执行器仍按会诊连接的独立
+    15 键上下文逐次原样 T-04 核权。
+    """
+
+    from core.agent_types import DATA_CONSENT_ROLE_ADVISOR
+    from services.agent_service.advisor_wiring import resolve_advisor_connection
+    from services.ai_service.scenario_dispatch import build_route_snapshot
+    from services.ai_service.scenario_executor import DATA_CONSENT_BINDING_KEYS
+
+    advisor_connection_id = resolve_advisor_connection(snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID)
+    if advisor_connection_id is None:
+        return None
+    raw_consents = validated_consent.get("connection_consents")
+    if not isinstance(raw_consents, tuple):
+        return None
+    advisor_consent: Mapping[str, Any] | None = None
+    for item in raw_consents:
+        if not isinstance(item, Mapping) or item.get("role") != DATA_CONSENT_ROLE_ADVISOR:
+            continue
+        consent = item.get("consent")
+        if isinstance(consent, Mapping) and consent.get("connection_id") == advisor_connection_id:
+            advisor_consent = consent
+            break
+    if advisor_consent is None:
+        return None
+    pinned_routes: list[Mapping[str, Any]] = []
+    for route in snapshot.routes:
+        if not isinstance(route, Mapping):
+            continue
+        matches = [
+            candidate
+            for candidate in route.get("candidates", ())
+            if isinstance(candidate, Mapping) and str(candidate.get("connection_id")) == advisor_connection_id
+        ]
+        if not matches:
+            # 会诊连接不得与主候选重复（配置校验强制），故其证据以独立
+            # ``advisor_candidate`` 冻结在路由条目中，不进入 Executor 主派发序列。
+            evidence = route.get("advisor_candidate")
+            if isinstance(evidence, Mapping) and str(evidence.get("connection_id")) == advisor_connection_id:
+                matches = [evidence]
+        if not matches:
+            continue
+        pinned_routes.append(
+            build_route_snapshot(
+                route,
+                scenario_id=str(route.get("scenario_id") or AGENT_RESEARCH_SCENARIO_ID),
+                candidates=({**dict(matches[0]), "candidate_index": 0},),
+            )
+        )
+    if not pinned_routes:
+        return None
+    pinned_snapshot = replace(snapshot, routes=tuple(pinned_routes))
+    advisor_binding: dict[str, Any] = {
+        "scenario_id": AGENT_RESEARCH_SCENARIO_ID,
+        "task_id": context.node.node_id,
+        "data_consent": {key: advisor_consent[key] for key in DATA_CONSENT_BINDING_KEYS},
+        "data_operation_scope": {
+            "execution_id": context.execution_id,
+            "round_id": context.round_id,
+            "node_id": context.node.node_id,
+        },
+    }
+    return LeafModelBinding(
+        executor=executor,
+        snapshot=pinned_snapshot,
+        binding=advisor_binding,
+        deadline=deadline,
+        profile=model_profile_for_connection(pinned_snapshot, advisor_connection_id),
+    )
+
+
 async def resolve_agent_model_binding(
     context: LeafExecutionContext,
     *,
@@ -579,21 +745,36 @@ async def resolve_agent_model_binding(
         "scenario_id": AGENT_RESEARCH_SCENARIO_ID,
         "task_id": context.node.node_id,
     }
+    advisor: LeafModelBinding | None = None
     if raw_consent is None:
         binding["require_data_consent"] = True
     else:
-        binding["data_consent"] = _validated_data_consent_payload(raw_consent)
+        from services.ai_service.scenario_executor import DATA_CONSENT_BINDING_KEYS
+
+        validated_consent = _validated_data_consent_payload(raw_consent)
+        # 执行器只接收 15 键主上下文；装配专用多连接表不进入外发合同。
+        binding["data_consent"] = {key: validated_consent[key] for key in DATA_CONSENT_BINDING_KEYS}
         binding["data_operation_scope"] = {
             "execution_id": context.execution_id,
             "round_id": context.round_id,
             "node_id": context.node.node_id,
         }
+        # C2 比较路只允许本路冻结连接：命中 lane_freeze 时不挂会诊连接。
+        if lane_freeze is None:
+            advisor = _resolve_advisor_model_binding(
+                context,
+                snapshot=snapshot,
+                deadline=deadline,
+                executor=dispatch.executor,
+                validated_consent=validated_consent,
+            )
     return LeafModelBinding(
         executor=dispatch.executor,
         snapshot=snapshot,
         binding=binding,
         deadline=deadline,
         profile=_leaf_model_profile(snapshot, raw_consent),
+        advisor=advisor,
     )
 
 
@@ -739,12 +920,18 @@ def leaf_call_identity(context: LeafExecutionContext) -> str:
 
 
 def build_gateway_model(
-    context: LeafExecutionContext, binding: LeafModelBinding, *, dao: Any | None = None
+    context: LeafExecutionContext,
+    binding: LeafModelBinding,
+    *,
+    dao: Any | None = None,
+    call_identity: str | None = None,
 ) -> GatewayModel:
     """GatewayModel 工厂：模型桥身份只由叶持久执行身份派生（禁随机身份）。
 
     提供 ``dao`` 时把执行器包上逐回合额度准入（真实模型调用前先计数）；未提供
-    则不计数（仅供纯装配/单测构造，生产组合根始终提供 DAO）。
+    则不计数（仅供纯装配/单测构造，生产组合根始终提供 DAO）。``call_identity``
+    缺省取叶稳定执行身份；C2 会诊模型必须传入独立身份（如追加 ``:advisor``），
+    避免与主叶模型共享 ``model_call_id`` / operation 身份。
     """
 
     executor: ChatTurnExecutor = (
@@ -759,7 +946,7 @@ def build_gateway_model(
         binding.binding,
         binding.snapshot,
         tool_schema_version=binding.tool_schema_version,
-        call_identity=leaf_call_identity(context),
+        call_identity=call_identity if call_identity is not None else leaf_call_identity(context),
         profile=binding.profile,
         # 原生内部子请求（FileUnderstanding / Advisor / SummarizingCompaction 的
         # 摘要 Agent）不传 timeout：共享同一冻结绝对期限的剩余秒数（§3.1-1）。

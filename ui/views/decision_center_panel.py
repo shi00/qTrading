@@ -198,6 +198,17 @@ def _consent_state_label(item: DecisionItemView) -> str:
     return I18n.get(f"agent_decision_consent_state_{item.consent_state}")
 
 
+#: 连接角色文案（静态映射；未知角色显式显示「未知角色」，不猜语义）。
+_CONSENT_ROLE_LABEL_KEYS = {
+    "primary": "agent_decision_consent_role_primary",
+    "advisor": "agent_decision_consent_role_advisor",
+}
+
+
+def _consent_role_label(role: str) -> str:
+    return I18n.get(_CONSENT_ROLE_LABEL_KEYS.get(role, "agent_decision_consent_role_unknown"))
+
+
 def _build_consent_detail(item: DecisionItemView) -> list[ft.Control]:
     """资料许可卡片明细：连接/用途/目的地/资料清单/是否需连接授权。"""
 
@@ -237,6 +248,32 @@ def _build_consent_detail(item: DecisionItemView) -> list[ft.Control]:
                 size=AppStyles.FONT_SIZE_CAPTION,
                 color=AppColors.TEXT_HINT,
             )
+        )
+    if item.consent_connections:
+        rows.append(
+            ft.Text(
+                _format(
+                    "agent_decision_consent_connections_fmt",
+                    (("count", str(len(item.consent_connections))),),
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+        rows.extend(
+            ft.Text(
+                _format(
+                    "agent_decision_consent_connection_role_fmt",
+                    (
+                        ("connection", _short_identity(connection.connection_id)),
+                        ("role", _consent_role_label(connection.role)),
+                        ("purpose", connection.purpose),
+                    ),
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_PRIMARY,
+            )
+            for connection in item.consent_connections
         )
     if item.consent_materials:
         rows.append(

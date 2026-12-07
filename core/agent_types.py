@@ -1548,6 +1548,27 @@ _DATA_CONSENT_BINDING_KEYS: Final[frozenset[str]] = frozenset(
     }
 )
 
+#: v2 绑定键集：v1 20 键 + 多连接授权表（仅当存在 Advisor 会诊等附加连接时使用）。
+_DATA_CONSENT_BINDING_KEYS_V2: Final[frozenset[str]] = _DATA_CONSENT_BINDING_KEYS | {"connection_authorizations"}
+
+#: 多连接授权条目键（封闭对象；v2 编码）。
+_DATA_CONSENT_CONNECTION_AUTH_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "connection_id",
+        "connection_revision",
+        "security_revision",
+        "credential_version",
+        "target_fingerprint",
+        "purpose",
+        "scope_version",
+        "role",
+    }
+)
+
+#: 资料许可多连接角色：primary 为主叶连接；advisor 为会诊连接。
+DATA_CONSENT_ROLE_PRIMARY: Final = "primary"
+DATA_CONSENT_ROLE_ADVISOR: Final = "advisor"
+
 #: connection_authorization_ref 封闭对象键（§9.8 v1 编码局部工程选择）。
 _CONNECTION_AUTH_REF_KEYS: Final[frozenset[str]] = frozenset(
     {"connection_id", "target_fingerprint", "purpose", "scope_version", "verified_connection_grant_id"}
@@ -1683,12 +1704,35 @@ def data_consent_source_scope_digest(items: Sequence[DataConsentSourceItem]) -> 
 
 
 @dataclass(frozen=True, slots=True)
+class DataConsentConnectionAuthorization:
+    """附加连接（如 Advisor 会诊连接）的资料许可条目（v2）。
+
+    每条是独立连接的核权字段：必须在发起该连接的外发时逐项核对
+    revision / 安全修订 / 凭据 / 目的地 / 用途 / 范围版本；``role`` 标记该连接
+    在本次执行中的角色（``primary`` / ``advisor``）。条目不得复用主连接身份。
+    """
+
+    connection_id: str
+    connection_revision: int
+    security_revision: int
+    credential_version: str | None
+    target_fingerprint: str
+    purpose: str
+    scope_version: int
+    role: str
+
+
+@dataclass(frozen=True, slots=True)
 class DataConsentBinding:
     """资料许可绑定（§9.8）：全部 20 键，无可省略键/额外键。
 
     有效期仅准确轮/用途/目的地内且未过期/撤销，不因「稍后」延期、不跨轮迁移；
     ``expires_at=null`` 表示期限未核定，**不表示永久/不限期**。冻结许可不含
     正文、密钥或凭据。
+
+    ``connection_authorizations`` 为空表示 v1 编码（20 键）；非空时启用 v2 编码
+    （21 键），承载附加连接（如 Advisor 会诊连接）各自的核权字段，主连接仍由
+    外层字段承载。
     """
 
     schema_version: int
@@ -1711,6 +1755,7 @@ class DataConsentBinding:
     scope_version: int
     source_selections: tuple[DataConsentSourceItem, ...]
     source_scope_digest: str
+    connection_authorizations: tuple[DataConsentConnectionAuthorization, ...] = ()
 
 
 def _decode_connection_authorization_ref(value: object, path: str) -> ConnectionAuthorizationRef:
@@ -1733,20 +1778,62 @@ def _decode_connection_authorization_ref(value: object, path: str) -> Connection
     )
 
 
+def _decode_data_consent_connection_authorization(value: object, path: str) -> DataConsentConnectionAuthorization:
+    """严格解码附加连接授权条目（封闭 8 键；revision/凭据边界按 msg 合同）。"""
+
+    if not isinstance(value, dict):
+        _fail("invalid_type", path)
+    _require_keys(value, _DATA_CONSENT_CONNECTION_AUTH_KEYS, path)
+
+    connection_revision = value["connection_revision"]
+    if isinstance(connection_revision, bool) or not isinstance(connection_revision, int) or connection_revision < 1:
+        _fail("invalid_revision", f"{path}.connection_revision")
+    security_revision = value["security_revision"]
+    if isinstance(security_revision, bool) or not isinstance(security_revision, int) or security_revision < 0:
+        _fail("invalid_revision", f"{path}.security_revision")
+    credential_version = value["credential_version"]
+    if credential_version is not None:
+        credential_version = _require_str(credential_version, f"{path}.credential_version")
+
+    return DataConsentConnectionAuthorization(
+        connection_id=_require_str(value["connection_id"], f"{path}.connection_id"),
+        connection_revision=connection_revision,
+        security_revision=security_revision,
+        credential_version=credential_version,
+        target_fingerprint=_require_str(value["target_fingerprint"], f"{path}.target_fingerprint"),
+        purpose=_require_str(value["purpose"], f"{path}.purpose"),
+        scope_version=_require_p(value["scope_version"], f"{path}.scope_version"),
+        role=_require_str(value["role"], f"{path}.role"),
+    )
+
+
 def decode_data_consent_binding(value: object, path: str) -> DataConsentBinding:
-    """严格解码 DataConsentBinding（§9.8 v1 编码 + 可空矩阵 + 状态矩阵）。
+    """严格解码 DataConsentBinding（§9.8 v1/v2 编码 + 可空矩阵 + 状态矩阵）。
 
     重算 ``source_scope_digest`` 并与载荷比对，不信调用方 digest；JSONB 重排键
-    后重读保同身份（CanonicalJson 键序无关）。
+    后重读保同身份（CanonicalJson 键序无关）。含 ``connection_authorizations``
+    键即 v2（键集 21、schema_version 必须为 2），否则 v1（键集 20、
+    schema_version 必须为 1），两者不混用。
     """
 
     if not isinstance(value, dict):
         _fail("invalid_type", path)
-    _require_keys(value, _DATA_CONSENT_BINDING_KEYS, path)
+    has_connection_authorizations = "connection_authorizations" in value
+    expected_schema_version = 2 if has_connection_authorizations else 1
+    _require_keys(
+        value,
+        _DATA_CONSENT_BINDING_KEYS_V2 if has_connection_authorizations else _DATA_CONSENT_BINDING_KEYS,
+        path,
+    )
 
     schema_version = value["schema_version"]
-    # §9.8：schema_version 仅整数 1（拒 bool；1.0 因 == 1 成立，必须同时拒非 int）
-    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != 1:
+    # §9.8：schema_version 必须为严格整数且与键集一致（拒 bool；1.0 因 == 1
+    # 成立，必须同时拒非 int；v1 键集不得声明 2，v2 键集不得声明 1）。
+    if (
+        isinstance(schema_version, bool)
+        or not isinstance(schema_version, int)
+        or schema_version != expected_schema_version
+    ):
         _fail("invalid_schema_version", f"{path}.schema_version")
 
     if not isinstance(value["requires_egress_grant"], bool):
@@ -1818,8 +1905,29 @@ def decode_data_consent_binding(value: object, path: str) -> DataConsentBinding:
     if _require_digest(value["source_scope_digest"], f"{path}.source_scope_digest") != recomputed:
         _fail("digest_mismatch", f"{path}.source_scope_digest")
 
+    connection_authorizations: tuple[DataConsentConnectionAuthorization, ...] = ()
+    if has_connection_authorizations:
+        raw_authorizations = value["connection_authorizations"]
+        if not isinstance(raw_authorizations, list):
+            _fail("invalid_type", f"{path}.connection_authorizations")
+        if not raw_authorizations:
+            _fail("invalid_range", f"{path}.connection_authorizations")
+        decoded: list[DataConsentConnectionAuthorization] = []
+        seen_connection_ids: set[str] = set()
+        for index, item in enumerate(raw_authorizations):
+            authorization = _decode_data_consent_connection_authorization(
+                item, f"{path}.connection_authorizations[{index}]"
+            )
+            if authorization.connection_id in seen_connection_ids:
+                _fail("duplicate_connection", f"{path}.connection_authorizations[{index}].connection_id")
+            if authorization.connection_id == connection_ref.connection_id:
+                _fail("identity_mismatch", f"{path}.connection_authorizations[{index}].connection_id")
+            seen_connection_ids.add(authorization.connection_id)
+            decoded.append(authorization)
+        connection_authorizations = tuple(decoded)
+
     return DataConsentBinding(
-        schema_version=1,
+        schema_version=expected_schema_version,
         consent_id=_require_str(value["consent_id"], f"{path}.consent_id"),
         consent_revision=_require_p(value["consent_revision"], f"{path}.consent_revision"),
         state=state,
@@ -1839,13 +1947,24 @@ def decode_data_consent_binding(value: object, path: str) -> DataConsentBinding:
         scope_version=scope_version,
         source_selections=source_items,
         source_scope_digest=recomputed,
+        connection_authorizations=connection_authorizations,
     )
 
 
 def encode_data_consent_binding(binding: DataConsentBinding) -> dict[str, Any]:
-    """DataConsentBinding → wire dict（20 键全量，CanonicalJson 语义承载）。"""
+    """DataConsentBinding → wire dict（v1 20 键；含附加连接时为 v2 21 键）。
 
-    return cast(dict[str, Any], _to_jsonable(binding, "$"))
+    空 ``connection_authorizations`` 保持既有 v1 编码（键集/摘要不变，避免既有
+    单连接许可的摘要漂移）；非空时以 v2 编码承载各附加连接的核权字段。
+    """
+
+    payload = cast(dict[str, Any], _to_jsonable(binding, "$"))
+    if binding.connection_authorizations:
+        payload["schema_version"] = 2
+    else:
+        payload.pop("connection_authorizations", None)
+        payload["schema_version"] = 1
+    return payload
 
 
 def local_target_fingerprint(
@@ -3470,20 +3589,40 @@ def evaluate_data_attempt(
         return "state_not_approved"
     if binding.consent_revision != request.expected_consent_revision:
         return "revision_mismatch"
-    if binding.purpose != request.purpose:
-        return "purpose_mismatch"
-    if binding.target_fingerprint != request.target_fingerprint:
-        return "target_mismatch"
-    if binding.scope_version != request.scope_version:
-        return "scope_version_mismatch"
     ref = binding.connection_authorization_ref
-    if ref.connection_id != request.connection_id:
-        return "connection_mismatch"
-    if binding.connection_revision != request.connection_revision:
+    if request.connection_id == ref.connection_id:
+        expected_connection_revision = binding.connection_revision
+        expected_security_revision = binding.security_revision
+        expected_credential_version = binding.credential_version
+        expected_target_fingerprint = binding.target_fingerprint
+        expected_purpose = binding.purpose
+        expected_scope_version = binding.scope_version
+    else:
+        # v2：附加连接（如 Advisor 会诊连接）必须在多连接授权表中按 connection_id
+        # 精确命中，未授权连接一律 connection_mismatch（不得回退主连接字段）。
+        authorization = next(
+            (item for item in binding.connection_authorizations if item.connection_id == request.connection_id),
+            None,
+        )
+        if authorization is None:
+            return "connection_mismatch"
+        expected_connection_revision = authorization.connection_revision
+        expected_security_revision = authorization.security_revision
+        expected_credential_version = authorization.credential_version
+        expected_target_fingerprint = authorization.target_fingerprint
+        expected_purpose = authorization.purpose
+        expected_scope_version = authorization.scope_version
+    if expected_purpose != request.purpose:
+        return "purpose_mismatch"
+    if expected_target_fingerprint != request.target_fingerprint:
+        return "target_mismatch"
+    if expected_scope_version != request.scope_version:
+        return "scope_version_mismatch"
+    if expected_connection_revision != request.connection_revision:
         return "connection_revision_mismatch"
-    if binding.security_revision != request.security_revision:
+    if expected_security_revision != request.security_revision:
         return "security_revision_mismatch"
-    if binding.credential_version != request.credential_version:
+    if expected_credential_version != request.credential_version:
         return "credential_mismatch"
     digest = (
         recomputed_digest

@@ -54,8 +54,22 @@ def _mm_snapshot(
     transient_retries: int = 1,
     fallback_enabled: bool = True,
     total_timeout_seconds: int = 45,
+    advisor_connection_id: str | None = None,
+    advisor_enabled: bool = True,
 ):
     """构造 ModelManagementSnapshot 形态的 dict 快照（对齐 get_snapshot 产出）。"""
+    route: dict = {
+        "scenario_id": _SCENARIO_ID,
+        "enabled": enabled,
+        "candidates": candidates if candidates is not None else ["conn-1", "conn-2"],
+        "route_revision": 3,
+        "total_timeout_seconds": total_timeout_seconds,
+        "transient_retries": transient_retries,
+        "fallback_enabled": fallback_enabled,
+        "task_routes": {"sentiment": {"mode": "bundled", "candidates": [], "reuse_bundled_sentiment": True}},
+    }
+    if advisor_connection_id is not None:
+        route["advisor_connection_id"] = advisor_connection_id
     return MagicMock(
         snapshot_id=str(uuid.uuid4()),
         config_revision=7,
@@ -63,19 +77,14 @@ def _mm_snapshot(
         connections=(
             {"connection_id": "conn-1", "adapter_kind": "litellm_chat", "api_base": "https://API.Example.com/v1"},
             {"connection_id": "conn-local", "adapter_kind": "gguf_chat"},
-        ),
-        scenario_routes=(
             {
-                "scenario_id": _SCENARIO_ID,
-                "enabled": enabled,
-                "candidates": candidates if candidates is not None else ["conn-1", "conn-2"],
-                "route_revision": 3,
-                "total_timeout_seconds": total_timeout_seconds,
-                "transient_retries": transient_retries,
-                "fallback_enabled": fallback_enabled,
-                "task_routes": {"sentiment": {"mode": "bundled", "candidates": [], "reuse_bundled_sentiment": True}},
+                "connection_id": "conn-advisor",
+                "adapter_kind": "litellm_chat",
+                "api_base": "https://advisor.example.com/v1",
+                "enabled": advisor_enabled,
             },
         ),
+        scenario_routes=(route,),
         usage_policy={},
         security_revision=5,
         security_scope_version=1,
@@ -232,6 +241,51 @@ async def test_preferred_connection_narrows_candidates(monkeypatch):
     assert route["total_timeout_seconds"] == 45.0
     assert dispatch.route_revision == 3
     assert dispatch.total_timeout_seconds == 45.0
+
+
+async def test_dispatch_freezes_advisor_candidate_outside_primary_sequence(monkeypatch):
+    """C2：会诊连接证据独立冻结，不进入 Executor 主派发候选序列。"""
+
+    mm = _mm_snapshot(advisor_connection_id="conn-advisor")
+    _patch_env(monkeypatch, mm, {"executor": MagicMock()})
+
+    dispatch = await scenario_dispatch.resolve_executor(_SCENARIO_ID)
+
+    assert isinstance(dispatch, scenario_dispatch.ScenarioDispatch)
+    route = dispatch.snapshot.routes[0]
+    assert route["advisor_connection_id"] == "conn-advisor"
+    evidence = route["advisor_candidate"]
+    assert evidence["connection_id"] == "conn-advisor"
+    assert evidence["purpose"] == _SCENARIO_ID
+    assert evidence["target_fingerprint"] == "https://advisor.example.com:443/v1"
+    # 主候选序列保持原样（会诊连接不在其中，不参与主派发/回退）。
+    assert [c["connection_id"] for c in route["candidates"]] == ["conn-1", "conn-2"]
+
+
+async def test_preferred_connection_keeps_advisor_candidate(monkeypatch):
+    """首选连接收窄主候选时，会诊候选证据仍保留（会诊不受主候选收窄影响）。"""
+
+    mm = _mm_snapshot(candidates=["conn-1"], advisor_connection_id="conn-advisor")
+    _patch_env(monkeypatch, mm, {"executor": MagicMock()})
+
+    dispatch = await scenario_dispatch.resolve_executor(_SCENARIO_ID, preferred_connection_id="conn-1")
+
+    route = dispatch.snapshot.routes[0]
+    assert [c["connection_id"] for c in route["candidates"]] == ["conn-1"]
+    assert route["advisor_candidate"]["connection_id"] == "conn-advisor"
+
+
+async def test_disabled_advisor_connection_omits_candidate(monkeypatch):
+    """会诊连接已声明但禁用 → 不建会诊候选（零外发，不挂载）。"""
+
+    mm = _mm_snapshot(advisor_connection_id="conn-advisor", advisor_enabled=False)
+    _patch_env(monkeypatch, mm, {"executor": MagicMock()})
+
+    dispatch = await scenario_dispatch.resolve_executor(_SCENARIO_ID)
+
+    route = dispatch.snapshot.routes[0]
+    assert route["advisor_connection_id"] == "conn-advisor"
+    assert "advisor_candidate" not in route
 
 
 async def test_preferred_connection_outside_candidates_fails(monkeypatch):
@@ -450,6 +504,45 @@ def test_build_route_snapshot_whitelists_executable_fields():
     assert built["transient_retries"] == 0
     assert built["fallback_enabled"] is False
     assert built["total_timeout_seconds"] == 30.0
+
+
+def test_build_route_snapshot_passes_declared_advisor_connection():
+    """C2：路由显式声明的会诊连接随冻结条目透传（否则 advisor_wiring 解析不到）。"""
+
+    built = scenario_dispatch.build_route_snapshot(
+        {
+            "scenario_id": _SCENARIO_ID,
+            "route_revision": 1,
+            "transient_retries": 0,
+            "fallback_enabled": False,
+            "total_timeout_seconds": 30,
+            "advisor_connection_id": "conn-advisor",
+        },
+        scenario_id=_SCENARIO_ID,
+        candidates=(),
+    )
+
+    assert built["advisor_connection_id"] == "conn-advisor"
+
+
+@pytest.mark.parametrize("value", [None, "", 1])
+def test_build_route_snapshot_omits_invalid_advisor_connection(value):
+    """未声明 / 空 / 非文本的会诊连接不进入执行快照（不伪造第二个模型）。"""
+
+    built = scenario_dispatch.build_route_snapshot(
+        {
+            "scenario_id": _SCENARIO_ID,
+            "route_revision": 1,
+            "transient_retries": 0,
+            "fallback_enabled": False,
+            "total_timeout_seconds": 30,
+            "advisor_connection_id": value,
+        },
+        scenario_id=_SCENARIO_ID,
+        candidates=(),
+    )
+
+    assert "advisor_connection_id" not in built
 
 
 def _budget_candidates() -> tuple[dict, ...]:

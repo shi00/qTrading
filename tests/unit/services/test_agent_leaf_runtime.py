@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import functools
 from collections.abc import Mapping
 from types import SimpleNamespace
 from typing import Any, cast
@@ -22,8 +23,10 @@ from typing import Any, cast
 import pytest
 
 from core.agent_types import (
+    DATA_CONSENT_ROLE_ADVISOR,
     ConnectionAuthorizationRef,
     DataConsentBinding,
+    DataConsentConnectionAuthorization,
     DataConsentState,
     Mode,
     PlanNodeSpec,
@@ -164,6 +167,30 @@ def _consent_payload(binding: DataConsentBinding, *, owner_epoch: int = 3, run_e
         "owner_epoch": owner_epoch,
         "run_epoch": run_epoch,
     }
+
+
+def _advisor_authorization() -> DataConsentConnectionAuthorization:
+    return DataConsentConnectionAuthorization(
+        connection_id="conn-advisor",
+        connection_revision=2,
+        security_revision=3,
+        credential_version="adv-v1",
+        target_fingerprint="fp-advisor",
+        purpose="agent_research",
+        scope_version=1,
+        role=DATA_CONSENT_ROLE_ADVISOR,
+    )
+
+
+def _advisor_binding(**overrides: Any) -> DataConsentBinding:
+    """v2 绑定：主连接（conn-local）+ 一条会诊连接授权。"""
+
+    base = _binding(**overrides)
+    return dataclasses.replace(
+        base,
+        schema_version=2,
+        connection_authorizations=(_advisor_authorization(),),
+    )
 
 
 class _Facts:
@@ -487,6 +514,86 @@ def _install_dispatch(monkeypatch: pytest.MonkeyPatch, snapshot: ExecutionSnapsh
     monkeypatch.setattr("services.ai_service.scenario_dispatch.resolve_executor", _resolve)
 
 
+def _advisor_snapshot(*, declare_advisor: bool = True) -> ExecutionSnapshot:
+    """执行快照：主候选 + 会诊候选；路由按需声明 ``advisor_connection_id``。"""
+
+    from services.ai_service.scenario_dispatch import build_route_snapshot
+
+    route: dict[str, Any] = {
+        "route_revision": 1,
+        "transient_retries": 0,
+        "fallback_enabled": False,
+        "total_timeout_seconds": 30.0,
+    }
+    if declare_advisor:
+        route["advisor_connection_id"] = "conn-advisor"
+    return ExecutionSnapshot(
+        snapshot_id="snap-1",
+        run_id=None,
+        config_revision=1,
+        routes=(
+            build_route_snapshot(
+                route,
+                scenario_id="agent_research",
+                candidates=(
+                    _candidate("conn-local", fingerprint="fp-1", index=0),
+                    _candidate("conn-advisor", fingerprint="fp-advisor", index=1),
+                ),
+            ),
+        ),
+        connections=(
+            {"connection_id": "conn-local", "context_window": 8192},
+            {"connection_id": "conn-advisor", "context_window": 128000},
+        ),
+        business_contract_versions={},
+        security_scope_version=1,
+        created_at="2026-11-18T00:00:00.000000Z",
+    )
+
+
+def _advisor_evidence_snapshot() -> ExecutionSnapshot:
+    """生产形态快照：会诊证据在 ``advisor_candidate``，不在主候选序列中。"""
+
+    from services.ai_service.scenario_dispatch import build_route_snapshot
+
+    route: dict[str, Any] = {
+        "route_revision": 1,
+        "transient_retries": 0,
+        "fallback_enabled": False,
+        "total_timeout_seconds": 30.0,
+        "advisor_connection_id": "conn-advisor",
+    }
+    advisor_candidate = {
+        "candidate_index": 0,
+        "task_id": "agent_research",
+        "connection_id": "conn-advisor",
+        "budget_limit_cny": None,
+        "budget_policy_snapshot": None,
+        "target_fingerprint": "fp-advisor",
+        "purpose": "agent_research",
+    }
+    return ExecutionSnapshot(
+        snapshot_id="snap-1",
+        run_id=None,
+        config_revision=1,
+        routes=(
+            build_route_snapshot(
+                route,
+                scenario_id="agent_research",
+                candidates=(_candidate("conn-local", fingerprint="fp-1", index=0),),
+                advisor_candidate=advisor_candidate,
+            ),
+        ),
+        connections=(
+            {"connection_id": "conn-local", "context_window": 8192},
+            {"connection_id": "conn-advisor", "context_window": 128000},
+        ),
+        business_contract_versions={},
+        security_scope_version=1,
+        created_at="2026-11-18T00:00:00.000000Z",
+    )
+
+
 def _lane_provider(group: Any):
     parameters = require_lane_parameters(group, group.lanes[0].lane_ref)
 
@@ -791,6 +898,139 @@ class TestUsageAdmission:
         assert len(dao.admissions) == 1
         assert dao.admissions[0].model_attempts == 1
         assert dao.admissions[0].user_scope == "user-1"
+
+
+class TestResolveLeafDataConsentV2:
+    async def test_v2_authority_yields_per_connection_consents(self) -> None:
+        dao = _FakeDao(authority=_Authority(_advisor_binding()))
+        payload = await resolve_leaf_data_consent(_context(), dao=dao)
+
+        assert payload is not None
+        consents = payload["connection_consents"]
+        assert len(consents) == 2
+        assert consents[0]["role"] == "primary"
+        assert consents[0]["consent"]["connection_id"] == "conn-local"
+        assert "connection_consents" not in consents[0]["consent"]
+        assert consents[1]["role"] == "advisor"
+        assert consents[1]["consent"]["connection_id"] == "conn-advisor"
+        assert consents[1]["consent"]["target_fingerprint"] == "fp-advisor"
+        assert consents[1]["consent"]["connection_revision"] == 2
+        assert consents[1]["consent"]["security_revision"] == 3
+        assert consents[1]["consent"]["credential_version"] == "adv-v1"
+
+
+class TestAdvisorModelBinding:
+    async def test_v2_consent_mounts_advisor_with_pinned_snapshot(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_dispatch(monkeypatch, _advisor_snapshot())
+        dao = _FakeDao(authority=_Authority(_advisor_binding()))
+        provider = functools.partial(resolve_leaf_data_consent, dao=dao)
+
+        resolved = await resolve_agent_model_binding(_context(), data_consent_provider=provider)
+
+        # 执行器只接收主连接的 15 键上下文（装配专用表被剥离）。
+        assert resolved.binding["data_consent"]["connection_id"] == "conn-local"
+        assert "connection_consents" not in resolved.binding["data_consent"]
+        advisor = resolved.advisor
+        assert advisor is not None
+        assert advisor.binding["data_consent"]["connection_id"] == "conn-advisor"
+        assert advisor.binding["data_consent"]["target_fingerprint"] == "fp-advisor"
+        assert advisor.binding["data_operation_scope"] == resolved.binding["data_operation_scope"]
+        assert advisor.deadline == resolved.deadline
+        assert advisor.executor is resolved.executor
+        (route,) = advisor.snapshot.routes
+        (candidate,) = route["candidates"]
+        assert candidate["connection_id"] == "conn-advisor"
+        assert candidate["candidate_index"] == 0
+
+    async def test_advisor_evidence_outside_primary_sequence_mounts_advisor(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """生产形态：会诊证据不在主候选序列，仍能收窄并挂载 Advisor。"""
+        _install_dispatch(monkeypatch, _advisor_evidence_snapshot())
+        dao = _FakeDao(authority=_Authority(_advisor_binding()))
+        provider = functools.partial(resolve_leaf_data_consent, dao=dao)
+
+        resolved = await resolve_agent_model_binding(_context(), data_consent_provider=provider)
+
+        assert resolved.binding["data_consent"]["connection_id"] == "conn-local"
+        advisor = resolved.advisor
+        assert advisor is not None
+        assert advisor.binding["data_consent"]["connection_id"] == "conn-advisor"
+        (route,) = advisor.snapshot.routes
+        (candidate,) = route["candidates"]
+        assert candidate["connection_id"] == "conn-advisor"
+
+    async def test_undeclared_advisor_route_does_not_mount(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_dispatch(monkeypatch, _advisor_snapshot(declare_advisor=False))
+        dao = _FakeDao(authority=_Authority(_advisor_binding()))
+        provider = functools.partial(resolve_leaf_data_consent, dao=dao)
+
+        resolved = await resolve_agent_model_binding(_context(), data_consent_provider=provider)
+
+        assert resolved.advisor is None
+
+    async def test_v1_consent_has_no_advisor_entry(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_dispatch(monkeypatch, _advisor_snapshot())
+
+        async def _provide(_context: LeafExecutionContext) -> dict[str, Any]:
+            return _consent_payload(_binding())
+
+        resolved = await resolve_agent_model_binding(_context(), data_consent_provider=_provide)
+
+        assert resolved.advisor is None
+
+    async def test_lane_freeze_suppresses_advisor(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_dispatch(monkeypatch, _advisor_snapshot())
+        dao = _FakeDao(authority=_Authority(_advisor_binding()))
+        provider = functools.partial(resolve_leaf_data_consent, dao=dao)
+
+        resolved = await resolve_agent_model_binding(
+            _context(),
+            data_consent_provider=provider,
+            lane_freeze_provider=_lane_provider(_lane_group()),
+        )
+
+        assert resolved.advisor is None
+
+    async def test_malformed_connection_consents_fails_closed(self) -> None:
+        primary = _consent_payload(_binding())
+        malformed_primary = {**primary, "connection_id": "other-conn"}
+        payload = {**primary, "connection_consents": ({"role": "primary", "consent": malformed_primary},)}
+
+        async def _provide(_context: LeafExecutionContext) -> dict[str, Any]:
+            return payload
+
+        with pytest.raises(ValueError) as excinfo:
+            await resolve_agent_model_binding(_context(), data_consent_provider=_provide)
+        assert "primary connection_consents" in str(excinfo.value)
+
+    async def test_duplicate_connection_consents_fails_closed(self) -> None:
+        primary = _consent_payload(_binding())
+        advisor = {**primary, "connection_id": "conn-advisor"}
+        duplicate = (
+            {"role": "primary", "consent": primary},
+            {"role": "advisor", "consent": advisor},
+            {"role": "advisor", "consent": dict(advisor)},
+        )
+        payload = {**primary, "connection_consents": duplicate}
+
+        async def _provide(_context: LeafExecutionContext) -> dict[str, Any]:
+            return payload
+
+        with pytest.raises(ValueError) as excinfo:
+            await resolve_agent_model_binding(_context(), data_consent_provider=_provide)
+        assert "must be unique" in str(excinfo.value)
+
+    async def test_unknown_connection_consents_key_fails_closed(self) -> None:
+        payload = _consent_payload(_binding())
+        payload["unexpected"] = "x"
+
+        async def _provide(_context: LeafExecutionContext) -> dict[str, Any]:
+            return payload
+
+        with pytest.raises(ValueError) as excinfo:
+            await resolve_agent_model_binding(_context(), data_consent_provider=_provide)
+        assert "unexpected" in str(excinfo.value)
 
 
 class TestActualInputBinder:

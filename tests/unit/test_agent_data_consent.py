@@ -172,6 +172,58 @@ def _binding_payload(overrides: dict[str, Any] | None = None, source_selections:
     return payload
 
 
+def _advisor_authorization(**overrides: Any) -> dict[str, Any]:
+    """v2 附加连接授权条目（Advisor 会诊连接，封闭 8 键）。"""
+
+    values: dict[str, Any] = {
+        "connection_id": "synthetic-remote-advisor",
+        "connection_revision": 1,
+        "security_revision": 2,
+        "credential_version": "advisor-v1",
+        "target_fingerprint": "advisor-fp-1",
+        "purpose": "agent_research",
+        "scope_version": 1,
+        "role": "advisor",
+    }
+    values.update(overrides)
+    return values
+
+
+def _v2_binding_payload(
+    overrides: dict[str, Any] | None = None,
+    *,
+    authorizations: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """v2 绑定载荷：主连接（v1 字段）+ 附加连接授权表。"""
+
+    payload = _binding_payload()
+    payload["schema_version"] = 2
+    payload["connection_authorizations"] = [_advisor_authorization()] if authorizations is None else authorizations
+    if overrides:
+        payload.update(overrides)
+    return payload
+
+
+def _decoded_v2_binding(overrides: dict[str, Any] | None = None) -> Any:
+    return decode_data_consent_binding(_v2_binding_payload(overrides), "$")
+
+
+def _advisor_authorization_request(**overrides: Any) -> DataAttemptAuthorization:
+    """核权请求：指向附加会诊连接（字段与 _advisor_authorization 对齐）。"""
+
+    values: dict[str, Any] = {
+        "connection_id": "synthetic-remote-advisor",
+        "connection_revision": 1,
+        "security_revision": 2,
+        "credential_version": "advisor-v1",
+        "target_fingerprint": "advisor-fp-1",
+        "purpose": "agent_research",
+        "scope_version": 1,
+    }
+    values.update(overrides)
+    return _authorization(**values)
+
+
 # ---------------------------------------------------------------------------
 # AR-09 本地目标映射
 # ---------------------------------------------------------------------------
@@ -931,6 +983,130 @@ class TestEvaluateDataAttempt:
         assert evaluate_data_attempt(_decoded_binding({"expires_at": None}), _authorization(), _NOW) == (
             "expiry_unverified"
         )
+
+
+class TestDataConsentBindingV2:
+    """v2 多连接许可：附加会诊连接的独立核权字段（主连接字段不变）。"""
+
+    def test_v2_decodes_connection_authorizations(self) -> None:
+        binding = _decoded_v2_binding()
+        assert binding.schema_version == 2
+        assert len(binding.connection_authorizations) == 1
+        authorization = binding.connection_authorizations[0]
+        assert authorization.connection_id == "synthetic-remote-advisor"
+        assert authorization.credential_version == "advisor-v1"
+        assert authorization.role == "advisor"
+
+    def test_v1_encoding_remains_twenty_keys(self) -> None:
+        wire = encode_data_consent_binding(decode_data_consent_binding(_binding_payload(), "$"))
+        assert "connection_authorizations" not in wire
+        assert wire["schema_version"] == 1
+
+    def test_v2_roundtrip_preserves_identity(self) -> None:
+        binding = _decoded_v2_binding()
+        wire = encode_data_consent_binding(binding)
+        assert wire["schema_version"] == 2
+        assert len(wire["connection_authorizations"]) == 1
+        again = decode_data_consent_binding(wire, "$")
+        assert json_doc(wire) == json_doc(encode_data_consent_binding(again))
+
+    def test_v2_rejects_empty_authorizations(self) -> None:
+        _reject(
+            lambda: decode_data_consent_binding(_v2_binding_payload(authorizations=[]), "$"),
+            code="invalid_range",
+        )
+
+    def test_v2_rejects_duplicate_connection_id(self) -> None:
+        authorization = _advisor_authorization()
+        _reject(
+            lambda: decode_data_consent_binding(
+                _v2_binding_payload(authorizations=[authorization, dict(authorization)]), "$"
+            ),
+            code="duplicate_connection",
+        )
+
+    def test_v2_rejects_primary_connection_reuse(self) -> None:
+        _reject(
+            lambda: decode_data_consent_binding(
+                _v2_binding_payload(authorizations=[_advisor_authorization(connection_id="synthetic-local-A")]),
+                "$",
+            ),
+            code="identity_mismatch",
+        )
+
+    def test_v2_rejects_blank_role(self) -> None:
+        _reject(
+            lambda: decode_data_consent_binding(
+                _v2_binding_payload(authorizations=[_advisor_authorization(role="")]), "$"
+            ),
+            code="invalid_identity",
+        )
+
+    def test_v2_rejects_unknown_entry_key(self) -> None:
+        authorization = _advisor_authorization()
+        authorization["note"] = "extra"
+        _reject(
+            lambda: decode_data_consent_binding(_v2_binding_payload(authorizations=[authorization]), "$"),
+            code="unknown_field",
+        )
+
+    def test_v2_requires_schema_version_two(self) -> None:
+        _reject(
+            lambda: decode_data_consent_binding(_v2_binding_payload({"schema_version": 1}), "$"),
+            code="invalid_schema_version",
+        )
+
+    def test_v2_rejects_bad_connection_revision(self) -> None:
+        _reject(
+            lambda: decode_data_consent_binding(
+                _v2_binding_payload(authorizations=[_advisor_authorization(connection_revision=0)]), "$"
+            ),
+            code="invalid_revision",
+        )
+
+    def test_v2_rejects_negative_security_revision(self) -> None:
+        _reject(
+            lambda: decode_data_consent_binding(
+                _v2_binding_payload(authorizations=[_advisor_authorization(security_revision=-1)]), "$"
+            ),
+            code="invalid_revision",
+        )
+
+
+class TestEvaluateDataAttemptV2:
+    """v2 会诊连接逐项核权：未授权连接一律拒绝，字段不等按原 reason 码分列。"""
+
+    def test_advisor_entry_allows_matching_request(self) -> None:
+        binding = _decoded_v2_binding({"expires_at": "2030-01-01T00:00:00.000000Z"})
+        assert evaluate_data_attempt(binding, _advisor_authorization_request(), _NOW) is None
+
+    def test_primary_connection_still_allowed(self) -> None:
+        binding = _decoded_v2_binding({"expires_at": "2030-01-01T00:00:00.000000Z"})
+        assert evaluate_data_attempt(binding, _authorization(), _NOW) is None
+
+    def test_advisor_field_mismatches_denied(self) -> None:
+        binding = _decoded_v2_binding({"expires_at": "2030-01-01T00:00:00.000000Z"})
+        cases: list[tuple[DataAttemptAuthorization, str]] = [
+            (_advisor_authorization_request(purpose="stock_analysis"), "purpose_mismatch"),
+            (_advisor_authorization_request(target_fingerprint="other-fp"), "target_mismatch"),
+            (_advisor_authorization_request(scope_version=2), "scope_version_mismatch"),
+            (_advisor_authorization_request(connection_revision=2), "connection_revision_mismatch"),
+            (_advisor_authorization_request(security_revision=0), "security_revision_mismatch"),
+            (_advisor_authorization_request(credential_version=None), "credential_mismatch"),
+        ]
+        for request, expected_reason in cases:
+            assert evaluate_data_attempt(binding, request, _NOW) == expected_reason
+
+    def test_unknown_connection_denied(self) -> None:
+        binding = _decoded_v2_binding({"expires_at": "2030-01-01T00:00:00.000000Z"})
+        assert evaluate_data_attempt(binding, _authorization(connection_id="unknown-conn"), _NOW) == (
+            "connection_mismatch"
+        )
+
+    def test_revoked_v2_denies_primary_and_advisor(self) -> None:
+        binding = _decoded_v2_binding({"state": "revoked", "approver_ref": None, "valid_from": None})
+        assert evaluate_data_attempt(binding, _authorization(), _NOW) == "state_not_approved"
+        assert evaluate_data_attempt(binding, _advisor_authorization_request(), _NOW) == "state_not_approved"
 
 
 class TestDataConsentClaimCodec:

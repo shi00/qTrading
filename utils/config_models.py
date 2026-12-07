@@ -301,6 +301,19 @@ class ScenarioRouteConfig(BaseModel):
     fallback_enabled: bool = True
     route_revision: int = Field(default=1, ge=1)
     task_routes: dict[str, SentimentSubRouteConfig] = {}
+    #: 会诊连接（可选）：与主候选不同连接的独立模型，用于快慢模型会诊。
+    #: ``None`` = 不启用会诊（旧配置无该键仍可加载）；不得与任何候选重复
+    #: （同一连接无法提供「不同模型」，由 ModelManagementConfig 交叉校验）。
+    advisor_connection_id: str | None = None
+
+    @field_validator("advisor_connection_id")
+    @classmethod
+    def _validate_advisor_connection_id(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if not v.strip():
+            raise ValueError("advisor_connection_id 必须为非空连接 id 或 null")
+        return v
 
     @model_validator(mode="after")
     def _restrict_task_routes(self) -> ScenarioRouteConfig:
@@ -519,6 +532,21 @@ class ModelManagementConfig(BaseModel):
                 missing_sub = [cid for cid in sub.candidates if cid not in known]
                 if missing_sub:
                     raise ValueError(f"场景 {route.scenario_id} 子路由引用不存在的连接: {missing_sub}")
+            advisor = route.advisor_connection_id
+            if advisor is not None:
+                if advisor not in known:
+                    raise ValueError(f"场景 {route.scenario_id} 的 advisor_connection_id 引用不存在的连接: {advisor}")
+                # 会诊连接必须与所有候选不同：同一连接的模型配置相同，无法构成
+                # 「快慢模型会诊」，且会让运行期会诊快照与主候选无法区分（fail-closed）。
+                if advisor in route.candidates:
+                    raise ValueError(
+                        f"场景 {route.scenario_id} 的 advisor_connection_id 不得与 candidates 重复: {advisor}"
+                    )
+                for sub in route.task_routes.values():
+                    if advisor in sub.candidates:
+                        raise ValueError(
+                            f"场景 {route.scenario_id} 的 advisor_connection_id 不得与子路由 candidates 重复: {advisor}"
+                        )
         for grant in self.security_state.grants:
             if grant.connection_id not in known:
                 raise ValueError(f"grant {grant.grant_id} 引用不存在的连接: {grant.connection_id}")

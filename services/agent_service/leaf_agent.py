@@ -84,6 +84,7 @@ from services.agent_service.leaf_runtime import (
     LeafDeadlineUnavailableError,
     LeafExecutionContext,
     LeafModelBinding,
+    leaf_call_identity,
     require_leaf_turn_timeout,
 )
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
@@ -152,6 +153,10 @@ LEAF_RESULT_KIND: Final[str] = "explanation"
 
 #: 叶消费的设置页研究角色键：叶是「子研究角色」（默认正文 + 用户追加的唯一来源）。
 LEAF_ROLE_PROMPT_KEY: Final[str] = "sub"
+
+#: C2 会诊预算：每次叶执行至多一次会诊调用（原生 Advisor 预算）。
+# NOTE(lazy): 会诊次数以装配常量为上限. ceiling: 每次叶执行至多 1 次会诊调用. upgrade: 冻结 manifest 增加 advisor_max_uses 时改读 manifest.
+ADVISOR_MAX_USES: Final[int] = 1
 
 #: 失败码（NodeOutcome.error_code；稳定前缀 ``leaf_*``）。
 LEAF_INPUT_DIGEST_MISSING: Final[str] = "leaf_input_digest_missing"
@@ -1290,6 +1295,37 @@ async def run_leaf_agent(
         capabilities = (*capabilities, *memory_services.capabilities(facts.user_scope))
     if skill_session is not None:
         capabilities = (*capabilities, skill_session.capability)
+    # C2 快慢模型会诊：仅在冻结绑定显式给出会诊连接时挂载（独立连接 + 独立 15 键
+    # 资料上下文，执行器逐次原样 T-04 核权）；构建失败不挂载、不伪造第二个模型。
+    if binding.advisor is not None:
+        try:
+            from services.agent_service.advisor_wiring import build_advisor
+            from services.agent_service.leaf_runtime import build_gateway_model
+
+            advisor_model = build_gateway_model(
+                context,
+                binding.advisor,
+                dao=dao,
+                call_identity=f"{leaf_call_identity(context)}:advisor",
+            )
+            capabilities = (
+                *capabilities,
+                *build_advisor(
+                    binding.snapshot,
+                    scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+                    advisor_model=advisor_model,
+                    max_uses=ADVISOR_MAX_USES,
+                ),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "[LeafAgent] advisor wiring unavailable, not mounted: %s (execution=%s node=%s)",
+                type(e).__name__,
+                context.execution_id,
+                context.node.node_id,
+            )
     deps = LeafAgentDeps(
         user_scope=facts.user_scope,
         execution_id=context.execution_id,

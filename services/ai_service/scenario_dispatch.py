@@ -94,6 +94,7 @@ def build_route_snapshot(
     *,
     scenario_id: str,
     candidates: tuple[Mapping[str, Any], ...],
+    advisor_candidate: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """构造冻结路由条目：一次携带 Executor 消费的全部可执行策略字段（D13-001）。
 
@@ -139,16 +140,24 @@ def build_route_snapshot(
             f"route {scenario_id!r}: total_timeout_seconds missing or invalid "
             f"({total_timeout_seconds!r}); expected positive number"
         )
-    return _freeze_route_entry(
-        {
-            "scenario_id": scenario_id,
-            "route_revision": int(route.get("route_revision", 1)),
-            "candidates": candidates,
-            "transient_retries": retries,
-            "fallback_enabled": fallback_enabled,
-            "total_timeout_seconds": float(total_timeout_seconds),
-        }
-    )
+    entry: dict[str, Any] = {
+        "scenario_id": scenario_id,
+        "route_revision": int(route.get("route_revision", 1)),
+        "candidates": candidates,
+        "transient_retries": retries,
+        "fallback_enabled": fallback_enabled,
+        "total_timeout_seconds": float(total_timeout_seconds),
+    }
+    # C2：会诊连接由路由显式声明时随冻结条目透传（非空文本才进入执行快照；
+    # 未声明 / 空 / 非文本不伪造，advisor_wiring 解析为「不挂载」）。
+    advisor_connection_id = route.get("advisor_connection_id")
+    if isinstance(advisor_connection_id, str) and advisor_connection_id:
+        entry["advisor_connection_id"] = advisor_connection_id
+    # C2：会诊候选独立于主候选序列（不进入 Executor 的主派发顺序），仅作叶装配
+    # 收窄会诊快照的证据；未提供 / 不可用则不写入（advisor_wiring 解析为不挂载）。
+    if advisor_candidate is not None:
+        entry["advisor_candidate"] = advisor_candidate
+    return _freeze_route_entry(entry)
 
 
 def _freeze_route_entry(entry: dict[str, Any]) -> dict[str, Any]:
@@ -289,7 +298,30 @@ async def resolve_executor(scenario_id: str, *, preferred_connection_id: str | N
     # D13-001：路由条目经共享构造一次携带全部可执行策略字段（0 重试 / 禁用
     # fallback / 总时限），缺失或非法显式 RoutePolicyIncompleteError——
     # 不得省略后让 Executor 静默回退构造默认（策略丢失仍报成功，R21）。
-    route_snapshot = build_route_snapshot(route, scenario_id=scenario_id, candidates=candidates)
+    # C2 会诊候选：独立于主候选序列（配置亦禁止会诊连接与主候选重复），仅作为
+    # 叶装配收窄会诊快照的证据；连接缺失 / 未启用 → 不提供（advisor 不挂载）。
+    advisor_connection_id = route.get("advisor_connection_id")
+    advisor_candidate: dict[str, Any] | None = None
+    if (
+        isinstance(advisor_connection_id, str)
+        and advisor_connection_id
+        and enabled_by_connection.get(advisor_connection_id, False)
+    ):
+        advisor_candidate = {
+            "candidate_index": 0,
+            "task_id": scenario_id,
+            "connection_id": advisor_connection_id,
+            "budget_limit_cny": budget_limit_cny,
+            "budget_policy_snapshot": budget_policy_snapshot,
+            "target_fingerprint": connection_targets.get(advisor_connection_id),
+            "purpose": scenario_id,
+        }
+    route_snapshot = build_route_snapshot(
+        route,
+        scenario_id=scenario_id,
+        candidates=candidates,
+        advisor_candidate=advisor_candidate,
+    )
     snapshot = ExecutionSnapshot(
         snapshot_id=mm_snapshot.snapshot_id,
         run_id=None,

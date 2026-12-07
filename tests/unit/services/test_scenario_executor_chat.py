@@ -1302,6 +1302,43 @@ class TestChatDataConsentGate:
         assert adapter.invoke_calls == []
 
     @pytest.mark.asyncio
+    async def test_advisor_consent_payload_only_matches_advisor_candidate(self):
+        """C2：会诊连接独立 15 键上下文只放行会诊候选；主许可不得借道会诊候选。"""
+        advisor_candidate = dict(_candidate(0, "conn-advisor"), target_fingerprint="fp-advisor")
+        connections = (_remote_conn("conn-advisor"),)
+
+        adapter = _ScriptedChatAdapter([((), None, _chat_ok_response())])
+        executor = _executor(adapter, _recorder_mock())
+        executor._config_service.authorize_data_attempt = AsyncMock(
+            return_value=_data_receipt(DataAttemptOutcome.ALLOW)
+        )
+        advisor_consent = _data_consent(connection_id="conn-advisor", target_fingerprint="fp-advisor")
+
+        success = await executor.execute_chat_turn(
+            _chat_request(),
+            _snapshot((advisor_candidate,), connections),
+            binding=_binding(data_consent=advisor_consent),
+        )
+
+        assert success.status == "succeeded"
+        assert len(adapter.invoke_calls) == 1
+
+        mismatch_adapter = _ScriptedChatAdapter([((), None, _chat_ok_response())])
+        mismatch_executor = _executor(mismatch_adapter, _recorder_mock())
+        mismatch_executor._config_service.authorize_data_attempt = AsyncMock(
+            return_value=_data_receipt(DataAttemptOutcome.ALLOW)
+        )
+        mismatch = await mismatch_executor.execute_chat_turn(
+            _chat_request(),
+            _snapshot((advisor_candidate,), connections),
+            binding=_binding(data_consent=_data_consent()),
+        )
+
+        assert mismatch.status == "failed"
+        assert mismatch.error_code == "consent_target_mismatch"
+        assert mismatch_adapter.invoke_calls == []
+
+    @pytest.mark.asyncio
     async def test_pre_begin_failure_does_not_insert_attempt_row(self):
         """T-04：严格路径未 begin 的失败只转换预留（settled），不得由结算补写
         attempt 行（``insert_if_missing=False``）。"""
