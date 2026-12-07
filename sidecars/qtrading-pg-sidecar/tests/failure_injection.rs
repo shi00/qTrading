@@ -432,7 +432,7 @@ fn test_inject_31_setup_extraction_interruption() {
         .parent()
         .unwrap()
         .join(format!("install.tmp-{}", 999999));
-    let tmp_version = tmp_residual.join("16.15.0");
+    let tmp_version = tmp_residual.join("16.16.0");
     std::fs::create_dir_all(&tmp_version).unwrap();
     std::fs::write(tmp_version.join(".setup-owned"), b"owned\n").unwrap();
     std::fs::write(tmp_residual.join("junk"), b"x").unwrap();

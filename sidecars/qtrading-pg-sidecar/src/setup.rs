@@ -55,7 +55,7 @@ const BLOCK_BEGIN: &str =
     "# >>> qtrading-pg-sidecar managed block (do not edit between markers) >>>";
 const BLOCK_END: &str = "# <<< qtrading-pg-sidecar managed block <<<";
 
-/// bundled PostgreSQL 主版本（build.rs 注入，如 "16.15.0" → 16）。
+/// bundled PostgreSQL 主版本（build.rs 注入，如 "16.16.0" → 16）。
 pub fn bundled_pg_major() -> Option<u32> {
     env!("SIDECAR_POSTGRES_VERSION")
         .split('.')
@@ -810,9 +810,9 @@ mod tests {
 
     #[test]
     fn bundled_major_parses() {
-        // build.rs 注入 "16.15.0"（.cargo/config.toml POSTGRESQL_VERSION="=16.15.0"）
+        // build.rs 注入 "16.16.0"（.cargo/config.toml POSTGRESQL_VERSION="=16.16.0"）
         assert_eq!(bundled_pg_major(), Some(16));
-        assert_eq!(bundled_pg_version(), "16.15.0");
+        assert_eq!(bundled_pg_version(), "16.16.0");
     }
 
     #[test]
@@ -944,8 +944,8 @@ mod tests {
         std::fs::create_dir_all(&install).unwrap();
 
         let owned = root.join("install.tmp-111");
-        std::fs::create_dir_all(owned.join("16.15.0")).unwrap();
-        std::fs::write(owned.join("16.15.0").join(SETUP_OWNED_MARKER), b"owned\n").unwrap();
+        std::fs::create_dir_all(owned.join("16.16.0")).unwrap();
+        std::fs::write(owned.join("16.16.0").join(SETUP_OWNED_MARKER), b"owned\n").unwrap();
         std::fs::write(owned.join("junk"), b"x").unwrap();
 
         let empty = root.join("install.tmp-222");

@@ -274,7 +274,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16.14
+        image: postgres:16.16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ${{ env.CI_PG_PASSWORD }}
@@ -383,7 +383,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16.14
+        image: postgres:16.16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ${{ env.CI_PG_PASSWORD }}
@@ -587,7 +587,7 @@ jobs:
 
     services:
       postgres:
-        image: postgres:16.14
+        image: postgres:16.16
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: ${{ env.CI_PG_PASSWORD }}
