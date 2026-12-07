@@ -6,6 +6,7 @@ import asyncio
 import importlib
 from collections.abc import Iterator
 from decimal import Decimal
+from inspect import signature
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import MagicMock, patch
@@ -1784,3 +1785,91 @@ class TestBudgetRefreshDebounce:
 
         with patch.object(panel_mod, "_get_page", return_value=None):
             assert panel_mod._schedule_budget_refresh(lambda: None) is None
+
+
+def test_panel_with_slices_wires_high_frequency_subtrees() -> None:
+    from flet.components.component import Component
+
+    from tests.unit.ui.component_renderer import make_component, render_once
+    from ui.viewmodels.research_observer_slices import ResearchObserverSlices
+    from ui.views.research_observer_panel import ResearchObserverPanel
+
+    state = ResearchObserverState(available=True, composer_available=True, session_id="s1")
+    required = {
+        name: (lambda *_args, **_kwargs: None)
+        for name, parameter in signature(ResearchObserverPanel).parameters.items()
+        if parameter.default is parameter.empty and name not in {"state", "slices"}
+    }
+    component = make_component(
+        ResearchObserverPanel,
+        **required,
+        state=state,
+        slices=ResearchObserverSlices(state),
+    )
+
+    rendered = render_once(component)
+
+    def _components(root: Any) -> list[Any]:
+        found: list[Any] = []
+        if isinstance(root, Component):
+            return [root]
+        if isinstance(root, list | tuple):
+            for item in root:
+                found.extend(_components(item))
+            return found
+        if isinstance(root, ft.Control):
+            for attr in ("content", "controls", "leading", "trailing"):
+                value = getattr(root, attr, None)
+                if value is not None:
+                    found.extend(_components(value))
+        return found
+
+    children = _components(rendered)
+    names = [getattr(child.fn, "__name__", "") for child in children]
+    assert "ComposerSliceSection" in names, f"composer 切片子树缺失: {names!r}"
+    assert "StreamSliceSection" in names, f"流式切片子树缺失: {names!r}"
+
+
+def test_top_bar_with_slices_uses_usage_slice() -> None:
+    from flet.components.component import Component
+
+    from tests.unit.ui.component_renderer import make_component, render_once
+    from ui.viewmodels.research_observer_slices import ResearchObserverSlices
+    from ui.views.research_observer_panel import _build_top_bar
+
+    state = ResearchObserverState(available=True, session_id="s1")
+    slices = ResearchObserverSlices(state)
+
+    container = render_once(
+        make_component(
+            lambda: _build_top_bar(
+                state,
+                on_open_session=_noop_text,
+                on_refresh=_noop,
+                on_close=_noop,
+                progress_expanded=True,
+                on_toggle_progress=_noop,
+                slices=slices,
+            )
+        )
+    )
+
+    def _components(root: Any) -> list[Any]:
+        if isinstance(root, Component):
+            return [root]
+        if isinstance(root, list | tuple):
+            found: list[Any] = []
+            for item in root:
+                found.extend(_components(item))
+            return found
+        if isinstance(root, ft.Control):
+            found = []
+            for attr in ("content", "controls", "leading", "trailing"):
+                value = getattr(root, attr, None)
+                if value is not None:
+                    found.extend(_components(value))
+            return found
+        return []
+
+    names = [getattr(child.fn, "__name__", "") for child in _components(container)]
+    assert "UsageSliceSection" in names

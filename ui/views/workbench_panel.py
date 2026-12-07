@@ -28,12 +28,19 @@ from ui.viewmodels.research_workbench_view_model import (
     PERSPECTIVE_ORDER,
     PERSPECTIVE_OVERVIEW,
     PERSPECTIVE_TITLE_KEYS,
+    QUERY_CANDIDATES_TITLE_KEY,
+    QUERY_COMMAND_UNKNOWN,
     VALUE_MISSING_KEY,
+    QueryCandidate,
+    QueryPalette,
     ResearchWorkbenchState,
     WorkbenchFact,
     WorkbenchPerspectiveView,
+    WorkbenchQuery,
     WorkbenchRow,
     build_perspective_view,
+    build_query_palette,
+    parse_workbench_query,
 )
 from ui.views.workbench_command_menu import build_command_reference_menu
 
@@ -50,6 +57,70 @@ def _noop_id(_row_id: str | None) -> None:
 
 def _noop() -> None:
     return None
+
+
+def _noop_candidate(_candidate: QueryCandidate) -> None:
+    return None
+
+
+def _palette_hint_text(query: WorkbenchQuery, palette: QueryPalette) -> str | None:
+    """候选项提示文案（未知指令带原 token；其余为静态 key）。"""
+
+    if palette.hint_key is None:
+        return None
+    if query.command == QUERY_COMMAND_UNKNOWN and query.unknown_token:
+        return I18n.get(palette.hint_key).format(command=query.unknown_token)
+    return I18n.get(palette.hint_key)
+
+
+def build_query_palette_section(
+    query: WorkbenchQuery,
+    palette: QueryPalette,
+    *,
+    on_select: Callable[[QueryCandidate], None],
+) -> ft.Control | None:
+    """指令补全面板：候选按钮 + 显式提示；普通文本查询不渲染面板。"""
+
+    if query.command is None:
+        return None
+    blocks: list[ft.Control] = []
+    hint = _palette_hint_text(query, palette)
+    if palette.candidates:
+        blocks.append(
+            ft.Text(
+                I18n.get(QUERY_CANDIDATES_TITLE_KEY),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+        blocks.extend(
+            ft.TextButton(
+                content=ft.Column(
+                    [
+                        ft.Text(candidate.label, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.TEXT_PRIMARY),
+                        *(
+                            [
+                                ft.Text(
+                                    candidate.subtitle,
+                                    size=AppStyles.FONT_SIZE_CAPTION,
+                                    color=AppColors.TEXT_HINT,
+                                )
+                            ]
+                            if candidate.subtitle
+                            else []
+                        ),
+                    ],
+                    spacing=2,
+                ),
+                on_click=safe_on_click(lambda _e, item=candidate: on_select(item)),
+            )
+            for candidate in palette.candidates
+        )
+    if hint is not None:
+        blocks.append(ft.Text(hint, size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_HINT))
+    if not blocks:
+        return None
+    return ft.Column(blocks, spacing=AppStyles.SPACING_XS)
 
 
 def _fact_value_text(fact: WorkbenchFact) -> str:
@@ -170,12 +241,16 @@ def build_workbench_body(
     on_reference: Callable[[], None] = _noop,
     on_skill: Callable[[], None] = _noop,
     on_mcp: Callable[[], None] = _noop,
+    on_query_candidate: Callable[[QueryCandidate], None] = _noop_candidate,
 ) -> ft.Control:
     """工作台主体（可测试的纯构造，不含 hooks）。"""
+    query = parse_workbench_query(workbench_state.overview_query)
     view = build_perspective_view(
         state,
         workbench_state.perspective,
         selected_id=workbench_state.evidence_selected_id,
+        query=query,
+        reference=workbench_state.query_reference,
     )
     blocks: list[ft.Control] = [build_perspective_tabs(workbench_state.perspective, on_perspective=on_perspective)]
 
@@ -202,6 +277,10 @@ def build_workbench_body(
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
         blocks.append(query_row)
+        palette = build_query_palette(state, query)
+        palette_section = build_query_palette_section(query, palette, on_select=on_query_candidate)
+        if palette_section is not None:
+            blocks.append(palette_section)
 
     blocks.append(build_perspective_content(view, on_select_evidence=on_select_evidence))
     return ft.Column(blocks, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO, expand=True)
@@ -221,6 +300,7 @@ def WorkbenchPanel(
     on_reference: Callable[[], None] = _noop,
     on_skill: Callable[[], None] = _noop,
     on_mcp: Callable[[], None] = _noop,
+    on_query_candidate: Callable[[QueryCandidate], None] = _noop_candidate,
 ) -> ft.Container:
     """非模态研究工作台外壳（标题 / 关闭 / 四视角主体）。"""
     # --- 主题订阅（Layer-2 业务色随主题切换自动重渲染）---
@@ -253,6 +333,7 @@ def WorkbenchPanel(
         on_reference=on_reference,
         on_skill=on_skill,
         on_mcp=on_mcp,
+        on_query_candidate=on_query_candidate,
     )
     return ft.Container(
         content=ft.Column([header, ft.Divider(height=1, color=AppColors.BORDER), body], spacing=AppStyles.SPACING_SM),
