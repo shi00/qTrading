@@ -60,7 +60,7 @@ dependencies = [
     "keyring>=25.7.0",
     "cryptography>=50.0.2",  # Security: CVE-2026-69247 (PKCS#7 Bleichenbacher oracle) fixed in 50.0.0 -> 50.0.1
     "readerwriterlock>=1.0.10",
-    "filelock>=4.2.4",  # S1 统一模型管理：配置文件跨进程锁（§5.1）; Security: CVE-2026-112940/112913/112907 fixed in 4.2.1
+    "filelock>=4.3.0",  # S1 统一模型管理：配置文件跨进程锁（§5.1）; Security: CVE-2026-112940/112913/112907 fixed in 4.2.1；CVE-2026-144335（fork 后锁状态未重置）与 CVE-2026-144405（sticky 目录锁文件被替换导致双持有）fixed in 4.3.0/4.2.12，取 4.3.0 覆盖两者
     "cachetools>=7.2.6",
     "pydantic>=2.14.1,!=2.14.4",  # 2.14.4 在 PyPI 已标弃用/异常，显式排除（PR-1A 传递升级复核）
     "aiohttp>=3.14.5",  # Security: CVE-2026-111064/GHSA-2g87-pp6c-29x5/CVE-2026-111063 fixed in 3.14.4
