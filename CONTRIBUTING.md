@@ -137,9 +137,11 @@
 ## 前置要求
 
 - Python 3.13+
-- PostgreSQL 16.16.0+（外置模式需要；内置模式自带 16.16.0 无需安装）
+- PostgreSQL 16+（外置模式需要；内置模式自带 sidecar，精确版本以 [`pyproject.toml`](./pyproject.toml) 的 `[tool.qtrading.sidecar].postgresql_version` 为准，无需安装）
 - Git
 - [uv](https://docs.astral.sh/uv/getting-started/installation/) (依赖管理工具)
+
+> 升级内置 PostgreSQL：只需修改 `pyproject.toml` → `[tool.qtrading.sidecar].postgresql_version`；`.cargo/config.toml` 由 `scripts/verify_versions.py --fix` 同步生成，CI 镜像与文档由同一门禁校验。
 
 ## 安装步骤
 
@@ -427,7 +429,7 @@ CLAUDE.md §1.2 保留的「最小实现」硬规则，其完整方法论为 6 �
 |------|---------|
 | **UI 框架** | Flet V1（版本见 [`pyproject.toml`](./pyproject.toml)，含 `flet` / `flet-desktop` / `flet-charts` / `flet-code-editor` / `flet-mcp` 五包；Flet V1 已稳定发布，Flutter 驱动桌面应用，dataclass 控件 + 单线程 async UI 模型） |
 | **计算引擎** | Polars (策略层向量化) + Pandas (DAO 层 / 数据同步层) |
-| **数据库** | PostgreSQL 16.16.0 + SQLAlchemy 2.0 (asyncpg) |
+| **数据库** | PostgreSQL 16 + SQLAlchemy 2.0 (asyncpg) |
 | **数据迁移** | Alembic (自动检测、幂等迁移、CI 强制验证 upgrade → check → downgrade → upgrade) |
 | **AI 推理** | LiteLLM (多家云端供应商统一网关) / llama-cpp-python (本地 GGUF) |
 | **数据源** | Tushare Pro (核心) + Akshare (补充) |

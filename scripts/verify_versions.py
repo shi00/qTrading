@@ -21,8 +21,12 @@ Checks:
    显式失败），供发行流水线在编译与 Release 创建前独立校验
    tag 数值；不检查远端 tag 指针（commit 归属由 release-windows 的 tag lock 负责），
    不得以「远端 tag 指向本提交」替代数值检查。
+10. PostgreSQL 版本单一权威（版本字面量收敛）：pyproject.toml
+    [tool.qtrading.sidecar].postgresql_version 为唯一手改点；.cargo/config.toml
+    POSTGRESQL_VERSION 必须由其生成（--fix 同步）；CI service 镜像只写大版本
+    ``postgres:<major>``（该字段不支持表达式）；目标文档不得出现补丁版本字面量。
 
-（原 Check 1 installer.iss / Check 10 AGENTS.md「对应版本」/ Check 11 harness.toml [project].version
+（原 installer.iss 检查 / 原 AGENTS.md「对应版本」检查 / 原 harness.toml [project].version 检查
 已随「版本字面量收敛」移除：版本唯一正本为 pyproject.toml [project].version，文档与工具配置
 不再携带产品版本字面量，故无副本可校验。installer.iss 的本地兜底默认值改为 0.0.0-local，
 发布构建始终经 ``/DMyAppVersion`` 注入 tag 版本。）
@@ -68,6 +72,9 @@ SECURITY_PATH = ROOT / "SECURITY.md"
 CLAUDE_PATH = ROOT / "CLAUDE.md"
 SIDECAR_CARGO_PATH = ROOT / "sidecars" / "qtrading-pg-sidecar" / "Cargo.toml"
 SIDECAR_PROTOCOL_PATH = ROOT / "sidecars" / "qtrading-pg-sidecar" / "src" / "protocol.rs"
+# .cargo/config.toml 的 POSTGRESQL_VERSION 为 pyproject 单一权威的生成镜像（Check 10）
+CARGO_CONFIG_PATH = ROOT / "sidecars" / "qtrading-pg-sidecar" / ".cargo" / "config.toml"
+FLET_NIGHTLY_WORKFLOW_PATH = ROOT / ".github" / "workflows" / "flet-nightly.yml"
 
 STALE_REPO_URL = "louis2sin/AStockScreener"
 EXPECTED_REPO_URL = "shi00/qTrading"
@@ -549,6 +556,120 @@ def _get_cargo_postgresql_embedded_version() -> str:
     return raw.lstrip("=").strip()
 
 
+def get_cargo_config_pg_version(path: Path | None = None) -> str:
+    """读取 .cargo/config.toml [env].POSTGRESQL_VERSION（剥离 ``=`` pin 前缀）。
+
+    该值是 pyproject.toml [tool.qtrading.sidecar].postgresql_version 的生成镜像，
+    缺失/空串/错型时显式失败（缺失不等于相等，不得静默跳过）。
+    """
+    target = path if path is not None else CARGO_CONFIG_PATH
+    with open(target, "rb") as f:
+        cfg = tomllib.load(f)
+    raw = cfg.get("env", {}).get("POSTGRESQL_VERSION")
+    if not isinstance(raw, str) or not raw:
+        raise ValueError(f"{target} [env].POSTGRESQL_VERSION missing or not a non-empty string (got {raw!r})")
+    return raw.lstrip("=").strip()
+
+
+def sync_cargo_config_pg_version(authority: str, path: Path | None = None) -> bool:
+    """把 .cargo/config.toml 的 POSTGRESQL_VERSION 重写为权威值（``=<version>``）。
+
+    返回是否发生改动；未找到该行时抛 ValueError（不追加、不猜测）。
+    """
+    target = path if path is not None else CARGO_CONFIG_PATH
+    content = target.read_text(encoding="utf-8")
+    pattern = re.compile(r"(?m)^POSTGRESQL_VERSION\s*=\s*\"[^\"]*\"")
+    if not pattern.search(content):
+        raise ValueError(f"{target} 中未找到 POSTGRESQL_VERSION 行，无法同步")
+    updated = pattern.sub(f'POSTGRESQL_VERSION = "={authority}"', content, count=1)
+    if updated == content:
+        return False
+    target.write_text(updated, encoding="utf-8")
+    return True
+
+
+def _pg_version_doc_paths() -> tuple[Path, ...]:
+    """Check 10c 扫描的文档集合（历史记录类文档如 SECURITY.md / debt 不在此列）。"""
+    return (
+        README_PATH,
+        CONTRIBUTING_PATH,
+        ROOT / "docs" / "guides" / "testing.md",
+        *sorted((ROOT / "man").glob("*.md")),
+    )
+
+
+def check_postgresql_single_source(
+    *,
+    cargo_config_path: Path | None = None,
+    ci_workflow_paths: tuple[Path, ...] | None = None,
+    doc_paths: tuple[Path, ...] | None = None,
+) -> list[str]:
+    """Check 10: PostgreSQL 版本单一权威（版本字面量收敛，ADR-0017 同类）。
+
+    - pyproject.toml [tool.qtrading.sidecar].postgresql_version 为唯一手改点；
+    - .cargo/config.toml POSTGRESQL_VERSION 必须等于该权威（生成镜像）；
+    - CI service 镜像必须写浮动大版本 ``postgres:<major>``，禁止次/补丁版本
+      （``services.<id>.image`` 不支持表达式，工作流内无法引用变量）；
+    - 目标文档不得出现 ``PostgreSQL <major>.x.y`` 补丁版本字面量。
+    """
+    errors: list[str] = []
+    try:
+        sidecar_cfg = get_pyproject_sidecar_config()
+    except (KeyError, OSError, tomllib.TOMLDecodeError) as exc:
+        return [f"无法读取 pyproject.toml [tool.qtrading.sidecar].postgresql_version: {exc}"]
+    if not isinstance(sidecar_cfg, dict):
+        return ["pyproject.toml [tool.qtrading.sidecar] 必须为 TOML table（dict）"]
+    authority = sidecar_cfg.get("postgresql_version")
+    if not isinstance(authority, str) or not authority:
+        return ["pyproject.toml [tool.qtrading.sidecar].postgresql_version 必须为非空字符串"]
+
+    # 10a: cargo config 生成镜像 == 权威
+    try:
+        cargo_ver = get_cargo_config_pg_version(cargo_config_path)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        errors.append(f"无法读取 .cargo/config.toml 的 POSTGRESQL_VERSION: {exc}")
+    else:
+        if cargo_ver != authority:
+            errors.append(
+                f".cargo/config.toml POSTGRESQL_VERSION '{cargo_ver}' != "
+                f"pyproject.toml postgresql_version '{authority}'；"
+                "运行 `python scripts/verify_versions.py --fix` 同步"
+            )
+
+    major = authority.split(".", 1)[0]
+
+    # 10b: CI service 镜像浮动大版本且与权威一致
+    workflows = ci_workflow_paths if ci_workflow_paths is not None else (CI_WORKFLOW_PATH, FLET_NIGHTLY_WORKFLOW_PATH)
+    for wf in workflows:
+        if not wf.exists():
+            errors.append(f"CI 工作流不存在: {wf}（fail-closed）")
+            continue
+        for lineno, line in enumerate(wf.read_text(encoding="utf-8").splitlines(), start=1):
+            m = re.match(r"\s*image:\s*postgres:(\S+)\s*$", line)
+            if not m:
+                continue
+            tag = m.group(1)
+            if tag != major:
+                errors.append(
+                    f"{wf.name}:{lineno} postgres 镜像 tag '{tag}' 应浮动次版本（postgres:{major}），"
+                    "避免每次次版本安全升级改多处 CI"
+                )
+
+    # 10c: 文档禁止补丁版本字面量
+    literal_re = re.compile(rf"PostgreSQL\s+{re.escape(major)}\.\d+\.\d+")
+    for doc in doc_paths if doc_paths is not None else _pg_version_doc_paths():
+        if not doc.exists():
+            errors.append(f"文档不存在: {doc}（fail-closed）")
+            continue
+        for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+            if literal_re.search(line):
+                errors.append(
+                    f"{doc.name}:{lineno} 出现 PostgreSQL 补丁版本字面量；"
+                    f"请改为 PostgreSQL {major}+ 或引用 pyproject.toml 单一权威"
+                )
+    return errors
+
+
 def check_release_tag_version(tag: str) -> list[str]:
     """Check 9: 发行 tag 的版本数值必须等于产品正本（D22-001）。
 
@@ -668,6 +789,18 @@ def main() -> None:
                 f".release-please-manifest.json version '{manifest_ver}' != pyproject.toml version '{pyproject_ver}'"
             )
 
+    # Check 10 前置（--fix）：pyproject 为 PostgreSQL 版本唯一权威，同步 .cargo/config.toml 镜像
+    if fix_mode:
+        try:
+            sidecar_cfg = get_pyproject_sidecar_config()
+            cargo_authority = sidecar_cfg.get("postgresql_version") if isinstance(sidecar_cfg, dict) else None
+            if isinstance(cargo_authority, str) and cargo_authority and sync_cargo_config_pg_version(cargo_authority):
+                print(f"Auto-fixing .cargo/config.toml: POSTGRESQL_VERSION -> ={cargo_authority}")
+                fixed_any = True
+        except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+            # 读取/同步失败交由 Check 10 报告，此处不吞掉
+            print(f"WARNING: 无法同步 .cargo/config.toml: {exc}", file=sys.stderr)
+
     # Check 3: Repo URL consistency
     errors.extend(check_repo_url_consistency())
 
@@ -685,6 +818,9 @@ def main() -> None:
 
     # Check 8: Sidecar 版本一致性（pg_plan §15.5 AI-12）
     errors.extend(check_sidecar_version_consistency(sidecar_binary))
+
+    # Check 10: PostgreSQL 版本单一权威（pyproject → .cargo/config.toml / CI / 文档）
+    errors.extend(check_postgresql_single_source())
 
     if fixed_any:
         print("Auto-fixed version mismatches. Please stage the changes and try committing again.")
@@ -714,6 +850,7 @@ def main() -> None:
                 f"  sidecar:        Cargo.toml={sidecar_cargo_ver} / "
                 f"protocol={sidecar_protocol_ver} / pg={sidecar_pg_ver}"
             )
+            print(f"  postgresql:     {sidecar_pg_ver} (pyproject.toml 单一权威；.cargo/config.toml 已同步)")
             if sidecar_binary is not None:
                 print(f"  sidecar binary: {sidecar_binary} (4-way check passed)")
         except Exception:

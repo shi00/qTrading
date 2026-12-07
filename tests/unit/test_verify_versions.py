@@ -39,6 +39,13 @@ def setup_test_files(
         'pub const PROTOCOL_VERSION: &str = "v1";\n',
         encoding="utf-8",
     )
+    # .cargo/config.toml 为 pyproject PostgreSQL 版本的生成镜像（Check 10）
+    cargo_cfg_dir = sidecar_dir / ".cargo"
+    cargo_cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cargo_cfg_dir / "config.toml").write_text(
+        '[env]\nPOSTGRESQL_VERSION = "=16.14.0"\n',
+        encoding="utf-8",
+    )
 
     pkg_json = tmp_path / "package.json"
     pkg_json.write_text(f'{{"devDependencies": {{"pyright": "{pkg_pyright}"}}}}', encoding="utf-8")
@@ -112,6 +119,7 @@ def _patch_all_paths(
         patch("verify_versions.REQUIREMENTS_DEV_PATH", requirements_dev),
         patch("verify_versions.SIDECAR_CARGO_PATH", sidecar_dir / "Cargo.toml"),
         patch("verify_versions.SIDECAR_PROTOCOL_PATH", sidecar_dir / "src" / "protocol.rs"),
+        patch("verify_versions.CARGO_CONFIG_PATH", sidecar_dir / ".cargo" / "config.toml"),
     ]
 
 
@@ -952,3 +960,92 @@ def test_document_checks_fail_closed_without_docs_markdown(tmp_path):
         verify_versions.check_empty_markdown_links()
 
     assert "docs_markdown" in str(exc_info.value)
+
+
+class TestPostgresqlSingleSource:
+    """Check 10：PostgreSQL 版本单一权威（pyproject → cargo config / CI / 文档）。"""
+
+    _PYPROJECT = (
+        '[project]\nname = "AStockScreener"\nversion = "0.9.0"\n\n'
+        '[tool.qtrading.sidecar]\nversion = "0.1.0"\nprotocol_version = "v1"\n'
+        'postgresql_version = "16.16.0"\ncrate_version = "0.21.0"\n'
+    )
+
+    def _setup(self, tmp_path, monkeypatch):
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text(self._PYPROJECT, encoding="utf-8")
+        monkeypatch.setattr("verify_versions.PYPROJECT_PATH", pyproject)
+
+    @staticmethod
+    def _cargo(tmp_path, raw_value: str):
+        cfg = tmp_path / ".cargo" / "config.toml"
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(f'[env]\nPOSTGRESQL_VERSION = "{raw_value}"\n', encoding="utf-8")
+        return cfg
+
+    def _run(
+        self,
+        tmp_path,
+        monkeypatch,
+        *,
+        cargo_value="=16.16.0",
+        ci_text="        image: postgres:16\n",
+        doc_text="PostgreSQL 16+\n",
+    ):
+        self._setup(tmp_path, monkeypatch)
+        cargo = self._cargo(tmp_path, cargo_value)
+        ci = tmp_path / "ci_cd.yml"
+        ci.write_text(ci_text, encoding="utf-8")
+        doc = tmp_path / "README.md"
+        doc.write_text(doc_text, encoding="utf-8")
+        return verify_versions.check_postgresql_single_source(
+            cargo_config_path=cargo,
+            ci_workflow_paths=(ci,),
+            doc_paths=(doc,),
+        )
+
+    def test_in_sync_no_errors(self, tmp_path, monkeypatch):
+        assert self._run(tmp_path, monkeypatch) == []
+
+    def test_cargo_mirror_mismatch(self, tmp_path, monkeypatch):
+        errors = self._run(tmp_path, monkeypatch, cargo_value="=16.15.0")
+        assert any("POSTGRESQL_VERSION '16.15.0'" in e and "16.16.0" in e for e in errors)
+
+    def test_cargo_config_missing_fails_closed(self, tmp_path, monkeypatch):
+        self._setup(tmp_path, monkeypatch)
+        ci = tmp_path / "ci_cd.yml"
+        ci.write_text("        image: postgres:16\n", encoding="utf-8")
+        errors = verify_versions.check_postgresql_single_source(
+            cargo_config_path=tmp_path / "absent" / "config.toml",
+            ci_workflow_paths=(ci,),
+            doc_paths=(),
+        )
+        assert any("无法读取 .cargo/config.toml" in e for e in errors)
+
+    def test_ci_exact_patch_tag_rejected(self, tmp_path, monkeypatch):
+        errors = self._run(tmp_path, monkeypatch, ci_text="        image: postgres:16.16\n")
+        assert any("应浮动次版本（postgres:16）" in e for e in errors)
+
+    def test_ci_major_mismatch_rejected(self, tmp_path, monkeypatch):
+        errors = self._run(tmp_path, monkeypatch, ci_text="        image: postgres:17\n")
+        assert any("应浮动次版本（postgres:16）" in e for e in errors)
+
+    def test_doc_patch_literal_rejected(self, tmp_path, monkeypatch):
+        errors = self._run(tmp_path, monkeypatch, doc_text="PostgreSQL 16.16.0+ required\n")
+        assert any("补丁版本字面量" in e for e in errors)
+
+    def test_sync_rewrites_and_is_idempotent(self, tmp_path):
+        cfg = self._cargo(tmp_path, "=16.15.0")
+        assert verify_versions.sync_cargo_config_pg_version("16.16.0", cfg) is True
+        assert 'POSTGRESQL_VERSION = "=16.16.0"' in cfg.read_text(encoding="utf-8")
+        assert verify_versions.sync_cargo_config_pg_version("16.16.0", cfg) is False
+
+    def test_sync_missing_line_raises(self, tmp_path):
+        cfg = tmp_path / "config.toml"
+        cfg.write_text("[env]\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="未找到 POSTGRESQL_VERSION"):
+            verify_versions.sync_cargo_config_pg_version("16.16.0", cfg)
+
+    def test_get_cargo_config_pg_version_strips_pin(self, tmp_path):
+        cfg = self._cargo(tmp_path, "=16.16.0")
+        assert verify_versions.get_cargo_config_pg_version(cfg) == "16.16.0"

@@ -1,7 +1,10 @@
-# 构建期环境变量: postgresql_embedded bundled feature 在 build.rs 读取
+# 构建期环境变量: postgresql_embedded bundled feature 在 build.rs 读取，
 # POSTGRESQL_VERSION 决定打包进二进制的 PostgreSQL 归档版本。
-# 与 pg_plan §7.1 POSTGRESQL_VERSION 单一权威保持一致（本轮 16.15.0 → 16.16.0，
-# 修复 CVE-2026-6460）；pyproject.toml 侧版本声明在 Phase 2（三方校验）补齐。
+#
+# 单一权威：pyproject.toml [tool.qtrading.sidecar].postgresql_version。
+# 本文件的值由该权威生成 —— 升级 PostgreSQL 只修改 pyproject.toml 一处，然后运行
+# `python scripts/verify_versions.py --fix`（pre-commit 的 Verify and Fix Versions
+# 会自动执行）。build.rs 在构建期校验二者一致，不一致直接失败，避免静默打包旧归档。
 [env]
 # 精确 pin（等号前缀）：caret 语义会解析为 16 系列最新归档，
 # 见 pg_plan §7.1 "POSTGRESQL_VERSION 语义陷阱"。

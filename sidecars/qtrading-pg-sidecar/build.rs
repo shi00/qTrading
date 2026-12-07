@@ -3,7 +3,8 @@
 //! 通过 `cargo:rustc-env` 注入，代码侧用 `env!`/`option_env!` 消费：
 //! - SIDECAR_TARGET / SIDECAR_PROFILE / SIDECAR_BUILD_TIME_UNIX / SIDECAR_BUILD_TIME_UTC
 //! - SIDECAR_GIT_SHA（CI 经 SIDECAR_GIT_SHA 注入；本地回退 `git rev-parse`，失败为 "unknown"）
-//! - SIDECAR_POSTGRES_VERSION（.cargo/config.toml [env] POSTGRESQL_VERSION，精确 pin `=16.16.0`）
+//! - SIDECAR_POSTGRES_VERSION（.cargo/config.toml [env] POSTGRESQL_VERSION，精确 pin；
+//!   该值由 pyproject.toml [tool.qtrading.sidecar].postgresql_version 生成，本脚本构建期校验）
 //! - SIDECAR_CRATE_VERSION（postgresql_embedded 版本，解析 Cargo.lock）
 //! - SIDECAR_RUSTC_VERSION
 
@@ -36,17 +37,63 @@ fn main() {
     println!("cargo:rustc-env=SIDECAR_GIT_SHA={git_sha}");
 
     // .cargo/config.toml [env] POSTGRESQL_VERSION 会传入 build script 环境
-    let pg_version = std::env::var("POSTGRESQL_VERSION").unwrap_or_else(|_| "unknown".into());
-    println!(
-        "cargo:rustc-env=SIDECAR_POSTGRES_VERSION={}",
-        pg_version.trim_start_matches('=')
-    );
+    let pg_version = std::env::var("POSTGRESQL_VERSION")
+        .unwrap_or_else(|_| "unknown".into())
+        .trim_start_matches('=')
+        .to_string();
+    // 单一权威校验：pyproject.toml 是唯一手改点，.cargo/config.toml 为其生成镜像。
+    // 不一致时构建期直接失败，避免未运行同步脚本却静默打包旧归档。
+    match pyproject_postgresql_version() {
+        Some(authority) if authority == pg_version => {}
+        Some(authority) => panic!(
+            "POSTGRESQL_VERSION={pg_version} 与 pyproject.toml [tool.qtrading.sidecar].\
+postgresql_version={authority} 不一致；请运行 `python scripts/verify_versions.py --fix` \
+同步 .cargo/config.toml"
+        ),
+        None => panic!(
+            "无法从 pyproject.toml 读取 [tool.qtrading.sidecar].postgresql_version；\
+该字段是 PostgreSQL 版本的唯一权威，.cargo/config.toml 须由其生成"
+        ),
+    }
+    println!("cargo:rustc-env=SIDECAR_POSTGRES_VERSION={pg_version}");
 
     println!(
         "cargo:rustc-env=SIDECAR_CRATE_VERSION={}",
         crate_version_from_lock()
     );
     println!("cargo:rustc-env=SIDECAR_RUSTC_VERSION={}", rustc_version());
+}
+
+/// 读取 pyproject.toml [tool.qtrading.sidecar].postgresql_version（单一权威）。
+///
+/// 只做轻量行解析（不引入 toml 依赖）：定位 `[tool.qtrading.sidecar]` 节，
+/// 取该节内 `postgresql_version = "..."` 的值。
+fn pyproject_postgresql_version() -> Option<String> {
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").ok()?;
+    let path = format!("{manifest_dir}/../../pyproject.toml");
+    let content = std::fs::read_to_string(&path).ok()?;
+    let mut in_section = false;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_section = line == "[tool.qtrading.sidecar]";
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some(value) = line
+            .strip_prefix("postgresql_version")
+            .map(str::trim_start)
+            .and_then(|rest| rest.strip_prefix('='))
+            .map(str::trim)
+            .and_then(|rest| rest.strip_prefix('"'))
+            .and_then(|rest| rest.split('"').next())
+        {
+            return Some(value.to_string());
+        }
+    }
+    None
 }
 
 fn git_rev_parse() -> Option<String> {

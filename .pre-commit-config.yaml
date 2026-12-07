@@ -100,7 +100,9 @@ repos:
           - "markdown-it-py==4.0.0"
           - "pyyaml>=6.0"
           # /generated:precommit-docs-deps-verify-versions
-        files: ^(pyproject\.toml|\.release-please-manifest\.json|README\.md|CONTRIBUTING\.md|SECURITY\.md|CLAUDE\.md)$
+        # 含 .cargo/config.toml：其 POSTGRESQL_VERSION 由 pyproject 单一权威生成，
+        # 该文件单独变更时也需触发同步/校验（Check 10）。
+        files: ^(pyproject\.toml|\.release-please-manifest\.json|README\.md|CONTRIBUTING\.md|SECURITY\.md|CLAUDE\.md|sidecars/qtrading-pg-sidecar/\.cargo/config\.toml)$
         pass_filenames: false
 
       - id: docs-consistency
