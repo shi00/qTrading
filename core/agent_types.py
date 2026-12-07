@@ -1569,6 +1569,11 @@ _DATA_CONSENT_CONNECTION_AUTH_KEYS: Final[frozenset[str]] = frozenset(
 DATA_CONSENT_ROLE_PRIMARY: Final = "primary"
 DATA_CONSENT_ROLE_ADVISOR: Final = "advisor"
 
+#: 资料源项表示版本：源选定范围整体（selection=all）的 UTF-8 文本表示，
+#: ``representation_digest`` 为该表示文本 UTF-8 字节的 SHA-256。受限范围
+#: 无树内提取器，申请侧拒绝（不猜测节选表示）。
+DATA_CONSENT_REPRESENTATION_VERSION: Final = "utf8-v1"
+
 #: connection_authorization_ref 封闭对象键（§9.8 v1 编码局部工程选择）。
 _CONNECTION_AUTH_REF_KEYS: Final[frozenset[str]] = frozenset(
     {"connection_id", "target_fingerprint", "purpose", "scope_version", "verified_connection_grant_id"}
