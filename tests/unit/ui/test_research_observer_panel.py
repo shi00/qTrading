@@ -9,7 +9,7 @@ from decimal import Decimal
 from inspect import signature
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import flet as ft
 import pytest
@@ -1729,62 +1729,61 @@ def test_composer_dock_shows_frozen_deep_review_hint() -> None:
     )
 
 
-class TestBudgetRefreshDebounce:
-    """P2-07: 正文/模型变化触发的预算重算必须防抖，仅到期后提交一次。"""
+class TestBudgetRefreshSingleLayerDebounce:
+    """F-07: 预算重算防抖只由 VM 承担，视图层不得再启动 250ms 计时器。"""
 
-    def test_expired_timer_refreshes_once(self, monkeypatch) -> None:
-        from ui.views import research_observer_panel as panel_mod
+    def test_model_selection_change_triggers_budget_directly_without_view_timer(self) -> None:
+        from tests.unit.ui.component_renderer import make_component, run_mount_effects, run_render_effects
+        from ui.views.research_observer_panel import ResearchObserverPanel
 
-        monkeypatch.setattr(panel_mod, "BUDGET_DEBOUNCE_SECONDS", 0.01)
         calls: list[str] = []
+        required = {
+            name: (lambda *_args, **_kwargs: None)
+            for name, parameter in signature(ResearchObserverPanel).parameters.items()
+            if parameter.default is parameter.empty and name not in {"state", "slices"}
+        }
+        required["on_refresh_budget"] = lambda: calls.append("budget")
+        component = make_component(
+            ResearchObserverPanel,
+            **required,
+            state=ResearchObserverState(available=True, composer_available=True),
+            slices=None,
+        )
 
-        async def _run() -> None:
-            await panel_mod._refresh_budget_after_debounce(lambda: calls.append("budget"))
+        page = run_mount_effects(component)
+        assert calls == ["budget"], "挂载时正文/模型依赖就绪，应直接提交一次预算重算"
 
-        asyncio.run(_run())
-        assert calls == ["budget"], "防抖到期后应且仅应刷新一次"
+        # 连续切换模型：每次依赖变化各直接提交一次，视图层不额外启动 250ms timer。
+        for connection_id in ("conn-a", "conn-b"):
+            component.kwargs["state"] = ResearchObserverState(
+                available=True,
+                composer_available=True,
+                model_selection=connection_id,
+            )
+            run_render_effects(component)
 
-    def test_cancelled_timer_skips_refresh_and_propagates(self, monkeypatch) -> None:
-        """R2: 未到期 timer 被取消时不再刷新，CancelledError 必须传播。"""
-        from ui.views import research_observer_panel as panel_mod
+        assert calls == ["budget", "budget", "budget"], "每次模型选择变化应只直接提交一次"
+        assert page.scheduled_tasks == [], "视图层不得再启动预算防抖计时器"
 
-        monkeypatch.setattr(panel_mod, "BUDGET_DEBOUNCE_SECONDS", 10)
+    def test_composer_slice_triggers_budget_directly_without_view_timer(self) -> None:
+        from tests.unit.ui.component_renderer import make_component, run_mount_effects
+        from ui.viewmodels.research_observer_slices import ResearchObserverSlices
+        from ui.views.research_observer_panel import ComposerSliceSection
+
         calls: list[str] = []
+        slices = ResearchObserverSlices(ResearchObserverState(available=True, composer_available=True))
+        required = {
+            name: (lambda *_args, **_kwargs: None)
+            for name, parameter in signature(ComposerSliceSection).parameters.items()
+            if parameter.default is parameter.empty and name != "slice_vm"
+        }
+        required["on_refresh_budget"] = lambda: calls.append("budget")
+        component = make_component(ComposerSliceSection, slices.composer, **required)
 
-        async def _run() -> None:
-            task = asyncio.create_task(panel_mod._refresh_budget_after_debounce(lambda: calls.append("budget")))
-            await asyncio.sleep(0)
-            task.cancel()
-            with pytest.raises(asyncio.CancelledError) as exc_info:
-                await task
-            assert isinstance(exc_info.value, asyncio.CancelledError), "取消须以 CancelledError 传播"
-            assert task.cancelled(), "被取消的 timer 任务应处于 cancelled 状态"
+        page = run_mount_effects(component)
 
-        asyncio.run(_run())
-        assert calls == [], "未到期即取消的 timer 不得触发刷新"
-
-    def test_schedule_runs_task_and_returns_timer_cancel(self) -> None:
-        from ui.views import research_observer_panel as panel_mod
-
-        page = MagicMock()
-        timer = MagicMock()
-        page.run_task.return_value = timer
-        callback = MagicMock()
-
-        with patch.object(panel_mod, "_get_page", return_value=page):
-            cleanup = panel_mod._schedule_budget_refresh(callback)
-
-        assert page.run_task.call_count == 1, "每个依赖变化只提交一个防抖 timer"
-        assert page.run_task.call_args.args == (panel_mod._refresh_budget_after_debounce, callback)
-        assert callable(cleanup), "cleanup 必须取消未到期 timer"
-        cleanup()
-        timer.cancel.assert_called_once_with()
-
-    def test_schedule_without_page_is_noop(self) -> None:
-        from ui.views import research_observer_panel as panel_mod
-
-        with patch.object(panel_mod, "_get_page", return_value=None):
-            assert panel_mod._schedule_budget_refresh(lambda: None) is None
+        assert calls == ["budget"], "切片挂载即按当前正文/模型直接提交一次预算重算"
+        assert page.scheduled_tasks == [], "切片层不得启动视图预算防抖计时器"
 
 
 def test_panel_with_slices_wires_high_frequency_subtrees() -> None:
