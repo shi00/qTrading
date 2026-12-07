@@ -136,6 +136,8 @@ SESSION_MODEL_UNAVAILABLE_KEY: Final[str] = "agent_research_session_model_unavai
 _REFRESH_TARGET_ATTEMPTS: Final[int] = 3
 #: F-02 流展示合并窗口：单 token 不触发整树重绘（一批最多约 20 次/秒）。
 _STREAM_FLUSH_SECONDS: Final[float] = 0.05
+#: F-07 预算重算防抖窗口：连续键入合并为单次 CPU 池 token 计数（逐字提交会刷爆 CPU 池）。
+BUDGET_DEBOUNCE_SECONDS: Final[float] = 0.3
 #: F-08 持久事件 → 权威刷新的最小间隔（事件到 UI ≤300ms；突发事件合并为一次读取）。
 _LIVE_SYNC_MIN_INTERVAL_SECONDS: Final[float] = 0.2
 #: F-08 手动刷新在途时的有限等待（避免与其重入；超时后交由 refresh 自行早返回）。
@@ -3097,6 +3099,9 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         self._session_cleaned = False
         #: 预算估算票据：文本变化期间的旧估算结果不得覆盖新估算。
         self._budget_ticket = 0
+        #: F-07 预算重算防抖任务：仅保留最新一次，新输入取消未到期任务；
+        #: 生命周期经 ``_track_inflight_cancellable`` 登记，VM dispose 时一并取消。
+        self._budget_debounce_task: asyncio.Task[Any] | None = None
         #: 用量投影票据：切会话/切执行期间的旧费用与耗时结果不得覆盖当前展示。
         self._usage_ticket = 0
         #: 刷新在途标记（含 silent 实时刷新；避免同帧重入，不依赖 loading 展示位）。
@@ -3999,7 +4004,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
         )
         if self._state.available:
             await self.refresh()
-        await self.refresh_budget_hint()
+        await self.refresh_budget_hint(debounce=False)
 
     async def branch_from_message(self, message_id: str) -> None:
         """从指定消息前缀新建研究分支并切换到该分支会话（父子关系由服务端记录）。
@@ -6315,7 +6320,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             model_selection_explicit=True,
             model_selection_error_key=None,
         )
-        await self.refresh_budget_hint()
+        await self.refresh_budget_hint(debounce=False)
 
     async def select_session_model(self, connection_id: str) -> None:
         """选择本会话使用的模型连接（写入会话键，对新回合生效）。
@@ -6449,24 +6454,54 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             return None
         return self._connection_rows.get(connection_id)
 
-    async def refresh_budget_hint(self) -> None:
+    async def refresh_budget_hint(self, *, debounce: bool = True) -> None:
         """发送前预算提示：按当前选择与正文估算（token 计数经 CPU 池，R16）。
 
-        文本/选择在计数期间变化时以最新票据为准，旧结果丢弃（不落过期估算）。
+        F-07：默认先经 ``BUDGET_DEBOUNCE_SECONDS`` 防抖，连续键入只保留最新一次，旧任务被
+        取消（CancelledError 原样传播，R2），避免逐字把 token 计数刷进 CPU 池。
+        文本/选择在计数期间变化时以最新票据为准，旧结果丢弃（不落过期估算）；
+        估算值与当前 ``state.budget`` 相等时跳过 ``_set_state`` 广播（等价值跳过）。
+
+        ``debounce=False`` 供选择/发送等显式命令使用：立即重算（不进入防抖窗口，
+        避免命令等待 300ms，也避免后续键入取消正在等待结果的命令任务），但仍作废
+        在途防抖任务并以最新票据丢弃过期结果。
         """
 
         self._budget_ticket += 1
         ticket = self._budget_ticket
-        connection = self._selected_connection()
-        text = self._state.composer_text
-        if self._model_catalog is None:
-            self._set_state(budget=None)
+        current = asyncio.current_task()
+        previous = self._budget_debounce_task
+        # 显式重算不占用防抖位，仅作废可能到期的旧防抖任务。
+        self._budget_debounce_task = current if debounce else None
+        if previous is not None and previous is not current and not previous.done():
+            previous.cancel()
+        # 估算任务登记为 cancellable：VM dispose 时由 notifier 一并取消（F40）。
+        if current is not None:
+            self._track_inflight_cancellable()
+        if debounce:
+            try:
+                await asyncio.sleep(BUDGET_DEBOUNCE_SECONDS)
+            except asyncio.CancelledError:
+                if self._budget_debounce_task is current:
+                    self._budget_debounce_task = None
+                raise  # R2: 取消必须传播
+            if self._budget_debounce_task is current:
+                self._budget_debounce_task = None
+        if self.disposed:
             return
-        counter = self._token_counter
-        estimate = await ThreadPoolManager().run_async(
-            TaskType.CPU, estimate_budget, text=text, connection=connection, token_counter=counter
-        )
-        if ticket != self._budget_ticket:
+        if self._model_catalog is None:
+            estimate: BudgetEstimate | None = None
+        else:
+            estimate = await ThreadPoolManager().run_async(
+                TaskType.CPU,
+                estimate_budget,
+                text=self._state.composer_text,
+                connection=self._selected_connection(),
+                token_counter=self._token_counter,
+            )
+            if ticket != self._budget_ticket:
+                return
+        if estimate == self._state.budget:
             return
         self._set_state(budget=estimate)
 
@@ -6805,7 +6840,7 @@ class ResearchObserverViewModel(ObservableViewModelMixin[ResearchObserverState])
             await self.load_plan_preview(reference[0], reference[1])
         if self._service is not None and self._state.available:
             await self.refresh()
-        await self.refresh_budget_hint()
+        await self.refresh_budget_hint(debounce=False)
 
     async def start_confirmed_plan(self) -> None:
         """开始已审计划：按界面呈现的计划版发起新执行意图（新意图排队）。
