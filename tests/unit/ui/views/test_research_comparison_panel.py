@@ -353,3 +353,22 @@ def test_ineligible_option_and_duration_and_cost_extras_render() -> None:
     assert "agent_comparison_duration_s_fmt" in joined
     assert "agent_comparison_cost_reserved_fmt" in joined
     assert "agent_comparison_cost_unpriced_fmt" in joined
+
+
+def _dropdowns_inside_wrap_rows(root: Any) -> list[ft.Dropdown]:
+    """收集位于 ``wrap=True`` Row 子树内的 Dropdown（Flet V1 客户端 TypeError 陷阱）。"""
+
+    offenders: list[ft.Dropdown] = []
+    for node in _walk(root):
+        if isinstance(node, ft.Row) and node.wrap:
+            offenders.extend(child for child in _walk(node) if isinstance(child, ft.Dropdown))
+    return offenders
+
+
+def test_no_dropdown_inside_wrap_row() -> None:
+    """回归守护（F-09）：Flet V1 下 Dropdown 置于 wrap=True 的 Row 触发客户端
+    TypeError 导致整块不绘制；并列/表格视图的 composer 均不得出现该结构。"""
+
+    for view_mode in (VIEW_SIDE_BY_SIDE, VIEW_TABLE):
+        control = _render(_state(view_mode=view_mode))
+        assert _dropdowns_inside_wrap_rows(control) == []
