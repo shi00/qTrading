@@ -551,6 +551,49 @@ def _advisor_snapshot(*, declare_advisor: bool = True) -> ExecutionSnapshot:
     )
 
 
+def _advisor_evidence_snapshot() -> ExecutionSnapshot:
+    """生产形态快照：会诊证据在 ``advisor_candidate``，不在主候选序列中。"""
+
+    from services.ai_service.scenario_dispatch import build_route_snapshot
+
+    route: dict[str, Any] = {
+        "route_revision": 1,
+        "transient_retries": 0,
+        "fallback_enabled": False,
+        "total_timeout_seconds": 30.0,
+        "advisor_connection_id": "conn-advisor",
+    }
+    advisor_candidate = {
+        "candidate_index": 0,
+        "task_id": "agent_research",
+        "connection_id": "conn-advisor",
+        "budget_limit_cny": None,
+        "budget_policy_snapshot": None,
+        "target_fingerprint": "fp-advisor",
+        "purpose": "agent_research",
+    }
+    return ExecutionSnapshot(
+        snapshot_id="snap-1",
+        run_id=None,
+        config_revision=1,
+        routes=(
+            build_route_snapshot(
+                route,
+                scenario_id="agent_research",
+                candidates=(_candidate("conn-local", fingerprint="fp-1", index=0),),
+                advisor_candidate=advisor_candidate,
+            ),
+        ),
+        connections=(
+            {"connection_id": "conn-local", "context_window": 8192},
+            {"connection_id": "conn-advisor", "context_window": 128000},
+        ),
+        business_contract_versions={},
+        security_scope_version=1,
+        created_at="2026-11-18T00:00:00.000000Z",
+    )
+
+
 def _lane_provider(group: Any):
     parameters = require_lane_parameters(group, group.lanes[0].lane_ref)
 
@@ -898,6 +941,24 @@ class TestAdvisorModelBinding:
         (candidate,) = route["candidates"]
         assert candidate["connection_id"] == "conn-advisor"
         assert candidate["candidate_index"] == 0
+
+    async def test_advisor_evidence_outside_primary_sequence_mounts_advisor(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """生产形态：会诊证据不在主候选序列，仍能收窄并挂载 Advisor。"""
+        _install_dispatch(monkeypatch, _advisor_evidence_snapshot())
+        dao = _FakeDao(authority=_Authority(_advisor_binding()))
+        provider = functools.partial(resolve_leaf_data_consent, dao=dao)
+
+        resolved = await resolve_agent_model_binding(_context(), data_consent_provider=provider)
+
+        assert resolved.binding["data_consent"]["connection_id"] == "conn-local"
+        advisor = resolved.advisor
+        assert advisor is not None
+        assert advisor.binding["data_consent"]["connection_id"] == "conn-advisor"
+        (route,) = advisor.snapshot.routes
+        (candidate,) = route["candidates"]
+        assert candidate["connection_id"] == "conn-advisor"
 
     async def test_undeclared_advisor_route_does_not_mount(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _install_dispatch(monkeypatch, _advisor_snapshot(declare_advisor=False))

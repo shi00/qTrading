@@ -641,6 +641,12 @@ def _resolve_advisor_model_binding(
             if isinstance(candidate, Mapping) and str(candidate.get("connection_id")) == advisor_connection_id
         ]
         if not matches:
+            # 会诊连接不得与主候选重复（配置校验强制），故其证据以独立
+            # ``advisor_candidate`` 冻结在路由条目中，不进入 Executor 主派发序列。
+            evidence = route.get("advisor_candidate")
+            if isinstance(evidence, Mapping) and str(evidence.get("connection_id")) == advisor_connection_id:
+                matches = [evidence]
+        if not matches:
             continue
         pinned_routes.append(
             build_route_snapshot(

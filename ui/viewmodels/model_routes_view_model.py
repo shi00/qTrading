@@ -84,6 +84,8 @@ class ScenarioRouteDraft:
     sentiment_mode: str = "bundled"
     reuse_bundled_sentiment: bool = True
     sentiment_candidates: tuple[str, ...] = ()
+    #: 会诊连接（可选）：与主候选/子候选不同的独立模型；None = 不启用。
+    advisor_connection_id: str | None = None
     # 只读映射：state 快照不得暴露可就地修改的可变容器（mvvm.md 契约）。
     execution_options: Mapping[str, Any] = field(default_factory=dict)
 
@@ -159,6 +161,8 @@ def _draft_from_mapping(mapping: Mapping[str, Any]) -> ScenarioRouteDraft:
     """已提交场景路由 Mapping → 草稿（F14：全字段捕获，往返无损）。"""
     task_routes = mapping.get("task_routes") or {}
     sentiment = task_routes.get("sentiment") or {}
+    raw_advisor = mapping.get("advisor_connection_id")
+    advisor = str(raw_advisor) if isinstance(raw_advisor, str) and raw_advisor else None
     return ScenarioRouteDraft(
         scenario_id=str(mapping["scenario_id"]),
         enabled=bool(mapping.get("enabled", False)),
@@ -170,6 +174,7 @@ def _draft_from_mapping(mapping: Mapping[str, Any]) -> ScenarioRouteDraft:
         sentiment_mode=str(sentiment.get("mode", "bundled")),
         reuse_bundled_sentiment=bool(sentiment.get("reuse_bundled_sentiment", True)),
         sentiment_candidates=tuple(str(c) for c in (sentiment.get("candidates") or ())),
+        advisor_connection_id=advisor,
         execution_options=dict(mapping.get("execution_options") or {}),
     )
 
@@ -219,15 +224,20 @@ def _pending_change_count(draft: tuple[str, ...], committed: tuple[str, ...]) ->
 
 
 def _route_change_count(draft: ScenarioRouteDraft, committed: ScenarioRouteDraft | None) -> int:
-    """场景草稿未保存变更数：主候选 + 独立情绪子候选（D6-08 两者均计入徽标）。"""
+    """场景草稿未保存变更数：主候选 + 独立情绪子候选 + 会诊连接（均计入徽标）。"""
     if committed is None:
         committed_candidates: tuple[str, ...] = ()
         committed_sentiment: tuple[str, ...] = ()
+        committed_advisor: str | None = None
     else:
         committed_candidates = committed.candidates
         committed_sentiment = committed.sentiment_candidates
-    return _pending_change_count(draft.candidates, committed_candidates) + _pending_change_count(
-        draft.sentiment_candidates, committed_sentiment
+        committed_advisor = committed.advisor_connection_id
+    advisor_changed = 1 if draft.advisor_connection_id != committed_advisor else 0
+    return (
+        _pending_change_count(draft.candidates, committed_candidates)
+        + _pending_change_count(draft.sentiment_candidates, committed_sentiment)
+        + advisor_changed
     )
 
 
@@ -273,6 +283,7 @@ def _route_to_payload(route: ScenarioRouteDraft) -> dict[str, Any]:
         "fallback_enabled": route.fallback_enabled,
         "route_revision": route.route_revision,
         "task_routes": task_routes,
+        "advisor_connection_id": route.advisor_connection_id,
     }
 
 
@@ -288,6 +299,7 @@ def _semantic_equal(a: ScenarioRouteDraft, b: ScenarioRouteDraft) -> bool:
         and a.sentiment_mode == b.sentiment_mode
         and a.sentiment_candidates == b.sentiment_candidates
         and a.reuse_bundled_sentiment == b.reuse_bundled_sentiment
+        and a.advisor_connection_id == b.advisor_connection_id
     )
 
 
@@ -530,7 +542,9 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         route = self.current_draft()
         if route is None or connection_id in route.candidates:
             return
-        self._apply_current(route, (*route.candidates, connection_id))
+        # 会诊连接不得与主候选为同一连接：追加为候选时自动清除已选的会诊连接。
+        advisor = None if route.advisor_connection_id == connection_id else route.advisor_connection_id
+        self._apply_route(replace(route, candidates=(*route.candidates, connection_id), advisor_connection_id=advisor))
 
     def remove_candidate(self, connection_id: str) -> None:
         """移除引用（不删除连接定义）；可撤销。"""
@@ -593,7 +607,13 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
             return
         if connection_id in route.sentiment_candidates:
             return
-        self._apply_sentiment_current(route, (*route.sentiment_candidates, connection_id))
+        # 会诊连接不得与子候选为同一连接：追加为子候选时自动清除已选的会诊连接。
+        advisor = None if route.advisor_connection_id == connection_id else route.advisor_connection_id
+        self._apply_route(
+            replace(
+                route, sentiment_candidates=(*route.sentiment_candidates, connection_id), advisor_connection_id=advisor
+            )
+        )
 
     def remove_sentiment_candidate(self, connection_id: str) -> None:
         """移除独立情绪子候选（不删除连接定义）。"""
@@ -701,6 +721,26 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
             routes=new_routes,
             dirty_counts=_compute_dirty_counts(new_routes, self._state.committed_routes),
         )
+
+    def set_advisor_connection(self, connection_id: str | None) -> None:
+        """设置会诊连接（``None`` = 不启用）；未知连接或与任何候选冲突时 no-op。
+
+        会诊连接必须是与主候选/子候选不同的连接（同一连接无法提供「不同模型」，
+        配置模型亦会拒绝）；草稿只做前端一致性保护，最终以配置校验为准。
+        """
+        route = self.current_draft()
+        if route is None:
+            return
+        normalized = connection_id or None
+        if normalized is not None:
+            known = {option.connection_id for option in self._state.available_connections}
+            if normalized not in known:
+                return
+            if normalized in route.candidates or normalized in route.sentiment_candidates:
+                return
+        if normalized == route.advisor_connection_id:
+            return
+        self._apply_route(replace(route, advisor_connection_id=normalized))
 
     # ------------------------------------------------------------------
     # 向导阶段内草稿连接注入 / 悬空校验（F13）
@@ -949,6 +989,18 @@ class ModelRoutesViewModel(ObservableViewModelMixin[ModelRoutesState]):
         """整表重载 / 重基后推进全部场景版本（在途保存不得回写旧内容）。"""
         for scenario_id in SCENARIO_IDS:
             self._bump_draft_version(scenario_id)
+
+    def _apply_route(self, new_route: ScenarioRouteDraft, *, undo_available: bool | None = None) -> None:
+        """写入整行草稿（递增编辑版本并重算未保存计数）。"""
+        new_routes = _replace_route(self._state.routes, new_route.scenario_id, new_route)
+        self._bump_draft_version(new_route.scenario_id)
+        changes: dict[str, Any] = {
+            "routes": new_routes,
+            "dirty_counts": _compute_dirty_counts(new_routes, self._state.committed_routes),
+        }
+        if undo_available is not None:
+            changes["undo_available"] = undo_available
+        self._set_state(**changes)
 
     def _apply_current(
         self,

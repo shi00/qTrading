@@ -52,6 +52,7 @@ def _route_mapping(
     sentiment_mode: str = "bundled",
     sentiment_candidates: tuple[str, ...] | list[str] = (),
     execution_options: dict | None = None,
+    advisor_connection_id: str | None = None,
 ) -> dict:
     task_routes: dict = {}
     if scenario_id == "news_annotation":
@@ -72,6 +73,7 @@ def _route_mapping(
         "fallback_enabled": True,
         "route_revision": revision,
         "task_routes": task_routes,
+        "advisor_connection_id": advisor_connection_id,
     }
 
 
@@ -423,6 +425,83 @@ class TestSave:
         assert vm.state.save_state == "commit_unknown"
         assert _route_candidates(vm, "news_annotation") == ("conn-a",)
         assert _committed_candidates(vm, "news_annotation") == ()
+
+
+class TestAdvisorConnection:
+    """会诊连接草稿字段：读取 / 设置 / 冲突保护 / 保存往返（F-06-2 端到端）。"""
+
+    @pytest.mark.asyncio
+    async def test_load_reads_advisor_connection(self):
+        snap = _snapshot(
+            routes=[
+                _route_mapping("news_annotation", ("conn-a",), advisor_connection_id="conn-b"),
+                _route_mapping("stock_analysis", ()),
+                _route_mapping("news_risk", ()),
+            ]
+        )
+        vm, _ = _make_vm(snap)
+        await vm.load()
+        route = next(r for r in vm.state.routes if r.scenario_id == "news_annotation")
+        assert route.advisor_connection_id == "conn-b"
+
+    @pytest.mark.asyncio
+    async def test_set_advisor_updates_draft_dirty_and_payload(self):
+        snap = _snapshot(
+            routes=[
+                _route_mapping("news_annotation", ("conn-a",)),
+                _route_mapping("stock_analysis", ()),
+                _route_mapping("news_risk", ()),
+            ]
+        )
+        vm, service = _make_vm(snap)
+        await vm.load()
+
+        vm.set_advisor_connection("conn-b")
+
+        route = next(r for r in vm.state.routes if r.scenario_id == "news_annotation")
+        assert route.advisor_connection_id == "conn-b"
+        assert dict(vm.state.dirty_counts)["news_annotation"] == 1
+
+        await vm.save_current_scenario()
+        payload = service.save_draft.await_args.args[0]
+        row = next(r for r in payload["scenario_routes"] if r["scenario_id"] == "news_annotation")
+        assert row["advisor_connection_id"] == "conn-b"
+
+    @pytest.mark.asyncio
+    async def test_set_advisor_rejects_unknown_or_candidate(self):
+        snap = _snapshot(
+            routes=[
+                _route_mapping("news_annotation", ("conn-a",)),
+                _route_mapping("stock_analysis", ()),
+                _route_mapping("news_risk", ()),
+            ]
+        )
+        vm, _ = _make_vm(snap)
+        await vm.load()
+
+        vm.set_advisor_connection("conn-a")  # 已是主候选：不得重复
+        vm.set_advisor_connection("missing-conn")  # 未知连接
+
+        route = next(r for r in vm.state.routes if r.scenario_id == "news_annotation")
+        assert route.advisor_connection_id is None
+
+    @pytest.mark.asyncio
+    async def test_add_candidate_clears_conflicting_advisor(self):
+        snap = _snapshot(
+            routes=[
+                _route_mapping("news_annotation", (), advisor_connection_id="conn-b"),
+                _route_mapping("stock_analysis", ()),
+                _route_mapping("news_risk", ()),
+            ]
+        )
+        vm, _ = _make_vm(snap)
+        await vm.load()
+
+        vm.add_candidate("conn-b")
+
+        route = next(r for r in vm.state.routes if r.scenario_id == "news_annotation")
+        assert route.candidates == ("conn-b",)
+        assert route.advisor_connection_id is None
 
 
 # --- F01：保存回执不得吸收在途编辑（双屏障） ---
