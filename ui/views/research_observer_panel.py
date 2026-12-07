@@ -14,7 +14,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -46,41 +45,6 @@ from ui.views.research_observer_materials import build_materials_section
 from ui.views.research_observer_session_list import build_session_list
 
 PANEL_WIDTH = 440
-# 正文/模型选择变化触发的预算重算防抖（逐字触发会把 token 计数任务刷进 CPU 池）
-BUDGET_DEBOUNCE_SECONDS = 0.25
-
-
-def _get_page() -> ft.Page | None:
-    """安全获取 ``ft.context.page``；未在渲染上下文（单元测试）时返回 None。"""
-
-    try:
-        return ft.context.page
-    except RuntimeError:
-        return None
-
-
-async def _refresh_budget_after_debounce(on_refresh_budget: Callable[[], None]) -> None:
-    """防抖到期后触发一次预算重算。"""
-
-    try:
-        await asyncio.sleep(BUDGET_DEBOUNCE_SECONDS)
-    except asyncio.CancelledError:
-        raise  # R2: 取消必须传播
-    on_refresh_budget()
-
-
-def _schedule_budget_refresh(on_refresh_budget: Callable[[], None]) -> Callable[[], None] | None:
-    """提交可取消的防抖计时器；返回 cleanup（取消未到期 timer）。"""
-
-    page = _get_page()
-    if page is None:
-        return None
-    timer = page.run_task(_refresh_budget_after_debounce, on_refresh_budget)
-
-    def _cancel_timer() -> None:
-        timer.cancel()
-
-    return _cancel_timer
 
 
 def _ignore_text_pair(_first: str, _second: str) -> None:
@@ -935,15 +899,16 @@ def ResearchObserverPanel(
     ft.use_effect(lambda: on_load_mcp_scope(), dependencies=[])
     ft.use_effect(lambda: on_load_sessions(), dependencies=[])
     # W-12: 模型/角色目录只读加载；会话或选中执行变化时刷新费用与耗时；正文或
-    # 模型选择变化时重算发送前预算（防抖 250ms，仅防抖到期后提交一次 token 计数，
-    # 全部经 VM 异步命令，事件处理器内不阻塞）。
+    # 模型选择变化时重算发送前预算。F-07：防抖与等值跳过统一由 VM 的
+    # refresh_budget_hint 承担，视图层直接触发，不再叠加视图计时器。
     ft.use_effect(lambda: on_load_model_selection(), dependencies=[])
     ft.use_effect(
         lambda: on_refresh_usage(),
         dependencies=[state.session_id, state.selected_execution_id],
     )
     ft.use_effect(
-        lambda: _schedule_budget_refresh(on_refresh_budget),
+        # 切片路径由 ComposerSliceSection 局部订阅触发，避免同一变化重复提交。
+        lambda: on_refresh_budget() if slices is None else None,
         dependencies=[state.composer_text, state.model_selection],
     )
 
