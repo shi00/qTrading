@@ -153,13 +153,13 @@ def _build_composer(
 
     rows: list[ft.Control] = [
         _section_title("agent_comparison_composer"),
+        # Flet V1：ft.Dropdown 不得置于 wrap=True 的 Row（客户端 TypeError 导致整块不绘制）。
         ft.Row(
             [
                 _build_connection_dropdown(state, "a", on_lane=on_lane),
                 _build_connection_dropdown(state, "b", on_lane=on_lane),
             ],
             spacing=AppStyles.SPACING_SM,
-            wrap=True,
         ),
         ft.TextField(
             key="agent_comparison_text_input",
