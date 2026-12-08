@@ -85,6 +85,7 @@ from core.agent_types import (
     OperationRead,
     OperationReadQuery,
     PendingAnswerPage,
+    PlanItemSnapshot,
     PlanProposal,
     Purpose,
     ReadMarkCommand,
@@ -774,6 +775,34 @@ class AgentService:
                 f"{user_scope}/{execution_id}@{plan_revision}",
             )
         return proposal
+
+    async def save_plan_items(
+        self,
+        *,
+        user_scope: str,
+        execution_id: str,
+        expected_revision: int,
+        items: Sequence[PlanItemSnapshot],
+    ) -> PlanProposal:
+        """保存用户内联编辑后的计划版（CAS 追加不可变提案；不改已派发计划图）。
+
+        步骤结构/状态/id 唯一由 DAO 统一校验（``INPUT_INVALID``）；版本落后→
+        ``REVISION_CONFLICT``，不静默覆盖他人修改。
+        """
+
+        self._require_open("save_plan_items")
+        if not isinstance(user_scope, str) or not user_scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid_type: $.user_scope", "plan")
+        if not isinstance(execution_id, str) or not execution_id:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid_type: $.execution_id", "plan")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid_revision: $.expected_revision", "plan")
+        return await self._dao.save_plan_proposal(
+            user_scope=user_scope,
+            execution_id=execution_id,
+            expected_revision=expected_revision,
+            items=items,
+        )
 
     async def wait_result(
         self,

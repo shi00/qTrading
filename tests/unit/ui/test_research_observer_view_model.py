@@ -30,6 +30,7 @@ from services.agent_service.stream_events import (
 from ui.viewmodels.research_observer_view_model import (
     CATCH_UP_INCOMPLETE,
     LOCAL_DESKTOP_USER_SCOPE,
+    PlanItemSnapshot,
     MESSAGE_BRANCH_UNAVAILABLE_KEY,
     MESSAGE_COPY_DONE_KEY,
     MESSAGE_COPY_EMPTY_KEY,
@@ -1761,6 +1762,26 @@ class _PlanService(_FakeService):
         return self.proposal
 
 
+class _PlanEditService(_PlanService):
+    def __init__(self, proposal: Any, *, saved: Any = None, error: Exception | None = None) -> None:
+        super().__init__(proposal, error=error)
+        self.saved = saved
+        self.save_calls: list[dict[str, Any]] = []
+
+    async def save_plan_items(self, *, user_scope: str, execution_id: str, expected_revision: int, items: Any) -> Any:
+        self.save_calls.append(
+            {
+                "user_scope": user_scope,
+                "execution_id": execution_id,
+                "expected_revision": expected_revision,
+                "items": tuple(items),
+            }
+        )
+        if self.plan_error is not None:
+            raise self.plan_error
+        return self.saved
+
+
 class TestComposer:
     @pytest.mark.asyncio
     async def test_send_without_intake_reports_unavailable(self) -> None:
@@ -1926,6 +1947,80 @@ class TestComposer:
             ("s2", "步骤二"),
         ]
         assert vm.state.plan_reference == ("execution-0", 1)
+
+    @pytest.mark.asyncio
+    async def test_save_plan_edit_cas_saves_and_projects_saved_revision(self) -> None:
+        proposal = SimpleNamespace(items=(SimpleNamespace(id="s1", content="旧步骤", depends_on=()),))
+        saved = SimpleNamespace(
+            items=(SimpleNamespace(id="s1", content="新步骤", depends_on=(), status="pending"),),
+            plan_revision=3,
+        )
+        service = _PlanEditService(proposal, saved=saved)
+        vm = ResearchObserverViewModel(service)
+        await vm.load_plan_preview("execution-0", 2)
+
+        vm.begin_plan_edit()
+        vm.update_plan_edit_step(0, content="新步骤")
+        await vm.save_plan_edit()
+
+        assert service.save_calls == [
+            {
+                "user_scope": LOCAL_DESKTOP_USER_SCOPE,
+                "execution_id": "execution-0",
+                "expected_revision": 2,
+                "items": (
+                    PlanItemSnapshot(
+                        id="s1",
+                        content="新步骤",
+                        status="pending",
+                        active_form="",
+                        parent_id=None,
+                        depends_on=(),
+                    ),
+                ),
+            }
+        ]
+        assert vm.state.plan_reference == ("execution-0", 3)
+        assert vm.state.plan_editing is False
+        assert vm.state.plan_steps[0].content == "新步骤"
+
+    @pytest.mark.asyncio
+    async def test_save_plan_edit_rejects_blank_content_and_unknown_dependency(self) -> None:
+        proposal = SimpleNamespace(
+            items=(
+                SimpleNamespace(id="s1", content="步骤一", depends_on=()),
+                SimpleNamespace(id="s2", content="步骤二", depends_on=("s1",)),
+            )
+        )
+        service = _PlanEditService(proposal, saved=proposal)
+        vm = ResearchObserverViewModel(service)
+        await vm.load_plan_preview("execution-0", 1)
+        vm.begin_plan_edit()
+
+        vm.update_plan_edit_step(0, content="  ")
+        await vm.save_plan_edit()
+        assert vm.state.plan_edit_error_key == "agent_research_plan_edit_empty"
+
+        vm.update_plan_edit_step(0, content="步骤一")
+        vm.update_plan_edit_step(1, depends_text="s1, missing")
+        await vm.save_plan_edit()
+        assert vm.state.plan_edit_error_key == "agent_research_plan_edit_dep_unknown"
+        assert service.save_calls == []
+
+    @pytest.mark.asyncio
+    async def test_save_plan_edit_surfaces_conflict_code(self) -> None:
+        proposal = SimpleNamespace(items=(SimpleNamespace(id="s1", content="步骤一", depends_on=()),))
+        service = _PlanEditService(proposal, saved=proposal)
+        vm = ResearchObserverViewModel(service)
+        await vm.load_plan_preview("execution-0", 1)
+        service.plan_error = _FakeError("REVISION_CONFLICT")
+        vm.begin_plan_edit()
+
+        await vm.save_plan_edit()
+
+        assert vm.state.plan_edit_error_code == "REVISION_CONFLICT"
+        assert vm.state.plan_save_pending is False
+        assert vm.state.plan_editing is True, "冲突不得静默丢弃用户编辑"
 
     @pytest.mark.asyncio
     async def test_load_plan_preview_keeps_error_and_empty_steps(self) -> None:

@@ -26,7 +26,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -56,6 +56,7 @@ from core.agent_types import (
     NON_RECOVERABLE_DISPLAY_STATES,
     PAUSABLE_DISPLAY_STATES,
     PendingAnswerFact,
+    PlanItemSnapshot,
     PendingAnswerPage,
     RESUMABLE_DISPLAY_STATES,
     RETRYABLE_EXECUTION_DISPLAY_STATES,
@@ -89,6 +90,19 @@ if TYPE_CHECKING:
     from services.agent_service.main_turn import MainTurnIntakeResult, PlanReference
     from services.agent_service.model import StreamedTextFragment
     from services.agent_service.session_model import SessionModelStore
+
+
+def _split_plan_depends(text: str) -> tuple[str, ...]:
+    """计划依赖输入（中英文逗号分隔）→ 去重保序的步骤 id（空项忽略）。"""
+
+    parts = text.replace("，", ",").split(",")
+    seen: list[str] = []
+    for part in parts:
+        value = part.strip()
+        if value and value not in seen:
+            seen.append(value)
+    return tuple(seen)
+
 
 #: 桌面单用户域（与 app.agent_wiring 的默认 user_scope 保持一致；UI 层不 import app）。
 LOCAL_DESKTOP_USER_SCOPE = "local-desktop"
@@ -631,6 +645,19 @@ class PlanStepView:
     step_id: str
     content: str
     depends_on: tuple[str, ...]
+    #: 保存内联编辑时原样回传的执行态字段（读投影不展示，但不得被编辑抹掉）。
+    status: str = "pending"
+    active_form: str = ""
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PlanEditStepView:
+    """计划内联编辑行（视图输入；保存前不落库）。"""
+
+    step_id: str
+    content: str
+    depends_text: str
 
 
 @dataclass(frozen=True)
@@ -1108,6 +1135,12 @@ class ResearchObserverState:
     plan_reference: tuple[str, int] | None = None
     plan_pending: bool = False
     plan_error_key: str | None = None
+    #: 计划内联编辑（用户增删改后 CAS 保存；不改已派发计划图）。
+    plan_editing: bool = False
+    plan_edit_steps: tuple[PlanEditStepView, ...] = ()
+    plan_save_pending: bool = False
+    plan_edit_error_key: str | None = None
+    plan_edit_error_code: str | None = None
     #: 会话列表与元数据动作（W-14）：列表只读投影 + 动作在途/错误 + 新建/改名输入态。
     sessions: tuple[SessionListItemView, ...] = ()
     sessions_loading: bool = False
@@ -5176,13 +5209,169 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             self._set_state(plan_pending=False, plan_error_key=self._error_code(e))
             return
         steps = tuple(
-            PlanStepView(step_id=item.id, content=item.content, depends_on=tuple(item.depends_on))
+            PlanStepView(
+                step_id=item.id,
+                content=item.content,
+                depends_on=tuple(item.depends_on),
+                status=getattr(item, "status", "pending"),
+                active_form=getattr(item, "active_form", ""),
+                parent_id=getattr(item, "parent_id", None),
+            )
             for item in proposal.items
         )
         self._set_state(
             plan_pending=False,
             plan_steps=steps,
             plan_reference=(execution_id, plan_revision),
+        )
+
+    # -- 计划内联编辑（B-3：用户增删改后 CAS 保存，不推进/不改已派发计划图） --
+
+    def begin_plan_edit(self) -> None:
+        """进入计划编辑：以当前预览为初值（无计划/读取中不改写编辑态）。"""
+
+        if not self._state.plan_steps or self._state.plan_pending:
+            return
+        self._set_state(
+            plan_editing=True,
+            plan_edit_steps=tuple(
+                PlanEditStepView(
+                    step_id=step.step_id,
+                    content=step.content,
+                    depends_text=", ".join(step.depends_on),
+                )
+                for step in self._state.plan_steps
+            ),
+            plan_edit_error_key=None,
+            plan_edit_error_code=None,
+        )
+
+    def update_plan_edit_step(self, index: int, *, content: str | None = None, depends_text: str | None = None) -> None:
+        """更新编辑行正文/依赖文本（越界索引忽略，不抛 UI 异常）。"""
+
+        steps = list(self._state.plan_edit_steps)
+        if not 0 <= index < len(steps):
+            return
+        step = steps[index]
+        steps[index] = replace(
+            step,
+            content=step.content if content is None else content,
+            depends_text=step.depends_text if depends_text is None else depends_text,
+        )
+        self._set_state(plan_edit_steps=tuple(steps))
+
+    def add_plan_edit_step(self) -> None:
+        """追加空白步骤（生成不以 ``ui-step-`` 冲突的稳定 id）。"""
+
+        if not self._state.plan_editing:
+            return
+        existing = {step.step_id for step in self._state.plan_edit_steps}
+        index = 1
+        while f"ui-step-{index}" in existing:
+            index += 1
+        self._set_state(
+            plan_edit_steps=(
+                *self._state.plan_edit_steps,
+                PlanEditStepView(step_id=f"ui-step-{index}", content="", depends_text=""),
+            )
+        )
+
+    def remove_plan_edit_step(self, index: int) -> None:
+        """删除编辑行并同步清理其它行对该步骤的依赖（避免保存时才报未知依赖）。"""
+
+        steps = list(self._state.plan_edit_steps)
+        if not 0 <= index < len(steps):
+            return
+        removed = steps[index].step_id
+        del steps[index]
+        cleaned = tuple(
+            replace(
+                step,
+                depends_text=", ".join(dep for dep in _split_plan_depends(step.depends_text) if dep != removed),
+            )
+            for step in steps
+        )
+        self._set_state(plan_edit_steps=cleaned)
+
+    def cancel_plan_edit(self) -> None:
+        """放弃本次编辑（不回写预览）。"""
+
+        self._set_state(
+            plan_editing=False,
+            plan_edit_steps=(),
+            plan_edit_error_key=None,
+            plan_edit_error_code=None,
+        )
+
+    async def save_plan_edit(self) -> None:
+        """CAS 保存编辑后的计划版：空正文/未知依赖本地拒绝，冲突如实报码。"""
+
+        if not self._state.plan_editing or self._state.plan_save_pending:
+            return
+        reference = self._state.plan_reference
+        service = self._service
+        writer = getattr(service, "save_plan_items", None) if service is not None else None
+        if reference is None or not callable(writer):
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_unavailable")
+            return
+        steps = self._state.plan_edit_steps
+        if not steps or any(not step.content.strip() for step in steps):
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_empty")
+            return
+        known_ids = {step.step_id for step in steps}
+        previous = {step.step_id: step for step in self._state.plan_steps}
+        items: list[PlanItemSnapshot] = []
+        for step in steps:
+            depends_on = _split_plan_depends(step.depends_text)
+            if any(dep not in known_ids or dep == step.step_id for dep in depends_on):
+                self._set_state(plan_edit_error_key="agent_research_plan_edit_dep_unknown")
+                return
+            origin = previous.get(step.step_id)
+            items.append(
+                PlanItemSnapshot(
+                    id=step.step_id,
+                    content=step.content,
+                    status=origin.status if origin is not None else "pending",
+                    active_form=origin.active_form if origin is not None else "",
+                    parent_id=origin.parent_id if origin is not None else None,
+                    depends_on=depends_on,
+                )
+            )
+        save_items = cast(Callable[..., Awaitable[Any]], writer)
+        self._track_inflight_cancellable()
+        self._set_state(plan_save_pending=True, plan_edit_error_key=None, plan_edit_error_code=None)
+        try:
+            proposal = await save_items(
+                user_scope=self._user_scope,
+                execution_id=reference[0],
+                expected_revision=reference[1],
+                items=tuple(items),
+            )
+        except asyncio.CancelledError:
+            self._set_state(plan_save_pending=False)
+            raise
+        except Exception as e:
+            self._set_state(plan_save_pending=False, plan_edit_error_code=self._error_code(e))
+            return
+        revision = int(getattr(proposal, "plan_revision", reference[1]) or reference[1])
+        steps_view = tuple(
+            PlanStepView(
+                step_id=item.id,
+                content=item.content,
+                depends_on=tuple(item.depends_on),
+                status=getattr(item, "status", "pending"),
+                active_form=getattr(item, "active_form", ""),
+                parent_id=getattr(item, "parent_id", None),
+            )
+            for item in proposal.items
+        )
+        self._set_state(
+            plan_save_pending=False,
+            plan_editing=False,
+            plan_edit_steps=(),
+            plan_steps=steps_view,
+            plan_reference=(reference[0], revision),
+            plan_error_key=None,
         )
 
     @staticmethod

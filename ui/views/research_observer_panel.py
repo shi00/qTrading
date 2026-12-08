@@ -25,6 +25,7 @@ from ui.theme import AppColors, AppStyles
 from ui.viewmodels.research_observer_view_model import ControlActionView, ResearchObserverState
 from ui.views.research_observer_artifacts import build_artifacts_section
 from ui.views.research_observer_composer import (
+    PlanEditHandlers,
     build_answer_preview,
     build_composer_dock,
     build_plan_preview,
@@ -417,6 +418,7 @@ def _build_conversation_tab(
     on_send_draft: Callable[[str, int], None] | None = None,
     on_confirm_preflight: Callable[[], None] = _ignore_click,
     on_cancel_preflight: Callable[[], None] = _ignore_click,
+    plan_edit_handlers: PlanEditHandlers | None = None,
     slices: Any | None = None,
 ) -> ft.Column:
     """对话 Tab（默认）：会话管理折叠 + 草稿 + 消息/进度 + 计划/直答 + 待处理决定。"""
@@ -459,7 +461,7 @@ def _build_conversation_tab(
     rows.extend(build_messages_section(state, handlers=message_handlers))
     if slices is not None:
         rows.append(StreamSliceSection(slices.stream))
-    preview = build_plan_preview(state, on_start_plan=on_start_plan)
+    preview = build_plan_preview(state, on_start_plan=on_start_plan, edit_handlers=plan_edit_handlers)
     if preview is not None:
         rows.append(preview)
     if state.last_answer_text:
@@ -576,6 +578,7 @@ def _build_body(
     on_start_plan: Callable[[], None],
     on_toggle_compact: Callable[[], None] = _ignore_click,
     on_compact_focus_change: Callable[[str], None] = _ignore_text,
+    plan_edit_handlers: PlanEditHandlers | None = None,
     on_send_draft: Callable[[str, int], None] | None = None,
     on_confirm_preflight: Callable[[], None] = _ignore_click,
     on_cancel_preflight: Callable[[], None] = _ignore_click,
@@ -782,6 +785,7 @@ def _build_body(
             on_send_draft=on_send_draft,
             on_confirm_preflight=on_confirm_preflight,
             on_cancel_preflight=on_cancel_preflight,
+            plan_edit_handlers=plan_edit_handlers,
             message_handlers=message_handlers,
             on_retry_delivery=on_retry_delivery,
             on_open_session=on_open_session,
@@ -881,6 +885,7 @@ def ResearchObserverPanel(
     on_send: Callable[[], None] = _ignore_click,
     on_toggle_compact: Callable[[], None] = _ignore_click,
     on_compact_focus_change: Callable[[str], None] = _ignore_text,
+    plan_edit_handlers: PlanEditHandlers | None = None,
     on_start_plan: Callable[[], None] = _ignore_click,
     on_retry_delivery: Callable[[str], None] = _ignore_decision,
     on_toggle_mcp_scope: Callable[[str], None] = _ignore_text,
@@ -973,6 +978,7 @@ def ResearchObserverPanel(
         on_send=on_send,
         on_toggle_compact=on_toggle_compact,
         on_compact_focus_change=on_compact_focus_change,
+        plan_edit_handlers=plan_edit_handlers,
         on_start_plan=on_start_plan,
         on_send_draft=on_send_draft,
         on_confirm_preflight=on_confirm_preflight,

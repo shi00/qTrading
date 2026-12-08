@@ -5,7 +5,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 
 import flet as ft
 
@@ -23,7 +24,27 @@ from ui.viewmodels.research_observer_view_model import (
     ResearchMaterialView,
     ResearchObserverState,
 )
-from ui.views.research_observer_widgets import assistant_markdown, hint_text, section_card, section_title
+from ui.views.research_observer_widgets import (
+    assistant_markdown,
+    error_text,
+    hint_text,
+    section_card,
+    section_title,
+)
+
+
+@dataclass(frozen=True)
+class PlanEditHandlers:
+    """计划内联编辑的视图回调（命令经组合根注入，视图不 import VM）。"""
+
+    on_begin_edit: Callable[[], None]
+    on_content_change: Callable[[int, str], None]
+    on_depends_change: Callable[[int, str], None]
+    on_add_step: Callable[[], None]
+    on_remove_step: Callable[[int], None]
+    on_save: Callable[[], Awaitable[None]]
+    on_cancel: Callable[[], None]
+
 
 #: 零派发原因码 → i18n key（未知码回落通用「未派发」文案，不丢原因）。
 _DISPATCH_REASON_KEYS: dict[str, str] = {
@@ -846,8 +867,17 @@ def build_answer_preview(state: ResearchObserverState) -> ft.Control:
     )
 
 
-def build_plan_preview(state: ResearchObserverState, *, on_start_plan: Callable[[], None]) -> ft.Control | None:
-    """计划预览与「开始这份计划」：无计划引用时不显示启动入口（不猜最新计划）。"""
+def build_plan_preview(
+    state: ResearchObserverState,
+    *,
+    on_start_plan: Callable[[], None],
+    edit_handlers: PlanEditHandlers | None = None,
+) -> ft.Control | None:
+    """计划预览与「开始这份计划」：无计划引用时不显示启动入口（不猜最新计划）。
+
+    ``edit_handlers`` 提供时渲染「编辑计划」入口：用户可改正文/依赖、增删步骤，
+    保存走 CAS 并由 VM 如实报冲突；编辑中隐藏启动入口，避免保存前启动旧计划。
+    """
 
     if not (state.plan_steps or state.plan_pending or state.plan_error_key or state.plan_reference):
         return None
@@ -862,23 +892,106 @@ def build_plan_preview(state: ResearchObserverState, *, on_start_plan: Callable[
                 color=AppColors.ERROR,
             )
         )
+    if state.plan_edit_error_key:
+        rows.append(error_text(I18n.get(state.plan_edit_error_key)))
+    if state.plan_edit_error_code:
+        rows.append(error_text(I18n.get("agent_research_error_fmt").format(code=state.plan_edit_error_code)))
+    if state.plan_editing and edit_handlers is not None:
+
+        async def _save_plan_edit(_e: ft.ControlEvent | None = None) -> None:
+            await edit_handlers.on_save()
+
+        for index, step in enumerate(state.plan_edit_steps):
+            rows.append(
+                ft.Column(
+                    [
+                        ft.TextField(
+                            key=f"agent_research_plan_edit_content_{index}",
+                            value=step.content,
+                            label=I18n.get("agent_research_plan_edit_content"),
+                            multiline=True,
+                            min_lines=1,
+                            max_lines=3,
+                            text_size=AppStyles.FONT_SIZE_BODY_SM,
+                            disabled=state.plan_save_pending,
+                            on_change=lambda e, i=index: edit_handlers.on_content_change(i, e.control.value or ""),
+                        ),
+                        ft.Row(
+                            [
+                                ft.TextField(
+                                    key=f"agent_research_plan_edit_depends_{index}",
+                                    value=step.depends_text,
+                                    label=I18n.get("agent_research_plan_edit_depends"),
+                                    hint_text=I18n.get("agent_research_plan_edit_depends_hint"),
+                                    text_size=AppStyles.FONT_SIZE_CAPTION,
+                                    disabled=state.plan_save_pending,
+                                    on_change=lambda e, i=index: edit_handlers.on_depends_change(
+                                        i, e.control.value or ""
+                                    ),
+                                ),
+                                ft.IconButton(
+                                    icon=ft.Icons.DELETE_OUTLINE,
+                                    icon_size=AppStyles.FONT_SIZE_TITLE,
+                                    tooltip=I18n.get("agent_research_plan_edit_remove"),
+                                    disabled=state.plan_save_pending,
+                                    on_click=lambda _e, i=index: edit_handlers.on_remove_step(i),
+                                ),
+                            ],
+                            spacing=AppStyles.SPACING_XS,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    ],
+                    spacing=AppStyles.SPACING_XS,
+                )
+            )
+        rows.append(
+            ft.Row(
+                [
+                    ft.TextButton(
+                        content=ft.Text(I18n.get("agent_research_plan_edit_add"), size=AppStyles.FONT_SIZE_CAPTION),
+                        icon=ft.Icons.ADD,
+                        disabled=state.plan_save_pending,
+                        on_click=lambda _e: edit_handlers.on_add_step(),
+                    ),
+                    ft.FilledButton(
+                        content=ft.Text(I18n.get("agent_research_plan_edit_save"), size=AppStyles.FONT_SIZE_BODY_SM),
+                        disabled=state.plan_save_pending,
+                        on_click=_save_plan_edit,
+                    ),
+                    ft.TextButton(
+                        content=ft.Text(I18n.get("agent_research_plan_edit_cancel"), size=AppStyles.FONT_SIZE_CAPTION),
+                        disabled=state.plan_save_pending,
+                        on_click=lambda _e: edit_handlers.on_cancel(),
+                    ),
+                ],
+                spacing=AppStyles.SPACING_XS,
+                alignment=ft.MainAxisAlignment.END,
+            )
+        )
+        return section_card(rows)
     if not state.plan_steps and not state.plan_pending:
         rows.append(hint_text("agent_research_plan_empty"))
     for index, step in enumerate(state.plan_steps, start=1):
         rows.append(_build_plan_step_row(index, step))
     if state.plan_reference is not None:
-        rows.append(
-            ft.Row(
-                [
-                    ft.FilledButton(
-                        content=ft.Text(I18n.get("agent_research_start_plan"), size=AppStyles.FONT_SIZE_BODY_SM),
-                        disabled=state.composer_pending,
-                        on_click=lambda _e: on_start_plan(),
-                    )
-                ],
-                alignment=ft.MainAxisAlignment.END,
+        buttons: list[ft.Control] = []
+        if state.plan_steps and edit_handlers is not None:
+            buttons.append(
+                ft.TextButton(
+                    content=ft.Text(I18n.get("agent_research_plan_edit_begin"), size=AppStyles.FONT_SIZE_CAPTION),
+                    icon=ft.Icons.EDIT_NOTE,
+                    disabled=state.plan_pending,
+                    on_click=lambda _e: edit_handlers.on_begin_edit(),
+                )
+            )
+        buttons.append(
+            ft.FilledButton(
+                content=ft.Text(I18n.get("agent_research_start_plan"), size=AppStyles.FONT_SIZE_BODY_SM),
+                disabled=state.composer_pending,
+                on_click=lambda _e: on_start_plan(),
             )
         )
+        rows.append(ft.Row(buttons, spacing=AppStyles.SPACING_XS, alignment=ft.MainAxisAlignment.END))
     return section_card(rows)
 
 
