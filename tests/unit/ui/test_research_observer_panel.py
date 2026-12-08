@@ -1519,6 +1519,50 @@ def test_execution_row_with_children_exposes_expand_toggle() -> None:
     assert toggle.icon == ft.Icons.EXPAND_LESS
 
 
+def test_execution_row_uses_human_title_and_localized_state() -> None:
+    state = ResearchObserverState(
+        available=True,
+        execution_nodes=(
+            ExecutionNodeView(
+                execution_id="e-uuid-leaf",
+                parent_execution_id=None,
+                display_state="running",
+                goal_coverage="partial",
+                model_attempt_count=1,
+                tool_call_count=0,
+                active_ms=10,
+                depth=0,
+                has_children=False,
+                execution_kind="leaf",
+                step_index=2,
+            ),
+        ),
+    )
+
+    rows = build_execution_section(
+        state,
+        on_toggle_execution=lambda _execution_id: None,
+        on_select_execution=lambda _execution_id: None,
+    )
+    texts = _control_texts(rows)
+    title = I18n.get("agent_research_execution_node_leaf_fmt").format(index=2)
+
+    assert title in texts, "子任务标题须可读（步骤序号 + 类别），不得直出 UUID"
+    assert (
+        I18n.get("agent_research_execution_progress_fmt").format(
+            state=I18n.get("agent_research_exec_state_running"),
+            models=1,
+            tools=0,
+            active_ms=10,
+            coverage="partial",
+        )
+        in texts
+    ), "展示状态须本地化，不得直出运行期状态码"
+    assert all("e-uuid-leaf" not in text for text in texts), "原始执行 UUID 不得作为可见文案"
+    title_controls = [control for control in _walk(rows) if isinstance(control, ft.Text) and control.value == title]
+    assert title_controls and title_controls[0].tooltip == "e-uuid-leaf", "UUID 仅作悬浮提示保留"
+
+
 def _build_three_segment_body() -> ft.Column:
     state = ResearchObserverState(available=True, composer_available=True, session_id="s1")
     return _build_body(

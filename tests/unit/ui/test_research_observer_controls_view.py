@@ -202,8 +202,17 @@ class TestControlSectionStates:
         withdraws = _buttons_named(rows, I18n.get("agent_research_control_withdraw"))
         assert withdraws[0].tooltip == I18n.get(CONTROL_DISABLED_DISPATCHED)
         assert _buttons_named(rows, I18n.get("agent_research_control_terminate"))[1].disabled is True
-        assert "e-1 · running" in _texts(rows)
-        assert "e-2 · ended" in _texts(rows)
+        root_title = I18n.get("agent_research_execution_node_root")
+        texts = _texts(rows)
+        running_row = f"{root_title} · {I18n.get('agent_research_exec_state_running')}"
+        ended_row = f"{root_title} · {I18n.get('agent_research_exec_state_ended')}"
+        assert running_row in texts
+        assert ended_row in texts
+        assert all("e-1 ·" not in text and "e-2 ·" not in text for text in texts), "不得直出执行 UUID 与状态码"
+        titled = [
+            control for control in _iter_controls(rows) if isinstance(control, ft.Text) and control.value == running_row
+        ]
+        assert titled and titled[0].tooltip == "e-1", "UUID 仅作悬浮提示保留"
 
     def test_pause_reason_when_no_round_and_retry_reason_keys(self) -> None:
         queued = _node("e-1", current_round_id=None)

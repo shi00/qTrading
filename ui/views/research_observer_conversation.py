@@ -22,7 +22,14 @@ from ui.viewmodels.research_observer_view_model import (
     SessionDraftView,
     SessionMessageView,
 )
-from ui.views.research_observer_widgets import assistant_markdown, error_text, hint_text, section_title
+from ui.views.research_observer_widgets import (
+    assistant_markdown,
+    error_text,
+    execution_node_title,
+    execution_state_label,
+    hint_text,
+    section_title,
+)
 
 _ROLE_KEYS = {
     "user": "agent_research_role_user",
@@ -530,13 +537,14 @@ def build_execution_row(
     details = ft.Column(
         [
             ft.Text(
-                node.execution_id,
+                execution_node_title(node.execution_kind, node.step_index),
                 size=AppStyles.FONT_SIZE_BODY_SM,
                 color=AppColors.TEXT_PRIMARY,
+                tooltip=node.execution_id,
             ),
             ft.Text(
                 I18n.get("agent_research_execution_progress_fmt").format(
-                    state=node.display_state,
+                    state=execution_state_label(node.display_state),
                     models=node.model_attempt_count,
                     tools=node.tool_call_count,
                     active_ms=node.active_ms,
@@ -557,6 +565,14 @@ def build_execution_row(
     )
 
 
+def _execution_title_map(state: ResearchObserverState) -> dict[str, str]:
+    """执行 id → 可读标题（不在投影内的历史 id 原样显示，不猜类别）。"""
+
+    return {
+        node.execution_id: execution_node_title(node.execution_kind, node.step_index) for node in state.execution_nodes
+    }
+
+
 def build_execution_section(
     state: ResearchObserverState,
     *,
@@ -565,6 +581,7 @@ def build_execution_section(
 ) -> list[ft.Control]:
     """子任务树区（父执行 → 子执行；观察位置可切换，均不控制执行）。"""
 
+    titles = _execution_title_map(state)
     execution_header: list[ft.Control] = [section_title("agent_research_executions")]
     if state.selected_execution_id is not None:
         execution_header.append(
@@ -580,7 +597,7 @@ def build_execution_section(
         rows.append(
             ft.Text(
                 I18n.get("agent_research_observation_path_fmt").format(
-                    path=" › ".join(state.observation_path),
+                    path=" › ".join(titles.get(execution_id, execution_id) for execution_id in state.observation_path),
                 ),
                 size=AppStyles.FONT_SIZE_CAPTION,
                 color=AppColors.TEXT_HINT,
@@ -601,7 +618,9 @@ def build_execution_section(
     if state.selected_execution_id is not None:
         rows.append(
             ft.Text(
-                I18n.get("agent_research_observing_fmt").format(execution_id=state.selected_execution_id),
+                I18n.get("agent_research_observing_fmt").format(
+                    execution_id=titles.get(state.selected_execution_id, state.selected_execution_id),
+                ),
                 size=AppStyles.FONT_SIZE_CAPTION,
                 color=AppColors.TEXT_HINT,
             )

@@ -509,6 +509,8 @@ class ExecutionNodeView:
     current_round_id: str | None = None
     revision: int = 0
     dispatch_closed: bool = False
+    #: 树内 1-based 展示序号（按展开顺序编号；0 表示未编号，视图不带序号）。
+    step_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -2179,6 +2181,7 @@ def _flatten_executions(
                 current_round_id=getattr(execution, "current_round_id", None),
                 revision=int(getattr(execution, "revision", 0) or 0),
                 dispatch_closed=bool(getattr(execution, "dispatch_closed", False)),
+                step_index=len(nodes) + 1,
             )
         )
         if execution.execution_id in collapsed:

@@ -18,7 +18,14 @@ from ui.viewmodels.research_observer_view_model import (
     ExecutionNodeView,
     ResearchObserverState,
 )
-from ui.views.research_observer_widgets import error_text, hint_text, section_card, section_title
+from ui.views.research_observer_widgets import (
+    error_text,
+    execution_node_title,
+    execution_state_label,
+    hint_text,
+    section_card,
+    section_title,
+)
 
 #: 原因类动作（点击后进入原因输入，不直接提交）。
 _REASON_ACTIONS = frozenset({"terminate", "close_unknown"})
@@ -153,9 +160,13 @@ def build_control_section(
             ft.Row(
                 [
                     ft.Text(
-                        f"{node.execution_id} · {node.display_state}",
+                        (
+                            f"{execution_node_title(node.execution_kind, node.step_index)}"
+                            f" · {execution_state_label(node.display_state)}"
+                        ),
                         size=AppStyles.FONT_SIZE_BODY_SM,
                         color=AppColors.TEXT_PRIMARY,
+                        tooltip=node.execution_id,
                     ),
                     ft.Row(buttons, spacing=AppStyles.SPACING_XS, wrap=True, expand=True),
                 ],

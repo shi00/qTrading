@@ -29,7 +29,12 @@ from ui.viewmodels.research_observer_view_model import (
     SessionArtifactView,
     SessionOriginView,
 )
-from ui.views.research_observer_widgets import hint_text, section_card, section_title
+from ui.views.research_observer_widgets import (
+    artifact_kind_label,
+    hint_text,
+    section_card,
+    section_title,
+)
 
 #: 服务端正文不可用原因的已知映射；未知原因按原始码展示（未知即未知，不猜语义）。
 _ARTIFACT_UNAVAILABLE_KEYS = {
@@ -321,12 +326,13 @@ def build_artifact_card(
     """
 
     selection_key = f"{artifact.artifact_id}:{artifact.artifact_version}"
+    title = f"{artifact_kind_label(artifact.artifact_kind)} · v{artifact.artifact_version}"
     header_controls: list[ft.Control] = []
     if on_toggle_selection is not None:
         header_controls.append(
             ft.Checkbox(
                 value=selected,
-                label=f"{artifact.artifact_kind} · v{artifact.artifact_version}",
+                label=title,
                 label_style=ft.TextStyle(
                     size=AppStyles.FONT_SIZE_BODY_SM,
                     weight=ft.FontWeight.BOLD,
@@ -334,24 +340,19 @@ def build_artifact_card(
                 ),
                 on_change=lambda _e, key=selection_key: on_toggle_selection(key),
                 key=f"agent_research_artifact_select_{selection_key}",
+                tooltip=artifact.execution_id,
             )
         )
     else:
         header_controls.append(
             ft.Text(
-                f"{artifact.artifact_kind} · v{artifact.artifact_version}",
+                title,
                 size=AppStyles.FONT_SIZE_BODY_SM,
                 weight=ft.FontWeight.BOLD,
                 color=AppColors.TEXT_PRIMARY,
+                tooltip=artifact.execution_id,
             )
         )
-    header_controls.append(
-        ft.Text(
-            artifact.execution_id,
-            size=AppStyles.FONT_SIZE_CAPTION,
-            color=AppColors.TEXT_HINT,
-        )
-    )
     header = ft.Row(header_controls, spacing=AppStyles.SPACING_SM)
     verification_text = artifact_verification_text(artifact)
     rows: list[ft.Control] = []
