@@ -349,6 +349,14 @@ def _projected_tokens(value: object) -> int:
     return value
 
 
+def _projected_duration(value: object) -> int | None:
+    """attempt 耗时读数：非非负整数一律 None（未知，不填 0）。"""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _failed_cost_projection(
     ledger_refs: tuple[str, ...], attempt_refs: tuple[str, ...], read_error: str
 ) -> CostProjection:
@@ -365,6 +373,8 @@ def _failed_cost_projection(
         unpriced_attempts=0,
         unpriced_input_tokens=0,
         unpriced_output_tokens=0,
+        total_duration_ms=None,
+        unmeasured_duration_attempts=0,
     )
 
 
@@ -614,7 +624,14 @@ class AgentService:
         unpriced_attempts = sum(1 for ref in declared_attempts if ref not in observed)
         unpriced_input_tokens = 0
         unpriced_output_tokens = 0
+        total_duration_ms: int | None = None
+        unmeasured_duration_attempts = unpriced_attempts
         for row in observed.values():
+            duration_ms = _projected_duration(row.get("duration_ms"))
+            if duration_ms is None:
+                unmeasured_duration_attempts += 1
+            else:
+                total_duration_ms = duration_ms if total_duration_ms is None else total_duration_ms + duration_ms
             amount = _projected_cost(row.get("cost_cny"))
             if amount is None:
                 unpriced_attempts += 1
@@ -637,6 +654,8 @@ class AgentService:
             unpriced_attempts=unpriced_attempts,
             unpriced_input_tokens=unpriced_input_tokens,
             unpriced_output_tokens=unpriced_output_tokens,
+            total_duration_ms=total_duration_ms,
+            unmeasured_duration_attempts=unmeasured_duration_attempts,
         )
 
     async def read_events(self, query: EventReadQuery) -> EventPage:

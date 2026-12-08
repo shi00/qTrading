@@ -5339,6 +5339,11 @@ class CostProjection:
     - **未计价**：``unpriced_attempts``（cost 为 NULL，或引用存在但账本无行）与
       对应 ``unpriced_input_tokens`` / ``unpriced_output_tokens``（未知成本的用量规模）。
 
+    **模型等待时长**：``total_duration_ms`` 为已执行 attempt 的 ``duration_ms``
+    合计（无有效读数时为 ``None``，未知不填 0）；``unmeasured_duration_attempts``
+    为缺失/非法时长读数与账本缺行的 attempt 数——大于 0 时合计只是部分值，
+    展示层不得把部分合计冒充总等待。
+
     ``ledger_refs`` / ``attempt_refs`` 去重保序回传，引用不因读取失败或账本缺行丢失。
     """
 
@@ -5352,6 +5357,8 @@ class CostProjection:
     unpriced_attempts: int
     unpriced_input_tokens: int
     unpriced_output_tokens: int
+    total_duration_ms: int | None = None
+    unmeasured_duration_attempts: int = 0
 
 
 @dataclass(frozen=True, slots=True)

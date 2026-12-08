@@ -881,7 +881,11 @@ class BudgetEstimate:
 
 @dataclass(frozen=True)
 class CostUsageView:
-    """费用只读投影（本轮/累计）：已知、未计价、预留中、未知、读取失败分列。"""
+    """费用只读投影（本轮/累计）：已知、未计价、预留中、未知、读取失败分列。
+
+    ``total_duration_ms`` / ``unmeasured_duration_attempts`` 为账本 attempt 耗时
+    合计与未测量计数（缺失为 None/0，不填伪值）；仅未测量为 0 时合计可作总等待。
+    """
 
     state: str
     state_key: str
@@ -890,6 +894,8 @@ class CostUsageView:
     unpriced_attempts: int | None
     truncated: bool
     read_error: str | None
+    total_duration_ms: int | None = None
+    unmeasured_duration_attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -2444,6 +2450,8 @@ def cost_state_view(
     unpriced_attempts: int | None = None,
     truncated: bool = False,
     read_error: str | None = None,
+    total_duration_ms: int | None = None,
+    unmeasured_duration_attempts: int = 0,
 ) -> CostUsageView:
     """费用状态 → 只读视图（未知/未计价不提升为已知金额）。"""
 
@@ -2455,6 +2463,8 @@ def cost_state_view(
         unpriced_attempts=unpriced_attempts,
         truncated=truncated,
         read_error=read_error,
+        total_duration_ms=total_duration_ms,
+        unmeasured_duration_attempts=unmeasured_duration_attempts,
     )
 
 
@@ -2462,6 +2472,18 @@ def unavailable_cost_view(error_key: str | None = None) -> CostUsageView:
     """费用读取面不可用/失败（不显示 0，不冒充已结算）。"""
 
     return cost_state_view("failed" if error_key else "unknown", read_error=error_key)
+
+
+def _projection_duration_fields(projection: Any) -> tuple[int | None, int]:
+    """账本投影 → (耗时合计, 未测量数)；非法/缺失读数按未知处理（R21）。"""
+
+    total = getattr(projection, "total_duration_ms", None)
+    valid_total = total if isinstance(total, int) and not isinstance(total, bool) and total >= 0 else None
+    unmeasured = getattr(projection, "unmeasured_duration_attempts", 0)
+    valid_unmeasured = (
+        unmeasured if isinstance(unmeasured, int) and not isinstance(unmeasured, bool) and unmeasured >= 0 else 0
+    )
+    return valid_total, valid_unmeasured
 
 
 def _parse_wire_moment(value: object) -> datetime | None:
@@ -4956,6 +4978,9 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         if not self._usage_write_is_current(ticket, origin_session_id):
             return
         values = derive_duration_values(snapshot)
+        if round_view.total_duration_ms is not None and round_view.unmeasured_duration_attempts == 0:
+            # 账本 attempt 耗时合计完整时才作为模型等待；部分合计保持未知（R21）。
+            values["model_wait"] = round_view.total_duration_ms
         self._set_state(
             usage_round=round_view,
             usage_cumulative=cumulative,
@@ -4992,7 +5017,13 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         if cost_state == "known" and not ledger_refs:
             # 账本无引用且模型调用计数为 0：确实零费用（已知零，与未知可区分）。
             if attempt_count == 0:
-                return cost_state_view("known", known_cny=Decimal("0"), reserved_cny=Decimal("0"))
+                return cost_state_view(
+                    "known",
+                    known_cny=Decimal("0"),
+                    reserved_cny=Decimal("0"),
+                    total_duration_ms=0,
+                    unmeasured_duration_attempts=0,
+                )
             return cost_state_view("unknown")
         if cost_state in ("unpriced", "reserved", "unknown"):
             return cost_state_view(cast(str, cost_state))
@@ -5011,22 +5042,32 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             return unavailable_cost_view(self._error_code(e))
         if getattr(projection, "read_state", None) != "ok":
             return unavailable_cost_view(getattr(projection, "read_error", None) or "read_failed")
+        total_duration_ms, unmeasured_duration_attempts = _projection_duration_fields(projection)
         known = _decimal_amount(getattr(projection, "known_cny", None))
         unpriced = getattr(projection, "unpriced_attempts", None)
         if known is None:
-            return cost_state_view("unknown", unpriced_attempts=unpriced if isinstance(unpriced, int) else None)
+            return cost_state_view(
+                "unknown",
+                unpriced_attempts=unpriced if isinstance(unpriced, int) else None,
+                total_duration_ms=total_duration_ms,
+                unmeasured_duration_attempts=unmeasured_duration_attempts,
+            )
         if isinstance(unpriced, int) and unpriced > 0:
             return cost_state_view(
                 "partial",
                 known_cny=known,
                 reserved_cny=_decimal_amount(getattr(projection, "reserved_cny", None)),
                 unpriced_attempts=unpriced,
+                total_duration_ms=total_duration_ms,
+                unmeasured_duration_attempts=unmeasured_duration_attempts,
             )
         return cost_state_view(
             "known",
             known_cny=known,
             reserved_cny=_decimal_amount(getattr(projection, "reserved_cny", None)),
             unpriced_attempts=unpriced if isinstance(unpriced, int) else None,
+            total_duration_ms=total_duration_ms,
+            unmeasured_duration_attempts=unmeasured_duration_attempts,
         )
 
     async def _project_cumulative_cost(

@@ -3392,7 +3392,7 @@
     "agent_research_duration_source_queue": "用户提问提交时间 → 执行行创建时间",
     "agent_research_duration_source_user_wait": "决定提出时间 → 答复被消费时间（逐条求和）",
     "agent_research_duration_source_work": "执行摘要累计活跃时长 active_ms",
-    "agent_research_duration_source_model_wait": "模型尝试时间戳未提供只读投影",
+    "agent_research_duration_source_model_wait": "模型调用尝试耗时合计（账本 attempt 读数）",
     "agent_research_duration_source_save": "执行结束时间 → 成果发布时间（取最大值）",
     "agent_comparison_title": "多模型对比",
     "agent_comparison_toggle": "对比",

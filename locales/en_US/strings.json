@@ -3392,7 +3392,7 @@
     "agent_research_duration_source_queue": "user question commit time → execution row creation time",
     "agent_research_duration_source_user_wait": "decision creation time → answer consumed time (summed per decision)",
     "agent_research_duration_source_work": "execution summary cumulative active_ms",
-    "agent_research_duration_source_model_wait": "model attempt timestamps are not exposed by the read projection",
+    "agent_research_duration_source_model_wait": "sum of model attempt durations from the ledger (attempt readings)",
     "agent_research_duration_source_save": "execution end time → artifact publish time (max)",
     "agent_comparison_title": "Model comparison",
     "agent_comparison_toggle": "Compare",

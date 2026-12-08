@@ -131,6 +131,8 @@ def _projection(
     unpriced_attempts: int | None = 0,
     read_state: str = "ok",
     read_error: str | None = None,
+    total_duration_ms: int | None = None,
+    unmeasured_duration_attempts: int = 0,
 ) -> Any:
     return SimpleNamespace(
         known_cny=known_cny,
@@ -138,6 +140,8 @@ def _projection(
         unpriced_attempts=unpriced_attempts,
         read_state=read_state,
         read_error=read_error,
+        total_duration_ms=total_duration_ms,
+        unmeasured_duration_attempts=unmeasured_duration_attempts,
     )
 
 
@@ -937,6 +941,30 @@ class TestDurationSegments:
             "model_wait": None,
             "save": 2250,
         }
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_fills_model_wait_from_complete_projection(self) -> None:
+        service = _Service(projection=_projection(total_duration_ms=4200))
+        vm = _make_vm(service, model_catalog=_Catalog())
+
+        await vm.refresh("s-1")
+
+        model_wait = next(segment for segment in vm.state.durations if segment.segment == "model_wait")
+        assert model_wait.value_ms == 4200
+        assert model_wait.unknown_key is None
+        assert vm.state.usage_round is not None
+        assert vm.state.usage_round.total_duration_ms == 4200
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_keeps_model_wait_unknown_when_attempts_unmeasured(self) -> None:
+        service = _Service(projection=_projection(total_duration_ms=4200, unmeasured_duration_attempts=1))
+        vm = _make_vm(service, model_catalog=_Catalog())
+
+        await vm.refresh("s-1")
+
+        model_wait = next(segment for segment in vm.state.durations if segment.segment == "model_wait")
+        assert model_wait.value_ms is None, "部分 attempt 无耗时读数时不得把部分合计冒充总等待"
+        assert model_wait.unknown_key == DURATION_UNKNOWN_KEY
 
 
 class TestFrozenSelection:
