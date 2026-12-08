@@ -21,6 +21,7 @@ from ui.viewmodels.research_observer_view_model import (
     ResearchObserverState,
     SessionDraftView,
     SessionMessageView,
+    SessionOriginView,
 )
 from ui.views.research_observer_widgets import (
     assistant_markdown,
@@ -686,7 +687,7 @@ def build_session_draft_card(
         rows.append(error_text(I18n.get("agent_research_draft_error_fmt").format(code=state.draft_error_code)))
     draft = state.session_draft
     if draft is not None:
-        rows.extend(_draft_detail_rows(draft))
+        rows.extend(_draft_detail_rows(draft, origin=state.session_origin))
     if (
         on_send_draft is not None
         and draft is not None
@@ -711,7 +712,40 @@ def build_session_draft_card(
     )
 
 
-def _draft_detail_rows(draft: SessionDraftView) -> list[ft.Control]:
+def _draft_origin_rows(origin: SessionOriginView) -> list[ft.Control]:
+    """草稿对象来源的结构化键值（只渲染已知项，不展示原始 JSON 载荷）。"""
+
+    rows: list[ft.Control] = []
+    object_text = origin.display_name or origin.object_id
+    fields = (
+        ("agent_research_draft_origin_object", object_text),
+        ("agent_research_draft_origin_kind", origin.object_kind),
+        ("agent_research_draft_origin_version", origin.object_version),
+        ("agent_research_draft_origin_source", origin.source_module),
+        ("agent_research_draft_origin_available_at", origin.available_at),
+        ("agent_research_draft_origin_period", origin.period),
+    )
+    for key, value in fields:
+        if value:
+            rows.append(
+                ft.Text(
+                    I18n.get(key).format(value=value),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_HINT,
+                )
+            )
+    for name, value in origin.summary_items:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_draft_origin_summary_fmt").format(name=name, value=value),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    return rows
+
+
+def _draft_detail_rows(draft: SessionDraftView, *, origin: SessionOriginView | None = None) -> list[ft.Control]:
     """草稿详情（清理/移出/空稿/无稿分列如实标注；正文与选择只读展示）。"""
 
     def hint(key: str) -> ft.Text:
@@ -779,10 +813,13 @@ def _draft_detail_rows(draft: SessionDraftView) -> list[ft.Control]:
                 color=AppColors.TEXT_HINT,
             )
         )
+    if origin is not None:
+        rows.extend(_draft_origin_rows(origin))
+    elif draft.object_context is not None:
+        rows.append(hint("agent_research_draft_origin_unavailable"))
     fragments = (
         ("agent_research_draft_model_selection_fmt", draft.model_selection),
         ("agent_research_draft_send_target_fmt", draft.send_target),
-        ("agent_research_draft_object_context_fmt", draft.object_context),
         ("agent_research_draft_role_prompt_fmt", draft.role_prompt_selection),
     )
     for key, value in fragments:

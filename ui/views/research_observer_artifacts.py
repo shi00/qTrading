@@ -31,6 +31,7 @@ from ui.viewmodels.research_observer_view_model import (
 )
 from ui.views.research_observer_widgets import (
     artifact_kind_label,
+    assistant_markdown,
     hint_text,
     section_card,
     section_title,
@@ -379,13 +380,7 @@ def build_artifact_card(
     if loaded is not None:
         if loaded.body_available:
             if loaded.body_text:
-                rows.append(
-                    ft.Text(
-                        loaded.body_text,
-                        size=AppStyles.FONT_SIZE_CAPTION,
-                        color=AppColors.TEXT_PRIMARY,
-                    )
-                )
+                rows.append(assistant_markdown(loaded.body_text))
             if loaded.truncated:
                 rows.append(
                     ft.Text(
@@ -404,13 +399,7 @@ def build_artifact_card(
             )
     elif artifact.body_available:
         # 首屏已携正文：直接展示，不再给「读取正文」入口（避免把已有正文标成未载入）
-        rows.append(
-            ft.Text(
-                artifact.body_text or "",
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_PRIMARY,
-            )
-        )
+        rows.append(assistant_markdown(artifact.body_text or ""))
     else:
         rows.append(
             ft.Text(
