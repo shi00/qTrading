@@ -1455,6 +1455,7 @@ _R16_SINGLETON_CLASSES = frozenset(
         "AnswerConsumerRegistry",
         "TerminalStateDaoRegistry",
         "InFlightApprovalTokens",
+        "InFlightDataConsentWaits",
     }
 )
 
