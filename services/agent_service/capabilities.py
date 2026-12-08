@@ -17,7 +17,7 @@ import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from string import Formatter
 from typing import Any, Protocol, cast
 
@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
     ModelMessage,
+    TextPart,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -320,6 +321,7 @@ def build_summarizing_compaction(
     summary_window_tokens: int | None = None,
     summary_output_reserve_tokens: int = 0,
     tokenizer_model: str | None = None,
+    supports_image_input: bool = False,
 ) -> SummarizingCompaction[Any]:
     """装配摘要压缩，摘要出口与主轮同一绑定模型（summary 一账）。
 
@@ -366,6 +368,8 @@ def build_summarizing_compaction(
         raise ValueError("summary_prompt must contain a `{messages}` placeholder and no other replacement field")
     if not isinstance(instructions, str) or not instructions.strip():
         raise ValueError("instructions must be non-empty text")
+    if not isinstance(supports_image_input, bool):
+        raise ValueError("supports_image_input must be a bool")
     if summary_window_tokens is not None and (
         isinstance(summary_window_tokens, bool)
         or not isinstance(summary_window_tokens, int)
@@ -385,6 +389,7 @@ def build_summarizing_compaction(
                 window_tokens=summary_window_tokens,
                 output_reserve_tokens=summary_output_reserve_tokens,
                 tokenizer_model=tokenizer_model,
+                supports_image_input=supports_image_input,
             ),
         )
     return SummarizingCompaction(
@@ -500,23 +505,121 @@ def _contains_binary_content(messages: Sequence[Any]) -> bool:
     return False
 
 
+#: 可估窗的图片媒体类型（其余二进制仍按不可估拒绝放行）。
+_ESTIMABLE_IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg"})
+#: 视觉分块参数（与主流视觉模型的分块计价口径一致：512px 分块 × 170 + 85）。
+_IMAGE_TILE_PIXELS = 512
+_IMAGE_TILE_TOKENS = 170
+_IMAGE_BASE_TOKENS = 85
+
+
+def _collect_binary_contents(messages: Sequence[Any]) -> tuple[list[BinaryContent], bool]:
+    """收集待发消息内的二进制内容；嵌套过深返回第二项 ``True``（按不可估处理）。"""
+
+    found: list[BinaryContent] = []
+    overflow = False
+
+    def _walk(value: Any, depth: int) -> None:
+        nonlocal overflow
+        if overflow:
+            return
+        if depth > 8:
+            overflow = True
+            return
+        if isinstance(value, BinaryContent):
+            found.append(value)
+            return
+        if isinstance(value, DataCapabilityPart):
+            _walk(getattr(value, "content", None), depth + 1)
+            return
+        if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            for item in value:
+                _walk(item, depth + 1)
+            return
+        content = getattr(value, "content", None)
+        if content is not None and content is not value:
+            _walk(content, depth + 1)
+
+    for message in messages:
+        _walk(getattr(message, "parts", ()), 1)
+    return found, overflow
+
+
+def _estimate_image_tokens(content: BinaryContent) -> int | None:
+    """按图片像素分块估算视觉 token；非 PNG/JPEG 或不可解码 → ``None``（不猜）。"""
+
+    if content.media_type not in _ESTIMABLE_IMAGE_MEDIA_TYPES:
+        return None
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+
+        with Image.open(BytesIO(content.data)) as image:
+            width, height = image.size
+    except Exception:
+        return None
+    if width < 1 or height < 1:
+        return None
+    tiles_x = -(-width // _IMAGE_TILE_PIXELS)
+    tiles_y = -(-height // _IMAGE_TILE_PIXELS)
+    return tiles_x * tiles_y * _IMAGE_TILE_TOKENS + _IMAGE_BASE_TOKENS
+
+
+def _redact_binary_parts(value: Any, depth: int = 0) -> Any:
+    """把二进制内容替换为空文本分片，仅用于文本侧 token 估算（不改原消息）。"""
+
+    if depth > 8:
+        raise ValueError("binary content nested too deeply")
+    if isinstance(value, BinaryContent):
+        return TextPart(content="")
+    if isinstance(value, DataCapabilityPart):
+        return replace(value, content=_redact_binary_parts(getattr(value, "content", None), depth + 1))
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_redact_binary_parts(item, depth + 1) for item in value]
+    return value
+
+
 def _estimate_payload_input_tokens(
-    messages: Sequence[ModelMessage], parameters: Any, *, tokenizer_model: str | None = None
+    messages: Sequence[ModelMessage],
+    parameters: Any,
+    *,
+    tokenizer_model: str | None = None,
+    supports_image_input: bool = False,
 ) -> tuple[int | None, bool]:
     """按最终待发载荷估算输入 token 下限（消息 + 工具 + 指令 + 输出 schema）。
 
     ``prepare_model_request`` 与本模型 ``request``/``request_stream`` 终审共用同一
-    估算口径：终审不能只算 messages，否则工具/指令本身接近窗口时会少算放行。
+    估算口径。图片（PNG/JPEG）仅在连接显式声明视觉直传时按分块窗口估窗
+    （``ceil(w/512) * ceil(h/512) * 170 + 85``），并如实标注未核验；其它二进制、
+    未声明视觉或不可解码图片仍返回 ``(None, False)``（拒绝放行，不猜）。
     """
 
     from pydantic_ai.messages import ModelMessagesTypeAdapter
 
     from services.ai_service.token_budget import count_tokens_with_basis
 
-    if _contains_binary_content(messages):
+    image_tokens = 0
+    binaries, overflow = _collect_binary_contents(messages)
+    if overflow:
         return None, False
+    messages_for_text: list[ModelMessage] = list(messages)
+    if binaries:
+        if not supports_image_input:
+            return None, False
+        for content in binaries:
+            estimate = _estimate_image_tokens(content)
+            if estimate is None:
+                return None, False
+            image_tokens += estimate
+        try:
+            messages_for_text = [
+                replace(message, parts=_redact_binary_parts(getattr(message, "parts", ()))) for message in messages
+            ]
+        except (TypeError, ValueError):
+            return None, False
     try:
-        messages_text = ModelMessagesTypeAdapter.dump_json(messages).decode("utf-8")
+        messages_text = ModelMessagesTypeAdapter.dump_json(messages_for_text).decode("utf-8")
         tools_text = json.dumps(
             [
                 {
@@ -539,8 +642,9 @@ def _estimate_payload_input_tokens(
         return None, False
     instructions_text = "\n".join(part.content for part in (parameters.instruction_parts or []))
     texts = (messages_text, tools_text, output_schema_text, instructions_text)
-    total = 0
-    verified = True
+    total = image_tokens
+    # 图片按像素分块估窗，未经真实分词器核验；纯文本才可能计为已核。
+    verified = not binaries
     for text in texts:
         count, part_verified = count_tokens_with_basis(text, tokenizer_model)
         total += count
@@ -549,7 +653,10 @@ def _estimate_payload_input_tokens(
 
 
 def _estimate_request_input_tokens(
-    request_context: ModelRequestContext, *, tokenizer_model: str | None = None
+    request_context: ModelRequestContext,
+    *,
+    tokenizer_model: str | None = None,
+    supports_image_input: bool = False,
 ) -> tuple[int | None, bool]:
     """按最终待发请求估算输入 token 下限（I47 窗口门，与费用预估同源）。
 
@@ -568,6 +675,7 @@ def _estimate_request_input_tokens(
         request_context.messages,
         request_context.model_request_parameters,
         tokenizer_model=tokenizer_model,
+        supports_image_input=supports_image_input,
     )
 
 
@@ -615,6 +723,7 @@ class SummaryRequestWindowGuard(AbstractCapability[Any]):
     window_tokens: int
     output_reserve_tokens: int = 0
     tokenizer_model: str | None = None
+    supports_image_input: bool = False
     id: str | None = "summary_window_guard"
 
     def __post_init__(self) -> None:
@@ -628,12 +737,16 @@ class SummaryRequestWindowGuard(AbstractCapability[Any]):
             raise ValueError("output_reserve_tokens must be a non-negative int")
         if self.tokenizer_model is not None and (not isinstance(self.tokenizer_model, str) or not self.tokenizer_model):
             raise ValueError("tokenizer_model must be a non-empty text model reference or None")
+        if not isinstance(self.supports_image_input, bool):
+            raise ValueError("supports_image_input must be a bool")
 
     async def prepare_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         measured, measured_verified = _estimate_request_input_tokens(
-            request_context, tokenizer_model=self.tokenizer_model
+            request_context,
+            tokenizer_model=self.tokenizer_model,
+            supports_image_input=self.supports_image_input,
         )
         if measured is None:
             # 以 harness 的「摘要失败」信号（UnexpectedModelBehavior）中止本次摘要，而不是
@@ -720,6 +833,7 @@ class ContextWindowGate(AbstractCapability[Any]):
     window_tokens: int
     output_reserve_tokens: int
     tokenizer_model: str | None = None
+    supports_image_input: bool = False
     id: str | None = "context_window_gate"
 
     def __post_init__(self) -> None:
@@ -733,6 +847,8 @@ class ContextWindowGate(AbstractCapability[Any]):
             raise ValueError("output_reserve_tokens must be a non-negative int")
         if self.tokenizer_model is not None and (not isinstance(self.tokenizer_model, str) or not self.tokenizer_model):
             raise ValueError("tokenizer_model must be a non-empty text model reference or None")
+        if not isinstance(self.supports_image_input, bool):
+            raise ValueError("supports_image_input must be a bool")
 
     def get_ordering(self) -> CapabilityOrdering:
         # 二进制须先由原生 FileUnderstanding 展开成描述文本，再按展开后载荷计窗。
@@ -743,7 +859,9 @@ class ContextWindowGate(AbstractCapability[Any]):
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         measured, measured_verified = _estimate_request_input_tokens(
-            request_context, tokenizer_model=self.tokenizer_model
+            request_context,
+            tokenizer_model=self.tokenizer_model,
+            supports_image_input=self.supports_image_input,
         )
         if measured is None:
             raise _boundary_denied(
@@ -772,7 +890,10 @@ class ContextWindowGate(AbstractCapability[Any]):
         """终审：压缩后的完整载荷（消息+工具+指令+schema）仍超窗即拒绝放行，零外发。"""
 
         measured, measured_verified = _estimate_payload_input_tokens(
-            messages, parameters, tokenizer_model=self.tokenizer_model
+            messages,
+            parameters,
+            tokenizer_model=self.tokenizer_model,
+            supports_image_input=self.supports_image_input,
         )
         if measured is None:
             raise _boundary_denied("request payload unestimable (binary or unencodable input); refusing to dispatch")
@@ -859,6 +980,7 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
     summary_window_tokens: int | None = None
     summary_output_reserve_tokens: int = 0
     tokenizer_model: str | None = None
+    supports_image_input: bool = False
     id: str | None = "overflow_compaction"
 
     def __post_init__(self) -> None:
@@ -881,6 +1003,7 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
             summary_window_tokens=self.summary_window_tokens,
             summary_output_reserve_tokens=self.summary_output_reserve_tokens,
             tokenizer_model=self.tokenizer_model,
+            supports_image_input=self.supports_image_input,
         )
         try:
             compacted = await strategy.compact(list(request.messages), ctx)

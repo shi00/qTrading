@@ -385,6 +385,63 @@ def test_gate_final_payload_accepts_text_url() -> None:
     gate.enforce_final_payload([message], ModelRequestParameters())
 
 
+def _png_bytes(width: int, height: int) -> bytes:
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (width, height)).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def test_vision_image_is_estimated_by_tiles_when_declared(monkeypatch: Any) -> None:
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    monkeypatch.setattr(
+        "services.ai_service.token_budget.count_tokens_with_basis",
+        lambda text, model: (0, True),
+    )
+    message = ModelRequest(parts=[BinaryContent(data=_png_bytes(512, 1024), media_type="image/png")])
+
+    total, verified = _estimate_payload_input_tokens(
+        [message],
+        ModelRequestParameters(function_tools=[], output_tools=[]),
+        supports_image_input=True,
+    )
+
+    # 512x1024 → 1x2 分块 → 2*170+85；图片估窗不冒充已核验。
+    assert total == 425
+    assert verified is False
+
+
+def test_gate_rejects_image_when_vision_not_declared() -> None:
+    gate = ContextWindowGate(window_tokens=10_000_000, output_reserve_tokens=0)
+    message = ModelRequest(parts=[BinaryContent(data=_png_bytes(1, 1), media_type="image/png")])
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        gate.enforce_final_payload([message], ModelRequestParameters(function_tools=[], output_tools=[]))
+
+    assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        BinaryContent(data=b"RIFF0000WEBP", media_type="image/webp"),
+        BinaryContent(data=b"not really a png", media_type="image/png"),
+    ],
+)
+def test_gate_rejects_unsupported_or_undecodable_image(content: BinaryContent) -> None:
+    gate = ContextWindowGate(window_tokens=10_000_000, output_reserve_tokens=0, supports_image_input=True)
+    message = ModelRequest(parts=[content])
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        gate.enforce_final_payload([message], ModelRequestParameters(function_tools=[], output_tools=[]))
+
+    assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
+
+
 # ---------------------------------------------------------------------------
 # OverflowCompactionBridge
 # ---------------------------------------------------------------------------
