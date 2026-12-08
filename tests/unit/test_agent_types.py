@@ -317,6 +317,7 @@ class TestStateEnums:
     def test_verification_state_values(self) -> None:
         assert {item.value for item in VerificationState} == {
             "program_verified",
+            "partial_verified",
             "human_verified",
             "unverified",
             "unknown",
