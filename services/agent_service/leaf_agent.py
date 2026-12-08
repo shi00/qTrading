@@ -36,7 +36,7 @@ from typing import Any, Final, Literal, Protocol, cast
 
 from pydantic_ai import Agent, RunContext, ToolOutput, UnexpectedModelBehavior
 from pydantic_ai.agent import EventStreamHandler
-from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
+from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelFeatureUnsupportedError,
@@ -82,6 +82,7 @@ from services.agent_service.leaf_runtime import (
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
 from services.agent_service.roles import RoleCatalogService
 from services.agent_service.stream_events import SessionStreamEvent, build_sdk_event_stream_handler
+from services.agent_service.tool_search import apply_deferred_tool_loading, zh_aware_tool_search
 from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS, ToolRunScope, ToolRuntimeFactory
 from services.agent_service.workflows import NodeOutcome
 from utils.config.llm import (
@@ -1234,7 +1235,10 @@ async def run_leaf_agent(
                 context.node.node_id,
             )
             return _failed(context, LEAF_TOOL_SETUP_FAILED)
-    tools = tool_runtime.build_tools() if tool_runtime is not None else ()
+    mcp_tools = tool_runtime.build_tools() if tool_runtime is not None else ()
+    # A-5c：MCP 工具 >12 时延迟加载超出部分；无频次遥测时按只读优先 + 名称确定性保留。
+    mcp_tools, deferred_loading = apply_deferred_tool_loading(mcp_tools)
+    tools = mcp_tools
     if builtin_read_provider is not None:
         # A-5a：受控只读资料/标的工具（只读注解；标的范围与 PIT 截止日由提供者逐调用强制）。
         tools = (*build_builtin_read_tools(builtin_read_provider, mode=Mode.EXECUTE), *tools)
@@ -1255,6 +1259,9 @@ async def run_leaf_agent(
         ),
         tool_budget_total=MAX_TOOL_ROUNDS,
     )
+    if deferred_loading:
+        # 延迟工具必须能被发现：中英混合检索函数替换默认 keywords_search。
+        capabilities = (*capabilities, ToolSearch(strategy=zh_aware_tool_search))
     if tool_runtime is not None:
         # 原生审批闭环：工具声明 requires_approval，模型回合产出审批请求后由
         # handler 逐调用等待人答；批准后 SDK 执行真实工具并经元数据交接。
