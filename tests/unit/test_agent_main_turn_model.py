@@ -690,6 +690,7 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
             message_history: list[Any] | None = None,
             model_settings: dict[str, Any] | None = None,
             timeout: float | None = None,
+            deps: Any = None,
         ) -> Any:
             calls.append((usage_limits, model_settings, timeout))
             return SimpleNamespace(output="回答")
@@ -837,7 +838,7 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
     calls: list[tuple[str, Any]] = []
 
     class _Agent:
-        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None) -> Any:
+        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None, deps: Any = None) -> Any:
             calls.append((prompt, usage_limits))
             return SimpleNamespace(output="回答")
 
@@ -854,11 +855,34 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
     assert calls[0][1].tool_calls_limit == 20
 
 
+def test_invoke_agent_applies_configured_cost_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C-2：主回合与研究上限同源，配置上限时进入 ``UsageLimits.cost_limit``。"""
+
+    from decimal import Decimal
+
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: list[Any] = []
+
+    class _Agent:
+        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None, deps: Any = None) -> Any:
+            captured.append(usage_limits)
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+    monkeypatch.setattr(main_turn_model, "research_cost_limit_usd", lambda: Decimal("0.25"))
+
+    asyncio.run(main_turn_model._invoke_agent(object(), request=_request()))
+
+    assert captured[0].cost_limit == Decimal("0.25")
+
+
 def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.MonkeyPatch) -> None:
     import services.agent_service.main_turn_model as main_turn_model
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     captured: list[Any] = []
+    captured_deps: list[Any] = []
 
     class _Agent:
         async def run(
@@ -867,8 +891,10 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
             *,
             usage_limits: Any,
             message_history: list[Any] | None = None,
+            deps: Any = None,
         ) -> Any:
             captured.append(message_history)
+            captured_deps.append(deps)
             return SimpleNamespace(output="回答")
 
     monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
@@ -878,6 +904,8 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
 
     assert output == "回答"
     assert captured == [list(history)]
+    # A-5a：归属身份经 deps 注入，模型不可自行指定。
+    assert (captured_deps[0].user_scope, captured_deps[0].execution_id) == ("u1", "execution-1")
 
 
 def test_clarification_rejects_deferred_without_questions() -> None:

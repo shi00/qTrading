@@ -551,6 +551,9 @@ class SessionArtifactView:
     body_text: str | None
     body_available: bool
     published_at: str | None
+    #: C-1：结果载荷中的核验事实（缺失即 None/0，不猜默认）。
+    verification_state: str | None = None
+    data_warning_count: int = 0
 
 
 @dataclass(frozen=True)
@@ -2231,6 +2234,30 @@ def _project_messages(
     return tuple(projected)
 
 
+def _result_verification_fields(result_payload: Any) -> tuple[str | None, int]:
+    """结果载荷 → 核验投影；解析失败/缺字段一律 None/0（R21）。
+
+    权威载荷把可信度元数据放在 ``trust`` 节点（``encode_research_result_payload``），
+    不得从顶层取值——否则核验状态永远读不到、已知告警被丢弃（BT-03）。
+    """
+
+    if not isinstance(result_payload, str) or not result_payload:
+        return None, 0
+    try:
+        decoded = json.loads(result_payload)
+    except (TypeError, ValueError):
+        return None, 0
+    if not isinstance(decoded, dict):
+        return None, 0
+    trust = decoded.get("trust")
+    if not isinstance(trust, dict):
+        return None, 0
+    verification = trust.get("verification_state")
+    warnings = trust.get("data_warnings")
+    count = len(warnings) if isinstance(warnings, list) else 0
+    return (verification if isinstance(verification, str) else None, count)
+
+
 def _project_artifacts(
     artifacts: tuple[Any, ...],
     *,
@@ -2242,6 +2269,7 @@ def _project_artifacts(
     for item in artifacts:
         if only_ids is not None and item.execution_id not in only_ids:
             continue
+        verification_state, data_warning_count = _result_verification_fields(getattr(item, "result_payload", None))
         projected.append(
             SessionArtifactView(
                 artifact_id=item.artifact_id,
@@ -2253,6 +2281,8 @@ def _project_artifacts(
                 body_text=item.body_text,
                 body_available=item.body_text is not None,
                 published_at=item.published_at,
+                verification_state=verification_state,
+                data_warning_count=data_warning_count,
             )
         )
     return tuple(projected)

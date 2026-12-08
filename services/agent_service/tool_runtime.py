@@ -53,7 +53,8 @@ from jsonschema.exceptions import SchemaError
 from jsonschema.validators import Draft202012Validator
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, Tool, ToolApproved, ToolDenied
 from pydantic_ai.external_events import ExternalEventError, fail_external_event, wait_for_external_event
-from pydantic_ai.tools import RunContext
+from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.tools import RunContext, ToolAnnotations
 
 from core.agent_types import (
     AgentErrorCode,
@@ -67,6 +68,8 @@ from core.agent_types import (
     ToolGrantFact,
     ToolGrantState,
     UsageAdmissionRequest,
+    decode_json_doc,
+    decode_mcp_service_identity,
     resolve_tool_allowlist,
     sha256_hex,
     stable_id,
@@ -100,6 +103,7 @@ __all__ = [
     "ToolRunScope",
     "ToolRuntime",
     "ToolRuntimeFactory",
+    "ToolRuntimeGroup",
     "ToolSpec",
     "build_runtime_tools",
     "build_tool_runtime",
@@ -153,11 +157,17 @@ class _PermissionState:
 
 @dataclass(frozen=True, slots=True)
 class ToolSpec:
-    """一条待装工具的完整定义（名称 + 说明 + 完整 JSON Schema）。"""
+    """一条待装工具的完整定义（名称 + 说明 + 完整 JSON Schema）。
+
+    ``annotations`` 来自 MCP 服务端声明（只读/破坏性/幂等/开放世界）；``destructive``
+    为其破坏性提示的显式派生，仅用于审批风险徽章，不改变授权集合。
+    """
 
     name: str
     description: str
     json_schema: Mapping[str, Any]
+    annotations: ToolAnnotations | None = None
+    destructive: bool = False
 
 
 def _require_text(value: object, path: str) -> str:
@@ -215,6 +225,8 @@ class ToolDecisionDao(Protocol):
 
 class ToolRuntimeDao(ToolDecisionDao, BoundarySourceReader, Protocol):
     """工具 runtime 工厂所需的完整 DAO 面：决定/结果/授权反查 + 研究边界来源事实。"""
+
+    async def read_authoritative_manifest(self, *, user_scope: str, execution_id: str) -> str | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,6 +318,7 @@ class ToolRuntime:
         descriptor = next((item for item in self.catalog if item.name == tool_name), None)
         if descriptor is None:
             return _ApprovalDecision(tool_call_id, ToolDenied(AgentErrorCode.INPUT_INVALID.value))
+        spec = next((item for item in self.specs if item.name == tool_name), None)
         # I43：保存决定前冻结研究边界事实。来源已禁用即零决定/零 claim/零派发；
         # 事实不可得（DAO 故障）原样传播，不以「读不到」当作「无禁用来源」。
         attestation = await self.boundary.attest()
@@ -335,7 +348,13 @@ class ToolRuntime:
                     schema_digest=sha256_hex(descriptor.schema_json),
                     audit_scope_digest=audit_scope_digest(self.audit_scope),
                     question_payload=_question_payload(
-                        self.identity, tool_name, arguments_digest, attestation.digest, resume_token=event_token
+                        self.identity,
+                        tool_name,
+                        arguments_digest,
+                        attestation.digest,
+                        resume_token=event_token,
+                        annotations=None if spec is None or spec.annotations is None else spec.annotations,
+                        destructive=spec is not None and spec.destructive,
                     ),
                     # P1-10：决定只落 pending 且有界有效期；本决定由本次人答激活，
                     # 启连审核/目录勾选不构成逐调用批准。
@@ -545,7 +564,7 @@ class ToolRuntime:
 
 
 #: 叶运行期构造工具 runtime 的工厂；``None`` = 本轮零工具（无 MCP 管理器）。
-ToolRuntimeFactory = Callable[[ToolRunScope], ToolRuntime | None]
+ToolRuntimeFactory = Callable[[ToolRunScope], Any]
 
 
 def _wire_moment(moment: datetime) -> str:
@@ -614,6 +633,8 @@ def _question_payload(
     boundary_digest: str,
     *,
     resume_token: str,
+    annotations: ToolAnnotations | None = None,
+    destructive: bool = False,
 ) -> str:
     """决定问题载荷（人可读 + 摘要）；不含参数原文，避免把调用细节写入问题文本。
 
@@ -621,19 +642,31 @@ def _question_payload(
     断开/更新共享配置前由 DAO 据此核对仍未终结的使用者（I59）。``boundary_digest``
     是授权时冻结的研究边界事实摘要（I43），派发前由调用门新鲜重核比对。
     ``resume_token`` 是原生审批等待的事件令牌：人答侧据此唤醒等待者，不写原文参数。
+    ``annotations``/``risk`` 只承载服务端布尔提示（供审批卡风险徽章），不含自由文本。
     """
 
-    return _canonical_text(
-        {
-            "question": f"是否允许本次调用工具 {tool_name}？",
-            "tool_name": tool_name,
-            "parameter_digest": arguments_digest,
-            "boundary_digest": boundary_digest,
-            "service_id": identity.service_id,
-            "config_version": identity.config_version,
-            "resume_token": resume_token,
+    payload: dict[str, Any] = {
+        "question": f"是否允许本次调用工具 {tool_name}？",
+        "tool_name": tool_name,
+        "parameter_digest": arguments_digest,
+        "boundary_digest": boundary_digest,
+        "service_id": identity.service_id,
+        "config_version": identity.config_version,
+        "resume_token": resume_token,
+        "risk": "destructive" if destructive else "standard",
+    }
+    if annotations is not None:
+        payload["annotations"] = {
+            key: value
+            for key, value in (
+                ("read_only", annotations.read_only),
+                ("destructive", annotations.destructive),
+                ("idempotent", annotations.idempotent),
+                ("open_world", annotations.open_world),
+            )
+            if value is not None
         }
-    )
+    return _canonical_text(payload)
 
 
 def _approval_answer(payload: object) -> tuple[bool, str]:
@@ -670,14 +703,15 @@ def _tool_result_text(outcome: ToolCallOutcome) -> str:
     return _canonical_text(outcome.result if outcome.result is not None else {"state": "completed"})
 
 
-def _make_tool_fn(runtime: ToolRuntime) -> Callable[..., Awaitable[str]]:
+def _make_tool_fn(runtime: ToolRuntime, wire_name: str) -> Callable[..., Awaitable[str]]:
     async def _tool_fn(ctx: RunContext[Any], **kwargs: Any) -> str:
         metadata = ctx.tool_call_metadata
         if not isinstance(metadata, Mapping):
             return _canonical_text({"state": "failed", "error": "missing_call_metadata"})
         operation_id = metadata.get("operation_id")
         boundary_digest = metadata.get("boundary_digest")
-        tool_name = ctx.tool_name
+        # 暴露名可能带服务命名空间前缀；派发/授权/审计一律用服务端原始工具名。
+        tool_name = wire_name
         tool_call_id = ctx.tool_call_id
         if (
             not isinstance(operation_id, str)
@@ -707,26 +741,28 @@ def _make_tool_fn(runtime: ToolRuntime) -> Callable[..., Awaitable[str]]:
     return _tool_fn
 
 
-def build_runtime_tools(specs: Sequence[ToolSpec], runtime: ToolRuntime) -> tuple[Tool[Any], ...]:
+def build_runtime_tools(
+    specs: Sequence[ToolSpec], runtime: ToolRuntime, *, prefix: str | None = None
+) -> tuple[Tool[Any], ...]:
     """把已校验的 spec 装成真实执行工具，并标记 ``requires_approval``。
 
     模型回合只产出审批请求（``DeferredToolRequests.approvals``），批准后 SDK 才
     调用真实函数并经 ``ctx.tool_call_metadata`` 交接 ``operation_id``/边界摘要；
-    ``sequential=True`` 保证逐次授权与派发。
+    ``sequential=True`` 保证逐次授权与派发。``prefix`` 仅改暴露名（多服务隔离），
+    派发仍用服务端原始工具名；注解与破坏性提示透传给审批卡。
     """
 
-    tool_fn = _make_tool_fn(runtime)
     tools: list[Tool[Any]] = []
     for spec in specs:
         tool = Tool.from_schema(
-            tool_fn,
-            name=spec.name,
+            _make_tool_fn(runtime, spec.name),
+            name=f"{prefix}__{spec.name}" if prefix else spec.name,
             description=spec.description,
             json_schema=dict(spec.json_schema),
             takes_ctx=True,
             sequential=True,
         )
-        tools.append(replace(tool, requires_approval=True))
+        tools.append(replace(tool, requires_approval=True, annotations=spec.annotations))
     return tuple(tools)
 
 
@@ -792,6 +828,35 @@ def _descriptor_schema(descriptor: MCPToolDescriptor) -> Mapping[str, Any] | Non
     return schema
 
 
+def _tool_annotations_from_hints(hints: Mapping[str, Any] | None) -> ToolAnnotations | None:
+    """MCP 布尔提示 → 原生 ``ToolAnnotations``；全缺省即 ``None``（不猜默认值）。"""
+
+    if not isinstance(hints, Mapping):
+        return None
+
+    def _hint(key: str) -> bool | None:
+        value = hints.get(key)
+        return value if isinstance(value, bool) else None
+
+    annotations = ToolAnnotations(
+        read_only=_hint("readOnlyHint"),
+        destructive=_hint("destructiveHint"),
+        idempotent=_hint("idempotentHint"),
+        open_world=_hint("openWorldHint"),
+    )
+    if all(
+        item is None
+        for item in (
+            annotations.read_only,
+            annotations.destructive,
+            annotations.idempotent,
+            annotations.open_world,
+        )
+    ):
+        return None
+    return annotations
+
+
 def _specs_from_catalog(catalog: tuple[MCPToolDescriptor, ...], *, allowed: frozenset[str]) -> tuple[ToolSpec, ...]:
     """逐条校验；非法 schema 的工具不装（不降低校验、不补默认字段）。"""
 
@@ -807,12 +872,15 @@ def _specs_from_catalog(catalog: tuple[MCPToolDescriptor, ...], *, allowed: froz
         if schema is None:
             continue
         description = schema.get("description")
+        annotations = _tool_annotations_from_hints(descriptor.annotations)
         spec = ToolSpec(
             name=descriptor.name,
             description=description
             if isinstance(description, str) and description.strip()
             else f"MCP tool {descriptor.name}",
             json_schema=schema,
+            annotations=annotations,
+            destructive=annotations is not None and annotations.destructive is True,
         )
         try:
             validate_tool_schema(spec)
@@ -823,33 +891,139 @@ def _specs_from_catalog(catalog: tuple[MCPToolDescriptor, ...], *, allowed: froz
     return tuple(specs)
 
 
-def build_tool_runtime_factory(*, dao: ToolRuntimeDao, lifecycle: MCPServiceLifecycle) -> ToolRuntimeFactory:
-    """构造逐叶工具工厂：只认显式启连的单一服务，否则零工具（**绝不自动启连**）。
+def _manifest_mcp_selection(manifest_text: str) -> tuple[MCPServiceIdentity, ...]:
+    """冻结 manifest → 显式 MCP 选择（缺失/空数组一律零选择，不猜全部允许）。"""
 
-    - 无已连接服务 / 多个已连接（无法确定归属）/ 无启连授权 / 目录摘要漂移
-      → 返回 ``None``（叶运行零工具）；
-    - 其余走 :func:`build_tool_runtime`：冻结目录 ∩ 授权集合 → 完整 schema 校验。
-    - 审批唤醒由原生 ``wait_for_external_event`` 承担，人答侧 ``deliver_answer``
+    decoded = decode_json_doc(manifest_text)
+    if not isinstance(decoded, Mapping):
+        return ()
+    shared = decoded.get("shared")
+    section: Mapping[str, Any] = shared if isinstance(shared, Mapping) else decoded
+    raw = section.get("mcp_selection")
+    if not isinstance(raw, list):
+        return ()
+    return tuple(
+        decode_mcp_service_identity(item, f"$.manifest.mcp_selection[{index}]") for index, item in enumerate(raw)
+    )
+
+
+def _service_tool_prefix(identity: MCPServiceIdentity) -> str:
+    """多服务暴露名命名空间：可读 slug + 身份稳定摘要（避免跨服务重名）。"""
+
+    slug = "".join(ch if ch.isalnum() else "_" for ch in identity.service_id.strip().lower()).strip("_")[:20]
+    return f"mcp_{slug or 'svc'}_{sha256_hex(identity.stable_key().encode('utf-8'))[:8]}"
+
+
+@dataclass(frozen=True, slots=True)
+class ToolRuntimeGroup:
+    """多个已启连 MCP 服务的工具装配与审批路由（各自独立授权/边界/审计）。"""
+
+    members: tuple[tuple[str, ToolRuntime], ...]
+
+    def build_tools(self) -> tuple[Tool[Any], ...]:
+        tools: list[Tool[Any]] = []
+        for prefix, runtime in self.members:
+            tools.extend(build_runtime_tools(runtime.specs, runtime, prefix=prefix))
+        return tuple(tools)
+
+    async def handle_deferred_tool_calls(
+        self, ctx: RunContext[Any], requests: DeferredToolRequests
+    ) -> DeferredToolResults | None:
+        """按暴露名前缀把审批请求路由到所属服务；未知前缀按不可派发拒绝。"""
+
+        if requests.calls or not requests.approvals:
+            return None
+        grouped: dict[str, list[ToolCallPart]] = {prefix: [] for prefix, _runtime in self.members}
+        approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
+        for call in requests.approvals:
+            target = next(
+                ((prefix, runtime) for prefix, runtime in self.members if call.tool_name.startswith(f"{prefix}__")),
+                None,
+            )
+            if target is None:
+                approvals[call.tool_call_id] = ToolDenied(AgentErrorCode.INPUT_INVALID.value)
+                continue
+            prefix, _runtime = target
+            grouped[prefix].append(replace(call, tool_name=call.tool_name[len(prefix) + 2 :]))
+        batches: list[DeferredToolRequests] = []
+        runtimes: list[ToolRuntime] = []
+        for prefix, runtime in self.members:
+            if not grouped[prefix]:
+                continue
+            runtimes.append(runtime)
+            batches.append(
+                DeferredToolRequests(
+                    approvals=grouped[prefix],
+                    validated_args={
+                        call.tool_call_id: dict(requests.validated_args.get(call.tool_call_id, {}))
+                        for call in grouped[prefix]
+                    },
+                )
+            )
+        results = await asyncio.gather(
+            *(runtime.handle_deferred_tool_calls(ctx, batch) for runtime, batch in zip(runtimes, batches, strict=True))
+        )
+        calls: dict[str, Any] = {}
+        metadata: dict[str, dict[str, Any]] = {}
+        answered_by: dict[str, str] = {}
+        for result in results:
+            if result is None:
+                continue
+            approvals.update(result.approvals)
+            metadata.update(result.metadata)
+            calls.update(result.calls)
+            answered_by.update(result.answered_by)
+        return DeferredToolResults(approvals=approvals, metadata=metadata, calls=calls, answered_by=answered_by)
+
+
+def build_tool_runtime_factory(*, dao: ToolRuntimeDao, lifecycle: MCPServiceLifecycle) -> ToolRuntimeFactory:
+    """构造逐叶工具工厂：按**冻结 manifest 的 MCP 选择**并发装配（**绝不自动启连**）。
+
+    - 读取本执行权威受理 manifest 的 ``mcp_selection``（服务身份集合，缺省零选择）；
+    - 只装配其中「本进程显式启连 + 有授权 + 目录摘要未漂移」的服务；未连接/无授权
+      /漂移的服务贡献零工具，不猜测、不自动建连；
+    - 单服务保持原暴露名（兼容既有审批/事件）；多服务按 ``PrefixTools`` 语义加
+      命名空间前缀，避免同名工具相互覆盖且审批可路由回各自授权域；
+    - 审批唤醒仍由原生 ``wait_for_external_event`` 承担，人答侧 ``deliver_answer``
       调 ``resolve_external_event``；组合根不再需要进程内等待登记。
     """
 
-    def _factory(scope: ToolRunScope) -> ToolRuntime | None:
-        identity = lifecycle.active_identity()
-        if identity is None or not lifecycle.is_connected(identity):
+    async def _factory(scope: ToolRunScope) -> ToolRuntime | ToolRuntimeGroup | None:
+        manifest = await dao.read_authoritative_manifest(user_scope=scope.user_scope, execution_id=scope.execution_id)
+        if manifest is None:
             return None
-        sets = lifecycle.tool_sets(identity)
-        if sets is None:
+        selected = _manifest_mcp_selection(manifest)
+        if not selected:
             return None
-        return build_tool_runtime(
-            dao=dao,
-            manager=lifecycle.manager,
-            identity=identity,
-            scope=scope,
-            role_tools=sets.role_tools,
-            request_tools=sets.request_tools,
-            permission_tools=sets.permission_tools,
-            boundary=DaoToolBoundaryPort(dao=dao, user_scope=scope.user_scope, execution_id=scope.execution_id),
-        )
+        members: list[tuple[str, ToolRuntime]] = []
+        for identity in selected:
+            if not lifecycle.is_connected(identity):
+                continue
+            sets = lifecycle.tool_sets(identity)
+            if sets is None:
+                continue
+            members.append(
+                (
+                    _service_tool_prefix(identity),
+                    build_tool_runtime(
+                        dao=dao,
+                        manager=lifecycle.manager,
+                        identity=identity,
+                        scope=scope,
+                        role_tools=sets.role_tools,
+                        request_tools=sets.request_tools,
+                        permission_tools=sets.permission_tools,
+                        boundary=DaoToolBoundaryPort(
+                            dao=dao, user_scope=scope.user_scope, execution_id=scope.execution_id
+                        ),
+                    ),
+                )
+            )
+        if not members:
+            return None
+        if len(members) == 1:
+            return members[0][1]
+        return ToolRuntimeGroup(tuple(members))
 
     return _factory
 

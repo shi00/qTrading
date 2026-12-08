@@ -81,6 +81,7 @@ from core.agent_types import (
     sha256_hex,
     stable_id,
 )
+from services.agent_service.builtin_read_tools import GENERAL_READ_TOOL_NAMES
 from services.agent_service.dispatch import (
     PLAN_UNAVAILABLE,
     DispatchOutcome,
@@ -1104,6 +1105,8 @@ class MainTurnIntake:
                     clarification_answers=clarification_answers,
                     preferred_connection_id=preferred_connection_id,
                     history_messages=history_messages,
+                    # A-5a：讨论/执行主回合只开放已准备资料的通用只读工具白名单。
+                    read_tool_names=frozenset(GENERAL_READ_TOOL_NAMES),
                 )
             )
         except asyncio.CancelledError:

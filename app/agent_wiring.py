@@ -72,6 +72,7 @@ from core.agent_types import (
     DeliveryReceipt,
     DeliveryTarget,
     DispatchCloseRequest,
+    Mode,
     aggregate_delivery_source_state,
     build_delivery_fields,
     canonical_delivery_source_state,
@@ -100,6 +101,7 @@ from services.agent_service import (
     launch_agent_runtime,
     start_agent_runtime,
 )
+from services.agent_service.builtin_read_tools import DaoBuiltinReadProvider, build_builtin_read_tools
 from services.agent_service.capabilities import PlanProposalStore, PlanStoreBinding
 from services.agent_service.cleanup import CleanupService, DaoCleanupJobStore
 from services.agent_service.cleanup_execution import CleanupExecutionService
@@ -1250,11 +1252,39 @@ async def wire_agent_runtime(
     #: C3 跨会话记忆/历史召回：先建持有器（引擎在宿主组装完成后才可绑定），
     #: 叶与主回合共用同一存储与语料源；绑定前能力不挂载（不伪造）。
     memory_services = AgentMemoryServices(dao)
+    #: A-5a 受控只读工具提供者：复用同一 cache_manager 的只读 DAO；缺失即不装配
+    #: （保持零工具，不伪造已接线）。
+    builtin_read_provider: Any | None = None
+    stock_dao = getattr(cache_manager, "stock_dao", None)
+    quote_dao = getattr(cache_manager, "quote_dao", None)
+    indicator_dao = (
+        getattr(cache_manager, "daily_indicator_dao", None)
+        or getattr(cache_manager, "indicator_dao", None)
+        or getattr(cache_manager, "market_dao", None)
+    )
+    financial_dao = getattr(cache_manager, "financial_dao", None)
+    news_dao = getattr(cache_manager, "market_dao", None)
+    if (
+        stock_dao is not None
+        and quote_dao is not None
+        and indicator_dao is not None
+        and financial_dao is not None
+        and news_dao is not None
+    ):
+        builtin_read_provider = DaoBuiltinReadProvider(
+            dao=dao,
+            stock_dao=stock_dao,
+            quote_dao=quote_dao,
+            indicator_dao=indicator_dao,
+            financial_dao=financial_dao,
+            news_dao=news_dao,
+        )
     if leaf_runtime is None:
         tool_factory = None if lifecycle is None else build_tool_runtime_factory(dao=dao, lifecycle=lifecycle)
         leaf_runtime = default_leaf_runtime(
             dao,
             tool_runtime_factory=tool_factory,
+            builtin_read_provider=builtin_read_provider,
             preferred_connection_provider=_build_preferred_connection_provider(dao, role_catalog, session_models),
             role_catalog=role_catalog,
             skill_store=None if skills is None else skills.store,
@@ -1466,6 +1496,12 @@ async def wire_agent_runtime(
             PlanStoreBinding(user_scope=identity.user_scope, execution_id=identity.execution_id),
         ),
         turn_factory=turn_factory,
+        # A-5a：讨论/计划主回合只开放已准备资料的通用只读工具（无标的扫描、无外呼副作用）。
+        tools=(
+            None
+            if builtin_read_provider is None
+            else build_builtin_read_tools(builtin_read_provider, mode=Mode.DISCUSS)
+        ),
     )
     intake = MainTurnIntake(
         facade,

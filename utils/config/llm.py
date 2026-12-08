@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 
 from core.prompt_base import RESEARCH_SUMMARY_PROMPT_DEFAULT
@@ -637,6 +638,11 @@ _RESEARCH_SUMMARY_ENABLED_KEY = "agent_research_summary_enabled"
 _RESEARCH_SUMMARY_KEEP_MESSAGES_KEY = "agent_research_summary_keep_messages"
 _RESEARCH_SUMMARY_PROMPT_KEY = "agent_research_summary_prompt"
 _AGENT_RUNTIME_LAUNCH_ALLOWED_KEY = "agent_runtime_launch_allowed"
+_RESEARCH_COST_LIMIT_KEY = "agent_research_cost_limit_cny"
+
+#: 单次研究费用上限（元）合法区间；0 与「留空」同义 = 不限制。
+RESEARCH_COST_LIMIT_MIN = 0.0
+RESEARCH_COST_LIMIT_MAX = 10000.0
 
 #: 执行引擎派发开关文档化默认：关闭（fail-closed）。needs-spike 实证与发布门禁
 #: 通过后由用户显式开启；环境变量 ``AGENT_RUNTIME_LAUNCH_ALLOWED`` 保留覆盖权。
@@ -686,6 +692,21 @@ def get_agent_runtime_launch_allowed() -> bool:
     return cfg.ConfigHandler.get_typed(_AGENT_RUNTIME_LAUNCH_ALLOWED_KEY, bool, DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED)
 
 
+def get_agent_research_cost_limit_cny() -> float | None:
+    """单次研究费用上限（元）；``None`` 表示不限制。
+
+    缺键、非法值（非数值 / bool / 非有限值）与非正值一律按「不限制」返回
+    ``None``——不把「未配置」伪装成一个具体的 0 元上限（R21）。
+    """
+    value = cfg.ConfigHandler.get_typed(_RESEARCH_COST_LIMIT_KEY, object, None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    limit = float(value)
+    if not math.isfinite(limit) or limit <= RESEARCH_COST_LIMIT_MIN:
+        return None
+    return min(limit, RESEARCH_COST_LIMIT_MAX)
+
+
 def save_agent_research_config(
     role_key: str,
     summary_enabled: bool,
@@ -693,6 +714,7 @@ def save_agent_research_config(
     summary_prompt: str,
     *,
     runtime_launch_allowed: bool | None = None,
+    cost_limit_cny: float | None = None,
 ) -> bool:
     """原子保存研究配置（角色 + 摘要策略 + 执行引擎派发开关），任一校验失败整体未提交。
 
@@ -701,7 +723,10 @@ def save_agent_research_config(
     - ``summary_prompt`` 空串表示「恢复默认」；非空沿用 ``validate_prompt`` +
       ``sanitize_prompt`` 语义，校验失败不写部分字段（R21 邻域）；
     - ``runtime_launch_allowed`` 为 ``None`` 表示本次不修改该开关（历史调用
-      兼容），非 None 时必须是 bool。
+      兼容），非 None 时必须是 bool；
+    - ``cost_limit_cny`` 为 ``None`` 表示本次不修改费用上限（历史调用兼容）；
+      非 None 时必须是 0..10000 的有限数值（bool 拒绝），``0.0`` 表示显式
+      **不限制**（落盘为 0，读取回 ``None``）。
 
     Returns:
         True 全部落盘；False 未提交（校验失败 / 磁盘不可读 / 原子写失败）。
@@ -719,6 +744,13 @@ def save_agent_research_config(
     if not isinstance(summary_prompt, str):
         return False
     if runtime_launch_allowed is not None and not isinstance(runtime_launch_allowed, bool):
+        return False
+    if cost_limit_cny is not None and (
+        isinstance(cost_limit_cny, bool)
+        or not isinstance(cost_limit_cny, (int, float))
+        or not math.isfinite(float(cost_limit_cny))
+        or not (RESEARCH_COST_LIMIT_MIN <= float(cost_limit_cny) <= RESEARCH_COST_LIMIT_MAX)
+    ):
         return False
 
     prompt = summary_prompt
@@ -740,6 +772,8 @@ def save_agent_research_config(
     }
     if runtime_launch_allowed is not None:
         payload[_AGENT_RUNTIME_LAUNCH_ALLOWED_KEY] = runtime_launch_allowed
+    if cost_limit_cny is not None:
+        payload[_RESEARCH_COST_LIMIT_KEY] = float(cost_limit_cny)
     return cfg.ConfigHandler.save_config(payload)
 
 

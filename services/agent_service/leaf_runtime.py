@@ -897,6 +897,7 @@ def default_leaf_runtime(
     dao: Any | None = None,
     *,
     tool_runtime_factory: ToolRuntimeFactory | None = None,
+    builtin_read_provider: Any | None = None,
     preferred_connection_provider: PreferredConnectionProvider | None = None,
     role_catalog: RoleCatalogService | None = None,
     skill_store: ManagedSkillStore | None = None,
@@ -969,6 +970,7 @@ def default_leaf_runtime(
         agent_runner=build_leaf_agent_runner(
             dao,
             tool_runtime_factory=tool_runtime_factory,
+            builtin_read_provider=builtin_read_provider,
             role_catalog=role_catalog,
             skill_store=skill_store,
             memory_services=memory_services,

@@ -32,6 +32,7 @@ ViewModel（ModelConnectionsViewModel / ModelRoutesViewModel / ModelUsageViewMod
 import asyncio
 import hashlib
 import logging
+import math
 import re
 from dataclasses import dataclass, replace
 from typing import TypedDict
@@ -43,9 +44,12 @@ from utils.config.llm import (
     DEFAULT_RESEARCH_ROLE,
     DEFAULT_RESEARCH_SUMMARY_ENABLED,
     DEFAULT_RESEARCH_SUMMARY_KEEP_MESSAGES,
+    RESEARCH_COST_LIMIT_MAX,
+    RESEARCH_COST_LIMIT_MIN,
     RESEARCH_ROLE_KEYS,
     RESEARCH_SUMMARY_KEEP_MESSAGES_MAX,
     RESEARCH_SUMMARY_KEEP_MESSAGES_MIN,
+    get_agent_research_cost_limit_cny,
     get_agent_research_role,
     get_agent_research_summary_enabled,
     get_agent_research_summary_keep_messages,
@@ -222,9 +226,16 @@ class _ResearchConfigFields(TypedDict):
     research_summary_prompt_value: str
     research_summary_prompt_is_default: bool
     research_runtime_launch_allowed: bool
+    research_cost_limit_value: str
     research_save_state: str
     research_warning_key: str
     research_model_label: str
+
+
+def _format_cost_limit(value: float | None) -> str:
+    """费用上限展示值：不限制 → 空串（View 以 hint 说明），有值按最简数值渲染。"""
+
+    return "" if value is None else f"{value:g}"
 
 
 def _research_config_fields(*, save_state: str = SAVE_IDLE, warning_key: str = "") -> _ResearchConfigFields:
@@ -242,6 +253,7 @@ def _research_config_fields(*, save_state: str = SAVE_IDLE, warning_key: str = "
         "research_summary_prompt_value": prompt,
         "research_summary_prompt_is_default": is_agent_research_summary_prompt_default(),
         "research_runtime_launch_allowed": get_agent_runtime_launch_allowed(),
+        "research_cost_limit_value": _format_cost_limit(get_agent_research_cost_limit_cny()),
         "research_save_state": save_state,
         "research_warning_key": warning_key,
         "research_model_label": model_label,
@@ -274,6 +286,8 @@ class AIBrainSettingsState:
     research_summary_prompt_value: str = RESEARCH_SUMMARY_PROMPT_DEFAULT
     research_summary_prompt_is_default: bool = True
     research_runtime_launch_allowed: bool = DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED
+    #: 单次研究费用上限（元）草稿文本；空串 = 不限制（与存储 0 同义）。
+    research_cost_limit_value: str = ""
     research_save_state: str = SAVE_IDLE
     research_warning_key: str = ""
     #: 研究所用模型（与 LLM 配置同一来源，只读展示；未配置时为空，不填占位模型名）。
@@ -403,6 +417,10 @@ class AIBrainSettingsViewModel(ObservableViewModelMixin[AIBrainSettingsState]):
         """执行引擎派发开关草稿（保存后生效；环境变量仍保留最高覆盖权）。"""
         self._apply_research_edit(research_runtime_launch_allowed=bool(value))
 
+    def set_research_cost_limit(self, value: str) -> None:
+        """单次研究费用上限草稿（元）；空串表示不限制，保存时统一校验。"""
+        self._apply_research_edit(research_cost_limit_value=value)
+
     def set_research_summary_keep_messages(self, value: str) -> None:
         self._apply_research_edit(research_summary_keep_messages_value=value)
 
@@ -423,6 +441,7 @@ class AIBrainSettingsViewModel(ObservableViewModelMixin[AIBrainSettingsState]):
         """保存研究配置（角色 + 摘要策略），单次原子写，失败整体未提交。
 
         - 保留条数须为 1..50 的整数（与 ``utils/config/llm.py`` 同界）；
+        - 单次研究费用上限须为 0..10000 的数字，留空按「不限制」落盘（0）；
         - 摘要 Prompt 等于默认资产时以空串落盘（「未自定义」，未来默认资产升级自动生效）；
         - 保存成功后按配置来源重载本组字段，确保「改一处两处生效」（设置页与配置读数一致）；
         - R2: ``CancelledError`` 显式传播；阻塞写经 ``ThreadPoolManager`` IO 池（R16）。
@@ -440,6 +459,19 @@ class AIBrainSettingsViewModel(ObservableViewModelMixin[AIBrainSettingsState]):
             self._set_state(research_save_state=SAVE_ERROR, research_warning_key="research_config_keep_invalid")
             return False
 
+        cost_raw = (self._state.research_cost_limit_value or "").strip()
+        if cost_raw:
+            try:
+                cost_limit = float(cost_raw)
+            except (TypeError, ValueError):
+                self._set_state(research_save_state=SAVE_ERROR, research_warning_key="research_config_cost_invalid")
+                return False
+            if not math.isfinite(cost_limit) or not (RESEARCH_COST_LIMIT_MIN <= cost_limit <= RESEARCH_COST_LIMIT_MAX):
+                self._set_state(research_save_state=SAVE_ERROR, research_warning_key="research_config_cost_invalid")
+                return False
+        else:
+            cost_limit = RESEARCH_COST_LIMIT_MIN
+
         prompt_value = self._state.research_summary_prompt_value
         stored_prompt = (
             "" if _normalize_summary_prompt(prompt_value) == RESEARCH_SUMMARY_PROMPT_DEFAULT else prompt_value
@@ -455,6 +487,7 @@ class AIBrainSettingsViewModel(ObservableViewModelMixin[AIBrainSettingsState]):
                 keep,
                 stored_prompt,
                 runtime_launch_allowed=self._state.research_runtime_launch_allowed,
+                cost_limit_cny=cost_limit,
             )
             if not saved:
                 self._set_state(research_save_state=SAVE_ERROR, research_warning_key="")

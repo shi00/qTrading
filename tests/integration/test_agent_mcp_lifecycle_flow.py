@@ -8,6 +8,7 @@ I03 起 stdio 已有解析前限额插入点并可准入，``TestRealStdioToolCh
 
 from __future__ import annotations
 
+import json
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -27,6 +28,7 @@ from core.agent_types import (
     OperationGrantScope,
     ToolGrantFact,
     ToolGrantState,
+    encode_mcp_service_identity,
     sha256_hex,
 )
 from services.agent_service.mcp_tools import ToolCallState
@@ -145,7 +147,21 @@ class _Usage:
         return ()
 
 
+def _frozen_manifest(*identities: MCPServiceIdentity) -> str:
+    """冻结 manifest：工厂只按显式 mcp_selection 装配（缺省零选择）。"""
+
+    return json.dumps(
+        {"schema_version": 1, "mcp_selection": [encode_mcp_service_identity(identity) for identity in identities]}
+    )
+
+
 class _Dao:
+    def __init__(self, selected: tuple[MCPServiceIdentity, ...] = (_IDENTITY,)) -> None:
+        self.selected = selected
+
+    async def read_authoritative_manifest(self, *, user_scope: str, execution_id: str) -> str | None:
+        return _frozen_manifest(*self.selected)
+
     async def save_tool_decision(self, request: Any) -> Any:
         raise AssertionError("not used")
 
@@ -222,18 +238,18 @@ class TestLifecycleFlow:
         assert lifecycle.manager.is_connected(_IDENTITY) is False
 
         tool_factory = build_tool_runtime_factory(dao=_Dao(), lifecycle=lifecycle)
-        assert tool_factory(scope) is None
+        assert await tool_factory(scope) is None
 
         connected = await lifecycle.connect(_IDENTITY, approved_tools=["search"], test_receipt=receipt)
         assert connected.tools == ("search",)
         assert lifecycle.manager.is_connected(_IDENTITY) is True
-        runtime = tool_factory(scope)
+        runtime = await tool_factory(scope)
         assert runtime is not None
         assert [tool.name for tool in runtime.build_tools()] == ["search"]
 
         await lifecycle.disconnect(_IDENTITY)
         assert lifecycle.manager.is_connected(_IDENTITY) is False
-        assert tool_factory(scope) is None
+        assert await tool_factory(scope) is None
 
     async def test_disconnect_blocked_by_frozen_users_keeps_connection(self) -> None:
         memory = _Memory()
@@ -312,8 +328,9 @@ class TestSessionLossDropsStaleLifecycleEntry:
         assert lifecycle.active_identity() == identity_b
         assert lifecycle.connected_identities() == (identity_b,)
 
-        tool_factory = build_tool_runtime_factory(dao=_Dao(), lifecycle=lifecycle)
-        runtime = tool_factory(scope)
+        # 冻结选择指向存活服务 B：工厂不得回退到已失联的旧活动身份。
+        tool_factory = build_tool_runtime_factory(dao=_Dao(selected=(identity_b,)), lifecycle=lifecycle)
+        runtime = await tool_factory(scope)
         assert runtime is not None
         assert runtime.identity == identity_b
         assert [tool.name for tool in runtime.build_tools()] == ["search"]
@@ -321,7 +338,7 @@ class TestSessionLossDropsStaleLifecycleEntry:
         # 关闭链输入只含存活服务：断开后归零、工厂回到零工具。
         await lifecycle.disconnect(identity_b)
         assert lifecycle.connected_identities() == ()
-        assert tool_factory(scope) is None
+        assert await tool_factory(scope) is None
 
 
 #: 真实 stdio 服务：一个在审核范围内（echo），一个范围外（hidden）。
@@ -390,6 +407,9 @@ class _GrantDao:
         self.decisions: list[Any] = []
         self.results: list[Any] = []
         self._revision = 1
+
+    async def read_authoritative_manifest(self, *, user_scope: str, execution_id: str) -> str | None:
+        return _frozen_manifest(_IDENTITY)
 
     async def save_tool_decision(self, request: Any) -> Any:
         self.decisions.append(request)
@@ -499,7 +519,7 @@ class TestRealStdioToolChain:
         assert discovered == {"echo", "hidden"}
 
         tool_factory = build_tool_runtime_factory(dao=dao, lifecycle=lifecycle)
-        runtime = tool_factory(scope)
+        runtime = await tool_factory(scope)
         assert runtime is not None
         # 审核范围外的 hidden 已发现但未注册。
         assert [tool.name for tool in runtime.build_tools()] == ["echo"]
@@ -523,4 +543,4 @@ class TestRealStdioToolChain:
         with pytest.raises(AgentServiceError) as exc:
             await _approve_and_execute(runtime, tool_name="echo", arguments={"text": "hi"}, tool_call_id="call-4")
         assert exc.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
-        assert tool_factory(scope) is None
+        assert await tool_factory(scope) is None

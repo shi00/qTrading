@@ -30,6 +30,7 @@ from utils.config.llm import (
     DEFAULT_RESEARCH_ROLE,
     DEFAULT_RESEARCH_SUMMARY_ENABLED,
     DEFAULT_RESEARCH_SUMMARY_KEEP_MESSAGES,
+    get_agent_research_cost_limit_cny,
     get_agent_research_role,
     get_agent_research_summary_enabled,
     get_agent_research_summary_keep_messages,
@@ -182,6 +183,35 @@ class TestSingleSourceConfig:
         assert fake_config.data["agent_research_summary_prompt"] == ""
         assert get_agent_research_summary_prompt() == RESEARCH_SUMMARY_PROMPT_DEFAULT
 
+    def test_cost_limit_roundtrip_and_clear_to_unlimited(self, fake_config: _FakeConfigHandler) -> None:
+        """C-2：上限可设可清；清除（0）读取回 None（不限制），不伪装成 0 元上限。"""
+        assert get_agent_research_cost_limit_cny() is None
+
+        assert save_agent_research_config("main", True, 6, "", cost_limit_cny=2.0) is True
+        assert get_agent_research_cost_limit_cny() == 2.0
+
+        assert save_agent_research_config("main", True, 6, "", cost_limit_cny=0.0) is True
+        assert get_agent_research_cost_limit_cny() is None
+
+    def test_cost_limit_omitted_keeps_existing_value(self, fake_config: _FakeConfigHandler) -> None:
+        """未传该参数（历史调用）不得把已配置的上限静默清空。"""
+        save_agent_research_config("main", True, 6, "", cost_limit_cny=5.0)
+
+        assert save_agent_research_config("main", True, 6, "") is True
+        assert get_agent_research_cost_limit_cny() == 5.0
+
+    @pytest.mark.parametrize("bad_value", [-0.01, 10000.01, float("inf"), float("nan"), True, "2"])
+    def test_cost_limit_rejects_invalid(self, fake_config: _FakeConfigHandler, bad_value: object) -> None:
+        saved = save_agent_research_config("main", True, 6, "", cost_limit_cny=cast(Any, bad_value))
+
+        assert saved is False
+        assert fake_config.saved_payloads == []
+
+    def test_cost_limit_reader_treats_bool_and_nonpositive_as_unset(self, fake_config: _FakeConfigHandler) -> None:
+        for raw in (True, -1, 0, float("nan")):
+            fake_config.data["agent_research_cost_limit_cny"] = raw
+            assert get_agent_research_cost_limit_cny() is None
+
 
 class TestSettingsViewModelSharedSource:
     def test_vm_loads_values_from_config_source(self, fake_config: _FakeConfigHandler) -> None:
@@ -255,6 +285,53 @@ class TestSettingsViewModelSharedSource:
         assert vm.state.research_warning_key == "research_config_keep_invalid"
         assert fake_config.saved_payloads == []
 
+    def test_vm_loads_cost_limit_value(self, fake_config: _FakeConfigHandler) -> None:
+        fake_config.data["agent_research_cost_limit_cny"] = 2.5
+
+        state = AIBrainSettingsViewModel().state
+
+        assert state.research_cost_limit_value == "2.5"
+
+    @pytest.mark.asyncio
+    async def test_vm_save_writes_cost_limit(self, fake_config: _FakeConfigHandler, sync_thread_pool: None) -> None:
+        vm = AIBrainSettingsViewModel()
+        vm.set_research_cost_limit("2")
+
+        saved = await vm.save_research_config()
+
+        assert saved is True
+        assert get_agent_research_cost_limit_cny() == 2.0
+        assert vm.state.research_cost_limit_value == "2"
+
+    @pytest.mark.asyncio
+    async def test_vm_blank_cost_limit_saves_unlimited(
+        self, fake_config: _FakeConfigHandler, sync_thread_pool: None
+    ) -> None:
+        fake_config.data["agent_research_cost_limit_cny"] = 3.0
+        vm = AIBrainSettingsViewModel()
+        vm.set_research_cost_limit("")
+
+        saved = await vm.save_research_config()
+
+        assert saved is True
+        assert get_agent_research_cost_limit_cny() is None
+        assert vm.state.research_cost_limit_value == ""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_value", ["abc", "-1", "10000.1"])
+    async def test_vm_invalid_cost_limit_sets_warning_without_write(
+        self, fake_config: _FakeConfigHandler, sync_thread_pool: None, bad_value: str
+    ) -> None:
+        vm = AIBrainSettingsViewModel()
+        vm.set_research_cost_limit(bad_value)
+
+        saved = await vm.save_research_config()
+
+        assert saved is False
+        assert vm.state.research_save_state == SAVE_ERROR
+        assert vm.state.research_warning_key == "research_config_cost_invalid"
+        assert fake_config.saved_payloads == []
+
     def test_vm_reset_prompt_restores_asset_then_saves_empty(self, fake_config: _FakeConfigHandler) -> None:
         vm = AIBrainSettingsViewModel()
         vm.set_research_summary_prompt("自定义摘要")
@@ -307,6 +384,8 @@ class TestResearchConfigI18n:
         "research_config_model_hint",
         "research_config_budget_label",
         "research_config_budget_hint",
+        "research_config_cost_limit_label",
+        "research_config_cost_limit_hint",
         "research_config_value_unset",
         "research_config_role_label",
         "research_config_summary_enabled",
@@ -323,6 +402,7 @@ class TestResearchConfigI18n:
         "research_config_saved",
         "research_config_save_failed",
         "research_config_keep_invalid",
+        "research_config_cost_invalid",
         "research_config_launch_allowed",
         "research_config_launch_hint",
         "agent_research_open_research_settings",
@@ -366,6 +446,7 @@ class TestResearchConfigCardWiring:
             research_summary_prompt_value="自定义摘要",
             research_summary_prompt_is_default=False,
             research_runtime_launch_allowed=True,
+            research_cost_limit_value="2",
             research_model_label="openai/gpt-x",
         )
 
@@ -401,10 +482,19 @@ class TestResearchConfigCardWiring:
         cast(Any, launch_switch.on_change)(types.SimpleNamespace(control=types.SimpleNamespace(value=False)))
         vm.set_research_runtime_launch_allowed.assert_called_once_with(False)
 
+        cost_field = next(
+            widget
+            for widget in widgets
+            if isinstance(widget, ft.TextField) and widget.key == "research_config_cost_limit_field"
+        )
+        assert cost_field.value == "2"
+        cast(Any, cost_field.on_change)(types.SimpleNamespace(control=types.SimpleNamespace(value="3.5")))
+        vm.set_research_cost_limit.assert_called_once_with("3.5")
+
         keep_field = next(
             widget
             for widget in widgets
-            if isinstance(widget, ft.TextField) and widget.keyboard_type == ft.KeyboardType.NUMBER
+            if isinstance(widget, ft.TextField) and widget.label == I18n.get("research_config_summary_keep_label")
         )
         cast(Any, keep_field.on_change)(types.SimpleNamespace(control=types.SimpleNamespace(value="12")))
         vm.set_research_summary_keep_messages.assert_called_once_with("12")

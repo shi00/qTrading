@@ -21,6 +21,7 @@ import json
 import logging
 import time
 from datetime import datetime
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -1163,6 +1164,30 @@ class TestLeafDeadlineAndPublicEvents:
         limits = run_kwargs["usage_limits"]
         assert limits.request_limit == MAX_TOOL_ROUNDS + 2
         assert limits.tool_calls_limit == MAX_TOOL_ROUNDS
+
+    async def test_run_applies_configured_cost_limit(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """C-2：设置页的单次费用上限换算为美元后进入 ``UsageLimits.cost_limit``。"""
+
+        monkeypatch.setattr(leaf_agent, "research_cost_limit_usd", lambda: Decimal("0.5"))
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        limits = _fake_agent.instances[0].run_kwargs[0]["usage_limits"]
+        assert limits.cost_limit == Decimal("0.5")
+
+    async def test_run_without_cost_limit_is_unbounded(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """未配置上限 → ``cost_limit=None``（不限制），不伪装成 0。"""
+
+        monkeypatch.setattr(leaf_agent, "research_cost_limit_usd", lambda: None)
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        limits = _fake_agent.instances[0].run_kwargs[0]["usage_limits"]
+        assert limits.cost_limit is None
 
     async def test_run_timed_out_maps_to_deadline_exhausted(self, _fake_agent: type[_FakeAgent]) -> None:
         _fake_agent.error = RunTimedOut("timed out")

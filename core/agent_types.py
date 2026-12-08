@@ -79,6 +79,8 @@ class VerificationState(Enum):
     """核验状态：程序核验与人工核验分列，unknown 不等于失败或成功。"""
 
     PROGRAM_VERIFIED = "program_verified"
+    #: 部分引用通过程序核验（其余缺失/不可得），不得冒充 program_verified（C-1）。
+    PARTIAL_VERIFIED = "partial_verified"
     HUMAN_VERIFIED = "human_verified"
     UNVERIFIED = "unverified"
     UNKNOWN = "unknown"
