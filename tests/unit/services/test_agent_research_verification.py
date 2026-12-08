@@ -1,0 +1,148 @@
+"""C-1 研究成果引用核验：来源闭包、归一化原文、状态聚合与单位告警。"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from services.agent_service.leaf_output import LeafEvidenceCitation, LeafResearchReport
+from services.agent_service.research_verification import (
+    EvidenceCollector,
+    ResearchVerification,
+    compute_verification_fields,
+)
+
+
+def _report(*citations: tuple[str, str], object_rows: list[dict[str, Any]] | None = None) -> LeafResearchReport:
+    return LeafResearchReport(
+        summary="结论",
+        key_points=["要点"],
+        body_markdown="正文",
+        object_rows=object_rows or [],
+        citations=[LeafEvidenceCitation(source_id=source_id, excerpt=excerpt) for source_id, excerpt in citations],
+        goal_met="full",
+    )
+
+
+def _verifier(
+    bodies: dict[str, str] | None = None,
+    *,
+    allowed: tuple[str, ...] = ("source:one",),
+    evidence: EvidenceCollector | None = None,
+) -> ResearchVerification:
+    async def _load(source_id: str) -> str | None:
+        return (bodies or {}).get(source_id)
+
+    return ResearchVerification(
+        allowed_source_ids=frozenset(allowed),
+        evidence=evidence or EvidenceCollector(),
+        source_text=_load,
+    )
+
+
+async def test_all_citations_verified_is_program_verified() -> None:
+    verifier = _verifier({"source:one": "公司净利润为 12.5 亿元，同比增长 8%。"})
+
+    outcome = await verifier.evaluate(_report(("source:one", "净利润为 12.5 亿元")))
+
+    assert outcome.fields.verification_state == "program_verified"
+    assert outcome.fields.source_available_state == "ready"
+    assert outcome.retryable_problems == ()
+
+
+async def test_unknown_source_is_retryable_not_faked() -> None:
+    verifier = _verifier({"source:one": "正文"})
+
+    outcome = await verifier.evaluate(_report(("source:missing", "正文")))
+
+    assert outcome.fields.verification_state == "unverified"
+    assert outcome.retryable_problems == ("citations[0]:source_not_in_context",)
+    guard = verifier.guardrail()
+    result = await guard.guard(  # type: ignore[union-attr]
+        LeafResearchReport(
+            summary="s",
+            key_points=[],
+            body_markdown="b",
+            citations=[LeafEvidenceCitation(source_id="source:missing", excerpt="正文")],
+        ),
+    )
+    assert result.action == "retry"
+
+
+async def test_partial_verified_when_some_citations_unresolved() -> None:
+    verifier = _verifier({"source:one": "营收 10 亿元"})
+
+    outcome = await verifier.evaluate(_report(("source:one", "营收 10 亿元"), ("source:missing", "x")))
+
+    assert outcome.fields.verification_state == "partial_verified"
+    assert outcome.fields.verified == 1 and outcome.fields.total == 2
+
+
+async def test_excerpt_normalization_matches_fullwidth_and_whitespace() -> None:
+    verifier = _verifier({"source:one": "净利润为１２．５亿元"})
+
+    outcome = await verifier.evaluate(_report(("source:one", "净利润为 12.5 亿元")))
+
+    assert outcome.fields.verification_state == "program_verified"
+
+
+async def test_missing_excerpt_is_retryable() -> None:
+    verifier = _verifier({"source:one": "正文"})
+
+    outcome = await verifier.evaluate(_report(("source:one", "")))
+
+    assert outcome.retryable_problems == ("citations[0]:excerpt_missing",)
+
+
+async def test_excerpt_not_found_is_retryable() -> None:
+    verifier = _verifier({"source:one": "正文没有这句话"})
+
+    outcome = await verifier.evaluate(_report(("source:one", "另一句话")))
+
+    assert outcome.retryable_problems == ("citations[0]:excerpt_not_found",)
+
+
+async def test_unavailable_source_is_not_reported_as_verified() -> None:
+    verifier = _verifier(bodies={})
+
+    outcome = await verifier.evaluate(_report(("source:one", "正文")))
+
+    assert outcome.fields.verification_state == "unverified"
+    assert outcome.fields.source_available_state == "unavailable"
+    # 正文不可得是「无法核验」，不是模型可修复的错误，不触发无意义重试。
+    assert outcome.retryable_problems == ()
+
+
+async def test_tool_evidence_citation_is_verified() -> None:
+    evidence = EvidenceCollector()
+    evidence.record("tool:read_scoped_stock_overview:600519.SH:2026-01-05", '{"close":1500}')
+    verifier = _verifier(evidence=evidence)
+
+    outcome = await verifier.evaluate(_report(("tool:read_scoped_stock_overview:600519.SH:2026-01-05", "1500")))
+
+    assert outcome.fields.verification_state == "program_verified"
+
+
+async def test_naked_amount_without_unit_is_data_warning_only() -> None:
+    verifier = _verifier({"source:one": "正文"})
+
+    outcome = await verifier.evaluate(
+        _report(
+            ("source:one", "正文"),
+            object_rows=[
+                {"total_mv": 19000.0, "pe": 30.0},
+                {"total_mv": 19000.0, "total_mv_unit": "万元", "roe": 15.0},
+            ],
+        )
+    )
+
+    assert outcome.fields.data_warnings == ("object_rows[0].total_mv:missing_unit",)
+    assert outcome.fields.verification_state == "program_verified"
+
+
+def test_zero_citations_is_unverified_and_unknown_source_state() -> None:
+    fields = compute_verification_fields(verified=0, total=0, source_unavailable=False, data_warnings=())
+
+    assert fields.verification_state == "unverified"
+    assert fields.source_available_state == "unknown"

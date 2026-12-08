@@ -44,6 +44,7 @@ from core.agent_types import (
     decode_source_locator,
 )
 from data.persistence.daos.base_dao import EngineDisposedError
+from services.agent_service.research_verification import record_tool_evidence
 
 __all__ = [
     "BUILTIN_READ_TOOL_NAMES",
@@ -377,6 +378,49 @@ class DaoBuiltinReadProvider:
             }
         )
 
+    async def read_source_text(self, scope: BuiltinReadScope, source_id: str) -> str | None:
+        """读取已准备来源的完整正文（引用核验用）；不可得即 ``None``（不伪造空正文）。"""
+
+        try:
+            summaries = await self._summaries(scope)
+        except EngineDisposedError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except AgentServiceError:
+            return None
+        summary = next((item for item in summaries if item.source_id == source_id), None)
+        if (
+            summary is None
+            or summary.tombstoned
+            or summary.disabled_at is not None
+            or summary.read_state not in (ReadState.READY, ReadState.PARTIAL)
+            or summary.locator_payload is None
+        ):
+            return None
+        try:
+            locator = decode_source_locator(summary.locator_payload, "$.locator")
+        except Exception:
+            return None
+        try:
+            read = await self.dao.read_source(
+                SourceReadQuery(
+                    source_id=summary.source_id,
+                    version=summary.source_version,
+                    digest=summary.digest,
+                    locator=locator,
+                    execution_id=scope.execution_id,
+                ),
+                user_scope=scope.user_scope,
+            )
+        except EngineDisposedError:
+            raise
+        except asyncio.CancelledError:
+            raise
+        except AgentServiceError:
+            return None
+        return read.body_text if read.body_text and read.body_text.strip() else None
+
     async def _require_scope(self, scope: BuiltinReadScope, ts_code: str, as_of: str) -> tuple[str, date] | str:
         code = _ts_code(ts_code)
         if code is None:
@@ -425,6 +469,7 @@ class DaoBuiltinReadProvider:
             {
                 "state": "ok",
                 "tool": "read_scoped_stock_overview",
+                "evidence_id": f"tool:read_scoped_stock_overview:{code}:{cutoff.isoformat()}",
                 "ts_code": code,
                 "as_of": cutoff.isoformat(),
                 "data_as_of": data_as_of,
@@ -460,6 +505,7 @@ class DaoBuiltinReadProvider:
             {
                 "state": "ok",
                 "tool": "read_scoped_financials",
+                "evidence_id": f"tool:read_scoped_financials:{code}:{cutoff.isoformat()}",
                 "ts_code": code,
                 "as_of": cutoff.isoformat(),
                 "data_as_of": data_as_of or None,
@@ -500,6 +546,7 @@ class DaoBuiltinReadProvider:
             {
                 "state": "ok",
                 "tool": "read_scoped_news",
+                "evidence_id": f"tool:read_scoped_news:{code}:{cutoff.isoformat()}",
                 "ts_code": code,
                 "as_of": cutoff.isoformat(),
                 "data_as_of": items[0].get("publish_time"),
@@ -520,7 +567,9 @@ def build_builtin_read_tools(provider: DaoBuiltinReadProvider, *, mode: Mode) ->
         scope = _scope_from_context(ctx)
         if scope is None:
             return _denied("scope_unavailable")
-        return await provider.list_prepared_sources(scope)
+        result = await provider.list_prepared_sources(scope)
+        record_tool_evidence(ctx, result)
+        return result
 
     async def read_prepared_source(
         ctx: RunContext[Any], source_id: str, offset: int = 0, limit: int = DEFAULT_READ_CHARS
@@ -528,25 +577,33 @@ def build_builtin_read_tools(provider: DaoBuiltinReadProvider, *, mode: Mode) ->
         scope = _scope_from_context(ctx)
         if scope is None:
             return _denied("scope_unavailable")
-        return await provider.read_prepared_source(scope, source_id=source_id, offset=offset, limit=limit)
+        result = await provider.read_prepared_source(scope, source_id=source_id, offset=offset, limit=limit)
+        record_tool_evidence(ctx, result)
+        return result
 
     async def read_scoped_stock_overview(ctx: RunContext[Any], ts_code: str, as_of: str) -> str:
         scope = _scope_from_context(ctx)
         if scope is None:
             return _denied("scope_unavailable")
-        return await provider.read_scoped_stock_overview(scope, ts_code=ts_code, as_of=as_of)
+        result = await provider.read_scoped_stock_overview(scope, ts_code=ts_code, as_of=as_of)
+        record_tool_evidence(ctx, result)
+        return result
 
     async def read_scoped_financials(ctx: RunContext[Any], ts_code: str, as_of: str) -> str:
         scope = _scope_from_context(ctx)
         if scope is None:
             return _denied("scope_unavailable")
-        return await provider.read_scoped_financials(scope, ts_code=ts_code, as_of=as_of)
+        result = await provider.read_scoped_financials(scope, ts_code=ts_code, as_of=as_of)
+        record_tool_evidence(ctx, result)
+        return result
 
     async def read_scoped_news(ctx: RunContext[Any], ts_code: str, as_of: str) -> str:
         scope = _scope_from_context(ctx)
         if scope is None:
             return _denied("scope_unavailable")
-        return await provider.read_scoped_news(scope, ts_code=ts_code, as_of=as_of)
+        result = await provider.read_scoped_news(scope, ts_code=ts_code, as_of=as_of)
+        record_tool_evidence(ctx, result)
+        return result
 
     tools: list[Tool[Any]] = [
         Tool(

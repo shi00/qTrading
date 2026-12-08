@@ -64,7 +64,7 @@ from core.agent_types import (
     json_doc,
 )
 from core.model_management_types import ModelTurnProtocolError
-from services.agent_service.builtin_read_tools import build_builtin_read_tools
+from services.agent_service.builtin_read_tools import BuiltinReadScope, build_builtin_read_tools
 from services.agent_service.capability_wiring import build_leaf_request_capabilities, resolve_leaf_thinking_policy
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
 from services.agent_service.guardrail_wiring import build_leaf_guardrails
@@ -80,6 +80,7 @@ from services.agent_service.leaf_runtime import (
     require_leaf_turn_timeout,
 )
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
+from services.agent_service.research_verification import EvidenceCollector, ResearchVerification
 from services.agent_service.roles import RoleCatalogService
 from services.agent_service.stream_events import SessionStreamEvent, build_sdk_event_stream_handler
 from services.agent_service.tool_search import apply_deferred_tool_loading, zh_aware_tool_search
@@ -608,6 +609,8 @@ class LeafAgentDeps:
     round_id: str
     node_id: str
     unknown_operation_refs: list[str] = field(default_factory=list, compare=False, repr=False)
+    #: A-5a/C-1：本轮成功只读工具产出的证据文本（护栏据此允许引用工具结果）。
+    evidence: EvidenceCollector = field(default_factory=EvidenceCollector, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1323,6 +1326,24 @@ async def run_leaf_agent(
         round_id=context.round_id,
         node_id=context.node.node_id,
     )
+    # C-1：引用闭包 = 冻结来源 ∪ 本轮工具证据；正文可经受控只读提供者读取。
+    read_scope = BuiltinReadScope(user_scope=facts.user_scope, execution_id=context.execution_id)
+    source_text_loader: Callable[[str], Awaitable[str | None]] | None = None
+    reader = getattr(builtin_read_provider, "read_source_text", None)
+    if callable(reader):
+
+        async def _load_source_text(source_id: str) -> str | None:
+            result = reader(read_scope, source_id)
+            value = await result if inspect.isawaitable(result) else result
+            return value if isinstance(value, str) else None
+
+        source_text_loader = _load_source_text
+    verifier = ResearchVerification(
+        allowed_source_ids=frozenset(ref.source_id for ref in context.node.source_refs),
+        evidence=deps.evidence,
+        source_text=source_text_loader,
+    )
+    capabilities = (*capabilities, verifier.guardrail())
 
     def _turn_model_settings() -> dict[str, Any]:
         """本回合设置：桥层期限与 SDK 运行期限同取绑定冻结期限的剩余秒数。"""
@@ -1521,6 +1542,12 @@ async def run_leaf_agent(
         return _failed(context, LEAF_MODEL_PROTOCOL_FAILED)
     # 证据引用 → 证据链接：来源身份去重保序；引用原文由正文承载（不重复存）。
     evidence_links = tuple(dict.fromkeys(citation.source_id for citation in report.citations if citation.source_id))
+    # C-1：按冻结来源/工具证据逐条核验引用，并把来源可得性、核验状态与单位告警如实落库。
+    verification = (await verifier.evaluate(report)).fields
+    goal_coverage = goal_coverage_for(report.goal_met)
+    if wrap_up_limit is not None and goal_coverage == "full":
+        # 预算收尾时目标不可能真正完成：覆盖度与执行状态一致降为 partial（R21）。
+        goal_coverage = "partial"
 
     draft = ResearchResultDraft(
         user_scope=facts.user_scope,
@@ -1538,15 +1565,15 @@ async def run_leaf_agent(
         structured_fields=None,
         object_rows=object_rows,
         evidence_links=evidence_links,
-        source_available_state="unknown",
+        source_available_state=verification.source_available_state,
         coverage=None,
         missing_fields=tuple(item for item in report.missing_fields if item.strip()),
         failed_signal_dates=(),
-        data_warnings=(),
+        data_warnings=verification.data_warnings,
         limitations=tuple(item for item in report.limitations if item.strip()),
-        verification_state="unverified",
+        verification_state=verification.verification_state,
         execution_state="partial" if wrap_up_limit is not None else "complete",
-        goal_coverage=goal_coverage_for(report.goal_met),
+        goal_coverage=goal_coverage,
         convergence_confirmed=False,
         unknown_operation_refs=unknown_operation_refs,
         ledger_refs=(),

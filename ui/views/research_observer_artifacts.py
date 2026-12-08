@@ -271,6 +271,36 @@ def build_artifact_origin_actions(
     return ft.Row(buttons, spacing=AppStyles.SPACING_XS, wrap=True)
 
 
+_VERIFICATION_LABEL_KEYS: dict[str, str] = {
+    "program_verified": "agent_research_verification_program_verified",
+    "partial_verified": "agent_research_verification_partial_verified",
+    "unverified": "agent_research_verification_unverified",
+}
+
+
+def artifact_verification_text(artifact: SessionArtifactView) -> str | None:
+    """成果核验条文案：状态 + 数据提醒数；无核验事实时不显示（不猜「无问题」）。"""
+
+    state = artifact.verification_state
+    if not state:
+        return None
+    label_key = _VERIFICATION_LABEL_KEYS.get(state)
+    if label_key is None:
+        return None
+    parts = [I18n.get(label_key)]
+    if artifact.data_warning_count > 0:
+        parts.append(I18n.get("agent_research_verification_warnings_fmt").format(count=artifact.data_warning_count))
+    return " · ".join(parts)
+
+
+def artifact_verification_color(state: str | None) -> str:
+    if state == "program_verified":
+        return AppColors.SUCCESS
+    if state == "partial_verified":
+        return AppColors.WARNING
+    return AppColors.TEXT_HINT
+
+
 def build_artifact_card(
     artifact: SessionArtifactView,
     *,
@@ -320,7 +350,20 @@ def build_artifact_card(
         )
     )
     header = ft.Row(header_controls, spacing=AppStyles.SPACING_SM)
-    rows: list[ft.Control] = [header]
+    verification_text = artifact_verification_text(artifact)
+    rows: list[ft.Control] = []
+    if verification_text is not None:
+        # 顶部色条：绿=全部程序核验、黄=部分核验、灰=未核验（不把未知标成成功）。
+        rows.append(ft.Container(height=3, bgcolor=artifact_verification_color(artifact.verification_state)))
+    rows.append(header)
+    if verification_text is not None:
+        rows.append(
+            ft.Text(
+                verification_text,
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
     if artifact.summary:
         rows.append(
             ft.Text(
