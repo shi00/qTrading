@@ -82,7 +82,7 @@ import shutil
 import tempfile
 import threading
 from collections import deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -236,6 +236,31 @@ _STDERR_DRAIN_JOIN_TIMEOUT_S = 2.0
 _STDERR_TRUNCATED_MARKER = "…[truncated]"
 #: 协议错误留存条数上限（超出丢弃最旧；条目留存前先脱敏）。
 _MAX_PROTOCOL_ERRORS = 32
+
+
+def _tool_annotation_hints(tool: Any) -> dict[str, Any] | None:
+    """MCP 工具注解 → 有界布尔提示（只保留四类提示，不搬运自由文本）。
+
+    注解只是展示/审批风险提示，不参与授权集合，也不进入目录摘要。
+    """
+
+    raw = getattr(tool, "annotations", None)
+    if raw is None:
+        return None
+    dumped: Mapping[str, Any] = {}
+    model_dump = getattr(raw, "model_dump", None)
+    if callable(model_dump):
+        candidate = model_dump(exclude_none=True)
+        if isinstance(candidate, Mapping):
+            dumped = candidate
+    elif isinstance(raw, Mapping):
+        dumped = raw
+    hints = {
+        key: dumped[key]
+        for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint")
+        if isinstance(dumped.get(key), bool)
+    }
+    return hints or None
 
 
 @dataclass
@@ -782,7 +807,13 @@ class FastMCPSession:
                 self._guard.exceed("catalog_bytes" if catalog_room < schema_room else "schema_bytes")
             self._guard.catalog_bytes(name_cost + schema_size)
             self._guard.schema_bytes(schema_size)
-            descriptors.append(MCPToolDescriptor(name=tool.name, schema_json=schema_json))
+            descriptors.append(
+                MCPToolDescriptor(
+                    name=tool.name,
+                    schema_json=schema_json,
+                    annotations=_tool_annotation_hints(tool),
+                )
+            )
         return tuple(descriptors)
 
     async def call_tool(self, name: str, arguments: dict[str, Any], *, deadline_s: int) -> dict[str, Any]:

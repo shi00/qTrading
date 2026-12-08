@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import shutil
 import sys
@@ -1220,7 +1221,9 @@ async def run_leaf_agent(
     tool_runtime = None
     if tool_runtime_factory is not None:
         try:
-            tool_runtime = tool_runtime_factory(scope)
+            candidate = tool_runtime_factory(scope)
+            # 多服务装配需读取冻结 manifest，工厂可为协程；单服务/测试替身保持同步。
+            tool_runtime = await candidate if inspect.isawaitable(candidate) else candidate
         except asyncio.CancelledError:
             raise
         except Exception as e:

@@ -23,7 +23,7 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn, Protocol
@@ -328,10 +328,15 @@ class MCPConfigSaveReceipt:
 
 @dataclass(frozen=True, slots=True)
 class MCPToolDescriptor:
-    """发现的工具：名称 + 完整 jsonschema 规范文本（发现不授予调用权）。"""
+    """发现的工具：名称 + 完整 jsonschema 规范文本（发现不授予调用权）。
+
+    ``annotations`` 为服务端声明的只读/破坏性/幂等/开放世界提示（原样转成
+    普通 Mapping，缺省即未知）；它只影响展示与审批风险徽章，不改变授权集合。
+    """
 
     name: str
     schema_json: str
+    annotations: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
