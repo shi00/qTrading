@@ -33,7 +33,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast
 
-from pydantic_ai import Agent, RunContext, UnexpectedModelBehavior
+from pydantic_ai import Agent, RunContext, ToolOutput, UnexpectedModelBehavior
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import (
@@ -706,13 +706,16 @@ def _split_artifact_ref(artifact_ref: str) -> tuple[str, int]:
 async def _read_predecessor_artifacts(
     dao: Any, context: LeafExecutionContext, facts: LeafAttributionFacts
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """读取并核对本轮前置成果（同名轮次/同输入版/正文可用）。
+    """读取并核对本轮前置成果（同名轮次/同输入版/有可交接内容）。
 
-    任一前置不可读、跨执行/轮次/会话、输入版不一致或正文不可用即抛错——叶零
-    外发（不以后继无前置成果的猜测继续，R21）。返回 ``(引用表, 摘要表)``。
+    任一前置不可读、跨执行/轮次/会话、输入版不一致，或既无 ``summary`` /
+    ``key_points`` 又无可读正文即抛错——叶零外发（不以后继无前置成果的猜测继续，
+    R21）。返回 ``(引用表, 摘要表)``。
 
     交接优先级（A-3）：``summary`` + 载荷 ``key_points``；两者都缺失的存量旧成果
     有界回退正文前 :data:`PREDECESSOR_BODY_FALLBACK_CHARS` 字并显式标注截断。
+    只交摘要/要点（正文为空或不可读）的上游成果对下游仍可用，不因正文缺失误判
+    整叶不可用。
     """
 
     refs: list[str] = []
@@ -728,12 +731,14 @@ async def _read_predecessor_artifacts(
             ),
             user_scope=facts.user_scope,
         )
+        summary_available = isinstance(getattr(read, "summary", None), str) and bool(read.summary)
+        key_points_available = bool(_predecessor_key_points(getattr(read, "result_payload", None)))
         if (
             read.session_id != facts.session_id
             or read.execution_id != context.execution_id
             or read.round_id != context.round_id
             or read.input_revision != facts.input_revision
-            or not read.body_available
+            or (not read.body_available and not (summary_available or key_points_available))
         ):
             raise ValueError(f"predecessor artifact unavailable for node {node_id}")
         refs.append(artifact_ref)
@@ -1318,12 +1323,14 @@ async def run_leaf_agent(
         if on_event is not None
         else None
     )
-    try:
+    output_spec = build_leaf_output_type(binding.profile)
+
+    async def _run_once(output_type: Any) -> Any:
         agent: Agent[LeafAgentDeps, Any] = Agent(
             model,
             name=LEAF_AGENT_NAME,
             deps_type=LeafAgentDeps,
-            output_type=build_leaf_output_type(binding.profile),
+            output_type=output_type,
             defer_model_check=True,
             retries=1,
             instructions=_leaf_instructions(context, role_prompt),
@@ -1331,7 +1338,7 @@ async def run_leaf_agent(
             capabilities=capabilities,
         )
         settings = _turn_model_settings()
-        result = await agent.run(
+        return await agent.run(
             _leaf_prompt(context, predecessor_summaries),
             deps=deps,
             model_settings=settings,
@@ -1339,6 +1346,23 @@ async def run_leaf_agent(
             usage_limits=_leaf_usage_limits(),
             event_stream_handler=event_stream_handler,
         )
+
+    try:
+        try:
+            result = await _run_once(output_spec)
+        except ModelFeatureUnsupportedError as e:
+            # 连接不支持输出工具（请求未外发，2.78.0 #14983）：回落文本内 JSON
+            # 的 ``PromptedOutput`` 重试一次；仍不支持则由外层如实失败（零保存）。
+            if getattr(e, "feature", None) != "tool_output" or not isinstance(output_spec, ToolOutput):
+                raise
+            logger.warning(
+                "[LeafAgent] tool output unsupported by model profile, retrying with prompted output "
+                "(execution=%s node=%s)",
+                context.execution_id,
+                context.node.node_id,
+            )
+            output_spec = build_leaf_output_type({"supports_tools": False})
+            result = await _run_once(output_spec)
         unknown_operation_refs = tuple(deps.unknown_operation_refs)
     except asyncio.CancelledError:
         raise

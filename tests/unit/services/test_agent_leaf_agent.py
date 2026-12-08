@@ -314,6 +314,8 @@ class _FakeAgent:
     outputs: list[Any] | None = None
     messages: list[Any] = [ModelResponse([], model_name="provider-model-1")]
     error: Exception | None = None
+    #: 逐实例错误序列（回落场景：首个实例失败、次个实例成功）；None 时用 ``error``。
+    error_sequence: list[Exception | None] | None = None
     handler_events: list[Any] | None = None
     unknown_refs: tuple[str, ...] = ()
 
@@ -353,6 +355,9 @@ class _FakeAgent:
         if event_stream_handler is not None and handler_events is not None:
             await event_stream_handler(None, _FakeStream(list(handler_events)))
         error = type(self).error
+        sequence = type(self).error_sequence
+        if sequence is not None:
+            error = sequence.pop(0) if sequence else None
         if error is not None:
             raise error
         for ref in type(self).unknown_refs:
@@ -378,6 +383,8 @@ def _fake_agent(monkeypatch: pytest.MonkeyPatch) -> type[_FakeAgent]:
     _FakeAgent.instances = []
     _FakeAgent.output = _report()
     _FakeAgent.outputs = None
+    _FakeAgent.error = None
+    _FakeAgent.error_sequence = None
     _FakeAgent.messages = [ModelResponse([], model_name="provider-model-1")]
     _FakeAgent.error = None
     _FakeAgent.handler_events = None
@@ -1024,6 +1031,27 @@ class TestRunLeafAgentFailures:
         assert outcome.error_code == LEAF_MODEL_FEATURE_UNSUPPORTED
         assert dao.drafts == []
 
+    async def test_tool_output_unsupported_falls_back_to_prompted_output(self, _fake_agent: type[_FakeAgent]) -> None:
+        """连接不支持输出工具（请求未外发）时回落文本内 JSON 重试一次并正常落库。"""
+
+        from pydantic_ai import PromptedOutput, ToolOutput
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        _fake_agent.error_sequence = [
+            ModelFeatureUnsupportedError("provider-model-1", "tool_output", "model does not support tool calls"),
+            None,
+        ]
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "complete"
+        assert len(_fake_agent.instances) == 2
+        assert isinstance(_fake_agent.instances[0].kwargs["output_type"], ToolOutput)
+        assert isinstance(_fake_agent.instances[1].kwargs["output_type"], PromptedOutput)
+        assert len(dao.drafts) == 1
+        assert dao.drafts[0].summary == "研究结论摘要"
+
     async def test_model_refusal_maps_to_refused_without_leaking_body(
         self, _fake_agent: type[_FakeAgent], caplog: pytest.LogCaptureFixture
     ) -> None:
@@ -1071,7 +1099,8 @@ class TestRunLeafAgentFailures:
         assert dao.drafts == []
 
     async def test_predecessor_artifact_unavailable_fails_without_outbound(self, _fake_agent: type[_FakeAgent]) -> None:
-        dao = _Dao(artifacts={"art-pre": _Artifact(body_available=False)})
+        # 既无摘要/要点又无正文：才判不可用（仅正文不可读但有摘要的上游应可用）。
+        dao = _Dao(artifacts={"art-pre": _Artifact(body_available=False, summary=None, result_payload=None)})
 
         outcome = await run_leaf_agent(
             _model(), _context(predecessor_artifacts=(("a", "art-pre@1"),)), _binding(), dao=dao
@@ -1081,6 +1110,20 @@ class TestRunLeafAgentFailures:
         assert outcome.error_code == LEAF_PREDECESSOR_ARTIFACT_UNAVAILABLE
         assert _fake_agent.instances == []
         assert dao.drafts == []
+
+    async def test_summary_only_predecessor_is_usable_without_body(self, _fake_agent: type[_FakeAgent]) -> None:
+        """只交摘要（正文为空/不可读）的上游成果仍可交接，不误判整叶不可用。"""
+
+        dao = _Dao(artifacts={"art-pre": _Artifact(body_available=False, summary="仅摘要前置")})
+
+        outcome = await run_leaf_agent(
+            _model(), _context(predecessor_artifacts=(("a", "art-pre@1"),)), _binding(), dao=dao
+        )
+
+        assert outcome.state == "complete"
+        prompt = _fake_agent.instances[0].prompt
+        assert prompt is not None
+        assert "仅摘要前置" in prompt
 
 
 class TestLeafDeadlineAndPublicEvents:
