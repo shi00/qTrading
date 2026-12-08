@@ -71,6 +71,7 @@ from core.agent_types import (
     SessionReadQuery,
     SourceStopCommand,
     SourceStopReceipt,
+    SourceVersionRef,
     WITHDRAWABLE_DISPLAY_STATES,
     json_doc,
     parse_leaf_questions,
@@ -191,8 +192,6 @@ MATERIALS_UNAVAILABLE_NOT_WIRED: Final[str] = "agent_research_materials_unavaila
 MATERIALS_UNAVAILABLE_EMPTY: Final[str] = "agent_research_materials_unavailable_empty"
 MATERIALS_UNAVAILABLE_NO_TARGET: Final[str] = "agent_research_materials_unavailable_no_target"
 MATERIALS_UNAVAILABLE_TARGET_REVISION: Final[str] = "agent_research_materials_unavailable_target_revision"
-#: 待发资料缺少资料外发许可时的显式引导（不静默丢弃资料/不伪造已发送）。
-MATERIALS_CONSENT_REQUIRED_KEY: Final[str] = "agent_research_materials_consent_required"
 
 #: 会话列表：历史扫描上限（HistoryQuery.limit 硬上界 50）。
 _SESSION_SCAN_LIMIT: Final[int] = 50
@@ -614,6 +613,8 @@ class SessionDraftView:
     archived: bool
     transferred: bool
     read_at: str
+    #: 草稿冻结资料引用（原序；发送时写入 manifest，不按展示文本重解析）。
+    source_refs: tuple[SourceVersionRef, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1067,6 +1068,14 @@ class ResearchObserverState:
     composer_mode: str = DEFAULT_COMPOSER_MODE
     composer_pending: bool = False
     composer_error_key: str | None = None
+    #: 草稿一键发送：已载入发送区的冻结资料引用与稿版（发送时原序写入 manifest）。
+    composer_source_refs: tuple[SourceVersionRef, ...] = ()
+    composer_source_draft_revision: int | None = None
+    #: 发前外发确认（携带本地资料时先就地确认本次外发范围；不落跨轮总许可）。
+    preflight_pending: bool = False
+    preflight_materials: tuple[ResearchMaterialView, ...] = ()
+    preflight_error_key: str | None = None
+    preflight_error_code: str | None = None
     #: 研究侧 MCP 范围选择（J25）：本次允许的服务子集；空选择即「本次不使用 MCP」，
     #: 不解释为全部允许（§6 默认拒绝）。目录读取失败如实报错，不展示空成功。
     mcp_scope_available: bool = False
@@ -1452,6 +1461,12 @@ COMPOSER_FIELDS: frozenset[str] = BASE_FIELDS | frozenset(
         "composer_mode",
         "composer_pending",
         "composer_error_key",
+        "composer_source_refs",
+        "composer_source_draft_revision",
+        "preflight_pending",
+        "preflight_materials",
+        "preflight_error_key",
+        "preflight_error_code",
         "last_dispatch_reason",
         "mcp_scope_options",
         "mcp_scope_selected",
@@ -2055,6 +2070,7 @@ def _session_draft_view(read: DraftRead) -> SessionDraftView:
         purpose=_tag_text(payload.purpose) if payload is not None else None,
         research_date=payload.research_date if payload is not None else None,
         cutoff=payload.cutoff if payload is not None else None,
+        source_refs=payload.source_refs if payload is not None else (),
         sources=(
             tuple(f"{_tag_text(ref.source_kind)}:{ref.source_id}@{ref.source_version}" for ref in payload.source_refs)
             if payload is not None
@@ -4321,6 +4337,13 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             {
                 "composer_text": "",
                 "composer_error_key": None,
+                # 换会话不得残留上一会话草稿的资料引用（避免把旧会话资料带入新发送）。
+                "composer_source_refs": (),
+                "composer_source_draft_revision": None,
+                "preflight_pending": False,
+                "preflight_materials": (),
+                "preflight_error_key": None,
+                "preflight_error_code": None,
                 # 换会话不得残留上一会话的模型选择（R21）；新值由随后的会话模型读取落定。
                 "session_model_connection_id": None,
                 "session_model_source_key": SESSION_MODEL_SOURCE_DEFAULT,

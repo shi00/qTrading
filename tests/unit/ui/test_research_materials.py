@@ -9,12 +9,20 @@ from typing import Any, cast
 import flet as ft
 import pytest
 
-from core.agent_types import DRAFT_PAYLOAD_SCHEMA_VERSION, DraftRead, Mode, Purpose
+from core.agent_types import (
+    DRAFT_PAYLOAD_SCHEMA_VERSION,
+    DraftPayload,
+    DraftRead,
+    Mode,
+    Purpose,
+    SourceKind,
+    SourceVersionRef,
+)
+from ui.views.research_observer_composer import build_preflight_card
 from ui.viewmodels.research_observer_view_model import (
     MATERIAL_READ_PARTIAL,
     MATERIAL_READ_READY,
     MATERIAL_READ_UNREAD,
-    MATERIALS_CONSENT_REQUIRED_KEY,
     MaterialCandidate,
     RejectedMaterialView,
     ResearchMaterialView,
@@ -30,11 +38,11 @@ _CAPTURED = "2026-11-20T08:00:00.000000Z"
 _CONTENT = "2026-11-18T00:00:00.000000Z"
 
 
-def _draft_read(*, revision: int = 3, cleaned: bool = False) -> DraftRead:
+def _draft_read(*, revision: int = 3, cleaned: bool = False, payload: DraftPayload | None = None) -> DraftRead:
     return DraftRead(
         session_id="session-target",
         draft_revision=revision,
-        payload=None,
+        payload=payload,
         is_empty=False,
         cleaned=cleaned,
         archived=False,
@@ -63,10 +71,11 @@ class _MaterialsService:
         self.saved_commands: list = []
         self.transfer_commands: list = []
         self.search_calls = 0
+        self.payload: DraftPayload | None = None
 
     async def read_draft(self, query, *, user_scope: str):
         self.calls.append("read_draft")
-        return _draft_read(revision=self.revision, cleaned=self.cleaned)
+        return _draft_read(revision=self.revision, cleaned=self.cleaned, payload=self.payload)
 
     async def register_draft_sources(self, *, user_scope, session_id, draft_revision, items):
         self.calls.append("register_draft_sources")
@@ -78,7 +87,8 @@ class _MaterialsService:
         self.saved_commands.append(command)
         if self.save_error is not None:
             raise self.save_error
-        return SimpleNamespace(session_id=command.session_id, draft_revision=command.expected_draft_revision + 1)
+        self.revision = command.expected_draft_revision + 1
+        return SimpleNamespace(session_id=command.session_id, draft_revision=self.revision)
 
     async def transfer_draft(self, command):
         self.calls.append("transfer_draft")
@@ -90,6 +100,12 @@ class _MaterialsService:
             target_revision=command.expected_target_draft_revision + 1,
             transfer_id=command.transfer_id,
         )
+
+    async def add_materials_to_session(self, *, user_scope, target_session_id, materials, command_id):
+        self.calls.append("add_materials_to_session")
+        self.added_materials = tuple(materials)
+        self.revision += 1
+        return SimpleNamespace(target_session_id=target_session_id, draft_revision=self.revision)
 
     async def search(self, query, *, user_scope: str):
         self.search_calls += 1
@@ -401,6 +417,44 @@ def _all_texts(control: ft.Control) -> list[str]:
     return found
 
 
+def _find_by_key(control: ft.Control, key: str) -> ft.Control | None:
+    stack = [control]
+    while stack:
+        current = stack.pop()
+        if getattr(current, "key", None) == key:
+            return current
+        for attribute in ("controls", "content"):
+            child = getattr(current, attribute, None)
+            if isinstance(child, ft.Control):
+                stack.append(child)
+            elif isinstance(child, list):
+                stack.extend(item for item in child if isinstance(item, ft.Control))
+    return None
+
+
+def test_preflight_card_renders_scope_and_binds_confirm_cancel():
+    vm = _vm()
+    vm.attach_materials([_text_material()])
+    vm._set_state(preflight_pending=True, preflight_materials=vm.state.materials)
+    confirmed: list[int] = []
+    cancelled: list[int] = []
+
+    card = build_preflight_card(vm.state, on_confirm=lambda: confirmed.append(1), on_cancel=lambda: cancelled.append(1))
+
+    texts = _all_texts(card)
+    assert "本次外发确认" in texts
+    assert "目标连接：按场景路由默认连接" in texts
+    assert "研究用途：概念研究" in texts
+    assert any("notes.md" in text for text in texts), "确认卡必须列出将外发的资料"
+    assert any("本次确认仅对本次发送有效" in text for text in texts)
+    confirm = _find_by_key(card, "agent_research_preflight_confirm")
+    cancel = _find_by_key(card, "agent_research_preflight_cancel")
+    assert confirm is not None and cancel is not None
+    confirm.on_click(None)
+    cancel.on_click(None)
+    assert confirmed == [1] and cancelled == [1]
+
+
 def test_materials_section_renders_read_state_limits_and_unknown_dates():
     state = ResearchObserverState(
         available=True,
@@ -550,7 +604,7 @@ class _IntakeRecorder:
         return SimpleNamespace(main_turn=None)
 
 
-def test_send_first_question_with_materials_requires_consent_and_keeps_them():
+def test_send_first_question_with_materials_opens_preflight_and_keeps_them():
     intake = _IntakeRecorder()
     vm = ResearchObserverViewModel(None, intake=cast(Any, intake))
     vm._set_state(available=True, composer_available=True, composer_text="解读这份资料", composer_pending=False)
@@ -558,10 +612,76 @@ def test_send_first_question_with_materials_requires_consent_and_keeps_them():
 
     asyncio.run(vm.send_first_question())
 
-    assert intake.calls == [], "缺资料外发许可时不得受理首问（不静默外发/不静默丢弃）"
-    assert vm.state.composer_error_key == MATERIALS_CONSENT_REQUIRED_KEY
+    assert intake.calls == [], "未确认外发范围前不得受理首问（不静默外发）"
+    assert vm.state.preflight_pending is True
+    assert vm.state.preflight_materials == vm.state.materials
+    assert vm.state.composer_error_key is None
     assert vm.state.composer_text == "解读这份资料", "资料已保留时不得清空用户正文"
     assert len(vm.state.materials) == 1, "资料必须保留，不得静默丢弃"
+
+
+def test_cancel_preflight_keeps_materials_and_does_not_send():
+    intake = _IntakeRecorder()
+    vm = ResearchObserverViewModel(None, intake=cast(Any, intake))
+    vm._set_state(available=True, composer_available=True, composer_text="解读这份资料", composer_pending=False)
+    vm.attach_materials([_text_material()])
+    asyncio.run(vm.send_first_question())
+
+    vm.cancel_preflight()
+
+    assert vm.state.preflight_pending is False
+    assert vm.state.preflight_materials == ()
+    assert intake.calls == []
+    assert len(vm.state.materials) == 1
+
+
+def test_confirm_preflight_merges_materials_forwards_refs_and_sends():
+    ref = SourceVersionRef(
+        source_kind=SourceKind.ATTACHMENT, source_id="file-a", source_version="v1", source_digest="d" * 64
+    )
+    payload = DraftPayload(
+        schema_version=DRAFT_PAYLOAD_SCHEMA_VERSION,
+        text="解读这份资料",
+        mode=Mode.DISCUSS,
+        model_selection=None,
+        source_refs=(ref,),
+        skill_versions=(),
+        mcp_selection=(),
+        purpose=Purpose.CONCEPT,
+        research_date="2026-12-08",
+        cutoff=None,
+        send_target=None,
+        object_context=None,
+        role_prompt_selection=None,
+        customized_fields=(),
+        defaults_baseline_digest=None,
+    )
+    service = _MaterialsService(revision=3)
+    service.payload = payload
+    intake = _IntakeRecorder()
+    vm = ResearchObserverViewModel(service, intake=cast(Any, intake))  # type: ignore[arg-type]  # 替身仅实现被测入口
+    vm._set_state(
+        available=True,
+        composer_available=True,
+        composer_text="解读这份资料",
+        composer_pending=False,
+        session_id="session-target",
+        session_draft_revision=3,
+    )
+    vm.attach_materials([_text_material()])
+    asyncio.run(vm.send_first_question())
+
+    asyncio.run(vm.confirm_preflight_and_send())
+
+    assert "save_draft" in service.calls
+    assert [(text, kwargs["expected_revision"], kwargs["source_refs"]) for text, kwargs in intake.calls] == [
+        ("解读这份资料", 4, (ref,))
+    ], "确认后应立即受理首问（无需用户再次点击）且携带冻结引用"
+    kwargs = intake.calls[0][1]
+    assert kwargs["expected_revision"] == 4
+    assert kwargs["source_refs"] == (ref,), "资料并入草稿后必须携带其冻结引用外发"
+    assert vm.state.preflight_pending is False
+    assert vm.state.materials == ()
 
 
 def test_send_first_question_without_materials_reaches_intake():

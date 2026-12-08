@@ -1129,6 +1129,9 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
                 error_code=self._error_code(e),
             )
             return
+        # 批准已落库：唤醒本进程内等待该许可的叶（无等待者/已超时静默跳过；
+        # 续跑仍以持久 approved 决定重新核权，不以唤醒事件当授权证据）。
+        self._resume_consent_wait(item.decision_id, approved=True)
         self._set_state(
             submitting_decision_id=None,
             submitting_action=None,
@@ -1185,6 +1188,8 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
                 error_code=self._error_code(e),
             )
             return
+        # 拒绝/撤销已落库：唤醒等待中的叶，由其重新核权后如实失败（零外发）。
+        self._resume_consent_wait(item.decision_id, approved=False)
         self._set_state(
             submitting_decision_id=None,
             submitting_action=None,
@@ -1192,6 +1197,20 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
             notice_params=(),
         )
         await self.refresh()
+
+    @staticmethod
+    def _resume_consent_wait(consent_id: str, *, approved: bool) -> None:
+        """唤醒本进程内等待该许可的叶（无等待者/已超时静默跳过）。
+
+        Agent 运行时未装配（纯 UI/单测环境）时无等待者，按空操作处理；唤醒只是
+        「通知等待者重新核权」，不构成授权证据（R21）。
+        """
+
+        try:
+            from services.agent_service.data_consent import resume_data_consent_wait
+        except ImportError:
+            return
+        resume_data_consent_wait(consent_id, approved=approved)
 
     def _consent_identity_matches(self, item: DecisionItemView, binding: DataConsentBinding) -> bool:
         """许可绑定与决定行身份/版本一致（不一致视为未知，不提交）。"""

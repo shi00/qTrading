@@ -18,6 +18,8 @@ from core.agent_types import (
     RoleSkillAssignment,
     SessionAction,
     SkillVersionRef,
+    SourceKind,
+    SourceVersionRef,
 )
 from pydantic_ai.messages import PartDeltaEvent, TextPartDelta
 from services.agent_service.stream_events import (
@@ -443,6 +445,17 @@ class _BlockingDraftService(_FakeService):
         self.started.set()
         await asyncio.Event().wait()
         raise AssertionError("unreachable")
+
+
+class _DraftIntakeRecorder:
+    """受理端口替身：记录首问调用参数（不产生业务结果）。"""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def start_question(self, text: str, **kwargs: Any) -> Any:
+        self.calls.append((text, kwargs))
+        return SimpleNamespace(main_turn=None)
 
 
 @pytest.fixture(autouse=True)
@@ -1414,6 +1427,90 @@ class TestSessionDraftRead:
         assert service.answer_calls == []
 
     @pytest.mark.asyncio
+    async def test_prepare_draft_send_loads_text_mode_and_source_refs(self) -> None:
+        ref = SourceVersionRef(
+            source_kind=SourceKind.ATTACHMENT, source_id="file-a", source_version="v1", source_digest="d" * 64
+        )
+        payload = DraftPayload(
+            schema_version=2,
+            text="继续编辑的草稿正文",
+            mode=Mode.PLAN,
+            model_selection=None,
+            source_refs=(ref,),
+            skill_versions=(),
+            mcp_selection=(),
+            purpose=Purpose.CONCEPT,
+            research_date="2026-11-13",
+            cutoff=None,
+            send_target=None,
+            object_context=None,
+            role_prompt_selection=None,
+            customized_fields=(),
+            defaults_baseline_digest=None,
+        )
+        service = _FakeService(read=_session_read(draft_revision=2), draft_read=_draft_read(payload=payload))
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+
+        await vm.prepare_draft_send("s-1", 2)
+
+        assert vm.state.composer_text == "继续编辑的草稿正文"
+        assert vm.state.composer_mode == "plan"
+        assert vm.state.composer_source_refs == (ref,)
+        assert vm.state.composer_source_draft_revision == 2
+        assert vm.state.composer_error_key is None
+        assert service.draft_calls, "载入草稿必须经只读 read_draft，不得伪造正文"
+        assert service.answer_calls == []
+
+    @pytest.mark.asyncio
+    async def test_prepare_draft_send_rejects_cleaned_or_empty_draft(self) -> None:
+        service = _FakeService(read=_session_read(draft_revision=2), draft_read=_draft_read(cleaned=True))
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh()
+        await vm.load_draft("s-1", 2)
+
+        await vm.prepare_draft_send("s-1", 2)
+
+        assert vm.state.composer_text == ""
+        assert vm.state.composer_source_refs == ()
+        assert vm.state.composer_error_key == "agent_research_draft_send_unavailable"
+
+    @pytest.mark.asyncio
+    async def test_send_first_question_forwards_loaded_draft_source_refs(self) -> None:
+        ref = SourceVersionRef(
+            source_kind=SourceKind.ATTACHMENT, source_id="file-a", source_version="v1", source_digest="d" * 64
+        )
+        payload = DraftPayload(
+            schema_version=2,
+            text="解读这份资料",
+            mode=Mode.DISCUSS,
+            model_selection=None,
+            source_refs=(ref,),
+            skill_versions=(),
+            mcp_selection=(),
+            purpose=Purpose.CONCEPT,
+            research_date="2026-11-13",
+            cutoff=None,
+            send_target=None,
+            object_context=None,
+            role_prompt_selection=None,
+            customized_fields=(),
+            defaults_baseline_digest=None,
+        )
+        service = _FakeService(read=_session_read(draft_revision=2), draft_read=_draft_read(payload=payload))
+        intake = _DraftIntakeRecorder()
+        vm = ResearchObserverViewModel(service, intake=cast(Any, intake))
+        await vm.refresh()
+        await vm.prepare_draft_send("s-1", 2)
+
+        await vm.send_first_question()
+
+        assert len(intake.calls) == 1
+        assert intake.calls[0][1]["source_refs"] == (ref,)
+        # 受理成功后发送区不再保留旧资料范围，避免下一问静默沿用。
+        assert vm.state.composer_source_refs == ()
+
+    @pytest.mark.asyncio
     async def test_revision_conflict_reports_code_and_clears_previous_body(self) -> None:
         service = _FakeService(read=_session_read(draft_revision=2))
         vm = ResearchObserverViewModel(service)
@@ -1629,6 +1726,7 @@ class _FakeIntake:
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
+        source_refs: Any = (),
     ) -> Any:
         self.deep_review_calls.append(deep_review)
         self.question_calls.append((text, mode, session_id, expected_revision, mcp_selection))

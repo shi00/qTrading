@@ -145,6 +145,27 @@ def ResearchConfigCard(
                 ),
                 ft.Row(
                     [
+                        ft.Switch(
+                            key="research_config_launch_allowed_switch",
+                            label=I18n.get("research_config_launch_allowed"),
+                            value=state.research_runtime_launch_allowed,
+                            on_change=safe_on_change(
+                                lambda e: vm.set_research_runtime_launch_allowed(
+                                    bool(get_control_value(e.control, ft.Switch))
+                                )
+                            ),
+                        ),
+                    ],
+                    spacing=AppStyles.SPACING_MD,
+                    wrap=True,
+                ),
+                ft.Text(
+                    I18n.get("research_config_launch_hint"),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                    color=AppColors.TEXT_HINT,
+                ),
+                ft.Row(
+                    [
                         ft.Text(
                             I18n.get(
                                 "research_config_prompt_source_default"

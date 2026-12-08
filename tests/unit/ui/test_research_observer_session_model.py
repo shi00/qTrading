@@ -193,6 +193,7 @@ class _RecordingIntake:
         mcp_selection: Any = (),
         deep_review: bool = False,
         model_connection_id: str | None = None,
+        source_refs: Any = (),
     ) -> Any:
         self.calls.append(
             {
@@ -204,6 +205,7 @@ class _RecordingIntake:
                 "mcp_selection": tuple(mcp_selection),
                 "deep_review": deep_review,
                 "model_connection_id": model_connection_id,
+                "source_refs": tuple(source_refs),
             }
         )
         return SimpleNamespace(main_turn=None, dispatch=None, plan_reference=None)
@@ -466,6 +468,7 @@ class TestFirstQuestionPassesSessionModel:
                 "mcp_selection": (),
                 "deep_review": False,
                 "model_connection_id": "conn-a",
+                "source_refs": (),
             }
         ]
 

@@ -1278,6 +1278,22 @@ def AgentDrawersHost(
         if page is not None and research_vm.state.available:
             page.run_task(research_vm.load_draft, session_id, draft_revision)
 
+    def _send_draft(session_id: str, draft_revision: int) -> None:
+        """把草稿载入发送区（正文/模式/冻结资料引用）；真正发送仍由用户点发送。"""
+        page = _get_page()
+        if page is not None and research_vm.state.available:
+            page.run_task(research_vm.prepare_draft_send, session_id, draft_revision)
+
+    def _confirm_preflight() -> None:
+        """确认本次外发并发送（资料并入会话草稿后携带冻结引用；逐派发仍重新核权）。"""
+        page = _get_page()
+        if page is not None and research_vm.state.available:
+            page.run_task(research_vm.confirm_preflight_and_send)
+
+    def _cancel_preflight() -> None:
+        if research_vm.state.available:
+            research_vm.cancel_preflight()
+
     def _send_first_question() -> None:
         """首问发送（异步调度；事件处理器内不做同步 IO，R16）。"""
 
@@ -1625,6 +1641,9 @@ def AgentDrawersHost(
                 on_select_execution=_select_execution,
                 on_load_artifact=_load_artifact,
                 on_load_draft=_load_draft,
+                on_send_draft=_send_draft,
+                on_confirm_preflight=_confirm_preflight,
+                on_cancel_preflight=_cancel_preflight,
                 on_toggle_artifact_selection=research_vm.toggle_artifact_selection,
                 on_select_all_artifacts=research_vm.select_all_artifacts,
                 on_clear_artifact_selection=research_vm.clear_artifact_selection,
@@ -1704,6 +1723,8 @@ def AgentDrawersHost(
                 on_submit=lambda: _schedule_comparison(comparison_vm.submit),
                 on_refresh=lambda: _schedule_comparison(comparison_vm.refresh),
                 on_retry_lane=lambda lane_ref: _schedule_comparison(comparison_vm.retry_lane, lane_ref),
+                on_expand_body=lambda lane_ref: _schedule_comparison(comparison_vm.expand_lane_body, lane_ref),
+                on_collapse_body=comparison_vm.collapse_lane_body,
                 on_stop=lambda: _schedule_comparison(comparison_vm.stop_group),
                 on_mcp_disconnect=comparison_vm.report_shared_mcp_disconnect,
             )

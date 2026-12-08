@@ -45,6 +45,7 @@ import asyncio
 import json
 import logging
 import os
+import tomllib
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
@@ -158,12 +159,17 @@ from utils.config.db import (
     get_agent_migration_db_url,
     resolve_database_mode,
 )
+from utils.config.llm import get_agent_runtime_launch_allowed as _config_launch_allowed
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
 
 #: launch 门闩配置项（环境变量，默认关闭；needs-spike 通过后显式开启）。
 AGENT_RUNTIME_LAUNCH_ALLOWED_ENV: Final[str] = "AGENT_RUNTIME_LAUNCH_ALLOWED"
+
+#: 环境变量取值识别（truthy / falsy）；其它非空值一律按关闭处理（fail-closed）。
+_TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
+_FALSY_ENV_VALUES: Final[frozenset[str]] = frozenset({"0", "false", "no", "off"})
 
 #: Agent 运行库逻辑库名（与业务库同 PG 实例、独立逻辑库；见 data.persistence.agent_migrator）。
 AGENT_RUNTIME_DATABASE: Final[str] = "qtrading_agent_runtime"
@@ -206,13 +212,26 @@ def agent_unit_converter() -> UnitConversion:
 
 
 def agent_runtime_launch_allowed() -> bool:
-    """launch 门闩取值（显式配置派生，默认关闭）。
+    """launch 门闩取值（产品配置 + 环境变量覆盖，默认关闭）。
 
-    未配置 / 取值不识别时保持关闭（fail-closed）：无法证明已通过 needs-spike
-    实证就不允许生产 launch 与派发。
+    语义（A-1）：
+
+    - 环境变量非空时**整体覆盖**产品配置：识别为真 → 开启；识别为假 → 关闭；
+      不识别 → 关闭（显式覆盖意图下 fail-closed，不落回配置）；
+    - 环境变量缺省/空时读设置页「研究配置」开关；
+    - 两者都未开启时保持关闭：无法证明已通过 needs-spike 实证就不允许生产
+      launch 与派发。
     """
 
-    return os.environ.get(AGENT_RUNTIME_LAUNCH_ALLOWED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+    raw = os.environ.get(AGENT_RUNTIME_LAUNCH_ALLOWED_ENV, "").strip()
+    if raw:
+        value = raw.lower()
+        if value in _TRUTHY_ENV_VALUES:
+            return True
+        if value in _FALSY_ENV_VALUES:
+            return False
+        return False
+    return bool(_config_launch_allowed())
 
 
 @dataclass
@@ -906,18 +925,38 @@ def _gated_launcher(*, launch_allowed: bool) -> Callable[[AgentRuntimeHandle], N
 AGENT_WORKFLOW_CODE_REVISION: Final[str] = "4"
 
 
+def _read_pyproject_version() -> str | None:
+    """按 ADR-0017 同一正本回退读取 ``pyproject.toml`` 的 ``[project].version``。
+
+    仅源码树/标准打包（pyproject 与代码同目录）可用；不可读或字段缺失返回
+    ``None``，由调用方 fail-closed（不得用 ``"dev"`` 冒充真实版本）。
+    """
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+        return None
+    project = data.get("project")
+    if not isinstance(project, dict):
+        return None
+    value = project.get("version")
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
 def _application_version() -> str | None:
     """工作流代码版本（ADR-0017：pyproject version 唯一正本 + 工作流修订后缀）。
 
-    元数据不可得时返回 ``None``（调用方 fail-closed）：共享的 ``"dev"`` 无法区分
-    不同源码/制品版本，会让版本谓词隔离失效，不得用作代码版本。
+    优先发行版元数据；不可得时回退 ``pyproject.toml`` 的 ``[project].version``
+    （源码直跑/非标准打包），仅两者都不可读时返回 ``None``（调用方 fail-closed）：
+    共享的 ``"dev"`` 无法区分不同源码/制品版本，会让版本谓词隔离失效。
     """
 
     try:
         found = version("astock-screener")
-    except Exception:  # 未安装发行版元数据（源码直跑/打包缺 dist-info）：真实代码版本不可得
-        return None
-    base = found.strip()
+    except Exception:  # 未安装发行版元数据（源码直跑/打包缺 dist-info）：转 pyproject 兜底
+        found = None
+    base = found.strip() if isinstance(found, str) and found.strip() else _read_pyproject_version()
     if not base:
         return None
     return f"{base}+agent.{AGENT_WORKFLOW_CODE_REVISION}"

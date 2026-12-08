@@ -11,6 +11,7 @@ import flet as ft
 
 from ui.components.model_management_panel import format_cny_amount
 from ui.i18n import I18n
+from ui.pubsub_topics import TOPIC_NAVIGATE
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.research_observer_view_model import (
     COMPOSER_MODES,
@@ -19,6 +20,7 @@ from ui.viewmodels.research_observer_view_model import (
     DispatchReasonView,
     DurationSegment,
     PlanStepView,
+    ResearchMaterialView,
     ResearchObserverState,
 )
 from ui.views.research_observer_widgets import assistant_markdown, hint_text, section_card, section_title
@@ -67,6 +69,49 @@ def dispatch_reason_text(reason: DispatchReasonView) -> str:
         detail = ", ".join(f"{name}={value}" for name, value in reason.params)
         text = I18n.get("agent_research_dispatch_reason_detail_fmt").format(reason=text, detail=detail)
     return text
+
+
+def _get_page() -> ft.Page | None:
+    """当前页面引用（无页面上下文时返回 None，供事件回调安全降级）。"""
+
+    try:
+        return ft.context.page
+    except RuntimeError:
+        return None
+
+
+def open_research_settings() -> None:
+    """深链到「设置 → AI 大脑」（研究配置卡所在子页）。
+
+    与 home_view/task_center_view 同一 ``TOPIC_NAVIGATE`` 协议；发送在事件回调
+    中执行（不在渲染期），无页面上下文时静默忽略，不影响零派发原因展示。
+    """
+
+    page = _get_page()
+    pubsub = getattr(page, "pubsub", None)
+    if pubsub is not None:
+        pubsub.send_all_on_topic(TOPIC_NAVIGATE, "settings:ai")
+
+
+def _dispatch_reason_control(reason: DispatchReasonView) -> ft.Control:
+    """零派发原因 + 门闩关闭时的配置页引导入口（其它原因不追加入口）。"""
+
+    children: list[ft.Control] = [
+        ft.Text(dispatch_reason_text(reason), size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_HINT)
+    ]
+    if reason.code == "dispatch_closed":
+        children.append(
+            ft.TextButton(
+                key="agent_research_open_research_settings",
+                content=ft.Text(
+                    I18n.get("agent_research_open_research_settings"),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                ),
+                icon=ft.Icons.SETTINGS,
+                on_click=lambda _e: open_research_settings(),
+            )
+        )
+    return ft.Column(children, spacing=AppStyles.SPACING_XS)
 
 
 def build_mcp_scope(state: ResearchObserverState, on_toggle: Callable[[str], None]) -> list[ft.Control]:
@@ -444,6 +489,121 @@ def build_usage_rows(state: ResearchObserverState) -> list[ft.Control]:
     return rows
 
 
+def _preflight_size_text(material: ResearchMaterialView) -> str:
+    """资料大小文案（缺失如实「未知」，不用 0 或当前值填充，R21）。"""
+
+    if material.byte_size is None and material.codepoints is None:
+        return I18n.get("agent_research_preflight_unknown")
+    codepoints = (
+        material.codepoints if material.codepoints is not None else I18n.get("agent_research_preflight_unknown")
+    )
+    return I18n.get("agent_research_materials_item_counts_fmt").format(
+        codepoints=codepoints,
+        bytes=I18n.get("agent_research_preflight_unknown")
+        if material.byte_size is None
+        else I18n.get("agent_research_materials_bytes_b_fmt").format(value=material.byte_size),
+    )
+
+
+def build_preflight_card(
+    state: ResearchObserverState,
+    *,
+    on_confirm: Callable[[], None],
+    on_cancel: Callable[[], None],
+) -> ft.Control | None:
+    """携带本地资料时的发前外发确认卡（就地展示，不弹窗、不静默发送）。
+
+    展示目标连接、用途、资料清单与大小/时点、预算估算与有效期。确认只覆盖本次
+    发送；逐派发资料许可仍由执行期决定逐次核权（不落跨轮总许可）。
+    """
+
+    if not state.preflight_pending:
+        return None
+    option = state.model_option(state.model_selection)
+    target = (
+        f"{option.display_name} / {option.model}"
+        if option is not None
+        else I18n.get("agent_research_preflight_default_target")
+    )
+    unknown = I18n.get("agent_research_preflight_unknown")
+    rows: list[ft.Control] = [
+        section_title("agent_research_preflight_title"),
+        ft.Text(
+            I18n.get("agent_research_preflight_target_fmt").format(target=target),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_SECONDARY,
+        ),
+        ft.Text(
+            I18n.get("agent_research_preflight_purpose_fmt").format(
+                purpose=I18n.get("agent_research_preflight_purpose_concept")
+            ),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_SECONDARY,
+        ),
+        ft.Text(
+            I18n.get("agent_research_preflight_materials_title"),
+            size=AppStyles.FONT_SIZE_BODY_SM,
+            weight=ft.FontWeight.W_500,
+        ),
+    ]
+    for material in state.preflight_materials:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_preflight_material_fmt").format(
+                    kind=I18n.get(material.kind_key),
+                    name=material.display_name,
+                    size=_preflight_size_text(material),
+                    content_at=material.content_at or unknown,
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_PRIMARY,
+            )
+        )
+    draft_sources = len(state.session_draft.sources) if state.session_draft is not None else 0
+    if draft_sources:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_preflight_draft_sources_fmt").format(count=draft_sources),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_SECONDARY,
+            )
+        )
+    rows.extend(build_budget_rows(state))
+    rows.append(
+        ft.Text(
+            I18n.get("agent_research_preflight_validity"),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_HINT,
+        )
+    )
+    if state.preflight_error_key:
+        rows.append(
+            ft.Text(
+                I18n.get(state.preflight_error_key).format(code=state.preflight_error_code or ""),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.ERROR,
+            )
+        )
+    rows.append(
+        ft.Row(
+            [
+                ft.FilledButton(
+                    key="agent_research_preflight_confirm",
+                    content=ft.Text(I18n.get("agent_research_preflight_confirm"), size=AppStyles.FONT_SIZE_CAPTION),
+                    on_click=lambda _e: on_confirm(),
+                ),
+                ft.TextButton(
+                    key="agent_research_preflight_cancel",
+                    content=ft.Text(I18n.get("agent_research_preflight_cancel"), size=AppStyles.FONT_SIZE_CAPTION),
+                    on_click=lambda _e: on_cancel(),
+                ),
+            ],
+            spacing=AppStyles.SPACING_XS,
+        )
+    )
+    return section_card(rows)
+
+
 def build_composer(
     state: ResearchObserverState,
     *,
@@ -453,6 +613,8 @@ def build_composer(
     on_toggle_mcp_scope: Callable[[str], None] = _ignore_text,
     on_select_model: Callable[[str], None] = _ignore_text,
     on_select_role: Callable[[str], None] = _ignore_text,
+    on_confirm_preflight: Callable[[], None] = _ignore_click,
+    on_cancel_preflight: Callable[[], None] = _ignore_click,
 ) -> ft.Control:
     """首问输入区：正文 + 模式 + 发送（发送只经注入回调，组件不拼装服务请求）。
 
@@ -497,6 +659,9 @@ def build_composer(
     if state.mcp_scope_available:
         rows.extend(build_mcp_scope(state, on_toggle_mcp_scope))
     rows.extend(build_budget_rows(state))
+    preflight = build_preflight_card(state, on_confirm=on_confirm_preflight, on_cancel=on_cancel_preflight)
+    if preflight is not None:
+        rows.append(preflight)
     send_label = "agent_research_sending" if state.composer_pending else "agent_research_send"
     rows.append(
         ft.Row(
@@ -519,13 +684,7 @@ def build_composer(
             )
         )
     if state.last_dispatch_reason:
-        rows.append(
-            ft.Text(
-                dispatch_reason_text(state.last_dispatch_reason),
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_HINT,
-            )
-        )
+        rows.append(_dispatch_reason_control(state.last_dispatch_reason))
     compaction_notice = build_compaction_notice(state)
     if compaction_notice is not None:
         rows.append(compaction_notice)
@@ -547,6 +706,8 @@ def build_composer_dock(
     options_expanded: bool = False,
     on_toggle_options: Callable[[], None] = _ignore_click,
     extra_options: list[ft.Control] | None = None,
+    on_confirm_preflight: Callable[[], None] = _ignore_click,
+    on_cancel_preflight: Callable[[], None] = _ignore_click,
 ) -> ft.Container:
     """底部固定 Composer：输入 + 模式切换 + 发送，低频参数收纳到折叠工具条。
 
@@ -571,6 +732,9 @@ def build_composer_dock(
             on_change=lambda e: on_composer_text(e.control.value or ""),
         )
     )
+    preflight = build_preflight_card(state, on_confirm=on_confirm_preflight, on_cancel=on_cancel_preflight)
+    if preflight is not None:
+        rows.append(preflight)
     mode_row: list[ft.Control] = []
     for mode in COMPOSER_MODES:
         selected = state.composer_mode == mode
@@ -616,13 +780,7 @@ def build_composer_dock(
             )
         )
     if state.last_dispatch_reason:
-        rows.append(
-            ft.Text(
-                dispatch_reason_text(state.last_dispatch_reason),
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_HINT,
-            )
-        )
+        rows.append(_dispatch_reason_control(state.last_dispatch_reason))
     thinking_summary = build_thinking_summary(state)
     if thinking_summary is not None:
         rows.append(thinking_summary)

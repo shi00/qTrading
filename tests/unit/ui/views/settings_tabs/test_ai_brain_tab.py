@@ -1628,7 +1628,7 @@ class TestResearchConfigSaveWiring:
         handler, args, _ = _trigger_research_save(env)
         asyncio.run(handler(*args))
 
-        saver.assert_called_once_with(role_key, True, 10, "")
+        saver.assert_called_once_with(role_key, True, 10, "", runtime_launch_allowed=False)
         env["show_snack"].assert_called_once_with("i18n[research_config_saved]", color=AppColors.SUCCESS)
 
     def test_save_failure_shows_error_snack(self, ai_brain_tab_env, monkeypatch) -> None:

@@ -75,6 +75,7 @@ from core.agent_types import (
     decode_source_version_ref,
     derive_round_id,
     encode_mcp_service_identity,
+    encode_source_version_ref,
     is_digest,
     json_doc,
     sha256_hex,
@@ -986,6 +987,7 @@ class MainTurnIntake:
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
+        source_refs: Sequence[SourceVersionRef] = (),
     ) -> MainTurnIntakeResult:
         """首问：必要时新建会话，冻结本次手选集合后受理。
 
@@ -1005,6 +1007,9 @@ class MainTurnIntake:
         （未注入会话模型存储即显式失败，不静默丢弃用户选择）；``None`` 时读该
         会话既有值作为本回合首选（恢复的会话沿用上次选择），无值即继承默认。
         读取/写入失败原样传播，不吞（``CancelledError`` 亦如此，R2）。
+
+        ``source_refs`` 为调用方（草稿/业务对象入口）显式准备好的资料引用，按原序
+        冻结进 manifest；缺省为空表示本次未携带资料。非法引用显式拒绝，不静默丢弃。
         """
 
         question = text.strip()
@@ -1057,6 +1062,7 @@ class MainTurnIntake:
             skill_refs=skill_refs,
             mcp_selection=mcp_selection,
             deep_review=deep_review,
+            source_refs=source_refs,
         )
         # 受理前冻结前序公开历史：新会话必为空；修订/分支由端口按因果截点投影。
         history_messages: tuple[ModelMessage, ...] = ()
@@ -1548,6 +1554,7 @@ class MainTurnIntake:
         skill_refs: Sequence[tuple[str, str]] = (),
         mcp_selection: Sequence[MCPServiceIdentity] = (),
         deep_review: bool = False,
+        source_refs: Sequence[SourceVersionRef] = (),
     ) -> CanonicalJson:
         """首问冻结 manifest（仅写入调用方显式手选集合；能力来源据此 fail-closed）。
 
@@ -1559,8 +1566,18 @@ class MainTurnIntake:
         ``mcp_scope:<digest>``。``role_prompt_snapshots`` 为受理时捕获的内置角色
         正文快照（版本 + 正文），叶执行据此还原受理时 Prompt，不读改后的设置值。
         ``deep_review`` 仅显式开启时写入共享段（缺省不写 = 未开启），叶按冻结值
-        决定是否多一轮自查，不把「未选择」猜测为开启。
+        决定是否多一轮自查，不把「未选择」猜测为开启。``source_refs`` 为调用方显式
+        准备好的资料引用（草稿/业务对象入口），按用户选择顺序原序冻结、不排序；
+        非法引用显式拒绝，不静默丢弃。
         """
+
+        for index, ref in enumerate(source_refs):
+            if not isinstance(ref, SourceVersionRef):
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID,
+                    f"source_refs[{index}] must be a SourceVersionRef",
+                    self._user_scope,
+                )
 
         selected = {identity.stable_key(): identity for identity in mcp_selection}
         ordered = tuple(selected[key] for key in sorted(selected))
@@ -1579,7 +1596,7 @@ class MainTurnIntake:
             "mode": mode.value,
             "purpose": purpose.value,
             "cutoff": None,
-            "source_refs": [],
+            "source_refs": [encode_source_version_ref(ref) for ref in source_refs],
             "visible_history_message_ids": [],
             "visible_history_artifact_refs": [],
             "role_prompt_refs": [[role_id, revision] for role_id, revision in role_prompt_refs],

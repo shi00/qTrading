@@ -27,7 +27,10 @@ import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final
+from typing import Any, ClassVar, Final
+
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.external_events import ExternalEventError, resolve_external_event, wait_for_external_event
 
 from core.agent_types import (
     DATA_CONSENT_ROLE_ADVISOR,
@@ -51,6 +54,7 @@ from core.model_management_types import (
     normalize_egress_target,
 )
 from services.agent_service.workflows import LeafExecutionContext
+from utils.singleton_registry import register_singleton
 
 logger = logging.getLogger(__name__)
 
@@ -540,3 +544,99 @@ async def ensure_pending_data_consent(
         advisor is not None,
     )
     return saved
+
+
+#: 原生外部事件等待名（与工具审批等待区分，便于诊断）。
+_DATA_CONSENT_WAIT_NAME: Final[str] = "agent_data_consent_approval"
+
+
+@register_singleton
+class InFlightDataConsentWaits:
+    """进程内「待资料许可」等待登记：consent_id → 原生 external event token。
+
+    仅作同进程唤醒索引，**不承载授权事实**（授权事实只认持久决定）：等待者为本次
+    叶执行内的 ``wait_for_external_event``，审批经 :func:`resume_data_consent_wait`
+    唤醒但其结果仍以持久 approved 决定为准（唤醒后重新解析绑定）。
+    """
+
+    _instance: ClassVar[Any] = None
+    _waiters: ClassVar[dict[str, str]] = {}
+
+    def register(self, consent_id: str, token: str) -> None:
+        type(self)._waiters[consent_id] = token
+
+    def discard(self, consent_id: str) -> None:
+        type(self)._waiters.pop(consent_id, None)
+
+    def token_for(self, consent_id: str) -> str | None:
+        return type(self)._waiters.get(consent_id)
+
+    def pending(self) -> tuple[str, ...]:
+        return tuple(sorted(type(self)._waiters))
+
+    @classmethod
+    def _reset_singleton(cls) -> None:
+        cls._instance = None
+        cls._waiters.clear()
+
+
+def _approval_tokens() -> Any:
+    """在途 token 登记（与工具审批共用，停机统一快退；惰性导入避免模块环）。"""
+
+    from services.agent_service.tool_runtime import InFlightApprovalTokens
+
+    return InFlightApprovalTokens()
+
+
+async def wait_for_data_consent_approval(
+    consent_id: str,
+    *,
+    timeout: timedelta = DATA_CONSENT_PENDING_TTL,
+) -> bool:
+    """挂起等待本 consent 的人审批准/拒绝；返回是否获准（超时为 ``False``）。
+
+    等待期间无模型外发；``ask`` 只登记 token 不写新事实（pending 决定已由
+    :func:`ensure_pending_data_consent` 落库）。停机时组合根对在途 token
+    ``fail_external_event``，本函数以 ``ExternalEventError`` 收口为未获准，
+    不阻塞 ``DBOS.destroy()``；取消原样传播（R2）。
+    """
+
+    waits = InFlightDataConsentWaits()
+    tokens = _approval_tokens()
+    holder: list[str] = []
+
+    async def ask(event_token: str) -> None:
+        holder.append(event_token)
+        waits.register(consent_id, event_token)
+        tokens.add(event_token)
+
+    try:
+        payload = await wait_for_external_event(
+            name=_DATA_CONSENT_WAIT_NAME,
+            ask=ask,
+            timeout=timeout,
+        )
+    except ExternalEventError:
+        return False
+    finally:
+        waits.discard(consent_id)
+        for token in holder:
+            tokens.discard(token)
+    return isinstance(payload, Mapping) and payload.get("approve") is True
+
+
+def resume_data_consent_wait(consent_id: str, *, approved: bool) -> bool:
+    """唤醒本进程内等待该 consent 的叶（无等待者返回 ``False``，不伪造唤醒）。
+
+    审批事实已由调用方先落库；此处只发原生事件。等待者已超时/已重放时
+    ``resolve_external_event`` 抛 ``UserError``，按「无等待者」处理。
+    """
+
+    token = InFlightDataConsentWaits().token_for(consent_id)
+    if token is None:
+        return False
+    try:
+        resolve_external_event(token, {"approve": approved})
+    except UserError:
+        return False
+    return True

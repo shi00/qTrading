@@ -27,7 +27,15 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
-from core.agent_types import AgentValidationError, Mode, Purpose, SessionReadQuery, stable_id
+from core.agent_types import (
+    AgentValidationError,
+    ArtifactReadQuery,
+    Mode,
+    Purpose,
+    SessionReadQuery,
+    decode_json_doc,
+    stable_id,
+)
 from core.model_management_types import ModelManagementSnapshot, normalize_egress_target
 from services.model_configuration_service import ModelConfigurationService
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
@@ -203,6 +211,8 @@ class ComparisonServicePort(Protocol):
 
     async def read_session(self, query: SessionReadQuery, *, user_scope: str) -> Any: ...
 
+    async def read_artifact(self, query: ArtifactReadQuery, *, user_scope: str) -> Any: ...
+
 
 class ConnectionCatalogPort(Protocol):
     """既有模型连接目录读取面（``ModelConfigurationService`` 子集）。"""
@@ -245,6 +255,20 @@ class ComparisonLaneRow:
     retryable: bool
     mcp_impact: str | None
     mcp_impact_key: str | None
+    #: 最新成果只读投影（A-4）：首屏读回摘要/要点/缺口，正文按需展开。
+    #: 读不到就是 ``None``/空元组，不用空串或 0 冒充（R21）。
+    summary: str | None = None
+    key_points: tuple[str, ...] = ()
+    missing_fields: tuple[str, ...] = ()
+    body_text: str | None = None
+    #: ``unread`` 未加载 / ``loading`` 加载中 / ``loaded`` 已加载 / ``unavailable`` 不可得。
+    body_state: str = "unread"
+    body_truncated: bool = False
+    #: 惰性正文读取的精确成果身份（缺任一即不读，不猜轮次）。
+    result_artifact_id: str | None = None
+    result_artifact_version: int | None = None
+    result_execution_id: str | None = None
+    result_round_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,6 +313,7 @@ class ResearchComparisonState:
     loading: bool = False
     submitting: bool = False
     retrying_lane: str | None = None
+    expanding_lane: str | None = None
     stopping: bool = False
     message_key: str | None = None
     error_key: str | None = None
@@ -349,6 +374,49 @@ def _positive_int(value: object) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         return None
     return value
+
+
+def _int_text(value: object) -> int | None:
+    """``"3"`` / ``3`` → 3；其余返回 ``None``（成果版本身份不猜）。"""
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 1 else None
+    if isinstance(value, str) and value.isdigit():
+        parsed = int(value)
+        return parsed if parsed >= 1 else None
+    return None
+
+
+def _ref_version(ref: object) -> int:
+    """成果引用 ``(artifact_id, version)`` 的版本排序键（坏引用排最前，不中断）。"""
+
+    if isinstance(ref, tuple) and len(ref) >= 2:
+        version = _int_text(ref[1])
+        if version is not None:
+            return version
+    return -1
+
+
+def _payload_string_list(payload: object, section: str, field: str) -> tuple[str, ...]:
+    """成果载荷指定段的字符串列表（坏载荷/缺失按空处理，不用占位值冒充）。"""
+
+    if not isinstance(payload, str):
+        return ()
+    try:
+        decoded = decode_json_doc(payload)
+    except ValueError:
+        return ()
+    if not isinstance(decoded, dict):
+        return ()
+    block = decoded.get(section)
+    if not isinstance(block, dict):
+        return ()
+    raw = block.get(field)
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str) and item)
 
 
 def _state_key(state: str | None) -> str:
@@ -740,6 +808,58 @@ class ResearchComparisonViewModel(ObservableViewModelMixin[ResearchComparisonSta
         )
         await self.refresh()
 
+    async def expand_lane_body(self, lane_ref: str) -> None:
+        """按需读回某一路最新成果正文（只读 ``read_artifact``；不触发重跑）。"""
+
+        service = self._service
+        if service is None or not self._ready_to_read() or self._state.expanding_lane is not None:
+            return
+        lane = next((row for row in self._state.lanes if row.lane_ref == lane_ref), None)
+        if lane is None or lane.body_state == "loaded":
+            return
+        if (
+            lane.result_artifact_id is None
+            or lane.result_artifact_version is None
+            or lane.result_execution_id is None
+            or lane.result_round_id is None
+        ):
+            return
+        self._update_lane(lane_ref, body_state="loading")
+        self._set_state(expanding_lane=lane_ref)
+        try:
+            read = await service.read_artifact(
+                ArtifactReadQuery(
+                    artifact_id=lane.result_artifact_id,
+                    artifact_version=lane.result_artifact_version,
+                    execution_id=lane.result_execution_id,
+                    round_id=lane.result_round_id,
+                ),
+                user_scope=self._user_scope,
+            )
+        except asyncio.CancelledError:
+            self._update_lane(lane_ref, body_state="unread")
+            self._set_state(expanding_lane=None)
+            raise
+        except Exception as exc:
+            logger.warning("[ComparisonVM] lane body read failed: %s", type(exc).__name__)
+            self._update_lane(lane_ref, body_state="unavailable")
+            self._set_state(expanding_lane=None)
+            return
+        body = getattr(read, "body_text", None)
+        available = bool(getattr(read, "body_available", False)) and isinstance(body, str)
+        self._update_lane(
+            lane_ref,
+            body_state="loaded" if available else "unavailable",
+            body_text=body if available else None,
+            body_truncated=bool(available and getattr(read, "next_cursor", None)),
+        )
+        self._set_state(expanding_lane=None)
+
+    def collapse_lane_body(self, lane_ref: str) -> None:
+        """收起某一路正文（纯状态；不丢弃已读摘要/要点）。"""
+
+        self._update_lane(lane_ref, body_text=None, body_state="unread", body_truncated=False)
+
     def report_shared_mcp_disconnect(self) -> None:
         """记录共享 MCP 断线并列出受影响 lane（复用服务层停止计划，不误标已完成路）。"""
 
@@ -768,6 +888,12 @@ class ResearchComparisonViewModel(ObservableViewModelMixin[ResearchComparisonSta
         return bool(
             self._service is not None and self._state.available and self._state.session_id and self._state.group_ref
         )
+
+    def _update_lane(self, lane_ref: str, **changes: Any) -> None:
+        """只替换目标路的行（其余路保持原对象，不重建整表）。"""
+
+        lanes = tuple(replace(lane, **changes) if lane.lane_ref == lane_ref else lane for lane in self._state.lanes)
+        self._set_state(lanes=lanes)
 
     def _query(self) -> ComparisonReadQuery:
         from services.agent_service.comparison import ComparisonReadQuery
@@ -809,34 +935,46 @@ class ResearchComparisonViewModel(ObservableViewModelMixin[ResearchComparisonSta
         service = cast(ComparisonServicePort, self._service)
         session_id = cast(str, self._state.session_id)
         group_ref = cast(str, self._state.group_ref)
-        durations = await self._lane_durations(session_id, group_ref)
+        session_read = await self._read_session_page(session_id)
+        durations = self._lane_durations(session_read, group_ref)
         view = await service.read_comparison(self._query())
         impact = self._mcp_impact() if self._state.mcp_reported else None
+        results = await self._lane_results(view.lanes, session_read)
         lanes = tuple(
-            _lane_row(
-                lane,
-                active_ms=durations.get(lane.lane_ref),
-                impact=(impact.get(lane.lane_ref, "unknown") if impact is not None else None),
+            replace(
+                _lane_row(
+                    lane,
+                    active_ms=durations.get(lane.lane_ref),
+                    impact=(impact.get(lane.lane_ref, "unknown") if impact is not None else None),
+                ),
+                **results.get(lane.lane_ref, {}),
             )
             for lane in view.lanes
         )
         self._set_state(group=_group_summary(view), lanes=lanes)
 
-    async def _lane_durations(self, session_id: str, group_ref: str) -> dict[str, int]:
-        """逐路耗时（``active_ms``）只读投影；读取失败返回空表（未知，不填 0）。"""
+    async def _read_session_page(self, session_id: str) -> Any | None:
+        """会话首屏只读投影（耗时 + 成果身份索引）；读取失败返回 ``None``（未知）。"""
 
         service = cast(ComparisonServicePort, self._service)
         try:
-            read = await service.read_session(
+            return await service.read_session(
                 SessionReadQuery(session_id=session_id, limit=50), user_scope=self._user_scope
             )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.debug("[ComparisonVM] lane duration read failed: %s", type(exc).__name__)
-            return {}
+            logger.debug("[ComparisonVM] session read failed: %s", type(exc).__name__)
+            return None
+
+    @staticmethod
+    def _lane_durations(session_read: Any | None, group_ref: str) -> dict[str, int]:
+        """逐路耗时（``active_ms``）只读投影；读取失败返回空表（未知，不填 0）。"""
+
         durations: dict[str, int] = {}
-        for row in getattr(read, "executions", ()) or ():
+        if session_read is None:
+            return durations
+        for row in getattr(session_read, "executions", ()) or ():
             if getattr(row, "comparison_group_ref", None) != group_ref:
                 continue
             lane_ref = getattr(row, "comparison_lane_ref", None)
@@ -844,6 +982,77 @@ class ResearchComparisonViewModel(ObservableViewModelMixin[ResearchComparisonSta
             if isinstance(lane_ref, str) and isinstance(active_ms, int) and not isinstance(active_ms, bool):
                 durations[lane_ref] = active_ms
         return durations
+
+    @staticmethod
+    def _artifact_round_index(session_read: Any | None) -> dict[tuple[str | None, str, int], str]:
+        """会话成果页 → ``(execution_id, artifact_id, version) → round_id`` 精确索引。
+
+        只用于给 ``read_artifact`` 提供所属轮次；索引缺失的路保持未知，不猜轮次。
+        """
+
+        artifacts = getattr(session_read, "artifacts", None)
+        items = getattr(artifacts, "items", ()) if artifacts is not None else ()
+        index: dict[tuple[str | None, str, int], str] = {}
+        for item in items or ():
+            artifact_id = getattr(item, "artifact_id", None)
+            version = getattr(item, "artifact_version", None)
+            round_id = getattr(item, "round_id", None)
+            execution_id = getattr(item, "execution_id", None)
+            if not isinstance(artifact_id, str) or not isinstance(round_id, str):
+                continue
+            if isinstance(version, bool) or not isinstance(version, int):
+                continue
+            index[(execution_id if isinstance(execution_id, str) else None, artifact_id, version)] = round_id
+        return index
+
+    async def _lane_results(self, lanes: tuple[Any, ...], session_read: Any | None) -> dict[str, dict[str, Any]]:
+        """逐路最新成果只读投影（摘要/要点/缺口 + 惰性正文身份），零模型调用。"""
+
+        service = cast(ComparisonServicePort, self._service)
+        index = self._artifact_round_index(session_read)
+        results: dict[str, dict[str, Any]] = {}
+        for lane in lanes:
+            refs = tuple(getattr(lane, "artifact_refs", ()) or ())
+            if not refs:
+                continue
+            latest = max(refs, key=lambda ref: _ref_version(ref))
+            artifact_id = latest[0]
+            version = _int_text(latest[1])
+            execution_id = getattr(lane, "execution_id", None)
+            if not isinstance(artifact_id, str) or version is None or not isinstance(execution_id, str):
+                continue
+            round_id = index.get((execution_id, artifact_id, version))
+            if round_id is None:
+                continue
+            try:
+                read = await service.read_artifact(
+                    ArtifactReadQuery(
+                        artifact_id=artifact_id,
+                        artifact_version=version,
+                        execution_id=execution_id,
+                        round_id=round_id,
+                    ),
+                    user_scope=self._user_scope,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("[ComparisonVM] lane artifact read failed: %s", type(exc).__name__)
+                results[lane.lane_ref] = {"body_state": "unavailable"}
+                continue
+            summary = getattr(read, "summary", None)
+            payload = getattr(read, "result_payload", None)
+            results[lane.lane_ref] = {
+                "summary": summary if isinstance(summary, str) and summary else None,
+                "key_points": _payload_string_list(payload, "output", "key_points"),
+                "missing_fields": _payload_string_list(payload, "trust", "missing_fields"),
+                "result_artifact_id": artifact_id,
+                "result_artifact_version": version,
+                "result_execution_id": execution_id,
+                "result_round_id": round_id,
+                "body_state": "unread",
+            }
+        return results
 
     async def _session_revision(self, session_id: str) -> int:
         """会话稿版（受理 CAS 基线）；读取失败/不可判定即显式抛错，不猜 0。"""

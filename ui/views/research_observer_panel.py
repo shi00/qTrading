@@ -162,6 +162,8 @@ def _build_composer_dock_block(
     on_transfer_draft: Callable[[], None],
     options_expanded: bool,
     on_toggle_options: Callable[[], None],
+    on_confirm_preflight: Callable[[], None] = _ignore_click,
+    on_cancel_preflight: Callable[[], None] = _ignore_click,
 ) -> ft.Container:
     """Composer 主体（含会话模型条与资料区），供全量/切片两条渲染路径复用。"""
 
@@ -217,6 +219,8 @@ def ComposerSliceSection(
     options_expanded: bool,
     on_toggle_options: Callable[[], None],
     on_refresh_budget: Callable[[], None],
+    on_confirm_preflight: Callable[[], None] = _ignore_click,
+    on_cancel_preflight: Callable[[], None] = _ignore_click,
 ) -> ft.Container:
     """只订阅 Composer 切片的子树（输入/预算/模型/资料高频更新不重渲染整层面板）。"""
 
@@ -247,6 +251,8 @@ def ComposerSliceSection(
         on_transfer_draft=on_transfer_draft,
         options_expanded=options_expanded,
         on_toggle_options=on_toggle_options,
+        on_confirm_preflight=on_confirm_preflight,
+        on_cancel_preflight=on_cancel_preflight,
     )
 
 
@@ -400,6 +406,9 @@ def _build_conversation_tab(
     on_cancel_rename: Callable[[], None],
     on_pin_session: Callable[[str], None],
     on_archive_session: Callable[[str], None],
+    on_send_draft: Callable[[str, int], None] | None = None,
+    on_confirm_preflight: Callable[[], None] = _ignore_click,
+    on_cancel_preflight: Callable[[], None] = _ignore_click,
     slices: Any | None = None,
 ) -> ft.Column:
     """对话 Tab（默认）：会话管理折叠 + 草稿 + 消息/进度 + 计划/直答 + 待处理决定。"""
@@ -431,7 +440,14 @@ def _build_conversation_tab(
         )
     ]
     if session_id is not None and state.session_draft_revision > 0:
-        rows.append(build_session_draft_card(state, session_id=session_id, on_load_draft=on_load_draft))
+        rows.append(
+            build_session_draft_card(
+                state,
+                session_id=session_id,
+                on_load_draft=on_load_draft,
+                on_send_draft=on_send_draft,
+            )
+        )
     rows.extend(build_messages_section(state, handlers=message_handlers))
     if slices is not None:
         rows.append(StreamSliceSection(slices.stream))
@@ -550,6 +566,9 @@ def _build_body(
     on_composer_mode: Callable[[str], None],
     on_send: Callable[[], None],
     on_start_plan: Callable[[], None],
+    on_send_draft: Callable[[str, int], None] | None = None,
+    on_confirm_preflight: Callable[[], None] = _ignore_click,
+    on_cancel_preflight: Callable[[], None] = _ignore_click,
     on_retry_delivery: Callable[[str], None] = _ignore_decision,
     on_toggle_mcp_scope: Callable[[str], None] = _ignore_text,
     on_select_model: Callable[[str], None] = _ignore_text,
@@ -692,6 +711,8 @@ def _build_body(
             options_expanded=composer_options_expanded,
             on_toggle_options=on_toggle_composer_options,
             on_refresh_budget=on_refresh_budget,
+            on_confirm_preflight=on_confirm_preflight,
+            on_cancel_preflight=on_cancel_preflight,
         )
     else:
         composer = _build_composer_dock_block(
@@ -713,6 +734,8 @@ def _build_body(
             on_transfer_draft=on_transfer_draft,
             options_expanded=composer_options_expanded,
             on_toggle_options=on_toggle_composer_options,
+            on_confirm_preflight=on_confirm_preflight,
+            on_cancel_preflight=on_cancel_preflight,
         )
 
     session_id = state.session_id
@@ -742,6 +765,9 @@ def _build_body(
             on_question_draft_change=on_question_draft_change,
             on_load_draft=on_load_draft,
             on_start_plan=on_start_plan,
+            on_send_draft=on_send_draft,
+            on_confirm_preflight=on_confirm_preflight,
+            on_cancel_preflight=on_cancel_preflight,
             message_handlers=message_handlers,
             on_retry_delivery=on_retry_delivery,
             on_open_session=on_open_session,
@@ -833,6 +859,9 @@ def ResearchObserverPanel(
     on_select_execution: Callable[[str | None], None],
     on_load_artifact: Callable[[str, int, str, str], None],
     on_load_draft: Callable[[str, int], None],
+    on_send_draft: Callable[[str, int], None] | None = None,
+    on_confirm_preflight: Callable[[], None] = _ignore_click,
+    on_cancel_preflight: Callable[[], None] = _ignore_click,
     on_composer_text: Callable[[str], None] = _ignore_text,
     on_composer_mode: Callable[[str], None] = _ignore_mode,
     on_send: Callable[[], None] = _ignore_click,
@@ -927,6 +956,9 @@ def ResearchObserverPanel(
         on_composer_mode=on_composer_mode,
         on_send=on_send,
         on_start_plan=on_start_plan,
+        on_send_draft=on_send_draft,
+        on_confirm_preflight=on_confirm_preflight,
+        on_cancel_preflight=on_cancel_preflight,
         on_retry_delivery=on_retry_delivery,
         on_toggle_mcp_scope=on_toggle_mcp_scope,
         on_select_model=on_select_model,

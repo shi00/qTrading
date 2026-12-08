@@ -39,6 +39,7 @@ from typing import TypedDict
 from core.prompt_base import RESEARCH_SUMMARY_PROMPT_DEFAULT
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 from utils.config.llm import (
+    DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED,
     DEFAULT_RESEARCH_ROLE,
     DEFAULT_RESEARCH_SUMMARY_ENABLED,
     DEFAULT_RESEARCH_SUMMARY_KEEP_MESSAGES,
@@ -49,6 +50,7 @@ from utils.config.llm import (
     get_agent_research_summary_enabled,
     get_agent_research_summary_keep_messages,
     get_agent_research_summary_prompt,
+    get_agent_runtime_launch_allowed,
     is_agent_research_summary_prompt_default,
     save_agent_research_config,
 )
@@ -219,6 +221,7 @@ class _ResearchConfigFields(TypedDict):
     research_summary_keep_messages_value: str
     research_summary_prompt_value: str
     research_summary_prompt_is_default: bool
+    research_runtime_launch_allowed: bool
     research_save_state: str
     research_warning_key: str
     research_model_label: str
@@ -238,6 +241,7 @@ def _research_config_fields(*, save_state: str = SAVE_IDLE, warning_key: str = "
         "research_summary_keep_messages_value": str(get_agent_research_summary_keep_messages()),
         "research_summary_prompt_value": prompt,
         "research_summary_prompt_is_default": is_agent_research_summary_prompt_default(),
+        "research_runtime_launch_allowed": get_agent_runtime_launch_allowed(),
         "research_save_state": save_state,
         "research_warning_key": warning_key,
         "research_model_label": model_label,
@@ -269,6 +273,7 @@ class AIBrainSettingsState:
     research_summary_keep_messages_value: str = str(DEFAULT_RESEARCH_SUMMARY_KEEP_MESSAGES)
     research_summary_prompt_value: str = RESEARCH_SUMMARY_PROMPT_DEFAULT
     research_summary_prompt_is_default: bool = True
+    research_runtime_launch_allowed: bool = DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED
     research_save_state: str = SAVE_IDLE
     research_warning_key: str = ""
     #: 研究所用模型（与 LLM 配置同一来源，只读展示；未配置时为空，不填占位模型名）。
@@ -394,6 +399,10 @@ class AIBrainSettingsViewModel(ObservableViewModelMixin[AIBrainSettingsState]):
     def set_research_summary_enabled(self, value: bool) -> None:
         self._apply_research_edit(research_summary_enabled=bool(value))
 
+    def set_research_runtime_launch_allowed(self, value: bool) -> None:
+        """执行引擎派发开关草稿（保存后生效；环境变量仍保留最高覆盖权）。"""
+        self._apply_research_edit(research_runtime_launch_allowed=bool(value))
+
     def set_research_summary_keep_messages(self, value: str) -> None:
         self._apply_research_edit(research_summary_keep_messages_value=value)
 
@@ -445,6 +454,7 @@ class AIBrainSettingsViewModel(ObservableViewModelMixin[AIBrainSettingsState]):
                 self._state.research_summary_enabled,
                 keep,
                 stored_prompt,
+                runtime_launch_allowed=self._state.research_runtime_launch_allowed,
             )
             if not saved:
                 self._set_state(research_save_state=SAVE_ERROR, research_warning_key="")

@@ -32,8 +32,11 @@ from core.agent_types import (
     ResearchResult,
     ResearchResultDraft,
     SessionAction,
+    SourceKind,
+    SourceVersionRef,
     SubmissionReceipt,
     encode_mcp_service_identity,
+    encode_source_version_ref,
     json_doc,
 )
 from services.agent_service.dispatch import (
@@ -157,6 +160,34 @@ def test_base_manifest_freezes_builtin_role_prompt_snapshot() -> None:
 
     assert manifest["role_prompt_refs"] == [["main", "v-1"]]
     assert manifest["role_prompt_snapshots"] == [{"role_id": "main", "version": "v-1", "text": "冻结正文"}]
+
+
+def test_base_manifest_freezes_explicit_source_refs_in_order() -> None:
+    intake = object.__new__(MainTurnIntake)
+    refs = (
+        SourceVersionRef(
+            source_kind=SourceKind.ATTACHMENT, source_id="file-a", source_version="v1", source_digest="d" * 64
+        ),
+        SourceVersionRef(
+            source_kind=SourceKind.BUSINESS_SNAPSHOT, source_id="obj-b", source_version="v2", source_digest="e" * 64
+        ),
+    )
+
+    manifest = json.loads(
+        intake._base_manifest(text="研究问题", mode=Mode.DISCUSS, purpose=Purpose.CONCEPT, source_refs=refs)
+    )
+
+    assert manifest["source_refs"] == [encode_source_version_ref(ref) for ref in refs]
+
+
+def test_base_manifest_rejects_non_source_version_ref() -> None:
+    intake = object.__new__(MainTurnIntake)
+    intake._user_scope = "u1"
+
+    with pytest.raises(AgentServiceError) as exc_info:
+        intake._base_manifest(text="研究问题", mode=Mode.DISCUSS, purpose=Purpose.CONCEPT, source_refs=("not-a-ref",))
+
+    assert exc_info.value.code is AgentErrorCode.INPUT_INVALID
 
 
 def test_base_manifest_deep_review_frozen_only_when_enabled() -> None:
@@ -860,6 +891,22 @@ async def test_intake_first_question_creates_session_and_submits_frozen_manifest
     assert request.expected_revision == 0
     policy = derive_frozen_selection_policy(request.manifest_payload)
     assert policy is None  # 首问无手选集合 → 执行 fail-closed
+
+
+@pytest.mark.asyncio
+async def test_intake_first_question_freezes_explicit_source_refs() -> None:
+    facade = _IntakeFacade(_intake_receipt())
+    intake = MainTurnIntake(facade, manifest_reader=_ManifestDao(None), user_scope="u1")
+    refs = (
+        SourceVersionRef(
+            source_kind=SourceKind.ATTACHMENT, source_id="file-a", source_version="v1", source_digest="d" * 64
+        ),
+    )
+
+    await intake.start_question("研究一下这份资料", mode=Mode.DISCUSS, source_refs=refs)
+
+    manifest = json.loads(facade.requests[0].manifest_payload)
+    assert manifest["source_refs"] == [encode_source_version_ref(ref) for ref in refs]
 
 
 @pytest.mark.asyncio
