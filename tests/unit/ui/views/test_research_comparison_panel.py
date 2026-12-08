@@ -55,6 +55,8 @@ def _callbacks() -> dict[str, Any]:
         "on_submit": lambda: None,
         "on_refresh": lambda: None,
         "on_retry_lane": lambda lane_ref: None,
+        "on_expand_body": lambda lane_ref: None,
+        "on_collapse_body": lambda lane_ref: None,
         "on_stop": lambda: None,
         "on_mcp_disconnect": lambda: None,
     }
@@ -87,6 +89,14 @@ def _lane_row(
     reserved: Decimal | None = None,
     unpriced: int | None = None,
     active_ms: int | None = None,
+    summary: str | None = None,
+    key_points: tuple[str, ...] = (),
+    missing_fields: tuple[str, ...] = (),
+    body_text: str | None = None,
+    body_state: str = "unread",
+    body_truncated: bool = False,
+    result_artifact_id: str | None = None,
+    result_round_id: str | None = None,
 ) -> ComparisonLaneRow:
     impact_keys = {
         "preserve_result": "agent_comparison_impact_unaffected",
@@ -113,6 +123,14 @@ def _lane_row(
         retryable=retryable,
         mcp_impact=impact,
         mcp_impact_key=impact_keys.get(impact) if impact is not None else None,
+        summary=summary,
+        key_points=key_points,
+        missing_fields=missing_fields,
+        body_text=body_text,
+        body_state=body_state,
+        body_truncated=body_truncated,
+        result_artifact_id=result_artifact_id,
+        result_round_id=result_round_id,
     )
 
 
@@ -175,6 +193,10 @@ def _walk(control: Any) -> Iterator[Any]:
         inner = control.content
         if inner is not None:
             yield from _walk(inner)
+    elif isinstance(control, ft.TextButton):
+        inner = control.content
+        if inner is not None:
+            yield from _walk(inner)
 
 
 def _texts(root: Any) -> list[str]:
@@ -212,7 +234,39 @@ def test_table_mode_renders_data_table() -> None:
     tables = [node for node in _walk(control) if isinstance(node, ft.DataTable)]
     assert len(tables) == 1
     assert len(tables[0].rows) == 2
-    assert len(tables[0].columns) == 6
+    assert len(tables[0].columns) == 9
+
+
+def test_side_by_side_renders_lane_conclusion_and_gaps() -> None:
+    control = _render(
+        _state(
+            lanes=(
+                _lane_row(
+                    "lane-1",
+                    "模型一",
+                    summary="上游结论摘要",
+                    key_points=("要点甲",),
+                    missing_fields=("缺少现金流",),
+                    result_artifact_id="art-1",
+                    result_round_id="round-1",
+                ),
+                _lane_row("lane-2", "模型二", body_state="loaded", body_text="## 正文"),
+            )
+        )
+    )
+
+    texts = _texts(control)
+    joined = "\n".join(texts)
+    assert "上游结论摘要" in joined
+    assert "要点甲" in joined
+    assert "缺少现金流" in joined
+    assert "agent_comparison_body_expand" in joined
+    markdowns = [node for node in _walk(control) if isinstance(node, ft.Markdown)]
+    assert [node.value for node in markdowns] == ["## 正文"]
+    buttons = [node for node in _walk(control) if isinstance(node, ft.TextButton)]
+    labels = [node.content.value for node in buttons if isinstance(node.content, ft.Text)]
+    assert "agent_comparison_body_expand" in labels
+    assert "agent_comparison_body_collapse" in labels
 
 
 def test_retry_button_disabled_for_reliable_lane() -> None:
@@ -273,6 +327,17 @@ def _comparison_keys_in_vm() -> set[str]:
             "agent_comparison_connection_disabled",
             "agent_comparison_connection_local_unsupported",
             "agent_comparison_connection_no_target",
+            "agent_comparison_column_summary",
+            "agent_comparison_column_key_points",
+            "agent_comparison_column_missing",
+            "agent_comparison_lane_summary_label",
+            "agent_comparison_lane_key_points_label",
+            "agent_comparison_lane_missing_label",
+            "agent_comparison_body_expand",
+            "agent_comparison_body_collapse",
+            "agent_comparison_body_loading",
+            "agent_comparison_body_unavailable",
+            "agent_comparison_body_truncated",
         }
     )
     return {key for key in keys if isinstance(key, str) and key.startswith("agent_comparison_")}

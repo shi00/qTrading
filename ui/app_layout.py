@@ -1723,6 +1723,8 @@ def AgentDrawersHost(
                 on_submit=lambda: _schedule_comparison(comparison_vm.submit),
                 on_refresh=lambda: _schedule_comparison(comparison_vm.refresh),
                 on_retry_lane=lambda lane_ref: _schedule_comparison(comparison_vm.retry_lane, lane_ref),
+                on_expand_body=lambda lane_ref: _schedule_comparison(comparison_vm.expand_lane_body, lane_ref),
+                on_collapse_body=comparison_vm.collapse_lane_body,
                 on_stop=lambda: _schedule_comparison(comparison_vm.stop_group),
                 on_mcp_disconnect=comparison_vm.report_shared_mcp_disconnect,
             )

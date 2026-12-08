@@ -19,6 +19,7 @@ import flet as ft
 
 from ui.i18n import I18n
 from ui.theme import AppColors, AppStyles
+from ui.views.research_observer_widgets import assistant_markdown
 from ui.viewmodels.research_comparison_view_model import (
     COMPARISON_MODES,
     VIEW_MODES,
@@ -260,11 +261,56 @@ def _retry_button(
     )
 
 
+def _lane_result_controls(
+    lane: ComparisonLaneRow,
+    *,
+    on_expand_body: Callable[[str], None],
+    on_collapse_body: Callable[[str], None],
+) -> list[ft.Control]:
+    """一路最新成果的摘要/要点/缺口与按需正文（只读投影，不触发重跑）。"""
+
+    controls: list[ft.Control] = []
+    if lane.summary is not None:
+        controls.append(
+            _caption(f"{I18n.get('agent_comparison_lane_summary_label')}: {lane.summary}", color=AppColors.TEXT_PRIMARY)
+        )
+    if lane.key_points:
+        controls.append(_caption(I18n.get("agent_comparison_lane_key_points_label")))
+        controls.extend(_caption(f"· {item}") for item in lane.key_points)
+    if lane.missing_fields:
+        controls.append(_caption(I18n.get("agent_comparison_lane_missing_label"), color=AppColors.WARNING))
+        controls.extend(_caption(f"· {item}", color=AppColors.WARNING) for item in lane.missing_fields)
+    if lane.body_state == "loaded" and lane.body_text is not None:
+        controls.append(assistant_markdown(lane.body_text))
+        if lane.body_truncated:
+            controls.append(_caption(I18n.get("agent_comparison_body_truncated"), color=AppColors.WARNING))
+        controls.append(
+            ft.TextButton(
+                content=ft.Text(I18n.get("agent_comparison_body_collapse"), size=AppStyles.FONT_SIZE_CAPTION),
+                on_click=lambda _e, value=lane.lane_ref: on_collapse_body(value),
+            )
+        )
+    elif lane.body_state == "loading":
+        controls.append(_caption(I18n.get("agent_comparison_body_loading")))
+    elif lane.body_state == "unavailable":
+        controls.append(_caption(I18n.get("agent_comparison_body_unavailable"), color=AppColors.WARNING))
+    elif lane.result_artifact_id is not None and lane.result_round_id is not None:
+        controls.append(
+            ft.TextButton(
+                content=ft.Text(I18n.get("agent_comparison_body_expand"), size=AppStyles.FONT_SIZE_CAPTION),
+                on_click=lambda _e, value=lane.lane_ref: on_expand_body(value),
+            )
+        )
+    return controls
+
+
 def _build_lane_card(
     lane: ComparisonLaneRow,
     state: ResearchComparisonState,
     *,
     on_retry_lane: Callable[[str], None],
+    on_expand_body: Callable[[str], None],
+    on_collapse_body: Callable[[str], None],
 ) -> ft.Control:
     details: list[ft.Control] = [
         ft.Text(
@@ -283,6 +329,7 @@ def _build_lane_card(
     impact_text = _lane_impact_text(lane)
     if impact_text is not None:
         details.append(_caption(f"{I18n.get('agent_comparison_impact_label')}: {impact_text}"))
+    details.extend(_lane_result_controls(lane, on_expand_body=on_expand_body, on_collapse_body=on_collapse_body))
     details.append(_retry_button(lane, state, on_retry_lane=on_retry_lane))
     return ft.Container(
         content=ft.Column(details, spacing=AppStyles.SPACING_XS),
@@ -298,8 +345,19 @@ def _build_side_by_side(
     state: ResearchComparisonState,
     *,
     on_retry_lane: Callable[[str], None],
+    on_expand_body: Callable[[str], None],
+    on_collapse_body: Callable[[str], None],
 ) -> ft.Control:
-    cards = [_build_lane_card(lane, state, on_retry_lane=on_retry_lane) for lane in state.lanes]
+    cards = [
+        _build_lane_card(
+            lane,
+            state,
+            on_retry_lane=on_retry_lane,
+            on_expand_body=on_expand_body,
+            on_collapse_body=on_collapse_body,
+        )
+        for lane in state.lanes
+    ]
     return ft.Row(cards, spacing=AppStyles.SPACING_SM, wrap=True, vertical_alignment=ft.CrossAxisAlignment.START)
 
 
@@ -311,12 +369,16 @@ def _build_table(
     columns = [
         ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_lane"), size=AppStyles.FONT_SIZE_CAPTION)),
         ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_status"), size=AppStyles.FONT_SIZE_CAPTION)),
+        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_summary"), size=AppStyles.FONT_SIZE_CAPTION)),
+        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_key_points"), size=AppStyles.FONT_SIZE_CAPTION)),
+        ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_missing"), size=AppStyles.FONT_SIZE_CAPTION)),
         ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_cost"), size=AppStyles.FONT_SIZE_CAPTION)),
         ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_duration"), size=AppStyles.FONT_SIZE_CAPTION)),
         ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_impact"), size=AppStyles.FONT_SIZE_CAPTION)),
         ft.DataColumn(label=ft.Text(I18n.get("agent_comparison_column_action"), size=AppStyles.FONT_SIZE_CAPTION)),
     ]
     rows: list[ft.DataRow] = []
+    unknown = I18n.get("agent_comparison_value_unknown")
     for lane in state.lanes:
         impact_text = _lane_impact_text(lane)
         rows.append(
@@ -328,6 +390,22 @@ def _build_table(
                     ft.DataCell(
                         ft.Text(
                             I18n.get(lane.state_key), size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_SECONDARY
+                        )
+                    ),
+                    ft.DataCell(
+                        ft.Text(lane.summary or unknown, size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_PRIMARY)
+                    ),
+                    ft.DataCell(
+                        ft.Text(
+                            "；".join(lane.key_points) if lane.key_points else unknown,
+                            size=AppStyles.FONT_SIZE_CAPTION,
+                        )
+                    ),
+                    ft.DataCell(
+                        ft.Text(
+                            "；".join(lane.missing_fields) if lane.missing_fields else unknown,
+                            size=AppStyles.FONT_SIZE_CAPTION,
+                            color=AppColors.WARNING if lane.missing_fields else AppColors.TEXT_SECONDARY,
                         )
                     ),
                     ft.DataCell(ft.Text(_lane_cost_text(lane), size=AppStyles.FONT_SIZE_CAPTION)),
@@ -392,6 +470,8 @@ def ResearchComparisonPanel(
     on_submit: Callable[[], None],
     on_refresh: Callable[[], None],
     on_retry_lane: Callable[[str], None],
+    on_expand_body: Callable[[str], None],
+    on_collapse_body: Callable[[str], None],
     on_stop: Callable[[], None],
     on_mcp_disconnect: Callable[[], None],
 ) -> ft.Container:
@@ -443,7 +523,14 @@ def ResearchComparisonPanel(
             if state.view_mode == VIEW_TABLE:
                 rows.append(_build_table(state, on_retry_lane=on_retry_lane))
             else:
-                rows.append(_build_side_by_side(state, on_retry_lane=on_retry_lane))
+                rows.append(
+                    _build_side_by_side(
+                        state,
+                        on_retry_lane=on_retry_lane,
+                        on_expand_body=on_expand_body,
+                        on_collapse_body=on_collapse_body,
+                    )
+                )
         rows.append(_build_actions(state, on_refresh=on_refresh, on_stop=on_stop, on_mcp_disconnect=on_mcp_disconnect))
     else:
         rows.append(_caption(I18n.get("agent_comparison_no_group")))

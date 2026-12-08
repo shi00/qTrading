@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from core.agent_types import stable_id
+from core.agent_types import json_doc, stable_id
 from ui.viewmodels.research_comparison_view_model import (
     SHARED_MCP_DISCONNECT_REASON,
     VIEW_SIDE_BY_SIDE,
@@ -49,6 +49,8 @@ class _FakeService:
         submit_error: Exception | None = None,
         retry_error: Exception | None = None,
         stop_error: Exception | None = None,
+        artifact: Any = None,
+        artifact_error: Exception | None = None,
     ) -> None:
         self.view = view
         self.receipt = receipt
@@ -60,10 +62,13 @@ class _FakeService:
         self.submit_error = submit_error
         self.retry_error = retry_error
         self.stop_error = stop_error
+        self.artifact = artifact
+        self.artifact_error = artifact_error
         self.submitted: list[Any] = []
         self.retried: list[tuple[str, int]] = []
         self.stopped: list[str] = []
         self.read_queries: list[Any] = []
+        self.artifact_queries: list[Any] = []
         self.run_calls = 0
         self.submit_calls = 0
 
@@ -112,6 +117,12 @@ class _FakeService:
             raise self.session_error
         return self.read
 
+    async def read_artifact(self, query: Any, *, user_scope: str) -> Any:
+        self.artifact_queries.append(query)
+        if self.artifact_error is not None:
+            raise self.artifact_error
+        return self.artifact
+
 
 def _snapshot(*connections: dict[str, Any], scope_version: int = 7) -> Any:
     return SimpleNamespace(connections=tuple(connections), security_scope_version=scope_version)
@@ -145,6 +156,8 @@ def _lane(
     reason: str = "complete",
     gap: str | None = None,
     cost: Any = None,
+    artifact_refs: tuple[tuple[str, str], ...] = (),
+    execution_id: str | None = None,
 ) -> Any:
     return SimpleNamespace(
         lane_ref=lane_ref,
@@ -156,6 +169,8 @@ def _lane(
         reason=reason,
         gap=gap,
         cost=cost,
+        artifact_refs=artifact_refs,
+        execution_id=execution_id,
     )
 
 
@@ -765,3 +780,148 @@ async def test_unstarted_lane_state_uses_unstarted_key() -> None:
     await vm.submit()
 
     assert vm.state.lanes[0].state_key == "agent_comparison_lane_state_unstarted"
+
+
+def _artifact_session(*items: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        summary=SimpleNamespace(draft_revision=0),
+        executions=[],
+        artifacts=SimpleNamespace(items=list(items)),
+    )
+
+
+def _artifact_item(artifact_id: str, version: int, execution_id: str, round_id: str) -> Any:
+    return SimpleNamespace(
+        artifact_id=artifact_id,
+        artifact_version=version,
+        execution_id=execution_id,
+        round_id=round_id,
+    )
+
+
+def _result_payload(**overrides: Any) -> str:
+    document: dict[str, Any] = {
+        "output": {"summary": "成果摘要", "key_points": ["要点一", "要点二"]},
+        "trust": {"missing_fields": ["缺口一"]},
+    }
+    document.update(overrides)
+    return json_doc(document)
+
+
+def _artifact_read(**overrides: Any) -> Any:
+    values: dict[str, Any] = {
+        "summary": "成果摘要",
+        "result_payload": _result_payload(),
+        "body_available": True,
+        "body_text": "完整正文",
+        "next_cursor": None,
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+@pytest.mark.asyncio
+async def test_refresh_reads_lane_conclusion_via_read_artifact() -> None:
+    service = _FakeService(
+        view=_view(_lane("lane-1", artifact_refs=(("art-1", "2"),), execution_id="exec-1")),
+        receipt=SimpleNamespace(all_accepted=True),
+        read=_artifact_session(_artifact_item("art-1", 2, "exec-1", "round-1")),
+        artifact=_artifact_read(),
+    )
+    vm = _vm(service)
+    await _select_two(vm)
+
+    await vm.submit()
+
+    lane = vm.state.lanes[0]
+    assert lane.summary == "成果摘要"
+    assert lane.key_points == ("要点一", "要点二")
+    assert lane.missing_fields == ("缺口一",)
+    assert lane.body_state == "unread"
+    assert lane.body_text is None
+    assert lane.result_artifact_id == "art-1"
+    assert lane.result_artifact_version == 2
+    assert lane.result_execution_id == "exec-1"
+    assert lane.result_round_id == "round-1"
+    query = service.artifact_queries[0]
+    assert (query.artifact_id, query.artifact_version, query.execution_id, query.round_id) == (
+        "art-1",
+        2,
+        "exec-1",
+        "round-1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_refresh_skips_read_when_round_identity_is_missing() -> None:
+    service = _FakeService(
+        view=_view(_lane("lane-1", artifact_refs=(("art-1", "2"),), execution_id="exec-1")),
+        receipt=SimpleNamespace(all_accepted=True),
+        read=_artifact_session(),
+        artifact=_artifact_read(),
+    )
+    vm = _vm(service)
+    await _select_two(vm)
+
+    await vm.submit()
+
+    assert service.artifact_queries == []
+    lane = vm.state.lanes[0]
+    assert lane.summary is None
+    assert lane.body_state == "unread"
+
+    await vm.expand_lane_body("lane-1")
+
+    assert service.artifact_queries == []
+    assert vm.state.lanes[0].body_state == "unread"
+
+
+@pytest.mark.asyncio
+async def test_expand_and_collapse_lane_body() -> None:
+    service = _FakeService(
+        view=_view(_lane("lane-1", artifact_refs=(("art-1", "2"),), execution_id="exec-1")),
+        receipt=SimpleNamespace(all_accepted=True),
+        read=_artifact_session(_artifact_item("art-1", 2, "exec-1", "round-1")),
+        artifact=_artifact_read(body_text="正文首屏", next_cursor="cursor-1"),
+    )
+    vm = _vm(service)
+    await _select_two(vm)
+    await vm.submit()
+
+    await vm.expand_lane_body("lane-1")
+
+    lane = vm.state.lanes[0]
+    assert lane.body_state == "loaded"
+    assert lane.body_text == "正文首屏"
+    assert lane.body_truncated is True
+    assert vm.state.expanding_lane is None
+    assert len(service.artifact_queries) == 2
+
+    vm.collapse_lane_body("lane-1")
+
+    lane = vm.state.lanes[0]
+    assert lane.body_state == "unread"
+    assert lane.body_text is None
+    assert lane.body_truncated is False
+    assert lane.summary == "成果摘要"
+
+
+@pytest.mark.asyncio
+async def test_expand_body_failure_marks_unavailable() -> None:
+    service = _FakeService(
+        view=_view(_lane("lane-1", artifact_refs=(("art-1", "2"),), execution_id="exec-1")),
+        receipt=SimpleNamespace(all_accepted=True),
+        read=_artifact_session(_artifact_item("art-1", 2, "exec-1", "round-1")),
+        artifact=_artifact_read(),
+        artifact_error=RuntimeError("read failed"),
+    )
+    vm = _vm(service)
+    await _select_two(vm)
+    await vm.submit()
+
+    await vm.expand_lane_body("lane-1")
+
+    lane = vm.state.lanes[0]
+    assert lane.body_state == "unavailable"
+    assert lane.body_text is None
+    assert vm.state.expanding_lane is None
