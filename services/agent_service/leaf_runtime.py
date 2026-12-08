@@ -29,6 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
 
+from core.agent_types import DataConsentBinding, DataConsentState
 from core.model_management_types import ExecutionSnapshot
 from pydantic_ai.profiles import ModelProfile
 
@@ -44,6 +45,7 @@ from services.agent_service.data_consent import (
     consent_payload_covers_dispatch,
     ensure_pending_data_consent,
     is_data_consent_usable,
+    wait_for_data_consent_approval,
 )
 from services.agent_service.model import ChatTurnExecutor, GatewayModel, derive_model_call_id
 from services.agent_service.roles import RoleCatalogService
@@ -143,8 +145,9 @@ LeafAgentRunner = Callable[[GatewayModel, LeafExecutionContext, LeafModelBinding
 DataConsentProvider = Callable[[LeafExecutionContext], Awaitable[Mapping[str, Any] | None]]
 
 #: 叶资料许可申请生产者（F-06-2b）：无有效许可时创建/复用 pending 决定，
-#: 供用户在决定中心审批；本身不产生任何模型外发。
-DataConsentProducer = Callable[[LeafExecutionContext, LeafModelBinding], Awaitable[None]]
+#: 供用户在决定中心审批；本身不产生任何模型外发。返回落库后的绑定（未接线
+#: 或复用既有决定时同样返回绑定），调用方据此决定是否挂起等待人审。
+DataConsentProducer = Callable[[LeafExecutionContext, LeafModelBinding], Awaitable[DataConsentBinding | None]]
 
 #: 会话/角色模型选择提供者：返回受理时冻结的首选连接；``None`` = 继承场景路由默认。
 #: 仅用于非比较执行——比较路以独立冻结连接为最高优先级，不被当前会话选择覆盖。
@@ -951,8 +954,8 @@ def default_leaf_runtime(
     producer: DataConsentProducer | None = None
     if dao is not None:
 
-        async def _produce(context: LeafExecutionContext, resolved: LeafModelBinding) -> None:
-            await ensure_pending_data_consent(
+        async def _produce(context: LeafExecutionContext, resolved: LeafModelBinding) -> DataConsentBinding:
+            return await ensure_pending_data_consent(
                 context,
                 snapshot=resolved.snapshot,
                 dao=dao,
@@ -1032,25 +1035,32 @@ def build_leaf_runner(
     dao: Any | None = None,
     data_consent_producer: DataConsentProducer | None = None,
 ) -> LeafRunner:
-    """组合叶 runner：解析冻结绑定 → （无许可时申请）→ 构造模型桥 → 交叶 Agent 主体。
+    """组合叶 runner：解析冻结绑定 → （无许可时申请并等待人审）→ 构造模型桥 → 交叶 Agent 主体。
 
     无有效资料许可（binding 写 ``require_data_consent``）时不构造模型桥、不调用
     叶主体：先经 ``data_consent_producer`` 创建/复用待批决定（未接线则零决定），
-    再以稳定码 ``data_consent_required`` 如实失败（可重试、零外发）。
+    再挂起等待人审（有界 TTL；停机由组合根快退）。批准后重新解析绑定，只有持久
+    许可真正覆盖本派发才继续；超时/拒绝/事实漂移仍以稳定码
+    ``data_consent_required`` 如实失败（可重试、零外发）。
     """
 
     async def _run(context: LeafExecutionContext) -> NodeOutcome:
         resolved = await model_binding(context)
         if resolved.binding.get("require_data_consent") is True:
-            if data_consent_producer is not None:
-                await data_consent_producer(context, resolved)
-            logger.warning(
-                "[LeafRuntime] data consent required, leaf fails without outbound (execution=%s round=%s node=%s)",
-                context.execution_id,
-                context.round_id,
-                context.node.node_id,
-            )
-            return NodeOutcome(node_id=context.node.node_id, state="failed", error_code=LEAF_DATA_CONSENT_REQUIRED)
+            binding = await data_consent_producer(context, resolved) if data_consent_producer is not None else None
+            if binding is not None and binding.state is DataConsentState.PENDING:
+                approved = await wait_for_data_consent_approval(binding.consent_id)
+                if approved:
+                    # 批准事实已落库：重新解析绑定（逐派发新鲜核权，不信内存 payload）。
+                    resolved = await model_binding(context)
+            if resolved.binding.get("require_data_consent") is True:
+                logger.warning(
+                    "[LeafRuntime] data consent required, leaf fails without outbound (execution=%s round=%s node=%s)",
+                    context.execution_id,
+                    context.round_id,
+                    context.node.node_id,
+                )
+                return NodeOutcome(node_id=context.node.node_id, state="failed", error_code=LEAF_DATA_CONSENT_REQUIRED)
         model = build_gateway_model(context, resolved, dao=dao)
         return await agent_runner(model, context, resolved)
 

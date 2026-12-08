@@ -661,6 +661,41 @@ class TestDataConsent:
         assert vm.state.notice_key == NOTICE_CONSENT_SAVED
         assert vm.state.error_code is None
 
+    def test_allow_wakes_in_process_consent_waiter(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from services.agent_service import data_consent as consent_module
+
+        calls: list[tuple[str, bool]] = []
+        monkeypatch.setattr(
+            consent_module,
+            "resume_data_consent_wait",
+            lambda consent_id, *, approved: calls.append((consent_id, approved)) or True,
+        )
+        port = _FakeDataConsent()
+        vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)
+        _run(vm.refresh())
+
+        _run(vm.allow("d-consent"))
+
+        # 批准已落库后唤醒同进程等待的叶；唤醒本身不是授权证据。
+        assert calls == [("d-consent", True)]
+
+    def test_deny_wakes_in_process_consent_waiter_as_denied(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from services.agent_service import data_consent as consent_module
+
+        calls: list[tuple[str, bool]] = []
+        monkeypatch.setattr(
+            consent_module,
+            "resume_data_consent_wait",
+            lambda consent_id, *, approved: calls.append((consent_id, approved)) or True,
+        )
+        port = _FakeDataConsent()
+        vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)
+        _run(vm.refresh())
+
+        _run(vm.deny("d-consent"))
+
+        assert calls == [("d-consent", False)]
+
     def test_deny_revokes_pending_consent(self) -> None:
         port = _FakeDataConsent()
         vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)

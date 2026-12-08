@@ -17,6 +17,7 @@ import asyncio
 import dataclasses
 import functools
 from collections.abc import Mapping
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -61,7 +62,7 @@ from services.agent_service.leaf_runtime import (
     resolve_comparison_lane_freeze,
     resolve_leaf_data_consent,
 )
-from services.agent_service.data_consent import LEAF_DATA_CONSENT_REQUIRED
+from services.agent_service.data_consent import LEAF_DATA_CONSENT_REQUIRED, resume_data_consent_wait
 from services.agent_service.model import derive_model_call_id
 from services.agent_service.stream_events import SessionStreamHub
 from services.agent_service.workflows import (
@@ -1278,6 +1279,106 @@ class TestLeafRunnerDataConsentApplication:
 
         assert outcome.state == "complete"
         assert called == [1]
+
+    async def test_pending_consent_waits_then_resumes_after_approval(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """运行期许可漂移：pending 挂起 → 批准唤醒 → 重新核权后继续（不再要求重试）。"""
+
+        approved = False
+        resolutions: list[int] = []
+
+        async def _model_binding(_context: LeafExecutionContext) -> LeafModelBinding:
+            resolutions.append(1)
+            if approved:
+                return LeafModelBinding(
+                    executor=cast(Any, object()),
+                    snapshot=_SNAPSHOT,
+                    binding={"data_consent": {"consent_id": "dec-1"}},
+                    deadline=0.0,
+                )
+            return LeafModelBinding(
+                executor=cast(Any, object()),
+                snapshot=_SNAPSHOT,
+                binding={"require_data_consent": True},
+                deadline=0.0,
+            )
+
+        async def _producer(_context: LeafExecutionContext, _resolved: LeafModelBinding) -> DataConsentBinding:
+            return _binding(state=DataConsentState.PENDING)
+
+        async def _approve_later() -> None:
+            nonlocal approved
+            await asyncio.sleep(0.05)
+            approved = True
+            for _ in range(200):
+                if resume_data_consent_wait("dec-1", approved=True):
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError("data consent waiter was never registered")
+
+        async def _agent_runner(*_args: Any) -> Any:
+            return NodeOutcome(node_id="n1", state="complete")
+
+        def _fake_gateway(_context: Any, _resolved: Any, *, dao: Any = None) -> Any:
+            return object()
+
+        monkeypatch.setattr("services.agent_service.leaf_runtime.build_gateway_model", _fake_gateway)
+        approver = asyncio.create_task(_approve_later())
+        runner = build_leaf_runner(
+            model_binding=_model_binding,
+            agent_runner=_agent_runner,
+            data_consent_producer=_producer,
+        )
+        outcome = await asyncio.wait_for(runner(_context()), timeout=5)
+        await approver
+
+        assert outcome.state == "complete"
+        assert len(resolutions) == 2, "批准后必须重新解析绑定，不自认已授权"
+
+    async def test_pending_consent_denied_fails_without_outbound(self) -> None:
+        resolutions: list[int] = []
+
+        async def _model_binding(_context: LeafExecutionContext) -> LeafModelBinding:
+            resolutions.append(1)
+            return LeafModelBinding(
+                executor=cast(Any, object()),
+                snapshot=_SNAPSHOT,
+                binding={"require_data_consent": True},
+                deadline=0.0,
+            )
+
+        async def _producer(_context: LeafExecutionContext, _resolved: LeafModelBinding) -> DataConsentBinding:
+            return _binding(state=DataConsentState.PENDING)
+
+        async def _deny_later() -> None:
+            await asyncio.sleep(0.05)
+            for _ in range(200):
+                if resume_data_consent_wait("dec-1", approved=False):
+                    return
+                await asyncio.sleep(0.01)
+            raise AssertionError("data consent waiter was never registered")
+
+        async def _agent_runner(*_args: Any) -> Any:  # pragma: no cover - 断言不被调用
+            raise AssertionError("leaf agent must not run when consent is denied")
+
+        denier = asyncio.create_task(_deny_later())
+        runner = build_leaf_runner(
+            model_binding=_model_binding,
+            agent_runner=_agent_runner,
+            data_consent_producer=_producer,
+        )
+        outcome = await asyncio.wait_for(runner(_context()), timeout=5)
+        await denier
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_DATA_CONSENT_REQUIRED
+        assert resolutions == [1]
+
+    async def test_wait_for_data_consent_approval_times_out_as_not_approved(self) -> None:
+        from services.agent_service.data_consent import wait_for_data_consent_approval
+
+        approved = await wait_for_data_consent_approval("dec-never", timeout=timedelta(milliseconds=10))
+
+        assert approved is False
 
     def test_install_registers_binder_and_ticket_gate(self) -> None:
         dao = _FakeDao()
