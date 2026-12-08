@@ -194,6 +194,8 @@ class _RecordingIntake:
         deep_review: bool = False,
         model_connection_id: str | None = None,
         source_refs: Any = (),
+        compact: bool = False,
+        compact_focus: str | None = None,
     ) -> Any:
         self.calls.append(
             {
@@ -206,6 +208,8 @@ class _RecordingIntake:
                 "deep_review": deep_review,
                 "model_connection_id": model_connection_id,
                 "source_refs": tuple(source_refs),
+                "compact": compact,
+                "compact_focus": compact_focus,
             }
         )
         return SimpleNamespace(main_turn=None, dispatch=None, plan_reference=None)
@@ -469,6 +473,8 @@ class TestFirstQuestionPassesSessionModel:
                 "deep_review": False,
                 "model_connection_id": "conn-a",
                 "source_refs": (),
+                "compact": False,
+                "compact_focus": None,
             }
         ]
 
