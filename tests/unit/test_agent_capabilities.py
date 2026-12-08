@@ -395,6 +395,10 @@ def _png_bytes(width: int, height: int) -> bytes:
     return buffer.getvalue()
 
 
+def _png_binary(width: int, height: int) -> BinaryContent:
+    return BinaryContent(data=_png_bytes(width, height), media_type="image/png")
+
+
 def test_vision_image_is_estimated_by_tiles_when_declared(monkeypatch: Any) -> None:
     from services.agent_service.capabilities import _estimate_payload_input_tokens
 
@@ -402,7 +406,7 @@ def test_vision_image_is_estimated_by_tiles_when_declared(monkeypatch: Any) -> N
         "services.ai_service.token_budget.count_tokens_with_basis",
         lambda text, model: (0, True),
     )
-    message = ModelRequest(parts=[BinaryContent(data=_png_bytes(512, 1024), media_type="image/png")])
+    message = ModelRequest(parts=[UserPromptPart(content=[_png_binary(512, 1024)])])
 
     total, verified = _estimate_payload_input_tokens(
         [message],
@@ -413,6 +417,34 @@ def test_vision_image_is_estimated_by_tiles_when_declared(monkeypatch: Any) -> N
     # 512x1024 → 1x2 分块 → 2*170+85；图片估窗不冒充已核验。
     assert total == 425
     assert verified is False
+
+
+def test_vision_image_base64_is_not_counted_as_text(monkeypatch: Any) -> None:
+    """回归：UserPromptPart.content 内的图片载荷必须被替换，base64 不得计入文本 token。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    from PIL import Image
+
+    noise = Image.frombytes("RGB", (64, 64), __import__("os").urandom(64 * 64 * 3))
+    buffer = __import__("io").BytesIO()
+    noise.save(buffer, format="PNG")
+    monkeypatch.setattr(
+        "services.ai_service.token_budget.count_tokens_with_basis",
+        lambda text, model: (len(text), True),
+    )
+    message = ModelRequest(
+        parts=[UserPromptPart(content=[BinaryContent(data=buffer.getvalue(), media_type="image/png")])]
+    )
+
+    total, _verified = _estimate_payload_input_tokens(
+        [message],
+        ModelRequestParameters(function_tools=[], output_tools=[]),
+        supports_image_input=True,
+    )
+
+    # 图像 1 分块 + 极小的空分片序列化开销；若 base64 未剔除会达到上万 token。
+    assert isinstance(total, int) and total < 255 + 3000
 
 
 def test_gate_rejects_image_when_vision_not_declared() -> None:

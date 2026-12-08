@@ -133,6 +133,7 @@ def _projection(
     read_error: str | None = None,
     total_duration_ms: int | None = None,
     unmeasured_duration_attempts: int = 0,
+    observed_attempt_count: int = 1,
 ) -> Any:
     return SimpleNamespace(
         known_cny=known_cny,
@@ -142,6 +143,7 @@ def _projection(
         read_error=read_error,
         total_duration_ms=total_duration_ms,
         unmeasured_duration_attempts=unmeasured_duration_attempts,
+        observed_attempt_count=observed_attempt_count,
     )
 
 
@@ -603,6 +605,20 @@ class TestCostProjection:
         assert vm.state.usage_round is not None
         assert vm.state.usage_round.state == "unpriced"
         assert vm.state.usage_round.known_cny is None
+
+    @pytest.mark.asyncio
+    async def test_projection_attempt_gap_is_flagged_partial(self) -> None:
+        """账本实读 attempt 少于执行计数：缺口计入未计价/未测量，不冒充完整（R21）。"""
+
+        service = _Service(projection=_projection(unpriced_attempts=0, observed_attempt_count=0))
+        vm = _make_vm(service, model_catalog=_Catalog())
+
+        await vm.refresh("s-1")
+
+        assert vm.state.usage_round is not None
+        assert vm.state.usage_round.state == "partial"
+        assert vm.state.usage_round.unpriced_attempts == 1
+        assert vm.state.usage_round.unmeasured_duration_attempts == 1
 
     @pytest.mark.asyncio
     async def test_projection_failure_marks_failed_without_amount(self) -> None:

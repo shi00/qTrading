@@ -212,6 +212,7 @@ class TestCostProjectionContract:
         # att-declared 账本无行 = 成本未知（未计价），引用保留
         assert projection.unpriced_attempts == 1
         assert projection.known_cny == Decimal("0.30")
+        assert projection.observed_attempt_count == 1, "观测覆盖只数账本实读行"
 
     @pytest.mark.asyncio
     async def test_invalid_refs_rejected(self) -> None:
@@ -235,7 +236,7 @@ class TestCostProjectionContract:
         usage = _FakeUsageDao(
             attempts={
                 "inv-1": [
-                    _attempt("att-1", cost=Decimal("0.10"), duration_ms=1200),
+                    _attempt("att-1", cost=Decimal("0.10"), duration_ms=1200.4),
                     _attempt("att-2", cost=None, duration_ms=800),
                     _attempt("att-3", cost=None, duration_ms=None),
                     _attempt("att-neg", cost=None, duration_ms=-5),
@@ -246,6 +247,7 @@ class TestCostProjectionContract:
 
         assert projection.total_duration_ms == 2000
         assert projection.unmeasured_duration_attempts == 3, "缺失/非法读数与账本缺行都计入未测量"
+        assert projection.observed_attempt_count == 4
 
     @pytest.mark.asyncio
     async def test_failed_projection_leaves_duration_unknown(self) -> None:

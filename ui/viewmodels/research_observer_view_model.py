@@ -104,6 +104,29 @@ def _split_plan_depends(text: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+def _plan_depends_has_cycle(graph: Mapping[str, tuple[str, ...]]) -> bool:
+    """步骤依赖图是否存在环（Kahn 拓扑；未知依赖忽略，交由未知依赖检查先行拒绝）。"""
+
+    indegree = {node: 0 for node in graph}
+    children: dict[str, list[str]] = {node: [] for node in graph}
+    for node, depends_on in graph.items():
+        for dep in depends_on:
+            if dep not in graph:
+                continue
+            indegree[node] += 1
+            children[dep].append(node)
+    ready = [node for node, degree in indegree.items() if degree == 0]
+    visited = 0
+    while ready:
+        node = ready.pop()
+        visited += 1
+        for child in children[node]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+    return visited != len(graph)
+
+
 #: 桌面单用户域（与 app.agent_wiring 的默认 user_scope 保持一致；UI 层不 import app）。
 LOCAL_DESKTOP_USER_SCOPE = "local-desktop"
 
@@ -1138,6 +1161,8 @@ class ResearchObserverState:
     #: 计划内联编辑（用户增删改后 CAS 保存；不改已派发计划图）。
     plan_editing: bool = False
     plan_edit_steps: tuple[PlanEditStepView, ...] = ()
+    #: 进入编辑时的计划引用快照；保存前若预览被并发刷新替换即拒绝写入（不覆盖新计划）。
+    plan_edit_base: tuple[str, int] | None = None
     plan_save_pending: bool = False
     plan_edit_error_key: str | None = None
     plan_edit_error_code: str | None = None
@@ -4449,6 +4474,13 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
                 "last_dispatch_reason": None,
                 "plan_steps": (),
                 "plan_reference": None,
+                # 换会话不得残留上一会话的计划编辑态（否则保存会写旧执行的计划）。
+                "plan_editing": False,
+                "plan_edit_base": None,
+                "plan_edit_steps": (),
+                "plan_save_pending": False,
+                "plan_edit_error_key": None,
+                "plan_edit_error_code": None,
                 "plan_error_key": None,
                 "control_result": None,
                 "control_pending_execution_id": None,
@@ -5085,19 +5117,30 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         total_duration_ms, unmeasured_duration_attempts = _projection_duration_fields(projection)
         known = _decimal_amount(getattr(projection, "known_cny", None))
         unpriced = getattr(projection, "unpriced_attempts", None)
+        # 账本实读覆盖与执行计数交叉校验：缺口既无费用也无时长读数，必须计入
+        # 未计价/未测量（R21），不得把部分 attempt 的合计冒充完整。
+        observed = getattr(projection, "observed_attempt_count", None)
+        missing_attempts = 0
+        if isinstance(attempt_count, int) and attempt_count > 0:
+            coverage = observed if isinstance(observed, int) else 0
+            missing_attempts = max(0, attempt_count - coverage)
+        unpriced_effective: int | None = unpriced if isinstance(unpriced, int) else None
+        if missing_attempts:
+            unpriced_effective = (unpriced_effective or 0) + missing_attempts
+            unmeasured_duration_attempts += missing_attempts
         if known is None:
             return cost_state_view(
                 "unknown",
-                unpriced_attempts=unpriced if isinstance(unpriced, int) else None,
+                unpriced_attempts=unpriced_effective,
                 total_duration_ms=total_duration_ms,
                 unmeasured_duration_attempts=unmeasured_duration_attempts,
             )
-        if isinstance(unpriced, int) and unpriced > 0:
+        if isinstance(unpriced_effective, int) and unpriced_effective > 0:
             return cost_state_view(
                 "partial",
                 known_cny=known,
                 reserved_cny=_decimal_amount(getattr(projection, "reserved_cny", None)),
-                unpriced_attempts=unpriced,
+                unpriced_attempts=unpriced_effective,
                 total_duration_ms=total_duration_ms,
                 unmeasured_duration_attempts=unmeasured_duration_attempts,
             )
@@ -5105,7 +5148,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             "known",
             known_cny=known,
             reserved_cny=_decimal_amount(getattr(projection, "reserved_cny", None)),
-            unpriced_attempts=unpriced if isinstance(unpriced, int) else None,
+            unpriced_attempts=unpriced_effective,
             total_duration_ms=total_duration_ms,
             unmeasured_duration_attempts=unmeasured_duration_attempts,
         )
@@ -5234,6 +5277,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             return
         self._set_state(
             plan_editing=True,
+            plan_edit_base=self._state.plan_reference,
             plan_edit_steps=tuple(
                 PlanEditStepView(
                     step_id=step.step_id,
@@ -5298,6 +5342,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
 
         self._set_state(
             plan_editing=False,
+            plan_edit_base=None,
             plan_edit_steps=(),
             plan_edit_error_key=None,
             plan_edit_error_code=None,
@@ -5314,18 +5359,25 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         if reference is None or not callable(writer):
             self._set_state(plan_edit_error_key="agent_research_plan_edit_unavailable")
             return
+        # 基线快照：编辑期间预览被并发刷新替换时拒绝保存，避免以旧内容覆盖新计划。
+        base = self._state.plan_edit_base
+        if base is None or reference != base:
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_stale")
+            return
         steps = self._state.plan_edit_steps
         if not steps or any(not step.content.strip() for step in steps):
             self._set_state(plan_edit_error_key="agent_research_plan_edit_empty")
             return
         known_ids = {step.step_id for step in steps}
         previous = {step.step_id: step for step in self._state.plan_steps}
+        graph: dict[str, tuple[str, ...]] = {}
         items: list[PlanItemSnapshot] = []
         for step in steps:
             depends_on = _split_plan_depends(step.depends_text)
             if any(dep not in known_ids or dep == step.step_id for dep in depends_on):
                 self._set_state(plan_edit_error_key="agent_research_plan_edit_dep_unknown")
                 return
+            graph[step.step_id] = depends_on
             origin = previous.get(step.step_id)
             items.append(
                 PlanItemSnapshot(
@@ -5337,6 +5389,9 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
                     depends_on=depends_on,
                 )
             )
+        if _plan_depends_has_cycle(graph):
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_cycle")
+            return
         save_items = cast(Callable[..., Awaitable[Any]], writer)
         self._track_inflight_cancellable()
         self._set_state(plan_save_pending=True, plan_edit_error_key=None, plan_edit_error_code=None)
@@ -5368,6 +5423,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         self._set_state(
             plan_save_pending=False,
             plan_editing=False,
+            plan_edit_base=None,
             plan_edit_steps=(),
             plan_steps=steps_view,
             plan_reference=(reference[0], revision),

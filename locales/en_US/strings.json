@@ -3308,6 +3308,8 @@
     "agent_research_plan_edit_cancel": "Cancel editing",
     "agent_research_plan_edit_empty": "Step content cannot be empty",
     "agent_research_plan_edit_dep_unknown": "Dependencies must be other existing step ids",
+    "agent_research_plan_edit_cycle": "Step dependencies must not form a cycle",
+    "agent_research_plan_edit_stale": "The plan was updated elsewhere; reload it before editing",
     "agent_research_plan_edit_unavailable": "Plan editing unavailable (not wired or no plan loaded)",
     "agent_research_plan_missing": "No plan version to start: generate and confirm a plan first.",
     "agent_research_dispatch_zero": "Not dispatched.",

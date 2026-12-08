@@ -622,7 +622,8 @@ def _thinking_summary_request(
     if effective_max_output is None:
         from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
 
-        effective_max_output = int(OUTPUT_RESERVE_TOKENS)
+        # 预算之外仍需给正文留出项目输出预留，避免 thinking 占满 max_tokens。
+        effective_max_output = int(budget) + int(OUTPUT_RESERVE_TOKENS)
     available = effective_max_output - 1
     if available < 1024:  # ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
         return None

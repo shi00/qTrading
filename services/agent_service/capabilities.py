@@ -34,7 +34,7 @@ from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
     ModelMessage,
-    TextPart,
+    TextContent,
     ToolCallPart,
     ToolReturnPart,
 )
@@ -572,11 +572,16 @@ def _redact_binary_parts(value: Any, depth: int = 0) -> Any:
     if depth > 8:
         raise ValueError("binary content nested too deeply")
     if isinstance(value, BinaryContent):
-        return TextPart(content="")
+        return TextContent(content="")
     if isinstance(value, DataCapabilityPart):
         return replace(value, content=_redact_binary_parts(getattr(value, "content", None), depth + 1))
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         return [_redact_binary_parts(item, depth + 1) for item in value]
+    # part 容器（如 UserPromptPart.content）内的二进制同样需要替换，
+    # 否则 base64 仍会进入文本 token 估算，导致窗口被严重高估。
+    content = getattr(value, "content", None)
+    if content is not None and content is not value:
+        return replace(value, content=_redact_binary_parts(content, depth + 1))
     return value
 
 

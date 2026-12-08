@@ -5344,6 +5344,10 @@ class CostProjection:
     为缺失/非法时长读数与账本缺行的 attempt 数——大于 0 时合计只是部分值，
     展示层不得把部分合计冒充总等待。
 
+    **观测覆盖**：``observed_attempt_count`` 为账本实读到的 attempt 行数。展示层
+    须以其与执行计数 ``usage.model_attempt_count`` 交叉校验：缺口既无费用也无
+    时长读数，计入未计价/未测量（R21），不得把「部分 attempt」的合计冒充完整。
+
     ``ledger_refs`` / ``attempt_refs`` 去重保序回传，引用不因读取失败或账本缺行丢失。
     """
 
@@ -5359,6 +5363,7 @@ class CostProjection:
     unpriced_output_tokens: int
     total_duration_ms: int | None = None
     unmeasured_duration_attempts: int = 0
+    observed_attempt_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)

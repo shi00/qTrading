@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -351,11 +352,13 @@ def _projected_tokens(value: object) -> int:
 
 
 def _projected_duration(value: object) -> int | None:
-    """attempt 耗时读数：非非负整数一律 None（未知，不填 0）。"""
+    """attempt 耗时读数：非有限非负数值一律 None（DB 为 Double，整型/浮点都接受）。"""
 
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return value
+    if value < 0 or not math.isfinite(value):
+        return None
+    return round(value)
 
 
 def _failed_cost_projection(
@@ -657,6 +660,7 @@ class AgentService:
             unpriced_output_tokens=unpriced_output_tokens,
             total_duration_ms=total_duration_ms,
             unmeasured_duration_attempts=unmeasured_duration_attempts,
+            observed_attempt_count=len(observed),
         )
 
     async def read_events(self, query: EventReadQuery) -> EventPage:

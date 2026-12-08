@@ -471,7 +471,7 @@ class TestInvokeChatConnectionNonStream:
                 request, connection, request.deadline, _attempt_context(), stream=False
             )
         kwargs = acompletion.await_args.kwargs
-        assert kwargs["max_tokens"] == OUTPUT_RESERVE_TOKENS
+        assert kwargs["max_tokens"] == kwargs["thinking"]["budget_tokens"] + OUTPUT_RESERVE_TOKENS
         assert kwargs["thinking"]["display"] == "summarized"
         assert kwargs["thinking"]["budget_tokens"] < kwargs["max_tokens"]
 
@@ -492,7 +492,7 @@ class TestInvokeChatConnectionNonStream:
         derived = _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", None)
         assert derived is not None
         thinking, effective_max_output = derived
-        assert effective_max_output == OUTPUT_RESERVE_TOKENS
+        assert effective_max_output == thinking["budget_tokens"] + OUTPUT_RESERVE_TOKENS
         assert thinking["display"] == "summarized"
         assert thinking["budget_tokens"] < effective_max_output
 

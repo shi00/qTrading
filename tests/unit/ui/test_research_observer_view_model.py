@@ -2023,6 +2023,58 @@ class TestComposer:
         assert vm.state.plan_editing is True, "冲突不得静默丢弃用户编辑"
 
     @pytest.mark.asyncio
+    async def test_save_plan_edit_rejects_dependency_cycle(self) -> None:
+        proposal = SimpleNamespace(
+            items=(
+                SimpleNamespace(id="s1", content="步骤一", depends_on=()),
+                SimpleNamespace(id="s2", content="步骤二", depends_on=("s1",)),
+            )
+        )
+        service = _PlanEditService(proposal, saved=proposal)
+        vm = ResearchObserverViewModel(service)
+        await vm.load_plan_preview("execution-0", 1)
+        vm.begin_plan_edit()
+
+        vm.update_plan_edit_step(0, depends_text="s2")
+        await vm.save_plan_edit()
+
+        assert vm.state.plan_edit_error_key == "agent_research_plan_edit_cycle"
+        assert service.save_calls == [], "成环计划不得发往服务端"
+
+    @pytest.mark.asyncio
+    async def test_save_plan_edit_rejects_when_preview_changed_since_begin(self) -> None:
+        proposal = SimpleNamespace(items=(SimpleNamespace(id="s1", content="步骤一", depends_on=()),))
+        service = _PlanEditService(proposal, saved=proposal)
+        vm = ResearchObserverViewModel(service)
+        await vm.load_plan_preview("execution-0", 1)
+        vm.begin_plan_edit()
+
+        # 编辑期间预览被并发刷新为更新的计划版：不得以旧内容覆盖新计划。
+        vm._set_state(plan_reference=("execution-0", 2))
+        await vm.save_plan_edit()
+
+        assert vm.state.plan_edit_error_key == "agent_research_plan_edit_stale"
+        assert service.save_calls == []
+        assert vm.state.plan_editing is True, "拒绝后保留编辑内容，交由用户重载"
+
+    @pytest.mark.asyncio
+    async def test_refresh_session_switch_clears_plan_edit_state(self) -> None:
+        proposal = SimpleNamespace(items=(SimpleNamespace(id="s1", content="步骤一", depends_on=()),))
+        service = _PlanEditService(proposal, saved=proposal)
+        vm = ResearchObserverViewModel(service)
+        await vm.refresh(session_id="s-1")
+        await vm.load_plan_preview("execution-0", 1)
+        vm.begin_plan_edit()
+        assert vm.state.plan_editing is True
+
+        await vm.refresh(session_id="s-2")
+
+        assert vm.state.plan_editing is False
+        assert vm.state.plan_edit_steps == ()
+        assert vm.state.plan_edit_base is None
+        assert vm.state.plan_reference is None
+
+    @pytest.mark.asyncio
     async def test_load_plan_preview_keeps_error_and_empty_steps(self) -> None:
         service = _PlanService(None, error=_FakeError("PERSISTENCE_UNAVAILABLE"))
         vm = ResearchObserverViewModel(service)

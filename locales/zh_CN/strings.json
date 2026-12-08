@@ -3308,6 +3308,8 @@
     "agent_research_plan_edit_cancel": "取消编辑",
     "agent_research_plan_edit_empty": "步骤内容不能为空",
     "agent_research_plan_edit_dep_unknown": "依赖必须是其它现有步骤 id",
+    "agent_research_plan_edit_cycle": "步骤依赖不能形成环",
+    "agent_research_plan_edit_stale": "计划已被更新，请重新载入后再编辑",
     "agent_research_plan_edit_unavailable": "计划编辑暂不可用（未接线或未加载计划）",
     "agent_research_plan_missing": "没有可启动的计划版本：请先生成并确认计划。",
     "agent_research_dispatch_zero": "未派发。",
