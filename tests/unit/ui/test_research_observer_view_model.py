@@ -2347,6 +2347,21 @@ class TestStreamingAndCatchUp:
         assert vm.state.stream_compaction_reason == "threshold"
         assert vm.state.stream_compaction_messages_before == 8
 
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(
+                kind="compaction_end",
+                compaction_reason="threshold",
+                messages_before=8,
+                messages_after=3,
+            ),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_compaction_kind == "compaction_end"
+        assert vm.state.stream_compaction_messages_before == 8
+        assert vm.state.stream_compaction_messages_after == 3
+
         hub.publish("s-1", SessionStreamEvent(kind="finish"))
         await asyncio.sleep(0.1)
 
@@ -2354,6 +2369,7 @@ class TestStreamingAndCatchUp:
         assert vm.state.stream_compaction_kind is None
         assert vm.state.stream_compaction_reason is None
         assert vm.state.stream_compaction_messages_before is None
+        assert vm.state.stream_compaction_messages_after is None
         vm._stop_stream_watch()
         await asyncio.sleep(0)
 

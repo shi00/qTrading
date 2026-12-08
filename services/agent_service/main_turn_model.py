@@ -276,17 +276,16 @@ async def _invoke_agent(
         # 增量文本/工具/压缩事件实时透出；未订阅时保持原非流式路径不变。
         run_kwargs["event_stream_handler"] = build_sdk_event_stream_handler(on_event)
     result = await agent.run(_turn_prompt(request), **run_kwargs)
-    if request.mode is Mode.PLAN:
-        # 预算/期限收尾（``WrapUpAtLimits``）会让计划在半截处停下：不得把截断的
-        # 计划当作完整 ``PLANNED`` 落库（R21）。主回合不按期限提前收尾，此处仅
-        # 防御请求/工具/费用上限触发的收尾。
-        wrap_up_limit = wrapped_up_by(result.all_messages())
-        if wrap_up_limit is not None:
-            raise AgentServiceError(
-                AgentErrorCode.OPERATION_UNKNOWN,
-                f"main turn plan wrapped up at limit {wrap_up_limit}",
-                request.identity.execution_id,
-            )
+    if request.mode is Mode.PLAN and wrapped_up_by(result.new_messages()) == "timeout":
+        # 期限收尾会把生成过程从中截断，计划可能只写了一半：不得当作完整
+        # ``PLANNED`` 落库（R21）。预算/轮次收尾是上游要求模型「先给最终答复」，
+        # 计划完整性另由 ``_confirmed_plan_revision`` 校验，不在此一刀切拒绝，
+        # 以免完整计划被误判失败。只看本回合新消息，历史收尾帧不得污染后续回合。
+        raise AgentServiceError(
+            AgentErrorCode.OPERATION_UNKNOWN,
+            "main turn plan truncated by run timeout",
+            request.identity.execution_id,
+        )
     return result.output
 
 

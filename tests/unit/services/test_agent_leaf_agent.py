@@ -289,6 +289,9 @@ class _RunResult:
     def all_messages(self) -> list[Any]:
         return self._messages
 
+    def new_messages(self) -> list[Any]:
+        return self._messages
+
 
 class _FakeStream:
     def __init__(self, events: list[Any]) -> None:
@@ -705,6 +708,7 @@ class TestRunLeafAgentSuccess:
         assert outcome.error_code == LEAF_WRAPPED_UP_BY_LIMIT
         assert outcome.artifact_ref == "art-1@2"
         assert len(dao.drafts) == 1
+        assert dao.drafts[0].execution_state == "partial"
 
     async def test_predecessor_artifacts_are_read_and_saved_as_parent_refs(self, _fake_agent: type[_FakeAgent]) -> None:
         dao = _Dao(artifacts={"art-pre": _Artifact()})

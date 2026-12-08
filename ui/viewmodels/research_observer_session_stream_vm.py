@@ -261,6 +261,7 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
             stream_compaction_kind=None,
             stream_compaction_reason=None,
             stream_compaction_messages_before=None,
+            stream_compaction_messages_after=None,
             **self._progress_changes(streaming=False),
         )
 
@@ -432,15 +433,20 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                             stream_compaction_kind=None,
                             stream_compaction_reason=None,
                             stream_compaction_messages_before=None,
+                            stream_compaction_messages_after=None,
                         )
                 elif kind in ("compaction_start", "compaction_end"):
                     reason = getattr(event, "compaction_reason", None)
                     messages_before = getattr(event, "messages_before", None)
+                    messages_after = getattr(event, "messages_after", None)
                     self._set_state(
                         stream_compaction_kind=kind,
                         stream_compaction_reason=reason if isinstance(reason, str) else None,
                         stream_compaction_messages_before=messages_before
                         if isinstance(messages_before, int) and not isinstance(messages_before, bool)
+                        else None,
+                        stream_compaction_messages_after=messages_after
+                        if isinstance(messages_after, int) and not isinstance(messages_after, bool)
                         else None,
                     )
                 if (buffer or thinking_buffer or tool_changed) and flush_handle is None:

@@ -320,29 +320,28 @@ def build_thinking_summary(state: ResearchObserverState) -> ft.Control | None:
 
 
 def build_compaction_notice(state: ResearchObserverState) -> ft.Control | None:
-    """上下文压缩的临时提示（仅展示：原因 + 压缩前消息数；结束态显示完成）。"""
+    """上下文压缩的临时提示（仅展示：原因 + 压缩前/后消息数；结束态显示完成）。"""
 
     kind = state.stream_compaction_kind
     if kind not in ("compaction_start", "compaction_end"):
         return None
+    before = state.stream_compaction_messages_before
     if kind == "compaction_start":
         reason = I18n.get(
             _COMPACTION_REASON_KEYS.get(
                 state.stream_compaction_reason or "", "agent_research_compaction_reason_unknown"
             )
         )
-        messages = (
-            str(state.stream_compaction_messages_before)
-            if state.stream_compaction_messages_before is not None
-            else I18n.get("model_usage_unknown")
-        )
+        messages = str(before) if before is not None else I18n.get("model_usage_unknown")
         text = I18n.get("agent_research_compaction_started_fmt").format(reason=reason, messages=messages)
     else:
-        messages = (
-            str(state.stream_compaction_messages_before)
-            if state.stream_compaction_messages_before is not None
-            else I18n.get("model_usage_unknown")
-        )
+        # 0.79 起 ``CompactionRecord`` 同时给出压缩前后条数：有后值就展示「12 → 8」，
+        # 缺失时退回仅前值，不臆造后值（R21）。
+        after = state.stream_compaction_messages_after
+        if after is not None:
+            messages = f"{before} → {after}" if before is not None else str(after)
+        else:
+            messages = str(before) if before is not None else I18n.get("model_usage_unknown")
         text = I18n.get("agent_research_compaction_finished_fmt").format(messages=messages)
     return ft.Text(
         text,

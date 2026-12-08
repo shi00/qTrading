@@ -1403,6 +1403,11 @@ async def run_leaf_agent(
         )
         return _failed(context, LEAF_MODEL_PROTOCOL_FAILED)
 
+    # 预算将尽收尾（``WrapUpAtLimits``，2.79 原生语义）：成果可保存，但**未完成**，
+    # 落库与终态都必须如实标 ``partial``，不得把「已知不完整」伪装成 ``complete``
+    # （R21）。只看本回合新消息，避免历史里的收尾帧污染后续回合。
+    wrap_up_limit = wrapped_up_by(result.new_messages())
+
     draft = ResearchResultDraft(
         user_scope=facts.user_scope,
         session_id=facts.session_id,
@@ -1426,7 +1431,7 @@ async def run_leaf_agent(
         data_warnings=(),
         limitations=(),
         verification_state="unverified",
-        execution_state="complete",
+        execution_state="partial" if wrap_up_limit is not None else "complete",
         goal_coverage="unknown",
         convergence_confirmed=False,
         unknown_operation_refs=unknown_operation_refs,
@@ -1479,9 +1484,8 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_RESULT_SAVE_FAILED)
-    # 预算将尽收尾（``WrapUpAtLimits``）：成果可保存，但**未完成**——如实报
-    # ``partial``（下游按缺口处理），不得伪造成 ``complete``（R21）。
-    wrap_up_limit = wrapped_up_by(result.all_messages())
+    # 预算将尽收尾：成果已按 ``partial`` 如实落库，终态同样报 ``partial``（缺口
+    # 交由下游按未完成处理），不得伪造成 ``complete``（R21）。
     if wrap_up_limit is not None:
         logger.warning(
             "[LeafAgent] leaf wrapped up at budget limit %s (execution=%s node=%s)",

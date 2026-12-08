@@ -17,6 +17,7 @@ import pytest
 from pydantic_ai.messages import (
     FinalResultEvent,
     FunctionToolCallEvent,
+    FunctionToolResultEvent,
     ModelRequestAttempt,
     ModelResponse,
     ModelResponseOrigin,
@@ -26,6 +27,7 @@ from pydantic_ai.messages import (
     TextPart,
     TextPartDelta,
     ToolCallPart,
+    ToolReturnPart,
 )
 
 from services.agent_service.stream_events import (
@@ -183,6 +185,16 @@ class TestSdkStreamProjector:
             event.kind for event in projector.project(FunctionToolCallEvent(ToolCallPart(tool_name="web_search")))
         ] == ["tool_call"]
         assert projector.project(FunctionToolCallEvent(ToolCallPart(tool_name="leaf_report", tool_kind="output"))) == ()
+        # 结果帧同规则隔离：输出工具的返回不是用户可见的工具结果。
+        assert (
+            projector.project(
+                FunctionToolResultEvent(part=ToolReturnPart(tool_name="leaf_report", content="ok", tool_kind="output"))
+            )
+            == ()
+        )
+        visible = projector.project(FunctionToolResultEvent(part=ToolReturnPart(tool_name="web_search", content="ok")))
+        assert [event.kind for event in visible] == ["tool_result"]
+        assert visible[0].tool_name == "web_search"
 
 
 class TestStreamEventHandler:
