@@ -400,6 +400,7 @@ def _build_conversation_tab(
     on_cancel_rename: Callable[[], None],
     on_pin_session: Callable[[str], None],
     on_archive_session: Callable[[str], None],
+    on_send_draft: Callable[[str, int], None] | None = None,
     slices: Any | None = None,
 ) -> ft.Column:
     """对话 Tab（默认）：会话管理折叠 + 草稿 + 消息/进度 + 计划/直答 + 待处理决定。"""
@@ -431,7 +432,14 @@ def _build_conversation_tab(
         )
     ]
     if session_id is not None and state.session_draft_revision > 0:
-        rows.append(build_session_draft_card(state, session_id=session_id, on_load_draft=on_load_draft))
+        rows.append(
+            build_session_draft_card(
+                state,
+                session_id=session_id,
+                on_load_draft=on_load_draft,
+                on_send_draft=on_send_draft,
+            )
+        )
     rows.extend(build_messages_section(state, handlers=message_handlers))
     if slices is not None:
         rows.append(StreamSliceSection(slices.stream))
@@ -550,6 +558,7 @@ def _build_body(
     on_composer_mode: Callable[[str], None],
     on_send: Callable[[], None],
     on_start_plan: Callable[[], None],
+    on_send_draft: Callable[[str, int], None] | None = None,
     on_retry_delivery: Callable[[str], None] = _ignore_decision,
     on_toggle_mcp_scope: Callable[[str], None] = _ignore_text,
     on_select_model: Callable[[str], None] = _ignore_text,
@@ -742,6 +751,7 @@ def _build_body(
             on_question_draft_change=on_question_draft_change,
             on_load_draft=on_load_draft,
             on_start_plan=on_start_plan,
+            on_send_draft=on_send_draft,
             message_handlers=message_handlers,
             on_retry_delivery=on_retry_delivery,
             on_open_session=on_open_session,
@@ -833,6 +843,7 @@ def ResearchObserverPanel(
     on_select_execution: Callable[[str | None], None],
     on_load_artifact: Callable[[str, int, str, str], None],
     on_load_draft: Callable[[str, int], None],
+    on_send_draft: Callable[[str, int], None] | None = None,
     on_composer_text: Callable[[str], None] = _ignore_text,
     on_composer_mode: Callable[[str], None] = _ignore_mode,
     on_send: Callable[[], None] = _ignore_click,
@@ -927,6 +938,7 @@ def ResearchObserverPanel(
         on_composer_mode=on_composer_mode,
         on_send=on_send,
         on_start_plan=on_start_plan,
+        on_send_draft=on_send_draft,
         on_retry_delivery=on_retry_delivery,
         on_toggle_mcp_scope=on_toggle_mcp_scope,
         on_select_model=on_select_model,

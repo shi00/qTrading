@@ -255,6 +255,11 @@ class ResearchObserverFacadeRouter:
     async def send_first_question(self) -> None:
         await self.composer.send_first_question()
 
+    async def prepare_draft_send(self, session_id: str, draft_revision: int) -> None:
+        """把会话草稿载入发送区（正文/模式/冻结资料引用）；不发送。"""
+
+        await self.composer.prepare_draft_send(session_id, draft_revision)
+
     async def start_confirmed_plan(self) -> None:
         await self.composer.start_confirmed_plan()
 

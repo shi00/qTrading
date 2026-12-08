@@ -627,8 +627,13 @@ def build_session_draft_card(
     *,
     session_id: str,
     on_load_draft: Callable[[str, int], None],
+    on_send_draft: Callable[[str, int], None] | None = None,
 ) -> ft.Control:
-    """会话草稿只读卡（R2-I23）：读取入口绑定本卡会话/稿版；不发送、不建研究。"""
+    """会话草稿只读卡（R2-I23）：读取入口绑定本卡会话/稿版；不发送、不建研究。
+
+    ``on_send_draft`` 提供时额外渲染「编辑并发送这份草稿」：只把草稿正文/模式/
+    已冻结资料引用载入发送区，真正受理仍由用户点发送（本卡自身不外发）。
+    """
 
     revision = state.session_draft_revision
     header: list[ft.Control] = [
@@ -663,6 +668,21 @@ def build_session_draft_card(
     draft = state.session_draft
     if draft is not None:
         rows.extend(_draft_detail_rows(draft))
+    if (
+        on_send_draft is not None
+        and draft is not None
+        and draft.text is not None
+        and not (draft.cleaned or draft.transferred or draft.is_empty)
+        and not state.draft_pending
+    ):
+        rows.append(
+            ft.TextButton(
+                key="agent_research_draft_edit_send",
+                content=ft.Text(I18n.get("agent_research_draft_edit_send"), size=AppStyles.FONT_SIZE_CAPTION),
+                icon=ft.Icons.EDIT_NOTE,
+                on_click=lambda _e, sid=session_id, rev=revision: on_send_draft(sid, rev),
+            )
+        )
     return ft.Container(
         content=ft.Column(rows, spacing=AppStyles.SPACING_XS),
         padding=AppStyles.SPACING_SM,

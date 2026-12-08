@@ -427,6 +427,7 @@ def _render_panel(
         on_select_execution=cbs.get("on_select_execution", lambda *_a: None),
         on_load_artifact=cbs.get("on_load_artifact", lambda *_a: None),
         on_load_draft=cbs.get("on_load_draft", lambda *_a: None),
+        on_send_draft=cbs.get("on_send_draft"),
     )
     run_mount_effects(component)
     result = render_once(component)
@@ -1332,6 +1333,34 @@ class TestObservationPanelHonestBranches:
         assert loaded == [("s-1", 3)]
         # 尚未读回载荷：不渲染草稿详情（不伪造空正文）
         self._assert_text_absent(panel, "agent_research_draft_none")
+
+    def test_session_draft_send_button_binds_card_identity(self, monkeypatch) -> None:
+        sent: list[tuple[str, int]] = []
+        panel = _render_panel(
+            self._state(session_draft_revision=3, session_draft=self._draft(text="正文")),
+            monkeypatch=monkeypatch,
+            callbacks={"on_send_draft": lambda session_id, revision: sent.append((session_id, revision))},
+        )
+
+        button = _find_button(panel, "agent_research_draft_edit_send")
+        _invoke(button.on_click, MagicMock())
+
+        # 载入发送区必须绑定本卡渲染时的会话/稿版，真正发送仍由用户点发送。
+        assert sent == [("s-1", 3)]
+
+    def test_session_draft_send_button_hidden_for_unusable_draft(self, monkeypatch) -> None:
+        panel = _render_panel(
+            self._state(session_draft_revision=3, session_draft=self._draft(text=None, cleaned=True)),
+            monkeypatch=monkeypatch,
+            callbacks={"on_send_draft": lambda session_id, revision: None},
+        )
+
+        labels = [
+            control.content.value
+            for control in _iter_controls(panel)
+            if isinstance(control, ft.TextButton) and isinstance(control.content, ft.Text)
+        ]
+        assert "agent_research_draft_edit_send" not in labels
 
     def test_session_draft_error_code_is_shown(self, monkeypatch) -> None:
         panel = _render_panel(

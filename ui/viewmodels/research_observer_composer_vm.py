@@ -71,6 +71,37 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
         if mode in COMPOSER_MODES:
             self._set_state(composer_mode=mode)
 
+    async def prepare_draft_send(self, session_id: str, draft_revision: int) -> None:
+        """把会话草稿载入发送区（正文/模式/已冻结资料引用）；不发送、不派发。
+
+        读取失败/稿版不符/已清理/已转移/空稿一律如实报 key，不把空正文或旧资料
+        当作可发送内容（R21）；载入后用户点「发送」才真正受理。
+        """
+
+        if self._state.composer_pending:
+            return
+        await self._shell.load_draft(session_id, draft_revision)
+        draft = self._shell.state.session_draft
+        if (
+            draft is None
+            or draft.draft_revision != draft_revision
+            or draft.session_id != session_id
+            or draft.cleaned
+            or draft.transferred
+            or draft.is_empty
+            or draft.text is None
+        ):
+            self._set_state(composer_error_key="agent_research_draft_send_unavailable")
+            return
+        mode = draft.mode if draft.mode in COMPOSER_MODES else self._state.composer_mode
+        self._set_state(
+            composer_text=draft.text,
+            composer_mode=mode,
+            composer_source_refs=draft.source_refs,
+            composer_source_draft_revision=draft.draft_revision,
+            composer_error_key=None,
+        )
+
     # -- 研究资料：添加资料 / 已读未读 / 限额 / 并入或转移 ----------
 
     def attach_materials(self, candidates: Sequence[MaterialCandidate]) -> None:
@@ -709,6 +740,12 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
         if self._state.materials:
             self._set_state(composer_error_key=MATERIALS_CONSENT_REQUIRED_KEY)
             return
+        source_refs = self._state.composer_source_refs
+        prepared_revision = self._state.composer_source_draft_revision
+        if prepared_revision is not None and prepared_revision != self._shell.state.session_draft_revision:
+            # 载入草稿后稿版已被推进：旧资料范围不再代表当前草稿，拒绝静默沿用。
+            self._set_state(composer_error_key="agent_research_draft_send_stale")
+            return
         self._track_inflight_cancellable()
         # 先置 pending 再等待授权读取：避免两个并发首问在读取窗口内重复受理（重入保护）。
         self._set_state(
@@ -759,6 +796,7 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
                 mcp_selection=selection,
                 deep_review=self._state.deep_review_enabled,
                 model_connection_id=preferred,
+                source_refs=source_refs,
             )
         except asyncio.CancelledError:
             self._set_state(composer_pending=False)
@@ -774,6 +812,9 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
         changes: dict[str, Any] = {
             "composer_pending": False,
             "composer_text": "",
+            # 草稿资料已随受理冻结：发送区不再保留，避免下一问沿用旧资料范围。
+            "composer_source_refs": (),
+            "composer_source_draft_revision": None,
             # 选择随首问冻结（同会话内展示冻结值，不被后续点选静默改写）。
             "model_selection_frozen": self._state.model_selection,
             "role_selection_frozen": self._state.role_selection,

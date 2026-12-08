@@ -1278,6 +1278,12 @@ def AgentDrawersHost(
         if page is not None and research_vm.state.available:
             page.run_task(research_vm.load_draft, session_id, draft_revision)
 
+    def _send_draft(session_id: str, draft_revision: int) -> None:
+        """把草稿载入发送区（正文/模式/冻结资料引用）；真正发送仍由用户点发送。"""
+        page = _get_page()
+        if page is not None and research_vm.state.available:
+            page.run_task(research_vm.prepare_draft_send, session_id, draft_revision)
+
     def _send_first_question() -> None:
         """首问发送（异步调度；事件处理器内不做同步 IO，R16）。"""
 
@@ -1625,6 +1631,7 @@ def AgentDrawersHost(
                 on_select_execution=_select_execution,
                 on_load_artifact=_load_artifact,
                 on_load_draft=_load_draft,
+                on_send_draft=_send_draft,
                 on_toggle_artifact_selection=research_vm.toggle_artifact_selection,
                 on_select_all_artifacts=research_vm.select_all_artifacts,
                 on_clear_artifact_selection=research_vm.clear_artifact_selection,
