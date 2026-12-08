@@ -86,6 +86,7 @@ from services.agent_service.leaf_agent import (
     build_leaf_ask_user,
     run_leaf_agent,
 )
+from services.agent_service.leaf_output import LeafEvidenceCitation, LeafResearchReport, build_leaf_output_type
 from services.agent_service.leaf_runtime import LeafModelBinding
 from services.agent_service.model import GatewayModel
 from services.agent_service.roles import RoleCatalogService, RoleCatalogStore
@@ -195,6 +196,8 @@ class _Artifact:
         self.body_available = True
         self.body_text = "前置成果正文"
         self.summary = "前置摘要"
+        self.result_payload: str | None = None
+        self.next_cursor: str | None = None
         for key, value in overrides.items():
             setattr(self, key, value)
 
@@ -307,7 +310,7 @@ class _FakeStream:
 
 class _FakeAgent:
     instances: list[_FakeAgent] = []
-    output: str = "研究结论"
+    output: Any = None
     outputs: list[Any] | None = None
     messages: list[Any] = [ModelResponse([], model_name="provider-model-1")]
     error: Exception | None = None
@@ -358,10 +361,22 @@ class _FakeAgent:
         return _RunResult(output=output, messages=list(type(self).messages))
 
 
+def _report(**overrides: object) -> LeafResearchReport:
+    """叶强类型成果默认样例（正文/摘要非空，供成功路径复用）。"""
+
+    values: dict[str, object] = {
+        "summary": "研究结论摘要",
+        "key_points": ["要点一"],
+        "body_markdown": "研究结论",
+    }
+    values.update(overrides)
+    return LeafResearchReport.model_validate(values)
+
+
 @pytest.fixture(autouse=True)
 def _fake_agent(monkeypatch: pytest.MonkeyPatch) -> type[_FakeAgent]:
     _FakeAgent.instances = []
-    _FakeAgent.output = "研究结论"
+    _FakeAgent.output = _report()
     _FakeAgent.outputs = None
     _FakeAgent.messages = [ModelResponse([], model_name="provider-model-1")]
     _FakeAgent.error = None
@@ -403,19 +418,61 @@ class TestRunLeafAgentSuccess:
         assert draft.actual_model_ref == "provider-model-1"
         assert draft.result_kind == "explanation"
         assert draft.body_text == "研究结论"
+        assert draft.summary == "研究结论摘要"
+        assert draft.key_points == ("要点一",)
         assert draft.execution_state == "complete"
-        assert draft.goal_coverage == "unknown"
+        assert draft.goal_coverage == "partial"
         assert draft.convergence_confirmed is False
         assert draft.verification_state == "unverified"
         assert draft.source_available_state == "unknown"
         agent = _fake_agent.instances[0]
         assert agent.kwargs["defer_model_check"] is True
-        assert agent.kwargs["retries"] == 0
+        assert agent.kwargs["retries"] == 1
+        assert agent.kwargs["output_type"] == build_leaf_output_type(_binding().profile)
         assert agent.kwargs["tools"] == ()
         assert agent.kwargs["name"] == "qtrading_research"
         assert "saved-analyst-prompt" in agent.kwargs["instructions"]
         assert "analyst" in agent.kwargs["instructions"]
         assert agent.deps.session_id == "session-1"
+
+    async def test_typed_report_fields_are_saved_verbatim(self, _fake_agent: type[_FakeAgent]) -> None:
+        """A-3：强类型成果字段如实落库（摘要/要点/结构化行/证据/缺口/局限）。"""
+
+        _fake_agent.output = _report(
+            summary="核心结论",
+            key_points=["要点一", "要点二"],
+            body_markdown="完整正文",
+            object_rows=[{"ts_code": "600000.SH", "score": 1.5, "note": None}],
+            citations=[
+                LeafEvidenceCitation(source_id="src-1", excerpt="原文一"),
+                LeafEvidenceCitation(source_id="src-2", excerpt="原文二"),
+                LeafEvidenceCitation(source_id="src-1", excerpt="重复来源"),
+            ],
+            missing_fields=["缺失项"],
+            limitations=["局限项"],
+            goal_met="full",
+        )
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "complete"
+        draft = dao.drafts[0]
+        assert draft.summary == "核心结论"
+        assert draft.key_points == ("要点一", "要点二")
+        assert draft.body_text == "完整正文"
+        assert [json.loads(row) for row in draft.object_rows] == [{"ts_code": "600000.SH", "score": 1.5, "note": None}]
+        assert draft.evidence_links == ("src-1", "src-2")
+        assert draft.missing_fields == ("缺失项",)
+        assert draft.limitations == ("局限项",)
+        assert draft.goal_coverage == "full"
+
+    async def test_unsupported_tool_calling_profile_uses_prompted_output(self, _fake_agent: type[_FakeAgent]) -> None:
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+
+        await run_leaf_agent(_model(), _context(), binding, dao=_Dao())
+
+        assert _fake_agent.instances[0].kwargs["output_type"] == build_leaf_output_type({"supports_tools": False})
 
     async def test_instructions_use_saved_role_prompt_default_plus_append(self, _fake_agent: type[_FakeAgent]) -> None:
         dao = _Dao()
@@ -729,6 +786,54 @@ class TestRunLeafAgentSuccess:
         assert prompt is not None
         assert "前置摘要" in prompt
 
+    async def test_predecessor_prefers_summary_and_key_points(self, _fake_agent: type[_FakeAgent]) -> None:
+        """A-3：下游优先拿到上游 ``summary`` + ``key_points``（多步 DAG 不断链）。"""
+
+        payload = json_doc(
+            {
+                "output": {
+                    "summary": "上游摘要",
+                    "key_points": ["上游要点一", "上游要点二"],
+                }
+            }
+        )
+        dao = _Dao(artifacts={"art-pre": _Artifact(result_payload=payload, summary="上游摘要")})
+
+        await run_leaf_agent(
+            _model(),
+            _context(predecessor_artifacts=(("a", "art-pre@1"),)),
+            _binding(),
+            dao=dao,
+        )
+
+        prompt = _fake_agent.instances[0].prompt
+        assert prompt is not None
+        assert "上游摘要" in prompt
+        assert "上游要点一" in prompt
+        assert "上游要点二" in prompt
+        assert "前置成果正文" not in prompt
+
+    async def test_legacy_predecessor_without_summary_falls_back_to_truncated_body(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """旧成果无 summary/key_points：有界回退正文前 1500 字并显式标注截断（R21）。"""
+
+        body = "旧" * 2000
+        dao = _Dao(artifacts={"art-pre": _Artifact(summary=None, result_payload=None, body_text=body)})
+
+        await run_leaf_agent(
+            _model(),
+            _context(predecessor_artifacts=(("a", "art-pre@1"),)),
+            _binding(),
+            dao=dao,
+        )
+
+        prompt = _fake_agent.instances[0].prompt
+        assert prompt is not None
+        assert "旧" * 1500 in prompt
+        assert "旧" * 1501 not in prompt
+        assert "截断" in prompt
+
 
 class TestRunLeafAgentFailures:
     async def test_missing_input_digest_fails_before_facts_and_save(self, _fake_agent: type[_FakeAgent]) -> None:
@@ -753,13 +858,24 @@ class TestRunLeafAgentFailures:
         assert _fake_agent.instances == []
 
     async def test_empty_output_fails_without_save(self, _fake_agent: type[_FakeAgent]) -> None:
-        _fake_agent.output = "   "
+        _fake_agent.output = _report(summary="", key_points=[], body_markdown="   ")
         dao = _Dao()
 
         outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
 
         assert outcome.state == "failed"
         assert outcome.error_code == LEAF_EMPTY_RESULT
+        assert dao.drafts == []
+
+    async def test_non_report_output_fails_as_protocol_error(self, _fake_agent: type[_FakeAgent]) -> None:
+        # 强类型输出不可得时不得把裸文本冒充成果（R21）。
+        _fake_agent.output = "裸文本"
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_MODEL_PROTOCOL_FAILED
         assert dao.drafts == []
 
     async def test_missing_actual_model_name_fails_without_save(self, _fake_agent: type[_FakeAgent]) -> None:

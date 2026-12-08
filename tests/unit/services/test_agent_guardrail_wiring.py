@@ -94,6 +94,42 @@ class TestOutputGuardrail:
 
         assert result.action == "allow"
 
+    def test_structured_report_strings_are_cleaned_recursively(self) -> None:
+        from services.agent_service.leaf_output import LeafEvidenceCitation, LeafResearchReport
+
+        report = LeafResearchReport(
+            summary=f"结论{_ZWSP}正常",
+            key_points=[f"要点{_BIDI_OVERRIDE}"],
+            body_markdown=f"正文{_ZWSP}\n第二段",
+            object_rows=[{"ts_code": f"600000{_ZWSP}.SH", "score": 1.5, "note": None}],
+            citations=[LeafEvidenceCitation(source_id=f"src-1{_ZWSP}", excerpt=f"原文{_BIDI_OVERRIDE}")],
+            missing_fields=[f"缺失字段{_ZWSP}"],
+            limitations=[f"局限{_BIDI_OVERRIDE}"],
+        )
+
+        result = cast(GuardrailResult, self._guard()(report))
+
+        assert result.action == "replace"
+        cleaned = result.replacement
+        assert isinstance(cleaned, LeafResearchReport)
+        assert cleaned.summary == "结论正常"
+        assert cleaned.key_points == ["要点"]
+        assert cleaned.body_markdown == "正文\n第二段"
+        assert cleaned.object_rows == [{"ts_code": "600000.SH", "score": 1.5, "note": None}]
+        assert cleaned.citations == [LeafEvidenceCitation(source_id="src-1", excerpt="原文")]
+        assert cleaned.missing_fields == ["缺失字段"]
+        assert cleaned.limitations == ["局限"]
+        assert report.summary != cleaned.summary
+
+    def test_clean_structured_report_passes_unchanged(self) -> None:
+        from services.agent_service.leaf_output import LeafResearchReport
+
+        report = LeafResearchReport(summary="结论", key_points=["要点"], body_markdown="正文")
+
+        result = cast(GuardrailResult, self._guard()(report))
+
+        assert result.action == "allow"
+
 
 class TestArtifactScannerBuilder:
     def test_returns_native_scanner(self) -> None:

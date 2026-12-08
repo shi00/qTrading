@@ -59,11 +59,13 @@ from core.agent_types import (
     SaveLeafQuestionDecisionRequest,
     decode_json_doc,
     is_digest,
+    json_doc,
 )
 from core.model_management_types import ModelTurnProtocolError
 from services.agent_service.capability_wiring import build_leaf_request_capabilities, resolve_leaf_thinking_policy
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
 from services.agent_service.guardrail_wiring import build_leaf_guardrails
+from services.agent_service.leaf_output import LeafResearchReport, build_leaf_output_type, goal_coverage_for
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
     LeafAgentRunner,
@@ -708,6 +710,9 @@ async def _read_predecessor_artifacts(
 
     任一前置不可读、跨执行/轮次/会话、输入版不一致或正文不可用即抛错——叶零
     外发（不以后继无前置成果的猜测继续，R21）。返回 ``(引用表, 摘要表)``。
+
+    交接优先级（A-3）：``summary`` + 载荷 ``key_points``；两者都缺失的存量旧成果
+    有界回退正文前 :data:`PREDECESSOR_BODY_FALLBACK_CHARS` 字并显式标注截断。
     """
 
     refs: list[str] = []
@@ -732,9 +737,53 @@ async def _read_predecessor_artifacts(
         ):
             raise ValueError(f"predecessor artifact unavailable for node {node_id}")
         refs.append(artifact_ref)
-        if read.summary:
-            summaries.append(f"[{node_id}] {read.summary}")
+        summaries.extend(_predecessor_summary_lines(node_id, read))
     return tuple(refs), tuple(summaries)
+
+
+#: 旧成果（无 ``summary`` / ``key_points``）正文回退上限：有界，且须标注截断。
+PREDECESSOR_BODY_FALLBACK_CHARS: Final[int] = 1500
+
+
+def _predecessor_key_points(result_payload: object) -> tuple[str, ...]:
+    """从成果载荷 ``output.key_points`` 取上游要点（坏载荷按无要点处理，不臆造）。"""
+
+    if not isinstance(result_payload, str):
+        return ()
+    try:
+        payload = decode_json_doc(result_payload)
+    except ValueError:
+        return ()
+    if not isinstance(payload, dict):
+        return ()
+    output = payload.get("output")
+    if not isinstance(output, dict):
+        return ()
+    raw = output.get("key_points")
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in raw if isinstance(item, str) and item)
+
+
+def _predecessor_summary_lines(node_id: str, read: Any) -> tuple[str, ...]:
+    """单个前置成果的交接文本：摘要 + 要点，旧成果有界回退正文（标注截断）。"""
+
+    lines: list[str] = []
+    summary = getattr(read, "summary", None)
+    if isinstance(summary, str) and summary:
+        lines.append(f"[{node_id}] {summary}")
+    key_points = _predecessor_key_points(getattr(read, "result_payload", None))
+    if key_points:
+        lines.append(f"[{node_id}] 关键要点：" + "；".join(key_points))
+    if lines:
+        return tuple(lines)
+    body = getattr(read, "body_text", None)
+    if not isinstance(body, str):
+        body = ""
+    excerpt = body[:PREDECESSOR_BODY_FALLBACK_CHARS]
+    truncated = len(body) > PREDECESSOR_BODY_FALLBACK_CHARS or getattr(read, "next_cursor", None) is not None
+    suffix = f"（正文已截断，仅前 {PREDECESSOR_BODY_FALLBACK_CHARS} 字）" if truncated else ""
+    return (f"[{node_id}] {excerpt}{suffix}",)
 
 
 def _actual_model_ref(result: Any) -> str | None:
@@ -1274,9 +1323,9 @@ async def run_leaf_agent(
             model,
             name=LEAF_AGENT_NAME,
             deps_type=LeafAgentDeps,
-            output_type=str,
+            output_type=build_leaf_output_type(binding.profile),
             defer_model_check=True,
-            retries=0,
+            retries=1,
             instructions=_leaf_instructions(context, role_prompt),
             tools=tools,
             capabilities=capabilities,
@@ -1378,10 +1427,22 @@ async def run_leaf_agent(
         if skill_session is not None:
             await skill_session.aclose()
 
-    text = result.output if isinstance(result.output, str) else ""
-    if not text.strip():
+    text = ""
+    report: LeafResearchReport | None = None
+    if isinstance(result.output, LeafResearchReport):
+        report = result.output
+        text = report.body_markdown
+    if report is None:
+        # 强类型输出不可得：不把裸文本 / 其它对象冒充成果（R21）。
         logger.warning(
-            "[LeafAgent] empty final text, leaf fails without save (execution=%s node=%s)",
+            "[LeafAgent] typed research report unavailable, leaf fails without save (execution=%s node=%s)",
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_MODEL_PROTOCOL_FAILED)
+    if not (text.strip() or report.summary.strip() or report.key_points):
+        logger.warning(
+            "[LeafAgent] empty final report, leaf fails without save (execution=%s node=%s)",
             context.execution_id,
             context.node.node_id,
         )
@@ -1408,6 +1469,19 @@ async def run_leaf_agent(
     # （R21）。只看本回合新消息，避免历史里的收尾帧污染后续回合。
     wrap_up_limit = wrapped_up_by(result.new_messages())
 
+    try:
+        object_rows = tuple(json_doc(row, allow_finite_floats=True) for row in report.object_rows)
+    except ValueError:
+        # 结构化行不符合规范 JSON（如非有限数）：强类型输出事实不成立，零保存。
+        logger.warning(
+            "[LeafAgent] report object_rows are not canonical JSON, leaf fails without save (execution=%s node=%s)",
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_MODEL_PROTOCOL_FAILED)
+    # 证据引用 → 证据链接：来源身份去重保序；引用原文由正文承载（不重复存）。
+    evidence_links = tuple(dict.fromkeys(citation.source_id for citation in report.citations if citation.source_id))
+
     draft = ResearchResultDraft(
         user_scope=facts.user_scope,
         session_id=facts.session_id,
@@ -1418,21 +1492,21 @@ async def run_leaf_agent(
         actual_input_digest=digest,
         actual_model_ref=model_ref,
         result_kind=result_kind,
-        summary=None,
-        key_points=(),
-        body_text=text,
+        summary=report.summary if report.summary.strip() else None,
+        key_points=tuple(item for item in report.key_points if item.strip()),
+        body_text=text if text.strip() else None,
         structured_fields=None,
-        object_rows=(),
-        evidence_links=(),
+        object_rows=object_rows,
+        evidence_links=evidence_links,
         source_available_state="unknown",
         coverage=None,
-        missing_fields=(),
+        missing_fields=tuple(item for item in report.missing_fields if item.strip()),
         failed_signal_dates=(),
         data_warnings=(),
-        limitations=(),
+        limitations=tuple(item for item in report.limitations if item.strip()),
         verification_state="unverified",
         execution_state="partial" if wrap_up_limit is not None else "complete",
-        goal_coverage="unknown",
+        goal_coverage=goal_coverage_for(report.goal_met),
         convergence_confirmed=False,
         unknown_operation_refs=unknown_operation_refs,
         ledger_refs=(),

@@ -29,6 +29,8 @@ from pydantic_ai_harness.guardrails import GuardrailResult, OutputGuardrail, Too
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.refine_output import RefineOutput
 
+from services.agent_service.leaf_output import LeafResearchReport
+
 __all__ = [
     "build_artifact_scanner",
     "build_deep_review",
@@ -88,14 +90,59 @@ def _tool_argument_guard(info: ToolCallInfo) -> GuardrailResult:
 
 
 def _output_guard(output: Any) -> GuardrailResult:
-    """L3：成果文本移除不可见 / 控制字符后再交付；非字符串输出原样放行。"""
+    """L3：成果文本移除不可见 / 控制字符后再交付；非字符串输出原样放行。
 
+    强类型成果（:class:`LeafResearchReport`）递归清理所有字符串字段（摘要、要点、
+    正文、结构化行、引用、缺口、局限），避免隐藏载荷随结构化成果持久化。
+    """
+
+    if isinstance(output, LeafResearchReport):
+        cleaned = _clean_leaf_report(output)
+        if cleaned == output:
+            return GuardrailResult.allow()
+        return GuardrailResult.replace(cleaned)
     if not isinstance(output, str):
         return GuardrailResult.allow()
     cleaned = strip_unsafe_characters(output)
     if cleaned == output:
         return GuardrailResult.allow()
     return GuardrailResult.replace(cleaned)
+
+
+def _clean_json_value(value: Any) -> Any:
+    """递归清理结构化行内的字符串值（数字 / 布尔 / None 原样保留）。"""
+
+    if isinstance(value, str):
+        return strip_unsafe_characters(value)
+    if isinstance(value, Mapping):
+        return {key: _clean_json_value(item) for key, item in value.items()}
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        return [_clean_json_value(item) for item in value]
+    return value
+
+
+def _clean_leaf_report(report: LeafResearchReport) -> LeafResearchReport:
+    """清理强类型成果的全部字符串字段（不重新校验，保持其余字段原样）。"""
+
+    return report.model_copy(
+        update={
+            "summary": strip_unsafe_characters(report.summary),
+            "key_points": [strip_unsafe_characters(item) for item in report.key_points],
+            "body_markdown": strip_unsafe_characters(report.body_markdown),
+            "object_rows": [_clean_json_value(row) for row in report.object_rows],
+            "citations": [
+                citation.model_copy(
+                    update={
+                        "source_id": strip_unsafe_characters(citation.source_id),
+                        "excerpt": strip_unsafe_characters(citation.excerpt),
+                    }
+                )
+                for citation in report.citations
+            ],
+            "missing_fields": [strip_unsafe_characters(item) for item in report.missing_fields],
+            "limitations": [strip_unsafe_characters(item) for item in report.limitations],
+        }
+    )
 
 
 def build_artifact_scanner() -> ArtifactScanner:
