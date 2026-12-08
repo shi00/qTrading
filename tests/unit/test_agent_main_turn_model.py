@@ -612,7 +612,7 @@ def test_build_agent_plan_narrows_write_plan_tool() -> None:
 
 _MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
     {
-        "CurrentTime",
+        "AnnounceCurrentTime",
         "RepairToolArguments",
         "ReportToolErrors",
         "DetectLoops",
@@ -706,6 +706,67 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
     assert usage_limits.tool_calls_limit == 20
     assert model_settings == {"timeout": timeout}
     assert timeout is not None and 0 < timeout <= 30
+
+
+def test_invoke_agent_rejects_plan_truncated_by_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """K-U02/R21：主回合计划被期限收尾截断时不得当作完整 PLANNED 返回。"""
+
+    import services.agent_service.main_turn_model as main_turn_model
+
+    class _Agent:
+        async def run(self, prompt: str, **_kwargs: Any) -> Any:
+            return SimpleNamespace(output="半截计划", new_messages=lambda: [object()])
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+    monkeypatch.setattr(main_turn_model, "wrapped_up_by", lambda _messages: "timeout")
+
+    async def _run() -> Any:
+        deadline = asyncio.get_running_loop().time() + 30
+        return await main_turn_model._invoke_agent(object(), request=_request(Mode.PLAN), deadline=deadline)
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        asyncio.run(_run())
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+    assert "timeout" in str(excinfo.value)
+
+
+def test_invoke_agent_keeps_plan_on_budget_wrap_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """K-U02：轮次/费用收尾是「先给最终答复」，计划完整性由计划确认校验，不误杀。"""
+
+    import services.agent_service.main_turn_model as main_turn_model
+
+    class _Agent:
+        async def run(self, prompt: str, **_kwargs: Any) -> Any:
+            return SimpleNamespace(output="完整计划", new_messages=lambda: [object()])
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+    monkeypatch.setattr(main_turn_model, "wrapped_up_by", lambda _messages: "request_limit")
+
+    async def _run() -> Any:
+        deadline = asyncio.get_running_loop().time() + 30
+        return await main_turn_model._invoke_agent(object(), request=_request(Mode.PLAN), deadline=deadline)
+
+    assert asyncio.run(_run()) == "完整计划"
+
+
+def test_invoke_agent_keeps_answer_when_wrapped_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """K-U02：非计划回合被期限收尾时保留已有答复（不制造硬失败）。"""
+
+    import services.agent_service.main_turn_model as main_turn_model
+
+    class _Agent:
+        async def run(self, prompt: str, **_kwargs: Any) -> Any:
+            return SimpleNamespace(output="阶段答复", new_messages=lambda: [object()])
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+    monkeypatch.setattr(main_turn_model, "wrapped_up_by", lambda _messages: "timeout")
+
+    async def _run() -> Any:
+        deadline = asyncio.get_running_loop().time() + 30
+        return await main_turn_model._invoke_agent(object(), request=_request(), deadline=deadline)
+
+    assert asyncio.run(_run()) == "阶段答复"
 
 
 def test_invoke_agent_passes_event_stream_handler_when_on_event(monkeypatch: pytest.MonkeyPatch) -> None:

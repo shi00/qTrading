@@ -261,6 +261,7 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
             stream_compaction_kind=None,
             stream_compaction_reason=None,
             stream_compaction_messages_before=None,
+            stream_compaction_messages_after=None,
             **self._progress_changes(streaming=False),
         )
 
@@ -334,6 +335,7 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
 
         loop = asyncio.get_running_loop()
         buffer: list[str] = []
+        thinking_buffer: list[str] = []
         tool_name: str | None = None
         tool_changed = False
         flush_handle: asyncio.TimerHandle | None = None
@@ -346,6 +348,8 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                 return
             text = "".join(buffer)
             buffer.clear()
+            thinking = "".join(thinking_buffer)
+            thinking_buffer.clear()
             pending_tool = tool_name
             should_update_tool = tool_changed
             tool_changed = False
@@ -360,6 +364,9 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                         )
                     )
                 )
+            if thinking:
+                # 思考摘要与正文一样走批合并：每 token 同步重绘会 O(N²) 拼接并卡死 UI。
+                changes["stream_thinking_summary"] = self._state.stream_thinking_summary + thinking
             if should_update_tool and pending_tool != self._state.stream_tool_name:
                 changes["stream_tool_name"] = pending_tool
             if changes:
@@ -395,6 +402,7 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                         flush_handle.cancel()
                         flush_handle = None
                     buffer.clear()
+                    thinking_buffer.clear()
                     tool_name = None
                     tool_changed = False
                     self.reset_stream()
@@ -407,7 +415,8 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                     delta = getattr(event, "text_delta", None)
                     if isinstance(delta, str) and delta:
                         # 只并入临时折叠区；不入 stream_fragments/历史/导出（E4）。
-                        self._set_state(stream_thinking_summary=self._state.stream_thinking_summary + delta)
+                        # 与其他分片一并走 50ms 批合并，避免逐 token 同步重绘。
+                        thinking_buffer.append(delta)
                 elif kind == "tool_call":
                     name = getattr(event, "tool_name", None)
                     if isinstance(name, str) and name:
@@ -424,18 +433,23 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                             stream_compaction_kind=None,
                             stream_compaction_reason=None,
                             stream_compaction_messages_before=None,
+                            stream_compaction_messages_after=None,
                         )
                 elif kind in ("compaction_start", "compaction_end"):
                     reason = getattr(event, "compaction_reason", None)
                     messages_before = getattr(event, "messages_before", None)
+                    messages_after = getattr(event, "messages_after", None)
                     self._set_state(
                         stream_compaction_kind=kind,
                         stream_compaction_reason=reason if isinstance(reason, str) else None,
                         stream_compaction_messages_before=messages_before
                         if isinstance(messages_before, int) and not isinstance(messages_before, bool)
                         else None,
+                        stream_compaction_messages_after=messages_after
+                        if isinstance(messages_after, int) and not isinstance(messages_after, bool)
+                        else None,
                     )
-                if (buffer or tool_changed) and flush_handle is None:
+                if (buffer or thinking_buffer or tool_changed) and flush_handle is None:
                     flush_handle = loop.call_later(_STREAM_FLUSH_SECONDS, _flush)
         except asyncio.CancelledError:
             cancelled = True

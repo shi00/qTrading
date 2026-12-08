@@ -77,7 +77,7 @@ hiddenimports = [
     "apscheduler.triggers.cron",
     "apscheduler.triggers.interval",
     "llama_cpp",
-    # Agent 运行时栈（pydantic-ai 2.77.0 / harness 0.77.0）：harness 的
+    # Agent 运行时栈（pydantic-ai 2.79.0 / harness 0.79.0）：harness 的
     # ``_LAZY_EXPORTS`` 与各能力子包按需动态导入，PyInstaller 静态分析无法发现。
     "pydantic_ai",
     "pydantic_ai.models",
@@ -98,7 +98,7 @@ hiddenimports = [
     "pydantic_ai_harness.wrap_up_at_limits",
     "pydantic_ai_harness.report_tool_errors",
     "pydantic_ai_harness.report_remaining_budget",
-    "pydantic_ai_harness.current_time",
+    "pydantic_ai_harness.announce_current_time",
     "pydantic_ai_harness.label_cross_model_history",
     "pydantic_ai_harness.permissions",
     "pydantic_ai_harness.guardrails",

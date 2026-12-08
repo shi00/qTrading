@@ -1582,6 +1582,21 @@ def test_compaction_notice_finished_and_absent() -> None:
     assert control.value == I18n.get("agent_research_compaction_finished_fmt").format(messages="3")
 
 
+def test_compaction_notice_finished_shows_before_after_counts() -> None:
+    """K-S01/0.79：压缩结束同时给出前后条数，展示「12 → 8」。"""
+
+    control = build_compaction_notice(
+        ResearchObserverState(
+            stream_compaction_kind="compaction_end",
+            stream_compaction_messages_before=12,
+            stream_compaction_messages_after=8,
+        )
+    )
+
+    assert isinstance(control, ft.Text)
+    assert control.value == I18n.get("agent_research_compaction_finished_fmt").format(messages="12 → 8")
+
+
 def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
     toggled: list[bool] = []
     state = ResearchObserverState(

@@ -23,13 +23,12 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import shutil
 import sys
 import tempfile
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, cast
@@ -39,24 +38,12 @@ from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
+    ModelFeatureUnsupportedError,
     ModelRequestRejectedError,
     OutputTokenLimitExceeded,
     RunTimedOut,
 )
-from pydantic_ai.messages import (
-    CompactionEndEvent,
-    CompactionStartEvent,
-    FinalResultEvent,
-    FunctionToolCallEvent,
-    ModelResponse,
-    ModelResponseOrigin,
-    PartDeltaEvent,
-    PartStartEvent,
-    TextPart,
-    TextPartDelta,
-    ThinkingPart,
-    ThinkingPartDelta,
-)
+from pydantic_ai.messages import ModelResponse
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
@@ -89,6 +76,7 @@ from services.agent_service.leaf_runtime import (
 )
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
 from services.agent_service.roles import RoleCatalogService
+from services.agent_service.stream_events import SessionStreamEvent, build_sdk_event_stream_handler
 from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS, ToolRunScope, ToolRuntimeFactory
 from services.agent_service.workflows import NodeOutcome
 from utils.config.llm import (
@@ -109,6 +97,7 @@ __all__ = [
     "LEAF_EMPTY_RESULT",
     "LEAF_INPUT_DIGEST_MISSING",
     "LEAF_MODEL_FAILED",
+    "LEAF_MODEL_FEATURE_UNSUPPORTED",
     "LEAF_MODEL_PROTOCOL_FAILED",
     "LEAF_MODEL_REFUSED",
     "LEAF_MODEL_REF_UNAVAILABLE",
@@ -185,6 +174,8 @@ LEAF_MODEL_PROTOCOL_FAILED: Final[str] = "leaf_model_protocol_failed"
 LEAF_MODEL_TRUNCATED: Final[str] = "leaf_model_truncated"
 #: 请求被提供方拒绝（非内容拒绝，如上下文超窗未能在本轮压缩挽救）。
 LEAF_MODEL_REQUEST_REJECTED: Final[str] = "leaf_model_request_rejected"
+#: 冻结连接/模型不支持请求所需特性（如 native 结构化输出），请求未外发（2.78.0 #14983）。
+LEAF_MODEL_FEATURE_UNSUPPORTED: Final[str] = "leaf_model_feature_unsupported"
 #: 提供方确定内容拒绝（完成的模型回合，Executor 已 halt 且保住用量）：与协议 /
 #: 普通模型失败分类不同，不保存成果；拒绝原文不进入终态 / 日志（R9/R21）。
 LEAF_MODEL_REFUSED: Final[str] = "leaf_model_refused"
@@ -205,6 +196,7 @@ LeafStreamEventKind = Literal[
     "text_delta",
     "thinking_summary",
     "tool_call",
+    "tool_result",
     "compaction_start",
     "compaction_end",
     "finish",
@@ -226,9 +218,10 @@ class LeafStreamEvent:
     sequence: int
     text_delta: str | None = None
     tool_name: str | None = None
-    #: 压缩事件：原因码 + 压缩前消息数（缺失为 None，不填 0 冒充已知）。
+    #: 压缩事件：原因码 + 压缩前/后消息数（缺失为 None，不填 0 冒充已知）。
     compaction_reason: str | None = None
     messages_before: int | None = None
+    messages_after: int | None = None
     tokens_before: int | None = None
     session_id: str | None = None
     execution_id: str | None = None
@@ -785,41 +778,6 @@ def _authorized_connection_id(binding: LeafModelBinding) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
-def _leaf_stream_event(event: Any, sequence: int) -> LeafStreamEvent | None:
-    """SDK 流事件 → 受治理公开事件；未列入展示面的事件一律不透出。"""
-
-    if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
-        return LeafStreamEvent(kind="text_delta", sequence=sequence, text_delta=event.part.content)
-    if isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
-        return LeafStreamEvent(kind="text_delta", sequence=sequence, text_delta=event.delta.content_delta)
-    if isinstance(event, PartStartEvent) and isinstance(event.part, ThinkingPart):
-        return LeafStreamEvent(kind="thinking_summary", sequence=sequence, text_delta=event.part.content)
-    if isinstance(event, PartDeltaEvent) and isinstance(event.delta, ThinkingPartDelta):
-        return LeafStreamEvent(kind="thinking_summary", sequence=sequence, text_delta=event.delta.content_delta)
-    if isinstance(event, FunctionToolCallEvent):
-        return LeafStreamEvent(kind="tool_call", sequence=sequence, tool_name=event.part.tool_name)
-    if isinstance(event, CompactionStartEvent):
-        return LeafStreamEvent(
-            kind="compaction_start",
-            sequence=sequence,
-            compaction_reason=str(event.reason),
-            messages_before=event.messages_before,
-            tokens_before=event.tokens_before,
-        )
-    if isinstance(event, CompactionEndEvent):
-        record = event.record
-        return LeafStreamEvent(
-            kind="compaction_end",
-            sequence=sequence,
-            compaction_reason=str(record.reason),
-            messages_before=record.messages_before,
-            tokens_before=event.tokens_before,
-        )
-    if isinstance(event, FinalResultEvent):
-        return LeafStreamEvent(kind="finish", sequence=sequence)
-    return None
-
-
 def _event_stream_handler(
     on_event: LeafEventHandler,
     *,
@@ -827,75 +785,37 @@ def _event_stream_handler(
     execution_id: str,
     node_id: str,
 ) -> EventStreamHandler[LeafAgentDeps]:
-    """公开事件回调装配：回调异常隔离（记录类型名后继续），取消照常传播（R2）。
+    """公开事件回调装配：与主回合共用 ``SdkStreamProjector``（单一映射事实源）。
 
-    回调只具观察语义：失败不得改变模型回合与成果事实；可等待返回值按背压 await。
-    ``2.77.0`` ``ModelResponseOrigin``（#14402）：被重试取代的旧 attempt 分片不再
-    透出（避免同一回合的旧文本与新文本混排），按 ``origin.supersedes`` 判定；
-    同一步骤的新 attempt 首次出现时先发 ``reset``，消费方据此清空旧分片。
+    回调只具观察语义：失败不得改变模型回合与成果事实；异常隔离与
+    ``CancelledError`` 传播由共享处理器承担（R2）。被重试取代的旧 attempt 分片
+    丢弃、新 attempt 首帧发 ``reset``、输出工具（``tool_kind='output'``）与普通
+    工具隔离、压缩前后条数，均复用共享投影规则，不再在本模块重复实现。
     事件同时携带会话/执行/节点路由事实（仅展示，不参与执行与结算）。
     """
 
     sequence = 0
-    latest_origins: dict[tuple[str, int], ModelResponseOrigin] = {}
 
-    async def _handler(_run_context: Any, stream: Any) -> None:
+    def _route(event: SessionStreamEvent) -> object:
         nonlocal sequence
-        async for event in stream:
-            origin = getattr(event, "origin", None)
-            reset_needed = False
-            if isinstance(origin, ModelResponseOrigin):
-                key = (origin.run_id, origin.run_step)
-                prior = latest_origins.get(key)
-                if prior is not None and prior.supersedes(origin):
-                    continue
-                reset_needed = prior is not None and origin.supersedes(prior)
-                latest_origins[key] = origin
-            if reset_needed:
-                sequence += 1
-                try:
-                    outcome = on_event(
-                        LeafStreamEvent(
-                            kind="reset",
-                            sequence=sequence,
-                            session_id=session_id,
-                            execution_id=execution_id,
-                            node_id=node_id,
-                        )
-                    )
-                    if inspect.isawaitable(outcome):
-                        await outcome
-                except asyncio.CancelledError:
-                    raise
-                except Exception as e:
-                    logger.warning(
-                        "[LeafAgent] event callback failed (kind=reset): %s",
-                        type(e).__name__,
-                    )
-            mapped = _leaf_stream_event(event, sequence + 1)
-            if mapped is None:
-                continue
-            sequence += 1
-            mapped = replace(
-                mapped,
+        sequence += 1
+        return on_event(
+            LeafStreamEvent(
+                kind=cast(LeafStreamEventKind, event.kind),
+                sequence=sequence,
+                text_delta=event.text_delta,
+                tool_name=event.tool_name,
+                compaction_reason=event.compaction_reason,
+                messages_before=event.messages_before,
+                messages_after=event.messages_after,
+                tokens_before=event.tokens_before,
                 session_id=session_id,
                 execution_id=execution_id,
                 node_id=node_id,
             )
-            try:
-                outcome = on_event(mapped)
-                if inspect.isawaitable(outcome):
-                    await outcome
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(
-                    "[LeafAgent] event callback failed (kind=%s): %s",
-                    mapped.kind,
-                    type(e).__name__,
-                )
+        )
 
-    return _handler
+    return build_sdk_event_stream_handler(_route)
 
 
 def _failed(context: LeafExecutionContext, code: str) -> NodeOutcome:
@@ -1415,6 +1335,15 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_MODEL_TRUNCATED)
+    except ModelFeatureUnsupportedError:
+        # 模型不支持请求所需特性（2.78.0 #14983）：请求未外发，与「提供方拒收」
+        # 分类不同，便于 UI 引导换连接，而不是笼统报请求被拒。
+        logger.warning(
+            "[LeafAgent] leaf model feature unsupported (execution=%s node=%s)",
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_MODEL_FEATURE_UNSUPPORTED)
     except ModelRequestRejectedError:
         # 请求被提供方拒绝（非内容拒绝；如超窗后压缩未能挽救）：如实失败。
         logger.warning(
@@ -1474,6 +1403,11 @@ async def run_leaf_agent(
         )
         return _failed(context, LEAF_MODEL_PROTOCOL_FAILED)
 
+    # 预算将尽收尾（``WrapUpAtLimits``，2.79 原生语义）：成果可保存，但**未完成**，
+    # 落库与终态都必须如实标 ``partial``，不得把「已知不完整」伪装成 ``complete``
+    # （R21）。只看本回合新消息，避免历史里的收尾帧污染后续回合。
+    wrap_up_limit = wrapped_up_by(result.new_messages())
+
     draft = ResearchResultDraft(
         user_scope=facts.user_scope,
         session_id=facts.session_id,
@@ -1497,7 +1431,7 @@ async def run_leaf_agent(
         data_warnings=(),
         limitations=(),
         verification_state="unverified",
-        execution_state="complete",
+        execution_state="partial" if wrap_up_limit is not None else "complete",
         goal_coverage="unknown",
         convergence_confirmed=False,
         unknown_operation_refs=unknown_operation_refs,
@@ -1550,9 +1484,8 @@ async def run_leaf_agent(
             context.node.node_id,
         )
         return _failed(context, LEAF_RESULT_SAVE_FAILED)
-    # 预算将尽收尾（``WrapUpAtLimits``）：成果可保存，但**未完成**——如实报
-    # ``partial``（下游按缺口处理），不得伪造成 ``complete``（R21）。
-    wrap_up_limit = wrapped_up_by(result.all_messages())
+    # 预算将尽收尾：成果已按 ``partial`` 如实落库，终态同样报 ``partial``（缺口
+    # 交由下游按未完成处理），不得伪造成 ``complete``（R21）。
     if wrap_up_limit is not None:
         logger.warning(
             "[LeafAgent] leaf wrapped up at budget limit %s (execution=%s node=%s)",

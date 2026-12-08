@@ -2347,6 +2347,21 @@ class TestStreamingAndCatchUp:
         assert vm.state.stream_compaction_reason == "threshold"
         assert vm.state.stream_compaction_messages_before == 8
 
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(
+                kind="compaction_end",
+                compaction_reason="threshold",
+                messages_before=8,
+                messages_after=3,
+            ),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_compaction_kind == "compaction_end"
+        assert vm.state.stream_compaction_messages_before == 8
+        assert vm.state.stream_compaction_messages_after == 3
+
         hub.publish("s-1", SessionStreamEvent(kind="finish"))
         await asyncio.sleep(0.1)
 
@@ -2354,6 +2369,34 @@ class TestStreamingAndCatchUp:
         assert vm.state.stream_compaction_kind is None
         assert vm.state.stream_compaction_reason is None
         assert vm.state.stream_compaction_messages_before is None
+        assert vm.state.stream_compaction_messages_after is None
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_thinking_deltas_are_batched_into_single_state_update(self) -> None:
+        """K-S02：思考摘要走 50ms 批合并，逐 token 不得触发同步重绘（否则 O(N²) 卡 UI）。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        updates: list[str] = []
+        original_set_state = vm._set_state
+
+        def _counting_set_state(**changes: Any) -> None:
+            if "stream_thinking_summary" in changes:
+                updates.append(changes["stream_thinking_summary"])
+            original_set_state(**changes)
+
+        vm._set_state = _counting_set_state  # type: ignore[method-assign]  # 测试计数器
+
+        for token in "思考流批合并验证":
+            hub.publish("s-1", SessionStreamEvent(kind="thinking_summary", text_delta=token))
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_thinking_summary == "思考流批合并验证"
+        assert updates == ["思考流批合并验证"], "一个批窗口内只允许一次 state 更新"
         vm._stop_stream_watch()
         await asyncio.sleep(0)
 

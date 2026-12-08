@@ -20,6 +20,7 @@ from core.model_management_types import ExecutionSnapshot
 from services.agent_service.capabilities import ResearchAdmissionGuard, evaluate_research_boundary
 from services.agent_service.capability_wiring import (
     BOUNDARY_HOST_WIRED,
+    build_agent_resilience_capabilities,
     build_leaf_boundary,
     build_leaf_request_capabilities,
     resolve_leaf_context_window,
@@ -41,9 +42,31 @@ _RESILIENCE_CAPABILITY_NAMES: tuple[str, ...] = (
     "DetectLoops",
     "WrapUpAtLimits",
     "ReportRemainingBudget",
-    "CurrentTime",
+    "AnnounceCurrentTime",
     "LabelCrossModelHistory",
 )
+
+
+class TestResilienceWrapUp:
+    """K-U02：主回合不按期限提前收尾（截断计划不得当完整落库），叶保留提前收尾。"""
+
+    def test_leaf_wraps_up_before_timeout(self) -> None:
+        from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+
+        wrap_up = next(item for item in build_agent_resilience_capabilities() if isinstance(item, WrapUpAtLimits))
+
+        assert wrap_up.timeout_margin == 0.0
+
+    def test_main_turn_disables_time_based_wrap_up(self) -> None:
+        from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+
+        wrap_up = next(
+            item
+            for item in build_agent_resilience_capabilities(wrap_up_before_timeout=False)
+            if isinstance(item, WrapUpAtLimits)
+        )
+
+        assert wrap_up.timeout_margin is None
 
 
 def _snapshot(
@@ -332,6 +355,24 @@ class TestBuildLeafRequestCapabilities:
         guards = [item for item in summarizer.summarization_capabilities if isinstance(item, SummaryRequestWindowGuard)]
         assert len(guards) == 1
         assert guards[0].window_tokens == 8192
+
+    def test_leaf_compaction_keeps_sliding_window_fallback(self) -> None:
+        """K-S03：摘要层失败须回退到滑窗（0.79 ``TieredCompaction.skip_on`` 默认覆盖模型异常）。"""
+
+        from pydantic_ai.exceptions import UnexpectedModelBehavior
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        tiered = cast(
+            Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
+        )
+        tier_names = [type(tier).__name__ for tier in tiered.tiers]
+
+        assert "SummarizingCompaction" in tier_names
+        assert tier_names.index("SummarizingCompaction") < tier_names.index("SlidingWindowCompaction")
+        assert UnexpectedModelBehavior in tiered.skip_on
 
     def test_invalid_custom_prompt_falls_back_to_default(self) -> None:
         from pydantic_ai.models.test import TestModel

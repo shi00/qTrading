@@ -1130,10 +1130,11 @@ class ResearchObserverState:
     #: 当前正在调用的工具名（F-02 仅展示；工具返回/回合结束即清空，不伪造调用事实）。
     stream_tool_name: str | None = None
     #: 上下文压缩展示（仅临时通道，不落库）：``compaction_start``/``compaction_end``
-    #: + 原因码 + 压缩前消息数（缺失保持 None，不填 0 冒充已知）。
+    #: + 原因码 + 压缩前/后消息数（缺失保持 None，不填 0 冒充已知）。
     stream_compaction_kind: str | None = None
     stream_compaction_reason: str | None = None
     stream_compaction_messages_before: int | None = None
+    stream_compaction_messages_after: int | None = None
     #: 返焦/重连权威核对水位（0 表示尚未核对）；持久事件为权威，内存增量不得替代。
     authoritative_seq: int = 0
     last_catch_up_error_code: str | None = None
@@ -1429,6 +1430,7 @@ STREAM_FIELDS: frozenset[str] = BASE_FIELDS | frozenset(
         "stream_compaction_kind",
         "stream_compaction_reason",
         "stream_compaction_messages_before",
+        "stream_compaction_messages_after",
         "authoritative_seq",
         "last_catch_up_error_code",
         "progress",
@@ -1628,6 +1630,7 @@ PANEL_EXCLUDED_FIELDS: frozenset[str] = frozenset(
         "stream_compaction_kind",
         "stream_compaction_reason",
         "stream_compaction_messages_before",
+        "stream_compaction_messages_after",
         "composer_text",
         "composer_mode",
         "composer_error_key",
@@ -4183,6 +4186,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             stream_compaction_kind=None,
             stream_compaction_reason=None,
             stream_compaction_messages_before=None,
+            stream_compaction_messages_after=None,
             authoritative_seq=0,
             last_catch_up_error_code=None,
             progress=_UNKNOWN_PROGRESS,
@@ -4398,6 +4402,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
                 "stream_compaction_kind": None,
                 "stream_compaction_reason": None,
                 "stream_compaction_messages_before": None,
+                "stream_compaction_messages_after": None,
             }
         )
         self._set_state(

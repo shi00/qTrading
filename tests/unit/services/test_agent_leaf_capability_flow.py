@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pydantic_ai.messages import (
@@ -56,6 +58,21 @@ class TestFrozenDeepReview:
 
 
 class TestLeafCompactionEvents:
+    async def _collect(self, event: object) -> list[LeafStreamEvent]:
+        seen: list[leaf_agent.LeafStreamEvent] = []
+        handler = leaf_agent._event_stream_handler(
+            seen.append,
+            session_id="session-1",
+            execution_id="execution-1",
+            node_id="n1",
+        )
+
+        async def _stream() -> Any:
+            yield event
+
+        await handler(None, _stream())
+        return seen
+
     def test_compaction_start_maps_reason_and_counts(self) -> None:
         event = CompactionStartEvent(
             reason="threshold",
@@ -65,13 +82,14 @@ class TestLeafCompactionEvents:
             tokens_before=2048,
         )
 
-        mapped = leaf_agent._leaf_stream_event(event, 3)
+        mapped = asyncio.run(self._collect(event))
 
-        assert mapped is not None
-        assert mapped.kind == "compaction_start"
-        assert mapped.compaction_reason == "threshold"
-        assert mapped.messages_before == 12
-        assert mapped.tokens_before == 2048
+        assert len(mapped) == 1
+        assert mapped[0].kind == "compaction_start"
+        assert mapped[0].compaction_reason == "threshold"
+        assert mapped[0].messages_before == 12
+        assert mapped[0].tokens_before == 2048
+        assert mapped[0].session_id == "session-1"
 
     def test_compaction_end_maps_record_facts(self) -> None:
         record = CompactionRecord(
@@ -88,13 +106,15 @@ class TestLeafCompactionEvents:
         )
         event = CompactionEndEvent(record=record, tokens_before=4096)
 
-        mapped = leaf_agent._leaf_stream_event(event, 4)
+        mapped = asyncio.run(self._collect(event))
 
-        assert mapped is not None
-        assert mapped.kind == "compaction_end"
-        assert mapped.compaction_reason == "context_overflow"
-        assert mapped.messages_before == 9
-        assert mapped.tokens_before == 4096
+        assert len(mapped) == 1
+        assert mapped[0].kind == "compaction_end"
+        assert mapped[0].compaction_reason == "context_overflow"
+        assert mapped[0].messages_before == 9
+        assert mapped[0].messages_after == 3
+        assert mapped[0].tokens_before == 4096
+        assert mapped[0].node_id == "n1"
 
 
 def _write_skill_version(root: Path, *, skill_id: str, version: int = 1, tamper: bool = False) -> SkillVersionRef:
@@ -329,9 +349,10 @@ def test_thinking_delta_and_compaction_events_map_to_session_events() -> None:
         part_index=0,
     )
     end = stream_events._map_sdk_event(CompactionEndEvent(record=record, tokens_before=512))
-    assert (end.kind, end.compaction_reason, end.messages_before, end.tokens_before) == (
+    assert (end.kind, end.compaction_reason, end.messages_before, end.messages_after, end.tokens_before) == (
         "compaction_end",
         "manual",
         8,
+        2,
         512,
     )

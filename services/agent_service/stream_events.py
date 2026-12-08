@@ -30,6 +30,7 @@ from pydantic_ai.messages import (
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelResponseOrigin,
+    ModelResponseRejectedEvent,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -37,6 +38,7 @@ from pydantic_ai.messages import (
     ThinkingPart,
     ThinkingPartDelta,
 )
+from pydantic_ai.output import is_output_tool_part
 
 __all__ = [
     "SESSION_STREAM_QUEUE_MAXSIZE",
@@ -94,9 +96,10 @@ class SessionStreamEvent:
     sequence: int = 0
     text_delta: str | None = None
     tool_name: str | None = None
-    #: 压缩事件：原因码 + 压缩前消息数/上下文大小（缺失为 None，不填 0 冒充已知）。
+    #: 压缩事件：原因码 + 压缩前/后消息数与上下文大小（缺失为 None，不填 0 冒充已知）。
     compaction_reason: str | None = None
     messages_before: int | None = None
+    messages_after: int | None = None
     tokens_before: int | None = None
     session_id: str | None = None
     execution_id: str | None = None
@@ -276,6 +279,10 @@ class SessionStreamHub:
 def _map_sdk_event(event: object) -> SessionStreamEvent | None:
     """SDK 流事件 → 展示事件；未列入展示面的事件一律不透出。"""
 
+    if isinstance(event, ModelResponseRejectedEvent):
+        # 响应被拒且不再重试（2.78.0 #15126）：清空本步骤已透出的旧分片，避免
+        # 被拒内容残留在界面上冒充有效输出。
+        return SessionStreamEvent(kind="reset")
     if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
         content = event.part.content
         return SessionStreamEvent(kind="text_delta", text_delta=content) if content else None
@@ -289,9 +296,16 @@ def _map_sdk_event(event: object) -> SessionStreamEvent | None:
         delta = event.delta.content_delta
         return SessionStreamEvent(kind="thinking_summary", text_delta=delta) if delta else None
     if isinstance(event, FunctionToolCallEvent):
+        # 输出工具（``tool_kind='output'``，2.78.0 #14707）是成果提交而非用户可见
+        # 工具调用：与普通工具彻底隔离，不进调用展示面。
+        if is_output_tool_part(event.part):
+            return None
         return SessionStreamEvent(kind="tool_call", tool_name=event.part.tool_name)
     if isinstance(event, FunctionToolResultEvent):
-        tool_name = getattr(event.part, "tool_name", None)
+        part = event.part
+        if is_output_tool_part(part):
+            return None
+        tool_name = getattr(part, "tool_name", None)
         return SessionStreamEvent(kind="tool_result", tool_name=tool_name if isinstance(tool_name, str) else None)
     if isinstance(event, CompactionStartEvent):
         return SessionStreamEvent(
@@ -306,6 +320,7 @@ def _map_sdk_event(event: object) -> SessionStreamEvent | None:
             kind="compaction_end",
             compaction_reason=str(record.reason),
             messages_before=record.messages_before,
+            messages_after=record.messages_after,
             tokens_before=event.tokens_before,
         )
     if isinstance(event, FinalResultEvent):
@@ -383,6 +398,7 @@ def session_event_from_stream(event: object) -> SessionStreamEvent | None:
     tool_name = getattr(event, "tool_name", None)
     reason = getattr(event, "compaction_reason", None)
     messages_before = getattr(event, "messages_before", None)
+    messages_after = getattr(event, "messages_after", None)
     tokens_before = getattr(event, "tokens_before", None)
     execution_id = getattr(event, "execution_id", None)
     node_id = getattr(event, "node_id", None)
@@ -393,6 +409,9 @@ def session_event_from_stream(event: object) -> SessionStreamEvent | None:
         compaction_reason=reason if isinstance(reason, str) else None,
         messages_before=messages_before
         if isinstance(messages_before, int) and not isinstance(messages_before, bool)
+        else None,
+        messages_after=messages_after
+        if isinstance(messages_after, int) and not isinstance(messages_after, bool)
         else None,
         tokens_before=tokens_before if isinstance(tokens_before, int) and not isinstance(tokens_before, bool) else None,
         execution_id=execution_id if isinstance(execution_id, str) else None,
