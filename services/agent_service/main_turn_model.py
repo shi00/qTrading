@@ -36,6 +36,7 @@ from pydantic_ai_harness.planning import Planning, PlanStore
 from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 
 from core.agent_types import AgentErrorCode, AgentServiceError, LeafQuestionSpec, Mode, stable_id
+from services.agent_service.builtin_read_tools import BuiltinReadScope
 from services.agent_service.capability_wiring import build_main_turn_capabilities
 
 #: 主回合模型请求上限（对齐旧 ``ExecutionLoop`` 的 24 回合上限）。
@@ -201,6 +202,7 @@ def _build_agent(
         output_type=[str, DeferredToolRequests],
         defer_model_check=True,
         retries=0,
+        deps_type=BuiltinReadScope,
         instructions=instructions,
         tools=tools,
         capabilities=capabilities,
@@ -265,6 +267,8 @@ async def _invoke_agent(
         "usage_limits": UsageLimits(request_limit=MAIN_TURN_MAX_REQUESTS, tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS),
         # 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀）；空集等价于旧行为。
         "message_history": list(request.history_messages),
+        # A-5a：受控只读工具按本次执行身份取资料/标的，模型不可指定归属。
+        "deps": BuiltinReadScope(user_scope=request.identity.user_scope, execution_id=request.identity.execution_id),
     }
     if deadline is not None:
         # 桥层 model_settings 与 SDK 运行期限同取冻结绝对期限的剩余秒数（§3.1-1）。

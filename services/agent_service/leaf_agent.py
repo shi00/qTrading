@@ -53,6 +53,7 @@ from core.agent_types import (
     AgentServiceError,
     ArtifactReadQuery,
     LeafQuestionSpec,
+    Mode,
     ResearchResult,
     ResearchResultDraft,
     RoleDefinition,
@@ -62,6 +63,7 @@ from core.agent_types import (
     json_doc,
 )
 from core.model_management_types import ModelTurnProtocolError
+from services.agent_service.builtin_read_tools import build_builtin_read_tools
 from services.agent_service.capability_wiring import build_leaf_request_capabilities, resolve_leaf_thinking_policy
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
 from services.agent_service.guardrail_wiring import build_leaf_guardrails
@@ -1052,6 +1054,7 @@ async def run_leaf_agent(
     dao: Any,
     result_kind: str = LEAF_RESULT_KIND,
     tool_runtime_factory: ToolRuntimeFactory | None = None,
+    builtin_read_provider: Any | None = None,
     role_prompt_reader: RolePromptReader | None = None,
     frozen_role_prompt_provider: FrozenRolePromptProvider | None = None,
     on_event: LeafEventHandler | None = None,
@@ -1229,6 +1232,9 @@ async def run_leaf_agent(
             )
             return _failed(context, LEAF_TOOL_SETUP_FAILED)
     tools = tool_runtime.build_tools() if tool_runtime is not None else ()
+    if builtin_read_provider is not None:
+        # A-5a：受控只读资料/标的工具（只读注解；标的范围与 PIT 截止日由提供者逐调用强制）。
+        tools = (*build_builtin_read_tools(builtin_read_provider, mode=Mode.EXECUTE), *tools)
     # 长上下文压缩与窗口守门：严格按 2.77.0 真实钩子序正交装配（S3）。
     capabilities: tuple[AbstractCapability[Any], ...] = build_leaf_request_capabilities(
         dao,
@@ -1611,6 +1617,7 @@ def build_leaf_agent_runner(
     dao: Any | None = None,
     *,
     tool_runtime_factory: ToolRuntimeFactory | None = None,
+    builtin_read_provider: Any | None = None,
     role_prompt_reader: RolePromptReader | None = None,
     role_catalog: RoleCatalogService | None = None,
     skill_store: ManagedSkillStore | None = None,
@@ -1659,6 +1666,7 @@ def build_leaf_agent_runner(
             binding,
             dao=resolved,
             tool_runtime_factory=tool_runtime_factory,
+            builtin_read_provider=builtin_read_provider,
             role_prompt_reader=role_prompt_reader,
             frozen_role_prompt_provider=frozen_provider,
             on_event=on_event,

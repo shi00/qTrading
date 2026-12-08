@@ -690,6 +690,7 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
             message_history: list[Any] | None = None,
             model_settings: dict[str, Any] | None = None,
             timeout: float | None = None,
+            deps: Any = None,
         ) -> Any:
             calls.append((usage_limits, model_settings, timeout))
             return SimpleNamespace(output="回答")
@@ -837,7 +838,7 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
     calls: list[tuple[str, Any]] = []
 
     class _Agent:
-        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None) -> Any:
+        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None, deps: Any = None) -> Any:
             calls.append((prompt, usage_limits))
             return SimpleNamespace(output="回答")
 
@@ -859,6 +860,7 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
     from pydantic_ai.messages import ModelRequest, UserPromptPart
 
     captured: list[Any] = []
+    captured_deps: list[Any] = []
 
     class _Agent:
         async def run(
@@ -867,8 +869,10 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
             *,
             usage_limits: Any,
             message_history: list[Any] | None = None,
+            deps: Any = None,
         ) -> Any:
             captured.append(message_history)
+            captured_deps.append(deps)
             return SimpleNamespace(output="回答")
 
     monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
@@ -878,6 +882,8 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
 
     assert output == "回答"
     assert captured == [list(history)]
+    # A-5a：归属身份经 deps 注入，模型不可自行指定。
+    assert (captured_deps[0].user_scope, captured_deps[0].execution_id) == ("u1", "execution-1")
 
 
 def test_clarification_rejects_deferred_without_questions() -> None:

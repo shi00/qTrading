@@ -13176,6 +13176,77 @@ class AgentDao(BaseDao):
                 items.append(BusinessSourceItem(source=source_ref, verification=verification))
         return tuple(items)
 
+    async def list_prepared_sources(
+        self, *, user_scope: str, execution_id: str, input_revision: int | None = None
+    ) -> tuple[SourceReadSummary, ...]:
+        """列出本执行已登记的来源版本（只读；A-5 受控只读工具输入）。
+
+        ``input_revision`` 给定时只返回该输入版的执行谱系边；缺省时取该执行
+        ``consumer_kind='execution'`` 边中数值最大的输入版（调用方未提供冻结
+        输入版时的最新已准备资料）。同一来源在旧输入版仍有边时不混入结果；
+        不做名称/摘要模糊匹配，不推断未登记来源（R21）。
+        """
+
+        self._check_engine("prepared sources")
+        identity = f"{user_scope}/{execution_id}"
+        _require_text_field(user_scope, "user_scope", identity)
+        _require_text_field(execution_id, "execution_id", identity)
+        if input_revision is not None:
+            input_revision = _require_int_field(input_revision, "input_revision", identity, 1)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.connect() as conn:
+            source_rows = (
+                await conn.execute(
+                    sa.select(
+                        AgentSourceLink.link_id,
+                        AgentSourceLink.source_id,
+                        AgentSourceLink.source_version,
+                        AgentSourceLink.consumer_kind,
+                        AgentSourceLink.consumer_id,
+                        AgentSourceLink.consumer_version,
+                        AgentSourceLink.locator_payload,
+                        AgentSourceLink.claim_ref,
+                        AgentSourceLink.relation_kind,
+                        AgentSourceLink.disabled_inherited,
+                        AgentAssetVersion.asset_kind,
+                        AgentAssetVersion.metadata_payload,
+                        AgentAssetVersion.display_name,
+                        AgentAssetVersion.digest,
+                        AgentAssetVersion.read_state,
+                        AgentAssetVersion.verification_state,
+                        AgentAssetVersion.available_at,
+                        AgentAssetVersion.disabled_at,
+                        AgentAssetVersion.tombstoned,
+                    )
+                    .join(
+                        AgentAssetVersion,
+                        sa.and_(
+                            AgentSourceLink.user_scope == AgentAssetVersion.user_scope,
+                            AgentSourceLink.source_id == AgentAssetVersion.asset_id,
+                            AgentSourceLink.source_version == AgentAssetVersion.asset_version,
+                        ),
+                    )
+                    .where(
+                        AgentSourceLink.user_scope == user_scope,
+                        AgentSourceLink.consumer_kind == "execution",
+                        AgentSourceLink.consumer_id == execution_id,
+                    )
+                    .order_by(AgentSourceLink.link_id.asc())
+                )
+            ).all()
+        if input_revision is None:
+            revisions = {int(str(row.consumer_version)) for row in source_rows if str(row.consumer_version).isdigit()}
+            if not revisions:
+                return ()
+            input_revision = max(revisions)
+        effective = str(input_revision)
+        return tuple(
+            self._source_read_summary_from_row(row, identity)
+            for row in source_rows
+            if str(row.consumer_version) == effective
+        )
+
     async def read_boundary_source_keys(
         self, *, user_scope: str, execution_id: str
     ) -> tuple[frozenset[tuple[str, str]], frozenset[tuple[str, str]]]:
