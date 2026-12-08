@@ -168,9 +168,16 @@ class ResearchVerification:
         return GuardrailResult.allow()
 
     async def evaluate(self, report: LeafResearchReport) -> _VerificationOutcome:
+        """确定性回溯：仅「捏造不存在的 source_id」可重试；原文不命中只记 partial + 提醒。
+
+        原文/数值交叉校验按方案 C-1「记录核验通过率」处理——模型转述、PDF 抽取差异
+        属于正常表达偏差，重试无法确定性修复，重试反而会让整叶因引用格式失败而丢成果。
+        """
+
         allowed = self.allowed_source_ids | self.evidence.ids
         verified = 0
         retryable: list[str] = []
+        citation_warnings: list[str] = []
         source_unavailable = False
         for index, citation in enumerate(report.citations):
             source_id = citation.source_id.strip()
@@ -182,21 +189,22 @@ class ResearchVerification:
                 body = await self.source_text(source_id)
             excerpt = _normalize(citation.excerpt)
             if not excerpt:
-                retryable.append(f"citations[{index}]:excerpt_missing")
+                citation_warnings.append(f"citations[{index}]:excerpt_missing")
                 continue
             if body is None:
                 # 来源存在但正文不可得：不把「无法核验」伪装成「核验通过」。
                 source_unavailable = True
+                citation_warnings.append(f"citations[{index}]:source_unavailable")
                 continue
             if excerpt in _normalize(body):
                 verified += 1
             else:
-                retryable.append(f"citations[{index}]:excerpt_not_found")
+                citation_warnings.append(f"citations[{index}]:excerpt_not_found")
         fields = compute_verification_fields(
             verified=verified,
             total=len(report.citations),
             source_unavailable=source_unavailable,
-            data_warnings=_naked_amount_warnings(report.object_rows),
+            data_warnings=(*_naked_amount_warnings(report.object_rows), *citation_warnings),
         )
         return _VerificationOutcome(fields=fields, retryable_problems=tuple(retryable))
 

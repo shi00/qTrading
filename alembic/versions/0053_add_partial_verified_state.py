@@ -23,30 +23,31 @@ down_revision: str | Sequence[str] | None = "0052"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-_CONSTRAINT = "ck_agent_asset_version_verification_state"
-_STATES_WITH_PARTIAL = (
-    "'program_verified', 'partial_verified', 'human_verified', 'unverified', 'unknown', 'source_unavailable'"
+_DROP_SQL = "ALTER TABLE agent_asset_version DROP CONSTRAINT ck_agent_asset_version_verification_state"
+_ADD_WITH_PARTIAL_SQL = (
+    "ALTER TABLE agent_asset_version ADD CONSTRAINT ck_agent_asset_version_verification_state "
+    "CHECK (verification_state IN ('program_verified', 'partial_verified', 'human_verified', "
+    "'unverified', 'unknown', 'source_unavailable'))"
 )
-_STATES_LEGACY = "'program_verified', 'human_verified', 'unverified', 'unknown', 'source_unavailable'"
+_ADD_LEGACY_SQL = (
+    "ALTER TABLE agent_asset_version ADD CONSTRAINT ck_agent_asset_version_verification_state "
+    "CHECK (verification_state IN ('program_verified', 'human_verified', 'unverified', "
+    "'unknown', 'source_unavailable'))"
+)
 
 
 def upgrade() -> None:
     """Rebuild the verification state CHECK with ``partial_verified`` allowed."""
 
-    op.execute(f"ALTER TABLE agent_asset_version DROP CONSTRAINT {_CONSTRAINT}")
-    op.execute(
-        f"ALTER TABLE agent_asset_version ADD CONSTRAINT {_CONSTRAINT} "
-        f"CHECK (verification_state IN ({_STATES_WITH_PARTIAL}))"
-    )
+    op.execute(_DROP_SQL)
+    op.execute(_ADD_WITH_PARTIAL_SQL)
 
 
 def downgrade() -> None:
     """Collapse ``partial_verified`` to ``unverified``, then restore the legacy CHECK."""
 
-    op.execute(f"ALTER TABLE agent_asset_version DROP CONSTRAINT {_CONSTRAINT}")
+    op.execute(_DROP_SQL)
     op.execute(
         "UPDATE agent_asset_version SET verification_state = 'unverified' WHERE verification_state = 'partial_verified'"
     )
-    op.execute(
-        f"ALTER TABLE agent_asset_version ADD CONSTRAINT {_CONSTRAINT} CHECK (verification_state IN ({_STATES_LEGACY}))"
-    )
+    op.execute(_ADD_LEGACY_SQL)

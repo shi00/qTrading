@@ -275,6 +275,9 @@ _VERIFICATION_LABEL_KEYS: dict[str, str] = {
     "program_verified": "agent_research_verification_program_verified",
     "partial_verified": "agent_research_verification_partial_verified",
     "unverified": "agent_research_verification_unverified",
+    "human_verified": "agent_research_verification_human_verified",
+    "unknown": "agent_research_verification_unknown",
+    "source_unavailable": "agent_research_verification_source_unavailable",
 }
 
 

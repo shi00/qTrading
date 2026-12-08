@@ -1336,7 +1336,12 @@ async def run_leaf_agent(
         node_id=context.node.node_id,
     )
     # C-1：引用闭包 = 冻结来源 ∪ 本轮工具证据；正文可经受控只读提供者读取。
-    read_scope = BuiltinReadScope(user_scope=facts.user_scope, execution_id=context.execution_id)
+    # input_revision 透传冻结输入修订，避免读到后续修订登记的来源（R24 邻域）。
+    read_scope = BuiltinReadScope(
+        user_scope=facts.user_scope,
+        execution_id=context.execution_id,
+        input_revision=facts.input_revision,
+    )
     source_text_loader: Callable[[str], Awaitable[str | None]] | None = None
     reader = getattr(builtin_read_provider, "read_source_text", None)
     if callable(reader):

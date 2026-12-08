@@ -27,8 +27,9 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from typing import Any, Final, Protocol
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from pydantic_ai import Tool
@@ -133,6 +134,8 @@ class BuiltinReadScope:
 
     user_scope: str
     execution_id: str
+    #: 冻结输入修订；非 None 时只读取该修订登记的来源（避免读到后续修订，R24 邻域）。
+    input_revision: int | None = None
 
 
 class _PreparedSourceDao(Protocol):
@@ -186,7 +189,10 @@ def _scope_from_context(ctx: RunContext[Any]) -> BuiltinReadScope | None:
         return None
     if not isinstance(execution_id, str) or not execution_id:
         return None
-    return BuiltinReadScope(user_scope=user_scope, execution_id=execution_id)
+    revision = getattr(deps, "input_revision", None)
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        revision = None
+    return BuiltinReadScope(user_scope=user_scope, execution_id=execution_id, input_revision=revision)
 
 
 def _canonical(payload: Mapping[str, Any]) -> str:
@@ -247,6 +253,12 @@ def _parse_as_of(value: str) -> date | None:
         return None
 
 
+def _decision_day() -> date:
+    """决策日上界：固定 Asia/Shanghai，不随进程本地时区漂移（R24）。"""
+
+    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
+
+
 def _ts_code(value: str) -> str | None:
     """规范 A 股代码（大写、去空白）；形状不合法即 ``None``（不猜测）。"""
 
@@ -293,7 +305,11 @@ class DaoBuiltinReadProvider:
     news_dao: _NewsReader
 
     async def _summaries(self, scope: BuiltinReadScope) -> tuple[SourceReadSummary, ...]:
-        return await self.dao.list_prepared_sources(user_scope=scope.user_scope, execution_id=scope.execution_id)
+        return await self.dao.list_prepared_sources(
+            user_scope=scope.user_scope,
+            execution_id=scope.execution_id,
+            input_revision=scope.input_revision,
+        )
 
     async def list_prepared_sources(self, scope: BuiltinReadScope) -> str:
         try:
@@ -311,7 +327,7 @@ class DaoBuiltinReadProvider:
                 "source_kind": summary.source_kind,
                 "display_name": summary.display_name,
                 "read_state": summary.read_state.value,
-                "disabled": summary.disabled_at is not None,
+                "disabled": summary.disabled_at is not None or summary.disabled_inherited,
                 "tombstoned": summary.tombstoned,
                 "available_at": summary.available_at,
             }
@@ -331,7 +347,7 @@ class DaoBuiltinReadProvider:
         summary = next((item for item in summaries if item.source_id == source_id), None)
         if summary is None:
             return _denied("source_not_in_context")
-        if summary.tombstoned or summary.disabled_at is not None:
+        if summary.tombstoned or summary.disabled_at is not None or summary.disabled_inherited:
             return _unavailable("source_disabled")
         if summary.read_state not in (ReadState.READY, ReadState.PARTIAL):
             return _unavailable(f"source_{summary.read_state.value}")
@@ -347,6 +363,7 @@ class DaoBuiltinReadProvider:
             digest=summary.digest,
             locator=locator,
             execution_id=scope.execution_id,
+            input_revision=scope.input_revision,
         )
         try:
             read = await self.dao.read_source(query, user_scope=scope.user_scope)
@@ -394,6 +411,7 @@ class DaoBuiltinReadProvider:
             summary is None
             or summary.tombstoned
             or summary.disabled_at is not None
+            or summary.disabled_inherited
             or summary.read_state not in (ReadState.READY, ReadState.PARTIAL)
             or summary.locator_payload is None
         ):
@@ -410,6 +428,7 @@ class DaoBuiltinReadProvider:
                     digest=summary.digest,
                     locator=locator,
                     execution_id=scope.execution_id,
+                    input_revision=scope.input_revision,
                 ),
                 user_scope=scope.user_scope,
             )
@@ -428,6 +447,9 @@ class DaoBuiltinReadProvider:
         cutoff = _parse_as_of(as_of)
         if cutoff is None:
             return _denied("invalid_as_of")
+        if cutoff > _decision_day():
+            # 未来截止日会取到决策日之后的数据；直接拒绝，不让 pit_basis 冒充合规（R24）。
+            return _denied("as_of_after_decision_day")
         try:
             summaries = await self._summaries(scope)
         except EngineDisposedError:

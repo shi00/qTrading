@@ -9,6 +9,7 @@ from typing import Any
 
 import pandas as pd
 
+import services.agent_service.builtin_read_tools as builtin_read_tools_module
 from core.agent_types import (
     Mode,
     ReadState,
@@ -50,6 +51,7 @@ def _summary(
     *,
     read_state: ReadState = ReadState.READY,
     disabled_at: str | None = None,
+    disabled_inherited: bool = False,
     tombstoned: bool = False,
     locator: SourceLocator | None = None,
 ) -> SourceReadSummary:
@@ -66,7 +68,7 @@ def _summary(
         consumer_id="exec-1",
         consumer_version="1",
         relation_kind="input",
-        disabled_inherited=False,
+        disabled_inherited=disabled_inherited,
         tombstoned=tombstoned,
         available_at="2026-01-01T00:00:00Z",
         disabled_at=disabled_at,
@@ -80,11 +82,13 @@ class _FakeSourceDao:
         self.summaries = summaries
         self.body = body
         self.reads: list[Any] = []
+        self.revisions: list[int | None] = []
 
     async def list_prepared_sources(
         self, *, user_scope: str, execution_id: str, input_revision: int | None = None
     ) -> tuple[SourceReadSummary, ...]:
         assert (user_scope, execution_id) == ("u1", "exec-1")
+        self.revisions.append(input_revision)
         return self.summaries
 
     async def read_source(self, query: Any, *, user_scope: str) -> Any:
@@ -355,3 +359,41 @@ async def test_tool_without_scope_denies_without_dao_access() -> None:
 
     assert result == {"state": "denied", "reason": "scope_unavailable"}
     assert source_dao.reads == []
+
+
+async def test_future_as_of_is_denied(monkeypatch: Any) -> None:
+    """R24：截止日晚于决策日会取到未来数据，必须 fail-closed。"""
+    monkeypatch.setattr(builtin_read_tools_module, "_decision_day", lambda: date(2026, 1, 5))
+    provider, _ = _provider()
+
+    result = _payload(
+        await provider.read_scoped_stock_overview(
+            BuiltinReadScope("u1", "exec-1"), ts_code="600519.SH", as_of="2026-01-06"
+        )
+    )
+
+    assert result == {"state": "denied", "reason": "as_of_after_decision_day"}
+
+
+async def test_disabled_inherited_source_is_reported_and_unreadable() -> None:
+    """链路继承停用的来源不得展示为可用，也不得读取正文。"""
+    provider, _ = _provider((_summary("attachment:1", disabled_inherited=True),))
+    scope = BuiltinReadScope("u1", "exec-1")
+
+    listed = _payload(await provider.list_prepared_sources(scope))
+    read = _payload(await provider.read_prepared_source(scope, source_id="attachment:1", offset=0, limit=10))
+
+    assert listed["sources"][0]["disabled"] is True
+    assert read == {"state": "unavailable", "reason": "source_disabled"}
+
+
+async def test_input_revision_is_passed_to_dao_and_read_query() -> None:
+    """冻结输入修订必须透传，避免读到后续修订登记的来源。"""
+    provider, source_dao = _provider()
+    scope = BuiltinReadScope("u1", "exec-1", input_revision=3)
+
+    await provider.list_prepared_sources(scope)
+    await provider.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)
+
+    assert source_dao.revisions == [3, 3]
+    assert source_dao.reads[0][0].input_revision == 3

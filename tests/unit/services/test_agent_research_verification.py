@@ -87,20 +87,36 @@ async def test_excerpt_normalization_matches_fullwidth_and_whitespace() -> None:
     assert outcome.fields.verification_state == "program_verified"
 
 
-async def test_missing_excerpt_is_retryable() -> None:
+async def test_missing_excerpt_is_warning_not_retryable() -> None:
+    """原文缺失属于表达问题，重试无法确定性修复：记 warning、不触发重试。"""
     verifier = _verifier({"source:one": "正文"})
 
     outcome = await verifier.evaluate(_report(("source:one", "")))
 
-    assert outcome.retryable_problems == ("citations[0]:excerpt_missing",)
+    assert outcome.retryable_problems == ()
+    assert outcome.fields.verification_state == "unverified"
+    assert outcome.fields.data_warnings == ("citations[0]:excerpt_missing",)
 
 
-async def test_excerpt_not_found_is_retryable() -> None:
+async def test_excerpt_not_found_records_partial_and_warning() -> None:
+    """转述/抽取差异按方案 C-1 记录通过率与提醒，不把整叶重试到失败。"""
     verifier = _verifier({"source:one": "正文没有这句话"})
 
     outcome = await verifier.evaluate(_report(("source:one", "另一句话")))
 
-    assert outcome.retryable_problems == ("citations[0]:excerpt_not_found",)
+    assert outcome.retryable_problems == ()
+    assert outcome.fields.verification_state == "unverified"
+    assert outcome.fields.data_warnings == ("citations[0]:excerpt_not_found",)
+
+
+async def test_excerpt_mismatch_with_one_hit_is_partial_verified() -> None:
+    verifier = _verifier({"source:one": "营收 10 亿元"})
+
+    outcome = await verifier.evaluate(_report(("source:one", "营收 10 亿元"), ("source:one", "没有这句话")))
+
+    assert outcome.retryable_problems == ()
+    assert outcome.fields.verification_state == "partial_verified"
+    assert outcome.fields.data_warnings == ("citations[1]:excerpt_not_found",)
 
 
 async def test_unavailable_source_is_not_reported_as_verified() -> None:
@@ -112,6 +128,7 @@ async def test_unavailable_source_is_not_reported_as_verified() -> None:
     assert outcome.fields.source_available_state == "unavailable"
     # 正文不可得是「无法核验」，不是模型可修复的错误，不触发无意义重试。
     assert outcome.retryable_problems == ()
+    assert outcome.fields.data_warnings == ("citations[0]:source_unavailable",)
 
 
 async def test_tool_evidence_citation_is_verified() -> None:

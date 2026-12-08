@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
+
 from ui.theme import AppColors
-from ui.viewmodels.research_observer_view_model import SessionArtifactView
+from ui.viewmodels.research_observer_view_model import SessionArtifactView, _result_verification_fields
 from ui.views.research_observer_artifacts import artifact_verification_color, artifact_verification_text
 
 
@@ -53,3 +55,30 @@ def test_missing_verification_state_renders_nothing() -> None:
 
     assert artifact_verification_text(artifact) is None
     assert artifact_verification_color(None) == AppColors.TEXT_HINT
+
+
+def test_projection_reads_nested_trust_payload() -> None:
+    """权威载荷把核验元数据放在 trust 节点；读顶层会让徽章永远不显示。"""
+    payload = json.dumps(
+        {
+            "trust": {
+                "verification_state": "partial_verified",
+                "data_warnings": ["citations[0]:excerpt_not_found"],
+            }
+        }
+    )
+
+    assert _result_verification_fields(payload) == ("partial_verified", 1)
+
+
+def test_projection_ignores_unknown_or_non_object_payload() -> None:
+    assert _result_verification_fields(None) == (None, 0)
+    assert _result_verification_fields("not-json") == (None, 0)
+    assert _result_verification_fields(json.dumps({"verification_state": "program_verified"})) == (None, 0)
+
+
+def test_source_unavailable_state_is_rendered_not_hidden() -> None:
+    artifact = _artifact(verification_state="source_unavailable")
+
+    assert artifact_verification_text(artifact) == "来源不可用，未完成核验"
+    assert artifact_verification_color(artifact.verification_state) == AppColors.TEXT_HINT
