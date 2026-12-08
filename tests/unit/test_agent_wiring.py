@@ -1132,20 +1132,45 @@ async def test_application_version_unavailable_degrades_zero_dispatch(
     assert assembled == []
 
 
-def test_application_version_missing_or_blank_metadata_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """元数据缺失/空版本都返回 None（不回落共享 dev）。"""
+def test_application_version_prefers_installed_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """元数据可得时以发行版版本为准（不读 pyproject 兜底）。"""
+    monkeypatch.setattr(wiring_mod, "version", lambda _name: "1.2.3")
+    monkeypatch.setattr(wiring_mod, "_read_pyproject_version", lambda: "9.9.9")
+    assert wiring_mod._application_version() == f"1.2.3+agent.{wiring_mod.AGENT_WORKFLOW_CODE_REVISION}"
+
+
+def test_application_version_missing_metadata_falls_back_to_pyproject(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A-1：源码直跑/非标准打包时回退同一正本（pyproject ``[project].version``）。"""
 
     def _missing(_name: str) -> str:
         raise PackageNotFoundError("astock-screener")
 
     monkeypatch.setattr(wiring_mod, "version", _missing)
-    assert wiring_mod._application_version() is None
+    monkeypatch.setattr(wiring_mod, "_read_pyproject_version", lambda: "2.0.0")
+    assert wiring_mod._application_version() == f"2.0.0+agent.{wiring_mod.AGENT_WORKFLOW_CODE_REVISION}"
 
     monkeypatch.setattr(wiring_mod, "version", lambda _name: "   ")
+    assert wiring_mod._application_version() == f"2.0.0+agent.{wiring_mod.AGENT_WORKFLOW_CODE_REVISION}"
+
+
+def test_application_version_both_sources_missing_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """元数据与 pyproject 均不可读 → None（不回落共享 dev）。"""
+
+    def _missing(_name: str) -> str:
+        raise PackageNotFoundError("astock-screener")
+
+    monkeypatch.setattr(wiring_mod, "version", _missing)
+    monkeypatch.setattr(wiring_mod, "_read_pyproject_version", lambda: None)
     assert wiring_mod._application_version() is None
 
-    monkeypatch.setattr(wiring_mod, "version", lambda _name: "1.2.3")
-    assert wiring_mod._application_version() == f"1.2.3+agent.{wiring_mod.AGENT_WORKFLOW_CODE_REVISION}"
+
+def test_pyproject_fallback_reads_project_version() -> None:
+    """兜底读取器确实解析本仓库 pyproject（与 ADR-0017 唯一正本一致）。"""
+    import tomllib
+
+    pyproject = Path(wiring_mod.__file__).resolve().parents[1] / "pyproject.toml"
+    expected = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]["version"]
+    assert wiring_mod._read_pyproject_version() == expected
 
 
 async def test_external_mode_without_migration_credentials_degrades(

@@ -636,6 +636,11 @@ _RESEARCH_ROLE_KEY = "agent_research_role"
 _RESEARCH_SUMMARY_ENABLED_KEY = "agent_research_summary_enabled"
 _RESEARCH_SUMMARY_KEEP_MESSAGES_KEY = "agent_research_summary_keep_messages"
 _RESEARCH_SUMMARY_PROMPT_KEY = "agent_research_summary_prompt"
+_AGENT_RUNTIME_LAUNCH_ALLOWED_KEY = "agent_runtime_launch_allowed"
+
+#: 执行引擎派发开关文档化默认：关闭（fail-closed）。needs-spike 实证与发布门禁
+#: 通过后由用户显式开启；环境变量 ``AGENT_RUNTIME_LAUNCH_ALLOWED`` 保留覆盖权。
+DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED = False
 
 
 def get_agent_research_role() -> str:
@@ -672,18 +677,31 @@ def is_agent_research_summary_prompt_default() -> bool:
     return not value.strip()
 
 
+def get_agent_runtime_launch_allowed() -> bool:
+    """执行引擎派发开关（产品配置，缺省关闭）。
+
+    仅表示用户在产品设置中的显式选择；环境变量覆盖由 ``app.agent_wiring``
+    统一裁决（环境变量优先，取值不识别仍按关闭处理）。
+    """
+    return cfg.ConfigHandler.get_typed(_AGENT_RUNTIME_LAUNCH_ALLOWED_KEY, bool, DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED)
+
+
 def save_agent_research_config(
     role_key: str,
     summary_enabled: bool,
     summary_keep_messages: int,
     summary_prompt: str,
+    *,
+    runtime_launch_allowed: bool | None = None,
 ) -> bool:
-    """原子保存研究配置（角色 + 摘要策略），任一校验失败整体未提交。
+    """原子保存研究配置（角色 + 摘要策略 + 执行引擎派发开关），任一校验失败整体未提交。
 
     - ``role_key`` 必须属于 :data:`RESEARCH_ROLE_KEYS`；
     - ``summary_keep_messages`` 必须为 1..50 的整数（bool 拒绝）；
     - ``summary_prompt`` 空串表示「恢复默认」；非空沿用 ``validate_prompt`` +
-      ``sanitize_prompt`` 语义，校验失败不写部分字段（R21 邻域）。
+      ``sanitize_prompt`` 语义，校验失败不写部分字段（R21 邻域）；
+    - ``runtime_launch_allowed`` 为 ``None`` 表示本次不修改该开关（历史调用
+      兼容），非 None 时必须是 bool。
 
     Returns:
         True 全部落盘；False 未提交（校验失败 / 磁盘不可读 / 原子写失败）。
@@ -700,6 +718,8 @@ def save_agent_research_config(
         return False
     if not isinstance(summary_prompt, str):
         return False
+    if runtime_launch_allowed is not None and not isinstance(runtime_launch_allowed, bool):
+        return False
 
     prompt = summary_prompt
     if prompt.strip():
@@ -712,14 +732,15 @@ def save_agent_research_config(
     else:
         prompt = ""
 
-    return cfg.ConfigHandler.save_config(
-        {
-            _RESEARCH_ROLE_KEY: role_key,
-            _RESEARCH_SUMMARY_ENABLED_KEY: summary_enabled,
-            _RESEARCH_SUMMARY_KEEP_MESSAGES_KEY: summary_keep_messages,
-            _RESEARCH_SUMMARY_PROMPT_KEY: prompt,
-        }
-    )
+    payload: dict[str, object] = {
+        _RESEARCH_ROLE_KEY: role_key,
+        _RESEARCH_SUMMARY_ENABLED_KEY: summary_enabled,
+        _RESEARCH_SUMMARY_KEEP_MESSAGES_KEY: summary_keep_messages,
+        _RESEARCH_SUMMARY_PROMPT_KEY: prompt,
+    }
+    if runtime_launch_allowed is not None:
+        payload[_AGENT_RUNTIME_LAUNCH_ALLOWED_KEY] = runtime_launch_allowed
+    return cfg.ConfigHandler.save_config(payload)
 
 
 def reset_agent_research_summary_prompt() -> bool:

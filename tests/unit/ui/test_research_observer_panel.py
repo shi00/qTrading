@@ -9,7 +9,7 @@ from decimal import Decimal
 from inspect import signature
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import flet as ft
 import pytest
@@ -580,6 +580,58 @@ def test_composer_renders_pending_error_and_structured_dispatch_reason() -> None
     assert field.disabled is True
     buttons = [item for item in _walk(control) if isinstance(item, (ft.FilledButton, ft.OutlinedButton))]
     assert buttons and all(button.disabled for button in buttons), "在途时模式与发送入口都必须禁用"
+
+
+def test_dispatch_closed_renders_settings_deep_link(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A-1：派发门闩关闭时给出直达「设置 → AI 大脑 → 研究配置」的引导按钮。"""
+
+    page = MagicMock()
+    monkeypatch.setattr("ui.views.research_observer_composer._get_page", lambda: page)
+    state = ResearchObserverState(
+        available=True,
+        composer_available=True,
+        last_dispatch_reason=DispatchReasonView(code="dispatch_closed"),
+    )
+
+    control = _build_composer(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+    )
+
+    guidance = next(
+        item
+        for item in _walk(control)
+        if isinstance(item, ft.TextButton) and item.key == "agent_research_open_research_settings"
+    )
+    cast(Any, guidance.on_click)(MagicMock())
+
+    from ui.pubsub_topics import TOPIC_NAVIGATE
+
+    page.pubsub.send_all_on_topic.assert_called_once_with(TOPIC_NAVIGATE, "settings:ai")
+
+
+def test_dispatch_reason_without_gate_closure_has_no_settings_link() -> None:
+    """其它零派发原因不追加设置入口（避免把所有失败都导向配置页）。"""
+
+    state = ResearchObserverState(
+        available=True,
+        composer_available=True,
+        last_dispatch_reason=DispatchReasonView(code="plan_unavailable"),
+    )
+
+    control = _build_composer(
+        state,
+        on_composer_text=_noop_text,
+        on_composer_mode=_noop_mode,
+        on_send=_noop,
+    )
+
+    assert not any(
+        isinstance(item, ft.TextButton) and item.key == "agent_research_open_research_settings"
+        for item in _walk(control)
+    )
 
 
 def test_mcp_scope_empty_catalogue_shows_honest_hint() -> None:

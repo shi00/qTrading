@@ -11,6 +11,7 @@ import flet as ft
 
 from ui.components.model_management_panel import format_cny_amount
 from ui.i18n import I18n
+from ui.pubsub_topics import TOPIC_NAVIGATE
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.research_observer_view_model import (
     COMPOSER_MODES,
@@ -67,6 +68,49 @@ def dispatch_reason_text(reason: DispatchReasonView) -> str:
         detail = ", ".join(f"{name}={value}" for name, value in reason.params)
         text = I18n.get("agent_research_dispatch_reason_detail_fmt").format(reason=text, detail=detail)
     return text
+
+
+def _get_page() -> ft.Page | None:
+    """当前页面引用（无页面上下文时返回 None，供事件回调安全降级）。"""
+
+    try:
+        return ft.context.page
+    except RuntimeError:
+        return None
+
+
+def open_research_settings() -> None:
+    """深链到「设置 → AI 大脑」（研究配置卡所在子页）。
+
+    与 home_view/task_center_view 同一 ``TOPIC_NAVIGATE`` 协议；发送在事件回调
+    中执行（不在渲染期），无页面上下文时静默忽略，不影响零派发原因展示。
+    """
+
+    page = _get_page()
+    pubsub = getattr(page, "pubsub", None)
+    if pubsub is not None:
+        pubsub.send_all_on_topic(TOPIC_NAVIGATE, "settings:ai")
+
+
+def _dispatch_reason_control(reason: DispatchReasonView) -> ft.Control:
+    """零派发原因 + 门闩关闭时的配置页引导入口（其它原因不追加入口）。"""
+
+    children: list[ft.Control] = [
+        ft.Text(dispatch_reason_text(reason), size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_HINT)
+    ]
+    if reason.code == "dispatch_closed":
+        children.append(
+            ft.TextButton(
+                key="agent_research_open_research_settings",
+                content=ft.Text(
+                    I18n.get("agent_research_open_research_settings"),
+                    size=AppStyles.FONT_SIZE_CAPTION,
+                ),
+                icon=ft.Icons.SETTINGS,
+                on_click=lambda _e: open_research_settings(),
+            )
+        )
+    return ft.Column(children, spacing=AppStyles.SPACING_XS)
 
 
 def build_mcp_scope(state: ResearchObserverState, on_toggle: Callable[[str], None]) -> list[ft.Control]:
@@ -519,13 +563,7 @@ def build_composer(
             )
         )
     if state.last_dispatch_reason:
-        rows.append(
-            ft.Text(
-                dispatch_reason_text(state.last_dispatch_reason),
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_HINT,
-            )
-        )
+        rows.append(_dispatch_reason_control(state.last_dispatch_reason))
     compaction_notice = build_compaction_notice(state)
     if compaction_notice is not None:
         rows.append(compaction_notice)
@@ -616,13 +654,7 @@ def build_composer_dock(
             )
         )
     if state.last_dispatch_reason:
-        rows.append(
-            ft.Text(
-                dispatch_reason_text(state.last_dispatch_reason),
-                size=AppStyles.FONT_SIZE_CAPTION,
-                color=AppColors.TEXT_HINT,
-            )
-        )
+        rows.append(_dispatch_reason_control(state.last_dispatch_reason))
     thinking_summary = build_thinking_summary(state)
     if thinking_summary is not None:
         rows.append(thinking_summary)

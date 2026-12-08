@@ -34,6 +34,7 @@ from utils.config.llm import (
     get_agent_research_summary_enabled,
     get_agent_research_summary_keep_messages,
     get_agent_research_summary_prompt,
+    get_agent_runtime_launch_allowed,
     is_agent_research_summary_prompt_default,
     reset_agent_research_summary_prompt,
     save_agent_research_config,
@@ -107,6 +108,31 @@ class TestSummaryDefaultAssetAlignment:
 
 
 class TestSingleSourceConfig:
+    def test_runtime_launch_switch_defaults_closed(self, fake_config: _FakeConfigHandler) -> None:
+        """A-1：执行引擎派发开关缺省关闭（fail-closed），未显式开启不派发。"""
+        assert get_agent_runtime_launch_allowed() is False
+
+    def test_runtime_launch_switch_saved_atomically_with_research_config(self, fake_config: _FakeConfigHandler) -> None:
+        saved = save_agent_research_config("sub", False, 12, "", runtime_launch_allowed=True)
+
+        assert saved is True
+        assert get_agent_runtime_launch_allowed() is True
+        assert get_agent_research_role() == "sub"
+
+    @pytest.mark.parametrize("bad_value", ["yes", 1])
+    def test_runtime_launch_switch_rejects_non_bool(self, fake_config: _FakeConfigHandler, bad_value: object) -> None:
+        saved = save_agent_research_config("main", True, 6, "", runtime_launch_allowed=cast(Any, bad_value))
+
+        assert saved is False
+        assert fake_config.saved_payloads == []
+
+    def test_runtime_launch_switch_omitted_keeps_existing_value(self, fake_config: _FakeConfigHandler) -> None:
+        """未传该参数（历史调用）不得把已开启的开关静默改回关闭。"""
+        save_agent_research_config("main", True, 6, "", runtime_launch_allowed=True)
+
+        assert save_agent_research_config("main", True, 6, "") is True
+        assert get_agent_runtime_launch_allowed() is True
+
     def test_save_then_read_roundtrip(self, fake_config: _FakeConfigHandler) -> None:
         saved = save_agent_research_config("sub", False, 12, "自定义摘要 Prompt")
 
@@ -165,6 +191,7 @@ class TestSettingsViewModelSharedSource:
                 "agent_research_summary_enabled": False,
                 "agent_research_summary_keep_messages": 9,
                 "agent_research_summary_prompt": "",
+                "agent_runtime_launch_allowed": True,
                 "llm_provider": "openai",
                 "llm_model": "gpt-x",
             }
@@ -177,7 +204,20 @@ class TestSettingsViewModelSharedSource:
         assert state.research_summary_keep_messages_value == "9"
         assert state.research_summary_prompt_value == RESEARCH_SUMMARY_PROMPT_DEFAULT
         assert state.research_summary_prompt_is_default is True
+        assert state.research_runtime_launch_allowed is True
         assert state.research_model_label == "openai/gpt-x"
+
+    @pytest.mark.asyncio
+    async def test_vm_save_writes_launch_switch(self, fake_config: _FakeConfigHandler, sync_thread_pool: None) -> None:
+        vm = AIBrainSettingsViewModel()
+        assert vm.state.research_runtime_launch_allowed is False
+        vm.set_research_runtime_launch_allowed(True)
+
+        saved = await vm.save_research_config()
+
+        assert saved is True
+        assert get_agent_runtime_launch_allowed() is True
+        assert vm.state.research_runtime_launch_allowed is True
 
     @pytest.mark.asyncio
     async def test_vm_save_writes_source_and_reloads(
@@ -283,6 +323,9 @@ class TestResearchConfigI18n:
         "research_config_saved",
         "research_config_save_failed",
         "research_config_keep_invalid",
+        "research_config_launch_allowed",
+        "research_config_launch_hint",
+        "agent_research_open_research_settings",
     )
 
     def test_keys_present_in_both_locales(self) -> None:
@@ -322,6 +365,7 @@ class TestResearchConfigCardWiring:
             research_summary_keep_messages_value="9",
             research_summary_prompt_value="自定义摘要",
             research_summary_prompt_is_default=False,
+            research_runtime_launch_allowed=True,
             research_model_label="openai/gpt-x",
         )
 
@@ -347,6 +391,15 @@ class TestResearchConfigCardWiring:
         assert switch.value is False
         cast(Any, switch.on_change)(types.SimpleNamespace(control=types.SimpleNamespace(value=True)))
         vm.set_research_summary_enabled.assert_called_once_with(True)
+
+        launch_switch = next(
+            widget
+            for widget in widgets
+            if isinstance(widget, ft.Switch) and widget.key == "research_config_launch_allowed_switch"
+        )
+        assert launch_switch.value is True
+        cast(Any, launch_switch.on_change)(types.SimpleNamespace(control=types.SimpleNamespace(value=False)))
+        vm.set_research_runtime_launch_allowed.assert_called_once_with(False)
 
         keep_field = next(
             widget

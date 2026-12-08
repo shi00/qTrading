@@ -264,6 +264,7 @@ def _accept_request(*, mode: Any = None) -> Any:
 
 
 def test_launch_gate_defaults_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.agent_wiring._config_launch_allowed", lambda: False)
     monkeypatch.delenv(AGENT_RUNTIME_LAUNCH_ALLOWED_ENV, raising=False)
     assert agent_runtime_launch_allowed() is False
     monkeypatch.setenv(AGENT_RUNTIME_LAUNCH_ALLOWED_ENV, "")
@@ -274,8 +275,26 @@ def test_launch_gate_defaults_closed(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("value", ["1", "true", "TRUE", "yes", "on"])
 def test_launch_gate_requires_explicit_config(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    monkeypatch.setattr("app.agent_wiring._config_launch_allowed", lambda: False)
     monkeypatch.setenv(AGENT_RUNTIME_LAUNCH_ALLOWED_ENV, value)
     assert agent_runtime_launch_allowed() is True
+
+
+def test_launch_gate_reads_product_config_when_env_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A-1：无环境变量时以设置页「研究配置」开关（产品配置）为准。"""
+    monkeypatch.delenv(AGENT_RUNTIME_LAUNCH_ALLOWED_ENV, raising=False)
+    monkeypatch.setattr("app.agent_wiring._config_launch_allowed", lambda: True)
+    assert agent_runtime_launch_allowed() is True
+    monkeypatch.setattr("app.agent_wiring._config_launch_allowed", lambda: False)
+    assert agent_runtime_launch_allowed() is False
+
+
+@pytest.mark.parametrize("value", ["0", "false", "FALSE", "no", "off"])
+def test_launch_gate_env_overrides_config_off(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    """A-1：环境变量保留覆盖权（可把配置打开的开关显式压制关闭）。"""
+    monkeypatch.setattr("app.agent_wiring._config_launch_allowed", lambda: True)
+    monkeypatch.setenv(AGENT_RUNTIME_LAUNCH_ALLOWED_ENV, value)
+    assert agent_runtime_launch_allowed() is False
 
 
 # --- 叶 runner 安装 + 模型桥身份 ---------------------------------------------
