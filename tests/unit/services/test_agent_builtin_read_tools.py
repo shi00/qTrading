@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+from dataclasses import replace
 from datetime import date, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pandas as pd
+import pytest
 
 import services.agent_service.builtin_read_tools as builtin_read_tools_module
 from core.agent_types import (
+    AgentErrorCode,
+    AgentServiceError,
     Mode,
     ReadState,
     Selection,
@@ -21,12 +26,16 @@ from core.agent_types import (
     VerificationState,
     to_wire_dict,
 )
+from data.persistence.daos.base_dao import EngineDisposedError
 from services.agent_service.builtin_read_tools import (
     EXECUTE_ONLY_TOOL_NAMES,
     GENERAL_READ_TOOL_NAMES,
     MAX_READ_CHARS,
     BuiltinReadScope,
     DaoBuiltinReadProvider,
+    _parse_as_of,
+    _safe_scalar,
+    _ts_code,
     build_builtin_read_tools,
 )
 
@@ -397,3 +406,352 @@ async def test_input_revision_is_passed_to_dao_and_read_query() -> None:
 
     assert source_dao.revisions == [3, 3]
     assert source_dao.reads[0][0].input_revision == 3
+
+
+# --- 覆盖补充：归属归一、标量清洗与异常/不可用分支（R19） ---
+
+
+class _ListRaisingSourceDao:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    async def list_prepared_sources(self, **kwargs: Any) -> Any:
+        raise self.exc
+
+    async def read_source(self, query: Any, *, user_scope: str) -> Any:
+        raise AssertionError("not reached")
+
+
+class _ReadRaisingSourceDao(_FakeSourceDao):
+    def __init__(self, exc: BaseException) -> None:
+        super().__init__((_summary(),))
+        self.exc = exc
+
+    async def read_source(self, query: Any, *, user_scope: str) -> Any:
+        raise self.exc
+
+
+class _RaisingReader:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    async def get_daily_quotes(self, **kwargs: Any) -> Any:
+        raise self.exc
+
+    async def get_daily_indicators(self, **kwargs: Any) -> Any:
+        raise self.exc
+
+    async def get_financial_reports_history(self, *args: Any, **kwargs: Any) -> Any:
+        raise self.exc
+
+    async def get_scored_stock_news(self, *args: Any, **kwargs: Any) -> Any:
+        raise self.exc
+
+
+_SERVICE_ERROR = AgentServiceError(AgentErrorCode.CONFIG_UNAVAILABLE, "db down", "identity-1")
+_FATAL_ERRORS = (EngineDisposedError("disposed"), asyncio.CancelledError())
+
+
+def _replace_dao(provider: DaoBuiltinReadProvider, dao: Any) -> DaoBuiltinReadProvider:
+    return replace(provider, dao=dao)
+
+
+async def test_tool_denies_when_execution_id_missing() -> None:
+    provider, source_dao = _provider()
+    tools = _tool_map(provider, Mode.DISCUSS)
+
+    result = _payload(
+        await tools["list_prepared_sources"].function(
+            SimpleNamespace(deps=SimpleNamespace(user_scope="u1", execution_id=""))
+        )
+    )
+
+    assert result == {"state": "denied", "reason": "scope_unavailable"}
+    assert source_dao.revisions == []
+
+
+async def test_tool_normalizes_invalid_input_revision_to_none() -> None:
+    provider, source_dao = _provider()
+    tools = _tool_map(provider, Mode.DISCUSS)
+    deps = SimpleNamespace(user_scope="u1", execution_id="exec-1", input_revision=True)
+
+    await tools["list_prepared_sources"].function(SimpleNamespace(deps=deps))
+
+    assert source_dao.revisions == [None]
+
+
+async def test_tool_passes_valid_input_revision() -> None:
+    provider, source_dao = _provider()
+    tools = _tool_map(provider, Mode.DISCUSS)
+    deps = SimpleNamespace(user_scope="u1", execution_id="exec-1", input_revision=3)
+
+    await tools["list_prepared_sources"].function(SimpleNamespace(deps=deps))
+
+    assert source_dao.revisions == [3]
+
+
+def test_safe_scalar_normalizes_missing_and_native_values() -> None:
+    class _Item:
+        def item(self) -> int:
+            return 7
+
+    class _BrokenItem:
+        def item(self) -> int:
+            raise TypeError("no scalar")
+
+    assert _safe_scalar(None) is None
+    assert _safe_scalar(float("nan")) is None
+    assert _safe_scalar(pd.NaT) is None
+    # pd.isna(序列) 返回数组，真值判断抛错 → 按原值返回（不猜测）。
+    assert _safe_scalar([1, 2]) == [1, 2]
+    assert _safe_scalar(date(2026, 1, 2)) == "2026-01-02"
+    assert _safe_scalar(_Item()) == 7
+    broken = _BrokenItem()
+    assert _safe_scalar(broken) is broken
+
+
+def test_parse_as_of_and_ts_code_reject_invalid_shapes() -> None:
+    assert _parse_as_of("   ") is None
+    assert _ts_code(cast_any(None)) is None
+    assert _ts_code("600519SH") is None
+    assert _ts_code("600519.HK") is None
+
+
+def cast_any(value: object) -> Any:
+    return value
+
+
+async def test_scoped_scope_skips_invalid_derived_ts_code() -> None:
+    provider, _ = _provider((_summary("stock:60051"),))
+
+    result = _payload(
+        await provider.read_scoped_stock_overview(
+            BuiltinReadScope("u1", "exec-1"), ts_code="600519.SH", as_of="2026-01-05"
+        )
+    )
+
+    assert result == {"state": "denied", "reason": "stock_scope_empty"}
+
+
+@pytest.mark.parametrize("exc", _FATAL_ERRORS)
+async def test_list_and_read_propagate_fatal_errors(exc: BaseException) -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+    listing = _replace_dao(_provider()[0], _ListRaisingSourceDao(exc))
+    reading = _replace_dao(_provider()[0], _ReadRaisingSourceDao(exc))
+
+    with pytest.raises(type(exc)) as raised:
+        await listing.list_prepared_sources(scope)
+    assert raised.value is exc
+    with pytest.raises(type(exc)) as raised:
+        await listing.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)
+    assert raised.value is exc
+    with pytest.raises(type(exc)) as raised:
+        await reading.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)
+    assert raised.value is exc
+    with pytest.raises(type(exc)) as raised:
+        await listing.read_source_text(scope, "stock:600519.SH")
+    assert raised.value is exc
+
+
+async def test_list_and_read_map_service_error_to_unavailable() -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+    provider = _replace_dao(_provider()[0], _ListRaisingSourceDao(_SERVICE_ERROR))
+
+    assert _payload(await provider.list_prepared_sources(scope)) == {
+        "state": "unavailable",
+        "reason": "CONFIG_UNAVAILABLE",
+    }
+    assert _payload(await provider.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)) == {
+        "state": "unavailable",
+        "reason": "CONFIG_UNAVAILABLE",
+    }
+    assert await provider.read_source_text(scope, "stock:600519.SH") is None
+
+
+async def test_read_prepared_source_maps_read_service_error_to_unavailable() -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+    provider = _replace_dao(_provider()[0], _ReadRaisingSourceDao(_SERVICE_ERROR))
+
+    result = _payload(await provider.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10))
+
+    assert result == {"state": "unavailable", "reason": "CONFIG_UNAVAILABLE"}
+
+
+async def test_scoped_source_scope_errors_fail_closed() -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+    service_error = _replace_dao(_provider()[0], _ListRaisingSourceDao(_SERVICE_ERROR))
+
+    for call in (
+        service_error.read_scoped_stock_overview(scope, ts_code="600519.SH", as_of="2026-01-05"),
+        service_error.read_scoped_financials(scope, ts_code="600519.SH", as_of="2026-01-05"),
+        service_error.read_scoped_news(scope, ts_code="600519.SH", as_of="2026-01-05"),
+    ):
+        assert _payload(await call) == {"state": "unavailable", "reason": "CONFIG_UNAVAILABLE"}
+
+    for exc in _FATAL_ERRORS:
+        fatal = _replace_dao(_provider()[0], _ListRaisingSourceDao(exc))
+        with pytest.raises(type(exc)) as raised:
+            await fatal.read_scoped_stock_overview(scope, ts_code="600519.SH", as_of="2026-01-05")
+        assert raised.value is exc
+
+
+async def test_read_prepared_source_reports_unreadable_locator_states() -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+    pending, _ = _provider((_summary(read_state=ReadState.UNREAD),))
+    missing = _replace_dao(_provider()[0], _FakeSourceDao((replace(_summary(), locator_payload=None),)))
+    invalid = _replace_dao(_provider()[0], _FakeSourceDao((replace(_summary(), locator_payload="{not-json"),)))
+    empty = _provider(body="   ")[0]
+
+    assert _payload(await pending.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)) == {
+        "state": "unavailable",
+        "reason": "source_unread",
+    }
+    assert _payload(await missing.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)) == {
+        "state": "unavailable",
+        "reason": "locator_missing",
+    }
+    assert _payload(await invalid.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)) == {
+        "state": "unavailable",
+        "reason": "locator_invalid",
+    }
+    assert _payload(await empty.read_prepared_source(scope, source_id="stock:600519.SH", offset=0, limit=10)) == {
+        "state": "unavailable",
+        "reason": "representation_not_available",
+    }
+
+
+async def test_read_source_text_returns_body_only_when_fully_readable() -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+    provider, _ = _provider()
+
+    assert await provider.read_source_text(scope, "stock:600519.SH") == "正文内容" * 2000
+    assert await provider.read_source_text(scope, "attachment:404") is None
+
+    for summary in (
+        _summary(read_state=ReadState.UNREAD),
+        _summary(disabled_at="2026-01-02T00:00:00Z"),
+        _summary(disabled_inherited=True),
+        _summary(tombstoned=True),
+        replace(_summary(), locator_payload=None),
+        replace(_summary(), locator_payload="{not-json"),
+    ):
+        unreadable = _replace_dao(provider, _FakeSourceDao((summary,)))
+        assert await unreadable.read_source_text(scope, "stock:600519.SH") is None
+
+    blank = _provider(body="   ")[0]
+    assert await blank.read_source_text(scope, "stock:600519.SH") is None
+
+
+async def test_read_source_text_read_failure_paths() -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+
+    for exc in _FATAL_ERRORS:
+        with pytest.raises(type(exc)) as raised:
+            await _replace_dao(_provider()[0], _ReadRaisingSourceDao(exc)).read_source_text(scope, "stock:600519.SH")
+        assert raised.value is exc
+
+    service_failed = _replace_dao(_provider()[0], _ReadRaisingSourceDao(_SERVICE_ERROR))
+    assert await service_failed.read_source_text(scope, "stock:600519.SH") is None
+
+
+async def test_scoped_tool_rejects_malformed_ts_code() -> None:
+    provider, _ = _provider()
+
+    result = _payload(
+        await provider.read_scoped_stock_overview(
+            BuiltinReadScope("u1", "exec-1"), ts_code="600519.HK", as_of="2026-01-05"
+        )
+    )
+
+    assert result == {"state": "denied", "reason": "invalid_ts_code"}
+
+
+@pytest.mark.parametrize("exc", (*_FATAL_ERRORS, _SERVICE_ERROR))
+async def test_scoped_overview_fails_closed_on_market_reader_error(exc: BaseException) -> None:
+    provider = replace(_provider()[0], quote_dao=_RaisingReader(exc))
+    scope = BuiltinReadScope("u1", "exec-1")
+
+    if isinstance(exc, AgentServiceError):
+        result = _payload(await provider.read_scoped_stock_overview(scope, ts_code="600519.SH", as_of="2026-01-05"))
+        assert result == {"state": "unavailable", "reason": "CONFIG_UNAVAILABLE"}
+    else:
+        with pytest.raises(type(exc)) as raised:
+            await provider.read_scoped_stock_overview(scope, ts_code="600519.SH", as_of="2026-01-05")
+        assert raised.value is exc
+
+
+@pytest.mark.parametrize("exc", (*_FATAL_ERRORS, _SERVICE_ERROR))
+async def test_scoped_financials_fail_closed_on_reader_error(exc: BaseException) -> None:
+    provider = replace(_provider()[0], financial_dao=_RaisingReader(exc))
+    scope = BuiltinReadScope("u1", "exec-1")
+
+    if isinstance(exc, AgentServiceError):
+        result = _payload(await provider.read_scoped_financials(scope, ts_code="600519.SH", as_of="2026-01-05"))
+        assert result == {"state": "unavailable", "reason": "CONFIG_UNAVAILABLE"}
+    else:
+        with pytest.raises(type(exc)) as raised:
+            await provider.read_scoped_financials(scope, ts_code="600519.SH", as_of="2026-01-05")
+        assert raised.value is exc
+
+
+async def test_scoped_financials_without_rows_is_unavailable() -> None:
+    class _EmptyFinancials(_FakeFinancialDao):
+        async def get_financial_reports_history(
+            self, ts_code: str, periods: int = 8, as_of_date: Any = None
+        ) -> pd.DataFrame:
+            return pd.DataFrame()
+
+    provider = replace(_provider()[0], financial_dao=_EmptyFinancials())
+
+    result = _payload(
+        await provider.read_scoped_financials(BuiltinReadScope("u1", "exec-1"), ts_code="600519.SH", as_of="2026-01-05")
+    )
+
+    assert result == {"state": "unavailable", "reason": "no_financials_on_or_before_as_of"}
+
+
+@pytest.mark.parametrize("exc", (*_FATAL_ERRORS, _SERVICE_ERROR))
+async def test_scoped_news_fail_closed_on_reader_error(exc: BaseException) -> None:
+    provider = replace(_provider()[0], news_dao=_RaisingReader(exc))
+    scope = BuiltinReadScope("u1", "exec-1")
+
+    if isinstance(exc, AgentServiceError):
+        result = _payload(await provider.read_scoped_news(scope, ts_code="600519.SH", as_of="2026-01-05"))
+        assert result == {"state": "unavailable", "reason": "CONFIG_UNAVAILABLE"}
+    else:
+        with pytest.raises(type(exc)) as raised:
+            await provider.read_scoped_news(scope, ts_code="600519.SH", as_of="2026-01-05")
+        assert raised.value is exc
+
+
+async def test_scoped_news_denies_before_reader_and_reports_empty_and_truncation() -> None:
+    scope = BuiltinReadScope("u1", "exec-1")
+    provider, _ = _provider()
+
+    denied = _payload(await provider.read_scoped_news(scope, ts_code="000001.SZ", as_of="2026-01-05"))
+    assert denied == {"state": "denied", "reason": "ts_code_not_in_scope"}
+
+    class _EmptyNews(_FakeNewsDao):
+        async def get_scored_stock_news(
+            self, ts_code: str, start_time: Any = None, end_time: Any = None
+        ) -> pd.DataFrame:
+            return pd.DataFrame()
+
+    class _LongNews(_FakeNewsDao):
+        async def get_scored_stock_news(
+            self, ts_code: str, start_time: Any = None, end_time: Any = None
+        ) -> pd.DataFrame:
+            return pd.DataFrame(
+                [{"ts_code": ts_code, "publish_time": "2026-01-03 09:00:00", "title": "a", "content": "x" * 600}]
+            )
+
+    empty = _payload(
+        await replace(provider, news_dao=_EmptyNews()).read_scoped_news(scope, ts_code="600519.SH", as_of="2026-01-05")
+    )
+    assert empty == {"state": "unavailable", "reason": "no_news_in_window"}
+
+    long_news = _payload(
+        await replace(provider, news_dao=_LongNews()).read_scoped_news(scope, ts_code="600519.SH", as_of="2026-01-05")
+    )
+    assert len(long_news["items"][0]["content"]) == 500
+    assert long_news["items"][0]["content_truncated"] is True
