@@ -54,6 +54,7 @@ from services.agent_service.main_turn import (
     LoopRunState,
     MainTurnRequest,
 )
+from services.agent_service.research_budget import research_cost_limit_usd
 from services.agent_service.stream_events import (
     SessionStreamEvent,
     SessionStreamHub,
@@ -264,7 +265,12 @@ async def _invoke_agent(
     )
     run_kwargs: dict[str, Any] = {
         # 与旧 ExecutionLoop 的 LoopLimits 对齐：模型请求 24 次、工具调用 20 次后显式失败。
-        "usage_limits": UsageLimits(request_limit=MAIN_TURN_MAX_REQUESTS, tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS),
+        # C-2：研究配置了单次费用上限时同源叠加（美元），未配置为 None（不限制）。
+        "usage_limits": UsageLimits(
+            request_limit=MAIN_TURN_MAX_REQUESTS,
+            tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS,
+            cost_limit=research_cost_limit_usd(),
+        ),
         # 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀）；空集等价于旧行为。
         "message_history": list(request.history_messages),
         # A-5a：受控只读工具按本次执行身份取资料/标的，模型不可指定归属。

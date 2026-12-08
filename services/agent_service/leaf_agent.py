@@ -80,6 +80,7 @@ from services.agent_service.leaf_runtime import (
     require_leaf_turn_timeout,
 )
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
+from services.agent_service.research_budget import research_cost_limit_usd
 from services.agent_service.research_verification import EvidenceCollector, ResearchVerification
 from services.agent_service.roles import RoleCatalogService
 from services.agent_service.stream_events import SessionStreamEvent, build_sdk_event_stream_handler
@@ -824,9 +825,17 @@ def _final_response_complete(result: Any) -> bool:
 
 
 def _leaf_usage_limits() -> UsageLimits:
-    """叶运行预算（2.77.0 #14154）：子运行请求计入同一限制，故预留描述子请求配额。"""
+    """叶运行预算（2.77.0 #14154）：子运行请求计入同一限制，故预留描述子请求配额。
 
-    return UsageLimits(request_limit=MAX_TOOL_ROUNDS + 2, tool_calls_limit=MAX_TOOL_ROUNDS)
+    C-2：设置页配置了「单次研究费用上限」时叠加美元 ``cost_limit``；未配置为
+    ``None``（不限制），由 ``WrapUpAtLimits`` 在逼近上限时要求模型先收尾。
+    """
+
+    return UsageLimits(
+        request_limit=MAX_TOOL_ROUNDS + 2,
+        tool_calls_limit=MAX_TOOL_ROUNDS,
+        cost_limit=research_cost_limit_usd(),
+    )
 
 
 def _authorized_connection_id(binding: LeafModelBinding) -> str | None:

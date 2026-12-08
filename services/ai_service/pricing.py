@@ -40,7 +40,7 @@ _USD_TO_CNY_RATE = 7.2  # NOTE(lazy): 估算汇率默认值，不实时拉取. c
 _USD_TO_CNY_RATE_KEY = "ai_usd_to_cny_rate"
 
 
-def _get_usd_to_cny_rate() -> float:
+def get_usd_to_cny_rate() -> float:
     """读取换算汇率：设置页配置优先，缺省/非法回退默认 7.2（正数才采纳）。"""
     try:
         from utils.config_handler import ConfigHandler  # lazy-import: services 可依赖 utils
@@ -116,7 +116,7 @@ def estimate_cost(
         )
         return None
 
-    cost = (in_usd + out_usd) * _get_usd_to_cny_rate()
+    cost = (in_usd + out_usd) * get_usd_to_cny_rate()
     # D06-11：非有限/负成本属异常数值，返回 None（成本未知），不把异常透出为可信成本。
     if not math.isfinite(cost) or cost < 0:
         return None

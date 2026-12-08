@@ -36,6 +36,7 @@ from ui.viewmodels.ai_brain_settings_view_model import (
 from utils.config.llm import RESEARCH_ROLE_KEYS, RESEARCH_SUMMARY_KEEP_MESSAGES_MAX, RESEARCH_SUMMARY_KEEP_MESSAGES_MIN
 
 _INPUT_WIDTH_SMALL = 120
+_INPUT_WIDTH_MEDIUM = 200
 
 
 def _build_budget_and_model_rows(model_label: str, budget_text: str) -> ft.Column:
@@ -106,6 +107,18 @@ def ResearchConfigCard(
                 ),
                 _build_budget_and_model_rows(state.research_model_label, budget_text),
                 ft.Divider(height=20, color=AppColors.BORDER),
+                # C-2: 单次研究费用上限（元）；留空/0 = 不限制，保存后由 UsageLimits.cost_limit 熔断。
+                ft.TextField(
+                    key="research_config_cost_limit_field",
+                    label=I18n.get("research_config_cost_limit_label"),
+                    value=state.research_cost_limit_value,
+                    width=_INPUT_WIDTH_MEDIUM,
+                    keyboard_type=ft.KeyboardType.NUMBER,
+                    hint_text=I18n.get("research_config_cost_limit_hint"),
+                    on_change=safe_on_change(
+                        lambda e: vm.set_research_cost_limit(str(get_control_value(e.control, ft.TextField)))
+                    ),
+                ),
                 ft.Dropdown(
                     label=I18n.get("research_config_role_label"),
                     value=state.research_role,
