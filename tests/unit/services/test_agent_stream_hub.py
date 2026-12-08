@@ -10,13 +10,17 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 from pydantic_ai.messages import (
     FinalResultEvent,
     FunctionToolCallEvent,
+    ModelRequestAttempt,
+    ModelResponse,
     ModelResponseOrigin,
+    ModelResponseRejectedEvent,
     PartDeltaEvent,
     PartStartEvent,
     TextPart,
@@ -150,6 +154,35 @@ class TestSdkStreamProjector:
         assert [event.kind for event in projector.project(_text_delta("步骤0", origin=step0))] == ["text_delta"]
         # 新步骤不是对旧步骤的取代：不产生 reset。
         assert [event.kind for event in projector.project(_text_delta("步骤1", origin=step1))] == ["text_delta"]
+
+    def test_rejected_response_emits_reset(self) -> None:
+        """2.78.0 #15126：被拒响应不再重试时必须清空本步骤已透出的旧分片。"""
+
+        projector = SdkStreamProjector()
+        rejected = ModelResponseRejectedEvent(
+            response=ModelResponse(parts=[]),
+            reason=ModelRequestAttempt(
+                model_name="m-1",
+                outcome="rejected",
+                timestamp=datetime.now(UTC),
+                duration=timedelta(seconds=1),
+            ),
+            run_step=0,
+            attempt=1,
+        )
+
+        assert [event.kind for event in projector.project(rejected)] == ["reset"]
+
+    def test_output_tool_parts_are_not_exposed_as_tool_calls(self) -> None:
+        """2.78.0 #14707：输出工具（成果提交）与普通工具彻底隔离（按 tool_kind 判定）。"""
+
+        projector = SdkStreamProjector()
+
+        assert projector.project(FunctionToolCallEvent(ToolCallPart(tool_name="final_result"))) == ()
+        assert [
+            event.kind for event in projector.project(FunctionToolCallEvent(ToolCallPart(tool_name="web_search")))
+        ] == ["tool_call"]
+        assert projector.project(FunctionToolCallEvent(ToolCallPart(tool_name="leaf_report", tool_kind="output"))) == ()
 
 
 class TestStreamEventHandler:

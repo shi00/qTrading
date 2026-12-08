@@ -34,7 +34,7 @@ from pydantic_ai_harness.compaction import (
     SlidingWindowCompaction,
     TieredCompaction,
 )
-from pydantic_ai_harness.current_time import CurrentTime
+from pydantic_ai_harness.announce_current_time import AnnounceCurrentTime
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.label_cross_model_history import LabelCrossModelHistory
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -86,7 +86,7 @@ __all__ = [
 #: 边界能力是否已有生产宿主（叶 Agent）消费；生产宿主见模块说明。
 BOUNDARY_HOST_WIRED: Final[bool] = True
 
-#: Agent 提示模型的时区（``CurrentTime`` 只用日期精度，不引入本地时钟读取）。
+#: Agent 提示模型的时区（``AnnounceCurrentTime`` 只用日期精度，不引入本地时钟读取）。
 AGENT_TIMEZONE: Final[str] = "Asia/Shanghai"
 
 #: 工具结果溢出阈值（字符）：达到即落溢出仓并给模型句柄 + 预览。
@@ -101,16 +101,21 @@ def _format_tool_error(_ctx: Any, info: Any) -> str:
     return f"工具 {info.name} 调用失败（{type(info.error).__name__}），请调整参数或改用其它工具。"
 
 
-def build_agent_resilience_capabilities(*, tool_budget_total: int | None = None) -> tuple[AbstractCapability[Any], ...]:
+def build_agent_resilience_capabilities(
+    *, tool_budget_total: int | None = None, wrap_up_before_timeout: bool = True
+) -> tuple[AbstractCapability[Any], ...]:
     """C8 容错护栏（叶与主回合共用；正交装配，全部为逐调用/逐请求钩子）。
 
     - ``RepairToolArguments``：参数不合 schema 时让模型修复重试，不直接失败；
     - ``ReportToolErrors``：工具异常按最小事实回给模型（零异常正文外泄，R9）；
     - ``ToolBudgets``：逐运行工具调用总量上限（超限以工具结果拒绝，不中断运行）；
     - ``DetectLoops``：重复/交替调用与重复文本探测（默认 nudge，不抛错）；
-    - ``WrapUpAtLimits``：预算将尽时要求模型先给最终答复；
+    - ``WrapUpAtLimits``：预算将尽时要求模型先给最终答复；``wrap_up_before_timeout``
+      控制是否按 ``agent.run(timeout=...)`` 期限提前收尾——叶为 ``True``（抢救
+      已有成果落 ``partial``），主回合为 ``False``（截断的计划不得当完整落库，
+      由调用方检查 ``wrapped_up_by`` 显式拒绝）；
     - ``ReportRemainingBudget``：逐请求注入剩余预算（无 spend 限额时不产生内容）；
-    - ``CurrentTime``：按固定时区注入当前日期（不读本地时钟）；
+    - ``AnnounceCurrentTime``：按固定时区注入当前日期（不读本地时钟）；
     - ``LabelCrossModelHistory``：跨模型继承历史显式标注为「非你所写」。
     """
 
@@ -119,9 +124,9 @@ def build_agent_resilience_capabilities(*, tool_budget_total: int | None = None)
         ReportToolErrors(format_error=_format_tool_error),
         ToolBudgets(total=tool_budget_total),
         DetectLoops(),
-        WrapUpAtLimits(),
+        WrapUpAtLimits(timeout_margin=0.0 if wrap_up_before_timeout else None),
         ReportRemainingBudget(),
-        CurrentTime(timezone=AGENT_TIMEZONE),
+        AnnounceCurrentTime(timezone=AGENT_TIMEZONE),
         LabelCrossModelHistory(),
     )
 
@@ -147,7 +152,9 @@ def build_main_turn_capabilities(
       fail-closed 语义处理，不猜默认窗口（R21）。
     """
 
-    capabilities: list[AbstractCapability[Any]] = list(build_agent_resilience_capabilities())
+    capabilities: list[AbstractCapability[Any]] = list(
+        build_agent_resilience_capabilities(wrap_up_before_timeout=False)
+    )
     thinking_policy = resolve_leaf_thinking_policy(snapshot, scenario_id=scenario_id, connection_id=connection_id)
     if thinking_policy is not None:
         capabilities.append(

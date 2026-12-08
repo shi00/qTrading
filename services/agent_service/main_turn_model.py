@@ -33,6 +33,7 @@ from pydantic_ai import Agent, DeferredToolRequests, UsageLimits
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.planning import Planning, PlanStore
+from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 
 from core.agent_types import AgentErrorCode, AgentServiceError, LeafQuestionSpec, Mode, stable_id
 from services.agent_service.capability_wiring import build_main_turn_capabilities
@@ -275,6 +276,17 @@ async def _invoke_agent(
         # 增量文本/工具/压缩事件实时透出；未订阅时保持原非流式路径不变。
         run_kwargs["event_stream_handler"] = build_sdk_event_stream_handler(on_event)
     result = await agent.run(_turn_prompt(request), **run_kwargs)
+    if request.mode is Mode.PLAN:
+        # 预算/期限收尾（``WrapUpAtLimits``）会让计划在半截处停下：不得把截断的
+        # 计划当作完整 ``PLANNED`` 落库（R21）。主回合不按期限提前收尾，此处仅
+        # 防御请求/工具/费用上限触发的收尾。
+        wrap_up_limit = wrapped_up_by(result.all_messages())
+        if wrap_up_limit is not None:
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                f"main turn plan wrapped up at limit {wrap_up_limit}",
+                request.identity.execution_id,
+            )
     return result.output
 
 

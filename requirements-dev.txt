@@ -446,15 +446,15 @@ pydantic==2.14.3
     #   pydantic-ai-slim
     #   pydantic-graph
     #   pydantic-settings
-pydantic-ai-harness==0.77.0
+pydantic-ai-harness==0.79.0
     # via astockscreener (pyproject.toml)
-pydantic-ai-slim==2.77.0
+pydantic-ai-slim==2.79.0
     # via
     #   astockscreener (pyproject.toml)
     #   pydantic-ai-harness
 pydantic-core==2.50.4
     # via pydantic
-pydantic-graph==2.77.0
+pydantic-graph==2.79.0
     # via pydantic-ai-slim
 pydantic-settings==2.16.2
     # via

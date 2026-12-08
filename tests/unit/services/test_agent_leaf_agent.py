@@ -66,6 +66,7 @@ from services.agent_service.leaf_agent import (
     LEAF_EMPTY_RESULT,
     LEAF_INPUT_DIGEST_MISSING,
     LEAF_MODEL_FAILED,
+    LEAF_MODEL_FEATURE_UNSUPPORTED,
     LEAF_MODEL_PROTOCOL_FAILED,
     LEAF_MODEL_REF_UNAVAILABLE,
     LEAF_MODEL_REFUSED,
@@ -655,7 +656,7 @@ class TestRunLeafAgentSuccess:
             "DetectLoops",
             "WrapUpAtLimits",
             "ReportRemainingBudget",
-            "CurrentTime",
+            "AnnounceCurrentTime",
             "LabelCrossModelHistory",
         } <= names
         budgets = next(capability for capability in capabilities if isinstance(capability, ToolBudgets))
@@ -885,6 +886,22 @@ class TestRunLeafAgentFailures:
 
         assert outcome.state == "failed"
         assert outcome.error_code == LEAF_MODEL_REQUEST_REJECTED
+        assert dao.drafts == []
+
+    async def test_feature_unsupported_maps_to_dedicated_code(self, _fake_agent: type[_FakeAgent]) -> None:
+        """K-U05（2.78.0 #14983）：冻结连接不支持所需特性时与「提供方拒收」分类不同。"""
+
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        _fake_agent.error = ModelFeatureUnsupportedError(
+            "provider-model-1", "structured_output", "model does not support structured output"
+        )
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_MODEL_FEATURE_UNSUPPORTED
         assert dao.drafts == []
 
     async def test_model_refusal_maps_to_refused_without_leaking_body(
