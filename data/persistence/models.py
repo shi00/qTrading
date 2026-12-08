@@ -1462,8 +1462,8 @@ class AgentAssetVersion(Base):
             name="read_state",
         ),
         CheckConstraint(
-            "verification_state IN ('program_verified', 'human_verified', 'unverified', "
-            "'unknown', 'source_unavailable')",
+            "verification_state IN ('program_verified', 'partial_verified', 'human_verified', "
+            "'unverified', 'unknown', 'source_unavailable')",
             name="verification_state",
         ),
         CheckConstraint("body_text IS NULL OR body_ref IS NULL", name="body_exclusive"),
