@@ -260,6 +260,16 @@ class ResearchObserverFacadeRouter:
 
         await self.composer.prepare_draft_send(session_id, draft_revision)
 
+    async def confirm_preflight_and_send(self) -> None:
+        """确认本次外发并按当前资料发送首问（逐派发仍在执行期重新核权）。"""
+
+        await self.composer.confirm_preflight_and_send()
+
+    def cancel_preflight(self) -> None:
+        """取消本次外发确认（保留正文与资料，不发送）。"""
+
+        self.composer.cancel_preflight()
+
     async def start_confirmed_plan(self) -> None:
         await self.composer.start_confirmed_plan()
 

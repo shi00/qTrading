@@ -15,7 +15,6 @@ from utils.thread_pool import TaskType, ThreadPoolManager
 from ui.viewmodels.research_observer_view_model import (
     BUDGET_DEBOUNCE_SECONDS,
     COMPOSER_MODES,
-    MATERIALS_CONSENT_REQUIRED_KEY,
     MATERIALS_UNAVAILABLE_EMPTY,
     MATERIALS_UNAVAILABLE_NO_TARGET,
     MATERIALS_UNAVAILABLE_NOT_WIRED,
@@ -261,6 +260,86 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
             await self._refresh(target.session_id)
 
     # -- 研究侧 MCP 范围（J25） --------------------------------------------
+
+    def cancel_preflight(self) -> None:
+        """取消本次外发确认（保留正文与资料，不发送）。"""
+
+        self._set_state(
+            preflight_pending=False,
+            preflight_materials=(),
+            preflight_error_key=None,
+            preflight_error_code=None,
+        )
+
+    async def confirm_preflight_and_send(self) -> None:
+        """确认本次外发并按当前资料发送首问（一键，但仍逐派发新鲜核权）。
+
+        - 确认只覆盖本次发送；资料并入会话草稿后携带其冻结 ``source_refs`` 受理，
+          真正的逐派发资料许可仍由执行期决定创建并逐次核权（ADR-0016），不落跨轮
+          总许可；
+        - 确认后资料已变化（增删）即拒绝，不把「已确认范围」外发成别的范围（R21）；
+        - 无当前会话/资料并入失败如实报原因，资料与正文保留，可重试。
+        """
+
+        state = self._state
+        if not state.preflight_pending or state.composer_pending:
+            return
+        if state.materials != state.preflight_materials:
+            self._set_state(
+                preflight_pending=False,
+                preflight_materials=(),
+                composer_error_key="agent_research_preflight_stale",
+            )
+            return
+        session_id = self._shell.state.session_id
+        if session_id is None:
+            self._set_state(
+                preflight_pending=False,
+                composer_error_key="agent_research_preflight_no_session",
+            )
+            return
+        if self._service is None or not state.materials_transfer_available:
+            self._set_state(preflight_error_key=state.materials_transfer_unavailable_key)
+            return
+        materials = tuple(_to_service_material(material) for material in state.materials)
+        command_id = _materials_command_id(session_id, self._shell.state.session_draft_revision, state.materials)
+        self._set_state(preflight_error_key=None, preflight_error_code=None)
+        try:
+            preparer = _business_research_preparer(self._service)
+            merged = await preparer.add_materials_to_session(
+                user_scope=self._user_scope,
+                target_session_id=session_id,
+                materials=materials,
+                command_id=command_id,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            code = str(getattr(exc, "code", type(exc).__name__))
+            self._set_state(
+                preflight_error_key=MATERIAL_TRANSFER_ERROR_KEYS.get(code, "agent_research_preflight_merge_failed"),
+                preflight_error_code=code,
+            )
+            return
+        revision = merged.draft_revision
+        self._set_state(materials=(), rejected_materials=())
+        self._shell.apply_state(session_draft_revision=revision)
+        await self._shell.load_draft(session_id, revision)
+        draft = self._shell.state.session_draft
+        if draft is None or draft.draft_revision != revision:
+            self._set_state(
+                preflight_pending=False,
+                preflight_materials=(),
+                composer_error_key="agent_research_preflight_stale",
+            )
+            return
+        self._set_state(
+            preflight_pending=False,
+            preflight_materials=(),
+            composer_source_refs=draft.source_refs,
+            composer_source_draft_revision=draft.draft_revision,
+        )
+        await self.send_first_question()
 
     async def load_mcp_scope(self) -> None:
         """读取可选的 MCP 服务目录；目录未接线保持不可用，读取失败如实报错。"""
@@ -738,7 +817,13 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
         if self._state.composer_pending:
             return
         if self._state.materials:
-            self._set_state(composer_error_key=MATERIALS_CONSENT_REQUIRED_KEY)
+            # 携带本地资料：先就地确认本次外发范围（不静默发送、不落跨轮总许可）。
+            self._set_state(
+                preflight_pending=True,
+                preflight_materials=self._state.materials,
+                preflight_error_key=None,
+                composer_error_key=None,
+            )
             return
         source_refs = self._state.composer_source_refs
         prepared_revision = self._state.composer_source_draft_revision

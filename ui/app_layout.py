@@ -1284,6 +1284,16 @@ def AgentDrawersHost(
         if page is not None and research_vm.state.available:
             page.run_task(research_vm.prepare_draft_send, session_id, draft_revision)
 
+    def _confirm_preflight() -> None:
+        """确认本次外发并发送（资料并入会话草稿后携带冻结引用；逐派发仍重新核权）。"""
+        page = _get_page()
+        if page is not None and research_vm.state.available:
+            page.run_task(research_vm.confirm_preflight_and_send)
+
+    def _cancel_preflight() -> None:
+        if research_vm.state.available:
+            research_vm.cancel_preflight()
+
     def _send_first_question() -> None:
         """首问发送（异步调度；事件处理器内不做同步 IO，R16）。"""
 
@@ -1632,6 +1642,8 @@ def AgentDrawersHost(
                 on_load_artifact=_load_artifact,
                 on_load_draft=_load_draft,
                 on_send_draft=_send_draft,
+                on_confirm_preflight=_confirm_preflight,
+                on_cancel_preflight=_cancel_preflight,
                 on_toggle_artifact_selection=research_vm.toggle_artifact_selection,
                 on_select_all_artifacts=research_vm.select_all_artifacts,
                 on_clear_artifact_selection=research_vm.clear_artifact_selection,
