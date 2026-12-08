@@ -705,6 +705,8 @@ def build_composer_dock(
     on_toggle_role_skill: Callable[[str, str], None] = _ignore_text_pair,
     options_expanded: bool = False,
     on_toggle_options: Callable[[], None] = _ignore_click,
+    on_toggle_compact: Callable[[], None] = _ignore_click,
+    on_compact_focus_change: Callable[[str], None] = _ignore_text,
     extra_options: list[ft.Control] | None = None,
     on_confirm_preflight: Callable[[], None] = _ignore_click,
     on_cancel_preflight: Callable[[], None] = _ignore_click,
@@ -771,6 +773,27 @@ def build_composer_dock(
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
     )
+    rows.append(
+        ft.Checkbox(
+            key="agent_research_compact_toggle",
+            label=I18n.get("agent_research_compact_next"),
+            value=state.composer_compact_next,
+            disabled=not state.composer_available or state.composer_pending,
+            on_change=lambda _e: on_toggle_compact(),
+        )
+    )
+    if state.composer_compact_next:
+        rows.append(
+            ft.TextField(
+                key="agent_research_compact_focus",
+                value=state.composer_compact_focus,
+                label=I18n.get("agent_research_compact_focus"),
+                hint_text=I18n.get("agent_research_compact_focus_hint"),
+                text_size=AppStyles.FONT_SIZE_BODY_SM,
+                disabled=not state.composer_available or state.composer_pending,
+                on_change=lambda e: on_compact_focus_change(e.control.value or ""),
+            )
+        )
     if state.composer_error_key:
         rows.append(
             ft.Text(

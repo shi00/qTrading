@@ -1712,7 +1712,11 @@ def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
         options_expanded=True,
     )
 
-    checkbox = next(item for item in _walk(control) if isinstance(item, ft.Checkbox))
+    checkbox = next(
+        item
+        for item in _walk(control)
+        if isinstance(item, ft.Checkbox) and item.key == "agent_research_deep_review_toggle"
+    )
     assert checkbox.key == "agent_research_deep_review_toggle"
     assert checkbox.value is False
     assert checkbox.label == I18n.get("agent_research_deep_review_toggle")

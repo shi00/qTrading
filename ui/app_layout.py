@@ -1658,6 +1658,8 @@ def AgentDrawersHost(
                 on_cancel_export=research_vm.cancel_selected_export,
                 on_composer_text=research_vm.set_composer_text,
                 on_composer_mode=research_vm.set_composer_mode,
+                on_toggle_compact=lambda: research_vm.set_composer_compact(not research_vm.state.composer_compact_next),
+                on_compact_focus_change=research_vm.set_composer_compact_focus,
                 on_send=_send_first_question,
                 on_start_plan=_start_confirmed_plan,
                 message_handlers=message_handlers,

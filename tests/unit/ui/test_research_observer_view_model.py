@@ -1710,6 +1710,7 @@ class _FakeIntake:
         self.revise_calls: list[tuple[str | None, str | None]] = []
         self.model_connection_calls: list[str | None] = []
         self.deep_review_calls: list[bool] = []
+        self.compact_calls: list[tuple[bool, str | None]] = []
 
     async def start_question(
         self,
@@ -1727,8 +1728,11 @@ class _FakeIntake:
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
         source_refs: Any = (),
+        compact: bool = False,
+        compact_focus: str | None = None,
     ) -> Any:
         self.deep_review_calls.append(deep_review)
+        self.compact_calls.append((compact, compact_focus))
         self.question_calls.append((text, mode, session_id, expected_revision, mcp_selection))
         self.revise_calls.append((revise_source_message_id, revise_causal_cutoff_message_id))
         self.model_connection_calls.append(model_connection_id)
@@ -1769,6 +1773,21 @@ class TestComposer:
 
         assert vm.state.composer_error_key == UNAVAILABLE_NOT_WIRED
         assert vm.state.composer_text == "研究问题"
+
+    @pytest.mark.asyncio
+    async def test_send_passes_compact_focus_once_and_clears_toggle(self) -> None:
+        service = _FakeService()
+        intake = _FakeIntake()
+        vm = ResearchObserverViewModel(service, intake=intake)
+        vm.set_composer_text("研究银行股")
+        vm.set_composer_compact(True)
+        vm.set_composer_compact_focus("  保留风险偏好  ")
+
+        await vm.send_first_question()
+
+        assert intake.compact_calls == [(True, "保留风险偏好")]
+        assert vm.state.composer_compact_next is False, "整理上下文仅对本轮生效"
+        assert vm.state.composer_compact_focus == ""
 
     @pytest.mark.asyncio
     async def test_send_first_question_uses_selected_mode_and_clears_text(self) -> None:

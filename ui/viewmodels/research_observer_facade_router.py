@@ -201,6 +201,12 @@ class ResearchObserverFacadeRouter:
     def set_composer_mode(self, mode: str) -> None:
         self.composer.set_composer_mode(mode)
 
+    def set_composer_compact(self, enabled: bool) -> None:
+        self.composer.set_composer_compact(enabled)
+
+    def set_composer_compact_focus(self, text: str) -> None:
+        self.composer.set_composer_compact_focus(text)
+
     def attach_materials(self, candidates: Sequence[Any]) -> None:
         self.composer.attach_materials(candidates)
 

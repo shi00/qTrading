@@ -314,6 +314,8 @@ class MainTurnIntakePort(Protocol):
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
+        compact: bool = False,
+        compact_focus: str | None = None,
     ) -> MainTurnIntakeResult: ...
 
     async def start_plan(
@@ -1079,6 +1081,9 @@ class ResearchObserverState:
     composer_mode: str = DEFAULT_COMPOSER_MODE
     composer_pending: bool = False
     composer_error_key: str | None = None
+    #: B-3 一键整理上下文：仅对本轮发送生效（成功后清空，不驻留到下一轮）。
+    composer_compact_next: bool = False
+    composer_compact_focus: str = ""
     #: 草稿一键发送：已载入发送区的冻结资料引用与稿版（发送时原序写入 manifest）。
     composer_source_refs: tuple[SourceVersionRef, ...] = ()
     composer_source_draft_revision: int | None = None
@@ -1472,6 +1477,8 @@ COMPOSER_FIELDS: frozenset[str] = BASE_FIELDS | frozenset(
         "composer_mode",
         "composer_pending",
         "composer_error_key",
+        "composer_compact_next",
+        "composer_compact_focus",
         "composer_source_refs",
         "composer_source_draft_revision",
         "preflight_pending",

@@ -29,7 +29,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from typing import Any, Final, Protocol
 
-from pydantic_ai import Agent, DeferredToolRequests, UsageLimits
+from pydantic_ai import Agent, CompactionOptions, DeferredToolRequests, UsageLimits
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.planning import Planning, PlanStore
@@ -285,6 +285,12 @@ async def _invoke_agent(
         # 显式 event_stream_handler 驱动 SDK 走 request_stream（F-02）：主回合
         # 增量文本/工具/压缩事件实时透出；未订阅时保持原非流式路径不变。
         run_kwargs["event_stream_handler"] = build_sdk_event_stream_handler(on_event)
+    if request.compact:
+        # B-3：用户显式要求本轮前整理上下文；有无保留重点都走原生压缩入口。
+        if request.compact_focus:
+            run_kwargs["compact"] = CompactionOptions(focus=request.compact_focus.strip())
+        else:
+            run_kwargs["compact"] = True
     result = await agent.run(_turn_prompt(request), **run_kwargs)
     if request.mode is Mode.PLAN and wrapped_up_by(result.new_messages()) == "timeout":
         # 期限收尾会把生成过程从中截断，计划可能只写了一半：不得当作完整

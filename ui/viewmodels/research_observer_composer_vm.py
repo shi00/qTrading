@@ -70,6 +70,16 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
         if mode in COMPOSER_MODES:
             self._set_state(composer_mode=mode)
 
+    def set_composer_compact(self, enabled: bool) -> None:
+        """记录本轮发送前是否整理上下文（仅本轮生效）。"""
+
+        self._set_state(composer_compact_next=bool(enabled))
+
+    def set_composer_compact_focus(self, text: str) -> None:
+        """记录整理上下文时可选的保留重点（空串等价于未指定）。"""
+
+        self._set_state(composer_compact_focus=text if isinstance(text, str) else "")
+
     async def prepare_draft_send(self, session_id: str, draft_revision: int) -> None:
         """把会话草稿载入发送区（正文/模式/已冻结资料引用）；不发送、不派发。
 
@@ -882,6 +892,10 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
                 deep_review=self._state.deep_review_enabled,
                 model_connection_id=preferred,
                 source_refs=source_refs,
+                compact=self._state.composer_compact_next,
+                compact_focus=(
+                    self._state.composer_compact_focus.strip() or None if self._state.composer_compact_next else None
+                ),
             )
         except asyncio.CancelledError:
             self._set_state(composer_pending=False)
@@ -900,6 +914,9 @@ class ComposerViewModel(ResearchObserverSliceViewModel):
             # 草稿资料已随受理冻结：发送区不再保留，避免下一问沿用旧资料范围。
             "composer_source_refs": (),
             "composer_source_draft_revision": None,
+            # 整理上下文已随本轮消费：不复用到下一问（避免用户未察觉的静默压缩）。
+            "composer_compact_next": False,
+            "composer_compact_focus": "",
             # 选择随首问冻结（同会话内展示冻结值，不被后续点选静默改写）。
             "model_selection_frozen": self._state.model_selection,
             "role_selection_frozen": self._state.role_selection,

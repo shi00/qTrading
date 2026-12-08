@@ -164,6 +164,8 @@ def _build_composer_dock_block(
     on_toggle_options: Callable[[], None],
     on_confirm_preflight: Callable[[], None] = _ignore_click,
     on_cancel_preflight: Callable[[], None] = _ignore_click,
+    on_toggle_compact: Callable[[], None] = _ignore_click,
+    on_compact_focus_change: Callable[[str], None] = _ignore_text,
 ) -> ft.Container:
     """Composer 主体（含会话模型条与资料区），供全量/切片两条渲染路径复用。"""
 
@@ -179,6 +181,8 @@ def _build_composer_dock_block(
         on_toggle_role_skill=on_toggle_role_skill,
         options_expanded=options_expanded,
         on_toggle_options=on_toggle_options,
+        on_toggle_compact=on_toggle_compact,
+        on_compact_focus_change=on_compact_focus_change,
         extra_options=[
             build_session_model_bar(
                 state,
@@ -221,6 +225,8 @@ def ComposerSliceSection(
     on_refresh_budget: Callable[[], None],
     on_confirm_preflight: Callable[[], None] = _ignore_click,
     on_cancel_preflight: Callable[[], None] = _ignore_click,
+    on_toggle_compact: Callable[[], None] = _ignore_click,
+    on_compact_focus_change: Callable[[str], None] = _ignore_text,
 ) -> ft.Container:
     """只订阅 Composer 切片的子树（输入/预算/模型/资料高频更新不重渲染整层面板）。"""
 
@@ -253,6 +259,8 @@ def ComposerSliceSection(
         on_toggle_options=on_toggle_options,
         on_confirm_preflight=on_confirm_preflight,
         on_cancel_preflight=on_cancel_preflight,
+        on_toggle_compact=on_toggle_compact,
+        on_compact_focus_change=on_compact_focus_change,
     )
 
 
@@ -566,6 +574,8 @@ def _build_body(
     on_composer_mode: Callable[[str], None],
     on_send: Callable[[], None],
     on_start_plan: Callable[[], None],
+    on_toggle_compact: Callable[[], None] = _ignore_click,
+    on_compact_focus_change: Callable[[str], None] = _ignore_text,
     on_send_draft: Callable[[str, int], None] | None = None,
     on_confirm_preflight: Callable[[], None] = _ignore_click,
     on_cancel_preflight: Callable[[], None] = _ignore_click,
@@ -713,6 +723,8 @@ def _build_body(
             on_refresh_budget=on_refresh_budget,
             on_confirm_preflight=on_confirm_preflight,
             on_cancel_preflight=on_cancel_preflight,
+            on_toggle_compact=on_toggle_compact,
+            on_compact_focus_change=on_compact_focus_change,
         )
     else:
         composer = _build_composer_dock_block(
@@ -736,6 +748,8 @@ def _build_body(
             on_toggle_options=on_toggle_composer_options,
             on_confirm_preflight=on_confirm_preflight,
             on_cancel_preflight=on_cancel_preflight,
+            on_toggle_compact=on_toggle_compact,
+            on_compact_focus_change=on_compact_focus_change,
         )
 
     session_id = state.session_id
@@ -865,6 +879,8 @@ def ResearchObserverPanel(
     on_composer_text: Callable[[str], None] = _ignore_text,
     on_composer_mode: Callable[[str], None] = _ignore_mode,
     on_send: Callable[[], None] = _ignore_click,
+    on_toggle_compact: Callable[[], None] = _ignore_click,
+    on_compact_focus_change: Callable[[str], None] = _ignore_text,
     on_start_plan: Callable[[], None] = _ignore_click,
     on_retry_delivery: Callable[[str], None] = _ignore_decision,
     on_toggle_mcp_scope: Callable[[str], None] = _ignore_text,
@@ -955,6 +971,8 @@ def ResearchObserverPanel(
         on_composer_text=on_composer_text,
         on_composer_mode=on_composer_mode,
         on_send=on_send,
+        on_toggle_compact=on_toggle_compact,
+        on_compact_focus_change=on_compact_focus_change,
         on_start_plan=on_start_plan,
         on_send_draft=on_send_draft,
         on_confirm_preflight=on_confirm_preflight,
