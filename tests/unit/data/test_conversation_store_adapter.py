@@ -70,15 +70,29 @@ class _FakeRawConnection:
 
 
 class _FakeAsyncConnection:
-    def __init__(self, raw: object) -> None:
+    def __init__(self, raw: object, *, in_transaction: bool = False) -> None:
         self._raw = raw
+        self._in_transaction = in_transaction
+        self.driver_sql: list[str] = []
+
+    def in_transaction(self) -> bool:
+        return self._in_transaction
+
+    async def exec_driver_sql(self, statement: str) -> _FakeResult:
+        self.driver_sql.append(statement)
+        return _FakeResult()
 
     async def get_raw_connection(self) -> object:
         return self._raw
 
 
-def _connection(raw: object) -> AsyncConnection:
-    return cast(AsyncConnection, _FakeAsyncConnection(raw))
+class _FakeResult:
+    def close(self) -> None:
+        return None
+
+
+def _connection(raw: object, *, in_transaction: bool = False) -> AsyncConnection:
+    return cast(AsyncConnection, _FakeAsyncConnection(raw, in_transaction=in_transaction))
 
 
 class TestAsyncpgConnection:
@@ -109,6 +123,26 @@ class TestBuildConversationStore:
         assert CONVERSATION_STORE_TABLE == "step_persistence"
         assert store._table == CONVERSATION_STORE_TABLE
         assert store._media_store is None
+
+    async def test_starts_dbapi_transaction_when_caller_in_transaction(self) -> None:
+        """SQLAlchemy 惰性 BEGIN：构造 store 前必须先触发数据库端事务。"""
+
+        driver = _FakeAsyncpgConnection()
+        connection = _FakeAsyncConnection(_FakeRawConnection(driver), in_transaction=True)
+
+        await build_conversation_store(cast(AsyncConnection, connection))
+
+        assert connection.driver_sql == ["SELECT 1"]
+
+    async def test_leaves_non_transactional_connection_untouched(self) -> None:
+        """未在事务中（只读 load）不额外开启事务。"""
+
+        driver = _FakeAsyncpgConnection()
+        connection = _FakeAsyncConnection(_FakeRawConnection(driver), in_transaction=False)
+
+        await build_conversation_store(cast(AsyncConnection, connection))
+
+        assert connection.driver_sql == []
 
     async def test_existing_schema_short_circuits_ddl_and_reads_record_table(self) -> None:
         driver = _FakeAsyncpgConnection(schema_exists=True)

@@ -6,6 +6,8 @@
 
 边界：
 - 只从调用方已打开的连接取底层 asyncpg 驱动连接，不新建连接、不提交/回滚外层事务；
+- 构造前若调用方已在事务中，用一条 ``SELECT 1`` 触发 asyncpg 方言的惰性 BEGIN，
+  确保 store 写入真正加入外层事务（否则会落进自动提交，回滚失效）；
 - store 的所有语句在该驱动连接上顺序执行，调用方不得在 store 调用期间并发使用同一连接；
 - 提取失败（非 asyncpg 方言 / 驱动协议不符）即 fail-closed 抛
   ``PERSISTENCE_UNAVAILABLE``，不降级为内存成功（R21）；
@@ -51,6 +53,21 @@ async def asyncpg_connection(connection: AsyncConnection) -> PostgresConnection:
     return driver
 
 
+async def _ensure_dbapi_transaction_started(connection: AsyncConnection) -> None:
+    """让 SQLAlchemy 逻辑事务对应到数据库端的真实 BEGIN。
+
+    SQLAlchemy 的 asyncpg 方言是**延迟 BEGIN**：``connection.begin()`` 只建立逻辑事务，
+    直到首条经 SQLAlchemy 的语句执行时才在驱动连接上 ``BEGIN``。store 直接使用底层
+    asyncpg 连接，若不先触发，写入会落在 asyncpg 的自动提交事务里，调用方 rollback
+    无法回滚（ADR-0020「同事务」语义失效）。这里用一条无害语句触发惰性 BEGIN；
+    不在事务中时（只读 load 场景）不额外开启事务。
+    """
+
+    if connection.in_transaction():
+        result = await connection.exec_driver_sql("SELECT 1")
+        result.close()
+
+
 async def build_conversation_store(connection: AsyncConnection) -> PostgresConversationStore:
     """构造绑定到 ``connection`` 当前事务的会话存储。
 
@@ -59,6 +76,7 @@ async def build_conversation_store(connection: AsyncConnection) -> PostgresConve
         save/delete 自走 savepoint，``ConversationConflict`` 不会污染外层事务。
     """
 
+    await _ensure_dbapi_transaction_started(connection)
     driver = await asyncpg_connection(connection)
     return PostgresConversationStore(
         connection=driver,
