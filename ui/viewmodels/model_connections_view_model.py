@@ -704,6 +704,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             # 必抛 ValueError），创建 / 编辑即拦截，不允许保存后再失败。
             if not draft.provider.strip():
                 errors.append("model_connection_error_provider_required")
+            elif draft.provider.strip() in ("azure", "custom") and not draft.api_base.strip():
+                # P0-7：azure（部署制）/ custom（无默认端点）留空 api_base 无法出站
+                # （运行期零出站拒绝），创建 / 编辑即拦截。
+                errors.append("model_connection_error_api_base_required")
         elif draft.adapter_kind == ADAPTER_GGUF_CHAT:
             if not draft.dialog_model_path.strip():
                 errors.append("model_connection_error_dialog_required")

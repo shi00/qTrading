@@ -61,6 +61,7 @@ from services.ai_service.litellm_client import (
     _router_import_attempted as _router_import_attempted,
     acompletion as acompletion,
     litellm,
+    reset_strict_client_pool,
 )
 from services.ai_service.news_classifier import (
     NEWS_TEXT_MAX_LEN as NEWS_TEXT_MAX_LEN,
@@ -161,6 +162,9 @@ class AIService:
         del_loop_local("ai_setup_lock")
         del_loop_local("ai_analysis_semaphore")
         del_loop_local("ai_news_semaphore")
+        # P0-7：strict 新链的 loop-local 客户端池（R7 测试隔离；停机路径见
+        # litellm_client.aclose_strict_client_pool）。
+        reset_strict_client_pool()
 
     def __init__(self):
         # CON-01: double-checked locking。__new__ 持锁创建实例，但 __init__ 在锁外执行会

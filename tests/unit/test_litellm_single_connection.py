@@ -23,7 +23,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 
-from services.ai_service.litellm_client import LiteLLMClient
+from services.ai_service import litellm_client as litellm_client_module
+from services.ai_service.litellm_client import LiteLLMClient, aclose_strict_client_pool
 from core.errors import AIProviderParamsRejectedError
 from core.model_management_types import (
     AdapterResponse,
@@ -842,9 +843,12 @@ class TestStrictNoDropNoResend:
                 credential_ref="env:QTR_STRICT_INJECT_KEY",
             )
             request = _request()
-            await LiteLLMClient(MagicMock()).invoke_single_connection(
-                request, conn, request.deadline, _attempt_context()
-            )
+            try:
+                await LiteLLMClient(MagicMock()).invoke_single_connection(
+                    request, conn, request.deadline, _attempt_context()
+                )
+            finally:
+                await aclose_strict_client_pool()
 
         kwargs = mock_ac.await_args.kwargs
         assert kwargs["client"] is not None
@@ -1206,3 +1210,173 @@ class TestLegacyTestConnectionEgress:
         assert excinfo.type is asyncio.CancelledError
         records = EgressAudit().recent(1)
         assert records and records[0]["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# P0-7：strict 客户端池化 / 端点解析 / ContextVar 守卫
+# ---------------------------------------------------------------------------
+def _pooled_chat_completion_body() -> bytes:
+    return json.dumps(
+        {
+            "id": "chatcmpl-pool",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "research-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        }
+    ).encode()
+
+
+class TestStrictClientPooling:
+    """P0-7：strict 新链复用同一 client/连接（池键不含动态 timeout）。"""
+
+    async def test_reuses_single_tcp_connection_across_deadlines(self, monkeypatch: pytest.MonkeyPatch, real_litellm):
+        """连续 5 次不同 deadline 复用同一 TCP 源端口（真实 litellm + 受控端点）。"""
+        pytest.importorskip("litellm")
+        monkeypatch.setenv("QTR_STRICT_POOL_KEY", "sk-pool")
+        for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.delenv(var, raising=False)
+
+        client_ports: list[int] = []
+
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            peer = writer.get_extra_info("peername")
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    length = 0
+                    for line in head.decode("latin-1").split("\r\n"):
+                        if line.lower().startswith("content-length:"):
+                            length = int(line.split(":", 1)[1].strip())
+                    if length:
+                        await reader.readexactly(length)
+                    client_ports.append(peer[1])
+                    body = _pooled_chat_completion_body()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                        b"Connection: keep-alive\r\n\r\n" + body
+                    )
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        conn = _connection(
+            provider="openai",
+            model="research-model",
+            api_base=f"http://127.0.0.1:{port}/v1",
+            credential_ref="env:QTR_STRICT_POOL_KEY",
+        )
+        client = LiteLLMClient(MagicMock())
+        try:
+            for remaining_s in (30.0, 20.0, 10.0, 5.0, 3.0):
+                request = _request(deadline=asyncio.get_running_loop().time() + remaining_s)
+                response = await asyncio.wait_for(
+                    client.invoke_single_connection(request, conn, request.deadline, _attempt_context()),
+                    timeout=25.0,
+                )
+                assert response.content == "pong"
+        finally:
+            await aclose_strict_client_pool()
+            server.close()
+            await server.wait_closed()
+
+        assert len(client_ports) == 5
+        assert len(set(client_ports)) == 1, f"expected one reused TCP connection, got source ports {client_ports}"
+
+    async def test_guard_contextvar_is_task_local(self):
+        """422 守卫按请求绑定：共享 client 并发时互不串扰（P0-7）。"""
+        guard_422 = litellm_client_module._StrictNoDropResendGuard()
+        guard_200 = litellm_client_module._StrictNoDropResendGuard()
+
+        def _response(status: int) -> httpx.Response:
+            return httpx.Response(status, request=httpx.Request("POST", "https://example.test/v1/chat/completions"))
+
+        async def _run(guard, status: int) -> None:
+            token = litellm_client_module._STRICT_GUARD_CONTEXT.set(guard)
+            try:
+                await litellm_client_module._strict_response_guard_hook(_response(status))
+            except litellm_client_module._StrictParamRefusal:
+                pass
+            finally:
+                litellm_client_module._STRICT_GUARD_CONTEXT.reset(token)
+
+        await asyncio.gather(_run(guard_422, 422), _run(guard_200, 200))
+
+        assert guard_422.rejected_status == 422
+        assert guard_200.rejected_status is None
+
+
+class TestStrictEndpointResolution:
+    """P0-7：空 api_base 的供应商差异（openai 默认 /v1；azure/custom 零出站）。"""
+
+    async def test_openai_empty_api_base_uses_sdk_default_v1(self):
+        """openai 留空 api_base 传 base_url=None（SDK 默认 /v1，防 /chat/completions 404）。"""
+        target = litellm_client_module._strict_client_target(
+            provider="openai", litellm_model="openai/gpt-4o", api_base=None, api_key="sk-x"
+        )
+        assert target == (None, "api.openai.com")
+
+        client = litellm_client_module._build_strict_guard_client(
+            provider="openai",
+            litellm_model="openai/gpt-4o",
+            api_base=None,
+            api_key="sk-x",
+            api_version=None,
+            timeout=litellm_client_module._STRICT_CLIENT_TIMEOUT,
+        )
+        assert client is not None
+        try:
+            assert str(client.base_url).rstrip("/") == "https://api.openai.com/v1"
+        finally:
+            await client.close()
+
+    @pytest.mark.parametrize("provider", ["deepseek", "qwen", "zhipu", "moonshot", "minimax"])
+    def test_domestic_providers_fall_back_to_project_endpoint(self, provider: str):
+        from utils.llm_providers import LLM_PROVIDERS
+
+        target = litellm_client_module._strict_client_target(
+            provider=provider, litellm_model="openai/model", api_base=None, api_key="sk-x"
+        )
+        assert target is not None
+        assert target[0] == LLM_PROVIDERS[provider]["base_url"]
+        assert target[1]
+
+    @pytest.mark.parametrize(("provider", "litellm_model"), [("azure", "azure/model"), ("custom", "openai/model")])
+    def test_providers_without_default_endpoint_are_not_injected(self, provider: str, litellm_model: str):
+        assert (
+            litellm_client_module._strict_client_target(
+                provider=provider, litellm_model=litellm_model, api_base=None, api_key="sk-x"
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize("provider", ["azure", "custom"])
+    async def test_empty_api_base_refuses_before_outbound(self, monkeypatch: pytest.MonkeyPatch, provider: str):
+        """azure / custom 留空 api_base → 零出站拒绝（不构造请求、不解析凭据）。"""
+        monkeypatch.setenv("QTR_STRICT_MISSING_BASE_KEY", "sk-x")
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client.resolve_credential") as mock_cred,
+        ):
+            conn = _connection(
+                provider=provider,
+                model="model",
+                api_base=None,
+                credential_ref="env:QTR_STRICT_MISSING_BASE_KEY",
+            )
+            request = _request()
+            with pytest.raises(ValueError, match="non-empty api_base"):
+                await LiteLLMClient(MagicMock()).invoke_single_connection(
+                    request, conn, request.deadline, _attempt_context()
+                )
+
+        mock_ac.assert_not_awaited()
+        mock_cred.assert_not_called()

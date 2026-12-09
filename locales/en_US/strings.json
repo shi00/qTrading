@@ -3058,6 +3058,7 @@
     "model_connection_error_name_required": "Name is required",
     "model_connection_error_price_required": "Price is required",
     "model_connection_error_provider_required": "Provider is required",
+    "model_connection_error_api_base_required": "API base URL is required for this provider",
     "model_connection_field_adapter": "Adapter",
     "model_connection_field_api_base": "API base URL",
     "model_connection_field_concurrency": "Concurrency limit",

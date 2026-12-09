@@ -1137,6 +1137,26 @@ class TestAdapterKindFields:
 
         assert "model_connection_error_provider_required" in errors
 
+    def test_validation_requires_api_base_for_azure_and_custom(self, vm):
+        """P0-7：azure（部署制）/ custom（无默认端点）留空 api_base 无法出站。"""
+        for provider in ("azure", "custom"):
+            vm.start_add()
+            vm.update_name("Cloud")
+            vm.update_model("gpt-4o")
+            vm.update_provider(provider)
+
+            errors = vm.validate_draft()
+
+            assert "model_connection_error_api_base_required" in errors
+
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("azure")
+        vm.update_api_base("https://example.openai.azure.com")
+
+        assert "model_connection_error_api_base_required" not in vm.validate_draft()
+
     async def test_validation_failure_blocks_save(self, vm):
         vm.start_add()
         ok = await vm.save()

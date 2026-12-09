@@ -329,6 +329,18 @@ class ProxyManager:
         return {"proxy": url}
 
     @staticmethod
+    def get_proxy_config_key(hostname: str) -> tuple[bool, str]:
+        """返回供连接池分槽的代理决策键 ``(bypass, proxy_url)``（P0-7）。
+
+        ``reapply_proxy_policy()`` 生效后该键变化，调用方据此自动切新槽并淘汰旧槽；
+        ``bypass=True`` 时 ``proxy_url`` 恒为空串（直连不继承环境代理）。
+        """
+        if ProxyManager.should_bypass_proxy(hostname):
+            return True, ""
+        http_proxy, https_proxy = ProxyManager._resolve_proxy_env()
+        return False, https_proxy or http_proxy
+
+    @staticmethod
     def get_httpx_proxy_kwargs(hostname: str) -> dict:
         """按 NO_PROXY 语义返回 httpx.AsyncClient 的代理 kwargs（review08-B2 复核修复）。
 
@@ -341,9 +353,10 @@ class ProxyManager:
         Args:
             hostname: 目标主机名（如 ``"www.cls.cn"``），须与请求 URL 同源。
         """
-        if ProxyManager.should_bypass_proxy(hostname):
+        bypass, proxy_url = ProxyManager.get_proxy_config_key(hostname)
+        if bypass:
             return {"trust_env": False}
-        return ProxyManager.get_httpx_proxy_config()
+        return {"proxy": proxy_url} if proxy_url else {}
 
     @staticmethod
     def get_no_proxy_env_dict() -> dict[str, str]:

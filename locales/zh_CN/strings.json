@@ -3058,6 +3058,7 @@
     "model_connection_error_name_required": "请填写名称",
     "model_connection_error_price_required": "请填写单价",
     "model_connection_error_provider_required": "请填写 Provider",
+    "model_connection_error_api_base_required": "该供应商必须填写 API 地址",
     "model_connection_field_adapter": "适配器",
     "model_connection_field_api_base": "API 地址",
     "model_connection_field_concurrency": "并发上限",
