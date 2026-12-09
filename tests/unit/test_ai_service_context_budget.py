@@ -217,6 +217,23 @@ class TestCountTokensWithBasis:
             assert count == 7
             assert verified is False
 
+    def test_real_library_openai_encoding_is_verified(self):
+        """P0-2 回归：真实 tiktoken 显式映射使 OpenAI 模型判定为已核（不再恒 False）。"""
+        from services.ai_service.token_budget import _model_has_verified_encoder
+
+        assert _model_has_verified_encoder("openai/gpt-4o") is True
+
+    def test_hf_tokenizer_symbol_alias_is_recognized(self, monkeypatch):
+        """兼容 litellm 已改名的内部符号 ``_select_tokenizer``（旧名缺失不静默降级）。"""
+        import litellm.utils as lt_utils
+
+        from services.ai_service import token_budget
+
+        monkeypatch.delattr(lt_utils, "select_tokenizer", raising=False)
+        monkeypatch.setattr(lt_utils, "huggingface_tokenizer_kind", lambda model: {"kind": "hf"})
+        monkeypatch.setattr(lt_utils, "_select_tokenizer", lambda model: {"type": "huggingface_tokenizer"})
+        assert token_budget._model_has_verified_encoder("mystery-model-xyz") is True
+
     def test_failure_isolated_per_model_in_verified_basis(self):
         """一个模型分词失败不影响其它模型的 verified 判定（D6-13）。"""
         _reset_token_estimator()

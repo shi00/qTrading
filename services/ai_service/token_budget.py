@@ -118,27 +118,12 @@ def _encoding_candidate_names(model: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(name for name in names if name))
 
 
-def _model_has_verified_encoder(model: str) -> bool:
-    """判断 ``model`` 是否真正映射到专属 tokenizer/编码器（D6-13 / R21）。
+#: 一次性告警标志：litellm 分词器内部符号缺失时只提示一次（不逐调用刷日志）。
+_hf_tokenizer_symbol_warning_emitted = False
 
-    仅当 litellm 能为该模型解析到模型专属 HuggingFace tokenizer（离线词表实际加载
-    成功，未回退默认分词器），或 tiktoken 对该模型名存在显式编码映射时返回 ``True``。
-    ``litellm.model_cost`` 中仅有定价条目 **不构成** 编码器就绪证据；默认 cl100k 兜底
-    同样不算——未知编码器一律返回 ``False``。
-    """
-    model = model.strip()
-    if not model:
-        return False
-    try:
-        from litellm.utils import huggingface_tokenizer_kind, select_tokenizer
-    except Exception:
-        return False
-    try:
-        if huggingface_tokenizer_kind(model) is not None:
-            selected = select_tokenizer(model)
-            return isinstance(selected, Mapping) and selected.get("type") == "huggingface_tokenizer"
-    except Exception:
-        return False
+
+def _tiktoken_has_explicit_encoding(model: str) -> bool:
+    """tiktoken 是否对该模型名存在显式编码映射（OpenAI 全系优先判定）。"""
     try:
         import tiktoken  # type: ignore[import-untyped]  # tiktoken 无类型存根，惰性加载
     except Exception:
@@ -150,6 +135,57 @@ def _model_has_verified_encoder(model: str) -> bool:
             continue
         return True
     return False
+
+
+def _litellm_has_hf_tokenizer(model: str) -> bool:
+    """litellm 是否为该模型解析到专属 HuggingFace tokenizer（兼容已改名内部符号）。"""
+    global _hf_tokenizer_symbol_warning_emitted
+    try:
+        from litellm import utils as litellm_utils  # type: ignore[import-untyped]  # litellm 无类型存根，惰性加载
+    except Exception:
+        if not _hf_tokenizer_symbol_warning_emitted:
+            _hf_tokenizer_symbol_warning_emitted = True
+            logger.warning("[AIService] litellm.utils 不可用，HF tokenizer 校验按未核处理")
+        return False
+    select = getattr(litellm_utils, "select_tokenizer", None) or getattr(litellm_utils, "_select_tokenizer", None)
+    if not callable(select):
+        if not _hf_tokenizer_symbol_warning_emitted:
+            _hf_tokenizer_symbol_warning_emitted = True
+            logger.warning(
+                "[AIService] litellm.utils 缺少 select_tokenizer/_select_tokenizer，HF tokenizer 校验按未核处理"
+            )
+        return False
+    kind = getattr(litellm_utils, "huggingface_tokenizer_kind", None)
+    try:
+        if callable(kind) and kind(model) is None:
+            return False
+        selected = select(model)
+    except Exception:
+        return False
+    return isinstance(selected, Mapping) and selected.get("type") == "huggingface_tokenizer"
+
+
+def _model_has_verified_encoder(model: str) -> bool:
+    """判断 ``model`` 是否真正映射到专属 tokenizer/编码器（D6-13 / R21；P0-2）。
+
+    仅当 litellm 能为该模型解析到模型专属 HuggingFace tokenizer（离线词表实际加载
+    成功，未回退默认分词器），或 tiktoken 对该模型名存在显式编码映射时返回 ``True``。
+    ``litellm.model_cost`` 中仅有定价条目 **不构成** 编码器就绪证据；默认 cl100k 兜底
+    同样不算——未知编码器一律返回 ``False``。
+
+    判定顺序（旧实现把 litellm 内部符号 import 置于 tiktoken 之前，符号改名后
+    ``ImportError`` 被静默吞掉，导致 tiktoken 分支成为不可达死代码、全仓模型恒 ``False``）：
+
+    1. ``tiktoken.encoding_name_for_model`` 显式映射（不依赖 litellm 内部符号）；
+    2. litellm 专属 HuggingFace tokenizer（兼容 ``select_tokenizer`` /
+       ``_select_tokenizer``；符号缺失只告警一次，禁止静默吞错）。
+    """
+    model = model.strip()
+    if not model:
+        return False
+    if _tiktoken_has_explicit_encoding(model):
+        return True
+    return _litellm_has_hf_tokenizer(model)
 
 
 def _estimate_tokens_ex(text, model: str | None = None) -> tuple[int, bool]:
