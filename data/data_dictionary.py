@@ -596,6 +596,24 @@ TABLE_DEFINITIONS = {
         "alias": "tab_agent_cleanup_job",
         "desc": "清理任务（Agent §9.11：固定身份集合与 fence；核销计数与错误分类，不用 LIKE 前缀）",
     },
+    # harness 原生会话存储（ADR-0020 S1，迁移 0054 预建；无 ORM 模型，由
+    # PostgresConversationStore 直接读写，登记以满足 R12 数据字典契约）。
+    "step_persistence_conv_records": {
+        "alias": "tab_step_persistence_conv_records",
+        "desc": "会话记录（harness 原生：会话头指针/修订/scope/用量与暂停态载体）",
+    },
+    "step_persistence_conv_entries": {
+        "alias": "tab_step_persistence_conv_entries",
+        "desc": "会话条目链（harness 原生：每条消息一条链节点，parent_id 指向上一条）",
+    },
+    "step_persistence_conv_messages": {
+        "alias": "tab_step_persistence_conv_messages",
+        "desc": "会话消息正文（harness 原生：按 sha256 去重，同一消息跨条目只存一次）",
+    },
+    "step_persistence_conv_branches": {
+        "alias": "tab_step_persistence_conv_branches",
+        "desc": "会话分支尾集合（harness 原生：记录每个被保留历史分支的最后条目）",
+    },
 }
 
 
@@ -690,6 +708,12 @@ def validate_schema_definitions(strict: bool = False):
 
         IGNORED_TABLES = {
             "alembic_version",
+            # harness 原生会话表（ADR-0020 S1）：Alembic 0054 预建、无 ORM 模型，
+            # 已登记 TABLE_DEFINITIONS 供 UI/字典查阅，但不参与 ORM 双向一致性校验。
+            "step_persistence_conv_records",
+            "step_persistence_conv_entries",
+            "step_persistence_conv_messages",
+            "step_persistence_conv_branches",
         }
 
         errors = []

@@ -194,6 +194,24 @@ def install_engine(monkeypatch: pytest.MonkeyPatch) -> Callable[[_FakeAsyncEngin
     return _install
 
 
+class TestIncludeObject:
+    """ADR-0020 S1：harness 自管会话表（无 ORM）必须从 autogenerate 比对中排除。"""
+
+    def test_excludes_conversation_store_tables(self, alembic_env: types.ModuleType) -> None:
+        include = alembic_env.include_object
+
+        assert include(None, "step_persistence_conv_records", "table", True, None) is False
+        assert include(None, "agent_session", "table", False, None) is True
+
+    def test_excludes_conversation_store_indexes(self, alembic_env: types.ModuleType) -> None:
+        include = alembic_env.include_object
+        conv_index = types.SimpleNamespace(table=types.SimpleNamespace(name="step_persistence_conv_entries"))
+        other_index = types.SimpleNamespace(table=types.SimpleNamespace(name="agent_session"))
+
+        assert include(conv_index, "step_persistence_conv_entries_parent", "index", False, None) is False
+        assert include(other_index, "ix_agent_session_updated_at", "index", False, None) is True
+
+
 async def test_success_path_disposes_engine(
     alembic_env: types.ModuleType,
     install_engine: Callable[[_FakeAsyncEngine], _FakeAsyncEngine],
