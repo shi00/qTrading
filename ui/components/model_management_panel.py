@@ -467,6 +467,13 @@ def _build_connection_editor(
                 on_click=safe_on_click(_run_task_handler(vm.test)),
             ),
         ),
+        # P1-2b：仅已保存且无未保存修改的连接可做能力实测（通过后写回 capabilities）
+        ft.TextButton(
+            content=I18n.get("model_management_validate_capabilities"),
+            key="model_editor_validate_capabilities",
+            disabled=state.capability_validating or not state.selected_connection_id or state.dirty,
+            on_click=safe_on_click(_run_task_handler(vm.validate_capabilities)),
+        ),
         anchored(
             EIDS.MODEL.EDITOR_SAVE,
             ft.Button(

@@ -41,6 +41,7 @@ import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 
@@ -49,12 +50,16 @@ from core.model_management_types import (
     IMAGE_MIME_TYPES,
     AdapterResponse,
     AttemptContext,
+    ChatMessage,
+    ChatTurnRequest,
     ConfigurationSaveOutcome,
+    FunctionToolSpec,
     InferenceAdapter,
     InferenceRequest,
     ModelConfigurationConflictError,
     ModelManagementSnapshot,
     ResolvedConnection,
+    TextContentPart,
     adapter_kind_requires_egress,
     normalize_egress_target,
 )
@@ -63,6 +68,7 @@ from ui.viewmodels import Message
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 from utils.config_models import model_management_payload_fingerprint
 from utils.egress_ack import EGRESS_ACK_PERMIT_TTL_S, bind_egress_ack_permit
+from utils.error_classifier import classify_error, get_error_message_key
 from utils.llm_providers import (
     LLM_PROVIDERS,
     get_cached_litellm_projection,
@@ -335,6 +341,8 @@ class ModelConnectionsState:
     commit_unknown_pending: bool = False
     dirty: bool = False
     message: Message | None = None
+    # P1-2b：已保存连接能力实测（stream + tools）在途标记（按钮禁用 / 防重入）
+    capability_validating: bool = False
     # P1-2a：目录投影（供应商下拉 + 模型目录选择器）；首帧只读缓存，加载经线程池
     provider_ids: tuple[str, ...] = ()
     catalog_models: tuple[tuple[str, int], ...] = ()
@@ -1605,6 +1613,7 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                         ttl_seconds=min(_TEST_TIMEOUT_S, EGRESS_ACK_PERMIT_TTL_S),
                     ),
                 )
+            started = asyncio.get_running_loop().time()
             response = await adapter.invoke(
                 request,
                 resolved_connection,
@@ -1617,10 +1626,23 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             if not result_is_current():
                 # 旧测试迟到：草稿 / 测试已换代，结果不再对应当前配置，不写 state
                 return False
-            self._set_state(
-                test_state=TEST_SUCCESS if succeeded else TEST_FAILED,
-                message=Message("model_connection_test_success" if succeeded else "model_connection_test_failed"),
-            )
+            if succeeded:
+                usage = response.usage
+                draft_now = self._state.draft
+                message = Message(
+                    "model_connection_test_success",
+                    {
+                        "latency_ms": int((asyncio.get_running_loop().time() - started) * 1000),
+                        # 供应商回写实际模型名（网关别名 / 快照路由）；缺失回退声明模型
+                        "actual_model": response.actual_model or draft_now.model.strip() or "-",
+                        "input_tokens": usage.input_total_tokens if usage is not None else "-",
+                        "output_tokens": usage.output_tokens if usage is not None else "-",
+                        **self._capability_preview_params(draft_now),
+                    },
+                )
+            else:
+                message = Message("model_connection_test_failed")
+            self._set_state(test_state=TEST_SUCCESS if succeeded else TEST_FAILED, message=message)
             return succeeded
         except asyncio.CancelledError:
             # R2：取消必须传播。MC-04：取消也是本次测试的终态——身份仍归属本操作时
@@ -1637,7 +1659,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             )
             if not result_is_current():
                 return False
-            self._set_state(test_state=TEST_FAILED, message=Message("model_connection_test_failed"))
+            self._set_state(
+                test_state=TEST_FAILED,
+                message=get_error_message_key(classify_error(ex, context="llm")),
+            )
             return False
         finally:
             # 只释放自己的身份，不得清掉后继测试 B 的登记（B 已接管槽位）
@@ -1678,6 +1703,27 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 "api_base": draft.api_base.strip(),
             }
         )
+
+    @staticmethod
+    def _capability_preview_params(draft: ModelConnectionDraft) -> dict[str, str]:
+        """静态能力预览（声明值，非实测）：产出 i18n key 参数，由 View 按 locale 翻译。"""
+        thinking_on = bool(draft.thinking_effort.strip()) or draft.thinking_summary.strip().lower() in (
+            "true",
+            "1",
+            "on",
+        )
+        vision = draft.supports_image_input.strip().lower()
+        vision_key = (
+            "model_connection_option_on"
+            if vision in ("true", "1", "on")
+            else "model_connection_option_off"
+            if vision in ("false", "0", "off")
+            else "model_connection_option_unset"
+        )
+        return {
+            "thinking_key": "model_connection_option_on" if thinking_on else "model_connection_option_off",
+            "vision_key": vision_key,
+        }
 
     @staticmethod
     def _resolved_test_connection(payload: Mapping[str, Any]) -> ResolvedConnection:
@@ -1894,6 +1940,165 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             return False
         self._set_state(message=Message("model_connection_egress_failed"))
         return False
+
+    # ------------------------------------------------------------------
+    # 已保存连接能力实测（P1-2b：stream + tools → CAS 写回 capabilities）
+    # ------------------------------------------------------------------
+
+    async def validate_capabilities(self) -> bool:
+        """对已保存且无未保存修改的连接做 stream + tools 真实探针并写回证据。
+
+        §11.3 / F15：未保存草稿测试绝不写盘；本命令只作用于已提交连接且要求
+        ``dirty == False``。探针使用已提交连接（既有凭据），经同一外发确认许可
+        （SEC-01；未确认即诚实失败、零外发）。通过后以新鲜快照为 CAS 基线写回
+        ``capabilities["stream"]`` / ``capabilities["tools"]``
+        （``source="validation"``、``connection_revision=`` 已提交修订）与
+        ``last_validation``；``_REVISION_FINGERPRINT_FIELDS`` 不含 capabilities，
+        ``connection_revision`` 不因此漂移，直接解锁 ``ToolOutput(LeafResearchReport)``。
+        """
+        if self._state.capability_validating:
+            return False
+        connection_id = self._state.selected_connection_id
+        if not connection_id or self._state.dirty:
+            self._set_state(message=Message("model_connection_validation_requires_saved"))
+            return False
+        self._track_inflight_cancellable()
+        try:
+            snapshot = await self._service.get_snapshot()
+        except asyncio.CancelledError:
+            raise  # R2
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] capability validation snapshot failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
+            self._set_state(message=get_error_message_key(classify_error(ex, context="llm")))
+            return False
+        raw = next((c for c in snapshot.connections if str(c.get("connection_id")) == connection_id), None)
+        if raw is None or str(raw.get("adapter_kind")) != ADAPTER_LITELLM:
+            self._set_state(message=Message("model_connection_validation_unsupported"))
+            return False
+        adapter = self._synthetic_adapters.get(ADAPTER_LITELLM) if self._synthetic_adapters else None
+        invoke_chat_obj = getattr(adapter, "invoke_chat", None)
+        if not callable(invoke_chat_obj):
+            self._set_state(message=Message("model_connection_validation_unsupported"))
+            return False
+        invoke_chat = cast("Callable[..., Awaitable[Any]]", invoke_chat_obj)
+        provider = str(raw.get("provider") or "")
+        if adapter_kind_requires_egress(ADAPTER_LITELLM) and not self._service.is_egress_acknowledged(provider):
+            self._set_state(message=Message("ai_external_acknowledgment_prompt"))
+            return False
+
+        self._set_state(capability_validating=True, message=Message("model_connection_validation_running"))
+        try:
+            request = ChatTurnRequest(
+                model_call_id=str(uuid.uuid4()),
+                messages=(ChatMessage(role="user", content_parts=(TextContentPart(text=_TEST_PROBE_PROMPT),)),),
+                instructions=(),
+                # 极简工具 schema：只验证供应商接受 tools 且流式回合完整，不要求实际调用
+                tools=(
+                    FunctionToolSpec(
+                        name="qtrading_probe",
+                        description="Connectivity probe; no side effects.",
+                        json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                        schema_version="1",
+                    ),
+                ),
+                output_schema=None,
+                frozen_params={},
+                max_output_tokens=128,
+                deadline=self._deadline(),
+                tool_choice="auto",
+            )
+            attempt_context = AttemptContext(
+                owner_session_id=f"capability-validation:{connection_id}",
+                owner_epoch=0,
+                invocation_id=str(uuid.uuid4()),
+                attempt_id=uuid.uuid4().hex,
+            )
+            resolved_connection = self._resolved_test_connection(raw)
+            attempt_context = replace(
+                attempt_context,
+                egress_permit=bind_egress_ack_permit(
+                    attempt_context=attempt_context,
+                    resolved_connection=resolved_connection,
+                    now=asyncio.get_running_loop().time(),
+                    deadline=request.deadline,
+                    ttl_seconds=min(_TEST_TIMEOUT_S, EGRESS_ACK_PERMIT_TTL_S),
+                ),
+            )
+            started = asyncio.get_running_loop().time()
+            response = await invoke_chat(
+                request,
+                resolved_connection,
+                request.deadline,
+                attempt_context,
+                stream=True,
+            )
+            latency_ms = int((asyncio.get_running_loop().time() - started) * 1000)
+            if getattr(response, "transport_state", "unknown") != "ok":
+                self._set_state(message=Message("model_connection_validation_failed"))
+                return False
+            usage = response.usage if response.usage_observed else None
+            revision = max(1, int(raw.get("connection_revision") or 1))
+            checked_at = datetime.now(UTC).isoformat()
+            evidence = {
+                "support": "supported",
+                "source": "validation",
+                "connection_revision": revision,
+                "checked_at": checked_at,
+            }
+            capabilities = {
+                str(key): dict(value) if isinstance(value, Mapping) else value
+                for key, value in (raw.get("capabilities") or {}).items()
+            }
+            capabilities["stream"] = dict(evidence)
+            capabilities["tools"] = dict(evidence)
+            last_validation = {
+                "checked_at": checked_at,
+                "probe": "stream+tools",
+                "connection_revision": revision,
+                "actual_model": response.actual_model,
+                "latency_ms": latency_ms,
+                "input_tokens": usage.input_total_tokens if usage is not None else None,
+                "output_tokens": usage.output_tokens if usage is not None else None,
+            }
+            updated = {**dict(raw), "capabilities": capabilities, "last_validation": last_validation}
+            payload = {
+                "schema_version": 1,
+                "config_revision": snapshot.config_revision,
+                "connections": [
+                    updated if str(c.get("connection_id")) == connection_id else dict(c) for c in snapshot.connections
+                ],
+                "scenario_routes": [dict(r) for r in snapshot.scenario_routes],
+                "usage_policy": dict(snapshot.usage_policy),
+            }
+            outcome = await self._service.save_draft(payload, snapshot.config_revision, str(uuid.uuid4()))
+            if outcome.status != "committed":
+                self._set_state(message=Message("model_connection_validation_conflict"))
+                return False
+            await self._refresh_snapshot()
+            self._set_state(
+                message=Message(
+                    "model_connection_validation_success",
+                    {
+                        "latency_ms": latency_ms,
+                        "actual_model": response.actual_model or str(raw.get("model") or "-"),
+                    },
+                )
+            )
+            return True
+        except asyncio.CancelledError:
+            raise  # R2
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] capability validation failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
+            self._set_state(message=get_error_message_key(classify_error(ex, context="llm")))
+            return False
+        finally:
+            self._set_state(capability_validating=False)
 
     # ------------------------------------------------------------------
     # 生命周期

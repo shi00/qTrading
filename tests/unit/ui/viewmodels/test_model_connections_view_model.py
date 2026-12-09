@@ -31,10 +31,13 @@ import ui.viewmodels.model_connections_view_model as vm_module
 from core.model_management_types import (
     AdapterResponse,
     AttemptContext,
+    ChatTurnRequest,
+    ChatTurnResponse,
     ConfigurationSaveOutcome,
     InferenceRequest,
     ModelConfigurationConflictError,
     ModelManagementSnapshot,
+    NormalizedLLMUsage,
     ResolvedConnection,
     SyntheticTestConsent,
     SyntheticTestContext,
@@ -3262,3 +3265,191 @@ class TestNestedConfigPreservation:
         conn = svc.save_draft.await_args.args[0]["connections"][0]
         assert "timeout" not in conn["adapter_options"]
         assert conn["adapter_options"]["n_threads"] == 8
+
+
+# --- P1-2b：草稿测试精准报错 + 已保存连接能力实测 CAS 写回 ---
+
+
+class _StubChatAdapter:
+    """聊天适配器替身（ChatInferenceAdapter 协议）：记录 stream / tools 探针入参。"""
+
+    def __init__(self, response: ChatTurnResponse | None = None, error: Exception | None = None) -> None:
+        self.response = response or _chat_response()
+        self.error = error
+        self.requests: list[ChatTurnRequest] = []
+        self.streams: list[bool] = []
+
+    async def invoke_chat(
+        self,
+        request: ChatTurnRequest,
+        resolved_connection: ResolvedConnection,
+        deadline: float,
+        attempt_context: AttemptContext,
+        *,
+        stream: bool = True,
+        response_format: Any = None,
+        on_event: Any = None,
+    ) -> ChatTurnResponse:
+        self.requests.append(request)
+        self.streams.append(stream)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+def _usage(input_tokens: int = 5, output_tokens: int = 2) -> NormalizedLLMUsage:
+    return NormalizedLLMUsage(
+        input_total_tokens=input_tokens,
+        uncached_input_tokens=input_tokens,
+        cache_read_tokens=None,
+        cache_write_tokens=None,
+        output_tokens=output_tokens,
+    )
+
+
+def _chat_response(actual_model: str | None = "served-model") -> ChatTurnResponse:
+    return ChatTurnResponse(
+        text="pong",
+        finish_reason="stop",
+        actual_model=actual_model,
+        usage_observed=True,
+        usage=_usage(),
+        transport_state="ok",
+    )
+
+
+class TestDraftTestDiagnostics:
+    """草稿单次测试：失败精准定位（classify_error），成功展示运行指标（不写盘）。"""
+
+    async def test_failure_reports_classified_message_key(self):
+        svc = _make_service()
+        adapter = _StubAdapter(error=TimeoutError("upstream timed out"))
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        _fill_litellm(vm)
+
+        assert await vm.test() is False
+
+        assert vm.state.test_state == "failed"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "llm_err_timeout"
+        svc.save_draft.assert_not_awaited()
+
+    async def test_success_reports_latency_model_tokens_and_capabilities(self):
+        svc = _make_service()
+        adapter = _StubAdapter(
+            response=AdapterResponse(
+                content="pong", usage=_usage(input_tokens=7, output_tokens=3), actual_model="served-x"
+            )
+        )
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        _fill_litellm(vm)
+        vm.update_thinking_effort("low")
+        vm.update_supports_image_input("true")
+
+        assert await vm.test() is True
+
+        message = vm.state.message
+        assert message is not None
+        assert message.key == "model_connection_test_success"
+        assert message.params["actual_model"] == "served-x"
+        assert message.params["input_tokens"] == 7
+        assert message.params["output_tokens"] == 3
+        assert isinstance(message.params["latency_ms"], int)
+        assert message.params["thinking_key"] == "model_connection_option_on"
+        assert message.params["vision_key"] == "model_connection_option_on"
+        svc.save_draft.assert_not_awaited()
+
+
+class TestCapabilityValidation:
+    """已保存且无未保存修改：stream+tools 真实探针通过后 CAS 写回 capabilities。"""
+
+    async def _saved_clean_vm(self, svc: MagicMock, adapter: _StubChatAdapter) -> ModelConnectionsViewModel:
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        await vm.load()
+        vm.edit("c1")
+        assert vm.state.dirty is False
+        return vm
+
+    async def test_requires_saved_connection(self, vm):
+        adapter = _StubChatAdapter()
+        assert await vm.validate_capabilities() is False
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_requires_saved"
+        vm._service.save_draft.assert_not_awaited()  # noqa: SLF001
+        assert adapter.requests == []
+
+    async def test_rejects_dirty_draft(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        vm.update_name("Edited")
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_requires_saved"
+        svc.save_draft.assert_not_awaited()
+        assert adapter.requests == []
+
+    async def test_success_cas_writes_capabilities_without_revision_drift(self):
+        svc = _make_service(_snapshot(revision=3, connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, expected_revision, _operation_id = svc.save_draft.await_args.args
+        assert expected_revision == 3
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        capabilities = connection["capabilities"]
+        assert capabilities["stream"]["support"] == "supported"
+        assert capabilities["stream"]["source"] == "validation"
+        assert capabilities["stream"]["connection_revision"] == 1
+        assert capabilities["tools"]["support"] == "supported"
+        assert capabilities["tools"]["connection_revision"] == 1
+        assert connection["last_validation"]["actual_model"] == "served-model"
+        assert connection["last_validation"]["probe"] == "stream+tools"
+        # capabilities 不在修订指纹内：写回不递增 connection_revision
+        assert connection["connection_revision"] == 1
+        # 探针形状：真实流式 + 极简工具 schema
+        assert adapter.streams == [True]
+        request = adapter.requests[0]
+        assert request.tool_choice == "auto"
+        assert [tool.name for tool in request.tools] == ["qtrading_probe"]
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_success"
+
+    async def test_probe_error_is_classified_and_not_written(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter(error=TimeoutError("slow"))
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "llm_err_timeout"
+        svc.save_draft.assert_not_awaited()
+
+    async def test_cas_conflict_keeps_capabilities_unwritten(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        svc.save_draft.return_value = ConfigurationSaveOutcome(status="not_committed", current_revision=2)
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_conflict"
+
+    async def test_egress_not_acknowledged_blocks_probe(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        svc.is_egress_acknowledged.return_value = False
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "ai_external_acknowledgment_prompt"
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()
