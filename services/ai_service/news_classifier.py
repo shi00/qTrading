@@ -19,7 +19,9 @@ import logging
 import math
 import uuid
 from dataclasses import replace as dataclass_replace
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
+
+from pydantic import BaseModel
 
 from core.model_management_types import (
     AdapterResponse,
@@ -56,7 +58,8 @@ _GGUF_LABEL_TO_CODE: Final[dict[str, str]] = {"利好": "Positive", "中性": "N
 # bundled 联合 prompt 的情绪输出要求（附加在主题 prompt 之后，一次请求同时产出主题+情绪）。
 _BUNDLED_SENTIMENT_INSTRUCTION: Final[str] = (
     '同时判断该新闻的市场情绪倾向。必须在 JSON 中输出 "sentiment" 字段，'
-    '取值严格为 "Positive" / "Neutral" / "Negative" 之一；无法判断时省略该字段，禁止编造。'
+    '取值严格为 "Positive" / "Neutral" / "Negative" 之一；无法判断时输出 null'
+    "（禁止省略该字段、禁止编造）。"
 )
 
 # dedicated 情绪子任务 system prompt（task_id="sentiment" 独立请求）。
@@ -64,6 +67,29 @@ _SENTIMENT_DEDICATED_SYSTEM: Final[str] = (
     "你是 A 股新闻情绪判定助手。对给定新闻判断市场情绪倾向，"
     '只输出 JSON：{"sentiment": "Positive" | "Neutral" | "Negative"}；无法判断时输出 {}。'
 )
+
+
+# P1-3：结构化输出 schema（支持模型直接下传 strict json_schema；不支持模型平滑
+# 降级 json_object，解析/校验仍走既有 validator，schema 不替代校验）。
+class NewsTopicOutput(BaseModel):
+    """新闻主题分类输出（``category_L2`` 允许空串）。"""
+
+    category_L1: str
+    category_L2: str = ""
+
+
+class NewsBundledOutput(BaseModel):
+    """主题 + 情绪联合输出（情绪不可判断时为 null，保持 R21 缺失语义）。"""
+
+    category_L1: str
+    category_L2: str = ""
+    sentiment: Literal["Positive", "Neutral", "Negative"] | None = None
+
+
+class NewsSentimentOutput(BaseModel):
+    """dedicated 情绪子任务输出。"""
+
+    sentiment: Literal["Positive", "Neutral", "Negative"]
 
 
 def _validate_bundled_output(response: AdapterResponse) -> ValidatedBusinessOutput:
@@ -431,6 +457,7 @@ class NewsClassifier:
                 "system_prompt": (_ai.ConfigHandler.get_ai_news_prompt() + "\n" + _BUNDLED_SENTIMENT_INSTRUCTION),
                 "prompt": text,
                 "json_mode": True,
+                "response_schema": NewsBundledOutput,
             },
             deadline=deadline,
         )
@@ -507,6 +534,7 @@ class NewsClassifier:
                 "system_prompt": _ai.ConfigHandler.get_ai_news_prompt(),
                 "prompt": text,
                 "json_mode": True,
+                "response_schema": NewsTopicOutput,
             },
             deadline=deadline,
         )
@@ -560,6 +588,7 @@ class NewsClassifier:
                 # litellm_chat 候选忽略该键；单请求单文本，text_id="0"。
                 "texts": [text],
                 "json_mode": True,
+                "response_schema": NewsSentimentOutput,
             },
             # F29：情绪子任务与主题共享同一入口冻结绝对 deadline（原实现另起完整
             # total_timeout_seconds，两子任务各得一份总额度时限）；主题耗时侵蚀后

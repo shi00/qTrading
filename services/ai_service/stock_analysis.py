@@ -43,6 +43,7 @@ from services.ai_service.labels import filter_available_labels
 from services.ai_service.litellm_client import AIServiceUnavailableError, DEFAULT_ANALYSIS_TIMEOUT
 from services.ai_service.output import (
     ANALYSIS_METADATA_FIELDS,
+    StockAnalysisOutput,
     discard_unknown_analysis_fields,
     validate_ai_analysis_response,
     validate_analysis_output_contract,
@@ -1095,6 +1096,7 @@ class StockAnalysisService:
                 "system_prompt": "\n\n".join(system_texts),
                 "prompt": user_content,
                 "json_mode": True,
+                "response_schema": StockAnalysisOutput,
             },
             deadline=loop.time() + dispatch.total_timeout_seconds,
             run_id=agent_call.operation_id if agent_call is not None else None,

@@ -1526,3 +1526,83 @@ class TestPromptCachingP11:
 
         assert "prompt_cache_key" not in mock_ac.await_args.kwargs
         assert mock_ac.await_args.kwargs["drop_params"] is False
+
+
+class TestResponseSchemaP13:
+    """P1-3：payload["response_schema"] 支持模型下传、不支持回退 json_object。"""
+
+    async def test_supported_model_receives_pydantic_schema(self):
+        from pydantic import BaseModel
+
+        class _Schema(BaseModel):
+            value: str
+
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_response_schema_support", return_value=True),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": _Schema})
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request, _connection(), request.deadline, _attempt_context()
+            )
+
+        assert mock_ac.await_args.kwargs["response_format"] is _Schema
+
+    async def test_unsupported_model_falls_back_to_json_object(self):
+        from pydantic import BaseModel
+
+        class _Schema(BaseModel):
+            value: str
+
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_response_schema_support", return_value=False),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": _Schema})
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request, _connection(), request.deadline, _attempt_context()
+            )
+
+        assert mock_ac.await_args.kwargs["response_format"] == {"type": "json_object"}
+
+    async def test_non_basemodel_schema_rejected_before_outbound(self):
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": {"type": "object"}})
+            with pytest.raises(ValueError, match="response_schema"):
+                await LiteLLMClient(MagicMock()).invoke_single_connection(
+                    request, _connection(), request.deadline, _attempt_context()
+                )
+
+        mock_ac.assert_not_awaited()
+
+    def test_business_schemas_convert_to_strict_json_schema(self, real_litellm):
+        """五个业务 schema 均可被 litellm 转为 strict json_schema（无 anyOf 数组陷阱）。"""
+        from litellm.llms.base_llm.base_utils import type_to_response_format_param
+
+        from services.ai_service.news_classifier import (
+            NewsBundledOutput,
+            NewsSentimentOutput,
+            NewsTopicOutput,
+        )
+        from services.ai_service.news_risk import RiskOutput
+        from services.ai_service.output import StockAnalysisOutput
+
+        for schema in (
+            StockAnalysisOutput,
+            NewsTopicOutput,
+            NewsBundledOutput,
+            NewsSentimentOutput,
+            RiskOutput,
+        ):
+            response_format = type_to_response_format_param(schema)
+            assert response_format["json_schema"]["strict"] is True
+
+        stock_schema = type_to_response_format_param(StockAnalysisOutput)["json_schema"]["schema"]
+        assert stock_schema["properties"]["uncertainty_factors"]["type"] == "array"

@@ -25,6 +25,7 @@ from core.model_management_types import (
     ScenarioExecutionResult,
 )
 from services.ai_service.connection_pricing import parse_connection_pricing, pricing_snapshot_metadata
+from services.ai_service.output import StockAnalysisOutput
 from services.ai_service.stock_analysis import (
     _finalize_legacy_analysis_output,
     _scenario_usage_cost,
@@ -406,6 +407,8 @@ async def test_execute_scenario_analysis_uses_call_identity_for_invocation_and_r
     request = dispatch.executor.execute.call_args[0][0]
     assert request.invocation_id == call.call_id
     assert request.run_id == call.operation_id
+    # P1-3：统一链携带结构化输出 schema（支持模型走 strict json_schema）。
+    assert request.payload["response_schema"] is StockAnalysisOutput
     assert result["execution_metadata"]["stock_agent_call"] == call.as_metadata()
 
 

@@ -27,7 +27,10 @@ from core.model_management_types import (
 from services.ai_service import scenario_dispatch
 from services.ai_service.news_classifier import (
     NEWS_TEXT_MAX_LEN,
+    NewsBundledOutput,
     NewsClassifier,
+    NewsSentimentOutput,
+    NewsTopicOutput,
     _validate_bundled_output,
     _validate_gguf_sentiment_output,
     _validate_sentiment_output,
@@ -444,6 +447,8 @@ async def test_bundled_success_single_request(monkeypatch):
     assert request.scenario_id == _SCENARIO_ID
     assert request.task_id == "topic"
     assert request.payload["json_mode"] is True
+    # P1-3：bundled 联合输出携带结构化 schema。
+    assert request.payload["response_schema"] is NewsBundledOutput
     assert "TOPIC_PROMPT" in request.payload["system_prompt"]
     assert request.payload["prompt"].startswith("央行宣布降准")
     # deadline = loop.time() + total_timeout_seconds
@@ -534,6 +539,9 @@ async def test_dedicated_topic_and_sentiment_both_success(monkeypatch):
     topic_req, sentiment_req = [call.args[0] for call in dispatch.executor.execute.await_args_list]
     assert topic_req.task_id == "topic"
     assert sentiment_req.task_id == "sentiment"
+    # P1-3：dedicated 主题 / 情绪子任务各携带对应 schema。
+    assert topic_req.payload["response_schema"] is NewsTopicOutput
+    assert sentiment_req.payload["response_schema"] is NewsSentimentOutput
     assert result["category_L1"] == "finance"
     assert result["sentiment"] == "Negative"
     assert result["sentiment_status"] == "success"

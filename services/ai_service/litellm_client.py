@@ -1811,6 +1811,12 @@ class LiteLLMClient:
         import services.ai_service as _ai
 
         payload = request.payload
+        response_schema = payload.get("response_schema")
+        if response_schema is not None:
+            from pydantic import BaseModel
+
+            if not (isinstance(response_schema, type) and issubclass(response_schema, BaseModel)):
+                raise ValueError("payload['response_schema'] must be a pydantic BaseModel subclass")
         provider = prep.provider
         litellm_model = prep.litellm_model
         api_version = prep.api_version
@@ -1837,8 +1843,15 @@ class LiteLLMClient:
             request_params["temperature"] = float(payload["temperature"])
         if "max_tokens" in payload:
             request_params["max_tokens"] = int(payload["max_tokens"])
-        # S4（§8.1）：JSON mode 经 payload 透传（旧链 _chat_completion 同语义）
-        if payload.get("json_mode"):
+        # S4（§8.1）：JSON mode / 结构化输出经 payload 透传（旧链 _chat_completion 同语义）。
+        # P1-3：payload["response_schema"] 为可选 Pydantic 类；支持模型下传 strict
+        # json_schema（litellm 原生转换 OpenAI/Anthropic/Gemini），不支持模型平滑降级
+        # json_object，保持既有解析路径（不因 schema 不可用而失败）。
+        if response_schema is not None:
+            request_params["response_format"] = (
+                response_schema if _check_response_schema_support(litellm_model) else {"type": "json_object"}
+            )
+        elif payload.get("json_mode"):
             request_params["response_format"] = {"type": "json_object"}
         # P1-1：长 System Prompt 且模型支持显式缓存点时注入消息级断点（批量选股每只
         # 复用同一 System Prompt，命中缓存显著降本）；OpenAI/Gemini 为自动缓存，
