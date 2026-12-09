@@ -29,7 +29,7 @@ from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from inspect import isawaitable
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from urllib.parse import urlparse
 
 import httpx
@@ -556,7 +556,9 @@ def _build_strict_guard_client(
     # client 后不再依赖 litellm_env_context 写入的进程 env（解除全局代理污染）。
     from utils.proxy_manager import ProxyManager
 
-    proxy_kwargs = {"trust_env": False} if host in _LOOPBACK_HOSTS else ProxyManager.get_httpx_proxy_kwargs(host)
+    proxy_kwargs: dict[str, Any] = (
+        {"trust_env": False} if host in _LOOPBACK_HOSTS else ProxyManager.get_httpx_proxy_kwargs(host)
+    )
     http_client = httpx.AsyncClient(
         event_hooks={"response": [_strict_response_guard_hook]},
         timeout=timeout,
@@ -1263,6 +1265,116 @@ def _azure_endpoint(config: dict) -> str:
     return config.get("base_url", "")
 
 
+class _UnifiedDispatchPrep(NamedTuple):
+    """统一链（单连接 / 聊天回合）共享准备段产物（P2-1a，纯重构，行为不变）。"""
+
+    provider: str
+    litellm_model: str
+    api_version: str | None
+    api_key: str | None
+    timeout: httpx.Timeout
+
+
+async def _prepare_unified_dispatch(
+    *,
+    resolved_connection: ResolvedConnection,
+    deadline: float,
+    attempt_context: AttemptContext,
+    invocation_id: str,
+    dispatch_kind: str,
+) -> _UnifiedDispatchPrep:
+    """统一链双出口共享准备段（P2-1a）：门控 → 前缀 → 租约 → 凭据 → 超时裁剪。
+
+    与 ``invoke_single_connection`` / ``invoke_chat_connection`` 内联版本逐段同源：
+    SEC-01 许可复核（零出站）→ 惰性加载 litellm → deadline 预算双查（F29）→
+    provider 前缀（azure / LLM_PROVIDERS）→ azure/custom 空 api_base 零出站（P0-7）
+    → M17 单候选钉定 → F06 凭据租约一致性 → 凭据解析（keyring 同步 IO offload）。
+
+    ``dispatch_kind`` 仅用于保持两条链既有的 TimeoutError 文案（cloud inference /
+    chat turn），不参与任何分支判定。
+    """
+    loop = asyncio.get_running_loop()
+    verify_egress_ack_permit(
+        getattr(attempt_context, "egress_permit", None),
+        attempt_context=attempt_context,
+        resolved_connection=resolved_connection,
+        invocation_id=invocation_id,
+        now=loop.time(),
+    )
+
+    if not await _ensure_litellm_loaded_async():
+        raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
+
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise TimeoutError(f"Deadline exhausted before {dispatch_kind} dispatch.")
+
+    adapter_options = resolved_connection.adapter_options
+    adapter_timeout = float(adapter_options.get("timeout", DEFAULT_CLOUD_TIMEOUT) or DEFAULT_CLOUD_TIMEOUT)
+    timeout_val = min(adapter_timeout, remaining)
+    if timeout_val <= 0:
+        raise TimeoutError("Deadline exhausted after adapter timeout resolution.")
+
+    # model 前缀拼接（ResolvedConnection.model 为裸 deployment/model 名）。
+    model = resolved_connection.model
+    provider = resolved_connection.provider
+    if provider == "azure":
+        litellm_model = f"azure/{model}"
+        from utils.llm_providers import AZURE_DEFAULT_API_VERSION
+
+        api_version: str | None = adapter_options.get("api_version", AZURE_DEFAULT_API_VERSION)
+    else:
+        from utils.llm_providers import LLM_PROVIDERS
+
+        prefix = LLM_PROVIDERS.get(provider, {}).get("litellm_prefix", "openai")
+        litellm_model = f"{prefix}/{model}"
+        api_version = None
+
+    # P0-7：azure（部署制）/ custom（无默认端点）留空 api_base 时没有可镜像的
+    # 默认端点，任何出站都可能把凭据发往错误目的域 → 零出站拒绝（UI 侧同步
+    # 强制必填，见 ModelConnectionsViewModel._validate_draft）。
+    if provider in ("azure", "custom") and not resolved_connection.api_base:
+        raise ValueError(f"Provider '{provider}' requires a non-empty api_base; refusing outbound dispatch")
+
+    # M17：单候选钉定（零 keyring 读、零网络的最早可核点）——全局跨部署 fallback
+    # 或部署级 auto_router 命中即拒绝，禁止「按部署顺手开」的隐式改发。
+    _assert_fixed_candidate_egress(litellm_model, model, attempt_context)
+
+    # F06：解析租约一致性——版本化凭据的 ref 必须由 credential_version 派生
+    # （形态与 ModelConfigurationService.prepare_credential_version 生成侧
+    # ``keyring:model-connection-{version}`` 同源），否则许可校验的版本与实际
+    # 解析目标不同源（快照数据损坏 / ref 被偷换），fail-closed 拒绝出站
+    # （零 keyring 读、零网络）。version=None（ref 缺失 / env: / 旧手工项）
+    # 无租约语义，不校验。
+    if resolved_connection.credential_version is not None:
+        expected_ref = f"keyring:model-connection-{resolved_connection.credential_version}"
+        if resolved_connection.credential_ref != expected_ref:
+            raise ValueError(
+                "Credential ref does not match versioned lease "
+                f"(version={resolved_connection.credential_version}), refusing outbound dispatch"
+            )
+
+    # R16：keyring 为同步 IO，凭据解析 offload 线程池（None 亦走同路径，
+    # 语义为「解析即得无凭据」而非跳过解析）。
+    api_key = await ThreadPoolManager().run_async(TaskType.IO, resolve_credential, resolved_connection.credential_ref)
+
+    # F29：凭据解析（同步 keyring offload）耗时不受 deadline 预算约束——出站前
+    # 重核剩余预算，耗尽即拒绝（零出站零审计）；httpx 总超时按解析后剩余重新裁剪，
+    # 禁止沿用解析前计算的 stale 预算（总时限 = 入口冻结 deadline 全程有效）。
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise TimeoutError("Deadline exhausted after credential resolution, refusing outbound dispatch.")
+    timeout_val = min(adapter_timeout, remaining)
+
+    return _UnifiedDispatchPrep(
+        provider=provider,
+        litellm_model=litellm_model,
+        api_version=api_version,
+        api_key=api_key,
+        timeout=httpx.Timeout(timeout_val, connect=CONNECT_TIMEOUT),
+    )
+
+
 class LiteLLMClient:
     """LiteLLM 云端 LLM 调用子模块（review01-A5b-2）。
 
@@ -1687,83 +1799,22 @@ class LiteLLMClient:
         # 缺失 / 跨 attempt / 跨会话 / 换目标 / 过期一律拒绝，不放宽既有二次确认。
         # 异常与 i18n key 与旧链门控（_chat_completion / _router_failover）同源，语义为
         # 非可重试策略阻断（调用方按策略拒绝降级，不重试不切换可修复语义）。
-        loop = asyncio.get_running_loop()
-        verify_egress_ack_permit(
-            getattr(attempt_context, "egress_permit", None),
-            attempt_context=attempt_context,
+        # P2-1a：门控 → 前缀 → 租约 → 凭据 → 超时裁剪与聊天回合共用同一准备段。
+        prep = await _prepare_unified_dispatch(
             resolved_connection=resolved_connection,
+            deadline=deadline,
+            attempt_context=attempt_context,
             invocation_id=request.invocation_id,
-            now=loop.time(),
+            dispatch_kind="cloud inference",
         )
 
         import services.ai_service as _ai
 
-        if not await _ensure_litellm_loaded_async():
-            raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
-
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted before cloud inference dispatch.")
-
         payload = request.payload
-        adapter_options = resolved_connection.adapter_options
-        adapter_timeout = float(adapter_options.get("timeout", DEFAULT_CLOUD_TIMEOUT) or DEFAULT_CLOUD_TIMEOUT)
-        timeout_val = min(adapter_timeout, remaining)
-        if timeout_val <= 0:
-            raise TimeoutError("Deadline exhausted after adapter timeout resolution.")
-
-        # model 前缀拼接（ResolvedConnection.model 为裸 deployment/model 名）。
-        model = resolved_connection.model
-        provider = resolved_connection.provider
-        if provider == "azure":
-            litellm_model = f"azure/{model}"
-            from utils.llm_providers import AZURE_DEFAULT_API_VERSION
-
-            api_version = adapter_options.get("api_version", AZURE_DEFAULT_API_VERSION)
-        else:
-            from utils.llm_providers import LLM_PROVIDERS
-
-            prefix = LLM_PROVIDERS.get(provider, {}).get("litellm_prefix", "openai")
-            litellm_model = f"{prefix}/{model}"
-            api_version = None
-
-        # P0-7：azure（部署制）/ custom（无默认端点）留空 api_base 时没有可镜像的
-        # 默认端点，任何出站都可能把凭据发往错误目的域 → 零出站拒绝（UI 侧同步
-        # 强制必填，见 ModelConnectionsViewModel._validate_draft）。
-        if provider in ("azure", "custom") and not resolved_connection.api_base:
-            raise ValueError(f"Provider '{provider}' requires a non-empty api_base; refusing outbound dispatch")
-
-        # M17：单候选钉定（零 keyring 读、零网络的最早可核点）——全局跨部署 fallback
-        # 或部署级 auto_router 命中即拒绝，禁止「按部署顺手开」的隐式改发。
-        _assert_fixed_candidate_egress(litellm_model, model, attempt_context)
-
-        # R16：keyring 为同步 IO，凭据解析 offload 线程池（None 亦走同路径，
-        # 语义为「解析即得无凭据」而非跳过解析）。
-        # F06：解析租约一致性——版本化凭据的 ref 必须由 credential_version 派生
-        # （形态与 ModelConfigurationService.prepare_credential_version 生成侧
-        # ``keyring:model-connection-{version}`` 同源），否则许可校验的版本与实际
-        # 解析目标不同源（快照数据损坏 / ref 被偷换），fail-closed 拒绝出站
-        # （零 keyring 读、零网络）。version=None（ref 缺失 / env: / 旧手工项）
-        # 无租约语义，不校验。
-        if resolved_connection.credential_version is not None:
-            expected_ref = f"keyring:model-connection-{resolved_connection.credential_version}"
-            if resolved_connection.credential_ref != expected_ref:
-                raise ValueError(
-                    "Credential ref does not match versioned lease "
-                    f"(version={resolved_connection.credential_version}), refusing outbound dispatch"
-                )
-        api_key = await ThreadPoolManager().run_async(
-            TaskType.IO, resolve_credential, resolved_connection.credential_ref
-        )
-
-        # F29：凭据解析（同步 keyring offload）耗时不受 deadline 预算约束——出站前
-        # 重核剩余预算，耗尽即拒绝（零出站零审计，与上方 dispatch 前快速失败一致）；
-        # httpx 总超时按解析后剩余重新裁剪，禁止沿用解析前计算的 stale 预算
-        # （慢凭据不得侵占出站时限，总时限 = 入口冻结 deadline 全程有效）。
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted after credential resolution, refusing outbound dispatch.")
-        timeout_val = min(adapter_timeout, remaining)
+        provider = prep.provider
+        litellm_model = prep.litellm_model
+        api_version = prep.api_version
+        api_key = prep.api_key
 
         messages = [
             {"role": "system", "content": str(payload.get("system_prompt", _DEFAULT_INVOKE_SYSTEM_PROMPT))},
@@ -1774,7 +1825,7 @@ class LiteLLMClient:
             "model": litellm_model,
             "num_retries": 0,  # §6.2：单连接无 SDK 隐藏重试，重试/冷却归 Executor
             "drop_params": False,  # M20：声明禁静默丢参（真正阻断见 _strict_egress_dispatch）
-            "timeout": httpx.Timeout(timeout_val, connect=CONNECT_TIMEOUT),
+            "timeout": prep.timeout,
         }
         if api_version is not None:
             request_params["api_version"] = api_version
@@ -1800,7 +1851,7 @@ class LiteLLMClient:
             request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
         # P1-1：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需显式
         # enable_prompt_cache_key）；键为非敏感哈希，杜绝未知参数导致 400/422。
-        if _supports_prompt_cache_key(provider, resolved_connection.api_base, adapter_options):
+        if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
             request_params["prompt_cache_key"] = _prompt_cache_key_for(request.scenario_id, messages)
 
         # SEC-03（R06-D2 / UIR-F23-003）：统一链云出口接既有 EgressAudit（审计状态栏
@@ -1975,72 +2026,21 @@ class LiteLLMClient:
         # 纯统一模型管理用户即便从未写过旧链全局确认项，只要本次许可与其 provider /
         # 目标已确认即可出站；反之许可缺失 / 跨 attempt / 换目标 / 过期 / 未确认一律
         # 拒绝（loopback 连接同样走统一门，不因地址为本地而豁免）。
-        loop = asyncio.get_running_loop()
-        verify_egress_ack_permit(
-            getattr(attempt_context, "egress_permit", None),
-            attempt_context=attempt_context,
+        # P2-1a：与 invoke_single_connection 共用同一准备段（原 NOTE(lazy) 双份已收敛）。
+        prep = await _prepare_unified_dispatch(
             resolved_connection=resolved_connection,
+            deadline=deadline,
+            attempt_context=attempt_context,
             invocation_id=attempt_context.invocation_id,
-            now=loop.time(),
+            dispatch_kind="chat turn",
         )
 
         import services.ai_service as _ai
 
-        if not await _ensure_litellm_loaded_async():
-            raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
-
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted before chat turn dispatch.")
-
-        # model 前缀拼接（与 invoke_single_connection 同源口径）。
-        # NOTE(lazy): 门控与前缀/凭据准备段与 invoke_single_connection 双份。
-        # ceiling: 两出口各自内联 ~45 行同语义准备段。
-        # upgrade: B-02-3 抽共享执行段（HANDOFF §6.1）时统一为私有 _prepare_dispatch。
-        model = resolved_connection.model
-        provider = resolved_connection.provider
-        if provider == "azure":
-            litellm_model = f"azure/{model}"
-            from utils.llm_providers import AZURE_DEFAULT_API_VERSION
-
-            api_version = resolved_connection.adapter_options.get("api_version", AZURE_DEFAULT_API_VERSION)
-        else:
-            from utils.llm_providers import LLM_PROVIDERS
-
-            prefix = LLM_PROVIDERS.get(provider, {}).get("litellm_prefix", "openai")
-            litellm_model = f"{prefix}/{model}"
-            api_version = None
-
-        # P0-7：azure / custom 留空 api_base 时无可镜像默认端点 → 零出站拒绝
-        # （语义与 invoke_single_connection 同源）。
-        if provider in ("azure", "custom") and not resolved_connection.api_base:
-            raise ValueError(f"Provider '{provider}' requires a non-empty api_base; refusing outbound dispatch")
-
-        # M17：单候选钉定——同 invoke_single_connection（全局跨部署 fallback /
-        # 部署级 auto_router 即零出站拒绝；聊天回合不得静默换模型重发）。
-        _assert_fixed_candidate_egress(litellm_model, model, attempt_context)
-
-        # F06：解析租约一致性（语义与 invoke_single_connection 同源）——版本化凭据的
-        # ref 必须由 credential_version 派生，否则 fail-closed 拒绝出站。
-        if resolved_connection.credential_version is not None:
-            expected_ref = f"keyring:model-connection-{resolved_connection.credential_version}"
-            if resolved_connection.credential_ref != expected_ref:
-                raise ValueError(
-                    "Credential ref does not match versioned lease "
-                    f"(version={resolved_connection.credential_version}), refusing outbound dispatch"
-                )
-        api_key = await ThreadPoolManager().run_async(
-            TaskType.IO, resolve_credential, resolved_connection.credential_ref
-        )
-
-        # F29：凭据解析耗时不受 deadline 预算约束——出站前重核剩余预算。
-        adapter_timeout = float(
-            resolved_connection.adapter_options.get("timeout", DEFAULT_CLOUD_TIMEOUT) or DEFAULT_CLOUD_TIMEOUT
-        )
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted after credential resolution, refusing outbound dispatch.")
-        timeout_val = min(adapter_timeout, remaining)
+        provider = prep.provider
+        litellm_model = prep.litellm_model
+        api_version = prep.api_version
+        api_key = prep.api_key
 
         # 出口映射（§6.3）：instructions 前置 system，messages 保序。
         litellm_messages: list[dict] = [
@@ -2054,7 +2054,7 @@ class LiteLLMClient:
             "model": litellm_model,
             "num_retries": 0,  # §6.1：单连接无 SDK 隐藏重试
             "drop_params": False,  # M20：声明禁静默丢参（真正阻断见 _strict_egress_dispatch）
-            "timeout": httpx.Timeout(timeout_val, connect=CONNECT_TIMEOUT),
+            "timeout": prep.timeout,
         }
         if api_version is not None:
             request_params["api_version"] = api_version
