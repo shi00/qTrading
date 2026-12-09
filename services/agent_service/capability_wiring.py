@@ -31,6 +31,7 @@ from pydantic_ai_harness.compaction import (
     CompactOnRequest,
     DeduplicateFileReads,
     PruneToolResults,
+    ResetCompaction,
     SlidingWindowCompaction,
     TieredCompaction,
 )
@@ -43,6 +44,7 @@ from pydantic_ai_harness.report_tool_errors import ReportToolErrors
 from pydantic_ai_harness.tool_budgets import ToolBudgets
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
 from core.model_management_types import (
@@ -147,9 +149,11 @@ def build_main_turn_capabilities(
     - ``Thinking``：仅在冻结连接显式声明 ``thinking`` 档位时挂载；
     - C7 护栏：``ToolGuardrail``（工具参数不可见字符审查）+ ``OutputGuardrail``
       （成果文本清理）；
-    - 窗口已知时挂 ``TieredCompaction`` + ``ContextWindowGate``（取路由内最严窗口，
-      输入另预留 ``OUTPUT_RESERVE_TOKENS``）；窗口不可知时不挂，由调用方按既有
-      fail-closed 语义处理，不猜默认窗口（R21）。
+    - 窗口已知时挂 ``WorkLog``（单回合内存日志）+ ``TieredCompaction`` +
+      ``ContextWindowGate``（取路由内最严窗口，输入另预留 ``OUTPUT_RESERVE_TOKENS``）；
+      压缩三级由便宜到昂贵：清工具结果 → 滑窗 → ``ResetCompaction`` 兜底清空历史并按
+      公告指回工作日志（ADR-0019）；窗口不可知时不挂，由调用方按既有 fail-closed
+      语义处理，不猜默认窗口（R21）。
     """
 
     capabilities: list[AbstractCapability[Any]] = list(
@@ -169,9 +173,17 @@ def build_main_turn_capabilities(
     if window is not None:
         strictest = min((window, *candidate_windows))
         target_tokens = max(strictest - OUTPUT_RESERVE_TOKENS, 1)
+        # 单回合内存日志：随本回合能力栈新建、随回合回收，不跨回合持久化（ADR-0019）。
+        work_log = WorkLog(InMemoryWorkLogStore())
+        capabilities.append(work_log)
         capabilities.append(
             TieredCompaction(
-                [ClearToolResults(), SlidingWindowCompaction(receipts=True)],
+                [
+                    ClearToolResults(),
+                    SlidingWindowCompaction(receipts=True),
+                    # 只作为最后一级策略：TieredCompaction 直接调 compact()，不触发自身触发器。
+                    ResetCompaction(work_log, keep_messages=2),
+                ],
                 target_tokens=target_tokens,
             )
         )
