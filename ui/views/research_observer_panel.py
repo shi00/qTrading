@@ -45,10 +45,10 @@ from ui.views.research_observer_decisions import build_decisions_section, build_
 from ui.views.research_observer_materials import build_materials_section
 from ui.views.research_observer_session_list import (
     SessionMenuHandlers,
+    build_all_sessions_dialog,
     build_create_session_dialog,
     build_rename_session_dialog,
     build_session_actions_menu,
-    build_session_list,
 )
 
 PANEL_WIDTH = 440
@@ -414,49 +414,19 @@ def _build_conversation_tab(
     on_start_plan: Callable[[], None],
     message_handlers: MessageActionHandlers | None,
     on_retry_delivery: Callable[[str], None],
-    on_open_session: Callable[[str], None],
-    on_new_session_title: Callable[[str], None],
-    on_create_session: Callable[[], None],
-    on_begin_rename: Callable[[str], None],
-    on_rename_text: Callable[[str], None],
-    on_commit_rename: Callable[[], None],
-    on_cancel_rename: Callable[[], None],
-    on_pin_session: Callable[[str], None],
-    on_archive_session: Callable[[str], None],
     on_send_draft: Callable[[str, int], None] | None = None,
     on_confirm_preflight: Callable[[], None] = _ignore_click,
     on_cancel_preflight: Callable[[], None] = _ignore_click,
     plan_edit_handlers: PlanEditHandlers | None = None,
     slices: Any | None = None,
 ) -> ft.Column:
-    """对话 Tab（默认）：会话管理折叠 + 草稿 + 消息/进度 + 计划/直答 + 待处理决定。"""
+    """对话 Tab（默认）：草稿 + 消息/进度 + 计划/直答 + 待处理决定。
+
+    会话管理已收进顶栏 ⋯ 菜单（B-1.4），不再占用对话首屏。
+    """
 
     session_id = state.session_id
-    rows: list[ft.Control] = [
-        ft.ExpansionTile(
-            title=ft.Text(
-                I18n.get("agent_research_sessions"),
-                size=AppStyles.FONT_SIZE_BODY_SM,
-                color=AppColors.TEXT_PRIMARY,
-            ),
-            controls=[
-                build_session_list(
-                    state,
-                    on_open_session=on_open_session,
-                    on_new_session_title=on_new_session_title,
-                    on_create_session=on_create_session,
-                    on_begin_rename=on_begin_rename,
-                    on_rename_text=on_rename_text,
-                    on_commit_rename=on_commit_rename,
-                    on_cancel_rename=on_cancel_rename,
-                    on_pin_session=on_pin_session,
-                    on_archive_session=on_archive_session,
-                )
-            ],
-            dense=True,
-            maintain_state=True,
-        )
-    ]
+    rows: list[ft.Control] = []
     if session_id is not None and state.session_draft_revision > 0:
         rows.append(
             build_session_draft_card(
@@ -605,14 +575,6 @@ def _build_body(
     on_transfer_draft: Callable[[], None] = _ignore_click,
     on_refresh_budget: Callable[[], None] = _ignore_click,
     on_open_session: Callable[[str], None] = _ignore_text,
-    on_new_session_title: Callable[[str], None] = _ignore_text,
-    on_create_session: Callable[[], None] = _ignore_click,
-    on_begin_rename: Callable[[str], None] = _ignore_text,
-    on_rename_text: Callable[[str], None] = _ignore_text,
-    on_commit_rename: Callable[[], None] = _ignore_click,
-    on_cancel_rename: Callable[[], None] = _ignore_click,
-    on_pin_session: Callable[[str], None] = _ignore_text,
-    on_archive_session: Callable[[str], None] = _ignore_text,
     control_actions: Callable[[str], tuple[ControlActionView, ...]] = _ignore_actions,
     on_control_execution: Callable[[str, str], None] = _ignore_two_texts,
     on_retry_execution: Callable[[str, str], None] = _ignore_two_texts,
@@ -799,15 +761,6 @@ def _build_body(
             plan_edit_handlers=plan_edit_handlers,
             message_handlers=message_handlers,
             on_retry_delivery=on_retry_delivery,
-            on_open_session=on_open_session,
-            on_new_session_title=on_new_session_title,
-            on_create_session=on_create_session,
-            on_begin_rename=on_begin_rename,
-            on_rename_text=on_rename_text,
-            on_commit_rename=on_commit_rename,
-            on_cancel_rename=on_cancel_rename,
-            on_pin_session=on_pin_session,
-            on_archive_session=on_archive_session,
             slices=slices,
         ),
         _build_execution_tab(
@@ -976,6 +929,7 @@ def ResearchObserverPanel(
     # 顶栏会话菜单（B-1d）：常用会话动作收进 ⋯ 菜单，输入对话框显隐为纯 UI 局部状态。
     create_dialog_open, set_create_dialog_open = ft.use_state(False)
     rename_dialog_open, set_rename_dialog_open = ft.use_state(False)
+    manage_dialog_open, set_manage_dialog_open = ft.use_state(False)
 
     def _open_rename_dialog(session_id: str) -> None:
         on_begin_rename(session_id)
@@ -998,7 +952,7 @@ def ResearchObserverPanel(
         on_rename=_open_rename_dialog,
         on_pin=on_pin_session,
         on_archive=on_archive_session,
-        on_manage=lambda: set_tab_index(0),
+        on_manage=lambda: set_manage_dialog_open(True),
     )
     ft.use_dialog(
         build_create_session_dialog(
@@ -1018,6 +972,32 @@ def ResearchObserverPanel(
             on_cancel=_cancel_rename_dialog,
         )
         if rename_dialog_open
+        else None
+    )
+
+    def _open_session_from_manage(session_id: str) -> None:
+        set_manage_dialog_open(False)
+        on_open_session(session_id)
+
+    def _create_from_manage() -> None:
+        set_manage_dialog_open(False)
+        on_create_session()
+
+    ft.use_dialog(
+        build_all_sessions_dialog(
+            state,
+            on_close=lambda: set_manage_dialog_open(False),
+            on_open_session=_open_session_from_manage,
+            on_new_session_title=on_new_session_title,
+            on_create_session=_create_from_manage,
+            on_begin_rename=on_begin_rename,
+            on_rename_text=on_rename_text,
+            on_commit_rename=on_commit_rename,
+            on_cancel_rename=on_cancel_rename,
+            on_pin_session=on_pin_session,
+            on_archive_session=on_archive_session,
+        )
+        if manage_dialog_open
         else None
     )
 
@@ -1057,14 +1037,6 @@ def ResearchObserverPanel(
         on_transfer_draft=on_transfer_draft,
         on_refresh_budget=on_refresh_budget,
         on_open_session=on_open_session,
-        on_new_session_title=on_new_session_title,
-        on_create_session=on_create_session,
-        on_begin_rename=on_begin_rename,
-        on_rename_text=on_rename_text,
-        on_commit_rename=on_commit_rename,
-        on_cancel_rename=on_cancel_rename,
-        on_pin_session=on_pin_session,
-        on_archive_session=on_archive_session,
         control_actions=control_actions,
         on_control_execution=on_control_execution,
         on_retry_execution=on_retry_execution,

@@ -358,9 +358,6 @@ def test_body_default_callbacks_are_safe_noops() -> None:
     confirm = _find_text_button(exec_body, I18n.get("agent_research_control_confirm"))
     assert cast(Any, confirm.on_click)(SimpleNamespace()) is None
 
-    switch = _find_text_button(conv_body, I18n.get("agent_research_session_switch"))
-    assert cast(Any, switch.on_click)(SimpleNamespace(control=SimpleNamespace(value="s-1"))) is None
-
     mode = next(
         item
         for item in _walk(conv_body)
@@ -2179,6 +2176,32 @@ def test_rename_session_dialog_forwards_text_and_actions() -> None:
     assert calls["confirm"] == [None]
 
 
+def test_all_sessions_dialog_renders_list_and_close_action() -> None:
+    """B-1.4 管理对话框：复用会话列表并提供无障碍关闭动作。"""
+
+    from ui.views.research_observer_session_list import build_all_sessions_dialog
+
+    calls: dict[str, list[Any]] = {}
+    dialog = build_all_sessions_dialog(
+        _session_menu_state(sessions=(_session("s-1", "研究 A"), _session("s-2", "研究 B"))),
+        on_close=lambda: calls.setdefault("close", []).append(None),
+        on_open_session=lambda session_id: calls.setdefault("open", []).append(session_id),
+        on_new_session_title=_noop_text,
+        on_create_session=_noop,
+        on_begin_rename=_noop_text,
+        on_rename_text=_noop_text,
+        on_commit_rename=_noop,
+        on_cancel_rename=_noop,
+        on_pin_session=_noop_text,
+        on_archive_session=_noop_text,
+    )
+
+    assert cast(Any, dialog.title).value == I18n.get("agent_research_session_manage")
+    assert len(dialog.actions) == 1
+    _invoke(dialog.actions[0].on_click, SimpleNamespace(control=None))
+    assert calls["close"] == [None]
+
+
 def test_top_bar_renders_session_actions_menu() -> None:
     from tests.unit.ui.component_renderer import make_component, render_once
     from ui.views.research_observer_panel import _build_top_bar
@@ -2235,3 +2258,48 @@ def test_panel_session_menu_opens_create_dialog_and_confirms() -> None:
     assert calls == [None]
     # use_dialog(None) 将上次 dialog 置为关闭（等待客户端 dismiss），不移除列表项。
     assert dialogs[0].open is False
+
+
+def test_panel_session_menu_opens_all_sessions_manage_dialog() -> None:
+    """B-1.4：顶栏 ⋯「全部会话」打开管理对话框，切换会话后关闭，不再回到对话 Tab。"""
+
+    import inspect
+
+    from tests.unit.ui.component_renderer import attach_fake_page, make_component, render_once
+    from ui.views.research_observer_panel import ResearchObserverPanel
+
+    opened: list[str] = []
+    required = {
+        name: (lambda *_a, **_k: None)
+        for name, parameter in inspect.signature(ResearchObserverPanel).parameters.items()
+        if parameter.default is parameter.empty and name not in {"state", "slices"}
+    }
+    component = make_component(
+        ResearchObserverPanel,
+        **required,
+        state=ResearchObserverState(
+            available=True,
+            session_id="s-1",
+            sessions=(_session("s-1", "研究 A"), _session("s-2", "研究 B")),
+        ),
+        on_open_session=lambda session_id: opened.append(session_id),
+    )
+    page = attach_fake_page(component)
+
+    rendered = render_once(component)
+    menu = next(item for item in _walk(rendered) if isinstance(item, ft.PopupMenuButton))
+    menu_items = {item.key: item for item in menu.items if isinstance(item, ft.PopupMenuItem)}
+    _invoke(menu_items["agent_research_session_menu_manage"].on_click, SimpleNamespace(control=None))
+
+    render_once(component)
+    dialogs = [item for item in page._dialogs.controls if isinstance(item, ft.AlertDialog)]
+    assert len(dialogs) == 1
+    dialog = dialogs[0]
+    assert cast(Any, dialog.title).value == I18n.get("agent_research_session_manage")
+
+    switch = _find_text_button(dialog.content, I18n.get("agent_research_session_switch"))
+    _invoke(switch.on_click, SimpleNamespace(control=None))
+    assert opened == ["s-2"]
+
+    render_once(component)
+    assert dialog.open is False

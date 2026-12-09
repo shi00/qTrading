@@ -224,6 +224,58 @@ def build_session_list(
     return section_card(rows)
 
 
+#: 会话管理对话框内容宽度（仅布局，不含颜色/字号语义）。
+_MANAGE_DIALOG_WIDTH = 420
+
+
+def build_all_sessions_dialog(
+    state: ResearchObserverState,
+    *,
+    on_close: Callable[[], None],
+    on_open_session: Callable[[str], None],
+    on_new_session_title: Callable[[str], None],
+    on_create_session: Callable[[], None],
+    on_begin_rename: Callable[[str], None],
+    on_rename_text: Callable[[str], None],
+    on_commit_rename: Callable[[], None],
+    on_cancel_rename: Callable[[], None],
+    on_pin_session: Callable[[str], None],
+    on_archive_session: Callable[[str], None],
+) -> ft.AlertDialog:
+    """全部会话管理对话框：把原对话 Tab 折叠区收进顶栏 ⋯ 菜单（B-1.4）。
+
+    复用 ``build_session_list`` 作为单一功能入口（新建/切换/改名/置顶/归档），
+    释放对话首屏空间又不丢任何管理能力；状态仍全部来自 VM。
+    """
+
+    return ft.AlertDialog(
+        modal=True,
+        title=ft.Text(I18n.get("agent_research_session_manage"), size=AppStyles.FONT_SIZE_TITLE),
+        content=ft.Container(
+            width=_MANAGE_DIALOG_WIDTH,
+            content=ft.Column(
+                [
+                    build_session_list(
+                        state,
+                        on_open_session=on_open_session,
+                        on_new_session_title=on_new_session_title,
+                        on_create_session=on_create_session,
+                        on_begin_rename=on_begin_rename,
+                        on_rename_text=on_rename_text,
+                        on_commit_rename=on_commit_rename,
+                        on_cancel_rename=on_cancel_rename,
+                        on_pin_session=on_pin_session,
+                        on_archive_session=on_archive_session,
+                    )
+                ],
+                scroll=ft.ScrollMode.AUTO,
+                tight=True,
+            ),
+        ),
+        actions=[ft.TextButton(I18n.get("common_close"), on_click=lambda _e: on_close())],
+    )
+
+
 def _build_session_item(
     item: SessionListItemView,
     state: ResearchObserverState,
