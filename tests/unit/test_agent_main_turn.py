@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from pydantic_ai import Conversation
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 
 from core.agent_types import (
@@ -50,6 +51,7 @@ from services.agent_service.dispatch import (
 )
 from services.agent_service.workflows import ParentBindIdentity
 from services.agent_service.main_turn import (
+    CONVERSATION_HISTORY_LIMIT,
     ClarificationProposal,
     DiscussionAnswerRecorder,
     FrozenSelectionPolicy,
@@ -520,9 +522,23 @@ class _PlanStore:
 class _MessageStore:
     def __init__(self) -> None:
         self.requests: list[RecordEventRequest] = []
+        self.conversations: list[tuple[RecordEventRequest, Any, str]] = []
 
     async def record_event(self, request: RecordEventRequest) -> EventFact:
         self.requests.append(request)
+        return self._fact(request)
+
+    async def record_event_with_conversation(
+        self,
+        request: RecordEventRequest,
+        *,
+        conversation: Any,
+        scope: str,
+    ) -> EventFact:
+        self.conversations.append((request, conversation, scope))
+        return self._fact(request)
+
+    def _fact(self, request: RecordEventRequest) -> EventFact:
         return EventFact(
             message_id=request.message_id,
             event_id="event-1",
@@ -623,6 +639,143 @@ async def test_plan_turn_without_saved_version_raises() -> None:
 
     assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
     assert store.revision == 0
+
+
+class _ConversationSaver:
+    def __init__(self) -> None:
+        self.calls: list[tuple[Any, str]] = []
+
+    async def save_conversation(self, conversation: Any, *, scope: str) -> None:
+        self.calls.append((conversation, scope))
+
+
+@pytest.mark.asyncio
+async def test_discuss_turn_saves_conversation_with_answer_event_atomically() -> None:
+    """ADR-0020 S2：答复事件与原生会话走同一写入端口（同事务）。"""
+
+    messages = _MessageStore()
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        answer_messages=DiscussionAnswerRecorder(messages),
+    )
+    seeded = Conversation(conversation_id="s1")
+    answered = Conversation(conversation_id="s1")
+    request = MainTurnRequest(
+        identity=_IDENTITY,
+        mode=Mode.DISCUSS,
+        prompt_text="研究问题",
+        conversation=seeded,
+    )
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.ANSWERED, text="直接回答", conversation=answered)])
+
+    await runner.run(request, turn=turn)
+
+    assert messages.requests == []
+    assert len(messages.conversations) == 1
+    _, conversation, scope = messages.conversations[0]
+    assert conversation is answered
+    assert scope == "u1"
+
+
+@pytest.mark.asyncio
+async def test_plan_turn_persists_conversation_via_saver() -> None:
+    store = _PlanStore()
+    store.items = [object()]
+    store.revision = 1
+    saver = _ConversationSaver()
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        plan_store_factory=lambda _identity: store,
+        conversation_saver=saver,
+    )
+    answered = Conversation(conversation_id="s1")
+    request = MainTurnRequest(
+        identity=_IDENTITY,
+        mode=Mode.PLAN,
+        prompt_text="研究问题",
+        conversation=Conversation(conversation_id="s1"),
+    )
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.PLANNED, text="计划正文", conversation=answered)])
+
+    await runner.run(request, turn=turn)
+
+    assert saver.calls == [(answered, "u1")]
+
+
+@pytest.mark.asyncio
+async def test_clarification_persists_conversation_via_saver() -> None:
+    saver = _ConversationSaver()
+    runner = MainTurnRunner(producer=ResearchResultProducer(_Store()), conversation_saver=saver)
+    proposal = ClarificationProposal(text="关注行业还是个股？")
+    answered = Conversation(conversation_id="s1")
+    request = MainTurnRequest(
+        identity=_IDENTITY,
+        mode=Mode.DISCUSS,
+        prompt_text="怎么看",
+        conversation=Conversation(conversation_id="s1"),
+    )
+    turn = _ScriptedTurn(
+        [GovernedTurnResult(state=LoopRunState.CLARIFIED, clarification=proposal, conversation=answered)]
+    )
+
+    await runner.run(request, turn=turn)
+
+    assert saver.calls == [(answered, "u1")]
+
+
+@pytest.mark.asyncio
+async def test_conversation_missing_fails_closed_when_store_authoritative() -> None:
+    """store 为正本但回合未交回会话：不得冒充已持久化（R21）。"""
+
+    messages = _MessageStore()
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        answer_messages=DiscussionAnswerRecorder(messages),
+    )
+    request = MainTurnRequest(
+        identity=_IDENTITY,
+        mode=Mode.DISCUSS,
+        prompt_text="研究问题",
+        conversation=Conversation(conversation_id="s1"),
+    )
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.ANSWERED, text="直接回答")])
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await runner.run(request, turn=turn)
+
+    assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+    assert messages.conversations == []
+
+
+@pytest.mark.asyncio
+async def test_plan_conversation_without_saver_fails_closed() -> None:
+    store = _PlanStore()
+    store.items = [object()]
+    store.revision = 1
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        plan_store_factory=lambda _identity: store,
+    )
+    request = MainTurnRequest(
+        identity=_IDENTITY,
+        mode=Mode.PLAN,
+        prompt_text="研究问题",
+        conversation=Conversation(conversation_id="s1"),
+    )
+    turn = _ScriptedTurn(
+        [
+            GovernedTurnResult(
+                state=LoopRunState.PLANNED,
+                text="计划正文",
+                conversation=Conversation(conversation_id="s1"),
+            )
+        ]
+    )
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await runner.run(request, turn=turn)
+
+    assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
 
 
 # ---------------------------------------------------------------------------
@@ -1088,6 +1241,140 @@ async def test_intake_branch_first_question_freezes_inherited_prefix() -> None:
 
     assert runner.requests[0].history_messages == inherited
     assert source.calls == [{"run_id": "s-branch", "cutoff_message_id": None, "source_message_id": None}]
+
+
+class _ConversationStore:
+    def __init__(self, loaded: Conversation | None = None) -> None:
+        self.loaded = loaded
+        self.load_calls: list[dict[str, Any]] = []
+
+    async def load_conversation(
+        self,
+        conversation_id: str,
+        *,
+        scope: str,
+        limit: int | None = None,
+    ) -> Conversation | None:
+        self.load_calls.append({"conversation_id": conversation_id, "scope": scope, "limit": limit})
+        return self.loaded
+
+
+@pytest.mark.asyncio
+async def test_intake_uses_store_conversation_when_present() -> None:
+    """store 命中即以会话为正本，不再读公开历史（ADR-0020 S2）。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    stored = Conversation(
+        conversation_id="s1",
+        messages=[ModelRequest(parts=[UserPromptPart(content="旧问")])],
+    )
+    store = _ConversationStore(stored)
+    source = _HistorySource(_history())
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+        conversation_store=store,
+    )
+
+    await intake.start_question("继续追问", mode=Mode.DISCUSS, session_id="s1", expected_revision=1)
+
+    request = runner.requests[0]
+    assert request.conversation is stored
+    assert request.history_messages == ()
+    assert source.calls == []
+    assert store.load_calls == [{"conversation_id": "s1", "scope": "u1", "limit": CONVERSATION_HISTORY_LIMIT}]
+
+
+@pytest.mark.asyncio
+async def test_intake_seeds_conversation_from_public_history_when_store_empty() -> None:
+    """store 无记录：按公开历史一次性播种，不迁移旧表、不双写（ADR-0020 §3）。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    history = _history()
+    store = _ConversationStore(None)
+    source = _HistorySource(history)
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+        conversation_store=store,
+    )
+
+    await intake.start_question("继续追问", mode=Mode.DISCUSS, session_id="s1", expected_revision=1)
+
+    request = runner.requests[0]
+    assert request.conversation is not None
+    assert request.conversation.conversation_id == "s1"
+    assert request.conversation.messages == list(history)
+    assert request.history_messages == ()
+    assert source.calls == [{"run_id": "s1", "cutoff_message_id": None, "source_message_id": None}]
+
+
+@pytest.mark.asyncio
+async def test_intake_new_session_starts_with_empty_conversation() -> None:
+    """新会话无记录：空会话作为一次性起点，不读历史、不加载 store。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    store = _ConversationStore(None)
+    source = _HistorySource(_history())
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+        conversation_store=store,
+    )
+
+    result = await intake.start_question("首问", mode=Mode.DISCUSS)
+
+    request = runner.requests[0]
+    assert request.conversation is not None
+    assert request.conversation.conversation_id == result.session_id
+    assert request.conversation.messages == []
+    assert source.calls == []
+    assert store.load_calls == []
+
+
+@pytest.mark.asyncio
+async def test_intake_revise_keeps_public_history_path_until_fork() -> None:
+    """S2 不迁移 fork：修订/分支截断标记仍走公开历史，且不参与 store 保存。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    prefix = (ModelRequest(parts=[UserPromptPart(content="保留的问")]),)
+    store = _ConversationStore(Conversation(conversation_id="s1"))
+    source = _HistorySource(prefix)
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+        conversation_store=store,
+    )
+
+    await intake.start_question(
+        "修订后的问题",
+        mode=Mode.DISCUSS,
+        session_id="s1",
+        expected_revision=1,
+        revise_source_message_id="m3",
+        revise_causal_cutoff_message_id="m2",
+    )
+
+    request = runner.requests[0]
+    assert request.conversation is None
+    assert request.history_messages == prefix
+    assert store.load_calls == []
 
 
 @pytest.mark.asyncio

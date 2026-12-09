@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from pydantic_ai import DeferredToolRequests
+from pydantic_ai import Conversation, DeferredToolRequests
 from pydantic_ai.messages import ToolCallPart
 
 from core.agent_types import (
@@ -939,6 +939,55 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
     assert captured == [list(history)]
     # A-5a：归属身份经 deps 注入，模型不可自行指定。
     assert (captured_deps[0].user_scope, captured_deps[0].execution_id) == ("u1", "execution-1")
+
+
+def test_invoke_agent_passes_conversation_instead_of_message_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ADR-0020 S2：store 为正本时以 ``conversation=`` 传入，不再另传 message_history。"""
+
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: dict[str, Any] = {}
+    conversation = Conversation(conversation_id="s1")
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(output="回答", conversation=conversation)
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+    out: list[Conversation] = []
+
+    result = asyncio.run(
+        main_turn_model._invoke_agent(
+            object(),
+            request=_request(conversation=conversation),
+            conversation_out=out,
+        )
+    )
+
+    assert result == "回答"
+    assert captured["conversation"] is conversation
+    assert "message_history" not in captured
+    assert out == [conversation]
+
+
+@pytest.mark.asyncio
+async def test_governed_turn_returns_run_conversation() -> None:
+    conversation = Conversation(conversation_id="s1")
+
+    class _ConversationInvoker:
+        async def __call__(self, model: Any, **kwargs: Any) -> Any:
+            kwargs["conversation_out"].append(conversation)
+            return "回答"
+
+    result = await run_governed_turn(
+        _request(conversation=conversation),
+        resolve_route=_RouteResolver(),
+        build_model=_ModelFactory(),
+        invoke_agent=_ConversationInvoker(),
+    )
+
+    assert result.conversation is conversation
 
 
 def test_clarification_rejects_deferred_without_questions() -> None:
