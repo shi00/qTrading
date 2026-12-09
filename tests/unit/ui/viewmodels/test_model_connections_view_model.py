@@ -1233,6 +1233,13 @@ class TestCatalogAndPricing:
         vm.update_provider("deepseek")
         assert vm.state.draft.api_base == "https://proxy.example.com/v1"
 
+    def test_update_provider_openai_leaves_api_base_blank(self, vm):
+        # openai 目录 base_url 无 /v1，显式填入会让 SDK 打到 /chat/completions 404；
+        # 留空走 SDK 默认 https://api.openai.com/v1（P0-7）。
+        vm.start_add()
+        vm.update_provider("openai")
+        assert vm.state.draft.api_base == ""
+
     def test_update_provider_custom_does_not_prefill(self, vm):
         vm.start_add()
         vm.update_provider("custom")

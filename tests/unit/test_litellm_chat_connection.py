@@ -828,6 +828,42 @@ class TestInvokeChatConnectionStream:
         summary = next(event for event in events if event.kind == "thinking_summary")
         assert summary.text_delta == "摘要"
 
+    async def test_anthropic_without_display_support_does_not_request_summary(self):
+        """未覆盖 display=summarized 的 Claude 版本不得承诺 reasoning_content 摘要。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=16000,
+        )
+        thinking_delta = SimpleNamespace(content="正文", refusal=None, tool_calls=None, reasoning_content="摘要")
+        chunks = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=thinking_delta, finish_reason=None)], usage=None),
+            _text_delta("", finish_reason="stop"),
+        ]
+        events: list[ChatStreamEvent] = []
+        acompletion = AsyncMock(return_value=_stream_chunks(chunks))
+        connection = _connection(provider="anthropic", model="claude-3-7-sonnet-20250219")
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                connection,
+                request.deadline,
+                _attempt_context(),
+                stream=True,
+                on_event=_events_from(events),
+            )
+
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["reasoning_effort"] == "high"
+        assert "thinking" not in kwargs
+        assert "thinking_summary" not in [event.kind for event in events]
+
     async def test_stream_missing_finish_fails_loud(self):
         """断流（迭代耗尽无结束标记）不得成功——协议失败而非空结果（§6.4-4）。"""
 

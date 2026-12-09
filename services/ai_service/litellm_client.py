@@ -416,8 +416,6 @@ async def _consume_unified_single_stream(
 
     content = "".join(content_parts)
     reasoning = "".join(reasoning_parts)
-    if not content and reasoning:
-        content = reasoning
     return content, usage_object, getattr(response, "model", None), reasoning or None
 
 
@@ -2286,7 +2284,9 @@ class LiteLLMClient:
                     thinking_summary_requested = True
                 elif _check_reasoning_support(litellm_model):
                     request_params["reasoning_effort"] = effort
-                    if summary is True:
+                    # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
+                    # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
+                    if summary is True and "claude" not in litellm_model.lower():
                         # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
                         # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
                         # 事件；仅 `summary is True` 才置位（F-06 契约不变）。

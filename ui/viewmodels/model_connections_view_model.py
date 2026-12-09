@@ -516,6 +516,7 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             try:
                 projection = await ThreadPoolManager().run_async(TaskType.CPU, get_litellm_models_by_provider)
             except asyncio.CancelledError:
+                self._set_state(catalog_loading=False)
                 raise  # R2
             except Exception as ex:
                 logger.warning(
@@ -635,7 +636,9 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         provider = (value or "").strip()
         changes: dict[str, Any] = {"provider": provider}
         conf = LLM_PROVIDERS.get(provider)
-        if conf is not None and not self._state.draft.api_base.strip():
+        # openai 目录 base_url 无 ``/v1``（仅供 host 判定），显式填入会被原样用于
+        # SDK 而打到 ``/chat/completions`` 404；留空即走 SDK 默认 ``.../v1``（P0-7）。
+        if conf is not None and provider != "openai" and not self._state.draft.api_base.strip():
             default_base = str(conf.get("base_url") or "")
             if default_base:
                 changes["api_base"] = default_base
@@ -2037,7 +2040,7 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             )
             latency_ms = int((asyncio.get_running_loop().time() - started) * 1000)
             if getattr(response, "transport_state", "unknown") != "ok":
-                self._set_state(message=Message("model_connection_validation_failed"))
+                self._set_state(message=Message("model_connection_validation_incomplete"))
                 return False
             usage = response.usage if response.usage_observed else None
             revision = max(1, int(raw.get("connection_revision") or 1))

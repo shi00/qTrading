@@ -627,10 +627,10 @@ def get_catalog_model_context(provider_id: str, model_id: str) -> int:
                 if isinstance(context, int) and context > 0:
                     return context
     info = _catalog_cost_entry(provider_id, model) or {}
-    for key in ("max_input_tokens", "max_tokens", "max_output_tokens"):
-        value = info.get(key)
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
-            return int(value)
+    # 仅取输入窗口：max_tokens / max_output_tokens 是输出上限，不是上下文窗口
+    value = info.get("max_input_tokens")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
+        return int(value)
     return 0
 
 

@@ -1736,6 +1736,15 @@ class TestInvokeSingleConnectionStreaming:
         assert stream.closed is True
 
     @pytest.mark.asyncio
+    async def test_streaming_reasoning_only_not_masqueraded_as_content(self):
+        """P1-4/R21：只有 reasoning 时正文保持空，不把思考冒充为业务输出。"""
+        stream = _FakeAsyncStream([_stream_chunk(reasoning="think"), _stream_chunk(finish="stop")])
+        response, _ = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+
+        assert response.content == ""
+        assert response.metadata["reasoning_content"] == "think"
+
+    @pytest.mark.asyncio
     async def test_streaming_refusal_raises_terminal_error(self):
         from core.errors import AIContentRefusedError
 
