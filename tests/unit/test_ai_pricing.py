@@ -11,7 +11,12 @@ from unittest.mock import patch
 
 import pytest
 
-from services.ai_service.pricing import PRICING_UPDATED, _USD_TO_CNY_RATE, estimate_cost
+from services.ai_service.pricing import (
+    PRICING_UPDATED,
+    _USD_TO_CNY_RATE,
+    estimate_cost,
+    estimate_cost_usd,
+)
 from utils.time_utils import get_now
 
 
@@ -89,6 +94,44 @@ def test_unknown_model_returns_none():
     """模型不在价格表（cost_per_token 抛异常）→ None，不猜价格（R21）。"""
     with patch("litellm.cost_per_token", side_effect=Exception("model not in cost map")):
         assert estimate_cost("deepseek/deepseek-unknown", 100, 100) is None
+
+
+def test_estimate_cost_usd_is_fx_free():
+    """X-1：熔断通道取美元原值（不乘汇率）；缓存 token 显式换算为未缓存段透传。"""
+    with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
+        cost = cast(
+            float,
+            estimate_cost_usd(
+                "deepseek/deepseek-chat",
+                1000,
+                100,
+                cache_read_tokens=200,
+                cache_write_tokens=100,
+            ),
+        )
+    # prompt_tokens 拆出缓存段（litellm 会按 Anthropic 口径加回缓存两段），
+    # 避免 input_total 已含缓存时被二次累加。
+    mock_cost.assert_called_once_with(
+        "deepseek/deepseek-chat",
+        prompt_tokens=700,
+        completion_tokens=100,
+        cache_read_input_tokens=200,
+        cache_creation_input_tokens=100,
+    )
+    assert cost == pytest.approx(0.00003)
+
+
+def test_estimate_cost_usd_unpriced_returns_none():
+    """不可计价模型 → None（成本未知，熔断不把未知伪装为零，R21）。"""
+    with patch("litellm.cost_per_token", side_effect=Exception("model not in cost map")):
+        assert estimate_cost_usd("deepseek/deepseek-unknown", 100, 100) is None
+
+
+def test_estimate_cost_usd_cache_exceeds_input_returns_none():
+    """缓存 token 超过总 prompt（数据异常）→ None，不构造负的未缓存段。"""
+    with patch("litellm.cost_per_token") as mock_cost:
+        assert estimate_cost_usd("deepseek/deepseek-chat", 100, 100, cache_read_tokens=200) is None
+        mock_cost.assert_not_called()
 
 
 def test_free_model_returns_zero_not_none():

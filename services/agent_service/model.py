@@ -49,6 +49,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, ClassVar, Final, Protocol, cast
 
 from core.agent_types import stable_id
@@ -96,6 +97,8 @@ from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
+
+from services.ai_service.pricing import estimate_cost_usd
 
 logger = logging.getLogger(__name__)
 
@@ -711,6 +714,29 @@ def map_usage(usage: NormalizedLLMUsage | None) -> RequestUsage:
     )
 
 
+def _attach_usage_cost(usage: RequestUsage, actual_model: str | None) -> None:
+    """把 litellm 美元成本写入 SDK ``usage.cost``（X-1 熔断通道）。
+
+    SDK 的 ``fill_response_cost`` 按 ``model_name`` 走 genai-prices 查价；项目
+    运行前缀模型名（``deepseek/deepseek-chat`` / ``qwen/qwen-max`` 等）不在其
+    目录 → cost 保持 ``None``，``UsageLimits(cost_limit=...)`` 只告警不熔断。
+    此处用 litellm 价格表（AI-01 唯一计价源）换算美元后回填；SDK 不会覆盖已
+    设置的成本。未计量 / 不可计价保持 ``None``，不伪装为零成本（R21）。
+    """
+    if usage.unmeasured_requests or not actual_model:
+        return
+    cost = estimate_cost_usd(
+        actual_model,
+        usage.input_tokens,
+        usage.output_tokens,
+        cache_read_tokens=usage.cache_read_tokens or 0,
+        cache_write_tokens=usage.cache_write_tokens or 0,
+    )
+    if cost is None:
+        return
+    usage.cost = Decimal(str(cost))
+
+
 def map_response_parts(response: ChatTurnResponse) -> tuple[ModelResponsePart, ...]:
     """ChatTurnResponse 事实 → SDK parts（最终文本一次转出，§6.3）。
 
@@ -882,6 +908,7 @@ class GatewayStreamedResponse(StreamedResponse):
         if outcome is not None and outcome.response is not None:
             actual = outcome.response.actual_model
         model_id = f"qtrading:{actual}" if isinstance(actual, str) and actual else BOUND_MODEL_ALIAS
+        _attach_usage_cost(response.usage, actual)
         return replace(response, model_id=model_id)
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
@@ -1231,9 +1258,11 @@ class GatewayModel(Model):
             finish = map_finish_reason(response.finish_reason)
             if response.actual_model:
                 self._actual_model = response.actual_model
+            usage = map_usage(response.usage)
+            _attach_usage_cost(usage, response.actual_model)
             return ModelResponse(
                 parts=map_response_parts(response),
-                usage=map_usage(response.usage),
+                usage=usage,
                 model_name=response.actual_model,
                 model_id=self.model_id,
                 provider_response_id=outcome.model_call_id,
