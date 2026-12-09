@@ -207,12 +207,24 @@ async def _close_chat_stream(stream: Any, deadline: float) -> None:
 
 
 def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
-    """五字段用量归一化（S2，ADR-0014 §9.1 MM-08 口径）。
+    """五字段用量归一化（S2，ADR-0014 §9.1 MM-08 口径；P0-1 对齐真实 LiteLLM 语义）。
 
-    - OpenAI 协议：``prompt_tokens`` 已含 ``prompt_tokens_details.cached_tokens``，
-      不重复相加；``uncached = prompt_tokens − cached_tokens``；
-    - Anthropic 协议（``cache_creation_input_tokens`` / ``cache_read_input_tokens``
-      存在非 None）：``input_tokens`` 不含缓存 token，归一化时加回；
+    LiteLLM 已在 ``Usage`` 中把 Anthropic 的 ``input_tokens + cache_creation +
+    cache_read`` 归并为 ``prompt_tokens``（实测 ``AnthropicConfig.calculate_usage``：
+    原始 ``{input:200, creation:1000, read:5000}`` → ``prompt_tokens=6200``，
+    ``prompt_tokens_details.text_tokens=200``）。因此：
+
+    - **含 ``prompt_tokens``（LiteLLM 归一化结果）**：``input_total = prompt_tokens``，
+      绝不再加回缓存两段（旧实现二次相加导致 input 虚高近 2 倍、uncached 虚高 31 倍）；
+      ``uncached`` 优先取 ``prompt_tokens_details.text_tokens``（当
+      ``text + cache_read + cache_creation == prompt_tokens``），否则退化为
+      ``max(0, prompt_tokens - cache_read - cache_creation)``；
+    - **无 ``prompt_tokens`` 仅有裸 Anthropic ``input_tokens``**：才做
+      ``input_total = input_tokens + cache_creation + cache_read`` 的加法归并，
+      ``uncached = input_tokens``；
+    - 缓存读/写同时兼容顶层 ``cache_read_input_tokens`` / ``cache_creation_input_tokens``
+      与 ``prompt_tokens_details.cached_tokens`` / ``cache_creation_tokens`` /
+      ``cache_write_tokens``；
     - 字段为非负整数或 None：缺失不默认 0（R21 同源语义）、bool 排除、非整数
       拒绝为 None、负值 clamp 0；全部业务字段不可用时返回 None。
     """
@@ -229,25 +241,41 @@ def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
             return None
         return max(0, value)
 
+    def _first_int(*values: Any) -> int | None:
+        for value in values:
+            parsed = _int_of(value)
+            if parsed is not None:
+                return parsed
+        return None
+
     prompt_tokens = _int_of(_get(usage, "prompt_tokens"))
     completion_tokens = _int_of(_get(usage, "completion_tokens"))
+    detail = _get(usage, "prompt_tokens_details")
+    detail_cached = _get(detail, "cached_tokens") if detail is not None else None
+    detail_creation = _get(detail, "cache_creation_tokens") if detail is not None else None
+    detail_write = _get(detail, "cache_write_tokens") if detail is not None else None
+    detail_text = _get(detail, "text_tokens") if detail is not None else None
 
-    cache_creation = _int_of(_get(usage, "cache_creation_input_tokens"))
-    cache_read = _int_of(_get(usage, "cache_read_input_tokens"))
+    cache_read = _first_int(_get(usage, "cache_read_input_tokens"), detail_cached)
+    cache_write = _first_int(_get(usage, "cache_creation_input_tokens"), detail_creation, detail_write)
 
-    if cache_creation is not None or cache_read is not None:
-        # Anthropic 协议：原 prompt_tokens 即 uncached，input_total 加回缓存两段。
-        uncached = prompt_tokens
-        base = prompt_tokens if prompt_tokens is not None else 0
-        input_total = base + (cache_creation or 0) + (cache_read or 0)
-    else:
+    if prompt_tokens is not None:
+        # LiteLLM 归一化结果：prompt_tokens 已含缓存两段，禁止二次相加。
         input_total = prompt_tokens
-        detail = _get(usage, "prompt_tokens_details")
-        cache_read = _int_of(_get(detail, "cached_tokens")) if detail is not None else None
-        if input_total is not None and cache_read is not None:
-            uncached = max(0, input_total - cache_read)
+        text_tokens = _int_of(detail_text)
+        if text_tokens is not None and text_tokens + (cache_read or 0) + (cache_write or 0) == prompt_tokens:
+            uncached = text_tokens
         else:
-            uncached = input_total if cache_read is None else None
+            uncached = max(0, prompt_tokens - (cache_read or 0) - (cache_write or 0))
+    else:
+        raw_input = _int_of(_get(usage, "input_tokens"))
+        if raw_input is not None:
+            # 裸 Anthropic 载荷：input_tokens 不含缓存 token，归一化时加回。
+            uncached = raw_input
+            input_total = raw_input + (cache_read or 0) + (cache_write or 0)
+        else:
+            input_total = None
+            uncached = None
 
     if input_total is None and completion_tokens is None:
         return None
@@ -256,7 +284,7 @@ def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
         input_total_tokens=input_total,
         uncached_input_tokens=uncached,
         cache_read_tokens=cache_read,
-        cache_write_tokens=cache_creation,
+        cache_write_tokens=cache_write,
         output_tokens=completion_tokens,
     )
 

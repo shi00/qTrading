@@ -168,22 +168,84 @@ class TestNormalizeLitellmUsage:
         assert usage.cache_write_tokens is None
         assert usage.output_tokens == 20
 
-    def test_anthropic_cache_fields_added_back(self):
-        """Anthropic 协议：input_tokens 不含缓存 token → 归一化时加回（MM-08）。"""
+    def test_litellm_normalized_anthropic_not_double_counted(self):
+        """P0-1：LiteLLM 归一化后的 prompt_tokens 已含缓存两段，不得再加回。
+
+        真实语义见 ``test_real_anthropic_calculate_usage_not_double_counted``：原始
+        ``{input:200, creation:1000, read:5000}`` 经 LiteLLM 归一化为
+        ``prompt_tokens=6200``、``text_tokens=200``。
+        """
         usage = normalize_litellm_usage(
             {
-                "prompt_tokens": 50,
-                "completion_tokens": 5,
-                "cache_creation_input_tokens": 10,
-                "cache_read_input_tokens": 40,
+                "prompt_tokens": 6200,
+                "completion_tokens": 50,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 5000,
+                "prompt_tokens_details": {
+                    "text_tokens": 200,
+                    "cached_tokens": 5000,
+                    "cache_creation_tokens": 1000,
+                    "cache_write_tokens": 1000,
+                },
             }
         )
         assert usage is not None
-        assert usage.input_total_tokens == 100
-        assert usage.uncached_input_tokens == 50
-        assert usage.cache_read_tokens == 40
-        assert usage.cache_write_tokens == 10
-        assert usage.output_tokens == 5
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+        assert usage.output_tokens == 50
+
+    def test_litellm_normalized_anthropic_derives_uncached_without_text_tokens(self):
+        """prompt_tokens 无 text_tokens 明细时按差额推导 uncached（仍不二次相加）。"""
+        usage = normalize_litellm_usage(
+            {
+                "prompt_tokens": 6200,
+                "completion_tokens": 50,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 5000,
+            }
+        )
+        assert usage is not None
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+
+    def test_raw_anthropic_payload_adds_back_caches(self):
+        """裸 Anthropic 载荷（无 prompt_tokens、仅 input_tokens）才做加法归并。"""
+        usage = normalize_litellm_usage(
+            {
+                "input_tokens": 200,
+                "completion_tokens": 50,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 5000,
+            }
+        )
+        assert usage is not None
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+
+    def test_real_anthropic_calculate_usage_not_double_counted(self):
+        """真实 LiteLLM 库回归：``AnthropicConfig.calculate_usage`` 输出经归一化后锁死五字段。"""
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        raw = {
+            "input_tokens": 200,
+            "cache_creation_input_tokens": 1000,
+            "cache_read_input_tokens": 5000,
+            "output_tokens": 50,
+        }
+        normalized = AnthropicConfig().calculate_usage(usage_object=raw, reasoning_content=None)
+        usage = normalize_litellm_usage(normalized)
+        assert usage is not None
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+        assert usage.output_tokens == 50
 
     def test_no_usable_fields_returns_none(self):
         """全部业务字段缺失/无效 → None（缺失不默认 0，R21 同源语义）。"""
