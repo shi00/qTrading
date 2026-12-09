@@ -22,6 +22,7 @@ from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
     ModelRequest,
+    TextContent,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
@@ -472,6 +473,208 @@ def test_gate_rejects_unsupported_or_undecodable_image(content: BinaryContent) -
         gate.enforce_final_payload([message], ModelRequestParameters(function_tools=[], output_tools=[]))
 
     assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
+
+
+# ---------------------------------------------------------------------------
+# 二进制收集 / 图像估窗 / 脱敏的边界分支
+# ---------------------------------------------------------------------------
+
+
+def _jpeg_binary(width: int, height: int) -> BinaryContent:
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", (width, height)).save(buffer, format="JPEG")
+    return BinaryContent(data=buffer.getvalue(), media_type="image/jpeg")
+
+
+def _deeply_nested(value: Any, depth: int = 10) -> Any:
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+def test_estimate_image_tokens_jpeg_uses_tiles() -> None:
+    from services.agent_service.capabilities import _estimate_image_tokens
+
+    # 1024x512 → 2x1 分块 → 2*170+85。
+    assert _estimate_image_tokens(_jpeg_binary(1024, 512)) == 2 * 170 + 85
+
+
+def test_estimate_image_tokens_rejects_unsupported_or_corrupt() -> None:
+    from services.agent_service.capabilities import _estimate_image_tokens
+
+    assert _estimate_image_tokens(BinaryContent(data=b"RIFF", media_type="image/webp")) is None
+    assert _estimate_image_tokens(BinaryContent(data=b"broken", media_type="image/png")) is None
+
+
+def test_collect_binary_contents_walks_nested_structures() -> None:
+    from services.agent_service.capabilities import _collect_binary_contents
+
+    image = _png_binary(8, 8)
+    messages = [
+        ModelRequest(parts=[UserPromptPart(content=[image])]),
+        ModelRequest(parts=[ToolReturnPart(tool_name="load", content=[image], tool_call_id="call-1")]),
+    ]
+
+    found, overflow = _collect_binary_contents(messages)
+
+    assert len(found) == 2
+    assert overflow is False
+
+
+def test_collect_binary_contents_flags_excessive_nesting() -> None:
+    from services.agent_service.capabilities import _collect_binary_contents
+
+    message = ModelRequest(
+        parts=[ToolReturnPart(tool_name="load", content=_deeply_nested(_png_binary(1, 1)), tool_call_id="call-1")]
+    )
+
+    found, overflow = _collect_binary_contents([message])
+
+    assert found == []
+    assert overflow is True
+
+
+def test_redact_binary_parts_rejects_excessive_nesting() -> None:
+    from services.agent_service.capabilities import _redact_binary_parts
+
+    with pytest.raises(ValueError, match="nested too deeply"):
+        _redact_binary_parts(_deeply_nested(TextContent(content="leaf")))
+
+
+def test_redact_binary_parts_replaces_image_with_empty_text() -> None:
+    from services.agent_service.capabilities import _redact_binary_parts
+
+    image = _png_binary(2, 2)
+    original = UserPromptPart(content=[image])
+
+    redacted = _redact_binary_parts(original)
+
+    redacted_parts = cast(Any, redacted).content
+    assert isinstance(redacted_parts[0], TextContent)
+    assert redacted_parts[0].content == ""
+    assert isinstance(cast(Any, original).content[0], BinaryContent), "原消息不得被就地修改"
+
+
+def test_payload_estimation_flags_binary_overflow() -> None:
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    message = ModelRequest(
+        parts=[ToolReturnPart(tool_name="load", content=_deeply_nested(_png_binary(1, 1)), tool_call_id="call-1")]
+    )
+
+    total, verified = _estimate_payload_input_tokens(
+        [message],
+        ModelRequestParameters(function_tools=[], output_tools=[]),
+        supports_image_input=True,
+    )
+
+    assert (total, verified) == (None, False)
+
+
+def test_payload_estimation_fails_closed_when_redaction_fails(monkeypatch: Any) -> None:
+    import services.agent_service.capabilities as capabilities
+
+    monkeypatch.setattr(
+        capabilities,
+        "_redact_binary_parts",
+        lambda *_a, **_k: (_ for _ in ()).throw(ValueError("boom")),
+    )
+    message = ModelRequest(parts=[UserPromptPart(content=[_png_binary(2, 2)])])
+
+    total, verified = capabilities._estimate_payload_input_tokens(
+        [message],
+        ModelRequestParameters(function_tools=[], output_tools=[]),
+        supports_image_input=True,
+    )
+
+    assert (total, verified) == (None, False)
+
+
+def test_payload_estimation_counts_output_object_schema(monkeypatch: Any) -> None:
+    from pydantic_ai.output import OutputObjectDefinition
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    monkeypatch.setattr(
+        "services.ai_service.token_budget.count_tokens_with_basis",
+        lambda text, model: (len(text), True),
+    )
+    parameters = ModelRequestParameters(
+        function_tools=[],
+        output_tools=[],
+        output_object=OutputObjectDefinition(
+            json_schema={"type": "object", "properties": {"answer": {"type": "string"}}}
+        ),
+    )
+
+    total, verified = _estimate_payload_input_tokens([ModelRequest(parts=[UserPromptPart(content="hi")])], parameters)
+
+    assert isinstance(total, int) and total > 0
+    assert verified is True
+
+
+def test_contains_binary_content_detects_nested_binary() -> None:
+    from services.agent_service.capabilities import _contains_binary_content
+
+    image = _png_binary(1, 1)
+    assert _contains_binary_content([ModelRequest(parts=[UserPromptPart(content=[image])])]) is True
+    assert _contains_binary_content([ModelRequest(parts=[UserPromptPart(content="text")])]) is False
+    assert (
+        _contains_binary_content(
+            [ModelRequest(parts=[ToolReturnPart(tool_name="t", content=[image], tool_call_id="c")])]
+        )
+        is True
+    )
+
+
+def test_contains_binary_content_treats_excessive_nesting_as_binary() -> None:
+    from services.agent_service.capabilities import _contains_binary_content
+
+    message = ModelRequest(parts=[ToolReturnPart(tool_name="t", content=_deeply_nested("text"), tool_call_id="c")])
+
+    assert _contains_binary_content([message]) is True
+
+
+def test_payload_estimation_fails_closed_when_serialization_fails(monkeypatch: Any) -> None:
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    monkeypatch.setattr(
+        ModelMessagesTypeAdapter,
+        "dump_json",
+        lambda *_a, **_k: (_ for _ in ()).throw(TypeError("boom")),
+    )
+
+    total, verified = _estimate_payload_input_tokens(
+        [ModelRequest(parts=[UserPromptPart(content="hi")])],
+        ModelRequestParameters(function_tools=[], output_tools=[]),
+    )
+
+    assert (total, verified) == (None, False)
+
+
+def test_summarizing_compaction_forwards_image_support_to_guard() -> None:
+    capability = build_summarizing_compaction(
+        max_tokens=100,
+        keep_messages=2,
+        summary_window_tokens=1_000,
+        summary_output_reserve_tokens=0,
+        supports_image_input=True,
+    )
+    guards = [item for item in capability.summarization_capabilities if isinstance(item, SummaryRequestWindowGuard)]
+
+    assert len(guards) == 1
+    assert guards[0].supports_image_input is True
+
+
+def test_summarizing_compaction_rejects_non_bool_image_support() -> None:
+    with pytest.raises(ValueError, match="supports_image_input"):
+        build_summarizing_compaction(max_tokens=100, keep_messages=2, supports_image_input=cast(Any, "yes"))
 
 
 # ---------------------------------------------------------------------------
