@@ -3030,6 +3030,25 @@ class TestAdapterFailureReasonStableCodes:
         err = UnsupportedParamsError("unsupported", llm_provider="openai", model="m")
         assert _adapter_failure_reason(err) == "provider_params_rejected"
 
+    def test_litellm_unprocessable_entity_surfaces_provider_params_rejected(self):
+        """独立 422 分支（非 BadRequestError 子类）同样输出参数拒绝稳定码。"""
+        import httpx
+        from litellm.exceptions import UnprocessableEntityError
+
+        response = httpx.Response(422, request=httpx.Request("POST", "https://example.test"))
+        err = UnprocessableEntityError("unprocessable", model="m", llm_provider="openai", response=response)
+        assert _adapter_failure_reason(err) == "provider_params_rejected"
+
+    def test_litellm_bad_request_not_misclassified_as_params_rejected(self):
+        """纯 400 不被误归为 provider_params_rejected（保留既有 generic 表述）。"""
+        import httpx
+        from litellm.exceptions import BadRequestError
+
+        response = httpx.Response(400, request=httpx.Request("POST", "https://example.test"))
+        err = BadRequestError("bad request", model="m", llm_provider="openai", response=response)
+        assert _adapter_failure_reason(err) == "adapter error: BadRequestError"
+        assert _adapter_failure_reason(err) != "provider_params_rejected"
+
     def test_app_error_stable_code_preserved(self):
         from core.errors import AIProviderParamsRejectedError
 

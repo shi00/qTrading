@@ -199,9 +199,11 @@ async def test_event_loop_thread_without_litellm_returns_none(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_partially_initialized_litellm_returns_none(monkeypatch):
-    """P0-6：导入中的半初始化模块不得被判为可用（避免失败冷却污染后续计价）。"""
+    """P0-6：导入中的半初始化模块不得被判为可用（不进入计价异常分支）。"""
     import sys
     import types
 
     monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace())
-    assert estimate_cost("openai/gpt-4o", 10, 5) is None
+    with patch("services.ai_service.pricing.logger.debug") as mock_debug:
+        assert estimate_cost("openai/gpt-4o", 10, 5) is None
+    mock_debug.assert_not_called()
