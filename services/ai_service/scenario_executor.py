@@ -419,6 +419,8 @@ class ScenarioExecutor:
         request: InferenceRequest,
         snapshot: ExecutionSnapshot,
         validate_output: Callable[[AdapterResponse], Any],
+        *,
+        on_chunk: Callable[[str, bool], None] | None = None,
     ) -> ScenarioExecutionResult:
         """按快照路由执行：候选遍历 + 失败切换，返回场景终态。
 
@@ -426,7 +428,15 @@ class ScenarioExecutor:
         :class:`_TurnIdentity` 后与 ``execute_chat_turn`` 共享遍历主干
         （:meth:`_execute_traversal`）与逐尝试执行段；适配器调用（invoke）与
         响应校验收敛（validate_output）由旧链策略承载。
+
+        ``on_chunk``（P1-4，向后兼容 keyword-only）：可选流式回调
+        ``(text, is_reasoning)``；仅透传给声明该参数的适配器（GGUF / 测试替身等
+        不支持的适配器保持非流式，零破坏）。**防拼串硬保护**：一旦本次尝试已向
+        调用方输出任何分片，其后断流 / 输出校验失败不得静默重试或切换候选
+        （对齐 ``execute_chat_turn`` §6.4-5），直接失败收敛。
         """
+        exposure = _LegacyChunkExposure()
+        tracked_chunk = _make_tracked_chunk(exposure, on_chunk) if on_chunk is not None else None
         identity = _TurnIdentity(
             invocation_id=request.invocation_id,
             scenario_id=request.scenario_id,
@@ -459,6 +469,9 @@ class ScenarioExecutor:
                     outputs=(),
                     usages=(),
                     attempt_id=scope.attempt_id,
+                    # P1-4：已公开分片后输出非法——换候选会拼出第二段文本，
+                    # 直接失败收敛（不静默重试/切换）。
+                    stop_traversal=exposure.emitted,
                 )
 
             usage_tuple = (legacy_response.usage,) if legacy_response.usage is not None else ()
@@ -497,10 +510,25 @@ class ScenarioExecutor:
                 attempt_id=scope.attempt_id,
             )
 
+        async def _on_legacy_failure(error: Exception, scope: _AttemptScope) -> _CandidateOutcome | None:
+            # P1-4：已向调用方输出分片后失败——保原 attempt，不重试不换候选
+            # （不换模型拼接）；无公开分片时走共享默认（F27 退避重试 / 切换）。
+            if not exposure.emitted:
+                return None
+            return _CandidateOutcome(
+                status="failed",
+                decision_hint="failed",
+                reason=f"stream failed after public fragments: {type(error).__name__}",
+                outputs=(),
+                usages=(),
+                attempt_id=scope.attempt_id,
+                stop_traversal=True,
+            )
+
         policy = _AttemptPolicy(
-            invoke=_legacy_invoke(request),
+            invoke=_legacy_invoke(request, on_chunk=tracked_chunk),
             finalize=_finalize_legacy,
-            on_adapter_failure=None,
+            on_adapter_failure=_on_legacy_failure,
             adapter_check=_legacy_adapter_check,
         )
         result = await self._execute_traversal(identity, snapshot, policy)
@@ -2595,6 +2623,40 @@ class _AttemptPolicy:
 
 
 @dataclass(slots=True)
+class _LegacyChunkExposure:
+    """旧链单 prompt 入口的公开分片追踪（P1-4）。``emitted`` 一旦置位（任一
+    分片送达调用方回调前即置位，保守口径），其后失败不得重试 / 换候选。"""
+
+    emitted: bool = False
+
+
+def _make_tracked_chunk(
+    exposure: _LegacyChunkExposure,
+    on_chunk: Callable[[str, bool], None],
+) -> Callable[[str, bool], None]:
+    """分片追踪包装：先置位再透传，回调异常原样传播（不吞，R2 邻域）。"""
+
+    def _tracked(text: str, is_reasoning: bool) -> None:
+        if text:
+            exposure.emitted = True
+        on_chunk(text, is_reasoning)
+
+    return _tracked
+
+
+def _accepts_on_chunk(invoke: Callable[..., Any]) -> bool:
+    """适配器 ``invoke`` 是否声明 keyword 参数 ``on_chunk``（P1-4 向后兼容）。
+
+    经 ``inspect.signature`` 判定；不可内省对象（部分测试替身 / C 扩展）按不支持
+    处理（保持非流式，零破坏）。
+    """
+    try:
+        return "on_chunk" in inspect.signature(invoke).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@dataclass(slots=True)
 class _ChatStreamExposure:
     """chat 回合的公开分片追踪（§6.4-5）：任一真实事件送达调用方（on_event
     之前即置位，保守口径——handler 异常时分片亦已到达调用边界）即 ``exposed``——
@@ -2698,13 +2760,22 @@ def _legacy_adapter_check(adapter: _EntryAdapter, connection: ResolvedConnection
 
 def _legacy_invoke(
     request: InferenceRequest,
+    *,
+    on_chunk: Callable[[str, bool], None] | None = None,
 ) -> Callable[[_EntryAdapter, ResolvedConnection, AttemptContext], Awaitable[Any]]:
     """旧链适配器调用形态（共享执行段参数化，HANDOFF §6.1）：单 prompt 出口，
     校验收敛经 ``validate_output``（入口行为不变）。``.invoke`` 存在性已由
-    :func:`_legacy_adapter_check` 在准入期核验（零预留淘汰）。"""
+    :func:`_legacy_adapter_check` 在准入期核验（零预留淘汰）。
+
+    P1-4：``on_chunk`` 仅向声明该参数的适配器透传（``inspect.signature`` 判定），
+    GGUF / 测试替身等非流式适配器保持既有调用形态。
+    """
 
     async def _invoke(adapter: _EntryAdapter, connection: ResolvedConnection, attempt_context: AttemptContext) -> Any:
-        return await cast(InferenceAdapter, adapter).invoke(request, connection, request.deadline, attempt_context)
+        invoke = cast(Any, cast(InferenceAdapter, adapter).invoke)
+        if on_chunk is not None and _accepts_on_chunk(invoke):
+            return await invoke(request, connection, request.deadline, attempt_context, on_chunk=on_chunk)
+        return await invoke(request, connection, request.deadline, attempt_context)
 
     return _invoke
 

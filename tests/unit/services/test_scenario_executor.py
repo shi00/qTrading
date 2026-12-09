@@ -3056,3 +3056,108 @@ class TestAdapterFailureReasonStableCodes:
 
     def test_unknown_exception_keeps_type_name(self):
         assert _adapter_failure_reason(ValueError("boom")) == "adapter error: ValueError"
+
+
+# ---------------------------------------------------------------------------
+# P1-4：旧链单 prompt 入口的 on_chunk 透传与防拼串保护
+# ---------------------------------------------------------------------------
+def _streaming_adapter(pieces: list[str], *, fail_after: Exception | None = None) -> Any:
+    """声明 on_chunk 的适配器替身：先逐片回调，再按需失败或返回成功。"""
+
+    adapter = MagicMock()
+    calls = {"n": 0}
+
+    async def _invoke(request, connection, deadline, attempt_context, *, on_chunk=None):
+        calls["n"] += 1
+        for piece in pieces:
+            if on_chunk is not None:
+                on_chunk(piece, False)
+        if fail_after is not None:
+            raise fail_after
+        return AdapterResponse(
+            content="".join(pieces),
+            usage=None,
+            actual_model="glm-4-air",
+            metadata={},
+        )
+
+    adapter.invoke = _invoke
+    adapter._invoke_calls = calls
+    return adapter
+
+
+class TestLegacyOnChunk:
+    @pytest.mark.asyncio
+    async def test_on_chunk_forwarded_to_supporting_adapter(self):
+        adapter = _streaming_adapter(["实时", "分片"])
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        seen: list[tuple[str, bool]] = []
+        result = await executor.execute(
+            _request(),
+            _snapshot((_candidate(0, "conn-remote"),), (_remote_conn(),)),
+            _validator_ok,
+            on_chunk=lambda text, reasoning: seen.append((text, reasoning)),
+        )
+        assert result.status == "succeeded"
+        assert seen == [("实时", False), ("分片", False)]
+        assert adapter._invoke_calls["n"] == 1
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_adapter_ignores_on_chunk(self):
+        """未声明 on_chunk 的适配器（GGUF / 测试替身）保持既有调用形态，零破坏。"""
+        adapter = _adapter_ok()
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        result = await executor.execute(
+            _request(),
+            _snapshot((_candidate(0, "conn-remote"),), (_remote_conn(),)),
+            _validator_ok,
+            on_chunk=lambda text, reasoning: None,
+        )
+        assert result.status == "succeeded"
+        adapter.invoke.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failure_after_emission_stops_retry_and_fallback(self):
+        """已输出分片后失败：不重试（1 次调用）且不换候选（第二连接零调用）。"""
+        adapter = _streaming_adapter(["已输出"], fail_after=TimeoutError("upstream cut"))
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        result = await executor.execute(
+            _request(),
+            _snapshot(
+                (_candidate(0, "conn-a"), _candidate(1, "conn-b")),
+                (_remote_conn("conn-a"), _remote_conn("conn-b")),
+            ),
+            _validator_ok,
+            on_chunk=lambda text, reasoning: None,
+        )
+        assert result.status == "failed"
+        assert adapter._invoke_calls["n"] == 1
+        assert len(result.candidate_decisions) == 1
+        assert "stream failed after public fragments" in result.candidate_decisions[0].reason
+
+    @pytest.mark.asyncio
+    async def test_output_validation_failure_after_emission_stops_fallback(self):
+        """已输出分片后输出非法：不得切换候选拼出第二段文本。"""
+        adapter = _streaming_adapter(["半段"])
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+
+        def _validator_raise(response):
+            raise ValueError("invalid output")
+
+        result = await executor.execute(
+            _request(),
+            _snapshot(
+                (_candidate(0, "conn-a"), _candidate(1, "conn-b")),
+                (_remote_conn("conn-a"), _remote_conn("conn-b")),
+            ),
+            _validator_raise,
+            on_chunk=lambda text, reasoning: None,
+        )
+        assert result.status == "failed"
+        assert adapter._invoke_calls["n"] == 1
+        assert len(result.candidate_decisions) == 1
+        assert "output validation failed" in result.candidate_decisions[0].reason

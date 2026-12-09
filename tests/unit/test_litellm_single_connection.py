@@ -18,6 +18,7 @@ import json
 import os
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -1646,3 +1647,118 @@ class TestStrictClientPoolEviction:
 
         await pool.aclose_all()
         assert sorted(closed) == ["a", "b"]
+
+
+# ---------------------------------------------------------------------------
+# P1-4：统一单链流式（on_chunk）与 reasoning_content
+# ---------------------------------------------------------------------------
+class _FakeAsyncStream:
+    """可控异步流替身：按序产出 chunk，耗尽后按需抛出异常，记录关闭事实。"""
+
+    def __init__(self, chunks, *, model: str = "deepseek/deepseek-chat", error: Exception | None = None):
+        self._chunks = list(chunks)
+        self._index = 0
+        self.model = model
+        self.closed = False
+        self._error = error
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._index < len(self._chunks):
+            chunk = self._chunks[self._index]
+            self._index += 1
+            return chunk
+        if self._error is not None:
+            raise self._error
+        raise StopAsyncIteration
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _stream_chunk(
+    *,
+    content: str | None = None,
+    reasoning: str | None = None,
+    refusal: str | None = None,
+    finish: str | None = None,
+    usage: Any = None,
+):
+    delta = SimpleNamespace(content=content, reasoning_content=reasoning, refusal=refusal)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish)], usage=usage)
+
+
+class TestInvokeSingleConnectionStreaming:
+    """P1-4：``on_chunk`` 走真流；reasoning 落 metadata；拒绝/断流语义与旧链一致。"""
+
+    async def _invoke(self, stream: _FakeAsyncStream, payload: dict | None = None, on_chunk=None):
+        client = LiteLLMClient(MagicMock())
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = stream
+            response = await client.invoke_single_connection(
+                _request(payload),
+                _connection(),
+                asyncio.get_running_loop().time() + 30.0,
+                _attempt_context(),
+                on_chunk=on_chunk,
+            )
+        return response, mock_ac
+
+    @pytest.mark.asyncio
+    async def test_streaming_forwards_content_and_reasoning(self):
+        stream = _FakeAsyncStream(
+            [
+                _stream_chunk(content="hello", reasoning="think"),
+                _stream_chunk(finish="stop"),
+                # 典型供应商 usage 终块：choices 为空，仅承载用量
+                SimpleNamespace(choices=[], usage=SimpleNamespace(prompt_tokens=100, completion_tokens=10)),
+            ]
+        )
+        seen: list[tuple[str, bool]] = []
+        response, mock_ac = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: seen.append((t, r)))
+
+        assert ("hello", False) in seen
+        assert ("think", True) in seen
+        assert response.content == "hello"
+        # reasoning_content 落 metadata（统一出口不再丢失思考摘要）
+        assert response.metadata["reasoning_content"] == "think"
+        assert response.usage is not None and response.usage.input_total_tokens == 100
+        assert response.usage.output_tokens == 10
+        # 真流参数：stream_options 请求 usage；stream=True 由消费函数显式传入
+        call_kwargs = mock_ac.await_args.kwargs
+        assert call_kwargs["stream"] is True
+        assert call_kwargs["stream_options"] == {"include_usage": True}
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_refusal_raises_terminal_error(self):
+        from core.errors import AIContentRefusedError
+
+        stream = _FakeAsyncStream([_stream_chunk(content="partial", refusal="blocked", finish="content_filter")])
+        with pytest.raises(AIContentRefusedError) as exc_info:
+            await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+        assert "streaming response" in str(exc_info.value)
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_interruption_strict_json_raises(self):
+        stream = _FakeAsyncStream([_stream_chunk(content="hello")], error=httpx.ReadError("cut"))
+        seen: list[str] = []
+        with pytest.raises(httpx.ReadError) as exc_info:
+            await self._invoke(stream, {"prompt": "hello", "json_mode": True}, lambda t, r: seen.append(t))
+        assert "cut" in str(exc_info.value)
+        assert seen == ["hello"]
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_interruption_non_json_returns_partial(self):
+        stream = _FakeAsyncStream([_stream_chunk(content="hello")], error=httpx.ReadError("cut"))
+        response, _ = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+        assert response.content == "hello"
+        assert response.usage is None
+        assert stream.closed is True

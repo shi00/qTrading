@@ -25,7 +25,7 @@ import os
 import sys
 import hashlib
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from inspect import isawaitable
@@ -290,6 +290,135 @@ def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
         cache_write_tokens=cache_write,
         output_tokens=completion_tokens,
     )
+
+
+async def _consume_unified_single_stream(
+    request_params: dict[str, Any],
+    on_chunk: Callable[[str, bool], None],
+    deadline: float,
+    *,
+    strict_json: bool,
+) -> tuple[str, Any, str | None, str | None]:
+    """消费统一单链真流（P1-4）：逐片回调 content / reasoning，返回聚合事实。
+
+    - ``deadline``（loop.time() 口径的绝对单调截止值）环绕建立流、逐 chunk 读取
+      与收尾关流；耗尽即关流并抛 ``TimeoutError``（不无限挂起、不漏关）；
+    - 回调签名与旧链一致 ``(content, is_reasoning)``，按 50 字符缓冲降低调用频率；
+    - usage 取末块原始对象（供缓存折扣计价），缺失保持 None（R21 不填 0）；
+    - 内容安全拒绝（``delta.refusal`` / ``finish_reason == content_filter``）提炼为
+      ``AIContentRefusedError``（策略终态，Executor 据此禁止换候选绕过）；
+    - ``strict_json`` 下断流 / 超时原样重抛（截断 JSON 不得当有效），否则返回
+      已收到的 partial（与旧链非 JSON 路径行为一致）。
+    """
+
+    import services.ai_service as _ai
+
+    loop = asyncio.get_running_loop()
+    response: Any = None
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    refusal_parts: list[str] = []
+    usage_object: Any = None
+    finish_reason: str | None = None
+    content_buf: list[str] = []
+    reasoning_buf: list[str] = []
+    buffer_chars = 50
+
+    def _flush(buf: list[str], is_reasoning: bool) -> None:
+        if buf:
+            on_chunk("".join(buf), is_reasoning)
+            buf.clear()
+
+    deadline_guard = asyncio.timeout_at(deadline)
+    try:
+        async with deadline_guard:
+            response = await _ai.acompletion(stream=True, **request_params)
+            iterator = response.__aiter__()
+            while True:
+                # 持续小片下迭代可能长时间无等待点，逐分片显式核对同一绝对预算。
+                if loop.time() >= deadline:
+                    raise TimeoutError("Unified single stream deadline exhausted.")
+                try:
+                    chunk = await iterator.__anext__()
+                except StopAsyncIteration:
+                    break
+                usage_raw = getattr(chunk, "usage", None)
+                if usage_raw is not None:
+                    usage_object = usage_raw
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue  # usage 终块（choices 为空）仅承载 usage
+                choice = choices[0]
+                delta = getattr(choice, "delta", None)
+                if delta is not None:
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if isinstance(reasoning, str) and reasoning:
+                        reasoning_parts.append(reasoning)
+                        reasoning_buf.append(reasoning)
+                        if sum(len(s) for s in reasoning_buf) >= buffer_chars:
+                            _flush(reasoning_buf, True)
+                    text = getattr(delta, "content", None)
+                    if isinstance(text, str) and text:
+                        content_parts.append(text)
+                        content_buf.append(text)
+                        if sum(len(s) for s in content_buf) >= buffer_chars:
+                            _flush(content_buf, False)
+                    refusal = getattr(delta, "refusal", None)
+                    if isinstance(refusal, str) and refusal:
+                        refusal_parts.append(refusal)
+                finish_raw = getattr(choice, "finish_reason", None)
+                if finish_raw is not None and finish_reason is None:
+                    finish_reason = finish_raw
+            _flush(content_buf, False)
+            _flush(reasoning_buf, True)
+    except TimeoutError:
+        # 先送达已收到的分片再决定失败语义：调用方需看到 partial 才能配合
+        # 「已输出分片后不重试」的防拼串语义（Executor exposure 置位）。
+        _flush(content_buf, False)
+        _flush(reasoning_buf, True)
+        if strict_json:
+            raise
+        logger.warning(
+            "[AIService] UnifiedChain | Stream timed out after %d chars; returning partial result.",
+            sum(len(part) for part in content_parts),
+        )
+    except (
+        httpx.ReadTimeout,
+        httpx.ConnectTimeout,
+        httpx.ReadError,
+        httpx.ConnectError,
+        ConnectionError,
+        ConnectionResetError,
+        BrokenPipeError,
+        OSError,
+    ) as stream_err:
+        # 同上：断流前已收到的分片先交付（strict JSON 下随后仍按失败重抛）。
+        _flush(content_buf, False)
+        _flush(reasoning_buf, True)
+        if strict_json:
+            # strict JSON 下断流即失败：重抛原始网络异常，不得把截断文本当有效（R21）。
+            raise
+        logger.warning(
+            "[AIService] UnifiedChain | Stream interrupted after %d chars: %s. Returning partial result.",
+            sum(len(part) for part in content_parts),
+            _ai.DataSanitizer.sanitize_error(stream_err),
+        )
+    finally:
+        await _close_chat_stream(response, deadline)
+
+    refusal_text = "".join(refusal_parts)
+    if refusal_text.strip() or finish_reason == "content_filter":
+        raise AIContentRefusedError(
+            Message("llm_err_content_policy"),
+            detail="Provider content policy refusal extracted from streaming response "
+            "(delta.refusal / finish_reason=content_filter).",
+        )
+
+    content = "".join(content_parts)
+    reasoning = "".join(reasoning_parts)
+    if not content and reasoning:
+        content = reasoning
+    return content, usage_object, getattr(response, "model", None), reasoning or None
 
 
 def resolve_credential(credential_ref: str | None) -> str | None:
@@ -1758,6 +1887,8 @@ class LiteLLMClient:
         resolved_connection: ResolvedConnection,
         deadline: float,
         attempt_context: AttemptContext,
+        *,
+        on_chunk: Callable[[str, bool], None] | None = None,
     ) -> AdapterResponse:
         """统一单连接云端推理（S2，ADR-0014 §6.1/§6.2）：只执行当前目标。
 
@@ -1876,6 +2007,10 @@ class LiteLLMClient:
         # enable_prompt_cache_key）；键为非敏感哈希，杜绝未知参数导致 400/422。
         if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
             request_params["prompt_cache_key"] = _prompt_cache_key_for(request.scenario_id, messages)
+        # P1-4：调用方提供流式回调时走真流（单并发选股分析不再 30~120s 黑盒等待）。
+        # usage 由末块携带（stream_options）；`stream=True` 在消费函数显式传入。
+        if on_chunk is not None:
+            request_params["stream_options"] = {"include_usage": True}
 
         # SEC-03（R06-D2 / UIR-F23-003）：统一链云出口接既有 EgressAudit（审计状态栏
         # 消费同一账本，禁止平行账本）。每条记录 = 一次尝试的**最终结果**（意图与结果
@@ -1904,6 +2039,7 @@ class LiteLLMClient:
         content: str | None = None
         usage: NormalizedLLMUsage | None = None
         actual_model: str | None = None
+        adapter_metadata: dict[str, Any] = {}
         try:
             async with _strict_egress_dispatch(
                 request_params,
@@ -1911,41 +2047,54 @@ class LiteLLMClient:
                 litellm_model=litellm_model,
                 api_version=api_version,
             ) as strict_guard:
-                response = await _ai.acompletion(**request_params)
-                # N04：响应解析与用量归一化在**关闭注入 client 之前**完成——
-                # 关闭属收尾动作，其失败（见 _strict_egress_dispatch）不得让已获
-                # 响应与报告用量随之丢失。
-                #
-                # F27 内容安全拒绝提取（云响应 → 策略终态信号）：只读 content 会把
-                # refusal / content_filter 伪装成「无输出」，Executor 将按输出非法类
-                # 切换候选绕过安全拒绝。此处将拒绝信号提炼为 AIContentRefusedError
-                # （策略终态，Executor 终止整个候选遍历，禁止重试与换候选绕过）。
-                # 覆盖边界（R21 诚实声明）：识别 OpenAI 兼容 chat completions 响应模式的
-                # ``message.refusal`` 与 ``finish_reason == "content_filter"``（OpenAI / Azure
-                # 及 LiteLLM 归一化透传该模式的 provider；SDK 层内容策略异常
-                # ContentPolicyViolationError 由 Executor 异常分类承载）；Anthropic / Gemini
-                # 等原生拒绝块格式（如 Gemini promptFeedback.blockReason）未核验、不伪装
-                # 已覆盖。Retry-After 同理仅承诺数值形态（见 Executor _backoff）。
-                choice = response.choices[0]
-                message = choice.message  # type: ignore[union-attr]
-                content = message.content  # type: ignore[union-attr]
-                refusal = getattr(message, "refusal", None)
-                finish_reason = getattr(choice, "finish_reason", None)
-                if (isinstance(refusal, str) and refusal.strip()) or finish_reason == "content_filter":
-                    logger.warning(
-                        "[AIService] UnifiedChain | Content refused by provider policy "
-                        "(refusal=%s, finish_reason=%s) — raising terminal refusal for scenario '%s'",
-                        bool(refusal),
-                        finish_reason,
-                        request.scenario_id,
+                if on_chunk is not None:
+                    # P1-4：真流路径——reasoning_content 逐片回调并落 metadata，
+                    # 响应解析在关闭注入 client 之前完成（N04 同上）。
+                    content, raw_usage, actual_model, reasoning = await _consume_unified_single_stream(
+                        request_params,
+                        on_chunk,
+                        deadline,
+                        strict_json=bool(response_schema is not None or payload.get("json_mode")),
                     )
-                    raise AIContentRefusedError(
-                        Message("llm_err_content_policy"),
-                        detail="Provider content policy refusal extracted from non-streaming response "
-                        "(message.refusal / finish_reason=content_filter).",
-                    )
-                usage = normalize_litellm_usage(getattr(response, "usage", None))
-                actual_model = getattr(response, "model", None)
+                    usage = normalize_litellm_usage(raw_usage)
+                    if reasoning:
+                        adapter_metadata["reasoning_content"] = reasoning
+                else:
+                    response = await _ai.acompletion(**request_params)
+                    # N04：响应解析与用量归一化在**关闭注入 client 之前**完成——
+                    # 关闭属收尾动作，其失败（见 _strict_egress_dispatch）不得让已获
+                    # 响应与报告用量随之丢失。
+                    #
+                    # F27 内容安全拒绝提取（云响应 → 策略终态信号）：只读 content 会把
+                    # refusal / content_filter 伪装成「无输出」，Executor 将按输出非法类
+                    # 切换候选绕过安全拒绝。此处将拒绝信号提炼为 AIContentRefusedError
+                    # （策略终态，Executor 终止整个候选遍历，禁止重试与换候选绕过）。
+                    # 覆盖边界（R21 诚实声明）：识别 OpenAI 兼容 chat completions 响应模式的
+                    # ``message.refusal`` 与 ``finish_reason == "content_filter"``（OpenAI / Azure
+                    # 及 LiteLLM 归一化透传该模式的 provider；SDK 层内容策略异常
+                    # ContentPolicyViolationError 由 Executor 异常分类承载）；Anthropic / Gemini
+                    # 等原生拒绝块格式（如 Gemini promptFeedback.blockReason）未核验、不伪装
+                    # 已覆盖。Retry-After 同理仅承诺数值形态（见 Executor _backoff）。
+                    choice = response.choices[0]
+                    message = choice.message  # type: ignore[union-attr]
+                    content = message.content  # type: ignore[union-attr]
+                    refusal = getattr(message, "refusal", None)
+                    finish_reason = getattr(choice, "finish_reason", None)
+                    if (isinstance(refusal, str) and refusal.strip()) or finish_reason == "content_filter":
+                        logger.warning(
+                            "[AIService] UnifiedChain | Content refused by provider policy "
+                            "(refusal=%s, finish_reason=%s) — raising terminal refusal for scenario '%s'",
+                            bool(refusal),
+                            finish_reason,
+                            request.scenario_id,
+                        )
+                        raise AIContentRefusedError(
+                            Message("llm_err_content_policy"),
+                            detail="Provider content policy refusal extracted from non-streaming response "
+                            "(message.refusal / finish_reason=content_filter).",
+                        )
+                    usage = normalize_litellm_usage(getattr(response, "usage", None))
+                    actual_model = getattr(response, "model", None)
         except asyncio.CancelledError:
             await _audit_egress_outcome(status="cancelled", error_category="cancelled", **audit_kwargs)
             raise  # R2: 必须传播
@@ -1965,7 +2114,6 @@ class LiteLLMClient:
             raise
 
         # N04：收尾（client 关闭）失败只单列状态，不改变本次尝试的成功语义与用量。
-        adapter_metadata: dict[str, Any] = {}
         if strict_guard is not None and strict_guard.close_error is not None:
             adapter_metadata["cleanup_status"] = "close_failed"
         await _audit_egress_outcome(status="sent", **audit_kwargs)
@@ -3386,12 +3534,15 @@ class LiteLLMChatAdapter:
         resolved_connection: ResolvedConnection,
         deadline: float,
         attempt_context: AttemptContext,
+        *,
+        on_chunk: Callable[[str, bool], None] | None = None,
     ) -> AdapterResponse:
         return await self._client.invoke_single_connection(
             request,
             resolved_connection,
             deadline,
             attempt_context,
+            on_chunk=on_chunk,
         )
 
     async def invoke_chat(
