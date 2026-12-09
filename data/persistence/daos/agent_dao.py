@@ -31,11 +31,10 @@ import json
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any, Final
+from typing import TYPE_CHECKING, Any, Final
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
 import sqlalchemy as sa
-from pydantic_ai import Conversation
 from jsonschema.exceptions import SchemaError
 from jsonschema.validators import Draft202012Validator, validator_for
 from sqlalchemy.dialects import postgresql as sa_pg
@@ -313,7 +312,6 @@ from core.agent_types import (
     validate_role_skill_assignment,
     validate_session_read_query,
 )
-from data.persistence.conversation_store_adapter import build_conversation_store
 from data.persistence.daos.base_dao import BaseDao, EngineDisposedError
 from utils.error_classifier import classify_error
 from utils.prompt_guard import (
@@ -322,6 +320,10 @@ from utils.prompt_guard import (
     convert_user_text,
     project_public_text,
 )
+
+if TYPE_CHECKING:
+    # Agent 专用依赖按需导入：主壳在缺少 pydantic_ai 时仍可导入本 DAO（零派发面）。
+    from pydantic_ai import Conversation
 
 #: observe 监听通道（§9.13「独立 LISTEN ≤1」；pg_notify payload ≤8000B）。
 _AGENT_EVENT_CHANNEL: Final = "agent_events"
@@ -7789,6 +7791,9 @@ class AgentDao(BaseDao):
         重放（同事件身份完整输入一致）视为原事务已完成两层写入，不再推进 revision。
         """
 
+        from data.persistence.conversation_store_adapter import build_conversation_store
+        from pydantic_ai import Conversation
+
         self._check_engine()
         identity_str = f"{scope}/{request.session_id}"
         if not isinstance(conversation, Conversation):
@@ -7823,6 +7828,9 @@ class AgentDao(BaseDao):
         保存失败显式报 ``PERSISTENCE_UNAVAILABLE``，不以内存文本冒充已持久化（R21）；
         ``CancelledError`` 原样传播（R2）。
         """
+
+        from data.persistence.conversation_store_adapter import build_conversation_store
+        from pydantic_ai import Conversation
 
         self._check_engine()
         identity_str = f"{scope}/{getattr(conversation, 'conversation_id', '')}"
@@ -7863,6 +7871,8 @@ class AgentDao(BaseDao):
         读取失败显式报 ``PERSISTENCE_UNAVAILABLE``，不静默当作「无历史」（R21）；
         ``CancelledError`` 原样传播（R2）。
         """
+
+        from data.persistence.conversation_store_adapter import build_conversation_store
 
         self._check_engine()
         identity_str = f"{scope}/{conversation_id}"

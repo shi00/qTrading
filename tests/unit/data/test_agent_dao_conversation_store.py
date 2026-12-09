@@ -15,7 +15,7 @@ from pydantic_ai import Conversation
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from core.agent_types import AgentErrorCode, AgentServiceError, EventFact
-from data.persistence.daos import agent_dao as agent_dao_module
+from data.persistence import conversation_store_adapter as adapter_module
 from data.persistence.daos.agent_dao import AgentDao
 
 pytestmark = pytest.mark.unit
@@ -115,7 +115,7 @@ class TestSaveConversation:
     async def test_saves_in_its_own_transaction(self, monkeypatch: pytest.MonkeyPatch) -> None:
         connection = object()
         store = _FakeStore()
-        monkeypatch.setattr(agent_dao_module, "build_conversation_store", AsyncMock(return_value=store))
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
         conversation = _conversation()
 
         await _dao(connection).save_conversation(conversation, scope=_SCOPE)
@@ -124,7 +124,7 @@ class TestSaveConversation:
 
     async def test_failure_maps_to_persistence_unavailable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         store = _FakeStore(save_error=RuntimeError("boom"))
-        monkeypatch.setattr(agent_dao_module, "build_conversation_store", AsyncMock(return_value=store))
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         with pytest.raises(AgentServiceError) as excinfo:
             await _dao(object()).save_conversation(_conversation(), scope=_SCOPE)
@@ -133,7 +133,7 @@ class TestSaveConversation:
 
     async def test_cancelled_error_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
         store = _FakeStore(save_error=asyncio.CancelledError())
-        monkeypatch.setattr(agent_dao_module, "build_conversation_store", AsyncMock(return_value=store))
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         with pytest.raises(asyncio.CancelledError) as excinfo:
             await _dao(object()).save_conversation(_conversation(), scope=_SCOPE)
@@ -145,7 +145,7 @@ class TestSaveConversation:
 class TestLoadConversation:
     async def test_returns_none_and_passes_scope_and_limit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         store = _FakeStore(loaded=None)
-        monkeypatch.setattr(agent_dao_module, "build_conversation_store", AsyncMock(return_value=store))
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         loaded = await _dao(object()).load_conversation("s1", scope=_SCOPE, limit=10)
 
@@ -155,7 +155,7 @@ class TestLoadConversation:
     async def test_returns_loaded_conversation(self, monkeypatch: pytest.MonkeyPatch) -> None:
         conversation = _conversation("s2")
         store = _FakeStore(loaded=conversation)
-        monkeypatch.setattr(agent_dao_module, "build_conversation_store", AsyncMock(return_value=store))
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
 
         assert await _dao(object()).load_conversation("s2", scope=_SCOPE) is conversation
 
@@ -171,7 +171,7 @@ class TestRecordEventWithConversation:
             built_with.append(current)
             return store
 
-        monkeypatch.setattr(agent_dao_module, "build_conversation_store", _build)
+        monkeypatch.setattr(adapter_module, "build_conversation_store", _build)
         dao = _dao(object())
 
         async def _record(request: Any, *, _after_event: Any = None) -> EventFact:
@@ -193,7 +193,7 @@ class TestRecordEventWithConversation:
 
     async def test_save_failure_maps_to_persistence_unavailable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         store = _FakeStore(save_error=RuntimeError("boom"))
-        monkeypatch.setattr(agent_dao_module, "build_conversation_store", AsyncMock(return_value=store))
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
         dao = _dao(object())
 
         async def _record(request: Any, *, _after_event: Any = None) -> EventFact:
