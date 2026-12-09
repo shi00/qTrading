@@ -1991,7 +1991,9 @@ def test_panel_with_slices_wires_high_frequency_subtrees() -> None:
         state=state,
         slices=ResearchObserverSlices(state),
     )
+    from tests.unit.ui.component_renderer import attach_fake_page
 
+    attach_fake_page(component)
     rendered = render_once(component)
 
     def _components(root: Any) -> list[Any]:
@@ -2058,3 +2060,178 @@ def test_top_bar_with_slices_uses_usage_slice() -> None:
 
     names = [getattr(child.fn, "__name__", "") for child in _components(container)]
     assert "UsageSliceSection" in names
+
+
+# ---------------------------------------------------------------------------
+# 顶栏会话菜单（B-1d）
+# ---------------------------------------------------------------------------
+
+
+def _session_menu_state(**overrides: Any) -> ResearchObserverState:
+    base: dict[str, Any] = {
+        "available": True,
+        "session_id": "s-1",
+        "sessions": (_session("s-1", "研究 A"),),
+    }
+    base.update(overrides)
+    return ResearchObserverState(**base)
+
+
+def _menu_handlers(calls: dict[str, list[Any]]) -> Any:
+    from ui.views.research_observer_session_list import SessionMenuHandlers
+
+    return SessionMenuHandlers(
+        on_new=lambda: calls.setdefault("new", []).append(None),
+        on_rename=lambda session_id: calls.setdefault("rename", []).append(session_id),
+        on_pin=lambda session_id: calls.setdefault("pin", []).append(session_id),
+        on_archive=lambda session_id: calls.setdefault("archive", []).append(session_id),
+        on_manage=lambda: calls.setdefault("manage", []).append(None),
+    )
+
+
+def test_session_actions_menu_forwards_current_session_actions() -> None:
+    from ui.views.research_observer_session_list import build_session_actions_menu
+
+    calls: dict[str, list[Any]] = {}
+    menu = build_session_actions_menu(_session_menu_state(), _menu_handlers(calls))
+
+    items = {item.key: item for item in menu.items if isinstance(item, ft.PopupMenuItem)}
+    assert set(items) >= {
+        "agent_research_session_menu_new",
+        "agent_research_session_menu_rename",
+        "agent_research_session_menu_pin",
+        "agent_research_session_menu_archive",
+        "agent_research_session_menu_manage",
+    }
+    for item in items.values():
+        _invoke(item.on_click, SimpleNamespace(control=None))
+
+    assert calls["new"] == [None]
+    assert calls["rename"] == ["s-1"]
+    assert calls["pin"] == ["s-1"]
+    assert calls["archive"] == ["s-1"]
+    assert calls["manage"] == [None]
+
+
+def test_session_actions_menu_skips_current_session_actions_without_session() -> None:
+    from ui.views.research_observer_session_list import build_session_actions_menu
+
+    calls: dict[str, list[Any]] = {}
+    state = _session_menu_state(session_id=None, sessions=())
+    menu = build_session_actions_menu(state, _menu_handlers(calls))
+
+    items = {item.key: item for item in menu.items if isinstance(item, ft.PopupMenuItem)}
+    for key in (
+        "agent_research_session_menu_rename",
+        "agent_research_session_menu_pin",
+        "agent_research_session_menu_archive",
+    ):
+        _invoke(items[key].on_click, SimpleNamespace(control=None))
+
+    assert calls == {}
+
+
+def test_create_session_dialog_forwards_title_and_actions() -> None:
+    from ui.views.research_observer_session_list import build_create_session_dialog
+
+    calls: dict[str, list[Any]] = {}
+    dialog = build_create_session_dialog(
+        _session_menu_state(new_session_title="草稿"),
+        on_title_change=lambda text: calls.setdefault("title", []).append(text),
+        on_confirm=lambda: calls.setdefault("confirm", []).append(None),
+        on_cancel=lambda: calls.setdefault("cancel", []).append(None),
+    )
+
+    field = next(item for item in _walk(dialog) if isinstance(item, ft.TextField))
+    assert field.value == "草稿"
+    _invoke(field.on_change, SimpleNamespace(control=SimpleNamespace(value="新标题")))
+    buttons = list(dialog.actions)
+    assert len(buttons) == 2
+    _invoke(buttons[0].on_click, SimpleNamespace(control=None))
+    _invoke(buttons[1].on_click, SimpleNamespace(control=None))
+
+    assert calls["title"] == ["新标题"]
+    assert calls["cancel"] == [None]
+    assert calls["confirm"] == [None]
+
+
+def test_rename_session_dialog_forwards_text_and_actions() -> None:
+    from ui.views.research_observer_session_list import build_rename_session_dialog
+
+    calls: dict[str, list[Any]] = {}
+    dialog = build_rename_session_dialog(
+        _session_menu_state(rename_text="旧标题"),
+        on_text_change=lambda text: calls.setdefault("text", []).append(text),
+        on_confirm=lambda: calls.setdefault("confirm", []).append(None),
+        on_cancel=lambda: calls.setdefault("cancel", []).append(None),
+    )
+
+    field = next(item for item in _walk(dialog) if isinstance(item, ft.TextField))
+    assert field.value == "旧标题"
+    _invoke(field.on_change, SimpleNamespace(control=SimpleNamespace(value="新标题")))
+    buttons = list(dialog.actions)
+    assert len(buttons) == 2
+    _invoke(buttons[0].on_click, SimpleNamespace(control=None))
+    _invoke(buttons[1].on_click, SimpleNamespace(control=None))
+
+    assert calls["text"] == ["新标题"]
+    assert calls["cancel"] == [None]
+    assert calls["confirm"] == [None]
+
+
+def test_top_bar_renders_session_actions_menu() -> None:
+    from tests.unit.ui.component_renderer import make_component, render_once
+    from ui.views.research_observer_panel import _build_top_bar
+
+    calls: dict[str, list[Any]] = {}
+    container = render_once(
+        make_component(
+            lambda: _build_top_bar(
+                _session_menu_state(),
+                on_open_session=_noop_text,
+                on_refresh=_noop,
+                on_close=_noop,
+                progress_expanded=False,
+                on_toggle_progress=_noop,
+                session_menu=_menu_handlers(calls),
+            )
+        )
+    )
+
+    assert any(isinstance(item, ft.PopupMenuButton) for item in _walk(container))
+
+
+def test_panel_session_menu_opens_create_dialog_and_confirms() -> None:
+    import inspect
+
+    from tests.unit.ui.component_renderer import attach_fake_page, make_component, render_once
+    from ui.views.research_observer_panel import ResearchObserverPanel
+
+    calls: list[Any] = []
+    required = {
+        name: (lambda *_a, **_k: None)
+        for name, parameter in inspect.signature(ResearchObserverPanel).parameters.items()
+        if parameter.default is parameter.empty and name not in {"state", "slices"}
+    }
+    component = make_component(
+        ResearchObserverPanel,
+        **required,
+        state=ResearchObserverState(available=True, session_id="s-1", sessions=(_session("s-1", "研究 A"),)),
+        on_create_session=lambda: calls.append(None),
+    )
+    page = attach_fake_page(component)
+
+    rendered = render_once(component)
+    menu = next(item for item in _walk(rendered) if isinstance(item, ft.PopupMenuButton))
+    menu_items = {item.key: item for item in menu.items if isinstance(item, ft.PopupMenuItem)}
+    _invoke(menu_items["agent_research_session_menu_new"].on_click, SimpleNamespace(control=None))
+
+    render_once(component)
+    dialogs = [item for item in page._dialogs.controls if isinstance(item, ft.AlertDialog)]
+    assert len(dialogs) == 1
+    _invoke(dialogs[0].actions[1].on_click, SimpleNamespace(control=None))
+
+    render_once(component)
+    assert calls == [None]
+    # use_dialog(None) 将上次 dialog 置为关闭（等待客户端 dismiss），不移除列表项。
+    assert dialogs[0].open is False

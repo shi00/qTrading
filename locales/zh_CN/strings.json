@@ -782,6 +782,8 @@
     "agent_research_session_pin": "置顶",
     "agent_research_session_pinned": "已置顶",
     "agent_research_session_archive": "归档",
+    "agent_research_session_menu_open": "会话操作",
+    "agent_research_session_manage": "全部会话",
     "agent_research_session_untitled": "未命名会话",
     "agent_research_session_list_empty": "暂无已保存会话",
     "agent_research_session_status_active": "正常",
