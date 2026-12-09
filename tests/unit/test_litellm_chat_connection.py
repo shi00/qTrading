@@ -417,6 +417,19 @@ class TestInvokeChatConnectionNonStream:
             )
         assert "tool_choice" not in acompletion.await_args.kwargs
 
+    async def test_tool_choice_forwarded_with_output_tools_only(self):
+        """P1-4：``output_tools``（如 LeafResearchReport）同样使 tool_choice 生效。"""
+
+        request = _chat_request(output_tools=(_tool_spec("final_report", "结构最终输出"),), tool_choice="required")
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, _connection(), request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["tool_choice"] == "required"
+        assert kwargs["tools"][0]["function"]["name"] == "final_report"
+
     async def test_thinking_policy_maps_to_reasoning_effort_when_supported(self):
         """§3.1-2：thinking 策略在支持推理的模型上映射为 reasoning_effort。"""
 
@@ -767,6 +780,51 @@ class TestInvokeChatConnectionStream:
 
         kinds = [event.kind for event in events]
         assert "thinking_summary" in kinds
+        summary = next(event for event in events if event.kind == "thinking_summary")
+        assert summary.text_delta == "摘要"
+
+    async def test_non_anthropic_reasoning_summary_requested(self):
+        """P1-4/C-3：非 Anthropic 推理模型（DeepSeek 等）显式 summary=True 同样产出摘要。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=16000,
+        )
+        thinking_delta = SimpleNamespace(content="正文", refusal=None, tool_calls=None, reasoning_content="摘要")
+        chunks = [
+            SimpleNamespace(
+                choices=[SimpleNamespace(delta=thinking_delta, finish_reason=None)],
+                usage=None,
+            ),
+            _text_delta("", finish_reason="stop"),
+        ]
+        events: list[ChatStreamEvent] = []
+        acompletion = AsyncMock(return_value=_stream_chunks(chunks))
+        connection = _connection(provider="deepseek", model="deepseek-reasoner")
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ),
+            patch(
+                "services.ai_service.litellm_client._thinking_summary_request",
+                return_value=None,
+            ),
+        ):
+            result = await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                connection,
+                request.deadline,
+                _attempt_context(),
+                stream=True,
+                on_event=_events_from(events),
+            )
+
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["reasoning_effort"] == "high"
+        assert "thinking" not in kwargs
+        assert result.text == "正文"
         summary = next(event for event in events if event.kind == "thinking_summary")
         assert summary.text_delta == "摘要"
 

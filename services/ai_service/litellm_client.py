@@ -2251,8 +2251,9 @@ class LiteLLMClient:
         # 触发 drop_params=False 的 422 拒绝）。
         effective_tool_choice = request.tool_choice if request.tool_choice is not None else tool_choice
         # 无工具时 tool_choice 无意义且部分供应商会直接拒绝（"tool_choice requires tools"），
-        # 故只在确有工具时透出。
-        if effective_tool_choice is not None and request.tools:
+        # 故只在确有工具时透出（P1-4：``output_tools`` 同样经 ``chat_tools`` 入站，
+        # 旧判据仅看 ``request.tools`` 会漏发 output-tool 的 tool_choice）。
+        if effective_tool_choice is not None and chat_tools:
             request_params["tool_choice"] = effective_tool_choice
         if request.cache_policy is not None and request.cache_policy.get("enabled") is True:
             if (
@@ -2285,6 +2286,11 @@ class LiteLLMClient:
                     thinking_summary_requested = True
                 elif _check_reasoning_support(litellm_model):
                     request_params["reasoning_effort"] = effort
+                    if summary is True:
+                        # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
+                        # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
+                        # 事件；仅 `summary is True` 才置位（F-06 契约不变）。
+                        thinking_summary_requested = True
         if stream:
             request_params["stream"] = True
             request_params["stream_options"] = {"include_usage": True}
