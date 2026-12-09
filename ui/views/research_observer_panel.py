@@ -43,7 +43,13 @@ from ui.views.research_observer_conversation import (
 )
 from ui.views.research_observer_decisions import build_decisions_section, build_pending_overview
 from ui.views.research_observer_materials import build_materials_section
-from ui.views.research_observer_session_list import build_session_list
+from ui.views.research_observer_session_list import (
+    SessionMenuHandlers,
+    build_create_session_dialog,
+    build_rename_session_dialog,
+    build_session_actions_menu,
+    build_session_list,
+)
 
 PANEL_WIDTH = 440
 
@@ -291,6 +297,7 @@ def _build_top_bar(
     progress_expanded: bool,
     on_toggle_progress: Callable[[], None],
     slices: Any | None = None,
+    session_menu: SessionMenuHandlers | None = None,
 ) -> ft.Container:
     """顶部固定条：会话下拉 + 会话模型胶囊 + 进度胶囊（默认 1 行，可展开费用/耗时）。"""
 
@@ -318,6 +325,7 @@ def _build_top_bar(
         ft.Row(
             [
                 ft.Column(title_column, spacing=0, expand=True),
+                *([build_session_actions_menu(state, session_menu)] if session_menu is not None else []),
                 ft.IconButton(
                     icon=ft.Icons.REFRESH,
                     icon_size=AppStyles.FONT_SIZE_TITLE,
@@ -636,6 +644,7 @@ def _build_body(
     on_refresh: Callable[[], None] = _ignore_click,
     on_close: Callable[[], None] = _ignore_click,
     slices: Any | None = None,
+    session_menu: SessionMenuHandlers | None = None,
 ) -> ft.Column:
     """观察层三段式主体：顶部固定条 / 中部 expand 主区三 Tab / 底部固定 Composer。"""
 
@@ -652,6 +661,7 @@ def _build_body(
                     progress_expanded=progress_expanded,
                     on_toggle_progress=on_toggle_progress,
                     slices=slices,
+                    session_menu=session_menu,
                 ),
                 ft.Text(
                     # VM 在「服务存在但运行时就绪探测失败」时可能给出空 key；
@@ -674,6 +684,7 @@ def _build_body(
             progress_expanded=progress_expanded,
             on_toggle_progress=on_toggle_progress,
             slices=slices,
+            session_menu=session_menu,
         )
     ]
     if notice:
@@ -962,6 +973,54 @@ def ResearchObserverPanel(
         dependencies=[state.composer_text, state.model_selection],
     )
 
+    # 顶栏会话菜单（B-1d）：常用会话动作收进 ⋯ 菜单，输入对话框显隐为纯 UI 局部状态。
+    create_dialog_open, set_create_dialog_open = ft.use_state(False)
+    rename_dialog_open, set_rename_dialog_open = ft.use_state(False)
+
+    def _open_rename_dialog(session_id: str) -> None:
+        on_begin_rename(session_id)
+        set_rename_dialog_open(True)
+
+    def _confirm_create() -> None:
+        set_create_dialog_open(False)
+        on_create_session()
+
+    def _confirm_rename() -> None:
+        set_rename_dialog_open(False)
+        on_commit_rename()
+
+    def _cancel_rename_dialog() -> None:
+        set_rename_dialog_open(False)
+        on_cancel_rename()
+
+    session_menu = SessionMenuHandlers(
+        on_new=lambda: set_create_dialog_open(True),
+        on_rename=_open_rename_dialog,
+        on_pin=on_pin_session,
+        on_archive=on_archive_session,
+        on_manage=lambda: set_tab_index(0),
+    )
+    ft.use_dialog(
+        build_create_session_dialog(
+            state,
+            on_title_change=on_new_session_title,
+            on_confirm=_confirm_create,
+            on_cancel=lambda: set_create_dialog_open(False),
+        )
+        if create_dialog_open
+        else None
+    )
+    ft.use_dialog(
+        build_rename_session_dialog(
+            state,
+            on_text_change=on_rename_text,
+            on_confirm=_confirm_rename,
+            on_cancel=_cancel_rename_dialog,
+        )
+        if rename_dialog_open
+        else None
+    )
+
     body = _build_body(
         state,
         notice=notice,
@@ -1035,6 +1094,7 @@ def ResearchObserverPanel(
         composer_options_expanded=bool(composer_options_expanded),
         on_toggle_composer_options=lambda: set_composer_options_expanded(not composer_options_expanded),
         slices=slices,
+        session_menu=session_menu,
     )
     return ft.Container(
         content=body,

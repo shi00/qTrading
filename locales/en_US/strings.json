@@ -911,6 +911,8 @@
     "agent_research_session_pin": "Pin",
     "agent_research_session_pinned": "Pinned",
     "agent_research_session_archive": "Archive",
+    "agent_research_session_menu_open": "Session actions",
+    "agent_research_session_manage": "All sessions",
     "agent_research_session_untitled": "Untitled session",
     "agent_research_session_list_empty": "No saved sessions",
     "agent_research_session_status_active": "Active",
