@@ -12,13 +12,20 @@ from types import TracebackType
 from typing import cast
 
 import pytest
+from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, ToolCallPart, UserPromptPart
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from core.agent_types import AgentErrorCode, AgentServiceError
 from data.persistence.conversation_store_adapter import (
     CONVERSATION_STORE_TABLE,
+    PUBLIC_ENTRY_LINKS_KEY,
+    answer_entry_id,
     asyncpg_connection,
     build_conversation_store,
+    entry_links,
+    prompt_entry_id,
+    write_entry_links,
 )
 
 pytestmark = pytest.mark.unit
@@ -159,3 +166,90 @@ class TestBuildConversationStore:
         )
         assert any("FROM step_persistence_conv_records" in query for query, _ in driver.queries)
         assert not any(query.lstrip().upper().startswith("CREATE TABLE") for query, _ in driver.queries)
+
+
+def _entry(entry_id: str, parent_id: str | None, message: object) -> ConversationEntry:
+    return ConversationEntry(id=entry_id, parent_id=parent_id, message=message)  # type: ignore[arg-type]  # 测试仅需结构
+
+
+class TestEntryLinkSelection:
+    def test_prompt_entry_skips_requests_without_user_prompt(self) -> None:
+        entries = [
+            _entry("e1", None, ModelRequest(parts=[UserPromptPart(content="tool")])),
+            _entry("e2", "e1", ModelResponse(parts=[TextPart(content="答案")])),
+        ]
+        assert prompt_entry_id(entries) == "e1"
+        assert prompt_entry_id([entries[1]]) is None
+
+    def test_answer_entry_skips_tool_only_and_empty_text(self) -> None:
+        entries = [
+            _entry("e1", None, ModelRequest(parts=[UserPromptPart(content="问")])),
+            _entry("e2", "e1", ModelResponse(parts=[ToolCallPart(tool_name="search", args={})])),
+            _entry("e3", "e2", ModelResponse(parts=[TextPart(content="  ")])),
+            _entry("e4", "e3", ModelResponse(parts=[TextPart(content="最终答案")])),
+        ]
+        assert answer_entry_id(entries) == "e4"
+        assert answer_entry_id(entries[:3]) is None
+
+    def test_entry_links_missing_key_returns_empty(self) -> None:
+        assert entry_links(ConversationRecord(conversation_id="c", head_id=None), identity="t") == {}
+        assert (
+            entry_links(
+                ConversationRecord(conversation_id="c", head_id=None, metadata={"other": 1}),
+                identity="t",
+            )
+            == {}
+        )
+
+    def test_entry_links_invalid_metadata_fails_closed(self) -> None:
+        record = ConversationRecord(
+            conversation_id="c",
+            head_id=None,
+            metadata={PUBLIC_ENTRY_LINKS_KEY: {"m1": ""}},
+        )
+        with pytest.raises(AgentServiceError) as excinfo:
+            entry_links(record, identity="t")
+
+        assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+class _RecordOnlyStore:
+    def __init__(self, record: ConversationRecord | None) -> None:
+        self.record = record
+        self.updated: list[dict[str, object] | None] = []
+
+    async def read_record(self, conversation_id: str) -> ConversationRecord | None:
+        return self.record
+
+    async def update(self, conversation_id: str, *, metadata: dict[str, object] | None = None) -> object:
+        self.updated.append(metadata)
+        return self.record
+
+
+class TestWriteEntryLinks:
+    async def test_merges_with_existing_links(self) -> None:
+        record = ConversationRecord(
+            conversation_id="c",
+            head_id=None,
+            metadata={PUBLIC_ENTRY_LINKS_KEY: {"m1": "e1"}, "other": "keep"},
+        )
+        store = _RecordOnlyStore(record)
+
+        await write_entry_links(store, "c", links={"m2": "e2"}, identity="t")  # type: ignore[arg-type]
+
+        assert store.updated == [{PUBLIC_ENTRY_LINKS_KEY: {"m1": "e1", "m2": "e2"}, "other": "keep"}]
+
+    async def test_missing_record_fails_closed(self) -> None:
+        store = _RecordOnlyStore(None)
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await write_entry_links(store, "c", links={"m1": "e1"}, identity="t")  # type: ignore[arg-type]
+
+        assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+    async def test_empty_links_is_noop(self) -> None:
+        store = _RecordOnlyStore(None)
+
+        await write_entry_links(store, "c", links={}, identity="t")  # type: ignore[arg-type]
+
+        assert store.updated == []

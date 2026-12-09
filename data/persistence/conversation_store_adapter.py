@@ -17,18 +17,36 @@
 
 from __future__ import annotations
 
-from typing import Final
+from collections.abc import Mapping, Sequence
+from typing import Any, Final
 
+from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord
+from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai_harness.conversation_store import PostgresConversationStore
 from pydantic_ai_harness.media import PostgresConnection
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from core.agent_types import AgentErrorCode, AgentServiceError
 
-__all__ = ["CONVERSATION_STORE_TABLE", "asyncpg_connection", "build_conversation_store"]
+__all__ = [
+    "CONVERSATION_STORE_TABLE",
+    "PUBLIC_ENTRY_LINKS_KEY",
+    "answer_entry_id",
+    "asyncpg_connection",
+    "build_conversation_store",
+    "entry_links",
+    "prompt_entry_id",
+    "write_entry_links",
+]
 
 #: harness 会话表前缀（与 step persistence 共前缀；四张表见迁移 0054）。
 CONVERSATION_STORE_TABLE: Final = "step_persistence"
+
+#: 会话记录 metadata 中「公开消息 ID → 会话条目 ID」映射的保留键（ADR-0020 S3）。
+#: 公开消息与原生条目各自铸 ID（条目在保存时新铸 uuid7），fork 需要该映射才能
+#: 把旧的 ``cutoff_message_id`` / ``source_message_id`` 定位到条目；映射随会话
+#: 记录一起持久化，不新建表，映射缺失即显式失败、不按文本猜测。
+PUBLIC_ENTRY_LINKS_KEY: Final = "public_message_entries"
 
 _IDENTITY: Final = "agent.conversation_store"
 
@@ -83,3 +101,85 @@ async def build_conversation_store(connection: AsyncConnection) -> PostgresConve
         table=CONVERSATION_STORE_TABLE,
         media_store=None,
     )
+
+
+def prompt_entry_id(entries: Sequence[ConversationEntry]) -> str | None:
+    """本次新存条目中第一条第用户提示消息的条目 ID（无则 ``None``）。
+
+    只做结构判定（``ModelRequest`` 且含 ``UserPromptPart``），不按正文匹配：
+    用户提示在「本次新增条目」中总是第一条提示消息，正文重复不影响定位。
+    """
+
+    for entry in entries:
+        message = entry.message
+        if isinstance(message, ModelRequest) and any(isinstance(part, UserPromptPart) for part in message.parts):
+            return entry.id
+    return None
+
+
+def answer_entry_id(entries: Sequence[ConversationEntry]) -> str | None:
+    """本次新存条目中最后一条含非空文本的模型答复条目 ID（无则 ``None``）。"""
+
+    for entry in reversed(entries):
+        message = entry.message
+        if isinstance(message, ModelResponse) and any(
+            isinstance(part, TextPart) and isinstance(part.content, str) and part.content.strip()
+            for part in message.parts
+        ):
+            return entry.id
+    return None
+
+
+def entry_links(record: ConversationRecord, *, identity: str) -> dict[str, str]:
+    """读取会话记录中的公开消息 → 条目映射（缺失即空表；损坏显式失败，R21）。"""
+
+    metadata = record.metadata
+    if metadata is None:
+        return {}
+    if not isinstance(metadata, dict):
+        raise AgentServiceError(
+            AgentErrorCode.OPERATION_UNKNOWN,
+            "conversation metadata is not an object",
+            identity,
+        )
+    raw = metadata.get(PUBLIC_ENTRY_LINKS_KEY)
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or any(
+        not isinstance(key, str) or not key or not isinstance(value, str) or not value for key, value in raw.items()
+    ):
+        raise AgentServiceError(
+            AgentErrorCode.OPERATION_UNKNOWN,
+            "conversation entry link metadata is invalid",
+            identity,
+        )
+    return dict(raw)
+
+
+async def write_entry_links(
+    store: PostgresConversationStore,
+    conversation_id: str,
+    *,
+    links: Mapping[str, str],
+    identity: str,
+) -> None:
+    """把公开消息 → 条目映射合并进会话记录 metadata（不改修订，随调用方事务提交）。
+
+    映射只增不减：同一公开消息重复保存时以新条目 ID 为准（重放场景由上层跳过）。
+    记录不存在即显式失败，不静默丢弃映射。
+    """
+
+    if not links or not conversation_id:
+        return
+    record = await store.read_record(conversation_id)
+    if record is None:
+        raise AgentServiceError(
+            AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+            "conversation record unavailable for entry links",
+            identity,
+        )
+    merged = entry_links(record, identity=identity)
+    merged.update(links)
+    metadata: dict[str, Any] = dict(record.metadata or {})
+    metadata[PUBLIC_ENTRY_LINKS_KEY] = merged
+    await store.update(conversation_id, metadata=metadata)

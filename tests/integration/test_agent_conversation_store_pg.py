@@ -17,6 +17,8 @@ from uuid import uuid4
 import pytest
 from pydantic_ai import Conversation, ModelRequest, UserPromptPart
 from pydantic_ai.conversation_store import ConversationConflict, ConversationEntry, ConversationRecord
+from pydantic_ai.messages import ModelResponse, OperatorSource, OperatorText, TextPart
+from pydantic_ai_harness.compaction import CompactionReceiptPart
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from data.persistence.conversation_store_adapter import build_conversation_store
@@ -126,3 +128,51 @@ class TestConversationStoreRoundTrip:
         part = first.parts[0]
         assert isinstance(part, UserPromptPart)
         assert part.content == "第一轮"
+
+
+class TestCompactionReceiptPersistence:
+    async def test_receipt_survives_reload_and_fork(self, test_engine: AsyncEngine) -> None:
+        parent_id = f"conv-{uuid4().hex}"
+        branch_id = f"conv-{uuid4().hex}"
+        receipt = CompactionReceiptPart(
+            content=OperatorText("此前 6 条消息已压缩"),
+            source=OperatorSource(),
+            scope="conversation",
+            capability_id=None,
+        )
+        conversation = Conversation(
+            conversation_id=parent_id,
+            messages=[
+                ModelRequest(parts=[receipt]),
+                ModelRequest(parts=[UserPromptPart(content="压缩后问")]),
+                ModelResponse(parts=[TextPart(content="压缩后答")]),
+            ],
+        )
+
+        async with test_engine.begin() as connection:
+            store = await build_conversation_store(connection)
+            await store.save(conversation, scope=_SCOPE)
+
+        async with test_engine.connect() as connection:
+            store = await build_conversation_store(connection)
+            loaded = await store.load(parent_id, scope=_SCOPE)
+
+        assert loaded is not None
+        head = loaded.messages[0]
+        assert isinstance(head, ModelRequest)
+        assert isinstance(head.parts[0], CompactionReceiptPart)
+
+        async with test_engine.begin() as connection:
+            store = await build_conversation_store(connection)
+            forked = await store.fork(
+                parent_id,
+                new_conversation_id=branch_id,
+                scope=_SCOPE,
+                source_scope=_SCOPE,
+            )
+
+        assert forked.conversation_id == branch_id
+        assert len(forked.messages) == 3
+        forked_head = forked.messages[0]
+        assert isinstance(forked_head, ModelRequest)
+        assert isinstance(forked_head.parts[0], CompactionReceiptPart)

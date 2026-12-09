@@ -53,6 +53,7 @@ from core.agent_types import (
     ClarificationFact,
     CommandReceipt,
     CommandRef,
+    ConversationBranchOrigin,
     EventFact,
     EventKind,
     EventPayloadKind,
@@ -74,6 +75,7 @@ from core.agent_types import (
     SubmissionReceipt,
     decode_json_doc,
     decode_source_version_ref,
+    derive_accept_identity,
     derive_round_id,
     encode_mcp_service_identity,
     encode_source_version_ref,
@@ -354,6 +356,7 @@ class PublicMessageStore(Protocol):
         *,
         conversation: Conversation,
         scope: str,
+        prompt_message_id: str | None = None,
     ) -> EventFact:
         """同一事务写公开消息事件与原生会话（生产为 ``AgentDao.record_event_with_conversation``）。"""
         ...
@@ -372,7 +375,14 @@ class DiscussionAnswerRecorder:
     def __init__(self, store: PublicMessageStore) -> None:
         self._store = store
 
-    async def record(self, *, identity: LoopIdentity, text: str, conversation: Conversation | None = None) -> None:
+    async def record(
+        self,
+        *,
+        identity: LoopIdentity,
+        text: str,
+        conversation: Conversation | None = None,
+        prompt_message_id: str | None = None,
+    ) -> None:
         if not isinstance(text, str) or not text.strip():
             raise AgentServiceError(
                 AgentErrorCode.INPUT_INVALID,
@@ -415,11 +425,13 @@ class DiscussionAnswerRecorder:
         if conversation is None:
             await self._store.record_event(request)
         else:
-            # ADR-0020 S2：答复事件与原生会话同一事务提交或回滚。
+            # ADR-0020 S2：答复事件与原生会话同一事务提交或回滚；S3 同事务登记
+            # 用户提示消息 → 会话条目映射（供后续分支 fork 定位）。
             await self._store.record_event_with_conversation(
                 request,
                 conversation=conversation,
                 scope=identity.user_scope,
+                prompt_message_id=prompt_message_id,
             )
 
 
@@ -762,7 +774,7 @@ class SessionHistoryReader(Protocol):
 
 
 class ConversationHistoryStore(Protocol):
-    """原生会话读取端口（生产为 ``AgentDao.load_conversation``，ADR-0020 S2）。"""
+    """原生会话读取端口（生产为 ``AgentDao``，ADR-0020 S2/S3）。"""
 
     async def load_conversation(
         self,
@@ -772,11 +784,38 @@ class ConversationHistoryStore(Protocol):
         limit: int | None = None,
     ) -> Conversation | None: ...
 
+    async def read_branch_origin(
+        self,
+        *,
+        user_scope: str,
+        session_id: str,
+    ) -> ConversationBranchOrigin | None:
+        """分支会话的冻结来源；非分支返回 ``None``（S3）。"""
+        ...
+
+    async def fork_conversation(
+        self,
+        source_conversation_id: str,
+        *,
+        scope: str,
+        new_conversation_id: str,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> Conversation | None:
+        """从源会话共享条目派生新会话；源无 store 记录或无映射返回 ``None``（S3）。"""
+        ...
+
 
 class ConversationSaver(Protocol):
     """原生会话保存端口（生产为 ``AgentDao.save_conversation``，ADR-0020 S2）。"""
 
-    async def save_conversation(self, conversation: Conversation, *, scope: str) -> None: ...
+    async def save_conversation(
+        self,
+        conversation: Conversation,
+        *,
+        scope: str,
+        prompt_message_id: str | None = None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -797,6 +836,8 @@ class MainTurnRequest:
     history_messages: tuple[ModelMessage, ...] = ()
     #: 本回合的原生会话上下文（store 为正本时非空；与 ``history_messages`` 二选一）。
     conversation: Conversation | None = None
+    #: 本回合受理的用户消息 ID（用于把用户提示条目登记进会话映射，ADR-0020 S3）。
+    prompt_message_id: str | None = None
     #: 本轮前主动整理上下文（历史压缩）；``compact_focus`` 为可选保留重点。
     compact: bool = False
     compact_focus: str | None = None
@@ -826,6 +867,10 @@ class MainTurnRequest:
             raise ValueError("main turn history_messages must be a tuple of ModelMessage")
         if self.conversation is not None and not isinstance(self.conversation, Conversation):
             raise ValueError("main turn conversation must be a Conversation")
+        if self.prompt_message_id is not None and (
+            not isinstance(self.prompt_message_id, str) or not self.prompt_message_id
+        ):
+            raise ValueError("main turn prompt_message_id must be non-empty text or None")
         if not isinstance(self.compact, bool):
             raise ValueError("main turn compact must be a bool")
         if self.compact_focus is not None and (
@@ -906,7 +951,11 @@ class MainTurnRunner:
                 "conversation store not wired",
                 f"{request.identity.user_scope}/{request.identity.execution_id}",
             )
-        await saver.save_conversation(conversation, scope=request.identity.user_scope)
+        await saver.save_conversation(
+            conversation,
+            scope=request.identity.user_scope,
+            prompt_message_id=request.prompt_message_id,
+        )
 
     async def run(self, request: MainTurnRequest, *, turn: GovernedTurnRunner | None = None) -> MainTurnOutcome:
         """推进一次主回合；计划成功交付时返回原生 ``Planning`` 保存的计划引用。"""
@@ -979,6 +1028,7 @@ class MainTurnRunner:
             identity=request.identity,
             text=text,
             conversation=conversation if request.conversation is not None else None,
+            prompt_message_id=request.prompt_message_id,
         )
         outcome = LoopRunOutcome(
             state=LoopRunState.ANSWERED,
@@ -1037,6 +1087,8 @@ class MainTurnIntakeResult:
     main_turn: MainTurnOutcome | None = None
     #: 本次主回合产出的澄清决定身份（未澄清为 ``None``）。
     clarification_decision_id: str | None = None
+    #: 受理落库的用户消息 ID（主回合保存会话时登记映射，ADR-0020 S3）。
+    prompt_message_id: str | None = None
 
 
 class MainTurnIntake:
@@ -1215,6 +1267,7 @@ class MainTurnIntake:
                     preferred_connection_id=preferred_connection_id,
                     history_messages=history_messages,
                     conversation=conversation,
+                    prompt_message_id=result.prompt_message_id,
                     # B-3：用户显式要求本轮前整理上下文（可选保留重点）。
                     compact=compact,
                     compact_focus=compact_focus,
@@ -1271,14 +1324,16 @@ class MainTurnIntake:
         cutoff_message_id: str | None,
         source_message_id: str | None,
     ) -> tuple[Conversation | None, tuple[ModelMessage, ...]]:
-        """加载或播种本回合原生会话（ADR-0020 S2）。
+        """加载、播种或 fork 本回合原生会话（ADR-0020 S2/S3）。
 
         - 未接线会话存储：保持旧 ``message_history`` 行为（会话为 ``None``）；
         - 新会话：空会话作为一次性起点，运行成功后首次保存；
-        - 既有会话：``store.load`` 命中即以 store 为正本；未命中按公开历史一次性
-          播种（不双写、不迁移旧表，ADR-0020 §3）；
-        - 修订/分支截断标记在 S2 仍走公开历史读取（``fork`` 迁移见 S3），本回合
-          不落会话语义；读取失败原样传播（含 ``CancelledError``，R2）。
+        - 既有会话（含已 fork 分支的后续回合）：``store.load`` 命中即以 store 为正本；
+        - 分支会话首回合：按冻结来源 ``store.fork`` 共享父会话条目（S3）；父会话无
+          store 记录或无映射（旧会话）时回退公开历史一次性播种；
+        - 未命中 store：按公开历史一次性播种（不双写、不迁移旧表，ADR-0020 §3）；
+        - 同会话修订（``cutoff`` / ``source`` 标记）S3 仍走公开历史读取（fork 只
+          覆盖分支会话），读取失败原样传播（含 ``CancelledError``，R2）。
         """
 
         store = self._conversation_store
@@ -1293,6 +1348,7 @@ class MainTurnIntake:
         if created:
             return Conversation(conversation_id=session_id), ()
         if cutoff_message_id is not None or source_message_id is not None:
+            # 同会话修订（非分支会话）S3 仍走公开历史；分支会话由下方 fork 承接。
             return None, await self._freeze_history(
                 session_id,
                 cutoff_message_id=cutoff_message_id,
@@ -1304,7 +1360,22 @@ class MainTurnIntake:
             limit=CONVERSATION_HISTORY_LIMIT,
         )
         if loaded is not None:
+            # 既有会话（含已 fork 的分支会话后续回合）以 store 为正本，不重复 fork。
             return loaded, ()
+        origin = await store.read_branch_origin(user_scope=self._user_scope, session_id=session_id)
+        if origin is not None:
+            forked = await store.fork_conversation(
+                origin.parent_session_id,
+                scope=self._user_scope,
+                new_conversation_id=session_id,
+                cutoff_message_id=origin.causal_cutoff_message_id,
+                source_message_id=origin.source_message_id,
+            )
+            if forked is not None:
+                return forked, ()
+            # 父会话无 store 记录或无映射：按公开历史一次性播种（旧语义不变）。
+            seeded = await self._freeze_history(session_id, cutoff_message_id=None, source_message_id=None)
+            return Conversation(conversation_id=session_id, messages=list(seeded)), ()
         seeded = await self._freeze_history(session_id, cutoff_message_id=None, source_message_id=None)
         return Conversation(conversation_id=session_id, messages=list(seeded)), ()
 
@@ -1380,6 +1451,7 @@ class MainTurnIntake:
                     preferred_connection_id=preferred_connection_id,
                     history_messages=history_messages,
                     conversation=conversation,
+                    prompt_message_id=result.prompt_message_id,
                 )
             )
         except asyncio.CancelledError:
@@ -1626,6 +1698,7 @@ class MainTurnIntake:
             receipt=receipt,
             dispatch=dispatch if isinstance(dispatch, DispatchOutcome) else None,
             plan_reference=plan_reference,
+            prompt_message_id=derive_accept_identity(request).message_id,
         )
 
     async def _accept(
@@ -1653,7 +1726,12 @@ class MainTurnIntake:
                 "submission receipt unavailable",
                 self._user_scope,
             )
-        return MainTurnIntakeResult(session_id=session_id, receipt=receipt, dispatch=None)
+        return MainTurnIntakeResult(
+            session_id=session_id,
+            receipt=receipt,
+            dispatch=None,
+            prompt_message_id=derive_accept_identity(request).message_id,
+        )
 
     def _build_request(
         self,

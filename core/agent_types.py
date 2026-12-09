@@ -6024,6 +6024,30 @@ class HistoryHit:
     summary_text: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class ConversationBranchOrigin:
+    """分支会话的冻结来源（ADR-0020 S3）：父会话 + 源消息 + 可选因果截点。
+
+    ``source_message_id`` 为被分支/编辑的公开消息（``agent_message.message_id``）；
+    ``causal_cutoff_message_id`` 为其之前最近一条保留消息，``None`` 表示源消息之前
+    没有保留消息（空前缀）。仅引用身份，不含正文。
+    """
+
+    parent_session_id: str
+    source_message_id: str
+    causal_cutoff_message_id: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("parent_session_id", "source_message_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value:
+                raise ValueError(f"branch origin {name} must be non-empty text")
+        if self.causal_cutoff_message_id is not None and (
+            not isinstance(self.causal_cutoff_message_id, str) or not self.causal_cutoff_message_id
+        ):
+            raise ValueError("branch origin causal_cutoff_message_id must be non-empty text or None")
+
+
 _HISTORY_HIT_KEYS: Final = frozenset(
     {
         "hit_kind",

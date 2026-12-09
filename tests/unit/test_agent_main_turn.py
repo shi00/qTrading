@@ -20,6 +20,7 @@ from core.agent_types import (
     ClarificationAnswerFact,
     CommandRef,
     CommitState,
+    ConversationBranchOrigin,
     EventFact,
     MCPServiceIdentity,
     MessageRole,
@@ -534,6 +535,7 @@ class _MessageStore:
         *,
         conversation: Any,
         scope: str,
+        prompt_message_id: str | None = None,
     ) -> EventFact:
         self.conversations.append((request, conversation, scope))
         return self._fact(request)
@@ -643,10 +645,16 @@ async def test_plan_turn_without_saved_version_raises() -> None:
 
 class _ConversationSaver:
     def __init__(self) -> None:
-        self.calls: list[tuple[Any, str]] = []
+        self.calls: list[tuple[Any, str, str | None]] = []
 
-    async def save_conversation(self, conversation: Any, *, scope: str) -> None:
-        self.calls.append((conversation, scope))
+    async def save_conversation(
+        self,
+        conversation: Any,
+        *,
+        scope: str,
+        prompt_message_id: str | None = None,
+    ) -> None:
+        self.calls.append((conversation, scope, prompt_message_id))
 
 
 @pytest.mark.asyncio
@@ -699,7 +707,7 @@ async def test_plan_turn_persists_conversation_via_saver() -> None:
 
     await runner.run(request, turn=turn)
 
-    assert saver.calls == [(answered, "u1")]
+    assert saver.calls == [(answered, "u1", None)]
 
 
 @pytest.mark.asyncio
@@ -720,7 +728,7 @@ async def test_clarification_persists_conversation_via_saver() -> None:
 
     await runner.run(request, turn=turn)
 
-    assert saver.calls == [(answered, "u1")]
+    assert saver.calls == [(answered, "u1", None)]
 
 
 @pytest.mark.asyncio
@@ -1244,9 +1252,19 @@ async def test_intake_branch_first_question_freezes_inherited_prefix() -> None:
 
 
 class _ConversationStore:
-    def __init__(self, loaded: Conversation | None = None) -> None:
+    def __init__(
+        self,
+        loaded: Conversation | None = None,
+        *,
+        origin: ConversationBranchOrigin | None = None,
+        forked: Conversation | None = None,
+    ) -> None:
         self.loaded = loaded
+        self.origin = origin
+        self.forked = forked
         self.load_calls: list[dict[str, Any]] = []
+        self.origin_calls: list[dict[str, Any]] = []
+        self.fork_calls: list[dict[str, Any]] = []
 
     async def load_conversation(
         self,
@@ -1257,6 +1275,35 @@ class _ConversationStore:
     ) -> Conversation | None:
         self.load_calls.append({"conversation_id": conversation_id, "scope": scope, "limit": limit})
         return self.loaded
+
+    async def read_branch_origin(
+        self,
+        *,
+        user_scope: str,
+        session_id: str,
+    ) -> ConversationBranchOrigin | None:
+        self.origin_calls.append({"user_scope": user_scope, "session_id": session_id})
+        return self.origin
+
+    async def fork_conversation(
+        self,
+        source_conversation_id: str,
+        *,
+        scope: str,
+        new_conversation_id: str,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> Conversation | None:
+        self.fork_calls.append(
+            {
+                "source_conversation_id": source_conversation_id,
+                "scope": scope,
+                "new_conversation_id": new_conversation_id,
+                "cutoff_message_id": cutoff_message_id,
+                "source_message_id": source_message_id,
+            }
+        )
+        return self.forked
 
 
 @pytest.mark.asyncio
@@ -1375,6 +1422,121 @@ async def test_intake_revise_keeps_public_history_path_until_fork() -> None:
     assert request.conversation is None
     assert request.history_messages == prefix
     assert store.load_calls == []
+
+
+@pytest.mark.asyncio
+async def test_intake_branch_session_forks_parent_conversation() -> None:
+    """分支会话按冻结来源 fork 父会话条目，不再读公开历史（ADR-0020 S3）。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    forked = Conversation(
+        conversation_id="s-branch",
+        messages=[ModelRequest(parts=[UserPromptPart(content="原会话问")])],
+    )
+    store = _ConversationStore(
+        None,
+        origin=ConversationBranchOrigin(
+            parent_session_id="s-parent",
+            source_message_id="m9",
+            causal_cutoff_message_id="m8",
+        ),
+        forked=forked,
+    )
+    source = _HistorySource(_history())
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+        conversation_store=store,
+    )
+
+    await intake.start_question("分支后首问", mode=Mode.DISCUSS, session_id="s-branch", expected_revision=0)
+
+    request = runner.requests[0]
+    assert request.conversation is forked
+    assert request.history_messages == ()
+    assert request.prompt_message_id
+    assert source.calls == []
+    assert store.fork_calls == [
+        {
+            "source_conversation_id": "s-parent",
+            "scope": "u1",
+            "new_conversation_id": "s-branch",
+            "cutoff_message_id": "m8",
+            "source_message_id": "m9",
+        }
+    ]
+
+
+@pytest.mark.asyncio
+async def test_intake_branch_session_seeds_public_history_when_parent_not_in_store() -> None:
+    """父会话无 store 记录（旧会话）或无映射：回退公开历史种子，旧语义不变。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    inherited = _history()
+    store = _ConversationStore(
+        None,
+        origin=ConversationBranchOrigin(
+            parent_session_id="s-parent",
+            source_message_id="m9",
+            causal_cutoff_message_id="m8",
+        ),
+        forked=None,
+    )
+    source = _HistorySource(inherited)
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+        conversation_store=store,
+    )
+
+    await intake.start_question("分支后首问", mode=Mode.DISCUSS, session_id="s-branch", expected_revision=0)
+
+    request = runner.requests[0]
+    assert request.conversation is not None
+    assert request.conversation.conversation_id == "s-branch"
+    assert request.conversation.messages == list(inherited)
+    assert request.history_messages == ()
+    assert source.calls == [{"run_id": "s-branch", "cutoff_message_id": None, "source_message_id": None}]
+
+
+@pytest.mark.asyncio
+async def test_intake_branch_followup_turn_uses_loaded_conversation() -> None:
+    """已 fork 的分支会话后续回合直接 load，不重复 fork（避免目标会话已存在冲突）。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    loaded = Conversation(conversation_id="s-branch")
+    store = _ConversationStore(
+        loaded,
+        origin=ConversationBranchOrigin(
+            parent_session_id="s-parent",
+            source_message_id="m9",
+            causal_cutoff_message_id="m8",
+        ),
+        forked=Conversation(conversation_id="s-branch"),
+    )
+    source = _HistorySource(_history())
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        history_source=source,
+        conversation_store=store,
+    )
+
+    await intake.start_question("分支后第二问", mode=Mode.DISCUSS, session_id="s-branch", expected_revision=1)
+
+    assert runner.requests[0].conversation is loaded
+    assert store.fork_calls == []
 
 
 @pytest.mark.asyncio

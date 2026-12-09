@@ -70,6 +70,7 @@ from core.agent_types import (
     ConsumeAnswerRequest,
     ConsumptionFact,
     ConsumptionState,
+    ConversationBranchOrigin,
     COST_STATE_KNOWN,
     COST_STATE_RESERVED,
     COST_STATE_UNKNOWN,
@@ -7782,6 +7783,7 @@ class AgentDao(BaseDao):
         *,
         conversation: Conversation,
         scope: str,
+        prompt_message_id: str | None = None,
     ) -> EventFact:
         """同一事务内写可靠事件并保存主回合会话（ADR-0020 S2）。
 
@@ -7789,9 +7791,17 @@ class AgentDao(BaseDao):
         整轮回滚，不出现「事件已落库、会话未保存」的半提交（R21）。会话保存失败
         统一转译为 ``PERSISTENCE_UNAVAILABLE``；``CancelledError`` 原样传播（R2）。
         重放（同事件身份完整输入一致）视为原事务已完成两层写入，不再推进 revision。
+
+        ``prompt_message_id`` 为本回合受理的用户消息 ID：非空时把该消息与本次新增
+        的用户提示条目登记进会话记录 metadata，供后续分支 fork 定位（S3）。
         """
 
-        from data.persistence.conversation_store_adapter import build_conversation_store
+        from data.persistence.conversation_store_adapter import (
+            answer_entry_id,
+            build_conversation_store,
+            prompt_entry_id,
+            write_entry_links,
+        )
         from pydantic_ai import Conversation
 
         self._check_engine()
@@ -7804,10 +7814,30 @@ class AgentDao(BaseDao):
             )
         if not isinstance(scope, str) or not scope:
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "scope must be non-empty text", identity_str)
+        if prompt_message_id is not None and (not isinstance(prompt_message_id, str) or not prompt_message_id):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "prompt_message_id must be non-empty text or None",
+                identity_str,
+            )
 
         async def _save(current: AsyncConnection) -> None:
             store = await build_conversation_store(current)
-            await store.save(conversation, scope=scope)
+            entries = await store.save(conversation, scope=scope) or []
+            links: dict[str, str] = {}
+            if prompt_message_id is not None:
+                entry_id = prompt_entry_id(entries)
+                if entry_id is not None:
+                    links[prompt_message_id] = entry_id
+            answer_id = answer_entry_id(entries)
+            if answer_id is not None:
+                links[request.message_id] = answer_id
+            await write_entry_links(
+                store,
+                conversation.conversation_id or request.session_id,
+                links=links,
+                identity=identity_str,
+            )
 
         try:
             return await self.record_event(request, _after_event=_save)
@@ -7822,14 +7852,25 @@ class AgentDao(BaseDao):
                 identity_str,
             ) from exc
 
-    async def save_conversation(self, conversation: Conversation, *, scope: str) -> None:
+    async def save_conversation(
+        self,
+        conversation: Conversation,
+        *,
+        scope: str,
+        prompt_message_id: str | None = None,
+    ) -> None:
         """独立事务保存主回合会话（无公开事件的计划/澄清成功路径；ADR-0020 S2）。
 
         保存失败显式报 ``PERSISTENCE_UNAVAILABLE``，不以内存文本冒充已持久化（R21）；
-        ``CancelledError`` 原样传播（R2）。
+        ``CancelledError`` 原样传播（R2）。``prompt_message_id`` 同
+        :meth:`record_event_with_conversation`，登记用户提示条目映射（S3）。
         """
 
-        from data.persistence.conversation_store_adapter import build_conversation_store
+        from data.persistence.conversation_store_adapter import (
+            build_conversation_store,
+            prompt_entry_id,
+            write_entry_links,
+        )
         from pydantic_ai import Conversation
 
         self._check_engine()
@@ -7842,12 +7883,27 @@ class AgentDao(BaseDao):
             )
         if not isinstance(scope, str) or not scope:
             raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "scope must be non-empty text", identity_str)
+        if prompt_message_id is not None and (not isinstance(prompt_message_id, str) or not prompt_message_id):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "prompt_message_id must be non-empty text or None",
+                identity_str,
+            )
         engine = self.engine
         assert isinstance(engine, AsyncEngine)
         try:
             async with engine.begin() as conn:
                 store = await build_conversation_store(conn)
-                await store.save(conversation, scope=scope)
+                entries = await store.save(conversation, scope=scope) or []
+                if prompt_message_id is not None:
+                    entry_id = prompt_entry_id(entries)
+                    if entry_id is not None:
+                        await write_entry_links(
+                            store,
+                            conversation.conversation_id or "",
+                            links={prompt_message_id: entry_id},
+                            identity=identity_str,
+                        )
         except asyncio.CancelledError:
             raise
         except AgentServiceError:
@@ -7896,6 +7952,203 @@ class AgentDao(BaseDao):
             raise AgentServiceError(
                 AgentErrorCode.PERSISTENCE_UNAVAILABLE,
                 f"conversation load failed: {type(exc).__name__}",
+                identity_str,
+            ) from exc
+
+    async def read_branch_origin(
+        self,
+        *,
+        user_scope: str,
+        session_id: str,
+    ) -> ConversationBranchOrigin | None:
+        """读取分支会话的冻结来源（ADR-0020 S3）；非分支/未知/已清理返回 ``None``。
+
+        只引用身份不读正文；``branch_metadata`` 缺失或非法即显式
+        ``OPERATION_UNKNOWN``，不顺延成「无分支」（R21）。``CancelledError`` 原样
+        传播（R2）。
+        """
+
+        self._check_engine()
+        identity_str = f"{user_scope}/{session_id}"
+        if not isinstance(user_scope, str) or not user_scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", identity_str)
+        if not isinstance(session_id, str) or not session_id:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "session_id must be non-empty text", identity_str)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.connect() as conn:
+            row = (
+                await conn.execute(
+                    sa.select(
+                        AgentSession.parent_session_id,
+                        AgentSession.branch_metadata,
+                        AgentSession.cleaned_at,
+                    ).where(
+                        AgentSession.user_scope == user_scope,
+                        AgentSession.session_id == session_id,
+                    )
+                )
+            ).first()
+        if row is None or row.cleaned_at is not None or row.parent_session_id is None:
+            return None
+        metadata = row.branch_metadata
+        if not isinstance(metadata, dict):
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN, "branch metadata unavailable for conversation fork", identity_str
+            )
+        source_session_id = metadata.get("source_session_id")
+        source_message_id = metadata.get("source_message_id")
+        cutoff_message_id = metadata.get("causal_cutoff_message_id")
+        if not isinstance(source_session_id, str) or not source_session_id:
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "branch source session unavailable for conversation fork",
+                identity_str,
+            )
+        if not isinstance(source_message_id, str) or not source_message_id:
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "branch source message unavailable for conversation fork",
+                identity_str,
+            )
+        if cutoff_message_id is not None and (not isinstance(cutoff_message_id, str) or not cutoff_message_id):
+            raise AgentServiceError(
+                AgentErrorCode.OPERATION_UNKNOWN,
+                "branch cutoff message unavailable for conversation fork",
+                identity_str,
+            )
+        return ConversationBranchOrigin(
+            parent_session_id=source_session_id,
+            source_message_id=source_message_id,
+            causal_cutoff_message_id=cutoff_message_id,
+        )
+
+    async def fork_conversation(
+        self,
+        source_conversation_id: str,
+        *,
+        scope: str,
+        new_conversation_id: str,
+        cutoff_message_id: str | None = None,
+        source_message_id: str | None = None,
+    ) -> Conversation | None:
+        """从源会话共享条目派生新会话（ADR-0020 S3）。
+
+        ``cutoff_message_id`` 存在即从该条目继续；否则按 ``source_message_id`` 取
+        严格早于它的前缀（源为第一条时为空历史）。公开消息 ID 与条目 ID 的映射
+        来自会话记录 metadata（S2 起保存时写入）；旧会话没有该映射时返回
+        ``None``，由调用方按公开历史种子回退（旧语义不变），**不按正文猜测**
+        （ADR-0020 §4）。源会话在 store 中无记录同样返回 ``None``。
+
+        Returns:
+            ``Conversation | None``：派生会话；源无 store 记录或无映射为 ``None``。
+        """
+
+        from data.persistence.conversation_store_adapter import (
+            build_conversation_store,
+            entry_links,
+            write_entry_links,
+        )
+        from pydantic_ai.conversation_store import ConversationConflict
+        from pydantic_ai.exceptions import UserError
+
+        self._check_engine()
+        identity_str = f"{scope}/{source_conversation_id}->{new_conversation_id}"
+        if not isinstance(source_conversation_id, str) or not source_conversation_id:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "source_conversation_id must be non-empty text", identity_str
+            )
+        if not isinstance(new_conversation_id, str) or not new_conversation_id:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "new_conversation_id must be non-empty text", identity_str
+            )
+        if not isinstance(scope, str) or not scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "scope must be non-empty text", identity_str)
+        for name, value in (("cutoff_message_id", cutoff_message_id), ("source_message_id", source_message_id)):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise AgentServiceError(
+                    AgentErrorCode.INPUT_INVALID, f"{name} must be non-empty text or None", identity_str
+                )
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        try:
+            async with engine.begin() as conn:
+                store = await build_conversation_store(conn)
+                record = await store.read_record(source_conversation_id)
+                if record is None:
+                    return None
+                if record.scope is not None and record.scope != scope:
+                    raise AgentServiceError(
+                        AgentErrorCode.INPUT_INVALID,
+                        "source conversation belongs to another scope",
+                        identity_str,
+                    )
+                links = entry_links(record, identity=identity_str)
+                if cutoff_message_id is not None:
+                    entry_id = links.get(cutoff_message_id)
+                    if entry_id is None:
+                        # 旧会话（S2 前保存）没有映射：返回 None 交由调用方按公开
+                        # 历史种子回退（旧语义不变），不按正文猜测 fork 点。
+                        return None
+                    forked = await store.fork(
+                        source_conversation_id,
+                        from_entry=entry_id,
+                        new_conversation_id=new_conversation_id,
+                        scope=scope,
+                        source_scope=scope,
+                    )
+                elif source_message_id is not None:
+                    entry_id = links.get(source_message_id)
+                    if entry_id is None:
+                        return None
+                    entries = await store.load_entries(source_conversation_id, scope=scope) or []
+                    index = next((position for position, entry in enumerate(entries) if entry.id == entry_id), None)
+                    if index is None:
+                        return None
+                    forked = await store.fork(
+                        source_conversation_id,
+                        at=index,
+                        new_conversation_id=new_conversation_id,
+                        scope=scope,
+                        source_scope=scope,
+                    )
+                else:
+                    forked = await store.fork(
+                        source_conversation_id,
+                        new_conversation_id=new_conversation_id,
+                        scope=scope,
+                        source_scope=scope,
+                    )
+                kept = await store.load_entries(new_conversation_id, scope=scope) or []
+                kept_ids = {entry.id for entry in kept}
+                inherited = {key: value for key, value in links.items() if value in kept_ids}
+                await write_entry_links(
+                    store,
+                    new_conversation_id,
+                    links=inherited,
+                    identity=identity_str,
+                )
+                return forked
+        except asyncio.CancelledError:
+            raise
+        except AgentServiceError:
+            raise
+        except ConversationConflict as exc:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_CONFLICT,
+                "fork target conversation already exists",
+                identity_str,
+            ) from exc
+        except UserError as exc:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "fork point is not in the source conversation",
+                identity_str,
+            ) from exc
+        except Exception as exc:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                f"conversation fork failed: {type(exc).__name__}",
                 identity_str,
             ) from exc
 
