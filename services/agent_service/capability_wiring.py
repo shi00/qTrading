@@ -30,6 +30,7 @@ from pydantic_ai_harness.compaction import (
     ClearToolResults,
     CompactOnRequest,
     DeduplicateFileReads,
+    FallbackCompaction,
     PruneToolResults,
     ResetCompaction,
     SlidingWindowCompaction,
@@ -528,6 +529,29 @@ def _file_read_key(call: ToolCallPart) -> str | None:
     return f"{call.tool_name}:{key}"
 
 
+def _summarizing_fallback_chain(
+    *,
+    target_tokens: int,
+    summary_keep_messages: int,
+    summary_kwargs: Mapping[str, Any],
+) -> FallbackCompaction[Any]:
+    """摘要压缩兜底链：摘要失败（拒发/重试耗尽）时降级零成本滑窗。
+
+    ``TieredCompaction`` 直接调用各 tier 的 ``compact`` 且只按 ``skip_on`` 跳过
+    自身触发器异常；把摘要层显式包进 ``FallbackCompaction`` 后，摘要抛出模型类
+    异常即按链降级到滑窗，不再让整轮研究因摘要失败而炸毁（C-3.1）。
+    """
+
+    return FallbackCompaction(
+        [
+            build_summarizing_compaction(
+                model=None, max_tokens=target_tokens, keep_messages=summary_keep_messages, **summary_kwargs
+            ),
+            SlidingWindowCompaction(receipts=True),
+        ]
+    )
+
+
 def build_leaf_request_capabilities(
     dao: _BoundarySourceReader,
     *,
@@ -550,8 +574,9 @@ def build_leaf_request_capabilities(
        ``PruneToolResults()``；
     2. ``before_model_request``：:class:`ResearchAdmissionGuard`（禁用源零外发 + 窗口
        已知校验）→ 仅当 ``strictest_window`` 已知时挂原生 ``TieredCompaction``
-       （显式整数 ``target_tokens``，杜绝 ``DEFAULT_CONTEXT_WINDOW``）+
-       ``ClampOversizedMessages`` + ``CompactOnRequest``；
+       （显式整数 ``target_tokens``，杜绝 ``DEFAULT_CONTEXT_WINDOW``；摘要层包
+       ``FallbackCompaction``，模型类异常降级零成本滑窗）+
+       ``ClampOversizedMessages`` + ``CompactOnRequest``（同一兜底链）；
     3. ``prepare_model_request`` + ``get_wrapper_model``：原生 ``FileUnderstanding``
        直挂 → :class:`ContextWindowGate`（请求压缩 + 最终载荷终审守窗）；
     4. ``compact_history``：:class:`OverflowCompactionBridge` 委托原生
@@ -633,17 +658,20 @@ def build_leaf_request_capabilities(
                 [
                     DeduplicateFileReads(file_key=_file_read_key),
                     ClearToolResults(),
-                    build_summarizing_compaction(
-                        model=None, max_tokens=target_tokens, keep_messages=summary_keep_messages, **summary_kwargs
+                    _summarizing_fallback_chain(
+                        target_tokens=target_tokens,
+                        summary_keep_messages=summary_keep_messages,
+                        summary_kwargs=summary_kwargs,
                     ),
-                    SlidingWindowCompaction(receipts=True),
                 ],
                 target_tokens=target_tokens,
             ),
             ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
             CompactOnRequest(
-                build_summarizing_compaction(
-                    model=None, max_tokens=target_tokens, keep_messages=summary_keep_messages, **summary_kwargs
+                _summarizing_fallback_chain(
+                    target_tokens=target_tokens,
+                    summary_keep_messages=summary_keep_messages,
+                    summary_kwargs=summary_kwargs,
                 )
             ),
             gate,
