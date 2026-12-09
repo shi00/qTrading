@@ -16,7 +16,7 @@ from pydantic_ai.conversation_store import ConversationEntry, ConversationRecord
 from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from core.agent_types import AgentErrorCode, AgentServiceError, EventFact
+from core.agent_types import AgentErrorCode, AgentServiceError, ConversationBranchOrigin, EventFact
 from data.persistence import conversation_store_adapter as adapter_module
 from data.persistence.daos.agent_dao import AgentDao
 
@@ -299,6 +299,48 @@ def _build(store: _FakeStore) -> Any:
         return store
 
     return _builder
+
+
+class TestReadBranchOrigin:
+    @staticmethod
+    def _connection(row: Any) -> Any:
+        connection = MagicMock()
+        connection.execute = AsyncMock(return_value=MagicMock(first=MagicMock(return_value=row)))
+        return connection
+
+    async def test_returns_origin_for_branch_session(self) -> None:
+        row = MagicMock(
+            parent_session_id="p1",
+            cleaned_at=None,
+            branch_metadata={
+                "source_session_id": "p1",
+                "source_message_id": "m9",
+                "causal_cutoff_message_id": "m8",
+            },
+        )
+
+        origin = await _dao(self._connection(row)).read_branch_origin(user_scope=_SCOPE, session_id="s-branch")
+
+        assert origin == ConversationBranchOrigin(
+            parent_session_id="p1",
+            source_message_id="m9",
+            causal_cutoff_message_id="m8",
+        )
+
+    async def test_returns_none_for_non_branch_or_cleaned_session(self) -> None:
+        non_branch = MagicMock(parent_session_id=None, cleaned_at=None, branch_metadata=None)
+        cleaned = MagicMock(parent_session_id="p1", cleaned_at="2026-12-09T00:00:00Z", branch_metadata={})
+
+        assert await _dao(self._connection(non_branch)).read_branch_origin(user_scope=_SCOPE, session_id="s1") is None
+        assert await _dao(self._connection(cleaned)).read_branch_origin(user_scope=_SCOPE, session_id="s2") is None
+
+    async def test_invalid_branch_metadata_fails_closed(self) -> None:
+        row = MagicMock(parent_session_id="p1", cleaned_at=None, branch_metadata={"source_message_id": "m9"})
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _dao(self._connection(row)).read_branch_origin(user_scope=_SCOPE, session_id="s-branch")
+
+        assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
 
 
 class TestEntryLinks:
