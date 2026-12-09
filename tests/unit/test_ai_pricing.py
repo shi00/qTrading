@@ -9,6 +9,8 @@ from datetime import date
 from typing import cast
 from unittest.mock import patch
 
+import pytest
+
 from services.ai_service.pricing import PRICING_UPDATED, _USD_TO_CNY_RATE, estimate_cost
 from utils.time_utils import get_now
 
@@ -183,3 +185,13 @@ def test_pricing_updated_is_date():
     """价格时效性锚点是已过去的日期。"""
     assert isinstance(PRICING_UPDATED, date)
     assert get_now().date() >= PRICING_UPDATED
+
+
+@pytest.mark.asyncio
+async def test_event_loop_thread_without_litellm_returns_none(monkeypatch):
+    """P0-6：事件循环线程内且 litellm 未加载时不同步导入，直接按不可计价降级（R21）。"""
+    import sys
+
+    monkeypatch.delitem(sys.modules, "litellm", raising=False)
+    assert estimate_cost("openai/gpt-4o", 10, 5) is None
+    assert "litellm" not in sys.modules

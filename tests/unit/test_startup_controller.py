@@ -5,7 +5,7 @@ import asyncio
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
-from app.startup_controller import StartupController, StartupState
+from app.startup_controller import StartupController, StartupState, _should_preheat_litellm
 
 pytestmark = pytest.mark.unit
 
@@ -37,7 +37,11 @@ def controller(state_recorder):
 @pytest.fixture(autouse=True)
 def _mock_thread_pool():
     """Mock ThreadPoolManager.run_async to avoid real thread pool operations."""
-    with patch("utils.thread_pool.ThreadPoolManager") as mock_tpm:
+    with (
+        patch("utils.thread_pool.ThreadPoolManager") as mock_tpm,
+        patch("app.startup_controller._should_preheat_litellm", return_value=False),
+        patch.object(StartupController, "_start_litellm_preheat"),
+    ):
         mock_tpm.return_value.run_async = AsyncMock(return_value=True)
         yield mock_tpm
 
@@ -887,3 +891,106 @@ class TestStartupEmbeddedPgScenario:
 
         assert ctrl.state == StartupState.READY
         assert ctrl.context.embedded_pg_scenario == EmbeddedPgStartupScenario.FIRST_RUN
+
+
+class TestLitellmPreheat:
+    """P0-6：READY 后 litellm 后台预热的判定与失败降级。"""
+
+    def test_should_preheat_skips_local_mode(self, monkeypatch):
+        from utils.config_handler import ConfigHandler
+
+        monkeypatch.setattr(ConfigHandler, "is_ai_local_only_mode", staticmethod(lambda: True))
+        assert _should_preheat_litellm() is False
+
+    def test_should_preheat_true_with_enabled_cloud_connection(self, monkeypatch):
+        from utils.config_handler import ConfigHandler
+
+        monkeypatch.setattr(ConfigHandler, "is_ai_local_only_mode", staticmethod(lambda: False))
+        monkeypatch.setattr(
+            ConfigHandler,
+            "read_model_management_fresh",
+            staticmethod(lambda: {"connections": [{"enabled": True, "adapter_kind": "litellm_chat"}]}),
+        )
+        assert _should_preheat_litellm() is True
+
+    def test_should_preheat_false_for_disabled_or_gguf_connections(self, monkeypatch):
+        from utils.config_handler import ConfigHandler
+
+        monkeypatch.setattr(ConfigHandler, "is_ai_local_only_mode", staticmethod(lambda: False))
+        monkeypatch.setattr(
+            ConfigHandler,
+            "read_model_management_fresh",
+            staticmethod(
+                lambda: {
+                    "connections": [
+                        {"enabled": False, "adapter_kind": "litellm_chat"},
+                        {"enabled": True, "adapter_kind": "gguf_chat"},
+                    ]
+                }
+            ),
+        )
+        assert _should_preheat_litellm() is False
+
+    def test_should_preheat_degrades_on_config_error(self, monkeypatch):
+        from utils.config_handler import ConfigHandler
+
+        def _boom():
+            raise RuntimeError("config unavailable")
+
+        monkeypatch.setattr(ConfigHandler, "is_ai_local_only_mode", staticmethod(lambda: False))
+        monkeypatch.setattr(ConfigHandler, "read_model_management_fresh", staticmethod(_boom))
+        assert _should_preheat_litellm() is False
+
+    @pytest.mark.asyncio
+    async def test_preheat_loads_when_required(self, controller):
+        ctrl, _ = controller
+        with (
+            patch("app.startup_controller._should_preheat_litellm", return_value=True),
+            patch(
+                "services.ai_service._ensure_litellm_loaded_async",
+                new_callable=AsyncMock,
+                return_value=True,
+            ) as mock_load,
+        ):
+            await ctrl._preheat_litellm()
+        mock_load.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_preheat_skips_load_when_not_required(self, controller, _mock_thread_pool):
+        ctrl, _ = controller
+        # 让线程池 mock 真正执行判定函数（否则 mock 恒返回 True 无法覆盖「不预热」分支）。
+        _mock_thread_pool.return_value.run_async = AsyncMock(side_effect=lambda task_type, fn: fn())
+        with (
+            patch("app.startup_controller._should_preheat_litellm", return_value=False),
+            patch(
+                "services.ai_service._ensure_litellm_loaded_async",
+                new_callable=AsyncMock,
+                return_value=True,
+            ) as mock_load,
+        ):
+            await ctrl._preheat_litellm()
+        mock_load.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_preheat_propagates_cancellation(self, controller):
+        ctrl, _ = controller
+        with patch("utils.thread_pool.ThreadPoolManager") as mock_tpm:
+            mock_tpm.return_value.run_async = AsyncMock(side_effect=asyncio.CancelledError())
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await ctrl._preheat_litellm()
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+        assert ctrl.state == StartupState.LOADING
+
+    @pytest.mark.asyncio
+    async def test_preheat_failure_is_non_fatal(self, controller):
+        ctrl, _ = controller
+        with (
+            patch("app.startup_controller._should_preheat_litellm", return_value=True),
+            patch(
+                "services.ai_service._ensure_litellm_loaded_async",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("boom"),
+            ),
+        ):
+            await ctrl._preheat_litellm()
+        assert ctrl.state == StartupState.LOADING

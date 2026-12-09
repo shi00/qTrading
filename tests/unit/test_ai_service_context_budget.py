@@ -220,6 +220,17 @@ class TestCountTokensWithBasis:
         assert verified is True
         mock_tc.assert_called_once_with(model="dashscope/qwen-max", text="hi")
 
+    @pytest.mark.asyncio
+    async def test_event_loop_thread_without_litellm_uses_fallback(self, monkeypatch):
+        """P0-6：事件循环线程内且 litellm 未加载时不冻结 UI，走字符估算降级且不触发 import。"""
+        import sys
+
+        monkeypatch.delitem(sys.modules, "litellm", raising=False)
+        tokens = _estimate_tokens("hello world", "openai/gpt-4o")
+
+        assert tokens > 0
+        assert "litellm" not in sys.modules
+
     def test_unknown_encoder_is_not_verified(self):
         """未知编码器（仅默认分词器兜底）即便计数成功也不得标为已核（R21 / D6-13）。"""
         for model in ("ollama/qwen3:8b", "custom/mystery-xyz"):

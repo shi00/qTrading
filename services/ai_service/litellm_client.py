@@ -355,6 +355,8 @@ def _ensure_litellm_loaded() -> bool:
 
         _lt.suppress_debug_info = True
         _lt.set_verbose = False  # type: ignore[reportPrivateImportUsage]  # LiteLLM private API usage for logging suppression
+        # P0-6：默认 INFO 级将用户消息写入日志（含 prompt 明文，违反脱敏边界）。
+        _lt.turn_off_message_logging = True
         _lt.drop_params = True
         # OSS 检视 A1: litellm 无模块级 set_timeout/max_retries（Python 允许任意赋值
         # 导致死代码静默空转）。重试经 _build_litellm_params 以 per-request num_retries
@@ -378,6 +380,32 @@ def _ensure_litellm_loaded() -> bool:
             _ai.DataSanitizer.sanitize_error(exc),
         )
         return False
+
+
+async def _ensure_litellm_loaded_async() -> bool:
+    """异步惰性加载 litellm（P0-6 / R16）：首次 import 卸载到 CPU 线程池。
+
+    首次 ``import litellm`` 可能耗时十余秒（含 tiktoken / 定价表初始化）；直接在各
+    async 云出口的事件循环线程同步执行会冻结 UI。本包装器把首次加载交给
+    ``ThreadPoolManager`` 的 CPU 池，并用 loop-local 锁保证同循环内只加载一次。
+
+    测试兼容：若 ``_ensure_litellm_loaded`` 被 monkeypatch（50+ 处现存 patch 目标），
+    直接调用该补丁函数，保持既有同步语义与断言，不影响任何存量测试。
+    """
+    _ai: Any = sys.modules["services.ai_service"]
+    if _ai._ensure_litellm_loaded is not _ensure_litellm_loaded:
+        return bool(_ai._ensure_litellm_loaded())
+    if _ai._litellm_import_attempted:
+        return bool(_ai.LITELLM_AVAILABLE)
+
+    from utils.loop_local import get_loop_local
+
+    lock = get_loop_local("litellm_import_lock", asyncio.Lock)
+    async with lock:
+        if _ai._litellm_import_attempted:
+            return bool(_ai.LITELLM_AVAILABLE)
+        await ThreadPoolManager().run_async(TaskType.CPU, _ai._ensure_litellm_loaded)
+        return bool(_ai.LITELLM_AVAILABLE)
 
 
 # === Agent 出口严格出站（检视 M20：禁删参 / 禁隐式重发）===
@@ -1123,7 +1151,7 @@ class LiteLLMClient:
         # 的 patch 目标生效。
         import services.ai_service as _ai
 
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
 
         effective_model = _resolve_effective_model(llm_config, model_override)
@@ -1356,7 +1384,7 @@ class LiteLLMClient:
 
         import services.ai_service as _ai
 
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
 
         remaining = deadline - loop.time()
@@ -1626,7 +1654,7 @@ class LiteLLMClient:
 
         import services.ai_service as _ai
 
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
 
         remaining = deadline - loop.time()
@@ -2266,7 +2294,7 @@ class LiteLLMClient:
             raise ValueError("Cloud LLM not configured. Please set up API Key.")
         if not primary:
             raise AIServiceUnavailableError("No primary LLM provider configured for failover")
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             raise AIServiceUnavailableError("LiteLLM not installed, cloud LLM features disabled")
         # 复用 AIService._setup_client 预加载的跨供应商凭据缓存，避免构造期 hot path
         # 触发同步 keyring 调用（检视 MINOR-3 修复）。
@@ -2700,7 +2728,7 @@ class LiteLLMClient:
         # Any 标注：sys.modules 返回 ModuleType（无已知属性），消除 pyright warning。
         _ai: Any = sys.modules["services.ai_service"]
 
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             return {"success": False, "message": "llm_err_litellm_not_installed"}
 
         # SEC-01：外发知情确认缺失则拒绝（零出站）。

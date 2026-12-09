@@ -18,6 +18,7 @@ from services.ai_service import (
     _check_reasoning_support,
     _check_response_schema_support,
     _check_prompt_caching_support,
+    _ensure_litellm_loaded_async,
     STRATEGY_CONTEXT_MAX_LEN,
     VALID_RECOMMENDATIONS,
     _FREE_TEXT_MAX_LEN,
@@ -4382,3 +4383,45 @@ class TestAnalyzeStockAgentCallIdentity:
 
         assert result["score"] == 60
         assert result["stock_agent_call"] == call.as_metadata()
+
+
+class TestEnsureLitellmLoadedAsync:
+    """P0-6：异步惰性加载包装器（线程池 offload + 既有 patch 兼容）。"""
+
+    @pytest.mark.asyncio
+    async def test_first_import_offloaded_to_cpu_pool(self, monkeypatch):
+        import services.ai_service as ai
+        from utils.thread_pool import TaskType
+
+        async def _fake_run(task_type, fn):
+            assert task_type == TaskType.CPU
+            ai._litellm_import_attempted = True
+            ai.LITELLM_AVAILABLE = True
+            return True
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
+        with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
+            mock_tpm.return_value.run_async = AsyncMock(side_effect=_fake_run)
+            assert await _ensure_litellm_loaded_async() is True
+        mock_tpm.return_value.run_async.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_already_attempted_returns_cached_state(self, monkeypatch):
+        import services.ai_service as ai
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", True)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", True)
+        with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
+            assert await _ensure_litellm_loaded_async() is True
+        mock_tpm.return_value.run_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_honours_monkeypatched_sync_loader(self, monkeypatch):
+        """存量测试以 patch("services.ai_service._ensure_litellm_loaded") 注入，必须保持生效。"""
+        import services.ai_service as ai
+
+        loader = MagicMock(return_value=True)
+        monkeypatch.setattr(ai, "_ensure_litellm_loaded", loader)
+        assert await _ensure_litellm_loaded_async() is True
+        loader.assert_called_once_with()

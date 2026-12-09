@@ -15,6 +15,33 @@ from utils.sanitizers import DataSanitizer
 logger = logging.getLogger(__name__)
 
 
+def _should_preheat_litellm() -> bool:
+    """P0-6：是否预热 litellm——非本地模式且存在已启用云端连接。
+
+    本地模式或全部为 gguf 连接时不预热（避免无谓加载重库）；配置读取失败按
+    「不预热」降级，不阻断启动。
+    """
+    from utils.config_handler import ConfigHandler
+
+    try:
+        if ConfigHandler.is_ai_local_only_mode():
+            return False
+        config = ConfigHandler.read_model_management_fresh()
+    except Exception as e:
+        logger.debug("[Startup] litellm preheat decision skipped, exception_type=%s", type(e).__name__)
+        return False
+    connections = config.get("connections") if isinstance(config, dict) else None
+    if not isinstance(connections, list):
+        return False
+    for connection in connections:
+        if not isinstance(connection, dict) or not connection.get("enabled", True):
+            continue
+        adapter_kind = str(connection.get("adapter_kind", ""))
+        if adapter_kind and not adapter_kind.startswith("gguf"):
+            return True
+    return False
+
+
 class StartupController:
     """
     Startup flow state machine.
@@ -48,6 +75,8 @@ class StartupController:
         # Phase 2A.1 Task 2A.1.9：保存 initialize_services 返回的 fire-and-forget
         # auto probe 任务，供 main.py 注册到 ShutdownCoordinator。
         self._auto_probe_task: asyncio.Task | None = None
+        # P0-6：READY 后的 litellm 后台预热任务（线程池导入，可取消）。
+        self._preheat_task: asyncio.Task | None = None
         # review01-A9: per-session 服务初始化状态（替代 bootstrap 模块级 flag）。
         # StartupController 每次 run(page) 新建实例，此状态天然 per-session 隔离，
         # 避免 Flet Web 多 session 共享进程时模块级 flag 导致"引擎就绪、服务未启动"。
@@ -72,6 +101,37 @@ class StartupController:
     def auto_probe_task(self) -> asyncio.Task | None:
         """Phase 2A.1 Task 2A.1.9：暴露给 main.py 以便注册到 ShutdownCoordinator。"""
         return self._auto_probe_task
+
+    @property
+    def preheat_task(self) -> asyncio.Task | None:
+        """P0-6：暴露给 main.py 以便注册到 ShutdownCoordinator。"""
+        return self._preheat_task
+
+    def _start_litellm_preheat(self) -> None:
+        """READY 后启动后台预热（幂等：已有未完成任务则复用）。"""
+        if self._preheat_task is not None and not self._preheat_task.done():
+            return
+        self._preheat_task = asyncio.create_task(self._preheat_litellm())
+
+    async def _preheat_litellm(self) -> None:
+        """P0-6：线程池导入 litellm，避免首次云端调用时冻结 UI；失败静默降级。"""
+        try:
+            from utils.thread_pool import TaskType, ThreadPoolManager
+
+            should_preheat = await ThreadPoolManager().run_async(TaskType.IO, _should_preheat_litellm)
+            if not should_preheat:
+                return
+            from services.ai_service import _ensure_litellm_loaded_async
+
+            if await _ensure_litellm_loaded_async():
+                logger.info("[Startup] litellm preheated for enabled cloud connections")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.warning(
+                "[Startup] litellm preheat failed (non-fatal): %s",
+                DataSanitizer.sanitize_error(e),
+            )
 
     def _transition(self, new_state: StartupState, **context_kwargs):
         self._state = new_state
@@ -152,6 +212,7 @@ class StartupController:
                     exc_info=True,
                 )
             self._transition(StartupState.READY)
+            self._start_litellm_preheat()
             return
 
         error = result.get("error")

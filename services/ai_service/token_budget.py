@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import sys
 import threading
 import time
 from collections.abc import Mapping
@@ -85,6 +87,22 @@ def _reset_token_estimator() -> None:
         _token_counter_failures.clear()
 
 
+def _in_event_loop_thread_without_litellm() -> bool:
+    """是否处于运行中的事件循环线程且 litellm 尚未加载（P0-6 快速降级判据）。
+
+    该场景直接 ``import litellm`` 会把数秒级导入冻结到 UI 主循环；返回 True 时
+    由调用方走字符估算 / 不可计价降级，真正加载交给异步云出口的线程池路径。
+    非事件循环线程（如 ThreadPoolManager 工作线程）不拦截，允许正常按需导入。
+    """
+    if "litellm" in sys.modules:
+        return False
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def _litellm_token_count(text: str, model: str | None) -> int | None:
     """经 ``litellm.token_counter`` 精确计数；失败返回 ``None`` 并记录该模型的失败时刻。
 
@@ -96,6 +114,8 @@ def _litellm_token_count(text: str, model: str | None) -> int | None:
     """
     from utils.llm_providers import resolve_catalog_model_id
 
+    if _in_event_loop_thread_without_litellm():
+        return None
     resolved_model = resolve_catalog_model_id(model) if model else ""
     key = _normalize_model_key(resolved_model)
     now = time.monotonic()

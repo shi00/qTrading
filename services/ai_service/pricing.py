@@ -22,10 +22,11 @@ litellm 为惰性加载（避免 UI 主循环 import 阻塞，与 ``litellm_clie
 
 from __future__ import annotations
 
-from datetime import date
-
+import asyncio
 import logging
 import math
+import sys
+from datetime import date
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +58,22 @@ def get_usd_to_cny_rate() -> float:
     return _USD_TO_CNY_RATE
 
 
+def _in_event_loop_thread_without_litellm() -> bool:
+    """是否处于运行中的事件循环线程且 litellm 尚未加载（P0-6 快速降级判据）。
+
+    该场景直接 ``import litellm`` 会把数秒级导入冻结到 UI 主循环；返回 True 时
+    直接返回「不可计价」（``None``，R21 不伪装为零成本），真正的加载由异步云出口
+    经线程池完成。
+    """
+    if "litellm" in sys.modules:
+        return False
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
 def estimate_cost(
     effective_model: str,
     input_tokens: int,
@@ -81,6 +98,8 @@ def estimate_cost(
         无。纯函数，非 None 返回时调用方可直接使用。
     """
     if input_tokens < 0 or output_tokens < 0:
+        return None
+    if _in_event_loop_thread_without_litellm():
         return None
 
     # AI-01 §3.1c-review #1 / P0-3：计价键回溯。effective_model 形如 ``<provider>/<model>``
