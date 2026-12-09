@@ -314,6 +314,7 @@ class TestBuildLeafRequestCapabilities:
             "PrepareTools",
             "PruneToolResults",
             "ToolOutputLimits",
+            "ConvertFiles",
             *_RESILIENCE_CAPABILITY_NAMES,
         ]
 
@@ -460,6 +461,7 @@ class TestBuildLeafRequestCapabilities:
             "PrepareTools",
             "PruneToolResults",
             "ToolOutputLimits",
+            "ConvertFiles",
             *_RESILIENCE_CAPABILITY_NAMES,
             "FileUnderstanding",
             "ContextWindowGate",
@@ -488,6 +490,69 @@ class TestBuildLeafRequestCapabilities:
             _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
         )
         assert not any(isinstance(item, Thinking) for item in capabilities)
+
+
+class TestConvertFilesCapability:
+    """ConvertFiles：模型不支持的栅格图片逐请求转码，且排在 FileUnderstanding 之前。"""
+
+    def test_leaf_stack_includes_convert_files(self) -> None:
+        from pydantic_ai.models.test import TestModel
+        from pydantic_ai_harness.convert_files import ConvertFiles
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+
+        assert sum(isinstance(capability, ConvertFiles) for capability in capabilities) == 1
+
+    def test_convert_files_sorts_before_file_understanding(self) -> None:
+        from pydantic_ai.capabilities._ordering import sort_capabilities
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        names = [type(capability).__name__ for capability in sort_capabilities(list(capabilities))]
+
+        # 转换须先于文件理解：可转换的图片不被替换成文本描述。
+        assert names.index("ConvertFiles") < names.index("FileUnderstanding")
+
+    def test_main_turn_stack_includes_convert_files(self) -> None:
+        from pydantic_ai_harness.convert_files import ConvertFiles
+
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+
+        assert sum(isinstance(capability, ConvertFiles) for capability in capabilities) == 1
+
+    def test_converts_unsupported_image_before_model_request(self) -> None:
+        """端到端：只读 PNG 的模型收到 BMP 时，请求携带转换后的 PNG（历史保留原图）。"""
+        import io
+
+        from PIL import Image
+        from pydantic_ai import Agent, BinaryContent
+        from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, UserPromptPart
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+        from pydantic_ai.profiles import ModelProfile
+        from pydantic_ai_harness.convert_files import ConvertFiles
+
+        seen: list[str] = []
+
+        def respond(messages: list[ModelMessage], _info: AgentInfo) -> ModelResponse:
+            part = messages[0].parts[-1]
+            assert isinstance(part, UserPromptPart) and not isinstance(part.content, str)
+            image = part.content[1]
+            assert isinstance(image, BinaryContent)
+            seen.append(image.media_type)
+            return ModelResponse(parts=[TextPart("ok")])
+
+        model = FunctionModel(respond, profile=ModelProfile(supported_image_media_types=frozenset({"image/png"})))
+        agent: Agent[object, str] = Agent(model, capabilities=[ConvertFiles()])
+        buffer = io.BytesIO()
+        Image.new("RGB", (8, 8), "red").save(buffer, format="BMP")
+
+        agent.run_sync(["describe", BinaryContent(buffer.getvalue(), media_type="image/bmp")])
+
+        assert seen == ["image/png"]
 
 
 class TestResolveLeafThinkingPolicy:
