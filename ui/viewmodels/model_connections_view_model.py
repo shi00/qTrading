@@ -45,6 +45,8 @@ from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 
 from core.model_management_types import (
+    CHAT_THINKING_EFFORTS,
+    IMAGE_MIME_TYPES,
     AdapterResponse,
     AttemptContext,
     ConfigurationSaveOutcome,
@@ -119,6 +121,9 @@ _REVISION_FINGERPRINT_FIELDS: Final[tuple[str, ...]] = (
     "adapter_options",
     "context_window",
     "concurrency_limit",
+    "thinking",
+    "supports_image_input",
+    "supports_image_media_types",
 )
 _BILLING_FINGERPRINT_FIELDS: Final[tuple[str, ...]] = (
     "mode",
@@ -159,6 +164,33 @@ def _format_timeout_text(value: Any) -> str:
         return ""
     number = float(value)
     return str(int(number)) if number.is_integer() else str(number)
+
+
+def _format_tristate(value: Any) -> str:
+    """``bool | None`` → 草稿三态文本（``None`` 保持未声明，不伪装为 false）。"""
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    return ""
+
+
+def _format_media_types(value: Any) -> str:
+    """MIME 列表 → 逗号分隔文本（非列表/空 → 空串，R21 不伪装）。"""
+    if not isinstance(value, list | tuple):
+        return ""
+    return ",".join(str(item).strip() for item in value if str(item).strip())
+
+
+def _parse_tristate_text(value: str) -> bool | None:
+    """草稿三态文本 → ``bool | None``；空串/非法保持 ``None``（未声明）。"""
+    return {"true": True, "false": False}.get((value or "").strip().lower())
+
+
+def _parse_media_types_text(value: str) -> list[str] | None:
+    """逗号分隔 MIME 文本 → 列表；空 → ``None``（未声明）。"""
+    parts = [part.strip() for part in (value or "").split(",") if part.strip()]
+    return parts or None
 
 
 # ---------------------------------------------------------------------------
@@ -235,6 +267,12 @@ class ModelConnectionDraft:
     timeout_seconds: str = ""
     concurrency_limit: str = "1"
     context_window: str = ""
+    # 高级能力（P0-5）：空串 = 未声明（R21，不猜默认）；thinking_summary /
+    # supports_image_input 取 "true"/"false" 三态文本，落盘时转 bool | None。
+    thinking_effort: str = ""
+    thinking_summary: str = ""
+    supports_image_input: str = ""
+    supports_image_media_types: str = ""
     # 凭据：编辑时不回显已存凭据；credential_api_key 留空 = 保持，credential_cleared = 显式清除
     credential_ref: str | None = None
     credential_version: str | None = None
@@ -455,6 +493,18 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
     def update_context_window(self, value: str) -> None:
         self._update_draft(context_window=value or "")
 
+    def update_thinking_effort(self, value: str) -> None:
+        self._update_draft(thinking_effort=value or "")
+
+    def update_thinking_summary(self, value: str) -> None:
+        self._update_draft(thinking_summary=value or "")
+
+    def update_supports_image_input(self, value: str) -> None:
+        self._update_draft(supports_image_input=value or "")
+
+    def update_image_media_types(self, value: str) -> None:
+        self._update_draft(supports_image_media_types=value or "")
+
     def update_input_price(self, value: str) -> None:
         self._update_draft(input_price_per_m=value or "")
 
@@ -603,6 +653,8 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
     def _draft_from_raw(self, raw: Mapping[str, Any]) -> ModelConnectionDraft:
         billing = raw.get("billing") or {}
         adapter_options = raw.get("adapter_options") or {}
+        thinking_raw = raw.get("thinking")
+        thinking = thinking_raw if isinstance(thinking_raw, Mapping) else {}
         return ModelConnectionDraft(
             connection_id=str(raw.get("connection_id", "")),
             name=str(raw.get("name", "")),
@@ -618,6 +670,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             encoder_price_per_m=str(billing.get("encoder_price_per_m") or ""),
             context_window=str(raw.get("context_window") or ""),
             concurrency_limit=str(raw.get("concurrency_limit", 1)),
+            thinking_effort=str(thinking.get("effort") or ""),
+            thinking_summary=_format_tristate(thinking.get("summary")),
+            supports_image_input=_format_tristate(raw.get("supports_image_input")),
+            supports_image_media_types=_format_media_types(raw.get("supports_image_media_types")),
             credential_ref=raw.get("credential_ref"),
             credential_version=raw.get("credential_version"),
             credential_api_key="",  # 凭据不回显
@@ -662,6 +718,14 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                     errors.append("model_connection_error_price_required")
             elif not draft.input_price_per_m.strip():
                 errors.append("model_connection_error_price_required")
+        effort = draft.thinking_effort.strip()
+        if effort and effort not in CHAT_THINKING_EFFORTS:
+            errors.append("model_connection_error_thinking_effort_invalid")
+        for mime in (draft.supports_image_media_types or "").split(","):
+            text = mime.strip()
+            if text and text not in IMAGE_MIME_TYPES:
+                errors.append("model_connection_error_image_media_invalid")
+                break
         return tuple(errors)
 
     # ------------------------------------------------------------------
@@ -760,9 +824,26 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             "adapter_options": adapter_options,
             "context_window": self._to_int_or_none(draft.context_window),
             "concurrency_limit": self._to_int_or_none(draft.concurrency_limit) or 1,
+            "thinking": self._thinking_payload(draft),
+            "supports_image_input": _parse_tristate_text(draft.supports_image_input),
+            "supports_image_media_types": _parse_media_types_text(draft.supports_image_media_types),
             "billing": self._billing_payload(draft, raw.get("billing") if same_kind and raw is not None else None),
             "connection_revision": max(1, int(draft.connection_revision or 1)),
         }
+
+    @staticmethod
+    def _thinking_payload(draft: ModelConnectionDraft) -> dict[str, Any] | None:
+        """草稿 → ``thinking``（P0-5）：全空 = ``None``（未声明，不启用 Thinking）。"""
+        effort = draft.thinking_effort.strip()
+        summary = _parse_tristate_text(draft.thinking_summary)
+        if not effort and summary is None:
+            return None
+        payload: dict[str, Any] = {}
+        if effort:
+            payload["effort"] = effort
+        if summary is not None:
+            payload["summary"] = summary
+        return payload
 
     @staticmethod
     def _billing_payload(draft: ModelConnectionDraft, baseline: Mapping[str, Any] | None = None) -> dict[str, Any]:

@@ -43,6 +43,7 @@ from ui.i18n import I18n, get_observable_state
 from ui.testing.anchor import anchored
 from ui.testing.e2e_ids import EIDS
 from ui.theme import AppColors, AppStyles
+from core.model_management_types import CHAT_THINKING_EFFORTS
 from ui.viewmodels.model_connections_view_model import (
     ADAPTER_GGUF_CHAT,
     ADAPTER_GGUF_SENTIMENT,
@@ -82,6 +83,16 @@ KEY_BILLING_USAGE_ONLY = "model_connection_billing_usage_only"
 KEY_BILLING_ESTIMATE_COST = "model_connection_billing_estimate_cost"
 KEY_SECTION_BILLING = "model_connection_section_billing"
 KEY_SECTION_REVIEW = "model_connection_section_review"
+KEY_SECTION_ADVANCED = "model_connection_section_advanced"
+KEY_THINKING_EFFORT = "model_connection_field_thinking_effort"
+KEY_THINKING_SUMMARY = "model_connection_field_thinking_summary"
+KEY_IMAGE_INPUT = "model_connection_field_supports_image_input"
+KEY_IMAGE_TYPES = "model_connection_field_image_media_types"
+KEY_OPTION_UNSET = "model_connection_option_unset"
+KEY_OPTION_ON = "model_connection_option_on"
+KEY_OPTION_OFF = "model_connection_option_off"
+KEY_OPTION_SUPPORTED = "model_connection_option_supported"
+KEY_OPTION_UNSUPPORTED = "model_connection_option_unsupported"
 KEY_BTN_SELECT_FILE = "model_connection_btn_select_file"
 KEY_BTN_SAVE = "model_connection_btn_save"
 KEY_BTN_CLEAR_CREDENTIAL = "model_connection_btn_clear_credential"
@@ -230,6 +241,20 @@ def ModelConnectionForm(
             on_submit=submit_handler,
         )
 
+    def _select_field(
+        label_key: str,
+        value: str,
+        update: Callable[[str], None],
+        options: list[tuple[str, str]],
+    ) -> ft.Dropdown:
+        return ft.Dropdown(
+            label=I18n.get(label_key),
+            value=value,
+            options=[ft.dropdown.Option(key, text) for key, text in options],
+            width=AppStyles.CONTROL_WIDTH_MD,
+            on_select=safe_on_change(lambda e: update(get_control_value(e.control, ft.Dropdown))),
+        )
+
     def _path_row(
         label_key: str,
         value: str,
@@ -328,6 +353,50 @@ def ModelConnectionForm(
             spacing=AppStyles.SPACING_SM,
         ),
     ]
+    if draft.adapter_kind == ADAPTER_LITELLM:
+        # P0-5：高级能力（思考档位 / 图像输入）折叠区；空选项 = 未声明（R21 不猜默认）。
+        connection_group.append(
+            ft.ExpansionTile(
+                title=ft.Text(
+                    I18n.get(KEY_SECTION_ADVANCED),
+                    size=AppStyles.FONT_SIZE_TITLE,
+                    weight=ft.FontWeight.BOLD,
+                    color=AppColors.TEXT_PRIMARY,
+                ),
+                controls=[
+                    _select_field(
+                        KEY_THINKING_EFFORT,
+                        draft.thinking_effort,
+                        vm.update_thinking_effort,
+                        [("", I18n.get(KEY_OPTION_UNSET)), *[(effort, effort) for effort in CHAT_THINKING_EFFORTS]],
+                    ),
+                    _select_field(
+                        KEY_THINKING_SUMMARY,
+                        draft.thinking_summary,
+                        vm.update_thinking_summary,
+                        [
+                            ("", I18n.get(KEY_OPTION_UNSET)),
+                            ("true", I18n.get(KEY_OPTION_ON)),
+                            ("false", I18n.get(KEY_OPTION_OFF)),
+                        ],
+                    ),
+                    _select_field(
+                        KEY_IMAGE_INPUT,
+                        draft.supports_image_input,
+                        vm.update_supports_image_input,
+                        [
+                            ("", I18n.get(KEY_OPTION_UNSET)),
+                            ("true", I18n.get(KEY_OPTION_SUPPORTED)),
+                            ("false", I18n.get(KEY_OPTION_UNSUPPORTED)),
+                        ],
+                    ),
+                    _text_field(KEY_IMAGE_TYPES, draft.supports_image_media_types, vm.update_image_media_types),
+                ],
+                collapsed_text_color=AppColors.TEXT_PRIMARY,
+                text_color=AppColors.PRIMARY,
+                expanded=False,
+            )
+        )
 
     # --- 统计方式分组（计量互斥选项 + 条件单价） ---
     billing_group: list[ft.Control] = [

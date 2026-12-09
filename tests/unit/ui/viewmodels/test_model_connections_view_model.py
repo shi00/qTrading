@@ -2376,6 +2376,99 @@ class TestFormPayloadClosure:
         conn = svc.save_draft.await_args.args[0]["connections"][0]
         assert "timeout" not in conn["adapter_options"]
 
+    async def test_capability_fields_roundtrip(self):
+        """P0-5：思考档位与图像能力字段保存 → 重载草稿 → 再保存保持一致。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_thinking_effort("high")
+        vm.update_thinking_summary("true")
+        vm.update_supports_image_input("true")
+        vm.update_image_media_types("image/png,image/jpeg")
+
+        assert await vm.save() is True
+
+        saved = dict(svc.save_draft.await_args.args[0]["connections"][0])
+        assert saved["thinking"] == {"effort": "high", "summary": True}
+        assert saved["supports_image_input"] is True
+        assert saved["supports_image_media_types"] == ["image/png", "image/jpeg"]
+
+        svc2 = _make_service(_snapshot(connections=(saved,)))
+        vm2 = _make_vm(svc2)
+        await vm2.load()
+        vm2.edit(str(saved["connection_id"]))
+        assert vm2.state.draft.thinking_effort == "high"
+        assert vm2.state.draft.thinking_summary == "true"
+        assert vm2.state.draft.supports_image_input == "true"
+        assert vm2.state.draft.supports_image_media_types == "image/png,image/jpeg"
+
+        assert await vm2.save() is True
+        assert svc2.save_draft.await_args.args[0]["connections"][0]["thinking"] == {"effort": "high", "summary": True}
+
+    async def test_capability_fields_unset_are_none(self):
+        """R21：未声明不伪装——thinking / 图像能力落盘为 None，不填默认值。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+
+        assert await vm.save() is True
+
+        conn = svc.save_draft.await_args.args[0]["connections"][0]
+        assert conn["thinking"] is None
+        assert conn["supports_image_input"] is None
+        assert conn["supports_image_media_types"] is None
+
+    async def test_thinking_change_increments_connection_revision(self):
+        """思考档位属能力指纹：变更连接修订单调 +1。"""
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_thinking_effort("high")
+
+        entry = await vm.draft_connection_entry("op-3")
+
+        assert entry is not None
+        assert entry["connection_id"] == "c1"
+        assert entry["connection_revision"] == 2
+
+    async def test_display_name_only_keeps_connection_revision(self):
+        """仅改显示名不影响指纹（思考字段加入后仍保持既有语义）。"""
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_name("Renamed")
+
+        entry = await vm.draft_connection_entry("op-4")
+
+        assert entry is not None
+        assert entry["name"] == "Renamed"
+        assert entry["connection_revision"] == 1
+
+    async def test_invalid_image_media_type_blocks_save(self):
+        """P0-5：非白名单 MIME 在静态校验拦截，不进入落盘（不静默丢弃）。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_image_media_types("image/webp")
+
+        assert "model_connection_error_image_media_invalid" in vm.validate_draft()
+        assert await vm.save() is False
+        svc.save_draft.assert_not_awaited()
+
     async def test_timeout_clamped_to_min(self):
         """timeout 低于下限 clamp 至 1.0s（负值/零不可执行，落盘即有效值）。"""
         svc = _make_service()

@@ -623,3 +623,56 @@ class TestBillingAmountValidation:
         restored = BillingConfig.model_validate(cfg.model_dump())
         assert restored.input_price_per_m == "12.5"
         assert restored.fx_to_cny == "7.2"
+
+
+class TestModelConnectionCapabilityFields:
+    """P0-5：连接级思考档位与图像能力字段（extra=forbid + 白名单校验）。"""
+
+    @staticmethod
+    def _payload(**overrides):
+        payload = {
+            "connection_id": "c1",
+            "name": "n",
+            "adapter_kind": "litellm_chat",
+            "model": "m",
+            "billing": {"mode": "usage_only", "pricing_unit": "llm_tokens"},
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_defaults_are_none(self):
+        """旧配置无新键仍可加载，且缺省为 None（未声明，R21 不猜默认）。"""
+        cfg = ModelConnectionConfig.model_validate(self._payload())
+        assert cfg.thinking is None
+        assert cfg.supports_image_input is None
+        assert cfg.supports_image_media_types is None
+
+    def test_thinking_and_image_fields_roundtrip(self):
+        cfg = ModelConnectionConfig.model_validate(
+            self._payload(
+                thinking={"effort": "high", "summary": True},
+                supports_image_input=True,
+                supports_image_media_types=["image/png", "image/jpeg"],
+            )
+        )
+        assert cfg.thinking is not None
+        assert cfg.thinking.effort == "high"
+        assert cfg.thinking.summary is True
+        assert cfg.supports_image_input is True
+        assert cfg.supports_image_media_types == ["image/png", "image/jpeg"]
+        assert ModelConnectionConfig.model_validate(cfg.model_dump()) == cfg
+
+    def test_invalid_thinking_effort_rejected(self):
+        with pytest.raises(ValidationError) as exc_info:
+            ModelConnectionConfig.model_validate(self._payload(thinking={"effort": "turbo"}))
+        assert "thinking.effort" in str(exc_info.value)
+
+    def test_thinking_unknown_key_rejected(self):
+        with pytest.raises(ValidationError) as exc_info:
+            ModelConnectionConfig.model_validate(self._payload(thinking={"effort": "high", "budget": 1}))
+        assert "budget" in str(exc_info.value)
+
+    def test_invalid_image_media_type_rejected(self):
+        with pytest.raises(ValidationError) as exc_info:
+            ModelConnectionConfig.model_validate(self._payload(supports_image_media_types=["image/webp"]))
+        assert "supports_image_media_types" in str(exc_info.value)

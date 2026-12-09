@@ -66,6 +66,10 @@ LABEL_DIALOG_PATH = "model_connection_field_dialog_model_path"
 LABEL_ENCODER_PATH = "model_connection_field_encoder_model_path"
 LABEL_HEAD_PATH = "model_connection_field_head_path"
 LABEL_TOKENIZER_PATH = "model_connection_field_tokenizer_path"
+LABEL_THINKING_EFFORT = "model_connection_field_thinking_effort"
+LABEL_THINKING_SUMMARY = "model_connection_field_thinking_summary"
+LABEL_IMAGE_INPUT = "model_connection_field_supports_image_input"
+LABEL_IMAGE_TYPES = "model_connection_field_image_media_types"
 
 _VM_COMMANDS = (
     "update_adapter_kind",
@@ -81,6 +85,10 @@ _VM_COMMANDS = (
     "update_timeout_seconds",
     "update_concurrency_limit",
     "update_context_window",
+    "update_thinking_effort",
+    "update_thinking_summary",
+    "update_supports_image_input",
+    "update_image_media_types",
     "update_input_price",
     "update_output_price",
     "update_encoder_price",
@@ -499,6 +507,25 @@ class TestFieldEvents:
         dialog = _require_text_field(result, LABEL_DIALOG_PATH)
         _invoke(dialog.on_change, _make_event("/models/chat.gguf"))
         vm.update_dialog_model_path.assert_called_once_with("/models/chat.gguf")
+
+    def test_thinking_effort_change_calls_update(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """P0-5：高级折叠区的思考档位下拉可写回 VM（litellm 适配器）。"""
+        vm, _, result, _ = _render_form(editor_step=1)
+        effort = _require_dropdown(result, LABEL_THINKING_EFFORT)
+        _invoke(effort.on_select, _make_event("high"))
+        vm.update_thinking_effort.assert_called_once_with("high")
+
+    def test_image_media_types_change_calls_update(self, mock_i18n_state, mock_app_colors_state) -> None:
+        vm, _, result, _ = _render_form(editor_step=1)
+        media = _require_text_field(result, LABEL_IMAGE_TYPES)
+        _invoke(media.on_change, _make_event("image/png"))
+        vm.update_image_media_types.assert_called_once_with("image/png")
+
+    def test_advanced_fields_hidden_for_gguf(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """高级能力仅对云端 litellm 连接显示（gguf 本地连接不渲染）。"""
+        state = ModelConnectionsState(draft=_draft(adapter_kind=ADAPTER_GGUF_CHAT))
+        _, _, result, _ = _render_form(state, editor_step=1)
+        assert _find_text_field(result, LABEL_IMAGE_TYPES) is None
 
 
 # ============================================================================
