@@ -1449,6 +1449,8 @@
     "llm_err_insufficient_quota": "Insufficient quota, please top up your account",
     "llm_err_unknown": "Connection failed, please check logs for details",
     "llm_err_params_rejected": "Provider rejected the request parameters (HTTP 422); attempt stopped without dropping parameters or resending. Please check model parameters.",
+    "llm_err_bad_request": "Provider rejected the request (HTTP 400). Please check the model name, parameters, and endpoint URL.",
+    "llm_err_invalid_output": "Model output does not match the agreed structure (JSON Schema validation failed); attempt stopped.",
     "llm_context": "Context",
     "llm_provider_deepseek": "DeepSeek",
     "llm_provider_qwen": "Alibaba Qwen",

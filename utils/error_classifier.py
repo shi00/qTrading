@@ -119,6 +119,12 @@ ServiceUnavailableError = None  # type: ignore[misc,assignment]
 LiteLLMInternalServerError = None  # type: ignore[misc,assignment]
 LiteLLMAPIConnectionError = None  # type: ignore[misc,assignment]
 LiteLLMContextWindowExceededError = None  # type: ignore[misc,assignment]
+LiteLLMTimeout = None  # type: ignore[misc,assignment]
+LiteLLMBadGatewayError = None  # type: ignore[misc,assignment]
+LiteLLMUnsupportedParamsError = None  # type: ignore[misc,assignment]
+LiteLLMUnprocessableEntityError = None  # type: ignore[misc,assignment]
+LiteLLMBadRequestError = None  # type: ignore[misc,assignment]
+LiteLLMJSONSchemaValidationError = None  # type: ignore[misc,assignment]
 
 
 def _load_litellm_exceptions() -> bool:
@@ -131,6 +137,8 @@ def _load_litellm_exceptions() -> bool:
     global LiteLLMAuthenticationError, ContentPolicyViolationError, PermissionDeniedError
     global LiteLLMNotFoundError, RateLimitError, ServiceUnavailableError
     global LiteLLMInternalServerError, LiteLLMAPIConnectionError, LiteLLMContextWindowExceededError
+    global LiteLLMTimeout, LiteLLMBadGatewayError, LiteLLMUnsupportedParamsError
+    global LiteLLMUnprocessableEntityError, LiteLLMBadRequestError, LiteLLMJSONSchemaValidationError
     if _LITELLM_IMPORT_ATTEMPTED:
         return _LITELLM_AVAILABLE
     _LITELLM_IMPORT_ATTEMPTED = True
@@ -138,13 +146,19 @@ def _load_litellm_exceptions() -> bool:
         from litellm.exceptions import (  # type: ignore[import-untyped]
             APIConnectionError as LiteLLMAPIConnectionError,
             AuthenticationError as LiteLLMAuthenticationError,
+            BadGatewayError as LiteLLMBadGatewayError,
+            BadRequestError as LiteLLMBadRequestError,
             ContentPolicyViolationError,
             ContextWindowExceededError as LiteLLMContextWindowExceededError,
             InternalServerError as LiteLLMInternalServerError,
+            JSONSchemaValidationError as LiteLLMJSONSchemaValidationError,
             NotFoundError as LiteLLMNotFoundError,
             PermissionDeniedError,
             RateLimitError,
             ServiceUnavailableError,
+            Timeout as LiteLLMTimeout,
+            UnprocessableEntityError as LiteLLMUnprocessableEntityError,
+            UnsupportedParamsError as LiteLLMUnsupportedParamsError,
         )
 
         _LITELLM_AVAILABLE = True
@@ -312,8 +326,32 @@ def classify_error(e: Exception, context: str = "general") -> dict:
                 return {"code": "server_error", "message_key": "llm_err_server", "should_retry": True}
             if LiteLLMInternalServerError is not None and isinstance(e, LiteLLMInternalServerError):
                 return {"code": "server_error", "message_key": "llm_err_server", "should_retry": True}
+            if LiteLLMBadGatewayError is not None and isinstance(e, LiteLLMBadGatewayError):
+                return {"code": "server_error", "message_key": "llm_err_server", "should_retry": True}
+            # P0-4：litellm.Timeout 是 APIConnectionError 子类，须先于连接错误分支命中，
+            # 否则超时被误分类为 network（重试语义虽同为 True，但用户提示失真）。
+            if LiteLLMTimeout is not None and isinstance(e, LiteLLMTimeout):
+                return {"code": "timeout", "message_key": "llm_err_timeout", "should_retry": True}
             if LiteLLMAPIConnectionError is not None and isinstance(e, LiteLLMAPIConnectionError):
                 return {"code": "network", "message_key": "llm_err_network", "should_retry": True}
+            # P0-4：请求参数被拒（非内容拒绝）——子类（UnsupportedParamsError）先于
+            # BadRequestError；均与 AIProviderParamsRejectedError 同源语义（不删参重发）。
+            if LiteLLMJSONSchemaValidationError is not None and isinstance(e, LiteLLMJSONSchemaValidationError):
+                return {"code": "invalid_output", "message_key": "llm_err_invalid_output", "should_retry": False}
+            if LiteLLMUnsupportedParamsError is not None and isinstance(e, LiteLLMUnsupportedParamsError):
+                return {
+                    "code": "provider_params_rejected",
+                    "message_key": "llm_err_params_rejected",
+                    "should_retry": False,
+                }
+            if LiteLLMUnprocessableEntityError is not None and isinstance(e, LiteLLMUnprocessableEntityError):
+                return {
+                    "code": "provider_params_rejected",
+                    "message_key": "llm_err_params_rejected",
+                    "should_retry": False,
+                }
+            if LiteLLMBadRequestError is not None and isinstance(e, LiteLLMBadRequestError):
+                return {"code": "bad_request", "message_key": "llm_err_bad_request", "should_retry": False}
 
         if (_httpx_mod := _load_httpx()) is not None:
             if isinstance(e, _httpx_mod.TimeoutException):

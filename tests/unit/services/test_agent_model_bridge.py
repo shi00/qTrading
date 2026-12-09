@@ -972,6 +972,43 @@ class TestOutcomeMapping:
             await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
         assert not isinstance(excinfo.value, ModelContextWindowExceededError)
 
+    @pytest.mark.asyncio
+    async def test_request_provider_params_rejected_translates_to_feature_unsupported(self):
+        """P0-4：零公开分片的参数拒绝转译为原生 ModelFeatureUnsupportedError（打通 leaf_agent 捕获）。"""
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        executor = _FakeExecutor(_failed_outcome(error_code="provider_params_rejected"))
+        model = _gateway(executor)
+        with pytest.raises(ModelFeatureUnsupportedError) as excinfo:
+            await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert excinfo.value.feature == "provider_params_rejected"
+
+    @pytest.mark.asyncio
+    async def test_request_provider_params_rejected_after_fragments_stays_plain_failure(self):
+        """已公开分片后的参数拒绝不得伪装成可切换整回合（R21）。"""
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        executor = _FakeExecutor(_failed_outcome(error_code="provider_params_rejected", partial_text="半截正文"))
+        model = _gateway(executor)
+        with pytest.raises(UnexpectedModelBehavior) as excinfo:
+            await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert not isinstance(excinfo.value, ModelFeatureUnsupportedError)
+
+    @pytest.mark.asyncio
+    async def test_stream_provider_params_rejected_translates_to_feature_unsupported(self):
+        """P0-4：流式路径同样转译（零公开分片），保证 leaf_agent 捕获闭环。"""
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        executor = _FakeExecutor(_failed_outcome(error_code="provider_params_rejected"))
+        model = _gateway(executor)
+        with pytest.raises(ModelFeatureUnsupportedError) as excinfo:
+            async with model.request_stream(
+                [ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params()
+            ) as streamed:
+                async for _event in streamed:
+                    pass
+        assert excinfo.value.feature == "provider_params_rejected"
+
     def test_model_id_reports_alias_until_actual_model_known(self):
         """§3.1-4：未发生真实回合前只回报绑定别名（不臆造模型）。"""
         model = _gateway(_FakeExecutor())

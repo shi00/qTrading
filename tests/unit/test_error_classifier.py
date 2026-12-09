@@ -194,6 +194,85 @@ class TestClassifyErrorLLMContext:
             pass
 
 
+class TestClassifyErrorLiteLLMHighFrequencyExceptions:
+    """P0-4：补全 6 个高频 litellm 异常的结构化分类（子类分支先于 BadRequestError）。"""
+
+    @staticmethod
+    def _response(status_code: int) -> object:
+        import httpx
+
+        return httpx.Response(status_code, request=httpx.Request("POST", "https://example.test"))
+
+    def test_timeout_maps_to_timeout_not_network(self):
+        """litellm.Timeout 是 APIConnectionError 子类，须先命中 timeout 分支。"""
+        from litellm.exceptions import Timeout
+
+        result = classify_error(Timeout("timed out", model="m", llm_provider="p"), context="llm")
+
+        assert result["code"] == "timeout"
+        assert result["message_key"] == "llm_err_timeout"
+        assert result["should_retry"] is True
+
+    def test_bad_gateway_maps_to_server_error(self):
+        from litellm.exceptions import BadGatewayError
+
+        result = classify_error(
+            BadGatewayError("bad gateway", llm_provider="openai", model="m", response=self._response(502)),
+            context="llm",
+        )
+
+        assert result["code"] == "server_error"
+        assert result["message_key"] == "llm_err_server"
+        assert result["should_retry"] is True
+
+    def test_unsupported_params_maps_to_provider_params_rejected(self):
+        from litellm.exceptions import UnsupportedParamsError
+
+        result = classify_error(
+            UnsupportedParamsError("unsupported param", llm_provider="openai", model="m"), context="llm"
+        )
+
+        assert result["code"] == "provider_params_rejected"
+        assert result["message_key"] == "llm_err_params_rejected"
+        assert result["should_retry"] is False
+
+    def test_unprocessable_entity_maps_to_provider_params_rejected(self):
+        from litellm.exceptions import UnprocessableEntityError
+
+        result = classify_error(
+            UnprocessableEntityError("unprocessable", model="m", llm_provider="openai", response=self._response(422)),
+            context="llm",
+        )
+
+        assert result["code"] == "provider_params_rejected"
+        assert result["message_key"] == "llm_err_params_rejected"
+        assert result["should_retry"] is False
+
+    def test_bad_request_maps_to_bad_request(self):
+        from litellm.exceptions import BadRequestError
+
+        result = classify_error(
+            BadRequestError("bad request", model="m", llm_provider="openai", response=self._response(400)),
+            context="llm",
+        )
+
+        assert result["code"] == "bad_request"
+        assert result["message_key"] == "llm_err_bad_request"
+        assert result["should_retry"] is False
+
+    def test_json_schema_validation_maps_to_invalid_output(self):
+        from litellm.exceptions import JSONSchemaValidationError
+
+        result = classify_error(
+            JSONSchemaValidationError("m", "openai", raw_response="{}", schema="{}"),
+            context="llm",
+        )
+
+        assert result["code"] == "invalid_output"
+        assert result["message_key"] == "llm_err_invalid_output"
+        assert result["should_retry"] is False
+
+
 class TestClassifyErrorStatusCodeBoundary:
     """状态码须按词边界匹配，不得命中 request_id UUID 等长数字串中的数字。
 

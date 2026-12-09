@@ -72,7 +72,7 @@ from core.model_management_types import (
     TextContentPart,
 )
 from pydantic_ai import UnexpectedModelBehavior
-from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError
+from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, ModelFeatureUnsupportedError
 from pydantic_ai.framing import wrap
 from pydantic_ai.messages import (
     BinaryContent,
@@ -105,6 +105,11 @@ BOUND_MODEL_ALIAS: Final[str] = "qtrading:bound"
 #: 上下文超窗稳定错误码（Executor / error_classifier 同源；桥层据此转译为原生
 #: ``ModelContextWindowExceededError`` 触发单次压缩重试，§3.1-6）。
 CONTEXT_WINDOW_EXCEEDED_CODE: Final[str] = "context_window_exceeded"
+
+#: 供应商拒绝请求参数的稳定错误码（Executor / error_classifier 同源）。桥层据此把
+#: 零公开分片的失败转译为原生 ``ModelFeatureUnsupportedError``，打通 leaf_agent 的
+#: ``LEAF_MODEL_FEATURE_UNSUPPORTED`` 捕获（P0-4）；该值同时作为原生异常的 feature。
+PROVIDER_PARAMS_REJECTED_CODE: Final[str] = "provider_params_rejected"
 
 # 流通道有界深度（SQ-02「实际 delta 有界事件」）：生产侧 on_event await 受阻
 # 即对适配器产生背压；消费侧 get 逐事件取出。有界值不承载语义，仅需有限。
@@ -979,6 +984,14 @@ class GatewayStreamedResponse(StreamedResponse):
                     raise ModelContextWindowExceededError(
                         self.model_name, "chat turn rejected: context window exceeded", in_stream=True
                     )
+                # P0-4：供应商拒绝请求参数（零公开分片）→ 原生 ModelFeatureUnsupportedError，
+                # 打通 leaf_agent 的现网捕获（LEAF_MODEL_FEATURE_UNSUPPORTED）。
+                if outcome.partial_text is None and outcome.error_code == PROVIDER_PARAMS_REJECTED_CODE:
+                    raise ModelFeatureUnsupportedError(
+                        self.model_name,
+                        PROVIDER_PARAMS_REJECTED_CODE,
+                        "chat turn rejected: provider params rejected",
+                    )
                 raise UnexpectedModelBehavior(f"chat turn failed: {outcome.error_code}", outcome.partial_text)
         # 截断流（通道干净结束但从未收到 finish 事件）不得当作成功回合：无终止
         # 确认即「未核收尾」，外层结果与账本须按失败收敛（R21，不静默截断）。
@@ -1231,6 +1244,14 @@ class GatewayModel(Model):
         # 不把半截内容伪装成可重试的整回合（R21）。
         if outcome.partial_text is None and outcome.error_code == CONTEXT_WINDOW_EXCEEDED_CODE:
             raise ModelContextWindowExceededError(self.model_name, "chat turn rejected: context window exceeded")
+        # P0-4：供应商拒绝请求参数（零公开分片）→ 原生 ModelFeatureUnsupportedError，
+        # 与超窗转译同范式；leaf_agent 据此映射 LEAF_MODEL_FEATURE_UNSUPPORTED。
+        if outcome.partial_text is None and outcome.error_code == PROVIDER_PARAMS_REJECTED_CODE:
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                PROVIDER_PARAMS_REJECTED_CODE,
+                "chat turn rejected: provider params rejected",
+            )
         # 失败终态（transport failed / 非流路径零公开分片）：如实抛出稳定码，
         # 不伪造响应（R21）；工作流侧经 DBOS 重试语义接续
         raise UnexpectedModelBehavior(f"chat turn failed: {outcome.error_code}", outcome.partial_text)

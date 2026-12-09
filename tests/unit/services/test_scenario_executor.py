@@ -67,6 +67,7 @@ from services.ai_service.scenario_executor import (
     _chat_estimation_payload,
     _classify_adapter_failure,
     _estimate_reservation_amount,
+    _parse_retry_after_seconds,
 )
 from services.ai_service.usage_recorder import _DEFAULT_SETTLE_TIMEOUT_S, ReservationOutcome, UsageRecorder
 from utils.loop_local import get_loop_local
@@ -2296,9 +2297,7 @@ class TestF27BackoffContract:
             pytest.param(9999, 0, 0.0, 1_000_000.0, 60.0, id="cap-malicious-value"),
             pytest.param(60.0, 0, 0.0, 1_000_000.0, 60.0, id="cap-boundary-inclusive"),
             pytest.param("2.5", 0, 0.0, 1_000_000.0, 2.5, id="numeric-string-honored"),
-            pytest.param(
-                "Wed, 21 Oct 2026 07:28:00 GMT", 0, 0.0, 1_000_000.0, 1.0, id="http-date-unverified-falls-back"
-            ),
+            pytest.param("Wed, 21 Oct 2099 07:28:00 GMT", 0, 0.0, 1_000_000.0, 60.0, id="http-date-honored-capped"),
             pytest.param(0, 0, 0.0, 1_000_000.0, 1.0, id="non-positive-falls-back"),
             pytest.param(True, 0, 0.0, 1_000_000.0, 1.0, id="bool-rejected"),
             pytest.param(None, 1, 0.0, 1_000_000.0, 2.0, id="exponential-base-retry-index-1"),
@@ -2315,6 +2314,46 @@ class TestF27BackoffContract:
                 self._err(retry_after), _request(deadline=deadline), lambda: now, retry_index=retry_index
             )
         fake_sleep.assert_awaited_once_with(expected)
+
+    @pytest.mark.asyncio
+    async def test_retry_after_from_real_rate_limit_response_headers(self):
+        """P0-4：真实 litellm RateLimitError 的退避头在 response.headers（retry_after 恒 None）。"""
+        import httpx
+        from litellm.exceptions import RateLimitError
+
+        response = httpx.Response(
+            429,
+            headers={"Retry-After": "12"},
+            request=httpx.Request("POST", "https://example.test"),
+        )
+        err = RateLimitError("rate limited", llm_provider="openai", model="gpt-4o", response=response)
+        executor = _executor(_adapter_ok(), _recorder_mock(), validate=_validator_ok)
+        with patch("services.ai_service.scenario_executor.asyncio.sleep", new=AsyncMock()) as fake_sleep:
+            await executor._backoff(err, _request(deadline=1_000_000.0), lambda: 0.0)
+        fake_sleep.assert_awaited_once_with(12.0)
+
+    @pytest.mark.asyncio
+    async def test_retry_after_from_error_headers_case_insensitive(self):
+        """P0-4：error.headers 兜底且头名大小写无关。"""
+
+        class _HeaderError(Exception):
+            headers = {"RETRY-AFTER": "7"}
+
+        executor = _executor(_adapter_ok(), _recorder_mock(), validate=_validator_ok)
+        with patch("services.ai_service.scenario_executor.asyncio.sleep", new=AsyncMock()) as fake_sleep:
+            await executor._backoff(_HeaderError("429"), _request(deadline=1_000_000.0), lambda: 0.0)
+        fake_sleep.assert_awaited_once_with(7.0)
+
+    def test_parse_retry_after_http_date(self):
+        """P0-4：RFC 7231 HTTP-date 解析为相对当前墙钟的正秒数。"""
+        from datetime import UTC, datetime
+
+        target = datetime(2099, 10, 21, 7, 28, 0, tzinfo=UTC)
+        assert (
+            _parse_retry_after_seconds(target.strftime("%a, %d %b %Y %H:%M:%S GMT"), now_wall=target.timestamp() - 30)
+            == 30.0
+        )
+        assert _parse_retry_after_seconds("Wed, 21 Oct 2099 07:28:00 GMT", now_wall=target.timestamp() + 1) is None
 
 
 class TestF27RoutePolicy:

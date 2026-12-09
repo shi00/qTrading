@@ -1298,6 +1298,8 @@
     "llm_err_insufficient_quota": "账户余额不足，请充值后重试",
     "llm_err_unknown": "连接失败，请查看日志获取详细信息",
     "llm_err_params_rejected": "供应商拒绝了请求参数（HTTP 422），已停止本次尝试（未删参重发），请检查模型参数",
+    "llm_err_bad_request": "供应商拒绝了请求（HTTP 400），请检查模型名称、参数与接口地址",
+    "llm_err_invalid_output": "模型输出结构不符合约定（JSON Schema 校验失败），已停止本次尝试",
     "llm_context": "上下文",
     "llm_provider_deepseek": "DeepSeek",
     "llm_provider_qwen": "通义千问",

@@ -93,10 +93,12 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any, Final, Literal, cast
 
 from core.agent_types import (
@@ -2313,19 +2315,82 @@ def _classify_adapter_failure(error: Exception) -> _AdapterFailureClass:
     return "no_retry_switchable"
 
 
-def _parse_retry_after_seconds(value: Any) -> float | None:
-    """解析适配器异常携带的 Retry-After（秒，F27）：数值与纯数字字符串；其余
-    （bool / 非正数 / HTTP-date 等未核验格式）返回 None——不伪装支持（R21）。"""
+def _parse_retry_after_seconds(value: Any, *, now_wall: float | None = None) -> float | None:
+    """解析适配器异常的 Retry-After（秒，F27 / P0-4）。
+
+    支持：数值、纯数字字符串，以及 RFC 7231 HTTP-date（如
+    ``Wed, 21 Oct 2015 07:28:00 GMT``，换算为相对当前墙钟的正秒数）。
+    ``bool`` / 非正数 / 已过期日期 / 无法解析的格式返回 None——不伪装支持（R21）。
+
+    ``now_wall`` 仅用于确定性单测注入（墙钟秒）；缺省取 ``time.time()``。
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return float(value) if value > 0 else None
     if isinstance(value, str):
-        try:
-            parsed = float(value.strip())
-        except ValueError:
+        text = value.strip()
+        if not text:
             return None
-        return parsed if parsed > 0 else None
+        try:
+            parsed = float(text)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            return parsed if parsed > 0 else None
+        try:
+            target = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if target is None:
+            return None
+        if target.tzinfo is None:  # RFC 7231 缺时区按 UTC 解释
+            target = target.replace(tzinfo=UTC)
+        current = time.time() if now_wall is None else now_wall
+        delta = target.timestamp() - current
+        return delta if delta > 0 else None
+    return None
+
+
+def _header_value(headers: Any, name: str) -> Any:
+    """按头名（大小写无关）读取 headers；httpx.Headers 与普通 dict 均兼容。"""
+    if headers is None:
+        return None
+    try:
+        getter = getattr(headers, "get", None)
+        if callable(getter):
+            value = getter(name)
+            if value is not None:
+                return value
+        items = getattr(headers, "items", None)
+        if callable(items):
+            entries: Any = items()
+            for key, value in entries:
+                if isinstance(key, str) and key.lower() == name:
+                    return value
+    except Exception:  # 升级韧性：第三方 headers 形态异常时按无头处理，不阻断退避
+        return None
+    return None
+
+
+def _extract_retry_after_seconds(error: Exception) -> float | None:
+    """按优先级提取 Retry-After：``error.retry_after`` → ``error.headers`` →
+    ``error.response.headers``（大小写无关，P0-4）。
+
+    实测真实 ``litellm.exceptions.RateLimitError``：``retry_after`` 与 ``headers``
+    恒为 None，退避头仅在 ``error.response.headers["retry-after"]``；旧实现只读
+    ``retry_after`` 导致 429 等待恒失效。
+    """
+    direct = _parse_retry_after_seconds(getattr(error, "retry_after", None))
+    if direct is not None:
+        return direct
+    for headers in (
+        getattr(error, "headers", None),
+        getattr(getattr(error, "response", None), "headers", None),
+    ):
+        parsed = _parse_retry_after_seconds(_header_value(headers, "retry-after"))
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -2344,11 +2409,12 @@ def _backoff_seconds(error: Exception, retry_index: int, *, now: float, deadline
     429 等待失真），尊重至 ``_RETRY_AFTER_CAP_S`` 上限（防恶意 / 畸形大值），最后仍
     clamp 至剩余 deadline。
 
-    Retry-After 仅承诺数值（秒）与纯数字字符串形态（经
-    :func:`_parse_retry_after_seconds`）；HTTP-date 等未核验格式不伪装支持（R21）。
+    Retry-After 经 :func:`_extract_retry_after_seconds` 提取（P0-4）：支持
+    ``error.retry_after`` / ``error.headers`` / ``error.response.headers``（大小写
+    无关）与数值、数字字符串、RFC 7231 HTTP-date 形态。
     """
     base = min(_RETRY_BACKOFF_BASE_S * (2**retry_index), _RETRY_BACKOFF_MAX_S)
-    retry_after = _parse_retry_after_seconds(getattr(error, "retry_after", None))
+    retry_after = _extract_retry_after_seconds(error)
     if retry_after is not None:
         base = max(base, min(retry_after, _RETRY_AFTER_CAP_S))
     remaining = deadline - now
