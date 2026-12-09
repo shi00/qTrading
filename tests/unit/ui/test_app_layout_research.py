@@ -41,6 +41,7 @@ from ui.viewmodels.research_observer_view_model import (
     SessionArtifactView,
     SessionDraftView,
     SessionMessageView,
+    SessionOriginView,
 )
 from ui.views.research_observer_conversation import MessageActionHandlers
 
@@ -1209,6 +1210,22 @@ class TestObservationPanelHonestBranches:
         base.update(overrides)
         return SessionDraftView(**base)
 
+    def _origin(self, **overrides: Any) -> SessionOriginView:
+        base: dict[str, Any] = {
+            "source_module": "screener",
+            "object_kind": "screener_candidate",
+            "object_id": "600519.SH",
+            "object_version": "v1",
+            "display_name": "贵州茅台",
+            "available_at": "2026-11-13",
+            "period": "2026Q3",
+            "availability_state": "ready",
+            "batch_ref": "b-1",
+            "summary_items": (("score", "88"),),
+        }
+        base.update(overrides)
+        return SessionOriginView(**base)
+
     def _tooltips(self, panel: ft.Container) -> list[Any]:
         return [control.tooltip for control in _iter_controls(panel) if isinstance(control, ft.IconButton)]
 
@@ -1372,7 +1389,7 @@ class TestObservationPanelHonestBranches:
     def test_draft_detail_rows_render_body_selection_and_sources(self, monkeypatch) -> None:
         draft = self._draft(archived=True, is_empty=True)
         panel = _render_panel(
-            self._state(session_draft_revision=3, session_draft=draft),
+            self._state(session_draft_revision=3, session_draft=draft, session_origin=self._origin()),
             monkeypatch=monkeypatch,
         )
 
@@ -1386,7 +1403,8 @@ class TestObservationPanelHonestBranches:
         _assert_text_present(panel, "agent_research_draft_customized_fmt")
         _assert_text_present(panel, "agent_research_draft_model_selection_fmt")
         _assert_text_present(panel, "agent_research_draft_send_target_fmt")
-        _assert_text_present(panel, "agent_research_draft_object_context_fmt")
+        _assert_text_present(panel, "agent_research_draft_origin_object")
+        _assert_text_present(panel, "agent_research_draft_origin_summary_fmt")
         _assert_text_present(panel, "agent_research_draft_role_prompt_fmt")
 
         # 非空稿不显示「空稿」提示（is_empty=False 分支）
@@ -1395,6 +1413,21 @@ class TestObservationPanelHonestBranches:
             monkeypatch=monkeypatch,
         )
         self._assert_text_absent(non_empty, "agent_research_draft_empty")
+
+    def test_unreadable_draft_origin_payload_is_not_rendered_as_raw_json(self, monkeypatch) -> None:
+        panel = _render_panel(
+            self._state(
+                session_draft_revision=3,
+                session_draft=self._draft(object_context='{"broken": '),
+                session_origin=None,
+            ),
+            monkeypatch=monkeypatch,
+        )
+
+        _assert_text_present(panel, "agent_research_draft_origin_unavailable")
+        self._assert_text_absent(panel, "agent_research_draft_origin_object")
+        values = [control.value for control in _iter_controls(panel) if isinstance(control, ft.Text)]
+        assert all("broken" not in str(value) for value in values), "原始对象上下文 JSON 不得直接展示"
 
     def test_blank_draft_body_and_absent_selection_are_not_rendered(self, monkeypatch) -> None:
         draft = self._draft(
@@ -1422,7 +1455,7 @@ class TestObservationPanelHonestBranches:
             "agent_research_draft_customized_fmt",
             "agent_research_draft_model_selection_fmt",
             "agent_research_draft_send_target_fmt",
-            "agent_research_draft_object_context_fmt",
+            "agent_research_draft_origin_object",
             "agent_research_draft_role_prompt_fmt",
         ):
             self._assert_text_absent(panel, absent)

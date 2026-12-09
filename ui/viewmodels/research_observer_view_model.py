@@ -26,7 +26,7 @@ import json
 import logging
 import uuid
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from functools import lru_cache
@@ -56,6 +56,7 @@ from core.agent_types import (
     NON_RECOVERABLE_DISPLAY_STATES,
     PAUSABLE_DISPLAY_STATES,
     PendingAnswerFact,
+    PlanItemSnapshot,
     PendingAnswerPage,
     RESUMABLE_DISPLAY_STATES,
     RETRYABLE_EXECUTION_DISPLAY_STATES,
@@ -89,6 +90,42 @@ if TYPE_CHECKING:
     from services.agent_service.main_turn import MainTurnIntakeResult, PlanReference
     from services.agent_service.model import StreamedTextFragment
     from services.agent_service.session_model import SessionModelStore
+
+
+def _split_plan_depends(text: str) -> tuple[str, ...]:
+    """计划依赖输入（中英文逗号分隔）→ 去重保序的步骤 id（空项忽略）。"""
+
+    parts = text.replace("，", ",").split(",")
+    seen: list[str] = []
+    for part in parts:
+        value = part.strip()
+        if value and value not in seen:
+            seen.append(value)
+    return tuple(seen)
+
+
+def _plan_depends_has_cycle(graph: Mapping[str, tuple[str, ...]]) -> bool:
+    """步骤依赖图是否存在环（Kahn 拓扑；未知依赖忽略，交由未知依赖检查先行拒绝）。"""
+
+    indegree = {node: 0 for node in graph}
+    children: dict[str, list[str]] = {node: [] for node in graph}
+    for node, depends_on in graph.items():
+        for dep in depends_on:
+            if dep not in graph:
+                continue
+            indegree[node] += 1
+            children[dep].append(node)
+    ready = [node for node, degree in indegree.items() if degree == 0]
+    visited = 0
+    while ready:
+        node = ready.pop()
+        visited += 1
+        for child in children[node]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                ready.append(child)
+    return visited != len(graph)
+
 
 #: 桌面单用户域（与 app.agent_wiring 的默认 user_scope 保持一致；UI 层不 import app）。
 LOCAL_DESKTOP_USER_SCOPE = "local-desktop"
@@ -314,6 +351,8 @@ class MainTurnIntakePort(Protocol):
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
+        compact: bool = False,
+        compact_focus: str | None = None,
     ) -> MainTurnIntakeResult: ...
 
     async def start_plan(
@@ -509,6 +548,8 @@ class ExecutionNodeView:
     current_round_id: str | None = None
     revision: int = 0
     dispatch_closed: bool = False
+    #: 树内 1-based 展示序号（按展开顺序编号；0 表示未编号，视图不带序号）。
+    step_index: int = 0
 
 
 @dataclass(frozen=True)
@@ -627,6 +668,19 @@ class PlanStepView:
     step_id: str
     content: str
     depends_on: tuple[str, ...]
+    #: 保存内联编辑时原样回传的执行态字段（读投影不展示，但不得被编辑抹掉）。
+    status: str = "pending"
+    active_form: str = ""
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PlanEditStepView:
+    """计划内联编辑行（视图输入；保存前不落库）。"""
+
+    step_id: str
+    content: str
+    depends_text: str
 
 
 @dataclass(frozen=True)
@@ -879,7 +933,11 @@ class BudgetEstimate:
 
 @dataclass(frozen=True)
 class CostUsageView:
-    """费用只读投影（本轮/累计）：已知、未计价、预留中、未知、读取失败分列。"""
+    """费用只读投影（本轮/累计）：已知、未计价、预留中、未知、读取失败分列。
+
+    ``total_duration_ms`` / ``unmeasured_duration_attempts`` 为账本 attempt 耗时
+    合计与未测量计数（缺失为 None/0，不填伪值）；仅未测量为 0 时合计可作总等待。
+    """
 
     state: str
     state_key: str
@@ -888,6 +946,8 @@ class CostUsageView:
     unpriced_attempts: int | None
     truncated: bool
     read_error: str | None
+    total_duration_ms: int | None = None
+    unmeasured_duration_attempts: int = 0
 
 
 @dataclass(frozen=True)
@@ -1071,6 +1131,9 @@ class ResearchObserverState:
     composer_mode: str = DEFAULT_COMPOSER_MODE
     composer_pending: bool = False
     composer_error_key: str | None = None
+    #: B-3 一键整理上下文：仅对本轮发送生效（成功后清空，不驻留到下一轮）。
+    composer_compact_next: bool = False
+    composer_compact_focus: str = ""
     #: 草稿一键发送：已载入发送区的冻结资料引用与稿版（发送时原序写入 manifest）。
     composer_source_refs: tuple[SourceVersionRef, ...] = ()
     composer_source_draft_revision: int | None = None
@@ -1095,6 +1158,14 @@ class ResearchObserverState:
     plan_reference: tuple[str, int] | None = None
     plan_pending: bool = False
     plan_error_key: str | None = None
+    #: 计划内联编辑（用户增删改后 CAS 保存；不改已派发计划图）。
+    plan_editing: bool = False
+    plan_edit_steps: tuple[PlanEditStepView, ...] = ()
+    #: 进入编辑时的计划引用快照；保存前若预览被并发刷新替换即拒绝写入（不覆盖新计划）。
+    plan_edit_base: tuple[str, int] | None = None
+    plan_save_pending: bool = False
+    plan_edit_error_key: str | None = None
+    plan_edit_error_code: str | None = None
     #: 会话列表与元数据动作（W-14）：列表只读投影 + 动作在途/错误 + 新建/改名输入态。
     sessions: tuple[SessionListItemView, ...] = ()
     sessions_loading: bool = False
@@ -1464,6 +1535,8 @@ COMPOSER_FIELDS: frozenset[str] = BASE_FIELDS | frozenset(
         "composer_mode",
         "composer_pending",
         "composer_error_key",
+        "composer_compact_next",
+        "composer_compact_focus",
         "composer_source_refs",
         "composer_source_draft_revision",
         "preflight_pending",
@@ -2179,6 +2252,7 @@ def _flatten_executions(
                 current_round_id=getattr(execution, "current_round_id", None),
                 revision=int(getattr(execution, "revision", 0) or 0),
                 dispatch_closed=bool(getattr(execution, "dispatch_closed", False)),
+                step_index=len(nodes) + 1,
             )
         )
         if execution.execution_id in collapsed:
@@ -2441,6 +2515,8 @@ def cost_state_view(
     unpriced_attempts: int | None = None,
     truncated: bool = False,
     read_error: str | None = None,
+    total_duration_ms: int | None = None,
+    unmeasured_duration_attempts: int = 0,
 ) -> CostUsageView:
     """费用状态 → 只读视图（未知/未计价不提升为已知金额）。"""
 
@@ -2452,6 +2528,8 @@ def cost_state_view(
         unpriced_attempts=unpriced_attempts,
         truncated=truncated,
         read_error=read_error,
+        total_duration_ms=total_duration_ms,
+        unmeasured_duration_attempts=unmeasured_duration_attempts,
     )
 
 
@@ -2459,6 +2537,18 @@ def unavailable_cost_view(error_key: str | None = None) -> CostUsageView:
     """费用读取面不可用/失败（不显示 0，不冒充已结算）。"""
 
     return cost_state_view("failed" if error_key else "unknown", read_error=error_key)
+
+
+def _projection_duration_fields(projection: Any) -> tuple[int | None, int]:
+    """账本投影 → (耗时合计, 未测量数)；非法/缺失读数按未知处理（R21）。"""
+
+    total = getattr(projection, "total_duration_ms", None)
+    valid_total = total if isinstance(total, int) and not isinstance(total, bool) and total >= 0 else None
+    unmeasured = getattr(projection, "unmeasured_duration_attempts", 0)
+    valid_unmeasured = (
+        unmeasured if isinstance(unmeasured, int) and not isinstance(unmeasured, bool) and unmeasured >= 0 else 0
+    )
+    return valid_total, valid_unmeasured
 
 
 def _parse_wire_moment(value: object) -> datetime | None:
@@ -4384,6 +4474,13 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
                 "last_dispatch_reason": None,
                 "plan_steps": (),
                 "plan_reference": None,
+                # 换会话不得残留上一会话的计划编辑态（否则保存会写旧执行的计划）。
+                "plan_editing": False,
+                "plan_edit_base": None,
+                "plan_edit_steps": (),
+                "plan_save_pending": False,
+                "plan_edit_error_key": None,
+                "plan_edit_error_code": None,
                 "plan_error_key": None,
                 "control_result": None,
                 "control_pending_execution_id": None,
@@ -4953,6 +5050,9 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         if not self._usage_write_is_current(ticket, origin_session_id):
             return
         values = derive_duration_values(snapshot)
+        if round_view.total_duration_ms is not None and round_view.unmeasured_duration_attempts == 0:
+            # 账本 attempt 耗时合计完整时才作为模型等待；部分合计保持未知（R21）。
+            values["model_wait"] = round_view.total_duration_ms
         self._set_state(
             usage_round=round_view,
             usage_cumulative=cumulative,
@@ -4989,7 +5089,13 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         if cost_state == "known" and not ledger_refs:
             # 账本无引用且模型调用计数为 0：确实零费用（已知零，与未知可区分）。
             if attempt_count == 0:
-                return cost_state_view("known", known_cny=Decimal("0"), reserved_cny=Decimal("0"))
+                return cost_state_view(
+                    "known",
+                    known_cny=Decimal("0"),
+                    reserved_cny=Decimal("0"),
+                    total_duration_ms=0,
+                    unmeasured_duration_attempts=0,
+                )
             return cost_state_view("unknown")
         if cost_state in ("unpriced", "reserved", "unknown"):
             return cost_state_view(cast(str, cost_state))
@@ -5008,22 +5114,43 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             return unavailable_cost_view(self._error_code(e))
         if getattr(projection, "read_state", None) != "ok":
             return unavailable_cost_view(getattr(projection, "read_error", None) or "read_failed")
+        total_duration_ms, unmeasured_duration_attempts = _projection_duration_fields(projection)
         known = _decimal_amount(getattr(projection, "known_cny", None))
         unpriced = getattr(projection, "unpriced_attempts", None)
+        # 账本实读覆盖与执行计数交叉校验：缺口既无费用也无时长读数，必须计入
+        # 未计价/未测量（R21），不得把部分 attempt 的合计冒充完整。
+        observed = getattr(projection, "observed_attempt_count", None)
+        missing_attempts = 0
+        if isinstance(attempt_count, int) and attempt_count > 0:
+            coverage = observed if isinstance(observed, int) else 0
+            missing_attempts = max(0, attempt_count - coverage)
+        unpriced_effective: int | None = unpriced if isinstance(unpriced, int) else None
+        if missing_attempts:
+            unpriced_effective = (unpriced_effective or 0) + missing_attempts
+            unmeasured_duration_attempts += missing_attempts
         if known is None:
-            return cost_state_view("unknown", unpriced_attempts=unpriced if isinstance(unpriced, int) else None)
-        if isinstance(unpriced, int) and unpriced > 0:
+            return cost_state_view(
+                "unknown",
+                unpriced_attempts=unpriced_effective,
+                total_duration_ms=total_duration_ms,
+                unmeasured_duration_attempts=unmeasured_duration_attempts,
+            )
+        if isinstance(unpriced_effective, int) and unpriced_effective > 0:
             return cost_state_view(
                 "partial",
                 known_cny=known,
                 reserved_cny=_decimal_amount(getattr(projection, "reserved_cny", None)),
-                unpriced_attempts=unpriced,
+                unpriced_attempts=unpriced_effective,
+                total_duration_ms=total_duration_ms,
+                unmeasured_duration_attempts=unmeasured_duration_attempts,
             )
         return cost_state_view(
             "known",
             known_cny=known,
             reserved_cny=_decimal_amount(getattr(projection, "reserved_cny", None)),
-            unpriced_attempts=unpriced if isinstance(unpriced, int) else None,
+            unpriced_attempts=unpriced_effective,
+            total_duration_ms=total_duration_ms,
+            unmeasured_duration_attempts=unmeasured_duration_attempts,
         )
 
     async def _project_cumulative_cost(
@@ -5125,13 +5252,182 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             self._set_state(plan_pending=False, plan_error_key=self._error_code(e))
             return
         steps = tuple(
-            PlanStepView(step_id=item.id, content=item.content, depends_on=tuple(item.depends_on))
+            PlanStepView(
+                step_id=item.id,
+                content=item.content,
+                depends_on=tuple(item.depends_on),
+                status=getattr(item, "status", "pending"),
+                active_form=getattr(item, "active_form", ""),
+                parent_id=getattr(item, "parent_id", None),
+            )
             for item in proposal.items
         )
         self._set_state(
             plan_pending=False,
             plan_steps=steps,
             plan_reference=(execution_id, plan_revision),
+        )
+
+    # -- 计划内联编辑（B-3：用户增删改后 CAS 保存，不推进/不改已派发计划图） --
+
+    def begin_plan_edit(self) -> None:
+        """进入计划编辑：以当前预览为初值（无计划/读取中不改写编辑态）。"""
+
+        if not self._state.plan_steps or self._state.plan_pending:
+            return
+        self._set_state(
+            plan_editing=True,
+            plan_edit_base=self._state.plan_reference,
+            plan_edit_steps=tuple(
+                PlanEditStepView(
+                    step_id=step.step_id,
+                    content=step.content,
+                    depends_text=", ".join(step.depends_on),
+                )
+                for step in self._state.plan_steps
+            ),
+            plan_edit_error_key=None,
+            plan_edit_error_code=None,
+        )
+
+    def update_plan_edit_step(self, index: int, *, content: str | None = None, depends_text: str | None = None) -> None:
+        """更新编辑行正文/依赖文本（越界索引忽略，不抛 UI 异常）。"""
+
+        steps = list(self._state.plan_edit_steps)
+        if not 0 <= index < len(steps):
+            return
+        step = steps[index]
+        steps[index] = replace(
+            step,
+            content=step.content if content is None else content,
+            depends_text=step.depends_text if depends_text is None else depends_text,
+        )
+        self._set_state(plan_edit_steps=tuple(steps))
+
+    def add_plan_edit_step(self) -> None:
+        """追加空白步骤（生成不以 ``ui-step-`` 冲突的稳定 id）。"""
+
+        if not self._state.plan_editing:
+            return
+        existing = {step.step_id for step in self._state.plan_edit_steps}
+        index = 1
+        while f"ui-step-{index}" in existing:
+            index += 1
+        self._set_state(
+            plan_edit_steps=(
+                *self._state.plan_edit_steps,
+                PlanEditStepView(step_id=f"ui-step-{index}", content="", depends_text=""),
+            )
+        )
+
+    def remove_plan_edit_step(self, index: int) -> None:
+        """删除编辑行并同步清理其它行对该步骤的依赖（避免保存时才报未知依赖）。"""
+
+        steps = list(self._state.plan_edit_steps)
+        if not 0 <= index < len(steps):
+            return
+        removed = steps[index].step_id
+        del steps[index]
+        cleaned = tuple(
+            replace(
+                step,
+                depends_text=", ".join(dep for dep in _split_plan_depends(step.depends_text) if dep != removed),
+            )
+            for step in steps
+        )
+        self._set_state(plan_edit_steps=cleaned)
+
+    def cancel_plan_edit(self) -> None:
+        """放弃本次编辑（不回写预览）。"""
+
+        self._set_state(
+            plan_editing=False,
+            plan_edit_base=None,
+            plan_edit_steps=(),
+            plan_edit_error_key=None,
+            plan_edit_error_code=None,
+        )
+
+    async def save_plan_edit(self) -> None:
+        """CAS 保存编辑后的计划版：空正文/未知依赖本地拒绝，冲突如实报码。"""
+
+        if not self._state.plan_editing or self._state.plan_save_pending:
+            return
+        reference = self._state.plan_reference
+        service = self._service
+        writer = getattr(service, "save_plan_items", None) if service is not None else None
+        if reference is None or not callable(writer):
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_unavailable")
+            return
+        # 基线快照：编辑期间预览被并发刷新替换时拒绝保存，避免以旧内容覆盖新计划。
+        base = self._state.plan_edit_base
+        if base is None or reference != base:
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_stale")
+            return
+        steps = self._state.plan_edit_steps
+        if not steps or any(not step.content.strip() for step in steps):
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_empty")
+            return
+        known_ids = {step.step_id for step in steps}
+        previous = {step.step_id: step for step in self._state.plan_steps}
+        graph: dict[str, tuple[str, ...]] = {}
+        items: list[PlanItemSnapshot] = []
+        for step in steps:
+            depends_on = _split_plan_depends(step.depends_text)
+            if any(dep not in known_ids or dep == step.step_id for dep in depends_on):
+                self._set_state(plan_edit_error_key="agent_research_plan_edit_dep_unknown")
+                return
+            graph[step.step_id] = depends_on
+            origin = previous.get(step.step_id)
+            items.append(
+                PlanItemSnapshot(
+                    id=step.step_id,
+                    content=step.content,
+                    status=origin.status if origin is not None else "pending",
+                    active_form=origin.active_form if origin is not None else "",
+                    parent_id=origin.parent_id if origin is not None else None,
+                    depends_on=depends_on,
+                )
+            )
+        if _plan_depends_has_cycle(graph):
+            self._set_state(plan_edit_error_key="agent_research_plan_edit_cycle")
+            return
+        save_items = cast(Callable[..., Awaitable[Any]], writer)
+        self._track_inflight_cancellable()
+        self._set_state(plan_save_pending=True, plan_edit_error_key=None, plan_edit_error_code=None)
+        try:
+            proposal = await save_items(
+                user_scope=self._user_scope,
+                execution_id=reference[0],
+                expected_revision=reference[1],
+                items=tuple(items),
+            )
+        except asyncio.CancelledError:
+            self._set_state(plan_save_pending=False)
+            raise
+        except Exception as e:
+            self._set_state(plan_save_pending=False, plan_edit_error_code=self._error_code(e))
+            return
+        revision = int(getattr(proposal, "plan_revision", reference[1]) or reference[1])
+        steps_view = tuple(
+            PlanStepView(
+                step_id=item.id,
+                content=item.content,
+                depends_on=tuple(item.depends_on),
+                status=getattr(item, "status", "pending"),
+                active_form=getattr(item, "active_form", ""),
+                parent_id=getattr(item, "parent_id", None),
+            )
+            for item in proposal.items
+        )
+        self._set_state(
+            plan_save_pending=False,
+            plan_editing=False,
+            plan_edit_base=None,
+            plan_edit_steps=(),
+            plan_steps=steps_view,
+            plan_reference=(reference[0], revision),
+            plan_error_key=None,
         )
 
     @staticmethod

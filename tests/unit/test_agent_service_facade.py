@@ -42,6 +42,7 @@ from core.agent_types import (
     LeafQuestionSpec,
     Mode,
     PendingAnswerPage,
+    PlanItemSnapshot,
     Purpose,
     ReadMarkCommand,
     ResearchSnapshot,
@@ -407,6 +408,25 @@ class _FakeDao:
             raise self.error
         return self.delivered_receipt
 
+    async def save_plan_proposal(
+        self, *, user_scope: str, execution_id: str, expected_revision: int, items: Any
+    ) -> Any:
+        self.calls.append(
+            (
+                "save_plan_proposal",
+                (),
+                {
+                    "user_scope": user_scope,
+                    "execution_id": execution_id,
+                    "expected_revision": expected_revision,
+                    "items": items,
+                },
+            )
+        )
+        if self.error is not None:
+            raise self.error
+        return SimpleNamespace(items=tuple(items), plan_revision=expected_revision + 1)
+
     async def consume_answer(self, request: Any) -> Any:
         self.calls.append(("consume_answer", (request,), {}))
         if self.consume_error is not None:
@@ -418,6 +438,48 @@ class _FakeDao:
 
 def _service(fake: _FakeDao) -> AgentService:
     return AgentService(cast(AgentDao, fake))
+
+
+class TestPlanEditing:
+    @pytest.mark.asyncio
+    async def test_save_plan_items_delegates_with_cas_revision(self) -> None:
+        fake = _FakeDao()
+        item = PlanItemSnapshot(
+            id="step-1",
+            content="分析银行股",
+            status="pending",
+            active_form="",
+            parent_id=None,
+            depends_on=(),
+        )
+
+        proposal = await _service(fake).save_plan_items(
+            user_scope="u1", execution_id="exec-1", expected_revision=3, items=(item,)
+        )
+
+        assert proposal.plan_revision == 4
+        assert fake.calls == [
+            (
+                "save_plan_proposal",
+                (),
+                {
+                    "user_scope": "u1",
+                    "execution_id": "exec-1",
+                    "expected_revision": 3,
+                    "items": (item,),
+                },
+            )
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("revision", [0, -1, True, "1"])
+    async def test_save_plan_items_rejects_invalid_revision(self, revision: Any) -> None:
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _service(_FakeDao()).save_plan_items(
+                user_scope="u1", execution_id="exec-1", expected_revision=revision, items=()
+            )
+
+        assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
 
 
 class TestReadDelegation:

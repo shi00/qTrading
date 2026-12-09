@@ -34,6 +34,7 @@ from ui.viewmodels.research_observer_view_model import (
     ModelConnectionOption,
     PendingAnswerView,
     PendingDecision,
+    PlanEditStepView,
     PlanStepView,
     ProgressSummaryView,
     ResearchObserverState,
@@ -47,6 +48,7 @@ from ui.viewmodels.research_observer_view_model import (
 from ui.views.research_observer_artifacts import build_comparison_entry
 from ui.views.research_observer_composer import (
     build_answer_preview as _build_answer_preview,
+    PlanEditHandlers,
     build_compaction_notice,
     build_composer as _build_composer,
     build_composer_dock,
@@ -70,6 +72,10 @@ pytestmark = pytest.mark.unit
 
 
 def _noop_text(_value: str) -> None:
+    return None
+
+
+async def _async_noop() -> None:
     return None
 
 
@@ -205,6 +211,71 @@ def test_plan_preview_lists_steps_and_start_button_only_with_reference() -> None
         isinstance(row, ft.Row) and any(isinstance(c, ft.FilledButton) for c in row.controls)
         for row in control.content.controls
     )
+
+
+def test_plan_edit_renders_fields_and_hides_start_button() -> None:
+    state = ResearchObserverState(
+        available=True,
+        composer_available=True,
+        plan_steps=(PlanStepView("s1", "步骤一", ()),),
+        plan_reference=("execution-0", 1),
+        plan_editing=True,
+        plan_edit_steps=(PlanEditStepView("s1", "步骤一", ""),),
+        plan_edit_error_key="agent_research_plan_edit_empty",
+    )
+    calls: list[tuple[str, object]] = []
+    handlers = PlanEditHandlers(
+        on_begin_edit=lambda: calls.append(("begin", None)),
+        on_content_change=lambda index, text: calls.append(("content", (index, text))),
+        on_depends_change=lambda index, text: calls.append(("depends", (index, text))),
+        on_add_step=lambda: calls.append(("add", None)),
+        on_remove_step=lambda index: calls.append(("remove", index)),
+        on_save=_async_noop,
+        on_cancel=lambda: calls.append(("cancel", None)),
+    )
+
+    control = _build_plan_preview(state, on_start_plan=_noop, edit_handlers=handlers)
+
+    assert isinstance(control, ft.Container)
+    texts = [child.value for child in _walk(control) if isinstance(child, ft.Text)]
+    fields = [child.value for child in _walk(control) if isinstance(child, ft.TextField)]
+    assert "步骤一" in fields
+    assert I18n.get("agent_research_plan_edit_empty") in texts
+    assert I18n.get("agent_research_start_plan") not in texts, "编辑中不得启动旧计划"
+    assert I18n.get("agent_research_plan_edit_add") in texts
+
+    save = next(
+        button
+        for button in _walk(control)
+        if isinstance(button, ft.FilledButton)
+        and getattr(button.content, "value", None) == I18n.get("agent_research_plan_edit_save")
+    )
+    assert save.disabled is False
+
+
+def test_plan_preview_offers_begin_edit_with_handlers() -> None:
+    state = ResearchObserverState(
+        available=True,
+        plan_steps=(PlanStepView("s1", "步骤一", ()),),
+        plan_reference=("execution-0", 1),
+    )
+    calls: list[str] = []
+    handlers = PlanEditHandlers(
+        on_begin_edit=lambda: calls.append("begin"),
+        on_content_change=lambda _index, _text: None,
+        on_depends_change=lambda _index, _text: None,
+        on_add_step=lambda: None,
+        on_remove_step=lambda _index: None,
+        on_save=_async_noop,
+        on_cancel=lambda: None,
+    )
+
+    control = _build_plan_preview(state, on_start_plan=_noop, edit_handlers=handlers)
+
+    assert isinstance(control, ft.Container)
+    labels = [child.value for child in _walk(control) if isinstance(child, ft.Text)]
+    assert I18n.get("agent_research_plan_edit_begin") in labels
+    assert I18n.get("agent_research_start_plan") in labels
 
 
 def test_body_keeps_composer_visible_without_session() -> None:
@@ -1519,6 +1590,50 @@ def test_execution_row_with_children_exposes_expand_toggle() -> None:
     assert toggle.icon == ft.Icons.EXPAND_LESS
 
 
+def test_execution_row_uses_human_title_and_localized_state() -> None:
+    state = ResearchObserverState(
+        available=True,
+        execution_nodes=(
+            ExecutionNodeView(
+                execution_id="e-uuid-leaf",
+                parent_execution_id=None,
+                display_state="running",
+                goal_coverage="partial",
+                model_attempt_count=1,
+                tool_call_count=0,
+                active_ms=10,
+                depth=0,
+                has_children=False,
+                execution_kind="leaf",
+                step_index=2,
+            ),
+        ),
+    )
+
+    rows = build_execution_section(
+        state,
+        on_toggle_execution=lambda _execution_id: None,
+        on_select_execution=lambda _execution_id: None,
+    )
+    texts = _control_texts(rows)
+    title = I18n.get("agent_research_execution_node_leaf_fmt").format(index=2)
+
+    assert title in texts, "子任务标题须可读（步骤序号 + 类别），不得直出 UUID"
+    assert (
+        I18n.get("agent_research_execution_progress_fmt").format(
+            state=I18n.get("agent_research_exec_state_running"),
+            models=1,
+            tools=0,
+            active_ms=10,
+            coverage="partial",
+        )
+        in texts
+    ), "展示状态须本地化，不得直出运行期状态码"
+    assert all("e-uuid-leaf" not in text for text in texts), "原始执行 UUID 不得作为可见文案"
+    title_controls = [control for control in _walk(rows) if isinstance(control, ft.Text) and control.value == title]
+    assert title_controls and title_controls[0].tooltip == "e-uuid-leaf", "UUID 仅作悬浮提示保留"
+
+
 def _build_three_segment_body() -> ft.Column:
     state = ResearchObserverState(available=True, composer_available=True, session_id="s1")
     return _build_body(
@@ -1668,7 +1783,11 @@ def test_composer_dock_renders_deep_review_toggle_and_binds_command() -> None:
         options_expanded=True,
     )
 
-    checkbox = next(item for item in _walk(control) if isinstance(item, ft.Checkbox))
+    checkbox = next(
+        item
+        for item in _walk(control)
+        if isinstance(item, ft.Checkbox) and item.key == "agent_research_deep_review_toggle"
+    )
     assert checkbox.key == "agent_research_deep_review_toggle"
     assert checkbox.value is False
     assert checkbox.label == I18n.get("agent_research_deep_review_toggle")

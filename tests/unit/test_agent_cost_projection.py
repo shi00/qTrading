@@ -58,12 +58,20 @@ def _service(usage: _FakeUsageDao | None) -> AgentService:
     return AgentService(cast(AgentDao, object()), cast(Any, usage))
 
 
-def _attempt(attempt_id: str, *, cost: Any = None, input_tokens: int | None = None, output_tokens: int | None = None):
+def _attempt(
+    attempt_id: str,
+    *,
+    cost: Any = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    duration_ms: int | None = None,
+):
     return {
         "attempt_id": attempt_id,
         "cost_cny": cost,
         "input_total_tokens": input_tokens,
         "output_tokens": output_tokens,
+        "duration_ms": duration_ms,
     }
 
 
@@ -204,6 +212,7 @@ class TestCostProjectionContract:
         # att-declared 账本无行 = 成本未知（未计价），引用保留
         assert projection.unpriced_attempts == 1
         assert projection.known_cny == Decimal("0.30")
+        assert projection.observed_attempt_count == 1, "观测覆盖只数账本实读行"
 
     @pytest.mark.asyncio
     async def test_invalid_refs_rejected(self) -> None:
@@ -219,6 +228,36 @@ class TestCostProjectionContract:
         with pytest.raises(AgentServiceError) as excinfo:
             await service.read_cost_projection(ledger_refs=["inv-1"])
         assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+    @pytest.mark.asyncio
+    async def test_attempt_durations_aggregate_and_unmeasured_are_counted(self) -> None:
+        """模型等待时长取账本 attempt.duration_ms 合计；缺读数如实计入未测量。"""
+
+        usage = _FakeUsageDao(
+            attempts={
+                "inv-1": [
+                    _attempt("att-1", cost=Decimal("0.10"), duration_ms=1200.4),
+                    _attempt("att-2", cost=None, duration_ms=800),
+                    _attempt("att-3", cost=None, duration_ms=None),
+                    _attempt("att-neg", cost=None, duration_ms=-5),
+                ]
+            }
+        )
+        projection = await _service(usage).read_cost_projection(ledger_refs=["inv-1"], attempt_refs=["att-gone"])
+
+        assert projection.total_duration_ms == 2000
+        assert projection.unmeasured_duration_attempts == 3, "缺失/非法读数与账本缺行都计入未测量"
+        assert projection.observed_attempt_count == 4
+
+    @pytest.mark.asyncio
+    async def test_failed_projection_leaves_duration_unknown(self) -> None:
+        projection = await _service(_FakeUsageDao(error=RuntimeError("boom"))).read_cost_projection(
+            ledger_refs=["inv-1"]
+        )
+
+        assert projection.read_state == "failed"
+        assert projection.total_duration_ms is None
+        assert projection.unmeasured_duration_attempts == 0
 
     def test_projection_is_frozen(self) -> None:
         projection = CostProjection(

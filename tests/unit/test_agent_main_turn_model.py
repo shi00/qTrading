@@ -793,6 +793,39 @@ def test_invoke_agent_passes_event_stream_handler_when_on_event(monkeypatch: pyt
     assert handler.__name__ == "_handler"
 
 
+def test_invoke_agent_passes_native_compaction_options(monkeypatch: pytest.MonkeyPatch) -> None:
+    """B-3：用户显式整理上下文时把 focus 透传给 SDK 原生压缩入口。"""
+
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: dict[str, Any] = {}
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    output = asyncio.run(
+        main_turn_model._invoke_agent(
+            object(),
+            request=_request(compact=True, compact_focus="  保留风险偏好  "),
+        )
+    )
+
+    assert output == "回答"
+    assert captured["compact"] == {"focus": "保留风险偏好"}
+
+    captured.clear()
+    asyncio.run(main_turn_model._invoke_agent(object(), request=_request(compact=True)))
+    assert captured["compact"] is True
+
+    captured.clear()
+    asyncio.run(main_turn_model._invoke_agent(object(), request=_request()))
+    assert "compact" not in captured
+
+
 def test_malformed_write_plan_arguments_are_repaired() -> None:
     from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
     from pydantic_ai.models.function import FunctionModel

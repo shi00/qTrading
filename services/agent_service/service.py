@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -85,6 +86,7 @@ from core.agent_types import (
     OperationRead,
     OperationReadQuery,
     PendingAnswerPage,
+    PlanItemSnapshot,
     PlanProposal,
     Purpose,
     ReadMarkCommand,
@@ -349,6 +351,16 @@ def _projected_tokens(value: object) -> int:
     return value
 
 
+def _projected_duration(value: object) -> int | None:
+    """attempt 耗时读数：非有限非负数值一律 None（DB 为 Double，整型/浮点都接受）。"""
+
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0 or not math.isfinite(value):
+        return None
+    return round(value)
+
+
 def _failed_cost_projection(
     ledger_refs: tuple[str, ...], attempt_refs: tuple[str, ...], read_error: str
 ) -> CostProjection:
@@ -365,6 +377,8 @@ def _failed_cost_projection(
         unpriced_attempts=0,
         unpriced_input_tokens=0,
         unpriced_output_tokens=0,
+        total_duration_ms=None,
+        unmeasured_duration_attempts=0,
     )
 
 
@@ -614,7 +628,14 @@ class AgentService:
         unpriced_attempts = sum(1 for ref in declared_attempts if ref not in observed)
         unpriced_input_tokens = 0
         unpriced_output_tokens = 0
+        total_duration_ms: int | None = None
+        unmeasured_duration_attempts = unpriced_attempts
         for row in observed.values():
+            duration_ms = _projected_duration(row.get("duration_ms"))
+            if duration_ms is None:
+                unmeasured_duration_attempts += 1
+            else:
+                total_duration_ms = duration_ms if total_duration_ms is None else total_duration_ms + duration_ms
             amount = _projected_cost(row.get("cost_cny"))
             if amount is None:
                 unpriced_attempts += 1
@@ -637,6 +658,9 @@ class AgentService:
             unpriced_attempts=unpriced_attempts,
             unpriced_input_tokens=unpriced_input_tokens,
             unpriced_output_tokens=unpriced_output_tokens,
+            total_duration_ms=total_duration_ms,
+            unmeasured_duration_attempts=unmeasured_duration_attempts,
+            observed_attempt_count=len(observed),
         )
 
     async def read_events(self, query: EventReadQuery) -> EventPage:
@@ -755,6 +779,34 @@ class AgentService:
                 f"{user_scope}/{execution_id}@{plan_revision}",
             )
         return proposal
+
+    async def save_plan_items(
+        self,
+        *,
+        user_scope: str,
+        execution_id: str,
+        expected_revision: int,
+        items: Sequence[PlanItemSnapshot],
+    ) -> PlanProposal:
+        """保存用户内联编辑后的计划版（CAS 追加不可变提案；不改已派发计划图）。
+
+        步骤结构/状态/id 唯一由 DAO 统一校验（``INPUT_INVALID``）；版本落后→
+        ``REVISION_CONFLICT``，不静默覆盖他人修改。
+        """
+
+        self._require_open("save_plan_items")
+        if not isinstance(user_scope, str) or not user_scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid_type: $.user_scope", "plan")
+        if not isinstance(execution_id, str) or not execution_id:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid_type: $.execution_id", "plan")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 1:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "invalid_revision: $.expected_revision", "plan")
+        return await self._dao.save_plan_proposal(
+            user_scope=user_scope,
+            execution_id=execution_id,
+            expected_revision=expected_revision,
+            items=items,
+        )
 
     async def wait_result(
         self,

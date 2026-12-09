@@ -182,6 +182,9 @@ def build_main_turn_capabilities(
                 tokenizer_model=resolve_leaf_tokenizer_model(
                     snapshot, scenario_id=scenario_id, connection_id=connection_id
                 ),
+                supports_image_input=resolve_leaf_image_profile(
+                    snapshot, scenario_id=scenario_id, connection_id=connection_id
+                )[0],
             )
         )
     capabilities.extend([build_tool_argument_guardrail(), build_output_guardrail()])
@@ -592,10 +595,12 @@ def build_leaf_request_capabilities(
     if not isinstance(summary_instructions, str) or not summary_instructions.strip():
         raise ValueError("summary_instructions must be non-empty text")
     tokenizer_model = resolve_leaf_tokenizer_model(snapshot, scenario_id=scenario_id, connection_id=connection_id)
+    supports_image_input = resolve_leaf_image_profile(snapshot, scenario_id=scenario_id, connection_id=connection_id)[0]
     gate = ContextWindowGate(
         window_tokens=strictest,
         output_reserve_tokens=OUTPUT_RESERVE_TOKENS,
         tokenizer_model=tokenizer_model,
+        supports_image_input=supports_image_input,
     )
     if not summary_enabled:
         # 摘要压缩关闭：只保留文件理解与窗口终审，超窗即 fail-closed（不外发）。
@@ -607,6 +612,7 @@ def build_leaf_request_capabilities(
         "summary_window_tokens": strictest,
         "summary_output_reserve_tokens": OUTPUT_RESERVE_TOKENS,
         "tokenizer_model": tokenizer_model,
+        "supports_image_input": supports_image_input,
     }
     capabilities.extend(
         [

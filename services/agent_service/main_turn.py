@@ -754,6 +754,9 @@ class MainTurnRequest:
     preferred_connection_id: str | None = None
     #: 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀的因果截断结果）。
     history_messages: tuple[ModelMessage, ...] = ()
+    #: 本轮前主动整理上下文（历史压缩）；``compact_focus`` 为可选保留重点。
+    compact: bool = False
+    compact_focus: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.identity, LoopIdentity):
@@ -778,6 +781,14 @@ class MainTurnRequest:
             not isinstance(item, (ModelRequest, ModelResponse)) for item in self.history_messages
         ):
             raise ValueError("main turn history_messages must be a tuple of ModelMessage")
+        if not isinstance(self.compact, bool):
+            raise ValueError("main turn compact must be a bool")
+        if self.compact_focus is not None and (
+            not isinstance(self.compact_focus, str) or not self.compact_focus.strip()
+        ):
+            raise ValueError("main turn compact_focus must be non-empty text or None")
+        if self.compact_focus is not None and not self.compact:
+            raise ValueError("main turn compact_focus requires compact=True")
 
 
 @dataclass(frozen=True, slots=True)
@@ -989,6 +1000,8 @@ class MainTurnIntake:
         revise_causal_cutoff_message_id: str | None = None,
         model_connection_id: str | None = None,
         source_refs: Sequence[SourceVersionRef] = (),
+        compact: bool = False,
+        compact_focus: str | None = None,
     ) -> MainTurnIntakeResult:
         """首问：必要时新建会话，冻结本次手选集合后受理。
 
@@ -1105,6 +1118,9 @@ class MainTurnIntake:
                     clarification_answers=clarification_answers,
                     preferred_connection_id=preferred_connection_id,
                     history_messages=history_messages,
+                    # B-3：用户显式要求本轮前整理上下文（可选保留重点）。
+                    compact=compact,
+                    compact_focus=compact_focus,
                     # A-5a：讨论/执行主回合只开放已准备资料的通用只读工具白名单。
                     read_tool_names=frozenset(GENERAL_READ_TOOL_NAMES),
                 )

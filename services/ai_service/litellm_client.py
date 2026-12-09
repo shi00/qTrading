@@ -582,15 +582,19 @@ def _supports_anthropic_thinking_summary(model: str) -> bool:
     )
 
 
-def _thinking_summary_request(effort: str, model: str, max_output_tokens: int | None) -> dict[str, Any] | None:
+def _thinking_summary_request(
+    effort: str, model: str, max_output_tokens: int | None
+) -> tuple[dict[str, Any], int] | None:
     """按供应商把 ``thinking_policy.summary`` 转译为可读摘要请求（不可判定即 None）。
 
     只对明确支持 ``display`` 的 Anthropic 4.5+ 显式请求摘要；预算取 litellm 官方
-    努力档常量，并保证 ``budget_tokens < max_tokens``（Anthropic 硬约束）。其他
-    供应商/模型保持既有 ``reasoning_effort`` 路径，不发送未知参数。
+    努力档常量。连接未配置输出上限时按项目 ``OUTPUT_RESERVE_TOKENS`` 保守推导
+    ``max_tokens``（返回第二项为本次生效上限，供调用方补齐 ``max_tokens``），并
+    保证 ``budget_tokens < max_tokens``（Anthropic 硬约束）。其他供应商/模型保持
+    既有 ``reasoning_effort`` 路径，不发送未知参数。
     """
 
-    if max_output_tokens is None or not _supports_anthropic_thinking_summary(model):
+    if not _supports_anthropic_thinking_summary(model):
         return None
     try:
         from litellm.constants import (
@@ -614,14 +618,23 @@ def _thinking_summary_request(effort: str, model: str, max_output_tokens: int | 
     budget = budgets.get(effort)
     if not isinstance(budget, int):
         return None
-    available = max_output_tokens - 1
+    effective_max_output = max_output_tokens
+    if effective_max_output is None:
+        from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
+
+        # 预算之外仍需给正文留出项目输出预留，避免 thinking 占满 max_tokens。
+        effective_max_output = int(budget) + int(OUTPUT_RESERVE_TOKENS)
+    available = effective_max_output - 1
     if available < 1024:  # ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
         return None
-    return {
-        "type": "enabled",
-        "budget_tokens": min(budget, available),
-        "display": "summarized",
-    }
+    return (
+        {
+            "type": "enabled",
+            "budget_tokens": min(budget, available),
+            "display": "summarized",
+        },
+        effective_max_output,
+    )
 
 
 def _check_reasoning_support(model: str) -> bool:
@@ -1680,10 +1693,15 @@ class LiteLLMClient:
             effort = request.thinking_policy.get("effort")
             if isinstance(effort, str) and effort:
                 summary = request.thinking_policy.get("summary")
-                thinking = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
-                if summary is True and thinking is not None:
+                thinking_request = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
+                if summary is True and thinking_request is not None:
                     # 显式请求可读摘要（仅受支持的 Anthropic 4.5+）；不发送私有载荷。
+                    thinking, effective_max_output = thinking_request
                     request_params["thinking"] = thinking
+                    if request.max_output_tokens is None:
+                        # 连接未配置输出上限：按项目预留补齐 max_tokens，
+                        # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
+                        request_params["max_tokens"] = effective_max_output
                     thinking_summary_requested = True
                 elif _check_reasoning_support(litellm_model):
                     request_params["reasoning_effort"] = effort

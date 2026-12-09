@@ -72,6 +72,7 @@ from ui.viewmodels.research_workbench_view_model import ResearchWorkbenchViewMod
 from ui.views.research_comparison_panel import ResearchComparisonPanel
 from ui.views.research_history_panel import ResearchHistoryPanel
 from ui.views.research_observer_conversation import MessageActionHandlers
+from ui.views.research_observer_composer import PlanEditHandlers
 from ui.views.research_observer_panel import ResearchObserverPanel
 from ui.views.workbench_panel import WorkbenchPanel
 from ui.views.screener_view import ScreenerView
@@ -1658,8 +1659,19 @@ def AgentDrawersHost(
                 on_cancel_export=research_vm.cancel_selected_export,
                 on_composer_text=research_vm.set_composer_text,
                 on_composer_mode=research_vm.set_composer_mode,
+                on_toggle_compact=lambda: research_vm.set_composer_compact(not research_vm.state.composer_compact_next),
+                on_compact_focus_change=research_vm.set_composer_compact_focus,
                 on_send=_send_first_question,
                 on_start_plan=_start_confirmed_plan,
+                plan_edit_handlers=PlanEditHandlers(
+                    on_begin_edit=research_vm.begin_plan_edit,
+                    on_content_change=lambda index, text: research_vm.update_plan_edit_step(index, content=text),
+                    on_depends_change=lambda index, text: research_vm.update_plan_edit_step(index, depends_text=text),
+                    on_add_step=research_vm.add_plan_edit_step,
+                    on_remove_step=research_vm.remove_plan_edit_step,
+                    on_save=research_vm.save_plan_edit,
+                    on_cancel=research_vm.cancel_plan_edit,
+                ),
                 message_handlers=message_handlers,
                 on_retry_delivery=_retry_delivery,
                 on_toggle_mcp_scope=research_vm.toggle_mcp_scope,

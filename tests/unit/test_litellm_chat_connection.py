@@ -458,16 +458,43 @@ class TestInvokeChatConnectionNonStream:
         assert kwargs["thinking"]["budget_tokens"] < 16000
         assert "reasoning_effort" not in kwargs
 
+    async def test_thinking_summary_derives_max_tokens_when_connection_has_none(self):
+        """B-2b：连接未配置输出上限时按项目预留补齐 max_tokens，摘要不再被静默丢弃。"""
+
+        from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
+
+        request = _chat_request(thinking_policy={"effort": "high", "summary": True}, max_output_tokens=None)
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-5-20250929")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["max_tokens"] == kwargs["thinking"]["budget_tokens"] + OUTPUT_RESERVE_TOKENS
+        assert kwargs["thinking"]["display"] == "summarized"
+        assert kwargs["thinking"]["budget_tokens"] < kwargs["max_tokens"]
+
     def test_thinking_summary_request_requires_supported_model_and_budget(self):
+        from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
+
         assert _thinking_summary_request("high", "openai/gpt-4o-mini", 16000) is None
-        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", None) is None
         assert _thinking_summary_request("unknown", "anthropic/claude-sonnet-4-5", 16000) is None
         assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1000) is None
-        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1500) == {
-            "type": "enabled",
-            "budget_tokens": 1499,
-            "display": "summarized",
-        }
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1500) == (
+            {
+                "type": "enabled",
+                "budget_tokens": 1499,
+                "display": "summarized",
+            },
+            1500,
+        )
+        derived = _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", None)
+        assert derived is not None
+        thinking, effective_max_output = derived
+        assert effective_max_output == thinking["budget_tokens"] + OUTPUT_RESERVE_TOKENS
+        assert thinking["display"] == "summarized"
+        assert thinking["budget_tokens"] < effective_max_output
 
     def test_thinking_summary_request_returns_none_when_constants_unavailable(self, monkeypatch):
         """常量导入失败即放弃摘要请求（回落既有 reasoning_effort 路径，不发未知参数）。"""

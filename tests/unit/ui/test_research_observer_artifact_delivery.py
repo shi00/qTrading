@@ -911,6 +911,67 @@ def test_receipt_lines_cover_three_states_and_failure(phase: str) -> None:
     assert any(I18n.get("agent_research_artifact_export_staged_dirty") == line for line in lines)
 
 
+def test_artifact_card_header_localizes_kind_and_hides_raw_execution_id() -> None:
+    artifact = SessionArtifactView(
+        artifact_id="a-9",
+        artifact_version=2,
+        artifact_kind="stock_final",
+        execution_id="e-uuid-9",
+        round_id="r-1",
+        summary="个股结论",
+        body_text=None,
+        body_available=False,
+        published_at=None,
+    )
+
+    card = build_artifact_card(
+        artifact,
+        loaded=None,
+        loading=False,
+        on_load_artifact=lambda *_args: None,
+    )
+    texts = [control.value for control in _walk(card) if isinstance(control, ft.Text)]
+    header = f"{I18n.get('agent_research_artifact_kind_stock_final')} · v2"
+
+    assert header in texts, "成果类别须本地化后展示"
+    assert all("e-uuid-9" not in text for text in texts), "原始执行 UUID 不得作为可见文案"
+    titled = [control for control in _walk(card) if isinstance(control, ft.Text) and control.value == header]
+    assert titled and titled[0].tooltip == "e-uuid-9", "UUID 仅作悬浮提示保留"
+
+
+def test_artifact_card_renders_body_as_markdown() -> None:
+    first_screen = SessionArtifactView(
+        artifact_id="a-md",
+        artifact_version=1,
+        artifact_kind="explanation",
+        execution_id="e-md",
+        round_id="r-1",
+        summary=None,
+        body_text="# 结论\n- 要点一",
+        body_available=True,
+        published_at=None,
+    )
+    card = build_artifact_card(
+        first_screen,
+        loaded=None,
+        loading=False,
+        on_load_artifact=lambda *_args: None,
+    )
+    assert any(isinstance(control, ft.Markdown) and control.value == "# 结论\n- 要点一" for control in _walk(card)), (
+        "助手成果正文须按 Markdown 渲染（保留标题/列表结构）"
+    )
+
+    loaded_card = build_artifact_card(
+        _artifact(),
+        loaded=_body("a-1:1", "**已核验**"),
+        loading=False,
+        on_load_artifact=lambda *_args: None,
+    )
+    assert any(isinstance(control, ft.Markdown) and control.value == "**已核验**" for control in _walk(loaded_card)), (
+        "按需读取的成果正文同样按 Markdown 渲染"
+    )
+
+
 def test_artifact_card_renders_loaded_unavailable_and_loading_states() -> None:
     toggled: list[str] = []
     loaded = build_artifact_card(

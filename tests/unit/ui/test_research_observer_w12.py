@@ -131,6 +131,9 @@ def _projection(
     unpriced_attempts: int | None = 0,
     read_state: str = "ok",
     read_error: str | None = None,
+    total_duration_ms: int | None = None,
+    unmeasured_duration_attempts: int = 0,
+    observed_attempt_count: int = 1,
 ) -> Any:
     return SimpleNamespace(
         known_cny=known_cny,
@@ -138,6 +141,9 @@ def _projection(
         unpriced_attempts=unpriced_attempts,
         read_state=read_state,
         read_error=read_error,
+        total_duration_ms=total_duration_ms,
+        unmeasured_duration_attempts=unmeasured_duration_attempts,
+        observed_attempt_count=observed_attempt_count,
     )
 
 
@@ -601,6 +607,20 @@ class TestCostProjection:
         assert vm.state.usage_round.known_cny is None
 
     @pytest.mark.asyncio
+    async def test_projection_attempt_gap_is_flagged_partial(self) -> None:
+        """账本实读 attempt 少于执行计数：缺口计入未计价/未测量，不冒充完整（R21）。"""
+
+        service = _Service(projection=_projection(unpriced_attempts=0, observed_attempt_count=0))
+        vm = _make_vm(service, model_catalog=_Catalog())
+
+        await vm.refresh("s-1")
+
+        assert vm.state.usage_round is not None
+        assert vm.state.usage_round.state == "partial"
+        assert vm.state.usage_round.unpriced_attempts == 1
+        assert vm.state.usage_round.unmeasured_duration_attempts == 1
+
+    @pytest.mark.asyncio
     async def test_projection_failure_marks_failed_without_amount(self) -> None:
         service = _Service(projection=_projection(read_state="failed", read_error="ledger_corrupt", known_cny=None))
         vm = _make_vm(service, model_catalog=_Catalog())
@@ -937,6 +957,30 @@ class TestDurationSegments:
             "model_wait": None,
             "save": 2250,
         }
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_fills_model_wait_from_complete_projection(self) -> None:
+        service = _Service(projection=_projection(total_duration_ms=4200))
+        vm = _make_vm(service, model_catalog=_Catalog())
+
+        await vm.refresh("s-1")
+
+        model_wait = next(segment for segment in vm.state.durations if segment.segment == "model_wait")
+        assert model_wait.value_ms == 4200
+        assert model_wait.unknown_key is None
+        assert vm.state.usage_round is not None
+        assert vm.state.usage_round.total_duration_ms == 4200
+
+    @pytest.mark.asyncio
+    async def test_refresh_usage_keeps_model_wait_unknown_when_attempts_unmeasured(self) -> None:
+        service = _Service(projection=_projection(total_duration_ms=4200, unmeasured_duration_attempts=1))
+        vm = _make_vm(service, model_catalog=_Catalog())
+
+        await vm.refresh("s-1")
+
+        model_wait = next(segment for segment in vm.state.durations if segment.segment == "model_wait")
+        assert model_wait.value_ms is None, "部分 attempt 无耗时读数时不得把部分合计冒充总等待"
+        assert model_wait.unknown_key == DURATION_UNKNOWN_KEY
 
 
 class TestFrozenSelection:

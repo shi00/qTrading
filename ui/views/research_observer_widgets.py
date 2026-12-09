@@ -6,13 +6,78 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Final
 
 import flet as ft
 
 from ui.components._markdown_safe import safe_open_url
 from ui.i18n import I18n
 from ui.theme import AppColors, AppStyles
+
+#: 执行展示状态 → i18n key（15 值；未知状态原样显示，不硬套「未知」）。
+EXECUTION_STATE_KEYS: Final[Mapping[str, str]] = {
+    "queued": "agent_research_exec_state_queued",
+    "running": "agent_research_exec_state_running",
+    "waiting_dependency": "agent_research_exec_state_waiting_dependency",
+    "waiting_user": "agent_research_exec_state_waiting_user",
+    "pausing": "agent_research_exec_state_pausing",
+    "paused": "agent_research_exec_state_paused",
+    "ending": "agent_research_exec_state_ending",
+    "unknown": "agent_research_exec_state_unknown",
+    "ended": "agent_research_exec_state_ended",
+    "failed": "agent_research_exec_state_failed",
+    "complete": "agent_research_exec_state_complete",
+    "partial": "agent_research_exec_state_partial",
+    "planned": "agent_research_exec_state_planned",
+    "withdrawn": "agent_research_exec_state_withdrawn",
+    "closed_unknown": "agent_research_exec_state_closed_unknown",
+}
+
+#: 成果类别 → i18n key（8 值；未知类别原样显示，不伪装成已知类别）。
+ARTIFACT_KIND_KEYS: Final[Mapping[str, str]] = {
+    "plan": "agent_research_artifact_kind_plan",
+    "explanation": "agent_research_artifact_kind_explanation",
+    "comparison": "agent_research_artifact_kind_comparison",
+    "candidate": "agent_research_artifact_kind_candidate",
+    "news": "agent_research_artifact_kind_news",
+    "backtest": "agent_research_artifact_kind_backtest",
+    "period": "agent_research_artifact_kind_period",
+    "stock_final": "agent_research_artifact_kind_stock_final",
+}
+
+
+def execution_state_label(display_state: str) -> str:
+    """展示状态本地化；未知状态原样显示（不把未知读成某个已知状态）。"""
+
+    key = EXECUTION_STATE_KEYS.get(display_state)
+    return I18n.get(key) if key is not None else display_state
+
+
+def execution_node_title(execution_kind: str, step_index: int = 0) -> str:
+    """执行节点可读标题（类别 + 树内序号；未知类别如实标注）。"""
+
+    indexed = step_index > 0
+    if execution_kind == "root":
+        if indexed:
+            return I18n.get("agent_research_execution_node_root_fmt").format(index=step_index)
+        return I18n.get("agent_research_execution_node_root")
+    if execution_kind == "leaf":
+        if indexed:
+            return I18n.get("agent_research_execution_node_leaf_fmt").format(index=step_index)
+        return I18n.get("agent_research_execution_node_leaf")
+    if execution_kind == "comparison_lane":
+        if indexed:
+            return I18n.get("agent_research_execution_node_comparison_fmt").format(index=step_index)
+        return I18n.get("agent_research_execution_node_comparison")
+    return I18n.get("agent_research_execution_node_unknown")
+
+
+def artifact_kind_label(artifact_kind: str) -> str:
+    """成果类别本地化；未知类别原样显示（不伪装成已知类别）。"""
+
+    key = ARTIFACT_KIND_KEYS.get(artifact_kind)
+    return I18n.get(key) if key is not None else artifact_kind
 
 
 def assistant_markdown(value: str, *, on_selection: Callable[[str], None] | None = None) -> ft.Markdown:
