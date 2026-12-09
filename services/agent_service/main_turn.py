@@ -759,9 +759,10 @@ def build_role_capability_provider(dao: _ManifestReader) -> RoleCapabilityProvid
 class SessionHistoryReader(Protocol):
     """本会话有序公开历史的读取端口（生产为 ``AgentDaoHistorySource``）。
 
-    ``cutoff_message_id`` 为修订/分支保留的最后一条消息（含该条）；
-    ``source_message_id`` 为被编辑/分支的源消息，仅在未显式给截点时用于取
-    「严格早于源消息」的前缀。端口负责按用户域只读公开投影（R9 脱敏）。
+    ``cutoff_message_id`` 为修订保留的最后一条消息（含该条）；``source_message_id``
+    为被编辑的源消息，仅在未显式给截点时用于取「严格早于源消息」的前缀。二者只由
+    同会话修订使用（ADR-0020 S4：分支由会话存储 ``fork`` 承接，种子读取不带标记）。
+    端口负责按用户域只读公开投影（R9 脱敏）。
     """
 
     async def run_history(
@@ -1223,7 +1224,7 @@ class MainTurnIntake:
             source_refs=source_refs,
         )
         # 受理前冻结前序上下文：store 命中即以会话为正本；无记录按公开历史一次性
-        # 播种；修订/分支截断标记在 S2 仍走公开历史读取（fork 迁移见 S3）。
+        # 播种；分支由 store.fork 承接；同会话修订保留唯一的标记读取点（ADR-0020 S4）。
         conversation: Conversation | None = None
         history_messages: tuple[ModelMessage, ...] = ()
         if self._main_turn is not None:
@@ -1293,28 +1294,49 @@ class MainTurnIntake:
             clarification_decision_id=clarification_decision_id,
         )
 
-    async def _freeze_history(
-        self,
-        session_id: str,
-        *,
-        cutoff_message_id: str | None,
-        source_message_id: str | None,
-    ) -> tuple[ModelMessage, ...]:
-        """受理前读取并冻结本会话前序公开消息（未知会话为空，不伪造历史）。
+    async def _seed_history(self, session_id: str) -> tuple[ModelMessage, ...]:
+        """读取本会话公开历史作为一次性种子（未知会话为空，不伪造历史）。
 
-        端口负责用户域隔离、分支前缀与因果截断；读取失败原样传播（含
+        只服务两组场景：store 无记录的旧会话首回合播种；未接线会话存储时的旧
+        ``message_history`` 行为。不带任何截断标记：分支由 ``store.fork`` 承接，
+        同会话修订由 :meth:`_revision_history` 承接。读取失败原样传播（含
         ``CancelledError``，R2），不以「无历史」掩盖不可得（R21）。
         """
 
         source = self._history_source
         if source is None:
             return ()
-        messages = await source.run_history(
-            run_id=session_id,
-            cutoff_message_id=cutoff_message_id,
-            source_message_id=source_message_id,
+        return tuple(await source.run_history(run_id=session_id))
+
+    async def _revision_history(
+        self,
+        session_id: str,
+        *,
+        cutoff_message_id: str | None,
+        source_message_id: str | None,
+    ) -> tuple[ModelMessage, ...]:
+        """同会话修订/重答的因果前缀（主回合唯一的截断标记读取点，ADR-0020 S4）。
+
+        会话存储不表达「同一会话切换因果头」：修订既不能 ``load``（会带上被编辑
+        的消息），也不能 ``fork``（只服务新建分支会话）。因此按冻结标记读取公开
+        历史前缀；标记不可用即显式失败，不猜历史（R21）。
+        """
+
+        source = self._history_source
+        if source is None:
+            return ()
+        return tuple(
+            await source.run_history(
+                run_id=session_id,
+                cutoff_message_id=cutoff_message_id,
+                source_message_id=source_message_id,
+            )
         )
-        return tuple(messages)
+
+    async def _seeded_conversation(self, session_id: str) -> Conversation:
+        """按公开历史一次性播种本会话（旧会话首回合 / 父会话不可 fork 的回退）。"""
+
+        return Conversation(conversation_id=session_id, messages=list(await self._seed_history(session_id)))
 
     async def _prepare_conversation(
         self,
@@ -1324,36 +1346,29 @@ class MainTurnIntake:
         cutoff_message_id: str | None,
         source_message_id: str | None,
     ) -> tuple[Conversation | None, tuple[ModelMessage, ...]]:
-        """加载、播种或 fork 本回合原生会话（ADR-0020 S2/S3）。
+        """加载、fork 或播种本回合原生会话（ADR-0020 S4 收口）。
 
+        - 新会话：空会话作为一次性起点（未接线存储时保持 ``None``）；
+        - 同会话修订（``cutoff`` / ``source`` 标记）：存储不表达因果头切换，按
+          公开历史读取前缀（唯一标记读取点）；
         - 未接线会话存储：保持旧 ``message_history`` 行为（会话为 ``None``）；
-        - 新会话：空会话作为一次性起点，运行成功后首次保存；
         - 既有会话（含已 fork 分支的后续回合）：``store.load`` 命中即以 store 为正本；
-        - 分支会话首回合：按冻结来源 ``store.fork`` 共享父会话条目（S3）；父会话无
+        - 分支会话首回合：按冻结来源 ``store.fork`` 共享父会话条目；父会话无
           store 记录或无映射（旧会话）时回退公开历史一次性播种；
-        - 未命中 store：按公开历史一次性播种（不双写、不迁移旧表，ADR-0020 §3）；
-        - 同会话修订（``cutoff`` / ``source`` 标记）S3 仍走公开历史读取（fork 只
-          覆盖分支会话），读取失败原样传播（含 ``CancelledError``，R2）。
+        - 未命中 store 的旧会话：按公开历史一次性播种（不双写、不迁移旧表）。
         """
 
         store = self._conversation_store
-        if store is None:
-            if created:
-                return None, ()
-            return None, await self._freeze_history(
-                session_id,
-                cutoff_message_id=cutoff_message_id,
-                source_message_id=source_message_id,
-            )
         if created:
-            return Conversation(conversation_id=session_id), ()
+            return (None if store is None else Conversation(conversation_id=session_id)), ()
         if cutoff_message_id is not None or source_message_id is not None:
-            # 同会话修订（非分支会话）S3 仍走公开历史；分支会话由下方 fork 承接。
-            return None, await self._freeze_history(
+            return None, await self._revision_history(
                 session_id,
                 cutoff_message_id=cutoff_message_id,
                 source_message_id=source_message_id,
             )
+        if store is None:
+            return None, await self._seed_history(session_id)
         loaded = await store.load_conversation(
             session_id,
             scope=self._user_scope,
@@ -1374,10 +1389,7 @@ class MainTurnIntake:
             if forked is not None:
                 return forked, ()
             # 父会话无 store 记录或无映射：按公开历史一次性播种（旧语义不变）。
-            seeded = await self._freeze_history(session_id, cutoff_message_id=None, source_message_id=None)
-            return Conversation(conversation_id=session_id, messages=list(seeded)), ()
-        seeded = await self._freeze_history(session_id, cutoff_message_id=None, source_message_id=None)
-        return Conversation(conversation_id=session_id, messages=list(seeded)), ()
+        return await self._seeded_conversation(session_id), ()
 
     async def _resolve_preferred_connection(self, session_id: str, model_connection_id: str | None) -> str | None:
         """解析本回合首选模型连接：显式选择即写入会话键，否则沿用既有会话值。
