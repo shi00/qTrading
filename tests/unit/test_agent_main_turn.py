@@ -1392,8 +1392,8 @@ async def test_intake_new_session_starts_with_empty_conversation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_intake_revise_keeps_public_history_path_until_fork() -> None:
-    """S2 不迁移 fork：修订/分支截断标记仍走公开历史，且不参与 store 保存。"""
+async def test_intake_revise_reads_public_history_prefix_without_store() -> None:
+    """同会话修订保留唯一标记读取点：不 load / 不 fork store（ADR-0020 S4 评估结论）。"""
 
     facade = _IntakeFacade(_intake_receipt())
     runner = _MainTurnRunnerStub()
@@ -1421,7 +1421,42 @@ async def test_intake_revise_keeps_public_history_path_until_fork() -> None:
     request = runner.requests[0]
     assert request.conversation is None
     assert request.history_messages == prefix
+    assert source.calls == [{"run_id": "s1", "cutoff_message_id": "m2", "source_message_id": "m3"}]
     assert store.load_calls == []
+    assert store.origin_calls == []
+    assert store.fork_calls == []
+
+
+@pytest.mark.asyncio
+async def test_intake_without_history_source_keeps_empty_seed_and_revision_context() -> None:
+    """未接线历史端口：种子与修订都返回空上下文（不伪造历史），不触 store。"""
+
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub()
+    store = _ConversationStore(None)
+    intake = MainTurnIntake(
+        facade,
+        manifest_reader=_ManifestDao(None),
+        user_scope="u1",
+        main_turn=cast(Any, runner),
+        conversation_store=store,
+    )
+
+    await intake.start_question("继续追问", mode=Mode.DISCUSS, session_id="s1", expected_revision=1)
+    await intake.start_question(
+        "修订后的问题",
+        mode=Mode.DISCUSS,
+        session_id="s1",
+        expected_revision=1,
+        revise_source_message_id="m3",
+        revise_causal_cutoff_message_id="m2",
+    )
+
+    seeded, revised = runner.requests
+    assert seeded.conversation is not None
+    assert seeded.conversation.messages == []
+    assert revised.conversation is None
+    assert revised.history_messages == ()
 
 
 @pytest.mark.asyncio
