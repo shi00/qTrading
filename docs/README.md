@@ -46,6 +46,7 @@
 | [adr/0017-version-ssot.md](./adr/0017-version-ssot.md) | ADR-0017: 版本号单一正本（Version SSOT）收敛 |
 | [adr/0018-documentation-single-source.md](./adr/0018-documentation-single-source.md) | ADR-0018: 文档体系单写入源与长期治理（Documentation Single Source） |
 | [adr/0019-main-turn-work-log-reset-compaction.md](./adr/0019-main-turn-work-log-reset-compaction.md) | ADR-0019: 主回合工作日志与重置压缩（Work Log + Reset Compaction） |
+| [adr/0020-main-turn-postgres-conversation-store.md](./adr/0020-main-turn-postgres-conversation-store.md) | ADR-0020: 主回合会话历史底座（PostgresConversationStore + fork） |
 | [architecture/agent-contract.md](./architecture/agent-contract.md) | 智能体权限例外与允许操作矩阵（ADR-0016 操作契约） |
 | [architecture/agent-scenario-ownership.md](./architecture/agent-scenario-ownership.md) | 智能体场景归属与调用方契约（W01-B 已批准） |
 | [architecture/overview.md](./architecture/overview.md) | 架构原则总览（架构正文唯一正本） |
@@ -180,4 +181,5 @@ FinBERT 新闻情绪模型产线相关文档分散在多个章节，按主题索
 | ADR-0017 | 版本号单一正本（Version SSOT）收敛 | [0017-version-ssot.md](./adr/0017-version-ssot.md) |
 | ADR-0018 | 文档体系单写入源与长期治理（Documentation Single Source） | [0018-documentation-single-source.md](./adr/0018-documentation-single-source.md) |
 | ADR-0019 | 主回合工作日志与重置压缩（Work Log + Reset Compaction） | [0019-main-turn-work-log-reset-compaction.md](./adr/0019-main-turn-work-log-reset-compaction.md) |
+| ADR-0020 | 主回合会话历史底座（PostgresConversationStore + fork） | [0020-main-turn-postgres-conversation-store.md](./adr/0020-main-turn-postgres-conversation-store.md) |
 <!-- /generated -->
