@@ -525,8 +525,18 @@ def check_R4_in_tests() -> list[str]:
 # R12: 数据表未注册检查（models.py 的 __tablename__ 与 TABLE_DEFINITIONS 对比）
 # ============================================================================
 
-# Alembic 自动管理的表，不在 ORM 中是合理的（豁免项）
-_R12_EXEMPT_TABLENAMES = frozenset({"alembic_version"})
+# Alembic 自动管理的表，不在 ORM 中是合理的（豁免项）。
+# harness 原生会话表（ADR-0020 S1，迁移 0054 预建）由外部 ConversationStore 直接读写，
+# 无 ORM 模型；已登记 TABLE_DEFINITIONS（R12）但不参与 ORM 双向比对。
+_R12_EXEMPT_TABLENAMES = frozenset(
+    {
+        "alembic_version",
+        "step_persistence_conv_records",
+        "step_persistence_conv_entries",
+        "step_persistence_conv_messages",
+        "step_persistence_conv_branches",
+    }
+)
 
 
 def _extract_tablenames_from_models(path: Path) -> set[str]:
