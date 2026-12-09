@@ -3,6 +3,7 @@
 # pyright 无法验证替身类与生产类型的兼容性，统一在此文件局部禁用相关告警，
 # 测试行为由测试用例本身验证。
 
+import asyncio
 import datetime
 import io
 import json
@@ -4415,6 +4416,26 @@ class TestEnsureLitellmLoadedAsync:
         with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
             assert await _ensure_litellm_loaded_async() is True
         mock_tpm.return_value.run_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_in_flight_import_is_awaited_not_treated_as_unavailable(self, monkeypatch):
+        """并发调用不得把「导入中」误判为不可用（首轮分析 / auto_probe 不误报 not installed）。"""
+        import services.ai_service as ai
+
+        async def _slow_run(task_type, fn):
+            # 模拟真实 loader：先置 attempted，再耗时导入，最后才置可用。
+            ai._litellm_import_attempted = True
+            await asyncio.sleep(0.05)
+            ai.LITELLM_AVAILABLE = True
+            return True
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
+        with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
+            mock_tpm.return_value.run_async = AsyncMock(side_effect=_slow_run)
+            results = await asyncio.gather(_ensure_litellm_loaded_async(), _ensure_litellm_loaded_async())
+        assert results == [True, True]
+        assert mock_tpm.return_value.run_async.await_count == 1
 
     @pytest.mark.asyncio
     async def test_honours_monkeypatched_sync_loader(self, monkeypatch):

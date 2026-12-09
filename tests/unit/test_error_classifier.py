@@ -1119,3 +1119,15 @@ class TestClassifyErrorFallbackDebugLog:
         with caplog.at_level(logging.DEBUG, logger="utils.error_classifier"):
             classify_error(AppError(ErrorInfo(code="timeout", message_key="common_err_timeout")))
         assert "fell back to message matching" not in caplog.text
+
+
+def test_provider_params_rejected_code_matches_bridge_constant():
+    """P0-4 契约：Executor 稳定码与桥层转译常量同源（单侧改名会在此断链）。"""
+    from core.errors import AIProviderParamsRejectedError
+    from services.agent_service.model import PROVIDER_PARAMS_REJECTED_CODE
+
+    assert (
+        AIProviderParamsRejectedError("detail").to_error_info()["code"]
+        == PROVIDER_PARAMS_REJECTED_CODE
+        == "provider_params_rejected"
+    )

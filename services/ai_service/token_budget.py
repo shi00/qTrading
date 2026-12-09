@@ -95,7 +95,11 @@ def _in_event_loop_thread_without_litellm() -> bool:
     非事件循环线程（如 ThreadPoolManager 工作线程）不拦截，允许正常按需导入。
     """
     if "litellm" in sys.modules:
-        return False
+        # 需判定「已加载且可用」：导入进行中 sys.modules 已存在半初始化模块，
+        # 此时调用 token_counter 会抛错并写入失败冷却（预热后短时仍降级）。
+        module = sys.modules.get("litellm")
+        if module is not None and callable(getattr(module, "token_counter", None)):
+            return False
     try:
         asyncio.get_running_loop()
     except RuntimeError:

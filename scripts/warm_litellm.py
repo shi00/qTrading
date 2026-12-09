@@ -15,6 +15,16 @@ import sys
 import time
 
 
+def _litellm_version(litellm_module: object) -> str:
+    """优先取已安装分发版本；无分发元数据时回退模块属性。"""
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("litellm")
+    except PackageNotFoundError:
+        return str(getattr(litellm_module, "__version__", "unknown"))
+
+
 def main() -> int:
     # 与 config.py 同款离线前置：脚本可能先于应用配置加载，必须在 import 前设置。
     os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
@@ -27,9 +37,9 @@ def main() -> int:
         return 1
 
     elapsed = time.perf_counter() - started
-    version = getattr(litellm, "__version__", "unknown")
+    version_text = _litellm_version(litellm)
     model_cost = getattr(litellm, "model_cost", None) or {}
-    print(f"litellm {version} imported in {elapsed:.2f}s")
+    print(f"litellm {version_text} imported in {elapsed:.2f}s")
     print(f"local model cost map entries: {len(model_cost)}")
     if not model_cost:
         print("error: local model cost map is empty (LITELLM_LOCAL_MODEL_COST_MAP not applied)", file=sys.stderr)

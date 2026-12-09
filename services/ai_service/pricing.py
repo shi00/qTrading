@@ -65,7 +65,8 @@ def _in_event_loop_thread_without_litellm() -> bool:
     直接返回「不可计价」（``None``，R21 不伪装为零成本），真正的加载由异步云出口
     经线程池完成。
     """
-    if "litellm" in sys.modules:
+    module = sys.modules.get("litellm")
+    if module is not None and callable(getattr(module, "cost_per_token", None)):
         return False
     try:
         asyncio.get_running_loop()

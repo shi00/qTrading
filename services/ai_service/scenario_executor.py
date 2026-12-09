@@ -2281,8 +2281,14 @@ def _adapter_failure_reason(error: Exception) -> str:
             return code
     # 上下文超窗（2.77.0 #11454）：非 AppError 也输出稳定错误码，供桥层转译为
     # 原生 ModelContextWindowExceededError 触发单次压缩重试（§3.1-6）。
-    if classify_error(error, context="llm").get("code") == "context_window_exceeded":
+    code = classify_error(error, context="llm").get("code")
+    if code == "context_window_exceeded":
         return "context_window_exceeded"
+    # P0-4：非 AppError 的 litellm 参数拒绝（400/422）同样输出稳定码，供桥层
+    # 转译为 ModelFeatureUnsupportedError，打通 leaf_agent 的
+    # LEAF_MODEL_FEATURE_UNSUPPORTED 捕获（不再只对严格 422 的 AppError 可达）。
+    if code == "provider_params_rejected":
+        return "provider_params_rejected"
     return f"adapter error: {type(error).__name__}"
 
 

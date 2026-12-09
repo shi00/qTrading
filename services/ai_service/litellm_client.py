@@ -395,8 +395,12 @@ async def _ensure_litellm_loaded_async() -> bool:
     _ai: Any = sys.modules["services.ai_service"]
     if _ai._ensure_litellm_loaded is not _ensure_litellm_loaded:
         return bool(_ai._ensure_litellm_loaded())
-    if _ai._litellm_import_attempted:
-        return bool(_ai.LITELLM_AVAILABLE)
+    # 仅当导入已完成且可用时才走无锁快路径；``_litellm_import_attempted`` 在
+    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才置 True——若在此
+    # 直接返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
+    # auto_probe 会抛 not installed）。导入中必须进入 loop-local 锁等待首个完成。
+    if _ai._litellm_import_attempted and _ai.LITELLM_AVAILABLE:
+        return True
 
     from utils.loop_local import get_loop_local
 

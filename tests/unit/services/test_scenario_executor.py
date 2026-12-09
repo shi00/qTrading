@@ -68,6 +68,7 @@ from services.ai_service.scenario_executor import (
     _classify_adapter_failure,
     _estimate_reservation_amount,
     _parse_retry_after_seconds,
+    _adapter_failure_reason,
 )
 from services.ai_service.usage_recorder import _DEFAULT_SETTLE_TIMEOUT_S, ReservationOutcome, UsageRecorder
 from utils.loop_local import get_loop_local
@@ -3018,3 +3019,21 @@ class TestEntryProtocolSeparation:
         assert "no legacy invoke adapter" in result.candidate_decisions[0].reason
         assert _ChatOnlyAdapter.invoked_chat is False
         recorder.try_reserve.assert_not_awaited()  # 零预留副作用
+
+
+class TestAdapterFailureReasonStableCodes:
+    """P0-4：适配器失败原因码对非 AppError 的参数拒绝同样稳定（桥层可转译）。"""
+
+    def test_litellm_unsupported_params_surfaces_provider_params_rejected(self):
+        from litellm.exceptions import UnsupportedParamsError
+
+        err = UnsupportedParamsError("unsupported", llm_provider="openai", model="m")
+        assert _adapter_failure_reason(err) == "provider_params_rejected"
+
+    def test_app_error_stable_code_preserved(self):
+        from core.errors import AIProviderParamsRejectedError
+
+        assert _adapter_failure_reason(AIProviderParamsRejectedError("detail")) == "provider_params_rejected"
+
+    def test_unknown_exception_keeps_type_name(self):
+        assert _adapter_failure_reason(ValueError("boom")) == "adapter error: ValueError"

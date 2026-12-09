@@ -231,6 +231,17 @@ class TestCountTokensWithBasis:
         assert tokens > 0
         assert "litellm" not in sys.modules
 
+    @pytest.mark.asyncio
+    async def test_partially_initialized_litellm_uses_fallback(self, monkeypatch):
+        """P0-6：导入中的半初始化模块不得被判为可用（避免失败冷却污染后续计数）。"""
+        import sys
+        import types
+
+        monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace())
+        tokens = _estimate_tokens("hello world", "openai/gpt-4o")
+
+        assert tokens > 0
+
     def test_unknown_encoder_is_not_verified(self):
         """未知编码器（仅默认分词器兜底）即便计数成功也不得标为已核（R21 / D6-13）。"""
         for model in ("ollama/qwen3:8b", "custom/mystery-xyz"):
