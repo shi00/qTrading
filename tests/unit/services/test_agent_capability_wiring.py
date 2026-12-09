@@ -349,7 +349,13 @@ class TestBuildLeafRequestCapabilities:
         tiered = cast(
             Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
         )
-        summarizer = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "SummarizingCompaction"))
+        fallback = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "FallbackCompaction"))
+        summarizer = cast(
+            Any,
+            next(
+                strategy for strategy in fallback.fallback_chain if type(strategy).__name__ == "SummarizingCompaction"
+            ),
+        )
 
         assert summarizer.summary_prompt == prompt
         assert summarizer.keep_messages == 9
@@ -357,8 +363,46 @@ class TestBuildLeafRequestCapabilities:
         assert len(guards) == 1
         assert guards[0].window_tokens == 8192
 
+    def test_summarizing_tier_falls_back_to_sliding_window(self) -> None:
+        """C-3：摘要层失败（fallback_on）时降级滑窗，不裸抛炸毁整轮。"""
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        tiered = cast(
+            Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
+        )
+
+        assert [type(tier).__name__ for tier in tiered.tiers] == [
+            "DeduplicateFileReads",
+            "ClearToolResults",
+            "FallbackCompaction",
+        ]
+        assert [type(strategy).__name__ for strategy in tiered.tiers[-1].fallback_chain] == [
+            "SummarizingCompaction",
+            "SlidingWindowCompaction",
+        ]
+
+    def test_compact_on_request_uses_fallback_chain(self) -> None:
+        """C-3：模型主动请求压缩时同样经兜底链，摘要失败降级滑窗。"""
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        on_request = cast(
+            Any, next(capability for capability in capabilities if type(capability).__name__ == "CompactOnRequest")
+        )
+
+        assert type(on_request.strategy).__name__ == "FallbackCompaction"
+        assert [type(strategy).__name__ for strategy in on_request.strategy.fallback_chain] == [
+            "SummarizingCompaction",
+            "SlidingWindowCompaction",
+        ]
+
     def test_leaf_compaction_keeps_sliding_window_fallback(self) -> None:
-        """K-S03：摘要层失败须回退到滑窗（0.79 ``TieredCompaction.skip_on`` 默认覆盖模型异常）。"""
+        """K-S03：摘要层失败须回退到滑窗（``FallbackCompaction`` 兜底链）。"""
 
         from pydantic_ai.exceptions import UnexpectedModelBehavior
         from pydantic_ai.models.test import TestModel
@@ -369,11 +413,11 @@ class TestBuildLeafRequestCapabilities:
         tiered = cast(
             Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
         )
-        tier_names = [type(tier).__name__ for tier in tiered.tiers]
+        fallback = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "FallbackCompaction"))
+        strategy_names = [type(strategy).__name__ for strategy in fallback.fallback_chain]
 
-        assert "SummarizingCompaction" in tier_names
-        assert tier_names.index("SummarizingCompaction") < tier_names.index("SlidingWindowCompaction")
-        assert UnexpectedModelBehavior in tiered.skip_on
+        assert strategy_names.index("SummarizingCompaction") < strategy_names.index("SlidingWindowCompaction")
+        assert UnexpectedModelBehavior in fallback.fallback_on
 
     def test_invalid_custom_prompt_falls_back_to_default(self) -> None:
         from pydantic_ai.models.test import TestModel
@@ -390,7 +434,13 @@ class TestBuildLeafRequestCapabilities:
         tiered = cast(
             Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
         )
-        summarizer = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "SummarizingCompaction"))
+        fallback = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "FallbackCompaction"))
+        summarizer = cast(
+            Any,
+            next(
+                strategy for strategy in fallback.fallback_chain if type(strategy).__name__ == "SummarizingCompaction"
+            ),
+        )
 
         assert summarizer.summary_prompt == RESEARCH_SUMMARY_PROMPT_DEFAULT
 
