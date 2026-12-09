@@ -23,6 +23,7 @@ from services.agent_service.capability_wiring import (
     build_agent_resilience_capabilities,
     build_leaf_boundary,
     build_leaf_request_capabilities,
+    build_main_turn_capabilities,
     resolve_leaf_context_window,
     resolve_leaf_context_windows,
     resolve_leaf_image_profile,
@@ -514,3 +515,45 @@ class TestResolveLeafImageProfile:
             )
         )
         assert resolve_leaf_image_profile(snapshot, scenario_id="agent_research") == (True, ("image/png",))
+
+
+class TestBuildMainTurnCapabilities:
+    """ADR-0019：窗口已知时工作日志 + 重置压缩最后一级；窗口未知不挂（R21）。"""
+
+    def test_known_window_attaches_work_log_and_reset_tier(self) -> None:
+        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
+        from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
+
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+
+        work_logs = [item for item in capabilities if isinstance(item, WorkLog)]
+        assert len(work_logs) == 1
+        work_log = work_logs[0]
+        # 单回合内存日志：不落盘、不虚构检索路径；回复入日志、思考默认不入。
+        assert isinstance(work_log.store, InMemoryWorkLogStore)
+        assert work_log.id == "work_log"
+        assert work_log.record_text is True
+        assert work_log.record_thinking is False
+
+        tiered = next(item for item in capabilities if isinstance(item, TieredCompaction))
+        assert [type(tier).__name__ for tier in tiered.tiers] == [
+            "ClearToolResults",
+            "SlidingWindowCompaction",
+            "ResetCompaction",
+        ]
+        reset = tiered.tiers[-1]
+        assert isinstance(reset, ResetCompaction)
+        # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
+        assert reset.work_log is work_log
+        assert reset.keep_messages == 2
+        # 仅作为 tier：不单独注册，避免要求自身触发器并造成双重触发。
+        assert not any(isinstance(item, ResetCompaction) for item in capabilities)
+
+    def test_unknown_window_skips_work_log_and_reset(self) -> None:
+        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
+        from pydantic_ai_harness.work_log import WorkLog
+
+        capabilities = build_main_turn_capabilities(_snapshot(connections=()), scenario_id="agent_research")
+
+        assert not any(isinstance(item, WorkLog) for item in capabilities)
+        assert not any(isinstance(item, (TieredCompaction, ResetCompaction)) for item in capabilities)
