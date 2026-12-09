@@ -109,6 +109,10 @@ hiddenimports = [
     "pydantic_ai_harness.memory._postgres",
     "pydantic_ai_harness.conversation_search",
     "pydantic_ai_harness.step_persistence",
+    # ConvertFiles（2.79.0 图片转码）：原生能力按需导入，静态分析无法发现；
+    # pillow-heif 随 harness[convert-files] extra 安装，承载 HEIC/AVIF 解码。
+    "pydantic_ai_harness.convert_files",
+    "pillow_heif",
     "fastmcp",
     "httpx2",
     "json_repair",
@@ -119,6 +123,11 @@ hiddenimports = [
 # llama_cpp 通过 ctypes.CDLL 在 llama_cpp/lib/ 目录加载 llama.dll + ggml*.dll + mtmd.dll，
 # PyInstaller 静态分析无法发现，需 collect_dynamic_libs 收集到 _internal/llama_cpp/lib/（保持原相对路径）。
 binaries = collect_dynamic_libs("llama_cpp")
+
+# pillow-heif 将 libheif 及解码器作为随包动态库/数据文件分发，PyInstaller 静态分析无法发现，
+# 需显式收集，否则打包后 HEIC/AVIF 解码在运行期缺库。
+datas += collect_data_files("pillow_heif")
+binaries += collect_dynamic_libs("pillow_heif")
 
 # qtrading-pg-sidecar Rust 二进制（pg_plan §15.4）：embedded PostgreSQL sidecar。
 # 通过 cargo build --release 单独编译产物（见 .github/workflows/sidecar.yml build-artifacts job），

@@ -37,6 +37,7 @@ from pydantic_ai_harness.compaction import (
     TieredCompaction,
 )
 from pydantic_ai_harness.announce_current_time import AnnounceCurrentTime
+from pydantic_ai_harness.convert_files import ConvertFiles
 from pydantic_ai_harness.detect_loops import DetectLoops
 from pydantic_ai_harness.label_cross_model_history import LabelCrossModelHistory
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -147,6 +148,8 @@ def build_main_turn_capabilities(
 
     - C8 容错族（:func:`build_agent_resilience_capabilities`：参数修复 / 工具错误
       最小化 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型历史标注）；
+    - ``ConvertFiles``：逐请求把模型 Profile 不支持的栅格图片（含 HEIC/AVIF，经
+      ``pillow-heif`` 解码）转成 JPEG/PNG 再外发，历史保留原图；
     - ``Thinking``：仅在冻结连接显式声明 ``thinking`` 档位时挂载；
     - C7 护栏：``ToolGuardrail``（工具参数不可见字符审查）+ ``OutputGuardrail``
       （成果文本清理）；
@@ -157,9 +160,10 @@ def build_main_turn_capabilities(
       语义处理，不猜默认窗口（R21）。
     """
 
-    capabilities: list[AbstractCapability[Any]] = list(
-        build_agent_resilience_capabilities(wrap_up_before_timeout=False)
-    )
+    capabilities: list[AbstractCapability[Any]] = [
+        ConvertFiles(),
+        *build_agent_resilience_capabilities(wrap_up_before_timeout=False),
+    ]
     thinking_policy = resolve_leaf_thinking_policy(snapshot, scenario_id=scenario_id, connection_id=connection_id)
     if thinking_policy is not None:
         capabilities.append(
@@ -577,8 +581,10 @@ def build_leaf_request_capabilities(
        （显式整数 ``target_tokens``，杜绝 ``DEFAULT_CONTEXT_WINDOW``；摘要层包
        ``FallbackCompaction``，模型类异常降级零成本滑窗）+
        ``ClampOversizedMessages`` + ``CompactOnRequest``（同一兜底链）；
-    3. ``prepare_model_request`` + ``get_wrapper_model``：原生 ``FileUnderstanding``
-       直挂 → :class:`ContextWindowGate`（请求压缩 + 最终载荷终审守窗）；
+    3. ``prepare_model_request`` + ``get_wrapper_model``：原生 ``ConvertFiles``（把
+       模型 Profile 不支持的栅格图片转成 JPEG/PNG，``get_ordering()`` 已排在
+       ``FileUnderstanding`` 之前）→ 原生 ``FileUnderstanding`` 直挂 →
+       :class:`ContextWindowGate`（请求压缩 + 最终载荷终审守窗）；
     4. ``compact_history``：:class:`OverflowCompactionBridge` 委托原生
        ``SummarizingCompaction``。
 
@@ -601,6 +607,7 @@ def build_leaf_request_capabilities(
         PrepareTools(_mode_tool_filter(mode, allowed_tool_names)),
         PruneToolResults(),
         _build_tool_output_limits(),
+        ConvertFiles(),
         *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total),
     ]
     if thinking_policy is not None:

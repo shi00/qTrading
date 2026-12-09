@@ -389,7 +389,12 @@ pandas-stubs==3.1.0.261029
 pathable==0.6.0
     # via jsonschema-path
 pillow==13.0.0
-    # via astockscreener (pyproject.toml)
+    # via
+    #   astockscreener (pyproject.toml)
+    #   pillow-heif
+    #   pydantic-ai-harness
+pillow-heif==1.9.0
+    # via pydantic-ai-harness
 pip==26.3
     # via pip-api
 pip-api==0.0.35
