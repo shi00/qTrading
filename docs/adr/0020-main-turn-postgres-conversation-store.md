@@ -50,6 +50,15 @@
 
 会话分支读取改用 `store.fork(conversation_id, from_entry=..., at=..., new_conversation_id=..., scope=...)`：共享条目而非复制，原会话继续推进。旧 `cutoff_message_id` / `source_message_id` 映射到 `from_entry` / `at`；映射不成立时保持既有显式报错，不猜测。
 
+公开消息 ID（`agent_message.message_id`）与原生条目 ID（保存时新铸 uuid7）没有天然对应，S3 用**会话记录 metadata** 承载二者映射（键 `public_message_entries`，harness 原生字段，不新建表）：
+
+- 保存会话的同一事务内，按结构（而非正文匹配）登记本轮新增的用户提示条目与公开答复条目：用户提示取本次新增条目中第一条含 `UserPromptPart` 的请求，答复取最后一条含非空 `TextPart` 的响应；
+- 受理消息 ID 由 `derive_accept_identity` 在受理时确定，随 `MainTurnRequest.prompt_message_id` 传到保存点；不新增跨层查询；
+- `fork` 时按 `from_entry`（有截点）或源条目前一位的 `at`（无截点）派生，并把沿用条目在源记录中的映射继承到分支记录，供再次分支使用；
+- 旧会话在 store 无记录或没有该映射时返回「不可 fork」，调用方按公开历史一次性种子回退（与 S2 语义一致）；不会用正文相似度猜测 fork 点（R21）。
+
+同会话「修订/重答」仍按公开历史读取（`fork` 只服务新建分支会话），其退役/迁移随 S4 收口评估。压缩回执是 `CompactionReceiptPart` 消息，随会话消息一并保存/加载/共享，重启与 fork 后均可继续。
+
 ### 5. 表结构与迁移
 
 - 用 Alembic 迁移预建 `step_persistence_conv_records / _conv_entries / _conv_messages / _conv_branches`（含外键与索引）；`table` 前缀沿用 `step_persistence`（与 harness step store 一致）；
@@ -69,7 +78,7 @@
 |------|------|------|
 | S1 | Alembic 迁移 + `TABLE_DEFINITIONS` + data 层 asyncpg 适配器（含单测与真实 PG 集成测试） | 表可 upgrade/downgrade；适配器事务回滚、`ConversationConflict` savepoint 语义通过 |
 | S2 | 主回合读取改 `store.load` + 种子；运行改 `conversation=`；同事务保存 | 老会话首回合种子成功；新会话无记录返回空；保存失败整轮回滚并报 `PERSISTENCE_UNAVAILABLE` |
-| S3 | 分支读取改 `store.fork`；压缩回执随会话持久化 | 分支读取与原语义一致；重启后历史与回执可继续 |
+| S3 | 分支读取改 `store.fork`（公开消息→条目映射随会话记录 metadata 持久化）；压缩回执随会话持久化 | 分支读取与原语义一致；重启后历史与回执可继续 |
 | S4 | 收口 `_freeze_history`：仅保留「种子读取」职责，删除重复投影；评估旧标记参数退役 | `_freeze_history` 行数与分支逻辑显著缩减；相关单测更新 |
 
 ## 后果（Consequences）
