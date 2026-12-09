@@ -20,6 +20,20 @@ from services.ai_service.pricing import (
 from utils.time_utils import get_now
 
 
+def test_usage_object_forwarded_for_cache_discount():
+    """P1-1/C-4：usage_object 原样透传 cost_per_token（缓存折扣由其内部提取）。"""
+    usage = object()
+    with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
+        estimate_cost("deepseek/deepseek-chat", 1000, 100, usage_object=usage)
+
+    mock_cost.assert_called_once_with(
+        "deepseek/deepseek-chat",
+        prompt_tokens=1000,
+        completion_tokens=100,
+        usage_object=usage,
+    )
+
+
 def test_known_model_with_provider_prefix():
     """provider/model → litellm 计价并乘汇率换算为人民币。"""
     # litellm 返回每 token 美元 (in, out)；换算后 round 4 位。

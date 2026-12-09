@@ -1380,3 +1380,149 @@ class TestStrictEndpointResolution:
 
         mock_ac.assert_not_awaited()
         mock_cred.assert_not_called()
+
+
+class TestPromptCachingP11:
+    """P1-1：统一链 System Prompt 缓存断点与 prompt_cache_key 供应商收敛。"""
+
+    def test_cached_usage_yields_real_discount(self, real_litellm):
+        """真实 litellm 价格表下，缓存命中读 token 必须产生非零折扣（P1-1/C-4）。"""
+        from litellm.types.utils import Usage
+
+        from services.ai_service.pricing import estimate_cost
+
+        base_cost = estimate_cost("openai/gpt-4o", 1000, 100)
+        if base_cost is None:  # 价格表缺该模型时跳过（不把不可计价伪装成通过）
+            pytest.skip("litellm price table lacks openai/gpt-4o")
+
+        usage = Usage(
+            prompt_tokens=1000,
+            completion_tokens=100,
+            total_tokens=1100,
+            prompt_tokens_details={"cached_tokens": 800},
+        )
+        cached_cost = estimate_cost("openai/gpt-4o", 1000, 100, usage_object=usage)
+
+        if cached_cost is None:
+            pytest.fail("cached usage must be priced (None means unpriced)")
+        assert cached_cost < base_cost
+
+    async def test_long_system_prompt_injects_system_cache_point(self):
+        payload = {"system_prompt": "规则" * 2000, "prompt": "分析"}
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+            patch("services.ai_service.litellm_client._estimate_tokens", return_value=2000),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload=payload)
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider="anthropic", model="claude-sonnet-4-5", api_base="https://api.anthropic.com"),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert mock_ac.await_args.kwargs["cache_control_injection_points"] == [
+            {"location": "message", "role": "system"}
+        ]
+
+    async def test_short_system_prompt_skips_cache_point(self):
+        payload = {"system_prompt": "be terse", "prompt": "分析"}
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+            patch("services.ai_service.litellm_client._estimate_tokens", return_value=10),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload=payload)
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider="anthropic", model="claude-sonnet-4-5", api_base="https://api.anthropic.com"),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert "cache_control_injection_points" not in mock_ac.await_args.kwargs
+
+    async def test_auto_cache_provider_skips_cache_point(self):
+        """OpenAI 为自动缓存，不接受 cache_control_injection_points（长 prompt 亦然）。"""
+        payload = {"system_prompt": "规则" * 2000, "prompt": "分析"}
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+            patch("services.ai_service.litellm_client._estimate_tokens", return_value=2000),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload=payload)
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider="openai", model="gpt-4o", api_base=None),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert "cache_control_injection_points" not in mock_ac.await_args.kwargs
+
+    @pytest.mark.parametrize(
+        ("provider", "model", "api_base", "adapter_options"),
+        [
+            ("openai", "gpt-4o", None, {}),
+            ("openai", "gpt-4o", "https://api.openai.com/v1", {}),
+            ("openai", "gpt-4o", "https://proxy.example.com/v1", {"enable_prompt_cache_key": True}),
+        ],
+    )
+    async def test_prompt_cache_key_allowed_for_official_openai(
+        self, provider: str, model: str, api_base: str | None, adapter_options: dict
+    ):
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request()
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider=provider, model=model, api_base=api_base, adapter_options=adapter_options),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        key = mock_ac.await_args.kwargs["prompt_cache_key"]
+        assert key.startswith("qtrading:stock_analysis:")
+
+    @pytest.mark.parametrize(
+        ("provider", "model", "api_base"),
+        [
+            ("deepseek", "deepseek-chat", "https://api.deepseek.com"),
+            ("qwen", "qwen-max", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            ("zhipu", "glm-4", "https://open.bigmodel.cn/api/paas/v4"),
+            ("moonshot", "moonshot-v1-8k", "https://api.moonshot.cn/v1"),
+            ("minimax", "abab6.5s-chat", "https://api.minimax.chat/v1"),
+            ("anthropic", "claude-sonnet-4-5", "https://api.anthropic.com"),
+            ("google", "gemini-2.5-pro", "https://generativelanguage.googleapis.com"),
+            ("custom", "gpt-4o", "https://proxy.example.com/v1"),
+        ],
+    )
+    async def test_prompt_cache_key_never_sent_to_non_official_providers(
+        self, provider: str, model: str, api_base: str
+    ):
+        """drop_params=False 下向非官方供应商发送 prompt_cache_key 会 400/422（P1-1）。"""
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request()
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider=provider, model=model, api_base=api_base),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert "prompt_cache_key" not in mock_ac.await_args.kwargs
+        assert mock_ac.await_args.kwargs["drop_params"] is False

@@ -27,6 +27,7 @@ import logging
 import math
 import sys
 from datetime import date
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +146,7 @@ def estimate_cost(
     effective_model: str,
     input_tokens: int,
     output_tokens: int,
+    usage_object: Any | None = None,
 ) -> float | None:
     """估算一次 LLM 调用的货币成本（元），全量依托 litellm 计价。
 
@@ -155,6 +157,11 @@ def estimate_cost(
         effective_model: 生效模型标识，即 litellm 官方 key（如 ``"deepseek/deepseek-chat"``）。
         input_tokens: prompt 侧 token 数。
         output_tokens: completion 侧 token 数。
+        usage_object: 原始 LiteLLM ``Usage`` 对象（可选，P1-1）。传入后
+            ``cost_per_token`` 从中提取缓存读/写 token 并应用缓存折扣价；不得改为
+            直接传 ``cache_read_input_tokens`` kwarg——Anthropic 风格载荷会触发
+            ``cost_calculator`` 的二次累加（C-4）。``input_tokens`` 仍须为调用方
+            已归一的 prompt 侧总量（Anthropic 风格由 litellm 内部加回缓存段）。
 
     Returns:
         估算成本（元）。模型不在 litellm 价格表（cost_per_token 抛异常）、token 数为负，
@@ -178,6 +185,13 @@ def estimate_cost(
 
     effective_model = resolve_catalog_model_id(effective_model)
 
+    cost_kwargs: dict[str, Any] = {
+        "prompt_tokens": input_tokens,
+        "completion_tokens": output_tokens,
+    }
+    if usage_object is not None:
+        cost_kwargs["usage_object"] = usage_object
+
     try:
         # Mi5（review-pr1073）：惰性 import 移入 try 内部——litellm 不可用时同样按
         # 不可计价降级 None（与 cost_per_token 抛错同语义），不向上抛，保持 R21 兜底一致。
@@ -185,8 +199,7 @@ def estimate_cost(
 
         in_usd, out_usd = litellm.cost_per_token(
             effective_model,
-            prompt_tokens=input_tokens,
-            completion_tokens=output_tokens,
+            **cost_kwargs,
         )
     except Exception as e:
         # 模型不在 litellm 价格表 / litellm 不可用 → 抛异常。控制流分支：返回 None，

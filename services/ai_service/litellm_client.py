@@ -1049,6 +1049,52 @@ def _check_prompt_caching_support(model: str) -> bool:
     return False
 
 
+# P1-1：消息级缓存断点上限与 litellm.constants.MAX_CACHE_CONTROL_BLOCKS 对齐
+# （4）；此处自带常量避免导入期触达 litellm（R16）。
+_MAX_CACHE_CONTROL_BLOCKS: Final[int] = 4
+# P1-1：注入 system 缓存断点的最小 System Prompt 规模（tokens）。低于该阈值缓存
+# 收益不足以抵消断点元数据开销。
+_PROMPT_CACHE_MIN_TOKENS: Final[int] = 1024
+
+
+def _build_cache_injection_points(messages: list[dict], tools: list[dict] | None) -> list[dict]:
+    """构造消息级缓存断点（P1-1）：system + 多轮负索引 + 工具定义，上限 4 块。
+
+    ``{"index": -1}`` 为 litellm ``AnthropicCacheControlHook`` 支持的负索引（指向
+    最后一条消息，越界安全跳过）；``tool_config`` 缓存工具定义块。
+    """
+    points: list[dict] = [{"location": "message", "role": "system"}]
+    if len(messages) >= 2:
+        points.append({"location": "message", "index": -1})
+    if tools:
+        points.append({"location": "tool_config"})
+    return points[:_MAX_CACHE_CONTROL_BLOCKS]
+
+
+def _supports_prompt_cache_key(provider: str, api_base: str | None, adapter_options: Mapping[str, Any] | None) -> bool:
+    """``prompt_cache_key`` 仅 OpenAI 官方端点原生支持（P1-1）。
+
+    实测 DeepSeek / DashScope 转换器不识别该参数（仅因继承 OpenAI 配置而透出），
+    Anthropic / Gemini / Zai 在 ``drop_params=False`` 下直接抛
+    ``UnsupportedParamsError``。非官方兼容端点须经
+    ``adapter_options["enable_prompt_cache_key"]=True`` 显式开启。
+    """
+    if provider != "openai":
+        return False
+    if (adapter_options or {}).get("enable_prompt_cache_key") is True:
+        return True
+    if not api_base:
+        return True
+    return (urlparse(api_base).hostname or "").lower() == _OPENAI_DEFAULT_HOST
+
+
+def _prompt_cache_key_for(prefix: str, messages: list[dict]) -> str:
+    """生成非敏感缓存键（仅含哈希摘要，不含 prompt 正文；P1-1）。"""
+    payload = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+    return f"qtrading:{prefix}:{digest}"
+
+
 def build_router_model_list(
     failover_config: dict,
     failover_credentials: dict[str, dict] | None = None,
@@ -1452,6 +1498,9 @@ class LiteLLMClient:
                 response_content = ""
                 reasoning_content = ""
                 usage = None
+                # P1-1/C-4：保留原始 Usage 对象供缓存折扣计价（不能只存归一化 dict，
+                # 否则 cache_read/creation 丢失、整单按无折扣计价）。
+                usage_object: Any = None
 
                 _CHUNK_BUFFER_CHARS = 50
                 _content_buf: list[str] = []
@@ -1472,18 +1521,17 @@ class LiteLLMClient:
                 try:
                     response = await _ai.acompletion(stream=True, **request_params)
                     async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
+                        # P1-1：usage 提取与 choices 解耦——部分供应商末 chunk 同时
+                        # 携带 choices 与 usage，旧写法（仅在 not chunk.choices 时提取）
+                        # 会 100% 漏计。
+                        if getattr(chunk, "usage", None):
+                            usage_object = chunk.usage
+                            usage = {
+                                "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
+                                "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
+                                "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
+                            }
                         if not chunk.choices:
-                            if hasattr(chunk, "usage") and chunk.usage:
-                                # `or 0`：litellm Usage 字段为 Optional，属性存在但值
-                                # 可为 None（getattr 默认值仅对属性缺失生效）；None 传入
-                                # estimate_cost 的 `input_tokens < 0` 会抛 TypeError，
-                                # 把一次成功的流式调用误判为失败（REVIEW-04 复核 D2
-                                # 无条件 include_usage 后暴露面覆盖所有流式调用）。
-                                usage = {
-                                    "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
-                                    "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
-                                    "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
-                                }
                             continue
 
                         delta = chunk.choices[0].delta
@@ -1553,6 +1601,7 @@ class LiteLLMClient:
                         effective_model,
                         usage.get("prompt_tokens", 0),
                         usage.get("completion_tokens", 0),
+                        usage_object=usage_object,
                     )
 
                 return result
@@ -1575,6 +1624,7 @@ class LiteLLMClient:
                         effective_model,
                         result["usage"]["prompt_tokens"],
                         result["usage"]["completion_tokens"],
+                        usage_object=response.usage,
                     )
 
                 return result
@@ -1739,6 +1789,19 @@ class LiteLLMClient:
         # S4（§8.1）：JSON mode 经 payload 透传（旧链 _chat_completion 同语义）
         if payload.get("json_mode"):
             request_params["response_format"] = {"type": "json_object"}
+        # P1-1：长 System Prompt 且模型支持显式缓存点时注入消息级断点（批量选股每只
+        # 复用同一 System Prompt，命中缓存显著降本）；OpenAI/Gemini 为自动缓存，
+        # 不接受该参数，保持白名单外零注入。
+        if (
+            _is_message_cache_provider(litellm_model)
+            and _check_prompt_caching_support(litellm_model)
+            and _estimate_tokens(messages[0]["content"], litellm_model) >= _PROMPT_CACHE_MIN_TOKENS
+        ):
+            request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
+        # P1-1：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需显式
+        # enable_prompt_cache_key）；键为非敏感哈希，杜绝未知参数导致 400/422。
+        if _supports_prompt_cache_key(provider, resolved_connection.api_base, adapter_options):
+            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.scenario_id, messages)
 
         # SEC-03（R06-D2 / UIR-F23-003）：统一链云出口接既有 EgressAudit（审计状态栏
         # 消费同一账本，禁止平行账本）。每条记录 = 一次尝试的**最终结果**（意图与结果
@@ -2026,7 +2089,14 @@ class LiteLLMClient:
                 and _is_message_cache_provider(litellm_model)
                 and _check_prompt_caching_support(litellm_model)
             ):
-                request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
+                # P1-1：system + 多轮负索引 + 工具定义断点（上限 4），充分利用
+                # AnthropicCacheControlHook 的多断点能力。
+                request_params["cache_control_injection_points"] = _build_cache_injection_points(
+                    litellm_messages, chat_tools
+                )
+        # P1-1：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
+        if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
+            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.model_call_id, litellm_messages)
         thinking_summary_requested = False
         if request.thinking_policy is not None:
             effort = request.thinking_policy.get("effort")
@@ -2666,6 +2736,7 @@ class LiteLLMClient:
                             result["model"],
                             result["usage"]["prompt_tokens"],
                             result["usage"]["completion_tokens"],
+                            usage_object=response.usage,
                         )
 
                 # SEC-03（D8-04）：按真实结局记录。实际生效模型与 primary 不一致
@@ -2812,6 +2883,8 @@ class LiteLLMClient:
         response_content = ""
         reasoning_content = ""
         usage = None
+        # P1-1/C-4：保留原始 Usage 对象供缓存折扣计价。
+        usage_object: Any = None
         actual_model = primary
 
         _CHUNK_BUFFER_CHARS = 50
@@ -2833,15 +2906,16 @@ class LiteLLMClient:
         try:
             response = await router.acompletion(**router_params)
             async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
+                # P1-1：usage 提取与 choices 解耦（末 chunk 同带 choices 与 usage 时
+                # 旧写法会漏计；与 _chat_completion_litellm 同源处理）。
+                if getattr(chunk, "usage", None):
+                    usage_object = chunk.usage
+                    usage = {
+                        "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
+                        "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
+                        "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
+                    }
                 if not chunk.choices:
-                    if hasattr(chunk, "usage") and chunk.usage:
-                        # `or 0`：litellm Usage 字段为 Optional，属性存在但值可为 None
-                        # （与 _chat_completion_litellm 同源处理）。
-                        usage = {
-                            "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
-                            "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
-                            "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
-                        }
                     continue
 
                 actual_model = getattr(chunk, "model", None) or actual_model
@@ -2912,6 +2986,7 @@ class LiteLLMClient:
                 actual_model,
                 usage.get("prompt_tokens", 0),
                 usage.get("completion_tokens", 0),
+                usage_object=usage_object,
             )
         return result
 
@@ -3116,6 +3191,7 @@ _CHAT_RESERVED_PARAM_KEYS: Final[frozenset[str]] = frozenset(
         "api_version",
         "response_format",
         "tool_choice",
+        "prompt_cache_key",
     }
 )
 
