@@ -21,6 +21,7 @@ from services.agent_service.capabilities import ResearchAdmissionGuard, evaluate
 from services.agent_service.capability_wiring import (
     BOUNDARY_HOST_WIRED,
     build_agent_resilience_capabilities,
+    build_compaction_capabilities,
     build_leaf_boundary,
     build_leaf_request_capabilities,
     build_main_turn_capabilities,
@@ -672,3 +673,116 @@ class TestBuildMainTurnCapabilities:
 
         assert not any(isinstance(item, WorkLog) for item in capabilities)
         assert not any(isinstance(item, (TieredCompaction, ResetCompaction)) for item in capabilities)
+
+
+class TestBuildCompactionCapabilities:
+    """C-3.1：压缩栈唯一装配入口按 ``mode`` 产出与既有 builder 等价的栈。"""
+
+    @staticmethod
+    def _work_log() -> Any:
+        from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
+
+        return WorkLog(InMemoryWorkLogStore())
+
+    @staticmethod
+    def _leaf_summary_kwargs() -> dict[str, Any]:
+        return {
+            "summary_prompt": "summarize {messages}",
+            "instructions": "be terse",
+            "summary_window_tokens": 4096,
+            "summary_output_reserve_tokens": OUTPUT_RESERVE_TOKENS,
+            "tokenizer_model": None,
+            "supports_image_input": False,
+        }
+
+    def test_main_turn_tiers_match_legacy(self) -> None:
+        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
+
+        work_log = self._work_log()
+        capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
+
+        assert len(capabilities) == 1
+        tiered = capabilities[0]
+        assert isinstance(tiered, TieredCompaction)
+        assert [type(tier).__name__ for tier in tiered.tiers] == [
+            "ClearToolResults",
+            "SlidingWindowCompaction",
+            "ResetCompaction",
+        ]
+        reset = tiered.tiers[-1]
+        assert isinstance(reset, ResetCompaction)
+        assert reset.work_log is work_log
+        assert reset.keep_messages == 2
+
+    def test_leaf_wraps_summary_and_keeps_fallback(self) -> None:
+        from pydantic_ai_harness.compaction import ClampOversizedMessages, CompactOnRequest, TieredCompaction
+
+        capabilities = build_compaction_capabilities(
+            mode="leaf",
+            target_tokens=1000,
+            summary_keep_messages=6,
+            summary_kwargs=self._leaf_summary_kwargs(),
+        )
+
+        tiered = next(item for item in capabilities if isinstance(item, TieredCompaction))
+        assert [type(tier).__name__ for tier in tiered.tiers] == [
+            "DeduplicateFileReads",
+            "ClearToolResults",
+            "FallbackCompaction",
+        ]
+        fallback = tiered.tiers[-1]
+        assert [type(strategy).__name__ for strategy in fallback.fallback_chain] == [
+            "SummarizingCompaction",
+            "SlidingWindowCompaction",
+        ]
+        assert sum(isinstance(item, ClampOversizedMessages) for item in capabilities) == 1
+        on_request = next(item for item in capabilities if isinstance(item, CompactOnRequest))
+        assert type(on_request.strategy).__name__ == "FallbackCompaction"
+        assert sum(type(item).__name__ == "OverflowCompactionBridge" for item in capabilities) == 1
+
+    def test_main_turn_matches_builder_stack(self) -> None:
+        from pydantic_ai_harness.compaction import TieredCompaction
+        from pydantic_ai_harness.work_log import WorkLog
+
+        built = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        built_tiered = next(item for item in built if isinstance(item, TieredCompaction))
+        work_log = next(item for item in built if isinstance(item, WorkLog))
+
+        factory_tiered = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)[0]
+
+        assert isinstance(factory_tiered, TieredCompaction)
+        assert [type(tier).__name__ for tier in factory_tiered.tiers] == [
+            type(tier).__name__ for tier in built_tiered.tiers
+        ]
+
+    @pytest.mark.parametrize("bad", [True, False, 0, -1, 1.5, "10", None])
+    def test_bad_target_tokens_rejected(self, bad: Any) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            build_compaction_capabilities(mode="main_turn", target_tokens=cast(Any, bad), work_log=self._work_log())
+        assert "target_tokens must be an int >= 1" in str(excinfo.value)
+
+    def test_main_turn_requires_work_log(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            build_compaction_capabilities(mode="main_turn", target_tokens=100)
+        assert "requires a WorkLog" in str(excinfo.value)
+
+    def test_leaf_requires_summary_kwargs(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            build_compaction_capabilities(mode="leaf", target_tokens=100)
+        assert "requires summary_kwargs" in str(excinfo.value)
+
+    @pytest.mark.parametrize("bad_keep", [True, -1, 1.0, "6"])
+    def test_leaf_bad_keep_messages_rejected(self, bad_keep: Any) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            build_compaction_capabilities(
+                mode="leaf",
+                target_tokens=100,
+                summary_keep_messages=cast(Any, bad_keep),
+                summary_kwargs=self._leaf_summary_kwargs(),
+            )
+        assert "summary_keep_messages must be an int >= 0" in str(excinfo.value)
+
+    def test_unknown_mode_rejected(self) -> None:
+        with pytest.raises(ValueError) as excinfo:
+            build_compaction_capabilities(mode=cast(Any, "bogus"), target_tokens=100, work_log=self._work_log())
+        assert "unknown compaction mode" in str(excinfo.value)

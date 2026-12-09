@@ -21,7 +21,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final, Protocol
+from typing import Any, Final, Literal, Protocol
 
 from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, PrepareTools, Thinking
 from pydantic_ai.messages import ToolCallPart
@@ -76,6 +76,7 @@ __all__ = [
     "DaoResearchBoundaryPolicyProvider",
     "ResearchBoundaryRunScope",
     "build_agent_resilience_capabilities",
+    "build_compaction_capabilities",
     "build_leaf_boundary",
     "build_leaf_request_capabilities",
     "build_main_turn_capabilities",
@@ -181,16 +182,8 @@ def build_main_turn_capabilities(
         # 单回合内存日志：随本回合能力栈新建、随回合回收，不跨回合持久化（ADR-0019）。
         work_log = WorkLog(InMemoryWorkLogStore())
         capabilities.append(work_log)
-        capabilities.append(
-            TieredCompaction(
-                [
-                    ClearToolResults(),
-                    SlidingWindowCompaction(receipts=True),
-                    # 只作为最后一级策略：TieredCompaction 直接调 compact()，不触发自身触发器。
-                    ResetCompaction(work_log, keep_messages=2),
-                ],
-                target_tokens=target_tokens,
-            )
+        capabilities.extend(
+            build_compaction_capabilities(mode="main_turn", target_tokens=target_tokens, work_log=work_log)
         )
         capabilities.append(
             ContextWindowGate(
@@ -556,6 +549,91 @@ def _summarizing_fallback_chain(
     )
 
 
+CompactionMode = Literal["main_turn", "leaf"]
+
+
+def build_compaction_capabilities(
+    *,
+    mode: CompactionMode,
+    target_tokens: int,
+    work_log: WorkLog | None = None,
+    summary_keep_messages: int = 6,
+    summary_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[AbstractCapability[Any], ...]:
+    """压缩栈唯一装配入口（C-3.1）：按 ``mode`` 产出与重构前等价的能力集合。
+
+    列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
+    ``mode`` 表达，避免两处内联装配漂移。
+
+    - ``main_turn``（ADR-0019）：``TieredCompaction([ClearToolResults(),
+      SlidingWindowCompaction(receipts=True), ResetCompaction(work_log,
+      keep_messages=2)])``——不挂摘要层，也不挂 ``OverflowCompactionBridge``；
+    - ``leaf``（C-3.1）：``TieredCompaction([DeduplicateFileReads,
+      ClearToolResults, FallbackCompaction([SummarizingCompaction,
+      SlidingWindowCompaction])])`` + ``ClampOversizedMessages`` +
+      ``CompactOnRequest``（同一兜底链）+ ``OverflowCompactionBridge``。
+
+    不猜窗口：``target_tokens`` 由调用方按已知窗口算好后传入；窗口未知时不得调用本
+    函数（与两个 builder 的 fail-closed 前置一致，R21）。
+    """
+
+    if isinstance(target_tokens, bool) or not isinstance(target_tokens, int) or target_tokens < 1:
+        raise ValueError("target_tokens must be an int >= 1")
+
+    if mode == "main_turn":
+        if not isinstance(work_log, WorkLog):
+            raise ValueError("main_turn compaction requires a WorkLog")
+        return (
+            TieredCompaction(
+                [
+                    ClearToolResults(),
+                    SlidingWindowCompaction(receipts=True),
+                    # 只作为最后一级策略：TieredCompaction 直接调 compact()，不触发自身触发器。
+                    ResetCompaction(work_log, keep_messages=2),
+                ],
+                target_tokens=target_tokens,
+            ),
+        )
+
+    if mode == "leaf":
+        if (
+            isinstance(summary_keep_messages, bool)
+            or not isinstance(summary_keep_messages, int)
+            or summary_keep_messages < 0
+        ):
+            raise ValueError("summary_keep_messages must be an int >= 0")
+        if summary_kwargs is None:
+            raise ValueError("leaf compaction requires summary_kwargs")
+        kwargs: Mapping[str, Any] = summary_kwargs
+
+        def chain() -> FallbackCompaction[Any]:
+            return _summarizing_fallback_chain(
+                target_tokens=target_tokens,
+                summary_keep_messages=summary_keep_messages,
+                summary_kwargs=kwargs,
+            )
+
+        return (
+            TieredCompaction(
+                [
+                    DeduplicateFileReads(file_key=_file_read_key),
+                    ClearToolResults(),
+                    chain(),
+                ],
+                target_tokens=target_tokens,
+            ),
+            ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
+            CompactOnRequest(chain()),
+            OverflowCompactionBridge(
+                keep_tokens=max(target_tokens // 8, 1),
+                keep_messages=summary_keep_messages,
+                **kwargs,
+            ),
+        )
+
+    raise ValueError(f"unknown compaction mode: {mode!r}")
+
+
 def build_leaf_request_capabilities(
     dao: _BoundarySourceReader,
     *,
@@ -658,35 +736,17 @@ def build_leaf_request_capabilities(
         "tokenizer_model": tokenizer_model,
         "supports_image_input": supports_image_input,
     }
+    capabilities.append(FileUnderstanding(model))
     capabilities.extend(
-        [
-            FileUnderstanding(model),
-            TieredCompaction(
-                [
-                    DeduplicateFileReads(file_key=_file_read_key),
-                    ClearToolResults(),
-                    _summarizing_fallback_chain(
-                        target_tokens=target_tokens,
-                        summary_keep_messages=summary_keep_messages,
-                        summary_kwargs=summary_kwargs,
-                    ),
-                ],
-                target_tokens=target_tokens,
-            ),
-            ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
-            CompactOnRequest(
-                _summarizing_fallback_chain(
-                    target_tokens=target_tokens,
-                    summary_keep_messages=summary_keep_messages,
-                    summary_kwargs=summary_kwargs,
-                )
-            ),
-            gate,
-            OverflowCompactionBridge(
-                keep_tokens=max(target_tokens // 8, 1),
-                keep_messages=summary_keep_messages,
-                **summary_kwargs,
-            ),
-        ]
+        build_compaction_capabilities(
+            mode="leaf",
+            target_tokens=target_tokens,
+            summary_keep_messages=summary_keep_messages,
+            summary_kwargs=summary_kwargs,
+        )
     )
+    # gate 排在压缩栈之后：ContextWindowGate 走 prepare_model_request（wrapped_by
+    # FileUnderstanding），OverflowCompactionBridge 走 compact_history（innermost），
+    # 二者钩子与排序维度不重叠，列表相对顺序不影响执行。
+    capabilities.append(gate)
     return tuple(capabilities)
