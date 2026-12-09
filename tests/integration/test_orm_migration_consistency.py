@@ -40,8 +40,16 @@ pytestmark = pytest.mark.integration
 
 logger = logging.getLogger(__name__)
 
-# Tables excluded from comparison (infrastructure, not business schema)
-_EXCLUDED_TABLES = {"alembic_version"}
+# Tables excluded from comparison (infrastructure, not business schema).
+# ADR-0020 S1：harness 原生会话表由 PostgresConversationStore 直接读写、无 ORM 模型，
+# 由迁移 0054 预建；与 alembic/env.py 的 include_object 保持同一排除口径。
+_EXCLUDED_TABLES = {
+    "alembic_version",
+    "step_persistence_conv_records",
+    "step_persistence_conv_entries",
+    "step_persistence_conv_messages",
+    "step_persistence_conv_branches",
+}
 
 
 # ---------------------------------------------------------------------------

@@ -28,6 +28,15 @@ pytestmark = pytest.mark.integration
 
 EXCLUDED_COLS = set()
 
+# ADR-0020 S1：harness 原生会话表由迁移 0054 预建、无 ORM 模型，
+# metadata.create_all() 路径不会创建它们；表集合比对时与 alembic_version 同等排除。
+_MIGRATION_ONLY_TABLES = {
+    "step_persistence_conv_records",
+    "step_persistence_conv_entries",
+    "step_persistence_conv_messages",
+    "step_persistence_conv_branches",
+}
+
 logger = logging.getLogger(__name__)
 
 
@@ -226,8 +235,9 @@ class TestMetadataVsAlembicConsistency:
         meta_tables = _get_table_names(meta_engine)
         alembic_tables = _get_table_names(alembic_engine)
 
-        # Exclude alembic_version table from comparison
+        # Exclude alembic_version and migration-only tables from comparison
         alembic_tables.discard("alembic_version")
+        alembic_tables -= _MIGRATION_ONLY_TABLES
 
         missing_in_meta = alembic_tables - meta_tables
         extra_in_meta = meta_tables - alembic_tables
