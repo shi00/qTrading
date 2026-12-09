@@ -31,8 +31,8 @@ import json
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
-from typing import Any, Final
-from collections.abc import AsyncIterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Final
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 
 import sqlalchemy as sa
 from jsonschema.exceptions import SchemaError
@@ -320,6 +320,10 @@ from utils.prompt_guard import (
     convert_user_text,
     project_public_text,
 )
+
+if TYPE_CHECKING:
+    # Agent 专用依赖按需导入：主壳在缺少 pydantic_ai 时仍可导入本 DAO（零派发面）。
+    from pydantic_ai import Conversation
 
 #: observe 监听通道（§9.13「独立 LISTEN ≤1」；pg_notify payload ≤8000B）。
 _AGENT_EVENT_CHANNEL: Final = "agent_events"
@@ -7444,7 +7448,12 @@ class AgentDao(BaseDao):
     # C-03-1：可靠事件写入与读取（§4.4 包络 + §9.6 统一事件存储）
     # ------------------------------------------------------------------
 
-    async def record_event(self, request: RecordEventRequest) -> EventFact:
+    async def record_event(
+        self,
+        request: RecordEventRequest,
+        *,
+        _after_event: Callable[[AsyncConnection], Awaitable[None]] | None = None,
+    ) -> EventFact:
         """可靠事件登记事务（§4.4/§9.6）：session/execution 行锁下分配单调水位
         并落 agent_message 行，**单个显式事务**。
 
@@ -7461,7 +7470,10 @@ class AgentDao(BaseDao):
         - 锁序（§5.4 第 4 条）：执行事件先持 execution 行锁，再锁其 session，
           与 ``bind_actual_input`` / ``revise_queued`` 同序（检视 D04：统一
           execution → session，双连接不再成环死锁）；纯 session 事件只锁 session；
-        - ``body_text``/``body_ref`` 互斥（§9.6）；committed_at 取库时钟。
+        - ``body_text``/``body_ref`` 互斥（§9.6）；committed_at 取库时钟；
+        - ``_after_event`` 为同事务扩展点（ADR-0020 S2）：事件行写入后、提交前
+          以当前连接回调，供调用方在同一 ``engine.begin()`` 内追加写入（主回合
+          会话保存）。重放路径不回调（原事务已完成同批写入）。
 
         Raises:
             AgentServiceError: INPUT_INVALID（会话/执行/轮缺失、身份不一致、
@@ -7750,6 +7762,9 @@ class AgentDao(BaseDao):
                     ),
                 )
             )
+            if _after_event is not None:
+                # ADR-0020 S2：事件行已写入、事务未提交；追加写入随本事务一起提交或回滚。
+                await _after_event(conn)
             return EventFact(
                 message_id=request.message_id,
                 event_id=event_id,
@@ -7760,6 +7775,129 @@ class AgentDao(BaseDao):
                 committed_at=_wire_time(committed),
                 replayed=False,
             )
+
+    async def record_event_with_conversation(
+        self,
+        request: RecordEventRequest,
+        *,
+        conversation: Conversation,
+        scope: str,
+    ) -> EventFact:
+        """同一事务内写可靠事件并保存主回合会话（ADR-0020 S2）。
+
+        公开答复事件与 ``Conversation`` 同属一个 ``engine.begin()``：任一步失败
+        整轮回滚，不出现「事件已落库、会话未保存」的半提交（R21）。会话保存失败
+        统一转译为 ``PERSISTENCE_UNAVAILABLE``；``CancelledError`` 原样传播（R2）。
+        重放（同事件身份完整输入一致）视为原事务已完成两层写入，不再推进 revision。
+        """
+
+        from data.persistence.conversation_store_adapter import build_conversation_store
+        from pydantic_ai import Conversation
+
+        self._check_engine()
+        identity_str = f"{scope}/{request.session_id}"
+        if not isinstance(conversation, Conversation):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "conversation must be a Conversation",
+                identity_str,
+            )
+        if not isinstance(scope, str) or not scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "scope must be non-empty text", identity_str)
+
+        async def _save(current: AsyncConnection) -> None:
+            store = await build_conversation_store(current)
+            await store.save(conversation, scope=scope)
+
+        try:
+            return await self.record_event(request, _after_event=_save)
+        except asyncio.CancelledError:
+            raise
+        except AgentServiceError:
+            raise
+        except Exception as exc:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                f"conversation save failed: {type(exc).__name__}",
+                identity_str,
+            ) from exc
+
+    async def save_conversation(self, conversation: Conversation, *, scope: str) -> None:
+        """独立事务保存主回合会话（无公开事件的计划/澄清成功路径；ADR-0020 S2）。
+
+        保存失败显式报 ``PERSISTENCE_UNAVAILABLE``，不以内存文本冒充已持久化（R21）；
+        ``CancelledError`` 原样传播（R2）。
+        """
+
+        from data.persistence.conversation_store_adapter import build_conversation_store
+        from pydantic_ai import Conversation
+
+        self._check_engine()
+        identity_str = f"{scope}/{getattr(conversation, 'conversation_id', '')}"
+        if not isinstance(conversation, Conversation):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "conversation must be a Conversation",
+                identity_str,
+            )
+        if not isinstance(scope, str) or not scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "scope must be non-empty text", identity_str)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        try:
+            async with engine.begin() as conn:
+                store = await build_conversation_store(conn)
+                await store.save(conversation, scope=scope)
+        except asyncio.CancelledError:
+            raise
+        except AgentServiceError:
+            raise
+        except Exception as exc:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                f"conversation save failed: {type(exc).__name__}",
+                identity_str,
+            ) from exc
+
+    async def load_conversation(
+        self,
+        conversation_id: str,
+        *,
+        scope: str,
+        limit: int | None = None,
+    ) -> Conversation | None:
+        """只读加载主回合会话（无记录返回 ``None``，ADR-0020 S2）。
+
+        读取失败显式报 ``PERSISTENCE_UNAVAILABLE``，不静默当作「无历史」（R21）；
+        ``CancelledError`` 原样传播（R2）。
+        """
+
+        from data.persistence.conversation_store_adapter import build_conversation_store
+
+        self._check_engine()
+        identity_str = f"{scope}/{conversation_id}"
+        if not isinstance(conversation_id, str) or not conversation_id:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "conversation_id must be non-empty text", identity_str
+            )
+        if not isinstance(scope, str) or not scope:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "scope must be non-empty text", identity_str)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        try:
+            async with engine.connect() as conn:
+                store = await build_conversation_store(conn)
+                return await store.load(conversation_id, limit=limit, scope=scope)
+        except asyncio.CancelledError:
+            raise
+        except AgentServiceError:
+            raise
+        except Exception as exc:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                f"conversation load failed: {type(exc).__name__}",
+                identity_str,
+            ) from exc
 
     async def _append_session_event(
         self,

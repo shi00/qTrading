@@ -29,7 +29,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import replace
 from typing import Any, Final, Protocol
 
-from pydantic_ai import Agent, CompactionOptions, DeferredToolRequests, UsageLimits
+from pydantic_ai import Agent, CompactionOptions, Conversation, DeferredToolRequests, UsageLimits
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest
 from pydantic_ai_harness.deny_unanswered import DenyUnanswered
 from pydantic_ai_harness.planning import Planning, PlanStore
@@ -251,8 +251,13 @@ async def _invoke_agent(
     deadline: float | None = None,
     extra_capabilities: Sequence[Any] | None = None,
     on_event: StreamEventHandler | None = None,
+    conversation_out: list[Conversation] | None = None,
 ) -> Any:
-    """受治理单次原生 Agent 运行：无研究工具、无委派，固定指令与输出。"""
+    """受治理单次原生 Agent 运行：无研究工具、无委派，固定指令与输出。
+
+    ``conversation_out`` 由调用方提供时，成功运行的原生会话（含用量/暂停态）追加
+    其中（ADR-0020 S2：主回合保存以 store 为正本；失败/超限路径不追加）。
+    """
 
     agent = _build_agent(
         model,
@@ -271,11 +276,15 @@ async def _invoke_agent(
             tool_calls_limit=MAIN_TURN_MAX_TOOL_CALLS,
             cost_limit=research_cost_limit_usd(),
         ),
-        # 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀）；空集等价于旧行为。
-        "message_history": list(request.history_messages),
+        # 受理时冻结的前序上下文：以 store 为正本时传会话（含用量/修订/暂停态），
+        # 否则沿用历史文本（两者互斥，ADR-0020 S2）。
         # A-5a：受控只读工具按本次执行身份取资料/标的，模型不可指定归属。
         "deps": BuiltinReadScope(user_scope=request.identity.user_scope, execution_id=request.identity.execution_id),
     }
+    if request.conversation is not None:
+        run_kwargs["conversation"] = request.conversation
+    else:
+        run_kwargs["message_history"] = list(request.history_messages)
     if deadline is not None:
         # 桥层 model_settings 与 SDK 运行期限同取冻结绝对期限的剩余秒数（§3.1-1）。
         timeout = _remaining_turn_timeout(deadline, request.identity.execution_id)
@@ -302,6 +311,11 @@ async def _invoke_agent(
             "main turn plan truncated by run timeout",
             request.identity.execution_id,
         )
+    if conversation_out is not None:
+        # 成功运行的原生会话交回调用方保存（含 ``deferred_tool_requests`` 暂停态）。
+        conversation = getattr(result, "conversation", None)
+        if isinstance(conversation, Conversation):
+            conversation_out.append(conversation)
     return result.output
 
 
@@ -443,6 +457,7 @@ async def run_governed_turn(
         # 原生内部子请求（摘要压缩等）不带 timeout 时共享同一冻结绝对期限的剩余秒数。
         default_timeout_provider=lambda: _remaining_turn_timeout(deadline, identity.execution_id),
     )
+    conversation_out: list[Conversation] = []
     try:
         invoke_kwargs: dict[str, Any] = {
             "request": request,
@@ -458,12 +473,16 @@ async def run_governed_turn(
         if on_event is not None:
             # 仅在确有展示订阅通道时透传，未接线路径保持原非流式行为。
             invoke_kwargs["on_event"] = on_event
+        # ADR-0020 S2：原生会话由运行成功路径交回，随结果返回给保存方。
+        invoke_kwargs["conversation_out"] = conversation_out
         output = await invoke_agent(model, **invoke_kwargs)
     except asyncio.CancelledError:
         raise
     except AgentServiceError:
         raise
     except Exception as exc:
+        # ADR-0020 S2 策略：异常路径不保存半截会话（整轮回滚，R21）；仅成功运行
+        # 的原生会话随结果交回保存方，不把未完成回合冒充已持久化。
         logger.warning(
             "[MainTurnModel] governed turn failed, no fabricated answer (execution=%s): %s",
             identity.execution_id,
@@ -474,17 +493,19 @@ async def run_governed_turn(
             f"main turn model failed: {type(exc).__name__}",
             identity.execution_id,
         ) from exc
+    conversation = conversation_out[0] if conversation_out else None
     if isinstance(output, DeferredToolRequests):
         return GovernedTurnResult(
             state=LoopRunState.CLARIFIED,
             clarification=_clarification_from_deferred(output, identity.execution_id),
+            conversation=conversation,
         )
     if not isinstance(output, str) or not output.strip():
         raise AgentServiceError(AgentErrorCode.OPERATION_UNKNOWN, "empty main turn answer", identity.execution_id)
     if request.mode is Mode.PLAN:
         await _confirmed_plan_revision(plan_store, identity.execution_id)
-        return GovernedTurnResult(state=LoopRunState.PLANNED, text=output)
-    return GovernedTurnResult(state=LoopRunState.ANSWERED, text=output)
+        return GovernedTurnResult(state=LoopRunState.PLANNED, text=output, conversation=conversation)
+    return GovernedTurnResult(state=LoopRunState.ANSWERED, text=output, conversation=conversation)
 
 
 def _default_model_factory(*args: Any, **kwargs: Any) -> Any:

@@ -1502,6 +1502,8 @@ async def wire_agent_runtime(
             if builtin_read_provider is None
             else build_builtin_read_tools(builtin_read_provider, mode=Mode.DISCUSS)
         ),
+        # ADR-0020 S2：计划/澄清成功路径的原生会话保存（讨论答复与事件同事务写入）。
+        conversation_saver=dao,
     )
     intake = MainTurnIntake(
         facade,
@@ -1514,6 +1516,8 @@ async def wire_agent_runtime(
         session_models=session_models,
         # 主回合多轮上下文：受理前按用户域读取会话/分支因果前缀的公开历史（R9 脱敏）。
         history_source=AgentDaoHistorySource(dao, user_scope=user_scope),
+        # ADR-0020 S2：会话以 store 为正本；无记录时按公开历史一次性播种。
+        conversation_store=dao,
     )
     return AgentWiring(
         service=facade,

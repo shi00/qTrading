@@ -39,6 +39,7 @@ from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any, Final, Protocol, cast
 
+from pydantic_ai import Conversation
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse
 from pydantic_ai_harness.planning import PlanStore
 
@@ -125,6 +126,9 @@ MAIN_TURN_MODEL_REF: Final[str] = "agent_research:governed"
 
 #: 澄清问题的可答窗口：超期即不再注入下一轮，不把过期问答冒充已澄清。
 CLARIFICATION_VALIDITY: Final[timedelta] = timedelta(days=7)
+
+#: 单回合加载的会话消息上限（与 ``AgentDaoHistorySource`` 的公开历史上限同量级）。
+CONVERSATION_HISTORY_LIMIT: Final[int] = 2000
 
 #: 计划引用在冻结 manifest 中的顶层键（「开始这份计划」新意图据此定位已审版本）。
 PLAN_REFERENCE_KEY: Final[str] = "plan_ref"
@@ -265,6 +269,8 @@ class GovernedTurnResult:
     state: LoopRunState
     text: str | None = None
     clarification: ClarificationProposal | None = None
+    #: 本回合运行产生的原生会话（含用量/修订/暂停态）；未接线或替身运行时为 None。
+    conversation: Conversation | None = None
 
 
 class ResearchResultStore(Protocol):
@@ -342,6 +348,16 @@ class PublicMessageStore(Protocol):
 
     async def record_event(self, request: RecordEventRequest) -> EventFact: ...
 
+    async def record_event_with_conversation(
+        self,
+        request: RecordEventRequest,
+        *,
+        conversation: Conversation,
+        scope: str,
+    ) -> EventFact:
+        """同一事务写公开消息事件与原生会话（生产为 ``AgentDao.record_event_with_conversation``）。"""
+        ...
+
 
 class DiscussionAnswerRecorder:
     """把讨论直答作为 ``assistant`` 公开消息写入会话历史。
@@ -356,7 +372,7 @@ class DiscussionAnswerRecorder:
     def __init__(self, store: PublicMessageStore) -> None:
         self._store = store
 
-    async def record(self, *, identity: LoopIdentity, text: str) -> None:
+    async def record(self, *, identity: LoopIdentity, text: str, conversation: Conversation | None = None) -> None:
         if not isinstance(text, str) or not text.strip():
             raise AgentServiceError(
                 AgentErrorCode.INPUT_INVALID,
@@ -376,28 +392,35 @@ class DiscussionAnswerRecorder:
             ],
         )
         occurred_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-        await self._store.record_event(
-            RecordEventRequest(
-                user_scope=identity.user_scope,
-                session_id=identity.session_id,
-                message_id=message_id,
-                native_event_id=message_id,
-                event_kind=EventKind.PUBLIC_MESSAGE_SAVED,
-                subject_id=message_id,
-                subject_revision=1,
-                payload_kind=EventPayloadKind.PUBLIC_MESSAGE.value,
-                payload_canonical_json=json_doc(
-                    {"schema_version": 1, "message_id": message_id, "role": MessageRole.ASSISTANT.value}
-                ),
-                occurred_at=occurred_at,
-                role=MessageRole.ASSISTANT,
-                body_text=text,
-                # 模型答复可能承载外部资料内容：按不可信文本中和后再投影
-                # （原值仍落 body_text，公开导出/搜索投影经 R9 脱敏）。
-                body_untrusted=True,
-                search_text=text,
-            )
+        request = RecordEventRequest(
+            user_scope=identity.user_scope,
+            session_id=identity.session_id,
+            message_id=message_id,
+            native_event_id=message_id,
+            event_kind=EventKind.PUBLIC_MESSAGE_SAVED,
+            subject_id=message_id,
+            subject_revision=1,
+            payload_kind=EventPayloadKind.PUBLIC_MESSAGE.value,
+            payload_canonical_json=json_doc(
+                {"schema_version": 1, "message_id": message_id, "role": MessageRole.ASSISTANT.value}
+            ),
+            occurred_at=occurred_at,
+            role=MessageRole.ASSISTANT,
+            body_text=text,
+            # 模型答复可能承载外部资料内容：按不可信文本中和后再投影
+            # （原值仍落 body_text，公开导出/搜索投影经 R9 脱敏）。
+            body_untrusted=True,
+            search_text=text,
         )
+        if conversation is None:
+            await self._store.record_event(request)
+        else:
+            # ADR-0020 S2：答复事件与原生会话同一事务提交或回滚。
+            await self._store.record_event_with_conversation(
+                request,
+                conversation=conversation,
+                scope=identity.user_scope,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -738,6 +761,24 @@ class SessionHistoryReader(Protocol):
     ) -> Sequence[ModelMessage]: ...
 
 
+class ConversationHistoryStore(Protocol):
+    """原生会话读取端口（生产为 ``AgentDao.load_conversation``，ADR-0020 S2）。"""
+
+    async def load_conversation(
+        self,
+        conversation_id: str,
+        *,
+        scope: str,
+        limit: int | None = None,
+    ) -> Conversation | None: ...
+
+
+class ConversationSaver(Protocol):
+    """原生会话保存端口（生产为 ``AgentDao.save_conversation``，ADR-0020 S2）。"""
+
+    async def save_conversation(self, conversation: Conversation, *, scope: str) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class MainTurnRequest:
     """一次主回合的冻结身份、模式与提示（模式只由用户选择，模型不得切换）。"""
@@ -754,6 +795,8 @@ class MainTurnRequest:
     preferred_connection_id: str | None = None
     #: 受理时冻结的前序公开消息（同会话追问 / 修订 / 分支前缀的因果截断结果）。
     history_messages: tuple[ModelMessage, ...] = ()
+    #: 本回合的原生会话上下文（store 为正本时非空；与 ``history_messages`` 二选一）。
+    conversation: Conversation | None = None
     #: 本轮前主动整理上下文（历史压缩）；``compact_focus`` 为可选保留重点。
     compact: bool = False
     compact_focus: str | None = None
@@ -781,6 +824,8 @@ class MainTurnRequest:
             not isinstance(item, (ModelRequest, ModelResponse)) for item in self.history_messages
         ):
             raise ValueError("main turn history_messages must be a tuple of ModelMessage")
+        if self.conversation is not None and not isinstance(self.conversation, Conversation):
+            raise ValueError("main turn conversation must be a Conversation")
         if not isinstance(self.compact, bool):
             raise ValueError("main turn compact must be a bool")
         if self.compact_focus is not None and (
@@ -826,12 +871,42 @@ class MainTurnRunner:
         plan_store_factory: Any | None = None,
         turn_factory: TurnFactory | None = None,
         answer_messages: DiscussionAnswerRecorder | None = None,
+        conversation_saver: ConversationSaver | None = None,
     ) -> None:
         self._producer = producer
         self._tools = tools
         self._plan_store_factory = plan_store_factory
         self._turn_factory = turn_factory
         self._answer_messages = answer_messages
+        self._conversation_saver = conversation_saver
+
+    async def _persist_conversation(
+        self,
+        request: MainTurnRequest,
+        conversation: Conversation | None,
+    ) -> None:
+        """按本回合是否以 store 为正本保存原生会话（ADR-0020 S2）。
+
+        未参与 store（``request.conversation is None``）时不保存；参与但保存端口
+        未接线或会话不可得即显式失败，不以「已答复」冒充「已持久化」（R21）。
+        """
+
+        if request.conversation is None:
+            return
+        if conversation is None:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                "main turn conversation unavailable",
+                f"{request.identity.user_scope}/{request.identity.execution_id}",
+            )
+        saver = self._conversation_saver
+        if saver is None:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                "conversation store not wired",
+                f"{request.identity.user_scope}/{request.identity.execution_id}",
+            )
+        await saver.save_conversation(conversation, scope=request.identity.user_scope)
 
     async def run(self, request: MainTurnRequest, *, turn: GovernedTurnRunner | None = None) -> MainTurnOutcome:
         """推进一次主回合；计划成功交付时返回原生 ``Planning`` 保存的计划引用。"""
@@ -851,8 +926,11 @@ class MainTurnRunner:
                 request.identity.execution_id,
             )
         result = await runner()
+        conversation = result.conversation
         if result.clarification is not None:
-            # 澄清终态无成果，也不存在可保存的计划版（不伪造计划/直答）。
+            # 澄清终态无成果，也不存在可保存的计划版（不伪造计划/直答）；
+            # 暂停态随会话保存，下一回合可继续（ADR-0020）。
+            await self._persist_conversation(request, conversation)
             outcome = LoopRunOutcome(
                 state=LoopRunState.CLARIFIED,
                 result=None,
@@ -872,6 +950,7 @@ class MainTurnRunner:
                     "empty plan steps",
                     request.identity.execution_id,
                 )
+            await self._persist_conversation(request, conversation)
             plan_reference = PlanReference(execution_id=request.identity.execution_id, plan_revision=revision)
             outcome = LoopRunOutcome(state=LoopRunState.PLANNED, result=None, turns=1, tool_calls=0, delegations=0)
             return MainTurnOutcome(outcome=outcome, plan_reference=plan_reference)
@@ -889,7 +968,18 @@ class MainTurnRunner:
                 "discussion answer message store not wired",
                 f"{request.identity.user_scope}/{request.identity.execution_id}",
             )
-        await self._answer_messages.record(identity=request.identity, text=text)
+        if request.conversation is not None and conversation is None:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                "main turn conversation unavailable",
+                f"{request.identity.user_scope}/{request.identity.execution_id}",
+            )
+        # 以 store 为正本时答复事件与会话同事务提交；否则保持旧 record_event 行为。
+        await self._answer_messages.record(
+            identity=request.identity,
+            text=text,
+            conversation=conversation if request.conversation is not None else None,
+        )
         outcome = LoopRunOutcome(
             state=LoopRunState.ANSWERED,
             result=None,
@@ -973,6 +1063,7 @@ class MainTurnIntake:
         dispatcher: ResearchDispatcher | None = None,
         session_models: SessionModelStore | None = None,
         history_source: SessionHistoryReader | None = None,
+        conversation_store: ConversationHistoryStore | None = None,
     ) -> None:
         self._facade = facade
         self._manifest_reader = manifest_reader
@@ -983,6 +1074,7 @@ class MainTurnIntake:
         self._dispatcher = dispatcher
         self._session_models = session_models
         self._history_source = history_source
+        self._conversation_store = conversation_store
 
     async def start_question(
         self,
@@ -1078,11 +1170,14 @@ class MainTurnIntake:
             deep_review=deep_review,
             source_refs=source_refs,
         )
-        # 受理前冻结前序公开历史：新会话必为空；修订/分支由端口按因果截点投影。
+        # 受理前冻结前序上下文：store 命中即以会话为正本；无记录按公开历史一次性
+        # 播种；修订/分支截断标记在 S2 仍走公开历史读取（fork 迁移见 S3）。
+        conversation: Conversation | None = None
         history_messages: tuple[ModelMessage, ...] = ()
-        if self._main_turn is not None and not created_session:
-            history_messages = await self._freeze_history(
+        if self._main_turn is not None:
+            conversation, history_messages = await self._prepare_conversation(
                 target_session,
+                created=created_session,
                 cutoff_message_id=revise_causal_cutoff_message_id,
                 source_message_id=revise_source_message_id,
             )
@@ -1096,6 +1191,7 @@ class MainTurnIntake:
                 revise_source_message_id=revise_source_message_id,
                 revise_causal_cutoff_message_id=revise_causal_cutoff_message_id,
                 history_messages=history_messages,
+                conversation=conversation,
             )
         result = await self._submit(
             target_session,
@@ -1118,6 +1214,7 @@ class MainTurnIntake:
                     clarification_answers=clarification_answers,
                     preferred_connection_id=preferred_connection_id,
                     history_messages=history_messages,
+                    conversation=conversation,
                     # B-3：用户显式要求本轮前整理上下文（可选保留重点）。
                     compact=compact,
                     compact_focus=compact_focus,
@@ -1166,6 +1263,51 @@ class MainTurnIntake:
         )
         return tuple(messages)
 
+    async def _prepare_conversation(
+        self,
+        session_id: str,
+        *,
+        created: bool,
+        cutoff_message_id: str | None,
+        source_message_id: str | None,
+    ) -> tuple[Conversation | None, tuple[ModelMessage, ...]]:
+        """加载或播种本回合原生会话（ADR-0020 S2）。
+
+        - 未接线会话存储：保持旧 ``message_history`` 行为（会话为 ``None``）；
+        - 新会话：空会话作为一次性起点，运行成功后首次保存；
+        - 既有会话：``store.load`` 命中即以 store 为正本；未命中按公开历史一次性
+          播种（不双写、不迁移旧表，ADR-0020 §3）；
+        - 修订/分支截断标记在 S2 仍走公开历史读取（``fork`` 迁移见 S3），本回合
+          不落会话语义；读取失败原样传播（含 ``CancelledError``，R2）。
+        """
+
+        store = self._conversation_store
+        if store is None:
+            if created:
+                return None, ()
+            return None, await self._freeze_history(
+                session_id,
+                cutoff_message_id=cutoff_message_id,
+                source_message_id=source_message_id,
+            )
+        if created:
+            return Conversation(conversation_id=session_id), ()
+        if cutoff_message_id is not None or source_message_id is not None:
+            return None, await self._freeze_history(
+                session_id,
+                cutoff_message_id=cutoff_message_id,
+                source_message_id=source_message_id,
+            )
+        loaded = await store.load_conversation(
+            session_id,
+            scope=self._user_scope,
+            limit=CONVERSATION_HISTORY_LIMIT,
+        )
+        if loaded is not None:
+            return loaded, ()
+        seeded = await self._freeze_history(session_id, cutoff_message_id=None, source_message_id=None)
+        return Conversation(conversation_id=session_id, messages=list(seeded)), ()
+
     async def _resolve_preferred_connection(self, session_id: str, model_connection_id: str | None) -> str | None:
         """解析本回合首选模型连接：显式选择即写入会话键，否则沿用既有会话值。
 
@@ -1201,6 +1343,7 @@ class MainTurnIntake:
         revise_source_message_id: str | None = None,
         revise_causal_cutoff_message_id: str | None = None,
         history_messages: tuple[ModelMessage, ...] = (),
+        conversation: Conversation | None = None,
     ) -> MainTurnIntakeResult:
         """执行模式首问：受理（不自动派发）→ 主回合产出计划 → 显式派发。
 
@@ -1236,6 +1379,7 @@ class MainTurnIntake:
                     clarification_answers=clarification_answers,
                     preferred_connection_id=preferred_connection_id,
                     history_messages=history_messages,
+                    conversation=conversation,
                 )
             )
         except asyncio.CancelledError:
