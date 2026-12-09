@@ -52,6 +52,24 @@ def test_catalog_prefix_mapped_for_pricing():
     assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
 
 
+def test_shared_run_prefix_mapped_by_model_brand():
+    """P0-3：openai 运行前缀下的国内模型按品牌回溯官方目录键，不按运行前缀计价。"""
+    cases = (
+        ("openai/qwen-plus", "dashscope/qwen-plus"),
+        ("openai/glm-4.5", "zai/glm-4.5"),
+        ("google/gemini-2.5-pro", "gemini/gemini-2.5-pro"),
+    )
+    for effective_model, expected in cases:
+        with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
+            cost = cast(float, estimate_cost(effective_model, 100, 50))
+        mock_cost.assert_called_once_with(
+            expected,
+            prompt_tokens=100,
+            completion_tokens=50,
+        )
+        assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+
+
 def test_cached_prompt_tokens_passed_through_once():
     """缓存命中：prompt_tokens 已含缓存段（供应商口径），计价只透传原值一次，不重复/漏计。"""
     # prompt_tokens 含缓存命中段（如 400k cached），不得再叠加缓存 token 另计一次。

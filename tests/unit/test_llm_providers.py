@@ -567,6 +567,49 @@ class TestLitellmHelperFunctions:
         assert llm_providers._normalize_model_id("deepseek/v2") == "v2"
         assert llm_providers._normalize_model_id("gpt-4o") == "gpt-4o"
 
+
+class TestResolveCatalogModelId:
+    """P0-3：运行前缀与目录键严格分离，能力/计价/分词查询统一归一到官方目录键。"""
+
+    def test_project_provider_prefixed(self):
+        assert llm_providers.resolve_catalog_model_id("qwen/qwen-max") == "dashscope/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("zhipu/glm-4.5") == "zai/glm-4.5"
+        assert llm_providers.resolve_catalog_model_id("google/gemini-2.5-pro") == "gemini/gemini-2.5-pro"
+
+    def test_two_arg_form(self):
+        assert llm_providers.resolve_catalog_model_id("qwen", "qwen-plus") == "dashscope/qwen-plus"
+        assert llm_providers.resolve_catalog_model_id("google", "gemini-2.5-pro") == "gemini/gemini-2.5-pro"
+
+    def test_shared_run_prefix_brand_disambiguation(self):
+        # openai 被 qwen/zhipu/moonshot/minimax 共享为运行前缀，须按模型品牌回溯目录键。
+        assert llm_providers.resolve_catalog_model_id("openai/qwen-max") == "dashscope/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("openai/glm-4.5") == "zai/glm-4.5"
+        assert llm_providers.resolve_catalog_model_id("openai/kimi-k2-0905-preview") == "moonshot/kimi-k2-0905-preview"
+        assert llm_providers.resolve_catalog_model_id("openai/MiniMax-M2") == "minimax/MiniMax-M2"
+
+    def test_bare_model_brand_resolution(self):
+        assert llm_providers.resolve_catalog_model_id("qwen-max") == "dashscope/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("glm-4.5") == "zai/glm-4.5"
+
+    def test_passthrough_for_unchanged_catalog_keys(self):
+        assert llm_providers.resolve_catalog_model_id("openai/gpt-4o") == "openai/gpt-4o"
+        assert llm_providers.resolve_catalog_model_id("openai/o3-pro") == "openai/o3-pro"
+        assert llm_providers.resolve_catalog_model_id("deepseek/deepseek-chat") == "deepseek/deepseek-chat"
+        assert llm_providers.resolve_catalog_model_id("anthropic/claude-opus-4-6") == "anthropic/claude-opus-4-6"
+        assert llm_providers.resolve_catalog_model_id("gemini/gemini-2.5-pro") == "gemini/gemini-2.5-pro"
+        assert llm_providers.resolve_catalog_model_id("azure/my-deployment") == "azure/my-deployment"
+        assert llm_providers.resolve_catalog_model_id("custom/mystery-xyz") == "custom/mystery-xyz"
+
+    def test_empty_input(self):
+        assert llm_providers.resolve_catalog_model_id("") == ""
+        assert llm_providers.resolve_catalog_model_id("   ") == ""
+        assert llm_providers.resolve_catalog_model_id("qwen", "") == "dashscope"
+
+    def test_idempotent(self):
+        for value in ("qwen/qwen-max", "openai/qwen-max", "google/gemini-2.5-pro", "openai/gpt-4o"):
+            once = llm_providers.resolve_catalog_model_id(value)
+            assert llm_providers.resolve_catalog_model_id(once) == once
+
     def test_extract_context_prioritizes_input_tokens(self):
         assert llm_providers._extract_context({"max_input_tokens": 100, "max_tokens": 50}) == 100
         assert llm_providers._extract_context({"max_tokens": 50}) == 50

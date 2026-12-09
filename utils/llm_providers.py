@@ -268,6 +268,77 @@ def _resolve_catalog_key(provider_id: str) -> str:
     return LLM_PROVIDERS.get(provider_id, {}).get("litellm_catalog_key") or provider_id
 
 
+# 品牌前缀 → provider_id（P0-3：共享运行前缀下的模型回溯目录键）。
+# 仅用于能力/计价/分词查询键归一，不参与 UI 目录投影过滤（避免误删目录条目）。
+# 覆盖 litellm_prefix 与 litellm_catalog_key 不一致、或运行前缀被多供应商共享的品牌。
+_CATALOG_BRAND_PROVIDER_IDS: dict[str, str] = {
+    "qwen": "qwen",
+    "glm": "zhipu",
+    "chatglm": "zhipu",
+    "kimi": "moonshot",
+    "moonshot": "moonshot",
+    "minimax": "minimax",
+    "gemini": "google",
+}
+
+
+def _resolve_brand_provider_id(model_id: str) -> str | None:
+    """按模型品牌前缀回溯项目 provider_id（大小写不敏感；无匹配返回 None）。"""
+    lowered = model_id.lower()
+    for prefix, provider_id in _CATALOG_BRAND_PROVIDER_IDS.items():
+        if lowered.startswith(prefix):
+            return provider_id
+    return None
+
+
+def resolve_catalog_model_id(provider_or_model: str, model: str | None = None) -> str:
+    """把项目/运行标识归一为 litellm 官方目录键（能力/计价/分词查询键）。
+
+    严格分离「运行路由前缀（``litellm_prefix``，如 qwen/zhipu 实际走 openai）」与
+    「目录/能力/计价/分词查询键（``litellm_catalog_key``，如 dashscope/zai）」：
+    运行路由仍由 ``_build_litellm_params`` 按 litellm_prefix 拼接，本函数只服务查询侧。
+
+    支持两种调用形态::
+
+        resolve_catalog_model_id("qwen/qwen-max")      # "dashscope/qwen-max"
+        resolve_catalog_model_id("qwen", "qwen-max")   # "dashscope/qwen-max"
+
+    判定顺序：
+    1. 前导段为项目 provider_id（qwen/zhipu/google…）→ 改为其 catalog key；
+    2. 前导段非 provider_id（如共享运行前缀 "openai"）→ 按模型品牌前缀消歧
+       （openai/qwen-max → dashscope/qwen-max、openai/glm-4.5 → zai/glm-4.5）；
+    3. 无斜杠的裸模型名 → 仅按品牌前缀补齐目录键（qwen-max → dashscope/qwen-max）；
+    4. 其余原样透传（deepseek/*、anthropic/*、openai/gpt-4o、无法判定的自定义模型）。
+
+    纯函数、无 IO；重复调用幂等。
+    """
+    text = (provider_or_model or "").strip()
+    if model is not None:
+        provider_token = text
+        model_token = model.strip()
+    else:
+        provider_token, sep, tail = text.partition("/")
+        if sep and tail:
+            model_token = tail
+        else:
+            provider_token, model_token = "", text
+
+    if model_token:
+        brand_provider = _resolve_brand_provider_id(model_token)
+        if brand_provider is not None:
+            brand_catalog = _resolve_catalog_key(brand_provider)
+            if brand_catalog and brand_catalog != provider_token:
+                return f"{brand_catalog}/{model_token}"
+
+    if provider_token:
+        if provider_token in LLM_PROVIDERS:
+            catalog_key = _resolve_catalog_key(provider_token)
+            return f"{catalog_key}/{model_token}" if model_token else catalog_key
+        return f"{provider_token}/{model_token}" if model_token else provider_token
+
+    return model_token
+
+
 def _extract_context(cost_entry: dict) -> int:
     """从 litellm.model_cost 的模型条目中取 context（首非零 token 上限，缺全退 0）。
 

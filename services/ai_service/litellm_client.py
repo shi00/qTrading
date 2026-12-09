@@ -671,9 +671,14 @@ def _check_reasoning_support(model: str) -> bool:
     R16: litellm 惰性加载后，__init__ 链不得触发 import。此处仅当 litellm 已加载
     （模块级符号非 None）时才用 litellm.utils.supports_reasoning；未加载或调用异常
     时保守返回 ``False``（不可判定即视为不支持，见 §3.1c-review #2）。
+
+    P0-3：先经 ``resolve_catalog_model_id`` 把运行前缀（qwen/openai/google…）归一为
+    litellm 官方目录键（dashscope/zai/gemini…），否则国内模型与 Gemini 能力恒判 False。
     """
     import services.ai_service as _ai
+    from utils.llm_providers import resolve_catalog_model_id
 
+    model = resolve_catalog_model_id(model)
     if _ai.litellm is not None:
         try:
             return _ai.litellm.utils.supports_reasoning(model=model)
@@ -698,7 +703,9 @@ def _check_response_schema_support(model: str) -> bool:
     保持既有 ``json_object`` 路径，行为退化为现状（不回归）。
     """
     import services.ai_service as _ai
+    from utils.llm_providers import resolve_catalog_model_id
 
+    model = resolve_catalog_model_id(model)
     if _ai.litellm is not None:
         try:
             return _ai.litellm.utils.supports_response_schema(model=model)
@@ -732,7 +739,9 @@ def _check_prompt_caching_support(model: str) -> bool:
     策略，不以非法外参触发 ``drop_params=False`` 拒绝）。
     """
     import services.ai_service as _ai
+    from utils.llm_providers import resolve_catalog_model_id
 
+    model = resolve_catalog_model_id(model)
     if _ai.litellm is not None:
         try:
             return _ai.litellm.utils.supports_prompt_caching(model=model)

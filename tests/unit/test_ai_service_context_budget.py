@@ -208,6 +208,18 @@ class TestCountTokensWithBasis:
         assert count == 11
         assert verified is True
 
+    def test_catalog_key_applied_for_token_counter(self):
+        """P0-3：分词查询键同样归一到 litellm 目录键（openai/qwen-max → dashscope/qwen-max）。"""
+        with (
+            patch("litellm.token_counter", return_value=9) as mock_tc,
+            patch("services.ai_service.token_budget._model_has_verified_encoder", return_value=True),
+        ):
+            count, verified = count_tokens_with_basis("hi", "openai/qwen-max")
+
+        assert count == 9
+        assert verified is True
+        mock_tc.assert_called_once_with(model="dashscope/qwen-max", text="hi")
+
     def test_unknown_encoder_is_not_verified(self):
         """未知编码器（仅默认分词器兜底）即便计数成功也不得标为已核（R21 / D6-13）。"""
         for model in ("ollama/qwen3:8b", "custom/mystery-xyz"):

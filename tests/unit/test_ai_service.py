@@ -17,6 +17,7 @@ from services.ai_service import (
     LITELLM_AVAILABLE,
     _check_reasoning_support,
     _check_response_schema_support,
+    _check_prompt_caching_support,
     STRATEGY_CONTEXT_MAX_LEN,
     VALID_RECOMMENDATIONS,
     _FREE_TEXT_MAX_LEN,
@@ -1542,6 +1543,38 @@ class TestCheckReasoningSupportWithLitellm:
         with patch("services.ai_service.LITELLM_AVAILABLE", True):
             result = _check_reasoning_support("deepseek-v4-pro")
             assert isinstance(result, bool)
+
+
+class TestCapabilityCatalogKeyResolution:
+    """P0-3：能力探测统一使用 litellm 官方目录键（运行前缀 litellm_prefix 与目录键分离）。"""
+
+    def test_reasoning_probe_uses_catalog_key(self):
+        stub = MagicMock()
+        stub.utils.supports_reasoning.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_reasoning_support("qwen/qwen-max") is True
+        stub.utils.supports_reasoning.assert_called_once_with(model="dashscope/qwen-max")
+
+    def test_response_schema_probe_uses_catalog_key(self):
+        stub = MagicMock()
+        stub.utils.supports_response_schema.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_response_schema_support("openai/glm-4.5") is True
+        stub.utils.supports_response_schema.assert_called_once_with(model="zai/glm-4.5")
+
+    def test_prompt_caching_probe_uses_catalog_key(self):
+        stub = MagicMock()
+        stub.utils.supports_prompt_caching.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_prompt_caching_support("google/gemini-2.5-pro") is True
+        stub.utils.supports_prompt_caching.assert_called_once_with(model="gemini/gemini-2.5-pro")
+
+    def test_already_catalog_key_is_passthrough(self):
+        stub = MagicMock()
+        stub.utils.supports_reasoning.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_reasoning_support("anthropic/claude-opus-4-6") is True
+        stub.utils.supports_reasoning.assert_called_once_with(model="anthropic/claude-opus-4-6")
 
 
 class TestBuildLiteLLMParamsBoundaryConditions:

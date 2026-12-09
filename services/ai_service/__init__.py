@@ -52,6 +52,7 @@ from services.ai_service.litellm_client import (
     LiteLLMClient,
     _check_reasoning_support,
     _check_response_schema_support as _check_response_schema_support,
+    _check_prompt_caching_support as _check_prompt_caching_support,
     _ensure_litellm_loaded as _ensure_litellm_loaded,
     _ensure_router_loaded as _ensure_router_loaded,
     _litellm_import_attempted as _litellm_import_attempted,

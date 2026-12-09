@@ -83,17 +83,14 @@ def estimate_cost(
     if input_tokens < 0 or output_tokens < 0:
         return None
 
-    # AI-01 §3.1c-review #1：计价键回溯。effective_model 形如 ``<provider>/<model>``
-    # （provider 为项目 provider_id），但对 qwen 等 provider，litellm ``cost_per_token``
-    # 不认 ``qwen/`` 前缀（探针实测抛 BadRequestError）。以 ``litellm_catalog_key``
-    # （如 qwen→dashscope）覆盖计价前缀为 litellm 官方 key 后再交 ``cost_per_token``。
-    effective_provider, sep, model_id = effective_model.partition("/")
-    if sep:
-        from utils.llm_providers import _resolve_catalog_key
+    # AI-01 §3.1c-review #1 / P0-3：计价键回溯。effective_model 形如 ``<provider>/<model>``
+    # （provider 为项目 provider_id 或运行前缀），但对 qwen 等 provider，litellm
+    # ``cost_per_token`` 不认 ``qwen/`` 前缀（探针实测抛 BadRequestError）。统一经
+    # ``resolve_catalog_model_id`` 归一为 litellm 官方目录键（qwen→dashscope、
+    # zhipu→zai、google→gemini），覆盖共享运行前缀 openai 下的国内模型。
+    from utils.llm_providers import resolve_catalog_model_id
 
-        catalog_key = _resolve_catalog_key(effective_provider)
-        if catalog_key and catalog_key != effective_provider:
-            effective_model = f"{catalog_key}/{model_id}"
+    effective_model = resolve_catalog_model_id(effective_model)
 
     try:
         # Mi5（review-pr1073）：惰性 import 移入 try 内部——litellm 不可用时同样按

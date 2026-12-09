@@ -90,8 +90,14 @@ def _litellm_token_count(text: str, model: str | None) -> int | None:
 
     失败状态仅对规范化后的 ``model`` 生效（同一模型的其它调用连坐，但其它模型不受影响）；
     冷却窗口过后重试，成功即清除失败记录，允许瞬时异常恢复（D6-13）。
+
+    P0-3：``model`` 先经 ``resolve_catalog_model_id`` 归一为 litellm 官方目录键，
+    避免 ``qwen/``、``openai/glm-*`` 等运行前缀导致 tokenizer 解析失败。
     """
-    key = _normalize_model_key(model)
+    from utils.llm_providers import resolve_catalog_model_id
+
+    resolved_model = resolve_catalog_model_id(model) if model else ""
+    key = _normalize_model_key(resolved_model)
     now = time.monotonic()
     with _token_counter_lock:
         failed_at = _token_counter_failures.get(key)
@@ -100,7 +106,7 @@ def _litellm_token_count(text: str, model: str | None) -> int | None:
     try:
         import litellm  # type: ignore[import-untyped]  # litellm 无类型存根，惰性加载
 
-        count = int(litellm.token_counter(model=model or "", text=text))
+        count = int(litellm.token_counter(model=resolved_model, text=text))
     except Exception:
         with _token_counter_lock:
             _token_counter_failures[key] = time.monotonic()
@@ -179,8 +185,12 @@ def _model_has_verified_encoder(model: str) -> bool:
     1. ``tiktoken.encoding_name_for_model`` 显式映射（不依赖 litellm 内部符号）；
     2. litellm 专属 HuggingFace tokenizer（兼容 ``select_tokenizer`` /
        ``_select_tokenizer``；符号缺失只告警一次，禁止静默吞错）。
+
+    P0-3：查询前先归一为 litellm 官方目录键（qwen→dashscope、zhipu→zai、google→gemini）。
     """
-    model = model.strip()
+    from utils.llm_providers import resolve_catalog_model_id
+
+    model = resolve_catalog_model_id(model).strip()
     if not model:
         return False
     if _tiktoken_has_explicit_encoding(model):
