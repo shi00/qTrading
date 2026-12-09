@@ -91,6 +91,23 @@ if alembic_config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
+# ADR-0020 S1：harness 原生会话表由 PostgresConversationStore 直接读写（无 ORM 模型），
+# 迁移 0054 预建后必须从 autogenerate / `alembic check` 的比对中排除，
+# 否则会被误判为「数据库多出、元数据没有」的表并生成 drop 操作。
+_CONVERSATION_STORE_TABLE_PREFIX = "step_persistence_conv_"
+
+
+def include_object(obj: object, name: str | None, type_: str, reflected: bool, compare_to: object) -> bool:
+    """Alembic autogenerate 过滤：忽略 harness 自管的会话表与其索引。"""
+
+    if type_ == "table" and name is not None and name.startswith(_CONVERSATION_STORE_TABLE_PREFIX):
+        return False
+    if type_ == "index":
+        table_name = getattr(getattr(obj, "table", None), "name", None)
+        if isinstance(table_name, str) and table_name.startswith(_CONVERSATION_STORE_TABLE_PREFIX):
+            return False
+    return True
+
 
 def run_migrations_offline() -> None:
     # Get URL from attributes first (avoids ConfigParser interpolation issues),
@@ -105,6 +122,7 @@ def run_migrations_offline() -> None:
         dialect_opts={"paramstyle": "named"},
         compare_type=True,
         compare_server_default=True,
+        include_object=include_object,
     )
 
     with context.begin_transaction():
@@ -117,6 +135,7 @@ def do_run_migrations(connection: Connection) -> None:
         target_metadata=target_metadata,
         compare_type=True,
         compare_server_default=True,
+        include_object=include_object,
     )
 
     with context.begin_transaction():
