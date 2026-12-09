@@ -504,7 +504,12 @@ def _resolve_strict_base_url(provider: str, api_base: str | None) -> tuple[bool,
     if provider in _STRICT_DEFAULT_ENDPOINT_PROVIDERS:
         from utils.llm_providers import LLM_PROVIDERS
 
-        return True, (LLM_PROVIDERS.get(provider, {}).get("base_url") or "") or None
+        default = LLM_PROVIDERS.get(provider, {}).get("base_url") or ""
+        if not default:
+            # fail-closed：目录缺默认端点时不得回落到 SDK 默认 OpenAI 官方域，
+            # 否则国内厂商凭据可能被发往错误目的域。
+            return False, None
+        return True, default
     return False, None
 
 
@@ -648,8 +653,10 @@ class _StrictClientPool:
         remaining = self._in_use.get(key, 0) - 1
         if remaining > 0:
             self._in_use[key] = remaining
-        else:
-            self._in_use.pop(key, None)
+            return
+        self._in_use.pop(key, None)
+        # 全部在用期间的临时超界在释放后收敛（否则峰值后长期超上界）。
+        self._evict_overflow()
 
     def _evict_overflow(self) -> None:
         while len(self._clients) > self._maxsize:
@@ -673,6 +680,9 @@ class _StrictClientPool:
         self._in_use.clear()
         for client in clients:
             await _close_pooled_client(client, label="shutdown")
+        if self._close_tasks:
+            # 等待淘汰路径的在途关闭任务，避免停机后仍有挂起 Task 被销毁。
+            await asyncio.gather(*tuple(self._close_tasks), return_exceptions=True)
 
 
 def _get_strict_client_pool() -> _StrictClientPool:

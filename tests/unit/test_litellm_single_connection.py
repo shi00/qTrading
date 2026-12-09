@@ -1348,6 +1348,19 @@ class TestStrictEndpointResolution:
         assert target[0] == LLM_PROVIDERS[provider]["base_url"]
         assert target[1]
 
+    def test_missing_project_default_endpoint_fails_closed(self, monkeypatch: pytest.MonkeyPatch):
+        """目录缺默认端点时不得回落 SDK 默认 OpenAI 域（检视建议 #1，fail-closed）。"""
+        from utils.llm_providers import LLM_PROVIDERS
+
+        monkeypatch.setitem(LLM_PROVIDERS, "deepseek", {**LLM_PROVIDERS["deepseek"], "base_url": ""})
+
+        assert (
+            litellm_client_module._strict_client_target(
+                provider="deepseek", litellm_model="openai/model", api_base=None, api_key="sk-x"
+            )
+            is None
+        )
+
     @pytest.mark.parametrize(("provider", "litellm_model"), [("azure", "azure/model"), ("custom", "openai/model")])
     def test_providers_without_default_endpoint_are_not_injected(self, provider: str, litellm_model: str):
         assert (
@@ -1606,3 +1619,30 @@ class TestResponseSchemaP13:
 
         stock_schema = type_to_response_format_param(StockAnalysisOutput)["json_schema"]["schema"]
         assert stock_schema["properties"]["uncertainty_factors"]["type"] == "array"
+
+
+class TestStrictClientPoolEviction:
+    """检视建议 #2：release 后收敛临时超界，停机等待在途关闭任务。"""
+
+    async def test_release_evicts_overflow_when_all_were_busy(self):
+        pool = litellm_client_module._StrictClientPool(maxsize=1)
+        closed: list[str] = []
+
+        def _factory(label: str):
+            fake = MagicMock()
+
+            async def _close():
+                closed.append(label)
+
+            fake.close = _close
+            return fake
+
+        pool.acquire(("a",), lambda: _factory("a"))
+        pool.acquire(("b",), lambda: _factory("b"))
+        assert len(pool._clients) == 2  # 全部在用：允许临时超界
+
+        pool.release(("a",))
+        assert len(pool._clients) == 1  # 释放后立即收敛回上界
+
+        await pool.aclose_all()
+        assert sorted(closed) == ["a", "b"]

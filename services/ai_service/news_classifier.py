@@ -79,7 +79,12 @@ class NewsTopicOutput(BaseModel):
 
 
 class NewsBundledOutput(BaseModel):
-    """主题 + 情绪联合输出（情绪不可判断时为 null，保持 R21 缺失语义）。"""
+    """主题 + 情绪联合输出（情绪不可判断时为 null，保持 R21 缺失语义）。
+
+    nullable 枚举经 ``to_strict_json_schema`` 生成 ``anyOf[enum, null]``；仅对
+    ``_check_response_schema_support`` 判定的支持模型下传，不支持模型回退
+    ``json_object``（能力矩阵见 litellm ``supports_response_schema``）。
+    """
 
     category_L1: str
     category_L2: str = ""
