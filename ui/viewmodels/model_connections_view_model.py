@@ -63,7 +63,16 @@ from ui.viewmodels import Message
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 from utils.config_models import model_management_payload_fingerprint
 from utils.egress_ack import EGRESS_ACK_PERMIT_TTL_S, bind_egress_ack_permit
+from utils.llm_providers import (
+    LLM_PROVIDERS,
+    get_cached_litellm_projection,
+    get_catalog_model_context,
+    get_catalog_model_pricing,
+    get_enabled_provider_ids,
+    get_litellm_models_by_provider,
+)
 from utils.sanitizers import DataSanitizer
+from utils.thread_pool import TaskType, ThreadPoolManager
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +202,20 @@ def _parse_media_types_text(value: str) -> list[str] | None:
     return parts or None
 
 
+def _load_catalog_pricing(provider_id: str, model_id: str) -> dict[str, str | None] | None:
+    """线程池任务：目录参考价 + 设置页汇率（P1-2a「一键导入 LiteLLM 参考价」）。
+
+    litellm 惰性 import 与 ConfigHandler 读取均为同步阻塞段，统一经
+    ``ThreadPoolManager`` offload 调用本函数（R16）；模型无价 → ``None``（R21）。
+    """
+    from services.ai_service.pricing import get_usd_to_cny_rate
+
+    prices = get_catalog_model_pricing(provider_id, model_id)
+    if prices is None:
+        return None
+    return {**prices, "fx_to_cny": str(get_usd_to_cny_rate())}
+
+
 # ---------------------------------------------------------------------------
 # 行 / 摘要 / 草稿 记录（frozen，本文件内自定义，不建跨文件共享模块）
 # ---------------------------------------------------------------------------
@@ -264,9 +287,16 @@ class ModelConnectionDraft:
     input_price_per_m: str = ""
     output_price_per_m: str = ""
     encoder_price_per_m: str = ""
+    # 高级计费（P1-2a）：缓存读写单价 + 汇率（"litellm_catalog" = 目录一键导入）
+    cache_read_price_per_m: str = ""
+    cache_write_price_per_m: str = ""
+    fx_to_cny: str = ""
+    price_source: str = ""
     timeout_seconds: str = ""
     concurrency_limit: str = "1"
     context_window: str = ""
+    # Azure 部署 API 版本（仅 azure 供应商渲染并落 adapter_options）
+    api_version: str = ""
     # 高级能力（P0-5）：空串 = 未声明（R21，不猜默认）；thinking_summary /
     # supports_image_input 取 "true"/"false" 三态文本，落盘时转 bool | None。
     thinking_effort: str = ""
@@ -305,6 +335,11 @@ class ModelConnectionsState:
     commit_unknown_pending: bool = False
     dirty: bool = False
     message: Message | None = None
+    # P1-2a：目录投影（供应商下拉 + 模型目录选择器）；首帧只读缓存，加载经线程池
+    provider_ids: tuple[str, ...] = ()
+    catalog_models: tuple[tuple[str, int], ...] = ()
+    catalog_loading: bool = False
+    catalog_loaded: bool = False
 
 
 class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState]):
@@ -354,6 +389,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         self._pending_operation_kind: Literal["draft", "egress"] | None = None
         self._state = ModelConnectionsState()
         self._init_mixin_fields()
+        # P1-2a：目录投影私有快照——首帧只读缓存（不触发 litellm 惰性 import，R16），
+        # 异步加载完成后以线程池返回的投影为准。
+        self._catalog_projection: dict[str, list[dict]] | None = get_cached_litellm_projection()
+        self._sync_catalog_state()
         # MC-03：单次测试的在途操作身份（私有，不进入 state / schema）。测试结果仅在
         # 该身份仍是当前测试、且草稿代与编辑版本未漂移时才写入 state
         self._active_test_operation_id: str | None = None
@@ -430,6 +469,129 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         self._set_state(editor_step=max(1, min(3, int(step))))
 
     # ------------------------------------------------------------------
+    # 目录投影（P1-2a）：供应商下拉 + 模型目录选择 + 参考价导入
+    # ------------------------------------------------------------------
+
+    def _sync_catalog_state(self) -> None:
+        """按当前草稿 provider 刷新供应商下拉与模型目录候选（纯内存，不触 IO）。"""
+        projection = self._catalog_projection
+        if projection is None:
+            projection = get_cached_litellm_projection()
+        provider_ids = tuple(get_enabled_provider_ids())
+        draft_provider = self._state.draft.provider.strip()
+        # 存量配置的供应商即使目录为空也保留，避免已配置连接回显被吞。
+        if draft_provider and draft_provider not in provider_ids:
+            provider_ids = (draft_provider, *provider_ids)
+        models: tuple[tuple[str, int], ...] = ()
+        if projection and draft_provider:
+            models = tuple(
+                (str(entry.get("id", "")), int(entry.get("context") or 0))
+                for entry in projection.get(draft_provider, ())
+                if entry.get("id")
+            )
+        self._set_state(provider_ids=provider_ids, catalog_models=models)
+
+    async def ensure_catalog_loaded(self) -> bool:
+        """加载 litellm 官方目录投影（首帧只读缓存；未加载则经 CPU 线程池 offload）。
+
+        目录首次调用会触发 ``import litellm``（十秒级），严禁在 UI 主循环同步执行
+        （R16）。只读操作，页面卸载时可安全取消。
+        """
+        if self._state.catalog_loaded:
+            return True
+        if self._state.catalog_loading:
+            return False
+        self._track_inflight_cancellable()
+        projection = get_cached_litellm_projection()
+        if projection is None:
+            self._set_state(catalog_loading=True)
+            try:
+                projection = await ThreadPoolManager().run_async(TaskType.CPU, get_litellm_models_by_provider)
+            except asyncio.CancelledError:
+                raise  # R2
+            except Exception as ex:
+                logger.warning(
+                    "[ModelConnectionsVM] load litellm catalog failed: %s",
+                    DataSanitizer.sanitize_error(ex),
+                )
+                projection = None
+        if projection is not None:
+            self._catalog_projection = projection
+        self._set_state(catalog_loading=False, catalog_loaded=projection is not None)
+        self._sync_catalog_state()
+        return self._state.catalog_loaded
+
+    async def select_catalog_model(self, model_id: str) -> None:
+        """目录选择模型：写回 ``model`` 并预填 ``context_window``（缺失不填，R21）。
+
+        投影已缓存时 context 直接取自目录（纯内存）；缺失时经线程池回退
+        ``litellm.get_model_info``。等待期间草稿模型/供应商已变化则丢弃预填结果。
+        """
+        model = (model_id or "").strip()
+        if not model:
+            return
+        provider = self._state.draft.provider.strip()
+        self._update_draft(model=model)
+        context = next((ctx for mid, ctx in self._state.catalog_models if mid == model), 0)
+        if context <= 0:
+            self._track_inflight_cancellable()
+            try:
+                context = await ThreadPoolManager().run_async(TaskType.CPU, get_catalog_model_context, provider, model)
+            except asyncio.CancelledError:
+                raise  # R2
+            except Exception as ex:
+                logger.debug(
+                    "[ModelConnectionsVM] resolve catalog context failed: %s",
+                    DataSanitizer.sanitize_error(ex),
+                )
+                context = 0
+        current = self._state.draft
+        if context > 0 and current.model == model and current.provider.strip() == provider:
+            self._update_draft(context_window=str(context))
+
+    async def import_catalog_pricing(self) -> bool:
+        """一键导入 LiteLLM 参考价（输入/输出/缓存读写 + 设置页汇率）。
+
+        导入即选择按量估算费用（显式用户动作，非系统默认）；``price_source`` 标注
+        ``litellm_catalog``。模型无目录价格 → 不修改草稿并提示（R21 不伪装 0 价）。
+        """
+        draft = self._state.draft
+        provider = draft.provider.strip()
+        model = draft.model.strip()
+        if not provider or not model:
+            self._set_state(message=Message("model_connection_pricing_requires_model"))
+            return False
+        self._track_inflight_cancellable()
+        try:
+            pricing = await ThreadPoolManager().run_async(TaskType.CPU, _load_catalog_pricing, provider, model)
+        except asyncio.CancelledError:
+            raise  # R2
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] import catalog pricing failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
+            pricing = None
+        if pricing is None:
+            self._set_state(message=Message("model_connection_pricing_unavailable"))
+            return False
+        current = self._state.draft
+        if current.provider.strip() != provider or current.model.strip() != model:
+            return False  # 草稿已切换，不把旧模型价格填入新模型
+        self._update_draft(
+            billing_mode="estimate_cost",
+            billing_unit="llm_tokens",
+            input_price_per_m=pricing.get("input_price_per_m") or "",
+            output_price_per_m=pricing.get("output_price_per_m") or "",
+            cache_read_price_per_m=pricing.get("cache_read_price_per_m") or "",
+            cache_write_price_per_m=pricing.get("cache_write_price_per_m") or "",
+            fx_to_cny=pricing.get("fx_to_cny") or "",
+            price_source="litellm_catalog",
+        )
+        self._set_state(message=Message("model_connection_pricing_imported"))
+        return True
+
+    # ------------------------------------------------------------------
     # 字段更新命令（按 adapter_kind 条件字段；下拉 / 开关 / 互斥 / 数字输入）
     # ------------------------------------------------------------------
 
@@ -461,7 +623,16 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         self._update_draft(name=value or "")
 
     def update_provider(self, value: str) -> None:
-        self._update_draft(provider=value or "")
+        """切换供应商；已知供应商且地址为空时预填默认端点（仍可原样修改，§11.3）。"""
+        provider = (value or "").strip()
+        changes: dict[str, Any] = {"provider": provider}
+        conf = LLM_PROVIDERS.get(provider)
+        if conf is not None and not self._state.draft.api_base.strip():
+            default_base = str(conf.get("base_url") or "")
+            if default_base:
+                changes["api_base"] = default_base
+        self._update_draft(**changes)
+        self._sync_catalog_state()
 
     def update_model(self, value: str) -> None:
         self._update_draft(model=value or "")
@@ -506,13 +677,26 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         self._update_draft(supports_image_media_types=value or "")
 
     def update_input_price(self, value: str) -> None:
-        self._update_draft(input_price_per_m=value or "")
+        # 手工改价后目录来源标注失效（R21 不把手工价标成目录价）
+        self._update_draft(input_price_per_m=value or "", price_source="")
 
     def update_output_price(self, value: str) -> None:
-        self._update_draft(output_price_per_m=value or "")
+        self._update_draft(output_price_per_m=value or "", price_source="")
 
     def update_encoder_price(self, value: str) -> None:
-        self._update_draft(encoder_price_per_m=value or "")
+        self._update_draft(encoder_price_per_m=value or "", price_source="")
+
+    def update_cache_read_price(self, value: str) -> None:
+        self._update_draft(cache_read_price_per_m=value or "", price_source="")
+
+    def update_cache_write_price(self, value: str) -> None:
+        self._update_draft(cache_write_price_per_m=value or "", price_source="")
+
+    def update_fx_to_cny(self, value: str) -> None:
+        self._update_draft(fx_to_cny=value or "")
+
+    def update_api_version(self, value: str) -> None:
+        self._update_draft(api_version=value or "")
 
     def update_dialog_model_path(self, value: str) -> None:
         self._update_draft(dialog_model_path=value or "")
@@ -668,7 +852,12 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             input_price_per_m=str(billing.get("input_price_per_m") or ""),
             output_price_per_m=str(billing.get("output_price_per_m") or ""),
             encoder_price_per_m=str(billing.get("encoder_price_per_m") or ""),
+            cache_read_price_per_m=str(billing.get("cache_read_price_per_m") or ""),
+            cache_write_price_per_m=str(billing.get("cache_write_price_per_m") or ""),
+            fx_to_cny=str(billing.get("fx_to_cny") or ""),
+            price_source=str(billing.get("price_source") or ""),
             context_window=str(raw.get("context_window") or ""),
+            api_version=str(adapter_options.get("api_version") or ""),
             concurrency_limit=str(raw.get("concurrency_limit", 1)),
             thinking_effort=str(thinking.get("effort") or ""),
             thinking_summary=_format_tristate(thinking.get("summary")),
@@ -806,6 +995,11 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             adapter_options["tokenizer_path"] = draft.tokenizer_path.strip()
         else:
             provider, api_base, model = draft.provider.strip(), draft.api_base.strip() or None, draft.model.strip()
+            # Azure 部署需 api_version；其余供应商不消费该键，但同 kind 编辑时作为
+            # 未建模运行参数保留（D16-002：不把磁盘既有值删掉）。
+            api_version = draft.api_version.strip()
+            if provider == "azure" and api_version:
+                adapter_options["api_version"] = api_version
         timeout = self._to_float_or_none(draft.timeout_seconds)
         if timeout is not None:
             adapter_options["timeout"] = timeout
@@ -874,13 +1068,21 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                     "output_price_per_m": None,
                     "encoder_price_per_m": draft.encoder_price_per_m.strip() or None,
                 }
-            return {
+            managed: dict[str, Any] = {
                 "mode": "estimate_cost",
                 "pricing_unit": draft.billing_unit,
                 "input_price_per_m": draft.input_price_per_m.strip() or None,
                 "output_price_per_m": draft.output_price_per_m.strip() or None,
                 "encoder_price_per_m": None,
             }
+            # 缓存单价 / 汇率仅 litellm_chat 受管（目录导入或手工填写）；gguf 切换后
+            # 不携带旧连接的计费元数据。
+            if draft.adapter_kind == ADAPTER_LITELLM:
+                managed["price_source"] = draft.price_source.strip() or None
+                managed["cache_read_price_per_m"] = draft.cache_read_price_per_m.strip() or None
+                managed["cache_write_price_per_m"] = draft.cache_write_price_per_m.strip() or None
+                managed["fx_to_cny"] = draft.fx_to_cny.strip() or None
+            return managed
         return {"mode": "usage_only", "pricing_unit": draft.billing_unit}
 
     def _build_payload(self, connection_payload: Mapping[str, Any], config_revision: int) -> dict[str, Any]:

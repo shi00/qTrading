@@ -14,6 +14,8 @@
 
 import logging
 import threading
+from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -559,6 +561,102 @@ def search_models(keyword: str) -> list[dict]:
         )
     )
     return matches
+
+
+# ---------------------------------------------------------------------------
+# litellm 官方目录：模型 context / 参考价（P1-2a 模型连接表单预填）
+# ---------------------------------------------------------------------------
+
+# 单价申报基数：每百万 token（与 BillingConfig *_price_per_m 语义一致）。
+_TOKENS_PER_MILLION = Decimal(1_000_000)
+
+
+def _catalog_cost_entry(provider_id: str, model_id: str) -> dict | None:
+    """按目录键层次取价格条目（model_cost 优先，get_model_info 回退）。
+
+    ``model_cost`` 键可能是带目录前缀的 ``dashscope/qwen-max`` 或裸 ``deepseek-chat``；
+    逐个候选探查，仅采纳含 token 单价键的条目（避免空条目阻断后续候选）。
+    均不可用时回退 ``litellm.get_model_info``（可能返回按 token 计价字段）。
+    """
+    import litellm  # type: ignore[import-untyped]  # 惰性加载，调用方经线程池 offload（R16）
+
+    model_cost = getattr(litellm, "model_cost", {}) or {}
+    catalog_model = resolve_catalog_model_id(provider_id, model_id)
+    candidates = (catalog_model, model_id, f"{provider_id}/{model_id}" if provider_id else "")
+    if isinstance(model_cost, dict):
+        for key in candidates:
+            if not key:
+                continue
+            entry = model_cost.get(key)
+            if not isinstance(entry, dict):
+                continue
+            if "input_cost_per_token" in entry or "output_cost_per_token" in entry:
+                return entry
+    try:
+        info = litellm.get_model_info(catalog_model)
+    except Exception:
+        return None
+    if not isinstance(info, Mapping):
+        return None
+    return dict(info)
+
+
+def _per_million_price(value: object) -> str | None:
+    """litellm 每 token 单价（美元）→ 每百万 token 十进制字符串；缺失 → None（R21 不伪装）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    amount = Decimal(str(value)) * _TOKENS_PER_MILLION
+    return format(amount.normalize(), "f")
+
+
+def get_catalog_model_context(provider_id: str, model_id: str) -> int:
+    """目录模型的 context 上限（缓存投影优先，缺失回退 ``litellm.get_model_info``）。
+
+    纯内存路径（投影已缓存）可在 UI 线程直接调用；回退路径可能触发 litellm 惰性
+    import，调用方（VM 选择模型命令）经 ``ThreadPoolManager`` offload（R16）。
+    无法计量 → 0（R21 不伪装成业务合法窗口）。
+    """
+    model = (model_id or "").strip()
+    if not model:
+        return 0
+    projection = get_cached_litellm_projection()
+    if projection is not None:
+        for entry in projection.get(provider_id, ()):
+            if entry.get("id") == model:
+                context = entry.get("context")
+                if isinstance(context, int) and context > 0:
+                    return context
+    info = _catalog_cost_entry(provider_id, model) or {}
+    for key in ("max_input_tokens", "max_tokens", "max_output_tokens"):
+        value = info.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
+            return int(value)
+    return 0
+
+
+def get_catalog_model_pricing(provider_id: str, model_id: str) -> dict[str, str | None] | None:
+    """目录模型参考价（每百万 token，美元申报；缺失字段如实 ``None``）。
+
+    供「一键导入 LiteLLM 参考价」填入输入 / 输出 / 缓存读写四项单价；汇率由调用方
+    （UI 层，可读设置页汇率）补充。模型无价格条目（输入/输出均缺失）→ ``None``，
+    不伪装成免费（R21）。可能触发 litellm 惰性 import，调用方须经线程池 offload。
+    """
+    model = (model_id or "").strip()
+    if not model:
+        return None
+    entry = _catalog_cost_entry(provider_id, model)
+    if not isinstance(entry, dict):
+        return None
+    input_price = _per_million_price(entry.get("input_cost_per_token"))
+    output_price = _per_million_price(entry.get("output_cost_per_token"))
+    if input_price is None and output_price is None:
+        return None
+    return {
+        "input_price_per_m": input_price,
+        "output_price_per_m": output_price,
+        "cache_read_price_per_m": _per_million_price(entry.get("cache_read_input_token_cost")),
+        "cache_write_price_per_m": _per_million_price(entry.get("cache_creation_input_token_cost")),
+    }
 
 
 # ---------------------------------------------------------------------------

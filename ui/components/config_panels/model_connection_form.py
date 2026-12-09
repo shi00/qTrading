@@ -51,6 +51,7 @@ from ui.viewmodels.model_connections_view_model import (
     ModelConnectionsViewModel,
 )
 from utils.error_classifier import log_classified
+from utils.llm_providers import AZURE_API_VERSIONS, AZURE_DEFAULT_API_VERSION, LLM_PROVIDERS
 
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,17 @@ KEY_OPTION_UNSUPPORTED = "model_connection_option_unsupported"
 KEY_BTN_SELECT_FILE = "model_connection_btn_select_file"
 KEY_BTN_SAVE = "model_connection_btn_save"
 KEY_BTN_CLEAR_CREDENTIAL = "model_connection_btn_clear_credential"
+# P1-2a：目录投影 / context_window / 高级计费 / Azure api_version
+KEY_CONTEXT_WINDOW = "model_connection_field_context_window"
+KEY_MODEL_CATALOG = "model_connection_field_model_catalog"
+KEY_API_VERSION = "model_connection_field_api_version"
+KEY_SECTION_BILLING_ADVANCED = "model_connection_section_billing_advanced"
+KEY_CACHE_READ_PRICE = "model_connection_field_cache_read_price"
+KEY_CACHE_WRITE_PRICE = "model_connection_field_cache_write_price"
+KEY_FX_TO_CNY = "model_connection_field_fx_to_cny"
+KEY_PRICE_SOURCE = "model_connection_field_price_source"
+KEY_BTN_IMPORT_PRICING = "model_connection_btn_import_pricing"
+KEY_CATALOG_LOADING = "model_connection_catalog_loading"
 
 
 # ---------------------------------------------------------------------------
@@ -176,6 +188,56 @@ def _on_save_click_factory(
     return _on_save
 
 
+def _on_select_catalog_model_factory(
+    vm: ModelConnectionsViewModel,
+) -> Callable[[ft.ControlEvent], None]:
+    """目录模型下拉 on_select：经 page.run_task 调度 vm.select_catalog_model。"""
+
+    def _on_select(e: ft.ControlEvent) -> None:
+        model_id = get_control_value(e.control, ft.Dropdown)
+        if not model_id:
+            return
+        try:
+            page = ft.context.page
+            if page is not None:
+                page.run_task(vm.select_catalog_model, model_id)
+        except RuntimeError:
+            logger.debug("[ModelConnectionForm] page not available for catalog model select")
+
+    return _on_select
+
+
+def _on_import_pricing_factory(
+    vm: ModelConnectionsViewModel,
+) -> Callable[[ft.ControlEvent], None]:
+    """一键导入参考价按钮 on_click：经 page.run_task 调度 vm.import_catalog_pricing。"""
+
+    def _on_click(_e: ft.ControlEvent) -> None:
+        try:
+            page = ft.context.page
+            if page is not None:
+                page.run_task(vm.import_catalog_pricing)
+        except RuntimeError:
+            logger.debug("[ModelConnectionForm] page not available for pricing import")
+
+    return _on_click
+
+
+def _provider_option_label(provider_id: str) -> str:
+    """供应商下拉显示名（按当前 locale 选 name / name_en；未知 id 原样显示）。"""
+    conf = LLM_PROVIDERS.get(provider_id)
+    if conf is None:
+        return provider_id
+    is_en = "en" in str(I18n.current_locale()).lower()
+    name = conf.get("name_en") if is_en else conf.get("name")
+    return str(name or provider_id)
+
+
+def _format_catalog_option(model_id: str, context: int) -> str:
+    """目录模型选项文本：``model`` 或 ``model (128k tokens)``（context 未知不加后缀）。"""
+    return f"{model_id} ({context // 1000}k tokens)" if context > 0 else model_id
+
+
 # ---------------------------------------------------------------------------
 # 组件
 # ---------------------------------------------------------------------------
@@ -206,6 +268,18 @@ def ModelConnectionForm(
     # i18n / 主题状态源订阅：locale 或主题切换自动重渲染。
     ft.use_state(get_observable_state)
     ft.use_state(AppColors.get_observable_state)
+
+    # P1-2a：挂载即加载目录投影（首帧只读缓存；未加载由 VM 经 ThreadPoolManager
+    # offload，禁止在 UI 主循环触发 litellm 惰性 import，R16）。
+    def _request_catalog_load() -> None:
+        try:
+            page = ft.context.page
+        except RuntimeError:
+            return
+        if page is not None:
+            page.run_task(vm.ensure_catalog_loaded)
+
+    ft.use_effect(_request_catalog_load, dependencies=[], cleanup=None)
 
     # --- FilePicker：页面级共享实例（Flet 1.1 自动注册，不手动挂载/移除） ---
     app_services = get_app_services()
@@ -320,13 +394,62 @@ def ModelConnectionForm(
                     on_click=safe_on_click(lambda e: vm.update_credential_cleared(True)),
                 )
             )
+        provider_ids = list(state.provider_ids)
+        if draft.provider and draft.provider not in provider_ids:
+            provider_ids.insert(0, draft.provider)
+        provider_dropdown = ft.Dropdown(
+            label=I18n.get(KEY_PROVIDER),
+            value=draft.provider,
+            options=[
+                ft.dropdown.Option("", I18n.get(KEY_OPTION_UNSET)),
+                *[ft.dropdown.Option(pid, _provider_option_label(pid)) for pid in provider_ids],
+            ],
+            width=AppStyles.CONTROL_WIDTH_MD,
+            on_select=safe_on_change(lambda e: vm.update_provider(get_control_value(e.control, ft.Dropdown) or "")),
+        )
+        catalog_ids = {model_id for model_id, _ctx in state.catalog_models}
+        model_catalog = ft.Dropdown(
+            label=I18n.get(KEY_MODEL_CATALOG),
+            value=draft.model if draft.model in catalog_ids else "",
+            options=[
+                ft.dropdown.Option(model_id, _format_catalog_option(model_id, context))
+                for model_id, context in state.catalog_models
+            ],
+            width=AppStyles.CONTROL_WIDTH_MD,
+            on_select=safe_on_change(_on_select_catalog_model_factory(vm)),
+        )
         adapter_fields = [
-            _text_field(KEY_PROVIDER, draft.provider, vm.update_provider),
+            provider_dropdown,
             anchored(EIDS.MODEL.MODEL_INPUT, _text_field(KEY_MODEL, draft.model, vm.update_model)),
+            # 目录选择器保留自由输入：选中即预填 context_window（VM 命令，目录优先）
+            model_catalog,
             # 地址原样透传，不擅自改 host / 端口 / /v1（§11.3）
             anchored(EIDS.MODEL.API_BASE_INPUT, _text_field(KEY_API_BASE, draft.api_base, vm.update_api_base)),
+            _text_field(KEY_CONTEXT_WINDOW, draft.context_window, vm.update_context_window, number=True),
             ft.Row(credential_row, spacing=AppStyles.SPACING_SM),
         ]
+        if draft.provider == "azure":
+            # Azure 部署制：api_version 决定出站端点版本（其余供应商运行期忽略该键）
+            versions = list(AZURE_API_VERSIONS)
+            current_version = draft.api_version or AZURE_DEFAULT_API_VERSION
+            if current_version not in versions:
+                versions.insert(0, current_version)
+            adapter_fields.append(
+                _select_field(
+                    KEY_API_VERSION,
+                    current_version,
+                    vm.update_api_version,
+                    [(version, version) for version in versions],
+                )
+            )
+        if state.catalog_loading:
+            adapter_fields.append(
+                ft.Text(
+                    I18n.get(KEY_CATALOG_LOADING),
+                    size=AppStyles.FONT_SIZE_BODY_SM,
+                    color=AppColors.TEXT_SECONDARY,
+                )
+            )
     elif draft.adapter_kind == ADAPTER_GGUF_CHAT:
         adapter_fields = [
             _path_row(KEY_DIALOG_PATH, draft.dialog_model_path, vm.update_dialog_model_path, _GGUF_EXTENSIONS),
@@ -419,6 +542,15 @@ def ModelConnectionForm(
             ),
         ),
     ]
+    # P1-2a：目录参考价一键导入（模型已填写时可用；无目录价格由 VM 诚实提示）
+    if draft.adapter_kind == ADAPTER_LITELLM and draft.model.strip():
+        billing_group.append(
+            ft.Button(
+                content=I18n.get(KEY_BTN_IMPORT_PRICING),
+                icon=ft.Icons.DOWNLOAD,
+                on_click=safe_on_click(_on_import_pricing_factory(vm)),
+            )
+        )
     if draft.billing_mode == _BILLING_ESTIMATE_COST:
         is_encoder_priced = draft.adapter_kind == ADAPTER_GGUF_SENTIMENT or draft.billing_unit == _PRICE_UNIT_ENCODER
         if is_encoder_priced:
@@ -431,6 +563,35 @@ def ModelConnectionForm(
                     _text_field(KEY_OUTPUT_PRICE, draft.output_price_per_m, vm.update_output_price),
                 ]
             )
+            if draft.adapter_kind == ADAPTER_LITELLM:
+                # 高级计费折叠区：缓存读写单价 + 汇率（缓存命中未配单价会导致整单不可计价）
+                advanced_billing: list[ft.Control] = [
+                    _text_field(KEY_CACHE_READ_PRICE, draft.cache_read_price_per_m, vm.update_cache_read_price),
+                    _text_field(KEY_CACHE_WRITE_PRICE, draft.cache_write_price_per_m, vm.update_cache_write_price),
+                    _text_field(KEY_FX_TO_CNY, draft.fx_to_cny, vm.update_fx_to_cny),
+                ]
+                if draft.price_source.strip():
+                    advanced_billing.append(
+                        ft.Text(
+                            f"{I18n.get(KEY_PRICE_SOURCE)}: {draft.price_source}",
+                            size=AppStyles.FONT_SIZE_BODY_SM,
+                            color=AppColors.TEXT_SECONDARY,
+                        )
+                    )
+                billing_group.append(
+                    ft.ExpansionTile(
+                        title=ft.Text(
+                            I18n.get(KEY_SECTION_BILLING_ADVANCED),
+                            size=AppStyles.FONT_SIZE_TITLE,
+                            weight=ft.FontWeight.BOLD,
+                            color=AppColors.TEXT_PRIMARY,
+                        ),
+                        controls=advanced_billing,
+                        collapsed_text_color=AppColors.TEXT_PRIMARY,
+                        text_color=AppColors.PRIMARY,
+                        expanded=False,
+                    )
+                )
 
     # --- 检查并保存分组（仅创建第 3 步） ---
     review_group: list[ft.Control] = []

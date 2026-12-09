@@ -21,9 +21,12 @@ Mock ``ModelConfigurationService``（DI 注入），不连真实 DB / keyring / 
 import asyncio
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+import ui.viewmodels.model_connections_view_model as vm_module
 
 from core.model_management_types import (
     AdapterResponse,
@@ -1163,6 +1166,195 @@ class TestAdapterKindFields:
         assert ok is False
         assert vm.state.validation_errors
         vm._service.save_draft.assert_not_awaited()  # noqa: SLF001
+
+
+# --- 目录投影 / 参考价（P1-2a） ---
+
+
+class _InlinePool:
+    """ThreadPoolManager 替身：同线程直接执行（目录/价格加载不引入线程耦合）。"""
+
+    async def run_async(self, task_type: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs)
+
+
+class TestCatalogAndPricing:
+    """P1-2a：目录异步加载 / 供应商默认端点 / context 预填 / 参考价一键导入。"""
+
+    @pytest.fixture
+    def inline_pool(self, monkeypatch):
+        monkeypatch.setattr(vm_module, "ThreadPoolManager", lambda: _InlinePool())
+
+    async def test_ensure_catalog_loaded_offloads_and_fills_models(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "get_cached_litellm_projection", lambda: None)
+        monkeypatch.setattr(
+            vm_module,
+            "get_litellm_models_by_provider",
+            lambda: {"openai": [{"id": "gpt-4o", "context": 128000}]},
+        )
+        monkeypatch.setattr(vm_module, "get_enabled_provider_ids", lambda: ["openai", "azure", "custom"])
+
+        vm.start_add()
+        vm.update_provider("openai")
+        assert await vm.ensure_catalog_loaded() is True
+
+        assert vm.state.catalog_loaded is True
+        assert vm.state.catalog_loading is False
+        assert ("gpt-4o", 128000) in vm.state.catalog_models
+        assert "openai" in vm.state.provider_ids
+
+    async def test_ensure_catalog_loaded_second_call_no_reload(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        calls: list[int] = []
+        monkeypatch.setattr(vm_module, "get_cached_litellm_projection", lambda: None)
+        monkeypatch.setattr(
+            vm_module,
+            "get_litellm_models_by_provider",
+            lambda: (calls.append(1), {"openai": []})[1],
+        )
+        monkeypatch.setattr(vm_module, "get_enabled_provider_ids", lambda: ["openai"])
+
+        assert await vm.ensure_catalog_loaded() is True
+        assert await vm.ensure_catalog_loaded() is True
+        assert calls == [1]
+
+    def test_update_provider_prefills_default_base_url(self, vm):
+        vm.start_add()
+        vm.update_provider("deepseek")
+        assert vm.state.draft.api_base == "https://api.deepseek.com"
+
+    def test_update_provider_keeps_manual_api_base(self, vm):
+        vm.start_add()
+        vm.update_api_base("https://proxy.example.com/v1")
+        vm.update_provider("deepseek")
+        assert vm.state.draft.api_base == "https://proxy.example.com/v1"
+
+    def test_update_provider_custom_does_not_prefill(self, vm):
+        vm.start_add()
+        vm.update_provider("custom")
+        assert vm.state.draft.api_base == ""
+
+    async def test_select_catalog_model_prefills_context(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "get_catalog_model_context", lambda provider, model: 200000)
+        vm.start_add()
+        vm.update_provider("qwen")
+
+        await vm.select_catalog_model("qwen-max")
+
+        assert vm.state.draft.model == "qwen-max"
+        assert vm.state.draft.context_window == "200000"
+
+    async def test_select_catalog_model_unknown_context_leaves_blank(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "get_catalog_model_context", lambda provider, model: 0)
+        vm.start_add()
+        vm.update_provider("qwen")
+
+        await vm.select_catalog_model("custom-model")
+
+        assert vm.state.draft.model == "custom-model"
+        assert vm.state.draft.context_window == ""
+
+    async def test_import_catalog_pricing_fills_managed_fields(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(
+            vm_module,
+            "_load_catalog_pricing",
+            lambda provider, model: {
+                "input_price_per_m": "1",
+                "output_price_per_m": "2",
+                "cache_read_price_per_m": "0.1",
+                "cache_write_price_per_m": "1.25",
+                "fx_to_cny": "7.2",
+            },
+        )
+        vm.start_add()
+        vm.update_provider("deepseek")
+        vm.update_model("deepseek-chat")
+
+        assert await vm.import_catalog_pricing() is True
+
+        draft = vm.state.draft
+        assert draft.billing_mode == "estimate_cost"
+        assert (draft.input_price_per_m, draft.output_price_per_m) == ("1", "2")
+        assert (draft.cache_read_price_per_m, draft.cache_write_price_per_m) == ("0.1", "1.25")
+        assert draft.fx_to_cny == "7.2"
+        assert draft.price_source == "litellm_catalog"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_pricing_imported"
+
+    async def test_import_catalog_pricing_unavailable_keeps_draft(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "_load_catalog_pricing", lambda provider, model: None)
+        vm.start_add()
+        vm.update_provider("deepseek")
+        vm.update_model("deepseek-chat")
+        before = vm.state.draft
+
+        assert await vm.import_catalog_pricing() is False
+
+        assert vm.state.draft == before
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_pricing_unavailable"
+
+    async def test_import_catalog_pricing_writes_billing_payload(self, monkeypatch, inline_pool):
+        svc = _make_service()
+        vm = _make_vm(svc)
+        monkeypatch.setattr(
+            vm_module,
+            "_load_catalog_pricing",
+            lambda provider, model: {
+                "input_price_per_m": "1",
+                "output_price_per_m": "2",
+                "cache_read_price_per_m": "0.1",
+                "cache_write_price_per_m": "1.25",
+                "fx_to_cny": "7.2",
+            },
+        )
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Priced")
+        vm.update_provider("deepseek")
+        vm.update_model("deepseek-chat")
+        await vm.import_catalog_pricing()
+
+        connection = vm._draft_to_connection_payload(vm.state.draft, None, None)
+
+        billing = connection["billing"]
+        assert billing["mode"] == "estimate_cost"
+        assert billing["cache_read_price_per_m"] == "0.1"
+        assert billing["cache_write_price_per_m"] == "1.25"
+        assert billing["fx_to_cny"] == "7.2"
+        assert billing["price_source"] == "litellm_catalog"
+
+
+class TestApiVersionPayload:
+    """P1-2a：Azure api_version 落 adapter_options；非 Azure 不残留。"""
+
+    def test_azure_api_version_saved(self, vm):
+        vm.start_add()
+        vm.update_adapter_kind("litellm_chat")
+        vm.update_provider("azure")
+        vm.update_model("gpt-4o-deploy")
+        vm.update_api_base("https://example.openai.azure.com")
+        vm.update_api_version("2024-10-21")
+
+        connection = vm._draft_to_connection_payload(vm.state.draft, None, None)
+
+        assert connection["adapter_options"]["api_version"] == "2024-10-21"
+
+    def test_non_azure_does_not_inject_api_version(self, vm):
+        vm.start_add()
+        vm.update_adapter_kind("litellm_chat")
+        vm.update_provider("openai")
+        vm.update_model("gpt-4o")
+        vm.update_api_version("2024-10-21")
+
+        connection = vm._draft_to_connection_payload(vm.state.draft, None, None)
+
+        assert "api_version" not in connection["adapter_options"]
 
 
 # --- Test (single synthetic test) ---

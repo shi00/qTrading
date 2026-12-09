@@ -28,6 +28,8 @@ from utils.llm_providers import (
     RECENT_SELECTIONS_LIMIT,
     get_all_providers,
     get_cached_litellm_projection,
+    get_catalog_model_context,
+    get_catalog_model_pricing,
     get_enabled_provider_ids,
     get_litellm_models_by_provider,
     get_model_info,
@@ -408,6 +410,68 @@ class TestSearchModels:
         assert result
         orders = [llm_providers._provider_order(row["provider_id"]) for row in result]
         assert orders == sorted(orders)
+
+
+class TestGetCatalogModelContext:
+    """P1-2a：目录模型 context 查询（缓存投影优先，get_model_info 回退）。"""
+
+    def test_reads_cached_projection(self, fake_litellm):
+        get_litellm_models_by_provider()  # 填充模块级投影缓存
+        assert get_catalog_model_context("deepseek", "deepseek-chat") == 65536
+
+    def test_fallback_get_model_info(self, fake_litellm):
+        fake_litellm.get_model_info = lambda model: {"max_input_tokens": 999} if "x-model" in model else {}
+        assert get_catalog_model_context("openai", "x-model") == 999
+
+    def test_unknown_model_returns_zero(self, fake_litellm):
+        fake_litellm.get_model_info = lambda model: {}
+        assert get_catalog_model_context("openai", "no-such-model") == 0
+
+
+class TestGetCatalogModelPricing:
+    """P1-2a：一键导入参考价（每百万 token，美元申报；缺失如实 None）。"""
+
+    def test_per_million_strings_from_model_cost(self, fake_litellm):
+        fake_litellm.model_cost["deepseek-chat"] = {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "cache_read_input_token_cost": 1e-07,
+            "cache_creation_input_token_cost": 1.25e-06,
+        }
+        result = get_catalog_model_pricing("deepseek", "deepseek-chat")
+        assert result == {
+            "input_price_per_m": "1",
+            "output_price_per_m": "2",
+            "cache_read_price_per_m": "0.1",
+            "cache_write_price_per_m": "1.25",
+        }
+
+    def test_missing_cache_prices_are_none(self, fake_litellm):
+        fake_litellm.model_cost["deepseek-chat"] = {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+        }
+        result = get_catalog_model_pricing("deepseek", "deepseek-chat")
+        assert result is not None
+        assert result["cache_read_price_per_m"] is None
+        assert result["cache_write_price_per_m"] is None
+
+    def test_zero_price_is_known_zero(self, fake_litellm):
+        fake_litellm.model_cost["deepseek-chat"] = {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        }
+        result = get_catalog_model_pricing("deepseek", "deepseek-chat")
+        assert result is not None
+        assert result["input_price_per_m"] == "0"
+        assert result["output_price_per_m"] == "0"
+
+    def test_unpriced_model_returns_none(self, fake_litellm):
+        fake_litellm.get_model_info = lambda model: {}
+        assert get_catalog_model_pricing("openai", "gpt-4o") is None
+
+    def test_empty_model_returns_none(self, fake_litellm):
+        assert get_catalog_model_pricing("deepseek", "   ") is None
 
 
 class TestGetRecentSelections:
