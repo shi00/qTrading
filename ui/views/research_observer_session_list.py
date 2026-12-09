@@ -136,7 +136,7 @@ def build_rename_session_dialog(
             on_change=lambda e: on_text_change(e.control.value or ""),
         ),
         actions=[
-            ft.TextButton(I18n.get("agent_research_session_rename_cancel"), on_click=lambda _e: on_cancel()),
+            ft.TextButton(I18n.get("common_cancel"), on_click=lambda _e: on_cancel()),
             ft.TextButton(I18n.get("agent_research_session_rename_confirm"), on_click=lambda _e: on_confirm()),
         ],
     )
