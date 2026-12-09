@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import UTC, datetime
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -508,18 +509,19 @@ class TestRecordEventWithConversation:
     """ADR-0020 S2：公开事件与主回合会话同一 ``engine.begin()``。"""
 
     async def test_persists_event_and_conversation_together(self, real_embedded_pg) -> None:
+        session_id = f"s-evt-{uuid4().hex}"
         dao = await _setup(real_embedded_pg.url)
-        await _seed_session(dao)
+        await _seed_session(dao, session_id=session_id)
 
         fact = await dao.record_event_with_conversation(
-            _session_request(session_id="s-evt", native_event_id="conv-1"),
-            conversation=_conversation("s-evt", "问候"),
+            _session_request(session_id=session_id, native_event_id="conv-1"),
+            conversation=_conversation(session_id, "问候"),
             scope=USER_SCOPE,
         )
 
         assert fact.replayed is False
-        assert await _message_count(dao, "s-evt") == 1
-        loaded = await dao.load_conversation("s-evt", scope=USER_SCOPE)
+        assert await _message_count(dao, session_id) == 1
+        loaded = await dao.load_conversation(session_id, scope=USER_SCOPE)
         assert loaded is not None
         part = loaded.messages[0].parts[0]
         assert isinstance(part, UserPromptPart)
@@ -528,22 +530,23 @@ class TestRecordEventWithConversation:
     async def test_conversation_conflict_rolls_back_event(self, real_embedded_pg) -> None:
         """会话保存失败（revision 冲突）→ 事件同轮整体回滚并报 PERSISTENCE_UNAVAILABLE。"""
 
+        session_id = f"s-evt-{uuid4().hex}"
         dao = await _setup(real_embedded_pg.url)
-        await _seed_session(dao)
-        await dao.save_conversation(_conversation("s-evt", "第一轮"), scope=USER_SCOPE)
+        await _seed_session(dao, session_id=session_id)
+        await dao.save_conversation(_conversation(session_id, "第一轮"), scope=USER_SCOPE)
         # revision=None 的「未落库」对象冒充新会话写入同一个 conversation_id → 冲突。
-        stale = _conversation("s-evt", "覆盖尝试")
+        stale = _conversation(session_id, "覆盖尝试")
 
         with pytest.raises(AgentServiceError) as exc:
             await dao.record_event_with_conversation(
-                _session_request(session_id="s-evt", native_event_id="conv-2"),
+                _session_request(session_id=session_id, native_event_id="conv-2"),
                 conversation=stale,
                 scope=USER_SCOPE,
             )
 
         assert _code_of(exc) == AgentErrorCode.PERSISTENCE_UNAVAILABLE
-        assert await _message_count(dao, "s-evt") == 0
-        loaded = await dao.load_conversation("s-evt", scope=USER_SCOPE)
+        assert await _message_count(dao, session_id) == 0
+        loaded = await dao.load_conversation(session_id, scope=USER_SCOPE)
         assert loaded is not None
         part = loaded.messages[0].parts[0]
         assert isinstance(part, UserPromptPart)
