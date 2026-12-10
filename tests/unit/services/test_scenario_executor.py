@@ -1975,6 +1975,10 @@ class TestPerAttemptIdentity:
         assert terminal_record.reservation_id == recorder.mark_dispatched.await_args.kwargs["reservation_id"]
         assert terminal_record.metadata is not None
         assert terminal_record.metadata["month"]
+        # P2-3：兼容解析需携带 provider/model，能力判定才能归一为 litellm 目录键
+        compat_connection = executor._compatibility.resolve_execution_params.call_args.args[0]
+        assert compat_connection["provider"] == "zhipu"
+        assert compat_connection["model"] == "glm-4-air"
 
     @pytest.mark.asyncio
     async def test_usage_only_retry_reserve_recovery(self):

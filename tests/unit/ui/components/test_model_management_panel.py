@@ -40,6 +40,8 @@ from tests.unit.ui.component_renderer import (
     run_render_effects,
 )
 from ui.components import model_management_panel as panel_module
+from ui.components.config_panels import model_connection_form as form_module
+from ui.components.config_panels.model_connection_form import render_message
 from ui.components.model_management_panel import (
     _build_attempts,
     _build_budget_summary,
@@ -1102,25 +1104,27 @@ def _collect_keys(control: Any) -> list[str]:
 
 
 class TestRenderMessage:
+    """F-08：设置页复用 ``model_connection_form.render_message``（含嵌套 ``*_key`` 解析）。"""
+
     def test_none_renders_empty(self, monkeypatch):
         mock_i18n = MagicMock()
-        monkeypatch.setattr(panel_module, "I18n", mock_i18n)
-        assert panel_module._render_message(None) == ""
+        monkeypatch.setattr(form_module, "I18n", mock_i18n)
+        assert render_message(None) == ""
         mock_i18n.get.assert_not_called()
 
     def test_plain_params_passthrough(self, monkeypatch):
         mock_i18n = MagicMock()
         mock_i18n.get = MagicMock(return_value="TEXT")
-        monkeypatch.setattr(panel_module, "I18n", mock_i18n)
-        assert panel_module._render_message(Message("k", {"a": 1})) == "TEXT"
+        monkeypatch.setattr(form_module, "I18n", mock_i18n)
+        assert render_message(Message("k", {"a": 1})) == "TEXT"
         mock_i18n.get.assert_called_once_with("k", a=1)
 
     def test_key_suffix_params_translated_first(self, monkeypatch):
         """``*_key`` 后缀参数先翻译后以原名填入主模板（MVVM i18n 约定）。"""
         mock_i18n = MagicMock()
         mock_i18n.get = MagicMock(side_effect=lambda key, **kw: f"T[{key}]")
-        monkeypatch.setattr(panel_module, "I18n", mock_i18n)
-        assert panel_module._render_message(Message("k", {"name_key": "strategy_x"})) == "T[k]"
+        monkeypatch.setattr(form_module, "I18n", mock_i18n)
+        assert render_message(Message("k", {"name_key": "strategy_x"})) == "T[k]"
         mock_i18n.get.assert_any_call("strategy_x")
         mock_i18n.get.assert_any_call("k", name="T[strategy_x]")
 

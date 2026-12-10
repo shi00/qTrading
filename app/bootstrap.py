@@ -4,7 +4,7 @@ import asyncio
 import atexit
 import logging
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
@@ -86,8 +86,18 @@ class _LiteLLMChatAdapter:
         resolved_connection: ResolvedConnection,
         deadline: float,
         attempt_context: AttemptContext,
+        *,
+        on_chunk: Callable[[str, bool], None] | None = None,
     ) -> AdapterResponse:
-        return await self._adapter().invoke(request, resolved_connection, deadline, attempt_context)
+        # F-01（P1-4）：必须与底层适配器同签名透传 on_chunk——ScenarioExecutor
+        # 经 inspect.signature 判定（_accepts_on_chunk），缺该形参即静默降级为非流式。
+        return await self._adapter().invoke(
+            request,
+            resolved_connection,
+            deadline,
+            attempt_context,
+            on_chunk=on_chunk,
+        )
 
     async def invoke_chat(
         self,

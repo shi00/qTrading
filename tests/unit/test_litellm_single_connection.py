@@ -1612,6 +1612,38 @@ class TestResponseSchemaP13:
 
         assert mock_ac.await_args.kwargs["response_format"] == {"type": "json_object"}
 
+    async def test_capability_check_receives_catalog_model(self):
+        """F-04：能力查询按（连接原始 provider, 裸模型名）解析目录键，而非路由前缀。
+
+        qwen 的运行前缀是共享的 ``openai``（litellm_model=``openai/qwq-32b``），仅凭
+        拼好的路由串无法回溯 ``dashscope/qwq-32b``；必须把 catalog_model 传给能力查询。
+        """
+        from pydantic import BaseModel
+
+        class _Schema(BaseModel):
+            value: str
+
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_response_schema_support", return_value=True) as mock_check,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": _Schema})
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(
+                    provider="qwen",
+                    model="qwq-32b",
+                    api_base="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        mock_check.assert_called_once_with("dashscope/qwq-32b")
+        assert mock_ac.await_args.kwargs["model"] == "openai/qwq-32b"
+
     async def test_non_basemodel_schema_rejected_before_outbound(self):
         with (
             patch("services.ai_service._ensure_litellm_loaded", return_value=True),
@@ -1676,6 +1708,69 @@ class TestStrictClientPoolEviction:
 
         await pool.aclose_all()
         assert sorted(closed) == ["a", "b"]
+
+
+class TestStrictClientPoolReloadInvalidation:
+    """F-11：配置热重载释放旧凭证连接，空闲立即关闭、在途 release 后关闭。"""
+
+    async def test_invalidate_idle_closes_idle_and_defers_busy(self):
+        pool = litellm_client_module._StrictClientPool()
+        closed: list[str] = []
+
+        def _factory(label: str):
+            fake = MagicMock()
+
+            async def _close():
+                closed.append(label)
+
+            fake.close = _close
+            return fake
+
+        pool.acquire(("idle",), lambda: _factory("idle"))
+        pool.release(("idle",))
+        pool.acquire(("busy",), lambda: _factory("busy"))
+
+        pool.invalidate_idle()
+
+        assert ("idle",) not in pool._clients
+        assert ("busy",) in pool._clients
+        assert ("busy",) in pool._stale_keys
+        # 空闲 client 的关闭任务已调度；在途 client 不被打断。
+        await asyncio.gather(*tuple(pool._close_tasks))
+        assert closed == ["idle"]
+
+        pool.release(("busy",))
+        assert ("busy",) not in pool._clients
+        assert ("busy",) not in pool._stale_keys
+        await asyncio.gather(*tuple(pool._close_tasks))
+        assert closed == ["idle", "busy"]
+
+    async def test_acquire_after_invalidate_clears_stale_mark(self):
+        pool = litellm_client_module._StrictClientPool()
+        clients: list[MagicMock] = []
+
+        def _factory():
+            fake = MagicMock()
+            fake.close = AsyncMock()
+            clients.append(fake)
+            return fake
+
+        pool.acquire(("reused",), _factory)
+        pool.invalidate_idle()
+        assert ("reused",) in pool._stale_keys
+
+        # 同键重新启用：撤销过期标记，避免后续 release 关掉新在途请求的 client。
+        pool.acquire(("reused",), _factory)
+        assert ("reused",) not in pool._stale_keys
+        pool.release(("reused",))
+        pool.release(("reused",))
+        clients[0].close.assert_not_called()
+        await pool.aclose_all()
+
+    def test_invalidate_without_running_loop_is_noop(self):
+        from services.ai_service.litellm_client import invalidate_strict_client_pool
+
+        assert invalidate_strict_client_pool() is False
 
 
 # ---------------------------------------------------------------------------

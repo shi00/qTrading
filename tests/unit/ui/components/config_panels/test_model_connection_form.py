@@ -38,7 +38,9 @@ from ui.components.config_panels import model_connection_form as form_module
 from ui.components.config_panels.model_connection_form import (
     ModelConnectionForm,
     _select_file,
+    render_message,
 )
+from ui.viewmodels import Message
 from ui.viewmodels.model_connections_view_model import (
     ADAPTER_GGUF_CHAT,
     ADAPTER_GGUF_SENTIMENT,
@@ -768,3 +770,44 @@ class TestVMLifecycle:
         vm, _, _, component = _render_form(editor_step=1)
         run_unmount_effects(component)
         assert len(vm._subscribers) == 0
+
+
+# ============================================================================
+# 共享消息渲染辅助（F-08：设置页与首次引导向导共用）
+# ============================================================================
+
+
+class TestRenderMessage:
+    def test_none_returns_empty(self, monkeypatch) -> None:
+        mock_i18n = MagicMock()
+        monkeypatch.setattr(form_module, "I18n", mock_i18n)
+        assert render_message(None) == ""
+        mock_i18n.get.assert_not_called()
+
+    def test_plain_params_passthrough(self, monkeypatch) -> None:
+        mock_i18n = MagicMock()
+        mock_i18n.get = MagicMock(return_value="TEXT")
+        monkeypatch.setattr(form_module, "I18n", mock_i18n)
+        assert render_message(Message("k", {"a": 1})) == "TEXT"
+        mock_i18n.get.assert_called_once_with("k", a=1)
+
+    def test_nested_key_params_translated_first(self, monkeypatch) -> None:
+        """thinking_key / vision_key 先翻译为 thinking / vision 再填入主模板。"""
+        mock_i18n = MagicMock()
+        mock_i18n.get = MagicMock(side_effect=lambda key, **kw: f"T[{key}]")
+        monkeypatch.setattr(form_module, "I18n", mock_i18n)
+        msg = Message(
+            "model_connection_test_success",
+            {
+                "thinking_key": "model_connection_option_on",
+                "vision_key": "model_connection_option_off",
+            },
+        )
+        assert render_message(msg) == "T[model_connection_test_success]"
+        mock_i18n.get.assert_any_call("model_connection_option_on")
+        mock_i18n.get.assert_any_call("model_connection_option_off")
+        mock_i18n.get.assert_any_call(
+            "model_connection_test_success",
+            thinking="T[model_connection_option_on]",
+            vision="T[model_connection_option_off]",
+        )
