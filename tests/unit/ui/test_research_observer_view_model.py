@@ -2638,6 +2638,40 @@ class TestStreamingAndCatchUp:
         await asyncio.sleep(0)
 
     @pytest.mark.asyncio
+    async def test_zero_reduction_compaction_end_clears_notice_silently(self) -> None:
+        """ERR-11c：零缩减的压缩结束（before >= after）不弹「正在整理」干扰横幅。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(kind="compaction_start", compaction_reason="threshold", messages_before=8),
+        )
+        await asyncio.sleep(0.1)
+        assert vm.state.stream_compaction_kind == "compaction_start"
+
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(
+                kind="compaction_end",
+                compaction_reason="threshold",
+                messages_before=8,
+                messages_after=8,
+                compaction_handler="SlidingWindowCompaction",
+            ),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_compaction_kind is None
+        assert vm.state.stream_compaction_reason is None
+        assert vm.state.stream_compaction_messages_before is None
+        assert vm.state.stream_compaction_messages_after is None
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
     async def test_thinking_deltas_are_batched_into_single_state_update(self) -> None:
         """K-S02：思考摘要走 50ms 批合并，逐 token 不得触发同步重绘（否则 O(N²) 卡 UI）。"""
 

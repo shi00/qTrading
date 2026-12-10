@@ -439,16 +439,32 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                     reason = getattr(event, "compaction_reason", None)
                     messages_before = getattr(event, "messages_before", None)
                     messages_after = getattr(event, "messages_after", None)
-                    self._set_state(
-                        stream_compaction_kind=kind,
-                        stream_compaction_reason=reason if isinstance(reason, str) else None,
-                        stream_compaction_messages_before=messages_before
+                    before = (
+                        messages_before
                         if isinstance(messages_before, int) and not isinstance(messages_before, bool)
-                        else None,
-                        stream_compaction_messages_after=messages_after
-                        if isinstance(messages_after, int) and not isinstance(messages_after, bool)
-                        else None,
+                        else None
                     )
+                    after = (
+                        messages_after
+                        if isinstance(messages_after, int) and not isinstance(messages_after, bool)
+                        else None
+                    )
+                    if kind == "compaction_end" and before is not None and after is not None and after >= before:
+                        # 零缩减的轻量清理（如滑窗 receipt 回收）没有压缩任何历史，
+                        # 静默收起提示，不弹「正在整理」干扰横幅。
+                        self._set_state(
+                            stream_compaction_kind=None,
+                            stream_compaction_reason=None,
+                            stream_compaction_messages_before=None,
+                            stream_compaction_messages_after=None,
+                        )
+                    else:
+                        self._set_state(
+                            stream_compaction_kind=kind,
+                            stream_compaction_reason=reason if isinstance(reason, str) else None,
+                            stream_compaction_messages_before=before,
+                            stream_compaction_messages_after=after,
+                        )
                 if (buffer or thinking_buffer or tool_changed) and flush_handle is None:
                     flush_handle = loop.call_later(_STREAM_FLUSH_SECONDS, _flush)
         except asyncio.CancelledError:

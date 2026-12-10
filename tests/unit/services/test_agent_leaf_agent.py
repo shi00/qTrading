@@ -1162,7 +1162,7 @@ class TestLeafDeadlineAndPublicEvents:
         assert run_kwargs["event_stream_handler"] is None
         # B8：子运行请求计入同一预算，故 request_limit 预留描述子请求配额
         limits = run_kwargs["usage_limits"]
-        assert limits.request_limit == MAX_TOOL_ROUNDS + 2
+        assert limits.request_limit == MAX_TOOL_ROUNDS + 4
         assert limits.tool_calls_limit == MAX_TOOL_ROUNDS
 
     async def test_run_applies_configured_cost_limit(
@@ -1836,3 +1836,31 @@ class TestLeafAskUser:
 
         assert exc.value.code is AgentErrorCode.INPUT_INVALID
         assert dao.requests == []
+
+
+class TestLeafWrapUpTimeoutMargin:
+    """ERR-11e：收尾余量按绑定剩余期限派生（10%，封顶 15s）。"""
+
+    def test_ratio_of_remaining_deadline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(leaf_agent, "require_leaf_turn_timeout", lambda _binding: 60.0)
+
+        assert leaf_agent._leaf_wrap_up_timeout_margin(_binding()) == pytest.approx(6.0)
+
+    def test_capped_at_maximum(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(leaf_agent, "require_leaf_turn_timeout", lambda _binding: 3600.0)
+
+        assert leaf_agent._leaf_wrap_up_timeout_margin(_binding()) == pytest.approx(
+            leaf_agent.LEAF_WRAP_UP_MARGIN_MAX_SECONDS
+        )
+
+    @pytest.mark.parametrize(
+        "error_type",
+        [leaf_agent.LeafDeadlineUnavailableError, leaf_agent.LeafDeadlineExhaustedError],
+    )
+    def test_unusable_deadline_returns_zero(self, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]) -> None:
+        def _raise(_binding: leaf_agent.LeafModelBinding) -> float:
+            raise error_type()
+
+        monkeypatch.setattr(leaf_agent, "require_leaf_turn_timeout", _raise)
+
+        assert leaf_agent._leaf_wrap_up_timeout_margin(_binding()) == 0.0

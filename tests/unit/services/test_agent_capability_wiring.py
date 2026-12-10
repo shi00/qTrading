@@ -70,6 +70,18 @@ class TestResilienceWrapUp:
 
         assert wrap_up.timeout_margin is None
 
+    def test_leaf_wrap_up_margin_comes_from_binding_deadline(self) -> None:
+        # ERR-11e：叶按绑定剩余期限给出收尾余量（不固定 0），主回合不适用。
+        from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+
+        wrap_up = next(
+            item
+            for item in build_agent_resilience_capabilities(wrap_up_timeout_margin=6.0)
+            if isinstance(item, WrapUpAtLimits)
+        )
+
+        assert wrap_up.timeout_margin == 6.0
+
 
 def _snapshot(
     *,

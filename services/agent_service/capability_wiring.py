@@ -108,7 +108,10 @@ def _format_tool_error(_ctx: Any, info: Any) -> str:
 
 
 def build_agent_resilience_capabilities(
-    *, tool_budget_total: int | None = None, wrap_up_before_timeout: bool = True
+    *,
+    tool_budget_total: int | None = None,
+    wrap_up_before_timeout: bool = True,
+    wrap_up_timeout_margin: float = 0.0,
 ) -> tuple[AbstractCapability[Any], ...]:
     """C8 容错护栏（叶与主回合共用；正交装配，全部为逐调用/逐请求钩子）。
 
@@ -119,7 +122,8 @@ def build_agent_resilience_capabilities(
     - ``WrapUpAtLimits``：预算将尽时要求模型先给最终答复；``wrap_up_before_timeout``
       控制是否按 ``agent.run(timeout=...)`` 期限提前收尾——叶为 ``True``（抢救
       已有成果落 ``partial``），主回合为 ``False``（截断的计划不得当完整落库，
-      由调用方检查 ``wrapped_up_by`` 显式拒绝）；
+      由调用方检查 ``wrapped_up_by`` 显式拒绝）；``wrap_up_timeout_margin`` 为
+      提前收尾的时刻余量（秒），叶按绑定剩余期限的比例给出，主回合不适用；
     - ``ReportRemainingBudget``：逐请求注入剩余预算（无 spend 限额时不产生内容）；
     - ``AnnounceCurrentTime``：按固定时区注入当前日期（不读本地时钟）；
     - ``LabelCrossModelHistory``：跨模型继承历史显式标注为「非你所写」。
@@ -130,7 +134,7 @@ def build_agent_resilience_capabilities(
         ReportToolErrors(format_error=_format_tool_error),
         ToolBudgets(total=tool_budget_total),
         DetectLoops(),
-        WrapUpAtLimits(timeout_margin=0.0 if wrap_up_before_timeout else None),
+        WrapUpAtLimits(timeout_margin=wrap_up_timeout_margin if wrap_up_before_timeout else None),
         ReportRemainingBudget(),
         AnnounceCurrentTime(timezone=AGENT_TIMEZONE),
         LabelCrossModelHistory(),
@@ -678,6 +682,7 @@ def build_leaf_request_capabilities(
     summary_instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
     thinking_policy: Mapping[str, Any] | None = None,
     tool_budget_total: int | None = None,
+    wrap_up_timeout_margin: float = 0.0,
 ) -> tuple[AbstractCapability[Any], ...]:
     """叶请求能力按 pyproject.toml 锁定版本的真实钩子序装配（S3；不造包装类）。
 
@@ -715,7 +720,9 @@ def build_leaf_request_capabilities(
         PruneToolResults(),
         _build_tool_output_limits(),
         ConvertFiles(),
-        *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total),
+        *build_agent_resilience_capabilities(
+            tool_budget_total=tool_budget_total, wrap_up_timeout_margin=wrap_up_timeout_margin
+        ),
     ]
     if thinking_policy is not None:
         capabilities.append(

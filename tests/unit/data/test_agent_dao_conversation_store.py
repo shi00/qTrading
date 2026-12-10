@@ -466,3 +466,17 @@ class TestForkConversation:
             )
 
         assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+    async def test_fork_conflict_reports_concurrent_change(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # ERR-11b：2.80.0 的 ConversationConflict 不再仅表示「目标已存在」，也覆盖
+        # 并发写入/删除导致的分叉点失效，文案须同时成立。
+        from pydantic_ai.conversation_store import ConversationConflict
+
+        store = _FakeStore(record=_record(metadata={}), fork_error=ConversationConflict("s-branch"))
+        monkeypatch.setattr(adapter_module, "build_conversation_store", AsyncMock(return_value=store))
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await _dao(object()).fork_conversation("s1", scope=_SCOPE, new_conversation_id="s-branch")
+
+        assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
+        assert "concurrent write or delete" in excinfo.value.sanitized_message

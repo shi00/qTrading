@@ -98,6 +98,8 @@ class SessionStreamEvent:
     tool_name: str | None = None
     #: 压缩事件：原因码 + 压缩前/后消息数与上下文大小（缺失为 None，不填 0 冒充已知）。
     compaction_reason: str | None = None
+    #: 压缩处理器名（如 ``SlidingWindowCompaction``），仅 ``compaction_end`` 有值。
+    compaction_handler: str | None = None
     messages_before: int | None = None
     messages_after: int | None = None
     tokens_before: int | None = None
@@ -322,6 +324,7 @@ def _map_sdk_event(event: object) -> SessionStreamEvent | None:
             messages_before=record.messages_before,
             messages_after=record.messages_after,
             tokens_before=event.tokens_before,
+            compaction_handler=record.handler,
         )
     if isinstance(event, FinalResultEvent):
         return SessionStreamEvent(kind="finish")

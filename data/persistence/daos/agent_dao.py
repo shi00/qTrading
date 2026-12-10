@@ -8134,9 +8134,11 @@ class AgentDao(BaseDao):
         except AgentServiceError:
             raise
         except ConversationConflict as exc:
+            # 冲突既可能是「目标会话已存在」，也可能是并发写入/删除导致的分叉点失效：
+            # 2.80.0 起 ConversationConflict 不再仅表示已存在，文案须覆盖两种成因。
             raise AgentServiceError(
                 AgentErrorCode.INPUT_CONFLICT,
-                "fork target conversation already exists",
+                "conversation fork conflicted with concurrent write or delete",
                 identity_str,
             ) from exc
         except UserError as exc:
