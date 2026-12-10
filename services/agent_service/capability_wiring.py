@@ -20,20 +20,31 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, Protocol
 
-from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, PrepareTools, Thinking
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    CompactionRequest,
+    CompactionResult,
+    FileUnderstanding,
+    PrepareTools,
+    Thinking,
+)
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.messages import CompactionPart, ModelRequest, ToolCallPart
+from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
     CompactOnRequest,
     DeduplicateFileReads,
     FallbackCompaction,
+    InContextCompaction,
     PruneToolResults,
     ResetCompaction,
+    ResetNoticePart,
     SlidingWindowCompaction,
     TieredCompaction,
 )
@@ -76,6 +87,7 @@ __all__ = [
     "AGENT_TIMEZONE",
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
+    "MainTurnResetCompactionBridge",
     "ResearchBoundaryRunScope",
     "build_agent_resilience_capabilities",
     "build_compaction_capabilities",
@@ -562,6 +574,59 @@ def _file_read_key(call: ToolCallPart) -> str | None:
     return f"{call.tool_name}:{key}"
 
 
+@dataclass(kw_only=True)
+class MainTurnResetCompactionBridge(AbstractCapability[Any]):
+    """ADR-0019 主回合压缩分流（ERR-02）：自动压缩零模型重置，手动压缩交原生 ``InContextCompaction``。
+
+    ``compact_history`` 按能力序询问、首个非 ``None`` 结果生效，本桥因此必须排在
+    ``InContextCompaction`` 外层（:meth:`get_ordering`）：
+
+    - ``manual``（用户显式「整理上下文」，可带保留重点）：返回 ``None``，交给原生
+      ``InContextCompaction`` 以会话自身模型与热缓存前缀生成「摘要 + 逐字引用」，
+      不另建摘要模型、不脱离账本；
+    - 其余原因（``threshold`` / ``context_overflow`` / ``cache_expiry`` /
+      ``model_requested`` / ``model_switch``）：复用 ADR-0019 的 ``ResetCompaction``
+      语义（清空历史 + 指向同一 ``WorkLog`` 的公告），**零模型调用**；压后仍超窗由
+      ``ContextWindowGate`` 终审拒绝，不伪造已压缩。
+
+    框架契约要求 ``CompactionResult`` 携带自身 ``part`` 作为最新的压缩边界，故把
+    重置公告部件改写为 ``CompactionPart``；保留的用户轮次与尾部工具对原样保留。
+    无安全切点（未压缩）返回 ``None``，不伪造已压缩。
+    """
+
+    reset: ResetCompaction[Any]
+    id: str | None = "main_turn_reset_bridge"
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # 先于 InContextCompaction 被询问：自动压缩不消耗模型调用，仅 manual 放行。
+        return CapabilityOrdering(wraps=[InContextCompaction])
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        if request.reason == "manual":
+            return None
+        compacted = await self.reset.compact(list(request.messages), ctx)
+        notice_index = next(
+            (
+                index
+                for index, message in enumerate(compacted)
+                if isinstance(message, ModelRequest)
+                and any(isinstance(part, ResetNoticePart) for part in message.parts)
+            ),
+            None,
+        )
+        if notice_index is None:
+            return None
+        message = compacted[notice_index]
+        assert isinstance(message, ModelRequest)  # 由上面的筛选保证
+        notice = next(part for part in message.parts if isinstance(part, ResetNoticePart))
+        boundary = CompactionPart(content=str(notice.content))
+        messages = list(compacted)
+        messages[notice_index] = replace(
+            message, parts=[boundary if part is notice else part for part in message.parts]
+        )
+        return CompactionResult(messages=messages, part=boundary, handler="main_turn_reset")
+
+
 def _summarizing_fallback_chain(
     *,
     target_tokens: int,
@@ -606,9 +671,11 @@ def build_compaction_capabilities(
     列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
     ``mode`` 表达，避免两处内联装配漂移。
 
-    - ``main_turn``（ADR-0019）：``TieredCompaction([ClearToolResults(),
-      SlidingWindowCompaction(receipts=True), ResetCompaction(work_log,
-      keep_messages=2)])``——不挂摘要层，也不挂 ``OverflowCompactionBridge``；
+    - ``main_turn``（ADR-0019）：``MainTurnResetCompactionBridge``（自动压缩零模型
+      重置）+ 原生 ``InContextCompaction``（仅手动压缩，会话自身模型 + 热缓存前缀，
+      ERR-02）+ ``TieredCompaction([ClearToolResults(), SlidingWindowCompaction(receipts=True),
+      ResetCompaction(work_log, keep_messages=2)])``——不挂摘要模型层，也不挂
+      ``OverflowCompactionBridge``；
     - ``leaf``（C-3.1）：``TieredCompaction([DeduplicateFileReads,
       ClearToolResults, FallbackCompaction([SummarizingCompaction,
       SlidingWindowCompaction])])`` + ``ClampOversizedMessages`` +
@@ -624,7 +691,12 @@ def build_compaction_capabilities(
     if mode == "main_turn":
         if not isinstance(work_log, WorkLog):
             raise ValueError("main_turn compaction requires a WorkLog")
+        reset = ResetCompaction(work_log, keep_messages=2)
         return (
+            # 自动压缩（threshold/context_overflow 等）零模型重置；仅 manual 放行给
+            # InContextCompaction，由 get_ordering 的 wraps 约束保证询问顺序。
+            MainTurnResetCompactionBridge(reset=reset),
+            InContextCompaction(),
             TieredCompaction(
                 [
                     ClearToolResults(),
