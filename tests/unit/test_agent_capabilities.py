@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
@@ -731,5 +731,23 @@ async def test_bridge_returns_none_when_summary_refused(monkeypatch: pytest.Monk
         raise UnexpectedModelBehavior("summary too large")
 
     monkeypatch.setattr(capabilities.SummarizingCompaction, "compact", _refuse)
+
+    assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None
+
+
+@pytest.mark.asyncio
+async def test_bridge_returns_none_when_usage_limit_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ERR-07：预算已尽（``UsageLimitExceeded``）不炸毁整叶，放弃本次压缩。"""
+
+    import services.agent_service.capabilities as capabilities
+
+    bridge = OverflowCompactionBridge(keep_tokens=4, keep_messages=1)
+    ctx = SimpleNamespace(model=TestModel())
+    request = SimpleNamespace(messages=_messages(10, text="history"))
+
+    async def _exhausted(*_args: Any, **_kwargs: Any) -> Any:
+        raise UsageLimitExceeded("request limit reached")
+
+    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact", _exhausted)
 
     assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None

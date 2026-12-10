@@ -28,7 +28,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     FileUnderstanding,
 )
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -755,8 +755,8 @@ class SummaryRequestWindowGuard(AbstractCapability[Any]):
         )
         if measured is None:
             # 以 harness 的「摘要失败」信号（UnexpectedModelBehavior）中止本次摘要，而不是
-            # 让超窗/不可估载荷外发：TieredCompaction 会跳过该层继续用更便宜的层压缩，
-            # 桥接器则放弃本次压缩并由最终窗口终审拒绝外发（fail-closed）。
+            # 让超窗/不可估载荷外发：TieredCompaction 内的 FallbackCompaction 会按链降级到
+            # 零成本滑窗层，桥接器则放弃本次压缩并由最终窗口终审拒绝外发（fail-closed）。
             raise UnexpectedModelBehavior(
                 "summary request input size unestimable (binary or unencodable input); refusing to summarize"
             )
@@ -1012,11 +1012,12 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
         )
         try:
             compacted = await strategy.compact(list(request.messages), ctx)
-        except (UnexpectedModelBehavior, AgentServiceError) as exc:
-            # 摘要请求超窗/不可估被守门拒绝（UnexpectedModelBehavior）或摘要链路策略拒绝：
-            # 本次压缩放弃，历史原样；后续窗口终审仍会拒绝外发（fail-closed），不会带
-            # 超窗载荷继续。
-            logger.warning("[OverflowCompactionBridge] summary refused: %s", exc)
+        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, AgentServiceError) as exc:
+            # 摘要请求超窗/不可估被守门拒绝（UnexpectedModelBehavior）、供应商拒发
+            # （ModelAPIError）或预算已尽（UsageLimitExceeded，2.80.0 起摘要请求提前
+            # 计入 WrapUpAtLimits）：本次压缩放弃，历史原样；后续窗口终审仍会拒绝
+            # 外发（fail-closed），不会带超窗载荷继续，也不把整叶炸毁。
+            logger.warning("[OverflowCompactionBridge] summary unavailable, skip compaction: %s", exc)
             return None
         if compacted == request.messages:
             return None

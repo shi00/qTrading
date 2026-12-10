@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol
 
 from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, PrepareTools, Thinking
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
@@ -509,16 +510,39 @@ def _mode_tool_filter(mode: Mode, allowed_tool_names: frozenset[str]) -> Any:
 
 
 def _file_read_key(call: ToolCallPart) -> str | None:
-    """``DeduplicateFileReads`` 的文件键：同一次读取（工具 + 路径/句柄）只保留最新。
+    """``DeduplicateFileReads`` 的文件键：同一次读取（工具 + 参数）只保留最新。
 
-    只覆盖读文件/读工具结果族的参数键；无法识别即 ``None``（不去重，不猜测）。
+    覆盖内置只读业务工具（列表/资料切片/标的 PIT 三件套）与通用读文件/读工具
+    结果族；参数一律经 ``args.get`` 读取并校验类型，缺失或畸形返回 ``None``
+    （不去重、不猜测、不在压缩期抛 ``KeyError``）。
     """
 
-    if call.tool_name not in {"read_file", "read_tool_result", "grep_tool_result"}:
-        return None
     try:
         args = call.args_as_dict()
     except (TypeError, ValueError):
+        return None
+
+    if call.tool_name == "list_prepared_sources":
+        return "list_prepared_sources"
+
+    if call.tool_name == "read_prepared_source":
+        source_id = args.get("source_id")
+        if not isinstance(source_id, str) or not source_id:
+            return None
+        offset = args.get("offset", 0)
+        limit = args.get("limit", "")
+        offset_part = offset if isinstance(offset, int) and not isinstance(offset, bool) else 0
+        limit_part = limit if isinstance(limit, int) and not isinstance(limit, bool) else ""
+        return f"read_prepared_source:{source_id}:{offset_part}:{limit_part}"
+
+    if call.tool_name in {"read_scoped_stock_overview", "read_scoped_financials", "read_scoped_news"}:
+        ts_code = args.get("ts_code")
+        as_of = args.get("as_of")
+        if not isinstance(ts_code, str) or not ts_code or not isinstance(as_of, str) or not as_of:
+            return None
+        return f"{call.tool_name}:{ts_code}:{as_of}"
+
+    if call.tool_name not in {"read_file", "read_tool_result", "grep_tool_result"}:
         return None
     key = args.get("path") or args.get("file_path") or args.get("handle")
     if not isinstance(key, str) or not key:
@@ -537,6 +561,10 @@ def _summarizing_fallback_chain(
     ``TieredCompaction`` 直接调用各 tier 的 ``compact`` 且只按 ``skip_on`` 跳过
     自身触发器异常；把摘要层显式包进 ``FallbackCompaction`` 后，摘要抛出模型类
     异常即按链降级到滑窗，不再让整轮研究因摘要失败而炸毁（C-3.1）。
+
+    ``fallback_on`` 必须显式包含 ``UsageLimitExceeded``：2.80.0 起摘要请求提前
+    计入 ``WrapUpAtLimits``，预算将尽时摘要没有请求额度可用而抛该异常，官方
+    默认三元组不含它，会让压缩把整叶炸毁（ERR-07）。
     """
 
     return FallbackCompaction(
@@ -545,7 +573,8 @@ def _summarizing_fallback_chain(
                 model=None, max_tokens=target_tokens, keep_messages=summary_keep_messages, **summary_kwargs
             ),
             SlidingWindowCompaction(receipts=True),
-        ]
+        ],
+        fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior, UsageLimitExceeded),
     )
 
 

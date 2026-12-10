@@ -385,6 +385,11 @@ class TestBuildLeafRequestCapabilities:
             "SummarizingCompaction",
             "SlidingWindowCompaction",
         ]
+        # ERR-07：2.80.0 摘要请求提前计入 WrapUpAtLimits，预算将尽会抛
+        # UsageLimitExceeded；默认三元组不含它，必须显式加入才会降级滑窗。
+        from pydantic_ai.exceptions import UsageLimitExceeded
+
+        assert UsageLimitExceeded in tiered.tiers[-1].fallback_on
 
     def test_compact_on_request_uses_fallback_chain(self) -> None:
         """C-3：模型主动请求压缩时同样经兜底链，摘要失败降级滑窗。"""
@@ -786,3 +791,48 @@ class TestBuildCompactionCapabilities:
         with pytest.raises(ValueError) as excinfo:
             build_compaction_capabilities(mode=cast(Any, "bogus"), target_tokens=100, work_log=self._work_log())
         assert "unknown compaction mode" in str(excinfo.value)
+
+
+class TestFileReadKey:
+    """ERR-08：``DeduplicateFileReads`` 覆盖全部内置只读业务工具。"""
+
+    @staticmethod
+    def _call(name: str, **args: Any) -> Any:
+        from pydantic_ai.messages import ToolCallPart
+
+        from services.agent_service.capability_wiring import _file_read_key
+
+        return _file_read_key(ToolCallPart(tool_name=name, args=args, tool_call_id="call-1"))
+
+    def test_list_prepared_sources_is_deduplicated(self) -> None:
+        assert self._call("list_prepared_sources") == "list_prepared_sources"
+
+    def test_read_prepared_source_key_includes_slice(self) -> None:
+        assert (
+            self._call("read_prepared_source", source_id="src-1", offset=100, limit=500)
+            == "read_prepared_source:src-1:100:500"
+        )
+        assert self._call("read_prepared_source", source_id="src-1") == "read_prepared_source:src-1:0:"
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        ["read_scoped_stock_overview", "read_scoped_financials", "read_scoped_news"],
+    )
+    def test_scoped_tools_key_on_ts_code_and_as_of(self, tool_name: str) -> None:
+        assert self._call(tool_name, ts_code="600519.SH", as_of="2026-12-09") == (f"{tool_name}:600519.SH:2026-12-09")
+
+    @pytest.mark.parametrize(
+        ("tool_name", "args"),
+        [
+            ("read_prepared_source", {}),
+            ("read_prepared_source", {"source_id": 1}),
+            ("read_scoped_news", {"ts_code": "600519.SH"}),
+            ("read_scoped_news", {"ts_code": "", "as_of": "2026-12-09"}),
+            ("read_scoped_news", {"ts_code": "600519.SH", "as_of": None}),
+        ],
+    )
+    def test_missing_or_malformed_args_return_none(self, tool_name: str, args: dict[str, Any]) -> None:
+        assert self._call(tool_name, **args) is None
+
+    def test_unrecognized_tool_is_not_deduplicated(self) -> None:
+        assert self._call("submit_research_report", summary="x") is None
