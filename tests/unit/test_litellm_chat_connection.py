@@ -51,6 +51,7 @@ from core.model_management_types import (
 from services.ai_service.litellm_client import (
     LiteLLMChatAdapter,
     LiteLLMClient,
+    _build_cache_injection_points,
     _prompt_cache_key_for,
     _thinking_summary_request,
 )
@@ -1450,12 +1451,35 @@ class TestPromptCachingBlocksP11:
             )
 
         points = acompletion.await_args.kwargs["cache_control_injection_points"]
+        # F-09：末条 system（默认 messages 的 system 位于索引 0）+ 多轮历史 + 工具定义。
         assert points == [
-            {"location": "message", "role": "system"},
+            {"location": "message", "index": 0},
             {"location": "message", "index": -1},
             {"location": "tool_config"},
         ]
         assert len(points) <= 4
+
+    async def test_no_cacheable_prefix_skips_injection_param(self):
+        """F-09：单条 user、无 system/工具 → 不下发空的 cache_control_injection_points。"""
+
+        request = _chat_request(
+            (ChatMessage(role="user", content_parts=(TextContentPart(text="查询贵州茅台"),)),),
+            cache_policy={"enabled": True},
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                _connection(provider="anthropic", model="claude-sonnet-4-5", api_base="https://api.anthropic.com"),
+                request.deadline,
+                _attempt_context(),
+                stream=False,
+            )
+
+        assert "cache_control_injection_points" not in acompletion.await_args.kwargs
 
     async def test_openai_official_injects_prompt_cache_key(self):
         request = _chat_request()
@@ -1518,3 +1542,85 @@ class TestPromptCachingBlocksP11:
 
         assert "prompt_cache_key" not in acompletion.await_args.kwargs
         assert acompletion.await_args.kwargs["drop_params"] is False
+
+
+class TestBuildCacheInjectionPointsF09:
+    """F-09：末条 system 单槽 + 多轮历史断点阈值。"""
+
+    def test_three_system_messages_keep_history_breakpoint(self):
+        """≥3 条 system 消息只占 1 个消息槽，历史断点不再被挤掉。"""
+
+        messages = [
+            {"role": "system", "content": "s1"},
+            {"role": "system", "content": "s2"},
+            {"role": "system", "content": "s3"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ]
+        points = _build_cache_injection_points(messages, None)
+        assert points == [
+            {"location": "message", "index": 2},
+            {"location": "message", "index": -1},
+        ]
+        assert sum(1 for point in points if point.get("role") == "system") == 0
+
+    def test_single_system_message_uses_one_slot(self):
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        assert _build_cache_injection_points(messages, None) == [{"location": "message", "index": 0}]
+
+    def test_short_conversation_skips_history_breakpoint(self):
+        """非 system 消息不足 3 条 → 不追加 index=-1（首轮白付 cache write 溢价）。"""
+
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "content": "a"},
+        ]
+        points = _build_cache_injection_points(messages, None)
+        assert points == [{"location": "message", "index": 0}]
+
+    def test_no_system_message_is_safe(self):
+        messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ]
+        tools = [{"type": "function", "function": {"name": "f"}}]
+        points = _build_cache_injection_points(messages, tools)
+        assert points == [
+            {"location": "message", "index": -1},
+            {"location": "tool_config"},
+        ]
+        for point in points:
+            index = point.get("index")
+            assert index is None or -len(messages) <= index < len(messages)
+
+    def test_empty_messages_with_tools_keeps_only_tool_config(self):
+        tools = [{"type": "function", "function": {"name": "f"}}]
+        assert _build_cache_injection_points([], tools) == [{"location": "tool_config"}]
+
+    def test_trailing_system_message_not_duplicated_by_history_breakpoint(self):
+        """末条消息即已标记 system 时不再追加 -1（同一目标重复断点无收益）。"""
+
+        messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "system", "content": "s"},
+        ]
+        assert _build_cache_injection_points(messages, None) == [{"location": "message", "index": 3}]
+
+    def test_empty_trailing_system_falls_back_to_previous_system(self):
+        """空文本 system 会被 Anthropic 转译丢弃，断点须回退到上一条非空 system。"""
+
+        messages = [
+            {"role": "system", "content": "s1"},
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "u1"},
+        ]
+        assert _build_cache_injection_points(messages, None) == [{"location": "message", "index": 0}]
+
+    def test_all_system_empty_skips_system_point(self):
+        messages = [{"role": "system", "content": ""}, {"role": "user", "content": "u1"}]
+        assert _build_cache_injection_points(messages, None) == []

@@ -1210,16 +1210,33 @@ _MAX_CACHE_CONTROL_BLOCKS: Final[int] = 4
 # P1-1：注入 system 缓存断点的最小 System Prompt 规模（tokens）。低于该阈值缓存
 # 收益不足以抵消断点元数据开销。
 _PROMPT_CACHE_MIN_TOKENS: Final[int] = 1024
+# F-09：追加多轮历史断点（``index: -1``）的最小非 system 消息数。不足 3 条视为
+# 首轮/短会话，追加只会白付 cache write 溢价。
+_PROMPT_CACHE_HISTORY_MIN_MESSAGES: Final[int] = 3
 
 
 def _build_cache_injection_points(messages: list[dict], tools: list[dict] | None) -> list[dict]:
-    """构造消息级缓存断点（P1-1）：system + 多轮负索引 + 工具定义，上限 4 块。
+    """构造消息级缓存断点（P1-1/F-09）：末条 system + 多轮负索引 + 工具定义，上限 4 块。
 
-    ``{"index": -1}`` 为 litellm ``AnthropicCacheControlHook`` 支持的负索引（指向
-    最后一条消息，越界安全跳过）；``tool_config`` 缓存工具定义块。
+    F-09：``role="system"`` 会逐条占用消息级槽位（litellm ``AnthropicCacheControlHook``
+    为 ``tool_config`` 预留 1 槽后仅剩 3 槽），≥3 条 system 消息即挤掉多轮历史断点。
+    改为只标记**最后一条非空 system** 消息的显式索引：Anthropic 前缀累计缓存覆盖
+    其前全部 system 消息，单槽即达同等效果。
+    ``{"index": -1}`` 指向最后一条消息，仅在非 system 消息数 ≥
+    ``_PROMPT_CACHE_HISTORY_MIN_MESSAGES`` 且末条消息未被 system 断点覆盖时追加；
+    ``tool_config`` 缓存工具定义块。
     """
-    points: list[dict] = [{"location": "message", "role": "system"}]
-    if len(messages) >= 2:
+    points: list[dict] = []
+    system_indices = [index for index, message in enumerate(messages) if message.get("role") == "system"]
+    # Anthropic 转译会丢弃空文本 system block；断点须落在可承载文本的最后一条 system 上，
+    # 否则断点随空 block 一起消失，system 缓存静默失效。
+    cache_target: int | None = next(
+        (index for index in reversed(system_indices) if str(messages[index].get("content") or "").strip()),
+        None,
+    )
+    if cache_target is not None:
+        points.append({"location": "message", "index": cache_target})
+    if len(messages) - len(system_indices) >= _PROMPT_CACHE_HISTORY_MIN_MESSAGES and cache_target != len(messages) - 1:
         points.append({"location": "message", "index": -1})
     if tools:
         points.append({"location": "tool_config"})
@@ -2311,11 +2328,12 @@ class LiteLLMClient:
                 and _is_message_cache_provider(litellm_model)
                 and _check_prompt_caching_support(catalog_model)
             ):
-                # P1-1：system + 多轮负索引 + 工具定义断点（上限 4），充分利用
-                # AnthropicCacheControlHook 的多断点能力。
-                request_params["cache_control_injection_points"] = _build_cache_injection_points(
-                    litellm_messages, chat_tools
-                )
+                # P1-1/F-09：末条 system + 多轮负索引 + 工具定义断点（上限 4），充分利用
+                # AnthropicCacheControlHook 的多断点能力且不挤占多轮历史断点。
+                cache_points = _build_cache_injection_points(litellm_messages, chat_tools)
+                # F-09：无可缓存前缀（无 system、短会话、无工具）时不下发空断点参数。
+                if cache_points:
+                    request_params["cache_control_injection_points"] = cache_points
         # P1-1 / F-03：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
         # F-03：不得使用 ``request.model_call_id``（含逐轮 turn_index，每轮新值）或
         # ``attempt_context.owner_session_id``（scenario_executor 每请求 uuid4 生成的
