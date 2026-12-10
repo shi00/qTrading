@@ -1007,11 +1007,14 @@ class StockAnalysisService:
                     on_chunk=on_chunk,
                 )
             # P1-12: Analyze Stock uses Cloud with failover by default
+            # S5-1：旧链云端与统一链同传结构化输出契约（supports_response_schema
+            # 的候选下由 litellm 转 strict json_schema；不支持则内部降级 json_object）。
             res = await self._service._chat_completion_with_failover(
                 messages,
                 timeout=DEFAULT_ANALYSIS_TIMEOUT,
                 json_mode=True,
                 on_chunk=on_chunk,
+                response_schema=StockAnalysisOutput,
             )
             if not isinstance(res, dict):
                 return self._attach_agent_call(validate_ai_analysis_response(res), agent_call)

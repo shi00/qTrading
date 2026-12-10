@@ -500,11 +500,15 @@ class NewsRiskAnalyzer:
         # 2) Cloud（egress 门禁在 _chat_completion 内强制）
         if raw is None:
             try:
+                # S5-1：旧链云端与统一链同传 RiskOutput（支持 structured outputs 时由
+                # litellm 转 strict json_schema，否则内部降级 json_object）；本地分支
+                # （上方 provider="local"）不携带契约，GGUF 推理不受影响。
                 raw = await self._service._chat_completion(
                     messages,
                     provider="cloud",
                     json_mode=True,
                     purpose="news",
+                    response_schema=RiskOutput,
                 )
                 # 实际模型取本次响应携带的程序元数据；配置可能在请求在途期间切换，
                 # 故仅在其缺失时才回退读当前配置的兼容标签。
