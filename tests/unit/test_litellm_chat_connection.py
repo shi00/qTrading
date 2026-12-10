@@ -828,6 +828,39 @@ class TestInvokeChatConnectionStream:
         summary = next(event for event in events if event.kind == "thinking_summary")
         assert summary.text_delta == "摘要"
 
+    async def test_reasoning_check_receives_catalog_model(self):
+        """F-04：能力查询按（连接原始 provider, 裸模型名）解析目录键，非共享运行前缀。
+
+        moonshot 的运行前缀是 ``openai``（litellm_model=``openai/kimi-...``），仅凭路由串
+        无法回溯 ``moonshot/...`` 目录键；thinking 能力判定必须拿到 catalog_model。
+        """
+        request = _chat_request(thinking_policy={"effort": "high"})
+        connection = _connection(
+            provider="moonshot",
+            model="kimi-k2-0905-preview",
+            api_base="https://api.moonshot.cn/v1",
+        )
+        with (
+            patch("services.ai_service.acompletion", AsyncMock(return_value=_nonstream_response(finish_reason="stop"))),
+            patch(
+                "services.ai_service.litellm_client._thinking_summary_request",
+                return_value=None,
+            ),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ) as mock_check,
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                connection,
+                request.deadline,
+                _attempt_context(),
+                stream=False,
+            )
+
+        mock_check.assert_called_once_with("moonshot/kimi-k2-0905-preview")
+
     async def test_anthropic_without_display_support_does_not_request_summary(self):
         """未覆盖 display=summarized 的 Claude 版本不得承诺 reasoning_content 摘要。"""
 

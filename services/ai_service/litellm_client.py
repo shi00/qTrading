@@ -1979,6 +1979,12 @@ class LiteLLMClient:
         api_version = prep.api_version
         api_key = prep.api_key
 
+        # F-04：能力查询键由「连接原始 provider + 裸模型名」解析（qwen/qwq-32b →
+        # dashscope/qwq-32b），而非仅凭拼好的路由前缀（openai/qwq-32b 无法回溯目录键）。
+        from utils.llm_providers import resolve_catalog_model_id
+
+        catalog_model = resolve_catalog_model_id(provider, resolved_connection.model)
+
         messages = [
             {"role": "system", "content": str(payload.get("system_prompt", _DEFAULT_INVOKE_SYSTEM_PROMPT))},
             {"role": "user", "content": str(payload.get("prompt", ""))},
@@ -2006,7 +2012,7 @@ class LiteLLMClient:
         # json_object，保持既有解析路径（不因 schema 不可用而失败）。
         if response_schema is not None:
             request_params["response_format"] = (
-                response_schema if _check_response_schema_support(litellm_model) else {"type": "json_object"}
+                response_schema if _check_response_schema_support(catalog_model) else {"type": "json_object"}
             )
         elif payload.get("json_mode"):
             request_params["response_format"] = {"type": "json_object"}
@@ -2015,7 +2021,7 @@ class LiteLLMClient:
         # 不接受该参数，保持白名单外零注入。
         if (
             _is_message_cache_provider(litellm_model)
-            and _check_prompt_caching_support(litellm_model)
+            and _check_prompt_caching_support(catalog_model)
             and _estimate_tokens(messages[0]["content"], litellm_model) >= _PROMPT_CACHE_MIN_TOKENS
         ):
             request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
@@ -2229,6 +2235,12 @@ class LiteLLMClient:
         api_version = prep.api_version
         api_key = prep.api_key
 
+        # F-04：与 invoke_single_connection 同源——能力查询键按「连接原始 provider +
+        # 裸模型名」解析，不丢失 qwen/zhipu/minimax 等共享运行前缀下的目录键。
+        from utils.llm_providers import resolve_catalog_model_id
+
+        catalog_model = resolve_catalog_model_id(provider, resolved_connection.model)
+
         # 出口映射（§6.3）：instructions 前置 system，messages 保序。
         litellm_messages: list[dict] = [
             {"role": "system", "content": instruction} for instruction in request.instructions
@@ -2275,7 +2287,7 @@ class LiteLLMClient:
             if (
                 request.cache_policy.get("messages", True) is not False
                 and _is_message_cache_provider(litellm_model)
-                and _check_prompt_caching_support(litellm_model)
+                and _check_prompt_caching_support(catalog_model)
             ):
                 # P1-1：system + 多轮负索引 + 工具定义断点（上限 4），充分利用
                 # AnthropicCacheControlHook 的多断点能力。
@@ -2300,7 +2312,7 @@ class LiteLLMClient:
                         # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
                         request_params["max_tokens"] = effective_max_output
                     thinking_summary_requested = True
-                elif _check_reasoning_support(litellm_model):
+                elif _check_reasoning_support(catalog_model):
                     request_params["reasoning_effort"] = effort
                     # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
                     # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
