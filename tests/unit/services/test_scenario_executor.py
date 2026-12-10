@@ -1139,6 +1139,31 @@ class TestEligibilityGate:
         assert result.status == "succeeded"
 
     @pytest.mark.asyncio
+    async def test_json_schema_capability_does_not_gate(self):
+        """S5-2：新增 ``json_schema`` 能力证据键不被当作任务证据，也不改变其他能力门控。"""
+        adapter = _adapter_ok()
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder, validate=_validator_ok)
+        result = await executor.execute(
+            _request(),
+            _snapshot(
+                (_candidate(0, "conn-remote"),),
+                (
+                    _raw_connection(
+                        capabilities={
+                            "stream": {"support": "supported", "source": "validation"},
+                            "tools": {"support": "supported", "source": "validation"},
+                            "json_schema": {"support": "unsupported", "source": "catalog"},
+                        }
+                    ),
+                ),
+            ),
+            _validator_ok,
+        )
+        adapter.invoke.assert_awaited_once()
+        assert result.status == "succeeded"
+
+    @pytest.mark.asyncio
     async def test_malformed_capability_evidence_ignored(self):
         """畸形证据（非 Mapping 证据 / 缺 support 键）按无证据处理，不门控不伪装。"""
         adapter = _adapter_ok()

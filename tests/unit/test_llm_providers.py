@@ -41,6 +41,7 @@ from utils.llm_providers import (
     record_selection,
     search_models,
     search_providers,
+    supports_json_schema,
 )
 
 pytestmark = pytest.mark.unit
@@ -472,6 +473,69 @@ class TestGetCatalogModelPricing:
 
     def test_empty_model_returns_none(self, fake_litellm):
         assert get_catalog_model_pricing("deepseek", "   ") is None
+
+
+class TestSupportsJsonSchema:
+    """S5-2：json_schema 静态能力查询三态（支持 / 不支持 / 未知，R21）。"""
+
+    @staticmethod
+    def _install(monkeypatch, *, get_model_info, supports) -> None:
+        fake = types.ModuleType("litellm")
+        fake.get_model_info = get_model_info
+        fake.utils = types.SimpleNamespace(supports_response_schema=supports)
+        monkeypatch.setitem(sys.modules, "litellm", fake)
+
+    def test_supported_uses_catalog_key(self, monkeypatch):
+        seen: list[str] = []
+
+        def _supports(model: str) -> bool:
+            seen.append(model)
+            return True
+
+        def _get_model_info(model: str) -> dict:
+            raise AssertionError("支持快路径不应再查目录")
+
+        self._install(monkeypatch, get_model_info=_get_model_info, supports=_supports)
+        assert supports_json_schema("qwen", "qwen-max") is True
+        # 查询键经 resolve_catalog_model_id 归一到 litellm 官方目录
+        assert seen == ["dashscope/qwen-max"]
+
+    def test_known_model_without_support_is_false(self, monkeypatch):
+        self._install(
+            monkeypatch,
+            get_model_info=lambda model: {"supports_response_schema": None},
+            supports=lambda model: False,
+        )
+        assert supports_json_schema("qwen", "qwen-max") is False
+
+    def test_unknown_model_returns_none(self, monkeypatch):
+        def _raise(model: str) -> dict:
+            raise ValueError("ModelNotMappedError")
+
+        self._install(monkeypatch, get_model_info=_raise, supports=lambda model: False)
+        assert supports_json_schema("openai", "my-private-model") is None
+
+    def test_non_dict_model_info_returns_none(self, monkeypatch):
+        self._install(monkeypatch, get_model_info=lambda model: None, supports=lambda model: False)
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_non_bool_support_returns_none(self, monkeypatch):
+        self._install(monkeypatch, get_model_info=lambda model: {"max_tokens": 1}, supports=lambda model: "yes")
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_missing_litellm_returns_none(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "litellm", None)
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_missing_capability_api_returns_none(self, monkeypatch):
+        fake = types.ModuleType("litellm")
+        fake.get_model_info = lambda model: {"max_tokens": 1}
+        monkeypatch.setitem(sys.modules, "litellm", fake)
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_blank_model_returns_none(self, monkeypatch):
+        self._install(monkeypatch, get_model_info=lambda model: {"max_tokens": 1}, supports=lambda model: True)
+        assert supports_json_schema("openai", "   ") is None
 
 
 class TestGetRecentSelections:

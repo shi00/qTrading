@@ -3385,6 +3385,11 @@ class TestDraftTestDiagnostics:
 class TestCapabilityValidation:
     """已保存且无未保存修改：stream+tools 真实探针通过后 CAS 写回 capabilities。"""
 
+    @pytest.fixture(autouse=True)
+    def _stub_json_schema_catalog(self, monkeypatch):
+        """S5-2：静态能力查询默认不可判定（None），隔离 litellm 目录与测试机安装状态。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: None)
+
     async def _saved_clean_vm(self, svc: MagicMock, adapter: _StubChatAdapter) -> ModelConnectionsViewModel:
         vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
         await vm.load()
@@ -3514,6 +3519,74 @@ class TestCapabilityValidation:
         assert vm.state.message.key == "ai_external_acknowledgment_prompt"
         assert adapter.requests == []
         svc.save_draft.assert_not_awaited()
+
+    async def test_json_schema_catalog_supported_written(self, monkeypatch):
+        """S5-2：目录判定支持 → 写回独立 json_schema 证据（source=catalog）。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: True)
+        svc = _make_service(_snapshot(revision=4, connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, expected_revision, _operation_id = svc.save_draft.await_args.args
+        assert expected_revision == 4
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        evidence = connection["capabilities"]["json_schema"]
+        assert evidence["support"] == "supported"
+        assert evidence["source"] == "catalog"
+        assert evidence["connection_revision"] == 1
+        # 实测证据不被静态查询改写
+        assert connection["capabilities"]["stream"]["source"] == "validation"
+        assert connection["capabilities"]["tools"]["source"] == "validation"
+
+    async def test_json_schema_catalog_unsupported_written(self, monkeypatch):
+        """S5-2：目录已知模型但未声明支持 → unsupported（诚实降级证据）。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: False)
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, _expected_revision, _operation_id = svc.save_draft.await_args.args
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        assert connection["capabilities"]["json_schema"]["support"] == "unsupported"
+        assert connection["capabilities"]["json_schema"]["source"] == "catalog"
+        assert connection["capabilities"]["stream"]["support"] == "supported"
+
+    async def test_json_schema_catalog_unknown_not_written(self, monkeypatch):
+        """S5-2/R21：目录不可判定 → 不写回 json_schema，实测证据仍正常写回。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: None)
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, _expected_revision, _operation_id = svc.save_draft.await_args.args
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        assert "json_schema" not in connection["capabilities"]
+        assert connection["capabilities"]["stream"]["support"] == "supported"
+        assert connection["capabilities"]["tools"]["support"] == "supported"
+
+    async def test_json_schema_catalog_probe_error_not_written(self, monkeypatch):
+        """S5-2：静态查询异常只降级为未知，不得让本次实测整体失败。"""
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("catalog unavailable")
+
+        monkeypatch.setattr(vm_module, "supports_json_schema", _boom)
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, _expected_revision, _operation_id = svc.save_draft.await_args.args
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        assert "json_schema" not in connection["capabilities"]
+        assert connection["capabilities"]["stream"]["support"] == "supported"
 
 
 class TestProviderParamsRejectionDetection:
