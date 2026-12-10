@@ -1678,6 +1678,69 @@ class TestStrictClientPoolEviction:
         assert sorted(closed) == ["a", "b"]
 
 
+class TestStrictClientPoolReloadInvalidation:
+    """F-11：配置热重载释放旧凭证连接，空闲立即关闭、在途 release 后关闭。"""
+
+    async def test_invalidate_idle_closes_idle_and_defers_busy(self):
+        pool = litellm_client_module._StrictClientPool()
+        closed: list[str] = []
+
+        def _factory(label: str):
+            fake = MagicMock()
+
+            async def _close():
+                closed.append(label)
+
+            fake.close = _close
+            return fake
+
+        pool.acquire(("idle",), lambda: _factory("idle"))
+        pool.release(("idle",))
+        pool.acquire(("busy",), lambda: _factory("busy"))
+
+        pool.invalidate_idle()
+
+        assert ("idle",) not in pool._clients
+        assert ("busy",) in pool._clients
+        assert ("busy",) in pool._stale_keys
+        # 空闲 client 的关闭任务已调度；在途 client 不被打断。
+        await asyncio.gather(*tuple(pool._close_tasks))
+        assert closed == ["idle"]
+
+        pool.release(("busy",))
+        assert ("busy",) not in pool._clients
+        assert ("busy",) not in pool._stale_keys
+        await asyncio.gather(*tuple(pool._close_tasks))
+        assert closed == ["idle", "busy"]
+
+    async def test_acquire_after_invalidate_clears_stale_mark(self):
+        pool = litellm_client_module._StrictClientPool()
+        clients: list[MagicMock] = []
+
+        def _factory():
+            fake = MagicMock()
+            fake.close = AsyncMock()
+            clients.append(fake)
+            return fake
+
+        pool.acquire(("reused",), _factory)
+        pool.invalidate_idle()
+        assert ("reused",) in pool._stale_keys
+
+        # 同键重新启用：撤销过期标记，避免后续 release 关掉新在途请求的 client。
+        pool.acquire(("reused",), _factory)
+        assert ("reused",) not in pool._stale_keys
+        pool.release(("reused",))
+        pool.release(("reused",))
+        clients[0].close.assert_not_called()
+        await pool.aclose_all()
+
+    def test_invalidate_without_running_loop_is_noop(self):
+        from services.ai_service.litellm_client import invalidate_strict_client_pool
+
+        assert invalidate_strict_client_pool() is False
+
+
 # ---------------------------------------------------------------------------
 # P1-4：统一单链流式（on_chunk）与 reasoning_content
 # ---------------------------------------------------------------------------

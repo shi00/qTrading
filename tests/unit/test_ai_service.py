@@ -214,6 +214,7 @@ class TestLiteLLMLazyLoading:
         import services.ai_service as ai_service
 
         monkeypatch.setattr(ai_service, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai_service, "_litellm_import_finished", False)
         monkeypatch.setattr(ai_service, "litellm", None)
         monkeypatch.setattr(ai_service, "acompletion", None)
         monkeypatch.setattr(ai_service, "LITELLM_AVAILABLE", False)
@@ -222,6 +223,8 @@ class TestLiteLLMLazyLoading:
             assert ai_service._ensure_litellm_loaded() is False
         assert ai_service.litellm is None
         assert ai_service.LITELLM_AVAILABLE is False
+        # F-11：失败同样在 finally 收尾，异步加载快路径据此不再重复抢锁。
+        assert ai_service._litellm_import_finished is True
 
     def test_check_reasoning_support_fallback_when_not_loaded(self, monkeypatch):
         import builtins
@@ -1506,6 +1509,41 @@ class TestAIServiceReloadConfig:
             mock_ch.get_setting.return_value = False
             await svc.reload_config()
         assert svc._local_model_loaded is False
+
+    @pytest.mark.asyncio
+    @patch("services.ai_service.ConfigHandler")
+    async def test_reload_invalidates_idle_strict_clients(self, mock_ch):
+        """F-11：热重载后空闲旧凭证 client 被关闭并从池键移除。"""
+        from services.ai_service import litellm_client as litellm_client_module
+
+        mock_ch.get_llm_config.return_value = {
+            "api_key": "key",
+            "provider": "deepseek",
+            "base_url": "http://api.test.com",
+        }
+        mock_ch.get_setting.return_value = False
+        svc = AIService()
+
+        pool = litellm_client_module._get_strict_client_pool()
+        closed: list[str] = []
+
+        def _factory() -> MagicMock:
+            fake = MagicMock()
+
+            async def _close() -> None:
+                closed.append("old-key")
+
+            fake.close = _close
+            return fake
+
+        pool.acquire(("old-key",), _factory)
+        pool.release(("old-key",))
+
+        await svc.reload_config()
+
+        assert ("old-key",) not in pool._clients
+        await pool.aclose_all()
+        assert closed == ["old-key"]
 
 
 class TestAIServiceCleanupPromptDumps:
@@ -4401,6 +4439,7 @@ class TestEnsureLitellmLoadedAsync:
             return True
 
         monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "_litellm_import_finished", False)
         monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
         with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
             mock_tpm.return_value.run_async = AsyncMock(side_effect=_fake_run)
@@ -4412,10 +4451,27 @@ class TestEnsureLitellmLoadedAsync:
         import services.ai_service as ai
 
         monkeypatch.setattr(ai, "_litellm_import_attempted", True)
+        monkeypatch.setattr(ai, "_litellm_import_finished", True)
         monkeypatch.setattr(ai, "LITELLM_AVAILABLE", True)
         with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
             assert await _ensure_litellm_loaded_async() is True
         mock_tpm.return_value.run_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_finished_unavailable_skips_lock(self, monkeypatch):
+        """F-11：import 永久失败（finished=True / available=False）后不再抢 loop-local 锁。"""
+        import services.ai_service as ai
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", True)
+        monkeypatch.setattr(ai, "_litellm_import_finished", True)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
+        with (
+            patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm,
+            patch("utils.loop_local.get_loop_local") as mock_get_loop_local,
+        ):
+            assert await _ensure_litellm_loaded_async() is False
+        mock_tpm.return_value.run_async.assert_not_called()
+        mock_get_loop_local.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_in_flight_import_is_awaited_not_treated_as_unavailable(self, monkeypatch):
@@ -4430,6 +4486,7 @@ class TestEnsureLitellmLoadedAsync:
             return True
 
         monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "_litellm_import_finished", False)
         monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
         with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
             mock_tpm.return_value.run_async = AsyncMock(side_effect=_slow_run)
