@@ -22,6 +22,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 import hashlib
 from collections import OrderedDict
@@ -1135,39 +1136,87 @@ def _is_anthropic_family(model: str) -> bool:
     return lowered.startswith(("anthropic/", "bedrock/", "vertex_ai/")) and "claude" in lowered
 
 
-def _supports_anthropic_thinking_summary(model: str) -> bool:
-    """Anthropic 4.5+ 才接受显式 ``thinking.display="summarized"``（按模型名保守判定）。"""
+# Claude 思考参数形态按代际分流：4.5 使用 ``type=enabled + budget_tokens``；
+# 4.6 起 Anthropic 弃用/移除 ``budget_tokens``，改为 adaptive thinking +
+# ``output_config.effort``（字段名以锁定 litellm 的推导结果为准）。
+# 次版本限 1~2 位且不得再接数字：``claude-sonnet-4-20250514`` 的日期后缀不得被
+# 误读为次版本（否则 4.0 会被判成 4.20250514）。
+_CLAUDE_MODEL_VERSION_PATTERN: Final = re.compile(r"claude-(?:opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2})(?!\d))?")
+_CLAUDE_BUDGETED_THINKING_GENERATION: Final = (4, 5)
+_CLAUDE_ADAPTIVE_THINKING_GENERATION: Final = (4, 6)
+_ANTHROPIC_THINKING_EFFORTS: Final = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+
+
+def _claude_thinking_mode(model: str) -> str:
+    """按 Claude 代际判定思考参数形态：``"adaptive"`` / ``"budgeted"`` / ``"none"``。
+
+    放弃逐模型子串白名单——Claude 4.7+/5.x 不列入旧白名单时会整体丢失思考摘要
+    （落入 ``reasoning_effort`` 分支且被 ``"claude" not in model`` 过滤）。代际由
+    模型名中的 ``claude-<family>-<major>[-<minor>]`` 片段解析，``bedrock/`` /
+    ``vertex_ai/`` 托管 id（``anthropic.claude-...`` / ``claude-...@date``）同样适用。
+    """
 
     if not _is_anthropic_family(model):
+        return "none"
+    match = _CLAUDE_MODEL_VERSION_PATTERN.search(model.lower())
+    if match is None:
+        return "none"
+    generation = (int(match.group(1)), int(match.group(2) or 0))
+    if generation >= _CLAUDE_ADAPTIVE_THINKING_GENERATION:
+        return "adaptive"
+    if generation >= _CLAUDE_BUDGETED_THINKING_GENERATION:
+        return "budgeted"
+    return "none"
+
+
+def _anthropic_effort_param_supported(model: str, provider: str | None) -> bool:
+    """litellm 成本表是否允许该模型通过 ``output_config.effort`` 承载思考档位。
+
+    adaptive thinking 的档位不在 ``thinking`` 载荷内，而由 litellm 依据
+    ``reasoning_effort`` 转译为 ``output_config.effort``。同代际的 Haiku（如 4.6）
+    虽支持 adaptive thinking 却不支持该字段，直接下发会被 litellm 以
+    ``BadRequestError`` 拒绝。能力查询失败时保守返回 ``False``：仍保留 adaptive
+    摘要，只是不下发档位（服务端取默认档），绝不以未知参数触发出站失败。
+    """
+
+    try:
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    except Exception:
         return False
-    lowered = model.lower()
-    return any(
-        token in lowered
-        for token in (
-            "claude-sonnet-4-5",
-            "claude-opus-4-5",
-            "claude-haiku-4-5",
-            "claude-sonnet-4-6",
-            "claude-opus-4-6",
-            "claude-haiku-4-6",
-        )
-    )
+    try:
+        return bool(AnthropicConfig._model_supports_effort_param(model, provider or "anthropic"))
+    except Exception:
+        return False
 
 
 def _thinking_summary_request(
     effort: str, model: str, max_output_tokens: int | None
-) -> tuple[dict[str, Any], int] | None:
-    """按供应商把 ``thinking_policy.summary`` 转译为可读摘要请求（不可判定即 None）。
+) -> tuple[dict[str, Any], int | None] | None:
+    """按 Claude 代际把 ``thinking_policy.summary`` 转译为可读摘要请求（不可判定即 None）。
 
-    只对明确支持 ``display`` 的 Anthropic 4.5+ 显式请求摘要；预算取 litellm 官方
-    努力档常量。连接未配置输出上限时按项目 ``OUTPUT_RESERVE_TOKENS`` 保守推导
-    ``max_tokens``（返回第二项为本次生效上限，供调用方补齐 ``max_tokens``），并
-    保证 ``budget_tokens < max_tokens``（Anthropic 硬约束）。其他供应商/模型保持
-    既有 ``reasoning_effort`` 路径，不发送未知参数。
+    - Claude 4.5（``budgeted``）：``{"type": "enabled", "budget_tokens": ...,
+      "display": "summarized"}``；预算取 litellm 官方努力档常量，并保证
+      ``budget_tokens < max_tokens``（Anthropic 硬约束）。
+    - Claude 4.6+/5.x（``adaptive``）：``{"type": "adaptive", "display": "summarized"}``，
+      不再携带 ``budget_tokens``；档位由调用方经 ``reasoning_effort`` 交给 litellm
+      转译为 ``output_config.effort``。
+    - 返回第二项为本次生效输出上限，供调用方在连接未配置输出上限时补齐
+      ``max_tokens``（4.5 按 ``budget + OUTPUT_RESERVE_TOKENS`` 推导，adaptive 沿用
+      项目输出预留）；连接已配置时原样返回。
+    - 其他供应商/模型返回 None，保持既有 ``reasoning_effort`` 路径，不发送未知参数。
     """
 
-    if not _supports_anthropic_thinking_summary(model):
+    mode = _claude_thinking_mode(model)
+    if mode == "none" or effort not in _ANTHROPIC_THINKING_EFFORTS:
         return None
+    if mode == "adaptive":
+        effective_max_output = max_output_tokens
+        if effective_max_output is None:
+            from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
+
+            # adaptive 无思考预算下限，但 Anthropic 仍要求 max_tokens；沿用项目输出预留。
+            effective_max_output = int(OUTPUT_RESERVE_TOKENS)
+        return ({"type": "adaptive", "display": "summarized"}, effective_max_output)
     try:
         from litellm.constants import (
             DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
@@ -2469,11 +2518,11 @@ class LiteLLMClient:
             if isinstance(effort, str) and effort:
                 summary = request.thinking_policy.get("summary")
                 if (
-                    _is_anthropic_family(litellm_model)
+                    _claude_thinking_mode(litellm_model) == "budgeted"
                     and request.max_output_tokens is not None
                     and request.max_output_tokens <= _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
                 ):
-                    # F-14：Anthropic 硬约束 ``budget_tokens < max_tokens`` 且思考预算
+                    # F-14：Claude 4.5 硬约束 ``budget_tokens < max_tokens`` 且思考预算
                     # 下限 1024；输出上限不足时 thinking 无法合法注入，而回落发送
                     # reasoning_effort 会被 LiteLLM 展开为默认预算，同样触发 400/422。
                     logger.debug(
@@ -2485,18 +2534,25 @@ class LiteLLMClient:
                 else:
                     thinking_request = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
                     if summary is True and thinking_request is not None:
-                        # 显式请求可读摘要（仅受支持的 Anthropic 4.5+）；不发送私有载荷。
+                        # 显式请求可读摘要（Claude 4.5 budgeted / 4.6+ adaptive）；不发送私有载荷。
                         thinking, effective_max_output = thinking_request
                         request_params["thinking"] = thinking
-                        if request.max_output_tokens is None:
-                            # 连接未配置输出上限：按项目预留补齐 max_tokens，
-                            # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
+                        if thinking.get("type") == "adaptive" and _anthropic_effort_param_supported(
+                            litellm_model, provider
+                        ):
+                            # Claude 4.6+/5.x：思考档位由 litellm 依据 reasoning_effort
+                            # 转译为 ``output_config.effort``（thinking 载荷内不再带档位）。
+                            request_params["reasoning_effort"] = effort
+                        if effective_max_output is not None and request.max_output_tokens is None:
+                            # 连接未配置输出上限：补齐 max_tokens，否则 Anthropic 会因
+                            # budget_tokens 缺少上界（4.5）或缺失 max_tokens 而拒绝请求。
                             request_params["max_tokens"] = effective_max_output
                         thinking_summary_requested = True
                     elif _check_reasoning_support(catalog_model):
                         request_params["reasoning_effort"] = effort
                         # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
-                        # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
+                        # 未进入该路径的 Claude 版本（如输出上限过小被 F-14 跳过）不得
+                        # 承诺 reasoning_content 摘要，避免 UI 出现空摘要。
                         if summary is True and "claude" not in litellm_model.lower():
                             # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
                             # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
