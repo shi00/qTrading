@@ -21,6 +21,7 @@
 import asyncio
 import dataclasses
 import json
+import sys
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
@@ -85,6 +86,24 @@ pytestmark = pytest.mark.unit
 _MC: str = "mc-test"
 #: 装配侧持久执行身份（测试替身；生产由叶 workflow 稳定身份派生）
 _CALL_IDENTITY: str = "leaf:exec-1:round-1:node-a"
+
+
+@pytest.fixture()
+def real_litellm():
+    """临时还原真实 litellm 模块（conftest 全局以 MagicMock 替换 sys.modules）。
+
+    F-02 真实计价用例不得被全局 mock 短路（否则 ``cost_per_token`` 返回值不可解包）；
+    测试后恢复 mock，避免污染其余用例。
+    """
+    import importlib
+
+    mocked = sys.modules.get("litellm")
+    sys.modules.pop("litellm", None)
+    try:
+        yield importlib.import_module("litellm")
+    finally:
+        if mocked is not None:
+            sys.modules["litellm"] = mocked
 
 
 class TestTurnChannelCloseSemantics:
@@ -903,6 +922,7 @@ class TestOutcomeMapping:
             30,
             cache_read_tokens=20,
             cache_write_tokens=0,
+            provider=None,
         )
 
     @pytest.mark.asyncio
@@ -1144,6 +1164,67 @@ class TestStreamPath:
                     pass
                 response = streamed.get()
         assert response.usage.cost == Decimal("0.02")
+
+    @pytest.mark.asyncio
+    async def test_stream_bare_actual_model_priced_with_provider_context(self, real_litellm):
+        """F-02：流式迭代结束即回填成本——裸 ``deepseek-chat`` 借 provider 计价。
+
+        不 mock ``estimate_cost_usd``（真实 litellm 价格表）；``case "finish"`` 时
+        ``channel.outcome`` 尚未就绪，成本必须由迭代器结束点回填，故迭代结束后
+        立即读 ``streamed.usage.cost`` 必须非 None。
+        """
+        events = (ChatStreamEvent(sequence=1, kind="finish", finish_reason="final", usage=_USAGE),)
+        executor = _FakeExecutor(
+            _succeeded_outcome(
+                model_call_id="mc-p",
+                response=_ok_response(actual_model="deepseek-chat", provider="deepseek"),
+            ),
+            events=events,
+        )
+        model = _gateway(executor)
+        async with model.request_stream(
+            [ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params()
+        ) as streamed:
+            async for _ in streamed:
+                pass
+            assert isinstance(streamed.usage.cost, Decimal)
+            assert streamed.usage.cost > 0
+            response = streamed.get()
+        assert isinstance(response.usage.cost, Decimal)
+        assert response.usage.cost > 0
+
+    @pytest.mark.asyncio
+    async def test_request_falls_back_to_connection_model_for_pricing(self, real_litellm):
+        """F-02：``actual_model`` 不可计价时回退 ``(provider, connection_model)``。"""
+        executor = _FakeExecutor(
+            _succeeded_outcome(
+                response=_ok_response(
+                    actual_model="unpriceable-model-xyz",
+                    provider="deepseek",
+                    connection_model="deepseek-chat",
+                )
+            )
+        )
+        model = _gateway(executor)
+        response = await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert isinstance(response.usage.cost, Decimal)
+        assert response.usage.cost > 0
+
+    @pytest.mark.asyncio
+    async def test_request_both_models_unpriced_keeps_cost_none(self, real_litellm):
+        """R21：actual 与连接模型均不可计价 → 保持 None，绝不伪造 0.0。"""
+        executor = _FakeExecutor(
+            _succeeded_outcome(
+                response=_ok_response(
+                    actual_model="unpriceable-model-xyz",
+                    provider="deepseek",
+                    connection_model="another-unpriceable-model",
+                )
+            )
+        )
+        model = _gateway(executor)
+        response = await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert response.usage.cost is None
 
     @pytest.mark.asyncio
     async def test_stream_thinking_summary_maps_to_thinking_part(self):

@@ -76,6 +76,29 @@ def _in_event_loop_thread_without_litellm() -> bool:
     return True
 
 
+def _pricing_model_id(effective_model: str, provider: str | None) -> str:
+    """计价目录键：显式前缀优先，裸模型名借连接 provider 上下文补全（F-02）。
+
+    - ``effective_model`` 自带 ``/``（如 ``deepseek/deepseek-chat``）：尊重其显式
+      前缀，仅做品牌/目录键归一（``openai/qwen-max`` → ``dashscope/qwen-max``）；
+    - 裸模型名（如 DeepSeek 官方 API 返回的 ``deepseek-chat``）+ 已知项目
+      ``provider``：借 provider 补全（``deepseek-chat`` + ``deepseek`` →
+      ``deepseek/deepseek-chat``、``qwen-plus`` + ``qwen`` → ``dashscope/qwen-plus``）；
+    - ``custom`` / ``azure`` 无 litellm 目录（自由文本 / 部署制）：不拼 provider
+      前缀，按裸模型名/品牌归一，避免造出 ``custom/gpt-4o`` 这类不可计价键。
+    """
+    from utils.llm_providers import LLM_PROVIDERS, resolve_catalog_model_id
+
+    model = (effective_model or "").strip()
+    if not model:
+        return ""
+    if provider and "/" not in model:
+        conf = LLM_PROVIDERS.get(provider)
+        if conf is not None and not conf.get("custom") and not conf.get("azure_config"):
+            return resolve_catalog_model_id(provider, model)
+    return resolve_catalog_model_id(model)
+
+
 def estimate_cost_usd(
     effective_model: str,
     input_tokens: int,
@@ -83,6 +106,7 @@ def estimate_cost_usd(
     *,
     cache_read_tokens: int = 0,
     cache_write_tokens: int = 0,
+    provider: str | None = None,
 ) -> float | None:
     """估算一次 LLM 调用的美元成本（不乘汇率，供 SDK ``UsageLimits`` 熔断）。
 
@@ -98,6 +122,11 @@ def estimate_cost_usd(
     的值里减缓存段（clamp 0），导致未缓存输入段整段漏计（OpenAI 口径下约 1/3 少计，
     Anthropic 口径少计未缓存文本段）。
 
+    ``provider`` 为命中连接的 provider 上下文（F-02，可选）：显式带 ``/`` 的模型名
+    优先尊重其自身前缀，裸模型名（DeepSeek 官方 API 返回的 ``deepseek-chat``）借
+    provider 补全目录键，避免 ``cost_per_token`` 对裸名抛 ``BadRequestError`` 而使
+    成本恒 ``None``（X-1 成本熔断静默失效）。
+
     Returns:
         美元成本。不可计价（未入表 / litellm 未加载）/ 负数值 / 缓存 token 超过
         总 prompt 时返回 None（成本未知，不伪装零成本，R21）；免费模型返回 0.0。
@@ -111,10 +140,9 @@ def estimate_cost_usd(
     if _in_event_loop_thread_without_litellm():
         return None
 
-    # P0-3：与 estimate_cost 同口径回溯 litellm 官方目录键（qwen→dashscope 等）。
-    from utils.llm_providers import resolve_catalog_model_id
-
-    effective_model = resolve_catalog_model_id(effective_model)
+    # P0-3 / F-02：与 estimate_cost 同口径回溯 litellm 官方目录键；裸模型名经
+    # provider 上下文补全（deepseek-chat + deepseek → deepseek/deepseek-chat）。
+    effective_model = _pricing_model_id(effective_model, provider)
 
     try:
         import litellm  # type: ignore[import-untyped]  # 惰性加载，避免 UI 主循环 import 阻塞（R16）
@@ -150,6 +178,8 @@ def estimate_cost(
     input_tokens: int,
     output_tokens: int,
     usage_object: Any | None = None,
+    *,
+    provider: str | None = None,
 ) -> float | None:
     """估算一次 LLM 调用的货币成本（元），全量依托 litellm 计价。
 
@@ -165,6 +195,9 @@ def estimate_cost(
             直接传 ``cache_read_input_tokens`` kwarg——Anthropic 风格载荷会触发
             ``cost_calculator`` 的二次累加（C-4）。``input_tokens`` 仍须为调用方
             已归一的 prompt 侧总量（Anthropic 风格由 litellm 内部加回缓存段）。
+        provider: 命中连接的 provider 上下文（F-02，可选）。裸模型名（DeepSeek
+            官方 API 返回的 ``deepseek-chat`` 等）借此补全目录键；显式带 ``/`` 的
+            模型名优先尊重其自身前缀。
 
     Returns:
         估算成本（元）。模型不在 litellm 价格表（cost_per_token 抛异常）、token 数为负，
@@ -179,14 +212,12 @@ def estimate_cost(
     if _in_event_loop_thread_without_litellm():
         return None
 
-    # AI-01 §3.1c-review #1 / P0-3：计价键回溯。effective_model 形如 ``<provider>/<model>``
-    # （provider 为项目 provider_id 或运行前缀），但对 qwen 等 provider，litellm
-    # ``cost_per_token`` 不认 ``qwen/`` 前缀（探针实测抛 BadRequestError）。统一经
-    # ``resolve_catalog_model_id`` 归一为 litellm 官方目录键（qwen→dashscope、
-    # zhipu→zai、google→gemini），覆盖共享运行前缀 openai 下的国内模型。
-    from utils.llm_providers import resolve_catalog_model_id
-
-    effective_model = resolve_catalog_model_id(effective_model)
+    # AI-01 §3.1c-review #1 / P0-3 / F-02：计价键回溯。effective_model 形如
+    # ``<provider>/<model>``（provider 为项目 provider_id 或运行前缀），但对 qwen 等
+    # provider，litellm ``cost_per_token`` 不认 ``qwen/`` 前缀（探针实测抛
+    # BadRequestError）。统一经 ``_pricing_model_id`` 归一为 litellm 官方目录键
+    # （qwen→dashscope、zhipu→zai、google→gemini），裸模型名再由 provider 补全。
+    effective_model = _pricing_model_id(effective_model, provider)
 
     cost_kwargs: dict[str, Any] = {
         "prompt_tokens": input_tokens,

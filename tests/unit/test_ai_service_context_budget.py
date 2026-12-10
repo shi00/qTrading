@@ -83,7 +83,8 @@ class TestEstimateTokens:
         with patch("litellm.token_counter", return_value=42) as mock_tc:
             _reset_token_estimator()
             assert _estimate_tokens("你好世界", model="deepseek-chat") == 42
-        mock_tc.assert_called_once_with(model="deepseek-chat", text="你好世界")
+        # 目录归一（F-02）：裸名借品牌前缀补全为 litellm 官方 key 后再透传
+        mock_tc.assert_called_once_with(model="deepseek/deepseek-chat", text="你好世界")
 
     def test_fallback_on_token_counter_error_not_underestimate_cjk(self):
         """token_counter 抛异常时回退启发式，CJK 字符不得被低估（每字至少 1 token）。"""

@@ -858,6 +858,12 @@ class ChatTurnResponse:
     ``usage_observed`` 标记是否真实观测到用量；``usage`` 缺失保 None——
     不能把 SDK 默认 usage=0 倒灌账本（§10.1）。``transport_state`` 与结束
     状态分离：ok / failed / unknown（INV-07）。
+
+    ``provider`` / ``connection_model`` 承载命中连接的非敏感计价上下文（F-02）：
+    供应商常返回裸模型名（DeepSeek 官方 API 的 ``deepseek-chat``），离开本模块后
+    仅凭 ``actual_model`` 无法还原 litellm 目录键；桥层据此按 ``(provider,
+    actual_model)`` 计价，未命中再回退 ``(provider, connection_model)``（R21：
+    两者均不可计价时保持 ``None``，不伪造零成本）。
     """
 
     text: str | None
@@ -869,6 +875,10 @@ class ChatTurnResponse:
     tool_calls: tuple[AssistantToolCall, ...] = ()
     structured_output: Mapping[str, Any] | None = None
     refusal: str | None = None
+    #: 命中连接的 provider_id（项目供应商标识，非敏感；F-02 计价上下文）。
+    provider: str | None = None
+    #: 命中连接声明的模型名（裸名/部署名；计价回退键，非敏感）。
+    connection_model: str | None = None
 
     def ensure_valid(self) -> None:
         if self.finish_reason not in FINISH_REASONS:
@@ -881,6 +891,10 @@ class ChatTurnResponse:
             raise _invalid("invalid_field", "$.tool_calls")
         if self.actual_model is not None and not self.actual_model:
             raise _invalid("invalid_field", "$.actual_model")
+        if self.provider is not None and not self.provider:
+            raise _invalid("invalid_field", "$.provider")
+        if self.connection_model is not None and not self.connection_model:
+            raise _invalid("invalid_field", "$.connection_model")
         for call in self.tool_calls:
             call.ensure_valid()
 
