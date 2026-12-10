@@ -127,3 +127,37 @@ clamp 至剩余 deadline）。`pyproject.toml` 中 `tenacity>=9.2.1,<10` 仍作�
 （注释称「S3 ScenarioExecutor 单连接重试策略消费」），但当前尚无消费点。若契约仍要求
 Tenacity，须补充实现；若接受自管退避，须另立决策修订 §1 / Consequences / Alternatives。
 本勘误仅记录文档与实现的差异，不修改决策正文（遵守 ADR 追加不可变原则）。
+
+> 2026-12-10 现状补注（检视报告 §5 文档同步；P0-7 / P1-4）
+
+**P0-7 严格出站客户端池化与停机释放（已落地，附一处残留缺口）**：strict 新链
+（`max_retries=0`）的 `AsyncOpenAI` / `AsyncAzureOpenAI` 由
+`services/ai_service/litellm_client.py` 的 `_StrictClientPool` 复用——loop-local 有界 LRU
+（经 `_get_strict_client_pool()` 走 `get_loop_local`，符合 R11），键为
+`(provider, base_url, api_version, api_key, proxy_key, organization)`、不含按调用变化的
+`timeout`，容量上限为 `_STRICT_CLIENT_POOL_MAXSIZE`。`_strict_egress_dispatch` 每次尝试
+`acquire` / `release`，正常结束只释放引用不关闭；关闭仅发生在 LRU 淘汰
+（`_evict_overflow`）或停机 `aclose_all`，关闭失败只告警、不回写请求结果（N04）。池只服务
+strict 新链，不与旧链（`num_retries=2`）共用；单测 patch 客户端工厂时退回「逐 attempt
+构造 + 一次性关闭」。停机清理由 `app/bootstrap.py::bind_scheduling_cleanup` 把
+`aclose_strict_client_pool` 注册为非关键清理回调（失败降级，不阻断退出）；测试隔离经
+`reset_strict_client_pool()`（`AIService._reset_singleton`）丢弃实例而不关闭。
+**残留缺口（检视 F-11，尚未修复）**：`AIService.reload_config()` 重建 client、失效 Router
+并清理 loop-local 信号量，但未同步重置或关闭 strict 池；凭据或端点轮换会换用新池键，旧键
+条目不再被使用，但仍占用连接资源，直至 LRU 淘汰或停机关闭。
+
+**P1-4 统一链 `on_chunk` 透传（执行器与内层适配器已就绪，组合根存在断点）**：单并发选股
+分析 `services/ai_service/stock_analysis.py::_execute_scenario_analysis` 把 `on_chunk` 传入
+`ScenarioExecutor.execute(..., *, on_chunk=...)`；执行器经 `_make_tracked_chunk` 先置位
+`_LegacyChunkExposure.emitted` 再透传，并由 `_legacy_invoke` 按 `_accepts_on_chunk`
+（`inspect.signature` 判定）仅在适配器声明该形参时以 keyword 传入——GGUF / 测试替身等保持
+非流式调用形态（向后兼容）。内层适配器
+`services/ai_service/litellm_client.py::LiteLLMChatAdapter.invoke` 声明 keyword-only
+`on_chunk` 并原样交给 `LiteLLMClient.invoke_single_connection`：`on_chunk` 非空走
+`_consume_unified_single_stream` 真流，为空走非流式分支。**现状断点（检视 F-01，截至本
+补注 2026-12-10 尚未在 main 修复）**：生产组合根注册的包装类
+`app/bootstrap.py::_LiteLLMChatAdapter.invoke` 未声明 `on_chunk`，`_accepts_on_chunk` 判为
+`False`，生产链路因此静默降级为非流式。修复契约为：组合根包装类必须与内层适配器同签名
+声明 keyword-only `on_chunk: Callable[[str, bool], None] | None = None` 并原样透传，任何包装
+层不得省略该形参。执行器侧附带语义已生效：一旦向调用方公开过任何分片，其后失败不重试、
+不换候选（`stop_traversal=exposure.emitted`，防拼接两段文本）。
