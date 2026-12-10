@@ -892,9 +892,14 @@ def test_export_custom_table_normalizes_unsafe_keys_and_keeps_headers(
     }
 
 
-def test_export_custom_table_writes_real_xlsx_with_chinese_headers(tmp_path: Path) -> None:
+def test_export_custom_table_writes_real_xlsx_with_chinese_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """不走 mock：真实 export_table_xlsx 能以中文字段头落盘并保持缺失为空单元格。"""
 
+    # 目标路径校验只接受 Windows 规范路径；本用例只验证 xlsx 落盘，不验证路径策略，
+    # 故放行 tmp_path（Linux CI 为 POSIX 路径）。
+    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
     target = tmp_path / "real.xlsx"
     dao = _FakeDao(
         [
