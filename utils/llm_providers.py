@@ -643,6 +643,54 @@ def get_catalog_model_context(provider_id: str, model_id: str) -> int:
     return 0
 
 
+def supports_json_schema(provider_id: str, model_id: str) -> bool | None:
+    """静态查询（零外发、零计费）模型是否支持严格 ``json_schema`` 结构化输出。
+
+    查询键经 ``resolve_catalog_model_id`` 归一到 litellm 官方目录（qwen→dashscope、
+    zhipu→zai…），与运行时 ``litellm_client._check_response_schema_support`` 同源，
+    因此结论与真实是否下传 ``response_schema`` 一致。三态语义（R21）：
+
+    - ``True``：目录明确声明支持 ``supports_response_schema``；
+    - ``False``：目录已知该模型但未声明支持（运行时同样降级 ``json_object``）；
+    - ``None``：无法判定（litellm 未安装 / 未就绪、模型不在目录、查询异常或返回
+      非布尔值）——未知不得伪造成「支持」或「不支持」，调用方不得写回证据。
+
+    可能触发 litellm 惰性 import（十秒级），调用方须经 ``ThreadPoolManager`` offload（R16）。
+    """
+    model = (model_id or "").strip()
+    if not model:
+        return None
+    try:
+        import litellm  # type: ignore[import-untyped]  # 惰性加载，调用方经线程池 offload（R16）
+    except Exception:
+        return None
+    get_model_info_fn = getattr(litellm, "get_model_info", None)
+    supports_fn = getattr(getattr(litellm, "utils", None), "supports_response_schema", None)
+    if not callable(get_model_info_fn) or not callable(supports_fn):
+        return None
+    resolved = resolve_catalog_model_id(provider_id, model)
+    if not resolved:
+        return None
+    try:
+        supported = supports_fn(model=resolved)
+    except Exception:
+        return None
+    if not isinstance(supported, bool):
+        return None
+    if supported:
+        return True
+    # litellm 对「目录已知但未声明支持」与「模型不在目录」都返回 False，必须再查
+    # 目录区分：已知 → False（运行时同源 API 同样降级 json_object），未知 → None
+    # （不得把未知伪装成「不支持」，R21）。
+    try:
+        info = get_model_info_fn(resolved)
+    except Exception:
+        return None
+    if not isinstance(info, dict) or not info:
+        return None
+    return False
+
+
 def get_catalog_model_pricing(provider_id: str, model_id: str) -> dict[str, str | None] | None:
     """目录模型参考价（每百万 token，美元申报；缺失字段如实 ``None``）。
 

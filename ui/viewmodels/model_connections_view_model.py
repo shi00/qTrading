@@ -76,6 +76,7 @@ from utils.llm_providers import (
     get_catalog_model_pricing,
     get_enabled_provider_ids,
     get_litellm_models_by_provider,
+    supports_json_schema,
 )
 from utils.sanitizers import DataSanitizer
 from utils.thread_pool import TaskType, ThreadPoolManager
@@ -1980,6 +1981,11 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         预算内追加一次无 tools 的纯流式探针——成功则写回
         ``stream=supported`` + ``tools=unsupported`` 并提示用户（不适用于需要
         工具的 Agent 场景）；其余失败（网络 / 超时 / 认证等）仍整体失败且不写回。
+
+        S5-2：严格结构化输出（``json_schema``）证据来自 litellm 官方目录的零外发
+        静态查询（``supports_json_schema``），写回独立的 ``capabilities["json_schema"]``
+        并标记 ``source="catalog"``，与本次实测得到的 ``source="validation"`` 区分；
+        目录无法判定（未知）时不写回、不伪造（R21）。
         """
         if self._state.capability_validating:
             return False
@@ -2065,6 +2071,21 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             if getattr(response, "transport_state", "unknown") != "ok":
                 self._set_state(message=Message("model_connection_validation_incomplete"))
                 return False
+            # S5-2：严格结构化输出（json_schema）静态能力证据。零外发、零计费，只查
+            # litellm 官方目录；目录不可判定 → 不写回（R21）。惰性 import 可能耗时，
+            # 经 CPU 线程池执行（R16）；查询失败只降级为「未知」，不影响本次实测结果。
+            try:
+                json_schema_support = await ThreadPoolManager().run_async(
+                    TaskType.CPU, supports_json_schema, provider, str(raw.get("model") or "")
+                )
+            except asyncio.CancelledError:
+                raise  # R2
+            except Exception as ex:
+                logger.debug(
+                    "[ModelConnectionsVM] json_schema catalog probe failed: %s",
+                    DataSanitizer.sanitize_error(ex),
+                )
+                json_schema_support = None
             usage = response.usage if response.usage_observed else None
             revision = max(1, int(raw.get("connection_revision") or 1))
             checked_at = datetime.now(UTC).isoformat()
@@ -2080,6 +2101,12 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             }
             capabilities["stream"] = dict(evidence)
             capabilities["tools"] = {**evidence, "support": "supported" if tools_supported else "unsupported"}
+            if json_schema_support is not None:
+                capabilities["json_schema"] = {
+                    **evidence,
+                    "source": "catalog",
+                    "support": "supported" if json_schema_support else "unsupported",
+                }
             last_validation = {
                 "checked_at": checked_at,
                 "probe": "stream+tools" if tools_supported else "stream",

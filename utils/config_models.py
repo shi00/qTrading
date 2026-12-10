@@ -163,7 +163,7 @@ ADAPTER_KINDS = ("litellm_chat", "gguf_chat", "gguf_sentiment")
 BILLING_MODES = ("usage_only", "estimate_cost")
 PRICING_UNITS = ("llm_tokens", "encoder_input_tokens")
 CAPABILITY_SUPPORT_STATES = ("supported", "unsupported", "unknown")
-CAPABILITY_SOURCES = ("adapter_contract", "artifact", "validation", "user_declaration")
+CAPABILITY_SOURCES = ("adapter_contract", "artifact", "validation", "catalog", "user_declaration")
 
 # 主题名白名单必须与 ui/theme.py 的 ThemeName 一致：设置页可选四主题，若校验只放行
 # light|dark，选 navy/dracula 会因 save_config 校验失败而无法持久化，且包含这两个值的
@@ -177,7 +177,8 @@ class CapabilityEvidenceConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     support: Literal["supported", "unsupported", "unknown"] = "unknown"
-    source: Literal["adapter_contract", "artifact", "validation", "user_declaration"] = "user_declaration"
+    # catalog：litellm 官方目录静态查询（零外发），与实测 validation 区分（S5-2）。
+    source: Literal["adapter_contract", "artifact", "validation", "catalog", "user_declaration"] = "user_declaration"
     connection_revision: int = Field(default=0, ge=0)
     checked_at: str | None = None
     artifact_digest: str | None = None
