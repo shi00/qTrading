@@ -460,6 +460,35 @@ class TestInvokeSingleConnection:
         assert response.usage.input_total_tokens == 100
         assert response.usage.output_tokens == 20
 
+    async def test_non_stream_reasoning_content_into_metadata(self):
+        """F-07：非流分支提取 ``message.reasoning_content`` 落入 adapter_metadata。"""
+        client = LiteLLMClient(MagicMock())
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            fake = _fake_response(content="answer")
+            fake.choices[0].message.reasoning_content = "thought"
+            mock_ac.return_value = fake
+            response = await self._invoke(client, _request(), _connection())
+
+        assert response.content == "answer"
+        assert response.metadata["reasoning_content"] == "thought"
+
+    async def test_non_stream_missing_reasoning_content_omits_key(self):
+        """R21：无 reasoning_content 时不写键（不以空串伪装思考摘要）。"""
+        client = LiteLLMClient(MagicMock())
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            fake = _fake_response(content="answer")
+            fake.choices[0].message.reasoning_content = None
+            mock_ac.return_value = fake
+            response = await self._invoke(client, _request(), _connection())
+
+        assert "reasoning_content" not in response.metadata
+
     async def test_credential_env_resolved_into_api_key(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("QTR_INVOKE_KEY", "sk-invoke")
         client = LiteLLMClient(MagicMock())
@@ -1583,6 +1612,38 @@ class TestResponseSchemaP13:
 
         assert mock_ac.await_args.kwargs["response_format"] == {"type": "json_object"}
 
+    async def test_capability_check_receives_catalog_model(self):
+        """F-04：能力查询按（连接原始 provider, 裸模型名）解析目录键，而非路由前缀。
+
+        qwen 的运行前缀是共享的 ``openai``（litellm_model=``openai/qwq-32b``），仅凭
+        拼好的路由串无法回溯 ``dashscope/qwq-32b``；必须把 catalog_model 传给能力查询。
+        """
+        from pydantic import BaseModel
+
+        class _Schema(BaseModel):
+            value: str
+
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_response_schema_support", return_value=True) as mock_check,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": _Schema})
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(
+                    provider="qwen",
+                    model="qwq-32b",
+                    api_base="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        mock_check.assert_called_once_with("dashscope/qwq-32b")
+        assert mock_ac.await_args.kwargs["model"] == "openai/qwq-32b"
+
     async def test_non_basemodel_schema_rejected_before_outbound(self):
         with (
             patch("services.ai_service._ensure_litellm_loaded", return_value=True),
@@ -1649,13 +1710,76 @@ class TestStrictClientPoolEviction:
         assert sorted(closed) == ["a", "b"]
 
 
+class TestStrictClientPoolReloadInvalidation:
+    """F-11：配置热重载释放旧凭证连接，空闲立即关闭、在途 release 后关闭。"""
+
+    async def test_invalidate_idle_closes_idle_and_defers_busy(self):
+        pool = litellm_client_module._StrictClientPool()
+        closed: list[str] = []
+
+        def _factory(label: str):
+            fake = MagicMock()
+
+            async def _close():
+                closed.append(label)
+
+            fake.close = _close
+            return fake
+
+        pool.acquire(("idle",), lambda: _factory("idle"))
+        pool.release(("idle",))
+        pool.acquire(("busy",), lambda: _factory("busy"))
+
+        pool.invalidate_idle()
+
+        assert ("idle",) not in pool._clients
+        assert ("busy",) in pool._clients
+        assert ("busy",) in pool._stale_keys
+        # 空闲 client 的关闭任务已调度；在途 client 不被打断。
+        await asyncio.gather(*tuple(pool._close_tasks))
+        assert closed == ["idle"]
+
+        pool.release(("busy",))
+        assert ("busy",) not in pool._clients
+        assert ("busy",) not in pool._stale_keys
+        await asyncio.gather(*tuple(pool._close_tasks))
+        assert closed == ["idle", "busy"]
+
+    async def test_acquire_after_invalidate_clears_stale_mark(self):
+        pool = litellm_client_module._StrictClientPool()
+        clients: list[MagicMock] = []
+
+        def _factory():
+            fake = MagicMock()
+            fake.close = AsyncMock()
+            clients.append(fake)
+            return fake
+
+        pool.acquire(("reused",), _factory)
+        pool.invalidate_idle()
+        assert ("reused",) in pool._stale_keys
+
+        # 同键重新启用：撤销过期标记，避免后续 release 关掉新在途请求的 client。
+        pool.acquire(("reused",), _factory)
+        assert ("reused",) not in pool._stale_keys
+        pool.release(("reused",))
+        pool.release(("reused",))
+        clients[0].close.assert_not_called()
+        await pool.aclose_all()
+
+    def test_invalidate_without_running_loop_is_noop(self):
+        from services.ai_service.litellm_client import invalidate_strict_client_pool
+
+        assert invalidate_strict_client_pool() is False
+
+
 # ---------------------------------------------------------------------------
 # P1-4：统一单链流式（on_chunk）与 reasoning_content
 # ---------------------------------------------------------------------------
 class _FakeAsyncStream:
     """可控异步流替身：按序产出 chunk，耗尽后按需抛出异常，记录关闭事实。"""
 
-    def __init__(self, chunks, *, model: str = "deepseek/deepseek-chat", error: Exception | None = None):
+    def __init__(self, chunks, *, model: str | None = "deepseek/deepseek-chat", error: Exception | None = None):
         self._chunks = list(chunks)
         self._index = 0
         self.model = model
@@ -1685,9 +1809,13 @@ def _stream_chunk(
     refusal: str | None = None,
     finish: str | None = None,
     usage: Any = None,
+    model: str | None = None,
 ):
     delta = SimpleNamespace(content=content, reasoning_content=reasoning, refusal=refusal)
-    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish)], usage=usage)
+    chunk = SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish)], usage=usage)
+    if model is not None:
+        chunk.model = model
+    return chunk
 
 
 class TestInvokeSingleConnectionStreaming:
@@ -1770,4 +1898,39 @@ class TestInvokeSingleConnectionStreaming:
         response, _ = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
         assert response.content == "hello"
         assert response.usage is None
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_actual_model_collected_from_chunk(self):
+        """F-07：stream 容器无 ``.model`` 时，逐 chunk 兜底采集生效模型。"""
+        stream = _FakeAsyncStream(
+            [_stream_chunk(content="hi", model="proxy/served-model"), _stream_chunk(finish="stop")],
+            model=None,
+        )
+        response, _ = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+
+        assert response.actual_model == "proxy/served-model"
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_strict_json_missing_finish_reason_raises(self):
+        """F-07/R21：strict JSON 下流结束但无 ``finish_reason`` = 截断流，不得当有效输出。"""
+        from core.model_management_types import ModelOutputValidationError
+
+        stream = _FakeAsyncStream([_stream_chunk(content='{"score": 80}')])
+        seen: list[str] = []
+        with pytest.raises(ModelOutputValidationError) as exc_info:
+            await self._invoke(stream, {"prompt": "hello", "json_mode": True}, lambda t, r: seen.append(t))
+        assert "finish_reason" in str(exc_info.value)
+        # 已收到的分片先交付（exposure 语义），随后才按截断失败
+        assert seen == ['{"score": 80}']
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_non_strict_missing_finish_reason_returns_partial(self):
+        """非 strict 路径保持既有 partial 语义（仅 strict JSON 拦截截断流）。"""
+        stream = _FakeAsyncStream([_stream_chunk(content="partial")])
+        response, _ = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+
+        assert response.content == "partial"
         assert stream.closed is True

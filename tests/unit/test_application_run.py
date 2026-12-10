@@ -24,7 +24,7 @@ import os
 from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import flet as ft
 import pytest
@@ -157,6 +157,7 @@ def _prepare_run_mocks(monkeypatch, *, embedded_db_url: str | None = None) -> No
     # StartupController 真实构造依赖 cache_manager + bridge + 回调，mock 掉类以隔离
     mock_controller = MagicMock()
     mock_controller.auto_probe_task = None
+    mock_controller.preheat_task = None
     mock_controller.start = AsyncMock()
     monkeypatch.setattr(app_main, "StartupController", lambda **_: mock_controller)
     monkeypatch.setattr(app_main, "_StartupBridge", lambda: MagicMock())
@@ -316,6 +317,97 @@ async def test_state_transition_registers_late_auto_probe_task(monkeypatch):
         probe_task.cancel()
         with suppress(asyncio.CancelledError):
             await probe_task
+
+
+def test_register_task_once_is_idempotent_and_skips_done_tasks():
+    """F-06：登记辅助函数对同一实例只登记一次，且不登记已结束任务。"""
+    coordinator = MagicMock()
+    task = MagicMock()
+    task.done.return_value = False
+
+    registered = app_main._register_task_once(coordinator, task, None)
+    assert registered is task
+    assert coordinator.register_task.call_args_list == [call(task)]
+
+    # 同一实例重复同步不重复登记
+    assert app_main._register_task_once(coordinator, task, registered) is task
+    assert coordinator.register_task.call_count == 1
+
+    # 已结束任务不登记，登记记录保持原值
+    done_task = MagicMock()
+    done_task.done.return_value = True
+    assert app_main._register_task_once(coordinator, done_task, registered) is registered
+    assert coordinator.register_task.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_state_transition_registers_late_preheat_task(monkeypatch):
+    """F-06：onboarding/retry 后新建的 preheat_task 也必须登记到 ShutdownCoordinator。
+
+    首次启动进入引导向导时尚无云连接（start() 阶段不创建预热任务）；用户完成向导
+    或失败重试后 controller 才在 initialize_services 内新建预热任务，仅靠
+    controller.start() 之后的单次登记会漏挂，退出窗口时该任务不会被主动取消。
+    """
+    _prepare_run_mocks(monkeypatch)
+
+    captured: dict = {}
+    holder: dict = {}
+
+    def _factory(**kwargs):
+        captured.update(kwargs)
+        ctrl = MagicMock()
+        ctrl.auto_probe_task = None
+        ctrl.preheat_task = None
+        ctrl.start = AsyncMock()
+        holder["controller"] = ctrl
+        return ctrl
+
+    monkeypatch.setattr(app_main, "StartupController", _factory)
+
+    preheat_task = asyncio.create_task(asyncio.sleep(10))
+    try:
+        page = _DummyPage()
+        await app_main.run(page)
+
+        coordinator = _FakeCoordinator.last
+        assert coordinator is not None
+        # 模拟 onboarding 完成 / retry 后 initialize_services 新建的预热任务
+        holder["controller"].preheat_task = preheat_task
+        captured["on_state_change"](StartupState.READY, None)
+
+        assert preheat_task in coordinator.register_task_calls
+        # 重复状态回调不重复登记同一任务
+        captured["on_state_change"](StartupState.READY, None)
+        assert coordinator.register_task_calls.count(preheat_task) == 1
+    finally:
+        preheat_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await preheat_task
+
+
+@pytest.mark.asyncio
+async def test_run_registers_preheat_task_created_during_start(monkeypatch):
+    """F-06：controller.start() 期间创建的 preheat_task 在返回后登记且只登记一次。"""
+    _prepare_run_mocks(monkeypatch)
+
+    preheat_task = asyncio.create_task(asyncio.sleep(10))
+    mock_controller = MagicMock()
+    mock_controller.auto_probe_task = None
+    mock_controller.preheat_task = preheat_task
+    mock_controller.start = AsyncMock()
+    monkeypatch.setattr(app_main, "StartupController", lambda **_: mock_controller)
+
+    try:
+        page = _DummyPage()
+        await app_main.run(page)
+
+        coordinator = _FakeCoordinator.last
+        assert coordinator is not None
+        assert coordinator.register_task_calls.count(preheat_task) == 1
+    finally:
+        preheat_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await preheat_task
 
 
 @pytest.mark.asyncio

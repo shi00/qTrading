@@ -170,6 +170,24 @@ class ApplicationSession:
                 logger.exception("[App] Startup rollback: CacheManager close failed")
 
 
+def _register_task_once(
+    coordinator: ShutdownCoordinator,
+    task: asyncio.Task | None,
+    registered_task: asyncio.Task | None,
+) -> asyncio.Task | None:
+    """把 controller 持有的后台任务幂等登记到 ShutdownCoordinator（F-06）。
+
+    ``StartupController`` 在 onboarding / retry 路径会新建 ``auto_probe_task`` /
+    ``preheat_task``，应用入口无法在 ``start()`` 之后一次性补登记，故每次状态
+    回调都同步当期任务。返回应记录为「已登记」的任务：任务为空、已是同一实例
+    或已结束时保持原值，避免重复登记同一实例，也避免登记已结束任务。
+    """
+    if task is None or task is registered_task or task.done():
+        return registered_task
+    coordinator.register_task(task)
+    return task
+
+
 async def _run_session(
     session: ApplicationSession,
     page: ft.Page,
@@ -265,17 +283,23 @@ async def _run_session(
         toast_show(page, I18n.get(message_key), toast_type)
 
     bridge = _StartupBridge()
-    # 只在状态转换时登记当期 auto probe task：初次 start() 之外的 onboarding /
-    # retry 路径会在 initialize_services 内新建 task，main 无法在 start() 后补登记。
+    # F-06：初次 start() 之外的 onboarding / retry 路径会在 initialize_services 内
+    # 新建 auto_probe_task 与 preheat_task，main 无法在 start() 后一次性补登记；
+    # 状态回调负责同步当期任务，同一实例只登记一次（幂等见 _register_task_once）。
     registered_auto_probe_task: asyncio.Task | None = None
+    registered_preheat_task: asyncio.Task | None = None
+
+    def _sync_controller_tasks() -> None:
+        nonlocal registered_auto_probe_task, registered_preheat_task
+        registered_auto_probe_task = _register_task_once(
+            coordinator, controller.auto_probe_task, registered_auto_probe_task
+        )
+        registered_preheat_task = _register_task_once(coordinator, controller.preheat_task, registered_preheat_task)
 
     def _on_state_change(state: StartupState, context: StartupContext) -> None:
-        nonlocal registered_auto_probe_task
+        # 先补登记后台任务再通知 UI：即使 UI 回调抛异常，新任务也已进入停机管控。
+        _sync_controller_tasks()
         bridge.notify(state, context)
-        task = controller.auto_probe_task
-        if task is not None and task is not registered_auto_probe_task and not task.done():
-            coordinator.register_task(task)
-            registered_auto_probe_task = task
 
     controller = StartupController(
         cache_manager=cache_manager,
@@ -351,18 +375,10 @@ async def _run_session(
     _trace_log("[Main] After controller.start()")
     logger.info("[Main] After controller.start()")
 
-    # Phase 2A.1 Task 2A.1.9：注册启动期 auto probe 任务到 ShutdownCoordinator
-    # （仅在 initialize_services 成功执行后非 None；迟创建 task 已由 _on_state_change 登记，
-    # 此处用同一去重变量避免重复登记）
-    auto_probe_task = controller.auto_probe_task
-    if auto_probe_task is not None and auto_probe_task is not registered_auto_probe_task and not auto_probe_task.done():
-        coordinator.register_task(auto_probe_task)
-        registered_auto_probe_task = auto_probe_task
-
-    # P0-6：litellm 后台预热任务同样登记，退出时一并取消（不阻塞关停）。
-    preheat_task = controller.preheat_task
-    if preheat_task is not None and not preheat_task.done():
-        coordinator.register_task(preheat_task)
+    # Phase 2A.1 Task 2A.1.9 / P0-6：注册启动期后台任务（auto probe + litellm 预热）
+    # 到 ShutdownCoordinator（仅在 initialize_services 成功执行后非 None；onboarding /
+    # retry 路径新建的任务已由 _on_state_change 登记，此处复用同一去重变量避免重复登记）。
+    _sync_controller_tasks()
 
     # P01：接线结果由 ``session.agent_wiring_provider`` 实时取用（不复制快照），
     # 保证首次向导完成/失败重试后新建的接线同样在释放共享引擎前被收口。
