@@ -4278,7 +4278,7 @@ class TestAIServiceResponseSchema:
         assert log_args[1].args == ("boom",)  # 被记录的原异常
         assert log_args[2] == "general"  # 分类类别
         assert "supports_response_schema" in log_args[3]  # 日志消息模板
-        assert log_args[4] == "deepseek-v4-pro"  # 失败时评估的模型名
+        assert log_args[4] == "deepseek/deepseek-v4-pro"  # 失败时评估的模型名（目录归一后）
         assert log_call.kwargs.get("exc_info") is True
 
     def test_support_check_false_when_litellm_not_loaded(self, monkeypatch):
