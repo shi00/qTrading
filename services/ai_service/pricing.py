@@ -91,8 +91,12 @@ def estimate_cost_usd(
     ``None``，``UsageLimits(cost_limit=...)`` 只告警不熔断。此处用 litellm 价格表
     （AI-01 唯一计价源）直接给出美元成本，由桥层回填 ``usage.cost``。
 
-    缓存口径：``input_tokens`` 为供应商口径的总 prompt（含缓存段），传入 litellm
-    前拆出未缓存段，缓存读写经显式参数按折扣计价，不把缓存段按全价重复计。
+    缓存口径：``input_tokens`` 为供应商口径的总 prompt（含缓存段），**原样**作为
+    ``prompt_tokens`` 透传（litellm 的 ``Usage`` 约定 prompt 已含缓存段，未缓存段
+    由 ``cache_read/creation`` 明细自行扣减）；缓存读写经显式参数按折扣计价。
+    若这里传入 ``input_tokens - cache_read - cache_write``，litellm 会再次从已扣减
+    的值里减缓存段（clamp 0），导致未缓存输入段整段漏计（OpenAI 口径下约 1/3 少计，
+    Anthropic 口径少计未缓存文本段）。
 
     Returns:
         美元成本。不可计价（未入表 / litellm 未加载）/ 负数值 / 缓存 token 超过
@@ -111,7 +115,6 @@ def estimate_cost_usd(
     from utils.llm_providers import resolve_catalog_model_id
 
     effective_model = resolve_catalog_model_id(effective_model)
-    uncached_tokens = input_tokens - cache_read_tokens - cache_write_tokens
 
     try:
         import litellm  # type: ignore[import-untyped]  # 惰性加载，避免 UI 主循环 import 阻塞（R16）
@@ -123,7 +126,7 @@ def estimate_cost_usd(
             kwargs["cache_creation_input_tokens"] = cache_write_tokens
         in_usd, out_usd = litellm.cost_per_token(
             effective_model,
-            prompt_tokens=uncached_tokens,
+            prompt_tokens=input_tokens,
             completion_tokens=output_tokens,
             **kwargs,
         )

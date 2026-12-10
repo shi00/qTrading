@@ -111,7 +111,7 @@ def test_unknown_model_returns_none():
 
 
 def test_estimate_cost_usd_is_fx_free():
-    """X-1：熔断通道取美元原值（不乘汇率）；缓存 token 显式换算为未缓存段透传。"""
+    """X-1：熔断通道取美元原值（不乘汇率）；总 prompt 原样透传 + 缓存段显式参数。"""
     with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
         cost = cast(
             float,
@@ -123,11 +123,12 @@ def test_estimate_cost_usd_is_fx_free():
                 cache_write_tokens=100,
             ),
         )
-    # prompt_tokens 拆出缓存段（litellm 会按 Anthropic 口径加回缓存两段），
-    # 避免 input_total 已含缓存时被二次累加。
+    # prompt_tokens 必须传供应商口径的总量（含缓存段）：litellm 的 Usage 约定
+    # prompt 已含缓存段并自行扣减未缓存部分；若先拆出未缓存段（700）再传缓存段，
+    # litellm 会二次扣减（clamp 0），漏计未缓存输入 token（实测三口径对比）。
     mock_cost.assert_called_once_with(
         "deepseek/deepseek-chat",
-        prompt_tokens=700,
+        prompt_tokens=1000,
         completion_tokens=100,
         cache_read_input_tokens=200,
         cache_creation_input_tokens=100,
@@ -142,7 +143,7 @@ def test_estimate_cost_usd_unpriced_returns_none():
 
 
 def test_estimate_cost_usd_cache_exceeds_input_returns_none():
-    """缓存 token 超过总 prompt（数据异常）→ None，不构造负的未缓存段。"""
+    """缓存 token 超过总 prompt（数据异常）→ None，异常数据不送进计价。"""
     with patch("litellm.cost_per_token") as mock_cost:
         assert estimate_cost_usd("deepseek/deepseek-chat", 100, 100, cache_read_tokens=200) is None
         mock_cost.assert_not_called()
