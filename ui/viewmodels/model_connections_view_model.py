@@ -156,6 +156,22 @@ _DEFAULT_GGUF_N_CTX: Final[int] = 4096
 # F32：连接超时下限（秒）：落盘前 clamp（litellm/worker 侧负值或过小超时不可执行）
 _MIN_TIMEOUT_SECONDS: Final[float] = 1.0
 
+# F-13：能力探针降级——首次 ``stream+tools`` 探针被供应商以「请求参数不被接受」
+# 拒绝时，追加一次无 tools 的纯流式探针（同一 deadline 预算内，最多两次）。仅该
+# 分类触发重试；网络 / 超时 / 认证等失败仍整体失败且不写回能力证据（R21）。
+_CAPABILITY_PARAMS_REJECTION_CODES: Final[frozenset[str]] = frozenset({"provider_params_rejected", "bad_request"})
+
+
+def _is_provider_params_rejection(ex: Exception) -> bool:
+    """首次探针失败是否属「供应商拒绝请求参数」（F-13 降级探针触发条件）。
+
+    覆盖严格出站 422 的 ``AIProviderParamsRejectedError``（code
+    ``provider_params_rejected``）与 LiteLLM ``UnsupportedParamsError`` /
+    ``UnprocessableEntityError`` / ``BadRequestError``；网络、超时、认证等失败
+    不在其内，必须整体失败（不得因工具不支持而否定流式能力，也不得反向伪装）。
+    """
+    return str(classify_error(ex, context="llm").get("code") or "") in _CAPABILITY_PARAMS_REJECTION_CODES
+
 
 def _revision_fingerprint(connection: Mapping[str, Any]) -> dict[str, Any]:
     """连接的修订指纹（§3.1）：只含影响执行 / 凭据 / 能力的字段与受管计费子键。"""
@@ -1958,6 +1974,12 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         （``source="validation"``、``connection_revision=`` 已提交修订）与
         ``last_validation``；``_REVISION_FINGERPRINT_FIELDS`` 不含 capabilities，
         ``connection_revision`` 不因此漂移，直接解锁 ``ToolOutput(LeafResearchReport)``。
+
+        F-13 降级探针：首次 ``stream+tools`` 探针被供应商以「请求参数不被接受」
+        拒绝（``provider_params_rejected`` / ``bad_request``）时，在同一 deadline
+        预算内追加一次无 tools 的纯流式探针——成功则写回
+        ``stream=supported`` + ``tools=unsupported`` 并提示用户（不适用于需要
+        工具的 Agent 场景）；其余失败（网络 / 超时 / 认证等）仍整体失败且不写回。
         """
         if self._state.capability_validating:
             return False
@@ -1966,34 +1988,37 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             self._set_state(message=Message("model_connection_validation_requires_saved"))
             return False
         self._track_inflight_cancellable()
+        # F-13：在首个 await 之前置位在途标记（同步段内原子）——并发 / 重复点击
+        # 不会各自外发一次探针；所有返回路径经 finally 复位。
+        self._set_state(capability_validating=True)
         try:
-            snapshot = await self._service.get_snapshot()
-        except asyncio.CancelledError:
-            raise  # R2
-        except Exception as ex:
-            logger.warning(
-                "[ModelConnectionsVM] capability validation snapshot failed: %s",
-                DataSanitizer.sanitize_error(ex),
-            )
-            self._set_state(message=get_error_message_key(classify_error(ex, context="llm")))
-            return False
-        raw = next((c for c in snapshot.connections if str(c.get("connection_id")) == connection_id), None)
-        if raw is None or str(raw.get("adapter_kind")) != ADAPTER_LITELLM:
-            self._set_state(message=Message("model_connection_validation_unsupported"))
-            return False
-        adapter = self._synthetic_adapters.get(ADAPTER_LITELLM) if self._synthetic_adapters else None
-        invoke_chat_obj = getattr(adapter, "invoke_chat", None)
-        if not callable(invoke_chat_obj):
-            self._set_state(message=Message("model_connection_validation_unsupported"))
-            return False
-        invoke_chat = cast("Callable[..., Awaitable[Any]]", invoke_chat_obj)
-        provider = str(raw.get("provider") or "")
-        if adapter_kind_requires_egress(ADAPTER_LITELLM) and not self._service.is_egress_acknowledged(provider):
-            self._set_state(message=Message("ai_external_acknowledgment_prompt"))
-            return False
+            try:
+                snapshot = await self._service.get_snapshot()
+            except asyncio.CancelledError:
+                raise  # R2
+            except Exception as ex:
+                logger.warning(
+                    "[ModelConnectionsVM] capability validation snapshot failed: %s",
+                    DataSanitizer.sanitize_error(ex),
+                )
+                self._set_state(message=get_error_message_key(classify_error(ex, context="llm")))
+                return False
+            raw = next((c for c in snapshot.connections if str(c.get("connection_id")) == connection_id), None)
+            if raw is None or str(raw.get("adapter_kind")) != ADAPTER_LITELLM:
+                self._set_state(message=Message("model_connection_validation_unsupported"))
+                return False
+            adapter = self._synthetic_adapters.get(ADAPTER_LITELLM) if self._synthetic_adapters else None
+            invoke_chat_obj = getattr(adapter, "invoke_chat", None)
+            if not callable(invoke_chat_obj):
+                self._set_state(message=Message("model_connection_validation_unsupported"))
+                return False
+            invoke_chat = cast("Callable[..., Awaitable[Any]]", invoke_chat_obj)
+            provider = str(raw.get("provider") or "")
+            if adapter_kind_requires_egress(ADAPTER_LITELLM) and not self._service.is_egress_acknowledged(provider):
+                self._set_state(message=Message("ai_external_acknowledgment_prompt"))
+                return False
 
-        self._set_state(capability_validating=True, message=Message("model_connection_validation_running"))
-        try:
+            self._set_state(message=Message("model_connection_validation_running"))
             request = ChatTurnRequest(
                 model_call_id=str(uuid.uuid4()),
                 messages=(ChatMessage(role="user", content_parts=(TextContentPart(text=_TEST_PROBE_PROMPT),)),),
@@ -2013,32 +2038,30 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 deadline=self._deadline(),
                 tool_choice="auto",
             )
-            attempt_context = AttemptContext(
-                owner_session_id=f"capability-validation:{connection_id}",
-                owner_epoch=0,
-                invocation_id=str(uuid.uuid4()),
-                attempt_id=uuid.uuid4().hex,
-            )
             resolved_connection = self._resolved_test_connection(raw)
-            attempt_context = replace(
-                attempt_context,
-                egress_permit=bind_egress_ack_permit(
-                    attempt_context=attempt_context,
-                    resolved_connection=resolved_connection,
-                    now=asyncio.get_running_loop().time(),
-                    deadline=request.deadline,
-                    ttl_seconds=min(_TEST_TIMEOUT_S, EGRESS_ACK_PERMIT_TTL_S),
-                ),
-            )
-            started = asyncio.get_running_loop().time()
-            response = await invoke_chat(
-                request,
-                resolved_connection,
-                request.deadline,
-                attempt_context,
-                stream=True,
-            )
-            latency_ms = int((asyncio.get_running_loop().time() - started) * 1000)
+            try:
+                response, latency_ms = await self._invoke_capability_probe(
+                    invoke_chat, request, resolved_connection, connection_id
+                )
+                tools_supported = True
+            except asyncio.CancelledError:
+                raise  # R2
+            except Exception as ex:
+                if not _is_provider_params_rejection(ex):
+                    raise
+                # F-13：工具不支持不得连带否定流式能力；追加纯 stream 探针（复用
+                # 同一 deadline 预算，总外发次数上限 2，不重试同一请求）。
+                logger.info("[ModelConnectionsVM] tools probe rejected by provider params; retrying stream-only probe")
+                stream_only_request = replace(
+                    request,
+                    model_call_id=str(uuid.uuid4()),
+                    tools=(),
+                    tool_choice=None,
+                )
+                response, latency_ms = await self._invoke_capability_probe(
+                    invoke_chat, stream_only_request, resolved_connection, connection_id
+                )
+                tools_supported = False
             if getattr(response, "transport_state", "unknown") != "ok":
                 self._set_state(message=Message("model_connection_validation_incomplete"))
                 return False
@@ -2056,10 +2079,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 for key, value in (raw.get("capabilities") or {}).items()
             }
             capabilities["stream"] = dict(evidence)
-            capabilities["tools"] = dict(evidence)
+            capabilities["tools"] = {**evidence, "support": "supported" if tools_supported else "unsupported"}
             last_validation = {
                 "checked_at": checked_at,
-                "probe": "stream+tools",
+                "probe": "stream+tools" if tools_supported else "stream",
                 "connection_revision": revision,
                 "actual_model": response.actual_model,
                 "latency_ms": latency_ms,
@@ -2081,9 +2104,12 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 self._set_state(message=Message("model_connection_validation_conflict"))
                 return False
             await self._refresh_snapshot()
+            message_key = (
+                "model_connection_validation_success" if tools_supported else "model_connection_validation_partial"
+            )
             self._set_state(
                 message=Message(
-                    "model_connection_validation_success",
+                    message_key,
                     {
                         "latency_ms": latency_ms,
                         "actual_model": response.actual_model or str(raw.get("model") or "-"),
@@ -2102,6 +2128,44 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             return False
         finally:
             self._set_state(capability_validating=False)
+
+    @staticmethod
+    async def _invoke_capability_probe(
+        invoke_chat: Callable[..., Awaitable[Any]],
+        request: ChatTurnRequest,
+        resolved_connection: ResolvedConnection,
+        connection_id: str,
+    ) -> tuple[Any, int]:
+        """执行一次能力探针并返回 ``(response, latency_ms)``（F-13：最多两次）。
+
+        每次探针使用独立 attempt / invocation 身份与外发许可，deadline 由调用方
+        预先写入 ``request``（降级探针复用同一预算，总外发次数上限 2）。
+        """
+        attempt_context = AttemptContext(
+            owner_session_id=f"capability-validation:{connection_id}",
+            owner_epoch=0,
+            invocation_id=str(uuid.uuid4()),
+            attempt_id=uuid.uuid4().hex,
+        )
+        attempt_context = replace(
+            attempt_context,
+            egress_permit=bind_egress_ack_permit(
+                attempt_context=attempt_context,
+                resolved_connection=resolved_connection,
+                now=asyncio.get_running_loop().time(),
+                deadline=request.deadline,
+                ttl_seconds=min(_TEST_TIMEOUT_S, EGRESS_ACK_PERMIT_TTL_S),
+            ),
+        )
+        started = asyncio.get_running_loop().time()
+        response = await invoke_chat(
+            request,
+            resolved_connection,
+            request.deadline,
+            attempt_context,
+            stream=True,
+        )
+        return response, int((asyncio.get_running_loop().time() - started) * 1000)
 
     # ------------------------------------------------------------------
     # 生命周期
