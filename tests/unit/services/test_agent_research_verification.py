@@ -51,6 +51,19 @@ async def test_all_citations_verified_is_program_verified() -> None:
     assert outcome.retryable_problems == ()
 
 
+async def test_mcp_evidence_citation_is_verified() -> None:
+    """ERR-06：MCP 工具结果登记证据后，引用该 evidence_id 不再被误判「捏造来源」。"""
+
+    collector = EvidenceCollector()
+    collector.record("mcp:svc-1:search:op-1", '{"title":"新闻","url":"https://example.com"}')
+    verifier = _verifier(evidence=collector)
+
+    outcome = await verifier.evaluate(_report(("mcp:svc-1:search:op-1", "新闻")))
+
+    assert outcome.fields.verification_state == "program_verified"
+    assert outcome.retryable_problems == ()
+
+
 async def test_unknown_source_is_retryable_not_faked() -> None:
     verifier = _verifier({"source:one": "正文"})
 

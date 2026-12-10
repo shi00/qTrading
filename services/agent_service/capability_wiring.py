@@ -57,6 +57,7 @@ from core.model_management_types import (
     ExecutionSnapshot,
 )
 from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
+from services.agent_service.builtin_read_tools import DEFAULT_READ_CHARS
 from services.agent_service.capabilities import (
     ContextWindowGate,
     OverflowCompactionBridge,
@@ -534,10 +535,13 @@ def _file_read_key(call: ToolCallPart) -> str | None:
         if not isinstance(source_id, str) or not source_id:
             return None
         offset = args.get("offset", 0)
-        limit = args.get("limit", "")
-        offset_part = offset if isinstance(offset, int) and not isinstance(offset, bool) else 0
-        limit_part = limit if isinstance(limit, int) and not isinstance(limit, bool) else ""
-        return f"read_prepared_source:{source_id}:{offset_part}:{limit_part}"
+        # 缺省 limit 必须与工具真实默认值一致：否则「同参不同键」会让去重漏命中。
+        limit = args.get("limit", DEFAULT_READ_CHARS)
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            return None
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return None
+        return f"read_prepared_source:{source_id}:{offset}:{limit}"
 
     if call.tool_name in {"read_scoped_stock_overview", "read_scoped_financials", "read_scoped_news"}:
         ts_code = args.get("ts_code")

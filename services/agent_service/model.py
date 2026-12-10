@@ -94,7 +94,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
@@ -529,20 +529,26 @@ _PROJECTED_SETTING_KEYS: Final[frozenset[str]] = frozenset({"tool_choice", "cach
 
 def _project_settings(
     model_settings: Mapping[str, Any],
-) -> tuple[dict[str, Any], str | None, Mapping[str, Any] | None, Mapping[str, Any] | None]:
+) -> tuple[dict[str, Any], str | ToolOrOutput | list[str] | None, Mapping[str, Any] | None, Mapping[str, Any] | None]:
     """``ModelSettings`` → (frozen_params, tool_choice, cache_policy, thinking_policy)。
 
     ``tool_choice`` / ``cache`` / ``thinking`` / ``thinking_summary`` 是 SDK
     能力写入的**一等控制项**：原样混入 ``frozen_params`` 会在
     ``drop_params=False`` 下被供应商判为非法外参，因此在此投影为独立字段，
     由出站适配器按供应商能力转译或忽略（§3.1-2）。未知键仍原样保留（不裁剪）。
+
+    ``tool_choice`` 保持 SDK 原始形态（字符串 / ``ToolOrOutput`` / 工具名列表），
+    由 :func:`build_chat_turn_request` 结合本次请求的工具集解析——本函数不知道
+    工具集，不能在这里丢弃或放行未知工具名。
     """
     frozen: dict[str, Any] = {
         key: value for key, value in model_settings.items() if key != "timeout" and key not in _PROJECTED_SETTING_KEYS
     }
 
     tool_choice = model_settings.get("tool_choice")
-    if tool_choice is not None and not isinstance(tool_choice, str):
+    if tool_choice is not None and not isinstance(tool_choice, str | ToolOrOutput | list):
+        raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
+    if isinstance(tool_choice, list) and any(not isinstance(name, str) for name in tool_choice):
         raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
 
     cache_setting = model_settings.get("cache")
@@ -655,11 +661,28 @@ def build_chat_turn_request(
     )
     output_object = model_request_parameters.output_object
     frozen_params, tool_choice, cache_policy, thinking_policy = _project_settings(model_settings)
+    if isinstance(tool_choice, ToolOrOutput):
+        # 2.80 ``WrapUpAtLimits`` 收尾轮在存在 output_tools 时下发的是
+        # ``ToolOrOutput(function_tools=[...])``（限制函数工具、保留全部输出工具与直接
+        # 文本输出），不是字符串 "none"。按框架语义过滤函数工具、保留 output_tools，
+        # 且不下发 tool_choice（等价 auto）：否则供应商会禁止调用 output_tool（如
+        # submit_research_report），partial 抢救路径必然失败（ERR-01）。
+        allowed_tool_names = set(tool_choice.function_tools)
+        unknown_tool_names = allowed_tool_names - {tool.name for tool in function_tools}
+        if unknown_tool_names:
+            # 未知工具名不得静默丢弃（把「限制」伪装成「无限制」，R21）。
+            raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
+        effective_tools = (*(tool for tool in function_tools if tool.name in allowed_tool_names), *output_tools)
+        effective_tool_choice = None
+    elif isinstance(tool_choice, list):
+        # 强制指定工具集合（必须调用其中之一）无法在本网关的字符串 tool_choice 上一对一
+        # 表达；明确拒绝而非静默弱化为 auto（R21）。
+        raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
     # WrapUpAtLimits 收尾轮会下发 tool_choice="none"：若使用 ToolOutput，必须移除
     # 普通 function_tools、仅保留 output_tools，且不得把 "none" 发往供应商，否则
     # 模型被协议禁止调用 submit_research_report，partial 抢救路径必然失败。
     # 无 output_tools 时维持原语义（普通工具收尾仍禁用工具调用）。
-    if tool_choice == "none" and output_tools:
+    elif tool_choice == "none" and output_tools:
         effective_tools = output_tools
         effective_tool_choice = None
     else:

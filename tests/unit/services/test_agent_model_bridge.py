@@ -61,7 +61,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 
 from services.agent_service.model import (
@@ -587,6 +587,78 @@ class TestBuildChatTurnRequest:
         await model.request(
             [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
             _settings(tool_choice="none"),
+            params,
+        )
+        sent = executor.calls[0]["request"]
+        assert [tool.name for tool in sent.tools] == ["submit_research_report"]
+        assert sent.tool_choice is None
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_tool_or_output_keeps_only_output_tools(self):
+        # 2.80 ``WrapUpAtLimits`` 在存在 output_tools 时下发的是
+        # ``ToolOrOutput(function_tools=[])``（限制函数工具、保留输出工具与直接文本输出），
+        # 而非字符串 "none"：只发 output_tools，且不下发 tool_choice（auto 语义）。
+        params = _params(
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=[])),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["submit_research_report"]
+        assert request.tool_choice is None
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_tool_or_output_filters_named_function_tools(self):
+        # ``ToolOrOutput(function_tools=[...])`` 语义：仅保留列名函数工具 + 全部输出工具。
+        params = _params(
+            function_tools=[_tool("read_prepared_source"), _tool("list_prepared_sources")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="go")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=["read_prepared_source"])),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["read_prepared_source", "submit_research_report"]
+        assert request.tool_choice is None
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_tool_or_output_unknown_function_tool_rejected(self):
+        # 未知工具名不得静默丢弃（会把「限制」伪装成「无限制」，R21）。
+        params = _params(function_tools=[_tool("read_prepared_source")])
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [ModelRequest(parts=[UserPromptPart(content="go")])],
+                _settings(tool_choice=ToolOrOutput(function_tools=["no_such_tool"])),
+                params,
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+        assert excinfo.value.code == "invalid_field"
+        assert excinfo.value.field_path == "$.settings.tool_choice"
+
+    @pytest.mark.asyncio
+    async def test_gateway_request_wrap_up_tool_or_output_sends_only_output_tools(self):
+        # 端到端（GatewayModel.request → 执行器）：真实收尾载荷只含输出工具且无 tool_choice。
+        executor = _FakeExecutor(_succeeded_outcome())
+        model = _gateway(executor)
+        params = _params(
+            output_mode="tool",
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=[])),
             params,
         )
         sent = executor.calls[0]["request"]

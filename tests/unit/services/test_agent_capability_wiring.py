@@ -824,7 +824,7 @@ class TestFileReadKey:
             self._call("read_prepared_source", source_id="src-1", offset=100, limit=500)
             == "read_prepared_source:src-1:100:500"
         )
-        assert self._call("read_prepared_source", source_id="src-1") == "read_prepared_source:src-1:0:"
+        assert self._call("read_prepared_source", source_id="src-1") == "read_prepared_source:src-1:0:4000"
 
     @pytest.mark.parametrize(
         "tool_name",
