@@ -39,6 +39,7 @@ from pydantic_ai.messages import (
     ThinkingPartDelta,
 )
 from pydantic_ai.output import is_output_tool_part
+from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent, CacheNotEnabledEvent
 
 __all__ = [
     "SESSION_STREAM_QUEUE_MAXSIZE",
@@ -361,6 +362,36 @@ class SdkStreamProjector:
         return tuple(projected)
 
 
+def _log_cache_health_event(event: object) -> None:
+    """提示缓存健康事件落日志（ERR-05）：不裸打控制台、不进用户展示事件。
+
+    ``WarnOnCacheBusts(warn=False)`` 只发结构化事件；此处在既有流通道消费并
+    按项目日志级别记录（事件只带 provider/model/step/token 计数，R9）。
+    """
+
+    if isinstance(event, CacheBustDetectedEvent):
+        logger.warning(
+            "[PromptCache] cache hit collapsed at request %d (%s): read %d cached tokens of ~%d "
+            "established (~%d re-sent uncached; provider=%s model=%s)",
+            event.step,
+            event.reason,
+            event.cache_read_tokens,
+            event.established_tokens,
+            event.missed_tokens,
+            event.provider_name,
+            event.model_name,
+        )
+    elif isinstance(event, CacheNotEnabledEvent):
+        logger.info(
+            "[PromptCache] prompt caching not configured at request %d: %d input tokens uncached "
+            "(provider=%s model=%s)",
+            event.step,
+            event.input_tokens,
+            event.provider_name,
+            event.model_name,
+        )
+
+
 def build_sdk_event_stream_handler(
     on_event: Callable[[SessionStreamEvent], object],
 ) -> Callable[[Any, Any], Any]:
@@ -374,6 +405,7 @@ def build_sdk_event_stream_handler(
 
     async def _handler(_run_context: Any, stream: Any) -> None:
         async for event in stream:
+            _log_cache_health_event(event)
             for mapped in projector.project(event):
                 try:
                     outcome = on_event(mapped)

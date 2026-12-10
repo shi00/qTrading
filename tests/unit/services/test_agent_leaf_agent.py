@@ -1158,7 +1158,7 @@ class TestLeafDeadlineAndPublicEvents:
         run_kwargs = _fake_agent.instances[0].run_kwargs[0]
         timeout = cast(float, run_kwargs["timeout"])
         assert 0 < timeout <= 60.0
-        assert run_kwargs["model_settings"] == {"timeout": timeout}
+        assert run_kwargs["model_settings"] == {"cache": True, "timeout": timeout}
         assert run_kwargs["event_stream_handler"] is None
         # B8：子运行请求计入同一预算，故 request_limit 预留描述子请求配额
         limits = run_kwargs["usage_limits"]
@@ -1411,7 +1411,7 @@ class TestLeafToolLoop:
         assert len(per_turn) == 1
         timeout = cast(float, per_turn[0]["timeout"])
         assert 0 < timeout <= 60.0
-        assert per_turn[0]["model_settings"] == {"timeout": timeout}
+        assert per_turn[0]["model_settings"] == {"cache": True, "timeout": timeout}
 
     async def test_runtime_setup_failure_is_zero_outbound(self, _fake_agent: type[_FakeAgent]) -> None:
         def _boom(scope: Any) -> Any:

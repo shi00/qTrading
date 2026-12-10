@@ -58,6 +58,7 @@ from pydantic_ai_harness.report_tool_errors import ReportToolErrors
 from pydantic_ai_harness.tool_budgets import ToolBudgets
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
@@ -100,6 +101,7 @@ __all__ = [
     "resolve_leaf_image_profile",
     "resolve_leaf_thinking_policy",
     "resolve_leaf_tokenizer_model",
+    "resolve_prompt_cache_settings",
 ]
 
 #: 边界能力是否已有生产宿主（叶 Agent）消费；生产宿主见模块说明。
@@ -112,6 +114,26 @@ AGENT_TIMEZONE: Final[str] = "Asia/Shanghai"
 LEAF_TOOL_OUTPUT_SPILL_CHARS: Final[int] = 8192
 #: 溢出后回给模型的预览字符数（头 + 尾）。
 LEAF_TOOL_OUTPUT_PREVIEW_CHARS: Final[int] = 8000
+
+
+def resolve_prompt_cache_settings(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None = None
+) -> dict[str, Any]:
+    """提示缓存基础 ``model_settings``（ERR-05）：默认无条件开启，连接级可显式关闭。
+
+    返回 ``{"cache": True}``；命中连接 ``adapter_options["disable_prompt_cache"] is
+    True`` 时返回 ``{}``（显式关闭，不猜默认）。连接解析与窗口/思考档位同一来源
+    （``routes[scenario_id].candidates`` → ``connections``），保证缓存开关与实际
+    服务连接一致。
+    """
+
+    candidate_ids, connections = _leaf_route_candidates(snapshot, scenario_id=scenario_id)
+    chosen = connection_id or (candidate_ids[0] if candidate_ids else None)
+    connection = connections.get(chosen) if chosen is not None else None
+    adapter_options = connection.get("adapter_options") if connection is not None else None
+    if isinstance(adapter_options, Mapping) and adapter_options.get("disable_prompt_cache") is True:
+        return {}
+    return {"cache": True}
 
 
 def _format_tool_error(_ctx: Any, info: Any) -> str:
@@ -139,7 +161,9 @@ def build_agent_resilience_capabilities(
       提前收尾的时刻余量（秒），叶按绑定剩余期限的比例给出，主回合不适用；
     - ``ReportRemainingBudget``：逐请求注入剩余预算（无 spend 限额时不产生内容）；
     - ``AnnounceCurrentTime``：按固定时区注入当前日期（不读本地时钟）；
-    - ``LabelCrossModelHistory``：跨模型继承历史显式标注为「非你所写」。
+    - ``LabelCrossModelHistory``：跨模型继承历史显式标注为「非你所写」；
+    - ``WarnOnCacheBusts(warn=False)``：提示缓存命中崩塌/未配置按结构化事件流出
+      （不裸打控制台），由流投影处理器落日志（ERR-05）。
     """
 
     return (
@@ -151,6 +175,7 @@ def build_agent_resilience_capabilities(
         ReportRemainingBudget(),
         AnnounceCurrentTime(timezone=AGENT_TIMEZONE),
         LabelCrossModelHistory(),
+        WarnOnCacheBusts(warn=False),
     )
 
 

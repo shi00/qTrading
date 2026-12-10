@@ -65,7 +65,11 @@ from core.agent_types import (
 )
 from core.model_management_types import ModelTurnProtocolError
 from services.agent_service.builtin_read_tools import BuiltinReadScope, build_builtin_read_tools
-from services.agent_service.capability_wiring import build_leaf_request_capabilities, resolve_leaf_thinking_policy
+from services.agent_service.capability_wiring import (
+    build_leaf_request_capabilities,
+    resolve_leaf_thinking_policy,
+    resolve_prompt_cache_settings,
+)
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
 from services.agent_service.guardrail_wiring import build_leaf_guardrails
 from services.agent_service.leaf_output import LeafResearchReport, build_leaf_output_type, goal_coverage_for
@@ -1381,10 +1385,19 @@ async def run_leaf_agent(
     )
     capabilities = (*capabilities, verifier.guardrail())
 
-    def _turn_model_settings() -> dict[str, Any]:
-        """本回合设置：桥层期限与 SDK 运行期限同取绑定冻结期限的剩余秒数。"""
+    base_model_settings = resolve_prompt_cache_settings(
+        binding.snapshot,
+        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+        connection_id=_authorized_connection_id(binding),
+    )
 
-        return {"timeout": require_leaf_turn_timeout(binding)}
+    def _turn_model_settings() -> dict[str, Any]:
+        """本回合设置：提示缓存默认开启（ERR-05），期限同取绑定冻结剩余秒数。"""
+
+        return {
+            **base_model_settings,
+            "timeout": require_leaf_turn_timeout(binding),
+        }
 
     event_stream_handler = (
         _event_stream_handler(

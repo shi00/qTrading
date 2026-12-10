@@ -605,6 +605,7 @@ def build_chat_turn_request(
     tool_schema_version: str,
     model_call_id: str,
     default_timeout: float | None = None,
+    cache_session_key: str | None = None,
 ) -> ChatTurnRequest:
     """SDK 消息 → core ``ChatTurnRequest`` 一次投影（§6.3）。
 
@@ -648,6 +649,9 @@ def build_chat_turn_request(
     # Agent(instructions=...) 与动态部分保序）；无独立 instructions 字段（§6.3
     # SystemPromptPart/instructions 保序由 messages 内 SystemPromptPart +
     # instruction_parts 共同承载）
+    # ERR-05：静态部分先快照（能力动态 part 如 RemainingBudgetPart 逐轮变化，
+    # 不得进入提示缓存键）。
+    cache_static_instructions = tuple(instructions)
     for part in model_request_parameters.instruction_parts or []:
         instructions.append(part.content)
 
@@ -712,6 +716,8 @@ def build_chat_turn_request(
         tool_choice=effective_tool_choice,
         cache_policy=cache_policy,
         thinking_policy=thinking_policy,
+        cache_session_key=cache_session_key,
+        cache_static_instructions=cache_static_instructions,
     )
     request.ensure_valid()
     return request
@@ -1118,6 +1124,7 @@ class GatewayModel(Model):
         call_identity: str,
         profile: ModelProfile | None = None,
         default_timeout_provider: Callable[[], float] | None = None,
+        cache_session_key: str | None = None,
     ) -> None:
         super().__init__(settings=None, profile=profile)
         self._executor = executor
@@ -1127,6 +1134,11 @@ class GatewayModel(Model):
         if not isinstance(call_identity, str) or not call_identity:
             raise ValueError("call_identity must be non-empty text (persistent execution identity)")
         self._call_identity = call_identity
+        # ERR-05：跨回合稳定提示缓存键（装配侧按会话/叶身份派生，仅哈希）；缺省
+        # None 表示未提供稳定会话身份，出站不发送 prompt_cache_key。
+        if cache_session_key is not None and (not isinstance(cache_session_key, str) or not cache_session_key):
+            raise ValueError("cache_session_key must be non-empty text when provided")
+        self._cache_session_key = cache_session_key
         # 原生内部子请求（FileUnderstanding / Advisor / SummarizingCompaction 的
         # 摘要 Agent）不传 timeout：装配期注入同一冻结绝对期限的剩余秒数，避免
         # 内部子调用在裸 settings 下 fail-closed（§3.1-1）；默认 None 保持裸调用。
@@ -1225,6 +1237,7 @@ class GatewayModel(Model):
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
             default_timeout=self._default_timeout_for(resolved_settings),
+            cache_session_key=self._cache_session_key,
         )
         outcome = await self._executor.execute_chat_turn(request, self._snapshot, binding=self._binding, on_event=None)
         return self._response_from_outcome(outcome)
@@ -1251,6 +1264,7 @@ class GatewayModel(Model):
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
             default_timeout=self._default_timeout_for(resolved_settings),
+            cache_session_key=self._cache_session_key,
         )
         channel = _TurnChannel()
         streamed = GatewayStreamedResponse(

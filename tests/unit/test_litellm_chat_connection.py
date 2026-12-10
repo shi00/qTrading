@@ -148,11 +148,13 @@ def _chat_request(
     tool_choice: str | None = None,
     cache_policy: dict[str, Any] | None = None,
     thinking_policy: dict[str, Any] | None = None,
+    cache_session_key: str | None = None,
+    model_call_id: str = "mc-1",
 ) -> ChatTurnRequest:
     if deadline is None:
         deadline = asyncio.get_running_loop().time() + 60.0
     return ChatTurnRequest(
-        model_call_id="mc-1",
+        model_call_id=model_call_id,
         messages=messages if messages is not None else _messages(),
         instructions=instructions,
         tools=tools,
@@ -164,6 +166,8 @@ def _chat_request(
         tool_choice=tool_choice,
         cache_policy=cache_policy,
         thinking_policy=thinking_policy,
+        cache_session_key=cache_session_key,
+        cache_static_instructions=tuple(instructions),
     )
 
 
@@ -1411,7 +1415,7 @@ class TestPromptCachingBlocksP11:
         assert len(points) <= 4
 
     async def test_openai_official_injects_prompt_cache_key(self):
-        request = _chat_request()
+        request = _chat_request(cache_session_key="sess-abc", instructions=("你是选股助手",))
         acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
         with patch("services.ai_service.acompletion", acompletion):
             await LiteLLMClient(MagicMock()).invoke_chat_connection(
@@ -1419,7 +1423,53 @@ class TestPromptCachingBlocksP11:
             )
 
         key = acompletion.await_args.kwargs["prompt_cache_key"]
-        assert key.startswith("qtrading:mc-1:")
+        assert key.startswith("qtrading:sess-abc:")
+
+    async def test_prompt_cache_key_absent_without_session_key(self):
+        """ERR-05：无稳定会话键时不发送（不再用每轮 model_call_id 造个必变的键）。"""
+        request = _chat_request()
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, _connection(), request.deadline, _attempt_context(), stream=False
+            )
+
+        assert "prompt_cache_key" not in acompletion.await_args.kwargs
+
+    async def test_prompt_cache_key_stable_across_turns(self):
+        """同会话两轮：调用号递增、消息变长，keys 仍相等（粘性路由缓存不被打碎）。"""
+        keys: list[str] = []
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        with patch("services.ai_service.acompletion", acompletion):
+            for model_call_id in ("mc-1", "mc-2"):
+                request = _chat_request(
+                    cache_session_key="sess-abc",
+                    instructions=("你是选股助手",),
+                    model_call_id=model_call_id,
+                )
+                await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                    request, _connection(), request.deadline, _attempt_context(), stream=False
+                )
+                keys.append(acompletion.await_args.kwargs["prompt_cache_key"])
+
+        assert keys[0] == keys[1]
+
+    async def test_prompt_cache_key_ignores_dynamic_instruction_parts(self):
+        """ERR-05：动态 instruction part（如剩余预算）不改变键，静态系统提示才影响键。"""
+        captured: list[str] = []
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        with patch("services.ai_service.acompletion", acompletion):
+            for dynamic in ("剩余预算：100 次", "剩余预算：97 次"):
+                request = replace(
+                    _chat_request(cache_session_key="sess-abc", instructions=("静态系统提示",)),
+                    instructions=("静态系统提示", dynamic),
+                )
+                await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                    request, _connection(), request.deadline, _attempt_context(), stream=False
+                )
+                captured.append(acompletion.await_args.kwargs["prompt_cache_key"])
+
+        assert captured[0] == captured[1]
 
     async def test_non_official_provider_never_gets_prompt_cache_key(self):
         request = _chat_request()

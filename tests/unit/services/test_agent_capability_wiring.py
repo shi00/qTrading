@@ -32,6 +32,7 @@ from services.agent_service.capability_wiring import (
     resolve_leaf_image_profile,
     resolve_leaf_thinking_policy,
     resolve_leaf_tokenizer_model,
+    resolve_prompt_cache_settings,
 )
 from services.agent_service.leaf_agent import LeafAgentDeps
 from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
@@ -48,6 +49,7 @@ _RESILIENCE_CAPABILITY_NAMES: tuple[str, ...] = (
     "ReportRemainingBudget",
     "AnnounceCurrentTime",
     "LabelCrossModelHistory",
+    "WarnOnCacheBusts",
 )
 
 
@@ -139,6 +141,40 @@ class TestResolveLeafContextWindow:
 
     def test_blank_scenario_id_returns_none(self) -> None:
         assert resolve_leaf_context_window(_snapshot(), scenario_id="") is None
+
+
+class TestResolvePromptCacheSettings:
+    """ERR-05：提示缓存默认无条件开启，连接级 ``disable_prompt_cache`` 显式关闭。"""
+
+    def test_default_enables_cache(self) -> None:
+        assert resolve_prompt_cache_settings(_snapshot(), scenario_id="agent_research") == {"cache": True}
+
+    def test_unknown_route_still_enables_cache(self) -> None:
+        # 缓存开关不依赖窗口事实：路由缺失不猜窗口，但缓存默认仍生效。
+        assert resolve_prompt_cache_settings(_snapshot(routes=()), scenario_id="agent_research") == {"cache": True}
+
+    def test_connection_level_disable_turns_cache_off(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-1", "adapter_options": {"disable_prompt_cache": True}},)
+        )
+
+        assert resolve_prompt_cache_settings(snapshot, scenario_id="agent_research") == {}
+
+    def test_explicit_connection_selects_its_switch(self) -> None:
+        snapshot = _snapshot(
+            routes=(
+                {
+                    "scenario_id": "agent_research",
+                    "candidates": ({"connection_id": "conn-1"}, {"connection_id": "conn-2"}),
+                },
+            ),
+            connections=(
+                {"connection_id": "conn-1"},
+                {"connection_id": "conn-2", "adapter_options": {"disable_prompt_cache": True}},
+            ),
+        )
+
+        assert resolve_prompt_cache_settings(snapshot, scenario_id="agent_research", connection_id="conn-2") == {}
 
 
 class TestResolveLeafContextWindows:

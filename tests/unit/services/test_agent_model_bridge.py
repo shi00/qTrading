@@ -44,6 +44,7 @@ from pydantic_ai._parts_manager import ModelResponsePartsManager
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -296,6 +297,39 @@ class TestModelCallIdentity:
             )
         assert "call_identity" in str(excinfo.value)
 
+    def test_gateway_rejects_blank_cache_session_key(self):
+        with pytest.raises(ValueError) as excinfo:
+            GatewayModel(
+                _FakeExecutor(),
+                _binding(),
+                MagicMock(spec=ExecutionSnapshot),
+                tool_schema_version="v1",
+                call_identity=_CALL_IDENTITY,
+                cache_session_key="",
+            )
+        assert "cache_session_key" in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_gateway_propagates_cache_session_key(self):
+        """ERR-05：稳定会话键进入 ChatTurnRequest，不随回合序号变化。"""
+        executor = _FakeExecutor(_succeeded_outcome())
+        model = GatewayModel(
+            executor,
+            _binding(),
+            MagicMock(spec=ExecutionSnapshot),
+            tool_schema_version="v1",
+            call_identity=_CALL_IDENTITY,
+            cache_session_key="prompt_cache_session1",
+        )
+        history: list[ModelMessage] = [ModelRequest(parts=[UserPromptPart(content="hi")])]
+        await model.request(history, _settings(), _params())
+        await model.request(history, _settings(), _params())
+
+        assert [call["request"].cache_session_key for call in executor.calls] == [
+            "prompt_cache_session1",
+            "prompt_cache_session1",
+        ]
+
     @pytest.mark.asyncio
     async def test_replayed_step_reproduces_same_call_ids(self):
         """步骤重放（新实例从回合 0 重新推进）逐回合复得同一调用号。"""
@@ -399,6 +433,17 @@ class TestBuildChatTurnRequest:
         # 否则执行器闭包解析把它判为不合法来源并阻断正常工具后续轮
         assert request.messages[2].metadata == {}
         assert request.messages[3].metadata == {}
+
+    @pytest.mark.asyncio
+    async def test_cache_static_instructions_exclude_dynamic_parts(self):
+        """ERR-05：缓存键输入只取静态系统提示，动态 instruction part 不参与。"""
+        history = [
+            ModelRequest(parts=[SystemPromptPart(content="static sys"), UserPromptPart(content="hi")]),
+        ]
+        params = _params(instruction_parts=[InstructionPart(content="动态预算 10")])
+        request = build_chat_turn_request(history, _settings(), params, tool_schema_version="v1", model_call_id="mc-x")
+        assert request.instructions == ("static sys", "动态预算 10")
+        assert request.cache_static_instructions == ("static sys",)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

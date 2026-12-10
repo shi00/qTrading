@@ -25,7 +25,7 @@ import os
 import sys
 import hashlib
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from inspect import isawaitable
@@ -1243,10 +1243,20 @@ def _supports_prompt_cache_key(provider: str, api_base: str | None, adapter_opti
     return (urlparse(api_base).hostname or "").lower() == _OPENAI_DEFAULT_HOST
 
 
-def _prompt_cache_key_for(prefix: str, messages: list[dict]) -> str:
-    """生成非敏感缓存键（仅含哈希摘要，不含 prompt 正文；P1-1）。"""
-    payload = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+def _prompt_cache_key_for(prefix: str, *, instructions: Sequence[str], tools: Sequence[Mapping[str, Any]]) -> str:
+    """生成**跨回合稳定**的非敏感缓存键（ERR-05：仅会话键 + 静态指令/工具定义）。
+
+    不纳入 ``model_call_id``（每轮递增）与变长消息体（逐轮增长）——否则每轮
+    产生不同键，OpenAI 粘性路由缓存被逐轮击穿；``prefix`` 由装配侧按会话/叶
+    执行身份派生并已脱敏，正文不进入键（R9）。
+    """
+    payload = json.dumps(
+        {"prefix": prefix, "instructions": list(instructions), "tools": list(tools)},
+        ensure_ascii=False,
+        sort_keys=True,
+        default=str,
+    )
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
     return f"qtrading:{prefix}:{digest}"
 
 
@@ -2021,8 +2031,12 @@ class LiteLLMClient:
             request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
         # P1-1：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需显式
         # enable_prompt_cache_key）；键为非敏感哈希，杜绝未知参数导致 400/422。
+        # ERR-05：键只含场景前缀 + 静态 System Prompt（批量选股共用同一 System
+        # Prompt，命中缓存降本），不含逐请求变化的 user prompt。
         if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
-            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.scenario_id, messages)
+            request_params["prompt_cache_key"] = _prompt_cache_key_for(
+                request.scenario_id, instructions=(messages[0]["content"],), tools=()
+            )
         # P1-4：调用方提供流式回调时走真流（单并发选股分析不再 30~120s 黑盒等待）。
         # usage 由末块携带（stream_options）；`stream=True` 在消费函数显式传入。
         if on_chunk is not None:
@@ -2283,8 +2297,14 @@ class LiteLLMClient:
                     litellm_messages, chat_tools
                 )
         # P1-1：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
-        if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
-            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.model_call_id, litellm_messages)
+        # ERR-05：仅当装配侧提供跨回合稳定的会话键时才发送；键只含会话键 + 静态
+        # instructions + 工具定义，不含每轮递增的 model_call_id 与变长消息体。
+        if request.cache_session_key and _supports_prompt_cache_key(
+            provider, resolved_connection.api_base, resolved_connection.adapter_options
+        ):
+            request_params["prompt_cache_key"] = _prompt_cache_key_for(
+                request.cache_session_key, instructions=request.cache_static_instructions, tools=chat_tools
+            )
         thinking_summary_requested = False
         if request.thinking_policy is not None:
             effort = request.thinking_policy.get("effort")

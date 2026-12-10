@@ -721,6 +721,43 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
     assert timeout is not None and 0 < timeout <= 30
 
 
+def test_invoke_agent_carries_cache_setting_without_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ERR-05：缓存开关在无期限时同样生效（不得只在 `deadline is not None` 块内构造）。"""
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: list[dict[str, Any] | None] = []
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.append(kwargs.get("model_settings"))
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    assert (
+        asyncio.run(main_turn_model._invoke_agent(object(), request=_request(), base_model_settings={"cache": True}))
+        == "回答"
+    )
+    assert captured == [{"cache": True}]
+
+
+def test_invoke_agent_without_cache_setting_omits_model_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未注入基础设置且无期限 ⇒ 不传 model_settings（不为缺少事实伪造空配置）。"""
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: list[dict[str, Any] | None] = []
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.append(kwargs.get("model_settings"))
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    asyncio.run(main_turn_model._invoke_agent(object(), request=_request()))
+    assert captured == [None]
+
+
 def test_invoke_agent_rejects_plan_truncated_by_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     """K-U02/R21：主回合计划被期限收尾截断时不得当作完整 PLANNED 返回。"""
 
