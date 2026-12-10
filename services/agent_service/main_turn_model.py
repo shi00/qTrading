@@ -433,11 +433,6 @@ async def run_governed_turn(
             identity.execution_id,
         )
     deadline = _turn_deadline(route.total_timeout_seconds, identity.execution_id)
-    base_capabilities = build_main_turn_capabilities(
-        route.snapshot,
-        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
-        connection_id=effective_connection_id,
-    )
     binding: dict[str, Any] = {
         "scenario_id": AGENT_RESEARCH_SCENARIO_ID,
         "task_id": identity.node_id,
@@ -456,6 +451,14 @@ async def run_governed_turn(
         profile=model_profile_for_connection(route.snapshot, effective_connection_id),
         # 原生内部子请求（摘要压缩等）不带 timeout 时共享同一冻结绝对期限的剩余秒数。
         default_timeout_provider=lambda: _remaining_turn_timeout(deadline, identity.execution_id),
+    )
+    # ERR-11a：能力栈依赖已绑定模型（FileUnderstanding 需按模型 Profile 展开附件），
+    # 必须先建模型再建能力栈，不能拿不到模型就静默跳过。
+    base_capabilities = build_main_turn_capabilities(
+        route.snapshot,
+        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+        model=model,
+        connection_id=effective_connection_id,
     )
     conversation_out: list[Conversation] = []
     try:

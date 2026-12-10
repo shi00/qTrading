@@ -621,6 +621,9 @@ _MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
         "Thinking",
         "ToolGuardrail",
         "OutputGuardrail",
+        "FileUnderstanding",
+        "MainTurnResetCompactionBridge",
+        "InContextCompaction",
         "TieredCompaction",
         "ContextWindowGate",
     }
@@ -628,10 +631,12 @@ _MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
 
 
 def _main_turn_capabilities() -> tuple[Any, ...]:
+    from pydantic_ai.models.test import TestModel
+
     from services.agent_service.capability_wiring import build_main_turn_capabilities
     from services.agent_service.leaf_runtime import AGENT_RESEARCH_SCENARIO_ID
 
-    return build_main_turn_capabilities(_Route.snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID)
+    return build_main_turn_capabilities(_Route.snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, model=TestModel())
 
 
 def test_main_turn_capabilities_cover_full_stack() -> None:
@@ -674,6 +679,13 @@ async def test_governed_turn_wires_deadline_to_model_and_invoker() -> None:
     assert {
         type(capability).__name__ for capability in invoker.calls[0]["base_capabilities"]
     } >= _MAIN_TURN_CAPABILITY_NAMES
+    # ERR-11a：能力栈在模型之后构建，FileUnderstanding 拿到的是同一个已绑定模型。
+    from pydantic_ai.capabilities import FileUnderstanding
+
+    understanding = next(
+        capability for capability in invoker.calls[0]["base_capabilities"] if isinstance(capability, FileUnderstanding)
+    )
+    assert understanding.fallback_subagent_model is invoker.calls[0]["model"]
 
 
 def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatch) -> None:

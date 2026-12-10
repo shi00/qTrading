@@ -158,6 +158,7 @@ def build_main_turn_capabilities(
     snapshot: ExecutionSnapshot,
     *,
     scenario_id: str,
+    model: Any,
     connection_id: str | None = None,
 ) -> tuple[AbstractCapability[Any], ...]:
     """主回合（讨论/计划）能力栈：与叶同源的容错、护栏与守窗装配。
@@ -169,18 +170,20 @@ def build_main_turn_capabilities(
       最小化 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型历史标注）；
     - ``ConvertFiles``：逐请求把模型 Profile 不支持的栅格图片（含 HEIC/AVIF，经
       ``pillow-heif`` 解码）转成 JPEG/PNG 再外发，历史保留原图；
+    - ``FileUnderstanding``：按已绑定模型 Profile 把读不懂的二进制附件展开成描述
+      文本（ERR-11a：必须先建模型再建能力栈，不能拿不到模型就跳过）；
     - ``Thinking``：仅在冻结连接显式声明 ``thinking`` 档位时挂载；
     - C7 护栏：``ToolGuardrail``（工具参数不可见字符审查）+ ``OutputGuardrail``
       （成果文本清理）；
-    - 窗口已知时挂 ``WorkLog``（单回合内存日志）+ ``TieredCompaction`` +
-      ``ContextWindowGate``（取路由内最严窗口，输入另预留 ``OUTPUT_RESERVE_TOKENS``）；
-      压缩三级由便宜到昂贵：清工具结果 → 滑窗 → ``ResetCompaction`` 兜底清空历史并按
-      公告指回工作日志（ADR-0019）；窗口不可知时不挂，由调用方按既有 fail-closed
-      语义处理，不猜默认窗口（R21）。
+    - 窗口已知时挂 ``WorkLog``（单回合内存日志）+ 压缩分流（自动原因零模型重置 /
+      手动原因原生在上下文压缩，ERR-02）+ ``ContextWindowGate``（取路由内最严窗口，
+      输入另预留 ``OUTPUT_RESERVE_TOKENS``）；窗口不可知时不挂，由调用方按既有
+      fail-closed 语义处理，不猜默认窗口（R21）。
     """
 
     capabilities: list[AbstractCapability[Any]] = [
         ConvertFiles(),
+        FileUnderstanding(model),
         *build_agent_resilience_capabilities(wrap_up_before_timeout=False),
     ]
     thinking_policy = resolve_leaf_thinking_policy(snapshot, scenario_id=scenario_id, connection_id=connection_id)

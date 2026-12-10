@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from pydantic_ai.models.test import TestModel
 
 from core.agent_types import Mode
 from core.model_management_types import ExecutionSnapshot
@@ -539,7 +540,7 @@ class TestConvertFilesCapability:
     def test_main_turn_stack_includes_convert_files(self) -> None:
         from pydantic_ai_harness.convert_files import ConvertFiles
 
-        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
 
         assert sum(isinstance(capability, ConvertFiles) for capability in capabilities) == 1
 
@@ -658,7 +659,7 @@ class TestBuildMainTurnCapabilities:
         from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
         from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
-        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
 
         work_logs = [item for item in capabilities if isinstance(item, WorkLog)]
         assert len(work_logs) == 1
@@ -687,7 +688,9 @@ class TestBuildMainTurnCapabilities:
         from pydantic_ai_harness.compaction import InContextCompaction, ResetCompaction, TieredCompaction
         from pydantic_ai_harness.work_log import WorkLog
 
-        capabilities = build_main_turn_capabilities(_snapshot(connections=()), scenario_id="agent_research")
+        capabilities = build_main_turn_capabilities(
+            _snapshot(connections=()), scenario_id="agent_research", model=TestModel()
+        )
 
         assert not any(isinstance(item, WorkLog) for item in capabilities)
         assert not any(
@@ -698,11 +701,22 @@ class TestBuildMainTurnCapabilities:
     def test_known_window_attaches_compaction_dispatch(self) -> None:
         from pydantic_ai_harness.compaction import InContextCompaction, TieredCompaction
 
-        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
 
         assert sum(isinstance(item, MainTurnResetCompactionBridge) for item in capabilities) == 1
         assert sum(isinstance(item, InContextCompaction) for item in capabilities) == 1
         assert sum(isinstance(item, TieredCompaction) for item in capabilities) == 1
+
+    def test_file_understanding_uses_bound_model(self) -> None:
+        """ERR-11a：主回合能力栈按已绑定模型挂 FileUnderstanding（先建模型再建栈）。"""
+        from pydantic_ai.capabilities import FileUnderstanding
+
+        model = TestModel()
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=model)
+
+        understandings = [item for item in capabilities if isinstance(item, FileUnderstanding)]
+        assert len(understandings) == 1
+        assert understandings[0].fallback_subagent_model is model
 
 
 class TestMainTurnCompactionDispatch:
@@ -863,7 +877,7 @@ class TestBuildCompactionCapabilities:
         from pydantic_ai_harness.compaction import TieredCompaction
         from pydantic_ai_harness.work_log import WorkLog
 
-        built = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        built = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
         built_tiered = next(item for item in built if isinstance(item, TieredCompaction))
         work_log = next(item for item in built if isinstance(item, WorkLog))
 
