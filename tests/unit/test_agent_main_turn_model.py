@@ -460,6 +460,7 @@ def test_build_agent_constructs_native_agent_for_both_modes() -> None:
 
     discuss = _build_agent(TestModel(), request=_request(), plan_store=None, read_tools=None)
     assert isinstance(discuss, Agent)
+    assert getattr(discuss, "_max_tool_concurrency", None) == 4
     assert "AskUser" in _capability_names(discuss)
     plan = _build_agent(
         TestModel(),
@@ -468,6 +469,7 @@ def test_build_agent_constructs_native_agent_for_both_modes() -> None:
         read_tools=None,  # type: ignore[arg-type]
     )
     assert isinstance(plan, Agent)
+    assert getattr(plan, "_max_tool_concurrency", None) == 4
     assert {"AskUser", "Planning"} <= set(_capability_names(plan))
 
 

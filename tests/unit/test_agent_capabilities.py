@@ -31,7 +31,11 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
-from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
+from core.prompt_base import (
+    RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
+    RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    RESEARCH_SUMMARY_PROMPT_DEFAULT,
+)
 from services.agent_service.capabilities import (
     ContextWindowGate,
     OverflowCompactionBridge,
@@ -124,6 +128,20 @@ def test_summarizing_compaction_freezes_parameters() -> None:
     assert capability.tool_return_max_chars is None
     assert capability.incremental is True
     assert capability.preserve_first_user_message is True
+    # 摘要输出上限：max_tokens // 4（100 → 25），并注入投研增量合并指令。
+    assert capability.max_summary_tokens == 25
+    assert capability.incremental_instruction == RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION
+
+
+def test_summarizing_compaction_caps_summary_tokens_at_4096() -> None:
+    capability = build_summarizing_compaction(max_tokens=1_000_000, keep_messages=2)
+
+    assert capability.max_summary_tokens == 4096
+
+
+def test_summarizing_compaction_rejects_invalid_summary_budget() -> None:
+    with pytest.raises(ValueError, match="max_summary_tokens"):
+        build_summarizing_compaction(max_tokens=100, keep_messages=2, max_summary_tokens=0)
 
 
 def test_summarizing_compaction_uses_project_summary_assets() -> None:

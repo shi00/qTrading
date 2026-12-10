@@ -482,6 +482,13 @@ class TestRunLeafAgentSuccess:
 
         assert _fake_agent.instances[0].kwargs["output_type"] == build_leaf_output_type({"supports_tools": False})
 
+    async def test_leaf_agent_limits_tool_concurrency(self, _fake_agent: type[_FakeAgent]) -> None:
+        """T6：Agent 工具并发上限 4，防并行读库打满本地内置 PG 连接池。"""
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        assert _fake_agent.instances[0].kwargs["max_tool_concurrency"] == 4
+
     async def test_instructions_use_saved_role_prompt_default_plus_append(self, _fake_agent: type[_FakeAgent]) -> None:
         dao = _Dao()
 

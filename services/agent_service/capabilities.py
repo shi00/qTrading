@@ -45,7 +45,11 @@ from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.planning import PlanItem, Planning, PlanStore, TaskStatus
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode, PlanItemSnapshot, PlanProposal
-from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
+from core.prompt_base import (
+    RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
+    RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    RESEARCH_SUMMARY_PROMPT_DEFAULT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +322,8 @@ def build_summarizing_compaction(
     keep_messages: int,
     summary_prompt: str = RESEARCH_SUMMARY_PROMPT_DEFAULT,
     instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    incremental_instruction: str = RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
+    max_summary_tokens: int | None = None,
     summary_window_tokens: int | None = None,
     summary_output_reserve_tokens: int = 0,
     tokenizer_model: str | None = None,
@@ -368,6 +374,13 @@ def build_summarizing_compaction(
         raise ValueError("summary_prompt must contain a `{messages}` placeholder and no other replacement field")
     if not isinstance(instructions, str) or not instructions.strip():
         raise ValueError("instructions must be non-empty text")
+    if not isinstance(incremental_instruction, str) or not incremental_instruction.strip():
+        raise ValueError("incremental_instruction must be non-empty text")
+    if max_summary_tokens is None:
+        # 摘要输出上限：不超过窗口预算的 1/4，且硬顶 4096 防摘要自身膨胀（ERR-05 配套）。
+        max_summary_tokens = min(max(max_tokens // 4, 1), 4096)
+    elif isinstance(max_summary_tokens, bool) or not isinstance(max_summary_tokens, int) or max_summary_tokens < 1:
+        raise ValueError("max_summary_tokens must be a positive int or None")
     if not isinstance(supports_image_input, bool):
         raise ValueError("supports_image_input must be a bool")
     if summary_window_tokens is not None and (
@@ -395,9 +408,11 @@ def build_summarizing_compaction(
     return SummarizingCompaction(
         model=None,
         max_tokens=max_tokens,
+        max_summary_tokens=max_summary_tokens,
         keep_messages=keep_messages,
         summary_prompt=summary_prompt,
         instructions=instructions,
+        incremental_instruction=incremental_instruction,
         summarization_capabilities=cast(Any, summarization_capabilities),
         retries=0,
         tool_return_max_chars=None,

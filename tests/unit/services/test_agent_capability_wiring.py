@@ -328,6 +328,7 @@ class TestBuildLeafRequestCapabilities:
             "TieredCompaction",
             "ClampOversizedMessages",
             "CompactOnRequest",
+            "InContextCompaction",
             "ContextWindowGate",
             "OverflowCompactionBridge",
         } <= set(names)
@@ -908,6 +909,10 @@ class TestBuildCompactionCapabilities:
         on_request = next(item for item in capabilities if isinstance(item, CompactOnRequest))
         assert type(on_request.strategy).__name__ == "FallbackCompaction"
         assert sum(type(item).__name__ == "OverflowCompactionBridge" for item in capabilities) == 1
+        # ERR-02 叶侧复用：原生 InContextCompaction 先于兜底桥，context_overflow 由桥兜底。
+        names = [type(item).__name__ for item in capabilities]
+        assert names.count("InContextCompaction") == 1
+        assert names.index("InContextCompaction") < names.index("OverflowCompactionBridge")
 
     def test_main_turn_matches_builder_stack(self) -> None:
         from pydantic_ai_harness.compaction import TieredCompaction

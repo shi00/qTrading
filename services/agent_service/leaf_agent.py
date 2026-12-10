@@ -1422,6 +1422,8 @@ async def run_leaf_agent(
             instructions=_leaf_instructions(context, role_prompt),
             tools=tools,
             capabilities=capabilities,
+            # 多股并行读库时限制并发，避免打满本地内置 PG 异步连接池/拖卡桌面 UI。
+            max_tool_concurrency=4,
         )
         settings = _turn_model_settings()
         return await agent.run(

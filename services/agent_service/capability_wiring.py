@@ -802,6 +802,10 @@ def build_compaction_capabilities(
             ),
             ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
             CompactOnRequest(chain()),
+            # ERR-05/ERR-02：manual/threshold 等自动原因优先用会话自身模型读热缓存前缀
+            # 生成「摘要 + 逐字引用」；context_overflow 由 InContextCompaction 显式放行，
+            # 落到末尾 OverflowCompactionBridge 的摘要兜底。
+            InContextCompaction(),
             OverflowCompactionBridge(
                 keep_tokens=max(target_tokens // 8, 1),
                 keep_messages=summary_keep_messages,

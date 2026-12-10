@@ -207,6 +207,8 @@ def _build_agent(
         instructions=instructions,
         tools=tools,
         capabilities=capabilities,
+        # 与叶同口径的工具并发上限：防并行读库打满本地 PG 连接池/拖卡 UI。
+        max_tool_concurrency=4,
     )
 
 
