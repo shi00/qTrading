@@ -57,7 +57,7 @@ from core.model_management_types import (
     ExecutionSnapshot,
 )
 from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
-from services.agent_service.builtin_read_tools import DEFAULT_READ_CHARS
+from services.agent_service.builtin_read_tools import DEFAULT_READ_CHARS, MAX_READ_CHARS
 from services.agent_service.capabilities import (
     ContextWindowGate,
     OverflowCompactionBridge,
@@ -541,7 +541,11 @@ def _file_read_key(call: ToolCallPart) -> str | None:
             return None
         if isinstance(limit, bool) or not isinstance(limit, int):
             return None
-        return f"read_prepared_source:{source_id}:{offset}:{limit}"
+        # 与工具真实切片归一化保持一致（builtin_read_tools._pick_body_slice）：
+        # start=max(0, offset)、size=min(max(1, limit), MAX_READ_CHARS)。
+        start = max(0, offset)
+        size = min(max(1, limit), MAX_READ_CHARS)
+        return f"read_prepared_source:{source_id}:{start}:{size}"
 
     if call.tool_name in {"read_scoped_stock_overview", "read_scoped_financials", "read_scoped_news"}:
         ts_code = args.get("ts_code")

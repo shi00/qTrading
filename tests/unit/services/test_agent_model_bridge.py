@@ -596,14 +596,36 @@ class TestBuildChatTurnRequest:
     @pytest.mark.asyncio
     async def test_wrap_up_tool_or_output_keeps_only_output_tools(self):
         # 2.80 ``WrapUpAtLimits`` 在存在 output_tools 时下发的是
-        # ``ToolOrOutput(function_tools=[])``（限制函数工具、保留输出工具与直接文本输出），
-        # 而非字符串 "none"：只发 output_tools，且不下发 tool_choice（auto 语义）。
+        # ``ToolOrOutput(function_tools=[])``（限制函数工具、保留输出工具），
+        # 而非字符串 "none"。ToolOutput 下 ``allow_text_output=False``，框架语义为
+        # ``('required', output_tools)``：只发 output_tools 且强制必须调用其中之一，
+        # 否则模型回纯文本会被判无效输出、在额度耗尽时重试即 UsageLimitExceeded。
         params = _params(
             function_tools=[_tool("read_prepared_source")],
             output_tools=[_tool("submit_research_report")],
+            allow_text_output=False,
         )
         request = build_chat_turn_request(
             [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=[])),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["submit_research_report"]
+        assert request.tool_choice == "required"
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_tool_or_output_allows_direct_text_uses_auto(self):
+        # 允许直接文本输出时，框架语义为 ``('auto', tools)``：不下发 tool_choice（供应商默认 auto）。
+        params = _params(
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+            allow_text_output=True,
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="go")])],
             _settings(tool_choice=ToolOrOutput(function_tools=[])),
             params,
             tool_schema_version="v1",
@@ -648,13 +670,14 @@ class TestBuildChatTurnRequest:
 
     @pytest.mark.asyncio
     async def test_gateway_request_wrap_up_tool_or_output_sends_only_output_tools(self):
-        # 端到端（GatewayModel.request → 执行器）：真实收尾载荷只含输出工具且无 tool_choice。
+        # 端到端（GatewayModel.request → 执行器）：真实收尾载荷只含输出工具且强制调用之一。
         executor = _FakeExecutor(_succeeded_outcome())
         model = _gateway(executor)
         params = _params(
             output_mode="tool",
             function_tools=[_tool("read_prepared_source")],
             output_tools=[_tool("submit_research_report")],
+            allow_text_output=False,
         )
         await model.request(
             [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
@@ -663,7 +686,23 @@ class TestBuildChatTurnRequest:
         )
         sent = executor.calls[0]["request"]
         assert [tool.name for tool in sent.tools] == ["submit_research_report"]
-        assert sent.tool_choice is None
+        assert sent.tool_choice == "required"
+
+    @pytest.mark.asyncio
+    async def test_forced_tool_list_rejected_not_silently_weakened(self):
+        # ``list[str]``（必须调用其中之一）无法在本网关的字符串 tool_choice 上一对一表达：
+        # 显式拒绝，不静默降级为 auto（R21）。
+        params = _params(function_tools=[_tool("read_prepared_source")])
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [ModelRequest(parts=[UserPromptPart(content="go")])],
+                _settings(tool_choice=["read_prepared_source"]),
+                params,
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+        assert excinfo.value.code == "invalid_field"
+        assert excinfo.value.field_path == "$.settings.tool_choice"
 
     @pytest.mark.asyncio
     async def test_cache_retention_projected(self):

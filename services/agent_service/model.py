@@ -663,17 +663,28 @@ def build_chat_turn_request(
     frozen_params, tool_choice, cache_policy, thinking_policy = _project_settings(model_settings)
     if isinstance(tool_choice, ToolOrOutput):
         # 2.80 ``WrapUpAtLimits`` 收尾轮在存在 output_tools 时下发的是
-        # ``ToolOrOutput(function_tools=[...])``（限制函数工具、保留全部输出工具与直接
-        # 文本输出），不是字符串 "none"。按框架语义过滤函数工具、保留 output_tools，
-        # 且不下发 tool_choice（等价 auto）：否则供应商会禁止调用 output_tool（如
-        # submit_research_report），partial 抢救路径必然失败（ERR-01）。
+        # ``ToolOrOutput(function_tools=[...])``（限制函数工具、保留全部输出工具），
+        # 不是字符串 "none"。按框架 ``resolve_tool_choice`` 语义解析：
+        # 允许直接文本/图片输出 → ``('auto', tools)``（不下发 tool_choice）；
+        # 否则（典型 ``ToolOutput``，``allow_text_output=False``）→ ``('required', tools)``，
+        # 必须调用其中之一。若降级为 auto，模型回纯文本会被判无效输出而重试，
+        # 额度耗尽时重试抛 ``UsageLimitExceeded``，partial 抢救仍失败（ERR-01）。
         allowed_tool_names = set(tool_choice.function_tools)
         unknown_tool_names = allowed_tool_names - {tool.name for tool in function_tools}
         if unknown_tool_names:
             # 未知工具名不得静默丢弃（把「限制」伪装成「无限制」，R21）。
             raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
         effective_tools = (*(tool for tool in function_tools if tool.name in allowed_tool_names), *output_tools)
-        effective_tool_choice = None
+        allow_direct_output = bool(
+            model_request_parameters.allow_text_output or model_request_parameters.allow_image_output
+        )
+        if allow_direct_output:
+            effective_tool_choice = None
+        elif effective_tools:
+            effective_tool_choice = "required"
+        else:
+            # 不允许直接输出又无任何可用工具：协议无法满足，显式拒绝（不空缺省）。
+            raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
     elif isinstance(tool_choice, list):
         # 强制指定工具集合（必须调用其中之一）无法在本网关的字符串 tool_choice 上一对一
         # 表达；明确拒绝而非静默弱化为 auto（R21）。

@@ -826,6 +826,12 @@ class TestFileReadKey:
         )
         assert self._call("read_prepared_source", source_id="src-1") == "read_prepared_source:src-1:0:4000"
 
+    def test_read_prepared_source_key_matches_tool_clamping(self) -> None:
+        # 键必须与工具真实切片一致：offset=max(0,offset)、limit=min(max(1,limit), MAX_READ_CHARS)。
+        assert self._call("read_prepared_source", source_id="s", offset=-5) == "read_prepared_source:s:0:4000"
+        assert self._call("read_prepared_source", source_id="s", limit=0) == "read_prepared_source:s:0:1"
+        assert self._call("read_prepared_source", source_id="s", limit=20000) == "read_prepared_source:s:0:8000"
+
     @pytest.mark.parametrize(
         "tool_name",
         ["read_scoped_stock_overview", "read_scoped_financials", "read_scoped_news"],
