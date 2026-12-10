@@ -142,7 +142,7 @@ strict 新链，不与旧链（`num_retries=2`）共用；单测 patch 客户端
 构造 + 一次性关闭」。停机清理由 `app/bootstrap.py::bind_scheduling_cleanup` 把
 `aclose_strict_client_pool` 注册为非关键清理回调（失败降级，不阻断退出）；测试隔离经
 `reset_strict_client_pool()`（`AIService._reset_singleton`）丢弃实例而不关闭。
-**残留缺口（检视 F-11，尚未修复）**：`AIService.reload_config()` 重建 client、失效 Router
+**残留缺口（main @ f4b0707c4 基线现状，检视 F-11；修复跟踪 PR #2779）**：`AIService.reload_config()` 重建 client、失效 Router
 并清理 loop-local 信号量，但未同步重置或关闭 strict 池；凭据或端点轮换会换用新池键，旧键
 条目不再被使用，但仍占用连接资源，直至 LRU 淘汰或停机关闭。
 
@@ -154,8 +154,8 @@ strict 新链，不与旧链（`num_retries=2`）共用；单测 patch 客户端
 非流式调用形态（向后兼容）。内层适配器
 `services/ai_service/litellm_client.py::LiteLLMChatAdapter.invoke` 声明 keyword-only
 `on_chunk` 并原样交给 `LiteLLMClient.invoke_single_connection`：`on_chunk` 非空走
-`_consume_unified_single_stream` 真流，为空走非流式分支。**现状断点（检视 F-01，截至本
-补注 2026-12-10 尚未在 main 修复）**：生产组合根注册的包装类
+`_consume_unified_single_stream` 真流，为空走非流式分支。**现状断点（main @ f4b0707c4 基线
+现状，检视 F-01；修复跟踪 PR #2775）**：生产组合根注册的包装类
 `app/bootstrap.py::_LiteLLMChatAdapter.invoke` 未声明 `on_chunk`，`_accepts_on_chunk` 判为
 `False`，生产链路因此静默降级为非流式。修复契约为：组合根包装类必须与内层适配器同签名
 声明 keyword-only `on_chunk: Callable[[str, bool], None] | None = None` 并原样透传，任何包装
