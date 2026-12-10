@@ -1,6 +1,7 @@
 """Unit tests for StartupController — zero Flet mocks, pure business logic."""
 
 import asyncio
+from contextlib import suppress
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -994,3 +995,50 @@ class TestLitellmPreheat:
         ):
             await ctrl._preheat_litellm()
         assert ctrl.state == StartupState.LOADING
+
+
+class TestPreheatTaskRegistrationVisibility:
+    """F-06：READY 状态回调必须能看到新建的 preheat_task，应用层才能登记停机管控。"""
+
+    @pytest.mark.asyncio
+    async def test_preheat_task_exists_when_ready_callback_fires(self, state_recorder):
+        transitions, recorder = state_recorder
+        holder: dict = {}
+        observed: list = []
+
+        def on_state(state, context):
+            recorder(state, context)
+            if state is StartupState.READY:
+                observed.append(holder["ctrl"].preheat_task)
+
+        ctrl = StartupController(
+            cache_manager=AsyncMock(),
+            on_state_change=on_state,
+            on_show_toast=MagicMock(),
+            on_exit=MagicMock(),
+        )
+        holder["ctrl"] = ctrl
+        created: list[asyncio.Task] = []
+
+        def _fake_start_preheat(*_args) -> None:
+            task = asyncio.create_task(asyncio.sleep(10))
+            created.append(task)
+            ctrl._preheat_task = task
+
+        try:
+            with (
+                patch("app.startup_controller.initialize_services", new_callable=AsyncMock) as mock_init,
+                patch.object(StartupController, "_start_litellm_preheat", _fake_start_preheat),
+            ):
+                mock_init.return_value = {"success": True, "error": None, "detail": None}
+                await ctrl._init_services()
+
+            assert ctrl.state == StartupState.READY
+            assert created
+            # READY 回调触发时预热任务已创建，应用层状态回调才能登记它
+            assert observed == [created[0]]
+        finally:
+            for task in created:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task

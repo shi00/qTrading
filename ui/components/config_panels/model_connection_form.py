@@ -44,6 +44,7 @@ from ui.testing.anchor import anchored
 from ui.testing.e2e_ids import EIDS
 from ui.theme import AppColors, AppStyles
 from core.model_management_types import CHAT_THINKING_EFFORTS
+from ui.viewmodels import Message
 from ui.viewmodels.model_connections_view_model import (
     ADAPTER_GGUF_CHAT,
     ADAPTER_GGUF_SENTIMENT,
@@ -108,6 +109,27 @@ KEY_FX_TO_CNY = "model_connection_field_fx_to_cny"
 KEY_PRICE_SOURCE = "model_connection_field_price_source"
 KEY_BTN_IMPORT_PRICING = "model_connection_btn_import_pricing"
 KEY_CATALOG_LOADING = "model_connection_catalog_loading"
+
+
+# ---------------------------------------------------------------------------
+# 消息渲染（模块级纯函数，供设置页与引导向导共用）
+# ---------------------------------------------------------------------------
+
+
+def render_message(msg: Message | None) -> str:
+    """渲染 Message 为本地化文本（嵌套 ``*_key`` 参数先翻译后填入主模板）。
+
+    F-08：设置页与首次引导向导共用同一实现，避免向导路径因未解析
+    ``thinking_key`` / ``vision_key`` 等嵌套参数而出现占位符缺失。
+    """
+    if msg is None:
+        return ""
+    params = dict(msg.params)
+    for key in list(params):
+        if key.endswith("_key") and isinstance(params[key], str):
+            params[key[: -len("_key")]] = I18n.get(params[key])
+            del params[key]
+    return I18n.get(msg.key, **params)
 
 
 # ---------------------------------------------------------------------------

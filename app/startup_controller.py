@@ -211,8 +211,10 @@ class StartupController:
                     DataSanitizer.sanitize_error(e),
                     exc_info=True,
                 )
-            self._transition(StartupState.READY)
+            # F-06：预热任务先于 READY 状态回调创建，状态回调才能将其登记到
+            # ShutdownCoordinator（与 _auto_probe_task 在 transition 前赋值一致）。
             self._start_litellm_preheat()
+            self._transition(StartupState.READY)
             return
 
         error = result.get("error")

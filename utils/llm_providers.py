@@ -306,12 +306,16 @@ def resolve_catalog_model_id(provider_or_model: str, model: str | None = None) -
         resolve_catalog_model_id("qwen/qwen-max")      # "dashscope/qwen-max"
         resolve_catalog_model_id("qwen", "qwen-max")   # "dashscope/qwen-max"
 
-    判定顺序：
-    1. 前导段为项目 provider_id（qwen/zhipu/google…）→ 改为其 catalog key；
-    2. 前导段非 provider_id（如共享运行前缀 "openai"）→ 按模型品牌前缀消歧
-       （openai/qwen-max → dashscope/qwen-max、openai/glm-4.5 → zai/glm-4.5）；
-    3. 无斜杠的裸模型名 → 仅按品牌前缀补齐目录键（qwen-max → dashscope/qwen-max）；
-    4. 其余原样透传（deepseek/*、anthropic/*、openai/gpt-4o、无法判定的自定义模型）。
+    判定顺序（F-04：显式托管前缀优先，品牌消歧只在共享运行前缀下生效）：
+    1. 前导段为**非共享运行前缀**的项目 provider_id（qwen/zhipu/google/azure/deepseek…）
+       → 直接改为其 catalog key（qwen/qwen-max → dashscope/qwen-max）；
+    2. 仅当无前缀或前导段为共享运行前缀（``openai`` / ``custom``）且模型段不含嵌套
+       ``/`` 时 → 按模型品牌前缀消歧（openai/qwen-max → dashscope/qwen-max、
+       openai/glm-4.5 → zai/glm-4.5、裸 qwen-max → dashscope/qwen-max）；
+    3. 其余显式第三方原生托管前缀（``vertex_ai`` / ``bedrock`` / ``openrouter`` 等）
+       原样透传，绝不被品牌前缀改写（否则会篡改托管商，或把
+       ``openrouter/qwen/qwen-max`` 拼成非法双前缀 ``dashscope/qwen/qwen-max``）；
+    4. 其余原样透传（anthropic/*、openai/gpt-4o、无法判定的自定义模型）。
 
     纯函数、无 IO；重复调用幂等。
     """
@@ -326,17 +330,21 @@ def resolve_catalog_model_id(provider_or_model: str, model: str | None = None) -
         else:
             provider_token, model_token = "", text
 
-    if model_token:
+    # 1. 显式项目 provider_id（非共享运行前缀 openai/custom）优先走其目录键。
+    if provider_token and provider_token not in ("openai", "custom") and provider_token in LLM_PROVIDERS:
+        catalog_key = _resolve_catalog_key(provider_token)
+        return f"{catalog_key}/{model_token}" if model_token else catalog_key
+
+    # 2. 仅在无前缀或共享运行前缀（openai / custom）且模型段不含嵌套斜杠时按品牌消歧。
+    if model_token and "/" not in model_token and provider_token in ("", "openai", "custom"):
         brand_provider = _resolve_brand_provider_id(model_token)
         if brand_provider is not None:
             brand_catalog = _resolve_catalog_key(brand_provider)
-            if brand_catalog and brand_catalog != provider_token:
+            if brand_catalog:
                 return f"{brand_catalog}/{model_token}"
 
+    # 3. 其他显式第三方原生托管前缀（vertex_ai / bedrock / openrouter 等）原样透传。
     if provider_token:
-        if provider_token in LLM_PROVIDERS:
-            catalog_key = _resolve_catalog_key(provider_token)
-            return f"{catalog_key}/{model_token}" if model_token else catalog_key
         return f"{provider_token}/{model_token}" if model_token else provider_token
 
     return model_token
