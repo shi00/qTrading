@@ -1038,12 +1038,27 @@ def _assert_fixed_candidate_egress(litellm_model: str, bare_model: str, attempt_
         )
 
 
+# Anthropic 思考预算下限：``budget_tokens >= 1024`` 且 ``budget_tokens < max_tokens``。
+_ANTHROPIC_MIN_THINKING_BUDGET_TOKENS: Final[int] = 1024
+
+
+def _is_anthropic_family(model: str) -> bool:
+    """模型是否属于 Anthropic（Claude）家族。
+
+    ``bedrock/`` / ``vertex_ai/`` 同时托管非 Claude 模型，故托管前缀之后仍需
+    模型名证据，避免把其他供应商模型误判为 Anthropic。
+    """
+
+    lowered = model.lower()
+    return lowered.startswith(("anthropic/", "bedrock/", "vertex_ai/")) and "claude" in lowered
+
+
 def _supports_anthropic_thinking_summary(model: str) -> bool:
     """Anthropic 4.5+ 才接受显式 ``thinking.display="summarized"``（按模型名保守判定）。"""
 
-    lowered = model.lower()
-    if not lowered.startswith(("anthropic/", "bedrock/", "vertex_ai/")):
+    if not _is_anthropic_family(model):
         return False
+    lowered = model.lower()
     return any(
         token in lowered
         for token in (
@@ -1100,7 +1115,7 @@ def _thinking_summary_request(
         # 预算之外仍需给正文留出项目输出预留，避免 thinking 占满 max_tokens。
         effective_max_output = int(budget) + int(OUTPUT_RESERVE_TOKENS)
     available = effective_max_output - 1
-    if available < 1024:  # ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+    if available < _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS:
         return None
     return (
         {
@@ -2329,25 +2344,40 @@ class LiteLLMClient:
             effort = request.thinking_policy.get("effort")
             if isinstance(effort, str) and effort:
                 summary = request.thinking_policy.get("summary")
-                thinking_request = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
-                if summary is True and thinking_request is not None:
-                    # 显式请求可读摘要（仅受支持的 Anthropic 4.5+）；不发送私有载荷。
-                    thinking, effective_max_output = thinking_request
-                    request_params["thinking"] = thinking
-                    if request.max_output_tokens is None:
-                        # 连接未配置输出上限：按项目预留补齐 max_tokens，
-                        # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
-                        request_params["max_tokens"] = effective_max_output
-                    thinking_summary_requested = True
-                elif _check_reasoning_support(catalog_model):
-                    request_params["reasoning_effort"] = effort
-                    # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
-                    # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
-                    if summary is True and "claude" not in litellm_model.lower():
-                        # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
-                        # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
-                        # 事件；仅 `summary is True` 才置位（F-06 契约不变）。
+                if (
+                    _is_anthropic_family(litellm_model)
+                    and request.max_output_tokens is not None
+                    and request.max_output_tokens <= _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+                ):
+                    # F-14：Anthropic 硬约束 ``budget_tokens < max_tokens`` 且思考预算
+                    # 下限 1024；输出上限不足时 thinking 无法合法注入，而回落发送
+                    # reasoning_effort 会被 LiteLLM 展开为默认预算，同样触发 400/422。
+                    logger.debug(
+                        "[AIService] thinking skipped: Anthropic max_output_tokens=%s below thinking budget "
+                        "minimum (model=%s)",
+                        request.max_output_tokens,
+                        litellm_model,
+                    )
+                else:
+                    thinking_request = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
+                    if summary is True and thinking_request is not None:
+                        # 显式请求可读摘要（仅受支持的 Anthropic 4.5+）；不发送私有载荷。
+                        thinking, effective_max_output = thinking_request
+                        request_params["thinking"] = thinking
+                        if request.max_output_tokens is None:
+                            # 连接未配置输出上限：按项目预留补齐 max_tokens，
+                            # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
+                            request_params["max_tokens"] = effective_max_output
                         thinking_summary_requested = True
+                    elif _check_reasoning_support(catalog_model):
+                        request_params["reasoning_effort"] = effort
+                        # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
+                        # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
+                        if summary is True and "claude" not in litellm_model.lower():
+                            # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
+                            # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
+                            # 事件；仅 `summary is True` 才置位（F-06 契约不变）。
+                            thinking_summary_requested = True
         if stream:
             request_params["stream"] = True
             request_params["stream_options"] = {"include_usage": True}
