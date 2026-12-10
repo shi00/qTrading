@@ -5,6 +5,7 @@
 
 import json
 import logging
+import sys
 import threading
 from unittest.mock import patch
 
@@ -192,6 +193,27 @@ class TestClassifyErrorLLMContext:
             assert result.get("should_retry") is True
         except ImportError:
             pass
+
+
+class TestClassifyErrorLLMEventLoopGuard:
+    """F-05/R16：事件循环线程中 litellm 未加载完成时不得同步导入重库。"""
+
+    @pytest.mark.asyncio
+    async def test_event_loop_without_litellm_skips_import(self, monkeypatch):
+        import utils.error_classifier as ec
+
+        # R7：用 monkeypatch 隔离模块级全局标志与 sys.modules，测试结束自动恢复。
+        monkeypatch.setattr(ec, "_LITELLM_IMPORT_ATTEMPTED", False)
+        monkeypatch.setattr(ec, "_LITELLM_AVAILABLE", False)
+        monkeypatch.delitem(sys.modules, "litellm", raising=False)
+
+        result = ec.classify_error(TimeoutError("request timed out"), context="llm")
+
+        assert result["code"] == "timeout"
+        assert result["message_key"] == "llm_err_timeout"
+        assert result["should_retry"] is True
+        assert "litellm" not in sys.modules, "事件循环线程内不得触发 litellm 同步导入"
+        assert ec._LITELLM_IMPORT_ATTEMPTED is False, "被守卫拦截时不得置导入尝试标志"
 
 
 class TestClassifyErrorLiteLLMHighFrequencyExceptions:
