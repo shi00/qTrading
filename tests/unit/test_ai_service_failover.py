@@ -14,6 +14,7 @@ import httpx
 from core.errors import AIConfigError
 from services.ai_service import AIService, AIServiceUnavailableError
 from services.ai_service.litellm_client import LiteLLMClient
+from services.ai_service.output import StockAnalysisOutput
 from utils.llm_providers import AZURE_DEFAULT_API_VERSION
 
 pytestmark = pytest.mark.unit
@@ -307,6 +308,88 @@ class TestChatCompletionWithFailover:
         assert "may exceed context window" in caplog.text
         # 预检窗口必须按 primary 模型查取（检视 MINOR-5：跨供应商 primary 时不取主配置窗口）
         assert window_calls == ["deepseek/deepseek-v4-flash"]
+
+
+class TestRouterFailoverResponseSchema:
+    """S5-1：旧链云端补结构化输出契约（与统一链一致；不支持候选整体降级 json_object）。"""
+
+    @staticmethod
+    def _service_and_router(content: str = '{"score": 85, "recommendation": "buy"}') -> tuple[AIService, MagicMock]:
+        service = _cloud_ready_service()
+        router = MagicMock()
+        router.acompletion = AsyncMock(return_value=_ok_resp(content, model="deepseek/deepseek-v4-flash"))
+        return service, router
+
+    @pytest.mark.asyncio
+    async def test_schema_becomes_response_format_when_all_candidates_support(self):
+        """全部候选（primary + fallback）支持 structured outputs → response_format 为契约类。"""
+        service, router = self._service_and_router()
+        with (
+            _router_failover_env(service, router),
+            patch("services.ai_service._check_response_schema_support", return_value=True),
+        ):
+            await service._chat_completion_with_failover(
+                messages=[{"role": "user", "content": "test"}],
+                response_schema=StockAnalysisOutput,
+            )
+        assert router.acompletion.await_args.kwargs["response_format"] is StockAnalysisOutput
+
+    @pytest.mark.asyncio
+    async def test_unsupported_fallback_keeps_json_object(self):
+        """任一候选（fallback qwen）不支持 → 整体保持 json_object，避免 fallback 直接 400。"""
+        service, router = self._service_and_router()
+        with (
+            _router_failover_env(service, router),
+            patch(
+                "services.ai_service._check_response_schema_support",
+                side_effect=lambda model: "qwen" not in model,
+            ),
+        ):
+            await service._chat_completion_with_failover(
+                messages=[{"role": "user", "content": "test"}],
+                response_schema=StockAnalysisOutput,
+            )
+        assert router.acompletion.await_args.kwargs["response_format"] == {"type": "json_object"}
+
+    @pytest.mark.asyncio
+    async def test_primary_unsupported_keeps_json_object(self):
+        """primary 不支持 structured outputs → 保持 json_object（不支持即降级，不回归）。"""
+        service, router = self._service_and_router()
+        with (
+            _router_failover_env(service, router),
+            patch("services.ai_service._check_response_schema_support", return_value=False),
+        ):
+            await service._chat_completion_with_failover(
+                messages=[{"role": "user", "content": "test"}],
+                response_schema=StockAnalysisOutput,
+            )
+        assert router.acompletion.await_args.kwargs["response_format"] == {"type": "json_object"}
+
+    @pytest.mark.asyncio
+    async def test_no_schema_argument_keeps_json_object(self):
+        """未提供契约（既有调用面）→ json_object 路径零变化。"""
+        service, router = self._service_and_router()
+        with (
+            _router_failover_env(service, router),
+            patch("services.ai_service._check_response_schema_support", return_value=True),
+        ):
+            await service._chat_completion_with_failover(messages=[{"role": "user", "content": "test"}])
+        assert router.acompletion.await_args.kwargs["response_format"] == {"type": "json_object"}
+
+    @pytest.mark.asyncio
+    async def test_non_json_mode_never_carries_schema(self):
+        """json_mode=False：即使提供契约也不下传 response_format（纯文本语义不变）。"""
+        service, router = self._service_and_router("plain text")
+        with (
+            _router_failover_env(service, router),
+            patch("services.ai_service._check_response_schema_support", return_value=True),
+        ):
+            await service._chat_completion_with_failover(
+                messages=[{"role": "user", "content": "test"}],
+                json_mode=False,
+                response_schema=StockAnalysisOutput,
+            )
+        assert "response_format" not in router.acompletion.await_args.kwargs
 
 
 class TestRouterFailoverEntryGates:

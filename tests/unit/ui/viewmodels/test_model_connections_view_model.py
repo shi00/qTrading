@@ -3588,6 +3588,88 @@ class TestCapabilityValidation:
         assert "json_schema" not in connection["capabilities"]
         assert connection["capabilities"]["stream"]["support"] == "supported"
 
+    async def test_snapshot_failure_is_classified_and_releases_flag(self):
+        """get_snapshot 非取消异常：按分类提示返回 False，且在途标记复位、零外发。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        svc.get_snapshot.side_effect = ConnectionError("db down")
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "llm_err_network"
+        assert vm.state.capability_validating is False
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()
+
+    async def test_snapshot_cancellation_propagates(self):
+        """R2：准备阶段被取消必须向上传播（不得被除 CancelledError 的分支吞没）。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        vm = await self._saved_clean_vm(svc, _StubChatAdapter())
+        svc.get_snapshot.side_effect = asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion 取消类异常无参数可断言，块外已断言标记复位与零写回
+            await vm.validate_capabilities()
+
+        assert vm.state.capability_validating is False
+        svc.save_draft.assert_not_awaited()
+
+    async def test_stale_selection_missing_from_snapshot_is_unsupported(self):
+        """选中连接在最新快照中不存在：提示不支持，不写回、不探针。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        svc.get_snapshot.return_value = _snapshot(connections=())
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_unsupported"
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()
+
+    async def test_non_litellm_connection_is_unsupported(self):
+        """adapter_kind 非 litellm：能力探针不可用，提示不支持且不写回。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        svc.get_snapshot.return_value = _snapshot(connections=(_conn(adapter_kind="gguf_local"),))
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_unsupported"
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()
+
+    async def test_adapter_without_invoke_chat_is_unsupported(self):
+        """合成适配器缺少 invoke_chat：提示不支持，不写回。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": object()})
+        await vm.load()
+        vm.edit("c1")
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_unsupported"
+        assert vm.state.capability_validating is False
+        svc.save_draft.assert_not_awaited()
+
+    async def test_probe_cancellation_propagates(self):
+        """R2：探针被取消必须向上传播，且在途标记复位、不写回。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter(error=asyncio.CancelledError())
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion 取消类异常无参数可断言，块外已断言探针次数与零写回
+            await vm.validate_capabilities()
+
+        assert len(adapter.requests) == 1
+        assert vm.state.capability_validating is False
+        svc.save_draft.assert_not_awaited()
+
 
 class TestProviderParamsRejectionDetection:
     """F-13：降级探针触发条件的分类判定（参数拒绝 → True，其余失败 → False）。"""

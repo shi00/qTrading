@@ -22,7 +22,7 @@ from services.ai_service import (
     _get_model_context_window,
     _reset_token_estimator,
 )
-from services.ai_service.token_budget import count_tokens_with_basis
+from services.ai_service.token_budget import count_messages_tokens, count_tokens_with_basis
 
 pytestmark = pytest.mark.unit
 
@@ -83,7 +83,8 @@ class TestEstimateTokens:
         with patch("litellm.token_counter", return_value=42) as mock_tc:
             _reset_token_estimator()
             assert _estimate_tokens("你好世界", model="deepseek-chat") == 42
-        mock_tc.assert_called_once_with(model="deepseek-chat", text="你好世界")
+        # 目录归一（F-02）：裸名借品牌前缀补全为 litellm 官方 key 后再透传
+        mock_tc.assert_called_once_with(model="deepseek/deepseek-chat", text="你好世界")
 
     def test_fallback_on_token_counter_error_not_underestimate_cjk(self):
         """token_counter 抛异常时回退启发式，CJK 字符不得被低估（每字至少 1 token）。"""
@@ -291,6 +292,102 @@ class TestCountTokensWithBasis:
         assert bad_verified is False
         assert good_count == 13
         assert good_verified is True
+
+
+# ---------------------------------------------------------------------------
+# count_messages_tokens（P2-2：多轮 Agent 精确上下文预算）
+# ---------------------------------------------------------------------------
+class TestCountMessagesTokens:
+    MESSAGES = [
+        {"role": "system", "content": "你是一个股票分析助手"},
+        {"role": "user", "content": "分析平安银行 000001.SZ"},
+    ]
+    TOOLS = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_price",
+                "description": "get price",
+                "parameters": {"type": "object", "properties": {"code": {"type": "string"}}},
+            },
+        }
+    ]
+
+    def test_counts_messages_without_tools(self):
+        """不带 tools 时只透传 model/messages，计数结果如实返回。"""
+        with patch("litellm.token_counter", return_value=26) as mock_tc:
+            assert count_messages_tokens(self.MESSAGES, "openai/gpt-4o") == 26
+        mock_tc.assert_called_once_with(model="openai/gpt-4o", messages=self.MESSAGES)
+
+    def test_counts_messages_with_tools(self):
+        """带 tools 时透传 tools 定义，计数包含工具 schema 开销。"""
+        with patch("litellm.token_counter", return_value=56) as mock_tc:
+            assert count_messages_tokens(self.MESSAGES, "openai/gpt-4o", self.TOOLS) == 56
+        mock_tc.assert_called_once_with(model="openai/gpt-4o", messages=self.MESSAGES, tools=self.TOOLS)
+
+    def test_catalog_key_applied_for_messages(self):
+        """P0-3：消息计数查询键同样归一到 litellm 目录键（openai/qwen-max → dashscope/qwen-max）。"""
+        with patch("litellm.token_counter", return_value=9) as mock_tc:
+            assert count_messages_tokens(self.MESSAGES, "openai/qwen-max") == 9
+        mock_tc.assert_called_once_with(model="dashscope/qwen-max", messages=self.MESSAGES)
+
+    def test_missing_model_returns_none(self):
+        """无模型引用无法选 tokenizer，返回 None 而非伪装 0（R21）。"""
+        with patch("litellm.token_counter") as mock_tc:
+            assert count_messages_tokens(self.MESSAGES, None) is None
+            assert count_messages_tokens(self.MESSAGES, "   ") is None
+        mock_tc.assert_not_called()
+
+    def test_empty_or_missing_messages_returns_none(self):
+        """空/缺失消息无预算语义，返回 None 而非常量计数（R21）。"""
+        with patch("litellm.token_counter") as mock_tc:
+            assert count_messages_tokens([], "openai/gpt-4o") is None
+            assert count_messages_tokens(None, "openai/gpt-4o") is None
+        mock_tc.assert_not_called()
+
+    def test_counter_error_returns_none_and_cools_down(self):
+        """litellm 异常返回 None 并记录失败冷却；冷却内不再重复调用。"""
+        with patch("litellm.token_counter", side_effect=RuntimeError("offline")):
+            _reset_token_estimator()
+            assert count_messages_tokens(self.MESSAGES, "m") is None
+        assert "m" in token_budget._token_counter_failures
+        with patch("litellm.token_counter", return_value=10) as mock_tc:
+            assert count_messages_tokens(self.MESSAGES, "m") is None
+            mock_tc.assert_not_called()
+
+    def test_failure_recovers_after_cooldown(self, monkeypatch):
+        """冷却窗口过后自动重试，成功后清除失败记录。"""
+        monkeypatch.setattr(token_budget, "_TOKEN_COUNTER_RETRY_COOLDOWN_SECONDS", 0.0)
+        with patch("litellm.token_counter", side_effect=RuntimeError("offline")):
+            _reset_token_estimator()
+            assert count_messages_tokens(self.MESSAGES, "m") is None
+            assert "m" in token_budget._token_counter_failures
+        with patch("litellm.token_counter", return_value=12) as mock_tc:
+            assert count_messages_tokens(self.MESSAGES, "m") == 12
+        mock_tc.assert_called_once_with(model="m", messages=self.MESSAGES)
+        assert "m" not in token_budget._token_counter_failures
+
+    @pytest.mark.asyncio
+    async def test_event_loop_thread_without_litellm_returns_none(self, monkeypatch):
+        """P0-6：事件循环线程内且 litellm 未加载时直接返回 None，不冻结 UI、不触发 import。"""
+        import sys
+
+        monkeypatch.delitem(sys.modules, "litellm", raising=False)
+        _reset_token_estimator()
+        assert count_messages_tokens(self.MESSAGES, "openai/gpt-4o") is None
+        assert "litellm" not in sys.modules
+        assert token_budget._token_counter_failures == {}
+
+    @pytest.mark.asyncio
+    async def test_partially_initialized_litellm_returns_none(self, monkeypatch):
+        """P0-6：导入中的半初始化模块不得被判为可用（返回 None 且不写入失败冷却）。"""
+        import sys
+        import types
+
+        monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace())
+        _reset_token_estimator()
+        assert count_messages_tokens(self.MESSAGES, "openai/gpt-4o") is None
+        assert token_budget._token_counter_failures == {}
 
 
 # ---------------------------------------------------------------------------

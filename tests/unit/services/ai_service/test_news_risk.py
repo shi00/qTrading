@@ -379,6 +379,27 @@ class TestAnalyzeNewsRisk:
         assert kwargs["purpose"] == "news"
         assert kwargs["json_mode"] is True
         assert kwargs["local_max_tokens"] == 2048
+        # S5-1：本地分支不得携带结构化输出契约（GGUF 推理不接受 json_schema）
+        assert kwargs.get("response_schema") is None
+
+    async def test_cloud_call_carries_risk_output_schema(self, monkeypatch):
+        """S5-1：旧链云端补传 RiskOutput，与统一链 _execute_scenario_risk 行为一致。"""
+        monkeypatch.setattr(
+            "services.ai_service.ConfigHandler.get_llm_config", lambda: {"provider": "pw", "model": "md"}
+        )
+        svc = AIService.__new__(AIService)
+
+        async def chat(messages, **kwargs):
+            if kwargs.get("provider") == "local":
+                raise RuntimeError("local down")
+            return {**_valid_raw(), "model": "pw/md"}
+
+        svc._chat_completion = AsyncMock(side_effect=chat)
+        result = await _analyzer(svc).analyze_news_risk(_request())
+        assert result.analysis_status == "analyzed_with_events"
+        cloud_call = svc._chat_completion.await_args_list[-1]
+        assert cloud_call.kwargs["provider"] == "cloud"
+        assert cloud_call.kwargs["response_schema"] is RiskOutput
 
     async def test_local_fails_cloud_with_ack(self, monkeypatch):
         monkeypatch.setattr(

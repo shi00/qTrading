@@ -51,6 +51,7 @@ from core.model_management_types import (
 from services.ai_service.litellm_client import (
     LiteLLMChatAdapter,
     LiteLLMClient,
+    _prompt_cache_key_for,
     _thinking_summary_request,
 )
 from utils.egress_ack import bind_egress_ack_permit, verify_egress_ack_permit
@@ -136,9 +137,22 @@ def _messages() -> tuple[ChatMessage, ...]:
     )
 
 
+def _turn_messages(turn: int) -> tuple[ChatMessage, ...]:
+    """F-03：构造逐轮增长的多轮会话消息（turn=1 → 2 条，turn=2 → 4 条）。"""
+    messages = [
+        ChatMessage(role="system", content_parts=(TextContentPart(text="你是选股助手"),)),
+        ChatMessage(role="user", content_parts=(TextContentPart(text="查询贵州茅台"),)),
+    ]
+    for index in range(1, turn):
+        messages.append(ChatMessage(role="assistant", content_parts=(TextContentPart(text=f"第{index}轮回答"),)))
+        messages.append(ChatMessage(role="user", content_parts=(TextContentPart(text=f"第{index}轮追问"),)))
+    return tuple(messages)
+
+
 def _chat_request(
     messages: tuple[ChatMessage, ...] | None = None,
     *,
+    model_call_id: str = "mc-1",
     tools: tuple[FunctionToolSpec, ...] = (),
     output_tools: tuple[FunctionToolSpec, ...] = (),
     instructions: tuple[str, ...] = (),
@@ -152,7 +166,7 @@ def _chat_request(
     if deadline is None:
         deadline = asyncio.get_running_loop().time() + 60.0
     return ChatTurnRequest(
-        model_call_id="mc-1",
+        model_call_id=model_call_id,
         messages=messages if messages is not None else _messages(),
         instructions=instructions,
         tools=tools,
@@ -359,6 +373,9 @@ class TestInvokeChatConnectionNonStream:
             output_tokens=20,
         )
         assert result.transport_state == "ok"
+        # F-02：命中连接的非敏感计价上下文随响应返回（桥层成本回填依据）
+        assert result.provider == "openai"
+        assert result.connection_model == "gpt-4o-mini"
         result.ensure_valid()
 
     async def test_user_multi_text_parts_preserve_order(self):
@@ -827,6 +844,39 @@ class TestInvokeChatConnectionStream:
         assert result.text == "正文"
         summary = next(event for event in events if event.kind == "thinking_summary")
         assert summary.text_delta == "摘要"
+
+    async def test_reasoning_check_receives_catalog_model(self):
+        """F-04：能力查询按（连接原始 provider, 裸模型名）解析目录键，非共享运行前缀。
+
+        moonshot 的运行前缀是 ``openai``（litellm_model=``openai/kimi-...``），仅凭路由串
+        无法回溯 ``moonshot/...`` 目录键；thinking 能力判定必须拿到 catalog_model。
+        """
+        request = _chat_request(thinking_policy={"effort": "high"})
+        connection = _connection(
+            provider="moonshot",
+            model="kimi-k2-0905-preview",
+            api_base="https://api.moonshot.cn/v1",
+        )
+        with (
+            patch("services.ai_service.acompletion", AsyncMock(return_value=_nonstream_response(finish_reason="stop"))),
+            patch(
+                "services.ai_service.litellm_client._thinking_summary_request",
+                return_value=None,
+            ),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ) as mock_check,
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                connection,
+                request.deadline,
+                _attempt_context(),
+                stream=False,
+            )
+
+        mock_check.assert_called_once_with("moonshot/kimi-k2-0905-preview")
 
     async def test_anthropic_without_display_support_does_not_request_summary(self):
         """未覆盖 display=summarized 的 Claude 版本不得承诺 reasoning_content 摘要。"""
@@ -1419,7 +1469,46 @@ class TestPromptCachingBlocksP11:
             )
 
         key = acompletion.await_args.kwargs["prompt_cache_key"]
-        assert key.startswith("qtrading:mc-1:")
+        # F-03：键只由静态前缀派生，不得再把逐轮变化的 model_call_id 固化成前缀。
+        assert key.startswith("qtrading:agent_chat:")
+
+    async def test_prompt_cache_key_stable_across_turns(self):
+        """F-03：同会话同 instructions+tools、不同 model_call_id、messages 逐轮增长 → 键相等。"""
+
+        instructions = ("你是选股助手，只回答行情问题。",)
+        tools = (_tool_spec(),)
+        keys: list[str] = []
+        for turn, model_call_id in ((1, "mc-turn-1"), (2, "mc-turn-2")):
+            request = _chat_request(
+                _turn_messages(turn),
+                model_call_id=model_call_id,
+                instructions=instructions,
+                tools=tools,
+            )
+            acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+            with patch("services.ai_service.acompletion", acompletion):
+                await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                    request, _connection(), request.deadline, _attempt_context(), stream=False
+                )
+            keys.append(acompletion.await_args.kwargs["prompt_cache_key"])
+
+        assert keys[0] == keys[1]
+        assert keys[0].startswith("qtrading:agent_chat:")
+        # R9：键不得含会话/调用身份明文。
+        assert "sess-1" not in keys[0]
+        assert "mc-turn-1" not in keys[0]
+        assert "mc-turn-2" not in keys[0]
+
+    def test_prompt_cache_key_ignores_repeated_system_content(self):
+        """F-03：会话级 system 提示随历史重复出现时，键必须保持不变。"""
+
+        base = [
+            {"role": "system", "content": "你是选股助手"},
+            {"role": "user", "content": "查询贵州茅台"},
+        ]
+        repeated = [base[0], dict(base[0]), base[1]]
+
+        assert _prompt_cache_key_for("agent_chat", base) == _prompt_cache_key_for("agent_chat", repeated)
 
     async def test_non_official_provider_never_gets_prompt_cache_key(self):
         request = _chat_request()

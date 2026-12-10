@@ -1529,7 +1529,12 @@ class ScenarioExecutor:
                 # 取消（BaseException）不进入本分支，由外层取消边界收敛后原样传播（R2）。
                 try:
                     compatibility = self._compatibility.resolve_execution_params(
-                        {"adapter_kind": connection.adapter_kind, "adapter_options": dict(connection.adapter_options)}
+                        {
+                            "adapter_kind": connection.adapter_kind,
+                            "provider": connection.provider,
+                            "model": connection.model,
+                            "adapter_options": dict(connection.adapter_options),
+                        }
                     )
                     if not compatibility.compatible:
                         last_reason = f"incompatible: {compatibility.reason}"

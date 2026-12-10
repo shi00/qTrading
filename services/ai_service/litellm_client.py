@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import replace
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from urllib.parse import urlparse
@@ -53,6 +54,7 @@ from core.model_management_types import (
     FinishReason,
     ImageContentPart,
     InferenceRequest,
+    ModelOutputValidationError,
     ModelTurnProtocolError,
     NormalizedLLMUsage,
     ResolvedConnection,
@@ -109,6 +111,11 @@ litellm: Any = None
 acompletion: Any = None
 # 独立 import 重试哨兵：避免以 litellm=False 作哨兵与 `litellm is not None` 判空冲突。
 _litellm_import_attempted = False
+# F-11：import 是否已「结束」（成功或永久失败）。``_litellm_import_attempted`` 在
+# 导入开始即置 True，不能区分「导入中」与「已结束」：异步加载包装器的无锁快路径
+# 必须等导入真正结束后才可用，否则会把导入中误判为不可用、或失败后每次调用都
+# 重复抢 loop-local 锁。仅由 ``_ensure_litellm_loaded`` 的 finally 置 True。
+_litellm_import_finished = False
 
 # L4：litellm.Router 惰性加载全局。_litellm_router 缓存单例 Router 实例（跨请求复用
 # 内部的鲁棒性健康检查/重试/fallback 状态），_router_import_attempted 为构造哨兵，
@@ -138,6 +145,19 @@ def _resolve_effective_model(llm_config: dict, model_override: str | None) -> st
     provider = llm_config.get("provider", "")
     model_id = llm_config.get("model", "")
     return f"{provider}/{model_id}" if provider else model_id
+
+
+def _provider_from_routed_model(model: str | None) -> str | None:
+    """从 ``"<provider_id>/<model>"`` 形态提取 provider 段（F-02 计价上下文）。
+
+    failover 候选按 ``get_failover_config`` 约定为 ``<provider_id>/<model>``；裸模型名
+    或形态不完整返回 None（由品牌前缀回溯兜底），不做任何猜测。
+    """
+    if isinstance(model, str) and "/" in model:
+        provider, _, tail = model.partition("/")
+        if provider and tail:
+            return provider
+    return None
 
 
 async def _audit_egress_outcome(
@@ -307,8 +327,9 @@ async def _consume_unified_single_stream(
     - usage 取末块原始对象（供缓存折扣计价），缺失保持 None（R21 不填 0）；
     - 内容安全拒绝（``delta.refusal`` / ``finish_reason == content_filter``）提炼为
       ``AIContentRefusedError``（策略终态，Executor 据此禁止换候选绕过）；
-    - ``strict_json`` 下断流 / 超时原样重抛（截断 JSON 不得当有效），否则返回
-      已收到的 partial（与旧链非 JSON 路径行为一致）。
+    - ``strict_json`` 下断流 / 超时 / 流正常结束但缺 ``finish_reason``（截断流）一律
+      原样重抛或抛 ``ModelOutputValidationError``（R21：截断 JSON 不得当有效），否则
+      返回已收到的 partial（与旧链非 JSON 路径行为一致）。
     """
 
     import services.ai_service as _ai
@@ -320,6 +341,7 @@ async def _consume_unified_single_stream(
     refusal_parts: list[str] = []
     usage_object: Any = None
     finish_reason: str | None = None
+    actual_model: str | None = None
     content_buf: list[str] = []
     reasoning_buf: list[str] = []
     buffer_chars = 50
@@ -345,6 +367,11 @@ async def _consume_unified_single_stream(
                 usage_raw = getattr(chunk, "usage", None)
                 if usage_raw is not None:
                     usage_object = usage_raw
+                # 部分异步迭代器 / 代理流只在 chunk 上携带生效模型（容器无 .model），
+                # 逐块兜底采集，避免账本与计价丢掉 actual_model。
+                chunk_model = getattr(chunk, "model", None)
+                if isinstance(chunk_model, str) and chunk_model:
+                    actual_model = chunk_model
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue  # usage 终块（choices 为空）仅承载 usage
@@ -414,9 +441,20 @@ async def _consume_unified_single_stream(
             "(delta.refusal / finish_reason=content_filter).",
         )
 
+    # R21：流正常结束但没有终止标记 = 上游提前断流/代理截断，半截 JSON 不得当有效输出。
+    # 已收到的分片此前已 flush 给调用方（保留 exposure 语义，Executor 据此不重试/换候选）；
+    # 拒绝信号优先于截断判定（上面的 content_filter / refusal 分支先行）。
+    if strict_json and finish_reason is None:
+        logger.warning(
+            "[AIService] UnifiedChain | Stream ended without finish_reason after %d chars; "
+            "rejecting truncated output (strict JSON).",
+            sum(len(part) for part in content_parts),
+        )
+        raise ModelOutputValidationError("unified single stream ended without finish_reason")
+
     content = "".join(content_parts)
     reasoning = "".join(reasoning_parts)
-    return content, usage_object, getattr(response, "model", None), reasoning or None
+    return content, usage_object, actual_model or getattr(response, "model", None), reasoning or None
 
 
 def resolve_credential(credential_ref: str | None) -> str | None:
@@ -510,6 +548,9 @@ def _ensure_litellm_loaded() -> bool:
             _ai.DataSanitizer.sanitize_error(exc),
         )
         return False
+    finally:
+        # 成功 / 永久失败都在此收尾（F-11）：异步加载包装器据此走无锁快路径。
+        _ai._litellm_import_finished = True
 
 
 async def _ensure_litellm_loaded_async() -> bool:
@@ -525,12 +566,14 @@ async def _ensure_litellm_loaded_async() -> bool:
     _ai: Any = sys.modules["services.ai_service"]
     if _ai._ensure_litellm_loaded is not _ensure_litellm_loaded:
         return bool(_ai._ensure_litellm_loaded())
-    # 仅当导入已完成且可用时才走无锁快路径；``_litellm_import_attempted`` 在
-    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才置 True——若在此
-    # 直接返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
-    # auto_probe 会抛 not installed）。导入中必须进入 loop-local 锁等待首个完成。
-    if _ai._litellm_import_attempted and _ai.LITELLM_AVAILABLE:
-        return True
+    # 仅当导入已「结束」时才走无锁快路径（F-11）：``_litellm_import_attempted`` 在
+    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才确定——若在此直接
+    # 返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
+    # auto_probe 会抛 not installed）；导入成功但尚未结束时同样必须进锁等待。
+    # ``_litellm_import_finished`` 在 finally 置 True，失败（持久不可用）后每次
+    # 调用也直接返回缓存结果，不再重复抢 loop-local 锁。
+    if _ai._litellm_import_finished:
+        return bool(_ai.LITELLM_AVAILABLE)
 
     from utils.loop_local import get_loop_local
 
@@ -762,6 +805,8 @@ class _StrictClientPool:
         self._clients: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._in_use: dict[tuple[Any, ...], int] = {}
         self._close_tasks: set[asyncio.Task] = set()
+        # 配置热重载时仍在用的旧键（F-11）：release() 计数归零后关闭并移除。
+        self._stale_keys: set[tuple[Any, ...]] = set()
 
     def acquire(self, key: tuple[Any, ...], factory: Any) -> Any | None:
         client = self._clients.get(key)
@@ -772,6 +817,9 @@ class _StrictClientPool:
             self._clients[key] = client
         else:
             self._clients.move_to_end(key)
+        # 同键复用即视为该凭证重新启用：撤销热重载时留下的过期标记，避免后续
+        # release() 关掉仍被新在途请求持有的 client。
+        self._stale_keys.discard(key)
         self._in_use[key] = self._in_use.get(key, 0) + 1
         self._evict_overflow()
         return client
@@ -782,8 +830,27 @@ class _StrictClientPool:
             self._in_use[key] = remaining
             return
         self._in_use.pop(key, None)
+        if key in self._stale_keys:
+            # 热重载前发起、重载时仍在途的请求已全部结束：此刻关闭旧 client。
+            self._stale_keys.discard(key)
+            client = self._clients.pop(key, None)
+            if client is not None:
+                self._schedule_close(client)
+            return
         # 全部在用期间的临时超界在释放后收敛（否则峰值后长期超上界）。
         self._evict_overflow()
+
+    def invalidate_idle(self) -> None:
+        """配置热重载（F-11）：释放旧凭证连接，不打断在途请求。
+
+        空闲 client 立即调度关闭并移除池键（含明文旧密钥的键随对象释放）；
+        在用 client 仅标记过期，待 ``release()`` 计数归零后再关闭。调用方必须
+        处于运行中事件循环（关闭任务经 ``loop.create_task`` 调度）。
+        """
+        idle_keys = [key for key in self._clients if self._in_use.get(key, 0) == 0]
+        for key in idle_keys:
+            self._schedule_close(self._clients.pop(key))
+        self._stale_keys.update(key for key, count in self._in_use.items() if count > 0)
 
     def _evict_overflow(self) -> None:
         while len(self._clients) > self._maxsize:
@@ -805,6 +872,7 @@ class _StrictClientPool:
         clients = list(self._clients.values())
         self._clients.clear()
         self._in_use.clear()
+        self._stale_keys.clear()
         for client in clients:
             await _close_pooled_client(client, label="shutdown")
         if self._close_tasks:
@@ -823,6 +891,20 @@ def reset_strict_client_pool() -> None:
     from utils.loop_local import del_loop_local
 
     del_loop_local(_STRICT_CLIENT_POOL_KEY)
+
+
+def invalidate_strict_client_pool() -> bool:
+    """配置热重载：关闭空闲旧 client，在用 client 在 release 后关闭（F-11）。
+
+    仅调度关闭、不阻塞；空闲 client 的关闭任务由事件循环执行。无运行中事件循环
+    时不做任何事（无法安全 await 关闭，且不得只移除引用不关闭），返回 ``False``。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    _get_strict_client_pool().invalidate_idle()
+    return True
 
 
 async def aclose_strict_client_pool() -> None:
@@ -1243,11 +1325,31 @@ def _supports_prompt_cache_key(provider: str, api_base: str | None, adapter_opti
     return (urlparse(api_base).hostname or "").lower() == _OPENAI_DEFAULT_HOST
 
 
-def _prompt_cache_key_for(prefix: str, messages: list[dict]) -> str:
-    """生成非敏感缓存键（仅含哈希摘要，不含 prompt 正文；P1-1）。"""
-    payload = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
-    return f"qtrading:{prefix}:{digest}"
+def _prompt_cache_key_for(scope: str, messages: list[dict], tools: list[dict] | None = None) -> str:
+    """基于**共享静态前缀**生成稳定的非敏感缓存路由键（F-03，P1-1）。
+
+    仅 system 消息内容与工具定义参与摘要：批量选股的逐股 user prompt、聊天的
+    逐轮历史（user/assistant/tool 消息）不属于共享前缀，纳入后同一 System Prompt
+    会为每个请求生成唯一键，OpenAI 缓存路由 0% 复用（检视 F-03）。system 内容按
+    出现顺序去重（会话级 system 提示可能随历史逐轮重复出现，重复不得改变键）；
+    工具按序列化文本排序后摘要，工具列表顺序变化不影响键（路由稳定）。
+
+    ``scope`` 为调用方给定的稳定路由域（场景 id / 固定通道名），只允许非敏感
+    常量或哈希缩写；键本身只含摘要，不含 prompt 正文与会话明文（R9）。
+    """
+    system_contents = [
+        json.dumps(message.get("content"), ensure_ascii=False, sort_keys=True, default=str)
+        for message in messages
+        if message.get("role") == "system"
+    ]
+    static_payload: dict[str, Any] = {"system": list(dict.fromkeys(system_contents))}
+    if tools:
+        static_payload["tools"] = sorted(
+            json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str) for tool in tools
+        )
+    serialized = json.dumps(static_payload, ensure_ascii=False, sort_keys=True, default=str)
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:12]
+    return f"qtrading:{scope}:{digest}"
 
 
 def build_router_model_list(
@@ -1979,6 +2081,12 @@ class LiteLLMClient:
         api_version = prep.api_version
         api_key = prep.api_key
 
+        # F-04：能力查询键由「连接原始 provider + 裸模型名」解析（qwen/qwq-32b →
+        # dashscope/qwq-32b），而非仅凭拼好的路由前缀（openai/qwq-32b 无法回溯目录键）。
+        from utils.llm_providers import resolve_catalog_model_id
+
+        catalog_model = resolve_catalog_model_id(provider, resolved_connection.model)
+
         messages = [
             {"role": "system", "content": str(payload.get("system_prompt", _DEFAULT_INVOKE_SYSTEM_PROMPT))},
             {"role": "user", "content": str(payload.get("prompt", ""))},
@@ -2006,7 +2114,7 @@ class LiteLLMClient:
         # json_object，保持既有解析路径（不因 schema 不可用而失败）。
         if response_schema is not None:
             request_params["response_format"] = (
-                response_schema if _check_response_schema_support(litellm_model) else {"type": "json_object"}
+                response_schema if _check_response_schema_support(catalog_model) else {"type": "json_object"}
             )
         elif payload.get("json_mode"):
             request_params["response_format"] = {"type": "json_object"}
@@ -2015,12 +2123,14 @@ class LiteLLMClient:
         # 不接受该参数，保持白名单外零注入。
         if (
             _is_message_cache_provider(litellm_model)
-            and _check_prompt_caching_support(litellm_model)
+            and _check_prompt_caching_support(catalog_model)
             and _estimate_tokens(messages[0]["content"], litellm_model) >= _PROMPT_CACHE_MIN_TOKENS
         ):
             request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
-        # P1-1：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需显式
-        # enable_prompt_cache_key）；键为非敏感哈希，杜绝未知参数导致 400/422。
+        # P1-1 / F-03：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需
+        # 显式 enable_prompt_cache_key）；键只由共享静态前缀（system 消息）派生，
+        # 批量选股的逐股 user prompt 不参与——同场景同 System Prompt 的全部股票路由
+        # 到同一缓存分片。键为非敏感哈希，杜绝未知参数导致 400/422。
         if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
             request_params["prompt_cache_key"] = _prompt_cache_key_for(request.scenario_id, messages)
         # P1-4：调用方提供流式回调时走真流（单并发选股分析不再 30~120s 黑盒等待）。
@@ -2111,6 +2221,11 @@ class LiteLLMClient:
                         )
                     usage = normalize_litellm_usage(getattr(response, "usage", None))
                     actual_model = getattr(response, "model", None)
+                    # F-07：非流分支同样提取思考模型推理正文，保证流/非流 metadata 契约一致
+                    # （缺失不写键，R21 不用空串伪装）。
+                    reasoning_raw = getattr(message, "reasoning_content", None)
+                    if isinstance(reasoning_raw, str) and reasoning_raw:
+                        adapter_metadata["reasoning_content"] = reasoning_raw
         except asyncio.CancelledError:
             await _audit_egress_outcome(status="cancelled", error_category="cancelled", **audit_kwargs)
             raise  # R2: 必须传播
@@ -2229,6 +2344,12 @@ class LiteLLMClient:
         api_version = prep.api_version
         api_key = prep.api_key
 
+        # F-04：与 invoke_single_connection 同源——能力查询键按「连接原始 provider +
+        # 裸模型名」解析，不丢失 qwen/zhipu/minimax 等共享运行前缀下的目录键。
+        from utils.llm_providers import resolve_catalog_model_id
+
+        catalog_model = resolve_catalog_model_id(provider, resolved_connection.model)
+
         # 出口映射（§6.3）：instructions 前置 system，messages 保序。
         litellm_messages: list[dict] = [
             {"role": "system", "content": instruction} for instruction in request.instructions
@@ -2275,16 +2396,21 @@ class LiteLLMClient:
             if (
                 request.cache_policy.get("messages", True) is not False
                 and _is_message_cache_provider(litellm_model)
-                and _check_prompt_caching_support(litellm_model)
+                and _check_prompt_caching_support(catalog_model)
             ):
                 # P1-1：system + 多轮负索引 + 工具定义断点（上限 4），充分利用
                 # AnthropicCacheControlHook 的多断点能力。
                 request_params["cache_control_injection_points"] = _build_cache_injection_points(
                     litellm_messages, chat_tools
                 )
-        # P1-1：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
+        # P1-1 / F-03：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
+        # F-03：不得使用 ``request.model_call_id``（含逐轮 turn_index，每轮新值）或
+        # ``attempt_context.owner_session_id``（scenario_executor 每请求 uuid4 生成的
+        # F23 fencing 身份，非会话身份）作前缀——二者都会让同一 Agent 会话的第 1~N 轮
+        # 产出互不相同的键，破坏跨轮复用。此处只用稳定静态前缀（instructions 转成的
+        # system 消息 + 工具定义）：同一会话各轮 messages 只增长非 system 历史，键保持不变。
         if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
-            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.model_call_id, litellm_messages)
+            request_params["prompt_cache_key"] = _prompt_cache_key_for("agent_chat", litellm_messages, chat_tools)
         thinking_summary_requested = False
         if request.thinking_policy is not None:
             effort = request.thinking_policy.get("effort")
@@ -2300,7 +2426,7 @@ class LiteLLMClient:
                         # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
                         request_params["max_tokens"] = effective_max_output
                     thinking_summary_requested = True
-                elif _check_reasoning_support(litellm_model):
+                elif _check_reasoning_support(catalog_model):
                     request_params["reasoning_effort"] = effort
                     # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
                     # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
@@ -2356,7 +2482,14 @@ class LiteLLMClient:
             raise
 
         await _audit_egress_outcome(status="sent", **audit_kwargs)
-        return chat_response
+        # F-02：回填命中连接的非敏感计价上下文——供应商常返回裸模型名
+        # （DeepSeek 官方 API 的 deepseek-chat），桥层据此还原 litellm 目录键并
+        # 回填 usage.cost（X-1 成本熔断）。provider/model 均为非敏感标识（R9）。
+        return replace(
+            chat_response,
+            provider=provider or None,
+            connection_model=resolved_connection.model or None,
+        )
 
     async def _consume_chat_stream(
         self,
@@ -2772,6 +2905,7 @@ class LiteLLMClient:
         json_mode: bool = True,
         on_chunk=None,
         purpose: str = "analysis",
+        response_schema: type[BaseModel] | None = None,
     ) -> dict:
         """
         L4: 基于 litellm.Router 的带多供应商 fallback 的云端分析
@@ -2794,6 +2928,9 @@ class LiteLLMClient:
             json_mode: 是否启用 JSON 模式
             on_chunk: 流式回调
             purpose: 云端出口类别（SEC-01/SEC-03 审计用，默认 "analysis"）
+            response_schema: pydantic 输出契约（S5-1，可选）。json_mode 下且全部候选
+                模型均 supports_response_schema 时作为 response_format 下传；否则
+                保持既有 {"type": "json_object"}（不可判定/不支持即降级，不回归）。
 
         Returns:
             dict: 解析后的响应
@@ -2885,6 +3022,18 @@ class LiteLLMClient:
             }
             if json_mode:
                 router_params["response_format"] = {"type": "json_object"}
+            # P1-3 Phase 2（S5-1）：调用方提供 pydantic 输出契约、且本次全部候选模型
+            # 均支持 structured outputs 时，以契约替换 json_object 兜底（构造方式与
+            # 统一链 invoke_single_connection 同源：litellm 内部转为 json_schema 交给
+            # 供应商侧保证合规）。任一候选不支持则整体保持 json_object——Router 是
+            # 单请求多候选黑盒，无法逐候选差异化下参，向不支持 strict schema 的
+            # fallback 强塞契约会直接 400（旧链不允许该回归）。
+            if json_mode and response_schema is not None:
+                # 仅接受字符串候选（配置里的 llm_failover_models 可能含非字符串脏值，
+                # 能力探测不接受非模型 id）。
+                candidates = [m for m in (primary, *fallbacks) if isinstance(m, str) and m]
+                if all(_ai._check_response_schema_support(m) for m in candidates):
+                    router_params["response_format"] = response_schema
 
             # M17：真流收尾预算（绝对单调截止值），与请求超时同源；预算耗尽时
             # `_close_chat_stream` 取最短宽限。
@@ -2932,6 +3081,9 @@ class LiteLLMClient:
                             result["usage"]["prompt_tokens"],
                             result["usage"]["completion_tokens"],
                             usage_object=response.usage,
+                            # F-02：Router 返回裸模型名（如 deepseek-chat）时借
+                            # primary 的 provider 段补全计价目录键。
+                            provider=_provider_from_routed_model(primary),
                         )
 
                 # SEC-03（D8-04）：按真实结局记录。实际生效模型与 primary 不一致
@@ -3182,6 +3334,9 @@ class LiteLLMClient:
                 usage.get("prompt_tokens", 0),
                 usage.get("completion_tokens", 0),
                 usage_object=usage_object,
+                # F-02：流式 chunk 的 model 常为裸名（deepseek-chat），借 primary 的
+                # provider 段补全目录键，避免成本恒 None。
+                provider=_provider_from_routed_model(primary),
             )
         return result
 

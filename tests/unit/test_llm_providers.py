@@ -728,13 +728,52 @@ class TestResolveCatalogModelId:
         assert llm_providers.resolve_catalog_model_id("azure/my-deployment") == "azure/my-deployment"
         assert llm_providers.resolve_catalog_model_id("custom/mystery-xyz") == "custom/mystery-xyz"
 
+    def test_explicit_third_party_host_prefixes_pass_through(self):
+        """F-04：vertex_ai / bedrock / openrouter 不在 LLM_PROVIDERS，属显式原生托管前缀，
+        不得被品牌前缀改写（改写即丢弃或篡改托管商）。"""
+        assert llm_providers.resolve_catalog_model_id("vertex_ai/gemini-2.5-pro") == "vertex_ai/gemini-2.5-pro"
+        assert llm_providers.resolve_catalog_model_id("openrouter/qwen-max") == "openrouter/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("bedrock/qwen-max") == "bedrock/qwen-max"
+
+    def test_no_double_prefix_for_nested_model_path(self):
+        """F-04：模型段含嵌套 ``/`` 时不得再拼目录键（禁止 ``dashscope/qwen/qwen-max``）。"""
+        assert llm_providers.resolve_catalog_model_id("openrouter/qwen/qwen-max") == "openrouter/qwen/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("openrouter", "qwen/qwen-max") == "openrouter/qwen/qwen-max"
+
+    def test_azure_deployment_name_not_hijacked_by_brand(self):
+        """F-04：Azure 自定义部署名即使以品牌词开头也不得判成 Google/Gemini。"""
+        assert llm_providers.resolve_catalog_model_id("azure/gemini-deploy") == "azure/gemini-deploy"
+        assert llm_providers.resolve_catalog_model_id("azure", "gemini-deploy") == "azure/gemini-deploy"
+
+    def test_two_arg_form_uses_project_provider_catalog_key(self):
+        """F-04 次生问题：连接原始 provider 已知时按项目 provider 精确回溯目录键。"""
+        assert llm_providers.resolve_catalog_model_id("qwen", "qwq-32b") == "dashscope/qwq-32b"
+        assert llm_providers.resolve_catalog_model_id("deepseek", "deepseek-chat") == "deepseek/deepseek-chat"
+        assert llm_providers.resolve_catalog_model_id("zhipu", "glm-4.5") == "zai/glm-4.5"
+
+    def test_bare_deepseek_model_stable_across_f02(self):
+        """裸 deepseek 模型：F-02 为品牌表补 deepseek 项后升级为 ``deepseek/deepseek-chat``，
+        两种结果都不得被篡改前缀，且重复解析幂等。"""
+        result = llm_providers.resolve_catalog_model_id("deepseek-chat")
+        assert result in {"deepseek-chat", "deepseek/deepseek-chat"}
+        assert llm_providers.resolve_catalog_model_id(result) == result
+
     def test_empty_input(self):
         assert llm_providers.resolve_catalog_model_id("") == ""
         assert llm_providers.resolve_catalog_model_id("   ") == ""
         assert llm_providers.resolve_catalog_model_id("qwen", "") == "dashscope"
 
     def test_idempotent(self):
-        for value in ("qwen/qwen-max", "openai/qwen-max", "google/gemini-2.5-pro", "openai/gpt-4o"):
+        for value in (
+            "qwen/qwen-max",
+            "openai/qwen-max",
+            "google/gemini-2.5-pro",
+            "openai/gpt-4o",
+            "dashscope/qwq-32b",
+            "vertex_ai/gemini-2.5-pro",
+            "openrouter/qwen/qwen-max",
+            "azure/gemini-deploy",
+        ):
             once = llm_providers.resolve_catalog_model_id(value)
             assert llm_providers.resolve_catalog_model_id(once) == once
 

@@ -6,6 +6,7 @@
 """
 
 from datetime import date
+import sys
 from typing import cast
 from unittest.mock import patch
 
@@ -50,15 +51,104 @@ def test_known_model_with_provider_prefix():
 
 
 def test_known_model_bare_id():
-    """裸官方 model id 走同一路径（litellm 逐级剥前缀匹配）。"""
+    """裸官方 model id 经品牌前缀补齐目录键（F-02：deepseek-chat → deepseek/deepseek-chat）。
+
+    供应商（DeepSeek 官方 API）返回裸模型名；litellm ``cost_per_token`` 对裸名先
+    判定厂商即抛 ``BadRequestError``，故必须归一为官方目录键再计价。
+    """
     with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
         cost = cast(float, estimate_cost("deepseek-chat", 500_000, 250_000))
     mock_cost.assert_called_once_with(
-        "deepseek-chat",
+        "deepseek/deepseek-chat",
         prompt_tokens=500_000,
         completion_tokens=250_000,
     )
     assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+
+
+def test_bare_model_completed_by_provider_context():
+    """F-02：裸模型名借连接 provider 上下文补全目录键后计价。"""
+    cases = (
+        ("deepseek-chat", "deepseek", "deepseek/deepseek-chat"),
+        ("qwen-plus", "qwen", "dashscope/qwen-plus"),
+        ("glm-4.5", "zhipu", "zai/glm-4.5"),
+    )
+    for model, provider, expected in cases:
+        with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
+            cost = cast(float, estimate_cost_usd(model, 1000, 500, provider=provider))
+        mock_cost.assert_called_once_with(
+            expected,
+            prompt_tokens=1000,
+            completion_tokens=500,
+        )
+        assert cost == pytest.approx(0.00003)
+
+
+def test_explicit_model_prefix_wins_over_provider_context():
+    """F-02：模型自带 ``/`` 时尊重显式前缀，不被连接 provider 改写。"""
+    with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
+        estimate_cost_usd("openai/gpt-4o", 100, 50, provider="qwen")
+    mock_cost.assert_called_once_with(
+        "openai/gpt-4o",
+        prompt_tokens=100,
+        completion_tokens=50,
+    )
+
+
+def test_custom_provider_does_not_prefix_model():
+    """F-02：custom（自由文本）/azure（部署制）无 litellm 目录，不拼 provider 前缀。"""
+    for provider in ("custom", "azure"):
+        with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
+            estimate_cost_usd("gpt-4o", 100, 50, provider=provider)
+        mock_cost.assert_called_once_with(
+            "gpt-4o",
+            prompt_tokens=100,
+            completion_tokens=50,
+        )
+
+
+def _assert_positive(cost: float | None) -> None:
+    """真实计价断言：可计价且为正数（None 即不可计价，F-02 回归）。"""
+    assert cost is not None
+    assert cost > 0
+
+
+@pytest.fixture()
+def real_litellm():
+    """临时还原真实 litellm 模块（conftest 全局以 MagicMock 替换 sys.modules）。
+
+    真实价格表用例不得被全局 mock 短路（否则 ``cost_per_token`` 返回值不可解包），
+    测试后恢复 mock，避免污染其余用例。
+    """
+    import importlib
+
+    mocked = sys.modules.get("litellm")
+    sys.modules.pop("litellm", None)
+    try:
+        yield importlib.import_module("litellm")
+    finally:
+        if mocked is not None:
+            sys.modules["litellm"] = mocked
+
+
+class TestRealPricingForBareModelNames:
+    """F-02：不 mock ``cost_per_token``，以 litellm 真实价格表验证裸名可计价。
+
+    覆盖默认首选供应商 DeepSeek（``deepseek-chat`` / ``deepseek-reasoner``）与
+    共享运行前缀（OpenAI 兼容端点）返回裸名的 qwen / zhipu 模型。
+    """
+
+    def test_deepseek_bare_names_priced_positive(self, real_litellm):
+        _assert_positive(estimate_cost_usd("deepseek-chat", 1000, 500))
+        _assert_positive(estimate_cost_usd("deepseek-reasoner", 1000, 500))
+
+    def test_provider_context_bare_names_priced_positive(self, real_litellm):
+        _assert_positive(estimate_cost_usd("qwen-plus", 1000, 500, provider="qwen"))
+        _assert_positive(estimate_cost_usd("glm-4.5", 1000, 500, provider="zhipu"))
+
+    def test_legacy_estimate_cost_bare_name_priced_positive(self, real_litellm):
+        """旧链 ``_router_failover`` 同病：裸 actual_model 经 ``estimate_cost`` 可计价。"""
+        _assert_positive(estimate_cost("deepseek-chat", 1000, 500))
 
 
 def test_catalog_prefix_mapped_for_pricing():

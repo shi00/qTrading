@@ -26,6 +26,7 @@ from services.ai_service import (
     validate_ai_analysis_response,
 )
 from services.ai_service.news_risk import RiskOutput
+from services.ai_service.output import StockAnalysisOutput
 from services.ai_service.scenario_executor import ScenarioOutput
 from utils.logger import JSONFormatter
 from utils.sanitizers import DataSanitizer
@@ -214,6 +215,7 @@ class TestLiteLLMLazyLoading:
         import services.ai_service as ai_service
 
         monkeypatch.setattr(ai_service, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai_service, "_litellm_import_finished", False)
         monkeypatch.setattr(ai_service, "litellm", None)
         monkeypatch.setattr(ai_service, "acompletion", None)
         monkeypatch.setattr(ai_service, "LITELLM_AVAILABLE", False)
@@ -222,6 +224,8 @@ class TestLiteLLMLazyLoading:
             assert ai_service._ensure_litellm_loaded() is False
         assert ai_service.litellm is None
         assert ai_service.LITELLM_AVAILABLE is False
+        # F-11：失败同样在 finally 收尾，异步加载快路径据此不再重复抢锁。
+        assert ai_service._litellm_import_finished is True
 
     def test_check_reasoning_support_fallback_when_not_loaded(self, monkeypatch):
         import builtins
@@ -1507,6 +1511,41 @@ class TestAIServiceReloadConfig:
             await svc.reload_config()
         assert svc._local_model_loaded is False
 
+    @pytest.mark.asyncio
+    @patch("services.ai_service.ConfigHandler")
+    async def test_reload_invalidates_idle_strict_clients(self, mock_ch):
+        """F-11：热重载后空闲旧凭证 client 被关闭并从池键移除。"""
+        from services.ai_service import litellm_client as litellm_client_module
+
+        mock_ch.get_llm_config.return_value = {
+            "api_key": "key",
+            "provider": "deepseek",
+            "base_url": "http://api.test.com",
+        }
+        mock_ch.get_setting.return_value = False
+        svc = AIService()
+
+        pool = litellm_client_module._get_strict_client_pool()
+        closed: list[str] = []
+
+        def _factory() -> MagicMock:
+            fake = MagicMock()
+
+            async def _close() -> None:
+                closed.append("old-key")
+
+            fake.close = _close
+            return fake
+
+        pool.acquire(("old-key",), _factory)
+        pool.release(("old-key",))
+
+        await svc.reload_config()
+
+        assert ("old-key",) not in pool._clients
+        await pool.aclose_all()
+        assert closed == ["old-key"]
+
 
 class TestAIServiceCleanupPromptDumps:
     @patch("services.ai_service.ConfigHandler")
@@ -2083,6 +2122,53 @@ class TestUniversalRulesSeparateSystemMessage:
         user_msgs = [m for m in messages if m["role"] == "user"]
         assert len(user_msgs) == 1
         assert "<user_custom_instructions>" not in user_msgs[0]["content"]
+
+
+class TestLegacyChainStructuredOutputSchema:
+    """S5-1：旧链云端调用补传结构化输出契约（Phase 2 遗漏，与统一链行为一致）。"""
+
+    @pytest.mark.asyncio
+    @patch("utils.config_handler.ConfigHandler.is_ai_local_only_mode", return_value=False)
+    @patch("services.ai_service.ConfigHandler")
+    async def test_legacy_stock_analysis_passes_schema(self, mock_ch, _mock_local_only):
+        mock_ch.get_ai_provider.return_value = "cloud"
+        mock_ch.get_llm_config.return_value = {
+            "api_key": "key",
+            "provider": "deepseek",
+            "base_url": "http://api.test.com",
+        }
+        mock_ch.get_ai_model.return_value = "deepseek-v4-flash"
+        mock_ch.get_ai_api_key.return_value = "key"
+        mock_ch.get_ai_base_url.return_value = "http://api.test.com"
+        mock_ch.get_setting.return_value = False
+        mock_ch.get_ai_system_prompt.return_value = "You are an analyst."
+        svc = AIService()
+        svc._chat_completion_with_failover = AsyncMock(
+            return_value={
+                "conclusion_label": "strong_buy",
+                "score": 80,
+                "confidence": 70,
+                "uncertainty_factors": [],
+                "thinking": "思考",
+                "summary": "买入",
+            }
+        )
+
+        async def fake_resolve():
+            return None
+
+        with (
+            patch("services.ai_service.stock_analysis._resolve_stock_analysis_dispatch", new=fake_resolve),
+            patch("core.prompt_base.get_base_prompt", return_value="Strategy prompt"),
+        ):
+            await svc.analyze_stock(
+                stock_info={"ts_code": "000001.SZ", "name": "test"},
+                tech_info={},
+                news_list=[],
+            )
+        kwargs = svc._chat_completion_with_failover.await_args.kwargs
+        assert kwargs["response_schema"] is StockAnalysisOutput
+        assert kwargs["json_mode"] is True
 
 
 class TestAIServiceAnalyzeStockCloudNotAvailable:
@@ -4240,7 +4326,7 @@ class TestAIServiceResponseSchema:
         assert log_args[1].args == ("boom",)  # 被记录的原异常
         assert log_args[2] == "general"  # 分类类别
         assert "supports_response_schema" in log_args[3]  # 日志消息模板
-        assert log_args[4] == "deepseek-v4-pro"  # 失败时评估的模型名
+        assert log_args[4] == "deepseek/deepseek-v4-pro"  # 失败时评估的模型名（目录归一后）
         assert log_call.kwargs.get("exc_info") is True
 
     def test_support_check_false_when_litellm_not_loaded(self, monkeypatch):
@@ -4401,6 +4487,7 @@ class TestEnsureLitellmLoadedAsync:
             return True
 
         monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "_litellm_import_finished", False)
         monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
         with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
             mock_tpm.return_value.run_async = AsyncMock(side_effect=_fake_run)
@@ -4412,10 +4499,27 @@ class TestEnsureLitellmLoadedAsync:
         import services.ai_service as ai
 
         monkeypatch.setattr(ai, "_litellm_import_attempted", True)
+        monkeypatch.setattr(ai, "_litellm_import_finished", True)
         monkeypatch.setattr(ai, "LITELLM_AVAILABLE", True)
         with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
             assert await _ensure_litellm_loaded_async() is True
         mock_tpm.return_value.run_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_finished_unavailable_skips_lock(self, monkeypatch):
+        """F-11：import 永久失败（finished=True / available=False）后不再抢 loop-local 锁。"""
+        import services.ai_service as ai
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", True)
+        monkeypatch.setattr(ai, "_litellm_import_finished", True)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
+        with (
+            patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm,
+            patch("utils.loop_local.get_loop_local") as mock_get_loop_local,
+        ):
+            assert await _ensure_litellm_loaded_async() is False
+        mock_tpm.return_value.run_async.assert_not_called()
+        mock_get_loop_local.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_in_flight_import_is_awaited_not_treated_as_unavailable(self, monkeypatch):
@@ -4430,6 +4534,7 @@ class TestEnsureLitellmLoadedAsync:
             return True
 
         monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "_litellm_import_finished", False)
         monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
         with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
             mock_tpm.return_value.run_async = AsyncMock(side_effect=_slow_run)
