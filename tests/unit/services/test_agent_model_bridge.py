@@ -689,6 +689,21 @@ class TestBuildChatTurnRequest:
         assert sent.tool_choice == "required"
 
     @pytest.mark.asyncio
+    async def test_tool_or_output_without_tools_and_direct_output_rejected(self):
+        # 不允许直接输出且过滤后无任何可用工具：协议无法满足，fail-closed 显式拒绝。
+        params = _params(allow_text_output=False, allow_image_output=False)
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [ModelRequest(parts=[UserPromptPart(content="go")])],
+                _settings(tool_choice=ToolOrOutput(function_tools=[])),
+                params,
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+        assert excinfo.value.code == "invalid_field"
+        assert excinfo.value.field_path == "$.settings.tool_choice"
+
+    @pytest.mark.asyncio
     async def test_forced_tool_list_rejected_not_silently_weakened(self):
         # ``list[str]``（必须调用其中之一）无法在本网关的字符串 tool_choice 上一对一表达：
         # 显式拒绝，不静默降级为 auto（R21）。

@@ -844,6 +844,8 @@ class TestFileReadKey:
         [
             ("read_prepared_source", {}),
             ("read_prepared_source", {"source_id": 1}),
+            ("read_prepared_source", {"source_id": "s", "offset": "10"}),
+            ("read_prepared_source", {"source_id": "s", "limit": True}),
             ("read_scoped_news", {"ts_code": "600519.SH"}),
             ("read_scoped_news", {"ts_code": "", "as_of": "2026-12-09"}),
             ("read_scoped_news", {"ts_code": "600519.SH", "as_of": None}),
