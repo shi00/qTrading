@@ -12,7 +12,7 @@ import logging
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 from core.errors import AIBudgetError
@@ -276,6 +276,64 @@ def count_tokens_with_basis(text: object, model: str | None = None) -> tuple[int
     if not counted_by_litellm:
         return count, False
     return count, _model_has_verified_encoder(model)
+
+
+def count_messages_tokens(
+    messages: Sequence[Mapping[str, object]] | None,
+    model: str | None,
+    tools: Sequence[Mapping[str, object]] | None = None,
+) -> int | None:
+    """按 ``model`` 的 tokenizer 精确统计 OpenAI chat ``messages``（含 ``tools`` 定义）的 token 数。
+
+    供多轮 Agent 精确上下文预算与 compaction 触发对齐使用（P2-2）。``messages`` 须为
+    OpenAI chat 格式（``[{"role": ..., "content": ...}, ...]``），``tools`` 为 OpenAI
+    function-calling 工具定义序列（可选）。
+
+    与文本计数函数分离：消息结构（role / tool_calls / tools schema）无法用字符启发式
+    可靠估算，因此**不可计数时返回 ``None``**（缺失模型引用、空消息、litellm 未加载/
+    离线/抛异常），调用方须按「预算未知」处理，禁止当作 0（R21）。
+
+    复用既有守卫与冷却：事件循环线程内且 litellm 未加载时直接返回 ``None``（P0-6，
+    不冻结 UI）；失败按 ``resolve_catalog_model_id`` 归一后的模型键冷却，冷却窗口内
+    与文本计数共享同一失败状态（同模型文本计数失败也会使本函数短时返回 ``None``）。
+    耗时计数应由 UI 侧经 ``ThreadPoolManager`` 提交，避免阻塞事件循环（R16）。
+    """
+    from utils.llm_providers import resolve_catalog_model_id
+
+    if not messages:
+        return None
+    if not isinstance(model, str) or not model.strip():
+        return None
+    if _in_event_loop_thread_without_litellm():
+        return None
+    resolved_model = resolve_catalog_model_id(model)
+    key = _normalize_model_key(resolved_model)
+    now = time.monotonic()
+    with _token_counter_lock:
+        failed_at = _token_counter_failures.get(key)
+        if failed_at is not None and now - failed_at < _TOKEN_COUNTER_RETRY_COOLDOWN_SECONDS:
+            return None
+    try:
+        import litellm  # type: ignore[import-untyped]  # litellm 无类型存根，惰性加载
+
+        if tools:
+            # 工具定义由调用方按 OpenAI chat 线上格式（Mapping）提供，litellm 运行期不校验 TypedDict。
+            count = int(
+                litellm.token_counter(
+                    model=resolved_model,
+                    messages=messages,
+                    tools=tools,  # type: ignore[reportArgumentType]  # Mapping 形态即 OpenAI tool schema
+                )
+            )
+        else:
+            count = int(litellm.token_counter(model=resolved_model, messages=messages))
+    except Exception:
+        with _token_counter_lock:
+            _token_counter_failures[key] = time.monotonic()
+        return None
+    with _token_counter_lock:
+        _token_counter_failures.pop(key, None)
+    return count
 
 
 def _get_model_context_window(llm_config: dict, model_override: str | None = None) -> int:
