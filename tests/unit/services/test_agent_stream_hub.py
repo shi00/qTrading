@@ -275,6 +275,42 @@ class TestStreamEventHandler:
         assert seen == []  # 不进入用户展示面
         assert any("cache hit collapsed" in record.getMessage() for record in caplog.records)
 
+    async def test_handler_logs_cache_not_enabled(self, caplog: pytest.LogCaptureFixture) -> None:
+        """ERR-05：未配置缓存的提示也只在日志侧记录（INFO），不进用户展示面。"""
+
+        from pydantic_ai_harness.warn_on_cache_busts import CacheNotEnabledEvent
+
+        seen: list[SessionStreamEvent] = []
+
+        async def _stream() -> Any:
+            yield CacheNotEnabledEvent(step=1, input_tokens=3000, provider_name="openai", model_name="gpt-4o")
+
+        handler = build_sdk_event_stream_handler(seen.append)
+        with caplog.at_level(logging.INFO):
+            await handler(None, _stream())
+
+        assert seen == []
+        assert any("prompt caching not configured" in record.getMessage() for record in caplog.records)
+
+    async def test_handler_isolates_cache_health_logging_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """观察语义：缓存健康日志自身失败不得中断流（N4）。"""
+
+        import services.agent_service.stream_events as stream_events
+
+        def _boom(_event: object) -> None:
+            raise RuntimeError("log failed")
+
+        monkeypatch.setattr(stream_events, "_log_cache_health_event", _boom)
+        seen: list[str] = []
+
+        async def _stream() -> Any:
+            yield FinalResultEvent(tool_name=None, tool_call_id=None)
+
+        handler = build_sdk_event_stream_handler(lambda event: seen.append(event.kind))
+        await handler(None, _stream())
+
+        assert seen == ["finish"]
+
 
 def test_session_event_from_stream_carries_leaf_routing() -> None:
     event = session_event_from_stream(

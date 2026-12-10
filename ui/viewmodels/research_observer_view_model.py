@@ -2917,6 +2917,10 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             return
         if self._state.artifact_export_pending:
             return
+        # 同一目标上的普通导出与自定义横评导出互斥：两种写盘都可能覆盖同一路径，
+        # 并发确认会让回执与实际文件对不上（检视 B3）。
+        if self._state.artifact_custom_table_pending:
+            return
         artifact, error_key = self._single_selected_artifact()
         if artifact is None:
             self._set_state(artifact_export_error_key=error_key, artifact_export_error_code=None)
@@ -2955,6 +2959,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             artifact_export_notice_key=None,
             artifact_export_error_key=None,
             artifact_export_error_code=None,
+            artifact_custom_table_confirmation=None,
         )
         try:
             probe = await delivery.inspect_target(target_path=path)
@@ -3001,7 +3006,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         """按覆盖确认绑定的目标事实执行导出（目标若已变化由交付层拒绝）。"""
 
         confirmation = self._state.artifact_export_confirmation
-        if confirmation is None or self._state.artifact_export_pending:
+        if confirmation is None or self._state.artifact_export_pending or self._state.artifact_custom_table_pending:
             return
         artifact = self._selected_artifact(confirmation.artifact_key)
         if artifact is None:
@@ -3043,6 +3048,8 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
 
         delivery = self._delivery
         if delivery is None:
+            return
+        if self._state.artifact_custom_table_pending:
             return
         key = _artifact_key(artifact.artifact_id, artifact.artifact_version)
         self._set_state(
@@ -3114,6 +3121,9 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             return
         if self._state.artifact_custom_table_pending:
             return
+        # 与普通导出互斥（同一目标只能有一个在途写盘，检视 B3）。
+        if self._state.artifact_export_pending:
+            return
         artifact, error_key = self._single_selected_artifact()
         if artifact is None:
             self._set_state(artifact_custom_table_error_key=error_key, artifact_custom_table_error_code=None)
@@ -3146,6 +3156,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             artifact_custom_table_result=None,
             artifact_custom_table_error_key=None,
             artifact_custom_table_error_code=None,
+            artifact_export_confirmation=None,
         )
         try:
             probe = await delivery.inspect_target(target_path=path)
@@ -3197,7 +3208,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         """按覆盖确认绑定的目标事实执行横评导出（目标变化由服务层拒绝）。"""
 
         confirmation = self._state.artifact_custom_table_confirmation
-        if confirmation is None or self._state.artifact_custom_table_pending:
+        if confirmation is None or self._state.artifact_custom_table_pending or self._state.artifact_export_pending:
             return
         artifact = self._selected_artifact(confirmation.artifact_key)
         if artifact is None:
@@ -3235,6 +3246,8 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
     ) -> None:
         delivery = self._delivery
         if delivery is None:
+            return
+        if self._state.artifact_export_pending:
             return
         self._set_state(
             artifact_custom_table_pending=True,

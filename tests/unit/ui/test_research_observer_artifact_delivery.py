@@ -14,6 +14,7 @@ from typing import Any
 
 import flet as ft
 import pytest
+from openpyxl import load_workbook
 
 from app import agent_wiring
 from app.agent_wiring import (
@@ -628,6 +629,92 @@ def test_custom_table_export_existing_target_binds_confirmation_then_writes() ->
     assert vm.state.artifact_custom_table_result is not None
 
 
+def test_custom_table_export_blocked_while_ordinary_export_pending() -> None:
+    """同一目标只能有一个在途写盘：普通导出 pending 时自定义导出不得启动（B3）。"""
+
+    delivery = _FakeDelivery(probe=_probe(exists=False))
+    vm = _vm(bodies=(_body_with_rows(),), delivery=delivery)
+    vm._set_state(artifact_export_target_path=r"C:\exports\cross.xlsx", artifact_export_pending=True)
+
+    asyncio.run(vm.request_custom_table_export())
+
+    assert delivery.inspect_calls == []
+    assert delivery.custom_table_calls == []
+    assert vm.state.artifact_custom_table_pending is False
+
+
+def test_ordinary_export_blocked_while_custom_table_pending() -> None:
+    """自定义横评 pending 时普通导出不得启动（B3）。"""
+
+    delivery = _FakeDelivery(probe=_probe(exists=False))
+    vm = _vm(bodies=(_body_with_rows(),), delivery=delivery)
+    vm._set_state(artifact_custom_table_pending=True)
+
+    asyncio.run(vm.request_selected_export(r"C:\exports\a.md"))
+
+    assert delivery.inspect_calls == []
+    assert delivery.export_calls == []
+
+
+def test_export_requests_clear_opposite_confirmation() -> None:
+    """启动一侧导出时清掉另一侧已绑定的覆盖确认，避免按过期目标事实确认（B3）。"""
+
+    delivery = _FakeDelivery(probe=_probe(exists=False))
+    vm = _vm(bodies=(_body_with_rows(),), delivery=delivery)
+    vm._set_state(
+        artifact_custom_table_confirmation=ArtifactExportTargetView(
+            artifact_key="a-1:1",
+            format="xlsx",
+            target_path=r"C:\exports\cross.xlsx",
+            size=1,
+            digest="b" * 64,
+            volume_serial=7,
+            file_id=11,
+        )
+    )
+
+    asyncio.run(vm.request_selected_export(r"C:\exports\a.md"))
+
+    assert vm.state.artifact_custom_table_confirmation is None
+    assert len(delivery.export_calls) == 1
+
+
+def test_confirm_commands_blocked_by_other_export_pending() -> None:
+    """确认命令同样互斥：另一侧在途时不按已绑定的目标事实执行（B3）。"""
+
+    delivery = _FakeDelivery(probe=_probe(exists=True, digest="b" * 64, size=5))
+    vm = _vm(bodies=(_body_with_rows(),), delivery=delivery)
+    confirmation = ArtifactExportTargetView(
+        artifact_key="a-1:1",
+        format="md",
+        target_path=r"C:\exports\a.md",
+        size=5,
+        digest="b" * 64,
+        volume_serial=7,
+        file_id=11,
+    )
+    vm._set_state(
+        artifact_export_confirmation=confirmation,
+        artifact_custom_table_confirmation=ArtifactExportTargetView(
+            artifact_key="a-1:1",
+            format="xlsx",
+            target_path=r"C:\exports\cross.xlsx",
+            size=5,
+            digest="b" * 64,
+            volume_serial=7,
+            file_id=11,
+        ),
+        artifact_custom_table_pending=True,
+    )
+
+    asyncio.run(vm.confirm_selected_export())
+    assert delivery.export_calls == []
+
+    vm._set_state(artifact_custom_table_pending=False, artifact_export_pending=True)
+    asyncio.run(vm.confirm_custom_table_export())
+    assert delivery.custom_table_calls == []
+
+
 def test_custom_table_panel_visible_only_with_object_rows() -> None:
     state = _vm(bodies=(_body_with_rows(),)).state
     panel = artifacts_view.build_custom_table_panel(
@@ -743,8 +830,94 @@ def test_export_custom_table_publishes_rows_and_infers_column_types(
     assert result.format == "xlsx"
     column_types = {column.key: column.value_type for column in captured["spec"].columns}
     assert column_types == {"ts_code": "str", "score": "float", "ok": "bool"}
-    # R21：缺失键保持缺失，不补 0/空串。
-    assert captured["rows"][1] == {"ts_code": "000001.SZ"}
+    # R21：缺失键投影为 None（空单元格），不补 0/空串。
+    assert captured["rows"][1] == {"ts_code": "000001.SZ", "score": None, "ok": None}
+
+
+def test_export_custom_table_normalizes_unsafe_keys_and_keeps_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """中文/关键字/数字开头/混合类型列：键规范化、表头保留原键、整列收敛类型（B1/B2）。"""
+
+    captured: dict[str, Any] = {}
+
+    def _export(spec: Any, rows: Any) -> bytes:
+        captured["spec"] = spec
+        captured["rows"] = rows
+        return b"xlsx-bytes"
+
+    monkeypatch.setattr(agent_wiring, "export_table_xlsx", _export)
+    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    target = tmp_path / "cross.xlsx"
+    dao = _FakeDao(
+        [
+            _rows_read(
+                [
+                    {"市值(亿)": 12.5, "class": "a", "2024营收": 1, "mixed": 1, "code": {"x": 1}},
+                    {"市值(亿)": 8, "class": "b", "2024营收": "n/a", "mixed": "文本", "code": [1, 2]},
+                ]
+            )
+        ]
+    )
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=object())
+
+    result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    spec = captured["spec"]
+    # 表头保留原始键；写入键为合法 snake_case 且互不重复。
+    assert {column.key: column.label for column in spec.columns} == {
+        "col": "市值(亿)",
+        "col_class": "class",
+        "col_2024": "2024营收",
+        "mixed": "mixed",
+        "code": "code",
+    }
+    assert result.column_keys == ("市值(亿)", "class", "2024营收", "mixed", "code")
+    types = {column.key: column.value_type for column in spec.columns}
+    assert types == {"col": "float", "col_class": "str", "col_2024": "str", "mixed": "str", "code": "str"}
+    # 混合列逐值收敛为文本，缺失保持 None（R21）；结构化值以 JSON 文本承载。
+    assert captured["rows"][0] == {
+        "col": 12.5,
+        "col_class": "a",
+        "col_2024": "1",
+        "mixed": "1",
+        "code": '{"x": 1}',
+    }
+    assert captured["rows"][1] == {
+        "col": 8.0,
+        "col_class": "b",
+        "col_2024": "n/a",
+        "mixed": "文本",
+        "code": "[1, 2]",
+    }
+
+
+def test_export_custom_table_writes_real_xlsx_with_chinese_headers(tmp_path: Path) -> None:
+    """不走 mock：真实 export_table_xlsx 能以中文字段头落盘并保持缺失为空单元格。"""
+
+    target = tmp_path / "real.xlsx"
+    dao = _FakeDao(
+        [
+            _rows_read(
+                [
+                    {"市值(亿)": 12.5, "class": "a", "备注": "无"},
+                    {"市值(亿)": 8, "class": "b"},
+                ]
+            )
+        ]
+    )
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=object())
+
+    result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert target.read_bytes()[:2] == b"PK"
+    workbook = load_workbook(target)
+    sheet = workbook.active
+    assert [cell.value for cell in sheet[1]] == ["市值(亿)", "class", "备注"]
+    assert [cell.value for cell in sheet[2]] == [12.5, "a", "无"]
+    assert sheet.cell(row=3, column=3).value is None
+    assert result.row_count == 2
+    assert result.column_keys == ("市值(亿)", "class", "备注")
 
 
 def test_export_custom_table_rejects_missing_rows_and_unknown_columns(

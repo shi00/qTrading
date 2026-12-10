@@ -1506,7 +1506,8 @@ class TestPromptCachingP11:
             )
 
         key = mock_ac.await_args.kwargs["prompt_cache_key"]
-        assert key.startswith("qtrading:stock_analysis:")
+        assert key.startswith("qtrading:")
+        assert 3 <= len(key) <= 64
 
     @pytest.mark.parametrize(
         ("provider", "model", "api_base"),

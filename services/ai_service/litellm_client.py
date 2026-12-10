@@ -1256,8 +1256,11 @@ def _prompt_cache_key_for(prefix: str, *, instructions: Sequence[str], tools: Se
         sort_keys=True,
         default=str,
     )
+    prefix_digest = hashlib.sha256(prefix.encode("utf-8")).hexdigest()[:10]
     digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
-    return f"qtrading:{prefix}:{digest}"
+    # 键总长固定 ≤ 35 字符：不在请求参数里透出长会话身份，也避免超出供应商的
+    # 键长上限（检视 N6）。
+    return f"qtrading:{prefix_digest}:{digest}"
 
 
 def build_router_model_list(

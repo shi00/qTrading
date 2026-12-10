@@ -405,8 +405,22 @@ def build_sdk_event_stream_handler(
 
     async def _handler(_run_context: Any, stream: Any) -> None:
         async for event in stream:
-            _log_cache_health_event(event)
-            for mapped in projector.project(event):
+            # 观察语义：日志/投影失败不得中断推理流，也不得吞掉用户可见事件
+            # （CancelledError 照常传播，R2）。
+            try:
+                _log_cache_health_event(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("[AgentStream] cache health logging failed: %s", type(exc).__name__)
+            try:
+                projected = projector.project(event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("[AgentStream] event projection failed: %s", type(exc).__name__)
+                continue
+            for mapped in projected:
                 try:
                     outcome = on_event(mapped)
                     if inspect.isawaitable(outcome):

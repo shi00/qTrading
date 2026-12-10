@@ -1423,7 +1423,9 @@ class TestPromptCachingBlocksP11:
             )
 
         key = acompletion.await_args.kwargs["prompt_cache_key"]
-        assert key.startswith("qtrading:sess-abc:")
+        # 键为定长短哈希（不透出长会话身份、不超供应商键长上限）。
+        assert key.startswith("qtrading:")
+        assert 3 <= len(key) <= 64
 
     async def test_prompt_cache_key_absent_without_session_key(self):
         """ERR-05：无稳定会话键时不发送（不再用每轮 model_call_id 造个必变的键）。"""
