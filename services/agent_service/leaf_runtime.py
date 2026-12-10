@@ -29,7 +29,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
 
-from core.agent_types import DataConsentBinding, DataConsentState, stable_id
+from core.agent_types import DataConsentBinding, DataConsentState
 from core.model_management_types import ExecutionSnapshot
 from pydantic_ai.profiles import ModelProfile
 
@@ -1030,11 +1030,6 @@ def build_gateway_model(
         )
     )
     effective_identity = call_identity if call_identity is not None else leaf_call_identity(context)
-    # ERR-05：提示缓存会话键只按叶执行身份派生（execution_id:node_id 哈希），同叶
-    # 多轮调用复得同一 prompt_cache_key；辅助模型（显式传入 call_identity）再区分。
-    cache_parts = [context.execution_id, context.node.node_id]
-    if call_identity is not None:
-        cache_parts.append(effective_identity)
     return GatewayModel(
         executor,
         binding.binding,
@@ -1042,7 +1037,6 @@ def build_gateway_model(
         tool_schema_version=binding.tool_schema_version,
         call_identity=effective_identity,
         profile=binding.profile,
-        cache_session_key=stable_id("prompt_cache", cache_parts),
         # 原生内部子请求（FileUnderstanding / Advisor / SummarizingCompaction 的
         # 摘要 Agent）不传 timeout：共享同一冻结绝对期限的剩余秒数（§3.1-1）。
         default_timeout_provider=lambda: require_leaf_turn_timeout(binding),

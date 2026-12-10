@@ -1139,6 +1139,31 @@ class TestEligibilityGate:
         assert result.status == "succeeded"
 
     @pytest.mark.asyncio
+    async def test_json_schema_capability_does_not_gate(self):
+        """S5-2：新增 ``json_schema`` 能力证据键不被当作任务证据，也不改变其他能力门控。"""
+        adapter = _adapter_ok()
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder, validate=_validator_ok)
+        result = await executor.execute(
+            _request(),
+            _snapshot(
+                (_candidate(0, "conn-remote"),),
+                (
+                    _raw_connection(
+                        capabilities={
+                            "stream": {"support": "supported", "source": "validation"},
+                            "tools": {"support": "supported", "source": "validation"},
+                            "json_schema": {"support": "unsupported", "source": "catalog"},
+                        }
+                    ),
+                ),
+            ),
+            _validator_ok,
+        )
+        adapter.invoke.assert_awaited_once()
+        assert result.status == "succeeded"
+
+    @pytest.mark.asyncio
     async def test_malformed_capability_evidence_ignored(self):
         """畸形证据（非 Mapping 证据 / 缺 support 键）按无证据处理，不门控不伪装。"""
         adapter = _adapter_ok()
@@ -1975,6 +2000,10 @@ class TestPerAttemptIdentity:
         assert terminal_record.reservation_id == recorder.mark_dispatched.await_args.kwargs["reservation_id"]
         assert terminal_record.metadata is not None
         assert terminal_record.metadata["month"]
+        # P2-3：兼容解析需携带 provider/model，能力判定才能归一为 litellm 目录键
+        compat_connection = executor._compatibility.resolve_execution_params.call_args.args[0]
+        assert compat_connection["provider"] == "zhipu"
+        assert compat_connection["model"] == "glm-4-air"
 
     @pytest.mark.asyncio
     async def test_usage_only_retry_reserve_recovery(self):

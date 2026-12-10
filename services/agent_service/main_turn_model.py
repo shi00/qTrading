@@ -455,8 +455,6 @@ async def run_governed_turn(
             "main_turn",
             [identity.user_scope, identity.execution_id, identity.round_id, identity.node_id],
         ),
-        # ERR-05：提示缓存会话键按会话身份派生（跨回合稳定、仅哈希不含明文 session id）。
-        cache_session_key=stable_id("prompt_cache", [identity.user_scope, identity.session_id]),
         # §3.1-3：主回合同样按冻结连接证据显式注入 Profile（窗口/视觉/内联系统提示）
         profile=model_profile_for_connection(route.snapshot, effective_connection_id),
         # 原生内部子请求（摘要压缩等）不带 timeout 时共享同一冻结绝对期限的剩余秒数。

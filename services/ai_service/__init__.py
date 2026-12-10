@@ -57,9 +57,11 @@ from services.ai_service.litellm_client import (
     _ensure_litellm_loaded_async as _ensure_litellm_loaded_async,
     _ensure_router_loaded as _ensure_router_loaded,
     _litellm_import_attempted as _litellm_import_attempted,
+    _litellm_import_finished as _litellm_import_finished,
     _litellm_router as _litellm_router,
     _router_import_attempted as _router_import_attempted,
     acompletion as acompletion,
+    invalidate_strict_client_pool,
     litellm,
     reset_strict_client_pool,
 )
@@ -378,6 +380,10 @@ class AIService:
 
         _ai._litellm_router = None
         _ai._router_import_attempted = False
+        # F-11：配置热重载后旧凭证的 strict 出站 client 不得继续驻留——空闲 client
+        # 立即关闭并从池键移除，在用 client 在 release 后关闭（不打断在途请求）。
+        # 本方法在事件循环内被 await，无运行循环时 helper 为 no-op。
+        invalidate_strict_client_pool()
         del_loop_local("ai_analysis_semaphore")
         del_loop_local("ai_news_semaphore")
 
@@ -449,13 +455,21 @@ class AIService:
         timeout: float = DEFAULT_ANALYSIS_TIMEOUT,
         json_mode: bool = True,
         on_chunk=None,
+        response_schema: type[BaseModel] | None = None,
     ) -> dict:
         """委托 LiteLLMClient._router_failover（L4：手写 failover 循环 → litellm.Router）。
 
         保留原签名以维持调用面（stock_analysis）与测试 patch 目标零改动。
+        ``response_schema``（S5-1）：旧链云端结构化输出契约，语义见 ``_router_failover``。
         """
         self._ensure_subservices()
-        return await self._litellm._router_failover(messages, timeout=timeout, json_mode=json_mode, on_chunk=on_chunk)
+        return await self._litellm._router_failover(
+            messages,
+            timeout=timeout,
+            json_mode=json_mode,
+            on_chunk=on_chunk,
+            response_schema=response_schema,
+        )
 
     async def verify_connection(self) -> bool:
         """委托 LiteLLMClient.verify_connection。"""

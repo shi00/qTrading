@@ -274,6 +274,7 @@ def _resolve_catalog_key(provider_id: str) -> str:
 # 仅用于能力/计价/分词查询键归一，不参与 UI 目录投影过滤（避免误删目录条目）。
 # 覆盖 litellm_prefix 与 litellm_catalog_key 不一致、或运行前缀被多供应商共享的品牌。
 _CATALOG_BRAND_PROVIDER_IDS: dict[str, str] = {
+    "deepseek": "deepseek",
     "qwen": "qwen",
     "glm": "zhipu",
     "chatglm": "zhipu",
@@ -305,12 +306,16 @@ def resolve_catalog_model_id(provider_or_model: str, model: str | None = None) -
         resolve_catalog_model_id("qwen/qwen-max")      # "dashscope/qwen-max"
         resolve_catalog_model_id("qwen", "qwen-max")   # "dashscope/qwen-max"
 
-    判定顺序：
-    1. 前导段为项目 provider_id（qwen/zhipu/google…）→ 改为其 catalog key；
-    2. 前导段非 provider_id（如共享运行前缀 "openai"）→ 按模型品牌前缀消歧
-       （openai/qwen-max → dashscope/qwen-max、openai/glm-4.5 → zai/glm-4.5）；
-    3. 无斜杠的裸模型名 → 仅按品牌前缀补齐目录键（qwen-max → dashscope/qwen-max）；
-    4. 其余原样透传（deepseek/*、anthropic/*、openai/gpt-4o、无法判定的自定义模型）。
+    判定顺序（F-04：显式托管前缀优先，品牌消歧只在共享运行前缀下生效）：
+    1. 前导段为**非共享运行前缀**的项目 provider_id（qwen/zhipu/google/azure/deepseek…）
+       → 直接改为其 catalog key（qwen/qwen-max → dashscope/qwen-max）；
+    2. 仅当无前缀或前导段为共享运行前缀（``openai`` / ``custom``）且模型段不含嵌套
+       ``/`` 时 → 按模型品牌前缀消歧（openai/qwen-max → dashscope/qwen-max、
+       openai/glm-4.5 → zai/glm-4.5、裸 qwen-max → dashscope/qwen-max）；
+    3. 其余显式第三方原生托管前缀（``vertex_ai`` / ``bedrock`` / ``openrouter`` 等）
+       原样透传，绝不被品牌前缀改写（否则会篡改托管商，或把
+       ``openrouter/qwen/qwen-max`` 拼成非法双前缀 ``dashscope/qwen/qwen-max``）；
+    4. 其余原样透传（anthropic/*、openai/gpt-4o、无法判定的自定义模型）。
 
     纯函数、无 IO；重复调用幂等。
     """
@@ -325,17 +330,21 @@ def resolve_catalog_model_id(provider_or_model: str, model: str | None = None) -
         else:
             provider_token, model_token = "", text
 
-    if model_token:
+    # 1. 显式项目 provider_id（非共享运行前缀 openai/custom）优先走其目录键。
+    if provider_token and provider_token not in ("openai", "custom") and provider_token in LLM_PROVIDERS:
+        catalog_key = _resolve_catalog_key(provider_token)
+        return f"{catalog_key}/{model_token}" if model_token else catalog_key
+
+    # 2. 仅在无前缀或共享运行前缀（openai / custom）且模型段不含嵌套斜杠时按品牌消歧。
+    if model_token and "/" not in model_token and provider_token in ("", "openai", "custom"):
         brand_provider = _resolve_brand_provider_id(model_token)
         if brand_provider is not None:
             brand_catalog = _resolve_catalog_key(brand_provider)
-            if brand_catalog and brand_catalog != provider_token:
+            if brand_catalog:
                 return f"{brand_catalog}/{model_token}"
 
+    # 3. 其他显式第三方原生托管前缀（vertex_ai / bedrock / openrouter 等）原样透传。
     if provider_token:
-        if provider_token in LLM_PROVIDERS:
-            catalog_key = _resolve_catalog_key(provider_token)
-            return f"{catalog_key}/{model_token}" if model_token else catalog_key
         return f"{provider_token}/{model_token}" if model_token else provider_token
 
     return model_token
@@ -632,6 +641,54 @@ def get_catalog_model_context(provider_id: str, model_id: str) -> int:
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
         return int(value)
     return 0
+
+
+def supports_json_schema(provider_id: str, model_id: str) -> bool | None:
+    """静态查询（零外发、零计费）模型是否支持严格 ``json_schema`` 结构化输出。
+
+    查询键经 ``resolve_catalog_model_id`` 归一到 litellm 官方目录（qwen→dashscope、
+    zhipu→zai…），与运行时 ``litellm_client._check_response_schema_support`` 同源，
+    因此结论与真实是否下传 ``response_schema`` 一致。三态语义（R21）：
+
+    - ``True``：目录明确声明支持 ``supports_response_schema``；
+    - ``False``：目录已知该模型但未声明支持（运行时同样降级 ``json_object``）；
+    - ``None``：无法判定（litellm 未安装 / 未就绪、模型不在目录、查询异常或返回
+      非布尔值）——未知不得伪造成「支持」或「不支持」，调用方不得写回证据。
+
+    可能触发 litellm 惰性 import（十秒级），调用方须经 ``ThreadPoolManager`` offload（R16）。
+    """
+    model = (model_id or "").strip()
+    if not model:
+        return None
+    try:
+        import litellm  # type: ignore[import-untyped]  # 惰性加载，调用方经线程池 offload（R16）
+    except Exception:
+        return None
+    get_model_info_fn = getattr(litellm, "get_model_info", None)
+    supports_fn = getattr(getattr(litellm, "utils", None), "supports_response_schema", None)
+    if not callable(get_model_info_fn) or not callable(supports_fn):
+        return None
+    resolved = resolve_catalog_model_id(provider_id, model)
+    if not resolved:
+        return None
+    try:
+        supported = supports_fn(model=resolved)
+    except Exception:
+        return None
+    if not isinstance(supported, bool):
+        return None
+    if supported:
+        return True
+    # litellm 对「目录已知但未声明支持」与「模型不在目录」都返回 False，必须再查
+    # 目录区分：已知 → False（运行时同源 API 同样降级 json_object），未知 → None
+    # （不得把未知伪装成「不支持」，R21）。
+    try:
+        info = get_model_info_fn(resolved)
+    except Exception:
+        return None
+    if not isinstance(info, dict) or not info:
+        return None
+    return False
 
 
 def get_catalog_model_pricing(provider_id: str, model_id: str) -> dict[str, str | None] | None:

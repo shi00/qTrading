@@ -3122,6 +3122,7 @@
     "model_connection_test_success": "Connection test succeeded: {latency_ms} ms · model {actual_model} · tokens {input_tokens}/{output_tokens} · thinking {thinking} / vision {vision}",
  "model_connection_validation_conflict": "Connection config changed elsewhere; refresh and retry",
  "model_connection_validation_incomplete": "Capability validation failed: streamed turn did not complete",
+ "model_connection_validation_partial": "Streaming chat is supported, but this connection does not accept tool calls (unsuitable for Agent scenarios that need tools): {latency_ms} ms · model {actual_model}",
  "model_connection_validation_requires_saved": "Save the connection and finish editing before validating capabilities",
  "model_connection_validation_running": "Validating chat and tool capabilities…",
  "model_connection_validation_success": "Capabilities validated: {latency_ms} ms · model {actual_model} (evidence saved)",

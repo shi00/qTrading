@@ -43,6 +43,7 @@ from core.model_management_types import (
     SyntheticTestContext,
     normalize_egress_target,
 )
+from core.errors import AIProviderParamsRejectedError
 from services.ai_service.model_compatibility import ModelCompatibilityService
 from ui.viewmodels.model_connections_view_model import (
     ModelConnectionsState,
@@ -3280,9 +3281,19 @@ class TestNestedConfigPreservation:
 class _StubChatAdapter:
     """聊天适配器替身（ChatInferenceAdapter 协议）：记录 stream / tools 探针入参。"""
 
-    def __init__(self, response: ChatTurnResponse | None = None, error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        response: ChatTurnResponse | None = None,
+        error: Exception | None = None,
+        tools_error: Exception | None = None,
+        errors: list[Exception] | None = None,
+    ) -> None:
         self.response = response or _chat_response()
         self.error = error
+        # F-13：仅当请求携带 tools 时抛错（模拟「支持流式但不支持工具」的端点）
+        self.tools_error = tools_error
+        # 按调用顺序消耗的异常序列（首次 tools 探针拒绝、降级探针再失败等）
+        self.errors = list(errors) if errors else None
         self.requests: list[ChatTurnRequest] = []
         self.streams: list[bool] = []
 
@@ -3299,8 +3310,12 @@ class _StubChatAdapter:
     ) -> ChatTurnResponse:
         self.requests.append(request)
         self.streams.append(stream)
+        if self.errors:
+            raise self.errors.pop(0)
         if self.error is not None:
             raise self.error
+        if request.tools and self.tools_error is not None:
+            raise self.tools_error
         return self.response
 
 
@@ -3370,6 +3385,11 @@ class TestDraftTestDiagnostics:
 class TestCapabilityValidation:
     """已保存且无未保存修改：stream+tools 真实探针通过后 CAS 写回 capabilities。"""
 
+    @pytest.fixture(autouse=True)
+    def _stub_json_schema_catalog(self, monkeypatch):
+        """S5-2：静态能力查询默认不可判定（None），隔离 litellm 目录与测试机安装状态。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: None)
+
     async def _saved_clean_vm(self, svc: MagicMock, adapter: _StubChatAdapter) -> ModelConnectionsViewModel:
         vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
         await vm.load()
@@ -3426,13 +3446,52 @@ class TestCapabilityValidation:
         assert vm.state.message is not None
         assert vm.state.message.key == "model_connection_validation_success"
 
+    async def test_tools_rejection_falls_back_to_stream_only_probe(self):
+        """F-13：支持流式但不支持 tools 的端点 → stream=supported + tools=unsupported。"""
+        svc = _make_service(_snapshot(revision=2, connections=(_conn(),)))
+        adapter = _StubChatAdapter(tools_error=AIProviderParamsRejectedError("tools unsupported"))
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        assert len(adapter.requests) == 2
+        assert [tool.name for tool in adapter.requests[0].tools] == ["qtrading_probe"]
+        assert adapter.requests[1].tools == ()
+        assert adapter.requests[1].tool_choice is None
+        payload, expected_revision, _operation_id = svc.save_draft.await_args.args
+        assert expected_revision == 2
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        capabilities = connection["capabilities"]
+        assert capabilities["stream"]["support"] == "supported"
+        assert capabilities["stream"]["source"] == "validation"
+        assert capabilities["tools"]["support"] == "unsupported"
+        assert capabilities["tools"]["source"] == "validation"
+        assert connection["last_validation"]["probe"] == "stream"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_partial"
+
+    async def test_tools_rejection_then_stream_failure_not_written(self):
+        """F-13：降级探针仍失败 → 整体失败且不写回（R21，不伪装有结果）。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter(errors=[AIProviderParamsRejectedError("tools unsupported"), TimeoutError("slow")])
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is False
+
+        assert len(adapter.requests) == 2
+        assert vm.state.message is not None
+        assert vm.state.message.key == "llm_err_timeout"
+        svc.save_draft.assert_not_awaited()
+
     async def test_probe_error_is_classified_and_not_written(self):
+        """网络 / 超时失败不触发降级探针（仅参数拒绝才重试一次）。"""
         svc = _make_service(_snapshot(connections=(_conn(),)))
         adapter = _StubChatAdapter(error=TimeoutError("slow"))
         vm = await self._saved_clean_vm(svc, adapter)
 
         assert await vm.validate_capabilities() is False
 
+        assert len(adapter.requests) == 1
         assert vm.state.message is not None
         assert vm.state.message.key == "llm_err_timeout"
         svc.save_draft.assert_not_awaited()
@@ -3460,3 +3519,175 @@ class TestCapabilityValidation:
         assert vm.state.message.key == "ai_external_acknowledgment_prompt"
         assert adapter.requests == []
         svc.save_draft.assert_not_awaited()
+
+    async def test_json_schema_catalog_supported_written(self, monkeypatch):
+        """S5-2：目录判定支持 → 写回独立 json_schema 证据（source=catalog）。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: True)
+        svc = _make_service(_snapshot(revision=4, connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, expected_revision, _operation_id = svc.save_draft.await_args.args
+        assert expected_revision == 4
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        evidence = connection["capabilities"]["json_schema"]
+        assert evidence["support"] == "supported"
+        assert evidence["source"] == "catalog"
+        assert evidence["connection_revision"] == 1
+        # 实测证据不被静态查询改写
+        assert connection["capabilities"]["stream"]["source"] == "validation"
+        assert connection["capabilities"]["tools"]["source"] == "validation"
+
+    async def test_json_schema_catalog_unsupported_written(self, monkeypatch):
+        """S5-2：目录已知模型但未声明支持 → unsupported（诚实降级证据）。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: False)
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, _expected_revision, _operation_id = svc.save_draft.await_args.args
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        assert connection["capabilities"]["json_schema"]["support"] == "unsupported"
+        assert connection["capabilities"]["json_schema"]["source"] == "catalog"
+        assert connection["capabilities"]["stream"]["support"] == "supported"
+
+    async def test_json_schema_catalog_unknown_not_written(self, monkeypatch):
+        """S5-2/R21：目录不可判定 → 不写回 json_schema，实测证据仍正常写回。"""
+        monkeypatch.setattr(vm_module, "supports_json_schema", lambda *args, **kwargs: None)
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, _expected_revision, _operation_id = svc.save_draft.await_args.args
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        assert "json_schema" not in connection["capabilities"]
+        assert connection["capabilities"]["stream"]["support"] == "supported"
+        assert connection["capabilities"]["tools"]["support"] == "supported"
+
+    async def test_json_schema_catalog_probe_error_not_written(self, monkeypatch):
+        """S5-2：静态查询异常只降级为未知，不得让本次实测整体失败。"""
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError("catalog unavailable")
+
+        monkeypatch.setattr(vm_module, "supports_json_schema", _boom)
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, _expected_revision, _operation_id = svc.save_draft.await_args.args
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        assert "json_schema" not in connection["capabilities"]
+        assert connection["capabilities"]["stream"]["support"] == "supported"
+
+    async def test_snapshot_failure_is_classified_and_releases_flag(self):
+        """get_snapshot 非取消异常：按分类提示返回 False，且在途标记复位、零外发。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        svc.get_snapshot.side_effect = ConnectionError("db down")
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "llm_err_network"
+        assert vm.state.capability_validating is False
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()
+
+    async def test_snapshot_cancellation_propagates(self):
+        """R2：准备阶段被取消必须向上传播（不得被除 CancelledError 的分支吞没）。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        vm = await self._saved_clean_vm(svc, _StubChatAdapter())
+        svc.get_snapshot.side_effect = asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion 取消类异常无参数可断言，块外已断言标记复位与零写回
+            await vm.validate_capabilities()
+
+        assert vm.state.capability_validating is False
+        svc.save_draft.assert_not_awaited()
+
+    async def test_stale_selection_missing_from_snapshot_is_unsupported(self):
+        """选中连接在最新快照中不存在：提示不支持，不写回、不探针。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        svc.get_snapshot.return_value = _snapshot(connections=())
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_unsupported"
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()
+
+    async def test_non_litellm_connection_is_unsupported(self):
+        """adapter_kind 非 litellm：能力探针不可用，提示不支持且不写回。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        svc.get_snapshot.return_value = _snapshot(connections=(_conn(adapter_kind="gguf_local"),))
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_unsupported"
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()
+
+    async def test_adapter_without_invoke_chat_is_unsupported(self):
+        """合成适配器缺少 invoke_chat：提示不支持，不写回。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": object()})
+        await vm.load()
+        vm.edit("c1")
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_unsupported"
+        assert vm.state.capability_validating is False
+        svc.save_draft.assert_not_awaited()
+
+    async def test_probe_cancellation_propagates(self):
+        """R2：探针被取消必须向上传播，且在途标记复位、不写回。"""
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter(error=asyncio.CancelledError())
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion 取消类异常无参数可断言，块外已断言探针次数与零写回
+            await vm.validate_capabilities()
+
+        assert len(adapter.requests) == 1
+        assert vm.state.capability_validating is False
+        svc.save_draft.assert_not_awaited()
+
+
+class TestProviderParamsRejectionDetection:
+    """F-13：降级探针触发条件的分类判定（参数拒绝 → True，其余失败 → False）。"""
+
+    def test_strict_egress_app_error_is_rejection(self) -> None:
+        assert vm_module._is_provider_params_rejection(AIProviderParamsRejectedError("http 422")) is True
+
+    def test_timeout_is_not_rejection(self) -> None:
+        assert vm_module._is_provider_params_rejection(TimeoutError("slow")) is False
+
+    def test_litellm_unsupported_params_is_rejection(self) -> None:
+        from litellm.exceptions import UnsupportedParamsError
+
+        ex = UnsupportedParamsError(message="tools unsupported", llm_provider="openai", model="gpt-4o")
+        assert vm_module._is_provider_params_rejection(ex) is True
+
+    def test_litellm_bad_request_is_rejection(self) -> None:
+        from litellm.exceptions import BadRequestError
+
+        ex = BadRequestError(message="bad request", model="gpt-4o", llm_provider="openai")
+        assert vm_module._is_provider_params_rejection(ex) is True

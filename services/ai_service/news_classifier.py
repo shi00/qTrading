@@ -71,10 +71,16 @@ _SENTIMENT_DEDICATED_SYSTEM: Final[str] = (
 
 # P1-3：结构化输出 schema（支持模型直接下传 strict json_schema；不支持模型平滑
 # 降级 json_object，解析/校验仍走既有 validator，schema 不替代校验）。
+# F-10：L1 顶层分类收紧为解码期枚举，取值必须与 ``NEWS_CATEGORY_MAP`` 顶层键严格
+# 一致（由单测锁定）。L2 保持 ``str``：与 L1 联动会生成复杂 oneOf/anyOf，部分供应商
+# strict 转换不支持。
+NewsCategoryL1 = Literal["finance", "macro_economy", "geopolitics", "industry", "other"]
+
+
 class NewsTopicOutput(BaseModel):
     """新闻主题分类输出（``category_L2`` 允许空串）。"""
 
-    category_L1: str
+    category_L1: NewsCategoryL1
     category_L2: str = ""
 
 
@@ -86,7 +92,7 @@ class NewsBundledOutput(BaseModel):
     ``json_object``（能力矩阵见 litellm ``supports_response_schema``）。
     """
 
-    category_L1: str
+    category_L1: NewsCategoryL1
     category_L2: str = ""
     sentiment: Literal["Positive", "Neutral", "Negative"] | None = None
 

@@ -51,6 +51,8 @@ from core.model_management_types import (
 from services.ai_service.litellm_client import (
     LiteLLMChatAdapter,
     LiteLLMClient,
+    _build_cache_injection_points,
+    _prompt_cache_key_for,
     _thinking_summary_request,
 )
 from utils.egress_ack import bind_egress_ack_permit, verify_egress_ack_permit
@@ -136,9 +138,22 @@ def _messages() -> tuple[ChatMessage, ...]:
     )
 
 
+def _turn_messages(turn: int) -> tuple[ChatMessage, ...]:
+    """F-03：构造逐轮增长的多轮会话消息（turn=1 → 2 条，turn=2 → 4 条）。"""
+    messages = [
+        ChatMessage(role="system", content_parts=(TextContentPart(text="你是选股助手"),)),
+        ChatMessage(role="user", content_parts=(TextContentPart(text="查询贵州茅台"),)),
+    ]
+    for index in range(1, turn):
+        messages.append(ChatMessage(role="assistant", content_parts=(TextContentPart(text=f"第{index}轮回答"),)))
+        messages.append(ChatMessage(role="user", content_parts=(TextContentPart(text=f"第{index}轮追问"),)))
+    return tuple(messages)
+
+
 def _chat_request(
     messages: tuple[ChatMessage, ...] | None = None,
     *,
+    model_call_id: str = "mc-1",
     tools: tuple[FunctionToolSpec, ...] = (),
     output_tools: tuple[FunctionToolSpec, ...] = (),
     instructions: tuple[str, ...] = (),
@@ -148,8 +163,6 @@ def _chat_request(
     tool_choice: str | None = None,
     cache_policy: dict[str, Any] | None = None,
     thinking_policy: dict[str, Any] | None = None,
-    cache_session_key: str | None = None,
-    model_call_id: str = "mc-1",
 ) -> ChatTurnRequest:
     if deadline is None:
         deadline = asyncio.get_running_loop().time() + 60.0
@@ -166,7 +179,6 @@ def _chat_request(
         tool_choice=tool_choice,
         cache_policy=cache_policy,
         thinking_policy=thinking_policy,
-        cache_session_key=cache_session_key,
         cache_static_instructions=tuple(instructions),
     )
 
@@ -363,6 +375,9 @@ class TestInvokeChatConnectionNonStream:
             output_tokens=20,
         )
         assert result.transport_state == "ok"
+        # F-02：命中连接的非敏感计价上下文随响应返回（桥层成本回填依据）
+        assert result.provider == "openai"
+        assert result.connection_model == "gpt-4o-mini"
         result.ensure_valid()
 
     async def test_user_multi_text_parts_preserve_order(self):
@@ -491,6 +506,54 @@ class TestInvokeChatConnectionNonStream:
         assert kwargs["max_tokens"] == kwargs["thinking"]["budget_tokens"] + OUTPUT_RESERVE_TOKENS
         assert kwargs["thinking"]["display"] == "summarized"
         assert kwargs["thinking"]["budget_tokens"] < kwargs["max_tokens"]
+
+    async def test_thinking_skipped_for_anthropic_small_max_output_tokens(self):
+        """F-14：Anthropic 输出上限 <= 1024 时 thinking 与 reasoning_effort 均不注入。
+
+        即使模型仍支持推理能力，也不得回落 ``reasoning_effort``——LiteLLM 会将其
+        展开为默认思考预算，与 ``max_tokens <= 1024`` 的 Anthropic 硬约束冲突。
+        """
+
+        request = _chat_request(
+            thinking_policy={"effort": "medium", "summary": True},
+            max_output_tokens=1024,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-5-20250929")
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert "thinking" not in kwargs
+        assert "reasoning_effort" not in kwargs
+        assert kwargs["max_tokens"] == 1024
+
+    async def test_thinking_kept_for_anthropic_max_output_tokens_above_floor(self):
+        """F-14 对照：1025 仍可容纳最小思考预算，thinking 保留且不发 reasoning_effort。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "medium", "summary": True},
+            max_output_tokens=1025,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-5-20250929")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["max_tokens"] == 1025
+        assert kwargs["thinking"]["type"] == "enabled"
+        assert kwargs["thinking"]["budget_tokens"] <= 1024
+        assert kwargs["thinking"]["budget_tokens"] < kwargs["max_tokens"]
+        assert "reasoning_effort" not in kwargs
 
     def test_thinking_summary_request_requires_supported_model_and_budget(self):
         from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
@@ -831,6 +894,39 @@ class TestInvokeChatConnectionStream:
         assert result.text == "正文"
         summary = next(event for event in events if event.kind == "thinking_summary")
         assert summary.text_delta == "摘要"
+
+    async def test_reasoning_check_receives_catalog_model(self):
+        """F-04：能力查询按（连接原始 provider, 裸模型名）解析目录键，非共享运行前缀。
+
+        moonshot 的运行前缀是 ``openai``（litellm_model=``openai/kimi-...``），仅凭路由串
+        无法回溯 ``moonshot/...`` 目录键；thinking 能力判定必须拿到 catalog_model。
+        """
+        request = _chat_request(thinking_policy={"effort": "high"})
+        connection = _connection(
+            provider="moonshot",
+            model="kimi-k2-0905-preview",
+            api_base="https://api.moonshot.cn/v1",
+        )
+        with (
+            patch("services.ai_service.acompletion", AsyncMock(return_value=_nonstream_response(finish_reason="stop"))),
+            patch(
+                "services.ai_service.litellm_client._thinking_summary_request",
+                return_value=None,
+            ),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ) as mock_check,
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                connection,
+                request.deadline,
+                _attempt_context(),
+                stream=False,
+            )
+
+        mock_check.assert_called_once_with("moonshot/kimi-k2-0905-preview")
 
     async def test_anthropic_without_display_support_does_not_request_summary(self):
         """未覆盖 display=summarized 的 Claude 版本不得承诺 reasoning_content 摘要。"""
@@ -1407,15 +1503,38 @@ class TestPromptCachingBlocksP11:
             )
 
         points = acompletion.await_args.kwargs["cache_control_injection_points"]
+        # F-09：末条 system（默认 messages 的 system 位于索引 0）+ 多轮历史 + 工具定义。
         assert points == [
-            {"location": "message", "role": "system"},
+            {"location": "message", "index": 0},
             {"location": "message", "index": -1},
             {"location": "tool_config"},
         ]
         assert len(points) <= 4
 
+    async def test_no_cacheable_prefix_skips_injection_param(self):
+        """F-09：单条 user、无 system/工具 → 不下发空的 cache_control_injection_points。"""
+
+        request = _chat_request(
+            (ChatMessage(role="user", content_parts=(TextContentPart(text="查询贵州茅台"),)),),
+            cache_policy={"enabled": True},
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                _connection(provider="anthropic", model="claude-sonnet-4-5", api_base="https://api.anthropic.com"),
+                request.deadline,
+                _attempt_context(),
+                stream=False,
+            )
+
+        assert "cache_control_injection_points" not in acompletion.await_args.kwargs
+
     async def test_openai_official_injects_prompt_cache_key(self):
-        request = _chat_request(cache_session_key="sess-abc", instructions=("你是选股助手",))
+        request = _chat_request(instructions=("你是选股助手",))
         acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
         with patch("services.ai_service.acompletion", acompletion):
             await LiteLLMClient(MagicMock()).invoke_chat_connection(
@@ -1423,55 +1542,62 @@ class TestPromptCachingBlocksP11:
             )
 
         key = acompletion.await_args.kwargs["prompt_cache_key"]
-        # 键为定长短哈希（不透出长会话身份、不超供应商键长上限）。
-        assert key.startswith("qtrading:")
-        assert 3 <= len(key) <= 64
-
-    async def test_prompt_cache_key_absent_without_session_key(self):
-        """ERR-05：无稳定会话键时不发送（不再用每轮 model_call_id 造个必变的键）。"""
-        request = _chat_request()
-        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
-        with patch("services.ai_service.acompletion", acompletion):
-            await LiteLLMClient(MagicMock()).invoke_chat_connection(
-                request, _connection(), request.deadline, _attempt_context(), stream=False
-            )
-
-        assert "prompt_cache_key" not in acompletion.await_args.kwargs
+        # F-03：键只由静态前缀派生，不得再把逐轮变化的 model_call_id 固化成前缀。
+        assert key.startswith("qtrading:agent_chat:")
+        # N6：键长固定，不随会话/消息体增长。
+        assert len(key) <= 64
 
     async def test_prompt_cache_key_stable_across_turns(self):
-        """同会话两轮：调用号递增、消息变长，keys 仍相等（粘性路由缓存不被打碎）。"""
+        """F-03：同会话同 instructions+tools、不同 model_call_id、messages 逐轮增长 → 键相等。"""
+
+        instructions = ("你是选股助手，只回答行情问题。",)
+        tools = (_tool_spec(),)
         keys: list[str] = []
-        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
-        with patch("services.ai_service.acompletion", acompletion):
-            for model_call_id in ("mc-1", "mc-2"):
-                request = _chat_request(
-                    cache_session_key="sess-abc",
-                    instructions=("你是选股助手",),
-                    model_call_id=model_call_id,
-                )
+        for turn, model_call_id in ((1, "mc-turn-1"), (2, "mc-turn-2")):
+            request = _chat_request(
+                _turn_messages(turn),
+                model_call_id=model_call_id,
+                instructions=instructions,
+                tools=tools,
+            )
+            acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+            with patch("services.ai_service.acompletion", acompletion):
                 await LiteLLMClient(MagicMock()).invoke_chat_connection(
                     request, _connection(), request.deadline, _attempt_context(), stream=False
                 )
-                keys.append(acompletion.await_args.kwargs["prompt_cache_key"])
+            keys.append(acompletion.await_args.kwargs["prompt_cache_key"])
 
         assert keys[0] == keys[1]
+        assert keys[0].startswith("qtrading:agent_chat:")
+        # R9：键不得含会话/调用身份明文。
+        assert "sess-1" not in keys[0]
+        assert "mc-turn-1" not in keys[0]
+        assert "mc-turn-2" not in keys[0]
 
-    async def test_prompt_cache_key_ignores_dynamic_instruction_parts(self):
-        """ERR-05：动态 instruction part（如剩余预算）不改变键，静态系统提示才影响键。"""
-        captured: list[str] = []
-        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
-        with patch("services.ai_service.acompletion", acompletion):
-            for dynamic in ("剩余预算：100 次", "剩余预算：97 次"):
-                request = replace(
-                    _chat_request(cache_session_key="sess-abc", instructions=("静态系统提示",)),
-                    instructions=("静态系统提示", dynamic),
-                )
-                await LiteLLMClient(MagicMock()).invoke_chat_connection(
-                    request, _connection(), request.deadline, _attempt_context(), stream=False
-                )
-                captured.append(acompletion.await_args.kwargs["prompt_cache_key"])
+    def test_prompt_cache_key_ignores_repeated_system_content(self):
+        """F-03：会话级 system 提示随历史重复出现时，键必须保持不变。"""
 
-        assert captured[0] == captured[1]
+        base = [
+            {"role": "system", "content": "你是选股助手"},
+            {"role": "user", "content": "查询贵州茅台"},
+        ]
+        repeated = [base[0], dict(base[0]), base[1]]
+
+        assert _prompt_cache_key_for("agent_chat", base) == _prompt_cache_key_for("agent_chat", repeated)
+
+    def test_prompt_cache_key_ignores_dynamic_instruction_parts(self):
+        """ERR-05：静态指令参与键，逐轮变化的动态部分（如剩余预算）不参与。"""
+
+        base = [{"role": "system", "content": "静态系统提示\n剩余预算：100 次"}]
+        changed = [{"role": "system", "content": "静态系统提示\n剩余预算：97 次"}]
+
+        first = _prompt_cache_key_for("agent_chat", base, static_instructions=("静态系统提示",))
+        second = _prompt_cache_key_for("agent_chat", changed, static_instructions=("静态系统提示",))
+        other = _prompt_cache_key_for("agent_chat", changed, static_instructions=("另一条静态提示",))
+
+        assert first == second
+        assert first != other
+        assert len(first) <= 64
 
     async def test_non_official_provider_never_gets_prompt_cache_key(self):
         request = _chat_request()
@@ -1484,3 +1610,85 @@ class TestPromptCachingBlocksP11:
 
         assert "prompt_cache_key" not in acompletion.await_args.kwargs
         assert acompletion.await_args.kwargs["drop_params"] is False
+
+
+class TestBuildCacheInjectionPointsF09:
+    """F-09：末条 system 单槽 + 多轮历史断点阈值。"""
+
+    def test_three_system_messages_keep_history_breakpoint(self):
+        """≥3 条 system 消息只占 1 个消息槽，历史断点不再被挤掉。"""
+
+        messages = [
+            {"role": "system", "content": "s1"},
+            {"role": "system", "content": "s2"},
+            {"role": "system", "content": "s3"},
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ]
+        points = _build_cache_injection_points(messages, None)
+        assert points == [
+            {"location": "message", "index": 2},
+            {"location": "message", "index": -1},
+        ]
+        assert sum(1 for point in points if point.get("role") == "system") == 0
+
+    def test_single_system_message_uses_one_slot(self):
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "u"}]
+        assert _build_cache_injection_points(messages, None) == [{"location": "message", "index": 0}]
+
+    def test_short_conversation_skips_history_breakpoint(self):
+        """非 system 消息不足 3 条 → 不追加 index=-1（首轮白付 cache write 溢价）。"""
+
+        messages = [
+            {"role": "system", "content": "s"},
+            {"role": "user", "content": "u"},
+            {"role": "assistant", "content": "a"},
+        ]
+        points = _build_cache_injection_points(messages, None)
+        assert points == [{"location": "message", "index": 0}]
+
+    def test_no_system_message_is_safe(self):
+        messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+        ]
+        tools = [{"type": "function", "function": {"name": "f"}}]
+        points = _build_cache_injection_points(messages, tools)
+        assert points == [
+            {"location": "message", "index": -1},
+            {"location": "tool_config"},
+        ]
+        for point in points:
+            index = point.get("index")
+            assert index is None or -len(messages) <= index < len(messages)
+
+    def test_empty_messages_with_tools_keeps_only_tool_config(self):
+        tools = [{"type": "function", "function": {"name": "f"}}]
+        assert _build_cache_injection_points([], tools) == [{"location": "tool_config"}]
+
+    def test_trailing_system_message_not_duplicated_by_history_breakpoint(self):
+        """末条消息即已标记 system 时不再追加 -1（同一目标重复断点无收益）。"""
+
+        messages = [
+            {"role": "user", "content": "u1"},
+            {"role": "assistant", "content": "a1"},
+            {"role": "user", "content": "u2"},
+            {"role": "system", "content": "s"},
+        ]
+        assert _build_cache_injection_points(messages, None) == [{"location": "message", "index": 3}]
+
+    def test_empty_trailing_system_falls_back_to_previous_system(self):
+        """空文本 system 会被 Anthropic 转译丢弃，断点须回退到上一条非空 system。"""
+
+        messages = [
+            {"role": "system", "content": "s1"},
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "u1"},
+        ]
+        assert _build_cache_injection_points(messages, None) == [{"location": "message", "index": 0}]
+
+    def test_all_system_empty_skips_system_point(self):
+        messages = [{"role": "system", "content": ""}, {"role": "user", "content": "u1"}]
+        assert _build_cache_injection_points(messages, None) == []

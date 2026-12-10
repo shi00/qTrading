@@ -41,6 +41,7 @@ from utils.llm_providers import (
     record_selection,
     search_models,
     search_providers,
+    supports_json_schema,
 )
 
 pytestmark = pytest.mark.unit
@@ -474,6 +475,69 @@ class TestGetCatalogModelPricing:
         assert get_catalog_model_pricing("deepseek", "   ") is None
 
 
+class TestSupportsJsonSchema:
+    """S5-2：json_schema 静态能力查询三态（支持 / 不支持 / 未知，R21）。"""
+
+    @staticmethod
+    def _install(monkeypatch, *, get_model_info, supports) -> None:
+        fake = types.ModuleType("litellm")
+        fake.get_model_info = get_model_info
+        fake.utils = types.SimpleNamespace(supports_response_schema=supports)
+        monkeypatch.setitem(sys.modules, "litellm", fake)
+
+    def test_supported_uses_catalog_key(self, monkeypatch):
+        seen: list[str] = []
+
+        def _supports(model: str) -> bool:
+            seen.append(model)
+            return True
+
+        def _get_model_info(model: str) -> dict:
+            raise AssertionError("支持快路径不应再查目录")
+
+        self._install(monkeypatch, get_model_info=_get_model_info, supports=_supports)
+        assert supports_json_schema("qwen", "qwen-max") is True
+        # 查询键经 resolve_catalog_model_id 归一到 litellm 官方目录
+        assert seen == ["dashscope/qwen-max"]
+
+    def test_known_model_without_support_is_false(self, monkeypatch):
+        self._install(
+            monkeypatch,
+            get_model_info=lambda model: {"supports_response_schema": None},
+            supports=lambda model: False,
+        )
+        assert supports_json_schema("qwen", "qwen-max") is False
+
+    def test_unknown_model_returns_none(self, monkeypatch):
+        def _raise(model: str) -> dict:
+            raise ValueError("ModelNotMappedError")
+
+        self._install(monkeypatch, get_model_info=_raise, supports=lambda model: False)
+        assert supports_json_schema("openai", "my-private-model") is None
+
+    def test_non_dict_model_info_returns_none(self, monkeypatch):
+        self._install(monkeypatch, get_model_info=lambda model: None, supports=lambda model: False)
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_non_bool_support_returns_none(self, monkeypatch):
+        self._install(monkeypatch, get_model_info=lambda model: {"max_tokens": 1}, supports=lambda model: "yes")
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_missing_litellm_returns_none(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "litellm", None)
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_missing_capability_api_returns_none(self, monkeypatch):
+        fake = types.ModuleType("litellm")
+        fake.get_model_info = lambda model: {"max_tokens": 1}
+        monkeypatch.setitem(sys.modules, "litellm", fake)
+        assert supports_json_schema("openai", "gpt-4o") is None
+
+    def test_blank_model_returns_none(self, monkeypatch):
+        self._install(monkeypatch, get_model_info=lambda model: {"max_tokens": 1}, supports=lambda model: True)
+        assert supports_json_schema("openai", "   ") is None
+
+
 class TestGetRecentSelections:
     def test_malformed_config_returns_empty(self, monkeypatch):
         monkeypatch.setattr("utils.config_handler.ConfigHandler.load_config", lambda: "not-a-dict")
@@ -664,13 +728,52 @@ class TestResolveCatalogModelId:
         assert llm_providers.resolve_catalog_model_id("azure/my-deployment") == "azure/my-deployment"
         assert llm_providers.resolve_catalog_model_id("custom/mystery-xyz") == "custom/mystery-xyz"
 
+    def test_explicit_third_party_host_prefixes_pass_through(self):
+        """F-04：vertex_ai / bedrock / openrouter 不在 LLM_PROVIDERS，属显式原生托管前缀，
+        不得被品牌前缀改写（改写即丢弃或篡改托管商）。"""
+        assert llm_providers.resolve_catalog_model_id("vertex_ai/gemini-2.5-pro") == "vertex_ai/gemini-2.5-pro"
+        assert llm_providers.resolve_catalog_model_id("openrouter/qwen-max") == "openrouter/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("bedrock/qwen-max") == "bedrock/qwen-max"
+
+    def test_no_double_prefix_for_nested_model_path(self):
+        """F-04：模型段含嵌套 ``/`` 时不得再拼目录键（禁止 ``dashscope/qwen/qwen-max``）。"""
+        assert llm_providers.resolve_catalog_model_id("openrouter/qwen/qwen-max") == "openrouter/qwen/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("openrouter", "qwen/qwen-max") == "openrouter/qwen/qwen-max"
+
+    def test_azure_deployment_name_not_hijacked_by_brand(self):
+        """F-04：Azure 自定义部署名即使以品牌词开头也不得判成 Google/Gemini。"""
+        assert llm_providers.resolve_catalog_model_id("azure/gemini-deploy") == "azure/gemini-deploy"
+        assert llm_providers.resolve_catalog_model_id("azure", "gemini-deploy") == "azure/gemini-deploy"
+
+    def test_two_arg_form_uses_project_provider_catalog_key(self):
+        """F-04 次生问题：连接原始 provider 已知时按项目 provider 精确回溯目录键。"""
+        assert llm_providers.resolve_catalog_model_id("qwen", "qwq-32b") == "dashscope/qwq-32b"
+        assert llm_providers.resolve_catalog_model_id("deepseek", "deepseek-chat") == "deepseek/deepseek-chat"
+        assert llm_providers.resolve_catalog_model_id("zhipu", "glm-4.5") == "zai/glm-4.5"
+
+    def test_bare_deepseek_model_stable_across_f02(self):
+        """裸 deepseek 模型：F-02 为品牌表补 deepseek 项后升级为 ``deepseek/deepseek-chat``，
+        两种结果都不得被篡改前缀，且重复解析幂等。"""
+        result = llm_providers.resolve_catalog_model_id("deepseek-chat")
+        assert result in {"deepseek-chat", "deepseek/deepseek-chat"}
+        assert llm_providers.resolve_catalog_model_id(result) == result
+
     def test_empty_input(self):
         assert llm_providers.resolve_catalog_model_id("") == ""
         assert llm_providers.resolve_catalog_model_id("   ") == ""
         assert llm_providers.resolve_catalog_model_id("qwen", "") == "dashscope"
 
     def test_idempotent(self):
-        for value in ("qwen/qwen-max", "openai/qwen-max", "google/gemini-2.5-pro", "openai/gpt-4o"):
+        for value in (
+            "qwen/qwen-max",
+            "openai/qwen-max",
+            "google/gemini-2.5-pro",
+            "openai/gpt-4o",
+            "dashscope/qwq-32b",
+            "vertex_ai/gemini-2.5-pro",
+            "openrouter/qwen/qwen-max",
+            "azure/gemini-deploy",
+        ):
             once = llm_providers.resolve_catalog_model_id(value)
             assert llm_providers.resolve_catalog_model_id(once) == once
 
