@@ -53,6 +53,7 @@ from core.model_management_types import (
     FinishReason,
     ImageContentPart,
     InferenceRequest,
+    ModelOutputValidationError,
     ModelTurnProtocolError,
     NormalizedLLMUsage,
     ResolvedConnection,
@@ -109,6 +110,11 @@ litellm: Any = None
 acompletion: Any = None
 # 独立 import 重试哨兵：避免以 litellm=False 作哨兵与 `litellm is not None` 判空冲突。
 _litellm_import_attempted = False
+# F-11：import 是否已「结束」（成功或永久失败）。``_litellm_import_attempted`` 在
+# 导入开始即置 True，不能区分「导入中」与「已结束」：异步加载包装器的无锁快路径
+# 必须等导入真正结束后才可用，否则会把导入中误判为不可用、或失败后每次调用都
+# 重复抢 loop-local 锁。仅由 ``_ensure_litellm_loaded`` 的 finally 置 True。
+_litellm_import_finished = False
 
 # L4：litellm.Router 惰性加载全局。_litellm_router 缓存单例 Router 实例（跨请求复用
 # 内部的鲁棒性健康检查/重试/fallback 状态），_router_import_attempted 为构造哨兵，
@@ -307,8 +313,9 @@ async def _consume_unified_single_stream(
     - usage 取末块原始对象（供缓存折扣计价），缺失保持 None（R21 不填 0）；
     - 内容安全拒绝（``delta.refusal`` / ``finish_reason == content_filter``）提炼为
       ``AIContentRefusedError``（策略终态，Executor 据此禁止换候选绕过）；
-    - ``strict_json`` 下断流 / 超时原样重抛（截断 JSON 不得当有效），否则返回
-      已收到的 partial（与旧链非 JSON 路径行为一致）。
+    - ``strict_json`` 下断流 / 超时 / 流正常结束但缺 ``finish_reason``（截断流）一律
+      原样重抛或抛 ``ModelOutputValidationError``（R21：截断 JSON 不得当有效），否则
+      返回已收到的 partial（与旧链非 JSON 路径行为一致）。
     """
 
     import services.ai_service as _ai
@@ -320,6 +327,7 @@ async def _consume_unified_single_stream(
     refusal_parts: list[str] = []
     usage_object: Any = None
     finish_reason: str | None = None
+    actual_model: str | None = None
     content_buf: list[str] = []
     reasoning_buf: list[str] = []
     buffer_chars = 50
@@ -345,6 +353,11 @@ async def _consume_unified_single_stream(
                 usage_raw = getattr(chunk, "usage", None)
                 if usage_raw is not None:
                     usage_object = usage_raw
+                # 部分异步迭代器 / 代理流只在 chunk 上携带生效模型（容器无 .model），
+                # 逐块兜底采集，避免账本与计价丢掉 actual_model。
+                chunk_model = getattr(chunk, "model", None)
+                if isinstance(chunk_model, str) and chunk_model:
+                    actual_model = chunk_model
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue  # usage 终块（choices 为空）仅承载 usage
@@ -414,9 +427,20 @@ async def _consume_unified_single_stream(
             "(delta.refusal / finish_reason=content_filter).",
         )
 
+    # R21：流正常结束但没有终止标记 = 上游提前断流/代理截断，半截 JSON 不得当有效输出。
+    # 已收到的分片此前已 flush 给调用方（保留 exposure 语义，Executor 据此不重试/换候选）；
+    # 拒绝信号优先于截断判定（上面的 content_filter / refusal 分支先行）。
+    if strict_json and finish_reason is None:
+        logger.warning(
+            "[AIService] UnifiedChain | Stream ended without finish_reason after %d chars; "
+            "rejecting truncated output (strict JSON).",
+            sum(len(part) for part in content_parts),
+        )
+        raise ModelOutputValidationError("unified single stream ended without finish_reason")
+
     content = "".join(content_parts)
     reasoning = "".join(reasoning_parts)
-    return content, usage_object, getattr(response, "model", None), reasoning or None
+    return content, usage_object, actual_model or getattr(response, "model", None), reasoning or None
 
 
 def resolve_credential(credential_ref: str | None) -> str | None:
@@ -510,6 +534,9 @@ def _ensure_litellm_loaded() -> bool:
             _ai.DataSanitizer.sanitize_error(exc),
         )
         return False
+    finally:
+        # 成功 / 永久失败都在此收尾（F-11）：异步加载包装器据此走无锁快路径。
+        _ai._litellm_import_finished = True
 
 
 async def _ensure_litellm_loaded_async() -> bool:
@@ -525,12 +552,14 @@ async def _ensure_litellm_loaded_async() -> bool:
     _ai: Any = sys.modules["services.ai_service"]
     if _ai._ensure_litellm_loaded is not _ensure_litellm_loaded:
         return bool(_ai._ensure_litellm_loaded())
-    # 仅当导入已完成且可用时才走无锁快路径；``_litellm_import_attempted`` 在
-    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才置 True——若在此
-    # 直接返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
-    # auto_probe 会抛 not installed）。导入中必须进入 loop-local 锁等待首个完成。
-    if _ai._litellm_import_attempted and _ai.LITELLM_AVAILABLE:
-        return True
+    # 仅当导入已「结束」时才走无锁快路径（F-11）：``_litellm_import_attempted`` 在
+    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才确定——若在此直接
+    # 返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
+    # auto_probe 会抛 not installed）；导入成功但尚未结束时同样必须进锁等待。
+    # ``_litellm_import_finished`` 在 finally 置 True，失败（持久不可用）后每次
+    # 调用也直接返回缓存结果，不再重复抢 loop-local 锁。
+    if _ai._litellm_import_finished:
+        return bool(_ai.LITELLM_AVAILABLE)
 
     from utils.loop_local import get_loop_local
 
@@ -762,6 +791,8 @@ class _StrictClientPool:
         self._clients: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._in_use: dict[tuple[Any, ...], int] = {}
         self._close_tasks: set[asyncio.Task] = set()
+        # 配置热重载时仍在用的旧键（F-11）：release() 计数归零后关闭并移除。
+        self._stale_keys: set[tuple[Any, ...]] = set()
 
     def acquire(self, key: tuple[Any, ...], factory: Any) -> Any | None:
         client = self._clients.get(key)
@@ -772,6 +803,9 @@ class _StrictClientPool:
             self._clients[key] = client
         else:
             self._clients.move_to_end(key)
+        # 同键复用即视为该凭证重新启用：撤销热重载时留下的过期标记，避免后续
+        # release() 关掉仍被新在途请求持有的 client。
+        self._stale_keys.discard(key)
         self._in_use[key] = self._in_use.get(key, 0) + 1
         self._evict_overflow()
         return client
@@ -782,8 +816,27 @@ class _StrictClientPool:
             self._in_use[key] = remaining
             return
         self._in_use.pop(key, None)
+        if key in self._stale_keys:
+            # 热重载前发起、重载时仍在途的请求已全部结束：此刻关闭旧 client。
+            self._stale_keys.discard(key)
+            client = self._clients.pop(key, None)
+            if client is not None:
+                self._schedule_close(client)
+            return
         # 全部在用期间的临时超界在释放后收敛（否则峰值后长期超上界）。
         self._evict_overflow()
+
+    def invalidate_idle(self) -> None:
+        """配置热重载（F-11）：释放旧凭证连接，不打断在途请求。
+
+        空闲 client 立即调度关闭并移除池键（含明文旧密钥的键随对象释放）；
+        在用 client 仅标记过期，待 ``release()`` 计数归零后再关闭。调用方必须
+        处于运行中事件循环（关闭任务经 ``loop.create_task`` 调度）。
+        """
+        idle_keys = [key for key in self._clients if self._in_use.get(key, 0) == 0]
+        for key in idle_keys:
+            self._schedule_close(self._clients.pop(key))
+        self._stale_keys.update(key for key, count in self._in_use.items() if count > 0)
 
     def _evict_overflow(self) -> None:
         while len(self._clients) > self._maxsize:
@@ -805,6 +858,7 @@ class _StrictClientPool:
         clients = list(self._clients.values())
         self._clients.clear()
         self._in_use.clear()
+        self._stale_keys.clear()
         for client in clients:
             await _close_pooled_client(client, label="shutdown")
         if self._close_tasks:
@@ -823,6 +877,20 @@ def reset_strict_client_pool() -> None:
     from utils.loop_local import del_loop_local
 
     del_loop_local(_STRICT_CLIENT_POOL_KEY)
+
+
+def invalidate_strict_client_pool() -> bool:
+    """配置热重载：关闭空闲旧 client，在用 client 在 release 后关闭（F-11）。
+
+    仅调度关闭、不阻塞；空闲 client 的关闭任务由事件循环执行。无运行中事件循环
+    时不做任何事（无法安全 await 关闭，且不得只移除引用不关闭），返回 ``False``。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    _get_strict_client_pool().invalidate_idle()
+    return True
 
 
 async def aclose_strict_client_pool() -> None:
@@ -2139,6 +2207,11 @@ class LiteLLMClient:
                         )
                     usage = normalize_litellm_usage(getattr(response, "usage", None))
                     actual_model = getattr(response, "model", None)
+                    # F-07：非流分支同样提取思考模型推理正文，保证流/非流 metadata 契约一致
+                    # （缺失不写键，R21 不用空串伪装）。
+                    reasoning_raw = getattr(message, "reasoning_content", None)
+                    if isinstance(reasoning_raw, str) and reasoning_raw:
+                        adapter_metadata["reasoning_content"] = reasoning_raw
         except asyncio.CancelledError:
             await _audit_egress_outcome(status="cancelled", error_category="cancelled", **audit_kwargs)
             raise  # R2: 必须传播

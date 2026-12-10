@@ -1162,6 +1162,11 @@ class StockAnalysisService:
             "succeeded",
             agent_call=agent_call,
         )
+        # F-07：与旧链对齐——思考模型推理正文随成功输出回写（仅 meta 有值时写键，
+        # 缺失保持缺省，R21 不以空串伪装）。
+        reasoning_content = meta.get("reasoning_content")
+        if isinstance(reasoning_content, str) and reasoning_content:
+            output["reasoning_content"] = reasoning_content
         # D6-05：回填展示用真实用量/费用（未知费用保持 None，R21 不伪装为 0）。
         usage_summary, cost_cny = _scenario_usage_cost(exec_result, meta)
         if usage_summary is not None:

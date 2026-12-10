@@ -412,6 +412,52 @@ async def test_execute_scenario_analysis_uses_call_identity_for_invocation_and_r
     assert result["execution_metadata"]["stock_agent_call"] == call.as_metadata()
 
 
+@pytest.mark.asyncio
+async def test_execute_scenario_analysis_passes_reasoning_content_to_output():
+    """F-07：思考模型推理正文随成功输出回写；metadata 无值时不写键（R21）。"""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from core.model_management_types import CandidateDecision, ScenarioExecutionResult
+    from services.ai_service.scenario_executor import ScenarioOutput
+    from services.ai_service.stock_analysis import StockAnalysisService
+
+    call = _call()
+
+    def _exec_result(metadata: dict) -> ScenarioExecutionResult:
+        return ScenarioExecutionResult(
+            scenario_id="stock_analysis",
+            invocation_id=call.call_id,
+            status="succeeded",
+            outputs=(ScenarioOutput(output={"score": 80, "confidence": 60}, metadata=metadata),),
+            candidate_decisions=(
+                CandidateDecision(
+                    task_id="analysis", candidate_index=0, connection_id="conn-1", decision="succeeded", reason="ok"
+                ),
+            ),
+            actual_usage=(),
+        )
+
+    async def _run(metadata: dict) -> dict:
+        dispatch = MagicMock()
+        dispatch.route_revision = 3
+        dispatch.total_timeout_seconds = 30.0
+        dispatch.snapshot.config_revision = 7
+        dispatch.executor.execute = AsyncMock(return_value=_exec_result(metadata))
+        service = StockAnalysisService(MagicMock())
+        return await service._execute_scenario_analysis(
+            dispatch=dispatch,
+            messages=[{"role": "system", "content": "sys"}, {"role": "user", "content": "u"}],
+            learning_meta=None,
+            agent_call=call,
+        )
+
+    with_reasoning = await _run({"actual_model": "m-1", "reasoning_content": "先看估值"})
+    assert with_reasoning["reasoning_content"] == "先看估值"
+
+    without_reasoning = await _run({"actual_model": "m-1"})
+    assert "reasoning_content" not in without_reasoning
+
+
 def _call():
     from core.model_management_types import new_stock_agent_batch
 
