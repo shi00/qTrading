@@ -3469,16 +3469,36 @@ jobs:
           }
 
 
-  flaky-detection:
-    name: Flaky Test Detection (advisory)
+  # 分片并行（2026-12-06~10 连续 nightly 均在 45 分钟上限被取消，Detect flaky 从未跑完）：
+  # 每轮完整 tests/unit/ 已由 pyproject addopts 的 -n auto 用满 runner 的 4 核，单 job 内
+  # 已无并发余量；改为 5 个并行 job 各跑 2 轮（--run-offset 让报告名全局唯一），仍保留完整
+  # 10 轮。分片报告（run_<n>.json + run_<n>.rc）作为工件上传，由 flaky-detection 汇总 job
+  # 用 --compare 比较；任一分片失败/缺工件时汇总以退出码 2 fail-closed，不冒充「无 flaky」。
+  flaky-detection-shards:
+    name: Flaky Detection Shards (advisory)
     runs-on: ubuntu-latest
-    # 默认 10 轮完整 tests/unit/（约 1.5 万用例）实测需 23~33 分钟，
-    # 30 分钟预算在常规 runner 上会中途超时被取消，放宽至 45 分钟留足余量。
-    timeout-minutes: 45
+    timeout-minutes: 25
     permissions:
       contents: read
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 5 分片 × 2 轮 = 完整 10 轮；run-offset 必须按分片数递增。
+          - shard: 0
+            run-offset: 0
+          - shard: 1
+            run-offset: 2
+          - shard: 2
+            run-offset: 4
+          - shard: 3
+            run-offset: 6
+          - shard: 4
+            run-offset: 8
+    env:
+      UV_CACHE_DIR: /tmp/uv-cache
 
     steps:
       - name: Checkout Code
@@ -3496,6 +3516,18 @@ jobs:
 
       - name: Install uv
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+        with:
+          # 与 ci-checks 一致：setup-uv 默认缓存键绑定仓库未跟踪的 uv.lock，每次冷装约 4 分钟；
+          # 分片后每个 job 都要装依赖，故改由 actions/cache 显式缓存 UV_CACHE_DIR。
+          enable-cache: false
+
+      - name: Cache uv build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: /tmp/uv-cache
+          key: uv-linux-py314-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
+          restore-keys: |
+            uv-linux-py314-
 
       - name: Install dependencies
         run: |
@@ -3503,11 +3535,13 @@ jobs:
           uv pip install --system -r requirements-optional.txt
           uv pip install --system -r requirements-dev.txt
 
-      # 污染探测：3 次不同文件顺序的串行重跑（3 次合计约 2 分钟），成本高且 xdist 会掩盖问题，
-      # 故只在此 nightly job 跑一次；PR 单测已通过 --deselect 排除。放在 flaky 检测之前，
-      # 避免 detect_flaky 以退出码 1（检出 flaky）时跳过本 step。
+      # 污染探测：3 次不同文件顺序的串行重跑（3 次合计约 2 分钟），成本高且 xdist 会掩盖
+      # 问题，故只在整个 nightly 跑一次（shard 0）；放在 detect 之前，避免 detect 以退出码 1
+      # （检出 flaky）时跳过本 step。
       - name: Pollution probe (order shuffle)
-        timeout-minutes: 12
+        if: matrix.shard == 0
+        # 正常约 2 分钟；上限压到 8 分钟，给 shard 0（唯一还串行跑探测的腿）留出确定余量。
+        timeout-minutes: 8
         # pyproject addopts 带 --timeout=300（per-test 上限），而本 step 内含 3 次串行重跑，
         # 合计可能超过 300s，故显式关闭 per-test timeout，由 step 级 timeout-minutes 兜底。
         run: python -m pytest tests/unit/test_pollution_detection.py -v --tb=short --timeout=0
@@ -3517,8 +3551,52 @@ jobs:
         # 确保污染探测失败时仍产出 flaky 信号。
         if: always()
         run: >-
-          python scripts/detect_flaky.py --deselect
+          python scripts/detect_flaky.py --runs 2 --run-offset ${{ matrix.run-offset }}
+          --workdir flaky-runs --deselect
           tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset
+
+      - name: Upload shard reports
+        # 除取消外都上传：退出码 1 表示「检出 flaky」，同样是有效结果，必须让汇总 job 拿到
+        # 报告才能列出 flaky；退出码 2（无效轮次）时缺失的 run 文件由汇总 fail-closed 处理。
+        # if-no-files-found 默认 warn：无文件时汇总仍按缺报告退出 2，不会冒充「无 flaky」。
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: flaky-runs-${{ matrix.shard }}
+          path: flaky-runs/
+          retention-days: 7
+
+  # 汇总 job：只比较分片报告，不重复跑 pytest（依赖安装已由各分片承担）。
+  flaky-detection:
+    name: Flaky Test Detection (advisory)
+    needs: [flaky-detection-shards]
+    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    continue-on-error: true
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Download shard reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: flaky-runs-*
+          path: flaky-runs
+          merge-multiple: true
+
+      - name: Compare shard reports (advisory)
+        # 矩阵腿数 × 每腿轮数必须等于 --runs（当前 5 × 2 = 10）；调整分片时两处同步修改，
+        # 不一致会让汇总因缺 run_<n>.json 退出 2（fail-closed，不会误报无 flaky）。
+        run: python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs
 
   # 聚合门禁：main 分支的 required status check（与 docs-ci.yml 的 Docs Consistency Check 并列）。
   # 独立的聚合 job 而非直接 required 各矩阵 job 的原因：

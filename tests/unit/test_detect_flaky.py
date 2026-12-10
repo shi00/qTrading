@@ -647,3 +647,214 @@ class TestMainFailClosed:
         # 旧的同名报告必须被清理（存在等价于本轮刚生成），且不得误删 workdir 下其他文件
         assert not stale_report.exists()
         assert user_file.exists()
+
+
+def _write_run_report(workdir: Path, run_number: int, tests: list[dict[str, str]], returncode: int = 0) -> Path:
+    """写入一轮 json-report 与退出码侧车（--compare 的输入格式）."""
+    report_path = workdir / f"run_{run_number}.json"
+    report_path.write_text(
+        json.dumps({"summary": {"total": len(tests)}, "tests": tests}),
+        encoding="utf-8",
+    )
+    report_path.with_suffix(".rc").write_text(str(returncode), encoding="utf-8")
+    return report_path
+
+
+class TestShardedRuns:
+    """分片运行：--run-offset 让各 job 的报告文件名不冲突，并保留退出码侧车."""
+
+    def test_run_offset_uses_global_run_numbers(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """正例：--run-offset 2 写入 run_3/run_4，日志按全局轮次编号输出."""
+        report_json = json.dumps(
+            {"summary": {"total": 1, "passed": 1}, "tests": [{"nodeid": "t.py::a", "outcome": "passed"}]}
+        )
+
+        def fake_run(cmd, **_kwargs):
+            Path(cmd[cmd.index("--json-report-file") + 1]).write_text(report_json, encoding="utf-8")
+            mock = MagicMock(spec=subprocess.CompletedProcess)
+            mock.returncode = 0
+            return mock
+
+        with patch("subprocess.run", side_effect=fake_run):
+            from scripts.detect_flaky import main
+
+            exit_code = main(["--path", "tests/unit/", "--runs", "2", "--run-offset", "2", "--workdir", str(tmp_path)])
+
+        assert exit_code == 0
+        assert (tmp_path / "run_3.json").exists()
+        assert (tmp_path / "run_4.json").exists()
+        assert not (tmp_path / "run_1.json").exists()
+        # 退出码侧车供 --compare 复核报告与退出码一致性
+        assert (tmp_path / "run_3.rc").read_text(encoding="utf-8") == "0"
+        captured = capsys.readouterr()
+        assert "运行 3（本分片第 1/2 轮）" in captured.out
+        assert "运行 4（本分片第 2/2 轮）" in captured.out
+
+    def test_run_offset_labels_failures_with_global_round_numbers(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """正例：分片内的失败轮次与摘要使用全局轮次号（offset=2 时第 2 轮失败记为 run 4）."""
+        reports = [
+            {"summary": {"total": 1, "passed": 1}, "tests": [{"nodeid": "t.py::flaky", "outcome": "passed"}]},
+            {
+                "summary": {"total": 1, "failed": 1},
+                "tests": [
+                    {
+                        "nodeid": "t.py::flaky",
+                        "outcome": "failed",
+                        "call": {"longrepr": "AssertionError: boom"},
+                    }
+                ],
+            },
+        ]
+        call_count = [0]
+
+        def fake_run(cmd, **_kwargs):
+            idx = call_count[0]
+            call_count[0] += 1
+            Path(cmd[cmd.index("--json-report-file") + 1]).write_text(json.dumps(reports[idx]), encoding="utf-8")
+            mock = MagicMock(spec=subprocess.CompletedProcess)
+            mock.returncode = 1 if idx == 1 else 0
+            return mock
+
+        with patch("subprocess.run", side_effect=fake_run):
+            from scripts.detect_flaky import main
+
+            exit_code = main(["--path", "tests/unit/", "--runs", "2", "--run-offset", "2", "--workdir", str(tmp_path)])
+
+        assert exit_code == 1
+        captured = capsys.readouterr()
+        assert "[4]" in captured.out
+        assert "run 4: AssertionError: boom" in captured.out
+
+
+class TestCompareMode:
+    """--compare：分片并行后由汇总 job 比较已落盘的报告，不重新运行 pytest."""
+
+    def test_compare_no_flaky_when_all_runs_consistent(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """正例：3 轮一致通过，退出码 0."""
+        for run_number in (1, 2, 3):
+            _write_run_report(tmp_path, run_number, [{"nodeid": "t.py::a", "outcome": "passed"}])
+
+        with patch("subprocess.run", side_effect=AssertionError("--compare 不应运行 pytest")):
+            from scripts.detect_flaky import main
+
+            exit_code = main(["--compare", "--runs", "3", "--workdir", str(tmp_path)])
+
+        assert exit_code == 0
+        captured = capsys.readouterr()
+        assert "未检测到 flaky 测试" in captured.out
+
+    def test_compare_detects_flaky(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """正例：轮 2 失败，退出码 1 并定位 nodeid 与失败轮次."""
+        _write_run_report(tmp_path, 1, [{"nodeid": "t.py::flaky", "outcome": "passed"}])
+        _write_run_report(
+            tmp_path,
+            2,
+            [{"nodeid": "t.py::flaky", "outcome": "failed", "call": {"longrepr": "AssertionError: boom"}}],
+            returncode=1,
+        )
+        _write_run_report(tmp_path, 3, [{"nodeid": "t.py::flaky", "outcome": "passed"}])
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "3", "--workdir", str(tmp_path)])
+
+        assert exit_code == 1
+        captured = capsys.readouterr()
+        assert "t.py::flaky" in captured.out
+        assert "[2]" in captured.out
+        # 摘要提取路径：失败轮 longrepr 必须出现在 stdout 摘要中
+        assert "run 2: AssertionError: boom" in captured.out
+
+    def test_compare_returns_two_when_report_missing(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """边界：任一分片报告缺失（如该分片 job 失败未上传），不得冒充无 flaky."""
+        _write_run_report(tmp_path, 1, [{"nodeid": "t.py::a", "outcome": "passed"}])
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "2", "--workdir", str(tmp_path)])
+
+        assert exit_code == 2
+        captured = capsys.readouterr()
+        assert "运行 2 缺少 json-report" in captured.err
+        assert "未检测到 flaky 测试" not in captured.out
+
+    def test_compare_returns_two_when_returncode_sidecar_missing(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """边界：缺退出码侧车无法复核报告，必须 fail-closed."""
+        report_path = _write_run_report(tmp_path, 1, [{"nodeid": "t.py::a", "outcome": "passed"}])
+        report_path.with_suffix(".rc").unlink()
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "1", "--workdir", str(tmp_path)])
+
+        assert exit_code == 2
+        captured = capsys.readouterr()
+        assert "缺少退出码记录" in captured.err
+
+    def test_compare_returns_two_when_report_empty(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """边界：空报告（收集失败）无效."""
+        _write_run_report(tmp_path, 1, [], returncode=2)
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "1", "--workdir", str(tmp_path)])
+
+        assert exit_code == 2
+        captured = capsys.readouterr()
+        assert "未收集到任何测试" in captured.err
+
+    def test_compare_returns_two_when_report_unparsable(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """边界：json-report 不可解析，不得以 0 退出."""
+        (tmp_path / "run_1.json").write_text("{not-json", encoding="utf-8")
+        (tmp_path / "run_1.rc").write_text("0", encoding="utf-8")
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "1", "--workdir", str(tmp_path)])
+
+        assert exit_code == 2
+        captured = capsys.readouterr()
+        assert "json-report 不可解析" in captured.err
+
+    def test_compare_returns_two_when_returncode_contradicts_report(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """边界：退出码与报告矛盾（rc=1 但报告全 pass）视为无效轮次."""
+        _write_run_report(tmp_path, 1, [{"nodeid": "t.py::a", "outcome": "passed"}], returncode=1)
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "1", "--workdir", str(tmp_path)])
+
+        assert exit_code == 2
+        captured = capsys.readouterr()
+        assert "退出码 1 但 json-report 中无 failed/error 用例" in captured.err
+
+    def test_compare_returns_two_when_all_rounds_fail_consistently(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """契约：全部轮次一致失败不是「无 flaky」，必须 fail-closed."""
+        for run_number in (1, 2):
+            _write_run_report(
+                tmp_path,
+                run_number,
+                [{"nodeid": "t.py::always_fails", "outcome": "failed", "call": {"longrepr": "AssertionError"}}],
+                returncode=1,
+            )
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "2", "--workdir", str(tmp_path)])
+
+        assert exit_code == 2
+        captured = capsys.readouterr()
+        assert "一致失败用例" in captured.err
+        assert "未检测到 flaky 测试" not in captured.out
