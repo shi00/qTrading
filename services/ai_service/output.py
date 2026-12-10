@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+from typing import Literal
 
 from core.prompt_base import (
     CONCLUSION_LABEL_FIELD,
@@ -62,6 +63,9 @@ ANALYSIS_METADATA_FIELDS: tuple[str, ...] = ("model", "usage", "cost", "reasonin
 ANALYSIS_ALLOWED_FIELDS: frozenset[str] = frozenset(
     ANALYSIS_REQUIRED_FIELDS + ANALYSIS_OPTIONAL_FIELDS + ANALYSIS_METADATA_FIELDS
 )
+# F-10：strict json_schema 的解码期枚举约束。Literal 取值必须与
+# ``core/prompt_base.CONCLUSION_LABELS`` 严格一致（由单测锁定，防止两处枚举漂移）。
+ConclusionLabel = Literal["strong_buy", "watchlist", "uncertain", "reject"]
 
 
 class StockAnalysisOutput(BaseModel):
@@ -74,7 +78,7 @@ class StockAnalysisOutput(BaseModel):
     部分供应商 strict 转换不支持）。
     """
 
-    conclusion_label: str
+    conclusion_label: ConclusionLabel
     score: float
     confidence: float
     uncertainty_factors: list[str]
