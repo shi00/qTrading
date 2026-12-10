@@ -515,9 +515,12 @@ def _build_artifacts_tab(
     on_copy_artifacts: Callable[[], str | None] | None,
     on_artifact_copy_done: Callable[[], None] | None,
     on_artifact_copy_failed: Callable[[], None] | None,
-    on_request_export: Callable[[], Awaitable[None]] | None,
-    on_confirm_export: Callable[[], Awaitable[None]] | None,
-    on_cancel_export: Callable[[], None] | None,
+    on_request_export: Callable[[], Awaitable[None]] | None = None,
+    on_confirm_export: Callable[[], Awaitable[None]] | None = None,
+    on_cancel_export: Callable[[], None] | None = None,
+    on_request_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_confirm_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_cancel_custom_table_export: Callable[[], None] | None = None,
 ) -> ft.Column:
     """成果与导出 Tab：成果卡、按需正文读取、选择/复制/导出入口。"""
 
@@ -536,6 +539,9 @@ def _build_artifacts_tab(
         on_request_export=on_request_export,
         on_confirm_export=on_confirm_export,
         on_cancel_export=on_cancel_export,
+        on_request_custom_table_export=on_request_custom_table_export,
+        on_confirm_custom_table_export=on_confirm_custom_table_export,
+        on_cancel_custom_table_export=on_cancel_custom_table_export,
     )
     return ft.Column(rows, spacing=AppStyles.SPACING_SM, scroll=ft.ScrollMode.AUTO, expand=True)
 
@@ -594,6 +600,9 @@ def _build_body(
     on_request_export: Callable[[], Awaitable[None]] | None = None,
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
+    on_request_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_confirm_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_cancel_custom_table_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
     on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
     on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
@@ -790,6 +799,9 @@ def _build_body(
             on_request_export=on_request_export,
             on_confirm_export=on_confirm_export,
             on_cancel_export=on_cancel_export,
+            on_request_custom_table_export=on_request_custom_table_export,
+            on_confirm_custom_table_export=on_confirm_custom_table_export,
+            on_cancel_custom_table_export=on_cancel_custom_table_export,
         ),
     ]
     safe_index = selected_tab if 0 <= selected_tab < len(tab_pages) else 0
@@ -897,6 +909,9 @@ def ResearchObserverPanel(
     on_request_export: Callable[[], Awaitable[None]] | None = None,
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
+    on_request_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_confirm_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_cancel_custom_table_export: Callable[[], None] | None = None,
     message_handlers: MessageActionHandlers | None = None,
     on_option_toggle: Callable[[str, str, str], None] = _ignore_three_texts,
     on_question_draft_change: Callable[[str, str, str], None] = _ignore_three_texts,
@@ -1056,6 +1071,9 @@ def ResearchObserverPanel(
         on_request_export=on_request_export,
         on_confirm_export=on_confirm_export,
         on_cancel_export=on_cancel_export,
+        on_request_custom_table_export=on_request_custom_table_export,
+        on_confirm_custom_table_export=on_confirm_custom_table_export,
+        on_cancel_custom_table_export=on_cancel_custom_table_export,
         message_handlers=message_handlers,
         on_refresh=on_refresh,
         on_close=on_close,

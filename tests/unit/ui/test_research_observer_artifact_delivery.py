@@ -190,6 +190,16 @@ class _FakeDelivery:
         self.preview_calls: list[dict[str, Any]] = []
         self.inspect_calls: list[str] = []
         self.export_calls: list[dict[str, Any]] = []
+        self.custom_table_calls: list[dict[str, Any]] = []
+        self.custom_table_error: Exception | None = None
+        self.custom_table_result: Any = SimpleNamespace(
+            target_path=r"C:\exports\cross.xlsx",
+            format="xlsx",
+            row_count=2,
+            column_keys=("ts_code", "score"),
+            byte_count=128,
+            digest="c" * 64,
+        )
 
     async def preview(self, **kwargs: Any) -> Any:
         self.preview_calls.append(kwargs)
@@ -212,6 +222,12 @@ class _FakeDelivery:
             staged_cleaned=getattr(self._receipt, "staged_cleaned", True),
             target_path=kwargs["target_path"],
         )
+
+    async def export_custom_table(self, **kwargs: Any) -> Any:
+        self.custom_table_calls.append(kwargs)
+        if self.custom_table_error is not None:
+            raise self.custom_table_error
+        return self.custom_table_result
 
 
 def _vm(
@@ -542,6 +558,99 @@ def test_locale_keys_are_bilingual() -> None:
 
 
 # ----------------------------------------------------------------------
+# 自定义列横评导出（ADR-0021 Phase 2B）
+# ----------------------------------------------------------------------
+
+
+def _body_with_rows(rows: int = 2, columns: tuple[str, ...] = ("ts_code", "score")) -> LoadedArtifactBody:
+    return LoadedArtifactBody(
+        key="a-1:1",
+        body_text="{}",
+        body_available=True,
+        unavailable_reason=None,
+        truncated=False,
+        object_row_count=rows,
+        object_column_keys=columns,
+    )
+
+
+def test_custom_table_export_requires_loaded_object_rows() -> None:
+    delivery = _FakeDelivery()
+    vm = _vm(bodies=(_body_with_rows(rows=0, columns=()),), delivery=delivery)
+    vm._set_state(artifact_export_target_path=r"C:\exports\cross.xlsx")
+
+    asyncio.run(vm.request_custom_table_export())
+
+    assert vm.state.artifact_custom_table_error_key == "agent_research_custom_table_no_rows"
+    assert delivery.inspect_calls == []
+    assert delivery.custom_table_calls == []
+
+
+def test_custom_table_export_missing_target_runs_without_confirmation() -> None:
+    delivery = _FakeDelivery(probe=_probe(exists=False))
+    vm = _vm(bodies=(_body_with_rows(),), delivery=delivery)
+    vm._set_state(artifact_export_target_path=r"C:\exports\cross.xlsx")
+
+    asyncio.run(vm.request_custom_table_export())
+
+    assert delivery.inspect_calls == [r"C:\exports\cross.xlsx"]
+    assert len(delivery.custom_table_calls) == 1
+    call = delivery.custom_table_calls[0]
+    assert call["expected_existing"] is False
+    assert call["columns"] == ()
+    assert vm.state.artifact_custom_table_result is not None
+    assert vm.state.artifact_custom_table_result.row_count == 2
+    assert vm.state.artifact_custom_table_result.column_count == 2
+
+
+def test_custom_table_export_existing_target_binds_confirmation_then_writes() -> None:
+    delivery = _FakeDelivery(probe=_probe(exists=True, digest="b" * 64, size=5))
+    vm = _vm(bodies=(_body_with_rows(),), delivery=delivery)
+    vm._set_state(artifact_export_target_path=r"C:\exports\cross.xlsx")
+
+    asyncio.run(vm.request_custom_table_export())
+
+    confirmation = vm.state.artifact_custom_table_confirmation
+    assert confirmation is not None
+    assert delivery.custom_table_calls == []
+    assert confirmation.digest == "b" * 64
+    assert confirmation.volume_serial == 7
+
+    asyncio.run(vm.confirm_custom_table_export())
+
+    assert len(delivery.custom_table_calls) == 1
+    call = delivery.custom_table_calls[0]
+    assert call["expected_existing"] is True
+    assert call["expected_digest"] == "b" * 64
+    assert call["expected_volume_serial"] == 7
+    assert call["expected_file_id"] == 11
+    assert vm.state.artifact_custom_table_confirmation is None
+    assert vm.state.artifact_custom_table_result is not None
+
+
+def test_custom_table_panel_visible_only_with_object_rows() -> None:
+    state = _vm(bodies=(_body_with_rows(),)).state
+    panel = artifacts_view.build_custom_table_panel(
+        state,
+        on_request=lambda: None,  # type: ignore[arg-type]
+        on_confirm=lambda: None,  # type: ignore[arg-type]
+        on_cancel=lambda: None,
+    )
+    assert isinstance(panel, ft.Container)
+    texts = [item.value for item in _walk(panel) if isinstance(item, ft.Text)]
+    assert I18n.get("agent_research_custom_table_export") in texts
+
+    empty_state = _vm(bodies=(_body_with_rows(rows=0, columns=()),)).state
+    empty_panel = artifacts_view.build_custom_table_panel(
+        empty_state,
+        on_request=lambda: None,  # type: ignore[arg-type]
+        on_confirm=lambda: None,  # type: ignore[arg-type]
+        on_cancel=lambda: None,
+    )
+    assert empty_panel is None
+
+
+# ----------------------------------------------------------------------
 # 组合根适配（预览口径 / 目标探测 / 导出命令）
 # ----------------------------------------------------------------------
 
@@ -564,7 +673,7 @@ class _FakeDao:
         return True
 
 
-def _read(*, body_text: str = "正文", next_cursor: str | None = None) -> Any:
+def _read(*, body_text: str = "正文", next_cursor: str | None = None, result_payload: Any = None) -> Any:
     return SimpleNamespace(
         artifact_id="a-1",
         artifact_version=1,
@@ -575,7 +684,112 @@ def _read(*, body_text: str = "正文", next_cursor: str | None = None) -> Any:
         next_cursor=next_cursor,
         source_ref_states=(),
         result_digest="a" * 64,
+        result_payload=result_payload if result_payload is not None else {},
     )
+
+
+def _rows_read(rows: list[dict[str, Any]]) -> Any:
+    return _read(result_payload={"output": {"object_rows": rows}})
+
+
+def _custom_table_kwargs(target: Path, **overrides: Any) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {
+        "artifact_id": "a-1",
+        "artifact_version": 1,
+        "execution_id": "e-1",
+        "round_id": "r-1",
+        "target_path": str(target),
+        "expected_existing": False,
+        "expected_digest": None,
+        "expected_volume_serial": None,
+        "expected_file_id": None,
+        "columns": None,
+    }
+    kwargs.update(overrides)
+    return kwargs
+
+
+def test_export_custom_table_publishes_rows_and_infers_column_types(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def _export(spec: Any, rows: Any) -> bytes:
+        captured["spec"] = spec
+        captured["rows"] = rows
+        return b"xlsx-bytes"
+
+    monkeypatch.setattr(agent_wiring, "export_table_xlsx", _export)
+    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    target = tmp_path / "cross.xlsx"
+    dao = _FakeDao(
+        [
+            _rows_read(
+                [
+                    {"ts_code": "600000.SH", "score": 1.5, "ok": True},
+                    {"ts_code": "000001.SZ"},
+                ]
+            )
+        ]
+    )
+    adapter = AgentArtifactDelivery(dao=dao, user_scope="u", store=object())
+
+    result = asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+
+    assert target.read_bytes() == b"xlsx-bytes"
+    assert result.row_count == 2
+    assert result.column_keys == ("ts_code", "score", "ok")
+    assert result.byte_count == len(b"xlsx-bytes")
+    assert result.format == "xlsx"
+    column_types = {column.key: column.value_type for column in captured["spec"].columns}
+    assert column_types == {"ts_code": "str", "score": "float", "ok": "bool"}
+    # R21：缺失键保持缺失，不补 0/空串。
+    assert captured["rows"][1] == {"ts_code": "000001.SZ"}
+
+
+def test_export_custom_table_rejects_missing_rows_and_unknown_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    adapter = AgentArtifactDelivery(dao=_FakeDao([_read(result_payload={})]), user_scope="u", store=object())
+    with pytest.raises(AgentServiceError, match="object rows"):
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(tmp_path / "a.xlsx")))
+
+    adapter = AgentArtifactDelivery(
+        dao=_FakeDao([_rows_read([{"ts_code": "600000.SH"}])]), user_scope="u", store=object()
+    )
+    with pytest.raises(AgentServiceError, match="columns"):
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(tmp_path / "b.xlsx", columns=("unknown",))))
+    assert not (tmp_path / "b.xlsx").exists()
+
+
+def test_export_custom_table_requires_overwrite_confirmation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(agent_wiring, "validate_delivery_target_path", lambda text: str(text))
+    target = tmp_path / "existing.xlsx"
+    target.write_bytes(b"old")
+    adapter = AgentArtifactDelivery(
+        dao=_SequenceDao([_rows_read([{"ts_code": "600000.SH"}]), _rows_read([{"ts_code": "600000.SH"}])]),
+        user_scope="u",
+        store=object(),
+    )
+
+    with pytest.raises(AgentServiceError, match="overwrite not confirmed"):
+        asyncio.run(adapter.export_custom_table(**_custom_table_kwargs(target)))
+    assert target.read_bytes() == b"old"  # 未确认不截断旧文件
+
+    with pytest.raises(AgentServiceError, match="target changed"):
+        asyncio.run(
+            adapter.export_custom_table(
+                **_custom_table_kwargs(
+                    target,
+                    expected_existing=True,
+                    expected_digest="f" * 64,
+                    expected_volume_serial=1,
+                    expected_file_id=2,
+                )
+            )
+        )
+    assert target.read_bytes() == b"old"
 
 
 def test_adapter_preview_uses_full_body_and_reports_digest(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -42,12 +42,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import tomllib
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
@@ -110,6 +111,12 @@ from services.agent_service.cleanup_ports import DaoCleanupAdmissionFacts, DaoNa
 from services.agent_service.delivery import WindowsManagedFileStore, _snapshot
 from services.agent_service.delivery_render import render_delivery
 from services.agent_service.delivery_service import DeliveryCommandService, DeliveryContext
+from services.agent_service.dynamic_table import (
+    DynamicTableError,
+    TableColumn,
+    TableSpec,
+    export_table_xlsx,
+)
 from services.agent_service.dispatch import (
     PlanSpecProvider,
     RootWorkflowResultReader,
@@ -1591,6 +1598,94 @@ class DeliveryExportResult:
     target_path: str
 
 
+@dataclass(frozen=True, slots=True)
+class CustomTableExportResult:
+    """自定义列横评导出结果（ADR-0021 Phase 2B；同步文件已发布的事实）。"""
+
+    target_path: str
+    format: str
+    row_count: int
+    column_keys: tuple[str, ...]
+    byte_count: int
+    digest: str
+
+
+def _object_rows_from_payload(payload: Any) -> list[dict[str, Any]]:
+    """从成果保存载荷取 ``output.object_rows``（缺失/空即视为无横评行）。"""
+
+    if not isinstance(payload, Mapping):
+        return []
+    output = payload.get("output")
+    if not isinstance(output, Mapping):
+        return []
+    rows = output.get("object_rows")
+    if not isinstance(rows, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "object_rows item is not a JSON object",
+                "artifact-custom-table",
+            )
+        result.append(dict(row))
+    return result
+
+
+def _column_value_type(rows: Sequence[Mapping[str, Any]], key: str) -> str:
+    """按首个非空值推断导出列类型；混合/无法确定时按文本（保真不丢内容）。"""
+
+    for row in rows:
+        value = row.get(key)
+        if value is None:
+            continue
+        if isinstance(value, bool):
+            return "bool"
+        if isinstance(value, int):
+            return "int"
+        if isinstance(value, float):
+            return "float"
+        return "str"
+    return "str"
+
+
+def _write_custom_table_atomic(
+    spec: TableSpec,
+    rows: Sequence[Mapping[str, Any]],
+    path: Path,
+    *,
+    expected_existing: bool,
+    expected_digest: str | None,
+    expected_volume_serial: int | None,
+    expected_file_id: int | None,
+) -> bytes:
+    """发布前复核目标事实并以临时文件原子替换（E3 覆盖确认；失败不截断旧文件）。"""
+
+    current = _snapshot(path)
+    if bool(current.is_reparse_point):
+        raise OSError("target cannot be a reparse point")
+    if bool(current.exists) != expected_existing:
+        raise OSError("target changed before custom table publish")
+    if expected_existing and (
+        current.digest != expected_digest
+        or current.volume_serial != expected_volume_serial
+        or current.file_id != expected_file_id
+    ):
+        raise OSError("target is not the file confirmed by the user")
+    data = export_table_xlsx(spec, rows)
+    staged = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        staged.write_bytes(data)
+        os.replace(staged, path)
+    finally:
+        try:
+            staged.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return data
+
+
 def _xlsx_field_preview(fields: tuple[DeliveryField, ...]) -> str:
     """XLSX 预览以交付字段表呈现（导出文件仍是工作簿；预览不冒充二进制内容）。"""
 
@@ -1795,6 +1890,144 @@ class AgentArtifactDelivery:
             receipt=outcome.receipt,
             staged_cleaned=outcome.staged_cleaned,
             target_path=path_text,
+        )
+
+    async def export_custom_table(
+        self,
+        *,
+        artifact_id: str,
+        artifact_version: int,
+        execution_id: str,
+        round_id: str,
+        target_path: str,
+        expected_existing: bool,
+        expected_digest: str | None,
+        expected_volume_serial: int | None,
+        expected_file_id: int | None,
+        columns: Sequence[str] | None = None,
+    ) -> CustomTableExportResult:
+        """按成果 ``object_rows`` 直出自定义列横评 xlsx（ADR-0021 Phase 2B）。
+
+        - 行数据只取服务端保存载荷的 ``output.object_rows``，不在 UI 侧重建事实；
+        - 列名为 ``columns``（空/None → 全部出现过的键，按首次出现顺序），未知列拒绝；
+        - 缺失值保持 ``None`` → 空单元格（R21，不填 0/空串）；
+        - 目标已存在时必须携带用户确认过的 digest/volume/file 事实，发布前复核并以
+          临时文件原子替换（E3 覆盖确认，失败不截断旧文件）；
+        - ``export_table_xlsx`` 为同步阻塞调用，统一经 ``ThreadPoolManager(TaskType.IO)``
+          执行（R16）。
+        """
+
+        read = await self._dao.read_artifact(
+            ArtifactReadQuery(
+                artifact_id=artifact_id,
+                artifact_version=artifact_version,
+                execution_id=execution_id,
+                round_id=round_id,
+                limit=1,
+            ),
+            user_scope=self._user_scope,
+        )
+        if (
+            read.artifact_id != artifact_id
+            or read.artifact_version != artifact_version
+            or read.execution_id != execution_id
+            or read.round_id != round_id
+        ):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "artifact identity mismatch",
+                "artifact-custom-table",
+            )
+        rows = _object_rows_from_payload(read.result_payload)
+        if not rows:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "artifact has no object rows",
+                "artifact-custom-table",
+            )
+        available: list[str] = []
+        for row in rows:
+            for key in row:
+                if isinstance(key, str) and key and key not in available:
+                    available.append(key)
+        requested = tuple(columns) if columns else tuple(available)
+        unknown = [key for key in requested if key not in available]
+        if not requested or unknown:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "custom table columns are empty or unknown",
+                "artifact-custom-table",
+            )
+        try:
+            spec = TableSpec(
+                name="CrossReviewTable",
+                columns=tuple(
+                    TableColumn(key=key, label=key, value_type=cast(Any, _column_value_type(rows, key)))
+                    for key in requested
+                ),
+            )
+        except DynamicTableError as exc:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "custom table columns are invalid",
+                "artifact-custom-table",
+            ) from exc
+        path_text = validate_delivery_target_path(target_path)
+        path = Path(path_text)
+        probe = await self._run_blocking(_snapshot, path)
+        if bool(probe.is_reparse_point):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "custom table target cannot be a reparse point",
+                "artifact-custom-table",
+            )
+        if bool(probe.exists) and not expected_existing:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "custom table target exists; overwrite not confirmed",
+                "artifact-custom-table",
+            )
+        if expected_existing and (
+            not bool(probe.exists)
+            or probe.digest != expected_digest
+            or probe.volume_serial != expected_volume_serial
+            or probe.file_id != expected_file_id
+        ):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "custom table target changed since confirmation",
+                "artifact-custom-table",
+            )
+        try:
+            data = await self._run_blocking(
+                _write_custom_table_atomic,
+                spec,
+                rows,
+                path,
+                expected_existing=expected_existing,
+                expected_digest=expected_digest,
+                expected_volume_serial=expected_volume_serial,
+                expected_file_id=expected_file_id,
+            )
+        except DynamicTableError as exc:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "custom table rows do not satisfy the column contract",
+                "artifact-custom-table",
+            ) from exc
+        except OSError as exc:
+            raise AgentServiceError(
+                AgentErrorCode.PERSISTENCE_UNAVAILABLE,
+                "custom table publish failed",
+                "artifact-custom-table",
+            ) from exc
+        return CustomTableExportResult(
+            target_path=path_text,
+            format="xlsx",
+            row_count=len(rows),
+            column_keys=requested,
+            byte_count=len(data),
+            digest=hashlib.sha256(data).hexdigest(),
         )
 
     async def _read_complete(

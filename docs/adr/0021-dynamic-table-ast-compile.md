@@ -39,7 +39,7 @@
 ### 4. 与现有交付链路的关系
 
 - 本模块只负责「自定义列 → 受校验的 Pydantic 表 → xlsx 字节」；不替换 `delivery_render` 的字段转储语义，也不改变叶 Agent 输出契约；
-- UI 触发点（用户在哪里录入自定义列、由哪条研究动作产出表数据）为后续独立任务；本次落地的是可复用、可测试的服务层能力与安全边界。
+- 窄修订（2026-12-10，Phase 2B）：已接通 UI 触发点——成果保存载荷含 `output.object_rows` 时，观察层成果区出现「自定义列横评导出」入口；`AgentArtifactDelivery.export_custom_table` 按 `object_rows` 直接生成工作表（列键默认取全部出现键，缺失值保持空单元格，R21），目标已存在时沿用覆盖确认绑定 digest/volume/file 事实并以临时文件原子发布（E3）。数据来源限定为**已保存成果**，不引入新的研究动作，也不在 UI 侧重建事实。
 
 ## 后果（Consequences）
 
