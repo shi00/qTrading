@@ -109,6 +109,11 @@ litellm: Any = None
 acompletion: Any = None
 # 独立 import 重试哨兵：避免以 litellm=False 作哨兵与 `litellm is not None` 判空冲突。
 _litellm_import_attempted = False
+# F-11：import 是否已「结束」（成功或永久失败）。``_litellm_import_attempted`` 在
+# 导入开始即置 True，不能区分「导入中」与「已结束」：异步加载包装器的无锁快路径
+# 必须等导入真正结束后才可用，否则会把导入中误判为不可用、或失败后每次调用都
+# 重复抢 loop-local 锁。仅由 ``_ensure_litellm_loaded`` 的 finally 置 True。
+_litellm_import_finished = False
 
 # L4：litellm.Router 惰性加载全局。_litellm_router 缓存单例 Router 实例（跨请求复用
 # 内部的鲁棒性健康检查/重试/fallback 状态），_router_import_attempted 为构造哨兵，
@@ -510,6 +515,9 @@ def _ensure_litellm_loaded() -> bool:
             _ai.DataSanitizer.sanitize_error(exc),
         )
         return False
+    finally:
+        # 成功 / 永久失败都在此收尾（F-11）：异步加载包装器据此走无锁快路径。
+        _ai._litellm_import_finished = True
 
 
 async def _ensure_litellm_loaded_async() -> bool:
@@ -525,12 +533,14 @@ async def _ensure_litellm_loaded_async() -> bool:
     _ai: Any = sys.modules["services.ai_service"]
     if _ai._ensure_litellm_loaded is not _ensure_litellm_loaded:
         return bool(_ai._ensure_litellm_loaded())
-    # 仅当导入已完成且可用时才走无锁快路径；``_litellm_import_attempted`` 在
-    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才置 True——若在此
-    # 直接返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
-    # auto_probe 会抛 not installed）。导入中必须进入 loop-local 锁等待首个完成。
-    if _ai._litellm_import_attempted and _ai.LITELLM_AVAILABLE:
-        return True
+    # 仅当导入已「结束」时才走无锁快路径（F-11）：``_litellm_import_attempted`` 在
+    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才确定——若在此直接
+    # 返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
+    # auto_probe 会抛 not installed）；导入成功但尚未结束时同样必须进锁等待。
+    # ``_litellm_import_finished`` 在 finally 置 True，失败（持久不可用）后每次
+    # 调用也直接返回缓存结果，不再重复抢 loop-local 锁。
+    if _ai._litellm_import_finished:
+        return bool(_ai.LITELLM_AVAILABLE)
 
     from utils.loop_local import get_loop_local
 
@@ -762,6 +772,8 @@ class _StrictClientPool:
         self._clients: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
         self._in_use: dict[tuple[Any, ...], int] = {}
         self._close_tasks: set[asyncio.Task] = set()
+        # 配置热重载时仍在用的旧键（F-11）：release() 计数归零后关闭并移除。
+        self._stale_keys: set[tuple[Any, ...]] = set()
 
     def acquire(self, key: tuple[Any, ...], factory: Any) -> Any | None:
         client = self._clients.get(key)
@@ -772,6 +784,9 @@ class _StrictClientPool:
             self._clients[key] = client
         else:
             self._clients.move_to_end(key)
+        # 同键复用即视为该凭证重新启用：撤销热重载时留下的过期标记，避免后续
+        # release() 关掉仍被新在途请求持有的 client。
+        self._stale_keys.discard(key)
         self._in_use[key] = self._in_use.get(key, 0) + 1
         self._evict_overflow()
         return client
@@ -782,8 +797,27 @@ class _StrictClientPool:
             self._in_use[key] = remaining
             return
         self._in_use.pop(key, None)
+        if key in self._stale_keys:
+            # 热重载前发起、重载时仍在途的请求已全部结束：此刻关闭旧 client。
+            self._stale_keys.discard(key)
+            client = self._clients.pop(key, None)
+            if client is not None:
+                self._schedule_close(client)
+            return
         # 全部在用期间的临时超界在释放后收敛（否则峰值后长期超上界）。
         self._evict_overflow()
+
+    def invalidate_idle(self) -> None:
+        """配置热重载（F-11）：释放旧凭证连接，不打断在途请求。
+
+        空闲 client 立即调度关闭并移除池键（含明文旧密钥的键随对象释放）；
+        在用 client 仅标记过期，待 ``release()`` 计数归零后再关闭。调用方必须
+        处于运行中事件循环（关闭任务经 ``loop.create_task`` 调度）。
+        """
+        idle_keys = [key for key in self._clients if self._in_use.get(key, 0) == 0]
+        for key in idle_keys:
+            self._schedule_close(self._clients.pop(key))
+        self._stale_keys.update(key for key, count in self._in_use.items() if count > 0)
 
     def _evict_overflow(self) -> None:
         while len(self._clients) > self._maxsize:
@@ -805,6 +839,7 @@ class _StrictClientPool:
         clients = list(self._clients.values())
         self._clients.clear()
         self._in_use.clear()
+        self._stale_keys.clear()
         for client in clients:
             await _close_pooled_client(client, label="shutdown")
         if self._close_tasks:
@@ -823,6 +858,20 @@ def reset_strict_client_pool() -> None:
     from utils.loop_local import del_loop_local
 
     del_loop_local(_STRICT_CLIENT_POOL_KEY)
+
+
+def invalidate_strict_client_pool() -> bool:
+    """配置热重载：关闭空闲旧 client，在用 client 在 release 后关闭（F-11）。
+
+    仅调度关闭、不阻塞；空闲 client 的关闭任务由事件循环执行。无运行中事件循环
+    时不做任何事（无法安全 await 关闭，且不得只移除引用不关闭），返回 ``False``。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    _get_strict_client_pool().invalidate_idle()
+    return True
 
 
 async def aclose_strict_client_pool() -> None:
