@@ -541,6 +541,59 @@ class TestBuildChatTurnRequest:
         request.ensure_valid()
 
     @pytest.mark.asyncio
+    async def test_wrap_up_none_keeps_only_output_tools(self):
+        # WrapUpAtLimits 收尾轮：tool_choice="none" + ToolOutput 时只发 output_tools，
+        # 且不把 "none" 透传（否则供应商禁止调用 submit_research_report，partial 抢救必失败）。
+        params = _params(
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice="none"),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["submit_research_report"]
+        assert request.tool_choice is None
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_none_without_output_tools_passes_through(self):
+        # 无 output_tools 时 "none" 仍是合法的「本轮禁止工具调用」语义，原样透传。
+        params = _params(function_tools=[_tool("read_prepared_source")])
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice="none"),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["read_prepared_source"]
+        assert request.tool_choice == "none"
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_gateway_request_wrap_up_sends_only_output_tools(self):
+        # 端到端（GatewayModel.request → 执行器）：收尾轮外发载荷只含输出工具且无 tool_choice。
+        executor = _FakeExecutor(_succeeded_outcome())
+        model = _gateway(executor)
+        params = _params(
+            output_mode="tool",
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice="none"),
+            params,
+        )
+        sent = executor.calls[0]["request"]
+        assert [tool.name for tool in sent.tools] == ["submit_research_report"]
+        assert sent.tool_choice is None
+
+    @pytest.mark.asyncio
     async def test_cache_retention_projected(self):
         request = build_chat_turn_request(
             [ModelRequest(parts=[UserPromptPart(content="go")])],

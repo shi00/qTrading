@@ -655,17 +655,27 @@ def build_chat_turn_request(
     )
     output_object = model_request_parameters.output_object
     frozen_params, tool_choice, cache_policy, thinking_policy = _project_settings(model_settings)
+    # WrapUpAtLimits 收尾轮会下发 tool_choice="none"：若使用 ToolOutput，必须移除
+    # 普通 function_tools、仅保留 output_tools，且不得把 "none" 发往供应商，否则
+    # 模型被协议禁止调用 submit_research_report，partial 抢救路径必然失败。
+    # 无 output_tools 时维持原语义（普通工具收尾仍禁用工具调用）。
+    if tool_choice == "none" and output_tools:
+        effective_tools = output_tools
+        effective_tool_choice = None
+    else:
+        effective_tools = (*function_tools, *output_tools)
+        effective_tool_choice = tool_choice
     request = ChatTurnRequest(
         model_call_id=model_call_id,
         messages=tuple(chat_messages),
         instructions=tuple(instructions),
-        tools=(*function_tools, *output_tools),
+        tools=effective_tools,
         output_schema=output_object.json_schema if output_object is not None else None,
         frozen_params=frozen_params,
         max_output_tokens=model_settings.get("max_tokens"),
         deadline=_deadline_from_settings(model_settings, default_timeout=default_timeout),
         output_mode=cast("ChatOutputMode", output_mode),
-        tool_choice=tool_choice,
+        tool_choice=effective_tool_choice,
         cache_policy=cache_policy,
         thinking_policy=thinking_policy,
     )
