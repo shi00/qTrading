@@ -1311,11 +1311,31 @@ def _supports_prompt_cache_key(provider: str, api_base: str | None, adapter_opti
     return (urlparse(api_base).hostname or "").lower() == _OPENAI_DEFAULT_HOST
 
 
-def _prompt_cache_key_for(prefix: str, messages: list[dict]) -> str:
-    """生成非敏感缓存键（仅含哈希摘要，不含 prompt 正文；P1-1）。"""
-    payload = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
-    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
-    return f"qtrading:{prefix}:{digest}"
+def _prompt_cache_key_for(scope: str, messages: list[dict], tools: list[dict] | None = None) -> str:
+    """基于**共享静态前缀**生成稳定的非敏感缓存路由键（F-03，P1-1）。
+
+    仅 system 消息内容与工具定义参与摘要：批量选股的逐股 user prompt、聊天的
+    逐轮历史（user/assistant/tool 消息）不属于共享前缀，纳入后同一 System Prompt
+    会为每个请求生成唯一键，OpenAI 缓存路由 0% 复用（检视 F-03）。system 内容按
+    出现顺序去重（会话级 system 提示可能随历史逐轮重复出现，重复不得改变键）；
+    工具按序列化文本排序后摘要，工具列表顺序变化不影响键（路由稳定）。
+
+    ``scope`` 为调用方给定的稳定路由域（场景 id / 固定通道名），只允许非敏感
+    常量或哈希缩写；键本身只含摘要，不含 prompt 正文与会话明文（R9）。
+    """
+    system_contents = [
+        json.dumps(message.get("content"), ensure_ascii=False, sort_keys=True, default=str)
+        for message in messages
+        if message.get("role") == "system"
+    ]
+    static_payload: dict[str, Any] = {"system": list(dict.fromkeys(system_contents))}
+    if tools:
+        static_payload["tools"] = sorted(
+            json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str) for tool in tools
+        )
+    serialized = json.dumps(static_payload, ensure_ascii=False, sort_keys=True, default=str)
+    digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:12]
+    return f"qtrading:{scope}:{digest}"
 
 
 def build_router_model_list(
@@ -2093,8 +2113,10 @@ class LiteLLMClient:
             and _estimate_tokens(messages[0]["content"], litellm_model) >= _PROMPT_CACHE_MIN_TOKENS
         ):
             request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
-        # P1-1：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需显式
-        # enable_prompt_cache_key）；键为非敏感哈希，杜绝未知参数导致 400/422。
+        # P1-1 / F-03：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需
+        # 显式 enable_prompt_cache_key）；键只由共享静态前缀（system 消息）派生，
+        # 批量选股的逐股 user prompt 不参与——同场景同 System Prompt 的全部股票路由
+        # 到同一缓存分片。键为非敏感哈希，杜绝未知参数导致 400/422。
         if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
             request_params["prompt_cache_key"] = _prompt_cache_key_for(request.scenario_id, messages)
         # P1-4：调用方提供流式回调时走真流（单并发选股分析不再 30~120s 黑盒等待）。
@@ -2367,9 +2389,14 @@ class LiteLLMClient:
                 request_params["cache_control_injection_points"] = _build_cache_injection_points(
                     litellm_messages, chat_tools
                 )
-        # P1-1：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
+        # P1-1 / F-03：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
+        # F-03：不得使用 ``request.model_call_id``（含逐轮 turn_index，每轮新值）或
+        # ``attempt_context.owner_session_id``（scenario_executor 每请求 uuid4 生成的
+        # F23 fencing 身份，非会话身份）作前缀——二者都会让同一 Agent 会话的第 1~N 轮
+        # 产出互不相同的键，破坏跨轮复用。此处只用稳定静态前缀（instructions 转成的
+        # system 消息 + 工具定义）：同一会话各轮 messages 只增长非 system 历史，键保持不变。
         if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
-            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.model_call_id, litellm_messages)
+            request_params["prompt_cache_key"] = _prompt_cache_key_for("agent_chat", litellm_messages, chat_tools)
         thinking_summary_requested = False
         if request.thinking_policy is not None:
             effort = request.thinking_policy.get("effort")
