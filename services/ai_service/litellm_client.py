@@ -53,6 +53,7 @@ from core.model_management_types import (
     FinishReason,
     ImageContentPart,
     InferenceRequest,
+    ModelOutputValidationError,
     ModelTurnProtocolError,
     NormalizedLLMUsage,
     ResolvedConnection,
@@ -307,8 +308,9 @@ async def _consume_unified_single_stream(
     - usage 取末块原始对象（供缓存折扣计价），缺失保持 None（R21 不填 0）；
     - 内容安全拒绝（``delta.refusal`` / ``finish_reason == content_filter``）提炼为
       ``AIContentRefusedError``（策略终态，Executor 据此禁止换候选绕过）；
-    - ``strict_json`` 下断流 / 超时原样重抛（截断 JSON 不得当有效），否则返回
-      已收到的 partial（与旧链非 JSON 路径行为一致）。
+    - ``strict_json`` 下断流 / 超时 / 流正常结束但缺 ``finish_reason``（截断流）一律
+      原样重抛或抛 ``ModelOutputValidationError``（R21：截断 JSON 不得当有效），否则
+      返回已收到的 partial（与旧链非 JSON 路径行为一致）。
     """
 
     import services.ai_service as _ai
@@ -320,6 +322,7 @@ async def _consume_unified_single_stream(
     refusal_parts: list[str] = []
     usage_object: Any = None
     finish_reason: str | None = None
+    actual_model: str | None = None
     content_buf: list[str] = []
     reasoning_buf: list[str] = []
     buffer_chars = 50
@@ -345,6 +348,11 @@ async def _consume_unified_single_stream(
                 usage_raw = getattr(chunk, "usage", None)
                 if usage_raw is not None:
                     usage_object = usage_raw
+                # 部分异步迭代器 / 代理流只在 chunk 上携带生效模型（容器无 .model），
+                # 逐块兜底采集，避免账本与计价丢掉 actual_model。
+                chunk_model = getattr(chunk, "model", None)
+                if isinstance(chunk_model, str) and chunk_model:
+                    actual_model = chunk_model
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue  # usage 终块（choices 为空）仅承载 usage
@@ -414,9 +422,20 @@ async def _consume_unified_single_stream(
             "(delta.refusal / finish_reason=content_filter).",
         )
 
+    # R21：流正常结束但没有终止标记 = 上游提前断流/代理截断，半截 JSON 不得当有效输出。
+    # 已收到的分片此前已 flush 给调用方（保留 exposure 语义，Executor 据此不重试/换候选）；
+    # 拒绝信号优先于截断判定（上面的 content_filter / refusal 分支先行）。
+    if strict_json and finish_reason is None:
+        logger.warning(
+            "[AIService] UnifiedChain | Stream ended without finish_reason after %d chars; "
+            "rejecting truncated output (strict JSON).",
+            sum(len(part) for part in content_parts),
+        )
+        raise ModelOutputValidationError("unified single stream ended without finish_reason")
+
     content = "".join(content_parts)
     reasoning = "".join(reasoning_parts)
-    return content, usage_object, getattr(response, "model", None), reasoning or None
+    return content, usage_object, actual_model or getattr(response, "model", None), reasoning or None
 
 
 def resolve_credential(credential_ref: str | None) -> str | None:
@@ -2111,6 +2130,11 @@ class LiteLLMClient:
                         )
                     usage = normalize_litellm_usage(getattr(response, "usage", None))
                     actual_model = getattr(response, "model", None)
+                    # F-07：非流分支同样提取思考模型推理正文，保证流/非流 metadata 契约一致
+                    # （缺失不写键，R21 不用空串伪装）。
+                    reasoning_raw = getattr(message, "reasoning_content", None)
+                    if isinstance(reasoning_raw, str) and reasoning_raw:
+                        adapter_metadata["reasoning_content"] = reasoning_raw
         except asyncio.CancelledError:
             await _audit_egress_outcome(status="cancelled", error_category="cancelled", **audit_kwargs)
             raise  # R2: 必须传播
