@@ -3115,6 +3115,7 @@
     "model_connection_test_success": "连接测试成功：{latency_ms} ms · 模型 {actual_model} · tokens {input_tokens}/{output_tokens} · 思考 {thinking} / 视觉 {vision}",
  "model_connection_validation_conflict": "连接配置已被其他操作修改，请刷新后重试",
  "model_connection_validation_incomplete": "能力验证未通过：流式回合未完整结束",
+ "model_connection_validation_partial": "已验证流式对话可用，但该连接不支持工具调用（不适用于需要工具的 Agent 场景）：{latency_ms} ms · 模型 {actual_model}",
  "model_connection_validation_requires_saved": "请先保存连接并结束当前编辑后再验证能力",
  "model_connection_validation_running": "正在验证对话与工具能力…",
  "model_connection_validation_success": "能力验证通过：{latency_ms} ms · 模型 {actual_model}（已写回能力证据）",
