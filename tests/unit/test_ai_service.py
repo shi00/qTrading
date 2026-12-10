@@ -26,6 +26,7 @@ from services.ai_service import (
     validate_ai_analysis_response,
 )
 from services.ai_service.news_risk import RiskOutput
+from services.ai_service.output import StockAnalysisOutput
 from services.ai_service.scenario_executor import ScenarioOutput
 from utils.logger import JSONFormatter
 from utils.sanitizers import DataSanitizer
@@ -2121,6 +2122,53 @@ class TestUniversalRulesSeparateSystemMessage:
         user_msgs = [m for m in messages if m["role"] == "user"]
         assert len(user_msgs) == 1
         assert "<user_custom_instructions>" not in user_msgs[0]["content"]
+
+
+class TestLegacyChainStructuredOutputSchema:
+    """S5-1：旧链云端调用补传结构化输出契约（Phase 2 遗漏，与统一链行为一致）。"""
+
+    @pytest.mark.asyncio
+    @patch("utils.config_handler.ConfigHandler.is_ai_local_only_mode", return_value=False)
+    @patch("services.ai_service.ConfigHandler")
+    async def test_legacy_stock_analysis_passes_schema(self, mock_ch, _mock_local_only):
+        mock_ch.get_ai_provider.return_value = "cloud"
+        mock_ch.get_llm_config.return_value = {
+            "api_key": "key",
+            "provider": "deepseek",
+            "base_url": "http://api.test.com",
+        }
+        mock_ch.get_ai_model.return_value = "deepseek-v4-flash"
+        mock_ch.get_ai_api_key.return_value = "key"
+        mock_ch.get_ai_base_url.return_value = "http://api.test.com"
+        mock_ch.get_setting.return_value = False
+        mock_ch.get_ai_system_prompt.return_value = "You are an analyst."
+        svc = AIService()
+        svc._chat_completion_with_failover = AsyncMock(
+            return_value={
+                "conclusion_label": "strong_buy",
+                "score": 80,
+                "confidence": 70,
+                "uncertainty_factors": [],
+                "thinking": "思考",
+                "summary": "买入",
+            }
+        )
+
+        async def fake_resolve():
+            return None
+
+        with (
+            patch("services.ai_service.stock_analysis._resolve_stock_analysis_dispatch", new=fake_resolve),
+            patch("core.prompt_base.get_base_prompt", return_value="Strategy prompt"),
+        ):
+            await svc.analyze_stock(
+                stock_info={"ts_code": "000001.SZ", "name": "test"},
+                tech_info={},
+                news_list=[],
+            )
+        kwargs = svc._chat_completion_with_failover.await_args.kwargs
+        assert kwargs["response_schema"] is StockAnalysisOutput
+        assert kwargs["json_mode"] is True
 
 
 class TestAIServiceAnalyzeStockCloudNotAvailable:
@@ -4278,7 +4326,7 @@ class TestAIServiceResponseSchema:
         assert log_args[1].args == ("boom",)  # 被记录的原异常
         assert log_args[2] == "general"  # 分类类别
         assert "supports_response_schema" in log_args[3]  # 日志消息模板
-        assert log_args[4] == "deepseek-v4-pro"  # 失败时评估的模型名
+        assert log_args[4] == "deepseek/deepseek-v4-pro"  # 失败时评估的模型名（目录归一后）
         assert log_call.kwargs.get("exc_info") is True
 
     def test_support_check_false_when_litellm_not_loaded(self, monkeypatch):

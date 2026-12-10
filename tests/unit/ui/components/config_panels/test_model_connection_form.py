@@ -413,6 +413,20 @@ class TestCatalogAndPricingUI:
         keys = [option.key for option in dropdown.options or []]
         assert {"gpt-4o", "gpt-4o-mini"} <= set(keys)
 
+    def test_catalog_dropdown_enables_native_filter_and_search(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """F-13：目录下拉启用 Flet 原生过滤 / 搜索（百级模型不再纯滚动选型）。"""
+        state = ModelConnectionsState(
+            draft=_draft(adapter_kind=ADAPTER_LITELLM, provider="openai"),
+            catalog_models=(("gpt-4o", 128000), ("gpt-4o-mini", 64000)),
+        )
+        _, _, result, _ = _render_form(state, editor_step=1)
+
+        dropdown = _require_dropdown(result, LABEL_MODEL_CATALOG)
+        assert dropdown.enable_filter is True
+        assert dropdown.enable_search is True
+        # 原生过滤依赖可输入文本框（Flet 官方示例 enable_filter + editable 配套）
+        assert dropdown.editable is True
+
     def test_selecting_catalog_model_schedules_command(self, mock_i18n_state, mock_app_colors_state) -> None:
         state = ModelConnectionsState(
             draft=_draft(adapter_kind=ADAPTER_LITELLM, provider="openai"),

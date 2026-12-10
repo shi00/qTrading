@@ -374,6 +374,9 @@ class TestInvokeChatConnectionNonStream:
             output_tokens=20,
         )
         assert result.transport_state == "ok"
+        # F-02：命中连接的非敏感计价上下文随响应返回（桥层成本回填依据）
+        assert result.provider == "openai"
+        assert result.connection_model == "gpt-4o-mini"
         result.ensure_valid()
 
     async def test_user_multi_text_parts_preserve_order(self):
@@ -502,6 +505,54 @@ class TestInvokeChatConnectionNonStream:
         assert kwargs["max_tokens"] == kwargs["thinking"]["budget_tokens"] + OUTPUT_RESERVE_TOKENS
         assert kwargs["thinking"]["display"] == "summarized"
         assert kwargs["thinking"]["budget_tokens"] < kwargs["max_tokens"]
+
+    async def test_thinking_skipped_for_anthropic_small_max_output_tokens(self):
+        """F-14：Anthropic 输出上限 <= 1024 时 thinking 与 reasoning_effort 均不注入。
+
+        即使模型仍支持推理能力，也不得回落 ``reasoning_effort``——LiteLLM 会将其
+        展开为默认思考预算，与 ``max_tokens <= 1024`` 的 Anthropic 硬约束冲突。
+        """
+
+        request = _chat_request(
+            thinking_policy={"effort": "medium", "summary": True},
+            max_output_tokens=1024,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-5-20250929")
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert "thinking" not in kwargs
+        assert "reasoning_effort" not in kwargs
+        assert kwargs["max_tokens"] == 1024
+
+    async def test_thinking_kept_for_anthropic_max_output_tokens_above_floor(self):
+        """F-14 对照：1025 仍可容纳最小思考预算，thinking 保留且不发 reasoning_effort。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "medium", "summary": True},
+            max_output_tokens=1025,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-5-20250929")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["max_tokens"] == 1025
+        assert kwargs["thinking"]["type"] == "enabled"
+        assert kwargs["thinking"]["budget_tokens"] <= 1024
+        assert kwargs["thinking"]["budget_tokens"] < kwargs["max_tokens"]
+        assert "reasoning_effort" not in kwargs
 
     def test_thinking_summary_request_requires_supported_model_and_budget(self):
         from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS

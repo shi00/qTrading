@@ -714,7 +714,13 @@ def map_usage(usage: NormalizedLLMUsage | None) -> RequestUsage:
     )
 
 
-def _attach_usage_cost(usage: RequestUsage, actual_model: str | None) -> None:
+def _attach_usage_cost(
+    usage: RequestUsage,
+    actual_model: str | None,
+    *,
+    provider: str | None = None,
+    fallback_model: str | None = None,
+) -> None:
     """把 litellm 美元成本写入 SDK ``usage.cost``（X-1 熔断通道）。
 
     SDK 的 ``fill_response_cost`` 按 ``model_name`` 走 genai-prices 查价；项目
@@ -722,16 +728,31 @@ def _attach_usage_cost(usage: RequestUsage, actual_model: str | None) -> None:
     目录 → cost 保持 ``None``，``UsageLimits(cost_limit=...)`` 只告警不熔断。
     此处用 litellm 价格表（AI-01 唯一计价源）换算美元后回填；SDK 不会覆盖已
     设置的成本。未计量 / 不可计价保持 ``None``，不伪装为零成本（R21）。
+
+    F-02：供应商常返回裸模型名（DeepSeek 官方 API 的 ``deepseek-chat``），仅凭
+    ``actual_model`` 无法还原目录键。优先按 ``(provider, actual_model)`` 计价，
+    未命中再回退 ``(provider, connection_model)``——即命中连接声明的模型名；两者
+    均不可计价时保持 ``None``（不伪造 0.0）。``usage.cost`` 已存在时不重算（流式
+    ``usage()`` / ``get()`` 双通道幂等）。
     """
-    if usage.unmeasured_requests or not actual_model:
+    if usage.unmeasured_requests or usage.cost is not None:
         return
-    cost = estimate_cost_usd(
-        actual_model,
-        usage.input_tokens,
-        usage.output_tokens,
-        cache_read_tokens=usage.cache_read_tokens or 0,
-        cache_write_tokens=usage.cache_write_tokens or 0,
-    )
+
+    def _estimate(model: str | None) -> float | None:
+        if not model:
+            return None
+        return estimate_cost_usd(
+            model,
+            usage.input_tokens,
+            usage.output_tokens,
+            cache_read_tokens=usage.cache_read_tokens or 0,
+            cache_write_tokens=usage.cache_write_tokens or 0,
+            provider=provider,
+        )
+
+    cost = _estimate(actual_model)
+    if cost is None and fallback_model and fallback_model != actual_model:
+        cost = _estimate(fallback_model)
     if cost is None:
         return
     usage.cost = Decimal(str(cost))
@@ -905,10 +926,19 @@ class GatewayStreamedResponse(StreamedResponse):
         response = super().get()
         outcome = self.channel.outcome
         actual: str | None = None
+        provider: str | None = None
+        connection_model: str | None = None
         if outcome is not None and outcome.response is not None:
             actual = outcome.response.actual_model
+            provider = outcome.response.provider
+            connection_model = outcome.response.connection_model
         model_id = f"qtrading:{actual}" if isinstance(actual, str) and actual else BOUND_MODEL_ALIAS
-        _attach_usage_cost(response.usage, actual)
+        _attach_usage_cost(
+            response.usage,
+            actual,
+            provider=provider,
+            fallback_model=connection_model,
+        )
         return replace(response, model_id=model_id)
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
@@ -1020,6 +1050,18 @@ class GatewayStreamedResponse(StreamedResponse):
                         "chat turn rejected: provider params rejected",
                     )
                 raise UnexpectedModelBehavior(f"chat turn failed: {outcome.error_code}", outcome.partial_text)
+        # X-1 / F-02：outcome 就绪后即时回填 ``usage.cost``。producer 只在
+        # ``execute_chat_turn`` 完整返回后才 ``channel.close(outcome=...)``，因此
+        # ``case "finish"`` 时刻 ``channel.outcome`` 尚未就绪，不可在那里读；此处
+        # 已过失败/拒绝检查，``streamed.usage()`` 与 ``get()`` 双通道立即得到成本
+        # （``get()`` 内保留幂等回填）。未观测 usage 不伪造零成本（R21）。
+        if outcome is not None and outcome.response is not None and self._usage_received:
+            _attach_usage_cost(
+                self._usage,
+                outcome.response.actual_model,
+                provider=outcome.response.provider,
+                fallback_model=outcome.response.connection_model,
+            )
         # 截断流（通道干净结束但从未收到 finish 事件）不得当作成功回合：无终止
         # 确认即「未核收尾」，外层结果与账本须按失败收敛（R21，不静默截断）。
         if self.finish_reason is None:
@@ -1259,7 +1301,12 @@ class GatewayModel(Model):
             if response.actual_model:
                 self._actual_model = response.actual_model
             usage = map_usage(response.usage)
-            _attach_usage_cost(usage, response.actual_model)
+            _attach_usage_cost(
+                usage,
+                response.actual_model,
+                provider=response.provider,
+                fallback_model=response.connection_model,
+            )
             return ModelResponse(
                 parts=map_response_parts(response),
                 usage=usage,

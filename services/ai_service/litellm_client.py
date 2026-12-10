@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import replace
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from urllib.parse import urlparse
@@ -144,6 +145,19 @@ def _resolve_effective_model(llm_config: dict, model_override: str | None) -> st
     provider = llm_config.get("provider", "")
     model_id = llm_config.get("model", "")
     return f"{provider}/{model_id}" if provider else model_id
+
+
+def _provider_from_routed_model(model: str | None) -> str | None:
+    """从 ``"<provider_id>/<model>"`` 形态提取 provider 段（F-02 计价上下文）。
+
+    failover 候选按 ``get_failover_config`` 约定为 ``<provider_id>/<model>``；裸模型名
+    或形态不完整返回 None（由品牌前缀回溯兜底），不做任何猜测。
+    """
+    if isinstance(model, str) and "/" in model:
+        provider, _, tail = model.partition("/")
+        if provider and tail:
+            return provider
+    return None
 
 
 async def _audit_egress_outcome(
@@ -1106,12 +1120,27 @@ def _assert_fixed_candidate_egress(litellm_model: str, bare_model: str, attempt_
         )
 
 
+# Anthropic 思考预算下限：``budget_tokens >= 1024`` 且 ``budget_tokens < max_tokens``。
+_ANTHROPIC_MIN_THINKING_BUDGET_TOKENS: Final[int] = 1024
+
+
+def _is_anthropic_family(model: str) -> bool:
+    """模型是否属于 Anthropic（Claude）家族。
+
+    ``bedrock/`` / ``vertex_ai/`` 同时托管非 Claude 模型，故托管前缀之后仍需
+    模型名证据，避免把其他供应商模型误判为 Anthropic。
+    """
+
+    lowered = model.lower()
+    return lowered.startswith(("anthropic/", "bedrock/", "vertex_ai/")) and "claude" in lowered
+
+
 def _supports_anthropic_thinking_summary(model: str) -> bool:
     """Anthropic 4.5+ 才接受显式 ``thinking.display="summarized"``（按模型名保守判定）。"""
 
-    lowered = model.lower()
-    if not lowered.startswith(("anthropic/", "bedrock/", "vertex_ai/")):
+    if not _is_anthropic_family(model):
         return False
+    lowered = model.lower()
     return any(
         token in lowered
         for token in (
@@ -1168,7 +1197,7 @@ def _thinking_summary_request(
         # 预算之外仍需给正文留出项目输出预留，避免 thinking 占满 max_tokens。
         effective_max_output = int(budget) + int(OUTPUT_RESERVE_TOKENS)
     available = effective_max_output - 1
-    if available < 1024:  # ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+    if available < _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS:
         return None
     return (
         {
@@ -2420,25 +2449,40 @@ class LiteLLMClient:
             effort = request.thinking_policy.get("effort")
             if isinstance(effort, str) and effort:
                 summary = request.thinking_policy.get("summary")
-                thinking_request = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
-                if summary is True and thinking_request is not None:
-                    # 显式请求可读摘要（仅受支持的 Anthropic 4.5+）；不发送私有载荷。
-                    thinking, effective_max_output = thinking_request
-                    request_params["thinking"] = thinking
-                    if request.max_output_tokens is None:
-                        # 连接未配置输出上限：按项目预留补齐 max_tokens，
-                        # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
-                        request_params["max_tokens"] = effective_max_output
-                    thinking_summary_requested = True
-                elif _check_reasoning_support(catalog_model):
-                    request_params["reasoning_effort"] = effort
-                    # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
-                    # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
-                    if summary is True and "claude" not in litellm_model.lower():
-                        # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
-                        # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
-                        # 事件；仅 `summary is True` 才置位（F-06 契约不变）。
+                if (
+                    _is_anthropic_family(litellm_model)
+                    and request.max_output_tokens is not None
+                    and request.max_output_tokens <= _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+                ):
+                    # F-14：Anthropic 硬约束 ``budget_tokens < max_tokens`` 且思考预算
+                    # 下限 1024；输出上限不足时 thinking 无法合法注入，而回落发送
+                    # reasoning_effort 会被 LiteLLM 展开为默认预算，同样触发 400/422。
+                    logger.debug(
+                        "[AIService] thinking skipped: Anthropic max_output_tokens=%s below thinking budget "
+                        "minimum (model=%s)",
+                        request.max_output_tokens,
+                        litellm_model,
+                    )
+                else:
+                    thinking_request = _thinking_summary_request(effort, litellm_model, request.max_output_tokens)
+                    if summary is True and thinking_request is not None:
+                        # 显式请求可读摘要（仅受支持的 Anthropic 4.5+）；不发送私有载荷。
+                        thinking, effective_max_output = thinking_request
+                        request_params["thinking"] = thinking
+                        if request.max_output_tokens is None:
+                            # 连接未配置输出上限：按项目预留补齐 max_tokens，
+                            # 否则 Anthropic 会因 budget_tokens 缺少上界而拒绝请求。
+                            request_params["max_tokens"] = effective_max_output
                         thinking_summary_requested = True
+                    elif _check_reasoning_support(catalog_model):
+                        request_params["reasoning_effort"] = effort
+                        # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
+                        # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
+                        if summary is True and "claude" not in litellm_model.lower():
+                            # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
+                            # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
+                            # 事件；仅 `summary is True` 才置位（F-06 契约不变）。
+                            thinking_summary_requested = True
         if stream:
             request_params["stream"] = True
             request_params["stream_options"] = {"include_usage": True}
@@ -2486,7 +2530,14 @@ class LiteLLMClient:
             raise
 
         await _audit_egress_outcome(status="sent", **audit_kwargs)
-        return chat_response
+        # F-02：回填命中连接的非敏感计价上下文——供应商常返回裸模型名
+        # （DeepSeek 官方 API 的 deepseek-chat），桥层据此还原 litellm 目录键并
+        # 回填 usage.cost（X-1 成本熔断）。provider/model 均为非敏感标识（R9）。
+        return replace(
+            chat_response,
+            provider=provider or None,
+            connection_model=resolved_connection.model or None,
+        )
 
     async def _consume_chat_stream(
         self,
@@ -2902,6 +2953,7 @@ class LiteLLMClient:
         json_mode: bool = True,
         on_chunk=None,
         purpose: str = "analysis",
+        response_schema: type[BaseModel] | None = None,
     ) -> dict:
         """
         L4: 基于 litellm.Router 的带多供应商 fallback 的云端分析
@@ -2924,6 +2976,9 @@ class LiteLLMClient:
             json_mode: 是否启用 JSON 模式
             on_chunk: 流式回调
             purpose: 云端出口类别（SEC-01/SEC-03 审计用，默认 "analysis"）
+            response_schema: pydantic 输出契约（S5-1，可选）。json_mode 下且全部候选
+                模型均 supports_response_schema 时作为 response_format 下传；否则
+                保持既有 {"type": "json_object"}（不可判定/不支持即降级，不回归）。
 
         Returns:
             dict: 解析后的响应
@@ -3015,6 +3070,18 @@ class LiteLLMClient:
             }
             if json_mode:
                 router_params["response_format"] = {"type": "json_object"}
+            # P1-3 Phase 2（S5-1）：调用方提供 pydantic 输出契约、且本次全部候选模型
+            # 均支持 structured outputs 时，以契约替换 json_object 兜底（构造方式与
+            # 统一链 invoke_single_connection 同源：litellm 内部转为 json_schema 交给
+            # 供应商侧保证合规）。任一候选不支持则整体保持 json_object——Router 是
+            # 单请求多候选黑盒，无法逐候选差异化下参，向不支持 strict schema 的
+            # fallback 强塞契约会直接 400（旧链不允许该回归）。
+            if json_mode and response_schema is not None:
+                # 仅接受字符串候选（配置里的 llm_failover_models 可能含非字符串脏值，
+                # 能力探测不接受非模型 id）。
+                candidates = [m for m in (primary, *fallbacks) if isinstance(m, str) and m]
+                if all(_ai._check_response_schema_support(m) for m in candidates):
+                    router_params["response_format"] = response_schema
 
             # M17：真流收尾预算（绝对单调截止值），与请求超时同源；预算耗尽时
             # `_close_chat_stream` 取最短宽限。
@@ -3062,6 +3129,9 @@ class LiteLLMClient:
                             result["usage"]["prompt_tokens"],
                             result["usage"]["completion_tokens"],
                             usage_object=response.usage,
+                            # F-02：Router 返回裸模型名（如 deepseek-chat）时借
+                            # primary 的 provider 段补全计价目录键。
+                            provider=_provider_from_routed_model(primary),
                         )
 
                 # SEC-03（D8-04）：按真实结局记录。实际生效模型与 primary 不一致
@@ -3312,6 +3382,9 @@ class LiteLLMClient:
                 usage.get("prompt_tokens", 0),
                 usage.get("completion_tokens", 0),
                 usage_object=usage_object,
+                # F-02：流式 chunk 的 model 常为裸名（deepseek-chat），借 primary 的
+                # provider 段补全目录键，避免成本恒 None。
+                provider=_provider_from_routed_model(primary),
             )
         return result
 

@@ -438,6 +438,13 @@ def ModelConnectionForm(
                 for model_id, context in state.catalog_models
             ],
             width=AppStyles.CONTROL_WIDTH_MD,
+            # F-13：目录常有数十至上百个模型，启用原生过滤 / 搜索，避免纯滚动选型。
+            # 原生过滤需要可输入的文本框（官方示例 enable_filter + editable 配套）；
+            # 输入仅用于过滤，选中仍经 on_select 写回 VM，自由输入仍由上方「模型」框承载。
+            enable_filter=True,
+            enable_search=True,
+            editable=True,
+            leading_icon=ft.Icons.SEARCH,
             on_select=safe_on_change(_on_select_catalog_model_factory(vm)),
         )
         adapter_fields = [
