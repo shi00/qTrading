@@ -14,6 +14,7 @@ from core.prompt_base import (
     CONCLUSION_LABELS,
     RECOMMENDATION_TO_CONCLUSION_LABEL,
 )
+from pydantic import BaseModel
 from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,24 @@ ANALYSIS_METADATA_FIELDS: tuple[str, ...] = ("model", "usage", "cost", "reasonin
 ANALYSIS_ALLOWED_FIELDS: frozenset[str] = frozenset(
     ANALYSIS_REQUIRED_FIELDS + ANALYSIS_OPTIONAL_FIELDS + ANALYSIS_METADATA_FIELDS
 )
+
+
+class StockAnalysisOutput(BaseModel):
+    """个股分析结构化输出（P1-3）。
+
+    与 :data:`ANALYSIS_REQUIRED_FIELDS` 逐键对齐，供支持 structured outputs 的
+    模型直接下传 strict json_schema；不支持模型由调用方平滑降级 ``json_object``，
+    读集与校验仍走 :func:`validate_ai_analysis_response`（schema 不替代校验）。
+    ``uncertainty_factors`` 固定为字符串数组（避免 ``str | list`` 产生 anyOf，
+    部分供应商 strict 转换不支持）。
+    """
+
+    conclusion_label: str
+    score: float
+    confidence: float
+    uncertainty_factors: list[str]
+    thinking: str
+    summary: str
 
 
 def _is_numeric(value: object) -> bool:

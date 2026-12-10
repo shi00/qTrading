@@ -41,18 +41,25 @@ import math
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any, Final, Literal, cast
 
 from core.model_management_types import (
+    CHAT_THINKING_EFFORTS,
+    IMAGE_MIME_TYPES,
     AdapterResponse,
     AttemptContext,
+    ChatMessage,
+    ChatTurnRequest,
     ConfigurationSaveOutcome,
+    FunctionToolSpec,
     InferenceAdapter,
     InferenceRequest,
     ModelConfigurationConflictError,
     ModelManagementSnapshot,
     ResolvedConnection,
+    TextContentPart,
     adapter_kind_requires_egress,
     normalize_egress_target,
 )
@@ -61,7 +68,17 @@ from ui.viewmodels import Message
 from ui.viewmodels.observable_mixin import ObservableViewModelMixin
 from utils.config_models import model_management_payload_fingerprint
 from utils.egress_ack import EGRESS_ACK_PERMIT_TTL_S, bind_egress_ack_permit
+from utils.error_classifier import classify_error, get_error_message_key
+from utils.llm_providers import (
+    LLM_PROVIDERS,
+    get_cached_litellm_projection,
+    get_catalog_model_context,
+    get_catalog_model_pricing,
+    get_enabled_provider_ids,
+    get_litellm_models_by_provider,
+)
 from utils.sanitizers import DataSanitizer
+from utils.thread_pool import TaskType, ThreadPoolManager
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +136,9 @@ _REVISION_FINGERPRINT_FIELDS: Final[tuple[str, ...]] = (
     "adapter_options",
     "context_window",
     "concurrency_limit",
+    "thinking",
+    "supports_image_input",
+    "supports_image_media_types",
 )
 _BILLING_FINGERPRINT_FIELDS: Final[tuple[str, ...]] = (
     "mode",
@@ -159,6 +179,47 @@ def _format_timeout_text(value: Any) -> str:
         return ""
     number = float(value)
     return str(int(number)) if number.is_integer() else str(number)
+
+
+def _format_tristate(value: Any) -> str:
+    """``bool | None`` → 草稿三态文本（``None`` 保持未声明，不伪装为 false）。"""
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    return ""
+
+
+def _format_media_types(value: Any) -> str:
+    """MIME 列表 → 逗号分隔文本（非列表/空 → 空串，R21 不伪装）。"""
+    if not isinstance(value, list | tuple):
+        return ""
+    return ",".join(str(item).strip() for item in value if str(item).strip())
+
+
+def _parse_tristate_text(value: str) -> bool | None:
+    """草稿三态文本 → ``bool | None``；空串/非法保持 ``None``（未声明）。"""
+    return {"true": True, "false": False}.get((value or "").strip().lower())
+
+
+def _parse_media_types_text(value: str) -> list[str] | None:
+    """逗号分隔 MIME 文本 → 列表；空 → ``None``（未声明）。"""
+    parts = [part.strip() for part in (value or "").split(",") if part.strip()]
+    return parts or None
+
+
+def _load_catalog_pricing(provider_id: str, model_id: str) -> dict[str, str | None] | None:
+    """线程池任务：目录参考价 + 设置页汇率（P1-2a「一键导入 LiteLLM 参考价」）。
+
+    litellm 惰性 import 与 ConfigHandler 读取均为同步阻塞段，统一经
+    ``ThreadPoolManager`` offload 调用本函数（R16）；模型无价 → ``None``（R21）。
+    """
+    from services.ai_service.pricing import get_usd_to_cny_rate
+
+    prices = get_catalog_model_pricing(provider_id, model_id)
+    if prices is None:
+        return None
+    return {**prices, "fx_to_cny": str(get_usd_to_cny_rate())}
 
 
 # ---------------------------------------------------------------------------
@@ -232,9 +293,22 @@ class ModelConnectionDraft:
     input_price_per_m: str = ""
     output_price_per_m: str = ""
     encoder_price_per_m: str = ""
+    # 高级计费（P1-2a）：缓存读写单价 + 汇率（"litellm_catalog" = 目录一键导入）
+    cache_read_price_per_m: str = ""
+    cache_write_price_per_m: str = ""
+    fx_to_cny: str = ""
+    price_source: str = ""
     timeout_seconds: str = ""
     concurrency_limit: str = "1"
     context_window: str = ""
+    # Azure 部署 API 版本（仅 azure 供应商渲染并落 adapter_options）
+    api_version: str = ""
+    # 高级能力（P0-5）：空串 = 未声明（R21，不猜默认）；thinking_summary /
+    # supports_image_input 取 "true"/"false" 三态文本，落盘时转 bool | None。
+    thinking_effort: str = ""
+    thinking_summary: str = ""
+    supports_image_input: str = ""
+    supports_image_media_types: str = ""
     # 凭据：编辑时不回显已存凭据；credential_api_key 留空 = 保持，credential_cleared = 显式清除
     credential_ref: str | None = None
     credential_version: str | None = None
@@ -267,6 +341,13 @@ class ModelConnectionsState:
     commit_unknown_pending: bool = False
     dirty: bool = False
     message: Message | None = None
+    # P1-2b：已保存连接能力实测（stream + tools）在途标记（按钮禁用 / 防重入）
+    capability_validating: bool = False
+    # P1-2a：目录投影（供应商下拉 + 模型目录选择器）；首帧只读缓存，加载经线程池
+    provider_ids: tuple[str, ...] = ()
+    catalog_models: tuple[tuple[str, int], ...] = ()
+    catalog_loading: bool = False
+    catalog_loaded: bool = False
 
 
 class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState]):
@@ -316,6 +397,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         self._pending_operation_kind: Literal["draft", "egress"] | None = None
         self._state = ModelConnectionsState()
         self._init_mixin_fields()
+        # P1-2a：目录投影私有快照——首帧只读缓存（不触发 litellm 惰性 import，R16），
+        # 异步加载完成后以线程池返回的投影为准。
+        self._catalog_projection: dict[str, list[dict]] | None = get_cached_litellm_projection()
+        self._sync_catalog_state()
         # MC-03：单次测试的在途操作身份（私有，不进入 state / schema）。测试结果仅在
         # 该身份仍是当前测试、且草稿代与编辑版本未漂移时才写入 state
         self._active_test_operation_id: str | None = None
@@ -392,6 +477,130 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         self._set_state(editor_step=max(1, min(3, int(step))))
 
     # ------------------------------------------------------------------
+    # 目录投影（P1-2a）：供应商下拉 + 模型目录选择 + 参考价导入
+    # ------------------------------------------------------------------
+
+    def _sync_catalog_state(self) -> None:
+        """按当前草稿 provider 刷新供应商下拉与模型目录候选（纯内存，不触 IO）。"""
+        projection = self._catalog_projection
+        if projection is None:
+            projection = get_cached_litellm_projection()
+        provider_ids = tuple(get_enabled_provider_ids())
+        draft_provider = self._state.draft.provider.strip()
+        # 存量配置的供应商即使目录为空也保留，避免已配置连接回显被吞。
+        if draft_provider and draft_provider not in provider_ids:
+            provider_ids = (draft_provider, *provider_ids)
+        models: tuple[tuple[str, int], ...] = ()
+        if projection and draft_provider:
+            models = tuple(
+                (str(entry.get("id", "")), int(entry.get("context") or 0))
+                for entry in projection.get(draft_provider, ())
+                if entry.get("id")
+            )
+        self._set_state(provider_ids=provider_ids, catalog_models=models)
+
+    async def ensure_catalog_loaded(self) -> bool:
+        """加载 litellm 官方目录投影（首帧只读缓存；未加载则经 CPU 线程池 offload）。
+
+        目录首次调用会触发 ``import litellm``（十秒级），严禁在 UI 主循环同步执行
+        （R16）。只读操作，页面卸载时可安全取消。
+        """
+        if self._state.catalog_loaded:
+            return True
+        if self._state.catalog_loading:
+            return False
+        self._track_inflight_cancellable()
+        projection = get_cached_litellm_projection()
+        if projection is None:
+            self._set_state(catalog_loading=True)
+            try:
+                projection = await ThreadPoolManager().run_async(TaskType.CPU, get_litellm_models_by_provider)
+            except asyncio.CancelledError:
+                self._set_state(catalog_loading=False)
+                raise  # R2
+            except Exception as ex:
+                logger.warning(
+                    "[ModelConnectionsVM] load litellm catalog failed: %s",
+                    DataSanitizer.sanitize_error(ex),
+                )
+                projection = None
+        if projection is not None:
+            self._catalog_projection = projection
+        self._set_state(catalog_loading=False, catalog_loaded=projection is not None)
+        self._sync_catalog_state()
+        return self._state.catalog_loaded
+
+    async def select_catalog_model(self, model_id: str) -> None:
+        """目录选择模型：写回 ``model`` 并预填 ``context_window``（缺失不填，R21）。
+
+        投影已缓存时 context 直接取自目录（纯内存）；缺失时经线程池回退
+        ``litellm.get_model_info``。等待期间草稿模型/供应商已变化则丢弃预填结果。
+        """
+        model = (model_id or "").strip()
+        if not model:
+            return
+        provider = self._state.draft.provider.strip()
+        self._update_draft(model=model)
+        context = next((ctx for mid, ctx in self._state.catalog_models if mid == model), 0)
+        if context <= 0:
+            self._track_inflight_cancellable()
+            try:
+                context = await ThreadPoolManager().run_async(TaskType.CPU, get_catalog_model_context, provider, model)
+            except asyncio.CancelledError:
+                raise  # R2
+            except Exception as ex:
+                logger.debug(
+                    "[ModelConnectionsVM] resolve catalog context failed: %s",
+                    DataSanitizer.sanitize_error(ex),
+                )
+                context = 0
+        current = self._state.draft
+        if context > 0 and current.model == model and current.provider.strip() == provider:
+            self._update_draft(context_window=str(context))
+
+    async def import_catalog_pricing(self) -> bool:
+        """一键导入 LiteLLM 参考价（输入/输出/缓存读写 + 设置页汇率）。
+
+        导入即选择按量估算费用（显式用户动作，非系统默认）；``price_source`` 标注
+        ``litellm_catalog``。模型无目录价格 → 不修改草稿并提示（R21 不伪装 0 价）。
+        """
+        draft = self._state.draft
+        provider = draft.provider.strip()
+        model = draft.model.strip()
+        if not provider or not model:
+            self._set_state(message=Message("model_connection_pricing_requires_model"))
+            return False
+        self._track_inflight_cancellable()
+        try:
+            pricing = await ThreadPoolManager().run_async(TaskType.CPU, _load_catalog_pricing, provider, model)
+        except asyncio.CancelledError:
+            raise  # R2
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] import catalog pricing failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
+            pricing = None
+        if pricing is None:
+            self._set_state(message=Message("model_connection_pricing_unavailable"))
+            return False
+        current = self._state.draft
+        if current.provider.strip() != provider or current.model.strip() != model:
+            return False  # 草稿已切换，不把旧模型价格填入新模型
+        self._update_draft(
+            billing_mode="estimate_cost",
+            billing_unit="llm_tokens",
+            input_price_per_m=pricing.get("input_price_per_m") or "",
+            output_price_per_m=pricing.get("output_price_per_m") or "",
+            cache_read_price_per_m=pricing.get("cache_read_price_per_m") or "",
+            cache_write_price_per_m=pricing.get("cache_write_price_per_m") or "",
+            fx_to_cny=pricing.get("fx_to_cny") or "",
+            price_source="litellm_catalog",
+        )
+        self._set_state(message=Message("model_connection_pricing_imported"))
+        return True
+
+    # ------------------------------------------------------------------
     # 字段更新命令（按 adapter_kind 条件字段；下拉 / 开关 / 互斥 / 数字输入）
     # ------------------------------------------------------------------
 
@@ -423,7 +632,18 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
         self._update_draft(name=value or "")
 
     def update_provider(self, value: str) -> None:
-        self._update_draft(provider=value or "")
+        """切换供应商；已知供应商且地址为空时预填默认端点（仍可原样修改，§11.3）。"""
+        provider = (value or "").strip()
+        changes: dict[str, Any] = {"provider": provider}
+        conf = LLM_PROVIDERS.get(provider)
+        # openai 目录 base_url 无 ``/v1``（仅供 host 判定），显式填入会被原样用于
+        # SDK 而打到 ``/chat/completions`` 404；留空即走 SDK 默认 ``.../v1``（P0-7）。
+        if conf is not None and provider != "openai" and not self._state.draft.api_base.strip():
+            default_base = str(conf.get("base_url") or "")
+            if default_base:
+                changes["api_base"] = default_base
+        self._update_draft(**changes)
+        self._sync_catalog_state()
 
     def update_model(self, value: str) -> None:
         self._update_draft(model=value or "")
@@ -455,14 +675,39 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
     def update_context_window(self, value: str) -> None:
         self._update_draft(context_window=value or "")
 
+    def update_thinking_effort(self, value: str) -> None:
+        self._update_draft(thinking_effort=value or "")
+
+    def update_thinking_summary(self, value: str) -> None:
+        self._update_draft(thinking_summary=value or "")
+
+    def update_supports_image_input(self, value: str) -> None:
+        self._update_draft(supports_image_input=value or "")
+
+    def update_image_media_types(self, value: str) -> None:
+        self._update_draft(supports_image_media_types=value or "")
+
     def update_input_price(self, value: str) -> None:
-        self._update_draft(input_price_per_m=value or "")
+        # 手工改价后目录来源标注失效（R21 不把手工价标成目录价）
+        self._update_draft(input_price_per_m=value or "", price_source="")
 
     def update_output_price(self, value: str) -> None:
-        self._update_draft(output_price_per_m=value or "")
+        self._update_draft(output_price_per_m=value or "", price_source="")
 
     def update_encoder_price(self, value: str) -> None:
-        self._update_draft(encoder_price_per_m=value or "")
+        self._update_draft(encoder_price_per_m=value or "", price_source="")
+
+    def update_cache_read_price(self, value: str) -> None:
+        self._update_draft(cache_read_price_per_m=value or "", price_source="")
+
+    def update_cache_write_price(self, value: str) -> None:
+        self._update_draft(cache_write_price_per_m=value or "", price_source="")
+
+    def update_fx_to_cny(self, value: str) -> None:
+        self._update_draft(fx_to_cny=value or "")
+
+    def update_api_version(self, value: str) -> None:
+        self._update_draft(api_version=value or "")
 
     def update_dialog_model_path(self, value: str) -> None:
         self._update_draft(dialog_model_path=value or "")
@@ -603,6 +848,8 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
     def _draft_from_raw(self, raw: Mapping[str, Any]) -> ModelConnectionDraft:
         billing = raw.get("billing") or {}
         adapter_options = raw.get("adapter_options") or {}
+        thinking_raw = raw.get("thinking")
+        thinking = thinking_raw if isinstance(thinking_raw, Mapping) else {}
         return ModelConnectionDraft(
             connection_id=str(raw.get("connection_id", "")),
             name=str(raw.get("name", "")),
@@ -616,8 +863,17 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             input_price_per_m=str(billing.get("input_price_per_m") or ""),
             output_price_per_m=str(billing.get("output_price_per_m") or ""),
             encoder_price_per_m=str(billing.get("encoder_price_per_m") or ""),
+            cache_read_price_per_m=str(billing.get("cache_read_price_per_m") or ""),
+            cache_write_price_per_m=str(billing.get("cache_write_price_per_m") or ""),
+            fx_to_cny=str(billing.get("fx_to_cny") or ""),
+            price_source=str(billing.get("price_source") or ""),
             context_window=str(raw.get("context_window") or ""),
+            api_version=str(adapter_options.get("api_version") or ""),
             concurrency_limit=str(raw.get("concurrency_limit", 1)),
+            thinking_effort=str(thinking.get("effort") or ""),
+            thinking_summary=_format_tristate(thinking.get("summary")),
+            supports_image_input=_format_tristate(raw.get("supports_image_input")),
+            supports_image_media_types=_format_media_types(raw.get("supports_image_media_types")),
             credential_ref=raw.get("credential_ref"),
             credential_version=raw.get("credential_version"),
             credential_api_key="",  # 凭据不回显
@@ -648,6 +904,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             # 必抛 ValueError），创建 / 编辑即拦截，不允许保存后再失败。
             if not draft.provider.strip():
                 errors.append("model_connection_error_provider_required")
+            elif draft.provider.strip() in ("azure", "custom") and not draft.api_base.strip():
+                # P0-7：azure（部署制）/ custom（无默认端点）留空 api_base 无法出站
+                # （运行期零出站拒绝），创建 / 编辑即拦截。
+                errors.append("model_connection_error_api_base_required")
         elif draft.adapter_kind == ADAPTER_GGUF_CHAT:
             if not draft.dialog_model_path.strip():
                 errors.append("model_connection_error_dialog_required")
@@ -662,6 +922,14 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                     errors.append("model_connection_error_price_required")
             elif not draft.input_price_per_m.strip():
                 errors.append("model_connection_error_price_required")
+        effort = draft.thinking_effort.strip()
+        if effort and effort not in CHAT_THINKING_EFFORTS:
+            errors.append("model_connection_error_thinking_effort_invalid")
+        for mime in (draft.supports_image_media_types or "").split(","):
+            text = mime.strip()
+            if text and text not in IMAGE_MIME_TYPES:
+                errors.append("model_connection_error_image_media_invalid")
+                break
         return tuple(errors)
 
     # ------------------------------------------------------------------
@@ -738,6 +1006,11 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             adapter_options["tokenizer_path"] = draft.tokenizer_path.strip()
         else:
             provider, api_base, model = draft.provider.strip(), draft.api_base.strip() or None, draft.model.strip()
+            # Azure 部署需 api_version；其余供应商不消费该键，但同 kind 编辑时作为
+            # 未建模运行参数保留（D16-002：不把磁盘既有值删掉）。
+            api_version = draft.api_version.strip()
+            if provider == "azure" and api_version:
+                adapter_options["api_version"] = api_version
         timeout = self._to_float_or_none(draft.timeout_seconds)
         if timeout is not None:
             adapter_options["timeout"] = timeout
@@ -760,9 +1033,26 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             "adapter_options": adapter_options,
             "context_window": self._to_int_or_none(draft.context_window),
             "concurrency_limit": self._to_int_or_none(draft.concurrency_limit) or 1,
+            "thinking": self._thinking_payload(draft),
+            "supports_image_input": _parse_tristate_text(draft.supports_image_input),
+            "supports_image_media_types": _parse_media_types_text(draft.supports_image_media_types),
             "billing": self._billing_payload(draft, raw.get("billing") if same_kind and raw is not None else None),
             "connection_revision": max(1, int(draft.connection_revision or 1)),
         }
+
+    @staticmethod
+    def _thinking_payload(draft: ModelConnectionDraft) -> dict[str, Any] | None:
+        """草稿 → ``thinking``（P0-5）：全空 = ``None``（未声明，不启用 Thinking）。"""
+        effort = draft.thinking_effort.strip()
+        summary = _parse_tristate_text(draft.thinking_summary)
+        if not effort and summary is None:
+            return None
+        payload: dict[str, Any] = {}
+        if effort:
+            payload["effort"] = effort
+        if summary is not None:
+            payload["summary"] = summary
+        return payload
 
     @staticmethod
     def _billing_payload(draft: ModelConnectionDraft, baseline: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -789,13 +1079,21 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                     "output_price_per_m": None,
                     "encoder_price_per_m": draft.encoder_price_per_m.strip() or None,
                 }
-            return {
+            managed: dict[str, Any] = {
                 "mode": "estimate_cost",
                 "pricing_unit": draft.billing_unit,
                 "input_price_per_m": draft.input_price_per_m.strip() or None,
                 "output_price_per_m": draft.output_price_per_m.strip() or None,
                 "encoder_price_per_m": None,
             }
+            # 缓存单价 / 汇率仅 litellm_chat 受管（目录导入或手工填写）；gguf 切换后
+            # 不携带旧连接的计费元数据。
+            if draft.adapter_kind == ADAPTER_LITELLM:
+                managed["price_source"] = draft.price_source.strip() or None
+                managed["cache_read_price_per_m"] = draft.cache_read_price_per_m.strip() or None
+                managed["cache_write_price_per_m"] = draft.cache_write_price_per_m.strip() or None
+                managed["fx_to_cny"] = draft.fx_to_cny.strip() or None
+            return managed
         return {"mode": "usage_only", "pricing_unit": draft.billing_unit}
 
     def _build_payload(self, connection_payload: Mapping[str, Any], config_revision: int) -> dict[str, Any]:
@@ -1318,6 +1616,7 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                         ttl_seconds=min(_TEST_TIMEOUT_S, EGRESS_ACK_PERMIT_TTL_S),
                     ),
                 )
+            started = asyncio.get_running_loop().time()
             response = await adapter.invoke(
                 request,
                 resolved_connection,
@@ -1330,10 +1629,23 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             if not result_is_current():
                 # 旧测试迟到：草稿 / 测试已换代，结果不再对应当前配置，不写 state
                 return False
-            self._set_state(
-                test_state=TEST_SUCCESS if succeeded else TEST_FAILED,
-                message=Message("model_connection_test_success" if succeeded else "model_connection_test_failed"),
-            )
+            if succeeded:
+                usage = response.usage
+                draft_now = self._state.draft
+                message = Message(
+                    "model_connection_test_success",
+                    {
+                        "latency_ms": int((asyncio.get_running_loop().time() - started) * 1000),
+                        # 供应商回写实际模型名（网关别名 / 快照路由）；缺失回退声明模型
+                        "actual_model": response.actual_model or draft_now.model.strip() or "-",
+                        "input_tokens": usage.input_total_tokens if usage is not None else "-",
+                        "output_tokens": usage.output_tokens if usage is not None else "-",
+                        **self._capability_preview_params(draft_now),
+                    },
+                )
+            else:
+                message = Message("model_connection_test_failed")
+            self._set_state(test_state=TEST_SUCCESS if succeeded else TEST_FAILED, message=message)
             return succeeded
         except asyncio.CancelledError:
             # R2：取消必须传播。MC-04：取消也是本次测试的终态——身份仍归属本操作时
@@ -1350,7 +1662,10 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             )
             if not result_is_current():
                 return False
-            self._set_state(test_state=TEST_FAILED, message=Message("model_connection_test_failed"))
+            self._set_state(
+                test_state=TEST_FAILED,
+                message=get_error_message_key(classify_error(ex, context="llm")),
+            )
             return False
         finally:
             # 只释放自己的身份，不得清掉后继测试 B 的登记（B 已接管槽位）
@@ -1391,6 +1706,27 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
                 "api_base": draft.api_base.strip(),
             }
         )
+
+    @staticmethod
+    def _capability_preview_params(draft: ModelConnectionDraft) -> dict[str, str]:
+        """静态能力预览（声明值，非实测）：产出 i18n key 参数，由 View 按 locale 翻译。"""
+        thinking_on = bool(draft.thinking_effort.strip()) or draft.thinking_summary.strip().lower() in (
+            "true",
+            "1",
+            "on",
+        )
+        vision = draft.supports_image_input.strip().lower()
+        vision_key = (
+            "model_connection_option_on"
+            if vision in ("true", "1", "on")
+            else "model_connection_option_off"
+            if vision in ("false", "0", "off")
+            else "model_connection_option_unset"
+        )
+        return {
+            "thinking_key": "model_connection_option_on" if thinking_on else "model_connection_option_off",
+            "vision_key": vision_key,
+        }
 
     @staticmethod
     def _resolved_test_connection(payload: Mapping[str, Any]) -> ResolvedConnection:
@@ -1607,6 +1943,165 @@ class ModelConnectionsViewModel(ObservableViewModelMixin[ModelConnectionsState])
             return False
         self._set_state(message=Message("model_connection_egress_failed"))
         return False
+
+    # ------------------------------------------------------------------
+    # 已保存连接能力实测（P1-2b：stream + tools → CAS 写回 capabilities）
+    # ------------------------------------------------------------------
+
+    async def validate_capabilities(self) -> bool:
+        """对已保存且无未保存修改的连接做 stream + tools 真实探针并写回证据。
+
+        §11.3 / F15：未保存草稿测试绝不写盘；本命令只作用于已提交连接且要求
+        ``dirty == False``。探针使用已提交连接（既有凭据），经同一外发确认许可
+        （SEC-01；未确认即诚实失败、零外发）。通过后以新鲜快照为 CAS 基线写回
+        ``capabilities["stream"]`` / ``capabilities["tools"]``
+        （``source="validation"``、``connection_revision=`` 已提交修订）与
+        ``last_validation``；``_REVISION_FINGERPRINT_FIELDS`` 不含 capabilities，
+        ``connection_revision`` 不因此漂移，直接解锁 ``ToolOutput(LeafResearchReport)``。
+        """
+        if self._state.capability_validating:
+            return False
+        connection_id = self._state.selected_connection_id
+        if not connection_id or self._state.dirty:
+            self._set_state(message=Message("model_connection_validation_requires_saved"))
+            return False
+        self._track_inflight_cancellable()
+        try:
+            snapshot = await self._service.get_snapshot()
+        except asyncio.CancelledError:
+            raise  # R2
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] capability validation snapshot failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
+            self._set_state(message=get_error_message_key(classify_error(ex, context="llm")))
+            return False
+        raw = next((c for c in snapshot.connections if str(c.get("connection_id")) == connection_id), None)
+        if raw is None or str(raw.get("adapter_kind")) != ADAPTER_LITELLM:
+            self._set_state(message=Message("model_connection_validation_unsupported"))
+            return False
+        adapter = self._synthetic_adapters.get(ADAPTER_LITELLM) if self._synthetic_adapters else None
+        invoke_chat_obj = getattr(adapter, "invoke_chat", None)
+        if not callable(invoke_chat_obj):
+            self._set_state(message=Message("model_connection_validation_unsupported"))
+            return False
+        invoke_chat = cast("Callable[..., Awaitable[Any]]", invoke_chat_obj)
+        provider = str(raw.get("provider") or "")
+        if adapter_kind_requires_egress(ADAPTER_LITELLM) and not self._service.is_egress_acknowledged(provider):
+            self._set_state(message=Message("ai_external_acknowledgment_prompt"))
+            return False
+
+        self._set_state(capability_validating=True, message=Message("model_connection_validation_running"))
+        try:
+            request = ChatTurnRequest(
+                model_call_id=str(uuid.uuid4()),
+                messages=(ChatMessage(role="user", content_parts=(TextContentPart(text=_TEST_PROBE_PROMPT),)),),
+                instructions=(),
+                # 极简工具 schema：只验证供应商接受 tools 且流式回合完整，不要求实际调用
+                tools=(
+                    FunctionToolSpec(
+                        name="qtrading_probe",
+                        description="Connectivity probe; no side effects.",
+                        json_schema={"type": "object", "properties": {}, "additionalProperties": False},
+                        schema_version="1",
+                    ),
+                ),
+                output_schema=None,
+                frozen_params={},
+                max_output_tokens=128,
+                deadline=self._deadline(),
+                tool_choice="auto",
+            )
+            attempt_context = AttemptContext(
+                owner_session_id=f"capability-validation:{connection_id}",
+                owner_epoch=0,
+                invocation_id=str(uuid.uuid4()),
+                attempt_id=uuid.uuid4().hex,
+            )
+            resolved_connection = self._resolved_test_connection(raw)
+            attempt_context = replace(
+                attempt_context,
+                egress_permit=bind_egress_ack_permit(
+                    attempt_context=attempt_context,
+                    resolved_connection=resolved_connection,
+                    now=asyncio.get_running_loop().time(),
+                    deadline=request.deadline,
+                    ttl_seconds=min(_TEST_TIMEOUT_S, EGRESS_ACK_PERMIT_TTL_S),
+                ),
+            )
+            started = asyncio.get_running_loop().time()
+            response = await invoke_chat(
+                request,
+                resolved_connection,
+                request.deadline,
+                attempt_context,
+                stream=True,
+            )
+            latency_ms = int((asyncio.get_running_loop().time() - started) * 1000)
+            if getattr(response, "transport_state", "unknown") != "ok":
+                self._set_state(message=Message("model_connection_validation_incomplete"))
+                return False
+            usage = response.usage if response.usage_observed else None
+            revision = max(1, int(raw.get("connection_revision") or 1))
+            checked_at = datetime.now(UTC).isoformat()
+            evidence = {
+                "support": "supported",
+                "source": "validation",
+                "connection_revision": revision,
+                "checked_at": checked_at,
+            }
+            capabilities = {
+                str(key): dict(value) if isinstance(value, Mapping) else value
+                for key, value in (raw.get("capabilities") or {}).items()
+            }
+            capabilities["stream"] = dict(evidence)
+            capabilities["tools"] = dict(evidence)
+            last_validation = {
+                "checked_at": checked_at,
+                "probe": "stream+tools",
+                "connection_revision": revision,
+                "actual_model": response.actual_model,
+                "latency_ms": latency_ms,
+                "input_tokens": usage.input_total_tokens if usage is not None else None,
+                "output_tokens": usage.output_tokens if usage is not None else None,
+            }
+            updated = {**dict(raw), "capabilities": capabilities, "last_validation": last_validation}
+            payload = {
+                "schema_version": 1,
+                "config_revision": snapshot.config_revision,
+                "connections": [
+                    updated if str(c.get("connection_id")) == connection_id else dict(c) for c in snapshot.connections
+                ],
+                "scenario_routes": [dict(r) for r in snapshot.scenario_routes],
+                "usage_policy": dict(snapshot.usage_policy),
+            }
+            outcome = await self._service.save_draft(payload, snapshot.config_revision, str(uuid.uuid4()))
+            if outcome.status != "committed":
+                self._set_state(message=Message("model_connection_validation_conflict"))
+                return False
+            await self._refresh_snapshot()
+            self._set_state(
+                message=Message(
+                    "model_connection_validation_success",
+                    {
+                        "latency_ms": latency_ms,
+                        "actual_model": response.actual_model or str(raw.get("model") or "-"),
+                    },
+                )
+            )
+            return True
+        except asyncio.CancelledError:
+            raise  # R2
+        except Exception as ex:
+            logger.warning(
+                "[ModelConnectionsVM] capability validation failed: %s",
+                DataSanitizer.sanitize_error(ex),
+            )
+            self._set_state(message=get_error_message_key(classify_error(ex, context="llm")))
+            return False
+        finally:
+            self._set_state(capability_validating=False)
 
     # ------------------------------------------------------------------
     # 生命周期

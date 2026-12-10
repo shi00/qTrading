@@ -225,14 +225,23 @@ def bind_scheduling_cleanup(coordinator: Any, services: dict[str, Any] | None) -
     由持有它的启动会话保证首次组装时已绑定。
 
     注册点为动态清理回调（F02：worker 收敛后、异步 engine dispose 前执行），
-    Recorder 缺失（异常兜底形态）时不挂载、不伪装注册成功。
+    Recorder 缺失（异常兜底形态）时不挂载 Recorder 回调、不伪装注册成功；strict
+    新链客户端池的停机清理独立注册，不依赖 Recorder 是否存在。
     """
     if coordinator is None:
         return
     recorder = (services or {}).get("recorder")
-    if recorder is None:
-        return
-    coordinator.register_cleanup_callback("usage recorder final flush", recorder.aclose, critical=True, timeout_s=5.0)
+    if recorder is not None:
+        coordinator.register_cleanup_callback(
+            "usage recorder final flush", recorder.aclose, critical=True, timeout_s=5.0
+        )
+    # P0-7：strict 新链的 loop-local 客户端池在停机路径优雅关闭（仅淘汰/关停关闭；
+    # 关闭失败降级告警，不影响退出流程）。
+    from services.ai_service.litellm_client import aclose_strict_client_pool
+
+    coordinator.register_cleanup_callback(
+        "litellm strict client pool", aclose_strict_client_pool, critical=False, timeout_s=5.0
+    )
 
 
 class InitResult(TypedDict):

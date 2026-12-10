@@ -1205,6 +1205,16 @@ class TestSchedulingServicesAssembly:
 
         monkeypatch.setattr(bootstrap_module, "_scheduling_services", None)
 
+    @staticmethod
+    def _cleanup_names(coordinator: MagicMock) -> list[str]:
+        return [c.args[0] for c in coordinator.register_cleanup_callback.call_args_list]
+
+    @classmethod
+    def _recorder_cleanup_calls(cls, coordinator: MagicMock) -> list:
+        return [
+            c for c in coordinator.register_cleanup_callback.call_args_list if c.args[0] == "usage recorder final flush"
+        ]
+
     def test_assemble_returns_three_services(self):
         """D9：组装返回 Recorder / Compatibility / Executor 三服务 + F15 适配器表。"""
         import app.bootstrap as bootstrap_module
@@ -1227,20 +1237,25 @@ class TestSchedulingServicesAssembly:
         coordinator = MagicMock()
         bootstrap_module.bind_scheduling_cleanup(coordinator, services)
 
-        coordinator.register_cleanup_callback.assert_called_once_with(
-            "usage recorder final flush",
-            services["recorder"].aclose,
-            critical=True,
-            timeout_s=5.0,
-        )
+        recorder_calls = self._recorder_cleanup_calls(coordinator)
+        assert len(recorder_calls) == 1
+        assert recorder_calls[0].args[1] == services["recorder"].aclose
+        assert recorder_calls[0].kwargs == {"critical": True, "timeout_s": 5.0}
+        # P0-7：strict 新链客户端池停机清理独立注册。
+        assert "litellm strict client pool" in self._cleanup_names(coordinator)
 
     def test_bind_scheduling_cleanup_noop_without_recorder(self):
-        """组装结果缺 recorder（异常兜底形态）时不挂载、不伪装注册成功。"""
+        """组装结果缺 recorder（异常兜底形态）时不挂载 Recorder 回调。
+
+        P0-7：strict 客户端池清理独立于 Recorder，仍应注册（不依赖 Recorder 存在）。
+        """
         import app.bootstrap as bootstrap_module
 
         coordinator = MagicMock()
         bootstrap_module.bind_scheduling_cleanup(coordinator, {"recorder": None})
-        coordinator.register_cleanup_callback.assert_not_called()
+        names = self._cleanup_names(coordinator)
+        assert "usage recorder final flush" not in names
+        assert "litellm strict client pool" in names
 
     def test_bind_scheduling_cleanup_noop_without_coordinator(self):
         """无 coordinator（非应用会话路径，如测试直接组装）时不挂载、不报错。"""
@@ -1264,9 +1279,9 @@ class TestSchedulingServicesAssembly:
         assert services_b is not services_a
 
         for coordinator, services in ((coordinator_a, services_a), (coordinator_b, services_b)):
-            assert coordinator.register_cleanup_callback.call_count == 1
-            call = coordinator.register_cleanup_callback.call_args
-            assert call.args[0] == "usage recorder final flush"
+            recorder_calls = self._recorder_cleanup_calls(coordinator)
+            assert len(recorder_calls) == 1
+            call = recorder_calls[0]
             assert call.args[1].__self__ is services["recorder"]
             assert call.kwargs.get("critical") is True
             assert call.kwargs.get("timeout_s") == 5.0
@@ -1302,8 +1317,9 @@ class TestSchedulingServicesAssembly:
             assert first["error"] == "task_manager_init_failed"
             services_a = first.get("scheduling_services")
             assert services_a is not None
-            assert coordinator.register_cleanup_callback.call_count == 1
-            assert coordinator.register_cleanup_callback.call_args.args[1].__self__ is services_a["recorder"]
+            recorder_calls = self._recorder_cleanup_calls(coordinator)
+            assert len(recorder_calls) == 1
+            assert recorder_calls[0].args[1].__self__ is services_a["recorder"]
 
             second = await initialize_services(
                 mock_cm,
@@ -1312,7 +1328,7 @@ class TestSchedulingServicesAssembly:
             )
             assert second["success"] is False
             assert second.get("scheduling_services") is services_a
-            assert coordinator.register_cleanup_callback.call_count == 1
+            assert len(self._recorder_cleanup_calls(coordinator)) == 1
 
             third = await initialize_services(
                 mock_cm,
@@ -1322,7 +1338,7 @@ class TestSchedulingServicesAssembly:
             assert third["success"] is True
             assert third.get("scheduling_services") is services_a
             # 复用同一代：不新建 Recorder、不重复挂清理回调（无孤儿代 B）
-            assert coordinator.register_cleanup_callback.call_count == 1
+            assert len(self._recorder_cleanup_calls(coordinator)) == 1
             assert bootstrap_module.get_scheduling_services() is services_a
 
     @pytest.mark.asyncio
@@ -1353,7 +1369,7 @@ class TestSchedulingServicesAssembly:
             assert first["success"] is False
             assert first["error"] == "db_init_failed"
             assert first.get("scheduling_services") is None
-            coordinator.register_cleanup_callback.assert_not_called()
+            assert "usage recorder final flush" not in self._cleanup_names(coordinator)
 
             second = await initialize_services(
                 mock_cm,
@@ -1363,8 +1379,9 @@ class TestSchedulingServicesAssembly:
             assert second["success"] is True
             services_b = second.get("scheduling_services")
             assert services_b is not None
-            assert coordinator.register_cleanup_callback.call_count == 1
-            assert coordinator.register_cleanup_callback.call_args.args[1].__self__ is services_b["recorder"]
+            recorder_calls = self._recorder_cleanup_calls(coordinator)
+            assert len(recorder_calls) == 1
+            assert recorder_calls[0].args[1].__self__ is services_b["recorder"]
 
             # 重复 Retry 复用同一代：不累积回调、不产生孤儿 Recorder
             third = await initialize_services(
@@ -1374,7 +1391,7 @@ class TestSchedulingServicesAssembly:
             )
             assert third["success"] is True
             assert third.get("scheduling_services") is services_b
-            assert coordinator.register_cleanup_callback.call_count == 1
+            assert len(self._recorder_cleanup_calls(coordinator)) == 1
 
     @pytest.mark.asyncio
     async def test_initialize_services_recovers_expired_owners(self):

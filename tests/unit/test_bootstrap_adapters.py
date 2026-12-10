@@ -174,7 +174,10 @@ def fake_transports(monkeypatch):
     calls = {"litellm_chat": 0, "gguf_chat": 0, "gguf_sentiment": 0}
 
     class _FakeLitellmClient:
-        async def invoke_single_connection(self, request, resolved_connection, deadline, attempt_context):
+        async def invoke_single_connection(
+            self, request, resolved_connection, deadline, attempt_context, on_chunk=None
+        ):
+            # P1-4a：适配器透传 on_chunk（统一链个股分析真流）；替身按生产签名接收。
             calls["litellm_chat"] += 1
             return _response(resolved_connection.model)
 

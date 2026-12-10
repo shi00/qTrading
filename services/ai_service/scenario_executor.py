@@ -93,10 +93,12 @@ import asyncio
 import inspect
 import json
 import logging
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any, Final, Literal, cast
 
 from core.agent_types import (
@@ -417,6 +419,8 @@ class ScenarioExecutor:
         request: InferenceRequest,
         snapshot: ExecutionSnapshot,
         validate_output: Callable[[AdapterResponse], Any],
+        *,
+        on_chunk: Callable[[str, bool], None] | None = None,
     ) -> ScenarioExecutionResult:
         """按快照路由执行：候选遍历 + 失败切换，返回场景终态。
 
@@ -424,7 +428,15 @@ class ScenarioExecutor:
         :class:`_TurnIdentity` 后与 ``execute_chat_turn`` 共享遍历主干
         （:meth:`_execute_traversal`）与逐尝试执行段；适配器调用（invoke）与
         响应校验收敛（validate_output）由旧链策略承载。
+
+        ``on_chunk``（P1-4，向后兼容 keyword-only）：可选流式回调
+        ``(text, is_reasoning)``；仅透传给声明该参数的适配器（GGUF / 测试替身等
+        不支持的适配器保持非流式，零破坏）。**防拼串硬保护**：一旦本次尝试已向
+        调用方输出任何分片，其后断流 / 输出校验失败不得静默重试或切换候选
+        （对齐 ``execute_chat_turn`` §6.4-5），直接失败收敛。
         """
+        exposure = _LegacyChunkExposure()
+        tracked_chunk = _make_tracked_chunk(exposure, on_chunk) if on_chunk is not None else None
         identity = _TurnIdentity(
             invocation_id=request.invocation_id,
             scenario_id=request.scenario_id,
@@ -457,6 +469,9 @@ class ScenarioExecutor:
                     outputs=(),
                     usages=(),
                     attempt_id=scope.attempt_id,
+                    # P1-4：已公开分片后输出非法——换候选会拼出第二段文本，
+                    # 直接失败收敛（不静默重试/切换）。
+                    stop_traversal=exposure.emitted,
                 )
 
             usage_tuple = (legacy_response.usage,) if legacy_response.usage is not None else ()
@@ -495,10 +510,25 @@ class ScenarioExecutor:
                 attempt_id=scope.attempt_id,
             )
 
+        async def _on_legacy_failure(error: Exception, scope: _AttemptScope) -> _CandidateOutcome | None:
+            # P1-4：已向调用方输出分片后失败——保原 attempt，不重试不换候选
+            # （不换模型拼接）；无公开分片时走共享默认（F27 退避重试 / 切换）。
+            if not exposure.emitted:
+                return None
+            return _CandidateOutcome(
+                status="failed",
+                decision_hint="failed",
+                reason=f"stream failed after public fragments: {type(error).__name__}",
+                outputs=(),
+                usages=(),
+                attempt_id=scope.attempt_id,
+                stop_traversal=True,
+            )
+
         policy = _AttemptPolicy(
-            invoke=_legacy_invoke(request),
+            invoke=_legacy_invoke(request, on_chunk=tracked_chunk),
             finalize=_finalize_legacy,
-            on_adapter_failure=None,
+            on_adapter_failure=_on_legacy_failure,
             adapter_check=_legacy_adapter_check,
         )
         result = await self._execute_traversal(identity, snapshot, policy)
@@ -2279,8 +2309,14 @@ def _adapter_failure_reason(error: Exception) -> str:
             return code
     # 上下文超窗（2.77.0 #11454）：非 AppError 也输出稳定错误码，供桥层转译为
     # 原生 ModelContextWindowExceededError 触发单次压缩重试（§3.1-6）。
-    if classify_error(error, context="llm").get("code") == "context_window_exceeded":
+    code = classify_error(error, context="llm").get("code")
+    if code == "context_window_exceeded":
         return "context_window_exceeded"
+    # P0-4：非 AppError 的 litellm 参数拒绝（400/422）同样输出稳定码，供桥层
+    # 转译为 ModelFeatureUnsupportedError，打通 leaf_agent 的
+    # LEAF_MODEL_FEATURE_UNSUPPORTED 捕获（不再只对严格 422 的 AppError 可达）。
+    if code == "provider_params_rejected":
+        return "provider_params_rejected"
     return f"adapter error: {type(error).__name__}"
 
 
@@ -2313,19 +2349,82 @@ def _classify_adapter_failure(error: Exception) -> _AdapterFailureClass:
     return "no_retry_switchable"
 
 
-def _parse_retry_after_seconds(value: Any) -> float | None:
-    """解析适配器异常携带的 Retry-After（秒，F27）：数值与纯数字字符串；其余
-    （bool / 非正数 / HTTP-date 等未核验格式）返回 None——不伪装支持（R21）。"""
+def _parse_retry_after_seconds(value: Any, *, now_wall: float | None = None) -> float | None:
+    """解析适配器异常的 Retry-After（秒，F27 / P0-4）。
+
+    支持：数值、纯数字字符串，以及 RFC 7231 HTTP-date（如
+    ``Wed, 21 Oct 2015 07:28:00 GMT``，换算为相对当前墙钟的正秒数）。
+    ``bool`` / 非正数 / 已过期日期 / 无法解析的格式返回 None——不伪装支持（R21）。
+
+    ``now_wall`` 仅用于确定性单测注入（墙钟秒）；缺省取 ``time.time()``。
+    """
     if isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
         return float(value) if value > 0 else None
     if isinstance(value, str):
-        try:
-            parsed = float(value.strip())
-        except ValueError:
+        text = value.strip()
+        if not text:
             return None
-        return parsed if parsed > 0 else None
+        try:
+            parsed = float(text)
+        except ValueError:
+            parsed = None
+        if parsed is not None:
+            return parsed if parsed > 0 else None
+        try:
+            target = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            return None
+        if target is None:
+            return None
+        if target.tzinfo is None:  # RFC 7231 缺时区按 UTC 解释
+            target = target.replace(tzinfo=UTC)
+        current = time.time() if now_wall is None else now_wall
+        delta = target.timestamp() - current
+        return delta if delta > 0 else None
+    return None
+
+
+def _header_value(headers: Any, name: str) -> Any:
+    """按头名（大小写无关）读取 headers；httpx.Headers 与普通 dict 均兼容。"""
+    if headers is None:
+        return None
+    try:
+        getter = getattr(headers, "get", None)
+        if callable(getter):
+            value = getter(name)
+            if value is not None:
+                return value
+        items = getattr(headers, "items", None)
+        if callable(items):
+            entries: Any = items()
+            for key, value in entries:
+                if isinstance(key, str) and key.lower() == name:
+                    return value
+    except Exception:  # 升级韧性：第三方 headers 形态异常时按无头处理，不阻断退避
+        return None
+    return None
+
+
+def _extract_retry_after_seconds(error: Exception) -> float | None:
+    """按优先级提取 Retry-After：``error.retry_after`` → ``error.headers`` →
+    ``error.response.headers``（大小写无关，P0-4）。
+
+    实测真实 ``litellm.exceptions.RateLimitError``：``retry_after`` 与 ``headers``
+    恒为 None，退避头仅在 ``error.response.headers["retry-after"]``；旧实现只读
+    ``retry_after`` 导致 429 等待恒失效。
+    """
+    direct = _parse_retry_after_seconds(getattr(error, "retry_after", None))
+    if direct is not None:
+        return direct
+    for headers in (
+        getattr(error, "headers", None),
+        getattr(getattr(error, "response", None), "headers", None),
+    ):
+        parsed = _parse_retry_after_seconds(_header_value(headers, "retry-after"))
+        if parsed is not None:
+            return parsed
     return None
 
 
@@ -2344,11 +2443,12 @@ def _backoff_seconds(error: Exception, retry_index: int, *, now: float, deadline
     429 等待失真），尊重至 ``_RETRY_AFTER_CAP_S`` 上限（防恶意 / 畸形大值），最后仍
     clamp 至剩余 deadline。
 
-    Retry-After 仅承诺数值（秒）与纯数字字符串形态（经
-    :func:`_parse_retry_after_seconds`）；HTTP-date 等未核验格式不伪装支持（R21）。
+    Retry-After 经 :func:`_extract_retry_after_seconds` 提取（P0-4）：支持
+    ``error.retry_after`` / ``error.headers`` / ``error.response.headers``（大小写
+    无关）与数值、数字字符串、RFC 7231 HTTP-date 形态。
     """
     base = min(_RETRY_BACKOFF_BASE_S * (2**retry_index), _RETRY_BACKOFF_MAX_S)
-    retry_after = _parse_retry_after_seconds(getattr(error, "retry_after", None))
+    retry_after = _extract_retry_after_seconds(error)
     if retry_after is not None:
         base = max(base, min(retry_after, _RETRY_AFTER_CAP_S))
     remaining = deadline - now
@@ -2523,6 +2623,40 @@ class _AttemptPolicy:
 
 
 @dataclass(slots=True)
+class _LegacyChunkExposure:
+    """旧链单 prompt 入口的公开分片追踪（P1-4）。``emitted`` 一旦置位（任一
+    分片送达调用方回调前即置位，保守口径），其后失败不得重试 / 换候选。"""
+
+    emitted: bool = False
+
+
+def _make_tracked_chunk(
+    exposure: _LegacyChunkExposure,
+    on_chunk: Callable[[str, bool], None],
+) -> Callable[[str, bool], None]:
+    """分片追踪包装：先置位再透传，回调异常原样传播（不吞，R2 邻域）。"""
+
+    def _tracked(text: str, is_reasoning: bool) -> None:
+        if text:
+            exposure.emitted = True
+        on_chunk(text, is_reasoning)
+
+    return _tracked
+
+
+def _accepts_on_chunk(invoke: Callable[..., Any]) -> bool:
+    """适配器 ``invoke`` 是否声明 keyword 参数 ``on_chunk``（P1-4 向后兼容）。
+
+    经 ``inspect.signature`` 判定；不可内省对象（部分测试替身 / C 扩展）按不支持
+    处理（保持非流式，零破坏）。
+    """
+    try:
+        return "on_chunk" in inspect.signature(invoke).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+@dataclass(slots=True)
 class _ChatStreamExposure:
     """chat 回合的公开分片追踪（§6.4-5）：任一真实事件送达调用方（on_event
     之前即置位，保守口径——handler 异常时分片亦已到达调用边界）即 ``exposed``——
@@ -2626,13 +2760,22 @@ def _legacy_adapter_check(adapter: _EntryAdapter, connection: ResolvedConnection
 
 def _legacy_invoke(
     request: InferenceRequest,
+    *,
+    on_chunk: Callable[[str, bool], None] | None = None,
 ) -> Callable[[_EntryAdapter, ResolvedConnection, AttemptContext], Awaitable[Any]]:
     """旧链适配器调用形态（共享执行段参数化，HANDOFF §6.1）：单 prompt 出口，
     校验收敛经 ``validate_output``（入口行为不变）。``.invoke`` 存在性已由
-    :func:`_legacy_adapter_check` 在准入期核验（零预留淘汰）。"""
+    :func:`_legacy_adapter_check` 在准入期核验（零预留淘汰）。
+
+    P1-4：``on_chunk`` 仅向声明该参数的适配器透传（``inspect.signature`` 判定），
+    GGUF / 测试替身等非流式适配器保持既有调用形态。
+    """
 
     async def _invoke(adapter: _EntryAdapter, connection: ResolvedConnection, attempt_context: AttemptContext) -> Any:
-        return await cast(InferenceAdapter, adapter).invoke(request, connection, request.deadline, attempt_context)
+        invoke = cast(Any, cast(InferenceAdapter, adapter).invoke)
+        if on_chunk is not None and _accepts_on_chunk(invoke):
+            return await invoke(request, connection, request.deadline, attempt_context, on_chunk=on_chunk)
+        return await invoke(request, connection, request.deadline, attempt_context)
 
     return _invoke
 

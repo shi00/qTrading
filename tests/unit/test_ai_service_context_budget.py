@@ -180,12 +180,14 @@ class TestTokenEstimatorFallbackCJK:
 # ---------------------------------------------------------------------------
 class TestCountTokensWithBasis:
     def test_model_tokenizer_success_is_verified(self):
+        # 用 tiktoken 显式映射的模型（gpt-4o）验证「已核」语义：不依赖 HF 词表下载，
+        # CI 无网络时也可复现（deepseek 等模型需 HF tokenizer，离线会被判未核）。
         with patch("litellm.token_counter", return_value=42) as mock_tc:
-            count, verified = count_tokens_with_basis("你好世界", "deepseek/deepseek-chat")
+            count, verified = count_tokens_with_basis("你好世界", "openai/gpt-4o")
 
         assert count == 42
         assert verified is True
-        mock_tc.assert_called_once_with(model="deepseek/deepseek-chat", text="你好世界")
+        mock_tc.assert_called_once_with(model="openai/gpt-4o", text="你好世界")
 
     def test_missing_model_is_estimate(self):
         count, verified = count_tokens_with_basis("你好世界", None)
@@ -208,6 +210,44 @@ class TestCountTokensWithBasis:
         assert count == 11
         assert verified is True
 
+    def test_catalog_key_applied_for_token_counter(self):
+        """P0-3：分词查询键同样归一到 litellm 目录键（openai/qwen-max → dashscope/qwen-max）。"""
+        with (
+            patch("litellm.token_counter", return_value=9) as mock_tc,
+            patch("services.ai_service.token_budget._model_has_verified_encoder", return_value=True),
+        ):
+            count, verified = count_tokens_with_basis("hi", "openai/qwen-max")
+
+        assert count == 9
+        assert verified is True
+        mock_tc.assert_called_once_with(model="dashscope/qwen-max", text="hi")
+
+    @pytest.mark.asyncio
+    async def test_event_loop_thread_without_litellm_uses_fallback(self, monkeypatch):
+        """P0-6：事件循环线程内且 litellm 未加载时不冻结 UI，走字符估算降级且不触发 import。"""
+        import sys
+
+        monkeypatch.delitem(sys.modules, "litellm", raising=False)
+        tokens = _estimate_tokens("hello world", "openai/gpt-4o")
+
+        assert tokens > 0
+        assert "litellm" not in sys.modules
+
+    @pytest.mark.asyncio
+    async def test_partially_initialized_litellm_uses_fallback(self, monkeypatch):
+        """P0-6：导入中的半初始化模块不得被判为可用（不写入失败冷却）。"""
+        import sys
+        import types
+
+        from services.ai_service.token_budget import _reset_token_estimator, _token_counter_failures
+
+        _reset_token_estimator()
+        monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace())
+        tokens = _estimate_tokens("hello world", "openai/gpt-4o")
+
+        assert tokens > 0
+        assert _token_counter_failures == {}
+
     def test_unknown_encoder_is_not_verified(self):
         """未知编码器（仅默认分词器兜底）即便计数成功也不得标为已核（R21 / D6-13）。"""
         for model in ("ollama/qwen3:8b", "custom/mystery-xyz"):
@@ -216,6 +256,23 @@ class TestCountTokensWithBasis:
 
             assert count == 7
             assert verified is False
+
+    def test_real_library_openai_encoding_is_verified(self):
+        """P0-2 回归：真实 tiktoken 显式映射使 OpenAI 模型判定为已核（不再恒 False）。"""
+        from services.ai_service.token_budget import _model_has_verified_encoder
+
+        assert _model_has_verified_encoder("openai/gpt-4o") is True
+
+    def test_hf_tokenizer_symbol_alias_is_recognized(self, monkeypatch):
+        """兼容 litellm 已改名的内部符号 ``_select_tokenizer``（旧名缺失不静默降级）。"""
+        import litellm.utils as lt_utils
+
+        from services.ai_service import token_budget
+
+        monkeypatch.delattr(lt_utils, "select_tokenizer", raising=False)
+        monkeypatch.setattr(lt_utils, "huggingface_tokenizer_kind", lambda model: {"kind": "hf"})
+        monkeypatch.setattr(lt_utils, "_select_tokenizer", lambda model: {"type": "huggingface_tokenizer"})
+        assert token_budget._model_has_verified_encoder("mystery-model-xyz") is True
 
     def test_failure_isolated_per_model_in_verified_basis(self):
         """一个模型分词失败不影响其它模型的 verified 判定（D6-13）。"""

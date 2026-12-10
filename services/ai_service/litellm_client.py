@@ -23,10 +23,13 @@ import json
 import logging
 import os
 import sys
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+import hashlib
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from inspect import isawaitable
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from urllib.parse import urlparse
 
 import httpx
@@ -207,12 +210,24 @@ async def _close_chat_stream(stream: Any, deadline: float) -> None:
 
 
 def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
-    """五字段用量归一化（S2，ADR-0014 §9.1 MM-08 口径）。
+    """五字段用量归一化（S2，ADR-0014 §9.1 MM-08 口径；P0-1 对齐真实 LiteLLM 语义）。
 
-    - OpenAI 协议：``prompt_tokens`` 已含 ``prompt_tokens_details.cached_tokens``，
-      不重复相加；``uncached = prompt_tokens − cached_tokens``；
-    - Anthropic 协议（``cache_creation_input_tokens`` / ``cache_read_input_tokens``
-      存在非 None）：``input_tokens`` 不含缓存 token，归一化时加回；
+    LiteLLM 已在 ``Usage`` 中把 Anthropic 的 ``input_tokens + cache_creation +
+    cache_read`` 归并为 ``prompt_tokens``（实测 ``AnthropicConfig.calculate_usage``：
+    原始 ``{input:200, creation:1000, read:5000}`` → ``prompt_tokens=6200``，
+    ``prompt_tokens_details.text_tokens=200``）。因此：
+
+    - **含 ``prompt_tokens``（LiteLLM 归一化结果）**：``input_total = prompt_tokens``，
+      绝不再加回缓存两段（旧实现二次相加导致 input 虚高近 2 倍、uncached 虚高 31 倍）；
+      ``uncached`` 优先取 ``prompt_tokens_details.text_tokens``（当
+      ``text + cache_read + cache_creation == prompt_tokens``），否则退化为
+      ``max(0, prompt_tokens - cache_read - cache_creation)``；
+    - **无 ``prompt_tokens`` 仅有裸 Anthropic ``input_tokens``**：才做
+      ``input_total = input_tokens + cache_creation + cache_read`` 的加法归并，
+      ``uncached = input_tokens``；
+    - 缓存读/写同时兼容顶层 ``cache_read_input_tokens`` / ``cache_creation_input_tokens``
+      与 ``prompt_tokens_details.cached_tokens`` / ``cache_creation_tokens`` /
+      ``cache_write_tokens``；
     - 字段为非负整数或 None：缺失不默认 0（R21 同源语义）、bool 排除、非整数
       拒绝为 None、负值 clamp 0；全部业务字段不可用时返回 None。
     """
@@ -229,25 +244,41 @@ def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
             return None
         return max(0, value)
 
+    def _first_int(*values: Any) -> int | None:
+        for value in values:
+            parsed = _int_of(value)
+            if parsed is not None:
+                return parsed
+        return None
+
     prompt_tokens = _int_of(_get(usage, "prompt_tokens"))
     completion_tokens = _int_of(_get(usage, "completion_tokens"))
+    detail = _get(usage, "prompt_tokens_details")
+    detail_cached = _get(detail, "cached_tokens") if detail is not None else None
+    detail_creation = _get(detail, "cache_creation_tokens") if detail is not None else None
+    detail_write = _get(detail, "cache_write_tokens") if detail is not None else None
+    detail_text = _get(detail, "text_tokens") if detail is not None else None
 
-    cache_creation = _int_of(_get(usage, "cache_creation_input_tokens"))
-    cache_read = _int_of(_get(usage, "cache_read_input_tokens"))
+    cache_read = _first_int(_get(usage, "cache_read_input_tokens"), detail_cached)
+    cache_write = _first_int(_get(usage, "cache_creation_input_tokens"), detail_creation, detail_write)
 
-    if cache_creation is not None or cache_read is not None:
-        # Anthropic 协议：原 prompt_tokens 即 uncached，input_total 加回缓存两段。
-        uncached = prompt_tokens
-        base = prompt_tokens if prompt_tokens is not None else 0
-        input_total = base + (cache_creation or 0) + (cache_read or 0)
-    else:
+    if prompt_tokens is not None:
+        # LiteLLM 归一化结果：prompt_tokens 已含缓存两段，禁止二次相加。
         input_total = prompt_tokens
-        detail = _get(usage, "prompt_tokens_details")
-        cache_read = _int_of(_get(detail, "cached_tokens")) if detail is not None else None
-        if input_total is not None and cache_read is not None:
-            uncached = max(0, input_total - cache_read)
+        text_tokens = _int_of(detail_text)
+        if text_tokens is not None and text_tokens + (cache_read or 0) + (cache_write or 0) == prompt_tokens:
+            uncached = text_tokens
         else:
-            uncached = input_total if cache_read is None else None
+            uncached = max(0, prompt_tokens - (cache_read or 0) - (cache_write or 0))
+    else:
+        raw_input = _int_of(_get(usage, "input_tokens"))
+        if raw_input is not None:
+            # 裸 Anthropic 载荷：input_tokens 不含缓存 token，归一化时加回。
+            uncached = raw_input
+            input_total = raw_input + (cache_read or 0) + (cache_write or 0)
+        else:
+            input_total = None
+            uncached = None
 
     if input_total is None and completion_tokens is None:
         return None
@@ -256,9 +287,136 @@ def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
         input_total_tokens=input_total,
         uncached_input_tokens=uncached,
         cache_read_tokens=cache_read,
-        cache_write_tokens=cache_creation,
+        cache_write_tokens=cache_write,
         output_tokens=completion_tokens,
     )
+
+
+async def _consume_unified_single_stream(
+    request_params: dict[str, Any],
+    on_chunk: Callable[[str, bool], None],
+    deadline: float,
+    *,
+    strict_json: bool,
+) -> tuple[str, Any, str | None, str | None]:
+    """消费统一单链真流（P1-4）：逐片回调 content / reasoning，返回聚合事实。
+
+    - ``deadline``（loop.time() 口径的绝对单调截止值）环绕建立流、逐 chunk 读取
+      与收尾关流；耗尽即关流并抛 ``TimeoutError``（不无限挂起、不漏关）；
+    - 回调签名与旧链一致 ``(content, is_reasoning)``，按 50 字符缓冲降低调用频率；
+    - usage 取末块原始对象（供缓存折扣计价），缺失保持 None（R21 不填 0）；
+    - 内容安全拒绝（``delta.refusal`` / ``finish_reason == content_filter``）提炼为
+      ``AIContentRefusedError``（策略终态，Executor 据此禁止换候选绕过）；
+    - ``strict_json`` 下断流 / 超时原样重抛（截断 JSON 不得当有效），否则返回
+      已收到的 partial（与旧链非 JSON 路径行为一致）。
+    """
+
+    import services.ai_service as _ai
+
+    loop = asyncio.get_running_loop()
+    response: Any = None
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    refusal_parts: list[str] = []
+    usage_object: Any = None
+    finish_reason: str | None = None
+    content_buf: list[str] = []
+    reasoning_buf: list[str] = []
+    buffer_chars = 50
+
+    def _flush(buf: list[str], is_reasoning: bool) -> None:
+        if buf:
+            on_chunk("".join(buf), is_reasoning)
+            buf.clear()
+
+    deadline_guard = asyncio.timeout_at(deadline)
+    try:
+        async with deadline_guard:
+            response = await _ai.acompletion(stream=True, **request_params)
+            iterator = response.__aiter__()
+            while True:
+                # 持续小片下迭代可能长时间无等待点，逐分片显式核对同一绝对预算。
+                if loop.time() >= deadline:
+                    raise TimeoutError("Unified single stream deadline exhausted.")
+                try:
+                    chunk = await iterator.__anext__()
+                except StopAsyncIteration:
+                    break
+                usage_raw = getattr(chunk, "usage", None)
+                if usage_raw is not None:
+                    usage_object = usage_raw
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue  # usage 终块（choices 为空）仅承载 usage
+                choice = choices[0]
+                delta = getattr(choice, "delta", None)
+                if delta is not None:
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if isinstance(reasoning, str) and reasoning:
+                        reasoning_parts.append(reasoning)
+                        reasoning_buf.append(reasoning)
+                        if sum(len(s) for s in reasoning_buf) >= buffer_chars:
+                            _flush(reasoning_buf, True)
+                    text = getattr(delta, "content", None)
+                    if isinstance(text, str) and text:
+                        content_parts.append(text)
+                        content_buf.append(text)
+                        if sum(len(s) for s in content_buf) >= buffer_chars:
+                            _flush(content_buf, False)
+                    refusal = getattr(delta, "refusal", None)
+                    if isinstance(refusal, str) and refusal:
+                        refusal_parts.append(refusal)
+                finish_raw = getattr(choice, "finish_reason", None)
+                if finish_raw is not None and finish_reason is None:
+                    finish_reason = finish_raw
+            _flush(content_buf, False)
+            _flush(reasoning_buf, True)
+    except TimeoutError:
+        # 先送达已收到的分片再决定失败语义：调用方需看到 partial 才能配合
+        # 「已输出分片后不重试」的防拼串语义（Executor exposure 置位）。
+        _flush(content_buf, False)
+        _flush(reasoning_buf, True)
+        if strict_json:
+            raise
+        logger.warning(
+            "[AIService] UnifiedChain | Stream timed out after %d chars; returning partial result.",
+            sum(len(part) for part in content_parts),
+        )
+    except (
+        httpx.ReadTimeout,
+        httpx.ConnectTimeout,
+        httpx.ReadError,
+        httpx.ConnectError,
+        ConnectionError,
+        ConnectionResetError,
+        BrokenPipeError,
+        OSError,
+    ) as stream_err:
+        # 同上：断流前已收到的分片先交付（strict JSON 下随后仍按失败重抛）。
+        _flush(content_buf, False)
+        _flush(reasoning_buf, True)
+        if strict_json:
+            # strict JSON 下断流即失败：重抛原始网络异常，不得把截断文本当有效（R21）。
+            raise
+        logger.warning(
+            "[AIService] UnifiedChain | Stream interrupted after %d chars: %s. Returning partial result.",
+            sum(len(part) for part in content_parts),
+            _ai.DataSanitizer.sanitize_error(stream_err),
+        )
+    finally:
+        await _close_chat_stream(response, deadline)
+
+    refusal_text = "".join(refusal_parts)
+    if refusal_text.strip() or finish_reason == "content_filter":
+        raise AIContentRefusedError(
+            Message("llm_err_content_policy"),
+            detail="Provider content policy refusal extracted from streaming response "
+            "(delta.refusal / finish_reason=content_filter).",
+        )
+
+    content = "".join(content_parts)
+    reasoning = "".join(reasoning_parts)
+    return content, usage_object, getattr(response, "model", None), reasoning or None
 
 
 def resolve_credential(credential_ref: str | None) -> str | None:
@@ -327,6 +485,8 @@ def _ensure_litellm_loaded() -> bool:
 
         _lt.suppress_debug_info = True
         _lt.set_verbose = False  # type: ignore[reportPrivateImportUsage]  # LiteLLM private API usage for logging suppression
+        # P0-6：默认 INFO 级将用户消息写入日志（含 prompt 明文，违反脱敏边界）。
+        _lt.turn_off_message_logging = True
         _lt.drop_params = True
         # OSS 检视 A1: litellm 无模块级 set_timeout/max_retries（Python 允许任意赋值
         # 导致死代码静默空转）。重试经 _build_litellm_params 以 per-request num_retries
@@ -352,6 +512,36 @@ def _ensure_litellm_loaded() -> bool:
         return False
 
 
+async def _ensure_litellm_loaded_async() -> bool:
+    """异步惰性加载 litellm（P0-6 / R16）：首次 import 卸载到 CPU 线程池。
+
+    首次 ``import litellm`` 可能耗时十余秒（含 tiktoken / 定价表初始化）；直接在各
+    async 云出口的事件循环线程同步执行会冻结 UI。本包装器把首次加载交给
+    ``ThreadPoolManager`` 的 CPU 池，并用 loop-local 锁保证同循环内只加载一次。
+
+    测试兼容：若 ``_ensure_litellm_loaded`` 被 monkeypatch（50+ 处现存 patch 目标），
+    直接调用该补丁函数，保持既有同步语义与断言，不影响任何存量测试。
+    """
+    _ai: Any = sys.modules["services.ai_service"]
+    if _ai._ensure_litellm_loaded is not _ensure_litellm_loaded:
+        return bool(_ai._ensure_litellm_loaded())
+    # 仅当导入已完成且可用时才走无锁快路径；``_litellm_import_attempted`` 在
+    # CPU 线程开始导入时即置 True，但可用性要等 import 完成才置 True——若在此
+    # 直接返回 LITELLM_AVAILABLE，会把「导入中」误判为「不可用」（并发云出口 /
+    # auto_probe 会抛 not installed）。导入中必须进入 loop-local 锁等待首个完成。
+    if _ai._litellm_import_attempted and _ai.LITELLM_AVAILABLE:
+        return True
+
+    from utils.loop_local import get_loop_local
+
+    lock = get_loop_local("litellm_import_lock", asyncio.Lock)
+    async with lock:
+        if _ai._litellm_import_attempted:
+            return bool(_ai.LITELLM_AVAILABLE)
+        await ThreadPoolManager().run_async(TaskType.CPU, _ai._ensure_litellm_loaded)
+        return bool(_ai.LITELLM_AVAILABLE)
+
+
 # === Agent 出口严格出站（检视 M20：禁删参 / 禁隐式重发）===
 # 锁定 LiteLLM 的 OpenAI 系处理器（llms/openai/openai.py 的 acompletion / streaming）
 # 在收到 HTTP 422 时，只要 ``litellm.drop_params is True``（本模块加载时置 True，
@@ -362,6 +552,19 @@ def _ensure_litellm_loaded() -> bool:
 # 422 响应处直接中止：参数原样（不删参）、出站一次（不隐重发）。
 _STRICT_422_PREFIXES: Final[frozenset[str]] = frozenset({"openai", "deepseek"})
 _LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+# P0-7：留空 api_base 时项目侧可确定默认端点的供应商（OpenAI 官方走 SDK 默认 /v1）。
+_STRICT_DEFAULT_ENDPOINT_PROVIDERS: Final[frozenset[str]] = frozenset(
+    {"deepseek", "qwen", "zhipu", "moonshot", "minimax"}
+)
+_OPENAI_DEFAULT_HOST: Final[str] = "api.openai.com"
+# 池化 client 的固定默认超时：真实 per-call timeout 由 LiteLLM 传给 SDK 请求
+# （openai handler 的 ``create(timeout=...)``），故池键不含动态 timeout。
+_STRICT_CLIENT_TIMEOUT: Final[httpx.Timeout] = httpx.Timeout(DEFAULT_CLOUD_TIMEOUT, connect=CONNECT_TIMEOUT)
+_STRICT_HTTP_LIMITS: Final[httpx.Limits] = httpx.Limits(
+    max_connections=32, max_keepalive_connections=16, keepalive_expiry=60.0
+)
+_STRICT_CLIENT_POOL_KEY: Final[str] = "litellm_strict_client_pool"
+_STRICT_CLIENT_POOL_MAXSIZE: Final[int] = 8
 
 
 class _StrictParamRefusal(Exception):
@@ -393,6 +596,74 @@ class _StrictNoDropResendGuard:
             raise _StrictParamRefusal("HTTP 422 refused before LiteLLM drop_params resend")
 
 
+# P0-7：422 守卫按请求绑定。共享池化 client 时并发请求各自持有独立 ContextVar
+# 副本（httpx 响应钩子在发起请求的协程上下文内执行），互不串扰。
+_STRICT_GUARD_CONTEXT: ContextVar[Any] = ContextVar("litellm_strict_guard", default=None)
+
+
+async def _strict_response_guard_hook(response: httpx.Response) -> None:
+    guard = _STRICT_GUARD_CONTEXT.get()
+    if guard is not None:
+        await guard.on_response(response)
+
+
+def _strict_endpoint_host(base_url: str | None, provider: str) -> str:
+    """解析代理判定用目标 host（``base_url=None`` 的 OpenAI 官方端点按默认域处理）。"""
+    if base_url:
+        return (urlparse(base_url).hostname or "").lower()
+    return _OPENAI_DEFAULT_HOST if provider == "openai" else ""
+
+
+def _resolve_strict_base_url(provider: str, api_base: str | None) -> tuple[bool, str | None]:
+    """返回 ``(可镜像, base_url)``；不可镜像表示该形态没有可确定的默认端点。
+
+    - 显式 ``api_base`` 原样使用；
+    - ``provider == "openai"`` 留空 → ``(True, None)``：``LLM_PROVIDERS["openai"]``
+      的 base_url 无 ``/v1``，直接传给 SDK 会打到 ``/chat/completions`` 404，必须
+      传 ``None`` 走 SDK 默认 ``https://api.openai.com/v1``；
+    - 国内兼容厂商留空 → 取 ``LLM_PROVIDERS[provider]["base_url"]``；
+    - ``azure``（部署制）/ ``custom``（无默认端点）→ ``(False, None)``。
+    """
+    if api_base:
+        return True, api_base
+    if provider == "openai":
+        return True, None
+    if provider in _STRICT_DEFAULT_ENDPOINT_PROVIDERS:
+        from utils.llm_providers import LLM_PROVIDERS
+
+        default = LLM_PROVIDERS.get(provider, {}).get("base_url") or ""
+        if not default:
+            # fail-closed：目录缺默认端点时不得回落到 SDK 默认 OpenAI 官方域，
+            # 否则国内厂商凭据可能被发往错误目的域。
+            return False, None
+        return True, default
+    return False, None
+
+
+def _strict_client_target(
+    *,
+    provider: str,
+    litellm_model: str,
+    api_base: str | None,
+    api_key: str | None,
+) -> tuple[str | None, str] | None:
+    """返回 ``(base_url, host)``；``None`` 表示不注入 client。
+
+    不注入的三种形态：原生 SDK provider（anthropic / gemini / mistral，422 直接
+    上抛无删参分支）、凭据未显式给出（无法等价镜像 LiteLLM 默认解析）、
+    ``azure`` / ``custom`` 留空 ``api_base``（无默认端点，调用方更早处零出站拒绝）。
+    """
+    prefix = litellm_model.split("/", 1)[0]
+    if provider != "azure" and prefix not in _STRICT_422_PREFIXES:
+        return None
+    if not api_key:
+        return None
+    supported, base_url = _resolve_strict_base_url(provider, api_base)
+    if not supported:
+        return None
+    return base_url, _strict_endpoint_host(base_url, provider)
+
+
 def _build_strict_guard_client(
     *,
     provider: str,
@@ -401,32 +672,36 @@ def _build_strict_guard_client(
     api_key: str | None,
     api_version: str | None,
     timeout: httpx.Timeout,
-    guard: _StrictNoDropResendGuard,
 ) -> Any | None:
-    """按连接构造带 422 拒绝钩子的 per-call OpenAI SDK client（Agent 出口专用）。
+    """构造带 422 拒绝钩子的 OpenAI SDK client（Agent 出口专用）。
 
-    返回 ``None`` 时保持既有调用形态（不注入 client）：
-    - 原生 SDK 实现（anthropic / gemini / mistral）无 422 删参分支，422 直接上抛；
-    - 端点或凭据未显式给出（依赖 LiteLLM 自身默认值/环境变量解析）时无法等价镜像，
-      注入会改变既有端点解析行为，故不注入（不伪装已覆盖该形态）。
+    保留为唯一**工厂锚点**：单测 patch 本函数时 ``_strict_egress_dispatch`` 退回
+    「逐 attempt 构造 + 一次性关闭」的 N04 语义；未被 patch 时由
+    :class:`_StrictClientPool` 复用（仅在池淘汰 / 停机时关闭）。返回 ``None`` 时
+    保持既有调用形态（不注入 client），判定见 :func:`_strict_client_target`。
     """
-    prefix = litellm_model.split("/", 1)[0]
-    if provider != "azure" and prefix not in _STRICT_422_PREFIXES:
+    target = _strict_client_target(provider=provider, litellm_model=litellm_model, api_base=api_base, api_key=api_key)
+    if target is None:
         return None
-    if not (api_base and api_key):
-        return None
-    # 端点/代理语义与既有链路一致：本机端点强制直连，其余按 NO_PROXY 白名单决策
-    # （httpx client 在此显式构造，不能依赖 litellm_env_context 写入后的 env 默认值）。
+    base_url, host = target
+    # 代理按目标 host 显式决策：本机端点强制直连，其余按 NO_PROXY 白名单；注入
+    # client 后不再依赖 litellm_env_context 写入的进程 env（解除全局代理污染）。
     from utils.proxy_manager import ProxyManager
 
-    host = (urlparse(api_base).hostname or "").lower()
-    proxy_kwargs = {"trust_env": False} if host in _LOOPBACK_HOSTS else ProxyManager.get_httpx_proxy_kwargs(host)
-    http_client = httpx.AsyncClient(event_hooks={"response": [guard.on_response]}, timeout=timeout, **proxy_kwargs)
+    proxy_kwargs: dict[str, Any] = (
+        {"trust_env": False} if host in _LOOPBACK_HOSTS else ProxyManager.get_httpx_proxy_kwargs(host)
+    )
+    http_client = httpx.AsyncClient(
+        event_hooks={"response": [_strict_response_guard_hook]},
+        timeout=timeout,
+        limits=_STRICT_HTTP_LIMITS,
+        **proxy_kwargs,
+    )
     if provider == "azure":
         from openai import AsyncAzureOpenAI
 
         return AsyncAzureOpenAI(
-            azure_endpoint=api_base,
+            azure_endpoint=base_url or "",
             api_version=api_version,
             api_key=api_key,
             timeout=timeout,
@@ -436,11 +711,166 @@ def _build_strict_guard_client(
     from openai import AsyncOpenAI
 
     return AsyncOpenAI(
-        base_url=api_base,
+        base_url=base_url,  # OpenAI 官方端点必须为 None 才走 SDK 默认 /v1（防 404）
         api_key=api_key,
         timeout=timeout,
         max_retries=0,
         http_client=http_client,
+    )
+
+
+_ORIGINAL_STRICT_CLIENT_FACTORY = _build_strict_guard_client
+
+
+def _strict_client_factory_is_patched() -> bool:
+    """单测 patch 工厂时退回逐 attempt 一次性关闭（保留 N04 降级契约）。"""
+    return _build_strict_guard_client is not _ORIGINAL_STRICT_CLIENT_FACTORY
+
+
+async def _close_pooled_client(client: Any, *, label: str) -> None:
+    """关闭池化 client（淘汰 / 停机路径）：失败只告警，不改写任何已获结果（N04）。"""
+    closer = getattr(client, "close", None) or getattr(client, "aclose", None)
+    if not callable(closer):
+        return
+    try:
+        outcome = closer()
+        if isawaitable(outcome):
+            await asyncio.wait_for(outcome, timeout=_STREAM_CLOSE_GRACE_S)
+    except asyncio.CancelledError:
+        raise  # R2: 必须传播
+    except Exception as close_err:
+        import services.ai_service as _ai
+
+        logger.warning(
+            "[AIService] Strict egress | Pooled client close failed (%s): %s",
+            label,
+            _ai.DataSanitizer.sanitize_error(close_err),
+        )
+
+
+class _StrictClientPool:
+    """loop-local 有界 LRU 客户端池（P0-7；R11：经 ``get_loop_local`` 挂载）。
+
+    仅服务 strict 新链（``max_retries=0``），不与旧链（``num_retries=2``）共池；
+    key 不含动态 ``timeout``（per-call timeout 由 LiteLLM 传给 SDK 请求）。正常
+    调用结束只释放引用、不关闭；仅在 LRU 淘汰或停机 ``aclose_all`` 时关闭，关闭
+    失败只告警（N04：不得回写任何请求结果）。
+    """
+
+    def __init__(self, maxsize: int = _STRICT_CLIENT_POOL_MAXSIZE) -> None:
+        self._maxsize = maxsize
+        self._clients: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
+        self._in_use: dict[tuple[Any, ...], int] = {}
+        self._close_tasks: set[asyncio.Task] = set()
+
+    def acquire(self, key: tuple[Any, ...], factory: Any) -> Any | None:
+        client = self._clients.get(key)
+        if client is None:
+            client = factory()
+            if client is None:
+                return None
+            self._clients[key] = client
+        else:
+            self._clients.move_to_end(key)
+        self._in_use[key] = self._in_use.get(key, 0) + 1
+        self._evict_overflow()
+        return client
+
+    def release(self, key: tuple[Any, ...]) -> None:
+        remaining = self._in_use.get(key, 0) - 1
+        if remaining > 0:
+            self._in_use[key] = remaining
+            return
+        self._in_use.pop(key, None)
+        # 全部在用期间的临时超界在释放后收敛（否则峰值后长期超上界）。
+        self._evict_overflow()
+
+    def _evict_overflow(self) -> None:
+        while len(self._clients) > self._maxsize:
+            victim = next((key for key in self._clients if self._in_use.get(key, 0) == 0), None)
+            if victim is None:
+                return  # 全部在用：允许临时超出上界，释放后再收敛
+            self._schedule_close(self._clients.pop(victim))
+
+    def _schedule_close(self, client: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        task = loop.create_task(_close_pooled_client(client, label="evicted"))
+        self._close_tasks.add(task)
+        task.add_done_callback(self._close_tasks.discard)
+
+    async def aclose_all(self) -> None:
+        clients = list(self._clients.values())
+        self._clients.clear()
+        self._in_use.clear()
+        for client in clients:
+            await _close_pooled_client(client, label="shutdown")
+        if self._close_tasks:
+            # 等待淘汰路径的在途关闭任务，避免停机后仍有挂起 Task 被销毁。
+            await asyncio.gather(*tuple(self._close_tasks), return_exceptions=True)
+
+
+def _get_strict_client_pool() -> _StrictClientPool:
+    from utils.loop_local import get_loop_local
+
+    return get_loop_local(_STRICT_CLIENT_POOL_KEY, _StrictClientPool)
+
+
+def reset_strict_client_pool() -> None:
+    """测试隔离（R7）：丢弃当前循环的池实例（不关闭；停机关闭见 ``aclose_strict_client_pool``）。"""
+    from utils.loop_local import del_loop_local
+
+    del_loop_local(_STRICT_CLIENT_POOL_KEY)
+
+
+async def aclose_strict_client_pool() -> None:
+    """停机：优雅关闭当前循环池内全部 client（失败降级，不影响退出流程）。"""
+    pool = _get_strict_client_pool()
+    await pool.aclose_all()
+
+
+def _coerce_stream_usage_int(value: Any) -> int:
+    """流式 usage 计数字段安全转换：非整数（缺失 / 异常对象）一律按 0。
+
+    litellm 末 chunk 的 usage 在部分供应商 / 测试替身中可能缺失或不是 int；
+    直接把原值透传给计价会触发 ``TypeError``（R21：不可计量按 0 计数并由
+    计价层降级为成本未知，不因脏 usage 中断整个流式响应）。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
+def _strict_client_pool_key(
+    *,
+    provider: str,
+    base_url: str | None,
+    api_version: str | None,
+    api_key: str,
+    organization: str | None,
+    host: str,
+) -> tuple[Any, ...]:
+    """池键：``(provider, base_url, api_version, api_key, proxy_key, organization)``。
+
+    ``proxy_key = (bypass, proxy_url)``：``ProxyManager.reapply_proxy_policy()`` 生效
+    后键随之变化 → 自动切新槽，旧槽随后按 LRU 淘汰。
+
+    凭据原文直接参与键（仅驻留进程内存、**永不记录日志**）：凭据轮换即换槽；
+    不对凭据做哈希——``sha256(api_key)`` 会被 CodeQL 判为「对敏感数据使用弱哈希」
+    （py/weak-sensitive-data-hashing），而进程内池键无需摘要保护。
+    """
+    from utils.proxy_manager import ProxyManager
+
+    proxy_key = ProxyManager.get_proxy_config_key(host)
+    return (
+        provider,
+        base_url,
+        api_version,
+        api_key,
+        proxy_key,
+        organization,
     )
 
 
@@ -452,46 +882,91 @@ async def _strict_egress_dispatch(
     litellm_model: str,
     api_version: str | None,
 ) -> AsyncIterator[_StrictNoDropResendGuard]:
-    """在一次尝试内注入严格守卫 client，并在尝试结束时关闭其连接。
+    """在一次尝试内完成严格守卫绑定与 client 注入（池化复用 / patch 兼容）。
 
-    注入的 ``client`` 键覆盖 LiteLLM 的默认客户端，端点/凭据与本次连接声明一致；
-    代理按目标 host 显式决策（不依赖 ``ProxyManager.litellm_env_context()`` 写入的
-    env 默认值，避免本机端点被环境代理劫持）。
+    - **未被 patch**：经 loop-local :class:`_StrictClientPool` 复用 ``AsyncOpenAI`` /
+      ``AsyncAzureOpenAI``，422 守卫经 ``ContextVar`` 绑定本次尝试（并发零串扰），
+      正常结束只释放引用、不关闭（关闭只在池淘汰 / 停机）；
+    - **被单测 patch**：逐 attempt 调用工厂并一次性关闭，保留 N04 降级契约；
+    - **未注入 client**（原生 SDK provider / 未显式给出凭据）：保留
+      ``litellm_env_context()`` 代理环境；注入 client 时解除该全局 env 改写
+      （代理已按目标 host 显式决策）。
 
     N04：关闭属于收尾动作——已获响应与报告用量已在离开本上下文前解析完毕，关闭
     失败（异常 / 挂起超时）只降级为 warning 并单列到 ``guard.close_error``，不得
     改写本次尝试的结果与用量（有界宽限同 ``_close_chat_stream``）。取消始终传播
     （R2）。
     """
-    guard = _StrictNoDropResendGuard()
-    client = _build_strict_guard_client(
-        provider=provider,
-        litellm_model=litellm_model,
-        api_base=request_params.get("api_base"),
-        api_key=request_params.get("api_key"),
-        api_version=api_version,
-        timeout=request_params["timeout"],
-        guard=guard,
-    )
-    if client is not None:
-        request_params["client"] = client
-    try:
-        yield guard
-    finally:
-        if client is not None:
-            try:
-                await asyncio.wait_for(client.close(), timeout=_STREAM_CLOSE_GRACE_S)
-            except asyncio.CancelledError:
-                raise  # R2: 必须传播
-            except Exception as close_err:
-                guard.close_error = close_err
-                import services.ai_service as _ai
+    from utils.proxy_manager import ProxyManager
 
-                logger.warning(
-                    "[AIService] Strict egress | Injected client close failed after dispatch "
-                    "(response kept, cleanup status single-column): %s",
-                    _ai.DataSanitizer.sanitize_error(close_err),
+    guard = _StrictNoDropResendGuard()
+    token = _STRICT_GUARD_CONTEXT.set(guard)
+    client: Any | None = None
+    pool: _StrictClientPool | None = None
+    pool_key: tuple[Any, ...] | None = None
+    patched = _strict_client_factory_is_patched()
+    api_base = request_params.get("api_base")
+    api_key = request_params.get("api_key")
+    try:
+        if patched:
+            client = _build_strict_guard_client(
+                provider=provider,
+                litellm_model=litellm_model,
+                api_base=api_base,
+                api_key=api_key,
+                api_version=api_version,
+                timeout=request_params["timeout"],
+            )
+        else:
+            target = _strict_client_target(
+                provider=provider, litellm_model=litellm_model, api_base=api_base, api_key=api_key
+            )
+            if target is not None:
+                base_url, host = target
+                pool = _get_strict_client_pool()
+                pool_key = _strict_client_pool_key(
+                    provider=provider,
+                    base_url=base_url,
+                    api_version=api_version,
+                    api_key=api_key or "",
+                    organization=request_params.get("organization"),
+                    host=host,
                 )
+                client = pool.acquire(
+                    pool_key,
+                    lambda: _build_strict_guard_client(
+                        provider=provider,
+                        litellm_model=litellm_model,
+                        api_base=api_base,
+                        api_key=api_key,
+                        api_version=api_version,
+                        timeout=_STRICT_CLIENT_TIMEOUT,
+                    ),
+                )
+        if client is not None:
+            request_params["client"] = client
+        env_ctx = nullcontext() if client is not None else ProxyManager.litellm_env_context()
+        with env_ctx:
+            yield guard
+    finally:
+        _STRICT_GUARD_CONTEXT.reset(token)
+        if patched:
+            if client is not None:
+                try:
+                    await asyncio.wait_for(client.close(), timeout=_STREAM_CLOSE_GRACE_S)
+                except asyncio.CancelledError:
+                    raise  # R2: 必须传播
+                except Exception as close_err:
+                    guard.close_error = close_err
+                    import services.ai_service as _ai
+
+                    logger.warning(
+                        "[AIService] Strict egress | Injected client close failed after dispatch "
+                        "(response kept, cleanup status single-column): %s",
+                        _ai.DataSanitizer.sanitize_error(close_err),
+                    )
+        elif pool is not None and pool_key is not None:
+            pool.release(pool_key)
 
 
 def _strict_params_policy_error(
@@ -643,9 +1118,14 @@ def _check_reasoning_support(model: str) -> bool:
     R16: litellm 惰性加载后，__init__ 链不得触发 import。此处仅当 litellm 已加载
     （模块级符号非 None）时才用 litellm.utils.supports_reasoning；未加载或调用异常
     时保守返回 ``False``（不可判定即视为不支持，见 §3.1c-review #2）。
+
+    P0-3：先经 ``resolve_catalog_model_id`` 把运行前缀（qwen/openai/google…）归一为
+    litellm 官方目录键（dashscope/zai/gemini…），否则国内模型与 Gemini 能力恒判 False。
     """
     import services.ai_service as _ai
+    from utils.llm_providers import resolve_catalog_model_id
 
+    model = resolve_catalog_model_id(model)
     if _ai.litellm is not None:
         try:
             return _ai.litellm.utils.supports_reasoning(model=model)
@@ -670,7 +1150,9 @@ def _check_response_schema_support(model: str) -> bool:
     保持既有 ``json_object`` 路径，行为退化为现状（不回归）。
     """
     import services.ai_service as _ai
+    from utils.llm_providers import resolve_catalog_model_id
 
+    model = resolve_catalog_model_id(model)
     if _ai.litellm is not None:
         try:
             return _ai.litellm.utils.supports_response_schema(model=model)
@@ -704,7 +1186,9 @@ def _check_prompt_caching_support(model: str) -> bool:
     策略，不以非法外参触发 ``drop_params=False`` 拒绝）。
     """
     import services.ai_service as _ai
+    from utils.llm_providers import resolve_catalog_model_id
 
+    model = resolve_catalog_model_id(model)
     if _ai.litellm is not None:
         try:
             return _ai.litellm.utils.supports_prompt_caching(model=model)
@@ -718,6 +1202,52 @@ def _check_prompt_caching_support(model: str) -> bool:
                 exc_info=True,
             )
     return False
+
+
+# P1-1：消息级缓存断点上限与 litellm.constants.MAX_CACHE_CONTROL_BLOCKS 对齐
+# （4）；此处自带常量避免导入期触达 litellm（R16）。
+_MAX_CACHE_CONTROL_BLOCKS: Final[int] = 4
+# P1-1：注入 system 缓存断点的最小 System Prompt 规模（tokens）。低于该阈值缓存
+# 收益不足以抵消断点元数据开销。
+_PROMPT_CACHE_MIN_TOKENS: Final[int] = 1024
+
+
+def _build_cache_injection_points(messages: list[dict], tools: list[dict] | None) -> list[dict]:
+    """构造消息级缓存断点（P1-1）：system + 多轮负索引 + 工具定义，上限 4 块。
+
+    ``{"index": -1}`` 为 litellm ``AnthropicCacheControlHook`` 支持的负索引（指向
+    最后一条消息，越界安全跳过）；``tool_config`` 缓存工具定义块。
+    """
+    points: list[dict] = [{"location": "message", "role": "system"}]
+    if len(messages) >= 2:
+        points.append({"location": "message", "index": -1})
+    if tools:
+        points.append({"location": "tool_config"})
+    return points[:_MAX_CACHE_CONTROL_BLOCKS]
+
+
+def _supports_prompt_cache_key(provider: str, api_base: str | None, adapter_options: Mapping[str, Any] | None) -> bool:
+    """``prompt_cache_key`` 仅 OpenAI 官方端点原生支持（P1-1）。
+
+    实测 DeepSeek / DashScope 转换器不识别该参数（仅因继承 OpenAI 配置而透出），
+    Anthropic / Gemini / Zai 在 ``drop_params=False`` 下直接抛
+    ``UnsupportedParamsError``。非官方兼容端点须经
+    ``adapter_options["enable_prompt_cache_key"]=True`` 显式开启。
+    """
+    if provider != "openai":
+        return False
+    if (adapter_options or {}).get("enable_prompt_cache_key") is True:
+        return True
+    if not api_base:
+        return True
+    return (urlparse(api_base).hostname or "").lower() == _OPENAI_DEFAULT_HOST
+
+
+def _prompt_cache_key_for(prefix: str, messages: list[dict]) -> str:
+    """生成非敏感缓存键（仅含哈希摘要，不含 prompt 正文；P1-1）。"""
+    payload = json.dumps(messages, ensure_ascii=False, sort_keys=True, default=str)
+    digest = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:8]
+    return f"qtrading:{prefix}:{digest}"
 
 
 def build_router_model_list(
@@ -886,6 +1416,116 @@ def _azure_endpoint(config: dict) -> str:
     if azure_resource_name:
         return f"https://{azure_resource_name}.openai.azure.com"
     return config.get("base_url", "")
+
+
+class _UnifiedDispatchPrep(NamedTuple):
+    """统一链（单连接 / 聊天回合）共享准备段产物（P2-1a，纯重构，行为不变）。"""
+
+    provider: str
+    litellm_model: str
+    api_version: str | None
+    api_key: str | None
+    timeout: httpx.Timeout
+
+
+async def _prepare_unified_dispatch(
+    *,
+    resolved_connection: ResolvedConnection,
+    deadline: float,
+    attempt_context: AttemptContext,
+    invocation_id: str,
+    dispatch_kind: str,
+) -> _UnifiedDispatchPrep:
+    """统一链双出口共享准备段（P2-1a）：门控 → 前缀 → 租约 → 凭据 → 超时裁剪。
+
+    与 ``invoke_single_connection`` / ``invoke_chat_connection`` 内联版本逐段同源：
+    SEC-01 许可复核（零出站）→ 惰性加载 litellm → deadline 预算双查（F29）→
+    provider 前缀（azure / LLM_PROVIDERS）→ azure/custom 空 api_base 零出站（P0-7）
+    → M17 单候选钉定 → F06 凭据租约一致性 → 凭据解析（keyring 同步 IO offload）。
+
+    ``dispatch_kind`` 仅用于保持两条链既有的 TimeoutError 文案（cloud inference /
+    chat turn），不参与任何分支判定。
+    """
+    loop = asyncio.get_running_loop()
+    verify_egress_ack_permit(
+        getattr(attempt_context, "egress_permit", None),
+        attempt_context=attempt_context,
+        resolved_connection=resolved_connection,
+        invocation_id=invocation_id,
+        now=loop.time(),
+    )
+
+    if not await _ensure_litellm_loaded_async():
+        raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
+
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise TimeoutError(f"Deadline exhausted before {dispatch_kind} dispatch.")
+
+    adapter_options = resolved_connection.adapter_options
+    adapter_timeout = float(adapter_options.get("timeout", DEFAULT_CLOUD_TIMEOUT) or DEFAULT_CLOUD_TIMEOUT)
+    timeout_val = min(adapter_timeout, remaining)
+    if timeout_val <= 0:
+        raise TimeoutError("Deadline exhausted after adapter timeout resolution.")
+
+    # model 前缀拼接（ResolvedConnection.model 为裸 deployment/model 名）。
+    model = resolved_connection.model
+    provider = resolved_connection.provider
+    if provider == "azure":
+        litellm_model = f"azure/{model}"
+        from utils.llm_providers import AZURE_DEFAULT_API_VERSION
+
+        api_version: str | None = adapter_options.get("api_version", AZURE_DEFAULT_API_VERSION)
+    else:
+        from utils.llm_providers import LLM_PROVIDERS
+
+        prefix = LLM_PROVIDERS.get(provider, {}).get("litellm_prefix", "openai")
+        litellm_model = f"{prefix}/{model}"
+        api_version = None
+
+    # P0-7：azure（部署制）/ custom（无默认端点）留空 api_base 时没有可镜像的
+    # 默认端点，任何出站都可能把凭据发往错误目的域 → 零出站拒绝（UI 侧同步
+    # 强制必填，见 ModelConnectionsViewModel._validate_draft）。
+    if provider in ("azure", "custom") and not resolved_connection.api_base:
+        raise ValueError(f"Provider '{provider}' requires a non-empty api_base; refusing outbound dispatch")
+
+    # M17：单候选钉定（零 keyring 读、零网络的最早可核点）——全局跨部署 fallback
+    # 或部署级 auto_router 命中即拒绝，禁止「按部署顺手开」的隐式改发。
+    _assert_fixed_candidate_egress(litellm_model, model, attempt_context)
+
+    # F06：解析租约一致性——版本化凭据的 ref 必须由 credential_version 派生
+    # （形态与 ModelConfigurationService.prepare_credential_version 生成侧
+    # ``keyring:model-connection-{version}`` 同源），否则许可校验的版本与实际
+    # 解析目标不同源（快照数据损坏 / ref 被偷换），fail-closed 拒绝出站
+    # （零 keyring 读、零网络）。version=None（ref 缺失 / env: / 旧手工项）
+    # 无租约语义，不校验。
+    if resolved_connection.credential_version is not None:
+        expected_ref = f"keyring:model-connection-{resolved_connection.credential_version}"
+        if resolved_connection.credential_ref != expected_ref:
+            raise ValueError(
+                "Credential ref does not match versioned lease "
+                f"(version={resolved_connection.credential_version}), refusing outbound dispatch"
+            )
+
+    # R16：keyring 为同步 IO，凭据解析 offload 线程池（None 亦走同路径，
+    # 语义为「解析即得无凭据」而非跳过解析）。
+    api_key = await ThreadPoolManager().run_async(TaskType.IO, resolve_credential, resolved_connection.credential_ref)
+
+    # F29：凭据解析（同步 keyring offload）耗时不受 deadline 预算约束——出站前
+    # 重核剩余预算，耗尽即拒绝（零出站零审计）；httpx 总超时按解析后剩余重新裁剪，
+    # 禁止沿用解析前计算的 stale 预算（总时限 = 入口冻结 deadline 全程有效）。
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+        raise TimeoutError("Deadline exhausted after credential resolution, refusing outbound dispatch.")
+    timeout_val = min(adapter_timeout, remaining)
+
+    return _UnifiedDispatchPrep(
+        provider=provider,
+        litellm_model=litellm_model,
+        api_version=api_version,
+        api_key=api_key,
+        timeout=httpx.Timeout(timeout_val, connect=CONNECT_TIMEOUT),
+    )
 
 
 class LiteLLMClient:
@@ -1086,7 +1726,7 @@ class LiteLLMClient:
         # 的 patch 目标生效。
         import services.ai_service as _ai
 
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
 
         effective_model = _resolve_effective_model(llm_config, model_override)
@@ -1123,6 +1763,9 @@ class LiteLLMClient:
                 response_content = ""
                 reasoning_content = ""
                 usage = None
+                # P1-1/C-4：保留原始 Usage 对象供缓存折扣计价（不能只存归一化 dict，
+                # 否则 cache_read/creation 丢失、整单按无折扣计价）。
+                usage_object: Any = None
 
                 _CHUNK_BUFFER_CHARS = 50
                 _content_buf: list[str] = []
@@ -1143,18 +1786,19 @@ class LiteLLMClient:
                 try:
                     response = await _ai.acompletion(stream=True, **request_params)
                     async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
+                        # P1-1：usage 提取与 choices 解耦——部分供应商末 chunk 同时
+                        # 携带 choices 与 usage，旧写法（仅在 not chunk.choices 时提取）
+                        # 会 100% 漏计。
+                        if getattr(chunk, "usage", None):
+                            usage_object = chunk.usage
+                            usage = {
+                                "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
+                                "completion_tokens": _coerce_stream_usage_int(
+                                    getattr(chunk.usage, "completion_tokens", 0)
+                                ),
+                                "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
+                            }
                         if not chunk.choices:
-                            if hasattr(chunk, "usage") and chunk.usage:
-                                # `or 0`：litellm Usage 字段为 Optional，属性存在但值
-                                # 可为 None（getattr 默认值仅对属性缺失生效）；None 传入
-                                # estimate_cost 的 `input_tokens < 0` 会抛 TypeError，
-                                # 把一次成功的流式调用误判为失败（REVIEW-04 复核 D2
-                                # 无条件 include_usage 后暴露面覆盖所有流式调用）。
-                                usage = {
-                                    "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
-                                    "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
-                                    "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
-                                }
                             continue
 
                         delta = chunk.choices[0].delta
@@ -1224,6 +1868,7 @@ class LiteLLMClient:
                         effective_model,
                         usage.get("prompt_tokens", 0),
                         usage.get("completion_tokens", 0),
+                        usage_object=usage_object,
                     )
 
                 return result
@@ -1246,6 +1891,7 @@ class LiteLLMClient:
                         effective_model,
                         result["usage"]["prompt_tokens"],
                         result["usage"]["completion_tokens"],
+                        usage_object=response.usage,
                     )
 
                 return result
@@ -1257,6 +1903,8 @@ class LiteLLMClient:
         resolved_connection: ResolvedConnection,
         deadline: float,
         attempt_context: AttemptContext,
+        *,
+        on_chunk: Callable[[str, bool], None] | None = None,
     ) -> AdapterResponse:
         """统一单连接云端推理（S2，ADR-0014 §6.1/§6.2）：只执行当前目标。
 
@@ -1308,77 +1956,28 @@ class LiteLLMClient:
         # 缺失 / 跨 attempt / 跨会话 / 换目标 / 过期一律拒绝，不放宽既有二次确认。
         # 异常与 i18n key 与旧链门控（_chat_completion / _router_failover）同源，语义为
         # 非可重试策略阻断（调用方按策略拒绝降级，不重试不切换可修复语义）。
-        loop = asyncio.get_running_loop()
-        verify_egress_ack_permit(
-            getattr(attempt_context, "egress_permit", None),
-            attempt_context=attempt_context,
+        # P2-1a：门控 → 前缀 → 租约 → 凭据 → 超时裁剪与聊天回合共用同一准备段。
+        prep = await _prepare_unified_dispatch(
             resolved_connection=resolved_connection,
+            deadline=deadline,
+            attempt_context=attempt_context,
             invocation_id=request.invocation_id,
-            now=loop.time(),
+            dispatch_kind="cloud inference",
         )
 
         import services.ai_service as _ai
 
-        if not _ai._ensure_litellm_loaded():
-            raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
-
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted before cloud inference dispatch.")
-
         payload = request.payload
-        adapter_options = resolved_connection.adapter_options
-        adapter_timeout = float(adapter_options.get("timeout", DEFAULT_CLOUD_TIMEOUT) or DEFAULT_CLOUD_TIMEOUT)
-        timeout_val = min(adapter_timeout, remaining)
-        if timeout_val <= 0:
-            raise TimeoutError("Deadline exhausted after adapter timeout resolution.")
+        response_schema = payload.get("response_schema")
+        if response_schema is not None:
+            from pydantic import BaseModel
 
-        # model 前缀拼接（ResolvedConnection.model 为裸 deployment/model 名）。
-        model = resolved_connection.model
-        provider = resolved_connection.provider
-        if provider == "azure":
-            litellm_model = f"azure/{model}"
-            from utils.llm_providers import AZURE_DEFAULT_API_VERSION
-
-            api_version = adapter_options.get("api_version", AZURE_DEFAULT_API_VERSION)
-        else:
-            from utils.llm_providers import LLM_PROVIDERS
-
-            prefix = LLM_PROVIDERS.get(provider, {}).get("litellm_prefix", "openai")
-            litellm_model = f"{prefix}/{model}"
-            api_version = None
-
-        # M17：单候选钉定（零 keyring 读、零网络的最早可核点）——全局跨部署 fallback
-        # 或部署级 auto_router 命中即拒绝，禁止「按部署顺手开」的隐式改发。
-        _assert_fixed_candidate_egress(litellm_model, model, attempt_context)
-
-        # R16：keyring 为同步 IO，凭据解析 offload 线程池（None 亦走同路径，
-        # 语义为「解析即得无凭据」而非跳过解析）。
-        # F06：解析租约一致性——版本化凭据的 ref 必须由 credential_version 派生
-        # （形态与 ModelConfigurationService.prepare_credential_version 生成侧
-        # ``keyring:model-connection-{version}`` 同源），否则许可校验的版本与实际
-        # 解析目标不同源（快照数据损坏 / ref 被偷换），fail-closed 拒绝出站
-        # （零 keyring 读、零网络）。version=None（ref 缺失 / env: / 旧手工项）
-        # 无租约语义，不校验。
-        if resolved_connection.credential_version is not None:
-            expected_ref = f"keyring:model-connection-{resolved_connection.credential_version}"
-            if resolved_connection.credential_ref != expected_ref:
-                raise ValueError(
-                    "Credential ref does not match versioned lease "
-                    f"(version={resolved_connection.credential_version}), refusing outbound dispatch"
-                )
-        api_key = await ThreadPoolManager().run_async(
-            TaskType.IO, resolve_credential, resolved_connection.credential_ref
-        )
-
-        # F29：凭据解析（同步 keyring offload）耗时不受 deadline 预算约束——出站前
-        # 重核剩余预算，耗尽即拒绝（零出站零审计，与上方 dispatch 前快速失败一致）；
-        # httpx 总超时按解析后剩余重新裁剪，禁止沿用解析前计算的 stale 预算
-        # （慢凭据不得侵占出站时限，总时限 = 入口冻结 deadline 全程有效）。
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted after credential resolution, refusing outbound dispatch.")
-        timeout_val = min(adapter_timeout, remaining)
+            if not (isinstance(response_schema, type) and issubclass(response_schema, BaseModel)):
+                raise ValueError("payload['response_schema'] must be a pydantic BaseModel subclass")
+        provider = prep.provider
+        litellm_model = prep.litellm_model
+        api_version = prep.api_version
+        api_key = prep.api_key
 
         messages = [
             {"role": "system", "content": str(payload.get("system_prompt", _DEFAULT_INVOKE_SYSTEM_PROMPT))},
@@ -1389,7 +1988,7 @@ class LiteLLMClient:
             "model": litellm_model,
             "num_retries": 0,  # §6.2：单连接无 SDK 隐藏重试，重试/冷却归 Executor
             "drop_params": False,  # M20：声明禁静默丢参（真正阻断见 _strict_egress_dispatch）
-            "timeout": httpx.Timeout(timeout_val, connect=CONNECT_TIMEOUT),
+            "timeout": prep.timeout,
         }
         if api_version is not None:
             request_params["api_version"] = api_version
@@ -1401,9 +2000,33 @@ class LiteLLMClient:
             request_params["temperature"] = float(payload["temperature"])
         if "max_tokens" in payload:
             request_params["max_tokens"] = int(payload["max_tokens"])
-        # S4（§8.1）：JSON mode 经 payload 透传（旧链 _chat_completion 同语义）
-        if payload.get("json_mode"):
+        # S4（§8.1）：JSON mode / 结构化输出经 payload 透传（旧链 _chat_completion 同语义）。
+        # P1-3：payload["response_schema"] 为可选 Pydantic 类；支持模型下传 strict
+        # json_schema（litellm 原生转换 OpenAI/Anthropic/Gemini），不支持模型平滑降级
+        # json_object，保持既有解析路径（不因 schema 不可用而失败）。
+        if response_schema is not None:
+            request_params["response_format"] = (
+                response_schema if _check_response_schema_support(litellm_model) else {"type": "json_object"}
+            )
+        elif payload.get("json_mode"):
             request_params["response_format"] = {"type": "json_object"}
+        # P1-1：长 System Prompt 且模型支持显式缓存点时注入消息级断点（批量选股每只
+        # 复用同一 System Prompt，命中缓存显著降本）；OpenAI/Gemini 为自动缓存，
+        # 不接受该参数，保持白名单外零注入。
+        if (
+            _is_message_cache_provider(litellm_model)
+            and _check_prompt_caching_support(litellm_model)
+            and _estimate_tokens(messages[0]["content"], litellm_model) >= _PROMPT_CACHE_MIN_TOKENS
+        ):
+            request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
+        # P1-1：prompt_cache_key 仅 OpenAI 官方端点原生支持（非官方兼容端点需显式
+        # enable_prompt_cache_key）；键为非敏感哈希，杜绝未知参数导致 400/422。
+        if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
+            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.scenario_id, messages)
+        # P1-4：调用方提供流式回调时走真流（单并发选股分析不再 30~120s 黑盒等待）。
+        # usage 由末块携带（stream_options）；`stream=True` 在消费函数显式传入。
+        if on_chunk is not None:
+            request_params["stream_options"] = {"include_usage": True}
 
         # SEC-03（R06-D2 / UIR-F23-003）：统一链云出口接既有 EgressAudit（审计状态栏
         # 消费同一账本，禁止平行账本）。每条记录 = 一次尝试的**最终结果**（意图与结果
@@ -1423,23 +2046,36 @@ class LiteLLMClient:
             "destination_host": destination_host_from_url(resolved_connection.api_base),
         }
 
-        from utils.proxy_manager import ProxyManager
-
         # 记录范围覆盖 dispatch + 响应解释全段：任一环节失败都回写 failed，避免
         # 「已出站但无审计」或「失败被记成 sent」。异常解释与结果记录都在同一
         # try/except 内完成，保证每次尝试恰一条记录（无意图+结果双记）。
+        # P0-7：代理与 422 守卫由 _strict_egress_dispatch 统一处理（注入 client 时
+        # 不再改写全局 os.environ；未注入的原生 provider 保留 litellm_env_context）。
         strict_guard: _StrictNoDropResendGuard | None = None
         content: str | None = None
         usage: NormalizedLLMUsage | None = None
         actual_model: str | None = None
+        adapter_metadata: dict[str, Any] = {}
         try:
-            with ProxyManager.litellm_env_context():
-                async with _strict_egress_dispatch(
-                    request_params,
-                    provider=provider,
-                    litellm_model=litellm_model,
-                    api_version=api_version,
-                ) as strict_guard:
+            async with _strict_egress_dispatch(
+                request_params,
+                provider=provider,
+                litellm_model=litellm_model,
+                api_version=api_version,
+            ) as strict_guard:
+                if on_chunk is not None:
+                    # P1-4：真流路径——reasoning_content 逐片回调并落 metadata，
+                    # 响应解析在关闭注入 client 之前完成（N04 同上）。
+                    content, raw_usage, actual_model, reasoning = await _consume_unified_single_stream(
+                        request_params,
+                        on_chunk,
+                        deadline,
+                        strict_json=bool(response_schema is not None or payload.get("json_mode")),
+                    )
+                    usage = normalize_litellm_usage(raw_usage)
+                    if reasoning:
+                        adapter_metadata["reasoning_content"] = reasoning
+                else:
                     response = await _ai.acompletion(**request_params)
                     # N04：响应解析与用量归一化在**关闭注入 client 之前**完成——
                     # 关闭属收尾动作，其失败（见 _strict_egress_dispatch）不得让已获
@@ -1494,7 +2130,6 @@ class LiteLLMClient:
             raise
 
         # N04：收尾（client 关闭）失败只单列状态，不改变本次尝试的成功语义与用量。
-        adapter_metadata: dict[str, Any] = {}
         if strict_guard is not None and strict_guard.close_error is not None:
             adapter_metadata["cleanup_status"] = "close_failed"
         await _audit_egress_outcome(status="sent", **audit_kwargs)
@@ -1578,67 +2213,21 @@ class LiteLLMClient:
         # 纯统一模型管理用户即便从未写过旧链全局确认项，只要本次许可与其 provider /
         # 目标已确认即可出站；反之许可缺失 / 跨 attempt / 换目标 / 过期 / 未确认一律
         # 拒绝（loopback 连接同样走统一门，不因地址为本地而豁免）。
-        loop = asyncio.get_running_loop()
-        verify_egress_ack_permit(
-            getattr(attempt_context, "egress_permit", None),
-            attempt_context=attempt_context,
+        # P2-1a：与 invoke_single_connection 共用同一准备段（原 NOTE(lazy) 双份已收敛）。
+        prep = await _prepare_unified_dispatch(
             resolved_connection=resolved_connection,
+            deadline=deadline,
+            attempt_context=attempt_context,
             invocation_id=attempt_context.invocation_id,
-            now=loop.time(),
+            dispatch_kind="chat turn",
         )
 
         import services.ai_service as _ai
 
-        if not _ai._ensure_litellm_loaded():
-            raise RuntimeError("LiteLLM not installed, cloud LLM features disabled")
-
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted before chat turn dispatch.")
-
-        # model 前缀拼接（与 invoke_single_connection 同源口径）。
-        # NOTE(lazy): 门控与前缀/凭据准备段与 invoke_single_connection 双份。
-        # ceiling: 两出口各自内联 ~45 行同语义准备段。
-        # upgrade: B-02-3 抽共享执行段（HANDOFF §6.1）时统一为私有 _prepare_dispatch。
-        model = resolved_connection.model
-        provider = resolved_connection.provider
-        if provider == "azure":
-            litellm_model = f"azure/{model}"
-            from utils.llm_providers import AZURE_DEFAULT_API_VERSION
-
-            api_version = resolved_connection.adapter_options.get("api_version", AZURE_DEFAULT_API_VERSION)
-        else:
-            from utils.llm_providers import LLM_PROVIDERS
-
-            prefix = LLM_PROVIDERS.get(provider, {}).get("litellm_prefix", "openai")
-            litellm_model = f"{prefix}/{model}"
-            api_version = None
-
-        # M17：单候选钉定——同 invoke_single_connection（全局跨部署 fallback /
-        # 部署级 auto_router 即零出站拒绝；聊天回合不得静默换模型重发）。
-        _assert_fixed_candidate_egress(litellm_model, model, attempt_context)
-
-        # F06：解析租约一致性（语义与 invoke_single_connection 同源）——版本化凭据的
-        # ref 必须由 credential_version 派生，否则 fail-closed 拒绝出站。
-        if resolved_connection.credential_version is not None:
-            expected_ref = f"keyring:model-connection-{resolved_connection.credential_version}"
-            if resolved_connection.credential_ref != expected_ref:
-                raise ValueError(
-                    "Credential ref does not match versioned lease "
-                    f"(version={resolved_connection.credential_version}), refusing outbound dispatch"
-                )
-        api_key = await ThreadPoolManager().run_async(
-            TaskType.IO, resolve_credential, resolved_connection.credential_ref
-        )
-
-        # F29：凭据解析耗时不受 deadline 预算约束——出站前重核剩余预算。
-        adapter_timeout = float(
-            resolved_connection.adapter_options.get("timeout", DEFAULT_CLOUD_TIMEOUT) or DEFAULT_CLOUD_TIMEOUT
-        )
-        remaining = deadline - loop.time()
-        if remaining <= 0:
-            raise TimeoutError("Deadline exhausted after credential resolution, refusing outbound dispatch.")
-        timeout_val = min(adapter_timeout, remaining)
+        provider = prep.provider
+        litellm_model = prep.litellm_model
+        api_version = prep.api_version
+        api_key = prep.api_key
 
         # 出口映射（§6.3）：instructions 前置 system，messages 保序。
         litellm_messages: list[dict] = [
@@ -1652,7 +2241,7 @@ class LiteLLMClient:
             "model": litellm_model,
             "num_retries": 0,  # §6.1：单连接无 SDK 隐藏重试
             "drop_params": False,  # M20：声明禁静默丢参（真正阻断见 _strict_egress_dispatch）
-            "timeout": httpx.Timeout(timeout_val, connect=CONNECT_TIMEOUT),
+            "timeout": prep.timeout,
         }
         if api_version is not None:
             request_params["api_version"] = api_version
@@ -1678,8 +2267,9 @@ class LiteLLMClient:
         # 触发 drop_params=False 的 422 拒绝）。
         effective_tool_choice = request.tool_choice if request.tool_choice is not None else tool_choice
         # 无工具时 tool_choice 无意义且部分供应商会直接拒绝（"tool_choice requires tools"），
-        # 故只在确有工具时透出。
-        if effective_tool_choice is not None and request.tools:
+        # 故只在确有工具时透出（P1-4：``output_tools`` 同样经 ``chat_tools`` 入站，
+        # 旧判据仅看 ``request.tools`` 会漏发 output-tool 的 tool_choice）。
+        if effective_tool_choice is not None and chat_tools:
             request_params["tool_choice"] = effective_tool_choice
         if request.cache_policy is not None and request.cache_policy.get("enabled") is True:
             if (
@@ -1687,7 +2277,14 @@ class LiteLLMClient:
                 and _is_message_cache_provider(litellm_model)
                 and _check_prompt_caching_support(litellm_model)
             ):
-                request_params["cache_control_injection_points"] = [{"location": "message", "role": "system"}]
+                # P1-1：system + 多轮负索引 + 工具定义断点（上限 4），充分利用
+                # AnthropicCacheControlHook 的多断点能力。
+                request_params["cache_control_injection_points"] = _build_cache_injection_points(
+                    litellm_messages, chat_tools
+                )
+        # P1-1：prompt_cache_key 严格收敛 OpenAI 官方端点（非官方兼容端点需显式开启）。
+        if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
+            request_params["prompt_cache_key"] = _prompt_cache_key_for(request.model_call_id, litellm_messages)
         thinking_summary_requested = False
         if request.thinking_policy is not None:
             effort = request.thinking_policy.get("effort")
@@ -1705,6 +2302,13 @@ class LiteLLMClient:
                     thinking_summary_requested = True
                 elif _check_reasoning_support(litellm_model):
                     request_params["reasoning_effort"] = effort
+                    # Anthropic 家族的摘要只走上面的 display="summarized" 路径；
+                    # 未覆盖的 Claude 版本不得承诺 reasoning_content 摘要。
+                    if summary is True and "claude" not in litellm_model.lower():
+                        # P1-4/C-3：非 Anthropic 推理模型（DeepSeek/Qwen/Gemini 等）
+                        # 显式开启摘要时同样按 reasoning_content 产出 thinking_summary
+                        # 事件；仅 `summary is True` 才置位（F-06 契约不变）。
+                        thinking_summary_requested = True
         if stream:
             request_params["stream"] = True
             request_params["stream_options"] = {"include_usage": True}
@@ -1720,23 +2324,22 @@ class LiteLLMClient:
             "destination_host": destination_host_from_url(resolved_connection.api_base),
         }
 
-        from utils.proxy_manager import ProxyManager
-
+        # P0-7：代理与 422 守卫由 _strict_egress_dispatch 统一处理（注入 client 时
+        # 不再改写全局 os.environ；未注入的原生 provider 保留 litellm_env_context）。
         strict_guard: _StrictNoDropResendGuard | None = None
         try:
-            with ProxyManager.litellm_env_context():
-                async with _strict_egress_dispatch(
-                    request_params,
-                    provider=provider,
-                    litellm_model=litellm_model,
-                    api_version=api_version,
-                ) as strict_guard:
-                    if stream:
-                        chat_response = await self._consume_chat_stream(
-                            request_params, on_event, deadline, thinking_summary=thinking_summary_requested
-                        )
-                    else:
-                        chat_response = _interpret_chat_response(await _ai.acompletion(**request_params))
+            async with _strict_egress_dispatch(
+                request_params,
+                provider=provider,
+                litellm_model=litellm_model,
+                api_version=api_version,
+            ) as strict_guard:
+                if stream:
+                    chat_response = await self._consume_chat_stream(
+                        request_params, on_event, deadline, thinking_summary=thinking_summary_requested
+                    )
+                else:
+                    chat_response = _interpret_chat_response(await _ai.acompletion(**request_params))
         except asyncio.CancelledError:
             await _audit_egress_outcome(status="cancelled", error_category="cancelled", **audit_kwargs)
             raise  # R2: 必须传播
@@ -2229,7 +2832,7 @@ class LiteLLMClient:
             raise ValueError("Cloud LLM not configured. Please set up API Key.")
         if not primary:
             raise AIServiceUnavailableError("No primary LLM provider configured for failover")
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             raise AIServiceUnavailableError("LiteLLM not installed, cloud LLM features disabled")
         # 复用 AIService._setup_client 预加载的跨供应商凭据缓存，避免构造期 hot path
         # 触发同步 keyring 调用（检视 MINOR-3 修复）。
@@ -2328,6 +2931,7 @@ class LiteLLMClient:
                             result["model"],
                             result["usage"]["prompt_tokens"],
                             result["usage"]["completion_tokens"],
+                            usage_object=response.usage,
                         )
 
                 # SEC-03（D8-04）：按真实结局记录。实际生效模型与 primary 不一致
@@ -2474,6 +3078,8 @@ class LiteLLMClient:
         response_content = ""
         reasoning_content = ""
         usage = None
+        # P1-1/C-4：保留原始 Usage 对象供缓存折扣计价。
+        usage_object: Any = None
         actual_model = primary
 
         _CHUNK_BUFFER_CHARS = 50
@@ -2495,15 +3101,16 @@ class LiteLLMClient:
         try:
             response = await router.acompletion(**router_params)
             async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
+                # P1-1：usage 提取与 choices 解耦（末 chunk 同带 choices 与 usage 时
+                # 旧写法会漏计；与 _chat_completion_litellm 同源处理）。
+                if getattr(chunk, "usage", None):
+                    usage_object = chunk.usage
+                    usage = {
+                        "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
+                        "completion_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "completion_tokens", 0)),
+                        "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
+                    }
                 if not chunk.choices:
-                    if hasattr(chunk, "usage") and chunk.usage:
-                        # `or 0`：litellm Usage 字段为 Optional，属性存在但值可为 None
-                        # （与 _chat_completion_litellm 同源处理）。
-                        usage = {
-                            "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
-                            "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
-                            "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
-                        }
                     continue
 
                 actual_model = getattr(chunk, "model", None) or actual_model
@@ -2574,6 +3181,7 @@ class LiteLLMClient:
                 actual_model,
                 usage.get("prompt_tokens", 0),
                 usage.get("completion_tokens", 0),
+                usage_object=usage_object,
             )
         return result
 
@@ -2663,7 +3271,7 @@ class LiteLLMClient:
         # Any 标注：sys.modules 返回 ModuleType（无已知属性），消除 pyright warning。
         _ai: Any = sys.modules["services.ai_service"]
 
-        if not _ai._ensure_litellm_loaded():
+        if not await _ensure_litellm_loaded_async():
             return {"success": False, "message": "llm_err_litellm_not_installed"}
 
         # SEC-01：外发知情确认缺失则拒绝（零出站）。
@@ -2778,6 +3386,7 @@ _CHAT_RESERVED_PARAM_KEYS: Final[frozenset[str]] = frozenset(
         "api_version",
         "response_format",
         "tool_choice",
+        "prompt_cache_key",
     }
 )
 
@@ -2949,12 +3558,15 @@ class LiteLLMChatAdapter:
         resolved_connection: ResolvedConnection,
         deadline: float,
         attempt_context: AttemptContext,
+        *,
+        on_chunk: Callable[[str, bool], None] | None = None,
     ) -> AdapterResponse:
         return await self._client.invoke_single_connection(
             request,
             resolved_connection,
             deadline,
             attempt_context,
+            on_chunk=on_chunk,
         )
 
     async def invoke_chat(

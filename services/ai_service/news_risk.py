@@ -630,6 +630,7 @@ class NewsRiskAnalyzer:
                 "system_prompt": self._build_system_prompt(),
                 "prompt": self._build_user_prompt(request),
                 "json_mode": True,
+                "response_schema": RiskOutput,
                 "max_tokens": _LOCAL_MAX_TOKENS,
             },
             deadline=loop.time() + dispatch.total_timeout_seconds,

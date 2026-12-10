@@ -43,6 +43,7 @@ from services.ai_service.labels import filter_available_labels
 from services.ai_service.litellm_client import AIServiceUnavailableError, DEFAULT_ANALYSIS_TIMEOUT
 from services.ai_service.output import (
     ANALYSIS_METADATA_FIELDS,
+    StockAnalysisOutput,
     discard_unknown_analysis_fields,
     validate_ai_analysis_response,
     validate_analysis_output_contract,
@@ -1003,6 +1004,7 @@ class StockAnalysisService:
                     messages=messages,
                     learning_meta=learning_meta,
                     agent_call=agent_call,
+                    on_chunk=on_chunk,
                 )
             # P1-12: Analyze Stock uses Cloud with failover by default
             res = await self._service._chat_completion_with_failover(
@@ -1065,6 +1067,7 @@ class StockAnalysisService:
         messages: list[dict],
         learning_meta: dict | None,
         agent_call: StockAgentCall | None = None,
+        on_chunk=None,
     ) -> dict:
         """S4 新链（s4_plan §3.1/§3.2）：Executor 统一请求 + 程序状态覆写 + R21 失败语义。
 
@@ -1080,6 +1083,8 @@ class StockAnalysisService:
           ``execution_metadata`` 均携带身份键（R21 不丢身份）；
         - 全部候选失败 → ai_status ∈ {failed, unavailable, budget_blocked, policy_blocked}，
           score/confidence 保持 None（R21）；CancelledError 裸传播（R2）。
+        - ``on_chunk``（P1-4）：单并发选股分析经 Executor 透传给支持流式的适配器，
+          恢复实时分片体验；已输出分片后失败不重试/换候选（Executor 防拼串）。
         """
         import services.ai_service as _ai
 
@@ -1095,12 +1100,15 @@ class StockAnalysisService:
                 "system_prompt": "\n\n".join(system_texts),
                 "prompt": user_content,
                 "json_mode": True,
+                "response_schema": StockAnalysisOutput,
             },
             deadline=loop.time() + dispatch.total_timeout_seconds,
             run_id=agent_call.operation_id if agent_call is not None else None,
         )
         try:
-            exec_result = await dispatch.executor.execute(request, dispatch.snapshot, _validate_analysis_output)
+            exec_result = await dispatch.executor.execute(
+                request, dispatch.snapshot, _validate_analysis_output, on_chunk=on_chunk
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:

@@ -18,12 +18,14 @@ import json
 import os
 import sys
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
 
-from services.ai_service.litellm_client import LiteLLMClient
+from services.ai_service import litellm_client as litellm_client_module
+from services.ai_service.litellm_client import LiteLLMClient, aclose_strict_client_pool
 from core.errors import AIProviderParamsRejectedError
 from core.model_management_types import (
     AdapterResponse,
@@ -168,22 +170,84 @@ class TestNormalizeLitellmUsage:
         assert usage.cache_write_tokens is None
         assert usage.output_tokens == 20
 
-    def test_anthropic_cache_fields_added_back(self):
-        """Anthropic 协议：input_tokens 不含缓存 token → 归一化时加回（MM-08）。"""
+    def test_litellm_normalized_anthropic_not_double_counted(self):
+        """P0-1：LiteLLM 归一化后的 prompt_tokens 已含缓存两段，不得再加回。
+
+        真实语义见 ``test_real_anthropic_calculate_usage_not_double_counted``：原始
+        ``{input:200, creation:1000, read:5000}`` 经 LiteLLM 归一化为
+        ``prompt_tokens=6200``、``text_tokens=200``。
+        """
         usage = normalize_litellm_usage(
             {
-                "prompt_tokens": 50,
-                "completion_tokens": 5,
-                "cache_creation_input_tokens": 10,
-                "cache_read_input_tokens": 40,
+                "prompt_tokens": 6200,
+                "completion_tokens": 50,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 5000,
+                "prompt_tokens_details": {
+                    "text_tokens": 200,
+                    "cached_tokens": 5000,
+                    "cache_creation_tokens": 1000,
+                    "cache_write_tokens": 1000,
+                },
             }
         )
         assert usage is not None
-        assert usage.input_total_tokens == 100
-        assert usage.uncached_input_tokens == 50
-        assert usage.cache_read_tokens == 40
-        assert usage.cache_write_tokens == 10
-        assert usage.output_tokens == 5
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+        assert usage.output_tokens == 50
+
+    def test_litellm_normalized_anthropic_derives_uncached_without_text_tokens(self):
+        """prompt_tokens 无 text_tokens 明细时按差额推导 uncached（仍不二次相加）。"""
+        usage = normalize_litellm_usage(
+            {
+                "prompt_tokens": 6200,
+                "completion_tokens": 50,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 5000,
+            }
+        )
+        assert usage is not None
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+
+    def test_raw_anthropic_payload_adds_back_caches(self):
+        """裸 Anthropic 载荷（无 prompt_tokens、仅 input_tokens）才做加法归并。"""
+        usage = normalize_litellm_usage(
+            {
+                "input_tokens": 200,
+                "completion_tokens": 50,
+                "cache_creation_input_tokens": 1000,
+                "cache_read_input_tokens": 5000,
+            }
+        )
+        assert usage is not None
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+
+    def test_real_anthropic_calculate_usage_not_double_counted(self):
+        """真实 LiteLLM 库回归：``AnthropicConfig.calculate_usage`` 输出经归一化后锁死五字段。"""
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        raw = {
+            "input_tokens": 200,
+            "cache_creation_input_tokens": 1000,
+            "cache_read_input_tokens": 5000,
+            "output_tokens": 50,
+        }
+        normalized = AnthropicConfig().calculate_usage(usage_object=raw, reasoning_content=None)
+        usage = normalize_litellm_usage(normalized)
+        assert usage is not None
+        assert usage.input_total_tokens == 6200
+        assert usage.uncached_input_tokens == 200
+        assert usage.cache_read_tokens == 5000
+        assert usage.cache_write_tokens == 1000
+        assert usage.output_tokens == 50
 
     def test_no_usable_fields_returns_none(self):
         """全部业务字段缺失/无效 → None（缺失不默认 0，R21 同源语义）。"""
@@ -780,9 +844,12 @@ class TestStrictNoDropNoResend:
                 credential_ref="env:QTR_STRICT_INJECT_KEY",
             )
             request = _request()
-            await LiteLLMClient(MagicMock()).invoke_single_connection(
-                request, conn, request.deadline, _attempt_context()
-            )
+            try:
+                await LiteLLMClient(MagicMock()).invoke_single_connection(
+                    request, conn, request.deadline, _attempt_context()
+                )
+            finally:
+                await aclose_strict_client_pool()
 
         kwargs = mock_ac.await_args.kwargs
         assert kwargs["client"] is not None
@@ -1144,3 +1211,563 @@ class TestLegacyTestConnectionEgress:
         assert excinfo.type is asyncio.CancelledError
         records = EgressAudit().recent(1)
         assert records and records[0]["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# P0-7：strict 客户端池化 / 端点解析 / ContextVar 守卫
+# ---------------------------------------------------------------------------
+def _pooled_chat_completion_body() -> bytes:
+    return json.dumps(
+        {
+            "id": "chatcmpl-pool",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "research-model",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": "pong"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4},
+        }
+    ).encode()
+
+
+class TestStrictClientPooling:
+    """P0-7：strict 新链复用同一 client/连接（池键不含动态 timeout）。"""
+
+    async def test_reuses_single_tcp_connection_across_deadlines(self, monkeypatch: pytest.MonkeyPatch, real_litellm):
+        """连续 5 次不同 deadline 复用同一 TCP 源端口（真实 litellm + 受控端点）。"""
+        pytest.importorskip("litellm")
+        monkeypatch.setenv("QTR_STRICT_POOL_KEY", "sk-pool")
+        for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+            monkeypatch.delenv(var, raising=False)
+
+        client_ports: list[int] = []
+
+        async def handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+            peer = writer.get_extra_info("peername")
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    length = 0
+                    for line in head.decode("latin-1").split("\r\n"):
+                        if line.lower().startswith("content-length:"):
+                            length = int(line.split(":", 1)[1].strip())
+                    if length:
+                        await reader.readexactly(length)
+                    client_ports.append(peer[1])
+                    body = _pooled_chat_completion_body()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\n"
+                        b"Content-Type: application/json\r\n"
+                        b"Content-Length: " + str(len(body)).encode() + b"\r\n"
+                        b"Connection: keep-alive\r\n\r\n" + body
+                    )
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionResetError):
+                pass
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        conn = _connection(
+            provider="openai",
+            model="research-model",
+            api_base=f"http://127.0.0.1:{port}/v1",
+            credential_ref="env:QTR_STRICT_POOL_KEY",
+        )
+        client = LiteLLMClient(MagicMock())
+        try:
+            for remaining_s in (30.0, 20.0, 10.0, 5.0, 3.0):
+                request = _request(deadline=asyncio.get_running_loop().time() + remaining_s)
+                response = await asyncio.wait_for(
+                    client.invoke_single_connection(request, conn, request.deadline, _attempt_context()),
+                    timeout=25.0,
+                )
+                assert response.content == "pong"
+        finally:
+            await aclose_strict_client_pool()
+            server.close()
+            await server.wait_closed()
+
+        assert len(client_ports) == 5
+        assert len(set(client_ports)) == 1, f"expected one reused TCP connection, got source ports {client_ports}"
+
+    async def test_guard_contextvar_is_task_local(self):
+        """422 守卫按请求绑定：共享 client 并发时互不串扰（P0-7）。"""
+        guard_422 = litellm_client_module._StrictNoDropResendGuard()
+        guard_200 = litellm_client_module._StrictNoDropResendGuard()
+
+        def _response(status: int) -> httpx.Response:
+            return httpx.Response(status, request=httpx.Request("POST", "https://example.test/v1/chat/completions"))
+
+        async def _run(guard, status: int) -> None:
+            token = litellm_client_module._STRICT_GUARD_CONTEXT.set(guard)
+            try:
+                await litellm_client_module._strict_response_guard_hook(_response(status))
+            except litellm_client_module._StrictParamRefusal:
+                pass
+            finally:
+                litellm_client_module._STRICT_GUARD_CONTEXT.reset(token)
+
+        await asyncio.gather(_run(guard_422, 422), _run(guard_200, 200))
+
+        assert guard_422.rejected_status == 422
+        assert guard_200.rejected_status is None
+
+
+class TestStrictEndpointResolution:
+    """P0-7：空 api_base 的供应商差异（openai 默认 /v1；azure/custom 零出站）。"""
+
+    async def test_openai_empty_api_base_uses_sdk_default_v1(self):
+        """openai 留空 api_base 传 base_url=None（SDK 默认 /v1，防 /chat/completions 404）。"""
+        target = litellm_client_module._strict_client_target(
+            provider="openai", litellm_model="openai/gpt-4o", api_base=None, api_key="sk-x"
+        )
+        assert target == (None, "api.openai.com")
+
+        client = litellm_client_module._build_strict_guard_client(
+            provider="openai",
+            litellm_model="openai/gpt-4o",
+            api_base=None,
+            api_key="sk-x",
+            api_version=None,
+            timeout=litellm_client_module._STRICT_CLIENT_TIMEOUT,
+        )
+        assert client is not None
+        try:
+            assert str(client.base_url).rstrip("/") == "https://api.openai.com/v1"
+        finally:
+            await client.close()
+
+    @pytest.mark.parametrize("provider", ["deepseek", "qwen", "zhipu", "moonshot", "minimax"])
+    def test_domestic_providers_fall_back_to_project_endpoint(self, provider: str):
+        from utils.llm_providers import LLM_PROVIDERS
+
+        target = litellm_client_module._strict_client_target(
+            provider=provider, litellm_model="openai/model", api_base=None, api_key="sk-x"
+        )
+        assert target is not None
+        assert target[0] == LLM_PROVIDERS[provider]["base_url"]
+        assert target[1]
+
+    def test_missing_project_default_endpoint_fails_closed(self, monkeypatch: pytest.MonkeyPatch):
+        """目录缺默认端点时不得回落 SDK 默认 OpenAI 域（检视建议 #1，fail-closed）。"""
+        from utils.llm_providers import LLM_PROVIDERS
+
+        monkeypatch.setitem(LLM_PROVIDERS, "deepseek", {**LLM_PROVIDERS["deepseek"], "base_url": ""})
+
+        assert (
+            litellm_client_module._strict_client_target(
+                provider="deepseek", litellm_model="openai/model", api_base=None, api_key="sk-x"
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize(("provider", "litellm_model"), [("azure", "azure/model"), ("custom", "openai/model")])
+    def test_providers_without_default_endpoint_are_not_injected(self, provider: str, litellm_model: str):
+        assert (
+            litellm_client_module._strict_client_target(
+                provider=provider, litellm_model=litellm_model, api_base=None, api_key="sk-x"
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize("provider", ["azure", "custom"])
+    async def test_empty_api_base_refuses_before_outbound(self, monkeypatch: pytest.MonkeyPatch, provider: str):
+        """azure / custom 留空 api_base → 零出站拒绝（不构造请求、不解析凭据）。"""
+        monkeypatch.setenv("QTR_STRICT_MISSING_BASE_KEY", "sk-x")
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client.resolve_credential") as mock_cred,
+        ):
+            conn = _connection(
+                provider=provider,
+                model="model",
+                api_base=None,
+                credential_ref="env:QTR_STRICT_MISSING_BASE_KEY",
+            )
+            request = _request()
+            with pytest.raises(ValueError, match="non-empty api_base"):
+                await LiteLLMClient(MagicMock()).invoke_single_connection(
+                    request, conn, request.deadline, _attempt_context()
+                )
+
+        mock_ac.assert_not_awaited()
+        mock_cred.assert_not_called()
+
+
+class TestPromptCachingP11:
+    """P1-1：统一链 System Prompt 缓存断点与 prompt_cache_key 供应商收敛。"""
+
+    def test_cached_usage_yields_real_discount(self, real_litellm):
+        """真实 litellm 价格表下，缓存命中读 token 必须产生非零折扣（P1-1/C-4）。"""
+        from litellm.types.utils import Usage
+
+        from services.ai_service.pricing import estimate_cost
+
+        base_cost = estimate_cost("openai/gpt-4o", 1000, 100)
+        if base_cost is None:  # 价格表缺该模型时跳过（不把不可计价伪装成通过）
+            pytest.skip("litellm price table lacks openai/gpt-4o")
+
+        usage = Usage(
+            prompt_tokens=1000,
+            completion_tokens=100,
+            total_tokens=1100,
+            prompt_tokens_details={"cached_tokens": 800},
+        )
+        cached_cost = estimate_cost("openai/gpt-4o", 1000, 100, usage_object=usage)
+
+        if cached_cost is None:
+            pytest.fail("cached usage must be priced (None means unpriced)")
+        assert cached_cost < base_cost
+
+    async def test_long_system_prompt_injects_system_cache_point(self):
+        payload = {"system_prompt": "规则" * 2000, "prompt": "分析"}
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+            patch("services.ai_service.litellm_client._estimate_tokens", return_value=2000),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload=payload)
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider="anthropic", model="claude-sonnet-4-5", api_base="https://api.anthropic.com"),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert mock_ac.await_args.kwargs["cache_control_injection_points"] == [
+            {"location": "message", "role": "system"}
+        ]
+
+    async def test_short_system_prompt_skips_cache_point(self):
+        payload = {"system_prompt": "be terse", "prompt": "分析"}
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+            patch("services.ai_service.litellm_client._estimate_tokens", return_value=10),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload=payload)
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider="anthropic", model="claude-sonnet-4-5", api_base="https://api.anthropic.com"),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert "cache_control_injection_points" not in mock_ac.await_args.kwargs
+
+    async def test_auto_cache_provider_skips_cache_point(self):
+        """OpenAI 为自动缓存，不接受 cache_control_injection_points（长 prompt 亦然）。"""
+        payload = {"system_prompt": "规则" * 2000, "prompt": "分析"}
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_prompt_caching_support", return_value=True),
+            patch("services.ai_service.litellm_client._estimate_tokens", return_value=2000),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload=payload)
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider="openai", model="gpt-4o", api_base=None),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert "cache_control_injection_points" not in mock_ac.await_args.kwargs
+
+    @pytest.mark.parametrize(
+        ("provider", "model", "api_base", "adapter_options"),
+        [
+            ("openai", "gpt-4o", None, {}),
+            ("openai", "gpt-4o", "https://api.openai.com/v1", {}),
+            ("openai", "gpt-4o", "https://proxy.example.com/v1", {"enable_prompt_cache_key": True}),
+        ],
+    )
+    async def test_prompt_cache_key_allowed_for_official_openai(
+        self, provider: str, model: str, api_base: str | None, adapter_options: dict
+    ):
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request()
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider=provider, model=model, api_base=api_base, adapter_options=adapter_options),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        key = mock_ac.await_args.kwargs["prompt_cache_key"]
+        assert key.startswith("qtrading:stock_analysis:")
+
+    @pytest.mark.parametrize(
+        ("provider", "model", "api_base"),
+        [
+            ("deepseek", "deepseek-chat", "https://api.deepseek.com"),
+            ("qwen", "qwen-max", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            ("zhipu", "glm-4", "https://open.bigmodel.cn/api/paas/v4"),
+            ("moonshot", "moonshot-v1-8k", "https://api.moonshot.cn/v1"),
+            ("minimax", "abab6.5s-chat", "https://api.minimax.chat/v1"),
+            ("anthropic", "claude-sonnet-4-5", "https://api.anthropic.com"),
+            ("google", "gemini-2.5-pro", "https://generativelanguage.googleapis.com"),
+            ("custom", "gpt-4o", "https://proxy.example.com/v1"),
+        ],
+    )
+    async def test_prompt_cache_key_never_sent_to_non_official_providers(
+        self, provider: str, model: str, api_base: str
+    ):
+        """drop_params=False 下向非官方供应商发送 prompt_cache_key 会 400/422（P1-1）。"""
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request()
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider=provider, model=model, api_base=api_base),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        assert "prompt_cache_key" not in mock_ac.await_args.kwargs
+        assert mock_ac.await_args.kwargs["drop_params"] is False
+
+
+class TestResponseSchemaP13:
+    """P1-3：payload["response_schema"] 支持模型下传、不支持回退 json_object。"""
+
+    async def test_supported_model_receives_pydantic_schema(self):
+        from pydantic import BaseModel
+
+        class _Schema(BaseModel):
+            value: str
+
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_response_schema_support", return_value=True),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": _Schema})
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request, _connection(), request.deadline, _attempt_context()
+            )
+
+        assert mock_ac.await_args.kwargs["response_format"] is _Schema
+
+    async def test_unsupported_model_falls_back_to_json_object(self):
+        from pydantic import BaseModel
+
+        class _Schema(BaseModel):
+            value: str
+
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_response_schema_support", return_value=False),
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": _Schema})
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request, _connection(), request.deadline, _attempt_context()
+            )
+
+        assert mock_ac.await_args.kwargs["response_format"] == {"type": "json_object"}
+
+    async def test_non_basemodel_schema_rejected_before_outbound(self):
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": {"type": "object"}})
+            with pytest.raises(ValueError, match="response_schema"):
+                await LiteLLMClient(MagicMock()).invoke_single_connection(
+                    request, _connection(), request.deadline, _attempt_context()
+                )
+
+        mock_ac.assert_not_awaited()
+
+    def test_business_schemas_convert_to_strict_json_schema(self, real_litellm):
+        """五个业务 schema 均可被 litellm 转为 strict json_schema（无 anyOf 数组陷阱）。"""
+        from litellm.llms.base_llm.base_utils import type_to_response_format_param
+
+        from services.ai_service.news_classifier import (
+            NewsBundledOutput,
+            NewsSentimentOutput,
+            NewsTopicOutput,
+        )
+        from services.ai_service.news_risk import RiskOutput
+        from services.ai_service.output import StockAnalysisOutput
+
+        for schema in (
+            StockAnalysisOutput,
+            NewsTopicOutput,
+            NewsBundledOutput,
+            NewsSentimentOutput,
+            RiskOutput,
+        ):
+            response_format = type_to_response_format_param(schema)
+            assert response_format["json_schema"]["strict"] is True
+
+        stock_schema = type_to_response_format_param(StockAnalysisOutput)["json_schema"]["schema"]
+        assert stock_schema["properties"]["uncertainty_factors"]["type"] == "array"
+
+
+class TestStrictClientPoolEviction:
+    """检视建议 #2：release 后收敛临时超界，停机等待在途关闭任务。"""
+
+    async def test_release_evicts_overflow_when_all_were_busy(self):
+        pool = litellm_client_module._StrictClientPool(maxsize=1)
+        closed: list[str] = []
+
+        def _factory(label: str):
+            fake = MagicMock()
+
+            async def _close():
+                closed.append(label)
+
+            fake.close = _close
+            return fake
+
+        pool.acquire(("a",), lambda: _factory("a"))
+        pool.acquire(("b",), lambda: _factory("b"))
+        assert len(pool._clients) == 2  # 全部在用：允许临时超界
+
+        pool.release(("a",))
+        assert len(pool._clients) == 1  # 释放后立即收敛回上界
+
+        await pool.aclose_all()
+        assert sorted(closed) == ["a", "b"]
+
+
+# ---------------------------------------------------------------------------
+# P1-4：统一单链流式（on_chunk）与 reasoning_content
+# ---------------------------------------------------------------------------
+class _FakeAsyncStream:
+    """可控异步流替身：按序产出 chunk，耗尽后按需抛出异常，记录关闭事实。"""
+
+    def __init__(self, chunks, *, model: str = "deepseek/deepseek-chat", error: Exception | None = None):
+        self._chunks = list(chunks)
+        self._index = 0
+        self.model = model
+        self.closed = False
+        self._error = error
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        if self._index < len(self._chunks):
+            chunk = self._chunks[self._index]
+            self._index += 1
+            return chunk
+        if self._error is not None:
+            raise self._error
+        raise StopAsyncIteration
+
+    async def aclose(self):
+        self.closed = True
+
+
+def _stream_chunk(
+    *,
+    content: str | None = None,
+    reasoning: str | None = None,
+    refusal: str | None = None,
+    finish: str | None = None,
+    usage: Any = None,
+):
+    delta = SimpleNamespace(content=content, reasoning_content=reasoning, refusal=refusal)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish)], usage=usage)
+
+
+class TestInvokeSingleConnectionStreaming:
+    """P1-4：``on_chunk`` 走真流；reasoning 落 metadata；拒绝/断流语义与旧链一致。"""
+
+    async def _invoke(self, stream: _FakeAsyncStream, payload: dict | None = None, on_chunk=None):
+        client = LiteLLMClient(MagicMock())
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = stream
+            response = await client.invoke_single_connection(
+                _request(payload),
+                _connection(),
+                asyncio.get_running_loop().time() + 30.0,
+                _attempt_context(),
+                on_chunk=on_chunk,
+            )
+        return response, mock_ac
+
+    @pytest.mark.asyncio
+    async def test_streaming_forwards_content_and_reasoning(self):
+        stream = _FakeAsyncStream(
+            [
+                _stream_chunk(content="hello", reasoning="think"),
+                _stream_chunk(finish="stop"),
+                # 典型供应商 usage 终块：choices 为空，仅承载用量
+                SimpleNamespace(choices=[], usage=SimpleNamespace(prompt_tokens=100, completion_tokens=10)),
+            ]
+        )
+        seen: list[tuple[str, bool]] = []
+        response, mock_ac = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: seen.append((t, r)))
+
+        assert ("hello", False) in seen
+        assert ("think", True) in seen
+        assert response.content == "hello"
+        # reasoning_content 落 metadata（统一出口不再丢失思考摘要）
+        assert response.metadata["reasoning_content"] == "think"
+        assert response.usage is not None and response.usage.input_total_tokens == 100
+        assert response.usage.output_tokens == 10
+        # 真流参数：stream_options 请求 usage；stream=True 由消费函数显式传入
+        call_kwargs = mock_ac.await_args.kwargs
+        assert call_kwargs["stream"] is True
+        assert call_kwargs["stream_options"] == {"include_usage": True}
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_reasoning_only_not_masqueraded_as_content(self):
+        """P1-4/R21：只有 reasoning 时正文保持空，不把思考冒充为业务输出。"""
+        stream = _FakeAsyncStream([_stream_chunk(reasoning="think"), _stream_chunk(finish="stop")])
+        response, _ = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+
+        assert response.content == ""
+        assert response.metadata["reasoning_content"] == "think"
+
+    @pytest.mark.asyncio
+    async def test_streaming_refusal_raises_terminal_error(self):
+        from core.errors import AIContentRefusedError
+
+        stream = _FakeAsyncStream([_stream_chunk(content="partial", refusal="blocked", finish="content_filter")])
+        with pytest.raises(AIContentRefusedError) as exc_info:
+            await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+        assert "streaming response" in str(exc_info.value)
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_interruption_strict_json_raises(self):
+        stream = _FakeAsyncStream([_stream_chunk(content="hello")], error=httpx.ReadError("cut"))
+        seen: list[str] = []
+        with pytest.raises(httpx.ReadError) as exc_info:
+            await self._invoke(stream, {"prompt": "hello", "json_mode": True}, lambda t, r: seen.append(t))
+        assert "cut" in str(exc_info.value)
+        assert seen == ["hello"]
+        assert stream.closed is True
+
+    @pytest.mark.asyncio
+    async def test_streaming_interruption_non_json_returns_partial(self):
+        stream = _FakeAsyncStream([_stream_chunk(content="hello")], error=httpx.ReadError("cut"))
+        response, _ = await self._invoke(stream, {"prompt": "hello"}, lambda t, r: None)
+        assert response.content == "hello"
+        assert response.usage is None
+        assert stream.closed is True

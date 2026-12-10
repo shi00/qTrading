@@ -49,6 +49,7 @@ from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any, ClassVar, Final, Protocol, cast
 
 from core.agent_types import stable_id
@@ -72,7 +73,7 @@ from core.model_management_types import (
     TextContentPart,
 )
 from pydantic_ai import UnexpectedModelBehavior
-from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError
+from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, ModelFeatureUnsupportedError
 from pydantic_ai.framing import wrap
 from pydantic_ai.messages import (
     BinaryContent,
@@ -97,6 +98,8 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
+from services.ai_service.pricing import estimate_cost_usd
+
 logger = logging.getLogger(__name__)
 
 #: 选型别名（ResolveModelId 仅解析该别名，HANDOFF §6.2）
@@ -105,6 +108,11 @@ BOUND_MODEL_ALIAS: Final[str] = "qtrading:bound"
 #: 上下文超窗稳定错误码（Executor / error_classifier 同源；桥层据此转译为原生
 #: ``ModelContextWindowExceededError`` 触发单次压缩重试，§3.1-6）。
 CONTEXT_WINDOW_EXCEEDED_CODE: Final[str] = "context_window_exceeded"
+
+#: 供应商拒绝请求参数的稳定错误码（Executor / error_classifier 同源）。桥层据此把
+#: 零公开分片的失败转译为原生 ``ModelFeatureUnsupportedError``，打通 leaf_agent 的
+#: ``LEAF_MODEL_FEATURE_UNSUPPORTED`` 捕获（P0-4）；该值同时作为原生异常的 feature。
+PROVIDER_PARAMS_REJECTED_CODE: Final[str] = "provider_params_rejected"
 
 # 流通道有界深度（SQ-02「实际 delta 有界事件」）：生产侧 on_event await 受阻
 # 即对适配器产生背压；消费侧 get 逐事件取出。有界值不承载语义，仅需有限。
@@ -706,6 +714,29 @@ def map_usage(usage: NormalizedLLMUsage | None) -> RequestUsage:
     )
 
 
+def _attach_usage_cost(usage: RequestUsage, actual_model: str | None) -> None:
+    """把 litellm 美元成本写入 SDK ``usage.cost``（X-1 熔断通道）。
+
+    SDK 的 ``fill_response_cost`` 按 ``model_name`` 走 genai-prices 查价；项目
+    运行前缀模型名（``deepseek/deepseek-chat`` / ``qwen/qwen-max`` 等）不在其
+    目录 → cost 保持 ``None``，``UsageLimits(cost_limit=...)`` 只告警不熔断。
+    此处用 litellm 价格表（AI-01 唯一计价源）换算美元后回填；SDK 不会覆盖已
+    设置的成本。未计量 / 不可计价保持 ``None``，不伪装为零成本（R21）。
+    """
+    if usage.unmeasured_requests or not actual_model:
+        return
+    cost = estimate_cost_usd(
+        actual_model,
+        usage.input_tokens,
+        usage.output_tokens,
+        cache_read_tokens=usage.cache_read_tokens or 0,
+        cache_write_tokens=usage.cache_write_tokens or 0,
+    )
+    if cost is None:
+        return
+    usage.cost = Decimal(str(cost))
+
+
 def map_response_parts(response: ChatTurnResponse) -> tuple[ModelResponsePart, ...]:
     """ChatTurnResponse 事实 → SDK parts（最终文本一次转出，§6.3）。
 
@@ -877,6 +908,7 @@ class GatewayStreamedResponse(StreamedResponse):
         if outcome is not None and outcome.response is not None:
             actual = outcome.response.actual_model
         model_id = f"qtrading:{actual}" if isinstance(actual, str) and actual else BOUND_MODEL_ALIAS
+        _attach_usage_cost(response.usage, actual)
         return replace(response, model_id=model_id)
 
     async def _get_event_iterator(self) -> AsyncIterator[ModelResponseStreamEvent]:
@@ -978,6 +1010,14 @@ class GatewayStreamedResponse(StreamedResponse):
                 if outcome.partial_text is None and outcome.error_code == CONTEXT_WINDOW_EXCEEDED_CODE:
                     raise ModelContextWindowExceededError(
                         self.model_name, "chat turn rejected: context window exceeded", in_stream=True
+                    )
+                # P0-4：供应商拒绝请求参数（零公开分片）→ 原生 ModelFeatureUnsupportedError，
+                # 打通 leaf_agent 的现网捕获（LEAF_MODEL_FEATURE_UNSUPPORTED）。
+                if outcome.partial_text is None and outcome.error_code == PROVIDER_PARAMS_REJECTED_CODE:
+                    raise ModelFeatureUnsupportedError(
+                        self.model_name,
+                        PROVIDER_PARAMS_REJECTED_CODE,
+                        "chat turn rejected: provider params rejected",
                     )
                 raise UnexpectedModelBehavior(f"chat turn failed: {outcome.error_code}", outcome.partial_text)
         # 截断流（通道干净结束但从未收到 finish 事件）不得当作成功回合：无终止
@@ -1218,9 +1258,11 @@ class GatewayModel(Model):
             finish = map_finish_reason(response.finish_reason)
             if response.actual_model:
                 self._actual_model = response.actual_model
+            usage = map_usage(response.usage)
+            _attach_usage_cost(usage, response.actual_model)
             return ModelResponse(
                 parts=map_response_parts(response),
-                usage=map_usage(response.usage),
+                usage=usage,
                 model_name=response.actual_model,
                 model_id=self.model_id,
                 provider_response_id=outcome.model_call_id,
@@ -1231,6 +1273,14 @@ class GatewayModel(Model):
         # 不把半截内容伪装成可重试的整回合（R21）。
         if outcome.partial_text is None and outcome.error_code == CONTEXT_WINDOW_EXCEEDED_CODE:
             raise ModelContextWindowExceededError(self.model_name, "chat turn rejected: context window exceeded")
+        # P0-4：供应商拒绝请求参数（零公开分片）→ 原生 ModelFeatureUnsupportedError，
+        # 与超窗转译同范式；leaf_agent 据此映射 LEAF_MODEL_FEATURE_UNSUPPORTED。
+        if outcome.partial_text is None and outcome.error_code == PROVIDER_PARAMS_REJECTED_CODE:
+            raise ModelFeatureUnsupportedError(
+                self.model_name,
+                PROVIDER_PARAMS_REJECTED_CODE,
+                "chat turn rejected: provider params rejected",
+            )
         # 失败终态（transport failed / 非流路径零公开分片）：如实抛出稳定码，
         # 不伪造响应（R21）；工作流侧经 DBOS 重试语义接续
         raise UnexpectedModelBehavior(f"chat turn failed: {outcome.error_code}", outcome.partial_text)

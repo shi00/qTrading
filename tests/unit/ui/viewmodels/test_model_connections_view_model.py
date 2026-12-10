@@ -21,17 +21,23 @@ Mock ``ModelConfigurationService``（DI 注入），不连真实 DB / keyring / 
 import asyncio
 from dataclasses import FrozenInstanceError
 from types import MappingProxyType
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+import ui.viewmodels.model_connections_view_model as vm_module
+
 from core.model_management_types import (
     AdapterResponse,
     AttemptContext,
+    ChatTurnRequest,
+    ChatTurnResponse,
     ConfigurationSaveOutcome,
     InferenceRequest,
     ModelConfigurationConflictError,
     ModelManagementSnapshot,
+    NormalizedLLMUsage,
     ResolvedConnection,
     SyntheticTestConsent,
     SyntheticTestContext,
@@ -1137,12 +1143,228 @@ class TestAdapterKindFields:
 
         assert "model_connection_error_provider_required" in errors
 
+    def test_validation_requires_api_base_for_azure_and_custom(self, vm):
+        """P0-7：azure（部署制）/ custom（无默认端点）留空 api_base 无法出站。"""
+        for provider in ("azure", "custom"):
+            vm.start_add()
+            vm.update_name("Cloud")
+            vm.update_model("gpt-4o")
+            vm.update_provider(provider)
+
+            errors = vm.validate_draft()
+
+            assert "model_connection_error_api_base_required" in errors
+
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("azure")
+        vm.update_api_base("https://example.openai.azure.com")
+
+        assert "model_connection_error_api_base_required" not in vm.validate_draft()
+
     async def test_validation_failure_blocks_save(self, vm):
         vm.start_add()
         ok = await vm.save()
         assert ok is False
         assert vm.state.validation_errors
         vm._service.save_draft.assert_not_awaited()  # noqa: SLF001
+
+
+# --- 目录投影 / 参考价（P1-2a） ---
+
+
+class _InlinePool:
+    """ThreadPoolManager 替身：同线程直接执行（目录/价格加载不引入线程耦合）。"""
+
+    async def run_async(self, task_type: Any, fn: Any, *args: Any, **kwargs: Any) -> Any:
+        return fn(*args, **kwargs)
+
+
+class TestCatalogAndPricing:
+    """P1-2a：目录异步加载 / 供应商默认端点 / context 预填 / 参考价一键导入。"""
+
+    @pytest.fixture
+    def inline_pool(self, monkeypatch):
+        monkeypatch.setattr(vm_module, "ThreadPoolManager", lambda: _InlinePool())
+
+    async def test_ensure_catalog_loaded_offloads_and_fills_models(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "get_cached_litellm_projection", lambda: None)
+        monkeypatch.setattr(
+            vm_module,
+            "get_litellm_models_by_provider",
+            lambda: {"openai": [{"id": "gpt-4o", "context": 128000}]},
+        )
+        monkeypatch.setattr(vm_module, "get_enabled_provider_ids", lambda: ["openai", "azure", "custom"])
+
+        vm.start_add()
+        vm.update_provider("openai")
+        assert await vm.ensure_catalog_loaded() is True
+
+        assert vm.state.catalog_loaded is True
+        assert vm.state.catalog_loading is False
+        assert ("gpt-4o", 128000) in vm.state.catalog_models
+        assert "openai" in vm.state.provider_ids
+
+    async def test_ensure_catalog_loaded_second_call_no_reload(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        calls: list[int] = []
+        monkeypatch.setattr(vm_module, "get_cached_litellm_projection", lambda: None)
+        monkeypatch.setattr(
+            vm_module,
+            "get_litellm_models_by_provider",
+            lambda: (calls.append(1), {"openai": []})[1],
+        )
+        monkeypatch.setattr(vm_module, "get_enabled_provider_ids", lambda: ["openai"])
+
+        assert await vm.ensure_catalog_loaded() is True
+        assert await vm.ensure_catalog_loaded() is True
+        assert calls == [1]
+
+    def test_update_provider_prefills_default_base_url(self, vm):
+        vm.start_add()
+        vm.update_provider("deepseek")
+        assert vm.state.draft.api_base == "https://api.deepseek.com"
+
+    def test_update_provider_keeps_manual_api_base(self, vm):
+        vm.start_add()
+        vm.update_api_base("https://proxy.example.com/v1")
+        vm.update_provider("deepseek")
+        assert vm.state.draft.api_base == "https://proxy.example.com/v1"
+
+    def test_update_provider_openai_leaves_api_base_blank(self, vm):
+        # openai 目录 base_url 无 /v1，显式填入会让 SDK 打到 /chat/completions 404；
+        # 留空走 SDK 默认 https://api.openai.com/v1（P0-7）。
+        vm.start_add()
+        vm.update_provider("openai")
+        assert vm.state.draft.api_base == ""
+
+    def test_update_provider_custom_does_not_prefill(self, vm):
+        vm.start_add()
+        vm.update_provider("custom")
+        assert vm.state.draft.api_base == ""
+
+    async def test_select_catalog_model_prefills_context(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "get_catalog_model_context", lambda provider, model: 200000)
+        vm.start_add()
+        vm.update_provider("qwen")
+
+        await vm.select_catalog_model("qwen-max")
+
+        assert vm.state.draft.model == "qwen-max"
+        assert vm.state.draft.context_window == "200000"
+
+    async def test_select_catalog_model_unknown_context_leaves_blank(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "get_catalog_model_context", lambda provider, model: 0)
+        vm.start_add()
+        vm.update_provider("qwen")
+
+        await vm.select_catalog_model("custom-model")
+
+        assert vm.state.draft.model == "custom-model"
+        assert vm.state.draft.context_window == ""
+
+    async def test_import_catalog_pricing_fills_managed_fields(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(
+            vm_module,
+            "_load_catalog_pricing",
+            lambda provider, model: {
+                "input_price_per_m": "1",
+                "output_price_per_m": "2",
+                "cache_read_price_per_m": "0.1",
+                "cache_write_price_per_m": "1.25",
+                "fx_to_cny": "7.2",
+            },
+        )
+        vm.start_add()
+        vm.update_provider("deepseek")
+        vm.update_model("deepseek-chat")
+
+        assert await vm.import_catalog_pricing() is True
+
+        draft = vm.state.draft
+        assert draft.billing_mode == "estimate_cost"
+        assert (draft.input_price_per_m, draft.output_price_per_m) == ("1", "2")
+        assert (draft.cache_read_price_per_m, draft.cache_write_price_per_m) == ("0.1", "1.25")
+        assert draft.fx_to_cny == "7.2"
+        assert draft.price_source == "litellm_catalog"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_pricing_imported"
+
+    async def test_import_catalog_pricing_unavailable_keeps_draft(self, monkeypatch, inline_pool):
+        vm = _make_vm(_make_service())
+        monkeypatch.setattr(vm_module, "_load_catalog_pricing", lambda provider, model: None)
+        vm.start_add()
+        vm.update_provider("deepseek")
+        vm.update_model("deepseek-chat")
+        before = vm.state.draft
+
+        assert await vm.import_catalog_pricing() is False
+
+        assert vm.state.draft == before
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_pricing_unavailable"
+
+    async def test_import_catalog_pricing_writes_billing_payload(self, monkeypatch, inline_pool):
+        svc = _make_service()
+        vm = _make_vm(svc)
+        monkeypatch.setattr(
+            vm_module,
+            "_load_catalog_pricing",
+            lambda provider, model: {
+                "input_price_per_m": "1",
+                "output_price_per_m": "2",
+                "cache_read_price_per_m": "0.1",
+                "cache_write_price_per_m": "1.25",
+                "fx_to_cny": "7.2",
+            },
+        )
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Priced")
+        vm.update_provider("deepseek")
+        vm.update_model("deepseek-chat")
+        await vm.import_catalog_pricing()
+
+        connection = vm._draft_to_connection_payload(vm.state.draft, None, None)
+
+        billing = connection["billing"]
+        assert billing["mode"] == "estimate_cost"
+        assert billing["cache_read_price_per_m"] == "0.1"
+        assert billing["cache_write_price_per_m"] == "1.25"
+        assert billing["fx_to_cny"] == "7.2"
+        assert billing["price_source"] == "litellm_catalog"
+
+
+class TestApiVersionPayload:
+    """P1-2a：Azure api_version 落 adapter_options；非 Azure 不残留。"""
+
+    def test_azure_api_version_saved(self, vm):
+        vm.start_add()
+        vm.update_adapter_kind("litellm_chat")
+        vm.update_provider("azure")
+        vm.update_model("gpt-4o-deploy")
+        vm.update_api_base("https://example.openai.azure.com")
+        vm.update_api_version("2024-10-21")
+
+        connection = vm._draft_to_connection_payload(vm.state.draft, None, None)
+
+        assert connection["adapter_options"]["api_version"] == "2024-10-21"
+
+    def test_non_azure_does_not_inject_api_version(self, vm):
+        vm.start_add()
+        vm.update_adapter_kind("litellm_chat")
+        vm.update_provider("openai")
+        vm.update_model("gpt-4o")
+        vm.update_api_version("2024-10-21")
+
+        connection = vm._draft_to_connection_payload(vm.state.draft, None, None)
+
+        assert "api_version" not in connection["adapter_options"]
 
 
 # --- Test (single synthetic test) ---
@@ -2376,6 +2598,99 @@ class TestFormPayloadClosure:
         conn = svc.save_draft.await_args.args[0]["connections"][0]
         assert "timeout" not in conn["adapter_options"]
 
+    async def test_capability_fields_roundtrip(self):
+        """P0-5：思考档位与图像能力字段保存 → 重载草稿 → 再保存保持一致。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_thinking_effort("high")
+        vm.update_thinking_summary("true")
+        vm.update_supports_image_input("true")
+        vm.update_image_media_types("image/png,image/jpeg")
+
+        assert await vm.save() is True
+
+        saved = dict(svc.save_draft.await_args.args[0]["connections"][0])
+        assert saved["thinking"] == {"effort": "high", "summary": True}
+        assert saved["supports_image_input"] is True
+        assert saved["supports_image_media_types"] == ["image/png", "image/jpeg"]
+
+        svc2 = _make_service(_snapshot(connections=(saved,)))
+        vm2 = _make_vm(svc2)
+        await vm2.load()
+        vm2.edit(str(saved["connection_id"]))
+        assert vm2.state.draft.thinking_effort == "high"
+        assert vm2.state.draft.thinking_summary == "true"
+        assert vm2.state.draft.supports_image_input == "true"
+        assert vm2.state.draft.supports_image_media_types == "image/png,image/jpeg"
+
+        assert await vm2.save() is True
+        assert svc2.save_draft.await_args.args[0]["connections"][0]["thinking"] == {"effort": "high", "summary": True}
+
+    async def test_capability_fields_unset_are_none(self):
+        """R21：未声明不伪装——thinking / 图像能力落盘为 None，不填默认值。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+
+        assert await vm.save() is True
+
+        conn = svc.save_draft.await_args.args[0]["connections"][0]
+        assert conn["thinking"] is None
+        assert conn["supports_image_input"] is None
+        assert conn["supports_image_media_types"] is None
+
+    async def test_thinking_change_increments_connection_revision(self):
+        """思考档位属能力指纹：变更连接修订单调 +1。"""
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_thinking_effort("high")
+
+        entry = await vm.draft_connection_entry("op-3")
+
+        assert entry is not None
+        assert entry["connection_id"] == "c1"
+        assert entry["connection_revision"] == 2
+
+    async def test_display_name_only_keeps_connection_revision(self):
+        """仅改显示名不影响指纹（思考字段加入后仍保持既有语义）。"""
+        svc = _make_service(_snapshot(connections=(_conn(connection_id="c1"),)))
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.edit("c1")
+        vm.update_name("Renamed")
+
+        entry = await vm.draft_connection_entry("op-4")
+
+        assert entry is not None
+        assert entry["name"] == "Renamed"
+        assert entry["connection_revision"] == 1
+
+    async def test_invalid_image_media_type_blocks_save(self):
+        """P0-5：非白名单 MIME 在静态校验拦截，不进入落盘（不静默丢弃）。"""
+        svc = _make_service()
+        vm = _make_vm(svc)
+        await vm.load()
+        vm.start_add()
+        vm.update_name("Cloud")
+        vm.update_model("gpt-4o")
+        vm.update_provider("openai")
+        vm.update_image_media_types("image/webp")
+
+        assert "model_connection_error_image_media_invalid" in vm.validate_draft()
+        assert await vm.save() is False
+        svc.save_draft.assert_not_awaited()
+
     async def test_timeout_clamped_to_min(self):
         """timeout 低于下限 clamp 至 1.0s（负值/零不可执行，落盘即有效值）。"""
         svc = _make_service()
@@ -2957,3 +3272,191 @@ class TestNestedConfigPreservation:
         conn = svc.save_draft.await_args.args[0]["connections"][0]
         assert "timeout" not in conn["adapter_options"]
         assert conn["adapter_options"]["n_threads"] == 8
+
+
+# --- P1-2b：草稿测试精准报错 + 已保存连接能力实测 CAS 写回 ---
+
+
+class _StubChatAdapter:
+    """聊天适配器替身（ChatInferenceAdapter 协议）：记录 stream / tools 探针入参。"""
+
+    def __init__(self, response: ChatTurnResponse | None = None, error: Exception | None = None) -> None:
+        self.response = response or _chat_response()
+        self.error = error
+        self.requests: list[ChatTurnRequest] = []
+        self.streams: list[bool] = []
+
+    async def invoke_chat(
+        self,
+        request: ChatTurnRequest,
+        resolved_connection: ResolvedConnection,
+        deadline: float,
+        attempt_context: AttemptContext,
+        *,
+        stream: bool = True,
+        response_format: Any = None,
+        on_event: Any = None,
+    ) -> ChatTurnResponse:
+        self.requests.append(request)
+        self.streams.append(stream)
+        if self.error is not None:
+            raise self.error
+        return self.response
+
+
+def _usage(input_tokens: int = 5, output_tokens: int = 2) -> NormalizedLLMUsage:
+    return NormalizedLLMUsage(
+        input_total_tokens=input_tokens,
+        uncached_input_tokens=input_tokens,
+        cache_read_tokens=None,
+        cache_write_tokens=None,
+        output_tokens=output_tokens,
+    )
+
+
+def _chat_response(actual_model: str | None = "served-model") -> ChatTurnResponse:
+    return ChatTurnResponse(
+        text="pong",
+        finish_reason="stop",
+        actual_model=actual_model,
+        usage_observed=True,
+        usage=_usage(),
+        transport_state="ok",
+    )
+
+
+class TestDraftTestDiagnostics:
+    """草稿单次测试：失败精准定位（classify_error），成功展示运行指标（不写盘）。"""
+
+    async def test_failure_reports_classified_message_key(self):
+        svc = _make_service()
+        adapter = _StubAdapter(error=TimeoutError("upstream timed out"))
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        _fill_litellm(vm)
+
+        assert await vm.test() is False
+
+        assert vm.state.test_state == "failed"
+        assert vm.state.message is not None
+        assert vm.state.message.key == "llm_err_timeout"
+        svc.save_draft.assert_not_awaited()
+
+    async def test_success_reports_latency_model_tokens_and_capabilities(self):
+        svc = _make_service()
+        adapter = _StubAdapter(
+            response=AdapterResponse(
+                content="pong", usage=_usage(input_tokens=7, output_tokens=3), actual_model="served-x"
+            )
+        )
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        _fill_litellm(vm)
+        vm.update_thinking_effort("low")
+        vm.update_supports_image_input("true")
+
+        assert await vm.test() is True
+
+        message = vm.state.message
+        assert message is not None
+        assert message.key == "model_connection_test_success"
+        assert message.params["actual_model"] == "served-x"
+        assert message.params["input_tokens"] == 7
+        assert message.params["output_tokens"] == 3
+        assert isinstance(message.params["latency_ms"], int)
+        assert message.params["thinking_key"] == "model_connection_option_on"
+        assert message.params["vision_key"] == "model_connection_option_on"
+        svc.save_draft.assert_not_awaited()
+
+
+class TestCapabilityValidation:
+    """已保存且无未保存修改：stream+tools 真实探针通过后 CAS 写回 capabilities。"""
+
+    async def _saved_clean_vm(self, svc: MagicMock, adapter: _StubChatAdapter) -> ModelConnectionsViewModel:
+        vm = _make_vm(svc, synthetic_adapters={"litellm_chat": adapter})
+        await vm.load()
+        vm.edit("c1")
+        assert vm.state.dirty is False
+        return vm
+
+    async def test_requires_saved_connection(self, vm):
+        adapter = _StubChatAdapter()
+        assert await vm.validate_capabilities() is False
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_requires_saved"
+        vm._service.save_draft.assert_not_awaited()  # noqa: SLF001
+        assert adapter.requests == []
+
+    async def test_rejects_dirty_draft(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+        vm.update_name("Edited")
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_requires_saved"
+        svc.save_draft.assert_not_awaited()
+        assert adapter.requests == []
+
+    async def test_success_cas_writes_capabilities_without_revision_drift(self):
+        svc = _make_service(_snapshot(revision=3, connections=(_conn(),)))
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is True
+
+        payload, expected_revision, _operation_id = svc.save_draft.await_args.args
+        assert expected_revision == 3
+        connection = next(c for c in payload["connections"] if c["connection_id"] == "c1")
+        capabilities = connection["capabilities"]
+        assert capabilities["stream"]["support"] == "supported"
+        assert capabilities["stream"]["source"] == "validation"
+        assert capabilities["stream"]["connection_revision"] == 1
+        assert capabilities["tools"]["support"] == "supported"
+        assert capabilities["tools"]["connection_revision"] == 1
+        assert connection["last_validation"]["actual_model"] == "served-model"
+        assert connection["last_validation"]["probe"] == "stream+tools"
+        # capabilities 不在修订指纹内：写回不递增 connection_revision
+        assert connection["connection_revision"] == 1
+        # 探针形状：真实流式 + 极简工具 schema
+        assert adapter.streams == [True]
+        request = adapter.requests[0]
+        assert request.tool_choice == "auto"
+        assert [tool.name for tool in request.tools] == ["qtrading_probe"]
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_success"
+
+    async def test_probe_error_is_classified_and_not_written(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        adapter = _StubChatAdapter(error=TimeoutError("slow"))
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "llm_err_timeout"
+        svc.save_draft.assert_not_awaited()
+
+    async def test_cas_conflict_keeps_capabilities_unwritten(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        svc.save_draft.return_value = ConfigurationSaveOutcome(status="not_committed", current_revision=2)
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "model_connection_validation_conflict"
+
+    async def test_egress_not_acknowledged_blocks_probe(self):
+        svc = _make_service(_snapshot(connections=(_conn(),)))
+        svc.is_egress_acknowledged.return_value = False
+        adapter = _StubChatAdapter()
+        vm = await self._saved_clean_vm(svc, adapter)
+
+        assert await vm.validate_capabilities() is False
+
+        assert vm.state.message is not None
+        assert vm.state.message.key == "ai_external_acknowledgment_prompt"
+        assert adapter.requests == []
+        svc.save_draft.assert_not_awaited()

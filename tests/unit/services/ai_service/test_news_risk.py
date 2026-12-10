@@ -742,6 +742,8 @@ class TestAnalyzeNewsRiskScenarioChain:
         assert request.scenario_id == "news_risk"
         assert request.task_id == "risk"
         assert request.payload["json_mode"] is True
+        # P1-3：风险解读统一链携带 RiskOutput schema。
+        assert request.payload["response_schema"] is RiskOutput
         assert "只能引用你收到的证据" in request.payload["system_prompt"]
         assert "000001.SZ" in request.payload["prompt"]
         assert isinstance(request.payload["max_tokens"], int)

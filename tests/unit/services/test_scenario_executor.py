@@ -67,6 +67,8 @@ from services.ai_service.scenario_executor import (
     _chat_estimation_payload,
     _classify_adapter_failure,
     _estimate_reservation_amount,
+    _parse_retry_after_seconds,
+    _adapter_failure_reason,
 )
 from services.ai_service.usage_recorder import _DEFAULT_SETTLE_TIMEOUT_S, ReservationOutcome, UsageRecorder
 from utils.loop_local import get_loop_local
@@ -2296,9 +2298,7 @@ class TestF27BackoffContract:
             pytest.param(9999, 0, 0.0, 1_000_000.0, 60.0, id="cap-malicious-value"),
             pytest.param(60.0, 0, 0.0, 1_000_000.0, 60.0, id="cap-boundary-inclusive"),
             pytest.param("2.5", 0, 0.0, 1_000_000.0, 2.5, id="numeric-string-honored"),
-            pytest.param(
-                "Wed, 21 Oct 2026 07:28:00 GMT", 0, 0.0, 1_000_000.0, 1.0, id="http-date-unverified-falls-back"
-            ),
+            pytest.param("Wed, 21 Oct 2099 07:28:00 GMT", 0, 0.0, 1_000_000.0, 60.0, id="http-date-honored-capped"),
             pytest.param(0, 0, 0.0, 1_000_000.0, 1.0, id="non-positive-falls-back"),
             pytest.param(True, 0, 0.0, 1_000_000.0, 1.0, id="bool-rejected"),
             pytest.param(None, 1, 0.0, 1_000_000.0, 2.0, id="exponential-base-retry-index-1"),
@@ -2315,6 +2315,46 @@ class TestF27BackoffContract:
                 self._err(retry_after), _request(deadline=deadline), lambda: now, retry_index=retry_index
             )
         fake_sleep.assert_awaited_once_with(expected)
+
+    @pytest.mark.asyncio
+    async def test_retry_after_from_real_rate_limit_response_headers(self):
+        """P0-4：真实 litellm RateLimitError 的退避头在 response.headers（retry_after 恒 None）。"""
+        import httpx
+        from litellm.exceptions import RateLimitError
+
+        response = httpx.Response(
+            429,
+            headers={"Retry-After": "12"},
+            request=httpx.Request("POST", "https://example.test"),
+        )
+        err = RateLimitError("rate limited", llm_provider="openai", model="gpt-4o", response=response)
+        executor = _executor(_adapter_ok(), _recorder_mock(), validate=_validator_ok)
+        with patch("services.ai_service.scenario_executor.asyncio.sleep", new=AsyncMock()) as fake_sleep:
+            await executor._backoff(err, _request(deadline=1_000_000.0), lambda: 0.0)
+        fake_sleep.assert_awaited_once_with(12.0)
+
+    @pytest.mark.asyncio
+    async def test_retry_after_from_error_headers_case_insensitive(self):
+        """P0-4：error.headers 兜底且头名大小写无关。"""
+
+        class _HeaderError(Exception):
+            headers = {"RETRY-AFTER": "7"}
+
+        executor = _executor(_adapter_ok(), _recorder_mock(), validate=_validator_ok)
+        with patch("services.ai_service.scenario_executor.asyncio.sleep", new=AsyncMock()) as fake_sleep:
+            await executor._backoff(_HeaderError("429"), _request(deadline=1_000_000.0), lambda: 0.0)
+        fake_sleep.assert_awaited_once_with(7.0)
+
+    def test_parse_retry_after_http_date(self):
+        """P0-4：RFC 7231 HTTP-date 解析为相对当前墙钟的正秒数。"""
+        from datetime import UTC, datetime
+
+        target = datetime(2099, 10, 21, 7, 28, 0, tzinfo=UTC)
+        assert (
+            _parse_retry_after_seconds(target.strftime("%a, %d %b %Y %H:%M:%S GMT"), now_wall=target.timestamp() - 30)
+            == 30.0
+        )
+        assert _parse_retry_after_seconds("Wed, 21 Oct 2099 07:28:00 GMT", now_wall=target.timestamp() + 1) is None
 
 
 class TestF27RoutePolicy:
@@ -2979,3 +3019,145 @@ class TestEntryProtocolSeparation:
         assert "no legacy invoke adapter" in result.candidate_decisions[0].reason
         assert _ChatOnlyAdapter.invoked_chat is False
         recorder.try_reserve.assert_not_awaited()  # 零预留副作用
+
+
+class TestAdapterFailureReasonStableCodes:
+    """P0-4：适配器失败原因码对非 AppError 的参数拒绝同样稳定（桥层可转译）。"""
+
+    def test_litellm_unsupported_params_surfaces_provider_params_rejected(self):
+        from litellm.exceptions import UnsupportedParamsError
+
+        err = UnsupportedParamsError("unsupported", llm_provider="openai", model="m")
+        assert _adapter_failure_reason(err) == "provider_params_rejected"
+
+    def test_litellm_unprocessable_entity_surfaces_provider_params_rejected(self):
+        """独立 422 分支（非 BadRequestError 子类）同样输出参数拒绝稳定码。"""
+        import httpx
+        from litellm.exceptions import UnprocessableEntityError
+
+        response = httpx.Response(422, request=httpx.Request("POST", "https://example.test"))
+        err = UnprocessableEntityError("unprocessable", model="m", llm_provider="openai", response=response)
+        assert _adapter_failure_reason(err) == "provider_params_rejected"
+
+    def test_litellm_bad_request_not_misclassified_as_params_rejected(self):
+        """纯 400 不被误归为 provider_params_rejected（保留既有 generic 表述）。"""
+        import httpx
+        from litellm.exceptions import BadRequestError
+
+        response = httpx.Response(400, request=httpx.Request("POST", "https://example.test"))
+        err = BadRequestError("bad request", model="m", llm_provider="openai", response=response)
+        assert _adapter_failure_reason(err) == "adapter error: BadRequestError"
+        assert _adapter_failure_reason(err) != "provider_params_rejected"
+
+    def test_app_error_stable_code_preserved(self):
+        from core.errors import AIProviderParamsRejectedError
+
+        assert _adapter_failure_reason(AIProviderParamsRejectedError("detail")) == "provider_params_rejected"
+
+    def test_unknown_exception_keeps_type_name(self):
+        assert _adapter_failure_reason(ValueError("boom")) == "adapter error: ValueError"
+
+
+# ---------------------------------------------------------------------------
+# P1-4：旧链单 prompt 入口的 on_chunk 透传与防拼串保护
+# ---------------------------------------------------------------------------
+def _streaming_adapter(pieces: list[str], *, fail_after: Exception | None = None) -> Any:
+    """声明 on_chunk 的适配器替身：先逐片回调，再按需失败或返回成功。"""
+
+    adapter = MagicMock()
+    calls = {"n": 0}
+
+    async def _invoke(request, connection, deadline, attempt_context, *, on_chunk=None):
+        calls["n"] += 1
+        for piece in pieces:
+            if on_chunk is not None:
+                on_chunk(piece, False)
+        if fail_after is not None:
+            raise fail_after
+        return AdapterResponse(
+            content="".join(pieces),
+            usage=None,
+            actual_model="glm-4-air",
+            metadata={},
+        )
+
+    adapter.invoke = _invoke
+    adapter._invoke_calls = calls
+    return adapter
+
+
+class TestLegacyOnChunk:
+    @pytest.mark.asyncio
+    async def test_on_chunk_forwarded_to_supporting_adapter(self):
+        adapter = _streaming_adapter(["实时", "分片"])
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        seen: list[tuple[str, bool]] = []
+        result = await executor.execute(
+            _request(),
+            _snapshot((_candidate(0, "conn-remote"),), (_remote_conn(),)),
+            _validator_ok,
+            on_chunk=lambda text, reasoning: seen.append((text, reasoning)),
+        )
+        assert result.status == "succeeded"
+        assert seen == [("实时", False), ("分片", False)]
+        assert adapter._invoke_calls["n"] == 1
+
+    @pytest.mark.asyncio
+    async def test_non_streaming_adapter_ignores_on_chunk(self):
+        """未声明 on_chunk 的适配器（GGUF / 测试替身）保持既有调用形态，零破坏。"""
+        adapter = _adapter_ok()
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        result = await executor.execute(
+            _request(),
+            _snapshot((_candidate(0, "conn-remote"),), (_remote_conn(),)),
+            _validator_ok,
+            on_chunk=lambda text, reasoning: None,
+        )
+        assert result.status == "succeeded"
+        adapter.invoke.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_failure_after_emission_stops_retry_and_fallback(self):
+        """已输出分片后失败：不重试（1 次调用）且不换候选（第二连接零调用）。"""
+        adapter = _streaming_adapter(["已输出"], fail_after=TimeoutError("upstream cut"))
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        result = await executor.execute(
+            _request(),
+            _snapshot(
+                (_candidate(0, "conn-a"), _candidate(1, "conn-b")),
+                (_remote_conn("conn-a"), _remote_conn("conn-b")),
+            ),
+            _validator_ok,
+            on_chunk=lambda text, reasoning: None,
+        )
+        assert result.status == "failed"
+        assert adapter._invoke_calls["n"] == 1
+        assert len(result.candidate_decisions) == 1
+        assert "stream failed after public fragments" in result.candidate_decisions[0].reason
+
+    @pytest.mark.asyncio
+    async def test_output_validation_failure_after_emission_stops_fallback(self):
+        """已输出分片后输出非法：不得切换候选拼出第二段文本。"""
+        adapter = _streaming_adapter(["半段"])
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+
+        def _validator_raise(response):
+            raise ValueError("invalid output")
+
+        result = await executor.execute(
+            _request(),
+            _snapshot(
+                (_candidate(0, "conn-a"), _candidate(1, "conn-b")),
+                (_remote_conn("conn-a"), _remote_conn("conn-b")),
+            ),
+            _validator_raise,
+            on_chunk=lambda text, reasoning: None,
+        )
+        assert result.status == "failed"
+        assert adapter._invoke_calls["n"] == 1
+        assert len(result.candidate_decisions) == 1
+        assert "output validation failed" in result.candidate_decisions[0].reason

@@ -359,6 +359,11 @@ async def _run_session(
         coordinator.register_task(auto_probe_task)
         registered_auto_probe_task = auto_probe_task
 
+    # P0-6：litellm 后台预热任务同样登记，退出时一并取消（不阻塞关停）。
+    preheat_task = controller.preheat_task
+    if preheat_task is not None and not preheat_task.done():
+        coordinator.register_task(preheat_task)
+
     # P01：接线结果由 ``session.agent_wiring_provider`` 实时取用（不复制快照），
     # 保证首次向导完成/失败重试后新建的接线同样在释放共享引擎前被收口。
 

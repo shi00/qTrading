@@ -14,6 +14,8 @@
 
 import logging
 import threading
+from collections.abc import Mapping
+from decimal import Decimal
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -268,6 +270,77 @@ def _resolve_catalog_key(provider_id: str) -> str:
     return LLM_PROVIDERS.get(provider_id, {}).get("litellm_catalog_key") or provider_id
 
 
+# 品牌前缀 → provider_id（P0-3：共享运行前缀下的模型回溯目录键）。
+# 仅用于能力/计价/分词查询键归一，不参与 UI 目录投影过滤（避免误删目录条目）。
+# 覆盖 litellm_prefix 与 litellm_catalog_key 不一致、或运行前缀被多供应商共享的品牌。
+_CATALOG_BRAND_PROVIDER_IDS: dict[str, str] = {
+    "qwen": "qwen",
+    "glm": "zhipu",
+    "chatglm": "zhipu",
+    "kimi": "moonshot",
+    "moonshot": "moonshot",
+    "minimax": "minimax",
+    "gemini": "google",
+}
+
+
+def _resolve_brand_provider_id(model_id: str) -> str | None:
+    """按模型品牌前缀回溯项目 provider_id（大小写不敏感；无匹配返回 None）。"""
+    lowered = model_id.lower()
+    for prefix, provider_id in _CATALOG_BRAND_PROVIDER_IDS.items():
+        if lowered.startswith(prefix):
+            return provider_id
+    return None
+
+
+def resolve_catalog_model_id(provider_or_model: str, model: str | None = None) -> str:
+    """把项目/运行标识归一为 litellm 官方目录键（能力/计价/分词查询键）。
+
+    严格分离「运行路由前缀（``litellm_prefix``，如 qwen/zhipu 实际走 openai）」与
+    「目录/能力/计价/分词查询键（``litellm_catalog_key``，如 dashscope/zai）」：
+    运行路由仍由 ``_build_litellm_params`` 按 litellm_prefix 拼接，本函数只服务查询侧。
+
+    支持两种调用形态::
+
+        resolve_catalog_model_id("qwen/qwen-max")      # "dashscope/qwen-max"
+        resolve_catalog_model_id("qwen", "qwen-max")   # "dashscope/qwen-max"
+
+    判定顺序：
+    1. 前导段为项目 provider_id（qwen/zhipu/google…）→ 改为其 catalog key；
+    2. 前导段非 provider_id（如共享运行前缀 "openai"）→ 按模型品牌前缀消歧
+       （openai/qwen-max → dashscope/qwen-max、openai/glm-4.5 → zai/glm-4.5）；
+    3. 无斜杠的裸模型名 → 仅按品牌前缀补齐目录键（qwen-max → dashscope/qwen-max）；
+    4. 其余原样透传（deepseek/*、anthropic/*、openai/gpt-4o、无法判定的自定义模型）。
+
+    纯函数、无 IO；重复调用幂等。
+    """
+    text = (provider_or_model or "").strip()
+    if model is not None:
+        provider_token = text
+        model_token = model.strip()
+    else:
+        provider_token, sep, tail = text.partition("/")
+        if sep and tail:
+            model_token = tail
+        else:
+            provider_token, model_token = "", text
+
+    if model_token:
+        brand_provider = _resolve_brand_provider_id(model_token)
+        if brand_provider is not None:
+            brand_catalog = _resolve_catalog_key(brand_provider)
+            if brand_catalog and brand_catalog != provider_token:
+                return f"{brand_catalog}/{model_token}"
+
+    if provider_token:
+        if provider_token in LLM_PROVIDERS:
+            catalog_key = _resolve_catalog_key(provider_token)
+            return f"{catalog_key}/{model_token}" if model_token else catalog_key
+        return f"{provider_token}/{model_token}" if model_token else provider_token
+
+    return model_token
+
+
 def _extract_context(cost_entry: dict) -> int:
     """从 litellm.model_cost 的模型条目中取 context（首非零 token 上限，缺全退 0）。
 
@@ -488,6 +561,102 @@ def search_models(keyword: str) -> list[dict]:
         )
     )
     return matches
+
+
+# ---------------------------------------------------------------------------
+# litellm 官方目录：模型 context / 参考价（P1-2a 模型连接表单预填）
+# ---------------------------------------------------------------------------
+
+# 单价申报基数：每百万 token（与 BillingConfig *_price_per_m 语义一致）。
+_TOKENS_PER_MILLION = Decimal(1_000_000)
+
+
+def _catalog_cost_entry(provider_id: str, model_id: str) -> dict | None:
+    """按目录键层次取价格条目（model_cost 优先，get_model_info 回退）。
+
+    ``model_cost`` 键可能是带目录前缀的 ``dashscope/qwen-max`` 或裸 ``deepseek-chat``；
+    逐个候选探查，仅采纳含 token 单价键的条目（避免空条目阻断后续候选）。
+    均不可用时回退 ``litellm.get_model_info``（可能返回按 token 计价字段）。
+    """
+    import litellm  # type: ignore[import-untyped]  # 惰性加载，调用方经线程池 offload（R16）
+
+    model_cost = getattr(litellm, "model_cost", {}) or {}
+    catalog_model = resolve_catalog_model_id(provider_id, model_id)
+    candidates = (catalog_model, model_id, f"{provider_id}/{model_id}" if provider_id else "")
+    if isinstance(model_cost, dict):
+        for key in candidates:
+            if not key:
+                continue
+            entry = model_cost.get(key)
+            if not isinstance(entry, dict):
+                continue
+            if "input_cost_per_token" in entry or "output_cost_per_token" in entry:
+                return entry
+    try:
+        info = litellm.get_model_info(catalog_model)
+    except Exception:
+        return None
+    if not isinstance(info, Mapping):
+        return None
+    return dict(info)
+
+
+def _per_million_price(value: object) -> str | None:
+    """litellm 每 token 单价（美元）→ 每百万 token 十进制字符串；缺失 → None（R21 不伪装）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return None
+    amount = Decimal(str(value)) * _TOKENS_PER_MILLION
+    return format(amount.normalize(), "f")
+
+
+def get_catalog_model_context(provider_id: str, model_id: str) -> int:
+    """目录模型的 context 上限（缓存投影优先，缺失回退 ``litellm.get_model_info``）。
+
+    纯内存路径（投影已缓存）可在 UI 线程直接调用；回退路径可能触发 litellm 惰性
+    import，调用方（VM 选择模型命令）经 ``ThreadPoolManager`` offload（R16）。
+    无法计量 → 0（R21 不伪装成业务合法窗口）。
+    """
+    model = (model_id or "").strip()
+    if not model:
+        return 0
+    projection = get_cached_litellm_projection()
+    if projection is not None:
+        for entry in projection.get(provider_id, ()):
+            if entry.get("id") == model:
+                context = entry.get("context")
+                if isinstance(context, int) and context > 0:
+                    return context
+    info = _catalog_cost_entry(provider_id, model) or {}
+    # 仅取输入窗口：max_tokens / max_output_tokens 是输出上限，不是上下文窗口
+    value = info.get("max_input_tokens")
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
+        return int(value)
+    return 0
+
+
+def get_catalog_model_pricing(provider_id: str, model_id: str) -> dict[str, str | None] | None:
+    """目录模型参考价（每百万 token，美元申报；缺失字段如实 ``None``）。
+
+    供「一键导入 LiteLLM 参考价」填入输入 / 输出 / 缓存读写四项单价；汇率由调用方
+    （UI 层，可读设置页汇率）补充。模型无价格条目（输入/输出均缺失）→ ``None``，
+    不伪装成免费（R21）。可能触发 litellm 惰性 import，调用方须经线程池 offload。
+    """
+    model = (model_id or "").strip()
+    if not model:
+        return None
+    entry = _catalog_cost_entry(provider_id, model)
+    if not isinstance(entry, dict):
+        return None
+    input_price = _per_million_price(entry.get("input_cost_per_token"))
+    output_price = _per_million_price(entry.get("output_cost_per_token"))
+    if input_price is None and output_price is None:
+        return None
+    return {
+        "input_price_per_m": input_price,
+        "output_price_per_m": output_price,
+        "cache_read_price_per_m": _per_million_price(entry.get("cache_read_input_token_cost")),
+        "cache_write_price_per_m": _per_million_price(entry.get("cache_creation_input_token_cost")),
+    }
 
 
 # ---------------------------------------------------------------------------

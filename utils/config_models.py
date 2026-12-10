@@ -9,6 +9,7 @@ from typing import Any, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from core.model_management_types import CHAT_THINKING_EFFORTS, IMAGE_MIME_TYPES
 from utils.constants import TUSHARE_POINT_TIERS
 from utils.llm_providers import AZURE_DEFAULT_API_VERSION
 
@@ -254,6 +255,28 @@ class BillingConfig(BaseModel):
         return _validate_decimal_amount(v)
 
 
+class ConnectionThinkingConfig(BaseModel):
+    """连接级思考档位（§3.1）：agent 能力装配消费 ``connections[*].thinking``。
+
+    仅允许 ``CHAT_THINKING_POLICY_KEYS`` 语义内的 ``effort`` / ``summary`` 两键
+    （``extra="forbid"``）；未知档位拒绝落盘，避免运行时静默忽略（R21）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    effort: str | None = None
+    summary: bool | None = None
+
+    @field_validator("effort")
+    @classmethod
+    def _validate_effort(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        if v not in CHAT_THINKING_EFFORTS:
+            raise ValueError(f"thinking.effort 必须是 {CHAT_THINKING_EFFORTS} 之一")
+        return v
+
+
 class ModelConnectionConfig(BaseModel):
     """连接 ModelConnection（§3.1）：同名模型在不同地址 / 凭据 / 计价下是不同连接。"""
 
@@ -275,6 +298,23 @@ class ModelConnectionConfig(BaseModel):
     billing: BillingConfig
     connection_revision: int = Field(default=1, ge=1)
     last_validation: dict[str, Any] | None = None
+    #: 连接级思考档位（P0-5）：``None`` = 未声明（不启用 Thinking，不猜默认档位）。
+    thinking: ConnectionThinkingConfig | None = None
+    #: 图像输入能力（P0-5）：``None`` = 未探测/未声明；显式 ``False`` = 已知不支持。
+    supports_image_input: bool | None = None
+    #: 支持的图像 MIME 白名单（P0-5）：``None`` = 未声明；仅允许
+    #: ``IMAGE_MIME_TYPES`` 内的值（与图像分型校验同源）。
+    supports_image_media_types: list[str] | None = None
+
+    @field_validator("supports_image_media_types")
+    @classmethod
+    def _validate_supports_image_media_types(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        unknown = [mime for mime in v if mime not in IMAGE_MIME_TYPES]
+        if unknown:
+            raise ValueError(f"supports_image_media_types 仅支持 {IMAGE_MIME_TYPES}，未知: {unknown}")
+        return v
 
 
 class SentimentSubRouteConfig(BaseModel):

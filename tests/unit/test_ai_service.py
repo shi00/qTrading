@@ -3,6 +3,7 @@
 # pyright 无法验证替身类与生产类型的兼容性，统一在此文件局部禁用相关告警，
 # 测试行为由测试用例本身验证。
 
+import asyncio
 import datetime
 import io
 import json
@@ -17,6 +18,8 @@ from services.ai_service import (
     LITELLM_AVAILABLE,
     _check_reasoning_support,
     _check_response_schema_support,
+    _check_prompt_caching_support,
+    _ensure_litellm_loaded_async,
     STRATEGY_CONTEXT_MAX_LEN,
     VALID_RECOMMENDATIONS,
     _FREE_TEXT_MAX_LEN,
@@ -1542,6 +1545,38 @@ class TestCheckReasoningSupportWithLitellm:
         with patch("services.ai_service.LITELLM_AVAILABLE", True):
             result = _check_reasoning_support("deepseek-v4-pro")
             assert isinstance(result, bool)
+
+
+class TestCapabilityCatalogKeyResolution:
+    """P0-3：能力探测统一使用 litellm 官方目录键（运行前缀 litellm_prefix 与目录键分离）。"""
+
+    def test_reasoning_probe_uses_catalog_key(self):
+        stub = MagicMock()
+        stub.utils.supports_reasoning.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_reasoning_support("qwen/qwen-max") is True
+        stub.utils.supports_reasoning.assert_called_once_with(model="dashscope/qwen-max")
+
+    def test_response_schema_probe_uses_catalog_key(self):
+        stub = MagicMock()
+        stub.utils.supports_response_schema.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_response_schema_support("openai/glm-4.5") is True
+        stub.utils.supports_response_schema.assert_called_once_with(model="zai/glm-4.5")
+
+    def test_prompt_caching_probe_uses_catalog_key(self):
+        stub = MagicMock()
+        stub.utils.supports_prompt_caching.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_prompt_caching_support("google/gemini-2.5-pro") is True
+        stub.utils.supports_prompt_caching.assert_called_once_with(model="gemini/gemini-2.5-pro")
+
+    def test_already_catalog_key_is_passthrough(self):
+        stub = MagicMock()
+        stub.utils.supports_reasoning.return_value = True
+        with patch("services.ai_service.litellm", stub):
+            assert _check_reasoning_support("anthropic/claude-opus-4-6") is True
+        stub.utils.supports_reasoning.assert_called_once_with(model="anthropic/claude-opus-4-6")
 
 
 class TestBuildLiteLLMParamsBoundaryConditions:
@@ -4349,3 +4384,65 @@ class TestAnalyzeStockAgentCallIdentity:
 
         assert result["score"] == 60
         assert result["stock_agent_call"] == call.as_metadata()
+
+
+class TestEnsureLitellmLoadedAsync:
+    """P0-6：异步惰性加载包装器（线程池 offload + 既有 patch 兼容）。"""
+
+    @pytest.mark.asyncio
+    async def test_first_import_offloaded_to_cpu_pool(self, monkeypatch):
+        import services.ai_service as ai
+        from utils.thread_pool import TaskType
+
+        async def _fake_run(task_type, fn):
+            assert task_type == TaskType.CPU
+            ai._litellm_import_attempted = True
+            ai.LITELLM_AVAILABLE = True
+            return True
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
+        with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
+            mock_tpm.return_value.run_async = AsyncMock(side_effect=_fake_run)
+            assert await _ensure_litellm_loaded_async() is True
+        mock_tpm.return_value.run_async.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_already_attempted_returns_cached_state(self, monkeypatch):
+        import services.ai_service as ai
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", True)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", True)
+        with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
+            assert await _ensure_litellm_loaded_async() is True
+        mock_tpm.return_value.run_async.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_in_flight_import_is_awaited_not_treated_as_unavailable(self, monkeypatch):
+        """并发调用不得把「导入中」误判为不可用（首轮分析 / auto_probe 不误报 not installed）。"""
+        import services.ai_service as ai
+
+        async def _slow_run(task_type, fn):
+            # 模拟真实 loader：先置 attempted，再耗时导入，最后才置可用。
+            ai._litellm_import_attempted = True
+            await asyncio.sleep(0.05)
+            ai.LITELLM_AVAILABLE = True
+            return True
+
+        monkeypatch.setattr(ai, "_litellm_import_attempted", False)
+        monkeypatch.setattr(ai, "LITELLM_AVAILABLE", False)
+        with patch("services.ai_service.litellm_client.ThreadPoolManager") as mock_tpm:
+            mock_tpm.return_value.run_async = AsyncMock(side_effect=_slow_run)
+            results = await asyncio.gather(_ensure_litellm_loaded_async(), _ensure_litellm_loaded_async())
+        assert results == [True, True]
+        assert mock_tpm.return_value.run_async.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_honours_monkeypatched_sync_loader(self, monkeypatch):
+        """存量测试以 patch("services.ai_service._ensure_litellm_loaded") 注入，必须保持生效。"""
+        import services.ai_service as ai
+
+        loader = MagicMock(return_value=True)
+        monkeypatch.setattr(ai, "_ensure_litellm_loaded", loader)
+        assert await _ensure_litellm_loaded_async() is True
+        loader.assert_called_once_with()

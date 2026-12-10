@@ -26,6 +26,26 @@ def restore_config_after_reload():
 
 
 class TestConfigModule:
+    def test_litellm_local_model_cost_map_default(self, monkeypatch):
+        """P0-6：默认强制 litellm 使用本地定价表（离线可用，避免启动期远端拉取）。"""
+        monkeypatch.delenv("LITELLM_LOCAL_MODEL_COST_MAP", raising=False)
+        import importlib
+
+        import config
+
+        importlib.reload(config)
+        assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "True"
+        # monkeypatch 的 delenv undo 在 teardown 删除该键，无需额外清理。
+
+    def test_litellm_local_model_cost_map_respects_override(self, monkeypatch):
+        monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "False")
+        import importlib
+
+        import config
+
+        importlib.reload(config)
+        assert os.environ["LITELLM_LOCAL_MODEL_COST_MAP"] == "False"
+
     def test_db_url_from_environment(self, monkeypatch):
         monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://user:pass@host:5432/db")
         import importlib

@@ -46,6 +46,7 @@ from ui.viewmodels.model_connections_view_model import (
     ModelConnectionDraft,
     ModelConnectionsState,
 )
+from utils.llm_providers import AZURE_DEFAULT_API_VERSION
 
 pytestmark = pytest.mark.unit
 
@@ -66,6 +67,16 @@ LABEL_DIALOG_PATH = "model_connection_field_dialog_model_path"
 LABEL_ENCODER_PATH = "model_connection_field_encoder_model_path"
 LABEL_HEAD_PATH = "model_connection_field_head_path"
 LABEL_TOKENIZER_PATH = "model_connection_field_tokenizer_path"
+LABEL_THINKING_EFFORT = "model_connection_field_thinking_effort"
+LABEL_THINKING_SUMMARY = "model_connection_field_thinking_summary"
+LABEL_IMAGE_INPUT = "model_connection_field_supports_image_input"
+LABEL_IMAGE_TYPES = "model_connection_field_image_media_types"
+LABEL_CONTEXT_WINDOW = "model_connection_field_context_window"
+LABEL_MODEL_CATALOG = "model_connection_field_model_catalog"
+LABEL_API_VERSION = "model_connection_field_api_version"
+LABEL_CACHE_READ_PRICE = "model_connection_field_cache_read_price"
+LABEL_CACHE_WRITE_PRICE = "model_connection_field_cache_write_price"
+LABEL_FX_TO_CNY = "model_connection_field_fx_to_cny"
 
 _VM_COMMANDS = (
     "update_adapter_kind",
@@ -81,9 +92,17 @@ _VM_COMMANDS = (
     "update_timeout_seconds",
     "update_concurrency_limit",
     "update_context_window",
+    "update_thinking_effort",
+    "update_thinking_summary",
+    "update_supports_image_input",
+    "update_image_media_types",
     "update_input_price",
     "update_output_price",
     "update_encoder_price",
+    "update_cache_read_price",
+    "update_cache_write_price",
+    "update_fx_to_cny",
+    "update_api_version",
     "update_dialog_model_path",
     "update_encoder_model_path",
     "update_head_path",
@@ -92,6 +111,9 @@ _VM_COMMANDS = (
     "save",
     "test",
     "dispose",
+    "ensure_catalog_loaded",
+    "select_catalog_model",
+    "import_catalog_pricing",
 )
 
 
@@ -299,7 +321,14 @@ class TestAdapterConditionalFields:
         state = ModelConnectionsState(draft=_draft(adapter_kind=ADAPTER_LITELLM))
         _, _, result, _ = _render_form(state, editor_step=1)
 
-        assert _text_field_labels(result) >= {LABEL_PROVIDER, LABEL_MODEL, LABEL_API_BASE, LABEL_CREDENTIAL}
+        # P1-2a：provider 改已知供应商下拉，model/api_base/凭据/context_window 仍为输入框
+        assert _text_field_labels(result) >= {
+            LABEL_MODEL,
+            LABEL_API_BASE,
+            LABEL_CREDENTIAL,
+            LABEL_CONTEXT_WINDOW,
+        }
+        assert _find_dropdown(result, LABEL_PROVIDER) is not None
         # gguf 专属路径不出现
         assert _text_field_labels(result).isdisjoint(
             {LABEL_DIALOG_PATH, LABEL_ENCODER_PATH, LABEL_HEAD_PATH, LABEL_TOKENIZER_PATH}
@@ -366,6 +395,86 @@ class TestBillingPricingFields:
         assert _find_radio_group(result) is not None
         assert _find_text_field(result, LABEL_INPUT_PRICE) is None
         assert _find_text_field(result, LABEL_OUTPUT_PRICE) is None
+
+
+class TestCatalogAndPricingUI:
+    """P1-2a：目录投影下拉 / context_window / 参考价导入 / Azure api_version。"""
+
+    def test_catalog_model_dropdown_offers_provider_models(self, mock_i18n_state, mock_app_colors_state) -> None:
+        state = ModelConnectionsState(
+            draft=_draft(adapter_kind=ADAPTER_LITELLM, provider="openai"),
+            catalog_models=(("gpt-4o", 128000), ("gpt-4o-mini", 64000)),
+        )
+        _, _, result, _ = _render_form(state, editor_step=1)
+
+        dropdown = _require_dropdown(result, LABEL_MODEL_CATALOG)
+        keys = [option.key for option in dropdown.options or []]
+        assert {"gpt-4o", "gpt-4o-mini"} <= set(keys)
+
+    def test_selecting_catalog_model_schedules_command(self, mock_i18n_state, mock_app_colors_state) -> None:
+        state = ModelConnectionsState(
+            draft=_draft(adapter_kind=ADAPTER_LITELLM, provider="openai"),
+            catalog_models=(("gpt-4o", 128000),),
+        )
+        vm, page, result, _ = _render_form(state, editor_step=1)
+
+        dropdown = _require_dropdown(result, LABEL_MODEL_CATALOG)
+        _invoke(dropdown.on_select, _make_event("gpt-4o"))
+
+        cast(MagicMock, cast(Any, page).run_task).assert_any_call(vm.select_catalog_model, "gpt-4o")
+
+    def test_context_window_value_rendered(self, mock_i18n_state, mock_app_colors_state) -> None:
+        state = ModelConnectionsState(
+            draft=_draft(adapter_kind=ADAPTER_LITELLM, provider="openai", context_window="128000")
+        )
+        _, _, result, _ = _render_form(state, editor_step=1)
+
+        assert _require_text_field(result, LABEL_CONTEXT_WINDOW).value == "128000"
+
+    def test_import_pricing_button_schedules_command(self, mock_i18n_state, mock_app_colors_state) -> None:
+        state = ModelConnectionsState(
+            draft=_draft(adapter_kind=ADAPTER_LITELLM, provider="deepseek", model="deepseek-chat"),
+            editor_step=2,
+        )
+        vm, page, result, _ = _render_form(state, editor_step=2)
+
+        buttons = _find_buttons(result, ft.Icons.DOWNLOAD)
+        assert len(buttons) == 1
+        _invoke(buttons[0].on_click, _make_event())
+
+        cast(MagicMock, cast(Any, page).run_task).assert_any_call(vm.import_catalog_pricing)
+
+    def test_estimate_cost_shows_cache_and_fx(self, mock_i18n_state, mock_app_colors_state) -> None:
+        state = ModelConnectionsState(
+            draft=_draft(
+                adapter_kind=ADAPTER_LITELLM,
+                provider="deepseek",
+                model="deepseek-chat",
+                billing_mode="estimate_cost",
+                billing_unit="llm_tokens",
+            )
+        )
+        _, _, result, _ = _render_form(state, editor_step=2)
+
+        labels = _text_field_labels(result)
+        assert labels >= {
+            LABEL_INPUT_PRICE,
+            LABEL_OUTPUT_PRICE,
+            LABEL_CACHE_READ_PRICE,
+            LABEL_CACHE_WRITE_PRICE,
+            LABEL_FX_TO_CNY,
+        }
+
+    def test_azure_provider_shows_api_version(self, mock_i18n_state, mock_app_colors_state) -> None:
+        state = ModelConnectionsState(draft=_draft(adapter_kind=ADAPTER_LITELLM, provider="azure"))
+        _, _, result, _ = _render_form(state, editor_step=1)
+
+        assert _require_dropdown(result, LABEL_API_VERSION).value == AZURE_DEFAULT_API_VERSION
+
+    def test_mount_schedules_catalog_load(self, mock_i18n_state, mock_app_colors_state) -> None:
+        vm, page, _result, _ = _render_form(editor_step=1)
+
+        cast(MagicMock, cast(Any, page).run_task).assert_any_call(vm.ensure_catalog_loaded)
 
 
 # ============================================================================
@@ -499,6 +608,25 @@ class TestFieldEvents:
         dialog = _require_text_field(result, LABEL_DIALOG_PATH)
         _invoke(dialog.on_change, _make_event("/models/chat.gguf"))
         vm.update_dialog_model_path.assert_called_once_with("/models/chat.gguf")
+
+    def test_thinking_effort_change_calls_update(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """P0-5：高级折叠区的思考档位下拉可写回 VM（litellm 适配器）。"""
+        vm, _, result, _ = _render_form(editor_step=1)
+        effort = _require_dropdown(result, LABEL_THINKING_EFFORT)
+        _invoke(effort.on_select, _make_event("high"))
+        vm.update_thinking_effort.assert_called_once_with("high")
+
+    def test_image_media_types_change_calls_update(self, mock_i18n_state, mock_app_colors_state) -> None:
+        vm, _, result, _ = _render_form(editor_step=1)
+        media = _require_text_field(result, LABEL_IMAGE_TYPES)
+        _invoke(media.on_change, _make_event("image/png"))
+        vm.update_image_media_types.assert_called_once_with("image/png")
+
+    def test_advanced_fields_hidden_for_gguf(self, mock_i18n_state, mock_app_colors_state) -> None:
+        """高级能力仅对云端 litellm 连接显示（gguf 本地连接不渲染）。"""
+        state = ModelConnectionsState(draft=_draft(adapter_kind=ADAPTER_GGUF_CHAT))
+        _, _, result, _ = _render_form(state, editor_step=1)
+        assert _find_text_field(result, LABEL_IMAGE_TYPES) is None
 
 
 # ============================================================================

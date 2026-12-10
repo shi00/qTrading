@@ -21,9 +21,10 @@
 import asyncio
 import dataclasses
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -888,6 +889,42 @@ class TestOutcomeMapping:
         assert executor.calls[0]["binding"]["scenario_id"] == "news_sentiment"
 
     @pytest.mark.asyncio
+    async def test_request_fills_usd_cost_for_cost_limit(self):
+        """X-1：美元成本回填 ``usage.cost``，``UsageLimits(cost_limit)`` 才能熔断。"""
+        executor = _FakeExecutor(_succeeded_outcome(response=_ok_response(actual_model="deepseek/deepseek-chat")))
+        model = _gateway(executor)
+        with patch("services.agent_service.model.estimate_cost_usd", return_value=0.0125) as mock_cost:
+            response = await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert response.usage.cost == Decimal("0.0125")
+        # 缓存读写参与计价透传（不按全价重复计缓存段）
+        mock_cost.assert_called_once_with(
+            "deepseek/deepseek-chat",
+            100,
+            30,
+            cache_read_tokens=20,
+            cache_write_tokens=0,
+        )
+
+    @pytest.mark.asyncio
+    async def test_request_unpriced_model_keeps_cost_unknown(self):
+        """不可计价模型 → cost None（未知不伪装为零成本，R21）。"""
+        executor = _FakeExecutor(_succeeded_outcome(response=_ok_response(actual_model="glm-4-air")))
+        model = _gateway(executor)
+        with patch("services.agent_service.model.estimate_cost_usd", return_value=None):
+            response = await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert response.usage.cost is None
+
+    @pytest.mark.asyncio
+    async def test_request_unmeasured_usage_skips_pricing(self):
+        """未计量 usage 不进入计价（无事实可计，保持 unmeasured）。"""
+        executor = _FakeExecutor(_succeeded_outcome(response=_ok_response(usage=None, usage_observed=False)))
+        model = _gateway(executor)
+        with patch("services.agent_service.model.estimate_cost_usd") as mock_cost:
+            response = await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert response.usage.cost is None
+        mock_cost.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_request_refusal_raises_with_body(self):
         refused = _ok_response(text=None, finish_reason="refused", usage=_USAGE, refusal="敏感内容")
         executor = _FakeExecutor(_succeeded_outcome(response=refused))
@@ -972,6 +1009,43 @@ class TestOutcomeMapping:
             await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
         assert not isinstance(excinfo.value, ModelContextWindowExceededError)
 
+    @pytest.mark.asyncio
+    async def test_request_provider_params_rejected_translates_to_feature_unsupported(self):
+        """P0-4：零公开分片的参数拒绝转译为原生 ModelFeatureUnsupportedError（打通 leaf_agent 捕获）。"""
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        executor = _FakeExecutor(_failed_outcome(error_code="provider_params_rejected"))
+        model = _gateway(executor)
+        with pytest.raises(ModelFeatureUnsupportedError) as excinfo:
+            await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert excinfo.value.feature == "provider_params_rejected"
+
+    @pytest.mark.asyncio
+    async def test_request_provider_params_rejected_after_fragments_stays_plain_failure(self):
+        """已公开分片后的参数拒绝不得伪装成可切换整回合（R21）。"""
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        executor = _FakeExecutor(_failed_outcome(error_code="provider_params_rejected", partial_text="半截正文"))
+        model = _gateway(executor)
+        with pytest.raises(UnexpectedModelBehavior) as excinfo:
+            await model.request([ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params())
+        assert not isinstance(excinfo.value, ModelFeatureUnsupportedError)
+
+    @pytest.mark.asyncio
+    async def test_stream_provider_params_rejected_translates_to_feature_unsupported(self):
+        """P0-4：流式路径同样转译（零公开分片），保证 leaf_agent 捕获闭环。"""
+        from pydantic_ai.exceptions import ModelFeatureUnsupportedError
+
+        executor = _FakeExecutor(_failed_outcome(error_code="provider_params_rejected"))
+        model = _gateway(executor)
+        with pytest.raises(ModelFeatureUnsupportedError) as excinfo:
+            async with model.request_stream(
+                [ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params()
+            ) as streamed:
+                async for _event in streamed:
+                    pass
+        assert excinfo.value.feature == "provider_params_rejected"
+
     def test_model_id_reports_alias_until_actual_model_known(self):
         """§3.1-4：未发生真实回合前只回报绑定别名（不臆造模型）。"""
         model = _gateway(_FakeExecutor())
@@ -1052,6 +1126,24 @@ class TestStreamPath:
         # §3.1-4：流式终态响应回填真实模型 ID（不被主候选别名掩盖）
         assert response.model_id == "qtrading:glm-4-air"
         assert response.state == "complete"
+
+    @pytest.mark.asyncio
+    async def test_stream_final_response_fills_usd_cost(self):
+        """X-1：流式终态同样回填美元成本（``StreamedResponse.get()`` 后立即可用）。"""
+        events = (ChatStreamEvent(sequence=1, kind="finish", finish_reason="final", usage=_USAGE),)
+        executor = _FakeExecutor(
+            _succeeded_outcome(model_call_id="mc-c", response=_ok_response(actual_model="deepseek/deepseek-chat")),
+            events=events,
+        )
+        model = _gateway(executor)
+        with patch("services.agent_service.model.estimate_cost_usd", return_value=0.02):
+            async with model.request_stream(
+                [ModelRequest(parts=[UserPromptPart(content="hi")])], _settings(), _params()
+            ) as streamed:
+                async for _ in streamed:
+                    pass
+                response = streamed.get()
+        assert response.usage.cost == Decimal("0.02")
 
     @pytest.mark.asyncio
     async def test_stream_thinking_summary_maps_to_thinking_part(self):

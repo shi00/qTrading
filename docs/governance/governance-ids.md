@@ -60,6 +60,7 @@
 | GDR-13 | 书名号式章节引用一致性检查（`<文档路径>「<章节名>」`） | 文档体系检视（GDR 系列，2026-09-08） | [check_docs_consistency.py](../../scripts/check_docs_consistency.py) | 使用中 |
 | DOC-14 | 检视报告的未关闭发现状态随 [known-technical-debt.md](../debt/known-technical-debt.md) 维护，不回溯改写已归档报告（2026-10-23 前为 reviews README 轮次表） | 文档体系·AI 可执行性专项（DOC 系列） | [known-technical-debt.md](../debt/known-technical-debt.md) | 使用中 |
 | P0-1 | 单文件巨石结构违反渐进式披露原则，需分层治理 | 文档体系检视（P0 系列） | [0002-document-layering.md](../adr/0002-document-layering.md) | 使用中 |
+| P0-5 | 另义（同名异义双义登记）：① litellm 最佳实践 P0 系列——模型连接配置补齐思考档位与图像输入能力声明字段（`None` = 未声明，不猜默认）；② 存量：`get_learning_context` 的 `as_of` 参数防前视偏差（[review_manager.py](../../data/persistence/review_manager.py) 注释） | litellm 最佳实践落地方案 / 本地检视报告 | [config_models.py](../../utils/config_models.py) | 使用中 |
 | P1-1 | 同 P0-1：单文件巨石结构问题 | 文档体系检视（P1 系列） | [0002-document-layering.md](../adr/0002-document-layering.md) | 使用中 |
 | P1-04 | UX-06 冷启动验证（生产模式全页构造 proxy 成本基线） | UX 专项检视 | [known-technical-debt.md](../debt/known-technical-debt.md) | 使用中 |
 | P1-06 | R5 由 INVARIANT 降为 EXCEPTIONABLE 分类修正（方案1；[exceptions.yml](./exceptions.yml) EX-0017/EX-0018 引用。注：原与「UX-06 冷启动验证」共用 P1-04 编号（同名异义双义登记），2026-09-22 GOV-06 拆分为独立编号 P1-06，P1-04 不再复用） | 本地检视报告（gitignored） | [exceptions.yml](./exceptions.yml) EX-0017/EX-0018 | 使用中 |

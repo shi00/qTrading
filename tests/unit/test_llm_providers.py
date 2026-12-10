@@ -28,6 +28,8 @@ from utils.llm_providers import (
     RECENT_SELECTIONS_LIMIT,
     get_all_providers,
     get_cached_litellm_projection,
+    get_catalog_model_context,
+    get_catalog_model_pricing,
     get_enabled_provider_ids,
     get_litellm_models_by_provider,
     get_model_info,
@@ -410,6 +412,68 @@ class TestSearchModels:
         assert orders == sorted(orders)
 
 
+class TestGetCatalogModelContext:
+    """P1-2a：目录模型 context 查询（缓存投影优先，get_model_info 回退）。"""
+
+    def test_reads_cached_projection(self, fake_litellm):
+        get_litellm_models_by_provider()  # 填充模块级投影缓存
+        assert get_catalog_model_context("deepseek", "deepseek-chat") == 65536
+
+    def test_fallback_get_model_info(self, fake_litellm):
+        fake_litellm.get_model_info = lambda model: {"max_input_tokens": 999} if "x-model" in model else {}
+        assert get_catalog_model_context("openai", "x-model") == 999
+
+    def test_unknown_model_returns_zero(self, fake_litellm):
+        fake_litellm.get_model_info = lambda model: {}
+        assert get_catalog_model_context("openai", "no-such-model") == 0
+
+
+class TestGetCatalogModelPricing:
+    """P1-2a：一键导入参考价（每百万 token，美元申报；缺失如实 None）。"""
+
+    def test_per_million_strings_from_model_cost(self, fake_litellm):
+        fake_litellm.model_cost["deepseek-chat"] = {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+            "cache_read_input_token_cost": 1e-07,
+            "cache_creation_input_token_cost": 1.25e-06,
+        }
+        result = get_catalog_model_pricing("deepseek", "deepseek-chat")
+        assert result == {
+            "input_price_per_m": "1",
+            "output_price_per_m": "2",
+            "cache_read_price_per_m": "0.1",
+            "cache_write_price_per_m": "1.25",
+        }
+
+    def test_missing_cache_prices_are_none(self, fake_litellm):
+        fake_litellm.model_cost["deepseek-chat"] = {
+            "input_cost_per_token": 1e-06,
+            "output_cost_per_token": 2e-06,
+        }
+        result = get_catalog_model_pricing("deepseek", "deepseek-chat")
+        assert result is not None
+        assert result["cache_read_price_per_m"] is None
+        assert result["cache_write_price_per_m"] is None
+
+    def test_zero_price_is_known_zero(self, fake_litellm):
+        fake_litellm.model_cost["deepseek-chat"] = {
+            "input_cost_per_token": 0.0,
+            "output_cost_per_token": 0.0,
+        }
+        result = get_catalog_model_pricing("deepseek", "deepseek-chat")
+        assert result is not None
+        assert result["input_price_per_m"] == "0"
+        assert result["output_price_per_m"] == "0"
+
+    def test_unpriced_model_returns_none(self, fake_litellm):
+        fake_litellm.get_model_info = lambda model: {}
+        assert get_catalog_model_pricing("openai", "gpt-4o") is None
+
+    def test_empty_model_returns_none(self, fake_litellm):
+        assert get_catalog_model_pricing("deepseek", "   ") is None
+
+
 class TestGetRecentSelections:
     def test_malformed_config_returns_empty(self, monkeypatch):
         monkeypatch.setattr("utils.config_handler.ConfigHandler.load_config", lambda: "not-a-dict")
@@ -566,6 +630,49 @@ class TestLitellmHelperFunctions:
     def test_normalize_model_id(self):
         assert llm_providers._normalize_model_id("deepseek/v2") == "v2"
         assert llm_providers._normalize_model_id("gpt-4o") == "gpt-4o"
+
+
+class TestResolveCatalogModelId:
+    """P0-3：运行前缀与目录键严格分离，能力/计价/分词查询统一归一到官方目录键。"""
+
+    def test_project_provider_prefixed(self):
+        assert llm_providers.resolve_catalog_model_id("qwen/qwen-max") == "dashscope/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("zhipu/glm-4.5") == "zai/glm-4.5"
+        assert llm_providers.resolve_catalog_model_id("google/gemini-2.5-pro") == "gemini/gemini-2.5-pro"
+
+    def test_two_arg_form(self):
+        assert llm_providers.resolve_catalog_model_id("qwen", "qwen-plus") == "dashscope/qwen-plus"
+        assert llm_providers.resolve_catalog_model_id("google", "gemini-2.5-pro") == "gemini/gemini-2.5-pro"
+
+    def test_shared_run_prefix_brand_disambiguation(self):
+        # openai 被 qwen/zhipu/moonshot/minimax 共享为运行前缀，须按模型品牌回溯目录键。
+        assert llm_providers.resolve_catalog_model_id("openai/qwen-max") == "dashscope/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("openai/glm-4.5") == "zai/glm-4.5"
+        assert llm_providers.resolve_catalog_model_id("openai/kimi-k2-0905-preview") == "moonshot/kimi-k2-0905-preview"
+        assert llm_providers.resolve_catalog_model_id("openai/MiniMax-M2") == "minimax/MiniMax-M2"
+
+    def test_bare_model_brand_resolution(self):
+        assert llm_providers.resolve_catalog_model_id("qwen-max") == "dashscope/qwen-max"
+        assert llm_providers.resolve_catalog_model_id("glm-4.5") == "zai/glm-4.5"
+
+    def test_passthrough_for_unchanged_catalog_keys(self):
+        assert llm_providers.resolve_catalog_model_id("openai/gpt-4o") == "openai/gpt-4o"
+        assert llm_providers.resolve_catalog_model_id("openai/o3-pro") == "openai/o3-pro"
+        assert llm_providers.resolve_catalog_model_id("deepseek/deepseek-chat") == "deepseek/deepseek-chat"
+        assert llm_providers.resolve_catalog_model_id("anthropic/claude-opus-4-6") == "anthropic/claude-opus-4-6"
+        assert llm_providers.resolve_catalog_model_id("gemini/gemini-2.5-pro") == "gemini/gemini-2.5-pro"
+        assert llm_providers.resolve_catalog_model_id("azure/my-deployment") == "azure/my-deployment"
+        assert llm_providers.resolve_catalog_model_id("custom/mystery-xyz") == "custom/mystery-xyz"
+
+    def test_empty_input(self):
+        assert llm_providers.resolve_catalog_model_id("") == ""
+        assert llm_providers.resolve_catalog_model_id("   ") == ""
+        assert llm_providers.resolve_catalog_model_id("qwen", "") == "dashscope"
+
+    def test_idempotent(self):
+        for value in ("qwen/qwen-max", "openai/qwen-max", "google/gemini-2.5-pro", "openai/gpt-4o"):
+            once = llm_providers.resolve_catalog_model_id(value)
+            assert llm_providers.resolve_catalog_model_id(once) == once
 
     def test_extract_context_prioritizes_input_tokens(self):
         assert llm_providers._extract_context({"max_input_tokens": 100, "max_tokens": 50}) == 100

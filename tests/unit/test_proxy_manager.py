@@ -421,6 +421,26 @@ class TestProxyManagerGetHttpxProxyKwargs:
         assert result == {}
 
 
+class TestProxyManagerGetProxyConfigKey:
+    """P0-7：连接池分槽键 ``(bypass, proxy_url)``（策略变更后自动切新槽）。"""
+
+    def test_bypass_host_key_is_direct(self):
+        ProxyManager._reset_singleton()
+        ProxyManager._no_proxy_domains = {"money.finance.sina.com.cn"}
+        ProxyManager._initialized = True
+
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy:8080"}, clear=True):
+            assert ProxyManager.get_proxy_config_key("money.finance.sina.com.cn") == (True, "")
+
+    def test_non_bypass_host_key_reflects_proxy_url(self):
+        ProxyManager._reset_singleton()
+        ProxyManager._no_proxy_domains = set()
+        ProxyManager._initialized = True
+
+        with patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy:8080"}, clear=True):
+            assert ProxyManager.get_proxy_config_key("api.openai.com") == (False, "http://proxy:8080")
+
+
 class TestProxyManagerGetRequestsProxyConfig:
     def test_no_proxy_env_returns_none(self):
         ProxyManager._no_proxy_domains = set()

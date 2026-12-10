@@ -69,6 +69,11 @@ if os.path.isdir(_tiktoken_cache):
     os.environ.setdefault("TIKTOKEN_CACHE_DIR", _tiktoken_cache)
     os.environ.setdefault("CUSTOM_TIKTOKEN_CACHE_DIR", _tiktoken_cache)
 
+# P0-6：litellm 首次 import 默认从 GitHub 拉取 model_prices_and_context_window.json
+# （代理 / GFW 下挂起启动链路，离线不可用）。改用 litellm 自带的本地定价副本；
+# setdefault 允许部署方显式覆盖（如自建镜像价目表）。必须在 import litellm 之前设置。
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 # PostgreSQL connection URL (async driver for CacheManager / DAOs)
 # SECURITY: DATABASE_URL should be set via environment variable or .env file.
 # Example: DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/astock
