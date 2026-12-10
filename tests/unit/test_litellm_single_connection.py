@@ -1508,6 +1508,44 @@ class TestPromptCachingP11:
         key = mock_ac.await_args.kwargs["prompt_cache_key"]
         assert key.startswith("qtrading:stock_analysis:")
 
+    async def _capture_openai_prompt_cache_key(self, payload: dict) -> str:
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload=payload)
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(provider="openai", model="gpt-4o", api_base=None),
+                request.deadline,
+                _attempt_context(),
+            )
+        return mock_ac.await_args.kwargs["prompt_cache_key"]
+
+    async def test_prompt_cache_key_stable_across_user_prompts(self):
+        """F-03：同 System Prompt、不同个股 user prompt → 同一缓存路由键（批量选股复用）。"""
+
+        system_prompt = "统一选股规则：按质量/估值/资金面打分。"
+        stock_a = {"system_prompt": system_prompt, "prompt": "分析股票 600519 贵州茅台"}
+        stock_b = {"system_prompt": system_prompt, "prompt": "分析股票 000001 平安银行"}
+
+        key_a = await self._capture_openai_prompt_cache_key(stock_a)
+        key_b = await self._capture_openai_prompt_cache_key(stock_b)
+
+        assert key_a == key_b
+        assert key_a.startswith("qtrading:stock_analysis:")
+
+    async def test_prompt_cache_key_differs_for_different_system_prompts(self):
+        """F-03：System Prompt 不同 → 缓存路由键必须不同（不误并桶）。"""
+
+        key_a = await self._capture_openai_prompt_cache_key({"system_prompt": "规则 A", "prompt": "分析"})
+        key_b = await self._capture_openai_prompt_cache_key({"system_prompt": "规则 B", "prompt": "分析"})
+
+        assert key_a != key_b
+        assert key_a.startswith("qtrading:stock_analysis:")
+        assert key_b.startswith("qtrading:stock_analysis:")
+
     @pytest.mark.parametrize(
         ("provider", "model", "api_base"),
         [
