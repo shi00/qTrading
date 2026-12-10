@@ -23,6 +23,21 @@ try:
 except ImportError:
     pass
 
+# F-12：离线定价表 + tiktoken 捆绑缓存必须在任何 litellm 导入之前配置。
+# config.py 是这两个取值的作者源，但 pytest_configure 中的 `import litellm.exceptions`
+# 早于 config 导入；litellm 首次 import 会尝试从 GitHub 拉取
+# model_prices_and_context_window.json（离线/受限网络下每个 worker 白等 7~10s 重试，
+# xdist 并发拉起多个真实 litellm 进程时还可能 MemoryError）。
+# 取值与 config.py 顶部一致：非 frozen 模式下 RESOURCE_ROOT 即 config.py 所在目录（仓库根）。
+# 不在 conftest 顶层 import config：那会提前执行 load_dotenv / USER_DATA_ROOT 等副作用。
+# 漂移由 tests/unit/test_conftest_offline_env.py 守护。
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_tiktoken_cache = os.path.join(PROJECT_ROOT, "data", "tiktoken_cache")
+if os.path.isdir(_tiktoken_cache):
+    os.environ.setdefault("TIKTOKEN_CACHE_DIR", _tiktoken_cache)
+    os.environ.setdefault("CUSTOM_TIKTOKEN_CACHE_DIR", _tiktoken_cache)
+os.environ.setdefault("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+
 import pytest
 
 
@@ -78,7 +93,6 @@ def singleton_state(cls: type, extra_attrs: list[str] | None = None) -> Iterator
             setattr(cls, attr, value)
 
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 

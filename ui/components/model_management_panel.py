@@ -30,7 +30,7 @@ from zoneinfo import ZoneInfo
 import flet as ft
 
 from ui.app_services import get_app_services
-from ui.components.config_panels.model_connection_form import ModelConnectionForm
+from ui.components.config_panels.model_connection_form import ModelConnectionForm, render_message
 from ui.components.config_panels.scenario_route_editor import ScenarioRouteEditor
 from ui.components.flet_type_helpers import get_control_value, safe_on_change, safe_on_click
 from ui.components.settings_widgets import DashboardCard, SectionHeader
@@ -136,18 +136,6 @@ _FILTER_ALL = "all"
 # ---------------------------------------------------------------------------
 # 模块级辅助（纯函数 / 事件包装，便于单测与复用）
 # ---------------------------------------------------------------------------
-
-
-def _render_message(msg: Message | None) -> str:
-    """渲染 Message 到本地化文本（嵌套 ``_key`` 参数先翻译后填入主模板）。"""
-    if msg is None:
-        return ""
-    params = dict(msg.params)
-    for k in list(params):
-        if k.endswith("_key") and isinstance(params[k], str):
-            params[k[:-4]] = I18n.get(params[k])
-            del params[k]
-    return I18n.get(msg.key, **params)
 
 
 def _click(call: Callable[[], None]) -> Callable[[ft.ControlEvent], None]:
@@ -354,7 +342,7 @@ def _empty_text(key: str) -> ft.Control:
 
 
 def _message_text(msg: Message) -> ft.Control:
-    return ft.Text(_render_message(msg), size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.TEXT_SECONDARY)
+    return ft.Text(render_message(msg), size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.TEXT_SECONDARY)
 
 
 # ---------------------------------------------------------------------------
