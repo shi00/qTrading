@@ -33,7 +33,11 @@ from core.agent_types import DataConsentBinding, DataConsentState, stable_id
 from core.model_management_types import ExecutionSnapshot
 from pydantic_ai.profiles import ModelProfile
 
-from services.agent_service.capability_wiring import resolve_leaf_context_windows, resolve_leaf_image_profile
+from services.agent_service.capability_wiring import (
+    resolve_leaf_context_windows,
+    resolve_leaf_image_profile,
+    resolve_leaf_tool_support,
+)
 from services.agent_service.comparison import (
     ComparisonLaneParameters,
     FrozenComparisonGroup,
@@ -857,12 +861,20 @@ def model_profile_for_connection(snapshot: ExecutionSnapshot, connection_id: str
     supports_image, image_media_types = resolve_leaf_image_profile(
         snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, connection_id=connection_id
     )
-    return ModelProfile(
-        context_window=strictest,
-        supports_image_input=supports_image,
-        supported_image_media_types=image_media_types,
-        supports_inline_system_prompts=False,
+    # ERR-09：能力证据显式声明 tools 支持/不支持时写入 Profile（unknown 不写，R21），
+    # 使 ``build_leaf_output_type`` 的 PromptedOutput 提前回落分支真正生效。
+    supports_tools = resolve_leaf_tool_support(
+        snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, connection_id=connection_id
     )
+    profile_kwargs: dict[str, Any] = {
+        "context_window": strictest,
+        "supports_image_input": supports_image,
+        "supported_image_media_types": image_media_types,
+        "supports_inline_system_prompts": False,
+    }
+    if supports_tools is not None:
+        profile_kwargs["supports_tools"] = supports_tools
+    return ModelProfile(**profile_kwargs)
 
 
 def _leaf_model_profile(snapshot: ExecutionSnapshot, raw_consent: Mapping[str, Any] | None) -> ModelProfile:

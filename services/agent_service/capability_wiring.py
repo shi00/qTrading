@@ -101,6 +101,7 @@ __all__ = [
     "resolve_leaf_image_profile",
     "resolve_leaf_thinking_policy",
     "resolve_leaf_tokenizer_model",
+    "resolve_leaf_tool_support",
     "resolve_prompt_cache_settings",
 ]
 
@@ -116,6 +117,44 @@ LEAF_TOOL_OUTPUT_SPILL_CHARS: Final[int] = 8192
 LEAF_TOOL_OUTPUT_PREVIEW_CHARS: Final[int] = 8000
 
 
+def _resolve_frozen_connection(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None
+) -> Mapping[str, Any] | None:
+    """按与窗口/思考/缓存一致的连接选择解析冻结连接证据（无则 ``None``）。"""
+
+    candidate_ids, connections = _leaf_route_candidates(snapshot, scenario_id=scenario_id)
+    chosen = connection_id or (candidate_ids[0] if candidate_ids else None)
+    return connections.get(chosen) if chosen is not None else None
+
+
+def resolve_leaf_tool_support(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None = None
+) -> bool | None:
+    """解析冻结连接的函数工具能力证据 → ``True`` / ``False`` / ``None``（ERR-09）。
+
+    只搬运已保存的能力证据（``capabilities["tools"]["support"]``，来源
+    validation / user_declaration）：``supported`` → ``True``、``unsupported`` →
+    ``False``、缺失或 ``unknown`` → ``None``（R21：不乐观假定 supports_tools）。
+    连接选择与窗口 / 视觉 / 思考 / 缓存同源，保证 Profile 与实际服务连接一致。
+    """
+
+    connection = _resolve_frozen_connection(snapshot, scenario_id=scenario_id, connection_id=connection_id)
+    if connection is None:
+        return None
+    capabilities = connection.get("capabilities")
+    if not isinstance(capabilities, Mapping):
+        return None
+    evidence = capabilities.get("tools")
+    if not isinstance(evidence, Mapping):
+        return None
+    support = evidence.get("support")
+    if support == "supported":
+        return True
+    if support == "unsupported":
+        return False
+    return None
+
+
 def resolve_prompt_cache_settings(
     snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None = None
 ) -> dict[str, Any]:
@@ -127,9 +166,7 @@ def resolve_prompt_cache_settings(
     服务连接一致。
     """
 
-    candidate_ids, connections = _leaf_route_candidates(snapshot, scenario_id=scenario_id)
-    chosen = connection_id or (candidate_ids[0] if candidate_ids else None)
-    connection = connections.get(chosen) if chosen is not None else None
+    connection = _resolve_frozen_connection(snapshot, scenario_id=scenario_id, connection_id=connection_id)
     adapter_options = connection.get("adapter_options") if connection is not None else None
     if isinstance(adapter_options, Mapping) and adapter_options.get("disable_prompt_cache") is True:
         return {}

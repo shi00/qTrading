@@ -74,7 +74,6 @@ from core.model_management_types import (
 )
 from pydantic_ai import UnexpectedModelBehavior
 from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, ModelFeatureUnsupportedError
-from pydantic_ai.framing import wrap
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -92,7 +91,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse, sendable_request_parts
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
@@ -436,10 +435,15 @@ def _map_request_parts(message: ModelRequest, path: str) -> tuple[list[str], lis
                     raise ModelTurnProtocolError("unknown_part", f"{part_path}.compaction.provider_details")
                 if not isinstance(content, str) or not content:
                     raise ModelTurnProtocolError("invalid_field", f"{part_path}.compaction.content")
+                # ERR-09：改用框架公开 ``sendable_request_parts`` 的 provenance 渲染，
+                # 与内置适配器完全同口径（不再手写私有 ``wrap``）。
+                rendered = sendable_request_parts([part])
+                if len(rendered) != 1 or not isinstance(rendered[0], UserPromptPart):
+                    raise ModelTurnProtocolError("unknown_part", f"{part_path}.compaction.rendered")
                 messages.append(
                     ChatMessage(
                         role="user",
-                        content_parts=(TextContentPart(text=wrap("conversation_summary", content)),),
+                        content_parts=_user_prompt_content_parts(rendered[0].content, part_path),
                     )
                 )
             case _:
@@ -1227,16 +1231,19 @@ class GatewayModel(Model):
         model_request_parameters: ModelRequestParameters,
         run_context: Any = None,
     ) -> ModelResponse:
-        """完整模型回合（非流）：一次投影 + execute_chat_turn + 一次转出。"""
-        resolved_settings, params = self.prepare_request(model_settings, model_request_parameters)
-        prepared = self.prepare_messages(messages, params)
+        """完整模型回合（非流）：一次投影 + execute_chat_turn + 一次转出。
+
+        ERR-09：框架 ``_prepare_attempt`` 已在派发前执行 ``prepare_request`` /
+        ``prepare_messages``；本桥**直接消费**已预处理载荷，不再二次变换
+        （重复预处理会与框架单次口径分叉）。
+        """
         request = build_chat_turn_request(
-            prepared,
-            resolved_settings or {},
-            params,
+            messages,
+            model_settings or {},
+            model_request_parameters,
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
-            default_timeout=self._default_timeout_for(resolved_settings),
+            default_timeout=self._default_timeout_for(model_settings),
             cache_session_key=self._cache_session_key,
         )
         outcome = await self._executor.execute_chat_turn(request, self._snapshot, binding=self._binding, on_event=None)
@@ -1254,23 +1261,24 @@ class GatewayModel(Model):
 
         生产任务拥有 ``execute_chat_turn`` 至结算；有界通道背压（SQ-02）；
         消费退出 / 取消兜底 join（CancelledError 继续传播，R2）。
+
+        ERR-09：同 :meth:`request`，直接消费框架已预处理载荷，不重复
+        ``prepare_request`` / ``prepare_messages``。
         """
-        resolved_settings, params = self.prepare_request(model_settings, model_request_parameters)
-        prepared = self.prepare_messages(messages, params)
         request = build_chat_turn_request(
-            prepared,
-            resolved_settings or {},
-            params,
+            messages,
+            model_settings or {},
+            model_request_parameters,
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
-            default_timeout=self._default_timeout_for(resolved_settings),
+            default_timeout=self._default_timeout_for(model_settings),
             cache_session_key=self._cache_session_key,
         )
         channel = _TurnChannel()
         streamed = GatewayStreamedResponse(
             channel=channel,
             model_call_id=request.model_call_id,
-            model_request_parameters=params,
+            model_request_parameters=model_request_parameters,
             deadline=request.deadline,
         )
         producer = asyncio.create_task(self._run_turn(request, streamed))
