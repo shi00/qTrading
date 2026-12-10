@@ -831,6 +831,18 @@ async def aclose_strict_client_pool() -> None:
     await pool.aclose_all()
 
 
+def _coerce_stream_usage_int(value: Any) -> int:
+    """流式 usage 计数字段安全转换：非整数（缺失 / 异常对象）一律按 0。
+
+    litellm 末 chunk 的 usage 在部分供应商 / 测试替身中可能缺失或不是 int；
+    直接把原值透传给计价会触发 ``TypeError``（R21：不可计量按 0 计数并由
+    计价层降级为成本未知，不因脏 usage 中断整个流式响应）。
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    return max(0, int(value))
+
+
 def _strict_client_pool_key(
     *,
     provider: str,
@@ -840,10 +852,14 @@ def _strict_client_pool_key(
     organization: str | None,
     host: str,
 ) -> tuple[Any, ...]:
-    """池键：``(provider, base_url, api_version, sha256(api_key), proxy_key, organization)``。
+    """池键：``(provider, base_url, api_version, api_key, proxy_key, organization)``。
 
     ``proxy_key = (bypass, proxy_url)``：``ProxyManager.reapply_proxy_policy()`` 生效
     后键随之变化 → 自动切新槽，旧槽随后按 LRU 淘汰。
+
+    凭据原文直接参与键（仅驻留进程内存、**永不记录日志**）：凭据轮换即换槽；
+    不对凭据做哈希——``sha256(api_key)`` 会被 CodeQL 判为「对敏感数据使用弱哈希」
+    （py/weak-sensitive-data-hashing），而进程内池键无需摘要保护。
     """
     from utils.proxy_manager import ProxyManager
 
@@ -852,7 +868,7 @@ def _strict_client_pool_key(
         provider,
         base_url,
         api_version,
-        hashlib.sha256(api_key.encode("utf-8")).hexdigest(),
+        api_key,
         proxy_key,
         organization,
     )
@@ -1776,9 +1792,11 @@ class LiteLLMClient:
                         if getattr(chunk, "usage", None):
                             usage_object = chunk.usage
                             usage = {
-                                "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
-                                "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
-                                "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
+                                "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
+                                "completion_tokens": _coerce_stream_usage_int(
+                                    getattr(chunk.usage, "completion_tokens", 0)
+                                ),
+                                "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
                             }
                         if not chunk.choices:
                             continue
@@ -3088,9 +3106,9 @@ class LiteLLMClient:
                 if getattr(chunk, "usage", None):
                     usage_object = chunk.usage
                     usage = {
-                        "prompt_tokens": getattr(chunk.usage, "prompt_tokens", 0) or 0,
-                        "completion_tokens": getattr(chunk.usage, "completion_tokens", 0) or 0,
-                        "total_tokens": getattr(chunk.usage, "total_tokens", 0) or 0,
+                        "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
+                        "completion_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "completion_tokens", 0)),
+                        "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
                     }
                 if not chunk.choices:
                     continue

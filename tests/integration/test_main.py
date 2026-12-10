@@ -114,7 +114,12 @@ class _FakeCoordinator:
         self.cancel_watchdog_calls = 0
         self.do_cleanup_calls = 0
         self.step_results = []
+        self.registered_tasks = []
         _FakeCoordinator.last = self
+
+    def register_task(self, task):
+        """M2 启动预热：登记后台任务（关闭时由 coordinator 统一取消）。"""
+        self.registered_tasks.append(task)
 
     def start_watchdog(self, _timeout=None):
         self.start_watchdog_calls += 1
@@ -154,6 +159,10 @@ class _LoggerSpy:
 
     def critical(self, msg, *args, **kwargs):
         self.criticals.append(msg % args if args else msg)
+
+    def exception(self, msg, *args, **kwargs):
+        """main 启动失败路径会调用 logger.exception；spy 需与 logging 接口对齐。"""
+        self.errors.append(msg % args if args else msg)
 
 
 @pytest.fixture(autouse=True)

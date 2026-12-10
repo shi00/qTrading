@@ -189,19 +189,17 @@ class I18n:
             if key not in missing_keys_for_locale:
                 if default is not None:
                     logger.debug(
-                        "[I18n] Using default fallback '%s' for missing key: '%s' (Locale: %s)",
+                        "[I18n] Using default fallback '%s' for missing translation (Locale: %s)",
                         default,
-                        # i18n key 为静态翻译键、非敏感数据；命中 CodeQL maybePrivate 命名启发式（如 "billing"）误报
-                        # codeql[py/clear-text-logging-sensitive-data]
-                        key,
                         normalized_locale,
                     )
                 else:
+                    # 不输出 key：key 由调用方传入，字面量命中 CodeQL maybePrivate 命名
+                    # 启发式（如 "billing"）会触发 py/clear-text-logging-sensitive-data；
+                    # GitHub.com 不支持源码内 codeql 注释抑制。缺失键可从 _missing_keys
+                    # （按 locale 归档）程序化读取，不影响定位。
                     logger.warning(
-                        "[I18n] Missing translation for key: '%s' (Locale: %s)",
-                        # i18n key 为静态翻译键、非敏感数据；命中 CodeQL maybePrivate 命名启发式（如 "billing"）误报
-                        # codeql[py/clear-text-logging-sensitive-data]
-                        key,
+                        "[I18n] Missing translation (Locale: %s)",
                         normalized_locale,
                     )
                 missing_keys_for_locale.add(key)
@@ -213,9 +211,9 @@ class I18n:
             try:
                 return template.format(**kwargs)
             except KeyError as e:
-                # i18n key 为静态翻译键、非敏感数据；命中 CodeQL maybePrivate 命名启发式（如 "billing"）误报
-                # codeql[py/clear-text-logging-sensitive-data]
-                logger.warning("[I18n] Missing format arg for '%s': %s", key, e)
+                # 只输出 KeyError 文本（缺失占位符名），不输出 key：key 由调用方传入，
+                # 命中 CodeQL maybePrivate 命名启发式会触发 clear-text-logging 告警。
+                logger.warning("[I18n] Missing format arg: %s", e)
                 return template
             except (IndexError, ValueError) as e:
                 # CORE-03: 模板含位置占位符（{} / {0}）或混合规格时 str.format 抛 IndexError，

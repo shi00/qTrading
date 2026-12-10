@@ -180,12 +180,14 @@ class TestTokenEstimatorFallbackCJK:
 # ---------------------------------------------------------------------------
 class TestCountTokensWithBasis:
     def test_model_tokenizer_success_is_verified(self):
+        # 用 tiktoken 显式映射的模型（gpt-4o）验证「已核」语义：不依赖 HF 词表下载，
+        # CI 无网络时也可复现（deepseek 等模型需 HF tokenizer，离线会被判未核）。
         with patch("litellm.token_counter", return_value=42) as mock_tc:
-            count, verified = count_tokens_with_basis("你好世界", "deepseek/deepseek-chat")
+            count, verified = count_tokens_with_basis("你好世界", "openai/gpt-4o")
 
         assert count == 42
         assert verified is True
-        mock_tc.assert_called_once_with(model="deepseek/deepseek-chat", text="你好世界")
+        mock_tc.assert_called_once_with(model="openai/gpt-4o", text="你好世界")
 
     def test_missing_model_is_estimate(self):
         count, verified = count_tokens_with_basis("你好世界", None)
