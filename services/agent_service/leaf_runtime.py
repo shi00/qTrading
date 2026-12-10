@@ -33,7 +33,11 @@ from core.agent_types import DataConsentBinding, DataConsentState
 from core.model_management_types import ExecutionSnapshot
 from pydantic_ai.profiles import ModelProfile
 
-from services.agent_service.capability_wiring import resolve_leaf_context_windows, resolve_leaf_image_profile
+from services.agent_service.capability_wiring import (
+    resolve_leaf_context_windows,
+    resolve_leaf_image_profile,
+    resolve_leaf_tool_support,
+)
 from services.agent_service.comparison import (
     ComparisonLaneParameters,
     FrozenComparisonGroup,
@@ -857,12 +861,20 @@ def model_profile_for_connection(snapshot: ExecutionSnapshot, connection_id: str
     supports_image, image_media_types = resolve_leaf_image_profile(
         snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, connection_id=connection_id
     )
-    return ModelProfile(
-        context_window=strictest,
-        supports_image_input=supports_image,
-        supported_image_media_types=image_media_types,
-        supports_inline_system_prompts=False,
+    # ERR-09：能力证据显式声明 tools 支持/不支持时写入 Profile（unknown 不写，R21），
+    # 使 ``build_leaf_output_type`` 的 PromptedOutput 提前回落分支真正生效。
+    supports_tools = resolve_leaf_tool_support(
+        snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, connection_id=connection_id
     )
+    profile_kwargs: dict[str, Any] = {
+        "context_window": strictest,
+        "supports_image_input": supports_image,
+        "supported_image_media_types": image_media_types,
+        "supports_inline_system_prompts": False,
+    }
+    if supports_tools is not None:
+        profile_kwargs["supports_tools"] = supports_tools
+    return ModelProfile(**profile_kwargs)
 
 
 def _leaf_model_profile(snapshot: ExecutionSnapshot, raw_consent: Mapping[str, Any] | None) -> ModelProfile:
@@ -1017,12 +1029,13 @@ def build_gateway_model(
             binding.executor, dao=dao, execution_id=context.execution_id, round_id=context.round_id
         )
     )
+    effective_identity = call_identity if call_identity is not None else leaf_call_identity(context)
     return GatewayModel(
         executor,
         binding.binding,
         binding.snapshot,
         tool_schema_version=binding.tool_schema_version,
-        call_identity=call_identity if call_identity is not None else leaf_call_identity(context),
+        call_identity=effective_identity,
         profile=binding.profile,
         # 原生内部子请求（FileUnderstanding / Advisor / SummarizingCompaction 的
         # 摘要 Agent）不传 timeout：共享同一冻结绝对期限的剩余秒数（§3.1-1）。

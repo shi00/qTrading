@@ -179,6 +179,7 @@ def _chat_request(
         tool_choice=tool_choice,
         cache_policy=cache_policy,
         thinking_policy=thinking_policy,
+        cache_static_instructions=tuple(instructions),
     )
 
 
@@ -1533,7 +1534,7 @@ class TestPromptCachingBlocksP11:
         assert "cache_control_injection_points" not in acompletion.await_args.kwargs
 
     async def test_openai_official_injects_prompt_cache_key(self):
-        request = _chat_request()
+        request = _chat_request(instructions=("你是选股助手",))
         acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
         with patch("services.ai_service.acompletion", acompletion):
             await LiteLLMClient(MagicMock()).invoke_chat_connection(
@@ -1543,6 +1544,8 @@ class TestPromptCachingBlocksP11:
         key = acompletion.await_args.kwargs["prompt_cache_key"]
         # F-03：键只由静态前缀派生，不得再把逐轮变化的 model_call_id 固化成前缀。
         assert key.startswith("qtrading:agent_chat:")
+        # N6：键长固定，不随会话/消息体增长。
+        assert len(key) <= 64
 
     async def test_prompt_cache_key_stable_across_turns(self):
         """F-03：同会话同 instructions+tools、不同 model_call_id、messages 逐轮增长 → 键相等。"""
@@ -1581,6 +1584,20 @@ class TestPromptCachingBlocksP11:
         repeated = [base[0], dict(base[0]), base[1]]
 
         assert _prompt_cache_key_for("agent_chat", base) == _prompt_cache_key_for("agent_chat", repeated)
+
+    def test_prompt_cache_key_ignores_dynamic_instruction_parts(self):
+        """ERR-05：静态指令参与键，逐轮变化的动态部分（如剩余预算）不参与。"""
+
+        base = [{"role": "system", "content": "静态系统提示\n剩余预算：100 次"}]
+        changed = [{"role": "system", "content": "静态系统提示\n剩余预算：97 次"}]
+
+        first = _prompt_cache_key_for("agent_chat", base, static_instructions=("静态系统提示",))
+        second = _prompt_cache_key_for("agent_chat", changed, static_instructions=("静态系统提示",))
+        other = _prompt_cache_key_for("agent_chat", changed, static_instructions=("另一条静态提示",))
+
+        assert first == second
+        assert first != other
+        assert len(first) <= 64
 
     async def test_non_official_provider_never_gets_prompt_cache_key(self):
         request = _chat_request()

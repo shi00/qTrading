@@ -20,19 +20,31 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, Protocol
 
-from pydantic_ai.capabilities import AbstractCapability, FileUnderstanding, PrepareTools, Thinking
-from pydantic_ai.messages import ToolCallPart
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CapabilityOrdering,
+    CompactionRequest,
+    CompactionResult,
+    FileUnderstanding,
+    PrepareTools,
+    Thinking,
+)
+from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.messages import CompactionPart, ModelRequest, ToolCallPart
+from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
     ClearToolResults,
     CompactOnRequest,
     DeduplicateFileReads,
     FallbackCompaction,
+    InContextCompaction,
     PruneToolResults,
     ResetCompaction,
+    ResetNoticePart,
     SlidingWindowCompaction,
     TieredCompaction,
 )
@@ -46,6 +58,7 @@ from pydantic_ai_harness.report_tool_errors import ReportToolErrors
 from pydantic_ai_harness.tool_budgets import ToolBudgets
 from pydantic_ai_harness.tool_output_limits import Band, Spill, ToolOutputLimits, Truncate
 from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
@@ -56,6 +69,7 @@ from core.model_management_types import (
     ExecutionSnapshot,
 )
 from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
+from services.agent_service.builtin_read_tools import DEFAULT_READ_CHARS, MAX_READ_CHARS
 from services.agent_service.capabilities import (
     ContextWindowGate,
     OverflowCompactionBridge,
@@ -74,6 +88,7 @@ __all__ = [
     "AGENT_TIMEZONE",
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
+    "MainTurnResetCompactionBridge",
     "ResearchBoundaryRunScope",
     "build_agent_resilience_capabilities",
     "build_compaction_capabilities",
@@ -86,6 +101,8 @@ __all__ = [
     "resolve_leaf_image_profile",
     "resolve_leaf_thinking_policy",
     "resolve_leaf_tokenizer_model",
+    "resolve_leaf_tool_support",
+    "resolve_prompt_cache_settings",
 ]
 
 #: 边界能力是否已有生产宿主（叶 Agent）消费；生产宿主见模块说明。
@@ -100,6 +117,62 @@ LEAF_TOOL_OUTPUT_SPILL_CHARS: Final[int] = 8192
 LEAF_TOOL_OUTPUT_PREVIEW_CHARS: Final[int] = 8000
 
 
+def _resolve_frozen_connection(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None
+) -> Mapping[str, Any] | None:
+    """按与窗口/思考/缓存一致的连接选择解析冻结连接证据（无则 ``None``）。"""
+
+    candidate_ids, connections = _leaf_route_candidates(snapshot, scenario_id=scenario_id)
+    chosen = connection_id or (candidate_ids[0] if candidate_ids else None)
+    return connections.get(chosen) if chosen is not None else None
+
+
+def resolve_leaf_tool_support(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None = None
+) -> bool | None:
+    """解析冻结连接的函数工具能力证据 → ``True`` / ``False`` / ``None``（ERR-09）。
+
+    只搬运已保存的能力证据（``capabilities["tools"]["support"]``，来源
+    validation / user_declaration）：``supported`` → ``True``、``unsupported`` →
+    ``False``、缺失或 ``unknown`` → ``None``（R21：不乐观假定 supports_tools）。
+    连接选择与窗口 / 视觉 / 思考 / 缓存同源，保证 Profile 与实际服务连接一致。
+    """
+
+    connection = _resolve_frozen_connection(snapshot, scenario_id=scenario_id, connection_id=connection_id)
+    if connection is None:
+        return None
+    capabilities = connection.get("capabilities")
+    if not isinstance(capabilities, Mapping):
+        return None
+    evidence = capabilities.get("tools")
+    if not isinstance(evidence, Mapping):
+        return None
+    support = evidence.get("support")
+    if support == "supported":
+        return True
+    if support == "unsupported":
+        return False
+    return None
+
+
+def resolve_prompt_cache_settings(
+    snapshot: ExecutionSnapshot, *, scenario_id: str, connection_id: str | None = None
+) -> dict[str, Any]:
+    """提示缓存基础 ``model_settings``（ERR-05）：默认无条件开启，连接级可显式关闭。
+
+    返回 ``{"cache": True}``；命中连接 ``adapter_options["disable_prompt_cache"] is
+    True`` 时返回 ``{}``（显式关闭，不猜默认）。连接解析与窗口/思考档位同一来源
+    （``routes[scenario_id].candidates`` → ``connections``），保证缓存开关与实际
+    服务连接一致。
+    """
+
+    connection = _resolve_frozen_connection(snapshot, scenario_id=scenario_id, connection_id=connection_id)
+    adapter_options = connection.get("adapter_options") if connection is not None else None
+    if isinstance(adapter_options, Mapping) and adapter_options.get("disable_prompt_cache") is True:
+        return {}
+    return {"cache": True}
+
+
 def _format_tool_error(_ctx: Any, info: Any) -> str:
     """工具失败回给模型的最小事实：仅工具名 + 异常类名（R9：不带参数/异常正文）。"""
 
@@ -107,7 +180,10 @@ def _format_tool_error(_ctx: Any, info: Any) -> str:
 
 
 def build_agent_resilience_capabilities(
-    *, tool_budget_total: int | None = None, wrap_up_before_timeout: bool = True
+    *,
+    tool_budget_total: int | None = None,
+    wrap_up_before_timeout: bool = True,
+    wrap_up_timeout_margin: float = 0.0,
 ) -> tuple[AbstractCapability[Any], ...]:
     """C8 容错护栏（叶与主回合共用；正交装配，全部为逐调用/逐请求钩子）。
 
@@ -118,10 +194,13 @@ def build_agent_resilience_capabilities(
     - ``WrapUpAtLimits``：预算将尽时要求模型先给最终答复；``wrap_up_before_timeout``
       控制是否按 ``agent.run(timeout=...)`` 期限提前收尾——叶为 ``True``（抢救
       已有成果落 ``partial``），主回合为 ``False``（截断的计划不得当完整落库，
-      由调用方检查 ``wrapped_up_by`` 显式拒绝）；
+      由调用方检查 ``wrapped_up_by`` 显式拒绝）；``wrap_up_timeout_margin`` 为
+      提前收尾的时刻余量（秒），叶按绑定剩余期限的比例给出，主回合不适用；
     - ``ReportRemainingBudget``：逐请求注入剩余预算（无 spend 限额时不产生内容）；
     - ``AnnounceCurrentTime``：按固定时区注入当前日期（不读本地时钟）；
-    - ``LabelCrossModelHistory``：跨模型继承历史显式标注为「非你所写」。
+    - ``LabelCrossModelHistory``：跨模型继承历史显式标注为「非你所写」；
+    - ``WarnOnCacheBusts(warn=False)``：提示缓存命中崩塌/未配置按结构化事件流出
+      （不裸打控制台），由流投影处理器落日志（ERR-05）。
     """
 
     return (
@@ -129,10 +208,11 @@ def build_agent_resilience_capabilities(
         ReportToolErrors(format_error=_format_tool_error),
         ToolBudgets(total=tool_budget_total),
         DetectLoops(),
-        WrapUpAtLimits(timeout_margin=0.0 if wrap_up_before_timeout else None),
+        WrapUpAtLimits(timeout_margin=wrap_up_timeout_margin if wrap_up_before_timeout else None),
         ReportRemainingBudget(),
         AnnounceCurrentTime(timezone=AGENT_TIMEZONE),
         LabelCrossModelHistory(),
+        WarnOnCacheBusts(warn=False),
     )
 
 
@@ -140,6 +220,7 @@ def build_main_turn_capabilities(
     snapshot: ExecutionSnapshot,
     *,
     scenario_id: str,
+    model: Any,
     connection_id: str | None = None,
 ) -> tuple[AbstractCapability[Any], ...]:
     """主回合（讨论/计划）能力栈：与叶同源的容错、护栏与守窗装配。
@@ -151,18 +232,20 @@ def build_main_turn_capabilities(
       最小化 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型历史标注）；
     - ``ConvertFiles``：逐请求把模型 Profile 不支持的栅格图片（含 HEIC/AVIF，经
       ``pillow-heif`` 解码）转成 JPEG/PNG 再外发，历史保留原图；
+    - ``FileUnderstanding``：按已绑定模型 Profile 把读不懂的二进制附件展开成描述
+      文本（ERR-11a：必须先建模型再建能力栈，不能拿不到模型就跳过）；
     - ``Thinking``：仅在冻结连接显式声明 ``thinking`` 档位时挂载；
     - C7 护栏：``ToolGuardrail``（工具参数不可见字符审查）+ ``OutputGuardrail``
       （成果文本清理）；
-    - 窗口已知时挂 ``WorkLog``（单回合内存日志）+ ``TieredCompaction`` +
-      ``ContextWindowGate``（取路由内最严窗口，输入另预留 ``OUTPUT_RESERVE_TOKENS``）；
-      压缩三级由便宜到昂贵：清工具结果 → 滑窗 → ``ResetCompaction`` 兜底清空历史并按
-      公告指回工作日志（ADR-0019）；窗口不可知时不挂，由调用方按既有 fail-closed
-      语义处理，不猜默认窗口（R21）。
+    - 窗口已知时挂 ``WorkLog``（单回合内存日志）+ 压缩分流（自动原因零模型重置 /
+      手动原因原生在上下文压缩，ERR-02）+ ``ContextWindowGate``（取路由内最严窗口，
+      输入另预留 ``OUTPUT_RESERVE_TOKENS``）；窗口不可知时不挂，由调用方按既有
+      fail-closed 语义处理，不猜默认窗口（R21）。
     """
 
     capabilities: list[AbstractCapability[Any]] = [
         ConvertFiles(),
+        FileUnderstanding(model),
         *build_agent_resilience_capabilities(wrap_up_before_timeout=False),
     ]
     thinking_policy = resolve_leaf_thinking_policy(snapshot, scenario_id=scenario_id, connection_id=connection_id)
@@ -509,21 +592,104 @@ def _mode_tool_filter(mode: Mode, allowed_tool_names: frozenset[str]) -> Any:
 
 
 def _file_read_key(call: ToolCallPart) -> str | None:
-    """``DeduplicateFileReads`` 的文件键：同一次读取（工具 + 路径/句柄）只保留最新。
+    """``DeduplicateFileReads`` 的文件键：同一次读取（工具 + 参数）只保留最新。
 
-    只覆盖读文件/读工具结果族的参数键；无法识别即 ``None``（不去重，不猜测）。
+    覆盖内置只读业务工具（列表/资料切片/标的 PIT 三件套）与通用读文件/读工具
+    结果族；参数一律经 ``args.get`` 读取并校验类型，缺失或畸形返回 ``None``
+    （不去重、不猜测、不在压缩期抛 ``KeyError``）。
     """
 
-    if call.tool_name not in {"read_file", "read_tool_result", "grep_tool_result"}:
-        return None
     try:
         args = call.args_as_dict()
     except (TypeError, ValueError):
+        return None
+
+    if call.tool_name == "list_prepared_sources":
+        return "list_prepared_sources"
+
+    if call.tool_name == "read_prepared_source":
+        source_id = args.get("source_id")
+        if not isinstance(source_id, str) or not source_id:
+            return None
+        offset = args.get("offset", 0)
+        # 缺省 limit 必须与工具真实默认值一致：否则「同参不同键」会让去重漏命中。
+        limit = args.get("limit", DEFAULT_READ_CHARS)
+        if isinstance(offset, bool) or not isinstance(offset, int):
+            return None
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            return None
+        # 与工具真实切片归一化保持一致（builtin_read_tools._pick_body_slice）：
+        # start=max(0, offset)、size=min(max(1, limit), MAX_READ_CHARS)。
+        start = max(0, offset)
+        size = min(max(1, limit), MAX_READ_CHARS)
+        return f"read_prepared_source:{source_id}:{start}:{size}"
+
+    if call.tool_name in {"read_scoped_stock_overview", "read_scoped_financials", "read_scoped_news"}:
+        ts_code = args.get("ts_code")
+        as_of = args.get("as_of")
+        if not isinstance(ts_code, str) or not ts_code or not isinstance(as_of, str) or not as_of:
+            return None
+        return f"{call.tool_name}:{ts_code}:{as_of}"
+
+    if call.tool_name not in {"read_file", "read_tool_result", "grep_tool_result"}:
         return None
     key = args.get("path") or args.get("file_path") or args.get("handle")
     if not isinstance(key, str) or not key:
         return None
     return f"{call.tool_name}:{key}"
+
+
+@dataclass(kw_only=True)
+class MainTurnResetCompactionBridge(AbstractCapability[Any]):
+    """ADR-0019 主回合压缩分流（ERR-02）：自动压缩零模型重置，手动压缩交原生 ``InContextCompaction``。
+
+    ``compact_history`` 按能力序询问、首个非 ``None`` 结果生效，本桥因此必须排在
+    ``InContextCompaction`` 外层（:meth:`get_ordering`）：
+
+    - ``manual``（用户显式「整理上下文」，可带保留重点）：返回 ``None``，交给原生
+      ``InContextCompaction`` 以会话自身模型与热缓存前缀生成「摘要 + 逐字引用」，
+      不另建摘要模型、不脱离账本；
+    - 其余原因（``threshold`` / ``context_overflow`` / ``cache_expiry`` /
+      ``model_requested`` / ``model_switch``）：复用 ADR-0019 的 ``ResetCompaction``
+      语义（清空历史 + 指向同一 ``WorkLog`` 的公告），**零模型调用**；压后仍超窗由
+      ``ContextWindowGate`` 终审拒绝，不伪造已压缩。
+
+    框架契约要求 ``CompactionResult`` 携带自身 ``part`` 作为最新的压缩边界，故把
+    重置公告部件改写为 ``CompactionPart``；保留的用户轮次与尾部工具对原样保留。
+    无安全切点（未压缩）返回 ``None``，不伪造已压缩。
+    """
+
+    reset: ResetCompaction[Any]
+    id: str | None = "main_turn_reset_bridge"
+
+    def get_ordering(self) -> CapabilityOrdering:
+        # 先于 InContextCompaction 被询问：自动压缩不消耗模型调用，仅 manual 放行。
+        return CapabilityOrdering(wraps=[InContextCompaction])
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        if request.reason == "manual":
+            return None
+        compacted = await self.reset.compact(list(request.messages), ctx)
+        notice_index = next(
+            (
+                index
+                for index, message in enumerate(compacted)
+                if isinstance(message, ModelRequest)
+                and any(isinstance(part, ResetNoticePart) for part in message.parts)
+            ),
+            None,
+        )
+        if notice_index is None:
+            return None
+        message = compacted[notice_index]
+        assert isinstance(message, ModelRequest)  # 由上面的筛选保证
+        notice = next(part for part in message.parts if isinstance(part, ResetNoticePart))
+        boundary = CompactionPart(content=str(notice.content))
+        messages = list(compacted)
+        messages[notice_index] = replace(
+            message, parts=[boundary if part is notice else part for part in message.parts]
+        )
+        return CompactionResult(messages=messages, part=boundary, handler="main_turn_reset")
 
 
 def _summarizing_fallback_chain(
@@ -537,6 +703,10 @@ def _summarizing_fallback_chain(
     ``TieredCompaction`` 直接调用各 tier 的 ``compact`` 且只按 ``skip_on`` 跳过
     自身触发器异常；把摘要层显式包进 ``FallbackCompaction`` 后，摘要抛出模型类
     异常即按链降级到滑窗，不再让整轮研究因摘要失败而炸毁（C-3.1）。
+
+    ``fallback_on`` 必须显式包含 ``UsageLimitExceeded``：2.80.0 起摘要请求提前
+    计入 ``WrapUpAtLimits``，预算将尽时摘要没有请求额度可用而抛该异常，官方
+    默认三元组不含它，会让压缩把整叶炸毁（ERR-07）。
     """
 
     return FallbackCompaction(
@@ -545,7 +715,8 @@ def _summarizing_fallback_chain(
                 model=None, max_tokens=target_tokens, keep_messages=summary_keep_messages, **summary_kwargs
             ),
             SlidingWindowCompaction(receipts=True),
-        ]
+        ],
+        fallback_on=(ModelAPIError, FallbackExceptionGroup, UnexpectedModelBehavior, UsageLimitExceeded),
     )
 
 
@@ -565,9 +736,11 @@ def build_compaction_capabilities(
     列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
     ``mode`` 表达，避免两处内联装配漂移。
 
-    - ``main_turn``（ADR-0019）：``TieredCompaction([ClearToolResults(),
-      SlidingWindowCompaction(receipts=True), ResetCompaction(work_log,
-      keep_messages=2)])``——不挂摘要层，也不挂 ``OverflowCompactionBridge``；
+    - ``main_turn``（ADR-0019）：``MainTurnResetCompactionBridge``（自动压缩零模型
+      重置）+ 原生 ``InContextCompaction``（仅手动压缩，会话自身模型 + 热缓存前缀，
+      ERR-02）+ ``TieredCompaction([ClearToolResults(), SlidingWindowCompaction(receipts=True),
+      ResetCompaction(work_log, keep_messages=2)])``——不挂摘要模型层，也不挂
+      ``OverflowCompactionBridge``；
     - ``leaf``（C-3.1）：``TieredCompaction([DeduplicateFileReads,
       ClearToolResults, FallbackCompaction([SummarizingCompaction,
       SlidingWindowCompaction])])`` + ``ClampOversizedMessages`` +
@@ -583,7 +756,12 @@ def build_compaction_capabilities(
     if mode == "main_turn":
         if not isinstance(work_log, WorkLog):
             raise ValueError("main_turn compaction requires a WorkLog")
+        reset = ResetCompaction(work_log, keep_messages=2)
         return (
+            # 自动压缩（threshold/context_overflow 等）零模型重置；仅 manual 放行给
+            # InContextCompaction，由 get_ordering 的 wraps 约束保证询问顺序。
+            MainTurnResetCompactionBridge(reset=reset),
+            InContextCompaction(),
             TieredCompaction(
                 [
                     ClearToolResults(),
@@ -624,6 +802,10 @@ def build_compaction_capabilities(
             ),
             ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
             CompactOnRequest(chain()),
+            # ERR-05/ERR-02：manual/threshold 等自动原因优先用会话自身模型读热缓存前缀
+            # 生成「摘要 + 逐字引用」；context_overflow 由 InContextCompaction 显式放行，
+            # 落到末尾 OverflowCompactionBridge 的摘要兜底。
+            InContextCompaction(),
             OverflowCompactionBridge(
                 keep_tokens=max(target_tokens // 8, 1),
                 keep_messages=summary_keep_messages,
@@ -649,6 +831,7 @@ def build_leaf_request_capabilities(
     summary_instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
     thinking_policy: Mapping[str, Any] | None = None,
     tool_budget_total: int | None = None,
+    wrap_up_timeout_margin: float = 0.0,
 ) -> tuple[AbstractCapability[Any], ...]:
     """叶请求能力按 pyproject.toml 锁定版本的真实钩子序装配（S3；不造包装类）。
 
@@ -686,7 +869,9 @@ def build_leaf_request_capabilities(
         PruneToolResults(),
         _build_tool_output_limits(),
         ConvertFiles(),
-        *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total),
+        *build_agent_resilience_capabilities(
+            tool_budget_total=tool_budget_total, wrap_up_timeout_margin=wrap_up_timeout_margin
+        ),
     ]
     if thinking_policy is not None:
         capabilities.append(

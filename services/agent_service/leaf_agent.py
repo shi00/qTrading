@@ -65,7 +65,11 @@ from core.agent_types import (
 )
 from core.model_management_types import ModelTurnProtocolError
 from services.agent_service.builtin_read_tools import BuiltinReadScope, build_builtin_read_tools
-from services.agent_service.capability_wiring import build_leaf_request_capabilities, resolve_leaf_thinking_policy
+from services.agent_service.capability_wiring import (
+    build_leaf_request_capabilities,
+    resolve_leaf_thinking_policy,
+    resolve_prompt_cache_settings,
+)
 from services.agent_service.skills import ManagedSkillStore, SkillManifest, SkillVersionRef
 from services.agent_service.guardrail_wiring import build_leaf_guardrails
 from services.agent_service.leaf_output import LeafResearchReport, build_leaf_output_type, goal_coverage_for
@@ -193,6 +197,9 @@ LEAF_WRAPPED_UP_BY_LIMIT: Final[str] = "leaf_wrapped_up_by_limit"
 
 #: 叶内澄清等待上限（秒）：与叶剩余期限取小，避免追问吃光整轮预算。
 LEAF_ASK_USER_MAX_TIMEOUT_SECONDS: Final[float] = 300.0
+#: 预算收尾的时间余量：绑定剩余期限的 10%，封顶 15 秒（给 partial 抢救留窗口）。
+LEAF_WRAP_UP_MARGIN_RATIO: Final[float] = 0.1
+LEAF_WRAP_UP_MARGIN_MAX_SECONDS: Final[float] = 15.0
 #: 叶内澄清的影响说明（人答侧展示的固定业务语义，不含内部身份）。
 LEAF_QUESTION_IMPACT: Final[str] = (
     "叶研究在运行中需要用户澄清；答复将决定该叶的后续研究范围与产出，不改变其他已保存成果或其他叶的已冻结结论。"
@@ -228,6 +235,8 @@ class LeafStreamEvent:
     tool_name: str | None = None
     #: 压缩事件：原因码 + 压缩前/后消息数（缺失为 None，不填 0 冒充已知）。
     compaction_reason: str | None = None
+    #: 压缩处理器名（仅 ``compaction_end`` 有值）。
+    compaction_handler: str | None = None
     messages_before: int | None = None
     messages_after: int | None = None
     tokens_before: int | None = None
@@ -832,10 +841,25 @@ def _leaf_usage_limits() -> UsageLimits:
     """
 
     return UsageLimits(
-        request_limit=MAX_TOOL_ROUNDS + 2,
+        request_limit=MAX_TOOL_ROUNDS + 4,
         tool_calls_limit=MAX_TOOL_ROUNDS,
         cost_limit=research_cost_limit_usd(),
     )
+
+
+def _leaf_wrap_up_timeout_margin(binding: LeafModelBinding) -> float:
+    """收尾余量：绑定剩余期限的 10%，封顶 15s；期限不可核验/已耗尽取 0（不提前收尾）。
+
+    2.80.0 起 ``WrapUpAtLimits`` 的摘要与收尾请求提前计入预算，收尾余量须按真实
+    期限给出，避免在 ``agent.run(timeout=...)`` 触发前抢救 partial 成果的时间被
+    摘要请求吃光（ERR-11e）。
+    """
+
+    try:
+        remaining = require_leaf_turn_timeout(binding)
+    except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError):
+        return 0.0
+    return min(LEAF_WRAP_UP_MARGIN_MAX_SECONDS, remaining * LEAF_WRAP_UP_MARGIN_RATIO)
 
 
 def _authorized_connection_id(binding: LeafModelBinding) -> str | None:
@@ -876,6 +900,7 @@ def _event_stream_handler(
                 text_delta=event.text_delta,
                 tool_name=event.tool_name,
                 compaction_reason=event.compaction_reason,
+                compaction_handler=event.compaction_handler,
                 messages_before=event.messages_before,
                 messages_after=event.messages_after,
                 tokens_before=event.tokens_before,
@@ -1270,6 +1295,7 @@ async def run_leaf_agent(
             connection_id=_authorized_connection_id(binding),
         ),
         tool_budget_total=MAX_TOOL_ROUNDS,
+        wrap_up_timeout_margin=_leaf_wrap_up_timeout_margin(binding),
     )
     if deferred_loading:
         # 延迟工具必须能被发现：中英混合检索函数替换默认 keywords_search。
@@ -1359,10 +1385,19 @@ async def run_leaf_agent(
     )
     capabilities = (*capabilities, verifier.guardrail())
 
-    def _turn_model_settings() -> dict[str, Any]:
-        """本回合设置：桥层期限与 SDK 运行期限同取绑定冻结期限的剩余秒数。"""
+    base_model_settings = resolve_prompt_cache_settings(
+        binding.snapshot,
+        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+        connection_id=_authorized_connection_id(binding),
+    )
 
-        return {"timeout": require_leaf_turn_timeout(binding)}
+    def _turn_model_settings() -> dict[str, Any]:
+        """本回合设置：提示缓存默认开启（ERR-05），期限同取绑定冻结剩余秒数。"""
+
+        return {
+            **base_model_settings,
+            "timeout": require_leaf_turn_timeout(binding),
+        }
 
     event_stream_handler = (
         _event_stream_handler(
@@ -1387,6 +1422,8 @@ async def run_leaf_agent(
             instructions=_leaf_instructions(context, role_prompt),
             tools=tools,
             capabilities=capabilities,
+            # 多股并行读库时限制并发，避免打满本地内置 PG 异步连接池/拖卡桌面 UI。
+            max_tool_concurrency=4,
         )
         settings = _turn_model_settings()
         return await agent.run(

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
@@ -31,7 +31,11 @@ from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
 from pydantic_ai.models.test import TestModel
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
-from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
+from core.prompt_base import (
+    RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
+    RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    RESEARCH_SUMMARY_PROMPT_DEFAULT,
+)
 from services.agent_service.capabilities import (
     ContextWindowGate,
     OverflowCompactionBridge,
@@ -124,6 +128,20 @@ def test_summarizing_compaction_freezes_parameters() -> None:
     assert capability.tool_return_max_chars is None
     assert capability.incremental is True
     assert capability.preserve_first_user_message is True
+    # 摘要输出上限：max_tokens // 4（100 → 25），并注入投研增量合并指令。
+    assert capability.max_summary_tokens == 25
+    assert capability.incremental_instruction == RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION
+
+
+def test_summarizing_compaction_caps_summary_tokens_at_4096() -> None:
+    capability = build_summarizing_compaction(max_tokens=1_000_000, keep_messages=2)
+
+    assert capability.max_summary_tokens == 4096
+
+
+def test_summarizing_compaction_rejects_invalid_summary_budget() -> None:
+    with pytest.raises(ValueError, match="max_summary_tokens"):
+        build_summarizing_compaction(max_tokens=100, keep_messages=2, max_summary_tokens=0)
 
 
 def test_summarizing_compaction_uses_project_summary_assets() -> None:
@@ -731,5 +749,23 @@ async def test_bridge_returns_none_when_summary_refused(monkeypatch: pytest.Monk
         raise UnexpectedModelBehavior("summary too large")
 
     monkeypatch.setattr(capabilities.SummarizingCompaction, "compact", _refuse)
+
+    assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None
+
+
+@pytest.mark.asyncio
+async def test_bridge_returns_none_when_usage_limit_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ERR-07：预算已尽（``UsageLimitExceeded``）不炸毁整叶，放弃本次压缩。"""
+
+    import services.agent_service.capabilities as capabilities
+
+    bridge = OverflowCompactionBridge(keep_tokens=4, keep_messages=1)
+    ctx = SimpleNamespace(model=TestModel())
+    request = SimpleNamespace(messages=_messages(10, text="history"))
+
+    async def _exhausted(*_args: Any, **_kwargs: Any) -> Any:
+        raise UsageLimitExceeded("request limit reached")
+
+    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact", _exhausted)
 
     assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None

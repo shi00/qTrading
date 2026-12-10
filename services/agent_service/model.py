@@ -74,7 +74,6 @@ from core.model_management_types import (
 )
 from pydantic_ai import UnexpectedModelBehavior
 from pydantic_ai.exceptions import ModelAPIError, ModelContextWindowExceededError, ModelFeatureUnsupportedError
-from pydantic_ai.framing import wrap
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -92,9 +91,9 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse
+from pydantic_ai.models import Model, ModelRequestParameters, StreamedResponse, sendable_request_parts
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
@@ -436,10 +435,15 @@ def _map_request_parts(message: ModelRequest, path: str) -> tuple[list[str], lis
                     raise ModelTurnProtocolError("unknown_part", f"{part_path}.compaction.provider_details")
                 if not isinstance(content, str) or not content:
                     raise ModelTurnProtocolError("invalid_field", f"{part_path}.compaction.content")
+                # ERR-09：改用框架公开 ``sendable_request_parts`` 的 provenance 渲染，
+                # 与内置适配器完全同口径（不再手写私有 ``wrap``）。
+                rendered = sendable_request_parts([part])
+                if len(rendered) != 1 or not isinstance(rendered[0], UserPromptPart):
+                    raise ModelTurnProtocolError("unknown_part", f"{part_path}.compaction.rendered")
                 messages.append(
                     ChatMessage(
                         role="user",
-                        content_parts=(TextContentPart(text=wrap("conversation_summary", content)),),
+                        content_parts=_user_prompt_content_parts(rendered[0].content, part_path),
                     )
                 )
             case _:
@@ -529,20 +533,26 @@ _PROJECTED_SETTING_KEYS: Final[frozenset[str]] = frozenset({"tool_choice", "cach
 
 def _project_settings(
     model_settings: Mapping[str, Any],
-) -> tuple[dict[str, Any], str | None, Mapping[str, Any] | None, Mapping[str, Any] | None]:
+) -> tuple[dict[str, Any], str | ToolOrOutput | list[str] | None, Mapping[str, Any] | None, Mapping[str, Any] | None]:
     """``ModelSettings`` → (frozen_params, tool_choice, cache_policy, thinking_policy)。
 
     ``tool_choice`` / ``cache`` / ``thinking`` / ``thinking_summary`` 是 SDK
     能力写入的**一等控制项**：原样混入 ``frozen_params`` 会在
     ``drop_params=False`` 下被供应商判为非法外参，因此在此投影为独立字段，
     由出站适配器按供应商能力转译或忽略（§3.1-2）。未知键仍原样保留（不裁剪）。
+
+    ``tool_choice`` 保持 SDK 原始形态（字符串 / ``ToolOrOutput`` / 工具名列表），
+    由 :func:`build_chat_turn_request` 结合本次请求的工具集解析——本函数不知道
+    工具集，不能在这里丢弃或放行未知工具名。
     """
     frozen: dict[str, Any] = {
         key: value for key, value in model_settings.items() if key != "timeout" and key not in _PROJECTED_SETTING_KEYS
     }
 
     tool_choice = model_settings.get("tool_choice")
-    if tool_choice is not None and not isinstance(tool_choice, str):
+    if tool_choice is not None and not isinstance(tool_choice, str | ToolOrOutput | list):
+        raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
+    if isinstance(tool_choice, list) and any(not isinstance(name, str) for name in tool_choice):
         raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
 
     cache_setting = model_settings.get("cache")
@@ -642,6 +652,9 @@ def build_chat_turn_request(
     # Agent(instructions=...) 与动态部分保序）；无独立 instructions 字段（§6.3
     # SystemPromptPart/instructions 保序由 messages 内 SystemPromptPart +
     # instruction_parts 共同承载）
+    # ERR-05：静态部分先快照（能力动态 part 如 RemainingBudgetPart 逐轮变化，
+    # 不得进入提示缓存键）。
+    cache_static_instructions = tuple(instructions)
     for part in model_request_parameters.instruction_parts or []:
         instructions.append(part.content)
 
@@ -655,19 +668,58 @@ def build_chat_turn_request(
     )
     output_object = model_request_parameters.output_object
     frozen_params, tool_choice, cache_policy, thinking_policy = _project_settings(model_settings)
+    if isinstance(tool_choice, ToolOrOutput):
+        # 2.80 ``WrapUpAtLimits`` 收尾轮在存在 output_tools 时下发的是
+        # ``ToolOrOutput(function_tools=[...])``（限制函数工具、保留全部输出工具），
+        # 不是字符串 "none"。按框架 ``resolve_tool_choice`` 语义解析：
+        # 允许直接文本/图片输出 → ``('auto', tools)``（不下发 tool_choice）；
+        # 否则（典型 ``ToolOutput``，``allow_text_output=False``）→ ``('required', tools)``，
+        # 必须调用其中之一。若降级为 auto，模型回纯文本会被判无效输出而重试，
+        # 额度耗尽时重试抛 ``UsageLimitExceeded``，partial 抢救仍失败（ERR-01）。
+        allowed_tool_names = set(tool_choice.function_tools)
+        unknown_tool_names = allowed_tool_names - {tool.name for tool in function_tools}
+        if unknown_tool_names:
+            # 未知工具名不得静默丢弃（把「限制」伪装成「无限制」，R21）。
+            raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
+        effective_tools = (*(tool for tool in function_tools if tool.name in allowed_tool_names), *output_tools)
+        allow_direct_output = bool(
+            model_request_parameters.allow_text_output or model_request_parameters.allow_image_output
+        )
+        if allow_direct_output:
+            effective_tool_choice = None
+        elif effective_tools:
+            effective_tool_choice = "required"
+        else:
+            # 不允许直接输出又无任何可用工具：协议无法满足，显式拒绝（不空缺省）。
+            raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
+    elif isinstance(tool_choice, list):
+        # 强制指定工具集合（必须调用其中之一）无法在本网关的字符串 tool_choice 上一对一
+        # 表达；明确拒绝而非静默弱化为 auto（R21）。
+        raise ModelTurnProtocolError("invalid_field", "$.settings.tool_choice")
+    # WrapUpAtLimits 收尾轮会下发 tool_choice="none"：若使用 ToolOutput，必须移除
+    # 普通 function_tools、仅保留 output_tools，且不得把 "none" 发往供应商，否则
+    # 模型被协议禁止调用 submit_research_report，partial 抢救路径必然失败。
+    # 无 output_tools 时维持原语义（普通工具收尾仍禁用工具调用）。
+    elif tool_choice == "none" and output_tools:
+        effective_tools = output_tools
+        effective_tool_choice = None
+    else:
+        effective_tools = (*function_tools, *output_tools)
+        effective_tool_choice = tool_choice
     request = ChatTurnRequest(
         model_call_id=model_call_id,
         messages=tuple(chat_messages),
         instructions=tuple(instructions),
-        tools=(*function_tools, *output_tools),
+        tools=effective_tools,
         output_schema=output_object.json_schema if output_object is not None else None,
         frozen_params=frozen_params,
         max_output_tokens=model_settings.get("max_tokens"),
         deadline=_deadline_from_settings(model_settings, default_timeout=default_timeout),
         output_mode=cast("ChatOutputMode", output_mode),
-        tool_choice=tool_choice,
+        tool_choice=effective_tool_choice,
         cache_policy=cache_policy,
         thinking_policy=thinking_policy,
+        cache_static_instructions=cache_static_instructions,
     )
     request.ensure_valid()
     return request
@@ -1213,16 +1265,19 @@ class GatewayModel(Model):
         model_request_parameters: ModelRequestParameters,
         run_context: Any = None,
     ) -> ModelResponse:
-        """完整模型回合（非流）：一次投影 + execute_chat_turn + 一次转出。"""
-        resolved_settings, params = self.prepare_request(model_settings, model_request_parameters)
-        prepared = self.prepare_messages(messages, params)
+        """完整模型回合（非流）：一次投影 + execute_chat_turn + 一次转出。
+
+        ERR-09：框架 ``_prepare_attempt`` 已在派发前执行 ``prepare_request`` /
+        ``prepare_messages``；本桥**直接消费**已预处理载荷，不再二次变换
+        （重复预处理会与框架单次口径分叉）。
+        """
         request = build_chat_turn_request(
-            prepared,
-            resolved_settings or {},
-            params,
+            messages,
+            model_settings or {},
+            model_request_parameters,
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
-            default_timeout=self._default_timeout_for(resolved_settings),
+            default_timeout=self._default_timeout_for(model_settings),
         )
         outcome = await self._executor.execute_chat_turn(request, self._snapshot, binding=self._binding, on_event=None)
         return self._response_from_outcome(outcome)
@@ -1239,22 +1294,23 @@ class GatewayModel(Model):
 
         生产任务拥有 ``execute_chat_turn`` 至结算；有界通道背压（SQ-02）；
         消费退出 / 取消兜底 join（CancelledError 继续传播，R2）。
+
+        ERR-09：同 :meth:`request`，直接消费框架已预处理载荷，不重复
+        ``prepare_request`` / ``prepare_messages``。
         """
-        resolved_settings, params = self.prepare_request(model_settings, model_request_parameters)
-        prepared = self.prepare_messages(messages, params)
         request = build_chat_turn_request(
-            prepared,
-            resolved_settings or {},
-            params,
+            messages,
+            model_settings or {},
+            model_request_parameters,
             tool_schema_version=self._tool_schema_version,
             model_call_id=self._next_model_call_id(),
-            default_timeout=self._default_timeout_for(resolved_settings),
+            default_timeout=self._default_timeout_for(model_settings),
         )
         channel = _TurnChannel()
         streamed = GatewayStreamedResponse(
             channel=channel,
             model_call_id=request.model_call_id,
-            model_request_parameters=params,
+            model_request_parameters=model_request_parameters,
             deadline=request.deadline,
         )
         producer = asyncio.create_task(self._run_turn(request, streamed))

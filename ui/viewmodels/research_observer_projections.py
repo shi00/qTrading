@@ -297,13 +297,30 @@ class SessionOriginView:
 
 @dataclass(frozen=True)
 class LoadedArtifactBody:
-    """按需读取的成果正文（``body_available=False`` 时保留服务端不可用原因）。"""
+    """按需读取的成果正文（``body_available=False`` 时保留服务端不可用原因）。
+
+    ``object_row_count`` / ``object_column_keys`` 来自保存载荷 ``output.object_rows``：
+    仅当存在横评行时自定义列导出入口可见（缺失为 0/空，不伪造数据）。
+    """
 
     key: str
     body_text: str | None
     body_available: bool
     unavailable_reason: str | None
     truncated: bool
+    object_row_count: int = 0
+    object_column_keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CustomTableExportView:
+    """自定义列横评导出结果投影（同步文件已发布的事实，不含路径外信息）。"""
+
+    target_path: str
+    row_count: int
+    column_count: int
+    byte_count: int
+    digest: str
 
 
 @dataclass(frozen=True)
@@ -827,6 +844,33 @@ def _artifact_key(artifact_id: str, artifact_version: int) -> str:
     """成果选择键（与 ``LoadedArtifactBody.key`` 同构）。"""
 
     return f"{artifact_id}:{artifact_version}"
+
+
+def object_rows_meta(payload: object) -> tuple[int, tuple[str, ...]]:
+    """从成果保存载荷 ``output.object_rows`` 投影（行数, 列键）；缺失即 ``(0, ())``。
+
+    只做只读投影，不推断、不补列：列键按首次出现顺序收集，供自定义列导出入口
+    展示与默认列集合（R21：缺失为 0/空，不伪造数据）。
+    """
+
+    if not isinstance(payload, Mapping):
+        return 0, ()
+    output = payload.get("output")
+    if not isinstance(output, Mapping):
+        return 0, ()
+    rows = output.get("object_rows")
+    if not isinstance(rows, list):
+        return 0, ()
+    keys: list[str] = []
+    valid_rows = 0
+    for row in rows:
+        if not isinstance(row, Mapping):
+            continue
+        valid_rows += 1
+        for key in row:
+            if isinstance(key, str) and key and key not in keys:
+                keys.append(key)
+    return valid_rows, tuple(keys)
 
 
 def _artifact_export_block_key(artifact_key: str, format_name: str, target_path: str) -> str:

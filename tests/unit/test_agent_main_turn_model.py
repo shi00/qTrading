@@ -460,6 +460,7 @@ def test_build_agent_constructs_native_agent_for_both_modes() -> None:
 
     discuss = _build_agent(TestModel(), request=_request(), plan_store=None, read_tools=None)
     assert isinstance(discuss, Agent)
+    assert getattr(discuss, "_max_tool_concurrency", None) == 4
     assert "AskUser" in _capability_names(discuss)
     plan = _build_agent(
         TestModel(),
@@ -468,6 +469,7 @@ def test_build_agent_constructs_native_agent_for_both_modes() -> None:
         read_tools=None,  # type: ignore[arg-type]
     )
     assert isinstance(plan, Agent)
+    assert getattr(plan, "_max_tool_concurrency", None) == 4
     assert {"AskUser", "Planning"} <= set(_capability_names(plan))
 
 
@@ -621,6 +623,9 @@ _MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
         "Thinking",
         "ToolGuardrail",
         "OutputGuardrail",
+        "FileUnderstanding",
+        "MainTurnResetCompactionBridge",
+        "InContextCompaction",
         "TieredCompaction",
         "ContextWindowGate",
     }
@@ -628,10 +633,12 @@ _MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
 
 
 def _main_turn_capabilities() -> tuple[Any, ...]:
+    from pydantic_ai.models.test import TestModel
+
     from services.agent_service.capability_wiring import build_main_turn_capabilities
     from services.agent_service.leaf_runtime import AGENT_RESEARCH_SCENARIO_ID
 
-    return build_main_turn_capabilities(_Route.snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID)
+    return build_main_turn_capabilities(_Route.snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID, model=TestModel())
 
 
 def test_main_turn_capabilities_cover_full_stack() -> None:
@@ -674,6 +681,13 @@ async def test_governed_turn_wires_deadline_to_model_and_invoker() -> None:
     assert {
         type(capability).__name__ for capability in invoker.calls[0]["base_capabilities"]
     } >= _MAIN_TURN_CAPABILITY_NAMES
+    # ERR-11a：能力栈在模型之后构建，FileUnderstanding 拿到的是同一个已绑定模型。
+    from pydantic_ai.capabilities import FileUnderstanding
+
+    understanding = next(
+        capability for capability in invoker.calls[0]["base_capabilities"] if isinstance(capability, FileUnderstanding)
+    )
+    assert understanding.fallback_subagent_model is invoker.calls[0]["model"]
 
 
 def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -707,6 +721,43 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
     assert usage_limits.tool_calls_limit == 20
     assert model_settings == {"timeout": timeout}
     assert timeout is not None and 0 < timeout <= 30
+
+
+def test_invoke_agent_carries_cache_setting_without_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """ERR-05：缓存开关在无期限时同样生效（不得只在 `deadline is not None` 块内构造）。"""
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: list[dict[str, Any] | None] = []
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.append(kwargs.get("model_settings"))
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    assert (
+        asyncio.run(main_turn_model._invoke_agent(object(), request=_request(), base_model_settings={"cache": True}))
+        == "回答"
+    )
+    assert captured == [{"cache": True}]
+
+
+def test_invoke_agent_without_cache_setting_omits_model_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未注入基础设置且无期限 ⇒ 不传 model_settings（不为缺少事实伪造空配置）。"""
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: list[dict[str, Any] | None] = []
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.append(kwargs.get("model_settings"))
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    asyncio.run(main_turn_model._invoke_agent(object(), request=_request()))
+    assert captured == [None]
 
 
 def test_invoke_agent_rejects_plan_truncated_by_timeout(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -77,18 +77,29 @@ hiddenimports = [
     "apscheduler.triggers.cron",
     "apscheduler.triggers.interval",
     "llama_cpp",
-    # Agent 运行时栈（pydantic-ai 2.79.0 / harness 0.79.0）：harness 的
+    # Agent 运行时栈（版本以 pyproject.toml 锁定为准）：harness 的
     # ``_LAZY_EXPORTS`` 与各能力子包按需动态导入，PyInstaller 静态分析无法发现。
     "pydantic_ai",
     "pydantic_ai.models",
     "pydantic_ai.messages",
     "pydantic_ai.profiles",
     "pydantic_ai.usage",
+    "pydantic_ai.exceptions",
+    "pydantic_ai.workspaces",
+    "pydantic_ai.conversation",
+    "pydantic_ai.conversation_store",
     "pydantic_ai_harness",
     "pydantic_ai_harness.compaction",
     "pydantic_ai_harness.planning",
     "pydantic_ai_harness.skills",
     "pydantic_ai_harness.repair_tool_arguments",
+    # 会话历史/工作日志/媒体（conversation_store_adapter 函数级延迟导入链）。
+    "pydantic_ai_harness.work_log",
+    "pydantic_ai_harness.conversation_store",
+    "pydantic_ai_harness.media",
+    # 缓存击穿告警与自适应推理（能力栈挂载时按需导入）。
+    "pydantic_ai_harness.warn_on_cache_busts",
+    "pydantic_ai_harness.adaptive_reasoning",
     # PR-3 原生能力包（C1–C8）：按需导入的能力子包，静态分析无法发现。
     "pydantic_ai_harness.ask_user",
     "pydantic_ai_harness.advisor",
@@ -109,7 +120,7 @@ hiddenimports = [
     "pydantic_ai_harness.memory._postgres",
     "pydantic_ai_harness.conversation_search",
     "pydantic_ai_harness.step_persistence",
-    # ConvertFiles（2.79.0 图片转码）：原生能力按需导入，静态分析无法发现；
+    # ConvertFiles（图片转码）：原生能力按需导入，静态分析无法发现；
     # pillow-heif 随 harness[convert-files] extra 安装，承载 HEIC/AVIF 解码。
     "pydantic_ai_harness.convert_files",
     "pillow_heif",

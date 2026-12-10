@@ -78,6 +78,10 @@ class TestOutputGuardrail:
     def _guard(self) -> Any:
         return cast(Any, build_output_guardrail().guard)
 
+    def test_has_stable_id(self) -> None:
+        # ERR-11d：与工具参数守卫同为具名护栏，便于观测/去重与错误定位。
+        assert build_output_guardrail().id == "c7_output_sanitize"
+
     def test_replaces_invisible_characters(self) -> None:
         result = cast(GuardrailResult, self._guard()(f"结论{_ZWSP}正常"))
 

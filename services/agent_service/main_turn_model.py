@@ -25,7 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import Any, Final, Protocol
 
@@ -37,7 +37,7 @@ from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 
 from core.agent_types import AgentErrorCode, AgentServiceError, LeafQuestionSpec, Mode, stable_id
 from services.agent_service.builtin_read_tools import BuiltinReadScope
-from services.agent_service.capability_wiring import build_main_turn_capabilities
+from services.agent_service.capability_wiring import build_main_turn_capabilities, resolve_prompt_cache_settings
 
 #: 主回合模型请求上限（对齐旧 ``ExecutionLoop`` 的 24 回合上限）。
 MAIN_TURN_MAX_REQUESTS: Final[int] = 24
@@ -207,6 +207,8 @@ def _build_agent(
         instructions=instructions,
         tools=tools,
         capabilities=capabilities,
+        # 与叶同口径的工具并发上限：防并行读库打满本地 PG 连接池/拖卡 UI。
+        max_tool_concurrency=4,
     )
 
 
@@ -249,6 +251,7 @@ async def _invoke_agent(
     unattended: bool = False,
     base_capabilities: Sequence[Any] | None = None,
     deadline: float | None = None,
+    base_model_settings: Mapping[str, Any] | None = None,
     extra_capabilities: Sequence[Any] | None = None,
     on_event: StreamEventHandler | None = None,
     conversation_out: list[Conversation] | None = None,
@@ -285,11 +288,16 @@ async def _invoke_agent(
         run_kwargs["conversation"] = request.conversation
     else:
         run_kwargs["message_history"] = list(request.history_messages)
+    # ERR-05：提示缓存基础设置无条件成形（默认 {"cache": True}），期限剩余秒数
+    # 只追加同一 dict——不得把缓存开关放进 `if deadline is not None:` 条件块内。
+    model_settings: dict[str, Any] = dict(base_model_settings or {})
     if deadline is not None:
         # 桥层 model_settings 与 SDK 运行期限同取冻结绝对期限的剩余秒数（§3.1-1）。
         timeout = _remaining_turn_timeout(deadline, request.identity.execution_id)
-        run_kwargs["model_settings"] = {"timeout": timeout}
+        model_settings["timeout"] = timeout
         run_kwargs["timeout"] = timeout
+    if model_settings:
+        run_kwargs["model_settings"] = model_settings
     if on_event is not None:
         # 显式 event_stream_handler 驱动 SDK 走 request_stream（F-02）：主回合
         # 增量文本/工具/压缩事件实时透出；未订阅时保持原非流式路径不变。
@@ -433,11 +441,6 @@ async def run_governed_turn(
             identity.execution_id,
         )
     deadline = _turn_deadline(route.total_timeout_seconds, identity.execution_id)
-    base_capabilities = build_main_turn_capabilities(
-        route.snapshot,
-        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
-        connection_id=effective_connection_id,
-    )
     binding: dict[str, Any] = {
         "scenario_id": AGENT_RESEARCH_SCENARIO_ID,
         "task_id": identity.node_id,
@@ -457,6 +460,14 @@ async def run_governed_turn(
         # 原生内部子请求（摘要压缩等）不带 timeout 时共享同一冻结绝对期限的剩余秒数。
         default_timeout_provider=lambda: _remaining_turn_timeout(deadline, identity.execution_id),
     )
+    # ERR-11a：能力栈依赖已绑定模型（FileUnderstanding 需按模型 Profile 展开附件），
+    # 必须先建模型再建能力栈，不能拿不到模型就静默跳过。
+    base_capabilities = build_main_turn_capabilities(
+        route.snapshot,
+        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+        model=model,
+        connection_id=effective_connection_id,
+    )
     conversation_out: list[Conversation] = []
     try:
         invoke_kwargs: dict[str, Any] = {
@@ -466,6 +477,12 @@ async def run_governed_turn(
             "unattended": unattended,
             "base_capabilities": base_capabilities,
             "deadline": deadline,
+            # ERR-05：缓存开关由连接证据决定（默认开启，连接级显式关闭时为 {}）。
+            "base_model_settings": resolve_prompt_cache_settings(
+                route.snapshot,
+                scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+                connection_id=effective_connection_id,
+            ),
         }
         if extra_capabilities:
             # 仅在确有额外能力时透传，保持既有 invoke_agent 替身签名兼容。

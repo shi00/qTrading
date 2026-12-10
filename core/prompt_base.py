@@ -365,6 +365,15 @@ RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT = (
     "必须保留继续任务所需的全部事实，不要复述已完成动作。"
 )
 
+# 增量合并指令（2.80.0 ``SummarizingCompaction(incremental_instruction=...)``）：
+# 约束投研事实在多次摘要合并中不失真（ts_code / 单位 / 时点 / 来源 / 缺失项）。
+RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION = (
+    "合并既有摘要与新增对话时，必须原样保留投研事实：每只股票的 ts_code；"
+    "数值连同其单位与时点（as_of）一起保留，不得换算或改写口径；"
+    "引用资料保留 source_id / 来源标识；缺失或未知项明确标注「缺失」，"
+    "不得补零、填充默认值或凭推算补齐。"
+)
+
 
 def _clean_rules(text: str | None) -> str:
     """Strip ``_UNIVERSAL_RULES`` and the trailing ``【输出格式】`` block from ``text``.

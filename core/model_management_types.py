@@ -776,6 +776,10 @@ class ChatTurnRequest:
     ``Caching`` 的 ``cache``、``Thinking`` 的 ``thinking``/``thinking_summary``）
     不得混入 ``frozen_params`` 原样外发（``drop_params=False`` 下会被供应商判为
     非法外参）；桥层把它们投影到本组字段，出站适配器再按供应商能力转译或忽略。
+
+    ``cache_static_instructions`` 为 ``instructions`` 中**静态**部分（Agent
+    ``instructions`` / 系统提示），不含 ``ReportRemainingBudget`` 等逐轮变化的
+    能力 instruction part；仅用于提示缓存键，避免动态注入把键逐轮改变（ERR-05）。
     """
 
     model_call_id: str
@@ -792,10 +796,13 @@ class ChatTurnRequest:
     tool_choice: str | None = None
     cache_policy: Mapping[str, Any] | None = None
     thinking_policy: Mapping[str, Any] | None = None
+    cache_static_instructions: tuple[str, ...] = ()
 
     def ensure_valid(self) -> None:
         if not self.model_call_id:
             raise _invalid("invalid_field", "$.model_call_id")
+        if any(not isinstance(text, str) or not text for text in self.cache_static_instructions):
+            raise _invalid("invalid_field", "$.cache_static_instructions")
         if self.output_mode not in CHAT_OUTPUT_MODES:
             raise _invalid("invalid_field", "$.output_mode")
         if self.tool_choice is not None and self.tool_choice not in CHAT_TOOL_CHOICES:

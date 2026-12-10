@@ -632,6 +632,129 @@ def build_artifact_export_panels(state: ResearchObserverState) -> list[ft.Contro
     return rows
 
 
+def _single_selected_loaded_body(state: ResearchObserverState) -> LoadedArtifactBody | None:
+    """恰好选中一个成果且已载入正文时返回该正文（无对象行由调用方判定）。"""
+
+    if len(state.artifact_selected_keys) != 1:
+        return None
+    key = next(iter(state.artifact_selected_keys))
+    artifact_id, separator, version_text = key.partition(":")
+    if not separator:
+        return None
+    try:
+        version = int(version_text)
+    except ValueError:
+        return None
+    return state.artifact_body_for(artifact_id, version)
+
+
+def build_custom_table_panel(
+    state: ResearchObserverState,
+    *,
+    on_request: Callable[[], Awaitable[None]],
+    on_confirm: Callable[[], Awaitable[None]],
+    on_cancel: Callable[[], None],
+) -> ft.Control | None:
+    """自定义列横评导出入口（ADR-0021 Phase 2B）：仅当所选成果含 object_rows 时可见。"""
+
+    loaded = _single_selected_loaded_body(state)
+    if loaded is None or loaded.object_row_count <= 0 or not loaded.object_column_keys:
+        return None
+    rows: list[ft.Control] = [
+        section_title("agent_research_custom_table"),
+        ft.Text(
+            I18n.get("agent_research_custom_table_hint_fmt").format(
+                rows=loaded.object_row_count,
+                columns=len(loaded.object_column_keys),
+            ),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_HINT,
+        ),
+        ft.Text(
+            ", ".join(loaded.object_column_keys),
+            size=AppStyles.FONT_SIZE_CAPTION,
+            color=AppColors.TEXT_PRIMARY,
+        ),
+    ]
+    if state.artifact_custom_table_pending:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_custom_table_pending"),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    elif state.artifact_custom_table_confirmation is not None:
+        confirmation = state.artifact_custom_table_confirmation
+        rows.append(
+            ft.Text(
+                artifact_overwrite_summary(confirmation),
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.TEXT_PRIMARY,
+            )
+        )
+        rows.append(
+            ft.Row(
+                [
+                    ft.FilledButton(
+                        content=ft.Text(
+                            I18n.get("agent_research_artifact_export_overwrite_confirm"),
+                            size=AppStyles.FONT_SIZE_BODY_SM,
+                        ),
+                        icon=ft.Icons.SAVE_ALT,
+                        on_click=lambda _e: on_confirm(),
+                    ),
+                    ft.OutlinedButton(
+                        content=ft.Text(
+                            I18n.get("agent_research_artifact_export_overwrite_cancel"),
+                            size=AppStyles.FONT_SIZE_BODY_SM,
+                        ),
+                        on_click=lambda _e: on_cancel(),
+                    ),
+                ],
+                spacing=AppStyles.SPACING_SM,
+            )
+        )
+    else:
+        rows.append(
+            ft.FilledButton(
+                content=ft.Text(
+                    I18n.get("agent_research_custom_table_export"),
+                    size=AppStyles.FONT_SIZE_BODY_SM,
+                ),
+                icon=ft.Icons.GRID_ON,
+                on_click=lambda _e: on_request(),
+            )
+        )
+    if state.artifact_custom_table_result is not None:
+        result = state.artifact_custom_table_result
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_custom_table_done_fmt").format(
+                    rows=result.row_count,
+                    columns=result.column_count,
+                    path=result.target_path,
+                    bytes=result.byte_count,
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_PRIMARY,
+            )
+        )
+    if state.artifact_custom_table_error_key:
+        rows.append(hint_text(state.artifact_custom_table_error_key))
+    if state.artifact_custom_table_error_code:
+        rows.append(
+            ft.Text(
+                I18n.get("agent_research_artifact_export_error_code_fmt").format(
+                    code=state.artifact_custom_table_error_code
+                ),
+                size=AppStyles.FONT_SIZE_CAPTION,
+                color=AppColors.TEXT_HINT,
+            )
+        )
+    return section_card(rows)
+
+
 def build_artifacts_section(
     state: ResearchObserverState,
     *,
@@ -648,6 +771,9 @@ def build_artifacts_section(
     on_request_export: Callable[[], Awaitable[None]] | None = None,
     on_confirm_export: Callable[[], Awaitable[None]] | None = None,
     on_cancel_export: Callable[[], None] | None = None,
+    on_request_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_confirm_custom_table_export: Callable[[], Awaitable[None]] | None = None,
+    on_cancel_custom_table_export: Callable[[], None] | None = None,
 ) -> list[ft.Control]:
     """成果区（摘要常驻；正文按需只读读取）+ 预览/复制/导出接线 + 比较入口占位。"""
 
@@ -775,6 +901,19 @@ def build_artifacts_section(
                     spacing=AppStyles.SPACING_SM,
                 )
             )
+    if (
+        on_request_custom_table_export is not None
+        and on_confirm_custom_table_export is not None
+        and on_cancel_custom_table_export is not None
+    ):
+        custom_table_panel = build_custom_table_panel(
+            state,
+            on_request=on_request_custom_table_export,
+            on_confirm=on_confirm_custom_table_export,
+            on_cancel=on_cancel_custom_table_export,
+        )
+        if custom_table_panel is not None:
+            rows.append(custom_table_panel)
     if state.artifacts:
         rows.append(build_comparison_entry())
     return rows

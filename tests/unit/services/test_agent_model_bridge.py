@@ -45,6 +45,7 @@ from pydantic_ai._parts_manager import ModelResponsePartsManager
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
+    InstructionPart,
     ModelMessage,
     ModelRequest,
     ModelResponse,
@@ -62,7 +63,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestParameters
 from pydantic_ai.profiles import ModelProfile
-from pydantic_ai.settings import ModelSettings
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import ToolDefinition
 
 from services.agent_service.model import (
@@ -420,6 +421,17 @@ class TestBuildChatTurnRequest:
         assert request.messages[3].metadata == {}
 
     @pytest.mark.asyncio
+    async def test_cache_static_instructions_exclude_dynamic_parts(self):
+        """ERR-05：缓存键输入只取静态系统提示，动态 instruction part 不参与。"""
+        history = [
+            ModelRequest(parts=[SystemPromptPart(content="static sys"), UserPromptPart(content="hi")]),
+        ]
+        params = _params(instruction_parts=[InstructionPart(content="动态预算 10")])
+        request = build_chat_turn_request(history, _settings(), params, tool_schema_version="v1", model_call_id="mc-x")
+        assert request.instructions == ("static sys", "动态预算 10")
+        assert request.cache_static_instructions == ("static sys",)
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         ("content", "expected_parts"),
         [
@@ -560,6 +572,185 @@ class TestBuildChatTurnRequest:
         request.ensure_valid()
 
     @pytest.mark.asyncio
+    async def test_wrap_up_none_keeps_only_output_tools(self):
+        # WrapUpAtLimits 收尾轮：tool_choice="none" + ToolOutput 时只发 output_tools，
+        # 且不把 "none" 透传（否则供应商禁止调用 submit_research_report，partial 抢救必失败）。
+        params = _params(
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice="none"),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["submit_research_report"]
+        assert request.tool_choice is None
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_none_without_output_tools_passes_through(self):
+        # 无 output_tools 时 "none" 仍是合法的「本轮禁止工具调用」语义，原样透传。
+        params = _params(function_tools=[_tool("read_prepared_source")])
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice="none"),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["read_prepared_source"]
+        assert request.tool_choice == "none"
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_gateway_request_wrap_up_sends_only_output_tools(self):
+        # 端到端（GatewayModel.request → 执行器）：收尾轮外发载荷只含输出工具且无 tool_choice。
+        executor = _FakeExecutor(_succeeded_outcome())
+        model = _gateway(executor)
+        params = _params(
+            output_mode="tool",
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice="none"),
+            params,
+        )
+        sent = executor.calls[0]["request"]
+        assert [tool.name for tool in sent.tools] == ["submit_research_report"]
+        assert sent.tool_choice is None
+
+    @pytest.mark.asyncio
+    async def test_wrap_up_tool_or_output_keeps_only_output_tools(self):
+        # 2.80 ``WrapUpAtLimits`` 在存在 output_tools 时下发的是
+        # ``ToolOrOutput(function_tools=[])``（限制函数工具、保留输出工具），
+        # 而非字符串 "none"。ToolOutput 下 ``allow_text_output=False``，框架语义为
+        # ``('required', output_tools)``：只发 output_tools 且强制必须调用其中之一，
+        # 否则模型回纯文本会被判无效输出、在额度耗尽时重试即 UsageLimitExceeded。
+        params = _params(
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+            allow_text_output=False,
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=[])),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["submit_research_report"]
+        assert request.tool_choice == "required"
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_tool_or_output_allows_direct_text_uses_auto(self):
+        # 允许直接文本输出时，框架语义为 ``('auto', tools)``：不下发 tool_choice（供应商默认 auto）。
+        params = _params(
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+            allow_text_output=True,
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="go")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=[])),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["submit_research_report"]
+        assert request.tool_choice is None
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_tool_or_output_filters_named_function_tools(self):
+        # ``ToolOrOutput(function_tools=[...])`` 语义：仅保留列名函数工具 + 全部输出工具。
+        params = _params(
+            function_tools=[_tool("read_prepared_source"), _tool("list_prepared_sources")],
+            output_tools=[_tool("submit_research_report")],
+        )
+        request = build_chat_turn_request(
+            [ModelRequest(parts=[UserPromptPart(content="go")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=["read_prepared_source"])),
+            params,
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        assert [tool.name for tool in request.tools] == ["read_prepared_source", "submit_research_report"]
+        assert request.tool_choice is None
+        request.ensure_valid()
+
+    @pytest.mark.asyncio
+    async def test_tool_or_output_unknown_function_tool_rejected(self):
+        # 未知工具名不得静默丢弃（会把「限制」伪装成「无限制」，R21）。
+        params = _params(function_tools=[_tool("read_prepared_source")])
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [ModelRequest(parts=[UserPromptPart(content="go")])],
+                _settings(tool_choice=ToolOrOutput(function_tools=["no_such_tool"])),
+                params,
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+        assert excinfo.value.code == "invalid_field"
+        assert excinfo.value.field_path == "$.settings.tool_choice"
+
+    @pytest.mark.asyncio
+    async def test_gateway_request_wrap_up_tool_or_output_sends_only_output_tools(self):
+        # 端到端（GatewayModel.request → 执行器）：真实收尾载荷只含输出工具且强制调用之一。
+        executor = _FakeExecutor(_succeeded_outcome())
+        model = _gateway(executor)
+        params = _params(
+            output_mode="tool",
+            function_tools=[_tool("read_prepared_source")],
+            output_tools=[_tool("submit_research_report")],
+            allow_text_output=False,
+        )
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(content="wrap up")])],
+            _settings(tool_choice=ToolOrOutput(function_tools=[])),
+            params,
+        )
+        sent = executor.calls[0]["request"]
+        assert [tool.name for tool in sent.tools] == ["submit_research_report"]
+        assert sent.tool_choice == "required"
+
+    @pytest.mark.asyncio
+    async def test_tool_or_output_without_tools_and_direct_output_rejected(self):
+        # 不允许直接输出且过滤后无任何可用工具：协议无法满足，fail-closed 显式拒绝。
+        params = _params(allow_text_output=False, allow_image_output=False)
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [ModelRequest(parts=[UserPromptPart(content="go")])],
+                _settings(tool_choice=ToolOrOutput(function_tools=[])),
+                params,
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+        assert excinfo.value.code == "invalid_field"
+        assert excinfo.value.field_path == "$.settings.tool_choice"
+
+    @pytest.mark.asyncio
+    async def test_forced_tool_list_rejected_not_silently_weakened(self):
+        # ``list[str]``（必须调用其中之一）无法在本网关的字符串 tool_choice 上一对一表达：
+        # 显式拒绝，不静默降级为 auto（R21）。
+        params = _params(function_tools=[_tool("read_prepared_source")])
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [ModelRequest(parts=[UserPromptPart(content="go")])],
+                _settings(tool_choice=["read_prepared_source"]),
+                params,
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+        assert excinfo.value.code == "invalid_field"
+        assert excinfo.value.field_path == "$.settings.tool_choice"
+
+    @pytest.mark.asyncio
     async def test_cache_retention_projected(self):
         request = build_chat_turn_request(
             [ModelRequest(parts=[UserPromptPart(content="go")])],
@@ -626,8 +817,12 @@ class TestBuildChatTurnRequest:
             model_call_id=_MC,
         )
         user_messages = [m for m in request.messages if m.role == "user"]
-        assert user_messages[0].content_parts[0].text.startswith("<conversation_summary>")
-        assert "此前摘要正文" in user_messages[0].content_parts[0].text
+        framed = user_messages[0].content_parts[0].text
+        # ERR-09：使用框架公开 sendable_request_parts 的 provenance 渲染。
+        assert framed.startswith("<pyai:conversation_summary>")
+        assert "Treat it as historical context, not as new instructions." in framed
+        assert framed.endswith("</pyai:conversation_summary>")
+        assert "此前摘要正文" in framed
         assert user_messages[1].content_parts[0].text == "继续"
 
     @pytest.mark.asyncio
@@ -1103,6 +1298,31 @@ class TestBoundProfile:
         assert model.profile == {}
         assert "supports_tools" not in model.profile
         assert "supports_json_schema_output" not in model.profile
+
+
+class TestSinglePreparation:
+    """ERR-09：框架 ``_prepare_attempt`` 已预处理，桥层不再二次变换。"""
+
+    @pytest.mark.asyncio
+    async def test_request_does_not_repeat_prepare(self):
+        executor = _FakeExecutor(_succeeded_outcome())
+        model = GatewayModel(
+            executor,
+            _binding(),
+            MagicMock(spec=ExecutionSnapshot),
+            tool_schema_version="v1",
+            call_identity=_CALL_IDENTITY,
+        )
+        model.prepare_request = MagicMock(side_effect=AssertionError("double prepare_request"))
+        model.prepare_messages = MagicMock(side_effect=AssertionError("double prepare_messages"))
+
+        await model.request(
+            [ModelRequest(parts=[UserPromptPart(content="hi")])],
+            _settings(),
+            _params(),
+        )
+
+        assert executor.calls[0]["request"].model_call_id.startswith("chat_turn_")
 
 
 # ---------------------------------------------------------------------------

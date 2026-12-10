@@ -114,6 +114,7 @@ class TestLeafCompactionEvents:
         assert mapped[0].messages_before == 9
         assert mapped[0].messages_after == 3
         assert mapped[0].tokens_before == 4096
+        assert mapped[0].compaction_handler == "summarizing"
         assert mapped[0].node_id == "n1"
 
 
@@ -356,3 +357,4 @@ def test_thinking_delta_and_compaction_events_map_to_session_events() -> None:
         2,
         512,
     )
+    assert end.compaction_handler == "summarizing"

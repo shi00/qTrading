@@ -174,7 +174,7 @@ def build_tool_argument_guardrail() -> ToolGuardrail[Any]:
 def build_output_guardrail() -> OutputGuardrail[Any]:
     """L3：确定性输出守卫（零 LLM，仅做不可见字符清理）。"""
 
-    return OutputGuardrail(guard=_output_guard)
+    return OutputGuardrail(guard=_output_guard, id="c7_output_sanitize")
 
 
 def build_deep_review(enabled: bool) -> tuple[RefineOutput[Any], ...]:

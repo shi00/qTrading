@@ -14,12 +14,14 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from pydantic_ai.models.test import TestModel
 
 from core.agent_types import Mode
 from core.model_management_types import ExecutionSnapshot
 from services.agent_service.capabilities import ResearchAdmissionGuard, evaluate_research_boundary
 from services.agent_service.capability_wiring import (
     BOUNDARY_HOST_WIRED,
+    MainTurnResetCompactionBridge,
     build_agent_resilience_capabilities,
     build_compaction_capabilities,
     build_leaf_boundary,
@@ -30,6 +32,7 @@ from services.agent_service.capability_wiring import (
     resolve_leaf_image_profile,
     resolve_leaf_thinking_policy,
     resolve_leaf_tokenizer_model,
+    resolve_prompt_cache_settings,
 )
 from services.agent_service.leaf_agent import LeafAgentDeps
 from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
@@ -46,6 +49,7 @@ _RESILIENCE_CAPABILITY_NAMES: tuple[str, ...] = (
     "ReportRemainingBudget",
     "AnnounceCurrentTime",
     "LabelCrossModelHistory",
+    "WarnOnCacheBusts",
 )
 
 
@@ -69,6 +73,18 @@ class TestResilienceWrapUp:
         )
 
         assert wrap_up.timeout_margin is None
+
+    def test_leaf_wrap_up_margin_comes_from_binding_deadline(self) -> None:
+        # ERR-11e：叶按绑定剩余期限给出收尾余量（不固定 0），主回合不适用。
+        from pydantic_ai_harness.wrap_up_at_limits import WrapUpAtLimits
+
+        wrap_up = next(
+            item
+            for item in build_agent_resilience_capabilities(wrap_up_timeout_margin=6.0)
+            if isinstance(item, WrapUpAtLimits)
+        )
+
+        assert wrap_up.timeout_margin == 6.0
 
 
 def _snapshot(
@@ -125,6 +141,40 @@ class TestResolveLeafContextWindow:
 
     def test_blank_scenario_id_returns_none(self) -> None:
         assert resolve_leaf_context_window(_snapshot(), scenario_id="") is None
+
+
+class TestResolvePromptCacheSettings:
+    """ERR-05：提示缓存默认无条件开启，连接级 ``disable_prompt_cache`` 显式关闭。"""
+
+    def test_default_enables_cache(self) -> None:
+        assert resolve_prompt_cache_settings(_snapshot(), scenario_id="agent_research") == {"cache": True}
+
+    def test_unknown_route_still_enables_cache(self) -> None:
+        # 缓存开关不依赖窗口事实：路由缺失不猜窗口，但缓存默认仍生效。
+        assert resolve_prompt_cache_settings(_snapshot(routes=()), scenario_id="agent_research") == {"cache": True}
+
+    def test_connection_level_disable_turns_cache_off(self) -> None:
+        snapshot = _snapshot(
+            connections=({"connection_id": "conn-1", "adapter_options": {"disable_prompt_cache": True}},)
+        )
+
+        assert resolve_prompt_cache_settings(snapshot, scenario_id="agent_research") == {}
+
+    def test_explicit_connection_selects_its_switch(self) -> None:
+        snapshot = _snapshot(
+            routes=(
+                {
+                    "scenario_id": "agent_research",
+                    "candidates": ({"connection_id": "conn-1"}, {"connection_id": "conn-2"}),
+                },
+            ),
+            connections=(
+                {"connection_id": "conn-1"},
+                {"connection_id": "conn-2", "adapter_options": {"disable_prompt_cache": True}},
+            ),
+        )
+
+        assert resolve_prompt_cache_settings(snapshot, scenario_id="agent_research", connection_id="conn-2") == {}
 
 
 class TestResolveLeafContextWindows:
@@ -278,6 +328,7 @@ class TestBuildLeafRequestCapabilities:
             "TieredCompaction",
             "ClampOversizedMessages",
             "CompactOnRequest",
+            "InContextCompaction",
             "ContextWindowGate",
             "OverflowCompactionBridge",
         } <= set(names)
@@ -385,6 +436,11 @@ class TestBuildLeafRequestCapabilities:
             "SummarizingCompaction",
             "SlidingWindowCompaction",
         ]
+        # ERR-07：2.80.0 摘要请求提前计入 WrapUpAtLimits，预算将尽会抛
+        # UsageLimitExceeded；默认三元组不含它，必须显式加入才会降级滑窗。
+        from pydantic_ai.exceptions import UsageLimitExceeded
+
+        assert UsageLimitExceeded in tiered.tiers[-1].fallback_on
 
     def test_compact_on_request_uses_fallback_chain(self) -> None:
         """C-3：模型主动请求压缩时同样经兜底链，摘要失败降级滑窗。"""
@@ -521,7 +577,7 @@ class TestConvertFilesCapability:
     def test_main_turn_stack_includes_convert_files(self) -> None:
         from pydantic_ai_harness.convert_files import ConvertFiles
 
-        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
 
         assert sum(isinstance(capability, ConvertFiles) for capability in capabilities) == 1
 
@@ -640,7 +696,7 @@ class TestBuildMainTurnCapabilities:
         from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
         from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
-        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
 
         work_logs = [item for item in capabilities if isinstance(item, WorkLog)]
         assert len(work_logs) == 1
@@ -666,13 +722,114 @@ class TestBuildMainTurnCapabilities:
         assert not any(isinstance(item, ResetCompaction) for item in capabilities)
 
     def test_unknown_window_skips_work_log_and_reset(self) -> None:
-        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
+        from pydantic_ai_harness.compaction import InContextCompaction, ResetCompaction, TieredCompaction
         from pydantic_ai_harness.work_log import WorkLog
 
-        capabilities = build_main_turn_capabilities(_snapshot(connections=()), scenario_id="agent_research")
+        capabilities = build_main_turn_capabilities(
+            _snapshot(connections=()), scenario_id="agent_research", model=TestModel()
+        )
 
         assert not any(isinstance(item, WorkLog) for item in capabilities)
-        assert not any(isinstance(item, (TieredCompaction, ResetCompaction)) for item in capabilities)
+        assert not any(
+            isinstance(item, (TieredCompaction, ResetCompaction, InContextCompaction, MainTurnResetCompactionBridge))
+            for item in capabilities
+        )
+
+    def test_known_window_attaches_compaction_dispatch(self) -> None:
+        from pydantic_ai_harness.compaction import InContextCompaction, TieredCompaction
+
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
+
+        assert sum(isinstance(item, MainTurnResetCompactionBridge) for item in capabilities) == 1
+        assert sum(isinstance(item, InContextCompaction) for item in capabilities) == 1
+        assert sum(isinstance(item, TieredCompaction) for item in capabilities) == 1
+
+    def test_file_understanding_uses_bound_model(self) -> None:
+        """ERR-11a：主回合能力栈按已绑定模型挂 FileUnderstanding（先建模型再建栈）。"""
+        from pydantic_ai.capabilities import FileUnderstanding
+
+        model = TestModel()
+        capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=model)
+
+        understandings = [item for item in capabilities if isinstance(item, FileUnderstanding)]
+        assert len(understandings) == 1
+        assert understandings[0].fallback_subagent_model is model
+
+
+class TestMainTurnCompactionDispatch:
+    """ERR-02：主回合 ``compact_history`` 按 reason 分流（自动零模型重置 / 手动原生在上下文压缩）。"""
+
+    @staticmethod
+    def _stack() -> tuple[Any, tuple[Any, ...]]:
+        from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
+
+        work_log = WorkLog(InMemoryWorkLogStore())
+        return work_log, build_compaction_capabilities(mode="main_turn", target_tokens=100_000, work_log=work_log)
+
+    @staticmethod
+    def _history() -> list[Any]:
+        from pydantic_ai.messages import ModelRequest, ModelResponse, SystemPromptPart, TextPart, UserPromptPart
+
+        return [
+            ModelRequest(parts=[SystemPromptPart("系统指令"), UserPromptPart("第一轮问题")]),
+            ModelResponse(parts=[TextPart("第一轮回答")]),
+            ModelRequest(parts=[UserPromptPart("第二轮问题")]),
+        ]
+
+    def test_threshold_compaction_resets_without_model_call(self) -> None:
+        from pydantic_ai import Agent, CompactionOptions
+        from pydantic_ai.messages import CompactionPart, ModelResponse, TextPart
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+        work_log, stack = self._stack()
+        seen: list[list[Any]] = []
+
+        def respond(messages: list[Any], _info: AgentInfo) -> ModelResponse:
+            seen.append(list(messages))
+            return ModelResponse(parts=[TextPart("ok")])
+
+        agent: Agent[Any, str] = Agent(FunctionModel(respond), capabilities=[work_log, *stack])
+        result = agent.run_sync(
+            "本轮问题", message_history=self._history(), compact=CompactionOptions(reason="threshold")
+        )
+
+        # 零模型调用：只有真实回答一次请求，压缩本身不产生模型请求。
+        assert len(seen) == 1
+        records = result.compactions
+        assert [record.handler for record in records] == ["main_turn_reset"]
+        sent_parts = [part for message in seen[0] for part in getattr(message, "parts", ())]
+        assert any(isinstance(part, CompactionPart) for part in sent_parts)
+        # 系统提示保留在最前（框架契约：standing system prompt 必须在压缩边界之前）。
+        first = seen[0][0]
+        assert getattr(first.parts[0], "content", None) == "系统指令"
+
+    def test_manual_compaction_uses_in_context_model(self) -> None:
+        from pydantic_ai import Agent
+        from pydantic_ai.messages import CompactionPart, ModelResponse, TextPart
+        from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+        work_log, stack = self._stack()
+        calls: list[list[Any]] = []
+
+        def respond(messages: list[Any], _info: AgentInfo) -> ModelResponse:
+            calls.append(list(messages))
+            text = str(getattr(messages[-1].parts[-1], "content", ""))
+            if "<compaction>" in text or "compaction record" in text:
+                return ModelResponse(
+                    parts=[TextPart("<compaction>\n<summary>此前在讨论选股条件。</summary>\n</compaction>")]
+                )
+            return ModelResponse(parts=[TextPart("ok")])
+
+        agent: Agent[Any, str] = Agent(FunctionModel(respond), capabilities=[work_log, *stack])
+        result = agent.run_sync("本轮问题", message_history=self._history(), compact=True)
+
+        # 手动压缩走原生在上下文压缩：先一次压缩请求，再一次真实回答。
+        assert len(calls) == 2
+        assert [record.handler for record in result.compactions] == ["in_context"]
+        summary_parts = [
+            part for message in calls[1] for part in getattr(message, "parts", ()) if isinstance(part, CompactionPart)
+        ]
+        assert summary_parts and "选股条件" in str(summary_parts[0].content)
 
 
 class TestBuildCompactionCapabilities:
@@ -695,14 +852,27 @@ class TestBuildCompactionCapabilities:
             "supports_image_input": False,
         }
 
-    def test_main_turn_tiers_match_legacy(self) -> None:
-        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
+    def test_main_turn_tiers_and_compaction_dispatch(self) -> None:
+        from pydantic_ai_harness.compaction import InContextCompaction, ResetCompaction, TieredCompaction
 
         work_log = self._work_log()
         capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
 
-        assert len(capabilities) == 1
-        tiered = capabilities[0]
+        # ERR-02：自动压缩分流桥 + 仅手动压缩的原生 InContextCompaction + 三级重置压缩。
+        assert [type(capability).__name__ for capability in capabilities] == [
+            "MainTurnResetCompactionBridge",
+            "InContextCompaction",
+            "TieredCompaction",
+        ]
+        bridge = capabilities[0]
+        assert isinstance(bridge, MainTurnResetCompactionBridge)
+        # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
+        assert bridge.reset.work_log is work_log
+        assert bridge.reset.keep_messages == 2
+        ordering = bridge.get_ordering()
+        assert InContextCompaction in ordering.wraps
+        assert isinstance(capabilities[1], InContextCompaction)
+        tiered = capabilities[2]
         assert isinstance(tiered, TieredCompaction)
         assert [type(tier).__name__ for tier in tiered.tiers] == [
             "ClearToolResults",
@@ -739,16 +909,21 @@ class TestBuildCompactionCapabilities:
         on_request = next(item for item in capabilities if isinstance(item, CompactOnRequest))
         assert type(on_request.strategy).__name__ == "FallbackCompaction"
         assert sum(type(item).__name__ == "OverflowCompactionBridge" for item in capabilities) == 1
+        # ERR-02 叶侧复用：原生 InContextCompaction 先于兜底桥，context_overflow 由桥兜底。
+        names = [type(item).__name__ for item in capabilities]
+        assert names.count("InContextCompaction") == 1
+        assert names.index("InContextCompaction") < names.index("OverflowCompactionBridge")
 
     def test_main_turn_matches_builder_stack(self) -> None:
         from pydantic_ai_harness.compaction import TieredCompaction
         from pydantic_ai_harness.work_log import WorkLog
 
-        built = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research")
+        built = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
         built_tiered = next(item for item in built if isinstance(item, TieredCompaction))
         work_log = next(item for item in built if isinstance(item, WorkLog))
 
-        factory_tiered = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)[0]
+        factory_capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
+        factory_tiered = next(item for item in factory_capabilities if isinstance(item, TieredCompaction))
 
         assert isinstance(factory_tiered, TieredCompaction)
         assert [type(tier).__name__ for tier in factory_tiered.tiers] == [
@@ -786,3 +961,56 @@ class TestBuildCompactionCapabilities:
         with pytest.raises(ValueError) as excinfo:
             build_compaction_capabilities(mode=cast(Any, "bogus"), target_tokens=100, work_log=self._work_log())
         assert "unknown compaction mode" in str(excinfo.value)
+
+
+class TestFileReadKey:
+    """ERR-08：``DeduplicateFileReads`` 覆盖全部内置只读业务工具。"""
+
+    @staticmethod
+    def _call(name: str, **args: Any) -> Any:
+        from pydantic_ai.messages import ToolCallPart
+
+        from services.agent_service.capability_wiring import _file_read_key
+
+        return _file_read_key(ToolCallPart(tool_name=name, args=args, tool_call_id="call-1"))
+
+    def test_list_prepared_sources_is_deduplicated(self) -> None:
+        assert self._call("list_prepared_sources") == "list_prepared_sources"
+
+    def test_read_prepared_source_key_includes_slice(self) -> None:
+        assert (
+            self._call("read_prepared_source", source_id="src-1", offset=100, limit=500)
+            == "read_prepared_source:src-1:100:500"
+        )
+        assert self._call("read_prepared_source", source_id="src-1") == "read_prepared_source:src-1:0:4000"
+
+    def test_read_prepared_source_key_matches_tool_clamping(self) -> None:
+        # 键必须与工具真实切片一致：offset=max(0,offset)、limit=min(max(1,limit), MAX_READ_CHARS)。
+        assert self._call("read_prepared_source", source_id="s", offset=-5) == "read_prepared_source:s:0:4000"
+        assert self._call("read_prepared_source", source_id="s", limit=0) == "read_prepared_source:s:0:1"
+        assert self._call("read_prepared_source", source_id="s", limit=20000) == "read_prepared_source:s:0:8000"
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        ["read_scoped_stock_overview", "read_scoped_financials", "read_scoped_news"],
+    )
+    def test_scoped_tools_key_on_ts_code_and_as_of(self, tool_name: str) -> None:
+        assert self._call(tool_name, ts_code="600519.SH", as_of="2026-12-09") == (f"{tool_name}:600519.SH:2026-12-09")
+
+    @pytest.mark.parametrize(
+        ("tool_name", "args"),
+        [
+            ("read_prepared_source", {}),
+            ("read_prepared_source", {"source_id": 1}),
+            ("read_prepared_source", {"source_id": "s", "offset": "10"}),
+            ("read_prepared_source", {"source_id": "s", "limit": True}),
+            ("read_scoped_news", {"ts_code": "600519.SH"}),
+            ("read_scoped_news", {"ts_code": "", "as_of": "2026-12-09"}),
+            ("read_scoped_news", {"ts_code": "600519.SH", "as_of": None}),
+        ],
+    )
+    def test_missing_or_malformed_args_return_none(self, tool_name: str, args: dict[str, Any]) -> None:
+        assert self._call(tool_name, **args) is None
+
+    def test_unrecognized_tool_is_not_deduplicated(self) -> None:
+        assert self._call("submit_research_report", summary="x") is None

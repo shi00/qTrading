@@ -87,6 +87,7 @@ from services.agent_service.mcp_tools import (
     audit_scope_digest,
     canonical_arguments_digest,
 )
+from services.agent_service.research_verification import EvidenceCollector
 from services.agent_service.tool_boundary import BoundarySourceReader, DaoToolBoundaryPort
 from services.agent_service.tool_grants import DaoToolGrantPort
 from utils.singleton_registry import register_singleton
@@ -703,6 +704,20 @@ def _tool_result_text(outcome: ToolCallOutcome) -> str:
     return _canonical_text(outcome.result if outcome.result is not None else {"state": "completed"})
 
 
+def _evidence_wrapped_text(evidence_id: str, result: object) -> str:
+    """``completed`` 结果的安全证据封装：登记 ``evidence_id`` 且不与外部键冲突。
+
+    结果为映射且未占用 ``evidence_id`` 键时就地合并，否则外包为
+    ``{"evidence_id": ..., "result": ...}``（list/str/None 等形态同样可引用）。
+    """
+
+    if isinstance(result, Mapping) and "evidence_id" not in result:
+        payload: dict[str, Any] = {"evidence_id": evidence_id, **result}
+    else:
+        payload = {"evidence_id": evidence_id, "result": result}
+    return _canonical_text(payload)
+
+
 def _make_tool_fn(runtime: ToolRuntime, wire_name: str) -> Callable[..., Awaitable[str]]:
     async def _tool_fn(ctx: RunContext[Any], **kwargs: Any) -> str:
         metadata = ctx.tool_call_metadata
@@ -736,7 +751,16 @@ def _make_tool_fn(runtime: ToolRuntime, wire_name: str) -> Callable[..., Awaitab
             refs = getattr(ctx.deps, "unknown_operation_refs", None)
             if isinstance(refs, list) and outcome.operation_id and outcome.operation_id not in refs:
                 refs.append(outcome.operation_id)
-        return _tool_result_text(outcome)
+        if outcome.state is not ToolCallState.COMPLETED:
+            return _tool_result_text(outcome)
+        # MCP 工具结果同样登记为引用证据：否则模型诚实引用外部数据源会被
+        # ResearchVerification 判为「捏造来源」反复打回（ERR-06）。
+        evidence_id = f"mcp:{runtime.identity.service_id}:{wire_name}:{outcome.operation_id}"
+        text = _evidence_wrapped_text(evidence_id, outcome.result)
+        collector = getattr(getattr(ctx, "deps", None), "evidence", None)
+        if isinstance(collector, EvidenceCollector):
+            collector.record(evidence_id, text)
+        return text
 
     return _tool_fn
 

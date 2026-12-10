@@ -11,7 +11,8 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -43,11 +44,13 @@ from services.agent_service.tool_runtime import (
     ToolRunScope,
     ToolRuntime,
     ToolSpec,
+    _make_tool_fn,
     _operation_id,
     build_runtime_tools,
     build_tool_runtime,
     validate_tool_schema,
 )
+from services.agent_service.research_verification import EvidenceCollector
 
 pytestmark = pytest.mark.unit
 
@@ -746,3 +749,71 @@ class TestToolApprovalWait:
         assert registry.pending() == ("token-a", "token-b")
         assert set(registry.fail_all("runtime_closing")) == {"token-a", "token-b"}
         assert registry.pending() == ()
+
+
+class TestMcpToolEvidence:
+    """ERR-06：MCP 工具 ``completed`` 结果登记为可引用证据。"""
+
+    @staticmethod
+    def _ctx(collector: EvidenceCollector | None = None) -> Any:
+        deps = SimpleNamespace(evidence=collector) if collector is not None else SimpleNamespace()
+        return SimpleNamespace(
+            tool_call_metadata={"operation_id": "op-1", "boundary_digest": "digest-1"},
+            tool_call_id="call-1",
+            deps=deps,
+        )
+
+    @staticmethod
+    def _runtime(outcome: ToolCallOutcome) -> ToolRuntime:
+        async def _execute_approved(**_kwargs: Any) -> ToolCallOutcome:
+            return outcome
+
+        return cast(
+            ToolRuntime,
+            SimpleNamespace(identity=_IDENTITY, execute_approved=_execute_approved),
+        )
+
+    async def test_mapping_result_merges_evidence_id_and_records(self) -> None:
+        collector = EvidenceCollector()
+        runtime = self._runtime(ToolCallOutcome(ToolCallState.COMPLETED, {"price": 12.5}, "op-1"))
+
+        text = await _make_tool_fn(runtime, "search")(self._ctx(collector), query="x")
+
+        payload = json.loads(text)
+        assert payload == {"evidence_id": "mcp:svc-1:search:op-1", "price": 12.5}
+        assert collector.items == {"mcp:svc-1:search:op-1": text}
+
+    @pytest.mark.parametrize(
+        ("result", "expected_result"),
+        [
+            ({"evidence_id": "svc-owned", "price": 1}, {"evidence_id": "svc-owned", "price": 1}),
+            ([1, 2], [1, 2]),
+            ("plain", "plain"),
+            (None, None),
+        ],
+    )
+    async def test_non_mergeable_results_are_wrapped(self, result: Any, expected_result: Any) -> None:
+        collector = EvidenceCollector()
+        runtime = self._runtime(ToolCallOutcome(ToolCallState.COMPLETED, result, "op-9"))
+
+        text = await _make_tool_fn(runtime, "search")(self._ctx(collector), query="x")
+
+        payload = json.loads(text)
+        assert payload == {"evidence_id": "mcp:svc-1:search:op-9", "result": expected_result}
+        assert "mcp:svc-1:search:op-9" in collector.ids
+
+    async def test_failed_outcome_is_not_recorded(self) -> None:
+        collector = EvidenceCollector()
+        runtime = self._runtime(ToolCallOutcome(ToolCallState.FAILED, {"error": "boom"}, "op-2"))
+
+        text = await _make_tool_fn(runtime, "search")(self._ctx(collector), query="x")
+
+        assert json.loads(text)["state"] == "failed"
+        assert collector.ids == frozenset()
+
+    async def test_missing_collector_does_not_raise(self) -> None:
+        runtime = self._runtime(ToolCallOutcome(ToolCallState.COMPLETED, {"price": 1}, "op-3"))
+
+        text = await _make_tool_fn(runtime, "search")(self._ctx(), query="x")
+
+        assert json.loads(text)["evidence_id"] == "mcp:svc-1:search:op-3"

@@ -482,6 +482,13 @@ class TestRunLeafAgentSuccess:
 
         assert _fake_agent.instances[0].kwargs["output_type"] == build_leaf_output_type({"supports_tools": False})
 
+    async def test_leaf_agent_limits_tool_concurrency(self, _fake_agent: type[_FakeAgent]) -> None:
+        """T6：Agent 工具并发上限 4，防并行读库打满本地内置 PG 连接池。"""
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        assert _fake_agent.instances[0].kwargs["max_tool_concurrency"] == 4
+
     async def test_instructions_use_saved_role_prompt_default_plus_append(self, _fake_agent: type[_FakeAgent]) -> None:
         dao = _Dao()
 
@@ -1158,11 +1165,11 @@ class TestLeafDeadlineAndPublicEvents:
         run_kwargs = _fake_agent.instances[0].run_kwargs[0]
         timeout = cast(float, run_kwargs["timeout"])
         assert 0 < timeout <= 60.0
-        assert run_kwargs["model_settings"] == {"timeout": timeout}
+        assert run_kwargs["model_settings"] == {"cache": True, "timeout": timeout}
         assert run_kwargs["event_stream_handler"] is None
         # B8：子运行请求计入同一预算，故 request_limit 预留描述子请求配额
         limits = run_kwargs["usage_limits"]
-        assert limits.request_limit == MAX_TOOL_ROUNDS + 2
+        assert limits.request_limit == MAX_TOOL_ROUNDS + 4
         assert limits.tool_calls_limit == MAX_TOOL_ROUNDS
 
     async def test_run_applies_configured_cost_limit(
@@ -1411,7 +1418,7 @@ class TestLeafToolLoop:
         assert len(per_turn) == 1
         timeout = cast(float, per_turn[0]["timeout"])
         assert 0 < timeout <= 60.0
-        assert per_turn[0]["model_settings"] == {"timeout": timeout}
+        assert per_turn[0]["model_settings"] == {"cache": True, "timeout": timeout}
 
     async def test_runtime_setup_failure_is_zero_outbound(self, _fake_agent: type[_FakeAgent]) -> None:
         def _boom(scope: Any) -> Any:
@@ -1836,3 +1843,31 @@ class TestLeafAskUser:
 
         assert exc.value.code is AgentErrorCode.INPUT_INVALID
         assert dao.requests == []
+
+
+class TestLeafWrapUpTimeoutMargin:
+    """ERR-11e：收尾余量按绑定剩余期限派生（10%，封顶 15s）。"""
+
+    def test_ratio_of_remaining_deadline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(leaf_agent, "require_leaf_turn_timeout", lambda _binding: 60.0)
+
+        assert leaf_agent._leaf_wrap_up_timeout_margin(_binding()) == pytest.approx(6.0)
+
+    def test_capped_at_maximum(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(leaf_agent, "require_leaf_turn_timeout", lambda _binding: 3600.0)
+
+        assert leaf_agent._leaf_wrap_up_timeout_margin(_binding()) == pytest.approx(
+            leaf_agent.LEAF_WRAP_UP_MARGIN_MAX_SECONDS
+        )
+
+    @pytest.mark.parametrize(
+        "error_type",
+        [leaf_agent.LeafDeadlineUnavailableError, leaf_agent.LeafDeadlineExhaustedError],
+    )
+    def test_unusable_deadline_returns_zero(self, monkeypatch: pytest.MonkeyPatch, error_type: type[Exception]) -> None:
+        def _raise(_binding: leaf_agent.LeafModelBinding) -> float:
+            raise error_type()
+
+        monkeypatch.setattr(leaf_agent, "require_leaf_turn_timeout", _raise)
+
+        assert leaf_agent._leaf_wrap_up_timeout_margin(_binding()) == 0.0

@@ -25,7 +25,7 @@ import os
 import sys
 import hashlib
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
@@ -1357,24 +1357,36 @@ def _supports_prompt_cache_key(provider: str, api_base: str | None, adapter_opti
     return (urlparse(api_base).hostname or "").lower() == _OPENAI_DEFAULT_HOST
 
 
-def _prompt_cache_key_for(scope: str, messages: list[dict], tools: list[dict] | None = None) -> str:
-    """基于**共享静态前缀**生成稳定的非敏感缓存路由键（F-03，P1-1）。
+def _prompt_cache_key_for(
+    scope: str,
+    messages: list[dict],
+    tools: list[dict] | None = None,
+    *,
+    static_instructions: Sequence[str] | None = None,
+) -> str:
+    """基于**共享静态前缀**生成稳定的非敏感缓存路由键（F-03 / ERR-05，P1-1）。
 
-    仅 system 消息内容与工具定义参与摘要：批量选股的逐股 user prompt、聊天的
-    逐轮历史（user/assistant/tool 消息）不属于共享前缀，纳入后同一 System Prompt
-    会为每个请求生成唯一键，OpenAI 缓存路由 0% 复用（检视 F-03）。system 内容按
-    出现顺序去重（会话级 system 提示可能随历史逐轮重复出现，重复不得改变键）；
-    工具按序列化文本排序后摘要，工具列表顺序变化不影响键（路由稳定）。
+    仅静态前缀参与摘要：``static_instructions`` 非空时以其为唯一文本来源（能力
+    动态 instruction part 如剩余预算逐轮变化，不得进入键，ERR-05）；否则回退取
+    system 消息内容。批量选股的逐股 user prompt、聊天的逐轮历史
+    （user/assistant/tool 消息）不属于共享前缀，纳入后同一 System Prompt 会为
+    每个请求生成唯一键，OpenAI 缓存路由 0% 复用（检视 F-03）。文本按出现顺序
+    去重（会话级 system 提示可能随历史逐轮重复出现，重复不得改变键）；工具按
+    序列化文本排序后摘要，工具列表顺序变化不影响键（路由稳定）。
 
     ``scope`` 为调用方给定的稳定路由域（场景 id / 固定通道名），只允许非敏感
-    常量或哈希缩写；键本身只含摘要，不含 prompt 正文与会话明文（R9）。
+    常量或哈希缩写；键本身只含摘要（``qtrading:<scope>:<12 位摘要>``，agent_chat
+    下 32 字符，不超供应商键长上限），不含 prompt 正文与会话明文（R9）。
     """
-    system_contents = [
-        json.dumps(message.get("content"), ensure_ascii=False, sort_keys=True, default=str)
-        for message in messages
-        if message.get("role") == "system"
-    ]
-    static_payload: dict[str, Any] = {"system": list(dict.fromkeys(system_contents))}
+    if static_instructions:
+        static_payload: dict[str, Any] = {"instructions": list(dict.fromkeys(static_instructions))}
+    else:
+        system_contents = [
+            json.dumps(message.get("content"), ensure_ascii=False, sort_keys=True, default=str)
+            for message in messages
+            if message.get("role") == "system"
+        ]
+        static_payload = {"system": list(dict.fromkeys(system_contents))}
     if tools:
         static_payload["tools"] = sorted(
             json.dumps(tool, ensure_ascii=False, sort_keys=True, default=str) for tool in tools
@@ -2442,8 +2454,15 @@ class LiteLLMClient:
         # F23 fencing 身份，非会话身份）作前缀——二者都会让同一 Agent 会话的第 1~N 轮
         # 产出互不相同的键，破坏跨轮复用。此处只用稳定静态前缀（instructions 转成的
         # system 消息 + 工具定义）：同一会话各轮 messages 只增长非 system 历史，键保持不变。
+        # ERR-05：优先使用 ``cache_static_instructions``（排除 RemainingBudgetPart 等逐轮
+        # 变化的能力 instruction part），避免动态注入把键逐轮改变。
         if _supports_prompt_cache_key(provider, resolved_connection.api_base, resolved_connection.adapter_options):
-            request_params["prompt_cache_key"] = _prompt_cache_key_for("agent_chat", litellm_messages, chat_tools)
+            request_params["prompt_cache_key"] = _prompt_cache_key_for(
+                "agent_chat",
+                litellm_messages,
+                chat_tools,
+                static_instructions=request.cache_static_instructions or None,
+            )
         thinking_summary_requested = False
         if request.thinking_policy is not None:
             effort = request.thinking_policy.get("effort")

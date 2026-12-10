@@ -122,6 +122,7 @@ from ui.viewmodels.research_observer_projections import (  # noqa: F401  # 再�
     ControlActionView,
     ControlResultView,
     CostUsageView,
+    CustomTableExportView,
     DispatchReasonView,
     DurationSegment,
     ExecutionNodeView,
@@ -159,6 +160,7 @@ from ui.viewmodels.research_observer_projections import (  # noqa: F401  # 再�
     _artifact_export_block_key,
     _artifact_export_extension,
     _artifact_key,
+    object_rows_meta,
     _billing_of,
     _branch_source_message_id,
     _business_research_preparer,
@@ -471,6 +473,21 @@ class ArtifactDeliveryPort(Protocol):
         expected_file_id: int | None,
     ) -> Any: ...
 
+    async def export_custom_table(
+        self,
+        *,
+        artifact_id: str,
+        artifact_version: int,
+        execution_id: str,
+        round_id: str,
+        target_path: str,
+        expected_existing: bool,
+        expected_digest: str | None,
+        expected_volume_serial: int | None,
+        expected_file_id: int | None,
+        columns: tuple[str, ...] = (),
+    ) -> Any: ...
+
 
 #: 成果卡交付动作的 i18n 原因键（VM 只产出键，View 按 locale 渲染）。
 ARTIFACT_SELECTION_EMPTY_KEY: Final[str] = "agent_research_artifact_selection_empty"
@@ -487,6 +504,8 @@ ARTIFACT_TARGET_REPARSE_KEY: Final[str] = "agent_research_artifact_export_target
 ARTIFACT_TARGET_UNREADABLE_KEY: Final[str] = "agent_research_artifact_export_target_unreadable"
 ARTIFACT_EXPORT_UNKNOWN_NOTICE_KEY: Final[str] = "agent_research_artifact_export_unknown"
 ARTIFACT_EXPORT_UNKNOWN_BLOCKED_KEY: Final[str] = "agent_research_artifact_export_unknown_blocked"
+ARTIFACT_CUSTOM_TABLE_NO_ROWS_KEY: Final[str] = "agent_research_custom_table_no_rows"
+ARTIFACT_CUSTOM_TABLE_FAILED_KEY: Final[str] = "agent_research_custom_table_failed"
 
 
 @dataclass(frozen=True)
@@ -693,6 +712,12 @@ class ResearchObserverState:
     artifact_export_notice_key: str | None = None
     artifact_export_error_key: str | None = None
     artifact_export_error_code: str | None = None
+    #: 自定义列横评导出（ADR-0021 Phase 2B）：仅当所选成果载有 ``object_rows`` 时可用。
+    artifact_custom_table_pending: bool = False
+    artifact_custom_table_confirmation: ArtifactExportTargetView | None = None
+    artifact_custom_table_result: CustomTableExportView | None = None
+    artifact_custom_table_error_key: str | None = None
+    artifact_custom_table_error_code: str | None = None
     #: 未知回执的（成果, 格式, 目标）键：确认原交付前禁止再导出同一目标（§10.5）；
     #: 锁按会话 VM 存活期生效，跨重启由上层的覆盖确认（目标身份+摘要）兜底。
     artifact_export_blocked_keys: tuple[str, ...] = ()
@@ -1089,6 +1114,11 @@ ARTIFACT_FIELDS: frozenset[str] = BASE_FIELDS | frozenset(
         "artifact_export_error_key",
         "artifact_export_error_code",
         "artifact_export_blocked_keys",
+        "artifact_custom_table_pending",
+        "artifact_custom_table_confirmation",
+        "artifact_custom_table_result",
+        "artifact_custom_table_error_key",
+        "artifact_custom_table_error_code",
         "history_query",
         "history_scope_filter",
         "session_status_filter",
@@ -2462,6 +2492,11 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             artifact_export_notice_key=None,
             artifact_export_error_key=None,
             artifact_export_error_code=None,
+            artifact_custom_table_pending=False,
+            artifact_custom_table_confirmation=None,
+            artifact_custom_table_result=None,
+            artifact_custom_table_error_key=None,
+            artifact_custom_table_error_code=None,
             cleanup_preview=None,
             cleanup_receipt=None,
             cleanup_error_key=None,
@@ -2619,6 +2654,11 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
                 "artifact_export_notice_key": None,
                 "artifact_export_error_key": None,
                 "artifact_export_error_code": None,
+                "artifact_custom_table_pending": False,
+                "artifact_custom_table_confirmation": None,
+                "artifact_custom_table_result": None,
+                "artifact_custom_table_error_key": None,
+                "artifact_custom_table_error_code": None,
                 "edit_message_id": None,
                 "edit_text": "",
                 "edit_pending": False,
@@ -2771,12 +2811,15 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
                 last_error_code=self._error_code(e),
             )
             return
+        row_count, column_keys = object_rows_meta(getattr(read, "result_payload", None))
         loaded = LoadedArtifactBody(
             key=key,
             body_text=read.body_text,
             body_available=bool(read.body_available),
             unavailable_reason=getattr(read, "unavailable_reason", None),
             truncated=getattr(read, "next_cursor", None) is not None,
+            object_row_count=row_count,
+            object_column_keys=column_keys,
         )
         if self._state.session_id != origin_session_id:
             # 读取期间已切走会话：旧会话的成果正文不得写入新会话（直接丢弃）。
@@ -2874,6 +2917,10 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             return
         if self._state.artifact_export_pending:
             return
+        # 同一目标上的普通导出与自定义横评导出互斥：两种写盘都可能覆盖同一路径，
+        # 并发确认会让回执与实际文件对不上（检视 B3）。
+        if self._state.artifact_custom_table_pending:
+            return
         artifact, error_key = self._single_selected_artifact()
         if artifact is None:
             self._set_state(artifact_export_error_key=error_key, artifact_export_error_code=None)
@@ -2912,6 +2959,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             artifact_export_notice_key=None,
             artifact_export_error_key=None,
             artifact_export_error_code=None,
+            artifact_custom_table_confirmation=None,
         )
         try:
             probe = await delivery.inspect_target(target_path=path)
@@ -2958,7 +3006,7 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
         """按覆盖确认绑定的目标事实执行导出（目标若已变化由交付层拒绝）。"""
 
         confirmation = self._state.artifact_export_confirmation
-        if confirmation is None or self._state.artifact_export_pending:
+        if confirmation is None or self._state.artifact_export_pending or self._state.artifact_custom_table_pending:
             return
         artifact = self._selected_artifact(confirmation.artifact_key)
         if artifact is None:
@@ -3000,6 +3048,8 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
 
         delivery = self._delivery
         if delivery is None:
+            return
+        if self._state.artifact_custom_table_pending:
             return
         key = _artifact_key(artifact.artifact_id, artifact.artifact_version)
         self._set_state(
@@ -3054,6 +3104,190 @@ class ResearchObserverViewModel(ResearchObserverFacadeRouter, ObservableViewMode
             ),
             artifact_export_notice_key=notice_key,
             artifact_export_blocked_keys=blocked,
+        )
+
+    async def request_custom_table_export(self) -> None:
+        """自定义列横评导出（ADR-0021）：所选成果须已载入且含 ``object_rows``。
+
+        目标已存在时先进入覆盖确认（与普通导出同一目标事实口径），不直接写入。
+        """
+
+        delivery = self._delivery
+        if delivery is None:
+            self._set_state(
+                artifact_custom_table_error_key=ARTIFACT_DELIVERY_UNAVAILABLE_KEY,
+                artifact_custom_table_error_code=None,
+            )
+            return
+        if self._state.artifact_custom_table_pending:
+            return
+        # 与普通导出互斥（同一目标只能有一个在途写盘，检视 B3）。
+        if self._state.artifact_export_pending:
+            return
+        artifact, error_key = self._single_selected_artifact()
+        if artifact is None:
+            self._set_state(artifact_custom_table_error_key=error_key, artifact_custom_table_error_code=None)
+            return
+        path = self._state.artifact_export_target_path.strip()
+        if not path:
+            self._set_state(
+                artifact_custom_table_error_key=ARTIFACT_TARGET_PATH_EMPTY_KEY,
+                artifact_custom_table_error_code=None,
+            )
+            return
+        loaded = self._state.artifact_body_for(artifact.artifact_id, artifact.artifact_version)
+        if loaded is None or loaded.object_row_count <= 0 or not loaded.object_column_keys:
+            self._set_state(
+                artifact_custom_table_error_key=ARTIFACT_CUSTOM_TABLE_NO_ROWS_KEY,
+                artifact_custom_table_error_code=None,
+            )
+            return
+        key = _artifact_key(artifact.artifact_id, artifact.artifact_version)
+        if self._session_cleaned or self._artifact_is_cleaned(key):
+            self._set_state(
+                artifact_custom_table_error_key=ARTIFACT_COPY_INCOMPLETE_KEY,
+                artifact_custom_table_error_code=None,
+            )
+            return
+        self._track_inflight_cancellable()
+        self._set_state(
+            artifact_custom_table_pending=True,
+            artifact_custom_table_confirmation=None,
+            artifact_custom_table_result=None,
+            artifact_custom_table_error_key=None,
+            artifact_custom_table_error_code=None,
+            artifact_export_confirmation=None,
+        )
+        try:
+            probe = await delivery.inspect_target(target_path=path)
+        except asyncio.CancelledError:
+            self._set_state(artifact_custom_table_pending=False)
+            raise
+        except Exception as e:
+            self._set_state(
+                artifact_custom_table_pending=False,
+                artifact_custom_table_error_code=self._error_code(e),
+            )
+            return
+        if not bool(probe.exists):
+            await self._execute_custom_table_export(
+                artifact,
+                path,
+                expected_existing=False,
+                digest=None,
+                volume_serial=None,
+                file_id=None,
+            )
+            return
+        if bool(probe.is_reparse_point):
+            self._set_state(
+                artifact_custom_table_pending=False,
+                artifact_custom_table_error_key=ARTIFACT_TARGET_REPARSE_KEY,
+            )
+            return
+        if probe.digest is None or probe.volume_serial is None or probe.file_id is None:
+            self._set_state(
+                artifact_custom_table_pending=False,
+                artifact_custom_table_error_key=ARTIFACT_TARGET_UNREADABLE_KEY,
+            )
+            return
+        self._set_state(
+            artifact_custom_table_pending=False,
+            artifact_custom_table_confirmation=ArtifactExportTargetView(
+                artifact_key=key,
+                format="xlsx",
+                target_path=path,
+                size=probe.size,
+                digest=str(probe.digest),
+                volume_serial=int(probe.volume_serial),
+                file_id=int(probe.file_id),
+            ),
+        )
+
+    async def confirm_custom_table_export(self) -> None:
+        """按覆盖确认绑定的目标事实执行横评导出（目标变化由服务层拒绝）。"""
+
+        confirmation = self._state.artifact_custom_table_confirmation
+        if confirmation is None or self._state.artifact_custom_table_pending or self._state.artifact_export_pending:
+            return
+        artifact = self._selected_artifact(confirmation.artifact_key)
+        if artifact is None:
+            self._set_state(
+                artifact_custom_table_confirmation=None,
+                artifact_custom_table_error_key=ARTIFACT_NOT_FOUND_KEY,
+                artifact_custom_table_error_code=None,
+            )
+            return
+        await self._execute_custom_table_export(
+            artifact,
+            confirmation.target_path,
+            expected_existing=True,
+            digest=confirmation.digest,
+            volume_serial=confirmation.volume_serial,
+            file_id=confirmation.file_id,
+        )
+
+    def cancel_custom_table_export(self) -> None:
+        """取消横评导出覆盖确认（不写任何文件）。"""
+
+        if self._state.artifact_custom_table_pending:
+            return
+        self._set_state(artifact_custom_table_confirmation=None)
+
+    async def _execute_custom_table_export(
+        self,
+        artifact: SessionArtifactView,
+        target_path: str,
+        *,
+        expected_existing: bool,
+        digest: str | None,
+        volume_serial: int | None,
+        file_id: int | None,
+    ) -> None:
+        delivery = self._delivery
+        if delivery is None:
+            return
+        if self._state.artifact_export_pending:
+            return
+        self._set_state(
+            artifact_custom_table_pending=True,
+            artifact_custom_table_confirmation=None,
+            artifact_custom_table_result=None,
+            artifact_custom_table_error_key=None,
+            artifact_custom_table_error_code=None,
+        )
+        try:
+            result = await delivery.export_custom_table(
+                artifact_id=artifact.artifact_id,
+                artifact_version=artifact.artifact_version,
+                execution_id=artifact.execution_id,
+                round_id=artifact.round_id,
+                target_path=target_path,
+                expected_existing=expected_existing,
+                expected_digest=digest,
+                expected_volume_serial=volume_serial,
+                expected_file_id=file_id,
+                columns=(),
+            )
+        except asyncio.CancelledError:
+            self._set_state(artifact_custom_table_pending=False)
+            raise
+        except Exception as e:
+            self._set_state(
+                artifact_custom_table_pending=False,
+                artifact_custom_table_error_key=ARTIFACT_CUSTOM_TABLE_FAILED_KEY,
+                artifact_custom_table_error_code=self._error_code(e),
+            )
+            return
+        self._set_state(
+            artifact_custom_table_pending=False,
+            artifact_custom_table_result=CustomTableExportView(
+                target_path=str(result.target_path),
+                row_count=int(result.row_count),
+                column_count=len(result.column_keys),
+                byte_count=int(result.byte_count),
+                digest=str(result.digest),
+            ),
         )
 
     async def load_draft(self, session_id: str, draft_revision: int | None) -> None:

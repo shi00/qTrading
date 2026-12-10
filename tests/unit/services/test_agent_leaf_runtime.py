@@ -298,6 +298,51 @@ class TestResolveAgentModelBinding:
         assert profile["supports_image_input"] is False  # 视觉能力未证实不放行
         assert profile["supported_image_media_types"] == ()
         assert profile["supports_inline_system_prompts"] is False
+        assert "supports_tools" not in profile  # 无能力证据即未知，不乐观假定（R21）
+
+    def test_profile_reads_tool_support_evidence_from_frozen_connection(self) -> None:
+        """ERR-09：连接能力证据 ``capabilities["tools"]`` 显式声明时写入 Profile。"""
+
+        def _snapshot(support: str, *, source: str = "validation") -> ExecutionSnapshot:
+            return ExecutionSnapshot(
+                snapshot_id=f"snap-tools-{support}",
+                run_id=None,
+                config_revision=1,
+                routes=({"scenario_id": AGENT_RESEARCH_SCENARIO_ID, "candidates": ({"connection_id": "conn-1"},)},),
+                connections=(
+                    {
+                        "connection_id": "conn-1",
+                        "capabilities": {"tools": {"support": support, "source": source}},
+                    },
+                ),
+                business_contract_versions={},
+                security_scope_version=1,
+                created_at="2026-11-20T00:00:00.000000Z",
+            )
+
+        supported = cast("Mapping[str, Any]", model_profile_for_connection(_snapshot("supported"), "conn-1"))
+        unsupported = cast("Mapping[str, Any]", model_profile_for_connection(_snapshot("unsupported"), "conn-1"))
+        unknown = cast("Mapping[str, Any]", model_profile_for_connection(_snapshot("unknown"), "conn-1"))
+
+        assert supported["supports_tools"] is True
+        assert unsupported["supports_tools"] is False
+        assert "supports_tools" not in unknown
+
+    def test_profile_omits_tool_support_without_capability_evidence(self) -> None:
+        snapshot = ExecutionSnapshot(
+            snapshot_id="snap-no-tools",
+            run_id=None,
+            config_revision=1,
+            routes=({"scenario_id": AGENT_RESEARCH_SCENARIO_ID, "candidates": ({"connection_id": "conn-1"},)},),
+            connections=({"connection_id": "conn-1", "adapter_options": {}},),
+            business_contract_versions={},
+            security_scope_version=1,
+            created_at="2026-11-20T00:00:00.000000Z",
+        )
+
+        profile = cast("Mapping[str, Any]", model_profile_for_connection(snapshot, "conn-1"))
+
+        assert "supports_tools" not in profile
 
     def test_profile_reads_vision_evidence_from_frozen_connection(self) -> None:
         """S8 步骤 B：连接显式声明视觉证据时 Profile 放行 PNG/JPEG 直传。"""

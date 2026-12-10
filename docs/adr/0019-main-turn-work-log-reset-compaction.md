@@ -65,6 +65,18 @@
 - 日志内容仅存于内存，不写入日志/异常消息，不引入新的明文字段输出（R9）；
 - 不新增项目自有的观测指标，沿用 harness 既有的压缩 span 记录。
 
+## 窄修订：`compact_history` 按原因分流（2026-12-10，ERR-02）
+
+锁定版本新增 `InContextCompaction`（以会话自身模型与热缓存前缀生成「摘要 + 逐字引用」）后，主回合原先只挂 `TieredCompaction` 的装配对两类显式压缩请求无响应：用户手动「整理上下文 + 保留重点」（`reason='manual'`）会空转，`ContextWindowGate` 的阈值自救（`reason='threshold'`）与框架的 `context_overflow` 也无 `compact_history` 处理器可接，最终只能被窗口门拒绝外发。
+
+本修订在不改变上述 §1–§7 决策的前提下补充装配（`build_compaction_capabilities(mode="main_turn")`）：
+
+1. **自动原因零模型调用**：新增 `MainTurnResetCompactionBridge`，仅对 `manual` 之外的原因（`threshold` / `context_overflow` / `cache_expiry` / `model_requested` / `model_switch`）复用 `ResetCompaction(work_log, keep_messages=2)` 的重置语义（清空历史 + 指向同一工作日志的公告），压缩本身**不发起模型请求**；无安全切点时不伪造已压缩，压后仍超窗由 `ContextWindowGate` 终审拒绝。
+2. **仅手动压缩引入一次模型调用**：`InContextCompaction` 只接 `manual`（桥先被询问并对其放行），使用会话自身受治理模型与已缓存前缀，成本限于「整理指令 + 记录」的新增 token；它不引入独立摘要模型、不脱离账本，也不改变 §1「叶回合不启用重置」与 §3「重置只作最后一级 tier」的既有结论。
+3. **框架契约对齐**：`compact_history` 结果必须自带 `CompactionPart` 作为最新压缩边界，故桥把重置公告部件改写为 `CompactionPart`，保留的用户轮次与尾部工具对原样保留；能力顺序由 `CapabilityOrdering(wraps=[InContextCompaction])` 保证桥先于 `InContextCompaction`。
+
+上述分流使 §7「零模型调用」的表述收窄为「**自动压缩**零模型调用」；用户主动整理上下文属于显式交互，接受一次在上下文内的低成本模型调用。
+
 ## 后果（Consequences）
 
 - 主回合在极端上下文压力下可以「清空 + 指回日志」，减少因滑窗裁剪导致的重复工具调用与信息丢失。

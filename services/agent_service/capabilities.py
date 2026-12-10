@@ -28,7 +28,7 @@ from pydantic_ai.capabilities import (
     CompactionResult,
     FileUnderstanding,
 )
-from pydantic_ai.exceptions import UnexpectedModelBehavior
+from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -45,7 +45,11 @@ from pydantic_ai_harness.compaction import SummarizingCompaction
 from pydantic_ai_harness.planning import PlanItem, Planning, PlanStore, TaskStatus
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode, PlanItemSnapshot, PlanProposal
-from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUMMARY_PROMPT_DEFAULT
+from core.prompt_base import (
+    RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
+    RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    RESEARCH_SUMMARY_PROMPT_DEFAULT,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +322,8 @@ def build_summarizing_compaction(
     keep_messages: int,
     summary_prompt: str = RESEARCH_SUMMARY_PROMPT_DEFAULT,
     instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+    incremental_instruction: str = RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
+    max_summary_tokens: int | None = None,
     summary_window_tokens: int | None = None,
     summary_output_reserve_tokens: int = 0,
     tokenizer_model: str | None = None,
@@ -368,6 +374,13 @@ def build_summarizing_compaction(
         raise ValueError("summary_prompt must contain a `{messages}` placeholder and no other replacement field")
     if not isinstance(instructions, str) or not instructions.strip():
         raise ValueError("instructions must be non-empty text")
+    if not isinstance(incremental_instruction, str) or not incremental_instruction.strip():
+        raise ValueError("incremental_instruction must be non-empty text")
+    if max_summary_tokens is None:
+        # 摘要输出上限：不超过窗口预算的 1/4，且硬顶 4096 防摘要自身膨胀（ERR-05 配套）。
+        max_summary_tokens = min(max(max_tokens // 4, 1), 4096)
+    elif isinstance(max_summary_tokens, bool) or not isinstance(max_summary_tokens, int) or max_summary_tokens < 1:
+        raise ValueError("max_summary_tokens must be a positive int or None")
     if not isinstance(supports_image_input, bool):
         raise ValueError("supports_image_input must be a bool")
     if summary_window_tokens is not None and (
@@ -395,9 +408,11 @@ def build_summarizing_compaction(
     return SummarizingCompaction(
         model=None,
         max_tokens=max_tokens,
+        max_summary_tokens=max_summary_tokens,
         keep_messages=keep_messages,
         summary_prompt=summary_prompt,
         instructions=instructions,
+        incremental_instruction=incremental_instruction,
         summarization_capabilities=cast(Any, summarization_capabilities),
         retries=0,
         tool_return_max_chars=None,
@@ -755,8 +770,8 @@ class SummaryRequestWindowGuard(AbstractCapability[Any]):
         )
         if measured is None:
             # 以 harness 的「摘要失败」信号（UnexpectedModelBehavior）中止本次摘要，而不是
-            # 让超窗/不可估载荷外发：TieredCompaction 会跳过该层继续用更便宜的层压缩，
-            # 桥接器则放弃本次压缩并由最终窗口终审拒绝外发（fail-closed）。
+            # 让超窗/不可估载荷外发：TieredCompaction 内的 FallbackCompaction 会按链降级到
+            # 零成本滑窗层，桥接器则放弃本次压缩并由最终窗口终审拒绝外发（fail-closed）。
             raise UnexpectedModelBehavior(
                 "summary request input size unestimable (binary or unencodable input); refusing to summarize"
             )
@@ -1012,11 +1027,12 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
         )
         try:
             compacted = await strategy.compact(list(request.messages), ctx)
-        except (UnexpectedModelBehavior, AgentServiceError) as exc:
-            # 摘要请求超窗/不可估被守门拒绝（UnexpectedModelBehavior）或摘要链路策略拒绝：
-            # 本次压缩放弃，历史原样；后续窗口终审仍会拒绝外发（fail-closed），不会带
-            # 超窗载荷继续。
-            logger.warning("[OverflowCompactionBridge] summary refused: %s", exc)
+        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, AgentServiceError) as exc:
+            # 摘要请求超窗/不可估被守门拒绝（UnexpectedModelBehavior）、供应商拒发
+            # （ModelAPIError）或预算已尽（UsageLimitExceeded，2.80.0 起摘要请求提前
+            # 计入 WrapUpAtLimits）：本次压缩放弃，历史原样；后续窗口终审仍会拒绝
+            # 外发（fail-closed），不会带超窗载荷继续，也不把整叶炸毁。
+            logger.warning("[OverflowCompactionBridge] summary unavailable, skip compaction: %s", exc)
             return None
         if compacted == request.messages:
             return None
