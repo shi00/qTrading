@@ -449,13 +449,21 @@ class AIService:
         timeout: float = DEFAULT_ANALYSIS_TIMEOUT,
         json_mode: bool = True,
         on_chunk=None,
+        response_schema: type[BaseModel] | None = None,
     ) -> dict:
         """委托 LiteLLMClient._router_failover（L4：手写 failover 循环 → litellm.Router）。
 
         保留原签名以维持调用面（stock_analysis）与测试 patch 目标零改动。
+        ``response_schema``（S5-1）：旧链云端结构化输出契约，语义见 ``_router_failover``。
         """
         self._ensure_subservices()
-        return await self._litellm._router_failover(messages, timeout=timeout, json_mode=json_mode, on_chunk=on_chunk)
+        return await self._litellm._router_failover(
+            messages,
+            timeout=timeout,
+            json_mode=json_mode,
+            on_chunk=on_chunk,
+            response_schema=response_schema,
+        )
 
     async def verify_connection(self) -> bool:
         """委托 LiteLLMClient.verify_connection。"""

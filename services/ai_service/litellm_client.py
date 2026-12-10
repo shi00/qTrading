@@ -2796,6 +2796,7 @@ class LiteLLMClient:
         json_mode: bool = True,
         on_chunk=None,
         purpose: str = "analysis",
+        response_schema: type[BaseModel] | None = None,
     ) -> dict:
         """
         L4: 基于 litellm.Router 的带多供应商 fallback 的云端分析
@@ -2818,6 +2819,9 @@ class LiteLLMClient:
             json_mode: 是否启用 JSON 模式
             on_chunk: 流式回调
             purpose: 云端出口类别（SEC-01/SEC-03 审计用，默认 "analysis"）
+            response_schema: pydantic 输出契约（S5-1，可选）。json_mode 下且全部候选
+                模型均 supports_response_schema 时作为 response_format 下传；否则
+                保持既有 {"type": "json_object"}（不可判定/不支持即降级，不回归）。
 
         Returns:
             dict: 解析后的响应
@@ -2909,6 +2913,18 @@ class LiteLLMClient:
             }
             if json_mode:
                 router_params["response_format"] = {"type": "json_object"}
+            # P1-3 Phase 2（S5-1）：调用方提供 pydantic 输出契约、且本次全部候选模型
+            # 均支持 structured outputs 时，以契约替换 json_object 兜底（构造方式与
+            # 统一链 invoke_single_connection 同源：litellm 内部转为 json_schema 交给
+            # 供应商侧保证合规）。任一候选不支持则整体保持 json_object——Router 是
+            # 单请求多候选黑盒，无法逐候选差异化下参，向不支持 strict schema 的
+            # fallback 强塞契约会直接 400（旧链不允许该回归）。
+            if json_mode and response_schema is not None:
+                # 仅接受字符串候选（配置里的 llm_failover_models 可能含非字符串脏值，
+                # 能力探测不接受非模型 id）。
+                candidates = [m for m in (primary, *fallbacks) if isinstance(m, str) and m]
+                if all(_ai._check_response_schema_support(m) for m in candidates):
+                    router_params["response_format"] = response_schema
 
             # M17：真流收尾预算（绝对单调截止值），与请求超时同源；预算耗尽时
             # `_close_chat_stream` 取最短宽限。
