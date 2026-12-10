@@ -28,6 +28,7 @@ from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import replace
 from inspect import isawaitable
 from typing import TYPE_CHECKING, Any, Final, NamedTuple
 from urllib.parse import urlparse
@@ -139,6 +140,19 @@ def _resolve_effective_model(llm_config: dict, model_override: str | None) -> st
     provider = llm_config.get("provider", "")
     model_id = llm_config.get("model", "")
     return f"{provider}/{model_id}" if provider else model_id
+
+
+def _provider_from_routed_model(model: str | None) -> str | None:
+    """从 ``"<provider_id>/<model>"`` 形态提取 provider 段（F-02 计价上下文）。
+
+    failover 候选按 ``get_failover_config`` 约定为 ``<provider_id>/<model>``；裸模型名
+    或形态不完整返回 None（由品牌前缀回溯兜底），不做任何猜测。
+    """
+    if isinstance(model, str) and "/" in model:
+        provider, _, tail = model.partition("/")
+        if provider and tail:
+            return provider
+    return None
 
 
 async def _audit_egress_outcome(
@@ -2380,7 +2394,14 @@ class LiteLLMClient:
             raise
 
         await _audit_egress_outcome(status="sent", **audit_kwargs)
-        return chat_response
+        # F-02：回填命中连接的非敏感计价上下文——供应商常返回裸模型名
+        # （DeepSeek 官方 API 的 deepseek-chat），桥层据此还原 litellm 目录键并
+        # 回填 usage.cost（X-1 成本熔断）。provider/model 均为非敏感标识（R9）。
+        return replace(
+            chat_response,
+            provider=provider or None,
+            connection_model=resolved_connection.model or None,
+        )
 
     async def _consume_chat_stream(
         self,
@@ -2956,6 +2977,9 @@ class LiteLLMClient:
                             result["usage"]["prompt_tokens"],
                             result["usage"]["completion_tokens"],
                             usage_object=response.usage,
+                            # F-02：Router 返回裸模型名（如 deepseek-chat）时借
+                            # primary 的 provider 段补全计价目录键。
+                            provider=_provider_from_routed_model(primary),
                         )
 
                 # SEC-03（D8-04）：按真实结局记录。实际生效模型与 primary 不一致
@@ -3206,6 +3230,9 @@ class LiteLLMClient:
                 usage.get("prompt_tokens", 0),
                 usage.get("completion_tokens", 0),
                 usage_object=usage_object,
+                # F-02：流式 chunk 的 model 常为裸名（deepseek-chat），借 primary 的
+                # provider 段补全目录键，避免成本恒 None。
+                provider=_provider_from_routed_model(primary),
             )
         return result
 

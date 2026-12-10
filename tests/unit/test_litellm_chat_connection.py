@@ -359,6 +359,9 @@ class TestInvokeChatConnectionNonStream:
             output_tokens=20,
         )
         assert result.transport_state == "ok"
+        # F-02：命中连接的非敏感计价上下文随响应返回（桥层成本回填依据）
+        assert result.provider == "openai"
+        assert result.connection_model == "gpt-4o-mini"
         result.ensure_valid()
 
     async def test_user_multi_text_parts_preserve_order(self):

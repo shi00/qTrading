@@ -274,6 +274,7 @@ def _resolve_catalog_key(provider_id: str) -> str:
 # 仅用于能力/计价/分词查询键归一，不参与 UI 目录投影过滤（避免误删目录条目）。
 # 覆盖 litellm_prefix 与 litellm_catalog_key 不一致、或运行前缀被多供应商共享的品牌。
 _CATALOG_BRAND_PROVIDER_IDS: dict[str, str] = {
+    "deepseek": "deepseek",
     "qwen": "qwen",
     "glm": "zhipu",
     "chatglm": "zhipu",
