@@ -37,7 +37,10 @@ import flet as ft
 from core.model_management_types import ModelConfigurationConflictError
 from services.model_configuration_service import ModelConfigurationService
 from ui.components.config_panels.database_config_panel import DatabaseConfigPanel
-from ui.components.config_panels.model_connection_form import ModelConnectionForm
+from ui.components.config_panels.model_connection_form import (
+    ModelConnectionForm,
+    render_message as _render_message,
+)
 from ui.components.config_panels.scenario_route_editor import ScenarioRouteEditor
 from ui.components.config_panels.tushare_config_panel import TushareConfigPanel
 from ui.components.flet_type_helpers import (
@@ -214,11 +217,16 @@ def _resolve_database_validator(
     return database_vm.save_config
 
 
-def _render_message(msg: Message | None) -> str:
-    """渲染 Message 为本地化文本。"""
-    if msg is None:
-        return ""
-    return I18n.get(msg.key, **msg.params)
+def _build_connections_message(msg: Message | None) -> ft.Control | None:
+    """连接 VM 状态消息（F-08）：存在时渲染为文本，None/空串时不渲染。
+
+    与设置页共用 ``render_message``（解析 ``*_key`` 嵌套参数），保证「一键导入
+    LiteLLM 参考价」成功/失败在引导向导中同样有可见反馈。
+    """
+    text = _render_message(msg)
+    if not text:
+        return None
+    return ft.Text(text, size=AppStyles.FONT_SIZE_BODY_SM, color=AppColors.TEXT_SECONDARY)
 
 
 def _create_overview_card(
@@ -623,6 +631,17 @@ def _build_model_scenario_step(
             enable_enter_submit=False,  # UX-09: wizard 关闭 Enter 提交
             show_internal_save=False,  # §11.6: 向导隐藏组件内部保存按钮
         )
+    body_content: ft.Control = body
+    if substep < 3:
+        # F-08：向导复用的 ModelConnectionForm 不渲染 state.message，此处补上
+        # 「一键导入参考价」等操作的成功/失败反馈（设置页由其页头渲染，不重复）。
+        message_control = _build_connections_message(connections_vm.state.message)
+        if message_control is not None:
+            body_content = ft.Column(
+                [body, message_control],
+                spacing=AppStyles.SPACING_SM,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            )
     return ft.Column(
         [
             ft.Icon(ft.Icons.HUB, size=AppStyles.ICON_SIZE_XXL, color=AppColors.PRIMARY),
@@ -643,7 +662,7 @@ def _build_model_scenario_step(
             substep_indicators,
             ft.Container(height=10),
             ft.Container(
-                content=body,
+                content=body_content,
                 padding=AppStyles.SPACING_SM,
                 border_radius=8,
                 bgcolor=AppColors.SURFACE,

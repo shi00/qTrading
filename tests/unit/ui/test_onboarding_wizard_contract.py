@@ -490,14 +490,117 @@ class TestRenderMessage:
         assert _render_message(None) == ""
 
     def test_returns_translated_text_for_message(self):
-        """Message 对象返回 I18n.get 翻译文本。"""
+        """Message 对象返回 I18n.get 翻译文本（F-08：与设置页共用 render_message）。"""
         from ui.viewmodels import Message
         from ui.views.onboarding_wizard import _render_message
 
         msg = Message("wizard_status_ready")
-        with patch("ui.views.onboarding_wizard.I18n") as mock_i18n:
+        with patch("ui.components.config_panels.model_connection_form.I18n") as mock_i18n:
             mock_i18n.get.return_value = "Ready"
             assert _render_message(msg) == "Ready"
+
+
+class TestBuildConnectionsMessage:
+    """F-08：向导为 ``connections_vm.state.message`` 提供可见反馈。"""
+
+    def test_none_returns_no_control(self):
+        """无消息时不生成控件（不伪装空状态）。"""
+        from ui.views.onboarding_wizard import _build_connections_message
+
+        assert _build_connections_message(None) is None
+
+    def test_message_rendered_as_text_with_theme_tokens(self):
+        """存在消息时渲染 Text，字号/颜色使用 R23 token。"""
+        from ui.theme import AppColors, AppStyles
+        from ui.viewmodels import Message
+        from ui.views.onboarding_wizard import _build_connections_message
+
+        with patch("ui.components.config_panels.model_connection_form.I18n") as mock_i18n:
+            mock_i18n.get.return_value = "no price"
+            control = _build_connections_message(Message("model_connection_pricing_unavailable"))
+
+        assert isinstance(control, ft.Text)
+        assert control.value == "no price"
+        assert control.size == AppStyles.FONT_SIZE_BODY_SM
+        assert control.color == AppColors.TEXT_SECONDARY
+
+    def test_nested_capability_keys_resolved(self):
+        """thinking_key / vision_key 经共享辅助先翻译再填入主模板。"""
+        from ui.viewmodels import Message
+        from ui.views.onboarding_wizard import _build_connections_message
+
+        def _fake_get(key: str, **kwargs: object) -> str:
+            if key == "model_connection_option_on":
+                return "开启"
+            if key == "model_connection_option_off":
+                return "关闭"
+            return f"thinking={kwargs.get('thinking')};vision={kwargs.get('vision')}"
+
+        msg = Message(
+            "model_connection_test_success",
+            {
+                "thinking_key": "model_connection_option_on",
+                "vision_key": "model_connection_option_off",
+            },
+        )
+        with patch("ui.components.config_panels.model_connection_form.I18n") as mock_i18n:
+            mock_i18n.get.side_effect = _fake_get
+            control = _build_connections_message(msg)
+
+        assert isinstance(control, ft.Text)
+        assert control.value == "thinking=开启;vision=关闭"
+
+
+class TestModelStageConnectionMessage:
+    """F-08：step 3 模型子步骤渲染连接 VM 状态消息（设置页同源）。"""
+
+    def test_step3_renders_connections_message(
+        self,
+        mock_i18n_state,
+        mock_app_colors_state,
+        mock_onboarding_vms,
+    ):
+        from ui.viewmodels import Message
+        from ui.views.onboarding_wizard import OnboardingWizard
+
+        fake_vm = mock_onboarding_vms["onboarding"]
+        fake_vm._state = replace(fake_vm._state, current_step=3)
+        connections = mock_onboarding_vms["connections"]
+        connections._state = replace(
+            connections.state,
+            message=Message("model_connection_pricing_imported"),
+        )
+
+        component = make_component(OnboardingWizard)
+        page = _make_fake_page()
+        run_mount_effects(component, page)
+        with patch("ui.components.config_panels.model_connection_form.I18n") as mock_i18n:
+            mock_i18n.get.return_value = "IMPORTED"
+            result = render_once(component)
+
+        texts = [c.value for c in _find_by_type(result, ft.Text)]
+        assert "IMPORTED" in texts
+
+    def test_step3_without_message_renders_no_feedback(
+        self,
+        mock_i18n_state,
+        mock_app_colors_state,
+        mock_onboarding_vms,
+    ):
+        from ui.views.onboarding_wizard import OnboardingWizard
+
+        fake_vm = mock_onboarding_vms["onboarding"]
+        fake_vm._state = replace(fake_vm._state, current_step=3)
+
+        component = make_component(OnboardingWizard)
+        page = _make_fake_page()
+        run_mount_effects(component, page)
+        with patch("ui.components.config_panels.model_connection_form.I18n") as mock_i18n:
+            mock_i18n.get.return_value = "IMPORTED"
+            result = render_once(component)
+
+        texts = [c.value for c in _find_by_type(result, ft.Text)]
+        assert "IMPORTED" not in texts
 
 
 class TestCommitModelStage:
