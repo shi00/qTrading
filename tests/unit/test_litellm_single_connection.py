@@ -1612,6 +1612,38 @@ class TestResponseSchemaP13:
 
         assert mock_ac.await_args.kwargs["response_format"] == {"type": "json_object"}
 
+    async def test_capability_check_receives_catalog_model(self):
+        """F-04：能力查询按（连接原始 provider, 裸模型名）解析目录键，而非路由前缀。
+
+        qwen 的运行前缀是共享的 ``openai``（litellm_model=``openai/qwq-32b``），仅凭
+        拼好的路由串无法回溯 ``dashscope/qwq-32b``；必须把 catalog_model 传给能力查询。
+        """
+        from pydantic import BaseModel
+
+        class _Schema(BaseModel):
+            value: str
+
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+            patch("services.ai_service.litellm_client._check_response_schema_support", return_value=True) as mock_check,
+        ):
+            mock_ac.return_value = _fake_response()
+            request = _request(payload={"system_prompt": "s", "prompt": "p", "response_schema": _Schema})
+            await LiteLLMClient(MagicMock()).invoke_single_connection(
+                request,
+                _connection(
+                    provider="qwen",
+                    model="qwq-32b",
+                    api_base="https://dashscope.aliyuncs.com/compatible-mode/v1",
+                ),
+                request.deadline,
+                _attempt_context(),
+            )
+
+        mock_check.assert_called_once_with("dashscope/qwq-32b")
+        assert mock_ac.await_args.kwargs["model"] == "openai/qwq-32b"
+
     async def test_non_basemodel_schema_rejected_before_outbound(self):
         with (
             patch("services.ai_service._ensure_litellm_loaded", return_value=True),
