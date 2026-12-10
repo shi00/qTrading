@@ -9,6 +9,9 @@
     python scripts/detect_flaky.py --parallel 4 --reruns 2
     python scripts/detect_flaky.py --lf  # 仅复跑上次失败用例
     python scripts/detect_flaky.py --deselect tests/unit/slow_probe.py::test_x  # 排除不应每轮重复的慢测试
+    # 分片并行（CI nightly）：5 个 job 各跑 2 轮，报告汇总后由 --compare 统一比较
+    python scripts/detect_flaky.py --runs 2 --run-offset 0 --workdir flaky-runs
+    python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs
 
 退出码：
     0: 未检测到 flaky（所有运行结果一致且无失败用例）
@@ -195,6 +198,111 @@ def run_pytest_with_json_report(
     return result.returncode, report_path
 
 
+_RETURNCODE_SUFFIX = ".rc"
+
+
+def load_run_reports(workdir: Path, runs: int) -> tuple[list[dict[str, str]], list[Path], str | None]:
+    """读取 workdir 中的 run_1..run_N 报告与退出码侧车，按运行模式的同一规则校验。
+
+    分片并行时各 job 各自运行若干轮，汇总 job 无法拿到 pytest 子进程退出码，
+    故每轮额外写 ``run_N.rc``；侧车缺失即视为无法判定（fail-closed），
+    避免只凭报告文件把收集失败/中断冒充成有效轮次。
+
+    Returns:
+        (每轮 outcomes, 每轮报告路径, None)；校验失败时返回 ([], [], 原因)
+    """
+    runs_results: list[dict[str, str]] = []
+    run_files: list[Path] = []
+    for i in range(1, runs + 1):
+        report_path = workdir / f"run_{i}.json"
+        if not report_path.exists():
+            return [], [], f"运行 {i} 缺少 json-report（{report_path}）"
+        try:
+            outcomes = parse_json_report(report_path)
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            return [], [], f"运行 {i} json-report 不可解析（{type(exc).__name__}: {exc}）"
+        rc_path = report_path.with_suffix(_RETURNCODE_SUFFIX)
+        try:
+            returncode = int(rc_path.read_text(encoding="utf-8").strip())
+        except OSError:
+            # 缺失与不可读同属「拿不到退出码」，统一 fail-closed，避免以默认异常退出码冒充 flaky
+            return [], [], f"运行 {i} 缺少退出码记录或不可读（{rc_path}）"
+        except ValueError:
+            return [], [], f"运行 {i} 退出码记录不可解析（{rc_path}）"
+        invalid_reason = validate_run_result(returncode, outcomes)
+        if invalid_reason is not None:
+            return [], [], f"运行 {i} 无效：{invalid_reason}"
+        runs_results.append(outcomes)
+        run_files.append(report_path)
+    return runs_results, run_files, None
+
+
+def report_verdict(
+    runs_results: list[dict[str, str]],
+    run_files: list[Path],
+    run_numbers: list[int],
+    path: str,
+) -> int:
+    """对比多轮结果并输出报告。
+
+    Args:
+        run_numbers: 每轮对应的全局轮次号（分片运行为 run-offset+n，compare 为 1..N），
+            用于报告中的失败轮次与 stdout 摘要，避免分片日志出现自相矛盾的编号。
+
+    Returns:
+        0=无 flaky；1=有 flaky；2=无法判定（无有效运行或全部轮次一致失败）
+    """
+    if not runs_results:
+        print("✗ 无有效运行（--runs 必须大于 0）", file=sys.stderr)
+        return 2
+
+    flaky = identify_flaky_tests(runs_results)
+    # identify_flaky_tests 的 failed_runs 是位置序号（1-based），转换为全局轮次号
+    for result in flaky:
+        result.failed_runs = [run_numbers[i - 1] for i in result.failed_runs]
+
+    if not flaky:
+        # 结果一致但存在失败用例 → 一致失败，不是「无 flaky」，必须 fail-closed
+        consistent_failures = sorted(
+            {nodeid for run in runs_results for nodeid, outcome in run.items() if outcome in _FAILED_OUTCOMES}
+        )
+        if consistent_failures:
+            print(
+                f"✗ {len(run_numbers)} 轮结果一致，但存在 {len(consistent_failures)} 个一致失败用例，无法判定为无 flaky",
+                file=sys.stderr,
+            )
+            for nodeid in consistent_failures[:10]:
+                print(f"    {nodeid}", file=sys.stderr)
+            if len(consistent_failures) > 10:
+                print(f"    ...（其余 {len(consistent_failures) - 10} 个省略）", file=sys.stderr)
+            return 2
+
+    # 补充 stdout 摘要（从失败轮的 report 提取 longrepr）
+    for result in flaky:
+        summaries: list[str] = []
+        for run_number, run_result, report_path in zip(run_numbers, runs_results, run_files, strict=True):
+            if (
+                result.nodeid in run_result
+                and run_result[result.nodeid] in ("failed", "error")
+                and report_path.exists()
+            ):
+                try:
+                    data = json.loads(report_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    # 摘要只是辅助信息，读不到时跳过，不影响已完成的 flaky 判定
+                    continue
+                for t in data.get("tests", []):
+                    if t["nodeid"] == result.nodeid:
+                        call = t.get("call", {})
+                        longrepr = call.get("longrepr", "")
+                        if longrepr:
+                            summaries.append(f"run {run_number}: {longrepr}")
+        result.stdout_summary = " | ".join(summaries)
+
+    print(format_flaky_report(flaky, runs=len(run_numbers), path=path))
+    return 1 if flaky else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """主入口：解析参数、循环运行 pytest、识别 flaky、输出报告。
 
@@ -206,7 +314,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     parser = argparse.ArgumentParser(description="精确定位 flaky 测试")
     parser.add_argument("--path", default="tests/unit/", help="测试路径（默认 tests/unit/）")
-    parser.add_argument("--runs", type=int, default=10, help="运行次数（默认 10）")
+    parser.add_argument("--runs", type=int, default=10, help="运行次数（默认 10；--compare 时为期望总轮数）")
     parser.add_argument("--parallel", type=int, default=1, help="并行 worker 数（默认 1）")
     parser.add_argument("--reruns", type=int, default=0, help="每轮内失败重试次数（默认 0）")
     parser.add_argument("--lf", action="store_true", help="仅复跑上次失败用例")
@@ -222,6 +330,17 @@ def main(argv: list[str] | None = None) -> int:
         metavar="NODEID",
         help="排除指定 nodeid（可重复指定），用于跳过成本高且不应每轮重复的慢测试",
     )
+    parser.add_argument(
+        "--compare",
+        action="store_true",
+        help="不运行 pytest，仅比较 --workdir 中已有的 run_*.json（分片并行后由汇总 job 使用）",
+    )
+    parser.add_argument(
+        "--run-offset",
+        type=int,
+        default=0,
+        help="轮次编号偏移（分片并行时各 job 用不同偏移，报告文件名 run_<offset+n>.json 不冲突）",
+    )
     args = parser.parse_args(argv)
 
     if args.workdir:
@@ -233,15 +352,34 @@ def main(argv: list[str] | None = None) -> int:
         temp_workdir = tempfile.TemporaryDirectory(prefix="detect_flaky_")
         workdir = Path(temp_workdir.name)
 
+    if args.compare:
+        runs_results, run_files, invalid_reason = load_run_reports(workdir, args.runs)
+        if invalid_reason is not None:
+            print(f"✗ {invalid_reason}", file=sys.stderr)
+            if temp_workdir is not None:
+                temp_workdir.cleanup()
+            return 2
+        exit_code = report_verdict(runs_results, run_files, list(range(1, args.runs + 1)), path=args.path)
+        if temp_workdir is not None:
+            temp_workdir.cleanup()
+        return exit_code
+
     runs_results: list[dict[str, str]] = []
+    run_files: list[Path] = []
+    run_numbers: list[int] = []
 
     for i in range(args.runs):
-        print(f"运行 {i + 1}/{args.runs}...", flush=True)
-        report_path = workdir / f"run_{i + 1}.json"
+        run_number = args.run_offset + i + 1
+        if args.run_offset:
+            print(f"运行 {run_number}（本分片第 {i + 1}/{args.runs} 轮）...", flush=True)
+        else:
+            print(f"运行 {run_number}/{args.runs}...", flush=True)
+        report_path = workdir / f"run_{run_number}.json"
         # 复用已存在的 --workdir 时，上一轮遗留的同名报告会让「文件存在」不再等价于
-        # 「本轮刚生成」：先删除目标文件，使后续存在性检查与 stdout 摘要只读取本轮结果。
+        # 「本轮刚生成」：先删除目标文件与退出码侧车，使后续存在性检查只读取本轮结果。
         # 只清理本次目标路径，不动 --workdir 下用户的其他文件。
         report_path.unlink(missing_ok=True)
+        report_path.with_suffix(_RETURNCODE_SUFFIX).unlink(missing_ok=True)
         returncode, _ = run_pytest_with_json_report(
             test_path=args.path,
             report_path=report_path,
@@ -251,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
             deselect=args.deselect,
         )
         if not report_path.exists():
-            print(f"  ✗ 运行 {i + 1} 未生成 json-report", file=sys.stderr)
+            print(f"  ✗ 运行 {run_number} 未生成 json-report", file=sys.stderr)
             if temp_workdir is not None:
                 temp_workdir.cleanup()
             return 2
@@ -263,61 +401,21 @@ def main(argv: list[str] | None = None) -> int:
             invalid_reason = validate_run_result(returncode, outcomes)
         if invalid_reason is not None:
             # 无效轮次不能参与 flaky 判定，否则空报告/收集失败会以退出码 0 冒充「无 flaky」
-            print(f"  ✗ 运行 {i + 1} 无效：{invalid_reason}", file=sys.stderr)
+            print(f"  ✗ 运行 {run_number} 无效：{invalid_reason}", file=sys.stderr)
             if temp_workdir is not None:
                 temp_workdir.cleanup()
             return 2
+        # 记录退出码：分片并行时汇总 job 只能拿到报告文件，需据此复核报告与退出码一致。
+        report_path.with_suffix(_RETURNCODE_SUFFIX).write_text(str(returncode), encoding="utf-8")
         runs_results.append(outcomes)
+        run_files.append(report_path)
+        run_numbers.append(run_number)
         print(f"  returncode={returncode}, collected={len(outcomes)}", flush=True)
 
-    if not runs_results:
-        print("✗ 无有效运行（--runs 必须大于 0）", file=sys.stderr)
-        if temp_workdir is not None:
-            temp_workdir.cleanup()
-        return 2
-
-    flaky = identify_flaky_tests(runs_results)
-
-    if not flaky:
-        # 结果一致但存在失败用例 → 一致失败，不是「无 flaky」，必须 fail-closed
-        consistent_failures = sorted(
-            {nodeid for run in runs_results for nodeid, outcome in run.items() if outcome in _FAILED_OUTCOMES}
-        )
-        if consistent_failures:
-            print(
-                f"✗ {args.runs} 轮结果一致，但存在 {len(consistent_failures)} 个一致失败用例，无法判定为无 flaky",
-                file=sys.stderr,
-            )
-            for nodeid in consistent_failures[:10]:
-                print(f"    {nodeid}", file=sys.stderr)
-            if len(consistent_failures) > 10:
-                print(f"    ...（其余 {len(consistent_failures) - 10} 个省略）", file=sys.stderr)
-            if temp_workdir is not None:
-                temp_workdir.cleanup()
-            return 2
-
-    # 补充 stdout 摘要（从失败轮的 report 提取 longrepr）
-    for result in flaky:
-        summaries: list[str] = []
-        for i, run_result in enumerate(runs_results):
-            if result.nodeid in run_result and run_result[result.nodeid] in ("failed", "error"):
-                report_path = workdir / f"run_{i + 1}.json"
-                if report_path.exists():
-                    data = json.loads(report_path.read_text(encoding="utf-8"))
-                    for t in data.get("tests", []):
-                        if t["nodeid"] == result.nodeid:
-                            call = t.get("call", {})
-                            longrepr = call.get("longrepr", "")
-                            if longrepr:
-                                summaries.append(f"run {i + 1}: {longrepr}")
-        result.stdout_summary = " | ".join(summaries)
-
-    report = format_flaky_report(flaky, runs=args.runs, path=args.path)
-    print(report)
-
+    exit_code = report_verdict(runs_results, run_files, run_numbers, path=args.path)
     if temp_workdir is not None:
         temp_workdir.cleanup()
-    return 1 if flaky else 0
+    return exit_code
 
 
 if __name__ == "__main__":
