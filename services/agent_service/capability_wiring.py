@@ -48,6 +48,7 @@ from pydantic_ai_harness.compaction import (
     SlidingWindowCompaction,
     TieredCompaction,
 )
+from pydantic_ai_harness.adaptive_reasoning import AdaptiveReasoning
 from pydantic_ai_harness.announce_current_time import AnnounceCurrentTime
 from pydantic_ai_harness.convert_files import ConvertFiles
 from pydantic_ai_harness.detect_loops import DetectLoops
@@ -216,6 +217,35 @@ def build_agent_resilience_capabilities(
     )
 
 
+def _append_thinking_capabilities(
+    capabilities: list[AbstractCapability[Any]], thinking_policy: Mapping[str, Any] | None
+) -> None:
+    """按冻结连接的思考策略挂载原生 ``Thinking`` 与 ``AdaptiveReasoning``。
+
+    ``Thinking`` 负责总开关与 ``thinking_summary``；``AdaptiveReasoning`` 只输出
+    逐请求的 ``thinking`` 档位——起跑、工具失败、引用护栏打回重试走 ``deliberate``，
+    仅「全部工具结果成功」的续步降为 ``routine``。两者键集不相交（``thinking`` /
+    ``thinking_summary``），后挂的 ``AdaptiveReasoning`` 覆盖固定档位而不覆盖摘要，
+    满足「动态档位与 ``thinking_summary=True`` 叠加」的硬检查。
+    """
+
+    if thinking_policy is None:
+        return
+    effort = thinking_policy.get("effort")
+    capabilities.append(
+        Thinking(
+            effort=effort if effort is not None else True,
+            summary=thinking_policy.get("summary"),
+        )
+    )
+    capabilities.append(
+        AdaptiveReasoning(
+            deliberate=effort if isinstance(effort, str) else "high",
+            routine="low",
+        )
+    )
+
+
 def build_main_turn_capabilities(
     snapshot: ExecutionSnapshot,
     *,
@@ -234,7 +264,8 @@ def build_main_turn_capabilities(
       ``pillow-heif`` 解码）转成 JPEG/PNG 再外发，历史保留原图；
     - ``FileUnderstanding``：按已绑定模型 Profile 把读不懂的二进制附件展开成描述
       文本（ERR-11a：必须先建模型再建能力栈，不能拿不到模型就跳过）；
-    - ``Thinking``：仅在冻结连接显式声明 ``thinking`` 档位时挂载；
+    - ``Thinking`` + ``AdaptiveReasoning``：仅在冻结连接显式声明 ``thinking`` 档位时
+      挂载；后者按「起跑/失败/打回重试 vs 成功工具结果续步」动态调整档位，不改摘要；
     - C7 护栏：``ToolGuardrail``（工具参数不可见字符审查）+ ``OutputGuardrail``
       （成果文本清理）；
     - 窗口已知时挂 ``WorkLog``（单回合内存日志）+ 压缩分流（自动原因零模型重置 /
@@ -249,13 +280,7 @@ def build_main_turn_capabilities(
         *build_agent_resilience_capabilities(wrap_up_before_timeout=False),
     ]
     thinking_policy = resolve_leaf_thinking_policy(snapshot, scenario_id=scenario_id, connection_id=connection_id)
-    if thinking_policy is not None:
-        capabilities.append(
-            Thinking(
-                effort=thinking_policy.get("effort", True),
-                summary=thinking_policy.get("summary"),
-            )
-        )
+    _append_thinking_capabilities(capabilities, thinking_policy)
     window, candidate_windows = resolve_leaf_context_windows(
         snapshot, scenario_id=scenario_id, connection_id=connection_id
     )
@@ -851,7 +876,8 @@ def build_leaf_request_capabilities(
 
     另外装配 C8 容错护栏（:func:`build_agent_resilience_capabilities`：参数修复 /
     工具错误最小化 / 工具预算 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型
-    历史标注）与 C6 思考控制（``thinking_policy`` 显式给出时才挂 ``Thinking``）。
+    历史标注）与 C6 思考控制（``thinking_policy`` 显式给出时才挂 ``Thinking`` +
+    ``AdaptiveReasoning`` 动态档位）。
 
     摘要资产（``summary_prompt``/``summary_instructions``/``summary_keep_messages``）
     由调用方从研究配置注入；``summary_enabled=False`` 时只保留文件理解与窗口门
@@ -873,13 +899,7 @@ def build_leaf_request_capabilities(
             tool_budget_total=tool_budget_total, wrap_up_timeout_margin=wrap_up_timeout_margin
         ),
     ]
-    if thinking_policy is not None:
-        capabilities.append(
-            Thinking(
-                effort=thinking_policy.get("effort", True),
-                summary=thinking_policy.get("summary"),
-            )
-        )
+    _append_thinking_capabilities(capabilities, thinking_policy)
     window, candidate_windows = resolve_leaf_context_windows(
         snapshot, scenario_id=scenario_id, connection_id=connection_id
     )
