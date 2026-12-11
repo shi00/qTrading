@@ -1125,10 +1125,12 @@ class TestPendingAnswersAndDelivery:
             request_payload={"approve": True},
         )
         captured: list[tuple[str, Any]] = []
-        monkeypatch.setattr(
-            "services.agent_service.service.resolve_external_event",
-            lambda token, payload: captured.append((token, payload)),
-        )
+
+        async def _resolve(token: str, payload: Any) -> bool:
+            captured.append((token, payload))
+            return True
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
 
         outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
 
@@ -1154,10 +1156,12 @@ class TestPendingAnswersAndDelivery:
             ),
         )
         captured: list[tuple[str, Any]] = []
-        monkeypatch.setattr(
-            "services.agent_service.service.resolve_external_event",
-            lambda token, payload: captured.append((token, payload)),
-        )
+
+        async def _resolve(token: str, payload: Any) -> bool:
+            captured.append((token, payload))
+            return True
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
 
         outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
 
@@ -1186,10 +1190,12 @@ class TestPendingAnswersAndDelivery:
             leaf_questions=(LeafQuestionSpec("口径", "用哪个口径？", ("前复权", "不复权")),),
         )
         captured: list[tuple[str, Any]] = []
-        monkeypatch.setattr(
-            "services.agent_service.service.resolve_external_event",
-            lambda token, payload: captured.append((token, payload)),
-        )
+
+        async def _resolve(token: str, payload: Any) -> bool:
+            captured.append((token, payload))
+            return True
+
+        monkeypatch.setattr("services.agent_service.service.resolve_native_answer_event", _resolve)
 
         outcome = await _service(fake).deliver_answer(AnswerDeliveryRequest(user_scope="u1", command_record_id="cmd-1"))
 

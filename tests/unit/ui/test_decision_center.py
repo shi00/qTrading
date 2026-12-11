@@ -665,11 +665,12 @@ class TestDataConsent:
         from services.agent_service import data_consent as consent_module
 
         calls: list[tuple[str, bool]] = []
-        monkeypatch.setattr(
-            consent_module,
-            "resume_data_consent_wait",
-            lambda consent_id, *, approved: calls.append((consent_id, approved)) or True,
-        )
+
+        async def _resume(consent_id: str, *, approved: bool, token: str | None = None) -> bool:
+            calls.append((consent_id, approved))
+            return True
+
+        monkeypatch.setattr(consent_module, "resume_data_consent_wait", _resume)
         port = _FakeDataConsent()
         vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)
         _run(vm.refresh())
@@ -683,11 +684,12 @@ class TestDataConsent:
         from services.agent_service import data_consent as consent_module
 
         calls: list[tuple[str, bool]] = []
-        monkeypatch.setattr(
-            consent_module,
-            "resume_data_consent_wait",
-            lambda consent_id, *, approved: calls.append((consent_id, approved)) or True,
-        )
+
+        async def _resume(consent_id: str, *, approved: bool, token: str | None = None) -> bool:
+            calls.append((consent_id, approved))
+            return True
+
+        monkeypatch.setattr(consent_module, "resume_data_consent_wait", _resume)
         port = _FakeDataConsent()
         vm, _service = _vm(facts=(_consent_fact(),), data_consent=port)
         _run(vm.refresh())

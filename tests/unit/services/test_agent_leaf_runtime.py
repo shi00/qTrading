@@ -47,6 +47,7 @@ from services.agent_service.leaf_runtime import (
     AdmissionCountingExecutor,
     DaoLeafTicketGate,
     FrozenLaneBinding,
+    LeafBudgetClock,
     LeafDeadlineExhaustedError,
     LeafDeadlineUnavailableError,
     LeafModelBinding,
@@ -54,6 +55,7 @@ from services.agent_service.leaf_runtime import (
     build_actual_input_binder,
     build_leaf_runner,
     default_leaf_runtime,
+    extend_current_leaf_budget,
     install_leaf_runtime,
     leaf_call_identity,
     model_profile_for_connection,
@@ -61,6 +63,7 @@ from services.agent_service.leaf_runtime import (
     resolve_agent_model_binding,
     resolve_comparison_lane_freeze,
     resolve_leaf_data_consent,
+    set_current_leaf_budget,
 )
 from services.agent_service.data_consent import LEAF_DATA_CONSENT_REQUIRED, resume_data_consent_wait
 from services.agent_service.model import derive_model_call_id
@@ -472,6 +475,63 @@ class TestResolveAgentModelBinding:
         wiring = default_leaf_runtime()
         assert isinstance(wiring, LeafRuntimeWiring)
         assert wiring.data_consent_provider is resolve_leaf_data_consent
+
+
+class TestLeafBudgetClock:
+    """3-1：叶预算时钟吸收人答等待，且不接受臆造补偿值（R21）。"""
+
+    async def test_budget_overrides_deadline_and_absorbs_waits(self) -> None:
+        now = asyncio.get_running_loop().time()
+        clock = LeafBudgetClock(now + 5.0)
+        binding = LeafModelBinding(
+            executor=cast(Any, object()),
+            snapshot=_SNAPSHOT,
+            binding={},
+            deadline=now + 5.0,
+            budget=clock,
+        )
+
+        assert 0 < require_leaf_turn_timeout(binding) <= 5.0
+        clock.extend(30.0)
+        assert require_leaf_turn_timeout(binding) > 30.0
+        assert clock.deadline == pytest.approx(now + 35.0)
+
+    def test_extend_rejects_unverifiable_seconds(self) -> None:
+        clock = LeafBudgetClock(1_000.0)
+        for bad in (0.0, -1.0, float("nan"), float("inf"), True):
+            with pytest.raises(ValueError) as exc_info:
+                clock.extend(bad)
+            assert "finite positive number of seconds" in str(exc_info.value)
+        assert clock.deadline == 1_000.0
+
+    async def test_exhausted_budget_fails_even_with_future_deadline(self) -> None:
+        """携带时钟时以时钟为准：时钟耗尽即零外发，不回望陈旧 ``deadline``。"""
+
+        clock = LeafBudgetClock(asyncio.get_running_loop().time() - 1.0)
+        binding = LeafModelBinding(
+            executor=cast(Any, object()),
+            snapshot=_SNAPSHOT,
+            binding={},
+            deadline=asyncio.get_running_loop().time() + 60.0,
+            budget=clock,
+        )
+        with pytest.raises(LeafDeadlineExhaustedError) as exc_info:
+            require_leaf_turn_timeout(binding)
+        assert "deadline exhausted" in str(exc_info.value)
+
+    async def test_current_budget_extension_is_scoped_to_leaf_run(self) -> None:
+        clock = LeafBudgetClock(asyncio.get_running_loop().time() + 5.0)
+        before = clock.deadline
+
+        extend_current_leaf_budget(10.0)  # 未进入叶运行上下文：无操作
+        assert clock.deadline == before
+
+        with set_current_leaf_budget(clock):
+            extend_current_leaf_budget(10.0)
+            extend_current_leaf_budget(0.0)  # 零等待不补偿
+        assert clock.deadline == pytest.approx(before + 10.0)
+        extend_current_leaf_budget(10.0)  # 退出上下文后不再生效
+        assert clock.deadline == pytest.approx(before + 10.0)
 
 
 class TestResolveLeafDataConsent:
@@ -1373,7 +1433,7 @@ class TestLeafRunnerDataConsentApplication:
             await asyncio.sleep(0.05)
             approved = True
             for _ in range(200):
-                if resume_data_consent_wait("dec-1", approved=True):
+                if await resume_data_consent_wait("dec-1", approved=True):
                     return
                 await asyncio.sleep(0.01)
             raise AssertionError("data consent waiter was never registered")
@@ -1415,7 +1475,7 @@ class TestLeafRunnerDataConsentApplication:
         async def _deny_later() -> None:
             await asyncio.sleep(0.05)
             for _ in range(200):
-                if resume_data_consent_wait("dec-1", approved=False):
+                if await resume_data_consent_wait("dec-1", approved=False):
                     return
                 await asyncio.sleep(0.01)
             raise AssertionError("data consent waiter was never registered")
@@ -1457,3 +1517,45 @@ class TestLeafRunnerDataConsentApplication:
         finally:
             ActualInputBinderRegistry._reset_singleton()
             LeafTicketGateRegistry._reset_singleton()
+
+
+class TestLeafRunnerBudgetClock:
+    """3-1：runner 为叶运行建预算时钟，并让会诊连接共享同一时钟。"""
+
+    async def test_runner_attaches_shared_budget_clock(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        now = asyncio.get_running_loop().time()
+        advisor = LeafModelBinding(
+            executor=cast(Any, object()),
+            snapshot=_SNAPSHOT,
+            binding={},
+            deadline=now + 30.0,
+        )
+        seen: list[LeafModelBinding] = []
+
+        async def _model_binding(_context: LeafExecutionContext) -> LeafModelBinding:
+            return LeafModelBinding(
+                executor=cast(Any, object()),
+                snapshot=_SNAPSHOT,
+                binding={"data_consent": {"consent_id": "dec-1"}},
+                deadline=now + 30.0,
+                advisor=advisor,
+            )
+
+        async def _agent_runner(_model: Any, _context: Any, resolved: LeafModelBinding) -> NodeOutcome:
+            seen.append(resolved)
+            return NodeOutcome(node_id="n1", state="complete")
+
+        def _fake_gateway(_context: Any, _resolved: Any, *, dao: Any = None) -> Any:
+            return object()
+
+        monkeypatch.setattr("services.agent_service.leaf_runtime.build_gateway_model", _fake_gateway)
+        runner = build_leaf_runner(model_binding=_model_binding, agent_runner=_agent_runner)
+
+        outcome = await runner(_context())
+
+        assert outcome.state == "complete"
+        budget = seen[0].budget
+        assert isinstance(budget, LeafBudgetClock)
+        assert budget.deadline == pytest.approx(now + 30.0)
+        assert seen[0].advisor is not None
+        assert seen[0].advisor.budget is budget, "会诊连接必须共享同一预算时钟（否则等待顺延对会诊无效）"

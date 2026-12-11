@@ -88,6 +88,8 @@ hiddenimports = [
     "pydantic_ai.workspaces",
     "pydantic_ai.conversation",
     "pydantic_ai.conversation_store",
+    # 叶持久执行能力（ADR-0022）：DBOS 后端按能力惰性注册 workflow / step。
+    "pydantic_ai.durable_exec.dbos",
     "pydantic_ai_harness",
     "pydantic_ai_harness.compaction",
     "pydantic_ai_harness.planning",

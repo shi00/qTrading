@@ -36,6 +36,7 @@ from dbos import DBOS
 from services.agent_service.workflows import (
     ANSWER_MESSAGE_TOPIC,
     LEAF_EXECUTE_STEP_NAME,
+    LEAF_TERMINAL_STEP_NAME,
     ActualInputBinderRegistry,
     ActualInputBinding,
     AnswerConsumerRegistry,
@@ -76,6 +77,7 @@ from services.agent_service.workflows import (
     leaf_ticket_slot_id,
     leaf_workflow_id,
     receive_pending_answers,
+    record_leaf_terminal,
     record_plan_admission,
     record_research_terminal_state,
     release_leaf_ticket,
@@ -785,6 +787,38 @@ def test_leaf_step_evidence_absent(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
     assert asyncio.run(_leaf_step_evidence("wf:a")) == (False, None)
+
+
+def test_leaf_step_evidence_prefers_terminal_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    """3-1：终态 step 是唯一成果证据，优先于旧执行 step 的记录（不取陈旧成果）。"""
+
+    async def fake_steps(workflow_id: str) -> list[dict[str, object]]:
+        return [
+            {"function_name": LEAF_EXECUTE_STEP_NAME, "output": _outcome("a", state="failed").to_wire()},
+            {"function_name": LEAF_TERMINAL_STEP_NAME, "output": _outcome("a", state="partial").to_wire()},
+        ]
+
+    monkeypatch.setattr(DBOS, "list_workflow_steps_async", fake_steps)
+    assert asyncio.run(_leaf_step_evidence("wf:a")) == (True, _outcome("a", state="partial").to_wire())
+
+
+def test_record_leaf_terminal_records_verified_wire() -> None:
+    """叶终态 step：核验节点身份后原样返回终态 wire（记录即实际退出证据）。"""
+
+    payload = build_leaf_payload(execution_id="exec-1", round_id="round-1", plan_digest="b" * 64, node=_node("a"))
+    wire = _outcome("a").to_wire()
+
+    assert asyncio.run(record_leaf_terminal(payload, wire)) == wire
+
+
+def test_record_leaf_terminal_rejects_foreign_node() -> None:
+    """终态记录的节点身份必须与载荷一致（不把别的叶成果写成本叶终态）。"""
+
+    payload = build_leaf_payload(execution_id="exec-1", round_id="round-1", plan_digest="b" * 64, node=_node("a"))
+
+    with pytest.raises(AgentValidationError) as excinfo:
+        asyncio.run(record_leaf_terminal(payload, _outcome("b").to_wire()))
+    assert excinfo.value.code == "outcome_identity_mismatch"
 
 
 def test_verify_projects_recorded_outcome_after_cancel(monkeypatch: pytest.MonkeyPatch) -> None:

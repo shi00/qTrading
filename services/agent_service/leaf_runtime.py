@@ -24,7 +24,9 @@ import asyncio
 import functools
 import logging
 import math
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol, cast
@@ -47,6 +49,7 @@ from services.agent_service.comparison import (
 from services.agent_service.data_consent import (
     LEAF_DATA_CONSENT_REQUIRED,
     consent_payload_covers_dispatch,
+    data_consent_wait_token,
     ensure_pending_data_consent,
     is_data_consent_usable,
     wait_for_data_consent_approval,
@@ -102,6 +105,8 @@ class LeafModelBinding:
     #: C2 附加会诊连接绑定（快照收窄到会诊连接 + 其独立 15 键资料上下文）；
     #: ``None`` = 未声明 / 未授权 / 比较路冻结，不挂载会诊（零外发）。
     advisor: LeafModelBinding | None = None
+    #: 运行期预算时钟（装配时创建，可吸收人答/审批等待）；携带时优先于 ``deadline``。
+    budget: LeafBudgetClock | None = None
 
 
 class LeafDeadlineUnavailableError(RuntimeError):
@@ -112,19 +117,80 @@ class LeafDeadlineExhaustedError(RuntimeError):
     """冻结绝对期限已耗尽——叶不再发起任何模型外发。"""
 
 
-def require_leaf_turn_timeout(binding: LeafModelBinding) -> float:
-    """本回合可用剩余秒数（同一冻结绝对期限派生，不做默认回退）。
+class LeafBudgetClock:
+    """叶预算时钟：冻结绝对期限 + 外部等待补偿（人答/审批不占模型预算）。
 
-    桥层要求 ``ModelSettings['timeout']`` 为正数（缺失即协议失败），因此叶必须
-    交出真实剩余预算；绑定期限不可核验与已耗尽分别以稳定异常表达，调用方据此
-    如实失败（R21：不以臆造默认预算继续外发）。
-
-    Raises:
-        LeafDeadlineUnavailableError: 期限缺失 / 非有限数 / 非正（装配事实不成立）。
-        LeafDeadlineExhaustedError: 期限已耗尽。
+    叶执行已在 workflow 代码内运行：模型桥、工具审批与叶内追问都从这一时钟取
+    剩余预算。工具审批、叶内追问属于「等人」而非「算」，其流逝时间不应吃模型
+    预算，故每段等待结束后按**实测** elapsed 顺延绝对期限。``extend`` 只放宽不
+    缩短，且拒绝非有限 / 非正数：不以臆造数值延长预算（R21）。
     """
 
-    deadline = binding.deadline
+    __slots__ = ("_deadline",)
+
+    def __init__(self, deadline: float) -> None:
+        self._deadline = float(deadline)
+
+    @property
+    def deadline(self) -> float:
+        """当前绝对期限（单调时钟秒；只随 :meth:`extend` 单调增大）。"""
+
+        return self._deadline
+
+    def remaining(self) -> float:
+        """本回合可用剩余秒数（期限不可核验 / 已耗尽分别抛稳定异常）。"""
+
+        return _require_remaining(self._deadline)
+
+    def extend(self, seconds: float) -> None:
+        """按实测外部等待时长顺延期限。
+
+        Raises:
+            ValueError: ``seconds`` 非有限数或非正（不猜默认补偿值）。
+        """
+
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int | float)
+            or not math.isfinite(float(seconds))
+            or float(seconds) <= 0
+        ):
+            raise ValueError("leaf budget extension must be a finite positive number of seconds")
+        self._deadline += float(seconds)
+
+
+#: 当前叶运行的预算时钟（工具审批 / 追问等待据此顺延；叶外调用为空）。
+_current_leaf_budget: ContextVar[LeafBudgetClock | None] = ContextVar("leaf_budget_clock", default=None)
+
+
+@contextmanager
+def set_current_leaf_budget(clock: LeafBudgetClock) -> Iterator[None]:
+    """在本次叶运行期间公开预算时钟（工具审批 / 追问等待据此顺延）。"""
+
+    token = _current_leaf_budget.set(clock)
+    try:
+        yield
+    finally:
+        _current_leaf_budget.reset(token)
+
+
+def extend_current_leaf_budget(seconds: float) -> None:
+    """把一段实测外部等待顺延进当前叶预算（未处于叶运行上下文或时长为 0 即无操作）。"""
+
+    clock = _current_leaf_budget.get()
+    if clock is not None and seconds > 0:
+        clock.extend(seconds)
+
+
+def current_leaf_budget() -> LeafBudgetClock | None:
+    """当前叶运行的预算时钟（不在叶运行上下文时为 ``None``）。"""
+
+    return _current_leaf_budget.get()
+
+
+def _require_remaining(deadline: float) -> float:
+    """按绝对期限算剩余秒数（期限事实不可核验 / 已耗尽分别抛稳定异常）。"""
+
     if (
         isinstance(deadline, bool)
         or not isinstance(deadline, int | float)
@@ -136,6 +202,25 @@ def require_leaf_turn_timeout(binding: LeafModelBinding) -> float:
     if remaining <= 0:
         raise LeafDeadlineExhaustedError("leaf absolute deadline exhausted (no further outbound)")
     return remaining
+
+
+def require_leaf_turn_timeout(binding: LeafModelBinding) -> float:
+    """本回合可用剩余秒数（同一冻结绝对期限派生，不做默认回退）。
+
+    桥层要求 ``ModelSettings['timeout']`` 为正数（缺失即协议失败），因此叶必须
+    交出真实剩余预算；携带运行期 :class:`LeafBudgetClock` 时以时钟为准（可吸收
+    人答等待），否则退回绑定 ``deadline``。绑定期限不可核验与已耗尽分别以稳定
+    异常表达，调用方据此如实失败（R21：不以臆造默认预算继续外发）。
+
+    Raises:
+        LeafDeadlineUnavailableError: 期限缺失 / 非有限数 / 非正（装配事实不成立）。
+        LeafDeadlineExhaustedError: 期限已耗尽。
+    """
+
+    budget = binding.budget
+    if budget is not None:
+        return budget.remaining()
+    return _require_remaining(binding.deadline)
 
 
 #: 叶身份 → 冻结模型绑定（生产实现按场景路由解析；不可用即抛错，零模型外发）。
@@ -1069,7 +1154,15 @@ def build_leaf_runner(
         if resolved.binding.get("require_data_consent") is True:
             binding = await data_consent_producer(context, resolved) if data_consent_producer is not None else None
             if binding is not None and binding.state is DataConsentState.PENDING:
-                approved = await wait_for_data_consent_approval(binding.consent_id)
+                # 持久等待令牌由叶 workflow 身份 + consent_id 确定性派生：workflow 重放
+                # 与答复侧复算同一令牌（ADR-0022 3-2）。
+                wait_token = data_consent_wait_token(
+                    execution_id=context.execution_id,
+                    round_id=context.round_id,
+                    node_id=context.node.node_id,
+                    consent_id=binding.consent_id,
+                )
+                approved = await wait_for_data_consent_approval(binding.consent_id, token=wait_token)
                 if approved:
                     # 批准事实已落库：重新解析绑定（逐派发新鲜核权，不信内存 payload）。
                     resolved = await model_binding(context)
@@ -1081,6 +1174,11 @@ def build_leaf_runner(
                     context.node.node_id,
                 )
                 return NodeOutcome(node_id=context.node.node_id, state="failed", error_code=LEAF_DATA_CONSENT_REQUIRED)
+        # 时钟在全部派发前等待之后创建：资料许可人审的时长不进入模型预算（重新解析的
+        # 期限已按此刻重算，故不再二次补偿）；运行期工具审批 / 追问等待由时钟顺延。
+        budget = LeafBudgetClock(resolved.deadline)
+        advisor = None if resolved.advisor is None else replace(resolved.advisor, budget=budget)
+        resolved = replace(resolved, budget=budget, advisor=advisor)
         model = build_gateway_model(context, resolved, dao=dao)
         return await agent_runner(model, context, resolved)
 

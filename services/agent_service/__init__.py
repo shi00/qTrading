@@ -116,7 +116,6 @@ from services.agent_service.sources import BusinessSourceService
 from services.agent_service.tool_boundary import DaoToolBoundaryPort
 from services.agent_service.tool_grants import DaoToolGrantPort
 from services.agent_service.tool_runtime import (
-    InFlightApprovalTokens,
     ToolRunScope,
     ToolRuntime,
     ToolRuntimeFactory,
@@ -165,7 +164,6 @@ __all__ = [
     "FastMCPSession",
     "FrozenSelectionPolicy",
     "GovernedTurnResult",
-    "InFlightApprovalTokens",
     "JsonSchemaToolValidator",
     "LaneStopOutcome",
     "LaneWithdrawal",

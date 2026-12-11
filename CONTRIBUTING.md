@@ -761,6 +761,7 @@ except Exception as e:
 - [0019-main-turn-work-log-reset-compaction.md](./docs/adr/0019-main-turn-work-log-reset-compaction.md) — 主回合工作日志与重置压缩（窗口已知时 WorkLog + ResetCompaction 作为 TieredCompaction 最后一级；单回合内存日志，不跨回合）
 - [0020-main-turn-postgres-conversation-store.md](./docs/adr/0020-main-turn-postgres-conversation-store.md) — 主回合会话历史底座（PostgresConversationStore + fork 与 AgentDao 同事务；旧会话一次性种子、公开历史表不迁移）
 - [0021-dynamic-table-ast-compile.md](./docs/adr/0021-dynamic-table-ast-compile.md) — 动态列横评表的 AST 校验编译与 Excel 直出（不用官方 DynamicOutput；列契约→确定性源码→AST 白名单→exec→openpyxl）
+- [0022-leaf-agent-dbos-durability.md](./docs/adr/0022-leaf-agent-dbos-durability.md) — 叶 Agent 接入 DBOSDurability 与跨重启持久外部事件等待（工作流代码运行 + step 化确定性拆分 + 三处等待统一持久化；分阶段实施）
 
 ### docs/governance/ — 治理类机器可读文件
 

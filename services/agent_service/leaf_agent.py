@@ -37,6 +37,7 @@ from typing import Any, Final, Literal, Protocol, cast
 from pydantic_ai import Agent, RunContext, ToolOutput, UnexpectedModelBehavior
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
+from pydantic_ai.durable_exec.dbos import DBOSDurability
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelFeatureUnsupportedError,
@@ -80,8 +81,10 @@ from services.agent_service.leaf_runtime import (
     LeafDeadlineUnavailableError,
     LeafExecutionContext,
     LeafModelBinding,
+    extend_current_leaf_budget,
     leaf_call_identity,
     require_leaf_turn_timeout,
+    set_current_leaf_budget,
 )
 from services.agent_service.model import GatewayModel, ModelTurnRefusedError
 from services.agent_service.research_budget import research_cost_limit_usd
@@ -851,8 +854,8 @@ def _leaf_wrap_up_timeout_margin(binding: LeafModelBinding) -> float:
     """收尾余量：绑定剩余期限的 10%，封顶 15s；期限不可核验/已耗尽取 0（不提前收尾）。
 
     2.80.0 起 ``WrapUpAtLimits`` 的摘要与收尾请求提前计入预算，收尾余量须按真实
-    期限给出，避免在 ``agent.run(timeout=...)`` 触发前抢救 partial 成果的时间被
-    摘要请求吃光（ERR-11e）。
+    期限给出，避免在模型请求超时（``model_settings['timeout']``）触发前抢救 partial
+    成果的时间被摘要请求吃光（ERR-11e）。
     """
 
     try:
@@ -1035,6 +1038,9 @@ def _leaf_token_answerer(
                 "leaf_question",
             )
         ttl = min(LEAF_ASK_USER_MAX_TIMEOUT_SECONDS, require_leaf_turn_timeout(binding))
+        # 等用户澄清不是叶计算时间：发令牌即按本次等待的上界（TTL）顺延预算，答复早到
+        # 只是少顺延（保守上界，不缩短既有预算）；重放时时钟重新按冻结期限建立。
+        extend_current_leaf_budget(ttl)
         expires_at = (datetime.now(UTC) + timedelta(seconds=ttl)).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         await dao.save_leaf_question_decision(
             SaveLeafQuestionDecisionRequest(
@@ -1111,9 +1117,9 @@ async def run_leaf_agent(
     ``frozen_deep_review_provider`` 提供受理时冻结的深度复核开关，不可核验即按
     未开启处理（不因损坏载荷额外外发自查回合）。
 
-    期限：每个模型回合的 ``ModelSettings['timeout']`` 与 SDK 运行期限都取自绑定
-    冻结绝对期限的剩余秒数（``require_leaf_turn_timeout``）；期限不可核验 / 已耗尽
-    即零外发失败，不以默认预算继续（R21）。
+    期限：每个模型回合的 ``ModelSettings['timeout']`` 取自绑定预算的剩余秒数
+    （``require_leaf_turn_timeout``；人答等待经预算时钟顺延，故不设外层 run
+    timeout）；期限不可核验 / 已耗尽即零外发失败，不以默认预算继续（R21）。
     ``on_event`` 为受治理公开事件回调（观察语义，异常隔离）；提供时经 SDK 真实
     流路径驱动，截断（无 finish 确认）或收尾未核按协议失败收敛，不保存成果。
     """
@@ -1409,6 +1415,10 @@ async def run_leaf_agent(
         if on_event is not None
         else None
     )
+    # 持久执行：叶在 workflow 代码内运行，模型请求 / MCP IO 记为 DBOS step，工具审批、
+    # 叶内追问与外部等待经持久事件跨进程恢复（ADR-0022）。事件流必须**能力级**绑定：
+    # run 级 handler 在持久执行下只能等每个模型请求结束后重放事件，UI 会失去逐片流式。
+    capabilities = (*capabilities, DBOSDurability(event_stream_handler=event_stream_handler))
     output_spec = build_leaf_output_type(binding.profile)
 
     async def _run_once(output_type: Any) -> Any:
@@ -1426,14 +1436,20 @@ async def run_leaf_agent(
             max_tool_concurrency=4,
         )
         settings = _turn_model_settings()
-        return await agent.run(
+        # 不传 run 级 ``timeout`` / ``event_stream_handler``：期限由每回合
+        # ``model_settings['timeout']`` 给出（人答等待经预算时钟顺延，外层总时限会把
+        # 等人的时间算成模型超时），事件流由 ``DBOSDurability`` 能力承载。
+        run = agent.run(
             _leaf_prompt(context, predecessor_summaries),
             deps=deps,
             model_settings=settings,
-            timeout=settings["timeout"],
             usage_limits=_leaf_usage_limits(),
-            event_stream_handler=event_stream_handler,
         )
+        if binding.budget is None:
+            return await run
+        # 预算时钟只在本次运行期间可见：工具审批 / 追问等待按实测时长顺延预算。
+        with set_current_leaf_budget(binding.budget):
+            return await run
 
     try:
         try:
