@@ -851,7 +851,9 @@ def model_profile_for_connection(snapshot: ExecutionSnapshot, connection_id: str
     中最严者，未知显式 ``None``（R21）；视觉能力仅在冻结连接显式声明
     ``supports_image_input: true`` 时放行，未证实即 ``False``（不放行图片）；
     ``supports_inline_system_prompts=False`` 使原生 ``prepare_messages``
-    把压缩回执/计划提醒转为 ``<system>`` 包裹文本（B2）。
+    把压缩回执/计划提醒转为 ``<system>`` 包裹文本（B2）；
+    ``user_lookalike_note_wording="pasted_content"`` 让用户粘贴的研报正文
+    （含 ``<system>`` 类标记）按内容阅读而非当作指令（方案 §三#11）。
     """
 
     window, candidate_windows = resolve_leaf_context_windows(
@@ -871,6 +873,9 @@ def model_profile_for_connection(snapshot: ExecutionSnapshot, connection_id: str
         "supports_image_input": supports_image,
         "supported_image_media_types": image_media_types,
         "supports_inline_system_prompts": False,
+        # 用户会把研报正文（常含 <system> 等标记）粘进对话：选「pasted_content」措辞，
+        # 让模型把这类文本读作用户粘贴的内容，而不是应用下发的指令（方案 §三#11）。
+        "user_lookalike_note_wording": "pasted_content",
     }
     if supports_tools is not None:
         profile_kwargs["supports_tools"] = supports_tools

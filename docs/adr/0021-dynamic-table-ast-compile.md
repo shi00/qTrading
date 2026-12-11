@@ -1,6 +1,7 @@
 # ADR-0021: 动态列横评表的 AST 校验编译与 Excel 直出
 
-- 状态：提议（Proposed）
+- 状态：已接受（Accepted，2026-12-11 维护者验收）
+- 验收证据：`AgentArtifactDelivery.export_custom_table` + `object_rows` 投影 + 成果区导出入口 + E3 覆盖确认落地，键规范化/整列类型/导出互斥均有测试（PR #2790）
 - 日期：2026-12-09
 - 决策人：架构维护者
 - 关联：`reviews/pydantic-ai upgrade.md`（Phase 3 DynamicOutput 项）、`services/agent_service/dynamic_table.py`、`services/agent_service/delivery_render.py`、ADR-0017（版本单一来源）
