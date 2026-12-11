@@ -217,6 +217,90 @@ class TestSaveToolDecision:
         assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
 
 
+class TestAdmitUsageAndSaveToolDecision:
+    """准入计数与决定落库同一事务（DBOS step 至少一次下的 exact-once）。
+
+    ``tool_runtime`` 的审批步骤可能在「决定已提交、step 结果未落盘」时重跑；合并
+    事务保证「有决定 ⇔ 已准入」，重跑命中既有决定即零计数、零新行。
+    """
+
+    @staticmethod
+    def _execution(*, kind: str = "root", attempts: int = 0, calls: int = 0, active_ms: int = 0) -> Any:
+        return SimpleNamespace(
+            execution_kind=kind,
+            model_attempt_count=attempts,
+            tool_call_count=calls,
+            active_ms=active_ms,
+        )
+
+    async def test_new_decision_charges_one_tool_call_and_writes_both_rows(self) -> None:
+        dao, conn = _dao(
+            _Result(first=None),  # 既有决定：无
+            _Result(),  # guard 幂等预置
+            _Result(first=SimpleNamespace(slot_id="guard")),  # guard 行锁
+            _Result(first=self._execution()),  # execution 行锁
+            _Result(first=SimpleNamespace(model_attempt_count=0, tool_call_count=0, root_active_ms=0)),
+            _Result(),  # UPDATE agent_execution（计数）
+            _Result(scalar=0),  # presentation_batch_seq
+            _Result(),  # INSERT agent_decision
+            _Result(),  # INSERT agent_operation
+        )
+
+        fact = await dao.admit_usage_and_save_tool_decision(_request())
+
+        assert fact.grant_state is ToolGrantState.PENDING
+        assert fact.grant_revision == 1
+        assert len(conn.statements) == 9
+        # tool_calls=1 的计数与决定/operation 同事务落定。
+        assert conn.statements[5].compile().params["tool_call_count"] == 1
+        assert conn.statements[7].compile().params["grant_state"] == "pending"
+        assert conn.statements[8].compile().params["phase"] == "prepared"
+
+    async def test_existing_decision_returns_fact_without_charging(self) -> None:
+        existing = SimpleNamespace(
+            execution_id="execution-1",
+            round_id="round-1",
+            tool_call_id="call-1",
+            grant_id="grant-9",
+            grant_revision=2,
+            grant_state="claimed",
+            question_payload=None,
+        )
+        dao, conn = _dao(
+            _Result(first=existing),
+            _Result(first=SimpleNamespace(operation_id="operation-1")),
+        )
+
+        fact = await dao.admit_usage_and_save_tool_decision(_request())
+
+        assert fact.grant_state is ToolGrantState.CLAIMED
+        assert fact.grant_revision == 2
+        # 重放只读既有事实：零计数、零新行、不碰资源 guard。
+        assert len(conn.statements) == 2
+        rendered = [str(stmt) for stmt in conn.statements]
+        assert not any("UPDATE agent_execution" in sql for sql in rendered)
+        assert not any("INSERT INTO agent_resource_slot" in sql for sql in rendered)
+        assert not any("INSERT INTO agent_decision" in sql for sql in rendered)
+
+    async def test_budget_blocked_writes_neither_decision_nor_count(self) -> None:
+        dao, conn = _dao(
+            _Result(first=None),
+            _Result(),
+            _Result(first=SimpleNamespace(slot_id="guard")),
+            _Result(first=self._execution(calls=200)),
+            _Result(first=SimpleNamespace(model_attempt_count=0, tool_call_count=200, root_active_ms=0)),
+        )
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await dao.admit_usage_and_save_tool_decision(_request())
+
+        assert excinfo.value.code is AgentErrorCode.BUDGET_BLOCKED
+        rendered = [str(stmt) for stmt in conn.statements]
+        assert not any("UPDATE agent_execution" in sql for sql in rendered)
+        assert not any("INSERT INTO agent_decision" in sql for sql in rendered)
+        assert not any("INSERT INTO agent_operation" in sql for sql in rendered)
+
+
 _MISSING: Any = object()
 
 

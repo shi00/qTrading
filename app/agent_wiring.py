@@ -978,7 +978,7 @@ def _gated_launcher(*, launch_allowed: bool) -> Callable[[AgentRuntimeHandle], N
 
 #: 工作流代码修订：Agent 主回合/压缩原生化等改变运行语义的版本递增，
 #: 使旧在途 workflow 不与新代码重放混淆（产品版本仍以 pyproject 为唯一正本）。
-AGENT_WORKFLOW_CODE_REVISION: Final[str] = "7"
+AGENT_WORKFLOW_CODE_REVISION: Final[str] = "8"
 
 
 def _read_pyproject_version() -> str | None:

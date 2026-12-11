@@ -32,6 +32,7 @@ from pydantic_ai.capabilities import (
     PrepareTools,
     Thinking,
 )
+from pydantic_ai.durable_exec.dbos import DBOSDurability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
 from pydantic_ai.messages import CompactionPart, ModelRequest, ToolCallPart
 from pydantic_ai.tools import RunContext
@@ -111,6 +112,8 @@ BOUNDARY_HOST_WIRED: Final[bool] = True
 
 #: Agent 提示模型的时区（``AnnounceCurrentTime`` 只用日期精度，不引入本地时钟读取）。
 AGENT_TIMEZONE: Final[str] = "Asia/Shanghai"
+#: 叶内摘要子请求的 durable 步骤名（与叶外层 ``DBOSDurability`` 区分，避免步骤重名）。
+LEAF_SUMMARY_DURABILITY_NAME: Final[str] = "leaf_compaction_summary"
 
 #: 工具结果溢出阈值（字符）：达到即落溢出仓并给模型句柄 + 预览。
 LEAF_TOOL_OUTPUT_SPILL_CHARS: Final[int] = 8192
@@ -940,6 +943,10 @@ def build_leaf_request_capabilities(
         "summary_output_reserve_tokens": OUTPUT_RESERVE_TOKENS,
         "tokenizer_model": tokenizer_model,
         "supports_image_input": supports_image_input,
+        # ADR-0022：摘要 Agent 独立运行，外层叶能力不会到达；在此注入 ``DBOSDurability``
+        # 使摘要模型请求成为同一 workflow 的 DBOS step——崩溃重放读取已记录摘要结果，
+        # 不重复调用摘要模型（步骤名独立，避免与叶外层模型 step 冲突）。
+        "summarization_capabilities": (DBOSDurability(name=LEAF_SUMMARY_DURABILITY_NAME),),
     }
     capabilities.append(FileUnderstanding(model))
     capabilities.extend(

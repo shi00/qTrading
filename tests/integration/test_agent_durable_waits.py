@@ -1,4 +1,4 @@
-"""ADR-0022 3-3 验收：叶持久等待的真 PG + 真进程崩溃/重启集成测试（T1–T5）。
+"""ADR-0022 3-3 验收：叶持久等待的真 PG + 真进程崩溃/重启集成测试（T1–T6）。
 
 被测事实（与 ADR「验收测试设计」一致）：
 
@@ -11,6 +11,8 @@
 - **T4**：无等待控制组——模型 step 落盘后崩溃，恢复重放不重复调用模型。
 - **T5**：取消 / 工作流错误 / 恢复耗尽三种状态下，父对叶终态的投影与既有语义
   一致（有落盘按真实成果，无落盘报未知且票据不放空）。
+- **T6**：压缩摘要子请求——摘要 Agent 注入 ``DBOSDurability`` 后模型请求成为
+  workflow step，摘要落盘后崩溃、恢复重放不重复调用摘要模型。
 
 真实进程宿主见 ``_agent_durable_wait_host``；父进程负责启动隔离式取消 + 人工恢复
 （与生产「启动隔离 → 人工恢复」同构），并用真实 ``AgentDao`` 走人答事务。
@@ -58,6 +60,7 @@ from tests.integration._agent_durable_wait_host import (
     T5_ERROR_NAME,
     T5_OK_NAME,
     T5_WAIT_NAME,
+    T6_WORKFLOW_ID,
     DurableWiring,
     durable_t5_error,
     durable_t5_ok,
@@ -466,6 +469,44 @@ class TestDurableNoWaitControl:
         finally:
             await _close_runtime(handle)
             await wiring_dao.engine.dispose()
+
+
+class TestDurableCompactionSummary:
+    @pytest.mark.asyncio(loop_scope="session")
+    async def test_t6_summary_request_is_durable_step(self, durable_db_url: str, tmp_path: Path) -> None:
+        await _reset_all(durable_db_url)
+        marker = tmp_path / "marker.txt"
+        ids_path = tmp_path / "ids.json"
+        _run_crash_host("t6", durable_db_url, marker, ids_path)
+        assert _statuses(durable_db_url, (T6_WORKFLOW_ID,))[T6_WORKFLOW_ID] == "PENDING"
+        assert marker_lines(marker, "summary") == 1
+        assert marker_lines(marker, "compacted") == 1
+
+        handle = _assemble(durable_db_url, "t6")
+        install_wiring(
+            DurableWiring(dao=None, execution_id="", round_id="", node_id="", tool_runtime=None, marker=marker)
+        )
+        try:
+            launch_agent_runtime(handle)
+            await _recover(handle, T6_WORKFLOW_ID)
+            await _wait_status(durable_db_url, T6_WORKFLOW_ID, {"PENDING"})
+            # 重放读取已记录的摘要 step 输出：摘要模型不被再次调用。
+            assert marker_lines(marker, "summary") == 1
+
+            await DBOS.send_async(
+                T6_WORKFLOW_ID,
+                "go",
+                "durable-t6",
+                idempotency_key="durable-t6",
+                serialization_type=WorkflowSerializationFormat.PORTABLE,
+            )
+            await _wait_status(durable_db_url, T6_WORKFLOW_ID, {"SUCCESS"}, timeout=30.0)
+            # workflow 代码本身重放一次（compacted 追加 2 行），但摘要模型只调用一次。
+            assert marker_lines(marker, "summary") == 1
+            assert marker_lines(marker, "compacted") == 2
+            assert marker_lines(marker, "resumed") == 1
+        finally:
+            await _close_runtime(handle)
 
 
 class TestLeafTerminalProjection:

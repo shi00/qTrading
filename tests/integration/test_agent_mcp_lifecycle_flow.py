@@ -162,7 +162,7 @@ class _Dao:
     async def read_authoritative_manifest(self, *, user_scope: str, execution_id: str) -> str | None:
         return _frozen_manifest(*self.selected)
 
-    async def save_tool_decision(self, request: Any) -> Any:
+    async def admit_usage_and_save_tool_decision(self, request: Any) -> Any:
         raise AssertionError("not used")
 
     async def save_tool_result(self, request: Any) -> None:
@@ -411,7 +411,7 @@ class _GrantDao:
     async def read_authoritative_manifest(self, *, user_scope: str, execution_id: str) -> str | None:
         return _frozen_manifest(_IDENTITY)
 
-    async def save_tool_decision(self, request: Any) -> Any:
+    async def admit_usage_and_save_tool_decision(self, request: Any) -> Any:
         self.decisions.append(request)
         return ToolGrantFact(
             decision_id=request.decision_id,
@@ -419,9 +419,6 @@ class _GrantDao:
             grant_revision=self._revision,
             grant_state=ToolGrantState.GRANTED,
         )
-
-    async def admit_usage(self, request: Any) -> None:
-        return None
 
     async def save_tool_result(self, request: Any) -> None:
         self.results.append(request)

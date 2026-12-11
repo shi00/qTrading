@@ -416,6 +416,41 @@ class TestBuildLeafRequestCapabilities:
         assert len(guards) == 1
         assert guards[0].window_tokens == 8192
 
+    def test_leaf_summary_requests_are_durable_steps(self) -> None:
+        """ADR-0022：摘要 Agent 独立运行，必须显式注入 DBOSDurability 才成为 durable step。
+
+        外层叶能力不会到达摘要 Agent；两条摘要路径（分层压缩链 + 溢出桥）都必须带
+        持久执行能力，崩溃重放才读已记录摘要而非重复调用摘要模型。
+        """
+
+        from pydantic_ai.durable_exec.dbos import DBOSDurability
+        from pydantic_ai.models.test import TestModel
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
+        )
+        tiered = cast(
+            Any, next(capability for capability in capabilities if type(capability).__name__ == "TieredCompaction")
+        )
+        fallback = cast(Any, next(tier for tier in tiered.tiers if type(tier).__name__ == "FallbackCompaction"))
+        summarizer = cast(
+            Any,
+            next(
+                strategy for strategy in fallback.fallback_chain if type(strategy).__name__ == "SummarizingCompaction"
+            ),
+        )
+        bridge = cast(
+            Any,
+            next(capability for capability in capabilities if type(capability).__name__ == "OverflowCompactionBridge"),
+        )
+
+        chain_durable = [item for item in summarizer.summarization_capabilities if isinstance(item, DBOSDurability)]
+        bridge_durable = [item for item in bridge.summarization_capabilities if isinstance(item, DBOSDurability)]
+        assert len(chain_durable) == 1
+        assert len(bridge_durable) == 1
+        assert chain_durable[0].name == "leaf_compaction_summary"
+        assert bridge_durable[0].name == "leaf_compaction_summary"
+
     def test_summarizing_tier_falls_back_to_sliding_window(self) -> None:
         """C-3：摘要层失败（fallback_on）时降级滑窗，不裸抛炸毁整轮。"""
         from pydantic_ai.models.test import TestModel

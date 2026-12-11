@@ -6,8 +6,9 @@
   （经 :class:`~services.agent_service.tool_grants.DaoToolGrantPort`）；
 - **派发仍走唯一调用门** :class:`~services.agent_service.mcp_tools.MCPToolDispatcher`
   （目录/审核范围/schema 漂移、参数摘要冻结、单一 deadline、UNKNOWN 不重试）；
-- **决定先落库再 claim**：``save_tool_decision`` 写 ``agent_decision`` +
-  ``agent_operation``，使派发认领有可核来源；无新鲜许可即零派发；
+- **决定先落库再 claim**：``admit_usage_and_save_tool_decision`` 在**同一事务**内
+  完成准入计数并写 ``agent_decision`` + ``agent_operation``，使派发认领有可核来源、
+  重放不重复计数；无新鲜许可即零派发；
 - **逐调用人答（P1-10）**：决定只落 ``pending`` + 有界有效期，只有本次答复被
   消费且为批准才激活 ``granted``；启连审核/目录勾选不构成逐调用批准，未答/
   拒答/过期一律零派发；
@@ -68,7 +69,6 @@ from core.agent_types import (
     SaveToolResultRequest,
     ToolGrantFact,
     ToolGrantState,
-    UsageAdmissionRequest,
     decode_json_doc,
     decode_mcp_service_identity,
     resolve_tool_allowlist,
@@ -226,15 +226,13 @@ class ToolRunScope:
 class ToolDecisionDao(Protocol):
     """工具 runtime 所需的最小 DAO 面（生产为 ``AgentDao``）。"""
 
-    async def save_tool_decision(self, request: SaveToolDecisionRequest) -> ToolGrantFact: ...
-
     async def save_tool_result(self, request: SaveToolResultRequest) -> None: ...
 
     async def read_operation_grant_scope(self, *, operation_id: str) -> OperationGrantScope | None: ...
 
     async def claim_tool_dispatch(self, request: GrantRevisionRequest) -> ToolGrantFact: ...
 
-    async def admit_usage(self, request: UsageAdmissionRequest) -> Any: ...
+    async def admit_usage_and_save_tool_decision(self, request: SaveToolDecisionRequest) -> ToolGrantFact: ...
 
 
 class ToolRuntimeDao(ToolDecisionDao, BoundarySourceReader, Protocol):
@@ -337,17 +335,10 @@ class ToolRuntime:
 
         async def ask(event_token: str) -> None:
             nonlocal saved
-            # R2-I33：先准入后发起。计数放在原生记录的 ask 单元内——durable 引擎记录
-            # 该单元且重放不再调用 ask，故叶 workflow 重放不会重复计数（未进入人答的
-            # 早期拒绝不计数：它们没有产生待审批的工具调用入口）。
-            await self.dao.admit_usage(
-                UsageAdmissionRequest(
-                    user_scope=self.scope.user_scope,
-                    execution_id=self.scope.execution_id,
-                    tool_calls=1,
-                )
-            )
-            fact = await self.dao.save_tool_decision(
+            # R2-I33：先准入后发起，且准入计数与决定落库**同一事务**——durable 引擎
+            # 对 ask 单元至少一次，重跑按 decision_id 命中既有决定即零计数、零新行
+            # （未进入人答的早期拒绝不计数：它们没有产生待审批的工具调用入口）。
+            fact = await self.dao.admit_usage_and_save_tool_decision(
                 SaveToolDecisionRequest(
                     user_scope=self.scope.user_scope,
                     session_id=self.scope.session_id,

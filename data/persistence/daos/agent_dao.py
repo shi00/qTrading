@@ -545,6 +545,17 @@ class LeafDispatchFacts:
 
 
 @dataclass(frozen=True, slots=True)
+class _ToolDecisionInputs:
+    """``save_tool_decision`` 的校验结果与前置事实（写事务外只读准备）。"""
+
+    identity: str
+    expires_at: datetime
+    payload: dict[str, Any]
+    grant_id: str
+    facts: LeafDispatchFacts
+
+
+@dataclass(frozen=True, slots=True)
 class DataConsentAuthority:
     """某 execution/round/node 的权威资料许可决定（I43，只读投影）。"""
 
@@ -5446,6 +5457,63 @@ class AgentDao(BaseDao):
         """
 
         self._check_engine("tool decision")
+        inputs = await self._prepare_tool_decision(request)
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.begin() as conn:
+            return await self._save_tool_decision_in_conn(conn, request, inputs)
+
+    async def admit_usage_and_save_tool_decision(
+        self,
+        request: SaveToolDecisionRequest,
+        *,
+        limits: UsageBudgetLimits | None = None,
+    ) -> ToolGrantFact:
+        """工具调用准入与决定/operation 落库的**同一事务**（exact-once，R2-I33）。
+
+        ``tool_runtime`` 的审批步骤由持久执行引擎承载（至少一次）；若准入计数与
+        决定分处两个事务，步骤在「计数已提交、决定未提交」或「决定已提交、步骤
+        结果未落盘」时重跑都会重复计数。本方法在单一事务内先按
+        ``(user_scope, decision_id)`` 读既有决定：已存在即返回原事实且**零计数**
+        （同一提交保证「有决定 ⇔ 已准入」）；不存在才准入判定、计数，并写决定与
+        ``prepared`` operation。额度拒绝或并发插入冲突整体回滚，不残留计数
+        （被拒入口不产生事实）。
+
+        既有决定读取**不持行锁**：本事务随后要拿 guard 行锁，先锁决定行会与
+        ``claim_tool_dispatch``（guard → execution → 决定/operation）形成反向锁序；
+        并发重放由决定表唯一约束 + 单事务回滚兜底（冲突方计数随插入回滚）。
+
+        Args:
+            request: 与 :meth:`save_tool_decision` 相同的决定请求（含本次人答窗口）。
+            limits: 覆盖 D05 默认额度（测试边界 / 后续配置化），调用点不硬编码。
+
+        Raises:
+            AgentServiceError: 校验失败 / 额度越界（``BUDGET_BLOCKED``）/ 并发冲突。
+        """
+
+        self._check_engine("tool decision")
+        inputs = await self._prepare_tool_decision(request)
+        effective_limits = limits if limits is not None else UsageBudgetLimits()
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.begin() as conn:
+            replay = await self._read_existing_tool_decision(conn, request, inputs)
+            if replay is not None:
+                return replay
+            await self._admit_usage_in_conn(
+                conn,
+                user_scope=request.user_scope,
+                execution_id=request.execution_id,
+                model_attempts=0,
+                tool_calls=1,
+                limits=effective_limits,
+                identity=inputs.identity,
+            )
+            return await self._insert_tool_decision(conn, request, inputs)
+
+    async def _prepare_tool_decision(self, request: SaveToolDecisionRequest) -> _ToolDecisionInputs:
+        """校验决定请求并读取派发身份事实（写事务前的只读准备，零写入）。"""
+
         identity = f"{request.user_scope}/{request.decision_id}"
         _require_text_field(request.user_scope, "user_scope", identity)
         _require_text_field(request.session_id, "session_id", identity)
@@ -5493,133 +5561,171 @@ class AgentDao(BaseDao):
             "tool_grant",
             [request.user_scope, request.execution_id, request.round_id, request.tool_call_id],
         )
-        engine = self.engine
-        assert isinstance(engine, AsyncEngine)
-        async with engine.begin() as conn:
-            existing = (
-                await conn.execute(
-                    sa.select(
-                        AgentDecision.execution_id,
-                        AgentDecision.round_id,
-                        AgentDecision.tool_call_id,
-                        AgentDecision.grant_id,
-                        AgentDecision.grant_revision,
-                        AgentDecision.grant_state,
-                        AgentDecision.question_payload,
-                    ).where(
-                        AgentDecision.user_scope == request.user_scope,
-                        AgentDecision.decision_id == request.decision_id,
-                    )
+        return _ToolDecisionInputs(
+            identity=identity,
+            expires_at=expires_at,
+            payload=payload,
+            grant_id=grant_id,
+            facts=facts,
+        )
+
+    async def _read_existing_tool_decision(
+        self,
+        conn: AsyncConnection,
+        request: SaveToolDecisionRequest,
+        inputs: _ToolDecisionInputs,
+    ) -> ToolGrantFact | None:
+        """同 ``decision_id`` 重放只读原事实；``pending`` 仅刷新等待令牌（零新行）。"""
+
+        identity = inputs.identity
+        existing = (
+            await conn.execute(
+                sa.select(
+                    AgentDecision.execution_id,
+                    AgentDecision.round_id,
+                    AgentDecision.tool_call_id,
+                    AgentDecision.grant_id,
+                    AgentDecision.grant_revision,
+                    AgentDecision.grant_state,
+                    AgentDecision.question_payload,
+                ).where(
+                    AgentDecision.user_scope == request.user_scope,
+                    AgentDecision.decision_id == request.decision_id,
                 )
-            ).first()
-            if existing is not None:
-                if (
-                    existing.execution_id != request.execution_id
-                    or existing.round_id != request.round_id
-                    or existing.tool_call_id != request.tool_call_id
-                ):
-                    raise AgentServiceError(
-                        AgentErrorCode.INPUT_CONFLICT,
-                        "tool decision already bound to another execution/round/tool call",
-                        identity,
-                    )
-                if existing.grant_id is None or existing.grant_revision is None or existing.grant_state is None:
-                    raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "decision carries no tool grant", identity)
-                operation_exists = (
-                    await conn.execute(
-                        sa.select(AgentOperation.operation_id).where(
-                            AgentOperation.user_scope == request.user_scope,
-                            AgentOperation.operation_id == request.operation_id,
-                        )
-                    )
-                ).first()
-                if operation_exists is None:
-                    raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "tool operation missing", identity)
-                stored_payload = existing.question_payload if isinstance(existing.question_payload, dict) else {}
-                if existing.grant_state == ToolGrantState.PENDING.value and stored_payload.get(
-                    "resume_token"
-                ) != payload.get("resume_token"):
-                    # 恢复重放会生成新等待令牌：只更新令牌（决定仍 pending），
-                    # 否则人答侧按旧令牌唤醒不到新等待者。不改授权事实/版本。
-                    await conn.execute(
-                        sa.update(AgentDecision)
-                        .where(
-                            AgentDecision.user_scope == request.user_scope,
-                            AgentDecision.decision_id == request.decision_id,
-                        )
-                        .values(question_payload=payload)
-                    )
-                return ToolGrantFact(
-                    decision_id=request.decision_id,
-                    grant_id=existing.grant_id,
-                    grant_revision=existing.grant_revision,
-                    grant_state=ToolGrantState(existing.grant_state),
-                )
-            presentation_batch_seq = (
-                await conn.execute(
-                    sa.select(sa.func.coalesce(sa.func.max(AgentDecision.presentation_batch_seq), 0)).where(
-                        AgentDecision.user_scope == request.user_scope,
-                        AgentDecision.execution_id == request.execution_id,
-                    )
-                )
-            ).scalar_one() + 1
-            occurred = datetime.now(UTC)
-            try:
-                await conn.execute(
-                    sa.insert(AgentDecision).values(
-                        user_scope=request.user_scope,
-                        decision_id=request.decision_id,
-                        session_id=request.session_id,
-                        execution_id=request.execution_id,
-                        round_id=request.round_id,
-                        node_id=request.node_id,
-                        decision_kind=TOOL_PERMISSION_DECISION_KIND,
-                        tool_call_id=request.tool_call_id,
-                        question_payload=payload,
-                        answer_schema=_TOOL_APPROVAL_ANSWER_SCHEMA,
-                        parameter_digest=request.parameter_digest,
-                        tool_ref=request.tool_name,
-                        expires_at=expires_at,
-                        grant_id=grant_id,
-                        grant_revision=1,
-                        grant_state=ToolGrantState.PENDING.value,
-                        presentation_batch_seq=presentation_batch_seq,
-                        updated_at=occurred,
-                    )
-                )
-                await conn.execute(
-                    sa.insert(AgentOperation).values(
-                        user_scope=request.user_scope,
-                        operation_id=request.operation_id,
-                        session_id=request.session_id,
-                        execution_id=request.execution_id,
-                        round_id=request.round_id,
-                        step_id=request.node_id,
-                        call_kind="tool_call",
-                        tool_call_id=request.tool_call_id,
-                        grant_id=grant_id,
-                        grant_revision=1,
-                        parameter_digest=request.parameter_digest,
-                        owner_epoch=facts.owner_epoch,
-                        run_epoch=facts.run_epoch,
-                        phase="prepared",
-                        effect_state="not_dispatched",
-                        io_state="not_started",
-                        updated_at=occurred,
-                    )
-                )
-            except IntegrityError as exc:
-                raise AgentServiceError(
-                    AgentErrorCode.INPUT_CONFLICT,
-                    "tool decision created concurrently",
-                    identity,
-                ) from exc
-            return ToolGrantFact(
-                decision_id=request.decision_id,
-                grant_id=grant_id,
-                grant_revision=1,
-                grant_state=ToolGrantState.PENDING,
             )
+        ).first()
+        if existing is None:
+            return None
+        if (
+            existing.execution_id != request.execution_id
+            or existing.round_id != request.round_id
+            or existing.tool_call_id != request.tool_call_id
+        ):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_CONFLICT,
+                "tool decision already bound to another execution/round/tool call",
+                identity,
+            )
+        if existing.grant_id is None or existing.grant_revision is None or existing.grant_state is None:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "decision carries no tool grant", identity)
+        operation_exists = (
+            await conn.execute(
+                sa.select(AgentOperation.operation_id).where(
+                    AgentOperation.user_scope == request.user_scope,
+                    AgentOperation.operation_id == request.operation_id,
+                )
+            )
+        ).first()
+        if operation_exists is None:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "tool operation missing", identity)
+        stored_payload = existing.question_payload if isinstance(existing.question_payload, dict) else {}
+        if existing.grant_state == ToolGrantState.PENDING.value and stored_payload.get(
+            "resume_token"
+        ) != inputs.payload.get("resume_token"):
+            # 恢复重放会生成新等待令牌：只更新令牌（决定仍 pending），
+            # 否则人答侧按旧令牌唤醒不到新等待者。不改授权事实/版本。
+            await conn.execute(
+                sa.update(AgentDecision)
+                .where(
+                    AgentDecision.user_scope == request.user_scope,
+                    AgentDecision.decision_id == request.decision_id,
+                )
+                .values(question_payload=inputs.payload)
+            )
+        return ToolGrantFact(
+            decision_id=request.decision_id,
+            grant_id=existing.grant_id,
+            grant_revision=existing.grant_revision,
+            grant_state=ToolGrantState(existing.grant_state),
+        )
+
+    async def _save_tool_decision_in_conn(
+        self,
+        conn: AsyncConnection,
+        request: SaveToolDecisionRequest,
+        inputs: _ToolDecisionInputs,
+    ) -> ToolGrantFact:
+        """``save_tool_decision`` 的事务体（重放短路或插入新决定）。"""
+
+        replay = await self._read_existing_tool_decision(conn, request, inputs)
+        if replay is not None:
+            return replay
+        return await self._insert_tool_decision(conn, request, inputs)
+
+    async def _insert_tool_decision(
+        self,
+        conn: AsyncConnection,
+        request: SaveToolDecisionRequest,
+        inputs: _ToolDecisionInputs,
+    ) -> ToolGrantFact:
+        """插入 ``pending`` 决定与 ``prepared`` operation（同事务，冲突即回滚）。"""
+
+        identity = inputs.identity
+        presentation_batch_seq = (
+            await conn.execute(
+                sa.select(sa.func.coalesce(sa.func.max(AgentDecision.presentation_batch_seq), 0)).where(
+                    AgentDecision.user_scope == request.user_scope,
+                    AgentDecision.execution_id == request.execution_id,
+                )
+            )
+        ).scalar_one() + 1
+        occurred = datetime.now(UTC)
+        try:
+            await conn.execute(
+                sa.insert(AgentDecision).values(
+                    user_scope=request.user_scope,
+                    decision_id=request.decision_id,
+                    session_id=request.session_id,
+                    execution_id=request.execution_id,
+                    round_id=request.round_id,
+                    node_id=request.node_id,
+                    decision_kind=TOOL_PERMISSION_DECISION_KIND,
+                    tool_call_id=request.tool_call_id,
+                    question_payload=inputs.payload,
+                    answer_schema=_TOOL_APPROVAL_ANSWER_SCHEMA,
+                    parameter_digest=request.parameter_digest,
+                    tool_ref=request.tool_name,
+                    expires_at=inputs.expires_at,
+                    grant_id=inputs.grant_id,
+                    grant_revision=1,
+                    grant_state=ToolGrantState.PENDING.value,
+                    presentation_batch_seq=presentation_batch_seq,
+                    updated_at=occurred,
+                )
+            )
+            await conn.execute(
+                sa.insert(AgentOperation).values(
+                    user_scope=request.user_scope,
+                    operation_id=request.operation_id,
+                    session_id=request.session_id,
+                    execution_id=request.execution_id,
+                    round_id=request.round_id,
+                    step_id=request.node_id,
+                    call_kind="tool_call",
+                    tool_call_id=request.tool_call_id,
+                    grant_id=inputs.grant_id,
+                    grant_revision=1,
+                    parameter_digest=request.parameter_digest,
+                    owner_epoch=inputs.facts.owner_epoch,
+                    run_epoch=inputs.facts.run_epoch,
+                    phase="prepared",
+                    effect_state="not_dispatched",
+                    io_state="not_started",
+                    updated_at=occurred,
+                )
+            )
+        except IntegrityError as exc:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_CONFLICT,
+                "tool decision created concurrently",
+                identity,
+            ) from exc
+        return ToolGrantFact(
+            decision_id=request.decision_id,
+            grant_id=inputs.grant_id,
+            grant_revision=1,
+            grant_state=ToolGrantState.PENDING,
+        )
 
     async def save_tool_result(self, request: SaveToolResultRequest) -> None:
         """保存工具调用结果（SQ-03）：按结果态映射 phase/effect/io，不伪装确定失败。
@@ -11872,84 +11978,108 @@ class AgentDao(BaseDao):
         engine = self.engine
         assert isinstance(engine, AsyncEngine)
         async with engine.begin() as conn:
-            await self._lock_resource_guard(conn, identity)
-            execution_row = (
-                await conn.execute(
-                    sa.select(
-                        AgentExecution.execution_kind,
-                        AgentExecution.model_attempt_count,
-                        AgentExecution.tool_call_count,
-                        AgentExecution.active_ms,
-                    )
-                    .where(
-                        AgentExecution.user_scope == request.user_scope,
-                        AgentExecution.execution_id == request.execution_id,
-                    )
-                    .with_for_update()
-                )
-            ).first()
-            if execution_row is None:
-                raise AgentServiceError(
-                    AgentErrorCode.INPUT_INVALID,
-                    "target execution does not exist in user scope",
-                    identity,
-                )
-            tree_attempts, tree_calls, _root_active_ms = await self._read_tree_usage(
+            return await self._admit_usage_in_conn(
                 conn,
                 user_scope=request.user_scope,
                 execution_id=request.execution_id,
+                model_attempts=model_attempts,
+                tool_calls=tool_calls,
+                limits=effective_limits,
+                identity=identity,
             )
-            # 活跃时限按执行自身（D05：活跃总/子时限 60/15 分钟）。
-            active_limit = (
-                effective_limits.leaf_active_ms_limit
-                if execution_row.execution_kind == "leaf"
-                else effective_limits.total_active_ms_limit
-            )
-            if execution_row.active_ms >= active_limit:
-                raise _budget_blocked(
-                    identity,
-                    f"execution active time budget ({active_limit} ms) exhausted",
-                )
-            if tree_attempts + model_attempts > effective_limits.model_attempt_limit:
-                raise _budget_blocked(
-                    identity,
-                    f"per-total-execution model attempt budget ({effective_limits.model_attempt_limit}) exceeded",
-                )
-            if tree_calls + tool_calls > effective_limits.tool_call_limit:
-                raise _budget_blocked(
-                    identity,
-                    f"per-total-execution tool call budget ({effective_limits.tool_call_limit}) exceeded",
-                )
 
-            landed_attempts = execution_row.model_attempt_count + model_attempts
-            landed_calls = execution_row.tool_call_count + tool_calls
-            landed_ms = execution_row.active_ms
-            now = datetime.now(UTC)
-            if model_attempts or tool_calls:
-                await conn.execute(
-                    sa.update(AgentExecution)
-                    .where(
-                        AgentExecution.user_scope == request.user_scope,
-                        AgentExecution.execution_id == request.execution_id,
-                    )
-                    .values(
-                        model_attempt_count=landed_attempts,
-                        tool_call_count=landed_calls,
-                        revision=AgentExecution.revision + 1,
-                        updated_at=now,
-                    )
+    async def _admit_usage_in_conn(
+        self,
+        conn: AsyncConnection,
+        *,
+        user_scope: str,
+        execution_id: str,
+        model_attempts: int,
+        tool_calls: int,
+        limits: UsageBudgetLimits,
+        identity: str,
+    ) -> UsageAdmissionFact:
+        """准入判定与计数落定（调用方持有事务；锁序 guard → execution → 树累计）。
+
+        供 :meth:`admit_usage` 与 :meth:`admit_usage_and_save_tool_decision` 复用：
+        后者把「准入计数」与「决定/operation 落库」放进同一事务，使「有决定 ⇔
+        已准入」成为同一提交事实，重放按 ``decision_id`` 短路即不会重复计数。
+        """
+
+        await self._lock_resource_guard(conn, identity)
+        execution_row = (
+            await conn.execute(
+                sa.select(
+                    AgentExecution.execution_kind,
+                    AgentExecution.model_attempt_count,
+                    AgentExecution.tool_call_count,
+                    AgentExecution.active_ms,
                 )
-            return UsageAdmissionFact(
-                execution_id=request.execution_id,
-                model_attempt_count=landed_attempts,
-                tool_call_count=landed_calls,
-                active_ms=landed_ms,
-                remaining_model_attempts=max(
-                    0, effective_limits.model_attempt_limit - (tree_attempts + model_attempts)
-                ),
-                remaining_tool_calls=max(0, effective_limits.tool_call_limit - (tree_calls + tool_calls)),
-                remaining_active_ms=max(0, active_limit - landed_ms),
+                .where(
+                    AgentExecution.user_scope == user_scope,
+                    AgentExecution.execution_id == execution_id,
+                )
+                .with_for_update()
             )
+        ).first()
+        if execution_row is None:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID,
+                "target execution does not exist in user scope",
+                identity,
+            )
+        tree_attempts, tree_calls, _root_active_ms = await self._read_tree_usage(
+            conn,
+            user_scope=user_scope,
+            execution_id=execution_id,
+        )
+        # 活跃时限按执行自身（D05：活跃总/子时限 60/15 分钟）。
+        active_limit = (
+            limits.leaf_active_ms_limit if execution_row.execution_kind == "leaf" else limits.total_active_ms_limit
+        )
+        if execution_row.active_ms >= active_limit:
+            raise _budget_blocked(
+                identity,
+                f"execution active time budget ({active_limit} ms) exhausted",
+            )
+        if tree_attempts + model_attempts > limits.model_attempt_limit:
+            raise _budget_blocked(
+                identity,
+                f"per-total-execution model attempt budget ({limits.model_attempt_limit}) exceeded",
+            )
+        if tree_calls + tool_calls > limits.tool_call_limit:
+            raise _budget_blocked(
+                identity,
+                f"per-total-execution tool call budget ({limits.tool_call_limit}) exceeded",
+            )
+
+        landed_attempts = execution_row.model_attempt_count + model_attempts
+        landed_calls = execution_row.tool_call_count + tool_calls
+        landed_ms = execution_row.active_ms
+        now = datetime.now(UTC)
+        if model_attempts or tool_calls:
+            await conn.execute(
+                sa.update(AgentExecution)
+                .where(
+                    AgentExecution.user_scope == user_scope,
+                    AgentExecution.execution_id == execution_id,
+                )
+                .values(
+                    model_attempt_count=landed_attempts,
+                    tool_call_count=landed_calls,
+                    revision=AgentExecution.revision + 1,
+                    updated_at=now,
+                )
+            )
+        return UsageAdmissionFact(
+            execution_id=execution_id,
+            model_attempt_count=landed_attempts,
+            tool_call_count=landed_calls,
+            active_ms=landed_ms,
+            remaining_model_attempts=max(0, limits.model_attempt_limit - (tree_attempts + model_attempts)),
+            remaining_tool_calls=max(0, limits.tool_call_limit - (tree_calls + tool_calls)),
+            remaining_active_ms=max(0, active_limit - landed_ms),
+        )
 
     # ------------------------------------------------------------------
     # C-04-3：源禁用/fence 与派发共同仲裁（§3.3.2/§5.4/§9.10）

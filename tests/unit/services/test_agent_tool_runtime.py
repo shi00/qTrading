@@ -104,9 +104,9 @@ class _Dao:
         self.result_error = result_error
         self.decisions: list[Any] = []
         self.results: list[Any] = []
-        self.admissions: list[Any] = []
 
-    async def save_tool_decision(self, request: Any) -> ToolGrantFact:
+    async def admit_usage_and_save_tool_decision(self, request: Any) -> ToolGrantFact:
+        # 准入与决定同一事务：runtime 只发一次合并调用（重放幂等由 DAO 承担）。
         self.decisions.append(request)
         if self.decision_error is not None:
             raise self.decision_error
@@ -127,10 +127,6 @@ class _Dao:
 
     async def claim_tool_dispatch(self, request: Any) -> ToolGrantFact:
         raise AssertionError("claim must go through dispatcher")
-
-    async def admit_usage(self, request: Any) -> Any:
-        self.admissions.append(request)
-        return None
 
 
 class _Dispatcher:
@@ -385,8 +381,8 @@ class TestToolRuntimeExecute:
         assert decision.expires_at is not None
         expires_at = datetime.strptime(decision.expires_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
         assert datetime.now(UTC) < expires_at <= datetime.now(UTC) + timedelta(minutes=6)
-        # R2-I33：工具调用前先计数一次。
-        assert dao.admissions[0].tool_calls == 1
+        # R2-I33：准入计数与决定落库由 DAO 在**同一事务**完成（runtime 只发一次合并调用）。
+        assert len(dao.decisions) == 1
         assert dao.results[-1].outcome_state == "completed"
         assert dao.results[-1].result_payload is not None
 
@@ -498,9 +494,8 @@ class _ApprovalDao:
         self.expires_at = None if expires_in is None else _wire(datetime.now(UTC) + timedelta(seconds=expires_in))
         self.decisions: list[Any] = []
         self.results: list[Any] = []
-        self.admissions: list[Any] = []
 
-    async def save_tool_decision(self, request: Any) -> ToolGrantFact:
+    async def admit_usage_and_save_tool_decision(self, request: Any) -> ToolGrantFact:
         self.decisions.append(request)
         return ToolGrantFact(
             decision_id=request.decision_id,
@@ -541,10 +536,6 @@ class _ApprovalDao:
 
     async def claim_tool_dispatch(self, request: Any) -> ToolGrantFact:
         raise AssertionError("claim must go through dispatcher")
-
-    async def admit_usage(self, request: Any) -> Any:
-        self.admissions.append(request)
-        return None
 
 
 def _wire(moment: datetime) -> str:
@@ -736,7 +727,6 @@ class TestToolApprovalWait:
         assert all(isinstance(value, ToolApproved) for value in results.approvals.values())
         assert set(results.metadata) == {"call-1", "call-2"}
         assert len(tokens) == 2
-        assert len(dao.admissions) == 2
         assert len(dao.decisions) == 2
 
     async def test_multiple_approvals_resolve_in_sorted_tool_call_id_order(
