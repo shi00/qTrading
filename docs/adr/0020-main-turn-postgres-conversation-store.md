@@ -1,6 +1,7 @@
 # ADR-0020: 主回合会话历史底座（PostgresConversationStore + fork）
 
-- 状态：提议（Proposed）
+- 状态：已接受（Accepted，2026-12-11 维护者验收）
+- 验收证据：主回合 `PostgresConversationStore` 接线与真实 PG 集成（`tests/integration/test_agent_conversation_store_pg.py`）通过；`fork` 冲突文案修正并补并发删用例（PR #2790）
 - 日期：2026-12-09
 - 决策人：架构维护者
 - 关联：ADR-0019（工作日志与重置压缩）、ADR-0017（版本单一来源）、`services/agent_service/main_turn.py`、`services/agent_service/history_source.py`、`data/persistence/agent_memory_pool.py`、`data/persistence/daos/agent_dao.py`
