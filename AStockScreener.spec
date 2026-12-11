@@ -88,6 +88,8 @@ hiddenimports = [
     "pydantic_ai.workspaces",
     "pydantic_ai.conversation",
     "pydantic_ai.conversation_store",
+    # ADR-0022 答复分流：旧进程内令牌经 pydantic_ai.external_events 惰性导入解析。
+    "pydantic_ai.external_events",
     # 叶持久执行能力（ADR-0022）：DBOS 后端按能力惰性注册 workflow / step。
     "pydantic_ai.durable_exec.dbos",
     "pydantic_ai_harness",
