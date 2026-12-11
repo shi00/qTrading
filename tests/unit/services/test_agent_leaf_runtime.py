@@ -344,6 +344,24 @@ class TestResolveAgentModelBinding:
 
         assert "supports_tools" not in profile
 
+    def test_profile_reads_pasted_report_text_as_content(self) -> None:
+        """方案 §三#11：研报正文常含 ``<system>`` 类标记，按「用户粘贴内容」措辞。"""
+
+        snapshot = ExecutionSnapshot(
+            snapshot_id="snap-pasted",
+            run_id=None,
+            config_revision=1,
+            routes=({"scenario_id": AGENT_RESEARCH_SCENARIO_ID, "candidates": ({"connection_id": "conn-1"},)},),
+            connections=({"connection_id": "conn-1"},),
+            business_contract_versions={},
+            security_scope_version=1,
+            created_at="2026-11-20T00:00:00.000000Z",
+        )
+
+        profile = cast("Mapping[str, Any]", model_profile_for_connection(snapshot, "conn-1"))
+
+        assert profile["user_lookalike_note_wording"] == "pasted_content"
+
     def test_profile_reads_vision_evidence_from_frozen_connection(self) -> None:
         """S8 步骤 B：连接显式声明视觉证据时 Profile 放行 PNG/JPEG 直传。"""
 
