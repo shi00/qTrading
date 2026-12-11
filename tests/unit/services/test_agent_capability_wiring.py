@@ -542,11 +542,95 @@ class TestBuildLeafRequestCapabilities:
     def test_no_thinking_policy_attaches_no_thinking(self) -> None:
         from pydantic_ai.capabilities import Thinking
         from pydantic_ai.models.test import TestModel
+        from pydantic_ai_harness.adaptive_reasoning import AdaptiveReasoning
 
         capabilities = build_leaf_request_capabilities(
             _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
         )
         assert not any(isinstance(item, Thinking) for item in capabilities)
+        assert not any(isinstance(item, AdaptiveReasoning) for item in capabilities)
+
+    def test_thinking_policy_attaches_adaptive_reasoning_after_thinking(self) -> None:
+        """方案 §三#3：连接声明思考时挂逐请求档位，且排在 ``Thinking`` 之后（覆盖固定档位）。"""
+
+        from pydantic_ai_harness.adaptive_reasoning import AdaptiveReasoning
+
+        capabilities = build_leaf_request_capabilities(
+            _Dao(),
+            snapshot=_snapshot(),
+            scenario_id="agent_research",
+            model=TestModel(),
+            thinking_policy={"effort": "high", "summary": True},
+        )
+
+        adaptive = [item for item in capabilities if isinstance(item, AdaptiveReasoning)]
+        assert len(adaptive) == 1
+        assert adaptive[0].deliberate == "high"
+        assert adaptive[0].routine == "low"
+        names = [type(item).__name__ for item in capabilities]
+        assert names.index("AdaptiveReasoning") > names.index("Thinking")
+
+    def test_main_turn_thinking_policy_attaches_adaptive_reasoning(self) -> None:
+        """主回合同源装配：思考策略来自冻结连接的 ``thinking`` 字段。"""
+
+        from pydantic_ai_harness.adaptive_reasoning import AdaptiveReasoning
+
+        snapshot = _snapshot(
+            connections=(
+                {
+                    "connection_id": "conn-1",
+                    "context_window": 8192,
+                    "thinking": {"effort": "high", "summary": True},
+                },
+            )
+        )
+        capabilities = build_main_turn_capabilities(snapshot, scenario_id="agent_research", model=TestModel())
+
+        adaptive = [item for item in capabilities if isinstance(item, AdaptiveReasoning)]
+        assert len(adaptive) == 1
+        assert adaptive[0].deliberate == "high"
+        assert adaptive[0].routine == "low"
+
+
+class TestAdaptiveReasoningComposition:
+    """AdaptiveReasoning 只输出 ``thinking``：动态档位与 ``Thinking(thinking_summary=True)`` 叠加。"""
+
+    @staticmethod
+    def _settings_for(messages: list[Any]) -> dict[str, Any]:
+        from pydantic_ai_harness.adaptive_reasoning import AdaptiveReasoning
+
+        resolve = AdaptiveReasoning(deliberate="high", routine="low").get_model_settings()
+        assert resolve is not None
+        return cast(dict[str, Any], resolve(SimpleNamespace(messages=messages)))
+
+    def test_new_user_prompt_uses_deliberate_effort(self) -> None:
+        from pydantic_ai.messages import ModelRequest, UserPromptPart
+
+        start = self._settings_for([ModelRequest(parts=[UserPromptPart("开始研究")])])
+        assert start["thinking"] == "high"
+        # 不携带 thinking_summary，合并时不会覆盖 Thinking 挂载的摘要开关。
+        assert "thinking_summary" not in start
+
+    def test_successful_tool_result_uses_routine_effort(self) -> None:
+        from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+        settings = self._settings_for(
+            [ModelRequest(parts=[ToolReturnPart(tool_name="read_file", content="ok", tool_call_id="c1")])]
+        )
+        assert settings["thinking"] == "low"
+        assert "thinking_summary" not in settings
+
+    def test_failed_tool_result_keeps_deliberate_effort(self) -> None:
+        from pydantic_ai.messages import ModelRequest, ToolReturnPart
+
+        settings = self._settings_for(
+            [
+                ModelRequest(
+                    parts=[ToolReturnPart(tool_name="read_file", content="boom", tool_call_id="c1", outcome="failed")]
+                )
+            ]
+        )
+        assert settings["thinking"] == "high"
 
 
 class TestConvertFilesCapability:

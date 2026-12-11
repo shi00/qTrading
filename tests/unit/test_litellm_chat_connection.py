@@ -507,6 +507,59 @@ class TestInvokeChatConnectionNonStream:
         assert kwargs["thinking"]["display"] == "summarized"
         assert kwargs["thinking"]["budget_tokens"] < kwargs["max_tokens"]
 
+    @pytest.mark.parametrize(
+        "model",
+        ("claude-opus-4-6", "claude-opus-4-7", "claude-sonnet-5"),
+    )
+    async def test_adaptive_thinking_for_claude_4_6_plus(self, model: str):
+        """ERR-10：Claude 4.6+/5.x 改发 adaptive thinking + 档位，不再携带 budget_tokens。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=16000,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model=model)
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert kwargs["max_tokens"] == 16000
+        assert kwargs["reasoning_effort"] == "high"
+
+    async def test_adaptive_thinking_without_effort_support_keeps_summary(self):
+        """ERR-10：不支持 ``output_config.effort`` 的 adaptive 模型只发 thinking，仍保留摘要。
+
+        同代际 Haiku 等模型虽支持 adaptive thinking 却不接受 effort 字段，下发
+        ``reasoning_effort`` 会被 litellm 拒绝；此时必须降级为「adaptive + display」。
+        """
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=None,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-haiku-4-6")
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._anthropic_effort_param_supported",
+                return_value=False,
+            ),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert "reasoning_effort" not in kwargs
+        # 连接未配置输出上限时按项目输出预留补齐 max_tokens。
+        from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
+
+        assert kwargs["max_tokens"] == OUTPUT_RESERVE_TOKENS
+
     async def test_thinking_skipped_for_anthropic_small_max_output_tokens(self):
         """F-14：Anthropic 输出上限 <= 1024 时 thinking 与 reasoning_effort 均不注入。
 
@@ -575,6 +628,32 @@ class TestInvokeChatConnectionNonStream:
         assert effective_max_output == thinking["budget_tokens"] + OUTPUT_RESERVE_TOKENS
         assert thinking["display"] == "summarized"
         assert thinking["budget_tokens"] < effective_max_output
+
+    def test_thinking_summary_request_switches_to_adaptive_from_claude_4_6(self):
+        """ERR-10：按代际分流——4.5 维持 budgeted，4.6+/5.x 切 adaptive，更早代际无摘要。"""
+
+        from services.ai_service.token_budget import OUTPUT_RESERVE_TOKENS
+
+        adaptive = {"type": "adaptive", "display": "summarized"}
+        for model in (
+            "anthropic/claude-opus-4-6",
+            "anthropic/claude-opus-4-7",
+            "anthropic/claude-sonnet-5",
+            "bedrock/anthropic.claude-opus-4-7-v1:0",
+        ):
+            assert _thinking_summary_request("high", model, 16000) == (adaptive, 16000)
+        assert _thinking_summary_request("high", "anthropic/claude-opus-4-7", None) == (
+            adaptive,
+            OUTPUT_RESERVE_TOKENS,
+        )
+        # 4.5 仍走 legacy ``budget_tokens`` 形态（上限约束下取 max_tokens - 1）。
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1500) == (
+            {"type": "enabled", "budget_tokens": 1499, "display": "summarized"},
+            1500,
+        )
+        # 早于 4.5 的 Claude 与未知档位均不请求摘要。
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-20250514", 16000) is None
+        assert _thinking_summary_request("unknown", "anthropic/claude-opus-4-7", 16000) is None
 
     def test_thinking_summary_request_returns_none_when_constants_unavailable(self, monkeypatch):
         """常量导入失败即放弃摘要请求（回落既有 reasoning_effort 路径，不发未知参数）。"""
@@ -847,6 +926,36 @@ class TestInvokeChatConnectionStream:
 
         kinds = [event.kind for event in events]
         assert "thinking_summary" in kinds
+        summary = next(event for event in events if event.kind == "thinking_summary")
+        assert summary.text_delta == "摘要"
+
+    async def test_adaptive_claude_4_7_stream_emits_thinking_summary(self):
+        """ERR-10：Claude 4.7+/5.x 不再被白名单与过滤分支双杀，显式摘要可正常产出。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=16000,
+        )
+        thinking_delta = SimpleNamespace(content="正文", refusal=None, tool_calls=None, reasoning_content="摘要")
+        chunks = [
+            SimpleNamespace(choices=[SimpleNamespace(delta=thinking_delta, finish_reason=None)], usage=None),
+            _text_delta("", finish_reason="stop"),
+        ]
+        events: list[ChatStreamEvent] = []
+        acompletion = AsyncMock(return_value=_stream_chunks(chunks))
+        connection = _connection(provider="anthropic", model="claude-opus-4-7")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request,
+                connection,
+                request.deadline,
+                _attempt_context(),
+                stream=True,
+                on_event=_events_from(events),
+            )
+
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
         summary = next(event for event in events if event.kind == "thinking_summary")
         assert summary.text_delta == "摘要"
 
