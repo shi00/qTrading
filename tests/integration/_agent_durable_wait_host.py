@@ -1,6 +1,6 @@
 """ADR-0022 3-3 验收舞台：叶持久等待的崩溃/重启宿主与共享 workflow 注册。
 
-T1–T4 需要「真 PG + 真进程崩溃」：本模块既作为**子进程宿主**启动（组装运行时、
+T1–T4 / T6 需要「真 PG + 真进程崩溃」：本模块既作为**子进程宿主**启动（组装运行时、
 派发 workflow、在等待点 ``os._exit(1)`` 硬崩溃），也被父测试**同进程导入**以获得
 同名 workflow 注册（恢复重执行必须同代码版本）。
 
@@ -13,6 +13,8 @@ T1–T4 需要「真 PG + 真进程崩溃」：本模块既作为**子进程宿�
 - ``t3``：``wait_for_data_consent_approval`` 的确定性持久令牌等待 → 崩溃 → 恢复 →
   ``resume_data_consent_wait`` 唤醒，只消费一次；
 - ``t4``：无等待控制组——模型 step 落盘后崩溃，恢复重放不重复调用模型；
+- ``t6``：压缩摘要子请求——摘要 Agent 注入 ``DBOSDurability`` 后模型请求成为
+  workflow step，崩溃重放读取已记录摘要、不重复调用摘要模型；
 - ``t5`` 的 workflow（成功 / 错误 / 取消）由父测试直接派发，不经过宿主进程。
 
 工作流体只做「读环境 + 装配 + 运行 + 退出」，副作用（模型调用 / 工具调用 /
@@ -67,10 +69,12 @@ T4_NAME = "durable_wait_t4_no_wait"
 T5_OK_NAME = "durable_wait_t5_ok"
 T5_ERROR_NAME = "durable_wait_t5_error"
 T5_WAIT_NAME = "durable_wait_t5_wait"
+T6_NAME = "durable_wait_t6_compaction_summary"
 
 T1_WORKFLOW_ID = "agent_leaf:durable-wait-t1"
 T2_WORKFLOW_ID = "agent_leaf:durable-wait-t2"
 T4_WORKFLOW_ID = "agent_leaf:durable-wait-t4"
+T6_WORKFLOW_ID = "agent_leaf:durable-wait-t6"
 
 #: T3 使用的固定身份（令牌由 ``data_consent_wait_token`` 确定性派生，跨进程可复算）。
 T3_EXECUTION_ID = "exec-durable-t3"
@@ -255,6 +259,45 @@ async def durable_t4_no_wait() -> str:
     await DBOS.recv_async(topic="durable-t4", timeout_seconds=600)
     marker_append("resumed")
     return result.output
+
+
+@DBOS.workflow(name=T6_NAME, serialization_type=WorkflowSerializationFormat.PORTABLE)
+async def durable_t6_compaction_summary() -> int:
+    """压缩摘要子请求：摘要 Agent 经 ``summarization_capabilities`` 注入持久执行。
+
+    摘要 Agent 独立运行，外层叶能力不会到达；``DBOSDurability`` 使摘要模型请求成为
+    本 workflow 的 step——崩溃重放读取已记录的摘要输出，不再调用摘要模型（marker
+    行数即真实调用次数）。
+    """
+
+    from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+    from pydantic_ai.models.function import FunctionModel
+    from pydantic_ai.tools import RunContext
+    from pydantic_ai.usage import RunUsage
+
+    from services.agent_service.capabilities import build_summarizing_compaction
+
+    history: list[Any] = []
+    for index in range(4):
+        history.append(ModelRequest(parts=[UserPromptPart(content=f"user-{index}")]))
+        history.append(ModelResponse(parts=[TextPart(content=f"assistant-{index}")]))
+
+    def _summary(messages: list[Any], info: Any) -> ModelResponse:
+        del messages, info
+        marker_append("summary")
+        return ModelResponse(parts=[TextPart(content="compacted summary")])
+
+    summarizer = build_summarizing_compaction(
+        max_tokens=100_000,
+        keep_messages=1,
+        summarization_capabilities=(DBOSDurability(name="durable-wait-t6-summary"),),
+    )
+    ctx: RunContext[Any] = RunContext(deps=None, model=FunctionModel(_summary), usage=RunUsage())
+    compacted = await summarizer.compact(history, ctx)
+    marker_append("compacted")
+    await DBOS.recv_async(topic="durable-t6", timeout_seconds=600)
+    marker_append("resumed")
+    return len(compacted)
 
 
 @DBOS.workflow(name=T5_OK_NAME, serialization_type=WorkflowSerializationFormat.PORTABLE)
@@ -531,6 +574,7 @@ def workflow_id_and_func(scenario: str) -> tuple[str, Any, str | None]:
         "t2": (T2_WORKFLOW_ID, durable_t2_leaf_question, None),
         "t3": (T3_WORKFLOW_ID, durable_t3_data_consent, None),
         "t4": (T4_WORKFLOW_ID, durable_t4_no_wait, "model"),
+        "t6": (T6_WORKFLOW_ID, durable_t6_compaction_summary, "summary"),
     }
     return table[scenario]
 
@@ -542,6 +586,9 @@ def _subprocess_ready(scenario: str, marker: Path, ids_path: Path) -> bool:
         return False
     if scenario == "t4":
         return marker_lines(marker, "model") >= 1
+    if scenario == "t6":
+        # 摘要 step 结果已落盘后再崩溃，重放才可验证「不重复调用摘要模型」。
+        return marker_lines(marker, "compacted") >= 1
     if scenario in ("t1", "t2"):
         return _decision_row_count() >= 1
     return True

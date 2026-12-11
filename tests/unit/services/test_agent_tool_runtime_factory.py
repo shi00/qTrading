@@ -98,7 +98,7 @@ class _Dao:
         assert (user_scope, execution_id) == ("user-1", "execution-1")
         return self.manifest
 
-    async def save_tool_decision(self, request: Any) -> Any:
+    async def admit_usage_and_save_tool_decision(self, request: Any) -> Any:
         raise AssertionError("factory must not persist")
 
     async def save_tool_result(self, request: Any) -> None:

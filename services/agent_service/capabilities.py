@@ -328,6 +328,7 @@ def build_summarizing_compaction(
     summary_output_reserve_tokens: int = 0,
     tokenizer_model: str | None = None,
     supports_image_input: bool = False,
+    summarization_capabilities: Sequence[AbstractCapability[Any]] = (),
 ) -> SummarizingCompaction[Any]:
     """装配摘要压缩，摘要出口与主轮同一绑定模型（summary 一账）。
 
@@ -349,6 +350,10 @@ def build_summarizing_compaction(
       token/摘要模型族/持久句柄），随历史一起（由运行装配持久化时）保留，供恢复
       后辨认「此前记忆是二手的」；摘要部件自身还带 harness 写入的 ``created_at``
       元数据；
+    - ``summarization_capabilities``：额外挂到摘要 Agent 的能力（摘要 Agent 独立
+      运行，外层叶 Agent 的能力不会到达）。生产装配在此注入
+      ``DBOSDurability``，使摘要模型请求成为同一 workflow 的 DBOS step——崩溃
+      重放读取已记录的摘要结果，不重复调用摘要模型（ADR-0022）；
     - ``tool_return_max_chars=None``：工具返回原文进入摘要，不静默截断；
     - ``preserve_first_user_message``/``incremental`` 显式冻结（早纠正保留、
       摘要增量化而非摘要的摘要）。
@@ -395,15 +400,16 @@ def build_summarizing_compaction(
         or summary_output_reserve_tokens < 0
     ):
         raise ValueError("summary_output_reserve_tokens must be a non-negative int")
-    summarization_capabilities: tuple[AbstractCapability[Any], ...] = ()
+    summary_capabilities: tuple[AbstractCapability[Any], ...] = tuple(summarization_capabilities)
     if summary_window_tokens is not None:
-        summarization_capabilities = (
+        summary_capabilities = (
             SummaryRequestWindowGuard(
                 window_tokens=summary_window_tokens,
                 output_reserve_tokens=summary_output_reserve_tokens,
                 tokenizer_model=tokenizer_model,
                 supports_image_input=supports_image_input,
             ),
+            *summary_capabilities,
         )
     return SummarizingCompaction(
         model=None,
@@ -413,7 +419,7 @@ def build_summarizing_compaction(
         summary_prompt=summary_prompt,
         instructions=instructions,
         incremental_instruction=incremental_instruction,
-        summarization_capabilities=cast(Any, summarization_capabilities),
+        summarization_capabilities=cast(Any, summary_capabilities),
         retries=0,
         tool_return_max_chars=None,
         receipts=True,
@@ -1001,6 +1007,8 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
     summary_output_reserve_tokens: int = 0
     tokenizer_model: str | None = None
     supports_image_input: bool = False
+    #: 摘要 Agent 额外能力（生产注入 DBOSDurability：摘要请求成为 durable step）。
+    summarization_capabilities: tuple[AbstractCapability[Any], ...] = ()
     id: str | None = "overflow_compaction"
 
     def __post_init__(self) -> None:
@@ -1024,6 +1032,7 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
             summary_output_reserve_tokens=self.summary_output_reserve_tokens,
             tokenizer_model=self.tokenizer_model,
             supports_image_input=self.supports_image_input,
+            summarization_capabilities=self.summarization_capabilities,
         )
         try:
             compacted = await strategy.compact(list(request.messages), ctx)

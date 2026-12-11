@@ -55,7 +55,9 @@
 
 ### D6. 准入计数幂等
 
-3-1 实际采用的做法：把 `ToolRuntime._resolve_approval` 的 `admit_usage` 移入等待器的 `ask` 单元。等待器保证 `ask` 记录一次、重放不再调用，故工具调用计数不重复；未进入人答的早期拒绝（参数非法 / 未知工具 / 来源禁用）不计数——它们没有产生待审批的工具调用入口，模型尝试已由 `model_attempts` 计入。不新增准入幂等键（3-2 若引入新计数点再按需补）。
+3-1 曾把 `ToolRuntime._resolve_approval` 的 `admit_usage` 移入等待器的 `ask` 单元（等待器保证 `ask` 记录一次、重放不再调用）。但 DBOS step 是**至少一次**：进程在「准入计数已提交、决定未提交」或「决定已提交、step 结果未落盘」时崩溃，恢复重跑 `ask` 仍会重复计数。
+
+3-4 改为**单一事务的合并 DAO**：`AgentDao.admit_usage_and_save_tool_decision` 在同一个 `engine.begin()` 内先按 `(user_scope, decision_id)` 读既有决定——已存在即返回原事实且**零计数**（同一提交保证「有决定 ⇔ 已准入」）；不存在才在 guard → execution 锁序下做准入判定、计数，并写决定与 `prepared` operation。额度拒绝或并发插入冲突整体回滚，不残留计数。既有决定读取不持行锁，避免与 `claim_tool_dispatch`（guard → execution → 决定）形成反向锁序；并发重放由决定表唯一约束兜底。未进入人答的早期拒绝（参数非法 / 未知工具 / 来源禁用）仍不计数——它们没有产生待审批的工具调用入口。
 
 ## 分阶段实施
 
@@ -116,7 +118,7 @@
 | 持久执行能力 | `leaf_agent.run_leaf_agent` | `capabilities += DBOSDurability(event_stream_handler=...)`；`agent.run` 删除 `timeout=` 与 `event_stream_handler=` |
 | 预算时钟 | `leaf_runtime.LeafBudgetClock` | 运行期 `ContextVar`；审批 / 追问等待按实测时长顺延；顾问连接共享同一时钟 |
 | 数据许可 | `leaf_runtime.build_leaf_runner._run` | 时钟在许可等待之后创建（重新解析的期限已按此刻重算，不二次补偿） |
-| 审批顺序化 | `tool_runtime.handle_deferred_tool_calls` | 按 `tool_call_id` 排序顺序处理；`admit_usage` 移入 `ask` 单元（重放不重复计数） |
+| 审批顺序化 | `tool_runtime.handle_deferred_tool_calls` | 按 `tool_call_id` 排序顺序处理；`admit_usage` 移入 `ask` 单元（3-4 进一步改为与决定落库同一事务，见 D6） |
 | 版本与打包 | `app/agent_wiring.py` / `AStockScreener.spec` | 修订号 `"7"`（3-1 起 `"6"`，3-2 答复协议变更再升）；`pydantic_ai.durable_exec.dbos` 进 hiddenimports |
 
 **3-1 未覆盖（留 3-2 / 3-3）**：
@@ -167,6 +169,18 @@
 | `pyinstaller AStockScreener.spec` | Build complete（~9 分钟）；xref 含 `pydantic_ai.durable_exec.dbos` / `dbos` / `_agent` / `_durability` |
 | 打包产物 `AStockScreener.exe --smoke-test` | exit=0，输出 `AStockScreener smoke check OK` |
 
+## 3-4 残留风险修复（2026-12-11）
+
+3-3 留下的两项残留已直接修复（未登记技术债）：
+
+| 残留 | 位置 | 修复 |
+|---|---|---|
+| DBOS step 至少一次导致的准入重复计数 | `data/persistence/daos/agent_dao.py` / `services/agent_service/tool_runtime.py` | 新增 `admit_usage_and_save_tool_decision`：单事务内「先读既有决定（零计数短路）→ 准入判定与计数 → 写决定与 `prepared` operation」；`tool_runtime.ask` 改调合并方法。抽出 `_admit_usage_in_conn` / `_prepare_tool_decision` / `_read_existing_tool_decision` / `_save_tool_decision_in_conn` / `_insert_tool_decision` 共用，`admit_usage` / `save_tool_decision` 对外语义不变。无 schema 变更 |
+| 压缩摘要子请求未 step 化 | `services/agent_service/capabilities.py` / `capability_wiring.py` | `build_summarizing_compaction` 与 `OverflowCompactionBridge` 新增 `summarization_capabilities` 透传；叶压缩栈装配注入 `DBOSDurability(name="leaf_compaction_summary")`，使摘要 Agent 的模型请求成为同一 workflow 的 DBOS step。步骤名独立，避免与叶外层模型 step 冲突 |
+| 步骤布局变更的在途隔离 | `app/agent_wiring.py` | `AGENT_WORKFLOW_CODE_REVISION` 升 `"8"`：叶 workflow 新增摘要模型 step，隔离升级前后在途工作流 |
+
+**T6 验收（新增）**：`TestDurableCompactionSummary` —— 摘要写入 step 落盘后崩溃，恢复重放摘要模型仍只调用 1 次（marker `summary` 行数），workflow 代码重放 2 次、`resumed` 1 次。实跑：`pytest tests/integration/test_agent_durable_waits.py -q` → **6 passed, 64.29s**（含 T1–T5 回归）。单测：`test_agent_dao_tool_decision.py`（新决定计入 1 次工具调用、既有决定零计数零新行、额度拒绝两表均无写入）、`test_agent_capability_wiring.py`（分层压缩链与溢出桥均带 `DBOSDurability`）与既有 tool runtime / capability 单测全部通过。
+
 **实现要点（新发现的约束，供后续维护）**：
 
 1. **T3 的 workflow ID 必须由 `leaf_workflow_id(...)` 派生**：`_wait_durable` 校验令牌与当前 `DBOS.workflow_id` 一致，自定义 ID 会被判为「非本叶身份」而零放行（测试已按生产派生规则构造）。
@@ -174,7 +188,7 @@
 3. **DBOS 接管事件循环默认线程池**：`DBOS.destroy` 后 `asyncio.to_thread` 会撞上「cannot schedule new futures after shutdown」；测试在关闭运行时后复位默认执行器，避免污染共享 fixture。
 4. **asyncpg 连接池不可跨 `asyncio.run` 复用**：种子事务与其引擎释放在同一事件循环内完成。
 5. **workflow 体内普通写文件副作用重放会重复**（T4 的 `output` 标记 2 行）：验收断言以「step 内的副作用计数」（模型 / 工具）判定恰好一次，不以 workflow 代码副作用为准。
-6. **压缩摘要 Agent 的模型请求不在叶 `DBOSDurability` step 内**：`SummarizingCompaction`（pydantic-ai-harness）在 `before_model_request` 内自建 `Agent(name='summarizing_compaction')` 并 `run()`，其模型请求不随外层叶 Agent 被记录。恢复重放会重新发起该摘要请求（与改前「整轮 step 重跑」同量级，不劣化，但不是「恰好一次」，摘要文本也可能与重放前不同）。升级触发：重放成本或摘要稳定性成为约束时，需把该子请求纳入 step 或改为可重放的确定性输入。
+6. **压缩摘要 Agent 的模型请求不在叶 `DBOSDurability` step 内**：`SummarizingCompaction`（pydantic-ai-harness）在 `before_model_request` 内自建 `Agent(name='summarizing_compaction')` 并 `run()`，外层叶能力不会到达该摘要 Agent。**3-4 已修复**：经 `summarization_capabilities` 注入 `DBOSDurability(name="leaf_compaction_summary")`，摘要模型请求成为同一 workflow 的 step（分层压缩链与溢出桥同源装配）；T6 证明恢复重放不重复调用摘要模型。
 
 ### `ResearchAdmissionGuard` 重放只读查询复核
 
@@ -189,7 +203,7 @@
 | 冻结 step 名与证据链变更 | 在途工作流恢复失败或结论误报 | 新增 `agent_leaf_terminal`，旧 `agent_leaf_execute` 只读兼容；`AGENT_WORKFLOW_CODE_REVISION` 升版隔离；取消/错误路径仍按「无落盘 = 未核退出」处理（R04） |
 | 并发审批 step 位次漂移 | 重放取到他人结果 | 审批顺序化（D5）；spike 验证 |
 | 事件流 handler 兼容性 | 观察面丢失或重放错位 | 能力构造时绑定或显式禁用；不允许静默降级 |
-| `admit_usage` 重复计数 | 额度与计费失真 | 3-1 已把工具调用计数移入等待器 `ask` 单元（重放记录一次、不再调用）；3-3 用重放单测复核。**已知残留**：DBOS step 是「至少一次」——进程在 `ask` 单元提交后、step 结果落盘前崩溃，恢复会重跑 `ask`，工具调用计数可能+1（保守方向，不产生越限外发）；未引入幂等键，若计费精度成为约束再补 |
+| `admit_usage` 重复计数 | 额度与计费失真 | **3-4 已修复**：准入计数与决定/operation 落库合并为单事务（`admit_usage_and_save_tool_decision`），重放按 `decision_id` 命中既有决定即零计数；额度拒绝/并发冲突整体回滚，不残留计数（D6） |
 | 资料许可令牌与既有 `consent_id` 索引冲突 | 唤醒不到等待者 | 3-2 已改为确定性派生（workflow 身份 + `consent_id`），等待侧校验令牌与当前 workflow 身份一致；答复按令牌形态分流；旧进程内令牌保留兼容分支直至旧在途清空 |
 | 启动隔离取消 PENDING/SUSPENDED | 重启后不自动续跑（与现状一致） | 文档明确「人工恢复」；验收测试走「取消 + `resume_workflows`」路径 |
 
@@ -200,6 +214,7 @@
 3. **T3 资料许可跨重启**：pending 许可 → 重启并恢复 → 批准 → 运行继续；断言许可只消费一次、零重复外发。
 4. **T4 无等待控制组**：模型 step 落盘后杀进程；恢复重放不重复调用模型/工具（计数不变），终态与原执行一致。
 5. **T5 证据链回归**：取消/工作流错误/恢复耗尽三种状态下，父对叶终态的投影与既有语义一致（有落盘按真实成果，无落盘报未知且票据不放空）。
+6. **T6 压缩摘要子请求**：摘要 Agent 经 `summarization_capabilities` 注入 `DBOSDurability` 后，摘要模型请求成为 workflow step；摘要写入落盘后杀进程，恢复重放不重复调用摘要模型（计数不变）。
 
 ## 非目标（Non-goals）
 
