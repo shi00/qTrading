@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -27,7 +29,7 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.test import TestModel
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
@@ -394,6 +396,76 @@ async def test_gate_wrapper_model_does_not_reprepare_messages(fixed_tokens: Any)
     await wrapper.request(_messages(1), None, ModelRequestParameters())
 
     assert model.prepare_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_gate_wrapper_model_request_delegates_payload_unchanged(fixed_tokens: Any) -> None:
+    """``request`` 只做终审：通过后把同一份 messages/settings/parameters 原样委托被包装模型。"""
+
+    class _RecordingModel(TestModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.request_calls: list[tuple[Any, Any, Any]] = []
+
+        async def request(
+            self,
+            messages: list[Any],
+            model_settings: Any,
+            model_request_parameters: Any,
+        ) -> Any:
+            self.request_calls.append((messages, model_settings, model_request_parameters))
+            return await super().request(messages, model_settings, model_request_parameters)
+
+    fixed_tokens(1)
+    gate = ContextWindowGate(window_tokens=10_000_000, output_reserve_tokens=0)
+    model = _RecordingModel()
+    wrapper = gate.get_wrapper_model(model)
+    messages = _messages(1)
+    parameters = ModelRequestParameters()
+
+    response = await wrapper.request(messages, None, parameters)
+
+    assert response.parts
+    assert len(model.request_calls) == 1
+    assert model.request_calls[0][0] is messages
+    assert model.request_calls[0][1] is None
+    assert model.request_calls[0][2] is parameters
+
+
+@pytest.mark.asyncio
+async def test_gate_wrapper_model_stream_forwards_run_context(fixed_tokens: Any) -> None:
+    """``request_stream`` 必须透传 ``run_context``（2.80 仅流式入口有该可选参数）。"""
+
+    class _RecordingStreamModel(TestModel):
+        def __init__(self) -> None:
+            super().__init__()
+            self.run_contexts: list[Any] = []
+
+        @asynccontextmanager
+        async def request_stream(
+            self,
+            messages: list[Any],
+            model_settings: Any,
+            model_request_parameters: Any,
+            run_context: Any = None,
+        ) -> AsyncIterator[Any]:
+            self.run_contexts.append(run_context)
+            async with super().request_stream(
+                messages, model_settings, model_request_parameters, run_context
+            ) as stream:
+                yield stream
+
+    fixed_tokens(1)
+    gate = ContextWindowGate(window_tokens=10_000_000, output_reserve_tokens=0)
+    model = _RecordingStreamModel()
+    wrapper = gate.get_wrapper_model(model)
+    sentinel = cast(Any, object())
+
+    async with wrapper.request_stream(_messages(1), None, ModelRequestParameters(), sentinel) as stream:
+        received = stream
+
+    assert model.run_contexts == [sentinel]
+    assert isinstance(received, StreamedResponse)
 
 
 def test_gate_final_payload_accepts_text_url() -> None:
