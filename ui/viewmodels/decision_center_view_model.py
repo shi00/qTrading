@@ -1129,9 +1129,9 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
                 error_code=self._error_code(e),
             )
             return
-        # 批准已落库：唤醒本进程内等待该许可的叶（无等待者/已超时静默跳过；
-        # 续跑仍以持久 approved 决定重新核权，不以唤醒事件当授权证据）。
-        self._resume_consent_wait(item.decision_id, approved=True)
+        # 批准已落库：唤醒等待该许可的叶（无等待者/已超时静默跳过；续跑仍以持久
+        # approved 决定重新核权，不以唤醒事件当授权证据）。
+        await self._resume_consent_wait(item, approved=True)
         self._set_state(
             submitting_decision_id=None,
             submitting_action=None,
@@ -1189,7 +1189,7 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
             )
             return
         # 拒绝/撤销已落库：唤醒等待中的叶，由其重新核权后如实失败（零外发）。
-        self._resume_consent_wait(item.decision_id, approved=False)
+        await self._resume_consent_wait(item, approved=False)
         self._set_state(
             submitting_decision_id=None,
             submitting_action=None,
@@ -1199,18 +1199,31 @@ class DecisionCenterViewModel(ObservableViewModelMixin[DecisionCenterState]):
         await self.refresh()
 
     @staticmethod
-    def _resume_consent_wait(consent_id: str, *, approved: bool) -> None:
-        """唤醒本进程内等待该许可的叶（无等待者/已超时静默跳过）。
+    async def _resume_consent_wait(item: DecisionItemView, *, approved: bool) -> None:
+        """唤醒等待该许可的叶（无等待者/已超时静默跳过）。
 
-        Agent 运行时未装配（纯 UI/单测环境）时无等待者，按空操作处理；唤醒只是
-        「通知等待者重新核权」，不构成授权证据（R21）。
+        令牌按叶 workflow 身份 + consent_id 确定性派生（ADR-0022 3-2）：与 workflow
+        侧等待者复算同一令牌，跨进程同样可唤醒。Agent 运行时未装配（纯 UI/单测环境）
+        或无节点身份时无持久令牌，按空操作处理；唤醒只是「通知等待者重新核权」，
+        不构成授权证据（R21）。
         """
 
         try:
-            from services.agent_service.data_consent import resume_data_consent_wait
+            from services.agent_service.data_consent import (
+                data_consent_wait_token,
+                resume_data_consent_wait,
+            )
         except ImportError:
             return
-        resume_data_consent_wait(consent_id, approved=approved)
+        token: str | None = None
+        if item.node_id is not None and item.round_id:
+            token = data_consent_wait_token(
+                execution_id=item.execution_id,
+                round_id=item.round_id,
+                node_id=item.node_id,
+                consent_id=item.decision_id,
+            )
+        await resume_data_consent_wait(item.decision_id, approved=approved, token=token)
 
     def _consent_identity_matches(self, item: DecisionItemView, binding: DataConsentBinding) -> bool:
         """许可绑定与决定行身份/版本一致（不一致视为未知，不提交）。"""

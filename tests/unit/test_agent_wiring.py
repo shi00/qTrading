@@ -1294,10 +1294,13 @@ class _StatusClient:
         return []
 
     async def cancel_workflows_async(self, workflow_ids: list[str], *, cancel_children: bool = False) -> None:
-        # 模拟 DBOS 真实语义：取消把非 SUCCESS/ERROR 行改写为 CANCELLED（行仍在）。
+        # 模拟 DBOS 真实语义：取消把非 SUCCESS/ERROR 行改写为 CANCELLED（行仍在），
+        # 并使在途状态列举不再返回这些行。
+        cancelled = set(workflow_ids)
         for workflow_id in workflow_ids:
             if self._by_id.get(workflow_id) not in {"SUCCESS", "ERROR"}:
                 self._by_id[workflow_id] = "CANCELLED"
+        self._active = [(wid, state) for wid, state in self._active if wid not in cancelled]
 
     async def resume_workflows_async(self, workflow_ids: list[str]) -> None:
         return None
@@ -1370,18 +1373,43 @@ async def test_launched_idle_host_can_close_after_native_verification() -> None:
     assert [request for request in dao.close_requests if request.workflow_ids] == []  # 无 workflow 可落，不伪造写入
 
 
-async def test_launched_host_with_active_workflow_still_blocks_close() -> None:
-    """真实仍在途的 workflow（含叶）继续阻断关闭，给出精确原因与计数。"""
+async def test_launched_host_cancels_in_flight_workflows_before_releasing_engines() -> None:
+    """持久等待保持 PENDING：关闭前置按原生事实取消在途 workflow（含叶）后放行。"""
     dao = _RecordingDao()
-    # 启动隔离按当前业务库登记归属解析取消集（N06）：在途行须先登记才算本库归属
-    dao.recovery = (
-        SimpleNamespace(workflow_id="wf-active"),
-        SimpleNamespace(workflow_id="leaf-active"),
-    )
-    wiring, handle = await _wire_launched(
-        client=_StatusClient(active=[("wf-active", "PENDING"), ("leaf-active", "ENQUEUED")]),
-        dao=dao,
-    )
+    client = _StatusClient()
+    wiring, handle = await _wire_launched(client=client, dao=dao)
+    # 本会话启动后的在途 workflow（启动隔离已结束，不再替它收口）。
+    client._active = [("wf-active", "PENDING"), ("leaf-active", "ENQUEUED")]
+    client._by_id.update({"wf-active": "PENDING", "leaf-active": "ENQUEUED"})
+
+    receipt = await wiring.prepare_close()
+
+    assert receipt is not None and receipt.ready is True
+    assert client._by_id == {"wf-active": "CANCELLED", "leaf-active": "CANCELLED"}
+    assert handle.closed is True
+    assert wiring.close_ready() is True
+
+
+class _CancelFailingClient(_StatusClient):
+    """取消失败替身：关闭门须继续如实阻断，不伪造终态。"""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.fail_cancel = False
+
+    async def cancel_workflows_async(self, workflow_ids: list[str], *, cancel_children: bool = False) -> None:
+        if self.fail_cancel:
+            raise RuntimeError("cancel failed")
+        await super().cancel_workflows_async(workflow_ids, cancel_children=cancel_children)
+
+
+async def test_launched_host_cancel_failure_keeps_close_blocked() -> None:
+    dao = _RecordingDao()
+    client = _CancelFailingClient()
+    wiring, handle = await _wire_launched(client=client, dao=dao)
+    client._active = [("wf-active", "PENDING"), ("leaf-active", "ENQUEUED")]
+    client._by_id.update({"wf-active": "PENDING", "leaf-active": "ENQUEUED"})
+    client.fail_cancel = True
 
     receipt = await wiring.prepare_close()
 

@@ -88,7 +88,7 @@ from services.agent_service.leaf_agent import (
     run_leaf_agent,
 )
 from services.agent_service.leaf_output import LeafEvidenceCitation, LeafResearchReport, build_leaf_output_type
-from services.agent_service.leaf_runtime import LeafModelBinding
+from services.agent_service.leaf_runtime import LeafBudgetClock, LeafModelBinding, current_leaf_budget
 from services.agent_service.model import GatewayModel
 from services.agent_service.roles import RoleCatalogService, RoleCatalogStore
 from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS
@@ -309,6 +309,17 @@ class _FakeStream:
         return _iterate()
 
 
+def _durability_event_stream_handler(capabilities: Any) -> Any:
+    """取叶持久执行能力上绑定的事件流处理器（生产不在 run 级传 handler）。"""
+
+    from pydantic_ai.durable_exec.dbos import DBOSDurability
+
+    for capability in capabilities or ():
+        if isinstance(capability, DBOSDurability):
+            return capability._event_stream_handler  # pyright: ignore[reportPrivateUsage]  # 只读取回写能力的绑定事实
+    return None
+
+
 class _FakeAgent:
     instances: list[_FakeAgent] = []
     output: Any = None
@@ -353,6 +364,8 @@ class _FakeAgent:
             }
         )
         handler_events = type(self).handler_events
+        if event_stream_handler is None:
+            event_stream_handler = _durability_event_stream_handler(self.kwargs.get("capabilities"))
         if event_stream_handler is not None and handler_events is not None:
             await event_stream_handler(None, _FakeStream(list(handler_events)))
         error = type(self).error
@@ -1163,7 +1176,9 @@ class TestLeafDeadlineAndPublicEvents:
         await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
 
         run_kwargs = _fake_agent.instances[0].run_kwargs[0]
-        timeout = cast(float, run_kwargs["timeout"])
+        # 期限只经每回合 ``model_settings`` 下发（run 级 timeout 会把等人时间算成模型超时）。
+        assert run_kwargs["timeout"] is None
+        timeout = cast(float, cast(dict[str, Any], run_kwargs["model_settings"])["timeout"])
         assert 0 < timeout <= 60.0
         assert run_kwargs["model_settings"] == {"cache": True, "timeout": timeout}
         assert run_kwargs["event_stream_handler"] is None
@@ -1243,7 +1258,9 @@ class TestLeafDeadlineAndPublicEvents:
         assert seen[1].text_delta == "续写"
         assert seen[2].tool_name == "web_search"
         assert seen[2].text_delta is None
-        assert _fake_agent.instances[0].run_kwargs[0]["event_stream_handler"] is not None
+        # 事件流绑在持久执行能力上（run 级 handler 在 durable 运行下只能重放事件）。
+        assert _fake_agent.instances[0].run_kwargs[0]["event_stream_handler"] is None
+        assert _durability_event_stream_handler(_fake_agent.instances[0].kwargs["capabilities"]) is not None
 
     async def test_waitable_event_sink_is_awaited(self, _fake_agent: type[_FakeAgent]) -> None:
         _fake_agent.handler_events = [
@@ -1416,7 +1433,9 @@ class TestLeafToolLoop:
         assert outcome.state == "complete"
         per_turn = _fake_agent.instances[0].run_kwargs
         assert len(per_turn) == 1
-        timeout = cast(float, per_turn[0]["timeout"])
+        # 期限只经每回合 ``model_settings`` 下发：run 级 timeout 会把等人等待算成模型超时。
+        assert per_turn[0]["timeout"] is None
+        timeout = cast(float, cast(dict[str, Any], per_turn[0]["model_settings"])["timeout"])
         assert 0 < timeout <= 60.0
         assert per_turn[0]["model_settings"] == {"cache": True, "timeout": timeout}
 
@@ -1871,3 +1890,40 @@ class TestLeafWrapUpTimeoutMargin:
         monkeypatch.setattr(leaf_agent, "require_leaf_turn_timeout", _raise)
 
         assert leaf_agent._leaf_wrap_up_timeout_margin(_binding()) == 0.0
+
+
+class TestLeafDurabilityWiring:
+    """3-1：叶运行挂载 DBOS 持久执行能力，并在运行期公开预算时钟。"""
+
+    async def test_mounts_dbos_durability_with_capability_level_event_handler(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        from pydantic_ai.durable_exec.dbos import DBOSDurability
+
+        _fake_agent.handler_events = [PartStartEvent(index=0, part=TextPart(content="分片"))]
+        seen: list[Any] = []
+
+        def _sink(event: Any) -> None:
+            seen.append(event)
+
+        await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), on_event=_sink)
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        durability = [capability for capability in capabilities if isinstance(capability, DBOSDurability)]
+        assert len(durability) == 1
+        assert _durability_event_stream_handler(capabilities) is not None
+        assert seen, "事件经能力级 handler 送达 sink（run 级 handler 在 durable 运行下只能重放）"
+
+    async def test_budget_clock_is_visible_only_inside_run(self, _fake_agent: type[_FakeAgent]) -> None:
+        clock = LeafBudgetClock(time.monotonic() + 60.0)
+        binding = dataclasses.replace(_binding(), budget=clock)
+        _fake_agent.handler_events = [PartStartEvent(index=0, part=TextPart(content="分片"))]
+        seen: list[LeafBudgetClock | None] = []
+
+        def _sink(_event: Any) -> None:
+            seen.append(current_leaf_budget())
+
+        await run_leaf_agent(_model(), _context(), binding, dao=_Dao(), on_event=_sink)
+
+        assert seen == [clock], "运行期间当前叶预算时钟必须可见（审批 / 追问等待据此顺延）"
+        assert current_leaf_budget() is None, "运行结束后预算时钟不得泄漏到后续调用"

@@ -155,7 +155,7 @@ from services.agent_service.runtime import (
     OwnerLoopBridge,
 )
 from services.agent_service.skills import ManagedSkillStore, SkillCatalogService
-from services.agent_service.tool_runtime import InFlightApprovalTokens, build_tool_runtime_factory
+from services.agent_service.tool_runtime import build_tool_runtime_factory
 from services.agent_service.units import UnitConversion
 from services.agent_service.workflows import (
     ANSWER_MESSAGE_TOPIC,
@@ -410,11 +410,13 @@ class AgentWiring:
         据 :meth:`close_ready` 阻断后续释放。
         """
 
-        # 原生审批等待无「列出等待者」API：先对在途 token 触发失败，令叶以
-        # ``ExternalEventError`` 立即收口（不阻塞 DBOS.destroy）；随后再走既有关闭链。
-        failed_tokens = InFlightApprovalTokens().fail_all("runtime_closing")
-        if failed_tokens:
-            logger.info("[AgentWiring] failed %d in-flight approval wait(s) at close", len(failed_tokens))
+        # 持久等待（工具审批 / 叶内追问 / 资料许可）在 DBOS.recv_async 期间为 PENDING；
+        # 关闭门要求 workflow 终态才允许释放引擎。这里按原生事实取消在途 root+leaf
+        # （与启动隔离同一机制），使等待转为 CANCELLED 终态；CANCELLED 属可恢复状态，
+        # 下次启动按既有「人工恢复」复接（ADR-0022 D4）。
+        cancelled = await self._cancel_in_flight_workflows()
+        if cancelled:
+            logger.info("[AgentWiring] cancelled %d in-flight workflow(s) at close", len(cancelled))
         mcp_blockers = await self._disconnect_mcp_sessions()
         self._mcp_close_blockers = mcp_blockers
         if self.service is None:
@@ -491,6 +493,34 @@ class AgentWiring:
         if ledger is None:
             return
         await ledger.verify()
+
+    async def _cancel_in_flight_workflows(self) -> tuple[str, ...]:
+        """关闭前置：按原生事实取消在途 workflow（替代进程内 token 快退）。
+
+        持久等待不再持有进程内令牌，无法逐个 ``fail_external_event``；取消 workflow
+        让等待以 CANCELLED 终态收口，关闭门随后可核到终态。查询未核/失败时不猜
+        集合（返回空，关闭门继续如实阻塞）；单次取消有界，失败只告警。
+        """
+
+        ledger = self.launched_ledger
+        if ledger is None or not self.launched:
+            return ()
+        await self._verify_launched_workflows()
+        targets = ledger.in_flight_ids()
+        if not targets:
+            return ()
+        try:
+            async with asyncio.timeout(AGENT_CLOSE_PRELUDE_TIMEOUT_S):
+                await ledger.cancel(targets)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # 取消失败不伪造终态：关闭门据原生事实继续判定
+            logger.warning(
+                "[AgentWiring] cancel in-flight workflows failed: %s",
+                type(e).__name__,
+            )
+            return ()
+        return targets
 
     async def _disconnect_mcp_sessions(self) -> tuple[str, ...]:
         """关闭前置：断开本进程显式建立的 MCP 连接。
@@ -801,6 +831,21 @@ class _LaunchedWorkflowLedger:
             return self.tracked_ids
         return tuple(sorted((self._tracked - self._terminal_ids) | self._active_ids))
 
+    def in_flight_ids(self) -> tuple[str, ...]:
+        """已核实的在途 workflow 身份（未核/查询失败时为空：不猜集合）。"""
+
+        if self._query_failure is not None or not self._verified:
+            return ()
+        return tuple(sorted(self._in_flight_ids))
+
+    async def cancel(self, workflow_ids: tuple[str, ...]) -> None:
+        """按原生控制面取消指定 workflow（不联动子项；子项由调用方显式给出）。"""
+
+        client = cast(Any, self._client)
+        if not hasattr(client, "cancel_workflows_async"):
+            raise RuntimeError("workflow control client cannot cancel workflows")
+        await client.cancel_workflows_async(list(workflow_ids), cancel_children=False)
+
     async def verify(self) -> None:
         """按原生事实刷新收敛快照；超时/异常如实记录，``CancelledError`` 传播。"""
 
@@ -933,7 +978,7 @@ def _gated_launcher(*, launch_allowed: bool) -> Callable[[AgentRuntimeHandle], N
 
 #: 工作流代码修订：Agent 主回合/压缩原生化等改变运行语义的版本递增，
 #: 使旧在途 workflow 不与新代码重放混淆（产品版本仍以 pyproject 为唯一正本）。
-AGENT_WORKFLOW_CODE_REVISION: Final[str] = "5"
+AGENT_WORKFLOW_CODE_REVISION: Final[str] = "7"
 
 
 def _read_pyproject_version() -> str | None:

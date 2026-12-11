@@ -73,8 +73,11 @@ from utils.singleton_registry import register_singleton
 RESEARCH_WORKFLOW_NAME: Final[str] = "agent_research"
 #: 一层叶 workflow 稳定名。
 LEAF_WORKFLOW_NAME: Final[str] = "agent_leaf"
-#: 叶执行 step 稳定名（唯一实际 IO 段，DBOS 按 step 持久化）。
+#: 叶执行 step 稳定名（旧在途叶 workflow 的叶执行段，保留兼容；新叶在 workflow
+#: 代码内执行，只把终态事实作为 :data:`LEAF_TERMINAL_STEP_NAME` 的记录）。
 LEAF_EXECUTE_STEP_NAME: Final[str] = "agent_leaf_execute"
+#: 叶终态落盘 step 稳定名（叶终态事实的持久记录；父 workflow 的完成判定检查点）。
+LEAF_TERMINAL_STEP_NAME: Final[str] = "agent_leaf_terminal"
 #: 叶终态核查 step 稳定名（父 workflow 的完成判定检查点，B1 重放面）。
 LEAF_VERIFY_STEP_NAME: Final[str] = "agent_leaf_verify"
 #: 计划准入 step 稳定名（父 workflow 的首个检查点：校验并记录计划版 + 实际输入清单）。
@@ -1875,7 +1878,12 @@ class LeafRuntimeRegistry:
 
 @DBOS.step(name=LEAF_EXECUTE_STEP_NAME)
 async def execute_leaf_step(payload: dict[str, Any]) -> dict[str, Any]:
-    """叶执行 step：解析封闭载荷 → 已登记执行器 → 终态事实 wire。"""
+    """旧叶执行 step：解析封闭载荷 → 已登记执行器 → 终态事实 wire。
+
+    仅为**在途旧 workflow 恢复**保留（录制里已有该 step，重放按原名取记录输出）；
+    新派发的叶不再经此 step 执行（叶运行已提升到 workflow 代码，见
+    :func:`run_leaf_workflow`）。
+    """
 
     context = decode_leaf_payload(payload)
     outcome = await LeafRuntimeRegistry.require()(context)
@@ -1884,12 +1892,36 @@ async def execute_leaf_step(payload: dict[str, Any]) -> dict[str, Any]:
     return outcome.to_wire()
 
 
+@DBOS.step(name=LEAF_TERMINAL_STEP_NAME)
+async def record_leaf_terminal(payload: dict[str, Any], wire: dict[str, Any]) -> dict[str, Any]:
+    """叶终态落盘 step：核验节点身份后原样返回终态 wire（记录即「实际退出」证据）。
+
+    叶运行本身已在 workflow 代码内完成（模型请求 / 工具 IO 由叶自己的持久执行能力
+    记为 step）；本 step 只把终态事实固化成一条可核对记录，供父 workflow 在取消 /
+    错误路径下核对「执行已结束且成果是什么」，避免用原生 workflow 状态冒充成果。
+    """
+
+    context = decode_leaf_payload(payload)
+    outcome = decode_node_outcome(wire, "$.node_outcome")
+    if outcome.node_id != context.node.node_id:
+        _fail("outcome_identity_mismatch", "$.node_outcome.node_id")
+    return wire
+
+
 @DBOS.workflow(name=LEAF_WORKFLOW_NAME, serialization_type=WorkflowSerializationFormat.PORTABLE)
 async def run_leaf_workflow(payload: dict[str, Any]) -> dict[str, Any]:
-    """一层叶 workflow（独立上下文；不暴露继续委派）。"""
+    """一层叶 workflow（独立上下文；不暴露继续委派）。
 
-    decode_leaf_payload(payload)
-    return await execute_leaf_step(payload)
+    叶运行（装配 → 模型回合 → 工具审批 / 叶内追问 / 资料许可等待 → 成果落库）在
+    **workflow 代码**内执行：等待类步骤由叶挂载的持久执行能力记成可跨进程恢复的
+    step / 外部事件，长人审不再占用进程内 step 的执行位（ADR-0022）。
+    """
+
+    context = decode_leaf_payload(payload)
+    outcome = await LeafRuntimeRegistry.require()(context)
+    if outcome.node_id != context.node.node_id:
+        _fail("outcome_identity_mismatch", "$.node_outcome.node_id")
+    return await record_leaf_terminal(payload, outcome.to_wire())
 
 
 #: 需要读取叶执行 step 落盘记录的原生状态（原生状态本身不足以判定实际退出与成果）。
@@ -1903,16 +1935,28 @@ _LEAF_EVIDENCE_STATUSES: Final[frozenset[str]] = frozenset(
 
 
 async def _leaf_step_evidence(workflow_id: str) -> tuple[bool, object]:
-    """读取叶执行 step 的落盘记录：``(已有执行记录, 已落盘成果)``。
+    """读取叶执行记录的落盘成果：``(已有执行记录, 已落盘成果)``。
+
+    新叶的终态事实记在 :data:`LEAF_TERMINAL_STEP_NAME`（叶运行在 workflow 代码内，
+    本 step 只固化终态）；在途旧叶 workflow 仍是 :data:`LEAF_EXECUTE_STEP_NAME`，
+    故优先终态记录、回退旧执行记录。
 
     DBOS 默认不抢占在途 step（``preemptible=False``）：取消可能先落到工作流状态，
-    而在途 IO 结束后仍会把 ``agent_leaf_execute`` 的成果写入 step 记录。故只能在
-    step 落盘后断言「实际退出」，不得据原生状态冒充（R04）。
+    而在途 IO 结束后仍会把记录写入 step。故只能在记录落盘后断言「实际退出」，不得
+    据原生状态冒充（R04）。
     """
 
+    terminal_recorded, terminal_output = False, None
+    executed_recorded, executed_output = False, None
     for step in await DBOS.list_workflow_steps_async(workflow_id):
-        if step["function_name"] == LEAF_EXECUTE_STEP_NAME:
-            return True, step["output"]
+        if step["function_name"] == LEAF_TERMINAL_STEP_NAME:
+            terminal_recorded, terminal_output = True, step["output"]
+        elif step["function_name"] == LEAF_EXECUTE_STEP_NAME:
+            executed_recorded, executed_output = True, step["output"]
+    if terminal_recorded:
+        return True, terminal_output
+    if executed_recorded:
+        return True, executed_output
     return False, None
 
 
@@ -2747,6 +2791,7 @@ def build_pending_subject_comparison(selection: SubjectSelection) -> SubjectComp
 __all__ = [
     "ACTUAL_INPUT_BIND_STEP_NAME",
     "LEAF_EXECUTE_STEP_NAME",
+    "LEAF_TERMINAL_STEP_NAME",
     "LEAF_TICKET_CLAIM_STEP_NAME",
     "LEAF_TICKET_RELEASE_STEP_NAME",
     "LEAF_VERIFY_STEP_NAME",
@@ -2811,6 +2856,7 @@ __all__ = [
     "leaf_workflow_id",
     "normalize_subjects",
     "record_actual_input_binding",
+    "record_leaf_terminal",
     "record_plan_admission",
     "record_research_terminal_state",
     "release_leaf_ticket",

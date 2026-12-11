@@ -35,8 +35,9 @@
 
 生产组合根经 :func:`build_tool_runtime_factory` 接线：只认用户显式启连的单一服务，
 未启连 / 无授权 / 目录漂移一律返回 ``None``（叶 Agent 零工具、零外发），
-**不会隐式建连**。停机时由组合根对在途 token 调 ``fail_external_event`` 快退
-（:class:`InFlightApprovalTokens`），不阻塞 ``DBOS.destroy()``。
+**不会隐式建连**。审批等待由叶挂载的持久执行能力承载（DBOS 外部事件）；停机时
+组合根按原生事实取消在途 workflow（CANCELLED 属可恢复状态），不依赖进程内 token
+登记，也不阻塞 ``DBOS.destroy()``。
 """
 
 from __future__ import annotations
@@ -47,12 +48,12 @@ import logging
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any, ClassVar, Final, Protocol, cast
+from typing import Any, Final, Protocol, cast
 
 from jsonschema.exceptions import SchemaError
 from jsonschema.validators import Draft202012Validator
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, Tool, ToolApproved, ToolDenied
-from pydantic_ai.external_events import ExternalEventError, fail_external_event, wait_for_external_event
+from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
 from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import RunContext, ToolAnnotations
 
@@ -90,7 +91,6 @@ from services.agent_service.mcp_tools import (
 from services.agent_service.research_verification import EvidenceCollector
 from services.agent_service.tool_boundary import BoundarySourceReader, DaoToolBoundaryPort
 from services.agent_service.tool_grants import DaoToolGrantPort
-from utils.singleton_registry import register_singleton
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +99,6 @@ __all__ = [
     "MAX_TOOL_ROUNDS",
     "PERMISSION_REJECTED",
     "PERMISSION_REVOKED",
-    "InFlightApprovalTokens",
     "ToolDecisionDao",
     "ToolRunScope",
     "ToolRuntime",
@@ -118,6 +117,20 @@ _NAME_PATH: Final[str] = "$.tool.name"
 _DESCRIPTION_PATH: Final[str] = "$.tool.description"
 #: 原生审批等待在 pydantic-ai 历史中的稳定名（重放按名匹配）。
 _APPROVAL_WAIT_NAME: Final[str] = "qtrading_tool_approval"
+
+
+def _extend_leaf_budget(seconds: float) -> None:
+    """把工具审批的实际等待顺延进叶预算（不在叶运行上下文即无操作）。
+
+    延迟导入：``leaf_runtime`` 在本模块之上装配（模块级互引会成环），且本 helper
+    只在真实审批等待后调用，导入开销可忽略。
+    """
+
+    from services.agent_service.leaf_runtime import extend_current_leaf_budget
+
+    extend_current_leaf_budget(seconds)
+
+
 #: 工具轮次上限：与既有 ``LoopLimits.max_tool_calls`` 默认值一致，不新增产品数值。
 MAX_TOOL_ROUNDS: Final[int] = 20
 #: 单次工具许可的人答窗口（P1-10）：过期即不可回答/不可认领，必须重新发起调用。
@@ -267,11 +280,16 @@ class ToolRuntime:
     async def handle_deferred_tool_calls(
         self, ctx: RunContext[Any], requests: DeferredToolRequests
     ) -> DeferredToolResults | None:
-        """原生双参 handler：逐调用并行等待人工答复，返回 SDK 审批结果。
+        """原生双参 handler：逐调用等待人工答复，返回 SDK 审批结果。
 
-        在 run 内直接调用（不进入 durable unit），故可安全使用进程内
-        ``wait_for_external_event``；``requests.calls``（外部执行型）本 PR 不注册，
+        本 handler 在 run 内直接调用（不进入 durable unit，重放会再执行一次）；
+        等待本身由运行引擎提供：持久运行走引擎的外部事件，普通运行走进程内
+        ``wait_for_external_event``。``requests.calls``（外部执行型）本 PR 不注册，
         出现即不接管。``CancelledError`` 原样传播（R2）。
+
+        多调用按 ``tool_call_id`` 稳定排序**顺序**处理（不并发 gather）：叶执行已在
+        workflow 代码内运行，DBOS 按序号取 step 记录，并发等待落盘顺序随调度漂移会
+        让重放错位。每段审批等待的实测时长顺延叶预算（等人不占模型预算）。
         """
 
         del ctx
@@ -279,19 +297,16 @@ class ToolRuntime:
             return None
         if not requests.approvals:
             return None
-        decisions = await asyncio.gather(
-            *(
-                self._resolve_approval(
-                    tool_call_id=call.tool_call_id,
-                    tool_name=call.tool_name,
-                    arguments=dict(requests.validated_args.get(call.tool_call_id, {})),
-                )
-                for call in requests.approvals
-            )
-        )
         approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
         metadata: dict[str, dict[str, Any]] = {}
-        for decision in decisions:
+        for call in sorted(requests.approvals, key=lambda item: item.tool_call_id):
+            started = asyncio.get_running_loop().time()
+            decision = await self._resolve_approval(
+                tool_call_id=call.tool_call_id,
+                tool_name=call.tool_name,
+                arguments=dict(requests.validated_args.get(call.tool_call_id, {})),
+            )
+            _extend_leaf_budget(asyncio.get_running_loop().time() - started)
             approvals[decision.tool_call_id] = decision.approval
             if decision.metadata is not None:
                 metadata[decision.tool_call_id] = decision.metadata
@@ -304,14 +319,6 @@ class ToolRuntime:
 
         operation_id = _operation_id(self.scope, tool_call_id)
         decision_id = _decision_id(self.scope, tool_call_id)
-        # R2-I33：每次真实工具调用前先计数一次（被拒调用同样计数，零派发）。
-        await self.dao.admit_usage(
-            UsageAdmissionRequest(
-                user_scope=self.scope.user_scope,
-                execution_id=self.scope.execution_id,
-                tool_calls=1,
-            )
-        )
         try:
             arguments_digest = canonical_arguments_digest(arguments)
         except (TypeError, ValueError, RecursionError):
@@ -326,14 +333,20 @@ class ToolRuntime:
         if attestation.blocked_reason is not None:
             return _ApprovalDecision(tool_call_id, ToolDenied(AgentErrorCode.SOURCE_DISABLED.value))
 
-        tokens = InFlightApprovalTokens()
-        token: str | None = None
         saved = False
 
         async def ask(event_token: str) -> None:
-            nonlocal token, saved
-            token = event_token
-            tokens.add(event_token)
+            nonlocal saved
+            # R2-I33：先准入后发起。计数放在原生记录的 ask 单元内——durable 引擎记录
+            # 该单元且重放不再调用 ask，故叶 workflow 重放不会重复计数（未进入人答的
+            # 早期拒绝不计数：它们没有产生待审批的工具调用入口）。
+            await self.dao.admit_usage(
+                UsageAdmissionRequest(
+                    user_scope=self.scope.user_scope,
+                    execution_id=self.scope.execution_id,
+                    tool_calls=1,
+                )
+            )
             fact = await self.dao.save_tool_decision(
                 SaveToolDecisionRequest(
                     user_scope=self.scope.user_scope,
@@ -372,53 +385,49 @@ class ToolRuntime:
                 raise _ApprovalShortCircuit(fact.grant_state)
 
         try:
-            try:
-                payload = await wait_for_external_event(
-                    name=_APPROVAL_WAIT_NAME,
-                    ask=ask,
-                    timeout=timedelta(seconds=max(0.001, self.approval_timeout_s)),
-                )
-            except _ApprovalShortCircuit as early:
-                scope = await self.dao.read_operation_grant_scope(operation_id=operation_id)
-                if early.state in (ToolGrantState.GRANTED, ToolGrantState.CLAIMED):
-                    # CLAIMED = 已授且已认领（派发在途/已终态），重放按持久事实批准；
-                    # 真实派发由调用门 CAS 拒绝并回明未知，绝不二次外发。
-                    if early.state is ToolGrantState.GRANTED and _decision_expired(scope):
-                        await self._record(
-                            operation_id,
-                            ToolCallState.FAILED,
-                            {"state": "denied", "reason": APPROVAL_TIMEOUT},
-                        )
-                        return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT))
-                    return _ApprovalDecision(
-                        tool_call_id,
-                        ToolApproved(),
-                        {"operation_id": operation_id, "boundary_digest": attestation.digest},
-                    )
-                reason = _revocation_reason(scope)
-                await self._record(operation_id, ToolCallState.FAILED, {"state": "denied", "reason": reason})
-                return _ApprovalDecision(tool_call_id, ToolDenied(reason))
-            except ExternalEventError:
-                # 超时 / 停机快退 / 已重放：本次未获批准，按精确原因关单。
-                if saved:
+            payload = await wait_for_external_event(
+                name=_APPROVAL_WAIT_NAME,
+                ask=ask,
+                timeout=timedelta(seconds=max(0.001, self.approval_timeout_s)),
+            )
+        except _ApprovalShortCircuit as early:
+            scope = await self.dao.read_operation_grant_scope(operation_id=operation_id)
+            if early.state in (ToolGrantState.GRANTED, ToolGrantState.CLAIMED):
+                # CLAIMED = 已授且已认领（派发在途/已终态），重放按持久事实批准；
+                # 真实派发由调用门 CAS 拒绝并回明未知，绝不二次外发。
+                if early.state is ToolGrantState.GRANTED and _decision_expired(scope):
                     await self._record(
                         operation_id,
                         ToolCallState.FAILED,
                         {"state": "denied", "reason": APPROVAL_TIMEOUT},
                     )
-                return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT))
-            except asyncio.CancelledError:
-                raise
-            except EngineDisposedError:
-                raise
-            except AgentServiceError as exc:
-                if exc.code in _DENIED_CODES:
-                    # 保存决定即被拒（来源禁用/策略拒绝）：零决定、零派发。
-                    return _ApprovalDecision(tool_call_id, ToolDenied(exc.code.value))
-                raise
-        finally:
-            if token is not None:
-                tokens.discard(token)
+                    return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT))
+                return _ApprovalDecision(
+                    tool_call_id,
+                    ToolApproved(),
+                    {"operation_id": operation_id, "boundary_digest": attestation.digest},
+                )
+            reason = _revocation_reason(scope)
+            await self._record(operation_id, ToolCallState.FAILED, {"state": "denied", "reason": reason})
+            return _ApprovalDecision(tool_call_id, ToolDenied(reason))
+        except ExternalEventError:
+            # 超时 / 已重放 / 关闭取消触发的工作流终止：本次未获批准，按精确原因关单。
+            if saved:
+                await self._record(
+                    operation_id,
+                    ToolCallState.FAILED,
+                    {"state": "denied", "reason": APPROVAL_TIMEOUT},
+                )
+            return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT))
+        except asyncio.CancelledError:
+            raise
+        except EngineDisposedError:
+            raise
+        except AgentServiceError as exc:
+            if exc.code in _DENIED_CODES:
+                # 保存决定即被拒（来源禁用/策略拒绝）：零决定、零派发。
+                return _ApprovalDecision(tool_call_id, ToolDenied(exc.code.value))
+            raise
 
         approved, reason = _approval_answer(payload)
         if not approved:
@@ -788,48 +797,6 @@ def build_runtime_tools(
         )
         tools.append(replace(tool, requires_approval=True, annotations=spec.annotations))
     return tuple(tools)
-
-
-@register_singleton
-class InFlightApprovalTokens:
-    """进程内在途审批 token 登记（停机快退用，不承载授权事实）。
-
-    原生 ``wait_for_external_event`` 没有「列出所有等待者」的 API，故由 handler
-    在 ``ask`` 中登记、等待结束即移除；组合根停机时对剩余 token 调
-    ``fail_external_event``，让等待方立即以 ``ExternalEventError`` 收口，
-    不阻塞 ``DBOS.destroy()``。已超时/已重放的 token 失败会抛 ``UserError``，
-    此处容忍（目标状态已达成）。
-    """
-
-    _instance: ClassVar[Any] = None
-    _tokens: ClassVar[set[str]] = set()
-
-    def add(self, token: str) -> None:
-        type(self)._tokens.add(token)
-
-    def discard(self, token: str) -> None:
-        type(self)._tokens.discard(token)
-
-    def pending(self) -> tuple[str, ...]:
-        return tuple(sorted(type(self)._tokens))
-
-    def fail_all(self, reason: str) -> tuple[str, ...]:
-        """对全部在途 token 触发失败，返回已发出失败的 token（便于诊断/测试）。"""
-
-        tokens = self.pending()
-        for token in tokens:
-            try:
-                fail_external_event(token, reason)
-            except Exception:
-                # 已超时/已重放/未注册的 token 无需再处理（目标状态已达成）。
-                continue
-        type(self)._tokens.clear()
-        return tokens
-
-    @classmethod
-    def _reset_singleton(cls) -> None:
-        cls._instance = None
-        cls._tokens.clear()
 
 
 def _operation_id(scope: ToolRunScope, tool_call_id: str) -> str:

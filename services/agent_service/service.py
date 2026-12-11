@@ -166,6 +166,7 @@ from services.agent_service.comparison import (
     require_group_lane_consistency,
     verify_group_manifest_authority,
 )
+from services.agent_service.answer_events import resolve_native_answer_event
 from services.agent_service.comparison_notes import AppStateComparisonLaneNotes, ComparisonLaneNotesPort
 from services.agent_service.control import RetryLauncher, plan_retry
 from services.agent_service.dispatch import (
@@ -183,7 +184,6 @@ from services.agent_service.skills import (
 )
 from services.agent_service.sources import BusinessSourceService
 from pydantic_ai.exceptions import UserError
-from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai_harness.ask_user import (
     AskUserAnswer,
     AskUserRequest,
@@ -2008,8 +2008,10 @@ class AgentService:
         - 无 ``resume_token`` → ``OPERATION_UNKNOWN``（不冒充「已唤醒」）；
         - ``consume_answer`` 失败即止（不改 delivered），保证「已投递」不先于
           「已消费」；
-        - 唤醒时 ``UserError`` 表示等待者已超时/已重放：答复已消费并核定交付，
-          容忍该错误，不把业务上已生效的答复改写为失败。
+        - 唤醒经 :func:`~services.agent_service.answer_events.resolve_native_answer_event`
+          按令牌分流（持久令牌 → DBOS 答复，旧令牌 → 进程内）；无等待者表示等待者
+          已超时/已重放/workflow 已终态，答复已消费并核定交付，容忍该结果，不把业务上
+          已生效的答复改写为失败。
         """
 
         identity = f"{user_scope}/{fact.command_record_id}"
@@ -2037,9 +2039,13 @@ class AgentService:
             MarkAnswerDeliveredRequest(user_scope=user_scope, command_record_id=fact.command_record_id)
         )
         try:
-            resolve_external_event(token, event_payload)
+            woken = await resolve_native_answer_event(token, event_payload)
         except UserError:
-            # 等待者已超时/已重放：答复已消费并核定交付，不伪造「唤醒成功」。
+            # 令牌非法/载荷不可序列化：答复已消费并核定交付，不伪造「唤醒成功」。
+            logger.warning("[AgentService] native answer event cannot be resolved: %s", fact.decision_id)
+            woken = False
+        if not woken:
+            # 等待者已超时/已重放/workflow 已终态：答复已消费并核定交付，不伪造「唤醒成功」。
             logger.warning("[AgentService] native answer event is no longer waiting: %s", fact.decision_id)
         return AnswerDeliveryOutcome(
             command_record_id=delivered.command_record_id,

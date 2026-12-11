@@ -739,16 +739,52 @@ class TestToolApprovalWait:
         assert len(dao.admissions) == 2
         assert len(dao.decisions) == 2
 
-    def test_in_flight_tokens_track_and_fail_all(self) -> None:
-        from services.agent_service.tool_runtime import InFlightApprovalTokens
+    async def test_multiple_approvals_resolve_in_sorted_tool_call_id_order(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """3-1：多次审批按 ``tool_call_id`` 稳定排序顺序处理（重放按序号对齐）。"""
 
-        registry = InFlightApprovalTokens()
-        registry.add("token-a")
-        registry.add("token-b")
+        dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
+        dao = _ApprovalDao()
+        runtime = _runtime(dispatcher, dao)
+        _install_native_wait(monkeypatch, answer={"approve": True})
+        requests = DeferredToolRequests(
+            approvals=[
+                ToolCallPart(tool_name="search", args={"query": "b"}, tool_call_id="call-2"),
+                ToolCallPart(tool_name="search", args={"query": "a"}, tool_call_id="call-1"),
+            ],
+            validated_args={"call-1": {"query": "a"}, "call-2": {"query": "b"}},
+        )
 
-        assert registry.pending() == ("token-a", "token-b")
-        assert set(registry.fail_all("runtime_closing")) == {"token-a", "token-b"}
-        assert registry.pending() == ()
+        results = await runtime.handle_deferred_tool_calls(None, requests)  # type: ignore[arg-type]
+
+        assert results is not None
+        assert [decision.tool_call_id for decision in dao.decisions] == ["call-1", "call-2"]
+        assert set(results.approvals) == {"call-1", "call-2"}
+
+    async def test_approval_wait_extends_current_leaf_budget(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """3-1：审批等待的实测时长顺延叶预算（等人不占模型计算预算）。"""
+
+        from services.agent_service.leaf_runtime import LeafBudgetClock, set_current_leaf_budget
+
+        clock = LeafBudgetClock(asyncio.get_running_loop().time() + 30.0)
+        before = clock.deadline
+        dao = _ApprovalDao()
+        runtime = _runtime(_Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1")), dao)
+
+        async def _fake_wait(*, name: str, ask: Any, timeout: Any) -> Any:
+            await ask("token-0")
+            await asyncio.sleep(0.02)
+            return {"approve": True}
+
+        monkeypatch.setattr(tool_runtime_module, "wait_for_external_event", _fake_wait)
+
+        with set_current_leaf_budget(clock):
+            results = await _request_approval(runtime)
+
+        assert results is not None
+        assert isinstance(results.approvals["call-1"], ToolApproved)
+        assert clock.deadline >= before + 0.015
 
 
 class TestMcpToolEvidence:
