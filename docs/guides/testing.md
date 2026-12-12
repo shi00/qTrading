@@ -97,8 +97,8 @@
 ### 覆盖率要求
 
 > [!NOTE]
-> 覆盖率阈值的单一事实源位于 `pyproject.toml`。
-> - **整体覆盖率**：具体数值见 `pyproject.toml` 中的 `fail_under`（目前为 ≥ 85%）。**CI 同样强制整体 85%**——`ci_cd.yml` 的 pytest 虽未显式传 `--cov-fail-under`，但 pytest-cov 会继承 coverage 配置的 `fail_under=85`，整体覆盖率不足时该 job 失败；CI 另强制下方单文件 ≥80% 与 diff coverage ≥80%
+> 覆盖率阈值分两层：**绝对下限**在 `pyproject.toml`，**单调水位**在根目录 `coverage-baseline.json`。
+> - **整体覆盖率（下限 + 单向棘轮）**：下限见 `pyproject.toml` 的 `fail_under`（目前 ≥ 85%，`precision = 2`），实际门槛为 `max(基线有效水位, fail_under)`。水位只升不降，由 `scripts/check_coverage_ratchet.py --check` 在 `ci-coverage` 合并报告后以整数基点判定（`(覆盖行+覆盖分支)×10000 // (语句+分支)`）；main 实测超过水位时由 `coverage-ratchet-update` job 自动开 PR 抬升（抬升前扣 20bp 噪声余量，余量只降不升且上限 50bp）。下调水位必须人工新增 `history[].kind=lower` 条目（含 `reason` / `approved_by`），由常驻 `coverage-ratchet-guard` job 校验。机制细节见 [ci-cd.md「覆盖率单向棘轮」](./ci-cd.md)。CI 另强制下方单文件 ≥80% 与 diff coverage ≥80%
 > - **单文件覆盖率**：具体数值见 `pyproject.toml` 中的 `per_file_minimum`（目前为 ≥ 80%，由 `scripts/check_per_file_coverage.py` 强制检查）
 > - **分层单文件覆盖率**：`services/`、`strategies/`、`data/` 单文件阈值 ≥ 90%，`ui/` ≥ 85%（`pyproject.toml` `per_file_minimum_by_path`，最长前缀匹配，未匹配目录仍按默认 ≥ 80%）；当前 `enforce_layered=false` 为 advisory 报告模式（`scripts/check_per_file_coverage.py --report` 输出，CI「Report Layered Coverage」step），不阻断；补齐分层覆盖率后翻转强制
 > - **覆盖率源**：`core`, `app`, `data`, `services`, `strategies`, `utils`, `ui`, `config`, `main`（排除 `tests/`, `scripts/`, `data/tiktoken_cache/`）
@@ -250,7 +250,7 @@ def test_market_trend_filter_selects_in_range():
 > 完成门按本次变更**实际触域**分条件适用：只要求触及的域过门，不要求无关文件改动过门（R19 仅约束业务逻辑变更；纯测试 / 纯文档 / 纯配置改动不触发覆盖率义务）。
 
 - **新增/修改单测**：新测试已按对应「测试编写模板」落地（DAO / ViewModel / 异步取消 / 策略），未发明未对齐的非标准写法；单例隔离、Mock 规范等「测试编写规则」依从
-- **新增/修改业务逻辑**（R19 触发时）：配套测试同步新增/更新，覆盖率达标（单文件 ≥ 80%、diff coverage ≥80% 与整体 ≥ 85% 均为 CI 强制；分层阈值为 advisory）
+- **新增/修改业务逻辑**（R19 触发时）：配套测试同步新增/更新，覆盖率达标（单文件 ≥ 80%、diff coverage ≥80% 与整体门槛 `max(基线水位, fail_under=85%)` 均为 CI 强制；分层阈值为 advisory）
 - **新增/修改集成测试**：标记 `integration`，连接本次 run 独占的 `test_*` 库，DB 隔离约定依从
 - **新增/修改 E2E 用例**：按要求串行/网络隔离（Windows skipif 等既有约定）依从
 - **测试门禁 / 工程脚本变更**：按「测试域归属」落位——文档静态解析 / 生成 / 结构 / 示例 → `tests/docs/`；真实应用符号 / Flet API / 业务夹具合同 → `tests/unit/` 顶层

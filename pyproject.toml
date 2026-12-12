@@ -212,9 +212,12 @@ omit = [
 ]
 
 [tool.coverage.report]
-# fail_under: 流水线整体覆盖率阈值，低于此值时 CI 失败
-# 用于确保整体代码质量，防止覆盖率下降
+# fail_under: 绝对下限（棘轮水位正本见根目录 coverage-baseline.json）
+# coverage 的 should_fail_under() 为 round(total, precision) < fail_under；
+# precision 必须为 2，与基线整数基点（8500 = 85.00%）对齐到 0.005pp 窗口内，
+# 否则 precision=0 时 84.6% 也能通过。
 fail_under = 85
+precision = 2
 exclude_lines = [
     "pragma: no cover",
     "if __name__ == .__main__.:",
