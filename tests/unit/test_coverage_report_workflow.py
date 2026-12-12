@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -31,16 +32,26 @@ pytestmark = pytest.mark.unit
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci_cd.yml"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
+BASELINE_PATH = REPO_ROOT / "coverage-baseline.json"
 
 GATE_JOB = "ci-coverage"
 GATE_COMBINE_STEP = "Combine coverage and generate reports"
+GATE_RATCHET_STEP = "Check coverage ratchet"
+GATE_PER_FILE_STEP = "Check Per-File Coverage >= 80%"
 GATE_DOWNSTREAM_STEPS = (
-    "Check Per-File Coverage >= 80%",
+    GATE_RATCHET_STEP,
+    GATE_PER_FILE_STEP,
     "Report Layered Coverage (review07-G14, advisory)",
     "Check diff coverage",
     "Upload coverage to Codecov",
     "Upload coverage reports",
 )
+
+GUARD_JOB = "coverage-ratchet-guard"
+GUARD_STEP = "Guard coverage ratchet baseline"
+UPDATE_JOB = "coverage-ratchet-update"
+UPDATE_STEP = "Update baseline from measured coverage"
+RATCHET_ARTIFACT = "coverage-report-Linux-3.14"
 
 # 采集 job → (测试步骤名, 覆盖率片段路径)
 # 单测 job 以 4 个 matrix 分片并行，片段名必须含 shard（merge-multiple 会覆盖同名文件）；
@@ -275,3 +286,187 @@ def test_mutation_collector_threshold_reintroduced_is_detected(workflow: dict[st
     step["run"] = step["run"].replace("--cov-fail-under=0", "--cov-fail-under=85")
     with pytest.raises(AssertionError, match="cov-fail-under"):
         _assert_collector("ci-checks", steps, "Run Unit Tests", COLLECTORS["ci-checks"][1])
+
+
+# ---- 覆盖率单向棘轮（coverage-baseline.json + guard / writer job） ----
+
+
+def _assert_ratchet_step_contract(workflow: dict[str, Any]) -> None:
+    """``ci-coverage`` 内的棘轮 step 必须紧跟 combine、走 ``--check``、不得软失败。"""
+    steps = _steps(workflow, GATE_JOB)
+    step = _step(steps, GATE_RATCHET_STEP)
+    assert step.get("continue-on-error") is None, "棘轮步骤不得以 continue-on-error 放宽门禁"
+    assert _tokens(step) == ["python", "scripts/check_coverage_ratchet.py", "--check"], (
+        f"棘轮步骤必须精确调用 --check 模式，实际: {step.get('run')!r}"
+    )
+    combine_index = _step_index(steps, GATE_COMBINE_STEP)
+    ratchet_index = _step_index(steps, GATE_RATCHET_STEP)
+    per_file_index = _step_index(steps, GATE_PER_FILE_STEP)
+    assert combine_index < ratchet_index < per_file_index, (
+        f"步骤顺序必须为 combine → 棘轮 → per-file，实际索引: {combine_index}/{ratchet_index}/{per_file_index}"
+    )
+
+
+def _assert_guard_job_contract(workflow: dict[str, Any]) -> None:
+    """常驻守卫 job：不受 Changes 分类影响、只读权限、完整历史、按事件选基准。"""
+    assert GUARD_JOB not in COLLECTORS, "守卫不是覆盖率采集 job"
+    job = workflow["jobs"][GUARD_JOB]
+    condition = job.get("if")
+    assert isinstance(condition, str), "守卫必须显式声明跳过条件（仅排除 tag 推送）"
+    assert "github.event_name != 'push'" in condition
+    assert "refs/heads/main" in condition
+    assert "needs." not in condition, "守卫必须常驻：依赖 changes 分类会让非代码类 PR 绕过门禁"
+    assert job.get("continue-on-error") is None, "守卫不得软失败"
+    assert job.get("permissions") == {"contents": "read"}, f"守卫权限应为只读，实际: {job.get('permissions')}"
+
+    checkout = _step(job["steps"], "Checkout Code")
+    assert checkout.get("with", {}).get("fetch-depth") == 0, "守卫需要完整历史计算 merge-base"
+
+    step = _step(job["steps"], GUARD_STEP)
+    run = step.get("run")
+    assert isinstance(run, str)
+    assert "scripts/check_coverage_ratchet.py --guard" in run
+    assert "--base" in run and "--main-tip" in run, (
+        "PR / merge_group 必须同时对比 merge-base 与 origin/main（--base / --main-tip）"
+    )
+    assert "git merge-base origin/main HEAD" in run
+    assert '--base "$BEFORE_SHA"' in run, "push main 必须以事件前的 main 为基准"
+    assert step.get("continue-on-error") is None
+
+
+def _assert_ci_gate_requires_ratchet(workflow: dict[str, Any]) -> None:
+    gate = workflow["jobs"]["ci-gate"]
+    assert GUARD_JOB in gate["needs"], "守卫必须进入 ci-gate.needs，否则失败不影响 required check"
+    assert UPDATE_JOB not in gate["needs"], "写回 job 不应阻塞合并"
+    step = _step(gate["steps"], "Evaluate required jobs")
+    assert step["env"]["RATCHET"] == "${{ needs.coverage-ratchet-guard.result }}"
+    run = step["run"]
+    expected = 'check_required "Coverage Ratchet Guard" "$RATCHET" false'
+    assert run.count(expected) == 2, (
+        f"代码类 / 非代码类两个分支都必须以 allow_skipped=false 校验守卫，实际出现 {run.count(expected)} 次"
+    )
+
+
+def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
+    """写回 job：main-only、可写权限、PAT 非空、消费最终工件、固定分支与串行并发。"""
+    job = workflow["jobs"][UPDATE_JOB]
+    assert job.get("needs") == [GATE_JOB], "写回必须依赖 ci-coverage（门禁失败则不写）"
+    condition = job.get("if")
+    assert isinstance(condition, str)
+    assert "refs/heads/main" in condition, f"写回必须限定 refs/heads/main，实际: {condition}"
+    for event in ("push", "schedule", "workflow_dispatch"):
+        assert f"github.event_name == '{event}'" in condition, f"写回触发条件缺少 {event}"
+    assert job.get("permissions") == {"contents": "write", "pull-requests": "write"}
+    assert job.get("concurrency") == {"group": "coverage-ratchet-update", "cancel-in-progress": False}, (
+        f"写回并发组必须串行，实际: {job.get('concurrency')}"
+    )
+
+    checkout = _step(job["steps"], "Checkout Code")
+    assert checkout.get("with", {}).get("ref") == "main", "写回必须检出 main 而非 detached HEAD"
+    assert checkout.get("with", {}).get("fetch-depth") == 0
+
+    pat = _step(job["steps"], "Require PAT_FOR_CI")
+    assert pat["env"]["PAT_FOR_CI"] == "${{ secrets.PAT_FOR_CI }}"
+    assert "exit 1" in pat["run"], "PAT 为空必须 fail-closed"
+
+    download = _step(job["steps"], "Download coverage report")
+    assert download.get("with", {}).get("name") == RATCHET_ARTIFACT
+    assert download.get("with", {}).get("path") == "coverage-report"
+
+    step = _step(job["steps"], UPDATE_STEP)
+    run = step["run"]
+    assert "coverage-report/coverage.json" in run
+    assert "scripts/check_coverage_ratchet.py --write" in run
+    assert "origin/main:coverage-baseline.json" in run, "写前必须对齐 origin/main 的有效水位"
+    assert step.get("continue-on-error") is None
+
+    pr = _step(job["steps"], "Create PR for coverage ratchet baseline")
+    assert pr.get("with", {}).get("token") == "${{ secrets.PAT_FOR_CI }}"
+    assert pr.get("with", {}).get("base") == "main"
+    assert pr.get("with", {}).get("branch") == "chore/coverage-ratchet"
+    assert pr.get("with", {}).get("add-paths") == "coverage-baseline.json", "writer 必须限定只提交基线文件"
+    assert pr.get("with", {}).get("delete-branch") is True
+
+
+def test_gate_runs_ratchet_after_combine(workflow: dict[str, Any]) -> None:
+    _assert_ratchet_step_contract(workflow)
+
+
+def test_ratchet_guard_job_is_always_on(workflow: dict[str, Any]) -> None:
+    _assert_guard_job_contract(workflow)
+
+
+def test_ci_gate_requires_ratchet_guard_without_skip(workflow: dict[str, Any]) -> None:
+    _assert_ci_gate_requires_ratchet(workflow)
+
+
+def test_ratchet_update_job_contract(workflow: dict[str, Any]) -> None:
+    _assert_update_job_contract(workflow)
+
+
+def test_baseline_file_matches_schema_contract() -> None:
+    data = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 1
+    assert data["overall_bp"] == 8500
+    assert data["watermark_bp"] == 8500
+    assert data["noise_margin_bp"] == 20
+    assert set(data["last_observed"]) == {"measured_bp", "denominator", "fragments"}
+    assert data["history"] == []
+
+
+def test_baseline_watermark_not_below_absolute_floor() -> None:
+    baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
+    pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    fail_under = pyproject["tool"]["coverage"]["report"]["fail_under"]
+    assert max(baseline["overall_bp"], baseline["watermark_bp"]) >= round(fail_under * 100), (
+        "棘轮水位不得低于 fail_under 绝对下限"
+    )
+
+
+def test_baseline_file_is_not_classified_as_code() -> None:
+    """基线文件必须保持非代码类：否则棘轮 PR 会自跑新测量并被自身新基线判红。"""
+    from scripts.classify_changed_paths import CODE_PATTERNS, classify
+
+    assert "*.json" not in CODE_PATTERNS
+    assert "coverage-baseline.json" not in CODE_PATTERNS
+    assert classify(["coverage-baseline.json"]) is False
+
+
+def test_pyproject_precision_matches_ratchet_precision() -> None:
+    pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    report = pyproject["tool"]["coverage"]["report"]
+    assert report["precision"] == 2, "precision 必须为 2，否则 round(total, 0) 会让 84.6% 通过 85% 门槛"
+    assert report["fail_under"] == _FAIL_UNDER_FLOOR
+
+
+def test_mutation_ratchet_before_combine_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    steps = mutated["jobs"][GATE_JOB]["steps"]
+    ratchet = next(step for step in steps if step.get("name") == GATE_RATCHET_STEP)
+    steps.remove(ratchet)
+    steps.insert(0, ratchet)
+    with pytest.raises(AssertionError, match="combine → 棘轮 → per-file"):
+        _assert_ratchet_step_contract(mutated)
+
+
+def test_mutation_guard_main_tip_removed_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][GUARD_JOB]["steps"], GUARD_STEP)
+    step["run"] = step["run"].replace(" --main-tip origin/main", "")
+    with pytest.raises(AssertionError, match="main-tip"):
+        _assert_guard_job_contract(mutated)
+
+
+def test_mutation_gate_allows_skipped_guard_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"]["ci-gate"]["steps"], "Evaluate required jobs")
+    step["run"] = step["run"].replace('"$RATCHET" false', '"$RATCHET" true')
+    with pytest.raises(AssertionError, match="RATCHET"):
+        _assert_ci_gate_requires_ratchet(mutated)
+
+
+def test_mutation_update_job_not_main_only_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    mutated["jobs"][UPDATE_JOB]["if"] = "github.event_name == 'pull_request'"
+    with pytest.raises(AssertionError, match="refs/heads/main"):
+        _assert_update_job_contract(mutated)

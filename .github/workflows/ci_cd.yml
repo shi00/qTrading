@@ -869,6 +869,11 @@ jobs:
           # fail_under=85 只在合并后的数据上判定（pyproject [tool.coverage.report]）。
           coverage report --skip-covered
 
+      - name: Check coverage ratchet
+        # 棘轮水位正本为 coverage-baseline.json（整体覆盖率单向棘轮）：
+        # 门槛 = max(基线有效水位, pyproject fail_under*100)，整数基点重算，不读 coverage 包。
+        run: python scripts/check_coverage_ratchet.py --check
+
       - name: Check Per-File Coverage >= 80%
         run: python scripts/check_per_file_coverage.py
 
@@ -902,6 +907,212 @@ jobs:
             coverage.xml
             coverage.json
           retention-days: 14
+
+  # 覆盖率棘轮基线守卫：常驻 job，不随 Changes 分类跳过。
+  # 只改 coverage-baseline.json 的 PR 会被 `Changes` 判为非代码类，ci-coverage 整 job 跳过；
+  # 若守卫也挂在 code=true 上，基线文件就能被静默改低。故本 job 除 tag 推送外无条件运行，
+  # 并由 ci-gate 以 allow_skipped=false 双重校验。
+  coverage-ratchet-guard:
+    name: Coverage Ratchet Guard
+    if: github.event_name != 'push' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # merge-base / origin/main 对比需要完整历史与远端 ref。
+          fetch-depth: 0
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Guard coverage ratchet baseline
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request|merge_group)
+              # D6 双基准：同时对比 merge-base 与 origin/main tip，防陈旧分支把基线改低。
+              git fetch --no-tags origin main
+              BASE="$(git merge-base origin/main HEAD)"
+              python scripts/check_coverage_ratchet.py --guard --base "$BASE" --main-tip origin/main
+              ;;
+            push)
+              # push main 对比事件前的 main；新建分支为全 0 SHA，guard 按 bootstrap 放行。
+              python scripts/check_coverage_ratchet.py --guard --base "$BEFORE_SHA"
+              ;;
+            *)
+              # schedule / workflow_dispatch：无对比基准，只校验 schema 与自洽性。
+              python scripts/check_coverage_ratchet.py --guard
+              ;;
+          esac
+
+  # 覆盖率棘轮写回：main 上的实测值高于当前水位时，自动开/更新固定分支 PR 抬升基线。
+  # 不进 ci-gate.needs（写回失败由主 CI 的评测 job 之外的人工评审兜底，且不阻塞合并）。
+  coverage-ratchet-update:
+    name: Update coverage ratchet baseline
+    needs: [ci-coverage]
+    # main-only：PR / fork / 其他 ref 的 dispatch 一律不写回（避免把未合并结果带入 main）。
+    if: github.actor != 'dependabot[bot]' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      # 固定分组：多个 main run 并发时串行写回，避免同时更新同一分支。
+      group: coverage-ratchet-update
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # 显式检出 main（而非事件提交的 detached HEAD），配合 base: main 建 PR。
+          ref: main
+          fetch-depth: 0
+
+      - name: Require PAT_FOR_CI
+        env:
+          PAT_FOR_CI: ${{ secrets.PAT_FOR_CI }}
+        run: |
+          # 空 PAT 时 create-pull-request 会回落到 GITHUB_TOKEN，其创建的 PR 不触发 workflow，
+          # required check 永久停在 Expected；此处 fail-closed，避免棘轮静默停滞。
+          if [ -z "$PAT_FOR_CI" ]; then
+            echo "::error::PAT_FOR_CI 为空：自动生成的棘轮 PR 不会触发 CI，拒绝继续"
+            exit 1
+          fi
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Download coverage report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: coverage-report-Linux-3.14
+          path: coverage-report
+
+      - name: Update baseline from measured coverage
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          COVERAGE_JSON="coverage-report/coverage.json"
+          if [ ! -f "$COVERAGE_JSON" ]; then
+            echo "::error::缺少 $COVERAGE_JSON（工件 coverage-report-Linux-3.14），拒绝静默跳过"
+            exit 1
+          fi
+          # 写前对齐 origin/main：并行 run 或 main 已前进时以 origin/main 的有效水位为下界，
+          # 等价 candidate = max(origin 有效水位, 实测 - 余量)，旧 run 不会把基线改低。
+          git fetch --no-tags origin main
+          if ! git cat-file -e origin/main:coverage-baseline.json 2>/dev/null; then
+            echo "::error::origin/main 缺少 coverage-baseline.json，无法抬升"
+            exit 1
+          fi
+          git show origin/main:coverage-baseline.json > coverage-baseline.json
+          python scripts/check_coverage_ratchet.py --write \
+            --coverage-file "$COVERAGE_JSON" \
+            --baseline coverage-baseline.json \
+            --run-url "$RUN_URL"
+
+      - name: Create PR for coverage ratchet baseline
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8.1.3
+        with:
+          token: ${{ secrets.PAT_FOR_CI }}
+          base: main
+          branch: chore/coverage-ratchet
+          title: "chore: raise coverage ratchet baseline"
+          body: |
+            Auto-generated by CI (`coverage-ratchet-update` on main) after the coverage gate measured
+            a value above the current ratchet baseline. Review the new watermarks before merging.
+
+            ## 🎯 PR 概述
+            把 `coverage-baseline.json` 的整体覆盖率水位抬升到本次 main 实测值减去噪声余量，
+            落实「覆盖率阈值单向棘轮」：门槛只升不降（`overall_bp` 与 `watermark_bp` 同写）。
+
+            ## 🔗 关联工单/Issue
+            N/A：由 CI 自动生成，无关联工单；数据来源为 `ci-coverage` 合并后的实测覆盖率。
+
+            ## 📌 修改类型（删除无关项）
+            - [ ] feat：新增业务功能
+            - [ ] fix：线上/测试Bug修复（P0/P1/P2分级标注）
+            - [ ] refactor：代码重构、架构调整、逻辑优化（无功能变更）
+            - [ ] docs：README/CONTRIBUTING/CLAUDE/SECURITY/CHANGELOG文档更新
+            - [ ] test：单元/集成/E2E测试新增、修复、优化
+            - [ ] perf：性能、并发、数据库查询优化
+            - [x] ci：GitHub Actions、pre-commit、流水线调整
+            - [ ] db：数据表迁移、字段/索引、约束变更（需附 alembic 脚本；PR 标题按 Conventional Commits 写 `feat(db): ...`）
+            - [ ] chore：依赖升级、配置调整、清理死代码
+
+            ## 📝 详细变更清单
+            - CI/配置：`coverage-baseline.json` 的 `overall_bp` / `watermark_bp` 同步抬升，`history` 追加 `raise` 条目，`last_observed` 记录本次实测与分母
+            - 产品代码 / 测试 / 数据库 / 文档：无
+
+            ## 🧪 测试覆盖（按适用范围勾选，不要求全部勾选）
+            ### 自动化测试
+            - [ ] 单元测试：N/A：仅更新 CI 基线数据文件，无业务代码变更
+            - [ ] 集成测试：N/A：同上
+            - [ ] E2E（`tests/e2e/`，Flet + pytest；本地可用 `run_e2e_local.py`）：N/A：同上
+            - [ ] 静态检查：未执行：由本 PR 触发的 `lint-fast` / `lint-fast-313` 验证
+            - [ ] CI 流水线（`CI Gate` 与 `Docs Consistency Check` 是 main 的 required check，PR 必须两者通过：`Changes` / `lint-fast` / `lint-fast-313` / `Coverage Ratchet Guard` 恒需通过；代码类变更（`changes` 分类 `code=true`）还需 `ci-checks` / `ci-checks-windows` / `e2e-tests-windows` / `embedded-tests` 全部通过；本 PR 为非代码类，重型 job 按分类跳过）：未执行：由本 PR 自身的 CI run 验证，不预设结论
+
+            ### 手动验证
+            - [ ] 本地完整启动项目验证正向流程：N/A：无产品代码变更
+            - [ ] 边界场景、异常分支、并发场景验证：N/A：无产品代码变更
+            - [ ] 数据库迁移回滚验证（如有 DDL 变更；CI「Verify Alembic Migrations」已含 downgrade base → upgrade head，本地执行或引用 CI 结果均可）：N/A：无 DDL 变更
+            - [ ] UI 变更附前后截图/GIF（无 UI 变更写「N/A：<原因>」）：N/A：无 UI 变更
+
+            ## ⚠️ 风险与兼容说明
+            1. 是否存在**破坏性变更**（旧接口/旧数据不兼容）：否，仅抬升覆盖率水位数据。
+            2. 是否需要上线前执行数据库迁移脚本：否。
+            3. 是否影响定时调度、后台异步任务、自托管Runner：不影响；仅涉及覆盖率棘轮写回流程。
+            4. 安全相关变更：密钥/加密/输入校验/LLM权限调整说明：无；`PAT_FOR_CI` 仅用于创建 PR。
+
+            ## 📖 文档同步校验（适配文档检视规范）
+            - [ ] README.md 同步更新功能/URL/配置/版本：N/A：无功能/配置变更
+            - [ ] CLAUDE.md 架构、单例、策略规范同步对齐：N/A：无架构变更
+            - [ ] CONTRIBUTING.md 流程、安装命令、测试步骤同步：N/A：无流程变更
+            - [ ] SECURITY.md 安全策略、依赖CVE更新：N/A：无安全策略变更
+            - [ ] docs/flet/ 子文档按 [docs/flet/README.md](../docs/flet/README.md) 任务路由同步；man/ 其他专题按各自文档头部 STATUS/适用范围同步（man/flet-best-practices.md 已改为 stub 指向 docs/flet/）：N/A：无 Flet 变更
+            - [ ] CHANGELOG.md 由 release-please 自动生成，无手动修改：N/A：由 release-please 生成
+
+            ## ✅ 提交前自检清单（强制全部核对）
+            - [ ] 代码符合 [CLAUDE.md 架构红线 R1-R24](../CLAUDE.md#31--绝对禁止)、分层规范、单例约束：N/A：仅基线数据文件
+            - [ ] 跨多文件/新特性/重构已在独立 worktree 隔离开发（R18；PR 描述注明分支名或 `.worktrees/<name>`，豁免见 [CLAUDE.md §3.1 R18 执行决策树](../CLAUDE.md#31--绝对禁止)）：N/A：CI 自动生成
+            - [ ] 敏感信息（R9/R10）：日志/异常消息经 `DataSanitizer` 脱敏；无硬编码密钥、数据库密码、Token、隐私信息：N/A：无代码变更
+            - [ ] 无废弃死代码、注释掉的临时调试代码：N/A：无代码变更
+            - [ ] 所有新增分支、边界逻辑配套对应测试用例：N/A：无新增分支逻辑
+            - [ ] 国际化文案统一使用 I18n，无中文硬编码：N/A：无 UI 文案
+            - [ ] 并发逻辑的 asyncio 原语经 `get_loop_local()` 管理（R11），无 `pd.options` 全局竞态污染：N/A：无并发逻辑变更
+            - [ ] 数据库新增字段补充索引、非空、默认约束：N/A：无数据库变更
+            - [ ] 已确认避免重复造轮子，优先复用了工程已有代码及成熟开源库：N/A：无代码变更
+            - [ ] 本次修改引入的新问题已全部自查修复：未执行：PR 由 CI 自动生成，依赖人工评审
+            - [ ] Ruff lint + format 已通过（`ruff check .` + `ruff format --check .`）：未执行：由本 PR 的 `lint-fast` 验证
+            - [ ] Pyright 类型检查已通过（`pyright`）：未执行：由本 PR 的 CI 验证
+            - [ ] `pre-commit run --all-files` 已通过（含文档一致性、红线、import-linter、requirements 同步等 hook）：未执行：由本 PR 的 CI 验证
+            - [ ] 测试断言避免弱断言（裸布尔 / `Mock.assert_called*` / 仅验证异常类型 / `print` 替代断言等，判据见 `scripts/scan_weak_assertions.py`），使用精确断言：N/A：无测试变更
+            - [ ] 所有 `# type: ignore` 均带 `[error-code]` 注释（R3 红线）：N/A：无代码变更
+            - [ ] 所有 `# NOTE(lazy):` 标记含三要素（简化内容 / ceiling / upgrade）：N/A：无代码变更
+            - [ ] 发布提醒：若本 PR 合并会推进 `.release-please-manifest.json` 的声明版本（即 Release PR），合并后立即在该合并提交上人工推送 `v<版本>` tag（不推则发版链不触发；日检 `release-tag-guard.yml` 会开 Issue 提醒，workflow 不自动建/推 tag）；非 Release PR 标「N/A：未推进声明版本」：N/A：未推进声明版本
+
+            ## 👀 评审重点提示
+            重点核对 `overall_bp` / `watermark_bp` 的抬升幅度是否与实测一致，以及 `history` 是否只有 `raise` 条目
+            （下调必须走人工 `lower` 条目，不由本 job 产生）。本 PR 不包含业务代码。
+          commit-message: "chore: raise coverage ratchet baseline"
+          delete-branch: true
+          # 只允许提交基线文件：避免将来下载路径变化时把未跟踪的覆盖率工件一并带进 bot PR。
+          add-paths: coverage-baseline.json
+          labels: auto
 
   e2e-tests-windows:
     name: E2E Tests (Windows)
@@ -3606,7 +3817,7 @@ jobs:
   # 本 job 用 needs.*.result 显式校验，只放行明确允许的跳过。
   ci-gate:
     name: CI Gate
-    needs: [changes, lint-fast, lint-fast-313, ci-checks, ci-checks-integration, ci-checks-embedded, ci-coverage, ci-checks-static, ci-checks-db, ci-checks-windows, e2e-tests-windows, embedded-tests, installer-smoke]
+    needs: [changes, lint-fast, lint-fast-313, ci-checks, ci-checks-integration, ci-checks-embedded, ci-coverage, coverage-ratchet-guard, ci-checks-static, ci-checks-db, ci-checks-windows, e2e-tests-windows, embedded-tests, installer-smoke]
     # merge_group 一并覆盖：工作流已声明 merge_group 触发，若只在本 job 限定 pull_request，
     # 启用 merge queue 后 merge group commit 上不会产生 CI Gate，required check 将永久 Pending。
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
@@ -3628,6 +3839,7 @@ jobs:
           LINUX_INTEGRATION: ${{ needs.ci-checks-integration.result }}
           LINUX_EMBEDDED: ${{ needs.ci-checks-embedded.result }}
           COVERAGE: ${{ needs.ci-coverage.result }}
+          RATCHET: ${{ needs.coverage-ratchet-guard.result }}
           STATIC: ${{ needs.ci-checks-static.result }}
           DB: ${{ needs.ci-checks-db.result }}
           WINDOWS: ${{ needs.ci-checks-windows.result }}
@@ -3669,6 +3881,7 @@ jobs:
             check_required "Integration Tests (Linux)" "$LINUX_INTEGRATION" true
             check_required "Embedded Integration Tests (Linux)" "$LINUX_EMBEDDED" true
             check_required "Coverage Gate (Linux)" "$COVERAGE" true
+            check_required "Coverage Ratchet Guard" "$RATCHET" false
             check_required "Code Quality (Linux, static)" "$STATIC" true
             check_required "DB Migration Checks (Linux)" "$DB" true
             check_required "Code Quality & Unit Tests (Windows)" "$WINDOWS" true
@@ -3687,6 +3900,8 @@ jobs:
             check_required "Integration Tests (Linux)" "$LINUX_INTEGRATION" "$linux_allow_skipped"
             check_required "Embedded Integration Tests (Linux)" "$LINUX_EMBEDDED" "$linux_allow_skipped"
             check_required "Coverage Gate (Linux)" "$COVERAGE" "$linux_allow_skipped"
+            # 棘轮守卫常驻且不受 dependabot / fork 影响（不依赖 secrets），任何 PR 都必须真实通过。
+            check_required "Coverage Ratchet Guard" "$RATCHET" false
             # 静态/DB 各自独立上报：跳过条件与 ci-checks 一致，故同样按 dependabot/fork 放行。
             check_required "Code Quality (Linux, static)" "$STATIC" "$linux_allow_skipped"
             check_required "DB Migration Checks (Linux)" "$DB" "$linux_allow_skipped"

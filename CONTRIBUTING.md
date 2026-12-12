@@ -94,7 +94,7 @@
 ### 提交前自检
 
 1. 确保所有测试通过（单元、集成、E2E 视变更范围）
-2. 确保代码覆盖率达标（整体 ≥ 85% 由 `pyproject.toml` 的 `fail_under` 强制，本地与 CI 均生效；单文件 ≥ 80% 与 diff coverage ≥80% 为 CI 强制；分层单文件阈值与 advisory 状态见 [testing.md](./docs/guides/testing.md)）
+2. 确保代码覆盖率达标（整体 ≥ 85% 由 `pyproject.toml` 的 `fail_under` 强制，另由根目录 `coverage-baseline.json` 的单调水位抬升实际门槛（门槛 = `max(有效水位, fail_under)`，只升不降）；本地与 CI 均生效；单文件 ≥ 80% 与 diff coverage ≥80% 为 CI 强制；分层单文件阈值与 advisory 状态见 [testing.md](./docs/guides/testing.md)）
 3. 运行 `pre-commit run --all-files`
 4. 更新相关文档（README / CLAUDE.md / CONTRIBUTING.md / SECURITY.md 视变更范围）
 
@@ -222,6 +222,7 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -c tests/docs/pytest.ini --con
 
 # 覆盖率（业务套件；不要选整个 tests/，否则会连同 tests/docs 混选并被双收集守卫拒绝）
 python -m pytest tests/unit tests/integration tests/e2e --cov --cov-report=term-missing --cov-report=json
+python scripts/check_coverage_ratchet.py --check
 python scripts/check_per_file_coverage.py
 
 # 数据库与安全

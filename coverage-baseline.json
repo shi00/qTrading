@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "overall_bp": 8500,
+  "watermark_bp": 8500,
+  "noise_margin_bp": 20,
+  "updated_at": "2026-12-12T00:00:00Z",
+  "updated_by_run": "bootstrap",
+  "last_observed": {
+    "measured_bp": 0,
+    "denominator": 0,
+    "fragments": 0
+  },
+  "history": []
+}
