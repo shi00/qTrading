@@ -8,13 +8,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import (
     AgentErrorCode,
@@ -36,7 +34,8 @@ from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentAssetVersion, AgentExecution, AgentSession, AgentSourceLink
 from services.agent_service.sources import BusinessSourceService
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -44,20 +43,8 @@ USER_SCOPE = "scope-1"
 SCOPE_DIGEST = sha256_hex(b"e01-integration")
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -162,7 +149,7 @@ async def _source_ids(dao: AgentDao) -> list[str]:
 class TestBusinessSourceRegistration:
     @pytest.mark.asyncio
     async def test_registers_asset_and_link_in_one_transaction(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         receipt = await dao.register_business_sources(_dao_request(_item(_source("s1")), _item(_source("s2"))))
         assert [ref.source_id for ref in receipt.registered] == ["s1", "s2"]
@@ -197,7 +184,7 @@ class TestBusinessSourceRegistration:
     async def test_replay_same_input_returns_original_with_zero_new_facts(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         request = _dao_request()
         first = await dao.register_business_sources(request)
@@ -212,7 +199,7 @@ class TestBusinessSourceRegistration:
     async def test_same_source_version_different_digest_conflicts_with_zero_new_facts(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.register_business_sources(_dao_request())
         with pytest.raises(AgentServiceError) as exc:
@@ -223,7 +210,7 @@ class TestBusinessSourceRegistration:
 
     @pytest.mark.asyncio
     async def test_unselected_sources_are_never_written(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         service = BusinessSourceService(dao)
         request = _service_request(
@@ -236,7 +223,7 @@ class TestBusinessSourceRegistration:
 
     @pytest.mark.asyncio
     async def test_pit_rejection_writes_nothing(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         service = BusinessSourceService(dao)
         request = _service_request(
@@ -254,7 +241,7 @@ class TestBusinessSourceRegistration:
     async def test_end_of_day_research_rejects_unknown_available_at_with_zero_rows(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         with pytest.raises(AgentServiceError) as exc:
             await BusinessSourceService(dao).register(_service_request(_item(_source(available_at=None))))
@@ -264,7 +251,7 @@ class TestBusinessSourceRegistration:
 
     @pytest.mark.asyncio
     async def test_concept_purpose_keeps_null_available_at(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await BusinessSourceService(dao).register(
             _service_request(_item(_source(available_at=None)), purpose=Purpose.CONCEPT, cutoff=None)
@@ -279,7 +266,7 @@ class TestBusinessSourceRegistration:
 
     @pytest.mark.asyncio
     async def test_duplicate_and_scope_mismatch_rejected_with_zero_rows(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         with pytest.raises(AgentServiceError) as exc_dup:
             await dao.register_business_sources(_dao_request(_item(), _item()))
@@ -305,7 +292,7 @@ class TestBusinessSourceBody:
 
     @pytest.mark.asyncio
     async def test_body_is_registered_inline_and_replays_idempotently(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         item = BusinessSourceItem(
             source=_source(),
@@ -321,7 +308,7 @@ class TestBusinessSourceBody:
 
     @pytest.mark.asyncio
     async def test_first_prepared_body_is_frozen_on_replay(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.register_business_sources(
             _dao_request(BusinessSourceItem(source=_source(), verification=VerificationState.UNVERIFIED, body_text="A"))
@@ -335,7 +322,7 @@ class TestBusinessSourceBody:
 
     @pytest.mark.asyncio
     async def test_existing_version_without_body_gets_backfilled(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.register_business_sources(_dao_request())
         assert await _asset_body(dao) is None

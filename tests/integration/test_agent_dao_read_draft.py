@@ -15,13 +15,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import (
     AgentErrorCode,
@@ -41,7 +39,8 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentAssetVersion, AgentCommand, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -51,20 +50,8 @@ _DIGEST = "a" * 64
 _BASELINE = "b" * 64
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -214,7 +201,7 @@ def _now() -> datetime:
 class TestReadDraft:
     @pytest.mark.asyncio
     async def test_round_trips_full_payload_and_revision(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         payload = _payload()
         await dao.save_draft(_save_command(payload=payload))
@@ -232,7 +219,7 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_matching_revision_succeeds_and_mismatch_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_save_command())
 
@@ -243,7 +230,7 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_cross_user_and_missing_session_are_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_save_command())
 
@@ -256,7 +243,7 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_never_saved_session_is_not_empty_draft(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
 
         read = await dao.read_draft(DraftReadQuery("s1"), user_scope=_USER)
@@ -268,7 +255,7 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_saved_empty_draft_is_explicitly_empty(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_save_command(payload=_empty_payload()))
 
@@ -280,11 +267,11 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_cleaned_session_reports_cleaned_not_empty(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_save_command())
         await _mutate_session(
-            real_embedded_pg.url,
+            dao_embedded_url(real_embedded_pg.url),
             draft_payload=None,
             draft_revision=3,
             cleaned_at=_now(),
@@ -298,12 +285,12 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_transferred_draft_is_not_reported_as_no_draft(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_save_command())
-        await _seed_transfer_command(real_embedded_pg.url)
+        await _seed_transfer_command(dao_embedded_url(real_embedded_pg.url))
         await _mutate_session(
-            real_embedded_pg.url,
+            dao_embedded_url(real_embedded_pg.url),
             draft_payload=None,
             draft_revision=3,
             draft_transfer_ref="cmd-transfer",
@@ -317,10 +304,10 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_archived_session_stays_readable(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_save_command())
-        await _mutate_session(real_embedded_pg.url, archived=True)
+        await _mutate_session(dao_embedded_url(real_embedded_pg.url), archived=True)
 
         read = await dao.read_draft(DraftReadQuery("s1"), user_scope=_USER)
 
@@ -330,9 +317,11 @@ class TestReadDraft:
 
     @pytest.mark.asyncio
     async def test_corrupt_payload_fails_closed(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
-        await _mutate_session(real_embedded_pg.url, draft_payload={"schema_version": 2}, draft_revision=2)
+        await _mutate_session(
+            dao_embedded_url(real_embedded_pg.url), draft_payload={"schema_version": 2}, draft_revision=2
+        )
 
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.read_draft(DraftReadQuery("s1"), user_scope=_USER)

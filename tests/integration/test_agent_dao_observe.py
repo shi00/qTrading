@@ -19,8 +19,7 @@ import contextlib
 from collections.abc import AsyncIterator
 
 import pytest
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import (
     AgentErrorCode,
@@ -33,7 +32,8 @@ from core.agent_types import (
 )
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.models import AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -44,20 +44,8 @@ POLL_INTERVAL_S = 0.25
 SETTLE_S = 1.0  # 有界重查节拍 + 读取合计须 ≤1s 合同（§4.2 L532）
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -101,7 +89,7 @@ async def _collect(
 
 class TestObserveBacklog:
     async def test_backlog_emitted_in_order_then_settles(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         seqs = [await _record(dao, "s-obs", f"b{i}") for i in range(1, 4)]
 
@@ -111,7 +99,7 @@ class TestObserveBacklog:
         assert all(e.session_id == "s-obs" for e in events)
 
     async def test_after_seq_skips_older_backlog(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         seqs = [await _record(dao, "s-obs", f"s{i}") for i in range(1, 4)]
         observer = dao.observe_session_events("s-obs", user_scope=USER_SCOPE, after_seq=seqs[1])
@@ -126,7 +114,7 @@ class TestObserveBacklog:
         整体耗时远低于该阈值（同时验证顺序与不重不漏）。
         """
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         count = 120
         seqs = []
@@ -142,14 +130,14 @@ class TestObserveBacklog:
         assert elapsed < 1.5  # 逐页节拍的旧行为 ≈2.7s，追平直读应远低于此
 
     async def test_missing_session_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         observer = dao.observe_session_events("no-such", user_scope=USER_SCOPE, after_seq=0)
         with pytest.raises(AgentServiceError) as exc:
             await observer.__anext__()
         assert exc.value.code == AgentErrorCode.INPUT_INVALID
 
     async def test_user_scope_isolation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         observer = dao.observe_session_events("s-obs", user_scope=OTHER_SCOPE, after_seq=0)
         with pytest.raises(AgentServiceError) as exc:
@@ -159,7 +147,7 @@ class TestObserveBacklog:
 
 class TestObserveLive:
     async def test_new_events_wake_within_deadline_after_backlog(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         baseline = await _record(dao, "s-obs", "base")
 
@@ -182,7 +170,7 @@ class TestObserveLive:
         await observer.aclose()  # type: ignore[attr-defined]  # 异步生成器 aclose 为标准库 API
 
     async def test_no_duplicate_delivery_for_same_seq(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         first = await _record(dao, "s-obs", "d1")
         observer = dao.observe_session_events("s-obs", user_scope=USER_SCOPE, after_seq=0)
@@ -195,7 +183,7 @@ class TestObserveLive:
         await observer.aclose()  # type: ignore[attr-defined]
 
     async def test_cancellation_propagates_and_closes(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _record(dao, "s-obs", "c1")
 

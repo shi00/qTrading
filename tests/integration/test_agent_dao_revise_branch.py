@@ -22,7 +22,6 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
-from alembic import command
 from sqlalchemy import insert, select, text
 
 from core.agent_types import (
@@ -40,27 +39,16 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentCommand, AgentMessage, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _USER = "u1"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -244,7 +232,7 @@ class TestRevise:
     async def test_revise_prepares_without_switching_causal_head(self, real_embedded_pg: ConnectionInfo) -> None:
         """R2-I25：修订只准备新稿，不提前改变会话因果头。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         receipt = await dao.change_session(_command())
@@ -252,51 +240,51 @@ class TestRevise:
         assert isinstance(receipt, CommandReceipt)
         assert receipt.target_id == "s1"
         assert receipt.current_revision == 2
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 2
         assert row.causal_head_ref is None
         assert row.branch_metadata is None
         assert row.parent_session_id is None
-        assert await _message_count(real_embedded_pg.url, "s1") == 3
-        commands = await _command_rows(real_embedded_pg.url)
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 3
+        commands = await _command_rows(dao_embedded_url(real_embedded_pg.url))
         assert len(commands) == 1
         assert commands[0].command_kind == "change_session"
         assert commands[0].request_payload["source_message_id"] == "m3"
         assert commands[0].request_payload["source_message_revision"] == 1
 
     async def test_revise_explicit_cutoff_is_validated_but_not_applied(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         await dao.change_session(_command(cutoff="m1"))
 
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref is None
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref is None
 
     async def test_revise_first_message_yields_empty_prefix(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         await dao.change_session(_command(source_message_id="m1"))
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 2
         assert row.causal_head_ref is None
 
     async def test_stale_source_message_version_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.change_session(_command(source_message_revision=2))
         _expect_error(excinfo, AgentErrorCode.REVISION_CONFLICT)
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 1
         assert row.causal_head_ref is None
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_source_message_outside_target_session_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await _seed_session(dao, session_id="s2")
         await _seed_message(dao, message_id="other", session_id="s2", seq=1)
@@ -304,21 +292,21 @@ class TestRevise:
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.change_session(_command(source_message_id="other"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_cutoff_after_source_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await _seed_message(dao, message_id="m4", seq=4)
 
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.change_session(_command(source_message_id="m3", cutoff="m4"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert (await _session_row(real_embedded_pg.url)).revision == 1
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).revision == 1
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_replay_returns_original_receipt(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         command = _command()
 
@@ -326,43 +314,43 @@ class TestRevise:
         second = await dao.change_session(command)
 
         assert second == first
-        assert (await _session_row(real_embedded_pg.url)).revision == 2
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).revision == 2
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
 
 class TestReviseAcceptBinding:
     """R2-I25：因果头只在新意图受理事务内切换（取消/覆盖草稿不改既有研究关联）。"""
 
     async def test_accept_binds_declared_causal_head(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await dao.change_session(_command())
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref is None
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref is None
 
         await dao.accept_request(_accept())
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.causal_head_ref == "m2"
-        assert await _message_count(real_embedded_pg.url, "s1") == 4
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 4
 
     async def test_cancel_after_revise_keeps_existing_causal_head(self, real_embedded_pg: ConnectionInfo) -> None:
         """修订后未发送（取消编辑）：既有研究关联保持受理时绑定的因果头。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await dao.accept_request(_accept())
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref == "m2"
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref == "m2"
 
         await dao.change_session(_command(source_message_id="m1", command_id="cmd-rb-cancel"))
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.causal_head_ref == "m2"
-        assert await _message_count(real_embedded_pg.url, "s1") == 4
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 4
 
     async def test_plain_accept_does_not_change_causal_head(self, real_embedded_pg: ConnectionInfo) -> None:
         """未声明修订的新意图不改变（也不清空）既有因果头。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await dao.accept_request(_accept())
 
@@ -375,15 +363,15 @@ class TestReviseAcceptBinding:
             )
         )
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.causal_head_ref == "m2"
-        assert await _message_count(real_embedded_pg.url, "s1") == 5
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 5
 
     async def test_accept_revise_first_message_clears_causal_head(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await dao.accept_request(_accept())
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref == "m2"
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref == "m2"
 
         await dao.accept_request(
             _accept(
@@ -394,12 +382,12 @@ class TestReviseAcceptBinding:
             )
         )
 
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref is None
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref is None
 
     async def test_accept_revise_source_outside_session_rejected_zero_facts(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await _seed_session(dao, session_id="s2")
         await _seed_message(dao, message_id="other", session_id="s2", seq=1)
@@ -408,14 +396,14 @@ class TestReviseAcceptBinding:
             await dao.accept_request(_accept(revise_source="other"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
-        assert await _message_count(real_embedded_pg.url, "s1") == 3
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref is None
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 3
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref is None
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_accept_revise_cutoff_after_source_rejected_zero_facts(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await _seed_message(dao, message_id="m4", seq=4)
 
@@ -423,12 +411,12 @@ class TestReviseAcceptBinding:
             await dao.accept_request(_accept(cutoff="m4"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
-        assert await _message_count(real_embedded_pg.url, "s1") == 4
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref is None
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 4
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref is None
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_replayed_accept_does_not_rebind_causal_head(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         request = _accept(cutoff="m1")
 
@@ -436,13 +424,13 @@ class TestReviseAcceptBinding:
         replay = await dao.accept_request(_accept(cutoff="m1", command_id="accept-rev-replay"))
 
         assert replay == first
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref == "m1"
-        assert await _message_count(real_embedded_pg.url, "s1") == 4
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref == "m1"
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 4
 
     async def test_concurrent_revise_accepts_linearize_on_session_lock(self, real_embedded_pg: ConnectionInfo) -> None:
         """并发受理在会话行锁上串行化；因果头取最后提交者的声明值（两者均已受理）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         results = await asyncio.gather(
@@ -452,15 +440,15 @@ class TestReviseAcceptBinding:
         )
 
         assert all(not isinstance(item, BaseException) for item in results), results
-        assert await _message_count(real_embedded_pg.url, "s1") == 5
-        assert (await _session_row(real_embedded_pg.url)).causal_head_ref in {"m1", "m2"}
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s1") == 5
+        assert (await _session_row(dao_embedded_url(real_embedded_pg.url))).causal_head_ref in {"m1", "m2"}
 
 
 class TestBranch:
     async def test_branch_creates_session_with_frozen_metadata(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
-        source_before = await _session_row(real_embedded_pg.url)
+        source_before = await _session_row(dao_embedded_url(real_embedded_pg.url))
 
         receipt = await dao.change_session(
             _command(
@@ -474,7 +462,7 @@ class TestBranch:
 
         assert receipt.target_id == "s-branch"
         assert receipt.current_revision == 1
-        branch = await _session_row(real_embedded_pg.url, "s-branch")
+        branch = await _session_row(dao_embedded_url(real_embedded_pg.url), "s-branch")
         assert branch.revision == 1
         assert branch.title == "分支会话"
         assert branch.parent_session_id == "s1"
@@ -488,23 +476,23 @@ class TestBranch:
             "causal_cutoff_message_id": "m2",
         }
         # 不复制消息正文，原会话不被移动。
-        assert await _message_count(real_embedded_pg.url, "s-branch") == 0
-        assert source_before.revision == (await _session_row(real_embedded_pg.url)).revision == 1
+        assert await _message_count(dao_embedded_url(real_embedded_pg.url), "s-branch") == 0
+        assert source_before.revision == (await _session_row(dao_embedded_url(real_embedded_pg.url))).revision == 1
 
     async def test_branch_default_cutoff_is_previous_message(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         await dao.change_session(
             _command(action=SessionAction.BRANCH, session_id="s-branch", expected=0, title="分支会话")
         )
 
-        branch = await _session_row(real_embedded_pg.url, "s-branch")
+        branch = await _session_row(dao_embedded_url(real_embedded_pg.url), "s-branch")
         assert branch.causal_head_ref == "m2"
         assert branch.branch_metadata["causal_cutoff_message_id"] == "m2"
 
     async def test_branch_from_first_message_has_empty_prefix(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         await dao.change_session(
@@ -517,12 +505,12 @@ class TestBranch:
             )
         )
 
-        branch = await _session_row(real_embedded_pg.url, "s-branch")
+        branch = await _session_row(dao_embedded_url(real_embedded_pg.url), "s-branch")
         assert branch.causal_head_ref is None
         assert branch.branch_metadata["causal_cutoff_message_id"] is None
 
     async def test_branch_stale_source_version_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -536,11 +524,11 @@ class TestBranch:
                 )
             )
         _expect_error(excinfo, AgentErrorCode.REVISION_CONFLICT)
-        assert await _session_row(real_embedded_pg.url, "s-branch") is None
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _session_row(dao_embedded_url(real_embedded_pg.url), "s-branch") is None
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_branch_unknown_source_message_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -554,11 +542,11 @@ class TestBranch:
                 )
             )
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _session_row(real_embedded_pg.url, "s-branch") is None
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _session_row(dao_embedded_url(real_embedded_pg.url), "s-branch") is None
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_branch_other_user_scope_source_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, user_scope="u2")
         await _seed_message(dao, message_id="m-other", user_scope="u2", seq=1)
 
@@ -573,10 +561,10 @@ class TestBranch:
                 )
             )
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _session_row(real_embedded_pg.url, "s-branch") is None
+        assert await _session_row(dao_embedded_url(real_embedded_pg.url), "s-branch") is None
 
     async def test_branch_duplicate_target_not_reused(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_thread(dao)
         await dao.change_session(
             _command(action=SessionAction.BRANCH, session_id="s-branch", expected=0, title="分支会话")
@@ -593,6 +581,6 @@ class TestBranch:
                 )
             )
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        branch = await _session_row(real_embedded_pg.url, "s-branch")
+        branch = await _session_row(dao_embedded_url(real_embedded_pg.url), "s-branch")
         assert branch.title == "分支会话"
         assert branch.revision == 1

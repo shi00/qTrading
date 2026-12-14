@@ -19,14 +19,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import text
 
 from core.agent_types import (
     AcceptRequest,
@@ -70,27 +67,16 @@ from data.persistence.models import (
     AgentSession,
     AgentSourceLink,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _DIGEST = "b" * 64
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -292,7 +278,7 @@ async def _seed_asset(
 class TestReadSourceRepresentation:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_reads_inline_body_text_exactly(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="第一行\r\n第二行")
 
@@ -314,7 +300,7 @@ class TestReadSourceRepresentation:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_reads_body_ref_payload_with_verified_identity(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_ref="body-1", payload_text="载荷正文")
 
@@ -325,7 +311,7 @@ class TestReadSourceRepresentation:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_reads_prepared_range_facts_and_coverage(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         fact = FactValue(
             field_key="revenue",
@@ -381,7 +367,7 @@ class TestReadSourceRepresentation:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unread_source_reports_reason_not_empty_success(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, ref=_source_ref(read_state=ReadState.UNREAD), read_state="unread")
 
@@ -395,7 +381,7 @@ class TestReadSourceRepresentation:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_body_is_gated_by_read_state(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, ref=_source_ref(read_state=ReadState.UNREAD), read_state="unread", body_text="未读正文")
 
@@ -421,7 +407,7 @@ class TestReadSourceRepresentation:
         row_state: str,
         body_visible: bool,
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, ref=_source_ref(read_state=state), read_state=row_state, body_text="已存正文")
 
@@ -439,7 +425,7 @@ class TestReadSourceRepresentation:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_disabled_and_cleaned_source_not_available(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(
             dao,
@@ -459,7 +445,7 @@ class TestReadSourceRepresentation:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_draft_revision_must_match_session(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, draft_revision=3)
         await _seed_asset(dao, body_text="正文")
 
@@ -473,7 +459,7 @@ class TestReadSourceRepresentation:
     async def test_save_draft_registers_current_source_context(self, real_embedded_pg: ConnectionInfo) -> None:
         """F-03-4 端到端：草稿保存同事务写来源边，读取按当前草稿修订放行。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, draft_revision=3)
         await _seed_asset(dao, body_text="正文")
 
@@ -528,7 +514,7 @@ class TestReadSourceRepresentation:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_execution_context_requires_registered_link(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_execution(dao)
         await _seed_asset(dao, body_text="正文", link_kind="execution")
@@ -544,7 +530,7 @@ class TestReadSourceRepresentation:
 class TestReadSourceIdentityAndFailures:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_source_not_registered_to_context_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="正文", link_kind=None)
 
@@ -556,7 +542,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_execution_without_link_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="正文")
 
@@ -567,7 +553,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_round_of_other_execution_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_execution(dao)
         await _seed_execution(dao, execution_id="exec-2", round_id="round-x")
@@ -583,7 +569,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_input_revision_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_execution(dao)
         await _seed_asset(dao, body_text="正文", link_kind="execution")
@@ -598,7 +584,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_digest_mismatch_is_revision_conflict(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="正文")
 
@@ -612,7 +598,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_locator_mismatch_is_revision_conflict(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="正文")
 
@@ -623,7 +609,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_other_user_scope_not_found(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="正文")
 
@@ -634,7 +620,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_invalid_query_rejected_before_lookup(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
 
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.read_source(_query(draft_revision=None), user_scope="u1")
@@ -644,7 +630,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_inconsistent_metadata_is_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="正文", verification_in_metadata="human_verified")
 
@@ -655,7 +641,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_broken_source_ref_is_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_text="正文", metadata_extra={"source_ref": {"broken": True}})
 
@@ -666,7 +652,7 @@ class TestReadSourceIdentityAndFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_corrupt_body_payload_digest_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, body_ref="body-1", payload_text="正文", payload_tamper="digest")
 
@@ -738,7 +724,7 @@ class TestUserMessageOriginSource:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_accepted_message_source_reads_owner_body(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         request = _accept_request()
         identity, receipt = await _accept(dao, request)
@@ -775,7 +761,7 @@ class TestUserMessageOriginSource:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_message_source_body_ref_path_decoded(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         request = _accept_request()
         identity, receipt = await _accept(dao, request)
@@ -812,7 +798,7 @@ class TestUserMessageOriginSource:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_stop_keeps_frozen_body_and_blocks_new_research(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         request = _accept_request()
         identity, receipt = await _accept(dao, request)
@@ -870,7 +856,7 @@ class TestUserMessageOriginSource:
     async def test_stop_appends_source_disabled_event_once(self, real_embedded_pg: ConnectionInfo) -> None:
         """禁用同事务为引用方会话追加 source_disabled；重复禁用不重复写（R2-I21）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         request = _accept_request()
         identity, _receipt = await _accept(dao, request)
@@ -907,7 +893,7 @@ class TestUserMessageOriginSource:
     async def test_origin_inconsistency_fails_explicitly(
         self, real_embedded_pg: ConnectionInfo, tamper: str, expected: AgentErrorCode
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         request = _accept_request()
         identity, receipt = await _accept(dao, request)
@@ -966,7 +952,7 @@ class TestRegisteredSourceStopProjection:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_stop_keeps_registered_source_readable(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_execution(dao)
         await dao.register_business_sources(

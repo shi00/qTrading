@@ -16,14 +16,12 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import (
     AgentErrorCode,
@@ -48,7 +46,8 @@ from data.persistence.models import (
     AgentSession,
 )
 from services.agent_service.recovery import resume_selected_workflows
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -58,20 +57,8 @@ _USER = "user-recovery"
 _APP_VERSION = "0.11.7"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -323,7 +310,7 @@ async def _count_open_session_total(dao: AgentDao, session_id: str) -> int:
 
 class TestListRecoveryExecutions:
     async def test_projects_non_terminal_with_current_round(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao, "s-1")
             await _seed_execution(dao, execution_id="exec-open", session_id="s-1")
@@ -350,7 +337,7 @@ class TestListRecoveryExecutions:
 
 class TestDispatchFence:
     async def test_closes_by_workflow_identity_idempotently(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao, "s-1")
             await _seed_execution(dao, execution_id="exec-a", session_id="s-1")
@@ -377,7 +364,7 @@ class TestDispatchFence:
 
 class TestStartupIsolationCommand:
     async def test_save_is_idempotent_and_conflicts_on_new_snapshot(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             snapshot = json_doc(
                 {"workflow_ids": ["agent_research:a"], "original_states": [["agent_research:a", "PENDING"]]}
@@ -424,7 +411,7 @@ class TestStartupIsolationCommand:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_finalize_updates_receipt_and_rejects_missing(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             command_id = await dao.save_startup_isolation(
                 StartupIsolationRecord(
@@ -460,7 +447,7 @@ class TestStartupIsolationCommand:
 
 class TestRecoveryGrant:
     async def test_grants_exact_selection_and_blocks_ineligible(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao, "s-1")
             # A：可恢复
@@ -559,7 +546,7 @@ class TestRecoveryGrant:
 
     async def test_replay_same_epoch_is_blocked(self, real_embedded_pg) -> None:
         """重复恢复同代次不双写（R22：代次必须前进）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao, "s-1")
             await _seed_execution(dao, execution_id="exec-a", session_id="s-1")
@@ -591,7 +578,7 @@ class TestRecoveryGrant:
 
     async def test_grant_then_resume_exact_set_and_replay_no_double(self, real_embedded_pg) -> None:
         """M4：真实 DAO 授予 + resume 精确集合；同代次重试精确查回原授权并补做。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         resumed: list[str] = []
 
         class _Client:
@@ -672,7 +659,7 @@ class TestRecoverySlotTakeover:
     """N33：合法恢复承接原总占位；旧代迟到释放不释新票；承接不可核保原票拒绝。"""
 
     async def test_grant_adopts_open_total_ticket_and_keeps_single_placement(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             ticket = await _seed_recoverable_research(dao)
 
@@ -706,7 +693,7 @@ class TestRecoverySlotTakeover:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_old_generation_late_release_cannot_release_adopted_ticket(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_recoverable_research(dao)
             await dao.grant_recovery_epoch(
@@ -753,7 +740,7 @@ class TestRecoverySlotTakeover:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_unverifiable_takeover_keeps_original_ticket_and_blocks_grant(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao, "s-1")
             await _seed_execution(dao, execution_id="exec-a", session_id="s-1", dispatch_closed=True, owner_epoch=1)
@@ -786,7 +773,7 @@ class TestRecoverySlotTakeover:
     async def test_unknown_release_tail_blocks_takeover(self, real_embedded_pg) -> None:
         """旧代释放尾段未知（released_at 有值但未核）不放空，也不得被承接。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao, "s-1")
             await _seed_execution(dao, execution_id="exec-a", session_id="s-1", dispatch_closed=True, owner_epoch=1)
@@ -813,7 +800,7 @@ class TestRecoverySlotTakeover:
     async def test_recovery_receipt_not_ready_when_takeover_unverifiable(self, real_embedded_pg) -> None:
         """承接不可核即不授予 → 手动恢复回执不得报 ready（不把不可用当恢复成功）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         resumed: list[str] = []
 
         class _Client:
@@ -883,7 +870,7 @@ class TestDagInterruptedRecovery:
     """
 
     async def test_dag_recovery_never_redispatches_done_and_keeps_unknown(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         ended_at = datetime(2026, 11, 20, 9, 30, tzinfo=UTC)
         try:
             await _seed_session(dao, "s-1")
@@ -997,7 +984,7 @@ class TestDagInterruptedRecovery:
             assert await _fetch_round(dao, "round-c") == 2
 
             # 5) 模拟崩溃重启：新 DAO 实例只凭持久事实逐项查回。
-            restarted = AgentDao(create_test_engine(real_embedded_pg.url))
+            restarted = AgentDao(create_test_engine(dao_embedded_url(real_embedded_pg.url)))
             try:
                 reread = await restarted.list_recovery_executions(_USER)
                 assert [item.execution_id for item in reread] == ["exec-b", "exec-c"]
@@ -1047,7 +1034,7 @@ class TestAdvisoryLockInstanceGuard:
     async def test_mutual_exclusion_and_takeover_after_release(self, real_embedded_pg) -> None:
         from services.agent_service.recovery import AdvisoryLockInstanceGuard
 
-        url = real_embedded_pg.url
+        url = dao_embedded_url(real_embedded_pg.url)
         first = AdvisoryLockInstanceGuard(url, blocking_runner=_direct_blocking)
         second = AdvisoryLockInstanceGuard(url, blocking_runner=_direct_blocking)
         try:
@@ -1074,7 +1061,7 @@ class TestAdvisoryLockInstanceGuard:
     async def test_released_lock_can_be_reacquired(self, real_embedded_pg) -> None:
         from services.agent_service.recovery import AdvisoryLockInstanceGuard
 
-        guard = AdvisoryLockInstanceGuard(real_embedded_pg.url, blocking_runner=_direct_blocking)
+        guard = AdvisoryLockInstanceGuard(dao_embedded_url(real_embedded_pg.url), blocking_runner=_direct_blocking)
         assert (await guard.acquire()).acquired is True
         guard.release()
         reacquired = await guard.acquire()

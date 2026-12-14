@@ -17,13 +17,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import text
 
 from core.agent_types import (
     AgentErrorCode,
@@ -43,27 +40,16 @@ from data.persistence.models import (
     AgentSession,
     AgentSourceLink,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _USER = "u-art"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -224,7 +210,7 @@ async def _seed_source_version(
 class TestReadArtifactContent:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_returns_exact_version_metadata_and_full_body(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao)
 
@@ -249,7 +235,7 @@ class TestReadArtifactContent:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_pages_long_body_by_codepoints_without_truncation(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         body = "".join(chr(0x4E00 + index % 100) for index in range(5000))
         await _seed_artifact(dao, body_text=body)
@@ -271,7 +257,7 @@ class TestReadArtifactContent:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_reads_body_ref_payload(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, body_text=None, body_ref="body-art", payload_text="载荷成果正文")
 
@@ -283,7 +269,7 @@ class TestReadArtifactContent:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_empty_body_is_available_but_missing_body_is_not(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, body_text="")
         empty = await dao.read_artifact(_query(), user_scope=_USER)
@@ -299,7 +285,7 @@ class TestReadArtifactContent:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_cleaned_artifact_reports_cleaned_not_empty(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, body_text=None, cleaned=True)
 
@@ -314,7 +300,7 @@ class TestReadArtifactContent:
 class TestReadArtifactFailures:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_identity_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao)
 
@@ -325,7 +311,7 @@ class TestReadArtifactFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unknown_artifact_not_found(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -335,7 +321,7 @@ class TestReadArtifactFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_stale_cursor_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, body_text="短正文")
 
@@ -347,7 +333,7 @@ class TestReadArtifactFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_cursor_from_other_artifact_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         body = "字" * 5000
         await _seed_artifact(dao, body_text=body)
@@ -364,7 +350,7 @@ class TestReadArtifactFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_other_user_scope_not_found(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao)
 
@@ -375,7 +361,7 @@ class TestReadArtifactFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_broken_artifact_row_is_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao)
 
@@ -389,7 +375,7 @@ class TestReadArtifactFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_corrupt_body_payload_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, body_text=None, body_ref="body-art", payload_text="正文", payload_tamper="digest")
 
@@ -404,7 +390,7 @@ class TestReadArtifactSourceRefStates:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_reports_current_availability_per_ref(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_source_version(dao, source_id="src-a", read_state="ready")
         await _seed_source_version(dao, source_id="src-b", read_state="unread")
@@ -422,7 +408,7 @@ class TestReadArtifactSourceRefStates:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_disabled_and_cleaned_sources_are_distinct(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_source_version(dao, source_id="src-a", disabled=True)
         await _seed_source_version(dao, source_id="src-b", tombstoned=True)
@@ -436,7 +422,7 @@ class TestReadArtifactSourceRefStates:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_digest_mismatch_and_missing_rows_are_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_source_version(dao, source_id="src-a", digest="b" * 64)
         await _seed_artifact(dao, result_payload=_payload_with_refs(_ref("src-a"), _ref("src-missing")))
@@ -448,7 +434,7 @@ class TestReadArtifactSourceRefStates:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_duplicate_refs_are_deduplicated_in_order(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_source_version(dao, source_id="src-a")
         await _seed_artifact(dao, result_payload=_payload_with_refs(_ref("src-a"), _ref("src-a")))
@@ -460,7 +446,7 @@ class TestReadArtifactSourceRefStates:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_artifact_without_source_refs_reports_nothing(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao)
 
@@ -471,7 +457,7 @@ class TestReadArtifactSourceRefStates:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_malformed_source_refs_are_reported_not_masked(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, result_payload={"trace": {"source_refs": "src-1"}})
 
@@ -559,7 +545,7 @@ class TestReadArtifactQuestionPublic:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_returns_public_projection_not_raw_body(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, artifact_kind="explanation")
         await _seed_user_question(dao)
@@ -572,7 +558,7 @@ class TestReadArtifactQuestionPublic:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_missing_question_link_is_none(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, artifact_kind="explanation")
 
@@ -583,7 +569,7 @@ class TestReadArtifactQuestionPublic:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_other_input_revision_is_not_used(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, artifact_kind="explanation")
         await _seed_user_question(dao, revision="2")
@@ -595,7 +581,7 @@ class TestReadArtifactQuestionPublic:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_ambiguous_questions_are_none(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, artifact_kind="explanation")
         await _seed_user_question(dao)
@@ -615,7 +601,7 @@ class TestReadArtifactQuestionPublic:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_cleaned_public_projection_is_none(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_artifact(dao, artifact_kind="explanation")
         await _seed_user_question(dao, public_text=None)

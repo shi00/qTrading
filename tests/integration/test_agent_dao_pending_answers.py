@@ -15,13 +15,11 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, text, update
+from sqlalchemy import insert, update
 
 from core.agent_types import (
     AcceptRequest,
@@ -42,27 +40,16 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentCommand, AgentDecision, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _USER_SCOPE = "u1"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -183,7 +170,7 @@ async def _save_answer(dao: AgentDao, decision_id: str, execution_id: str, round
 class TestReadPendingAnswers:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_aggregates_three_stages_across_sessions(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt_a, round_a = await _seed_scope(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         receipt_b, round_b = await _seed_scope(dao, session_id="s2", business_request_id="req-2", workflow_id="wf-2")
         await _seed_decision(dao, receipt_a, round_a, "d-answer")
@@ -214,7 +201,7 @@ class TestReadPendingAnswers:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_limit_plus_one_marks_truncation(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt, round_id = await _seed_scope(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         await _seed_decision(dao, receipt, round_id, "d-1")
         await _seed_decision(dao, receipt, round_id, "d-2")
@@ -230,7 +217,7 @@ class TestReadPendingAnswers:
 class TestReadAnswerCommand:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_maps_round_workflow_and_payload(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt, round_id = await _seed_scope(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         await _seed_decision(dao, receipt, round_id, "d-1")
         command_record_id = await _save_answer(dao, "d-1", receipt.execution_id, round_id)
@@ -247,7 +234,7 @@ class TestReadAnswerCommand:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_bad_enum_state_is_operation_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt, round_id = await _seed_scope(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         await _seed_decision(dao, receipt, round_id, "d-1")
         command_record_id = await _save_answer(dao, "d-1", receipt.execution_id, round_id)
@@ -266,7 +253,7 @@ class TestReadAnswerCommand:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_non_answer_command_is_input_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt, round_id = await _seed_scope(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         await _seed_decision(dao, receipt, round_id, "d-1")
         command_record_id = await _save_answer(dao, "d-1", receipt.execution_id, round_id)
@@ -287,7 +274,7 @@ class TestReadAnswerCommand:
 class TestMarkDeliveredIdempotency:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_repeat_mark_is_idempotent_and_moves_to_consumption(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt, round_id = await _seed_scope(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         await _seed_decision(dao, receipt, round_id, "d-1")
         command_record_id = await _save_answer(dao, "d-1", receipt.execution_id, round_id)

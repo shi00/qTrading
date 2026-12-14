@@ -21,8 +21,7 @@ import asyncio
 from typing import Any
 
 import pytest
-from alembic import command
-from sqlalchemy import insert, select, text
+from sqlalchemy import insert, select
 
 from core.agent_types import (
     AgentErrorCode,
@@ -45,7 +44,8 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentAssetVersion, AgentCommand, AgentSession, AgentSourceLink
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -54,20 +54,8 @@ _DIGEST = "a" * 64
 _BASELINE = "b" * 64
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -223,10 +211,10 @@ async def _draft_links(url: str) -> list[Any]:
 
 class TestSaveDraft:
     async def test_first_save_lands_draft_and_command_fact(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao)
-        before = await _session_row(real_embedded_pg.url)
+        before = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert before.draft_revision == 1 and before.draft_payload is None
 
         command = _command()
@@ -237,14 +225,14 @@ class TestSaveDraft:
         assert receipt.draft_revision == 2
         assert receipt.error is None
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 2
         # 会话行修订随可变元数据推进（目录/历史游标指纹不静默漏页）。
         assert row.revision == before.revision + 1
         assert row.updated_at >= before.updated_at
         assert row.draft_payload == encode_draft_payload(command.payload)
 
-        rows = await _command_rows(real_embedded_pg.url)
+        rows = await _command_rows(dao_embedded_url(real_embedded_pg.url))
         assert len(rows) == 1
         stored = rows[0]
         assert stored.command_kind == "save_draft"
@@ -260,38 +248,38 @@ class TestSaveDraft:
     async def test_stale_expected_revision_conflicts_with_zero_new_facts(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_command(expected=1, command_id="cmd-1"))
-        snapshot_before = await _session_row(real_embedded_pg.url)
+        snapshot_before = await _session_row(dao_embedded_url(real_embedded_pg.url))
 
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_draft(_command(expected=1, command_id="cmd-2"))
         _expect_error(excinfo, AgentErrorCode.REVISION_CONFLICT)
 
-        snapshot_after = await _session_row(real_embedded_pg.url)
+        snapshot_after = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert snapshot_after.draft_revision == 2
         assert snapshot_after.draft_payload == snapshot_before.draft_payload
         assert snapshot_after.revision == snapshot_before.revision
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     async def test_same_command_same_input_replays_original_receipt(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         command = _command()
         first = await dao.save_draft(command)
         second = await dao.save_draft(command)
 
         assert second == first
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 2
-        rows = await _command_rows(real_embedded_pg.url)
+        rows = await _command_rows(dao_embedded_url(real_embedded_pg.url))
         assert len(rows) == 1
 
     async def test_source_ref_order_round_trips_and_reorder_is_conflict(self, real_embedded_pg: ConnectionInfo) -> None:
         """资料卡非 ID 顺序写入后原序回读；同键仅换序声明为异输入（UX P03）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, "src-a")
         await _seed_asset(dao, "src-b")
@@ -316,39 +304,39 @@ class TestSaveDraft:
             await dao.save_draft(_command(payload=_payload(source_refs=tuple(reversed(chosen)))))
         _expect_error(excinfo, AgentErrorCode.INPUT_CONFLICT)
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 2
         assert [item["source_id"] for item in row.draft_payload["source_refs"]] == ["src-b", "src-a"]
 
     async def test_same_command_different_input_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_command(payload=_payload(text="研究三家公司")))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_draft(_command(payload=_payload(text="研究两家公司")))
         _expect_error(excinfo, AgentErrorCode.INPUT_CONFLICT)
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 2
         assert row.draft_payload["text"] == "研究三家公司"
 
     async def test_unknown_session_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_draft(_command(session_id="missing"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_other_user_scope_session_not_visible(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, user_scope="u2", session_id="s1")
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_draft(_command(user_scope=_USER))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_concurrent_same_expected_revision_single_winner(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
 
         results = await asyncio.gather(
@@ -362,12 +350,12 @@ class TestSaveDraft:
         assert len(errors) == 1
         assert errors[0].code is AgentErrorCode.REVISION_CONFLICT
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 2
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     async def test_cleared_draft_is_reliable_empty_draft(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.save_draft(_command(expected=1, command_id="cmd-1"))
         empty = _payload(
@@ -386,19 +374,19 @@ class TestSaveDraft:
         )
         receipt = await dao.save_draft(_command(expected=2, command_id="cmd-2", payload=empty))
         assert receipt.draft_revision == 3
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 3
         assert row.draft_payload == encode_draft_payload(empty)
 
     async def test_invalid_command_rejected_before_touching_rows(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_draft(_command(expected=0))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 1 and row.draft_payload is None
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
 
 class TestDraftSourceLinks:
@@ -418,13 +406,13 @@ class TestDraftSourceLinks:
         )
 
     async def test_links_written_for_current_draft_revision(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, "src-1")
         await _seed_asset(dao, "src-2")
         await dao.save_draft(_command(expected=1, command_id="cmd-1", payload=self._payload_with("src-1", "src-2")))
 
-        links = await _draft_links(real_embedded_pg.url)
+        links = await _draft_links(dao_embedded_url(real_embedded_pg.url))
         assert [(row.source_id, row.consumer_version) for row in links] == [("src-1", "2"), ("src-2", "2")]
         assert {row.consumer_kind for row in links} == {"draft"}
         assert {row.consumer_id for row in links} == {"s1"}
@@ -432,47 +420,47 @@ class TestDraftSourceLinks:
         assert {row.relation_kind for row in links} == {"draft_reference"}
 
     async def test_next_save_replaces_links_with_current_set(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, "src-1")
         await _seed_asset(dao, "src-2")
         await dao.save_draft(_command(expected=1, command_id="cmd-1", payload=self._payload_with("src-1")))
         await dao.save_draft(_command(expected=2, command_id="cmd-2", payload=self._payload_with("src-2")))
 
-        links = await _draft_links(real_embedded_pg.url)
+        links = await _draft_links(dao_embedded_url(real_embedded_pg.url))
         assert [(row.source_id, row.consumer_version) for row in links] == [("src-2", "3")]
 
     async def test_empty_draft_clears_links(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, "src-1")
         await dao.save_draft(_command(expected=1, command_id="cmd-1", payload=self._payload_with("src-1")))
         await dao.save_draft(_command(expected=2, command_id="cmd-2"))
-        assert await _draft_links(real_embedded_pg.url) == []
+        assert await _draft_links(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_unregistered_source_rejected_without_side_effects(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_draft(_command(expected=1, payload=self._payload_with("src-missing")))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 1 and row.draft_payload is None
-        assert await _command_rows(real_embedded_pg.url) == []
-        assert await _draft_links(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
+        assert await _draft_links(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_other_user_scope_source_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, "src-1", user_scope="u2")
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_draft(_command(expected=1, payload=self._payload_with("src-1")))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _draft_links(real_embedded_pg.url) == []
+        assert await _draft_links(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_source_digest_mismatch_rejected_without_side_effects(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _seed_asset(dao, "src-1")
         payload = _payload(
@@ -489,7 +477,7 @@ class TestDraftSourceLinks:
             await dao.save_draft(_command(expected=1, payload=payload))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.draft_revision == 1 and row.draft_payload is None
-        assert await _command_rows(real_embedded_pg.url) == []
-        assert await _draft_links(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
+        assert await _draft_links(dao_embedded_url(real_embedded_pg.url)) == []

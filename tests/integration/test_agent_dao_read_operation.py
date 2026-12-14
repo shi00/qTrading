@@ -17,14 +17,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import text
 
 from core.agent_types import (
     AgentErrorCode,
@@ -43,27 +40,16 @@ from data.persistence.models import (
     AgentRound,
     AgentSession,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _USER = "u-op"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -189,7 +175,7 @@ def _query(**overrides: object) -> OperationReadQuery:
 class TestReadOperationFacts:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_returns_metadata_effect_and_payload(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao, result_payload={"rows": [1, 2]})
 
@@ -211,7 +197,7 @@ class TestReadOperationFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_result_ref_body_is_paged(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         body = "回" * 3000
         await _seed_result_body(dao, "body-op", body)
@@ -230,7 +216,7 @@ class TestReadOperationFacts:
     async def test_not_dispatched_operation_reports_determinate_state(self, real_embedded_pg: ConnectionInfo) -> None:
         """未开始派发是确定态：报 ``not_dispatched``，与「已派发未终结」区分，不报错。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao, phase="prepared", effect_state="not_dispatched", io_state="not_started")
 
@@ -248,7 +234,7 @@ class TestReadOperationFacts:
     ) -> None:
         """N38：合规工具返回的小数落库后，原 operation ID 读回数字语义与结果状态。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao, result_payload={"ratio": 0.5, "nested": {"score": 1.25}, "rows": [1, 2]})
 
@@ -267,7 +253,7 @@ class TestReadOperationFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unknown_effect_returns_no_result(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao, phase="unknown", effect_state="unknown", io_state="unknown")
 
@@ -282,7 +268,7 @@ class TestReadOperationFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_failed_operation_reports_failure_not_empty_result(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(
             dao, phase="failed_confirmed", effect_state="not_dispatched", io_state="failed", error_code="TOOL_FAILED"
@@ -299,7 +285,7 @@ class TestReadOperationFacts:
 class TestReadOperationFailures:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_result_saved_without_return_is_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao)
 
@@ -311,7 +297,7 @@ class TestReadOperationFailures:
     async def test_cleaned_session_reports_result_cleaned_not_bad_row(self, real_embedded_pg: ConnectionInfo) -> None:
         """清理后结果缺失是预期态：按会话 ``cleaned_at`` 报 ``result_cleaned``，不当坏行。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao)
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
@@ -332,7 +318,7 @@ class TestReadOperationFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_scope_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao, result_payload={"ok": True})
 
@@ -348,7 +334,7 @@ class TestReadOperationFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unknown_operation_not_found(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -358,7 +344,7 @@ class TestReadOperationFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_payload_path_rejects_body_cursor(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao, result_payload={"rows": [1, 2]})
 
@@ -370,7 +356,7 @@ class TestReadOperationFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_cursor_from_other_operation_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         body = "回" * 3000
         await _seed_result_body(dao, "body-op", body)
@@ -388,7 +374,7 @@ class TestReadOperationFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_other_user_scope_not_found(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_operation(dao, result_payload={"ok": True})
 
@@ -399,7 +385,7 @@ class TestReadOperationFailures:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_corrupt_result_body_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_result_body(dao, "body-op", "返回正文", tamper=True)
         await _seed_operation(dao, result_ref="body-op")

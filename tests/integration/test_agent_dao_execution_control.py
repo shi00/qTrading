@@ -11,14 +11,12 @@ CAS 冲突显式报错、未知结案不改写成果元数据、排队撤回按�
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, select, text
+from sqlalchemy import insert, select
 
 from core.agent_types import (
     AgentErrorCode,
@@ -30,7 +28,8 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentCommand, AgentExecution, AgentResourceSlot, AgentRound, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -38,20 +37,8 @@ _USER = "u1"
 _SESSION = "s1"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -224,7 +211,7 @@ def _request(
 
 class TestExecutionControl:
     async def test_pause_only_stops_target_execution(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -248,7 +235,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_terminate_does_not_release_unverified_slot(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -277,7 +264,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_repeat_command_is_idempotent(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -295,7 +282,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_same_key_different_input_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -310,7 +297,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_stale_revision_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -324,7 +311,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_round_identity_mismatch_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -336,7 +323,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_close_unknown_keeps_goal_coverage(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1", goal_coverage="unknown")
@@ -354,7 +341,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_withdraw_queued_returns_slot(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution(dao, "e1", display_state="queued")
@@ -377,7 +364,7 @@ class TestExecutionControl:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_withdraw_dispatched_is_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -395,7 +382,7 @@ class TestExecutionControl:
         完成后终态投影正常覆盖 ``paused``，执行身份与轮次身份均不变（不被暂停吞掉）。
         """
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1")
@@ -436,7 +423,7 @@ class TestExecutionControl:
 
 class TestRetryCommand:
     async def test_retry_records_exact_scope(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1", display_state="failed")
@@ -469,7 +456,7 @@ class TestRetryCommand:
             await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_retry_rejected_for_closed_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await _seed_session(dao)
             await _seed_execution_with_round(dao, "e1", "r1", display_state="closed_unknown")
