@@ -37,7 +37,11 @@ from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
 
 from core.agent_types import AgentErrorCode, AgentServiceError, LeafQuestionSpec, Mode, stable_id
 from services.agent_service.builtin_read_tools import BuiltinReadScope
-from services.agent_service.capability_wiring import build_main_turn_capabilities, resolve_prompt_cache_settings
+from services.agent_service.capability_wiring import (
+    build_main_turn_capabilities,
+    resolve_leaf_tool_support,
+    resolve_prompt_cache_settings,
+)
 
 #: 主回合模型请求上限（对齐旧 ``ExecutionLoop`` 的 24 回合上限）。
 MAIN_TURN_MAX_REQUESTS: Final[int] = 24
@@ -157,6 +161,7 @@ def _build_agent(
     unattended: bool = False,
     base_capabilities: Sequence[Any] | None = None,
     extra_capabilities: Sequence[Any] | None = None,
+    tool_support: bool | None = None,
 ) -> Agent[Any, Any]:
     """按模式装配原生 Agent：讨论 = 只读工具 + AskUser；计划 = Planning + AskUser。
 
@@ -165,9 +170,22 @@ def _build_agent(
     原生 ``DenyUnanswered``：无人可答的提问/审批在输出阶段即被拒绝，不产出无人消费
     的 ``DeferredToolRequests``。当前生产 S04 夜间预测不经 Agent 主回合，待后续叶级/
     夜间 Agent 入口接入时启用。
+
+    ``tool_support`` 为冻结连接证据里的函数工具能力（``False`` 即显式不支持，
+    ``None``/``True`` 按支持处理，R21）：2.81.0 起 ``supports_tools=False`` 对任何
+    非空函数工具出站前直抛 ``ModelFeatureUnsupportedError(feature='function_tools')``
+    （BRK-02）。计划模式必须依赖函数工具（Planning），前置拒绝并引导换连接；讨论
+    模式降级为纯对话（不挂任何函数工具能力），用户照常讨论。
     """
 
     if request.mode is Mode.PLAN:
+        if tool_support is False:
+            raise AgentServiceError(
+                AgentErrorCode.CONFIG_UNAVAILABLE,
+                "plan mode requires a model supporting function tools, zero model dispatch: "
+                "switch to a tool-capable connection",
+                request.identity.execution_id,
+            )
         if plan_store is None:
             raise AgentServiceError(
                 AgentErrorCode.CONFIG_UNAVAILABLE,
@@ -184,6 +202,11 @@ def _build_agent(
         ]
         instructions = _PLAN_INSTRUCTIONS
         tools: Sequence[Any] = ()
+    elif tool_support is False:
+        # 讨论模式纯对话降级（BRK-02）：不挂只读工具 / AskUser / 记忆 / 历史召回。
+        capabilities = []
+        instructions = _DISCUSS_INSTRUCTIONS
+        tools = ()
     else:
         capabilities = [AskUser(answerer=None)]
         instructions = _DISCUSS_INSTRUCTIONS
@@ -192,9 +215,9 @@ def _build_agent(
     if base_capabilities:
         capabilities.extend(base_capabilities)
     # 组合根注入的内部能力（跨会话记忆/历史召回）；不新增外部取数或委派。
-    if extra_capabilities:
+    if extra_capabilities and tool_support is not False:
         capabilities.extend(extra_capabilities)
-    if unattended:
+    if unattended and tool_support is not False:
         # 原生拒答优先于提问：无人值守运行不阻塞、不留下悬空提问。
         capabilities.insert(0, DenyUnanswered())
     return Agent(
@@ -255,6 +278,7 @@ async def _invoke_agent(
     extra_capabilities: Sequence[Any] | None = None,
     on_event: StreamEventHandler | None = None,
     conversation_out: list[Conversation] | None = None,
+    tool_support: bool | None = None,
 ) -> Any:
     """受治理单次原生 Agent 运行：无研究工具、无委派，固定指令与输出。
 
@@ -270,6 +294,7 @@ async def _invoke_agent(
         unattended=unattended,
         base_capabilities=base_capabilities,
         extra_capabilities=extra_capabilities,
+        tool_support=tool_support,
     )
     run_kwargs: dict[str, Any] = {
         # 与旧 ExecutionLoop 的 LoopLimits 对齐：模型请求 24 次、工具调用 20 次后显式失败。
@@ -473,6 +498,12 @@ async def run_governed_turn(
         connection_id=effective_connection_id,
     )
     conversation_out: list[Conversation] = []
+    # BRK-02：冻结连接证据的函数工具能力（False 才降级/拒绝；未声明按支持处理）。
+    tool_support = resolve_leaf_tool_support(
+        route.snapshot,
+        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+        connection_id=effective_connection_id,
+    )
     try:
         invoke_kwargs: dict[str, Any] = {
             "request": request,
@@ -481,6 +512,7 @@ async def run_governed_turn(
             "unattended": unattended,
             "base_capabilities": base_capabilities,
             "deadline": deadline,
+            "tool_support": tool_support,
             # ERR-05：缓存开关由连接证据决定（默认开启，连接级显式关闭时为 {}）。
             "base_model_settings": resolve_prompt_cache_settings(
                 route.snapshot,

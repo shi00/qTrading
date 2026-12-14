@@ -877,6 +877,12 @@ def _authorized_connection_id(binding: LeafModelBinding) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _leaf_model_supports_tools(profile: Mapping[str, Any] | None) -> bool:
+    """冻结 Profile 是否显式声明函数工具能力（未声明按支持处理，与输出方式同源）。"""
+
+    return not (isinstance(profile, Mapping) and profile.get("supports_tools") is False)
+
+
 def _event_stream_handler(
     on_event: LeafEventHandler | None,
     *,
@@ -1286,11 +1292,23 @@ async def run_leaf_agent(
                 context.node.node_id,
             )
             return _failed(context, LEAF_TOOL_SETUP_FAILED)
-    mcp_tools = tool_runtime.build_tools() if tool_runtime is not None else ()
+    # BRK-02：2.81.0 起 ``supports_tools=False`` 对任何非空函数工具出站前直抛
+    # ``ModelFeatureUnsupportedError(feature='function_tools')``。显式勾选 MCP 服务
+    # 即需要函数工具，此处零外发失败并引导换连接；未勾选时按纯文本资料模式运行。
+    supports_tools = _leaf_model_supports_tools(binding.profile)
+    if not supports_tools and tool_runtime is not None:
+        logger.warning(
+            "[LeafAgent] function tools unsupported by model profile but MCP services selected, "
+            "zero outbound (execution=%s node=%s)",
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_MODEL_FEATURE_UNSUPPORTED)
+    mcp_tools = tool_runtime.build_tools() if (tool_runtime is not None and supports_tools) else ()
     # A-5c：MCP 工具 >12 时延迟加载超出部分；无频次遥测时按只读优先 + 名称确定性保留。
-    mcp_tools, deferred_loading = apply_deferred_tool_loading(mcp_tools)
+    mcp_tools, deferred_loading = apply_deferred_tool_loading(mcp_tools) if supports_tools else (mcp_tools, False)
     tools = mcp_tools
-    if builtin_read_provider is not None:
+    if supports_tools and builtin_read_provider is not None:
         # A-5a：受控只读资料/标的工具（只读注解；标的范围与 PIT 截止日由提供者逐调用强制）。
         tools = (*build_builtin_read_tools(builtin_read_provider, mode=Mode.EXECUTE), *tools)
     # 长上下文压缩与窗口守门：严格按 2.77.0 真实钩子序正交装配（S3）。
@@ -1318,32 +1336,34 @@ async def run_leaf_agent(
     if deferred_loading:
         # 延迟工具必须能被发现：中英混合检索函数替换默认 keywords_search。
         capabilities = (*capabilities, ToolSearch(strategy=zh_aware_tool_search))
-    if tool_runtime is not None:
+    if supports_tools and tool_runtime is not None:
         # 原生审批闭环：工具声明 requires_approval，模型回合产出审批请求后由
         # handler 逐调用等待人答；批准后 SDK 执行真实工具并经元数据交接。
         capabilities = (*capabilities, HandleDeferredToolCalls(tool_runtime.handle_deferred_tool_calls))
-    try:
-        # C1 叶内澄清：模型可向用户追问，答复经 deliver_answer → 原生 external event 唤醒。
-        capabilities = (*capabilities, build_leaf_ask_user(dao, binding))
-    except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError) as e:
-        code = LEAF_TIMEOUT_UNAVAILABLE if isinstance(e, LeafDeadlineUnavailableError) else LEAF_DEADLINE_EXHAUSTED
-        logger.warning(
-            "[LeafAgent] leaf deadline unavailable for ask_user (%s; execution=%s node=%s)",
-            code,
-            context.execution_id,
-            context.node.node_id,
-        )
-        return _failed(context, code)
+    if supports_tools:
+        try:
+            # C1 叶内澄清：模型可向用户追问，答复经 deliver_answer → 原生 external event 唤醒。
+            capabilities = (*capabilities, build_leaf_ask_user(dao, binding))
+        except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError) as e:
+            code = LEAF_TIMEOUT_UNAVAILABLE if isinstance(e, LeafDeadlineUnavailableError) else LEAF_DEADLINE_EXHAUSTED
+            logger.warning(
+                "[LeafAgent] leaf deadline unavailable for ask_user (%s; execution=%s node=%s)",
+                code,
+                context.execution_id,
+                context.node.node_id,
+            )
+            return _failed(context, code)
     # C7 三层防注入：工具参数审查 + 成果输出清理（可选深度复核，缺省关闭）。
     capabilities = (*capabilities, *build_leaf_guardrails(deep_review=deep_review))
     # C3 跨会话记忆与历史召回：能力按用户域隔离；服务未接线即不挂（不伪造）。
-    if memory_services is not None:
+    # BRK-02：这些能力都注册函数工具，``supports_tools=False`` 时整体不挂。
+    if supports_tools and memory_services is not None:
         capabilities = (*capabilities, *memory_services.capabilities(facts.user_scope))
-    if skill_session is not None:
+    if supports_tools and skill_session is not None:
         capabilities = (*capabilities, skill_session.capability)
     # C2 快慢模型会诊：仅在冻结绑定显式给出会诊连接时挂载（独立连接 + 独立 15 键
     # 资料上下文，执行器逐次原样 T-04 核权）；构建失败不挂载、不伪造第二个模型。
-    if binding.advisor is not None:
+    if supports_tools and binding.advisor is not None:
         try:
             from services.agent_service.advisor_wiring import build_advisor
             from services.agent_service.leaf_runtime import build_gateway_model

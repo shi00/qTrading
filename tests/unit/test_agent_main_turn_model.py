@@ -485,6 +485,50 @@ def test_unattended_agent_attaches_deny_unanswered() -> None:
     assert "DenyUnanswered" in _capability_names(unattended)
 
 
+def test_plan_mode_without_tool_support_zero_dispatch() -> None:
+    """BRK-02：计划模式依赖函数工具，冻结证据显式不支持时零派发拒绝。"""
+
+    from pydantic_ai.models.test import TestModel
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        _build_agent(
+            TestModel(),
+            request=_request(Mode.PLAN),
+            plan_store=_PlanStore(revision=1),  # type: ignore[arg-type]
+            read_tools=None,
+            tool_support=False,
+        )
+
+    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+
+def test_discuss_mode_without_tool_support_is_pure_conversation() -> None:
+    """BRK-02：讨论模式降级为纯对话，不挂只读工具 / AskUser / 记忆召回。"""
+
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai_harness.memory import Memory
+
+    from services.agent_service.main_turn_model import _build_agent
+
+    agent = _build_agent(
+        TestModel(),
+        request=_request(),
+        plan_store=None,
+        read_tools=None,
+        extra_capabilities=(Memory(),),
+        tool_support=False,
+    )
+
+    names = _capability_names(agent)
+    assert "AskUser" not in names
+    assert "Memory" not in names
+    toolset = getattr(agent, "_function_toolset", None)
+    assert toolset is not None
+    assert toolset.tools == {}
+
+
 def test_extra_capabilities_are_appended_to_mode_capabilities() -> None:
     from pydantic_ai.models.test import TestModel
     from pydantic_ai_harness.memory import Memory

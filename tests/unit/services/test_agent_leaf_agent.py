@@ -495,6 +495,53 @@ class TestRunLeafAgentSuccess:
 
         assert _fake_agent.instances[0].kwargs["output_type"] == build_leaf_output_type({"supports_tools": False})
 
+    async def test_unsupported_tool_calling_profile_runs_without_any_tool_capability(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """BRK-02：不支持函数工具时不挂任何工具能力，纯文本资料模式仍可产出成果。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(),
+            binding,
+            dao=_Dao(),
+            builtin_read_provider=cast(Any, object()),
+            memory_services=cast(Any, object()),
+        )
+
+        assert outcome.state == "complete"
+        instance = _fake_agent.instances[0]
+        assert instance.kwargs["tools"] == ()
+        names = [type(capability).__name__ for capability in instance.kwargs["capabilities"]]
+        assert "AskUser" not in names
+        assert "HandleDeferredToolCalls" not in names
+        assert "Skills" not in names
+        assert "ToolSearch" not in names
+        assert "FileUnderstanding" in names  # 读文件理解不注册函数工具，保留
+
+    async def test_unsupported_tool_calling_profile_with_mcp_selection_fails_zero_outbound(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """BRK-02：勾选了 MCP 服务但模型不支持函数工具 → 出站前失败并引导换连接。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+        runtime = _ToolRuntimeStub()
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(),
+            binding,
+            dao=_Dao(),
+            tool_runtime_factory=lambda scope: runtime,  # type: ignore[arg-type,return-value]
+        )
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_MODEL_FEATURE_UNSUPPORTED
+        assert _fake_agent.instances == []
+        assert runtime.build_calls == 0
+
     async def test_leaf_agent_limits_tool_concurrency(self, _fake_agent: type[_FakeAgent]) -> None:
         """T6：Agent 工具并发上限 4，防并行读库打满本地内置 PG 连接池。"""
 
