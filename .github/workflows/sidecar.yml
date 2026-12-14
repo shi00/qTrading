@@ -138,7 +138,7 @@ jobs:
           # upload-artifact path 相对 GITHUB_WORKSPACE，需补 working-directory 前缀。
           path: sidecars/qtrading-pg-sidecar/lcov.info
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   build-artifacts:
     name: Build release artifact (${{ matrix.os }}/${{ matrix.target }})
@@ -239,7 +239,7 @@ jobs:
             sidecars/qtrading-pg-sidecar/sidecar-manifest-${{ matrix.os }}.json
             sidecars/qtrading-pg-sidecar/sha256sums-${{ matrix.target }}.txt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   audit:
     name: Security audit (cargo audit)
