@@ -8,11 +8,13 @@
 import ast
 import contextlib
 import io
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import typing
 from pathlib import Path
 
 import pytest
@@ -30,6 +32,8 @@ from check_redlines import (  # noqa: E402 - sys.path 注入后导入
     _R24_SNAPSHOT_FIELDS,
     _R24_SNAPSHOT_TABLES,
     ScanInputError,
+    RedlineBaselineError,
+    RedlineHit,
     _base_class_names,
     _check_R16_in_tree,
     _check_R20_in_tree,
@@ -67,8 +71,48 @@ from check_redlines import (  # noqa: E402 - sys.path 注入后导入
     check_R4_text_fstring_sql,
     check_R_no_bare_ft_colors_in_ui,
     check_R_no_bare_font_size_in_ui,
+    load_baseline,
     main,
+    validate_baseline,
 )
+
+
+_BASELINE_RULES = ("R20", "R21", "R24")
+
+
+def _write_test_baseline(root: Path, entries_by_rule: dict[str, list[dict[str, object]]] | None = None) -> Path:
+    """在测试用 ROOT 下写入合规的存量基线（缺省三条规则均为空块）。"""
+    entries_by_rule = entries_by_rule or {}
+    rules: dict[str, object] = {}
+    for rule in _BASELINE_RULES:
+        entries = entries_by_rule.get(rule, [])
+        rules[rule] = {"count": sum(int(str(entry["count"])) for entry in entries), "entries": entries}
+    document = {
+        "schema_version": 1,
+        "description": "test baseline",
+        "updated_at": "2026-12-14T00:00:00Z",
+        "rules": rules,
+        "history": [],
+    }
+    path = root / "redlines-baseline.json"
+    path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _frozen_entry(rule: str, path: str, kind: str, detail: str, count: int = 1) -> dict[str, object]:
+    """构造与扫描器同一指纹算法的基线条目（行号不入指纹，故任意行号等价）。"""
+    return {
+        "fingerprint": RedlineHit(rule, path, 1, kind, detail).fingerprint,
+        "path": path,
+        "kind": kind,
+        "detail": detail,
+        "count": count,
+    }
+
+
+def _added_errors(errors: list[str], rule: str) -> list[str]:
+    """从阻断错误中挑出「新增命中」明细行（排除汇总行与豁免错误）。"""
+    return [err for err in errors if err.startswith(f"{rule} 新增:")]
 
 
 def _first_class_def(code: str) -> ast.ClassDef:
@@ -1244,89 +1288,171 @@ class TestR20IntegrationOnCurrentCodebase:
     """
 
     def test_check_R20_runs_clean_on_codebase(self):
-        """当前 strategies/ 在窄规则下无报警（误报率 0 基线契约）。"""
+        """当前 strategies/ 在窄规则下无命中（误报率 0 基线契约）。"""
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            check_R20()
+            errors = check_R20()
+        assert errors == [], "R20 当前代码库应无命中:\n  " + "\n  ".join(errors)
         assert "R20" not in buf.getvalue()
 
-    def test_check_R20_emits_warning_not_blocking(self, tmp_path, monkeypatch):
-        """扫描到违规时输出 warning 到 stderr 且不抛错（报告模式不阻断）。"""
+    def test_check_R20_new_fingerprint_blocks(self, tmp_path, monkeypatch):
+        """未登记在基线的命中必须阻断（新增即阻断），并给出可执行的修复提示。"""
         strategies_dir = tmp_path / "strategies"
         strategies_dir.mkdir()
         (strategies_dir / "bad_strategy.py").write_text(
             "import polars as pl\ndef f(lf):\n    return lf.filter(pl.col('north_money') > 500)\n",
             encoding="utf-8",
         )
+        _write_test_baseline(tmp_path)
         import check_redlines
 
         monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            check_redlines.check_R20()
-        out = buf.getvalue()
-        assert "R20" in out
-        assert "north_money" in out
+            errors = check_redlines.check_R20()
+        detail_errors = _added_errors(errors, "R20")
+        assert len(detail_errors) == 1, errors
+        assert "north_money" in detail_errors[0]
+        assert any("新增 1 处未冻结命中" in err for err in errors), errors
+        assert "[FROZEN]" not in buf.getvalue()
 
-    def test_check_R20_missing_dir_returns_silently(self, tmp_path, monkeypatch):
-        """strategies/ 目录不存在时静默返回 0（不抛错、无 warning）。"""
+    def test_check_R20_frozen_entry_not_blocking(self, tmp_path, monkeypatch):
+        """基线内命中以 [FROZEN] 输出且不阻断（存量误报不阻塞 PR）。"""
+        strategies_dir = tmp_path / "strategies"
+        strategies_dir.mkdir()
+        (strategies_dir / "bad_strategy.py").write_text(
+            "import polars as pl\ndef f(lf):\n    return lf.filter(pl.col('north_money') > 500)\n",
+            encoding="utf-8",
+        )
+        _write_test_baseline(
+            tmp_path,
+            {
+                "R20": [
+                    _frozen_entry(
+                        "R20",
+                        "strategies/bad_strategy.py",
+                        "unit_compare",
+                        "列 'north_money' 与裸数值 500 比较（未显式单位换算）",
+                    )
+                ]
+            },
+        )
         import check_redlines
 
         monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
-        assert check_redlines.check_R20() == 0
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            errors = check_redlines.check_R20()
+        assert errors == []
+        out = buf.getvalue()
+        assert "[FROZEN] R20" in out
+        assert "north_money" in out
+
+    def test_check_R20_vanished_entry_hints_prune(self, tmp_path, monkeypatch):
+        """基线内命中已消失时提示可收缩（默认不阻断）。"""
+        strategies_dir = tmp_path / "strategies"
+        strategies_dir.mkdir()
+        (strategies_dir / "ok_strategy.py").write_text("def f(lf):\n    return lf\n", encoding="utf-8")
+        _write_test_baseline(
+            tmp_path,
+            {
+                "R20": [
+                    _frozen_entry("R20", "strategies/bad_strategy.py", "unit_compare", "列 'amount' 与裸数值 1 比较")
+                ]
+            },
+        )
+        import check_redlines
+
+        monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            errors = check_redlines.check_R20()
+        assert errors == []
+        assert "--prune-baseline" in buf.getvalue()
+
+    def test_check_R20_missing_dir_returns_silently(self, tmp_path, monkeypatch):
+        """strategies/ 目录不存在时返回空阻断列表（不抛错、无输出）。"""
+        import check_redlines
+
+        _write_test_baseline(tmp_path)
+        monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
+        assert check_redlines.check_R20() == []
+
+    def test_check_R20_missing_baseline_fails_closed(self, tmp_path, monkeypatch):
+        """基线缺失必须失败关闭（不得静默当作「全部放行」）。"""
+        import check_redlines
+
+        monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            check_redlines.check_R20()
+        assert "不可读" in str(excinfo.value)
 
 
 # ============================================================================
-# R21 报告模式测试（H2：启用原型 MissingMaskingVisitor 的检出/误报边界与不阻断语义）
+# R21 测试（H2：启用原型 MissingMaskingVisitor 的检出/误报边界；M5-1：存量冻结 + 新增阻断）
 # ============================================================================
 
 
-def _run_r21_on_files(tmp_path, monkeypatch, files: dict[str, str]) -> tuple[int, str]:
-    """在临时 ROOT 下写入文件并运行 check_R21，返回 (warning 条数, stderr 文本)。"""
+def _run_r21_on_files(
+    tmp_path,
+    monkeypatch,
+    files: dict[str, str],
+    *,
+    entries: list[dict[str, object]] | None = None,
+) -> tuple[list[str], str]:
+    """在临时 ROOT 下写入文件并运行 check_R21，返回 (阻断错误, stderr 文本)。
+
+    默认写入空基线（无冻结条目），即所有命中都按「新增」判定。
+    """
     import check_redlines
 
     for rel, src in files.items():
         p = tmp_path / rel
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(src, encoding="utf-8")
+    _write_test_baseline(tmp_path, {"R21": entries} if entries else None)
     monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
-        count = check_redlines.check_R21()
-    return count, buf.getvalue()
+        errors = check_redlines.check_R21()
+    return errors, buf.getvalue()
 
 
 class TestR21PureDetection:
-    """R21 报告模式检出与误报抑制边界（判定逻辑复用原型 MissingMaskingVisitor）。"""
+    """R21 检出与误报抑制边界（判定逻辑复用原型 MissingMaskingVisitor）。"""
 
     def test_masking_assign_confidence_hit(self, tmp_path, monkeypatch):
-        """confidence 填 50（Subscript 目标）应命中 R21。"""
+        """confidence 填 50（Subscript 目标）应命中 R21（未冻结 → 阻断）。"""
         src = "def f(row):\n    row['confidence'] = 50\n"
-        count, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
-        assert count == 1, out
-        assert "R21 缺失值伪装" in out
-        assert "confidence" in out
+        errors, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
+        detail_errors = _added_errors(errors, "R21")
+        assert len(detail_errors) == 1, errors
+        assert "R21 缺失值伪装" not in out  # 新增走阻断错误，不再以 warning 形式放行
+        assert "confidence" in detail_errors[0]
 
     def test_masking_assign_score_zero_hit(self, tmp_path, monkeypatch):
         """ai_score 填 0（Name 目标）应命中 R21。"""
         src = "def f():\n    ai_score = 0\n"
-        count, out = _run_r21_on_files(tmp_path, monkeypatch, {"services/fake_job.py": src})
-        assert count == 1, out
-        assert "ai_score" in out
+        errors, out = _run_r21_on_files(tmp_path, monkeypatch, {"services/fake_job.py": src})
+        detail_errors = _added_errors(errors, "R21")
+        assert len(detail_errors) == 1, (errors, out)
+        assert "ai_score" in detail_errors[0]
 
     def test_masking_ternary_else_hit(self, tmp_path, monkeypatch):
         """三元表达式 else 分支填 0（缺失即 0 分）应命中 R21。"""
         src = "def f(res):\n    score = int(res['score']) if res else 0\n"
-        count, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
-        assert count == 1, out
-        assert "score" in out
+        errors, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
+        detail_errors = _added_errors(errors, "R21")
+        assert len(detail_errors) == 1, (errors, out)
+        assert "score" in detail_errors[0]
 
     def test_masking_fillna_lowconf_hit(self, tmp_path, monkeypatch):
         """fillna(0) 应命中 R21 低置信档（须人工复核）。"""
         src = "def f(df):\n    return df['score'].fillna(0)\n"
-        count, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
-        assert count == 1, out
-        assert "fillna" in out
+        errors, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
+        detail_errors = _added_errors(errors, "R21")
+        assert len(detail_errors) == 1, (errors, out)
+        assert "fillna" in detail_errors[0]
 
     def test_none_sentinel_not_flagged(self, tmp_path, monkeypatch):
         """缺失用 None 表示（正确姿势）不应命中。"""
@@ -1337,48 +1463,88 @@ class TestR21PureDetection:
             "    score = res.get('score')\n"
             "    return score\n"
         )
-        count, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
-        assert count == 0, out
+        errors, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
+        assert errors == [], (errors, out)
 
     def test_score_zero_comparison_not_flagged(self, tmp_path, monkeypatch):
         """合法的 score == 0 语义比较（模型明确否决）不是伪装赋值，不应命中。"""
         src = "def f(row):\n    if row['score'] == 0:\n        return 'rejected'\n    return 'analyzed'\n"
-        count, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
-        assert count == 0, out
+        errors, out = _run_r21_on_files(tmp_path, monkeypatch, {"strategies/fake_ai.py": src})
+        assert errors == [], (errors, out)
 
     def test_non_sentinel_field_not_flagged(self, tmp_path, monkeypatch):
         """非业务语义字段（非 score/ai_score/confidence）填 0 不受 R21 约束。"""
         src = "def f(row):\n    row['retry_count'] = 0\n"
-        count, out = _run_r21_on_files(tmp_path, monkeypatch, {"services/fake_job.py": src})
-        assert count == 0, out
+        errors, out = _run_r21_on_files(tmp_path, monkeypatch, {"services/fake_job.py": src})
+        assert errors == [], (errors, out)
 
 
 class TestR21IntegrationOnCurrentCodebase:
-    """R21 报告模式集成测试：当前代码库基线、目录缺失与不阻断语义。"""
+    """R21 集成测试：当前代码库基线、目录缺失与冻结语义。"""
 
     def test_check_R21_runs_clean_on_codebase(self):
-        """当前 services/ 与 strategies/ 在 R21 判定下无报警（AI-01/AI-02 已修为 None 表示）。"""
+        """当前 services/ 与 strategies/ 在 R21 判定下无命中（AI-01/AI-02 已修为 None 表示）。"""
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            check_R21()
+            errors = check_R21()
+        assert errors == [], "R21 当前代码库应无命中:\n  " + "\n  ".join(errors)
         assert "R21 缺失值伪装" not in buf.getvalue()
 
     def test_check_R21_missing_dir_returns_silently(self, tmp_path, monkeypatch):
-        """services/ 与 strategies/ 均不存在时静默返回 0（不抛错、无 warning）。"""
+        """services/ 与 strategies/ 均不存在时返回空阻断列表（不抛错、无输出）。"""
         import check_redlines
 
+        _write_test_baseline(tmp_path)
         monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
-        assert check_redlines.check_R21() == 0
+        assert check_redlines.check_R21() == []
 
-    def test_check_R21_warning_not_blocking(self, tmp_path, monkeypatch):
-        """命中时仅输出 warning 到 stderr、不抛错（报告模式不阻断退出码）。"""
-        count, out = _run_r21_on_files(
+    def test_check_R21_new_hit_blocks(self, tmp_path, monkeypatch):
+        """未冻结的伪装赋值必须阻断（冻结存量不等于放行新增）。"""
+        errors, _out = _run_r21_on_files(
             tmp_path,
             monkeypatch,
             {"strategies/fake_ai.py": "def f(row):\n    row['confidence'] = 50\n"},
         )
-        assert count == 1
-        assert "报告模式" in out and "confidence" in out
+        assert any("新增 1 处未冻结命中" in err for err in errors), errors
+
+    def test_check_R21_frozen_hit_not_blocking(self, tmp_path, monkeypatch):
+        """已冻结的伪装赋值不阻断，但以 [FROZEN] 明示「存量仍须整改」。"""
+        src = "def f(row):\n    row['confidence'] = 50\n"
+        errors, out = _run_r21_on_files(
+            tmp_path,
+            monkeypatch,
+            {"strategies/fake_ai.py": src},
+            entries=[
+                _frozen_entry(
+                    "R21",
+                    "strategies/fake_ai.py",
+                    "masking_assign",
+                    "字段 confidence 被填充常量 50 [AI-02]",
+                )
+            ],
+        )
+        assert errors == [], (errors, out)
+        assert "[FROZEN] R21" in out
+        assert "存量仍须按红线整改" in out
+
+    def test_check_R21_repeated_shape_blocks(self, tmp_path, monkeypatch):
+        """同文件同形态重复出现（计数增加）即算新增，仍须阻断。"""
+        src = "def f(row):\n    row['confidence'] = 50\n    row['confidence'] = 50\n"
+        errors, _out = _run_r21_on_files(
+            tmp_path,
+            monkeypatch,
+            {"strategies/fake_ai.py": src},
+            entries=[
+                _frozen_entry(
+                    "R21",
+                    "strategies/fake_ai.py",
+                    "masking_assign",
+                    "字段 confidence 被填充常量 50 [AI-02]",
+                )
+            ],
+        )
+        detail_errors = _added_errors(errors, "R21")
+        assert len(detail_errors) == 1, errors
 
 
 class TestR22:
@@ -1564,28 +1730,353 @@ class TestR24PureFunction:
 
 
 class TestR24IntegrationOnCurrentCodebase:
-    """R24 集成测试：报告模式机制验证（warning 输出 stderr、不阻断 exit code）。
+    """R24 集成测试：存量冻结语义（[FROZEN] 输出、不阻断 exit code）。
 
-    test_check_R24_emits_baseline_not_blocking 为基线契约：当前 strategies/ 存在已知
-    「当前快照」维度引用（同日截面/prompt 上下文用途，非跨期前视），故按报告模式输出
-    warning 但**不阻断退出码**；基线命中数与 ruleset-changelog.md「R24 报告模式升级期限」
-    登记一致，供首次达标评估（2026-12-31 前）对比误报率。
+    当前 strategies/ 存在已知「当前快照」维度引用（同日截面/prompt 上下文用途，非跨期前视），
+    已登记在 redlines-baseline.json：以 ``[FROZEN]`` 输出但**不阻断退出码**；基线条数与
+    ruleset-changelog.md「R24 报告模式升级期限」登记一致，供整改与收缩对比。
     """
 
-    def test_check_R24_emits_baseline_not_blocking(self, full_repo_main):
-        """当前 strategies/ 基线：输出 R24 warning 且 main() 仍返回 0（报告模式不阻断）。"""
+    def test_check_R24_frozen_baseline_not_blocking(self, full_repo_main):
+        """当前 strategies/ 基线：输出 [FROZEN] R24 且 main() 仍返回 0。"""
         exit_code, stderr = full_repo_main
-        assert exit_code == 0, "R24 报告模式不得阻断退出码"
-        assert "R24" in stderr, (
-            "R24 报告模式应输出 warning 基线（strategies/ 存在快照维度引用 industry_sw_l2 / sw_industry）"
+        assert exit_code == 0, "R24 存量冻结不得阻断退出码"
+        assert "[FROZEN] R24" in stderr, (
+            "应输出 [FROZEN] R24 存量命中（strategies/ 存在快照维度引用 industry_sw_l2 / sw_industry）"
         )
 
-    def test_check_R24_missing_dir_returns_silently(self, tmp_path, monkeypatch):
-        """strategies/ 目录不存在时静默返回 0（不抛错、无 warning）。"""
+    def test_check_R24_new_hit_blocks(self, tmp_path, monkeypatch):
+        """基线外的「当前快照」引用必须阻断（新增前视偏差从第一个 PR 起被拦）。"""
+        strategies_dir = tmp_path / "strategies"
+        strategies_dir.mkdir()
+        (strategies_dir / "new_strategy.py").write_text(
+            "def f(df):\n    return df.groupby('industry_sw_l2')\n", encoding="utf-8"
+        )
+        _write_test_baseline(tmp_path)
         import check_redlines
 
         monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
-        assert check_redlines.check_R24() == 0
+        errors = check_redlines.check_R24()
+        detail_errors = _added_errors(errors, "R24")
+        assert len(detail_errors) == 1, errors
+        assert "industry_sw_l2" in detail_errors[0]
+
+    def test_check_R24_missing_dir_returns_silently(self, tmp_path, monkeypatch):
+        """strategies/ 目录不存在时返回空阻断列表（不抛错、无输出）。"""
+        import check_redlines
+
+        _write_test_baseline(tmp_path)
+        monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
+        assert check_redlines.check_R24() == []
+
+
+# ============================================================================
+# 存量基线（redlines-baseline.json）：行内豁免、schema 失败关闭、写入与收缩
+# ============================================================================
+
+
+def _run_r20_on_source(tmp_path, monkeypatch, source: str) -> list[str]:
+    """在临时 ROOT 的 strategies/ 下写入单文件并运行 check_R20（空基线）。"""
+    import check_redlines
+
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(exist_ok=True)
+    (strategies_dir / "sample.py").write_text(source, encoding="utf-8")
+    _write_test_baseline(tmp_path)
+    monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
+    return check_redlines.check_R20()
+
+
+class TestNoqaExemption:
+    """`# noqa: <规则> <reason>`：reason 必填、同行/上一行容忍、字符串与注释掉的写法不得绕过。"""
+
+    _SOURCE = "import polars as pl\ndef f(lf):\n    return lf.filter(pl.col('north_money') > 500)"
+
+    def test_trailing_noqa_with_reason_exempts(self, tmp_path, monkeypatch):
+        src = self._SOURCE + "  # noqa: R20 阈值与列单位同源，已按百万口径核对\n"
+        assert _run_r20_on_source(tmp_path, monkeypatch, src) == []
+
+    def test_previous_standalone_comment_exempts(self, tmp_path, monkeypatch):
+        src = self._SOURCE.replace(
+            "    return lf.filter(",
+            "    # noqa: R20 阈值与列单位同源，已按百万口径核对\n    return lf.filter(",
+        )
+        assert _run_r20_on_source(tmp_path, monkeypatch, src) == []
+
+    def test_missing_reason_is_violation(self, tmp_path, monkeypatch):
+        src = self._SOURCE + "  # noqa: R20\n"
+        errors = _run_r20_on_source(tmp_path, monkeypatch, src)
+        assert any("缺少 reason" in err for err in errors), errors
+
+    def test_previous_trailing_comment_does_not_exempt(self, tmp_path, monkeypatch):
+        """上一行是代码行尾注释时，不构成本行豁免依据。"""
+        src = (
+            "import polars as pl\n"
+            "def f(lf):\n"
+            "    keep = True  # noqa: R20 理由写在上一行行尾\n"
+            "    return lf.filter(pl.col('north_money') > 500)\n"
+        )
+        assert _added_errors(_run_r20_on_source(tmp_path, monkeypatch, src), "R20")
+
+    def test_noqa_inside_string_does_not_exempt(self, tmp_path, monkeypatch):
+        src = self._SOURCE.replace(
+            "> 500)",
+            "> 500, note='# noqa: R20 字符串里的假豁免')",
+        )
+        assert _added_errors(_run_r20_on_source(tmp_path, monkeypatch, src), "R20")
+
+    def test_commented_out_noqa_does_not_exempt(self, tmp_path, monkeypatch):
+        src = self._SOURCE + "  # # noqa: R20 被注释掉的豁免\n"
+        assert _added_errors(_run_r20_on_source(tmp_path, monkeypatch, src), "R20")
+
+    def test_noqa_for_other_rule_does_not_exempt(self, tmp_path, monkeypatch):
+        src = self._SOURCE + "  # noqa: R21 只豁免 R21\n"
+        assert _added_errors(_run_r20_on_source(tmp_path, monkeypatch, src), "R20")
+
+
+class TestBaselineSchemaFailClosed:
+    """基线缺失/损坏/schema 不合规必须失败关闭（不得静默放行或全量阻断）。"""
+
+    def _payload(self, **overrides: object) -> dict[str, typing.Any]:
+        document: dict[str, typing.Any] = {
+            "schema_version": 1,
+            "description": "test",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": {rule: {"count": 0, "entries": []} for rule in _BASELINE_RULES},
+            "history": [],
+        }
+        document.update(overrides)
+        return document
+
+    def test_missing_file_raises(self, tmp_path):
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            load_baseline(tmp_path / "redlines-baseline.json")
+        assert "存量基线不可读" in str(excinfo.value)
+
+    def test_broken_json_raises(self, tmp_path):
+        path = tmp_path / "redlines-baseline.json"
+        path.write_text("{not json", encoding="utf-8")
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            load_baseline(path)
+        assert "不是合法 JSON" in str(excinfo.value)
+
+    def test_wrong_schema_version_raises(self, tmp_path):
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(self._payload(schema_version=2))
+        assert "schema_version" in str(excinfo.value)
+
+    def test_unknown_rule_block_raises(self):
+        document = self._payload()
+        document["rules"]["R25"] = {"count": 0, "entries": []}
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "未登记规则" in str(excinfo.value)
+
+    def test_missing_rule_block_raises(self):
+        document = self._payload()
+        del document["rules"]["R21"]
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "缺失规则块" in str(excinfo.value)
+
+    def test_absolute_path_raises(self):
+        document = self._payload()
+        document["rules"]["R20"] = {
+            "count": 1,
+            "entries": [_frozen_entry("R20", "strategies/a.py", "unit_compare", "d")],
+        }
+        document["rules"]["R20"]["entries"][0]["path"] = "C:/abs/a.py"
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "相对 POSIX 路径" in str(excinfo.value)
+
+    def test_backslash_path_raises(self):
+        document = self._payload()
+        document["rules"]["R20"] = {
+            "count": 1,
+            "entries": [_frozen_entry("R20", "strategies/a.py", "unit_compare", "d")],
+        }
+        document["rules"]["R20"]["entries"][0]["path"] = "strategies\\a.py"
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "反斜杠" in str(excinfo.value)
+
+    def test_duplicate_fingerprint_raises(self):
+        entry = _frozen_entry("R20", "strategies/a.py", "unit_compare", "d")
+        document = self._payload()
+        document["rules"]["R20"] = {"count": 2, "entries": [entry, dict(entry)]}
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "指纹重复" in str(excinfo.value)
+
+    def test_count_mismatch_raises(self):
+        document = self._payload()
+        document["rules"]["R20"] = {
+            "count": 5,
+            "entries": [_frozen_entry("R20", "strategies/a.py", "unit_compare", "d")],
+        }
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "count" in str(excinfo.value)
+
+    def test_grow_history_without_reason_raises(self):
+        document = self._payload(history=[{"kind": "grow", "at": "2026-12-14T00:00:00Z"}])
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "reason" in str(excinfo.value)
+
+    def test_main_gate_returns_2_when_baseline_missing(self, tmp_path, monkeypatch):
+        """门禁模式下基线缺失 → exit 2（fail-closed，且不输出 PASS）。"""
+        import check_redlines as module
+
+        data_dir = tmp_path / "data"
+        (data_dir / "persistence").mkdir(parents=True)
+        (data_dir / "persistence" / "models.py").write_text("", encoding="utf-8")
+        (data_dir / "data_dictionary.py").write_text("TABLE_DEFINITIONS = {}\n", encoding="utf-8")
+        (data_dir / "cache").mkdir()
+        (data_dir / "cache" / "cache_manager.py").write_text("", encoding="utf-8")
+        (data_dir / "constants.py").write_text("WATERMARK_KEY_PREFIXES = ('sync_attempted_upto',)\n", encoding="utf-8")
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            assert module.main() == 2
+        assert "存量基线" in err.getvalue()
+        assert "[PASS]" not in out.getvalue()
+
+
+class TestBaselineWriteAndPrune:
+    """写入 / 收缩入口：默认只允许收缩，扩增须 --allow-growth --reason。"""
+
+    def _repo_with_hit(self, tmp_path: Path) -> Path:
+        strategies_dir = tmp_path / "strategies"
+        strategies_dir.mkdir()
+        (strategies_dir / "bad_strategy.py").write_text(
+            "import polars as pl\ndef f(lf):\n    return lf.filter(pl.col('north_money') > 500)\n",
+            encoding="utf-8",
+        )
+        return tmp_path / "redlines-baseline.json"
+
+    def test_write_baseline_bootstraps(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo_with_hit(tmp_path)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        assert module.main(["--write-baseline", "--baseline", str(target), "--now", "2026-12-14T00:00:00Z"]) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["rules"]["R20"]["count"] == 1
+        assert document["history"][-1]["kind"] == "bootstrap"
+
+    def test_write_baseline_refuses_growth(self, tmp_path, monkeypatch):
+        """已存在基线且出现新命中时拒绝写入（防止把新增违规洗白为存量）。"""
+        import check_redlines as module
+
+        target = self._repo_with_hit(tmp_path)
+        _write_test_baseline(tmp_path)
+        before = target.read_text(encoding="utf-8")
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--write-baseline", "--baseline", str(target)]) == 1
+        assert "扩增项" in err.getvalue()
+        assert target.read_text(encoding="utf-8") == before
+
+    def test_write_baseline_allows_growth_with_reason(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo_with_hit(tmp_path)
+        _write_test_baseline(tmp_path)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        code = module.main(
+            ["--write-baseline", "--allow-growth", "--reason", "人工确认的合法例外", "--baseline", str(target)]
+        )
+        assert code == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["history"][-1]["kind"] == "grow"
+        assert document["history"][-1]["reason"] == "人工确认的合法例外"
+        assert document["rules"]["R20"]["count"] == 1
+
+    def test_prune_baseline_drops_vanished_entries(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo_with_hit(tmp_path)
+        _write_test_baseline(
+            tmp_path,
+            {
+                "R24": [
+                    _frozen_entry("R24", "strategies/gone.py", "snapshot_field", "引用当前快照行业维度 'sw_industry'")
+                ]
+            },
+        )
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        assert module.main(["--prune-baseline", "--baseline", str(target)]) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["rules"]["R24"]["count"] == 0
+        assert document["rules"]["R20"]["count"] == 0  # 新增命中不因收缩被写入
+        assert document["history"][-1]["kind"] == "shrink"
+
+    def test_prune_baseline_requires_existing_file(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--prune-baseline", "--baseline", str(tmp_path / "redlines-baseline.json")]) == 1
+        assert "--prune-baseline 需要已存在的基线文件" in err.getvalue()
+
+    def test_allow_growth_requires_write_mode(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        assert module.main(["--allow-growth"]) == 2
+
+
+class TestScanCacheStillEffective:
+    """新逻辑必须复用 ScanContext 运行级缓存（不得让同一文件被重复解析/tokenize）。"""
+
+    def test_same_file_parsed_once_across_frozen_rules(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        strategies_dir = tmp_path / "strategies"
+        strategies_dir.mkdir()
+        (strategies_dir / "shared.py").write_text(
+            "def f(df):\n    return df.groupby('industry_sw_l2')\n", encoding="utf-8"
+        )
+        _write_test_baseline(tmp_path)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        parsed: list[str] = []
+        real_parse = module.ast.parse
+
+        def counting_parse(source, *args, **kwargs):
+            filename = str(kwargs.get("filename", ""))
+            if filename.endswith("shared.py"):
+                parsed.append(filename)
+            return real_parse(source, *args, **kwargs)
+
+        monkeypatch.setattr(module.ast, "parse", counting_parse)
+        with module._scan_context():
+            module.check_R20()
+            module.check_R24()
+        assert len(parsed) == 1, f"同一文件在多条规则间应只解析一次，实际 {len(parsed)} 次"
+
+    def test_comment_map_cached_within_scan_context(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = tmp_path / "a.py"
+        target.write_text("x = 1  # noqa: R20 理由\n", encoding="utf-8")
+        tokenized: list[int] = []
+        real_generate = module.tokenize.generate_tokens
+
+        def counting_generate(readline):
+            tokenized.append(1)
+            return real_generate(readline)
+
+        monkeypatch.setattr(module.tokenize, "generate_tokens", counting_generate)
+        with module._scan_context():
+            first = module._comment_map(target)
+            second = module._comment_map(target)
+        assert first is second
+        assert len(tokenized) == 1
 
 
 # ============================================================================
@@ -1867,6 +2358,8 @@ class TestGBKEncodingCompatibility:
         (data_dir / "cache").mkdir()
         (data_dir / "cache" / "cache_manager.py").write_text("", encoding="utf-8")
         (data_dir / "constants.py").write_text('WATERMARK_KEY_PREFIXES = ("checkpoint:",)\n', encoding="utf-8")
+        # 存量基线为必读输入（缺失即 exit 2，fail-closed）：最小仓库同样需要一份合法基线
+        _write_test_baseline(tmp_path)
 
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "gbk"
