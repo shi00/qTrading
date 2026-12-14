@@ -343,4 +343,4 @@ def test_coverage_report_path_joins_run_working_directory_to_upload_path(workflo
     assert upload_paths == [str(PurePosixPath(working_directory) / output_path)]
     assert upload["with"]["if-no-files-found"] == "error", "报告缺失必须使上传校验失败"
     assert upload["with"]["name"] == "rust-coverage-lcov"
-    assert upload["with"]["retention-days"] == 14
+    assert upload["with"]["retention-days"] == 7
