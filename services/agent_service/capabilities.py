@@ -34,11 +34,19 @@ from pydantic_ai.messages import (
     CompactionPart,
     DataCapabilityPart,
     ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryFeedbackPart,
+    RetryPromptPart,
+    SystemPromptPart,
     TextContent,
+    TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
-from pydantic_ai.models import Model, ModelRequestContext
+from pydantic_ai.models import Model, ModelRequestContext, sendable_request_parts
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import SummarizingCompaction
@@ -606,6 +614,162 @@ def _redact_binary_parts(value: Any, depth: int = 0) -> Any:
     return value
 
 
+def _project_tool_result_text(content: Any) -> str | None:
+    """工具结果内容 → 文本（与出站桥同口径）；无法序列化返回 ``None``（回退全文估算）。"""
+
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    try:
+        return json.dumps(content, ensure_ascii=False, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        return None
+
+
+def _project_user_content_text(content: Any) -> str | None:
+    """``UserPromptPart.content`` → 文本（按出现顺序 ``\\n`` 合并）；未知分型返回 ``None``。"""
+
+    if isinstance(content, str):
+        return content
+    if isinstance(content, Sequence) and not isinstance(content, (str, bytes, bytearray)):
+        texts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                texts.append(item)
+            elif isinstance(item, TextContent):
+                texts.append(item.content)
+            elif isinstance(item, BinaryContent):
+                # 二进制已由 _redact_binary_parts 置空文本；此处兜底不把 base64 计入文本。
+                texts.append("")
+            else:
+                return None
+        return "\n".join(texts)
+    return None
+
+
+def _project_openai_chat_payload(
+    messages: Sequence[ModelMessage],
+    parameters: Any,
+) -> tuple[list[dict[str, object]], list[dict[str, object]]] | None:
+    """待发载荷 → 最小 OpenAI chat ``messages`` / ``tools``（R2-04）。
+
+    只保留真正发给供应商的字段，口径与出站桥 ``build_chat_turn_request`` 一致：
+    ``SystemPromptPart`` 进 system、``ThinkingPart`` 不进公开桥（设计 §10.1）、
+    ``ToolCallPart`` 进 ``tool_calls``；``part_kind`` / ``timestamp`` / ``usage`` /
+    ``model_name`` / ``provider_name`` / ``provider_response_id`` / ``finish_reason``
+    等框架元数据一律不投影（它们永不发给 LLM，计入即系统性高估输入 token）。
+
+    任一 part 或内容分型无法忠实投影时返回 ``None``：调用方必须回退全文序列化
+    估算。低估会放行超窗请求（比高估危险），因此宁可不精确也不漏算。
+    """
+
+    instruction_texts: list[str] = [
+        part.content for part in (getattr(parameters, "instruction_parts", None) or ()) if part.content
+    ]
+    chat_messages: list[dict[str, object]] = []
+    for message in messages:
+        if isinstance(message, ModelRequest):
+            for part in message.parts:
+                if isinstance(part, SystemPromptPart):
+                    if part.content:
+                        instruction_texts.append(part.content)
+                elif isinstance(part, UserPromptPart):
+                    text = _project_user_content_text(part.content)
+                    if text is None:
+                        return None
+                    chat_messages.append({"role": "user", "content": text})
+                elif isinstance(part, (ToolReturnPart, RetryPromptPart)):
+                    text = _project_tool_result_text(part.content)
+                    if text is None:
+                        return None
+                    if part.tool_call_id:
+                        chat_messages.append({"role": "tool", "tool_call_id": part.tool_call_id, "content": text})
+                    else:
+                        # 无 tool_call_id 的重试反馈按用户文本发送（出站桥同口径）。
+                        chat_messages.append({"role": "user", "content": text})
+                elif isinstance(part, RetryFeedbackPart):
+                    text = _project_tool_result_text(part.content)
+                    if text is None:
+                        return None
+                    chat_messages.append({"role": "user", "content": text})
+                elif isinstance(part, CompactionPart):
+                    if part.provider_name is not None or part.provider_details is not None:
+                        return None
+                    if not isinstance(part.content, str) or not part.content:
+                        return None
+                    # 与出站桥同口径：经框架公开 sendable_request_parts 渲染来源标签，
+                    # 不手写包装（漏掉框架标签即低估该段文本）。
+                    rendered = sendable_request_parts([part])
+                    if len(rendered) != 1 or not isinstance(rendered[0], UserPromptPart):
+                        return None
+                    text = _project_user_content_text(rendered[0].content)
+                    if text is None:
+                        return None
+                    chat_messages.append({"role": "user", "content": text})
+                else:
+                    return None
+        elif isinstance(message, ModelResponse):
+            texts: list[str] = []
+            tool_calls: list[dict[str, object]] = []
+            for part in message.parts:
+                if isinstance(part, ThinkingPart):
+                    continue
+                if isinstance(part, TextPart):
+                    texts.append(part.content)
+                elif isinstance(part, ToolCallPart):
+                    if not part.tool_call_id:
+                        return None
+                    arguments = part.args
+                    if not isinstance(arguments, str):
+                        try:
+                            arguments = json.dumps(
+                                {} if arguments is None else arguments, ensure_ascii=False, sort_keys=True
+                            )
+                        except (TypeError, ValueError):
+                            return None
+                    tool_calls.append(
+                        {
+                            "id": part.tool_call_id,
+                            "type": "function",
+                            "function": {"name": part.tool_name, "arguments": arguments},
+                        }
+                    )
+                else:
+                    return None
+            assistant: dict[str, object] = {
+                "role": "assistant",
+                "content": "\n".join(texts) if texts else None,
+            }
+            if tool_calls:
+                assistant["tool_calls"] = tool_calls
+            chat_messages.append(assistant)
+        else:
+            return None
+
+    if not instruction_texts:
+        # 出站桥以 ``instruction_parts`` 为准；仅当本次请求无 instruction parts 时，
+        # 历史里记录的 ``ModelRequest.instructions`` 才可能作为回退被发送（保守计入）。
+        for message in messages:
+            if isinstance(message, ModelRequest) and isinstance(message.instructions, str) and message.instructions:
+                instruction_texts.append(message.instructions)
+    if instruction_texts:
+        chat_messages.insert(0, {"role": "system", "content": "\n".join(instruction_texts)})
+
+    tools: list[dict[str, object]] = [
+        {
+            "type": "function",
+            "function": {
+                "name": tool.name,
+                "description": tool.description or "",
+                "parameters": tool.parameters_json_schema or {},
+            },
+        }
+        for tool in (*getattr(parameters, "function_tools", ()), *getattr(parameters, "output_tools", ()))
+    ]
+    return chat_messages, tools
+
+
 def _estimate_payload_input_tokens(
     messages: Sequence[ModelMessage],
     parameters: Any,
@@ -616,14 +780,24 @@ def _estimate_payload_input_tokens(
     """按最终待发载荷估算输入 token 下限（消息 + 工具 + 指令 + 输出 schema）。
 
     ``prepare_model_request`` 与本模型 ``request``/``request_stream`` 终审共用同一
-    估算口径。图片（PNG/JPEG）仅在连接显式声明视觉直传时按分块窗口估窗
+    估算口径。优先把载荷投影为最小 OpenAI chat ``messages``/``tools`` 后经
+    ``count_messages_tokens`` 按真实 tokenizer 精确计数（R2-04：框架元数据不再
+    计入输入 token，多轮工具调用时 15%~35% 的系统性高估随之消除）；不可精确计数
+    （模型引用缺失 / 事件循环线程内 litellm 未就绪 / 存在无法投影的分型 / 计数
+    异常）时回退全文序列化估算——窗口门控不得从「可判」退化为「不可判」。
+
+    图片（PNG/JPEG）仅在连接显式声明视觉直传时按分块窗口估窗
     （``ceil(w/512) * ceil(h/512) * 170 + 85``），并如实标注未核验；其它二进制、
     未声明视觉或不可解码图片仍返回 ``(None, False)``（拒绝放行，不猜）。
     """
 
     from pydantic_ai.messages import ModelMessagesTypeAdapter
 
-    from services.ai_service.token_budget import count_tokens_with_basis
+    from services.ai_service.token_budget import (
+        _model_has_verified_encoder,
+        count_messages_tokens,
+        count_tokens_with_basis,
+    )
 
     image_tokens = 0
     binaries, overflow = _collect_binary_contents(messages)
@@ -644,6 +818,36 @@ def _estimate_payload_input_tokens(
             ]
         except (TypeError, ValueError):
             return None, False
+    output_schema_text = ""
+    if parameters.output_object is not None:
+        try:
+            output_schema_text = json.dumps(
+                parameters.output_object.json_schema, ensure_ascii=False, sort_keys=True, default=str
+            )
+        except (TypeError, ValueError):
+            return None, False
+
+    projected = _project_openai_chat_payload(messages_for_text, parameters)
+    if projected is None:
+        logger.debug("[AgentTokenBudget] payload not projectable to OpenAI chat; using serialized estimate")
+    else:
+        openai_messages, openai_tools = projected
+        exact = count_messages_tokens(openai_messages, tokenizer_model, tools=openai_tools or None)
+        if exact is not None and exact > 0:
+            total = exact + image_tokens
+            # 图片按像素分块估窗，未经真实分词器核验；只有精确计数 + 专用编码器
+            # 证据 + 无二进制才可标已核，不得放宽（R21）。
+            verified = not binaries and _model_has_verified_encoder(tokenizer_model)
+            if output_schema_text:
+                schema_count, schema_verified = count_tokens_with_basis(output_schema_text, tokenizer_model)
+                total += schema_count
+                verified = verified and schema_verified
+            return total, verified
+        logger.debug(
+            "[AgentTokenBudget] chat message token counter unavailable (model=%r); using serialized estimate",
+            tokenizer_model,
+        )
+
     try:
         messages_text = ModelMessagesTypeAdapter.dump_json(messages_for_text).decode("utf-8")
         tools_text = json.dumps(
@@ -658,11 +862,6 @@ def _estimate_payload_input_tokens(
             ensure_ascii=False,
             sort_keys=True,
             default=str,
-        )
-        output_schema_text = (
-            json.dumps(parameters.output_object.json_schema, ensure_ascii=False, sort_keys=True, default=str)
-            if parameters.output_object is not None
-            else ""
         )
     except (TypeError, ValueError):
         return None, False
