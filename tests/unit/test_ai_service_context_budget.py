@@ -346,11 +346,11 @@ class TestCountMessagesTokens:
         mock_tc.assert_not_called()
 
     def test_counter_error_returns_none_and_cools_down(self):
-        """litellm 异常返回 None 并记录失败冷却；冷却内不再重复调用。"""
+        """litellm 异常返回 None 并记录失败冷却（messages: 命名空间）；冷却内不再重复调用。"""
         with patch("litellm.token_counter", side_effect=RuntimeError("offline")):
             _reset_token_estimator()
             assert count_messages_tokens(self.MESSAGES, "m") is None
-        assert "m" in token_budget._token_counter_failures
+        assert "messages:m" in token_budget._token_counter_failures
         with patch("litellm.token_counter", return_value=10) as mock_tc:
             assert count_messages_tokens(self.MESSAGES, "m") is None
             mock_tc.assert_not_called()
@@ -361,11 +361,11 @@ class TestCountMessagesTokens:
         with patch("litellm.token_counter", side_effect=RuntimeError("offline")):
             _reset_token_estimator()
             assert count_messages_tokens(self.MESSAGES, "m") is None
-            assert "m" in token_budget._token_counter_failures
+            assert "messages:m" in token_budget._token_counter_failures
         with patch("litellm.token_counter", return_value=12) as mock_tc:
             assert count_messages_tokens(self.MESSAGES, "m") == 12
         mock_tc.assert_called_once_with(model="m", messages=self.MESSAGES)
-        assert "m" not in token_budget._token_counter_failures
+        assert "messages:m" not in token_budget._token_counter_failures
 
     @pytest.mark.asyncio
     async def test_event_loop_thread_without_litellm_returns_none(self, monkeypatch):
@@ -387,6 +387,59 @@ class TestCountMessagesTokens:
         monkeypatch.setitem(sys.modules, "litellm", types.SimpleNamespace())
         _reset_token_estimator()
         assert count_messages_tokens(self.MESSAGES, "openai/gpt-4o") is None
+        assert token_budget._token_counter_failures == {}
+
+
+class TestTokenCounterFailureIsolation:
+    """R2-08：消息计数与纯文本计数的失败冷却互不连坐（独立键命名空间）。"""
+
+    MESSAGES = TestCountMessagesTokens.MESSAGES
+    TOOLS = TestCountMessagesTokens.TOOLS
+
+    def test_malformed_tools_failure_does_not_cool_down_text_count(self):
+        """畸形 tools schema 抛错后，同模型的文本计数仍须正常返回（不被冷却连坐）。"""
+
+        def _flaky(*, model, text=None, messages=None, tools=None):
+            if tools is not None:
+                raise ValueError("malformed tools schema")
+            return 7
+
+        with patch("litellm.token_counter", side_effect=_flaky):
+            _reset_token_estimator()
+            assert count_messages_tokens(self.MESSAGES, "openai/gpt-4o", self.TOOLS) is None
+            assert "messages:openai/gpt-4o" in token_budget._token_counter_failures
+            # 文本计数不受消息级失败影响，且成功不误清消息键（各自独立）
+            assert _estimate_tokens("hello", "openai/gpt-4o") == 7
+            assert "openai/gpt-4o" not in token_budget._token_counter_failures
+            assert "messages:openai/gpt-4o" in token_budget._token_counter_failures
+
+    def test_text_count_failure_does_not_block_message_count(self):
+        """文本计数失败不阻塞消息计数（反向隔离）。"""
+
+        def _flaky(*, model, text=None, messages=None, tools=None):
+            if text is not None:
+                raise ValueError("tokenizer offline")
+            return 13
+
+        with patch("litellm.token_counter", side_effect=_flaky):
+            _reset_token_estimator()
+            assert _estimate_tokens("hello", "openai/gpt-4o") == _estimate_tokens_fallback("hello")
+            assert "openai/gpt-4o" in token_budget._token_counter_failures
+            assert count_messages_tokens(self.MESSAGES, "openai/gpt-4o") == 13
+            assert "messages:openai/gpt-4o" not in token_budget._token_counter_failures
+
+    def test_reset_clears_both_failure_namespaces(self):
+        """``_reset_token_estimator`` 同时清理文本与消息两族键（R7 测试隔离）。"""
+
+        def _always_fail(**kwargs):
+            raise RuntimeError("offline")
+
+        with patch("litellm.token_counter", side_effect=_always_fail):
+            _reset_token_estimator()
+            _estimate_tokens("hello", "m")
+            count_messages_tokens(self.MESSAGES, "m")
+        assert {"m", "messages:m"} <= set(token_budget._token_counter_failures)
+        _reset_token_estimator()
         assert token_budget._token_counter_failures == {}
 
 

@@ -19,14 +19,13 @@ can be retried.
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
-import sys
 from typing import Any
 
 from core.errors import AppError
 from core.i18n import Message
+from utils.litellm_readiness import litellm_unavailable_in_event_loop
 
 logger = logging.getLogger(__name__)
 
@@ -144,18 +143,12 @@ def _load_litellm_exceptions() -> bool:
     global LiteLLMUnprocessableEntityError, LiteLLMBadRequestError, LiteLLMJSONSchemaValidationError
     # R16: 事件循环线程（Flet UI 主线程）中 litellm 未加载完成时禁止同步导入重库——
     # 首次 `import litellm` 可达 5~18s；若后台预热正在导入，主线程还会阻塞在模块导入锁上。
-    # `__spec__._initializing` 覆盖「导入进行中的半初始化模块」：仅判断 `"litellm" not in
-    # sys.modules` 会让后台预热期间的主线程穿透并卡在导入锁上。
+    # 就绪判据（含 `__spec__._initializing` 半初始化防护）统一由
+    # ``utils.litellm_readiness`` 提供，与 token_budget / pricing 共用一份（R2-08）。
     # 守卫 MUST 在任何状态写入之前返回（不置 _LITELLM_IMPORT_ATTEMPTED），待预热完成后
     # 后续 classify_error 仍可正常加载异常类做精确 isinstance 分类。
-    _litellm_module = sys.modules.get("litellm")
-    _litellm_initializing = getattr(getattr(_litellm_module, "__spec__", None), "_initializing", False)
-    if _litellm_module is None or _litellm_initializing:
-        try:
-            asyncio.get_running_loop()
-            return False
-        except RuntimeError:
-            pass  # 非事件循环线程（如 ThreadPoolManager 工作线程）允许按需同步导入
+    if litellm_unavailable_in_event_loop():
+        return False
     if _LITELLM_IMPORT_ATTEMPTED:
         return _LITELLM_AVAILABLE
     _LITELLM_IMPORT_ATTEMPTED = True

@@ -7,9 +7,7 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
-import sys
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -17,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from core.errors import AIBudgetError
 from core.i18n import Message
+from utils.litellm_readiness import litellm_unavailable_in_event_loop
 
 if TYPE_CHECKING:
     from services.ai_service import AIService
@@ -75,6 +74,11 @@ _TOKEN_COUNTER_RETRY_COOLDOWN_SECONDS = 60.0
 _token_counter_failures: dict[str, float] = {}
 _token_counter_lock = threading.Lock()
 
+# 消息结构计数（``count_messages_tokens``）的失败状态独立命名空间（R2-08）：
+# 畸形 ``tools`` schema 等消息级失败不得把同模型的纯文本计数一并打入冷却，
+# 反之亦然。两族键共用一个字典以便 ``_reset_token_estimator`` 整体清理。
+_MESSAGES_FAILURE_KEY_PREFIX = "messages:"
+
 
 def _normalize_model_key(model: str | None) -> str:
     """规范化模型引用作为失败状态键（去空白、统一大小写）。"""
@@ -82,29 +86,20 @@ def _normalize_model_key(model: str | None) -> str:
 
 
 def _reset_token_estimator() -> None:
-    """清除按模型隔离的 token 计数失败状态（测试隔离用，R7 合规）。"""
+    """清除按模型隔离的 token 计数失败状态（含文本与消息两族键；测试隔离用，R7 合规）。"""
     with _token_counter_lock:
         _token_counter_failures.clear()
 
 
 def _in_event_loop_thread_without_litellm() -> bool:
-    """是否处于运行中的事件循环线程且 litellm 尚未加载（P0-6 快速降级判据）。
+    """是否处于运行中的事件循环线程且 ``litellm.token_counter`` 尚未就绪（P0-6）。
 
-    该场景直接 ``import litellm`` 会把数秒级导入冻结到 UI 主循环；返回 True 时
-    由调用方走字符估算 / 不可计价降级，真正加载交给异步云出口的线程池路径。
-    非事件循环线程（如 ThreadPoolManager 工作线程）不拦截，允许正常按需导入。
+    就绪判据统一由 ``utils.litellm_readiness`` 提供（含 ``__spec__._initializing``
+    半初始化防护，R2-08）；返回 True 时由调用方走字符估算 / 不可计数降级，真正加载
+    交给异步云出口的线程池路径。非事件循环线程（如 ThreadPoolManager 工作线程）不
+    拦截，允许正常按需导入。
     """
-    if "litellm" in sys.modules:
-        # 需判定「已加载且可用」：导入进行中 sys.modules 已存在半初始化模块，
-        # 此时调用 token_counter 会抛错并写入失败冷却（预热后短时仍降级）。
-        module = sys.modules.get("litellm")
-        if module is not None and callable(getattr(module, "token_counter", None)):
-            return False
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
+    return litellm_unavailable_in_event_loop("token_counter")
 
 
 def _litellm_token_count(text: str, model: str | None) -> int | None:
@@ -293,9 +288,10 @@ def count_messages_tokens(
     可靠估算，因此**不可计数时返回 ``None``**（缺失模型引用、空消息、litellm 未加载/
     离线/抛异常），调用方须按「预算未知」处理，禁止当作 0（R21）。
 
-    复用既有守卫与冷却：事件循环线程内且 litellm 未加载时直接返回 ``None``（P0-6，
-    不冻结 UI）；失败按 ``resolve_catalog_model_id`` 归一后的模型键冷却，冷却窗口内
-    与文本计数共享同一失败状态（同模型文本计数失败也会使本函数短时返回 ``None``）。
+    复用既有守卫：事件循环线程内且 litellm 尚未就绪时直接返回 ``None``（P0-6，
+    不冻结 UI）。失败状态独立于纯文本计数：按 ``messages:`` 前缀 + ``resolve_catalog_model_id``
+    归一后的模型键冷却，畸形 ``tools`` schema 等消息级失败不会把同模型的文本计数一并
+    打入冷却，反之亦然（R2-08）；冷却窗口过后自动重试，成功即清除自身记录。
     耗时计数应由 UI 侧经 ``ThreadPoolManager`` 提交，避免阻塞事件循环（R16）。
     """
     from utils.llm_providers import resolve_catalog_model_id
@@ -307,7 +303,7 @@ def count_messages_tokens(
     if _in_event_loop_thread_without_litellm():
         return None
     resolved_model = resolve_catalog_model_id(model)
-    key = _normalize_model_key(resolved_model)
+    key = f"{_MESSAGES_FAILURE_KEY_PREFIX}{_normalize_model_key(resolved_model)}"
     now = time.monotonic()
     with _token_counter_lock:
         failed_at = _token_counter_failures.get(key)

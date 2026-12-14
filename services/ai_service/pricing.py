@@ -22,12 +22,12 @@ litellm 为惰性加载（避免 UI 主循环 import 阻塞，与 ``litellm_clie
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import math
-import sys
 from datetime import date
 from typing import Any
+
+from utils.litellm_readiness import litellm_unavailable_in_event_loop
 
 logger = logging.getLogger(__name__)
 
@@ -60,20 +60,13 @@ def get_usd_to_cny_rate() -> float:
 
 
 def _in_event_loop_thread_without_litellm() -> bool:
-    """是否处于运行中的事件循环线程且 litellm 尚未加载（P0-6 快速降级判据）。
+    """是否处于运行中的事件循环线程且 ``litellm.cost_per_token`` 尚未就绪（P0-6）。
 
-    该场景直接 ``import litellm`` 会把数秒级导入冻结到 UI 主循环；返回 True 时
-    直接返回「不可计价」（``None``，R21 不伪装为零成本），真正的加载由异步云出口
-    经线程池完成。
+    就绪判据统一由 ``utils.litellm_readiness`` 提供（含 ``__spec__._initializing``
+    半初始化防护，R2-08）；返回 True 时直接返回「不可计价」（``None``，R21 不伪装为
+    零成本），真正的加载由异步云出口经线程池完成。
     """
-    module = sys.modules.get("litellm")
-    if module is not None and callable(getattr(module, "cost_per_token", None)):
-        return False
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
+    return litellm_unavailable_in_event_loop("cost_per_token")
 
 
 def _pricing_model_id(effective_model: str, provider: str | None) -> str:
