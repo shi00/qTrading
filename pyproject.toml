@@ -233,6 +233,9 @@ per_file_minimum = 80
 # D37: 按目录分层覆盖率门禁 (services/strategies/data ≥90%, ui ≥85%, 其他 ≥80%)
 # 匹配规则：最长前缀匹配（路径归一化为 / 分隔后匹配，前缀不含前导 ./）
 # NOTE(lazy): 分层门禁当前 advisory 模式 (enforce_layered=false). ceiling: services/strategies/data ≥90%, ui ≥85%. upgrade: 补齐对应目录覆盖率至分层阈值后设为 true.
+# NOTE(lazy): 分层渐进棘轮（新增源码文件立即适用分层阈值 + 存量未达标文件走单调水位过渡清单）尚未实现，
+# 仍是一刀切「全目录达标才翻转」模式。ceiling: 新增文件可持续以低于分层阈值的覆盖率合入而不被阻断.
+# upgrade: 由 CI `ci-coverage` 产物 coverage.json 生成存量过渡清单（含单调水位）并接入 --write 后启用.
 enforce_layered = false
 
 [tool.custom_coverage.per_file_minimum_by_path]
@@ -254,6 +257,18 @@ enforce_layered = false
 "services/agent_service/mcp_fastmcp.py" = 70
 "services/agent_service/skill_workspace.py" = 70
 "services/agent_service/workflows.py" = 70
+
+[tool.custom_coverage.per_file_minimum_reevaluate_at]
+# 豁免必带有效期（全仓「统一指标守护六项契约」§5.3-5）：per_file_minimum_by_path 中
+# 阈值低于 per_file_minimum 的放宽例外必须在此登记复核期（YYYY-MM-DD，半年复核一次，
+# 单次最长窗口 366 天）。缺登记 / 逾期未复核 / 僵尸登记（对应例外已删除）→
+# scripts/check_per_file_coverage.py 以 exit 2 失败；剩余 ≤30 天输出 ::warning:: 提醒。
+# 复核动作：重新评估 Windows 专属分支覆盖率或引入平台中性测试，达标后删除例外并回收本条目。
+"services/agent_service/attachment_worker.py" = "2027-06-30"
+"services/agent_service/attachments.py" = "2027-06-30"
+"services/agent_service/mcp_fastmcp.py" = "2027-06-30"
+"services/agent_service/skill_workspace.py" = "2027-06-30"
+"services/agent_service/workflows.py" = "2027-06-30"
 
 [tool.importlinter]
 # R1 架构越界守护 (CLAUDE.md §3.1 R1 / §4.1)
