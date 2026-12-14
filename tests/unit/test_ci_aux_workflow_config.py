@@ -152,6 +152,17 @@ def _job_of(path: Path, job_id: str) -> dict[str, Any]:
     return _jobs(_load_yaml(path))[job_id]
 
 
+def _ci_cd_composite_cache_prefixes() -> set[str]:
+    """ci_cd.yml 中所有 setup-python-uv 复合步骤携带的 cache-key-prefix（P2-4）。"""
+    prefixes: set[str] = set()
+    for job in _jobs(_load_yaml(CI_CD_PATH)).values():
+        for step in _steps(job):
+            uses = step.get("uses")
+            if isinstance(uses, str) and uses.endswith("/setup-python-uv"):
+                prefixes.add(str((step.get("with") or {}).get("cache-key-prefix", "")))
+    return prefixes
+
+
 class TestDocsCiWorkflow:
     def test_docs_static_runs_on_python_314_with_matching_cache_key(self) -> None:
         job = _job_of(DOCS_CI_PATH, "docs-static")
@@ -166,8 +177,13 @@ class TestDocsCiWorkflow:
         cache_with = _uv_cache_step(job)["with"]
         assert cache_with["key"] == MAIN_LINUX_UV_CACHE_KEY
         assert "uv-linux-py3.14-" in cache_with["restore-keys"]
-        # 主 CI 必须真的存在同一条键，否则「共享条目」只是自说自话。
-        assert MAIN_LINUX_UV_CACHE_KEY in CI_CD_PATH.read_text(encoding="utf-8")
+        # 主 CI 必须真的存在同一条键，否则「共享条目」只是自说自话。P2-4 起主 CI 的 uv
+        # 缓存统一由 setup-python-uv 复合 action 承载，故改断言「有 job 以同一前缀调用它」。
+        main_prefix = MAIN_LINUX_UV_CACHE_KEY.split("-${{", 1)[0]
+        prefixes = _ci_cd_composite_cache_prefixes()
+        assert main_prefix in prefixes, (
+            f"主 CI 未以 {main_prefix} 前缀调用 setup-python-uv（缓存条目无法与 docs-ci 共享）"
+        )
 
     def test_meta_contract_job_is_on_python_314(self) -> None:
         job = _job_of(AUX_GATE_PATH, "ci-meta-contract")
@@ -224,11 +240,18 @@ class TestFletNightlyWorkflow:
 
 class TestE2eSidecarRealSmokeWorkflow:
     def test_uv_cache_is_wired_without_cleaning(self) -> None:
+        # P2-4：uv 缓存改由 setup-python-uv 复合 action 承载，此处断言其输入而非内联步骤。
         job = _job_of(CI_CD_PATH, "e2e-sidecar-real-smoke")
         env = job.get("env") or {}
         assert env.get("UV_CACHE_DIR") == "D:\\tmp\\uv-cache"
-        cache_with = _uv_cache_step(job)["with"]
-        assert cache_with["path"] == env["UV_CACHE_DIR"]
-        assert cache_with["key"].startswith("uv-windows-py314-")
+        composite_steps = [
+            step
+            for step in _steps(job)
+            if isinstance(step.get("uses"), str) and step["uses"].endswith("/setup-python-uv")
+        ]
+        assert len(composite_steps) == 1, f"应恰好有一个 setup-python-uv 复合步骤，实际 {len(composite_steps)}"
+        with_ = composite_steps[0].get("with") or {}
+        assert str(with_.get("cache-key-prefix", "")).startswith("uv-windows-py314"), with_
+        assert str(with_.get("enable-cache", "true")) != "false", "e2e-sidecar-real-smoke 必须启用 uv 缓存"
         cleaning = [line for line in _executed_shell_lines(job) if line.startswith("uv cache clean")]
         assert not cleaning, f"清理 uv 缓存会让每次发版冷装并写入空缓存条目：{cleaning}"

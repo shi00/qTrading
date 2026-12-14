@@ -44,6 +44,23 @@ GitHub Actions 双平台验证 (`.github/workflows/ci_cd.yml`)，PR/主干质量
 
 > **Python 运行时矩阵**：完整测试矩阵（Code Quality & Tests、Windows Unit、Windows E2E、Windows Build 等）与发布产物统一使用 Python `3.14`；`pyproject.toml` 的 `requires-python` 仍为 `>=3.13`（源码安装下界），由 `lint-fast-313` job 守护（`CI Gate` 校验其 `needs.lint-fast-313.result`，不允许 skipped）；该 job 仅做 ruff 静态解析检查，不代表 3.13 运行时业务支持。编译型依赖已取证：`psycopg2-binary` 有 cp314 Windows 轮子；`llama-cpp-python` PyPI 仅发源码包（上游已声明 Python 3.14 支持），CI 在 windows-latest / ubuntu-latest 以 MSVC / CMake 源码构建。暂不升级 Python 3.15/3.16：`litellm 1.111.0` 声明 `Requires-Python >=3.10,<3.16`（3.16 受上游限制），3.15 升级需另行立项验证。
 
+### 依赖安装复合 action（setup-python-uv）
+
+`ci_cd.yml` 中「安装 Python → 安装 uv（`enable-cache: false`）→ 以 requirements 哈希显式缓存 `UV_CACHE_DIR` → `uv pip install --system -r …`」的样板曾重复 12 次以上，现统一由复合 action [`.github/actions/setup-python-uv`](../../.github/actions/setup-python-uv/action.yml) 承载（P2-4）。**新 job 必须复用该 action，禁止再复制样板**；`tests/unit/test_ci_composite_setup.py` 以 fail-closed 契约守护：白名单外任何 job 同时出现内联 `astral-sh/setup-uv` 与 `uv pip install --system -r` 即失败，且复合 action 的引用数不得低于下限、其内部 `uses` 必须全部固定到 40 位 commit SHA。
+
+输入（`with:`）：
+
+| 输入 | 必填 | 说明 |
+|------|------|------|
+| `python-version` | 是 | Python 版本，如 `3.13` / `3.14` 或 `${{ matrix.python-version }}` 的求值结果 |
+| `requirements` | 否 | 逗号分隔的 requirements 文件列表，逐个 `uv pip install --system -r <file>`；默认 `requirements.txt,requirements-optional.txt,requirements-dev.txt` |
+| `extras` | 否 | 换行分隔的额外安装行，每行按 `uv pip install --system <line>` 执行（如 `pyright==x` / `flet-web==x` / `pytest-playwright==x`） |
+| `cache-key-prefix` | 是 | uv 缓存键前缀，最终键为 `<prefix>-hash(requirements*)`、`restore-keys` 为 `<prefix>-`（须与抽取前一致，否则缓存永久失效） |
+| `uv-cache-dir` | 否 | `UV_CACHE_DIR` 路径；留空按 OS 取默认（Linux `/tmp/uv-cache`，Windows `D:\tmp\uv-cache`） |
+| `enable-cache` | 否 | `true`（默认）时以 `actions/cache` 缓存 `UV_CACHE_DIR`；`false` 时只安装不缓存 |
+
+**缓存键口径**：键为 `<cache-key-prefix>-<hashFiles(requirements.txt, requirements-optional.txt, requirements-dev.txt)>`，与抽取前逐 job 逐字等价；键不含 ref，requirements 未变时 main 与各 PR 共用同一条目，变更 requirements 的 PR 额外存一份并由 `cache-prune.yml` 按「非 main 且 3 天未访问」清理（10 GB 预算口径见本文「缓存治理」）。`actions/setup-python` 不带 `cache: 'pip'`（runner 无 pip 缓存目录），`astral-sh/setup-uv` 恒 `enable-cache: false`（其键绑定未跟踪的 `uv.lock`），三条外部 `uses` 均固定到不可变 commit SHA。
+
 ### 覆盖率单向棘轮（coverage ratchet）
 
 整体覆盖率门槛不再只是静态常量：绝对下限仍在 [`pyproject.toml`](../../pyproject.toml) 的 `[tool.coverage.report] fail_under`（≥ 85%，`precision = 2`），**单调水位**则固化在根目录 `coverage-baseline.json`（整数基点，`overall_bp` 为门禁当前值、`watermark_bp` 为历史最高水位）。实际门槛为 `max(有效水位, fail_under×100)`，只升不降。

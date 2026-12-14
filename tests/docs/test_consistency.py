@@ -97,7 +97,12 @@ class TestVersionConsistency:
         with open(PACKAGE_JSON_PATH, encoding="utf-8") as f:
             pkg_ver = json.load(f)["devDependencies"]["pyright"]
         ci_content = _read(CI_WORKFLOW_PATH)
-        m = re.search(r"pip install(?: --system)? pyright==(\S+)", ci_content)
+        # P2-4：pyright 的安装行已收进 setup-python-uv 复合 action 的 `extras` 输入（逐行
+        # `uv pip install --system <line>` 执行），故同时接受内联 pip 行与 extras 中的独立
+        # `pyright==X` 行，两者都要求是真实安装 pin（非注释 / 非正文提及）。
+        m = re.search(r"pip install(?: --system)? pyright==(\S+)", ci_content) or re.search(
+            r"^\s*pyright==(\S+)\s*$", ci_content, re.MULTILINE
+        )
         assert m, f"Could not find pyright version in {CI_WORKFLOW_PATH}"
         ci_ver = m.group(1)
         assert pkg_ver == ci_ver, f"package.json pyright '{pkg_ver}' != CI pyright '{ci_ver}'"
