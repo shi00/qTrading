@@ -446,6 +446,7 @@ def session_event_from_stream(event: object) -> SessionStreamEvent | None:
     text = getattr(event, "text_delta", None)
     tool_name = getattr(event, "tool_name", None)
     reason = getattr(event, "compaction_reason", None)
+    handler = getattr(event, "compaction_handler", None)
     messages_before = getattr(event, "messages_before", None)
     messages_after = getattr(event, "messages_after", None)
     tokens_before = getattr(event, "tokens_before", None)
@@ -456,6 +457,8 @@ def session_event_from_stream(event: object) -> SessionStreamEvent | None:
         text_delta=text if isinstance(text, str) else None,
         tool_name=tool_name if isinstance(tool_name, str) else None,
         compaction_reason=reason if isinstance(reason, str) else None,
+        # BUG-04：处理器名决定 UI 是否展示重型压缩横幅（轻量清理静默），不得丢弃。
+        compaction_handler=handler if isinstance(handler, str) else None,
         messages_before=messages_before
         if isinstance(messages_before, int) and not isinstance(messages_before, bool)
         else None,

@@ -333,3 +333,35 @@ def test_session_event_from_stream_carries_leaf_routing() -> None:
     assert event.execution_id == "execution-1"
     assert event.node_id == "node-1"
     assert event.source == "leaf"
+
+
+def test_session_event_from_stream_carries_compaction_handler() -> None:
+    """BUG-04：处理器名必须透传，UI 才能区分轻量清理与重型压缩。"""
+
+    event = session_event_from_stream(
+        type(
+            "LeafEvent",
+            (),
+            {
+                "kind": "compaction_end",
+                "compaction_reason": "threshold",
+                "compaction_handler": "deduplicate_file_reads",
+                "messages_before": 8,
+                "messages_after": 6,
+                "execution_id": "execution-1",
+                "node_id": "node-1",
+            },
+        )()
+    )
+
+    assert event is not None
+    assert event.kind == "compaction_end"
+    assert event.compaction_handler == "deduplicate_file_reads"
+    assert event.messages_before == 8
+    assert event.messages_after == 6
+    # 缺失处理器名保持 None（R21：不填业务上合法的默认值）。
+    missing = session_event_from_stream(
+        type("LeafEvent", (), {"kind": "compaction_end", "compaction_reason": "threshold"})()
+    )
+    assert missing is not None
+    assert missing.compaction_handler is None
