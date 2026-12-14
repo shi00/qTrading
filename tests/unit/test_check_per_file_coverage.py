@@ -3,13 +3,16 @@
 验证:
 - load_config: 读取 pyproject.toml [tool.custom_coverage]，返回默认阈值/分层列表/enforce 标志
 - match_threshold: 最长前缀匹配，路径归一化，未匹配回退默认阈值
-- main: coverage.json 输入校验（fail-closed）与 0/1/2 退出码、全零语句 SKIP
+- main: coverage.json 输入校验（fail-closed）与 0/1/2 退出码
+- 输入完整性: 全 0 语句 fail-closed；[tool.coverage.run].source 源码文件全覆盖核对
+- 放宽例外复核期: 必带有效期、逾期 fail-closed、临近到期提醒、僵尸登记回收
 """
 
 from __future__ import annotations
 
 import json
 import sys
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -24,8 +27,12 @@ from check_per_file_coverage import (  # noqa: E402 - sys.path 注入后导入
     CoverageDataError,
     _report_layered,
     _validate_file_entry,
+    iter_source_files,
     load_config,
+    load_reevaluate_windows,
+    load_source_scope,
     match_threshold,
+    review_exemptions,
 )
 
 
@@ -185,6 +192,103 @@ class TestReportLayered:
 
 
 # ============================================================================
+# 源码范围配置: [tool.coverage.run] source / omit 单一正本
+# ============================================================================
+
+
+class TestSourceScopeConfig:
+    """load_source_scope / iter_source_files：源码范围从 pyproject 读取，不在脚本内双写."""
+
+    def test_real_pyproject_source_and_omit(self):
+        sources, omits = load_source_scope()
+        assert {"core", "data", "services", "strategies", "utils", "ui", "app"} <= set(sources)
+        assert "main.py" in omits
+
+    def test_all_real_source_specs_resolve(self):
+        """真实仓库 source 条目必须全部可解析（防改名后门禁静默失效）。"""
+        sources, _ = load_source_scope()
+        files = list(iter_source_files(sources, check_per_file_coverage.ROOT))
+        assert len(files) > 300
+        assert all(path.endswith(".py") for path in files)
+        assert not any("__pycache__" in path for path in files)
+        # source 含顶层模块 main，omit 才把它排除出统计范围
+        assert "main.py" in files
+
+    def test_module_spec_other_than_py_suffix(self, tmp_path):
+        (tmp_path / "config.py").write_text("x = 1\n", encoding="utf-8")
+        assert list(iter_source_files(["config"], tmp_path)) == ["config.py"]
+
+    def test_unresolvable_spec_raises(self, tmp_path):
+        with pytest.raises(CoverageDataError, match="既非目录也非模块文件"):
+            list(iter_source_files(["no_such_pkg"], tmp_path))
+
+    def test_str_source_value_accepted(self, tmp_path):
+        (tmp_path / "pkg").mkdir()
+        (tmp_path / "pkg" / "a.py").write_text("x = 1\n", encoding="utf-8")
+        assert list(iter_source_files(["pkg"], tmp_path)) == ["pkg/a.py"]
+
+
+# ============================================================================
+# 放宽例外复核期: load_reevaluate_windows / review_exemptions
+# ============================================================================
+
+
+class TestReevaluateWindows:
+    """豁免必带有效期：复核期配置读取与校验."""
+
+    def test_real_config_covers_every_relaxed_entry(self):
+        """每个低于默认阈值的放宽例外都必须有复核期，且复核期不得指向不存在的例外（僵尸回收）。"""
+        default, layered, _ = load_config()
+        windows = load_reevaluate_windows()
+        assert set(windows) == {prefix for prefix, threshold in layered if threshold < default}
+
+    def test_review_clean_when_window_valid(self):
+        layered = [("services/", 90), ("services/fast.py", 70)]
+        windows = {"services/fast.py": date(2026, 12, 14) + timedelta(days=180)}
+        review = review_exemptions(layered, 80, windows, date(2026, 12, 14))
+        assert review.errors == ()
+        assert review.warnings == ()
+        assert review.info and "services/fast.py" in review.info[0]
+
+    def test_missing_window_is_error(self):
+        review = review_exemptions([("services/fast.py", 70)], 80, {}, date(2026, 12, 14))
+        assert len(review.errors) == 1
+        assert "缺少 per_file_minimum_reevaluate_at 复核期" in review.errors[0]
+
+    def test_expired_window_is_error(self):
+        windows = {"services/fast.py": date(2026, 12, 1)}
+        review = review_exemptions([("services/fast.py", 70)], 80, windows, date(2026, 12, 14))
+        assert len(review.errors) == 1
+        assert "已逾期 13 天" in review.errors[0]
+
+    def test_over_max_window_is_error(self):
+        windows = {"services/fast.py": date(2026, 12, 14) + timedelta(days=400)}
+        review = review_exemptions([("services/fast.py", 70)], 80, windows, date(2026, 12, 14))
+        assert len(review.errors) == 1
+        assert "超过单次最长窗口" in review.errors[0]
+
+    def test_soon_expiring_window_warns(self):
+        windows = {"services/fast.py": date(2026, 12, 14) + timedelta(days=10)}
+        review = review_exemptions([("services/fast.py", 70)], 80, windows, date(2026, 12, 14))
+        assert review.errors == ()
+        assert len(review.warnings) == 1
+        assert "剩余 10 天" in review.warnings[0]
+
+    def test_zombie_window_is_error(self):
+        windows = {"services/gone.py": date(2026, 12, 14) + timedelta(days=180)}
+        review = review_exemptions([("services/", 90)], 80, windows, date(2026, 12, 14))
+        assert len(review.errors) == 1
+        assert "僵尸豁免" in review.errors[0]
+
+    def test_tighter_layered_entry_needs_no_window(self):
+        """收紧分层（阈值高于默认）不是豁免，无需复核期。"""
+        review = review_exemptions([("services/", 90)], 80, {}, date(2026, 12, 14))
+        assert review.errors == ()
+        assert review.warnings == ()
+        assert review.info == ()
+
+
+# ============================================================================
 # main: coverage.json 输入校验（fail-closed）与退出码
 # ============================================================================
 
@@ -209,14 +313,22 @@ def _run_main(
     report: bool = False,
     layered: list[tuple[str, int]] | None = None,
     enforce: bool = False,
+    windows: dict[str, date] | None = None,
+    source_scope: tuple[list[str], list[str]] = ([], []),
 ) -> int:
     """在临时目录写入 coverage.json、替换 ROOT/配置后调用 main()."""
     coverage_file = tmp_path / "coverage.json"
     coverage_file.write_text(raw if raw is not None else json.dumps(payload), encoding="utf-8")
     monkeypatch.setattr(check_per_file_coverage, "ROOT", tmp_path)
     monkeypatch.setattr(check_per_file_coverage, "load_config", lambda: (80, layered or [], enforce))
+    monkeypatch.setattr(check_per_file_coverage, "load_reevaluate_windows", lambda: dict(windows or {}))
+    monkeypatch.setattr(check_per_file_coverage, "load_source_scope", lambda: source_scope)
     monkeypatch.setattr(sys, "argv", ["check_per_file_coverage.py"] + (["--report"] if report else []))
     return check_per_file_coverage.main()
+
+
+def _future_window(days: int = 180) -> date:
+    return date.today() + timedelta(days=days)
 
 
 class TestMainInputValidation:
@@ -248,6 +360,8 @@ class TestMainInputValidation:
     def test_unreadable_file_returns_2(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(check_per_file_coverage, "ROOT", tmp_path)
         monkeypatch.setattr(check_per_file_coverage, "load_config", lambda: (80, [], False))
+        monkeypatch.setattr(check_per_file_coverage, "load_reevaluate_windows", lambda: {})
+        monkeypatch.setattr(check_per_file_coverage, "load_source_scope", lambda: ([], []))
         monkeypatch.setattr(sys, "argv", ["check_per_file_coverage.py"])
         assert check_per_file_coverage.main() == 2
         assert "ERROR" in capsys.readouterr().out
@@ -281,8 +395,112 @@ class TestMainInputValidation:
         assert "files 键必须为字符串" in str(exc_info.value)
 
 
+class TestMainInputIntegrity:
+    """全 0 语句 = 采集故障，必须 fail-closed（exit 2），不得 SKIP/PASS."""
+
+    def test_all_zero_statements_fails_closed(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"app/empty.py": _entry(0, stmts=0, missing=0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload) == 2
+        out = capsys.readouterr().out
+        assert "ERROR" in out
+        assert "采集故障" in out
+        assert "SKIP" not in out
+        assert "PASS" not in out
+
+    def test_all_zero_statements_report_mode_fails_closed(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"app/empty.py": _entry(0, stmts=0, missing=0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, report=True) == 2
+        captured = capsys.readouterr()
+        assert "采集故障" in captured.out
+        assert "::warning::[分层覆盖率]" not in captured.err
+
+    def test_zero_statements_file_mixed_with_covered_file_passes(self, tmp_path, monkeypatch, capsys):
+        """个别文件 0 语句（空 __init__.py）是正常现象，只有全部为 0 才判采集故障."""
+        payload = {"files": {"app/empty.py": _entry(0, stmts=0, missing=0), "app/foo.py": _entry(90.0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload) == 0
+        assert "PASS" in capsys.readouterr().out
+
+
+class TestMainSourceCompleteness:
+    """[tool.coverage.run].source 源码文件必须全部出现在 coverage.json（防漏采静默通过）."""
+
+    def _payload(self, *keys: str) -> dict:
+        return {"files": {key: _entry(95.0) for key in keys}}
+
+    def test_missing_source_file_fails_closed(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / "services").mkdir()
+        (tmp_path / "services" / "foo.py").write_text("x = 1\n", encoding="utf-8")
+        assert (
+            _run_main(tmp_path, monkeypatch, payload=self._payload("app/bar.py"), source_scope=(["services"], [])) == 2
+        )
+        out = capsys.readouterr().out
+        assert "未出现在 coverage.json" in out
+        assert "services/foo.py" in out
+
+    def test_all_source_files_covered_passes(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / "services").mkdir()
+        (tmp_path / "services" / "foo.py").write_text("x = 1\n", encoding="utf-8")
+        payload = self._payload("services/foo.py")
+        assert _run_main(tmp_path, monkeypatch, payload=payload, source_scope=(["services"], [])) == 0
+        assert "PASS" in capsys.readouterr().out
+
+    def test_windows_backslash_key_normalized(self, tmp_path, monkeypatch, capsys):
+        """coverage.json 在 Windows 上以反斜杠记录键，归一化后不得误判为漏采."""
+        (tmp_path / "services").mkdir()
+        (tmp_path / "services" / "foo.py").write_text("x = 1\n", encoding="utf-8")
+        payload = self._payload("services\\foo.py")
+        assert _run_main(tmp_path, monkeypatch, payload=payload, source_scope=(["services"], [])) == 0
+
+    def test_absolute_coverage_key_normalized(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / "services").mkdir()
+        (tmp_path / "services" / "foo.py").write_text("x = 1\n", encoding="utf-8")
+        absolute = (tmp_path / "services" / "foo.py").as_posix()
+        payload = self._payload(absolute)
+        assert _run_main(tmp_path, monkeypatch, payload=payload, source_scope=(["services"], [])) == 0
+
+    @pytest.mark.parametrize("omit", [["services/generated/*"], ["services/generated"]])
+    def test_omitted_file_not_flagged(self, tmp_path, monkeypatch, capsys, omit):
+        (tmp_path / "services" / "generated").mkdir(parents=True)
+        (tmp_path / "services" / "generated" / "auto.py").write_text("x = 1\n", encoding="utf-8")
+        payload = self._payload("app/bar.py")
+        assert _run_main(tmp_path, monkeypatch, payload=payload, source_scope=(["services"], omit)) == 0
+
+    def test_empty_source_file_not_flagged(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / "services").mkdir()
+        (tmp_path / "services" / "empty.py").write_text("   \n", encoding="utf-8")
+        payload = self._payload("app/bar.py")
+        assert _run_main(tmp_path, monkeypatch, payload=payload, source_scope=(["services"], [])) == 0
+
+    def test_pycache_skipped(self, tmp_path, monkeypatch, capsys):
+        cache_dir = tmp_path / "services" / "__pycache__"
+        cache_dir.mkdir(parents=True)
+        (cache_dir / "cached.py").write_text("x = 1\n", encoding="utf-8")
+        payload = self._payload("app/bar.py")
+        assert _run_main(tmp_path, monkeypatch, payload=payload, source_scope=(["services"], [])) == 0
+
+    def test_truncated_listing(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / "services").mkdir()
+        for index in range(23):
+            (tmp_path / "services" / f"m{index:02d}.py").write_text("x = 1\n", encoding="utf-8")
+        assert (
+            _run_main(tmp_path, monkeypatch, payload=self._payload("app/bar.py"), source_scope=(["services"], [])) == 2
+        )
+        out = capsys.readouterr().out
+        assert "其余 3 个省略" in out
+
+    def test_unresolvable_source_spec_fails_closed(self, tmp_path, monkeypatch, capsys):
+        assert _run_main(tmp_path, monkeypatch, payload=self._payload("app/bar.py"), source_scope=(["gone"], [])) == 2
+        assert "既非目录也非模块文件" in capsys.readouterr().out
+
+    def test_report_mode_also_enforces_completeness(self, tmp_path, monkeypatch, capsys):
+        (tmp_path / "services").mkdir()
+        (tmp_path / "services" / "foo.py").write_text("x = 1\n", encoding="utf-8")
+        payload = self._payload("app/bar.py")
+        assert _run_main(tmp_path, monkeypatch, payload=payload, report=True, source_scope=(["services"], [])) == 2
+
+
 class TestMainThresholds:
-    """默认阈值 80%：低于 1、达到 0；全零语句 SKIP 且不宣称达标."""
+    """默认阈值 80%：低于 1、达到 0."""
 
     def test_below_default_returns_1(self, tmp_path, monkeypatch, capsys):
         payload = {"files": {"app/foo.py": _entry(79.9, stmts=1000, missing=201)}}
@@ -294,22 +512,6 @@ class TestMainThresholds:
         assert _run_main(tmp_path, monkeypatch, payload=payload) == 0
         assert "PASS" in capsys.readouterr().out
 
-    def test_all_zero_statements_skips_without_pass_claim(self, tmp_path, monkeypatch, capsys):
-        payload = {"files": {"app/empty.py": _entry(0, stmts=0, missing=0)}}
-        assert _run_main(tmp_path, monkeypatch, payload=payload) == 0
-        out = capsys.readouterr().out
-        assert "SKIP" in out
-        assert "无可执行语句" in out
-        assert "PASS" not in out
-        assert "达标" not in out
-
-    def test_all_zero_statements_report_mode_skips(self, tmp_path, monkeypatch, capsys):
-        payload = {"files": {"app/empty.py": _entry(0, stmts=0, missing=0)}}
-        assert _run_main(tmp_path, monkeypatch, payload=payload, report=True) == 0
-        captured = capsys.readouterr()
-        assert "SKIP" in captured.out
-        assert "::warning::[分层覆盖率]" not in captured.err
-
 
 class TestMainRelaxedFileThreshold:
     """登记阈值低于默认的放宽例外：以登记阈值为唯一门禁，豁免默认阈值.
@@ -320,35 +522,63 @@ class TestMainRelaxedFileThreshold:
     """
 
     LAYERED = [("services/agent_service/attachment_worker.py", 70)]
+    FILE = "services/agent_service/attachment_worker.py"
+
+    def _windows(self) -> dict[str, date]:
+        return {self.FILE: _future_window()}
 
     def test_above_registered_below_default_passes(self, tmp_path, monkeypatch, capsys):
         """71.3% < 默认 80 但 >= 登记 70：必须 PASS（修复前误判 FAIL）。"""
-        payload = {"files": {"services/agent_service/attachment_worker.py": _entry(71.3, stmts=604, missing=160)}}
-        assert _run_main(tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, enforce=False) == 0
+        payload = {"files": {self.FILE: _entry(71.3, stmts=604, missing=160)}}
+        code = _run_main(
+            tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, enforce=False, windows=self._windows()
+        )
+        assert code == 0
         out = capsys.readouterr().out
         assert "PASS" in out
         assert "FAIL" not in out
 
     def test_below_registered_threshold_fails_even_in_advisory_mode(self, tmp_path, monkeypatch, capsys):
         """低于自身登记阈值必须 FAIL（放宽例外始终 enforce，不受 enforce_layered 影响）。"""
-        payload = {"files": {"services/agent_service/attachment_worker.py": _entry(69.0, stmts=604, missing=187)}}
-        assert _run_main(tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, enforce=False) == 1
+        payload = {"files": {self.FILE: _entry(69.0, stmts=604, missing=187)}}
+        code = _run_main(
+            tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, enforce=False, windows=self._windows()
+        )
+        assert code == 1
         out = capsys.readouterr().out
         assert "FAIL" in out
         assert "below registered per-file threshold" in out
 
     def test_relaxed_exception_does_not_leak_to_default_gate(self, tmp_path, monkeypatch, capsys):
         """同 payload 下未登记文件仍受默认门禁约束（放宽不扩散）。"""
-        payload = {
-            "files": {
-                "services/agent_service/attachment_worker.py": _entry(71.3, stmts=604, missing=160),
-                "app/foo.py": _entry(79.0, stmts=100, missing=21),
-            }
-        }
-        assert _run_main(tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, enforce=False) == 1
+        payload = {"files": {self.FILE: _entry(71.3, stmts=604, missing=160), "app/foo.py": _entry(79.0, missing=21)}}
+        code = _run_main(
+            tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, enforce=False, windows=self._windows()
+        )
+        assert code == 1
         out = capsys.readouterr().out
         assert "below 80%" in out
         assert "app/foo.py" in out
+
+    def test_relaxed_exception_without_reevaluate_window_fails_closed(self, tmp_path, monkeypatch, capsys):
+        """豁免必带有效期：放宽例外缺复核期必须 exit 2。"""
+        payload = {"files": {self.FILE: _entry(95.0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, windows=None) == 2
+        assert "缺少 per_file_minimum_reevaluate_at 复核期" in capsys.readouterr().out
+
+    def test_expired_reevaluate_window_fails_closed(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {self.FILE: _entry(95.0)}}
+        windows = {self.FILE: date.today() - timedelta(days=1)}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, windows=windows) == 2
+        assert "已逾期" in capsys.readouterr().out
+
+    def test_soon_expiring_window_emits_warning(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {self.FILE: _entry(95.0)}}
+        windows = {self.FILE: _future_window(days=5)}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, windows=windows) == 0
+        captured = capsys.readouterr()
+        assert "::warning::[覆盖率豁免复核期]" in captured.err
+        assert "[INFO] [覆盖率豁免]" in captured.out
 
 
 class TestMainReportMode:
