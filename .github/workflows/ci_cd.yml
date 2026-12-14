@@ -1157,6 +1157,10 @@ jobs:
     # screener_to_backtest 23s、navigation 18s、task_center 13s、smoke 8s、home_flow 8s，
     # 总计 402s；原单腿 627s 是 PR 关键路径上的最长分支）。scenarios 组不可再拆：
     # r01_dialog_height 依赖同组 test_news_risk 播下的 news_risk_success 种子池。
+    # test_agent_research_journey.py 全用通用 e2e_page（read-only 池），从 scenarios
+    # 移入 core-b（同为 read-only 池，置末位以免面板残态影响同组用例）：既复用该腿
+    # 已启动的池（省去 scenarios 中单独拉起 read-only 池的 session setup），又给
+    # 9.21m 的 scenarios 腿减负（P0-4）。
     strategy:
       fail-fast: false
       matrix:
@@ -1174,6 +1178,7 @@ jobs:
               tests/e2e/test_home_flow.py
               tests/e2e/test_navigation.py
               tests/e2e/test_screener_to_backtest.py
+              tests/e2e/test_agent_research_journey.py
           - group: settings
             paths: >-
               tests/e2e/test_settings_flow.py
@@ -1189,7 +1194,6 @@ jobs:
               tests/e2e/test_news_risk.py
               tests/e2e/test_r01_dialog_height.py
               tests/e2e/test_sidecar_real_smoke.py
-              tests/e2e/test_agent_research_journey.py
     # 拆分前单 job 串行耗时 >45 分钟（run 30183636080 在 45 分钟 timeout 被取消）；
     # 2026-10-31 run 41202057746 实测 5 腿 pytest 用时 93~279s，已按此把
     # test_production_mount.py 从 scenarios 移入 onboarding 以平衡尾部；
