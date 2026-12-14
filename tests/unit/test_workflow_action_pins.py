@@ -34,7 +34,7 @@ ACTION_FILES = sorted(ACTIONS_DIR.glob("**/action.yml")) + sorted(ACTIONS_DIR.gl
 PIN_SCANNED_FILES = WORKFLOW_FILES + ACTION_FILES
 
 # 必须存在的复合 action（抽取/改名后扫描面不得静默缩小）。
-REQUIRED_COMPOSITE_ACTIONS = ("restore-cuda-wheel", "setup-sidecar-binary")
+REQUIRED_COMPOSITE_ACTIONS = ("restore-cuda-wheel", "setup-sidecar-binary", "setup-python-uv")
 
 # sidecar 复合 action 的关键外部引用：删除任一步骤都会让「跳过 Rust 编译」的加速消失，
 # 因此不仅要求已存在的引用被 pin，还要求这些引用真实存在（防「删步骤即通过」）。

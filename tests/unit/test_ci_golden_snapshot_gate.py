@@ -134,7 +134,13 @@ class TestGoldenSnapshotJob:
 
     def test_dependency_install_is_gated_by_relevance(self, job: dict[str, Any]) -> None:
         """重装依赖与比对必须同受一条判据约束，否则「不相关」PR 也会付出安装成本。"""
-        installs = [step for step in _steps(job) if "uv pip install" in (step.get("run") or "")]
+        # P2-4：依赖安装统一由 setup-python-uv 复合 action 承担；同时接受内联安装行与复合
+        # action 引用，两者都必须受同一条相关性判据约束。
+        installs = [
+            step
+            for step in _steps(job)
+            if "uv pip install" in (step.get("run") or "") or str(step.get("uses", "")).endswith("/setup-python-uv")
+        ]
         assert installs, "缺少依赖安装 step"
         for step in installs:
             assert step.get("if") == GATE_CONDITION, f"step `{step.get('name')}` 未受相关性判据约束"

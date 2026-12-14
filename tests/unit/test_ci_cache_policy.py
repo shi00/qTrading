@@ -29,12 +29,15 @@ pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+ACTIONS_DIR = REPO_ROOT / ".github" / "actions"
 
 # 必须被扫描到且必须含 setup-python / uv 缓存的 workflow（本缺陷的原始现场）。
 REQUIRED_WORKFLOWS = ("ci_cd.yml", "docs-ci.yml", "flet-nightly.yml", "precommit-config-ci.yml")
 
-# ci_cd.yml 是主流水线，装依赖的 job 最多；低于该下限即视为缓存被成片删光。
-MIN_CI_CD_UV_CACHE_STEPS = 5
+# P2-4：ci_cd.yml 的 uv 缓存统一收入 .github/actions/setup-python-uv 复合 action，故主流水线
+# 不再含内联 uv 缓存步骤，改以「启用缓存的复合 action 引用数」作为下限防成片删除。
+SETUP_PYTHON_UV_ACTION = ACTIONS_DIR / "setup-python-uv" / "action.yml"
+MIN_CI_CD_COMPOSITE_CACHE_JOBS = 9
 
 ZERO_VALUE_CACHE_STEP_NAMES = frozenset({"cache pytest", "cache ruff"})
 ZERO_VALUE_CACHE_PATH_MARKERS = (".pytest_cache", ".ruff_cache")
@@ -133,6 +136,27 @@ def test_no_zero_value_pytest_or_ruff_cache_steps() -> None:
     assert not offenders, "零收益的 pytest / ruff 缓存不应再被缓存：\n" + "\n".join(offenders)
 
 
+def _count_composite_cache_jobs(path: Path) -> int:
+    """统计 job 中启用缓存的 setup-python-uv 复合 action 引用数（enable-cache 非 'false'）。"""
+    count = 0
+    for job in _load_jobs(path).values():
+        for step in _steps(job):
+            if not _uses(step).endswith("/setup-python-uv"):
+                continue
+            if str(_step_with(step).get("enable-cache", "true")) != "false":
+                count += 1
+    return count
+
+
+def test_setup_python_uv_composite_houses_uv_cache() -> None:
+    """P2-4：uv 缓存机制必须真实存在于复合 action（复合引用数下限的配套守卫）。"""
+    assert SETUP_PYTHON_UV_ACTION.is_file(), f"缺少 {SETUP_PYTHON_UV_ACTION}（fail-closed）"
+    text = SETUP_PYTHON_UV_ACTION.read_text(encoding="utf-8")
+    assert "actions/cache@" in text, "复合 action 未包含 actions/cache 步骤（uv 缓存被删）"
+    assert "UV_CACHE_DIR" in text, "复合 action 未显式设置 UV_CACHE_DIR"
+    assert "cache-key-prefix" in text, "复合 action 的缓存键未使用 cache-key-prefix 输入"
+
+
 def test_useful_caches_are_retained() -> None:
     """反向断言：uv / pre-commit / Playwright 真实缓存必须保留。"""
     uv_steps: dict[str, int] = {}
@@ -151,11 +175,14 @@ def test_useful_caches_are_retained() -> None:
         if cache_key.startswith("playwright-"):
             playwright += 1
 
-    missing_uv = [name for name in REQUIRED_WORKFLOWS if uv_steps.get(name, 0) < 1]
-    assert not missing_uv, f"以下 workflow 丢失了显式 UV_CACHE_DIR 缓存：{missing_uv}"
-    assert uv_steps.get("ci_cd.yml", 0) >= MIN_CI_CD_UV_CACHE_STEPS, (
-        f"ci_cd.yml 的 uv 缓存步骤仅剩 {uv_steps.get('ci_cd.yml', 0)} 条，"
-        f"低于下限 {MIN_CI_CD_UV_CACHE_STEPS}（疑似成片删除）"
+    # 未抽取复合 action 的 workflow 仍以内联方式保留 uv 缓存。
+    for name in ("docs-ci.yml", "flet-nightly.yml", "precommit-config-ci.yml"):
+        assert uv_steps.get(name, 0) >= 1, f"{name} 丢失了显式 UV_CACHE_DIR 缓存"
+    # ci_cd.yml 的 uv 缓存已收进复合 action：改以「启用缓存的复合引用数」作为下限。
+    composite_cache_jobs = _count_composite_cache_jobs(WORKFLOWS_DIR / "ci_cd.yml")
+    assert composite_cache_jobs >= MIN_CI_CD_COMPOSITE_CACHE_JOBS, (
+        f"ci_cd.yml 仅剩 {composite_cache_jobs} 个启用缓存的 setup-python-uv 引用，"
+        f"低于下限 {MIN_CI_CD_COMPOSITE_CACHE_JOBS}（疑似成片删除或改回无缓存安装）"
     )
     assert pre_commit >= 2, f"pre-commit hook 环境缓存仅剩 {pre_commit} 条"
     assert playwright >= 3, f"Playwright 浏览器缓存仅剩 {playwright} 条"

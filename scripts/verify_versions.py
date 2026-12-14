@@ -134,7 +134,11 @@ def get_package_json_pyright_version() -> str:
 def get_ci_pyright_version() -> str:
     content = CI_WORKFLOW_PATH.read_text(encoding="utf-8")
     # CI 以 `uv pip install --system pyright==X` 安装（复用 uv 缓存）；兼容裸 `pip install` 形式。
-    m = re.search(r"pip install(?: --system)? pyright==(\S+)", content)
+    # P2-4 起 pyright 安装行收进 setup-python-uv 复合 action 的 `extras` 输入（独立行
+    # `pyright==X`，逐行 `uv pip install --system <line>` 执行），故同时接受该独立行形态。
+    m = re.search(r"pip install(?: --system)? pyright==(\S+)", content) or re.search(
+        r"^\s*pyright==(\S+)\s*$", content, re.MULTILINE
+    )
     if not m:
         raise ValueError(f"Could not find pyright version in {CI_WORKFLOW_PATH}")
     return m.group(1)
