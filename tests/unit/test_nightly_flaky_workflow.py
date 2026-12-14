@@ -45,7 +45,14 @@ EXPECTED_DETECT_COMMAND = (
     f"python {DETECT_SCRIPT} --runs 2 --run-offset ${{{{ matrix.run-offset }}}} "
     f"--workdir flaky-runs --deselect {POLLUTION_NODEID}"
 )
-EXPECTED_COMPARE_COMMAND = f"python {DETECT_SCRIPT} --compare --runs 10 --workdir flaky-runs"
+EXPECTED_COMPARE_COMMAND = (
+    f"python {DETECT_SCRIPT} --compare --runs 10 --workdir flaky-runs --summary-file flaky-summary.json"
+)
+# 稳定标题（无日期 / run id / 用例名）：去重键，用例名变动不得产生新单。
+EXPECTED_ISSUE_TITLES = {
+    "1": "Nightly flaky detection: flaky tests detected",
+    "2": "Nightly flaky detection: run data incomplete",
+}
 # 5 分片 × 每片 2 轮 = 完整 10 轮；run-offset 必须按分片数递增，否则报告名冲突。
 EXPECTED_SHARD_OFFSETS = {"0": "0", "1": "2", "2": "4", "3": "6", "4": "8"}
 # `CI Gate` 的 needs 是 required check 的判定范围：拆分不得增删（尤其不得混入 advisory job）。
@@ -144,9 +151,106 @@ def test_detect_step_command_is_unchanged(nightly: dict[str, Any]) -> None:
 
 
 def test_compare_step_command_is_unchanged(nightly: dict[str, Any]) -> None:
-    run = " ".join(_step(nightly["jobs"][AGGREGATE_JOB], "Compare shard reports (advisory)")["run"].split())
+    """比较命令（轮次数 / workdir / 摘要文件）不得漂移，且必须导出退出码供建单步骤消费。"""
+    step = _step(nightly["jobs"][AGGREGATE_JOB], "Compare shard reports (advisory)")
+    run = step["run"].replace("\\\n", " ")
+    tokens = run.split()
 
-    assert run == EXPECTED_COMPARE_COMMAND
+    assert step["id"] == "compare"
+    start = tokens.index("python")
+    expected_tokens = EXPECTED_COMPARE_COMMAND.split()
+    assert tokens[start : start + len(expected_tokens)] == expected_tokens
+    # 退出码必须原样外传（step output）且仍以同一退出码结束本步骤：
+    # 新增输出不得软化判定语义（0/1/2 仍是唯一判定源）。
+    assert 'echo "exit_code=$rc" >> "$GITHUB_OUTPUT"' in run
+    assert 'exit "$rc"' in run
+
+
+def test_only_aggregate_job_can_write_issues(nightly: dict[str, Any]) -> None:
+    """写权限最小化：只允许汇总 job 持有 issues: write，顶层与分片 job 均不得有写权限。"""
+    assert nightly["permissions"] == {"contents": "read"}
+    assert nightly["jobs"][AGGREGATE_JOB]["permissions"] == {"contents": "read", "issues": "write"}
+    assert nightly["jobs"][SHARDS_JOB]["permissions"] == {"contents": "read"}
+    # 分片 job 不得出现建单步骤（写权限与建单逻辑只允许集中在一处，避免多处建单产生重复单）。
+    shard_uses = [step.get("uses", "") for step in nightly["jobs"][SHARDS_JOB]["steps"]]
+    assert not any("github-script" in uses for uses in shard_uses), shard_uses
+
+
+def _issue_step(nightly: dict[str, Any]) -> dict[str, Any]:
+    return _step(nightly["jobs"][AGGREGATE_JOB], "Create or append issue on flaky verdict")
+
+
+def test_issue_step_is_gated_by_detect_exit_code(nightly: dict[str, Any]) -> None:
+    """建单条件必须是「detect_flaky 退出码非空且非 0」：0 不建单、崩溃（无退出码）也不建单。"""
+    step = _issue_step(nightly)
+    condition = step["if"]
+
+    assert "always()" in condition
+    assert "steps.compare.outputs.exit_code != ''" in condition
+    assert "steps.compare.outputs.exit_code != '0'" in condition
+    assert step["env"]["DETECT_EXIT_CODE"] == "${{ steps.compare.outputs.exit_code }}"
+    # 复用仓库既有的 github-script 引用（不引入新 action），且必须是 40 位 SHA pin。
+    uses = step["uses"]
+    assert uses.startswith("actions/github-script@")
+    assert len(uses.rsplit("@", 1)[1].split()[0]) == 40
+
+
+def test_issue_titles_are_stable_and_split_by_verdict(nightly: dict[str, Any]) -> None:
+    """标题为稳定字符串（不含 run id / 日期 / 用例名），且 1 与 2 分成两个 Issue。"""
+    script = _issue_step(nightly)["with"]["script"]
+
+    for exit_code, title in EXPECTED_ISSUE_TITLES.items():
+        assert f"'{exit_code}': '{title}'" in script
+    assert "${{ github.run_id }}" not in script
+    assert "runId)" not in script
+    # 标题不得拼入易变内容：TITLES 映射值里不得出现 runId / 日期占位。
+    titles_block = script[script.index("const TITLES = {") : script.index("};", script.index("const TITLES = {"))]
+    assert "runId" not in titles_block
+    assert "${" not in titles_block
+
+
+def test_issue_dedup_appends_comment_instead_of_duplicate_issue(nightly: dict[str, Any]) -> None:
+    """同标题 open Issue 必须追加评论（分页遍历 + 排除 PR + 标题精确匹配），而非无条件新建。"""
+    script = _issue_step(nightly)["with"]["script"]
+
+    assert "github.rest.issues.listForRepo.endpoint.merge" in script
+    assert "github.paginate" in script
+    assert "!issue.pull_request" in script
+    assert "issue.title === wanted" in script
+    assert "github.rest.issues.createComment" in script
+    assert "github.rest.issues.create(" in script
+    # 同一 run 重跑（同 runId）不得重复追加评论，避免刷噪音。
+    assert "nightly-flaky-run:${context.runId}" in script
+    assert "comments.some(" in script
+
+
+def test_issue_automation_failure_is_visible_but_keeps_advisory(nightly: dict[str, Any]) -> None:
+    """建单失败：warning + 步骤置红（可见），但 job 仍 continue-on-error（run 不判红）。"""
+    job = nightly["jobs"][AGGREGATE_JOB]
+    script = _issue_step(nightly)["with"]["script"]
+
+    assert job["continue-on-error"] == "true"
+    assert "core.warning(`Failed to create/append flaky issue:" in script
+    assert "core.setFailed(`Flaky issue automation failed:" in script
+    # 未知退出码只留痕不建单（避免把「检测没跑起来」误报成「检出 flaky」）。
+    assert "skipping flaky issue automation" in script
+
+
+def test_issue_body_excludes_raw_logs(nightly: dict[str, Any]) -> None:
+    """R9：Issue 正文 / 评论不得携带原始日志或长断言输出，只允许 nodeid 与失败轮次。"""
+    script = _issue_step(nightly)["with"]["script"]
+
+    assert "longrepr" not in script
+    assert "stdout_summary" not in script
+    assert "flaky-summary.json" in script
+
+
+def test_issue_body_aligns_with_bug_report_template(nightly: dict[str, Any]) -> None:
+    """CLAUDE.md 要求建单使用仓库模板：API 建单只能对齐章节，故断言关键章节存在。"""
+    script = _issue_step(nightly)["with"]["script"]
+
+    for section in ("## Bug 描述", "## 复现步骤", "## 期望行为", "## 实际行为", "## 影响层"):
+        assert section in script
 
 
 def test_detect_flaky_inputs_exist_on_disk() -> None:
