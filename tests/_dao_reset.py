@@ -143,10 +143,19 @@ async def truncate_dao_tables(url: str) -> None:
 
     与 ``DROP SCHEMA public CASCADE`` + ``alembic upgrade head`` 的可观测结果等价：
     所有业务表 0 行且自增序列归零；表结构（含索引/约束/触发器）保持不变。
+
+    反射结果为空即 fail-fast（不允许静默空操作）：唯一可能原因是调用方传了未迁移的
+    默认库 URL 而非独占库 URL，静默放行会让用例读到上一个用例残留数据、或在不存在的
+    表上失败（CI 曾因某文件沿用默认库 URL 由此暴露）。
     """
     names = await public_table_names(url)
     if not names:
-        return
+        # R9：URL 含口令，异常消息只输出脱敏形态。
+        safe_url = make_url(url).render_as_string(hide_password=True)
+        raise RuntimeError(
+            f"TRUNCATE 目标库无 public 业务表（url={safe_url}）；"
+            "请确认传入的是 dao_embedded_url(real_embedded_pg.url) 独占库 URL"
+        )
     quoted_targets = ", ".join(_quote_identifier(name) for name in names)
     statement = "TRUNCATE TABLE " + quoted_targets + " RESTART IDENTITY CASCADE"
     conn = await asyncpg.connect(to_asyncpg_dsn(url), timeout=_FETCH_TIMEOUT_SECONDS)

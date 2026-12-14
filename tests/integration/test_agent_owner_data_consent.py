@@ -24,6 +24,7 @@ from core.agent_types import (
     DataConsentState,
 )
 from services.model_configuration_service import ModelConfigurationService
+from tests._dao_reset import dao_embedded_url
 from tests.integration.test_agent_dao_data_consent import (
     USER_SCOPE,
     _authorization,
@@ -100,7 +101,7 @@ class TestOwnerDataConsentEndToEnd:
     async def test_approve_then_authorize_allows_and_claims(
         self, real_embedded_pg, isolated_owner_config, monkeypatch
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         service = ModelConfigurationService(agent_dao=dao)
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         binding = await _approved_consent(dao, service, session_id, execution_id, round_id)
@@ -136,7 +137,7 @@ class TestOwnerDataConsentEndToEnd:
         assert binding is not None
 
     async def test_revoke_then_authorize_denies(self, real_embedded_pg, isolated_owner_config) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         service = ModelConfigurationService(agent_dao=dao)
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await _approved_consent(dao, service, session_id, execution_id, round_id)
@@ -151,7 +152,7 @@ class TestOwnerDataConsentEndToEnd:
         assert receipt.binding.state is DataConsentState.REVOKED
 
     async def test_update_non_pending_owner_state_machine_denies(self, real_embedded_pg, isolated_owner_config) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         service = ModelConfigurationService(agent_dao=dao)
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await _approved_consent(dao, service, session_id, execution_id, round_id)
@@ -173,7 +174,7 @@ class TestOwnerDataConsentEndToEnd:
         assert exc.value.code == AgentErrorCode.POLICY_DENIED
 
     async def test_operation_missing_propagates(self, real_embedded_pg, isolated_owner_config) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         service = ModelConfigurationService(agent_dao=dao)
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await _approved_consent(dao, service, session_id, execution_id, round_id)
