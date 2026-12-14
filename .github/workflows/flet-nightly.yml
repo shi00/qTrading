@@ -149,7 +149,7 @@ jobs:
       # E2E 串行参数对齐 ci_cd.yml embedded-tests 步骤的既有策略与注释理由。
       - name: Run anchor unit tests
         run: |
-          python -m pytest tests/unit/ui/test_anchor.py -v --tb=short
+          python -m pytest tests/unit/ui/test_anchor.py -q --tb=short
 
       - name: Run screener anchor smoke E2E (serial)
         env:
@@ -166,7 +166,7 @@ jobs:
           python -m pytest \
             -o addopts="" -p no:xdist -p no:randomly \
             tests/e2e/test_screener_anchor_smoke.py \
-            -v --tb=short
+            -q --tb=short
 
       - name: Run anchor E2E (navigation)
         env:
@@ -183,7 +183,7 @@ jobs:
         run: |
           python -m pytest \
             -o addopts="" -p no:xdist -p no:randomly \
-            tests/e2e/test_navigation.py -v --tb=short
+            tests/e2e/test_navigation.py -q --tb=short
 
       # 失败取证：app 子进程 stdout/stderr 只落在 logs/e2e-flet-app.log，job 日志里看不到
       # 退出原因（run 42008447714 的 3 个 setup error 因此无根因证据）。上传前按 R9 脱敏，
