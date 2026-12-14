@@ -1169,6 +1169,36 @@ def _claude_thinking_mode(model: str) -> str:
     return "none"
 
 
+#: 私有能力探测失败的一次性告警去重键（``<阶段>:<异常类型>``）。键空间只随
+#: litellm 的失败形态增长（导入失败 / 调用失败 × 少量异常类型），不随请求数增长。
+_anthropic_effort_probe_failure_keys: set[str] = set()
+
+
+def _reset_anthropic_effort_probe_warnings() -> None:
+    """清除私有 API 探测告警去重状态（测试隔离用，R7 合规）。"""
+
+    _anthropic_effort_probe_failure_keys.clear()
+
+
+def _warn_anthropic_effort_probe_failure(stage: str, model: str, provider: str | None, exc: BaseException) -> None:
+    """私有 API 探测失败按固定键去重告警（R9：只含模型名与异常类型，不含凭据/正文）。"""
+
+    key = f"{stage}:{type(exc).__name__}"
+    if key in _anthropic_effort_probe_failure_keys:
+        # 并发下至多多打一条重复告警，不影响返回值语义，故不加锁。
+        return
+    _anthropic_effort_probe_failure_keys.add(key)
+    logger.warning(
+        "[AIService] litellm AnthropicConfig._model_supports_effort_param 探测失败"
+        "(stage=%s, exc=%s)，Claude adaptive 思考档位将不下发 output_config.effort"
+        "（服务端取默认档）；疑似 litellm 私有 API 变更 (model=%s, provider=%s)",
+        stage,
+        type(exc).__name__,
+        model,
+        provider or "anthropic",
+    )
+
+
 def _anthropic_effort_param_supported(model: str, provider: str | None) -> bool:
     """litellm 成本表是否允许该模型通过 ``output_config.effort`` 承载思考档位。
 
@@ -1177,15 +1207,22 @@ def _anthropic_effort_param_supported(model: str, provider: str | None) -> bool:
     虽支持 adaptive thinking 却不支持该字段，直接下发会被 litellm 以
     ``BadRequestError`` 拒绝。能力查询失败时保守返回 ``False``：仍保留 adaptive
     摘要，只是不下发档位（服务端取默认档），绝不以未知参数触发出站失败。
+
+    所依赖的 ``_model_supports_effort_param`` 是 litellm 私有符号，升级后可能改名
+    或移除；探测失败（导入或调用异常）时按固定键去重打一次 ``WARNING``，避免
+    档位无声失效且不逐请求刷屏。``except Exception`` 不覆盖 ``CancelledError``
+    （``BaseException``），取消信号照常传播（R2）。
     """
 
     try:
         from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-    except Exception:
+    except Exception as exc:
+        _warn_anthropic_effort_probe_failure("import", model, provider, exc)
         return False
     try:
         return bool(AnthropicConfig._model_supports_effort_param(model, provider or "anthropic"))
-    except Exception:
+    except Exception as exc:
+        _warn_anthropic_effort_probe_failure("call", model, provider, exc)
         return False
 
 

@@ -24,6 +24,8 @@ import asyncio
 import base64
 import builtins
 import io
+import logging
+import sys
 from collections.abc import AsyncIterator
 from dataclasses import replace
 from types import SimpleNamespace
@@ -51,8 +53,10 @@ from core.model_management_types import (
 from services.ai_service.litellm_client import (
     LiteLLMChatAdapter,
     LiteLLMClient,
+    _anthropic_effort_param_supported,
     _build_cache_injection_points,
     _prompt_cache_key_for,
+    _reset_anthropic_effort_probe_warnings,
     _thinking_summary_request,
 )
 from utils.egress_ack import bind_egress_ack_permit, verify_egress_ack_permit
@@ -1591,6 +1595,73 @@ class TestChatInferenceAdapter:
         delegated.assert_awaited_once_with(
             request, conn, deadline, ctx, stream=True, response_format=None, on_event=on_event
         )
+
+
+class TestAnthropicEffortProbeObservability:
+    """R2-09：私有 API 探测失败必须可观测（去重告警），且不改变返回值语义。"""
+
+    @pytest.fixture(autouse=True)
+    def _reset_probe_warnings(self):
+        """告警去重状态为模块级，逐用例清零，避免跨用例污染（R7）。"""
+
+        _reset_anthropic_effort_probe_warnings()
+        yield
+        _reset_anthropic_effort_probe_warnings()
+
+    def test_import_failure_warns_once_and_returns_false(self, caplog):
+        """私有模块路径失效：降级为 False，且同一失败只告警一次。"""
+
+        with (
+            patch.dict(sys.modules, {"litellm.llms.anthropic.chat.transformation": None}),
+            caplog.at_level(logging.WARNING, logger="services.ai_service.litellm_client"),
+        ):
+            first = _anthropic_effort_param_supported("claude-opus-4-6", "anthropic")
+            second = _anthropic_effort_param_supported("claude-sonnet-4-6", "anthropic")
+
+        assert first is False
+        assert second is False
+        records = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert "stage=import" in message
+        # sys.modules 置 None 时导入器抛出 ModuleNotFoundError（ImportError 子类）。
+        assert "ModuleNotFoundError" in message
+        # 首次失败带出的模型名便于定位（非敏感），不打印异常正文。
+        assert "claude-opus-4-6" in message
+
+    def test_call_failure_warns_once_and_does_not_echo_exception_text(self, caplog):
+        """私有方法调用抛错：降级为 False，只告警一次，且不回显异常正文（R9）。"""
+
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        with (
+            patch.object(
+                AnthropicConfig,
+                "_model_supports_effort_param",
+                side_effect=RuntimeError("boom-api-key-123"),
+            ),
+            caplog.at_level(logging.WARNING, logger="services.ai_service.litellm_client"),
+        ):
+            first = _anthropic_effort_param_supported("claude-opus-4-6", "anthropic")
+            second = _anthropic_effort_param_supported("claude-haiku-4-6", "anthropic")
+
+        assert first is False
+        assert second is False
+        records = [record for record in caplog.records if record.levelno == logging.WARNING]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert "stage=call" in message
+        assert "RuntimeError" in message
+        assert "boom-api-key-123" not in message
+
+    def test_capability_answer_without_failure_stays_silent(self, caplog):
+        """探测成功时保持静默：Haiku 4.6 的「不支持」是正常结论，不得误报告警。"""
+
+        with caplog.at_level(logging.WARNING, logger="services.ai_service.litellm_client"):
+            assert _anthropic_effort_param_supported("claude-opus-4-6", "anthropic") is True
+            assert _anthropic_effort_param_supported("claude-haiku-4-6", "anthropic") is False
+
+        assert [record for record in caplog.records if record.levelno >= logging.WARNING] == []
 
 
 class TestPromptCachingBlocksP11:
