@@ -111,11 +111,14 @@ class GateCommand:
     ``tokens`` 必须由同一条真实执行命令承载且首 token 位于可执行位置；``exact=True``
     要求整条命令与 ``tokens`` 完全一致（防
     ``check_per_file_coverage.py --report`` 这类 advisory 模式顶替阻断门禁）。
+    ``allowed_step_conditions`` 非空时，承载该命令的 step 只允许缺省 ``if`` 或条件文本
+    在此白名单内（防把门禁 step 改成事件过滤后在 PR 上静默跳过）。
     """
 
     label: str
     tokens: tuple[str, ...]
     exact: bool = False
+    allowed_step_conditions: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -225,6 +228,8 @@ SIDECAR_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
                 ("python", "../../scripts/check_failure_injection_coverage.py"),
                 # exact：命令只能是默认正本的无参形式，防止 CI 侧加 --matrix 指向别的文件绕过门禁。
                 exact=True,
+                # 只允许平台过滤（静态文本检查单平台执行）；改成事件过滤即等于在 PR 上跳过门禁。
+                allowed_step_conditions=("matrix.os == 'linux'",),
             ),
         ),
         required_files=(
@@ -505,23 +510,34 @@ def _check_step_evidence(
     strict_condition: bool,
     reject_swallow: bool,
     pytest_required: bool,
+    allowed_conditions: tuple[str, ...] = (),
 ) -> None:
     """必需命令必须由该 job 内真实执行（未被关闭、非只收集、未吞失败）的 step 承载。
 
     ``reject_swallow`` 为真时由本函数负责该 step 的吞失败检查（``continue-on-error``
     与 run 内 ``|| true`` 等标记）；``docs-ci.yml`` / ``ci-aux-gate.yml`` 由 job 级
-    ``_check_swallow`` 统一覆盖，故传假避免重复报错。
+    ``_check_swallow`` 统一覆盖，故传假避免重复报错。``allowed_conditions`` 非空时只允许
+    缺省 ``if`` 或条件文本命中白名单（防把门禁 step 改成事件过滤后静默跳过）。
     """
     if not candidates:
         errors.append(f"{label}: job `{job_id}` 未选择必需命令 `{display}`（echo/注释/字符串参数不构成执行证据）")
         return
 
     problems: list[str] = []
+    # 与 step 条件走同一归一化（去 ${{ }} 与首尾引号、压缩空白），避免引号剥离差异造成误报。
+    normalized_allowed = {
+        normalized for item in allowed_conditions if (normalized := _condition_text(item)) is not None
+    }
     for index, step, matched in candidates:
         condition_problem = _step_condition_problem(step, strict=strict_condition)
         if condition_problem is not None:
             problems.append(f"step[{index}] {condition_problem}")
             continue
+        if allowed_conditions:
+            condition = _condition_text(step.get("if"))
+            if condition is not None and condition not in normalized_allowed:
+                problems.append(f"step[{index}] 带 `if: {step.get('if')}`，只允许 {list(allowed_conditions)}")
+                continue
         if reject_swallow:
             continue_on_error = _continue_on_error_problem(step)
             if continue_on_error is not None:
@@ -576,6 +592,7 @@ def _check_gate_command(
         strict_condition=False,
         reject_swallow=True,
         pytest_required=False,
+        allowed_conditions=gate.allowed_step_conditions,
     )
 
 

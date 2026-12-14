@@ -417,6 +417,22 @@ class TestSidecarGateContract:
         errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
         assert any("未选择必需命令" in e and "check_failure_injection_coverage.py" in e for e in errors), errors
 
+    def test_event_filter_replacing_platform_filter_is_rejected(self, tmp_path: Path) -> None:
+        """把门禁 step 改成事件过滤等于在 PR 上静默跳过，必须拦截。"""
+
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            _step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py")["if"] = (
+                "github.event_name == 'workflow_dispatch'"
+            )
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("只允许" in e and "lint-test" in e for e in errors), errors
+
+    def test_platform_filter_on_check_step_is_not_rejected(self, tmp_path: Path) -> None:
+        """平台过滤（静态检查只在 Linux 跑一次）是合法设计，不得误报。"""
+        # 真实 sidecar.yml 已带该条件，正例由 TestRealRepoPasses 覆盖；此处再显式断言一次。
+        assert _meta_module().check_repo(_build_repo(tmp_path)) == []
+
     def test_disabling_lint_test_job_is_rejected(self, tmp_path: Path) -> None:
         def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
             sidecar["jobs"]["lint-test"]["if"] = "false"
