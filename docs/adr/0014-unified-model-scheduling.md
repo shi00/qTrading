@@ -128,9 +128,9 @@ clamp 至剩余 deadline）。`pyproject.toml` 中 `tenacity>=9.2.1,<10` 仍作�
 Tenacity，须补充实现；若接受自管退避，须另立决策修订 §1 / Consequences / Alternatives。
 本勘误仅记录文档与实现的差异，不修改决策正文（遵守 ADR 追加不可变原则）。
 
-> 2026-12-10 现状补注（检视报告 §5 文档同步；P0-7 / P1-4）
+> 2026-12-10 现状补注（检视报告 §5 文档同步；P0-7 / P1-4；2026-12-14 按检视 R2-05 修订为已闭环现状）
 
-**P0-7 严格出站客户端池化与停机释放（已落地，附一处残留缺口）**：strict 新链
+**P0-7 严格出站客户端池化与停机释放（已闭环）**：strict 新链
 （`max_retries=0`）的 `AsyncOpenAI` / `AsyncAzureOpenAI` 由
 `services/ai_service/litellm_client.py` 的 `_StrictClientPool` 复用——loop-local 有界 LRU
 （经 `_get_strict_client_pool()` 走 `get_loop_local`，符合 R11），键为
@@ -142,11 +142,16 @@ strict 新链，不与旧链（`num_retries=2`）共用；单测 patch 客户端
 构造 + 一次性关闭」。停机清理由 `app/bootstrap.py::bind_scheduling_cleanup` 把
 `aclose_strict_client_pool` 注册为非关键清理回调（失败降级，不阻断退出）；测试隔离经
 `reset_strict_client_pool()`（`AIService._reset_singleton`）丢弃实例而不关闭。
-**残留缺口（main @ f4b0707c4 基线现状，检视 F-11；修复跟踪 PR #2779）**：`AIService.reload_config()` 重建 client、失效 Router
-并清理 loop-local 信号量，但未同步重置或关闭 strict 池；凭据或端点轮换会换用新池键，旧键
-条目不再被使用，但仍占用连接资源，直至 LRU 淘汰或停机关闭。
+**热重载清理闭环（残留缺口登记于 main @ f4b0707c4 基线现状，检视 F-11；现已在代码中闭环）**：
+`services/ai_service/__init__.py::AIService.reload_config()` 在重建 client、
+失效 Router 并清理 loop-local 信号量之外，已调用 `services/ai_service/litellm_client.py` 的
+`invalidate_strict_client_pool()`——`_StrictClientPool.invalidate_idle()` 立即调度关闭空闲旧
+client 并从池键移除，在用旧 client 的池键记入 `_stale_keys`，待 `release()` 引用计数归零后关闭；
+`acquire()` 在同键复用时撤销该过期标记（凭据重新启用不得误关新在途请求持有的 client）。凭据或
+端点轮换因此不再残留旧键连接直至 LRU 淘汰或停机；无运行中事件循环时该 helper 返回 `False` 且
+不改动池（不得只移除引用而不关闭）。
 
-**P1-4 统一链 `on_chunk` 透传（执行器与内层适配器已就绪，组合根存在断点）**：单并发选股
+**P1-4 统一链 `on_chunk` 透传（执行器、内层适配器与组合根均已闭环）**：单并发选股
 分析 `services/ai_service/stock_analysis.py::_execute_scenario_analysis` 把 `on_chunk` 传入
 `ScenarioExecutor.execute(..., *, on_chunk=...)`；执行器经 `_make_tracked_chunk` 先置位
 `_LegacyChunkExposure.emitted` 再透传，并由 `_legacy_invoke` 按 `_accepts_on_chunk`
@@ -154,10 +159,13 @@ strict 新链，不与旧链（`num_retries=2`）共用；单测 patch 客户端
 非流式调用形态（向后兼容）。内层适配器
 `services/ai_service/litellm_client.py::LiteLLMChatAdapter.invoke` 声明 keyword-only
 `on_chunk` 并原样交给 `LiteLLMClient.invoke_single_connection`：`on_chunk` 非空走
-`_consume_unified_single_stream` 真流，为空走非流式分支。**现状断点（main @ f4b0707c4 基线
-现状，检视 F-01；修复跟踪 PR #2775）**：生产组合根注册的包装类
-`app/bootstrap.py::_LiteLLMChatAdapter.invoke` 未声明 `on_chunk`，`_accepts_on_chunk` 判为
-`False`，生产链路因此静默降级为非流式。修复契约为：组合根包装类必须与内层适配器同签名
-声明 keyword-only `on_chunk: Callable[[str, bool], None] | None = None` 并原样透传，任何包装
-层不得省略该形参。执行器侧附带语义已生效：一旦向调用方公开过任何分片，其后失败不重试、
-不换候选（`stop_traversal=exposure.emitted`，防拼接两段文本）。
+`_consume_unified_single_stream` 真流，为空走非流式分支。**组合根闭环（断点登记于 main @
+f4b0707c4 基线现状，检视 F-01；现已在代码中闭环）**：生产组合根注册的包装类
+`app/bootstrap.py::_LiteLLMChatAdapter.invoke` 已声明 keyword-only
+`on_chunk: Callable[[str, bool], None] | None = None`，并原样以 keyword 透传给内层
+`LiteLLMChatAdapter.invoke`，`_accepts_on_chunk` 因此判为 `True`，生产链路走真流式而非静默降级
+为非流式。该契约由 `tests/unit/test_bootstrap_litellm_adapter.py` 锁定：组合根与内层适配器均被
+`_accepts_on_chunk` 判定支持，`on_chunk` 为 keyword-only 且默认 `None`，透传按对象身份一致
+（缺省时显式传 `None`，不做条件性丢弃）。组合根包装类必须与内层适配器同签名声明该形参，任何包装
+层不得省略——该要求对后续新增包装层持续有效。执行器侧附带语义已生效：一旦向调用方公开过任何
+分片，其后失败不重试、不换候选（`stop_traversal=exposure.emitted`，防拼接两段文本）。
