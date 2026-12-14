@@ -327,11 +327,18 @@ def test_validate_baseline_rejects_bool_schema_version() -> None:
 
 
 def test_validate_baseline_accepts_repository_file() -> None:
+    """仓库真实基线必须能被加载并通过 schema 校验，且保持「水位可达」自洽性。
+
+    不冻结具体水位与实测值：棘轮每次抬升都会改写 ``overall_bp`` / ``watermark_bp`` /
+    ``last_observed``（如 #2799：8500 → 9231），冻结字面量会让每次抬升后全仓单测变红。
+    数值演化与跨版本单调性由 ``scripts/check_coverage_ratchet.py --guard`` 判定。
+    """
     repo_baseline = Path(__file__).resolve().parents[2] / BASELINE_NAME
     data = ratchet.load_baseline(repo_baseline)
-    assert ratchet.effective_bp(data) == 8500
-    assert data["noise_margin_bp"] == 20
-    assert data["last_observed"] == {"measured_bp": 0, "denominator": 0, "fragments": 0}
+    assert data["schema_version"] == ratchet.SCHEMA_VERSION
+    measured = data["last_observed"]["measured_bp"]
+    if measured > 0:
+        assert data["overall_bp"] <= measured, "基线水位不得高于最近一次实测（guard 判为不可达）"
 
 
 # ---- --guard：bootstrap 与输入非法 ----
