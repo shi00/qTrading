@@ -19,12 +19,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from sqlalchemy import insert, text
 
 from core.agent_types import (
@@ -44,27 +42,16 @@ from data.persistence.models import (
     AgentRound,
     AgentSession,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _DIGEST = "c" * 64
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -245,7 +232,7 @@ class TestSaveReadMark:
     ) -> None:
         """状态变化同事务追加 read_mark_saved；同状态重写不产生第二条（R2-I21）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_message(dao, message_id="m-1", session_seq=1)
 
@@ -263,7 +250,7 @@ class TestSaveReadMark:
     async def test_no_change_mark_writes_no_event(self, real_embedded_pg: ConnectionInfo) -> None:
         """无变化标记（同水位同集合）只回执重放，不追加零信息事件（R2-I21）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1", event_seq=5)
         await _seed_message(dao, message_id="m-1", session_seq=1)
 
@@ -278,7 +265,7 @@ class TestSaveReadMark:
         await dao.engine.dispose()  # type: ignore[union-attr]
 
     async def test_exact_ids_merge_and_persist(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_message(dao, message_id="m-1", session_seq=1)
         await _seed_message(dao, message_id="m-2", session_seq=2)
@@ -288,7 +275,9 @@ class TestSaveReadMark:
         assert receipt.read_target_count == 3
         assert receipt.replayed is False
 
-        _last, _batch, _postponed, targets = await _read_marker(real_embedded_pg.url, "u1", "session", "s1")
+        _last, _batch, _postponed, targets = await _read_marker(
+            dao_embedded_url(real_embedded_pg.url), "u1", "session", "s1"
+        )
         assert targets is not None
         assert targets["message_ids"] == ["m-1", "m-2"]
         assert targets["artifact_refs"] == ["a-1@2"]
@@ -296,12 +285,12 @@ class TestSaveReadMark:
     async def test_snapshot_projection_round_trip(self, real_embedded_pg: ConnectionInfo) -> None:
         """保存→快照投影往返得到真实精确 ID（检视 D14）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_message(dao, message_id="m-1", session_seq=1)
         await _seed_artifact(dao, artifact_id="a-1", version=2)
         await dao.save_read_mark_max(_mark(message_ids=("m-1",), artifact_refs=("a-1@2",)))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             rows = (
                 await conn.execute(
@@ -320,7 +309,7 @@ class TestSaveReadMark:
     async def test_other_session_message_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """检视 D14：他会话消息不得并入本会话已读并集。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_session(dao, "u1", "s2")
         await _seed_message(dao, message_id="m-2", session_id="s2", session_seq=1)
@@ -328,7 +317,7 @@ class TestSaveReadMark:
             await dao.save_read_mark_max(_mark(message_ids=("m-2",)))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
         # 拒绝先于写事实：marker 行不存在
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             count = (
                 await conn.execute(
@@ -341,7 +330,7 @@ class TestSaveReadMark:
     async def test_forged_artifact_ref_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """检视 D14：他会话/不存在的成果引用不得写成已读。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_artifact(dao, artifact_id="a-1", version=1)
         with pytest.raises(AgentServiceError) as excinfo:
@@ -351,7 +340,7 @@ class TestSaveReadMark:
     async def test_future_watermark_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """检视 D14：超过会话可靠事件水位的未来水位不得写成已读。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1", event_seq=5)
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_read_mark_max(_mark(observed_through_seq=6))
@@ -360,7 +349,7 @@ class TestSaveReadMark:
     async def test_scope_digest_bound_to_persisted_watermark(self, real_embedded_pg: ConnectionInfo) -> None:
         """检视 D14：同一 marker 只承载单一观测范围摘要，digest 变化即拒绝。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1", event_seq=100)
         await dao.save_read_mark_max(_mark(observed_through_seq=42))
         with pytest.raises(AgentServiceError) as excinfo:
@@ -378,7 +367,7 @@ class TestSaveReadMark:
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
     async def test_watermark_greatest_out_of_order(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1", event_seq=42)
         first = await dao.save_read_mark_max(_mark(observed_through_seq=42))
         assert first.last_seq == 42
@@ -388,7 +377,7 @@ class TestSaveReadMark:
         assert replay.replayed is True
 
     async def test_union_merge_keeps_previous_targets(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_message(dao, message_id="m-1", session_seq=1)
         await _seed_message(dao, message_id="m-2", session_seq=2)
@@ -405,13 +394,15 @@ class TestSaveReadMark:
         assert third.replayed is True
         assert third.read_target_count == 3
 
-        _last, _batch, _postponed, targets = await _read_marker(real_embedded_pg.url, "u1", "session", "s1")
+        _last, _batch, _postponed, targets = await _read_marker(
+            dao_embedded_url(real_embedded_pg.url), "u1", "session", "s1"
+        )
         assert targets is not None
         assert targets["message_ids"] == ["m-1", "m-2"]
         assert targets["artifact_refs"] == ["a-1@1"]
 
     async def test_unknown_session_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_read_mark_max(_mark(session_id="missing"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
@@ -419,13 +410,13 @@ class TestSaveReadMark:
     async def test_empty_mark_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """检视闭环 m-4 回归锚：无精确身份亦无水位的空标记不落行（不造零信息事实）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.save_read_mark_max(_mark())
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             count = (
                 await conn.execute(
@@ -436,7 +427,7 @@ class TestSaveReadMark:
         await engine.dispose()
 
     async def test_scope_pair_rejected_before_db(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         bad = ReadMarkCommand(
             user_scope="u1",
@@ -462,19 +453,21 @@ class TestSaveReadMark:
 
 class TestDecisionBatch:
     async def test_begin_batch_monotone(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         first = await dao.begin_decision_batch(user_scope="u1")
         assert first.batch_seq == 1
         assert first.replayed is False
         second = await dao.begin_decision_batch(user_scope="u1")
         assert second.batch_seq == 2
 
-        _last, batch, postponed, _targets = await _read_marker(real_embedded_pg.url, "u1", "global", "u1")
+        _last, batch, postponed, _targets = await _read_marker(
+            dao_embedded_url(real_embedded_pg.url), "u1", "global", "u1"
+        )
         assert batch == 2
         assert postponed == 0
 
     async def test_postpone_greatest_and_out_of_order(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.begin_decision_batch(user_scope="u1")  # batch 1
         fact = await dao.postpone_decision_batch(user_scope="u1", through_batch_seq=1)
         assert fact.postponed_through_seq == 1
@@ -490,7 +483,7 @@ class TestDecisionBatch:
         assert later.batch_seq == 2
 
     async def test_postpone_without_batch_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.postpone_decision_batch(user_scope="u1", through_batch_seq=1)
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
@@ -499,20 +492,20 @@ class TestDecisionBatch:
         """检视闭环 m-7 回归锚：暂缓尚不存在的批次（through > batch_seq）拒绝，
         不预置未来批次为已暂缓（AC33「稍后仅现批次」）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.begin_decision_batch(user_scope="u1")  # batch 1
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.postpone_decision_batch(user_scope="u1", through_batch_seq=2)
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
     async def test_batch_and_session_marks_coexist(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_message(dao, message_id="m-1", session_seq=1)
         await dao.begin_decision_batch(user_scope="u1")
         await dao.save_read_mark_max(_mark(message_ids=("m-1",)))
         # 两类 marker 行独立共存（global 行 session_id NULL）
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             rows = (
                 await conn.execute(

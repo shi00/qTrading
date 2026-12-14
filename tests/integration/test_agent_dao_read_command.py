@@ -16,13 +16,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import re
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import text
 
 from core.agent_types import (
     AcceptRequest,
@@ -39,27 +36,16 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentCommand, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _WIRE_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -126,7 +112,7 @@ def _ref(
 class TestReadCommandFacts:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_reads_initial_states_after_accept(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         accepted = await dao.accept_request(_request())
 
@@ -146,7 +132,7 @@ class TestReadCommandFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_other_user_scope_not_found(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
 
@@ -157,7 +143,7 @@ class TestReadCommandFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_ref_scope_mismatch_rejected_before_lookup(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
 
@@ -169,7 +155,7 @@ class TestReadCommandFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unknown_command_id_not_found(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -182,7 +168,7 @@ class TestReadCommandFacts:
     async def test_source_module_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """回执必须与传入引用同源：同 command_id 但 source_module 不符 → 拒绝回显。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
 
@@ -195,7 +181,7 @@ class TestReadCommandFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_business_request_id_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
 
@@ -210,7 +196,7 @@ class TestReadCommandFacts:
     async def test_expected_revision_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """预期版不符同样拒绝：不以「命令存在」掩盖调用方引用与存行不一致。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
 
@@ -227,7 +213,7 @@ class TestReadCommandFacts:
     ) -> None:
         """无根意图键的存行（如链到叶执行）不比对来源/业务请求：无权威事实不猜拒。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
             await conn.execute(
@@ -262,7 +248,7 @@ class TestReadCommandFacts:
     async def test_same_key_across_targets_resolved_by_exact_target(self, real_embedded_pg: ConnectionInfo) -> None:
         """同一命令键在不同合法 target 下并存：按准确 target 各自查回（D20/T-07）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_session(dao, "u1", "s2")
         await dao.accept_request(_request(session_id="s1"))
@@ -279,14 +265,14 @@ class TestReadCommandFacts:
     async def test_same_key_across_targets_reads_back_after_restart(self, real_embedded_pg: ConnectionInfo) -> None:
         """丢回执/重启：新 DAO/新连接仍按身份查回原记录，不因历史多行残留变永久歧义。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_session(dao, "u1", "s2")
         await dao.accept_request(_request(session_id="s1"))
         await dao.accept_request(_request(session_id="s2", business_request_id="req-2"))
         await dao.engine.dispose()  # type: ignore[union-attr]
 
-        restarted = AgentDao(create_test_engine(real_embedded_pg.url))
+        restarted = AgentDao(create_test_engine(dao_embedded_url(real_embedded_pg.url)))
         first = await restarted.read_command(_ref(business_request_id="req-1"), user_scope="u1", target_id="s1")
         second = await restarted.read_command(_ref(business_request_id="req-2"), user_scope="u1", target_id="s2")
 
@@ -298,7 +284,7 @@ class TestReadCommandFacts:
     async def test_same_target_repeat_submission_reads_back_once(self, real_embedded_pg: ConnectionInfo) -> None:
         """同 target 同键重传只留原记录：丢回执后再查仍唯一命中。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         accepted = await dao.accept_request(_request())
         await dao.accept_request(_request())
@@ -324,7 +310,7 @@ class TestReadCommandFacts:
     async def test_exact_target_never_falls_back_to_other_target(self, real_embedded_pg: ConnectionInfo) -> None:
         """T-07：准确 target 下无该命令即 not found，不回同域另一 target 的同键记录。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
             for record_id, target in (("cmd-dup-1", "s1"), ("cmd-dup-2", "s2")):
                 await conn.execute(
@@ -354,7 +340,7 @@ class TestReadCommandFacts:
     async def test_exact_target_selects_that_targets_record(self, real_embedded_pg: ConnectionInfo) -> None:
         """准确 target 下按存储 PK 定位该 target 的记录（不跨 target 择一，T-07）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
             for record_id, target in (("cmd-dup-1", "s1"), ("cmd-dup-2", "s2")):
                 await conn.execute(
@@ -381,7 +367,7 @@ class TestReadCommandFacts:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unreadable_stored_error_code_is_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]

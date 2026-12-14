@@ -20,11 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from datetime import UTC, datetime
 
 import pytest
-import sqlalchemy as sa
-from alembic import command
 from sqlalchemy import insert, text
 
 from core.agent_types import (
@@ -53,25 +50,14 @@ from data.persistence.models import (
     AgentSession,
     AgentSourceLink,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -249,7 +235,7 @@ async def _seed_graph(dao: AgentDao) -> None:
 
 class TestStopSourceUse:
     async def test_stop_disables_source_and_known_closure(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
 
         receipt = await dao.stop_source_use(_stop(source_id="src-1"))
@@ -258,7 +244,7 @@ class TestStopSourceUse:
         assert receipt.disabled_revision == 2  # 禁用行 revision 推进后落定（GREATEST 旧值 0, 新值 2）
         assert receipt.disabled_at is not None
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             asset = (
                 await conn.execute(
@@ -293,14 +279,14 @@ class TestStopSourceUse:
         await engine.dispose()
 
     async def test_stop_replay_returns_original_fact(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         first = await dao.stop_source_use(_stop(source_id="src-1", command_id="cmd-1"))
         replay = await dao.stop_source_use(_stop(source_id="src-1", command_id="cmd-2"))
         assert replay.already_disabled is True
         assert replay.disabled_revision == first.disabled_revision
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             revision = (
                 await conn.execute(
@@ -311,7 +297,7 @@ class TestStopSourceUse:
         await engine.dispose()
 
     async def test_stop_unknown_source_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.stop_source_use(_stop(source_id="missing"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
@@ -324,7 +310,7 @@ class TestStopSourceUse:
 
 class TestListSourceConsumers:
     async def test_lists_known_edges(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         page = await dao.list_source_consumers(user_scope="u1", source_id="src-1", source_version="1")
         assert page.source_id == "src-1"
@@ -337,7 +323,7 @@ class TestListSourceConsumers:
         assert all(c.disabled_inherited is True for c in after.consumers)
 
     async def test_unknown_source_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.list_source_consumers(user_scope="u1", source_id="missing", source_version="1")
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
@@ -350,7 +336,7 @@ class TestListSourceConsumers:
 
 class TestClaimSourceVersions:
     async def test_claim_binds_revisions_and_persists(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         await _seed_operation(dao, "u1", "op-1")
 
@@ -359,7 +345,7 @@ class TestClaimSourceVersions:
         assert [b.source_id for b in fact.bindings] == ["d-1", "src-1"]  # 绑定按锁定序回传
         assert all(b.disabled_revision == 0 for b in fact.bindings)
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             claims = (
                 await conn.execute(
@@ -376,7 +362,7 @@ class TestClaimSourceVersions:
         await engine.dispose()
 
     async def test_claim_replay_and_conflict(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         await _seed_operation(dao, "u1", "op-1")
         first = await dao.claim_source_versions(_claim("claim-1", (_ref("src-1"),)))
@@ -390,7 +376,7 @@ class TestClaimSourceVersions:
         _expect_error(excinfo, AgentErrorCode.INPUT_CONFLICT)
 
     async def test_claim_after_disable_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         await _seed_operation(dao, "u1", "op-1")
         await dao.stop_source_use(_stop(source_id="src-1"))
@@ -401,7 +387,7 @@ class TestClaimSourceVersions:
         assert "src-1@1" in excinfo.value.sanitized_message
 
     async def test_claim_derived_blocked_by_ancestor_disable(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         await _seed_operation(dao, "u1", "op-1")
         await dao.stop_source_use(_stop(source_id="src-1"))
@@ -412,7 +398,7 @@ class TestClaimSourceVersions:
         _expect_error(excinfo, AgentErrorCode.SOURCE_DISABLED)
 
     async def test_claim_wins_then_disable_keeps_claim(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         await _seed_operation(dao, "u1", "op-1")
         won = await dao.claim_source_versions(_claim("claim-w", (_ref("src-1"),)))
@@ -430,7 +416,7 @@ class TestClaimSourceVersions:
         _expect_error(excinfo, AgentErrorCode.SOURCE_DISABLED)
 
     async def test_claim_unknown_operation_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.claim_source_versions(_claim("claim-1", (_ref("src-1"),), operation_id="missing"))
@@ -441,11 +427,11 @@ class TestClaimSourceVersions:
         冲突序列化）。外部连接持 link-2（src-1→d-1 派生边）行锁期间，claim(d-1)
         必须被阻塞；锁释放后才能完成。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         await _seed_operation(dao, "u1", "op-1")
 
-        blocker = create_test_engine(real_embedded_pg.url)
+        blocker = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         conn2 = await blocker.connect()
         try:
             await conn2.execute(text("SELECT link_id FROM agent_source_link WHERE link_id = 'link-2' FOR UPDATE"))
@@ -461,7 +447,7 @@ class TestClaimSourceVersions:
             await blocker.dispose()
 
     async def test_claim_unknown_source_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_graph(dao)
         await _seed_operation(dao, "u1", "op-1")
         with pytest.raises(AgentServiceError) as excinfo:
@@ -469,7 +455,7 @@ class TestClaimSourceVersions:
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
     async def test_claim_empty_sources_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao, "u1", "op-1")
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.claim_source_versions(_claim("claim-1", ()))
@@ -535,7 +521,7 @@ class TestStopKeepsFrozenSourceFacts:
     """真实登记 → 禁用 → 读取：历史返回冻结事实，当前状态显式 stopped。"""
 
     async def test_read_after_stop_returns_frozen_facts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "e1", "root", "root")
         await _seed_round(dao)

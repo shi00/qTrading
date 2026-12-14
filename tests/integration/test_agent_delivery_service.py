@@ -9,7 +9,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import sys
 from dataclasses import replace
@@ -17,7 +16,6 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from alembic import command
 from sqlalchemy import insert, text
 
 from core.agent_types import (
@@ -42,7 +40,8 @@ from data.persistence.models import (
 from services.agent_service.delivery import WindowsManagedFileStore
 from services.agent_service.delivery_render import read_delivery_fields
 from services.agent_service.delivery_service import DeliveryCommandService, DeliveryContext
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [
     pytest.mark.integration,
@@ -54,19 +53,8 @@ USER_SCOPE = "synthetic-user"
 _CLOCK = "2026-11-15T08:00:00.000000Z"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    await asyncio.to_thread(command.upgrade, make_alembic_cfg(url), "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -266,7 +254,7 @@ async def _stored_manifest(dao: AgentDao):
 class TestDeliveryRoundTrip:
     @pytest.mark.asyncio
     async def test_publishes_without_staging_residue(self, real_embedded_pg, tmp_path: Path) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed(dao, body_text="成果正文")
         target = tmp_path / "研究结果.md"
 
@@ -293,7 +281,7 @@ class TestDeliveryRoundTrip:
     @pytest.mark.asyncio
     async def test_long_body_is_delivered_across_cursors(self, real_embedded_pg, tmp_path: Path) -> None:
         body = "长" * 250_000
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed(dao, body_text=body)
         target = tmp_path / "long.csv"
 
@@ -306,7 +294,7 @@ class TestDeliveryRoundTrip:
 
     @pytest.mark.asyncio
     async def test_non_standard_source_state_is_recorded_as_unknown(self, real_embedded_pg, tmp_path: Path) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed(dao, body_text="正文", source_state="current")
         target = tmp_path / "state.md"
 
@@ -319,7 +307,7 @@ class TestDeliveryRoundTrip:
 class TestCancelKeepsOldTarget:
     @pytest.mark.asyncio
     async def test_cancel_before_publish_leaves_existing_file_untouched(self, real_embedded_pg, tmp_path: Path) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed(dao, body_text="新成果")
         target = tmp_path / "existing.md"
         target.write_bytes(b"old content")

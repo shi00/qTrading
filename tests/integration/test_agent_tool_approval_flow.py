@@ -20,11 +20,9 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from pydantic_ai import DeferredToolRequests, ToolDenied
 from pydantic_ai.external_events import resolve_external_event
 from pydantic_ai.messages import ToolCallPart
-from sqlalchemy import text
 
 from core.agent_types import (
     AcceptRequest,
@@ -58,7 +56,8 @@ from services.agent_service.mcp_tools import (
 )
 from services.agent_service.tool_grants import DaoToolGrantPort
 from services.agent_service.tool_runtime import ToolRunScope, ToolRuntime
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -145,20 +144,8 @@ class _Validator:
         return None
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -203,7 +190,7 @@ def _request(user_scope: str = "u1", session_id: str = "s1") -> AcceptRequest:
 
 
 async def _full_setup(real_embedded_pg: ConnectionInfo) -> tuple[AgentDao, str, str]:
-    dao = await _setup(real_embedded_pg.url)
+    dao = await _setup(dao_embedded_url(real_embedded_pg.url))
     await _seed_session(dao, "u1", "s1")
     receipt = await dao.accept_request(_request())
     bind_receipt = await dao.bind_actual_input(

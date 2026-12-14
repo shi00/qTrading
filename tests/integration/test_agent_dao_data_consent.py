@@ -18,14 +18,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import replace
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import (
     AcceptRequest,
@@ -61,7 +59,8 @@ from data.persistence.models import (
     AgentOperation,
     AgentSession,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -72,20 +71,8 @@ SELECTED_RANGE_DIGEST = "548d12d686601e50452f7cd140e44b26138e8c0f41dc52a68a32081
 SCOPE_DIGEST = "29aa96ad9f423ef236d5e2b8b06f566cbc69ac5385ef10d6dcd6e36dc44f83fa"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -356,7 +343,7 @@ def _code_of(excinfo: pytest.ExceptionInfo[AgentServiceError]) -> AgentErrorCode
 
 class TestSaveDataConsentDecision:
     async def test_create_writes_decision_and_command(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         binding = _binding(execution_id=execution_id, round_id=round_id)
         result = await dao.save_data_consent_decision(
@@ -394,7 +381,7 @@ class TestSaveDataConsentDecision:
     async def test_save_appends_command_changed_event_once(self, real_embedded_pg) -> None:
         """许可保存同事务追加 command_changed；同命令键重放不重复（R2-I21）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         cmd = _save_command(
             _binding(execution_id=execution_id, round_id=round_id),
@@ -414,7 +401,7 @@ class TestSaveDataConsentDecision:
         assert events[0].subject_revision == 1
 
     async def test_replay_same_payload_returns_original(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         cmd = _save_command(
             _binding(execution_id=execution_id, round_id=round_id),
@@ -437,7 +424,7 @@ class TestSaveDataConsentDecision:
             assert count == 1
 
     async def test_same_key_different_input_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await dao.save_data_consent_decision(
             _save_command(
@@ -466,7 +453,7 @@ class TestSaveDataConsentDecision:
         assert _code_of(exc) == AgentErrorCode.INPUT_CONFLICT
 
     async def test_create_when_decision_exists_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await dao.save_data_consent_decision(
             _save_command(
@@ -491,7 +478,7 @@ class TestSaveDataConsentDecision:
         assert _code_of(exc) == AgentErrorCode.INPUT_CONFLICT
 
     async def test_update_revision_cas_appends(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await dao.save_data_consent_decision(
             _save_command(
@@ -530,7 +517,7 @@ class TestSaveDataConsentDecision:
             assert payload.consent_revision == 2
 
     async def test_update_stale_revision_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await dao.save_data_consent_decision(
             _save_command(
@@ -567,7 +554,7 @@ class TestSaveDataConsentDecision:
         assert _code_of(exc) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_update_missing_decision_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.save_data_consent_decision(
@@ -596,7 +583,7 @@ class TestRevokeDataConsentDecision:
         )
 
     async def test_revoke_from_approved(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         receipt = await dao.revoke_data_consent_decision(_revoke_command(1))
@@ -631,7 +618,7 @@ class TestRevokeDataConsentDecision:
             assert cmd.receipt_payload is not None
 
     async def test_replay_returns_original_receipt(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         cmd = _revoke_command(1)
@@ -650,7 +637,7 @@ class TestRevokeDataConsentDecision:
             assert count == 1
 
     async def test_same_key_different_input_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         await dao.revoke_data_consent_decision(_revoke_command(1))
@@ -659,7 +646,7 @@ class TestRevokeDataConsentDecision:
         assert _code_of(exc) == AgentErrorCode.INPUT_CONFLICT
 
     async def test_already_revoked_policy_denied(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         await dao.revoke_data_consent_decision(_revoke_command(1, client_command_id="revoke-cmd-1"))
@@ -668,7 +655,7 @@ class TestRevokeDataConsentDecision:
         assert _code_of(exc) == AgentErrorCode.POLICY_DENIED
 
     async def test_stale_revision_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         with pytest.raises(AgentServiceError) as exc:
@@ -676,7 +663,7 @@ class TestRevokeDataConsentDecision:
         assert _code_of(exc) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_missing_decision_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_research_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.revoke_data_consent_decision(_revoke_command(1))
@@ -685,7 +672,7 @@ class TestRevokeDataConsentDecision:
 
 class TestReadDataConsentDecision:
     async def test_read_existing(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         binding = _binding(execution_id=execution_id, round_id=round_id)
         await dao.save_data_consent_decision(
@@ -701,12 +688,12 @@ class TestReadDataConsentDecision:
         assert json_doc(encode_data_consent_binding(read)) == json_doc(encode_data_consent_binding(binding))
 
     async def test_read_missing_returns_none(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_research_chain(dao)
         assert await dao.read_data_consent_decision(USER_SCOPE, "no-such-consent") is None
 
     async def test_read_wrong_scope_returns_none(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await dao.save_data_consent_decision(
             _save_command(
@@ -721,7 +708,7 @@ class TestReadDataConsentDecision:
 
     async def test_read_save_replay_returns_original_binding(self, real_embedded_pg) -> None:
         """M15：服务层迁移预检前按原命令身份查回原回执（同键同输入）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         binding = _binding(execution_id=execution_id, round_id=round_id)
         cmd = _save_command(
@@ -733,7 +720,7 @@ class TestReadDataConsentDecision:
         assert json_doc(encode_data_consent_binding(replayed)) == json_doc(encode_data_consent_binding(binding))
 
     async def test_read_save_replay_missing_returns_none(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         cmd = _save_command(
             _binding(execution_id=execution_id, round_id=round_id),
@@ -745,7 +732,7 @@ class TestReadDataConsentDecision:
         assert await dao.read_data_consent_save_replay(cmd) is None
 
     async def test_read_save_replay_different_input_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         binding = _binding(execution_id=execution_id, round_id=round_id)
         cmd = _save_command(
@@ -778,7 +765,7 @@ class TestClaimDataConsent:
         )
 
     async def test_claim_appends_to_operation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         await _seed_operation(dao, execution_id=execution_id, round_id=round_id)
@@ -799,7 +786,7 @@ class TestClaimDataConsent:
             assert json_doc(op.data_consent_claims[0]) == json_doc(encode_data_consent_claim(_claim()))
 
     async def test_claim_replay_same_attempt(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         await _seed_operation(dao, execution_id=execution_id, round_id=round_id)
@@ -819,7 +806,7 @@ class TestClaimDataConsent:
             assert len(op.data_consent_claims) == 1
 
     async def test_claim_same_attempt_different_input_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         await _seed_operation(dao, execution_id=execution_id, round_id=round_id)
@@ -832,7 +819,7 @@ class TestClaimDataConsent:
         assert _code_of(exc) == AgentErrorCode.INPUT_CONFLICT
 
     async def test_claim_after_revoke_single_winner_denied(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         await _seed_operation(dao, execution_id=execution_id, round_id=round_id)
@@ -844,7 +831,7 @@ class TestClaimDataConsent:
         assert "state_not_approved" in str(exc.value)
 
     async def test_claim_stale_revision_denied(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         await _seed_operation(dao, execution_id=execution_id, round_id=round_id)
@@ -864,7 +851,7 @@ class TestClaimDataConsent:
         assert _code_of(exc) == AgentErrorCode.POLICY_DENIED
 
     async def test_claim_missing_operation_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await self._approved_consent(dao, session_id, execution_id, round_id)
         with pytest.raises(AgentServiceError) as exc:
@@ -872,7 +859,7 @@ class TestClaimDataConsent:
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_claim_expired_binding_denied(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await dao.save_data_consent_decision(
             _save_command(
@@ -898,7 +885,7 @@ class TestEnsureModelOperation:
     """I43：模型调用 operation 先备（幂等 + 冲突零新事实 + 撤销先胜）。"""
 
     async def test_ensure_is_idempotent_and_uses_db_epochs(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_research_chain(dao)
         first = await dao.ensure_model_operation(
             user_scope=USER_SCOPE,
@@ -938,7 +925,7 @@ class TestEnsureModelOperation:
         assert op.revision == 1
 
     async def test_conflicting_scope_raises_and_writes_nothing(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_research_chain(dao)
         await dao.ensure_model_operation(
             user_scope=USER_SCOPE,
@@ -970,7 +957,7 @@ class TestEnsureModelOperation:
         assert row.revision == 1
 
     async def test_revoke_first_wins_over_ensured_operation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         await dao.save_data_consent_decision(
             _save_command(
@@ -1001,7 +988,7 @@ class TestAcceptIntentConcurrency:
     不允许裸 IntegrityError 逃逸。"""
 
     async def test_concurrent_same_intent_cross_session_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         async with dao.engine.begin() as conn:
             await conn.execute(
                 insert(AgentSession).values(user_scope=USER_SCOPE, session_id="s-race-1", title="race 1")
@@ -1116,7 +1103,7 @@ class TestReadAuthoritativeDataConsent:
         )
 
     async def test_new_approval_binds_despite_old_higher_revision(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         scope: dict[str, Any] = {"execution_id": execution_id, "round_id": round_id}
         # 旧决定：批准后撤销 → 行内 revision=2（高于新决定的 1）。
@@ -1159,7 +1146,7 @@ class TestReadAuthoritativeDataConsent:
         assert old.consent_revision == 2
 
     async def test_same_revision_pending_old_does_not_shadow_new_approval(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         scope: dict[str, Any] = {"execution_id": execution_id, "round_id": round_id}
         # 旧决定等待中过期（revision 1），新批准同为 revision 1 → 不再判未知。
@@ -1195,7 +1182,7 @@ class TestReadAuthoritativeDataConsent:
         assert authority == DataConsentAuthority(consent_id="dec-approved", revision=1, binding=expected)
 
     async def test_decision_without_committed_save_command_is_not_authority(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_research_chain(dao)
         scope: dict[str, Any] = {"execution_id": execution_id, "round_id": round_id}
         expected = self._binding_for("dec-approved", **scope)

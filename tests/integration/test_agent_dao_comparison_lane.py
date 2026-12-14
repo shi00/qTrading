@@ -12,15 +12,13 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import Mode, Purpose, decode_json_doc
 from data.persistence.daos.agent_dao import AgentDao
@@ -32,7 +30,8 @@ from services.agent_service.comparison import (
     decode_comparison_manifest,
     freeze_comparison_group,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -62,15 +61,7 @@ def _group(*connections: str) -> Any:
 
 
 async def _setup(url: str) -> AgentDao:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -181,7 +172,7 @@ class TestReadComparisonManifestAuthority:
     async def test_authoritative_version_is_latest_confirmed_not_earliest(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         group_ab = _group("conn-a", "conn-b")
         group_abc = _group("conn-a", "conn-b", "conn-c")
         group_abcd = _group("conn-a", "conn-b", "conn-c", "conn-d")
@@ -244,14 +235,14 @@ class TestReadComparisonManifestAuthority:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unknown_group_returns_none(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         assert await dao.read_comparison_manifest(user_scope=_USER, group_ref="comparison_group_missing") is None
 
 
 class TestWithdrawComparisonLane:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_queued_lane_is_withdrawn_and_dispatch_closed(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         group = _group("conn-a", "conn-b")
         await _seed_session(dao, "session-cmp")
         await _seed_lane(
@@ -283,7 +274,7 @@ class TestWithdrawComparisonLane:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_repeated_withdraw_is_idempotent(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         group = _group("conn-a", "conn-b")
         await _seed_session(dao, "session-cmp")
         await _seed_lane(
@@ -306,7 +297,7 @@ class TestWithdrawComparisonLane:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_dispatched_lane_is_preserved_not_rewritten(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         group = _group("conn-a", "conn-b")
         await _seed_session(dao, "session-cmp")
         await _seed_lane(
@@ -334,7 +325,7 @@ class TestWithdrawComparisonLane:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_round_linked_lane_is_preserved(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         group = _group("conn-a", "conn-b")
         await _seed_session(dao, "session-cmp")
         await _seed_lane(
@@ -353,7 +344,7 @@ class TestWithdrawComparisonLane:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_non_lane_and_unknown_execution_are_not_withdrawn(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "session-cmp")
         await _seed_lane(
             dao,

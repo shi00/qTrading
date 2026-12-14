@@ -8,7 +8,7 @@ import logging
 import os
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import asyncpg
@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from data.cache.cache_manager import CacheManager
 from data.persistence.db_url_override import override_db_url
+from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import (
     BlockTrade,
     DailyIndicators,
@@ -685,8 +686,8 @@ async def real_embedded_pg(real_sidecar_binary: Path, tmp_path_factory):
     teardown：``service.stop()`` + ``_reset_singleton()``（R7 单例隔离）。
     stop() 失败时透传 CancelledError（R2 红线）。
     """
-    from data.persistence.embedded_postgres.protocol import ConnectionInfo
     from data.persistence.embedded_postgres.service import EmbeddedPostgresService
+    from tests._dao_reset import ensure_dao_database
 
     data_root = tmp_path_factory.mktemp("real_embedded_pg")
     log_dir = data_root / "logs"
@@ -703,6 +704,10 @@ async def real_embedded_pg(real_sidecar_binary: Path, tmp_path_factory):
     )
     try:
         info: ConnectionInfo = await service.start()
+        # P0-1：同一实例上预热「独占库」（与默认库物理隔离，全 session 只迁移一次），
+        # 供纯 public DAO / 业务状态用例经 dao_embedded_url() 取用；DBOS / DDL 迁移 /
+        # sidecar 生命周期用例继续用默认库，互不击穿。
+        await ensure_dao_database(info.url)
         yield info
     except Exception:
         # 诊断：sidecar 启动失败时输出日志内容，帮助定位根因

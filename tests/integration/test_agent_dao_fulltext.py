@@ -17,10 +17,8 @@
 
 from __future__ import annotations
 
-import asyncio
 
 import pytest
-from alembic import command
 from sqlalchemy import text
 
 from core.agent_types import (
@@ -34,27 +32,16 @@ from core.agent_types import (
     json_doc,
 )
 from data.persistence.daos.agent_dao import AgentDao
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 USER_SCOPE = "synthetic-user"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -125,20 +112,20 @@ def _q(query_text: str) -> HistoryQuery:
 class TestSearchTextProjection:
     async def test_record_event_projects_declared_search_text(self, real_embedded_pg) -> None:
         # 投影合同（§9.6）：search_text 由调用方按公开性判定传入，DAO 同事务落列
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _record_message(dao, "p1", body_text="包含回撤分析的公开正文", search_text="包含回撤分析的公开正文")
         assert await _search_text_of(dao, "m-p1") == "包含回撤分析的公开正文"
 
     async def test_record_event_without_declared_projection_stays_null(self, real_embedded_pg) -> None:
         # 未声明投影（search_text=None）→ 不自动以 body_text 兜底（公开性由调用方判定，留痕）
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _record_message(dao, "r1", body_text="未声明投影的正文")
         assert await _search_text_of(dao, "m-r1") is None
 
     async def test_gin_index_present_after_upgrade(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         async with dao.engine.begin() as conn:
             row = (
                 await conn.execute(
@@ -156,7 +143,7 @@ class TestSearchTextProjection:
 
 class TestSearchQuerySemantics:
     async def test_query_text_matches_tail_of_body(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _record_message(
             dao, "t1", body_text="正文开头，尾部是阶段性结论词", search_text="正文开头，尾部是阶段性结论词"
@@ -166,7 +153,7 @@ class TestSearchQuerySemantics:
         assert [hit.message_id for hit in page.hits] == ["m-t1"]
 
     async def test_query_text_wildcards_matched_literally(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         # 正文字面含 % 与 _；通配符不展开为任意匹配
         await _record_message(dao, "w1", body_text="涨幅100%确定_度", search_text="涨幅100%确定_度")
@@ -175,14 +162,14 @@ class TestSearchQuerySemantics:
         assert [hit.message_id for hit in page.hits] == ["m-w1"]
 
     async def test_query_text_empty_means_no_keyword_filter(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _record_message(dao, "e1", body_text="任意正文", search_text="任意正文")
         page = await dao.search_history(_q(""), user_scope=USER_SCOPE)
         assert [hit.message_id for hit in page.hits] == ["m-e1"]
 
     async def test_no_hits_is_explicit_empty_page(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _record_message(dao, "n1", body_text="正文", search_text="正文")
         page = await dao.search_history(_q("不存在的词"), user_scope=USER_SCOPE)
@@ -190,7 +177,7 @@ class TestSearchQuerySemantics:
         assert page.next_cursor is None
 
     async def test_corrupt_event_row_fail_closed_on_search(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await _record_message(dao, "c1", body_text="正文", search_text="正文")
         # 破坏无值域 CHECK 的 payload_kind 列（空串合法入库但违反读取合同）→ fail-closed

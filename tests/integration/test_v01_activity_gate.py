@@ -22,11 +22,9 @@
 
 from __future__ import annotations
 
-import asyncio
 
 import pytest
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import (
     EventKind,
@@ -38,7 +36,8 @@ from core.agent_types import (
 )
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.models import AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -50,20 +49,8 @@ TOTAL_MAIN_HITS = 160
 OPERATION_BUDGET = 60
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -107,7 +94,7 @@ def _query(scope: str, session_id: str | None, cursor: str | None) -> HistoryQue
 
 class TestV01ActivityGate:
     async def test_paging_reaches_page3_within_budget_despite_other_session_appends(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, SESSION_MAIN, "V01 主会话")
         await _seed_session(dao, SESSION_OTHER, "V01 另一会话")
         for index in range(1, TOTAL_MAIN_HITS + 1):

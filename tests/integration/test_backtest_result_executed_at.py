@@ -11,12 +11,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, date, datetime, timedelta
 
 import pytest
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 
 from core.agent_types import ReadState
 from data.persistence.daos.backtest_dao import BacktestDAO
@@ -24,27 +22,16 @@ from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import BacktestResultModel
 from services.agent_service.business_research import backtest_preparation
 from services.agent_service.business_sources import read_backtest_snapshot
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 USER_SCOPE = "local-desktop"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> BacktestDAO:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return BacktestDAO(create_test_engine(url))
 
 
@@ -63,7 +50,7 @@ async def _insert_row(dao: BacktestDAO, *, run_id: str, **overrides) -> None:
 class TestBacktestExecutedAt:
     @pytest.mark.asyncio
     async def test_new_row_persists_verifiable_absolute_instant(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _insert_row(dao, run_id="bt-new")
 
         row = await dao.get_result("bt-new", suppress_errors=False)
@@ -89,7 +76,7 @@ class TestBacktestExecutedAt:
     async def test_legacy_row_stays_unknown_and_supports_restricted_preparation(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _insert_row(
             dao,
             run_id="bt-legacy",
@@ -112,7 +99,7 @@ class TestBacktestExecutedAt:
 
     @pytest.mark.asyncio
     async def test_legacy_row_with_cutoff_is_not_admitted(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _insert_row(
             dao,
             run_id="bt-legacy-cutoff",

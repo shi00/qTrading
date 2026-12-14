@@ -22,12 +22,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import UTC, datetime
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from sqlalchemy import insert, text
 
 from core.agent_types import (
@@ -58,7 +56,6 @@ from data.persistence.models import (
     AgentArtifact,
     AgentDecision,
     AgentExecution,
-    AgentMessage,
     AgentOperation,
     AgentReadMark,
     AgentRound,
@@ -66,7 +63,8 @@ from data.persistence.models import (
     AiAttempt,
     AiInvocation,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -74,20 +72,8 @@ USER_SCOPE = "synthetic-user"
 OTHER_SCOPE = "other-user"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -394,7 +380,7 @@ def _code_of(excinfo: pytest.ExceptionInfo[AgentServiceError]) -> AgentErrorCode
 
 class TestGetExecutionSnapshotBasics:
     async def test_assembles_snapshot_and_strict_roundtrip(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao, with_leaf=True)
         await _seed_message(dao, session_id, execution_id, "m1", round_id=round_id, body_text="执行消息")
         await _seed_artifact(dao, "art-snap", execution_id, round_id)
@@ -475,7 +461,7 @@ class TestGetExecutionSnapshotBasics:
         assert json_doc(wire) == json_doc(to_wire_dict(decode_research_snapshot(wire)))
 
     async def test_queued_execution_falls_back_to_accepted_manifest(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         manifest = json_doc({"scope": "daily", "universe": "all"})
         receipt = await dao.accept_request(
@@ -519,7 +505,7 @@ class TestGetExecutionSnapshotBasics:
         assert source.relation_kind == "accepted_input"
 
     async def test_tombstoned_source_stays_readable(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert round_id is not None
         await _seed_snapshot_extras(dao, execution_id, round_id)
@@ -535,20 +521,20 @@ class TestGetExecutionSnapshotBasics:
         assert src.locator_payload is None
 
     async def test_queued_execution_without_manifest_fails_closed(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, _ = await _seed_chain(dao, with_round=False)
         with pytest.raises(AgentServiceError) as exc:
             await dao.get_execution_snapshot(execution_id, user_scope=USER_SCOPE)
         assert _code_of(exc) == AgentErrorCode.OPERATION_UNKNOWN
 
     async def test_missing_execution_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await dao.get_execution_snapshot("no-such-exec", user_scope=USER_SCOPE)
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_user_scope_isolation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, _ = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.get_execution_snapshot(execution_id, user_scope=OTHER_SCOPE)
@@ -559,7 +545,7 @@ class TestSnapshotCredibility:
     """R2-I30：observation.reliable / limitations / usage.cost_state 按真实事实投影。"""
 
     async def test_priced_ledger_marks_cost_known_and_reliable(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert round_id is not None
         await _seed_snapshot_extras(
@@ -580,7 +566,7 @@ class TestSnapshotCredibility:
         assert snap.observation.reliable is True
 
     async def test_unpriced_attempt_keeps_cost_unknown(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert round_id is not None
         await _seed_snapshot_extras(
@@ -600,7 +586,7 @@ class TestSnapshotCredibility:
 
     async def test_partial_attempts_keep_cost_unknown_with_gap(self, real_embedded_pg) -> None:
         """执行记录 2 次调用、账本只覆盖 1 次：不得标 known（R21）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert round_id is not None
         await _seed_snapshot_extras(
@@ -620,7 +606,7 @@ class TestSnapshotCredibility:
         assert snap.observation.reliable is False
 
     async def test_active_reservation_marks_cost_reserved(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert round_id is not None
         await _seed_snapshot_extras(
@@ -646,7 +632,7 @@ class TestSnapshotCredibility:
 
     async def test_expired_reservation_is_not_active(self, real_embedded_pg) -> None:
         """N25：普通预留过租即失权（fencing 保证不可再推进），不再视为活跃占用。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert isinstance(round_id, str)
         await _seed_snapshot_extras(
@@ -675,7 +661,7 @@ class TestSnapshotCredibility:
 
     async def test_held_unconfirmed_reservation_survives_expired_lease(self, real_embedded_pg) -> None:
         """N25：held_unconfirmed 为结果未知，过租仍明示保留为活跃占用。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert isinstance(round_id, str)
         await _seed_snapshot_extras(
@@ -700,7 +686,7 @@ class TestSnapshotCredibility:
         assert snap.observation.reliable is True
 
     async def test_unverified_source_blocks_reliable_even_if_cost_known(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, round_id = await _seed_chain(dao)
         assert round_id is not None
         await _seed_snapshot_extras(dao, execution_id, round_id, invocation_id="inv-4")
@@ -717,14 +703,14 @@ class TestSnapshotCredibility:
 
 class TestRoundTarget:
     async def test_round_not_in_execution_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, _ = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.get_execution_snapshot(execution_id, user_scope=USER_SCOPE, round_id="round-elsewhere")
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_round_target_filters_messages(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         # 同 execution 另建 round-2，消息只挂 round-2；目标 round-snap 过滤后应无消息
         async with dao.engine.begin() as conn:
@@ -752,7 +738,7 @@ class TestRoundTarget:
         assert [m.message_id for m in snap.messages_page.items] == ["m-m2"]
 
     async def test_round_target_filters_operations_and_sources(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         assert session_id == "s-snap"
         assert round_id is not None
@@ -821,7 +807,7 @@ class TestRoundTarget:
         assert sorted(s.source_id for s in snap_round2.source_reads) == ["asset-r2", "asset-round"]
 
     async def test_limit_bounds_and_bad_cursor(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, _ = await _seed_chain(dao)
         for bad_limit in (0, 51):
             with pytest.raises(AgentServiceError) as exc:
@@ -834,7 +820,7 @@ class TestRoundTarget:
 
 class TestPagingAndFailClosed:
     async def test_message_cursor_continuation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         for index in range(1, 4):
             await _seed_message(dao, session_id, execution_id, f"p{index}", round_id=round_id, body_text=f"消息{index}")
@@ -852,7 +838,7 @@ class TestPagingAndFailClosed:
         assert page2.messages_page.has_more is False
 
     async def test_cursor_from_other_execution_or_round_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         for index in range(1, 4):
             await _seed_message(dao, session_id, execution_id, f"p{index}", round_id=round_id, body_text=f"消息{index}")
@@ -913,7 +899,7 @@ class TestPagingAndFailClosed:
         assert _code_of(exc2) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_corrupt_execution_row_fail_closed(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         _, execution_id, _ = await _seed_chain(dao)
         # 空串身份列（无值域 CHECK）→ 严格解码 fail-closed（R21）
         async with dao.engine.begin() as conn:
@@ -926,7 +912,7 @@ class TestPagingAndFailClosed:
         assert _code_of(exc) == AgentErrorCode.OPERATION_UNKNOWN
 
     async def test_corrupt_operation_row_fail_closed(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         await _seed_snapshot_extras(dao, execution_id, round_id)
         async with dao.engine.begin() as conn:

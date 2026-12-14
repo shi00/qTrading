@@ -17,15 +17,13 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, text, update
+from sqlalchemy import insert, update
 
 from core.agent_types import (
     AcceptRequest,
@@ -44,7 +42,8 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentCommand, AgentDecision, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -55,20 +54,8 @@ def _wire(moment: datetime) -> str:
     return moment.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -176,7 +163,7 @@ async def _bind_round(dao: AgentDao, receipt: Any, *, workflow_id: str = "wf-1")
 class TestSaveClarificationDecision:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_creates_round_less_decision_with_text_answer_schema(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
 
         fact = await dao.save_clarification_decision(_clarification_request(receipt))
@@ -210,7 +197,7 @@ class TestSaveClarificationDecision:
     ) -> None:
         """主回合多问澄清：逐题候选落库，结构化答复消费为可读多行文本。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         questions = (
             LeafQuestionSpec("口径", "行业还是个股？", ("行业", "个股")),
@@ -266,7 +253,7 @@ class TestSaveClarificationDecision:
     async def test_replay_returns_same_fact_and_new_question_bumps_batch(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         request = _clarification_request(receipt)
 
@@ -290,7 +277,7 @@ class TestSaveClarificationDecision:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unbounded_expiry_is_input_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         request = _clarification_request(receipt)
         request = replace(request, expires_at="")
@@ -303,7 +290,7 @@ class TestSaveClarificationDecision:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_dispatched_execution_is_policy_denied(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         bound_round = await _bind_round(dao, receipt)
         assert bound_round
@@ -318,7 +305,7 @@ class TestSaveClarificationDecision:
 class TestPendingAndConsumeClarification:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_round_less_answer_is_pending_then_consumed_once(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         fact = await dao.save_clarification_decision(_clarification_request(receipt))
 
@@ -368,7 +355,7 @@ class TestPendingAndConsumeClarification:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_expired_question_rejects_answer(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         fact = await dao.save_clarification_decision(_clarification_request(receipt))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
@@ -397,7 +384,7 @@ class TestPendingAndConsumeClarification:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unanswered_clarification_is_not_consumed(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         await dao.save_clarification_decision(_clarification_request(receipt))
 
@@ -410,7 +397,7 @@ class TestPendingAndConsumeClarification:
     async def test_restore_returns_answer_to_unconsumed_once_and_is_idempotent(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await _seed_execution(dao, session_id="s1", business_request_id="req-1", workflow_id="wf-1")
         fact = await dao.save_clarification_decision(_clarification_request(receipt))
         answer = await dao.save_answer(
