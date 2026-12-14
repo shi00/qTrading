@@ -781,6 +781,10 @@ def map_usage(usage: NormalizedLLMUsage | None) -> RequestUsage:
         output_tokens=usage.output_tokens or 0,
         cache_read_tokens=usage.cache_read_tokens or 0,
         cache_write_tokens=usage.cache_write_tokens or 0,
+        # 2.81.0：思考 token 只进入 SDK 记账层（字段为 int，无 None 表示）。缺失时
+        # SDK 记为 0（不参与任何落账），账本事实仍以 ``NormalizedLLMUsage`` 的 None
+        # 为准（R21），故此处不改变账本语义。
+        output_reasoning_tokens=usage.reasoning_tokens or 0,
     )
 
 
