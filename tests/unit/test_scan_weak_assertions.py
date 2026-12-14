@@ -22,8 +22,10 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from scan_weak_assertions import (  # noqa: E402 - sys.path 注入后导入
+    ScanInputError,
     WeakAssertion,
     check_baseline_kpi,
+    check_baseline_shrink,
     compute_new_issues,
     is_whitelisted,
     load_baseline,
@@ -112,6 +114,12 @@ class TestScanFile:
         assert isinstance(issue, WeakAssertion)
         assert issue.line_no == 2
         assert issue.source_line.strip() == "assert True"
+
+    def test_scan_file_syntax_error_fails_closed(self, tmp_path):
+        """测试文件语法异常必须 fail-closed（原实现静默跳过该文件 → 可被用来绕过门禁）。"""
+        f = _write_test_file(tmp_path, "test_broken.py", "def test_a(:\n    assert True\n")
+        with pytest.raises(ScanInputError, match="SyntaxError"):
+            scan_file(f)
 
     def test_scan_file_carries_relative_path(self, tmp_path):
         f = _write_test_file(tmp_path, "sub/test_x.py", "def test_a():\n    assert True\n")
@@ -264,15 +272,76 @@ class TestBaseline:
         assert data["total"] == 2
         assert len(data["entries"]) == 2
 
-    def test_load_baseline_missing_file_returns_empty(self, tmp_path):
-        loaded = load_baseline(tmp_path / "nonexistent.json")
-        assert loaded == []
+    def test_load_baseline_missing_file_raises(self, tmp_path):
+        """基线缺失必须 fail-closed（原实现静默返回空列表 = 等同无基线）。"""
+        with pytest.raises(ScanInputError, match="不存在"):
+            load_baseline(tmp_path / "nonexistent.json")
 
-    def test_load_baseline_invalid_json_returns_empty(self, tmp_path):
+    def test_load_baseline_invalid_json_raises(self, tmp_path):
+        """基线 JSON 损坏必须 fail-closed，不得退化为「无基线」。"""
         path = tmp_path / "bad.json"
         path.write_text("not json", encoding="utf-8")
-        loaded = load_baseline(path)
-        assert loaded == []
+        with pytest.raises(ScanInputError, match="JSON 损坏"):
+            load_baseline(path)
+
+    def test_load_baseline_total_entries_mismatch_raises(self, tmp_path):
+        """total 与 entries 数量不一致（篡改/半写坏）必须 fail-closed。"""
+        path = tmp_path / "baseline.json"
+        path.write_text(json.dumps({"version": 2, "total": 5, "entries": []}), encoding="utf-8")
+        with pytest.raises(ScanInputError, match="不一致"):
+            load_baseline(path)
+
+    def test_load_baseline_entry_missing_source_line_raises(self, tmp_path):
+        """条目缺少签名必需字段（source_line）必须 fail-closed，不得静默当空签名。"""
+        path = tmp_path / "baseline.json"
+        path.write_text(
+            json.dumps({"entries": [{"file": "unit/test_x.py", "line": 2, "type": "weak_assert"}]}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ScanInputError, match="source_line"):
+            load_baseline(path)
+
+    def test_save_baseline_preserves_kpi_metadata(self, tmp_path):
+        """写回不得抹掉下降 KPI 元数据（target_total / target_date / created_at / policy）。"""
+        path = tmp_path / "baseline.json"
+        original = {
+            "version": 2,
+            "total": 1,
+            "entries": [{"file": "unit/test_a.py", "line": 2, "type": "weak_assert", "source_line": "assert True"}],
+            "baseline_count": 776,
+            "target_total": 700,
+            "target_date": "2026-11-30",
+            "created_at": "2026-08-26",
+            "policy": "每季度下降不少于 10%",
+        }
+        path.write_text(json.dumps(original), encoding="utf-8")
+
+        save_baseline(path, load_baseline(path))
+
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert data["baseline_count"] == 776
+        assert data["target_total"] == 700
+        assert data["target_date"] == "2026-11-30"
+        assert data["created_at"] == "2026-08-26"
+        assert data["policy"] == "每季度下降不少于 10%"
+        assert data["version"] == 2
+
+    def test_save_baseline_appends_growth_audit_entry(self, tmp_path):
+        """growth_audit 审计条目追加写入，历史条目保留。"""
+        path = tmp_path / "baseline.json"
+        save_baseline(
+            path,
+            [],
+            growth_audit_entry={"to_total": 0, "reason": "r1", "approved_by": "a", "pr": "#1"},
+        )
+        save_baseline(
+            path,
+            [],
+            growth_audit_entry={"to_total": 3, "reason": "r2", "approved_by": "a", "pr": "#2"},
+        )
+        data = json.loads(path.read_text(encoding="utf-8"))
+        assert [entry["to_total"] for entry in data["growth_audit"]] == [0, 3]
+        assert "growth_justification" not in data
 
 
 # ============================================================================
@@ -304,11 +373,12 @@ class TestDiffMode:
         new_issues = _diff(tmp_path, baseline)
         assert new_issues == []
 
-    def test_duplicate_instance_of_baselined_signature_not_flagged(self, tmp_path):
-        """D15-F03 契约：baseline×1 / current×2（同文件不同测试同文本）→ 0 条新增。
+    def test_duplicate_instance_of_baselined_signature_flagged(self, tmp_path):
+        """M1-3 契约：baseline×1 / current×2（同文件不同测试同文本）→ 1 条新增。
 
-        增量门禁按签名集合语义（rel_path, issue_type, 归一化源行）做差，按签名种类
-        计数、不含 occurrence 与行号；同一签名新增重复实例不阻断（有意设计）。
+        增量判定升级为 Counter 出现次数配额：同一签名的出现次数超过 baseline
+        配额即阻断，「复制一份已基线化的弱断言」不再逃逸（原 set 差集语义）。
+        行号不参与签名，因此这里新增的是第 2 个实例（L6），baseline 的 L2 实例仍被承认。
         同时断言 baseline 文件未被写回/扩张，避免用 baseline 增长掩盖新增。
         """
         _write_test_file(
@@ -329,13 +399,14 @@ class TestDiffMode:
         )
 
         new_issues = compute_new_issues(current=current, baseline=baseline)
-        assert new_issues == []
+        assert len(new_issues) == 1
+        assert new_issues[0].line_no == 6
         # 纯比较：baseline 文件内容与条目数均不变（不以扩张 baseline 掩盖新增）
         assert baseline_path.read_text(encoding="utf-8") == before
         assert len(load_baseline(baseline_path)) == 1
 
     def test_two_baseline_entries_two_instances_not_flagged(self, tmp_path):
-        """D15-F03 契约：baseline×2 / current×2 → 0 条新增（不按 occurrence 配额）。"""
+        """Counter 配额：baseline×2 / current×2 → 0 条新增（配额用尽，未超量）。"""
         _write_test_file(
             tmp_path,
             "test_x.py",
@@ -349,7 +420,7 @@ class TestDiffMode:
         assert new_issues == []
 
     def test_baseline_instances_shrink_not_flagged(self, tmp_path):
-        """D15-F03 契约：baseline×2 / current×1 → 0 条新增（baseline 减少不算新增）。"""
+        """Counter 配额：baseline×2 / current×1 → 0 条新增（baseline 减少不算新增）。"""
         _write_test_file(tmp_path, "test_x.py", "def test_a():\n    assert True\n")
         baseline = [
             _baseline_weak_assert("test_x.py", line_no=2),
@@ -446,8 +517,6 @@ class TestBaselineShrink:
             "scan_weak_assertions._git_show_file",
             lambda ref, file_rel: old_content,
         )
-        from scan_weak_assertions import check_baseline_shrink
-
         ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main")
         assert ok is True
         assert current_total == 1
@@ -461,8 +530,6 @@ class TestBaselineShrink:
             "scan_weak_assertions._git_show_file",
             lambda ref, file_rel: old_content,
         )
-        from scan_weak_assertions import check_baseline_shrink
-
         ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main")
         assert ok is True
         assert current_total == 0
@@ -494,34 +561,60 @@ class TestBaselineShrink:
             "scan_weak_assertions._git_show_file",
             lambda ref, file_rel: old_content,
         )
-        from scan_weak_assertions import check_baseline_shrink
-
         ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main")
         assert ok is False
         assert current_total == 2
         assert old_total == 1
 
-    def test_shrink_skipped_when_git_unavailable(self, tmp_path, monkeypatch):
+    def test_shrink_local_mode_skips_when_git_unavailable(self, tmp_path, monkeypatch):
+        """本地默认模式（未传 --require-baseline-ref）：ref 不可用时跳过并返回 old_total=-1。"""
         path = tmp_path / "baseline.json"
         save_baseline(path, [])
         monkeypatch.setattr(
             "scan_weak_assertions._git_show_file",
             lambda ref, file_rel: None,
         )
-        from scan_weak_assertions import check_baseline_shrink
-
         ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main")
-        # git 不可用时跳过 shrink 检查，返回 ok=True，old_total=-1 表示未获取
+        # 本地跳过：ok=True、old_total=-1 表示未取得比较基准（CI 模式会 exit 2）
         assert ok is True
         assert current_total == 0
         assert old_total == -1
 
-    def test_shrink_allows_growth_with_justification(self, tmp_path, monkeypatch):
-        """当前 baseline 含非空 growth_justification 字段时，数量增长也允许通过。
+    def test_shrink_require_ref_fails_closed_when_git_unavailable(self, tmp_path, monkeypatch):
+        """CI 模式（--require-baseline-ref）：ref 不可用必须 fail-closed 抛 ScanInputError。"""
+        path = tmp_path / "baseline.json"
+        save_baseline(path, [])
+        monkeypatch.setattr(
+            "scan_weak_assertions._git_show_file",
+            lambda ref, file_rel: None,
+        )
+        with pytest.raises(ScanInputError, match="无法读取 git ref"):
+            check_baseline_shrink(path, ref="origin/main", require_ref=True)
 
-        用于修复扫描器 BUG 后的合理增长声明，避免开发者随意绕过门禁的同时
-        给工具修复留出可控通道。
-        """
+    def test_shrink_require_ref_fails_closed_when_baseline_corrupt(self, tmp_path, monkeypatch):
+        """当前 baseline 损坏时，两种模式都必须 fail-closed（不静默当作空基线）。"""
+        path = tmp_path / "baseline.json"
+        path.write_text("{ corrupted", encoding="utf-8")
+        monkeypatch.setattr(
+            "scan_weak_assertions._git_show_file",
+            lambda ref, file_rel: json.dumps({"version": 1, "total": 1, "entries": []}),
+        )
+        with pytest.raises(ScanInputError, match="JSON 损坏"):
+            check_baseline_shrink(path, ref="origin/main")
+
+    def test_shrink_require_ref_fails_closed_when_ref_baseline_corrupt(self, tmp_path, monkeypatch):
+        """git ref 中的旧 baseline 损坏同样 fail-closed，不得退化为「跳过收缩检查」。"""
+        path = tmp_path / "baseline.json"
+        save_baseline(path, [])
+        monkeypatch.setattr(
+            "scan_weak_assertions._git_show_file",
+            lambda ref, file_rel: "not json",
+        )
+        with pytest.raises(ScanInputError, match="JSON 损坏"):
+            check_baseline_shrink(path, ref="origin/main", require_ref=True)
+
+    def _write_growth_baseline(self, tmp_path: Path, audit: list[dict[str, object]]) -> Path:
+        """写含 2 条条目（total=2）与给定 growth_audit 的 baseline。"""
         path = tmp_path / "baseline.json"
         save_baseline(
             path,
@@ -541,22 +634,80 @@ class TestBaselineShrink:
                     source_line="assert 1",
                 ),
             ],
-            growth_justification="修复 _is_is_not_none_assert BUG 后浮现的真弱断言纳入 baseline",
-        )  # 当前 2
-        old_content = json.dumps({"version": 1, "total": 1, "entries": []})
+        )
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if audit:
+            data["growth_audit"] = audit
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    def test_shrink_allows_growth_with_new_growth_audit_entry(self, tmp_path, monkeypatch):
+        """一次性增长授权：本次新增 to_total == current_total 的完整审计条目时放行。"""
+        path = self._write_growth_baseline(
+            tmp_path,
+            [
+                {
+                    "to_total": 2,
+                    "reason": "扫描器 BUG 修复后浮现的存量弱断言",
+                    "approved_by": "架构维护者",
+                    "pr": "#2810",
+                }
+            ],
+        )
         monkeypatch.setattr(
             "scan_weak_assertions._git_show_file",
-            lambda ref, file_rel: old_content,
+            lambda ref, file_rel: json.dumps({"version": 2, "total": 1, "entries": []}),
         )
-        from scan_weak_assertions import check_baseline_shrink
-
-        ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main")
+        ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main", require_ref=True)
         assert ok is True
         assert current_total == 2
         assert old_total == 1
 
-    def test_shrink_fails_when_growth_with_empty_justification(self, tmp_path, monkeypatch):
-        """growth_justification 为空字符串时，数量增长仍失败（防偷懒绕过）。"""
+    def test_shrink_rejects_reused_growth_audit_entry(self, tmp_path, monkeypatch):
+        """历史审计条目（ref 中已存在同 to_total）不得重复豁免：杜绝理由永久复用。"""
+        audit_entry = {"to_total": 2, "reason": "旧理由", "approved_by": "a", "pr": "#1"}
+        path = self._write_growth_baseline(tmp_path, [audit_entry])
+        old_content = json.dumps({"version": 2, "total": 1, "entries": [], "growth_audit": [audit_entry]})
+        monkeypatch.setattr(
+            "scan_weak_assertions._git_show_file",
+            lambda ref, file_rel: old_content,
+        )
+        ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main", require_ref=True)
+        assert ok is False
+        assert current_total == 2
+        assert old_total == 1
+
+    def test_shrink_rejects_growth_audit_with_wrong_to_total(self, tmp_path, monkeypatch):
+        """审计条目 to_total 与当前条目数不一致时不授权（不能预先为未来增长占位）。"""
+        path = self._write_growth_baseline(
+            tmp_path,
+            [{"to_total": 99, "reason": "预测性增长", "approved_by": "a", "pr": "#2"}],
+        )
+        monkeypatch.setattr(
+            "scan_weak_assertions._git_show_file",
+            lambda ref, file_rel: json.dumps({"version": 2, "total": 1, "entries": []}),
+        )
+        ok, _, _ = check_baseline_shrink(path, ref="origin/main", require_ref=True)
+        assert ok is False
+
+    def test_shrink_rejects_incomplete_growth_audit_entry(self, tmp_path, monkeypatch):
+        """审计条目缺 approved_by / reason 为空时不授权（缺字段不算审批）。"""
+        path = self._write_growth_baseline(
+            tmp_path,
+            [
+                {"to_total": 2, "reason": "", "approved_by": "", "pr": "#3"},
+                {"to_total": 2, "reason": "只有理由"},
+            ],
+        )
+        monkeypatch.setattr(
+            "scan_weak_assertions._git_show_file",
+            lambda ref, file_rel: json.dumps({"version": 2, "total": 1, "entries": []}),
+        )
+        ok, _, _ = check_baseline_shrink(path, ref="origin/main", require_ref=True)
+        assert ok is False
+
+    def test_shrink_fails_when_growth_without_audit(self, tmp_path, monkeypatch):
+        """无审计条目的增长仍失败（顶层 growth_justification 已废弃，不再参与判定）。"""
         path = tmp_path / "baseline.json"
         save_baseline(
             path,
@@ -576,16 +727,15 @@ class TestBaselineShrink:
                     source_line="assert 1",
                 ),
             ],
-            growth_justification="",
-        )  # 当前 2，justification 空
-        old_content = json.dumps({"version": 1, "total": 1, "entries": []})
+        )
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["growth_justification"] = "历史常驻理由不应再生效"
+        path.write_text(json.dumps(data), encoding="utf-8")
         monkeypatch.setattr(
             "scan_weak_assertions._git_show_file",
-            lambda ref, file_rel: old_content,
+            lambda ref, file_rel: json.dumps({"version": 1, "total": 1, "entries": []}),
         )
-        from scan_weak_assertions import check_baseline_shrink
-
-        ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main")
+        ok, current_total, old_total = check_baseline_shrink(path, ref="origin/main", require_ref=True)
         assert ok is False
         assert current_total == 2
         assert old_total == 1
@@ -792,6 +942,65 @@ class TestMainIntegration:
         loaded = load_baseline(baseline_path)
         assert len(loaded) == 1
 
+    def test_main_require_baseline_ref_fails_closed_on_fetch_failure(self, tmp_path, capsys, monkeypatch):
+        """CI 模式（--require-baseline-ref）：比较基准不可用时退出码 2（fail-closed）。
+
+        覆盖 ci-checks-static 显式 fetch origin/main 失败/浅克隆缺 ref 的场景：
+        原实现会跳过 baseline 收缩检查并以 0 通过，等于双层 fail-open 的第一层。
+        """
+        _write_test_file(tmp_path, "test_x.py", "def test_a():\n    assert True\n")
+        baseline_path = tmp_path / "baseline.json"
+        save_baseline(baseline_path, scan_directory(tmp_path))
+        monkeypatch.setattr(
+            "scan_weak_assertions._git_show_file",
+            lambda ref, file_rel: None,
+        )
+        from scan_weak_assertions import main
+
+        rc = main(
+            [
+                "--path",
+                str(tmp_path),
+                "--base",
+                str(baseline_path),
+                "--baseline-ref",
+                "origin/main",
+                "--require-baseline-ref",
+            ]
+        )
+        assert rc == 2
+        assert "fail-closed" in capsys.readouterr().err
+
+    def test_main_base_mode_fails_closed_on_corrupt_baseline(self, tmp_path, capsys):
+        """基线损坏时 main() 返回 2，而不是当作空基线放行。"""
+        _write_test_file(tmp_path, "test_x.py", "def test_a():\n    assert True\n")
+        baseline_path = tmp_path / "baseline.json"
+        baseline_path.write_text("{ broken", encoding="utf-8")
+        from scan_weak_assertions import main
+
+        rc = main(["--path", str(tmp_path), "--base", str(baseline_path)])
+        assert rc == 2
+        assert "fail-closed" in capsys.readouterr().err
+
+    def test_main_update_baseline_requires_complete_growth_audit(self, tmp_path, capsys):
+        """增长审计字段不完整时拒绝写回（exit 2），不得写入半成品授权条目。"""
+        _write_test_file(tmp_path, "test_x.py", "def test_a():\n    assert True\n")
+        baseline_path = tmp_path / "baseline.json"
+        from scan_weak_assertions import main
+
+        rc = main(
+            [
+                "--path",
+                str(tmp_path),
+                "--update-baseline",
+                str(baseline_path),
+                "--growth-audit-reason",
+                "理由",
+            ]
+        )
+        assert rc == 2
+        assert not baseline_path.exists()
+
     def test_main_advisory_mode_still_works(self, tmp_path, capsys):
         """原有 advisory 模式（不带 --strict）应保持向后兼容。"""
         _write_test_file(tmp_path, "test_a.py", "def test_a():\n    assert True\n")
@@ -907,7 +1116,70 @@ class TestWeakRaisesOnly:
         f = _write_test_file(
             tmp_path,
             "test_x.py",
-            "def test_a():\n    with pytest.raises(ValueError) as exc_info:\n        func()\n    assert 'invalid' in str(exc_info.value)\n",
+            "def test_a():\n"
+            "    with pytest.raises(ValueError) as exc_info:\n"
+            "        func()\n"
+            "    assert 'invalid' in str(exc_info.value)\n",
+        )
+        issues = scan_file(f)
+        assert not any(i.issue_type == "weak_raises_only" for i in issues)
+
+    def test_detects_pytest_raises_with_unused_as_variable(self, tmp_path):
+        """M1-4：``as _``（变量未被后续 assert 引用）仍是弱断言，不能一键绕过。"""
+        f = _write_test_file(
+            tmp_path,
+            "test_x.py",
+            "def test_a():\n    with pytest.raises(ValueError) as _:\n        func()\n",
+        )
+        issues = scan_file(f)
+        assert any(i.issue_type == "weak_raises_only" for i in issues)
+
+    def test_detects_pytest_raises_with_variable_only_used_inside_with(self, tmp_path):
+        """as exc_info 但仅在该 with 块内部使用、块后不引用时仍报 weak_raises_only。"""
+        f = _write_test_file(
+            tmp_path,
+            "test_x.py",
+            "def test_a():\n    with pytest.raises(ValueError) as exc_info:\n        func(exc_info)\n",
+        )
+        issues = scan_file(f)
+        assert any(i.issue_type == "weak_raises_only" for i in issues)
+
+    def test_ignores_pytest_raises_with_variable_aliased_then_asserted(self, tmp_path):
+        """``error = exc_info.value`` 后断言 error 属强断言（防 alias 形态误报）。"""
+        f = _write_test_file(
+            tmp_path,
+            "test_x.py",
+            "def test_a():\n"
+            "    with pytest.raises(ValueError) as exc_info:\n"
+            "        func()\n"
+            "    error = exc_info.value\n"
+            "    assert error.code == 7\n",
+        )
+        issues = scan_file(f)
+        assert not any(i.issue_type == "weak_raises_only" for i in issues)
+
+    def test_ignores_pytest_raises_with_variable_passed_to_assert_helper(self, tmp_path):
+        """交给 _expect_error(...) 等断言 helper 属强断言（防 helper 形态误报）。"""
+        f = _write_test_file(
+            tmp_path,
+            "test_x.py",
+            "def test_a():\n"
+            "    with pytest.raises(ValueError) as exc_info:\n"
+            "        func()\n"
+            "    _expect_error(exc_info, ErrorCode.INPUT_INVALID)\n",
+        )
+        issues = scan_file(f)
+        assert not any(i.issue_type == "weak_raises_only" for i in issues)
+
+    def test_ignores_pytest_raises_with_variable_used_in_helper_assert_after(self, tmp_path):
+        """后续 assert 引用变量（间接经属性取值）时按强断言处理。"""
+        f = _write_test_file(
+            tmp_path,
+            "test_x.py",
+            "def test_a():\n"
+            "    with pytest.raises(ValueError) as err:\n"
+            "        func()\n"
+            "    assert err.value.args[0] == 'invalid'\n",
         )
         issues = scan_file(f)
         assert not any(i.issue_type == "weak_raises_only" for i in issues)

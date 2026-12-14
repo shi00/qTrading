@@ -17,9 +17,15 @@
         发现任何弱断言即返回 1（用于全量门禁）。
     python scripts/scan_weak_assertions.py --base <baseline.json>
         增量门禁：与 baseline 对比，仅新增弱断言使 CI 失败（退出码 1）。
+        同一签名的出现次数按 Counter 配额比较：同文件复制弱断言也阻断。
         同时检查 baseline 文件条目数只能下降不能上升（对比 git ref 旧版本）。
+        CI 必须追加 --baseline-ref origin/main --require-baseline-ref：比较基准不可用、
+        基线损坏、测试文件语法异常一律 exit 2（fail-closed，禁止静默跳过）。
     python scripts/scan_weak_assertions.py --update-baseline <baseline.json>
         用当前扫描结果覆盖 baseline 文件（开发态使用，不检查 shrink）。
+        既有 KPI 元数据（target_total / target_date / created_at / policy）原样保留；
+        需要一次性增长授权时用 --growth-audit-reason/--growth-audit-approved-by/
+        --growth-audit-pr 写入 growth_audit 审计条目（to_total 取本次条目数）。
 
 行内白名单：
     assert True  # noqa: weak-assertion <reason>
@@ -28,7 +34,8 @@
 退出码：
     0: 通过（无新增弱断言 / advisory / baseline 未增长）
     1: 发现新增弱断言 或 baseline 数量上升
-    2: 路径不存在
+    2: 路径不存在 或 扫描输入不可用（fail-closed：baseline 缺失/损坏、测试文件语法异常、
+       比较基准 git ref 不可用）
 """
 
 import argparse
@@ -37,7 +44,7 @@ import json
 import re
 import subprocess
 import sys
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
@@ -67,6 +74,20 @@ WHITELIST_RE = re.compile(
     re.IGNORECASE,
 )
 
+# baseline 写回时原样保留的元数据字段（下降 KPI 与序列化版本），避免覆盖抹除
+_PRESERVED_METADATA_KEYS = ("version", "baseline_count", "target_total", "target_date", "created_at", "policy")
+
+# 一次性增长审计条目必填字段（值为空即视为无效，不做豁免）
+_GROWTH_AUDIT_FIELDS = ("reason", "approved_by", "pr")
+
+
+class ScanInputError(RuntimeError):
+    """扫描输入不可用：baseline 缺失/损坏或测试文件无法解析。
+
+    语义与 ``check_redlines.py`` 的 ``ScanInputError`` 一致：fail-closed，
+    确保「检查未完成」不会被当作「无问题」。
+    """
+
 
 @dataclass(frozen=True)
 class WeakAssertion:
@@ -93,13 +114,9 @@ def make_signature(rel_path: str, issue_type: str, source_line: str) -> tuple[st
     归一化：strip + lower，容忍缩进/大小写差异。行号不参与签名，
     因此代码编辑导致的行号漂移不会误报新增。
 
-    契约（有意设计，非缺陷）：按签名种类计数，不含 occurrence 与行号。
-    同一签名在 current 中出现 N 次（N >= 1）与在 baseline 中出现 1 次等价，
-    因此 baseline×1 / current×2（同文件不同测试新增同文本断言）不产生新增。
-    理由：① 容忍行号漂移——编辑文件上方代码不应误报新增；② occurrence 配额属
-    治理改善（更严格的重复实例审查），不是本门禁的缺陷。若未来需要「同签名新增
-    重复实例也阻断」，必须作为治理变更显式改为 Counter/配额语义并配套 baseline
-    迁移，不得静默修改本函数语义。
+    契约：签名只描述「哪一类弱断言」，出现次数由 ``compute_new_issues`` 的
+    Counter 配额单独比较——同一签名在 baseline 中出现 1 次、current 中出现 2 次
+    会判 1 条新增（同文件复制弱断言不再逃逸）。
     """
     return (rel_path, issue_type, source_line.strip().lower())
 
@@ -228,15 +245,17 @@ def _has_call_args_assertion(node: ast.Assert) -> bool:
     return False
 
 
-def _is_weak_raises_only(node: ast.AST, all_nodes: list[ast.AST]) -> bool:
+def _is_weak_raises_only(node: ast.AST, parent_func: TestFunction | None) -> bool:
     """判断 pytest.raises(SomeError) 后无进一步断言。
 
     匹配模式（弱断言）：
-    - with pytest.raises(ValueError):\\n    func()  （无 match= / 无 as exc_info 后断言）
+    - with pytest.raises(ValueError):\\n    func()  （无 match= / 无 as）
+    - with pytest.raises(ValueError) as exc:\\n    func()  （exc 在 with 块后再未被使用）
 
     不匹配（强断言）：
     - pytest.raises(ValueError, match='...')
-    - with pytest.raises(...) as exc_info: + 后续 assert str(exc_info.value)
+    - with pytest.raises(...) as exc_info: + 后续语句引用 exc_info
+      （直接断言 / 别名后断言 / 交给 _expect_error 等断言 helper 均属此列）
     """
     if not isinstance(node, ast.With):
         return False
@@ -247,15 +266,39 @@ def _is_weak_raises_only(node: ast.AST, all_nodes: list[ast.AST]) -> bool:
         func = ctx.func
         if not (isinstance(func, ast.Attribute) and func.attr == "raises"):
             continue
-        # 检查 match= 关键字参数
-        if ctx.keywords:
-            for kw in ctx.keywords:
-                if kw.arg == "match":
-                    return False  # 有 match= 不算弱断言
-        # 检查 as exc_info 后是否有后续断言
-        # 简化：有 as 语句时假定有后续断言（保守不报）
-        # 无 match= / 无 as → 弱断言
-        return item.optional_vars is None
+        # 有 match= 关键字参数不算弱断言
+        if any(kw.arg == "match" for kw in ctx.keywords):
+            return False
+        var = item.optional_vars
+        if var is None:
+            return True
+        if not isinstance(var, ast.Name):
+            # 解构/属性等非简单变量目标无法追踪引用，保守判为弱断言（fail-closed）
+            return True
+        return not _is_variable_used_after(var.id, node, parent_func)
+    return False
+
+
+def _is_variable_used_after(name: str, with_node: ast.With, parent_func: TestFunction | None) -> bool:
+    """判断 with 块之后的同函数语句是否引用了变量名。
+
+    原实现仅凭 ``as exc_info`` 存在就放行，``as _`` 可一键绕过弱断言检测（M1-4）。
+    这里要求变量在 with 块之后真正被读取：既覆盖 ``assert ... exc_info ...``，
+    也覆盖 ``error = exc_info.value`` / ``_expect_error(exc_info, ...)`` 等
+    「断言前置处理 / 断言 helper」形态，避免把强断言误判为弱断言。
+    仅在 with 块内部使用（如 ``func(exc_info)``）不算进一步验证。
+    """
+    nodes: Iterator[ast.AST] = (
+        _iter_own_func_nodes(parent_func) if parent_func is not None else iter(ast.walk(with_node))
+    )
+    end_line = getattr(with_node, "end_lineno", None) or with_node.lineno
+    for child in nodes:
+        if child is with_node:
+            continue
+        if (getattr(child, "lineno", 0) or 0) <= end_line:
+            continue
+        if isinstance(child, ast.Name) and child.id == name and isinstance(child.ctx, ast.Load):
+            return True
     return False
 
 
@@ -399,14 +442,22 @@ def scan_file(filepath: Path, rel_path: str | None = None) -> list[WeakAssertion
     Args:
         filepath: 文件绝对路径。
         rel_path: 相对路径（用于 baseline 索引）；None 时用 filepath 自身。
+
+    Raises:
+        ScanInputError: 文件不可读或语法异常（fail-closed，不静默跳过）。
+            异常消息仅含路径与异常类型，不含源码内容（避免敏感信息泄露）。
     """
     rel = rel_path if rel_path is not None else str(filepath)
     issues: list[WeakAssertion] = []
     try:
-        source_lines = filepath.read_text(encoding="utf-8").splitlines()
-        tree = ast.parse("\n".join(source_lines), filename=str(filepath))
-    except (SyntaxError, UnicodeDecodeError):
-        return issues
+        source_text = filepath.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ScanInputError(f"无法读取扫描输入 {filepath}: {type(exc).__name__}") from exc
+    try:
+        tree = ast.parse(source_text, filename=str(filepath))
+    except SyntaxError as exc:
+        raise ScanInputError(f"无法解析扫描输入 {filepath}: SyntaxError") from exc
+    source_lines = source_text.splitlines()
 
     # 先收集所有 test_ 函数节点（同步 def 与 async def），用于函数级规则
     test_funcs: list[TestFunction] = []
@@ -464,7 +515,7 @@ def scan_file(filepath: Path, rel_path: str | None = None) -> list[WeakAssertion
             line_no = node_lineno
             issue_type = "weak_call_count"
             detail = "assert len(mock.calls) >= N 仅验证次数"
-        elif _is_weak_raises_only(node, []):
+        elif _is_weak_raises_only(node, parent_func):
             line_no = node_lineno
             issue_type = "weak_raises_only"
             detail = "pytest.raises 后无进一步断言"
@@ -519,78 +570,165 @@ def scan_directory(root: Path) -> list[WeakAssertion]:
     return results
 
 
-def load_baseline(path: Path) -> list[WeakAssertion]:
-    """加载 baseline 文件。文件不存在或格式非法时返回空列表。"""
+def _read_baseline_document(path: Path) -> dict[str, object]:
+    """读取并校验 baseline JSON 文档结构。
+
+    Raises:
+        ScanInputError: 文件缺失、不可读、JSON 损坏、顶层非对象、entries 非数组，
+            或 total 与 entries 数量不一致（防篡改/半写坏文件被当作空基线）。
+    """
     if not path.exists():
-        return []
+        raise ScanInputError(f"baseline 文件不存在：{path}")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return []
-    entries = data.get("entries", []) if isinstance(data, dict) else []
+        raw = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ScanInputError(f"baseline 不可读 {path}: {type(exc).__name__}") from exc
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ScanInputError(f"baseline JSON 损坏：{path}") from exc
+    if not isinstance(data, dict):
+        raise ScanInputError(f"baseline 顶层必须是 JSON 对象：{path}")
+    entries = data.get("entries")
+    if not isinstance(entries, list):
+        raise ScanInputError(f"baseline 缺少 entries 数组：{path}")
+    _declared_total(data, str(path), entries, require_match=True)
+    return data
+
+
+def _declared_total(
+    data: dict[str, object],
+    source: str,
+    entries: list[object],
+    *,
+    require_match: bool,
+) -> int:
+    """返回 baseline 的权威条目数。
+
+    Args:
+        data: baseline 文档。
+        source: 错误消息中的来源标识（路径或 ref:path）。
+        entries: 已校验为 list 的 entries。
+        require_match: True 时要求 total 与 entries 数量严格一致（当前工作区文件，
+            拒绝「改 total 冒充收缩」）；False 时仅校验类型（git ref 中的旧文件，
+            以 total 为权威，兼容历史写法）。
+
+    Raises:
+        ScanInputError: total 存在但不是整数，或 require_match 且数量不一致。
+    """
+    actual = len(entries)
+    declared = data.get("total")
+    if declared is None:
+        return actual
+    if type(declared) is not int:
+        raise ScanInputError(f"{source} 的 total 必须是整数")
+    if require_match and declared != actual:
+        raise ScanInputError(f"{source} 的 total({declared}) 与 entries 数量({actual}) 不一致")
+    return declared
+
+
+def _entries_from_document(data: dict[str, object], path: Path) -> list[WeakAssertion]:
+    """把已校验的 baseline 文档转换为弱断言条目（结构非法即 fail-closed）。"""
+    raw_entries = data["entries"]
+    if not isinstance(raw_entries, list):
+        raise ScanInputError(f"baseline 缺少 entries 数组：{path}")
     result: list[WeakAssertion] = []
-    for entry in entries:
+    for index, entry in enumerate(raw_entries):
         if not isinstance(entry, dict):
-            continue
+            raise ScanInputError(f"baseline 条目 #{index} 不是 JSON 对象：{path}")
+        missing = [key for key in ("file", "type", "source_line") if not isinstance(entry.get(key), str)]
+        if missing:
+            raise ScanInputError(f"baseline 条目 #{index} 缺少字符串字段 {missing}：{path}")
+        line = entry.get("line", 0)
+        if type(line) is not int:
+            raise ScanInputError(f"baseline 条目 #{index} 的 line 必须是整数：{path}")
         result.append(
             WeakAssertion(
-                rel_path=str(entry.get("file", "")),
-                line_no=int(entry.get("line", 0)),
-                issue_type=str(entry.get("type", "")),
+                rel_path=str(entry["file"]),
+                line_no=line,
+                issue_type=str(entry["type"]),
                 detail=str(entry.get("detail", "")),
-                source_line=str(entry.get("source_line", "")),
+                source_line=str(entry["source_line"]),
             )
         )
     return result
 
 
+def load_baseline(path: Path) -> list[WeakAssertion]:
+    """加载 baseline 文件。
+
+    Raises:
+        ScanInputError: 文件缺失/损坏/结构非法（fail-closed）。
+            原实现返回空列表会让「基线被误改坏」静默退化为「无基线」。
+    """
+    return _entries_from_document(_read_baseline_document(path), path)
+
+
 def save_baseline(
     path: Path,
     entries: list[WeakAssertion],
-    growth_justification: str | None = None,
+    growth_audit_entry: dict[str, object] | None = None,
 ) -> None:
-    """序列化 baseline 文件。包含 version/total/entries 三字段。
+    """序列化 baseline 文件，保留既有 KPI 元数据与历史增长审计。
+
+    覆盖写不得抹掉 ``baseline_count`` / ``target_total`` / ``target_date`` /
+    ``created_at`` / ``policy`` / ``version``（原实现只写 version/total/entries，
+    丢失下降 KPI 与序列化版本，M1-3）。
 
     Args:
         path: baseline 文件路径。
         entries: 弱断言列表。
-        growth_justification: 可选的增长理由声明。非空时写入 baseline，
-            ``check_baseline_shrink`` 读到该字段时允许 baseline 数量增长
-            （用于修复扫描器 BUG 后的合理增长场景）。
+        growth_audit_entry: 可选的一次性增长审计条目
+            ``{"to_total", "reason", "approved_by", "pr"}``，追加到 ``growth_audit``。
     """
-    data: dict[str, object] = {
-        "version": 1,
-        "total": len(entries),
-        "entries": [
-            {
-                "file": e.rel_path,
-                "line": e.line_no,
-                "type": e.issue_type,
-                "detail": e.detail,
-                "source_line": e.source_line,
-            }
-            for e in entries
-        ],
-    }
-    if growth_justification:
-        data["growth_justification"] = growth_justification
+    data: dict[str, object] = {"version": 1}
+    growth_audit: list[dict[str, object]] = []
+    if path.exists():
+        existing = _read_baseline_document(path)
+        for key in _PRESERVED_METADATA_KEYS:
+            if key in existing:
+                data[key] = existing[key]
+        growth_audit = _read_growth_audit(existing, str(path))
+    if growth_audit_entry is not None:
+        growth_audit.append(growth_audit_entry)
+
+    data["total"] = len(entries)
+    data["entries"] = [
+        {
+            "file": e.rel_path,
+            "line": e.line_no,
+            "type": e.issue_type,
+            "detail": e.detail,
+            "source_line": e.source_line,
+        }
+        for e in entries
+    ]
+    if growth_audit:
+        data["growth_audit"] = growth_audit
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
 def compute_new_issues(current: list[WeakAssertion], baseline: list[WeakAssertion]) -> list[WeakAssertion]:
     """对比当前扫描结果与 baseline，返回新增弱断言列表。
 
-    增量判定为签名集合差：新增 = current 中签名不在 baseline 签名集合中的条目
-    （白名单已在 scan_file 阶段过滤）。按签名种类计数，不含 occurrence 与行号：
-    同一签名新增重复实例不阻断（有意设计，occurrence 配额属治理改善而非缺陷）。
-    因此 baseline×1 / current×2（同文件不同测试新增同文本断言）→ 0 条新增；
-    仅行号漂移 → 0 条新增；rel_path 参与签名，不同文件的同文本仍分别匹配。
+    增量判定为签名出现次数配额（Counter）：同一签名在 current 中的出现次数
+    超过 baseline 中的次数即视为新增，多出的实例逐条返回（白名单已在
+    ``scan_file`` 阶段过滤）。行号不参与签名，因此仅行号漂移 → 0 条新增；
+    rel_path 参与签名，不同文件的同文本仍分别匹配。
 
-    该契约由 tests/unit/test_scan_weak_assertions.py 的 TestDiffMode 固化。
-    本函数只做纯比较：不读取、不写回 baseline 文件（不以扩张 baseline 掩盖新增）。
+    原 set 差集语义会让「同文件复制一份已基线化的弱断言」逃逸（M1-3），
+    现已改为配额比较，由 ``tests/unit/test_scan_weak_assertions.py`` 的
+    ``TestDiffMode`` 固化。本函数只做纯比较：不读取、不写回 baseline 文件。
     """
-    baseline_sigs = {make_signature(e.rel_path, e.issue_type, e.source_line) for e in baseline}
-    return [e for e in current if make_signature(e.rel_path, e.issue_type, e.source_line) not in baseline_sigs]
+    allowed = Counter(make_signature(e.rel_path, e.issue_type, e.source_line) for e in baseline)
+    used: Counter[tuple[str, str, str]] = Counter()
+    new_issues: list[WeakAssertion] = []
+    for issue in current:
+        signature = make_signature(issue.rel_path, issue.issue_type, issue.source_line)
+        used[signature] += 1
+        if used[signature] > allowed[signature]:
+            new_issues.append(issue)
+    return new_issues
 
 
 def _git_show_file(ref: str, file_rel: str) -> str | None:
@@ -610,55 +748,98 @@ def _git_show_file(ref: str, file_rel: str) -> str | None:
     return result.stdout
 
 
-def check_baseline_shrink(baseline_path: Path, ref: str = "origin/main") -> tuple[bool, int, int]:
+def _read_growth_audit(data: dict[str, object], source: str) -> list[dict[str, object]]:
+    """读取 growth_audit 数组（一次性增长授权审计条目）。
+
+    Raises:
+        ScanInputError: growth_audit 存在但不是数组 / 含非对象条目。
+    """
+    raw = data.get("growth_audit")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ScanInputError(f"{source} 的 growth_audit 必须是数组")
+    audit: list[dict[str, object]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ScanInputError(f"{source} 的 growth_audit 条目 #{index} 不是 JSON 对象")
+        audit.append(item)
+    return audit
+
+
+def _is_complete_growth_audit_entry(entry: dict[str, object]) -> bool:
+    """审计条目是否完整：to_total 整数 + reason/approved_by/pr 均非空字符串。"""
+    if type(entry.get("to_total")) is not int:
+        return False
+    return all(isinstance(entry.get(field), str) and str(entry[field]).strip() for field in _GROWTH_AUDIT_FIELDS)
+
+
+def _audit_target(entry: dict[str, object]) -> int | None:
+    """返回审计条目的 to_total（非整数返回 None，供身份比较使用）。"""
+    value = entry.get("to_total")
+    return value if type(value) is int else None
+
+
+def check_baseline_shrink(
+    baseline_path: Path,
+    ref: str = "origin/main",
+    require_ref: bool = False,
+) -> tuple[bool, int, int]:
     """检查 baseline 条目数只能下降不能上升。
 
-    Returns:
-        (ok, current_total, old_total)
-        - git 不可用或文件在 ref 中不存在时，跳过检查返回 (True, current_total, -1)。
-        - 当前 baseline 含非空 ``growth_justification`` 字段时，允许增长
-          （用于修复扫描器 BUG 后的合理增长场景），返回 (True, current_total, old_total)。
-        - current_total <= old_total 时返回 (True, current_total, old_total)。
-        - current_total > old_total 且无 justification 时返回 (False, current_total, old_total)。
-    """
-    current = load_baseline(baseline_path)
-    current_total = len(current)
+    增长豁免只认「本次相对 ``ref`` 新增的 growth_audit 审计条目」：条目必须完整
+    （reason/approved_by/pr 非空）且 ``to_total == current_total``，并且旧版本
+    （``ref``）中不存在同 ``to_total`` 的条目——否则历史条目的理由可被永久复用。
+    顶层常驻字符串 ``growth_justification`` 已废弃，不再参与判定。
 
-    # 读取 growth_justification 字段（允许修复扫描器 BUG 后的合理增长）
-    justification: str | None = None
-    try:
-        raw = json.loads(baseline_path.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            val = raw.get("growth_justification")
-            if isinstance(val, str) and val.strip():
-                justification = val.strip()
-    except (json.JSONDecodeError, OSError):
-        pass
+    Args:
+        baseline_path: 当前 baseline 文件路径。
+        ref: 比较基准 git ref。
+        require_ref: True（CI 必须传）时比较基准不可用即抛错 fail-closed；
+            False（本地默认）时打印告警并跳过收缩比较，由 CI 兜底。
+
+    Returns:
+        (ok, current_total, old_total)。old_total 为 -1 表示未取得比较基准。
+
+    Raises:
+        ScanInputError: baseline 损坏、比较基准内容损坏，或 require_ref 且 ref 不可用。
+    """
+    document = _read_baseline_document(baseline_path)
+    current = _entries_from_document(document, baseline_path)
+    current_total = len(current)
+    current_audit = _read_growth_audit(document, str(baseline_path))
 
     # baseline_path 相对仓库根的路径，用于 git show
     try:
-        file_rel = baseline_path.relative_to(Path.cwd()).as_posix()
+        file_rel = baseline_path.resolve().relative_to(Path.cwd().resolve()).as_posix()
     except ValueError:
-        file_rel = str(baseline_path)
+        file_rel = baseline_path.as_posix()
 
     old_content = _git_show_file(ref, file_rel)
     if old_content is None:
+        if require_ref:
+            raise ScanInputError(f"无法读取 git ref {ref} 中的 baseline（{file_rel}）")
         return True, current_total, -1
 
     try:
         old_data = json.loads(old_content)
-    except json.JSONDecodeError:
-        return True, current_total, -1
+    except json.JSONDecodeError as exc:
+        raise ScanInputError(f"git ref {ref} 中的 baseline JSON 损坏：{file_rel}") from exc
+    if not isinstance(old_data, dict) or not isinstance(old_data.get("entries"), list):
+        raise ScanInputError(f"git ref {ref} 中的 baseline 结构非法：{file_rel}")
+    old_total = _declared_total(old_data, f"{ref}:{file_rel}", old_data["entries"], require_match=False)
 
-    if not isinstance(old_data, dict):
-        return True, current_total, -1
-    # 优先用 total 字段（权威），fallback entries 长度（防篡改/老文件）
-    old_total = int(old_data.get("total", len(old_data.get("entries", []))))
-    # 有 justification 时允许增长（修复扫描器 BUG 后的合理场景）
-    if justification and current_total > old_total:
+    if current_total <= old_total:
         return True, current_total, old_total
-    ok = current_total <= old_total
-    return ok, current_total, old_total
+
+    old_audit = _read_growth_audit(old_data, f"{ref}:{file_rel}")
+    old_targets = {_audit_target(entry) for entry in old_audit}
+    for entry in current_audit:
+        if not _is_complete_growth_audit_entry(entry):
+            continue
+        if entry["to_total"] == current_total and entry["to_total"] not in old_targets:
+            return True, current_total, old_total
+    return False, current_total, old_total
 
 
 def _format_issue(issue: WeakAssertion) -> str:
@@ -760,7 +941,17 @@ def _run_base_mode(args: argparse.Namespace) -> int:
     new_issues = compute_new_issues(current=current, baseline=baseline)
 
     # 检查 baseline 数量只能下降不能上升
-    ok_shrink, current_total, old_total = check_baseline_shrink(baseline_path, ref=args.baseline_ref)
+    ok_shrink, current_total, old_total = check_baseline_shrink(
+        baseline_path,
+        ref=args.baseline_ref,
+        require_ref=args.require_baseline_ref,
+    )
+    if old_total == -1:
+        print(
+            f"::warning::未取得比较基准 {args.baseline_ref}，跳过 baseline 收缩检查（本地模式）；"
+            "CI 会以 --require-baseline-ref 强制比对。",
+            file=sys.stderr,
+        )
 
     failed = False
 
@@ -780,7 +971,8 @@ def _run_base_mode(args: argparse.Namespace) -> int:
         failed = True
         print(
             f"✗ baseline 数量上升：当前 {current_total} > 旧 {old_total}"
-            f"（ref={args.baseline_ref}）。baseline 只能下降不能上升。"
+            f"（ref={args.baseline_ref}）。baseline 只能下降不能上升；"
+            "确需增长必须新增 growth_audit 审计条目（to_total 必须等于当前条目数）。"
         )
 
     # review07-G3: baseline 下降 KPI（WARNING 不阻断，输出到 stderr 供 CI 展示）
@@ -793,8 +985,30 @@ def _run_base_mode(args: argparse.Namespace) -> int:
     return 1
 
 
+def _build_growth_audit_entry(args: argparse.Namespace, current_total: int) -> dict[str, object] | None:
+    """根据命令行参数构造一次性增长审计条目（三字段必须同时提供）。"""
+    reason = args.growth_audit_reason
+    approved_by = args.growth_audit_approved_by
+    pr = args.growth_audit_pr
+    provided = [value for value in (reason, approved_by, pr) if value]
+    if not provided:
+        return None
+    missing = [
+        flag
+        for flag, value in (
+            ("--growth-audit-reason", reason),
+            ("--growth-audit-approved-by", approved_by),
+            ("--growth-audit-pr", pr),
+        )
+        if not value
+    ]
+    if missing:
+        raise ScanInputError(f"增长审计条目字段不完整，缺少 {', '.join(missing)}")
+    return {"to_total": current_total, "reason": reason, "approved_by": approved_by, "pr": pr}
+
+
 def _run_update_baseline(args: argparse.Namespace) -> int:
-    """--update-baseline 模式：用当前扫描结果覆盖 baseline。"""
+    """--update-baseline 模式：用当前扫描结果覆盖 baseline（保留 KPI 元数据）。"""
     root = Path(args.path)
     if not root.exists():
         print(f"错误：路径不存在 {root}")
@@ -802,10 +1016,11 @@ def _run_update_baseline(args: argparse.Namespace) -> int:
 
     baseline_path = Path(args.update_baseline)
     current = scan_directory(root)
-    save_baseline(baseline_path, current, growth_justification=args.growth_justification)
+    audit_entry = _build_growth_audit_entry(args, len(current))
+    save_baseline(baseline_path, current, growth_audit_entry=audit_entry)
     print(f"✓ 已更新 baseline：{baseline_path}（共 {len(current)} 条）")
-    if args.growth_justification:
-        print(f"  growth_justification: {args.growth_justification}")
+    if audit_entry is not None:
+        print(f"  growth_audit: to_total={audit_entry['to_total']} pr={audit_entry['pr']}")
     return 0
 
 
@@ -829,18 +1044,37 @@ def main(argv: list[str] | None = None) -> int:
         help="对比 baseline 数量变化时的 git ref（默认 origin/main）",
     )
     parser.add_argument(
-        "--growth-justification",
+        "--require-baseline-ref",
+        action="store_true",
+        help="比较基准不可用时 exit 2（fail-closed）；CI 必须传，本地默认仅告警跳过",
+    )
+    parser.add_argument(
+        "--growth-audit-reason",
         default=None,
-        help="baseline 增长理由声明（与 --update-baseline 配合使用，"
-        "用于修复扫描器 BUG 后的合理增长场景；shrink 检查读到该字段时允许增长）",
+        help="一次性增长授权理由（与 --update-baseline 配合，需同时给出 "
+        "--growth-audit-approved-by 与 --growth-audit-pr）",
+    )
+    parser.add_argument(
+        "--growth-audit-approved-by",
+        default=None,
+        help="一次性增长授权审批人（与 --growth-audit-reason 配合）",
+    )
+    parser.add_argument(
+        "--growth-audit-pr",
+        default=None,
+        help="一次性增长授权所属 PR（与 --growth-audit-reason 配合）",
     )
     args = parser.parse_args(argv)
 
-    if args.update_baseline:
-        return _run_update_baseline(args)
-    if args.base:
-        return _run_base_mode(args)
-    return _run_advisory_or_strict(args)
+    try:
+        if args.update_baseline:
+            return _run_update_baseline(args)
+        if args.base:
+            return _run_base_mode(args)
+        return _run_advisory_or_strict(args)
+    except ScanInputError as exc:
+        print(f"✗ 弱断言门禁未完成（fail-closed）：{exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
