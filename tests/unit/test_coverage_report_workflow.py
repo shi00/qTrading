@@ -13,8 +13,10 @@
 - ``pyproject.toml`` 的 ``[tool.coverage.report] fail_under`` 是静态阈值（数值允许调整，测试
   不冻结），workflow 不得以更低的 ``--cov-fail-under`` 放宽，也不得对覆盖率步骤使用
   ``continue-on-error``。
-- 四个 Linux 测试 job（unit / integration / embedded / coverage）的跳过条件必须完全一致，
-  防 fork / dependabot 策略在多处复制后漂移。
+- 两组 Linux job 的跳过条件各自同源、不得互相污染：依赖仓库 secrets 的
+  integration / embedded / coverage 共用「排除 dependabot 与 fork PR」的模板；不依赖任何
+  secret 的 unit / static 只按 ``needs.changes.outputs.code == 'true'`` 执行，fork 与
+  Dependabot PR 同样运行（P1-1），不得再出现 dependabot / fork 排除条件。
 
 测试只读解析 YAML / TOML，不安装 pytest-cov、不执行 workflow。
 """
@@ -68,7 +70,21 @@ COLLECTORS = {
     "ci-checks-integration": ("Run Integration Tests", "cov/integration.data"),
     "ci-checks-embedded": ("Run agent embedded integration tests (serial, sidecar)", "cov/embedded.data"),
 }
-LINUX_JOBS = (*COLLECTORS, GATE_JOB)
+
+# 依赖仓库 secrets 的 Linux job：postgres service 容器（CI_PG_PASSWORD）与 CODECOV_TOKEN 在
+# fork / Dependabot PR 下不可用，必须整体跳过，故共用逐字一致的跳过模板。
+SECRET_LINUX_JOBS = ("ci-checks-integration", "ci-checks-embedded", "ci-coverage")
+
+# 不依赖任何 secret 的 Linux job：只按变更分类决定是否执行，fork / Dependabot PR 同样运行。
+SECRETLESS_LINUX_JOBS = ("ci-checks", "ci-checks-static")
+
+# 依赖 secrets 的跳过模板：显式排除 Dependabot 与 fork PR（平台不注入 secrets）。
+SECRET_SKIP_CONDITION = (
+    "needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && "
+    "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+)
+# 无 secret 依赖的跳过模板：只看变更分类。
+SECRETLESS_SKIP_CONDITION = "needs.changes.outputs.code == 'true'"
 
 
 def _fail_under_bp() -> int:
@@ -285,13 +301,40 @@ def test_workflow_threshold_is_disabled_only_in_collectors(workflow: dict[str, A
     assert not disallowed, f"采集端只允许 0，其余 --cov-fail-under 一律禁止: {disallowed}"
 
 
-def test_linux_test_jobs_share_identical_skip_condition(workflow: dict[str, Any]) -> None:
-    conditions = {job: workflow["jobs"][job].get("if") for job in LINUX_JOBS}
-    assert all(conditions.values()), f"Linux 测试 job 必须显式声明跳过条件: {conditions}"
-    assert len(set(conditions.values())) == 1, f"四个 Linux 测试 job 的跳过条件必须完全一致（防策略漂移）: {conditions}"
+def test_secret_dependent_linux_jobs_share_identical_skip_condition(workflow: dict[str, Any]) -> None:
+    conditions = {job: workflow["jobs"][job].get("if") for job in SECRET_LINUX_JOBS}
+    assert all(conditions.values()), f"依赖 secrets 的 Linux job 必须显式声明跳过条件: {conditions}"
+    assert len(set(conditions.values())) == 1, (
+        f"依赖 secrets 的 Linux job 跳过条件必须完全一致（防策略漂移）: {conditions}"
+    )
+    assert set(conditions.values()) == {SECRET_SKIP_CONDITION}, (
+        f"依赖 secrets 的 job 必须显式排除 dependabot / fork PR（平台不注入 secrets）: {conditions}"
+    )
+
+
+def test_secretless_linux_jobs_run_on_fork_and_dependabot(workflow: dict[str, Any]) -> None:
+    for job in SECRETLESS_LINUX_JOBS:
+        assert job in workflow["jobs"], f"ci_cd.yml 缺少 job: {job}"
+        condition = workflow["jobs"][job].get("if")
+        assert condition == SECRETLESS_SKIP_CONDITION, (
+            f"{job} 不依赖 secrets，只应按变更分类跳过（fork / Dependabot PR 必须执行），实际: {condition}"
+        )
+        assert "dependabot" not in condition, f"{job} 不得再排除 Dependabot PR: {condition}"
+        assert "pull_request" not in condition, f"{job} 不得再按 PR 来源（fork）排除: {condition}"
+        assert workflow["jobs"][job]["needs"] == ["lint-fast", "changes"], (
+            f"{job} 的前置依赖应保持 [lint-fast, changes]，实际: {workflow['jobs'][job]['needs']}"
+        )
 
 
 # ---- 变异测试：断言上述契约不是纯文本匹配 ----
+
+
+def test_mutation_secretless_job_renarrowed_to_secret_template_is_detected(workflow: dict[str, Any]) -> None:
+    """回归 P1-1：把无 secret 依赖的 job 重新绑回 dependabot / fork 排除条件必须被拦住。"""
+    mutated = copy.deepcopy(workflow)
+    mutated["jobs"]["ci-checks"]["if"] = SECRET_SKIP_CONDITION
+    with pytest.raises(AssertionError, match="只应按变更分类跳过"):
+        test_secretless_linux_jobs_run_on_fork_and_dependabot(mutated)
 
 
 def test_mutation_missing_combine_is_detected(workflow: dict[str, Any]) -> None:

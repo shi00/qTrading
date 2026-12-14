@@ -163,8 +163,10 @@ jobs:
   ci-checks-static:
     name: Code Quality (Linux, Python ${{ matrix.python-version }})
     needs: [lint-fast, changes]
-    # 跳过条件与下方 ci-checks 一致：dependabot / fork PR 无 secrets、非代码类 PR 跳过重型 job。
-    if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # 本 job 不读任何仓库 secret（pre-commit / pyright / pip-audit / 弱断言扫描只用到只读
+    # GITHUB_TOKEN 与公开依赖源），故 fork PR 与 Dependabot PR 同样执行——外部贡献 PR 需要
+    # 这份 Linux 静态门禁反馈。仅非代码类 PR（changes.outputs.code=false）跳过重型 job。
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -357,25 +359,23 @@ jobs:
           TEST_DB_PASSWORD: ${{ env.CI_PG_PASSWORD }}
         run: python -m pytest tests/integration/test_orm_migration_consistency.py -v --tb=long
 
-  # 测试门禁（原 ci-checks 剩余部分）：单测 + 集成测试 + 覆盖率/差异覆盖率 + SBOM。
-  # 静态检查与 DB 迁移校验已拆到 ci-checks-static / ci-checks-db 并行执行，
-  # Linux 侧关键路径由「静态 + DB + 测试串行」变为最长分支（见 docs/guides/ci-cd.md「CI Job 矩阵」）。
+  # 测试门禁（原 ci-checks 剩余部分）：Linux 单测（4 分片 matrix）+ SBOM。
+  # 静态检查 / DB 迁移 / 集成测试 / embedded 测试 / 覆盖率汇总已分别拆到
+  # ci-checks-static / ci-checks-db / ci-checks-integration / ci-checks-embedded / ci-coverage
+  # 并行执行，Linux 侧关键路径由「静态 + DB + 测试串行」变为最长分支（见 docs/guides/ci-cd.md「CI Job 矩阵」）。
   ci-checks:
     name: Unit Tests (Linux, Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
     needs: [lint-fast, changes]
-    # 锁定 Ubuntu 24.04（同 embedded-tests L1067）：ubuntu-latest 已迁至 26.04，其 libxml2
-    # 为 2.15（soname libxml2.so.16），而 sidecar 下载的 PostgreSQL 二进制动态链接
-    # libxml2.so.2——agent embedded_real 集成阶段的 initdb 直接失败（exit=11）。
-    # Dependabot 发起的 PR 与普通 fork PR 均不被注入仓库 secrets（GitHub Actions 平台安全限制，仅提供只读 GITHUB_TOKEN）。
-    # 本 job 依赖 CI_PG_PASSWORD（postgres 服务容器 + integration 测试）与 CODECOV_TOKEN，
-    # secret 为空会导致 postgres 容器在 service 初始化阶段启动失败（见 run 31780083379）；service 先于步骤启动，
-    # 下方 "Verify CI_PG_PASSWORD" 步骤无法提前拦截，且 R10 禁止硬编码 fallback 密码。
-    # 故两种情况均跳过本 job（跳过显示为 skipped，不冒充通过）：fork PR 的 Linux 质量验证由维护者审阅后
-    # 以在库分支重跑再合并（受控路径）；Dependabot 侧为 actions 依赖升级，与业务测试无关。
-    # 非 PR 事件（push / tag / merge_group / workflow_dispatch）pull_request 上下文为空，条件按事件名放行。
-    # changes.outputs.code：非代码类 PR（仅文档等）跳过重型套件；非 PR 事件由 changes job 输出 true。
-    if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-24.04
+    # 本 job 只跑 tests/unit/、不连接 PostgreSQL（拆分后实测 postgres service 容器全程零客户端
+    # 连接），也不读任何仓库 secret（junit / 覆盖率片段 / SBOM 均以只读 GITHUB_TOKEN 上传）。故：
+    # - fork PR 与 Dependabot PR 同样执行：外部贡献 PR 不再丧失 Linux 单测反馈（平台限制只影响
+    #   需要 secrets 的 job，见下方 ci-checks-integration / ci-checks-embedded / ci-checks-db / ci-coverage）；
+    # - runs-on 可回归 ubuntu-latest：libxml2.so.2 约束只作用于 sidecar 下载的 PostgreSQL 二进制
+    #   （agent embedded_real 集成阶段 initdb），该阶段已随 integration / embedded 拆出，
+    #   由 ci-checks-integration / ci-checks-embedded / ci-coverage 继续锁定 ubuntu-24.04。
+    # 仅非代码类 PR（changes.outputs.code=false）跳过重型 job。
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
@@ -392,36 +392,12 @@ jobs:
     env:
       UV_CACHE_DIR: /tmp/uv-cache
 
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ${{ env.CI_PG_PASSWORD }}
-          POSTGRES_DB: test_astock
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         # diff-coverage 已迁至 ci-coverage（该 job 需 fetch-depth: 0）；本 job 只跑单测，浅克隆即可。
         with:
           fetch-depth: 1
-
-      - name: Verify CI_PG_PASSWORD secret
-        env:
-          CI_PG_PASSWORD: ${{ env.CI_PG_PASSWORD }}
-        run: |
-          if [ -z "$CI_PG_PASSWORD" ]; then
-            echo "::error::CI_PG_PASSWORD secret is not configured. Please add it in repository settings (Settings > Secrets and variables > Actions)."
-            exit 1
-          fi
 
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -587,7 +563,8 @@ jobs:
   ci-checks-integration:
     name: Integration Tests (Linux, Python ${{ matrix.python-version }})
     needs: [lint-fast, changes]
-    # 与 ci-checks 完全同源的跳过条件（fork/dependabot 无 secrets、非代码类 PR 跳过重型套件）。
+    # 与 ci-checks-embedded / ci-coverage / ci-checks-db 同源（依赖 secrets 的 Linux job 共用
+    # 同一跳过模板：fork / Dependabot PR 无 secrets；非代码类 PR 跳过重型套件）。
     if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -706,11 +683,13 @@ jobs:
   ci-checks-embedded:
     name: Embedded Integration Tests (Linux, Python ${{ matrix.python-version }})
     needs: [lint-fast, changes]
-    # 与 ci-checks 完全同源的跳过条件。本 job 不需要 postgres service（同 embedded-tests），
-    # 但保留同一 if 以维持 Linux 套件跳过策略一致（docs/guides/ci-cd.md「fork PR 的 secretless 路径」）。
+    # 与 ci-checks-integration / ci-coverage / ci-checks-db 同源（依赖 secrets 的 Linux job 共用
+    # 同一跳过模板：fork / Dependabot PR 无 secrets；非代码类 PR 跳过重型套件）。
+    # 本 job 不需要 postgres service（同 embedded-tests），仍沿用同一模板以维持 Linux 套件跳过策略一致
+    # （docs/guides/ci-cd.md「fork / Dependabot PR 的 secretless 路径」）。
     if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
-    # 锁定 24.04 同 ci-checks：sidecar 下载的 PG 二进制依赖 libxml2.so.2。
+    # 锁定 24.04 同 ci-checks-integration / ci-coverage：sidecar 下载的 PG 二进制依赖 libxml2.so.2。
     timeout-minutes: 35
     permissions:
       contents: read
@@ -3807,22 +3786,25 @@ jobs:
             check_required "Embedded PG Tests" "$EMBEDDED" true
             check_required "Installer ISCC Smoke Test" "$INSTALLER" true
           else
-            # 代码类 PR：Linux 套件只有在 dependabot 或 fork PR（无 secrets，平台限制）时才允许跳过，
-            # 其余平台必须真实通过。
-            linux_allow_skipped=false
+            # 代码类 PR：依赖 secrets 的 Linux job（postgres service 容器 / CODECOV_TOKEN，含按既有
+            # 策略沿用同一跳过模板的 embedded）只有在 dependabot 或 fork PR（平台不注入 secrets）时
+            # 才允许跳过；不读任何 secret 的 Unit Tests (Linux) 与 Code Quality (Linux, static) 对
+            # 任何 PR 都必须真实通过。
+            secret_allow_skipped=false
             if [ "$ACTOR" = "dependabot[bot]" ] || [ "$IS_FORK" = "true" ]; then
-              linux_allow_skipped=true
+              secret_allow_skipped=true
             fi
-            check_required "Unit Tests (Linux)" "$LINUX" "$linux_allow_skipped"
-            # 拆分后的集成/embedded/覆盖率与 ci-checks 使用同源跳过条件，故同一放行口径。
-            check_required "Integration Tests (Linux)" "$LINUX_INTEGRATION" "$linux_allow_skipped"
-            check_required "Embedded Integration Tests (Linux)" "$LINUX_EMBEDDED" "$linux_allow_skipped"
-            check_required "Coverage Gate (Linux)" "$COVERAGE" "$linux_allow_skipped"
+            check_required "Unit Tests (Linux)" "$LINUX" false
+            # 拆分后的集成 / embedded / 覆盖率与下方 DB 校验共用同一放行口径（依赖 secrets 的 job
+            # 在 fork / Dependabot PR 整体跳过）。
+            check_required "Integration Tests (Linux)" "$LINUX_INTEGRATION" "$secret_allow_skipped"
+            check_required "Embedded Integration Tests (Linux)" "$LINUX_EMBEDDED" "$secret_allow_skipped"
+            check_required "Coverage Gate (Linux)" "$COVERAGE" "$secret_allow_skipped"
             # 棘轮守卫常驻且不受 dependabot / fork 影响（不依赖 secrets），任何 PR 都必须真实通过。
             check_required "Coverage Ratchet Guard" "$RATCHET" false
-            # 静态/DB 各自独立上报：跳过条件与 ci-checks 一致，故同样按 dependabot/fork 放行。
-            check_required "Code Quality (Linux, static)" "$STATIC" "$linux_allow_skipped"
-            check_required "DB Migration Checks (Linux)" "$DB" "$linux_allow_skipped"
+            # 静态门禁同样不依赖 secrets（fork / dependabot PR 也执行），任何 PR 都必须真实通过。
+            check_required "Code Quality (Linux, static)" "$STATIC" false
+            check_required "DB Migration Checks (Linux)" "$DB" "$secret_allow_skipped"
             check_required "Code Quality & Unit Tests (Windows)" "$WINDOWS" false
             check_required "E2E Tests (Windows)" "$E2E" false
             check_required "Embedded PG Tests" "$EMBEDDED" false
