@@ -44,7 +44,9 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: '3.13'
+          # 与全仓运行时矩阵（Python 3.14，见 docs/guides/ci-cd.md「Python 运行时矩阵」）对齐；
+          # 与下方 uv 缓存键的 py 版本必须同步，否则缓存条目错位（P1-4）。
+          python-version: '3.14'
           cache: 'pip'
           cache-dependency-path: |
             requirements-docs.txt
@@ -61,9 +63,11 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ${{ runner.temp }}/uv-cache
-          key: uv-windows-py3.13-docs-${{ hashFiles('requirements-docs.txt') }}
+          # 键中的 py 版本必须与上方 Setup Python 的 python-version 一致：两者各自硬编码，
+          # 随运行时矩阵升到 3.14 时漏改任一侧即造成缓存永久错位（P1-4 即此类缺陷）。
+          key: uv-windows-py3.14-docs-${{ hashFiles('requirements-docs.txt') }}
           restore-keys: |
-            uv-windows-py3.13-docs-
+            uv-windows-py3.14-docs-
 
       - name: Install docs dependency group
         env:
@@ -113,9 +117,12 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: /tmp/uv-cache
-          key: uv-linux-py3.13-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
+          # 键形对齐主 CI 的 Linux uv 缓存（ci_cd.yml 的 `uv-linux-py3.14-<requirements 哈希>`）：
+          # 本 job 安装的正是同三份 requirements，键一致即可跨 workflow 命中同一条目，
+          # 不再像此前硬编码 py3.13 那样另存一份错位缓存（P1-4）。
+          key: uv-linux-py3.14-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
           restore-keys: |
-            uv-linux-py3.13-
+            uv-linux-py3.14-
 
       - name: Install dependencies
         run: |
