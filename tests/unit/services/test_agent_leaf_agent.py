@@ -1170,17 +1170,16 @@ class TestLeafDeadlineAndPublicEvents:
         assert _fake_agent.instances == []
         assert dao.drafts == []
 
-    async def test_run_gets_frozen_remaining_timeout(self, _fake_agent: type[_FakeAgent]) -> None:
+    async def test_run_leaves_timeout_to_per_request_budget_clock(self, _fake_agent: type[_FakeAgent]) -> None:
         dao = _Dao()
 
         await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
 
         run_kwargs = _fake_agent.instances[0].run_kwargs[0]
-        # 期限只经每回合 ``model_settings`` 下发（run 级 timeout 会把等人时间算成模型超时）。
+        # BUG-01：不设 run 级 timeout（等人时间会被算成模型超时），也不再在静态
+        # model_settings 里冻结 timeout——模型桥逐请求向预算时钟取剩余秒数。
         assert run_kwargs["timeout"] is None
-        timeout = cast(float, cast(dict[str, Any], run_kwargs["model_settings"])["timeout"])
-        assert 0 < timeout <= 60.0
-        assert run_kwargs["model_settings"] == {"cache": True, "timeout": timeout}
+        assert run_kwargs["model_settings"] == {"cache": True}
         assert run_kwargs["event_stream_handler"] is None
         # B8：子运行请求计入同一预算，故 request_limit 预留描述子请求配额
         limits = run_kwargs["usage_limits"]
@@ -1418,7 +1417,7 @@ class TestLeafToolLoop:
         assert any(isinstance(cap, HandleDeferredToolCalls) for cap in capabilities)
         assert dao.drafts[0].unknown_operation_refs == ("op-1",)
 
-    async def test_single_native_run_uses_frozen_remaining_deadline(self, _fake_agent: type[_FakeAgent]) -> None:
+    async def test_single_native_run_leaves_timeout_to_model_bridge(self, _fake_agent: type[_FakeAgent]) -> None:
         runtime = _ToolRuntimeStub()
         dao = _Dao()
 
@@ -1433,11 +1432,9 @@ class TestLeafToolLoop:
         assert outcome.state == "complete"
         per_turn = _fake_agent.instances[0].run_kwargs
         assert len(per_turn) == 1
-        # 期限只经每回合 ``model_settings`` 下发：run 级 timeout 会把等人等待算成模型超时。
+        # 期限由模型桥逐请求向预算时钟取（BUG-01）：run 级 timeout 与静态 timeout 都不设。
         assert per_turn[0]["timeout"] is None
-        timeout = cast(float, cast(dict[str, Any], per_turn[0]["model_settings"])["timeout"])
-        assert 0 < timeout <= 60.0
-        assert per_turn[0]["model_settings"] == {"cache": True, "timeout": timeout}
+        assert per_turn[0]["model_settings"] == {"cache": True}
 
     async def test_runtime_setup_failure_is_zero_outbound(self, _fake_agent: type[_FakeAgent]) -> None:
         def _boom(scope: Any) -> Any:

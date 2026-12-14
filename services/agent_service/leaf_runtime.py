@@ -33,7 +33,13 @@ from typing import Any, Final, Protocol, cast
 
 from core.agent_types import DataConsentBinding, DataConsentState
 from core.model_management_types import ExecutionSnapshot
+from pydantic_ai.capabilities import AbstractCapability
+from pydantic_ai.messages import OperatorSource, OperatorText
+from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.profiles import ModelProfile
+from pydantic_ai.settings import ModelSettings, ToolOrOutput
+from pydantic_ai.tools import RunContext
+from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpPart
 
 from services.agent_service.capability_wiring import (
     resolve_leaf_context_windows,
@@ -221,6 +227,60 @@ def require_leaf_turn_timeout(binding: LeafModelBinding) -> float:
     if budget is not None:
         return budget.remaining()
     return _require_remaining(binding.deadline)
+
+
+@dataclass(kw_only=True)
+class LeafBudgetWrapUp(AbstractCapability[Any]):
+    """剩余期限进入收尾余量时把本次请求变成最后一次（抢救 ``partial`` 成果）。
+
+    ADR-0022 D2 的叶预算时钟（:class:`LeafBudgetClock`）吸收人答/审批等待，因此叶
+    不设 run 级 ``timeout=``，原生 ``WrapUpAtLimits`` 的时间收尾分支永远为假
+    （BUG-01）。本能力按同一时钟逐请求判断：``remaining <= margin_seconds`` 且本轮
+    仍注册函数工具时，注入请求级 ``WrapUpPart(limit='timeout')`` 并只保留输出工具
+    （``ToolOrOutput(function_tools=[])``），让模型交出 ``submit_research_report``
+    结构化成果；叶据 ``wrapped_up_by`` 落 ``execution_state='partial'``，而不是撞
+    硬超时丢失全部研究结果。工具定义本身保留，宽前缀提示缓存仍可命中。
+
+    ``margin_seconds`` 由装配侧按冻结剩余期限的 10%、封顶 15s 给出（与
+    ``_leaf_wrap_up_timeout_margin`` 同源）。期限不可核验/已耗尽时不在此兜底：
+    模型桥的默认超时提供者以同一稳定异常 fail-closed（R21）。
+    """
+
+    binding: LeafModelBinding
+    margin_seconds: float
+    prompt: str = DEFAULT_WRAP_UP_PROMPT
+    id: str | None = "leaf_budget_wrap_up"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.margin_seconds, bool) or not isinstance(self.margin_seconds, int | float):
+            raise ValueError("margin_seconds must be a finite non-negative number of seconds")
+        if not math.isfinite(float(self.margin_seconds)) or float(self.margin_seconds) < 0:
+            raise ValueError("margin_seconds must be a finite non-negative number of seconds")
+        if not self.prompt.strip():
+            raise ValueError("prompt must be non-empty text")
+
+    async def before_model_request(
+        self, ctx: RunContext[Any], request_context: ModelRequestContext
+    ) -> ModelRequestContext:
+        # 无函数工具时模型本就没有下一步动作可省，注入收尾指令只会把完整成果误标 partial。
+        if not request_context.model_request_parameters.function_tools:
+            return request_context
+        try:
+            remaining = require_leaf_turn_timeout(self.binding)
+        except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError):
+            # 期限不可核验/已耗尽：由模型桥按同一事实零外发失败，这里不猜预算。
+            return request_context
+        if remaining > self.margin_seconds:
+            return request_context
+        ctx.enqueue(
+            WrapUpPart(content=OperatorText(self.prompt), source=OperatorSource(), scope="request", limit="timeout")
+        )
+        settings = ModelSettings(**(request_context.model_settings or {}))
+        # 有输出工具时只保留它们（结构化成果仍能交出）；纯文本输出则整体禁工具。
+        settings["tool_choice"] = (
+            ToolOrOutput(function_tools=[]) if request_context.model_request_parameters.output_tools else "none"
+        )
+        return replace(request_context, model_settings=settings)
 
 
 #: 叶身份 → 冻结模型绑定（生产实现按场景路由解析；不可用即抛错，零模型外发）。

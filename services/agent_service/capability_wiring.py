@@ -828,7 +828,6 @@ def build_leaf_request_capabilities(
     summary_instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
     thinking_policy: Mapping[str, Any] | None = None,
     tool_budget_total: int | None = None,
-    wrap_up_timeout_margin: float = 0.0,
 ) -> tuple[AbstractCapability[Any], ...]:
     """叶请求能力按 pyproject.toml 锁定版本的真实钩子序装配（S3；不造包装类）。
 
@@ -848,9 +847,11 @@ def build_leaf_request_capabilities(
        ``ManualInContextCompaction`` 只在 ``manual`` 时优先走会话自身模型。
 
     另外装配 C8 容错护栏（:func:`build_agent_resilience_capabilities`：参数修复 /
-    工具错误最小化 / 工具预算 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型
+    工具错误最小化 / 工具预算 / 环检测 / 使用量收尾 / 剩余预算 / 当前日期 / 跨模型
     历史标注）与 C6 思考控制（``thinking_policy`` 显式给出时才挂 ``Thinking`` +
-    ``AdaptiveReasoning`` 动态档位）。
+    ``AdaptiveReasoning`` 动态档位）。叶不设 run 级 ``timeout=``（人答等待会被算成
+    模型超时），时间将尽时的收尾由 ``leaf_runtime.LeafBudgetWrapUp`` 按预算时钟承担，
+    故这里给 ``WrapUpAtLimits(timeout_margin=None)``。
 
     摘要资产（``summary_prompt``/``summary_instructions``/``summary_keep_messages``）
     由调用方从研究配置注入；``summary_enabled=False`` 时只保留文件理解与窗口门
@@ -868,9 +869,7 @@ def build_leaf_request_capabilities(
         PruneToolResults(),
         _build_tool_output_limits(),
         ConvertFiles(),
-        *build_agent_resilience_capabilities(
-            tool_budget_total=tool_budget_total, wrap_up_timeout_margin=wrap_up_timeout_margin
-        ),
+        *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total, wrap_up_before_timeout=False),
     ]
     _append_thinking_capabilities(capabilities, thinking_policy)
     window, candidate_windows = resolve_leaf_context_windows(

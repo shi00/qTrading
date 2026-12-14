@@ -46,6 +46,7 @@ from pydantic_ai.exceptions import (
     RunTimedOut,
 )
 from pydantic_ai.messages import ModelResponse
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
@@ -77,6 +78,7 @@ from services.agent_service.leaf_output import LeafResearchReport, build_leaf_ou
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
     LeafAgentRunner,
+    LeafBudgetWrapUp,
     LeafDeadlineExhaustedError,
     LeafDeadlineUnavailableError,
     LeafExecutionContext,
@@ -853,9 +855,9 @@ def _leaf_usage_limits() -> UsageLimits:
 def _leaf_wrap_up_timeout_margin(binding: LeafModelBinding) -> float:
     """收尾余量：绑定剩余期限的 10%，封顶 15s；期限不可核验/已耗尽取 0（不提前收尾）。
 
-    2.80.0 起 ``WrapUpAtLimits`` 的摘要与收尾请求提前计入预算，收尾余量须按真实
-    期限给出，避免在模型请求超时（``model_settings['timeout']``）触发前抢救 partial
-    成果的时间被摘要请求吃光（ERR-11e）。
+    由 ``LeafBudgetWrapUp`` 逐请求消费：剩余期限进入该余量即把请求变成最后一次，
+    抢救 ``partial`` 成果。2.80.0 起摘要与收尾请求提前计入预算，余量须按真实期限
+    给出，避免收尾机会被摘要请求吃光（ERR-11e）。
     """
 
     try:
@@ -1117,9 +1119,11 @@ async def run_leaf_agent(
     ``frozen_deep_review_provider`` 提供受理时冻结的深度复核开关，不可核验即按
     未开启处理（不因损坏载荷额外外发自查回合）。
 
-    期限：每个模型回合的 ``ModelSettings['timeout']`` 取自绑定预算的剩余秒数
-    （``require_leaf_turn_timeout``；人答等待经预算时钟顺延，故不设外层 run
-    timeout）；期限不可核验 / 已耗尽即零外发失败，不以默认预算继续（R21）。
+    期限：每个模型回合的 ``ModelSettings['timeout']`` 由模型桥逐请求从绑定预算
+    （``require_leaf_turn_timeout``，人答等待经预算时钟顺延）派生，叶不设 run 级
+    timeout；剩余期限进入收尾余量时 ``LeafBudgetWrapUp`` 把该次请求变成最后一次，
+    抢救已有的 ``partial`` 成果。期限不可核验 / 已耗尽即零外发失败，不以默认预算
+    继续（R21）。
     ``on_event`` 为受治理公开事件回调（观察语义，异常隔离）；提供时经 SDK 真实
     流路径驱动，截断（无 finish 确认）或收尾未核按协议失败收敛，不保存成果。
     """
@@ -1301,7 +1305,11 @@ async def run_leaf_agent(
             connection_id=_authorized_connection_id(binding),
         ),
         tool_budget_total=MAX_TOOL_ROUNDS,
-        wrap_up_timeout_margin=_leaf_wrap_up_timeout_margin(binding),
+    )
+    # BUG-01：叶不设 run 级 timeout，时间将尽时的收尾由预算时钟驱动（逐请求判定）。
+    capabilities = (
+        *capabilities,
+        LeafBudgetWrapUp(binding=binding, margin_seconds=_leaf_wrap_up_timeout_margin(binding)),
     )
     if deferred_loading:
         # 延迟工具必须能被发现：中英混合检索函数替换默认 keywords_search。
@@ -1397,13 +1405,14 @@ async def run_leaf_agent(
         connection_id=_authorized_connection_id(binding),
     )
 
-    def _turn_model_settings() -> dict[str, Any]:
-        """本回合设置：提示缓存默认开启（ERR-05），期限同取绑定冻结剩余秒数。"""
+    def _turn_model_settings() -> ModelSettings:
+        """本回合设置：提示缓存默认开启（ERR-05）。
 
-        return {
-            **base_model_settings,
-            "timeout": require_leaf_turn_timeout(binding),
-        }
+        不在这里写死 ``timeout``：模型桥每次请求经 ``default_timeout_provider``
+        读取预算时钟剩余秒数，逐轮收紧并吸收人答/审批顺延（BUG-01 / ADR-0022 D2）。
+        """
+
+        return ModelSettings(**base_model_settings)
 
     event_stream_handler = (
         _event_stream_handler(
