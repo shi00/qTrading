@@ -482,8 +482,12 @@ jobs:
           set -e
           # 污染探测（3 次串行排列，约 2 分钟）不随 PR 执行：改由 nightly flaky-detection 的专用 step 承担，
           # 避免每次 PR 重复付出该成本（同时 xdist 多进程反而掩盖跨测试污染，见该测试模块文档）。
+          # -m "not docs_pure"：纯文档用例（tests/docs 及 tests/unit 旧入口转发）已由 Required Check
+          # 「Docs Consistency Check」的 docs-static / docs-application-contracts 全量执行；此处排除，
+          # 避免同一批全仓文档扫描在每次 PR 上重复（P0-3）。不带该 marker 的应用契约用例照常运行。
           mkdir -p cov
           python -m pytest tests/unit/ -v --tb=short \
+            -m "not docs_pure" \
             --deselect tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset \
             --cov --cov-report= --cov-fail-under=0 --junitxml=junit-unit-${{ matrix.shard }}.xml
 
@@ -1408,6 +1412,13 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # 单测分片（P0-3）：Windows 单测原为单 job（实测 667.3s ≈ 11.12m = 22.24 计费分钟），
+        # 与 Linux 复用同一套 UNIT_TEST_SHARD_INDEX / UNIT_TEST_SHARD_COUNT 钩子拆为 2 分片
+        # （tests/unit/conftest.py 的 pytest_ignore_collect），无需新增脚本。
+        shard: [0, 1]
 
     steps:
       - name: Checkout Code
@@ -1491,6 +1502,10 @@ jobs:
           TEMP: D:\tmp
           TMP: D:\tmp
           TMPDIR: D:\tmp
+          # 分片选择由 tests/unit/conftest.py 的 pytest_ignore_collect 读取；两个变量必须同时
+          # 设置，否则钩子显式报错（避免静默退化为每个分片都跑全量、门禁看似并行实则重复）。
+          UNIT_TEST_SHARD_INDEX: ${{ matrix.shard }}
+          UNIT_TEST_SHARD_COUNT: "2"
         # Windows 单测实际运行时间：main 分支最近成功 run #1004（2026-07-25）821s（13 分 41 秒），
         # main 分支 run #999（2026-07-25 04:48）已实际触发 15 分钟 timeout（909s，failure），
         # PR #291 触发的 Windows 单测运行 911s（15 分 11 秒）同样触发 timeout。
@@ -1506,9 +1521,13 @@ jobs:
         shell: bash
         run: |
           mkdir -p D:/tmp
+          # -m "not docs_pure"：纯文档用例（tests/docs 及 tests/unit 旧入口转发）由 Required Check
+          # 「Docs Consistency Check」全量执行；此处排除，消除每次 PR 的重复全仓文档扫描（P0-3）。
+          # junit 文件名含 shard：两个分片并行写同名文件会互相覆盖（同 Linux ci-checks）。
           python -m pytest tests/unit/ -v --tb=short \
+            -m "not docs_pure" \
             --deselect tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset \
-            --junitxml=junit-unit.xml
+            --junitxml=junit-unit-${{ matrix.shard }}.xml
 
       - name: Validate installer smoke test scripts syntax (Phase 5)
         shell: pwsh
@@ -1553,7 +1572,8 @@ jobs:
         if: always() && steps.sanitize_test_reports_windows.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: test-reports-${{ runner.os }}
+          # 名称含 shard：upload-artifact 不允许同一 run 内重名工件（2 个分片并行上传）。
+          name: test-reports-${{ runner.os }}-${{ matrix.shard }}
           # Windows 侧不再生成 coverage.xml/json（覆盖率由 Linux ci-checks 产出），此处只传 junit。
           path: |
             junit-*.xml

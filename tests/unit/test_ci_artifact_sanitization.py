@@ -78,7 +78,7 @@ EXPECTED_UPLOADS = {
         14,
         ("junit-*.xml",),
     ),
-    "ci-checks-windows": ("test-reports-${{ runner.os }}", 14, ("junit-*.xml",)),
+    "ci-checks-windows": ("test-reports-${{ runner.os }}-${{ matrix.shard }}", 14, ("junit-*.xml",)),
     "e2e-tests-windows": (
         "test-reports-e2e-windows-${{ matrix.group }}",
         14,

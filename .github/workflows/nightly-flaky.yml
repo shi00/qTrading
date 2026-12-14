@@ -117,6 +117,11 @@ jobs:
         # job 级 continue-on-error 只改 job 结论、不改变 step 顺序；用 always()
         # 确保污染探测失败时仍产出 flaky 信号。
         if: always()
+        # 纯文档用例（tests/docs 及 tests/unit 旧入口转发）已由 Required Check
+        # 「Docs Consistency Check」覆盖；10 轮重复跑这批全仓文档扫描纯属浪费（P0-3）。
+        # pytest 原生支持经 PYTEST_ADDOPTS 追加参数，无需为 detect_flaky.py 新增 CLI 开关。
+        env:
+          PYTEST_ADDOPTS: '-m "not docs_pure"'
         run: >-
           python scripts/detect_flaky.py --runs 2 --run-offset ${{ matrix.run-offset }}
           --workdir flaky-runs --deselect

@@ -24,6 +24,10 @@
 退出码：0 通过，1 失败（扫描输入不可读/不可解析/关键白名单缺失时同样返回 1，失败关闭）。
 供 pre-commit `redline-check` hook 与 pytest 契约测试调用。
 
+单趟解析（Single-Pass AST Cache）：全部检查共用 ``main()`` 内的 ``_scan_context()``
+运行级缓存，每个 ``.py`` 只读取并 ``ast.parse()`` 一次（此前 17 个检查函数各自全仓解析）。
+缓存生命周期限于单次运行、退出即释放，不做模块级全局缓存（R7 测试状态污染）。
+
 R16 说明（review07-G20）：最小可行切面为"ViewModel __init__ 同步构造已注册单例"。单例首次构造可能执行
 重型初始化（B11：DataProcessor 阻塞 34s），VM 构造路径位于 Flet 渲染/事件线程，有阻塞主循环风险。
 rule_type=NEW_CODE（docs/governance/redlines.yml）：存量 8 处持有引用已显式 # noqa: R16 豁免，
@@ -33,6 +37,9 @@ rule_type=NEW_CODE（docs/governance/redlines.yml）：存量 8 处持有引用�
 from __future__ import annotations
 
 import ast
+import contextlib
+import contextvars
+import dataclasses
 import re
 import sys
 import typing
@@ -75,8 +82,18 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str] | None = None) -> It
     """遍历 root 下所有 .py 文件，跳过排除目录。
 
     用相对路径检查目录名，避免主工作区 ROOT 中 .worktrees 被误匹配。
+    处于 ``_scan_context()`` 生命周期内时复用该运行已枚举的目录列表（同一 (root, 排除集)
+    只 rglob 一次）；无上下文时行为不变（每次重新遍历）。
     """
     skip = exclude_dirs if exclude_dirs is not None else _SKIP_DIRS
+    ctx = _SCAN_CONTEXT.get()
+    cache_key = (root, skip)
+    if ctx is not None:
+        cached = ctx.file_lists.get(cache_key)
+        if cached is not None:
+            yield from cached
+            return
+    files: list[Path] = []
     for p in root.rglob("*.py"):
         try:
             rel_parts = p.relative_to(root).parts
@@ -84,22 +101,71 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str] | None = None) -> It
             continue
         if any(part in skip for part in rel_parts):
             continue
-        yield p
+        files.append(p)
+    if ctx is not None:
+        ctx.file_lists[cache_key] = files
+    yield from files
 
 
 class ScanInputError(RuntimeError):
     """扫描输入不可用：读取或解析失败时抛出，确保「检查未完成」不被当作「无问题」。"""
 
 
+@dataclasses.dataclass
+class ScanContext:
+    """单次扫描生命周期内共享的 AST 与目录遍历缓存（运行级作用域，退出即释放）。
+
+    17 个检查函数各自遍历全仓并 ``ast.parse()`` 曾使单次 ``main()`` 重复解析同一批
+    ``.py`` 十余遍；本类把「读文件 + 解析」收敛为每次运行每个文件一次。
+
+    刻意**不做模块级全局缓存**：同进程内的测试会 monkeypatch ``ROOT`` 并在同一临时
+    目录覆写文件（Windows ``mtime_ns`` 粒度较粗），跨运行共享缓存会把上一次扫描的 AST
+    带进下一次，属 R7「测试状态污染」。经 ``ContextVar`` 注入后，无上下文时
+    ``_parse_module`` / ``_iter_py_files`` 仍保持无缓存纯函数语义。
+    """
+
+    trees: dict[Path, ast.Module] = dataclasses.field(default_factory=dict)
+    file_lists: dict[tuple[Path, frozenset[str]], list[Path]] = dataclasses.field(default_factory=dict)
+
+
+_SCAN_CONTEXT: contextvars.ContextVar[ScanContext | None] = contextvars.ContextVar(
+    "check_redlines_scan_context", default=None
+)
+
+
+@contextlib.contextmanager
+def _scan_context() -> Iterator[ScanContext]:
+    """在 ``with`` 块内共享扫描缓存；退出时重置 ContextVar 并清空缓存内容。"""
+    ctx = ScanContext()
+    token = _SCAN_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        ctx.trees.clear()
+        ctx.file_lists.clear()
+        _SCAN_CONTEXT.reset(token)
+
+
 def _parse_module(path: Path) -> ast.Module:
     """解析 .py 文件为 AST；读取或语法失败抛 ScanInputError（fail-closed，禁止静默跳过）。
 
+    处于 ``_scan_context()`` 生命周期内时按路径缓存解析结果（同一文件每次运行只读一次）；
+    解析失败不入缓存，保证同一运行内重复触达时仍抛出同类错误。
+
     异常消息仅含文件路径与异常类型，不含源码内容（避免敏感信息泄露）。
     """
+    ctx = _SCAN_CONTEXT.get()
+    if ctx is not None:
+        cached = ctx.trees.get(path)
+        if cached is not None:
+            return cached
     try:
-        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (SyntaxError, OSError, UnicodeDecodeError) as exc:
         raise ScanInputError(f"无法读取或解析扫描输入 {path}: {type(exc).__name__}") from exc
+    if ctx is not None:
+        ctx.trees[path] = tree
+    return tree
 
 
 def _decorator_names(node: ast.ClassDef) -> set[str]:
@@ -1956,9 +2022,14 @@ def _run_checks() -> int:
 
 
 def main() -> int:
-    """CLI 入口：扫描输入不可用时失败关闭（exit 1），不以「未完成」冒充「无问题」。"""
+    """CLI 入口：扫描输入不可用时失败关闭（exit 1），不以「未完成」冒充「无问题」。
+
+    全部检查在同一个 ``_scan_context()`` 内执行：每个 ``.py`` 只读取并 ``ast.parse()``
+    一次，退出即释放缓存（不跨调用驻留，避免测试间状态污染）。
+    """
     try:
-        return _run_checks()
+        with _scan_context():
+            return _run_checks()
     except ScanInputError as exc:
         print(f"红线扫描未完成：{exc}", file=sys.stderr)
         return 1
