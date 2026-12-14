@@ -879,6 +879,70 @@ class TestBuildChatTurnRequest:
         assert user_messages[1].content_parts[0].text == "继续"
 
     @pytest.mark.asyncio
+    async def test_compaction_part_truncation_maps_to_framed_user_text(self):
+        """BRK-03：2.81.0 起滑窗/清结果/重置产出 ``kind='truncation'`` 的截断注记。"""
+
+        request = build_chat_turn_request(
+            [
+                ModelRequest(
+                    parts=[
+                        CompactionPart(content="已丢弃最早 12 条消息", kind="truncation"),
+                        UserPromptPart(content="继续"),
+                    ]
+                )
+            ],
+            _settings(),
+            _params(),
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        user_messages = [m for m in request.messages if m.role == "user"]
+        framed = user_messages[0].content_parts[0].text
+        assert framed.startswith("<pyai:conversation_summary>")
+        assert "已丢弃最早 12 条消息" in framed
+        assert user_messages[1].content_parts[0].text == "继续"
+
+    @pytest.mark.asyncio
+    async def test_compaction_part_opaque_kind_rejected(self):
+        """BRK-03：``kind='opaque'`` 不可移植（只属于原供应商），明确拒绝。"""
+
+        message = ModelRequest(parts=[CompactionPart(content="摘要")])
+        parts = cast(list[Any], message.parts)
+        parts[0] = dataclasses.replace(parts[0], kind="opaque")
+
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [message],
+                _settings(),
+                _params(),
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+
+        assert excinfo.value.code == "unknown_part"
+        assert ".compaction." in excinfo.value.field_path
+
+    @pytest.mark.asyncio
+    async def test_compaction_part_encrypted_content_rejected(self):
+        """BRK-03：顶层 ``encrypted_content`` 是供应商密文，不可移植，明确拒绝（R21）。"""
+
+        message = ModelRequest(parts=[CompactionPart(content="摘要")])
+        parts = cast(list[Any], message.parts)
+        parts[0] = dataclasses.replace(parts[0], encrypted_content="opaque-blob")
+
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [message],
+                _settings(),
+                _params(),
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+
+        assert excinfo.value.code == "unknown_part"
+        assert ".compaction.provider_details" in excinfo.value.field_path
+
+    @pytest.mark.asyncio
     async def test_compaction_part_with_provider_details_rejected(self):
         # 供应商自带压缩部件只允许出现在 ModelResponse；请求侧组装即被 SDK 拒绝，
         # 桥层的防御性拒绝分支因此不会在合法路径上触发。
