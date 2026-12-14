@@ -212,6 +212,12 @@ def _text_delta(text: str, finish_reason: str | None = None) -> Any:
     return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)], usage=None)
 
 
+def _text_delta_with_model(text: str, model: Any, finish_reason: str | None = None) -> Any:
+    """携带 ``model`` 的文本 chunk（R2-06：流容器无 ``.model`` 的代理流替身）。"""
+    delta = SimpleNamespace(content=text, refusal=None, tool_calls=None)
+    return SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason=finish_reason)], usage=None, model=model)
+
+
 def _tool_delta(index: int, call_id: str | None, name: str | None, fragment: str) -> Any:
     delta = SimpleNamespace(
         content=None,
@@ -1310,6 +1316,56 @@ class TestInvokeChatConnectionStream:
                 )
         assert excinfo.type is asyncio.CancelledError
         assert audit.await_args.kwargs["status"] == "cancelled"
+
+
+# ---------------------------------------------------------------------------
+# R2-06：流式 actual_model 逐块采集（容器无 .model 时的代理流）
+# ---------------------------------------------------------------------------
+class TestChatStreamActualModel:
+    async def test_chunk_model_wins_over_container_model(self):
+        """chunk 携带 model 时以 chunk 为准，末个非空值生效（容器 .model 不得覆盖）。"""
+
+        request = _chat_request()
+        chunks = [
+            _text_delta_with_model("你好", "deepseek-chat"),
+            _text_delta_with_model("，再见", "deepseek-reasoner", "stop"),
+        ]
+        stream = _TrackedStream(chunks)  # 容器 .model = "gpt-4o-mini-2024"
+        with patch("services.ai_service.acompletion", AsyncMock(return_value=stream)):
+            result = await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, _connection(), request.deadline, _attempt_context(), stream=True
+            )
+        assert result.actual_model == "deepseek-reasoner"
+        assert result.actual_model != stream.model
+
+    async def test_unusable_chunk_model_falls_back_to_container_model(self):
+        """chunk 无 model / 空串 / 非字符串一律不采信，回落流容器的 model。"""
+
+        request = _chat_request()
+        chunks = [
+            _text_delta("好"),  # 无 model 属性
+            _text_delta_with_model("", ""),  # 空串不采信
+            _text_delta_with_model("", 123),  # 非字符串不采信
+            _finish_chunk("stop"),
+        ]
+        stream = _TrackedStream(chunks)
+        with patch("services.ai_service.acompletion", AsyncMock(return_value=stream)):
+            result = await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, _connection(), request.deadline, _attempt_context(), stream=True
+            )
+        assert result.actual_model == "gpt-4o-mini-2024"
+
+    async def test_actual_model_none_when_unobservable(self):
+        """chunk 与流容器都无 model → None（不伪造实际模型，R21）。"""
+
+        request = _chat_request()
+        chunks = [_text_delta("好"), _finish_chunk("stop")]
+        # 异步生成器既无 .model 也无 chunk.model
+        with patch("services.ai_service.acompletion", AsyncMock(return_value=_stream_chunks(chunks))):
+            result = await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, _connection(), request.deadline, _attempt_context(), stream=True
+            )
+        assert result.actual_model is None
 
 
 # ---------------------------------------------------------------------------

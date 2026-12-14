@@ -2645,6 +2645,7 @@ class LiteLLMClient:
         refusal_parts: list[str] = []
         finish_buffered: str | None = None
         usage: NormalizedLLMUsage | None = None
+        actual_model: str | None = None
 
         async def _emit(event: ChatStreamEvent) -> None:
             event.ensure_valid()
@@ -2671,6 +2672,12 @@ class LiteLLMClient:
                     usage_raw = getattr(chunk, "usage", None)
                     if usage_raw is not None:
                         usage = normalize_litellm_usage(usage_raw) or usage
+                    # 部分异步迭代器 / OpenAI 兼容代理只在 chunk 上携带生效模型（流容器
+                    # 无 .model），逐块采集，避免账本与 UI 的模型身份回落为绑定别名；
+                    # 空串与非字符串不采信（不伪造，R21）。
+                    chunk_model = getattr(chunk, "model", None)
+                    if isinstance(chunk_model, str) and chunk_model:
+                        actual_model = chunk_model
                     choices = getattr(chunk, "choices", None) or []
                     if not choices:
                         continue  # usage 终块（choices 为空）仅承载 usage
@@ -2790,7 +2797,7 @@ class LiteLLMClient:
         chat_response = ChatTurnResponse(
             text="".join(text_parts) if text_parts else None,
             finish_reason=finish_reason,
-            actual_model=getattr(stream_response, "model", None),
+            actual_model=actual_model or getattr(stream_response, "model", None),
             usage_observed=usage is not None,
             usage=usage,
             transport_state="ok",
