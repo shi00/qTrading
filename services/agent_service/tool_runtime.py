@@ -55,7 +55,6 @@ from jsonschema.exceptions import SchemaError
 from jsonschema.validators import Draft202012Validator
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, Tool, ToolApproved, ToolDenied
 from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
-from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import RunContext, ToolAnnotations
 
 from core.agent_types import (
@@ -911,13 +910,21 @@ class ToolRuntimeGroup:
     async def handle_deferred_tool_calls(
         self, ctx: RunContext[Any], requests: DeferredToolRequests
     ) -> DeferredToolResults | None:
-        """按暴露名前缀把审批请求路由到所属服务；未知前缀按不可派发拒绝。"""
+        """按暴露名前缀把审批请求路由到所属服务；未知前缀按不可派发拒绝。
+
+        多服务必须按 ``tool_call_id`` 全局升序**逐条串行**等待（ADR-0022 D5 /
+        BUG-03）：叶执行在 workflow 代码内运行，并发 ``wait_for_external_event``
+        会同时占用 DBOS step 位次，重放时位次漂移即 ``DBOSUnexpectedStepError``。
+        因此这里不用 ``asyncio.gather``，逐调用分派到所属服务。
+        """
 
         if requests.calls or not requests.approvals:
             return None
-        grouped: dict[str, list[ToolCallPart]] = {prefix: [] for prefix, _runtime in self.members}
         approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
-        for call in requests.approvals:
+        metadata: dict[str, dict[str, Any]] = {}
+        calls: dict[str, Any] = {}
+        answered_by: dict[str, str] = {}
+        for call in sorted(requests.approvals, key=lambda item: item.tool_call_id):
             target = next(
                 ((prefix, runtime) for prefix, runtime in self.members if call.tool_name.startswith(f"{prefix}__")),
                 None,
@@ -925,30 +932,12 @@ class ToolRuntimeGroup:
             if target is None:
                 approvals[call.tool_call_id] = ToolDenied(AgentErrorCode.INPUT_INVALID.value)
                 continue
-            prefix, _runtime = target
-            grouped[prefix].append(replace(call, tool_name=call.tool_name[len(prefix) + 2 :]))
-        batches: list[DeferredToolRequests] = []
-        runtimes: list[ToolRuntime] = []
-        for prefix, runtime in self.members:
-            if not grouped[prefix]:
-                continue
-            runtimes.append(runtime)
-            batches.append(
-                DeferredToolRequests(
-                    approvals=grouped[prefix],
-                    validated_args={
-                        call.tool_call_id: dict(requests.validated_args.get(call.tool_call_id, {}))
-                        for call in grouped[prefix]
-                    },
-                )
+            prefix, runtime = target
+            batch = DeferredToolRequests(
+                approvals=[replace(call, tool_name=call.tool_name[len(prefix) + 2 :])],
+                validated_args={call.tool_call_id: dict(requests.validated_args.get(call.tool_call_id, {}))},
             )
-        results = await asyncio.gather(
-            *(runtime.handle_deferred_tool_calls(ctx, batch) for runtime, batch in zip(runtimes, batches, strict=True))
-        )
-        calls: dict[str, Any] = {}
-        metadata: dict[str, dict[str, Any]] = {}
-        answered_by: dict[str, str] = {}
-        for result in results:
+            result = await runtime.handle_deferred_tool_calls(ctx, batch)
             if result is None:
                 continue
             approvals.update(result.approvals)

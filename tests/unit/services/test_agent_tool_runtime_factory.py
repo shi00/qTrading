@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any, cast
@@ -243,6 +244,61 @@ async def test_group_routes_approval_by_prefix_and_restores_wire_name() -> None:
     assert second.requests[0].validated_args == {"call-1": {"query": "x"}}
     assert result.approvals == {"call-1": ToolApproved()}
     assert result.metadata["call-1"]["operation_id"] == "op-search"
+
+
+class _OrderedApprovalRuntime:
+    """记录跨服务审批的真实执行顺序与并发度（BUG-03：必须串行）。"""
+
+    def __init__(self, label: str, log: list[str], state: dict[str, int]) -> None:
+        self.label = label
+        self.log = log
+        self.state = state
+        self.requests: list[DeferredToolRequests] = []
+
+    async def handle_deferred_tool_calls(self, ctx: Any, requests: DeferredToolRequests) -> DeferredToolResults | None:
+        del ctx
+        self.requests.append(requests)
+        self.state["active"] += 1
+        self.state["max_active"] = max(self.state["max_active"], self.state["active"])
+        try:
+            await asyncio.sleep(0)
+        finally:
+            self.state["active"] -= 1
+        for call in requests.approvals:
+            self.log.append(f"{self.label}:{call.tool_call_id}")
+        return DeferredToolResults(approvals={call.tool_call_id: ToolApproved() for call in requests.approvals})
+
+
+async def test_group_serializes_cross_service_approvals_by_tool_call_id() -> None:
+    """ADR-0022 D5：多服务审批按 ``tool_call_id`` 全局升序串行，禁用 gather 并发占位。"""
+
+    log: list[str] = []
+    state = {"active": 0, "max_active": 0}
+    first = _OrderedApprovalRuntime("a", log, state)
+    second = _OrderedApprovalRuntime("b", log, state)
+    group = ToolRuntimeGroup(
+        (
+            ("mcp_a_11111111", cast(Any, first)),
+            ("mcp_b_22222222", cast(Any, second)),
+        )
+    )
+    requests = DeferredToolRequests(
+        approvals=[
+            ToolCallPart(tool_name="mcp_b_22222222__search", args={}, tool_call_id="call-2"),
+            ToolCallPart(tool_name="mcp_a_11111111__read", args={}, tool_call_id="call-1"),
+        ]
+    )
+
+    result = await group.handle_deferred_tool_calls(SimpleNamespace(), requests)  # type: ignore[arg-type]
+
+    assert result is not None
+    assert log == ["a:call-1", "b:call-2"]
+    assert state["max_active"] == 1
+    assert [[call.tool_call_id for call in batch.approvals] for batch in (*first.requests, *second.requests)] == [
+        ["call-1"],
+        ["call-2"],
+    ]
+    assert result.approvals == {"call-1": ToolApproved(), "call-2": ToolApproved()}
 
 
 def test_question_payload_marks_destructive_risk_and_bounded_annotations() -> None:
