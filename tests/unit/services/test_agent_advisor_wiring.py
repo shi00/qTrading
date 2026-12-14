@@ -55,6 +55,37 @@ def _model() -> GatewayModel:
     )
 
 
+def test_caching_flag_is_forwarded() -> None:
+    """OPT-04：会诊连接冻结的缓存开关交给 ``Advisor(caching=...)``（True 归一化为默认 5m）。"""
+
+    enabled = build_advisor(
+        _snapshot(advisor_connection_id="conn-2"),
+        scenario_id="agent_research",
+        advisor_model=_model(),
+        caching=True,
+    )
+    assert len(enabled) == 1
+    assert enabled[0].caching == "5m"
+
+    disabled = build_advisor(
+        _snapshot(advisor_connection_id="conn-2"),
+        scenario_id="agent_research",
+        advisor_model=_model(),
+        caching=False,
+    )
+    assert len(disabled) == 1
+    assert disabled[0].caching is False
+
+
+def test_caching_defaults_to_none_when_unspecified() -> None:
+    advisors = build_advisor(
+        _snapshot(advisor_connection_id="conn-2"), scenario_id="agent_research", advisor_model=_model()
+    )
+
+    assert len(advisors) == 1
+    assert advisors[0].caching is None
+
+
 class TestResolveAdvisorConnection:
     def test_undeclared_route_key_is_none(self) -> None:
         assert resolve_advisor_connection(_snapshot(), scenario_id="agent_research") is None

@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Final
 
+from pydantic_ai.settings import CacheSetting
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.advisor import Advisor
 
@@ -68,8 +69,14 @@ def build_advisor(
     scenario_id: str,
     advisor_model: GatewayModel | None,
     max_uses: int | Callable[[RunContext[Any]], int] | None = None,
+    caching: CacheSetting | None = None,
 ) -> tuple[Advisor[Any], ...]:
-    """按快照声明装配会诊能力；任一事实不可证即空元组（零外发）。"""
+    """按快照声明装配会诊能力；任一事实不可证即空元组（零外发）。
+
+    ``caching`` 为 2.81.0 新增的会诊模型提示缓存开关（OPT-04）：``True`` 只增不删、
+    ``False`` 只删不增、``None`` 交给供应商默认。由调用方按会诊连接冻结的
+    ``adapter_options`` 解析后传入，缺省不猜测。
+    """
 
     if advisor_model is None:
         return ()
@@ -84,6 +91,7 @@ def build_advisor(
             local=True,
             forward_history=True,
             max_uses=max_uses,
+            caching=caching,
             id=ADVISOR_CAPABILITY_ID,
         ),
     )

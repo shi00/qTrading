@@ -444,6 +444,8 @@ class TestBuildLeafRequestCapabilities:
         chain_durable = [item for item in summarizer.summarization_capabilities if isinstance(item, DBOSDurability)]
         assert len(chain_durable) == 1
         assert chain_durable[0].name == "leaf_compaction_summary"
+        # OPT-02：摘要模型 step 可抢占（恢复时直接重做，不重复计费旧调用）。
+        assert chain_durable[0]._model_step_config == {"preemptible": True}  # pyright: ignore[reportPrivateUsage]  # 只读取装配事实
 
     def test_summarizing_tier_falls_back_to_sliding_window(self) -> None:
         """C-3：摘要层失败（fallback_on）时降级滑窗，不裸抛炸毁整轮。"""

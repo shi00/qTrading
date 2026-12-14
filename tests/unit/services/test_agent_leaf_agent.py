@@ -774,6 +774,35 @@ class TestRunLeafAgentSuccess:
         assert len(advisors) == 1
         assert advisors[0].id == "c2_advisor"
         assert advisors[0].max_uses == 1
+        # OPT-04：会诊连接未声明禁用 → 缓存开启（True 归一化为默认保留期）。
+        assert advisors[0].caching == "5m"
+
+    async def test_advisor_caching_disabled_by_frozen_connection_option(self, _fake_agent: type[_FakeAgent]) -> None:
+        """OPT-04：会诊连接显式 ``disable_prompt_cache`` → 传 False（只删不增）。"""
+
+        disabled_snapshot = dataclasses.replace(
+            _ADVISOR_SNAPSHOT,
+            connections=(
+                {"connection_id": "conn-1", "context_window": 8192},
+                {
+                    "connection_id": "conn-advisor",
+                    "context_window": 128000,
+                    "adapter_options": {"disable_prompt_cache": True},
+                },
+            ),
+        )
+        binding = dataclasses.replace(
+            _binding(),
+            snapshot=disabled_snapshot,
+            advisor=dataclasses.replace(_advisor_binding(), snapshot=disabled_snapshot),
+        )
+
+        await run_leaf_agent(_model(), _context(), binding, dao=_Dao())
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        advisors = [capability for capability in capabilities if isinstance(capability, Advisor)]
+        assert len(advisors) == 1
+        assert advisors[0].caching is False
 
     async def test_resilience_capabilities_wired_with_tool_budget(self, _fake_agent: type[_FakeAgent]) -> None:
         """C8：容错护栏与工具预算按运行装配（预算与 ``UsageLimits`` 同源）。"""
@@ -1956,6 +1985,8 @@ class TestLeafDurabilityWiring:
         durability = [capability for capability in capabilities if isinstance(capability, DBOSDurability)]
         assert len(durability) == 1
         assert _durability_event_stream_handler(capabilities) is not None
+        # OPT-02：模型回合 step 可抢占（恢复时取消被中断调用并重做）。
+        assert durability[0]._model_step_config == {"preemptible": True}  # pyright: ignore[reportPrivateUsage]  # 只读取装配事实
         assert seen, "事件经能力级 handler 送达 sink（run 级 handler 在 durable 运行下只能重放）"
 
     async def test_budget_clock_is_visible_only_inside_run(self, _fake_agent: type[_FakeAgent]) -> None:

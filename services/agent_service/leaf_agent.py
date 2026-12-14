@@ -37,7 +37,7 @@ from typing import Any, Final, Literal, Protocol, cast
 from pydantic_ai import Agent, RunContext, ToolOutput, UnexpectedModelBehavior
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelFeatureUnsupportedError,
@@ -1365,7 +1365,7 @@ async def run_leaf_agent(
     # 资料上下文，执行器逐次原样 T-04 核权）；构建失败不挂载、不伪造第二个模型。
     if supports_tools and binding.advisor is not None:
         try:
-            from services.agent_service.advisor_wiring import build_advisor
+            from services.agent_service.advisor_wiring import build_advisor, resolve_advisor_connection
             from services.agent_service.leaf_runtime import build_gateway_model
 
             advisor_model = build_gateway_model(
@@ -1381,6 +1381,16 @@ async def run_leaf_agent(
                     scenario_id=AGENT_RESEARCH_SCENARIO_ID,
                     advisor_model=advisor_model,
                     max_uses=ADVISOR_MAX_USES,
+                    # OPT-04：按会诊连接冻结的 adapter_options 决定提示缓存。
+                    # 默认开（helper 返回 {"cache": True}）；连接显式关闭时返回 {}，
+                    # 此时传 False（只删不增），不把「禁用」误当「未声明」交给供应商默认。
+                    caching=resolve_prompt_cache_settings(
+                        binding.snapshot,
+                        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+                        connection_id=resolve_advisor_connection(
+                            binding.snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID
+                        ),
+                    ).get("cache", False),
                 ),
             )
         except asyncio.CancelledError:
@@ -1448,7 +1458,15 @@ async def run_leaf_agent(
     # 持久执行：叶在 workflow 代码内运行，模型请求 / MCP IO 记为 DBOS step，工具审批、
     # 叶内追问与外部等待经持久事件跨进程恢复（ADR-0022）。事件流必须**能力级**绑定：
     # run 级 handler 在持久执行下只能等每个模型请求结束后重放事件，UI 会失去逐片流式。
-    capabilities = (*capabilities, DBOSDurability(event_stream_handler=event_stream_handler))
+    capabilities = (
+        *capabilities,
+        # OPT-02：模型回合 step 设为可抢占——恢复时被中断的模型调用直接取消重做，
+        # 不必等旧调用自然结束；成果落库仍由外层 workflow 记录保证幂等。
+        DBOSDurability(
+            event_stream_handler=event_stream_handler,
+            model_step_config=StepConfig(preemptible=True),
+        ),
+    )
     output_spec = build_leaf_output_type(binding.profile)
 
     async def _run_once(output_type: Any) -> Any:
