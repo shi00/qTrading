@@ -115,6 +115,25 @@ jobs:
       - name: cargo test (process_identity integration, serial)
         run: cargo test --target ${{ matrix.target }} --test process_identity -- --test-threads=1
 
+      # 失败注入场景正本校验（检视 M5-3）：把 docs/governance/failure-injection-scenarios.yml
+      # 与 tests/failure_injection.rs 的真实测试双向核对（未登记测试 / 声明了不存在的测试 /
+      # deferred 缺 rationale 均非零退出）。纯静态文本检查，单平台执行即可，避免四平台重复。
+      - name: Setup Python (failure injection matrix check, Linux only)
+        if: matrix.os == 'linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Install PyYAML (failure injection matrix check, Linux only)
+        if: matrix.os == 'linux'
+        run: python -m pip install --quiet 'pyyaml>=6'
+
+      - name: Check failure injection scenario matrix
+        # working-directory 为 sidecars/qtrading-pg-sidecar；脚本按自身路径定位仓库根，
+        # 故以 ../../ 前缀引用。正本缺失或场景漂移即非零退出（不吞错、不 continue-on-error）。
+        if: matrix.os == 'linux'
+        run: python ../../scripts/check_failure_injection_coverage.py
+
       - name: Install cargo-llvm-cov (Linux only)
         if: matrix.os == 'linux'
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6  # v2.90.16

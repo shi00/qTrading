@@ -136,6 +136,14 @@ repos:
         files: ^(core|data|services|strategies|utils|app|ui)/.*\.py$|^scripts/check_redlines\.py$|^scripts/prototype_business_redlines\.py$|^\.pre-commit-config\.yaml$
         pass_filenames: false
 
+      - id: failure-injection-coverage
+        name: Failure injection scenario matrix check (M5-3)
+        entry: python scripts/check_failure_injection_coverage.py
+        language: system
+        # 正本 YAML、Rust 失败注入测试与校验脚本任一变更即校验（正本缺失/漂移即非零退出）。
+        files: ^(sidecars/qtrading-pg-sidecar/tests/failure_injection\.rs|docs/governance/failure-injection-scenarios\.ya?ml|scripts/check_failure_injection_coverage\.py)$
+        pass_filenames: false
+
       - id: e2e-anchor-check
         name: E2E anchor reference check
         entry: python scripts/check_e2e_anchors.py

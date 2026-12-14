@@ -1,0 +1,247 @@
+# 失败注入测试矩阵正本（Failure Injection Scenario Matrix）
+#
+# 地位：本文件是「失败注入场景 → 实现状态 → Rust 集成测试名」的唯一正本（single source of
+# truth）。`sidecars/qtrading-pg-sidecar/tests/failure_injection.rs` 的实际测试以本文件登记
+# 为准，校验脚本 `scripts/check_failure_injection_coverage.py` 双向核对：
+#   - implemented 条目声明的每个 Rust 测试必须真实存在（注释/字符串中的伪声明不算）；
+#   - Rust 中存在的 `test_inject_*` 测试必须在本文件登记（防新增测试不登记造成正本脱节）。
+#
+# 旧数据源（已失效）：本地检视主计划的 §17.6「失败注入测试」矩阵（文件 pg_plan.md）。该
+# 文件所在目录在 .gitignore 中被忽略，无法随 checkout 交付，干净工作区与 CI 中必然缺失，
+# 原脚本因此自建立起从未接入任何 workflow（死守卫，检视 M5-3）。本文件按 §17.6 #1—#33 全量场景与 failure_injection.rs
+# 实际测试交叉提取：可在 §17.6 找到依据的条目保留 `pg_plan_scenario`；仅在 Rust 源码中
+# 出现的条目（停止失败注入 D16-R01 组、reset-password 用户名注入、dump 残留对称测试）标
+# `source: rust`，不反向臆造 pg_plan 编号。冲突口径见下方「编号复用」。
+#
+# 更新方式：新增/重命名 Rust 测试时同步更新对应条目的 `rust_test`；补齐此前未覆盖的场景时
+# 把 `status` 改为 implemented 并补 `rust_test`；已有条目不得删除（推迟项需要可追踪）。
+# 字段说明：
+#   id                稳定语义键（kebab-case；不复用、不随 pg_plan 编号变化）
+#   pg_plan_scenario  pg_plan §17.6 编号（仅在 §17.6 有条目时填写）
+#   title             场景标题（§17.6 同名或 Rust 测试文档注释描述）
+#   status            implemented = 已由 failure_injection.rs 覆盖；deferred = 未覆盖
+#   rust_test         implemented 必填：failure_injection.rs 中的真实测试函数名（可为列表）
+#   rationale         deferred 必填：未覆盖原因/归属，便于复核推迟决策
+#   source            rust = 仅以 Rust 源码为依据（§17.6 无对应编号）
+#   note              补充口径（编号复用等）
+#
+# 编号复用：§17.6 #32 是「升级器在 qTrading 运行中替换 binaries」，而 Rust
+# `test_inject_32_reset_password_rejects_invalid_username` 是 reset-password 非法用户名注入
+# （R4 注入防护）。两者语义不同、编号相同，故本文件以 `id` 为键，两处编号各自保留。
+version: 1
+rust_source: sidecars/qtrading-pg-sidecar/tests/failure_injection.rs
+scenarios:
+  - id: initdb-failure
+    pg_plan_scenario: "1"
+    title: initdb 中途失败
+    status: implemented
+    rust_test: test_inject_01_initdb_failure
+  - id: alembic-migration-failure
+    pg_plan_scenario: "2"
+    title: Alembic migration 中途失败
+    status: deferred
+    rationale: 未纳入 failure_injection.rs；pg_plan 将该场景归属 qTrading 集成测试层（迁移回滚与 runtime state 标记）
+  - id: sidecar-crash-restart
+    pg_plan_scenario: "3"
+    title: sidecar 崩溃后重启
+    status: implemented
+    rust_test: test_inject_03_sidecar_crash_restart
+  - id: postgres-crash-restart
+    pg_plan_scenario: "4"
+    title: PostgreSQL 崩溃后重启
+    status: implemented
+    rust_test: test_inject_04_postgres_crash_exit_60
+  - id: concurrent-double-start
+    pg_plan_scenario: "5"
+    title: 双击并发启动
+    status: deferred
+    rationale: 未纳入 failure_injection.rs；pg_plan 将该场景归属 Python 侧集成测试（第二次启动返回 exit 50）
+  - id: disk-space-exhausted
+    pg_plan_scenario: "6"
+    title: 磁盘空间不足
+    status: implemented
+    rust_test: test_inject_06_disk_full
+  - id: sidecar-sha256-mismatch
+    pg_plan_scenario: "7"
+    title: sidecar binary sha256 不匹配
+    status: deferred
+    rationale: 未纳入 failure_injection.rs；pg_plan 将该场景归属 Python 侧集成测试（启动前 _verify_sidecar_sha256 拒绝）
+  - id: windows-parent-crash
+    pg_plan_scenario: "8"
+    title: 父进程崩溃（Windows）
+    status: implemented
+    rust_test: test_inject_08_windows_parent_crash
+  - id: unix-parent-crash
+    pg_plan_scenario: "9"
+    title: 父进程崩溃（Unix）
+    status: implemented
+    rust_test: test_inject_09_unix_parent_crash
+  - id: startup-cancelled-error
+    pg_plan_scenario: "10"
+    title: CancelledError 启动中途
+    status: deferred
+    rationale: 未纳入 failure_injection.rs；pg_plan 将该场景归属 Python 侧集成测试（_cleanup_failed_start 无残留进程）
+  - id: timezone-changed
+    pg_plan_scenario: "11"
+    title: 时区变更
+    status: deferred
+    rationale: 未纳入 failure_injection.rs；pg_plan 将该场景归属 qTrading 集成测试层（doctor 时区不一致提示）
+  - id: restore-midway-failure
+    pg_plan_scenario: "12"
+    title: restore 中途失败
+    status: deferred
+    rationale: 未纳入 failure_injection.rs；pg_plan 将该场景归属 qTrading 集成测试层（原 data 保留、残留目录清理）
+  - id: reset-singleton-asyncio-run
+    pg_plan_scenario: "13"
+    title: _reset_singleton 误用 asyncio.run 导致事件循环冲突
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 服务层单测承载）；补齐 Rust 侧等价注入时改 status 并填 rust_test
+  - id: watchdog-before-step-timeout
+    pg_plan_scenario: "14"
+    title: watchdog timeout 早于 step_timeout
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（时序参数属 Python 服务层配置守卫）；补齐时改 status 并填 rust_test
+  - id: double-stop-exit-20
+    pg_plan_scenario: "15"
+    title: _stop_sync 双重 stop 导致 exit code 20
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（stop 幂等由 Python 服务层单测覆盖）；补齐时改 status 并填 rust_test
+  - id: keyring-mock-missing
+    pg_plan_scenario: "16"
+    title: keyring mock 缺失导致测试污染真实系统 keyring
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（测试夹具问题，由 tests/conftest.py 的 mock keyring fixture 守护）
+  - id: step8-timeout-minimum
+    pg_plan_scenario: "17"
+    title: Step 8 timeout 被最小值逻辑限制
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 服务层清理超时计算）；补齐时改 status 并填 rust_test
+  - id: config-from-api-misuse
+    pg_plan_scenario: "18"
+    title: from_config API 臆造
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 配置层契约，由单测守护）；补齐时改 status 并填 rust_test
+  - id: database-url-env-priority
+    pg_plan_scenario: "19"
+    title: DATABASE_URL env var 优先级覆盖
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 侧 URL 覆盖链）；补齐时改 status 并填 rust_test
+  - id: stdout-buffer-blocked
+    pg_plan_scenario: "20"
+    title: sidecar stdout buffer 堵满导致阻塞
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 侧 reader task 行为）；补齐时改 status 并填 rust_test
+  - id: start-exception-resource-leak
+    pg_plan_scenario: "21"
+    title: start() 异常时资源泄漏
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 服务层清理路径）；补齐时改 status 并填 rust_test
+  - id: sleep-wake-port-conflict
+    pg_plan_scenario: "22"
+    title: 系统休眠唤醒后端口冲突
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（health check 失败后的关机流程由服务层测试覆盖）；补齐时改 status 并填 rust_test
+  - id: pg-control-corruption
+    pg_plan_scenario: "23"
+    title: pg_control 控制文件损坏
+    status: implemented
+    rust_test: test_inject_23_pg_control_corruption
+  - id: pgdata-critical-files-missing
+    pg_plan_scenario: "24"
+    title: PGDATA 关键文件缺失
+    status: implemented
+    rust_test: test_inject_24_pg_version_missing
+  - id: data-page-checksum-error
+    pg_plan_scenario: "25"
+    title: 数据页 checksum 错误
+    status: deferred
+    rationale: 已知推迟项（检视 M5-3 明确列举 #25）；failure_injection.rs 未覆盖，尚未给出迁移时间
+  - id: wal-file-lock-by-antivirus
+    pg_plan_scenario: "26"
+    title: 杀软持有 WAL 文件锁
+    status: implemented
+    rust_test: test_inject_26_antivirus_file_lock
+  - id: fat32-data-dir
+    pg_plan_scenario: "27"
+    title: FAT32 数据目录
+    status: implemented
+    rust_test: test_inject_27_fat32_filesystem_rejected
+  - id: restore-interruption-residual
+    pg_plan_scenario: "28"
+    title: restore 中断残留
+    status: implemented
+    rust_test: test_inject_28_restore_interruption_residual
+  - id: password-url-reserved-chars
+    pg_plan_scenario: "29"
+    title: 密码含 URL 保留字符
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 密码生成器与 make_url 解析由单测覆盖）；补齐时改 status 并填 rust_test
+  - id: downgrade-install
+    pg_plan_scenario: "30"
+    title: 应用降级安装
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（alembic_version 守卫由 Python bootstrap 层测试覆盖）；补齐时改 status 并填 rust_test
+  - id: first-setup-extraction-interruption
+    pg_plan_scenario: "31"
+    title: 首次 setup 解压中断
+    status: implemented
+    rust_test: test_inject_31_setup_extraction_interruption
+  - id: upgrader-replaces-binaries-while-running
+    pg_plan_scenario: "32"
+    title: 升级器在 qTrading 运行中替换 binaries
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（安装器/升级器进程行为，非 sidecar 进程内可注入）
+    note: 本编号与 Rust test_inject_32_* 语义不同（编号复用），后者见 reset-password-invalid-username
+  - id: sidecar-protocol-version-mismatch
+    pg_plan_scenario: "33"
+    title: sidecar / Python 协议版本混搭
+    status: deferred
+    rationale: 未纳入 failure_injection.rs（Python 侧 schema 主版本守卫）；补齐时改 status 并填 rust_test
+  - id: dump-interruption-residual
+    title: dump 中断残留（*.partial 扫描）
+    status: implemented
+    rust_test: test_inject_28b_dump_partial_residual
+    source: rust
+    note: Rust #28b 是 §17.6 #28 的对称补充（restore 目录残留 vs dump 半截文件残留），§17.6 无独立编号
+  - id: reset-password-invalid-username
+    title: reset-password 非法超级用户名被拒绝
+    status: implemented
+    rust_test: test_inject_32_reset_password_rejects_invalid_username
+    source: rust
+    note: Rust 函数编号 32 与 §17.6 #32 语义不同（编号复用），本条按语义登记
+  - id: stop-smart-failure-escalates-to-fast
+    title: 临时实例停止 smart 阶段失败升级为 fast
+    status: implemented
+    rust_test: test_inject_r01_stop_smart_failure_escalates_to_fast
+    source: rust
+    note: D16-R01 停止失败注入组（§17.6 未登记）
+  - id: stop-fast-failure-falls-back-to-kill
+    title: smart + fast 停止失败回退到 kill
+    status: implemented
+    rust_test: test_inject_r01_stop_fast_failure_falls_back_to_kill
+    source: rust
+    note: D16-R01 停止失败注入组（§17.6 未登记）
+  - id: stop-all-failures-exit-20-preserves-pidfile
+    title: 停止全阶段失败以 exit 20 保留 postmaster.pid
+    status: implemented
+    rust_test: test_inject_r01_stop_all_failures_exit_20_preserves_pidfile
+    source: rust
+    note: D16-R01 停止失败注入组（§17.6 未登记）
+  - id: dump-stop-failure-exit-20-preserves-backup
+    title: dump 后停止失败仍保留已完成备份
+    status: implemented
+    rust_test: test_inject_r01_dump_stop_failure_exit_20_preserves_backup
+    source: rust
+    note: D16-R01 停止失败注入组（§17.6 未登记）
+  - id: restore-stop-failure-blocks-swap-and-preserves-dir
+    title: restore 后停止失败禁止目录切换并保留恢复目录
+    status: implemented
+    rust_test: test_inject_r01_restore_stop_failure_blocks_swap_and_preserves_dir
+    source: rust
+    note: D16-R01 停止失败注入组（§17.6 未登记）
+  - id: maintenance-shell-stop-failure-exit-20
+    title: maintenance-shell 临时实例停止失败以 exit 20 退出
+    status: implemented
+    rust_test: test_inject_r01_maintenance_shell_stop_failure_exit_20
+    source: rust
+    note: D16-R01 停止失败注入组（§17.6 未登记）
