@@ -11,7 +11,7 @@ description: >-
 
 inputs:
   python-version:
-    description: 'Python 版本（必填），如 3.13 / 3.14 或 ${{ matrix.python-version }} 的求值结果'
+    description: 'Python 版本（必填），如 3.13 / 3.14；调用方可直接传 matrix 表达式求值后的版本字符串'
     required: true
   requirements:
     description: '逗号分隔的 requirements 文件列表，逐个执行 `uv pip install --system -r <file>`'
