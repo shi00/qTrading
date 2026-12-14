@@ -52,7 +52,7 @@ def setup_test_files(
 
     ci_workflow = tmp_path / ".github/workflows/ci_cd.yml"
     ci_workflow.parent.mkdir(parents=True, exist_ok=True)
-    ci_workflow.write_text(f"pip install pyright=={ci_pyright}", encoding="utf-8")
+    ci_workflow.write_text(f"uv pip install --system pyright=={ci_pyright}", encoding="utf-8")
 
     manifest = tmp_path / ".release-please-manifest.json"
     manifest.write_text(f'{{".": "{manifest_v}"}}', encoding="utf-8")
