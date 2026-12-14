@@ -407,11 +407,21 @@ def test_ratchet_update_job_contract(workflow: dict[str, Any]) -> None:
 def test_baseline_file_matches_schema_contract() -> None:
     data = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     assert data["schema_version"] == 1
-    assert data["overall_bp"] == 8500
-    assert data["watermark_bp"] == 8500
     assert data["noise_margin_bp"] == 20
     assert set(data["last_observed"]) == {"measured_bp", "denominator", "fragments"}
-    assert data["history"] == []
+    # 水位数值不在此冻结：棘轮每次抬升都会改写 overall_bp / watermark_bp 并追加
+    # history（如 #2799：8500 → 9231），冻结字面量会让每次抬升后全仓单测变红。
+    # 这里只锁结构契约与自洽性；数值演化由 scripts/check_coverage_ratchet.py --guard 判定。
+    overall_bp = data["overall_bp"]
+    watermark_bp = data["watermark_bp"]
+    assert type(overall_bp) is int and 0 <= overall_bp <= 10000
+    assert type(watermark_bp) is int and overall_bp <= watermark_bp <= 10000
+    history = data["history"]
+    assert isinstance(history, list)
+    if history:
+        assert history[-1]["to_bp"] == overall_bp, "history 末条落点必须等于当前 overall 水位"
+    else:
+        assert overall_bp == _FAIL_UNDER_FLOOR * 100, "无 history 时基线必须等于 fail_under 绝对下限"
 
 
 def test_baseline_watermark_not_below_absolute_floor() -> None:
