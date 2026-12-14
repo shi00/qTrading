@@ -15,6 +15,7 @@
 退出码:
     0: 无新增弱断言
     1: 发现新增弱断言
+    2: 扫描输入不可用（baseline 缺失/损坏、staged 测试文件语法异常），fail-closed
 """
 
 import sys
@@ -24,7 +25,7 @@ from pathlib import Path
 # 需同时补齐 scripts/（scan_weak_assertions 在本目录）与仓库根（其内部 import utils.*）。
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scan_weak_assertions import compute_new_issues, load_baseline, scan_file  # noqa: E402
+from scan_weak_assertions import ScanInputError, compute_new_issues, load_baseline, scan_file  # noqa: E402
 
 
 def _make_signature(rel_path: str, issue_type: str, source_line: str) -> tuple[str, str, str]:
@@ -54,6 +55,15 @@ def main() -> int:
     if not files:
         return 0
 
+    try:
+        return _check_files(files)
+    except ScanInputError as exc:
+        print(f"✗ 弱断言检查未完成（fail-closed）：{exc}", file=sys.stderr)
+        return 2
+
+
+def _check_files(files: list[str]) -> int:
+    """扫描给定文件并与 baseline 比较；输入不可用时抛 ScanInputError。"""
     baseline = load_baseline(BASELINE_PATH)
 
     all_issues = []

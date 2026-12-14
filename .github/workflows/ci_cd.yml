@@ -258,7 +258,16 @@ jobs:
         run: pyright
 
       - name: Scan weak assertions (incremental gate)
-        run: python scripts/scan_weak_assertions.py --path tests/ --base tests/weak_assertion_baseline.json
+        # 默认 checkout 为浅克隆（fetch-depth: 1），本地没有 origin/main；不显式 fetch 会让
+        # check_baseline_shrink 拿不到比较基准而跳过收缩检查（fail-open）。这里补齐基准并
+        # 以 --require-baseline-ref 强制 fail-closed（基准/基线/测试文件异常一律 exit 2）。
+        run: |
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          python scripts/scan_weak_assertions.py \
+            --path tests/ \
+            --base tests/weak_assertion_baseline.json \
+            --baseline-ref origin/main \
+            --require-baseline-ref
 
   # DB 迁移门禁（自原 ci-checks 拆出）：只需要 PostgreSQL service，与静态检查、单测无依赖。
   ci-checks-db:
