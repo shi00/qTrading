@@ -365,3 +365,37 @@ def test_session_event_from_stream_carries_compaction_handler() -> None:
     )
     assert missing is not None
     assert missing.compaction_handler is None
+
+
+def test_handler_without_subscriber_still_logs_cache_health(caplog: pytest.LogCaptureFixture) -> None:
+    """BUG-06b：无订阅者（无 on_event）时处理器仍消费流，缓存崩塌可观测不断档。"""
+
+    import logging
+
+    from pydantic_ai_harness.warn_on_cache_busts import CacheBustDetectedEvent
+
+    event = CacheBustDetectedEvent(
+        step=2,
+        reason="unexpected",
+        established_tokens=9000,
+        cache_read_tokens=100,
+        missed_tokens=8900,
+        earlier_run=False,
+        idle_seconds=5.0,
+        retention_seconds=300.0,
+        provider_name="anthropic",
+        model_name="claude-sonnet-4-5",
+    )
+
+    async def _stream() -> Any:
+        yield event
+
+    handler = build_sdk_event_stream_handler()
+
+    with caplog.at_level(logging.WARNING, logger="services.agent_service.stream_events"):
+        asyncio.run(handler(None, _stream()))
+
+    assert any(
+        "[PromptCache]" in record.getMessage() and "cache hit collapsed" in record.getMessage()
+        for record in caplog.records
+    )

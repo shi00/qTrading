@@ -1154,6 +1154,11 @@ class _FinalWindowGuardModel(WrapperModel):
         model_settings: Any,
         model_request_parameters: Any,
     ) -> Any:
+        # BUG-06a 复核（2.81.0）：核心 ``Model.request`` 签名只有
+        # ``(messages, model_settings, model_request_parameters)``，框架
+        # ``_agent_graph`` 亦按此三参调用；``run_context`` 仅 ``request_stream``
+        # 才有。故此处不接收也不透传 ``run_context``（加了也是死参数），
+        # 非流式路径不存在「漏传」缺陷。
         self._gate.enforce_final_payload(messages, model_request_parameters)
         return await self.wrapped.request(messages, model_settings, model_request_parameters)
 

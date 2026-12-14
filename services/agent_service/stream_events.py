@@ -393,15 +393,17 @@ def _log_cache_health_event(event: object) -> None:
 
 
 def build_sdk_event_stream_handler(
-    on_event: Callable[[SessionStreamEvent], object],
+    on_event: Callable[[SessionStreamEvent], object] | None = None,
 ) -> Callable[[Any, Any], Any]:
     """构造 pydantic-ai ``event_stream_handler``：逐事件投影后交消费方。
 
     回调只具观察语义：异常隔离（记录类型名后继续）；``CancelledError`` 照常传播
-    （R2）；可等待返回值按背压 ``await``。
+    （R2）；可等待返回值按背压 ``await``。``on_event`` 为 ``None`` 时仍消费整条流，
+    只落缓存健康日志、不做投影（BUG-06b：无订阅者叶回合 / 非流式主回合的
+    ``WarnOnCacheBusts`` 结构化事件不再无人消费而断档）。
     """
 
-    projector = SdkStreamProjector()
+    projector = SdkStreamProjector() if on_event is not None else None
 
     async def _handler(_run_context: Any, stream: Any) -> None:
         async for event in stream:
@@ -413,6 +415,8 @@ def build_sdk_event_stream_handler(
                 raise
             except Exception as exc:
                 logger.warning("[AgentStream] cache health logging failed: %s", type(exc).__name__)
+            if projector is None or on_event is None:
+                continue
             try:
                 projected = projector.project(event)
             except asyncio.CancelledError:

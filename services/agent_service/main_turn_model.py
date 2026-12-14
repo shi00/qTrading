@@ -300,8 +300,12 @@ async def _invoke_agent(
         run_kwargs["model_settings"] = model_settings
     if on_event is not None:
         # 显式 event_stream_handler 驱动 SDK 走 request_stream（F-02）：主回合
-        # 增量文本/工具/压缩事件实时透出；未订阅时保持原非流式路径不变。
+        # 增量文本/工具/压缩事件实时透出。
         run_kwargs["event_stream_handler"] = build_sdk_event_stream_handler(on_event)
+    else:
+        # 非流式（无订阅者）也挂同一个处理器：只落缓存健康日志，不让
+        # ``WarnOnCacheBusts`` 结构化事件无人消费而断档（BUG-06b）。
+        run_kwargs["event_stream_handler"] = build_sdk_event_stream_handler()
     if request.compact:
         # B-3：用户显式要求本轮前整理上下文；有无保留重点都走原生压缩入口。
         if request.compact_focus:
@@ -488,7 +492,8 @@ async def run_governed_turn(
             # 仅在确有额外能力时透传，保持既有 invoke_agent 替身签名兼容。
             invoke_kwargs["extra_capabilities"] = extra_capabilities
         if on_event is not None:
-            # 仅在确有展示订阅通道时透传，未接线路径保持原非流式行为。
+            # 仅确有展示订阅通道时透传展示回调；无订阅者时 invoke_agent 仍挂
+            # 只落缓存健康日志的处理器（BUG-06b），不影响替身签名兼容。
             invoke_kwargs["on_event"] = on_event
         # ADR-0020 S2：原生会话由运行成功路径交回，随结果返回给保存方。
         invoke_kwargs["conversation_out"] = conversation_out

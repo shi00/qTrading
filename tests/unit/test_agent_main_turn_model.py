@@ -705,6 +705,7 @@ def test_invoke_agent_passes_timeout_to_agent_run(monkeypatch: pytest.MonkeyPatc
             model_settings: dict[str, Any] | None = None,
             timeout: float | None = None,
             deps: Any = None,
+            event_stream_handler: Any = None,
         ) -> Any:
             calls.append((usage_limits, model_settings, timeout))
             return SimpleNamespace(output="回答")
@@ -844,6 +845,28 @@ def test_invoke_agent_passes_event_stream_handler_when_on_event(monkeypatch: pyt
     assert handler.__name__ == "_handler"
 
 
+def test_invoke_agent_attaches_handler_without_subscriber_for_cache_health(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BUG-06b：非流式主回合也挂只落日志的处理器，缓存崩塌事件不再断档。"""
+
+    import services.agent_service.main_turn_model as main_turn_model
+
+    captured: dict[str, Any] = {}
+
+    class _Agent:
+        async def run(self, prompt: str, **kwargs: Any) -> Any:
+            captured.update(kwargs)
+            return SimpleNamespace(output="回答")
+
+    monkeypatch.setattr(main_turn_model, "_build_agent", lambda *_args, **_kwargs: _Agent())
+
+    output = asyncio.run(main_turn_model._invoke_agent(object(), request=_request()))
+
+    assert output == "回答"
+    assert callable(captured["event_stream_handler"])
+
+
 def test_invoke_agent_passes_native_compaction_options(monkeypatch: pytest.MonkeyPatch) -> None:
     """B-3：用户显式整理上下文时把 focus 透传给 SDK 原生压缩入口。"""
 
@@ -922,7 +945,15 @@ def test_invoke_agent_uses_main_turn_usage_limits(monkeypatch: pytest.MonkeyPatc
     calls: list[tuple[str, Any]] = []
 
     class _Agent:
-        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None, deps: Any = None) -> Any:
+        async def run(
+            self,
+            prompt: str,
+            *,
+            usage_limits: Any,
+            message_history: Any = None,
+            deps: Any = None,
+            event_stream_handler: Any = None,
+        ) -> Any:
             calls.append((prompt, usage_limits))
             return SimpleNamespace(output="回答")
 
@@ -949,7 +980,15 @@ def test_invoke_agent_applies_configured_cost_limit(monkeypatch: pytest.MonkeyPa
     captured: list[Any] = []
 
     class _Agent:
-        async def run(self, prompt: str, *, usage_limits: Any, message_history: Any = None, deps: Any = None) -> Any:
+        async def run(
+            self,
+            prompt: str,
+            *,
+            usage_limits: Any,
+            message_history: Any = None,
+            deps: Any = None,
+            event_stream_handler: Any = None,
+        ) -> Any:
             captured.append(usage_limits)
             return SimpleNamespace(output="回答")
 
@@ -976,6 +1015,7 @@ def test_invoke_agent_passes_frozen_history_to_agent_run(monkeypatch: pytest.Mon
             usage_limits: Any,
             message_history: list[Any] | None = None,
             deps: Any = None,
+            event_stream_handler: Any = None,
         ) -> Any:
             captured.append(message_history)
             captured_deps.append(deps)

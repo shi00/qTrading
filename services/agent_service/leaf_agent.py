@@ -878,7 +878,7 @@ def _authorized_connection_id(binding: LeafModelBinding) -> str | None:
 
 
 def _event_stream_handler(
-    on_event: LeafEventHandler,
+    on_event: LeafEventHandler | None,
     *,
     session_id: str | None,
     execution_id: str,
@@ -891,12 +891,16 @@ def _event_stream_handler(
     丢弃、新 attempt 首帧发 ``reset``、输出工具（``tool_kind='output'``）与普通
     工具隔离、压缩前后条数，均复用共享投影规则，不再在本模块重复实现。
     事件同时携带会话/执行/节点路由事实（仅展示，不参与执行与结算）。
+    ``on_event`` 为 ``None``（UI 未订阅）时仍挂同一个处理器：只落缓存健康日志，
+    保证 ``WarnOnCacheBusts`` 事件不断档（BUG-06b）。
     """
 
     sequence = 0
 
     def _route(event: SessionStreamEvent) -> object:
         nonlocal sequence
+        if on_event is None:
+            return None
         sequence += 1
         return on_event(
             LeafStreamEvent(
@@ -1414,15 +1418,12 @@ async def run_leaf_agent(
 
         return ModelSettings(**base_model_settings)
 
-    event_stream_handler = (
-        _event_stream_handler(
-            on_event,
-            session_id=facts.session_id,
-            execution_id=context.execution_id,
-            node_id=context.node.node_id,
-        )
-        if on_event is not None
-        else None
+    # 无论 UI 是否订阅都挂事件流处理器：无订阅者时只落缓存健康日志（BUG-06b）。
+    event_stream_handler = _event_stream_handler(
+        on_event,
+        session_id=facts.session_id,
+        execution_id=context.execution_id,
+        node_id=context.node.node_id,
     )
     # 持久执行：叶在 workflow 代码内运行，模型请求 / MCP IO 记为 DBOS step，工具审批、
     # 叶内追问与外部等待经持久事件跨进程恢复（ADR-0022）。事件流必须**能力级**绑定：
