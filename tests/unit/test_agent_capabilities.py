@@ -24,13 +24,18 @@ from pydantic_ai.messages import (
     BinaryContent,
     ImageUrl,
     ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
     TextContent,
+    TextPart,
+    ThinkingPart,
     ToolCallPart,
     ToolReturnPart,
     UserPromptPart,
 )
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.test import TestModel
+from pydantic_ai.usage import RequestUsage
 
 from core.agent_types import AgentErrorCode, AgentServiceError, Mode
 from core.prompt_base import (
@@ -841,3 +846,296 @@ async def test_bridge_returns_none_when_usage_limit_exceeded(monkeypatch: pytest
     monkeypatch.setattr(capabilities.SummarizingCompaction, "compact", _exhausted)
 
     assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None
+
+
+# ---------------------------------------------------------------------------
+# R2-04：窗口估算按真实出站载荷（最小 OpenAI chat 投影）计数
+# ---------------------------------------------------------------------------
+
+
+def _quote_tool(name: str = "get_quote") -> Any:
+    from pydantic_ai.tools import ToolDefinition
+
+    return ToolDefinition(
+        name=name,
+        description="get quote",
+        parameters_json_schema={"type": "object", "properties": {"code": {"type": "string"}}},
+    )
+
+
+def _tool_round_history() -> list[Any]:
+    """一轮工具调用历史（响应带框架元数据与 Thinking：均不得计入输入 token）。"""
+
+    return [
+        ModelRequest(parts=[SystemPromptPart(content="You are a research analyst.")]),
+        ModelRequest(parts=[UserPromptPart(content="分析 000001.SZ")]),
+        ModelResponse(
+            parts=[
+                ThinkingPart(content="internal reasoning that is never sent"),
+                TextPart(content="Let me query the quote tool."),
+                ToolCallPart(tool_name="get_quote", args={"code": "000001.SZ"}, tool_call_id="call-1"),
+            ],
+            usage=RequestUsage(input_tokens=1200, output_tokens=80),
+            model_name="gpt-4o-2024-08-06",
+            provider_name="openai",
+            provider_response_id="resp-1",
+            finish_reason="tool_call",
+        ),
+        ModelRequest(parts=[ToolReturnPart(tool_name="get_quote", content={"close": 11.2}, tool_call_id="call-1")]),
+    ]
+
+
+def _capture_counter(monkeypatch: pytest.MonkeyPatch, *, count: int | None) -> dict[str, Any]:
+    """把 ``count_messages_tokens`` 替换为记录入参的替身。"""
+
+    captured: dict[str, Any] = {"calls": 0}
+
+    def _fake(messages: Any, model: Any, tools: Any = None) -> int | None:
+        captured["calls"] += 1
+        captured["messages"] = messages
+        captured["model"] = model
+        captured["tools"] = tools
+        return count
+
+    monkeypatch.setattr("services.ai_service.token_budget.count_messages_tokens", _fake)
+    monkeypatch.setattr("services.ai_service.token_budget._model_has_verified_encoder", lambda _model: True)
+    return captured
+
+
+def _params(*, output_object: Any = None, output_tools: list[Any] | None = None) -> ModelRequestParameters:
+    from pydantic_ai.messages import InstructionPart
+
+    return ModelRequestParameters(
+        function_tools=[_quote_tool()],
+        output_tools=output_tools or [],
+        output_object=output_object,
+        instruction_parts=[InstructionPart(content="Static role: research analyst.")],
+    )
+
+
+def test_payload_projection_excludes_framework_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2-04：投影只保留 role/content/tool_calls/tool_call_id，框架元数据与 Thinking 不进入计数。"""
+
+    import json
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    captured = _capture_counter(monkeypatch, count=42)
+
+    total, verified = _estimate_payload_input_tokens(_tool_round_history(), _params(), tokenizer_model="openai/gpt-4o")
+
+    assert (total, verified) == (42, True)
+    serialized = json.dumps(captured["messages"], ensure_ascii=False)
+    for forbidden in (
+        "part_kind",
+        "timestamp",
+        "usage",
+        "model_name",
+        "provider_name",
+        "provider_response_id",
+        "finish_reason",
+        "internal reasoning that is never sent",
+    ):
+        assert forbidden not in serialized
+    # 指令进 system，历史 SystemPromptPart 与 instruction_parts 合并为首条 system 消息。
+    assert captured["messages"][0]["role"] == "system"
+    assert "You are a research analyst." in captured["messages"][0]["content"]
+    assert "Static role: research analyst." in captured["messages"][0]["content"]
+    assistant = next(message for message in captured["messages"] if message["role"] == "assistant")
+    assert assistant["content"] == "Let me query the quote tool."
+    assert assistant["tool_calls"][0]["id"] == "call-1"
+    assert assistant["tool_calls"][0]["function"]["name"] == "get_quote"
+    assert json.loads(assistant["tool_calls"][0]["function"]["arguments"]) == {"code": "000001.SZ"}
+    tool_message = next(message for message in captured["messages"] if message["role"] == "tool")
+    assert tool_message["tool_call_id"] == "call-1"
+    assert json.loads(tool_message["content"]) == {"close": 11.2}
+
+
+def test_payload_exact_count_keeps_encoder_verification(monkeypatch: pytest.MonkeyPatch) -> None:
+    """精确计数只在编码器确有证据时标已核；未知编码器不得伪造 verified（R21）。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    _capture_counter(monkeypatch, count=100)
+    monkeypatch.setattr("services.ai_service.token_budget._model_has_verified_encoder", lambda _model: False)
+
+    total, verified = _estimate_payload_input_tokens(
+        [ModelRequest(parts=[UserPromptPart(content="hi")])], _params(), tokenizer_model="custom/mystery-xyz"
+    )
+
+    assert (total, verified) == (100, False)
+
+
+def test_payload_falls_back_to_serialized_estimate_when_counter_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """计数不可用（None）时回退全文序列化估算：门控保持可判，且不伪造已核。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    captured = _capture_counter(monkeypatch, count=None)
+    monkeypatch.setattr(
+        "services.ai_service.token_budget.count_tokens_with_basis", lambda text, model: (len(text), False)
+    )
+
+    total, verified = _estimate_payload_input_tokens(_tool_round_history(), _params(), tokenizer_model="openai/gpt-4o")
+
+    assert captured["calls"] == 1
+    assert total is not None and total > 0
+    assert verified is False
+
+
+def test_payload_zero_count_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    """计数为 0 不可作为「窗口无占用」放行（R21），回退全文估算。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    _capture_counter(monkeypatch, count=0)
+    monkeypatch.setattr("services.ai_service.token_budget.count_tokens_with_basis", lambda text, model: (7, True))
+
+    total, verified = _estimate_payload_input_tokens(
+        [ModelRequest(parts=[UserPromptPart(content="hi")])], _params(), tokenizer_model="openai/gpt-4o"
+    )
+
+    assert total is not None and total > 0
+    assert verified is True
+
+
+def test_payload_exact_count_with_image_stays_unverified(monkeypatch: pytest.MonkeyPatch) -> None:
+    """二进制载荷：图片按分块估窗叠加到精确计数，verified 仍为 False（图片未核）。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    _capture_counter(monkeypatch, count=100)
+    message = ModelRequest(parts=[UserPromptPart(content=[_png_binary(512, 1024)])])
+
+    total, verified = _estimate_payload_input_tokens(
+        [message],
+        ModelRequestParameters(function_tools=[], output_tools=[]),
+        tokenizer_model="openai/gpt-4o",
+        supports_image_input=True,
+    )
+
+    assert total == 100 + 425
+    assert verified is False
+
+
+def test_payload_projection_includes_function_and_output_tools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """工具定义按 OpenAI function 形态计入（function_tools 与 output_tools 双路径）。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    captured = _capture_counter(monkeypatch, count=51)
+    params = _params(output_tools=[_quote_tool("submit_report")])
+
+    total, _verified = _estimate_payload_input_tokens(
+        [ModelRequest(parts=[UserPromptPart(content="hi")])], params, tokenizer_model="openai/gpt-4o"
+    )
+
+    assert total == 51
+    tools = captured["tools"]
+    assert [tool["function"]["name"] for tool in tools] == ["get_quote", "submit_report"]
+    assert tools[0]["type"] == "function"
+    assert tools[0]["function"]["parameters"]["type"] == "object"
+
+
+def test_payload_projection_falls_back_for_unsupported_part(monkeypatch: pytest.MonkeyPatch) -> None:
+    """存在无法忠实投影的分型时不得精确计数（漏投影即低估，会放行超窗请求）。"""
+
+    from pydantic_ai.messages import NativeToolCallPart
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    captured = _capture_counter(monkeypatch, count=10)
+    monkeypatch.setattr(
+        "services.ai_service.token_budget.count_tokens_with_basis", lambda text, model: (len(text), True)
+    )
+    history = [
+        ModelResponse(
+            parts=[NativeToolCallPart(tool_name="web_search", args={}, tool_call_id="call-1")],
+            usage=RequestUsage(),
+        )
+    ]
+
+    total, verified = _estimate_payload_input_tokens(history, _params(), tokenizer_model="openai/gpt-4o")
+
+    assert captured["calls"] == 0
+    assert total is not None and total > 0
+    assert verified is True
+
+
+def test_payload_projection_uses_history_instructions_without_parts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无 instruction_parts 时回退历史记录的 instructions（与出站桥回退口径一致）。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    captured = _capture_counter(monkeypatch, count=12)
+    history = [ModelRequest(parts=[UserPromptPart(content="hi")], instructions="recorded system role")]
+
+    _estimate_payload_input_tokens(
+        history, ModelRequestParameters(function_tools=[], output_tools=[]), tokenizer_model="openai/gpt-4o"
+    )
+
+    assert captured["messages"][0] == {"role": "system", "content": "recorded system role"}
+
+
+def test_payload_projection_counts_output_object_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """output_object schema 仍单独计数并叠加（不因精确计数而丢失）。"""
+
+    from pydantic_ai.output import OutputObjectDefinition
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    _capture_counter(monkeypatch, count=100)
+    monkeypatch.setattr(
+        "services.ai_service.token_budget.count_tokens_with_basis", lambda text, model: (len(text), True)
+    )
+    params = _params(
+        output_object=OutputObjectDefinition(
+            json_schema={"type": "object", "properties": {"answer": {"type": "string"}}}
+        )
+    )
+
+    total, verified = _estimate_payload_input_tokens(
+        [ModelRequest(parts=[UserPromptPart(content="hi")])], params, tokenizer_model="openai/gpt-4o"
+    )
+
+    assert total is not None and total > 100
+    assert verified is True
+
+
+def test_payload_projection_renders_local_compaction_summary(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本地摘要部件按出站桥口径渲染为用户文本（含框架来源标签，不漏该段内容）。"""
+
+    from pydantic_ai.messages import CompactionPart
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    captured = _capture_counter(monkeypatch, count=30)
+    history = [
+        ModelRequest(parts=[CompactionPart(content="earlier turns were summarized")]),
+        ModelRequest(parts=[UserPromptPart(content="continue")]),
+    ]
+
+    _estimate_payload_input_tokens(history, _params(), tokenizer_model="openai/gpt-4o")
+
+    user_texts = [message["content"] for message in captured["messages"] if message["role"] == "user"]
+    assert any("earlier turns were summarized" in text for text in user_texts)
+
+
+def test_payload_projection_falls_back_for_unsupported_user_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``UserPromptPart`` 内未知内容分型（如 ImageUrl）不得被当作纯文本计数。"""
+
+    from services.agent_service.capabilities import _estimate_payload_input_tokens
+
+    captured = _capture_counter(monkeypatch, count=10)
+    monkeypatch.setattr(
+        "services.ai_service.token_budget.count_tokens_with_basis", lambda text, model: (len(text), True)
+    )
+    history = [ModelRequest(parts=[UserPromptPart(content=[ImageUrl(url="https://example.com/a.png")])])]
+
+    total, verified = _estimate_payload_input_tokens(history, _params(), tokenizer_model="openai/gpt-4o")
+
+    assert captured["calls"] == 0
+    assert total is not None and total > 0
+    assert verified is True
