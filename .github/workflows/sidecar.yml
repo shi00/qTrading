@@ -14,8 +14,12 @@ on:
   workflow_call:
   workflow_dispatch:
   schedule:
-    # 每天凌晨 2:00 UTC（北京时间 10:00）flaky 检测
-    - cron: '0 2 * * *'
+    # 每周一次：周一 03:30 UTC（北京时间周一 11:30）。
+    # 原为每天 02:00 UTC，与主 CI 的 nightly flaky 检测、cuda-wheel-warmup 同刻爆发，
+    # 瞬间打满 20 个并发槽（实测主 CI 的 Windows 单测排队 83.5 秒）；而 sidecar 源码无
+    # 业务代码日变化，四平台（含 10× 计费的 macos runner）× 每日一次是纯冗余。
+    # 改为周频并错开 02:00 UTC 后：macos 定时开销降约 85%，且不再与夜间批处理争抢并发槽。
+    - cron: '30 3 * * 1'
 
 permissions:
   contents: read
