@@ -7,8 +7,7 @@
 - ``ResearchAdmissionGuard`` 只做禁用来源零外发与窗口已知校验（不再筛工具、
   不再因超窗阻断）；
 - ``ContextWindowGate``：超窗且可切分时只请求压缩并正常返回；单条超窗、
-  压缩后仍超窗（最终载荷）即 ``POLICY_DENIED``（零外发）；
-- ``OverflowCompactionBridge``：无切点返回 ``None``，``keep_tokens`` 必须为正。
+  压缩后仍超窗（最终载荷）即 ``POLICY_DENIED``（零外发）。
 """
 
 from __future__ import annotations
@@ -45,7 +44,6 @@ from core.prompt_base import (
 )
 from services.agent_service.capabilities import (
     ContextWindowGate,
-    OverflowCompactionBridge,
     ResearchAdmissionGuard,
     ResearchBoundaryPolicy,
     SummaryRequestWindowGuard,
@@ -296,23 +294,6 @@ def test_final_payload_counts_tools_and_instructions(monkeypatch: pytest.MonkeyP
         gate.enforce_final_payload(_messages(1), parameters)
 
     assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
-
-
-def test_orphan_tool_parts_are_detected() -> None:
-    from services.agent_service.capabilities import _has_orphan_tool_parts
-
-    paired = ModelRequest(
-        parts=[
-            ToolCallPart(tool_name="read", args={}, tool_call_id="c1"),
-            ToolReturnPart(tool_name="read", content="ok", tool_call_id="c1"),
-        ]
-    )
-    orphan_return = ModelRequest(parts=[ToolReturnPart(tool_name="read", content="ok", tool_call_id="c2")])
-    orphan_call = ModelRequest(parts=[ToolCallPart(tool_name="read", args={}, tool_call_id="c3")])
-
-    assert not _has_orphan_tool_parts([paired])
-    assert _has_orphan_tool_parts([orphan_return])
-    assert _has_orphan_tool_parts([orphan_call])
 
 
 def test_gate_ordering_is_wrapped_by_file_understanding() -> None:
@@ -773,97 +754,6 @@ def test_summarizing_compaction_forwards_image_support_to_guard() -> None:
 def test_summarizing_compaction_rejects_non_bool_image_support() -> None:
     with pytest.raises(ValueError, match="supports_image_input"):
         build_summarizing_compaction(max_tokens=100, keep_messages=2, supports_image_input=cast(Any, "yes"))
-
-
-# ---------------------------------------------------------------------------
-# OverflowCompactionBridge
-# ---------------------------------------------------------------------------
-
-
-def test_bridge_rejects_non_positive_keep_tokens() -> None:
-    with pytest.raises(ValueError, match="keep_tokens"):
-        OverflowCompactionBridge(keep_tokens=0)
-
-
-@pytest.mark.asyncio
-async def test_bridge_without_cut_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
-    """单条请求消息无可切分历史：摘要策略返回 ``None`` 时桥不伪造压缩。"""
-
-    import services.agent_service.capabilities as capabilities
-
-    bridge = OverflowCompactionBridge(keep_tokens=4)
-    request = SimpleNamespace(messages=_messages(1, text="hi"))
-
-    async def _no_cut(*_args: Any, **_kwargs: Any) -> Any:
-        return None
-
-    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _no_cut)
-
-    assert await bridge.compact_history(cast(Any, SimpleNamespace(model=TestModel())), cast(Any, request)) is None
-
-
-@pytest.mark.asyncio
-async def test_bridge_compacts_with_native_summary_result(monkeypatch: pytest.MonkeyPatch) -> None:
-    """有切点且摘要成功：产出原生 ``CompactionResult``（带摘要部件与稳定 handler）。"""
-
-    import services.agent_service.capabilities as capabilities
-    from pydantic_ai.capabilities import CompactionResult
-    from pydantic_ai.messages import CompactionPart
-    from pydantic_ai.tools import RunContext
-    from pydantic_ai.usage import RunUsage, UsageLimits
-
-    bridge = OverflowCompactionBridge(keep_tokens=4, keep_messages=1)
-    ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), usage_limits=UsageLimits())
-    request = SimpleNamespace(messages=_messages(10, text="history"))
-    part = CompactionPart(content="历史摘要")
-    compacted = [*_messages(2, text="history"), ModelRequest(parts=[part])]
-
-    async def _summarized(*_args: Any, **_kwargs: Any) -> Any:
-        return CompactionResult(messages=compacted, part=part, handler="summarizing")
-
-    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _summarized)
-
-    result = await bridge.compact_history(cast(Any, ctx), cast(Any, request))
-
-    assert isinstance(result, CompactionResult)
-    assert result.handler == "overflow_summarizing"
-    assert any(isinstance(part, CompactionPart) for message in result.messages for part in message.parts)
-
-
-@pytest.mark.asyncio
-async def test_bridge_returns_none_when_summary_refused(monkeypatch: pytest.MonkeyPatch) -> None:
-    """摘要请求被守窗拒绝：放弃本次压缩（历史原样，不抛给调用方）。"""
-
-    import services.agent_service.capabilities as capabilities
-
-    bridge = OverflowCompactionBridge(keep_tokens=4, keep_messages=1, summary_window_tokens=1)
-    ctx = SimpleNamespace(model=TestModel())
-    request = SimpleNamespace(messages=_messages(10, text="history"))
-
-    async def _refuse(*_args: Any, **_kwargs: Any) -> Any:
-        raise UnexpectedModelBehavior("summary too large")
-
-    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _refuse)
-
-    assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None
-
-
-@pytest.mark.asyncio
-async def test_bridge_returns_none_when_usage_limit_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """ERR-07：预算已尽（``UsageLimitExceeded``）不炸毁整叶，放弃本次压缩。"""
-
-    import services.agent_service.capabilities as capabilities
-
-    bridge = OverflowCompactionBridge(keep_tokens=4, keep_messages=1)
-    ctx = SimpleNamespace(model=TestModel())
-    request = SimpleNamespace(messages=_messages(10, text="history"))
-
-    async def _exhausted(*_args: Any, **_kwargs: Any) -> Any:
-        raise UsageLimitExceeded("request limit reached")
-
-    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _exhausted)
-
-    assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None
 
 
 # ---------------------------------------------------------------------------

@@ -12,8 +12,8 @@ C5 空闲压缩：锁定版本的 ``Agent`` 已暴露 ``compact_history``（用�
 亦可在首次模型请求前压缩历史，运行中还可经 ``RunContext.request_compaction`` 请求
 压缩；但服务层不持有长期存活的 ``Agent`` 实例，故**不提供** ``compact_session``
 （不造假方法）。生产装配的运行中压缩由原生 ``CompactOnRequest`` /
-``TieredCompaction`` 及 :class:`OverflowCompactionBridge` 的 ``compact_history``
-钩子承担。
+``CompactionThreshold`` + ``TieredCompaction`` 的 ``compact_history`` 钩子承担
+（2.81.0 起策略自身实现该钩子，不再需要自研溢出桥）。
 """
 
 from __future__ import annotations
@@ -74,7 +74,6 @@ from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUM
 from services.agent_service.builtin_read_tools import DEFAULT_READ_CHARS, MAX_READ_CHARS
 from services.agent_service.capabilities import (
     ContextWindowGate,
-    OverflowCompactionBridge,
     ResearchAdmissionGuard,
     ResearchBoundaryPolicy,
     build_summarizing_compaction,
@@ -740,14 +739,15 @@ def build_compaction_capabilities(
     - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定零模型重置，
       2.81.0 起策略不再自行判定触发）+ ``ManualInContextCompaction``（仅手动压缩，
       会话自身模型 + 热缓存前缀，ERR-02）+ ``ResetCompaction(work_log,
-      keep_messages=2)``——自动压缩零模型重置，不挂摘要模型层，也不挂
-      ``OverflowCompactionBridge``；
-    - ``leaf``（C-3.1）：``CompactionThreshold``（阈值绑定四级链，decline 时允许其它
+      keep_messages=2)``——自动压缩零模型重置，不挂摘要模型层，也不挂任何
+      摘要溢出桥；
+    - ``leaf``（C-3.1）：``CompactionThreshold``（阈值绑定分层链，decline 时允许其它
       能力兜底）+ ``TieredCompaction([DeduplicateFileReads,
       ClearToolResults, FallbackCompaction([SummarizingCompaction,
       SlidingWindowCompaction])])`` + ``ClampOversizedMessages`` +
-      ``CompactOnRequest``（无参：模型主动请求，压缩由同一四级链承担）+
-      ``ManualInContextCompaction`` + ``OverflowCompactionBridge``。
+      ``CompactOnRequest``（无参：模型主动请求，压缩由同一分层链承担）+
+      ``ManualInContextCompaction``。2.81.0 起 ``context_overflow`` 也落到同一条
+      分层链（原生策略已实现 ``compact_history``），不再需要手写溢出桥。
 
     不猜窗口：``target_tokens`` 由调用方按已知窗口算好后传入；窗口未知时不得调用本
     函数（与两个 builder 的 fail-closed 前置一致，R21）。
@@ -798,22 +798,16 @@ def build_compaction_capabilities(
             target_tokens=target_tokens,
         )
         return (
-            # 2.81.0：阈值必须显式挂载，否则压缩策略永不运行；绑定到四级链，
-            # 由它承接 threshold 自动压缩（decline 时允许其它能力兜底，保留
-            # 旧 OverflowCompactionBridge 的溢出语义）。
+            # 2.81.0：阈值必须显式挂载，否则压缩策略永不运行；绑定到分层链，
+            # 由它承接 threshold 自动压缩（decline 时允许其它能力兜底）。
             CompactionThreshold(tokens=target_tokens, capability=leaf_tiered, fallback=True),
             leaf_tiered,
             ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
             CompactOnRequest(),
-            # ERR-05/ERR-02：manual/threshold 等自动原因优先用会话自身模型读热缓存前缀
-            # 生成「摘要 + 逐字引用」；context_overflow 由 InContextCompaction 显式放行，
-            # 落到末尾 OverflowCompactionBridge 的摘要兜底。
+            # ERR-05/ERR-02：manual 等显式原因优先用会话自身模型读热缓存前缀
+            # 生成「摘要 + 逐字引用」；context_overflow 由 InContextCompaction 显式
+            # 放行，落到同一 ``leaf_tiered`` 分层链（摘要 → 零成本滑窗兜底）。
             ManualInContextCompaction(),
-            OverflowCompactionBridge(
-                keep_tokens=max(target_tokens // 8, 1),
-                keep_messages=summary_keep_messages,
-                **kwargs,
-            ),
         )
 
     raise ValueError(f"unknown compaction mode: {mode!r}")
@@ -849,8 +843,9 @@ def build_leaf_request_capabilities(
        模型 Profile 不支持的栅格图片转成 JPEG/PNG，``get_ordering()`` 已排在
        ``FileUnderstanding`` 之前）→ 原生 ``FileUnderstanding`` 直挂 →
        :class:`ContextWindowGate`（请求压缩 + 最终载荷终审守窗）；
-    4. ``compact_history``：:class:`OverflowCompactionBridge` 委托原生
-       ``SummarizingCompaction``。
+    4. ``compact_history``：原生 ``TieredCompaction`` 分层链（含摘要 + 滑窗兜底）
+       承担 ``threshold`` / ``model_requested`` / ``context_overflow`` 压缩；
+       ``ManualInContextCompaction`` 只在 ``manual`` 时优先走会话自身模型。
 
     另外装配 C8 容错护栏（:func:`build_agent_resilience_capabilities`：参数修复 /
     工具错误最小化 / 工具预算 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型
@@ -933,7 +928,7 @@ def build_leaf_request_capabilities(
         )
     )
     # gate 排在压缩栈之后：ContextWindowGate 走 prepare_model_request（wrapped_by
-    # FileUnderstanding），OverflowCompactionBridge 走 compact_history（innermost），
-    # 二者钩子与排序维度不重叠，列表相对顺序不影响执行。
+    # FileUnderstanding），压缩栈走 compact_history，二者钩子与排序维度不重叠，
+    # 列表相对顺序不影响执行。
     capabilities.append(gate)
     return tuple(capabilities)

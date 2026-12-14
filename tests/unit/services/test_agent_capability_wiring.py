@@ -330,7 +330,6 @@ class TestBuildLeafRequestCapabilities:
             "CompactionThreshold",
             "ManualInContextCompaction",
             "ContextWindowGate",
-            "OverflowCompactionBridge",
         } <= set(names)
 
     def test_tool_output_limits_uses_bounded_leaf_store(self) -> None:
@@ -382,7 +381,9 @@ class TestBuildLeafRequestCapabilities:
         names = [type(capability).__name__ for capability in sort_capabilities(list(capabilities))]
 
         assert names[0] == "ResearchAdmissionGuard"
-        assert names[-1] == "OverflowCompactionBridge"
+        # 手动压缩必须先于分层链被询问（ERR-02：会话自身模型 + 热缓存前缀）。
+        assert names.index("ManualInContextCompaction") < names.index("TieredCompaction")
+        assert "OverflowCompactionBridge" not in names
         assert names.index("FileUnderstanding") < names.index("ContextWindowGate")
 
     def test_custom_research_summary_config_reaches_compaction(self) -> None:
@@ -419,8 +420,8 @@ class TestBuildLeafRequestCapabilities:
     def test_leaf_summary_requests_are_durable_steps(self) -> None:
         """ADR-0022：摘要 Agent 独立运行，必须显式注入 DBOSDurability 才成为 durable step。
 
-        外层叶能力不会到达摘要 Agent；两条摘要路径（分层压缩链 + 溢出桥）都必须带
-        持久执行能力，崩溃重放才读已记录摘要而非重复调用摘要模型。
+        外层叶能力不会到达摘要 Agent；分层压缩链的摘要层必须带持久执行能力，
+        崩溃重放才读已记录摘要而非重复调用摘要模型。
         """
 
         from pydantic_ai.durable_exec.dbos import DBOSDurability
@@ -439,17 +440,10 @@ class TestBuildLeafRequestCapabilities:
                 strategy for strategy in fallback.fallback_chain if type(strategy).__name__ == "SummarizingCompaction"
             ),
         )
-        bridge = cast(
-            Any,
-            next(capability for capability in capabilities if type(capability).__name__ == "OverflowCompactionBridge"),
-        )
 
         chain_durable = [item for item in summarizer.summarization_capabilities if isinstance(item, DBOSDurability)]
-        bridge_durable = [item for item in bridge.summarization_capabilities if isinstance(item, DBOSDurability)]
         assert len(chain_durable) == 1
-        assert len(bridge_durable) == 1
         assert chain_durable[0].name == "leaf_compaction_summary"
-        assert bridge_durable[0].name == "leaf_compaction_summary"
 
     def test_summarizing_tier_falls_back_to_sliding_window(self) -> None:
         """C-3：摘要层失败（fallback_on）时降级滑窗，不裸抛炸毁整轮。"""
@@ -1027,11 +1021,12 @@ class TestBuildCompactionCapabilities:
         on_request = next(item for item in capabilities if isinstance(item, CompactOnRequest))
         # 2.81.0：策略不再挂在 CompactOnRequest 上（触发与压缩已解耦）。
         assert not hasattr(on_request, "strategy")
-        assert sum(type(item).__name__ == "OverflowCompactionBridge" for item in capabilities) == 1
-        # ERR-02 叶侧复用：手动在上下文压缩先于兜底桥，context_overflow 由桥兜底。
+        # 2.81.0：context_overflow 落到同一分层链，手写溢出桥已退役。
         names = [type(item).__name__ for item in capabilities]
+        assert "OverflowCompactionBridge" not in names
         assert names.count("ManualInContextCompaction") == 1
-        assert names.index("ManualInContextCompaction") < names.index("OverflowCompactionBridge")
+        manual = next(item for item in capabilities if type(item).__name__ == "ManualInContextCompaction")
+        assert TieredCompaction in manual.get_ordering().wraps
 
     def test_main_turn_matches_builder_stack(self) -> None:
         from pydantic_ai.capabilities import CompactionThreshold

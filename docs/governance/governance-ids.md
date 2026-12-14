@@ -239,7 +239,7 @@
 | ERR-04 | 2.79.0/0.79.0 命中两项官方安全漏洞（`GHSA-985j-fggj-xw7r`/`CVE-2026-148247`），须升级 2.80.0/0.80.0 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [pyproject.toml](../../pyproject.toml) | 使用中 |
 | ERR-05 | Prompt Caching 死代码（Anthropic 断点 0 生效）+ OpenAI `prompt_cache_key` 含每轮递增调用号，逐轮击穿粘性缓存 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [litellm_client.py](../../services/ai_service/litellm_client.py) | 使用中 |
 | ERR-06 | MCP 外部工具结果未登记 `EvidenceCollector`，模型引用 MCP 数据被引用核验误判「捏造来源」打回 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [tool_runtime.py](../../services/agent_service/tool_runtime.py) | 使用中 |
-| ERR-07 | 压缩容错缺口：`FallbackCompaction`/`OverflowCompactionBridge` 漏捕 `UsageLimitExceeded`，逼近上限时压缩反把整叶炸毁 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [capabilities.py](../../services/agent_service/capabilities.py) | 使用中 |
+| ERR-07 | 压缩容错缺口：`FallbackCompaction` 漏捕 `UsageLimitExceeded`，逼近上限时压缩反把整叶炸毁 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [capability_wiring.py](../../services/agent_service/capability_wiring.py)（`_summarizing_fallback_chain`） | 使用中 |
 | ERR-08 | 文件读取去重键不认识本项目全部 5 个内置只读工具，`DeduplicateFileReads` 零成本去重空转 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [capability_wiring.py](../../services/agent_service/capability_wiring.py) | 使用中 |
 | ERR-09 | Profile 漏填 `supports_tools` 致提前降级死分支、`GatewayModel` 重复 `prepare_messages`、手写私有 `wrap` 与框架 provenance 渲染漂移 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [model.py](../../services/agent_service/model.py) | 使用中 |
 | ERR-10 | Claude 4.6 仍发已弃用 `budget_tokens`，Claude 4.7+/5.x 思考摘要被 6 模型硬编码白名单彻底屏蔽 | pydantic-ai 2.80 升级方案（本地附件，gitignored） | [litellm_client.py](../../services/ai_service/litellm_client.py) | 使用中 |

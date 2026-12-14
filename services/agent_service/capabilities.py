@@ -24,11 +24,9 @@ from typing import Any, Protocol, cast
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
-    CompactionRequest,
-    CompactionResult,
     FileUnderstanding,
 )
-from pydantic_ai.exceptions import ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
+from pydantic_ai.exceptions import UnexpectedModelBehavior
 from pydantic_ai.messages import (
     BinaryContent,
     CompactionPart,
@@ -1172,89 +1170,3 @@ class _FinalWindowGuardModel(WrapperModel):
             messages, model_settings, model_request_parameters, run_context
         ) as response_stream:
             yield response_stream
-
-
-def _has_orphan_tool_parts(messages: Sequence[ModelMessage]) -> bool:
-    """保留尾部是否含孤立工具部件（返回无调用 / 调用无返回），避免供应商拒收。"""
-
-    pending: set[str] = set()
-    for message in messages:
-        for part in getattr(message, "parts", ()):
-            if isinstance(part, ToolCallPart):
-                pending.add(part.tool_call_id)
-            elif isinstance(part, ToolReturnPart):
-                call_id = part.tool_call_id
-                if not call_id or call_id not in pending:
-                    return True
-                pending.discard(call_id)
-    return bool(pending)
-
-
-@dataclass(kw_only=True)
-class OverflowCompactionBridge(AbstractCapability[Any]):
-    """``compact_history`` 溢出桥：委托原生 ``SummarizingCompaction`` 生成摘要。
-
-    ``keep_tokens`` 为保留尾部 token 预算（须使 ``protected_tail >= 1``，保护末尾
-    尚未被答复的请求）。``CompactionRequest.messages`` 已含 ``FileUnderstanding``
-    展开后的描述文本，故摘要不会丢失图/表信息。无切点（未压缩）返回 ``None``，
-    交由后续能力或原样发送（不伪造已压缩）。
-    """
-
-    keep_tokens: int
-    keep_messages: int = 6
-    summary_prompt: str = RESEARCH_SUMMARY_PROMPT_DEFAULT
-    instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT
-    summary_window_tokens: int | None = None
-    summary_output_reserve_tokens: int = 0
-    tokenizer_model: str | None = None
-    supports_image_input: bool = False
-    #: 摘要 Agent 额外能力（生产注入 DBOSDurability：摘要请求成为 durable step）。
-    summarization_capabilities: tuple[AbstractCapability[Any], ...] = ()
-    id: str | None = "overflow_compaction"
-
-    def __post_init__(self) -> None:
-        if isinstance(self.keep_tokens, bool) or not isinstance(self.keep_tokens, int) or self.keep_tokens < 1:
-            raise ValueError("keep_tokens must be a positive int")
-        if isinstance(self.keep_messages, bool) or not isinstance(self.keep_messages, int) or self.keep_messages < 0:
-            raise ValueError("keep_messages must be an int >= 0")
-
-    def get_ordering(self) -> CapabilityOrdering:
-        # 压缩钩子按能力序构成回退链：本桥最后兜底，前面的原生策略优先。
-        return CapabilityOrdering(position="innermost")
-
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-        strategy = build_summarizing_compaction(
-            model=None,
-            max_tokens=self.keep_tokens,
-            keep_messages=self.keep_messages,
-            summary_prompt=self.summary_prompt,
-            instructions=self.instructions,
-            summary_window_tokens=self.summary_window_tokens,
-            summary_output_reserve_tokens=self.summary_output_reserve_tokens,
-            tokenizer_model=self.tokenizer_model,
-            supports_image_input=self.supports_image_input,
-            summarization_capabilities=self.summarization_capabilities,
-        )
-        try:
-            # 2.81.0：策略不再暴露 ``compact(messages, ctx)``，统一经 ``compact_history``
-            # 钩子（同一请求对象进、``CompactionResult`` 出）。
-            result = await strategy.compact_history(ctx, request)
-        except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, AgentServiceError) as exc:
-            # 摘要请求超窗/不可估被守门拒绝（UnexpectedModelBehavior）、供应商拒发
-            # （ModelAPIError）或预算已尽（UsageLimitExceeded，2.80.0 起摘要请求提前
-            # 计入 WrapUpAtLimits）：本次压缩放弃，历史原样；后续窗口终审仍会拒绝
-            # 外发（fail-closed），不会带超窗载荷继续，也不把整叶炸毁。
-            logger.warning("[OverflowCompactionBridge] summary unavailable, skip compaction: %s", exc)
-            return None
-        if result is None:
-            return None
-        compacted = list(result.messages)
-        if compacted == list(request.messages):
-            return None
-        if _has_orphan_tool_parts(compacted):
-            # 切点拆散工具调用/返回配对：放弃本次压缩（宁可不压也不发供应商必拒的载荷）。
-            return None
-        part = result.part
-        if part is None:
-            return None
-        return CompactionResult(messages=compacted, part=part, handler="overflow_summarizing")
