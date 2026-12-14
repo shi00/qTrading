@@ -147,6 +147,7 @@ if str(_DOCS_TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(_DOCS_TESTS_DIR))
 
 from test_consistency import (  # type: ignore[import-not-found]  # tests/docs 目录运行时经 sys.path 动态解析
+    docs_consistency_main_exit_code,
     TestVersionConsistency,
     TestRepoUrlConsistency,
     TestEmptyMarkdownLinks,
@@ -198,3 +199,23 @@ from test_consistency import (  # type: ignore[import-not-found]  # tests/docs �
     TestPrecommitHookAndWorkflowEnum,
     TestDocsWorkflowMergeQueueContract,
 )
+
+# ---------------------------------------------------------------------------
+# P0-3：转发用例继承真实模块的 docs_pure 语义。
+# 模块级 ``pytestmark`` 只在定义模块被收集时生效，转发到本文件后函数上不再携带该 marker；
+# 此处按定义模块补到类上，使 pyproject 的 marker 说明（「tests/docs 与旧入口转发共用」）
+# 名副其实，CI 单元测试 job 可用 ``-m "not docs_pure"`` 排除这批纯文档全仓扫描——它们由
+# Required Check「Docs Consistency Check」的 docs-static（tests/docs 全量）与
+# docs-application-contracts（旧入口全量）继续守护，门禁强度不降。本文件自带的应用契约类
+# （TestLLMProviderCount / TestSingletonRegistryConsistency）不带该 marker，照常运行。
+# ---------------------------------------------------------------------------
+import test_consistency as _docs_consistency_module  # type: ignore[import-not-found]  # noqa: E402 - 依赖上方 sys.path 注入，pyright 不解析 tests/docs 运行时路径
+
+_FORWARDED_DOCS_CLASSES = [
+    obj
+    for obj in vars(_docs_consistency_module).values()
+    if isinstance(obj, type) and obj.__module__ == _docs_consistency_module.__name__
+]
+for _docs_class in _FORWARDED_DOCS_CLASSES:
+    _docs_class.pytestmark = pytest.mark.docs_pure
+del _FORWARDED_DOCS_CLASSES, _docs_consistency_module

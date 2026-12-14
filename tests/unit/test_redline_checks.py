@@ -9,6 +9,7 @@ import ast
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,21 @@ def _first_class_def(code: str) -> ast.ClassDef:
         if isinstance(node, ast.ClassDef):
             return node
     raise AssertionError("No ClassDef found in code")
+
+
+@pytest.fixture(scope="module")
+def full_repo_main() -> tuple[int, str]:
+    """对当前仓库只跑一次完整 ``main()``，返回 (退出码, stderr)。
+
+    P0-3：多条契约用例都断言「当前代码库 main() == 0」/「R24 warning 出现在 stderr」，
+    逐条重跑会把同一份全仓扫描算 N 遍。改用 module 作用域夹具复用同一结果，断言语义不变；
+    夹具只持有一次运行的只读结果，缓存本身由 check_redlines 的 ScanContext 限制在单次
+    ``main()`` 内并退出即释放，不构成跨用例共享状态（R7）。
+    """
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        exit_code = main()
+    return exit_code, stderr.getvalue()
 
 
 # ============================================================================
@@ -1556,13 +1572,11 @@ class TestR24IntegrationOnCurrentCodebase:
     登记一致，供首次达标评估（2026-12-31 前）对比误报率。
     """
 
-    def test_check_R24_emits_baseline_not_blocking(self):
+    def test_check_R24_emits_baseline_not_blocking(self, full_repo_main):
         """当前 strategies/ 基线：输出 R24 warning 且 main() 仍返回 0（报告模式不阻断）。"""
-        buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
-            assert main() == 0
-        out = buf.getvalue()
-        assert "R24" in out, (
+        exit_code, stderr = full_repo_main
+        assert exit_code == 0, "R24 报告模式不得阻断退出码"
+        assert "R24" in stderr, (
             "R24 报告模式应输出 warning 基线（strategies/ 存在快照维度引用 industry_sw_l2 / sw_industry）"
         )
 
@@ -1698,9 +1712,10 @@ class TestRedlineIntegrationOnCurrentCodebase:
         errors = check_R16_vm_init_singleton_construction()
         assert errors == [], "R16 (VM singleton construction) violations found:\n  " + "\n  ".join(errors)
 
-    def test_main_returns_zero(self):
+    def test_main_returns_zero(self, full_repo_main):
         """脚本 main() 在当前代码库状态下应返回 0（全部通过）。"""
-        assert main() == 0, "check_redlines.py main() should return 0 when all checks pass"
+        exit_code, _ = full_repo_main
+        assert exit_code == 0, "check_redlines.py main() should return 0 when all checks pass"
 
 
 # ============================================================================
@@ -1733,6 +1748,29 @@ class TestScanInputFailClosed:
         with pytest.raises(ScanInputError) as excinfo:
             _parse_module(bad)
         assert "UnicodeDecodeError" in str(excinfo.value)
+
+    def test_ast_cache_is_run_scoped_not_global(self, tmp_path):
+        """AST 缓存只活在单次扫描上下文内（P0-3 / R7）。
+
+        无上下文时 ``_parse_module`` 必须每次重新解析（保持纯函数语义）；进入
+        ``_scan_context()`` 后同一文件只解析一次；退出上下文后缓存必须释放——否则同一
+        进程里 monkeypatch ``ROOT`` 的用例会读到上一次扫描的 AST（R7 测试状态污染）。
+        """
+        import check_redlines as module
+
+        target = tmp_path / "sample.py"
+        target.write_text("X = 1\n", encoding="utf-8")
+        first = module._parse_module(target)
+        target.write_text("Y = 2\n", encoding="utf-8")
+        assert module._parse_module(target) is not first, "无扫描上下文时不得复用 AST（纯函数语义）"
+
+        with module._scan_context():
+            cached = module._parse_module(target)
+            assert module._parse_module(target) is cached, "扫描上下文内同一文件应只解析一次"
+
+        target.write_text("Z = 3\n", encoding="utf-8")
+        with module._scan_context():
+            assert module._parse_module(target) is not cached, "上下文退出后缓存必须释放（不得跨运行串味）"
 
     def test_main_returns_1_when_key_files_missing(self, tmp_path, monkeypatch):
         """关键文件（models.py / data_dictionary.py）缺失时 main 返回 1 且不打印 PASS。"""
@@ -1773,11 +1811,23 @@ class TestScanInputFailClosed:
             module.check_R22()
         assert "WATERMARK_KEY_PREFIXES" in str(excinfo.value)
 
-    def test_main_returns_1_when_watermark_prefixes_empty(self, monkeypatch):
-        """WATERMARK_KEY_PREFIXES 缺失/为空时 main 返回 1 且不打印 PASS。"""
+    def test_main_returns_1_when_watermark_prefixes_empty(self, tmp_path, monkeypatch):
+        """WATERMARK_KEY_PREFIXES 缺失/为空时 main 返回 1 且不打印 PASS。
+
+        用 tmp_path 最小仓库（仅 R12/R13/R22 必需输入）走真实解析路径，避免为验证
+        「空白名单必须失败关闭」而全仓扫描一遍（P0-3）。
+        """
         import check_redlines as module
 
-        monkeypatch.setattr(module, "_extract_watermark_key_prefixes", lambda _path: [])
+        data_dir = tmp_path / "data"
+        (data_dir / "persistence").mkdir(parents=True)
+        (data_dir / "persistence" / "models.py").write_text("", encoding="utf-8")
+        (data_dir / "data_dictionary.py").write_text("TABLE_DEFINITIONS = {}\n", encoding="utf-8")
+        (data_dir / "cache").mkdir()
+        (data_dir / "cache" / "cache_manager.py").write_text("", encoding="utf-8")
+        (data_dir / "constants.py").write_text("WATERMARK_KEY_PREFIXES = ()\n", encoding="utf-8")
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             assert module.main() == 1
@@ -1799,21 +1849,37 @@ class TestGBKEncodingCompatibility:
     纯 ASCII（如 [PASS]/[FAIL]），并在入口处 reconfigure sys.stdout 兜底。
     """
 
-    def test_no_unicode_error_under_gbk(self):
-        """PYTHONIOENCODING=gbk 下运行脚本，应无 UnicodeEncodeError 且退出码正确。"""
+    def test_no_unicode_error_under_gbk(self, tmp_path):
+        """PYTHONIOENCODING=gbk 下运行脚本，应无 UnicodeEncodeError 且退出码正确。
+
+        把入口脚本与其同目录依赖复制进 tmp_path 最小仓库（ROOT 由脚本位置推导），使
+        编码兜底验证不再对全仓做完整扫描（原用例单跑 40~60s，P0-3）；测的仍是真实
+        ``__main__`` 入口的 stdout/stderr reconfigure 行为。
+        """
+        scripts_dst = tmp_path / "scripts"
+        scripts_dst.mkdir()
+        for name in ("check_redlines.py", "prototype_business_redlines.py"):
+            shutil.copy2(ROOT / "scripts" / name, scripts_dst / name)
+        data_dir = tmp_path / "data"
+        (data_dir / "persistence").mkdir(parents=True)
+        (data_dir / "persistence" / "models.py").write_text("", encoding="utf-8")
+        (data_dir / "data_dictionary.py").write_text("TABLE_DEFINITIONS = {}\n", encoding="utf-8")
+        (data_dir / "cache").mkdir()
+        (data_dir / "cache" / "cache_manager.py").write_text("", encoding="utf-8")
+        (data_dir / "constants.py").write_text('WATERMARK_KEY_PREFIXES = ("checkpoint:",)\n', encoding="utf-8")
+
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "gbk"
         result = subprocess.run(
-            [sys.executable, str(ROOT / "scripts" / "check_redlines.py")],
+            [sys.executable, str(scripts_dst / "check_redlines.py")],
             capture_output=True,
             env=env,
-            cwd=ROOT,
-            # 超时只守护「脚本能跑完」，不是性能断言：全仓库 AST 扫描在 2 核 Windows
-            # runner 上已接近 60s，留足余量，避免把机器抖动误判为编码回归。
+            cwd=tmp_path,
+            # 最小仓库只含数个文件，超时仅守护「脚本能跑完」，不是性能断言。
             timeout=180,
             check=False,
         )
-        # 退出码符合检查结果（当前代码库应通过所有检查，退出码为 0）
+        # 退出码符合检查结果（最小仓库应通过所有检查，退出码为 0）
         assert result.returncode == 0, (
             f"expected exit 0, got {result.returncode}\nstdout: {result.stdout!r}\nstderr: {result.stderr!r}"
         )
@@ -2126,9 +2192,10 @@ class TestRNoBareFtColorsIntegration:
         errors = check_R_no_bare_ft_colors_in_ui()
         assert errors == [], "R_no_bare_ft_colors_in_ui violations:\n  " + "\n  ".join(errors)
 
-    def test_main_returns_zero_with_bare_color_check(self):
+    def test_main_returns_zero_with_bare_color_check(self, full_repo_main):
         """main() 包含 R_no_bare_ft_colors_in_ui 检查后仍应返回 0 (当前代码库合规)。"""
-        assert main() == 0
+        exit_code, _ = full_repo_main
+        assert exit_code == 0
 
 
 # ============================================================================
@@ -2272,9 +2339,10 @@ class TestRNoBareFontSizeIntegration:
         errors = check_R_no_bare_font_size_in_ui()
         assert errors == [], "R_no_bare_font_size_in_ui violations:\n  " + "\n  ".join(errors)
 
-    def test_main_returns_zero_with_font_size_check(self):
+    def test_main_returns_zero_with_font_size_check(self, full_repo_main):
         """main() 包含 R_no_bare_font_size_in_ui 检查后仍应返回 0 (当前代码库合规)。"""
-        assert main() == 0
+        exit_code, _ = full_repo_main
+        assert exit_code == 0
 
 
 # ============================================================================

@@ -45,6 +45,19 @@ def _reset_doc_view_cache():
     _load_doc_view_cached.cache_clear()
 
 
+@pytest.fixture(scope="module")
+def docs_consistency_main_exit_code() -> int:
+    """对当前仓库只跑一次 ``check_docs_consistency.main()``，返回其退出码。
+
+    P0-3：断言「当前文档状态 main() == 0」的用例不再各自全仓扫描一遍。本夹具定义在
+    真实实现模块（被 ``tests/unit/test_docs_consistency.py`` 转发收集时同样注册，故
+    旧入口也有同名夹具可用），一次运行内结果只读复用。
+    """
+    from check_docs_consistency import main
+
+    return main()
+
+
 README_PATH = ROOT / "README.md"
 SECURITY_PATH = ROOT / "SECURITY.md"
 CONTRIBUTING_PATH = ROOT / "CONTRIBUTING.md"
@@ -397,11 +410,11 @@ class TestDocsConsistencyScript:
         errors = check_precommit_hook_count()
         assert errors == [], "Hook count mismatch:\n  " + "\n  ".join(errors)
 
-    def test_main_returns_zero(self):
+    def test_main_returns_zero(self, docs_consistency_main_exit_code: int):
         """脚本 main() 在当前文档状态下应返回 0（全部通过）。"""
-        from check_docs_consistency import main
-
-        assert main() == 0, "check_docs_consistency.py main() should return 0 when all checks pass"
+        assert docs_consistency_main_exit_code == 0, (
+            "check_docs_consistency.py main() should return 0 when all checks pass"
+        )
 
     def test_main_returns_one_on_doc_errors(self, tmp_path, monkeypatch, capsys):
         """检测到治理错误时 main() 必须返回 1（CI 合并阻断依赖该退出码）。"""
@@ -2760,11 +2773,9 @@ class TestFletHubCompleteness:
         errors = check_flet_version_drift()
         assert errors == [], "check_flet_version_drift() should pass:\n  " + "\n  ".join(errors)
 
-    def test_main_returns_zero_with_flet_hub_check(self):
+    def test_main_returns_zero_with_flet_hub_check(self, docs_consistency_main_exit_code: int):
         """脚本 main() 包含 Flet 入口完整性检查后仍应返回 0（全部通过）。"""
-        from check_docs_consistency import main
-
-        assert main() == 0, (
+        assert docs_consistency_main_exit_code == 0, (
             "check_docs_consistency.py main() should return 0 when all checks pass (including Flet hub completeness)"
         )
 
