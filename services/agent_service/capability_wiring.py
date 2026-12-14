@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol
 
 from pydantic_ai.capabilities import (
@@ -35,7 +35,7 @@ from pydantic_ai.capabilities import (
 )
 from pydantic_ai.durable_exec.dbos import DBOSDurability
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import CompactionPart, ModelRequest, ToolCallPart
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
@@ -46,7 +46,6 @@ from pydantic_ai_harness.compaction import (
     InContextCompaction,
     PruneToolResults,
     ResetCompaction,
-    ResetNoticePart,
     SlidingWindowCompaction,
     TieredCompaction,
 )
@@ -91,7 +90,6 @@ __all__ = [
     "AGENT_TIMEZONE",
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
-    "MainTurnResetCompactionBridge",
     "ManualInContextCompaction",
     "ResearchBoundaryRunScope",
     "build_agent_resilience_capabilities",
@@ -681,74 +679,18 @@ class ManualInContextCompaction(InContextCompaction):
     因此本适配器同时声明两件事：
 
     - 原因门控：仅 ``manual`` 放行，其余原因返回 ``None`` 交给后续能力；
-    - 询问顺序：``wraps=[TieredCompaction]`` 保证手动压缩先问在上下文压缩。
+    - 询问顺序：``wraps=[TieredCompaction, ResetCompaction]`` 保证手动压缩先于
+      零模型压缩策略被询问。
     """
 
     def get_ordering(self) -> CapabilityOrdering:
-        return CapabilityOrdering(wraps=[TieredCompaction])
+        # 手动压缩先于零模型重置被询问（重置不看 token 数，会无条件换段）。
+        return CapabilityOrdering(wraps=[TieredCompaction, ResetCompaction])
 
     async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
         if request.reason != "manual":
             return None
         return await super().compact_history(ctx, request)
-
-
-@dataclass(kw_only=True)
-class MainTurnResetCompactionBridge(AbstractCapability[Any]):
-    """ADR-0019 主回合压缩分流（ERR-02）：自动压缩零模型重置，手动压缩交原生 ``InContextCompaction``。
-
-    ``compact_history`` 按能力序询问、首个非 ``None`` 结果生效，本桥因此必须排在
-    ``InContextCompaction`` 外层（:meth:`get_ordering`）：
-
-    - ``manual``（用户显式「整理上下文」，可带保留重点）：返回 ``None``，交给原生
-      ``InContextCompaction`` 以会话自身模型与热缓存前缀生成「摘要 + 逐字引用」，
-      不另建摘要模型、不脱离账本；
-    - 其余原因（``threshold`` / ``context_overflow`` / ``cache_expiry`` /
-      ``model_requested`` / ``model_switch``）：复用 ADR-0019 的 ``ResetCompaction``
-      语义（清空历史 + 指向同一 ``WorkLog`` 的公告），**零模型调用**；压后仍超窗由
-      ``ContextWindowGate`` 终审拒绝，不伪造已压缩。
-
-    框架契约要求 ``CompactionResult`` 携带自身 ``part`` 作为最新的压缩边界，故把
-    重置公告部件改写为 ``CompactionPart``；保留的用户轮次与尾部工具对原样保留。
-    无安全切点（未压缩）返回 ``None``，不伪造已压缩。
-    """
-
-    reset: ResetCompaction[Any]
-    id: str | None = "main_turn_reset_bridge"
-
-    def get_ordering(self) -> CapabilityOrdering:
-        # 先于 InContextCompaction 被询问：自动压缩不消耗模型调用，仅 manual 放行。
-        return CapabilityOrdering(wraps=[InContextCompaction])
-
-    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-        if request.reason == "manual":
-            return None
-        # 2.81.0：策略不再暴露 ``compact(messages, ctx)``，复用原生
-        # ``ResetCompaction.compact_history`` 的请求语义（含手工触发判定）。
-        reset_result = await self.reset.compact_history(ctx, request)
-        if reset_result is None:
-            return None
-        compacted = list(reset_result.messages)
-        notice_index = next(
-            (
-                index
-                for index, message in enumerate(compacted)
-                if isinstance(message, ModelRequest)
-                and any(isinstance(part, ResetNoticePart) for part in message.parts)
-            ),
-            None,
-        )
-        if notice_index is None:
-            return None
-        message = compacted[notice_index]
-        assert isinstance(message, ModelRequest)  # 由上面的筛选保证
-        notice = next(part for part in message.parts if isinstance(part, ResetNoticePart))
-        boundary = CompactionPart(content=str(notice.content))
-        messages = list(compacted)
-        messages[notice_index] = replace(
-            message, parts=[boundary if part is notice else part for part in message.parts]
-        )
-        return CompactionResult(messages=messages, part=boundary, handler="main_turn_reset")
 
 
 def _summarizing_fallback_chain(
@@ -795,11 +737,10 @@ def build_compaction_capabilities(
     列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
     ``mode`` 表达，避免两处内联装配漂移。
 
-    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定零模型重置桥，
-      2.81.0 起策略不再自行判定触发）+ ``MainTurnResetCompactionBridge``（自动压缩
-      零模型重置）+ ``ManualInContextCompaction``（仅手动压缩，会话自身模型 + 热缓存
-      前缀，ERR-02）+ ``TieredCompaction([ClearToolResults(), SlidingWindowCompaction(receipts=True),
-      ResetCompaction(work_log, keep_messages=2)])``——不挂摘要模型层，也不挂
+    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定零模型重置，
+      2.81.0 起策略不再自行判定触发）+ ``ManualInContextCompaction``（仅手动压缩，
+      会话自身模型 + 热缓存前缀，ERR-02）+ ``ResetCompaction(work_log,
+      keep_messages=2)``——自动压缩零模型重置，不挂摘要模型层，也不挂
       ``OverflowCompactionBridge``；
     - ``leaf``（C-3.1）：``CompactionThreshold``（阈值绑定四级链，decline 时允许其它
       能力兜底）+ ``TieredCompaction([DeduplicateFileReads,
@@ -818,27 +759,16 @@ def build_compaction_capabilities(
     if mode == "main_turn":
         if not isinstance(work_log, WorkLog):
             raise ValueError("main_turn compaction requires a WorkLog")
+        # ADR-0019：自动压缩零模型重置。2.81.0 起策略不再自行判定触发条件，
+        # 阈值由核心 ``CompactionThreshold`` 显式请求并硬绑定到重置策略；manual
+        # 走 ``ManualInContextCompaction``（unscoped 时按 ordering 先被询问）。
+        # 直接挂 ``ResetCompaction`` 而非 ``TieredCompaction``：重置不看当前 token
+        # 数，threshold 语义即「主回合换段并公告工作日志」，与 ADR-0019 一致。
         reset = ResetCompaction(work_log, keep_messages=2)
-        bridge = MainTurnResetCompactionBridge(reset=reset)
         return (
-            # 2.81.0：压缩策略不再自行判定触发条件，自动阈值改由核心
-            # ``CompactionThreshold`` 显式请求；此处把阈值硬绑定到本桥（零模型重置，
-            # ADR-0019），保证 threshold 只会走零模型路径，InContextCompaction 只在
-            # 用户手动压缩（unscoped）时被询问。
-            CompactionThreshold(tokens=target_tokens, capability=bridge, fallback=False),
-            # 自动压缩（threshold/context_overflow 等）零模型重置；仅 manual 放行给
-            # InContextCompaction，由 get_ordering 的 wraps 约束保证询问顺序。
-            bridge,
+            CompactionThreshold(tokens=target_tokens, capability=reset, fallback=False),
             ManualInContextCompaction(),
-            TieredCompaction(
-                [
-                    ClearToolResults(),
-                    SlidingWindowCompaction(receipts=True),
-                    # 只作为最后一级策略：TieredCompaction 直接调 compact()，不触发自身触发器。
-                    ResetCompaction(work_log, keep_messages=2),
-                ],
-                target_tokens=target_tokens,
-            ),
+            reset,
         )
 
     if mode == "leaf":

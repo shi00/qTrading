@@ -21,7 +21,6 @@ from core.model_management_types import ExecutionSnapshot
 from services.agent_service.capabilities import ResearchAdmissionGuard, evaluate_research_boundary
 from services.agent_service.capability_wiring import (
     BOUNDARY_HOST_WIRED,
-    MainTurnResetCompactionBridge,
     build_agent_resilience_capabilities,
     build_compaction_capabilities,
     build_leaf_boundary,
@@ -820,7 +819,7 @@ class TestBuildMainTurnCapabilities:
     """ADR-0019：窗口已知时工作日志 + 重置压缩最后一级；窗口未知不挂（R21）。"""
 
     def test_known_window_attaches_work_log_and_reset_tier(self) -> None:
-        from pydantic_ai_harness.compaction import ResetCompaction, TieredCompaction
+        from pydantic_ai_harness.compaction import ResetCompaction
         from pydantic_ai_harness.work_log import InMemoryWorkLogStore, WorkLog
 
         capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
@@ -834,19 +833,13 @@ class TestBuildMainTurnCapabilities:
         assert work_log.record_text is True
         assert work_log.record_thinking is False
 
-        tiered = next(item for item in capabilities if isinstance(item, TieredCompaction))
-        assert [type(tier).__name__ for tier in tiered.tiers] == [
-            "ClearToolResults",
-            "SlidingWindowCompaction",
-            "ResetCompaction",
-        ]
-        reset = tiered.tiers[-1]
-        assert isinstance(reset, ResetCompaction)
+        # 2.81.0：重置策略直接注册（阈值 scoped 到它），不再经桥/分层包装。
+        resets = [item for item in capabilities if isinstance(item, ResetCompaction)]
+        assert len(resets) == 1
+        reset = resets[0]
         # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
         assert reset.work_log is work_log
         assert reset.keep_messages == 2
-        # 仅作为 tier：不单独注册，避免要求自身触发器并造成双重触发。
-        assert not any(isinstance(item, ResetCompaction) for item in capabilities)
 
     def test_unknown_window_skips_work_log_and_reset(self) -> None:
         from pydantic_ai_harness.compaction import InContextCompaction, ResetCompaction, TieredCompaction
@@ -858,18 +851,21 @@ class TestBuildMainTurnCapabilities:
 
         assert not any(isinstance(item, WorkLog) for item in capabilities)
         assert not any(
-            isinstance(item, (TieredCompaction, ResetCompaction, InContextCompaction, MainTurnResetCompactionBridge))
-            for item in capabilities
+            isinstance(item, (TieredCompaction, ResetCompaction, InContextCompaction)) for item in capabilities
         )
 
     def test_known_window_attaches_compaction_dispatch(self) -> None:
-        from pydantic_ai_harness.compaction import InContextCompaction, TieredCompaction
+        from pydantic_ai.capabilities import CompactionThreshold
+        from pydantic_ai_harness.compaction import InContextCompaction, ResetCompaction
 
         capabilities = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
 
-        assert sum(isinstance(item, MainTurnResetCompactionBridge) for item in capabilities) == 1
+        # 2.81.0：阈值显式挂载并硬绑定零模型重置；手动压缩走 ManualInContextCompaction。
+        thresholds = [item for item in capabilities if isinstance(item, CompactionThreshold)]
+        assert len(thresholds) == 1
+        assert isinstance(thresholds[0].capability, ResetCompaction)
+        assert thresholds[0].fallback is False
         assert sum(isinstance(item, InContextCompaction) for item in capabilities) == 1
-        assert sum(isinstance(item, TieredCompaction) for item in capabilities) == 1
 
     def test_file_understanding_uses_bound_model(self) -> None:
         """ERR-11a：主回合能力栈按已绑定模型挂 FileUnderstanding（先建模型再建栈）。"""
@@ -923,7 +919,7 @@ class TestMainTurnCompactionDispatch:
         # 零模型调用：只有真实回答一次请求，压缩本身不产生模型请求。
         assert len(seen) == 1
         records = result.compactions
-        assert [record.handler for record in records] == ["main_turn_reset"]
+        assert [record.handler for record in records] == ["reset"]
         sent_parts = [part for message in seen[0] for part in getattr(message, "parts", ())]
         assert any(isinstance(part, CompactionPart) for part in sent_parts)
         # 系统提示保留在最前（框架契约：standing system prompt 必须在压缩边界之前）。
@@ -986,37 +982,23 @@ class TestBuildCompactionCapabilities:
         work_log = self._work_log()
         capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
 
-        # 2.81.0：显式阈值（绑定零模型重置桥）+ 自动压缩分流桥 + 仅手动压缩的
-        # 在上下文压缩 + 三级重置压缩。
+        # 2.81.0：显式阈值（硬绑定零模型重置）+ 仅手动压缩的在上下文压缩 +
+        # 直接注册的重置策略（桥与分层包装已退役）。
         assert [type(capability).__name__ for capability in capabilities] == [
             "CompactionThreshold",
-            "MainTurnResetCompactionBridge",
             "ManualInContextCompaction",
-            "TieredCompaction",
+            "ResetCompaction",
         ]
         threshold = capabilities[0]
         assert isinstance(threshold, CompactionThreshold)
         assert threshold.tokens == 1000
-        assert threshold.capability is capabilities[1]
+        assert threshold.capability is capabilities[2]
         assert threshold.fallback is False
-        bridge = capabilities[1]
-        assert isinstance(bridge, MainTurnResetCompactionBridge)
-        # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
-        assert bridge.reset.work_log is work_log
-        assert bridge.reset.keep_messages == 2
-        ordering = bridge.get_ordering()
-        assert InContextCompaction in ordering.wraps
-        manual = capabilities[2]
+        manual = capabilities[1]
         assert isinstance(manual, InContextCompaction)
-        tiered = capabilities[3]
-        assert isinstance(tiered, TieredCompaction)
-        assert [type(tier).__name__ for tier in tiered.tiers] == [
-            "ClearToolResults",
-            "SlidingWindowCompaction",
-            "ResetCompaction",
-        ]
-        reset = tiered.tiers[-1]
+        reset = capabilities[2]
         assert isinstance(reset, ResetCompaction)
+        # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
         assert reset.work_log is work_log
         assert reset.keep_messages == 2
 
@@ -1052,20 +1034,23 @@ class TestBuildCompactionCapabilities:
         assert names.index("ManualInContextCompaction") < names.index("OverflowCompactionBridge")
 
     def test_main_turn_matches_builder_stack(self) -> None:
-        from pydantic_ai_harness.compaction import TieredCompaction
+        from pydantic_ai.capabilities import CompactionThreshold
+        from pydantic_ai_harness.compaction import ResetCompaction
         from pydantic_ai_harness.work_log import WorkLog
 
         built = build_main_turn_capabilities(_snapshot(), scenario_id="agent_research", model=TestModel())
-        built_tiered = next(item for item in built if isinstance(item, TieredCompaction))
+        built_reset = next(item for item in built if isinstance(item, ResetCompaction))
         work_log = next(item for item in built if isinstance(item, WorkLog))
 
         factory_capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
-        factory_tiered = next(item for item in factory_capabilities if isinstance(item, TieredCompaction))
+        factory_reset = next(item for item in factory_capabilities if isinstance(item, ResetCompaction))
 
-        assert isinstance(factory_tiered, TieredCompaction)
-        assert [type(tier).__name__ for tier in factory_tiered.tiers] == [
-            type(tier).__name__ for tier in built_tiered.tiers
-        ]
+        # 装配点与工厂同源：重置策略参数一致，且阈值都 scoped 到该重置实例。
+        assert type(factory_reset) is type(built_reset)
+        assert factory_reset.keep_messages == built_reset.keep_messages
+        assert factory_reset.work_log is built_reset.work_log
+        factory_threshold = next(item for item in factory_capabilities if isinstance(item, CompactionThreshold))
+        assert factory_threshold.capability is factory_reset
 
     @pytest.mark.parametrize("bad", [True, False, 0, -1, 1.5, "10", None])
     def test_bad_target_tokens_rejected(self, bad: Any) -> None:
