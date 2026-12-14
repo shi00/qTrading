@@ -157,7 +157,8 @@ jobs:
       - name: Ruff Format Check
         run: ruff format --check .
 
-  # 静态门禁（自原 ci-checks 拆出）：pre-commit / 版本一致性 / pip-audit / pyright / 弱断言扫描。
+  # 静态门禁（自原 ci-checks 拆出）：pre-commit / 版本一致性 / pip-audit / pyright / 弱断言扫描，
+  # 以及流水线 SBOM 的单点生成（SBOM 与测试分片无关，见 job 内「SBOM 单点生成」注释）。
   # 这些步骤不依赖 PostgreSQL service，也与下方单测/集成测试无先后依赖，独立成 job 可并行，
   # 把 Linux 侧关键路径从「静态 + DB + 测试串行」压到最长分支。
   ci-checks-static:
@@ -273,6 +274,82 @@ jobs:
             --baseline-ref origin/main \
             --require-baseline-ref
 
+      # SBOM 单点生成（P1-2）：SBOM 描述的是同一棵 checkout 树，与单测分片无关。此前该步骤位于
+      # 4 分片 matrix job ci-checks 内，每个分片各跑一次 anchore/sbom-action（其默认
+      # upload-artifact 再各传一份）并各上传一份同名工件，一次 run 产出 8 份重复制品；
+      # 迁到本 job（matrix 只有 3.14 一个值、单实例）后一次 run 只产 1 份。
+      - name: Generate SBOM
+        id: sbom
+        if: always()
+        continue-on-error: true
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom-ci-checks.cdx.json
+          # 关闭 action 自带的工件上传（默认 true，工件名形如 <repo>-<job>-sbom，由 action 自行
+          # 拼接、无法与分片/保留期统一）：它与下方 "Upload SBOM artifact" 构成同一份 SBOM 的
+          # 双重上传，正是 P1-2 中 8 份制品的一半来源。名称与保留期统一由后者控制。
+          upload-artifact: false
+          # 禁用 release asset 上传：ci-checks-static job 仅持有 contents: read 权限，
+          # 默认 upload-release-assets: true 在 tag 推送时会尝试把 SBOM 附加到
+          # 对应 GitHub Release（需 contents: write），导致 "Resource not
+          # accessible by integration" 错误（run 30244639291/job/89908947183）。
+          # 发布产物的 SBOM 由 build-windows job 生成并经 release-windows job 上传。
+          upload-release-assets: false
+
+      # 兜底：GitHub Releases 下载端点（github.com/.../releases/download/...）返回 5xx
+      # 时官方 install.sh 取不到 syft，主步骤必然失败。此时改用 GitHub API 资产端点
+      # （api.github.com/repos/.../releases/assets/{id} + Accept: application/octet-stream）
+      # 下载，并用官方 checksums 校验后自行调用 syft，产出与主路径同名同格式的 SBOM。
+      # 兜底本身失败则 job 失败，不静默缺失产物。
+      # SYFT_VERSION 必须等于上方 anchore/sbom-action（# v0.24.4）运行时实际下载的 syft 版本
+      # v1.57.2（CI 日志的 syft 下载版本可见），否则兜底路径产出的 SBOM 与主路径版本不一致；
+      # 升级该 action 时须同步本值与 tests/unit/test_ci_sbom_single_generation.py 的
+      # ACTION_PIN_TO_SYFT 映射（漂移守卫，改漏即测试失败）。
+      - name: Generate SBOM (fallback via GitHub API asset download)
+        if: always() && steps.sbom.outcome == 'failure'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYFT_VERSION: v1.57.2
+        run: |
+          set -euo pipefail
+          base="repos/anchore/syft/releases"
+          asset_id() {
+            gh api "$base/tags/${SYFT_VERSION}" \
+              --jq ".assets[] | select(.name == \"$1\") | .id"
+          }
+          fetch_asset() {
+            local name="$1" dest="$2" id attempt
+            id="$(asset_id "$name")"
+            [ -n "$id" ] || { echo "::error::asset ${name} not found"; return 1; }
+            for attempt in 1 2 3; do
+              if gh api "$base/assets/${id}" -H "Accept: application/octet-stream" > "$dest"; then
+                return 0
+              fi
+              echo "download attempt ${attempt} failed, retrying..."
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+          workdir="$(mktemp -d)"
+          tarball="syft_${SYFT_VERSION#v}_linux_amd64.tar.gz"
+          fetch_asset "$tarball" "$workdir/$tarball"
+          fetch_asset "syft_${SYFT_VERSION#v}_checksums.txt" "$workdir/checksums.txt"
+          ( cd "$workdir" && grep " ${tarball}$" checksums.txt | sha256sum -c - )
+          tar -xzf "$workdir/$tarball" -C "$workdir" syft
+          chmod +x "$workdir/syft"
+          "$workdir/syft" dir:. --source-name "$GITHUB_REPOSITORY" -o cyclonedx-json=sbom-ci-checks.cdx.json
+
+      - name: Upload SBOM artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sbom-ci-checks-${{ matrix.python-version }}
+          path: sbom-ci-checks.cdx.json
+          retention-days: 7
+
   # DB 迁移门禁（自原 ci-checks 拆出）：只需要 PostgreSQL service，与静态检查、单测无依赖。
   ci-checks-db:
     name: DB Migration Checks (Linux)
@@ -359,7 +436,8 @@ jobs:
           TEST_DB_PASSWORD: ${{ env.CI_PG_PASSWORD }}
         run: python -m pytest tests/integration/test_orm_migration_consistency.py -v --tb=long
 
-  # 测试门禁（原 ci-checks 剩余部分）：Linux 单测（4 分片 matrix）+ SBOM。
+  # 测试门禁（原 ci-checks 剩余部分）：Linux 单测（4 分片 matrix）。SBOM 已迁至
+  # ci-checks-static 单点生成（P1-2：分片内生成会让同一棵树产出 4 份重复制品）。
   # 静态检查 / DB 迁移 / 集成测试 / embedded 测试 / 覆盖率汇总已分别拆到
   # ci-checks-static / ci-checks-db / ci-checks-integration / ci-checks-embedded / ci-coverage
   # 并行执行，Linux 侧关键路径由「静态 + DB + 测试串行」变为最长分支（见 docs/guides/ci-cd.md「CI Job 矩阵」）。
@@ -367,7 +445,7 @@ jobs:
     name: Unit Tests (Linux, Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
     needs: [lint-fast, changes]
     # 本 job 只跑 tests/unit/、不连接 PostgreSQL（拆分后实测 postgres service 容器全程零客户端
-    # 连接），也不读任何仓库 secret（junit / 覆盖率片段 / SBOM 均以只读 GITHUB_TOKEN 上传）。故：
+    # 连接），也不读任何仓库 secret（junit / 覆盖率片段均以只读 GITHUB_TOKEN 上传）。故：
     # - fork PR 与 Dependabot PR 同样执行：外部贡献 PR 不再丧失 Linux 单测反馈（平台限制只影响
     #   需要 secrets 的 job，见下方 ci-checks-integration / ci-checks-embedded / ci-checks-db / ci-coverage）；
     # - runs-on 可回归 ubuntu-latest：libxml2.so.2 约束只作用于 sidecar 下载的 PostgreSQL 二进制
@@ -495,70 +573,6 @@ jobs:
           path: cov/unit-${{ matrix.shard }}.data
           retention-days: 7
           if-no-files-found: error
-
-      - name: Generate SBOM
-        id: sbom
-        if: always()
-        continue-on-error: true
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
-        with:
-          path: .
-          format: cyclonedx-json
-          output-file: sbom-ci-checks.cdx.json
-          # 禁用 release asset 上传：ci-checks job 仅持有 contents: read 权限，
-          # 默认 upload-release-assets: true 在 tag 推送时会尝试把 SBOM 附加到
-          # 对应 GitHub Release（需 contents: write），导致 "Resource not
-          # accessible by integration" 错误（run 30244639291/job/89908947183）。
-          # 发布产物的 SBOM 由 build-windows job 生成并经 release-windows job 上传。
-          upload-release-assets: false
-
-      # 兜底：GitHub Releases 下载端点（github.com/.../releases/download/...）返回 5xx
-      # 时官方 install.sh 取不到 syft，主步骤必然失败。此时改用 GitHub API 资产端点
-      # （api.github.com/repos/.../releases/assets/{id} + Accept: application/octet-stream）
-      # 下载，并用官方 checksums 校验后自行调用 syft，产出与主路径同名同格式的 SBOM。
-      # 兜底本身失败则 job 失败，不静默缺失产物。SYFT_VERSION 须与上方 action 内置版本一致。
-      - name: Generate SBOM (fallback via GitHub API asset download)
-        if: always() && steps.sbom.outcome == 'failure'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SYFT_VERSION: v1.54.0
-        run: |
-          set -euo pipefail
-          base="repos/anchore/syft/releases"
-          asset_id() {
-            gh api "$base/tags/${SYFT_VERSION}" \
-              --jq ".assets[] | select(.name == \"$1\") | .id"
-          }
-          fetch_asset() {
-            local name="$1" dest="$2" id attempt
-            id="$(asset_id "$name")"
-            [ -n "$id" ] || { echo "::error::asset ${name} not found"; return 1; }
-            for attempt in 1 2 3; do
-              if gh api "$base/assets/${id}" -H "Accept: application/octet-stream" > "$dest"; then
-                return 0
-              fi
-              echo "download attempt ${attempt} failed, retrying..."
-              sleep $((attempt * 5))
-            done
-            return 1
-          }
-          workdir="$(mktemp -d)"
-          tarball="syft_${SYFT_VERSION#v}_linux_amd64.tar.gz"
-          fetch_asset "$tarball" "$workdir/$tarball"
-          fetch_asset "syft_${SYFT_VERSION#v}_checksums.txt" "$workdir/checksums.txt"
-          ( cd "$workdir" && grep " ${tarball}$" checksums.txt | sha256sum -c - )
-          tar -xzf "$workdir/$tarball" -C "$workdir" syft
-          chmod +x "$workdir/syft"
-          "$workdir/syft" dir:. --source-name "$GITHUB_REPOSITORY" -o cyclonedx-json=sbom-ci-checks.cdx.json
-
-      - name: Upload SBOM artifact
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: sbom-ci-checks-${{ matrix.python-version }}
-          path: sbom-ci-checks.cdx.json
-          retention-days: 7
 
   ci-checks-integration:
     name: Integration Tests (Linux, Python ${{ matrix.python-version }})
