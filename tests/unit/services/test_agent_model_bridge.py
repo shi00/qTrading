@@ -426,10 +426,63 @@ class TestBuildChatTurnRequest:
         history = [
             ModelRequest(parts=[SystemPromptPart(content="static sys"), UserPromptPart(content="hi")]),
         ]
-        params = _params(instruction_parts=[InstructionPart(content="动态预算 10")])
+        params = _params(
+            instruction_parts=[
+                InstructionPart(content="static role", dynamic=False),
+                InstructionPart(content="动态预算 10", dynamic=True),
+            ]
+        )
         request = build_chat_turn_request(history, _settings(), params, tool_schema_version="v1", model_call_id="mc-x")
-        assert request.instructions == ("static sys", "动态预算 10")
-        assert request.cache_static_instructions == ("static sys",)
+        assert request.instructions == ("static sys", "static role", "动态预算 10")
+        assert request.cache_static_instructions == ("static sys", "static role")
+
+    @pytest.mark.asyncio
+    async def test_cache_static_instructions_use_agent_instructions_parts(self):
+        """R2-01：生产 Agent 走 ``Agent(instructions=...)``——静态指令只在
+        ``instruction_parts``（``dynamic=False``），messages 内无 ``SystemPromptPart``；
+        快照必须取到静态 part，否则回落 system 文本哈希把动态 part 一起带入。
+        空文本 part 不入快照（``ChatTurnRequest.ensure_valid`` 拒绝空串）。
+        """
+        history = [ModelRequest(parts=[UserPromptPart(content="hi")])]
+        params = _params(
+            instruction_parts=[
+                InstructionPart(content="static role", dynamic=False),
+                InstructionPart(content="Remaining budget: $1.80", dynamic=True),
+                InstructionPart(content="", dynamic=False),
+            ]
+        )
+        request = build_chat_turn_request(history, _settings(), params, tool_schema_version="v1", model_call_id="mc-x")
+        assert request.cache_static_instructions == ("static role",)
+        assert "" not in request.cache_static_instructions
+
+    @pytest.mark.asyncio
+    async def test_prompt_cache_key_stable_across_turns_with_dynamic_budget(self):
+        """R2-01：两轮预算文本不同，经 ``_prompt_cache_key_for`` 产出的键必须完全相等。"""
+        from services.ai_service.litellm_client import _prompt_cache_key_for
+
+        history = [ModelRequest(parts=[UserPromptPart(content="hi")])]
+
+        def _key(budget_text: str) -> str:
+            params = _params(
+                instruction_parts=[
+                    InstructionPart(content="static role", dynamic=False),
+                    InstructionPart(content=budget_text, dynamic=True),
+                ]
+            )
+            request = build_chat_turn_request(
+                history, _settings(), params, tool_schema_version="v1", model_call_id="mc-x"
+            )
+            messages = [{"role": "system", "content": text} for text in request.instructions]
+            return _prompt_cache_key_for(
+                "agent_chat", messages, None, static_instructions=request.cache_static_instructions or None
+            )
+
+        first = _key("Remaining budget: $1.80")
+        second = _key("Remaining budget: $1.62")
+        assert first == second
+        # 静态前缀变化必须改变键（证明静态 part 真正参与，而非恒等空集）
+        changed_static = _prompt_cache_key_for("agent_chat", [], None, static_instructions=("another role",))
+        assert first != changed_static
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

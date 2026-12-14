@@ -652,11 +652,16 @@ def build_chat_turn_request(
     # Agent(instructions=...) 与动态部分保序）；无独立 instructions 字段（§6.3
     # SystemPromptPart/instructions 保序由 messages 内 SystemPromptPart +
     # instruction_parts 共同承载）
-    # ERR-05：静态部分先快照（能力动态 part 如 RemainingBudgetPart 逐轮变化，
-    # 不得进入提示缓存键）。
-    cache_static_instructions = tuple(instructions)
+    # ERR-05：静态部分先快照（能力动态 part 如剩余预算/当前日期逐轮变化，不得进入
+    # 提示缓存键）。判据取框架给出的 ``InstructionPart.dynamic``——静态
+    # ``Agent(instructions=...)`` 为 ``False``，函数/能力注入为 ``True``；空文本
+    # （append 块撤回）不入快照，``ChatTurnRequest.ensure_valid`` 拒绝空串。
+    static_instructions: list[str] = [text for text in instructions if text]
     for part in model_request_parameters.instruction_parts or []:
         instructions.append(part.content)
+        if not part.dynamic and part.content:
+            static_instructions.append(part.content)
+    cache_static_instructions = tuple(static_instructions)
 
     output_tools = tuple(
         _map_tool_spec(spec, output_tool=True, schema_version=tool_schema_version)
