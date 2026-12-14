@@ -25,7 +25,9 @@ job ``ci-meta-contract`` 执行（每次 PR / merge_group 稳定运行），覆�
    （``--check`` / ``--guard``）、单文件与差异覆盖率、弱断言扫描、pip-audit、pyright
    必须由对应 job 内的真实命令承载，同样拒绝 ``echo`` 替换、``|| true`` 吞错、
    ``if: false`` 关闭与 ``continue-on-error`` 软化；门禁脚本与其基线 / 白名单文件缺失
-   即失败。
+   即失败。回测金标准快照（检视 M5-6）以 ``exact`` 命令守护：``--check`` 不得被
+   ``--update``（覆写 expected 使门禁恒绿）替换，路径过滤 step 的条件也只能是
+   「相关路径命中」那一条。
 6. **补偿工作流门禁被绕过**（检视 M5-3）：``sidecar.yml`` 的 ``lint-test`` 必须真实执行
    失败注入场景正本校验（``scripts/check_failure_injection_coverage.py``），正常本与门禁
    依赖文件（``docs/governance/failure-injection-scenarios.yml`` / ``tests/failure_injection.rs``）
@@ -214,6 +216,26 @@ CI_CD_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
         required_files=(
             "scripts/check_coverage_ratchet.py",
             "coverage-baseline.json",
+        ),
+    ),
+    MetricGateJobContract(
+        job_id="golden-snapshot-guard",
+        gate_commands=(
+            GateCommand(
+                "python scripts/upgrade_golden_snapshot.py --check",
+                ("python", "scripts/upgrade_golden_snapshot.py", "--check"),
+                # exact：命令只能是 --check（--update 会覆写 expected，使漂移门禁恒绿）；
+                # 也防止 CI 侧改成别的入参 / 追加吞错后缀。
+                exact=True,
+                # 路径过滤是合法设计（不相关变更不装依赖），但只允许这一条判据：改成事件过滤
+                # 或常量假条件即等于在 PR 上跳过量化漂移门禁。
+                allowed_step_conditions=("steps.detect.outputs.relevant == 'true'",),
+            ),
+        ),
+        required_files=(
+            "scripts/upgrade_golden_snapshot.py",
+            "tests/fixtures/upgrade_golden/inputs/manifest.json",
+            "tests/fixtures/upgrade_golden/expected/summary.json",
         ),
     ),
 )

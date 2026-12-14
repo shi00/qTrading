@@ -343,6 +343,98 @@ jobs:
           path: sbom-ci-checks.cdx.json
           retention-days: 7
 
+  # 回测金标准快照门禁（检视 M5-6）：依赖升级或策略重构导致回测量化结果漂移时拦截。
+  # `--check` 从冻结的合成 inputs 重建 5 个策略场景 + 1 次回测，与 `tests/fixtures/upgrade_golden/expected`
+  # 逐项比对（全离线、确定性：不联网 / 不读库 / 不读 Keyring / 不读系统日期；实测约 9s）。
+  # 独立轻量 job 而非并入 ci-checks-static 的原因：① 比对结果与依赖版本强相关，独立 job 用与
+  # `--update` 生成 expected 时同一套锁定依赖复算，失败可独立归因（不被 matrix job 合并状态混淆）；
+  # ② 可做路径过滤：只有数值相关变更才装依赖并比对，其余代码类 PR 只做一次分类，不把这条
+  # 门禁挂到 CI 关键路径（ci-checks-static）上。
+  # 分类一律 fail-closed：非 PR 事件、fork PR、GitHub API 失败、触达 3000 文件分页上限
+  # 都按「相关」处理并真实执行比对，绝不以「未匹配路径」放行脚本本身可能报错的情形。
+  golden-snapshot-guard:
+    name: Golden Snapshot Guard (backtest drift)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      UV_CACHE_DIR: /tmp/uv-cache
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Classify golden snapshot relevance
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          set -euo pipefail
+          # 默认「相关」= 真实执行比对：任何判定失败都退化为跑全量比对，而不是静默跳过。
+          relevant=true
+          reason="非 PR 事件，按金标准快照相关变更处理（fail-closed）"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_FORK" != "true" ]; then
+            if files="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv')"; then
+              count="$(printf '%s\n' "$files" | awk 'NF {n++} END {print n + 0}')"
+              if [ "$count" -ge 3000 ]; then
+                reason="变更文件数 $count 触达 API 分页上限，按金标准快照相关变更处理（fail-closed）"
+              elif printf '%s\n' "$files" | grep -Eq 'strategies/|data/|services/|core/|utils/|scripts/upgrade_golden_snapshot\.py|tests/fixtures/upgrade_golden/|requirements[^/]*\.(txt|in)|pyproject\.toml|\.github/workflows/ci_cd\.yml'; then
+                reason="命中金标准快照相关路径"
+              else
+                relevant=false
+                reason="未命中相关路径（策略 / 数据 / 服务 / 核心 / 横切工具 / 金标准脚本与 fixture / 依赖清单 / 本 workflow）"
+              fi
+            else
+              reason="PR 文件列表获取失败，按金标准快照相关变更处理（fail-closed）"
+            fi
+          fi
+          echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
+          echo "- 金标准快照门禁 relevant=\`$relevant\`：$reason" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Setup Python
+        if: steps.detect.outputs.relevant == 'true'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Install uv
+        if: steps.detect.outputs.relevant == 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Cache uv build cache
+        if: steps.detect.outputs.relevant == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: /tmp/uv-cache
+          # 与 ci-checks-static 共用同一键（Python 版本 + requirements 哈希），命中即复用同一批
+          # wheel，避免为本 job 维护第二份缓存预算。
+          key: uv-linux-py3.14-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
+          restore-keys: |
+            uv-linux-py3.14-
+
+      - name: Install dependencies
+        if: steps.detect.outputs.relevant == 'true'
+        run: |
+          uv pip install --system -r requirements.txt
+          uv pip install --system -r requirements-optional.txt
+          uv pip install --system -r requirements-dev.txt
+
+      - name: Check backtest golden snapshot
+        # 命令必须保持 `--check`（`--update` 会覆写 expected 使门禁恒绿）：scripts/check_ci_meta_contract.py
+        # 以 exact 匹配守护本行，`|| true` / continue-on-error 同样被拦截（检视 M5-4 契约扩展）。
+        if: steps.detect.outputs.relevant == 'true'
+        run: python scripts/upgrade_golden_snapshot.py --check
+
   # DB 迁移门禁（自原 ci-checks 拆出）：只需要 PostgreSQL service，与静态检查、单测无依赖。
   ci-checks-db:
     name: DB Migration Checks (Linux)
@@ -3581,7 +3673,7 @@ jobs:
   # 本 job 用 needs.*.result 显式校验，只放行明确允许的跳过。
   ci-gate:
     name: CI Gate
-    needs: [changes, lint-fast, lint-fast-313, ci-checks, ci-checks-integration, ci-checks-embedded, ci-coverage, coverage-ratchet-guard, ci-checks-static, ci-checks-db, ci-checks-windows, e2e-tests-windows, embedded-tests, installer-smoke]
+    needs: [changes, lint-fast, lint-fast-313, ci-checks, ci-checks-integration, ci-checks-embedded, ci-coverage, coverage-ratchet-guard, ci-checks-static, golden-snapshot-guard, ci-checks-db, ci-checks-windows, e2e-tests-windows, embedded-tests, installer-smoke]
     # merge_group 一并覆盖：工作流已声明 merge_group 触发，若只在本 job 限定 pull_request，
     # 启用 merge queue 后 merge group commit 上不会产生 CI Gate，required check 将永久 Pending。
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
@@ -3605,6 +3697,7 @@ jobs:
           COVERAGE: ${{ needs.ci-coverage.result }}
           RATCHET: ${{ needs.coverage-ratchet-guard.result }}
           STATIC: ${{ needs.ci-checks-static.result }}
+          GOLDEN: ${{ needs.golden-snapshot-guard.result }}
           DB: ${{ needs.ci-checks-db.result }}
           WINDOWS: ${{ needs.ci-checks-windows.result }}
           E2E: ${{ needs.e2e-tests-windows.result }}
@@ -3647,6 +3740,8 @@ jobs:
             check_required "Coverage Gate (Linux)" "$COVERAGE" true
             check_required "Coverage Ratchet Guard" "$RATCHET" false
             check_required "Code Quality (Linux, static)" "$STATIC" true
+            # 金标准快照门禁按 changes.outputs.code 决定是否执行：非代码类 PR 按设计跳过。
+            check_required "Golden Snapshot Guard (backtest drift)" "$GOLDEN" true
             check_required "DB Migration Checks (Linux)" "$DB" true
             check_required "Code Quality & Unit Tests (Windows)" "$WINDOWS" true
             check_required "E2E Tests (Windows)" "$E2E" true
@@ -3671,6 +3766,9 @@ jobs:
             check_required "Coverage Ratchet Guard" "$RATCHET" false
             # 静态门禁同样不依赖 secrets（fork / dependabot PR 也执行），任何 PR 都必须真实通过。
             check_required "Code Quality (Linux, static)" "$STATIC" false
+            # 金标准快照门禁不依赖 secrets（fork / dependabot PR 同样执行），任何代码类 PR 都必须
+            # 真实通过；其内部路径过滤只在「判定为不相关」时跳过安装与比对，job 结果仍为 success。
+            check_required "Golden Snapshot Guard (backtest drift)" "$GOLDEN" false
             check_required "DB Migration Checks (Linux)" "$DB" "$secret_allow_skipped"
             check_required "Code Quality & Unit Tests (Windows)" "$WINDOWS" false
             check_required "E2E Tests (Windows)" "$E2E" false
