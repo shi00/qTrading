@@ -1697,11 +1697,12 @@ class TestResponseSchemaP13:
         mock_ac.assert_not_awaited()
 
     def test_business_schemas_convert_to_strict_json_schema(self, real_litellm):
-        """五个业务 schema 均可被 litellm 转为 strict json_schema（无 anyOf 数组陷阱）。"""
+        """六个业务 schema 均可被 litellm 转为 strict json_schema（无 anyOf 数组陷阱）。"""
         from litellm.llms.base_llm.base_utils import type_to_response_format_param
 
         from services.ai_service.news_classifier import (
             NewsBundledOutput,
+            NewsLegacyOutput,
             NewsSentimentOutput,
             NewsTopicOutput,
         )
@@ -1712,6 +1713,7 @@ class TestResponseSchemaP13:
             StockAnalysisOutput,
             NewsTopicOutput,
             NewsBundledOutput,
+            NewsLegacyOutput,
             NewsSentimentOutput,
             RiskOutput,
         ):
@@ -1720,6 +1722,13 @@ class TestResponseSchemaP13:
 
         stock_schema = type_to_response_format_param(StockAnalysisOutput)["json_schema"]["schema"]
         assert stock_schema["properties"]["uncertainty_factors"]["type"] == "array"
+
+        # R2-07：旧链默认 prompt 要求 emoji，strict 转换后该键必须可被模型返回
+        # （additionalProperties:false 下未声明键会被供应商侧拒绝）。
+        legacy_schema = type_to_response_format_param(NewsLegacyOutput)["json_schema"]["schema"]
+        assert legacy_schema["additionalProperties"] is False
+        assert "emoji" in legacy_schema["properties"]
+        assert "emoji" in legacy_schema["required"]
 
 
 class TestStrictClientPoolEviction:

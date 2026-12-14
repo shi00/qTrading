@@ -29,6 +29,7 @@ from services.ai_service.news_classifier import (
     NEWS_TEXT_MAX_LEN,
     NewsBundledOutput,
     NewsClassifier,
+    NewsLegacyOutput,
     NewsSentimentOutput,
     NewsTopicOutput,
     _validate_bundled_output,
@@ -37,6 +38,7 @@ from services.ai_service.news_classifier import (
 )
 from services.ai_service.scenario_executor import ScenarioOutput
 from services.news_subscription_service import _coerce_ai_category_code
+from utils.config_models import DEFAULT_NEWS_PROMPT
 
 pytestmark = pytest.mark.unit
 
@@ -1118,6 +1120,67 @@ async def test_dedicated_sentiment_shares_frozen_deadline(monkeypatch):
     assert sentiment_call.args[0].task_id == "sentiment"
     # 同一冻结绝对截止（单调时钟值，非各任务独立起算的超时秒数）
     assert sentiment_call.args[0].deadline == topic_call.args[0].deadline
+
+
+# ---------------------------------------------------------------------------
+# R2-07：旧链云端回退结构化输出契约（NewsLegacyOutput）
+# ---------------------------------------------------------------------------
+
+
+def _legacy_chat_side_effect(content: str):
+    """旧链 mock：local 不可用 → cloud 返回给定 JSON 字符串。"""
+
+    async def _chat(messages, **kwargs):
+        if kwargs.get("provider") == "local":
+            raise RuntimeError("local model not configured")
+        return json.loads(content)
+
+    return _chat
+
+
+async def test_legacy_default_prompt_cloud_fallback_carries_schema(monkeypatch):
+    """默认 prompt → 云端回退携带 NewsLegacyOutput（local 分支不携带）。"""
+    _patch_env(monkeypatch, None)
+    monkeypatch.setattr(
+        "services.ai_service.ConfigHandler.get_ai_news_prompt",
+        staticmethod(lambda: DEFAULT_NEWS_PROMPT),
+    )
+    classifier, svc = _service()
+    svc._chat_completion = AsyncMock(
+        side_effect=_legacy_chat_side_effect(
+            '{"category_L1": "finance", "category_L2": "macro_policy", "sentiment": "Positive", "emoji": "🏦"}'
+        )
+    )
+
+    result = await classifier.classify_news("央行宣布降准")
+
+    local_call, cloud_call = svc._chat_completion.await_args_list
+    assert "response_schema" not in local_call.kwargs
+    assert cloud_call.kwargs["provider"] == "cloud"
+    assert cloud_call.kwargs["purpose"] == "news"
+    assert cloud_call.kwargs["response_schema"] is NewsLegacyOutput
+    # emoji 不再被 strict schema 的 additionalProperties:false 挡掉
+    assert result["emoji"] == "🏦"
+
+
+async def test_legacy_custom_prompt_skips_schema(monkeypatch):
+    """自定义 ai_news_prompt → 不下发定制 schema（输出字段未知，保持存量 json_object）。"""
+    _patch_env(monkeypatch, None)  # get_ai_news_prompt 被 patch 为 "TOPIC_PROMPT"
+    classifier, svc = _service()
+    svc._chat_completion = AsyncMock(side_effect=_legacy_chat_side_effect('{"category_L1": "finance"}'))
+
+    await classifier.classify_news("央行宣布降准")
+
+    cloud_call = svc._chat_completion.await_args_list[-1]
+    assert cloud_call.kwargs["provider"] == "cloud"
+    assert cloud_call.kwargs["response_schema"] is None
+
+
+def test_legacy_schema_declares_emoji_but_bundled_does_not():
+    """陷阱锁定：默认 prompt 要求 emoji，NewsBundledOutput 无该键，旧链契约必须显式声明。"""
+    assert "emoji" not in NewsBundledOutput.model_fields
+    assert NewsLegacyOutput.model_fields["emoji"].default == "📰"
+    assert "emoji" in NewsLegacyOutput.model_json_schema()["properties"]
 
 
 # ---------------------------------------------------------------------------
