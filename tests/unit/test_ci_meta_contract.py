@@ -3,7 +3,9 @@
 ``tests/docs/test_consistency.py`` 的 workflow 合同此前只断言触发、job 名称、
 并发与权限；把 docs 验证 job 的 ``run`` 换成 ``echo`` 时 5 个用例仍全绿。本文件
 对 ``scripts/check_ci_meta_contract.py`` 做正例（真实仓库）+ 反例（临时副本上构造
-删除必需文件 / echo 替换 / 禁用 job / 吞失败 / 摘除自身接线）回证。
+删除必需文件 / echo 替换 / 禁用 job / 吞失败 / 摘除自身接线），并覆盖 M5-4 新增的
+``ci_cd.yml`` 核心指标门禁契约（命令被 echo 顶替、``|| true``、``if: false``、
+``continue-on-error: true`` 与 advisory 模式顶替）。
 """
 
 from __future__ import annotations
@@ -29,9 +31,20 @@ REQUIRED_FILES = (
     "tests/unit/test_docs_consistency.py",
     "tests/unit/test_docs_template_symbols.py",
     "tests/unit/test_docs_accessibility_baseline_api.py",
+    # ci_cd.yml 核心指标门禁（M5-4）依赖的脚本、基线与白名单。
+    "scripts/run_pip_audit.py",
+    ".security/audit-allowlist.yml",
+    "scripts/scan_weak_assertions.py",
+    "tests/weak_assertion_baseline.json",
+    "scripts/check_coverage_ratchet.py",
+    "scripts/check_per_file_coverage.py",
+    "scripts/check_diff_coverage.py",
+    "coverage-baseline.json",
+    "pyproject.toml",
 )
 
 Mutation = Callable[[Path, dict[str, Any], dict[str, Any]], None]
+CiCdMutation = Callable[[Path, dict[str, Any]], None]
 
 
 def _meta_module():
@@ -55,20 +68,27 @@ def _step_with_run(docs: dict[str, Any], job_id: str, marker: str) -> dict[str, 
     raise AssertionError(f"job `{job_id}` 中未找到含 `{marker}` 的 run 步骤")
 
 
-def _build_repo(tmp_path: Path, mutate: Mutation | None = None) -> Path:
+def _build_repo(tmp_path: Path, mutate: Mutation | None = None, ci_mutate: CiCdMutation | None = None) -> Path:
     """复制真实 workflow + 选择目标文件到临时仓库，可选施加单变因。"""
     root = tmp_path / "repo"
     wf_dir = root / ".github" / "workflows"
     wf_dir.mkdir(parents=True)
     docs_ci = _load_workflow("docs-ci.yml")
     aux_gate = _load_workflow("ci-aux-gate.yml")
+    ci_cd = _load_workflow("ci_cd.yml")
     for rel in REQUIRED_FILES:
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("", encoding="utf-8")
     if mutate is not None:
         mutate(root, docs_ci, aux_gate)
-    for name, data in (("docs-ci.yml", docs_ci), ("ci-aux-gate.yml", aux_gate)):
+    if ci_mutate is not None:
+        ci_mutate(root, ci_cd)
+    for name, data in (
+        ("docs-ci.yml", docs_ci),
+        ("ci-aux-gate.yml", aux_gate),
+        ("ci_cd.yml", ci_cd),
+    ):
         (wf_dir / name).write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return root
 
@@ -245,3 +265,100 @@ class TestNegativeMutations:
     def test_cli_exits_nonzero_on_mutation(self, tmp_path: Path) -> None:
         root = _build_repo(tmp_path, lambda repo, _docs, _gate: (repo / "tests/docs/pytest.ini").unlink())
         assert _meta_module().main(["--root", str(root)]) == 1
+
+
+def _step_by_exact_run(workflow: dict[str, Any], job_id: str, run_text: str) -> dict[str, Any]:
+    """返回 job 内 run 与给定文本完全一致的 step（精确门禁命令用）。"""
+    for step in workflow["jobs"][job_id]["steps"]:
+        if step.get("run") == run_text:
+            return step
+    raise AssertionError(f"job `{job_id}` 中未找到 run 为 `{run_text}` 的步骤")
+
+
+class TestMetricGateContracts:
+    """M5-4：``ci_cd.yml`` 核心指标门禁不得被静默弱化。"""
+
+    def test_echo_replacing_ratchet_gate_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_with_run(ci, "ci-coverage", "check_coverage_ratchet.py --check")["run"] = "echo skipped"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and "check_coverage_ratchet.py --check" in e for e in errors), errors
+
+    def test_echo_replacing_ratchet_guard_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_with_run(ci, "coverage-ratchet-guard", "--guard")["run"] = "echo skipped"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and "--guard" in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda step: step.__setitem__("if", "false"), "被 `if: false` 关闭"),
+            (lambda step: step.__setitem__("continue-on-error", "true"), "continue-on-error"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          || true"), "吞失败标记"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          set +e"), "吞失败标记"),
+        ],
+    )
+    def test_metric_gate_step_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            weaken(_step_with_run(ci, "ci-coverage", "check_coverage_ratchet.py --check"))
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(expected in e and "ci-coverage" in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda job: job.__setitem__("if", "false"), "被条件关闭"),
+            (lambda job: job.__setitem__("continue-on-error", "true"), "continue-on-error"),
+        ],
+    )
+    def test_metric_gate_job_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            weaken(ci["jobs"]["ci-coverage"])
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(expected in e and "ci-coverage" in e for e in errors), errors
+
+    def test_deleting_metric_gate_job_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            del ci["jobs"]["coverage-ratchet-guard"]
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("缺少核心指标门禁 job `coverage-ratchet-guard`" in e for e in errors), errors
+
+    def test_deleting_metric_gate_required_file_is_rejected(self, tmp_path: Path) -> None:
+        root = _build_repo(tmp_path, ci_mutate=lambda repo, _ci: (repo / "coverage-baseline.json").unlink())
+        errors = _meta_module().check_repo(root)
+        assert any("必需文件缺失" in e and "coverage-baseline.json" in e for e in errors), errors
+
+    def test_pip_install_pyright_does_not_satisfy_gate(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_by_exact_run(ci, "ci-checks-static", "pyright")["run"] = "pip install pyright"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令 `pyright`" in e for e in errors), errors
+
+    def test_per_file_coverage_report_mode_does_not_satisfy_gate(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            step = _step_by_exact_run(ci, "ci-coverage", "python scripts/check_per_file_coverage.py")
+            step["run"] = "python scripts/check_per_file_coverage.py --report"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and "check_per_file_coverage.py" in e for e in errors), errors
+
+    def test_event_filter_on_metric_gate_step_is_not_rejected(self, tmp_path: Path) -> None:
+        """门禁 step 的事件过滤是合法设计（如差异覆盖率只在 PR 事件跑），不得误报。"""
+
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_with_run(ci, "ci-coverage", "check_coverage_ratchet.py --check")["if"] = (
+                "github.event_name == 'pull_request'"
+            )
+
+        assert _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate)) == []
