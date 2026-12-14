@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "description": "R20/R21/R24 存量命中指纹冻结基线（M5-1）：指纹 = 规则|相对路径|命中形态|描述 的 SHA-256 前 16 位，行号不入指纹；只允许收缩，基线外新增命中即阻断。冻结仅表示「存量待整改」，不构成违规合法化。",
+  "updated_at": "2026-12-14T17:52:12Z",
+  "rules": {
+    "R20": {
+      "count": 0,
+      "entries": []
+    },
+    "R21": {
+      "count": 0,
+      "entries": []
+    },
+    "R24": {
+      "count": 5,
+      "entries": [
+        {
+          "fingerprint": "3108a65f3890fd6e",
+          "path": "strategies/ai_context/auxiliary.py",
+          "kind": "snapshot_field",
+          "detail": "引用当前快照行业维度 'sw_industry'（确认是否参与跨期历史区间计算；是则须带生效日期或标注「当期近似」）",
+          "count": 2
+        },
+        {
+          "fingerprint": "ad71925f25c9332e",
+          "path": "strategies/oversold_strategy.py",
+          "kind": "snapshot_field",
+          "detail": "引用当前快照行业维度 'industry_sw_l2'（确认是否参与跨期历史区间计算；是则须带生效日期或标注「当期近似」）",
+          "count": 3
+        }
+      ]
+    }
+  },
+  "history": [
+    {
+      "kind": "bootstrap",
+      "at": "2026-12-14T17:52:12Z",
+      "reason": "M5-1 首次引入 R20/R21/R24 存量指纹冻结基线"
+    }
+  ]
+}
