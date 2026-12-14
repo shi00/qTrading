@@ -374,6 +374,18 @@ RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION = (
     "不得补零、填充默认值或凭推算补齐。"
 )
 
+# 成品复检指令（2.81.0 ``RefineOutput(instructions=...)``，OPT-06a）：把「结论必须
+# 可复核」从软约定变成运行时回路——复核轮次允许模型用已有工具补证，但不得改写
+# 没有新证据支撑的结论。
+DEEP_REVIEW_REFINE_INSTRUCTIONS = (
+    "现在复核你刚给出的成品。逐项自检：① 每个结论是否都能对应到本次会话中已取得的"
+    "证据（工具结果 / 资料 / 数据），无证据支撑的判断必须删除或降级为「不确定」；"
+    "② 数值是否都带单位与时点（as_of），ts_code 与名称是否一一对应且未混淆；"
+    "③ 引用资料是否保留 source_id 等来源标识；④ 缺失或未知的数据是否明确标注「缺失」，"
+    "不得补零或凭推算补齐。需要补证时可用已注册工具再取数；若无新证据，保持原文事实"
+    "与口径不变，只修正自检发现的问题，不要重写风格。"
+)
+
 
 def _clean_rules(text: str | None) -> str:
     """Strip ``_UNIVERSAL_RULES`` and the trailing ``【输出格式】`` block from ``text``.

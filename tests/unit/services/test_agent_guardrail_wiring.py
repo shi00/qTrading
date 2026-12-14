@@ -17,6 +17,7 @@ from pydantic_ai_harness.guardrails import GuardrailResult, ToolCallInfo, ToolGu
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.refine_output import RefineOutput
 
+from core.prompt_base import DEEP_REVIEW_REFINE_INSTRUCTIONS
 from services.agent_service.guardrail_wiring import (
     build_artifact_scanner,
     build_deep_review,
@@ -161,6 +162,9 @@ class TestPermissionsAndDeepReview:
         assert len(capabilities) == 1
         assert isinstance(capabilities[0], RefineOutput)
         assert capabilities[0].rounds == 1
+        # OPT-06a：复核必须携带投研自检清单（证据/单位时点/来源/缺失不补零），
+        # 不允许退回 SDK 通用「改得更好」指令。
+        assert capabilities[0].instructions == DEEP_REVIEW_REFINE_INSTRUCTIONS
 
     def test_leaf_guardrails_default_is_argument_plus_output(self) -> None:
         capabilities = build_leaf_guardrails()

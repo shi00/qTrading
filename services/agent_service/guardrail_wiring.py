@@ -11,8 +11,8 @@
   构建，需调用方接线审批人后才能启用（请求审批而非静默拒绝，未接线不得挂载）；
 - **L3 确定性输出守卫**：:func:`build_output_guardrail` 在成果落库前移除不可见 /
   控制字符（保留换行、制表、回车），避免隐藏载荷随研究结果持久化；
-  :func:`build_deep_review` 仅在显式开启时挂 ``RefineOutput(rounds=1)``，且只适用
-  非流式运行。
+  :func:`build_deep_review` 仅在显式开启时挂 ``RefineOutput(rounds=1)``，且
+  ``Agent.run_stream()`` 结束的回合不复核（2.81.0 行为）。
 
 不在本模块：流式文本脱敏（仍由 ``DataSanitizer`` 逐增量负责）、研究边界与来源
 准入（见 :mod:`services.agent_service.capabilities`）。
@@ -29,6 +29,7 @@ from pydantic_ai_harness.guardrails import GuardrailResult, OutputGuardrail, Too
 from pydantic_ai_harness.permissions import Permissions
 from pydantic_ai_harness.refine_output import RefineOutput
 
+from core.prompt_base import DEEP_REVIEW_REFINE_INSTRUCTIONS
 from services.agent_service.leaf_output import LeafResearchReport
 
 __all__ = [
@@ -178,11 +179,16 @@ def build_output_guardrail() -> OutputGuardrail[Any]:
 
 
 def build_deep_review(enabled: bool) -> tuple[RefineOutput[Any], ...]:
-    """L3：非流式「深度复核」开关（显式开启才挂一轮复核）。"""
+    """L3：「深度复核」开关（显式开启才挂一轮复核）。
+
+    2.81.0（OPT-06a）：``Agent.run_stream()`` 结束的回合不被复核，``Agent.run()``
+    （含挂 ``event_stream_handler`` 的流式事件运行）仍会复核；复核指令使用投研
+    专用自检清单（证据可追溯 / 单位与时点 / 来源 / 缺失不补零）。
+    """
 
     if not enabled:
         return ()
-    return (RefineOutput(rounds=1),)
+    return (RefineOutput(rounds=1, instructions=DEEP_REVIEW_REFINE_INSTRUCTIONS),)
 
 
 def build_leaf_guardrails(*, deep_review: bool = False) -> tuple[Any, ...]:
