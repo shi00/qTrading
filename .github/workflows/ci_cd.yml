@@ -216,10 +216,11 @@ jobs:
           uv pip install --system -r requirements.txt
           uv pip install --system -r requirements-optional.txt
           uv pip install --system -r requirements-dev.txt
-          pip install pyright==1.1.414
+          # 走上方 UV_CACHE_DIR 缓存（与 requirements 同一键），版本号保持不变。
+          uv pip install --system pyright==1.1.414
 
       - name: Install pre-commit
-        run: pip install pre-commit
+        run: uv pip install --system pre-commit
 
       - name: Cache pre-commit
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -240,19 +241,25 @@ jobs:
         # 前者实测 74.5s（run 41202057746），后者 7.6s，与下方独立的全量 pyright /
         # weak assertions step 完全重复。此处跳过两个增量 hook，保留本地提交前的
         # 秒级反馈语义；CI 的全量校验由后续 step 承担，门禁强度不降低。
+        # ruff-check / ruff-format 同样跳过：前置 lint-fast（本 job 的 needs）已用
+        # 锁定版本对全仓执行 `ruff check .` + `ruff format --check .`，pre-commit 内
+        # 两个 hook 仅多出 `--fix` 写回能力（CI 无写回需求），判定口径一致。
+        # 版本一致性只保留 pre-commit 内的 verify-versions（--fix 命中不一致时退出 1），
+        # 不再另设重复的独立 step。
         env:
-          SKIP: pyright-changed,weak-assertion-changed
+          SKIP: pyright-changed,weak-assertion-changed,ruff-check,ruff-format
         run: pre-commit run --all-files
 
-      - name: Verify Version Consistency
-        run: python scripts/verify_versions.py
-
       - name: Security Audit (pip-audit)
+        # P1-5：多份锁定文件合并去重后单次审计（requirements*.txt 已由 uv pip compile
+        # 展开传递依赖，--no-deps 不缩小覆盖面）；--all-platforms 剥离平台 marker 并以
+        # --disable-pip 仅查询漏洞库，使 Linux Runner 也覆盖 Windows / macOS 专属依赖。
         run: |
           python scripts/run_pip_audit.py \
             --requirements requirements.txt requirements-optional.txt requirements-dev.txt \
             --allowlist .security/audit-allowlist.yml \
-            --sources pypi
+            --sources pypi \
+            --all-platforms
 
       - name: Pyright Type Check
         continue-on-error: false

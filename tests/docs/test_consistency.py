@@ -97,7 +97,7 @@ class TestVersionConsistency:
         with open(PACKAGE_JSON_PATH, encoding="utf-8") as f:
             pkg_ver = json.load(f)["devDependencies"]["pyright"]
         ci_content = _read(CI_WORKFLOW_PATH)
-        m = re.search(r"pip install pyright==(\S+)", ci_content)
+        m = re.search(r"pip install(?: --system)? pyright==(\S+)", ci_content)
         assert m, f"Could not find pyright version in {CI_WORKFLOW_PATH}"
         ci_ver = m.group(1)
         assert pkg_ver == ci_ver, f"package.json pyright '{pkg_ver}' != CI pyright '{ci_ver}'"
