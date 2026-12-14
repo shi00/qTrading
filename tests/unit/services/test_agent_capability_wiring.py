@@ -328,7 +328,8 @@ class TestBuildLeafRequestCapabilities:
             "TieredCompaction",
             "ClampOversizedMessages",
             "CompactOnRequest",
-            "InContextCompaction",
+            "CompactionThreshold",
+            "ManualInContextCompaction",
             "ContextWindowGate",
             "OverflowCompactionBridge",
         } <= set(names)
@@ -478,18 +479,25 @@ class TestBuildLeafRequestCapabilities:
         assert UsageLimitExceeded in tiered.tiers[-1].fallback_on
 
     def test_compact_on_request_uses_fallback_chain(self) -> None:
-        """C-3：模型主动请求压缩时同样经兜底链，摘要失败降级滑窗。"""
+        """C-3：模型主动请求压缩时同样经兜底链，摘要失败降级滑窗。
+
+        2.81.0 起 ``CompactOnRequest`` 不再持有压缩策略（构造位置参数已移除），
+        它只负责发出 ``model_requested`` 压缩请求；真正的压缩链仍是叶栈内唯一的
+        四级 ``TieredCompaction``（其末级为摘要→滑窗兜底）。
+        """
+        from pydantic_ai_harness.compaction import CompactOnRequest, TieredCompaction
         from pydantic_ai.models.test import TestModel
 
         capabilities = build_leaf_request_capabilities(
             _Dao(), snapshot=_snapshot(), scenario_id="agent_research", model=TestModel()
         )
-        on_request = cast(
-            Any, next(capability for capability in capabilities if type(capability).__name__ == "CompactOnRequest")
-        )
+        on_request = next(capability for capability in capabilities if type(capability).__name__ == "CompactOnRequest")
+        assert isinstance(on_request, CompactOnRequest)
+        assert not hasattr(on_request, "strategy")
 
-        assert type(on_request.strategy).__name__ == "FallbackCompaction"
-        assert [type(strategy).__name__ for strategy in on_request.strategy.fallback_chain] == [
+        tiered = next(capability for capability in capabilities if isinstance(capability, TieredCompaction))
+        fallback = tiered.tiers[-1]
+        assert [type(strategy).__name__ for strategy in fallback.fallback_chain] == [
             "SummarizingCompaction",
             "SlidingWindowCompaction",
         ]
@@ -972,26 +980,35 @@ class TestBuildCompactionCapabilities:
         }
 
     def test_main_turn_tiers_and_compaction_dispatch(self) -> None:
+        from pydantic_ai.capabilities import CompactionThreshold
         from pydantic_ai_harness.compaction import InContextCompaction, ResetCompaction, TieredCompaction
 
         work_log = self._work_log()
         capabilities = build_compaction_capabilities(mode="main_turn", target_tokens=1000, work_log=work_log)
 
-        # ERR-02：自动压缩分流桥 + 仅手动压缩的原生 InContextCompaction + 三级重置压缩。
+        # 2.81.0：显式阈值（绑定零模型重置桥）+ 自动压缩分流桥 + 仅手动压缩的
+        # 在上下文压缩 + 三级重置压缩。
         assert [type(capability).__name__ for capability in capabilities] == [
+            "CompactionThreshold",
             "MainTurnResetCompactionBridge",
-            "InContextCompaction",
+            "ManualInContextCompaction",
             "TieredCompaction",
         ]
-        bridge = capabilities[0]
+        threshold = capabilities[0]
+        assert isinstance(threshold, CompactionThreshold)
+        assert threshold.tokens == 1000
+        assert threshold.capability is capabilities[1]
+        assert threshold.fallback is False
+        bridge = capabilities[1]
         assert isinstance(bridge, MainTurnResetCompactionBridge)
         # 公告必须指向同一个已注册日志实例，否则会指向没人写入的日志。
         assert bridge.reset.work_log is work_log
         assert bridge.reset.keep_messages == 2
         ordering = bridge.get_ordering()
         assert InContextCompaction in ordering.wraps
-        assert isinstance(capabilities[1], InContextCompaction)
-        tiered = capabilities[2]
+        manual = capabilities[2]
+        assert isinstance(manual, InContextCompaction)
+        tiered = capabilities[3]
         assert isinstance(tiered, TieredCompaction)
         assert [type(tier).__name__ for tier in tiered.tiers] == [
             "ClearToolResults",
@@ -1026,12 +1043,13 @@ class TestBuildCompactionCapabilities:
         ]
         assert sum(isinstance(item, ClampOversizedMessages) for item in capabilities) == 1
         on_request = next(item for item in capabilities if isinstance(item, CompactOnRequest))
-        assert type(on_request.strategy).__name__ == "FallbackCompaction"
+        # 2.81.0：策略不再挂在 CompactOnRequest 上（触发与压缩已解耦）。
+        assert not hasattr(on_request, "strategy")
         assert sum(type(item).__name__ == "OverflowCompactionBridge" for item in capabilities) == 1
-        # ERR-02 叶侧复用：原生 InContextCompaction 先于兜底桥，context_overflow 由桥兜底。
+        # ERR-02 叶侧复用：手动在上下文压缩先于兜底桥，context_overflow 由桥兜底。
         names = [type(item).__name__ for item in capabilities]
-        assert names.count("InContextCompaction") == 1
-        assert names.index("InContextCompaction") < names.index("OverflowCompactionBridge")
+        assert names.count("ManualInContextCompaction") == 1
+        assert names.index("ManualInContextCompaction") < names.index("OverflowCompactionBridge")
 
     def test_main_turn_matches_builder_stack(self) -> None:
         from pydantic_ai_harness.compaction import TieredCompaction

@@ -28,6 +28,7 @@ from pydantic_ai.capabilities import (
     CapabilityOrdering,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     FileUnderstanding,
     PrepareTools,
     Thinking,
@@ -91,6 +92,7 @@ __all__ = [
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
     "MainTurnResetCompactionBridge",
+    "ManualInContextCompaction",
     "ResearchBoundaryRunScope",
     "build_agent_resilience_capabilities",
     "build_compaction_capabilities",
@@ -668,6 +670,30 @@ def _file_read_key(call: ToolCallPart) -> str | None:
 
 
 @dataclass(kw_only=True)
+class ManualInContextCompaction(InContextCompaction):
+    """仅在用户显式 ``manual`` 请求时做在上下文压缩（2.81.0 语义适配）。
+
+    2.81.0 起压缩策略不再自行判定触发条件：``InContextCompaction`` 不再带
+    ``automatic`` 开关，且只拒绝 ``context_overflow``；``TieredCompaction`` 也会
+    接受 ``manual``。若不显式约束，用户手动「整理上下文」会先撞上零模型的分层链，
+    丢失「会话自身模型 + 热缓存前缀」的原文摘要语义（ADR-0019 / ERR-02）。
+
+    因此本适配器同时声明两件事：
+
+    - 原因门控：仅 ``manual`` 放行，其余原因返回 ``None`` 交给后续能力；
+    - 询问顺序：``wraps=[TieredCompaction]`` 保证手动压缩先问在上下文压缩。
+    """
+
+    def get_ordering(self) -> CapabilityOrdering:
+        return CapabilityOrdering(wraps=[TieredCompaction])
+
+    async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
+        if request.reason != "manual":
+            return None
+        return await super().compact_history(ctx, request)
+
+
+@dataclass(kw_only=True)
 class MainTurnResetCompactionBridge(AbstractCapability[Any]):
     """ADR-0019 主回合压缩分流（ERR-02）：自动压缩零模型重置，手动压缩交原生 ``InContextCompaction``。
 
@@ -697,7 +723,12 @@ class MainTurnResetCompactionBridge(AbstractCapability[Any]):
     async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
         if request.reason == "manual":
             return None
-        compacted = await self.reset.compact(list(request.messages), ctx)
+        # 2.81.0：策略不再暴露 ``compact(messages, ctx)``，复用原生
+        # ``ResetCompaction.compact_history`` 的请求语义（含手工触发判定）。
+        reset_result = await self.reset.compact_history(ctx, request)
+        if reset_result is None:
+            return None
+        compacted = list(reset_result.messages)
         notice_index = next(
             (
                 index
@@ -764,15 +795,18 @@ def build_compaction_capabilities(
     列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
     ``mode`` 表达，避免两处内联装配漂移。
 
-    - ``main_turn``（ADR-0019）：``MainTurnResetCompactionBridge``（自动压缩零模型
-      重置）+ 原生 ``InContextCompaction``（仅手动压缩，会话自身模型 + 热缓存前缀，
-      ERR-02）+ ``TieredCompaction([ClearToolResults(), SlidingWindowCompaction(receipts=True),
+    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定零模型重置桥，
+      2.81.0 起策略不再自行判定触发）+ ``MainTurnResetCompactionBridge``（自动压缩
+      零模型重置）+ ``ManualInContextCompaction``（仅手动压缩，会话自身模型 + 热缓存
+      前缀，ERR-02）+ ``TieredCompaction([ClearToolResults(), SlidingWindowCompaction(receipts=True),
       ResetCompaction(work_log, keep_messages=2)])``——不挂摘要模型层，也不挂
       ``OverflowCompactionBridge``；
-    - ``leaf``（C-3.1）：``TieredCompaction([DeduplicateFileReads,
+    - ``leaf``（C-3.1）：``CompactionThreshold``（阈值绑定四级链，decline 时允许其它
+      能力兜底）+ ``TieredCompaction([DeduplicateFileReads,
       ClearToolResults, FallbackCompaction([SummarizingCompaction,
       SlidingWindowCompaction])])`` + ``ClampOversizedMessages`` +
-      ``CompactOnRequest``（同一兜底链）+ ``OverflowCompactionBridge``。
+      ``CompactOnRequest``（无参：模型主动请求，压缩由同一四级链承担）+
+      ``ManualInContextCompaction`` + ``OverflowCompactionBridge``。
 
     不猜窗口：``target_tokens`` 由调用方按已知窗口算好后传入；窗口未知时不得调用本
     函数（与两个 builder 的 fail-closed 前置一致，R21）。
@@ -785,11 +819,17 @@ def build_compaction_capabilities(
         if not isinstance(work_log, WorkLog):
             raise ValueError("main_turn compaction requires a WorkLog")
         reset = ResetCompaction(work_log, keep_messages=2)
+        bridge = MainTurnResetCompactionBridge(reset=reset)
         return (
+            # 2.81.0：压缩策略不再自行判定触发条件，自动阈值改由核心
+            # ``CompactionThreshold`` 显式请求；此处把阈值硬绑定到本桥（零模型重置，
+            # ADR-0019），保证 threshold 只会走零模型路径，InContextCompaction 只在
+            # 用户手动压缩（unscoped）时被询问。
+            CompactionThreshold(tokens=target_tokens, capability=bridge, fallback=False),
             # 自动压缩（threshold/context_overflow 等）零模型重置；仅 manual 放行给
             # InContextCompaction，由 get_ordering 的 wraps 约束保证询问顺序。
-            MainTurnResetCompactionBridge(reset=reset),
-            InContextCompaction(),
+            bridge,
+            ManualInContextCompaction(),
             TieredCompaction(
                 [
                     ClearToolResults(),
@@ -819,21 +859,26 @@ def build_compaction_capabilities(
                 summary_kwargs=kwargs,
             )
 
+        leaf_tiered = TieredCompaction(
+            [
+                DeduplicateFileReads(file_key=_file_read_key),
+                ClearToolResults(),
+                chain(),
+            ],
+            target_tokens=target_tokens,
+        )
         return (
-            TieredCompaction(
-                [
-                    DeduplicateFileReads(file_key=_file_read_key),
-                    ClearToolResults(),
-                    chain(),
-                ],
-                target_tokens=target_tokens,
-            ),
+            # 2.81.0：阈值必须显式挂载，否则压缩策略永不运行；绑定到四级链，
+            # 由它承接 threshold 自动压缩（decline 时允许其它能力兜底，保留
+            # 旧 OverflowCompactionBridge 的溢出语义）。
+            CompactionThreshold(tokens=target_tokens, capability=leaf_tiered, fallback=True),
+            leaf_tiered,
             ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
-            CompactOnRequest(chain()),
+            CompactOnRequest(),
             # ERR-05/ERR-02：manual/threshold 等自动原因优先用会话自身模型读热缓存前缀
             # 生成「摘要 + 逐字引用」；context_overflow 由 InContextCompaction 显式放行，
             # 落到末尾 OverflowCompactionBridge 的摘要兜底。
-            InContextCompaction(),
+            ManualInContextCompaction(),
             OverflowCompactionBridge(
                 keep_tokens=max(target_tokens // 8, 1),
                 keep_messages=summary_keep_messages,

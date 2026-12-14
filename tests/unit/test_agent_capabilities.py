@@ -134,7 +134,10 @@ def test_summarizing_compaction_freezes_parameters() -> None:
     assert capability.receipts is True
     assert capability.tool_return_max_chars is None
     assert capability.incremental is True
-    assert capability.preserve_first_user_message is True
+    # 2.81.0：触发条件已上交（CompactionThreshold / compact=），策略不再持有
+    # max_tokens / preserve_first_user_message；max_tokens 仅用于推导摘要输出上限。
+    assert not hasattr(capability, "max_tokens")
+    assert not hasattr(capability, "preserve_first_user_message")
     # 摘要输出上限：max_tokens // 4（100 → 25），并注入投研增量合并指令。
     assert capability.max_summary_tokens == 25
     assert capability.incremental_instruction == RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION
@@ -783,19 +786,27 @@ def test_bridge_rejects_non_positive_keep_tokens() -> None:
 
 
 @pytest.mark.asyncio
-async def test_bridge_without_cut_returns_none() -> None:
-    """单条请求消息无可切分历史：不伪造压缩（返回 ``None``）。"""
+async def test_bridge_without_cut_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    """单条请求消息无可切分历史：摘要策略返回 ``None`` 时桥不伪造压缩。"""
+
+    import services.agent_service.capabilities as capabilities
 
     bridge = OverflowCompactionBridge(keep_tokens=4)
     request = SimpleNamespace(messages=_messages(1, text="hi"))
+
+    async def _no_cut(*_args: Any, **_kwargs: Any) -> Any:
+        return None
+
+    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _no_cut)
 
     assert await bridge.compact_history(cast(Any, SimpleNamespace(model=TestModel())), cast(Any, request)) is None
 
 
 @pytest.mark.asyncio
-async def test_bridge_compacts_with_native_summary_result() -> None:
+async def test_bridge_compacts_with_native_summary_result(monkeypatch: pytest.MonkeyPatch) -> None:
     """有切点且摘要成功：产出原生 ``CompactionResult``（带摘要部件与稳定 handler）。"""
 
+    import services.agent_service.capabilities as capabilities
     from pydantic_ai.capabilities import CompactionResult
     from pydantic_ai.messages import CompactionPart
     from pydantic_ai.tools import RunContext
@@ -804,6 +815,13 @@ async def test_bridge_compacts_with_native_summary_result() -> None:
     bridge = OverflowCompactionBridge(keep_tokens=4, keep_messages=1)
     ctx = RunContext(deps=None, model=TestModel(), usage=RunUsage(), usage_limits=UsageLimits())
     request = SimpleNamespace(messages=_messages(10, text="history"))
+    part = CompactionPart(content="历史摘要")
+    compacted = [*_messages(2, text="history"), ModelRequest(parts=[part])]
+
+    async def _summarized(*_args: Any, **_kwargs: Any) -> Any:
+        return CompactionResult(messages=compacted, part=part, handler="summarizing")
+
+    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _summarized)
 
     result = await bridge.compact_history(cast(Any, ctx), cast(Any, request))
 
@@ -825,7 +843,7 @@ async def test_bridge_returns_none_when_summary_refused(monkeypatch: pytest.Monk
     async def _refuse(*_args: Any, **_kwargs: Any) -> Any:
         raise UnexpectedModelBehavior("summary too large")
 
-    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact", _refuse)
+    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _refuse)
 
     assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None
 
@@ -843,7 +861,7 @@ async def test_bridge_returns_none_when_usage_limit_exceeded(monkeypatch: pytest
     async def _exhausted(*_args: Any, **_kwargs: Any) -> Any:
         raise UsageLimitExceeded("request limit reached")
 
-    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact", _exhausted)
+    monkeypatch.setattr(capabilities.SummarizingCompaction, "compact_history", _exhausted)
 
     assert await bridge.compact_history(cast(Any, ctx), cast(Any, request)) is None
 

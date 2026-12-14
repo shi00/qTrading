@@ -363,8 +363,12 @@ def build_summarizing_compaction(
       ``DBOSDurability``，使摘要模型请求成为同一 workflow 的 DBOS step——崩溃
       重放读取已记录的摘要结果，不重复调用摘要模型（ADR-0022）；
     - ``tool_return_max_chars=None``：工具返回原文进入摘要，不静默截断；
-    - ``preserve_first_user_message``/``incremental`` 显式冻结（早纠正保留、
-      摘要增量化而非摘要的摘要）。
+    - ``incremental=True`` 显式冻结（摘要增量化而非摘要的摘要）；
+    - **触发权已上交**：2.81.0 起压缩策略不再自行判定「何时压缩」（``max_tokens`` /
+      ``preserve_first_user_message`` 已从 ``SummarizingCompaction`` 移除，传入即
+      ``TypeError``）。何时压缩由装配侧核心 ``CompactionThreshold`` 或
+      ``compact=`` / ``ctx.request_compaction()`` 决定；``max_tokens`` 参数在此仅作为
+      「摘要输出上限的推导预算」（``max_summary_tokens`` 缺省值），不再下发给策略。
 
     残余（依赖上层装配，未在此伪造）：① 来源键级谱系——历史部件当前不携带
     ``source_id``/``version`` 身份，摘要无法登记逐源来源，也无法在摘要层剔除
@@ -421,7 +425,6 @@ def build_summarizing_compaction(
         )
     return SummarizingCompaction(
         model=None,
-        max_tokens=max_tokens,
         max_summary_tokens=max_summary_tokens,
         keep_messages=keep_messages,
         summary_prompt=summary_prompt,
@@ -431,7 +434,6 @@ def build_summarizing_compaction(
         retries=0,
         tool_return_max_chars=None,
         receipts=True,
-        preserve_first_user_message=True,
         incremental=True,
     )
 
@@ -1234,7 +1236,9 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
             summarization_capabilities=self.summarization_capabilities,
         )
         try:
-            compacted = await strategy.compact(list(request.messages), ctx)
+            # 2.81.0：策略不再暴露 ``compact(messages, ctx)``，统一经 ``compact_history``
+            # 钩子（同一请求对象进、``CompactionResult`` 出）。
+            result = await strategy.compact_history(ctx, request)
         except (ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded, AgentServiceError) as exc:
             # 摘要请求超窗/不可估被守门拒绝（UnexpectedModelBehavior）、供应商拒发
             # （ModelAPIError）或预算已尽（UsageLimitExceeded，2.80.0 起摘要请求提前
@@ -1242,20 +1246,15 @@ class OverflowCompactionBridge(AbstractCapability[Any]):
             # 外发（fail-closed），不会带超窗载荷继续，也不把整叶炸毁。
             logger.warning("[OverflowCompactionBridge] summary unavailable, skip compaction: %s", exc)
             return None
-        if compacted == request.messages:
+        if result is None:
+            return None
+        compacted = list(result.messages)
+        if compacted == list(request.messages):
             return None
         if _has_orphan_tool_parts(compacted):
             # 切点拆散工具调用/返回配对：放弃本次压缩（宁可不压也不发供应商必拒的载荷）。
             return None
-        part = next(
-            (
-                part
-                for message in compacted
-                for part in getattr(message, "parts", ())
-                if isinstance(part, CompactionPart)
-            ),
-            None,
-        )
+        part = result.part
         if part is None:
             return None
         return CompactionResult(messages=compacted, part=part, handler="overflow_summarizing")

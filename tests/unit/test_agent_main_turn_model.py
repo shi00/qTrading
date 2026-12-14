@@ -624,8 +624,9 @@ _MAIN_TURN_CAPABILITY_NAMES: frozenset[str] = frozenset(
         "ToolGuardrail",
         "OutputGuardrail",
         "FileUnderstanding",
+        "CompactionThreshold",
         "MainTurnResetCompactionBridge",
-        "InContextCompaction",
+        "ManualInContextCompaction",
         "TieredCompaction",
         "ContextWindowGate",
     }
