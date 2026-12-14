@@ -42,6 +42,10 @@ requirements*.in @louis2sin
 .security/ @louis2sin
 .gitleaks.toml @louis2sin
 
+# Quality gates（自洽手改的基线/钩子配置须经 owner 人工评审）
+coverage-baseline.json @louis2sin
+.pre-commit-config.yaml @louis2sin
+
 # Documentation
 CLAUDE.md @louis2sin
 README.md @louis2sin

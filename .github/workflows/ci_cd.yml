@@ -863,6 +863,15 @@ jobs:
           while IFS= read -r f; do
             mv "$f" "fragments/.coverage.$(basename "$f" .data)"
           done < <(find fragments -type f -name '*.data')
+          # 分片完整性断言：unit 4 分片 + integration + embedded 共 6 份片段必须齐全。
+          # 缺任一份即 fail-closed（exit 2），否则残缺数据会被 combine 成「高覆盖率」静默放行。
+          EXPECTED_FRAGMENTS="unit-0 unit-1 unit-2 unit-3 integration embedded"
+          for name in $EXPECTED_FRAGMENTS; do
+            if [ ! -f "fragments/.coverage.$name" ]; then
+              echo "::error::缺少覆盖率片段 fragments/.coverage.$name（预期: $EXPECTED_FRAGMENTS）"
+              exit 2
+            fi
+          done
           coverage combine fragments
           coverage xml
           coverage json

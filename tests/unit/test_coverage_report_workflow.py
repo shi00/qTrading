@@ -6,6 +6,8 @@
   或人工消费到局部报告。
 - ``ci-coverage`` 必须按 ``coverage combine`` → ``coverage xml`` → ``coverage json`` →
   ``coverage report`` 的顺序产出唯一最终报告；``fail_under`` 只在合并后的数据上判定。
+- combine 前必须断言 unit 4 分片 + integration + embedded 共 6 份片段齐全，缺任一份即
+  fail-closed（残缺片段会被 combine 成「高覆盖率」静默放行）。
 - per-file / 分层 / diff / Codecov / artifact 等下游步骤必须位于 combine 之后，且消费
   同名 ``coverage.xml`` / ``coverage.json``。
 - ``pyproject.toml`` 的 ``[tool.coverage.report] fail_under`` 是静态阈值（数值允许调整，测试
@@ -21,6 +23,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -36,6 +39,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci_cd.yml"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 BASELINE_PATH = REPO_ROOT / "coverage-baseline.json"
+CODEOWNERS_PATH = REPO_ROOT / ".github" / "CODEOWNERS"
 
 GATE_JOB = "ci-coverage"
 GATE_COMBINE_STEP = "Combine coverage and generate reports"
@@ -203,6 +207,32 @@ def test_gate_combines_then_reports(workflow: dict[str, Any]) -> None:
     _assert_combine_order(tokens)
 
 
+def _expected_fragments(workflow: dict[str, Any]) -> list[str]:
+    """采集 job 实际产出的片段名（单源：unit 按 matrix shard 展开 + integration + embedded）。"""
+    shards = workflow["jobs"]["ci-checks"]["strategy"]["matrix"]["shard"]
+    return [f"unit-{shard}" for shard in shards] + ["integration", "embedded"]
+
+
+def _assert_fragment_completeness_guard(workflow: dict[str, Any]) -> None:
+    """combine 前必须逐个断言预期片段存在，缺任一份 fail-closed（exit 2）。"""
+    run = _step(_steps(workflow, GATE_JOB), GATE_COMBINE_STEP)["run"]
+    declared = re.search(r'^EXPECTED_FRAGMENTS="([^"]+)"$', run, re.MULTILINE)
+    assert declared is not None, "combine 步骤必须声明 EXPECTED_FRAGMENTS 片段清单"
+    fragments = declared.group(1).split()
+    assert fragments == _expected_fragments(workflow), (
+        f"EXPECTED_FRAGMENTS 必须与采集 job 的片段一一对应，实际: {fragments}"
+    )
+    assert 'if [ ! -f "fragments/.coverage.$name" ]' in run, "必须逐个断言片段文件存在"
+    assert "exit 2" in run, "缺口段必须 fail-closed（exit 2），不得继续 combine"
+    assert run.index("EXPECTED_FRAGMENTS=") < run.index("coverage combine fragments"), (
+        "片段完整性断言必须早于 coverage combine"
+    )
+
+
+def test_gate_combine_step_asserts_all_fragments(workflow: dict[str, Any]) -> None:
+    _assert_fragment_completeness_guard(workflow)
+
+
 def test_gate_combine_step_precedes_all_downstream_consumers(workflow: dict[str, Any]) -> None:
     steps = _steps(workflow, GATE_JOB)
     combine_index = _step_index(steps, GATE_COMBINE_STEP)
@@ -284,6 +314,22 @@ def test_mutation_local_report_in_collector_is_detected(workflow: dict[str, Any]
     step["run"] = step["run"].replace("--cov-report=", "--cov-report=xml")
     with pytest.raises(AssertionError, match="cov-report"):
         _assert_collector("ci-checks", steps, "Run Unit Tests", COLLECTORS["ci-checks"][1])
+
+
+def test_mutation_missing_fragment_in_expected_list_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    step = _step(_steps(mutated, GATE_JOB), GATE_COMBINE_STEP)
+    step["run"] = step["run"].replace(" integration embedded", " integration")
+    with pytest.raises(AssertionError, match="EXPECTED_FRAGMENTS"):
+        _assert_fragment_completeness_guard(mutated)
+
+
+def test_mutation_fragment_guard_fail_open_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    step = _step(_steps(mutated, GATE_JOB), GATE_COMBINE_STEP)
+    step["run"] = step["run"].replace("exit 2", "true")
+    with pytest.raises(AssertionError, match="fail-closed"):
+        _assert_fragment_completeness_guard(mutated)
 
 
 def test_mutation_gate_threshold_override_is_detected(workflow: dict[str, Any]) -> None:
@@ -446,6 +492,21 @@ def test_baseline_watermark_not_below_absolute_floor() -> None:
     fail_under = pyproject["tool"]["coverage"]["report"]["fail_under"]
     assert max(baseline["overall_bp"], baseline["watermark_bp"]) >= round(fail_under * 100), (
         "棘轮水位不得低于 fail_under 绝对下限"
+    )
+
+
+@pytest.mark.parametrize("path", ["coverage-baseline.json", ".pre-commit-config.yaml"])
+def test_quality_gate_files_are_code_owned(path: str) -> None:
+    """自洽可伪造的基线 / 钩子配置必须登记 CODEOWNERS owner（机器守卫之外的唯一兜底）。"""
+    entries: dict[str, list[str]] = {}
+    for line in CODEOWNERS_PATH.read_text(encoding="utf-8").splitlines():
+        tokens = line.split()
+        if not tokens or tokens[0].startswith("#"):
+            continue
+        entries[tokens[0]] = tokens[1:]
+    owners = entries.get(path, [])
+    assert owners and all(owner.startswith("@") for owner in owners), (
+        f"CODEOWNERS 未覆盖 {path}（手改须经 owner 评审），实际: {owners}"
     )
 
 
