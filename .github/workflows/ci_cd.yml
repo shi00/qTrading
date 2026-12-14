@@ -422,7 +422,7 @@ jobs:
           TEST_DB_PORT: "5432"
           TEST_DB_USER: postgres
           TEST_DB_PASSWORD: ${{ env.CI_PG_PASSWORD }}
-        run: python -m pytest tests/integration/test_orm_migration_consistency.py -v --tb=long
+        run: python -m pytest tests/integration/test_orm_migration_consistency.py -q --tb=long
 
   # 测试门禁（原 ci-checks 剩余部分）：Linux 单测（4 分片 matrix）。SBOM 已迁至
   # ci-checks-static 单点生成（P1-2：分片内生成会让同一棵树产出 4 份重复制品）。
@@ -515,8 +515,10 @@ jobs:
           # -m "not docs_pure"：纯文档用例（tests/docs 及 tests/unit 旧入口转发）已由 Required Check
           # 「Docs Consistency Check」的 docs-static / docs-application-contracts 全量执行；此处排除，
           # 避免同一批全仓文档扫描在每次 PR 上重复（P0-3）。不带该 marker 的应用契约用例照常运行。
+          # -q 而非 -v（P2-3）：每个分片约 7k 条用例，-v 的 PASSED 行即单文件 8.72 MB 日志；
+          # 完整用例清单由 --junitxml 工件承载，失败定位仍由 --tb=short 保证。
           mkdir -p cov
-          python -m pytest tests/unit/ -v --tb=short \
+          python -m pytest tests/unit/ -q --tb=short \
             -m "not docs_pure" \
             --deselect tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset \
             --cov --cov-report= --cov-fail-under=0 --junitxml=junit-unit-${{ matrix.shard }}.xml
@@ -638,7 +640,7 @@ jobs:
           # --capture=no ensures faulthandler.dump_traceback() output reaches GitHub Actions logs.
           python -m pytest tests/integration/ -m "not embedded_real" -n auto --max-worker-restart=0 \
             --timeout=120 --timeout-method=thread \
-            -v --tb=long --capture=no \
+            -q --tb=long --capture=no \
             --cov --cov-report= --cov-fail-under=0 --junitxml=junit-integration.xml
 
       - name: Sanitize test reports
@@ -1330,7 +1332,7 @@ jobs:
           python -m pytest ${{ matrix.paths }} \
             -o addopts="" \
             -p no:xdist -p no:randomly \
-            -v --tb=long --junitxml=junit-e2e.xml \
+            -q --tb=long --junitxml=junit-e2e.xml \
             --timeout=600 --timeout-method=thread \
             --durations=30 --durations-min=1.0 \
             -o log_cli=true --log-cli-level=INFO --capture=no
@@ -1466,7 +1468,8 @@ jobs:
           # -m "not docs_pure"：纯文档用例（tests/docs 及 tests/unit 旧入口转发）由 Required Check
           # 「Docs Consistency Check」全量执行；此处排除，消除每次 PR 的重复全仓文档扫描（P0-3）。
           # junit 文件名含 shard：两个分片并行写同名文件会互相覆盖（同 Linux ci-checks）。
-          python -m pytest tests/unit/ -v --tb=short \
+          # -q 而非 -v（P2-3）：完整用例清单由 --junitxml 工件承载，失败定位仍由 --tb=short 保证。
+          python -m pytest tests/unit/ -q --tb=short \
             -m "not docs_pure" \
             --deselect tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset \
             --junitxml=junit-unit-${{ matrix.shard }}.xml
@@ -1650,7 +1653,7 @@ jobs:
             tests/integration/test_embedded_pg_migration_regression.py \
             tests/integration/test_embedded_pg_dao_rw.py \
             tests/integration/test_embedded_pg_bootstrap.py \
-            -v --tb=short -n 1 -p no:randomly --timeout=600 --timeout-method=thread
+            -q --tb=short -n 1 -p no:randomly --timeout=600 --timeout-method=thread
 
       - name: Get Playwright Version (Linux only, for E2E)
         if: matrix.os == 'linux'
@@ -1691,7 +1694,7 @@ jobs:
           python -m pytest \
             -o addopts="" -p no:xdist -p no:randomly \
             tests/e2e/test_onboarding_embedded_real.py \
-            -v --tb=short --timeout=600 --timeout-method=thread
+            -q --tb=short --timeout=600 --timeout-method=thread
 
       - name: Run E2E smoke subset (Linux only, review07 G16)
         # review07 G16 平台盲区补充：Linux PR 此前仅跑 1 个 E2E 文件，44 个用例主路径
@@ -1716,7 +1719,7 @@ jobs:
             tests/e2e/test_home_flow.py::test_home_view_loads \
             tests/e2e/test_screener_anchor_smoke.py::test_screener_anchor_dom_present \
             tests/e2e/test_screener_anchor_smoke.py::test_screener_anchor_click_strategy_dropdown_opens \
-            -v --tb=short --timeout=600 --timeout-method=thread
+            -q --tb=short --timeout=600 --timeout-method=thread
 
       # R9: 上传前脱敏可能含 DB 连接串（含密码）的文本工件。D18-R03 修复此 job
       # 此前直传日志的缺口；matrix 同时含 ubuntu/windows，故用两平台均可用的 bash
@@ -1983,7 +1986,7 @@ jobs:
           # -n 1: 串行运行避免 PostgreSQL 连接竞争（同 e2e-tests-windows 策略）
           python -m pytest ${{ matrix.test_targets }} \
             --run-windows-skip \
-            -n 1 -v --tb=long --junitxml=junit-skip-revalidation-${{ matrix.group }}.xml
+            -n 1 -q --tb=long --junitxml=junit-skip-revalidation-${{ matrix.group }}.xml
 
       # R9: 上传前脱敏所有文本工件（日志/junit/e2e-artifacts 文本）；目录递归由脚本
       # 处理，e2e-artifacts 内的 PNG/zip 等二进制按扩展名白名单跳过。
@@ -2131,7 +2134,7 @@ jobs:
         run: |
           mkdir -p D:/tmp
           python -m pytest tests/e2e/test_sidecar_real_smoke.py \
-            -v --tb=long --timeout=600 --timeout-method=thread \
+            -q --tb=long --timeout=600 --timeout-method=thread \
             --junitxml=junit-sidecar-smoke.xml
 
       - name: Collect sidecar logs

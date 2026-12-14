@@ -111,7 +111,7 @@ jobs:
         timeout-minutes: 8
         # pyproject addopts 带 --timeout=300（per-test 上限），而本 step 内含 3 次串行重跑，
         # 合计可能超过 300s，故显式关闭 per-test timeout，由 step 级 timeout-minutes 兜底。
-        run: python -m pytest tests/unit/test_pollution_detection.py -v --tb=short --timeout=0
+        run: python -m pytest tests/unit/test_pollution_detection.py -q --tb=short --timeout=0
 
       - name: Detect flaky tests (advisory)
         # job 级 continue-on-error 只改 job 结论、不改变 step 顺序；用 always()
