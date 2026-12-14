@@ -10,6 +10,8 @@ name: Nightly Flaky Detection
 # 1) 定时任务只跑 flaky 检测，不再重复 PR 门禁；
 # 2) 独立并发组，不与 push main 的整条 CI 共享队列（消除队头阻塞）；
 # 3) 检测结果归到独立 workflow，「无 flaky / 检出 flaky / 无效轮次」三种终态一眼可辨。
+# 4) 检出 flaky（退出码 1）或数据不全（退出码 2）时按稳定标题自动建单/追加评论（检视 M5-5），
+#    advisory 失败不再石沉大海；建单通道与结论解耦，不改变纳入判定的语义。
 # ci_cd.yml 的聚合门禁 `CI Gate` 的 needs 从不包含本 workflow 的任何 job，required check
 # 名称与判定语义均不受影响；本 workflow 不挂 pull_request / merge_group，不会产生任何
 # required check，也不会阻塞合并。
@@ -20,7 +22,8 @@ on:
     - cron: '0 2 * * *'
   workflow_dispatch:
     # 手动复跑与 schedule 等价：完整 10 轮（5 分片 × 每片 2 轮）。
-    # 本 workflow 权限仅 contents: read、不写任何外部状态，故任意 ref 触发均安全；
+    # 本 workflow 顶层权限仅 contents: read；唯一的写权限是汇总 job 级的 issues: write
+    # （检出 flaky 后自动建单/追加评论），不写仓库内容、不推分支，故任意 ref 触发均安全；
     # 与 cuda-wheel-warmup.yml 不同，此处无需 `github.ref == 'refs/heads/main'` 守卫
     # （那个守卫针对的是 job 级 contents: write 的写入风险）。
 
@@ -146,8 +149,15 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    # 本 job 唯一需要写权限的步骤是「检出 flaky 后自动建单/追加评论」，故只在 job 级声明
+    # issues: write（workflow 顶层仍为 contents: read，写权限不外溢到任何其他 job）。
+    # 本 workflow 无 pull_request / merge_group 触发（仅 schedule + workflow_dispatch），
+    # 不会出现「fork PR 只读 token 导致建单必失败」的场景；workflow_dispatch 只能对
+    # 本仓库 ref 派发，写权限面仅限本仓 issues。
     permissions:
       contents: read
+      issues: write
+    # 保持 advisory：检测结论与建单动作都不改变 workflow 终态（不进入 CI Gate 的 needs）。
     continue-on-error: true
 
     steps:
@@ -166,7 +176,187 @@ jobs:
           path: flaky-runs
           merge-multiple: true
 
+      # 退出码就是判定结论（0=无 flaky / 1=检出 flaky / 2=数据不全），此处把退出码原样
+      # 转成 step output 供下游建单步骤消费，同时**保留**非 0 退出（检测步骤仍然失败，
+      # advisory 由 job 级 continue-on-error 承载），不因新增输出而软化判定语义。
+      # --summary-file 落结构化摘要（只有 nodeid 与失败轮次，不含原始断言输出 / 日志，R9）。
       - name: Compare shard reports (advisory)
+        id: compare
         # 矩阵腿数 × 每腿轮数必须等于 --runs（当前 5 × 2 = 10）；调整分片时两处同步修改，
         # 不一致会让汇总因缺 run_<n>.json 退出 2（fail-closed，不会误报无 flaky）。
-        run: python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs
+        run: |
+          set +e
+          python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs \
+            --summary-file flaky-summary.json
+          rc=$?
+          echo "exit_code=$rc" >> "$GITHUB_OUTPUT"
+          exit "$rc"
+
+      # 失败可见性（检视 M5-5）：拆分到独立 workflow 后本 job 全挂 continue-on-error，
+      # advisory 失败原本没有任何告警通道。此处按 detect_flaky 退出码自动建单/追加：
+      # - 退出码 1（检出 flaky）与 2（数据不全）分别对应两个稳定标题，处置动作不同故不合并；
+      #   0 与「拿不到退出码」（脚本崩溃，检测步骤本身已红）都不建单；
+      # - 去重键 = 稳定标题（无日期 / run id / 用例名），命中 open Issue 追加评论而非重复建单，
+      #   用例名变动不会产生新单；评论内嵌 runId 标记，同一 run 重跑不重复追加（同日多 run 仍有记录）；
+      # - 建单失败不改变 nightly 结论（job 级 continue-on-error + 检测步骤退出码仍是唯一判定源），
+      #   但必须显著可见：warning 说明原因 + 本步骤置红（core.setFailed）。
+      - name: Create or append issue on flaky verdict
+        if: always() && steps.compare.outputs.exit_code != '' && steps.compare.outputs.exit_code != '0'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3  # v9.0.0
+        env:
+          DETECT_EXIT_CODE: ${{ steps.compare.outputs.exit_code }}
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const fs = require('fs');
+
+            // 退出码 → 稳定标题（不含日期 / run id / 用例名）：1（检出 flaky）与 2（数据不全）
+            // 是两类不同的处置动作（排查用例 vs 排查采集链路），故分成两个 Issue，避免两类
+            // 信号在同一 Issue 里互相淹没；去重键只用标题，不叠加 label（仓库未保证预置专用
+            // label，向 create 传未知 label 可能被忽略或报错，会让去重键静默失效）。
+            const TITLES = {
+              '1': 'Nightly flaky detection: flaky tests detected',
+              '2': 'Nightly flaky detection: run data incomplete',
+            };
+            const MAX_LISTED_TESTS = 20;
+
+            const exitCode = (process.env.DETECT_EXIT_CODE || '').trim();
+            const title = TITLES[exitCode];
+            if (!title) {
+              // 未知退出码（含空值）：说明检测步骤没跑出判定（例如脚本崩溃），该步骤本身已红；
+              // 只留痕、不建单，避免把「检测没跑起来」误报成「检出 flaky」。
+              core.warning(`Unexpected detect_flaky exit code '${exitCode}'; skipping flaky issue automation.`);
+              return;
+            }
+
+            let summary = null;
+            try {
+              summary = JSON.parse(fs.readFileSync('flaky-summary.json', 'utf8'));
+            } catch (error) {
+              // 摘要缺失不阻断建单：正文退化为「见 run 日志」，但必须留痕。
+              core.warning(`Cannot read flaky-summary.json: ${error.message}`);
+            }
+
+            const { owner, repo } = context.repo;
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            // 同一 run 的 job 重跑共用 runId：评论内嵌不可见标记，重跑只刷新不刷屏。
+            const runMarker = `<!-- nightly-flaky-run:${context.runId} -->`;
+            const runLine = `- Run: ${runUrl}（trigger: \`${context.eventName}\`，commit: \`${context.sha}\`，detect_flaky 退出码: \`${exitCode}\`）`;
+            const reason = summary && typeof summary.reason === 'string' && summary.reason ? summary.reason : '';
+            const flaky = summary && Array.isArray(summary.flaky) ? summary.flaky : [];
+            const listed = flaky.slice(0, MAX_LISTED_TESTS).map((item) => {
+              const failedRuns =
+                Array.isArray(item.failed_runs) && item.failed_runs.length > 0
+                  ? item.failed_runs.join(', ')
+                  : '未知';
+              return `- \`${item.nodeid}\`（失败轮次：${failedRuns}）`;
+            });
+            if (flaky.length > MAX_LISTED_TESTS) {
+              listed.push(`- …其余 ${flaky.length - MAX_LISTED_TESTS} 个见 run 日志与工件 \`flaky-runs-*\``);
+            }
+            const detail = listed.length > 0 ? listed.join('\n') : '- 见 run 日志与工件 `flaky-runs-*`';
+            const runs = summary && Number.isInteger(summary.runs) ? summary.runs : 10;
+            const verdictLine =
+              exitCode === '1'
+                ? `${runs} 轮结果中出现 outcome 不一致的用例${summary ? `：共 **${flaky.length}** 个。` : '（摘要文件缺失，详见 run 日志）。'}`
+                : `无法判定是否存在 flaky（数据不全不等于「无 flaky」）。${reason ? `原因：${reason}。` : ''}`;
+
+            // 正文对齐 `.github/ISSUE_TEMPLATE/bug_report.yml` 的章节（Issue Form 仅 UI 可用，
+            // API 建单只能对齐章节结构）；只列 nodeid 与失败轮次，不含原始断言输出 / 日志（R9）。
+            const createBody = `## Bug 描述
+
+            夜间 flaky 检测（\`.github/workflows/nightly-flaky.yml\`）判定为 \`${exitCode}\`。
+
+            ${verdictLine}
+
+            ## 复现步骤
+
+            本地复跑分片（`--run-offset` 按 0/2/4/6/8 递增执行 5 次，报告齐全后再比较）：
+
+            \`\`\`bash
+            PYTEST_ADDOPTS='-m "not docs_pure"' python scripts/detect_flaky.py --runs 2 --run-offset 0 --workdir flaky-runs --deselect tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset
+            python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs
+            \`\`\`
+
+            ## 期望行为
+
+            10 轮结果一致：全通过为退出码 \`0\`；全部轮次一致失败属数据不全，退出码 \`2\`。
+
+            ## 实际行为
+
+            ${verdictLine}
+
+            ## 失败用例（仅 nodeid，完整输出见 run 日志 / 工件）
+
+            ${detail}
+
+            ## 影响层
+
+            ci（CI/CD / 构建）
+
+            ## 严重度
+
+            Medium（advisory 检测，不影响合并门禁；但持续存在会掩盖真实回归）
+
+            ## 后续处理
+
+            - 本 Issue 是「检测信号」，不是修复单：人工确认后转正式修复单，或直接在 \`tests/\` 修用例；
+            - 同一稳定标题在 Issue 处于 open 期间不再重复建单，后续失败只追加评论；人工关闭后再次失败按新建处理（保留人工关闭语义）。
+
+            ## 运行记录
+
+            ${runLine}
+            `;
+
+            const commentBody = `${runMarker}
+            ## 新的检测结论：\`${exitCode}\`
+
+            ${verdictLine}
+
+            ${detail}
+
+            ${runLine}
+            `;
+
+            // 分页遍历全部 open issue（issues 接口会返回 PR，必须排除）；只取首页 100 条会让
+            // 去重在 open issue 超过 100 时静默失效。不用 search API：避免查询串转义与索引延迟。
+            const findOpenIssueByTitle = async (wanted) => {
+              const openIssues = await github.paginate(
+                github.rest.issues.listForRepo.endpoint.merge({ owner, repo, state: 'open', per_page: 100 })
+              );
+              return openIssues.find((issue) => !issue.pull_request && issue.title === wanted) || null;
+            };
+
+            try {
+              const found = await findOpenIssueByTitle(title);
+              let issueUrl = '';
+              if (found) {
+                issueUrl = found.html_url;
+                const comments = await github.paginate(
+                  github.rest.issues.listComments.endpoint.merge({
+                    owner,
+                    repo,
+                    issue_number: found.number,
+                    per_page: 100
+                  })
+                );
+                if (comments.some((comment) => typeof comment.body === 'string' && comment.body.includes(runMarker))) {
+                  // 同一 run 重跑已有记录：不重复追加，避免同日多次运行刷评论。
+                  core.info(`Run ${context.runId} already recorded on ${issueUrl}; skipping duplicate comment.`);
+                } else {
+                  await github.rest.issues.createComment({ owner, repo, issue_number: found.number, body: commentBody });
+                  core.info(`Appended run record to existing issue: ${issueUrl}`);
+                }
+              } else {
+                const created = await github.rest.issues.create({ owner, repo, title, body: createBody });
+                issueUrl = created.data.html_url;
+                core.info(`Created issue: ${issueUrl}`);
+              }
+              // 检出结论必须显著可见：advisory job 不做失败上报，只翻日志才会发现。
+              core.warning(`Nightly flaky verdict ${exitCode}: see ${issueUrl}`);
+            } catch (error) {
+              // 建单/追加失败是排障辅助动作失败：nightly 结论仍由检测步骤退出码承载（job 级
+              // continue-on-error 保证 run 不被判红），但步骤必须置红并留痕，不得静默吞掉。
+              core.warning(`Failed to create/append flaky issue: ${error.message}`);
+              core.setFailed(`Flaky issue automation failed: ${error.message}`);
+            }
