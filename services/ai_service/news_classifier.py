@@ -33,7 +33,7 @@ from core.model_management_types import (
     normalize_egress_target,
 )
 from services.ai_service.scenario_executor import ScenarioOutput
-from utils.config_models import NEWS_CATEGORY_MAP
+from utils.config_models import DEFAULT_NEWS_PROMPT, NEWS_CATEGORY_MAP
 from utils.error_classifier import log_classified
 from utils.log_decorators import PerfThreshold, log_async_operation
 
@@ -95,6 +95,24 @@ class NewsBundledOutput(BaseModel):
     category_L1: NewsCategoryL1
     category_L2: str = ""
     sentiment: Literal["Positive", "Neutral", "Negative"] | None = None
+
+
+class NewsLegacyOutput(NewsBundledOutput):
+    """旧链（local→cloud 回退）结构化输出契约（R2-07）。
+
+    ``DEFAULT_NEWS_PROMPT`` 的 JSON 格式要求四键
+    （``category_L1`` / ``category_L2`` / ``sentiment`` / ``emoji``），而
+    :class:`NewsBundledOutput` 只有前三键；strict json_schema 的
+    ``additionalProperties: false`` 会把模型输出的 ``emoji`` 判为非法键，故旧链
+    单独声明 ``emoji``（默认值与 :meth:`NewsClassifier._parse_news_result` 的兜底
+    一致；emoji 是展示图标、非业务语义分数字段）。
+
+    仅当用户未自定义 ``ai_news_prompt``（仍等于 :data:`DEFAULT_NEWS_PROMPT`）时
+    下发：自定义 prompt 的输出字段未知，强加 schema 会把用户字段挡在
+    ``additionalProperties: false`` 外。
+    """
+
+    emoji: str = "📰"
 
 
 class NewsSentimentOutput(BaseModel):
@@ -350,6 +368,10 @@ class NewsClassifier:
             return await self._classify_via_scenario(text, dispatch)
 
         system_instruction = _ai.ConfigHandler.get_ai_news_prompt()
+        # R2-07：旧链云端回退补传结构化输出契约（与 S5-1 stock_analysis / news_risk
+        # 同源）。仅在「用户未自定义 ai_news_prompt」时启用——自定义 prompt 的输出
+        # 字段未知，强加 strict schema（additionalProperties: false）会挡掉用户字段。
+        legacy_response_schema = NewsLegacyOutput if system_instruction == DEFAULT_NEWS_PROMPT else None
         # NOTE(lazy): classify_news 未走 neutralize_external_text, 仅长度截断. ceiling: 三层防御(JSON mode+白名单+兜底降级). upgrade: 新增展示层字段 echo LLM 原文时补 neutralize_external_text.
         messages = [
             {"role": "system", "content": system_instruction},
@@ -403,6 +425,9 @@ class NewsClassifier:
                 provider="cloud",
                 json_mode=True,
                 purpose="news",
+                # 支持 strict schema 的模型下传 json_schema；不支持/自定义 prompt 时
+                # litellm_client 内部保持既有 json_object 路径（不回归）。
+                response_schema=legacy_response_schema,
             )
             result = self._parse_news_result(raw_result)
             logger.debug(
