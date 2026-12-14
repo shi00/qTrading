@@ -139,7 +139,9 @@ class AgentDaoHistorySource:
     ) -> list[HistoryMatch]:
         """``SearchableHistorySource`` 实现：命中与上下文窗口都由 DAO 在库内完成。
 
-        - 本实例已限定单一 ``user_scope``，故调用方可用 ``scope='all'``；
+        - 本实例已限定单一 ``user_scope``，**仅配合 ``ConversationSearch(scope='all')``
+          使用**：本类恒返回 ``conversation_id=None``，若上层切成 ``scope='conversation'``，
+          原生按会话过滤会把全部命中丢弃（静默空结果）；
           ``run_id`` / ``conversation_id`` 只做进一步收窄（本仓会话即 run，两者等价）。
         - 非法参数/空查询返回空列表（原生检索层不负责任何业务校验）。
         - ``first_index`` 取窗口首条的 ``session_seq``，供摘录编号。

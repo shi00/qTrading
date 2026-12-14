@@ -9210,26 +9210,29 @@ class AgentDao(BaseDao):
                 conn, user_scope=user_scope, session_id=session_id
             ):
                 return ()
-            hits = (
-                await conn.execute(
-                    sa.select(AgentMessage.session_id, AgentMessage.session_seq)
-                    .where(
-                        AgentMessage.user_scope == user_scope,
-                        AgentMessage.event_kind == "public_message_saved",
-                        AgentMessage.search_text.is_not(None),
-                        AgentMessage.role.in_(("user", "assistant")),
-                        self._history_search_session_open_predicate(user_scope=user_scope),
-                        self._history_text_like(AgentMessage.search_text, tuple(patterns)),
-                    )
-                    .order_by(
-                        AgentMessage.occurred_at.desc(),
-                        AgentMessage.session_id,
-                        AgentMessage.session_seq.desc(),
-                    )
-                    # 取超集以抵消重叠窗口：窗口去重只会让实际命中变少，不会变多。
-                    .limit(limit * 3)
+            hits_stmt = (
+                sa.select(AgentMessage.session_id, AgentMessage.session_seq)
+                .where(
+                    AgentMessage.user_scope == user_scope,
+                    AgentMessage.event_kind == "public_message_saved",
+                    AgentMessage.search_text.is_not(None),
+                    AgentMessage.role.in_(("user", "assistant")),
+                    self._history_search_session_open_predicate(user_scope=user_scope),
+                    self._history_text_like(AgentMessage.search_text, tuple(patterns)),
                 )
-            ).all()
+                .order_by(
+                    AgentMessage.occurred_at.desc(),
+                    AgentMessage.session_id,
+                    AgentMessage.session_seq.desc(),
+                )
+                # 取超集以抵消重叠窗口：窗口去重只会让实际命中变少，不会变多。
+                .limit(limit * 3)
+            )
+            if session_id is not None:
+                # 必须真正收窄命中范围：仅做存在性前置校验会让全局超集挤掉目标
+                # 会话的命中，上层 run_id 二次过滤后表现为「该 run 无历史」（静默错）。
+                hits_stmt = hits_stmt.where(AgentMessage.session_id == session_id)
+            hits = (await conn.execute(hits_stmt)).all()
             matches: list[HistoryMatchRow] = []
             covered: dict[str, set[int]] = {}
             for hit in hits:

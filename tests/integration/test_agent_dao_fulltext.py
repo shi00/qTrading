@@ -258,6 +258,26 @@ class TestSearchHistoryMessages:
         narrowed = await dao.search_history_messages(user_scope=USER_SCOPE, query="回撤结论", session_id="s-ft")
         assert len(narrowed) == 1
 
+    async def test_session_narrowing_survives_global_superset_starvation(self, real_embedded_pg) -> None:
+        """收窄必须在命中阶段生效：目标会话的命中不能被全局超集挤掉（静默空结果回归）。"""
+
+        dao = await _setup(real_embedded_pg.url)
+        await _seed_session(dao, "s-new")
+        await _seed_session(dao, "s-old")
+        for index in range(40):
+            await _record_message(dao, f"new-{index}", search_text="回撤阈值研究", session_id="s-new")
+        await _record_message(dao, "old-1", search_text="旧会话的回撤阈值结论", session_id="s-old")
+
+        global_hits = await dao.search_history_messages(user_scope=USER_SCOPE, query="回撤阈值", limit=10)
+        narrowed = await dao.search_history_messages(
+            user_scope=USER_SCOPE, query="回撤阈值", limit=10, session_id="s-old"
+        )
+
+        assert {match.session_id for match in global_hits} == {"s-new"}
+        assert len(narrowed) == 1
+        assert narrowed[0].session_id == "s-old"
+        assert any(row.text == "旧会话的回撤阈值结论" for row in narrowed[0].messages)
+
     async def test_terms_match_any_word_and_skip_private_body(self, real_embedded_pg) -> None:
         dao = await _setup(real_embedded_pg.url)
         await _seed_session(dao)

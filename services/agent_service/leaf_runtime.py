@@ -33,12 +33,20 @@ from typing import Any, Final, Protocol, cast
 
 from core.agent_types import DataConsentBinding, DataConsentState
 from core.model_management_types import ExecutionSnapshot
-from pydantic_ai.capabilities import AbstractCapability
-from pydantic_ai.messages import OperatorSource, OperatorText
+from pydantic_ai.capabilities import AbstractCapability, CapabilityOrdering
+from pydantic_ai.messages import ModelRequest, OperatorSource, OperatorText
 from pydantic_ai.models import ModelRequestContext
 from pydantic_ai.profiles import ModelProfile
 from pydantic_ai.settings import ModelSettings, ToolOrOutput
 from pydantic_ai.tools import RunContext
+from pydantic_ai_harness.compaction import (
+    CompactOnRequest,
+    FallbackCompaction,
+    RelevanceCompaction,
+    ResetCompaction,
+    SummarizingCompaction,
+    TieredCompaction,
+)
 from pydantic_ai_harness.wrap_up_at_limits import DEFAULT_WRAP_UP_PROMPT, WrapUpPart
 
 from services.agent_service.capability_wiring import (
@@ -259,9 +267,32 @@ class LeafBudgetWrapUp(AbstractCapability[Any]):
         if not self.prompt.strip():
             raise ValueError("prompt must be non-empty text")
 
+    def get_ordering(self) -> CapabilityOrdering:
+        """包在会发模型请求的压缩能力之内（与原生 ``WrapUpAtLimits`` 同序）。
+
+        摘要/剪枝请求一旦计费即消耗预算：先让压缩发生，再由收尾判断「这一步是不是
+        最后一次」，否则压缩前的长请求也可能被算进收尾余量（重复收尾或预算误判）。
+        """
+
+        return CapabilityOrdering(
+            wrapped_by=[
+                SummarizingCompaction,
+                RelevanceCompaction,
+                TieredCompaction,
+                FallbackCompaction,
+                ResetCompaction,
+                CompactOnRequest,
+            ]
+        )
+
     async def before_model_request(
         self, ctx: RunContext[Any], request_context: ModelRequestContext
     ) -> ModelRequestContext:
+        # provider-resume 回合以挂起的 ModelResponse 结尾，下一请求会接在其前继续；
+        # 此时把请求标成「最后一次」会截断续接（与原生 WrapUpAtLimits 同判据）。
+        messages = request_context.messages
+        if not messages or not isinstance(messages[-1], ModelRequest):
+            return request_context
         # 无函数工具时模型本就没有下一步动作可省，注入收尾指令只会把完整成果误标 partial。
         if not request_context.model_request_parameters.function_tools:
             return request_context

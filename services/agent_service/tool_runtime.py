@@ -245,9 +245,9 @@ class _ApprovalDecision:
     """单个人工审批的解析结果：SDK 审批对象 + 批准时交接给真实工具的元数据。
 
     ``answered_by`` 为 2.81.0 ``DeferredToolResults.answered_by`` 的脱敏来源标识：
-    人答（批准/拒绝/撤销）记 ``"user"``，自动策略拒绝（参数非法、来源禁用、过期、
-    策略码）记 ``"policy"``；无人答复（超时/重放关闭）保持 ``None``，不填业务上
-    合法的「已答复」值（R21）。不写用户名或任何个人信息（R9）。
+    人答（批准/拒绝）记 ``"user"``，自动策略拒绝（参数非法、来源禁用、过期、
+    策略码、无法区分来源的撤销）记 ``"policy"``；无人答复（超时/重放关闭）保持
+    ``None``，不填业务上合法的「已答复」值（R21）。不写用户名或任何个人信息（R9）。
     """
 
     tool_call_id: str
@@ -419,7 +419,9 @@ class ToolRuntime:
                 )
             reason = _revocation_reason(scope)
             await self._record(operation_id, ToolCallState.FAILED, {"state": "denied", "reason": reason})
-            return _ApprovalDecision(tool_call_id, ToolDenied(reason), answered_by="user")
+            # 撤销可能由用户撤回授权触发，也可能由租约/清理等系统策略触发；
+            # 无法区分时不冒认「人答」（审计宁可标 policy 也不误归属）。
+            return _ApprovalDecision(tool_call_id, ToolDenied(reason), answered_by="policy")
         except ExternalEventError:
             # 超时 / 已重放 / 关闭取消触发的工作流终止：本次未获批准，按精确原因关单。
             if saved:

@@ -626,6 +626,49 @@ class TestLeafBudgetWrapUp:
         assert enqueued == []
         assert updated is request_context
 
+    async def test_provider_resume_turn_is_not_wrapped_up(self) -> None:
+        """provider-resume 回合以挂起响应结尾：此时不能把请求标成「最后一次」。"""
+
+        from pydantic_ai.messages import ModelResponse, TextPart
+
+        binding, _clock = self._binding(remaining=1.0)
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[object()], output_tools=[object()])
+        resumed = dataclasses.replace(
+            request_context, messages=[*request_context.messages, ModelResponse(parts=[TextPart(content="...")])]
+        )
+
+        updated = await capability.before_model_request(cast(Any, ctx), resumed)
+
+        assert enqueued == []
+        assert updated is resumed
+
+    async def test_ordering_places_wrap_up_inside_compactions(self) -> None:
+        """与原生 ``WrapUpAtLimits`` 同序：先压缩计费，再判断是否最后一次请求。"""
+
+        from pydantic_ai_harness.compaction import (
+            CompactOnRequest,
+            FallbackCompaction,
+            RelevanceCompaction,
+            ResetCompaction,
+            SummarizingCompaction,
+            TieredCompaction,
+        )
+
+        binding, _clock = self._binding(remaining=1.0)
+        ordering = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0).get_ordering()
+
+        assert ordering.wrapped_by == [
+            SummarizingCompaction,
+            RelevanceCompaction,
+            TieredCompaction,
+            FallbackCompaction,
+            ResetCompaction,
+            CompactOnRequest,
+        ]
+
     async def test_unverifiable_deadline_leaves_request_untouched(self) -> None:
         """期限不可核验时不在此兜底：模型桥按同一事实零外发失败（R21）。"""
 

@@ -664,8 +664,8 @@ class TestToolApprovalWait:
         assert denied.message == "permission_revoked"
         assert dispatcher.requests == []
         assert dao.results[-1].outcome_state == "failed"
-        # OPT-05：授权撤销源于用户侧撤回 → answered_by=user。
-        assert results.answered_by == {"call-1": "user"}
+        # OPT-05：无法区分来源的撤销不冒认「人答」→ answered_by=policy。
+        assert results.answered_by == {"call-1": "policy"}
 
     async def test_cancellation_while_waiting_propagates_with_zero_dispatch(
         self, monkeypatch: pytest.MonkeyPatch
