@@ -47,9 +47,6 @@ jobs:
           # 与全仓运行时矩阵（Python 3.14，见 docs/guides/ci-cd.md「Python 运行时矩阵」）对齐；
           # 与下方 uv 缓存键的 py 版本必须同步，否则缓存条目错位（P1-4）。
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements-docs.txt
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -102,11 +99,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
