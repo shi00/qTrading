@@ -110,36 +110,12 @@ jobs:
         if: steps.cache-playwright-nightly.outputs.cache-hit != 'true'
         run: playwright install --with-deps chromium
 
-      - name: Install Rust toolchain (1.97.1)
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
-
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: flet-nightly-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-
-      - name: Build sidecar binary from source
-        shell: bash
-        env:
-          # postgresql_embedded build script 通过 GitHub API 下载 PostgreSQL binaries 清单，
-          # 未认证请求 60 次/小时/IP，传入 GITHUB_TOKEN 提升至 5000 次/小时（对齐 embedded-tests job）
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/qtrading-pg-sidecar"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary built: $ABSOLUTE_PATH (sha256: $HASH)"
+      # P1-3：复用按源码哈希缓存的 sidecar 二进制（统一实现见
+      # .github/actions/setup-sidecar-binary，与 ci_cd.yml 各 job 共用同一缓存条目）：
+      # 源码未变时跳过 Rust 安装与 cargo 编译，未命中才冷编并（仅在 main）保存。
+      # action 导出 SIDECAR_BINARY_PATH / SIDECAR_SHA256，下方 E2E 步骤消费方式不变。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
       # 单测与 E2E 必须拆成两条命令：单测可并行（沿用 pyproject addopts
       # -n auto --dist=loadgroup），E2E 必须串行。混在一条命令时 3 个 E2E 用例被分到

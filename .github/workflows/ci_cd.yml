@@ -715,43 +715,36 @@ jobs:
           uv pip install --system -r requirements-optional.txt
           uv pip install --system -r requirements-dev.txt
 
-      - name: Install Rust toolchain (1.97.1, for agent embedded-integration sidecar)
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
+      # P1-3：sidecar 二进制按源码哈希缓存并在 job 间复用（统一实现见
+      # .github/actions/setup-sidecar-binary）。源码未变时完全跳过 Rust 安装与 cargo 编译
+      # （本 job 此前每 run 约 41.7s：装 Rust 8.2s + 恢复 Cargo 10.6s + 编译 22.9s）。
+      # action 导出 SIDECAR_BINARY_PATH / SIDECAR_SHA256 到 $GITHUB_ENV，下方测试步骤的
+      # 消费方式与替换前完全一致。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
-      - name: Cache Cargo registry & target (agent embedded-integration)
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: ci-checks-agent-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 同 embedded-tests：只允许 main 保存，避免 PR 各存一份 target 副本挤占 10 GB 预算
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary (agent embedded_real integration coverage)
+      # P1-3 进阶：缓存 sidecar 解压出的内置 PG 二进制目录并注入 EMBEDDED_PG_INSTALL_DIR
+      # （tests/integration/conftest.py 的 real_embedded_pg 已支持该环境变量），免去每 run
+      # 重复下载/解压 PostgreSQL 归档。未命中时目录为空，行为与改动前完全一致（sidecar 自行
+      # 下载解压）；命中的目录仍由 sidecar 的 .setup-complete 标记 + 关键工具 sha256 校验兜底，
+      # 版本或内容不一致会自动重做 setup，不会使用可疑二进制。
+      - name: Prepare embedded PG install dir
         shell: bash
-        env:
-          # build script 通过 GitHub API 下载 PostgreSQL binaries 清单，传 token 提升限流
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/qtrading-pg-sidecar"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary built: $ABSOLUTE_PATH (sha256: $HASH)"
+        run: mkdir -p /tmp/embedded-pg-install
+
+      - name: Cache embedded PG binaries (EMBEDDED_PG_INSTALL_DIR)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: /tmp/embedded-pg-install
+          key: embedded-pg-install-${{ runner.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml', 'sidecars/qtrading-pg-sidecar/Cargo.lock') }}
 
       - name: Run agent embedded integration tests (serial, sidecar)
         timeout-minutes: 25
         env:
           SIDECAR_BINARY_PATH: ${{ env.SIDECAR_BINARY_PATH }}
           SIDECAR_SHA256: ${{ env.SIDECAR_SHA256 }}
+          # 复用上方缓存的 PG 二进制目录（P1-3）；未命中时为空目录，行为同改动前。
+          EMBEDDED_PG_INSTALL_DIR: /tmp/embedded-pg-install
           # 覆盖率片段：与单测/集成片段由 ci-coverage 合并，阈值判定只在 ci-coverage 执行。
           COVERAGE_FILE: cov/embedded.data
         run: |
@@ -1234,77 +1227,17 @@ jobs:
       # Phase 2 方案 B（spec.md §3 不变量 1）：E2E Tests (Windows) 改用 embedded 模式，
       # 与生产代码默认值一致。构建真实 sidecar binary，让 Flet 子进程启动 sidecar +
       # 真实 PG 16，替代原有的外置 PostgreSQL service。
-      # 参考 embedded-tests job 的 sidecar 构建步骤（行 675-705）。
-      # sidecar 产物缓存（按 sidecar 源码哈希取键）：源码未变时直接复用 main 已构建的二进制，
-      # 省掉每腿 ~1 分钟的 cargo 重建。注意 Swatinem/rust-cache 的 target 缓存无法省这一步——
-      # checkout 会重写源文件 mtime，cargo 指纹判定失效后仍全量重编译（实测 run 41140196653
+      # sidecar 产物按源码哈希缓存（统一实现见 .github/actions/setup-sidecar-binary，本 job
+      # 是 P1-3 统一化前已验证该链路的原型）：源码未变时直接复用 main 已构建的二进制，
+      # 5 腿均跳过 Rust 安装与 cargo 重建。注意 Swatinem/rust-cache 的 target 缓存无法省这一步——
+      # checkout 重写源文件 mtime 后 cargo 指纹判定失效，仍会全量重编译（实测 run 41140196653
       # 的 Build sidecar binary 每腿 0.77~1.12 分钟，5 腿共约 5 分钟挂在 PR 关键路径上）。
       # 只缓存二进制本体（数十 MB），不缓存 target 目录；仅 main 保存，避免 PR/tag 各存一份
-      # 挤占 10 GB 缓存预算（与上方 rust-cache 的 save-if 治理策略一致）。缓存命中的二进制内嵌
-      # build.rs 采集的 SIDECAR_BUILD_TIME / SIDECAR_GIT_SHA 仅为诊断信息，无测试断言其与 HEAD 一致。
-      - name: Restore sidecar binary (source-hash cache)
-        id: cache-sidecar
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe
-          key: sidecar-bin-${{ runner.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/Cargo.toml', 'sidecars/qtrading-pg-sidecar/Cargo.lock', 'sidecars/qtrading-pg-sidecar/build.rs', 'sidecars/qtrading-pg-sidecar/src/**', 'sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}-rust1.97.1
-
-      - name: Install Rust toolchain (1.97.1)
-        if: steps.cache-sidecar.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
-
-      - name: Cache Cargo registry & target
-        if: steps.cache-sidecar.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: e2e-tests-windows-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 缓存预算治理：仅 main 保存 cargo 缓存。仓库缓存上限 10 GB，非 main 引用
-          # （PR/tag）各存一份 ~673 MB 的 target 目录副本，超限后按 LRU 挤掉 main 的条目，
-          # 导致下次运行冷构建。非 main 运行仍可经默认分支回退读取 main 的缓存。
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary from source
-        if: steps.cache-sidecar.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          # postgresql_embedded build script 通过 GitHub API 下载 PostgreSQL binaries 清单，
-          # 未认证请求 60 次/小时/IP，传入 GITHUB_TOKEN 提升至 5000 次/小时（对齐 embedded-tests job）
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/qtrading-pg-sidecar.exe"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-
-      # 只落盘缓存、不改变后续步骤的执行路径；若其它腿已占用同一键则 actions/cache 仅告警不失败。
-      - name: Save sidecar binary (main only)
-        if: steps.cache-sidecar.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe
-          key: ${{ steps.cache-sidecar.outputs.cache-primary-key }}
-
-      # 缓存命中与现场构建共用同一导出逻辑，避免两条路径的 env 计算漂移。
-      - name: Export sidecar path & sha256
-        shell: bash
-        run: |
-          BINARY_PATH="sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH (cache restore and build both failed)"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          # 计算 sha256 供 ensure_sidecar_sha256_file 写入 .sha256 文件（覆盖真实校验路径）
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary ready: $ABSOLUTE_PATH (sha256: $HASH)"
+      # 挤占 10 GB 缓存预算。缓存命中的二进制内嵌 build.rs 采集的 SIDECAR_BUILD_TIME /
+      # SIDECAR_GIT_SHA 仅为诊断信息，无测试断言其与 HEAD 一致。action 导出 SIDECAR_BINARY_PATH /
+      # SIDECAR_SHA256，下方 E2E 步骤的消费方式不变。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
       - name: Run E2E Tests
         env:
@@ -1548,12 +1481,13 @@ jobs:
           # 升级 bundled PG 后需复测本约束。
           - os: linux
             runner: ubuntu-24.04
-            binary_name: qtrading-pg-sidecar
             uv_cache_dir: /tmp/uv-cache
+            # sidecar 解压出的 PG 二进制目录（P1-3 进阶）；Windows 腿留空 → conftest 回退临时目录。
+            embedded_pg_install_dir: /tmp/embedded-pg-install
           - os: windows
             runner: windows-latest
-            binary_name: qtrading-pg-sidecar.exe
             uv_cache_dir: D:\tmp\uv-cache
+            embedded_pg_install_dir: ''
 
     steps:
       - name: Checkout Code
@@ -1607,45 +1541,36 @@ jobs:
           # Same fix as the e2e-tests job (see line 322-326).
           uv pip install --system flet-web==1.1.4
 
-      - name: Install Rust toolchain (1.97.1)
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
+      # P1-3：sidecar 二进制按源码哈希缓存并跨 job 复用（统一实现见
+      # .github/actions/setup-sidecar-binary）。未命中才安装 Rust + cargo 编译；本 job
+      # （Linux + Windows 两条腿）此前每 run 合计约 174 计费秒重复编译同一份未变动的 Rust
+      # sidecar。action 导出 SIDECAR_BINARY_PATH / SIDECAR_SHA256，后续步骤消费方式不变。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: embedded-tests-${{ matrix.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 同 e2e-tests-windows：只允许 main 保存，避免 PR 引用各存一份 target 副本挤占 10 GB 预算
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary from source
+      # P1-3 进阶（仅 Linux 腿）：缓存 sidecar 解压出的内置 PG 二进制目录并注入
+      # EMBEDDED_PG_INSTALL_DIR（tests/integration/conftest.py 的 real_embedded_pg 已支持），
+      # 免去每 run 重复下载/解压 PostgreSQL 归档。未命中时目录为空，行为与改动前完全一致；
+      # 命中的目录仍由 sidecar 的 .setup-complete 标记 + 关键工具 sha256 校验兜底。
+      - name: Prepare embedded PG install dir (Linux)
+        if: matrix.os == 'linux'
         shell: bash
-        env:
-          # postgresql_embedded build script 通过 GitHub API 下载 PostgreSQL binaries 清单，
-          # 未认证请求 60 次/小时/IP，传入 GITHUB_TOKEN 提升至 5000 次/小时（对齐 sidecar.yml）
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/${{ matrix.binary_name }}"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          # 计算 sha256 供 ensure_sidecar_sha256_file 写入 .sha256 文件（覆盖真实校验路径）
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary built: $ABSOLUTE_PATH (sha256: $HASH)"
+        run: mkdir -p /tmp/embedded-pg-install
+
+      - name: Cache embedded PG binaries (Linux, EMBEDDED_PG_INSTALL_DIR)
+        if: matrix.os == 'linux'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: /tmp/embedded-pg-install
+          key: embedded-pg-install-${{ runner.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml', 'sidecars/qtrading-pg-sidecar/Cargo.lock') }}
 
       - name: Run integration tests (serial, -n 1 avoids sidecar concurrency)
         env:
           QTRADING_DATABASE_MODE: embedded
           SIDECAR_BINARY_PATH: ${{ env.SIDECAR_BINARY_PATH }}
           SIDECAR_SHA256: ${{ env.SIDECAR_SHA256 }}
+          # 空串（Windows 腿）→ conftest 回退到临时目录，与改动前一致。
+          EMBEDDED_PG_INSTALL_DIR: ${{ matrix.embedded_pg_install_dir }}
         shell: bash
         run: |
           python -m pytest \
@@ -2089,36 +2014,11 @@ jobs:
         if: steps.cache-playwright-smoke.outputs.cache-hit != 'true'
         run: playwright install chromium
 
-      - name: Install Rust toolchain (1.97.1)
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
-
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: e2e-sidecar-real-smoke-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 同 e2e-tests-windows：只允许 main 保存（该 job 仅发版 tag 触发，避免每次发版新增副本）
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/qtrading-pg-sidecar.exe"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary built: $ABSOLUTE_PATH (sha256: $HASH)"
+      # P1-3：复用按源码哈希缓存的 sidecar 二进制（统一实现见
+      # .github/actions/setup-sidecar-binary）；本 job 仅在 release tag 触发，正常情况下直接
+      # 命中 main 已保存的条目，免去每次发版冷编（冷路径行为不变：未命中才装 Rust + 编译）。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
       - name: Run E2E sidecar real smoke test
         env:
