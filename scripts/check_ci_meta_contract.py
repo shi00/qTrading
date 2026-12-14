@@ -26,6 +26,10 @@ job ``ci-meta-contract`` 执行（每次 PR / merge_group 稳定运行），覆�
    必须由对应 job 内的真实命令承载，同样拒绝 ``echo`` 替换、``|| true`` 吞错、
    ``if: false`` 关闭与 ``continue-on-error`` 软化；门禁脚本与其基线 / 白名单文件缺失
    即失败。
+6. **补偿工作流门禁被绕过**（检视 M5-3）：``sidecar.yml`` 的 ``lint-test`` 必须真实执行
+   失败注入场景正本校验（``scripts/check_failure_injection_coverage.py``），正常本与门禁
+   依赖文件（``docs/governance/failure-injection-scenarios.yml`` / ``tests/failure_injection.rs``）
+   缺失即失败；``sidecar.yml`` 的 job 允许事件过滤条件，故只拒绝常量假 ``if``。
 
 同时断言本检查自身已接入辅助门必达聚合（job 存在且命令一致、聚合 ``needs`` 含该
 job、非 ``success`` 即失败），避免检查被静默摘除后仍保持绿色。
@@ -60,6 +64,7 @@ WORKFLOWS_DIR = Path(".github") / "workflows"
 DOCS_CI_NAME = "docs-ci.yml"
 AUX_GATE_NAME = "ci-aux-gate.yml"
 CI_CD_NAME = "ci_cd.yml"
+SIDECAR_NAME = "sidecar.yml"
 
 DOCS_STATIC_JOB = "docs-static"
 DOCS_CONTRACTS_JOB = "docs-application-contracts"
@@ -206,6 +211,26 @@ CI_CD_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
         required_files=(
             "scripts/check_coverage_ratchet.py",
             "coverage-baseline.json",
+        ),
+    ),
+)
+
+# 补偿工作流门禁（检视 M5-3）：失败注入场景正本校验不得被 echo/跳过/吞错替换。
+SIDECAR_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
+    MetricGateJobContract(
+        job_id="lint-test",
+        gate_commands=(
+            GateCommand(
+                "python ../../scripts/check_failure_injection_coverage.py",
+                ("python", "../../scripts/check_failure_injection_coverage.py"),
+                # exact：命令只能是默认正本的无参形式，防止 CI 侧加 --matrix 指向别的文件绕过门禁。
+                exact=True,
+            ),
+        ),
+        required_files=(
+            "scripts/check_failure_injection_coverage.py",
+            "docs/governance/failure-injection-scenarios.yml",
+            "sidecars/qtrading-pg-sidecar/tests/failure_injection.rs",
         ),
     ),
 )
@@ -534,15 +559,17 @@ def _check_required_step(errors: list[str], label: str, job_id: str, job: dict[s
     )
 
 
-def _check_gate_command(errors: list[str], job_id: str, job: dict[str, Any], gate: GateCommand) -> None:
-    """``ci_cd.yml``：核心指标门禁命令必须真实执行且未吞失败。"""
+def _check_gate_command(
+    errors: list[str], job_id: str, job: dict[str, Any], gate: GateCommand, *, workflow: str = CI_CD_NAME
+) -> None:
+    """``ci_cd.yml`` / ``sidecar.yml``：核心门禁命令必须真实执行且未吞失败。"""
 
     def matcher(run_text: str) -> list[str]:
         return [segment for segment in _executed_commands(run_text) if _gate_command_matches(segment, gate)]
 
     _check_step_evidence(
         errors,
-        label=CI_CD_NAME,
+        label=workflow,
         job_id=job_id,
         display=gate.label,
         candidates=_matching_steps(job, matcher),
@@ -606,28 +633,33 @@ def _check_docs_job(errors: list[str], root: Path, jobs: dict[str, Any], contrac
 
 
 def _check_metric_gate_job(
-    errors: list[str], root: Path, jobs: dict[str, Any], contract: MetricGateJobContract
+    errors: list[str],
+    root: Path,
+    jobs: dict[str, Any],
+    contract: MetricGateJobContract,
+    *,
+    workflow: str = CI_CD_NAME,
 ) -> None:
     """核心指标门禁 job：只拒绝常量假条件，合法的事件 / 路径过滤不误报。"""
     job = jobs.get(contract.job_id)
     if not isinstance(job, dict):
-        errors.append(f"{CI_CD_NAME}: 缺少核心指标门禁 job `{contract.job_id}`（job 图被删改）")
+        errors.append(f"{workflow}: 缺少核心指标门禁 job `{contract.job_id}`（job 图被删改）")
         return
 
     condition = job.get("if")
     text = _condition_text(condition)
     if text is not None and text.lower() in DISABLED_STEP_CONDITIONS:
-        errors.append(f"{CI_CD_NAME}: 门禁 job `{contract.job_id}` 被条件关闭（if: {condition}）")
+        errors.append(f"{workflow}: 门禁 job `{contract.job_id}` 被条件关闭（if: {condition}）")
 
     continue_on_error = _continue_on_error_problem(job)
     if continue_on_error is not None:
-        errors.append(f"{CI_CD_NAME}: 门禁 job `{contract.job_id}` {continue_on_error}")
+        errors.append(f"{workflow}: 门禁 job `{contract.job_id}` {continue_on_error}")
 
     if not _job_runs(job):
-        errors.append(f"{CI_CD_NAME}: 门禁 job `{contract.job_id}` 缺少可执行的 run 步骤（被禁用或清空）")
+        errors.append(f"{workflow}: 门禁 job `{contract.job_id}` 缺少可执行的 run 步骤（被禁用或清空）")
 
     for gate in contract.gate_commands:
-        _check_gate_command(errors, contract.job_id, job, gate)
+        _check_gate_command(errors, contract.job_id, job, gate, workflow=workflow)
 
     for rel in contract.required_files:
         if not (root / rel).is_file():
@@ -641,6 +673,16 @@ def _check_metric_gates(errors: list[str], root: Path, data: dict[str, Any]) -> 
         return
     for contract in CI_CD_JOB_CONTRACTS:
         _check_metric_gate_job(errors, root, jobs, contract)
+
+
+def _check_sidecar_gates(errors: list[str], root: Path, data: dict[str, Any]) -> None:
+    """``sidecar.yml`` 的失败注入场景正本校验不得被替换/跳过（检视 M5-3）。"""
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict):
+        errors.append(f"{SIDECAR_NAME}: 缺少 `jobs` 块")
+        return
+    for contract in SIDECAR_JOB_CONTRACTS:
+        _check_metric_gate_job(errors, root, jobs, contract, workflow=SIDECAR_NAME)
 
 
 def _check_docs_workflow(errors: list[str], root: Path, data: dict[str, Any]) -> None:
@@ -761,7 +803,8 @@ def check_repo(root: Path) -> list[str]:
     docs_ci_path = workflows_dir / DOCS_CI_NAME
     aux_gate_path = workflows_dir / AUX_GATE_NAME
     ci_cd_path = workflows_dir / CI_CD_NAME
-    for path in (docs_ci_path, aux_gate_path, ci_cd_path):
+    sidecar_path = workflows_dir / SIDECAR_NAME
+    for path in (docs_ci_path, aux_gate_path, ci_cd_path, sidecar_path):
         if not path.is_file():
             errors.append(f"workflow 文件缺失: `{path.relative_to(root).as_posix()}`")
     if errors:
@@ -770,6 +813,7 @@ def check_repo(root: Path) -> list[str]:
     _check_docs_workflow(errors, root, _load_yaml(docs_ci_path))
     _check_aux_gate_wiring(errors, _load_yaml(aux_gate_path))
     _check_metric_gates(errors, root, _load_yaml(ci_cd_path))
+    _check_sidecar_gates(errors, root, _load_yaml(sidecar_path))
     return errors
 
 

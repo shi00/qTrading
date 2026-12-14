@@ -28,6 +28,10 @@ SIDECAR_PATTERNS: tuple[str, ...] = (
     "sidecars/qtrading-pg-sidecar/**",
     ".github/workflows/sidecar.yml",
     ".github/workflows/ci-aux-gate.yml",
+    # 失败注入场景正本与其校验脚本（检视 M5-3）：sidecar.yml 的 lint-test 会校验二者的
+    # 一致性，只改这两处时同样必须调用 sidecar 补偿检查，否则漂移不会被 CI 发现。
+    "docs/governance/failure-injection-scenarios.yml",
+    "scripts/check_failure_injection_coverage.py",
 )
 PRECOMMIT_PATTERNS: tuple[str, ...] = (
     ".pre-commit-config.yaml",

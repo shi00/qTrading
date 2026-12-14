@@ -40,11 +40,16 @@ REQUIRED_FILES = (
     "scripts/check_per_file_coverage.py",
     "scripts/check_diff_coverage.py",
     "coverage-baseline.json",
+    # sidecar.yml 失败注入场景正本校验（M5-3）依赖的脚本、正本与 Rust 测试文件。
+    "scripts/check_failure_injection_coverage.py",
+    "docs/governance/failure-injection-scenarios.yml",
+    "sidecars/qtrading-pg-sidecar/tests/failure_injection.rs",
     "pyproject.toml",
 )
 
 Mutation = Callable[[Path, dict[str, Any], dict[str, Any]], None]
 CiCdMutation = Callable[[Path, dict[str, Any]], None]
+SidecarMutation = Callable[[Path, dict[str, Any]], None]
 
 
 def _meta_module():
@@ -68,7 +73,12 @@ def _step_with_run(docs: dict[str, Any], job_id: str, marker: str) -> dict[str, 
     raise AssertionError(f"job `{job_id}` 中未找到含 `{marker}` 的 run 步骤")
 
 
-def _build_repo(tmp_path: Path, mutate: Mutation | None = None, ci_mutate: CiCdMutation | None = None) -> Path:
+def _build_repo(
+    tmp_path: Path,
+    mutate: Mutation | None = None,
+    ci_mutate: CiCdMutation | None = None,
+    sidecar_mutate: SidecarMutation | None = None,
+) -> Path:
     """复制真实 workflow + 选择目标文件到临时仓库，可选施加单变因。"""
     root = tmp_path / "repo"
     wf_dir = root / ".github" / "workflows"
@@ -76,6 +86,7 @@ def _build_repo(tmp_path: Path, mutate: Mutation | None = None, ci_mutate: CiCdM
     docs_ci = _load_workflow("docs-ci.yml")
     aux_gate = _load_workflow("ci-aux-gate.yml")
     ci_cd = _load_workflow("ci_cd.yml")
+    sidecar = _load_workflow("sidecar.yml")
     for rel in REQUIRED_FILES:
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -84,10 +95,13 @@ def _build_repo(tmp_path: Path, mutate: Mutation | None = None, ci_mutate: CiCdM
         mutate(root, docs_ci, aux_gate)
     if ci_mutate is not None:
         ci_mutate(root, ci_cd)
+    if sidecar_mutate is not None:
+        sidecar_mutate(root, sidecar)
     for name, data in (
         ("docs-ci.yml", docs_ci),
         ("ci-aux-gate.yml", aux_gate),
         ("ci_cd.yml", ci_cd),
+        ("sidecar.yml", sidecar),
     ):
         (wf_dir / name).write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return root
@@ -362,3 +376,71 @@ class TestMetricGateContracts:
             )
 
         assert _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate)) == []
+
+
+class TestSidecarGateContract:
+    """M5-3：``sidecar.yml`` 失败注入场景正本校验不得被静默弱化。"""
+
+    def test_echo_replacing_failure_injection_check_is_rejected(self, tmp_path: Path) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            _step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py")["run"] = "echo skipped"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("未选择必需命令" in e and "check_failure_injection_coverage.py" in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda step: step.__setitem__("if", "false"), "被 `if: false` 关闭"),
+            (lambda step: step.__setitem__("continue-on-error", "true"), "continue-on-error"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          || true"), "吞失败标记"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          set +e"), "吞失败标记"),
+        ],
+    )
+    def test_check_step_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            weaken(_step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py"))
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any(expected in e and "lint-test" in e for e in errors), errors
+
+    def test_matrix_override_in_workflow_is_rejected(self, tmp_path: Path) -> None:
+        """CI 侧不得用 --matrix 指向其他文件绕过默认正本（exact 命令匹配）。"""
+
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            _step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py")["run"] = (
+                "python ../../scripts/check_failure_injection_coverage.py --matrix docs/other.yml"
+            )
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("未选择必需命令" in e and "check_failure_injection_coverage.py" in e for e in errors), errors
+
+    def test_disabling_lint_test_job_is_rejected(self, tmp_path: Path) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            sidecar["jobs"]["lint-test"]["if"] = "false"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("被条件关闭" in e and "lint-test" in e for e in errors), errors
+
+    def test_deleting_lint_test_job_is_rejected(self, tmp_path: Path) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            del sidecar["jobs"]["lint-test"]
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("缺少核心指标门禁 job `lint-test`" in e for e in errors), errors
+
+    def test_missing_matrix_file_is_rejected(self, tmp_path: Path) -> None:
+        root = _build_repo(
+            tmp_path,
+            sidecar_mutate=lambda repo, _sidecar: (repo / "docs/governance/failure-injection-scenarios.yml").unlink(),
+        )
+        errors = _meta_module().check_repo(root)
+        assert any("必需文件缺失" in e and "failure-injection-scenarios.yml" in e for e in errors), errors
+
+    def test_missing_sidecar_workflow_is_rejected(self, tmp_path: Path) -> None:
+        root = _build_repo(tmp_path)
+        (root / ".github/workflows/sidecar.yml").unlink()
+        errors = _meta_module().check_repo(root)
+        assert any("workflow 文件缺失" in e and "sidecar.yml" in e for e in errors), errors

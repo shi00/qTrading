@@ -372,6 +372,25 @@ class TestAuxSelectorCli:
         assert ".github/workflows/ci-aux-gate.yml" in PRECOMMIT_PATTERNS
 
 
+class TestFailureInjectionMatrixSelector:
+    """M5-3：正本 YAML 与校验脚本变更必须触发 sidecar 补偿检查（否则漂移不会被 CI 发现）。"""
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "docs/governance/failure-injection-scenarios.yml",
+            "scripts/check_failure_injection_coverage.py",
+            "sidecars/qtrading-pg-sidecar/tests/failure_injection.rs",
+        ],
+    )
+    def test_paths_trigger_sidecar_check(self, path: str) -> None:
+        assert classify([path]) == (True, False)
+
+    def test_patterns_bound_to_failure_injection_gate(self) -> None:
+        assert "docs/governance/failure-injection-scenarios.yml" in SIDECAR_PATTERNS
+        assert "scripts/check_failure_injection_coverage.py" in SIDECAR_PATTERNS
+
+
 class TestAggregateGate:
     def test_stable_required_check_name(self, gate_jobs: dict) -> None:
         aggregate = gate_jobs["ci-aux-gate"]

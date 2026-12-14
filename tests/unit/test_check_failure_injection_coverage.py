@@ -1,15 +1,18 @@
-"""Tests for scripts/check_failure_injection_coverage.py (P3-Test-Scenario-Cross-Validation).
+"""``scripts/check_failure_injection_coverage.py`` 的回证（检视 M5-3：激活死守卫）。
 
-验证 Rust failure_injection.rs 测试场景编号与 reviews/pg_plan.md §17.6 矩阵场景编号的
-cross-validation：
-- 正例：Rust 11 个测试与矩阵一致时脚本通过（exit 0）
-- 反例：Rust 缺 #3 时报告缺失（exit 1）
-- 反例：Rust 多 #99 时报告冗余（exit 1）
-- 兜底：§17.6 矩阵格式异常时友好报错（exit 2）
+正本改为受 Git 跟踪的 ``docs/governance/failure-injection-scenarios.yml`` 后，脚本必须
+Fail-Closed（统一指标守护六项契约第 1 条）。本文件覆盖：
+- 正例：真实正本 + 真实 ``failure_injection.rs`` 一致（exit 0），以及临时正本最小集；
+- 输入类失败：正本缺失、YAML 损坏、version 不支持、缺字段/未知字段/非法 status、
+  ``deferred`` 缺 rationale、``deferred`` 声明 rust_test、``implemented`` 缺 rust_test、
+  重复 id / 重复 pg_plan 编号 / 同一测试被两条目声明、rust 源缺失（均 exit 2）；
+- 漂移类失败：implemented 声明的测试在 Rust 中不存在、Rust 有未登记测试（均 exit 1）；
+- 回归：注释 / 字符串 / raw 字符串中的伪 ``fn test_inject_*`` 不得被当作已覆盖（D21-UNIT-005）。
 
-外部文件依赖通过 tmp_path 构造 mock 文件，避免依赖真实 reviews/pg_plan.md
-（该文件被 .gitignore 忽略，不入仓，worktree/CI 中不存在）。
+外部输入一律用 ``tmp_path`` 构造，不依赖 ``reviews/pg_plan.md``（该目录被 .gitignore 忽略）。
 """
+
+from __future__ import annotations
 
 import os
 import subprocess
@@ -22,89 +25,21 @@ pytestmark = [pytest.mark.unit, pytest.mark.meta]
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT_PATH = ROOT / "scripts" / "check_failure_injection_coverage.py"
+REAL_MATRIX_PATH = ROOT / "docs" / "governance" / "failure-injection-scenarios.yml"
+REAL_RUST_PATH = ROOT / "sidecars" / "qtrading-pg-sidecar" / "tests" / "failure_injection.rs"
 
 
 def _subprocess_env() -> dict[str, str]:
-    """构造子进程环境，强制 UTF-8 IO 编码（Windows 默认 code page 可能不支持 §）。"""
+    """构造子进程环境，强制 UTF-8 IO 编码（Windows 默认 code page 可能不支持非 ASCII）。"""
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     return env
 
 
-# 真实仓库当前 Rust failure_injection.rs 的 11 个测试场景号
-# （来源：sidecars/qtrading-pg-sidecar/tests/failure_injection.rs 头部注释
-# "10 场景 + 1 对称补充：#3/#4/#8/#9/#23/#24/#26/#27/#28/#28b/#31"）
-CURRENT_RUST_SCENARIOS = ["03", "04", "08", "09", "23", "24", "26", "27", "28", "28b", "31"]
-
-# §17.6 矩阵中"应该由 Rust 集成测试覆盖"的场景号（归一化后，去掉前导 0 与 b 后缀）
-# 与 CURRENT_RUST_SCENARIOS 归一化后一致：{3,4,8,9,23,24,26,27,28,31}
-EXPECTED_MATRIX_SCENARIOS = ["3", "4", "8", "9", "23", "24", "26", "27", "28", "31"]
-
-
-def _write_rust_file(path: Path, scenarios: list[str]) -> None:
-    """构造 mock failure_injection.rs，每个场景号生成一个 `fn test_inject_NN_*` 函数。
-
-    保留真实文件的 #[cfg(...)] 修饰与 #[test] 属性结构，确保解析正则覆盖。
-    """
-    lines = [
-        "//! Rust sidecar 集成测试 — §17.6 失败注入场景。",
-        "mod common;",
-        "use common::*;",
-        "",
-    ]
-    for sn in scenarios:
-        lines.append(f"/// #{sn} 场景测试。")
-        lines.append("#[test]")
-        lines.append(f"fn test_inject_{sn}_scenario() {{")
-        lines.append("    let _ = ();")
-        lines.append("}")
-        lines.append("")
-    path.write_text("\n".join(lines), encoding="utf-8")
-
-
-def _write_pg_plan_file(path: Path, scenarios: list[str]) -> None:
-    """构造 mock reviews/pg_plan.md，仅包含 §17.6 矩阵（前面有 §17.5，后面有 §18）。
-
-    矩阵格式与真实 pg_plan.md §17.6 一致：
-    | # | 测试场景 | 注入方式 | 预期行为 |
-    """
-    lines = [
-        "# pg_plan.md (mock)",
-        "",
-        "### 17.5 安装包验证",
-        "",
-        "前置内容。",
-        "",
-        "### 17.6 失败注入测试",
-        "",
-        "验证异常路径的恢复能力。",
-        "",
-        "| # | 测试场景 | 注入方式 | 预期行为 |",
-        "|---|----------|----------|----------|",
-    ]
-    for sn in scenarios:
-        lines.append(f"| {sn} | 场景 {sn} | 注入 {sn} | 预期 {sn} |")
-    lines.append("")
-    lines.append("## 18. 风险与缓解")
-    lines.append("")
-    lines.append("| 风险 | 等级 | 缓解 |")
-    lines.append("|---|---|---|")
-    lines.append("| 示例 | 中 | 示例 |")
-    lines.append("")
-    path.write_text("\n".join(lines), encoding="utf-8")
-
-
-def _run_script(rust_path: Path, pg_plan_path: Path) -> subprocess.CompletedProcess[str]:
+def _run(*args: str) -> subprocess.CompletedProcess[str]:
     """以子进程调用脚本，捕获 stdout/stderr 与退出码。"""
     return subprocess.run(
-        [
-            sys.executable,
-            str(SCRIPT_PATH),
-            "--rust-path",
-            str(rust_path),
-            "--pg-plan-path",
-            str(pg_plan_path),
-        ],
+        [sys.executable, str(SCRIPT_PATH), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -113,283 +48,397 @@ def _run_script(rust_path: Path, pg_plan_path: Path) -> subprocess.CompletedProc
     )
 
 
-# ============================================================================
-# 正例：当前 11 场景一致 → exit 0
-# ============================================================================
+def _write_rust(path: Path, test_names: list[str], *, extra: str = "") -> None:
+    """构造 mock failure_injection.rs：每个测试名生成一个真实 ``fn`` 声明。"""
+    lines = ["//! 失败注入集成测试（mock）。", "mod common;", "use common::*;", ""]
+    for name in test_names:
+        lines.extend(["#[test]", f"fn {name}() {{", "    let _ = ();", "}", ""])
+    if extra:
+        lines.append(extra)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-class TestCoverageConsistent:
-    """正例：Rust 11 个测试（含 #28b 对称）与矩阵 10 个场景一致 → 脚本通过。"""
+def _scenario(
+    scenario_id: str,
+    *,
+    status: str = "implemented",
+    rust_test: str | None = None,
+    rationale: str | None = None,
+    pg_plan_scenario: str | None = None,
+) -> str:
+    """拼一条场景 YAML（``implemented`` 默认带同名测试，``deferred`` 默认带 rationale）。"""
+    lines = [f"  - id: {scenario_id}", f"    title: 场景 {scenario_id}", f"    status: {status}"]
+    if pg_plan_scenario is not None:
+        lines.append(f'    pg_plan_scenario: "{pg_plan_scenario}"')
+    if status == "implemented":
+        lines.append(f"    rust_test: {rust_test or f'test_inject_{scenario_id}'}")
+    else:
+        lines.append(f"    rationale: {rationale or '未实现（mock）'}")
+    return "\n".join(lines)
 
-    def test_coverage_consistent(self, tmp_path: Path) -> None:
+
+def _write_matrix(
+    path: Path,
+    scenario_blocks: list[str],
+    *,
+    rust_source: str = "sidecars/qtrading-pg-sidecar/tests/failure_injection.rs",
+) -> None:
+    """构造 mock 正本 YAML（顶层 version / rust_source / scenarios）。"""
+    header = ["# 失败注入测试矩阵正本（mock）", "version: 1", f"rust_source: {rust_source}"]
+    path.write_text("\n".join([*header, "scenarios:", *scenario_blocks, ""]) + "\n", encoding="utf-8")
+
+
+def _matrix_and_rust(tmp_path: Path, rust_test_names: list[str], blocks: list[str]):
+    """构造互相对应的 mock 正本与 Rust 文件，返回脚本参数三元组。"""
+    rust_file = tmp_path / "failure_injection.rs"
+    matrix_file = tmp_path / "scenarios.yml"
+    _write_rust(rust_file, rust_test_names)
+    _write_matrix(matrix_file, blocks)
+    return str(matrix_file), str(rust_file)
+
+
+class TestRealRepoConsistency:
+    """真实仓库正本与 Rust 集成测试一致（防止正本登记漂移）。"""
+
+    def test_real_matrix_matches_real_rust(self) -> None:
+        result = _run()
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "PASS" in result.stdout
+        # 摘要必须区分 implemented / deferred 两侧
+        assert "implemented  (" in result.stdout
+        assert "deferred     (" in result.stdout
+
+    def test_real_matrix_is_git_tracked_and_not_reviews_path(self) -> None:
+        assert REAL_MATRIX_PATH.is_file()
+        assert REAL_RUST_PATH.is_file()
+        text = REAL_MATRIX_PATH.read_text(encoding="utf-8")
+        assert "reviews/" not in text
+        assert "rust_source: sidecars/qtrading-pg-sidecar/tests/failure_injection.rs" in text
+
+
+class TestConsistentMatrix:
+    """正例：正本条目与 Rust 测试一一对应 → exit 0。"""
+
+    def test_minimal_matrix_passes(self, tmp_path: Path) -> None:
+        matrix, rust = _matrix_and_rust(
+            tmp_path,
+            ["test_inject_03_sidecar_crash_restart"],
+            [_scenario("sidecar-crash-restart", rust_test="test_inject_03_sidecar_crash_restart")],
+        )
+        result = _run("--matrix", matrix, "--rust-path", rust)
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "PASS" in result.stdout
+
+    def test_implemented_and_deferred_can_coexist(self, tmp_path: Path) -> None:
+        matrix, rust = _matrix_and_rust(
+            tmp_path,
+            ["test_inject_03_sidecar_crash_restart"],
+            [
+                _scenario("sidecar-crash-restart", rust_test="test_inject_03_sidecar_crash_restart"),
+                _scenario("data-page-checksum-error", status="deferred", pg_plan_scenario="25"),
+            ],
+        )
+        result = _run("--matrix", matrix, "--rust-path", rust)
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+
+    def test_rust_path_defaults_to_matrix_rust_source(self, tmp_path: Path) -> None:
+        """未传 --rust-path 时按正本 rust_source 相对仓库根解析（缺失即 exit 2）。"""
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(
+            matrix_file,
+            [_scenario("sidecar-crash-restart", rust_test="test_inject_03_sidecar_crash_restart")],
+            rust_source="does/not/exist/failure_injection.rs",
+        )
+        result = _run("--matrix", str(matrix_file))
+        assert result.returncode == 2
+        assert "failure_injection.rs" in result.stderr
+        assert "does" in result.stderr
+
+
+class TestInputFailures:
+    """输入/schema 异常必须 Fail-Closed（exit 2），不得静默返回 0。"""
+
+    def test_missing_matrix_is_rejected(self, tmp_path: Path) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, CURRENT_RUST_SCENARIOS)
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
+        _write_rust(rust_file, [])
+        result = _run("--matrix", str(tmp_path / "nope.yml"), "--rust-path", str(rust_file))
+        assert result.returncode == 2
+        assert "正本不存在" in result.stderr
 
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 0, (
-            f"expected exit 0 for consistent coverage, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-        # 通过信息应包含 PASS 关键字与场景号摘要
-        assert "pass" in result.stdout.lower(), f"expected pass message in stdout, got: {result.stdout}"
-
-
-# ============================================================================
-# 反例 1：Rust 缺 #3 → 报告缺失，exit 1
-# ============================================================================
-
-
-class TestCoverageMissingInRust:
-    """反例：模拟 failure_injection.rs 缺失 #3 时，矩阵有 #3，脚本报告缺失。"""
-
-    def test_coverage_missing_in_rust(self, tmp_path: Path) -> None:
-        rust_scenarios = [s for s in CURRENT_RUST_SCENARIOS if s != "03"]
+    def test_corrupt_yaml_is_rejected(self, tmp_path: Path) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, rust_scenarios)
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
+        _write_rust(rust_file, [])
+        matrix_file = tmp_path / "scenarios.yml"
+        matrix_file.write_text("version: 1\nscenarios: [ {id: 'x'\n", encoding="utf-8")
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 2
+        assert "YAML 解析失败" in result.stderr
 
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 1, (
-            f"expected exit 1 for missing scenario, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-        # 报告应明确指出 #3 缺失
-        combined = result.stdout + result.stderr
-        assert "3" in combined, f"expected missing scenario #3 in report, got: {combined}"
-        assert "missing" in combined.lower() or "缺失" in combined, (
-            f"expected 'missing' keyword in report, got: {combined}"
-        )
-
-
-# ============================================================================
-# 反例 2：Rust 多 #99 → 报告冗余，exit 1
-# ============================================================================
-
-
-class TestCoverageExtraInRust:
-    """反例：模拟 failure_injection.rs 多出 #99 时，矩阵无 #99，脚本报告冗余。"""
-
-    def test_coverage_extra_in_rust(self, tmp_path: Path) -> None:
-        rust_scenarios = [*CURRENT_RUST_SCENARIOS, "99"]
+    @pytest.mark.parametrize(
+        ("content", "needle"),
+        [
+            ("scenarios: []\n", "version"),
+            (
+                "version: 2\nrust_source: a/b.rs\nscenarios:\n  - id: a\n    title: t\n    status: deferred\n"
+                "    rationale: r\n",
+                "不受支持",
+            ),
+            ("version: 1\nscenarios:\n  - id: a\n    title: t\n    status: deferred\n", "rust_source"),
+            (
+                "version: 1\nrust_source: ../escape.rs\nscenarios:\n  - id: a\n    title: t\n    status: deferred\n"
+                "    rationale: r\n",
+                "相对路径",
+            ),
+            ("version: 1\nrust_source: a/b.rs\nscenarios: []\n", "非空列表"),
+            (
+                "version: 1\nrust_source: a/b.rs\nunexpected: 1\nscenarios:\n  - id: a\n    title: t\n"
+                "    status: deferred\n    rationale: r\n",
+                "未知顶层字段",
+            ),
+        ],
+    )
+    def test_top_level_schema_violations_are_rejected(self, tmp_path: Path, content: str, needle: str) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, rust_scenarios)
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
+        _write_rust(rust_file, [])
+        matrix_file = tmp_path / "scenarios.yml"
+        matrix_file.write_text(content, encoding="utf-8")
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 2, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert needle in result.stderr, result.stderr
 
-        result = _run_script(rust_file, pg_plan_file)
+    @pytest.mark.parametrize(
+        ("block", "needle"),
+        [
+            ("  - id: a\n    status: deferred\n    rationale: r", "缺必填字段 `title`"),
+            ("  - id: a\n    title: t\n    rationale: r", "缺必填字段 `status`"),
+            ("  - id: A_bad\n    title: t\n    status: deferred\n    rationale: r", "kebab-case"),
+            ("  - id: a\n    title: t\n    status: done\n    rationale: r", "非法"),
+            ("  - id: a\n    title: t\n    status: deferred\n    rationale: r\n    rust_test: x", "不得声明"),
+            ("  - id: a\n    title: t\n    status: implemented", "必须声明 `rust_test`"),
+            ("  - id: a\n    title: t\n    status: implemented\n    rust_test: ''", "rust_test"),
+            ("  - id: a\n    title: t\n    status: implemented\n    rust_test: 1bad-name", "合法的 Rust 函数标识符"),
+            ("  - id: a\n    title: t\n    status: deferred\n    rationale: r\n    typo_field: 1", "未知字段"),
+            ("  - id: a\n    title: t\n    status: deferred\n    rationale: r\n    source: docs", "source"),
+            (
+                "  - id: a\n    title: t\n    status: deferred\n    rationale: r\n    pg_plan_scenario: x-1",
+                "pg_plan_scenario",
+            ),
+            ("  - just-a-string", "必须是 mapping"),
+        ],
+    )
+    def test_scenario_schema_violations_are_rejected(self, tmp_path: Path, block: str, needle: str) -> None:
+        rust_file = tmp_path / "failure_injection.rs"
+        _write_rust(rust_file, [])
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(matrix_file, [block])
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 2, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert needle in result.stderr, result.stderr
 
-        assert result.returncode == 1, (
-            f"expected exit 1 for extra scenario, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
+    @pytest.mark.parametrize(
+        ("blocks", "needle"),
+        [
+            (
+                [
+                    _scenario("dup", rust_test="test_inject_a"),
+                    _scenario("dup", rust_test="test_inject_b"),
+                ],
+                "重复 id",
+            ),
+            (
+                [
+                    _scenario("first", rust_test="test_inject_a", pg_plan_scenario="3"),
+                    _scenario("second", rust_test="test_inject_b", pg_plan_scenario="3"),
+                ],
+                "重复声明 pg_plan_scenario",
+            ),
+            (
+                [
+                    _scenario("first", rust_test="test_inject_a"),
+                    _scenario("second", rust_test="test_inject_a"),
+                ],
+                "重复声明",
+            ),
+        ],
+    )
+    def test_duplicate_declarations_are_rejected(self, tmp_path: Path, blocks: list[str], needle: str) -> None:
+        rust_file = tmp_path / "failure_injection.rs"
+        _write_rust(rust_file, ["test_inject_a", "test_inject_b"])
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(matrix_file, blocks)
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 2, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert needle in result.stderr, result.stderr
+
+    def test_missing_rust_source_is_rejected(self, tmp_path: Path) -> None:
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(
+            matrix_file,
+            [_scenario("sidecar-crash-restart", rust_test="test_inject_03_sidecar_crash_restart")],
         )
-        # 报告应明确指出 #99 冗余
-        combined = result.stdout + result.stderr
-        assert "99" in combined, f"expected extra scenario #99 in report, got: {combined}"
-        assert "extra" in combined.lower() or "冗余" in combined, f"expected 'extra' keyword in report, got: {combined}"
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(tmp_path / "missing.rs"))
+        assert result.returncode == 2
+        assert "failure_injection" in result.stderr
 
 
-# ============================================================================
-# 注释 / 字符串中的伪声明不得被当成已覆盖场景（D21-UNIT-005）
-# ============================================================================
+class TestDriftDetected:
+    """正本与 Rust 不一致 → exit 1，且指出具体场景 id / 测试名。"""
+
+    def test_implemented_test_missing_in_rust_is_reported(self, tmp_path: Path) -> None:
+        matrix, rust = _matrix_and_rust(
+            tmp_path,
+            ["test_inject_03_sidecar_crash_restart"],
+            [
+                _scenario("sidecar-crash-restart", rust_test="test_inject_03_sidecar_crash_restart"),
+                _scenario("postgres-crash-restart", rust_test="test_inject_04_postgres_crash_exit_60"),
+            ],
+        )
+        result = _run("--matrix", matrix, "--rust-path", rust)
+        assert result.returncode == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "MISSING" in result.stdout
+        assert "postgres-crash-restart" in result.stdout
+        assert "test_inject_04_postgres_crash_exit_60" in result.stdout
+
+    def test_renamed_rust_test_is_reported_with_scenario_id(self, tmp_path: Path) -> None:
+        """Rust 测试改名后正本未同步：必须报出场景 id（可定位），而不是静默通过。"""
+        matrix, rust = _matrix_and_rust(
+            tmp_path,
+            ["test_inject_03_sidecar_crash_restart_v2"],
+            [_scenario("sidecar-crash-restart", rust_test="test_inject_03_sidecar_crash_restart")],
+        )
+        result = _run("--matrix", matrix, "--rust-path", rust)
+        assert result.returncode == 1
+        assert "sidecar-crash-restart" in result.stdout
+        assert "UNREGISTERED" in result.stdout
+        assert "test_inject_03_sidecar_crash_restart_v2" in result.stdout
+
+    def test_unregistered_rust_test_is_reported(self, tmp_path: Path) -> None:
+        matrix, rust = _matrix_and_rust(
+            tmp_path,
+            ["test_inject_03_sidecar_crash_restart", "test_inject_99_new"],
+            [_scenario("sidecar-crash-restart", rust_test="test_inject_03_sidecar_crash_restart")],
+        )
+        result = _run("--matrix", matrix, "--rust-path", rust)
+        assert result.returncode == 1
+        assert "UNREGISTERED" in result.stdout
+        assert "test_inject_99_new" in result.stdout
 
 
-def _append_text(path: Path, text: str) -> None:
-    """向已有 mock 文件追加文本（保留原始换行，不做平台转换）。"""
-    with path.open("a", encoding="utf-8", newline="") as f:
-        f.write(text)
-
-
-class TestCommentedPseudoDeclarationsIgnored:
-    """只有注释/字符串中的 ``fn test_inject_NN_*`` 时，仍应报告该场景缺失。"""
+class TestCommentAndStringMasking:
+    """回归（D21-UNIT-005）：注释 / 字符串中的伪声明不得被当成已覆盖场景。"""
 
     def test_line_and_block_comment_pseudo_declarations(self, tmp_path: Path) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, [s for s in CURRENT_RUST_SCENARIOS if s not in ("03", "04")])
-        _append_text(
+        _write_rust(
             rust_file,
-            "// fn test_inject_03_disabled_in_line_comment() {}\n"
-            "/*\n"
-            "fn test_inject_04_disabled_in_block_comment() {}\n"
-            "*/\n",
+            ["test_inject_a"],
+            extra=(
+                "// fn test_inject_03_disabled_in_line_comment() {}\n"
+                "/*\n"
+                "fn test_inject_04_disabled_in_block_comment() {}\n"
+                "*/\n"
+            ),
         )
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 1, (
-            f"expected exit 1 when scenarios only appear in comments, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(
+            matrix_file,
+            [
+                _scenario("a", rust_test="test_inject_a"),
+                _scenario("sidecar-crash-restart", rust_test="test_inject_03_disabled_in_line_comment"),
+            ],
         )
-        assert "MISSING" in result.stdout, f"expected MISSING report, got: {result.stdout}"
-        assert "'3'" in result.stdout and "'4'" in result.stdout, (
-            f"expected commented #3/#4 reported as missing, got: {result.stdout}"
-        )
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 1, f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        assert "MISSING" in result.stdout
+        assert "sidecar-crash-restart" in result.stdout
 
     def test_doc_comment_pseudo_declaration(self, tmp_path: Path) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, [s for s in CURRENT_RUST_SCENARIOS if s != "08"])
-        _append_text(rust_file, "/// fn test_inject_08_disabled_in_doc_comment() {}\n")
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 1, f"expected exit 1, got {result.returncode}\nstdout: {result.stdout}"
-        assert "'8'" in result.stdout, f"expected commented #8 reported as missing, got: {result.stdout}"
+        _write_rust(
+            rust_file,
+            ["test_inject_a"],
+            extra="/// fn test_inject_08_disabled_in_doc_comment() {}\n",
+        )
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(
+            matrix_file,
+            [
+                _scenario("a", rust_test="test_inject_a"),
+                _scenario("windows-parent-crash", rust_test="test_inject_08_disabled_in_doc_comment"),
+            ],
+        )
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 1
+        assert "windows-parent-crash" in result.stdout
 
     def test_string_and_raw_string_pseudo_declarations(self, tmp_path: Path) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, [s for s in CURRENT_RUST_SCENARIOS if s not in ("26", "27")])
-        _append_text(
+        _write_rust(
             rust_file,
-            'const NOT_A_TEST: &str = "fn test_inject_26_disabled_in_string() {}";\n'
-            'const NOT_A_TEST_RAW: &str = r#"fn test_inject_27_disabled_in_raw_string() {}"#;\n',
+            ["test_inject_a"],
+            extra=(
+                'const NOT_A_TEST: &str = "fn test_inject_26_disabled_in_string() {}";\n'
+                'const NOT_A_TEST_RAW: &str = r#"fn test_inject_27_disabled_in_raw_string() {}"#;\n'
+            ),
         )
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 1, f"expected exit 1, got {result.returncode}\nstdout: {result.stdout}"
-        assert "'26'" in result.stdout and "'27'" in result.stdout, (
-            f"expected string-embedded #26/#27 reported as missing, got: {result.stdout}"
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(
+            matrix_file,
+            [
+                _scenario("a", rust_test="test_inject_a"),
+                _scenario("wal-file-lock", rust_test="test_inject_26_disabled_in_string"),
+                _scenario("fat32", rust_test="test_inject_27_disabled_in_raw_string"),
+            ],
         )
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 1
+        assert "wal-file-lock" in result.stdout and "fat32" in result.stdout
 
-
-class TestRealDeclarationsStillDetected:
-    """注释/字符串不得干扰真实声明（行内注释、字符字面量、CRLF）。"""
-
-    def test_inline_comments_char_literal_and_raw_ident(self, tmp_path: Path) -> None:
+    def test_real_declarations_survive_inline_comments_and_char_literal(self, tmp_path: Path) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, CURRENT_RUST_SCENARIOS)
-        _append_text(
+        _write_rust(
             rust_file,
-            "const QUOTE: char = '\"';\n"
-            "let r#fn = 1;\n"
-            "#[test] // 行内属性注释\n"
-            "fn /* 行内块注释 */ test_inject_03_with_inline_comment() {}\n"
-            "/* 嵌套 /* 内层 */ 外层注释 */\n",
+            ["test_inject_a"],
+            extra=(
+                "const QUOTE: char = '\"';\n"
+                "let r#fn = 1;\n"
+                "#[test] // 行内属性注释\n"
+                "fn /* 行内块注释 */ test_inject_b_with_inline_comment() {}\n"
+                "/* 嵌套 /* 内层 */ 外层注释 */\n"
+            ),
         )
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 0, (
-            f"expected exit 0 when only real declarations exist, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(
+            matrix_file,
+            [
+                _scenario("a", rust_test="test_inject_a"),
+                _scenario("b", rust_test="test_inject_b_with_inline_comment"),
+            ],
         )
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 0, f"stdout: {result.stdout}\nstderr: {result.stderr}"
 
     def test_crlf_file_with_commented_declaration(self, tmp_path: Path) -> None:
         rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
         lines = [
-            "//! Rust sidecar 集成测试（CRLF 换行）。",
+            "//! CRLF 换行。",
+            "",
+            "#[test]",
+            "fn test_inject_a() {",
+            "}",
+            "",
+            "// fn test_inject_03_disabled_in_line_comment() {}",
             "",
         ]
-        for sn in (s for s in CURRENT_RUST_SCENARIOS if s != "03"):
-            lines.extend([f"/// #{sn} 场景测试。", "#[test]", f"fn test_inject_{sn}_scenario() {{", "}", ""])
-        lines.extend(["// fn test_inject_03_disabled_in_line_comment() {}", ""])
         rust_file.write_bytes("\r\n".join(lines).encode("utf-8"))
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 1, (
-            f"expected exit 1 for CRLF file with only commented #3, got {result.returncode}\nstdout: {result.stdout}"
+        matrix_file = tmp_path / "scenarios.yml"
+        _write_matrix(
+            matrix_file,
+            [
+                _scenario("a", rust_test="test_inject_a"),
+                _scenario("sidecar-crash-restart", rust_test="test_inject_03_disabled_in_line_comment"),
+            ],
         )
-        assert "'3'" in result.stdout, f"expected #3 reported as missing, got: {result.stdout}"
-
-
-# ============================================================================
-# 兜底：§17.6 矩阵格式异常 → 友好报错，exit 2
-# ============================================================================
-
-
-class TestMalformedMarkdown:
-    """兜底：pg_plan.md 中找不到 §17.6 矩阵时，脚本友好报错（exit 2）。"""
-
-    def test_no_section_17_6(self, tmp_path: Path) -> None:
-        rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, CURRENT_RUST_SCENARIOS)
-        # pg_plan.md 没有 §17.6 章节
-        pg_plan_file.write_text(
-            "# pg_plan.md (mock)\n\n## 17. 测试计划\n\n无 §17.6 矩阵。\n",
-            encoding="utf-8",
-        )
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 2, (
-            f"expected exit 2 for malformed markdown, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-        combined = result.stdout + result.stderr
-        assert "17.6" in combined or "matrix" in combined.lower() or "§17.6" in combined, (
-            f"expected §17.6/matrix mention in error, got: {combined}"
-        )
-
-    def test_no_matrix_table(self, tmp_path: Path) -> None:
-        """§17.6 章节存在但无矩阵表格 → 报错。"""
-        rust_file = tmp_path / "failure_injection.rs"
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_rust_file(rust_file, CURRENT_RUST_SCENARIOS)
-        pg_plan_file.write_text(
-            "# pg_plan.md (mock)\n\n### 17.6 失败注入测试\n\n本章无矩阵表格。\n\n## 18. 风险\n",
-            encoding="utf-8",
-        )
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 2, (
-            f"expected exit 2 for missing matrix table, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-
-
-# ============================================================================
-# 文件不存在兜底
-# ============================================================================
-
-
-class TestFileNotFound:
-    """rust/pg_plan 文件不存在时友好报错（exit 2）。"""
-
-    def test_rust_file_not_found(self, tmp_path: Path) -> None:
-        pg_plan_file = tmp_path / "pg_plan.md"
-        _write_pg_plan_file(pg_plan_file, EXPECTED_MATRIX_SCENARIOS)
-        rust_file = tmp_path / "nonexistent.rs"
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 2, (
-            f"expected exit 2 for missing rust file, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-        combined = result.stdout + result.stderr
-        assert "failure_injection" in combined.lower() or "rust" in combined.lower(), (
-            f"expected rust file mention in error, got: {combined}"
-        )
-
-    def test_pg_plan_file_not_found(self, tmp_path: Path) -> None:
-        rust_file = tmp_path / "failure_injection.rs"
-        _write_rust_file(rust_file, CURRENT_RUST_SCENARIOS)
-        pg_plan_file = tmp_path / "nonexistent.md"
-
-        result = _run_script(rust_file, pg_plan_file)
-
-        assert result.returncode == 2, (
-            f"expected exit 2 for missing pg_plan file, got {result.returncode}\n"
-            f"stdout: {result.stdout}\nstderr: {result.stderr}"
-        )
-        combined = result.stdout + result.stderr
-        assert "pg_plan" in combined.lower() or "reviews" in combined.lower(), (
-            f"expected pg_plan file mention in error, got: {combined}"
-        )
+        result = _run("--matrix", str(matrix_file), "--rust-path", str(rust_file))
+        assert result.returncode == 1
+        assert "sidecar-crash-restart" in result.stdout
