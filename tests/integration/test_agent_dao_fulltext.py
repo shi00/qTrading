@@ -74,19 +74,21 @@ async def _record_message(
     body_text: str | None = None,
     body_ref: str | None = None,
     search_text: str | None = None,
+    session_id: str = "s-ft",
+    role: MessageRole = MessageRole.ASSISTANT,
 ) -> int:
     request = RecordEventRequest(
         user_scope=USER_SCOPE,
-        session_id="s-ft",
+        session_id=session_id,
         message_id=f"m-{native_event_id}",
         native_event_id=native_event_id,
         event_kind=EventKind.PUBLIC_MESSAGE_SAVED,
         subject_id=f"m-{native_event_id}",
         subject_revision=1,
         payload_kind="public_message_saved.v1",
-        payload_canonical_json=json_doc({"role": "assistant"}),
+        payload_canonical_json=json_doc({"role": role.value}),
         occurred_at="2026-06-01T12:00:00.000000Z",
-        role=MessageRole.ASSISTANT,
+        role=role,
         body_text=body_text,
         body_ref=body_ref,
         search_text=search_text,
@@ -202,3 +204,89 @@ class TestSearchQuerySemantics:
         with pytest.raises(AgentServiceError) as exc:
             await dao.search_history(_q("正文"), user_scope=USER_SCOPE)
         assert exc.value.code == AgentErrorCode.OPERATION_UNKNOWN
+
+
+class TestSearchHistoryMessages:
+    """OPT-03：``SearchableHistorySource`` 的下推检索（命中 + 上下文窗口，真实 PG）。"""
+
+    async def test_hit_returns_context_window_in_ascending_order(self, real_embedded_pg) -> None:
+        dao = await _setup(real_embedded_pg.url)
+        await _seed_session(dao)
+        await _record_message(dao, "h1", search_text="第一问", role=MessageRole.USER)
+        await _record_message(dao, "h2", search_text="第一答")
+        await _record_message(dao, "h3", search_text="第二问：回撤阈值怎么定", role=MessageRole.USER)
+        await _record_message(dao, "h4", search_text="第二答")
+        await _record_message(dao, "h5", search_text="第三问", role=MessageRole.USER)
+
+        matches = await dao.search_history_messages(user_scope=USER_SCOPE, query="回撤阈值", limit=10, context_lines=2)
+
+        assert len(matches) == 1
+        match = matches[0]
+        assert match.session_id == "s-ft"
+        assert match.first_seq == 1  # 命中在第 3 条，向前取满 2 条
+        assert [row.text for row in match.messages] == [
+            "第一问",
+            "第一答",
+            "第二问：回撤阈值怎么定",
+            "第二答",
+            "第三问",
+        ]
+
+    async def test_cleaned_session_is_not_recallable(self, real_embedded_pg) -> None:
+        from sqlalchemy import update
+
+        from data.persistence.models import AgentSession
+
+        dao = await _setup(real_embedded_pg.url)
+        await _seed_session(dao)
+        await _record_message(dao, "c1", search_text="已清理的回撤结论")
+        async with dao.engine.begin() as conn:
+            await conn.execute(
+                update(AgentSession)
+                .where(AgentSession.user_scope == USER_SCOPE, AgentSession.session_id == "s-ft")
+                .values(cleaned_at=text("now()"))
+            )
+
+        assert await dao.search_history_messages(user_scope=USER_SCOPE, query="回撤结论") == ()
+
+    async def test_session_narrowing_unknown_session_is_empty(self, real_embedded_pg) -> None:
+        dao = await _setup(real_embedded_pg.url)
+        await _seed_session(dao)
+        await _record_message(dao, "n1", search_text="回撤结论")
+
+        assert await dao.search_history_messages(user_scope=USER_SCOPE, query="回撤结论", session_id="s-unknown") == ()
+        narrowed = await dao.search_history_messages(user_scope=USER_SCOPE, query="回撤结论", session_id="s-ft")
+        assert len(narrowed) == 1
+
+    async def test_terms_match_any_word_and_skip_private_body(self, real_embedded_pg) -> None:
+        dao = await _setup(real_embedded_pg.url)
+        await _seed_session(dao)
+        await _record_message(dao, "t1", search_text="回撤阈值与止损")
+        # 私有正文含关键词但公开投影不含 → 不得召回（R9）
+        await _record_message(dao, "t2", body_text="私有：回撤阈值", search_text="无关公开文本")
+
+        single = await dao.search_history_messages(user_scope=USER_SCOPE, query="止损")
+        both = await dao.search_history_messages(user_scope=USER_SCOPE, query="回撤阈值")
+        single_texts = [row.text for match in single for row in match.messages]
+        both_texts = [row.text for match in both for row in match.messages]
+        # 任一词命中即可；上下文可带出相邻同会话公开消息，但私有正文永不进入语料。
+        assert "回撤阈值与止损" in single_texts
+        assert "回撤阈值与止损" in both_texts
+        assert "私有：回撤阈值" not in single_texts
+        assert "私有：回撤阈值" not in both_texts
+
+    async def test_recall_index_present_after_upgrade(self, real_embedded_pg) -> None:
+        dao = await _setup(real_embedded_pg.url)
+        async with dao.engine.begin() as conn:
+            row = (
+                await conn.execute(
+                    text(
+                        "SELECT indexdef FROM pg_indexes "
+                        "WHERE indexname = 'idx_agent_message_history_public' "
+                        "AND tablename = 'agent_message'"
+                    )
+                )
+            ).first()
+        assert row is not None
+        assert "public_message_saved" in row.indexdef
+        assert "(user_scope, session_id, session_seq)" in row.indexdef

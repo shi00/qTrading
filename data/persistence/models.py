@@ -1657,6 +1657,15 @@ class AgentMessage(Base):
             postgresql_using="gin",
             postgresql_where=text("search_text IS NOT NULL"),
         ),
+        # 2.81.0 历史召回下推（SearchableHistorySource）：命中扫描与上下文窗口都按
+        # (用户域, 会话, 序号) 取公开投影行；部分索引只覆盖可召回语料。
+        Index(
+            "idx_agent_message_history_public",
+            "user_scope",
+            "session_id",
+            "session_seq",
+            postgresql_where=text("event_kind = 'public_message_saved' AND search_text IS NOT NULL"),
+        ),
     )
 
 

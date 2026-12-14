@@ -40,12 +40,19 @@ class _MessageRow:
 
 
 class _FakeDao:
-    def __init__(self, sessions: list[_SessionRow], messages: dict[str, list[_MessageRow]]) -> None:
+    def __init__(
+        self,
+        sessions: list[_SessionRow],
+        messages: dict[str, list[_MessageRow]],
+        matches: dict[str, list[_MatchRow]] | None = None,
+    ) -> None:
         self._sessions = sessions
         self._messages = messages
+        self._matches = matches or {}
         self.session_calls: list[tuple[str, int]] = []
         self.message_calls: list[tuple[str, str, int]] = []
         self.marker_calls: list[tuple[str | None, str | None]] = []
+        self.search_calls: list[dict[str, Any]] = []
 
     async def list_history_sessions(self, *, user_scope: str, limit: int) -> list[_SessionRow]:
         self.session_calls.append((user_scope, limit))
@@ -63,6 +70,35 @@ class _FakeDao:
         self.message_calls.append((user_scope, session_id, limit))
         self.marker_calls.append((cutoff_message_id, source_message_id))
         return self._messages.get(session_id, [])
+
+    async def search_history_messages(
+        self,
+        *,
+        user_scope: str,
+        query: str,
+        session_id: str | None = None,
+        limit: int = 10,
+        context_lines: int = 2,
+    ) -> list[_MatchRow]:
+        self.search_calls.append(
+            {
+                "user_scope": user_scope,
+                "query": query,
+                "session_id": session_id,
+                "limit": limit,
+                "context_lines": context_lines,
+            }
+        )
+        if session_id is None:
+            return [match for matches in self._matches.values() for match in matches]
+        return self._matches.get(session_id, [])
+
+
+@dataclass(frozen=True)
+class _MatchRow:
+    session_id: str
+    first_seq: int
+    messages: tuple[_MessageRow, ...]
 
 
 def _moment(day: int) -> datetime:
@@ -159,6 +195,73 @@ class TestRunHistory:
         await source.run_history(run_id="s-1")
 
         assert dao.marker_calls == [("m2", "m3"), (None, None)]
+
+
+class TestSearch:
+    """OPT-03：``SearchableHistorySource.search`` 下推到 DAO，只做投影与参数转发。"""
+
+    async def test_search_converts_hits_to_history_matches(self) -> None:
+        dao = _FakeDao(
+            [],
+            {},
+            {
+                "s-1": [
+                    _MatchRow(
+                        session_id="s-1",
+                        first_seq=3,
+                        messages=(
+                            _MessageRow("user", "回撤阈值怎么定？", _moment(1)),
+                            _MessageRow("assistant", "按最大回撤 15% 设阈值。", _moment(1)),
+                        ),
+                    )
+                ]
+            },
+        )
+
+        matches = await AgentDaoHistorySource(dao, user_scope="scope-a").search("回撤阈值", limit=5, context_lines=1)
+
+        assert len(matches) == 1
+        match = matches[0]
+        assert match.run_id == "s-1"
+        assert match.conversation_id is None
+        assert match.first_index == 3
+        assert isinstance(match.messages[0], ModelRequest)
+        assert isinstance(match.messages[0].parts[0], UserPromptPart)
+        assert match.messages[0].parts[0].content == "回撤阈值怎么定？"
+        assert isinstance(match.messages[1], ModelResponse)
+        assert dao.search_calls == [
+            {"user_scope": "scope-a", "query": "回撤阈值", "session_id": None, "limit": 5, "context_lines": 1}
+        ]
+
+    async def test_run_id_narrows_search(self) -> None:
+        dao = _FakeDao([], {}, {})
+
+        await AgentDaoHistorySource(dao, user_scope="scope-a").search("x", run_id="s-7")
+
+        assert dao.search_calls[0]["session_id"] == "s-7"
+
+    async def test_conversation_id_is_used_when_run_id_absent(self) -> None:
+        dao = _FakeDao([], {}, {})
+
+        await AgentDaoHistorySource(dao, user_scope="scope-a").search("x", conversation_id="s-8")
+
+        assert dao.search_calls[0]["session_id"] == "s-8"
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"query": "   "},
+            {"query": "x", "limit": 0},
+            {"query": "x", "context_lines": -1},
+            {"query": "x", "run_id": ""},
+        ],
+    )
+    async def test_invalid_arguments_are_empty_without_touching_dao(self, kwargs: dict[str, Any]) -> None:
+        dao = _FakeDao([], {}, {})
+        query = kwargs.pop("query")
+
+        assert await AgentDaoHistorySource(dao, user_scope="scope-a").search(query, **kwargs) == []
+        assert dao.search_calls == []
 
 
 class TestConstruction:

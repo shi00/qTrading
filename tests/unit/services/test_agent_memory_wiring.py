@@ -6,7 +6,7 @@ from typing import Any, cast
 
 import pytest
 from core.agent_types import AgentErrorCode, AgentServiceError
-from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.conversation_search import ConversationSearch, SearchableHistorySource
 from pydantic_ai_harness.memory import Memory, PostgresMemoryStore
 
 from services.agent_service.history_source import AgentDaoHistorySource
@@ -57,6 +57,10 @@ class TestCapabilities:
         assert isinstance(recall, ConversationSearch)
         assert recall.scope == "all"
         assert isinstance(recall.source, AgentDaoHistorySource)
+        # OPT-03：source 实现 search（原生识别为 SearchableHistorySource），
+        # 且不改写 max_scanned_messages（原生对可检索源传非默认值直接 UserError）。
+        assert isinstance(recall.source, SearchableHistorySource)
+        assert recall.max_scanned_messages == 2000
 
     def test_without_dao_only_memory_is_mounted(self) -> None:
         services = _services()
