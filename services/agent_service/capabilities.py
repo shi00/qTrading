@@ -689,6 +689,8 @@ def _project_openai_chat_payload(
                         # 无 tool_call_id 的重试反馈按用户文本发送（出站桥同口径）。
                         chat_messages.append({"role": "user", "content": text})
                 elif isinstance(part, RetryFeedbackPart):
+                    # 2.81.0：输出校验重试反馈不再带 tool_call_id（RetryPromptPart 弃用），
+                    # 同样按用户文本计入估算，保证滑窗预算与实际出站一致。
                     text = _project_tool_result_text(part.content)
                     if text is None:
                         return None
