@@ -12,9 +12,13 @@ ignored_vulnerabilities:
       diskcache is a transitive dependency (of llama_cpp_python) — the app source has
       no `import diskcache` and never deserializes untrusted input, so the risk stays
       MEDIUM (requires local write access to the cache dir).
+
+      Window: last_reviewed 2026-11-23; reevaluate_at capped to 2027-05-22 (180 days) per the
+      exemption-window guard. The vulnerability conclusion and mitigation are unchanged.
     reviewer: louis2sin@gmail.com
     added: 2026-05-22
-    reevaluate_at: 2027-05-23
+    last_reviewed: 2026-11-23
+    reevaluate_at: 2027-05-22
     upstream_issue: https://github.com/grantjenks/python-diskcache/issues/357
   - id: PYSEC-2026-2447
     package: diskcache
@@ -24,7 +28,10 @@ ignored_vulnerabilities:
       5.6.3 remains the latest PyPI release with no fixed version; mitigation unchanged:
       the app never imports diskcache directly and does not expose the cache directory
       to untrusted users.
+      Window: last_reviewed 2026-11-23; reevaluate_at capped to 2027-05-22 (180 days) per the
+      exemption-window guard. The vulnerability conclusion and mitigation are unchanged.
     reviewer: louis2sin@gmail.com
     added: 2026-09-16
-    reevaluate_at: 2027-05-23
+    last_reviewed: 2026-11-23
+    reevaluate_at: 2027-05-22
     upstream_issue: https://github.com/grantjenks/python-diskcache/issues/357
