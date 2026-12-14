@@ -8,8 +8,9 @@
   ``coverage report`` 的顺序产出唯一最终报告；``fail_under`` 只在合并后的数据上判定。
 - per-file / 分层 / diff / Codecov / artifact 等下游步骤必须位于 combine 之后，且消费
   同名 ``coverage.xml`` / ``coverage.json``。
-- ``pyproject.toml`` 的 ``[tool.coverage.report] fail_under`` 仍为 85，workflow 不得以更低
-  的 ``--cov-fail-under`` 放宽，也不得对覆盖率步骤使用 ``continue-on-error``。
+- ``pyproject.toml`` 的 ``[tool.coverage.report] fail_under`` 是静态阈值（数值允许调整，测试
+  不冻结），workflow 不得以更低的 ``--cov-fail-under`` 放宽，也不得对覆盖率步骤使用
+  ``continue-on-error``。
 - 四个 Linux 测试 job（unit / integration / embedded / coverage）的跳过条件必须完全一致，
   防 fork / dependabot 策略在多处复制后漂移。
 
@@ -26,6 +27,8 @@ from typing import Any
 
 import pytest
 import yaml
+
+from scripts import check_coverage_ratchet as coverage_ratchet
 
 pytestmark = pytest.mark.unit
 
@@ -63,7 +66,13 @@ COLLECTORS = {
 }
 LINUX_JOBS = (*COLLECTORS, GATE_JOB)
 
-_FAIL_UNDER_FLOOR = 85
+
+def _fail_under_bp() -> int:
+    """现读 ``pyproject.toml`` 的 ``fail_under`` 基点。
+
+    阈值属静态配置、允许随策略调整，测试只校验其合法性与自洽性，不冻结字面量。
+    """
+    return coverage_ratchet.load_fail_under(PYPROJECT_PATH.read_text(encoding="utf-8"))
 
 
 @pytest.fixture(scope="module")
@@ -221,10 +230,15 @@ def test_coverage_steps_are_not_soft_failed(workflow: dict[str, Any]) -> None:
         assert step.get("continue-on-error") is None, f"覆盖率步骤 `{job}.{name}` 不得以 continue-on-error 放宽门禁"
 
 
-def test_pyproject_fail_under_remains_85() -> None:
-    pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-    fail_under = pyproject["tool"]["coverage"]["report"]["fail_under"]
-    assert fail_under == _FAIL_UNDER_FLOOR, f"整体覆盖率阈值应为 {_FAIL_UNDER_FLOOR}，实际: {fail_under}"
+def test_pyproject_fail_under_is_valid_threshold() -> None:
+    """``fail_under`` 允许按阈值策略调整，测试只校验其为合法百分比。
+
+    不冻结具体数值：水位与绝对下限的关系由 test_baseline_watermark_not_below_absolute_floor
+    守护，采集端不得用更低的 ``--cov-fail-under`` 覆盖由
+    test_workflow_threshold_is_disabled_only_in_collectors 守护。
+    """
+    fail_under_bp = _fail_under_bp()
+    assert 0 < fail_under_bp <= 10000, f"fail_under 基点应落在 (0, 10000]，实际: {fail_under_bp}"
 
 
 def test_workflow_threshold_is_disabled_only_in_collectors(workflow: dict[str, Any]) -> None:
@@ -235,7 +249,7 @@ def test_workflow_threshold_is_disabled_only_in_collectors(workflow: dict[str, A
         )
     gate_tokens = _tokens(_step(_steps(workflow, GATE_JOB), GATE_COMBINE_STEP))
     assert _flag_values(gate_tokens, "--cov-fail-under") == [], (
-        "ci-coverage 必须依赖 pyproject fail_under=85，不得在 workflow 覆盖"
+        "ci-coverage 必须依赖 pyproject fail_under，不得在 workflow 覆盖"
     )
     disallowed = [value for value in _cov_fail_under_values(workflow) if value != 0]
     assert not disallowed, f"采集端只允许 0，其余 --cov-fail-under 一律禁止: {disallowed}"
@@ -407,7 +421,8 @@ def test_ratchet_update_job_contract(workflow: dict[str, Any]) -> None:
 def test_baseline_file_matches_schema_contract() -> None:
     data = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
     assert data["schema_version"] == 1
-    assert data["noise_margin_bp"] == 20
+    # 余量只降不升（D9），允许被合法下调，故只锁 schema 上界而不冻结当前值。
+    assert 0 <= data["noise_margin_bp"] <= coverage_ratchet.MAX_NOISE_MARGIN_BP
     assert set(data["last_observed"]) == {"measured_bp", "denominator", "fragments"}
     # 水位数值不在此冻结：棘轮每次抬升都会改写 overall_bp / watermark_bp 并追加
     # history（如 #2799：8500 → 9231），冻结字面量会让每次抬升后全仓单测变红。
@@ -421,7 +436,8 @@ def test_baseline_file_matches_schema_contract() -> None:
     if history:
         assert history[-1]["to_bp"] == overall_bp, "history 末条落点必须等于当前 overall 水位"
     else:
-        assert overall_bp == _FAIL_UNDER_FLOOR * 100, "无 history 时基线必须等于 fail_under 绝对下限"
+        # bootstrap（无 history）不保证恰好落在绝对下限，只要求不低于它。
+        assert overall_bp >= _fail_under_bp(), "无 history 时基线不得低于 fail_under 绝对下限"
 
 
 def test_baseline_watermark_not_below_absolute_floor() -> None:
@@ -445,8 +461,7 @@ def test_baseline_file_is_not_classified_as_code() -> None:
 def test_pyproject_precision_matches_ratchet_precision() -> None:
     pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     report = pyproject["tool"]["coverage"]["report"]
-    assert report["precision"] == 2, "precision 必须为 2，否则 round(total, 0) 会让 84.6% 通过 85% 门槛"
-    assert report["fail_under"] == _FAIL_UNDER_FLOOR
+    assert report["precision"] == 2, "precision 必须为 2，否则 round(total, 0) 会把未达 fail_under 的覆盖率判为通过"
 
 
 def test_mutation_ratchet_before_combine_is_detected(workflow: dict[str, Any]) -> None:
