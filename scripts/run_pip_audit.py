@@ -16,6 +16,12 @@ fail-closed 退出（绝不静默覆盖）。
 PyPI 漏洞库（不在本机解析/安装），使 Linux Runner 也能审计 Windows / macOS 专属
 依赖；依赖 extras 上下文的 marker 无法安全展开，跳过并计入报告摘要（不静默忽略）。
 
+M5-2：豁免条目除 ``reevaluate_at`` 过期检查外，另有两项守卫——
+① **最长窗口**：``reevaluate_at - last_reviewed``（缺 ``last_reviewed`` 时回退
+``added``）不得超过 :data:`_MAX_EXEMPTION_WINDOW_DAYS` 天，禁止一次延期一年失控；
+② **僵尸豁免**：白名单 ``package`` 必须仍出现在被审计的 requirements 清单中，
+依赖已移除却保留豁免即报错（条件不再命中必须回收）。两者均 fail-closed。
+
 Usage:
     python scripts/run_pip_audit.py --requirements requirements.txt requirements-optional.txt requirements-dev.txt --allowlist .security/audit-allowlist.yml
     python scripts/run_pip_audit.py --requirements requirements.txt --allowlist .security/audit-allowlist.yml --all-platforms
@@ -69,6 +75,10 @@ _TRANSIENT_NETWORK_MARKERS = (
 _EXACT_PIN_RE = re.compile(r"^==(?P<version>[^*]+)$")
 # marker 中引用 `extra` 变量时，脱离 extras 上下文无法求值/展开（全平台审计时显式跳过）。
 _EXTRA_MARKER_RE = re.compile(r"\bextra\b")
+
+# M5-2：单次豁免窗口上限。窗口锚点为最近一次人工复核（last_reviewed，缺省回退 added），
+# 超过上限即 fail-closed（重新复核而非直接续期），避免「一次延期一年」失控。
+_MAX_EXEMPTION_WINDOW_DAYS = 180
 
 
 class MergeError(Exception):
@@ -138,36 +148,150 @@ def load_allowlist(allowlist_path: Path) -> dict:
         return yaml.safe_load(f) or {}
 
 
+def _parse_business_date(value: object, *, field: str, vuln_id: str) -> date | None:
+    """把允许清单日期字段解析为 ``date``；格式非法时打印错误并返回 None。
+
+    YAML 会把裸 ``YYYY-MM-DD`` 解析为 ``datetime.date``，带时间的写法解析为
+    ``datetime.datetime``（``date`` 的子类，须先判）；字符串走 ``YYYY-MM-DD`` 解析。
+    业务日期无时区语义，一律按日期比较，避免 datetime/date 混比抛 TypeError 或差一天。
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    try:
+        return date.fromisoformat(str(value).strip())
+    except ValueError:
+        print(f"ERROR: Invalid {field} date format for {vuln_id}: {value}")
+        return None
+
+
 def check_expired_vulnerabilities(allowlist: dict) -> list[str]:
+    """返回已过期（``reevaluate_at`` 到期）的豁免 id 列表；空列表表示未过期。"""
     expired = []
     today = get_now().date()
 
     vulns = allowlist.get("ignored_vulnerabilities", [])
     for vuln in vulns:
         vuln_id = vuln.get("id", "UNKNOWN")
-        reevaluate_at_str = vuln.get("reevaluate_at")
+        reevaluate_at_raw = vuln.get("reevaluate_at")
 
-        if not reevaluate_at_str:
+        if not reevaluate_at_raw:
             print(f"WARNING: Vulnerability {vuln_id} has no reevaluate_at date")
             continue
 
-        try:
-            if isinstance(reevaluate_at_str, date):
-                reevaluate_at = reevaluate_at_str
-            else:
-                reevaluate_at = datetime.strptime(reevaluate_at_str, "%Y-%m-%d").date()  # noqa: DTZ007  # 人工填写的 YYYY-MM-DD 业务日期字符串无时区语义
-        except ValueError:
-            print(f"ERROR: Invalid date format for {vuln_id}: {reevaluate_at_str}")
-            sys.exit(1)
+        reevaluate_at = _parse_business_date(reevaluate_at_raw, field="reevaluate_at", vuln_id=vuln_id)
+        if reevaluate_at is None:
+            expired.append(vuln_id)
+            continue
 
         if today >= reevaluate_at:
             expired.append(vuln_id)
-            print(f"ERROR: Vulnerability {vuln_id} has expired (reevaluate_at: {reevaluate_at_str})")
+            print(f"ERROR: Vulnerability {vuln_id} has expired (reevaluate_at: {reevaluate_at_raw})")
             print(f"  Package: {vuln.get('package', 'UNKNOWN')}")
-            print(f"  Reason: {vuln.get('reason', 'No reason provided')[:100]}...")
+            print(f"  Reason: {str(vuln.get('reason', 'No reason provided'))[:100]}...")
             print(f"  Reviewer: {vuln.get('reviewer', 'UNKNOWN')}")
 
     return expired
+
+
+def check_exemption_windows(allowlist: dict) -> list[str]:
+    """校验单次豁免窗口不超过 :data:`_MAX_EXEMPTION_WINDOW_DAYS` 天。
+
+    窗口 = ``reevaluate_at - last_reviewed``；缺 ``last_reviewed`` 时回退 ``added``
+    （向后兼容旧条目）。既无 ``last_reviewed`` 也无 ``added`` 时无法约束窗口，
+    fail-closed 报错。
+    """
+    violations: list[str] = []
+
+    for vuln in allowlist.get("ignored_vulnerabilities", []):
+        vuln_id = vuln.get("id", "UNKNOWN")
+        reevaluate_at_raw = vuln.get("reevaluate_at")
+        if not reevaluate_at_raw:
+            # 缺 reevaluate_at 已由 check_expired_vulnerabilities 报 WARNING，无窗口可算。
+            continue
+
+        reevaluate_at = _parse_business_date(reevaluate_at_raw, field="reevaluate_at", vuln_id=vuln_id)
+        if reevaluate_at is None:
+            violations.append(vuln_id)
+            continue
+
+        last_reviewed_raw = vuln.get("last_reviewed") or vuln.get("added")
+        if not last_reviewed_raw:
+            print(
+                f"ERROR: Vulnerability {vuln_id} has neither 'last_reviewed' nor 'added' date; "
+                f"the {_MAX_EXEMPTION_WINDOW_DAYS}-day exemption window cannot be bounded"
+            )
+            violations.append(vuln_id)
+            continue
+
+        last_reviewed = _parse_business_date(last_reviewed_raw, field="last_reviewed/added", vuln_id=vuln_id)
+        if last_reviewed is None:
+            violations.append(vuln_id)
+            continue
+
+        window_days = (reevaluate_at - last_reviewed).days
+        if window_days < 0:
+            print(
+                f"ERROR: Vulnerability {vuln_id} has reevaluate_at ({reevaluate_at}) before "
+                f"last_reviewed ({last_reviewed}); the exemption window is negative"
+            )
+            violations.append(vuln_id)
+        elif window_days > _MAX_EXEMPTION_WINDOW_DAYS:
+            print(
+                f"ERROR: Vulnerability {vuln_id} exemption window is {window_days} days, exceeding the "
+                f"{_MAX_EXEMPTION_WINDOW_DAYS}-day cap (last_reviewed: {last_reviewed}, "
+                f"reevaluate_at: {reevaluate_at}); re-review the vulnerability instead of extending the window"
+            )
+            violations.append(vuln_id)
+
+    return violations
+
+
+def _canonical_package_name(raw: object) -> str | None:
+    """把允许清单 ``package`` 规范化为与 requirements 可比的名字（大小写 / ``-`` / ``_`` 归一）。"""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return canonicalize_name(Requirement(text).name)
+    except InvalidRequirement:
+        return canonicalize_name(text)
+
+
+def audited_package_names(merged: MergedRequirements) -> set[str]:
+    """合并清单中的全部包名（精确锁定与原文透传的非锁定行都计入）。"""
+    names = {entry.name for entry in merged.pinned}
+    for line in merged.passthrough:
+        if line.startswith("-"):
+            continue
+        try:
+            names.add(canonicalize_name(Requirement(line).name))
+        except InvalidRequirement:
+            continue
+    return names
+
+
+def check_zombie_exemptions(allowlist: dict, audited_packages: set[str]) -> list[str]:
+    """校验白名单 ``package`` 仍被审计（依赖已移除的豁免 = 僵尸豁免，必须回收）。"""
+    zombies: list[str] = []
+
+    for vuln in allowlist.get("ignored_vulnerabilities", []):
+        vuln_id = vuln.get("id", "UNKNOWN")
+        raw_package = vuln.get("package", "")
+        package_name = _canonical_package_name(raw_package)
+        if package_name is None:
+            print(f"ERROR: Vulnerability {vuln_id} has no usable 'package' field: {raw_package!r}")
+            zombies.append(vuln_id)
+            continue
+        if package_name not in audited_packages:
+            print(
+                f"ERROR: Vulnerability {vuln_id} is a stale (zombie) exemption: package "
+                f"'{raw_package}' is no longer present in the audited requirements; remove this entry"
+            )
+            zombies.append(vuln_id)
+
+    return zombies
 
 
 def get_ignore_flags(allowlist: dict) -> list[str]:
@@ -355,6 +479,7 @@ def run_pip_audit(
     ignore_flags: list[str],
     *,
     all_platforms: bool = False,
+    allowlist: dict | None = None,
 ) -> int:
     exit_code = 0
 
@@ -378,6 +503,15 @@ def run_pip_audit(
         return 1
 
     _print_merge_summary(merged, requirements_files)
+
+    # M5-2：僵尸豁免守卫。以「本次真正被审计的包名集合」为判据（而非另行粗略解析原文），
+    # 保证 extras-only / 平台 marker / 非锁定行等场景不会因口径差异误报。
+    if allowlist is not None:
+        zombies = check_zombie_exemptions(allowlist, audited_package_names(merged))
+        if zombies:
+            print(f"\nERROR: {len(zombies)} stale (zombie) exemption(s) found in the allowlist!")
+            print("Remove the entry(ies) listed above from the allowlist: the package is no longer audited.")
+            return 1
 
     if all_platforms:
         groups, skipped = _expand_all_platforms(merged)
@@ -455,6 +589,7 @@ def main() -> None:
     allowlist = load_allowlist(allowlist_path)
 
     print(f"Loaded allowlist from: {allowlist_path}")
+    print(f"Exemption window cap: {_MAX_EXEMPTION_WINDOW_DAYS} days (reevaluate_at - last_reviewed/added)")
     vulns = allowlist.get("ignored_vulnerabilities", [])
     print(f"Ignored vulnerabilities: {len(vulns)}")
     for vuln in vulns:
@@ -462,15 +597,28 @@ def main() -> None:
 
     expired = check_expired_vulnerabilities(allowlist)
     if expired:
-        print(f"\nERROR: {len(expired)} vulnerability ignore(s) have expired!")
+        print(f"\nERROR: {len(expired)} vulnerability ignore(s) have expired or carry invalid dates!")
         print("Please review and either:")
         print("  1. Update the reevaluate_at date if the vulnerability is still acceptable")
         print("  2. Remove the ignore if the vulnerability has been fixed")
         print("  3. Update the package to a fixed version")
         sys.exit(1)
 
+    window_violations = check_exemption_windows(allowlist)
+    if window_violations:
+        print(f"\nERROR: {len(window_violations)} vulnerability ignore(s) exceed the exemption window cap!")
+        print("Re-review the vulnerability and refresh 'last_reviewed', keeping")
+        print(f"'reevaluate_at' within {_MAX_EXEMPTION_WINDOW_DAYS} days of the review date.")
+        sys.exit(1)
+
     ignore_flags = get_ignore_flags(allowlist)
-    exit_code = run_pip_audit(args.requirements, args.sources, ignore_flags, all_platforms=args.all_platforms)
+    exit_code = run_pip_audit(
+        args.requirements,
+        args.sources,
+        ignore_flags,
+        all_platforms=args.all_platforms,
+        allowlist=allowlist,
+    )
 
     sys.exit(exit_code)
 
