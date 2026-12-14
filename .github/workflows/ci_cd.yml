@@ -538,7 +538,7 @@ jobs:
           # 名称含 shard：upload-artifact 不允许同一 run 内重名工件（4 个分片并行上传）。
           name: test-reports-unit-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.shard }}
           path: junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
       # 覆盖率片段（非文本、无需脱敏）：由 ci-coverage 统一下载合并后出报告。
       - name: Upload coverage fragment
@@ -654,7 +654,7 @@ jobs:
         with:
           name: test-reports-integration-${{ runner.os }}-${{ matrix.python-version }}
           path: junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload coverage fragment
         if: always()
@@ -774,7 +774,7 @@ jobs:
         with:
           name: test-reports-embedded-${{ runner.os }}-${{ matrix.python-version }}
           path: junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload coverage fragment
         if: always()
@@ -893,7 +893,7 @@ jobs:
           path: |
             coverage.xml
             coverage.json
-          retention-days: 14
+          retention-days: 7
 
   # 覆盖率棘轮基线守卫：常驻 job，不随 Changes 分类跳过。
   # 只改 coverage-baseline.json 的 PR 会被 `Changes` 判为非代码类，ci-coverage 整 job 跳过；
@@ -1354,7 +1354,7 @@ jobs:
             junit-e2e.xml
             e2e-artifacts/
             logs/e2e-flet-app.log
-          retention-days: 14
+          retention-days: 7
 
   ci-checks-windows:
     name: Code Quality & Unit Tests (Windows)
@@ -1519,7 +1519,7 @@ jobs:
           # Windows 侧不再生成 coverage.xml/json（覆盖率由 Linux ci-checks 产出），此处只传 junit。
           path: |
             junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
   embedded-tests:
     name: Embedded PG Tests (${{ matrix.os }})
@@ -2004,7 +2004,7 @@ jobs:
             junit-skip-revalidation-${{ matrix.group }}.xml
             e2e-artifacts/
             logs/e2e-flet-app.log
-          retention-days: 30
+          retention-days: 7
 
   e2e-sidecar-real-smoke:
     # P3-E2E-Sidecar-Ready-Path: 真实 sidecar smoke E2E，验证 ready → migration → 主界面渲染路径。
@@ -2169,7 +2169,7 @@ jobs:
             e2e-artifacts/
             logs/e2e-flet-app.log
             sidecar-logs/
-          retention-days: 30
+          retention-days: 7
           if-no-files-found: ignore
 
   requirements-drift:
