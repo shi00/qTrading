@@ -890,8 +890,12 @@ jobs:
         run: python scripts/check_per_file_coverage.py --report
 
       - name: Check diff coverage
+        # 仅 PR / merge_group 有「本分支相对 base」的差异；push main / schedule 上
+        # HEAD 与 base 相同，运行只会空跑一次 git fetch + 0 行 diff。
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: |
-          BASE="${{ github.event.pull_request.base.ref }}"
+          BASE="${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}"
+          BASE="${BASE#refs/heads/}"
           BASE="${BASE:-main}"
           # 禁止浅取：checkout 已 fetch-depth: 0，`--depth=1` 会让 origin/$BASE 失去祖先，
           # `git merge-base` 不可算，check_diff_coverage.py 将以 fail-closed exit 2。
