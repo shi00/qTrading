@@ -95,4 +95,5 @@
 - 复权口径：跨期收益使用一致且显式的复权口径（qfq/hfq/raw 不混用），复权因子未知已作为结果级告警标注（不得按恒等 1.0 静默处理）
 - 结论标注：对受「已知限制」影响的指标（基本面/行业/质量未核区间），结论或报告 UI 显式标注不可信条件
 - 单测：新逻辑经 `tests/unit/` 覆盖（按 [docs/guides/testing.md](../guides/testing.md) 模板编写）
+- 量化零漂移：修改策略/回测数值路径或依赖后，`python scripts/upgrade_golden_snapshot.py --check` 须输出 `SAME`（CI 由 `ci_cd.yml` 的 `golden-snapshot-guard` job 强制，见 [docs/guides/ci-cd.md](../guides/ci-cd.md)「CI Job 矩阵」第 11 项）；确属预期的结果变化须在 PR 中报告漂移项与依据后重建 expected，不得直接 `--update` 掩盖
 - 最小验证命令：对照 [CONTRIBUTING.md](../../CONTRIBUTING.md)「变更类型 → 最小验证子集」该改动范围对应最小子集；另在提交前运行 `python scripts/check_redlines.py`，确认 R24 无「新增」命中（`[FROZEN]` 为存量冻结、不阻断）

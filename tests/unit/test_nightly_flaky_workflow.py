@@ -56,6 +56,7 @@ EXPECTED_ISSUE_TITLES = {
 # 5 分片 × 每片 2 轮 = 完整 10 轮；run-offset 必须按分片数递增，否则报告名冲突。
 EXPECTED_SHARD_OFFSETS = {"0": "0", "1": "2", "2": "4", "3": "6", "4": "8"}
 # `CI Gate` 的 needs 是 required check 的判定范围：拆分不得增删（尤其不得混入 advisory job）。
+# `golden-snapshot-guard`（M5-6 回测金标准快照门禁）是常驻阻断型 job，按设计进入该范围。
 CI_GATE_NEEDS = {
     "changes",
     "lint-fast",
@@ -66,6 +67,7 @@ CI_GATE_NEEDS = {
     "ci-coverage",
     "coverage-ratchet-guard",
     "ci-checks-static",
+    "golden-snapshot-guard",
     "ci-checks-db",
     "ci-checks-windows",
     "e2e-tests-windows",
