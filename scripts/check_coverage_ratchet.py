@@ -12,7 +12,8 @@
 ------------
 ``--check``
     用合并后的 ``coverage.json`` 重算整体基点，与 ``max(effective_bp, fail_under*100)``
-    比较，低于门槛退出 1。
+    比较，低于门槛退出 1；分母较 ``last_observed`` 缩水 >2% 且基线未按 ``lower`` 流程登记
+    理由时同样退出 1（D7 分母缩水守卫，防止靠 ``omit`` / 删模块刷高百分比）。
 ``--guard [--base <rev>] [--main-tip <rev>]``
     纯静态校验：基线 schema、自洽性（水位不低于绝对下限、不超过最近实测）、相对
     ``--base`` / ``--main-tip`` 的不回退、以及「抬升形态必须等于 ``--write`` 的输出」。
@@ -48,7 +49,10 @@ PYPROJECT_NAME = "pyproject.toml"
 SCHEMA_VERSION = 1
 HISTORY_LIMIT = 50
 MAX_NOISE_MARGIN_BP = 50
+# ``--write``：分母缩水 >1% 拒绝抬升（抬升是自动写回，容忍度更窄）。
 DENOMINATOR_SHRINK_RATIO = 0.99
+# ``--check``：分母缩水 >2% 阻断 PR（允许常规重构删除 ≤2% 代码；更大幅度的口径调整须走 lower 审批）。
+CHECK_DENOMINATOR_SHRINK_RATIO = 0.98
 ZERO_SHA = "0" * 40
 _FULL_BP = 10000
 
@@ -106,6 +110,9 @@ def validate_baseline(data: object) -> dict[str, Any]:
     if not isinstance(last_observed, dict):
         raise RatchetInputError("last_observed 必须为 JSON 对象")
     for key in ("measured_bp", "denominator", "fragments"):
+        # 键名 ``fragments`` 为历史 schema 兼容保留（schema_version 仍为 1）：其语义是
+        # ``coverage.json`` 覆盖到的源码文件数，不是 ``.coverage.*`` 片段数；片段完整性由
+        # ``ci_cd.yml`` 的 combine 步骤断言。
         _require_non_negative_int(last_observed.get(key), f"last_observed.{key}")
     history = data.get("history")
     if not isinstance(history, list):
@@ -149,7 +156,9 @@ def load_fail_under(text: str) -> int:
 def summarize_coverage(path: Path) -> tuple[int, int, int]:
     """从 ``coverage.json`` 重算整体基点。
 
-    返回 ``(measured_bp, denominator, fragments)``；分母 = 语句数 +（启用分支时的）分支数。
+    返回 ``(measured_bp, denominator, measured_files)``；分母 = 语句数 +（启用分支时的）
+    分支数，``measured_files`` 为报告覆盖到的源码文件数（**不是** ``.coverage.*`` 片段数：
+    片段齐全性由 ``ci_cd.yml`` 的 combine 步骤断言，两者口径不可混用）。
     ``meta.branch_coverage`` 缺失或非布尔时无法判定口径，按 fail-closed 退出 2。
     """
     if not path.is_file():
@@ -182,8 +191,8 @@ def summarize_coverage(path: Path) -> tuple[int, int, int]:
     if denominator <= 0:
         raise RatchetInputError(f"{path} 的分母（语句+分支）为 0，无法计算整体覆盖率")
     files = data.get("files")
-    fragments = len(files) if isinstance(files, dict) else 0
-    return covered * _FULL_BP // denominator, denominator, fragments
+    measured_files = len(files) if isinstance(files, dict) else 0
+    return covered * _FULL_BP // denominator, denominator, measured_files
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
@@ -339,20 +348,46 @@ def _assert_self_consistent(data: dict[str, Any], fail_under: int) -> None:
         )
 
 
+def _has_lower_approval(baseline: dict[str, Any]) -> bool:
+    """基线是否已按既有 ``lower`` 流程登记下调理由（D7 分母缩水守卫的豁免依据）。
+
+    ``--check`` 没有参考版本、无法判定条目新旧，故这里只做「存在性」判断（形态与
+    ``_has_new_valid_lower`` 一致：``to_bp`` 等于当前水位且双字段自洽）；条目是否为本次
+    新增由常驻守卫 ``--guard`` 相对 merge-base / ``origin/main`` 校验，避免复用历史条目。
+    """
+    target = baseline["overall_bp"]
+    return target == baseline["watermark_bp"] and any(
+        entry["kind"] == "lower" and entry["to_bp"] == target for entry in baseline["history"]
+    )
+
+
 def run_check(coverage_path: Path, baseline_path: Path, pyproject_path: Path) -> int:
-    measured, denominator, fragments = summarize_coverage(coverage_path)
+    measured, denominator, measured_files = summarize_coverage(coverage_path)
     baseline = load_baseline(baseline_path)
     fail_under = load_fail_under(pyproject_path.read_text(encoding="utf-8"))
     effective = effective_bp(baseline)
     threshold = max(effective, fail_under)
     print(
-        f"覆盖率达到 {_format_bp(measured)}（分母 {denominator}，片段 {fragments}）；"
+        f"覆盖率达到 {_format_bp(measured)}（分母 {denominator}，覆盖文件 {measured_files}）；"
         f"门槛 {_format_bp(threshold)}（基线 {_format_bp(effective)}，绝对下限 {_format_bp(fail_under)}）"
     )
     if measured < threshold:
         print(
             f"::error::整体覆盖率 {_format_bp(measured)} 低于棘轮门槛 {_format_bp(threshold)}："
             "请补充测试；确需下调水位须在历史中登记 lower 条目并走审批",
+            file=sys.stderr,
+        )
+        return 1
+    previous_denominator = baseline["last_observed"]["denominator"]
+    if (
+        previous_denominator > 0
+        and denominator < previous_denominator * CHECK_DENOMINATOR_SHRINK_RATIO
+        and not _has_lower_approval(baseline)
+    ):
+        print(
+            f"::error::覆盖率分母从 {previous_denominator} 缩水到 {denominator}（>2%），"
+            "疑似通过 [tool.coverage.run].omit / 删模块刷高百分比；"
+            f"确属口径调整须在 {BASELINE_NAME} 的 history 登记 lower 条目（reason / approved_by）后再跑",
             file=sys.stderr,
         )
         return 1
@@ -463,7 +498,7 @@ def _timestamp(value: str | None) -> str:
 
 
 def run_write(args: argparse.Namespace) -> int:
-    measured, denominator, fragments = summarize_coverage(args.coverage_file)
+    measured, denominator, measured_files = summarize_coverage(args.coverage_file)
     baseline = load_baseline(args.baseline)
     last_observed = baseline["last_observed"]
     if last_observed["denominator"] > 0 and denominator < last_observed["denominator"] * DENOMINATOR_SHRINK_RATIO:
@@ -490,7 +525,8 @@ def run_write(args: argparse.Namespace) -> int:
     baseline["last_observed"] = {
         "measured_bp": measured,
         "denominator": denominator,
-        "fragments": fragments,
+        # 键名保持 ``fragments``（schema_version 1 兼容），语义为覆盖到的源码文件数。
+        "fragments": measured_files,
     }
     history = [entry for entry in baseline["history"] if isinstance(entry, dict)]
     history.append(
@@ -506,7 +542,7 @@ def run_write(args: argparse.Namespace) -> int:
     args.baseline.write_text(json.dumps(baseline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     print(
         f"write: 基线 {_format_bp(effective)} -> {_format_bp(candidate)}"
-        f"（实测 {_format_bp(measured)}，分母 {denominator}，片段 {fragments}）"
+        f"（实测 {_format_bp(measured)}，分母 {denominator}，覆盖文件 {measured_files}）"
     )
     return 0
 

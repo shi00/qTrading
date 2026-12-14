@@ -1,7 +1,8 @@
 """``scripts/check_coverage_ratchet.py`` 三模式契约单测（覆盖率单向棘轮）。
 
 守护目标（对应 Plans.md「CI 覆盖率阈值单向棘轮」§2.2）：
-- ``--check``：整数基点重算、``max(有效水位, fail_under*100)`` 门槛、0.5bp 边界、输入非法退出 2。
+- ``--check``：整数基点重算、``max(有效水位, fail_under*100)`` 门槛、0.5bp 边界、输入非法退出 2、
+  D7 分母缩水（>2%）阻断（``lower`` 条目豁免）。
 - ``--guard``：schema、bootstrap（全 0 base / base 无文件）、跨版本单调性、D6 双基准、
   D8 跨版本 ``fail_under`` 下限、D9 余量只降不升（不可被 lower 豁免）、``lower`` 唯一降级通道、
   抬升形态唯一性（必须等于 ``--write`` 输出）、不可达基线。
@@ -139,10 +140,19 @@ def _guard_args(workdir: SimpleNamespace, *extra: str) -> list[str]:
 
 def test_summarize_coverage_counts_lines_and_branches(workdir: SimpleNamespace) -> None:
     _write_json(workdir.coverage, _coverage(90, 100, covered_branches=10, num_branches=20))
-    measured, denominator, fragments = ratchet.summarize_coverage(workdir.coverage)
+    measured, denominator, measured_files = ratchet.summarize_coverage(workdir.coverage)
     assert measured == 8333
     assert denominator == 120
-    assert fragments == 1
+    assert measured_files == 1
+
+
+def test_summarize_coverage_reports_measured_file_count(workdir: SimpleNamespace) -> None:
+    """第三个返回值是 ``coverage.json`` 覆盖到的源码文件数，不是 ``.coverage.*`` 片段数。"""
+    report = _coverage(85, 100, branch=False)
+    report["files"] = {"a.py": {}, "b.py": {}, "c.py": {}}
+    _write_json(workdir.coverage, report)
+    _, _, measured_files = ratchet.summarize_coverage(workdir.coverage)
+    assert measured_files == 3
 
 
 def test_summarize_coverage_statement_only_when_branch_disabled(workdir: SimpleNamespace) -> None:
@@ -293,6 +303,60 @@ def test_check_rejects_invalid_baseline(workdir: SimpleNamespace) -> None:
         )
         == 2
     )
+
+
+# ---- --check：D7 分母缩水守卫 ----
+
+
+def _check_args(workdir: SimpleNamespace) -> list[str]:
+    return [
+        "--check",
+        "--coverage-file",
+        str(workdir.coverage),
+        "--baseline",
+        str(workdir.baseline),
+        "--pyproject",
+        str(workdir.pyproject),
+    ]
+
+
+def test_check_rejects_denominator_shrink(workdir: SimpleNamespace) -> None:
+    """D7：PR 侧分母缩水 >2% 必须阻断（防靠 omit / 删模块刷高百分比）。"""
+    _write_json(workdir.coverage, _coverage(9000, 9000, branch=False))
+    _write_json(
+        workdir.baseline, _baseline(last_observed={"measured_bp": 9000, "denominator": 10000, "fragments": 300})
+    )
+    assert ratchet.main(_check_args(workdir)) == 1
+
+
+def test_check_allows_small_denominator_drift(workdir: SimpleNamespace) -> None:
+    """常规重构删除 ≤2% 代码不误伤。"""
+    _write_json(workdir.coverage, _coverage(9801, 9900, branch=False))
+    _write_json(
+        workdir.baseline, _baseline(last_observed={"measured_bp": 9000, "denominator": 10000, "fragments": 300})
+    )
+    assert ratchet.main(_check_args(workdir)) == 0
+
+
+def test_check_allows_denominator_shrink_with_lower_entry(workdir: SimpleNamespace) -> None:
+    """已按既有 lower 流程登记口径调整理由时放行。"""
+    lower = {"kind": "lower", "to_bp": 8500, "reason": "omit 口径调整", "approved_by": "架构维护者"}
+    _write_json(workdir.coverage, _coverage(9000, 9000, branch=False))
+    _write_json(
+        workdir.baseline,
+        _baseline(
+            history=[lower],
+            last_observed={"measured_bp": 9000, "denominator": 10000, "fragments": 300},
+        ),
+    )
+    assert ratchet.main(_check_args(workdir)) == 0
+
+
+def test_check_skips_denominator_guard_on_bootstrap(workdir: SimpleNamespace) -> None:
+    """``last_observed.denominator`` 为 0（bootstrap）时无参照点，不做分母守卫。"""
+    _write_json(workdir.coverage, _coverage(900, 1000, branch=False))
+    _write_json(workdir.baseline, _baseline())
+    assert ratchet.main(_check_args(workdir)) == 0
 
 
 # ---- 基线 schema ----
