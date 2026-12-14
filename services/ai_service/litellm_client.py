@@ -1139,9 +1139,11 @@ def _is_anthropic_family(model: str) -> bool:
 # Claude 思考参数形态按代际分流：4.5 使用 ``type=enabled + budget_tokens``；
 # 4.6 起 Anthropic 弃用/移除 ``budget_tokens``，改为 adaptive thinking +
 # ``output_config.effort``（字段名以锁定 litellm 的推导结果为准）。
-# 次版本限 1~2 位且不得再接数字：``claude-sonnet-4-20250514`` 的日期后缀不得被
-# 误读为次版本（否则 4.0 会被判成 4.20250514）。
-_CLAUDE_MODEL_VERSION_PATTERN: Final = re.compile(r"claude-(?:opus|sonnet|haiku)-(\d{1,2})(?:-(\d{1,2})(?!\d))?")
+# 次版本分隔符同时接受 ``-`` 与 ``.``：``claude-sonnet-4.5`` / ``4.6`` 的点号写法
+# 若不识别会被误判为 4.0（丢失摘要并击穿小输出上限守卫）。次版本限 1~2 位且不得
+# 再接数字：``claude-sonnet-4-20250514`` 的日期后缀不得被误读为次版本（否则 4.0
+# 会被判成 4.20250514）。
+_CLAUDE_MODEL_VERSION_PATTERN: Final = re.compile(r"claude-(?:opus|sonnet|haiku)-(\d{1,2})(?:[.-](\d{1,2})(?!\d))?")
 _CLAUDE_BUDGETED_THINKING_GENERATION: Final = (4, 5)
 _CLAUDE_ADAPTIVE_THINKING_GENERATION: Final = (4, 6)
 _ANTHROPIC_THINKING_EFFORTS: Final = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
@@ -2517,14 +2519,19 @@ class LiteLLMClient:
             effort = request.thinking_policy.get("effort")
             if isinstance(effort, str) and effort:
                 summary = request.thinking_policy.get("summary")
+                claude_mode = _claude_thinking_mode(litellm_model)
                 if (
-                    _claude_thinking_mode(litellm_model) == "budgeted"
+                    _is_anthropic_family(litellm_model)
+                    and claude_mode != "adaptive"
                     and request.max_output_tokens is not None
                     and request.max_output_tokens <= _ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
                 ):
-                    # F-14：Claude 4.5 硬约束 ``budget_tokens < max_tokens`` 且思考预算
-                    # 下限 1024；输出上限不足时 thinking 无法合法注入，而回落发送
-                    # reasoning_effort 会被 LiteLLM 展开为默认预算，同样触发 400/422。
+                    # F-14：非 adaptive 的 Anthropic 推理模型（Claude 3.7 / 4.0 / 4.5，
+                    # 含点号版本号与日期后缀写法）统一受 ``budget_tokens >= 1024`` 且
+                    # ``budget_tokens < max_tokens`` 硬约束；输出上限不足时 thinking 无法
+                    # 合法注入，而回落发送 reasoning_effort 会被 LiteLLM 展开为默认预算，
+                    # 同样触发 400/422。adaptive 代际无预算下限（litellm 不下发
+                    # budget_tokens），故不在此列。
                     logger.debug(
                         "[AIService] thinking skipped: Anthropic max_output_tokens=%s below thinking budget "
                         "minimum (model=%s)",
@@ -2548,6 +2555,21 @@ class LiteLLMClient:
                             # budget_tokens 缺少上界（4.5）或缺失 max_tokens 而拒绝请求。
                             request_params["max_tokens"] = effective_max_output
                         thinking_summary_requested = True
+                    elif claude_mode == "adaptive":
+                        # Claude 4.6+/5.x 未开摘要：档位同样只经 reasoning_effort 承载
+                        # （litellm 自行补齐 adaptive thinking 载荷），故必须先过
+                        # ``_anthropic_effort_param_supported``——Haiku 4.6 等模型支持
+                        # adaptive thinking 却不接受 ``output_config.effort``，直接下发
+                        # 会被 litellm 以 BadRequestError 拒绝。
+                        if _anthropic_effort_param_supported(litellm_model, provider):
+                            request_params["reasoning_effort"] = effort
+                        else:
+                            logger.debug(
+                                "[AIService] thinking effort skipped: model does not accept output_config.effort "
+                                "(model=%s, effort=%s)",
+                                litellm_model,
+                                effort,
+                            )
                     elif _check_reasoning_support(catalog_model):
                         request_params["reasoning_effort"] = effort
                         # Anthropic 家族的摘要只走上面的 display="summarized" 路径；

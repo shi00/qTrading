@@ -52,6 +52,7 @@ from services.ai_service.litellm_client import (
     LiteLLMChatAdapter,
     LiteLLMClient,
     _build_cache_injection_points,
+    _claude_thinking_mode,
     _prompt_cache_key_for,
     _thinking_summary_request,
 )
@@ -588,6 +589,141 @@ class TestInvokeChatConnectionNonStream:
         assert "reasoning_effort" not in kwargs
         assert kwargs["max_tokens"] == 1024
 
+    @pytest.mark.parametrize(
+        "model",
+        (
+            "claude-sonnet-4-20250514",
+            "claude-sonnet-4.5",
+            "claude-3-7-sonnet-20250219",
+        ),
+    )
+    @pytest.mark.parametrize("summary", (True, False, None))
+    async def test_thinking_skipped_for_non_adaptive_anthropic_small_max_output(self, model: str, summary: bool | None):
+        """R2-03/F-14：非 adaptive Anthropic 模型一律受小输出上限守卫（含 Claude 4.0 与点号版本号）。
+
+        这些代际的 thinking 由 litellm 依据 ``reasoning_effort`` 展开为
+        ``budget_tokens``，而 ``budget_tokens >= 1024`` 且 ``< max_tokens`` 是 Anthropic
+        硬约束；``max_tokens <= 1024`` 时任何分支（含摘要开/关）都不得下发思考参数，
+        否则 litellm 会展开出 ``budget_tokens=2048 > max_tokens`` 并被 400/422 拒绝。
+        """
+
+        thinking_policy: dict[str, Any] = {"effort": "medium"}
+        if summary is not None:
+            thinking_policy["summary"] = summary
+        request = _chat_request(thinking_policy=thinking_policy, max_output_tokens=1024)
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model=model)
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert "thinking" not in kwargs
+        assert "reasoning_effort" not in kwargs
+        assert kwargs["max_tokens"] == 1024
+
+    async def test_adaptive_thinking_without_summary_respects_effort_support(self):
+        """R2-03：adaptive 代际未开摘要时同样不得向不支持 effort 的模型下发 reasoning_effort。
+
+        ``anthropic/claude-haiku-4-6`` 支持 adaptive thinking，但 litellm 成本表判定其
+        不接受 ``output_config.effort``；非摘要分支若绕过守卫下发 ``reasoning_effort``，
+        litellm 会展开 ``output_config.effort`` 并以 ``BadRequestError`` 拒绝请求。
+        """
+
+        request = _chat_request(thinking_policy={"effort": "medium"}, max_output_tokens=16000)
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-haiku-4-6")
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert "reasoning_effort" not in kwargs
+        assert "thinking" not in kwargs
+        assert kwargs["max_tokens"] == 16000
+
+    async def test_adaptive_thinking_without_summary_keeps_effort_when_supported(self):
+        """R2-03 对照：支持 ``output_config.effort`` 的 adaptive 模型仍下发档位（不回归）。"""
+
+        request = _chat_request(thinking_policy={"effort": "medium"}, max_output_tokens=16000)
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-opus-4-7")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["reasoning_effort"] == "medium"
+        # 档位由 litellm 自行补齐 adaptive thinking 载荷，调用方不下发 thinking。
+        assert "thinking" not in kwargs
+
+    async def test_non_adaptive_anthropic_keeps_effort_when_max_output_tokens_absent(self):
+        """R2-03 边界：输出上限缺省时 litellm 按 ``budget + 4096`` 推导 max_tokens，无需守卫。"""
+
+        request = _chat_request(thinking_policy={"effort": "medium"}, max_output_tokens=None)
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4-20250514")
+        with (
+            patch("services.ai_service.acompletion", acompletion),
+            patch(
+                "services.ai_service.litellm_client._check_reasoning_support",
+                return_value=True,
+            ),
+        ):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["reasoning_effort"] == "medium"
+        assert "thinking" not in kwargs
+        assert "max_tokens" not in kwargs
+
+    def test_claude_thinking_mode_accepts_dot_version_separator(self):
+        """R2-03：点号版本号（``4.5`` / ``4.6``）按代际分流，日期后缀不得被误判为次版本。"""
+
+        assert _claude_thinking_mode("anthropic/claude-sonnet-4.5") == "budgeted"
+        assert _claude_thinking_mode("anthropic/claude-sonnet-4-6") == "adaptive"
+        assert _claude_thinking_mode("anthropic/claude-sonnet-4.6") == "adaptive"
+        assert _claude_thinking_mode("vertex_ai/claude-sonnet-4.5@20250929") == "budgeted"
+        # 日期后缀（``20250514``）不得被读成次版本 → 仍是 4.0。
+        assert _claude_thinking_mode("anthropic/claude-sonnet-4-20250514") == "none"
+        assert _claude_thinking_mode("anthropic/claude-sonnet-4-5-20250929") == "budgeted"
+        assert _claude_thinking_mode("anthropic/claude-opus-4-1") == "none"
+        # 旧命名（family 在代际之后）与非 Anthropic 家族均不可判定。
+        assert _claude_thinking_mode("anthropic/claude-3-7-sonnet-20250219") == "none"
+        assert _claude_thinking_mode("openai/gpt-4o-mini") == "none"
+
+    async def test_dot_version_adaptive_model_requests_thinking_summary(self):
+        """R2-03：``claude-sonnet-4.6`` 点号写法同样进入 adaptive 摘要路径。"""
+
+        request = _chat_request(
+            thinking_policy={"effort": "high", "summary": True},
+            max_output_tokens=16000,
+        )
+        acompletion = AsyncMock(return_value=_nonstream_response(finish_reason="stop"))
+        connection = _connection(provider="anthropic", model="claude-sonnet-4.6")
+        with patch("services.ai_service.acompletion", acompletion):
+            await LiteLLMClient(MagicMock()).invoke_chat_connection(
+                request, connection, request.deadline, _attempt_context(), stream=False
+            )
+        kwargs = acompletion.await_args.kwargs
+        assert kwargs["thinking"] == {"type": "adaptive", "display": "summarized"}
+        assert kwargs["max_tokens"] == 16000
+        # 点号写法不在 litellm 成本表内 → 档位能力不可判定，保守不下发（R21 不伪造成能力）。
+        assert "reasoning_effort" not in kwargs
+
     async def test_thinking_kept_for_anthropic_max_output_tokens_above_floor(self):
         """F-14 对照：1025 仍可容纳最小思考预算，thinking 保留且不发 reasoning_effort。"""
 
@@ -646,8 +782,14 @@ class TestInvokeChatConnectionNonStream:
             adaptive,
             OUTPUT_RESERVE_TOKENS,
         )
+        # R2-03：点号版本号与连字符写法同代际等价。
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4.6", 16000) == (adaptive, 16000)
         # 4.5 仍走 legacy ``budget_tokens`` 形态（上限约束下取 max_tokens - 1）。
         assert _thinking_summary_request("high", "anthropic/claude-sonnet-4-5", 1500) == (
+            {"type": "enabled", "budget_tokens": 1499, "display": "summarized"},
+            1500,
+        )
+        assert _thinking_summary_request("high", "anthropic/claude-sonnet-4.5", 1500) == (
             {"type": "enabled", "budget_tokens": 1499, "display": "summarized"},
             1500,
         )
