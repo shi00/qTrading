@@ -55,6 +55,18 @@ def make_ctx():
     mock_conn = AsyncMock()
     ctx.cache.engine.begin.return_value.__aenter__ = AsyncMock(return_value=mock_conn)
     ctx.cache.engine.begin.return_value.__aexit__ = AsyncMock(return_value=None)
+    # app_state 读取链路（get_app_state 走 engine.connect()）必须按真实 AsyncEngine 契约建模：
+    # 裸 MagicMock 的 __aenter__ 会被配成 AsyncMock，使 conn 退化为 AsyncMock，进而
+    # `await conn.execute()` 返回 AsyncMock —— 而 SQLAlchemy 真实契约是 AsyncConnection.execute()
+    # 返回同步 CursorResult（fetchone() 同步）。若不复刻，生产的同步 fetchone() 会拿到
+    # 未被 await 的 coroutine（AsyncMock coroutine was never awaited 告警）。
+    mock_read_conn = MagicMock()
+    mock_read_result = MagicMock()
+    mock_read_result.fetchone.return_value = None  # 无 app_state 记录 = None
+    mock_read_conn.execute = AsyncMock(return_value=mock_read_result)
+    ctx.cache.engine.connect = MagicMock()
+    ctx.cache.engine.connect.return_value.__aenter__ = AsyncMock(return_value=mock_read_conn)
+    ctx.cache.engine.connect.return_value.__aexit__ = AsyncMock(return_value=None)
     ctx.api.get_income = AsyncMock(
         return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "end_date": ["20240331"], "revenue": [100.0]})
     )
