@@ -432,8 +432,15 @@ def _assert_guard_job_contract(workflow: dict[str, Any]) -> None:
     assert "--base" in run and "--main-tip" in run, (
         "PR / merge_group 必须同时对比 merge-base 与 origin/main（--base / --main-tip）"
     )
+    assert "--main-tip origin/main" in run, "整体覆盖率 guard 必须以 origin/main tip 为第二基准"
     assert "git merge-base origin/main HEAD" in run
     assert '--base "$BEFORE_SHA"' in run, "push main 必须以事件前的 main 为基准"
+    assert "scripts/check_per_file_coverage.py --guard" in run, (
+        "逐文件双段水位 guard 必须常驻（只改 coverage-file-floors.json 的 PR 不走 ci-coverage）"
+    )
+    assert '--main-tip "origin/$BASE_REF"' in run, (
+        "逐文件 guard 必须带 --main-tip：抬升水位时强制 source_tree_sha == HEAD 源码树指纹"
+    )
     assert step.get("continue-on-error") is None
 
 
@@ -479,15 +486,25 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     step = _step(job["steps"], UPDATE_STEP)
     run = step["run"]
     assert "coverage-report/coverage.json" in run
+    assert "coverage-report/coverage-snapshot-meta.json" in run, "写回必须核验实测快照元数据（新鲜度）"
     assert "scripts/check_coverage_ratchet.py --write" in run
-    assert "origin/main:coverage-baseline.json" in run, "写前必须对齐 origin/main 的有效水位"
+    assert "--coverage-meta" in run, "整体覆盖率写回必须携带快照元数据"
+    assert "--expected-tree-sha" in run, "写回必须核验源码树指纹"
+    assert "scripts/check_per_file_coverage.py --write-floors" in run, "逐文件双段水位必须接入自动写回"
+    assert "--expected-sha" in run, "逐文件写回必须核验基线 commit"
+    assert "for baseline in coverage-baseline.json coverage-file-floors.json" in run, (
+        "写前必须同时对齐 origin/main 的两份覆盖率基线"
+    )
+    assert 'git show "origin/main:$baseline"' in run, "写前必须对齐 origin/main 的有效水位"
     assert step.get("continue-on-error") is None
 
     pr = _step(job["steps"], "Create PR for coverage ratchet baseline")
     assert pr.get("with", {}).get("token") == "${{ secrets.PAT_FOR_CI }}"
     assert pr.get("with", {}).get("base") == "main"
     assert pr.get("with", {}).get("branch") == "chore/coverage-ratchet"
-    assert pr.get("with", {}).get("add-paths") == "coverage-baseline.json", "writer 必须限定只提交基线文件"
+    assert pr.get("with", {}).get("add-paths") == "coverage-baseline.json,coverage-file-floors.json", (
+        "writer 必须限定只提交两份覆盖率基线文件"
+    )
     assert pr.get("with", {}).get("delete-branch") is True
 
 
@@ -592,6 +609,24 @@ def test_mutation_gate_allows_skipped_guard_is_detected(workflow: dict[str, Any]
     step["run"] = step["run"].replace('"$RATCHET" false', '"$RATCHET" true')
     with pytest.raises(AssertionError, match="RATCHET"):
         _assert_ci_gate_requires_ratchet(mutated)
+
+
+def test_mutation_per_file_guard_main_tip_removed_is_detected(workflow: dict[str, Any]) -> None:
+    """逐文件 guard 去掉 --main-tip 即失去新鲜度硬校验（陈旧自动 PR 可直接合入），必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][GUARD_JOB]["steps"], GUARD_STEP)
+    step["run"] = step["run"].replace(' --main-tip "origin/$BASE_REF"', "")
+    with pytest.raises(AssertionError, match="逐文件 guard"):
+        _assert_guard_job_contract(mutated)
+
+
+def test_mutation_update_without_per_file_write_is_detected(workflow: dict[str, Any]) -> None:
+    """写回 job 丢掉 --write-floors 即逐文件水位永不自动抬升，必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][UPDATE_JOB]["steps"], UPDATE_STEP)
+    step["run"] = step["run"].replace("scripts/check_per_file_coverage.py --write-floors", "true")
+    with pytest.raises(AssertionError, match="write-floors"):
+        _assert_update_job_contract(mutated)
 
 
 def test_mutation_update_job_not_main_only_is_detected(workflow: dict[str, Any]) -> None:

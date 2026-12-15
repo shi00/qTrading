@@ -820,6 +820,52 @@ jobs:
           # fail_under=85 只在合并后的数据上判定（pyproject [tool.coverage.report]）。
           coverage report --skip-covered
 
+      - name: Generate coverage snapshot meta
+        # 写回新鲜度核验（防 Merge Queue 批处理旧工件合入）：记录实测时的提交、Python 源码树
+        # 指纹与 pyproject 内容指纹。指纹排除 *.md / tests/docs/，纯文档 PR 不改变指纹，
+        # 因此不会让自动写回 PR 无故停滞。
+        run: |
+          set -euo pipefail
+          PY_TREE_SHA="$(python scripts/ratchet_common.py --print-tree-sha HEAD --domain python)"
+          python - "$PY_TREE_SHA" <<'PY'
+          import hashlib
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          meta = {
+              "source_sha": os.environ["GITHUB_SHA"],
+              "source_tree_sha": sys.argv[1],
+              "pyproject_sha256": hashlib.sha256(Path("pyproject.toml").read_bytes()).hexdigest(),
+          }
+          Path("coverage-snapshot-meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+          PY
+
+      - name: Compute RATCHET_GIT_BASE
+        # 无参 `--check`（M5-4 exact 契约）的可信重命名基准：PR/merge_group 取 merge-base，
+        # push main 取事件前提交；其它事件留空（本地/调度无「本分支相对 base」语义）。
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          BASE_REF="${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}"
+          BASE_REF="${BASE_REF#refs/heads/}"
+          BASE_REF="${BASE_REF:-main}"
+          case "$EVENT_NAME" in
+            pull_request|merge_group)
+              git fetch --no-tags origin "$BASE_REF"
+              echo "RATCHET_GIT_BASE=$(git merge-base "origin/$BASE_REF" HEAD)" >> "$GITHUB_ENV"
+              ;;
+            push)
+              if [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]; then
+                echo "RATCHET_GIT_BASE=$BEFORE_SHA" >> "$GITHUB_ENV"
+              fi
+              ;;
+            *) : ;;
+          esac
+
       - name: Check coverage ratchet
         # 棘轮水位正本为 coverage-baseline.json（整体覆盖率单向棘轮）：
         # 门槛 = max(基线有效水位, pyproject fail_under*100)，整数基点重算，不读 coverage 包。
@@ -887,6 +933,7 @@ jobs:
           path: |
             coverage.xml
             coverage.json
+            coverage-snapshot-meta.json
           retention-days: 7
 
   # 覆盖率棘轮基线守卫：常驻 job，不随 Changes 分类跳过。
@@ -922,12 +969,16 @@ jobs:
           case "$EVENT_NAME" in
             pull_request|merge_group)
               # D6 双基准：同时对比 merge-base 与 origin/main tip，防陈旧分支把基线改低。
+              BASE_REF="${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}"
+              BASE_REF="${BASE_REF#refs/heads/}"
+              BASE_REF="${BASE_REF:-main}"
               git fetch --no-tags origin main
               BASE="$(git merge-base origin/main HEAD)"
               python scripts/check_coverage_ratchet.py --guard --base "$BASE" --main-tip origin/main
-              # 单文件覆盖率存量水位清单同样必须常驻校验：只改 coverage-file-floors.json 的
+              # 单文件覆盖率存量水位与高水位同样必须常驻校验：只改 coverage-file-floors.json 的
               # PR 会被 `Changes` 判为非代码类而整 job 跳过 ci-coverage（见本 job 头注释）。
-              python scripts/check_per_file_coverage.py --guard --base origin/main
+              # --main-tip 触发抬升水位的 source_tree_sha 新鲜度硬校验（防陈旧自动 PR 合入）。
+              python scripts/check_per_file_coverage.py --guard --base "$BASE" --main-tip "origin/$BASE_REF"
               ;;
             push)
               # push main 对比事件前的 main；新建分支为全 0 SHA，guard 按 bootstrap 放行。
@@ -994,21 +1045,42 @@ jobs:
         run: |
           set -euo pipefail
           COVERAGE_JSON="coverage-report/coverage.json"
+          META="coverage-report/coverage-snapshot-meta.json"
           if [ ! -f "$COVERAGE_JSON" ]; then
             echo "::error::缺少 $COVERAGE_JSON（工件 coverage-report-Linux-3.14），拒绝静默跳过"
+            exit 1
+          fi
+          if [ ! -f "$META" ]; then
+            echo "::error::缺少 $META（写回新鲜度核验依据），拒绝静默跳过"
             exit 1
           fi
           # 写前对齐 origin/main：并行 run 或 main 已前进时以 origin/main 的有效水位为下界，
           # 等价 candidate = max(origin 有效水位, 实测 - 余量)，旧 run 不会把基线改低。
           git fetch --no-tags origin main
-          if ! git cat-file -e origin/main:coverage-baseline.json 2>/dev/null; then
+          MAIN_SHA="$(git rev-parse origin/main)"
+          MAIN_PY_TREE="$(python scripts/ratchet_common.py --print-tree-sha origin/main --domain python)"
+          for baseline in coverage-baseline.json coverage-file-floors.json; do
+            if git cat-file -e "origin/main:$baseline" 2>/dev/null; then
+              git show "origin/main:$baseline" > "$baseline"
+            fi
+          done
+          if [ ! -f coverage-baseline.json ]; then
             echo "::error::origin/main 缺少 coverage-baseline.json，无法抬升"
             exit 1
           fi
-          git show origin/main:coverage-baseline.json > coverage-baseline.json
           python scripts/check_coverage_ratchet.py --write \
             --coverage-file "$COVERAGE_JSON" \
+            --coverage-meta "$META" \
+            --expected-tree-sha "$MAIN_PY_TREE" \
             --baseline coverage-baseline.json \
+            --run-url "$RUN_URL"
+          # 逐文件双段水位写回：floors 单调抬升/回收，watermarks 按方案 A 封顶抬升；
+          # 工件指纹与 origin/main 不一致时脚本自行 ::warning:: 安全跳过（不写陈旧水位）。
+          python scripts/check_per_file_coverage.py --write-floors \
+            --coverage-file "$COVERAGE_JSON" \
+            --coverage-meta "$META" \
+            --expected-sha "$MAIN_SHA" \
+            --expected-tree-sha "$MAIN_PY_TREE" \
             --run-url "$RUN_URL"
 
       - name: Create PR for coverage ratchet baseline
@@ -1024,7 +1096,9 @@ jobs:
 
             ## 🎯 PR 概述
             把 `coverage-baseline.json` 的整体覆盖率水位抬升到本次 main 实测值减去噪声余量，
-            落实「覆盖率阈值单向棘轮」：门槛只升不降（`overall_bp` 与 `watermark_bp` 同写）。
+            并同步抬升/回收 `coverage-file-floors.json` 的逐文件双段水位（`floors` 过渡清单与
+            `watermarks` 高水位），落实「覆盖率阈值单向棘轮」：门槛只升不降
+            （`overall_bp` 与 `watermark_bp` 同写）。
 
             ## 🔗 关联工单/Issue
             N/A：由 CI 自动生成，无关联工单；数据来源为 `ci-coverage` 合并后的实测覆盖率。
@@ -1041,7 +1115,8 @@ jobs:
             - [ ] chore：依赖升级、配置调整、清理死代码
 
             ## 📝 详细变更清单
-            - CI/配置：`coverage-baseline.json` 的 `overall_bp` / `watermark_bp` 同步抬升，`history` 追加 `raise` 条目，`last_observed` 记录本次实测与分母
+            - CI/配置：`coverage-baseline.json` 的 `overall_bp` / `watermark_bp` 同步抬升，`history` 追加 `raise` 条目，`last_observed` 记录本次实测与分母，并写入实测源码树指纹 `source_tree_sha`
+            - CI/配置：`coverage-file-floors.json` 的逐文件双段水位（`floors` 过渡清单 / `watermarks` 高水位）抬升与达标回收
             - 产品代码 / 测试 / 数据库 / 文档：无
 
             ## 🧪 测试覆盖（按适用范围勾选，不要求全部勾选）
@@ -1096,8 +1171,8 @@ jobs:
             （下调必须走人工 `lower` 条目，不由本 job 产生）。本 PR 不包含业务代码。
           commit-message: "chore: raise coverage ratchet baseline"
           delete-branch: true
-          # 只允许提交基线文件：避免将来下载路径变化时把未跟踪的覆盖率工件一并带进 bot PR。
-          add-paths: coverage-baseline.json
+          # 只允许提交两份非代码类覆盖率基线：避免将来下载路径变化时把未跟踪的工件带进 bot PR。
+          add-paths: "coverage-baseline.json,coverage-file-floors.json"
           labels: auto
 
   e2e-tests-windows:
