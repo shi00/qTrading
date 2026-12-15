@@ -73,6 +73,19 @@ GitHub Actions 双平台验证 (`.github/workflows/ci_cd.yml`)，PR/主干质量
 - **唯一降级通道**：确认要下调水位（口径修正、分母结构剧变等）时，在 `coverage-baseline.json` 的 `history` 追加 `{"kind": "lower", "to_bp": <新值>, "reason": "...", "approved_by": "..."}`，并把 `overall_bp` / `watermark_bp` 同时写成该值；`reason` 与 `approved_by` 必填，`to_bp` 必须与新水位一致，条目身份按 `(kind, to_bp)` 判定（补 `at` 等描述字段不算新条目）。`history` 仅保留最近 50 条，被裁掉的旧 `lower` 条目会让同值降级重新可用（影响有界：水位仍不得低于 `max(base, head) fail_under` 下限）。`--write` 永不产生 `lower` 条目；降低 `fail_under` 与 `lower` 条目同等审批（守卫取两侧 `fail_under` 的较大值作下限）。注意：**单 PR 内**把水位降到 `max(base, head) fail_under` 以下恒为退出码 2，跨到 85% 以下必须拆成两个 PR（先降 `fail_under` 并带 lower 条目，再降水位）。
 - **残余风险**：PR 基线（base）前进不会自动重跑已有 PR 的 CI，陈旧分支在未被守卫复查时仍可能把旧基线合进 main；需远端启用 merge queue 或 "Require branches up to date before merging" 才能事前拦截。push main 的守卫会以 `event.before` 复查并显式报红，写回 job 下一轮以 `max(candidate, origin/main)` 自愈。另：`coverage-baseline.json` 必须保持非代码类（不得加入 `scripts/classify_changed_paths.py` 的 `CODE_PATTERNS`），否则棘轮 PR 会自跑一次新测量并被自身新基线判红；写回 PR 的 `add-paths` 已限定为仅该文件。若 main 已通过其他 PR 抬升超过 bot 分支的内容，陈旧 bot PR 会持续红且不会自动关闭，需人工关闭（若被误合入，push-main 守卫会事后报红，方向安全）。
 
+### Rust sidecar 行覆盖率棘轮（llvm-cov）
+
+sidecar 的 Rust 单元测试行覆盖率由 `sidecar.yml` 的 `lint-test` job（仅 Linux 腿）强制，同时以工件 `rust-coverage-lcov` 上传（保留 7 天），是该口径取数的唯一来源：
+
+```bash
+cargo llvm-cov --target ${{ matrix.target }} --bins --lcov --output-path lcov.info --fail-under-lines 78
+```
+
+- **当前门禁与实测**：门禁 **78%**；2026-12-15 取数实测 **83.99%**（7124/8482 行），余量 5.99pp。7 次 run（48689489656 / 48739234893 / 48834295485 / 48995859111 / 49125787877 / 49254442354 / 49315764707）实测值完全一致，说明该口径按提交内容确定性产出、不存在采样抖动。
+- **棘轮规则（只升不降）**：每次抬档需 **≥5 次 run** 的实测行覆盖率一致（存在波动时取最低值），且 **实测 − 新门禁 ≥ 3pp**；抬档 PR 必须同时更新三处——`sidecar.yml` 的 `--fail-under-lines`、本节阈值、`tests/unit/test_ci_rust_coverage_ratchet.py` 的 `MIN_FAIL_UNDER_LINES`（契约测试以硬编码下限 + 跨文件一致性双重守护，漂移即失败）。不得以任何形式下调或软化（如 `|| true`、`continue-on-error`）。
+- **主要缺口**：`run.rs` 25.7%（150/583 行，D38 已知技术债）、`main.rs` 26.7%（8/30）；`maint.rs` 89.1%、`pgbin.rs` 91.8%、`cli.rs` 94.2%，其余文件 75.4%~100%。`run.rs` supervisor 补测到 85% 时整体约 88%，按同一规则可抬至 85；继续抬到 90 须同步补齐 `main.rs` 等小文件，仍走独立 PR。
+- **取数复现（DA 口径）**：① 取一次 `sidecar.yml` 的 Linux 腿 run（如 `gh run list --workflow=sidecar.yml --limit 20`）；② `gh run download <run-id> -n rust-coverage-lcov` 取回 `lcov.info`；③ 按 `DA:<line>,<count>` 记录逐条统计，`count > 0` 记为命中行，命中行数 ÷ 记录总数即行覆盖率。**`LF` / `LH` 汇总字段与 `DA` 记录不一致，以 `DA` 为准**；单平台（Linux）样本即可代表整体，勿混入其他平台的局部文件或历史缓存产物。
+
 ### 版本发布流程与 Release 管理
 
 发布流程（人工推 tag，release-please 只出 Release PR，不建 tag/Release）:
