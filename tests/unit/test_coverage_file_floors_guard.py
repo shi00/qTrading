@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -31,6 +32,8 @@ from check_per_file_coverage import Floors, LowerApproval, load_floors, validate
 
 LAYERED: list[tuple[str, int]] = [("services/", 90), ("data/", 90), ("ui/", 85)]
 DEFAULT = 80
+# 单测把源码树指纹固定为常量（真实算法由 test_ratchet_common.py 覆盖）
+TREE_SHA = "a" * 64
 PYPROJECT_TEXT = """\
 [tool.custom_coverage]
 per_file_minimum = 80
@@ -41,6 +44,8 @@ enforce_layered = true
 "data/" = 90
 "ui/" = 85
 """
+# 基准版本 pyproject（带封顶配置，用于验证封顶回退守卫）
+CAPS_PYPROJECT = PYPROJECT_TEXT + '\n[tool.custom_coverage.per_file_cap_by_path]\n"core/" = 95\n"services/" = 90\n'
 
 
 def _floors_doc(floors: dict[str, int] | None = None, history: list[dict] | None = None) -> dict:
@@ -66,8 +71,10 @@ def _lower_entry(path: str, from_bp: int, to_bp: int, **overrides: object) -> di
     return entry
 
 
-def _coverage_entry(pct: float, stmts: int = 100) -> dict:
-    return {"summary": {"percent_covered": pct, "num_statements": stmts, "missing_lines": stmts}}
+def _coverage_entry(pct: float, stmts: int = 100, missing: int | None = None) -> dict:
+    """构造与 ``percent_covered`` 自洽的单文件条目（``missing`` 默认由百分比反推）。"""
+    missing_lines = stmts - int(stmts * pct / 100) if missing is None else missing
+    return {"summary": {"percent_covered": pct, "num_statements": stmts, "missing_lines": missing_lines}}
 
 
 # ============================================================================
@@ -85,7 +92,7 @@ class TestValidateFloors:
 
     def test_rejects_wrong_schema_version(self):
         doc = _floors_doc({"services/a.py": 8800})
-        doc["schema_version"] = 2
+        doc["schema_version"] = 3
         with pytest.raises(gate.CoverageDataError, match="schema_version"):
             validate_floors(doc, DEFAULT, LAYERED)
 
@@ -261,8 +268,10 @@ def _patch_head_config(
     *,
     layered: list[tuple[str, int]] | None = None,
     enforce: bool = True,
+    caps: list[tuple[str, int]] | None = None,
 ) -> None:
     monkeypatch.setattr(gate, "load_config", lambda: (DEFAULT, layered if layered is not None else LAYERED, enforce))
+    monkeypatch.setattr(gate, "load_caps", lambda *a, **k: (85, caps if caps is not None else []))
 
 
 def _install_floors(workdir: Path, doc: dict) -> Path:
@@ -440,15 +449,45 @@ class TestGuardMonotonicity:
 def _write_coverage(workdir: Path, entries: dict[str, float]) -> Path:
     path = workdir / "coverage.json"
     path.write_text(
-        json.dumps({"files": {key: _coverage_entry(pct) for key, pct in entries.items()}}),
+        json.dumps(
+            {
+                "meta": {"branch_coverage": False},
+                "files": {key: _coverage_entry(pct) for key, pct in entries.items()},
+            }
+        ),
         encoding="utf-8",
     )
     return path
 
 
 def _run_write(workdir: Path, coverage: Path, floors: Path) -> int:
+    pyproject = workdir / gate.PYPROJECT_NAME
+    pyproject.write_text(PYPROJECT_TEXT, encoding="utf-8")
+    meta = workdir / "coverage-snapshot-meta.json"
+    meta.write_text(
+        json.dumps(
+            {
+                "source_sha": "0" * 40,
+                "source_tree_sha": TREE_SHA,
+                "pyproject_sha256": hashlib.sha256(pyproject.read_bytes()).hexdigest(),
+            }
+        ),
+        encoding="utf-8",
+    )
     return gate.main(
-        ["--write-floors", "--coverage-file", str(coverage), "--floors", str(floors), "--now", "2026-12-15T00:00:00Z"]
+        [
+            "--write-floors",
+            "--coverage-file",
+            str(coverage),
+            "--floors",
+            str(floors),
+            "--coverage-meta",
+            str(meta),
+            "--expected-tree-sha",
+            TREE_SHA,
+            "--now",
+            "2026-12-15T00:00:00Z",
+        ]
     )
 
 
@@ -465,7 +504,7 @@ class TestWriteFloors:
         doc = json.loads(floors.read_text(encoding="utf-8"))
         # 只有命中分层阈值且未达标的文件入清单：ok.py 达标、app/ 无分层、empty.py 0 语句
         assert doc["floors"] == {"services/low.py": 8261}
-        assert doc["schema_version"] == 1
+        assert doc["schema_version"] == 2
         assert list(doc["floors"]) == sorted(doc["floors"])
         assert floors.read_text(encoding="utf-8").endswith("\n")
         assert "初始化" in capsys.readouterr().out
@@ -531,4 +570,216 @@ class TestWriteFloors:
         doc = json.loads(text)
         assert doc["history"] == history
         assert doc["updated_at"] == "2026-12-15T00:00:00Z"
-        assert text.startswith('{\n  "schema_version": 1,\n  "updated_at"')
+        assert text.startswith('{\n  "schema_version": 2,\n  "source_tree_sha"')
+
+    def test_creates_watermark_with_quantization_and_cap(self, workdir, monkeypatch, capsys):
+        """方案 A：cap > 硬底线的目录（core/ 95%）自动建档，按 50bp 分档并扣 20bp 余量。"""
+        _patch_head_config(monkeypatch, caps=[("core/", 95)])
+        coverage = _write_coverage(workdir, {"core/a.py": 90.0})
+        floors = workdir / gate.FLOORS_NAME
+        assert _run_write(workdir, coverage, floors) == 0
+        doc = json.loads(floors.read_text(encoding="utf-8"))
+        # (9000 - 20) // 50 * 50 = 8950；missing = 10（100 语句 - 90 覆盖）
+        assert doc["watermarks"] == {"core/a.py": {"bp": 8950, "missing": 10}}
+
+    def test_watermark_never_exceeds_cap(self, workdir, monkeypatch):
+        _patch_head_config(monkeypatch, caps=[("core/", 90)])
+        coverage = _write_coverage(workdir, {"core/a.py": 99.0})
+        floors = workdir / gate.FLOORS_NAME
+        assert _run_write(workdir, coverage, floors) == 0
+        assert json.loads(floors.read_text(encoding="utf-8"))["watermarks"]["core/a.py"]["bp"] == 9000
+
+    def test_no_watermark_when_cap_equals_floor(self, workdir, monkeypatch):
+        """services/ 封顶 == 分层底线（90）：已达标文件不写占位条目（稀疏存储）。"""
+        _patch_head_config(monkeypatch)
+        coverage = _write_coverage(workdir, {"services/a.py": 96.0})
+        floors = workdir / gate.FLOORS_NAME
+        assert _run_write(workdir, coverage, floors) == 0
+        assert json.loads(floors.read_text(encoding="utf-8"))["watermarks"] == {}
+
+    def test_skips_when_snapshot_meta_stale(self, workdir, monkeypatch, capsys):
+        """工件源码树与目标不一致：安全跳过（exit 0 + 告警），绝不写下陈旧水位。"""
+        _patch_head_config(monkeypatch)
+        coverage = _write_coverage(workdir, {"services/a.py": 88.0})
+        floors = _install_floors(workdir, _floors_doc({"services/a.py": 8700}))
+        before = floors.read_text(encoding="utf-8")
+        pyproject = workdir / gate.PYPROJECT_NAME
+        pyproject.write_text(PYPROJECT_TEXT, encoding="utf-8")
+        meta = workdir / "coverage-snapshot-meta.json"
+        meta.write_text(
+            json.dumps(
+                {
+                    "source_sha": "0" * 40,
+                    "source_tree_sha": "b" * 64,
+                    "pyproject_sha256": hashlib.sha256(pyproject.read_bytes()).hexdigest(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        exit_code = gate.main(
+            [
+                "--write-floors",
+                "--coverage-file",
+                str(coverage),
+                "--floors",
+                str(floors),
+                "--coverage-meta",
+                str(meta),
+                "--expected-tree-sha",
+                TREE_SHA,
+            ]
+        )
+        assert exit_code == 0
+        assert floors.read_text(encoding="utf-8") == before
+        assert "::warning::" in capsys.readouterr().out
+
+
+# ============================================================================
+# v2 高水位判定 / 封顶 / guard 兼容与新鲜度
+# ============================================================================
+
+
+def _watermark_doc(watermarks: dict[str, dict], floors: dict[str, int] | None = None, **extra: object) -> dict:
+    doc = {
+        "schema_version": 2,
+        "updated_at": "2026-12-15T00:00:00Z",
+        "noise_margin_bp": 20,
+        "step_bp": 50,
+        "floors": dict(floors or {}),
+        "watermarks": dict(watermarks),
+        "history": [],
+    }
+    doc.update(extra)
+    return doc
+
+
+def _file_entry(*, stmts: int = 100, missing_lines: int = 10, branch: bool = False, **extra: int) -> dict:
+    summary: dict[str, int | float] = {
+        "num_statements": stmts,
+        "missing_lines": missing_lines,
+        "percent_covered": 100.0 * (stmts - missing_lines) / stmts,
+    }
+    if branch:
+        summary.update(extra)
+    return {"summary": summary}
+
+
+class TestWatermarkSchema:
+    def test_accepts_v2_document(self):
+        floors = validate_floors(
+            _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, baseline_commit="a" * 40),
+            DEFAULT,
+            LAYERED,
+        )
+        assert floors.watermarks == {"core/a.py": gate.Watermark(bp=9500, missing=2)}
+        assert floors.baseline_commit == "a" * 40
+
+    @pytest.mark.parametrize(
+        "watermarks",
+        [
+            {"core/a.py": {"bp": 10000, "missing": 0}},
+            {"core/a.py": {"bp": 9500, "missing": -1}},
+            {"core/a.py": {"bp": 9500, "missing": 0, "zero": "yes"}},
+            {"core/a.py": 9500},
+        ],
+    )
+    def test_rejects_invalid_watermark(self, watermarks):
+        with pytest.raises(gate.CoverageDataError, match=r"watermarks\["):
+            validate_floors(_watermark_doc(watermarks), DEFAULT, LAYERED)
+
+    def test_rejects_floors_watermarks_overlap(self):
+        with pytest.raises(gate.CoverageDataError, match="不得同时登记"):
+            validate_floors(
+                _watermark_doc({"services/a.py": {"bp": 8900, "missing": 1}}, {"services/a.py": 8800}), DEFAULT, LAYERED
+            )
+
+    def test_rejects_bad_baseline_commit(self):
+        with pytest.raises(gate.CoverageDataError, match="baseline_commit"):
+            validate_floors(_watermark_doc({}, baseline_commit="not-a-sha"), DEFAULT, LAYERED)
+
+
+class TestWatermarkCheck:
+    """高水位 OR 容忍：实测覆盖率跌破水位且缺失数增加才阻断。"""
+
+    FLOORS = Floors(floors={}, history=(), watermarks={"core/a.py": gate.Watermark(bp=9500, missing=5)})
+
+    def _run(self, entry: dict) -> int:
+        return gate.run_check({"core/a.py": entry}, DEFAULT, LAYERED, True, self.FLOORS)
+
+    def test_passes_when_above_watermark(self):
+        assert self._run(_file_entry(missing_lines=2)) == 0
+
+    def test_passes_when_missing_not_increased(self):
+        """实测 9200 < 9500，但 missing 8 <= 水位 10：OR 容忍放行（防小文件重构抖动）。"""
+        floors = Floors(floors={}, history=(), watermarks={"core/a.py": gate.Watermark(bp=9500, missing=10)})
+        assert gate.run_check({"core/a.py": _file_entry(missing_lines=8)}, DEFAULT, LAYERED, True, floors) == 0
+
+    def test_fails_when_below_and_missing_increased(self):
+        assert self._run(_file_entry(missing_lines=10)) == 1
+
+    def test_branch_basis_counts_branches(self):
+        """分支口径：denominator = 语句 + 分支，missing = 缺行 + 缺分支。"""
+        floors = Floors(floors={}, history=(), watermarks={"core/a.py": gate.Watermark(bp=9500, missing=5)})
+        entry = _file_entry(stmts=100, missing_lines=2, branch=True, num_branches=100, missing_branches=50)
+        assert gate.measured_watermark(entry, branch=True) == (7400, 52)
+        assert gate.run_check({"core/a.py": entry}, DEFAULT, LAYERED, True, floors, branch=True) == 1
+
+
+class TestCaps:
+    def test_effective_cap_never_below_floor(self):
+        """services/ 未登记封顶 → 默认 85 但硬底线 90，有效封顶取 90（不退化成 85）。"""
+        assert gate.effective_cap_bp("services/a.py", DEFAULT, LAYERED, 85, []) == 9000
+
+    def test_longest_prefix_cap_wins(self):
+        caps = [("core/rules/", 100), ("core/", 95)]  # load_caps 已按前缀长度降序
+        assert gate.effective_cap_bp("core/rules/x.py", DEFAULT, LAYERED, 85, caps) == 10000
+        assert gate.file_cap_bp("core/x.py", 85, caps) == 9500
+
+    def test_config_rejects_cap_below_floor(self):
+        custom = {
+            "per_file_minimum": 80,
+            "per_file_minimum_by_path": {"services/": 90},
+            "per_file_cap": 85,
+            "per_file_cap_by_path": {"services/": 85},
+        }
+        with pytest.raises(gate.CoverageDataError, match="封顶"):
+            gate._parse_caps(custom, "pyproject.toml", 80, [("services/", 90)])
+
+
+class TestGuardWatermarks:
+    def _guard(self, workdir, head_doc, *extra):
+        _install_floors(workdir, head_doc)
+        _touch(workdir, "core/a.py")
+        return gate.main(["--guard", "--floors", str(workdir / gate.FLOORS_NAME), "--base", "BASE", *extra])
+
+    def test_accepts_v1_base_and_v2_head(self, workdir, monkeypatch, fake_git, capsys):
+        """升级 PR 自身：base 为 v1（无 watermarks）时按空集比对，不回退即可通过。"""
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _floors_doc({}))
+        assert self._guard(workdir, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}})) == 0
+
+    def test_rejects_lowered_watermark(self, workdir, monkeypatch, fake_git, capsys):
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        assert self._guard(workdir, _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}})) == 1
+        assert "只升不降" in capsys.readouterr().err
+
+    def test_rejects_cap_regression(self, workdir, monkeypatch, fake_git, capsys):
+        _patch_head_config(monkeypatch, caps=[("core/", 90)])
+        _seed_rev(fake_git, "BASE", _watermark_doc({}), pyproject_text=CAPS_PYPROJECT)
+        assert self._guard(workdir, _watermark_doc({})) == 1
+        assert "封顶" in capsys.readouterr().err
+
+    def test_requires_fresh_tree_sha_on_raise(self, workdir, monkeypatch, fake_git, capsys):
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}}))
+        head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}})
+        assert self._guard(workdir, head, "--main-tip", "BASE") == 1
+        assert "source_tree_sha" in capsys.readouterr().err
+
+    def test_accepts_matching_tree_sha_on_raise(self, workdir, monkeypatch, fake_git, capsys):
+        _patch_head_config(monkeypatch)
+        monkeypatch.setattr(gate, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}}))
+        head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, source_tree_sha=TREE_SHA)
+        assert self._guard(workdir, head, "--main-tip", "BASE") == 0

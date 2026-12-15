@@ -1,4 +1,4 @@
-"""单个文件覆盖率门禁（D37 分层阈值 + 存量单调水位过渡清单）。
+"""单个文件覆盖率门禁（D37 分层阈值 + 存量过渡清单 + 全仓逐文件高水位棘轮）。
 
 配置来源
 --------
@@ -8,29 +8,40 @@
 - ``per_file_minimum_by_path``：按目录/文件分层阈值（最长前缀匹配）。阈值高于默认为「收紧分层」
   （由 ``enforce_layered`` 控制）；阈值低于默认为「放宽例外」，以登记阈值为唯一门禁，且必须
   登记 ``per_file_minimum_reevaluate_at`` 复核期（豁免必带有效期）；
-- ``enforce_layered``：必须为 ``true``（``--guard`` 强制），分层阈值对全部文件立即生效。
+- ``enforce_layered``：必须为 ``true``（``--guard`` 强制），分层阈值对全部文件立即生效；
+- ``per_file_cap`` / ``per_file_cap_by_path``：方案 A 风险分层封顶（默认 85，core/ strategies/
+  95，data/ services/ utils/ 90，ui/ app/ 85）。封顶只限制逐文件高水位抬升上限，永不低于
+  硬底线（``max(cap, floor)``）；已达标文件（cap == floor）不写入水位条目。
 
-根目录 ``coverage-file-floors.json``（与 ``coverage-baseline.json`` 同层）是存量未达分层阈值
-文件的**单调水位过渡清单**（路径 → 整数基点下限）。语义：
+根目录 ``coverage-file-floors.json``（与 ``coverage-baseline.json`` 同层）是
+**双段式逐文件水位**：
 
-- 新文件（含重命名/移动后的路径）没有条目，**立即**适用分层阈值，无过渡期、无豁免入口；
-- 存量文件按条目下限判定，实测不得低于下限；下限只升不降，下调必须在 ``history`` 新增
-  ``kind=lower`` 审批条目（``reason`` / ``approved_by`` 必填，``from_bp`` / ``to_bp`` 与
-  新区间一致）；
-- 实测已达分层阈值时条目必须删除：``--check`` 提示（不阻断），``--write-floors`` 清理。
+- ``floors``（v1 沿用）：存量未达分层阈值文件的单调过渡下限（``_bp_of(percent_covered)`` 口径）；
+  新文件（含重命名/移动后的路径）没有条目，立即适用分层阈值；下调必须在 ``history`` 新增
+  ``kind=lower`` 审批条目（``reason`` / ``approved_by`` 必填）；
+- ``watermarks``（v2 新增，稀疏存储）：已达分层阈值且封顶高于硬底线的文件高水位
+  （``{"bp": 9500, "missing": 2, "zero": true}``）。口径与 ``check_coverage_ratchet.py`` 同源：
+  ``denominator = num_statements + num_branches``（启用分支时），
+  ``missing = missing_lines + missing_branches``，``measured_bp = covered * 10000 // denominator``；
+  判定为 OR 容忍（``measured_bp >= bp`` 或 ``missing <= 水位 missing``），按 50bp 整档抬升、
+  20bp 余量、封顶不超 ``cap``。高水位条目只升不降，删除/改名由 ``--write-floors`` 自动迁键。
 
-判定优先级（冲突时前者优先）：**放宽例外 > 过渡清单 > 分层阈值**。放宽例外是机制内登记的文件级
-阈值（Windows 专属分支等平台性覆盖来源，带复核期），已是该文件的唯一门禁；若再叠加过渡清单会
-形成双重判据，故两者不得同时登记（配置层以 exit 2 拒绝）。
+判定优先级（冲突时前者优先）：**放宽例外 > 过渡清单 > 分层阈值 + 高水位**。放宽例外是机制内
+登记的文件级阈值（Windows 专属分支等平台性覆盖来源，带复核期），已是该文件的唯一门禁；若再叠加
+过渡清单会形成双重判据，故两者不得同时登记（配置层以 exit 2 拒绝）。
 
 模式
 ----
-- ``--check``（默认，CI 阻断）：用 ``coverage.json`` 逐文件判定；
+- ``--check``（默认，CI 阻断）：用 ``coverage.json`` 逐文件判定；``--files <p...>`` 为本地
+  单文件快检（跳过全仓漏采检查与未选中文件的僵尸条目，但要求被选文件真实采集到）；
 - ``--report``：分层达标率 + 过渡清单对账（实测 bp vs 水位），不阻断；
-- ``--guard [--base <rev>]``：静态校验 schema、``enforce_layered`` 必须为 true、条目指向的文件
-  必须存在（僵尸条目）、阈值与水位相对 ``--base``（默认 ``origin/main``）不得回退、不得新增
-  条目、下调必须带新增 ``lower`` 审批条目；
-- ``--write-floors``：按实测抬升/清理条目（显式调用；文件缺失时按实测初始化），原子替换。
+- ``--guard [--base <rev>] [--main-tip <rev>]``：静态校验 schema、``enforce_layered`` 必须为
+  true、过渡清单条目指向的文件必须存在（僵尸条目）、阈值/封顶/水位相对 ``--base``（默认
+  ``origin/main``）不得回退、``floors`` 不得新增、下调必须带新增 ``lower`` 审批条目；
+  ``--main-tip`` 下对「相对 base 抬升」强制校验 ``source_tree_sha == HEAD`` 源码树指纹
+  （防 Merge Queue 批处理中陈旧实测合入）；
+- ``--write-floors``：按实测抬升/清理 ``floors`` 与 ``watermarks``，原子替换；必须提供
+  ``--coverage-meta``（新鲜度核验），指纹失配时安全跳过。
 
 输入完整性（fail-closed，输入不可信时绝不静默判 PASS）
 ----------------------------------------------------
@@ -43,19 +54,25 @@
 """
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
-import tempfile
 import tomllib
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from fnmatch import fnmatch
 from pathlib import Path, PurePath
+
+try:  # 直接运行 `python scripts/check_per_file_coverage.py` 时 scripts/ 即 sys.path[0]
+    import ratchet_common
+except ModuleNotFoundError:  # 以 `scripts.check_per_file_coverage` 导入（pytest / 其他脚本）
+    from scripts import ratchet_common
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -63,13 +80,20 @@ ROOT = Path(__file__).resolve().parent.parent
 EXEMPTION_REMINDER_DAYS = 30
 # 单次复核期最长窗口（天）：防止一次登记超长有效期绕过周期复核
 MAX_EXEMPTION_WINDOW_DAYS = 366
-# 存量单调水位过渡清单（路径 → 整数基点下限）
+# 存量单调水位过渡清单（路径 → 整数基点下限）与逐文件高水位
 FLOORS_NAME = "coverage-file-floors.json"
-FLOORS_SCHEMA_VERSION = 1
+FLOORS_SCHEMA_VERSION = 2
+FLOORS_SCHEMA_VERSION_V1 = 1
 PYPROJECT_NAME = "pyproject.toml"
 ORIGIN_MAIN = "origin/main"
 ZERO_SHA = "0" * 40
+DEFAULT_TREE_REV = ORIGIN_MAIN
+# 高水位抬升参数（与 check_coverage_ratchet.py 同源：50bp 分档 + 20bp 余量）
+WATERMARK_STEP_BP = 50
+WATERMARK_NOISE_MARGIN_BP = 20
 _FULL_BP = 10000
+_COMMIT_HEX = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class CoverageDataError(ValueError):
@@ -111,11 +135,31 @@ class LowerApproval:
 
 
 @dataclass(frozen=True)
+class Watermark:
+    """逐文件高水位条目（整数语句+分支口径，稀疏存储）。"""
+
+    bp: int
+    missing: int
+    zero: bool = False
+
+    def as_dict(self) -> dict[str, int | bool]:
+        payload: dict[str, int | bool] = {"bp": self.bp, "missing": self.missing}
+        if self.zero:
+            payload["zero"] = True
+        return payload
+
+
+@dataclass(frozen=True)
 class Floors:
-    """存量单调水位过渡清单：``floors`` 为 路径 → 整数基点下限，``history`` 为下调审批留痕。"""
+    """``coverage-file-floors.json`` 的内存模型（v1 兼容读取，v2 双段水位）。"""
 
     floors: dict[str, int]
     history: tuple[LowerApproval, ...]
+    watermarks: dict[str, Watermark] = field(default_factory=dict)
+    baseline_commit: str | None = None
+    noise_margin_bp: int = WATERMARK_NOISE_MARGIN_BP
+    step_bp: int = WATERMARK_STEP_BP
+    source_tree_sha: str | None = None
 
 
 def _load_pyproject() -> dict:
@@ -179,6 +223,80 @@ def load_reevaluate_windows() -> dict[str, date]:
         except ValueError as exc:
             raise CoverageDataError(f"{prefix}: 复核期 {raw!r} 不是合法日期（YYYY-MM-DD）") from exc
     return parsed
+
+
+def _parse_caps(
+    custom: object,
+    label: str,
+    default_threshold: int,
+    layered: list[tuple[str, int]],
+) -> tuple[int, list[tuple[str, int]]]:
+    """解析 ``per_file_cap`` / ``per_file_cap_by_path``（方案 A 风险分层封顶）。
+
+    封顶永不低于硬底线（``max(cap, floor)`` 由 ``effective_cap_bp`` 保证），配置层只拒绝
+    「显式声明 cap 低于该前缀硬底线」与非法取值——否则棘轮会退化成「封顶 = 底线」。
+    """
+    if not isinstance(custom, dict):
+        raise CoverageDataError(f"{label} 的 [tool.custom_coverage] 必须为表")
+    default_cap = custom.get("per_file_cap", default_threshold)
+    if type(default_cap) is not int or not 0 < default_cap <= 100:
+        raise CoverageDataError(f"{label} 的 per_file_cap 必须为 (0, 100] 内整数，实际: {default_cap!r}")
+    if default_cap < default_threshold:
+        raise CoverageDataError(
+            f"{label} 的 per_file_cap {default_cap}% 低于默认阈值 {default_threshold}%（封顶不得低于硬底线）"
+        )
+    by_path = custom.get("per_file_cap_by_path", {})
+    if not isinstance(by_path, dict):
+        raise CoverageDataError(f"{label} 的 per_file_cap_by_path 必须为表")
+    caps: list[tuple[str, int]] = []
+    for prefix, cap in by_path.items():
+        if not isinstance(prefix, str) or type(cap) is not int or not 0 < cap <= 100:
+            raise CoverageDataError(f"{label} 的 per_file_cap_by_path 条目非法: {prefix!r} = {cap!r}")
+        floor, _ = match_threshold(prefix, default_threshold, layered)
+        if cap < floor:
+            raise CoverageDataError(f"{label}: {prefix} 的封顶 {cap}% 低于该前缀硬底线 {floor}%（封顶不得低于硬底线）")
+        caps.append((prefix, cap))
+    caps.sort(key=lambda kv: len(kv[0]), reverse=True)
+    return default_cap, caps
+
+
+def load_caps(
+    default_threshold: int | None = None,
+    layered: list[tuple[str, int]] | None = None,
+) -> tuple[int, list[tuple[str, int]]]:
+    """读取方案 A 封顶配置；缺省时退回分层阈值（等价「无额外保护带」）。"""
+    if default_threshold is None or layered is None:
+        default_threshold, layered, _ = load_config()
+    custom = _load_pyproject().get("tool", {}).get("custom_coverage", {})
+    return _parse_caps(custom, str(ROOT / PYPROJECT_NAME), default_threshold, layered)
+
+
+def file_cap_bp(file_path: str, default_cap: int, caps: list[tuple[str, int]]) -> int:
+    """按最长前缀匹配返回文件的封顶（整数基点）。"""
+    cap, _ = match_threshold(file_path, default_cap, caps)
+    return _threshold_bp(cap)
+
+
+def effective_cap_bp(
+    file_path: str,
+    default_threshold: int,
+    layered: list[tuple[str, int]],
+    default_cap: int,
+    caps: list[tuple[str, int]],
+) -> int:
+    """有效封顶 = ``max(封顶, 硬底线)``：封顶永不低于硬底线，防止棘轮退化。"""
+    floor_bp = _threshold_bp(match_threshold(file_path, default_threshold, layered)[0])
+    return max(file_cap_bp(file_path, default_cap, caps), floor_bp)
+
+
+def load_branch_setting() -> bool | None:
+    """读取 ``[tool.coverage.run].branch``（缺失时返回 None，仅用于与报告口径交叉核对）。"""
+    try:
+        run_cfg = _load_pyproject().get("tool", {}).get("coverage", {}).get("run", {})
+    except CoverageDataError:
+        return None
+    value = run_cfg.get("branch") if isinstance(run_cfg, dict) else None
+    return value if isinstance(value, bool) else None
 
 
 def load_source_scope() -> tuple[list[str], list[str]]:
@@ -350,13 +468,43 @@ def _validate_floors_history(raw: object) -> tuple[LowerApproval, ...]:
     return tuple(entries)
 
 
+def _validate_watermarks(raw: object) -> dict[str, Watermark]:
+    """校验 ``watermarks``（v2 稀疏高水位）：bp 区间、missing 非负、zero 仅布尔。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise CoverageDataError("watermarks 必须为 JSON 对象（路径 → {bp, missing}）")
+    watermarks: dict[str, Watermark] = {}
+    for raw_path, raw_entry in raw.items():
+        path = _normalize_entry_path(raw_path, "watermarks")
+        if not isinstance(raw_entry, dict):
+            raise CoverageDataError(f"watermarks[{path}] 必须为 JSON 对象")
+        bp = _require_bp(raw_entry.get("bp"), f"watermarks[{path}].bp")
+        missing = raw_entry.get("missing")
+        if type(missing) is not int or missing < 0:
+            raise CoverageDataError(f"watermarks[{path}].missing 必须为非负整数，实际: {missing!r}")
+        zero = raw_entry.get("zero", False)
+        if not isinstance(zero, bool):
+            raise CoverageDataError(f"watermarks[{path}].zero 必须为布尔值，实际: {zero!r}")
+        watermarks[path] = Watermark(bp=bp, missing=missing, zero=zero)
+    return watermarks
+
+
+def _require_commit_sha(value: object, label: str) -> str:
+    if not isinstance(value, str) or not _COMMIT_HEX.fullmatch(value):
+        raise CoverageDataError(f"{label} 必须为小写十六进制 commit SHA，实际: {value!r}")
+    return value
+
+
 def validate_floors(data: object, default_threshold: int, layered: list[tuple[str, int]]) -> Floors:
-    """校验过渡清单结构；任何偏离都抛 CoverageDataError（fail-closed）。"""
+    """校验双段水位文件结构（v1 兼容读取，v2 完整校验）；任何偏离都抛 CoverageDataError。"""
     if not isinstance(data, dict):
         raise CoverageDataError(f"过渡清单根节点必须为 JSON 对象，实际: {type(data).__name__}")
     schema_version = data.get("schema_version")
-    if type(schema_version) is not int or schema_version != FLOORS_SCHEMA_VERSION:
-        raise CoverageDataError(f"schema_version 必须为 {FLOORS_SCHEMA_VERSION}，实际: {schema_version!r}")
+    if type(schema_version) is not int or schema_version not in (FLOORS_SCHEMA_VERSION_V1, FLOORS_SCHEMA_VERSION):
+        raise CoverageDataError(
+            f"schema_version 必须为 {FLOORS_SCHEMA_VERSION_V1} 或 {FLOORS_SCHEMA_VERSION}，实际: {schema_version!r}"
+        )
     raw_floors = data.get("floors")
     if not isinstance(raw_floors, dict):
         raise CoverageDataError("floors 必须为 JSON 对象（路径 → 整数基点下限）")
@@ -381,7 +529,39 @@ def validate_floors(data: object, default_threshold: int, layered: list[tuple[st
         if floor_bp >= _threshold_bp(threshold):
             raise CoverageDataError(f"{path}: 过渡水位 {floor_bp} 不得达到或超过分层阈值 {threshold}%（该条目应删除）")
         floors[path] = floor_bp
-    return Floors(floors=floors, history=_validate_floors_history(data.get("history")))
+
+    watermarks: dict[str, Watermark] = {}
+    baseline_commit: str | None = None
+    source_tree_sha: str | None = None
+    noise_margin_bp = WATERMARK_NOISE_MARGIN_BP
+    step_bp = WATERMARK_STEP_BP
+    if schema_version == FLOORS_SCHEMA_VERSION:
+        watermarks = _validate_watermarks(data.get("watermarks"))
+        overlap = sorted(set(watermarks) & set(floors))
+        if overlap:
+            raise CoverageDataError(
+                f"同文件不得同时登记 floors 与 watermarks（过渡水位达标后应回收 floors 再进入高水位）: {overlap[0]}"
+            )
+        if data.get("baseline_commit") is not None:
+            baseline_commit = _require_commit_sha(data["baseline_commit"], "baseline_commit")
+        if data.get("source_tree_sha") is not None:
+            value = data["source_tree_sha"]
+            if not isinstance(value, str) or not _SHA256_HEX.fullmatch(value):
+                raise CoverageDataError(f"source_tree_sha 必须为 64 位小写十六进制 SHA-256，实际: {value!r}")
+            source_tree_sha = value
+        noise_margin_bp = _require_bp(data.get("noise_margin_bp", WATERMARK_NOISE_MARGIN_BP), "noise_margin_bp")
+        step_bp = data.get("step_bp", WATERMARK_STEP_BP)
+        if type(step_bp) is not int or step_bp <= 0:
+            raise CoverageDataError(f"step_bp 必须为正整数，实际: {step_bp!r}")
+    return Floors(
+        floors=floors,
+        history=_validate_floors_history(data.get("history")),
+        watermarks=watermarks,
+        baseline_commit=baseline_commit,
+        noise_margin_bp=noise_margin_bp,
+        step_bp=step_bp,
+        source_tree_sha=source_tree_sha,
+    )
 
 
 def load_floors(
@@ -403,36 +583,30 @@ def load_floors(
     return validate_floors(raw, default_threshold, layered)
 
 
-def _dump_floors(floors: dict[str, int], history: tuple[LowerApproval, ...], *, now: str) -> str:
+def _dump_floors(state: Floors, *, now: str, updated_by_run: str | None = None) -> str:
     """稳定序列化（键排序、``ensure_ascii=False``、indent=2、末尾换行）。"""
-    payload = {
-        "schema_version": FLOORS_SCHEMA_VERSION,
-        "updated_at": now,
-        "floors": dict(sorted(floors.items())),
-        "history": [entry.as_dict() for entry in history],
-    }
+    payload: dict[str, object] = {"schema_version": FLOORS_SCHEMA_VERSION}
+    if state.baseline_commit:
+        payload["baseline_commit"] = state.baseline_commit
+    if state.source_tree_sha:
+        payload["source_tree_sha"] = state.source_tree_sha
+    payload["updated_at"] = now
+    if updated_by_run:
+        payload["updated_by_run"] = updated_by_run
+    payload["noise_margin_bp"] = state.noise_margin_bp
+    payload["step_bp"] = state.step_bp
+    payload["floors"] = dict(sorted(state.floors.items()))
+    payload["watermarks"] = {path: state.watermarks[path].as_dict() for path in sorted(state.watermarks)}
+    payload["history"] = [entry.as_dict() for entry in state.history]
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def _write_floors_atomic(path: Path, text: str) -> None:
     """原子替换写回（同目录临时文件 + ``os.replace``），避免半写文件被后续门禁读到。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(
-        "w",
-        encoding="utf-8",
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-        delete=False,
-        newline="\n",
-    ) as handle:
-        handle.write(text)
-        temp_path = Path(handle.name)
     try:
-        os.replace(temp_path, path)
-    except OSError:
-        temp_path.unlink(missing_ok=True)
-        raise
+        ratchet_common.atomic_write_text(path, text)
+    except ratchet_common.RatchetError as exc:
+        raise CoverageDataError(f"写回 {path} 失败: {exc}") from exc
 
 
 def iter_source_files(source_specs: list[str], root: Path) -> Iterator[str]:
@@ -526,11 +700,12 @@ def _validate_file_entry(file_path: object, entry: object) -> None:
         raise CoverageDataError(f"{file_path}: percent_covered 必须为 [0, 100] 内有限数值")
 
 
-def _load_validated_files(cov_path: Path) -> dict[str, dict]:
-    """读取并校验 coverage.json，返回 files 映射；任何异常结构均抛 CoverageDataError。
+def _load_coverage_document(cov_path: Path) -> tuple[dict[str, dict], bool | None]:
+    """读取并校验 coverage.json，返回 ``(files, meta.branch_coverage)``。
 
     缺 files / files 为空 / 条目结构损坏都视为输入不可信，由调用方以退出码 2 失败，
-    避免「无输入」被误判为「全部达标」（fail-closed）。
+    避免「无输入」被误判为「全部达标」（fail-closed）。分支口径仅作为可选信号返回，
+    由高水位判定按需强校验。
     """
     try:
         with open(cov_path, encoding="utf-8") as f:
@@ -546,7 +721,60 @@ def _load_validated_files(cov_path: Path) -> dict[str, dict]:
 
     for file_path, entry in files.items():
         _validate_file_entry(file_path, entry)
-    return files
+    meta = cov.get("meta")
+    branch = meta.get("branch_coverage") if isinstance(meta, dict) else None
+    return files, branch if isinstance(branch, bool) else None
+
+
+def _load_validated_files(cov_path: Path) -> dict[str, dict]:
+    """读取并校验 coverage.json，仅返回 files 映射（供不需要分支口径的路径复用）。"""
+    return _load_coverage_document(cov_path)[0]
+
+
+def _resolve_branch_flag(branch: bool | None, *, strict: bool) -> bool:
+    """解析语句/分支口径：``strict`` 时缺少 ``meta.branch_coverage`` 即 fail-closed。
+
+    非严格模式（历史单测/无分支工程）退回语句口径。``strict`` 仅在高水位条目非空或
+    写回路径启用，确保逐文件口径与整体 ``check_coverage_ratchet.py`` 完全同源。
+    """
+    if branch is None:
+        if strict:
+            raise CoverageDataError("coverage.json 缺少 meta.branch_coverage（无法判定语句/分支口径），fail-closed")
+        return False
+    configured = load_branch_setting()
+    if configured is not None and configured != branch:
+        raise CoverageDataError(
+            f"coverage.json 的 meta.branch_coverage={branch} 与 {PYPROJECT_NAME} [tool.coverage.run].branch="
+            f"{configured} 不一致（口径混乱，须重新采集）"
+        )
+    return branch
+
+
+def measured_watermark(entry: dict, *, branch: bool) -> tuple[int, int] | None:
+    """返回 ``(measured_bp, missing)``；语句数为 0 时返回 None（``zero`` 文件）。
+
+    口径与 ``check_coverage_ratchet.py`` 同源：``denominator = num_statements + num_branches``，
+    ``missing = missing_lines + missing_branches``，``measured_bp = covered * 10000 // denominator``。
+    """
+    summary = entry.get("summary", {})
+    stmts = summary.get("num_statements", 0)
+    if stmts == 0:
+        return None
+    missing_lines = summary.get("missing_lines", 0)
+    denominator = stmts
+    missing = missing_lines
+    if branch:
+        num_branches = summary.get("num_branches")
+        missing_branches = summary.get("missing_branches")
+        if type(num_branches) is not int or type(missing_branches) is not int:
+            raise CoverageDataError("启用分支口径时单个文件缺少 num_branches / missing_branches（fail-closed）")
+        if not 0 <= missing_branches <= num_branches or not 0 <= missing_lines <= stmts:
+            raise CoverageDataError("分支/语句缺失数越界（fail-closed）")
+        denominator += num_branches
+        missing += missing_branches
+    if denominator <= 0:
+        return None
+    return (denominator - missing) * _FULL_BP // denominator, missing
 
 
 def _report_layered(files: dict, default_threshold: int, layered: list[tuple[str, int]]) -> None:
@@ -644,26 +872,71 @@ def _print_table(title: str, rows: list[tuple[str, float, int, int, str]], extra
         print(f"{path:<70} {pct:>5.1f}% {label:>7} {stmts:>6} {miss:>6}")
 
 
+def _watermark_for(
+    path: str, watermarks: Mapping[str, Watermark], reverse_renames: Mapping[str, str]
+) -> Watermark | None:
+    """取文件的高水位条目：本路径优先，其次经 ``-M50%`` 重命名映射继承旧路径水位。"""
+    entry = watermarks.get(path)
+    if entry is None:
+        old = reverse_renames.get(path)
+        if old is not None:
+            entry = watermarks.get(old)
+    return entry
+
+
+def _watermark_ok(measured_bp: int, measured_missing: int, watermark: Watermark) -> bool:
+    """OR 容忍：实测覆盖率不低于水位，或缺失数不多于水位（防小文件重构抖动）。"""
+    return ratchet_common.watermark_satisfied(measured_bp, measured_missing, watermark.as_dict())
+
+
+def _write_step_summary(rows: list[tuple[str, str, str, str]]) -> None:
+    """把逐文件棘轮状态写入 ``$GITHUB_STEP_SUMMARY``（未设置时静默跳过）。"""
+    target = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not target or not rows:
+        return
+    try:
+        with open(target, "a", encoding="utf-8") as handle:
+            handle.write("### 逐文件覆盖率棘轮（floors / watermarks）\n\n")
+            handle.write("| 文件 | 实测 | 门槛 / 水位 | 状态 |\n|---|---|---|---|\n")
+            for row in rows:
+                handle.write("| " + " | ".join(row) + " |\n")
+    except OSError:
+        print("::warning::无法写入 $GITHUB_STEP_SUMMARY（仅影响仪表盘，不影响判定）", file=sys.stderr)
+
+
 def run_check(
     files: dict[str, dict],
     default_threshold: int,
     layered: list[tuple[str, int]],
     enforce_layered: bool,
     floors: Floors,
+    *,
+    branch: bool = False,
+    renames: Mapping[str, str] | None = None,
+    selected: set[str] | None = None,
 ) -> int:
-    """``--check``：逐文件判定（优先级：放宽例外 > 过渡清单 > 分层阈值）。"""
+    """``--check``：逐文件判定（优先级：放宽例外 > 过渡清单 > 分层阈值 + 高水位）。
+
+    ``selected`` 为 ``--files`` 本地快检的文件集合：跳过全仓漏采核对与未选中文件的僵尸条目，
+    但被选文件必须真实采集到（由调用方保证）。
+    """
     relaxed = _relaxed_prefixes(layered, default_threshold)
+    reverse_renames = {new: old for old, new in (renames or {}).items()}
     below_relaxed: list[tuple[str, float, int, int, str]] = []
     below_floor: list[tuple[str, float, int, int, str]] = []
     below_default: list[tuple[str, float, int, int, str]] = []
     below_layered: list[tuple[str, float, int, int, str]] = []
+    below_watermark: list[tuple[str, float, int, int, str]] = []
     delete_hints: list[str] = []
+    summary_rows: list[tuple[str, str, str, str]] = []
 
     normalized: dict[str, dict] = {}
     for file_path, entry in files.items():
         normalized[_coverage_key(file_path, ROOT)] = entry
 
     for path, entry in sorted(normalized.items()):
+        if selected is not None and path not in selected:
+            continue
         summary = entry.get("summary", {})
         stmts = summary.get("num_statements", 0)
         if stmts == 0:
@@ -671,32 +944,60 @@ def run_check(
         pct = summary.get("percent_covered", 0)
         missing_lines = summary.get("missing_lines", 0)
         threshold, matched_prefix = match_threshold(path, default_threshold, layered)
+        watermark = _watermark_for(path, floors.watermarks, reverse_renames)
+        basis = measured_watermark(entry, branch=branch) if watermark is not None else None
+        measured_bp = basis[0] if basis is not None else None
+        measured_missing = basis[1] if basis is not None else 0
         if matched_prefix is not None and matched_prefix in relaxed:
-            # 优先级 1：放宽例外以自身登记阈值为唯一门禁（豁免默认与分层阈值）
-            if pct < threshold:
-                below_relaxed.append((path, pct, stmts, missing_lines, str(threshold)))
+            # 优先级 1：放宽例外以自身登记阈值为唯一门禁（豁免默认与分层阈值），叠加高水位
+            hard_bp = _threshold_bp(threshold)
+            if pct < threshold or (measured_bp is not None and measured_bp < hard_bp):
+                below_relaxed.append((path, pct, stmts, missing_lines, f"{threshold}%"))
+            elif watermark is not None and basis is not None and not _watermark_ok(*basis, watermark):
+                below_relaxed.append((path, pct, stmts, missing_lines, f"wm {watermark.bp}bp"))
+            if watermark is not None and basis is not None:
+                summary_rows.append(
+                    (
+                        path,
+                        f"{basis[0] / 100:.2f}%",
+                        f"豁免 {threshold}% / wm {watermark.bp}bp",
+                        "OK" if _watermark_ok(*basis, watermark) else "FAIL",
+                    )
+                )
             continue
         floor_bp = floors.floors.get(path)
         if floor_bp is not None:
             # 优先级 2：存量过渡清单（实测 ≥ 水位即通过；仍不得低于默认阈值，由 schema 保证）
-            measured_bp = _bp_of(pct)
-            if measured_bp < floor_bp:
+            bp = _bp_of(pct)
+            if bp < floor_bp:
                 below_floor.append((path, pct, stmts, missing_lines, f"{floor_bp}bp"))
-            if measured_bp >= _threshold_bp(threshold):
+            if bp >= _threshold_bp(threshold):
                 delete_hints.append(
-                    f"{path}: 实测 {measured_bp}bp ≥ 分层阈值 {_threshold_bp(threshold)}bp，"
-                    f"请删除 {FLOORS_NAME} 中该条目"
+                    f"{path}: 实测 {bp}bp ≥ 分层阈值 {_threshold_bp(threshold)}bp，请删除 {FLOORS_NAME} 中该条目"
                 )
+            summary_rows.append((path, f"{bp / 100:.2f}%", f"floor {floor_bp}bp", "OK" if bp >= floor_bp else "FAIL"))
             continue
-        # 优先级 3：分层阈值（enforce_layered 控制）；默认阈值始终 enforce
+        # 优先级 3：分层阈值（enforce_layered 控制）；默认阈值始终 enforce；叠加高水位
         if pct < default_threshold:
             below_default.append((path, pct, stmts, missing_lines, f"{default_threshold}%"))
         elif pct < threshold:
             below_layered.append((path, pct, stmts, missing_lines, f"{threshold}%"))
+        elif watermark is not None and basis is not None and not _watermark_ok(*basis, watermark):
+            below_watermark.append((path, pct, stmts, measured_missing, f"wm {watermark.bp}bp"))
+        if watermark is not None and basis is not None:
+            summary_rows.append(
+                (
+                    path,
+                    f"{basis[0] / 100:.2f}%",
+                    f"分层 {threshold}% / wm {watermark.bp}bp",
+                    "OK" if _watermark_ok(*basis, watermark) else "FAIL",
+                )
+            )
 
     zombie_entries = [path for path in sorted(floors.floors) if path not in normalized]
     for hint in delete_hints:
         print(f"[INFO] [过渡清单] {hint}")
+    _write_step_summary(summary_rows)
 
     if below_relaxed:
         _print_table(
@@ -720,13 +1021,21 @@ def run_check(
         )
         return 1
 
-    if zombie_entries:
+    if selected is None and zombie_entries:
         print(
             f"FAIL: {len(zombie_entries)} 个过渡清单条目指向的文件不在覆盖率报告中"
             f"（文件已删除/改名，须同 PR 删除条目）:"
         )
         for path in zombie_entries:
             print(f"  - {path}")
+        return 1
+
+    if below_watermark:
+        _print_table(
+            f"FAIL: {len(below_watermark)} file(s) below {FLOORS_NAME} watermark（逐文件高水位只升不降）:",
+            below_watermark,
+            "Wm",
+        )
         return 1
 
     if below_layered:
@@ -739,7 +1048,7 @@ def run_check(
 
     print(
         f"PASS: All source files have coverage >= required threshold (default {default_threshold}%, "
-        f"layered enforce={enforce_layered}, floors={len(floors.floors)})."
+        f"layered enforce={enforce_layered}, floors={len(floors.floors)}, watermarks={len(floors.watermarks)})."
     )
     return 0
 
@@ -750,37 +1059,64 @@ def run_check(
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        return ratchet_common.run_git(*args)
+    except ratchet_common.RatchetError as exc:
+        raise CoverageDataError(str(exc)) from exc
 
 
 def _verify_rev(rev: str) -> None:
-    result = _git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
-    if result.returncode != 0:
-        raise CoverageDataError(f"git rev 不可解析: {rev!r}")
+    try:
+        ratchet_common.verify_rev(rev)
+    except ratchet_common.RatchetError as exc:
+        raise CoverageDataError(str(exc)) from exc
 
 
 def _file_text_in_rev(rev: str, relative_path: str) -> str | None:
     """返回 ``rev:relative_path`` 的内容；该版本无此文件时返回 None。
 
-    用 ``git ls-tree`` 判定「路径不存在」而非 ``cat-file -e`` 的任意失败：后者会把对象缺失
-    （浅历史 / 损坏仓库）也当成「无此文件」，使跨版本校验静默降级为 bootstrap（fail-open）。
+    委托 ``ratchet_common.file_text_in_rev``：用 ``git ls-tree`` 判定「路径不存在」而非
+    ``cat-file -e`` 的任意失败，避免对象缺失被误判为 bootstrap（fail-open）。
     """
-    listing = _git("ls-tree", "--name-only", rev, "--", relative_path)
-    if listing.returncode != 0:
-        raise CoverageDataError(f"读取 {rev} 的目录树失败: {listing.stderr.strip()}")
-    if not listing.stdout.strip():
-        return None
-    result = _git("show", f"{rev}:{relative_path}")
-    if result.returncode != 0:
-        raise CoverageDataError(f"读取 {rev}:{relative_path} 失败: {result.stderr.strip()}")
-    return result.stdout
+    try:
+        return ratchet_common.file_text_in_rev(rev, relative_path)
+    except ratchet_common.RatchetError as exc:
+        raise CoverageDataError(str(exc)) from exc
+
+
+def _compute_source_tree_sha(rev: str) -> str:
+    """Python 域源码树指纹（纯文档改动不改变指纹，故文档 PR 不让自动 PR 无故停滞）。"""
+    try:
+        return ratchet_common.compute_source_tree_sha(rev, "python")
+    except ratchet_common.RatchetError as exc:
+        raise CoverageDataError(f"计算 {rev} 的源码树指纹失败: {exc}") from exc
+
+
+def _load_rename_map(base_rev: str) -> dict[str, str]:
+    """``RATCHET_GIT_BASE`` 可信重命名映射：从受信任基准读取 ``baseline_commit`` 再比较。
+
+    - 基准为 v2 且带 ``baseline_commit``：以该 commit 为锚（必须为 HEAD 祖先，否则 fail-closed）；
+    - 基准为 v1（无 ``baseline_commit``）：以 ``RATCHET_GIT_BASE`` 自身为锚。
+    只信 git 中的基准文件，不信工作区可被 PR 修改的 ``baseline_commit``。
+    """
+    text = _file_text_in_rev(base_rev, FLOORS_NAME)
+    anchor = base_rev
+    if text is not None:
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise CoverageDataError(f"{base_rev}:{FLOORS_NAME} 不是合法 JSON: {exc}") from exc
+        if isinstance(raw, dict) and raw.get("schema_version") == FLOORS_SCHEMA_VERSION:
+            commit = raw.get("baseline_commit")
+            if isinstance(commit, str) and commit:
+                _require_commit_sha(commit, f"{base_rev}:{FLOORS_NAME}.baseline_commit")
+                if _git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                    raise CoverageDataError(f"可信基准 {commit} 不是 HEAD 的祖先（浅历史或基线被回滚），fail-closed")
+                anchor = commit
+    try:
+        return ratchet_common.detect_git_renames(anchor)
+    except ratchet_common.RatchetError as exc:
+        raise CoverageDataError(str(exc)) from exc
 
 
 def _lower_identity(entry: LowerApproval) -> tuple[str, int]:
@@ -835,13 +1171,73 @@ def _threshold_violations(
     return violations
 
 
+def _cap_violations(
+    default_cap: int,
+    caps: list[tuple[str, int]],
+    base_default_cap: int,
+    base_caps: list[tuple[str, int]],
+) -> list[str]:
+    """封顶相对基准版本的回退项（封顶下调等于放宽高水位，必须阻断）。"""
+    violations: list[str] = []
+    if default_cap < base_default_cap:
+        violations.append(f"per_file_cap {default_cap}% < 基准 {base_default_cap}%")
+    head_map = dict(caps)
+    base_map = dict(base_caps)
+    for prefix, base_cap in sorted(base_map.items()):
+        head_cap = head_map.get(prefix)
+        if head_cap is None:
+            violations.append(f"封顶前缀 {prefix} 被删除（其文件回落到默认封顶）")
+        elif head_cap < base_cap:
+            violations.append(f"{prefix}: 封顶 {head_cap}% < 基准 {base_cap}%")
+    return violations
+
+
+def _watermark_violations(head: Floors, base: Floors) -> list[str]:
+    """高水位相对基准版本的回退项（只升不降；新增/删除条目允许——删除=收紧，新增=收紧）。"""
+    violations: list[str] = []
+    for path, base_wm in sorted(base.watermarks.items()):
+        head_wm = head.watermarks.get(path)
+        if head_wm is None:
+            continue  # 删除条目 = 收紧，始终允许
+        if head_wm.bp < base_wm.bp:
+            violations.append(f"{path}: 高水位 {head_wm.bp}bp < 基准 {base_wm.bp}bp（只升不降）")
+        if head_wm.missing > base_wm.missing:
+            violations.append(f"{path}: 高水位 missing {head_wm.missing} > 基准 {base_wm.missing}（只降不升）")
+    return violations
+
+
+def _raised_beyond(head: Floors, base: Floors) -> bool:
+    """head 是否相对 base 抬升了任一水位（floors 或 watermarks）。"""
+    if any(head.floors.get(path, 0) > bp for path, bp in base.floors.items()):
+        return True
+    return any(
+        (head_wm := head.watermarks.get(path)) is not None and head_wm.bp > base_wm.bp
+        for path, base_wm in base.watermarks.items()
+    )
+
+
+def _freshness_violations(head: Floors) -> list[str]:
+    """抬升水位的源码树新鲜度硬校验（Merge Queue 批处理安全）。"""
+    if not head.source_tree_sha:
+        return ["抬升水位缺少 source_tree_sha（必须由 --write-floors 按实测源码树写入）"]
+    current = _compute_source_tree_sha("HEAD")
+    if head.source_tree_sha != current:
+        return [
+            f"source_tree_sha {head.source_tree_sha[:12]}… 与 HEAD 源码树指纹 {current[:12]}… 不一致"
+            "（自动写回工件已陈旧，需基于最新 main 重跑写回）"
+        ]
+    return []
+
+
 def run_guard(
     args: argparse.Namespace,
     default_threshold: int,
     layered: list[tuple[str, int]],
     enforce_layered: bool,
+    default_cap: int,
+    caps: list[tuple[str, int]],
 ) -> int:
-    """``--guard``：静态校验过渡清单与阈值配置，必要时与 ``--base`` 比对单调性。"""
+    """``--guard``：静态校验双段水位与阈值/封顶配置，并与 ``--base`` / ``--main-tip`` 比对单调性。"""
     floors = load_floors(args.floors, default_threshold, layered)
     violations: list[str] = []
     if not enforce_layered:
@@ -854,10 +1250,13 @@ def run_guard(
         _print_violations(violations)
         return 1
 
+    main_tip = (args.main_tip or "").strip() or None
     base_rev = (args.base or "").strip()
     if not base_rev:
         raise CoverageDataError("--base 显式给出但为空字符串")
     if base_rev == ZERO_SHA:
+        if main_tip is not None:
+            _verify_rev(main_tip)
         print("guard: bootstrap（--base 为全 0 SHA，首次引入过渡清单）")
         return 0
 
@@ -869,19 +1268,20 @@ def run_guard(
         base_config = tomllib.loads(base_text)
     except tomllib.TOMLDecodeError as exc:
         raise CoverageDataError(f"{base_rev}:{PYPROJECT_NAME} 解析失败: {exc}") from exc
-    base_default, base_layered, base_enforce = _parse_custom_coverage(
-        base_config.get("tool", {}).get("custom_coverage", {}), f"{base_rev}:{PYPROJECT_NAME}"
-    )
+    base_custom = base_config.get("tool", {}).get("custom_coverage", {})
+    base_default, base_layered, base_enforce = _parse_custom_coverage(base_custom, f"{base_rev}:{PYPROJECT_NAME}")
+    base_default_cap, base_caps = _parse_caps(base_custom, f"{base_rev}:{PYPROJECT_NAME}", base_default, base_layered)
     if not base_enforce and enforce_layered:
         print(f"[INFO] [guard] {base_rev} 的 enforce_layered=false → HEAD 已翻转为 true（收紧）")
     violations.extend(_threshold_violations(default_threshold, layered, base_default, base_layered))
+    violations.extend(_cap_violations(default_cap, caps, base_default_cap, base_caps))
 
     base_floors_text = _file_text_in_rev(base_rev, FLOORS_NAME)
     if base_floors_text is None:
         if violations:
             _print_violations(violations)
             return 1
-        print(f"guard: bootstrap（{base_rev} 无 {FLOORS_NAME}），仅校验 schema 与阈值不回退")
+        print(f"guard: bootstrap（{base_rev} 无 {FLOORS_NAME}），仅校验 schema 与阈值/封顶不回退")
         return 0
     try:
         base_floors_raw = json.loads(base_floors_text)
@@ -889,11 +1289,42 @@ def run_guard(
         raise CoverageDataError(f"{base_rev}:{FLOORS_NAME} 不是合法 JSON: {exc}") from exc
     base_floors = validate_floors(base_floors_raw, base_default, base_layered)
     violations.extend(_floors_violations(floors, base_floors))
+    violations.extend(_watermark_violations(floors, base_floors))
 
     if violations:
         _print_violations(violations)
         return 1
-    print(f"guard: 通过（{len(floors.floors)} 条过渡水位，阈值不回退，对比基准 {base_rev}；实测校验由 --check 承担）")
+
+    if main_tip is not None:
+        if _raised_beyond(floors, base_floors):
+            problems = _freshness_violations(floors)
+            if problems:
+                _print_violations(problems)
+                return 1
+        _verify_rev(main_tip)
+        tip_text = _file_text_in_rev(main_tip, FLOORS_NAME)
+        tip_config = _file_text_in_rev(main_tip, PYPROJECT_NAME)
+        if tip_text is not None and (
+            floors.floors != base_floors.floors or floors.watermarks != base_floors.watermarks
+        ):
+            tip_default, tip_layered, _ = _parse_custom_coverage(
+                (tomllib.loads(tip_config) if tip_config else {}).get("tool", {}).get("custom_coverage", {}),
+                f"{main_tip}:{PYPROJECT_NAME}",
+            )
+            tip_floors = validate_floors(json.loads(tip_text), tip_default, tip_layered)
+            tip_violations = _watermark_violations(floors, tip_floors)
+            for path, tip_bp in sorted(tip_floors.floors.items()):
+                head_bp = floors.floors.get(path)
+                if head_bp is not None and head_bp < tip_bp:
+                    tip_violations.append(f"{path}: 过渡水位 {head_bp}bp < {main_tip} 的 {tip_bp}bp（只升不降）")
+            if tip_violations:
+                _print_violations(tip_violations)
+                return 1
+
+    print(
+        f"guard: 通过（{len(floors.floors)} 条过渡水位 / {len(floors.watermarks)} 条高水位，"
+        f"阈值与封顶不回退，对比基准 {base_rev}；实测校验由 --check 承担）"
+    )
     return 0
 
 
@@ -909,13 +1340,23 @@ def _print_violations(violations: list[str]) -> None:
 
 
 def _measured_bp(files: dict[str, dict]) -> dict[str, int]:
-    """覆盖率报告中 路径 → 实测整数基点（跳过 0 语句文件）。"""
+    """覆盖率报告中 路径 → 实测整数基点（``floors`` 口径，跳过 0 语句文件）。"""
     measured: dict[str, int] = {}
     for file_path, entry in files.items():
         summary = entry.get("summary", {})
         if summary.get("num_statements", 0) == 0:
             continue
         measured[_coverage_key(file_path, ROOT)] = _bp_of(summary.get("percent_covered", 0))
+    return measured
+
+
+def _measured_watermarks(files: dict[str, dict], *, branch: bool) -> dict[str, tuple[int, int]]:
+    """覆盖率报告中 路径 → (整数基点, missing)（``watermarks`` 口径，语句+分支）。"""
+    measured: dict[str, tuple[int, int]] = {}
+    for file_path, entry in files.items():
+        basis = measured_watermark(entry, branch=branch)
+        if basis is not None:
+            measured[_coverage_key(file_path, ROOT)] = basis
     return measured
 
 
@@ -932,22 +1373,142 @@ def _floor_candidate(path: str, measured_bp: int, default_threshold: int, layere
     return measured_bp
 
 
+def _sha256_file(path: Path) -> str:
+    if not path.is_file():
+        raise CoverageDataError(f"文件不存在，无法核验指纹: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _load_coverage_meta(path: Path | None) -> dict[str, str]:
+    """加载 ``ci-coverage`` 产出的快照元数据（写回新鲜度核验的唯一依据）。"""
+    if path is None:
+        raise CoverageDataError("--write-floors 必须提供 --coverage-meta（写回新鲜度核验）")
+    if not path.is_file():
+        raise CoverageDataError(f"覆盖率快照元数据不存在: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise CoverageDataError(f"{path} 不是合法 JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise CoverageDataError(f"{path} 根节点必须为 JSON 对象")
+    keys = ("source_sha", "source_tree_sha", "pyproject_sha256")
+    missing = [key for key in keys if not isinstance(data.get(key), str) or not data[key].strip()]
+    if missing:
+        raise CoverageDataError(f"{path} 缺少非空字段: {', '.join(missing)}")
+    tree_sha, pyproject_sha = data["source_tree_sha"], data["pyproject_sha256"]
+    if not isinstance(tree_sha, str) or not _SHA256_HEX.fullmatch(tree_sha):
+        raise CoverageDataError(f"{path} 的 source_tree_sha 必须为 64 位小写十六进制 SHA-256")
+    if not isinstance(pyproject_sha, str) or not _SHA256_HEX.fullmatch(pyproject_sha):
+        raise CoverageDataError(f"{path} 的 pyproject_sha256 必须为 64 位小写十六进制 SHA-256")
+    return {key: str(data[key]) for key in keys}
+
+
+def _expected_tree_sha(explicit: str | None) -> str:
+    """写回目标的源码树指纹：显式给出则校验格式，否则按 ``origin/main`` 现算。"""
+    if explicit is not None:
+        value = explicit.strip()
+        if not _SHA256_HEX.fullmatch(value):
+            raise CoverageDataError(f"--expected-tree-sha 必须为 64 位小写十六进制 SHA-256，实际: {explicit!r}")
+        return value
+    return _compute_source_tree_sha(DEFAULT_TREE_REV)
+
+
+def _migrate_watermarks(watermarks: Mapping[str, Watermark], renames: Mapping[str, str]) -> dict[str, Watermark]:
+    """按重命名映射迁键（``git mv`` 后水位随文件走，不二次判新）。"""
+    migrated: dict[str, Watermark] = {}
+    for old_path, watermark in watermarks.items():
+        new_path = renames.get(old_path, old_path)
+        previous = migrated.get(new_path)
+        if previous is None:
+            migrated[new_path] = watermark
+            continue
+        migrated[new_path] = Watermark(
+            bp=max(previous.bp, watermark.bp),
+            missing=min(previous.missing, watermark.missing),
+            zero=previous.zero and watermark.zero,
+        )
+    return migrated
+
+
+def _next_watermark(
+    previous: Watermark | None,
+    measured_bp: int,
+    measured_missing: int,
+    *,
+    hard_floor_bp: int,
+    cap_bp: int,
+    noise_margin_bp: int,
+    step_bp: int,
+) -> Watermark | None:
+    """逐文件高水位单向抬升：``max(prev, min(cap, max(floor, 量化(实测 - 余量))))``。
+
+    抬升后仍停在硬底线（且无历史水位）时不建档（稀疏存储：cap == floor 的文件不占条目）。
+    """
+    if cap_bp <= hard_floor_bp:
+        return None
+    next_bp = ratchet_common.quantize_watermark_bp(
+        measured_bp,
+        previous.bp if previous is not None else hard_floor_bp,
+        noise_margin_bp=noise_margin_bp,
+        step_bp=step_bp,
+        cap_bp=cap_bp,
+        hard_floor_bp=hard_floor_bp,
+    )
+    if previous is None and next_bp <= hard_floor_bp:
+        return None
+    return Watermark(
+        bp=next_bp,
+        missing=min(previous.missing, measured_missing) if previous is not None else measured_missing,
+    )
+
+
 def run_write_floors(
     args: argparse.Namespace,
     default_threshold: int,
     layered: list[tuple[str, int]],
+    default_cap: int,
+    caps: list[tuple[str, int]],
 ) -> int:
-    """``--write-floors``：文件缺失时按实测初始化；已存在时只抬升/清理，永不新增条目。"""
-    files = _load_validated_files(args.coverage_file)
+    """``--write-floors``：按实测抬升/清理 ``floors`` 与 ``watermarks``（原子替换）。"""
+    files, branch_raw = _load_coverage_document(args.coverage_file)
     # 写回前同样要求输入完整：残缺报告会让条目「文件不在报告中」被误判为删除而批量回收，
     # 等于把水位永久擦掉（fail-open），故这里与 --check 共用同一完整性门。
     if not _check_input_integrity(files):
         return 2
+
+    meta = _load_coverage_meta(args.coverage_meta)
+    expected_tree = _expected_tree_sha(args.expected_tree_sha)
+    pyproject_sha = _sha256_file(ROOT / PYPROJECT_NAME)
+    stale: list[str] = []
+    if meta["source_tree_sha"] != expected_tree:
+        stale.append(f"工件 source_tree_sha {meta['source_tree_sha'][:12]}… != 目标 {expected_tree[:12]}…")
+    if meta["pyproject_sha256"] != pyproject_sha:
+        stale.append(f"工件 pyproject_sha256 {meta['pyproject_sha256'][:12]}… != 当前 {pyproject_sha[:12]}…")
+    expected_sha = (args.expected_sha or "").strip()
+    if expected_sha and meta["source_sha"] != expected_sha:
+        stale.append(f"工件 source_sha {meta['source_sha'][:12]}… != 目标 {expected_sha[:12]}…")
+    if stale:
+        print("::warning::覆盖率工件与目标源码树不一致，安全跳过写回：" + "；".join(stale))
+        return 0
+
+    branch = _resolve_branch_flag(branch_raw, strict=True)
     measured = _measured_bp(files)
+    measured_watermarks = _measured_watermarks(files, branch=branch)
+    present = {_coverage_key(file_path, ROOT) for file_path in files}
     initializing = not args.floors.is_file()
     existing = load_floors(args.floors, default_threshold, layered, missing_ok=True)
+    noise_margin_bp, step_bp = existing.noise_margin_bp, existing.step_bp
 
-    updated: dict[str, int] = {}
+    # 高水位迁键：仅 watermarks 自动继承（floors 重命名须开发者同 PR 原子删条目）。
+    renames: dict[str, str] = {}
+    if existing.baseline_commit:
+        try:
+            renames = ratchet_common.detect_git_renames(existing.baseline_commit)
+        except ratchet_common.RatchetError as exc:
+            raise CoverageDataError(f"重命名检测失败（{existing.baseline_commit}）: {exc}") from exc
+    migrated_watermarks = _migrate_watermarks(existing.watermarks, renames)
+
+    updated_floors: dict[str, int] = {}
     raised: list[str] = []
     removed: list[str] = []
     for path, floor_bp in sorted(existing.floors.items()):
@@ -958,27 +1519,87 @@ def run_write_floors(
             continue
         if candidate > floor_bp:
             raised.append(f"{path}: {floor_bp}bp -> {candidate}bp")
-        updated[path] = candidate
+        updated_floors[path] = candidate
 
     if initializing:
         for path, measured_bp in sorted(measured.items()):
             candidate = _floor_candidate(path, measured_bp, default_threshold, layered)
             if candidate is not None:
-                updated[path] = candidate
-        print(f"write-floors: 初始化 {FLOORS_NAME}（{len(updated)} 条存量水位）")
+                updated_floors[path] = candidate
+        print(f"write-floors: 初始化 {FLOORS_NAME}（{len(updated_floors)} 条存量水位）")
+
+    # watermarks：存量单调抬升 / 0 语句文件置 zero 保留 / 物理删除回收；新达标文件自动建档。
+    updated_watermarks: dict[str, Watermark] = {}
+    wm_raised: list[str] = []
+    for path, watermark in sorted(migrated_watermarks.items()):
+        basis = measured_watermarks.get(path)
+        if basis is None:
+            if path in present:
+                updated_watermarks[path] = Watermark(bp=watermark.bp, missing=watermark.missing, zero=True)
+            continue
+        if path in updated_floors:
+            continue
+        threshold, _ = match_threshold(path, default_threshold, layered)
+        cap_bp = effective_cap_bp(path, default_threshold, layered, default_cap, caps)
+        candidate = _next_watermark(
+            watermark,
+            basis[0],
+            basis[1],
+            hard_floor_bp=_threshold_bp(threshold),
+            cap_bp=cap_bp,
+            noise_margin_bp=noise_margin_bp,
+            step_bp=step_bp,
+        )
+        if candidate is None:
+            updated_watermarks[path] = watermark
+            continue
+        if candidate.bp > watermark.bp or candidate.missing < watermark.missing:
+            wm_raised.append(f"{path}: {watermark.bp}bp/{watermark.missing} -> {candidate.bp}bp/{candidate.missing}")
+        updated_watermarks[path] = candidate
+
+    for path, basis in sorted(measured_watermarks.items()):
+        if path in updated_watermarks or path in updated_floors:
+            continue
+        threshold, _ = match_threshold(path, default_threshold, layered)
+        cap_bp = effective_cap_bp(path, default_threshold, layered, default_cap, caps)
+        candidate = _next_watermark(
+            None,
+            basis[0],
+            basis[1],
+            hard_floor_bp=_threshold_bp(threshold),
+            cap_bp=cap_bp,
+            noise_margin_bp=noise_margin_bp,
+            step_bp=step_bp,
+        )
+        if candidate is not None:
+            updated_watermarks[path] = candidate
 
     now = args.now or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    text = _dump_floors(updated, existing.history, now=now)
-    if not initializing and not raised and not removed and updated == existing.floors:
-        print(f"write-floors: 无需变更（{len(updated)} 条水位均已达实测，无条目待回收）")
+    changed = updated_floors != existing.floors or updated_watermarks != migrated_watermarks
+    new_state = Floors(
+        floors=updated_floors,
+        history=existing.history,
+        watermarks=updated_watermarks,
+        baseline_commit=expected_sha or existing.baseline_commit,
+        noise_margin_bp=noise_margin_bp,
+        step_bp=step_bp,
+        source_tree_sha=expected_tree,
+    )
+    if not initializing and not changed:
+        print(
+            f"write-floors: 无需变更（{len(updated_floors)} 条过渡水位 / {len(updated_watermarks)} 条高水位均已饱和）"
+        )
         return 0
 
+    text = _dump_floors(new_state, now=now, updated_by_run=args.run_url or None)
     _write_floors_atomic(args.floors, text)
     for message in raised:
         print(f"  + {message}")
+    for message in wm_raised:
+        print(f"  ~ {message}")
     for path in removed:
         print(f"  - {path}（已达标或文件不存在，回收条目）")
-    print(f"write-floors: 写回 {args.floors}（{len(updated)} 条水位）")
+    print(f"write-floors: 写回 {args.floors}（{len(updated_floors)} 条过渡水位 / {len(updated_watermarks)} 条高水位）")
     return 0
 
 
@@ -999,11 +1620,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="按实测抬升/清理过渡清单（显式调用，原子替换）",
     )
     parser.add_argument("--coverage-file", type=Path, default=ROOT / "coverage.json", help="coverage.json 路径")
-    parser.add_argument("--floors", type=Path, default=ROOT / FLOORS_NAME, help="过渡清单路径")
+    parser.add_argument("--floors", type=Path, default=ROOT / FLOORS_NAME, help="双段水位文件路径")
+    parser.add_argument(
+        "--files",
+        nargs="+",
+        default=None,
+        metavar="PATH",
+        help="本地快检：只判定指定文件（跳过全仓漏采检查与未选中文件的僵尸条目）",
+    )
+    parser.add_argument(
+        "--coverage-meta",
+        type=Path,
+        default=None,
+        help="ci-coverage 产出的快照元数据（--write-floors 必填：source_sha / source_tree_sha / pyproject_sha256）",
+    )
+    parser.add_argument(
+        "--expected-sha", dest="expected_sha", default=None, help="写回目标的 commit SHA（meta.source_sha 核验）"
+    )
+    parser.add_argument(
+        "--expected-tree-sha",
+        dest="expected_tree_sha",
+        default=None,
+        help=f"写回目标的 Python 源码树指纹（缺省按 {DEFAULT_TREE_REV} 现算）",
+    )
+    parser.add_argument("--run-url", dest="run_url", default="", help="写入 updated_by_run 的流水线链接")
     parser.add_argument(
         "--base",
         default=ORIGIN_MAIN,
         help=f"guard 对比基准 rev（默认 {ORIGIN_MAIN}；全 0 SHA 视为 bootstrap）",
+    )
+    parser.add_argument(
+        "--main-tip", dest="main_tip", default=None, help="origin/main rev（guard 双基准 + 新鲜度校验）"
     )
     parser.add_argument("--now", default=None, help="覆盖 updated_at 的时间戳（测试用）")
     return parser
@@ -1015,6 +1662,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         default_threshold, layered, enforce_layered = load_config()
         windows = load_reevaluate_windows()
+        default_cap, caps = load_caps(default_threshold, layered)
     except CoverageDataError as exc:
         print(f"ERROR: {exc}")
         return 2
@@ -1032,19 +1680,52 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.guard:
-            return run_guard(args, default_threshold, layered, enforce_layered)
+            return run_guard(args, default_threshold, layered, enforce_layered, default_cap, caps)
         if args.write_floors:
-            return run_write_floors(args, default_threshold, layered)
+            return run_write_floors(args, default_threshold, layered, default_cap, caps)
 
-        files = _load_validated_files(args.coverage_file)
-        if not _check_input_integrity(files):
-            return 2
+        files, branch_raw = _load_coverage_document(args.coverage_file)
         floors = load_floors(args.floors, default_threshold, layered)
         if args.report:
+            if not _check_input_integrity(files):
+                return 2
             _report_layered(files, default_threshold, layered)
             _report_floors(files, floors)
             return 0
-        return run_check(files, default_threshold, layered, enforce_layered, floors)
+
+        arm_base = (os.environ.get("RATCHET_GIT_BASE") or "").strip()
+        renames = _load_rename_map(arm_base) if arm_base else {}
+        if args.files:
+            # 本地快检：跳过全仓漏采检查（单文件跑测天然缺其它文件），但被选文件必须真实采集到。
+            selected = {_normalize(item) for item in args.files}
+            normalized = {_coverage_key(file_path, ROOT): entry for file_path, entry in files.items()}
+            missing = sorted(path for path in selected if path not in normalized)
+            if missing:
+                raise CoverageDataError(
+                    "以下文件未出现在 coverage.json（--cov 须传模块名而非 .py 路径，并加 --cov-fail-under=0）："
+                    + ", ".join(missing)
+                )
+            empty = sorted(
+                path for path in selected if normalized[path].get("summary", {}).get("num_statements", 0) == 0
+            )
+            if empty:
+                raise CoverageDataError("以下文件语句数为 0（未真实采集到可执行代码）：" + ", ".join(empty))
+            branch = _resolve_branch_flag(branch_raw, strict=bool(floors.watermarks))
+            return run_check(
+                files,
+                default_threshold,
+                layered,
+                enforce_layered,
+                floors,
+                branch=branch,
+                renames=renames,
+                selected=selected,
+            )
+
+        if not _check_input_integrity(files):
+            return 2
+        branch = _resolve_branch_flag(branch_raw, strict=bool(floors.watermarks))
+        return run_check(files, default_threshold, layered, enforce_layered, floors, branch=branch, renames=renames)
     except CoverageDataError as exc:
         print(f"ERROR: {exc}")
         return 2
