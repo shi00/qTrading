@@ -71,7 +71,9 @@ async def _setup(url: str) -> AgentDao:
         ).first()
     assert fact is not None
     expected_db = sa_make_url(url).database
-    assert fact[4] > 0, (
+    # 精确触发条件：`agent_session` 在当前 search_path 下不可解析（即后续 INSERT 必失败）。
+    # 通过时给出零噪声；失败时把库/模式/角色/投影路径全部带出，用于定位空 schema 根因。
+    assert fact[6] is not None, (
         f"迁移未落地：expected_db={expected_db!r} db={fact[0]!r} schema={fact[1]!r} user={fact[2]!r} "
         f"search_path={fact[3]!r} public_tables={fact[4]} alembic_version={fact[5]!r} regclass={fact[6]!r}"
     )
