@@ -302,7 +302,7 @@ class TestBaseline:
             load_baseline(path)
 
     def test_save_baseline_preserves_kpi_metadata(self, tmp_path):
-        """写回不得抹掉下降 KPI 元数据（target_total / target_date / created_at / policy）。"""
+        """写回不得抹掉下降 KPI 元数据（target_total / target_date / created_at / policy / stages）。"""
         path = tmp_path / "baseline.json"
         original = {
             "version": 2,
@@ -313,6 +313,10 @@ class TestBaseline:
             "target_date": "2026-11-30",
             "created_at": "2026-08-26",
             "policy": "每季度下降不少于 10%",
+            "stages": [
+                {"date": "2027-03-31", "target": 900},
+                {"date": "2027-09-30", "target": 700},
+            ],
         }
         path.write_text(json.dumps(original), encoding="utf-8")
 
@@ -324,6 +328,7 @@ class TestBaseline:
         assert data["target_date"] == "2026-11-30"
         assert data["created_at"] == "2026-08-26"
         assert data["policy"] == "每季度下降不少于 10%"
+        assert data["stages"] == original["stages"]
         assert data["version"] == 2
 
     def test_save_baseline_appends_growth_audit_entry(self, tmp_path):
@@ -805,6 +810,149 @@ class TestBaselineKpi:
         assert warnings == []
 
 
+class TestBaselineKpiStages:
+    """stages 分阶段里程碑：分段线性插值 + 非法配置 fail-closed。"""
+
+    def _write_staged_baseline(self, tmp_path: Path, **overrides) -> Path:
+        data: dict = {
+            "version": 2,
+            "total": 1062,
+            "baseline_count": 1062,
+            "target_total": 700,
+            "target_date": "2027-09-30",
+            "created_at": "2026-12-15",
+            "policy": "分阶段里程碑",
+            "stages": [
+                {"date": "2027-03-31", "target": 900},
+                {"date": "2027-06-30", "target": 800},
+                {"date": "2027-09-30", "target": 700},
+            ],
+            "entries": [],
+        }
+        data.update(overrides)
+        path = tmp_path / "baseline.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    # ---- 分段插值语义 ----
+
+    def test_start_point_uses_created_total(self, tmp_path):
+        """起点当日期望 = baseline_count（1062），容差 10 内的 1062 不报。"""
+        path = self._write_staged_baseline(tmp_path)
+        assert check_baseline_kpi(path, current_total=1062, now=date(2026, 12, 15)) == []
+        assert len(check_baseline_kpi(path, current_total=1073, now=date(2026, 12, 15))) == 1
+
+    def test_between_stages_interpolates_linearly(self, tmp_path):
+        """2027-02-15 距起点 62 天（首段 106 天）：期望 1062-162*62/106≈967.25。"""
+        path = self._write_staged_baseline(tmp_path)
+        assert check_baseline_kpi(path, current_total=977, now=date(2027, 2, 15)) == []
+        assert len(check_baseline_kpi(path, current_total=978, now=date(2027, 2, 15))) == 1
+
+    def test_exact_stage_date_uses_stage_target(self, tmp_path):
+        """恰好等于阶段日时取该阶段目标值（900 / 800），不用插值。"""
+        path = self._write_staged_baseline(tmp_path)
+        assert check_baseline_kpi(path, current_total=910, now=date(2027, 3, 31)) == []
+        assert len(check_baseline_kpi(path, current_total=911, now=date(2027, 3, 31))) == 1
+        assert check_baseline_kpi(path, current_total=810, now=date(2027, 6, 30)) == []
+        assert len(check_baseline_kpi(path, current_total=811, now=date(2027, 6, 30))) == 1
+
+    def test_after_last_stage_holds_final_target(self, tmp_path):
+        """晚于末阶段后期望上限固定在 target_total（700），不再插值。"""
+        path = self._write_staged_baseline(tmp_path)
+        assert check_baseline_kpi(path, current_total=710, now=date(2028, 1, 1)) == []
+        assert len(check_baseline_kpi(path, current_total=711, now=date(2028, 1, 1))) == 1
+
+    def test_stage_warning_mentions_stage_schedule(self, tmp_path):
+        """落后告警文案说明分阶段里程碑（便于 CI 日志定位）。"""
+        path = self._write_staged_baseline(tmp_path)
+        warnings = check_baseline_kpi(path, current_total=1062, now=date(2027, 6, 30))
+        assert len(warnings) == 1
+        assert "分阶段里程碑 3 个" in warnings[0]
+        assert "≤900" in warnings[0]
+
+    def test_stages_absent_keeps_linear_interpolation(self, tmp_path):
+        """无 stages 时维持起点→终点线性插值（向后兼容旧 baseline）。"""
+        data = {
+            "version": 2,
+            "total": 776,
+            "baseline_count": 776,
+            "target_total": 700,
+            "target_date": "2026-11-30",
+            "created_at": "2026-08-26",
+            "entries": [],
+        }
+        path = tmp_path / "linear.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        # 2026-10-15 已过 50/96：期望 ≈776-76*50/96≈736.4，容差上限 746.4
+        assert check_baseline_kpi(path, current_total=746, now=date(2026, 10, 15)) == []
+        assert len(check_baseline_kpi(path, current_total=747, now=date(2026, 10, 15))) == 1
+
+    # ---- 非法 stages 一律 fail-closed ----
+
+    @pytest.mark.parametrize(
+        ("stages", "top", "message"),
+        [
+            ([], {}, "必须是非空数组"),
+            (None, {}, "必须是非空数组"),
+            ({"date": "2027-03-31", "target": 900}, {}, "必须是非空数组"),
+            ([{"date": "2027-03-31"}], {}, "缺少 date/target"),
+            ([{"target": 900}], {}, "缺少 date/target"),
+            (["2027-03-31"], {}, "不是 JSON 对象"),
+            ([{"date": "not-a-date", "target": 900}], {}, "date 不可解析"),
+            ([{"date": "2027-03-31", "target": 0}], {}, "target 必须是正整数"),
+            ([{"date": "2027-03-31", "target": -5}], {}, "target 必须是正整数"),
+            ([{"date": "2027-03-31", "target": "900"}], {}, "target 必须是正整数"),
+            ([{"date": "2026-12-14", "target": 900}], {}, "必须晚于 created_at"),
+            ([{"date": "2026-12-15", "target": 900}], {}, "必须晚于 created_at"),
+            ([{"date": "2027-03-31", "target": 1062}], {}, "未低于起点"),
+            (
+                [
+                    {"date": "2027-06-30", "target": 800},
+                    {"date": "2027-03-31", "target": 900},
+                ],
+                {},
+                "严格升序",
+            ),
+            (
+                [
+                    {"date": "2027-03-31", "target": 800},
+                    {"date": "2027-06-30", "target": 800},
+                    {"date": "2027-09-30", "target": 700},
+                ],
+                {},
+                "必须严格低于前一阶段",
+            ),
+            (
+                [
+                    {"date": "2027-03-31", "target": 900},
+                    {"date": "2027-06-30", "target": 800},
+                ],
+                {},
+                "与 target_total",
+            ),
+            (
+                [
+                    {"date": "2027-03-31", "target": 900},
+                    {"date": "2027-06-30", "target": 800},
+                    {"date": "2027-08-31", "target": 700},
+                ],
+                {},
+                "与 target_date",
+            ),
+            (
+                [{"date": "2027-03-31", "target": 900}],
+                {"target_date": "not-a-date"},
+                "KPI 元数据不可解析",
+            ),
+        ],
+    )
+    def test_invalid_stages_fail_closed(self, tmp_path, stages, top, message):
+        """stages 结构/单调性/终止目标非法时抛 ScanInputError，不得静默关闭 KPI。"""
+        path = self._write_staged_baseline(tmp_path, stages=stages, **top)
+        with pytest.raises(ScanInputError, match=message):
+            check_baseline_kpi(path, current_total=1062, now=date(2027, 6, 30))
+
+
 class TestUpdateBaseline:
     """--update-baseline 用当前扫描结果覆盖 baseline。"""
 
@@ -941,6 +1089,38 @@ class TestMainIntegration:
         assert baseline_path.exists()
         loaded = load_baseline(baseline_path)
         assert len(loaded) == 1
+
+    def test_main_update_baseline_preserves_stages_metadata(self, tmp_path, capsys):
+        """--update-baseline 覆盖写回时保留 stages 分阶段里程碑（不得被抹除）。"""
+        _write_test_file(tmp_path, "test_a.py", "def test_a():\n    assert True\n")
+        baseline_path = tmp_path / "baseline.json"
+        stages = [
+            {"date": "2027-03-31", "target": 900},
+            {"date": "2027-09-30", "target": 700},
+        ]
+        baseline_path.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "baseline_count": 1062,
+                    "target_total": 700,
+                    "target_date": "2027-09-30",
+                    "created_at": "2026-12-15",
+                    "stages": stages,
+                    "total": 0,
+                    "entries": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        from scan_weak_assertions import main
+
+        rc = main(["--path", str(tmp_path), "--update-baseline", str(baseline_path)])
+        assert rc == 0
+        data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        assert data["stages"] == stages
+        assert data["total"] == 1
+        assert data["baseline_count"] == 1062
 
     def test_main_require_baseline_ref_fails_closed_on_fetch_failure(self, tmp_path, capsys, monkeypatch):
         """CI 模式（--require-baseline-ref）：比较基准不可用时退出码 2（fail-closed）。
