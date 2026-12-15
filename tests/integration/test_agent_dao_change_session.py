@@ -20,8 +20,7 @@ import json
 from typing import Any
 
 import pytest
-from alembic import command
-from sqlalchemy import insert, select, text
+from sqlalchemy import insert, select
 
 from core.agent_types import (
     AgentErrorCode,
@@ -36,27 +35,16 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentCommand, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _USER = "u1"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -144,54 +132,54 @@ async def _command_rows(url: str) -> list[Any]:
 
 class TestCreateSession:
     async def test_create_lands_session_and_command(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await dao.change_session(_command())
 
         assert receipt.target_id == "s1"
         assert receipt.current_revision == 1
         assert receipt.commit_state is CommitState.COMMITTED
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.title == "新会话"
         assert row.revision == 1
         assert row.draft_revision == 1
         assert row.source_module == "ui"
         assert row.archived is False and row.pinned is False and row.title_user_set is False
 
-        rows = await _command_rows(real_embedded_pg.url)
+        rows = await _command_rows(dao_embedded_url(real_embedded_pg.url))
         assert len(rows) == 1
         assert rows[0].command_kind == "change_session"
         assert rows[0].expected_revision == 0
         assert rows[0].receipt_payload["current_revision"] == 1
 
     async def test_create_existing_session_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, title="已有会话")
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.change_session(_command(title="覆盖标题"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.title == "已有会话"
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_create_replay_returns_original_receipt(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         first = await dao.change_session(_command())
         second = await dao.change_session(_command())
         assert second == first
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     async def test_create_same_command_different_title_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.change_session(_command(title="新会话"))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.change_session(_command(title="另一标题"))
         _expect_error(excinfo, AgentErrorCode.INPUT_CONFLICT)
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.title == "新会话"
 
     async def test_concurrent_create_single_winner(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         results = await asyncio.gather(
             dao.change_session(_command(command_id="cmd-a")),
             dao.change_session(_command(command_id="cmd-b")),
@@ -202,18 +190,18 @@ class TestCreateSession:
         assert len(receipts) == 1, results
         assert len(errors) == 1
         assert errors[0].code in (AgentErrorCode.INPUT_INVALID, AgentErrorCode.INPUT_CONFLICT)
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
 
 class TestMetadataActions:
     async def test_rename_updates_title_and_flags(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
-        before = await _session_row(real_embedded_pg.url)
+        before = await _session_row(dao_embedded_url(real_embedded_pg.url))
         receipt = await dao.change_session(_command(action=SessionAction.RENAME, expected=1, title="改名后"))
         assert receipt.current_revision == 2
 
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.title == "改名后"
         assert row.title_user_set is True
         assert row.revision == 2
@@ -222,7 +210,7 @@ class TestMetadataActions:
     async def test_rename_read_back_revision_and_reuse_for_next_action(self, real_embedded_pg: ConnectionInfo) -> None:
         """N23：改名后只读查回与改名回执同版，且该版本可作为下一动作的 CAS 令牌。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         renamed = await dao.change_session(
             _command(action=SessionAction.RENAME, expected=1, title="改名后", command_id="cmd-rename")
@@ -242,18 +230,18 @@ class TestMetadataActions:
         )
         assert read.current_revision == renamed.current_revision == 2
         # 只读查回不产生新命令（不执行第二次改名）。
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
         pinned = await dao.change_session(
             _command(action=SessionAction.PIN, expected=read.current_revision, title=None, command_id="cmd-pin")
         )
         assert pinned.current_revision == 3
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.title == "改名后" and row.pinned is True and row.revision == 3
-        assert len(await _command_rows(real_embedded_pg.url)) == 2
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 2
 
     async def test_stale_rename_conflicts_with_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.change_session(_command(action=SessionAction.RENAME, expected=1, title="第一版"))
         with pytest.raises(AgentServiceError) as excinfo:
@@ -261,44 +249,44 @@ class TestMetadataActions:
                 _command(action=SessionAction.RENAME, expected=1, title="越权覆盖", command_id="cmd-2")
             )
         _expect_error(excinfo, AgentErrorCode.REVISION_CONFLICT)
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.title == "第一版" and row.revision == 2
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     async def test_pin_archive_unarchive_flags(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.change_session(_command(action=SessionAction.PIN, expected=1, title=None, command_id="c-pin"))
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.pinned is True and row.revision == 2
 
         await dao.change_session(_command(action=SessionAction.ARCHIVE, expected=2, title=None, command_id="c-arc"))
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.archived is True and row.revision == 3
         # 归档不改草稿版本，也不清标题（归档可搜）。
         assert row.draft_revision == 1 and row.title == "会话"
 
         await dao.change_session(_command(action=SessionAction.UNARCHIVE, expected=3, title=None, command_id="c-un"))
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.archived is False and row.revision == 4
 
     async def test_unknown_session_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.change_session(_command(action=SessionAction.PIN, expected=1, title=None))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_other_user_scope_not_visible(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, user_scope="u2")
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.change_session(_command(action=SessionAction.ARCHIVE, expected=1, title=None))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
     async def test_concurrent_metadata_cas_single_winner(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         results = await asyncio.gather(
             dao.change_session(_command(action=SessionAction.RENAME, expected=1, title="A", command_id="cmd-a")),
@@ -309,13 +297,13 @@ class TestMetadataActions:
         errors = [item for item in results if isinstance(item, AgentServiceError)]
         assert len(receipts) == 1, results
         assert len(errors) == 1 and errors[0].code is AgentErrorCode.REVISION_CONFLICT
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 2
         assert row.title in ("A", "B")
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     async def test_concurrent_same_key_update_replays_original_receipt(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         command = _command(action=SessionAction.RENAME, expected=1, title="同一标题")
         results = await asyncio.gather(
@@ -326,13 +314,13 @@ class TestMetadataActions:
         receipts = [item for item in results if not isinstance(item, BaseException)]
         assert len(receipts) == 2, results
         assert receipts[0] == receipts[1]
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 2
         assert row.title == "同一标题"
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     async def test_concurrent_same_key_create_replays_original_receipt(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         command = _command(action=SessionAction.CREATE, expected=0, title="并发会话")
         results = await asyncio.gather(
             dao.change_session(command),
@@ -342,13 +330,13 @@ class TestMetadataActions:
         receipts = [item for item in results if not isinstance(item, BaseException)]
         assert len(receipts) == 2, results
         assert receipts[0] == receipts[1]
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 1
         assert row.title == "并发会话"
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     async def test_concurrent_different_keys_same_session_single_winner(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         results = await asyncio.gather(
             dao.change_session(_command(action=SessionAction.CREATE, expected=0, title="A", command_id="cmd-a")),
             dao.change_session(_command(action=SessionAction.CREATE, expected=0, title="B", command_id="cmd-b")),
@@ -358,15 +346,15 @@ class TestMetadataActions:
         errors = [item for item in results if isinstance(item, AgentServiceError)]
         assert len(receipts) == 1, results
         assert len(errors) == 1 and errors[0].code is AgentErrorCode.INPUT_INVALID
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 1
-        assert len(await _command_rows(real_embedded_pg.url)) == 1
+        assert len(await _command_rows(dao_embedded_url(real_embedded_pg.url))) == 1
 
     @pytest.mark.parametrize("action", [SessionAction.REVISE, SessionAction.BRANCH])
     async def test_revise_and_branch_require_source_message(
         self, real_embedded_pg: ConnectionInfo, action: SessionAction
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         expected = 0 if action is SessionAction.BRANCH else 1
         title = "分支会话" if action is SessionAction.BRANCH else None
@@ -374,9 +362,9 @@ class TestMetadataActions:
             await dao.change_session(_command(action=action, expected=expected, title=title))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
         assert "source_message_id" in excinfo.value.sanitized_message
-        row = await _session_row(real_embedded_pg.url)
+        row = await _session_row(dao_embedded_url(real_embedded_pg.url))
         assert row.revision == 1
-        assert await _command_rows(real_embedded_pg.url) == []
+        assert await _command_rows(dao_embedded_url(real_embedded_pg.url)) == []
 
 
 class TestMetadataEvents:
@@ -385,7 +373,7 @@ class TestMetadataEvents:
     async def test_rename_pin_archive_append_accurate_watermarked_events(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.change_session(
             _command(action=SessionAction.RENAME, expected=1, title="改名后", command_id="c-rename")
@@ -410,7 +398,7 @@ class TestMetadataEvents:
         assert [event.session_seq for event in tail.events] == [3]
 
     async def test_replay_and_conflict_append_no_extra_events(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         command = _command(action=SessionAction.RENAME, expected=1, title="改名后")
         first = await dao.change_session(command)

@@ -14,15 +14,27 @@
 - R_no_bare_ft_colors_in_ui: 扫描 UI 层裸 ft.Colors.<COLOR> 引用 (必须替换为 AppColors token)
 - R_tushare_token_log: 扫描 tushare_client.py 中 logger 调用是否直接打印 self.token / token 明文 (R9 红线)
 - R_lazy_import_whitelist: 扫描函数体内禁止方向的跨层 import 是否带 # lazy-import: <原因> 注释（review01-A2-2）
-- R20 单位核对（报告模式，warning 不阻断）：扫描 strategies/ 下已知金额/数量列的裸数值比较
-- R24 时点正确性（报告模式，warning 不阻断）：扫描 strategies/ 下「当前快照」维度（无生效日期
-  的行业/指数/股票池维度表、ORM 类、派生列键）的使用，提示人工确认取数时点（正本见
-  docs/patterns/backtest-correctness.md）
-- R21 缺失值伪装（报告模式，warning 不阻断）：扫描 services/strategies 下业务语义字段被填充 0 / 50
+- R20 单位核对：扫描 strategies/ 下已知金额/数量列的裸数值比较
+- R24 时点正确性：扫描 strategies/ 下「当前快照」维度（无生效日期的行业/指数/股票池维度表、
+  ORM 类、派生列键）的使用，提示人工确认取数时点（正本见 docs/patterns/backtest-correctness.md）
+- R21 缺失值伪装：扫描 services/strategies 下业务语义字段被填充 0 / 50
   （复用 scripts/prototype_business_redlines.py 的 MissingMaskingVisitor，单一实现避免双实现漂移）
 
-退出码：0 通过，1 失败（扫描输入不可读/不可解析/关键白名单缺失时同样返回 1，失败关闭）。
+R20 / R21 / R24 为「存量指纹冻结 + 新增即阻断」（M5-1，抢在 ruleset-changelog 的 2026-12-31
+升级期限前落地）：存量命中登记在仓库根 ``redlines-baseline.json``，扫描时基线内命中以
+``[FROZEN]`` 输出且不阻断（避免存量误报阻塞所有 PR），**基线外新命中一律阻断**（新增单位
+错误 / 缺失值伪装 / 前视偏差从第一个 PR 起被拦）。基线只允许收缩：``--prune-baseline`` /
+``--write-baseline`` 为显式、一次性入口，扩增须 ``--allow-growth --reason`` 并在 PR 中经
+CODEOWNERS 审批。**冻结的是「检测命中的存在性」，不是把违规合法化**——R21 的缺失值伪装语义
+不变：存量冻结条目仍是待整改项，新增伪装赋值（含同类形态的重复出现）照常阻断。
+
+退出码：0 通过，1 失败（扫描输入不可读/不可解析/关键白名单缺失时同样返回 1，失败关闭），
+2 存量基线不可信（缺失 / 损坏 / schema 不合规，失败关闭——绝不静默降级为「全部放行」）。
 供 pre-commit `redline-check` hook 与 pytest 契约测试调用。
+
+单趟解析（Single-Pass AST Cache）：全部检查共用 ``main()`` 内的 ``_scan_context()``
+运行级缓存，每个 ``.py`` 只读取并 ``ast.parse()`` 一次（此前 17 个检查函数各自全仓解析）。
+缓存生命周期限于单次运行、退出即释放，不做模块级全局缓存（R7 测试状态污染）。
 
 R16 说明（review07-G20）：最小可行切面为"ViewModel __init__ 同步构造已注册单例"。单例首次构造可能执行
 重型初始化（B11：DataProcessor 阻塞 34s），VM 构造路径位于 Flet 渲染/事件线程，有阻塞主循环风险。
@@ -32,11 +44,21 @@ rule_type=NEW_CODE（docs/governance/redlines.yml）：存量 8 处持有引用�
 
 from __future__ import annotations
 
+import argparse
 import ast
+import collections
+import contextlib
+import contextvars
+import dataclasses
+import hashlib
+import io
+import json
 import re
 import sys
+import tokenize
 import typing
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from io import TextIOWrapper
 from pathlib import Path
 
@@ -75,8 +97,18 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str] | None = None) -> It
     """遍历 root 下所有 .py 文件，跳过排除目录。
 
     用相对路径检查目录名，避免主工作区 ROOT 中 .worktrees 被误匹配。
+    处于 ``_scan_context()`` 生命周期内时复用该运行已枚举的目录列表（同一 (root, 排除集)
+    只 rglob 一次）；无上下文时行为不变（每次重新遍历）。
     """
     skip = exclude_dirs if exclude_dirs is not None else _SKIP_DIRS
+    ctx = _SCAN_CONTEXT.get()
+    cache_key = (root, skip)
+    if ctx is not None:
+        cached = ctx.file_lists.get(cache_key)
+        if cached is not None:
+            yield from cached
+            return
+    files: list[Path] = []
     for p in root.rglob("*.py"):
         try:
             rel_parts = p.relative_to(root).parts
@@ -84,22 +116,78 @@ def _iter_py_files(root: Path, exclude_dirs: frozenset[str] | None = None) -> It
             continue
         if any(part in skip for part in rel_parts):
             continue
-        yield p
+        files.append(p)
+    if ctx is not None:
+        ctx.file_lists[cache_key] = files
+    yield from files
 
 
 class ScanInputError(RuntimeError):
     """扫描输入不可用：读取或解析失败时抛出，确保「检查未完成」不被当作「无问题」。"""
 
 
+@dataclasses.dataclass
+class ScanContext:
+    """单次扫描生命周期内共享的 AST 与目录遍历缓存（运行级作用域，退出即释放）。
+
+    17 个检查函数各自遍历全仓并 ``ast.parse()`` 曾使单次 ``main()`` 重复解析同一批
+    ``.py`` 十余遍；本类把「读文件 + 解析」收敛为每次运行每个文件一次。
+
+    刻意**不做模块级全局缓存**：同进程内的测试会 monkeypatch ``ROOT`` 并在同一临时
+    目录覆写文件（Windows ``mtime_ns`` 粒度较粗），跨运行共享缓存会把上一次扫描的 AST
+    带进下一次，属 R7「测试状态污染」。经 ``ContextVar`` 注入后，无上下文时
+    ``_parse_module`` / ``_iter_py_files`` 仍保持无缓存纯函数语义。
+    """
+
+    trees: dict[Path, ast.Module] = dataclasses.field(default_factory=dict)
+    file_lists: dict[tuple[Path, frozenset[str]], list[Path]] = dataclasses.field(default_factory=dict)
+    # 词法注释表（行号 → (注释文本, 是否独占注释行)）：R20/R21/R24 的行内豁免判定按文件缓存，
+    # 与 AST 缓存共享同一运行级生命周期，同一文件每次运行只 tokenize 一次。
+    comments: dict[Path, dict[int, tuple[str, bool]]] = dataclasses.field(default_factory=dict)
+    # 存量基线（{规则: Counter(指纹 → 冻结次数)}）：三条规则共用一次读取结果。
+    baseline: dict[str, collections.Counter[str]] | None = None
+
+
+_SCAN_CONTEXT: contextvars.ContextVar[ScanContext | None] = contextvars.ContextVar(
+    "check_redlines_scan_context", default=None
+)
+
+
+@contextlib.contextmanager
+def _scan_context() -> Iterator[ScanContext]:
+    """在 ``with`` 块内共享扫描缓存；退出时重置 ContextVar 并清空缓存内容。"""
+    ctx = ScanContext()
+    token = _SCAN_CONTEXT.set(ctx)
+    try:
+        yield ctx
+    finally:
+        ctx.trees.clear()
+        ctx.file_lists.clear()
+        ctx.comments.clear()
+        ctx.baseline = None
+        _SCAN_CONTEXT.reset(token)
+
+
 def _parse_module(path: Path) -> ast.Module:
     """解析 .py 文件为 AST；读取或语法失败抛 ScanInputError（fail-closed，禁止静默跳过）。
 
+    处于 ``_scan_context()`` 生命周期内时按路径缓存解析结果（同一文件每次运行只读一次）；
+    解析失败不入缓存，保证同一运行内重复触达时仍抛出同类错误。
+
     异常消息仅含文件路径与异常类型，不含源码内容（避免敏感信息泄露）。
     """
+    ctx = _SCAN_CONTEXT.get()
+    if ctx is not None:
+        cached = ctx.trees.get(path)
+        if cached is not None:
+            return cached
     try:
-        return ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (SyntaxError, OSError, UnicodeDecodeError) as exc:
         raise ScanInputError(f"无法读取或解析扫描输入 {path}: {type(exc).__name__}") from exc
+    if ctx is not None:
+        ctx.trees[path] = tree
+    return tree
 
 
 def _decorator_names(node: ast.ClassDef) -> set[str]:
@@ -1621,7 +1709,341 @@ def check_no_component_render_side_effects() -> list[str]:
 
 
 # ============================================================================
-# R20 单位核对（报告模式，warning 不阻断）：策略/回测中已知金额/数量列裸数值比较
+# 存量指标红线（R20 / R21 / R24）的「指纹冻结 + 新增即阻断」基线（M5-1）
+# ============================================================================
+
+BASELINE_NAME = "redlines-baseline.json"
+BASELINE_SCHEMA_VERSION = 1
+_HISTORY_LIMIT = 20
+_FROZEN_RULES: tuple[str, ...] = ("R20", "R21", "R24")
+_RULE_TITLES: dict[str, str] = {"R20": "单位未核对", "R21": "缺失值伪装", "R24": "时点正确性"}
+_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
+_ABSOLUTE_PATH_RE = re.compile(r"^(?:[A-Za-z]:|[\\/])")
+# 行内豁免：`# noqa: R20 <reason>`（reason 必填）。锚定注释起始，`# # noqa:` 这类
+# 「被注释掉的豁免」不命中；字符串 / 文档串里的 `#` 由词法器切分，不参与匹配。
+_NOQA_REDLINE_RE = re.compile(r"#\s*noqa:\s*((?:R\d+)(?:\s*,\s*R\d+)*)\s*(?:[:：\-—]\s*)?(.*)$")
+
+
+class RedlineBaselineError(RuntimeError):
+    """存量基线不可信（缺失 / 损坏 / schema 不合规），由 main() 映射为 exit 2。"""
+
+
+@dataclasses.dataclass(frozen=True)
+class RedlineHit:
+    """单条红线命中。
+
+    指纹 = ``规则号 | 相对路径 | 命中形态 | 描述`` 的 SHA-256 前 16 位，**不含行号**：
+    行号随无关改动漂移会让基线频繁失效，故仅用于展示；同一文件内同形态命中以计数
+    （多次出现）表达，新增一次同形态命中即计数增加 → 阻断，删除一次 → 提示收缩。
+    """
+
+    rule: str
+    path: str
+    lineno: int
+    kind: str
+    detail: str
+
+    @property
+    def fingerprint(self) -> str:
+        raw = f"{self.rule}|{self.path}|{self.kind}|{self.detail}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def render(self) -> str:
+        return f"{self.path}:{self.lineno} {self.detail}"
+
+
+def _rel_posix(path: Path) -> str:
+    """相对 ROOT 的 POSIX 路径（指纹组成，消除 Windows 反斜杠/盘符差异）。"""
+    try:
+        return path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def _require_relative_path(value: object, label: str) -> str:
+    """基线中的路径必须是非空相对 POSIX 路径（拒绝绝对路径 / 反斜杠，防跨环境指纹漂移）。"""
+    if not isinstance(value, str) or not value.strip():
+        raise RedlineBaselineError(f"{label} 必须为非空字符串，实际: {value!r}")
+    if _ABSOLUTE_PATH_RE.match(value) or "\\" in value:
+        raise RedlineBaselineError(f"{label} 必须为相对 POSIX 路径（不含盘符/反斜杠），实际: {value!r}")
+    return value
+
+
+def _require_int(value: object, label: str, *, minimum: int) -> int:
+    """严格校验整数（``bool`` 是 ``int`` 子类，JSON 中的 true 不得当作计数）。"""
+    if type(value) is not int or value < minimum:  # noqa: E721 - 刻意用 type(...) is 排除 bool
+        raise RedlineBaselineError(f"{label} 必须为 >= {minimum} 的整数，实际: {value!r}")
+    return value
+
+
+def _validate_history_entry(entry: object) -> None:
+    if not isinstance(entry, dict):
+        raise RedlineBaselineError(f"history 条目必须为 JSON 对象，实际: {entry!r}")
+    kind = entry.get("kind")
+    if kind not in {"bootstrap", "shrink", "grow"}:
+        raise RedlineBaselineError(f"history 条目 kind 必须为 bootstrap/shrink/grow，实际: {kind!r}")
+    at = entry.get("at")
+    if not isinstance(at, str) or not at.strip():
+        raise RedlineBaselineError("history 条目缺少非空 at 时间戳")
+    if kind == "grow":
+        reason = entry.get("reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise RedlineBaselineError("history(grow) 缺少非空 reason（放宽容量的审批留痕）")
+
+
+def validate_baseline(data: object, label: str = BASELINE_NAME) -> None:
+    """校验基线结构，不合规即抛 RedlineBaselineError（fail-closed，不做部分容错）。"""
+    if not isinstance(data, dict):
+        raise RedlineBaselineError(f"基线根节点必须为 JSON 对象（{label}），实际: {type(data).__name__}")
+    version = data.get("schema_version")
+    if type(version) is not int or version != BASELINE_SCHEMA_VERSION:
+        raise RedlineBaselineError(f"schema_version 必须为 {BASELINE_SCHEMA_VERSION}（{label}），实际: {version!r}")
+    rules = data.get("rules")
+    if not isinstance(rules, dict):
+        raise RedlineBaselineError(f"基线缺少 rules 对象（{label}）")
+    unknown = sorted(set(rules) - set(_FROZEN_RULES))
+    if unknown:
+        raise RedlineBaselineError(f"基线含未登记规则 {unknown}（{label}；只允许 {list(_FROZEN_RULES)}）")
+    missing = sorted(set(_FROZEN_RULES) - set(rules))
+    if missing:
+        raise RedlineBaselineError(f"基线缺失规则块 {missing}（{label}；三条规则必须全部显式登记，含空块）")
+    for rule in _FROZEN_RULES:
+        block = rules[rule]
+        if not isinstance(block, dict):
+            raise RedlineBaselineError(f"rules.{rule} 必须为 JSON 对象（{label}）")
+        total = _require_int(block.get("count"), f"rules.{rule}.count", minimum=0)
+        entries = block.get("entries")
+        if not isinstance(entries, list):
+            raise RedlineBaselineError(f"rules.{rule}.entries 必须为 JSON 数组（{label}）")
+        seen: set[str] = set()
+        counted = 0
+        for index, entry in enumerate(entries):
+            if not isinstance(entry, dict):
+                raise RedlineBaselineError(f"rules.{rule}.entries[{index}] 必须为 JSON 对象（{label}）")
+            fingerprint = entry.get("fingerprint")
+            if not isinstance(fingerprint, str) or _FINGERPRINT_RE.fullmatch(fingerprint) is None:
+                raise RedlineBaselineError(
+                    f"rules.{rule}.entries[{index}].fingerprint 必须为 16 位小写十六进制（{label}）"
+                )
+            if fingerprint in seen:
+                raise RedlineBaselineError(f"rules.{rule} 指纹重复 {fingerprint}（{label}；同形态命中须合并计数）")
+            seen.add(fingerprint)
+            _require_relative_path(entry.get("path"), f"rules.{rule}.entries[{index}].path")
+            if not isinstance(entry.get("kind"), str) or not str(entry.get("kind")).strip():
+                raise RedlineBaselineError(f"rules.{rule}.entries[{index}].kind 必须为非空字符串（{label}）")
+            if not isinstance(entry.get("detail"), str) or not str(entry.get("detail")).strip():
+                raise RedlineBaselineError(f"rules.{rule}.entries[{index}].detail 必须为非空字符串（{label}）")
+            counted += _require_int(entry.get("count"), f"rules.{rule}.entries[{index}].count", minimum=1)
+        if counted != total:
+            raise RedlineBaselineError(f"rules.{rule}.count({total}) != 条目 count 之和({counted})（{label}）")
+    history = data.get("history")
+    if not isinstance(history, list):
+        raise RedlineBaselineError(f"history 必须为 JSON 数组（{label}）")
+    for entry in history:
+        _validate_history_entry(entry)
+
+
+def _counters_from_document(data: dict[str, typing.Any]) -> dict[str, collections.Counter[str]]:
+    """把已校验的基线文档展开为 {规则: Counter(指纹 → 冻结次数)}。"""
+    counters: dict[str, collections.Counter[str]] = {}
+    for rule in _FROZEN_RULES:
+        counter: collections.Counter[str] = collections.Counter()
+        for entry in data["rules"][rule]["entries"]:
+            counter[entry["fingerprint"]] = entry["count"]
+        counters[rule] = counter
+    return counters
+
+
+def _read_baseline_document(target: Path) -> dict[str, typing.Any]:
+    """读取并校验基线原始文档（写入模式需要 history，故保留完整结构）。"""
+    try:
+        text = target.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RedlineBaselineError(
+            f"存量基线不可读（{target}）：{type(exc).__name__}；"
+            "确属首次引入请运行 python scripts/check_redlines.py --write-baseline"
+        ) from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RedlineBaselineError(f"存量基线不是合法 JSON（{target}）：{exc.msg}（第 {exc.lineno} 行）") from exc
+    validate_baseline(data, str(target))
+    return typing.cast(dict[str, typing.Any], data)
+
+
+def load_baseline(path: Path | None = None) -> dict[str, collections.Counter[str]]:
+    """读取存量基线；默认路径在 ``_scan_context()`` 生命周期内只读一次。
+
+    缺失 / 损坏 / schema 不合规一律抛 RedlineBaselineError：不得静默降级为「全部放行」
+    （新增违规漏过）或「全部阻断」（存量误报阻断所有 PR）。
+    """
+    ctx = _SCAN_CONTEXT.get()
+    if path is None and ctx is not None and ctx.baseline is not None:
+        return ctx.baseline
+    counters = _counters_from_document(_read_baseline_document(path if path is not None else _baseline_path()))
+    if path is None and ctx is not None:
+        ctx.baseline = counters
+    return counters
+
+
+def _comment_map(path: Path) -> dict[int, tuple[str, bool]]:
+    """按行缓存词法注释：行号 → (注释文本, 是否独占注释行)。
+
+    注释由词法器切分，字符串 / 文档串里的 `#` 不会被误当作注释；``is_standalone``
+    用于区分「紧邻上一行的独立注释」与「上一行语句的行尾注释」。
+    缓存随 ``_scan_context()`` 运行级存活，退出即清空（R7：不跨运行串味）。
+    异常消息只含路径与异常类型（不打印源码内容）。
+    """
+    ctx = _SCAN_CONTEXT.get()
+    if ctx is not None:
+        cached = ctx.comments.get(path)
+        if cached is not None:
+            return cached
+    try:
+        source = path.read_text(encoding="utf-8")
+        lines = source.splitlines()
+        comments: dict[int, tuple[str, bool]] = {}
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type != tokenize.COMMENT:
+                continue
+            lineno = tok.start[0]
+            line_text = lines[lineno - 1] if 0 < lineno <= len(lines) else ""
+            comments[lineno] = (tok.string, line_text.strip() == tok.string.strip())
+    except (OSError, UnicodeDecodeError, tokenize.TokenError) as exc:
+        raise ScanInputError(f"无法读取扫描输入 {path}: {type(exc).__name__}") from exc
+    if ctx is not None:
+        ctx.comments[path] = comments
+    return comments
+
+
+def _noqa_status(path: Path, lineno: int, rule: str) -> tuple[str, str]:
+    """判定命中行是否带 ``# noqa: <rule> <reason>``。
+
+    返回 ``("exempt", reason)`` / ``("missing_reason", "")`` / ``("none", "")``。
+    容忍同行尾注释与紧邻上一行的独占注释（上一行的行尾注释属于上一行语句，不作依据）。
+    """
+    comments = _comment_map(path)
+    for candidate in (lineno, lineno - 1):
+        entry = comments.get(candidate)
+        if entry is None:
+            continue
+        text, standalone = entry
+        if candidate == lineno - 1 and not standalone:
+            continue
+        match = _NOQA_REDLINE_RE.match(text.strip())
+        if match is None:
+            continue
+        if rule not in {item.strip() for item in match.group(1).split(",")}:
+            continue
+        reason = match.group(2).strip()
+        if not reason:
+            return "missing_reason", ""
+        return "exempt", reason
+    return "none", ""
+
+
+def _split_noqa(rule: str, hits: list[RedlineHit]) -> tuple[list[RedlineHit], list[str]]:
+    """应用行内豁免：带 reason 的 `# noqa: <rule>` 剔除命中；缺 reason 反判为违规。"""
+    kept: list[RedlineHit] = []
+    errors: list[str] = []
+    for hit in hits:
+        status, _reason = _noqa_status(ROOT / hit.path, hit.lineno, rule)
+        if status == "exempt":
+            continue
+        if status == "missing_reason":
+            errors.append(
+                f"{rule} 行内豁免缺少 reason: {hit.render()} 的 `# noqa: {rule}` 必须写明理由"
+                f"（如 `# noqa: {rule} 同日截面用途，不参与跨期计算`）"
+            )
+            continue
+        kept.append(hit)
+    return kept, errors
+
+
+def _frozen_rule_gate(rule: str, hits: list[RedlineHit], noqa_errors: list[str]) -> list[str]:
+    """基线内命中 → ``[FROZEN]`` 不阻断；基线外新命中 → 阻断错误；基线内已消失 → 提示收缩。
+
+    冻结的是「检测命中的存在性」，不改变红线语义：R21 的缺失值伪装冻结条目仍是待整改项，
+    新增伪装（含同文件同形态的重复出现，计数增加即视为新增）照常阻断。
+    """
+    frozen_expected = load_baseline()[rule]
+    seen: collections.Counter[str] = collections.Counter(hit.fingerprint for hit in hits)
+    new_counts = seen - frozen_expected
+    vanished = frozen_expected - seen
+    frozen = seen & frozen_expected
+    title = _RULE_TITLES[rule]
+
+    errors: list[str] = list(noqa_errors)
+    if new_counts:
+        errors.append(
+            f"{rule} {title}: 新增 {sum(new_counts.values())} 处未冻结命中"
+            "（redlines-baseline.json 冻结白名单之外，必须修复或加行内豁免）"
+        )
+        remaining = collections.Counter(new_counts)
+        for hit in hits:
+            if remaining[hit.fingerprint] <= 0:
+                continue
+            remaining[hit.fingerprint] -= 1
+            errors.append(f"{rule} 新增: {hit.render()}")
+
+    if frozen:
+        print(
+            f"[FROZEN] {rule} {title}: {sum(frozen.values())} 处存量命中"
+            f"（{BASELINE_NAME} 冻结，不阻断；存量仍须按红线整改）",
+            file=sys.stderr,
+        )
+        remaining_frozen = collections.Counter(frozen)
+        for hit in hits:
+            if remaining_frozen[hit.fingerprint] <= 0:
+                continue
+            remaining_frozen[hit.fingerprint] -= 1
+            print(f"  - {hit.render()}", file=sys.stderr)
+
+    if vanished:
+        print(
+            f"[WARN] {rule} {title}: 基线中 {sum(vanished.values())} 处命中已不再出现，"
+            "可运行 python scripts/check_redlines.py --prune-baseline 收缩基线（不阻断）",
+            file=sys.stderr,
+        )
+    return errors
+
+
+def _baseline_entries(hits: list[RedlineHit]) -> list[dict[str, object]]:
+    """把命中收敛为基线条目（同指纹合并计数，按指纹排序保证可复现）。"""
+    groups: dict[str, dict[str, object]] = {}
+    for hit in hits:
+        fingerprint = hit.fingerprint
+        entry = groups.get(fingerprint)
+        if entry is None:
+            groups[fingerprint] = {
+                "fingerprint": fingerprint,
+                "path": hit.path,
+                "kind": hit.kind,
+                "detail": hit.detail,
+                "count": 1,
+            }
+        else:
+            entry["count"] = typing.cast(int, entry["count"]) + 1
+    return [groups[key] for key in sorted(groups)]
+
+
+def _collect_hits_by_rule() -> tuple[dict[str, list[RedlineHit]], list[str]]:
+    """收集三条规则的命中（已应用行内豁免），返回 (按规则命中, 豁免缺 reason 的错误)。"""
+    hits_by_rule: dict[str, list[RedlineHit]] = {}
+    noqa_errors: list[str] = []
+    for rule, collector in (
+        ("R20", _collect_R20_hits),
+        ("R21", _collect_R21_hits),
+        ("R24", _collect_R24_hits),
+    ):
+        hits, errors = collector()
+        hits_by_rule[rule] = hits
+        noqa_errors.extend(errors)
+    return hits_by_rule, noqa_errors
+
+
+# ============================================================================
+# R20 单位核对：策略/回测中已知金额/数量列裸数值比较
 # ============================================================================
 
 # 已知单位列（与 scripts/prototype_business_redlines.py 保持一致；权威单位元数据正本为
@@ -1742,51 +2164,49 @@ class _R20UnitCompareVisitor(ast.NodeVisitor):
         return isinstance(other, ast.Name) and other.id in self._converted  # 已换算阈值变量
 
 
-def _check_R20_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
-    """纯函数：检查 AST 中已知单位列裸数值大小比较（R20 报告模式）。
+def _R20_hit_tuples(tree: ast.Module) -> list[tuple[int, str, str]]:
+    """纯函数：R20 命中 (lineno, kind, detail) 列表（单趟遍历，消息与指纹共用同一结果）。"""
+    visitor = _R20UnitCompareVisitor(_collect_converted_names(tree))
+    visitor.visit(tree)
+    return [(lineno, "unit_compare", detail) for lineno, _col, detail in visitor.hits]
 
-    返回 warning 文本列表（R20 报告模式不阻断 exit code）。
-    """
-    warnings: list[str] = []
+
+def _check_R20_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
+    """纯函数：检查 AST 中已知单位列裸数值大小比较（R20）。"""
     try:
         rel = source_path.relative_to(ROOT)
     except ValueError:
         # 契约测试用临时文件构造 AST（不在 ROOT 下），fallback 到绝对路径显示
         rel = source_path
-    visitor = _R20UnitCompareVisitor(_collect_converted_names(tree))
-    visitor.visit(tree)
-    for lineno, _col, detail in visitor.hits:
-        warnings.append(f"R20 单位未核对: {rel}:{lineno} {detail}")
-    return warnings
+    return [f"R20 单位未核对: {rel}:{lineno} {detail}" for lineno, _kind, detail in _R20_hit_tuples(tree)]
 
 
-def check_R20() -> int:
-    """R20（报告模式，warning 不阻断）：扫描 strategies/ 下已知单位列裸数值比较。
-
-    第一阶段为报告模式：warning 输出到 stderr、不阻断 exit code，全库实测误报率，
-    达标后评估升级为硬拦截（第二阶段）。语义与扫描范围见 docs/governance/redlines.yml
-    R20（NEW_CODE，仅人工评审；统一入口 threshold_in_data_unit()）。
-    返回 WARNING 条数，供 main() 汇总显示（GATE-05）。
-    """
-    warnings: list[str] = []
+def _collect_R20_hits() -> tuple[list[RedlineHit], list[str]]:
+    """扫描 strategies/ 下已知单位列裸数值比较，返回 (命中, 行内豁免缺 reason 的错误)。"""
+    hits: list[RedlineHit] = []
     target_dir = ROOT / "strategies"
     if not target_dir.exists():
-        return 0
+        return hits, []
     for p in _iter_py_files(target_dir):
         tree = _parse_module(p)
-        warnings.extend(_check_R20_in_tree(tree, p))
-    if warnings:
-        print(
-            f"[WARN] R20 单位未核对 {len(warnings)} 处（报告模式，请人工复核；误报率达标后升级为拦截）：",
-            file=sys.stderr,
-        )
-        for w in warnings:
-            print(f"  - {w}", file=sys.stderr)
-    return len(warnings)
+        rel = _rel_posix(p)
+        for lineno, kind, detail in _R20_hit_tuples(tree):
+            hits.append(RedlineHit("R20", rel, lineno, kind, detail))
+    return _split_noqa("R20", hits)
+
+
+def check_R20() -> list[str]:
+    """R20（存量指纹冻结 + 新增即阻断）：扫描 strategies/ 下已知单位列裸数值比较。
+
+    基线内命中以 ``[FROZEN]`` 输出且不阻断（存量误报不阻塞日常 PR），基线外新命中阻断。
+    语义与扫描范围见 docs/governance/redlines.yml R20（统一入口 threshold_in_data_unit()）。
+    返回阻断错误列表（空即通过）。
+    """
+    return _frozen_rule_gate("R20", *_collect_R20_hits())
 
 
 # ============================================================================
-# R24 时点正确性（报告模式，warning 不阻断）：策略/回测中使用「当前快照」维度
+# R24 时点正确性：策略/回测中使用「当前快照」维度
 # ============================================================================
 
 # 「当前快照」维度 = 无生效日期（effective date）主键、只能表达「今天所知」的维度表，
@@ -1805,66 +2225,81 @@ _R24_SNAPSHOT_CLASSES = frozenset({"SwIndustryMember", "SwIndustryClassify", "In
 _R24_SNAPSHOT_FIELDS = frozenset({"industry_sw_l2", "sw_industry"})
 
 
-def _check_R24_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
-    """纯函数：检查 AST 中「当前快照」维度表/ORM 类/维度列的使用（R24 报告模式）。
+def _R24_hit_tuples(tree: ast.Module) -> list[tuple[int, str, str]]:
+    """纯函数：R24 命中 (lineno, kind, detail) 列表（消息与指纹共用同一结果）。"""
+    hits: list[tuple[int, str, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value in _R24_SNAPSHOT_TABLES:
+                hits.append(
+                    (
+                        node.lineno,
+                        "snapshot_table",
+                        f"引用无生效日期的快照维度表 {node.value!r}"
+                        f"（历史区间计算中直接使用即前视；须改用带生效日期的维度表或显式声明「当期近似」）",
+                    )
+                )
+            elif node.value in _R24_SNAPSHOT_FIELDS:
+                hits.append(
+                    (
+                        node.lineno,
+                        "snapshot_field",
+                        f"引用当前快照行业维度 {node.value!r}"
+                        f"（确认是否参与跨期历史区间计算；是则须带生效日期或标注「当期近似」）",
+                    )
+                )
+        elif isinstance(node, ast.Name) and node.id in _R24_SNAPSHOT_CLASSES:
+            hits.append(
+                (
+                    node.lineno,
+                    "snapshot_class",
+                    f"引用无生效日期的快照维度 ORM 类 {node.id}"
+                    f"（历史区间计算中直接使用即前视；须改用带生效日期的维度表或显式声明「当期近似」）",
+                )
+            )
+    return hits
 
-    返回 warning 文本列表（R24 报告模式不阻断 exit code）。命中为「需要人工确认取数时点」的
-    候选，非确定违规：确认参与跨期历史区间计算即违规（应改用带生效日期的维度表，或显式声明
-    「当期近似」并在结果中标注）；确认仅在同日截面 / 已按 as_of 过滤的上下文中使用则放行。
+
+def _check_R24_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
+    """纯函数：检查 AST 中「当前快照」维度表/ORM 类/维度列的使用（R24）。
+
+    命中为「需要人工确认取数时点」的候选，非确定违规：确认参与跨期历史区间计算即违规
+    （应改用带生效日期的维度表，或显式声明「当期近似」并在结果中标注）；确认仅在同日截面 /
+    已按 as_of 过滤的上下文中使用则放行。
     """
-    warnings: list[str] = []
     try:
         rel = source_path.relative_to(ROOT)
     except ValueError:
         # 契约测试用临时文件构造 AST（不在 ROOT 下），fallback 到绝对路径显示
         rel = source_path
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if node.value in _R24_SNAPSHOT_TABLES:
-                warnings.append(
-                    f"R24 时点正确性: {rel}:{node.lineno} 引用无生效日期的快照维度表 {node.value!r}"
-                    f"（历史区间计算中直接使用即前视；须改用带生效日期的维度表或显式声明「当期近似」）"
-                )
-            elif node.value in _R24_SNAPSHOT_FIELDS:
-                warnings.append(
-                    f"R24 时点正确性: {rel}:{node.lineno} 引用当前快照行业维度 {node.value!r}"
-                    f"（确认是否参与跨期历史区间计算；是则须带生效日期或标注「当期近似」）"
-                )
-        elif isinstance(node, ast.Name) and node.id in _R24_SNAPSHOT_CLASSES:
-            warnings.append(
-                f"R24 时点正确性: {rel}:{node.lineno} 引用无生效日期的快照维度 ORM 类 {node.id}"
-                f"（历史区间计算中直接使用即前视；须改用带生效日期的维度表或显式声明「当期近似」）"
-            )
-    return warnings
+    return [f"R24 时点正确性: {rel}:{lineno} {detail}" for lineno, _kind, detail in _R24_hit_tuples(tree)]
 
 
-def check_R24() -> int:
-    """R24（报告模式，warning 不阻断）：扫描 strategies/ 下对「当前快照」维度的使用。
-
-    第一阶段为报告模式：warning 输出到 stderr、不阻断 exit code，全库实测误报率，
-    达标后评估升级为硬拦截（第二阶段）。语义见 docs/governance/redlines.yml R24
-    （NEW_CODE；统一判据：取数时点不得晚于被决策交易日，正本见
-    docs/patterns/backtest-correctness.md）。返回 WARNING 条数，供 main() 汇总（GATE-05）。
-    """
-    warnings: list[str] = []
+def _collect_R24_hits() -> tuple[list[RedlineHit], list[str]]:
+    """扫描 strategies/ 下对「当前快照」维度的使用，返回 (命中, 行内豁免缺 reason 的错误)。"""
+    hits: list[RedlineHit] = []
     target_dir = ROOT / "strategies"
     if not target_dir.exists():
-        return 0
+        return hits, []
     for p in _iter_py_files(target_dir):
         tree = _parse_module(p)
-        warnings.extend(_check_R24_in_tree(tree, p))
-    if warnings:
-        print(
-            f"[WARN] R24 时点正确性 {len(warnings)} 处（报告模式，请人工复核取数时点；误报率达标后升级为拦截）：",
-            file=sys.stderr,
-        )
-        for w in warnings:
-            print(f"  - {w}", file=sys.stderr)
-    return len(warnings)
+        rel = _rel_posix(p)
+        for lineno, kind, detail in _R24_hit_tuples(tree):
+            hits.append(RedlineHit("R24", rel, lineno, kind, detail))
+    return _split_noqa("R24", hits)
+
+
+def check_R24() -> list[str]:
+    """R24（存量指纹冻结 + 新增即阻断）：扫描 strategies/ 下对「当前快照」维度的使用。
+
+    基线内命中 ``[FROZEN]`` 不阻断，基线外新命中阻断。统一判据：取数时点不得晚于被决策
+    交易日（正本见 docs/patterns/backtest-correctness.md）。返回阻断错误列表（空即通过）。
+    """
+    return _frozen_rule_gate("R24", *_collect_R24_hits())
 
 
 # ============================================================================
-# R21 缺失值伪装（报告模式，warning 不阻断）：业务语义字段被填充 0 / 50 等合法具体值
+# R21 缺失值伪装：业务语义字段被填充 0 / 50 等合法具体值
 # ============================================================================
 
 # R21 扫描域与可行性原型 PrototypeScanner.SCAN_DIRS["R21"] 一致
@@ -1872,39 +2307,50 @@ def check_R24() -> int:
 _R21_SCAN_DIRS = ("services", "strategies")
 
 
-def check_R21() -> int:
-    """R21（报告模式，warning 不阻断）：扫描业务语义字段被填充 0 / 50 的伪装赋值。
+def _collect_R21_hits() -> tuple[list[RedlineHit], list[str]]:
+    """扫描业务语义字段的伪装填充，返回 (命中, 行内豁免缺 reason 的错误)。
 
     检测逻辑复用可行性原型 scripts/prototype_business_redlines.py 的 MissingMaskingVisitor
     （单一实现，避免双实现漂移），覆盖 masking_assign（score / ai_score / confidence 被赋
     0 / 50，含三元 else 分支）与 masking_fillna_lowconf（fillna / fill 0 / 50）。
-
-    第一阶段为报告模式：warning 输出到 stderr、不阻断 exit code，全库实测误报率，达标后
-    评估升级为硬拦截；升级期限与翻转触发见 docs/governance/ruleset-changelog.md
-    「R21 报告模式升级期限」。返回 WARNING 条数，供 main() 汇总显示（GATE-05）。
     """
-    warnings: list[str] = []
+    hits: list[RedlineHit] = []
     for sub in _R21_SCAN_DIRS:
         target_dir = ROOT / sub
         if not target_dir.exists():
             continue
         for p in _iter_py_files(target_dir):
             tree = _parse_module(p)
+            rel = _rel_posix(p)
             visitor = MissingMaskingVisitor()
-            visitor.cur_file = p.relative_to(ROOT).as_posix()
+            visitor.cur_file = rel
             visitor.visit(tree)
             for hit in visitor.hits:
+                lineno = hit.get("lineno")
+                if type(lineno) is not int:
+                    raise ScanInputError(f"R21 命中缺少行号（{rel}）")
                 defect_id = hit.get("defect_id")
                 tag = f" [{defect_id}]" if defect_id else ""
-                warnings.append(f"R21 缺失值伪装: {hit['file']}:{hit['lineno']} {hit['detail']}{tag}")
-    if warnings:
-        print(
-            f"[WARN] R21 缺失值伪装 {len(warnings)} 处（报告模式，请人工复核；误报率达标后升级为拦截）：",
-            file=sys.stderr,
-        )
-        for w in warnings:
-            print(f"  - {w}", file=sys.stderr)
-    return len(warnings)
+                hits.append(
+                    RedlineHit(
+                        "R21",
+                        rel,
+                        lineno,
+                        str(hit.get("kind")),
+                        f"{hit.get('detail')}{tag}",
+                    )
+                )
+    return _split_noqa("R21", hits)
+
+
+def check_R21() -> list[str]:
+    """R21（存量指纹冻结 + 新增即阻断）：扫描业务语义字段被填充 0 / 50 的伪装赋值。
+
+    基线内命中 ``[FROZEN]`` 不阻断，基线外新命中阻断。**冻结不等于合法化**：基线条目仍是
+    待整改的「缺失值伪装」存量，新增伪装（含同文件同形态重复出现）照常阻断；正解仍是用
+    None/哨兵表示缺失。返回阻断错误列表（空即通过）。
+    """
+    return _frozen_rule_gate("R21", *_collect_R21_hits())
 
 
 # ============================================================================
@@ -1930,10 +2376,13 @@ def _run_checks() -> int:
         ("R_lazy_import_whitelist", check_R_lazy_import_whitelist()),
         ("UI 渲染期副作用 (UIX-10)", check_no_component_render_side_effects()),
         ("R22 水位线单调性 (D3-m1)", check_R22()),
+        # R20 / R21 / R24：存量指纹冻结（[FROZEN] 不阻断）+ 基线外新增即阻断
+        ("R20 单位核对 (存量冻结 + 新增阻断)", check_R20()),
+        ("R21 缺失值伪装 (存量冻结 + 新增阻断)", check_R21()),
+        ("R24 时点正确性 (存量冻结 + 新增阻断)", check_R24()),
     ]
     # R4 f-string SQL 模板为 WARNING（不阻断），输出到 stderr；返回计数供 [PASS] 汇总（GATE-05）
-    # R20 单位核对 / R21 缺失值伪装 / R24 时点正确性为 WARNING（报告模式，不阻断），输出到 stderr
-    warn_count = check_R4_fstring_sql() + check_R20() + check_R21() + check_R24()
+    warn_count = check_R4_fstring_sql()
     all_errors: list[str] = []
     for _, errs in checks:
         all_errors.extend(errs)
@@ -1945,20 +2394,132 @@ def _run_checks() -> int:
         return 1
 
     print(
-        "[PASS] 红线自动化检查通过（R4/R12/R13/R14/R15/R16 + R_no_bare_ft_colors_in_ui + R_no_bare_font_size_in_ui + R_tushare_token_log + R_lazy_import_whitelist + R4 text(f) DAT-08 + UIX-10 渲染副作用 + R22 水位线单调性）"
-        + (
-            f"；含 {warn_count} 条 WARNING（R4 f-string SQL / R20 单位核对 / R21 缺失值伪装 / R24 时点正确性，不阻断但请人工复核）"
-            if warn_count
-            else ""
-        )
+        "[PASS] 红线自动化检查通过（R4/R12/R13/R14/R15/R16 + R_no_bare_ft_colors_in_ui + R_no_bare_font_size_in_ui + R_tushare_token_log + R_lazy_import_whitelist + R4 text(f) DAT-08 + UIX-10 渲染副作用 + R22 水位线单调性 + R20/R21/R24 存量冻结）"
+        + (f"；含 {warn_count} 条 WARNING（R4 f-string SQL，不阻断但请人工复核）" if warn_count else "")
     )
     return 0
 
 
-def main() -> int:
-    """CLI 入口：扫描输入不可用时失败关闭（exit 1），不以「未完成」冒充「无问题」。"""
+def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
+    """写入 / 收缩存量基线（显式、一次性入口；扩增须 ``--allow-growth --reason``）。"""
+    hits_by_rule, noqa_errors = _collect_hits_by_rule()
+    if noqa_errors:
+        print("[FAIL] 行内豁免缺少 reason，拒绝写入基线（先修正注释）：", file=sys.stderr)
+        for err in noqa_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+    target: Path = args.baseline if args.baseline is not None else _baseline_path()
+    previous = _read_baseline_document(target) if target.is_file() else None
+    if prune_only and previous is None:
+        print(f"[FAIL] --prune-baseline 需要已存在的基线文件：{target}", file=sys.stderr)
+        return 1
+    previous_counters = _counters_from_document(previous) if previous is not None else None
+    included: dict[str, list[RedlineHit]] = {}
+    growth: dict[str, int] = {}
+    for rule in _FROZEN_RULES:
+        if prune_only:
+            known = previous_counters[rule] if previous_counters is not None else collections.Counter()
+            included[rule] = [hit for hit in hits_by_rule[rule] if hit.fingerprint in known]
+            continue
+        included[rule] = hits_by_rule[rule]
+        if previous_counters is None:
+            continue  # bootstrap：首次生成基线不构成「扩增」
+        seen = collections.Counter(hit.fingerprint for hit in hits_by_rule[rule])
+        added = sum((seen - previous_counters[rule]).values())
+        if added:
+            growth[rule] = added
+
+    if growth and not (args.allow_growth and args.reason.strip()):
+        print(
+            "[FAIL] 基线出现扩增项，拒绝写入（防止把新增违规「洗白」为存量）："
+            + "，".join(f"{rule} +{count}" for rule, count in growth.items()),
+            file=sys.stderr,
+        )
+        print(
+            "确属人工确认的合法例外，请改用行内 `# noqa: <规则> <理由>`；"
+            '确需扩增须 --write-baseline --allow-growth --reason "<理由>"，并在 PR 中经 CODEOWNERS 评审',
+            file=sys.stderr,
+        )
+        return 1
+
+    now = args.now or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    if previous is None:
+        history: list[object] = []
+        kind = "bootstrap"
+    else:
+        history = list(previous["history"])
+        kind = "grow" if growth else "shrink"
+    history.append({"kind": kind, "at": now, "reason": args.reason.strip()})
+    rules_payload: dict[str, object] = {}
+    counts: dict[str, int] = {}
+    for rule in _FROZEN_RULES:
+        entries = _baseline_entries(included[rule])
+        counts[rule] = sum(typing.cast(int, entry["count"]) for entry in entries)
+        rules_payload[rule] = {"count": counts[rule], "entries": entries}
+    document = {
+        "schema_version": BASELINE_SCHEMA_VERSION,
+        "description": (
+            "R20/R21/R24 存量命中指纹冻结基线（M5-1）：指纹 = 规则|相对路径|命中形态|描述 的 SHA-256 前 16 位，"
+            "行号不入指纹；只允许收缩，基线外新增命中即阻断。冻结仅表示「存量待整改」，不构成违规合法化。"
+        ),
+        "updated_at": now,
+        "rules": rules_payload,
+        "history": history[-_HISTORY_LIMIT:],
+    }
+    target.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(f"基线已写入 {target}（{kind}）：" + "，".join(f"{rule} {counts[rule]} 条" for rule in _FROZEN_RULES))
+    return 0
+
+
+def _baseline_path() -> Path:
+    """存量基线路径（默认仓库根 ``redlines-baseline.json``）。"""
+    return ROOT / BASELINE_NAME
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="红线自动化检查（R20/R21/R24 存量指纹冻结 + 新增即阻断）",
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--write-baseline", action="store_true", help="按当前命中重写存量基线（默认只允许收缩）")
+    mode.add_argument("--prune-baseline", action="store_true", help="仅收缩存量基线（删除已消失的冻结指纹）")
+    parser.add_argument(
+        "--allow-growth",
+        action="store_true",
+        help="允许 --write-baseline 扩增基线（须同时给出 --reason，供 CODEOWNERS 审批留痕）",
+    )
+    parser.add_argument("--reason", default="", help="写入 history 的审计理由（扩增必填）")
+    parser.add_argument("--baseline", type=Path, default=None, help="基线文件路径（默认仓库根 redlines-baseline.json）")
+    parser.add_argument("--now", default=None, help="覆盖 updated_at / history.at 的时间戳（测试用）")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口。
+
+    - 默认（无参数）：门禁模式。扫描输入不可用 exit 1、存量基线不可信 exit 2，均失败关闭。
+    - ``--write-baseline`` / ``--prune-baseline``：显式写入 / 收缩入口（默认只允许收缩）。
+
+    ``argv`` 为 None 时按「无参数（门禁模式）」解释，不读 ``sys.argv``——本函数同时是
+    pytest 契约测试的入口，读 ``sys.argv`` 会把测试运行器的参数当成 CLI 开关；真实命令行
+    参数由 ``__main__`` 显式传入。
+
+    全部检查在同一个 ``_scan_context()`` 内执行：每个 ``.py`` 只读取并 ``ast.parse()``
+    一次（行内豁免的注释表同样按文件缓存一次），退出即释放缓存（不跨调用驻留，避免测试间
+    状态污染）。
+    """
+    args = _build_parser().parse_args([] if argv is None else argv)
+    if args.allow_growth and not args.write_baseline:
+        print("--allow-growth 仅可与 --write-baseline 组合", file=sys.stderr)
+        return 2
     try:
-        return _run_checks()
+        with _scan_context():
+            if args.write_baseline or args.prune_baseline:
+                return _run_write_baseline(args, prune_only=args.prune_baseline)
+            return _run_checks()
+    except RedlineBaselineError as exc:
+        print(f"红线扫描未完成（存量基线）：{exc}", file=sys.stderr)
+        return 2
     except ScanInputError as exc:
         print(f"红线扫描未完成：{exc}", file=sys.stderr)
         return 1
@@ -1971,4 +2532,4 @@ if __name__ == "__main__":
     for _stream in (sys.stdout, sys.stderr):
         if hasattr(_stream, "reconfigure"):
             typing.cast(TextIOWrapper, _stream).reconfigure(encoding="utf-8", errors="replace")
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

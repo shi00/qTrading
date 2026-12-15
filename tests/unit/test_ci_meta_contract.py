@@ -3,7 +3,9 @@
 ``tests/docs/test_consistency.py`` 的 workflow 合同此前只断言触发、job 名称、
 并发与权限；把 docs 验证 job 的 ``run`` 换成 ``echo`` 时 5 个用例仍全绿。本文件
 对 ``scripts/check_ci_meta_contract.py`` 做正例（真实仓库）+ 反例（临时副本上构造
-删除必需文件 / echo 替换 / 禁用 job / 吞失败 / 摘除自身接线）回证。
+删除必需文件 / echo 替换 / 禁用 job / 吞失败 / 摘除自身接线），并覆盖 M5-4 新增的
+``ci_cd.yml`` 核心指标门禁契约（命令被 echo 顶替、``|| true``、``if: false``、
+``continue-on-error: true`` 与 advisory 模式顶替）。
 """
 
 from __future__ import annotations
@@ -29,9 +31,29 @@ REQUIRED_FILES = (
     "tests/unit/test_docs_consistency.py",
     "tests/unit/test_docs_template_symbols.py",
     "tests/unit/test_docs_accessibility_baseline_api.py",
+    # ci_cd.yml 核心指标门禁（M5-4）依赖的脚本、基线与白名单。
+    "scripts/run_pip_audit.py",
+    ".security/audit-allowlist.yml",
+    "scripts/scan_weak_assertions.py",
+    "tests/weak_assertion_baseline.json",
+    "scripts/check_coverage_ratchet.py",
+    "scripts/check_per_file_coverage.py",
+    "scripts/check_diff_coverage.py",
+    "coverage-baseline.json",
+    # 回测金标准快照门禁（M5-6）依赖的脚本与冻结 fixture。
+    "scripts/upgrade_golden_snapshot.py",
+    "tests/fixtures/upgrade_golden/inputs/manifest.json",
+    "tests/fixtures/upgrade_golden/expected/summary.json",
+    # sidecar.yml 失败注入场景正本校验（M5-3）依赖的脚本、正本与 Rust 测试文件。
+    "scripts/check_failure_injection_coverage.py",
+    "docs/governance/failure-injection-scenarios.yml",
+    "sidecars/qtrading-pg-sidecar/tests/failure_injection.rs",
+    "pyproject.toml",
 )
 
 Mutation = Callable[[Path, dict[str, Any], dict[str, Any]], None]
+CiCdMutation = Callable[[Path, dict[str, Any]], None]
+SidecarMutation = Callable[[Path, dict[str, Any]], None]
 
 
 def _meta_module():
@@ -55,20 +77,44 @@ def _step_with_run(docs: dict[str, Any], job_id: str, marker: str) -> dict[str, 
     raise AssertionError(f"job `{job_id}` 中未找到含 `{marker}` 的 run 步骤")
 
 
-def _build_repo(tmp_path: Path, mutate: Mutation | None = None) -> Path:
+def _step_by_name(workflow: dict[str, Any], job_id: str, name: str) -> dict[str, Any]:
+    """按 step 名定位（用于门禁步骤本身被改写 / 删除前的单变因测试）。"""
+    for step in workflow["jobs"][job_id]["steps"]:
+        if step.get("name") == name:
+            return step
+    raise AssertionError(f"job `{job_id}` 中未找到名为 `{name}` 的步骤")
+
+
+def _build_repo(
+    tmp_path: Path,
+    mutate: Mutation | None = None,
+    ci_mutate: CiCdMutation | None = None,
+    sidecar_mutate: SidecarMutation | None = None,
+) -> Path:
     """复制真实 workflow + 选择目标文件到临时仓库，可选施加单变因。"""
     root = tmp_path / "repo"
     wf_dir = root / ".github" / "workflows"
     wf_dir.mkdir(parents=True)
     docs_ci = _load_workflow("docs-ci.yml")
     aux_gate = _load_workflow("ci-aux-gate.yml")
+    ci_cd = _load_workflow("ci_cd.yml")
+    sidecar = _load_workflow("sidecar.yml")
     for rel in REQUIRED_FILES:
         target = root / rel
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text("", encoding="utf-8")
     if mutate is not None:
         mutate(root, docs_ci, aux_gate)
-    for name, data in (("docs-ci.yml", docs_ci), ("ci-aux-gate.yml", aux_gate)):
+    if ci_mutate is not None:
+        ci_mutate(root, ci_cd)
+    if sidecar_mutate is not None:
+        sidecar_mutate(root, sidecar)
+    for name, data in (
+        ("docs-ci.yml", docs_ci),
+        ("ci-aux-gate.yml", aux_gate),
+        ("ci_cd.yml", ci_cd),
+        ("sidecar.yml", sidecar),
+    ):
         (wf_dir / name).write_text(yaml.safe_dump(data, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return root
 
@@ -245,3 +291,268 @@ class TestNegativeMutations:
     def test_cli_exits_nonzero_on_mutation(self, tmp_path: Path) -> None:
         root = _build_repo(tmp_path, lambda repo, _docs, _gate: (repo / "tests/docs/pytest.ini").unlink())
         assert _meta_module().main(["--root", str(root)]) == 1
+
+
+def _step_by_exact_run(workflow: dict[str, Any], job_id: str, run_text: str) -> dict[str, Any]:
+    """返回 job 内 run 与给定文本完全一致的 step（精确门禁命令用）。"""
+    for step in workflow["jobs"][job_id]["steps"]:
+        if step.get("run") == run_text:
+            return step
+    raise AssertionError(f"job `{job_id}` 中未找到 run 为 `{run_text}` 的步骤")
+
+
+class TestMetricGateContracts:
+    """M5-4：``ci_cd.yml`` 核心指标门禁不得被静默弱化。"""
+
+    def test_echo_replacing_ratchet_gate_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_with_run(ci, "ci-coverage", "check_coverage_ratchet.py --check")["run"] = "echo skipped"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and "check_coverage_ratchet.py --check" in e for e in errors), errors
+
+    def test_echo_replacing_ratchet_guard_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_with_run(ci, "coverage-ratchet-guard", "--guard")["run"] = "echo skipped"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and "--guard" in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda step: step.__setitem__("if", "false"), "被 `if: false` 关闭"),
+            (lambda step: step.__setitem__("continue-on-error", "true"), "continue-on-error"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          || true"), "吞失败标记"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          set +e"), "吞失败标记"),
+        ],
+    )
+    def test_metric_gate_step_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            weaken(_step_with_run(ci, "ci-coverage", "check_coverage_ratchet.py --check"))
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(expected in e and "ci-coverage" in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda job: job.__setitem__("if", "false"), "被条件关闭"),
+            (lambda job: job.__setitem__("continue-on-error", "true"), "continue-on-error"),
+        ],
+    )
+    def test_metric_gate_job_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            weaken(ci["jobs"]["ci-coverage"])
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(expected in e and "ci-coverage" in e for e in errors), errors
+
+    def test_deleting_metric_gate_job_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            del ci["jobs"]["coverage-ratchet-guard"]
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("缺少核心指标门禁 job `coverage-ratchet-guard`" in e for e in errors), errors
+
+    def test_deleting_metric_gate_required_file_is_rejected(self, tmp_path: Path) -> None:
+        root = _build_repo(tmp_path, ci_mutate=lambda repo, _ci: (repo / "coverage-baseline.json").unlink())
+        errors = _meta_module().check_repo(root)
+        assert any("必需文件缺失" in e and "coverage-baseline.json" in e for e in errors), errors
+
+    def test_pip_install_pyright_does_not_satisfy_gate(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_by_exact_run(ci, "ci-checks-static", "pyright")["run"] = "pip install pyright"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令 `pyright`" in e for e in errors), errors
+
+    def test_per_file_coverage_report_mode_does_not_satisfy_gate(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            step = _step_by_exact_run(ci, "ci-coverage", "python scripts/check_per_file_coverage.py")
+            step["run"] = "python scripts/check_per_file_coverage.py --report"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and "check_per_file_coverage.py" in e for e in errors), errors
+
+    def test_event_filter_on_metric_gate_step_is_not_rejected(self, tmp_path: Path) -> None:
+        """门禁 step 的事件过滤是合法设计（如差异覆盖率只在 PR 事件跑），不得误报。"""
+
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_with_run(ci, "ci-coverage", "check_coverage_ratchet.py --check")["if"] = (
+                "github.event_name == 'pull_request'"
+            )
+
+        assert _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate)) == []
+
+
+class TestGoldenSnapshotGateContract:
+    """M5-6：回测金标准快照 ``--check`` 不得被摘除、覆写或软化。"""
+
+    GOLDEN_JOB = "golden-snapshot-guard"
+    GOLDEN_STEP = "Check backtest golden snapshot"
+    GOLDEN_MARKER = "upgrade_golden_snapshot.py --check"
+    GOLDEN_COMMAND = "python scripts/upgrade_golden_snapshot.py --check"
+
+    def test_echo_replacing_golden_gate_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_by_name(ci, self.GOLDEN_JOB, self.GOLDEN_STEP)["run"] = "echo skipped"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and self.GOLDEN_MARKER in e for e in errors), errors
+
+    def test_deleting_golden_gate_step_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            steps = ci["jobs"][self.GOLDEN_JOB]["steps"]
+            ci["jobs"][self.GOLDEN_JOB]["steps"] = [step for step in steps if step.get("name") != self.GOLDEN_STEP]
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and self.GOLDEN_MARKER in e for e in errors), errors
+
+    def test_update_mode_does_not_satisfy_golden_gate(self, tmp_path: Path) -> None:
+        """``--update`` 会覆写 expected 使门禁恒绿，必须被 exact 匹配拦下。"""
+
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_by_name(ci, self.GOLDEN_JOB, self.GOLDEN_STEP)["run"] = (
+                "python scripts/upgrade_golden_snapshot.py --update"
+            )
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and self.GOLDEN_MARKER in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda step: step.__setitem__("if", "false"), "被 `if: false` 关闭"),
+            (lambda step: step.__setitem__("continue-on-error", "true"), "continue-on-error"),
+            (lambda step: step.__setitem__("run", f"{step['run']} || true"), "吞失败标记"),
+            (lambda step: step.__setitem__("run", f"{step['run']} || :"), "吞失败标记"),
+        ],
+    )
+    def test_golden_gate_step_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            weaken(_step_by_name(ci, self.GOLDEN_JOB, self.GOLDEN_STEP))
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(expected in e and self.GOLDEN_JOB in e for e in errors), errors
+
+    def test_event_filter_replacing_relevance_is_rejected(self, tmp_path: Path) -> None:
+        """把「相关路径命中」改成事件过滤等于在 PR 上跳过门禁，必须拦截。"""
+
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            _step_by_name(ci, self.GOLDEN_JOB, self.GOLDEN_STEP)["if"] = "github.event_name == 'workflow_dispatch'"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("只允许" in e and self.GOLDEN_JOB in e for e in errors), errors
+
+    def test_disabling_golden_job_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            ci["jobs"][self.GOLDEN_JOB]["if"] = "false"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("被条件关闭" in e and self.GOLDEN_JOB in e for e in errors), errors
+
+    def test_deleting_golden_job_is_rejected(self, tmp_path: Path) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            del ci["jobs"][self.GOLDEN_JOB]
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(f"缺少核心指标门禁 job `{self.GOLDEN_JOB}`" in e for e in errors), errors
+
+    def test_deleting_golden_fixture_is_rejected(self, tmp_path: Path) -> None:
+        root = _build_repo(
+            tmp_path,
+            ci_mutate=lambda repo, _ci: (repo / "tests/fixtures/upgrade_golden/expected/summary.json").unlink(),
+        )
+        errors = _meta_module().check_repo(root)
+        assert any("必需文件缺失" in e and "summary.json" in e for e in errors), errors
+
+
+class TestSidecarGateContract:
+    """M5-3：``sidecar.yml`` 失败注入场景正本校验不得被静默弱化。"""
+
+    def test_echo_replacing_failure_injection_check_is_rejected(self, tmp_path: Path) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            _step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py")["run"] = "echo skipped"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("未选择必需命令" in e and "check_failure_injection_coverage.py" in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda step: step.__setitem__("if", "false"), "被 `if: false` 关闭"),
+            (lambda step: step.__setitem__("continue-on-error", "true"), "continue-on-error"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          || true"), "吞失败标记"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          set +e"), "吞失败标记"),
+        ],
+    )
+    def test_check_step_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            weaken(_step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py"))
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any(expected in e and "lint-test" in e for e in errors), errors
+
+    def test_matrix_override_in_workflow_is_rejected(self, tmp_path: Path) -> None:
+        """CI 侧不得用 --matrix 指向其他文件绕过默认正本（exact 命令匹配）。"""
+
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            _step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py")["run"] = (
+                "python ../../scripts/check_failure_injection_coverage.py --matrix docs/other.yml"
+            )
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("未选择必需命令" in e and "check_failure_injection_coverage.py" in e for e in errors), errors
+
+    def test_event_filter_replacing_platform_filter_is_rejected(self, tmp_path: Path) -> None:
+        """把门禁 step 改成事件过滤等于在 PR 上静默跳过，必须拦截。"""
+
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            _step_with_run(sidecar, "lint-test", "check_failure_injection_coverage.py")["if"] = (
+                "github.event_name == 'workflow_dispatch'"
+            )
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("只允许" in e and "lint-test" in e for e in errors), errors
+
+    def test_platform_filter_on_check_step_is_not_rejected(self, tmp_path: Path) -> None:
+        """平台过滤（静态检查只在 Linux 跑一次）是合法设计，不得误报。"""
+        # 真实 sidecar.yml 已带该条件，正例由 TestRealRepoPasses 覆盖；此处再显式断言一次。
+        assert _meta_module().check_repo(_build_repo(tmp_path)) == []
+
+    def test_disabling_lint_test_job_is_rejected(self, tmp_path: Path) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            sidecar["jobs"]["lint-test"]["if"] = "false"
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("被条件关闭" in e and "lint-test" in e for e in errors), errors
+
+    def test_deleting_lint_test_job_is_rejected(self, tmp_path: Path) -> None:
+        def sidecar_mutate(_root: Path, sidecar: dict[str, Any]) -> None:
+            del sidecar["jobs"]["lint-test"]
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, sidecar_mutate=sidecar_mutate))
+        assert any("缺少核心指标门禁 job `lint-test`" in e for e in errors), errors
+
+    def test_missing_matrix_file_is_rejected(self, tmp_path: Path) -> None:
+        root = _build_repo(
+            tmp_path,
+            sidecar_mutate=lambda repo, _sidecar: (repo / "docs/governance/failure-injection-scenarios.yml").unlink(),
+        )
+        errors = _meta_module().check_repo(root)
+        assert any("必需文件缺失" in e and "failure-injection-scenarios.yml" in e for e in errors), errors
+
+    def test_missing_sidecar_workflow_is_rejected(self, tmp_path: Path) -> None:
+        root = _build_repo(tmp_path)
+        (root / ".github/workflows/sidecar.yml").unlink()
+        errors = _meta_module().check_repo(root)
+        assert any("workflow 文件缺失" in e and "sidecar.yml" in e for e in errors), errors

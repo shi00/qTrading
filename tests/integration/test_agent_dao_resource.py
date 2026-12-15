@@ -29,7 +29,6 @@ import uuid
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from sqlalchemy import insert, text
 
 from core.agent_types import (
@@ -48,25 +47,14 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentExecution, AgentResourceSlot, AgentRound, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -227,7 +215,7 @@ def _leaf_request(
 
 class TestClaimResource:
     async def test_claim_total_creates_guard_and_ticket(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
 
@@ -238,7 +226,7 @@ class TestClaimResource:
         assert ticket.owner_epoch == 1
         assert ticket.run_epoch == 0
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             guard = (
                 await conn.execute(
@@ -263,7 +251,7 @@ class TestClaimResource:
         await engine.dispose()
 
     async def test_claim_operation_refs_jsonb_round_trip(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
 
@@ -279,7 +267,7 @@ class TestClaimResource:
         )
         await dao.claim_resource(request)
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             refs = (
                 await conn.execute(
@@ -293,7 +281,7 @@ class TestClaimResource:
         await engine.dispose()
 
     async def test_claim_replay_same_input_returns_original_ticket(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
 
@@ -301,7 +289,7 @@ class TestClaimResource:
         replay = await dao.claim_resource(_total_request(slot_id="slot-replay"))
         assert replay == first
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             count = (
                 await conn.execute(
@@ -312,7 +300,7 @@ class TestClaimResource:
         await engine.dispose()
 
     async def test_claim_same_slot_id_different_input_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_execution(dao, "u1", "s1", "lane-1", "comparison_lane", "lane")
@@ -324,14 +312,14 @@ class TestClaimResource:
         _expect_error(excinfo, AgentErrorCode.INPUT_CONFLICT)
 
     async def test_claim_unknown_execution_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.claim_resource(_total_request(execution_id="missing"))
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
     async def test_claim_total_on_leaf_execution_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "leaf-x", "leaf", "node-a")
         with pytest.raises(AgentServiceError) as excinfo:
@@ -339,7 +327,7 @@ class TestClaimResource:
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
     async def test_claim_leaf_on_root_execution_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         with pytest.raises(AgentServiceError) as excinfo:
@@ -347,7 +335,7 @@ class TestClaimResource:
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
     async def test_claim_reserved_slot_id_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         with pytest.raises(ValueError) as excinfo:
@@ -358,10 +346,10 @@ class TestClaimResource:
         assert err.field_path == "$.slot_id"
 
     async def test_fenced_execution_rejects_new_claim(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-f", "root", "root")
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.begin() as conn:
             await conn.execute(
                 sa.update(AgentExecution)
@@ -374,7 +362,7 @@ class TestClaimResource:
         _expect_error(excinfo, AgentErrorCode.POLICY_DENIED)
 
     async def test_session_total_limit_one(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_execution(dao, "u1", "s1", "lane-1", "comparison_lane", "lane")
@@ -387,7 +375,7 @@ class TestClaimResource:
     async def test_global_total_limit_two_across_sessions_and_scopes(self, real_embedded_pg: ConnectionInfo) -> None:
         """检视 D27：全局 2 总为 DAO 内硬上限（跨 user_scope），第 3 个总被拒。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         for index in range(1, 4):
             await _seed_session(dao, "u1", f"s{index}")
             await _seed_execution(dao, "u1", f"s{index}", f"root-{index}", "root", "root")
@@ -429,7 +417,7 @@ class TestClaimResource:
     async def test_global_total_limit_counts_unknown_in_flight(self, real_embedded_pg: ConnectionInfo) -> None:
         """检视 D27：未知退出（released_at 已记但 release_verified=false）不放空全局容量。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         for index in range(1, 4):
             await _seed_session(dao, "u1", f"s{index}")
             await _seed_execution(dao, "u1", f"s{index}", f"root-{index}", "root", "root")
@@ -454,7 +442,7 @@ class TestClaimResource:
         assert "global total" in excinfo.value.sanitized_message
 
     async def test_unverified_release_keeps_capacity_verified_frees(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
 
@@ -496,7 +484,7 @@ class TestClaimResource:
         assert ticket.slot_id == "slot-u2"
 
     async def test_release_identity_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await dao.claim_resource(_total_request(slot_id="slot-m1"))
@@ -529,7 +517,7 @@ class TestClaimResource:
         _expect_error(excinfo, AgentErrorCode.INPUT_CONFLICT)
 
     async def test_release_unknown_slot_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.release_resource(
                 ResourceReleaseRequest(
@@ -539,7 +527,7 @@ class TestClaimResource:
         _expect_error(excinfo, AgentErrorCode.INPUT_INVALID)
 
     async def test_released_slot_id_cannot_be_reused(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await dao.claim_resource(_total_request(slot_id="slot-r"))
@@ -561,7 +549,7 @@ class TestClaimResource:
         """检视闭环 m-3 回归锚：跨用户域 slot_id 撞单列全局 PK 时转 INPUT_CONFLICT
         （数据库失败明确分类，不裸 IntegrityError）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await dao.claim_resource(_total_request(slot_id="shared-slot"))
@@ -575,7 +563,7 @@ class TestClaimResource:
         """检视闭环 m-6 并发冒烟：guard 行锁串行下同会话两并发 total 认领恰一胜
         （每会话 1 总占位），败者 BUDGET_BLOCKED 不伪成功。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_execution(dao, "u1", "s1", "lane-1", "comparison_lane", "lane")
@@ -597,7 +585,7 @@ class TestClaimResource:
         """检视闭环 m-6 并发冒烟：同 root 四并发 leaf 认领恰三胜（每总 3），败者
         BUDGET_BLOCKED；guard 行锁保证计数无竞态。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-a", "root", "root")
         for index in range(4):
@@ -638,7 +626,7 @@ class TestLeafLimits:
             await _seed_open_slot(dao, "u1", f"slot-{leaf_id}", "leaf", leaf_id, f"node-{index}")
 
     async def test_per_root_leaf_limit_three(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await self._seed_root_with_leaves(dao, "root-a", 3)
         # 第 4 个同 root 叶子拒绝（每总 3）
@@ -649,7 +637,7 @@ class TestLeafLimits:
         assert "per-root" in excinfo.value.sanitized_message
 
     async def test_per_root_limit_independent_across_roots(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await self._seed_root_with_leaves(dao, "root-a", 3)
         # 另一 root 的叶子不受 root-a 树影响（每总 3 按树独立核定；全局 3 < 4 仍有余量）
@@ -700,7 +688,7 @@ class TestGlobalLimits:
             )
 
     async def test_global_leaf_limit_four_across_trees(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await self._seed_tree_executions(dao, "root-a", 2)
         await self._seed_tree_executions(dao, "root-b", 2)
@@ -717,7 +705,7 @@ class TestGlobalLimits:
         assert "global leaf" in excinfo.value.sanitized_message
 
     async def test_global_leaf_limit_spans_user_scopes(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_session(dao, "u2", "s2")
         await self._seed_tree_executions(dao, "root-a", 2, user_scope="u1", session_id="s1")
@@ -735,7 +723,7 @@ class TestGlobalLimits:
         assert "global leaf" in excinfo.value.sanitized_message
 
     async def test_global_leaf_unknown_in_flight_keeps_capacity(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await self._seed_tree_executions(dao, "root-a", 2)
         await self._seed_tree_executions(dao, "root-b", 2)
@@ -785,7 +773,7 @@ class TestGlobalLimits:
     async def test_concurrent_global_total_claim_two_winners(self, real_embedded_pg: ConnectionInfo) -> None:
         """guard 行锁序化：三会话并发认领总票恰两胜（全局 2），败者 BUDGET_BLOCKED。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         for index in range(1, 4):
             await _seed_session(dao, "u1", f"s{index}")
             await _seed_execution(dao, "u1", f"s{index}", f"root-{index}", "root", "root")
@@ -825,14 +813,14 @@ class TestContendedClaimUnderRepeat:
 
     @pytest.mark.parametrize("rounds", _CONTENTION_ROUNDS)
     async def test_many_rounds_same_slot_single_owner(self, real_embedded_pg: ConnectionInfo, rounds: int) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-race", "root", "root")
         contenders = tuple(f"lane-race-{index}" for index in range(1, 4))
         for index, execution_id in enumerate(contenders, start=1):
             await _seed_execution(dao, "u1", "s1", execution_id, "comparison_lane", f"lane-{index}")
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         successes = 0
         try:
             for round_index in range(rounds):
@@ -921,7 +909,7 @@ async def _bind_current_round(dao: AgentDao, execution_id: str, round_id: str) -
 
 class TestClaimAuthority:
     async def test_stale_owner_epoch_rejected_current_epoch_claims(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root", owner_epoch=2)
         await _seed_round(dao, "u1", "round-1", "root-1", run_epoch=2)
@@ -937,7 +925,7 @@ class TestClaimAuthority:
         assert ticket.run_epoch == 2
 
     async def test_node_mismatch_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         with pytest.raises(AgentServiceError) as excinfo:
@@ -945,7 +933,7 @@ class TestClaimAuthority:
         _expect_error(excinfo, AgentErrorCode.POLICY_DENIED)
 
     async def test_round_of_other_execution_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_execution(dao, "u1", "s1", "root-2", "root", "root")
@@ -955,7 +943,7 @@ class TestClaimAuthority:
         _expect_error(excinfo, AgentErrorCode.POLICY_DENIED)
 
     async def test_historical_round_cannot_claim_new_ticket(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_round(dao, "u1", "round-1", "root-1", run_epoch=1, round_number=1)
@@ -973,14 +961,14 @@ class TestClaimAuthority:
     async def test_dispatch_closed_rejects_new_ticket_but_replay_returns_original(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_round(dao, "u1", "round-1", "root-1", run_epoch=5)
         await _bind_current_round(dao, "root-1", "round-1")
         first = await dao.claim_resource(_total_request(slot_id="slot-closed", round_id="round-1"))
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.begin() as conn:
             await conn.execute(
                 sa.update(AgentExecution)
@@ -998,7 +986,7 @@ class TestClaimAuthority:
         _expect_error(excinfo, AgentErrorCode.POLICY_DENIED)
 
     async def test_run_epoch_taken_from_authoritative_round(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_round(dao, "u1", "round-1", "root-1", run_epoch=9)
@@ -1007,7 +995,7 @@ class TestClaimAuthority:
         ticket = await dao.claim_resource(_total_request(slot_id="slot-epoch", round_id="round-1"))
         assert ticket.run_epoch == 9
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             stored = (
                 await conn.execute(
@@ -1018,7 +1006,7 @@ class TestClaimAuthority:
         await engine.dispose()
 
     async def test_different_run_epoch_not_idempotent(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         await _seed_round(dao, "u1", "round-1", "root-1", run_epoch=1)
@@ -1026,7 +1014,7 @@ class TestClaimAuthority:
         await dao.claim_resource(_total_request(slot_id="slot-gen", round_id="round-1"))
 
         # 轮代次推进后同一 slot 身份不再等价（跨代次不得当同票幂等复用）。
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.begin() as conn:
             await conn.execute(
                 sa.update(AgentRound)
@@ -1047,7 +1035,7 @@ class TestClaimAuthority:
 
 class TestUsageCounters:
     async def _seed_root(self, real_embedded_pg: ConnectionInfo) -> AgentDao:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_execution(dao, "u1", "s1", "root-1", "root", "root")
         return dao
@@ -1083,7 +1071,7 @@ class TestUsageCounters:
                 user_scope="u1", execution_id="root-1", model_attempt_count=5, tool_call_count=2, active_ms=100
             )
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             before = (
                 await conn.execute(
@@ -1122,7 +1110,7 @@ class TestUsageCounters:
         assert (fact.model_attempt_count, fact.tool_call_count, fact.active_ms) == (8, 3, 500)
 
     async def test_counters_unknown_execution_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.record_usage_counters(
                 UsageCounterUpdate(
@@ -1182,7 +1170,7 @@ def _admission(execution_id: str = "root-1", *, model: int = 1, tools: int = 0) 
 
 class TestAdmitUsage:
     async def test_charge_lands_counters_and_accumulates(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_root_and_leaf(dao)
         limits = UsageBudgetLimits()
 
@@ -1196,7 +1184,7 @@ class TestAdmitUsage:
         assert await _counters(dao, "root-1") == (5, 1, 0)
 
     async def test_tree_cumulative_limit_blocks_without_inflation(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_root_and_leaf(dao)
         limits = UsageBudgetLimits(model_attempt_limit=5, tool_call_limit=5)
 
@@ -1210,7 +1198,7 @@ class TestAdmitUsage:
         assert (await _counters(dao, "root-1"))[0] + (await _counters(dao, "leaf-1"))[0] == 5
 
     async def test_admission_reads_persisted_facts_after_restart(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_root_and_leaf(dao)
         limits = UsageBudgetLimits(model_attempt_limit=4)
         await dao.record_usage_counters(
@@ -1219,7 +1207,7 @@ class TestAdmitUsage:
             )
         )
         # 模拟重启：另一引擎/DAO 实例只凭持久事实判定，不重置也不虚增。
-        restarted = AgentDao(create_test_engine(real_embedded_pg.url))
+        restarted = AgentDao(create_test_engine(dao_embedded_url(real_embedded_pg.url)))
         with pytest.raises(AgentServiceError) as excinfo:
             await restarted.admit_usage(_admission("root-1", model=1), limits=limits)
         _expect_error(excinfo, AgentErrorCode.BUDGET_BLOCKED)
@@ -1227,7 +1215,7 @@ class TestAdmitUsage:
         await restarted.engine.dispose()  # type: ignore[union-attr]  # 测试内释放自建引擎
 
     async def test_leaf_and_root_active_limits_diverge(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_root_and_leaf(dao)
         limits = UsageBudgetLimits(total_active_ms_limit=1000, leaf_active_ms_limit=100)
         await dao.record_usage_counters(
@@ -1244,7 +1232,7 @@ class TestAdmitUsage:
         assert fact.remaining_active_ms == 1000
 
     async def test_record_after_charge_never_lowers(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_root_and_leaf(dao)
         await dao.admit_usage(_admission(model=3), limits=UsageBudgetLimits())
         # 后到的偏低绝对 checkpoint 不回退（R22：GREATEST 与增量同向）。
@@ -1259,7 +1247,7 @@ class TestAdmitUsage:
 
 class TestClaimAgainstUsageBudget:
     async def test_claim_blocked_after_model_attempt_budget_exhausted(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_root_and_leaf(dao)
         limits = UsageBudgetLimits(model_attempt_limit=3)
         await dao.record_usage_counters(
@@ -1273,7 +1261,7 @@ class TestClaimAgainstUsageBudget:
         assert "model attempt budget (3)" in excinfo.value.sanitized_message
 
     async def test_claim_blocked_after_root_active_time_exhausted(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_root_and_leaf(dao)
         limits = UsageBudgetLimits(total_active_ms_limit=500)
         await dao.record_usage_counters(

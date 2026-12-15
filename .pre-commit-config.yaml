@@ -130,10 +130,19 @@ repos:
         pass_filenames: false
 
       - id: redline-check
-        name: Redline automation check (R4/R9/R12/R13/R14/R15/R16 + R20/R21/R22 + UI bare colors)
+        name: Redline automation check (R4/R9/R12/R13/R14/R15/R16 + R20/R21/R22/R24 + UI bare colors)
         entry: python scripts/check_redlines.py
         language: system
-        files: ^(core|data|services|strategies|utils|app|ui)/.*\.py$|^scripts/check_redlines\.py$|^scripts/prototype_business_redlines\.py$|^\.pre-commit-config\.yaml$
+        # 基线文件变更同样触发：schema 不合规 / 误删规则块必须在本机即暴露（fail-closed exit 2）。
+        files: ^(core|data|services|strategies|utils|app|ui)/.*\.py$|^scripts/check_redlines\.py$|^scripts/prototype_business_redlines\.py$|^redlines-baseline\.json$|^\.pre-commit-config\.yaml$
+        pass_filenames: false
+
+      - id: failure-injection-coverage
+        name: Failure injection scenario matrix check (M5-3)
+        entry: python scripts/check_failure_injection_coverage.py
+        language: system
+        # 正本 YAML、Rust 失败注入测试与校验脚本任一变更即校验（正本缺失/漂移即非零退出）。
+        files: ^(sidecars/qtrading-pg-sidecar/tests/failure_injection\.rs|docs/governance/failure-injection-scenarios\.ya?ml|scripts/check_failure_injection_coverage\.py)$
         pass_filenames: false
 
       - id: e2e-anchor-check

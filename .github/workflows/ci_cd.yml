@@ -22,9 +22,11 @@ on:
   merge_group:
     branches: [ "main" ]
   workflow_dispatch:
-  schedule:
-    # 每天凌晨 2:00 UTC（北京时间 10:00）运行 flaky 检测
-    - cron: '0 2 * * *'
+  # 无 schedule：定时 flaky 检测已拆到独立 workflow `nightly-flaky.yml`（检视 CICID P0-2）。
+  # 拆分原因：本 workflow 的 `Changes` job 对非 pull_request 事件一律输出 code=true（fail-closed），
+  # 定时触发会连带拉起全部 PR 门禁 job，对「已于 push main 验证过的同一提交」重复计费约 130 分钟，
+  # 并与同刻的 sidecar.yml / cuda-wheel-warmup.yml 争抢并发槽。新增定时任务请放到专用 workflow，
+  # 不要挂回本文件。
 
 permissions:
   contents: read
@@ -113,7 +115,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.14'
-          cache: 'pip'
 
       - name: Install Ruff
         run: pip install ruff==0.17.4
@@ -144,7 +145,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.13'
-          cache: 'pip'
 
       - name: Install Ruff
         run: pip install ruff==0.17.4
@@ -155,14 +155,17 @@ jobs:
       - name: Ruff Format Check
         run: ruff format --check .
 
-  # 静态门禁（自原 ci-checks 拆出）：pre-commit / 版本一致性 / pip-audit / pyright / 弱断言扫描。
+  # 静态门禁（自原 ci-checks 拆出）：pre-commit / 版本一致性 / pip-audit / pyright / 弱断言扫描，
+  # 以及流水线 SBOM 的单点生成（SBOM 与测试分片无关，见 job 内「SBOM 单点生成」注释）。
   # 这些步骤不依赖 PostgreSQL service，也与下方单测/集成测试无先后依赖，独立成 job 可并行，
   # 把 Linux 侧关键路径从「静态 + DB + 测试串行」压到最长分支。
   ci-checks-static:
     name: Code Quality (Linux, Python ${{ matrix.python-version }})
     needs: [lint-fast, changes]
-    # 跳过条件与下方 ci-checks 一致：dependabot / fork PR 无 secrets、非代码类 PR 跳过重型 job。
-    if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # 本 job 不读任何仓库 secret（pre-commit / pyright / pip-audit / 弱断言扫描只用到只读
+    # GITHUB_TOKEN 与公开依赖源），故 fork PR 与 Dependabot PR 同样执行——外部贡献 PR 需要
+    # 这份 Linux 静态门禁反馈。仅非代码类 PR（changes.outputs.code=false）跳过重型 job。
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -178,43 +181,18 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      # 复用共享 composite（P2-4）：Python 版本 / requirements / uv 缓存键与抽取前逐字等价。
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          # 禁用 setup-uv 自带缓存（默认键绑定 uv.lock，本仓库以 requirements*.txt 为准且未跟踪
-          # uv.lock），改由下方 actions/cache 显式缓存 UV_CACHE_DIR（对齐 Windows 侧已验证方案）。
-          enable-cache: false
-
-      - name: Cache uv build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: /tmp/uv-cache
-          # 键不含 ref：requirements 未变时 main 与各 PR 共用同一条目（同键写入去重，不产生每 PR
-          # 副本）；变更 requirements 的 PR 会额外存一份，由 cache-prune.yml 按「非 main 且 3 天
-          # 未访问」清理，10 GB 预算口径见 docs/guides/ci-cd.md「缓存治理」。
-          key: uv-linux-py${{ matrix.python-version }}-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-linux-py${{ matrix.python-version }}-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-          pip install pyright==1.1.414
+          cache-key-prefix: uv-linux-py${{ matrix.python-version }}
+          # 走 UV_CACHE_DIR 缓存（与 requirements 同一键），版本号保持不变。
+          extras: |
+            pyright==1.1.414
 
       - name: Install pre-commit
-        run: pip install pre-commit
+        run: uv pip install --system pre-commit
 
       - name: Cache pre-commit
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
@@ -222,32 +200,31 @@ jobs:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ hashFiles('.pre-commit-config.yaml') }}
 
-      - name: Cache ruff
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: .ruff_cache
-          key: ruff-${{ runner.os }}-${{ hashFiles('**/*.py') }}
-          restore-keys: ruff-${{ runner.os }}-
-
       - name: Run pre-commit hooks
         # CI 的 --all-files 会把全仓 .py / test_*.py 传给 pass_filenames hook，
         # 使 pyright-changed / weak-assertion-changed 退化为全量扫描：
         # 前者实测 74.5s（run 41202057746），后者 7.6s，与下方独立的全量 pyright /
         # weak assertions step 完全重复。此处跳过两个增量 hook，保留本地提交前的
         # 秒级反馈语义；CI 的全量校验由后续 step 承担，门禁强度不降低。
+        # ruff-check / ruff-format 同样跳过：前置 lint-fast（本 job 的 needs）已用
+        # 锁定版本对全仓执行 `ruff check .` + `ruff format --check .`，pre-commit 内
+        # 两个 hook 仅多出 `--fix` 写回能力（CI 无写回需求），判定口径一致。
+        # 版本一致性只保留 pre-commit 内的 verify-versions（--fix 命中不一致时退出 1），
+        # 不再另设重复的独立 step。
         env:
-          SKIP: pyright-changed,weak-assertion-changed
+          SKIP: pyright-changed,weak-assertion-changed,ruff-check,ruff-format
         run: pre-commit run --all-files
 
-      - name: Verify Version Consistency
-        run: python scripts/verify_versions.py
-
       - name: Security Audit (pip-audit)
+        # P1-5：多份锁定文件合并去重后单次审计（requirements*.txt 已由 uv pip compile
+        # 展开传递依赖，--no-deps 不缩小覆盖面）；--all-platforms 剥离平台 marker 并以
+        # --disable-pip 仅查询漏洞库，使 Linux Runner 也覆盖 Windows / macOS 专属依赖。
         run: |
           python scripts/run_pip_audit.py \
             --requirements requirements.txt requirements-optional.txt requirements-dev.txt \
             --allowlist .security/audit-allowlist.yml \
-            --sources pypi
+            --sources pypi \
+            --all-platforms
 
       - name: Pyright Type Check
         continue-on-error: false
@@ -258,7 +235,164 @@ jobs:
         run: pyright
 
       - name: Scan weak assertions (incremental gate)
-        run: python scripts/scan_weak_assertions.py --path tests/ --base tests/weak_assertion_baseline.json
+        # 默认 checkout 为浅克隆（fetch-depth: 1），本地没有 origin/main；不显式 fetch 会让
+        # check_baseline_shrink 拿不到比较基准而跳过收缩检查（fail-open）。这里补齐基准并
+        # 以 --require-baseline-ref 强制 fail-closed（基准/基线/测试文件异常一律 exit 2）。
+        run: |
+          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
+          python scripts/scan_weak_assertions.py \
+            --path tests/ \
+            --base tests/weak_assertion_baseline.json \
+            --baseline-ref origin/main \
+            --require-baseline-ref
+
+      # SBOM 单点生成（P1-2）：SBOM 描述的是同一棵 checkout 树，与单测分片无关。此前该步骤位于
+      # 4 分片 matrix job ci-checks 内，每个分片各跑一次 anchore/sbom-action（其默认
+      # upload-artifact 再各传一份）并各上传一份同名工件，一次 run 产出 8 份重复制品；
+      # 迁到本 job（matrix 只有 3.14 一个值、单实例）后一次 run 只产 1 份。
+      - name: Generate SBOM
+        id: sbom
+        if: always()
+        continue-on-error: true
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom-ci-checks.cdx.json
+          # 关闭 action 自带的工件上传（默认 true，工件名形如 <repo>-<job>-sbom，由 action 自行
+          # 拼接、无法与分片/保留期统一）：它与下方 "Upload SBOM artifact" 构成同一份 SBOM 的
+          # 双重上传，正是 P1-2 中 8 份制品的一半来源。名称与保留期统一由后者控制。
+          upload-artifact: false
+          # 禁用 release asset 上传：ci-checks-static job 仅持有 contents: read 权限，
+          # 默认 upload-release-assets: true 在 tag 推送时会尝试把 SBOM 附加到
+          # 对应 GitHub Release（需 contents: write），导致 "Resource not
+          # accessible by integration" 错误（run 30244639291/job/89908947183）。
+          # 发布产物的 SBOM 由 build-windows job 生成并经 release-windows job 上传。
+          upload-release-assets: false
+
+      # 兜底：GitHub Releases 下载端点（github.com/.../releases/download/...）返回 5xx
+      # 时官方 install.sh 取不到 syft，主步骤必然失败。此时改用 GitHub API 资产端点
+      # （api.github.com/repos/.../releases/assets/{id} + Accept: application/octet-stream）
+      # 下载，并用官方 checksums 校验后自行调用 syft，产出与主路径同名同格式的 SBOM。
+      # 兜底本身失败则 job 失败，不静默缺失产物。
+      # SYFT_VERSION 必须等于上方 anchore/sbom-action（# v0.24.4）运行时实际下载的 syft 版本
+      # v1.57.2（CI 日志的 syft 下载版本可见），否则兜底路径产出的 SBOM 与主路径版本不一致；
+      # 升级该 action 时须同步本值与 tests/unit/test_ci_sbom_single_generation.py 的
+      # ACTION_PIN_TO_SYFT 映射（漂移守卫，改漏即测试失败）。
+      - name: Generate SBOM (fallback via GitHub API asset download)
+        if: always() && steps.sbom.outcome == 'failure'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SYFT_VERSION: v1.57.2
+        run: |
+          set -euo pipefail
+          base="repos/anchore/syft/releases"
+          asset_id() {
+            gh api "$base/tags/${SYFT_VERSION}" \
+              --jq ".assets[] | select(.name == \"$1\") | .id"
+          }
+          fetch_asset() {
+            local name="$1" dest="$2" id attempt
+            id="$(asset_id "$name")"
+            [ -n "$id" ] || { echo "::error::asset ${name} not found"; return 1; }
+            for attempt in 1 2 3; do
+              if gh api "$base/assets/${id}" -H "Accept: application/octet-stream" > "$dest"; then
+                return 0
+              fi
+              echo "download attempt ${attempt} failed, retrying..."
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+          workdir="$(mktemp -d)"
+          tarball="syft_${SYFT_VERSION#v}_linux_amd64.tar.gz"
+          fetch_asset "$tarball" "$workdir/$tarball"
+          fetch_asset "syft_${SYFT_VERSION#v}_checksums.txt" "$workdir/checksums.txt"
+          ( cd "$workdir" && grep " ${tarball}$" checksums.txt | sha256sum -c - )
+          tar -xzf "$workdir/$tarball" -C "$workdir" syft
+          chmod +x "$workdir/syft"
+          "$workdir/syft" dir:. --source-name "$GITHUB_REPOSITORY" -o cyclonedx-json=sbom-ci-checks.cdx.json
+
+      - name: Upload SBOM artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: sbom-ci-checks-${{ matrix.python-version }}
+          path: sbom-ci-checks.cdx.json
+          retention-days: 7
+
+  # 回测金标准快照门禁（检视 M5-6）：依赖升级或策略重构导致回测量化结果漂移时拦截。
+  # `--check` 从冻结的合成 inputs 重建 5 个策略场景 + 1 次回测，与 `tests/fixtures/upgrade_golden/expected`
+  # 逐项比对（全离线、确定性：不联网 / 不读库 / 不读 Keyring / 不读系统日期；实测约 9s）。
+  # 独立轻量 job 而非并入 ci-checks-static 的原因：① 比对结果与依赖版本强相关，独立 job 用与
+  # `--update` 生成 expected 时同一套锁定依赖复算，失败可独立归因（不被 matrix job 合并状态混淆）；
+  # ② 可做路径过滤：只有数值相关变更才装依赖并比对，其余代码类 PR 只做一次分类，不把这条
+  # 门禁挂到 CI 关键路径（ci-checks-static）上。
+  # 分类一律 fail-closed：非 PR 事件、fork PR、GitHub API 失败、触达 3000 文件分页上限
+  # 都按「相关」处理并真实执行比对，绝不以「未匹配路径」放行脚本本身可能报错的情形。
+  golden-snapshot-guard:
+    name: Golden Snapshot Guard (backtest drift)
+    needs: [changes]
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+    env:
+      UV_CACHE_DIR: /tmp/uv-cache
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+
+      - name: Classify golden snapshot relevance
+        id: detect
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+        run: |
+          set -euo pipefail
+          # 默认「相关」= 真实执行比对：任何判定失败都退化为跑全量比对，而不是静默跳过。
+          relevant=true
+          reason="非 PR 事件，按金标准快照相关变更处理（fail-closed）"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ "$IS_FORK" != "true" ]; then
+            if files="$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files" --jq '.[] | [.filename, (.previous_filename // "")] | @tsv')"; then
+              count="$(printf '%s\n' "$files" | awk 'NF {n++} END {print n + 0}')"
+              if [ "$count" -ge 3000 ]; then
+                reason="变更文件数 $count 触达 API 分页上限，按金标准快照相关变更处理（fail-closed）"
+              elif printf '%s\n' "$files" | grep -Eq 'strategies/|data/|services/|core/|utils/|scripts/upgrade_golden_snapshot\.py|tests/fixtures/upgrade_golden/|requirements[^/]*\.(txt|in)|pyproject\.toml|\.github/workflows/ci_cd\.yml'; then
+                reason="命中金标准快照相关路径"
+              else
+                relevant=false
+                reason="未命中相关路径（策略 / 数据 / 服务 / 核心 / 横切工具 / 金标准脚本与 fixture / 依赖清单 / 本 workflow）"
+              fi
+            else
+              reason="PR 文件列表获取失败，按金标准快照相关变更处理（fail-closed）"
+            fi
+          fi
+          echo "relevant=$relevant" >> "$GITHUB_OUTPUT"
+          echo "- 金标准快照门禁 relevant=\`$relevant\`：$reason" >> "$GITHUB_STEP_SUMMARY"
+
+      # 复用共享 composite（P2-4），同受「金标准相关」判据约束（与本 job 的校验步骤同条件）。
+      - name: Setup Python + dependencies
+        if: steps.detect.outputs.relevant == 'true'
+        uses: ./.github/actions/setup-python-uv
+        with:
+          python-version: '3.14'
+          # 与 ci-checks-static 共用同一键（Python 版本 + requirements 哈希），命中即复用同一批
+          # wheel，避免为本 job 维护第二份缓存预算。
+          cache-key-prefix: uv-linux-py3.14
+
+      - name: Check backtest golden snapshot
+        # 命令必须保持 `--check`（`--update` 会覆写 expected 使门禁恒绿）：scripts/check_ci_meta_contract.py
+        # 以 exact 匹配守护本行，`|| true` / continue-on-error 同样被拦截（检视 M5-4 契约扩展）。
+        if: steps.detect.outputs.relevant == 'true'
+        run: python scripts/upgrade_golden_snapshot.py --check
 
   # DB 迁移门禁（自原 ci-checks 拆出）：只需要 PostgreSQL service，与静态检查、单测无依赖。
   ci-checks-db:
@@ -300,34 +434,11 @@ jobs:
             exit 1
           fi
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          enable-cache: false
-
-      - name: Cache uv build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: /tmp/uv-cache
-          key: uv-linux-py3.14-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-linux-py3.14-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
+          cache-key-prefix: uv-linux-py3.14
 
       - name: Verify Alembic Migrations
         env:
@@ -344,27 +455,26 @@ jobs:
           TEST_DB_PORT: "5432"
           TEST_DB_USER: postgres
           TEST_DB_PASSWORD: ${{ env.CI_PG_PASSWORD }}
-        run: python -m pytest tests/integration/test_orm_migration_consistency.py -v --tb=long
+        run: python -m pytest tests/integration/test_orm_migration_consistency.py -q --tb=long
 
-  # 测试门禁（原 ci-checks 剩余部分）：单测 + 集成测试 + 覆盖率/差异覆盖率 + SBOM。
-  # 静态检查与 DB 迁移校验已拆到 ci-checks-static / ci-checks-db 并行执行，
-  # Linux 侧关键路径由「静态 + DB + 测试串行」变为最长分支（见 docs/guides/ci-cd.md「CI Job 矩阵」）。
+  # 测试门禁（原 ci-checks 剩余部分）：Linux 单测（4 分片 matrix）。SBOM 已迁至
+  # ci-checks-static 单点生成（P1-2：分片内生成会让同一棵树产出 4 份重复制品）。
+  # 静态检查 / DB 迁移 / 集成测试 / embedded 测试 / 覆盖率汇总已分别拆到
+  # ci-checks-static / ci-checks-db / ci-checks-integration / ci-checks-embedded / ci-coverage
+  # 并行执行，Linux 侧关键路径由「静态 + DB + 测试串行」变为最长分支（见 docs/guides/ci-cd.md「CI Job 矩阵」）。
   ci-checks:
     name: Unit Tests (Linux, Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
     needs: [lint-fast, changes]
-    # 锁定 Ubuntu 24.04（同 embedded-tests L1067）：ubuntu-latest 已迁至 26.04，其 libxml2
-    # 为 2.15（soname libxml2.so.16），而 sidecar 下载的 PostgreSQL 二进制动态链接
-    # libxml2.so.2——agent embedded_real 集成阶段的 initdb 直接失败（exit=11）。
-    # Dependabot 发起的 PR 与普通 fork PR 均不被注入仓库 secrets（GitHub Actions 平台安全限制，仅提供只读 GITHUB_TOKEN）。
-    # 本 job 依赖 CI_PG_PASSWORD（postgres 服务容器 + integration 测试）与 CODECOV_TOKEN，
-    # secret 为空会导致 postgres 容器在 service 初始化阶段启动失败（见 run 31780083379）；service 先于步骤启动，
-    # 下方 "Verify CI_PG_PASSWORD" 步骤无法提前拦截，且 R10 禁止硬编码 fallback 密码。
-    # 故两种情况均跳过本 job（跳过显示为 skipped，不冒充通过）：fork PR 的 Linux 质量验证由维护者审阅后
-    # 以在库分支重跑再合并（受控路径）；Dependabot 侧为 actions 依赖升级，与业务测试无关。
-    # 非 PR 事件（push / tag / merge_group / workflow_dispatch）pull_request 上下文为空，条件按事件名放行。
-    # changes.outputs.code：非代码类 PR（仅文档等）跳过重型套件；非 PR 事件由 changes job 输出 true。
-    if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-24.04
+    # 本 job 只跑 tests/unit/、不连接 PostgreSQL（拆分后实测 postgres service 容器全程零客户端
+    # 连接），也不读任何仓库 secret（junit / 覆盖率片段均以只读 GITHUB_TOKEN 上传）。故：
+    # - fork PR 与 Dependabot PR 同样执行：外部贡献 PR 不再丧失 Linux 单测反馈（平台限制只影响
+    #   需要 secrets 的 job，见下方 ci-checks-integration / ci-checks-embedded / ci-checks-db / ci-coverage）；
+    # - runs-on 可回归 ubuntu-latest：libxml2.so.2 约束只作用于 sidecar 下载的 PostgreSQL 二进制
+    #   （agent embedded_real 集成阶段 initdb），该阶段已随 integration / embedded 拆出，
+    #   由 ci-checks-integration / ci-checks-embedded / ci-coverage 继续锁定 ubuntu-24.04。
+    # 仅非代码类 PR（changes.outputs.code=false）跳过重型 job。
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
       contents: read
@@ -381,21 +491,6 @@ jobs:
     env:
       UV_CACHE_DIR: /tmp/uv-cache
 
-    services:
-      postgres:
-        image: postgres:16
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: ${{ env.CI_PG_PASSWORD }}
-          POSTGRES_DB: test_astock
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
@@ -403,56 +498,11 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Verify CI_PG_PASSWORD secret
-        env:
-          CI_PG_PASSWORD: ${{ env.CI_PG_PASSWORD }}
-        run: |
-          if [ -z "$CI_PG_PASSWORD" ]; then
-            echo "::error::CI_PG_PASSWORD secret is not configured. Please add it in repository settings (Settings > Secrets and variables > Actions)."
-            exit 1
-          fi
-
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          # 禁用 setup-uv 自带缓存：其默认缓存键绑定 uv.lock，本仓库以 requirements*.txt 为准
-          # 且未跟踪 uv.lock（实测每次 Install dependencies 都在重新下载 ~300 MB wheel，耗时 2~3 分钟）；
-          # 改由下方 actions/cache 显式缓存 UV_CACHE_DIR（对齐全仓 Windows 侧已验证方案）。
-          enable-cache: false
-
-      - name: Cache uv build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: /tmp/uv-cache
-          # 键不含 ref：requirements 未变时 main 与各 PR 共用同一条目（actions/cache 对同键写入去重，
-          # 不产生每 PR 副本）；requirements 变更的 PR 会额外存一份，由 cache-prune.yml 按
-          # 「非 refs/heads/main 且 3 天未访问」清理，10 GB 预算口径见 docs/guides/ci-cd.md「缓存治理」。
-          key: uv-linux-py${{ matrix.python-version }}-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-linux-py${{ matrix.python-version }}-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-
-      - name: Cache pytest
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: .pytest_cache
-          key: pytest-${{ runner.os }}-${{ hashFiles('tests/**/*.py') }}
-          restore-keys: pytest-${{ runner.os }}-
+          cache-key-prefix: uv-linux-py${{ matrix.python-version }}
 
       - name: Run Unit Tests
         env:
@@ -471,8 +521,14 @@ jobs:
           set -e
           # 污染探测（3 次串行排列，约 2 分钟）不随 PR 执行：改由 nightly flaky-detection 的专用 step 承担，
           # 避免每次 PR 重复付出该成本（同时 xdist 多进程反而掩盖跨测试污染，见该测试模块文档）。
+          # -m "not docs_pure"：纯文档用例（tests/docs 及 tests/unit 旧入口转发）已由 Required Check
+          # 「Docs Consistency Check」的 docs-static / docs-application-contracts 全量执行；此处排除，
+          # 避免同一批全仓文档扫描在每次 PR 上重复（P0-3）。不带该 marker 的应用契约用例照常运行。
+          # -q 而非 -v（P2-3）：每个分片约 7k 条用例，-v 的 PASSED 行即单文件 8.72 MB 日志；
+          # 完整用例清单由 --junitxml 工件承载，失败定位仍由 --tb=short 保证。
           mkdir -p cov
-          python -m pytest tests/unit/ -v --tb=short \
+          python -m pytest tests/unit/ -q --tb=short \
+            -m "not docs_pure" \
             --deselect tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset \
             --cov --cov-report= --cov-fail-under=0 --junitxml=junit-unit-${{ matrix.shard }}.xml
 
@@ -493,7 +549,7 @@ jobs:
           # 名称含 shard：upload-artifact 不允许同一 run 内重名工件（4 个分片并行上传）。
           name: test-reports-unit-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.shard }}
           path: junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
       # 覆盖率片段（非文本、无需脱敏）：由 ci-coverage 统一下载合并后出报告。
       - name: Upload coverage fragment
@@ -505,74 +561,11 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
-      - name: Generate SBOM
-        id: sbom
-        if: always()
-        continue-on-error: true
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56  # v0.24.4
-        with:
-          path: .
-          format: cyclonedx-json
-          output-file: sbom-ci-checks.cdx.json
-          # 禁用 release asset 上传：ci-checks job 仅持有 contents: read 权限，
-          # 默认 upload-release-assets: true 在 tag 推送时会尝试把 SBOM 附加到
-          # 对应 GitHub Release（需 contents: write），导致 "Resource not
-          # accessible by integration" 错误（run 30244639291/job/89908947183）。
-          # 发布产物的 SBOM 由 build-windows job 生成并经 release-windows job 上传。
-          upload-release-assets: false
-
-      # 兜底：GitHub Releases 下载端点（github.com/.../releases/download/...）返回 5xx
-      # 时官方 install.sh 取不到 syft，主步骤必然失败。此时改用 GitHub API 资产端点
-      # （api.github.com/repos/.../releases/assets/{id} + Accept: application/octet-stream）
-      # 下载，并用官方 checksums 校验后自行调用 syft，产出与主路径同名同格式的 SBOM。
-      # 兜底本身失败则 job 失败，不静默缺失产物。SYFT_VERSION 须与上方 action 内置版本一致。
-      - name: Generate SBOM (fallback via GitHub API asset download)
-        if: always() && steps.sbom.outcome == 'failure'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SYFT_VERSION: v1.54.0
-        run: |
-          set -euo pipefail
-          base="repos/anchore/syft/releases"
-          asset_id() {
-            gh api "$base/tags/${SYFT_VERSION}" \
-              --jq ".assets[] | select(.name == \"$1\") | .id"
-          }
-          fetch_asset() {
-            local name="$1" dest="$2" id attempt
-            id="$(asset_id "$name")"
-            [ -n "$id" ] || { echo "::error::asset ${name} not found"; return 1; }
-            for attempt in 1 2 3; do
-              if gh api "$base/assets/${id}" -H "Accept: application/octet-stream" > "$dest"; then
-                return 0
-              fi
-              echo "download attempt ${attempt} failed, retrying..."
-              sleep $((attempt * 5))
-            done
-            return 1
-          }
-          workdir="$(mktemp -d)"
-          tarball="syft_${SYFT_VERSION#v}_linux_amd64.tar.gz"
-          fetch_asset "$tarball" "$workdir/$tarball"
-          fetch_asset "syft_${SYFT_VERSION#v}_checksums.txt" "$workdir/checksums.txt"
-          ( cd "$workdir" && grep " ${tarball}$" checksums.txt | sha256sum -c - )
-          tar -xzf "$workdir/$tarball" -C "$workdir" syft
-          chmod +x "$workdir/syft"
-          "$workdir/syft" dir:. --source-name "$GITHUB_REPOSITORY" -o cyclonedx-json=sbom-ci-checks.cdx.json
-
-      - name: Upload SBOM artifact
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: sbom-ci-checks-${{ matrix.python-version }}
-          path: sbom-ci-checks.cdx.json
-          retention-days: 7
-
   ci-checks-integration:
     name: Integration Tests (Linux, Python ${{ matrix.python-version }})
     needs: [lint-fast, changes]
-    # 与 ci-checks 完全同源的跳过条件（fork/dependabot 无 secrets、非代码类 PR 跳过重型套件）。
+    # 与 ci-checks-embedded / ci-coverage / ci-checks-db 同源（依赖 secrets 的 Linux job 共用
+    # 同一跳过模板：fork / Dependabot PR 无 secrets；非代码类 PR 跳过重型套件）。
     if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -613,34 +606,11 @@ jobs:
             exit 1
           fi
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          enable-cache: false
-
-      - name: Cache uv build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: /tmp/uv-cache
-          key: uv-linux-py${{ matrix.python-version }}-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-linux-py${{ matrix.python-version }}-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
+          cache-key-prefix: uv-linux-py${{ matrix.python-version }}
 
       - name: Run Integration Tests
         timeout-minutes: 10
@@ -661,7 +631,7 @@ jobs:
           # --capture=no ensures faulthandler.dump_traceback() output reaches GitHub Actions logs.
           python -m pytest tests/integration/ -m "not embedded_real" -n auto --max-worker-restart=0 \
             --timeout=120 --timeout-method=thread \
-            -v --tb=long --capture=no \
+            -q --tb=long --capture=no \
             --cov --cov-report= --cov-fail-under=0 --junitxml=junit-integration.xml
 
       - name: Sanitize test reports
@@ -677,7 +647,7 @@ jobs:
         with:
           name: test-reports-integration-${{ runner.os }}-${{ matrix.python-version }}
           path: junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload coverage fragment
         if: always()
@@ -691,11 +661,13 @@ jobs:
   ci-checks-embedded:
     name: Embedded Integration Tests (Linux, Python ${{ matrix.python-version }})
     needs: [lint-fast, changes]
-    # 与 ci-checks 完全同源的跳过条件。本 job 不需要 postgres service（同 embedded-tests），
-    # 但保留同一 if 以维持 Linux 套件跳过策略一致（docs/guides/ci-cd.md「fork PR 的 secretless 路径」）。
+    # 与 ci-checks-integration / ci-coverage / ci-checks-db 同源（依赖 secrets 的 Linux job 共用
+    # 同一跳过模板：fork / Dependabot PR 无 secrets；非代码类 PR 跳过重型套件）。
+    # 本 job 不需要 postgres service（同 embedded-tests），仍沿用同一模板以维持 Linux 套件跳过策略一致
+    # （docs/guides/ci-cd.md「fork / Dependabot PR 的 secretless 路径」）。
     if: needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
-    # 锁定 24.04 同 ci-checks：sidecar 下载的 PG 二进制依赖 libxml2.so.2。
+    # 锁定 24.04 同 ci-checks-integration / ci-coverage：sidecar 下载的 PG 二进制依赖 libxml2.so.2。
     timeout-minutes: 35
     permissions:
       contents: read
@@ -710,72 +682,42 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
+          cache-key-prefix: uv-linux-py${{ matrix.python-version }}
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          enable-cache: false
+      # P1-3：sidecar 二进制按源码哈希缓存并在 job 间复用（统一实现见
+      # .github/actions/setup-sidecar-binary）。源码未变时完全跳过 Rust 安装与 cargo 编译
+      # （本 job 此前每 run 约 41.7s：装 Rust 8.2s + 恢复 Cargo 10.6s + 编译 22.9s）。
+      # action 导出 SIDECAR_BINARY_PATH / SIDECAR_SHA256 到 $GITHUB_ENV，下方测试步骤的
+      # 消费方式与替换前完全一致。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
-      - name: Cache uv build cache
+      # P1-3 进阶：缓存 sidecar 解压出的内置 PG 二进制目录并注入 EMBEDDED_PG_INSTALL_DIR
+      # （tests/integration/conftest.py 的 real_embedded_pg 已支持该环境变量），免去每 run
+      # 重复下载/解压 PostgreSQL 归档。未命中时目录为空，行为与改动前完全一致（sidecar 自行
+      # 下载解压）；命中的目录仍由 sidecar 的 .setup-complete 标记 + 关键工具 sha256 校验兜底，
+      # 版本或内容不一致会自动重做 setup，不会使用可疑二进制。
+      - name: Prepare embedded PG install dir
+        shell: bash
+        run: mkdir -p /tmp/embedded-pg-install
+
+      - name: Cache embedded PG binaries (EMBEDDED_PG_INSTALL_DIR)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: /tmp/uv-cache
-          key: uv-linux-py${{ matrix.python-version }}-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-linux-py${{ matrix.python-version }}-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-
-      - name: Install Rust toolchain (1.97.1, for agent embedded-integration sidecar)
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
-
-      - name: Cache Cargo registry & target (agent embedded-integration)
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: ci-checks-agent-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 同 embedded-tests：只允许 main 保存，避免 PR 各存一份 target 副本挤占 10 GB 预算
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary (agent embedded_real integration coverage)
-        shell: bash
-        env:
-          # build script 通过 GitHub API 下载 PostgreSQL binaries 清单，传 token 提升限流
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/qtrading-pg-sidecar"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary built: $ABSOLUTE_PATH (sha256: $HASH)"
+          path: /tmp/embedded-pg-install
+          key: embedded-pg-install-${{ runner.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml', 'sidecars/qtrading-pg-sidecar/Cargo.lock') }}
 
       - name: Run agent embedded integration tests (serial, sidecar)
         timeout-minutes: 25
         env:
           SIDECAR_BINARY_PATH: ${{ env.SIDECAR_BINARY_PATH }}
           SIDECAR_SHA256: ${{ env.SIDECAR_SHA256 }}
+          # 复用上方缓存的 PG 二进制目录（P1-3）；未命中时为空目录，行为同改动前。
+          EMBEDDED_PG_INSTALL_DIR: /tmp/embedded-pg-install
           # 覆盖率片段：与单测/集成片段由 ci-coverage 合并，阈值判定只在 ci-coverage 执行。
           COVERAGE_FILE: cov/embedded.data
         run: |
@@ -800,7 +742,7 @@ jobs:
         with:
           name: test-reports-embedded-${{ runner.os }}-${{ matrix.python-version }}
           path: junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload coverage fragment
         if: always()
@@ -863,6 +805,15 @@ jobs:
           while IFS= read -r f; do
             mv "$f" "fragments/.coverage.$(basename "$f" .data)"
           done < <(find fragments -type f -name '*.data')
+          # 分片完整性断言：unit 4 分片 + integration + embedded 共 6 份片段必须齐全。
+          # 缺任一份即 fail-closed（exit 2），否则残缺数据会被 combine 成「高覆盖率」静默放行。
+          EXPECTED_FRAGMENTS="unit-0 unit-1 unit-2 unit-3 integration embedded"
+          for name in $EXPECTED_FRAGMENTS; do
+            if [ ! -f "fragments/.coverage.$name" ]; then
+              echo "::error::缺少覆盖率片段 fragments/.coverage.$name（预期: $EXPECTED_FRAGMENTS）"
+              exit 2
+            fi
+          done
           coverage combine fragments
           coverage xml
           coverage json
@@ -881,8 +832,12 @@ jobs:
         run: python scripts/check_per_file_coverage.py --report
 
       - name: Check diff coverage
+        # 仅 PR / merge_group 有「本分支相对 base」的差异；push main / schedule 上
+        # HEAD 与 base 相同，运行只会空跑一次 git fetch + 0 行 diff。
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         run: |
-          BASE="${{ github.event.pull_request.base.ref }}"
+          BASE="${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}"
+          BASE="${BASE#refs/heads/}"
           BASE="${BASE:-main}"
           # 禁止浅取：checkout 已 fetch-depth: 0，`--depth=1` 会让 origin/$BASE 失去祖先，
           # `git merge-base` 不可算，check_diff_coverage.py 将以 fail-closed exit 2。
@@ -906,7 +861,7 @@ jobs:
           path: |
             coverage.xml
             coverage.json
-          retention-days: 14
+          retention-days: 7
 
   # 覆盖率棘轮基线守卫：常驻 job，不随 Changes 分类跳过。
   # 只改 coverage-baseline.json 的 PR 会被 `Changes` 判为非代码类，ci-coverage 整 job 跳过；
@@ -1135,6 +1090,10 @@ jobs:
     # screener_to_backtest 23s、navigation 18s、task_center 13s、smoke 8s、home_flow 8s，
     # 总计 402s；原单腿 627s 是 PR 关键路径上的最长分支）。scenarios 组不可再拆：
     # r01_dialog_height 依赖同组 test_news_risk 播下的 news_risk_success 种子池。
+    # test_agent_research_journey.py 全用通用 e2e_page（read-only 池），从 scenarios
+    # 移入 core-b（同为 read-only 池，置末位以免面板残态影响同组用例）：既复用该腿
+    # 已启动的池（省去 scenarios 中单独拉起 read-only 池的 session setup），又给
+    # 9.21m 的 scenarios 腿减负（P0-4）。
     strategy:
       fail-fast: false
       matrix:
@@ -1152,6 +1111,7 @@ jobs:
               tests/e2e/test_home_flow.py
               tests/e2e/test_navigation.py
               tests/e2e/test_screener_to_backtest.py
+              tests/e2e/test_agent_research_journey.py
           - group: settings
             paths: >-
               tests/e2e/test_settings_flow.py
@@ -1167,7 +1127,6 @@ jobs:
               tests/e2e/test_news_risk.py
               tests/e2e/test_r01_dialog_height.py
               tests/e2e/test_sidecar_real_smoke.py
-              tests/e2e/test_agent_research_journey.py
     # 拆分前单 job 串行耗时 >45 分钟（run 30183636080 在 45 分钟 timeout 被取消）；
     # 2026-10-31 run 41202057746 实测 5 腿 pytest 用时 93~279s，已按此把
     # test_production_mount.py 从 scenarios 移入 onboarding 以平衡尾部；
@@ -1180,48 +1139,21 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      # 复用共享 composite（P2-4）：禁用 setup-uv 自带缓存（其 post-job 会对
+      # D:\a\_temp\setup-uv-cache 执行 `uv cache prune --ci --force`，与显式 UV_CACHE_DIR 缓存
+      # 冲突），改由 action 内 actions/cache 显式缓存 D:\tmp\uv-cache（命中后复用房级 wheel）。
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          # 禁用 setup-uv 自带缓存：其 post-job 会对 D:\a\_temp\setup-uv-cache 执行
-          # `uv cache prune --ci --force`，与下方 actions/cache 管理的 UV_CACHE_DIR 重复，
-          # 且缓存目录被清理时 post-job 会报 "Cache path ... does not exist on disk"。
-          # 改由下方 "Cache uv build cache" 显式缓存 UV_CACHE_DIR（D: 盘），
-          # 命中后 llama-cpp-python 等 cp314 源码构建产物直接复用，免去每次重新构建。
-          enable-cache: false
-
-      - name: Cache uv build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: D:\tmp\uv-cache
-          key: uv-windows-py314-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-windows-py314-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-          # Pre-install flet-web to prevent the Flet runtime from auto-installing it at app startup.
-          # Without this, 4 xdist workers concurrently pip install flet-web to the same
-          # site-packages, triggering Windows file lock errors (WinError 32 / Permission denied)
-          # and causing workers to crash in setup phase (root cause of run 29655213301).
-          uv pip install --system flet-web==1.1.4
-          # playwright 已随 requirements-optional.txt 由上面的 uv 安装；此处只需补 pytest-playwright，
-          # 走 uv 缓存，避免每腿再用裸 pip 重复解析/下载 playwright。固定版本保证 5 腿一致；
-          # 迁入 pyproject 会触发 requirements 全量重锁（索引漂移），单独 PR 处理。
-          uv pip install --system pytest-playwright==0.8.0
+          cache-key-prefix: uv-windows-py314
+          # extras 逐行按 `uv pip install --system <line>` 执行（与抽取前逐行等价）：
+          # - flet-web：防止 Flet 启动时并发 pip install 触发 Windows 文件锁（run 29655213301）；
+          # - pytest-playwright：playwright 已随 requirements-optional.txt 安装，此处补 runner，
+          #   固定版本保证 5 腿一致（迁入 pyproject 会触发全量重锁，单独 PR 处理）。
+          extras: |
+            flet-web==1.1.4
+            pytest-playwright==0.8.0
 
       - name: Get Playwright Version
         shell: bash
@@ -1246,77 +1178,17 @@ jobs:
       # Phase 2 方案 B（spec.md §3 不变量 1）：E2E Tests (Windows) 改用 embedded 模式，
       # 与生产代码默认值一致。构建真实 sidecar binary，让 Flet 子进程启动 sidecar +
       # 真实 PG 16，替代原有的外置 PostgreSQL service。
-      # 参考 embedded-tests job 的 sidecar 构建步骤（行 675-705）。
-      # sidecar 产物缓存（按 sidecar 源码哈希取键）：源码未变时直接复用 main 已构建的二进制，
-      # 省掉每腿 ~1 分钟的 cargo 重建。注意 Swatinem/rust-cache 的 target 缓存无法省这一步——
-      # checkout 会重写源文件 mtime，cargo 指纹判定失效后仍全量重编译（实测 run 41140196653
+      # sidecar 产物按源码哈希缓存（统一实现见 .github/actions/setup-sidecar-binary，本 job
+      # 是 P1-3 统一化前已验证该链路的原型）：源码未变时直接复用 main 已构建的二进制，
+      # 5 腿均跳过 Rust 安装与 cargo 重建。注意 Swatinem/rust-cache 的 target 缓存无法省这一步——
+      # checkout 重写源文件 mtime 后 cargo 指纹判定失效，仍会全量重编译（实测 run 41140196653
       # 的 Build sidecar binary 每腿 0.77~1.12 分钟，5 腿共约 5 分钟挂在 PR 关键路径上）。
       # 只缓存二进制本体（数十 MB），不缓存 target 目录；仅 main 保存，避免 PR/tag 各存一份
-      # 挤占 10 GB 缓存预算（与上方 rust-cache 的 save-if 治理策略一致）。缓存命中的二进制内嵌
-      # build.rs 采集的 SIDECAR_BUILD_TIME / SIDECAR_GIT_SHA 仅为诊断信息，无测试断言其与 HEAD 一致。
-      - name: Restore sidecar binary (source-hash cache)
-        id: cache-sidecar
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe
-          key: sidecar-bin-${{ runner.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/Cargo.toml', 'sidecars/qtrading-pg-sidecar/Cargo.lock', 'sidecars/qtrading-pg-sidecar/build.rs', 'sidecars/qtrading-pg-sidecar/src/**', 'sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}-rust1.97.1
-
-      - name: Install Rust toolchain (1.97.1)
-        if: steps.cache-sidecar.outputs.cache-hit != 'true'
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
-
-      - name: Cache Cargo registry & target
-        if: steps.cache-sidecar.outputs.cache-hit != 'true'
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: e2e-tests-windows-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 缓存预算治理：仅 main 保存 cargo 缓存。仓库缓存上限 10 GB，非 main 引用
-          # （PR/tag）各存一份 ~673 MB 的 target 目录副本，超限后按 LRU 挤掉 main 的条目，
-          # 导致下次运行冷构建。非 main 运行仍可经默认分支回退读取 main 的缓存。
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary from source
-        if: steps.cache-sidecar.outputs.cache-hit != 'true'
-        shell: bash
-        env:
-          # postgresql_embedded build script 通过 GitHub API 下载 PostgreSQL binaries 清单，
-          # 未认证请求 60 次/小时/IP，传入 GITHUB_TOKEN 提升至 5000 次/小时（对齐 embedded-tests job）
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/qtrading-pg-sidecar.exe"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-
-      # 只落盘缓存、不改变后续步骤的执行路径；若其它腿已占用同一键则 actions/cache 仅告警不失败。
-      - name: Save sidecar binary (main only)
-        if: steps.cache-sidecar.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe
-          key: ${{ steps.cache-sidecar.outputs.cache-primary-key }}
-
-      # 缓存命中与现场构建共用同一导出逻辑，避免两条路径的 env 计算漂移。
-      - name: Export sidecar path & sha256
-        shell: bash
-        run: |
-          BINARY_PATH="sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH (cache restore and build both failed)"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          # 计算 sha256 供 ensure_sidecar_sha256_file 写入 .sha256 文件（覆盖真实校验路径）
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary ready: $ABSOLUTE_PATH (sha256: $HASH)"
+      # 挤占 10 GB 缓存预算。缓存命中的二进制内嵌 build.rs 采集的 SIDECAR_BUILD_TIME /
+      # SIDECAR_GIT_SHA 仅为诊断信息，无测试断言其与 HEAD 一致。action 导出 SIDECAR_BINARY_PATH /
+      # SIDECAR_SHA256，下方 E2E 步骤的消费方式不变。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
       - name: Run E2E Tests
         env:
@@ -1344,7 +1216,7 @@ jobs:
           python -m pytest ${{ matrix.paths }} \
             -o addopts="" \
             -p no:xdist -p no:randomly \
-            -v --tb=long --junitxml=junit-e2e.xml \
+            -q --tb=long --junitxml=junit-e2e.xml \
             --timeout=600 --timeout-method=thread \
             --durations=30 --durations-min=1.0 \
             -o log_cli=true --log-cli-level=INFO --capture=no
@@ -1368,7 +1240,7 @@ jobs:
             junit-e2e.xml
             e2e-artifacts/
             logs/e2e-flet-app.log
-          retention-days: 14
+          retention-days: 7
 
   ci-checks-windows:
     name: Code Quality & Unit Tests (Windows)
@@ -1380,43 +1252,26 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # 单测分片（P0-3）：Windows 单测原为单 job（实测 667.3s ≈ 11.12m = 22.24 计费分钟），
+        # 与 Linux 复用同一套 UNIT_TEST_SHARD_INDEX / UNIT_TEST_SHARD_COUNT 钩子拆为 2 分片
+        # （tests/unit/conftest.py 的 pytest_ignore_collect），无需新增脚本。
+        shard: [0, 1]
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      # 复用共享 composite（P2-4）：保留禁用 setup-uv 自带缓存（其 post-job prune 与磁盘清理
+      # 步骤冲突，曾报 "Cache path ... does not exist on disk"）；由 action 内 actions/cache
+      # 显式缓存 D:\tmp\uv-cache，复用 llama-cpp-python/litellm 构建产物。
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          # 同 e2e-tests-windows：保留禁用 setup-uv 自带缓存（其 post-job prune 与磁盘清理
-          # 步骤冲突，曾报 "Cache path ... does not exist on disk"）；改用下方 actions/cache
-          # 显式缓存 UV_CACHE_DIR（D: 盘），复用 llama-cpp-python/litellm 构建产物。
-          enable-cache: false
-
-      - name: Cache uv build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: D:\tmp\uv-cache
-          key: uv-windows-py314-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-windows-py314-
-
-      - name: Install dependencies
-        shell: bash
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
+          cache-key-prefix: uv-windows-py314
 
       - name: Free disk space
         shell: pwsh
@@ -1448,13 +1303,6 @@ jobs:
           Write-Host "=== Disk space after cleanup ==="
           Get-PSDrive -Name C, D -ErrorAction SilentlyContinue | Format-Table Name, @{L='Used(GB)';E={[math]::Round($_.Used/1GB,2)}}, @{L='Free(GB)';E={[math]::Round($_.Free/1GB,2)}}
 
-      - name: Cache pytest
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: .pytest_cache
-          key: pytest-${{ runner.os }}-${{ hashFiles('tests/**/*.py') }}
-          restore-keys: pytest-${{ runner.os }}-
-
       - name: Run Unit Tests
         env:
           STRICT_SCHEMA_GATE: "1"
@@ -1463,6 +1311,10 @@ jobs:
           TEMP: D:\tmp
           TMP: D:\tmp
           TMPDIR: D:\tmp
+          # 分片选择由 tests/unit/conftest.py 的 pytest_ignore_collect 读取；两个变量必须同时
+          # 设置，否则钩子显式报错（避免静默退化为每个分片都跑全量、门禁看似并行实则重复）。
+          UNIT_TEST_SHARD_INDEX: ${{ matrix.shard }}
+          UNIT_TEST_SHARD_COUNT: "2"
         # Windows 单测实际运行时间：main 分支最近成功 run #1004（2026-07-25）821s（13 分 41 秒），
         # main 分支 run #999（2026-07-25 04:48）已实际触发 15 分钟 timeout（909s，failure），
         # PR #291 触发的 Windows 单测运行 911s（15 分 11 秒）同样触发 timeout。
@@ -1478,9 +1330,14 @@ jobs:
         shell: bash
         run: |
           mkdir -p D:/tmp
-          python -m pytest tests/unit/ -v --tb=short \
+          # -m "not docs_pure"：纯文档用例（tests/docs 及 tests/unit 旧入口转发）由 Required Check
+          # 「Docs Consistency Check」全量执行；此处排除，消除每次 PR 的重复全仓文档扫描（P0-3）。
+          # junit 文件名含 shard：两个分片并行写同名文件会互相覆盖（同 Linux ci-checks）。
+          # -q 而非 -v（P2-3）：完整用例清单由 --junitxml 工件承载，失败定位仍由 --tb=short 保证。
+          python -m pytest tests/unit/ -q --tb=short \
+            -m "not docs_pure" \
             --deselect tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset \
-            --junitxml=junit-unit.xml
+            --junitxml=junit-unit-${{ matrix.shard }}.xml
 
       - name: Validate installer smoke test scripts syntax (Phase 5)
         shell: pwsh
@@ -1525,11 +1382,12 @@ jobs:
         if: always() && steps.sanitize_test_reports_windows.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: test-reports-${{ runner.os }}
+          # 名称含 shard：upload-artifact 不允许同一 run 内重名工件（2 个分片并行上传）。
+          name: test-reports-${{ runner.os }}-${{ matrix.shard }}
           # Windows 侧不再生成 coverage.xml/json（覆盖率由 Linux ci-checks 产出），此处只传 junit。
           path: |
             junit-*.xml
-          retention-days: 14
+          retention-days: 7
 
   embedded-tests:
     name: Embedded PG Tests (${{ matrix.os }})
@@ -1555,109 +1413,60 @@ jobs:
           # 升级 bundled PG 后需复测本约束。
           - os: linux
             runner: ubuntu-24.04
-            binary_name: qtrading-pg-sidecar
             uv_cache_dir: /tmp/uv-cache
+            # sidecar 解压出的 PG 二进制目录（P1-3 进阶）；Windows 腿留空 → conftest 回退临时目录。
+            embedded_pg_install_dir: /tmp/embedded-pg-install
           - os: windows
             runner: windows-latest
-            binary_name: qtrading-pg-sidecar.exe
             uv_cache_dir: D:\tmp\uv-cache
+            embedded_pg_install_dir: ''
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      # 复用共享 composite（P2-4）：OS 维度缓存键/路径由 matrix 提供（uv-<os>-py314，
+      # Linux /tmp/uv-cache、Windows D:\tmp\uv-cache），键按 OS 区分避免跨平台产物污染。
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
+          cache-key-prefix: uv-${{ matrix.os }}-py314
+          uv-cache-dir: ${{ matrix.uv_cache_dir }}
+          # flet-web 预装防止 Flet 运行时在无 venv 的系统 Python 上并发自装（Linux 腿
+          # Embedded PG Tests 曾因此失败，run 30110045876）；与 e2e-tests 同一修复。
+          extras: flet-web==1.1.4
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          # 禁用 setup-uv 自带缓存：其 cache 依赖 glob 默认绑定 uv.lock（本项目无该文件），
-          # 实测命中后 Install dependencies 仍需 5.5~9.0 分钟；改由下方 actions/cache
-          # 以 requirements 哈希为键显式缓存 UV_CACHE_DIR（对齐全仓已验证方案）。
-          enable-cache: false
+      # P1-3：sidecar 二进制按源码哈希缓存并跨 job 复用（统一实现见
+      # .github/actions/setup-sidecar-binary）。未命中才安装 Rust + cargo 编译；本 job
+      # （Linux + Windows 两条腿）此前每 run 合计约 174 计费秒重复编译同一份未变动的 Rust
+      # sidecar。action 导出 SIDECAR_BINARY_PATH / SIDECAR_SHA256，后续步骤消费方式不变。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
-      - name: Cache uv build cache (Windows)
-        if: matrix.os == 'windows'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: D:\tmp\uv-cache
-          key: uv-windows-py314-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-windows-py314-
+      # P1-3 进阶（仅 Linux 腿）：缓存 sidecar 解压出的内置 PG 二进制目录并注入
+      # EMBEDDED_PG_INSTALL_DIR（tests/integration/conftest.py 的 real_embedded_pg 已支持），
+      # 免去每 run 重复下载/解压 PostgreSQL 归档。未命中时目录为空，行为与改动前完全一致；
+      # 命中的目录仍由 sidecar 的 .setup-complete 标记 + 关键工具 sha256 校验兜底。
+      - name: Prepare embedded PG install dir (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: mkdir -p /tmp/embedded-pg-install
 
-      # Linux 侧同源缓存：此前仅 Windows 分支做了显式缓存，linux 腿每次重下 ~300 MB wheel
-      # （实测 run 41034285982 的 Install dependencies 3m23s）。键按 OS 区分，避免跨平台
-      # wheel 与构建产物互相污染。
-      - name: Cache uv build cache (Linux)
+      - name: Cache embedded PG binaries (Linux, EMBEDDED_PG_INSTALL_DIR)
         if: matrix.os == 'linux'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
-          path: /tmp/uv-cache
-          key: uv-linux-py314-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-linux-py314-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-          # Pre-install flet-web to prevent the Flet runtime from auto-installing it at app startup.
-          # Without this, E2E tests on Linux fail because Flet tries to pip install flet-web
-          # at runtime into a system Python without a venv, causing:
-          #   "error: No virtual environment found; run `uv venv` to create an environment"
-          # and "OSError: [Errno 2] No such file or directory: '.../flet_web/web/flutter.js.map'"
-          # (root cause of Embedded PG Tests (linux) failure in run 30110045876).
-          # Same fix as the e2e-tests job (see line 322-326).
-          uv pip install --system flet-web==1.1.4
-
-      - name: Install Rust toolchain (1.97.1)
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
-
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: embedded-tests-${{ matrix.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 同 e2e-tests-windows：只允许 main 保存，避免 PR 引用各存一份 target 副本挤占 10 GB 预算
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary from source
-        shell: bash
-        env:
-          # postgresql_embedded build script 通过 GitHub API 下载 PostgreSQL binaries 清单，
-          # 未认证请求 60 次/小时/IP，传入 GITHUB_TOKEN 提升至 5000 次/小时（对齐 sidecar.yml）
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/${{ matrix.binary_name }}"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          # 计算 sha256 供 ensure_sidecar_sha256_file 写入 .sha256 文件（覆盖真实校验路径）
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary built: $ABSOLUTE_PATH (sha256: $HASH)"
+          path: /tmp/embedded-pg-install
+          key: embedded-pg-install-${{ runner.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml', 'sidecars/qtrading-pg-sidecar/Cargo.lock') }}
 
       - name: Run integration tests (serial, -n 1 avoids sidecar concurrency)
         env:
           QTRADING_DATABASE_MODE: embedded
           SIDECAR_BINARY_PATH: ${{ env.SIDECAR_BINARY_PATH }}
           SIDECAR_SHA256: ${{ env.SIDECAR_SHA256 }}
+          # 空串（Windows 腿）→ conftest 回退到临时目录，与改动前一致。
+          EMBEDDED_PG_INSTALL_DIR: ${{ matrix.embedded_pg_install_dir }}
         shell: bash
         run: |
           python -m pytest \
@@ -1665,7 +1474,7 @@ jobs:
             tests/integration/test_embedded_pg_migration_regression.py \
             tests/integration/test_embedded_pg_dao_rw.py \
             tests/integration/test_embedded_pg_bootstrap.py \
-            -v --tb=short -n 1 -p no:randomly --timeout=600 --timeout-method=thread
+            -q --tb=short -n 1 -p no:randomly --timeout=600 --timeout-method=thread
 
       - name: Get Playwright Version (Linux only, for E2E)
         if: matrix.os == 'linux'
@@ -1706,7 +1515,7 @@ jobs:
           python -m pytest \
             -o addopts="" -p no:xdist -p no:randomly \
             tests/e2e/test_onboarding_embedded_real.py \
-            -v --tb=short --timeout=600 --timeout-method=thread
+            -q --tb=short --timeout=600 --timeout-method=thread
 
       - name: Run E2E smoke subset (Linux only, review07 G16)
         # review07 G16 平台盲区补充：Linux PR 此前仅跑 1 个 E2E 文件，44 个用例主路径
@@ -1731,7 +1540,7 @@ jobs:
             tests/e2e/test_home_flow.py::test_home_view_loads \
             tests/e2e/test_screener_anchor_smoke.py::test_screener_anchor_dom_present \
             tests/e2e/test_screener_anchor_smoke.py::test_screener_anchor_click_strategy_dropdown_opens \
-            -v --tb=short --timeout=600 --timeout-method=thread
+            -q --tb=short --timeout=600 --timeout-method=thread
 
       # R9: 上传前脱敏可能含 DB 连接串（含密码）的文本工件。D18-R03 修复此 job
       # 此前直传日志的缺口；matrix 同时含 ubuntu/windows，故用两平台均可用的 bash
@@ -1813,30 +1622,19 @@ jobs:
             exit 1
           fi
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      # 复用共享 composite（P2-4）：本 job 无需 uv 缓存（enable-cache: false，与抽取前一致，
+      # 同 e2e-tests-windows 禁用 setup-uv 自带缓存以避免 post-job 报错）。
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          # 同 e2e-tests-windows：禁用 uv 本地缓存避免 post-job 报错
-          enable-cache: false
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-          # Pre-install flet-web 防止 Flet 启动时并发 pip install 触发 Windows 文件锁
-          uv pip install --system flet-web==1.1.4
-          uv pip install --system pytest-playwright==0.8.0
+          cache-key-prefix: uv-windows-py314
+          uv-cache-dir: D:\tmp\uv-cache
+          enable-cache: 'false'
+          # Pre-install flet-web 防止 Flet 启动时并发 pip install 触发 Windows 文件锁。
+          extras: |
+            flet-web==1.1.4
+            pytest-playwright==0.8.0
 
       - name: Free disk space
         shell: pwsh
@@ -2003,7 +1801,7 @@ jobs:
           # -n 1: 串行运行避免 PostgreSQL 连接竞争（同 e2e-tests-windows 策略）
           python -m pytest ${{ matrix.test_targets }} \
             --run-windows-skip \
-            -n 1 -v --tb=long --junitxml=junit-skip-revalidation-${{ matrix.group }}.xml
+            -n 1 -q --tb=long --junitxml=junit-skip-revalidation-${{ matrix.group }}.xml
 
       # R9: 上传前脱敏所有文本工件（日志/junit/e2e-artifacts 文本）；目录递归由脚本
       # 处理，e2e-artifacts 内的 PNG/zip 等二进制按扩展名白名单跳过。
@@ -2024,7 +1822,7 @@ jobs:
             junit-skip-revalidation-${{ matrix.group }}.xml
             e2e-artifacts/
             logs/e2e-flet-app.log
-          retention-days: 30
+          retention-days: 7
 
   e2e-sidecar-real-smoke:
     # P3-E2E-Sidecar-Ready-Path: 真实 sidecar smoke E2E，验证 ready → migration → 主界面渲染路径。
@@ -2037,40 +1835,32 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    env:
+      # uv 构建缓存重定向到 D:（Windows 上 146GB，避免占用 C:），与 embedded-tests /
+      # e2e-tests-windows 同口径；键形与主 CI Windows 腿一致，跨 job / workflow 共用条目。
+      UV_CACHE_DIR: D:\tmp\uv-cache
 
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
 
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      # 复用共享 composite（P2-4）：显式缓存 D:\tmp\uv-cache，避免每次发版冷装。
+      - name: Setup Python + dependencies
+        uses: ./.github/actions/setup-python-uv
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          enable-cache: false
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-          uv pip install --system flet-web==1.1.4
-          uv pip install --system pytest-playwright==0.8.0
+          cache-key-prefix: uv-windows-py314
+          extras: |
+            flet-web==1.1.4
+            pytest-playwright==0.8.0
 
       - name: Free disk space
         shell: pwsh
         run: |
           Write-Host "=== Disk space before cleanup ==="
           Get-PSDrive -Name C, D -ErrorAction SilentlyContinue | Format-Table Name, @{L='Used(GB)';E={[math]::Round($_.Used/1GB,2)}}, @{L='Free(GB)';E={[math]::Round($_.Free/1GB,2)}}
-          uv cache clean
+          # 不执行 `uv cache clean`（P1-4）：uv 缓存已重定向到 D:\tmp\uv-cache 并由 actions/cache
+          # 管理，清空会让每次发版都冷装，并使 job 末尾的缓存保存动作写入空目录。
           pip cache purge 2>$null
           Remove-Item -Path "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item -Path "C:\Windows\Temp\*" -Recurse -Force -ErrorAction SilentlyContinue
@@ -2098,36 +1888,11 @@ jobs:
         if: steps.cache-playwright-smoke.outputs.cache-hit != 'true'
         run: playwright install chromium
 
-      - name: Install Rust toolchain (1.97.1)
-        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
-        with:
-          toolchain: 1.97.1
-
-      - name: Cache Cargo registry & target
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
-        with:
-          workspaces: sidecars/qtrading-pg-sidecar
-          key: e2e-sidecar-real-smoke-${{ hashFiles('sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}
-          # 同 e2e-tests-windows：只允许 main 保存（该 job 仅发版 tag 触发，避免每次发版新增副本）
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Build sidecar binary
-        shell: bash
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          cd sidecars/qtrading-pg-sidecar
-          cargo build --release
-          BINARY_PATH="target/release/qtrading-pg-sidecar.exe"
-          if [ ! -f "$BINARY_PATH" ]; then
-            echo "ERROR: sidecar binary not found at $BINARY_PATH after cargo build"
-            exit 1
-          fi
-          ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
-          echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> $GITHUB_ENV
-          HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
-          echo "SIDECAR_SHA256=$HASH" >> $GITHUB_ENV
-          echo "Sidecar binary built: $ABSOLUTE_PATH (sha256: $HASH)"
+      # P1-3：复用按源码哈希缓存的 sidecar 二进制（统一实现见
+      # .github/actions/setup-sidecar-binary）；本 job 仅在 release tag 触发，正常情况下直接
+      # 命中 main 已保存的条目，免去每次发版冷编（冷路径行为不变：未命中才装 Rust + 编译）。
+      - name: Setup sidecar binary (source-hash cache)
+        uses: ./.github/actions/setup-sidecar-binary
 
       - name: Run E2E sidecar real smoke test
         env:
@@ -2143,7 +1908,7 @@ jobs:
         run: |
           mkdir -p D:/tmp
           python -m pytest tests/e2e/test_sidecar_real_smoke.py \
-            -v --tb=long --timeout=600 --timeout-method=thread \
+            -q --tb=long --timeout=600 --timeout-method=thread \
             --junitxml=junit-sidecar-smoke.xml
 
       - name: Collect sidecar logs
@@ -2181,13 +1946,16 @@ jobs:
             e2e-artifacts/
             logs/e2e-flet-app.log
             sidecar-logs/
-          retention-days: 30
+          retention-days: 7
           if-no-files-found: ignore
 
   requirements-drift:
     name: Detect requirements drift
     needs: changes
-    runs-on: windows-latest
+    # 平台：ubuntu-latest（1× 计费）。`uv pip compile --universal` 做的是跨平台通用解析，
+    # 输出与 runner 平台无关（检视实测：同一解析命令在 Linux 上 3 份文件合计约 1.1 秒），
+    # 此前跑在 2× 计费的 windows-latest 上纯属浪费（P1-4）。
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
@@ -2214,12 +1982,15 @@ jobs:
           uv pip compile --universal --no-emit-index-url pyproject.toml -o requirements.txt
           uv pip compile --universal --no-emit-index-url --extra dev pyproject.toml -o requirements-dev.txt
           uv pip compile --universal --no-emit-index-url --extra optional pyproject.toml -o requirements-optional.txt
+          # 第四份锁定文件（docs 工具链组）：`.pre-commit-config.yaml` 的 pip-compile-docs 已守护，
+          # 本 job 此前漏检，会让 requirements-docs.txt 静默偏离 pyproject（P1-4）。
+          uv pip compile --group docs --universal --no-emit-index-url -o requirements-docs.txt
 
       - name: Check for drift
         id: check-drift
         shell: bash
         run: |
-          if git diff --exit-code requirements.txt requirements-dev.txt requirements-optional.txt; then
+          if git diff --exit-code requirements.txt requirements-dev.txt requirements-optional.txt requirements-docs.txt; then
             echo "drift=false" >> "$GITHUB_OUTPUT"
             echo "No requirements drift detected."
           else
@@ -2237,7 +2008,8 @@ jobs:
     # Dependabot 与 fork 守卫作为纵深防御保留（在 main-only 条件下不可达）；PR 的 GITHUB_TOKEN
     # 只读且 fork/Dependabot 不注入 PAT_FOR_CI，本 job 在 PR 场景没有任何写权限。
     if: needs.requirements-drift.outputs.drift == 'true' && github.actor != 'dependabot[bot]' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: windows-latest
+    # 平台同 requirements-drift：`--universal` 解析与 runner 平台无关，ubuntu-latest 为 1× 计费（P1-4）。
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
       contents: write
@@ -2255,7 +2027,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.14'
-          cache: 'pip'
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -2266,6 +2037,8 @@ jobs:
           uv pip compile --universal --no-emit-index-url pyproject.toml -o requirements.txt
           uv pip compile --universal --no-emit-index-url --extra dev pyproject.toml -o requirements-dev.txt
           uv pip compile --universal --no-emit-index-url --extra optional pyproject.toml -o requirements-optional.txt
+          # 与 requirements-drift 检测口径一致：docs 组也纳入写回（P1-4）。
+          uv pip compile --group docs --universal --no-emit-index-url -o requirements-docs.txt
 
       - name: Create PR for requirements update
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8.1.3
@@ -2297,7 +2070,7 @@ jobs:
             - [x] chore：依赖升级、配置调整、清理死代码
 
             ## 📝 详细变更清单
-            - 依赖：`requirements.txt`、`requirements-dev.txt`、`requirements-optional.txt`，由 `uv pip compile --universal --no-emit-index-url` 重新生成
+            - 依赖：`requirements.txt`、`requirements-dev.txt`、`requirements-optional.txt`、`requirements-docs.txt`，由 `uv pip compile --universal --no-emit-index-url` 重新生成（docs 组经 `--group docs`）
             - 产品代码 / 测试 / 数据库 / 文档：无
 
             ## 🧪 测试覆盖（按适用范围勾选，不要求全部勾选）
@@ -2548,11 +2321,6 @@ jobs:
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
           python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -3679,136 +3447,6 @@ jobs:
             }
           }
 
-
-  # 分片并行（2026-12-06~10 连续 nightly 均在 45 分钟上限被取消，Detect flaky 从未跑完）：
-  # 每轮完整 tests/unit/ 已由 pyproject addopts 的 -n auto 用满 runner 的 4 核，单 job 内
-  # 已无并发余量；改为 5 个并行 job 各跑 2 轮（--run-offset 让报告名全局唯一），仍保留完整
-  # 10 轮。分片报告（run_<n>.json + run_<n>.rc）作为工件上传，由 flaky-detection 汇总 job
-  # 用 --compare 比较；任一分片失败/缺工件时汇总以退出码 2 fail-closed，不冒充「无 flaky」。
-  flaky-detection-shards:
-    name: Flaky Detection Shards (advisory)
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    permissions:
-      contents: read
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # 5 分片 × 2 轮 = 完整 10 轮；run-offset 必须按分片数递增。
-          - shard: 0
-            run-offset: 0
-          - shard: 1
-            run-offset: 2
-          - shard: 2
-            run-offset: 4
-          - shard: 3
-            run-offset: 6
-          - shard: 4
-            run-offset: 8
-    env:
-      UV_CACHE_DIR: /tmp/uv-cache
-
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.14'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          # 与 ci-checks 一致：setup-uv 默认缓存键绑定仓库未跟踪的 uv.lock，每次冷装约 4 分钟；
-          # 分片后每个 job 都要装依赖，故改由 actions/cache 显式缓存 UV_CACHE_DIR。
-          enable-cache: false
-
-      - name: Cache uv build cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
-        with:
-          path: /tmp/uv-cache
-          key: uv-linux-py314-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
-          restore-keys: |
-            uv-linux-py314-
-
-      - name: Install dependencies
-        run: |
-          uv pip install --system -r requirements.txt
-          uv pip install --system -r requirements-optional.txt
-          uv pip install --system -r requirements-dev.txt
-
-      # 污染探测：3 次不同文件顺序的串行重跑（3 次合计约 2 分钟），成本高且 xdist 会掩盖
-      # 问题，故只在整个 nightly 跑一次（shard 0）；放在 detect 之前，避免 detect 以退出码 1
-      # （检出 flaky）时跳过本 step。
-      - name: Pollution probe (order shuffle)
-        if: matrix.shard == 0
-        # 正常约 2 分钟；上限压到 8 分钟，给 shard 0（唯一还串行跑探测的腿）留出确定余量。
-        timeout-minutes: 8
-        # pyproject addopts 带 --timeout=300（per-test 上限），而本 step 内含 3 次串行重跑，
-        # 合计可能超过 300s，故显式关闭 per-test timeout，由 step 级 timeout-minutes 兜底。
-        run: python -m pytest tests/unit/test_pollution_detection.py -v --tb=short --timeout=0
-
-      - name: Detect flaky tests (advisory)
-        # job 级 continue-on-error 只改 job 结论、不改变 step 顺序；用 always()
-        # 确保污染探测失败时仍产出 flaky 信号。
-        if: always()
-        run: >-
-          python scripts/detect_flaky.py --runs 2 --run-offset ${{ matrix.run-offset }}
-          --workdir flaky-runs --deselect
-          tests/unit/test_pollution_detection.py::test_no_cross_test_pollution_in_core_subset
-
-      - name: Upload shard reports
-        # 除取消外都上传：退出码 1 表示「检出 flaky」，同样是有效结果，必须让汇总 job 拿到
-        # 报告才能列出 flaky；退出码 2（无效轮次）时缺失的 run 文件由汇总 fail-closed 处理。
-        # if-no-files-found 默认 warn：无文件时汇总仍按缺报告退出 2，不会冒充「无 flaky」。
-        if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
-        with:
-          name: flaky-runs-${{ matrix.shard }}
-          path: flaky-runs/
-          retention-days: 7
-
-  # 汇总 job：只比较分片报告，不重复跑 pytest（依赖安装已由各分片承担）。
-  flaky-detection:
-    name: Flaky Test Detection (advisory)
-    needs: [flaky-detection-shards]
-    if: always() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    continue-on-error: true
-
-    steps:
-      - name: Checkout Code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
-        with:
-          python-version: '3.14'
-
-      - name: Download shard reports
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
-        with:
-          pattern: flaky-runs-*
-          path: flaky-runs
-          merge-multiple: true
-
-      - name: Compare shard reports (advisory)
-        # 矩阵腿数 × 每腿轮数必须等于 --runs（当前 5 × 2 = 10）；调整分片时两处同步修改，
-        # 不一致会让汇总因缺 run_<n>.json 退出 2（fail-closed，不会误报无 flaky）。
-        run: python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs
-
   # 聚合门禁：main 分支的 required status check（与 docs-ci.yml 的 Docs Consistency Check 并列）。
   # 独立的聚合 job 而非直接 required 各矩阵 job 的原因：
   #   ① 矩阵 job 改名会让 required check 永久停在 Pending（自锁）；
@@ -3817,7 +3455,7 @@ jobs:
   # 本 job 用 needs.*.result 显式校验，只放行明确允许的跳过。
   ci-gate:
     name: CI Gate
-    needs: [changes, lint-fast, lint-fast-313, ci-checks, ci-checks-integration, ci-checks-embedded, ci-coverage, coverage-ratchet-guard, ci-checks-static, ci-checks-db, ci-checks-windows, e2e-tests-windows, embedded-tests, installer-smoke]
+    needs: [changes, lint-fast, lint-fast-313, ci-checks, ci-checks-integration, ci-checks-embedded, ci-coverage, coverage-ratchet-guard, ci-checks-static, golden-snapshot-guard, ci-checks-db, ci-checks-windows, e2e-tests-windows, embedded-tests, installer-smoke]
     # merge_group 一并覆盖：工作流已声明 merge_group 触发，若只在本 job 限定 pull_request，
     # 启用 merge queue 后 merge group commit 上不会产生 CI Gate，required check 将永久 Pending。
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
@@ -3841,6 +3479,7 @@ jobs:
           COVERAGE: ${{ needs.ci-coverage.result }}
           RATCHET: ${{ needs.coverage-ratchet-guard.result }}
           STATIC: ${{ needs.ci-checks-static.result }}
+          GOLDEN: ${{ needs.golden-snapshot-guard.result }}
           DB: ${{ needs.ci-checks-db.result }}
           WINDOWS: ${{ needs.ci-checks-windows.result }}
           E2E: ${{ needs.e2e-tests-windows.result }}
@@ -3883,28 +3522,36 @@ jobs:
             check_required "Coverage Gate (Linux)" "$COVERAGE" true
             check_required "Coverage Ratchet Guard" "$RATCHET" false
             check_required "Code Quality (Linux, static)" "$STATIC" true
+            # 金标准快照门禁按 changes.outputs.code 决定是否执行：非代码类 PR 按设计跳过。
+            check_required "Golden Snapshot Guard (backtest drift)" "$GOLDEN" true
             check_required "DB Migration Checks (Linux)" "$DB" true
             check_required "Code Quality & Unit Tests (Windows)" "$WINDOWS" true
             check_required "E2E Tests (Windows)" "$E2E" true
             check_required "Embedded PG Tests" "$EMBEDDED" true
             check_required "Installer ISCC Smoke Test" "$INSTALLER" true
           else
-            # 代码类 PR：Linux 套件只有在 dependabot 或 fork PR（无 secrets，平台限制）时才允许跳过，
-            # 其余平台必须真实通过。
-            linux_allow_skipped=false
+            # 代码类 PR：依赖 secrets 的 Linux job（postgres service 容器 / CODECOV_TOKEN，含按既有
+            # 策略沿用同一跳过模板的 embedded）只有在 dependabot 或 fork PR（平台不注入 secrets）时
+            # 才允许跳过；不读任何 secret 的 Unit Tests (Linux) 与 Code Quality (Linux, static) 对
+            # 任何 PR 都必须真实通过。
+            secret_allow_skipped=false
             if [ "$ACTOR" = "dependabot[bot]" ] || [ "$IS_FORK" = "true" ]; then
-              linux_allow_skipped=true
+              secret_allow_skipped=true
             fi
-            check_required "Unit Tests (Linux)" "$LINUX" "$linux_allow_skipped"
-            # 拆分后的集成/embedded/覆盖率与 ci-checks 使用同源跳过条件，故同一放行口径。
-            check_required "Integration Tests (Linux)" "$LINUX_INTEGRATION" "$linux_allow_skipped"
-            check_required "Embedded Integration Tests (Linux)" "$LINUX_EMBEDDED" "$linux_allow_skipped"
-            check_required "Coverage Gate (Linux)" "$COVERAGE" "$linux_allow_skipped"
+            check_required "Unit Tests (Linux)" "$LINUX" false
+            # 拆分后的集成 / embedded / 覆盖率与下方 DB 校验共用同一放行口径（依赖 secrets 的 job
+            # 在 fork / Dependabot PR 整体跳过）。
+            check_required "Integration Tests (Linux)" "$LINUX_INTEGRATION" "$secret_allow_skipped"
+            check_required "Embedded Integration Tests (Linux)" "$LINUX_EMBEDDED" "$secret_allow_skipped"
+            check_required "Coverage Gate (Linux)" "$COVERAGE" "$secret_allow_skipped"
             # 棘轮守卫常驻且不受 dependabot / fork 影响（不依赖 secrets），任何 PR 都必须真实通过。
             check_required "Coverage Ratchet Guard" "$RATCHET" false
-            # 静态/DB 各自独立上报：跳过条件与 ci-checks 一致，故同样按 dependabot/fork 放行。
-            check_required "Code Quality (Linux, static)" "$STATIC" "$linux_allow_skipped"
-            check_required "DB Migration Checks (Linux)" "$DB" "$linux_allow_skipped"
+            # 静态门禁同样不依赖 secrets（fork / dependabot PR 也执行），任何 PR 都必须真实通过。
+            check_required "Code Quality (Linux, static)" "$STATIC" false
+            # 金标准快照门禁不依赖 secrets（fork / dependabot PR 同样执行），任何代码类 PR 都必须
+            # 真实通过；其内部路径过滤只在「判定为不相关」时跳过安装与比对，job 结果仍为 success。
+            check_required "Golden Snapshot Guard (backtest drift)" "$GOLDEN" false
+            check_required "DB Migration Checks (Linux)" "$DB" "$secret_allow_skipped"
             check_required "Code Quality & Unit Tests (Windows)" "$WINDOWS" false
             check_required "E2E Tests (Windows)" "$E2E" false
             check_required "Embedded PG Tests" "$EMBEDDED" false

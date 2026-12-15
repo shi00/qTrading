@@ -15,18 +15,17 @@
 
 from __future__ import annotations
 
-import asyncio
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import insert, text
+from sqlalchemy import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncTransaction
 
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentAssetVersion, AgentBodyPayload, AgentSession, AgentSourceLink
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -35,20 +34,8 @@ _ASSET_ID = "src-1"
 _ASSET_VERSION = "1"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> tuple[AsyncEngine, AsyncConnection, AsyncTransaction]:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     engine = create_test_engine(url)
     conn = await engine.connect()
     trans = await conn.begin()
@@ -105,7 +92,7 @@ def _link_values(**overrides: object) -> dict[str, object]:
 class TestBodyPayloadOwnerIdentity:
     @pytest.mark.asyncio
     async def test_consistent_owner_rows_are_accepted(self, real_embedded_pg: ConnectionInfo) -> None:
-        engine, conn, trans = await _setup(real_embedded_pg.url)
+        engine, conn, trans = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await conn.execute(insert(AgentBodyPayload).values(_payload_values()))
             result = await conn.execute(sa.select(sa.func.count()).select_from(AgentBodyPayload))
@@ -117,7 +104,7 @@ class TestBodyPayloadOwnerIdentity:
 
     @pytest.mark.asyncio
     async def test_owner_id_mismatching_fk_column_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        engine, conn, trans = await _setup(real_embedded_pg.url)
+        engine, conn, trans = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             with pytest.raises(IntegrityError, match="ck_agent_body_payload_owner_identity"):
                 await conn.execute(insert(AgentBodyPayload).values(_payload_values(owner_id="src-other")))
@@ -128,7 +115,7 @@ class TestBodyPayloadOwnerIdentity:
 
     @pytest.mark.asyncio
     async def test_owner_version_mismatching_asset_version_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        engine, conn, trans = await _setup(real_embedded_pg.url)
+        engine, conn, trans = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             with pytest.raises(IntegrityError, match="ck_agent_body_payload_owner_identity"):
                 await conn.execute(insert(AgentBodyPayload).values(_payload_values(owner_version="2")))
@@ -141,7 +128,7 @@ class TestBodyPayloadOwnerIdentity:
 class TestSourceLinkDerivedAssetPair:
     @pytest.mark.asyncio
     async def test_single_sided_derived_version_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        engine, conn, trans = await _setup(real_embedded_pg.url)
+        engine, conn, trans = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             with pytest.raises(IntegrityError, match="ck_agent_source_link_derived_asset_pair"):
                 await conn.execute(insert(AgentSourceLink).values(_link_values(derived_asset_version=_ASSET_VERSION)))
@@ -152,7 +139,7 @@ class TestSourceLinkDerivedAssetPair:
 
     @pytest.mark.asyncio
     async def test_paired_derived_asset_is_accepted(self, real_embedded_pg: ConnectionInfo) -> None:
-        engine, conn, trans = await _setup(real_embedded_pg.url)
+        engine, conn, trans = await _setup(dao_embedded_url(real_embedded_pg.url))
         try:
             await conn.execute(
                 insert(AgentSourceLink).values(

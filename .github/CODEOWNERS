@@ -42,6 +42,12 @@ requirements*.in @louis2sin
 .security/ @louis2sin
 .gitleaks.toml @louis2sin
 
+# Quality gates（自洽手改的基线/钩子配置须经 owner 人工评审）
+coverage-baseline.json @louis2sin
+# R20/R21/R24 存量指纹冻结基线：写入/扩增即等于放宽红线门禁，须经 owner 审批
+redlines-baseline.json @louis2sin
+.pre-commit-config.yaml @louis2sin
+
 # Documentation
 CLAUDE.md @louis2sin
 README.md @louis2sin

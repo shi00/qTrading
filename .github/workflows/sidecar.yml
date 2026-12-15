@@ -14,8 +14,12 @@ on:
   workflow_call:
   workflow_dispatch:
   schedule:
-    # 每天凌晨 2:00 UTC（北京时间 10:00）flaky 检测
-    - cron: '0 2 * * *'
+    # 每周一次：周一 03:30 UTC（北京时间周一 11:30）。
+    # 原为每天 02:00 UTC，与主 CI 的 nightly flaky 检测、cuda-wheel-warmup 同刻爆发，
+    # 瞬间打满 20 个并发槽（实测主 CI 的 Windows 单测排队 83.5 秒）；而 sidecar 源码无
+    # 业务代码日变化，四平台（含 10× 计费的 macos runner）× 每日一次是纯冗余。
+    # 改为周频并错开 02:00 UTC 后：macos 定时开销降约 85%，且不再与夜间批处理争抢并发槽。
+    - cron: '30 3 * * 1'
 
 permissions:
   contents: read
@@ -111,6 +115,25 @@ jobs:
       - name: cargo test (process_identity integration, serial)
         run: cargo test --target ${{ matrix.target }} --test process_identity -- --test-threads=1
 
+      # 失败注入场景正本校验（检视 M5-3）：把 docs/governance/failure-injection-scenarios.yml
+      # 与 tests/failure_injection.rs 的真实测试双向核对（未登记测试 / 声明了不存在的测试 /
+      # deferred 缺 rationale 均非零退出）。纯静态文本检查，单平台执行即可，避免四平台重复。
+      - name: Setup Python (failure injection matrix check, Linux only)
+        if: matrix.os == 'linux'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: '3.14'
+
+      - name: Install PyYAML (failure injection matrix check, Linux only)
+        if: matrix.os == 'linux'
+        run: python -m pip install --quiet 'pyyaml>=6'
+
+      - name: Check failure injection scenario matrix
+        # working-directory 为 sidecars/qtrading-pg-sidecar；脚本按自身路径定位仓库根，
+        # 故以 ../../ 前缀引用。正本缺失或场景漂移即非零退出（不吞错、不 continue-on-error）。
+        if: matrix.os == 'linux'
+        run: python ../../scripts/check_failure_injection_coverage.py
+
       - name: Install cargo-llvm-cov (Linux only)
         if: matrix.os == 'linux'
         uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6  # v2.90.16
@@ -134,7 +157,7 @@ jobs:
           # upload-artifact path 相对 GITHUB_WORKSPACE，需补 working-directory 前缀。
           path: sidecars/qtrading-pg-sidecar/lcov.info
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   build-artifacts:
     name: Build release artifact (${{ matrix.os }}/${{ matrix.target }})
@@ -235,7 +258,7 @@ jobs:
             sidecars/qtrading-pg-sidecar/sidecar-manifest-${{ matrix.os }}.json
             sidecars/qtrading-pg-sidecar/sha256sums-${{ matrix.target }}.txt
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 7
 
   audit:
     name: Security audit (cargo audit)

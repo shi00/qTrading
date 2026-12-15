@@ -161,7 +161,9 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: '3.13'
+          # 与全仓运行时矩阵（Python 3.14，见 docs/guides/ci-cd.md「Python 运行时矩阵」）对齐；
+          # 本 job 只跑 stdlib + PyYAML 的元脚本，无版本敏感依赖（P1-4）。
+          python-version: '3.14'
 
       - name: Install PyYAML
         run: python -m pip install --quiet 'pyyaml>=6'

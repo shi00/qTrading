@@ -3,11 +3,14 @@
 验证:
 - parse_diff: git diff 输出解析，提取源码文件新增行号
 - load_coverage: coverage.json 加载，statements = executed ∪ missing；缺测量数组/错型
-  元素/重复/相交/归一化键碰撞/与 summary 矛盾一律 fail-closed
+  元素/重复/相交/归一化键碰撞/与 summary 矛盾一律 fail-closed；分支数组成对校验
 - compute_diff_coverage: 排除非可执行行（空行/注释）、跳过被 omit 文件、路径规范化
-- _is_source_file: 源码目录/文件判定
+- compute_diff_branch_coverage / find_files_without_branch_data: 变更行上的分支弧统计
+- load_coverage_source: 源码范围从 pyproject [tool.coverage.run].source 动态读取
+- _is_source_file: 源码目录/文件判定（含显式 source 条目）
 - 分母为 0 的语义区分：仅非可执行行（合法跳过）vs 可执行变更未被统计（fail-closed）
 - 已记录但 statements 为空（测量数组被清空/截断）且存在可执行变更 → fail-closed
+- --include-branches: 显式要求分支维度（缺分支数据 fail-closed），默认仅 advisory
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 
 pytestmark = [pytest.mark.unit, pytest.mark.meta]
 
@@ -24,16 +28,21 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from check_diff_coverage import (  # noqa: E402 - sys.path 注入后导入
+    FALLBACK_SOURCE_ENTRIES,
     DiffCoverageInputError,
+    _format_branch_arc,
     _is_omitted,
     _is_source_file,
+    compute_diff_branch_coverage,
     compute_diff_coverage,
     find_contradictory_measured_files,
     find_executable_added_lines,
+    find_files_without_branch_data,
     find_unmeasured_files,
     get_diff_added_lines,
     load_coverage,
     load_coverage_omit_patterns,
+    load_coverage_source,
     main,
     parse_diff,
 )
@@ -67,6 +76,60 @@ class TestIsSourceFile:
 
     def test_test_file(self):
         assert _is_source_file("tests/unit/test_foo.py") is False
+
+    def test_new_top_level_package_detected_from_source(self):
+        """新增顶层包只需出现在 [tool.coverage.run].source 即被识别（无硬编码双写）。"""
+        assert _is_source_file("newpkg/mod.py", ("newpkg",)) is True
+
+    def test_py_file_entry_matches_exactly(self):
+        """.py 结尾的 source 条目按精确文件匹配，不吞并同目录其他文件。"""
+        assert _is_source_file("tools/cli.py", ("tools/cli.py",)) is True
+        assert _is_source_file("tools/other.py", ("tools/cli.py",)) is False
+
+    def test_dot_source_covers_all_modules(self):
+        """source = ["."] 表示源码根下全部 .py（仍排除非 py 文件）。"""
+        assert _is_source_file("whatever/mod.py", (".",)) is True
+        assert _is_source_file("whatever/mod.txt", (".",)) is False
+
+
+class TestLoadCoverageSource:
+    """load_coverage_source: 从 pyproject [tool.coverage.run].source 读取源码范围。"""
+
+    def test_reads_and_normalizes_source(self, tmp_path: Path):
+        """目录/模块条目去重归一化（正斜杠、无尾部斜杠）。"""
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text(
+            '[tool.coverage.run]\nsource = ["app", "./data/", "config"]\n',
+            encoding="utf-8",
+        )
+        assert load_coverage_source(pyproject) == ("app", "data", "config")
+
+    def test_string_source_accepted(self, tmp_path: Path):
+        """source 写成裸字符串（TOML 合法形态）时同样可读。"""
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text('[tool.coverage.run]\nsource = "core"\n', encoding="utf-8")
+        assert load_coverage_source(pyproject) == ("core",)
+
+    def test_missing_pyproject_falls_back(self, tmp_path: Path):
+        """pyproject 缺失 → 兜底条目（脚本仍可运行）。"""
+        assert load_coverage_source(tmp_path / "missing.toml") == FALLBACK_SOURCE_ENTRIES
+
+    def test_invalid_toml_falls_back(self, tmp_path: Path):
+        """非法 TOML → 兜底条目，不抛异常。"""
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text("[tool.coverage.run\n", encoding="utf-8")
+        assert load_coverage_source(pyproject) == FALLBACK_SOURCE_ENTRIES
+
+    def test_empty_source_falls_back(self, tmp_path: Path):
+        """source 为空列表 → 兜底条目，避免所有变更行被静默过滤。"""
+        pyproject = tmp_path / "pyproject.toml"
+        pyproject.write_text("[tool.coverage.run]\nsource = []\n", encoding="utf-8")
+        assert load_coverage_source(pyproject) == FALLBACK_SOURCE_ENTRIES
+
+    def test_real_repo_source_matches_pyproject(self):
+        """真实仓库：source 与 pyproject 声明一致，且覆盖 app / config / main / data。"""
+        entries = load_coverage_source(ROOT / "pyproject.toml")
+        assert {"app", "config", "main", "data"} <= set(entries)
 
 
 # ============================================================================
@@ -481,6 +544,135 @@ class TestLoadCoverageValidation:
 
 
 # ============================================================================
+# load_coverage: 分支数组
+# ============================================================================
+
+
+class TestLoadCoverageBranches:
+    """load_coverage: executed_branches / missing_branches 成对、合法、互斥。"""
+
+    def _load(self, tmp_path: Path, files: dict) -> dict[str, dict]:
+        cov_file = tmp_path / "coverage.json"
+        cov_file.write_text(json.dumps({"files": files}), encoding="utf-8")
+        return load_coverage(cov_file)
+
+    def test_branches_parsed_as_arcs(self, tmp_path: Path):
+        """分支数组解析为 (from, to) 集合；-1 表示退出（coverage.py 约定）合法。"""
+        result = self._load(
+            tmp_path,
+            {
+                "app/foo.py": {
+                    "executed_lines": [2, 3],
+                    "missing_lines": [5],
+                    "executed_branches": [[2, 3]],
+                    "missing_branches": [[2, 5], [3, -1]],
+                }
+            },
+        )
+        entry = result["app/foo.py"]
+        assert entry["executed_branches"] == {(2, 3)}
+        assert entry["missing_branches"] == {(2, 5), (3, -1)}
+
+    def test_absent_branch_arrays_are_none(self, tmp_path: Path):
+        """未启用 branch 测量（无分支数组）→ None，与「无分支」的空数组区分。"""
+        result = self._load(tmp_path, {"app/foo.py": {"executed_lines": [1], "missing_lines": []}})
+        assert result["app/foo.py"]["executed_branches"] is None
+        assert result["app/foo.py"]["missing_branches"] is None
+
+    def test_empty_branch_arrays_are_empty_sets(self, tmp_path: Path):
+        """文件无分支时 coverage.py 输出空数组 → 空集合（已测量分支维度）。"""
+        result = self._load(
+            tmp_path,
+            {
+                "app/foo.py": {
+                    "executed_lines": [1],
+                    "missing_lines": [],
+                    "executed_branches": [],
+                    "missing_branches": [],
+                }
+            },
+        )
+        assert result["app/foo.py"]["executed_branches"] == set()
+        assert result["app/foo.py"]["missing_branches"] == set()
+
+    def test_only_executed_branches_raises(self, tmp_path: Path):
+        """只含 executed_branches（缺 missing_branches）→ fail-closed。"""
+        with pytest.raises(DiffCoverageInputError, match="成对"):
+            self._load(
+                tmp_path,
+                {
+                    "app/foo.py": {
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                        "executed_branches": [[1, 2]],
+                    }
+                },
+            )
+
+    @pytest.mark.parametrize("value", [None, {}, "1,2", 3])
+    def test_non_list_branch_array_raises(self, tmp_path: Path, value):
+        """分支数组不是 list → fail-closed。"""
+        with pytest.raises(DiffCoverageInputError, match="必须为数组"):
+            self._load(
+                tmp_path,
+                {
+                    "app/foo.py": {
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                        "executed_branches": value,
+                        "missing_branches": [],
+                    }
+                },
+            )
+
+    @pytest.mark.parametrize("item", [[1], [1, 2, 3], "12", 5, [True, 2], [0, 2], [1, 0], [1, "2"]])
+    def test_invalid_branch_arc_raises(self, tmp_path: Path, item):
+        """非二元数组 / bool / 起始行 0 / 目标行 0 / 错型 → fail-closed。"""
+        with pytest.raises(DiffCoverageInputError, match="跳转|起始行|目标行"):
+            self._load(
+                tmp_path,
+                {
+                    "app/foo.py": {
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                        "executed_branches": [item],
+                        "missing_branches": [],
+                    }
+                },
+            )
+
+    def test_duplicate_branch_raises(self, tmp_path: Path):
+        """同一数组重复跳转 → fail-closed。"""
+        with pytest.raises(DiffCoverageInputError, match="重复跳转"):
+            self._load(
+                tmp_path,
+                {
+                    "app/foo.py": {
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                        "executed_branches": [[1, 2], [1, 2]],
+                        "missing_branches": [],
+                    }
+                },
+            )
+
+    def test_branch_in_both_arrays_raises(self, tmp_path: Path):
+        """同一跳转同时标记执行与缺失（矛盾）→ fail-closed。"""
+        with pytest.raises(DiffCoverageInputError, match="同时出现"):
+            self._load(
+                tmp_path,
+                {
+                    "app/foo.py": {
+                        "executed_lines": [1],
+                        "missing_lines": [],
+                        "executed_branches": [[1, 2]],
+                        "missing_branches": [[1, 2]],
+                    }
+                },
+            )
+
+
+# ============================================================================
 # compute_diff_coverage: diff coverage 计算
 # ============================================================================
 
@@ -613,6 +805,110 @@ class TestComputeDiffCoverage:
         assert covered == 0
         assert total == 0
         assert uncovered == {}
+
+
+# ============================================================================
+# compute_diff_branch_coverage / find_files_without_branch_data
+# ============================================================================
+
+
+class TestComputeDiffBranchCoverage:
+    """compute_diff_branch_coverage: 变更行（分支起始行）上的分支弧统计。"""
+
+    def test_branch_line_partially_covered(self):
+        """变更行 L2 为分支起始行：1 条执行弧 + 1 条缺失弧 → covered=1, total=2。"""
+        coverage = {
+            "app/foo.py": {
+                "executed": {2, 3},
+                "statements": {2, 3, 5},
+                "executed_branches": {(2, 3)},
+                "missing_branches": {(2, 5)},
+            }
+        }
+        covered, total, uncovered = compute_diff_branch_coverage({"app/foo.py": [2]}, coverage)
+        assert (covered, total) == (1, 2)
+        assert uncovered == {"app/foo.py": [(2, 5)]}
+
+    def test_branch_fully_covered(self):
+        """变更行上的弧全部执行 → 无未覆盖分支。"""
+        coverage = {
+            "app/foo.py": {
+                "executed": {2, 3, 5},
+                "statements": {2, 3, 5},
+                "executed_branches": {(2, 3), (2, 5)},
+                "missing_branches": set(),
+            }
+        }
+        covered, total, uncovered = compute_diff_branch_coverage({"app/foo.py": [2]}, coverage)
+        assert (covered, total) == (2, 2)
+        assert uncovered == {}
+
+    def test_arc_from_unchanged_line_ignored(self):
+        """只改了分支体（L3），分支起始行 L2 未变更 → 不计入（差异范围外）。"""
+        coverage = {
+            "app/foo.py": {
+                "executed": {2, 3},
+                "statements": {2, 3, 5},
+                "executed_branches": {(2, 3)},
+                "missing_branches": {(2, 5)},
+            }
+        }
+        assert compute_diff_branch_coverage({"app/foo.py": [3]}, coverage) == (0, 0, {})
+
+    def test_non_statement_change_ignored(self):
+        """变更行不在 statements（空行/注释）→ 不计入分支。"""
+        coverage = {
+            "app/foo.py": {
+                "executed": {1},
+                "statements": {1},
+                "executed_branches": set(),
+                "missing_branches": {(1, 2)},
+            }
+        }
+        assert compute_diff_branch_coverage({"app/foo.py": [9]}, coverage) == (0, 0, {})
+
+    def test_absent_file_ignored(self):
+        """文件不在 coverage 中 → 由 fail-closed 路径负责，这里不统计。"""
+        assert compute_diff_branch_coverage({"app/missing.py": [1]}, {}) == (0, 0, {})
+
+    def test_missing_branch_data_treated_as_no_arcs(self):
+        """分支数组缺失（None）→ 不贡献分支单元（由 find_files_without_branch_data 提示）。"""
+        coverage = {"app/foo.py": {"executed": {1}, "statements": {1}}}
+        assert compute_diff_branch_coverage({"app/foo.py": [1]}, coverage) == (0, 0, {})
+
+    def test_exit_arc_formatted(self):
+        """退出弧（to = -1）打印为 exit，其余打印为目标行号。"""
+        assert _format_branch_arc((3, -1)) == "L3 -> exit"
+        assert _format_branch_arc((42, 48)) == "L42 -> L48"
+
+
+class TestFindFilesWithoutBranchData:
+    """find_files_without_branch_data: 变更行已测量但缺分支数组的文件。"""
+
+    def test_absent_branch_arrays_listed(self):
+        coverage = {"app/foo.py": {"executed": {1}, "statements": {1}}}
+        assert find_files_without_branch_data({"app/foo.py": [1]}, coverage) == ["app/foo.py"]
+
+    def test_empty_branch_arrays_not_listed(self):
+        """空分支数组 = 已测量且文件无分支，不算缺数据。"""
+        coverage = {
+            "app/foo.py": {
+                "executed": {1},
+                "statements": {1},
+                "executed_branches": set(),
+                "missing_branches": set(),
+            }
+        }
+        assert find_files_without_branch_data({"app/foo.py": [1]}, coverage) == []
+
+    def test_non_statement_change_not_listed(self):
+        """变更行不在 statements → 无分支维度诉求，不列入。"""
+        coverage = {"app/foo.py": {"executed": {1}, "statements": {1}}}
+        assert find_files_without_branch_data({"app/foo.py": [9]}, coverage) == []
+
+    def test_absent_file_not_listed(self):
+        """文件不在 coverage 中 → 由 find_unmeasured_files 负责。"""
+        assert find_files_without_branch_data({"app/missing.py": [1]}, {}) == []
 
 
 # ============================================================================
@@ -1342,6 +1638,135 @@ class TestMainRecordedButUnmeasured:
 
 
 # ============================================================================
+# main: --include-branches（行 + 分支联合口径）
+# ============================================================================
+
+
+class TestMainIncludeBranches:
+    """main: 分支维度默认 advisory；--include-branches 才纳入分母与阈值。"""
+
+    def _prepare(self, monkeypatch, tmp_path: Path, coverage_files: dict, diff_lines: dict[str, list[int]]) -> Path:
+        import check_diff_coverage as m
+
+        monkeypatch.setattr(m, "ROOT", tmp_path)
+        monkeypatch.setattr(m, "get_diff_added_lines", lambda base: diff_lines)
+        cov_file = tmp_path / "coverage.json"
+        cov_file.write_text(json.dumps({"files": coverage_files}), encoding="utf-8")
+        return cov_file
+
+    @staticmethod
+    def _branch_entry(executed_branches: list, missing_branches: list) -> dict:
+        return {
+            "executed_lines": [1, 2, 3],
+            "missing_lines": [],
+            "executed_branches": executed_branches,
+            "missing_branches": missing_branches,
+        }
+
+    def test_default_is_advisory_and_exit_0(self, monkeypatch, tmp_path: Path):
+        """默认模式：行 100% 但分支跳转缺失 → 仅 warning，--strict 仍 exit 0。"""
+        cov_file = self._prepare(
+            monkeypatch,
+            tmp_path,
+            {"app/foo.py": self._branch_entry([[1, 2]], [[1, 3]])},
+            {"app/foo.py": [1]},
+        )
+        assert _invoke_main(monkeypatch, "--coverage-file", str(cov_file), "--strict", "--threshold", "80") == 0
+
+    def test_include_branches_moves_denominator_and_fails(self, monkeypatch, tmp_path: Path):
+        """--include-branches：行 100% + 分支 1/2 → 联合 2/3 低于 80 → exit 1。"""
+        cov_file = self._prepare(
+            monkeypatch,
+            tmp_path,
+            {"app/foo.py": self._branch_entry([[1, 2]], [[1, 3]])},
+            {"app/foo.py": [1]},
+        )
+        assert _invoke_main(monkeypatch, "--coverage-file", str(cov_file), "--strict", "--threshold", "80") == 0
+        assert (
+            _invoke_main(
+                monkeypatch,
+                "--coverage-file",
+                str(cov_file),
+                "--strict",
+                "--threshold",
+                "80",
+                "--include-branches",
+            )
+            == 1
+        )
+
+    def test_include_branches_fully_covered_exit_0(self, monkeypatch, tmp_path: Path):
+        """--include-branches 且变更行分支全执行 → exit 0。"""
+        cov_file = self._prepare(
+            monkeypatch,
+            tmp_path,
+            {"app/foo.py": self._branch_entry([[1, 2], [1, 3]], [])},
+            {"app/foo.py": [1]},
+        )
+        assert (
+            _invoke_main(
+                monkeypatch,
+                "--coverage-file",
+                str(cov_file),
+                "--strict",
+                "--threshold",
+                "80",
+                "--include-branches",
+            )
+            == 0
+        )
+
+    def test_include_branches_without_branch_data_returns_2(self, monkeypatch, tmp_path: Path):
+        """--include-branches 但 coverage 无分支数组 → fail-closed exit 2（不得退化为仅行）。"""
+        cov_file = self._prepare(
+            monkeypatch,
+            tmp_path,
+            {"app/foo.py": {"executed_lines": [1], "missing_lines": []}},
+            {"app/foo.py": [1]},
+        )
+        assert (
+            _invoke_main(
+                monkeypatch,
+                "--coverage-file",
+                str(cov_file),
+                "--strict",
+                "--threshold",
+                "80",
+                "--include-branches",
+            )
+            == 2
+        )
+
+    def test_include_branches_empty_arrays_exit_0(self, monkeypatch, tmp_path: Path):
+        """分支数组为空（文件无分支）≠ 缺数据，--include-branches 正常放行。"""
+        cov_file = self._prepare(
+            monkeypatch,
+            tmp_path,
+            {
+                "app/foo.py": {
+                    "executed_lines": [1],
+                    "missing_lines": [],
+                    "executed_branches": [],
+                    "missing_branches": [],
+                }
+            },
+            {"app/foo.py": [1]},
+        )
+        assert (
+            _invoke_main(
+                monkeypatch,
+                "--coverage-file",
+                str(cov_file),
+                "--strict",
+                "--threshold",
+                "80",
+                "--include-branches",
+            )
+            == 0
+        )
+
+
+# ============================================================================
 # CI workflow: diff-coverage 步骤必须保留完整历史
 # ============================================================================
 
@@ -1370,3 +1795,28 @@ class TestCiWorkflowDiffCoverage:
         assert "git fetch --depth=1" not in step, "浅取会破坏 merge-base，导致 diff-coverage fail-closed"
         assert 'git fetch --no-tags origin "$BASE"' in step
         assert "check_diff_coverage.py" in step
+
+    def _diff_coverage_step(self) -> dict:
+        """按 YAML 结构取出 `Check diff coverage` 步骤（验证步骤级 `if` 与命令）。"""
+        workflow = yaml.safe_load(self.WORKFLOW.read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["ci-coverage"]["steps"]
+        matches = [step for step in steps if step.get("name") == "Check diff coverage"]
+        assert len(matches) == 1, "ci-coverage 必须恰有一个 `Check diff coverage` 步骤"
+        return matches[0]
+
+    def test_diff_coverage_only_runs_on_pr_and_merge_group(self) -> None:
+        """事件守卫：push main / schedule 上不运行（无差异，空跑 fetch + 0 行 diff）。"""
+        step = self._diff_coverage_step()
+        guard = step.get("if")
+        assert isinstance(guard, str), "Check diff coverage 必须有步骤级 `if` 事件守卫"
+        assert "github.event_name == 'pull_request'" in guard
+        assert "github.event_name == 'merge_group'" in guard
+        assert "always()" not in guard, "不得用 always() 绕过事件守卫"
+        assert step.get("continue-on-error") is None, "不得以 continue-on-error 放宽门禁"
+
+    def test_diff_coverage_base_resolution_covers_merge_group(self) -> None:
+        """merge_group 无 pull_request.base.ref，须回落到 merge_group.base_ref 并剥离 refs/heads/。"""
+        run = self._diff_coverage_step()["run"]
+        assert "github.event.merge_group.base_ref" in run
+        assert 'BASE="${BASE#refs/heads/}"' in run
+        assert 'BASE="${BASE:-main}"' in run

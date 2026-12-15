@@ -1,0 +1,159 @@
+name: Setup sidecar binary (source-hash cache)
+description: >-
+  跨平台（Linux / Windows）构建或复用 qtrading-pg-sidecar 二进制：先按「sidecar 源码哈希 +
+  runner.os + Rust 版本」恢复缓存；未命中才安装 Rust、恢复 cargo target 缓存并
+  cargo build --release；仅 main 保存缓存。命中与现场构建两条路径都经同一导出步骤产出
+  SIDECAR_BINARY_PATH / SIDECAR_SHA256（写入 $GITHUB_ENV，语义与统一前的内联步骤等价），
+  并同时以 outputs 暴露同一组值。调用方须先 actions/checkout（缓存键依赖源码哈希）。
+  缓存内容损坏（非本平台可执行格式）或实测哈希与缓存内清单不一致时 fail-closed，
+  绝不静默使用可疑二进制。
+
+inputs:
+  rust-toolchain:
+    description: 'Rust 工具链版本；同时构成缓存键的一部分，升级即自动失效重建'
+    required: false
+    default: '1.97.1'
+
+outputs:
+  binary-path:
+    description: 'sidecar 二进制绝对路径（与写入 $GITHUB_ENV 的 SIDECAR_BINARY_PATH 一致）'
+    value: ${{ steps.export.outputs.binary-path }}
+  sha256:
+    description: 'sidecar 二进制 sha256（与写入 $GITHUB_ENV 的 SIDECAR_SHA256 一致）'
+    value: ${{ steps.export.outputs.sha256 }}
+  cache-hit:
+    description: "'true' 表示二进制直接来自源码哈希缓存（跳过 Rust 安装与 cargo 编译）"
+    value: ${{ steps.restore.outputs.cache-hit }}
+
+runs:
+  using: composite
+  steps:
+    # 缓存键含 runner.os（二进制不可跨平台复用）与 rust 工具链版本；hashFiles 覆盖
+    # Cargo.toml / Cargo.lock / build.rs / rust-toolchain.toml / .cargo/config.toml（内嵌
+    # PostgreSQL 归档版本）以及 src/** 全部子目录。任一处源码或构建输入变化即 miss 重建，
+    # 避免脏缓存把旧二进制喂给新源码。
+    # 只缓存二进制本体与校验清单（数十 MB），不缓存 target 目录——target 由下方
+    # Swatinem/rust-cache 单独治理（该缓存无法替代本缓存：checkout 重写源文件 mtime 后
+    # cargo 指纹判定失效，仍会全量重编译）。
+    - name: Restore sidecar binary (source-hash cache)
+      id: restore
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: |
+          sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar
+          sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe
+          sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.cache-manifest
+        key: sidecar-bin-${{ runner.os }}-${{ hashFiles('sidecars/qtrading-pg-sidecar/Cargo.toml', 'sidecars/qtrading-pg-sidecar/Cargo.lock', 'sidecars/qtrading-pg-sidecar/build.rs', 'sidecars/qtrading-pg-sidecar/rust-toolchain.toml', 'sidecars/qtrading-pg-sidecar/src/**', 'sidecars/qtrading-pg-sidecar/.cargo/config.toml') }}-rust${{ inputs.rust-toolchain }}
+
+    - name: Install Rust toolchain
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec  # stable
+      with:
+        toolchain: ${{ inputs.rust-toolchain }}
+
+    - name: Cache Cargo registry & target
+      if: steps.restore.outputs.cache-hit != 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      with:
+        workspaces: sidecars/qtrading-pg-sidecar
+        # 各调用 job 共用同一条目（键不随 job 变化），避免 4 套 target 副本挤占 10 GB 配额。
+        key: setup-sidecar-binary
+        # 缓存预算治理：仅 main 保存 cargo 缓存（非 main 运行仍可回退读取 main 的条目）。
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - name: Build sidecar binary from source
+      if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        # postgresql_embedded build script 通过 GitHub API 下载 PostgreSQL binaries 清单，
+        # 未认证请求 60 次/小时/IP；传 token 提升至 5000 次/小时（github.token 在
+        # composite action 内可用，无需调用方转传 secrets）。
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        cd sidecars/qtrading-pg-sidecar
+        cargo build --release
+        BINARY_NAME="qtrading-pg-sidecar"
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          BINARY_NAME="qtrading-pg-sidecar.exe"
+        fi
+        if [ ! -s "target/release/$BINARY_NAME" ]; then
+          echo "::error::sidecar binary not found at target/release/$BINARY_NAME after cargo build"
+          exit 1
+        fi
+
+    # 命中路径同样经本步骤导出，两条路径的 env 计算/校验口径不会漂移。
+    # 失败即 fail-closed：文件缺失、非本平台可执行格式（Linux ELF / Windows PE）、
+    # 哈希非法或命中时与缓存内清单不一致，都直接退出而非继续使用可疑二进制。
+    - name: Verify and export sidecar path & sha256
+      id: export
+      shell: bash
+      env:
+        CACHE_HIT: ${{ steps.restore.outputs.cache-hit }}
+      run: |
+        set -euo pipefail
+        BIN_DIR="sidecars/qtrading-pg-sidecar/target/release"
+        MANIFEST_PATH="$BIN_DIR/qtrading-pg-sidecar.cache-manifest"
+        BINARY_NAME="qtrading-pg-sidecar"
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          BINARY_NAME="qtrading-pg-sidecar.exe"
+        fi
+        BINARY_PATH="$BIN_DIR/$BINARY_NAME"
+        if [ ! -s "$BINARY_PATH" ]; then
+          echo "::error::sidecar binary not found at $BINARY_PATH (cache restore and build both produced nothing)"
+          exit 1
+        fi
+        if [ "${RUNNER_OS}" = "Windows" ]; then
+          # PE 头为 ASCII "MZ"；用字面量比较，免依赖 od / xxd 等可能缺失的 coreutils。
+          MAGIC=$(head -c 2 "$BINARY_PATH")
+          if [ "$MAGIC" != "MZ" ]; then
+            echo "::error::sidecar binary at $BINARY_PATH is not a PE executable (header is not MZ)"
+            exit 1
+          fi
+        else
+          # ELF 头为 0x7f + "ELF"（bash ANSI-C 引用，比较原始字节）。
+          MAGIC=$(head -c 4 "$BINARY_PATH")
+          if [ "$MAGIC" != $'\x7fELF' ]; then
+            echo "::error::sidecar binary at $BINARY_PATH is not an ELF executable"
+            exit 1
+          fi
+        fi
+        HASH=$(sha256sum "$BINARY_PATH" | awk '{print $1}')
+        if ! printf '%s' "$HASH" | grep -Eq '^[0-9a-f]{64}$'; then
+          echo "::error::unexpected sha256 output for $BINARY_PATH: $HASH"
+          exit 1
+        fi
+        if [ "$CACHE_HIT" = "true" ]; then
+          # 命中路径必须能与缓存内清单对上：清单缺失（旧格式/半写入条目）同样视为不可信。
+          if [ ! -s "$MANIFEST_PATH" ]; then
+            echo "::error::sidecar cache hit without $MANIFEST_PATH; refuse to use unverifiable binary"
+            exit 1
+          fi
+          EXPECTED=$(tr -d ' \r\n' < "$MANIFEST_PATH")
+          if [ "$EXPECTED" != "$HASH" ]; then
+            echo "::error::sidecar cache integrity check failed: manifest=$EXPECTED actual=$HASH"
+            exit 1
+          fi
+          echo "Sidecar binary restored from cache: $BINARY_PATH (sha256: $HASH)"
+        else
+          # 现场构建：写清单供下一次命中的完整性校验（须在 Save 之前，确保清单进缓存）。
+          printf '%s\n' "$HASH" > "$MANIFEST_PATH"
+          echo "Sidecar binary built from source: $BINARY_PATH (sha256: $HASH)"
+        fi
+        ABSOLUTE_PATH="$(pwd)/$BINARY_PATH"
+        echo "SIDECAR_BINARY_PATH=$ABSOLUTE_PATH" >> "$GITHUB_ENV"
+        echo "SIDECAR_SHA256=$HASH" >> "$GITHUB_ENV"
+        echo "binary-path=$ABSOLUTE_PATH" >> "$GITHUB_OUTPUT"
+        echo "sha256=$HASH" >> "$GITHUB_OUTPUT"
+
+    # 只落盘缓存、不改变后续步骤的执行路径；若其它腿已占用同一键则 actions/cache 仅告警不失败。
+    # 仅 main 保存，避免 PR / tag 各存一份挤占 10 GB 缓存预算（与 rust-cache 的 save-if 一致）。
+    - name: Save sidecar binary (main only)
+      if: steps.restore.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: |
+          sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar
+          sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.exe
+          sidecars/qtrading-pg-sidecar/target/release/qtrading-pg-sidecar.cache-manifest
+        key: ${{ steps.restore.outputs.cache-primary-key }}

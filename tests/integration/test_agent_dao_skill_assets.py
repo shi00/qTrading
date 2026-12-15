@@ -8,12 +8,10 @@
 
 from __future__ import annotations
 
-import asyncio
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import delete, text
+from sqlalchemy import delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
@@ -29,27 +27,16 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentAssetVersion, AgentSourceLink
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 USER_SCOPE = "scope-skill"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -94,7 +81,7 @@ def _assignment(
 class TestSkillAssetPersistence:
     @pytest.mark.asyncio
     async def test_register_skill_asset_writes_metadata_and_versions(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         receipt = await dao.register_skill_asset(_registration("demo"))
         assert receipt.replayed is False
         assert receipt.version == 1
@@ -123,7 +110,7 @@ class TestSkillAssetPersistence:
 
     @pytest.mark.asyncio
     async def test_replay_same_skill_version_is_idempotent(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
         replay = await dao.register_skill_asset(_registration("demo"))
         assert replay.replayed is True
@@ -131,7 +118,7 @@ class TestSkillAssetPersistence:
 
     @pytest.mark.asyncio
     async def test_same_version_different_content_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
         with pytest.raises(AgentServiceError) as exc:
             await dao.register_skill_asset(_registration("demo", content_digest=sha256_hex(b"other")))
@@ -140,7 +127,7 @@ class TestSkillAssetPersistence:
 
     @pytest.mark.asyncio
     async def test_list_versions_returns_all_sorted(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo", 2))
         await dao.register_skill_asset(_registration("demo", 1))
         versions = await dao.list_skill_versions(user_scope=USER_SCOPE, skill_id="demo")
@@ -148,7 +135,7 @@ class TestSkillAssetPersistence:
 
     @pytest.mark.asyncio
     async def test_directory_source_registration_has_no_archive_digest(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         request = SkillAssetRegistration(
             user_scope=USER_SCOPE,
             skill_id="demo",
@@ -174,7 +161,7 @@ class TestSkillAssetPersistence:
 
     @pytest.mark.asyncio
     async def test_disabled_skill_is_not_a_usable_dependency(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("base-skill"))
         assert await dao.has_skill(user_scope=USER_SCOPE, skill_id="base-skill") is True
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]  # 测试直接置禁用事实
@@ -189,7 +176,7 @@ class TestSkillAssetPersistence:
 class TestRoleSkillAssignmentPersistence:
     @pytest.mark.asyncio
     async def test_assignment_writes_role_asset_and_reference_edges(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("base-skill"))
         await dao.register_skill_asset(_registration("extra"))
         assignment = _assignment(
@@ -227,7 +214,7 @@ class TestRoleSkillAssignmentPersistence:
 
     @pytest.mark.asyncio
     async def test_replay_same_assignment_is_idempotent(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("base-skill"))
         assignment = _assignment((SkillVersionRef("base-skill", 1),), (SkillVersionRef("base-skill", 1),))
         await dao.save_role_skill_assignment(assignment, user_scope=USER_SCOPE, display_name="角色")
@@ -239,7 +226,7 @@ class TestRoleSkillAssignmentPersistence:
 
     @pytest.mark.asyncio
     async def test_same_role_version_different_content_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("base-skill"))
         await dao.register_skill_asset(_registration("extra"))
         first = _assignment((SkillVersionRef("base-skill", 1),), (SkillVersionRef("base-skill", 1),))
@@ -254,7 +241,7 @@ class TestRoleSkillAssignmentPersistence:
 
     @pytest.mark.asyncio
     async def test_missing_skill_version_rejected_without_role_row(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await dao.save_role_skill_assignment(
                 _assignment((SkillVersionRef("ghost", 1),), (SkillVersionRef("ghost", 1),)),
@@ -267,7 +254,7 @@ class TestRoleSkillAssignmentPersistence:
 
     @pytest.mark.asyncio
     async def test_disabled_skill_version_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("base-skill"))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]  # 测试直接置禁用事实
             await conn.execute(
@@ -285,7 +272,7 @@ class TestRoleSkillAssignmentPersistence:
 
     @pytest.mark.asyncio
     async def test_missing_dependencies_block_role_assignment(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("extra", missing_dependencies=("absent",)))
         with pytest.raises(AgentServiceError) as exc:
             await dao.save_role_skill_assignment(
@@ -297,7 +284,7 @@ class TestRoleSkillAssignmentPersistence:
 
     @pytest.mark.asyncio
     async def test_referenced_skill_version_cannot_be_deleted(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("base-skill"))
         await dao.save_role_skill_assignment(
             _assignment((SkillVersionRef("base-skill", 1),), (SkillVersionRef("base-skill", 1),)),
@@ -321,7 +308,7 @@ class TestRoleSkillAssignmentPersistence:
 class TestSkillAvailabilityLifecycle:
     @pytest.mark.asyncio
     async def test_disable_then_enable_restores_ready(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
 
         assert await dao.set_skill_availability(user_scope=USER_SCOPE, skill_id="demo", version=1, enabled=False) == (
@@ -366,7 +353,7 @@ class TestSkillAvailabilityLifecycle:
 
     @pytest.mark.asyncio
     async def test_disable_referenced_version_is_denied(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
         await dao.save_role_skill_assignment(
             _assignment((SkillVersionRef("demo", 1),), (SkillVersionRef("demo", 1),)),
@@ -384,7 +371,7 @@ class TestSkillAvailabilityLifecycle:
 
     @pytest.mark.asyncio
     async def test_unavailable_version_cannot_be_toggled(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]  # 测试直接置不可用事实
             await conn.execute(
@@ -398,7 +385,7 @@ class TestSkillAvailabilityLifecycle:
 
     @pytest.mark.asyncio
     async def test_stop_source_use_cannot_bypass_reference_protection(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
         await dao.save_role_skill_assignment(
             _assignment((SkillVersionRef("demo", 1),), (SkillVersionRef("demo", 1),)),
@@ -413,14 +400,14 @@ class TestSkillAvailabilityLifecycle:
 
     @pytest.mark.asyncio
     async def test_missing_version_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await dao.set_skill_availability(user_scope=USER_SCOPE, skill_id="ghost", version=1, enabled=False)
         assert exc.value.code is AgentErrorCode.INPUT_INVALID
 
     @pytest.mark.asyncio
     async def test_read_role_skill_assignment_roundtrip(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         assert (
             await dao.read_role_skill_assignment(user_scope=USER_SCOPE, role_id="role-main", role_version="1") is None
         )
@@ -436,7 +423,7 @@ class TestSkillVersionRemoval:
 
     @pytest.mark.asyncio
     async def test_list_skill_version_views_returns_projection(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
         views = await dao.list_skill_version_views(user_scope=USER_SCOPE)
         assert [(view.skill_id, view.version, view.read_state) for view in views] == [("demo", 1, "ready")]
@@ -446,14 +433,14 @@ class TestSkillVersionRemoval:
 
     @pytest.mark.asyncio
     async def test_remove_unreferenced_skill_version_deletes_row(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("demo"))
         await dao.remove_skill_version(user_scope=USER_SCOPE, skill_id="demo", version=1)
         assert await dao.list_skill_version_views(user_scope=USER_SCOPE) == ()
 
     @pytest.mark.asyncio
     async def test_remove_role_referenced_skill_version_is_denied(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await dao.register_skill_asset(_registration("base-skill"))
         await dao.save_role_skill_assignment(
             _assignment((SkillVersionRef("base-skill", 1),), (SkillVersionRef("base-skill", 1),)),
@@ -468,7 +455,7 @@ class TestSkillVersionRemoval:
 
     @pytest.mark.asyncio
     async def test_remove_missing_skill_version_is_input_invalid(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await dao.remove_skill_version(user_scope=USER_SCOPE, skill_id="ghost", version=1)
         assert exc.value.code is AgentErrorCode.INPUT_INVALID

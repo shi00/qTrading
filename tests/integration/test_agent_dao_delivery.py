@@ -9,11 +9,9 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 
 import pytest
-from alembic import command
 from sqlalchemy import insert, text
 
 from core.agent_types import (
@@ -34,7 +32,8 @@ from data.persistence.models import (
     AgentRound,
     AgentSession,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -44,19 +43,8 @@ _TIMESTAMP = "2026-11-15T08:00:00.000000Z"
 _STAGED = "C:\\Users\\admin\\Desktop\\.out.md.abc.staged"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    await asyncio.to_thread(command.upgrade, make_alembic_cfg(url), "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -184,7 +172,7 @@ def _with_staged_identity(manifest: DeliveryManifest) -> DeliveryManifest:
 class TestDeliveryPhaseCas:
     @pytest.mark.asyncio
     async def test_first_save_creates_manifest_and_artifact_identity(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         manifest = _manifest()
         receipt = await dao.save_delivery_phase(
@@ -214,7 +202,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_same_content_replay_is_idempotent(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         manifest = _manifest()
         first = await dao.save_delivery_phase(
@@ -230,7 +218,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_different_content_with_stale_revision_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -244,7 +232,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_illegal_transition_is_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -258,7 +246,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_unknown_is_absorbing(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -279,7 +267,7 @@ class TestDeliveryPhaseCas:
     async def test_unknown_records_staged_identity_for_later_checks(self, real_embedded_pg) -> None:
         """发布后中断只查原交付：unknown 保留暂存路径与句柄身份作为唯一核对依据（I79）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -305,7 +293,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_same_phase_rewrite_with_other_facts_is_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -324,7 +312,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_operation_bound_to_other_delivery_is_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -340,7 +328,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_cross_user_manifest_is_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.save_delivery_phase(
@@ -353,7 +341,7 @@ class TestDeliveryPhaseCas:
 
     @pytest.mark.asyncio
     async def test_missing_operation_is_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await dao.save_delivery_phase(
                 user_scope=USER_SCOPE, operation_id="op-missing", expected_revision=0, manifest=_manifest()
@@ -366,7 +354,7 @@ class TestReadDelivery:
 
     @pytest.mark.asyncio
     async def test_manifest_and_revision_are_returned(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         saved = await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -380,7 +368,7 @@ class TestReadDelivery:
 
     @pytest.mark.asyncio
     async def test_operation_without_delivery_is_initial_state(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
 
         read = await dao.read_delivery(user_scope=USER_SCOPE, operation_id="op-deliver")
@@ -393,7 +381,7 @@ class TestReadDelivery:
     async def test_cleaned_session_without_delivery_reports_initial_state(self, real_embedded_pg) -> None:
         """清理会话里从未交付的 operation 仍报初始态，不得凭空声称「已交付并清理」。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         async with dao.engine.begin() as conn:
             await conn.execute(
@@ -410,7 +398,7 @@ class TestReadDelivery:
     async def test_cleaned_session_reports_manifest_cleaned(self, real_embedded_pg) -> None:
         """会话联合清理后：交付事实已清但不得读成「从未交付」（R21）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -434,7 +422,7 @@ class TestReadDelivery:
     async def test_save_delivery_on_cleaned_session_is_rejected(self, real_embedded_pg) -> None:
         """会话已清理时禁止从零重开交付（§10.5 不复活）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         async with dao.engine.begin() as conn:
             await conn.execute(
@@ -451,7 +439,7 @@ class TestReadDelivery:
 
     @pytest.mark.asyncio
     async def test_missing_operation_is_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.read_delivery(user_scope=USER_SCOPE, operation_id="op-missing")
@@ -459,7 +447,7 @@ class TestReadDelivery:
 
     @pytest.mark.asyncio
     async def test_cross_user_read_is_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()
@@ -470,7 +458,7 @@ class TestReadDelivery:
 
     @pytest.mark.asyncio
     async def test_corrupt_manifest_is_operation_unknown(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         async with dao.engine.begin() as conn:
             await conn.execute(
@@ -486,7 +474,7 @@ class TestReadDelivery:
 
     @pytest.mark.asyncio
     async def test_artifact_identity_mismatch_is_operation_unknown(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_operation(dao)
         await dao.save_delivery_phase(
             user_scope=USER_SCOPE, operation_id="op-deliver", expected_revision=1, manifest=_manifest()

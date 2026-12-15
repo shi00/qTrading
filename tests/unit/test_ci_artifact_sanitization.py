@@ -7,7 +7,8 @@
   即脱敏失败/取消时不得回退上传未脱敏原始工件；
 - 三个 E2E 类 job 不再使用内联 pwsh 正则，统一调用跨平台
   `scripts/sanitize_artifacts.py`；脱敏步骤紧邻 upload 之前；
-- 上传工件的名称与保留策略不得被脱敏改动改变；
+- 上传工件的名称与保留策略不得被脱敏改动改变；保留期须 <= 仓库上限
+  `MAX_ARTIFACT_RETENTION_DAYS`（超出即无效配置并对每次运行刷平台告警）；
 - `scripts/sanitize_artifacts.py` 复用 `DataSanitizer`，支持目录递归与文本扩展名
   白名单：白名单文本就地脱敏、二进制字节完全不变、缺失路径不失败、普通文本不误伤。
 
@@ -25,6 +26,10 @@ pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci_cd.yml"
+WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
+
+# 仓库级 artifact 最大保留策略（天）：超过该值的 retention-days 不会生效，且每次运行刷平台告警。
+MAX_ARTIFACT_RETENTION_DAYS = 10
 
 SANITIZE_STEP_NAME = "Sanitize embedded test artifacts"
 UPLOAD_STEP_NAME = "Upload test reports"
@@ -65,33 +70,33 @@ EXPECTED_SANITIZE_IDS = {
 EXPECTED_UPLOADS = {
     "ci-checks": (
         "test-reports-unit-${{ runner.os }}-${{ matrix.python-version }}-${{ matrix.shard }}",
-        14,
+        7,
         ("junit-*.xml",),
     ),
     "ci-checks-integration": (
         "test-reports-integration-${{ runner.os }}-${{ matrix.python-version }}",
-        14,
+        7,
         ("junit-*.xml",),
     ),
     "ci-checks-embedded": (
         "test-reports-embedded-${{ runner.os }}-${{ matrix.python-version }}",
-        14,
+        7,
         ("junit-*.xml",),
     ),
-    "ci-checks-windows": ("test-reports-${{ runner.os }}", 14, ("junit-*.xml",)),
+    "ci-checks-windows": ("test-reports-${{ runner.os }}-${{ matrix.shard }}", 7, ("junit-*.xml",)),
     "e2e-tests-windows": (
         "test-reports-e2e-windows-${{ matrix.group }}",
-        14,
+        7,
         ("junit-e2e.xml", "e2e-artifacts/", LOG_PATH),
     ),
     "windows-skip-revalidation": (
         "windows-skip-revalidation-${{ matrix.group }}",
-        30,
+        7,
         ("junit-skip-revalidation-${{ matrix.group }}.xml", "e2e-artifacts/", LOG_PATH),
     ),
     "e2e-sidecar-real-smoke": (
         "e2e-sidecar-real-smoke-reports",
-        30,
+        7,
         ("junit-sidecar-smoke.xml", "e2e-artifacts/", LOG_PATH, "sidecar-logs/"),
     ),
 }
@@ -300,6 +305,37 @@ def test_upload_artifact_name_retention_and_paths_unchanged(job_name: str) -> No
     assert upload["retention-days"] == expected_retention
     actual_paths = [line.strip() for line in str(upload["path"]).splitlines() if line.strip()]
     assert actual_paths == list(expected_paths)
+
+
+def _iter_artifact_upload_steps() -> list[tuple[Path, str, dict]]:
+    """遍历全部 workflow 的 upload-artifact 步骤，返回 (workflow 文件, job 名, 步骤)。"""
+    uploads: list[tuple[Path, str, dict]] = []
+    for workflow_path in sorted(WORKFLOWS_DIR.glob("*.yml")) + sorted(WORKFLOWS_DIR.glob("*.yaml")):
+        workflow = yaml.safe_load(workflow_path.read_text(encoding="utf-8")) or {}
+        for job_name, job in (workflow.get("jobs") or {}).items():
+            for step in (job or {}).get("steps") or []:
+                if str(step.get("uses", "")).startswith("actions/upload-artifact"):
+                    uploads.append((workflow_path, job_name, step))
+    return uploads
+
+
+def test_all_artifact_retention_within_repo_limit() -> None:
+    """fail-closed：超出仓库上限的 retention-days 属无效配置并刷平台告警。"""
+    uploads = _iter_artifact_upload_steps()
+    assert uploads, "未发现任何 upload-artifact 步骤，契约测试失去对象（路径或解析口径已变）"
+
+    violations = []
+    for workflow_path, job_name, step in uploads:
+        retention = (step.get("with") or {}).get("retention-days")
+        if retention is None:
+            continue
+        label = f"{workflow_path.name}::{job_name}::{step.get('name', '<unnamed>')}"
+        if not isinstance(retention, int) or isinstance(retention, bool):
+            violations.append(f"{label} 的 retention-days 必须是整数字面量，实际 {retention!r}")
+        elif retention > MAX_ARTIFACT_RETENTION_DAYS:
+            violations.append(f"{label} 的 retention-days={retention} 超过仓库上限 {MAX_ARTIFACT_RETENTION_DAYS}")
+
+    assert not violations, "artifact 保留期超限（平台告警且配置无效）: " + "; ".join(violations)
 
 
 def test_main_recursively_sanitizes_whitelisted_text_only(tmp_path: Path) -> None:

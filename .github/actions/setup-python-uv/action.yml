@@ -1,0 +1,114 @@
+name: Setup Python + uv dependencies (shared cache)
+description: >-
+  统一封装 Linux / Windows 的「安装 Python → 安装 uv（禁用自带缓存）→ 以 requirements 哈希
+  显式缓存 UV_CACHE_DIR → uv pip install --system 安装依赖」样板，消除 ci_cd.yml 中 12+ 处
+  重复的 35 行样板（检视 `reviews/CICID-reviews.md` §3 P2-4）。语义与抽取前逐 job 等价：
+  同样的 Python 版本、同样的依赖集合、同样的缓存键形（`<prefix>-hash(requirements*)`）与
+  同样的缓存路径（Linux `/tmp/uv-cache`，Windows `D:\tmp\uv-cache`）。缓存键不含 ref：
+  requirements 未变时 main 与各 PR 共用同一条目。新 job 必须复用本 action，禁止再复制样板
+  （fail-closed 契约见 tests/unit/test_ci_composite_setup.py）。调用方须先 actions/checkout
+  （hashFiles 依赖工作区中的 requirements*.txt）。
+
+inputs:
+  python-version:
+    description: 'Python 版本（必填），如 3.13 / 3.14；调用方可直接传 matrix 表达式求值后的版本字符串'
+    required: true
+  requirements:
+    description: '逗号分隔的 requirements 文件列表，逐个执行 `uv pip install --system -r <file>`'
+    required: false
+    default: 'requirements.txt,requirements-optional.txt,requirements-dev.txt'
+  extras:
+    description: >-
+      额外安装行（换行分隔）；每行按 `uv pip install --system <line>` 执行，用于 pyright /
+      flet-web / pytest-playwright 等 requirements 之外的单包或带参数安装（与抽取前逐行等价）。
+    required: false
+    default: ''
+  cache-key-prefix:
+    description: >-
+      uv 缓存键前缀（如 `uv-linux-py3.14` / `uv-windows-py314`）；最终键为
+      `<prefix>-hash(requirements*)`，restore-keys 为 `<prefix>-`。须与抽取前逐 job 一致，
+      否则缓存永久失效（语义等价性要求）。
+    required: true
+  uv-cache-dir:
+    description: >-
+      UV_CACHE_DIR 路径；留空则按 runner.os 取默认（Linux `/tmp/uv-cache`，Windows
+      `D:\tmp\uv-cache`，与各 job 抽取前取值一致）。
+    required: false
+    default: ''
+  enable-cache:
+    description: "'true' 时以 actions/cache 显式缓存 UV_CACHE_DIR；'false' 时只安装不缓存"
+    required: false
+    default: 'true'
+
+runs:
+  using: composite
+  steps:
+    # 先解析缓存目录并写入 GITHUB_ENV，使后续步骤（含本 action 之外的 job 后续步骤）都读到
+    # 同一个 UV_CACHE_DIR；actions/cache 的 path 经步骤 output 传入，避免 ${{ env.* }} 在
+    # composite 内的求值时序歧义。
+    - name: Resolve UV_CACHE_DIR
+      id: uv-cache
+      shell: bash
+      env:
+        INPUT_CACHE_DIR: ${{ inputs.uv-cache-dir }}
+      run: |
+        set -euo pipefail
+        CACHE_DIR="$INPUT_CACHE_DIR"
+        if [ -z "$CACHE_DIR" ]; then
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            CACHE_DIR='D:\tmp\uv-cache'
+          else
+            CACHE_DIR='/tmp/uv-cache'
+          fi
+        fi
+        echo "dir=$CACHE_DIR" >> "$GITHUB_OUTPUT"
+        echo "UV_CACHE_DIR=$CACHE_DIR" >> "$GITHUB_ENV"
+
+    - name: Setup Python ${{ inputs.python-version }}
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install uv
+      uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      with:
+        # 禁用 setup-uv 自带缓存：其键绑定 uv.lock，本仓库以 requirements*.txt 为准且未跟踪
+        # uv.lock；改由下方 actions/cache 以 requirements 哈希显式缓存 UV_CACHE_DIR（与抽取前
+        # 逐 job 等价）。Windows 侧其 post-job prune 还会与磁盘清理步骤冲突，同样必须禁用。
+        enable-cache: false
+
+    - name: Cache uv build cache
+      if: inputs.enable-cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+      with:
+        path: ${{ steps.uv-cache.outputs.dir }}
+        # 键不含 ref：requirements 未变时 main 与各 PR 共用同一条目（同键写入去重，不产生每 PR
+        # 副本）；变更 requirements 的 PR 会额外存一份，由 cache-prune.yml 按「非 main 且 3 天
+        # 未访问」清理，10 GB 预算口径见 docs/guides/ci-cd.md「缓存治理」。
+        key: ${{ inputs.cache-key-prefix }}-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
+        restore-keys: |
+          ${{ inputs.cache-key-prefix }}-
+
+    - name: Install dependencies
+      shell: bash
+      env:
+        REQ_LIST: ${{ inputs.requirements }}
+        EXTRA_LIST: ${{ inputs.extras }}
+      run: |
+        set -euo pipefail
+        # requirements：逗号分隔，逐个安装（顺序与抽取前逐行 `uv pip install -r` 一致）。
+        IFS=',' read -ra REQS <<< "$REQ_LIST"
+        for req in "${REQS[@]}"; do
+          req_trimmed="$(printf '%s' "$req" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+          [ -z "$req_trimmed" ] && continue
+          uv pip install --system -r "$req_trimmed"
+        done
+        # extras：换行分隔，每行一条 `uv pip install --system <line>`（与抽取前逐行等价）。
+        if [ -n "${EXTRA_LIST//[[:space:]]/}" ]; then
+          while IFS= read -r line; do
+            line_trimmed="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+            [ -z "$line_trimmed" ] && continue
+            # 需要按空格拆出 options（如 --only-binary llama-cpp-python）：故意不加引号。
+            uv pip install --system $line_trimmed
+          done <<< "$EXTRA_LIST"
+        fi

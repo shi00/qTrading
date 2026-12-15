@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "provenance": "CI junit 实测（run 49249497964 的 test-reports-Windows/junit-unit.xml，逐用例 time 按模块汇总，合计 2218.3s）；单位：秒。P0-3 重构的两个元测试文件按重构后成本重估，见 revised_after_p0_3。新增/轻量文件不进表，按默认权重 1.0 走 blake2b 兜底。",
+  "revised_after_p0_3": {
+    "test_redline_checks.py": "443.0 → ~320（3 次全仓 main() 收拢为 1 次 module 夹具；其余为 247 条用例的固定 setup 成本）",
+    "test_docs_consistency.py": "449.3 → ~2（转发用例带 docs_pure，单元 job 以 -m \"not docs_pure\" 排除，仅剩 4 条应用契约用例）"
+  },
+  "weights": {
+    "test_redline_checks.py": 320.0,
+    "test_agent_attachment_worker.py": 139.2,
+    "test_ai_service.py": 88.3,
+    "scripts/test_check_e2e_anchors.py": 79.1,
+    "strategies/test_available_data_consistency.py": 69.8,
+    "test_ai_mixin.py": 43.0,
+    "test_ci_meta_contract.py": 35.5,
+    "test_financial_sync.py": 29.8,
+    "test_ai_service_prompt_dump_retention.py": 20.4,
+    "test_i18n_keys_completeness.py": 20.0,
+    "services/test_scenario_executor.py": 19.4,
+    "ui/test_accessibility_contract.py": 17.9,
+    "test_bootstrap.py": 17.6,
+    "test_ai_service_context_budget.py": 17.2,
+    "test_scheduler_service.py": 16.5,
+    "test_news_subscription_service.py": 16.0,
+    "services/ai_service/test_litellm_runtime_smoke.py": 14.4,
+    "test_ci_artifact_sanitization.py": 14.0,
+    "ui/test_optional_agent_dependency_import.py": 12.3,
+    "test_oversold_prompt_alignment.py": 12.3,
+    "test_local_model_manager.py": 11.8,
+    "ui/test_settings_widgets.py": 11.4,
+    "ui/test_viewport_usage_guard.py": 9.3,
+    "test_main_firstframe_min_imports.py": 8.7,
+    "ui/test_screener_view_runtime.py": 8.7,
+    "test_agent_delivery_windows.py": 8.4,
+    "test_historical_sync.py": 8.3,
+    "test_no_class_attr_asyncio_primitives.py": 8.2,
+    "utils/test_config_handler.py": 5.6,
+    "test_docs_consistency.py": 2.0
+  }
+}

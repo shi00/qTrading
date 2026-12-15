@@ -33,7 +33,6 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
-from alembic import command
 from sqlalchemy import delete, func, insert, select, text
 
 from core.agent_types import (
@@ -61,7 +60,8 @@ from data.persistence.models import (
     AgentRound,
     AgentSession,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -72,20 +72,8 @@ OTHER_SCOPE = "other-user"
 _UNSET: object = object()
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -360,7 +348,7 @@ def _q(**overrides: object) -> HistoryQuery:
 
 class TestScopeScanning:
     async def test_all_saved_scans_user_domain(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_session(dao, "s-b")
         await _seed_message(dao, "s-a", "a1", body_text="会话A消息")
@@ -387,14 +375,14 @@ class TestScopeScanning:
         assert page.next_cursor is None
 
     async def test_user_scope_isolation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_message(dao, "s-a", "a1", body_text="会话A消息")
         page = await dao.search_history(_q(), user_scope=OTHER_SCOPE)
         assert page.hits == ()
 
     async def test_current_session_limits_scope(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_session(dao, "s-b")
         await _seed_message(dao, "s-a", "a1", body_text="A1")
@@ -403,13 +391,13 @@ class TestScopeScanning:
         assert [hit.message_id for hit in page.hits] == ["m-a1"]
 
     async def test_current_session_missing_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await dao.search_history(_q(scope="current_session", session_id="no-such"), user_scope=USER_SCOPE)
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_current_child_limits_and_rejects_mismatch(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-root", "s-a")
         await _seed_execution(dao, "exec-leaf", "s-a", node_id="leaf", parent_execution_id="exec-root")
@@ -436,7 +424,7 @@ class TestScopeScanning:
 
 class TestFilters:
     async def test_query_text_like_placeholder(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_message(dao, "s-a", "hit1", body_text="包含回撤关键词的消息")
         await _seed_message(dao, "s-a", "miss1", body_text="无关消息")
@@ -447,7 +435,7 @@ class TestFilters:
         assert empty.next_cursor is None
 
     async def test_message_role_filter_applies_to_messages_only(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -470,7 +458,7 @@ class TestFilters:
         comparison_lane；成果 execution_id 为 NOT NULL 也不得在 main 下消失。
         """
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-root", "s-a", node_id="root")
         await _seed_execution(dao, "exec-leaf", "s-a", node_id="leaf", parent_execution_id="exec-root")
@@ -507,7 +495,7 @@ class TestFilters:
     async def test_role_identity_filters_messages_only_artifacts_stay_visible(self, real_embedded_pg) -> None:
         """检视 D17：成果无权威「产生时角色」，不得静默排空（literal(False) 已移除）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-root", "s-a", node_id="root")
         await _seed_execution(dao, "exec-leaf", "s-a", node_id="leaf", parent_execution_id="exec-root")
@@ -544,7 +532,7 @@ class TestFilters:
         assert [hit.artifact_id for hit in page_child.hits if hit.hit_kind == "artifact"] == ["art-leaf"]
 
     async def test_round_selection_exact(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a", number=1)
@@ -560,7 +548,7 @@ class TestFilters:
         assert [hit.message_id for hit in page.hits] == ["m-r1"]
 
     async def test_agent_filter_execution_agent(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a", node_id="root")
         await _seed_execution(dao, "exec-b", "s-a", node_id="leaf", parent_execution_id="exec-a")
@@ -580,7 +568,7 @@ class TestFilters:
         assert [hit.message_id for hit in page.hits] == ["m-ma"]
 
     async def test_date_window_on_time_basis_column(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_message(dao, "s-a", "d1", body_text="六月", occurred_at="2026-06-01T12:00:00.000000Z")
         await _seed_message(dao, "s-a", "d2", body_text="七月", occurred_at="2026-07-01T12:00:00.000000Z")
@@ -604,7 +592,7 @@ class TestFilters:
         只命中消息；created 口径的 06-02 窗口不得误纳该会话（其创建日不是 06-02）。
         """
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a", created_at=datetime(2026, 6, 1, 15, 0, 0, tzinfo=UTC))
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -671,7 +659,7 @@ class TestExactTargetAttribution:
     """
 
     async def test_exact_round_cross_session_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_session(dao, "s-b")
         await _seed_execution(dao, "exec-b", "s-b")
@@ -691,7 +679,7 @@ class TestExactTargetAttribution:
     async def test_exact_round_of_other_execution_rejected(self, real_embedded_pg) -> None:
         """轮次属于同会话的另一执行：组合不合法，不得静默空页。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_execution(dao, "exec-l", "s-a", node_id="leaf", parent_execution_id="exec-a")
@@ -710,7 +698,7 @@ class TestExactTargetAttribution:
     async def test_exact_round_all_saved_allows_any_session(self, real_embedded_pg) -> None:
         """all_saved 无会话约束：其他会话的合法精确目标仍可检索（不误拒）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_session(dao, "s-b")
         await _seed_execution(dao, "exec-b", "s-b")
@@ -725,7 +713,7 @@ class TestExactTargetAttribution:
     async def test_exact_round_valid_without_hits_returns_empty_page(self, real_embedded_pg) -> None:
         """归属合法的目标无命中才是空页（不把空结果与错配混为一谈）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -743,7 +731,7 @@ class TestExactTargetAttribution:
     async def test_exact_round_archived_session_still_searchable(self, real_embedded_pg) -> None:
         """归档只影响目录视图，不改变历史归属；精确目标仍按身份检索。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a", archived=True)
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -761,7 +749,7 @@ class TestExactTargetAttribution:
     async def test_exact_round_cursor_continuation_unchanged(self, real_embedded_pg) -> None:
         """精确目标的游标续读语义不变（同查询翻页仍可用）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -783,7 +771,7 @@ class TestExactTargetAttribution:
         assert page2.hits[0].message_id != page1.hits[0].message_id
 
     async def test_agent_filter_cross_session_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_session(dao, "s-b")
         await _seed_execution(dao, "exec-b", "s-b")
@@ -802,7 +790,7 @@ class TestExactTargetAttribution:
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_agent_filter_round_of_other_execution_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_execution(dao, "exec-b", "s-a")
@@ -823,7 +811,7 @@ class TestExactTargetAttribution:
     async def test_agent_filter_conflicts_with_exact_round_rejected(self, real_embedded_pg) -> None:
         """两个显式精确目标指向不同执行：交集必空，须拒绝而非空页。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_execution(dao, "exec-b", "s-a")
@@ -844,7 +832,7 @@ class TestExactTargetAttribution:
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_agent_filter_conflicts_with_child_target_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-root", "s-a")
         await _seed_execution(dao, "exec-leaf", "s-a", node_id="leaf", parent_execution_id="exec-root")
@@ -869,7 +857,7 @@ class TestDateBoundsAndStateFilter:
     async def test_date_from_only_applies_lower_bound(self, real_embedded_pg) -> None:
         """单边 date_from 仍须生效（检视 M-2：单侧 None 不丢弃过滤）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_message(dao, "s-a", "early", body_text="六月", occurred_at="2026-06-01T12:00:00.000000Z")
         await _seed_message(dao, "s-a", "late", body_text="七月", occurred_at="2026-07-01T12:00:00.000000Z")
@@ -882,7 +870,7 @@ class TestDateBoundsAndStateFilter:
     async def test_date_to_only_applies_upper_bound(self, real_embedded_pg) -> None:
         """单边 date_to 仍须生效：含当天（to+1d 半开上界）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_message(dao, "s-a", "early", body_text="六月", occurred_at="2026-06-01T12:00:00.000000Z")
         await _seed_message(dao, "s-a", "late", body_text="七月", occurred_at="2026-07-01T12:00:00.000000Z")
@@ -895,7 +883,7 @@ class TestDateBoundsAndStateFilter:
     async def test_invalid_date_value_rejected_not_bare_error(self, real_embedded_pg) -> None:
         """正则语法冻结不核取值：2026-13-40 过语法但 strptime 失败 → INPUT_INVALID（检视 m-1）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         with pytest.raises(AgentServiceError) as exc:
             await dao.search_history(
@@ -906,7 +894,7 @@ class TestDateBoundsAndStateFilter:
     async def test_invalid_cursor_date_value_rejected_not_bare_error(self, real_embedded_pg) -> None:
         """历史游标非法日期取值 → INPUT_INVALID（裸 ValueError 不得逃逸，检视 m-1）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         bad_cursor = (
             f"h:{'a' * 64}:9999-99-99T12:00:00.000000Z:9999-99-99T12:00:00.000000Z:message:anchor:0:0123456789abcdef"
@@ -920,7 +908,7 @@ class TestDateBoundsAndStateFilter:
     async def test_state_filter_limits_to_execution_display_state(self, real_embedded_pg) -> None:
         """state_filter 作用于 execution.display_state（零覆盖锚：检视复核点）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_execution(dao, "exec-b", "s-a")
@@ -946,7 +934,7 @@ class TestDateBoundsAndStateFilter:
 
 class TestPagingAndFingerprint:
     async def test_newest_first_cursor_continuation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         for index in range(1, 4):
             await _seed_message(
@@ -972,7 +960,7 @@ class TestPagingAndFingerprint:
         assert page2.fixed_upper_bound == page1.fixed_upper_bound
 
     async def test_oldest_first_cursor_continuation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         for index in range(1, 4):
             await _seed_message(
@@ -996,7 +984,7 @@ class TestPagingAndFingerprint:
         assert [hit.message_id for hit in page2.hits] == ["m-o3"]
 
     async def test_fingerprint_changes_with_watermark(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         page1 = await dao.search_history(_q(scope="current_session", session_id="s-a"), user_scope=USER_SCOPE)
         await _seed_message(dao, "s-a", "f1", body_text="新消息")
@@ -1004,7 +992,7 @@ class TestPagingAndFingerprint:
         assert page1.revision_fingerprint != page2.revision_fingerprint
 
     async def test_cursor_reuse_conflict_when_target_removed(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -1029,7 +1017,7 @@ class TestPagingAndFingerprint:
         assert _code_of(exc) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_summary_text_truncated_not_full_body(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         long_body = "长" * 500
         await _seed_message(dao, "s-a", "long1", body_text=long_body)
@@ -1052,7 +1040,7 @@ class TestFullOrderKeysetPaging:
         await _seed_round(dao, "round-a", "exec-a")
 
     async def test_multi_version_same_moment_pages_cover_all_versions(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await self._seed_exec_tree(dao)
         same_moment = datetime(2026, 6, 2, 8, 0, 0, tzinfo=UTC)
         for version in (1, 2, 3):
@@ -1081,7 +1069,7 @@ class TestFullOrderKeysetPaging:
         assert seen == [("art-multi", 3), ("art-multi", 2), ("art-multi", 1)]
 
     async def test_message_and_artifact_same_moment_stable_full_order(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await self._seed_exec_tree(dao)
         await _seed_message(
             dao,
@@ -1120,7 +1108,7 @@ class TestFullOrderKeysetPaging:
         assert second.next_cursor is None
 
     async def test_artifact_anchor_must_match_version(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await self._seed_exec_tree(dao)
         same_moment = datetime(2026, 6, 2, 8, 0, 0, tzinfo=UTC)
         for version in (1, 2):
@@ -1156,12 +1144,12 @@ class TestCursorQueryBinding:
         return cursor_value, page1.query_digest
 
     async def test_cursor_carries_query_digest(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         cursor_value, query_digest = await self._paged_cursor(dao)
         assert parse_history_cursor(cursor_value)[0] == query_digest
 
     async def test_changed_filter_with_same_cursor_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         cursor_value, _ = await self._paged_cursor(dao)
         variants: dict[str, dict[str, object]] = {
             "round_selection": {
@@ -1181,7 +1169,7 @@ class TestCursorQueryBinding:
             assert _code_of(exc) == AgentErrorCode.REVISION_CONFLICT, label
 
     async def test_changed_scope_with_same_cursor_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         for index in range(1, 3):
             await _seed_message(dao, "s-a", f"y{index}", body_text=f"消息{index}")
@@ -1200,7 +1188,7 @@ class TestCursorUpperBoundAndLiveness:
     窗口外追加不阻断续翻（V01 活性）。"""
 
     async def test_cursor_inherits_fixed_upper_bound(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         for index in range(1, 4):
             await _seed_message(
@@ -1233,7 +1221,7 @@ class TestCursorUpperBoundAndLiveness:
         assert page2.next_cursor is None
 
     async def test_rewritten_upper_bound_cursor_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         for index in range(1, 4):
             await _seed_message(
@@ -1257,7 +1245,7 @@ class TestCursorUpperBoundAndLiveness:
         assert _code_of(exc) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_member_change_within_window_invalidates_and_restart_recovers(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         for index in range(1, 4):
             await _seed_message(
@@ -1288,7 +1276,7 @@ class TestCursorUpperBoundAndLiveness:
         assert fresh.next_cursor is None
 
     async def test_deleted_hit_within_window_invalidates(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         for index in range(1, 4):
             await _seed_message(
@@ -1312,7 +1300,7 @@ class TestCursorUpperBoundAndLiveness:
         assert _code_of(exc) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_other_session_append_does_not_invalidate_continuation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_session(dao, "s-b")
         for index in range(1, 4):
@@ -1344,7 +1332,7 @@ class TestAllSavedExecutionFingerprint:
         await _seed_message(dao, "s-a", "e1", execution_id="exec-a", round_id="round-a", body_text="执行内消息")
 
     async def test_all_saved_fingerprint_tracks_execution_revision(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await self._seed_tree(dao)
         page1 = await dao.search_history(_q(), user_scope=USER_SCOPE)
         # 仅推进 execution 水位（session 行不动）：session 粒度指纹看不到该变化
@@ -1359,7 +1347,7 @@ class TestAllSavedExecutionFingerprint:
         assert page1.revision_fingerprint != page2.revision_fingerprint
 
     async def test_all_saved_fingerprint_tracks_execution_membership(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await self._seed_tree(dao)
         page1 = await dao.search_history(_q(), user_scope=USER_SCOPE)
         await _seed_execution(dao, "exec-b", "s-a")
@@ -1367,7 +1355,7 @@ class TestAllSavedExecutionFingerprint:
         assert page1.revision_fingerprint != page2.revision_fingerprint
 
     async def test_current_session_fingerprint_still_tracks_execution(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await self._seed_tree(dao)
         query = _q(scope="current_session", session_id="s-a")
         page1 = await dao.search_history(query, user_scope=USER_SCOPE)
@@ -1388,7 +1376,7 @@ class TestTitleAndPublicBodySearch:
     """
 
     async def test_chinese_session_title_makes_session_hits_visible(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-title", title="新能源回撤复盘")
         await _seed_session(dao, "s-other", title="无关会话")
         await _seed_message(dao, "s-title", "t1", body_text="正文不含关键词")
@@ -1401,7 +1389,7 @@ class TestTitleAndPublicBodySearch:
         assert page.hits[0].hit_kind == "message"
 
     async def test_cleaned_session_title_is_not_searchable(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-cleaned", title="将被清理的会话")
         await _seed_message(dao, "s-cleaned", "c1", body_text="正文不含关键词")
         async with dao.engine.begin() as conn:
@@ -1419,7 +1407,7 @@ class TestTitleAndPublicBodySearch:
         assert page.hits == ()
 
     async def test_artifact_body_ref_tail_term_searchable(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -1441,7 +1429,7 @@ class TestTitleAndPublicBodySearch:
         assert page.hits[0].hit_kind == "artifact"
 
     async def test_unpublished_and_cleaned_artifacts_excluded_from_keyword_hits(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -1464,7 +1452,7 @@ class TestTitleAndPublicBodySearch:
         assert [hit.artifact_id for hit in page.hits] == ["art-pub"]
 
     async def test_missing_search_projection_fails_instead_of_empty_page(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         # 公开消息已有正文却缺公开文本投影（search_text=None）：搜索会漏结果
         await _seed_message(dao, "s-a", "noproj", body_text="缺投影的公开正文", search_text=None)
@@ -1477,7 +1465,7 @@ class TestTitleAndPublicBodySearch:
         assert _code_of(exc) == AgentErrorCode.OPERATION_UNKNOWN
 
     async def test_query_text_keeps_type_filter_and_cursor(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-root", "s-a", node_id="root")
         await _seed_execution(dao, "exec-leaf", "s-a", node_id="leaf", parent_execution_id="exec-root")
@@ -1560,7 +1548,7 @@ class TestI84ExternalBodyTailAndPagingLiveness:
     """
 
     async def test_externalized_message_tail_terms_searchable_by_cn_and_en(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         full_text = "公开正文开始。" + "长" * 60000 + "外置消息尾段中文标记甲 MESSAGETAILTOKENEN"
         message_id = await _seed_external_message(dao, "s-a", "ext-big", body_ref="ref-ext-big", full_text=full_text)
@@ -1590,7 +1578,7 @@ class TestI84ExternalBodyTailAndPagingLiveness:
         assert [hit.message_id for hit in page_en.hits] == [message_id]
 
     async def test_artifact_body_ref_tail_terms_and_unpublished_excluded(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -1628,7 +1616,7 @@ class TestI84ExternalBodyTailAndPagingLiveness:
         assert [(hit.hit_kind, hit.artifact_id) for hit in page_en.hits] == [("artifact", "art-pub-big")]
 
     async def test_paging_stays_live_under_append_and_revision_fixed_upper(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_execution(dao, "exec-a", "s-a")
         await _seed_round(dao, "round-a", "exec-a")
@@ -1718,7 +1706,7 @@ class TestI84ExternalBodyTailAndPagingLiveness:
         assert not stale.hits
 
     async def test_external_body_without_search_projection_fails_closed(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "s-a")
         await _seed_external_message(
             dao, "s-a", "ext-noproj", body_ref="ref-ext-noproj", full_text="外置正文缺投影的公开内容", search_text=None

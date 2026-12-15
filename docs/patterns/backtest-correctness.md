@@ -16,7 +16,7 @@
 - 正确做法：按 `as_of` 时点做 PIT（point-in-time）过滤；财报按 `ann_date <= trade_date` 约束；存活判定用「退市日晚于 as_of」而非「今天是否在市」。
 - 反面样本：`sw_industry_member`（申万行业成员）主键不含日期，是**全局快照**；用**今天**的行业归属去回测若干年前，跨分类调整期即前视（详见下方「已知限制」DAT-08）。
 - 新闻类数据的交易日归属口径（N5-2）：新闻按**发布时间（UTC → CST）**归属交易日——发布时刻 **< 15:00** 且当日为交易日 → 归属**当日**；**≥ 15:00** 或发布于非交易日 → 归属**次一交易日**；交易日历不可得 → 该条新闻**丢弃不归属**（禁止用自然日或当前日历近似）。实现锚点：`services/news_sentiment_index_service.py::assign_trade_day`（纯函数，单测 `tests/unit/test_news_sentiment_index_service.py`）。
-- 自动守护：R24（报告模式，`check_redlines.py::check_R24`），扫 `strategies/` 下对无生效日期维度表/ORM 类/派生列键的引用，输出 warning 提示人工确认取数时点；语义与升级期限见 [ruleset-changelog.md](../governance/ruleset-changelog.md)。
+- 自动守护：R24（`check_redlines.py::check_R24`，存量指纹冻结 + 新增即阻断），扫 `strategies/` 下对无生效日期维度表/ORM 类/派生列键的引用：基线内命中以 `[FROZEN]` 输出（存量仍须整改），基线外新增命中直接阻断；语义与升级期限见 [ruleset-changelog.md](../governance/ruleset-changelog.md)。
 
 ### 2. 幸存者偏差（Survivorship Bias / 票池构造）
 
@@ -95,4 +95,5 @@
 - 复权口径：跨期收益使用一致且显式的复权口径（qfq/hfq/raw 不混用），复权因子未知已作为结果级告警标注（不得按恒等 1.0 静默处理）
 - 结论标注：对受「已知限制」影响的指标（基本面/行业/质量未核区间），结论或报告 UI 显式标注不可信条件
 - 单测：新逻辑经 `tests/unit/` 覆盖（按 [docs/guides/testing.md](../guides/testing.md) 模板编写）
-- 最小验证命令：对照 [CONTRIBUTING.md](../../CONTRIBUTING.md)「变更类型 → 最小验证子集」该改动范围对应最小子集；另在提交前运行 `python scripts/check_redlines.py` 查看 R24 报告模式输出
+- 量化零漂移：修改策略/回测数值路径或依赖后，`python scripts/upgrade_golden_snapshot.py --check` 须输出 `SAME`（CI 由 `ci_cd.yml` 的 `golden-snapshot-guard` job 强制，见 [docs/guides/ci-cd.md](../guides/ci-cd.md)「CI Job 矩阵」第 11 项）；确属预期的结果变化须在 PR 中报告漂移项与依据后重建 expected，不得直接 `--update` 掩盖
+- 最小验证命令：对照 [CONTRIBUTING.md](../../CONTRIBUTING.md)「变更类型 → 最小验证子集」该改动范围对应最小子集；另在提交前运行 `python scripts/check_redlines.py`，确认 R24 无「新增」命中（`[FROZEN]` 为存量冻结、不阻断）

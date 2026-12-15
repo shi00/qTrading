@@ -12,6 +12,8 @@
     # 分片并行（CI nightly）：5 个 job 各跑 2 轮，报告汇总后由 --compare 统一比较
     python scripts/detect_flaky.py --runs 2 --run-offset 0 --workdir flaky-runs
     python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs
+    # 额外落一份结构化摘要（机器可读，供 CI 自动建单使用）
+    python scripts/detect_flaky.py --compare --runs 10 --workdir flaky-runs --summary-file flaky-summary.json
 
 退出码：
     0: 未检测到 flaky（所有运行结果一致且无失败用例）
@@ -242,7 +244,7 @@ def report_verdict(
     run_files: list[Path],
     run_numbers: list[int],
     path: str,
-) -> int:
+) -> tuple[int, list[FlakyResult], str | None]:
     """对比多轮结果并输出报告。
 
     Args:
@@ -250,11 +252,13 @@ def report_verdict(
             用于报告中的失败轮次与 stdout 摘要，避免分片日志出现自相矛盾的编号。
 
     Returns:
-        0=无 flaky；1=有 flaky；2=无法判定（无有效运行或全部轮次一致失败）
+        (退出码, flaky 列表, 无法判定的原因)
+        退出码：0=无 flaky；1=有 flaky；2=无法判定（无有效运行或全部轮次一致失败）；
+        原因仅在退出码为 2 时非 None（供 --summary-file 与自动建单引用）。
     """
     if not runs_results:
         print("✗ 无有效运行（--runs 必须大于 0）", file=sys.stderr)
-        return 2
+        return 2, [], "无有效运行（--runs 必须大于 0）"
 
     flaky = identify_flaky_tests(runs_results)
     # identify_flaky_tests 的 failed_runs 是位置序号（1-based），转换为全局轮次号
@@ -275,7 +279,11 @@ def report_verdict(
                 print(f"    {nodeid}", file=sys.stderr)
             if len(consistent_failures) > 10:
                 print(f"    ...（其余 {len(consistent_failures) - 10} 个省略）", file=sys.stderr)
-            return 2
+            return (
+                2,
+                [],
+                f"{len(run_numbers)} 轮结果一致，但存在 {len(consistent_failures)} 个一致失败用例",
+            )
 
     # 补充 stdout 摘要（从失败轮的 report 提取 longrepr）
     for result in flaky:
@@ -300,7 +308,29 @@ def report_verdict(
         result.stdout_summary = " | ".join(summaries)
 
     print(format_flaky_report(flaky, runs=len(run_numbers), path=path))
-    return 1 if flaky else 0
+    return (1 if flaky else 0), flaky, None
+
+
+def write_summary(path: Path, exit_code: int, flaky: list[FlakyResult], reason: str | None, runs: int) -> None:
+    """写出结构化判定摘要（机器可读），供 CI 自动建单/追加评论消费。
+
+    只落 ``nodeid`` 与失败轮次，不带 longrepr / stdout 摘要：Issue 正文不得包含
+    原始日志（R9：日志可能含明文 Token / 个人信息），排障细节留在 run 日志与工件中。
+
+    写失败不影响判定：退出码仍以 stdout/stderr 的判定结果为准，此处只留下告警，
+    避免「摘要写不出来」被误读成「检出 flaky」（退出码 1）。
+    """
+    payload = {
+        "exit_code": exit_code,
+        "runs": runs,
+        "reason": reason,
+        "flaky": [{"nodeid": item.nodeid, "failed_runs": item.failed_runs} for item in flaky],
+    }
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        print(f"✗ 无法写入摘要文件 {path}（不影响判定退出码）: {exc}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -341,6 +371,12 @@ def main(argv: list[str] | None = None) -> int:
         default=0,
         help="轮次编号偏移（分片并行时各 job 用不同偏移，报告文件名 run_<offset+n>.json 不冲突）",
     )
+    parser.add_argument(
+        "--summary-file",
+        default=None,
+        metavar="PATH",
+        help="额外写出结构化判定摘要 JSON（exit_code / reason / flaky[].nodeid），供 CI 自动建单使用",
+    )
     args = parser.parse_args(argv)
 
     if args.workdir:
@@ -356,10 +392,16 @@ def main(argv: list[str] | None = None) -> int:
         runs_results, run_files, invalid_reason = load_run_reports(workdir, args.runs)
         if invalid_reason is not None:
             print(f"✗ {invalid_reason}", file=sys.stderr)
+            if args.summary_file:
+                write_summary(Path(args.summary_file), 2, [], invalid_reason, args.runs)
             if temp_workdir is not None:
                 temp_workdir.cleanup()
             return 2
-        exit_code = report_verdict(runs_results, run_files, list(range(1, args.runs + 1)), path=args.path)
+        exit_code, flaky, reason = report_verdict(
+            runs_results, run_files, list(range(1, args.runs + 1)), path=args.path
+        )
+        if args.summary_file:
+            write_summary(Path(args.summary_file), exit_code, flaky, reason, args.runs)
         if temp_workdir is not None:
             temp_workdir.cleanup()
         return exit_code
@@ -390,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not report_path.exists():
             print(f"  ✗ 运行 {run_number} 未生成 json-report", file=sys.stderr)
+            if args.summary_file:
+                write_summary(Path(args.summary_file), 2, [], f"运行 {run_number} 未生成 json-report", args.runs)
             if temp_workdir is not None:
                 temp_workdir.cleanup()
             return 2
@@ -402,6 +446,8 @@ def main(argv: list[str] | None = None) -> int:
         if invalid_reason is not None:
             # 无效轮次不能参与 flaky 判定，否则空报告/收集失败会以退出码 0 冒充「无 flaky」
             print(f"  ✗ 运行 {run_number} 无效：{invalid_reason}", file=sys.stderr)
+            if args.summary_file:
+                write_summary(Path(args.summary_file), 2, [], f"运行 {run_number} 无效：{invalid_reason}", args.runs)
             if temp_workdir is not None:
                 temp_workdir.cleanup()
             return 2
@@ -412,7 +458,9 @@ def main(argv: list[str] | None = None) -> int:
         run_numbers.append(run_number)
         print(f"  returncode={returncode}, collected={len(outcomes)}", flush=True)
 
-    exit_code = report_verdict(runs_results, run_files, run_numbers, path=args.path)
+    exit_code, flaky, reason = report_verdict(runs_results, run_files, run_numbers, path=args.path)
+    if args.summary_file:
+        write_summary(Path(args.summary_file), exit_code, flaky, reason, args.runs)
     if temp_workdir is not None:
         temp_workdir.cleanup()
     return exit_code

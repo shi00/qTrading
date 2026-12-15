@@ -93,6 +93,7 @@
   - Windows 事件循环通过 `tests/conftest.py::pytest_asyncio_loop_factories()` hook 返回 `asyncio.SelectorEventLoop`，与原 `WindowsSelectorEventLoopPolicy` 等价（hook 替换了 pytest-asyncio 已废弃的 `event_loop_policy` fixture）
 - **配置隔离**: 测试使用临时配置文件 (`tempfile.mkdtemp`)，通过 `pytest_configure` 在 import 之前重写 `utils.config_handler.CONFIG_FILE`。
 - **DB 隔离**: 集成测试默认使用 `test_astock_<run-id>_<worker>`（run-id 由 controller 生成并经 `TEST_DB_RUN_ID` 传给 xdist worker），该库为本次 run 独占，允许首次 clean slate 与会话结束清理；显式 `TEST_DB_NAME` 视为外部共享目标，默认只创建不删除，需 `TEST_DB_ALLOW_REBUILD=1` 才允许重建。CI 通过 service container 启动 PostgreSQL 16，模拟最低兼容外置环境；生产内置 sidecar 的精确版本以 `pyproject.toml` 的 `[tool.qtrading.sidecar].postgresql_version` 为准，通过 `TEST_DB_*` 环境变量配置。
+- **`embedded_real` 独占库重置**（真实 sidecar PG）：纯 `public` DAO / 业务状态用例用 `dao_embedded_pg` fixture（`url` 指向同一 sidecar 实例上的独占库 `test_embedded_dao[_<worker>]`），session 内只跑一次 `alembic upgrade head`，用例级重置调用 `tests/integration/_dao_reset.py` 的 `truncate_dao_tables()`（单条 `TRUNCATE ... RESTART IDENTITY CASCADE`）。**不要**在这些文件里再写 `DROP SCHEMA public CASCADE` + 全量迁移：那是 O(用例数) 的 DDL 成本（曾是 `ci-checks-embedded` 的主要瓶颈）。DBOS 多 schema / DDL 迁移专项与 sidecar 生命周期用例仍用 `real_embedded_pg`（默认库）并保留独立重建，两者物理隔离。
 
 ### 覆盖率要求
 

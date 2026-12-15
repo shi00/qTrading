@@ -18,13 +18,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime
 
 import pytest
-from alembic import command
 from sqlalchemy import insert, text
 
 from core.agent_types import (
@@ -49,7 +47,8 @@ from data.persistence.models import (
     AgentSession,
 )
 from core.agent_types import sha256_hex
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -57,20 +56,8 @@ USER_SCOPE = "synthetic-user"
 OTHER_SCOPE = "other-user"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -220,7 +207,7 @@ def _code_of(excinfo: pytest.ExceptionInfo[AgentServiceError]) -> AgentErrorCode
 
 class TestGetSessionReadBasics:
     async def test_assembles_five_elements_and_strict_roundtrip(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         await _seed_message(dao, session_id, "m1", body_text="会话级消息")
         await _seed_message(dao, session_id, "m2", execution_id=execution_id, round_id=round_id, body_text="执行消息")
@@ -269,20 +256,20 @@ class TestGetSessionReadBasics:
         assert json_doc(wire) == json_doc(to_wire_dict(decode_session_read(wire)))
 
     async def test_missing_session_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await _read(dao, session_id="no-such")
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_user_scope_isolation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await _read(dao, user_scope=OTHER_SCOPE, session_id=session_id)
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_summary_branch_metadata_carried_as_canonical_json(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         async with dao.engine.begin() as conn:
             await conn.execute(
                 insert(AgentSession).values(
@@ -299,7 +286,7 @@ class TestGetSessionReadBasics:
 
 class TestMessagePaging:
     async def test_desc_pages_with_cursor_continuation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         seqs = [await _seed_message(dao, session_id, f"p{i}", body_text=f"消息{i}") for i in range(1, 5)]
         assert seqs == [1, 2, 3, 4]
@@ -333,7 +320,7 @@ class TestMessagePaging:
         assert page3.messages.has_more is False
 
     async def test_cursor_syntax_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         for bad_cursor in ("m:x", "3", "m:", "a:bad"):
             with pytest.raises(AgentServiceError) as exc:
@@ -341,7 +328,7 @@ class TestMessagePaging:
             assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_cursor_from_other_target_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_a, _, _ = await _seed_chain(dao, session_id="s-a", execution_id="exec-a", round_id="round-a")
         session_b, _, _ = await _seed_chain(dao, session_id="s-b", execution_id="exec-b", round_id="round-b")
         for index in range(1, 4):
@@ -366,7 +353,7 @@ class TestMessagePaging:
         assert _code_of(exc2) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_limit_bounds(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         for bad_limit in (0, 51):
             with pytest.raises(AgentServiceError) as exc:
@@ -376,7 +363,7 @@ class TestMessagePaging:
 
 class TestArtifactPaging:
     async def test_desc_pages_with_cursor_and_unpublished_sorted_last(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         # published DESC：art-late > art-mid > art-early > 未发布（NULL，按 created_at 排最后）
         await _seed_artifact(
@@ -432,7 +419,7 @@ class TestArtifactPaging:
         assert page2.artifacts.next_cursor is None
 
     async def test_artifact_cursor_syntax_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await _read(dao, session_id=session_id, artifact_cursor="a:99:art:1")
@@ -441,7 +428,7 @@ class TestArtifactPaging:
 
 class TestTargetFilters:
     async def test_execution_target_filters_lists(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         await _seed_message(dao, session_id, "s1", body_text="会话级")
         await _seed_message(dao, session_id, "e1", execution_id=execution_id, round_id=round_id, body_text="执行级")
@@ -462,14 +449,14 @@ class TestTargetFilters:
         assert [d.decision_id for d in read.decisions] == ["dec-e"]
 
     async def test_round_target_requires_execution(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, round_id = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await _read(dao, session_id=session_id, round_id=round_id)
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_round_not_in_execution_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await _read(
@@ -481,7 +468,7 @@ class TestTargetFilters:
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_execution_not_in_session_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await _read(dao, session_id=session_id, execution_id="exec-elsewhere")
@@ -490,20 +477,20 @@ class TestTargetFilters:
 
 class TestRevisionAndFailClosed:
     async def test_draft_revision_mismatch_conflict(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await _read(dao, session_id=session_id, draft_revision=99)
         assert _code_of(exc) == AgentErrorCode.REVISION_CONFLICT
 
     async def test_draft_revision_match_ok(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         read = await _read(dao, session_id=session_id, draft_revision=1)
         assert read.summary.draft_revision == 1
 
     async def test_corrupt_execution_row_fail_closed(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, _, _ = await _seed_chain(dao)
         # 破坏无值域 CHECK 守护的身份列（模拟坏写入；空串合法入库但违反读取合同）→
         # 严格解码 fail-closed OPERATION_UNKNOWN（R21）
@@ -517,7 +504,7 @@ class TestRevisionAndFailClosed:
         assert _code_of(exc) == AgentErrorCode.OPERATION_UNKNOWN
 
     async def test_message_body_ref_item_kept_without_body(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_chain(dao)
         body_ref = "bs-read-ref1"
         # body_ref 环引用双方均 DEFERRABLE：payload（message_id FK）与 message（body_ref FK）

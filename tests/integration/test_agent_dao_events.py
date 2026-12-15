@@ -22,7 +22,6 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from pydantic_ai import Conversation
 from pydantic_ai.messages import ModelRequest, UserPromptPart
 from sqlalchemy import insert, text
@@ -41,27 +40,16 @@ from core.agent_types import (
 )
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.models import AgentExecution, AgentMessage, AgentRound, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 USER_SCOPE = "synthetic-user"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -163,7 +151,7 @@ def _code_of(excinfo: pytest.ExceptionInfo[AgentServiceError]) -> AgentErrorCode
 
 class TestRecordEvent:
     async def test_session_event_appends_and_monotonic_watermark(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         fact = await dao.record_event(_session_request())
         assert fact.replayed is False
@@ -194,7 +182,7 @@ class TestRecordEvent:
 
 class TestExecutionEvents:
     async def test_execution_event_allocates_both_watermarks(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_execution_chain(dao)
         fact = await dao.record_event(_execution_request(session_id, execution_id, round_id=round_id))
         assert fact.replayed is False
@@ -223,14 +211,14 @@ class TestExecutionEvents:
             assert row.round_id == round_id
 
     async def test_execution_event_requires_round(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, _ = await _seed_execution_chain(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.record_event(_execution_request(session_id, execution_id, round_id=None))
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_round_must_belong_to_execution(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, _ = await _seed_execution_chain(dao)
         # 异执行轮：另建 execution + round，事件声称归属 exec-evt 但 round 属 exec-other
         async with dao.engine.begin() as conn:
@@ -270,7 +258,7 @@ class TestExecutionEvents:
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_replay_same_payload_returns_original(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         request = _session_request()
         first = await dao.record_event(request)
@@ -289,7 +277,7 @@ class TestExecutionEvents:
             assert count == 1
 
     async def test_same_identity_different_payload_conflicts(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.record_event(_session_request())
         with pytest.raises(AgentServiceError) as exc:
@@ -298,7 +286,7 @@ class TestExecutionEvents:
 
     async def test_same_payload_different_role_or_body_conflicts(self, real_embedded_pg) -> None:
         """同事件身份同 payload 换 role/正文 → INPUT_CONFLICT（检视 D05），零新行。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_execution_chain(dao)
         await dao.record_event(_execution_request(session_id, execution_id, round_id=round_id))
         with pytest.raises(AgentServiceError) as exc:
@@ -323,7 +311,7 @@ class TestExecutionEvents:
 
     async def test_same_identity_different_event_kind_conflicts(self, real_embedded_pg) -> None:
         """同事件身份同 payload 换 event_kind → INPUT_CONFLICT（检视 D05）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.record_event(_session_request())
         with pytest.raises(AgentServiceError) as exc:
@@ -332,7 +320,7 @@ class TestExecutionEvents:
 
     async def test_same_identity_different_message_id_conflicts(self, real_embedded_pg) -> None:
         """同事件身份换 message_id → INPUT_CONFLICT，不把请求 message_id 静默丢弃（检视 D05）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         first = await dao.record_event(_session_request())
         with pytest.raises(AgentServiceError) as exc:
@@ -347,7 +335,7 @@ class TestExecutionEvents:
 
     async def test_same_identity_different_occurred_at_conflicts(self, real_embedded_pg) -> None:
         """occurred_at 属冻结事件事实：同身份换时刻 → INPUT_CONFLICT，原事实不变（检视 D05）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         first = await dao.record_event(_session_request())
         with pytest.raises(AgentServiceError) as exc:
@@ -362,20 +350,20 @@ class TestExecutionEvents:
             assert stored == datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 
     async def test_missing_session_invalid(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as exc:
             await dao.record_event(_session_request(session_id="no-such"))
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_body_text_and_ref_mutually_exclusive(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.record_event(_session_request(body_text="正文", body_ref="ref-1"))
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_invalid_payload_json_rejected(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.record_event(_session_request(payload_canonical_json="{broken"))
@@ -387,10 +375,10 @@ class TestRecordEventLockOrder:
     revise_queued 同序），双连接不得持锁互等成环。"""
 
     async def test_execution_event_blocks_on_execution_before_taking_session(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         session_id, execution_id, round_id = await _seed_execution_chain(dao)
 
-        blocker = create_test_engine(real_embedded_pg.url)
+        blocker = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         exec_conn = await blocker.connect()
         session_conn = await blocker.connect()
         try:
@@ -436,7 +424,7 @@ class TestRecordEventLockOrder:
 
 class TestReadEvents:
     async def test_paging_and_monotonic_order(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         for index in range(1, 4):
             await dao.record_event(_session_request(native_event_id=f"n-{index}"))
@@ -457,7 +445,7 @@ class TestReadEvents:
         )
 
     async def test_user_scope_isolation(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.record_event(_session_request())
         page = await dao.read_events(EventReadQuery(user_scope="other-scope", session_id="s-evt", after_seq=0))
@@ -465,14 +453,14 @@ class TestReadEvents:
         assert page.last_seq == 0
 
     async def test_limit_bounds(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         with pytest.raises(AgentServiceError) as exc:
             await dao.read_events(EventReadQuery(user_scope=USER_SCOPE, session_id="s-evt", after_seq=0, limit=501))
         assert _code_of(exc) == AgentErrorCode.INPUT_INVALID
 
     async def test_persisted_corrupt_event_kind_fail_closed(self, real_embedded_pg) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao)
         await dao.record_event(_session_request())
         # 直接破坏已保存 payload_kind（无 CHECK 的包络字段，模拟坏写入）→
@@ -510,7 +498,7 @@ class TestRecordEventWithConversation:
 
     async def test_persists_event_and_conversation_together(self, real_embedded_pg) -> None:
         session_id = f"s-evt-{uuid4().hex}"
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, session_id=session_id)
 
         fact = await dao.record_event_with_conversation(
@@ -531,7 +519,7 @@ class TestRecordEventWithConversation:
         """会话保存失败（revision 冲突）→ 事件同轮整体回滚并报 PERSISTENCE_UNAVAILABLE。"""
 
         session_id = f"s-evt-{uuid4().hex}"
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, session_id=session_id)
         await dao.save_conversation(_conversation(session_id, "第一轮"), scope=USER_SCOPE)
         # revision=None 的「未落库」对象冒充新会话写入同一个 conversation_id → 冲突。

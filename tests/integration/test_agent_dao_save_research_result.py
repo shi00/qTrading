@@ -14,39 +14,26 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import replace
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from alembic import command
 from core.agent_types import AgentErrorCode, AgentServiceError, ResearchResultDraft, research_result_digest
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentArtifact, AgentExecution, AgentMessage, AgentRound, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 _USER = "u-result"
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(sa.text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(sa.text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -135,7 +122,7 @@ class TestSaveResearchResult:
     async def test_saves_artifact_event_and_final_saved_in_one_transaction(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         saved = await dao.save_research_result(_draft(round_final=True))
@@ -171,7 +158,7 @@ class TestSaveResearchResult:
     async def test_same_digest_is_idempotent_and_changed_content_versions(
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         first = await dao.save_research_result(_draft())
@@ -199,7 +186,7 @@ class TestSaveResearchResult:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unknown_execution_is_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -210,7 +197,7 @@ class TestSaveResearchResult:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_round_from_other_execution_is_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         await _seed_chain(dao, execution_id="exec-2", round_id="round-2")
 
@@ -228,7 +215,7 @@ class TestSaveResearchResult:
 
         叶/子成果不置 ``agent_round.final_saved``（只有本轮主结果可置，P1-08）。
         """
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         first = await dao.save_research_result(_draft(node_id="node-a"))
@@ -254,7 +241,7 @@ class TestSaveResearchResult:
         await dao.engine.dispose()  # type: ignore[union-attr]
 
         # 重开（新引擎）后两叶成果仍各为 v1，未被彼此覆写。
-        reopened = create_test_engine(real_embedded_pg.url)
+        reopened = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         try:
             async with reopened.connect() as conn:
                 replayed_rows = (
@@ -274,7 +261,7 @@ class TestSaveResearchResult:
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
         """父汇总 → 应用执行终态；重复/异态投影不覆写，同事务写可靠事件。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         fact = await dao.record_execution_terminal_state(
@@ -309,7 +296,7 @@ class TestSaveResearchResult:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_terminal_projection_rejects_non_terminal_state(self, real_embedded_pg: ConnectionInfo) -> None:
         """非恢复终态以外的状态不落库（未知/在途不伪装终态，R21）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -325,7 +312,7 @@ class TestSaveResearchResult:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_terminal_projection_skips_stale_round(self, real_embedded_pg: ConnectionInfo) -> None:
         """执行已推进到其他有效轮时，旧轮汇总不覆写当前执行状态。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_chain(dao)
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
             await conn.execute(sa.update(AgentRound).where(AgentRound.round_id == "round-1").values(active_round=False))

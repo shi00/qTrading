@@ -18,12 +18,10 @@
 
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from sqlalchemy import text
 
 from core.agent_types import (
@@ -47,25 +45,14 @@ from data.persistence.models import (
     AgentSession,
     AgentSourceLink,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -147,9 +134,9 @@ class TestAcceptRequestTransaction:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_accept_creates_all_facts_in_one_transaction(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         receipt = await dao.accept_request(_request())
 
@@ -170,10 +157,10 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_command_initial_states_separated(self, real_embedded_pg: ConnectionInfo) -> None:
         """保存/投递/消费三态分列（INV-06）：committed/not_delivered/not_consumed。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             row = (
                 await conn.execute(text("SELECT commit_state, delivery_state, consumption_state FROM agent_command"))
@@ -186,10 +173,10 @@ class TestAcceptRequestTransaction:
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
         """同 intent 同冻结输入重传：查回原回执，零新事实（§3.3.2）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         first = await dao.accept_request(_request())
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {
             t: await _count(engine, t)
             for t in (
@@ -211,10 +198,10 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_same_intent_different_input_conflicts_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         """同 intent 异输入 INPUT_CONFLICT，零新事实（INV-01）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {
             t: await _count(engine, t)
             for t in (
@@ -241,11 +228,11 @@ class TestAcceptRequestTransaction:
         命令身份是「目标 + 客户端键」，同一键不能同时属于两个意图；旧实现按命令摘要
         重放会返回别的研究的 COMMITTED 身份（并按本次模式派发）。
         """
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司"})
         await dao.accept_request(_request(manifest_payload=frozen))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in ("agent_execution", "agent_command", "agent_message")}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -260,11 +247,11 @@ class TestAcceptRequestTransaction:
     async def test_same_command_key_new_intent_changed_mode_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """P1-03：同命令键 + 新意图 + 仅改模式/用途 → INPUT_CONFLICT，零新事实。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司"})
         first = await dao.accept_request(_request(manifest_payload=frozen))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in ("agent_execution", "agent_command", "agent_message")}
 
         for index, overrides in enumerate(
@@ -292,14 +279,14 @@ class TestAcceptRequestTransaction:
     ) -> None:
         """P1-03：两个既有意图各有客户端键时，用别家的键重传原意图 → INPUT_CONFLICT。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司"})
         first = await dao.accept_request(_request(manifest_payload=frozen, client_command_id="c1"))
         second = await dao.accept_request(
             _request(business_request_id="req-2", manifest_payload=frozen, client_command_id="c2")
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in ("agent_execution", "agent_command", "agent_message")}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -316,12 +303,12 @@ class TestAcceptRequestTransaction:
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
         """同命令键同正文换 manifest → INPUT_CONFLICT（检视 D05），零新事实。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen_a = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司", "purpose": "concept"})
         frozen_b = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司", "purpose": "decide"})
         await dao.accept_request(_request(manifest_payload=frozen_a))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in ("agent_execution", "agent_command", "agent_message")}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -337,11 +324,11 @@ class TestAcceptRequestTransaction:
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
         """同命令键同正文同 manifest 换期望版/node → INPUT_CONFLICT（检视 D05），零新事实。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司"})
         await dao.accept_request(_request(manifest_payload=frozen))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in ("agent_execution", "agent_command", "agent_message")}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -364,12 +351,12 @@ class TestAcceptRequestTransaction:
     ) -> None:
         """旧命令摘要行（仅正文）：同 intent 完整摘要相同仍重放，换 manifest 冲突（D05）。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen_a = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司", "purpose": "concept"})
         frozen_b = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司", "purpose": "decide"})
         first = await dao.accept_request(_request(manifest_payload=frozen_a))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         # 模拟 D05 修复前的历史行：命令 input_digest 仅覆盖正文。
         async with engine.begin() as conn:
             await conn.execute(
@@ -397,11 +384,11 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_same_intent_same_manifest_changed_text_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """I14：同 intent + 同 manifest 只换正文 → INPUT_CONFLICT（旧实现误判重放）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司"})
         first = await dao.accept_request(_request(manifest_payload=frozen, client_command_id="c1"))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {
             t: await _count(engine, t)
             for t in ("agent_execution", "agent_command", "agent_message", "agent_asset_version", "agent_source_link")
@@ -419,12 +406,12 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_same_intent_other_input_change_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """I14：同 intent 换模式/用途/工作流/来源显示名/期望版/node/目标会话/比较引用均冲突。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_session(dao, "u1", "s2")
         frozen = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司"})
         first = await dao.accept_request(_request(manifest_payload=frozen, client_command_id="c1"))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {
             t: await _count(engine, t)
             for t in ("agent_execution", "agent_command", "agent_message", "agent_asset_version", "agent_source_link")
@@ -454,7 +441,7 @@ class TestAcceptRequestTransaction:
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
         """I14 旧行兼容：仅当存储事实能证明完整输入一致才重放，其余显式冲突。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         # 旧行需由冻结 manifest 声明模式/用途，才能证明受理时冻结值与本次一致（P1-03）。
         frozen = json_doc(
@@ -467,7 +454,7 @@ class TestAcceptRequestTransaction:
             }
         )
         first = await dao.accept_request(_request(manifest_payload=frozen, client_command_id="c1"))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         # 模拟 I14 修复前的历史行：意图摘要只覆盖 manifest，命令摘要只覆盖正文。
         async with engine.begin() as conn:
             await conn.execute(
@@ -507,7 +494,7 @@ class TestAcceptRequestTransaction:
     async def test_legacy_intent_row_mode_or_purpose_change_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """P1-03：旧行重放必须证明 mode/purpose；改模式/用途 → INPUT_CONFLICT。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen = json_doc(
             {
@@ -519,7 +506,7 @@ class TestAcceptRequestTransaction:
             }
         )
         await dao.accept_request(_request(manifest_payload=frozen, client_command_id="c1"))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.begin() as conn:
             await conn.execute(
                 sa.update(AgentExecution)
@@ -551,11 +538,11 @@ class TestAcceptRequestTransaction:
     ) -> None:
         """P1-03：旧行 manifest 未声明 mode/purpose → 无法证明 → 不得按完整重放。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         frozen = json_doc({"schema_version": 1, "source_module": "ui", "text": "研究三家公司"})
         await dao.accept_request(_request(manifest_payload=frozen, client_command_id="c1"))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.begin() as conn:
             await conn.execute(
                 sa.update(AgentExecution)
@@ -578,10 +565,10 @@ class TestAcceptRequestTransaction:
     ) -> None:
         """P1-03：意图摘要缺失（NULL）的历史行不得被当新受理，重传按冲突处理。"""
 
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.begin() as conn:
             await conn.execute(
                 sa.update(AgentExecution)
@@ -601,10 +588,10 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_same_command_key_different_input_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """同命令键异输入 INPUT_CONFLICT 且零新事实（§3.3.2）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await dao.accept_request(_request())
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in ("agent_execution", "agent_command", "agent_message")}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -618,14 +605,14 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_same_client_key_across_targets_gets_distinct_records(self, real_embedded_pg: ConnectionInfo) -> None:
         """同用户/会话下两个目标复用同客户端键 → 不同命令记录/消息/源（§3.3.2）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _seed_session(dao, "u1", "s2")
         r1 = await dao.accept_request(_request(session_id="s1", business_request_id="req-1"))
         r2 = await dao.accept_request(_request(session_id="s2", business_request_id="req-2", text="另一个会话的问题"))
         assert r1.command_record_id != r2.command_record_id
         assert r1.execution_id != r2.execution_id
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         assert await _count(engine, "agent_command") == 2
         assert await _count(engine, "agent_message") == 2
         await engine.dispose()
@@ -633,9 +620,9 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_session_seq_monotonic_and_watermark_greatest(self, real_embedded_pg: ConnectionInfo) -> None:
         """session_seq 从 1 起单调分配；session.event_seq GREATEST 推进（R22，检视 D01）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await dao.accept_request(_request(business_request_id="req-1", client_command_id="c1", text="问一"))
         async with engine.connect() as conn:
             seq1 = (await conn.execute(text("SELECT session_seq FROM agent_message"))).scalar_one()
@@ -659,11 +646,11 @@ class TestAcceptRequestTransaction:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_missing_session_rejected_without_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         """目标会话不存在 → INPUT_INVALID，零新事实。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.accept_request(_request())
         assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         assert await _count(engine, "agent_command") == 0
         await engine.dispose()
 
@@ -687,10 +674,10 @@ class TestAcceptDraftRevisionCas:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_stale_draft_revision_rejected_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         """旧窗口视图（expected < 当前 draft_revision）→ REVISION_CONFLICT，零新事实。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _set_draft_state(dao, revision=3, payload={"schema_version": 2})
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _FACT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -704,14 +691,14 @@ class TestAcceptDraftRevisionCas:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_current_draft_revision_accepted_and_frozen(self, real_embedded_pg: ConnectionInfo) -> None:
         """与当前草稿版一致 → 受理成功，命令行冻结该预期版。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _set_draft_state(dao, revision=3, payload={"schema_version": 2})
 
         receipt = await dao.accept_request(_request(expected_revision=3))
 
         assert receipt.command.expected_revision == 3
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             stored = (await conn.execute(text("SELECT expected_revision FROM agent_command"))).scalar_one()
         assert stored == 3
@@ -720,10 +707,10 @@ class TestAcceptDraftRevisionCas:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_zero_baseline_rejected_once_draft_saved(self, real_embedded_pg: ConnectionInfo) -> None:
         """0=无草稿基线只对从未保存草稿的会话成立；草稿存在时必须显式给版本。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         await _set_draft_state(dao, revision=2, payload={"schema_version": 2})
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _FACT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -739,11 +726,11 @@ class TestAcceptDraftRevisionCas:
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
         """重传先查回原回执：已受理后的草稿推进不使原受理失效（幂等优先）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         first = await dao.accept_request(_request())
         await _set_draft_state(dao, revision=5, payload={"schema_version": 2})
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _FACT_TABLES}
 
         replay = await dao.accept_request(_request(client_command_id="client-2"))
@@ -756,7 +743,7 @@ class TestAcceptDraftRevisionCas:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_manifest_contradicting_request_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """新受理的冻结 manifest 与实际正文矛盾 → INPUT_INVALID，零新事实。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         stale_manifest = json_doc(
             {
@@ -768,7 +755,7 @@ class TestAcceptDraftRevisionCas:
                 "text": "旧稿正文",
             }
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _FACT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -782,7 +769,7 @@ class TestAcceptDraftRevisionCas:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_comparison_manifest_missing_frozen_section_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """比较组冻结段缺失（角色/模型/资料/允许历史）→ INPUT_INVALID，不按缺省放行。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         shared = {
             "text": "研究三家公司",
@@ -808,7 +795,7 @@ class TestAcceptDraftRevisionCas:
                 "lanes": [],
             }
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _FACT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -831,9 +818,9 @@ class TestAcceptRequestArchiveGate:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_archived_session_rejects_new_intent_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1", archived=True)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _FACT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -850,11 +837,11 @@ class TestAcceptRequestArchiveGate:
         self, real_embedded_pg: ConnectionInfo
     ) -> None:
         """归档后原命令重放不受影响：查回原回执，零新事实；新意图仍拒绝。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         first = await dao.accept_request(_request())
         await _set_archived(dao, archived=True)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _FACT_TABLES}
 
         replay = await dao.accept_request(_request(client_command_id="client-2"))
@@ -869,7 +856,7 @@ class TestAcceptRequestArchiveGate:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_unarchive_then_accept_succeeds(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1", archived=True)
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.accept_request(_request())

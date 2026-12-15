@@ -1156,14 +1156,26 @@ class ResearchPanelPage:
 
         F-09 三段式后 Composer 固定于底部、不再渲染「开始研究」小节标题；
         以实际输入控件（textarea/input aria-label）为可用性判据，比标题文案更贴近能力契约。
-        """
 
-        try:
-            await self.page.expect_text(I18n.get("agent_research_send"), timeout_ms=TIMEOUTS.TITLE)
-            return True
-        except AssertionError:
-            pass
-        return await self.page.has_text(I18n.get("agent_research_composer_label"))
+        正/负两态竞速：运行时未接线/未就绪时，面板早已渲染 ``agent_research_not_wired``
+        / ``agent_research_not_ready``，若只等可用态会空耗满 ``TIMEOUTS.TITLE``（CI 倍率
+        2.0 下 ``expect_text`` 内部两次轮询合计约 40s）。故在短轮询循环内同时检测可用态
+        （发送动作 / 首问输入区）与不可用态，任一命中即返回；**三态全无时仍等满超时返回
+        ``False``**，使 ``state_count == 1`` 这类断言照旧精准失败（门禁强度不变）。
+        """
+        send_text = I18n.get("agent_research_send")
+        composer_text = I18n.get("agent_research_composer_label")
+        scaled = self.page._tm(TIMEOUTS.TITLE)  # noqa: SLF001  # 复用同一超时缩放口径
+        deadline = asyncio.get_running_loop().time() + scaled / 1000.0
+        while True:
+            if await self.page.has_text(send_text) or await self.page.has_text(composer_text):
+                return True
+            if await self.is_runtime_unavailable():
+                return False
+            if asyncio.get_running_loop().time() >= deadline:
+                return False
+            # 200ms 与 expect_text_gone / expect_composer_value 的轮询间隔同口径。
+            await self.page.page.wait_for_timeout(200)
 
     def _composer_field(self):
         """首问输入框（multiline TextField 渲染为 textarea；兼容 input 语义节点）。"""

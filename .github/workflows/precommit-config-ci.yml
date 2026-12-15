@@ -13,6 +13,10 @@ name: Pre-commit Config CI
 #
 # `pre-commit validate-config` 只校验 schema 与 files/exclude 正则合法性，entry 指向不存在的
 # 命令等缺陷只有在真正执行 hook 时才暴露，故必须在合并前跑 `pre-commit run --all-files`。
+# 资源口径（P1-4）：`--all-files` 让 pyright-changed 等价全仓 pyright，故与主 CI
+# ci-checks-static 一样设 `NODE_OPTIONS=--max-old-space-size=8192` 规避 Node 4 GB 堆上限
+# OOM（exit 250）；依赖安装走显式 `UV_CACHE_DIR` 缓存，不再每次冷下载（setup-uv 自带缓存
+# 因绑定未跟踪的 uv.lock 而禁用，见 Install uv 步骤注释）。
 on:
   workflow_call:
   workflow_dispatch:
@@ -33,6 +37,13 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+    env:
+      # `pre-commit run --all-files` 会把全仓 Python 文件交给 pyright-changed（等价全仓 pyright）；
+      # 主 CI 的 ci-checks-static 已因 Node 默认 4 GB 堆上限 OOM（exit 250）显式提到 8192 MB，
+      # 本 job 此前缺该设置，配置 PR 有同等 OOM 风险（P1-4）。
+      NODE_OPTIONS: --max-old-space-size=8192
+      # 显式缓存 uv 构建缓存（与主 CI 同键形，命中即不再写入副本）。
+      UV_CACHE_DIR: /tmp/uv-cache
 
     steps:
       - name: Checkout Code
@@ -41,19 +52,23 @@ jobs:
       - name: Setup Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
         with:
-          python-version: '3.13'
-          cache: 'pip'
-          cache-dependency-path: |
-            requirements.txt
-            requirements-optional.txt
-            requirements-dev.txt
+          python-version: '3.14'
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
         with:
           # 缓存预算治理：Linux 侧 install 仅数秒，setup-uv 自带缓存会在该 PR 引用额外存一份
           # ~350 MB，挤占仓库 10 GB 上限（超限后 LRU 会挤掉 main 的缓存条目）。
+          # 改由下方 actions/cache 显式缓存 UV_CACHE_DIR（键与主 CI 一致，跨 workflow 共用条目）。
           enable-cache: false
+
+      - name: Cache uv build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: /tmp/uv-cache
+          key: uv-linux-py3.14-${{ hashFiles('requirements.txt', 'requirements-optional.txt', 'requirements-dev.txt') }}
+          restore-keys: |
+            uv-linux-py3.14-
 
       # 依赖集合与 ci-checks 对齐（含 optional 的 playwright）：pyrightconfig.json 的
       # reportMissingImports=error，缺包会让 pyright-changed hook 全量扫描时误报而非真实缺陷。
@@ -63,8 +78,10 @@ jobs:
           uv pip install --system -r requirements-optional.txt
           uv pip install --system -r requirements-dev.txt
 
+      # 走 job 级 UV_CACHE_DIR（/tmp/uv-cache）缓存，与主 CI 一致；裸 pip 会写入
+      # runner 本地 pip 缓存目录而不复用 uv 条目。
       - name: Install pre-commit
-        run: pip install pre-commit
+        run: uv pip install --system pre-commit
 
       - name: Cache pre-commit
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0

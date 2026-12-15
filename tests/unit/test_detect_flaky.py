@@ -858,3 +858,99 @@ class TestCompareMode:
         captured = capsys.readouterr()
         assert "一致失败用例" in captured.err
         assert "未检测到 flaky 测试" not in captured.out
+
+
+class TestSummaryFile:
+    """--summary-file：落结构化判定摘要，供 CI 自动建单消费（只含 nodeid 与失败轮次）."""
+
+    def test_flaky_verdict_writes_nodeids_without_raw_logs(self, tmp_path: Path) -> None:
+        """正例：退出码 1 时摘要含 nodeid 与失败轮次，且不得携带 longrepr（R9）."""
+        _write_run_report(tmp_path, 1, [{"nodeid": "t.py::flaky", "outcome": "passed"}])
+        _write_run_report(
+            tmp_path,
+            2,
+            [{"nodeid": "t.py::flaky", "outcome": "failed", "call": {"longrepr": "AssertionError: boom"}}],
+            returncode=1,
+        )
+        summary_path = tmp_path / "out" / "flaky-summary.json"
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "2", "--workdir", str(tmp_path), "--summary-file", str(summary_path)])
+
+        assert exit_code == 1
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert summary["exit_code"] == 1
+        assert summary["runs"] == 2
+        assert summary["reason"] is None
+        assert summary["flaky"] == [{"nodeid": "t.py::flaky", "failed_runs": [2]}]
+        # 摘要只用于建单正文，原始断言输出必须留在 run 日志里
+        assert "boom" not in summary_path.read_text(encoding="utf-8")
+
+    def test_clean_verdict_writes_empty_flaky_list(self, tmp_path: Path) -> None:
+        """正例：无 flaky 时摘要仍需落盘（exit_code=0，flaky 为空），建单步骤据此跳过."""
+        for run_number in (1, 2):
+            _write_run_report(tmp_path, run_number, [{"nodeid": "t.py::a", "outcome": "passed"}])
+        summary_path = tmp_path / "flaky-summary.json"
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "2", "--workdir", str(tmp_path), "--summary-file", str(summary_path)])
+
+        assert exit_code == 0
+        assert json.loads(summary_path.read_text(encoding="utf-8")) == {
+            "exit_code": 0,
+            "runs": 2,
+            "reason": None,
+            "flaky": [],
+        }
+
+    def test_invalid_runs_record_reason(self, tmp_path: Path) -> None:
+        """边界：数据不全（退出码 2）必须把原因写进摘要，供 Issue 正文区分「不等于无 flaky」."""
+        _write_run_report(tmp_path, 1, [{"nodeid": "t.py::a", "outcome": "passed"}])
+        summary_path = tmp_path / "flaky-summary.json"
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "2", "--workdir", str(tmp_path), "--summary-file", str(summary_path)])
+
+        assert exit_code == 2
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert summary["exit_code"] == 2
+        assert "运行 2 缺少 json-report" in summary["reason"]
+        assert summary["flaky"] == []
+
+    def test_consistent_failures_record_reason(self, tmp_path: Path) -> None:
+        """边界：全部轮次一致失败同样以退出码 2 落摘要并带原因."""
+        for run_number in (1, 2):
+            _write_run_report(
+                tmp_path,
+                run_number,
+                [{"nodeid": "t.py::always_fails", "outcome": "failed", "call": {"longrepr": "AssertionError"}}],
+                returncode=1,
+            )
+        summary_path = tmp_path / "flaky-summary.json"
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "2", "--workdir", str(tmp_path), "--summary-file", str(summary_path)])
+
+        assert exit_code == 2
+        summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        assert "一致失败用例" in summary["reason"]
+
+    def test_summary_write_failure_does_not_change_verdict(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """边界：摘要写不出（目标路径被目录占用）只告警，判定退出码不变."""
+        for run_number in (1, 2):
+            _write_run_report(tmp_path, run_number, [{"nodeid": "t.py::a", "outcome": "passed"}])
+        blocked = tmp_path / "blocked"
+        blocked.mkdir()
+
+        from scripts.detect_flaky import main
+
+        exit_code = main(["--compare", "--runs", "2", "--workdir", str(tmp_path), "--summary-file", str(blocked)])
+
+        assert exit_code == 0
+        assert "无法写入摘要文件" in capsys.readouterr().err

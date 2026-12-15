@@ -20,8 +20,6 @@ import asyncio
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import text
 
 from core.agent_types import (
     AgentErrorCode,
@@ -31,25 +29,14 @@ from core.agent_types import (
 from data.persistence.daos.agent_dao import AgentDao
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
 from data.persistence.models import AgentAssetVersion, AgentExecution, AgentSession
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -102,7 +89,7 @@ async def _count_versions(dao: AgentDao, *, user_scope: str = "u1") -> int:
 class TestPlanProposalPersistence:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_no_proposal_reads_none(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
 
         assert await dao.read_plan_proposal(user_scope="u1", execution_id="exec-1", plan_revision=1) is None
@@ -111,7 +98,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_first_write_creates_revision_one(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
 
         saved = await dao.save_plan_proposal(
@@ -125,7 +112,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_asset_row_is_immutable_plan_version(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
 
@@ -155,7 +142,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_current_reads_latest_revision(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
         second = await dao.save_plan_proposal(
@@ -174,7 +161,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_identical_content_does_not_create_new_revision(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         first = await dao.save_plan_proposal(
             user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),)
@@ -189,7 +176,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_stale_expected_revision_conflicts_without_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
 
@@ -206,7 +193,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_concurrent_same_expected_revision_single_winner(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
 
         async def _write(item_id: str) -> object:
@@ -228,7 +215,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_other_user_scope_is_invisible(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
 
@@ -241,7 +228,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_missing_execution_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         with pytest.raises(AgentServiceError) as error:
             await dao.save_plan_proposal(
                 user_scope="u1", execution_id="exec-missing", expected_revision=0, items=(_item(),)
@@ -252,7 +239,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_invalid_expected_revision_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         for bad in (True, -1):
             with pytest.raises(AgentServiceError) as error:
@@ -267,7 +254,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_duplicate_item_id_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         with pytest.raises(AgentServiceError) as error:
             await dao.save_plan_proposal(
@@ -279,7 +266,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_tampered_body_is_operation_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
@@ -300,7 +287,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_tampered_digest_is_operation_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
@@ -321,7 +308,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_empty_items_is_a_valid_revision(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         saved = await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=())
         assert saved.items == ()
@@ -330,7 +317,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_non_ready_row_is_operation_unknown(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]
@@ -351,7 +338,7 @@ class TestPlanProposalPersistence:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_non_numeric_version_fails_closed_without_db_error(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_execution(dao)
         await dao.save_plan_proposal(user_scope="u1", execution_id="exec-1", expected_revision=0, items=(_item(),))
         async with dao.engine.begin() as conn:  # type: ignore[union-attr]

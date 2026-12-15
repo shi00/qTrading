@@ -9,7 +9,9 @@
 - 写回 job 的 checkout 显式落在 main 分支，自动 PR 的 ``base`` 固定为 main、
   分支名与标题可预测；
 - 自动 PR body 保留 ``.github/PULL_REQUEST_TEMPLATE.md`` 的全部章节；
-- requirements 重编译命令与漂移判定逻辑保持不变。
+- requirements 重编译命令与漂移判定逻辑保持不变；
+- 四份锁定文件（含 `requirements-docs.txt`）同源检测与写回，且两个 job 固定在
+  `ubuntu-latest`（`uv pip compile --universal` 与平台无关，见检视 P1-4）。
 
 全部为 workflow YAML 的静态断言，不触发任何 PR / 写操作副作用。
 """
@@ -251,3 +253,27 @@ def test_recompile_commands_and_drift_check_are_unchanged(workflow: dict[str, An
             assert command in run, f"{job} 缺少原有重编译命令: {command}"
     drift_run = _step(workflow, DRIFT_JOB, "Check for drift")["run"]
     assert "git diff --exit-code requirements.txt requirements-dev.txt requirements-optional.txt" in drift_run
+
+
+DOCS_COMPILE_COMMAND = "uv pip compile --group docs --universal --no-emit-index-url -o requirements-docs.txt"
+
+
+def test_docs_group_lock_is_covered_by_detection_and_write_back(workflow: dict[str, Any]) -> None:
+    """第四份锁定文件 `requirements-docs.txt` 必须与其余三份同源检测、同源写回（P1-4）。
+
+    `.pre-commit-config.yaml` 的 pip-compile-docs 已守护该文件；CI 侧此前后漏检，
+    会让 docs 工具链锁定静默偏离 `pyproject.toml` 的 `[dependency-groups].docs`。
+    """
+    for job in (DRIFT_JOB, UPDATE_JOB):
+        assert DOCS_COMPILE_COMMAND in _step(workflow, job, RECOMPILE_STEP)["run"]
+    drift_run = _step(workflow, DRIFT_JOB, "Check for drift")["run"]
+    assert (
+        "git diff --exit-code requirements.txt requirements-dev.txt requirements-optional.txt requirements-docs.txt"
+        in drift_run
+    ), "漂移判定必须覆盖全部四份锁定文件"
+
+
+def test_drift_and_write_back_run_on_linux_runner(workflow: dict[str, Any]) -> None:
+    """`uv pip compile --universal` 与平台无关，固定 Linux runner 以免付 2× 计费（P1-4）。"""
+    for job in (DRIFT_JOB, UPDATE_JOB):
+        assert _job(workflow, job)["runs-on"] == "ubuntu-latest"

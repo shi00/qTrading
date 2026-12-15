@@ -6,13 +6,17 @@
   或人工消费到局部报告。
 - ``ci-coverage`` 必须按 ``coverage combine`` → ``coverage xml`` → ``coverage json`` →
   ``coverage report`` 的顺序产出唯一最终报告；``fail_under`` 只在合并后的数据上判定。
+- combine 前必须断言 unit 4 分片 + integration + embedded 共 6 份片段齐全，缺任一份即
+  fail-closed（残缺片段会被 combine 成「高覆盖率」静默放行）。
 - per-file / 分层 / diff / Codecov / artifact 等下游步骤必须位于 combine 之后，且消费
   同名 ``coverage.xml`` / ``coverage.json``。
 - ``pyproject.toml`` 的 ``[tool.coverage.report] fail_under`` 是静态阈值（数值允许调整，测试
   不冻结），workflow 不得以更低的 ``--cov-fail-under`` 放宽，也不得对覆盖率步骤使用
   ``continue-on-error``。
-- 四个 Linux 测试 job（unit / integration / embedded / coverage）的跳过条件必须完全一致，
-  防 fork / dependabot 策略在多处复制后漂移。
+- 两组 Linux job 的跳过条件各自同源、不得互相污染：依赖仓库 secrets 的
+  integration / embedded / coverage 共用「排除 dependabot 与 fork PR」的模板；不依赖任何
+  secret 的 unit / static 只按 ``needs.changes.outputs.code == 'true'`` 执行，fork 与
+  Dependabot PR 同样运行（P1-1），不得再出现 dependabot / fork 排除条件。
 
 测试只读解析 YAML / TOML，不安装 pytest-cov、不执行 workflow。
 """
@@ -21,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -36,6 +41,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci_cd.yml"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
 BASELINE_PATH = REPO_ROOT / "coverage-baseline.json"
+CODEOWNERS_PATH = REPO_ROOT / ".github" / "CODEOWNERS"
 
 GATE_JOB = "ci-coverage"
 GATE_COMBINE_STEP = "Combine coverage and generate reports"
@@ -64,7 +70,21 @@ COLLECTORS = {
     "ci-checks-integration": ("Run Integration Tests", "cov/integration.data"),
     "ci-checks-embedded": ("Run agent embedded integration tests (serial, sidecar)", "cov/embedded.data"),
 }
-LINUX_JOBS = (*COLLECTORS, GATE_JOB)
+
+# 依赖仓库 secrets 的 Linux job：postgres service 容器（CI_PG_PASSWORD）与 CODECOV_TOKEN 在
+# fork / Dependabot PR 下不可用，必须整体跳过，故共用逐字一致的跳过模板。
+SECRET_LINUX_JOBS = ("ci-checks-integration", "ci-checks-embedded", "ci-coverage")
+
+# 不依赖任何 secret 的 Linux job：只按变更分类决定是否执行，fork / Dependabot PR 同样运行。
+SECRETLESS_LINUX_JOBS = ("ci-checks", "ci-checks-static")
+
+# 依赖 secrets 的跳过模板：显式排除 Dependabot 与 fork PR（平台不注入 secrets）。
+SECRET_SKIP_CONDITION = (
+    "needs.changes.outputs.code == 'true' && github.actor != 'dependabot[bot]' && "
+    "(github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)"
+)
+# 无 secret 依赖的跳过模板：只看变更分类。
+SECRETLESS_SKIP_CONDITION = "needs.changes.outputs.code == 'true'"
 
 
 def _fail_under_bp() -> int:
@@ -203,6 +223,32 @@ def test_gate_combines_then_reports(workflow: dict[str, Any]) -> None:
     _assert_combine_order(tokens)
 
 
+def _expected_fragments(workflow: dict[str, Any]) -> list[str]:
+    """采集 job 实际产出的片段名（单源：unit 按 matrix shard 展开 + integration + embedded）。"""
+    shards = workflow["jobs"]["ci-checks"]["strategy"]["matrix"]["shard"]
+    return [f"unit-{shard}" for shard in shards] + ["integration", "embedded"]
+
+
+def _assert_fragment_completeness_guard(workflow: dict[str, Any]) -> None:
+    """combine 前必须逐个断言预期片段存在，缺任一份 fail-closed（exit 2）。"""
+    run = _step(_steps(workflow, GATE_JOB), GATE_COMBINE_STEP)["run"]
+    declared = re.search(r'^EXPECTED_FRAGMENTS="([^"]+)"$', run, re.MULTILINE)
+    assert declared is not None, "combine 步骤必须声明 EXPECTED_FRAGMENTS 片段清单"
+    fragments = declared.group(1).split()
+    assert fragments == _expected_fragments(workflow), (
+        f"EXPECTED_FRAGMENTS 必须与采集 job 的片段一一对应，实际: {fragments}"
+    )
+    assert 'if [ ! -f "fragments/.coverage.$name" ]' in run, "必须逐个断言片段文件存在"
+    assert "exit 2" in run, "缺口段必须 fail-closed（exit 2），不得继续 combine"
+    assert run.index("EXPECTED_FRAGMENTS=") < run.index("coverage combine fragments"), (
+        "片段完整性断言必须早于 coverage combine"
+    )
+
+
+def test_gate_combine_step_asserts_all_fragments(workflow: dict[str, Any]) -> None:
+    _assert_fragment_completeness_guard(workflow)
+
+
 def test_gate_combine_step_precedes_all_downstream_consumers(workflow: dict[str, Any]) -> None:
     steps = _steps(workflow, GATE_JOB)
     combine_index = _step_index(steps, GATE_COMBINE_STEP)
@@ -255,13 +301,40 @@ def test_workflow_threshold_is_disabled_only_in_collectors(workflow: dict[str, A
     assert not disallowed, f"采集端只允许 0，其余 --cov-fail-under 一律禁止: {disallowed}"
 
 
-def test_linux_test_jobs_share_identical_skip_condition(workflow: dict[str, Any]) -> None:
-    conditions = {job: workflow["jobs"][job].get("if") for job in LINUX_JOBS}
-    assert all(conditions.values()), f"Linux 测试 job 必须显式声明跳过条件: {conditions}"
-    assert len(set(conditions.values())) == 1, f"四个 Linux 测试 job 的跳过条件必须完全一致（防策略漂移）: {conditions}"
+def test_secret_dependent_linux_jobs_share_identical_skip_condition(workflow: dict[str, Any]) -> None:
+    conditions = {job: workflow["jobs"][job].get("if") for job in SECRET_LINUX_JOBS}
+    assert all(conditions.values()), f"依赖 secrets 的 Linux job 必须显式声明跳过条件: {conditions}"
+    assert len(set(conditions.values())) == 1, (
+        f"依赖 secrets 的 Linux job 跳过条件必须完全一致（防策略漂移）: {conditions}"
+    )
+    assert set(conditions.values()) == {SECRET_SKIP_CONDITION}, (
+        f"依赖 secrets 的 job 必须显式排除 dependabot / fork PR（平台不注入 secrets）: {conditions}"
+    )
+
+
+def test_secretless_linux_jobs_run_on_fork_and_dependabot(workflow: dict[str, Any]) -> None:
+    for job in SECRETLESS_LINUX_JOBS:
+        assert job in workflow["jobs"], f"ci_cd.yml 缺少 job: {job}"
+        condition = workflow["jobs"][job].get("if")
+        assert condition == SECRETLESS_SKIP_CONDITION, (
+            f"{job} 不依赖 secrets，只应按变更分类跳过（fork / Dependabot PR 必须执行），实际: {condition}"
+        )
+        assert "dependabot" not in condition, f"{job} 不得再排除 Dependabot PR: {condition}"
+        assert "pull_request" not in condition, f"{job} 不得再按 PR 来源（fork）排除: {condition}"
+        assert workflow["jobs"][job]["needs"] == ["lint-fast", "changes"], (
+            f"{job} 的前置依赖应保持 [lint-fast, changes]，实际: {workflow['jobs'][job]['needs']}"
+        )
 
 
 # ---- 变异测试：断言上述契约不是纯文本匹配 ----
+
+
+def test_mutation_secretless_job_renarrowed_to_secret_template_is_detected(workflow: dict[str, Any]) -> None:
+    """回归 P1-1：把无 secret 依赖的 job 重新绑回 dependabot / fork 排除条件必须被拦住。"""
+    mutated = copy.deepcopy(workflow)
+    mutated["jobs"]["ci-checks"]["if"] = SECRET_SKIP_CONDITION
+    with pytest.raises(AssertionError, match="只应按变更分类跳过"):
+        test_secretless_linux_jobs_run_on_fork_and_dependabot(mutated)
 
 
 def test_mutation_missing_combine_is_detected(workflow: dict[str, Any]) -> None:
@@ -284,6 +357,22 @@ def test_mutation_local_report_in_collector_is_detected(workflow: dict[str, Any]
     step["run"] = step["run"].replace("--cov-report=", "--cov-report=xml")
     with pytest.raises(AssertionError, match="cov-report"):
         _assert_collector("ci-checks", steps, "Run Unit Tests", COLLECTORS["ci-checks"][1])
+
+
+def test_mutation_missing_fragment_in_expected_list_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    step = _step(_steps(mutated, GATE_JOB), GATE_COMBINE_STEP)
+    step["run"] = step["run"].replace(" integration embedded", " integration")
+    with pytest.raises(AssertionError, match="EXPECTED_FRAGMENTS"):
+        _assert_fragment_completeness_guard(mutated)
+
+
+def test_mutation_fragment_guard_fail_open_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    step = _step(_steps(mutated, GATE_JOB), GATE_COMBINE_STEP)
+    step["run"] = step["run"].replace("exit 2", "true")
+    with pytest.raises(AssertionError, match="fail-closed"):
+        _assert_fragment_completeness_guard(mutated)
 
 
 def test_mutation_gate_threshold_override_is_detected(workflow: dict[str, Any]) -> None:
@@ -446,6 +535,21 @@ def test_baseline_watermark_not_below_absolute_floor() -> None:
     fail_under = pyproject["tool"]["coverage"]["report"]["fail_under"]
     assert max(baseline["overall_bp"], baseline["watermark_bp"]) >= round(fail_under * 100), (
         "棘轮水位不得低于 fail_under 绝对下限"
+    )
+
+
+@pytest.mark.parametrize("path", ["coverage-baseline.json", ".pre-commit-config.yaml"])
+def test_quality_gate_files_are_code_owned(path: str) -> None:
+    """自洽可伪造的基线 / 钩子配置必须登记 CODEOWNERS owner（机器守卫之外的唯一兜底）。"""
+    entries: dict[str, list[str]] = {}
+    for line in CODEOWNERS_PATH.read_text(encoding="utf-8").splitlines():
+        tokens = line.split()
+        if not tokens or tokens[0].startswith("#"):
+            continue
+        entries[tokens[0]] = tokens[1:]
+    owners = entries.get(path, [])
+    assert owners and all(owner.startswith("@") for owner in owners), (
+        f"CODEOWNERS 未覆盖 {path}（手改须经 owner 评审），实际: {owners}"
     )
 
 

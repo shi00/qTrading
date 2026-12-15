@@ -26,8 +26,6 @@ from typing import Any
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
-from sqlalchemy import text
 
 from core.agent_types import (
     AcceptRequest,
@@ -70,7 +68,8 @@ from data.persistence.models import (
     AgentSourceLink,
     AppState,
 )
-from tests._helpers import create_test_engine, make_alembic_cfg
+from tests._helpers import create_test_engine
+from tests._dao_reset import dao_embedded_url, truncate_dao_tables
 
 pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 
@@ -78,20 +77,8 @@ pytestmark = [pytest.mark.integration, pytest.mark.embedded_real]
 _GRANT_SERVICE_KEY = MCPServiceIdentity(service_id="svc-1", config_version=1).stable_key()
 
 
-async def _reset_schema(url: str) -> None:
-    engine = create_test_engine(url)
-    try:
-        async with engine.begin() as conn:
-            await conn.execute(text("DROP SCHEMA IF EXISTS public CASCADE"))
-            await conn.execute(text("CREATE SCHEMA public"))
-    finally:
-        await engine.dispose()
-
-
 async def _setup(url: str) -> AgentDao:
-    await _reset_schema(url)
-    cfg = make_alembic_cfg(url)
-    await asyncio.to_thread(command.upgrade, cfg, "head")
+    await truncate_dao_tables(url)
     return AgentDao(create_test_engine(url))
 
 
@@ -262,7 +249,7 @@ async def _accept_only(
 ) -> tuple[AgentDao, SubmissionReceipt]:
     """受理即止（不派发绑定）：队列修订发生在此阶段（execution.revision=1）。"""
 
-    dao = await _setup(real_embedded_pg.url)
+    dao = await _setup(dao_embedded_url(real_embedded_pg.url))
     await _seed_session(dao, user_scope, session_id)
     receipt = await dao.accept_request(_request(user_scope=user_scope, session_id=session_id, **accept_overrides))
     return dao, receipt
@@ -352,7 +339,7 @@ async def _full_setup(
 ) -> tuple[AgentDao, SubmissionReceipt, str]:
     """受理 → 首派发绑定 → 返回 (dao, 受理回执, round_id)。"""
 
-    dao = await _setup(real_embedded_pg.url)
+    dao = await _setup(dao_embedded_url(real_embedded_pg.url))
     await _seed_session(dao, user_scope, session_id)
     receipt = await dao.accept_request(_request(user_scope=user_scope, session_id=session_id, **accept_overrides))
     bind_receipt: BindActualInputReceipt = await dao.bind_actual_input(
@@ -399,7 +386,7 @@ class TestBindActualInput:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_bind_creates_round_updates_execution_and_event(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt, _ = await _full_setup(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         bind = await dao.bind_actual_input(_bind_request(receipt))
 
         assert bind.round_id.startswith("round_")
@@ -463,7 +450,7 @@ class TestBindActualInput:
     async def test_bind_replay_same_workflow_returns_original_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         """同 workflow_id 同输入重放 → 原事实，零新行（§9.5 workflow UNIQUE）。"""
         dao, receipt, _ = await _full_setup(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         first = await dao.bind_actual_input(_bind_request(receipt))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -477,7 +464,7 @@ class TestBindActualInput:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_bind_same_workflow_different_input_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt, _ = await _full_setup(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await dao.bind_actual_input(_bind_request(receipt))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -493,7 +480,7 @@ class TestBindActualInput:
 
     @pytest.mark.asyncio(loop_scope="session")
     async def test_bind_unknown_execution_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         receipt = await dao.accept_request(_request())
 
@@ -505,7 +492,7 @@ class TestBindActualInput:
     async def test_bind_second_active_round_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """同 execution 已有有效轮 → 第二 workflow 绑定冲突（§9.5 部分唯一）。"""
         dao, receipt, _ = await _full_setup(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await dao.bind_actual_input(_bind_request(receipt))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -521,7 +508,7 @@ class TestBindActualInput:
     async def test_bind_watermarks_monotonic(self, real_embedded_pg: ConnectionInfo) -> None:
         """session/execution 事件水位 GREATEST 推进（R22）。"""
         dao, receipt, _ = await _full_setup(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         bind = await dao.bind_actual_input(_bind_request(receipt))
         async with engine.connect() as conn:
             wm = (
@@ -540,7 +527,7 @@ class TestBindActualInput:
     async def test_bind_uses_authoritative_input_revision(self, real_embedded_pg: ConnectionInfo) -> None:
         """输入版取自权威修订单（受理=1、首次修订=2），不恒为 1（检视 D03）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         rev = await dao.revise_queued(_revise_request(receipt, expected=1))
 
         bind = await dao.bind_actual_input(
@@ -574,7 +561,7 @@ class TestBindActualInput:
     ) -> None:
         """修订先胜：基于旧输入版（expected=1）的冻结载荷不得绑定，零新事实（R2-I16）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         rev = await dao.revise_queued(_revise_request(receipt, expected=1))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -603,7 +590,7 @@ class TestBindActualInput:
     ) -> None:
         """T-07：版号正确但冻结正文是旧版 → INPUT_CONFLICT，零新事实（版号+正文整体核对）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         rev = await dao.revise_queued(_revise_request(receipt, expected=1))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -632,7 +619,7 @@ class TestBindActualInput:
     async def test_bind_frozen_body_without_binding_identity_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """T-07：冻结正文缺派发侧冻结身份 → INPUT_INVALID，零新事实（不猜属于哪一版）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -650,7 +637,7 @@ class TestBindActualInput:
     async def test_bind_invalid_frozen_manifest_json_rejected(self, real_embedded_pg: ConnectionInfo) -> None:
         """T-07：冻结正文不是合法 JSON → INPUT_INVALID，零新事实（不按字符串直写落库）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -665,7 +652,7 @@ class TestBindActualInput:
     async def test_bind_expected_input_revision_ahead_of_head_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """预期版超前于权威头（无对应修订事实）→ REVISION_CONFLICT，不虚标版本（R2-I16/R21）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -696,11 +683,11 @@ class TestBindActualInput:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_bind_same_workflow_other_execution_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         """同 workflow 双摘要相同但 execution 不同 → 冲突，不得跨执行冒认重放（检视 D03）。"""
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
         first = await dao.accept_request(_request(business_request_id="req-1", client_command_id="client-1"))
         second = await dao.accept_request(_request(business_request_id="req-2", client_command_id="client-2"))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await dao.bind_actual_input(_bind_request(first, workflow_id="wf-shared"))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -716,7 +703,7 @@ class TestBindActualInput:
     async def test_bind_replay_requires_matching_code_version_and_node(self, real_embedded_pg: ConnectionInfo) -> None:
         """同 workflow 双摘要相同但代码版/node 不同 → 冲突（检视 D03）。"""
         dao, receipt, _ = await _full_setup(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         with pytest.raises(AgentServiceError) as exc_code:
             await dao.bind_actual_input(_bind_request(receipt, workflow_code_version="wcv-2"))
@@ -747,7 +734,7 @@ class TestAnswerLifecycle:
     async def test_save_answer_cas_and_pending_command(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt, round_id = await _full_setup(real_embedded_pg)
         decision_id = await _seed_decision(dao, receipt, round_id)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         ans = await dao.save_answer(_answer_request(decision_id))
 
@@ -782,7 +769,7 @@ class TestAnswerLifecycle:
         """同命令同规范输入重放 → 原事实零新行（§9.13 save_answer 幂等）。"""
         dao, receipt, round_id = await _full_setup(real_embedded_pg)
         decision_id = await _seed_decision(dao, receipt, round_id)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         first = await dao.save_answer(_answer_request(decision_id))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -798,7 +785,7 @@ class TestAnswerLifecycle:
         """决定已被应答 → 第二应答者 REVISION_CONFLICT（answer_command_id CAS 单胜者）。"""
         dao, receipt, round_id = await _full_setup(real_embedded_pg)
         decision_id = await _seed_decision(dao, receipt, round_id)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await dao.save_answer(_answer_request(decision_id))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -814,7 +801,7 @@ class TestAnswerLifecycle:
     async def test_save_answer_same_key_different_input_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt, round_id = await _full_setup(real_embedded_pg)
         decision_id = await _seed_decision(dao, receipt, round_id)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await dao.save_answer(_answer_request(decision_id))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -858,7 +845,7 @@ class TestAnswerLifecycle:
         consumed + decision.answer_consumed_at（重放返回原时刻）。"""
         dao, receipt, round_id = await _full_setup(real_embedded_pg)
         decision_id = await _seed_decision(dao, receipt, round_id)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         ans = await dao.save_answer(_answer_request(decision_id))
 
         delivered = await dao.mark_answer_delivered(
@@ -924,7 +911,7 @@ class TestGrantCas:
             grant_state="granted",
             parameter_digest="a" * 64,
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         fact = await dao.claim_tool_dispatch(_grant_request("d-1", expected=1))
 
@@ -955,7 +942,7 @@ class TestGrantCas:
             grant_state="granted",
             parameter_digest="a" * 64,
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         first = await dao.claim_tool_dispatch(_grant_request("d-1", expected=1))
         rev_before = await _scalar(engine, sa.select(AgentDecision.revision).where(AgentDecision.decision_id == "d-1"))
 
@@ -995,7 +982,7 @@ class TestGrantCas:
             grant_state="granted",
             parameter_digest="a" * 64,
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         revoked = await dao.revoke_tool_grant(_grant_request("d-1", expected=1))
         assert revoked.grant_state is ToolGrantState.REVOKED
         assert revoked.grant_revision == 2
@@ -1025,7 +1012,7 @@ class TestGrantCas:
             parameter_digest="a" * 64,
         )
         await dao.claim_tool_dispatch(_grant_request("d-1", expected=1))
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         fact = await dao.revoke_tool_grant(_grant_request("d-1", expected=2))
 
@@ -1067,7 +1054,7 @@ class TestGrantCas:
             grant_state="granted",
             parameter_digest="a" * 64,
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         fact = await dao.claim_tool_dispatch(_grant_request("d-1", expected=1, operation_id="op-1"))
 
@@ -1092,7 +1079,7 @@ class TestGrantCas:
             parameter_digest="a" * 64,
             expires_at=datetime.now(UTC) - timedelta(hours=1),
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.claim_tool_dispatch(_grant_request("d-1", expected=1))
@@ -1183,7 +1170,7 @@ class TestGrantCas:
             parameter_digest="a" * 64,
             answer_consumed_at=None,
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
 
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.claim_tool_dispatch(_grant_request("d-1", expected=1))
@@ -1234,7 +1221,7 @@ class TestGrantCas:
             grant_state="granted",
             parameter_digest="a" * 64,
         )
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         identity = MCPServiceIdentity(service_id="svc-1", config_version=1)
         async with engine.begin() as conn:
             await conn.execute(
@@ -1287,7 +1274,7 @@ class TestGrantCas:
 
         await dao.stop_mcp_dispatch_gate(identity)
 
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             raw = (
                 await conn.execute(
@@ -1306,7 +1293,7 @@ class TestReviseQueued:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_revise_creates_m2_s2_and_bumps_revision(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt = await _accept_only(real_embedded_pg, session_id="s1")
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         # 修订前事实基线（M1/1 源/2 边/1 命令）
         assert await _count(engine, "agent_message") == 1
 
@@ -1422,7 +1409,7 @@ class TestReviseQueued:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_revise_stale_revision_conflicts_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
         with pytest.raises(AgentServiceError) as excinfo:
@@ -1437,7 +1424,7 @@ class TestReviseQueued:
     async def test_revise_after_dispatch_conflicts_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         """派发先胜后，即使持派发后的新 revision 也不得修订（检视 D02），零新事实。"""
         dao, receipt, _ = await _full_setup(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         async with engine.connect() as conn:
             dispatched_revision = (
                 await conn.execute(
@@ -1468,7 +1455,7 @@ class TestReviseQueued:
     ) -> None:
         """双交错：修订先胜→派发绑权威版 2 合法；派发后再次修订（持新 revision）拒绝。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         first = await dao.revise_queued(_revise_request(receipt, expected=1))
         bind = await dao.bind_actual_input(
             _bind_request(
@@ -1492,7 +1479,7 @@ class TestReviseQueued:
     ) -> None:
         """T-07：旧修订重放回原 CAS 令牌（expected+1），不混入后续修订推进的新头版本。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         first = await dao.revise_queued(_revise_request(receipt, expected=1))
         second = await dao.revise_queued(
             _revise_request(receipt, client_command_id="rev-2", expected=2, text="再改一次")
@@ -1511,7 +1498,7 @@ class TestReviseQueued:
 
     async def test_revise_replay_same_key_same_input_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         first = await dao.revise_queued(_revise_request(receipt))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -1525,7 +1512,7 @@ class TestReviseQueued:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_revise_same_key_different_input_conflicts(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await dao.revise_queued(_revise_request(receipt))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -1543,7 +1530,7 @@ class TestReviseQueued:
     ) -> None:
         """同修订键同正文换 manifest → INPUT_CONFLICT（检视 D05），零新事实。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         frozen_a = json_doc({"schema_version": 1, "text": "改为研究两家公司", "purpose": "concept"})
         frozen_b = json_doc({"schema_version": 1, "text": "改为研究两家公司", "purpose": "decide"})
         await dao.revise_queued(_revise_request(receipt, manifest_payload=frozen_a))
@@ -1563,7 +1550,7 @@ class TestReviseQueued:
     ) -> None:
         """同修订键同正文同 manifest 换期望版/node → INPUT_CONFLICT（检视 D05），零新事实。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         frozen = json_doc({"schema_version": 1, "text": "改为研究两家公司"})
         await dao.revise_queued(_revise_request(receipt, manifest_payload=frozen))
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
@@ -1586,7 +1573,7 @@ class TestReviseQueued:
     ) -> None:
         """旧摘要行（仅正文）同输入重放返回原事实；同正文换 manifest 仍冲突（D05 兼容路径）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         frozen_a = json_doc({"schema_version": 1, "text": "改为研究两家公司", "purpose": "concept"})
         frozen_b = json_doc({"schema_version": 1, "text": "改为研究两家公司", "purpose": "decide"})
         first = await dao.revise_queued(_revise_request(receipt, manifest_payload=frozen_a))
@@ -1619,7 +1606,7 @@ class TestReviseQueued:
     async def test_revise_rejected_on_archived_session_zero_new_facts(self, real_embedded_pg: ConnectionInfo) -> None:
         """R2-I22：归档会话不得修改待发输入（POLICY_DENIED），零新事实。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await _set_archived(engine)
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
 
@@ -1643,7 +1630,7 @@ class TestReviseQueued:
     async def test_revise_replay_on_archived_session_returns_original(self, real_embedded_pg: ConnectionInfo) -> None:
         """归档后同键重放已有修订：查回原回执，零新事实（重放不受归档门影响）。"""
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         first = await dao.revise_queued(_revise_request(receipt))
         await _set_archived(engine)
         before = {t: await _count(engine, t) for t in _COUNT_TABLES}
@@ -1658,7 +1645,7 @@ class TestReviseQueued:
     @pytest.mark.asyncio(loop_scope="session")
     async def test_revise_after_unarchive_succeeds(self, real_embedded_pg: ConnectionInfo) -> None:
         dao, receipt = await _accept_only(real_embedded_pg)
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         await _set_archived(engine)
         with pytest.raises(AgentServiceError) as excinfo:
             await dao.revise_queued(_revise_request(receipt))
@@ -1697,9 +1684,9 @@ class TestAcceptIdempotentAcrossEntries:
         )
 
     async def test_cold_concurrent_entries_share_single_effect(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         try:
             results = await asyncio.gather(
                 dao.accept_request(_request(client_command_id="entry-ui")),
@@ -1716,9 +1703,9 @@ class TestAcceptIdempotentAcrossEntries:
             await dao.engine.dispose()  # type: ignore[union-attr]  # 释放测试引擎
 
     async def test_repeated_dual_entry_replays_add_no_event(self, real_embedded_pg: ConnectionInfo) -> None:
-        dao = await _setup(real_embedded_pg.url)
+        dao = await _setup(dao_embedded_url(real_embedded_pg.url))
         await _seed_session(dao, "u1", "s1")
-        engine = create_test_engine(real_embedded_pg.url)
+        engine = create_test_engine(dao_embedded_url(real_embedded_pg.url))
         try:
             first = await dao.accept_request(_request(client_command_id="entry-ui"))
             before = await self._snapshot(engine, "req-1")
