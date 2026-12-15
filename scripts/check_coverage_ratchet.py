@@ -20,10 +20,17 @@
     唯一合法降级通道是**新增**的 ``history[].kind == "lower"`` 条目（``reason`` /
     ``approved_by`` 必填，且 ``to_bp`` 与新 ``overall_bp`` / ``watermark_bp`` 一致）；
     ``noise_margin_bp`` 抬升不在豁免范围内（D9）。``--base`` 为全 0 SHA 或该版本无基线
-    文件时按 bootstrap 放行（首次引入场景）。
+    文件时按 bootstrap 放行（首次引入场景）。给出 ``--main-tip`` 且 head 相对 ``--base``
+    发生水位抬升（非 ``lower`` 审批）时，**无条件**强制 ``head.source_tree_sha`` 存在且
+    等于 ``compute_source_tree_sha("HEAD", "python")``：Merge Queue 批处理中前序 PR 改变
+    了源码树，旧自动 PR 携带的旧指纹必然失配而立即标红，防陈旧实测被合入。
 ``--write``
     按实测值抬升基线（``candidate = max(effective, measured - noise_margin)``），带分母
-    缩水守卫；只在抬升时修改文件，永不产生 ``lower`` 条目。
+    缩水守卫；只在抬升时修改文件，永不产生 ``lower`` 条目。**必须**提供 ``--coverage-meta``
+    （``ci-coverage`` 产出的快照元数据，含 ``source_sha`` / ``source_tree_sha`` /
+    ``pyproject_sha256``），核验其指纹与目标源码树（``--expected-tree-sha``，缺省按
+    ``origin/main`` 现算）及当前 ``pyproject.toml`` 一致才写盘；不一致时打印
+    ``::warning::`` 并安全跳过（exit 0），写盘同时把 ``source_tree_sha`` 记入基线。
 
 退出码
 ------
@@ -34,13 +41,20 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import re
 import subprocess
 import sys
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+try:  # 直接运行 `python scripts/check_coverage_ratchet.py` 时 scripts/ 即 sys.path[0]
+    import ratchet_common
+except ModuleNotFoundError:  # 以 `scripts.check_coverage_ratchet` 导入（pytest / 其他脚本）
+    from scripts import ratchet_common
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -54,6 +68,9 @@ DENOMINATOR_SHRINK_RATIO = 0.99
 # ``--check``：分母缩水 >2% 阻断 PR（允许常规重构删除 ≤2% 代码；更大幅度的口径调整须走 lower 审批）。
 CHECK_DENOMINATOR_SHRINK_RATIO = 0.98
 ZERO_SHA = "0" * 40
+# 源码树指纹的默认参照（写回目标是 main 的实测工件）。
+DEFAULT_TREE_REV = "origin/main"
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _FULL_BP = 10000
 
 
@@ -73,6 +90,13 @@ def _require_non_negative_int(value: object, label: str) -> int:
     """
     if type(value) is not int or value < 0:
         raise RatchetInputError(f"{label} 必须为非负整数，实际: {value!r}")
+    return value
+
+
+def _require_sha256(value: object, label: str) -> str:
+    """严格校验 64 位小写十六进制 SHA-256 字符串。"""
+    if not isinstance(value, str) or not _SHA256_HEX.fullmatch(value):
+        raise RatchetInputError(f"{label} 必须为 64 位小写十六进制 SHA-256，实际: {value!r}")
     return value
 
 
@@ -114,6 +138,9 @@ def validate_baseline(data: object) -> dict[str, Any]:
         # ``coverage.json`` 覆盖到的源码文件数，不是 ``.coverage.*`` 片段数；片段完整性由
         # ``ci_cd.yml`` 的 combine 步骤断言。
         _require_non_negative_int(last_observed.get(key), f"last_observed.{key}")
+    # 可选新鲜度字段（向后兼容 v1）：由 ``--write`` 写入实测时的 Python 源码树指纹。
+    if data.get("source_tree_sha") is not None:
+        _require_sha256(data["source_tree_sha"], "source_tree_sha")
     history = data.get("history")
     if not isinstance(history, list):
         raise RatchetInputError("history 必须为 JSON 数组")
@@ -196,37 +223,71 @@ def summarize_coverage(path: Path) -> tuple[int, int, int]:
 
 
 def _git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+    try:
+        return ratchet_common.run_git(*args)
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
 
 
 def _verify_rev(rev: str) -> None:
-    result = _git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
-    if result.returncode != 0:
-        raise RatchetInputError(f"git rev 不可解析: {rev!r}")
+    try:
+        ratchet_common.verify_rev(rev)
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
 
 
 def _file_text_in_rev(rev: str, relative_path: str) -> str | None:
     """返回 ``rev:relative_path`` 的内容；该版本无此文件时返回 None。
 
-    用 ``git ls-tree`` 判定「路径不存在」而非 ``cat-file -e`` 的任意失败：后者会把对象缺失
-    （浅历史 / 损坏仓库）也当成「无此文件」，使跨版本校验静默降级为 bootstrap（fail-open）。
+    委托 ``ratchet_common.file_text_in_rev``：用 ``git ls-tree`` 判定「路径不存在」而非
+    ``cat-file -e`` 的任意失败，避免对象缺失被误判为 bootstrap（fail-open）。
     """
-    listing = _git("ls-tree", "--name-only", rev, "--", relative_path)
-    if listing.returncode != 0:
-        raise RatchetInputError(f"读取 {rev} 的目录树失败: {listing.stderr.strip()}")
-    if not listing.stdout.strip():
-        return None
-    result = _git("show", f"{rev}:{relative_path}")
-    if result.returncode != 0:
-        raise RatchetInputError(f"读取 {rev}:{relative_path} 失败: {result.stderr.strip()}")
-    return result.stdout
+    try:
+        return ratchet_common.file_text_in_rev(rev, relative_path)
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
+
+
+def _compute_source_tree_sha(rev: str) -> str:
+    """Python 域源码树指纹（纯文档改动不改变指纹，故文档 PR 不让自动 PR 无故停滞）。"""
+    try:
+        return ratchet_common.compute_source_tree_sha(rev, "python")
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(f"计算 {rev} 的源码树指纹失败: {exc}") from exc
+
+
+def _sha256_file(path: Path) -> str:
+    if not path.is_file():
+        raise RatchetInputError(f"文件不存在，无法核验指纹: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _load_coverage_meta(path: Path | None) -> dict[str, str]:
+    """加载 ``ci-coverage`` 产出的快照元数据（写回新鲜度核验的唯一依据）。"""
+    if path is None:
+        raise RatchetInputError("--write 必须提供 --coverage-meta（写回新鲜度核验）")
+    if not path.is_file():
+        raise RatchetInputError(f"覆盖率快照元数据不存在: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RatchetInputError(f"{path} 不是合法 JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RatchetInputError(f"{path} 根节点必须为 JSON 对象")
+    expected_keys = ("source_sha", "source_tree_sha", "pyproject_sha256")
+    missing = [key for key in expected_keys if not isinstance(data.get(key), str) or not data[key].strip()]
+    if missing:
+        raise RatchetInputError(f"{path} 缺少非空字段: {', '.join(missing)}")
+    _require_sha256(data["source_tree_sha"], "meta.source_tree_sha")
+    _require_sha256(data["pyproject_sha256"], "meta.pyproject_sha256")
+    return {key: str(data[key]) for key in expected_keys}
+
+
+def _expected_tree_sha(explicit: str | None) -> str:
+    """写回目标的源码树指纹：显式给出则校验格式，否则按 ``origin/main`` 现算。"""
+    if explicit is not None:
+        return _require_sha256(explicit.strip(), "--expected-tree-sha")
+    return _compute_source_tree_sha(DEFAULT_TREE_REV)
 
 
 def _fail_under_in_rev(rev: str, fallback: int) -> int:
@@ -432,6 +493,29 @@ def _check_against(
     return True
 
 
+def _raised_beyond(head: dict[str, Any], reference: dict[str, Any]) -> bool:
+    """head 相对 reference 是否发生了水位抬升（``lower`` 审批不在此列）。"""
+    return head["overall_bp"] > reference["overall_bp"] or head["watermark_bp"] > reference["watermark_bp"]
+
+
+def _freshness_violations(head: dict[str, Any]) -> list[str]:
+    """抬升基线的源码树新鲜度硬校验（Merge Queue 批处理安全）。
+
+    只要发生抬升就必须证明「基线里的水位来自当前 HEAD 源码树的实测」：陈旧自动 PR
+    （前序 PR 已改变源码树）会在此立即标红，而不是合入 ``main`` 后才永久红灯。
+    """
+    stored = head.get("source_tree_sha")
+    if not isinstance(stored, str) or not stored:
+        return ["抬升基线缺少 source_tree_sha（必须由 --write 按实测源码树写入）"]
+    current = _compute_source_tree_sha("HEAD")
+    if stored != current:
+        return [
+            f"source_tree_sha {stored[:12]}… 与 HEAD 源码树指纹 {current[:12]}… 不一致"
+            "（自动写回工件已陈旧，需基于最新 main 重跑写回）"
+        ]
+    return []
+
+
 def run_guard(args: argparse.Namespace) -> int:
     head = load_baseline(args.baseline)
     head_fail_under = load_fail_under(args.pyproject.read_text(encoding="utf-8"))
@@ -477,6 +561,12 @@ def run_guard(args: argparse.Namespace) -> int:
         return 1
 
     if main_tip is not None:
+        # 常驻守卫（PR / merge_group）独有的新鲜度硬校验：仅在「相对 base 抬升」时要求。
+        if _raised_beyond(head, base_data):
+            problems = _freshness_violations(head)
+            if problems:
+                print("::error::覆盖率基线抬升的源码树新鲜度校验失败：" + "；".join(problems), file=sys.stderr)
+                return 1
         tip_rev = main_tip.strip()
         _verify_rev(tip_rev)
         tip_data = _load_reference(tip_rev, f"{tip_rev}:{BASELINE_NAME}")
@@ -500,6 +590,19 @@ def _timestamp(value: str | None) -> str:
 def run_write(args: argparse.Namespace) -> int:
     measured, denominator, measured_files = summarize_coverage(args.coverage_file)
     baseline = load_baseline(args.baseline)
+    # 新鲜度核验先行：元数据与目标源码树/当前 pyproject 不一致时安全跳过，绝不写入陈旧水位。
+    meta = _load_coverage_meta(args.coverage_meta)
+    expected_tree = _expected_tree_sha(args.expected_tree_sha)
+    pyproject_sha = _sha256_file(args.pyproject)
+    stale: list[str] = []
+    if meta["source_tree_sha"] != expected_tree:
+        stale.append(f"工件 source_tree_sha {meta['source_tree_sha'][:12]}… != 目标 {expected_tree[:12]}…")
+    if meta["pyproject_sha256"] != pyproject_sha:
+        stale.append(f"工件 pyproject_sha256 {meta['pyproject_sha256'][:12]}… != 当前 {pyproject_sha[:12]}…")
+    if stale:
+        print("::warning::覆盖率工件与目标源码树不一致，安全跳过写回：" + "；".join(stale))
+        return 0
+
     last_observed = baseline["last_observed"]
     if last_observed["denominator"] > 0 and denominator < last_observed["denominator"] * DENOMINATOR_SHRINK_RATIO:
         print(
@@ -522,6 +625,7 @@ def run_write(args: argparse.Namespace) -> int:
     baseline["watermark_bp"] = candidate
     baseline["updated_at"] = now
     baseline["updated_by_run"] = args.run_url or baseline.get("updated_by_run") or "unknown"
+    baseline["source_tree_sha"] = expected_tree
     baseline["last_observed"] = {
         "measured_bp": measured,
         "denominator": denominator,
@@ -539,10 +643,14 @@ def run_write(args: argparse.Namespace) -> int:
         }
     )
     baseline["history"] = history[-HISTORY_LIMIT:]
-    args.baseline.write_text(json.dumps(baseline, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    try:
+        ratchet_common.atomic_write_text(args.baseline, json.dumps(baseline, indent=2, ensure_ascii=False) + "\n")
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(f"写回基线失败: {exc}") from exc
     print(
         f"write: 基线 {_format_bp(effective)} -> {_format_bp(candidate)}"
-        f"（实测 {_format_bp(measured)}，分母 {denominator}，覆盖文件 {measured_files}）"
+        f"（实测 {_format_bp(measured)}，分母 {denominator}，覆盖文件 {measured_files}，"
+        f"源码树 {expected_tree[:12]}…）"
     )
     return 0
 
@@ -554,6 +662,18 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--guard", action="store_true", help="静态校验基线 schema 与跨版本单调性")
     mode.add_argument("--write", action="store_true", help="按实测值抬升基线")
     parser.add_argument("--coverage-file", type=Path, default=ROOT / "coverage.json", help="coverage.json 路径")
+    parser.add_argument(
+        "--coverage-meta",
+        type=Path,
+        default=None,
+        help="ci-coverage 产出的快照元数据（--write 必填：source_sha / source_tree_sha / pyproject_sha256）",
+    )
+    parser.add_argument(
+        "--expected-tree-sha",
+        dest="expected_tree_sha",
+        default=None,
+        help=f"写回目标的 Python 源码树指纹（缺省按 {DEFAULT_TREE_REV} 现算）",
+    )
     parser.add_argument("--baseline", type=Path, default=ROOT / BASELINE_NAME, help="基线文件路径（HEAD 侧）")
     parser.add_argument("--pyproject", type=Path, default=ROOT / PYPROJECT_NAME, help="pyproject.toml 路径（HEAD 侧）")
     parser.add_argument("--base", default=None, help="对比基准 rev（PR: merge-base；push: event.before）")
