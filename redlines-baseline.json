@@ -1,7 +1,8 @@
 {
-  "schema_version": 1,
-  "description": "R20/R21/R24 存量命中指纹冻结基线（M5-1）：指纹 = 规则|相对路径|命中形态|描述 的 SHA-256 前 16 位，行号不入指纹；只允许收缩，基线外新增命中即阻断。冻结仅表示「存量待整改」，不构成违规合法化。",
-  "updated_at": "2026-12-15T03:24:56Z",
+  "schema_version": 2,
+  "description": "R20/R21/R24/R4_sql 存量命中指纹冻结基线：指纹 = 规则|相对路径|命中形态|描述 的 SHA-256 前 16 位，行号不入指纹；只允许收缩，基线外新增命中即阻断。冻结仅表示「存量待整改」，不构成违规合法化。baseline_commit 为改名继承的信任锚（git diff -M50%）。",
+  "baseline_commit": "4875603b4b0d2d84e7edaca8e2d4a3835f49a4c5",
+  "updated_at": "2026-12-15T11:11:33Z",
   "rules": {
     "R20": {
       "count": 0,
@@ -14,6 +15,116 @@
     "R24": {
       "count": 0,
       "entries": []
+    },
+    "R4_sql": {
+      "count": 17,
+      "entries": [
+        {
+          "fingerprint": "09d4283fc069287e",
+          "path": "data/persistence/daos/express_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT DISTINCT ON (ts_code)\\n                          '",
+          "count": 1
+        },
+        {
+          "fingerprint": "0a3d97bf27424a28",
+          "path": "data/persistence/daos/screener_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n            SELECT trade_date, strategy_name, run_id, COUNT(*) as cnt, MAX(id) '",
+          "count": 1
+        },
+        {
+          "fingerprint": "1cb5199b7dd5cb80",
+          "path": "data/persistence/daos/share_float_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                    SELECT ts_code, ann_date, float_date, float_share,\\n        '",
+          "count": 1
+        },
+        {
+          "fingerprint": "1ef33c7c7e0904e2",
+          "path": "data/persistence/daos/financial_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT DISTINCT ON (ts_code)\\n                          '",
+          "count": 3
+        },
+        {
+          "fingerprint": "32ebfcb028f04c8e",
+          "path": "data/persistence/daos/financial_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                    SELECT ts_code, end_date, ann_date, report_type,\\n          '",
+          "count": 1
+        },
+        {
+          "fingerprint": "39effc74f27f21ea",
+          "path": "data/persistence/daos/financial_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT ts_code, end_date, ann_date, bz_item, bz_sales, '",
+          "count": 1
+        },
+        {
+          "fingerprint": "415f57e513e0e1f4",
+          "path": "data/persistence/daos/top_inst_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT ts_code, trade_date, exalter, side, buy, buy_rat'",
+          "count": 1
+        },
+        {
+          "fingerprint": "4bee9e5e29b90dc1",
+          "path": "data/persistence/daos/holder_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT ts_code, end_date, ann_date, holder_num,\\n       '",
+          "count": 1
+        },
+        {
+          "fingerprint": "642ec8c337b537f3",
+          "path": "data/persistence/daos/financial_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT ts_code, end_date, ann_date, report_type,\\n      '",
+          "count": 1
+        },
+        {
+          "fingerprint": "74132c66f5d10a06",
+          "path": "data/persistence/daos/stock_dao.py",
+          "kind": "fstring",
+          "detail": "'SELECT ts_code, concept_name FROM stock_concepts WHERE ts_code IN ( ) AND concep'",
+          "count": 1
+        },
+        {
+          "fingerprint": "9b5f0d94ed7fc04c",
+          "path": "data/persistence/daos/stk_holdertrade_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                    SELECT ts_code, ann_date, holder_name, holder_type, in_de,\\n'",
+          "count": 1
+        },
+        {
+          "fingerprint": "a1a42018480512bd",
+          "path": "data/persistence/daos/holder_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT DISTINCT ON (ts_code, end_date)\\n                '",
+          "count": 1
+        },
+        {
+          "fingerprint": "d4fa303cd2f8be99",
+          "path": "data/persistence/daos/financial_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT ts_code, end_date, ann_date, cash_div, stk_div, '",
+          "count": 1
+        },
+        {
+          "fingerprint": "d5b84bedb69a8516",
+          "path": "data/persistence/daos/market_dao.py",
+          "kind": "concat",
+          "detail": "'UPDATE market_news AS mn SET \"sentiment\" = COALESCE(v.\"senti'",
+          "count": 1
+        },
+        {
+          "fingerprint": "e6d1fa1d7fd0b89a",
+          "path": "data/persistence/daos/pledge_detail_dao.py",
+          "kind": "fstring",
+          "detail": "'\\n                        SELECT DISTINCT ON (ts_code)\\n                          '",
+          "count": 1
+        }
+      ]
     }
   },
   "history": [
@@ -26,6 +137,12 @@
       "kind": "shrink",
       "at": "2026-12-15T03:24:56Z",
       "reason": "R24 存量 5 处经 as-of 证据行内豁免后收缩基线（5→0）"
+    },
+    {
+      "kind": "bootstrap_rule",
+      "rule": "R4_sql",
+      "at": "2026-12-15T11:11:33Z",
+      "reason": "R4 f-string/字符串拼接 SQL 模板由纯 WARNING 升级为存量冻结 + 新增阻断：首轮实测 16 条 f-string + 1 条 concat 全部冻结（对齐 base 零新增）"
     }
   ]
 }

@@ -77,18 +77,20 @@ from check_redlines import (  # noqa: E402 - sys.path 注入后导入
 )
 
 
-_BASELINE_RULES = ("R20", "R21", "R24")
+_BASELINE_RULES = ("R20", "R21", "R24", "R4_sql")
 
 
 def _write_test_baseline(root: Path, entries_by_rule: dict[str, list[dict[str, object]]] | None = None) -> Path:
-    """在测试用 ROOT 下写入合规的存量基线（缺省三条规则均为空块）。"""
+    """在测试用 ROOT 下写入合规的存量基线（缺省四条规则均为空块）。"""
     entries_by_rule = entries_by_rule or {}
     rules: dict[str, object] = {}
     for rule in _BASELINE_RULES:
         entries = entries_by_rule.get(rule, [])
         rules[rule] = {"count": sum(int(str(entry["count"])) for entry in entries), "entries": entries}
     document = {
-        "schema_version": 1,
+        "schema_version": 2,
+        # 全 0 表示「无改名信任锚」：改名映射自动回退 HEAD，测试不依赖真实提交历史
+        "baseline_commit": "0" * 40,
         "description": "test baseline",
         "updated_at": "2026-12-14T00:00:00Z",
         "rules": rules,
@@ -1883,7 +1885,8 @@ class TestBaselineSchemaFailClosed:
 
     def _payload(self, **overrides: object) -> dict[str, typing.Any]:
         document: dict[str, typing.Any] = {
-            "schema_version": 1,
+            "schema_version": 2,
+            "baseline_commit": "0" * 40,
             "description": "test",
             "updated_at": "2026-12-14T00:00:00Z",
             "rules": {rule: {"count": 0, "entries": []} for rule in _BASELINE_RULES},
@@ -1906,7 +1909,7 @@ class TestBaselineSchemaFailClosed:
 
     def test_wrong_schema_version_raises(self, tmp_path):
         with pytest.raises(RedlineBaselineError) as excinfo:
-            validate_baseline(self._payload(schema_version=2))
+            validate_baseline(self._payload(schema_version=3))
         assert "schema_version" in str(excinfo.value)
 
     def test_unknown_rule_block_raises(self):
@@ -2073,6 +2076,341 @@ class TestBaselineWriteAndPrune:
 
         monkeypatch.setattr(module, "ROOT", tmp_path)
         assert module.main(["--allow-growth"]) == 2
+
+
+class TestR4SqlFreeze:
+    """R4_sql：f-string / 拼接 SQL 的存量冻结与新增阻断（v2 基线，替代纯 WARNING）。"""
+
+    _FSTRING = 'async def f():\n    sql = f"SELECT DISTINCT ON (ts_code) {cols}"\n'
+    _FSTRING_DETAIL = repr("SELECT DISTINCT ON (ts_code) ")
+    _CONCAT = 'async def f():\n    sql = "INSERT INTO t (" + cols + ")"\n'
+    _CONCAT_DETAIL = repr("INSERT INTO t (")
+
+    def _run(self, tmp_path, monkeypatch, source: str, entries: dict[str, list[dict[str, object]]] | None = None):
+        import check_redlines as module
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(exist_ok=True)
+        (data_dir / "dao_sample.py").write_text(source, encoding="utf-8")
+        _write_test_baseline(tmp_path, entries)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        return module.check_R4_fstring_sql()
+
+    def test_new_fstring_hit_blocks(self, tmp_path, monkeypatch):
+        errors = self._run(tmp_path, monkeypatch, self._FSTRING)
+        assert _added_errors(errors, "R4_sql"), errors
+        assert any("f-string" in err for err in errors)
+
+    def test_frozen_fstring_hit_passes(self, tmp_path, monkeypatch):
+        entries = {"R4_sql": [_frozen_entry("R4_sql", "data/dao_sample.py", "fstring", self._FSTRING_DETAIL)]}
+        assert self._run(tmp_path, monkeypatch, self._FSTRING, entries) == []
+
+    def test_frozen_count_growth_blocks(self, tmp_path, monkeypatch):
+        """同文件同形态出现两次 → 计数增加即视为新增（冻结的是存在性而非放行）。"""
+        entries = {"R4_sql": [_frozen_entry("R4_sql", "data/dao_sample.py", "fstring", self._FSTRING_DETAIL)]}
+        doubled = self._FSTRING + '    sql2 = f"SELECT DISTINCT ON (ts_code) {cols2}"\n'
+        assert _added_errors(self._run(tmp_path, monkeypatch, doubled, entries), "R4_sql")
+
+    def test_new_concat_hit_blocks(self, tmp_path, monkeypatch):
+        errors = self._run(tmp_path, monkeypatch, self._CONCAT)
+        assert _added_errors(errors, "R4_sql"), errors
+        assert any("INSERT INTO t (" in err for err in errors)
+
+    def test_noqa_with_reason_exempts(self, tmp_path, monkeypatch):
+        source = 'async def f():\n    sql = f"SELECT {cols} FROM t"  # noqa: R4 合法 SQL 模板，列名来自 ORM 元数据\n'
+        assert self._run(tmp_path, monkeypatch, source) == []
+
+    def test_noqa_without_reason_blocks(self, tmp_path, monkeypatch):
+        source = 'async def f():\n    sql = f"SELECT {cols} FROM t"  # noqa: R4\n'
+        errors = self._run(tmp_path, monkeypatch, source)
+        assert any("缺少 reason" in err for err in errors), errors
+
+
+class TestBaselineSchemaV2:
+    """v1 → v2 迁移：baseline_commit 与 bootstrap_rule 历史的 schema 约束。"""
+
+    def _v2(self, **overrides: object) -> dict[str, typing.Any]:
+        document: dict[str, typing.Any] = {
+            "schema_version": 2,
+            "baseline_commit": "a" * 40,
+            "description": "test",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": {rule: {"count": 0, "entries": []} for rule in _BASELINE_RULES},
+            "history": [],
+        }
+        document.update(overrides)
+        return document
+
+    def test_v1_accepted_only_with_allow_v1(self):
+        legacy = {
+            "schema_version": 1,
+            "description": "legacy",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": {rule: {"count": 0, "entries": []} for rule in ("R20", "R21", "R24")},
+            "history": [],
+        }
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(legacy)
+        assert "schema_version" in str(excinfo.value)
+        validate_baseline(legacy, allow_v1=True)
+
+    def test_v2_requires_baseline_commit(self):
+        document = self._v2()
+        del document["baseline_commit"]
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "baseline_commit" in str(excinfo.value)
+
+    def test_v2_rejects_short_commit(self):
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(self._v2(baseline_commit="abc123"))
+        assert "baseline_commit" in str(excinfo.value)
+
+    def test_bootstrap_rule_requires_registered_rule(self):
+        history = [{"kind": "bootstrap_rule", "rule": "R99", "at": "2026-12-14T00:00:00Z", "reason": "x"}]
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(self._v2(history=history))
+        assert "bootstrap_rule" in str(excinfo.value)
+
+    def test_bootstrap_rule_requires_reason(self):
+        history = [{"kind": "bootstrap_rule", "rule": "R4_sql", "at": "2026-12-14T00:00:00Z"}]
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(self._v2(history=history))
+        assert "reason" in str(excinfo.value)
+
+    def test_bootstrap_rule_valid(self):
+        history = [{"kind": "bootstrap_rule", "rule": "R4_sql", "at": "2026-12-14T00:00:00Z", "reason": "首次纳管"}]
+        validate_baseline(self._v2(history=history))
+
+
+class TestGuardMonotonicity:
+    """``--guard``：跨版本只减不增 + 首次纳管 bootstrap_rule + 改名继承。"""
+
+    def _doc(self, entries_by_rule: dict[str, list[dict[str, object]]], history: list | None = None) -> dict:
+        rules = {}
+        for rule in _BASELINE_RULES:
+            entries = entries_by_rule.get(rule, [])
+            rules[rule] = {"count": sum(int(str(e["count"])) for e in entries), "entries": entries}
+        return {
+            "schema_version": 2,
+            "baseline_commit": "a" * 40,
+            "description": "test",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": rules,
+            "history": history or [],
+        }
+
+    def test_shrink_allowed(self):
+        import check_redlines as module
+
+        entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        base = self._doc({"R4_sql": [entry]})
+        head = self._doc({})
+        assert module._guard_violations(head, base) == []
+
+    def test_growth_without_history_blocks(self):
+        import check_redlines as module
+
+        entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        base = self._doc({})
+        head = self._doc({"R4_sql": [entry]})
+        violations = module._guard_violations(head, base)
+        assert any("新增" in item for item in violations), violations
+
+    def test_growth_with_new_grow_history_allowed(self):
+        import check_redlines as module
+
+        entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        base = self._doc({})
+        grow = [{"kind": "grow", "at": "2026-12-15T00:00:00Z", "reason": "CODEOWNERS 批准的合法例外"}]
+        head = self._doc({"R4_sql": [entry]}, history=grow)
+        assert module._guard_violations(head, base) == []
+
+    def test_new_rule_block_requires_bootstrap_rule(self):
+        import check_redlines as module
+
+        legacy_base = {
+            "schema_version": 1,
+            "description": "legacy",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": {rule: {"count": 0, "entries": []} for rule in ("R20", "R21", "R24")},
+            "history": [],
+        }
+        entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        head = self._doc({"R4_sql": [entry]})
+        assert any("bootstrap_rule" in item for item in module._guard_violations(head, legacy_base))
+        head["history"] = [
+            {"kind": "bootstrap_rule", "rule": "R4_sql", "at": "2026-12-15T00:00:00Z", "reason": "首次纳管"}
+        ]
+        assert module._guard_violations(head, legacy_base) == []
+
+    def test_renamed_path_inherits_freeze(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {"data/old.py": "data/new.py"})
+        base = self._doc({"R4_sql": [_frozen_entry("R4_sql", "data/old.py", "fstring", "'SELECT '")]})
+        head = self._doc({"R4_sql": [_frozen_entry("R4_sql", "data/new.py", "fstring", "'SELECT '")]})
+        assert module._guard_violations(head, base) == []
+
+    def test_tip_regression_blocks(self):
+        """基准有、main 已收缩、HEAD 仍保留 → 判定分支落后（须 rebase）。"""
+        import check_redlines as module
+
+        entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        base = self._doc({"R4_sql": [entry]})
+        head = self._doc({"R4_sql": [entry]})
+        tip = self._doc({})
+        assert any("main-tip" in item for item in module._guard_tip_violations(head, tip, base))
+
+    def test_tip_new_bootstrap_not_flagged(self):
+        """本次新增的冻结（基准里没有）不在 tip 里属正常，不得判为落后。"""
+        import check_redlines as module
+
+        entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        legacy_base = {
+            "schema_version": 1,
+            "description": "legacy",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": {rule: {"count": 0, "entries": []} for rule in ("R20", "R21", "R24")},
+            "history": [],
+        }
+        head = self._doc({"R4_sql": [entry]})
+        tip = self._doc({})
+        assert module._guard_tip_violations(head, tip, legacy_base) == []
+
+    def test_guard_without_base_checks_schema_only(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = _write_test_baseline(tmp_path)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert module.main(["--guard", "--baseline", str(target)]) == 0
+        assert "schema 通过" in out.getvalue()
+
+    def test_guard_violations_detect_missing_bootstrap_rule(self, tmp_path, monkeypatch):
+        """v1 基准无 R4_sql 块时，HEAD 新增该块必须带 bootstrap_rule 留痕。"""
+        import check_redlines as module
+
+        target = _write_test_baseline(
+            tmp_path,
+            {"R4_sql": [_frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")]},
+        )
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        legacy_base = {
+            "schema_version": 1,
+            "description": "legacy",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": {rule: {"count": 0, "entries": []} for rule in ("R20", "R21", "R24")},
+            "history": [],
+        }
+        violations = module._guard_violations(json.loads(target.read_text(encoding="utf-8")), legacy_base)
+        assert any("bootstrap_rule" in item for item in violations), violations
+
+
+class TestPruneAndSnapshot:
+    """``--prune-baseline`` 幂等 + 静态快照消费（新鲜度不符安全跳过）。"""
+
+    def test_prune_without_changes_does_not_rewrite(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = _write_test_baseline(tmp_path)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        before = target.read_text(encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert module.main(["--prune-baseline", "--baseline", str(target)]) == 0
+        assert "无实质变化" in out.getvalue()
+        assert target.read_text(encoding="utf-8") == before
+
+    def _snapshot(self, path: Path, *, source_sha: str = "b" * 40, tree_sha: str = "c" * 64) -> Path:
+        document = {
+            "schema_version": 1,
+            "metric": "redlines",
+            "source_sha": source_sha,
+            "source_tree_sha": tree_sha,
+            "pyproject_sha256": "",
+            "data": {"rules": {rule: {"count": 0, "entries": []} for rule in _BASELINE_RULES}},
+        }
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
+    def test_prune_with_snapshot_shrinks_and_advances_commit(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = _write_test_baseline(
+            tmp_path,
+            {
+                "R24": [
+                    _frozen_entry("R24", "strategies/gone.py", "snapshot_field", "引用当前快照行业维度 'sw_industry'")
+                ]
+            },
+        )
+        snapshot = self._snapshot(tmp_path / "redlines-snapshot.json")
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        code = module.main(
+            [
+                "--prune-baseline",
+                "--baseline",
+                str(target),
+                "--snapshot",
+                str(snapshot),
+                "--expected-sha",
+                "b" * 40,
+                "--expected-tree-sha",
+                "c" * 64,
+            ]
+        )
+        assert code == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["rules"]["R24"]["count"] == 0
+        assert document["baseline_commit"] == "b" * 40
+        assert document["history"][-1]["kind"] == "shrink"
+
+    def test_stale_snapshot_skips_write(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = _write_test_baseline(
+            tmp_path, {"R24": [_frozen_entry("R24", "strategies/gone.py", "snapshot_field", "d")]}
+        )
+        snapshot = self._snapshot(tmp_path / "redlines-snapshot.json")
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        before = target.read_text(encoding="utf-8")
+        code = module.main(
+            ["--prune-baseline", "--baseline", str(target), "--snapshot", str(snapshot), "--expected-sha", "d" * 40]
+        )
+        assert code == 0
+        assert target.read_text(encoding="utf-8") == before
+
+    def test_snapshot_requires_metric(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = _write_test_baseline(tmp_path)
+        bad = tmp_path / "bad.json"
+        bad.write_text(json.dumps({"schema_version": 1, "metric": "weak_assertions", "data": {}}), encoding="utf-8")
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--prune-baseline", "--baseline", str(target), "--snapshot", str(bad)]) == 2
+        assert "redlines" in err.getvalue()
+
+    def test_dump_snapshot_schema(self, tmp_path, monkeypatch):
+        import argparse
+
+        import check_redlines as module
+
+        _write_test_baseline(tmp_path)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        target = tmp_path / "snapshots" / "redlines.json"
+        args = argparse.Namespace(dump_snapshot=target, source_sha="a" * 40)
+        with module._scan_context():
+            assert module._dump_snapshot(args) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["schema_version"] == 1
+        assert document["metric"] == "redlines"
+        assert document["source_sha"] == "a" * 40
+        assert len(document["source_tree_sha"]) == 64
+        assert set(document["data"]["rules"]) == set(_BASELINE_RULES)
 
 
 class TestScanCacheStillEffective:
@@ -2524,7 +2862,7 @@ class TestGBKEncodingCompatibility:
         """
         scripts_dst = tmp_path / "scripts"
         scripts_dst.mkdir()
-        for name in ("check_redlines.py", "prototype_business_redlines.py"):
+        for name in ("check_redlines.py", "prototype_business_redlines.py", "ratchet_common.py"):
             shutil.copy2(ROOT / "scripts" / name, scripts_dst / name)
         data_dir = tmp_path / "data"
         (data_dir / "persistence").mkdir(parents=True)

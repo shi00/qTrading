@@ -20,13 +20,27 @@
 - R21 缺失值伪装：扫描 services/strategies 下业务语义字段被填充 0 / 50
   （复用 scripts/prototype_business_redlines.py 的 MissingMaskingVisitor，单一实现避免双实现漂移）
 
-R20 / R21 / R24 为「存量指纹冻结 + 新增即阻断」（M5-1，抢在 ruleset-changelog 的 2026-12-31
-升级期限前落地）：存量命中登记在仓库根 ``redlines-baseline.json``，扫描时基线内命中以
-``[FROZEN]`` 输出且不阻断（避免存量误报阻塞所有 PR），**基线外新命中一律阻断**（新增单位
-错误 / 缺失值伪装 / 前视偏差从第一个 PR 起被拦）。基线只允许收缩：``--prune-baseline`` /
-``--write-baseline`` 为显式、一次性入口，扩增须 ``--allow-growth --reason`` 并在 PR 中经
-CODEOWNERS 审批。**冻结的是「检测命中的存在性」，不是把违规合法化**——R21 的缺失值伪装语义
-不变：存量冻结条目仍是待整改项，新增伪装赋值（含同类形态的重复出现）照常阻断。
+R20 / R21 / R24 / R4_sql 为「存量指纹冻结 + 新增即阻断」（M5-1，抢在 ruleset-changelog 的
+2026-12-31 升级期限前落地）：存量命中登记在仓库根 ``redlines-baseline.json``，扫描时基线内
+命中以 ``[FROZEN]`` 输出且不阻断（避免存量误报阻塞所有 PR），**基线外新命中一律阻断**（新增
+单位错误 / 缺失值伪装 / 前视偏差 / f-string 拼接 SQL 从第一个 PR 起被拦）。基线只允许收缩：
+``--prune-baseline`` / ``--write-baseline`` 为显式、一次性入口，扩增须 ``--allow-growth --reason``
+并在 PR 中经 CODEOWNERS 审批。**冻结的是「检测命中的存在性」，不是把违规合法化**——R21 的
+缺失值伪装语义不变：存量冻结条目仍是待整改项，新增伪装赋值（含同类形态的重复出现）照常阻断。
+
+R4_sql 语义升级（v2 基线）：R4 f-string / 字符串 `+` 拼接 SQL 模板由纯 WARNING 转为
+「存量冻结 + 新增阻断」，原 17 条存量（16 f-string + 1 concat）以 ``history[].kind ==
+"bootstrap_rule"`` 冻结在 ``rules.R4_sql``；``check_R4_fstring_sql()`` 函数名与 ``_run_checks()``
+调用入口保持不变（`docs/governance/redlines.yml` 的 `R4.checks` 依赖它），行内豁免沿用
+``# noqa: R4 <reason>``（reason 必填）。
+
+跨版本守卫与收缩（v2 起）：``--guard [--base <rev>] [--main-tip <rev>]`` 只校验基线的
+schema 自洽与「相对基准只减不增」（扩增须新增 ``history[].kind == "grow"`` + reason，首次
+纳管规则须新增 ``history[].kind == "bootstrap_rule"`` + rule + reason），入驻常驻
+``coverage-ratchet-guard``；``--prune-baseline`` 幂等（0 变化不写盘、不推进 updated_at /
+history），并支持 ``--snapshot`` 消费常驻守卫产出的静态快照（``--expected-sha`` /
+``--expected-tree-sha`` 校验新鲜度）。默认门禁、``--guard`` 与 ``--prune-baseline`` 共用同一套
+``git diff -M50%`` 改名映射：基线路径按 ``git mv`` 迁移，改名文件不会被二次判新。
 
 退出码：0 通过，1 失败（扫描输入不可读/不可解析/关键白名单缺失时同样返回 1，失败关闭），
 2 存量基线不可信（缺失 / 损坏 / schema 不合规，失败关闭——绝不静默降级为「全部放行」）。
@@ -57,6 +71,7 @@ import dataclasses
 import hashlib
 import io
 import json
+import os
 import re
 import sys
 import tokenize
@@ -67,9 +82,11 @@ from io import TextIOWrapper
 from pathlib import Path
 
 try:  # 同目录兄弟脚本: 经 `python scripts/check_redlines.py` 运行时 scripts/ 已在 sys.path[0]
+    import ratchet_common
     from prototype_business_redlines import MissingMaskingVisitor
 except ImportError:  # 以 scripts.check_redlines 模块形式导入（scripts/ 不在 sys.path）时兜底
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ratchet_common
     from prototype_business_redlines import MissingMaskingVisitor
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -417,39 +434,33 @@ def check_R4_literal_assignments() -> list[str]:
     return errors
 
 
-def _check_R4_fstring_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
-    """纯函数：检查"以 SQL 关键字开头"的 f-string 模板（绕过路径 2：f-string 拼接）。
+def _R4_fstring_hits(tree: ast.Module, source_path: Path) -> list[RedlineHit]:
+    """纯函数：收集"以 SQL 关键字开头"的 f-string 模板命中（绕过路径 2：f-string 拼接）。
 
-    WARNING 语义：DAO 层存在合法 SQL 模板 f-string（报告 03 C7），故不阻断，
-    仅提示人工确认拼接值已参数化。
+    命中形态 ``kind="fstring"``、``detail`` 仅保留 SQL 片段 ``repr``（不含行号），
+    作为 ``rules.R4_sql`` 的冻结指纹组成；DAO 层合法 SQL 模板的存量已冻结不阻断，
+    新增命中阻断，须参数化或加 ``# noqa: R4 <reason>``。
     """
-    warnings: list[str] = []
-    rel = source_path.relative_to(ROOT)
+    hits: list[RedlineHit] = []
+    path = _rel_posix(source_path)
     for node in _facts_for(tree, source_path).of(ast.JoinedStr):
         consts = [v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)]
         joined = " ".join(consts)
         if _SQL_KEYWORD_LEAD_RE.search(joined):
-            warnings.append(
-                f"{rel}:{node.lineno}: R4 f-string 以 SQL 关键字开头 — 合法 SQL 模板可忽略；"
-                f"若拼接外部输入须参数化 (asyncpg $1, $2, ...): {joined[:80]!r}"
-            )
-    return warnings
+            hits.append(RedlineHit("R4_sql", path, node.lineno, "fstring", repr(joined[:80])))
+    return hits
 
 
-def _check_R4_string_concat_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
-    """纯函数：检查"以 SQL 关键字开头的字符串字面量参与 BinOp `+` 拼接"（绕过路径 2b）。
+def _R4_concat_hits(tree: ast.Module, source_path: Path) -> list[RedlineHit]:
+    """纯函数：收集"以 SQL 关键字开头的字符串字面量参与 BinOp `+` 拼接"命中（绕过路径 2b）。
 
     OSS 检视 E2 补充：ruff S608 能识别硬编码 SQL 表达式拼接（17 条），但项目自研
-    check_R4_fstring_sql 仅覆盖 f-string 形态，对普通字符串 `+` 拼接（如
-    ``sql_insert = "INSERT INTO ..." + col_str + ...``，stock_dao.py:288）存在盲区。
-    此处补同语义 WARNING 对齐：DAO 层存在合法占位符拼接（列名来自 ORM 元数据 /
-    确定性整数编号），故不阻断，仅提示人工确认拼接值非用户输入。
+    R4 f-string 检测仅覆盖 f-string 形态，对普通字符串 `+` 拼接（如
+    ``sql_insert = "INSERT INTO ..." + col_str + ...``，stock_dao.py）存在盲区。
+    此处补同语义命中（``kind="concat"``），存量由 ``rules.R4_sql`` 冻结。
     """
-    warnings: list[str] = []
-    try:
-        rel = source_path.relative_to(ROOT)
-    except ValueError:
-        rel = source_path
+    hits: list[RedlineHit] = []
+    path = _rel_posix(source_path)
     for node in _facts_for(tree, source_path).of(ast.BinOp):
         if not isinstance(node.op, ast.Add):
             continue
@@ -459,36 +470,61 @@ def _check_R4_string_concat_in_tree(tree: ast.Module, source_path: Path) -> list
             continue
         if not _SQL_KEYWORD_LEAD_RE.search(left.value):
             continue
-        if _line_has_noqa_marker(source_path, node.lineno, _R4_NOQA_MARKER):
-            continue
-        warnings.append(
-            f"{rel}:{node.lineno}: R4 字符串拼接以 SQL 关键字开头（OSS E2 盲区补齐）— "
-            f"合法占位符拼接可忽略；若拼接外部输入须参数化 (asyncpg $1, $2, ...): {left.value[:60]!r}"
+        hits.append(RedlineHit("R4_sql", path, node.lineno, "concat", repr(left.value[:60])))
+    return hits
+
+
+def _render_R4_sql_hit(hit: RedlineHit) -> str:
+    """``R4_sql`` 命中的可读消息（区分 f-string 与 `+` 拼接两种形态）。"""
+    if hit.kind == "fstring":
+        return (
+            f"{hit.path}:{hit.lineno}: R4 f-string 以 SQL 关键字开头 — 合法 SQL 模板可忽略；"
+            f"若拼接外部输入须参数化 (asyncpg $1, $2, ...): {hit.detail}"
         )
-    return warnings
+    return (
+        f"{hit.path}:{hit.lineno}: R4 字符串拼接以 SQL 关键字开头（OSS E2 盲区补齐）— "
+        f"合法占位符拼接可忽略；若拼接外部输入须参数化 (asyncpg $1, $2, ...): {hit.detail}"
+    )
 
 
-def check_R4_fstring_sql() -> int:
-    """R4 补充（review07-G18）：f-string 与字符串拼接 SQL 模板检测，WARNING 输出到 stderr（不阻断）。
+def _check_R4_fstring_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
+    """纯函数：f-string SQL 模板的可读消息（WARNING 文案，契约测试直调）。"""
+    return [_render_R4_sql_hit(hit) for hit in _R4_fstring_hits(tree, source_path)]
 
-    返回 WARNING 条数，供 main() 汇总显示（GATE-05：[PASS] 输出须明示 WARNING 计数，
-    避免只看 [PASS] 误以为零违规）。
-    """
-    warnings: list[str] = []
+
+def _check_R4_string_concat_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
+    """纯函数：字符串 `+` 拼接 SQL 模板的可读消息（``# noqa: R4`` 行内豁免）。"""
+    return [
+        _render_R4_sql_hit(hit)
+        for hit in _R4_concat_hits(tree, source_path)
+        if not _line_has_noqa_marker(source_path, hit.lineno, _R4_NOQA_MARKER)
+    ]
+
+
+def _collect_R4_sql_hits() -> tuple[list[RedlineHit], list[str]]:
+    """收集 R4_sql 命中（已应用 ``# noqa: R4 <reason>``），返回 (命中, 豁免缺 reason 的错误)。"""
+    hits: list[RedlineHit] = []
     for dir_name in ("data", "services", "strategies", "app", "core", "utils", "ui"):
         target_dir = ROOT / dir_name
         if not target_dir.exists():
             continue
         for p in _iter_py_files(target_dir):
             tree = _parse_module(p)
-            warnings.extend(_check_R4_fstring_in_tree(tree, p))
-            # OSS E2: 补齐 BinOp `+` 拼接形态（stock_dao 类，ruff S608 与自研检查的盲区）
-            warnings.extend(_check_R4_string_concat_in_tree(tree, p))
-    if warnings:
-        print("[WARN] R4 f-string/字符串拼接 SQL 模板（合法用法可忽略，拼接外部输入须参数化）：", file=sys.stderr)
-        for w in warnings:
-            print(f"  - {w}", file=sys.stderr)
-    return len(warnings)
+            hits.extend(_R4_fstring_hits(tree, p))
+            hits.extend(_R4_concat_hits(tree, p))
+    return _split_noqa("R4", hits)
+
+
+def check_R4_fstring_sql() -> list[str]:
+    """R4_sql：f-string 与字符串拼接 SQL 模板（存量冻结 + 新增阻断）。
+
+    保留函数名与 ``_run_checks()`` 调用入口（``docs/governance/redlines.yml`` 的 ``R4.checks``
+    与文档一致性门禁依赖它）；内部复用 ``RedlineHit("R4_sql", ...)`` + ``_frozen_rule_gate``，
+    与 R20/R21/R24 同一套冻结语义。行内豁免沿用 ``# noqa: R4 <reason>``（reason 必填，
+    映射到 ``R4_sql`` 规则）。
+    """
+    hits, noqa_errors = _collect_R4_sql_hits()
+    return _frozen_rule_gate("R4_sql", hits, noqa_errors)
 
 
 # DAT-08: text(f"...") / sa.text(f"...") 形态检测（ERROR）
@@ -1771,12 +1807,20 @@ def check_no_component_render_side_effects() -> list[str]:
 # ============================================================================
 
 BASELINE_NAME = "redlines-baseline.json"
-BASELINE_SCHEMA_VERSION = 1
+BASELINE_SCHEMA_VERSION = 2
 _HISTORY_LIMIT = 20
-_FROZEN_RULES: tuple[str, ...] = ("R20", "R21", "R24")
-_RULE_TITLES: dict[str, str] = {"R20": "单位未核对", "R21": "缺失值伪装", "R24": "时点正确性"}
+_FROZEN_RULES: tuple[str, ...] = ("R20", "R21", "R24", "R4_sql")
+_LEGACY_RULES: tuple[str, ...] = ("R20", "R21", "R24")
+_RULE_TITLES: dict[str, str] = {
+    "R20": "单位未核对",
+    "R21": "缺失值伪装",
+    "R24": "时点正确性",
+    "R4_sql": "f-string/拼接 SQL",
+}
 _FINGERPRINT_RE = re.compile(r"^[0-9a-f]{16}$")
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ABSOLUTE_PATH_RE = re.compile(r"^(?:[A-Za-z]:|[\\/])")
+_HISTORY_KINDS = frozenset({"bootstrap", "bootstrap_rule", "shrink", "grow"})
 # 行内豁免：`# noqa: R20 <reason>`（reason 必填）。锚定注释起始，`# # noqa:` 这类
 # 「被注释掉的豁免」不命中；字符串 / 文档串里的 `#` 由词法器切分，不参与匹配。
 _NOQA_REDLINE_RE = re.compile(r"#\s*noqa:\s*((?:R\d+)(?:\s*,\s*R\d+)*)\s*(?:[:：\-—]\s*)?(.*)$")
@@ -1838,34 +1882,51 @@ def _validate_history_entry(entry: object) -> None:
     if not isinstance(entry, dict):
         raise RedlineBaselineError(f"history 条目必须为 JSON 对象，实际: {entry!r}")
     kind = entry.get("kind")
-    if kind not in {"bootstrap", "shrink", "grow"}:
-        raise RedlineBaselineError(f"history 条目 kind 必须为 bootstrap/shrink/grow，实际: {kind!r}")
+    if kind not in _HISTORY_KINDS:
+        raise RedlineBaselineError(f"history 条目 kind 必须为 {'/'.join(sorted(_HISTORY_KINDS))}，实际: {kind!r}")
     at = entry.get("at")
     if not isinstance(at, str) or not at.strip():
         raise RedlineBaselineError("history 条目缺少非空 at 时间戳")
-    if kind == "grow":
+    if kind in {"grow", "bootstrap_rule"}:
         reason = entry.get("reason")
         if not isinstance(reason, str) or not reason.strip():
-            raise RedlineBaselineError("history(grow) 缺少非空 reason（放宽容量的审批留痕）")
+            raise RedlineBaselineError(f"history({kind}) 缺少非空 reason（放宽容量的审批留痕）")
+    if kind == "bootstrap_rule":
+        rule = entry.get("rule")
+        if rule not in _FROZEN_RULES:
+            raise RedlineBaselineError(f"history(bootstrap_rule) 的 rule 必须为 {list(_FROZEN_RULES)}，实际: {rule!r}")
 
 
-def validate_baseline(data: object, label: str = BASELINE_NAME) -> None:
-    """校验基线结构，不合规即抛 RedlineBaselineError（fail-closed，不做部分容错）。"""
+def validate_baseline(data: object, label: str = BASELINE_NAME, *, allow_v1: bool = False) -> None:
+    """校验基线结构，不合规即抛 RedlineBaselineError（fail-closed，不做部分容错）。
+
+    ``allow_v1=True`` 仅用于读取 ``--base`` 指向的历史版本（v1 三规则、无 ``baseline_commit``），
+    供 v1 → v2 迁移期兼容判定；HEAD 侧基线一律要求 v2（四规则 + ``baseline_commit``）。
+    """
     if not isinstance(data, dict):
         raise RedlineBaselineError(f"基线根节点必须为 JSON 对象（{label}），实际: {type(data).__name__}")
     version = data.get("schema_version")
-    if type(version) is not int or version != BASELINE_SCHEMA_VERSION:
-        raise RedlineBaselineError(f"schema_version 必须为 {BASELINE_SCHEMA_VERSION}（{label}），实际: {version!r}")
+    if allow_v1 and type(version) is int and version == 1:
+        expected_rules = _LEGACY_RULES
+        require_commit = False
+    elif type(version) is int and version == BASELINE_SCHEMA_VERSION:
+        expected_rules = _FROZEN_RULES
+        require_commit = True
+    else:
+        raise RedlineBaselineError(
+            f"schema_version 必须为 {BASELINE_SCHEMA_VERSION}"
+            f"{'（历史版本可为 1）' if allow_v1 else ''}（{label}），实际: {version!r}"
+        )
     rules = data.get("rules")
     if not isinstance(rules, dict):
         raise RedlineBaselineError(f"基线缺少 rules 对象（{label}）")
-    unknown = sorted(set(rules) - set(_FROZEN_RULES))
+    unknown = sorted(set(rules) - set(expected_rules))
     if unknown:
-        raise RedlineBaselineError(f"基线含未登记规则 {unknown}（{label}；只允许 {list(_FROZEN_RULES)}）")
-    missing = sorted(set(_FROZEN_RULES) - set(rules))
+        raise RedlineBaselineError(f"基线含未登记规则 {unknown}（{label}；只允许 {list(expected_rules)}）")
+    missing = sorted(set(expected_rules) - set(rules))
     if missing:
-        raise RedlineBaselineError(f"基线缺失规则块 {missing}（{label}；三条规则必须全部显式登记，含空块）")
-    for rule in _FROZEN_RULES:
+        raise RedlineBaselineError(f"基线缺失规则块 {missing}（{label}；规则必须全部显式登记，含空块）")
+    for rule in expected_rules:
         block = rules[rule]
         if not isinstance(block, dict):
             raise RedlineBaselineError(f"rules.{rule} 必须为 JSON 对象（{label}）")
@@ -1894,6 +1955,13 @@ def validate_baseline(data: object, label: str = BASELINE_NAME) -> None:
             counted += _require_int(entry.get("count"), f"rules.{rule}.entries[{index}].count", minimum=1)
         if counted != total:
             raise RedlineBaselineError(f"rules.{rule}.count({total}) != 条目 count 之和({counted})（{label}）")
+    if require_commit:
+        commit = data.get("baseline_commit")
+        if not isinstance(commit, str) or _COMMIT_SHA_RE.fullmatch(commit) is None:
+            raise RedlineBaselineError(
+                f"schema_version {BASELINE_SCHEMA_VERSION} 必须带 40 位小写十六进制 baseline_commit（{label}），"
+                f"实际: {commit!r}"
+            )
     history = data.get("history")
     if not isinstance(history, list):
         raise RedlineBaselineError(f"history 必须为 JSON 数组（{label}）")
@@ -1902,17 +1970,22 @@ def validate_baseline(data: object, label: str = BASELINE_NAME) -> None:
 
 
 def _counters_from_document(data: dict[str, typing.Any]) -> dict[str, collections.Counter[str]]:
-    """把已校验的基线文档展开为 {规则: Counter(指纹 → 冻结次数)}。"""
+    """把已校验的基线文档展开为 {规则: Counter(指纹 → 冻结次数)}。
+
+    v1 历史文档没有 ``rules.R4_sql``，缺失规则视为空 Counter（迁移期兼容）。
+    """
     counters: dict[str, collections.Counter[str]] = {}
     for rule in _FROZEN_RULES:
         counter: collections.Counter[str] = collections.Counter()
-        for entry in data["rules"][rule]["entries"]:
-            counter[entry["fingerprint"]] = entry["count"]
+        block = data["rules"].get(rule)
+        if isinstance(block, dict):
+            for entry in block.get("entries", []):
+                counter[entry["fingerprint"]] = entry["count"]
         counters[rule] = counter
     return counters
 
 
-def _read_baseline_document(target: Path) -> dict[str, typing.Any]:
+def _read_baseline_document(target: Path, *, allow_v1: bool = False) -> dict[str, typing.Any]:
     """读取并校验基线原始文档（写入模式需要 history，故保留完整结构）。"""
     try:
         text = target.read_text(encoding="utf-8")
@@ -1925,12 +1998,103 @@ def _read_baseline_document(target: Path) -> dict[str, typing.Any]:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         raise RedlineBaselineError(f"存量基线不是合法 JSON（{target}）：{exc.msg}（第 {exc.lineno} 行）") from exc
-    validate_baseline(data, str(target))
+    validate_baseline(data, str(target), allow_v1=allow_v1)
     return typing.cast(dict[str, typing.Any], data)
 
 
+def _git_base_env() -> str:
+    """``RATCHET_GIT_BASE``（CI 注入的可信改名基准）；未设置或全 0 时返回空串。"""
+    value = (os.environ.get("RATCHET_GIT_BASE") or "").strip()
+    if not value or value == "0" * 40:
+        return ""
+    return value
+
+
+def _load_rename_map(local_document: dict[str, typing.Any] | None = None) -> dict[str, str]:
+    """基线路径的 ``git diff -M50%`` 改名映射 ``旧路径 → 新路径``。
+
+    - CI（``RATCHET_GIT_BASE`` 已注入）：只信 git 中该版本的基线文件，v2 取
+      ``baseline_commit`` 为锚（必须为 HEAD 祖先，否则 fail-closed），v1 安全回退为
+      ``RATCHET_GIT_BASE`` 自身；
+    - 本地 pre-commit（未注入）：若工作区基线为 v2 则取其 ``baseline_commit``，v1 回退为
+      ``HEAD``；比较到 index（``--cached``），尚未提交的 staged ``git mv`` 同样被继承。
+      rebase 等历史重写导致锚点不再是 HEAD 祖先时降级为 HEAD 并告警（本地不阻断提交）。
+    """
+    try:
+        env_base = _git_base_env()
+        if env_base:
+            ratchet_common.verify_rev(env_base)
+            anchor = env_base
+            text = ratchet_common.file_text_in_rev(env_base, BASELINE_NAME)
+            if text is not None:
+                try:
+                    raw = json.loads(text)
+                except json.JSONDecodeError as exc:
+                    raise RedlineBaselineError(f"{env_base}:{BASELINE_NAME} 不是合法 JSON: {exc}") from exc
+                if isinstance(raw, dict) and raw.get("schema_version") == BASELINE_SCHEMA_VERSION:
+                    commit = raw.get("baseline_commit")
+                    if isinstance(commit, str) and _COMMIT_SHA_RE.fullmatch(commit):
+                        if ratchet_common.run_git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                            raise RedlineBaselineError(
+                                f"可信基准 {commit} 不是 HEAD 的祖先（浅历史或基线被回滚），fail-closed"
+                            )
+                        anchor = commit
+            return ratchet_common.detect_git_renames(anchor)
+        anchor = ""
+        if local_document is not None and local_document.get("schema_version") == BASELINE_SCHEMA_VERSION:
+            value = local_document.get("baseline_commit")
+            if isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value) and value.strip("0"):
+                anchor = value
+        if not anchor:
+            if ratchet_common.run_git("rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+                return {}  # 非 Git 环境（解压快照）无改名可得，路径按原样比较
+            anchor = "HEAD"
+        if anchor != "HEAD" and ratchet_common.run_git("merge-base", "--is-ancestor", anchor, "HEAD").returncode != 0:
+            print(
+                f"[WARN] 基线 baseline_commit {anchor[:12]}… 不是 HEAD 祖先（rebase 后历史重写），"
+                "本次以 HEAD 为改名基准",
+                file=sys.stderr,
+            )
+            anchor = "HEAD"
+        return ratchet_common.detect_git_renames(anchor, cached=True)
+    except ratchet_common.RatchetError as exc:
+        raise RedlineBaselineError(f"改名映射计算失败: {exc}") from exc
+
+
+def _migrate_entries(
+    rule: str, entries: list[dict[str, typing.Any]], renames: dict[str, str]
+) -> list[dict[str, typing.Any]]:
+    """按 ``git mv`` 映射迁移基线条目路径并重算指纹；冲突（多旧路径并入同一新路径）合并计数。"""
+    grouped: dict[str, dict[str, typing.Any]] = {}
+    for entry in entries:
+        old_path = str(entry["path"])
+        new_path = renames.get(old_path, old_path)
+        fingerprint = (
+            str(entry["fingerprint"])
+            if new_path == old_path
+            else RedlineHit(rule, new_path, 1, str(entry["kind"]), str(entry["detail"])).fingerprint
+        )
+        existing = grouped.get(fingerprint)
+        if existing is None:
+            grouped[fingerprint] = {**entry, "path": new_path, "fingerprint": fingerprint}
+        else:
+            existing["count"] = int(existing["count"]) + int(entry["count"])
+    return [grouped[key] for key in sorted(grouped)]
+
+
+def _document_with_renames(document: dict[str, typing.Any], renames: dict[str, str]) -> dict[str, typing.Any]:
+    """把基线文档的条目按改名映射迁移后的等价文档（不改原对象）。"""
+    if not renames:
+        return document
+    rules: dict[str, typing.Any] = {}
+    for rule, block in document["rules"].items():
+        entries = _migrate_entries(rule, list(block.get("entries", [])), renames)
+        rules[rule] = {"count": sum(int(entry["count"]) for entry in entries), "entries": entries}
+    return {**document, "rules": rules}
+
+
 def load_baseline(path: Path | None = None) -> dict[str, collections.Counter[str]]:
-    """读取存量基线；默认路径在 ``_scan_context()`` 生命周期内只读一次。
+    """读取存量基线（路径已按 ``git mv`` 迁移）；默认路径在 ``_scan_context()`` 生命周期内只读一次。
 
     缺失 / 损坏 / schema 不合规一律抛 RedlineBaselineError：不得静默降级为「全部放行」
     （新增违规漏过）或「全部阻断」（存量误报阻断所有 PR）。
@@ -1938,7 +2102,8 @@ def load_baseline(path: Path | None = None) -> dict[str, collections.Counter[str
     ctx = _SCAN_CONTEXT.get()
     if path is None and ctx is not None and ctx.baseline is not None:
         return ctx.baseline
-    counters = _counters_from_document(_read_baseline_document(path if path is not None else _baseline_path()))
+    document = _read_baseline_document(path if path is not None else _baseline_path())
+    counters = _counters_from_document(_document_with_renames(document, _load_rename_map(document)))
     if path is None and ctx is not None:
         ctx.baseline = counters
     return counters
@@ -2437,13 +2602,12 @@ def _run_checks() -> int:
         ("R_lazy_import_whitelist", check_R_lazy_import_whitelist()),
         ("UI 渲染期副作用 (UIX-10)", check_no_component_render_side_effects()),
         ("R22 水位线单调性 (D3-m1)", check_R22()),
-        # R20 / R21 / R24：存量指纹冻结（[FROZEN] 不阻断）+ 基线外新增即阻断
+        # R20 / R21 / R24 / R4_sql：存量指纹冻结（[FROZEN] 不阻断）+ 基线外新增即阻断
         ("R20 单位核对 (存量冻结 + 新增阻断)", check_R20()),
         ("R21 缺失值伪装 (存量冻结 + 新增阻断)", check_R21()),
         ("R24 时点正确性 (存量冻结 + 新增阻断)", check_R24()),
+        ("R4_sql f-string/拼接 SQL (存量冻结 + 新增阻断)", check_R4_fstring_sql()),
     ]
-    # R4 f-string SQL 模板为 WARNING（不阻断），输出到 stderr；返回计数供 [PASS] 汇总（GATE-05）
-    warn_count = check_R4_fstring_sql()
     all_errors: list[str] = []
     for _, errs in checks:
         all_errors.extend(errs)
@@ -2455,40 +2619,202 @@ def _run_checks() -> int:
         return 1
 
     print(
-        "[PASS] 红线自动化检查通过（R4/R12/R13/R14/R15/R16 + R_no_bare_ft_colors_in_ui + R_no_bare_font_size_in_ui + R_tushare_token_log + R_lazy_import_whitelist + R4 text(f) DAT-08 + UIX-10 渲染副作用 + R22 水位线单调性 + R20/R21/R24 存量冻结）"
-        + (f"；含 {warn_count} 条 WARNING（R4 f-string SQL，不阻断但请人工复核）" if warn_count else "")
+        "[PASS] 红线自动化检查通过（R4/R12/R13/R14/R15/R16 + R_no_bare_ft_colors_in_ui + R_no_bare_font_size_in_ui + R_tushare_token_log + R_lazy_import_whitelist + R4 text(f) DAT-08 + UIX-10 渲染副作用 + R22 水位线单调性 + R20/R21/R24/R4_sql 存量冻结）"
     )
     return 0
 
 
-def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
-    """写入 / 收缩存量基线（显式、一次性入口；扩增须 ``--allow-growth --reason``）。"""
+# ============================================================================
+# 静态快照（常驻 guard 产出、写回 job 消费）：5 份 *.json 共享同一 schema
+# ============================================================================
+
+SNAPSHOT_SCHEMA_VERSION = 1
+SNAPSHOT_METRIC = "redlines"
+
+
+def _collect_all_hits() -> tuple[dict[str, list[RedlineHit]], list[str]]:
+    """全部冻结规则（R20/R21/R24/R4_sql）的命中与行内豁免缺 reason 错误。"""
     hits_by_rule, noqa_errors = _collect_hits_by_rule()
+    r4_hits, r4_errors = _collect_R4_sql_hits()
+    hits_by_rule["R4_sql"] = r4_hits
+    return hits_by_rule, [*noqa_errors, *r4_errors]
+
+
+def _sha256_file(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _resolve_head_sha() -> str:
+    """当前 HEAD 提交 SHA；非 Git 环境（解压快照）返回全 0（schema 仍合法，改名映射自动跳过）。"""
+    try:
+        result = ratchet_common.run_git("rev-parse", "HEAD")
+    except ratchet_common.RatchetError as exc:
+        raise RedlineBaselineError(f"无法解析 HEAD: {exc}") from exc
+    sha = result.stdout.strip()
+    if result.returncode != 0 or _COMMIT_SHA_RE.fullmatch(sha) is None:
+        return "0" * 40
+    return sha
+
+
+def _rules_payload(hits_by_rule: dict[str, list[RedlineHit]]) -> dict[str, object]:
+    """把各规则命中收敛为基线 ``rules`` 负载（同指纹合并计数，按指纹排序）。"""
+    payload: dict[str, object] = {}
+    for rule in _FROZEN_RULES:
+        entries = _baseline_entries(hits_by_rule.get(rule, []))
+        count = sum(typing.cast(int, entry["count"]) for entry in entries)
+        payload[rule] = {"count": count, "entries": entries}
+    return payload
+
+
+def _dump_snapshot(args: argparse.Namespace) -> int:
+    """默认门禁通过后落盘静态快照（供 ``coverage-ratchet-update`` 零重扫收缩）。"""
+    hits_by_rule, noqa_errors = _collect_all_hits()
     if noqa_errors:
-        print("[FAIL] 行内豁免缺少 reason，拒绝写入基线（先修正注释）：", file=sys.stderr)
+        print("[FAIL] 行内豁免缺少 reason，拒绝产出快照：", file=sys.stderr)
         for err in noqa_errors:
             print(f"  - {err}", file=sys.stderr)
         return 1
+    try:
+        tree_sha = ratchet_common.compute_source_tree_sha("HEAD", "python")
+    except ratchet_common.RatchetError as exc:
+        raise RedlineBaselineError(f"计算 HEAD 源码树指纹失败: {exc}") from exc
+    pyproject = ROOT / "pyproject.toml"
+    document = {
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
+        "metric": SNAPSHOT_METRIC,
+        "source_sha": (args.source_sha or "").strip() or _resolve_head_sha(),
+        "source_tree_sha": tree_sha,
+        "pyproject_sha256": _sha256_file(pyproject) if pyproject.is_file() else "",
+        "data": {"rules": _rules_payload(hits_by_rule)},
+    }
+    target: Path = args.dump_snapshot
+    ratchet_common.atomic_write_text(target, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+    print(f"静态快照已写入 {target}（metric={SNAPSHOT_METRIC}，源码树 {tree_sha[:12]}…）")
+    return 0
+
+
+def _load_snapshot(path: Path) -> dict[str, typing.Any]:
+    """读取常驻 guard 产出的静态快照（schema 不合规 fail-closed）。"""
+    if not path.is_file():
+        raise RedlineBaselineError(f"静态快照不存在: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RedlineBaselineError(f"{path} 不是合法 JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RedlineBaselineError(f"{path} 根节点必须为 JSON 对象")
+    if data.get("schema_version") != SNAPSHOT_SCHEMA_VERSION or data.get("metric") != SNAPSHOT_METRIC:
+        raise RedlineBaselineError(
+            f"{path} 不是 {SNAPSHOT_METRIC} 快照（schema_version={data.get('schema_version')!r}，"
+            f"metric={data.get('metric')!r}）"
+        )
+    payload = data.get("data")
+    if not isinstance(payload, dict) or not isinstance(payload.get("rules"), dict):
+        raise RedlineBaselineError(f"{path} 缺少 data.rules")
+    return data
+
+
+def _snapshot_stale_reasons(snapshot: dict[str, typing.Any], args: argparse.Namespace) -> list[str]:
+    """快照与写回目标的新鲜度差异（非空即安全跳过，绝不写入陈旧快照）。"""
+    problems: list[str] = []
+    expected_sha = (args.expected_sha or "").strip()
+    if expected_sha:
+        if _COMMIT_SHA_RE.fullmatch(expected_sha) is None:
+            raise RedlineBaselineError(f"--expected-sha 必须为 40 位小写十六进制，实际: {expected_sha!r}")
+        if snapshot.get("source_sha") != expected_sha:
+            problems.append(f"快照 source_sha {str(snapshot.get('source_sha'))[:12]}… != 目标 {expected_sha[:12]}…")
+    expected_tree = (args.expected_tree_sha or "").strip()
+    if expected_tree:
+        if re.fullmatch(r"[0-9a-f]{64}", expected_tree) is None:
+            raise RedlineBaselineError(f"--expected-tree-sha 必须为 64 位小写十六进制，实际: {expected_tree!r}")
+        if snapshot.get("source_tree_sha") != expected_tree:
+            problems.append(
+                f"快照 source_tree_sha {str(snapshot.get('source_tree_sha'))[:12]}… != 目标 {expected_tree[:12]}…"
+            )
+    pyproject = ROOT / "pyproject.toml"
+    if pyproject.is_file() and snapshot.get("pyproject_sha256") != _sha256_file(pyproject):
+        problems.append("快照 pyproject_sha256 与当前 pyproject.toml 不一致")
+    return problems
+
+
+def _included_from_snapshot(
+    previous: dict[str, typing.Any],
+    snapshot: dict[str, typing.Any],
+    renames: dict[str, str],
+) -> dict[str, list[RedlineHit]]:
+    """按快照的「仍存在的指纹」收缩基线（计数取 previous 与快照的单调 min）。"""
+    migrated = _document_with_renames(previous, renames)
+    snapshot_rules = typing.cast(dict[str, typing.Any], snapshot["data"]["rules"])
+    included: dict[str, list[RedlineHit]] = {}
+    for rule in _FROZEN_RULES:
+        block = migrated["rules"].get(rule) or {"entries": []}
+        snap_block = snapshot_rules.get(rule)
+        snap_counts: collections.Counter[str] = collections.Counter()
+        if isinstance(snap_block, dict):
+            for entry in snap_block.get("entries", []):
+                snap_counts[str(entry["fingerprint"])] = int(entry["count"])
+        hits: list[RedlineHit] = []
+        for entry in block.get("entries", []):
+            fingerprint = str(entry["fingerprint"])
+            count = min(int(entry["count"]), snap_counts.get(fingerprint, 0))
+            if count <= 0:
+                continue
+            hit = RedlineHit(rule, str(entry["path"]), 1, str(entry["kind"]), str(entry["detail"]))
+            hits.extend([hit] * count)
+        included[rule] = hits
+    return included
+
+
+def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
+    """写入 / 收缩存量基线（显式、一次性入口；扩增须 ``--allow-growth --reason``）。
+
+    ``--prune-baseline`` 幂等：收缩结果与当前 ``rules`` 完全一致（0 条清除 / 0 条迁键）时
+    不更新 ``updated_at``、不追加 ``history``、不写盘。支持 ``--snapshot`` 消费常驻 guard
+    产出的静态快照（校验 ``--expected-sha`` / ``--expected-tree-sha`` 新鲜度后零重扫收缩）。
+    """
     target: Path = args.baseline if args.baseline is not None else _baseline_path()
-    previous = _read_baseline_document(target) if target.is_file() else None
+    previous = _read_baseline_document(target, allow_v1=True) if target.is_file() else None
     if prune_only and previous is None:
         print(f"[FAIL] --prune-baseline 需要已存在的基线文件：{target}", file=sys.stderr)
         return 1
-    previous_counters = _counters_from_document(previous) if previous is not None else None
-    included: dict[str, list[RedlineHit]] = {}
-    growth: dict[str, int] = {}
-    for rule in _FROZEN_RULES:
-        if prune_only:
-            known = previous_counters[rule] if previous_counters is not None else collections.Counter()
-            included[rule] = [hit for hit in hits_by_rule[rule] if hit.fingerprint in known]
-            continue
-        included[rule] = hits_by_rule[rule]
-        if previous_counters is None:
-            continue  # bootstrap：首次生成基线不构成「扩增」
-        seen = collections.Counter(hit.fingerprint for hit in hits_by_rule[rule])
-        added = sum((seen - previous_counters[rule]).values())
-        if added:
-            growth[rule] = added
+
+    snapshot: dict[str, typing.Any] | None = None
+    if args.snapshot is not None:
+        snapshot = _load_snapshot(args.snapshot)
+        stale = _snapshot_stale_reasons(snapshot, args)
+        if stale:
+            print("::warning::红线静态快照与目标源码树不一致，安全跳过收缩：" + "；".join(stale))
+            return 0
+
+    renames = _load_rename_map(previous)
+    if snapshot is not None and previous is not None:
+        included = _included_from_snapshot(previous, snapshot, renames)
+        growth: dict[str, int] = {}
+    else:
+        hits_by_rule, noqa_errors = _collect_all_hits()
+        if noqa_errors:
+            print("[FAIL] 行内豁免缺少 reason，拒绝写入基线（先修正注释）：", file=sys.stderr)
+            for err in noqa_errors:
+                print(f"  - {err}", file=sys.stderr)
+            return 1
+        # 基线侧按改名映射迁移（live 命中的路径已是新路径，无需反向映射）
+        previous_counters = (
+            _counters_from_document(_document_with_renames(previous, renames)) if previous is not None else None
+        )
+        included = {}
+        growth = {}
+        for rule in _FROZEN_RULES:
+            if prune_only:
+                known = previous_counters[rule] if previous_counters is not None else collections.Counter()
+                included[rule] = [hit for hit in hits_by_rule.get(rule, []) if hit.fingerprint in known]
+                continue
+            included[rule] = hits_by_rule.get(rule, [])
+            if previous_counters is None:
+                continue  # bootstrap：首次生成基线不构成「扩增」
+            seen = collections.Counter(hit.fingerprint for hit in included[rule])
+            added = sum((seen - previous_counters[rule]).values())
+            if added:
+                growth[rule] = added
 
     if growth and not (args.allow_growth and args.reason.strip()):
         print(
@@ -2503,32 +2829,171 @@ def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
         )
         return 1
 
+    rules_payload = _rules_payload(included)
+    previous_is_v2 = previous is not None and previous.get("schema_version") == BASELINE_SCHEMA_VERSION
+    if previous is not None and previous_is_v2 and rules_payload == previous["rules"]:
+        print(f"基线无实质变化，不写盘（{target}）")
+        return 0
+
     now = args.now or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     if previous is None:
         history: list[object] = []
         kind = "bootstrap"
+        baseline_commit = _resolve_head_sha()
     else:
         history = list(previous["history"])
         kind = "grow" if growth else "shrink"
+        previous_commit = previous.get("baseline_commit") if previous_is_v2 else None
+        baseline_commit = (
+            previous_commit
+            if isinstance(previous_commit, str) and _COMMIT_SHA_RE.fullmatch(previous_commit)
+            else _resolve_head_sha()
+        )
+    expected_sha = (args.expected_sha or "").strip()
+    if prune_only and expected_sha and _COMMIT_SHA_RE.fullmatch(expected_sha):
+        baseline_commit = expected_sha
+    elif prune_only and renames and baseline_commit.strip("0"):
+        baseline_commit = _resolve_head_sha()
     history.append({"kind": kind, "at": now, "reason": args.reason.strip()})
-    rules_payload: dict[str, object] = {}
-    counts: dict[str, int] = {}
-    for rule in _FROZEN_RULES:
-        entries = _baseline_entries(included[rule])
-        counts[rule] = sum(typing.cast(int, entry["count"]) for entry in entries)
-        rules_payload[rule] = {"count": counts[rule], "entries": entries}
+    counts = {
+        rule: typing.cast(int, typing.cast(dict[str, typing.Any], rules_payload[rule])["count"])
+        for rule in _FROZEN_RULES
+    }
     document = {
         "schema_version": BASELINE_SCHEMA_VERSION,
         "description": (
-            "R20/R21/R24 存量命中指纹冻结基线（M5-1）：指纹 = 规则|相对路径|命中形态|描述 的 SHA-256 前 16 位，"
+            "R20/R21/R24/R4_sql 存量命中指纹冻结基线：指纹 = 规则|相对路径|命中形态|描述 的 SHA-256 前 16 位，"
             "行号不入指纹；只允许收缩，基线外新增命中即阻断。冻结仅表示「存量待整改」，不构成违规合法化。"
+            "baseline_commit 为改名继承的信任锚（git diff -M50%）。"
         ),
+        "baseline_commit": baseline_commit,
         "updated_at": now,
         "rules": rules_payload,
         "history": history[-_HISTORY_LIMIT:],
     }
-    target.write_text(json.dumps(document, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    ratchet_common.atomic_write_text(target, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
     print(f"基线已写入 {target}（{kind}）：" + "，".join(f"{rule} {counts[rule]} 条" for rule in _FROZEN_RULES))
+    return 0
+
+
+# ============================================================================
+# --guard：跨版本只减不增（v2 基线；v1 历史基准兼容）
+# ============================================================================
+
+
+def _read_document_at(rev: str) -> dict[str, typing.Any] | None:
+    """读取 ``rev`` 侧的基线文档（不存在返回 None，schema 不合规 fail-closed）。"""
+    try:
+        ratchet_common.verify_rev(rev)
+        text = ratchet_common.file_text_in_rev(rev, BASELINE_NAME)
+    except ratchet_common.RatchetError as exc:
+        raise RedlineBaselineError(f"读取 {rev} 的基线失败: {exc}") from exc
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RedlineBaselineError(f"{rev}:{BASELINE_NAME} 不是合法 JSON: {exc}") from exc
+    validate_baseline(data, f"{rev}:{BASELINE_NAME}", allow_v1=True)
+    return typing.cast(dict[str, typing.Any], data)
+
+
+def _counts_by_rule(document: dict[str, typing.Any]) -> dict[str, collections.Counter[str]]:
+    return {
+        rule: collections.Counter(
+            {
+                str(entry["fingerprint"]): int(entry["count"])
+                for entry in (document["rules"].get(rule) or {}).get("entries", [])
+            }
+        )
+        for rule in _FROZEN_RULES
+    }
+
+
+def _guard_violations(head: dict[str, typing.Any], base: dict[str, typing.Any]) -> list[str]:
+    """相对基准的「只减不增」校验（改名条目不判新；扩增须新增 history 条目留痕）。"""
+    renames = _load_rename_map(head)
+    base_counts = _counts_by_rule(_document_with_renames(base, renames))
+    head_counts = _counts_by_rule(head)
+    new_history = [entry for entry in head["history"] if entry not in base["history"]]
+    grow_allowed = any(entry.get("kind") == "grow" for entry in new_history)
+    boot_rules = {entry.get("rule") for entry in new_history if entry.get("kind") == "bootstrap_rule"}
+    violations: list[str] = []
+    for rule in _FROZEN_RULES:
+        base_block = base["rules"].get(rule)
+        added = head_counts[rule] - base_counts[rule]
+        if base_block is None:
+            if head_counts[rule] and rule not in boot_rules:
+                violations.append(f"{rule}: 首次纳管规则须新增 history[].kind=bootstrap_rule（rule={rule}）与 reason")
+            continue
+        if added and not grow_allowed:
+            violations.append(
+                f"{rule}: 相对基准新增 {sum(added.values())} 处冻结条目（只减不增；"
+                "确需扩增须新增 history[].kind=grow + reason 并经 CODEOWNERS 审批）"
+            )
+    return violations
+
+
+def _guard_tip_violations(
+    head: dict[str, typing.Any],
+    tip: dict[str, typing.Any],
+    base: dict[str, typing.Any],
+) -> list[str]:
+    """相对 ``--main-tip`` 的落后检查。
+
+    只针对「基准（merge-base）里已有、main 已收缩掉、但本分支仍保留」的条目：这类条目
+    说明分支未 rebase，合入会把 main 已清理的冻结债带回。本次新增的冻结（``bootstrap_rule``
+    / ``grow``）不在 tip 里属正常，其合法性已由 ``--base`` 比对与 history 留痕判定。
+    """
+    tip_counts = _counts_by_rule(tip)
+    head_counts = _counts_by_rule(head)
+    base_counts = _counts_by_rule(base)
+    violations: list[str] = []
+    for rule in _FROZEN_RULES:
+        stale = [
+            fingerprint
+            for fingerprint in head_counts[rule]
+            if fingerprint in base_counts[rule] and fingerprint not in tip_counts[rule]
+        ]
+        if stale:
+            violations.append(
+                f"{rule}: 相对 --main-tip 残留 {len(stale)} 处 main 已收缩的冻结条目"
+                "（分支落后于 main，请 rebase 后重跑 --prune-baseline）"
+            )
+    return violations
+
+
+def _run_guard(args: argparse.Namespace) -> int:
+    """``--guard``：静态自洽 + 相对 ``--base`` / ``--main-tip`` 的只减不增校验。"""
+    target: Path = args.baseline if args.baseline is not None else _baseline_path()
+    head = _read_baseline_document(target)
+    base_arg = args.base
+    if base_arg is None:
+        print("guard: schema 通过（未指定 --base，仅做静态自洽校验；实测校验由默认门禁承担）")
+        return 0
+    base_rev = base_arg.strip()
+    if not base_rev:
+        raise RedlineBaselineError("--base 显式给出但为空字符串")
+    if base_rev == "0" * 40:
+        print("guard: bootstrap（--base 为全 0 SHA，首次引入基线）")
+        return 0
+    base = _read_document_at(base_rev)
+    if base is None:
+        print(f"guard: bootstrap（{base_rev} 无 {BASELINE_NAME}）")
+        return 0
+    violations = _guard_violations(head, base)
+    main_tip = (args.main_tip or "").strip() or None
+    if main_tip is not None:
+        tip = _read_document_at(main_tip)
+        if tip is not None:
+            violations.extend(_guard_tip_violations(head, tip, base))
+    if violations:
+        print(f"::error::红线存量基线相对基准 {base_rev} 校验失败（{len(violations)} 项）：", file=sys.stderr)
+        for message in violations:
+            print(f"  - {message}", file=sys.stderr)
+        return 1
+    total = sum(sum(counter.values()) for counter in _counts_by_rule(head).values())
+    print(f"guard: 通过（R20/R21/R24/R4_sql 共冻结 {total} 处，对比基准 {base_rev}，只减不增）")
     return 0
 
 
@@ -2539,11 +3004,12 @@ def _baseline_path() -> Path:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="红线自动化检查（R20/R21/R24 存量指纹冻结 + 新增即阻断）",
+        description="红线自动化检查（R20/R21/R24/R4_sql 存量指纹冻结 + 新增即阻断）",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--write-baseline", action="store_true", help="按当前命中重写存量基线（默认只允许收缩）")
     mode.add_argument("--prune-baseline", action="store_true", help="仅收缩存量基线（删除已消失的冻结指纹）")
+    mode.add_argument("--guard", action="store_true", help="跨版本只减不增守卫（常驻 CI；不写盘）")
     parser.add_argument(
         "--allow-growth",
         action="store_true",
@@ -2552,6 +3018,24 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reason", default="", help="写入 history 的审计理由（扩增必填）")
     parser.add_argument("--baseline", type=Path, default=None, help="基线文件路径（默认仓库根 redlines-baseline.json）")
     parser.add_argument("--now", default=None, help="覆盖 updated_at / history.at 的时间戳（测试用）")
+    parser.add_argument("--base", default=None, help="--guard 的对比基准 rev（PR: merge-base / push: 非全 0 before）")
+    parser.add_argument("--main-tip", dest="main_tip", default=None, help="--guard 的远端 main tip（D6 双基准）")
+    parser.add_argument("--snapshot", type=Path, default=None, help="--prune-baseline 消费的静态快照路径")
+    parser.add_argument("--expected-sha", dest="expected_sha", default=None, help="快照/写回目标提交 SHA（新鲜度校验）")
+    parser.add_argument(
+        "--expected-tree-sha",
+        dest="expected_tree_sha",
+        default=None,
+        help="快照/写回目标的 Python 源码树指纹（新鲜度校验）",
+    )
+    parser.add_argument(
+        "--dump-snapshot",
+        dest="dump_snapshot",
+        type=Path,
+        default=None,
+        help="默认门禁通过后落盘静态快照（供写回 job 零重扫收缩）",
+    )
+    parser.add_argument("--source-sha", dest="source_sha", default=None, help="快照的实测提交 SHA（默认 HEAD）")
     return parser
 
 
@@ -2559,7 +3043,9 @@ def main(argv: list[str] | None = None) -> int:
     """CLI 入口。
 
     - 默认（无参数）：门禁模式。扫描输入不可用 exit 1、存量基线不可信 exit 2，均失败关闭。
+    - ``--guard``：跨版本只减不增守卫（常驻 CI）。
     - ``--write-baseline`` / ``--prune-baseline``：显式写入 / 收缩入口（默认只允许收缩）。
+    - ``--dump-snapshot``：门禁通过后落盘静态快照（不改变门禁结果）。
 
     ``argv`` 为 None 时按「无参数（门禁模式）」解释，不读 ``sys.argv``——本函数同时是
     pytest 契约测试的入口，读 ``sys.argv`` 会把测试运行器的参数当成 CLI 开关；真实命令行
@@ -2573,11 +3059,22 @@ def main(argv: list[str] | None = None) -> int:
     if args.allow_growth and not args.write_baseline:
         print("--allow-growth 仅可与 --write-baseline 组合", file=sys.stderr)
         return 2
+    if args.snapshot is not None and not args.prune_baseline:
+        print("--snapshot 仅可与 --prune-baseline 组合", file=sys.stderr)
+        return 2
+    if args.guard and (args.write_baseline or args.prune_baseline):
+        print("--guard 不能与 --write-baseline / --prune-baseline 组合", file=sys.stderr)
+        return 2
     try:
         with _scan_context():
+            if args.guard:
+                return _run_guard(args)
             if args.write_baseline or args.prune_baseline:
                 return _run_write_baseline(args, prune_only=args.prune_baseline)
-            return _run_checks()
+            result = _run_checks()
+            if result == 0 and args.dump_snapshot is not None:
+                return _dump_snapshot(args)
+            return result
     except RedlineBaselineError as exc:
         print(f"红线扫描未完成（存量基线）：{exc}", file=sys.stderr)
         return 2
