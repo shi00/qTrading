@@ -70,34 +70,50 @@
 
 覆盖率阈值配置单一正本分布在两处，职责不同：**绝对阈值**在 `pyproject.toml` 的
 `[tool.custom_coverage]`（`per_file_minimum` 默认 80、`per_file_minimum_by_path` 分层
-`services/`·`strategies/`·`data/` ≥ 90、`ui/` ≥ 85、`enforce_layered = true`），**存量水位**
-在根目录 `coverage-file-floors.json`（与 `coverage-baseline.json` 同层的独立文件，抬水位不改
-`pyproject.toml`）。门禁脚本为 `scripts/check_per_file_coverage.py`。
+`services/`·`strategies/`·`data/` ≥ 90、`ui/` ≥ 85、`enforce_layered = true`、`per_file_cap` /
+`per_file_cap_by_path` 逐文件高水位封顶），**存量水位**在根目录 `coverage-file-floors.json`
+（与 `coverage-baseline.json` 同层的独立文件，抬水位不改 `pyproject.toml`）。门禁脚本为
+`scripts/check_per_file_coverage.py`。
 
 - **新文件立即适用分层阈值**：没有过渡期，也没有「豁免清单」入口；`coverage-file-floors.json`
   只按**精确文件路径**登记存量条目。
-- **判定优先级**：**放宽例外 > 过渡清单 > 分层阈值**。放宽例外即
+- **判定优先级**：**放宽例外 > 过渡清单 > 分层阈值 + 高水位**。放宽例外即
   `per_file_minimum_by_path` 中阈值低于 `per_file_minimum` 的条目（当前为 5 个 Agent 服务层
   平台性覆盖来源，70%，带 `per_file_minimum_reevaluate_at` 复核期「豁免必带有效期」）；它已是
   该文件的唯一门禁，故**不得**再在过渡清单登记同一文件（配置层以 exit 2 拒绝双重登记）。
-  过渡清单适用于「存量未达标、仍在收紧路上」的文件；分层阈值适用于其余全部文件。
+  过渡清单适用于「存量未达标、仍在收紧路上」的文件；分层阈值适用于其余全部文件，并对已达标
+  文件叠加 `watermarks` 高水位。
+- **逐文件高水位（v2 `watermarks`，稀疏存储）**：已达分层阈值的文件记录整数语句+分支口径
+  水位（`denominator = num_statements + num_branches`、`missing = missing_lines +
+  missing_branches`、`measured_bp = covered * 10000 // denominator`），判定为 OR 容忍
+  （实测覆盖率不低于水位，或缺失数不多于水位）；按 50bp 整档抬升、20bp 余量。封顶由
+  `[tool.custom_coverage] per_file_cap`（默认 85）与 `per_file_cap_by_path`（`core/`/`strategies/`
+  95、`data/`/`services/`/`utils/` 90、`ui/`/`app/` 85，最长前缀匹配）控制，**有效封顶 =
+  `max(封顶, 硬底线)`**；封顶等于硬底线的目录（如 `services/` 90）不写占位条目。
 - **水位单调**：条目值为实测百分比向下取整到整数基点（`82.61% → 8261`，生成与判定共用同一
-  换算），CI 校验「实测 ≥ 水位」；水位**只升不降**。下调必须在 `coverage-file-floors.json`
-  的 `history` 新增 `{"kind": "lower", "path", "from_bp", "to_bp", "reason", "approved_by"}`
-  审批条目，且 `from_bp`/`to_bp` 必须与基准版本/新版本的区间一致。
-- **重命名/移动 = 新文件**：路径变化后没有条目，必须立即满足分层阈值；禁止通过改名把文件搬到
-  阈值更低的层或保留旧条目绕过棘轮（`--guard` 拒绝为基准版本不存在的条目路径新增记录，并拒绝
-  指向不存在文件的僵尸条目）。
-- **过期条目必须回收**：实测达到分层阈值时条目即为僵尸，`--check` 输出 `[INFO]` 提示（不阻断，
-  避免无关 PR 因覆盖率提升变红），`--write-floors` 自动删除。
-- **模式与退出码**：`--check`（默认，CI 阻断）/ `--report`（分层达标率 + 清单对账，不阻断）/
-  `--guard [--base <rev>，默认 origin/main]`（schema、`enforce_layered` 必须为 true、僵尸条目、
-  阈值与水位相对基准不回退、不得新增条目）/ `--write-floors`（按实测抬升与回收，原子替换，仅
-  人工显式调用）。退出码 0 通过 / 1 门禁失败 / 2 输入非法（清单缺失、schema 坏、rev 不可解析、
-  采集故障即语句总数为 0）。
-- **生成/抬升命令**（CI `ci-coverage` 产物，Linux）：
-  `python scripts/check_per_file_coverage.py --write-floors --coverage-file coverage.json`；
-  对账：`--report --coverage-file coverage.json`（每条输出「实测基点 vs 登记水位」，偏差应为 0）。
+  换算），CI 校验「实测 ≥ 水位」；`floors` 与 `watermarks` **只升不降**。下调必须在
+  `coverage-file-floors.json` 的 `history` 新增
+  `{"kind": "lower", "path", "from_bp", "to_bp", "reason", "approved_by"}` 审批条目，且
+  `from_bp`/`to_bp` 必须与基准版本/新版本的区间一致。
+- **重命名/移动**：`floors` 按「新文件」处理（路径变化后立即适用分层阈值，禁止借改名把文件搬到
+  阈值更低的层），旧条目须同 PR 原子删除；`watermarks` 由 `--write-floors` 依据
+  `baseline_commit` 做 `git diff -M50%` 自动迁键（不信任工作区可被 PR 修改的值，`--guard` 会
+  校验基准 `baseline_commit` 是 HEAD 祖先）。本地 `--check` 可用环境变量
+  `RATCHET_GIT_BASE=<merge-base>` 触发同一重命名继承。
+- **过期条目必须回收**：实测达到分层阈值时 `floors` 条目即为僵尸，`--check` 输出 `[INFO]` 提示
+  （不阻断），`--write-floors` 自动删除并（在封顶有余量时）转入 `watermarks`。
+- **模式与退出码**：`--check`（默认，CI 阻断；`--files <p...>` 本地单文件快检）/
+  `--report`（分层达标率 + 清单对账，不阻断）/ `--guard [--base <rev>，默认 origin/main]
+  [--main-tip <rev>]`（schema、`enforce_layered` 必须为 true、僵尸条目、阈值/封顶/水位相对基准
+  不回退、`floors` 不得新增、下调必须带审批；`--main-tip` 下抬升水位强制
+  `source_tree_sha == HEAD` 源码树指纹）/ `--write-floors`（按实测抬升与回收，原子替换；必须提供
+  `--coverage-meta` 并核验源码树/pyproject 指纹，失配安全跳过）。退出码 0 通过 / 1 门禁失败 /
+  2 输入非法（清单缺失、schema 坏、rev 不可解析、采集故障即语句总数为 0）。
+- **生成/抬升命令**（CI `coverage-ratchet-update` 自动执行，Linux）：
+  `python scripts/check_per_file_coverage.py --write-floors --coverage-file coverage.json
+  --coverage-meta coverage-snapshot-meta.json --expected-sha <main-sha>
+  --expected-tree-sha <python-tree-sha>`；对账：`--report --coverage-file coverage.json`
+  （每条输出「实测基点 vs 登记水位」，偏差应为 0）。
 
 > 变更 `pyproject.toml` 分层阈值或 `coverage-file-floors.json` 时，最小验证为
 > `python scripts/check_per_file_coverage.py --guard --base origin/main` +

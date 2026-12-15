@@ -3,8 +3,8 @@
 > **对应版本**：以 [pyproject.toml](./pyproject.toml) `[project].version` 为唯一正本（版本字面量收敛，见 ADR-0017）。
 > **元数据**（P2-07 统一格式，规则集版本与产品版本分离，元数据格式与 CLAUDE.md 一致）：
 > - owner: 架构维护者
-> - ruleset_version: 1.11.0（派生自 ruleset-changelog 顶行，规则变更时递增）
-> - last_reviewed: 2026-11-13（真实复核日期，复核门仅约束顶行「受影响对象」）
+> - ruleset_version: 1.12.0（派生自 ruleset-changelog 顶行，规则变更时递增）
+> - last_reviewed: 2026-12-15（真实复核日期，复核门仅约束顶行「受影响对象」）
 > - review_triggers: 红线新增/变更、架构边界调整、Flet 升级、检视报告发布时
 > - canonical_for: 跨工具红线最小安全集（导出镜像，非语义正本）
 > - supersedes: 无
