@@ -149,16 +149,27 @@ async def _seed(dao: ScreenerDao) -> None:
         )
 
 
+def _industry_of(frame: pd.DataFrame, *, ts_code: str) -> str | None:
+    """单日查询按 ts_code 取 industry_sw_l2；缺失时为 None（不伪造具体行业）。
+
+    单日模板的 trade_date 列来自 ``q.trade_date``（LEFT JOIN 行情），无行情时为 NULL，
+    故单日断言只按 ts_code 定位行，不按 trade_date 过滤。
+    """
+    rows = frame[frame["ts_code"] == ts_code]
+    assert len(rows) == 1, f"期望 {ts_code} 恰好一行，实际 {len(rows)} 行"
+    # DB 行的 industry_sw_l2 为文本列，空为 NULL；object dtype 下显式收窄供 pd.isna 判定。
+    return typing.cast(str | None, rows["industry_sw_l2"].iloc[0])
+
+
 def _industry_at(
     frame: pd.DataFrame,
     *,
     trade_date: datetime.date,
     ts_code: str,
 ) -> str | None:
-    """取 (trade_date, ts_code) 行的 industry_sw_l2；缺失时为 None（不伪造具体行业）。"""
+    """区间查询按 (trade_date, ts_code) 取 industry_sw_l2；缺失时为 None。"""
     rows = frame[(frame["trade_date"] == trade_date) & (frame["ts_code"] == ts_code)]
     assert len(rows) == 1, f"期望 ({trade_date}, {ts_code}) 恰好一行，实际 {len(rows)} 行"
-    # DB 行的 industry_sw_l2 为文本列，空为 NULL；object dtype 下显式收窄供 pd.isna 判定。
     return typing.cast(str | None, rows["industry_sw_l2"].iloc[0])
 
 
@@ -173,10 +184,10 @@ class TestSwIndustryAsOf:
         await _seed(dao)
         try:
             old = await dao.get_fundamental_screening_data(_DATE_BEFORE_SWITCH)
-            assert _industry_at(old, trade_date=_DATE_BEFORE_SWITCH, ts_code=_TS_CODE) == "旧行业"
+            assert _industry_of(old, ts_code=_TS_CODE) == "旧行业"
 
             new = await dao.get_fundamental_screening_data(_DATE_AFTER_SWITCH)
-            assert _industry_at(new, trade_date=_DATE_AFTER_SWITCH, ts_code=_TS_CODE) == "新行业"
+            assert _industry_of(new, ts_code=_TS_CODE) == "新行业"
         finally:
             await dao.engine.dispose()
 
@@ -187,7 +198,7 @@ class TestSwIndustryAsOf:
         await _seed(dao)
         try:
             frame = await dao.get_fundamental_screening_data(_DATE_OUT_DATE)
-            value = _industry_at(frame, trade_date=_DATE_OUT_DATE, ts_code=_TS_CODE)
+            value = _industry_of(frame, ts_code=_TS_CODE)
             assert pd.isna(value), f"d == out_date 不得命中已剔除区间，实际返回 {value!r}"
         finally:
             await dao.engine.dispose()
@@ -199,7 +210,7 @@ class TestSwIndustryAsOf:
         await _seed(dao)
         try:
             frame = await dao.get_fundamental_screening_data(_DATE_OUT_DATE)
-            assert _industry_at(frame, trade_date=_DATE_OUT_DATE, ts_code=_TS_CODE_ADJACENT) == "边界行业"
+            assert _industry_of(frame, ts_code=_TS_CODE_ADJACENT) == "边界行业"
         finally:
             await dao.engine.dispose()
 
