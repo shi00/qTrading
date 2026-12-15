@@ -815,12 +815,20 @@ def AgentDrawersHost(
     research_service, research_unavailable_key = resolve_agent_research_service(agent_wiring)
     main_turn_intake = resolve_main_turn_intake(agent_wiring)
     # W-04: 清理确认门面（复用 CleanupService/执行编排；未接线如实阻断，不伪造可清理）。
+    # 门面按接线对象缓存：本组件每次重渲染都重建闭包，若每次都新建 HistoryCleanupGateway，
+    # shared_research_observer 会因清理端口身份变化而重建共享 VM（并 dispose 旧 VM），
+    # 把打字中的首问草稿等瞬时状态连带丢弃（收起观察层/重开即丢字）。
     cleanup_wiring = getattr(agent_wiring, "cleanup", None)
-    cleanup_gateway = (
-        HistoryCleanupGateway(store=cleanup_wiring.store, execution=cleanup_wiring.execution)
-        if cleanup_wiring is not None
-        else None
-    )
+    cleanup_gateway_ref: Any = ft.use_ref(None)
+    cleanup_gateway_key_ref: Any = ft.use_ref(None)
+    if cleanup_wiring is None:
+        cleanup_gateway = None
+    elif cleanup_gateway_key_ref.current is cleanup_wiring:
+        cleanup_gateway = cleanup_gateway_ref.current
+    else:
+        cleanup_gateway = HistoryCleanupGateway(store=cleanup_wiring.store, execution=cleanup_wiring.execution)
+        cleanup_gateway_ref.current = cleanup_gateway
+        cleanup_gateway_key_ref.current = cleanup_wiring
     research_vm = shared_research_observer(
         research_service,
         user_scope=str(getattr(agent_wiring, "user_scope", LOCAL_DESKTOP_USER_SCOPE)),

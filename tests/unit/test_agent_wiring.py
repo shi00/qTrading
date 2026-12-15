@@ -1684,3 +1684,22 @@ class TestNativeAnswerSender:
         assert str(excinfo.value) == "native send failed"
         assert [call["destination_id"] for call in client.calls] == ["wf-1"]
         assert port_io.residual_names() == ()
+
+
+# ---------------------------------------------------------------------------
+# 进程级接线复用（多会话共享同一进程时不得重复接线）
+# ---------------------------------------------------------------------------
+
+
+def test_process_agent_wiring_defaults_to_none() -> None:
+    assert wiring_mod.process_agent_wiring() is None
+
+
+def test_process_agent_wiring_remembers_and_resets() -> None:
+    wiring = AgentWiring(service=None, bridge=cast(Any, SimpleNamespace()))
+
+    wiring_mod.set_process_agent_wiring(wiring)
+
+    assert wiring_mod.process_agent_wiring() is wiring
+    wiring_mod.reset_process_agent_wiring()
+    assert wiring_mod.process_agent_wiring() is None

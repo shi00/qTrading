@@ -1151,6 +1151,27 @@ class ResearchPanelPage:
         """断言面板标题已消失（面板已收起）。"""
         await self.page.expect_text_gone(I18n.get("agent_research_title"), timeout_ms=timeout_ms)
 
+    async def expect_session_area_state(self, timeout_ms: int = TIMEOUTS.TITLE) -> None:
+        """会话区必须明确呈现一种状态：会话下拉标签，或「暂无可观察的研究会话」。
+
+        空会话时下拉 ``options`` 为空且控件 ``disabled``，Flutter Web 不渲染其
+        ``label`` 文本；此时设计上的明示空态是 ``agent_research_no_session``
+        （``research_observer_panel`` 在 ``session_id is None and not loading`` 时渲染）。
+        故按「两者至少其一可见」轮询，既不把合法空态判成缺失，也不放宽为无断言。
+        """
+        sessions_label = I18n.get("agent_research_sessions")
+        empty_hint = I18n.get("agent_research_no_session")
+        scaled = self.page._tm(timeout_ms)  # noqa: SLF001  # 复用同一超时缩放口径
+        deadline = asyncio.get_running_loop().time() + scaled / 1000.0
+        while True:
+            if await self.page.has_text(sessions_label) or await self.page.has_text(empty_hint):
+                return
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError(
+                    f"会话区应呈现「{sessions_label}」或「{empty_hint}」之一，实际两者在 {scaled}ms 内均未出现"
+                )
+            await self.page.page.wait_for_timeout(200)
+
     async def is_body_available(self) -> bool:
         """面板主体是否可用（Composer 输入区渲染 vs 仅渲染不可用原因）。
 

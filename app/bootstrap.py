@@ -476,13 +476,24 @@ async def initialize_services(
     # 传播（R2）。
     agent_wiring: Any | None = None
     try:
-        from app.agent_wiring import wire_agent_runtime
+        from app.agent_wiring import (
+            process_agent_wiring,
+            set_process_agent_wiring,
+            wire_agent_runtime,
+        )
         from config import USER_DATA_ROOT
 
-        agent_wiring = await wire_agent_runtime(
-            cache_manager,
-            skills_root=str(Path(USER_DATA_ROOT) / "agent" / "skills"),
-        )
+        # 宿主是进程级唯一实例（DBOS 全局单例 + 单实例执行锁）：Flet 每个会话都会跑一次
+        # 启动流程，已就绪的接线必须跨会话复用，否则第二个会话撞锁降级为「未就绪」。
+        # 未就绪不缓存：下次会话可重试（失败本身不持有任何宿主资源）。
+        agent_wiring = process_agent_wiring()
+        if agent_wiring is None or not bool(getattr(agent_wiring, "ready", False)):
+            agent_wiring = await wire_agent_runtime(
+                cache_manager,
+                skills_root=str(Path(USER_DATA_ROOT) / "agent" / "skills"),
+            )
+            if bool(getattr(agent_wiring, "ready", False)):
+                set_process_agent_wiring(agent_wiring)
     except asyncio.CancelledError:
         raise
     except Exception as e:
@@ -816,6 +827,9 @@ async def prepare_database_runtime() -> str | None:
         config.embedded_pg_listen,
         info.port,
     )
+    # E2E 专用：Agent 运行库/运行角色的部署职责由测试环境就地补齐（生产不设置开关）。
+    # 放在 URL 文件写出之前：补齐失败即真实启动失败，URL 文件不出现（供 E2E 主进程判定就绪）。
+    await _provision_e2e_agent_runtime(info.url)
     # E2E 测试支持：当设置 QTRADING_EMBEDDED_PG_URL_FILE 环境变量时，
     # 把 sidecar URL 写入该文件，供 E2E 主进程读取后连接 sidecar DB 播种数据。
     # 生产环境不设置此环境变量，无副作用。
@@ -846,6 +860,32 @@ async def prepare_database_runtime() -> str | None:
     # D15（pg-plan §22）：返回 URL 供调用方永久设置 config.DB_URL，
     # 不再调 ConfigHandler.save_db_config 持久化（embedded URL 不应写 config 文件）。
     return info.url
+
+
+async def _provision_e2e_agent_runtime(sidecar_url: str) -> None:
+    """E2E 专用：为 embedded sidecar 补齐 Agent 运行库与运行角色。
+
+    Agent 运行库/运行角色的创建属部署流程职责（HANDOFF §8.1 第 1/5 条），生产与
+    外置部署一律不在此自动化；仅当 ``E2E_TESTING=true`` 且显式设置
+    ``QTRADING_E2E_AGENT_RUNTIME_PROVISION=1``（E2E 启动器注入）时执行，使研究
+    运行时的就绪检查面对真实可用的资源，而不是靠跳过/伪造。
+
+    失败原样抛出（不吞、不降级成「未就绪」）：显式请求的准备失败是真实启动失败。
+    """
+    from data.persistence.agent_migrator import (
+        E2E_PROVISION_ENV,
+        premigrate_runtime_system_schema,
+        provision_runtime_database,
+    )
+    from utils.app_env import is_e2e_mode
+
+    if not is_e2e_mode() or os.environ.get(E2E_PROVISION_ENV) != "1":
+        return
+    await asyncio.to_thread(provision_runtime_database, sidecar_url)
+    # 运行库刚建、本进程尚未打开任何会话：此处提前完成 DBOS 系统库迁移，
+    # 使 app 内 should_migrate 直接为 False（避免 CIC 等待同库 idle-in-transaction 会话而挂死）。
+    await asyncio.to_thread(premigrate_runtime_system_schema, sidecar_url)
+    logger.info("[Bootstrap] E2E agent runtime database/role provisioned and migrated")
 
 
 def _cleanup_embedded_pg_url_file(url_file: Path) -> None:

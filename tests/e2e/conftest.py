@@ -2004,6 +2004,64 @@ async def full_mount_page(e2e_browser, seed_full_mount, flet_app_full_mount, req
         yield fp
 
 
+@pytest.fixture(scope="session")
+def embedded_url_file_research(tmp_path_factory):
+    """研究运行时池的 sidecar URL 文件路径。"""
+    return tmp_path_factory.mktemp("embedded_url_research") / "sidecar.url"
+
+
+@pytest.fixture(scope="session")
+def flet_app_research(tmp_path_factory, real_sidecar_binary_e2e, embedded_url_file_research):
+    """研究运行时池：唯一注入 Agent 运行库补齐开关的 app 实例。
+
+    研究旅程需要真实就绪的研究运行时（宿主组装 + 启动隔离），其前置是 Agent 运行库
+    ``qtrading_agent_runtime`` 与运行角色 ``agent_runtime`` 可用。DBOS 系统库迁移含
+    ``CREATE INDEX CONCURRENTLY``，多实例共享同一系统库并并发迁移会互相等待/阻塞；
+    因此把「补齐运行库 + 接线就绪」限定在本池，其余池不设置该开关（wiring 早退为
+    零派发，与本改动前行为一致），不承担 DBOS 初始化成本。
+    """
+    print("[E2E DIAG] flet_app_research: spawning (pool=research)", flush=True)
+    app = _spawn_app_session(
+        tmp_path_factory,
+        real_sidecar_binary_e2e,
+        pool_name="research",
+        embedded_url_file=embedded_url_file_research,
+        extra_env={"QTRADING_E2E_AGENT_RUNTIME_PROVISION": "1"},
+    )
+    print(
+        f"[E2E DIAG] flet_app_research: ready, proc.pid={app.proc.pid}, url={app.url}",
+        flush=True,
+    )
+    yield app
+    print(f"[E2E DIAG] flet_app_research: teardown, terminating proc {app.proc.pid}", flush=True)
+    _terminate(app)
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def startup_research_app(e2e_browser, flet_app_research, embedded_url_file_research):
+    """触发研究池 sidecar 启动 + 首次 ``main(page)`` 初始化完成（keep-alive 防单例被清理）。
+
+    不播种业务数据：研究旅程只验证面板运行时主体与首问输入行为，不依赖演示数据。
+    """
+    keep_alive_context = None
+    if os.environ.get("QTRADING_DATABASE_MODE", "embedded").lower() == "embedded":
+        if not embedded_url_file_research.exists():
+            logger.info("[E2E Seeding] triggering sidecar via browser for research pool")
+            keep_alive_context = await _trigger_sidecar_startup_via_browser(
+                flet_app_research, e2e_browser, embedded_url_file_research, timeout_s=600.0
+            )
+    yield
+    if keep_alive_context is not None:
+        await keep_alive_context.close()
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="session")
+async def research_page(e2e_browser, startup_research_app, flet_app_research, request):
+    """研究旅程专用 Page（module 级复用同一会话，减少该池的启动与 CanvasKit 开销）。"""
+    async with _e2e_page_with_viewport(e2e_browser, flet_app_research, request, viewport=(1400, 900)) as fp:
+        yield fp
+
+
 @pytest.fixture(autouse=True)
 def _collect_e2e_artifacts(request):
     """PR-4 Task 4.7: 集中化 artifact 收集。

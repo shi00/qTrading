@@ -59,6 +59,11 @@ def _reset_ui_shared_runtime_state() -> None:
     vm_mod = sys.modules.get("ui.viewmodels.research_observer_view_model")
     if vm_mod is not None:
         vm_mod.reset_shared_research_observer()
+    # 进程级 Agent 接线缓存同理（app 层模块级共享状态，宿主为进程级唯一实例）；
+    # 仅模块已导入时复位，避免为无关用例引入 app 层导入。
+    wiring_mod = sys.modules.get("app.agent_wiring")
+    if wiring_mod is not None:
+        wiring_mod.reset_process_agent_wiring()
 
 
 @pytest.fixture(autouse=True)

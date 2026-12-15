@@ -652,6 +652,45 @@ class TestCollapseKeepsDraftAndExecution:
         assert type(panel).__name__ == "Component" and "on_draft_change" in panel.kwargs
         assert vm.state.draft_for("d-1") == "我的草稿", "切换抽屉不得清稿"
 
+    def test_cleanup_wired_rerender_keeps_shared_vm_and_composer_draft(
+        self, mock_i18n_state, mock_app_colors_state, monkeypatch
+    ) -> None:
+        """清理门面已接线时，壳层重渲染不得重建共享 VM（否则收起/重开丢首问草稿）。
+
+        E2E 实证：``E2E_TESTING`` 下清理链路真实接线，而壳层每次渲染都会新建
+        ``HistoryCleanupGateway``；旧的接线比较口径（端口对象身份）因此把共享 VM
+        判为「端口变化」并重建，收起观察层触发的一次重渲染即把首问正文清空。
+        """
+
+        service = _FakeService()
+        cleanup_wiring = SimpleNamespace(
+            store=MagicMock(),
+            jobs=MagicMock(),
+            executor=MagicMock(),
+            execution=MagicMock(),
+        )
+        env = _mount(
+            SimpleNamespace(service=service, ready=True, cleanup=cleanup_wiring),
+            service=service,
+            mock_i18n_state=mock_i18n_state,
+            mock_app_colors_state=mock_app_colors_state,
+            monkeypatch=monkeypatch,
+        )
+
+        _open_panel(env)
+        vm = _shared_vm()
+        vm.set_composer_text("分析新能源汽车行业的景气度与竞争格局")
+
+        _invoke(_research_button(env).on_click, MagicMock())  # 收起观察层
+        _rerender(env)
+        assert _observation_control(env) is None, "点击入口应收起观察层"
+        assert _shared_vm() is vm, "清理门面接线不得让壳层重渲染重建共享 VM"
+        assert not vm.disposed, "重渲染不得销毁旧共享 VM"
+
+        _open_panel(env)
+        assert _shared_vm() is vm, "重新展开同样不得重建共享 VM"
+        assert vm.state.composer_text == "分析新能源汽车行业的景气度与竞争格局", "收起/重开不得清首问草稿"
+
     def test_narrow_viewport_keeps_single_drawer(self, layout_env) -> None:
         """F-09: 1024px 最小宽度下同时请求两个抽屉只保留一个（不挤破布局）。"""
 
