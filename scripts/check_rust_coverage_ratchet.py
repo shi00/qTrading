@@ -611,7 +611,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lcov", type=Path, default=None, help="cargo llvm-cov 生成的 lcov.info 路径")
     parser.add_argument("--base", default=None, help="对比基准 rev（PR: origin/main）")
     parser.add_argument("--run-url", dest="run_url", default="", help="写入 last_observed / history 的流水线链接")
-    parser.add_argument("--reason", default=None, help="分母口径调整理由（缩水 >2% 时必填）")
+    parser.add_argument("--reason", default=None, help="分母口径调整理由（缩水 >2%% 时必填）")
     parser.add_argument("--now", default=None, help="覆盖时间戳（测试用）")
     return parser
 

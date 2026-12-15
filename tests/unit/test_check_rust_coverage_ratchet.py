@@ -484,3 +484,15 @@ def test_write_trims_history(workdir: SimpleNamespace) -> None:
     data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
     assert len(data["history"]) == ratchet.HISTORY_LIMIT
     assert data["history"][-1]["kind"] == "raise"
+
+
+def test_help_text_renders_without_format_error() -> None:
+    """``argparse`` 用 ``%`` 格式化 help 字符串，裸 ``%`` 会让 ``--help`` 直接抛 ValueError。
+
+    PR #2841 首轮 CI 即因 ``--reason`` 的 help 含裸 ``%`` 而全量失败（40 例 + sidecar job），
+    此用例把「help 可渲染」固化为契约，任何新增 help 文案引入裸 ``%`` 都会在本地先红。
+    """
+    text = ratchet.build_parser().format_help()
+
+    assert "--reason" in text
+    assert "2%" in text
