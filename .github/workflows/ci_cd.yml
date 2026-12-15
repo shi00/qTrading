@@ -983,16 +983,21 @@ jobs:
               # PR 会被 `Changes` 判为非代码类而整 job 跳过 ci-coverage（见本 job 头注释）。
               # --main-tip 触发抬升水位的 source_tree_sha 新鲜度硬校验（防陈旧自动 PR 合入）。
               python scripts/check_per_file_coverage.py --guard --base "$BASE" --main-tip "origin/$BASE_REF"
+              # Rust sidecar 逐 .rs 文件棘轮同样常驻：只改 rust-coverage-baseline.json 的 PR 不会
+              # 触发 sidecar.yml（非其 paths），必须在此独立校验单调性与新鲜度。
+              python scripts/check_rust_coverage_ratchet.py --guard --base "$BASE" --main-tip "origin/main"
               ;;
             push)
               # push main 对比事件前的 main；新建分支为全 0 SHA，guard 按 bootstrap 放行。
               python scripts/check_coverage_ratchet.py --guard --base "$BEFORE_SHA"
               python scripts/check_per_file_coverage.py --guard --base "$BEFORE_SHA"
+              python scripts/check_rust_coverage_ratchet.py --guard --base "$BEFORE_SHA"
               ;;
             *)
               # schedule / workflow_dispatch：无对比基准，只校验 schema 与自洽性。
               python scripts/check_coverage_ratchet.py --guard
               python scripts/check_per_file_coverage.py --guard --base "0000000000000000000000000000000000000000"
+              python scripts/check_rust_coverage_ratchet.py --guard --base "0000000000000000000000000000000000000000"
               ;;
           esac
 

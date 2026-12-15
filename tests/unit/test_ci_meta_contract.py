@@ -41,6 +41,8 @@ REQUIRED_FILES = (
     "scripts/check_diff_coverage.py",
     "coverage-baseline.json",
     "coverage-file-floors.json",
+    "scripts/check_rust_coverage_ratchet.py",
+    "rust-coverage-baseline.json",
     # 回测金标准快照门禁（M5-6）依赖的脚本与冻结 fixture。
     "scripts/upgrade_golden_snapshot.py",
     "tests/fixtures/upgrade_golden/inputs/manifest.json",

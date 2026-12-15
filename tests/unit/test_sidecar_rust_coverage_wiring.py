@@ -101,6 +101,10 @@ def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
             run = step.get("run", "")
             if "check_rust_coverage_ratchet.py --check" not in run or "--lcov" not in run:
                 problems.append("--check 步骤未调用棘轮脚本或未传 --lcov")
+            if "--check-source-completeness" not in run:
+                problems.append("--check 步骤缺少 --check-source-completeness（防 lcov 漏采截断）")
+            if "RATCHET_GIT_BASE" not in run:
+                problems.append("--check 步骤未注入 RATCHET_GIT_BASE（改名继承基准）")
             if "matrix.os == 'linux'" not in str(step.get("if", "")):
                 problems.append("--check 必须限定在 Linux 腿执行")
         if GUARD_STEP in names:
@@ -117,8 +121,11 @@ def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
             with_block = upload.get("with", {})
             if with_block.get("name") != "rust-coverage-lcov":
                 problems.append("覆盖率工件名必须保持 rust-coverage-lcov（--write 依赖它）")
-            if not str(with_block.get("path", "")).endswith("lcov.info"):
-                problems.append("覆盖率工件路径必须指向 lcov.info")
+            upload_paths = str(with_block.get("path", ""))
+            if "lcov.info" not in upload_paths:
+                problems.append("覆盖率工件路径必须包含 lcov.info")
+            if "rust-snapshot-meta.json" not in upload_paths:
+                problems.append("覆盖率工件必须同传 rust-snapshot-meta.json（写回新鲜度核验）")
             retention = with_block.get("retention-days")
             if not isinstance(retention, int) or retention > 7:
                 problems.append("覆盖率工件 retention-days 不得超过 7 天")
@@ -138,7 +145,7 @@ def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
     if needs not in (LINT_JOB, [LINT_JOB]):
         problems.append("自动抬档 job 必须 needs lint-test")
     job_if = str(job.get("if", ""))
-    for token in ("refs/heads/main", "github.event_name == 'push'"):
+    for token in ("refs/heads/main", "github.event_name == 'push'", "github.event_name == 'workflow_dispatch'"):
         if token not in job_if:
             problems.append(f"自动抬档 job 必须 main-only（缺少 {token}）")
     permissions = job.get("permissions") or {}
@@ -165,12 +172,18 @@ def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
         download = _step(workflow, RATCHET_JOB, DOWNLOAD_STEP)
         if download.get("with", {}).get("name") != "rust-coverage-lcov":
             problems.append("自动抬档 job 未下载 rust-coverage-lcov 工件")
+        if download.get("with", {}).get("path") != "lcov-artifact":
+            problems.append("自动抬档 job 的工件下载路径必须为 lcov-artifact")
     if WRITE_STEP in names:
         run = _step(workflow, RATCHET_JOB, WRITE_STEP).get("run", "")
         if "check_rust_coverage_ratchet.py --write" not in run:
             problems.append("自动抬档 job 未调用 --write")
         if "rust-coverage-baseline.json" not in run:
             problems.append("--write 未对齐 origin/main 的基线文件")
+        if "--coverage-meta" not in run or "rust-snapshot-meta.json" not in run:
+            problems.append("--write 缺少 --coverage-meta（写回新鲜度核验）")
+        if "--expected-tree-sha" not in run:
+            problems.append("--write 缺少 --expected-tree-sha（源码树新鲜度）")
     if CREATE_PR_STEP in names:
         create = _step(workflow, RATCHET_JOB, CREATE_PR_STEP)
         uses = str(create.get("uses", ""))

@@ -344,7 +344,10 @@ def test_coverage_report_path_joins_run_working_directory_to_upload_path(workflo
     upload_paths = [p.strip() for p in upload["with"]["path"].strip().splitlines()]
 
     # 断言精确路径而非子串：若回退为仓库根的 ``lcov.info``，此比较会失败
-    assert upload_paths == [str(PurePosixPath(working_directory) / output_path)]
+    assert upload_paths == [
+        str(PurePosixPath(working_directory) / output_path),
+        str(PurePosixPath(working_directory) / "rust-snapshot-meta.json"),
+    ]
     assert upload["with"]["if-no-files-found"] == "error", "报告缺失必须使上传校验失败"
     assert upload["with"]["name"] == "rust-coverage-lcov"
     assert upload["with"]["retention-days"] == 7

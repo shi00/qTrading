@@ -225,12 +225,20 @@ CI_CD_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
                 "python scripts/check_per_file_coverage.py --guard --base <rev>",
                 ("python", "scripts/check_per_file_coverage.py", "--guard", "--base"),
             ),
+            # Rust sidecar 逐 .rs 文件水位同样常驻：只改 rust-coverage-baseline.json 的 PR
+            # 不触发 sidecar.yml（非其 paths），必须在此拦截回退。
+            GateCommand(
+                "python scripts/check_rust_coverage_ratchet.py --guard --base <rev>",
+                ("python", "scripts/check_rust_coverage_ratchet.py", "--guard", "--base"),
+            ),
         ),
         required_files=(
             "scripts/check_coverage_ratchet.py",
             "scripts/check_per_file_coverage.py",
+            "scripts/check_rust_coverage_ratchet.py",
             "coverage-baseline.json",
             "coverage-file-floors.json",
+            "rust-coverage-baseline.json",
         ),
     ),
     MetricGateJobContract(
