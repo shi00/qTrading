@@ -1103,6 +1103,51 @@ class TestRunAiAnalysis:
             dp.cache.quote_dao.get_northbound.assert_awaited_once_with(trade_date="20240118")
 
     @pytest.mark.asyncio
+    async def test_missing_trade_date_skips_capital_flow_without_latest_fallback(self, caplog):
+        """R24/R21：context 缺 trade_date 时不得回退「最新交易日」取资金流。
+
+        生产两条入口（data_processor.prepare_screening_context 与回测 data_provider）
+        都显式写 ``context["trade_date"]``；缺失只可能来自手搓 context。旧实现回退
+        ``dp.get_latest_trade_date()``，在回测中即拿「未来」资金流（前视偏差）且静默发生。
+        修复后：告警 + 跳过注入，四表保持空 DataFrame，不再调用最新交易日。
+        """
+        import logging
+
+        s = ConcreteStrategy()
+        dp = _make_mock_dp()
+        dp.get_latest_trade_date = AsyncMock(return_value="20240118")
+        context = {"data_processor": dp}  # 故意不写 trade_date
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+
+        with (
+            caplog.at_level(logging.WARNING, logger="strategies.ai_mixin"),
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock(
+                return_value={"score": 50, "summary": "test", "decision": "Hold"}
+            )
+            mock_ai.return_value = mock_ai_instance
+            await s.run_ai_analysis(candidates, context)
+
+        # 1) 不再回退「最新交易日」，也不按任一日期预取资金流四表
+        dp.get_latest_trade_date.assert_not_awaited()
+        dp.cache.quote_dao.get_moneyflow.assert_not_awaited()
+        dp.cache.quote_dao.get_top_list.assert_not_awaited()
+        dp.cache.quote_dao.get_northbound.assert_not_awaited()
+        dp.cache.get_top_inst_batch.assert_not_awaited()
+
+        # 2) 资金流段落不注入：空文本 + 无资金流标签
+        kwargs = mock_ai_instance.analyze_stock.call_args.kwargs
+        assert kwargs["capital_flow_text"] == ""
+        assert kwargs["capital_labels"] == []
+
+        # 3) 缺失必须可观测（WARNING；默认 log_level=INFO 不会被过滤）
+        warning_messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert any(("缺少 trade_date" in msg and "R24" in msg) for msg in warning_messages), warning_messages
+
+    @pytest.mark.asyncio
     async def test_backtest_skips_concepts_prefetch(self):
         """R24：回测批次预取不得读取 stock_concepts 当前快照（表无生效日期）。"""
         s = ConcreteStrategy()

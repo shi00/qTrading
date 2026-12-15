@@ -967,10 +967,11 @@ class TestInvariant5MixinAnalyzeSingleLabelAssembly:
         mixin.cache.get_financial_reports_history = _async_return(pd.DataFrame())
 
         prefetched = PreFetchedContext(
-            capital={},  # 空 → _build_capital_flow_text 返回 NA 文本
+            capital={},  # 空 → _build_capital_flow_text 返回 NA 文本（需 trade_date 才会构建）
             auxiliary_data={},
             macro_context="",
             concepts_map={"000001.SZ": ["白酒"]},
+            trade_date="20240118",
         )
         dp = type("FakeDP", (), {"cache": mixin.cache})()
 
@@ -1278,6 +1279,37 @@ class TestInvariant6AnalyzeStockLabelAssembly:
             user_content2 = next(m["content"] for m in messages2 if m["role"] == "user")
             assert "<financials>" not in user_content2
             assert I18n.get("ai_label_valuation") not in user_content2
+
+    @pytest.mark.asyncio
+    async def test_empty_capital_flow_text_skips_section(self):
+        """R24/R21：缺 trade_date 时 ai_mixin 传空 capital_flow_text，整段不得注入。
+
+        资金流未预取（无被决策交易日）时不得渲染「无资金流」占位内容冒充已评估，
+        空文本经既有「Data not available」分支跳过 <capital_flow> 段落。
+        """
+        with (
+            patch.object(AIService, "_chat_completion_with_failover", new_callable=AsyncMock) as mock_llm,
+            patch.object(AIService, "is_cloud_available", return_value=True),
+        ):
+            mock_llm.return_value = {
+                "recommendation": "neutral",
+                "score": 50,
+                "reasoning": "ok",
+            }
+
+            service = AIService.__new__(AIService)
+            service._initialized = True
+
+            await service.analyze_stock(
+                stock_info={"ts_code": "000001.SZ"},
+                tech_info={},
+                news_list=[],
+                capital_flow_text="",
+                capital_labels=[],
+            )
+            messages = mock_llm.call_args.args[0]
+            user_content = next(m["content"] for m in messages if m["role"] == "user")
+            assert "<capital_flow>" not in user_content
 
     @pytest.mark.asyncio
     async def test_capital_labels_conditional(self):
