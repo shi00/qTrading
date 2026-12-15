@@ -1016,8 +1016,14 @@ class TestHandleDisconnectRealCoordinator:
         exit_codes: list[int] = []
         coordinator = ShutdownCoordinator(service_stop_delay=0, force_exit_callback=exit_codes.append)
 
+        def _raise_timeout(coro, *args, **kwargs):
+            # 被替换的 wait_for 不会 await 传入的 _run_cleanup_steps coroutine，
+            # 必须显式 close，否则 GC 期报 RuntimeWarning: coroutine ... was never awaited。
+            coro.close()
+            raise TimeoutError()
+
         with (
-            patch("utils.shutdown.asyncio.wait_for", new=AsyncMock(side_effect=TimeoutError)),
+            patch("utils.shutdown.asyncio.wait_for", new=AsyncMock(side_effect=_raise_timeout)),
             patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock),
         ):
             await handle_disconnect(coordinator)

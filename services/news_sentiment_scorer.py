@@ -217,7 +217,12 @@ def apply_head_and_score(features: np.ndarray, head: dict[str, Any]) -> list[dic
     pre = head["pre"]
     x = features if pre is None else np.tanh(features @ pre[0].T + pre[1])
     logits = x @ head["cw"].T + head["cb"]
-    probs = softmax(logits)
+    # 非有限行最终会判为 None（R21），只对有限行做 softmax：对 ±Inf 行计算会在
+    # ``logits - max(logits)``（inf - inf）处触发 numpy "invalid value encountered in subtract"，
+    # 该行结果本就丢弃，不必参与运算。
+    probs = np.full_like(logits, np.nan, dtype=np.float64)
+    if valid_features.any():
+        probs[valid_features] = softmax(logits[valid_features])
 
     labels: tuple[str, ...] = head["labels"]
     bearish = labels.index("利空")

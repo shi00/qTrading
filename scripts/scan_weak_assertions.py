@@ -23,7 +23,7 @@
         基线损坏、测试文件语法异常一律 exit 2（fail-closed，禁止静默跳过）。
     python scripts/scan_weak_assertions.py --update-baseline <baseline.json>
         用当前扫描结果覆盖 baseline 文件（开发态使用，不检查 shrink）。
-        既有 KPI 元数据（target_total / target_date / created_at / policy）原样保留；
+        既有 KPI 元数据（target_total / target_date / created_at / policy / stages）原样保留；
         需要一次性增长授权时用 --growth-audit-reason/--growth-audit-approved-by/
         --growth-audit-pr 写入 growth_audit 审计条目（to_total 取本次条目数）。
 
@@ -40,6 +40,7 @@
 
 import argparse
 import ast
+import itertools
 import json
 import re
 import subprocess
@@ -75,7 +76,15 @@ WHITELIST_RE = re.compile(
 )
 
 # baseline 写回时原样保留的元数据字段（下降 KPI 与序列化版本），避免覆盖抹除
-_PRESERVED_METADATA_KEYS = ("version", "baseline_count", "target_total", "target_date", "created_at", "policy")
+_PRESERVED_METADATA_KEYS = (
+    "version",
+    "baseline_count",
+    "target_total",
+    "target_date",
+    "created_at",
+    "policy",
+    "stages",
+)
 
 # 一次性增长审计条目必填字段（值为空即视为无效，不做豁免）
 _GROWTH_AUDIT_FIELDS = ("reason", "approved_by", "pr")
@@ -848,7 +857,95 @@ def _format_issue(issue: WeakAssertion) -> str:
 
 # review07-G3: baseline 下降 KPI（防"776 条债务永久化"）
 # target: 从 created_at 到 target_date 线性插值期望上限；当前实际数超预期+容差时输出 WARNING（不阻断）
+# stages（可选）：分阶段里程碑 [{date, target}, ...]。存在时以 created_at/baseline_count 为起点，
+# 对「起点 → 各里程碑」分段线性插值求期望上限；缺失时保持原起点→终点线性语义（向后兼容）。
 _KPI_TOLERANCE = 10  # 容差：baseline 计数日常波动不报警
+
+
+def _parse_kpi_stages(
+    raw: object,
+    *,
+    source: str,
+    created: date,
+    created_total: int,
+    target: date,
+    target_total: int,
+) -> tuple[tuple[date, int], ...]:
+    """解析并校验分阶段里程碑；结构非法一律抛 ``ScanInputError``（fail-closed）。
+
+    合法性约束（任一不满足即视为 KPI 被配置坏，不能静默降级为「永不报警」）：
+    - 非空数组，每项为含可解析 ISO ``date`` 与正整数 ``target`` 的 JSON 对象；
+    - ``date`` 严格升序，且均晚于 ``created_at``（起点锚点之后才构成分段）；
+    - ``target`` 严格递减且不超过起点存量（平段/上升段都会让「下降目标」自相矛盾）；
+    - 末项必须与顶层 ``target_total`` / ``target_date`` 完全一致（终止目标唯一）。
+    """
+    if not isinstance(raw, list) or not raw:
+        raise ScanInputError(f"{source} 的 stages 必须是非空数组")
+    stages: list[tuple[date, int]] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ScanInputError(f"{source} 的 stages 条目 #{index} 不是 JSON 对象")
+        if "date" not in item or "target" not in item:
+            raise ScanInputError(f"{source} 的 stages 条目 #{index} 缺少 date/target")
+        try:
+            stage_date = date.fromisoformat(str(item["date"]))
+        except ValueError as exc:
+            raise ScanInputError(f"{source} 的 stages 条目 #{index} 的 date 不可解析") from exc
+        target_value = item["target"]
+        if type(target_value) is not int or target_value <= 0:
+            raise ScanInputError(f"{source} 的 stages 条目 #{index} 的 target 必须是正整数")
+        if stage_date <= created:
+            raise ScanInputError(f"{source} 的 stages 条目 #{index} 的 date 必须晚于 created_at")
+        if target_value >= created_total:
+            raise ScanInputError(
+                f"{source} 的 stages 条目 #{index} 的 target({target_value}) 未低于起点 {created_total}，与下降目标矛盾"
+            )
+        if stages:
+            prev_date, prev_target = stages[-1]
+            if stage_date <= prev_date:
+                raise ScanInputError(f"{source} 的 stages 必须按 date 严格升序")
+            if target_value >= prev_target:
+                raise ScanInputError(f"{source} 的 stages 条目 #{index} 的 target 必须严格低于前一阶段")
+        stages.append((stage_date, target_value))
+    last_date, last_target = stages[-1]
+    if last_target != target_total:
+        raise ScanInputError(f"{source} 的 stages 末项 target({last_target}) 与 target_total({target_total}) 不一致")
+    if last_date != target:
+        raise ScanInputError(
+            f"{source} 的 stages 末项 date({last_date.isoformat()}) 与 target_date({target.isoformat()}) 不一致"
+        )
+    return tuple(stages)
+
+
+def _expected_kpi_upper_bound(
+    *,
+    created: date,
+    created_total: int,
+    target: date,
+    target_total: int,
+    stages: tuple[tuple[date, int], ...] | None,
+    today: date,
+) -> float:
+    """返回今日的期望上限（stages 存在时分段线性插值，否则起点→终点线性插值）。"""
+    if stages:
+        points: list[tuple[date, float]] = [(created, float(created_total))]
+        points.extend((stage_date, float(stage_target)) for stage_date, stage_target in stages)
+        if today <= points[0][0]:
+            return points[0][1]
+        for (start_date, start_value), (end_date, end_value) in itertools.pairwise(points):
+            if today <= end_date:
+                span = (end_date - start_date).days
+                if span <= 0:  # 校验已拒绝同日/倒序阶段，此处仅防御
+                    return end_value
+                return start_value + (end_value - start_value) * ((today - start_date).days / span)
+        return points[-1][1]
+
+    span = (target - created).days
+    if span <= 0:
+        # 目标日期已过期：直接按目标值判定
+        return float(target_total)
+    elapsed = max(0.0, min(1.0, (today - created).days / span))
+    return created_total - (created_total - target_total) * elapsed
 
 
 def check_baseline_kpi(baseline_path: Path, current_total: int, now: date | None = None) -> list[str]:
@@ -861,41 +958,72 @@ def check_baseline_kpi(baseline_path: Path, current_total: int, now: date | None
 
     Returns:
         warnings 列表（空 = 达标或未配置 KPI）。未配置 target_total/target_date/created_at
-        时返回空（旧版本 baseline 兼容）；日期不可解析时跳过。
+        时返回空（旧版本 baseline 兼容）；日期不可解析时跳过（仅无 stages 的旧格式）。
+
+    Raises:
+        ScanInputError: baseline 含 ``stages`` 但结构非法（缺字段/非升序/非正/与终止目标矛盾），
+            fail-closed 而非静默关闭 KPI。
     """
     try:
         raw = json.loads(baseline_path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return []
-        target_total = raw.get("target_total")
-        target_date_s = raw.get("target_date")
-        created_at_s = raw.get("created_at")
-        created_total = raw.get("baseline_count") or raw.get("total")
-        if target_total is None or target_date_s is None or created_at_s is None or created_total is None:
-            return []
-        target_total = int(target_total)
-        created_total = int(created_total)
-        created = date.fromisoformat(created_at_s)
-        target = date.fromisoformat(target_date_s)
-    except (json.JSONDecodeError, OSError, ValueError, TypeError):
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+        return []
+    if not isinstance(raw, dict):
         return []
 
+    source = str(baseline_path)
+    target_total_raw = raw.get("target_total")
+    target_date_s = raw.get("target_date")
+    created_at_s = raw.get("created_at")
+    created_total_raw = raw.get("baseline_count") or raw.get("total")
+    if target_total_raw is None or target_date_s is None or created_at_s is None or created_total_raw is None:
+        return []
+    has_stages = "stages" in raw
+    try:
+        target_total = int(target_total_raw)
+        created_total = int(created_total_raw)
+        created = date.fromisoformat(str(created_at_s))
+        target = date.fromisoformat(str(target_date_s))
+    except (ValueError, TypeError) as exc:
+        if has_stages:
+            raise ScanInputError(f"{source} 的 KPI 元数据不可解析（存在 stages 时不得静默跳过）") from exc
+        return []
+
+    stages = (
+        _parse_kpi_stages(
+            raw["stages"],
+            source=source,
+            created=created,
+            created_total=created_total,
+            target=target,
+            target_total=target_total,
+        )
+        if has_stages
+        else None
+    )
+
     today = now or get_now().date()
-    total_span = (target - created).days
-    if total_span <= 0:
-        # 目标日期已过期：直接按目标值判定
-        expected = target_total
-    else:
-        elapsed = max(0.0, min(1.0, (today - created).days / total_span))
-        expected = created_total - (created_total - target_total) * elapsed
+    expected = _expected_kpi_upper_bound(
+        created=created,
+        created_total=created_total,
+        target=target,
+        target_total=target_total,
+        stages=stages,
+        today=today,
+    )
 
     if current_total <= expected + _KPI_TOLERANCE:
         return []
 
+    schedule = (
+        f"分阶段里程碑 {len(stages)} 个，首阶段 ≤{stages[0][1]} @ {stages[0][0].isoformat()}"
+        if stages
+        else "policy: 每季度下降不少于 10%"
+    )
     return [
         "::warning::weak-assertion baseline 下降进度落后："
-        f"当前 {current_total} 条，期望 ≤{int(expected)}条（target {target_total} @ {target_date_s}；"
-        f"policy: 每季度下降不少于 10%）。请在触达的测试文件中顺手清理存量弱断言。"
+        f"当前 {current_total} 条，期望 ≤{int(expected)}条（target {target_total} @ {target_date_s}；{schedule}）。"
+        "请在触达的测试文件中顺手清理存量弱断言。"
     ]
 
 
