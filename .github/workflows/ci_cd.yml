@@ -828,6 +828,32 @@ jobs:
       - name: Check Per-File Coverage >= 80%
         run: python scripts/check_per_file_coverage.py
 
+      - name: Guard per-file coverage floors (D37 单调水位)
+        # --check 只比「实测 vs 水位」，无法发现同一 PR 内把 coverage-file-floors.json 的水位
+        # 下调（清单自洽即通过 = 假阳性）；`--guard` 相对基准版本校验 schema、不得新增条目、
+        # 水位只升不降（下调须 history 内 kind=lower 审批条目）、阈值不得回退。
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          case "$EVENT_NAME" in
+            pull_request|merge_group)
+              # checkout 已 fetch-depth: 0；仍显式取 origin/main，远端 ref 缺失会让 guard
+              # 以 exit 2 fail-closed（而非静默降级为 bootstrap）。
+              git fetch --no-tags origin main
+              python scripts/check_per_file_coverage.py --guard --base origin/main
+              ;;
+            push)
+              # push 对比事件前提交；新建分支为全 0 SHA，guard 按 bootstrap 放行。
+              python scripts/check_per_file_coverage.py --guard --base "$BEFORE_SHA"
+              ;;
+            *)
+              # schedule / workflow_dispatch 无「本分支相对 base」语义：只做 schema 与静态自检。
+              python scripts/check_per_file_coverage.py --guard --base "0000000000000000000000000000000000000000"
+              ;;
+          esac
+
       - name: Report Layered Coverage (review07-G14, advisory)
         run: python scripts/check_per_file_coverage.py --report
 
@@ -899,14 +925,19 @@ jobs:
               git fetch --no-tags origin main
               BASE="$(git merge-base origin/main HEAD)"
               python scripts/check_coverage_ratchet.py --guard --base "$BASE" --main-tip origin/main
+              # 单文件覆盖率存量水位清单同样必须常驻校验：只改 coverage-file-floors.json 的
+              # PR 会被 `Changes` 判为非代码类而整 job 跳过 ci-coverage（见本 job 头注释）。
+              python scripts/check_per_file_coverage.py --guard --base origin/main
               ;;
             push)
               # push main 对比事件前的 main；新建分支为全 0 SHA，guard 按 bootstrap 放行。
               python scripts/check_coverage_ratchet.py --guard --base "$BEFORE_SHA"
+              python scripts/check_per_file_coverage.py --guard --base "$BEFORE_SHA"
               ;;
             *)
               # schedule / workflow_dispatch：无对比基准，只校验 schema 与自洽性。
               python scripts/check_coverage_ratchet.py --guard
+              python scripts/check_per_file_coverage.py --guard --base "0000000000000000000000000000000000000000"
               ;;
           esac
 
