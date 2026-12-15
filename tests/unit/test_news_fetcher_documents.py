@@ -271,10 +271,14 @@ class TestGetStockNewsDocuments:
         mock_tpm_instance = MagicMock()
         mock_tpm.return_value = mock_tpm_instance
         mock_tpm_instance.run_async = AsyncMock(return_value=MagicMock())
-        with patch(
-            "data.external.news_fetcher.asyncio.wait_for",
-            side_effect=lambda coro, *a, **kw: (_ for _ in ()).throw(TimeoutError()),
-        ):
+
+        def _raise_timeout(coro, *args, **kwargs):
+            # 被替换的 wait_for 不会 await 传入的 coroutine，必须显式 close，
+            # 否则 GC 期报 RuntimeWarning: coroutine ... was never awaited。
+            coro.close()
+            raise TimeoutError()
+
+        with patch("data.external.news_fetcher.asyncio.wait_for", side_effect=_raise_timeout):
             result = await NewsFetcher.get_stock_news_documents("000001.SZ")
         assert result["docs"] == []
         assert result["coverage"] == {}

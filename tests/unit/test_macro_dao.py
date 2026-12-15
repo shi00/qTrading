@@ -329,11 +329,15 @@ class TestMacroDaoMixedFrequencySelection:
     @staticmethod
     def _execute(rows, as_of_date=None):
         engine = sa.create_engine("sqlite://")
-        MacroEconomy.__table__.create(engine)
-        with engine.begin() as conn:
-            conn.execute(MacroEconomy.__table__.insert(), rows)
-        with engine.connect() as conn:
-            return conn.execute(_build_macro_economy_latest_stmt(as_of_date)).mappings().all()
+        try:
+            MacroEconomy.__table__.create(engine)
+            with engine.begin() as conn:
+                conn.execute(MacroEconomy.__table__.insert(), rows)
+            with engine.connect() as conn:
+                return conn.execute(_build_macro_economy_latest_stmt(as_of_date)).mappings().all()
+        finally:
+            # 显式释放连接池，否则 sqlite3.Connection 在 GC 时触发 ResourceWarning
+            engine.dispose()
 
     def test_returns_latest_monthly_and_latest_visible_gdp(self):
         """验收：两条新月度 + 一条旧但可见 GDP → 返回最新月度与 GDP。"""
@@ -465,11 +469,15 @@ class TestMacroDaoMonthlyWatermarks:
     @staticmethod
     def _execute(rows):
         engine = sa.create_engine("sqlite://")
-        MacroEconomy.__table__.create(engine)
-        with engine.begin() as conn:
-            conn.execute(MacroEconomy.__table__.insert(), rows)
-        with engine.connect() as conn:
-            return conn.execute(_build_macro_monthly_latest_stmt()).mappings().one()
+        try:
+            MacroEconomy.__table__.create(engine)
+            with engine.begin() as conn:
+                conn.execute(MacroEconomy.__table__.insert(), rows)
+            with engine.connect() as conn:
+                return conn.execute(_build_macro_monthly_latest_stmt()).mappings().one()
+        finally:
+            # 显式释放连接池，否则 sqlite3.Connection 在 GC 时触发 ResourceWarning
+            engine.dispose()
 
     def test_gdp_only_quarter_does_not_advance_monthly(self):
         rows = [

@@ -110,6 +110,10 @@ def mock_singletons():
 
     try:
         TaskManager._instance = AsyncMock()
+        # close_admission 是同步方法（utils/shutdown.py 的 Step 0 直接调用，不 await）；
+        # 裸 AsyncMock 会返回未被 await 的 coroutine，GC 期报
+        # RuntimeWarning: coroutine 'AsyncMockMixin._execute_mock_call' was never awaited。
+        TaskManager._instance.close_admission = MagicMock()
         NewsSubscriptionService._instance = AsyncMock()
         DataProcessor._instance = AsyncMock()
         CacheManager._instance = AsyncMock()
