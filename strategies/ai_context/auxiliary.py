@@ -273,13 +273,20 @@ async def _build_auxiliary_data_text(
                 if labels_out is not None:
                     labels_out.append("ai_label_forecast")
 
-        # Phase 3F-2：申万行业（sw_industry_member 全局快照，月度更新，无 stale 标注）
+        # Phase 3F-2：申万行业（sw_industry_member 按生效日期还原，无 stale 标注）
+        # R24 证据锚点：prefetched[ts_code]["sw_industry"] 由 AIStrategyMixin._run_ai_analysis_impl
+        # 调 CacheManager.prefetch_auxiliary_data(as_of_date=context["trade_date"]) 生成
+        # （context["trade_date"] 由 DataProcessor.prepare_screening_context 与
+        # BacktestDataProvider._build_historical_screening_context 注入），最终落到
+        # SwIndustryMemberDao.get_sw_l2_mapping 的
+        # `in_date <= $1 AND (out_date IS NULL OR out_date > $1)`——取的是决策交易日的行业归属，
+        # 不是「今天所知」的当前快照。
         # prefetched[ts_code]["sw_industry"] 为 sw_l2_name 字符串（cache_manager 已分发）
         # 注入前检查档位覆盖：points_120 降级时 index_classify/index_member_all 不在覆盖内，
         # filter_available_labels 已过滤 ai_label_sw_industry 标签；此处同步跳过 body 注入，
         # 避免 <available_data> 块不列但 prompt body 仍注入的设计矛盾。
-        if prefetched and ts_code in prefetched and "sw_industry" in prefetched[ts_code]:
-            sw_industry_name = prefetched[ts_code]["sw_industry"]
+        if prefetched and ts_code in prefetched and "sw_industry" in prefetched[ts_code]:  # noqa: R24 sw_industry 由 prefetch_auxiliary_data(as_of_date=决策日) → get_sw_l2_mapping 的 in_date/out_date as-of 过滤生成，非当前快照
+            sw_industry_name = prefetched[ts_code]["sw_industry"]  # noqa: R24 同一 as-of 映射值：读取决策日生效的申万二级行业名，仅注入当日 prompt 上下文
             if sw_industry_name:
                 from data.external.tushare_client import TushareClient
 

@@ -1729,21 +1729,65 @@ class TestR24PureFunction:
         assert "sw_industry" in _R24_SNAPSHOT_FIELDS
 
 
-class TestR24IntegrationOnCurrentCodebase:
-    """R24 集成测试：存量冻结语义（[FROZEN] 输出、不阻断 exit code）。
+def _run_r24_on_source(tmp_path, monkeypatch, source: str) -> list[str]:
+    """在临时 ROOT 的 strategies/ 下写入单文件并运行 check_R24（空基线）。"""
+    import check_redlines
 
-    当前 strategies/ 存在已知「当前快照」维度引用（同日截面/prompt 上下文用途，非跨期前视），
-    已登记在 redlines-baseline.json：以 ``[FROZEN]`` 输出但**不阻断退出码**；基线条数与
-    ruleset-changelog.md「R24 报告模式升级期限」登记一致，供整改与收缩对比。
+    strategies_dir = tmp_path / "strategies"
+    strategies_dir.mkdir(exist_ok=True)
+    (strategies_dir / "sample.py").write_text(source, encoding="utf-8")
+    _write_test_baseline(tmp_path)
+    monkeypatch.setattr(check_redlines, "ROOT", tmp_path)
+    return check_redlines.check_R24()
+
+
+class TestR24NoqaExemption:
+    """R24 行内豁免：reason 必填——覆盖整改点真实形态（industry_sw_l2 列 / sw_industry 键）。
+
+    两个形态分别在 `strategies/oversold_strategy.py`（3 处）与
+    `strategies/ai_context/auxiliary.py`（2 处）以 as-of 证据豁免，本类守护该豁免协议：
+    带 reason 即放行、缺 reason 反判违规（不得以空理由静默清空 R24）。
     """
 
-    def test_check_R24_frozen_baseline_not_blocking(self, full_repo_main):
-        """当前 strategies/ 基线：输出 [FROZEN] R24 且 main() 仍返回 0。"""
+    _OVERSOLD_GROUPBY = "def f(df):\n    return df.groupby('industry_sw_l2', dropna=False)"
+    _AUX_CONTEXT_KEY = "def f(prefetched, ts_code):\n    return prefetched[ts_code]['sw_industry']"
+
+    @pytest.mark.parametrize("source", [_OVERSOLD_GROUPBY, _AUX_CONTEXT_KEY])
+    def test_noqa_with_reason_exempts(self, tmp_path, monkeypatch, source):
+        src = source + "  # noqa: R24 由 screener_dao LATERAL join 按 in_date/out_date as-of 生成\n"
+        assert _run_r24_on_source(tmp_path, monkeypatch, src) == []
+
+    @pytest.mark.parametrize("source", [_OVERSOLD_GROUPBY, _AUX_CONTEXT_KEY])
+    def test_missing_reason_is_violation(self, tmp_path, monkeypatch, source):
+        src = source + "  # noqa: R24\n"
+        errors = _run_r24_on_source(tmp_path, monkeypatch, src)
+        assert any("缺少 reason" in err for err in errors), errors
+
+
+class TestR24IntegrationOnCurrentCodebase:
+    """R24 集成测试：存量命中已整改——基线收缩为空，且后续新增命中照常阻断。
+
+    5 处存量（`oversold_strategy.py` 的 `industry_sw_l2` ×3、`ai_context/auxiliary.py` 的
+    `sw_industry` ×2）经 as-of 证据确认（screener_dao 的 LATERAL join +
+    `SwIndustryMemberDao.get_sw_l2_mapping` 的 in_date/out_date 过滤）后行内豁免，
+    基线由 `--prune-baseline` 收缩至 0 条；断言改为失败关闭，任何回归都会再次出现
+    `[FROZEN]` 或未冻结命中而使用例失败。
+    """
+
+    def test_check_R24_no_outstanding_hits(self, full_repo_main):
+        """当前 strategies/ 无 R24 命中：main() 返回 0、无 [FROZEN] R24、基线 R24 条目为空。"""
         exit_code, stderr = full_repo_main
-        assert exit_code == 0, "R24 存量冻结不得阻断退出码"
-        assert "[FROZEN] R24" in stderr, (
-            "应输出 [FROZEN] R24 存量命中（strategies/ 存在快照维度引用 industry_sw_l2 / sw_industry）"
+        assert exit_code == 0, "R24 无存量命中时 main() 必须返回 0"
+        assert "[FROZEN] R24" not in stderr, (
+            "R24 存量已于 as-of 证据确认后行内豁免并收缩基线，出现 [FROZEN] R24 说明存在未登记命中"
         )
+        document = json.loads((ROOT / "redlines-baseline.json").read_text(encoding="utf-8"))
+        assert document["rules"]["R24"]["count"] == 0
+        assert document["rules"]["R24"]["entries"] == []
+
+    def test_check_R24_current_tree_has_no_hits(self):
+        """直接调用 check_R24 亦无未豁免命中（忽略基线也不应存在命中）。"""
+        assert check_R24() == []
 
     def test_check_R24_new_hit_blocks(self, tmp_path, monkeypatch):
         """基线外的「当前快照」引用必须阻断（新增前视偏差从第一个 PR 起被拦）。"""
