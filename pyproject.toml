@@ -232,11 +232,12 @@ exclude_lines = [
 per_file_minimum = 80
 # D37: 按目录分层覆盖率门禁 (services/strategies/data ≥90%, ui ≥85%, 其他 ≥80%)
 # 匹配规则：最长前缀匹配（路径归一化为 / 分隔后匹配，前缀不含前导 ./）
-# NOTE(lazy): 分层门禁当前 advisory 模式 (enforce_layered=false). ceiling: services/strategies/data ≥90%, ui ≥85%. upgrade: 补齐对应目录覆盖率至分层阈值后设为 true.
-# NOTE(lazy): 分层渐进棘轮（新增源码文件立即适用分层阈值 + 存量未达标文件走单调水位过渡清单）尚未实现，
-# 仍是一刀切「全目录达标才翻转」模式。ceiling: 新增文件可持续以低于分层阈值的覆盖率合入而不被阻断.
-# upgrade: 由 CI `ci-coverage` 产物 coverage.json 生成存量过渡清单（含单调水位）并接入 --write 后启用.
-enforce_layered = false
+# 分层渐进棘轮（enforce_layered=true）：新文件（含重命名/移动后的路径）立即适用分层阈值；
+# 存量未达标的文件走根目录 coverage-file-floors.json 的单调水位过渡清单（实测 ≥ 下限，
+# 下限只升不降，下调须 history 中 kind=lower 的 reason/approved_by 审批条目）。
+# 判定优先级：放宽例外（本表阈值 < per_file_minimum 的条目）> 过渡清单 > 分层阈值。
+# 细则见 docs/patterns/config-quality-perf.md「单文件覆盖率分层渐进棘轮」。
+enforce_layered = true
 
 [tool.custom_coverage.per_file_minimum_by_path]
 "services/" = 90
@@ -249,9 +250,10 @@ enforce_layered = false
 # CREATE_NO_WINDOW 隐藏窗口 attachment_worker、DBOS Windows 行为差异 workflows、
 # Windows 专属文件编排 attachments/mcp_fastmcp 传输细节），Linux runner 无法
 # 执行对应分支；测试在 Windows 全量通过（交付台账 21926 passed）。此处为机制内
-# 阈值登记（check_per_file_coverage.py 支持文件级精确匹配），非绕过门禁；分层
-# 90% 对这些文件仍为 advisory（D37 enforce_layered=false）。升级触发：相应模块
-# 在 Linux 引入平台中性等价行为测试或分层门禁翻转 enforce_layered=true 时复核。
+# 阈值登记（check_per_file_coverage.py 支持文件级精确匹配），非绕过门禁；该登记阈值
+# 是这些文件的唯一门禁（放宽例外优先级高于过渡清单与分层阈值，且不得在
+# coverage-file-floors.json 中重复登记）。升级触发：相应模块在 Linux 引入平台中性
+# 等价行为测试时复核并回收本条。
 "services/agent_service/attachment_worker.py" = 70
 "services/agent_service/attachments.py" = 70
 "services/agent_service/mcp_fastmcp.py" = 70

@@ -66,6 +66,44 @@
 
 > **操作指引**：修改配置项或调整性能相关阈值，入口见 [CLAUDE.md §1.8 决策树](../../CLAUDE.md#18-任务类型--必读文件-决策树)（「修改配置项 / 性能优化 / 阈值调整」均路由到本节）；完整新增策略/DAO 的落地流程见 [docs/guides/how-to.md](../guides/how-to.md)。
 
+### 单文件覆盖率分层渐进棘轮（D37）
+
+覆盖率阈值配置单一正本分布在两处，职责不同：**绝对阈值**在 `pyproject.toml` 的
+`[tool.custom_coverage]`（`per_file_minimum` 默认 80、`per_file_minimum_by_path` 分层
+`services/`·`strategies/`·`data/` ≥ 90、`ui/` ≥ 85、`enforce_layered = true`），**存量水位**
+在根目录 `coverage-file-floors.json`（与 `coverage-baseline.json` 同层的独立文件，抬水位不改
+`pyproject.toml`）。门禁脚本为 `scripts/check_per_file_coverage.py`。
+
+- **新文件立即适用分层阈值**：没有过渡期，也没有「豁免清单」入口；`coverage-file-floors.json`
+  只按**精确文件路径**登记存量条目。
+- **判定优先级**：**放宽例外 > 过渡清单 > 分层阈值**。放宽例外即
+  `per_file_minimum_by_path` 中阈值低于 `per_file_minimum` 的条目（当前为 5 个 Agent 服务层
+  平台性覆盖来源，70%，带 `per_file_minimum_reevaluate_at` 复核期「豁免必带有效期」）；它已是
+  该文件的唯一门禁，故**不得**再在过渡清单登记同一文件（配置层以 exit 2 拒绝双重登记）。
+  过渡清单适用于「存量未达标、仍在收紧路上」的文件；分层阈值适用于其余全部文件。
+- **水位单调**：条目值为实测百分比向下取整到整数基点（`82.61% → 8261`，生成与判定共用同一
+  换算），CI 校验「实测 ≥ 水位」；水位**只升不降**。下调必须在 `coverage-file-floors.json`
+  的 `history` 新增 `{"kind": "lower", "path", "from_bp", "to_bp", "reason", "approved_by"}`
+  审批条目，且 `from_bp`/`to_bp` 必须与基准版本/新版本的区间一致。
+- **重命名/移动 = 新文件**：路径变化后没有条目，必须立即满足分层阈值；禁止通过改名把文件搬到
+  阈值更低的层或保留旧条目绕过棘轮（`--guard` 拒绝为基准版本不存在的条目路径新增记录，并拒绝
+  指向不存在文件的僵尸条目）。
+- **过期条目必须回收**：实测达到分层阈值时条目即为僵尸，`--check` 输出 `[INFO]` 提示（不阻断，
+  避免无关 PR 因覆盖率提升变红），`--write-floors` 自动删除。
+- **模式与退出码**：`--check`（默认，CI 阻断）/ `--report`（分层达标率 + 清单对账，不阻断）/
+  `--guard [--base <rev>，默认 origin/main]`（schema、`enforce_layered` 必须为 true、僵尸条目、
+  阈值与水位相对基准不回退、不得新增条目）/ `--write-floors`（按实测抬升与回收，原子替换，仅
+  人工显式调用）。退出码 0 通过 / 1 门禁失败 / 2 输入非法（清单缺失、schema 坏、rev 不可解析、
+  采集故障即语句总数为 0）。
+- **生成/抬升命令**（CI `ci-coverage` 产物，Linux）：
+  `python scripts/check_per_file_coverage.py --write-floors --coverage-file coverage.json`；
+  对账：`--report --coverage-file coverage.json`（每条输出「实测基点 vs 登记水位」，偏差应为 0）。
+
+> 变更 `pyproject.toml` 分层阈值或 `coverage-file-floors.json` 时，最小验证为
+> `python scripts/check_per_file_coverage.py --guard --base origin/main` +
+> `tests/unit/test_check_per_file_coverage.py` + `tests/unit/test_coverage_file_floors_guard.py` +
+> `python scripts/check_docs_consistency.py`（若同改文档）。
+
 ---
 
 ## 完成判定（canonical 入口）

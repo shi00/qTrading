@@ -40,6 +40,7 @@ REQUIRED_FILES = (
     "scripts/check_per_file_coverage.py",
     "scripts/check_diff_coverage.py",
     "coverage-baseline.json",
+    "coverage-file-floors.json",
     # 回测金标准快照门禁（M5-6）依赖的脚本与冻结 fixture。
     "scripts/upgrade_golden_snapshot.py",
     "tests/fixtures/upgrade_golden/inputs/manifest.json",
@@ -556,3 +557,93 @@ class TestSidecarGateContract:
         (root / ".github/workflows/sidecar.yml").unlink()
         errors = _meta_module().check_repo(root)
         assert any("workflow 文件缺失" in e and "sidecar.yml" in e for e in errors), errors
+
+
+class TestPerFileFloorsGuardContract:
+    """单文件覆盖率存量水位（D37 单调棘轮）的 ``--guard`` 必须在 CI 真实执行。
+
+    ``--check`` 只比「实测 vs 水位」：把 ``coverage-file-floors.json`` 的水位下调后清单
+    依然自洽，门禁恒绿。因此守卫命令必须是相对基准版本比对的 ``--guard --base``，
+    且出现在 ``ci-coverage``（覆盖率门禁）与 ``coverage-ratchet-guard``（不随 Changes
+    分类跳过的常驻 job，只改清单文件的 PR 不会触发 ci-coverage）两个 job 中。
+    """
+
+    STEP_NAME = "Guard per-file coverage floors (D37 单调水位)"
+    GUARD_MARKER = "check_per_file_coverage.py --guard"
+
+    def test_real_workflow_runs_guard_with_base(self) -> None:
+        ci = _load_workflow("ci_cd.yml")
+        step = _step_by_name(ci, "ci-coverage", self.STEP_NAME)
+        assert "run" in step
+        assert "--guard" in step["run"]
+        assert "--base" in step["run"]
+        # 不得把门禁 step 改成事件过滤 / 吞失败形态
+        assert "if" not in step, "guard step 不得带 if 条件（PR 上可能被静默跳过）"
+        assert "continue-on-error" not in step, "guard step 不得 continue-on-error"
+        assert "|| true" not in step["run"]
+
+    def test_resident_guard_job_also_runs_floors_guard(self) -> None:
+        ci = _load_workflow("ci_cd.yml")
+        step = _step_with_run(ci, "coverage-ratchet-guard", self.GUARD_MARKER)
+        assert "--base" in step["run"]
+        assert "continue-on-error" not in step
+
+    @pytest.mark.parametrize("job_id", ["ci-coverage", "coverage-ratchet-guard"])
+    def test_deleting_floors_guard_is_rejected(self, tmp_path: Path, job_id: str) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            steps = ci["jobs"][job_id]["steps"]
+            if job_id == "ci-coverage":
+                steps[:] = [step for step in steps if step.get("name") != self.STEP_NAME]
+                return
+            step = _step_with_run(ci, job_id, self.GUARD_MARKER)
+            step["run"] = "\n".join(line for line in step["run"].splitlines() if self.GUARD_MARKER not in line)
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(
+            "未选择必需命令" in e and "check_per_file_coverage.py --guard" in e and job_id in e for e in errors
+        ), errors
+
+    @pytest.mark.parametrize("job_id", ["ci-coverage", "coverage-ratchet-guard"])
+    def test_downgrading_guard_to_check_is_rejected(self, tmp_path: Path, job_id: str) -> None:
+        """把 --guard 换成 --check（只比实测 vs 水位）等于放弃单调性守护。"""
+
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            step = (
+                _step_by_name(ci, job_id, self.STEP_NAME)
+                if job_id == "ci-coverage"
+                else _step_with_run(ci, job_id, self.GUARD_MARKER)
+            )
+            step["run"] = step["run"].replace("--guard", "--check")
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(
+            "未选择必需命令" in e and "check_per_file_coverage.py --guard" in e and job_id in e for e in errors
+        ), errors
+
+    def test_guard_without_base_is_rejected(self, tmp_path: Path) -> None:
+        """去掉 --base 会退化为「只校验 head 自洽」，无法发现水位下调。"""
+
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            step = _step_by_name(ci, "ci-coverage", self.STEP_NAME)
+            step["run"] = step["run"].replace(" --base", " ")
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any("未选择必需命令" in e and "check_per_file_coverage.py --guard" in e for e in errors), errors
+
+    @pytest.mark.parametrize(
+        ("weaken", "expected"),
+        [
+            (lambda step: step.__setitem__("if", "false"), "被 `if: false` 关闭"),
+            (lambda step: step.__setitem__("continue-on-error", "true"), "continue-on-error"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          || true"), "吞失败标记"),
+            (lambda step: step.__setitem__("run", f"{step['run']}\n          set +e"), "吞失败标记"),
+        ],
+    )
+    def test_floors_guard_step_weakening_is_rejected(
+        self, tmp_path: Path, weaken: Callable[[dict[str, Any]], None], expected: str
+    ) -> None:
+        def ci_mutate(_root: Path, ci: dict[str, Any]) -> None:
+            weaken(_step_by_name(ci, "ci-coverage", self.STEP_NAME))
+
+        errors = _meta_module().check_repo(_build_repo(tmp_path, ci_mutate=ci_mutate))
+        assert any(expected in e and "ci-coverage" in e for e in errors), errors

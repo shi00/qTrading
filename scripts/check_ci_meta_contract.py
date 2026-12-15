@@ -192,6 +192,12 @@ CI_CD_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
                 ("python", "scripts/check_per_file_coverage.py"),
                 exact=True,
             ),
+            # 单文件覆盖率存量水位（D37 单调棘轮）：--check 只比「实测 vs 水位」，
+            # 清单自洽即通过；必须另有一条相对基准版本的 --guard（含 --base）拦截水位下调。
+            GateCommand(
+                "python scripts/check_per_file_coverage.py --guard --base <rev>",
+                ("python", "scripts/check_per_file_coverage.py", "--guard", "--base"),
+            ),
             GateCommand(
                 "python scripts/check_diff_coverage.py --strict",
                 ("python", "scripts/check_diff_coverage.py", "--strict"),
@@ -202,6 +208,7 @@ CI_CD_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
             "scripts/check_per_file_coverage.py",
             "scripts/check_diff_coverage.py",
             "coverage-baseline.json",
+            "coverage-file-floors.json",
             "pyproject.toml",
         ),
     ),
@@ -212,10 +219,18 @@ CI_CD_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
                 "python scripts/check_coverage_ratchet.py --guard",
                 ("python", "scripts/check_coverage_ratchet.py", "--guard"),
             ),
+            # 本 job 不随 Changes 分类跳过，故单文件水位 guard 也必须在此常驻（只改
+            # coverage-file-floors.json 的 PR 不会触发 ci-coverage）。
+            GateCommand(
+                "python scripts/check_per_file_coverage.py --guard --base <rev>",
+                ("python", "scripts/check_per_file_coverage.py", "--guard", "--base"),
+            ),
         ),
         required_files=(
             "scripts/check_coverage_ratchet.py",
+            "scripts/check_per_file_coverage.py",
             "coverage-baseline.json",
+            "coverage-file-floors.json",
         ),
     ),
     MetricGateJobContract(
