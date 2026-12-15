@@ -73,6 +73,55 @@ GitHub Actions 双平台验证 (`.github/workflows/ci_cd.yml`)，PR/主干质量
 - **唯一降级通道**：确认要下调水位（口径修正、分母结构剧变等）时，在 `coverage-baseline.json` 的 `history` 追加 `{"kind": "lower", "to_bp": <新值>, "reason": "...", "approved_by": "..."}`，并把 `overall_bp` / `watermark_bp` 同时写成该值；`reason` 与 `approved_by` 必填，`to_bp` 必须与新水位一致，条目身份按 `(kind, to_bp)` 判定（补 `at` 等描述字段不算新条目）。`history` 仅保留最近 50 条，被裁掉的旧 `lower` 条目会让同值降级重新可用（影响有界：水位仍不得低于 `max(base, head) fail_under` 下限）。`--write` 永不产生 `lower` 条目；降低 `fail_under` 与 `lower` 条目同等审批（守卫取两侧 `fail_under` 的较大值作下限）。注意：**单 PR 内**把水位降到 `max(base, head) fail_under` 以下恒为退出码 2，跨到 85% 以下必须拆成两个 PR（先降 `fail_under` 并带 lower 条目，再降水位）。
 - **残余风险**：PR 基线（base）前进不会自动重跑已有 PR 的 CI，陈旧分支在未被守卫复查时仍可能把旧基线合进 main；需远端启用 merge queue 或 "Require branches up to date before merging" 才能事前拦截。push main 的守卫会以 `event.before` 复查并显式报红，写回 job 下一轮以 `max(candidate, origin/main)` 自愈。另：`coverage-baseline.json` 必须保持非代码类（不得加入 `scripts/classify_changed_paths.py` 的 `CODE_PATTERNS`），否则棘轮 PR 会自跑一次新测量并被自身新基线判红；写回 PR 的 `add-paths` 已限定为仅该文件。若 main 已通过其他 PR 抬升超过 bot 分支的内容，陈旧 bot PR 会持续红且不会自动关闭，需人工关闭（若被误合入，push-main 守卫会事后报红，方向安全）。
 
+### Rust sidecar 行覆盖率棘轮（配置驱动）
+
+Rust sidecar（`sidecars/qtrading-pg-sidecar`）的行覆盖率门槛不再写进 workflow：迁移前 `sidecar.yml` 硬编码 75%，每次抬档都要同步改 workflow、文档与契约测试三处，三处必然漂移（已关闭的 #2840 即此形态，被否决）。现在门槛单源于仓库根目录 [`rust-coverage-baseline.json`](../../rust-coverage-baseline.json)，workflow 只调用 [`scripts/check_rust_coverage_ratchet.py`](../../scripts/check_rust_coverage_ratchet.py)（纯标准库），无任何数字门槛。
+
+**配置文件 schema（`schema_version: 1`）**：
+
+| 字段 | 语义 |
+|------|------|
+| `min_line_bp` | 当前门槛（整数基点，7800 = 78.00%） |
+| `watermark_bp` | 历史最高水位；有效门槛 `effective = max(min_line_bp, watermark_bp)` |
+| `noise_margin_bp` | 自动抬档余量（当前 30bp = 0.30pp）；**只降不升**，抬高余量等于变相松闸 |
+| `last_observed` | 最近一次实测：`line_bp` / `hit` / `total`（DA 口径）、`run_url`、`at`；`line_bp` 必须等于 `hit` / `total` 的整基点取整值 |
+| `history` | 审计历史：`raise`（自动抬档）/ `lower`（人工降级）/ `denominator`（分母口径调整），仅保留最近 50 条 |
+
+**四种模式与退出码**（统一 `0` 通过 / `1` 门禁失败 / `2` 输入非法 fail-closed）：
+
+| 模式 | 行为 |
+|------|------|
+| `--print-threshold` | 打印有效水位（如 `78.0`）；配置缺失 / 损坏退出 2，**绝不回落到默认值** |
+| `--check --lcov <path>` | 按 DA 口径重算实测基点（整数半进位，不出现浮点），低于 `effective` 退出 1；分母（DA 总数）较 `last_observed.total` 缩水 >2% 且基线无同值 `lower` 审批条目时同样退出 1 |
+| `--guard [--base <rev>]` | 纯静态守卫：schema 自洽、水位不低于绝对下限 `ABSOLUTE_MIN_LINE_BP`=75%、不高于「最近实测 − 余量」（禁止不可达水位）、相对 `--base` 不回退；抬升形态必须等于 `--write` 的唯一输出（双字段同值、公式一致、带新增 `raise` 条目）；`--base` 为全 0 SHA 或该版本无基线文件按 bootstrap 放行 |
+| `--write --lcov <path> --run-url <url> [--reason]` | `candidate = max(effective, measured - noise_margin_bp)`，只在抬升时改文件（`min_line_bp` / `watermark_bp` 同写、追加 `raise` 条目、更新 `last_observed`）；分母缩水 >2% 必须带 `--reason` 并记录 `denominator` 条目，否则退出 2 |
+
+**取数口径（DA 记录，勿用 LF/LH）**：只统计 lcov 的 `DA:<line>,<count>` 记录，`count > 0` 计命中；`LF` / `LH` 是**逐文件**行数，跨文件累加会得到与 DA 完全不同的分母（历史 artifact 据此会得出约 8.89% 的错误结论）。脚本在两者冲突时输出 `::warning::` 并以 DA 为准。复现步骤：
+
+```bash
+# main 上最近一次 sidecar run 的工件
+gh run download <run-id> -n rust-coverage-lcov -D lcov-artifact
+grep -c '^DA:' lcov-artifact/lcov.info          # 分母（当前 8482）
+grep '^DA:' lcov-artifact/lcov.info | awk -F, '$2 > 0' | wc -l   # 命中（当前 7124）
+python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.info
+```
+
+当前水位 **78%（7800 基点）**：DA 口径实测 **83.99%**（7124 / 8482），7 次 run（48689489656 / 48739234893 / 48834295485 / 48995859111 / 49125787877 / 49254442354 / 49315764707）结果完全一致，余量 5.99pp；分文件 `run.rs` 25.7%（D38 债务）、`main.rs` 26.7%、`maint.rs` 89.1%、`pgbin.rs` 91.8%、`cli.rs` 94.2%。
+
+**CI 接线（`sidecar.yml`）**：
+
+- `lint-test` Linux 腿：`cargo llvm-cov ... --lcov --output-path lcov.info`（无门槛参数）→ `check_rust_coverage_ratchet.py --check --lcov lcov.info`；artifact `rust-coverage-lcov` 继续上传（retention 7 天），它是自动写回的输入；
+- PR 事件：`lint-test` 以 `fetch-depth: 0` 检出后 `git fetch --no-tags origin main`，再执行 `--guard --base origin/main`；
+- main-only 写回 job `update-rust-coverage-ratchet`：`needs: lint-test`、仅 push 到 main、`contents: write` + `pull-requests: write`、固定并发组串行、`PAT_FOR_CI` 为空即 fail-closed；下载 lcov 工件 → 写前对齐 `origin/main` 基线 → `--write` → `peter-evans/create-pull-request` 在固定分支 `chore/rust-coverage-ratchet` 创建/更新 PR（`add-paths` 仅 `rust-coverage-baseline.json`）。
+
+**人工复核义务**：bot 只保证写入形态等于 `--write` 输出，不判断「实测是否可信」。合并抬档 PR 前须核对分母未异常缩水、Run URL 对得上、测试没有被削弱；完全自洽的伪造水位仍只能靠人工评审拦截。
+
+**唯一降级通道**：确需下调（口径修正等）时，在 `history` 追加 `{"kind": "lower", "to_bp": <新值>, "reason": "...", "approved_by": "..."}`，并把 `min_line_bp` / `watermark_bp` 同时写成该值；`to_bp` 必须与新水位一致，条目身份按 `(kind, to_bp)` 判定。`--write` 永不产生 `lower` 条目。
+
+**分母缩水守卫**：`--check`（PR 阻断）与 `--write`（自动抬升）都以 `last_observed.total` 为基准判定 DA 总数缩水 >2%，防止靠删模块 / 降低统计范围把百分比「抬」上去；`--write` 侧人工口径调整须显式传 `--reason`，脚本会落 `denominator` 审计条目。
+
+**配置必须保持非代码类**：`rust-coverage-baseline.json` 不得加入 [`scripts/classify_changed_paths.py`](../../scripts/classify_changed_paths.py) 的 `CODE_PATTERNS`（根目录 `*.json` 当前不匹配任何规则）。若被分类为代码类，抬档 PR 会自触发一次新测量并被自身新基线判红；写回 PR 的 `add-paths` 已限定为仅该文件，且该文件不在 `sidecar.yml` 的 `paths` 触发面内，故不会形成自动回环。
+
 ### 版本发布流程与 Release 管理
 
 发布流程（人工推 tag，release-please 只出 Release PR，不建 tag/Release）:
@@ -148,6 +197,7 @@ GitHub Actions 双平台验证 (`.github/workflows/ci_cd.yml`)，PR/主干质量
 | `scripts/check_diff_coverage.py` | PR 变更行覆盖率（R19 diff-coverage；源码范围读 `[tool.coverage.run].source`，分支维度默认 advisory） | CI `check_diff_coverage`（仅 PR / merge_group；strict 80%） | 阻断 |
 | `scripts/check_per_file_coverage.py` | 单文件覆盖率（分层阈值 D37） | CI coverage step（`--report` 为 advisory） | 阻断（`--report` 不阻断） |
 | `scripts/check_coverage_ratchet.py` | 整体覆盖率单向棘轮（`--check` 用合并报告重算整数基点并与 `max(有效水位, fail_under×100)` 比较；`--guard` 校验基线 schema、bootstrap 与跨版本单调性（D6 双基准 / D8 跨版本 `fail_under` / D9 余量只降不升）；`--write` 带分母缩水守卫抬升水位，永不产生 `lower` 条目；纯标准库，退出码 0/1/2） | CI `Check coverage ratchet` step / `Coverage Ratchet Guard` job / `coverage-ratchet-update` writer job | 阻断（`--write` 只改基线文件） |
+| `scripts/check_rust_coverage_ratchet.py` | Rust sidecar 行覆盖率单向棘轮（配置驱动，单源 `rust-coverage-baseline.json`）：`--print-threshold` 打印有效水位；`--check` 按 lcov 的 DA 记录（非 LF/LH）重算整数基点并校验分母缩水 >2%；`--guard` 校验 schema 自洽、绝对下限、可达性与跨版本单调性（唯一降级通道为新增 `lower` 条目）；`--write` 按「实测 − 余量」抬升并落 `raise` / `denominator` 审计；纯标准库，退出码 0/1/2 | CI `sidecar.yml` 的 `lint-test`（Linux 腿 `--check` / PR `--guard`）+ `update-rust-coverage-ratchet` writer job | 阻断（`--write` 只改基线文件） |
 | `scripts/classify_changed_paths.py` | PR 变更文件代码类分类（`Changes` job 据此决定重型 job 是否执行；规则与迁移前的 `pull_request.paths` 白名单一致，重命名文件同时对 `filename` 与 `previous_filename` 分类，API 失败/fork PR 由 workflow 按 fail-closed 兜底） | CI `Changes` job | 阻断（分类结果决定 `CI Gate` 判定） |
 | `scripts/classify_aux_changed_paths.py` | 辅助补偿检查选择（sidecar / pre-commit 配置；每行对 `filename` 与 `previous_filename` 取并集，rename 新旧两端都参与选择，脚本失败由 workflow 按 fail-closed 兜底） | CI `CI Aux Gate` detect | 阻断（决定补偿检查是否执行） |
 | `scripts/check_ci_meta_contract.py` | CI 选择与门禁结构元检查（检视 D22 / M5-4）：解析真实 `docs-ci.yml` / `ci-aux-gate.yml` / `ci_cd.yml`，校验验证 job 图、实际选中的检查脚本与测试文件（必需文件缺失即失败）、执行条件与错误传播（`run` 被替换为 `echo`、必需命令仅出现在注释/字符串参数、必需 step 带无法证明恒真的 `if`、`|| true` / 非 `false` 的 `continue-on-error` 吞失败、聚合 job 的 `success` / `exit 1` / `fail=1` 未真实执行均失败），并校验 `ci_cd.yml` 核心指标门禁（pip-audit / pyright / 弱断言扫描 / 覆盖率棘轮 `--check` 与 `--guard` / 单文件覆盖率 / 差异覆盖率 `--strict`）命令未被 `echo` 顶替、advisory 模式顶替、吞失败或 `if: false` 关闭，同时断言本检查自身接入辅助门必达聚合 | CI `ci-aux-gate.yml` 的 `ci-meta-contract` job（每次 PR / merge_group） | 阻断 |
