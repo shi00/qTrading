@@ -161,6 +161,36 @@ def provision_runtime_database(admin_url: str) -> None:
         engine.dispose()
 
 
+def premigrate_runtime_system_schema(runtime_url: str) -> None:
+    """E2E 专用：在无并发会话的窗口内把 DBOS 系统库迁到最新版本（真实迁移）。
+
+    为什么需要：DBOS 迁移 ``22``–``32`` 属 ``_ONLINE_MIGRATIONS``（
+    ``CREATE INDEX CONCURRENTLY``）。CIC 的第二阶段必须等待**同库内所有事务**结束，
+    一旦库内存在 ``idle in transaction`` 会话（LISTEN/长事务连接），CIC 会无限等待，
+    表现为 app 启动在 ``Applying DBOS system database schema migration 23`` 后挂死。
+    在 ``provision`` 之后、app 进程尚未打开任何连接时先完成迁移，app 内的
+    ``should_migrate`` 直接返回 False，不再触发 CIC。
+
+    这不是「跳过迁移」，而是把同一套 DBOS 迁移提前到无并发窗口执行；迁移 SQL 与
+    版本判定全部复用 ``dbos._migration`` 官方实现，不硬编码 SQL、不与版本漂移脱钩。
+
+    Args:
+        runtime_url: 同一实例上的连接串；库名会被替换为运行库（= ``RUNTIME_DATABASE``）。
+    """
+    from dbos._migration import ensure_dbos_schema, run_dbos_migrations, should_migrate
+
+    engine = sa.create_engine(sa.make_url(runtime_url).set(drivername="postgresql+psycopg", database=RUNTIME_DATABASE))
+    try:
+        with engine.begin() as conn:
+            # R4：schema 名为设计冻结值（= DBOS_SCHEMA），全静态字面量。
+            conn.execute(text('CREATE SCHEMA IF NOT EXISTS "dbos"'))
+        ensure_dbos_schema(engine, DBOS_SCHEMA)
+        if should_migrate(engine, DBOS_SCHEMA, use_listen_notify=True):
+            run_dbos_migrations(engine, DBOS_SCHEMA, use_listen_notify=True)
+    finally:
+        engine.dispose()
+
+
 def _ensure_memory_schema(engine: sa.Engine) -> None:
     """预建跨会话记忆表/索引/序列（单事务，``IF NOT EXISTS`` 幂等）。
 

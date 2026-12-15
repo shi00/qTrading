@@ -872,13 +872,20 @@ async def _provision_e2e_agent_runtime(sidecar_url: str) -> None:
 
     失败原样抛出（不吞、不降级成「未就绪」）：显式请求的准备失败是真实启动失败。
     """
-    from data.persistence.agent_migrator import E2E_PROVISION_ENV, provision_runtime_database
+    from data.persistence.agent_migrator import (
+        E2E_PROVISION_ENV,
+        premigrate_runtime_system_schema,
+        provision_runtime_database,
+    )
     from utils.app_env import is_e2e_mode
 
     if not is_e2e_mode() or os.environ.get(E2E_PROVISION_ENV) != "1":
         return
     await asyncio.to_thread(provision_runtime_database, sidecar_url)
-    logger.info("[Bootstrap] E2E agent runtime database/role provisioned")
+    # 运行库刚建、本进程尚未打开任何会话：此处提前完成 DBOS 系统库迁移，
+    # 使 app 内 should_migrate 直接为 False（避免 CIC 等待同库 idle-in-transaction 会话而挂死）。
+    await asyncio.to_thread(premigrate_runtime_system_schema, sidecar_url)
+    logger.info("[Bootstrap] E2E agent runtime database/role provisioned and migrated")
 
 
 def _cleanup_embedded_pg_url_file(url_file: Path) -> None:

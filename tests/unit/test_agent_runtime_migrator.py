@@ -204,6 +204,73 @@ class TestMemorySchemaContract:
         assert executed == list(agent_migrator._MEMORY_DDL)
 
 
+class TestPremigrateRuntimeSystemSchema:
+    """E2E 预迁移：只在版本落后时执行 DBOS 官方迁移，行为幂等（不硬编码 SQL）。"""
+
+    class _Engine:
+        def __init__(self) -> None:
+            self.disposed = False
+            self.executed: list[str] = []
+
+        def begin(self) -> TestPremigrateRuntimeSystemSchema._Engine:
+            return self
+
+        def __enter__(self) -> TestPremigrateRuntimeSystemSchema._Engine:
+            return self
+
+        def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+            return False
+
+        def execute(self, statement: object) -> None:
+            self.executed.append(str(statement))
+
+        def dispose(self) -> None:
+            self.disposed = True
+
+    def _install(self, monkeypatch: pytest.MonkeyPatch, *, up_to_date: bool) -> dict[str, list[object]]:
+        import dbos._migration as dbos_migration
+
+        calls: dict[str, list[object]] = {"ensure": [], "run": []}
+        engine = self._Engine()
+
+        def _create_engine(_url: object = None, **_kwargs: object) -> TestPremigrateRuntimeSystemSchema._Engine:
+            return engine
+
+        monkeypatch.setattr(agent_migrator.sa, "create_engine", _create_engine)
+        monkeypatch.setattr(dbos_migration, "ensure_dbos_schema", lambda eng, schema: calls["ensure"].append(schema))
+        monkeypatch.setattr(
+            dbos_migration,
+            "should_migrate",
+            lambda eng, schema, use_listen_notify: not up_to_date,
+        )
+        monkeypatch.setattr(
+            dbos_migration,
+            "run_dbos_migrations",
+            lambda eng, schema, use_listen_notify: calls["run"].append(schema),
+        )
+        calls["engine"] = [engine]
+        return calls
+
+    def test_runs_migrations_when_behind(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = self._install(monkeypatch, up_to_date=False)
+
+        agent_migrator.premigrate_runtime_system_schema("postgresql+asyncpg://u:p@127.0.0.1:1/qtrading")
+
+        assert calls["ensure"] == [agent_migrator.DBOS_SCHEMA]
+        assert calls["run"] == [agent_migrator.DBOS_SCHEMA]
+        assert calls["engine"][0].disposed is True
+
+    def test_skips_migrations_when_up_to_date(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = self._install(monkeypatch, up_to_date=True)
+
+        agent_migrator.premigrate_runtime_system_schema("postgresql+asyncpg://u:p@127.0.0.1:1/qtrading")
+
+        # 已是最新版本时不再触发 online 迁移（CIC 会等待同库事务，故必须跳过）
+        assert calls["ensure"] == [agent_migrator.DBOS_SCHEMA]
+        assert calls["run"] == []
+        assert calls["engine"][0].disposed is True
+
+
 class TestProvisionRuntimeDatabase:
     """E2E 部署职责替身：幂等补齐运行库与运行角色（静态 DDL，不触 DB）。"""
 
