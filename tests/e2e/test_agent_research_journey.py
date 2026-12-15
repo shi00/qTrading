@@ -19,10 +19,9 @@ pytestmark = [pytest.mark.timeout(180), pytest.mark.e2e, pytest.mark.timeout_e2e
 _FIRST_QUESTION_TEXT = "分析新能源汽车行业的景气度与竞争格局"
 
 
-async def _skip_when_composer_unavailable(panel: ResearchPanelPage) -> None:
-    """运行时未接线/未就绪时跳过输入交互（不伪造输入行为）。"""
-    if not await panel.is_body_available():
-        pytest.skip("研究运行时未接线/未就绪：首问区不可渲染，跳过输入交互断言")
+async def _require_composer(panel: ResearchPanelPage) -> None:
+    """断言运行时主体可用（不可用即失败：E2E 已就地补齐运行库/角色，就绪是真实资源事实）。"""
+    assert await panel.is_body_available(), "研究运行时未就绪：首问 Composer 输入区必须可达"
 
 
 async def test_research_panel_opens_and_states_runtime_availability(e2e_page):
@@ -52,8 +51,7 @@ async def test_first_question_entry_exposes_composer_and_send_action(e2e_page):
     """可用状态下首问输入区、发送动作与会话列表同时可达。"""
     panel = ResearchPanelPage(e2e_page)
     await panel.open()
-    if not await panel.is_body_available():
-        pytest.skip("研究运行时未接线/未就绪：首问入口不可达")
+    await _require_composer(panel)
 
     assert await panel.is_body_available(), "首问 Composer 输入区必须可达"
     await e2e_page.expect_text(I18n.get("agent_research_composer_label"), timeout_ms=TIMEOUTS.TITLE)
@@ -71,7 +69,7 @@ async def test_chinese_first_question_is_kept_without_auto_send(e2e_page):
     """中文输入保留完整文本且不触发发送（发送中文案与直答区均不出现）。"""
     panel = ResearchPanelPage(e2e_page)
     await panel.open()
-    await _skip_when_composer_unavailable(panel)
+    await _require_composer(panel)
 
     await panel.fill_first_question(_FIRST_QUESTION_TEXT)
     await panel.expect_composer_value(_FIRST_QUESTION_TEXT, timeout_ms=TIMEOUTS.TITLE)
@@ -110,7 +108,7 @@ async def test_closing_panel_returns_to_business_page_and_keeps_draft(e2e_page):
     await screener.open()
     await screener.expect_run_button()
     await panel.open()
-    await _skip_when_composer_unavailable(panel)
+    await _require_composer(panel)
 
     await panel.fill_first_question(_FIRST_QUESTION_TEXT)
     await panel.expect_composer_value(_FIRST_QUESTION_TEXT, timeout_ms=TIMEOUTS.TITLE)

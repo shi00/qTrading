@@ -199,3 +199,91 @@ class TestMemorySchemaContract:
 
         agent_migrator._ensure_memory_schema(_Engine())  # type: ignore[arg-type]  # 仅验证编排，不触 DB
         assert executed == list(agent_migrator._MEMORY_DDL)
+
+
+class TestProvisionRuntimeDatabase:
+    """E2E 部署职责替身：幂等补齐运行库与运行角色（静态 DDL，不触 DB）。"""
+
+    @staticmethod
+    def _engine_factory(existing: set[str]) -> tuple[list[str], object]:
+        """构造假引擎：``existing`` 中的对象已存在；返回（执行记录, create_engine 替身）。"""
+        statements: list[str] = []
+
+        class _Result:
+            def __init__(self, found: bool) -> None:
+                self._found = found
+
+            def fetchone(self) -> tuple[int, ...] | None:
+                return (1,) if self._found else None
+
+        class _Conn:
+            def execute(self, statement: object, params: dict[str, str] | None = None) -> _Result:
+                sql = str(statement)
+                statements.append(sql)
+                if "pg_database" in sql:
+                    return _Result(agent_migrator.RUNTIME_DATABASE in existing)
+                if "pg_roles" in sql:
+                    return _Result(agent_migrator.RUNTIME_ROLE in existing)
+                return _Result(True)
+
+            def __enter__(self) -> _Conn:
+                return self
+
+            def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+                return False
+
+        class _Engine:
+            def __init__(self) -> None:
+                self.disposed = False
+
+            def connect(self) -> _Conn:
+                return _Conn()
+
+            def dispose(self) -> None:
+                self.disposed = True
+
+        engines: list[_Engine] = []
+
+        def _create_engine(url: object, **_kwargs: object) -> _Engine:
+            engine = _Engine()
+            engines.append(engine)
+            return engine
+
+        return statements, _create_engine
+
+    def test_creates_missing_database_and_role(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        statements, factory = self._engine_factory(existing=set())
+        monkeypatch.setattr(agent_migrator.sa, "create_engine", factory)
+
+        agent_migrator.provision_runtime_database("postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading")
+
+        assert 'CREATE DATABASE "qtrading_agent_runtime"' in statements
+        assert "CREATE ROLE agent_runtime LOGIN" in statements
+
+    def test_is_idempotent_when_objects_exist(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        statements, factory = self._engine_factory(
+            existing={agent_migrator.RUNTIME_DATABASE, agent_migrator.RUNTIME_ROLE}
+        )
+        monkeypatch.setattr(agent_migrator.sa, "create_engine", factory)
+
+        agent_migrator.provision_runtime_database("postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading")
+
+        assert not [sql for sql in statements if sql.startswith("CREATE")]
+
+    def test_ddl_is_static_and_autocommit(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """R4：DDL 全静态字面量；CREATE DATABASE/ROLE 需要 AUTOCOMMIT 连接。"""
+        captured: dict[str, object] = {}
+        statements, factory = self._engine_factory(existing=set())
+
+        def _create_engine(url: object, **kwargs: object) -> object:
+            captured["url"] = str(url)
+            captured.update(kwargs)
+            return factory(url, **kwargs)
+
+        monkeypatch.setattr(agent_migrator.sa, "create_engine", _create_engine)
+
+        agent_migrator.provision_runtime_database("postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading")
+
+        assert captured["isolation_level"] == "AUTOCOMMIT"
+        assert "postgresql+psycopg://" in str(captured["url"])
+        assert "{" not in " ".join(statements)

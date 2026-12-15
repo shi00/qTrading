@@ -615,6 +615,33 @@ class AgentWiring:
         logger.info("[AgentWiring] unclosed agent runtime handle closed; instance guard released")
 
 
+#: 进程级已就绪接线（宿主是进程级唯一实例：``AgentRuntimeHandle`` 的 ``DBOS`` 是模块
+#: 全局单例，单实例契约见 ``services.agent_service.runtime.AgentRuntimeHandle``，且实例锁
+#: 只允许一个写入者）。Flet 每个客户端会话都会跑一次启动流程，若每个会话各接一次线，
+#: 第二个会话必然撞锁/撞全局单例并降级为「未就绪」——因此就绪接线按进程复用。
+_PROCESS_WIRING: AgentWiring | None = None
+
+
+def process_agent_wiring() -> AgentWiring | None:
+    """返回本进程已就绪的 Agent 接线（未就绪/未接线时为 ``None``）。"""
+
+    return _PROCESS_WIRING
+
+
+def set_process_agent_wiring(wiring: AgentWiring) -> None:
+    """记住本进程就绪的 Agent 接线（仅调用方确认 ``ready`` 后使用）。"""
+
+    global _PROCESS_WIRING
+    _PROCESS_WIRING = wiring
+
+
+def reset_process_agent_wiring() -> None:
+    """清除进程级接线缓存（测试隔离 R7；不关闭宿主，关闭仍走既有前置链）。"""
+
+    global _PROCESS_WIRING
+    _PROCESS_WIRING = None
+
+
 class _ProcessDispatchGate:
     """进程内派发门闩。
 

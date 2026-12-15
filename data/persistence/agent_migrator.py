@@ -40,6 +40,9 @@ AGENT_DS_SCHEMA = "agent_ds"
 RUNTIME_ROLE = "agent_runtime"
 RUNTIME_DATABASE = "qtrading_agent_runtime"
 
+#: E2E 专用开关：显式要求就地补齐运行库与运行角色（仅 E2E 启动器注入，生产不设置）。
+E2E_PROVISION_ENV = "QTRADING_E2E_AGENT_RUNTIME_PROVISION"
+
 # 运行角色最小权限（HANDOFF §8.1 第 3 条）：CONNECT + dbos USAGE + 系统表 CRUD + 序列
 # + schema 内函数 EXECUTE（迁移 132 以 CREATE OR REPLACE 定义 dbos.enqueue_workflow；
 # 显式授予运行角色，不依赖 PostgreSQL 对 PUBLIC 的默认 EXECUTE），随后撤销
@@ -121,6 +124,39 @@ def run_agent_runtime_migrations(migration_url: str) -> AgentRuntimeMigrationSna
         _ensure_memory_schema(engine)
         _apply_runtime_role_grants(engine)
         return snapshot
+    finally:
+        engine.dispose()
+
+
+def provision_runtime_database(admin_url: str) -> None:
+    """在已运行的 PG 实例上补齐运行库与运行角色（幂等；E2E 环境的部署职责替身）。
+
+    **不是**生产/外置部署路径：库与角色创建属部署流程职责（HANDOFF §8.1 第 1/5 条），
+    生产恒不调用；仅 E2E 启动路径在显式开关下调用，使运行时的就绪检查面对真实可用
+    的资源（而不是跳过或伪造 ready）。
+
+    Args:
+        admin_url: 同一实例上可连的管理连接（本机 embedded sidecar URL，superuser 角色）。
+    """
+    admin = sa.make_url(admin_url).set(drivername="postgresql+psycopg")
+    # CREATE DATABASE / CREATE ROLE 不能在事务内执行（PostgreSQL DDL 限制）。
+    engine = sa.create_engine(admin, isolation_level="AUTOCOMMIT")
+    try:
+        with engine.connect() as conn:
+            database_exists = conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                {"name": RUNTIME_DATABASE},
+            ).fetchone()
+            if database_exists is None:
+                # R4：DDL 不支持参数化；库名为设计冻结值（= RUNTIME_DATABASE），全静态字面量。
+                conn.execute(text('CREATE DATABASE "qtrading_agent_runtime"'))
+            role_exists = conn.execute(
+                text("SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = :role"),
+                {"role": RUNTIME_ROLE},
+            ).fetchone()
+            if role_exists is None:
+                # R4：角色名为设计冻结值（= RUNTIME_ROLE），全静态字面量。
+                conn.execute(text("CREATE ROLE agent_runtime LOGIN"))
     finally:
         engine.dispose()
 

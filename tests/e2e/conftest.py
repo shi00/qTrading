@@ -505,6 +505,10 @@ def _spawn_app_session(
         # 拦截其 Tushare 请求。注入确定性假验证边界（network 失败），使设置页
         # Token 验证 E2E 不依赖真实网络与配额。
         "TUSHARE_VERIFY_FAKE": "network",
+        # 研究运行时就绪前置：Agent 运行库/运行角色的创建属部署流程职责，E2E 由
+        # bootstrap 在显式开关下就地补齐（真实资源，不是伪造 ready）；不设置时
+        # 生产行为不变，研究面板照旧如实显示「未就绪」。
+        "QTRADING_E2E_AGENT_RUNTIME_PROVISION": "1",
         **(extra_env or {}),
     }
     if embedded_url_file is not None:

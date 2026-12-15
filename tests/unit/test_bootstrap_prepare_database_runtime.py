@@ -1032,3 +1032,63 @@ def test_detect_scenario_skips_when_persisted_external_mode(monkeypatch) -> None
 
     assert result is None
     assert from_config_calls == []
+
+
+# ---------------------------------------------------------------------------
+# E2E 专用 Agent 运行库补齐（_provision_e2e_agent_runtime）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_provision_e2e_agent_runtime_requires_both_gates(monkeypatch) -> None:
+    """双重门闩：非 E2E 环境或未显式开关时一律不补齐（生产行为不变）。"""
+    from app.bootstrap import _provision_e2e_agent_runtime
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "data.persistence.agent_migrator.provision_runtime_database",
+        lambda url: calls.append(url),
+    )
+
+    monkeypatch.delenv("E2E_TESTING", raising=False)
+    monkeypatch.setenv("QTRADING_E2E_AGENT_RUNTIME_PROVISION", "1")
+    await _provision_e2e_agent_runtime("postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading")
+
+    monkeypatch.setenv("E2E_TESTING", "true")
+    monkeypatch.delenv("QTRADING_E2E_AGENT_RUNTIME_PROVISION", raising=False)
+    await _provision_e2e_agent_runtime("postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading")
+
+    assert calls == [], "未同时满足两个门闩时不得触碰运行库/角色"
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_provision_e2e_agent_runtime_runs_when_enabled(monkeypatch) -> None:
+    from app.bootstrap import _provision_e2e_agent_runtime
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "data.persistence.agent_migrator.provision_runtime_database",
+        lambda url: calls.append(url),
+    )
+    monkeypatch.setenv("E2E_TESTING", "true")
+    monkeypatch.setenv("QTRADING_E2E_AGENT_RUNTIME_PROVISION", "1")
+
+    await _provision_e2e_agent_runtime("postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading")
+
+    assert calls == ["postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading"]
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_provision_e2e_agent_runtime_failure_propagates(monkeypatch) -> None:
+    """显式请求的补齐失败必须原样抛出（不得降级成「未就绪」而静默跳过）。"""
+    from app.bootstrap import _provision_e2e_agent_runtime
+
+    def _boom(_url: str) -> None:
+        raise RuntimeError("provision failed")
+
+    monkeypatch.setattr("data.persistence.agent_migrator.provision_runtime_database", _boom)
+    monkeypatch.setenv("E2E_TESTING", "true")
+    monkeypatch.setenv("QTRADING_E2E_AGENT_RUNTIME_PROVISION", "1")
+
+    with pytest.raises(RuntimeError, match="provision failed"):
+        await _provision_e2e_agent_runtime("postgresql+asyncpg://postgres:pw@127.0.0.1:55432/qtrading")

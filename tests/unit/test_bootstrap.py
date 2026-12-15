@@ -1,8 +1,10 @@
 import asyncio
 import datetime
 
-import pytest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 from app.bootstrap import (
     _validate_quality_gate_strictness,
@@ -1459,3 +1461,65 @@ class TestSchedulingServicesAssembly:
             result = await initialize_services(mock_cm)
 
         assert result["success"] is True
+
+
+class TestAgentWiringProcessReuse:
+    """进程级接线复用（多会话共享进程时不得重复接线、不得撞实例锁）。
+
+    宿主是进程级唯一实例（``AgentRuntimeHandle`` 的 DBOS 全局单例 + 单实例执行锁）；
+    Flet 每个客户端会话都会跑一次启动流程，已就绪接线必须跨会话复用。
+    """
+
+    @staticmethod
+    def _cache_manager() -> MagicMock:
+        mock_cm = MagicMock()
+        mock_cm.init_db = AsyncMock()
+        mock_cm.engine = MagicMock()
+        return mock_cm
+
+    @staticmethod
+    def _common_patches():
+        from contextlib import ExitStack
+
+        stack = ExitStack()
+        stack.enter_context(patch("app.bootstrap.MetaDataManager"))
+        stack.enter_context(patch("app.bootstrap.SchedulerService"))
+        mock_tm = stack.enter_context(patch("app.bootstrap.TaskManager"))
+        mock_ns = stack.enter_context(patch("app.bootstrap.NewsSubscriptionService"))
+        mock_mds = stack.enter_context(patch("app.bootstrap.MarketDataService"))
+        mock_tm.return_value = MagicMock(init_db=AsyncMock())
+        mock_ns.return_value = MagicMock(start=AsyncMock())
+        mock_mds.return_value = MagicMock(start=AsyncMock())
+        return stack
+
+    @pytest.mark.asyncio
+    async def test_ready_wiring_is_reused_by_later_sessions(self):
+        from app import agent_wiring as wiring_mod
+
+        wiring_mod.reset_process_agent_wiring()
+        ready_wiring = SimpleNamespace(ready=True)
+        wire = AsyncMock(return_value=ready_wiring)
+
+        with self._common_patches(), patch.object(wiring_mod, "wire_agent_runtime", wire):
+            first = await initialize_services(self._cache_manager())
+            second = await initialize_services(self._cache_manager())
+
+        assert first["agent_wiring"] is ready_wiring
+        assert second["agent_wiring"] is ready_wiring
+        assert wire.await_count == 1, "已就绪接线必须跨会话复用，不得重复接线"
+
+    @pytest.mark.asyncio
+    async def test_not_ready_wiring_is_not_cached(self):
+        from app import agent_wiring as wiring_mod
+
+        wiring_mod.reset_process_agent_wiring()
+        not_ready = SimpleNamespace(ready=False)
+        wire = AsyncMock(return_value=not_ready)
+
+        with self._common_patches(), patch.object(wiring_mod, "wire_agent_runtime", wire):
+            await initialize_services(self._cache_manager())
+            await initialize_services(self._cache_manager())
+
+        # 未就绪不缓存：后续会话可重试（失败本身不持有宿主资源）
+        assert wire.await_count == 2
+        assert wiring_mod.process_agent_wiring() is None
