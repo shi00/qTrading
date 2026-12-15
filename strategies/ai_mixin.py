@@ -1033,16 +1033,13 @@ class AIStrategyMixin:
 
         # --- Batch Pre-Fetch: Capital Flow Data (Moneyflow, TopList, Northbound) ---
         # Fetch once for the trade date, filter per-stock in the loop (0ms per stock)
+        # R24：资金流必须按被决策交易日的时点取数。缺 trade_date 时不得回退「最新交易日」
+        # （回测中即前视偏差，且静默发生），按 R21 不伪造数据，跳过资金流注入。
         trade_date = self._normalize_trade_date_for_cache(context.get("trade_date"))
-        try:
-            if trade_date is None:
-                trade_date = self._normalize_trade_date_for_cache(await dp.get_latest_trade_date())  # type: ignore[union-attr]
-        except Exception as e:
-            log_classified(
-                logger,
-                e,
-                "llm",
-                "[AIStrategyMixin] Failed to get latest trade date: %s: %s",
+        if trade_date is None:
+            logger.warning(
+                "[AIStrategyMixin] context 缺少 trade_date，按 R24 跳过资金流注入，不得用最新交易日替代；"
+                "moneyflow / top_list / northbound / top_inst 均不预取"
             )
 
         moneyflow_df = pd.DataFrame()
@@ -2282,11 +2279,13 @@ class AIStrategyMixin:
                 strategy_ctx = strategy_ctx + "\n\n" + "\n\n".join(custom_context_blocks)
 
             # 6. Capital Flow (filter pre-fetched batch data by ts_code)
+            # R24：无 trade_date 时预取阶段未取资金流（见 _ai_screen_pipeline），此处不构建文本；
+            # 空文本经 AIService 既有「Data not available」分支跳过 <capital_flow> 段落注入。
             capital_labels: list[str] = []
-            capital_flow_text = _build_capital_flow_text(
-                ts_code,
-                prefetched.capital or {},
-                labels_out=capital_labels,
+            capital_flow_text = (
+                _build_capital_flow_text(ts_code, prefetched.capital or {}, labels_out=capital_labels)
+                if prefetched.trade_date is not None
+                else ""
             )
 
             # 7. Financials (extract from stock_info which already has screening data)
