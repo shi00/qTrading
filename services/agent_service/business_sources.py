@@ -349,7 +349,7 @@ def _limitation_lines(row: Mapping[str, Any]) -> list[str]:
     adjustment_note = "（前复权：历史价随后续除权除息变化，同区间不同日期运行结论不可精确复现）"
     lines = [
         f"- 复权口径：{_value_text(adjustment)}" + (adjustment_note if adjustment == "qfq" else ""),
-        "- 行业分类为当前快照（成员表主键不含日期）：跨分类调整期回测可能存在前视（DAT-08②）。",
+        "- 行业归属按交易日 as-of 还原；历史深度受申万成分接口（index_member_all）覆盖范围限制（DAT-08②）。",
         "- 基本面数据为最新修订版：含存量区间（DATA-05 前写入）的基本面回测结果可能随时间漂移（DAT-07）。",
         "- 质量门控为代理等级（BT-05）：无告警不代表历史数据质量达到策略声明等级。",
     ]

@@ -65,7 +65,7 @@
 ### R24 时点正确性
 1. 运行 AST 原型复核：`python scripts/check_redlines.py`（报告模式），查看 `R24` 命中——扫 `strategies/` 下对无生效日期维度表（`sw_industry_member` / `sw_industry_classify` / `index_member_all`）、其 ORM 类、派生列键（`industry_sw_l2` / `sw_industry`）的引用；命中为候选，逐条确认是否参与跨期历史区间计算。
 2. 调用链追溯：对回测/选股结论涉及的维度数据（行业分类、指数成分、股票池、财报最新值），确认其取数时点不晚于被决策交易日——快照类维度须带生效日期，或显式声明「当期近似」并在结果中标注。
-3. 人工补查范围（自动检测未覆盖）：`data/` 层已知的跨期前视点（`screener_dao` 行业 `LATERAL` 子查询，属 DAT-08② 已文档化的「已知限制」）与结论可信度边界，正本见 [backtest-correctness.md](../../patterns/backtest-correctness.md)。
+3. 人工补查范围（自动检测未覆盖）：`data/` 层已知的跨期前视点（`screener_dao` 行业 `LATERAL` 子查询，DAT-08② 已随迁移 0020 按 as-of 还原，残余仅上游 `index_member_all` 覆盖深度）与结论可信度边界，正本见 [backtest-correctness.md](../../patterns/backtest-correctness.md)。
 
 ## reviewProfile 结构
 

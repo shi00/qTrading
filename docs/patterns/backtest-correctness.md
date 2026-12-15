@@ -14,7 +14,7 @@
 **判据**：任何进入策略或回测的数据，其**取数时点不得晚于被决策的交易日**。使用「当前快照」类维度（行业分类、指数成分、股票池、财报最新值）参与**历史区间**计算即违规——必须改用带生效日期的维度表，或显式声明为「当期近似」并在结果中标注。
 
 - 正确做法：按 `as_of` 时点做 PIT（point-in-time）过滤；财报按 `ann_date <= trade_date` 约束；存活判定用「退市日晚于 as_of」而非「今天是否在市」。
-- 反面样本：`sw_industry_member`（申万行业成员）主键不含日期，是**全局快照**；用**今天**的行业归属去回测若干年前，跨分类调整期即前视（详见下方「已知限制」DAT-08）。
+- 反面样本（已修复，可作范式）：`sw_industry_member`（申万行业成员）曾因主键不含日期而成为**全局快照**；迁移 0020 起主键含 `in_date` 并新增 `out_date`，查询按 as-of `LATERAL` 还原。若继续用**今天**的行业归属回测若干年前，跨分类调整期即前视——改用带生效日期的维度表后消除（残余见下方「已知限制」DAT-08②）。
 - 新闻类数据的交易日归属口径（N5-2）：新闻按**发布时间（UTC → CST）**归属交易日——发布时刻 **< 15:00** 且当日为交易日 → 归属**当日**；**≥ 15:00** 或发布于非交易日 → 归属**次一交易日**；交易日历不可得 → 该条新闻**丢弃不归属**（禁止用自然日或当前日历近似）。实现锚点：`services/news_sentiment_index_service.py::assign_trade_day`（纯函数，单测 `tests/unit/test_news_sentiment_index_service.py`）。
 - 自动守护：R24（`check_redlines.py::check_R24`，存量指纹冻结 + 新增即阻断），扫 `strategies/` 下对无生效日期维度表/ORM 类/派生列键的引用：基线内命中以 `[FROZEN]` 输出（存量仍须整改），基线外新增命中直接阻断；语义与升级期限见 [ruleset-changelog.md](../governance/ruleset-changelog.md)。
 
@@ -55,7 +55,7 @@
 | 指标类别 | 不可信条件 |
 |---------|-----------|
 | 基本面类收益 / 财务因子 | DATA-05 前存量财报仅单版本（DAT-07 残余）；含该段区间的回测结果随时间漂移 |
-| 行业中性 / 行业轮动 / 行业分散度 | 行业维度为当前快照（DAT-08②）；跨分类调整期存在前视 |
+| 行业中性 / 行业轮动 / 行业分散度 | 行业归属已按交易日 as-of 还原（DAT-08②）；上游 `index_member_all` 未覆盖的更早区间无归属（NULL）→ 该段行业类指标不可用 |
 | 含退市股的高收益 | 票池未纳入当时退市股（幸存者偏差）→ 绩效被高估 |
 | 跨期收益率 | 复权口径不一致 or 混用前复权与未复权 |
 | 带缺口的区间结论 | 回测区间存在缺失交易日（BT-05：代理等级恒 GOLD）→ 缺口日无信号；缺口/覆盖未知经 `[range_quality_gaps]` / `[range_quality_coverage_unverified]` `DataWarning` 显式告知；异常值/未复权段仍未纳入区间评估 |
@@ -67,7 +67,7 @@
 > 以下条目是**已知的结论可信度边界**，不是待修的代码欠债；决策与缓解记录以 [docs/debt/known-technical-debt.md](../debt/known-technical-debt.md)「已接受的权衡」为准（本文只给产品含义）。
 
 - **DAT-07 回测不可复现（财报修订，残余）**：DATA-05（0022 迁移）已把主键扩展为 `(ts_code, end_date, ann_date)`，同一报告期多版本保留，基本面查询按 `ann_date <= as_of` PIT 还原可见版本；**残余限制**是迁移前存量行仅有单版本（早期 UPSERT 覆盖不可逆），含该段区间的历史回测结果仍可能随时间漂移。决策：不回溯回填（YAGNI——存量语义不可恢复；全量重同步可补入上游仍可返回的版本）。缓解：回测报告 UI 摘要显式标注「基本面数据为最新修订版」。
-- **DAT-08② 回测前视（申万行业快照）**：`sw_industry_member` 为全局快照（对应 `index_member_all`），主键不含日期；申万分类整体调整时，跨调整期回测会把「当时不属于该行业」的股票算进去，影响行业中性/分散度上限/行业轮动类策略。决策：不修（申万成分历史需额外接口与配额）。缓解：回测报告 UI 摘要显式标注「行业分类为当前快照，跨调整期可能存在前视」。
+- **DAT-08② 行业归属（已解决，残余上游覆盖深度）**：迁移 0020 把 `sw_industry_member` 主键改为 `(ts_code, l3_code, in_date)` 并新增 `out_date`，`screener_dao` 单日/区间查询均按 as-of 过滤（`in_date <= as_of AND (out_date IS NULL OR out_date > as_of)`），回测取「当时」行业归属，不再用今日快照。**残余限制**是历史深度受 Tushare `index_member_all` 覆盖范围限制：未覆盖的更早区间行业为空（NULL，不伪造具体行业值）。缓解：回测报告 UI 摘要标注「行业归属按交易日 as-of 还原；历史深度受申万成分接口覆盖范围限制」。集成取证：`tests/integration/test_sw_industry_asof.py`。
 - **DAT-08③ 存量污染（`industry_tushare`）**：早期同步曾把 `stock_basic.industry` 覆写为申万二级行业名，存量行在下次全量同步前可能显示申万值。决策：不单独回刷（全量同步即自愈路径）。
 - **BT-05 回测质量门控绕过（残余）**：回测代理 `_BacktestQualityProxy` 的 `_quality_tier` 恒为 `QualityTier.GOLD`，策略 `required_quality_tier` 声明在回测路径不按实盘逐表等级判定——异常值、未复权段等非覆盖类质量问题仍不反映到等级门控。区间**交易日覆盖缺口**已由 `BacktestDataProvider.evaluate_range_quality()`（BT-03 MAJOR-02，成功预载 / 宽区间跳过 / 预载失败全部路径执行）评估，并以 `[range_quality_gaps]`（存在缺口，含缺失数与占比）与 `[range_quality_coverage_unverified]`（覆盖未知，R21 fail-closed）两类 `DataWarning`（`data_quality` → UI `unreliable`）显式告知；缺口日 `screening_data` 为空 → 该日无信号。声明 `require_continuous_window=True` 的策略在缺口存在时经 `_check_tier` 被实际拦截；缺口比例仍未折算为质量等级与 `required_quality_tier` 比较。因此：出现上述告警的区间，结论须按告警标注阅读；**无告警不代表历史数据质量达到策略声明等级**。
 

@@ -806,7 +806,8 @@ def _build_chart_summary(
 
     # DAT-07①: 回测报告显式标注"基本面数据为最新修订版，存在重述偏差"（accepted tradeoff，见 docs/debt/known-technical-debt.md）
     lines.append(I18n.get("backtest_chart_summary_data_note"))
-    # DAT-08②: 回测报告显式标注"行业分类为当前快照，跨分类调整期回测存在前视"（accepted tradeoff，见 docs/debt/known-technical-debt.md）
+    # DAT-08②: 行业归属已按交易日 as-of 还原（迁移 0020 + screener_dao LATERAL），
+    # 提示改为声明残余「历史深度受申万成分接口覆盖范围限制」（见 docs/debt/known-technical-debt.md）
     lines.append(I18n.get("backtest_chart_summary_industry_note"))
 
     return ft.Text(

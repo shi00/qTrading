@@ -21,7 +21,7 @@
 
 > **结案条件与归属约定**：① 债目按归属（业务级全局 / 局部（单文件或单组件）/ locale（i18n））**逐状态定义结案条件**——局部条目的验收与 upgrade 只约束其登记的文件/组件，**不得解读为全局要求**（如某条目的「10 个业务态 use_state 迁移」仅指其登记文件，不构成 ui 层 use_state 归零/全迁 VM 的全局义务）；② 同一条债目含多个相互独立子项时（如「风险提示交付」与「加密能力」），各子项**分别记录状态、分别结案**，任一子项交付不等于整条债目关闭，残余子项保持显式未完成；③ 修复实现优先复用仓库**现成类型**（如 `ui/viewmodels/model_connections_view_model.py` 的 `ModelConnectionDraft`），不得为结案新造无调用方的草稿类，现成类型与目标终态分开记录；④ 已登记 R5 例外的条目，**标题标注当前例外状态**（EX-0017 / EX-0018，见 [exceptions.yml](../governance/exceptions.yml)），例外失效或移除即回到未结案状态。
 
-> **结论可信度边界类条目不占本索引**：`DAT-07` / `DAT-08`（回测不可复现 / 回测前视 / 存量污染）为「无计划升级（文档化决策）」的已接受权衡，产品含义已迁入 [backtest-correctness.md](../patterns/backtest-correctness.md)「已知限制」，决策记录见本文件「已接受的权衡」章节；回测路径 `BT-05` 亦在该正本「已知限制」登记（其代码欠债条目仍在本索引，见 `P2-BT05-QualityGate-Bypass`）。
+> **结论可信度边界类条目不占本索引**：`DAT-07` / `DAT-08③`（回测不可复现 / 存量污染）为「无计划升级（文档化决策）」的已接受权衡；`DAT-08②`（行业快照前视）已随迁移 0020 与 `screener_dao` as-of 查询**解决**，仅残余「历史深度受 Tushare `index_member_all` 覆盖范围限制」。产品含义已迁入 [backtest-correctness.md](../patterns/backtest-correctness.md)「已知限制」，决策记录见本文件「已接受的权衡」章节；回测路径 `BT-05` 亦在该正本「已知限制」登记（其代码欠债条目仍在本索引，见 `P2-BT05-QualityGate-Bypass`）。
 
 ## 技术债索引
 
@@ -903,15 +903,17 @@ openpyxl 升级时复核私有步骤签名与调用顺序，或改用公开 API�
 
 DATA-05（0022 迁移，2026-09-12）已将 `financial_reports` 主键从 `(ts_code, end_date)` 扩展为 `(ts_code, end_date, ann_date)`，同一报告期的多个公告版本（原始/更正/追溯调整）全部保留（`_dedup_financial_df` 按 `(end_date, ann_date)` 去重），基本面查询按 `ann_date <= as_of` PIT 后取该时点最新可见版本。**残余限制**：迁移前写入的存量行只有单版本，早期 UPSERT 覆盖已不可逆，该段区间无法还原更正前的公告值。**决策**：不回溯回填（YAGNI——A 股重述实际发生率未量化，存量语义不可恢复；全量重同步可补入上游仍可返回的历史版本）。**缓解**：回测报告 UI 摘要显式标注"基本面数据为最新修订版，历史重述可能导致回测结果随时间漂移"（`backtest_result_panel.py::_build_chart_summary` + i18n `backtest_chart_summary_data_note`）。**关联验证**：Tushare `income` 接口 `report_type` 默认="1"（合并报表），同步仅请求单一 report\_type，同一报告期不会因多报表类型产生同键行（DAT-07② 结案为"结构上允许碰撞"）。相关文件：`data/sync/financial.py`（`_dedup_financial_df`）、`data/persistence/daos/financial_dao.py`、`alembic/versions/0022_add_ann_date_to_financial_reports_pk.py`、`ui/components/backtest/backtest_result_panel.py`。
 
-#### P3-DAT08-SnapshotLookahead：回测前视：申万行业为当前快照，`sw_industry_member` 主键不含日期，跨分类调整期回测存在前视（review03 DAT-08②）
+#### P3-DAT08-SnapshotLookahead：回测前视（已解决）：申万行业按 as-of 区间还原，仅残余「历史深度受 `index_member_all` 覆盖范围限制」（review03 DAT-08②）
 
 | 层级 | 问题描述 |
 |------|----------|
-| **P3-DAT08-SnapshotLookahead** | 回测前视：申万行业为当前快照，`sw_industry_member` 主键不含日期，跨分类调整期回测存在前视（review03 DAT-08②） |
+| **P3-DAT08-SnapshotLookahead** | 回测前视（已解决）：申万行业原为当前快照、`sw_industry_member` 主键不含日期；迁移 0020 起主键含 `in_date` 并新增 `out_date`，`screener_dao` 按交易日 as-of 查询；残余仅「历史深度受 Tushare `index_member_all` 覆盖范围限制」（review03 DAT-08②） |
 
-**决策与缓解**
+**决策与缓解（已解决，保留残余）**
 
-`SwIndustryMember` 是全局快照（对应 Tushare `index_member_all`），主键不含日期。回测 2021 年用的是**今天**的行业归属，申万分类整体调整（如 2021 年三级体系修订）时，跨调整期的回测会把"当时不属于该行业"的股票算进去，影响行业中性/行业分散度上限/行业轮动类策略。**决策**：不修（申万成分历史需额外接口与配额成本，属产品决策，review03 建议按需再评估）。**缓解**：回测报告 UI 摘要显式标注"行业分类为当前快照，跨分类调整期的回测可能存在前视"（`backtest_result_panel.py::_build_chart_summary` + i18n `backtest_chart_summary_industry_note`）。**关联验证**：DAT-08①（`LATERAL` 加 `ORDER BY index_code`）已消除同一快照内的行选择不确定（PR #710），本条仅针对跨期前视。相关文件：`data/persistence/daos/screener_dao.py`（行业 `LATERAL` 子查询）、`data/sync/sw_industry.py`、`ui/components/backtest/backtest_result_panel.py`。
+解决链路：① **schema**——`alembic/versions/0020_rebuild_sw_industry_member_time_dimension.py` 重建 `sw_industry_member`，主键 `(ts_code, l3_code, in_date)` 并新增 `out_date`（NULL=当前有效），容纳同股同行业多次进出与重分类；② **同步**——`data/sync/sw_industry.py` 的 `_sync_members` 按 `(ts_code, l3_code, in_date)` 去重（旧键 `ts_code+index_code` 会把同股同行业多次进出压成一条），`SwIndustryMemberDao.save_sw_industry_member` 按新主键 UPSERT，全历史区间落库；③ **查询**——`ScreenerDao._build_screening_sql` 的行业 `LATERAL` 以 `in_date <= $5 AND (out_date IS NULL OR out_date > $5)` 做单日 as-of，区间模板 `_build_screening_sql_range` 以 `cal.cal_date` 逐交易日 as-of，回测取「当时」行业归属而非今日快照；`strategies/ai_context/auxiliary.py` 的行业上下文同口径。**验证**：`tests/integration/test_sw_industry_asof.py` 在独占集成库写入同一股票两段归属，断言 2021-03-01 得旧行业、2021-09-01 得新行业、`d == out_date` 不命中、`d ==` 后继 `in_date` 命中，并对区间模板逐交易日断言（由 CI 集成 job 执行；本地无 PostgreSQL 未运行，见对应 PR）。**关联**：DAT-08①（`LATERAL` 加 `ORDER BY l2_code`）消除同一快照内行选择不确定（PR #710）。
+
+**残余（不可消除）**：历史深度受上游 Tushare `index_member_all` 返回覆盖范围限制——接口未覆盖的更早区间无法还原「当时」归属，该段回测行业为空（NULL），不伪造具体行业值（R21）。**缓解**：回测报告 UI 摘要仍保留行业口径提示，但改为声明「行业归属按交易日 as-of 还原；历史深度受申万成分接口覆盖范围限制」（`backtest_result_panel.py::_build_chart_summary` + i18n `backtest_chart_summary_industry_note`）。相关文件：`alembic/versions/0020_rebuild_sw_industry_member_time_dimension.py`、`data/persistence/models.py`（`SwIndustryMember`）、`data/sync/sw_industry.py`、`data/persistence/daos/screener_dao.py`、`data/persistence/daos/sw_industry_dao.py`、`tests/integration/test_sw_industry_asof.py`。
 
 #### P3-DAT08-IndustryPollution：存量污染：`stock_basic.industry` 在 DAT-08③ 前被写时覆写为申万二级行业，拆列后 `industry_tushare` 输出仍含旧覆写值（review03 DAT-08③）
 
