@@ -21,6 +21,7 @@ import asyncio
 
 import pytest
 from alembic import command
+from sqlalchemy import make_url as sa_make_url
 from sqlalchemy import text
 
 from core.agent_types import (
@@ -55,7 +56,27 @@ async def _setup(url: str) -> AgentDao:
     await _reset_schema(url)
     cfg = make_alembic_cfg(url)
     await asyncio.to_thread(command.upgrade, cfg, "head")
-    return AgentDao(create_test_engine(url))
+    dao = AgentDao(create_test_engine(url))
+    # 取证断言：迁移必须真的落在本 URL 指向的库（CI 曾出现「upgrade 成功但 schema 为空」，
+    # 使后续 INSERT 报 relation does not exist；此处把原因显式暴露为库/模式/版本事实）。
+    async with dao.engine.connect() as conn:
+        fact = (
+            await conn.execute(
+                text(
+                    "SELECT current_database(), current_schema(), current_user, current_setting('search_path'), "
+                    "(SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'), "
+                    "(SELECT version_num FROM alembic_version), to_regclass('agent_session')::text"
+                )
+            )
+        ).first()
+    assert fact is not None
+    expected_db = sa_make_url(url).database
+    assert fact[4] > 0, (
+        f"迁移未落地：expected_db={expected_db!r} db={fact[0]!r} schema={fact[1]!r} user={fact[2]!r} "
+        f"search_path={fact[3]!r} public_tables={fact[4]} alembic_version={fact[5]!r} regclass={fact[6]!r}"
+    )
+    assert fact[0] == expected_db, f"连接落在非目标库：expected_db={expected_db!r} db={fact[0]!r}"
+    return dao
 
 
 async def _seed_session(dao: AgentDao, session_id: str = "s-ft") -> None:
