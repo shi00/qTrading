@@ -73,8 +73,10 @@ import io
 import json
 import os
 import re
+import subprocess
 import sys
 import tokenize
+import tomllib
 import typing
 from collections.abc import Iterator
 from datetime import UTC, datetime
@@ -2693,8 +2695,8 @@ def _dump_snapshot(args: argparse.Namespace) -> int:
     return 0
 
 
-def _load_snapshot(path: Path) -> dict[str, typing.Any]:
-    """读取常驻 guard 产出的静态快照（schema 不合规 fail-closed）。"""
+def _load_snapshot(path: Path, metric: str = SNAPSHOT_METRIC) -> dict[str, typing.Any]:
+    """读取常驻 guard 产出的静态快照（schema / metric 不合规 fail-closed）。"""
     if not path.is_file():
         raise RedlineBaselineError(f"静态快照不存在: {path}")
     try:
@@ -2703,13 +2705,14 @@ def _load_snapshot(path: Path) -> dict[str, typing.Any]:
         raise RedlineBaselineError(f"{path} 不是合法 JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise RedlineBaselineError(f"{path} 根节点必须为 JSON 对象")
-    if data.get("schema_version") != SNAPSHOT_SCHEMA_VERSION or data.get("metric") != SNAPSHOT_METRIC:
+    if data.get("schema_version") != SNAPSHOT_SCHEMA_VERSION or data.get("metric") != metric:
         raise RedlineBaselineError(
-            f"{path} 不是 {SNAPSHOT_METRIC} 快照（schema_version={data.get('schema_version')!r}，"
-            f"metric={data.get('metric')!r}）"
+            f"{path} 不是 {metric} 快照（schema_version={data.get('schema_version')!r}，metric={data.get('metric')!r}）"
         )
     payload = data.get("data")
-    if not isinstance(payload, dict) or not isinstance(payload.get("rules"), dict):
+    if not isinstance(payload, dict):
+        raise RedlineBaselineError(f"{path} 缺少 data")
+    if metric == SNAPSHOT_METRIC and not isinstance(payload.get("rules"), dict):
         raise RedlineBaselineError(f"{path} 缺少 data.rules")
     return data
 
@@ -3002,6 +3005,687 @@ def _baseline_path() -> Path:
     return ROOT / BASELINE_NAME
 
 
+# ============================================================================
+# --kind suppression / complexity：高危压制与圈复杂度独立基线
+# ============================================================================
+
+SUPPRESSIONS_NAME = "suppressions-baseline.json"
+COMPLEXITY_NAME = "complexity-baseline.json"
+KIND_BASELINE_NAMES: dict[str, str] = {"suppression": SUPPRESSIONS_NAME, "complexity": COMPLEXITY_NAME}
+KIND_SNAPSHOT_METRICS: dict[str, str] = {"suppression": "suppressions", "complexity": "complexity"}
+_KIND_HISTORY_KINDS = frozenset({"bootstrap", "shrink", "grow"})
+
+_FILE_NOQA_RE = re.compile(r"^#\s*(?:ruff|flake8)\s*:\s*noqa\b")
+_EFFECTIVE_NOQA_RE = re.compile(r"^#\s*noqa(?!\w)")
+_SPECIAL_NOQA_ITEM_RE = re.compile(r"^(?:R\d+|weak-assertion)$")
+_TYPE_IGNORE_CODE_RE = re.compile(r"#\s*type:\s*ignore\s*\[([^\]]+)\]")
+_C901_COMPLEXITY_RE = re.compile(r"is too complex \((\d+) > (\d+)\)")
+_COMPLEXITY_TARGETS: tuple[str, ...] = ("core", "data", "services", "strategies", "utils", "ui", "app", "config.py")
+_MCCABE_MAX = 15
+
+
+def _validate_kind_history(entry: object) -> None:
+    if not isinstance(entry, dict):
+        raise RedlineBaselineError(f"history 条目必须为 JSON 对象，实际: {entry!r}")
+    kind = entry.get("kind")
+    if kind not in _KIND_HISTORY_KINDS:
+        raise RedlineBaselineError(f"history 条目 kind 必须为 {sorted(_KIND_HISTORY_KINDS)}，实际: {kind!r}")
+    if not isinstance(entry.get("at"), str) or not str(entry["at"]).strip():
+        raise RedlineBaselineError("history 条目缺少非空 at 时间戳")
+    if kind == "grow" and not str(entry.get("reason") or "").strip():
+        raise RedlineBaselineError("history(grow) 缺少非空 reason（放宽容量的审批留痕）")
+
+
+def _validate_entries_block(entries: object, label: str) -> list[dict[str, typing.Any]]:
+    """校验条目数组（指纹 / 相对路径 / kind / detail / count），返回规范化列表。"""
+    if not isinstance(entries, list):
+        raise RedlineBaselineError(f"{label}.entries 必须为 JSON 数组")
+    seen: set[str] = set()
+    result: list[dict[str, typing.Any]] = []
+    for index, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise RedlineBaselineError(f"{label}.entries[{index}] 必须为 JSON 对象")
+        fingerprint = entry.get("fingerprint")
+        if not isinstance(fingerprint, str) or _FINGERPRINT_RE.fullmatch(fingerprint) is None:
+            raise RedlineBaselineError(f"{label}.entries[{index}].fingerprint 必须为 16 位小写十六进制")
+        if fingerprint in seen:
+            raise RedlineBaselineError(f"{label} 指纹重复 {fingerprint}（同形态命中须合并计数）")
+        seen.add(fingerprint)
+        _require_relative_path(entry.get("path"), f"{label}.entries[{index}].path")
+        for field in ("kind", "detail"):
+            if not isinstance(entry.get(field), str) or not str(entry[field]).strip():
+                raise RedlineBaselineError(f"{label}.entries[{index}].{field} 必须为非空字符串")
+        _require_int(entry.get("count"), f"{label}.entries[{index}].count", minimum=1)
+        result.append(typing.cast(dict[str, typing.Any], entry))
+    return result
+
+
+def validate_kind_baseline(data: object, label: str, *, kind: str) -> None:
+    """校验 suppression / complexity 独立基线（fail-closed）。"""
+    if kind not in KIND_BASELINE_NAMES:
+        raise RedlineBaselineError(f"未知基线类型: {kind!r}")
+    if not isinstance(data, dict):
+        raise RedlineBaselineError(f"基线根节点必须为 JSON 对象（{label}），实际: {type(data).__name__}")
+    if data.get("schema_version") != 1:
+        raise RedlineBaselineError(f"schema_version 必须为 1（{label}），实际: {data.get('schema_version')!r}")
+    commit = data.get("baseline_commit")
+    if not isinstance(commit, str) or _COMMIT_SHA_RE.fullmatch(commit) is None:
+        raise RedlineBaselineError(f"基线必须带 40 位小写十六进制 baseline_commit（{label}）")
+    if data.get("metric") != KIND_SNAPSHOT_METRICS[kind]:
+        raise RedlineBaselineError(
+            f"metric 必须为 {KIND_SNAPSHOT_METRICS[kind]}（{label}），实际: {data.get('metric')!r}"
+        )
+    if kind == "suppression":
+        _validate_entries_block(data.get("entries"), label)
+    else:
+        files = data.get("files")
+        if not isinstance(files, dict):
+            raise RedlineBaselineError(f"{label}.files 必须为 JSON 对象")
+        for path, rules in files.items():
+            _require_relative_path(path, f"{label}.files 的路径")
+            if not isinstance(rules, dict):
+                raise RedlineBaselineError(f"{label}.files[{path}] 必须为 JSON 对象")
+            for key, value in rules.items():
+                if not isinstance(key, str) or not key.startswith("C901|"):
+                    raise RedlineBaselineError(f"{label}.files[{path}] 键必须为 `C901|<qualname>`，实际: {key!r}")
+                _require_int(value, f"{label}.files[{path}][{key}]", minimum=1)
+        if data.get("mode") not in {"advisory", "enforce"}:
+            raise RedlineBaselineError(f"{label}.mode 必须为 advisory / enforce")
+    history = data.get("history")
+    if not isinstance(history, list):
+        raise RedlineBaselineError(f"history 必须为 JSON 数组（{label}）")
+    for entry in history:
+        _validate_kind_history(entry)
+
+
+def _kind_baseline_path(kind: str) -> Path:
+    return ROOT / KIND_BASELINE_NAMES[kind]
+
+
+def _read_kind_document(path: Path, *, kind: str) -> dict[str, typing.Any]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise RedlineBaselineError(f"基线不可读（{path}）：{type(exc).__name__}") from exc
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RedlineBaselineError(f"基线不是合法 JSON（{path}）：{exc.msg}") from exc
+    validate_kind_baseline(data, str(path), kind=kind)
+    return typing.cast(dict[str, typing.Any], data)
+
+
+def _kind_entries_payload(hits: list[RedlineHit]) -> dict[str, typing.Any]:
+    entries = _baseline_entries(hits)
+    return {"count": sum(typing.cast(int, entry["count"]) for entry in entries), "entries": entries}
+
+
+def _kind_hits_signature(entries: list[dict[str, typing.Any]]) -> list[dict[str, typing.Any]]:
+    return sorted(entries, key=lambda entry: str(entry["fingerprint"]))
+
+
+def _entry_counts(entries: list[dict[str, typing.Any]]) -> collections.Counter[str]:
+    """基线条目 → ``{指纹: 冻结次数}``（计数即存在性：同形态出现次数增加视为新增）。"""
+    return collections.Counter({str(entry["fingerprint"]): int(entry["count"]) for entry in entries})
+
+
+# ----------------------------------------------------------------------------
+# suppression：生产 7 目录 + config.py/main.py + tests/ + pyproject.toml
+# ----------------------------------------------------------------------------
+
+
+def _statement_head_signature(tree: ast.AST, lines: list[str], lineno: int, column: int) -> str:
+    """压制行的「语句头部签名」：复合语句只取起始行到压制行（不含子块 body）。
+
+    行号漂移与块内无关改动不改变签名，避免一改 body 就误判为新增压制。
+    """
+    end_at = getattr
+    best_start = lineno
+    best_span = lineno + 1
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.stmt) or node.lineno > lineno:
+            continue
+        end = end_at(node, "end_lineno", None) or node.lineno
+        if end < lineno:
+            continue
+        if end - node.lineno < best_span:
+            best_start = node.lineno
+            best_span = end - node.lineno
+    head_lines = [line.rstrip() for line in lines[best_start - 1 : lineno - 1]]
+    head_lines.append(lines[lineno - 1][:column].rstrip() if lineno - 1 < len(lines) else "")
+    head = " ".join(part.strip() for part in head_lines if part.strip())
+    return " ".join(head.split())[:120]
+
+
+def _iter_suppression_scan_files() -> Iterator[Path]:
+    """生产代码扫描范围（7 个分层目录 + 入口文件）；``tests/`` 仅纳入无理由 type: ignore。"""
+    for dir_name in ("core", "data", "services", "strategies", "utils", "ui", "app"):
+        target = ROOT / dir_name
+        if target.exists():
+            yield from _iter_py_files(target)
+    for name in ("config.py", "main.py"):
+        target = ROOT / name
+        if target.is_file():
+            yield target
+
+
+def _pyproject_suppression_hits() -> list[RedlineHit]:
+    """``pyproject.toml`` 的 ruff per-file-ignores 与 import-linter ignore_imports。"""
+    target = ROOT / "pyproject.toml"
+    if not target.is_file():
+        return []
+    try:
+        config = tomllib.loads(target.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ScanInputError(f"pyproject.toml 解析失败: {type(exc).__name__}") from exc
+    hits: list[RedlineHit] = []
+    lint = config.get("tool", {}).get("ruff", {}).get("lint", {})
+    per_file = lint.get("per-file-ignores", {}) if isinstance(lint, dict) else {}
+    for pattern, codes in sorted(per_file.items()):
+        detail = f"ruff per-file-ignores {pattern}: {', '.join(str(code) for code in codes)}"
+        hits.append(RedlineHit("suppression", "pyproject.toml", 1, "ruff_per_file_ignores", detail))
+    contracts = config.get("tool", {}).get("importlinter", {}).get("contracts", [])
+    for contract in contracts if isinstance(contracts, list) else []:
+        imports = contract.get("ignore_imports", []) if isinstance(contract, dict) else []
+        for imported in imports if isinstance(imports, list) else []:
+            detail = f"importlinter ignore_imports {imported}"
+            hits.append(RedlineHit("suppression", "pyproject.toml", 1, "importlinter_ignore_imports", detail))
+    return hits
+
+
+def _file_suppression_hits(path: Path) -> list[RedlineHit]:
+    """文件级 noqa / 行尾生效 noqa（排除红线与弱断言专用豁免）。"""
+    try:
+        source = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ScanInputError(f"无法读取扫描输入 {path}: {type(exc).__name__}") from exc
+    lines = source.splitlines()
+    rel = _rel_posix(path)
+    tree = _parse_module(path)
+    hits: list[RedlineHit] = []
+    try:
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (tokenize.TokenError, SyntaxError) as exc:
+        raise ScanInputError(f"无法解析扫描输入 {path}: {type(exc).__name__}") from exc
+    for token in tokens:
+        if token.type != tokenize.COMMENT:
+            continue
+        text = token.string.strip()
+        lineno, column = token.start[0], token.start[1]
+        if _FILE_NOQA_RE.match(text):
+            hits.append(RedlineHit("suppression", rel, lineno, "file_noqa", f"文件级压制: {text[:80]}"))
+            continue
+        if not _EFFECTIVE_NOQA_RE.match(text):
+            continue
+        has_code_before = bool(lines[lineno - 1][:column].strip()) if lineno - 1 < len(lines) else False
+        if not has_code_before:
+            continue  # 独占注释行上的 noqa 不构成有效压制
+        suffix = text.split(":", 1)[1] if ":" in text else ""
+        items = [item.strip().split()[0] for item in suffix.split(",") if item.strip()]
+        if items and all(_SPECIAL_NOQA_ITEM_RE.fullmatch(item) for item in items):
+            continue  # 红线 / 弱断言专用豁免不计入高危压制基线
+        signature = _statement_head_signature(tree, lines, lineno, column)
+        hits.append(RedlineHit("suppression", rel, lineno, "line_noqa", f"行尾压制: {signature}"))
+    return hits
+
+
+def _tests_type_ignore_hits() -> list[RedlineHit]:
+    """``tests/`` 中无理由 ``# type: ignore[code]``（复用 check_type_ignore_reason 的 warnings）。"""
+    try:  # 同目录兄弟脚本导入（scripts/ 在 sys.path 或已注入）
+        from check_type_ignore_reason import check_file as check_ignore_file
+    except ImportError:  # pragma: no cover - 以 scripts.* 包形式导入时
+        from scripts.check_type_ignore_reason import check_file as check_ignore_file
+    tests_dir = ROOT / "tests"
+    if not tests_dir.exists():
+        return []
+    hits: list[RedlineHit] = []
+    for path in _iter_py_files(tests_dir, exclude_dirs=frozenset({"__pycache__", ".pytest_cache"})):
+        _errors, warnings = check_ignore_file(path)
+        if not warnings:
+            continue
+        rel = _rel_posix(path)
+        lines: list[str] = []
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            tree = _parse_module(path)
+        except (OSError, UnicodeDecodeError, ScanInputError):
+            tree = None
+        for warning in warnings:
+            match = _TYPE_IGNORE_CODE_RE.search(warning)
+            detail = f"type: ignore[{match.group(1)}]" if match else "type: ignore"
+            lineno = 1
+            line_match = re.match(r"^.*?:(\d+):", warning)
+            if line_match:
+                lineno = int(line_match.group(1))
+            if tree is not None and lines and lineno <= len(lines):
+                signature = _statement_head_signature(tree, lines, lineno, len(lines[lineno - 1]))
+                detail = f"{detail}: {signature}"
+            hits.append(RedlineHit("suppression", rel, lineno, "type_ignore_tests", detail))
+    return hits
+
+
+def _collect_suppression_hits() -> list[RedlineHit]:
+    hits: list[RedlineHit] = _pyproject_suppression_hits()
+    for path in _iter_suppression_scan_files():
+        hits.extend(_file_suppression_hits(path))
+    hits.extend(_tests_type_ignore_hits())
+    return hits
+
+
+def _migrate_suppression_entries(entries: list[RedlineHit], renames: dict[str, str]) -> list[RedlineHit]:
+    if not renames:
+        return entries
+    return [RedlineHit(hit.rule, renames.get(hit.path, hit.path), hit.lineno, hit.kind, hit.detail) for hit in entries]
+
+
+# ----------------------------------------------------------------------------
+# complexity：Ruff C901 + AST 限定名（先 advisory 后 enforce）
+# ----------------------------------------------------------------------------
+
+
+def _qualname_by_line(tree: ast.AST) -> dict[int, str]:
+    """``def`` 行号 → 完整限定名（消除同文件多类同名方法冲突）。"""
+    mapping: dict[int, str] = {}
+
+    def visit(node: ast.AST, prefix: str) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                name = f"{prefix}{child.name}"
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    mapping[child.lineno] = name
+                visit(child, f"{name}.")
+            else:
+                visit(child, prefix)
+
+    visit(tree, "")
+    return mapping
+
+
+def _run_ruff_c901() -> list[dict[str, typing.Any]]:
+    """复用锁定版 Ruff 的 C901（隔离配置，阈值 15），返回 JSON 违规列表。"""
+    command = [
+        sys.executable,
+        "-m",
+        "ruff",
+        "check",
+        "--isolated",
+        "--no-fix",
+        "--select",
+        "C901",
+        "--config",
+        f"lint.mccabe.max-complexity={_MCCABE_MAX}",
+        "--output-format",
+        "json",
+        *_COMPLEXITY_TARGETS,
+    ]
+    try:
+        result = subprocess.run(
+            command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+        )
+    except OSError as exc:
+        raise RedlineBaselineError(f"ruff 不可用: {exc}") from exc
+    if result.returncode not in (0, 1):
+        raise RedlineBaselineError(f"ruff C901 运行失败（exit {result.returncode}）: {result.stderr.strip()[:400]}")
+    try:
+        payload = json.loads(result.stdout or "[]")
+    except json.JSONDecodeError as exc:
+        raise RedlineBaselineError(f"ruff C901 输出不是合法 JSON: {exc}") from exc
+    if not isinstance(payload, list):
+        raise RedlineBaselineError("ruff C901 输出根节点必须为 JSON 数组")
+    return [item for item in payload if isinstance(item, dict)]
+
+
+def _collect_complexity_files() -> dict[str, dict[str, int]]:
+    """``files[相对路径][C901|<qualname>] = 实测复杂度``（仅收录超阈值函数）。"""
+    files: dict[str, dict[str, int]] = {}
+    qualnames: dict[Path, dict[int, str]] = {}
+    for violation in _run_ruff_c901():
+        if violation.get("code") != "C901":
+            continue
+        match = _C901_COMPLEXITY_RE.search(str(violation.get("message", "")))
+        if match is None:
+            raise RedlineBaselineError(f"无法解析 C901 复杂度数值: {violation.get('message')!r}")
+        measured = int(match.group(1))
+        filename = Path(str(violation.get("filename", "")))
+        row = int(typing.cast(dict[str, typing.Any], violation.get("location") or {}).get("row") or 0)
+        if row <= 0 or not filename.is_file():
+            raise RedlineBaselineError(f"C901 违规缺少可定位的函数行号: {violation!r}")
+        if filename not in qualnames:
+            qualnames[filename] = _qualname_by_line(_parse_module(filename))
+        qualname = qualnames[filename].get(row)
+        if qualname is None:
+            raise RedlineBaselineError(f"C901 行号 {filename}:{row} 未定位到函数定义（Ruff 与 AST 版本漂移）")
+        rel = _rel_posix(filename)
+        files.setdefault(rel, {})[f"C901|{qualname}"] = measured
+    return files
+
+
+def _complexity_mode(document: dict[str, typing.Any] | None, args: argparse.Namespace) -> str:
+    """有效模式：``--advisory`` 显式降级；否则以基线 ``mode`` 为准（默认 advisory）。"""
+    if getattr(args, "advisory", False):
+        return "advisory"
+    if document is not None and document.get("mode") == "enforce":
+        return "enforce"
+    return "advisory"
+
+
+# ----------------------------------------------------------------------------
+# 三类独立基线的 check / guard / write / snapshot（suppression + complexity）
+# ----------------------------------------------------------------------------
+
+
+def _kind_check(kind: str, args: argparse.Namespace) -> int:
+    path: Path = args.baseline if args.baseline is not None else _kind_baseline_path(kind)
+    document = _read_kind_document(path, kind=kind)
+    renames = _load_rename_map()
+    if kind == "suppression":
+        frozen = _entry_counts(typing.cast(list[dict[str, typing.Any]], document["entries"]))
+        live = _migrate_suppression_entries(_collect_suppression_hits(), renames)
+        seen = collections.Counter(hit.fingerprint for hit in live)
+        new_entries = seen - frozen
+        if new_entries:
+            print(f"::error::suppression 新增 {sum(new_entries.values())} 处高危压制（硬锁 0 新增）：", file=sys.stderr)
+            remaining = collections.Counter(new_entries)
+            for hit in live:
+                if remaining[hit.fingerprint] <= 0:
+                    continue
+                remaining[hit.fingerprint] -= 1
+                print(f"  - {hit.path}:{hit.lineno} {hit.detail}", file=sys.stderr)
+            return 1
+        print(f"suppression: 通过（{sum(seen.values())} 处存量压制 / 基线 {len(frozen)} 条指纹）")
+        return 0
+
+    mode = _complexity_mode(document, args)
+    baseline_files = typing.cast(dict[str, dict[str, int]], document["files"])
+    measured = _collect_complexity_files()
+    violations: list[str] = []
+    for rel, rules in sorted(measured.items()):
+        base_rules = baseline_files.get(renames.get(rel, rel), {})
+        for key, value in sorted(rules.items()):
+            allowed = base_rules.get(key)
+            if allowed is None:
+                violations.append(f"{rel}: 新增超标函数 {key}（复杂度 {value}，须拆分或登记基线）")
+            elif value > allowed:
+                violations.append(f"{rel}: {key} 复杂度 {value} > 基线 {allowed}（已超标函数不得继续膨胀）")
+    if violations:
+        level = "warning" if mode == "advisory" else "error"
+        print(f"::{level}::{len(violations)} 处圈复杂度相对基线恶化：", file=sys.stderr)
+        for message in violations:
+            print(f"  - {message}", file=sys.stderr)
+        return 0 if mode == "advisory" else 1
+    print(f"complexity: 通过（{len(measured)} 个文件超阈值，mode={mode}）")
+    return 0
+
+
+def _kind_growth_violations(
+    kind: str,
+    head: dict[str, typing.Any],
+    base: dict[str, typing.Any],
+    renames: dict[str, str],
+    *,
+    grow_allowed: bool,
+) -> list[str]:
+    """suppression / complexity 相对基准的「只减不增」违规（改名条目不判新）。"""
+    violations: list[str] = []
+    if kind == "suppression":
+        migrated_base = _migrate_entries(
+            "suppression", typing.cast(list[dict[str, typing.Any]], base["entries"]), renames
+        )
+        base_counts = _entry_counts(migrated_base)
+        head_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], head["entries"]))
+        added = head_counts - base_counts
+        if added and not grow_allowed:
+            violations.append(
+                f"suppression: 相对基准新增 {sum(added.values())} 处高危压制（硬锁 0 新增；确需扩增须 history grow + reason）"
+            )
+        return violations
+    base_files = typing.cast(dict[str, dict[str, int]], base["files"])
+    migrated: dict[str, dict[str, int]] = {}
+    for rel, rules in base_files.items():
+        migrated[renames.get(rel, rel)] = rules
+    head_files = typing.cast(dict[str, dict[str, int]], head["files"])
+    for rel, rules in sorted(head_files.items()):
+        base_rules = migrated.get(rel, {})
+        for key, value in sorted(rules.items()):
+            allowed = base_rules.get(key)
+            if allowed is None:
+                violations.append(f"{rel}: 新增超标函数 {key}（基线外）")
+            elif value > allowed:
+                violations.append(f"{rel}: {key} 复杂度 {value} > 基准允许 {allowed}")
+    return violations
+
+
+def _kind_guard(kind: str, args: argparse.Namespace) -> int:
+    path: Path = args.baseline if args.baseline is not None else _kind_baseline_path(kind)
+    head = _read_kind_document(path, kind=kind)
+    base_arg = args.base
+    if base_arg is None:
+        print(f"guard({kind}): schema 通过（未指定 --base，仅做静态自洽校验）")
+        return 0
+    base_rev = base_arg.strip()
+    if not base_rev:
+        raise RedlineBaselineError("--base 显式给出但为空字符串")
+    if base_rev == "0" * 40:
+        print(f"guard({kind}): bootstrap（--base 为全 0 SHA）")
+        return 0
+    try:
+        ratchet_common.verify_rev(base_rev)
+        text = ratchet_common.file_text_in_rev(base_rev, KIND_BASELINE_NAMES[kind])
+    except ratchet_common.RatchetError as exc:
+        raise RedlineBaselineError(f"读取 {base_rev} 的基线失败: {exc}") from exc
+    if text is None:
+        print(f"guard({kind}): bootstrap（{base_rev} 无 {KIND_BASELINE_NAMES[kind]}）")
+        return 0
+    try:
+        base = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RedlineBaselineError(f"{base_rev}:{KIND_BASELINE_NAMES[kind]} 不是合法 JSON: {exc}") from exc
+    validate_kind_baseline(base, f"{base_rev}:{KIND_BASELINE_NAMES[kind]}", kind=kind)
+    renames = _load_rename_map()
+    new_history = [entry for entry in head["history"] if entry not in base["history"]]
+    grow_allowed = any(entry.get("kind") == "grow" for entry in new_history)
+    violations = _kind_growth_violations(kind, head, base, renames, grow_allowed=grow_allowed)
+    main_tip = (args.main_tip or "").strip() or None
+    if main_tip is not None and not violations:
+        try:
+            ratchet_common.verify_rev(main_tip)
+            tip_text = ratchet_common.file_text_in_rev(main_tip, KIND_BASELINE_NAMES[kind])
+        except ratchet_common.RatchetError as exc:
+            raise RedlineBaselineError(f"读取 {main_tip} 的基线失败: {exc}") from exc
+        if tip_text is not None:
+            tip = json.loads(tip_text)
+            validate_kind_baseline(tip, f"{main_tip}:{KIND_BASELINE_NAMES[kind]}", kind=kind)
+            if kind == "suppression":
+                tip_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], tip["entries"]))
+                base_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], base["entries"]))
+                head_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], head["entries"]))
+                stale = [fp for fp in head_counts if fp in base_counts and fp not in tip_counts]
+                if stale:
+                    violations.append(f"suppression: 相对 --main-tip 残留 {len(stale)} 处 main 已收缩条目（请 rebase）")
+            else:
+                tip_files = typing.cast(dict[str, dict[str, int]], tip["files"])
+                base_files = typing.cast(dict[str, dict[str, int]], base["files"])
+                migrated: dict[str, dict[str, int]] = {}
+                for rel, rules in base_files.items():
+                    migrated[renames.get(rel, rel)] = rules
+                for rel, rules in head["files"].items():
+                    base_rules = migrated.get(rel, {})
+                    tip_rules = tip_files.get(rel, {})
+                    for key in rules:
+                        if key in base_rules and key not in tip_rules:
+                            violations.append(f"{rel}: {key} 是 --main-tip 已移除的超标函数（请 rebase）")
+    if violations:
+        level = "warning" if kind == "complexity" and _complexity_mode(head, args) == "advisory" else "error"
+        print(f"::{level}::{kind} 基线相对基准 {base_rev} 校验失败（{len(violations)} 项）：", file=sys.stderr)
+        for message in violations:
+            print(f"  - {message}", file=sys.stderr)
+        return 0 if level == "warning" else 1
+    print(f"guard({kind}): 通过（对比基准 {base_rev}，只减不增）")
+    return 0
+
+
+def _kind_write(kind: str, args: argparse.Namespace) -> int:
+    path: Path = args.baseline if args.baseline is not None else _kind_baseline_path(kind)
+    previous = _read_kind_document(path, kind=kind) if path.is_file() else None
+    snapshot: dict[str, typing.Any] | None = None
+    if args.snapshot is not None:
+        metric = KIND_SNAPSHOT_METRICS[kind]
+        snapshot = _load_snapshot(args.snapshot, metric=metric)
+        stale = _snapshot_stale_reasons(snapshot, args)
+        if stale:
+            print(f"::warning::{kind} 静态快照与目标源码树不一致，安全跳过写回：" + "；".join(stale))
+            return 0
+    renames = _load_rename_map(previous)
+    now = args.now or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    expected_sha = (args.expected_sha or "").strip()
+    head_sha = expected_sha if _COMMIT_SHA_RE.fullmatch(expected_sha) else _resolve_head_sha()
+    history = list(previous["history"]) if previous is not None else []
+
+    if kind == "suppression":
+        if snapshot is not None:
+            snap_entries = typing.cast(list[dict[str, typing.Any]], snapshot["data"].get("entries") or [])
+            hits = [
+                RedlineHit("suppression", str(entry["path"]), 1, str(entry["kind"]), str(entry["detail"]))
+                for entry in snap_entries
+            ]
+        else:
+            hits = _collect_suppression_hits()
+        hits = _migrate_suppression_entries(hits, renames)
+        payload = _kind_entries_payload(hits)
+        head_entries = _validate_entries_block(payload["entries"], str(path))
+        previous_count = sum(int(entry["count"]) for entry in previous["entries"]) if previous is not None else 0
+        added = int(payload["count"]) - previous_count
+        if previous is not None and added > 0 and not (args.allow_growth and args.reason.strip()):
+            print(
+                f"[FAIL] {kind} 出现 {added} 处扩增，拒绝写入（硬锁 0 新增；"
+                '确需扩增须 --allow-growth --reason "<理由>" 并经 CODEOWNERS 评审）',
+                file=sys.stderr,
+            )
+            return 1
+        if previous is not None and head_entries == _kind_hits_signature(previous["entries"]):
+            print(f"{kind} 基线无实质变化，不写盘（{path}）")
+            return 0
+        if previous is None:
+            kind_name = "bootstrap"
+        elif added > 0:
+            kind_name = "grow"
+        else:
+            kind_name = "shrink"
+        kind_history: dict[str, typing.Any] = {"kind": kind_name, "at": now}
+        if kind_name == "grow":
+            kind_history["reason"] = args.reason.strip()
+        document: dict[str, typing.Any] = {
+            "schema_version": 1,
+            "metric": KIND_SNAPSHOT_METRICS[kind],
+            "baseline_commit": head_sha,
+            "updated_at": now,
+            "entries": head_entries,
+            "history": [*history, kind_history],
+        }
+        validate_kind_baseline(document, str(path), kind=kind)
+        ratchet_common.atomic_write_text(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+        print(f"{kind} 基线已写入 {path}（{payload['count']} 处）")
+        return 0
+
+    mode = _complexity_mode(previous, args)
+    if snapshot is not None:
+        measured = typing.cast(dict[str, dict[str, int]], snapshot["data"].get("files") or {})
+    else:
+        measured = _collect_complexity_files()
+    previous_files = typing.cast(dict[str, dict[str, int]], previous["files"]) if previous is not None else {}
+    migrated_previous: dict[str, dict[str, int]] = {}
+    for rel, rules in previous_files.items():
+        new_rel = renames.get(rel, rel)
+        target = migrated_previous.setdefault(new_rel, {})
+        for key, value in rules.items():
+            target[key] = min(target.get(key, value), value)
+    candidate: dict[str, dict[str, int]] = {}
+    growth = 0
+    for rel, rules in sorted(measured.items()):
+        for key, value in sorted(rules.items()):
+            allowed = migrated_previous.get(rel, {}).get(key)
+            if allowed is None:
+                candidate.setdefault(rel, {})[key] = value
+                growth += 1
+            else:
+                candidate.setdefault(rel, {})[key] = min(allowed, value)
+    if previous is not None and growth and mode == "enforce" and not (args.allow_growth and args.reason.strip()):
+        print(f"[FAIL] complexity 新增 {growth} 个超标函数，拒绝写入（enforce 模式须先拆分）", file=sys.stderr)
+        return 1
+    if previous is not None and candidate == migrated_previous:
+        print(f"complexity 基线无实质变化，不写盘（{path}）")
+        return 0
+    if previous is None:
+        kind_name = "bootstrap"
+    elif growth:
+        kind_name = "grow"
+    else:
+        kind_name = "shrink"
+    kind_history: dict[str, typing.Any] = {"kind": kind_name, "at": now}
+    if kind_name == "grow":
+        kind_history["reason"] = args.reason.strip() or "advisory 阶段记录实测超标函数"
+    document = {
+        "schema_version": 1,
+        "metric": KIND_SNAPSHOT_METRICS[kind],
+        "baseline_commit": head_sha,
+        "updated_at": now,
+        "mode": mode,
+        "threshold": _MCCABE_MAX,
+        "files": candidate,
+        "history": [*history, kind_history],
+    }
+    validate_kind_baseline(document, str(path), kind=kind)
+    ratchet_common.atomic_write_text(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+    total = sum(len(rules) for rules in candidate.values())
+    print(f"complexity 基线已写入 {path}（{total} 个超标函数，mode={mode}）")
+    return 0
+
+
+def _kind_dump_snapshot(kind: str, args: argparse.Namespace) -> int:
+    metric = KIND_SNAPSHOT_METRICS[kind]
+    if kind == "suppression":
+        payload: dict[str, typing.Any] = {"entries": _kind_entries_payload(_collect_suppression_hits())["entries"]}
+    else:
+        payload = {"files": _collect_complexity_files()}
+    try:
+        tree_sha = ratchet_common.compute_source_tree_sha("HEAD", "python")
+    except ratchet_common.RatchetError as exc:
+        raise RedlineBaselineError(f"计算 HEAD 源码树指纹失败: {exc}") from exc
+    pyproject = ROOT / "pyproject.toml"
+    document = {
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
+        "metric": metric,
+        "source_sha": (args.source_sha or "").strip() or _resolve_head_sha(),
+        "source_tree_sha": tree_sha,
+        "pyproject_sha256": _sha256_file(pyproject) if pyproject.is_file() else "",
+        "data": payload,
+    }
+    ratchet_common.atomic_write_text(args.dump_snapshot, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+    print(f"静态快照已写入 {args.dump_snapshot}（metric={metric}）")
+    return 0
+
+
+def _run_kind(kind: str, args: argparse.Namespace) -> int:
+    """``--kind suppression|complexity`` 的动作分派。"""
+    if kind == "complexity" and args.advisory:
+        pass  # advisory 由各模式内部读取
+    if args.guard:
+        return _kind_guard(kind, args)
+    if args.write_baseline or args.prune_baseline:
+        return _kind_write(kind, args)
+    if args.check:
+        result = _kind_check(kind, args)
+        if result == 0 and args.dump_snapshot is not None:
+            return _kind_dump_snapshot(kind, args)
+        return result
+    print(
+        f"--kind {kind} 需要 --check / --guard / --write（或 --prune-baseline）；"
+        "可用 --dump-snapshot 随 --check 产出静态快照",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="红线自动化检查（R20/R21/R24/R4_sql 存量指纹冻结 + 新增即阻断）",
@@ -3010,6 +3694,24 @@ def _build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--write-baseline", action="store_true", help="按当前命中重写存量基线（默认只允许收缩）")
     mode.add_argument("--prune-baseline", action="store_true", help="仅收缩存量基线（删除已消失的冻结指纹）")
     mode.add_argument("--guard", action="store_true", help="跨版本只减不增守卫（常驻 CI；不写盘）")
+    mode.add_argument("--check", action="store_true", help="--kind suppression|complexity 的实测校验")
+    parser.add_argument(
+        "--kind",
+        choices=("redlines", "suppression", "complexity"),
+        default="redlines",
+        help="基线类型（默认 redlines：R20/R21/R24/R4_sql 存量冻结）",
+    )
+    parser.add_argument(
+        "--write",
+        dest="write_baseline",
+        action="store_true",
+        help="--kind 独立基线按实测写回（等价 --write-baseline，供写回 job 调用）",
+    )
+    parser.add_argument(
+        "--advisory",
+        action="store_true",
+        help="complexity 先观测 1–2 周：相对基线的恶化只告警不阻断",
+    )
     parser.add_argument(
         "--allow-growth",
         action="store_true",
@@ -3046,6 +3748,7 @@ def main(argv: list[str] | None = None) -> int:
     - ``--guard``：跨版本只减不增守卫（常驻 CI）。
     - ``--write-baseline`` / ``--prune-baseline``：显式写入 / 收缩入口（默认只允许收缩）。
     - ``--dump-snapshot``：门禁通过后落盘静态快照（不改变门禁结果）。
+    - ``--kind suppression|complexity``：高危压制 / 圈复杂度独立基线（``--check`` / ``--guard`` / ``--write``）
 
     ``argv`` 为 None 时按「无参数（门禁模式）」解释，不读 ``sys.argv``——本函数同时是
     pytest 契约测试的入口，读 ``sys.argv`` 会把测试运行器的参数当成 CLI 开关；真实命令行
@@ -3057,16 +3760,24 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = _build_parser().parse_args([] if argv is None else argv)
     if args.allow_growth and not args.write_baseline:
-        print("--allow-growth 仅可与 --write-baseline 组合", file=sys.stderr)
+        print("--allow-growth 仅可与 --write-baseline / --write 组合", file=sys.stderr)
         return 2
-    if args.snapshot is not None and not args.prune_baseline:
-        print("--snapshot 仅可与 --prune-baseline 组合", file=sys.stderr)
+    snapshot_allowed = args.prune_baseline or (args.kind != "redlines" and args.write_baseline)
+    if args.snapshot is not None and not snapshot_allowed:
+        print("--snapshot 仅可与 --prune-baseline（redlines）或 --kind ... --write 组合", file=sys.stderr)
         return 2
-    if args.guard and (args.write_baseline or args.prune_baseline):
-        print("--guard 不能与 --write-baseline / --prune-baseline 组合", file=sys.stderr)
+    if args.guard and (args.write_baseline or args.prune_baseline or args.check):
+        print("--guard 不能与写入 / 收缩 / --check 组合", file=sys.stderr)
+        return 2
+    if args.kind != "redlines" and not (args.check or args.guard or args.write_baseline or args.prune_baseline):
+        return _run_kind(args.kind, args)
+    if args.check and args.kind == "redlines":
+        print("--check 需与 --kind suppression|complexity 组合（redlines 默认门禁无需 --check）", file=sys.stderr)
         return 2
     try:
         with _scan_context():
+            if args.kind != "redlines":
+                return _run_kind(args.kind, args)
             if args.guard:
                 return _run_guard(args)
             if args.write_baseline or args.prune_baseline:

@@ -2413,6 +2413,265 @@ class TestPruneAndSnapshot:
         assert set(document["data"]["rules"]) == set(_BASELINE_RULES)
 
 
+class TestSuppressionRatchet:
+    """--kind suppression：高危压制硬锁（文件级 / 行尾 noqa、pyproject、tests type: ignore）。"""
+
+    def _write(self, root: Path, rel: str, text: str) -> Path:
+        target = root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        return target
+
+    def _kind_document(self, entries: list[dict[str, object]] | None = None) -> dict[str, typing.Any]:
+        return {
+            "schema_version": 1,
+            "metric": "suppressions",
+            "baseline_commit": "0" * 40,
+            "updated_at": "2026-12-15T00:00:00Z",
+            "entries": entries or [],
+            "history": [],
+        }
+
+    def _frozen_suppression(self, path: str, kind: str, detail: str) -> dict[str, object]:
+        return {
+            "fingerprint": RedlineHit("suppression", path, 1, kind, detail).fingerprint,
+            "path": path,
+            "kind": kind,
+            "detail": detail,
+            "count": 1,
+        }
+
+    def test_file_level_noqa_detected(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        target = self._write(tmp_path, "app/x.py", "# ruff: noqa\nx = 1\n")
+        hits = module._file_suppression_hits(target)
+        assert [hit.kind for hit in hits] == ["file_noqa"]
+
+    def test_trailing_noqa_signature_stable_across_body_change(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        target = self._write(tmp_path, "app/x.py", "if cond:  # noqa: E501\n    value = 1\n")
+        first = module._file_suppression_hits(target)
+        target.write_text("if cond:  # noqa: E501\n    value = 2\n", encoding="utf-8")
+        second = module._file_suppression_hits(target)
+        assert [hit.kind for hit in first] == ["line_noqa"]
+        assert first[0].detail == second[0].detail
+        assert first[0].detail.endswith("if cond:")
+
+    def test_special_noqa_excluded(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        target = self._write(
+            tmp_path,
+            "app/x.py",
+            "sql = 1  # noqa: R20 阈值已核对\nval = 1  # noqa: weak-assertion 已补强断言\nx = 1  # noqa: R4, R16\n",
+        )
+        assert module._file_suppression_hits(target) == []
+
+    def test_mixed_noqa_counts(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        target = self._write(tmp_path, "app/x.py", "x = 1  # noqa: E501, R20 混合形态\n")
+        assert [hit.kind for hit in module._file_suppression_hits(target)] == ["line_noqa"]
+
+    def test_standalone_comment_not_counted(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        target = self._write(tmp_path, "app/x.py", "# noqa: E501\nx = 1\n")
+        assert module._file_suppression_hits(target) == []
+
+    def test_pyproject_suppressions_locked(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        self._write(
+            tmp_path,
+            "pyproject.toml",
+            '[tool.ruff.lint.per-file-ignores]\n"tests/*" = ["S101"]\n'
+            '[[tool.importlinter.contracts]]\nname = "x"\nignore_imports = ["a -> b"]\n',
+        )
+        kinds = sorted(hit.kind for hit in module._pyproject_suppression_hits())
+        assert kinds == ["importlinter_ignore_imports", "ruff_per_file_ignores"]
+
+    def test_check_blocks_new_suppression(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        self._write(tmp_path, "app/x.py", "x = 1  # noqa: E501\n")
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document()), encoding="utf-8")
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--kind", "suppression", "--check", "--baseline", str(target)]) == 1
+        assert "硬锁 0 新增" in err.getvalue()
+
+    def test_check_frozen_passes(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        self._write(tmp_path, "app/x.py", "x = 1  # noqa: E501\n")
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        hits = module._file_suppression_hits(tmp_path / "app" / "x.py")
+        entries = [self._frozen_suppression(hit.path, hit.kind, hit.detail) for hit in hits]
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document(entries)), encoding="utf-8")
+        assert module.main(["--kind", "suppression", "--check", "--baseline", str(target)]) == 0
+
+    def test_guard_growth_blocks_and_shrink_allowed(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {})
+        entry = self._frozen_suppression("app/x.py", "line_noqa", "行尾压制: x = 1")
+        base = self._kind_document([])
+        head = self._kind_document([entry])
+        assert module._kind_growth_violations("suppression", head, base, {}, grow_allowed=False)
+        assert module._kind_growth_violations("suppression", head, base, {}, grow_allowed=True) == []
+        assert module._kind_growth_violations("suppression", base, head, {}, grow_allowed=False) == []
+
+    def test_write_idempotent(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        self._write(tmp_path, "app/x.py", "x = 1  # noqa: E501\n")
+        target = tmp_path / "suppressions-baseline.json"
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        args = module._build_parser().parse_args(
+            ["--kind", "suppression", "--write", "--baseline", str(target), "--now", "2026-12-15T00:00:00Z"]
+        )
+        with module._scan_context():
+            assert module._kind_write("suppression", args) == 0
+        before = target.read_text(encoding="utf-8")
+        document = json.loads(before)
+        assert document["history"][-1]["kind"] == "bootstrap"
+        assert document["entries"][0]["count"] == 1
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), module._scan_context():
+            assert module._kind_write("suppression", args) == 0
+        assert "无实质变化" in out.getvalue()
+        assert target.read_text(encoding="utf-8") == before
+
+
+class TestComplexityRatchet:
+    """--kind complexity：Ruff C901 + AST 限定名（advisory → enforce 单调）。"""
+
+    def _repo(
+        self,
+        tmp_path: Path,
+        monkeypatch,
+        *,
+        allowed: int | None = 20,
+        mode: str = "enforce",
+    ) -> Path:
+        import check_redlines as module
+
+        source = tmp_path / "app" / "mod.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("def run():\n    pass\n", encoding="utf-8")
+        violation = {
+            "code": "C901",
+            "filename": str(source),
+            "location": {"row": 1},
+            "message": "`run` is too complex (20 > 15)",
+        }
+        monkeypatch.setattr(module, "_run_ruff_c901", lambda: [violation])
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        target = tmp_path / "complexity-baseline.json"
+        files = {"app/mod.py": {"C901|run": allowed}} if allowed is not None else {}
+        document = {
+            "schema_version": 1,
+            "metric": "complexity",
+            "baseline_commit": "0" * 40,
+            "updated_at": "2026-12-15T00:00:00Z",
+            "mode": mode,
+            "threshold": 15,
+            "files": files,
+            "history": [],
+        }
+        target.write_text(json.dumps(document), encoding="utf-8")
+        return target
+
+    def _args(self, module, target: Path, *extra: str):
+        return module._build_parser().parse_args(["--kind", "complexity", "--check", "--baseline", str(target), *extra])
+
+    def test_check_passes_at_allowed(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo(tmp_path, monkeypatch, allowed=20)
+        with module._scan_context():
+            assert module._kind_check("complexity", self._args(module, target)) == 0
+
+    def test_check_blocks_increase_in_enforce(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo(tmp_path, monkeypatch, allowed=19)
+        with module._scan_context():
+            result = module._kind_check("complexity", self._args(module, target))
+        assert result == 1
+
+    def test_advisory_reports_but_passes(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo(tmp_path, monkeypatch, allowed=19, mode="advisory")
+        with module._scan_context():
+            assert module._kind_check("complexity", self._args(module, target)) == 0
+
+    def test_missing_entry_blocks_enforce(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo(tmp_path, monkeypatch, allowed=None)
+        with module._scan_context():
+            assert module._kind_check("complexity", self._args(module, target)) == 1
+
+    def test_guard_growth_violations(self):
+        import check_redlines as module
+
+        base = {"files": {"app/mod.py": {"C901|run": 20}}}
+        head = {"files": {"app/mod.py": {"C901|run": 21}}}
+        assert module._kind_growth_violations("complexity", head, base, {}, grow_allowed=False)
+        assert module._kind_growth_violations("complexity", base, base, {}, grow_allowed=False) == []
+        renamed = module._kind_growth_violations(
+            "complexity",
+            {"files": {"app/new.py": {"C901|run": 20}}},
+            base,
+            {"app/mod.py": "app/new.py"},
+            grow_allowed=False,
+        )
+        assert renamed == []
+
+    def test_write_tightens_to_measured(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        target = self._repo(tmp_path, monkeypatch, allowed=25, mode="advisory")
+        args = module._build_parser().parse_args(
+            [
+                "--kind",
+                "complexity",
+                "--write",
+                "--advisory",
+                "--baseline",
+                str(target),
+                "--now",
+                "2026-12-15T00:00:00Z",
+            ]
+        )
+        with module._scan_context():
+            assert module._kind_write("complexity", args) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["files"]["app/mod.py"]["C901|run"] == 20
+        assert document["history"][-1]["kind"] == "shrink"
+
+    def test_qualname_disambiguates_same_method_name(self):
+        import check_redlines as module
+
+        tree = ast.parse("class A:\n    def run(self):\n        pass\n\nclass B:\n    def run(self):\n        pass\n")
+        mapping = module._qualname_by_line(tree)
+        assert sorted(mapping.values()) == ["A.run", "B.run"]
+
+
 class TestScanCacheStillEffective:
     """新逻辑必须复用 ScanContext 运行级缓存（不得让同一文件被重复解析/tokenize）。"""
 

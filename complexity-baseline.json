@@ -1,0 +1,414 @@
+{
+  "schema_version": 1,
+  "metric": "complexity",
+  "baseline_commit": "f12fd14622036858bf674cf83fb152800d236b84",
+  "updated_at": "2026-12-15T00:00:00Z",
+  "mode": "advisory",
+  "threshold": 15,
+  "files": {
+    "app/agent_wiring.py": {
+      "C901|wire_agent_runtime": 20
+    },
+    "app/application.py": {
+      "C901|_run_session": 20
+    },
+    "app/bootstrap.py": {
+      "C901|initialize_services": 21
+    },
+    "core/agent_types.py": {
+      "C901|ResearchResultDraft.__post_init__": 23,
+      "C901|_validate_snapshot_object_graph": 17,
+      "C901|decode_data_consent_binding": 26,
+      "C901|decode_range_atom": 17,
+      "C901|decode_research_event": 17,
+      "C901|decode_selected_range": 19,
+      "C901|plan_control_transition": 20,
+      "C901|validate_cleanup_phase_write": 18,
+      "C901|validate_history_query": 27,
+      "C901|validate_plan_spec_proposal": 28
+    },
+    "core/model_management_types.py": {
+      "C901|ChatTurnRequest.ensure_valid": 23
+    },
+    "data/cache/cache_manager.py": {
+      "C901|CacheManager.check_comprehensive_health": 42,
+      "C901|CacheManager.check_comprehensive_health._check_single_table": 31
+    },
+    "data/data_processor.py": {
+      "C901|DataProcessor.initialize_system": 42,
+      "C901|DataProcessor.prepare_screening_context": 26,
+      "C901|DataProcessor.sync_concepts": 20
+    },
+    "data/domain_services/trade_calendar_service.py": {
+      "C901|get_effective_trade_date": 16
+    },
+    "data/external/news_fetcher.py": {
+      "C901|NewsFetcher.get_hot_concepts": 19,
+      "C901|NewsFetcher.get_latest_global_news": 21,
+      "C901|NewsFetcher.get_us_major_moves": 27
+    },
+    "data/external/tushare/api_wrapper.py": {
+      "C901|TushareApiWrapper._handle_api_call": 30
+    },
+    "data/external/tushare/capability_probe.py": {
+      "C901|CapabilityProbeService.probe_api_capabilities": 23
+    },
+    "data/mixins/health_mixin.py": {
+      "C901|HealthCheckMixin._assign_basic_tier": 32,
+      "C901|HealthCheckMixin._run_dimension_checks": 28,
+      "C901|HealthCheckMixin.check_data_health": 48,
+      "C901|HealthCheckMixin.run_quality_scan": 38
+    },
+    "data/persistence/daos/agent_dao.py": {
+      "C901|AgentDao._cas_grant_state": 18,
+      "C901|AgentDao.accept_request": 16,
+      "C901|AgentDao.change_session": 27,
+      "C901|AgentDao.claim_resource": 21,
+      "C901|AgentDao.claim_source_versions": 19,
+      "C901|AgentDao.fork_conversation": 18,
+      "C901|AgentDao.grant_recovery_epoch": 18,
+      "C901|AgentDao.read_cleanup_native_facts": 16,
+      "C901|AgentDao.record_event": 22,
+      "C901|AgentDao.save_delivery_phase": 16,
+      "C901|AgentDao.search_history": 56,
+      "C901|AgentDao.transfer_draft": 21
+    },
+    "data/persistence/daos/base_dao.py": {
+      "C901|BaseDao._chunked_execute": 19,
+      "C901|BaseDao._prepare_data_params": 21,
+      "C901|BaseDao._save_upsert": 29
+    },
+    "data/persistence/daos/quote_dao.py": {
+      "C901|QuoteDao.check_data_exists": 22,
+      "C901|QuoteDao.get_bulk_sync_quality_scores": 27,
+      "C901|QuoteDao.get_bulk_table_counts_multi": 16
+    },
+    "data/persistence/db_config_service.py": {
+      "C901|DatabaseConfigService.test_connection": 16
+    },
+    "data/persistence/embedded_postgres/service.py": {
+      "C901|EmbeddedPostgresService._format_sidecar_exit_error": 16,
+      "C901|EmbeddedPostgresService._start_sync_impl": 16
+    },
+    "data/persistence/quality_gate.py": {
+      "C901|_check_tier": 16
+    },
+    "data/persistence/review_manager.py": {
+      "C901|ReviewManager.backfill_horizon_returns": 54,
+      "C901|ReviewManager.get_learning_context_with_meta": 21,
+      "C901|ReviewManager.run_review": 29,
+      "C901|ReviewManager.save_results": 27
+    },
+    "data/sync/base.py": {
+      "C901|SyncResult.merge": 19
+    },
+    "data/sync/concept_sync.py": {
+      "C901|AKShareConceptSyncStrategy._run_impl": 34
+    },
+    "data/sync/financial.py": {
+      "C901|FinancialSyncStrategy._fetch_comprehensive_financial_data": 30,
+      "C901|FinancialSyncStrategy._run_full_sync": 40,
+      "C901|FinancialSyncStrategy._run_full_sync.process_one_stock": 19,
+      "C901|FinancialSyncStrategy._run_incremental_sync": 59,
+      "C901|FinancialSyncStrategy._sync_corporate_actions_by_date": 31
+    },
+    "data/sync/historical.py": {
+      "C901|HistoricalSyncStrategy._run_historical_sync": 83,
+      "C901|HistoricalSyncStrategy.sync_daily_market_snapshot": 88
+    },
+    "data/sync/holder.py": {
+      "C901|HolderSyncStrategy._run_impl": 38,
+      "C901|HolderSyncStrategy._sync_pledge_detail": 22,
+      "C901|HolderSyncStrategy._sync_pledge_stat": 17,
+      "C901|HolderSyncStrategy._sync_top10_holders": 30
+    },
+    "data/sync/macro.py": {
+      "C901|MacroSyncStrategy._sync_index_weights": 27,
+      "C901|MacroSyncStrategy._sync_macro_monthly": 21,
+      "C901|MacroSyncStrategy._sync_shibor_daily": 26
+    },
+    "data/sync/sw_industry.py": {
+      "C901|SwIndustrySyncStrategy._sync_members": 20
+    },
+    "services/agent_service/attachment_worker.py": {
+      "C901|_inspect_xlsx_container": 22,
+      "C901|_parse_pdf": 17,
+      "C901|_parse_xlsx": 23,
+      "C901|_xlsx_read_unread_atoms": 19
+    },
+    "services/agent_service/attachments.py": {
+      "C901|SubprocessAttachmentWorker._supervise": 19
+    },
+    "services/agent_service/capabilities.py": {
+      "C901|_project_openai_chat_payload": 31
+    },
+    "services/agent_service/comparison.py": {
+      "C901|drive_comparison_group": 18
+    },
+    "services/agent_service/delivery_service.py": {
+      "C901|DeliveryCommandService.deliver": 22
+    },
+    "services/agent_service/leaf_agent.py": {
+      "C901|run_leaf_agent": 66
+    },
+    "services/agent_service/leaf_runtime.py": {
+      "C901|_validated_data_consent_payload": 16
+    },
+    "services/agent_service/mcp.py": {
+      "C901|validate_transport_config": 21
+    },
+    "services/agent_service/mcp_tools.py": {
+      "C901|MCPToolDispatcher.call": 20
+    },
+    "services/agent_service/model.py": {
+      "C901|GatewayStreamedResponse._get_event_iterator": 31
+    },
+    "services/agent_service/recovery.py": {
+      "C901|resume_selected_workflows": 20,
+      "C901|start_agent_runtime": 18
+    },
+    "services/agent_service/runtime.py": {
+      "C901|AgentRuntime._run_close_chain": 16
+    },
+    "services/agent_service/skills.py": {
+      "C901|ManagedSkillStore.read_verified_version": 24,
+      "C901|SkillCatalogService._import_guarded": 16,
+      "C901|inspect_skill_directory": 16
+    },
+    "services/agent_service/tool_runtime.py": {
+      "C901|ToolRuntime._resolve_approval": 17
+    },
+    "services/ai_service/litellm_client.py": {
+      "C901|LiteLLMClient._build_litellm_params": 16,
+      "C901|LiteLLMClient._chat_completion_litellm": 26,
+      "C901|LiteLLMClient._consume_chat_stream": 28,
+      "C901|LiteLLMClient._consume_router_stream": 20,
+      "C901|LiteLLMClient._router_failover": 25,
+      "C901|LiteLLMClient.invoke_chat_connection": 32,
+      "C901|LiteLLMClient.invoke_single_connection": 22,
+      "C901|_consume_unified_single_stream": 22
+    },
+    "services/ai_service/output.py": {
+      "C901|validate_ai_analysis_response": 20
+    },
+    "services/ai_service/scenario_executor.py": {
+      "C901|ScenarioExecutor._candidate_attempts": 44,
+      "C901|ScenarioExecutor._candidate_attempts._attempt_once": 36
+    },
+    "services/ai_service/stock_analysis.py": {
+      "C901|StockAnalysisService._analyze_stock_request": 60
+    },
+    "services/embedded_pg_maintenance_service.py": {
+      "C901|EmbeddedPgMaintenanceService._run_sidecar": 17,
+      "C901|EmbeddedPgMaintenanceService._run_sidecar._run": 16
+    },
+    "services/local_model_manager.py": {
+      "C901|LocalModelManager._await_worker_ready": 21,
+      "C901|LocalModelManager._consume_inference_result": 18,
+      "C901|LocalModelManager._dispatch_and_collect": 19,
+      "C901|LocalModelManager.load_model": 18
+    },
+    "services/news_insight_service.py": {
+      "C901|NewsInsightService._load_evidence": 26
+    },
+    "services/news_sentiment_scorer.py": {
+      "C901|NewsSentimentScorer._await_worker_ready": 19,
+      "C901|NewsSentimentScorer.score_for_connection": 21
+    },
+    "services/news_subscription_service.py": {
+      "C901|NewsSubscriptionService._fetch_and_notify": 30,
+      "C901|NewsSubscriptionService._notify_listeners": 17
+    },
+    "services/task_manager.py": {
+      "C901|TaskManager._task_runner": 19
+    },
+    "strategies/ai_context/auxiliary.py": {
+      "C901|_build_auxiliary_data_text": 65
+    },
+    "strategies/ai_context/capital_flow.py": {
+      "C901|_build_capital_flow_text": 34
+    },
+    "strategies/ai_context/financials.py": {
+      "C901|_build_multi_period_financials": 32
+    },
+    "strategies/ai_context/history.py": {
+      "C901|_build_history_text": 35
+    },
+    "strategies/ai_context/macro.py": {
+      "C901|_build_macro_context": 28
+    },
+    "strategies/ai_context/technical.py": {
+      "C901|_compute_technical_structure": 16
+    },
+    "strategies/ai_mixin.py": {
+      "C901|AIStrategyMixin._mixin_analyze_single": 27,
+      "C901|AIStrategyMixin._run_ai_analysis_impl": 108,
+      "C901|AIStrategyMixin._run_ai_analysis_impl.analyze_one": 18,
+      "C901|AIStrategyMixin.retry_single": 33
+    },
+    "strategies/backtest/config.py": {
+      "C901|BacktestConfig.validate": 21
+    },
+    "strategies/backtest/data_provider.py": {
+      "C901|BacktestDataProvider.preload_range": 18
+    },
+    "strategies/backtest/engine.py": {
+      "C901|VectorBacktestEngine.run": 18
+    },
+    "strategies/backtest/portfolio.py": {
+      "C901|PortfolioSimulator._buy_to_target": 28,
+      "C901|PortfolioSimulator._reallocate_unfilled_budget": 18
+    },
+    "strategies/base_strategy.py": {
+      "C901|BaseStrategy.check_dependencies": 16
+    },
+    "strategies/oversold_strategy.py": {
+      "C901|OversoldStrategy._build_support_context": 23,
+      "C901|OversoldStrategy._prefetch_strategy_specific": 20
+    },
+    "strategies/polars_base.py": {
+      "C901|PolarsBaseStrategy.filter": 17
+    },
+    "ui/app_layout.py": {
+      "C901|AgentDrawersHost": 187,
+      "C901|AppLayout": 40
+    },
+    "ui/components/backtest/backtest_config_panel.py": {
+      "C901|BacktestConfigPanel": 23
+    },
+    "ui/components/chart_utils.py": {
+      "C901|generate_kline_chart_data": 23
+    },
+    "ui/components/config_panels/model_connection_form.py": {
+      "C901|ModelConnectionForm": 28
+    },
+    "ui/components/datatable2_table.py": {
+      "C901|_DataTable2Table": 25
+    },
+    "ui/components/resizable_splitter.py": {
+      "C901|ResizableSplitter": 20
+    },
+    "ui/components/slider_input.py": {
+      "C901|SliderInput": 22
+    },
+    "ui/components/stock_detail_dialog.py": {
+      "C901|StockDetailDialog": 18
+    },
+    "ui/components/toast_manager.py": {
+      "C901|ToastCard": 21
+    },
+    "ui/components/watchlist_add_dialog.py": {
+      "C901|WatchlistAddDialog": 40
+    },
+    "ui/startup_views.py": {
+      "C901|StartupView": 29
+    },
+    "ui/viewmodels/ai_stream_mixin.py": {
+      "C901|AIStreamMixin.run_strategy": 31,
+      "C901|AIStreamMixin.run_strategy._execute_screening": 26
+    },
+    "ui/viewmodels/backtest_view_model.py": {
+      "C901|BacktestViewModel.run_backtest": 20,
+      "C901|BacktestViewModel.run_backtest._execute_backtest": 16
+    },
+    "ui/viewmodels/data_source_view_model.py": {
+      "C901|DataSourceViewModel.execute_full_daily_sync": 18
+    },
+    "ui/viewmodels/model_connections_view_model.py": {
+      "C901|ModelConnectionsViewModel._validate_draft": 17,
+      "C901|ModelConnectionsViewModel.validate_capabilities": 18
+    },
+    "ui/viewmodels/research_observer_composer_vm.py": {
+      "C901|ComposerViewModel.send_first_question": 21
+    },
+    "ui/viewmodels/research_observer_session_stream_vm.py": {
+      "C901|SessionStreamViewModel._consume_stream": 33
+    },
+    "ui/viewmodels/research_observer_view_model.py": {
+      "C901|ResearchObserverViewModel._project_cumulative_cost": 17
+    },
+    "ui/views/backtest_view.py": {
+      "C901|BacktestView": 26
+    },
+    "ui/views/data_view.py": {
+      "C901|TableViewerTab": 87,
+      "C901|TableViewerTab._export_data": 16
+    },
+    "ui/views/decision_center_panel.py": {
+      "C901|_build_item": 23
+    },
+    "ui/views/home_view.py": {
+      "C901|HomeView": 37
+    },
+    "ui/views/onboarding_wizard.py": {
+      "C901|OnboardingWizard": 62
+    },
+    "ui/views/research_observer_artifacts.py": {
+      "C901|build_artifacts_section": 28
+    },
+    "ui/views/screener_view.py": {
+      "C901|ScreenerView": 145,
+      "C901|_export_impl": 20,
+      "C901|build_params_panel": 22
+    },
+    "ui/views/settings_tabs/ai_brain_tab.py": {
+      "C901|AIBrainTab": 53
+    },
+    "ui/views/settings_tabs/automation_tab.py": {
+      "C901|AutomationTab": 46,
+      "C901|NotificationsTab": 21
+    },
+    "ui/views/settings_tabs/data_source_tab.py": {
+      "C901|DataSourceTab": 95
+    },
+    "ui/views/settings_tabs/database_tab.py": {
+      "C901|DatabaseTab": 20
+    },
+    "ui/views/settings_tabs/mcp_services_tab.py": {
+      "C901|MCPServicesTab": 61
+    },
+    "ui/views/settings_tabs/skills_tab.py": {
+      "C901|SkillsTab": 34
+    },
+    "ui/views/settings_tabs/system_tab.py": {
+      "C901|SystemTab": 118
+    },
+    "ui/views/settings_tabs/tier_api_panel.py": {
+      "C901|TierApiPanel": 27
+    },
+    "ui/views/task_center_view.py": {
+      "C901|TaskCenterView": 20
+    },
+    "ui/views/watchlist_view.py": {
+      "C901|WatchlistView": 69
+    },
+    "utils/config/llm.py": {
+      "C901|save_llm_config": 22
+    },
+    "utils/config/secrets.py": {
+      "C901|save_provider_credential": 23
+    },
+    "utils/config/storage.py": {
+      "C901|compare_and_save_model_management": 19,
+      "C901|ensure_defaults": 17
+    },
+    "utils/egress_ack.py": {
+      "C901|verify_egress_ack_permit": 16
+    },
+    "utils/error_classifier.py": {
+      "C901|classify_error": 82
+    },
+    "utils/scheduler_service.py": {
+      "C901|SchedulerService._run_daily_update": 23
+    },
+    "utils/shutdown.py": {
+      "C901|ShutdownCoordinator._run_cleanup_steps": 16
+    }
+  },
+  "history": [
+    {
+      "kind": "bootstrap",
+      "at": "2026-12-15T00:00:00Z"
+    }
+  ]
+}
