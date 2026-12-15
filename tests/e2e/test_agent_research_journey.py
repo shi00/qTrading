@@ -41,7 +41,8 @@ async def test_research_panel_opens_and_states_runtime_availability(research_pag
     )
 
     if available:
-        await research_page.expect_text(I18n.get("agent_research_sessions"), timeout_ms=TIMEOUTS.TITLE)
+        # 会话区明示：有会话时渲染会话下拉标签，无会话时渲染「暂无可观察的研究会话」。
+        await panel.expect_session_area_state(timeout_ms=TIMEOUTS.TITLE)
     else:
         reason = I18n.get("agent_research_not_wired") if not_wired else I18n.get("agent_research_not_ready")
         await research_page.expect_text(reason, timeout_ms=TIMEOUTS.TITLE)
