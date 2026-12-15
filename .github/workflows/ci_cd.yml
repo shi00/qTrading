@@ -180,6 +180,29 @@ jobs:
     steps:
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          # 改名继承（check_redlines.py / scan_weak_assertions.py 的 -M50%）需要
+          # baseline_commit 起的完整历史；浅克隆会让 git diff 改名检测 fail-closed 误报。
+          fetch-depth: 0
+
+      # 可信改名基准：PR / merge_group 取 merge-base(origin/$BASE_REF, HEAD)，push 取
+      # 事件前的 before SHA（非全 0）。写入 $GITHUB_ENV 供 pre-commit 内的
+      # check_redlines.py 与弱断言扫描步骤读取（避免把已 git mv 的存量判为新增）。
+      - name: Compute RATCHET_GIT_BASE for rename inheritance
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || 'main' }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [ "$EVENT_NAME" = "pull_request" ] || [ "$EVENT_NAME" = "merge_group" ]; then
+            BASE_REF="${RAW_BASE_REF#refs/heads/}"
+            git fetch --no-tags origin "$BASE_REF"
+            echo "RATCHET_GIT_BASE=$(git merge-base "origin/$BASE_REF" HEAD)" >> "$GITHUB_ENV"
+          elif [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$ZERO_SHA" ]; then
+            echo "RATCHET_GIT_BASE=$BEFORE_SHA" >> "$GITHUB_ENV"
+          fi
 
       # 复用共享 composite（P2-4）：Python 版本 / requirements / uv 缓存键与抽取前逐字等价。
       - name: Setup Python + dependencies
@@ -235,16 +258,16 @@ jobs:
         run: pyright
 
       - name: Scan weak assertions (incremental gate)
-        # 默认 checkout 为浅克隆（fetch-depth: 1），本地没有 origin/main；不显式 fetch 会让
-        # check_baseline_shrink 拿不到比较基准而跳过收缩检查（fail-open）。这里补齐基准并
-        # 以 --require-baseline-ref 强制 fail-closed（基准/基线/测试文件异常一律 exit 2）。
+        # origin/main 基准用于 baseline 数量收缩检查；RATCHET_GIT_BASE（上一步写入
+        # $GITHUB_ENV）用于 -M50% 改名继承（gated 到 PR / push 事件）。
         run: |
-          git fetch --no-tags --depth=1 origin +refs/heads/main:refs/remotes/origin/main
-          python scripts/scan_weak_assertions.py \
-            --path tests/ \
-            --base tests/weak_assertion_baseline.json \
-            --baseline-ref origin/main \
-            --require-baseline-ref
+          set -euo pipefail
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if [ -n "${RATCHET_GIT_BASE:-}" ]; then
+            python scripts/scan_weak_assertions.py --path tests/ --base tests/weak_assertion_baseline.json --baseline-ref origin/main --require-baseline-ref --git-base "$RATCHET_GIT_BASE"
+          else
+            python scripts/scan_weak_assertions.py --path tests/ --base tests/weak_assertion_baseline.json --baseline-ref origin/main --require-baseline-ref
+          fi
 
       # SBOM 单点生成（P1-2）：SBOM 描述的是同一棵 checkout 树，与单测分片无关。此前该步骤位于
       # 4 分片 matrix job ci-checks 内，每个分片各跑一次 anchore/sbom-action（其默认
@@ -944,7 +967,7 @@ jobs:
     name: Coverage Ratchet Guard
     if: github.event_name != 'push' || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     permissions:
       contents: read
 
@@ -960,18 +983,34 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: Guard coverage ratchet baseline
+      # 圈复杂度棘轮复用锁定版 Ruff 的 C901（pyproject 中的 ruff 固定版本来源于
+      # requirements-dev.txt）；fail-closed 安装：PIN 为空或安装失败即 job 失败。
+      - name: Cache pip (ruff)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: pip-ruff-${{ runner.os }}-${{ hashFiles('requirements-dev.txt') }}
+
+      - name: Install pinned ruff (C901)
+        run: |
+          set -euo pipefail
+          PIN="$(grep -E '^ruff==' requirements-dev.txt | head -n1)"
+          test -n "$PIN"
+          python -m pip install --disable-pip-version-check --retries 3 "$PIN"
+
+      - name: Guard ratchet baselines
         env:
           EVENT_NAME: ${{ github.event_name }}
           BEFORE_SHA: ${{ github.event.before }}
+          RAW_BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || 'main' }}
         run: |
           set -euo pipefail
+          BASE_REF="${RAW_BASE_REF#refs/heads/}"
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          mkdir -p ratchet-static-snapshots
           case "$EVENT_NAME" in
             pull_request|merge_group)
               # D6 双基准：同时对比 merge-base 与 origin/main tip，防陈旧分支把基线改低。
-              BASE_REF="${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}"
-              BASE_REF="${BASE_REF#refs/heads/}"
-              BASE_REF="${BASE_REF:-main}"
               git fetch --no-tags origin main
               # --main-tip 解析 origin/$BASE_REF：base 可能不是 main（发布分支 PR），必须显式取回。
               if [ "$BASE_REF" != "main" ]; then
@@ -986,26 +1025,80 @@ jobs:
               # Rust sidecar 逐 .rs 文件棘轮同样常驻：只改 rust-coverage-baseline.json 的 PR 不会
               # 触发 sidecar.yml（非其 paths），必须在此独立校验单调性与新鲜度。
               python scripts/check_rust_coverage_ratchet.py --guard --base "$BASE" --main-tip "origin/main"
+              # 红线存量冻结（R20/R21/R24/R4_sql）与两类独立基线：只改 baselines 的非代码 PR
+              # 不触发 ci-checks-static 的 pre-commit，必须在此常驻拦截回退。
+              python scripts/check_redlines.py --guard --base "$BASE" --main-tip "origin/main"
+              python scripts/check_redlines.py --kind suppression --guard --base "$BASE" --main-tip "origin/main"
+              python scripts/check_redlines.py --kind complexity --advisory --guard --base "$BASE" --main-tip "origin/main"
+              python scripts/scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json --baseline-ref "$BASE" --main-tip "origin/main" --require-baseline-ref
+              python scripts/ratchet_common.py --i18n-guard --base "$BASE" --main-tip "origin/main"
+              # 常驻全量静态实测（覆盖仅改基线的非代码 PR：堵死盲删仍存在冻结条目后把 main 弄红）。
+              RATCHET_GIT_BASE="$BASE" python scripts/check_redlines.py
+              RATCHET_GIT_BASE="$BASE" python scripts/check_redlines.py --kind suppression --check --dump-snapshot ratchet-static-snapshots/suppressions.json --source-sha "${{ github.sha }}"
+              RATCHET_GIT_BASE="$BASE" python scripts/check_redlines.py --kind complexity --advisory --check --dump-snapshot ratchet-static-snapshots/complexity.json --source-sha "${{ github.sha }}"
+              python scripts/ratchet_common.py --i18n-check --dump-snapshot ratchet-static-snapshots/i18n_dead_keys.json --source-sha "${{ github.sha }}"
               ;;
             push)
-              # push main 对比事件前的 main；新建分支为全 0 SHA，guard 按 bootstrap 放行。
-              python scripts/check_coverage_ratchet.py --guard --base "$BEFORE_SHA"
-              python scripts/check_per_file_coverage.py --guard --base "$BEFORE_SHA"
-              python scripts/check_rust_coverage_ratchet.py --guard --base "$BEFORE_SHA"
+              if [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "$ZERO_SHA" ]; then
+                # push main 对比事件前的 main；新建分支为全 0 SHA，guard 按 bootstrap 放行。
+                python scripts/check_coverage_ratchet.py --guard --base "$BEFORE_SHA"
+                python scripts/check_per_file_coverage.py --guard --base "$BEFORE_SHA"
+                python scripts/check_rust_coverage_ratchet.py --guard --base "$BEFORE_SHA"
+                python scripts/check_redlines.py --guard --base "$BEFORE_SHA"
+                python scripts/check_redlines.py --kind suppression --guard --base "$BEFORE_SHA"
+                python scripts/check_redlines.py --kind complexity --advisory --guard --base "$BEFORE_SHA"
+                python scripts/scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json --baseline-ref "$BEFORE_SHA" --require-baseline-ref
+                python scripts/ratchet_common.py --i18n-guard --base "$BEFORE_SHA"
+              else
+                # 新建分支 / 全 0 SHA：仅做 schema 与自洽校验（不把全 0 SHA 传给 --require-baseline-ref）。
+                python scripts/check_coverage_ratchet.py --guard
+                python scripts/check_per_file_coverage.py --guard --base "$ZERO_SHA"
+                python scripts/check_rust_coverage_ratchet.py --guard --base "$ZERO_SHA"
+                python scripts/check_redlines.py --guard
+                python scripts/check_redlines.py --kind suppression --guard
+                python scripts/check_redlines.py --kind complexity --advisory --guard
+                python scripts/scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json
+                python scripts/ratchet_common.py --i18n-guard
+              fi
+              # main 上同 job 产出全部 5 份静态快照（零跨 job 不可见问题，供写回 job 直接消费）。
+              python scripts/check_redlines.py --dump-snapshot ratchet-static-snapshots/redlines.json --source-sha "${{ github.sha }}"
+              python scripts/check_redlines.py --kind suppression --check --dump-snapshot ratchet-static-snapshots/suppressions.json --source-sha "${{ github.sha }}"
+              python scripts/check_redlines.py --kind complexity --advisory --check --dump-snapshot ratchet-static-snapshots/complexity.json --source-sha "${{ github.sha }}"
+              python scripts/scan_weak_assertions.py --path tests/ --dump-snapshot ratchet-static-snapshots/weak_assertions.json --source-sha "${{ github.sha }}"
+              python scripts/ratchet_common.py --i18n-check --dump-snapshot ratchet-static-snapshots/i18n_dead_keys.json --source-sha "${{ github.sha }}"
               ;;
             *)
-              # schedule / workflow_dispatch：无对比基准，只校验 schema 与自洽性。
+              # schedule / workflow_dispatch：无对比基准，仅校验 schema 与自洽性。
               python scripts/check_coverage_ratchet.py --guard
-              python scripts/check_per_file_coverage.py --guard --base "0000000000000000000000000000000000000000"
-              python scripts/check_rust_coverage_ratchet.py --guard --base "0000000000000000000000000000000000000000"
+              python scripts/check_per_file_coverage.py --guard --base "$ZERO_SHA"
+              python scripts/check_rust_coverage_ratchet.py --guard --base "$ZERO_SHA"
+              python scripts/check_redlines.py --guard
+              python scripts/check_redlines.py --kind suppression --guard
+              python scripts/check_redlines.py --kind complexity --advisory --guard
+              python scripts/scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json
+              python scripts/ratchet_common.py --i18n-guard
+              python scripts/check_redlines.py --dump-snapshot ratchet-static-snapshots/redlines.json --source-sha "${{ github.sha }}"
+              python scripts/check_redlines.py --kind suppression --check --dump-snapshot ratchet-static-snapshots/suppressions.json --source-sha "${{ github.sha }}"
+              python scripts/check_redlines.py --kind complexity --advisory --check --dump-snapshot ratchet-static-snapshots/complexity.json --source-sha "${{ github.sha }}"
+              python scripts/scan_weak_assertions.py --path tests/ --dump-snapshot ratchet-static-snapshots/weak_assertions.json --source-sha "${{ github.sha }}"
+              python scripts/ratchet_common.py --i18n-check --dump-snapshot ratchet-static-snapshots/i18n_dead_keys.json --source-sha "${{ github.sha }}"
               ;;
           esac
+
+      - name: Upload static ratchet snapshots
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6.0.0
+        with:
+          name: ratchet-static-snapshots
+          path: ratchet-static-snapshots/
+          retention-days: 7
+          if-no-files-found: error
 
   # 覆盖率棘轮写回：main 上的实测值高于当前水位时，自动开/更新固定分支 PR 抬升基线。
   # 不进 ci-gate.needs（写回失败由主 CI 的评测 job 之外的人工评审兜底，且不阻塞合并）。
   coverage-ratchet-update:
     name: Update coverage ratchet baseline
-    needs: [ci-coverage]
+    needs: [coverage-ratchet-guard, ci-coverage]
     # main-only：PR / fork / 其他 ref 的 dispatch 一律不写回（避免把未合并结果带入 main）。
     if: github.actor != 'dependabot[bot]' && (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -1048,7 +1141,17 @@ jobs:
           name: coverage-report-Linux-3.14
           path: coverage-report
 
+      - name: Download static ratchet snapshots
+        # schedule / workflow_dispatch 的 guard job 不产出快照；缺失时 Step A 以
+        # fresh=false 安全退出 0（不写陈旧水位），故此处不阻断 job。
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: ratchet-static-snapshots
+          path: ratchet-static-snapshots
+
       - name: Update baseline from measured coverage
+        id: update_root
         env:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
@@ -1068,7 +1171,27 @@ jobs:
           git fetch --no-tags origin main
           MAIN_SHA="$(git rev-parse origin/main)"
           MAIN_PY_TREE="$(python scripts/ratchet_common.py --print-tree-sha origin/main --domain python)"
-          for baseline in coverage-baseline.json coverage-file-floors.json; do
+          echo "main_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+          echo "main_py_tree=$MAIN_PY_TREE" >> "$GITHUB_OUTPUT"
+          # 统一按 source_tree_sha + pyproject_sha256 校验新鲜度：main 只合并纯文档 PR 时指纹
+          # 不变，不会误拒有效工件；业务代码 / 测试 / 扫描脚本变动导致失配时安全退出 0。
+          PYPROJECT_SHA="$(python -c "import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('pyproject.toml').read_bytes()).hexdigest())")"
+          fresh=true
+          require_fresh() {
+            python -c "import json,sys;d=json.load(open(sys.argv[1],encoding='utf-8'));sys.exit(0 if d.get('source_tree_sha')==sys.argv[2] and d.get('pyproject_sha256')==sys.argv[3] else 1)" "$1" "$MAIN_PY_TREE" "$PYPROJECT_SHA" || fresh=false
+          }
+          require_fresh "$META"
+          for name in redlines suppressions complexity weak_assertions i18n_dead_keys; do
+            require_fresh "ratchet-static-snapshots/$name.json"
+          done
+          echo "fresh=$fresh" >> "$GITHUB_OUTPUT"
+          if [ "$fresh" != "true" ]; then
+            echo "::warning::实测工件 / 静态快照与 origin/main 源码树指纹不一致，安全跳过写回"
+            echo "should_root_pr=false" >> "$GITHUB_OUTPUT"
+            echo "should_tests_pr=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          for baseline in coverage-baseline.json coverage-file-floors.json redlines-baseline.json suppressions-baseline.json complexity-baseline.json; do
             if git cat-file -e "origin/main:$baseline" 2>/dev/null; then
               git show "origin/main:$baseline" > "$baseline"
             fi
@@ -1091,6 +1214,143 @@ jobs:
             --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_PY_TREE" \
             --run-url "$RUN_URL"
+          # 静态基线写回：零重扫（消费 guard job 产出的快照），无需在写回 job 安装 Ruff。
+          python scripts/check_redlines.py --prune-baseline \
+            --snapshot ratchet-static-snapshots/redlines.json \
+            --expected-sha "$MAIN_SHA" \
+            --expected-tree-sha "$MAIN_PY_TREE"
+          python scripts/check_redlines.py --kind suppression --write \
+            --snapshot ratchet-static-snapshots/suppressions.json \
+            --expected-sha "$MAIN_SHA" \
+            --expected-tree-sha "$MAIN_PY_TREE"
+          python scripts/check_redlines.py --kind complexity --write \
+            --snapshot ratchet-static-snapshots/complexity.json \
+            --expected-sha "$MAIN_SHA" \
+            --expected-tree-sha "$MAIN_PY_TREE"
+          if git diff --quiet -- coverage-baseline.json coverage-file-floors.json redlines-baseline.json suppressions-baseline.json complexity-baseline.json; then
+            echo "should_root_pr=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_root_pr=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Shrink test baselines
+        id: update_tests
+        # 与根目录基线 PR 严格隔离：先重置工作区，只保留 tests/ 下 2 份测试基线改动。
+        if: steps.update_root.outputs.fresh == 'true'
+        env:
+          MAIN_SHA: ${{ steps.update_root.outputs.main_sha }}
+          MAIN_PY_TREE: ${{ steps.update_root.outputs.main_py_tree }}
+        run: |
+          set -euo pipefail
+          git checkout -- .
+          python scripts/scan_weak_assertions.py --shrink-baseline \
+            --base tests/weak_assertion_baseline.json \
+            --snapshot ratchet-static-snapshots/weak_assertions.json \
+            --expected-sha "$MAIN_SHA" \
+            --expected-tree-sha "$MAIN_PY_TREE"
+          python scripts/ratchet_common.py --i18n-shrink \
+            --baseline tests/i18n_dead_keys_baseline.json \
+            --snapshot ratchet-static-snapshots/i18n_dead_keys.json \
+            --expected-sha "$MAIN_SHA" \
+            --expected-tree-sha "$MAIN_PY_TREE"
+          if git diff --quiet -- tests/weak_assertion_baseline.json tests/i18n_dead_keys_baseline.json; then
+            echo "should_tests_pr=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_tests_pr=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create PR for test baselines shrink
+        # 测试基线命中 CODE_PATTERNS（tests/**），必须走独立固定分支 PR，避免自触发重测。
+        if: steps.update_tests.outputs.should_tests_pr == 'true'
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8.1.3
+        with:
+          token: ${{ secrets.PAT_FOR_CI }}
+          base: main
+          branch: chore/test-baselines-shrink
+          title: "chore: shrink test quality baselines"
+          body: |
+            Auto-generated by CI (`coverage-ratchet-update` on main) from the static ratchet snapshots.
+            Only the two test-side baselines are updated; review the shrink counts before merging.
+
+            ## 🎯 PR 概述
+            按 main 最新实测快照收缩 `tests/weak_assertion_baseline.json`（弱断言配额）与
+            `tests/i18n_dead_keys_baseline.json`（i18n 死键）。只减不增：已修复的弱断言 /
+            重新被引用的死键自动回收，配额取单调 min。
+
+            ## 🔗 关联工单/Issue
+            N/A：由 CI 自动生成，数据来源为 `coverage-ratchet-guard` 产出的
+            `ratchet-static-snapshots/weak_assertions.json` 与 `i18n_dead_keys.json`。
+
+            ## 📌 修改类型（删除无关项）
+            - [ ] feat：新增业务功能
+            - [ ] fix：线上/测试Bug修复（P0/P1/P2分级标注）
+            - [ ] refactor：代码重构、架构调整、逻辑优化（无功能变更）
+            - [ ] docs：README/CONTRIBUTING/CLAUDE/SECURITY/CHANGELOG文档更新
+            - [ ] test：单元/集成/E2E测试新增、修复、优化
+            - [ ] perf：性能、并发、数据库查询优化
+            - [x] ci：GitHub Actions、pre-commit、流水线调整
+            - [ ] db：数据表迁移、字段/索引、约束变更（需附 alembic 脚本；PR 标题按 Conventional Commits 写 `feat(db): ...`）
+            - [ ] chore：依赖升级、配置调整、清理死代码
+
+            ## 📝 详细变更清单
+            - CI/配置：`tests/weak_assertion_baseline.json` 弱断言配额单调收缩（`baseline_count` / `total` 同步）
+            - CI/配置：`tests/i18n_dead_keys_baseline.json` 死键清单回收（`count` 与 `keys` 同步）
+            - 产品代码 / 数据库 / 文档：无
+
+            ## 🧪 测试覆盖（按适用范围勾选，不要求全部勾选）
+            ### 自动化测试
+            - [ ] 单元测试：N/A：仅更新测试侧基线数据文件，无业务代码变更
+            - [ ] 集成测试：N/A：同上
+            - [ ] E2E（`tests/e2e/`，Flet + pytest；本地可用 `run_e2e_local.py`）：N/A：同上
+            - [ ] 静态检查：未执行：由本 PR 触发的 `lint-fast` 验证
+            - [ ] CI 流水线（`CI Gate` 与 `Docs Consistency Check` 是 main 的 required check）：未执行：由本 PR 自身的 CI run 验证，不预设结论
+
+            ### 手动验证
+            - [ ] 本地完整启动项目验证正向流程：N/A：无产品代码变更
+            - [ ] 边界场景、异常分支、并发场景验证：N/A：无产品代码变更
+            - [ ] 数据库迁移回滚验证（如有 DDL 变更；CI「Verify Alembic Migrations」已含 downgrade base → upgrade head）：N/A：无 DDL 变更
+            - [ ] UI 变更附前后截图/GIF（无 UI 变更写「N/A：<原因>」）：N/A：无 UI 变更
+
+            ## ⚠️ 风险与兼容说明
+            1. 是否存在**破坏性变更**（旧接口/旧数据不兼容）：否，仅收缩测试基线数据。
+            2. 是否需要上线前执行数据库迁移脚本：否。
+            3. 是否影响定时调度、后台异步任务、自托管Runner：不影响。
+            4. 安全相关变更：密钥/加密/输入校验/LLM权限调整说明：无。
+
+            ## 📖 文档同步校验（适配文档检视规范）
+            - [ ] README.md 同步更新功能/URL/配置/版本：N/A：无功能/配置变更
+            - [ ] CLAUDE.md 架构、单例、策略规范同步对齐：N/A：无架构变更
+            - [ ] CONTRIBUTING.md 流程、安装命令、测试步骤同步：N/A：无流程变更
+            - [ ] SECURITY.md 安全策略、依赖CVE更新：N/A：无安全策略变更
+            - [ ] docs/flet/ 子文档按 [docs/flet/README.md](../docs/flet/README.md) 任务路由同步：N/A：无 Flet 变更
+            - [ ] CHANGELOG.md 由 release-please 自动生成，无手动修改：N/A：由 release-please 生成
+
+            ## ✅ 提交前自检清单（强制全部核对）
+            - [ ] 代码符合 [CLAUDE.md 架构红线 R1-R24](../CLAUDE.md#31--绝对禁止)、分层规范、单例约束：N/A：仅基线数据文件
+            - [ ] 跨多文件/新特性/重构已在独立 worktree 隔离开发（R18）：N/A：CI 自动生成
+            - [ ] 敏感信息（R9/R10）：无硬编码密钥、数据库密码、Token、隐私信息：N/A：无代码变更
+            - [ ] 无废弃死代码、注释掉的临时调试代码：N/A：无代码变更
+            - [ ] 所有新增分支、边界逻辑配套对应测试用例：N/A：无新增分支逻辑
+            - [ ] 国际化文案统一使用 I18n，无中文硬编码：N/A：无 UI 文案
+            - [ ] 并发逻辑的 asyncio 原语经 `get_loop_local()` 管理（R11）：N/A：无并发逻辑变更
+            - [ ] 数据库新增字段补充索引、非空、默认约束：N/A：无数据库变更
+            - [ ] 已确认避免重复造轮子，优先复用了工程已有代码及成熟开源库：N/A：无代码变更
+            - [ ] 本次修改引入的新问题已全部自查修复：未执行：PR 由 CI 自动生成，依赖人工评审
+            - [ ] Ruff lint + format 已通过（`ruff check .` + `ruff format --check .`）：未执行：由本 PR 的 `lint-fast` 验证
+            - [ ] Pyright 类型检查已通过（`pyright`）：未执行：由本 PR 的 CI 验证
+            - [ ] `pre-commit run --all-files` 已通过：未执行：由本 PR 的 CI 验证
+            - [ ] 测试断言避免弱断言：N/A：仅收缩配额，不改测试代码
+            - [ ] 所有 `# type: ignore` 均带 `[error-code]` 注释（R3 红线）：N/A：无代码变更
+            - [ ] 所有 `# NOTE(lazy):` 标记含三要素：N/A：无代码变更
+            - [ ] 发布提醒：N/A：未推进声明版本
+
+            ## 👀 评审重点提示
+            核对收缩后的配额是否与快照一致（`baseline_count` / `total` 与 `count` / `keys` 同步下降），
+            以及 diff 只包含上述 2 份测试基线文件。
+          commit-message: "chore: shrink test quality baselines"
+          delete-branch: true
+          add-paths: "tests/weak_assertion_baseline.json,tests/i18n_dead_keys_baseline.json"
+          labels: auto
 
       - name: Create PR for coverage ratchet baseline
         uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1  # v8.1.3
@@ -1107,7 +1367,9 @@ jobs:
             把 `coverage-baseline.json` 的整体覆盖率水位抬升到本次 main 实测值减去噪声余量，
             并同步抬升/回收 `coverage-file-floors.json` 的逐文件双段水位（`floors` 过渡清单与
             `watermarks` 高水位），落实「覆盖率阈值单向棘轮」：门槛只升不降
-            （`overall_bp` 与 `watermark_bp` 同写）。
+            （`overall_bp` 与 `watermark_bp` 同写）。同时按静态快照收缩/回填根目录三份静态
+            基线：`redlines-baseline.json`（红线冻结）、`suppressions-baseline.json`（高危压制）、
+            `complexity-baseline.json`（圈复杂度，advisory）。
 
             ## 🔗 关联工单/Issue
             N/A：由 CI 自动生成，无关联工单；数据来源为 `ci-coverage` 合并后的实测覆盖率。
@@ -1126,6 +1388,7 @@ jobs:
             ## 📝 详细变更清单
             - CI/配置：`coverage-baseline.json` 的 `overall_bp` / `watermark_bp` 同步抬升，`history` 追加 `raise` 条目，`last_observed` 记录本次实测与分母，并写入实测源码树指纹 `source_tree_sha`
             - CI/配置：`coverage-file-floors.json` 的逐文件双段水位（`floors` 过渡清单 / `watermarks` 高水位）抬升与达标回收
+            - CI/配置：`redlines-baseline.json` / `suppressions-baseline.json` / `complexity-baseline.json` 按 main 实测快照单调收缩（只在有变化时修改）
             - 产品代码 / 测试 / 数据库 / 文档：无
 
             ## 🧪 测试覆盖（按适用范围勾选，不要求全部勾选）
@@ -1180,8 +1443,8 @@ jobs:
             （下调必须走人工 `lower` 条目，不由本 job 产生）。本 PR 不包含业务代码。
           commit-message: "chore: raise coverage ratchet baseline"
           delete-branch: true
-          # 只允许提交两份非代码类覆盖率基线：避免将来下载路径变化时把未跟踪的工件带进 bot PR。
-          add-paths: "coverage-baseline.json,coverage-file-floors.json"
+          # 只允许提交非代码类质量基线：避免将来下载路径变化时把未跟踪的工件带进 bot PR。
+          add-paths: "coverage-baseline.json,coverage-file-floors.json,redlines-baseline.json,suppressions-baseline.json,complexity-baseline.json"
           labels: auto
 
   e2e-tests-windows:

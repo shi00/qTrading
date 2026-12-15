@@ -271,6 +271,7 @@ python main.py
 | `data/` DAO/模型 | ruff + pyright + `tests/unit/` + `tests/integration/`（需 DB）+ 若涉 schema 则 `alembic check` |
 | `strategies/` | ruff + pyright + `tests/unit/` 对应策略用例 |
 | 依赖变更 | 编辑 `pyproject.toml` → pre-commit 自动同步 `requirements*.txt`（依赖审计由 CI Security Audit 步骤执行） |
+| 质量基线（`coverage-*.json` / `rust-coverage-baseline.json` / `redlines-baseline.json` / `suppressions-baseline.json` / `complexity-baseline.json` / `tests/*_baseline.json`） | `python scripts/check_*_ratchet.py --guard ...` 或 `check_redlines.py --guard` / `--kind suppression --check` / `ratchet_common.py --i18n-check`；同时运行对应单测（`tests/unit/test_*ratchet*.py` / `test_redline_checks.py` / `test_i18n_keys_completeness.py` / `test_coverage_report_workflow.py` / `test_ci_meta_contract.py`）。**基线只允许收缩**：扩增须 `--allow-growth --reason` 并在 PR 中说明，经 CODEOWNERS 审批；自动写回由 CI 双 PR 完成，勿手改阈值 |
 
 ## 代码风格基础
 

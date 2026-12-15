@@ -57,7 +57,7 @@ GATE_DOWNSTREAM_STEPS = (
 )
 
 GUARD_JOB = "coverage-ratchet-guard"
-GUARD_STEP = "Guard coverage ratchet baseline"
+GUARD_STEP = "Guard ratchet baselines"
 UPDATE_JOB = "coverage-ratchet-update"
 UPDATE_STEP = "Update baseline from measured coverage"
 RATCHET_ARTIFACT = "coverage-report-Linux-3.14"
@@ -460,7 +460,7 @@ def _assert_ci_gate_requires_ratchet(workflow: dict[str, Any]) -> None:
 def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     """写回 job：main-only、可写权限、PAT 非空、消费最终工件、固定分支与串行并发。"""
     job = workflow["jobs"][UPDATE_JOB]
-    assert job.get("needs") == [GATE_JOB], "写回必须依赖 ci-coverage（门禁失败则不写）"
+    assert job.get("needs") == [GUARD_JOB, GATE_JOB], "写回必须同时依赖常驻守卫与 ci-coverage（任一失败则不写）"
     condition = job.get("if")
     assert isinstance(condition, str)
     assert "refs/heads/main" in condition, f"写回必须限定 refs/heads/main，实际: {condition}"
@@ -483,6 +483,10 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     assert download.get("with", {}).get("name") == RATCHET_ARTIFACT
     assert download.get("with", {}).get("path") == "coverage-report"
 
+    snapshots = _step(job["steps"], "Download static ratchet snapshots")
+    assert snapshots.get("with", {}).get("name") == "ratchet-static-snapshots"
+    assert snapshots.get("with", {}).get("path") == "ratchet-static-snapshots"
+
     step = _step(job["steps"], UPDATE_STEP)
     run = step["run"]
     assert "coverage-report/coverage.json" in run
@@ -493,19 +497,34 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     assert "scripts/check_per_file_coverage.py --write-floors" in run, "逐文件双段水位必须接入自动写回"
     assert "--expected-sha" in run, "逐文件写回必须核验基线 commit"
     assert "for baseline in coverage-baseline.json coverage-file-floors.json" in run, (
-        "写前必须同时对齐 origin/main 的两份覆盖率基线"
+        "写前必须同时对齐 origin/main 的覆盖率基线"
     )
     assert 'git show "origin/main:$baseline"' in run, "写前必须对齐 origin/main 的有效水位"
+    assert "scripts/check_redlines.py --prune-baseline" in run, "红线冻结基线必须消费静态快照收缩"
+    assert "scripts/check_redlines.py --kind suppression --write" in run
+    assert "scripts/check_redlines.py --kind complexity --write" in run
     assert step.get("continue-on-error") is None
+
+    tests_step = _step(job["steps"], "Shrink test baselines")
+    assert "git checkout -- ." in tests_step["run"], "测试基线 PR 前必须重置工作区（与根目录 PR 隔离）"
+    assert "scripts/scan_weak_assertions.py --shrink-baseline" in tests_step["run"]
+    assert "scripts/ratchet_common.py --i18n-shrink" in tests_step["run"]
 
     pr = _step(job["steps"], "Create PR for coverage ratchet baseline")
     assert pr.get("with", {}).get("token") == "${{ secrets.PAT_FOR_CI }}"
     assert pr.get("with", {}).get("base") == "main"
     assert pr.get("with", {}).get("branch") == "chore/coverage-ratchet"
-    assert pr.get("with", {}).get("add-paths") == "coverage-baseline.json,coverage-file-floors.json", (
-        "writer 必须限定只提交两份覆盖率基线文件"
-    )
+    assert pr.get("with", {}).get("add-paths") == (
+        "coverage-baseline.json,coverage-file-floors.json,redlines-baseline.json,"
+        "suppressions-baseline.json,complexity-baseline.json"
+    ), "writer 必须限定只提交 5 份根目录非代码基线"
     assert pr.get("with", {}).get("delete-branch") is True
+
+    tests_pr = _step(job["steps"], "Create PR for test baselines shrink")
+    assert tests_pr.get("with", {}).get("branch") == "chore/test-baselines-shrink"
+    assert tests_pr.get("with", {}).get("add-paths") == (
+        "tests/weak_assertion_baseline.json,tests/i18n_dead_keys_baseline.json"
+    ), "测试基线 writer 必须限定只提交 2 份测试侧基线"
 
 
 def test_gate_runs_ratchet_after_combine(workflow: dict[str, Any]) -> None:

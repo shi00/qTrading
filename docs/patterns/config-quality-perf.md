@@ -120,6 +120,33 @@
 > `tests/unit/test_check_per_file_coverage.py` + `tests/unit/test_coverage_file_floors_guard.py` +
 > `python scripts/check_docs_consistency.py`（若同改文档）。
 
+### 高危压制与圈复杂度棘轮（S3）
+
+- **`suppressions-baseline.json`**（仓库根，硬锁 0 新增）：冻结生产 7 目录 + `config.py`/`main.py` 的文件级
+  `# ruff: noqa` / `# flake8: noqa`、行尾生效 `# noqa`（排除 `# noqa: R4/R16/R20/...` 红线豁免与
+  `# noqa: weak-assertion`）、`pyproject.toml` 的 `[tool.ruff.lint.per-file-ignores]` 与
+  `[tool.importlinter.contracts].ignore_imports`、`tests/` 中无理由 `# type: ignore[code]`。
+  复合语句只取「语句头部签名」（`if cond: ...  # noqa` 的 body 改动不改变签名），签名不含行号，
+  以 `规则|路径|kind|detail` 指纹冻结。新增压制即阻断；行内合法豁免优先使用带理由的
+  `# noqa: <code> <理由>` / `# type: ignore[code]  # 理由`。
+- **`complexity-baseline.json`**（仓库根，先 `advisory`）：复用锁定版 Ruff
+  `ruff check --isolated --select C901 --config lint.mccabe.max-complexity=15`，AST 定位
+  `C901|<qualname>`（同类同名方法不冲突），只收录 >15 的函数；`--check` 拦截「新增超标函数」与
+  「已超标函数继续膨胀」，`mode: advisory` 时只告警。写回对允许值取单调 `min(旧, 实测)`，
+  观测 1–2 周后把 `mode` 改为 `enforce` 即完成切换（守卫与 `--check` 读同一字段）。
+- **常驻守卫**：两者与红线冻结、弱断言、i18n 死键一同在 `coverage-ratchet-guard` 的 PR /
+  merge_group / push main / dispatch 上执行；只改 JSON 基线的非代码 PR 不会触发
+  `ci-checks-static` 的 pre-commit，必须由常驻 job 兜底。自动收缩由 `coverage-ratchet-update`
+  消费 5 份静态快照完成（零重扫，写回 job 不安装 Ruff）。
+
+> 变更任一静态基线或 `--kind` / `--i18n-*` 行为时，最小验证为
+> `python scripts/check_redlines.py --guard --base origin/main` +
+> `python scripts/check_redlines.py --kind suppression --check` +
+> `python scripts/check_redlines.py --kind complexity --advisory --check` +
+> `python scripts/ratchet_common.py --i18n-check` +
+> `tests/unit/test_redline_checks.py` + `tests/unit/test_ratchet_common.py` +
+> `tests/unit/test_ci_meta_contract.py` + `tests/unit/test_coverage_report_workflow.py`。
+
 ---
 
 ## 完成判定（canonical 入口）

@@ -231,14 +231,48 @@ CI_CD_JOB_CONTRACTS: tuple[MetricGateJobContract, ...] = (
                 "python scripts/check_rust_coverage_ratchet.py --guard --base <rev>",
                 ("python", "scripts/check_rust_coverage_ratchet.py", "--guard", "--base"),
             ),
+            # 红线存量冻结（R20/R21/R24/R4_sql）：只改 redlines-baseline.json 的非代码 PR
+            # 不触发 pre-commit 与 ci-checks-static，必须在此常驻拦截回退。
+            GateCommand(
+                "python scripts/check_redlines.py --guard",
+                ("python", "scripts/check_redlines.py", "--guard"),
+            ),
+            # 高危压制（suppressions-baseline.json）与圈复杂度（complexity-baseline.json）
+            # 两类独立基线同样常驻：advisory 阶段复杂度只告警，但基线回退本身必须拦截。
+            GateCommand(
+                "python scripts/check_redlines.py --kind suppression --guard",
+                ("python", "scripts/check_redlines.py", "--kind", "suppression", "--guard"),
+            ),
+            GateCommand(
+                "python scripts/check_redlines.py --kind complexity",
+                ("python", "scripts/check_redlines.py", "--kind", "complexity"),
+            ),
+            # 弱断言与 i18n 死键的跨版本只减不增：基线文件属 tests/**，非代码 PR 不会触发
+            # ci-checks-static，必须在常驻 job 独立校验。
+            GateCommand(
+                "python scripts/scan_weak_assertions.py --guard",
+                ("python", "scripts/scan_weak_assertions.py", "--guard"),
+            ),
+            GateCommand(
+                "python scripts/ratchet_common.py --i18n-guard",
+                ("python", "scripts/ratchet_common.py", "--i18n-guard"),
+            ),
         ),
         required_files=(
             "scripts/check_coverage_ratchet.py",
             "scripts/check_per_file_coverage.py",
             "scripts/check_rust_coverage_ratchet.py",
+            "scripts/check_redlines.py",
+            "scripts/scan_weak_assertions.py",
+            "scripts/ratchet_common.py",
             "coverage-baseline.json",
             "coverage-file-floors.json",
             "rust-coverage-baseline.json",
+            "redlines-baseline.json",
+            "suppressions-baseline.json",
+            "complexity-baseline.json",
+            "tests/weak_assertion_baseline.json",
+            "tests/i18n_dead_keys_baseline.json",
         ),
     ),
     MetricGateJobContract(

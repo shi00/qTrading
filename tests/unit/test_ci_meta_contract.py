@@ -43,6 +43,13 @@ REQUIRED_FILES = (
     "coverage-file-floors.json",
     "scripts/check_rust_coverage_ratchet.py",
     "rust-coverage-baseline.json",
+    # 常驻 coverage-ratchet-guard 追加的静态棘轮（红线冻结 / 压制 / 复杂度 / 弱断言 / i18n）。
+    "scripts/check_redlines.py",
+    "scripts/ratchet_common.py",
+    "redlines-baseline.json",
+    "suppressions-baseline.json",
+    "complexity-baseline.json",
+    "tests/i18n_dead_keys_baseline.json",
     # 回测金标准快照门禁（M5-6）依赖的脚本与冻结 fixture。
     "scripts/upgrade_golden_snapshot.py",
     "tests/fixtures/upgrade_golden/inputs/manifest.json",

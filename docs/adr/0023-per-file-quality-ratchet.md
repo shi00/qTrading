@@ -49,6 +49,14 @@
 - 整体与逐文件写回解耦：整体未抬升而逐文件有实质变化时保持整体水位不变，只追加 `history[].kind=files_update`（含抬升 / 新增 / 回收 / 改名统计），`--guard` 对该形态放行；`git mv` 经 `RATCHET_GIT_BASE` 的 `-M50%` 映射继承，判定、守卫与写回共用同一映射。
 - `sidecar.yml` 同传 `rust-snapshot-meta.json`，写回前强校验 `source_tree_sha == compute_source_tree_sha("origin/main", "rust")`；`update-rust-coverage-ratchet` 支持 `push` 与 `workflow_dispatch`（手动兜底）。`ci_cd.yml` 常驻 `coverage-ratchet-guard` 同步执行 Rust 逐文件 `--guard`（只改基线的 PR 不触发 sidecar.yml）。
 
+### D6. 静态质量基线棘轮（红线 / 压制 / 复杂度 / 弱断言 / i18n）
+
+- `redlines-baseline.json` 原地 `v1 → v2`：顶层新增 `baseline_commit`（改名继承信任锚），新增 `rules.R4_sql`——原 f-string / 字符串拼接 SQL 的 17 条 WARNING 存量（16 f-string + 1 concat）以 `history[].kind = bootstrap_rule` 冻结，新增命中即阻断；`check_R4_fstring_sql()` 函数名与 `_run_checks()` 入口保持不变，内部改走 `RedlineHit` + `_frozen_rule_gate`。`check_redlines.py --guard [--base] [--main-tip]` 只减不增（扩增须新增 `grow` 审计条目，首次纳管规则须 `bootstrap_rule`），`--prune-baseline` 幂等且可消费静态快照（`--expected-sha` / `--expected-tree-sha` 新鲜度门）。
+- 新增 `suppressions-baseline.json`（高危压制硬锁 0 新增：ruff `per-file-ignores`、import-linter `ignore_imports`、文件级 `ruff/flake8: noqa`、行尾生效 `noqa`、`tests/` 无理由 `type: ignore`；红线 / 弱断言专用 `# noqa: R4/R16/R20/...` 与 `weak-assertion` 不计入；复合语句只取语句头部签名）与 `complexity-baseline.json`（复用锁定版 Ruff `C901` + AST 限定名去重，稀疏 `files[p]["C901|qualname"] = allowed`，`mode: advisory` 先观测 1–2 周后切 `enforce`）。
+- `scan_weak_assertions.py` / `check_staged_weak_assertions.py`：顶部 `utils.time_utils` 改为延迟导入（常驻守卫可纯标准库运行）；新增 `--guard`（不扫描、不写盘）、`--shrink-baseline --snapshot`（配额单调 min + 推进 `baseline_commit`）、`--dump-snapshot`、`-M50%` 改名继承（本地比较到 index，CI 用 `--git-base`/`RATCHET_GIT_BASE` 可信基准）。
+- `ratchet_common.py` 增加 i18n 死键三模式（`--i18n-check` / `--i18n-guard` / `--i18n-shrink`）与共用扫描函数 `collect_unreferenced_i18n_keys`；`test_i18n_keys_completeness.py` 删除硬编码 `_BASELINE_CEILING`，改为「相对 origin/main 前一版本只减不增」+ `tmp_path` 负向用例。
+- `coverage-ratchet-guard` 在 push main 时同 job 产出 5 份静态快照（`redlines` / `suppressions` / `complexity` / `weak_assertions` / `i18n_dead_keys`）并上传工件；`coverage-ratchet-update` Step A 统一以 `source_tree_sha` + `pyproject_sha256` 校验 6 份工件新鲜度后零重扫写回根目录 5 份基线（单独 PR），Step C 先 `git checkout -- .` 隔离再收缩 `tests/` 2 份基线（第二份 PR，避免命中 `CODE_PATTERNS` 自触发重测）。
+
 ## 后果（Consequences）
 
 - 正面：所有已达标文件的覆盖率成为单向棘轮，重构/改名/删文件不再能静默降低逐文件水位；陈旧自动 PR 无法在 Merge Queue 中合入；写回链路可审计（`history` + 指纹 + 运行链接）。
@@ -57,6 +65,6 @@
 
 ## 后续（Follow-ups）
 
-- 红线 `R4`（SQL f-string / 拼接）纳入 `redlines-baseline.json` 指纹冻结；`check_redlines.py --guard` 常驻。
-- 弱断言与 i18n 死键的常驻守卫、自动收缩写回与重命名继承。
-- 高危压制（`type: ignore` / `per-file-ignores`）与圈复杂度（Ruff `C901`）逐文件棘轮，先 advisory 后 enforce。
+- `complexity-baseline.json` 先以 `advisory` 观测 1–2 周，待噪声稳定后把 `mode` 切到 `enforce`（基线文件内的 `mode` 字段即为开关，守卫与 `--check` 读取同一字段）。
+- `suppressions-baseline.json` 中存量 383 条高危压制（尤其 `tests/` 无理由 `type: ignore` 与 import-linter `ignore_imports`）按季度里程碑分批清理，清理后由写回 job 自动收缩。
+- 弱断言与 i18n 死键的季度里程碑（`stages`）继续沿用既有降配额节奏；新指标不额外引入定时任务。

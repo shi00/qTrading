@@ -415,7 +415,30 @@ def _print_violations(prefix: str, violations: list[str]) -> int:
     return 1
 
 
-def run_i18n_check(baseline: Path) -> int:
+def _dump_i18n_snapshot(path: Path, keys: set[str], source_sha: str | None) -> None:
+    """落盘 i18n 死键静态快照（metric=i18n_dead_keys，供写回 job 零重扫收缩）。"""
+    try:
+        tree_sha = compute_source_tree_sha("HEAD", "python")
+    except RatchetError as exc:
+        raise RatchetError(f"计算 HEAD 源码树指纹失败: {exc}") from exc
+    sha = (source_sha or "").strip()
+    if not sha:
+        result = run_git("rev-parse", "HEAD")
+        sha = result.stdout.strip() if result.returncode == 0 else "0" * 40
+    pyproject = ROOT / "pyproject.toml"
+    document = {
+        "schema_version": 1,
+        "metric": I18N_SNAPSHOT_METRIC,
+        "source_sha": sha,
+        "source_tree_sha": tree_sha,
+        "pyproject_sha256": hashlib.sha256(pyproject.read_bytes()).hexdigest() if pyproject.is_file() else "",
+        "data": {"keys": sorted(keys)},
+    }
+    atomic_write_text(path, json.dumps(document, ensure_ascii=False, indent=2) + "\n")
+    print(f"静态快照已写入 {path}（metric={I18N_SNAPSHOT_METRIC}，{len(keys)} 个死键）")
+
+
+def run_i18n_check(baseline: Path, *, dump_snapshot: Path | None = None, source_sha: str | None = None) -> int:
     """实时实测：不得出现 baseline 外的新死键，总数只减不增。"""
     _, unreferenced = collect_unreferenced_i18n_keys()
     baseline_keys, baseline_count = load_i18n_baseline(baseline)
@@ -433,6 +456,8 @@ def run_i18n_check(baseline: Path) -> int:
         )
     if violations:
         return _print_violations("i18n 死键门禁未通过", violations)
+    if dump_snapshot is not None:
+        _dump_i18n_snapshot(dump_snapshot, unreferenced, source_sha)
     print(f"i18n: 通过（{len(unreferenced)} 个死键 / baseline {baseline_count}）")
     return 0
 
@@ -549,6 +574,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--snapshot", default=None, help="--i18n-shrink 消费的静态快照路径")
     parser.add_argument("--expected-sha", default=None, help="快照/收缩目标提交 SHA")
     parser.add_argument("--expected-tree-sha", default=None, help="快照/收缩目标源码树指纹")
+    parser.add_argument("--dump-snapshot", default=None, help="--i18n-check 通过后落盘静态快照路径")
+    parser.add_argument("--source-sha", default=None, help="快照的实测提交 SHA（默认 HEAD）")
     return parser
 
 
@@ -556,7 +583,11 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.i18n_check:
-            return run_i18n_check(Path(args.baseline))
+            return run_i18n_check(
+                Path(args.baseline),
+                dump_snapshot=Path(args.dump_snapshot) if args.dump_snapshot else None,
+                source_sha=args.source_sha,
+            )
         if args.i18n_guard:
             return run_i18n_guard(Path(args.baseline), args.base, args.main_tip)
         if args.i18n_shrink:
