@@ -39,7 +39,8 @@ def test_ai_mixin_uses_context_trade_date_first():
     assert normalized == "20240315"
 
 
-def test_ai_mixin_falls_back_to_latest_when_context_none():
+def test_normalize_trade_date_returns_none_when_context_missing():
+    """缺 ``trade_date`` 归一化结果必须是 ``None``（调用方据此跳过资金流，不得回退最新交易日）。"""
     from strategies.ai_mixin import AIStrategyMixin
 
     mixin = AIStrategyMixin.__new__(AIStrategyMixin)
@@ -102,7 +103,12 @@ async def test_capital_data_uses_context_trade_date(mock_i18n, mock_news, mock_a
 @patch("strategies.ai_mixin.AIService")
 @patch("strategies.ai_mixin.NewsFetcher")
 @patch("strategies.ai_mixin.I18n")
-async def test_capital_data_falls_back_to_latest(mock_i18n, mock_news, mock_ai):
+async def test_capital_data_not_backfilled_with_latest_trade_date(mock_i18n, mock_news, mock_ai):
+    """R24：缺 ``trade_date`` 时不得回退「最新交易日」取资金流。
+
+    历史行为是缺 ``trade_date`` 就用 ``get_latest_trade_date()`` 回填，回测中即前视偏差
+    且静默发生。现语义：不取最新交易日、四类资金流不预取、资金流段落不注入。
+    """
     from strategies.ai_mixin import AIStrategyMixin
 
     mock_ai_inst = MagicMock()
@@ -135,10 +141,10 @@ async def test_capital_data_falls_back_to_latest(mock_i18n, mock_news, mock_ai):
 
     await mixin.run_ai_analysis(candidates_df, context)
 
-    dp.get_latest_trade_date.assert_awaited_once()
-    cache.quote_dao.get_moneyflow.assert_awaited_once_with(trade_date="20240430")
-    cache.quote_dao.get_top_list.assert_awaited_once_with(trade_date="20240430")
-    cache.quote_dao.get_northbound.assert_awaited_once_with(trade_date="20240430")
+    dp.get_latest_trade_date.assert_not_awaited()
+    cache.quote_dao.get_moneyflow.assert_not_awaited()
+    cache.quote_dao.get_top_list.assert_not_awaited()
+    cache.quote_dao.get_northbound.assert_not_awaited()
 
 
 def test_normalize_trade_date_handles_various_types():
