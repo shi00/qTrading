@@ -538,7 +538,7 @@ def test_baseline_watermark_not_below_absolute_floor() -> None:
     )
 
 
-@pytest.mark.parametrize("path", ["coverage-baseline.json", ".pre-commit-config.yaml"])
+@pytest.mark.parametrize("path", ["coverage-baseline.json", "coverage-file-floors.json", ".pre-commit-config.yaml"])
 def test_quality_gate_files_are_code_owned(path: str) -> None:
     """自洽可伪造的基线 / 钩子配置必须登记 CODEOWNERS owner（机器守卫之外的唯一兜底）。"""
     entries: dict[str, list[str]] = {}

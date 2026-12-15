@@ -6,6 +6,8 @@
 - main: coverage.json 输入校验（fail-closed）与 0/1/2 退出码
 - 输入完整性: 全 0 语句 fail-closed；[tool.coverage.run].source 源码文件全覆盖核对
 - 放宽例外复核期: 必带有效期、逾期 fail-closed、临近到期提醒、僵尸登记回收
+- 存量单调水位过渡清单: 实测=下限通过 / 低于下限失败 / 已达阈值提示删条目 / 僵尸条目失败 /
+  配置缺失 fail-closed / 判定优先级（放宽例外 > 过渡清单 > 分层阈值）/ enforce_layered=true 回归
 """
 
 from __future__ import annotations
@@ -25,6 +27,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import check_per_file_coverage  # noqa: E402 - sys.path 注入后导入
 from check_per_file_coverage import (  # noqa: E402 - sys.path 注入后导入
     CoverageDataError,
+    Floors,
+    _bp_of,
     _report_layered,
     _validate_file_entry,
     iter_source_files,
@@ -60,8 +64,8 @@ class TestLoadConfig:
 
     def test_returns_enforce_layered_flag(self):
         _, _, enforce = load_config()
-        # 当前 NOTE(lazy) advisory 模式：enforce_layered = false
-        assert enforce is False
+        # 分层渐进棘轮已落地：enforce_layered = true（新文件立即适用分层阈值）
+        assert enforce is True
 
     def test_layered_thresholds_values(self):
         _, layered, _ = load_config()
@@ -315,6 +319,8 @@ def _run_main(
     enforce: bool = False,
     windows: dict[str, date] | None = None,
     source_scope: tuple[list[str], list[str]] = ([], []),
+    floors: dict[str, int] | None = None,
+    floors_missing: bool = False,
 ) -> int:
     """在临时目录写入 coverage.json、替换 ROOT/配置后调用 main()."""
     coverage_file = tmp_path / "coverage.json"
@@ -323,6 +329,14 @@ def _run_main(
     monkeypatch.setattr(check_per_file_coverage, "load_config", lambda: (80, layered or [], enforce))
     monkeypatch.setattr(check_per_file_coverage, "load_reevaluate_windows", lambda: dict(windows or {}))
     monkeypatch.setattr(check_per_file_coverage, "load_source_scope", lambda: source_scope)
+    if not floors_missing:
+        monkeypatch.setattr(
+            check_per_file_coverage,
+            "load_floors",
+            lambda path, default_threshold, layered_cfg, *, missing_ok=False: Floors(
+                floors=dict(floors or {}), history=()
+            ),
+        )
     monkeypatch.setattr(sys, "argv", ["check_per_file_coverage.py"] + (["--report"] if report else []))
     return check_per_file_coverage.main()
 
@@ -610,3 +624,145 @@ class TestMainLayered:
         out = capsys.readouterr().out
         assert "[ADVISORY]" in out
         assert "PASS" in out
+
+
+# ============================================================================
+# 存量单调水位过渡清单：--check 判定
+# ============================================================================
+
+
+class TestBpOf:
+    """_bp_of: 百分比 → 整数基点，向下取整（水位与实测走同一换算，保证相等边界可通过）."""
+
+    def test_floors_to_bp(self):
+        assert _bp_of(82.61) == 8261
+        assert _bp_of(80.0) == 8000
+        assert _bp_of(82.6086956521739) == 8260
+        assert _bp_of(0.0) == 0
+
+    def test_no_rounding_up(self):
+        """向下取整而非四舍五入：89.999% 不得被抬成 9000bp（否则等于提前收紧阈值）。"""
+        assert _bp_of(89.999) == 8999
+        assert _bp_of(99.999999) == 9999
+
+
+class TestMainFloors:
+    """过渡清单条目：实测 = 下限通过、实测 < 下限失败、已达阈值提示删条目、僵尸条目失败."""
+
+    LAYERED = [("services/", 90)]
+    FILE = "services/foo.py"
+
+    def _run(self, tmp_path, monkeypatch, *, pct: float, floors: dict[str, int], **kwargs) -> int:
+        payload = {"files": {self.FILE: _entry(pct)}}
+        return _run_main(
+            tmp_path,
+            monkeypatch,
+            payload=payload,
+            layered=self.LAYERED,
+            enforce=True,
+            floors=floors,
+            **kwargs,
+        )
+
+    def test_measured_equal_floor_passes(self, tmp_path, monkeypatch, capsys):
+        assert self._run(tmp_path, monkeypatch, pct=88.0, floors={self.FILE: 8800}) == 0
+        assert "PASS" in capsys.readouterr().out
+
+    def test_measured_below_floor_fails(self, tmp_path, monkeypatch, capsys):
+        assert self._run(tmp_path, monkeypatch, pct=87.99, floors={self.FILE: 8800}) == 1
+        out = capsys.readouterr().out
+        assert "below coverage-file-floors.json floor" in out
+        assert self.FILE in out
+
+    def test_measured_above_layered_threshold_passes_with_hint(self, tmp_path, monkeypatch, capsys):
+        assert self._run(tmp_path, monkeypatch, pct=90.5, floors={self.FILE: 8800}) == 0
+        out = capsys.readouterr().out
+        assert "PASS" in out
+        assert "请删除 coverage-file-floors.json 中该条目" in out
+
+    def test_new_file_below_layered_threshold_fails(self, tmp_path, monkeypatch, capsys):
+        """未登记的新文件立即适用分层阈值（无过渡期）。"""
+        payload = {"files": {"services/brand_new.py": _entry(85.0)}}
+        code = _run_main(tmp_path, monkeypatch, payload=payload, layered=self.LAYERED, enforce=True, floors={})
+        assert code == 1
+        assert "[ENFORCE]" in capsys.readouterr().out
+
+    def test_zombie_floor_entry_fails(self, tmp_path, monkeypatch, capsys):
+        """条目指向的文件不在覆盖率报告中（已删除/改名）必须阻断，防止永久豁免。"""
+        assert self._run(tmp_path, monkeypatch, pct=95.0, floors={"services/gone.py": 8500, self.FILE: 9000}) == 1
+        out = capsys.readouterr().out
+        assert "不在覆盖率报告中" in out
+        assert "services/gone.py" in out
+
+
+class TestMainFloorsConfigMissing:
+    """过渡清单缺失 = 配置不可信，必须 fail-closed（exit 2，不得当作空清单放行）."""
+
+    def test_missing_floors_file_returns_2(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"services/foo.py": _entry(95.0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, enforce=True, floors_missing=True) == 2
+        out = capsys.readouterr().out
+        assert "过渡清单不存在" in out
+        assert "PASS" not in out
+
+    def test_missing_floors_file_returns_2_in_report_mode(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"services/foo.py": _entry(95.0)}}
+        code = _run_main(tmp_path, monkeypatch, payload=payload, report=True, floors_missing=True)
+        assert code == 2
+        assert "ERROR" in capsys.readouterr().out
+
+
+class TestMainPriority:
+    """判定优先级：放宽例外 > 过渡清单 > 分层阈值."""
+
+    RELAXED = "services/agent_service/skill_workspace.py"
+    LAYERED = [("services/agent_service/skill_workspace.py", 70), ("services/", 90)]
+
+    def _windows(self) -> dict[str, date]:
+        return {self.RELAXED: _future_window()}
+
+    def test_relaxed_exception_wins_over_floor(self, tmp_path, monkeypatch, capsys):
+        """放宽例外是唯一门禁：即便清单里（异常地）有更高水位也不生效。"""
+        payload = {"files": {self.RELAXED: _entry(75.0)}}
+        code = _run_main(
+            tmp_path,
+            monkeypatch,
+            payload=payload,
+            layered=self.LAYERED,
+            enforce=True,
+            windows=self._windows(),
+            floors={self.RELAXED: 8500},
+        )
+        assert code == 0
+        assert "PASS" in capsys.readouterr().out
+
+    def test_floor_wins_over_layered_threshold(self, tmp_path, monkeypatch, capsys):
+        """存量条目：实测低于分层阈值但达到下限即通过（过渡期语义）。"""
+        payload = {"files": {"services/foo.py": _entry(86.0)}}
+        code = _run_main(
+            tmp_path,
+            monkeypatch,
+            payload=payload,
+            layered=[("services/", 90)],
+            enforce=True,
+            floors={"services/foo.py": 8500},
+        )
+        assert code == 0
+        assert "PASS" in capsys.readouterr().out
+
+
+class TestMainEnforceLayeredRegression:
+    """enforce_layered=true 回归：旧行为（advisory）下放行的文件现在被拦."""
+
+    LAYERED = [("services/", 90)]
+    PAYLOAD = {"files": {"services/foo.py": _entry(85.0)}}
+
+    def test_same_payload_blocked_when_enforced(self, tmp_path, monkeypatch, capsys):
+        code = _run_main(tmp_path, monkeypatch, payload=self.PAYLOAD, layered=self.LAYERED, enforce=True, floors={})
+        assert code == 1
+        assert "[ENFORCE]" in capsys.readouterr().out
+
+    def test_same_payload_passed_when_advisory(self, tmp_path, monkeypatch, capsys):
+        code = _run_main(tmp_path, monkeypatch, payload=self.PAYLOAD, layered=self.LAYERED, enforce=False, floors={})
+        assert code == 0
+        assert "[ADVISORY]" in capsys.readouterr().out
