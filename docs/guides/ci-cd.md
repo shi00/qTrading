@@ -146,7 +146,7 @@ GitHub Actions 双平台验证 (`.github/workflows/ci_cd.yml`)，PR/主干质量
 | `scripts/run_pip_audit.py` | 依赖安全审计（pip-audit + allowlist） | CI Security Audit | 阻断 |
 | `scripts/scan_weak_assertions.py` | CI 弱断言全量扫描 | CI weak assertions step | 阻断 |
 | `scripts/check_diff_coverage.py` | PR 变更行覆盖率（R19 diff-coverage；源码范围读 `[tool.coverage.run].source`，分支维度默认 advisory） | CI `check_diff_coverage`（仅 PR / merge_group；strict 80%） | 阻断 |
-| `scripts/check_per_file_coverage.py` | 单文件覆盖率（分层阈值 D37） | CI coverage step（`--report` 为 advisory） | 阻断（`--report` 不阻断） |
+| `scripts/check_per_file_coverage.py` | 单文件覆盖率（分层阈值 D37 + 存量单调水位）：`--check`（默认，分层 `enforce_layered=true`，存量按 `coverage-file-floors.json` 下限判定，只升不降）/ `--report` 分层达标率与清单对账（不阻断）/ `--guard --base` 静态 schema 与跨版本不回退 / `--write-floors` 按实测抬升与回收条目 | CI coverage step（`--report` 为观测） | 阻断（`--report` 不阻断） |
 | `scripts/check_coverage_ratchet.py` | 整体覆盖率单向棘轮（`--check` 用合并报告重算整数基点并与 `max(有效水位, fail_under×100)` 比较；`--guard` 校验基线 schema、bootstrap 与跨版本单调性（D6 双基准 / D8 跨版本 `fail_under` / D9 余量只降不升）；`--write` 带分母缩水守卫抬升水位，永不产生 `lower` 条目；纯标准库，退出码 0/1/2） | CI `Check coverage ratchet` step / `Coverage Ratchet Guard` job / `coverage-ratchet-update` writer job | 阻断（`--write` 只改基线文件） |
 | `scripts/classify_changed_paths.py` | PR 变更文件代码类分类（`Changes` job 据此决定重型 job 是否执行；规则与迁移前的 `pull_request.paths` 白名单一致，重命名文件同时对 `filename` 与 `previous_filename` 分类，API 失败/fork PR 由 workflow 按 fail-closed 兜底） | CI `Changes` job | 阻断（分类结果决定 `CI Gate` 判定） |
 | `scripts/classify_aux_changed_paths.py` | 辅助补偿检查选择（sidecar / pre-commit 配置；每行对 `filename` 与 `previous_filename` 取并集，rename 新旧两端都参与选择，脚本失败由 workflow 按 fail-closed 兜底） | CI `CI Aux Gate` detect | 阻断（决定补偿检查是否执行） |
