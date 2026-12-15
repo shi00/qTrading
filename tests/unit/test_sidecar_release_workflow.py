@@ -35,8 +35,9 @@ AUDIT_JOB = "audit"
 PUBLISH_JOB = "publish-release"
 TAG_PREFIX = "refs/tags/sidecar-v"
 
-LLVM_COV_STEP = "cargo llvm-cov (unit tests coverage, Linux only, enforced)"
+LLVM_COV_STEP = "cargo llvm-cov (unit tests coverage, Linux only, lcov output)"
 COVERAGE_UPLOAD_STEP = "Upload coverage report (Linux only)"
+RATCHET_UPDATE_JOB = "update-rust-coverage-ratchet"
 
 DOWNLOAD_STEP = "Download all sidecar release artifacts"
 LOCAL_VERIFY_STEP = "Verify downloaded artifacts and tag commit"
@@ -164,7 +165,8 @@ def test_publisher_is_tag_only_and_cannot_bypass_failures(workflow: dict[str, An
         assert "|| true" not in run, f"步骤 {step.get('name')} 吞掉了命令失败"
 
 
-def test_only_publisher_has_write_permissions(workflow: dict[str, Any]) -> None:
+def test_only_publisher_and_ratchet_writer_have_write_permissions(workflow: dict[str, Any]) -> None:
+    """写权限只授予发布 publisher 与覆盖率棘轮写回 job（后者由独立契约测试守护细节）。"""
     winners = []
     for name, job in workflow["jobs"].items():
         permissions = job.get("permissions")
@@ -172,7 +174,9 @@ def test_only_publisher_has_write_permissions(workflow: dict[str, Any]) -> None:
             continue
         if permissions.get("contents") == "write":
             winners.append(name)
-    assert winners == [PUBLISH_JOB], f"写权限只能授予 {PUBLISH_JOB}，实际: {winners}"
+    assert set(winners) == {PUBLISH_JOB, RATCHET_UPDATE_JOB}, (
+        f"写权限只能授予 {PUBLISH_JOB} / {RATCHET_UPDATE_JOB}，实际: {winners}"
+    )
 
 
 def test_no_matrix_release_creation_and_no_clobber_anywhere(workflow: dict[str, Any]) -> None:

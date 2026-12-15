@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "min_line_bp": 7800,
+  "watermark_bp": 7800,
+  "noise_margin_bp": 30,
+  "updated_at": "2026-12-15T00:00:00Z",
+  "updated_by_run": "bootstrap",
+  "last_observed": {
+    "line_bp": 8399,
+    "hit": 7124,
+    "total": 8482,
+    "run_url": "https://github.com/shi00/qTrading/actions/runs/49315764707",
+    "at": "2026-12-15T00:00:00Z"
+  },
+  "history": [
+    {
+      "kind": "raise",
+      "from_bp": 0,
+      "to_bp": 7500,
+      "measured_bp": 7500,
+      "reason": "迁移前 sidecar.yml 硬编码 --fail-under-lines 75",
+      "at": "2026-12-15T00:00:00Z"
+    },
+    {
+      "kind": "raise",
+      "from_bp": 7500,
+      "to_bp": 7800,
+      "measured_bp": 8399,
+      "reason": "配置驱动棘轮初始化：DA 口径实测 83.99%（7124/8482），余量 5.99pp",
+      "at": "2026-12-15T00:00:00Z"
+    }
+  ]
+}
