@@ -612,11 +612,18 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
         """
         计算各行业的涨跌统计。
         """
-        if "industry_sw_l2" not in screening_data.columns or "pct_chg" not in screening_data.columns:
+        # R24 证据锚点：industry_sw_l2 由 ScreenerDao._SCREENING_SQL_TEMPLATE /
+        # _SCREENING_SQL_RANGE_TEMPLATE 的 LATERAL join 输出，取数条件为
+        # sw_industry_member.in_date <= as_of AND (out_date IS NULL OR out_date > as_of)，
+        # as_of 分别是 $5（单日模板恒等于 trade_date）与 cal.cal_date（区间模板逐交易日），
+        # 故该列本身即「被决策交易日的截面」，不是「今天所知」的当前快照。
+        # screening_data 亦只由 DataProcessor.prepare_screening_context 与
+        # BacktestDataProvider._build_historical_screening_context 经该查询产出。
+        if "industry_sw_l2" not in screening_data.columns or "pct_chg" not in screening_data.columns:  # noqa: R24 industry_sw_l2 由 screener_dao 的 as-of LATERAL join（in_date/out_date，$5=trade_date）产出，非当前快照
             return {}
 
         stats = {}
-        for industry, group in screening_data.groupby("industry_sw_l2", dropna=False):
+        for industry, group in screening_data.groupby("industry_sw_l2", dropna=False):  # noqa: R24 同源 as-of 截面列：分组仅统计决策日当日行业涨跌，供当日 prompt 上下文，不参与跨期计算
             # D2-m2: groupby 默认 dropna=True 会静默丢弃 industry_sw_l2 为 NULL 的样本
             # （LATERAL join 无申万归属时返回 NULL），使行业计数口径偏小；
             # dropna=False 保留后归入「未知」，计数口径完整。
@@ -696,7 +703,7 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
         """
         sector_stats = prefetched.sector_stats
         # D04-08(R21)：None/NaN/空白串统一归一为「未知」，避免输出 "行业统计: nan"。
-        industry = _normalize_industry(row.get("industry_sw_l2"))
+        industry = _normalize_industry(row.get("industry_sw_l2"))  # noqa: R24 同一 as-of 截面列：此处只读决策日当行行业名注入 prompt，与 _compute_sector_stats 的同日键匹配
         # SEC-001 / D04-04：industry_sw_l2 为外部行业分类文本，会拼入 Prompt 最高权重的
         # <strategy_context>；展示前按外部文本中和（查找仍用未中和原值匹配 sector_stats 键）。
         industry_display = neutralize_external_text(industry, max_len=_SECTOR_INDUSTRY_MAX_LEN)

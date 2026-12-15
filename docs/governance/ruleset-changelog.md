@@ -86,6 +86,9 @@ WARNING」的反模式）：
 - **落地状态（ruleset 1.11.0，2026-12-14）**：已抢在期限前以「存量指纹冻结 + 新增即阻断」落地（CI/CD 检视
   M5-1）——上述 5 处基线命中登记在 `redlines-baseline.json`（以 `[FROZEN]` 输出、不阻断），基线外新命中即阻断；
   存量条目整改后由 `--prune-baseline` 收缩，基线只允许收缩且受 CODEOWNERS 审批。
+- **整改状态（2026-12-15）**：上述 5 处经 as-of 证据复核（`screener_dao` 的行业 `LATERAL` 按
+  `in_date/out_date` 过滤、`SwIndustryMemberDao.get_sw_l2_mapping` 的 as-of SQL，二者均以决策交易日为 as_of）
+  确认非当前快照，已按 `# noqa: R24 <理由>` 行内豁免（理由必填），基线经 `--prune-baseline` 收缩至 R24 0 条。
 
 ## R21 报告模式升级期限
 
