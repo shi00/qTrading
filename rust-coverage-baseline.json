@@ -1,16 +1,16 @@
 {
   "schema_version": 1,
-  "min_line_bp": 7800,
-  "watermark_bp": 7800,
+  "min_line_bp": 8369,
+  "watermark_bp": 8369,
   "noise_margin_bp": 30,
-  "updated_at": "2026-12-15T00:00:00Z",
-  "updated_by_run": "bootstrap",
+  "updated_at": "2026-12-15T07:16:59Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/49484422160",
   "last_observed": {
     "line_bp": 8399,
     "hit": 7124,
     "total": 8482,
-    "run_url": "https://github.com/shi00/qTrading/actions/runs/49315764707",
-    "at": "2026-12-15T00:00:00Z"
+    "run_url": "https://github.com/shi00/qTrading/actions/runs/49484422160",
+    "at": "2026-12-15T07:16:59Z"
   },
   "history": [
     {
@@ -28,6 +28,13 @@
       "measured_bp": 8399,
       "reason": "配置驱动棘轮初始化：DA 口径实测 83.99%（7124/8482），余量 5.99pp",
       "at": "2026-12-15T00:00:00Z"
+    },
+    {
+      "kind": "raise",
+      "from_bp": 7800,
+      "to_bp": 8369,
+      "measured_bp": 8399,
+      "at": "2026-12-15T07:16:59Z"
     }
   ]
 }
