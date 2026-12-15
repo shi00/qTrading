@@ -130,12 +130,17 @@ class TestReusableWorkflowMigration:
         assert gate_jobs["precommit-check"]["uses"] == "./.github/workflows/precommit-config-ci.yml"
 
     def test_sidecar_call_grant_meets_nested_release_permission(self, gate_jobs: dict) -> None:
-        # sidecar.yml 的 publish-release 请求 contents: write，调用方上限低于它会导致
-        # 整个 workflow startup_failure；write 仅被该 tag-only job 使用。
-        assert gate_jobs["sidecar-check"]["permissions"] == {"contents": "write"}
+        # sidecar.yml 的 publish-release 请求 contents: write，update-rust-coverage-ratchet
+        # 请求 contents: write + pull-requests: write；调用方上限低于任一请求会导致整个
+        # workflow startup_failure。两者均只在非 PR 事件运行。
+        assert gate_jobs["sidecar-check"]["permissions"] == {"contents": "write", "pull-requests": "write"}
         assert gate_jobs["precommit-check"]["permissions"] == {"contents": "read"}
         sidecar = _load_yaml(SIDECAR_PATH)
         assert sidecar["jobs"]["publish-release"]["permissions"] == {"contents": "write"}
+        assert sidecar["jobs"]["update-rust-coverage-ratchet"]["permissions"] == {
+            "contents": "write",
+            "pull-requests": "write",
+        }
         assert sidecar["permissions"] == {"contents": "read"}
 
 
