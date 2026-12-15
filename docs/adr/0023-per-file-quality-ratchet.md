@@ -42,15 +42,21 @@
 - `coverage-ratchet-update`（`needs: [ci-coverage]`，main-only）同时写回两份覆盖率基线，`add-paths` 限定为这两份文件。
 - 本地开发提供 `check_per_file_coverage.py --files <p...>` 快检（跳过全仓漏采与未选中文件的僵尸条目，但被选文件必须真实采集到）；`RATCHET_GIT_BASE` 提供可信重命名继承。
 
+### D5. Rust sidecar 逐 `.rs` 文件水位
+
+- `rust-coverage-baseline.json` 原地 `v1 → v2`：保留整体字段，新增稀疏 `files`（相对 `sidecars/qtrading-pg-sidecar/` 的 `src/**/*.rs` 键）、`file_step_bp`（50）、`file_cap_bp`（9000，整体不封顶）、`new_file_min_bp`（8000）、`baseline_commit`、`source_tree_sha`。
+- `SF:` 路径跨平台归一化为同一键（绝对路径 / 含仓库根前缀 / 已相对），含 `..` 或归一化后重复即 exit 2；Cargo registry / stdlib 路径被跳过，`src/` 下非空 `.rs` 漏采由 `--check-source-completeness` 阻断。
+- 整体与逐文件写回解耦：整体未抬升而逐文件有实质变化时保持整体水位不变，只追加 `history[].kind=files_update`（含抬升 / 新增 / 回收 / 改名统计），`--guard` 对该形态放行；`git mv` 经 `RATCHET_GIT_BASE` 的 `-M50%` 映射继承，判定、守卫与写回共用同一映射。
+- `sidecar.yml` 同传 `rust-snapshot-meta.json`，写回前强校验 `source_tree_sha == compute_source_tree_sha("origin/main", "rust")`；`update-rust-coverage-ratchet` 支持 `push` 与 `workflow_dispatch`（手动兜底）。`ci_cd.yml` 常驻 `coverage-ratchet-guard` 同步执行 Rust 逐文件 `--guard`（只改基线的 PR 不触发 sidecar.yml）。
+
 ## 后果（Consequences）
 
 - 正面：所有已达标文件的覆盖率成为单向棘轮，重构/改名/删文件不再能静默降低逐文件水位；陈旧自动 PR 无法在 Merge Queue 中合入；写回链路可审计（`history` + 指纹 + 运行链接）。
 - 代价：每次 `--write*` 依赖 CI 工件；高水位条目随达标文件数增长（稀疏存储 + 50bp 分档已控制规模）；`source_tree_sha` 使「基线单独回滚」在抬升场景下被守卫拦截，回滚须走 `lower` 审批。
-- 兼容：v1 基线与既有 CLI（`--check` / `--report` / `--guard --base`）语义不变；`M5-4` 元契约中的命令与 job 图未变，仅新增 `--main-tip` 与写回参数。
+- 兼容：v1 基线与既有 CLI（`--check` / `--report` / `--guard --base`）语义不变；`M5-4` 元契约中的命令与 job 图未变，仅新增 `--main-tip`、逐文件参数与写回参数。
 
 ## 后续（Follow-ups）
 
-- Rust sidecar 逐 `.rs` 文件水位（`lcov.info` 的 `SF:` 记录）与同款指纹校验。
 - 红线 `R4`（SQL f-string / 拼接）纳入 `redlines-baseline.json` 指纹冻结；`check_redlines.py --guard` 常驻。
 - 弱断言与 i18n 死键的常驻守卫、自动收缩写回与重命名继承。
 - 高危压制（`type: ignore` / `per-file-ignores`）与圈复杂度（Ruff `C901`）逐文件棘轮，先 advisory 后 enforce。

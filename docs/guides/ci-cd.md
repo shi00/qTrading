@@ -78,7 +78,7 @@ GitHub Actions 双平台验证 (`.github/workflows/ci_cd.yml`)，PR/主干质量
 
 Rust sidecar（`sidecars/qtrading-pg-sidecar`）的行覆盖率门槛不再写进 workflow：迁移前 `sidecar.yml` 硬编码 75%，每次抬档都要同步改 workflow、文档与契约测试三处，三处必然漂移（已关闭的 #2840 即此形态，被否决）。现在门槛单源于仓库根目录 [`rust-coverage-baseline.json`](../../rust-coverage-baseline.json)，workflow 只调用 [`scripts/check_rust_coverage_ratchet.py`](../../scripts/check_rust_coverage_ratchet.py)（纯标准库），无任何数字门槛。
 
-**配置文件 schema（`schema_version: 1`）**：
+**配置文件 schema（`schema_version: 1` 兼容读取 / `2` 为当前形态）**：
 
 | 字段 | 语义 |
 |------|------|
@@ -86,16 +86,19 @@ Rust sidecar（`sidecars/qtrading-pg-sidecar`）的行覆盖率门槛不再写�
 | `watermark_bp` | 历史最高水位；有效门槛 `effective = max(min_line_bp, watermark_bp)` |
 | `noise_margin_bp` | 自动抬档余量（当前 30bp = 0.30pp）；**只降不升**，抬高余量等于变相松闸 |
 | `last_observed` | 最近一次实测：`line_bp` / `hit` / `total`（DA 口径）、`run_url`、`at`；`line_bp` 必须等于 `hit` / `total` 的整基点取整值 |
-| `history` | 审计历史：`raise`（自动抬档）/ `lower`（人工降级）/ `denominator`（分母口径调整），仅保留最近 50 条 |
+| `files`（v2） | 逐 `.rs` 文件水位：`{相对 sidecars/qtrading-pg-sidecar/ 的 POSIX 路径: {"bp": 整数基点, "missing": 缺失行数}}`，只收录 `src/**/*.rs`（Cargo registry / stdlib 路径被跳过）；稀疏存储，新增自动建档、删除自动回收、改名经 `-M50%` 迁键 |
+| `file_step_bp` / `file_cap_bp` / `new_file_min_bp`（v2） | 逐文件 50bp 分档 / 单文件封顶 90%（整体不封顶）/ 新增 `.rs` 准入 80% |
+| `baseline_commit` / `source_tree_sha`（v2） | 写回时的基准提交与 Rust 源码树指纹（`*.md` 不计入指纹），供可信改名继承与新鲜度校验 |
+| `history` | 审计历史：`raise`（整体自动抬档）/ `files_update`（整体不变而逐文件变动）/ `lower`（人工降级）/ `denominator`（分母口径调整），仅保留最近 50 条 |
 
 **四种模式与退出码**（统一 `0` 通过 / `1` 门禁失败 / `2` 输入非法 fail-closed）：
 
 | 模式 | 行为 |
 |------|------|
 | `--print-threshold` | 打印有效水位（如 `78.0`）；配置缺失 / 损坏退出 2，**绝不回落到默认值** |
-| `--check --lcov <path>` | 按 DA 口径重算实测基点（整数半进位，不出现浮点），低于 `effective` 退出 1；分母（DA 总数）较 `last_observed.total` 缩水 >2% 且基线无同值 `lower` 审批条目时同样退出 1 |
-| `--guard [--base <rev>]` | 纯静态守卫：schema 自洽、水位不低于绝对下限 `ABSOLUTE_MIN_LINE_BP`=75%、不高于「最近实测 − 余量」（禁止不可达水位）、相对 `--base` 不回退；抬升形态必须等于 `--write` 的唯一输出（双字段同值、公式一致、带新增 `raise` 条目）；`--base` 为全 0 SHA 或该版本无基线文件按 bootstrap 放行 |
-| `--write --lcov <path> --run-url <url> [--reason]` | `candidate = max(effective, measured - noise_margin_bp)`，只在抬升时改文件（`min_line_bp` / `watermark_bp` 同写、追加 `raise` 条目、更新 `last_observed`）；分母缩水 >2% 必须带 `--reason` 并记录 `denominator` 条目，否则退出 2 |
+| `--check --lcov <path> [--check-source-completeness]` | 整体：按 DA 口径重算实测基点（整数半进位，不出现浮点），低于 `effective` 退出 1；分母（DA 总数）较 `last_observed.total` 缩水 >2% 且基线无同值 `lower` 审批条目时同样退出 1。逐文件：既有条目按 OR 容忍（`measured_bp >= bp` 或 `missing <= 水位 missing`），未建档的新增文件必须 ≥ `new_file_min_bp`；`RATCHET_GIT_BASE` 下经 `-M50%` 继承改名前的旧路径水位。`--check-source-completeness` 额外要求 `src/` 下全部非空 `.rs` 出现在 lcov（防截断漏采） |
+| `--guard [--base <rev>] [--main-tip <rev>]` | 纯静态守卫：schema 自洽、水位不低于绝对下限 `ABSOLUTE_MIN_LINE_BP`=75%、不高于「最近实测 − 余量」（禁止不可达水位）、相对 `--base` 不回退（整体与逐文件同规则，含改名继承）；抬升形态必须等于 `--write` 的唯一输出（双字段同值、公式一致、带新增 `raise` 条目，整体不变而逐文件变动须带新增 `files_update`）；逐文件条目指向的 `.rs` 已从 `HEAD` 删除时放行。`--base` 为全 0 SHA 或该版本无基线文件按 bootstrap 放行；`--main-tip` 额外对比远端 tip，并对抬升强制校验 `source_tree_sha == HEAD` 的 Rust 源码树指纹 |
+| `--write --lcov <path> --run-url <url> --coverage-meta <path> [--reason]` | 整体 `candidate = max(effective, measured - noise_margin_bp)`；逐文件 `max(prev, min(cap, 量化(实测 − 20bp)))`，整体与逐文件解耦（整体未抬升而逐文件变动时只追加 `files_update`）。**必须**提供 `--coverage-meta`，其 `source_tree_sha` / `pyproject_sha256` 与目标源码树（`--expected-tree-sha`）不一致时 `::warning::` 安全跳过（exit 0）；分母缩水 >2% 必须带 `--reason` 并记录 `denominator` 条目，否则退出 2 |
 
 **取数口径（DA 记录，勿用 LF/LH）**：只统计 lcov 的 `DA:<line>,<count>` 记录，`count > 0` 计命中；`LF` / `LH` 是**逐文件**行数，跨文件累加会得到与 DA 完全不同的分母（历史 artifact 据此会得出约 8.89% 的错误结论）。脚本在两者冲突时输出 `::warning::` 并以 DA 为准。复现步骤：
 
@@ -111,9 +114,9 @@ python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.
 
 **CI 接线（`sidecar.yml`）**：
 
-- `lint-test` Linux 腿：`cargo llvm-cov ... --lcov --output-path lcov.info`（无门槛参数）→ `check_rust_coverage_ratchet.py --check --lcov lcov.info`；artifact `rust-coverage-lcov` 继续上传（retention 7 天），它是自动写回的输入；
+- `lint-test` Linux 腿：`cargo llvm-cov ... --lcov --output-path lcov.info`（无门槛参数）→ `check_rust_coverage_ratchet.py --check --lcov lcov.info --check-source-completeness`（PR/`merge_group` 注入 `merge-base` 的 `RATCHET_GIT_BASE`，`push main` 注入事件前提交）；artifact `rust-coverage-lcov` 同传 `lcov.info` 与 `rust-snapshot-meta.json`（retention 7 天），它们是自动写回的输入；
 - PR 事件：`lint-test` 以 `fetch-depth: 0` 检出后 `git fetch --no-tags origin main`，再执行 `--guard --base origin/main`；
-- main-only 写回 job `update-rust-coverage-ratchet`：`needs: lint-test`、仅 push 到 main、`contents: write` + `pull-requests: write`、固定并发组串行、`PAT_FOR_CI` 为空即 fail-closed；下载 lcov 工件 → 写前对齐 `origin/main` 基线 → `--write` → `peter-evans/create-pull-request` 在固定分支 `chore/rust-coverage-ratchet` 创建/更新 PR（`add-paths` 仅 `rust-coverage-baseline.json`）。
+- main-only 写回 job `update-rust-coverage-ratchet`：`needs: lint-test`、仅 push 到 main（或 `workflow_dispatch` 手动兜底）、`contents: write` + `pull-requests: write`、固定并发组串行、`PAT_FOR_CI` 为空即 fail-closed；下载工件到 `lcov-artifact/` → 写前对齐 `origin/main` 基线 → 校验工件 `source_tree_sha` 与 `origin/main` 的 Rust 指纹一致 → `--write` → `peter-evans/create-pull-request` 在固定分支 `chore/rust-coverage-ratchet` 创建/更新 PR（`add-paths` 仅 `rust-coverage-baseline.json`）。
 
 **人工复核义务**：bot 只保证写入形态等于 `--write` 输出，不判断「实测是否可信」。合并抬档 PR 前须核对分母未异常缩水、Run URL 对得上、测试没有被削弱；完全自洽的伪造水位仍只能靠人工评审拦截。
 
@@ -198,7 +201,7 @@ python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.
 | `scripts/check_diff_coverage.py` | PR 变更行覆盖率（R19 diff-coverage；源码范围读 `[tool.coverage.run].source`，分支维度默认 advisory） | CI `check_diff_coverage`（仅 PR / merge_group；strict 80%） | 阻断 |
 | `scripts/check_per_file_coverage.py` | 单文件覆盖率（分层阈值 D37 + 双段单调水位 v2）：`--check`（默认，分层 `enforce_layered=true`，存量按 `coverage-file-floors.json` 的 `floors` 判定 + 已达标文件 `watermarks` 高水位 OR 判定，只升不降；`--files <p...>` 本地快检）/ `--report` 分层达标率与清单对账（不阻断）/ `--guard --base [--main-tip]` 静态 schema、封顶与水位跨版本不回退、抬升时源码树指纹新鲜度 / `--write-floors` 按实测抬升与回收 `floors` + `watermarks`（须 `--coverage-meta`，指纹失配安全跳过） | CI `Check Per-File Coverage` + `Guard per-file coverage floors (D37 单调水位)` step / `Coverage Ratchet Guard` job / `coverage-ratchet-update` writer job | 阻断（`--report` 不阻断） |
 | `scripts/check_coverage_ratchet.py` | 整体覆盖率单向棘轮（`--check` 用合并报告重算整数基点并与 `max(有效水位, fail_under×100)` 比较；`--guard` 校验基线 schema、bootstrap 与跨版本单调性（D6 双基准 / D8 跨版本 `fail_under` / D9 余量只降不升），`--main-tip` 下抬升强制 `source_tree_sha == HEAD` 源码树指纹；`--write` 须 `--coverage-meta` / `--expected-tree-sha`，带分母缩水守卫抬升水位并记录 `source_tree_sha`，永不产生 `lower` 条目；纯标准库，退出码 0/1/2） | CI `Check coverage ratchet` step / `Coverage Ratchet Guard` job / `coverage-ratchet-update` writer job | 阻断（`--write` 只改基线文件） |
-| `scripts/check_rust_coverage_ratchet.py` | Rust sidecar 行覆盖率单向棘轮（配置驱动，单源 `rust-coverage-baseline.json`）：`--print-threshold` 打印有效水位；`--check` 按 lcov 的 DA 记录（非 LF/LH）重算整数基点并校验分母缩水 >2%；`--guard` 校验 schema 自洽、绝对下限、可达性与跨版本单调性（唯一降级通道为新增 `lower` 条目）；`--write` 按「实测 − 余量」抬升并落 `raise` / `denominator` 审计；纯标准库，退出码 0/1/2 | CI `sidecar.yml` 的 `lint-test`（Linux 腿 `--check` / PR `--guard`）+ `update-rust-coverage-ratchet` writer job | 阻断（`--write` 只改基线文件） |
+| `scripts/check_rust_coverage_ratchet.py` | Rust sidecar 行覆盖率单向棘轮（配置驱动，单源 `rust-coverage-baseline.json`）：`--print-threshold` 打印有效水位；`--check` 按 lcov 的 DA 记录（非 LF/LH）重算整数基点、校验分母缩水 >2%，并按 `SF:` 归一化键逐 `.rs` 判定（OR 容忍 / 新增准入 80% / `-M50%` 改名继承）；`--guard` 校验 schema 自洽、绝对下限、可达性、整体与逐文件跨版本单调性与 `--main-tip` 新鲜度（唯一降级通道为新增 `lower` 条目）；`--write` 按「实测 − 余量」抬升整体水位、逐文件 50bp 分档抬升并落 `raise` / `files_update` / `denominator` 审计，写前核验 `--coverage-meta` 指纹；纯标准库，退出码 0/1/2 | CI `sidecar.yml` 的 `lint-test`（Linux 腿 `--check` / PR `--guard`）+ `update-rust-coverage-ratchet` writer job + `ci_cd.yml` 常驻 `coverage-ratchet-guard` | 阻断（`--write` 只改基线文件） |
 | `scripts/ratchet_common.py` | 质量棘轮公共底座（纯标准库，零第三方依赖）：git 只读封装（`file_text_in_rev` 区分「路径不存在」与「对象缺失」，不把浅历史误判为 bootstrap）、`-M50%` 重命名映射（含 staged `--cached`）、源码树指纹 `compute_source_tree_sha`（按 `(mode, oid, path)` 取 SHA-256，`*.md` / `tests/docs/` 不改变指纹，供自动写回与合并前新鲜度硬校验）、原子写 `atomic_write_text`、稀疏水位纯函数（50bp 分档单向抬升 + OR 容忍）；CLI `--print-tree-sha <rev> --domain python\|rust` | CI `Coverage Ratchet Guard` / 棘轮自动写回 job / 各逐文件棘轮脚本共用 | 阻断（脚本自身退出码 0/1/2） |
 | `scripts/classify_changed_paths.py` | PR 变更文件代码类分类（`Changes` job 据此决定重型 job 是否执行；规则与迁移前的 `pull_request.paths` 白名单一致，重命名文件同时对 `filename` 与 `previous_filename` 分类，API 失败/fork PR 由 workflow 按 fail-closed 兜底） | CI `Changes` job | 阻断（分类结果决定 `CI Gate` 判定） |
 | `scripts/classify_aux_changed_paths.py` | 辅助补偿检查选择（sidecar / pre-commit 配置；每行对 `filename` 与 `previous_filename` 取并集，rename 新旧两端都参与选择，脚本失败由 workflow 按 fail-closed 兜底） | CI `CI Aux Gate` detect | 阻断（决定补偿检查是否执行） |
