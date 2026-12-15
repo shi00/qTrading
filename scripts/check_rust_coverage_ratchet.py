@@ -1,4 +1,4 @@
-"""Rust sidecar 行覆盖率单向棘轮门禁（配置驱动）。
+"""Rust sidecar 行覆盖率单向棘轮门禁（整体水位 + 逐 ``.rs`` 文件水位，配置驱动）。
 
 背景
 ----
@@ -7,6 +7,17 @@
 根目录 ``rust-coverage-baseline.json``：整数基点（83.99% → ``8399``）、双字段水位
 （``min_line_bp`` / ``watermark_bp``）、余量只降不升；workflow 只调用脚本，不再出现任何
 数字门槛。
+
+v2（逐 ``.rs`` 文件棘轮）
+-------------------------
+``lcov.info`` 已按 ``SF:`` 分段携带每个 ``.rs`` 文件的 ``DA:`` 记录，因此逐文件棘轮零构建
+开销。v2 在原整体字段之外新增：
+
+- ``files``：``{相对 sidecars/qtrading-pg-sidecar/ 的 POSIX 路径: {"bp": 整数基点, "missing": 缺失行数}}``，
+  只收录 ``src/`` 下的 ``.rs``（Cargo registry / stdlib 路径被跳过）；
+- ``file_step_bp`` / ``file_cap_bp`` / ``new_file_min_bp``：逐文件 50bp 分档、封顶 90%（整体不封顶）、
+  新增 ``.rs`` 文件默认准入 80%；
+- ``baseline_commit`` / ``source_tree_sha``：写回时的基准提交与 Rust 源码树指纹（新鲜度校验）。
 
 取数口径
 --------
@@ -20,57 +31,87 @@
 四种互斥模式
 ------------
 ``--print-threshold``
-    打印有效水位（百分数，向下取两位小数、不四舍五入），供人工或外部消费；配置缺失 /
+    打印整体有效水位（百分数，向下取两位小数、不四舍五入），供人工或外部消费；配置缺失 /
     结构非法时退出 2，**绝不回落到任何默认值**。
 ``--check --lcov <path>``
-    用 DA 记录重算实测基点，与 ``effective = max(min_line_bp, watermark_bp)`` 比较；
+    整体：用 DA 记录重算实测基点，与 ``effective = max(min_line_bp, watermark_bp)`` 比较；
     分母（DA 总数）较 ``last_observed.total`` 缩水超过 2% 且基线无同值 ``lower`` 审批条目
-    时同样退出 1（防止靠删模块 / 改统计口径刷高百分比）。
-``--guard [--base <rev>]``
+    时同样退出 1（防止靠删模块 / 改统计口径刷高百分比）。逐文件：既有文件按 OR 容忍
+    （``measured_bp >= bp`` 或 ``missing <= 水位 missing``），未建档的**新增** ``.rs`` 必须
+    ``>= new_file_min_bp``；改名经 ``RATCHET_GIT_BASE`` 的 ``-M50%`` 映射继承旧路径水位
+    （不二次判新）。``--check-source-completeness`` 额外要求 ``src/`` 下全部非空 ``.rs``
+    出现在 lcov 中（防 lcov 截断）。
+``--guard [--base <rev>] [--main-tip <rev>]``
     纯静态校验：schema 自洽（``line_bp`` 与 ``hit`` / ``total`` 一致）、有效水位不低于绝对
     下限 ``ABSOLUTE_MIN_LINE_BP``、不高于最近实测减去噪声余量（禁止不可达水位）、相对
-    ``--base`` 不回退。唯一合法降级通道是**新增**的 ``history[].kind == "lower"`` 条目
-    （``reason`` / ``approved_by`` 必填，``to_bp`` 与 ``min_line_bp`` / ``watermark_bp``
-    一致）。发生抬升时形态必须等于 ``--write`` 的唯一输出（双字段同值、期望值公式、新增
-    ``raise`` 审计条目），拦住内部不一致的手改。``--base`` 为全 0 SHA 或该版本无基线文件时
-    按 bootstrap 放行（首次引入场景）。
-``--write --lcov <path> --run-url <url> [--reason <text>]``
-    按 ``candidate = max(effective, measured - noise_margin_bp)`` 抬升；只在抬升时改文件
-    （双字段同写、追加 ``raise`` 条目、更新 ``last_observed``）。分母缩水超过 2% 时必须带
-    ``--reason`` 并记录 ``denominator`` 条目（把口径调整留痕），否则退出 2。
+    ``--base`` 不回退（整体与逐文件同规则）。唯一合法降级通道是**新增**的
+    ``history[].kind == "lower"`` 条目（``reason`` / ``approved_by`` 必填，``to_bp`` 与
+    ``min_line_bp`` / ``watermark_bp`` 一致）。发生抬升时形态必须等于 ``--write`` 的唯一输出
+    （双字段同值、期望值公式、新增 ``raise`` 审计条目）；整体不变而逐文件变动时必须带新增的
+    ``files_update`` 审计条目。逐文件条目指向的 ``.rs`` 已从 ``HEAD`` 删除时放行（确实删除），
+    仍存在则必须保留条目（或随改名迁移）。``--base`` 为全 0 SHA 或该版本无基线文件时按
+    bootstrap 放行。``--main-tip`` 额外对比远端 tip，并对「相对 base 抬升」强制校验
+    ``source_tree_sha == compute_source_tree_sha("HEAD", "rust")``（防陈旧自动 PR 合入）。
+``--write --lcov <path> --run-url <url> --coverage-meta <path> [--reason <text>]``
+    整体按 ``candidate = max(effective, measured - noise_margin_bp)`` 抬升；逐文件按
+    ``max(prev, min(cap, 量化(实测 - 20bp)))`` 单向抬升、新增建档、删除回收、改名迁键。
+    整体与逐文件解耦：整体未抬升而逐文件有实质变化时保持整体水位不变，仅追加
+    ``history[].kind == "files_update"``（含抬升/新增/回收/改名统计）。分母缩水超过 2% 时
+    必须带 ``--reason`` 并记录 ``denominator`` 条目。**必须**提供 ``--coverage-meta``
+    （``source_sha`` / ``source_tree_sha`` / ``pyproject_sha256``），与目标源码树
+    （``--expected-tree-sha``，缺省按 ``origin/main`` 现算）及当前 ``pyproject.toml`` 一致才
+    写盘；不一致时 ``::warning::`` 安全跳过（exit 0）。
 
 退出码
 ------
 0 通过 / 1 门禁失败 / 2 输入非法（fail-closed：基线缺失或 schema 非法、lcov 缺失或含非法
-DA 行、DA 总数为 0、git rev 不可解析、``--write`` 缺 ``--run-url`` 或分母缩水缺 ``--reason``）。
-纯标准库实现，不 import coverage / cargo。
+DA / SF 行、SF 路径越界或归一化后冲突、DA 总数为 0、git rev 不可解析、``--write`` 缺
+``--run-url`` / ``--coverage-meta`` 或分母缩水缺 ``--reason``）。
+
+纯标准库实现，不 import coverage / cargo；git / 指纹 / 原子写 / 稀疏水位纯函数复用
+``scripts/ratchet_common.py``（与 Python 侧同一口径）。
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
-import subprocess
+import re
 import sys
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+try:  # 直接运行 `python scripts/check_rust_coverage_ratchet.py` 时 scripts/ 即 sys.path[0]
+    import ratchet_common
+except ModuleNotFoundError:  # 以 `scripts.check_rust_coverage_ratchet` 导入（pytest）
+    from scripts import ratchet_common
+
 ROOT = Path(__file__).resolve().parent.parent
 
 BASELINE_NAME = "rust-coverage-baseline.json"
-SCHEMA_VERSION = 1
-# 迁移前 workflow 的硬编码下限（75%）：任何水位都不得低于它。
+SCHEMA_VERSION = 2
+SCHEMA_VERSION_V1 = 1
+# 迁移前 workflow 的硬编码下限（75%）：任何整体水位都不得低于它。
 ABSOLUTE_MIN_LINE_BP = 7500
 HISTORY_LIMIT = 50
-# 余量只降不升（与 Python 侧 D9 同构）：抬高余量等于变相降低棘轮。
+# 整体余量只降不升（与 Python 侧 D9 同构）：抬高余量等于变相降低棘轮。
 MAX_NOISE_MARGIN_BP = 50
 # 分母（DA 总数）缩水比例：--check 与 --write 共用同一阈值。
 DENOMINATOR_SHRINK_RATIO = 0.98
+# 逐文件棘轮参数（v2）：50bp 分档 / 20bp 余量 / 单文件封顶 90% / 新增文件准入 80%。
+FILE_STEP_BP = 50
+FILE_NOISE_MARGIN_BP = 20
+FILE_CAP_BP = 9000
+NEW_FILE_MIN_BP = 8000
+SIDECAR_DIR = "sidecars/qtrading-pg-sidecar"
+FILE_KEY_ROOT = "src/"
+DEFAULT_TREE_REV = "origin/main"
 ZERO_SHA = "0" * 40
 _FULL_BP = 10000
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 class RatchetInputError(RuntimeError):
@@ -123,12 +164,18 @@ def _require_non_empty_str(value: object, label: str) -> str:
     return value
 
 
+def _require_sha256(value: object, label: str) -> str:
+    if not isinstance(value, str) or not _SHA256_HEX.fullmatch(value):
+        raise RatchetInputError(f"{label} 必须为 64 位小写十六进制 SHA-256，实际: {value!r}")
+    return value
+
+
 def _validate_history_entry(entry: object) -> None:
     if not isinstance(entry, dict):
         raise RatchetInputError(f"history 条目必须为 JSON 对象，实际: {entry!r}")
     kind = entry.get("kind")
-    if kind not in {"raise", "lower", "denominator"}:
-        raise RatchetInputError(f"history 条目 kind 必须为 raise/lower/denominator，实际: {kind!r}")
+    if kind not in {"raise", "lower", "denominator", "files_update"}:
+        raise RatchetInputError(f"history 条目 kind 必须为 raise/lower/denominator/files_update，实际: {kind!r}")
     if kind == "raise":
         _require_bp(entry.get("to_bp"), "history(raise).to_bp")
         if "measured_bp" in entry:
@@ -139,18 +186,55 @@ def _validate_history_entry(entry: object) -> None:
         _require_bp(entry.get("to_bp"), "history(lower).to_bp")
         for key in ("reason", "approved_by"):
             _require_non_empty_str(entry.get(key), f"history(lower).{key}")
+    elif kind == "files_update":
+        for key in ("files_raised", "files_added", "files_retired", "files_renamed"):
+            _require_non_negative_int(entry.get(key, 0), f"history(files_update).{key}")
+        _require_non_negative_int(entry.get("files_total", 0), "history(files_update).files_total")
     else:
         _require_non_negative_int(entry.get("from_total"), "history(denominator).from_total")
         _require_non_negative_int(entry.get("to_total"), "history(denominator).to_total")
         _require_non_empty_str(entry.get("reason"), "history(denominator).reason")
 
 
+def _normalize_file_key(value: object, label: str) -> str:
+    """校验逐文件键：相对 sidecar 根的 POSIX 路径、``src/`` 下 ``.rs``、无越界。"""
+    if not isinstance(value, str) or not value.strip():
+        raise RatchetInputError(f"{label} 必须为非空字符串，实际: {value!r}")
+    text = value.strip()
+    parts = text.split("/")
+    if ".." in parts or text.startswith("/") or "\\" in text:
+        raise RatchetInputError(f"{label} 必须为相对 POSIX 路径且不得越界: {value!r}")
+    if not text.startswith(FILE_KEY_ROOT) or not text.endswith(".rs"):
+        raise RatchetInputError(f"{label} 只允许 {FILE_KEY_ROOT}*.rs：{value!r}")
+    return text
+
+
+def _validate_files(raw: object) -> dict[str, dict[str, int]]:
+    """校验 ``files``：路径 → ``{"bp": int, "missing": int}``。"""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise RatchetInputError("files 必须为 JSON 对象（路径 → {bp, missing}）")
+    files: dict[str, dict[str, int]] = {}
+    for raw_path, raw_entry in raw.items():
+        key = _normalize_file_key(raw_path, "files 键")
+        if not isinstance(raw_entry, dict):
+            raise RatchetInputError(f"files[{key}] 必须为 JSON 对象")
+        bp = _require_bp(raw_entry.get("bp"), f"files[{key}].bp")
+        missing = _require_non_negative_int(raw_entry.get("missing"), f"files[{key}].missing")
+        files[key] = {"bp": bp, "missing": missing}
+    return files
+
+
 def validate_baseline(data: object) -> dict[str, Any]:
-    """校验基线结构，返回同一对象（类型收窄）。"""
+    """校验基线结构（v1 / v2 兼容），返回同一对象（类型收窄）。"""
     if not isinstance(data, dict):
         raise RatchetInputError(f"基线文件根节点必须为 JSON 对象，实际: {type(data).__name__}")
-    if type(data.get("schema_version")) is not int or data["schema_version"] != SCHEMA_VERSION:
-        raise RatchetInputError(f"schema_version 必须为 {SCHEMA_VERSION}，实际: {data.get('schema_version')!r}")
+    schema_version = data.get("schema_version")
+    if type(schema_version) is not int or schema_version not in (SCHEMA_VERSION_V1, SCHEMA_VERSION):
+        raise RatchetInputError(
+            f"schema_version 必须为 {SCHEMA_VERSION_V1} 或 {SCHEMA_VERSION}，实际: {schema_version!r}"
+        )
     _require_bp(data.get("min_line_bp"), "min_line_bp")
     _require_bp(data.get("watermark_bp"), "watermark_bp")
     noise = _require_non_negative_int(data.get("noise_margin_bp"), "noise_margin_bp")
@@ -178,6 +262,19 @@ def validate_baseline(data: object) -> dict[str, Any]:
         raise RatchetInputError("history 必须为 JSON 数组")
     for entry in history:
         _validate_history_entry(entry)
+    if schema_version == SCHEMA_VERSION:
+        data["files"] = _validate_files(data.get("files"))
+        if data.get("baseline_commit") is not None:
+            commit = data["baseline_commit"]
+            if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+                raise RatchetInputError(f"baseline_commit 必须为小写十六进制 commit SHA，实际: {commit!r}")
+        if data.get("source_tree_sha") is not None:
+            _require_sha256(data["source_tree_sha"], "source_tree_sha")
+        _require_bp(data.get("file_step_bp", FILE_STEP_BP), "file_step_bp")
+        file_cap = _require_bp(data.get("file_cap_bp", FILE_CAP_BP), "file_cap_bp")
+        if file_cap <= ABSOLUTE_MIN_LINE_BP:
+            raise RatchetInputError(f"file_cap_bp {file_cap} 必须高于绝对下限 {ABSOLUTE_MIN_LINE_BP}")
+        _require_bp(data.get("new_file_min_bp", NEW_FILE_MIN_BP), "new_file_min_bp")
     return data
 
 
@@ -200,21 +297,52 @@ def effective_bp(data: dict[str, Any]) -> int:
     return max(data["min_line_bp"], data["watermark_bp"])
 
 
-def parse_lcov(path: Path, *, expected_total: int | None = None) -> tuple[int, int, int | None, int | None]:
-    """按 ``DA`` 记录统计 ``(hit, total, lf_total, lh_total)``。
+def baseline_files(data: dict[str, Any]) -> dict[str, dict[str, int]]:
+    """逐文件水位（v1 无 ``files``，视为空集 → 首次建档）。"""
+    return data.get("files") or {}
 
-    ``hit`` 为 ``count > 0`` 的 DA 记录数，``total`` 为全部 DA 记录数；``LF`` / ``LH`` 仅
-    逐文件累加用于告警（``None`` 表示文件中没有该类记录）。任何无法解析的 DA 行都
-    fail-closed（退出 2），不得静默跳过——跳过一行就少一个分母。
+
+def _normalize_source_path(raw: str) -> str | None:
+    """把 ``SF:`` 原始路径归一化为相对 sidecar 根的 ``src/*.rs``；非本 crate 路径返回 None。
+
+    绝对路径（``/home/runner/work/.../sidecars/qtrading-pg-sidecar/src/run.rs``）、含仓库根前缀
+    与已相对的 ``src/run.rs`` 都归一到同一键；含 ``..`` 视作越界（fail-closed），Cargo
+    registry / stdlib 等不在 ``src/`` 下的路径直接跳过。
     """
+    text = raw.strip().replace("\\", "/")
+    if not text:
+        return None
+    marker = f"{SIDECAR_DIR}/"
+    index = text.find(marker)
+    rel = text[index + len(marker) :] if index >= 0 else text
+    parts = rel.split("/")
+    if ".." in parts:
+        raise RatchetInputError(f"lcov 的 SF 路径越界（含 ..）: {raw!r}")
+    rel = "/".join(part for part in parts if part not in ("", "."))
+    if not rel.startswith(FILE_KEY_ROOT) or not rel.endswith(".rs"):
+        return None
+    return rel
+
+
+def _parse_lcov_document(path: Path) -> tuple[int, int, int | None, int | None, dict[str, dict[str, int]]]:
+    """解析 lcov，返回 ``(hit, total, lf, lh, files)``；``files`` 为逐文件 ``{hit, total}``。"""
     if not path.is_file():
         raise RatchetInputError(f"lcov 文件不存在: {path}")
     hit = 0
     total = 0
     lf_total: int | None = None
     lh_total: int | None = None
+    files: dict[str, dict[str, int]] = {}
+    current: str | None = None
     for lineno, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
+        if line.startswith("SF:"):
+            current = _normalize_source_path(line[3:])
+            if current is not None:
+                if current in files:
+                    raise RatchetInputError(f"{path}:{lineno} SF 归一化后重复: {current!r}")
+                files[current] = {"hit": 0, "total": 0}
+            continue
         if line.startswith("DA:"):
             parts = line[3:].split(",")
             if len(parts) not in (2, 3):
@@ -229,15 +357,32 @@ def parse_lcov(path: Path, *, expected_total: int | None = None) -> tuple[int, i
             total += 1
             if count > 0:
                 hit += 1
+            if current is not None:
+                bucket = files[current]
+                bucket["total"] += 1
+                if count > 0:
+                    bucket["hit"] += 1
         elif line.startswith("LF:"):
             lf_total = (lf_total or 0) + _parse_lcov_counter(line, path, lineno)
         elif line.startswith("LH:"):
             lh_total = (lh_total or 0) + _parse_lcov_counter(line, path, lineno)
-    if expected_total is not None and total != expected_total:
-        raise RatchetInputError(f"{path} 的 DA 记录数为 {total}，与期望 {expected_total} 不一致")
     if total == 0:
         raise RatchetInputError(f"{path} 没有任何 DA 记录，无法计算行覆盖率")
+    return hit, total, lf_total, lh_total, files
+
+
+def parse_lcov(path: Path, *, expected_total: int | None = None) -> tuple[int, int, int | None, int | None]:
+    """按 ``DA`` 记录统计整体 ``(hit, total, lf_total, lh_total)``（逐文件见 :func:`parse_lcov_files`）。"""
+    hit, total, lf_total, lh_total, _files = _parse_lcov_document(path)
+    if expected_total is not None and total != expected_total:
+        raise RatchetInputError(f"{path} 的 DA 记录数为 {total}，与期望 {expected_total} 不一致")
     return hit, total, lf_total, lh_total
+
+
+def parse_lcov_files(path: Path) -> tuple[tuple[int, int, int | None, int | None], dict[str, dict[str, int]]]:
+    """返回 ``((hit, total, lf_total, lh_total), files)``：整体口径与逐文件口径一次解析。"""
+    hit, total, lf_total, lh_total, files = _parse_lcov_document(path)
+    return (hit, total, lf_total, lh_total), files
 
 
 def _parse_lcov_counter(line: str, path: Path, lineno: int) -> int:
@@ -250,21 +395,18 @@ def _parse_lcov_counter(line: str, path: Path, lineno: int) -> int:
     return value
 
 
-def _git(*args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
+def _git(*args: str) -> Any:
+    try:
+        return ratchet_common.run_git(*args)
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
 
 
 def _verify_rev(rev: str) -> None:
-    result = _git("rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}")
-    if result.returncode != 0:
-        raise RatchetInputError(f"git rev 不可解析: {rev!r}")
+    try:
+        ratchet_common.verify_rev(rev)
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
 
 
 def _file_text_in_rev(rev: str, relative_path: str) -> str | None:
@@ -273,15 +415,49 @@ def _file_text_in_rev(rev: str, relative_path: str) -> str | None:
     用 ``git ls-tree`` 判定「路径不存在」而非 ``cat-file -e`` 的任意失败，避免把对象缺失
     （浅历史 / 损坏仓库）误判成 bootstrap（fail-open）。
     """
-    listing = _git("ls-tree", "--name-only", rev, "--", relative_path)
-    if listing.returncode != 0:
-        raise RatchetInputError(f"读取 {rev} 的目录树失败: {listing.stderr.strip()}")
-    if not listing.stdout.strip():
-        return None
-    result = _git("show", f"{rev}:{relative_path}")
-    if result.returncode != 0:
-        raise RatchetInputError(f"读取 {rev}:{relative_path} 失败: {result.stderr.strip()}")
-    return result.stdout
+    try:
+        return ratchet_common.file_text_in_rev(rev, relative_path)
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
+
+
+def _compute_source_tree_sha(rev: str) -> str:
+    """Rust 域源码树指纹（排除 ``*.md``，纯文档改动不改变指纹）。"""
+    try:
+        return ratchet_common.compute_source_tree_sha(rev, "rust")
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(f"计算 {rev} 的源码树指纹失败: {exc}") from exc
+
+
+def _load_rename_map(base_rev: str) -> dict[str, str]:
+    """``RATCHET_GIT_BASE`` 可信重命名映射（``-M50%``）：v2 取 ``baseline_commit`` 作锚。
+
+    v1（无 ``baseline_commit``）安全回退为 ``base_rev`` 本身；只信 git 中的基准文件，不信
+    工作区里可被 PR 修改的值。
+    """
+    text = _file_text_in_rev(base_rev, BASELINE_NAME)
+    anchor = base_rev
+    if text is not None:
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise RatchetInputError(f"{base_rev}:{BASELINE_NAME} 不是合法 JSON: {exc}") from exc
+        if isinstance(raw, dict) and raw.get("schema_version") == SCHEMA_VERSION:
+            commit = raw.get("baseline_commit")
+            if isinstance(commit, str) and commit:
+                if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
+                    raise RatchetInputError(f"{base_rev}:{BASELINE_NAME}.baseline_commit 非法: {commit!r}")
+                if _git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                    raise RatchetInputError(f"可信基准 {commit} 不是 HEAD 的祖先（浅历史或基线被回滚），fail-closed")
+                anchor = commit
+    try:
+        return ratchet_common.detect_git_renames(anchor)
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
+
+
+def _sidecar_path(key: str) -> str:
+    return f"{SIDECAR_DIR}/{key}"
 
 
 def _load_reference(rev: str) -> dict[str, Any] | None:
@@ -291,11 +467,21 @@ def _load_reference(rev: str) -> dict[str, Any] | None:
     return parse_baseline(text, f"{rev}:{BASELINE_NAME}")
 
 
-def _history_identity(entry: dict[str, Any]) -> tuple[str, int]:
+def _history_identity(entry: dict[str, Any]) -> tuple[Any, ...]:
     """history 条目的稳定身份；刻意忽略 ``at`` / ``reason`` 等描述字段。"""
-    if entry["kind"] == "denominator":
-        return "denominator", int(entry["to_total"])
-    return str(entry["kind"]), int(entry["to_bp"])
+    kind = entry.get("kind")
+    if kind == "denominator":
+        return ("denominator", int(entry.get("to_total", 0)))
+    if kind == "files_update":
+        return (
+            "files_update",
+            int(entry.get("files_raised", 0)),
+            int(entry.get("files_added", 0)),
+            int(entry.get("files_retired", 0)),
+            int(entry.get("files_renamed", 0)),
+            int(entry.get("files_total", 0)),
+        )
+    return (str(kind), int(entry.get("to_bp", 0)))
 
 
 def _has_new_valid_lower(head: dict[str, Any], reference: dict[str, Any]) -> bool:
@@ -325,6 +511,11 @@ def _has_new_raise(head: dict[str, Any], reference: dict[str, Any]) -> bool:
         and entry.get("measured_bp") == measured
         for entry in head["history"]
     )
+
+
+def _has_new_files_update(head: dict[str, Any], reference: dict[str, Any]) -> bool:
+    known = {_history_identity(entry) for entry in reference["history"]}
+    return any(entry["kind"] == "files_update" and _history_identity(entry) not in known for entry in head["history"])
 
 
 def _hard_violations(head: dict[str, Any], reference: dict[str, Any]) -> list[str]:
@@ -374,6 +565,43 @@ def _write_shape_violations(head: dict[str, Any], reference: dict[str, Any]) -> 
     return problems
 
 
+def _file_monotonic_violations(
+    head_files: dict[str, dict[str, int]],
+    reference_files: dict[str, dict[str, int]],
+    renames: dict[str, str],
+    label: str,
+) -> list[str]:
+    """逐文件水位相对基准不回退（含改名继承：旧键迁到新键后不得更低/更松）。"""
+    violations: list[str] = []
+    for path, reference_entry in sorted(reference_files.items()):
+        head_entry = head_files.get(path)
+        if head_entry is None:
+            renamed_to = renames.get(path)
+            if renamed_to is not None:
+                head_entry = head_files.get(renamed_to)
+                if head_entry is not None and (
+                    head_entry["bp"] < reference_entry["bp"] or head_entry["missing"] > reference_entry["missing"]
+                ):
+                    violations.append(
+                        f"{path} → {renamed_to}: 改名后水位 {head_entry['bp']}bp/{head_entry['missing']} "
+                        f"不得低于原 {reference_entry['bp']}bp/{reference_entry['missing']}（对比 {label}）"
+                    )
+                continue
+            # 条目消失：确实删除的文件由调用方核验后放行；此处只报「仍存在却缺条目」。
+            if _file_text_in_rev("HEAD", _sidecar_path(path)) is not None:
+                violations.append(f"{path}: 逐文件水位条目消失，但该 .rs 仍存在于 HEAD（删除条目=放宽）")
+            continue
+        if head_entry["bp"] < reference_entry["bp"]:
+            violations.append(
+                f"{path}: 逐文件水位 {head_entry['bp']}bp < {label} 的 {reference_entry['bp']}bp（只升不降）"
+            )
+        if head_entry["missing"] > reference_entry["missing"]:
+            violations.append(
+                f"{path}: 逐文件 missing {head_entry['missing']} > {label} 的 {reference_entry['missing']}（只降不升）"
+            )
+    return violations
+
+
 def _assert_self_consistent(data: dict[str, Any]) -> None:
     effective = effective_bp(data)
     if effective < ABSOLUTE_MIN_LINE_BP:
@@ -404,8 +632,24 @@ def run_print_threshold(baseline_path: Path) -> int:
     return 0
 
 
-def run_check(lcov_path: Path, baseline_path: Path) -> int:
-    hit, total, lf_total, lh_total = parse_lcov(lcov_path)
+def find_missing_sources(files: dict[str, dict[str, int]]) -> list[str]:
+    """``src/`` 下全部非空 ``.rs`` 必须出现在 lcov 中（防 lcov 截断 / 漏采）。"""
+    root = ROOT / SIDECAR_DIR / FILE_KEY_ROOT
+    if not root.is_dir():
+        raise RatchetInputError(f"sidecar 源码目录不存在，无法核对漏采: {root}")
+    missing: list[str] = []
+    for path in sorted(root.rglob("*.rs")):
+        if path.stat().st_size == 0:
+            continue
+        key = f"{FILE_KEY_ROOT}{path.relative_to(root).as_posix()}"
+        if key not in files:
+            missing.append(key)
+    return missing
+
+
+def run_check(lcov_path: Path, baseline_path: Path, *, source_completeness: bool = False) -> int:
+    overall, files = parse_lcov_files(lcov_path)
+    hit, total, lf_total, lh_total = overall
     measured = measured_bp(hit, total)
     baseline = load_baseline(baseline_path)
     threshold = effective_bp(baseline)
@@ -438,8 +682,65 @@ def run_check(lcov_path: Path, baseline_path: Path) -> int:
             file=sys.stderr,
         )
         return 1
-    print("Rust 覆盖率棘轮检查通过")
+
+    verdict = _check_files(files, baseline)
+    if source_completeness:
+        missing = find_missing_sources(files)
+        if missing:
+            print(
+                f"::error::{len(missing)} 个 sidecar 源码 .rs 未出现在 lcov 中（采集不完整，fail-closed）：",
+                file=sys.stderr,
+            )
+            for key in missing[:20]:
+                print(f"  - {key}", file=sys.stderr)
+            return 1
+    if verdict:
+        return 1
+    print(f"Rust 覆盖率棘轮检查通过（整体 + {len(files)} 个 .rs 文件）")
     return 0
+
+
+def _check_files(files: dict[str, dict[str, int]], baseline: dict[str, Any]) -> int:
+    """逐文件判定：既有 OR 容忍，未建档的新增文件必须达 ``new_file_min_bp``。"""
+    entries = baseline_files(baseline)
+    new_file_min = int(baseline.get("new_file_min_bp", NEW_FILE_MIN_BP))
+    base_rev = _ratchet_git_base()
+    renames = _load_rename_map(base_rev) if base_rev else {}
+    reverse_renames = {new: old for old, new in renames.items()}
+    failures: list[str] = []
+    for path, counts in sorted(files.items()):
+        measured = measured_bp(counts["hit"], counts["total"])
+        missing = counts["total"] - counts["hit"]
+        entry = entries.get(path)
+        inherited_from: str | None = None
+        if entry is None:
+            inherited_from = reverse_renames.get(path)
+            if inherited_from is not None:
+                entry = entries.get(inherited_from)
+        if entry is None:
+            if measured < new_file_min:
+                failures.append(f"{path}: 新增 .rs 文件覆盖率 {_format_bp(measured)} < 准入 {_format_bp(new_file_min)}")
+            continue
+        if measured >= entry["bp"] or missing <= entry["missing"]:
+            continue
+        origin = f"（继承自 {inherited_from}）" if inherited_from else ""
+        failures.append(
+            f"{path}: 覆盖率 {_format_bp(measured)} < 水位 {_format_bp(entry['bp'])} 且缺失 {missing} > 水位 {entry['missing']}{origin}"
+        )
+    if failures:
+        print(f"::error::{len(failures)} 个 .rs 文件未达逐文件棘轮水位：", file=sys.stderr)
+        for message in failures:
+            print(f"  - {message}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _ratchet_git_base() -> str:
+    """``RATCHET_GIT_BASE``（CI 注入的可信改名基准）；未设置或全 0 时返回空串。"""
+    value = (os.environ.get("RATCHET_GIT_BASE") or "").strip()
+    if not value or value == ZERO_SHA:
+        return ""
+    return value
 
 
 def run_guard(args: argparse.Namespace) -> int:
@@ -488,6 +789,25 @@ def run_guard(args: argparse.Namespace) -> int:
             + "；".join(violations)
         )
 
+    files = baseline_files(head)
+    base_files = baseline_files(base_data)
+    renames = _load_rename_map(base_rev) if base_files else {}
+    file_violations = _file_monotonic_violations(files, base_files, renames, base_rev)
+    if file_violations:
+        print(
+            f"::error::Rust 逐文件水位相对 {base_rev} 回退：" + "；".join(file_violations),
+            file=sys.stderr,
+        )
+        return 1
+    if files != base_files and not _has_new_files_update(head, base_data):
+        if effective_bp(head) <= effective_bp(base_data):
+            print(
+                f"::error::逐文件水位相对 {base_rev} 变动，但整体水位未抬升且缺少新增 "
+                "history[].kind=files_update 审计条目（必须由 --write 写入）",
+                file=sys.stderr,
+            )
+            return 1
+
     if not (lower_allowed and violations):
         # 只有「由 lower 条目解释的真实回退」才豁免形态校验；抬升 + 伪造 lower 条目不放行。
         shape = _write_shape_violations(head, base_data)
@@ -498,8 +818,43 @@ def run_guard(args: argparse.Namespace) -> int:
             )
             return 1
 
-    print(f"guard: 通过（有效水位 {_format_bp(effective_bp(head))}，对比基准 {base_rev}）")
+    main_tip = (args.main_tip or "").strip() or None
+    if main_tip is not None:
+        _verify_rev(main_tip)
+        if effective_bp(head) > effective_bp(base_data) or files != base_files:
+            problems = _freshness_violations(head)
+            if problems:
+                print("::error::Rust 覆盖率基线抬升的源码树新鲜度校验失败：" + "；".join(problems), file=sys.stderr)
+                return 1
+        tip_data = _load_reference(main_tip)
+        if tip_data is not None:
+            tip_files = baseline_files(tip_data)
+            if tip_files:
+                tip_renames = _load_rename_map(main_tip)
+                tip_violations = _file_monotonic_violations(files, tip_files, tip_renames, main_tip)
+                if tip_violations:
+                    print(
+                        f"::error::Rust 逐文件水位低于 {main_tip}：" + "；".join(tip_violations),
+                        file=sys.stderr,
+                    )
+                    return 1
+
+    print(f"guard: 通过（有效水位 {_format_bp(effective_bp(head))}，{len(files)} 个 .rs 水位，对比基准 {base_rev}）")
     return 0
+
+
+def _freshness_violations(head: dict[str, Any]) -> list[str]:
+    """抬升基线的源码树新鲜度硬校验（Merge Queue 批处理安全）。"""
+    stored = head.get("source_tree_sha")
+    if not isinstance(stored, str) or not stored:
+        return ["抬升基线缺少 source_tree_sha（必须由 --write 按实测源码树写入）"]
+    current = _compute_source_tree_sha("HEAD")
+    if stored != current:
+        return [
+            f"source_tree_sha {stored[:12]}… 与 HEAD 源码树指纹 {current[:12]}… 不一致"
+            "（自动写回工件已陈旧，需基于最新 main 重跑写回）"
+        ]
+    return []
 
 
 def _timestamp(value: str | None) -> str:
@@ -508,18 +863,93 @@ def _timestamp(value: str | None) -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _atomic_write(path: Path, data: dict[str, Any]) -> None:
-    """临时文件 + ``os.replace`` 原子替换，输出格式稳定便于 diff。"""
-    payload = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    handle, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f"{path.name}.", suffix=".tmp")
-    tmp_path = Path(tmp_name)
+def _sha256_file(path: Path) -> str:
+    if not path.is_file():
+        raise RatchetInputError(f"文件不存在，无法核验指纹: {path}")
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _load_coverage_meta(path: Path | None) -> dict[str, str]:
+    """加载 sidecar 实测工件自带的快照元数据（写回新鲜度核验的唯一依据）。"""
+    if path is None:
+        raise RatchetInputError("--write 必须提供 --coverage-meta（写回新鲜度核验）")
+    if not path.is_file():
+        raise RatchetInputError(f"覆盖率快照元数据不存在: {path}")
     try:
-        with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(payload)
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise RatchetInputError(f"{path} 不是合法 JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RatchetInputError(f"{path} 根节点必须为 JSON 对象")
+    keys = ("source_sha", "source_tree_sha", "pyproject_sha256")
+    missing = [key for key in keys if not isinstance(data.get(key), str) or not data[key].strip()]
+    if missing:
+        raise RatchetInputError(f"{path} 缺少非空字段: {', '.join(missing)}")
+    _require_sha256(data["source_tree_sha"], "meta.source_tree_sha")
+    _require_sha256(data["pyproject_sha256"], "meta.pyproject_sha256")
+    return {key: str(data[key]) for key in keys}
+
+
+def _expected_tree_sha(explicit: str | None) -> str:
+    """写回目标的源码树指纹：显式给出则校验格式，否则按 ``origin/main`` 现算。"""
+    if explicit is not None:
+        return _require_sha256(explicit.strip(), "--expected-tree-sha")
+    return _compute_source_tree_sha(DEFAULT_TREE_REV)
+
+
+def _normalize_to_v2(data: dict[str, Any]) -> dict[str, Any]:
+    """把 v1 基线在内存中补成 v2 形态（写回时落盘为 v2）。"""
+    data.setdefault("files", {})
+    data["schema_version"] = SCHEMA_VERSION
+    data.setdefault("file_step_bp", FILE_STEP_BP)
+    data.setdefault("file_cap_bp", FILE_CAP_BP)
+    data.setdefault("new_file_min_bp", NEW_FILE_MIN_BP)
+    return data
+
+
+def _migrate_files(entries: dict[str, dict[str, int]], renames: dict[str, str]) -> dict[str, dict[str, int]]:
+    """按重命名映射迁键；冲突时取更严的 ``max(bp)`` / ``min(missing)``。"""
+    migrated: dict[str, dict[str, int]] = {}
+    for old_path, entry in entries.items():
+        new_path = renames.get(old_path, old_path)
+        previous = migrated.get(new_path)
+        if previous is None:
+            migrated[new_path] = dict(entry)
+            continue
+        migrated[new_path] = {
+            "bp": max(previous["bp"], entry["bp"]),
+            "missing": min(previous["missing"], entry["missing"]),
+        }
+    return migrated
+
+
+def _next_file_entry(
+    previous: dict[str, int] | None,
+    counts: dict[str, int],
+    *,
+    step_bp: int,
+    cap_bp: int,
+    noise_margin_bp: int,
+) -> dict[str, int]:
+    """逐文件单向抬升：``max(prev, min(cap, 量化(实测 - 余量)))``，missing 只降不升。"""
+    measured = measured_bp(counts["hit"], counts["total"])
+    missing = counts["total"] - counts["hit"]
+    hard_floor = int(previous["bp"]) if previous is not None else 0
+    try:
+        next_bp = ratchet_common.quantize_watermark_bp(
+            measured,
+            hard_floor,
+            noise_margin_bp=noise_margin_bp,
+            step_bp=step_bp,
+            cap_bp=min(cap_bp, _FULL_BP - 1),
+            hard_floor_bp=0,
+        )
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(str(exc)) from exc
+    return {
+        "bp": next_bp,
+        "missing": min(previous["missing"], missing) if previous is not None else missing,
+    }
 
 
 def run_write(args: argparse.Namespace) -> int:
@@ -528,14 +958,31 @@ def run_write(args: argparse.Namespace) -> int:
     if not args.run_url or not args.run_url.strip():
         raise RatchetInputError("--write 必须提供非空 --run-url（抬升审计来源）")
     run_url = args.run_url.strip()
-    hit, total, _lf_total, _lh_total = parse_lcov(args.lcov)
+
+    # 新鲜度核验先行：元数据与目标源码树 / 当前 pyproject 不一致时安全跳过，绝不写入陈旧水位。
+    meta = _load_coverage_meta(args.coverage_meta)
+    expected_tree = _expected_tree_sha(args.expected_tree_sha)
+    pyproject_sha = _sha256_file(ROOT / "pyproject.toml")
+    expected_sha = (args.expected_sha or "").strip()
+    stale: list[str] = []
+    if meta["source_tree_sha"] != expected_tree:
+        stale.append(f"工件 source_tree_sha {meta['source_tree_sha'][:12]}… != 目标 {expected_tree[:12]}…")
+    if meta["pyproject_sha256"] != pyproject_sha:
+        stale.append(f"工件 pyproject_sha256 {meta['pyproject_sha256'][:12]}… != 当前 {pyproject_sha[:12]}…")
+    if expected_sha and meta["source_sha"] != expected_sha:
+        stale.append(f"工件 source_sha {meta['source_sha'][:12]}… != 目标 {expected_sha[:12]}…")
+    if stale:
+        print("::warning::sidecar 覆盖率工件与目标源码树不一致，安全跳过写回：" + "；".join(stale))
+        return 0
+
+    (hit, total, _lf_total, _lh_total), files = parse_lcov_files(args.lcov)
     measured = measured_bp(hit, total)
-    baseline = load_baseline(args.baseline)
+    baseline = _normalize_to_v2(load_baseline(args.baseline))
     now = _timestamp(args.now)
 
     previous = baseline["last_observed"]
     history: list[dict[str, Any]] = [entry for entry in baseline["history"] if isinstance(entry, dict)]
-    denominator_recorded = False
+    denominator_payload: dict[str, Any] | None = None
     if previous["total"] > 0 and total < previous["total"] * DENOMINATOR_SHRINK_RATIO:
         reason = (args.reason or "").strip()
         if not reason:
@@ -543,31 +990,62 @@ def run_write(args: argparse.Namespace) -> int:
                 f"覆盖率分母（DA 记录总数）从 {previous['total']} 缩水到 {total}（>2%），"
                 "疑似删模块 / 改统计口径；确属口径调整须显式传 --reason（将记录 denominator 条目）"
             )
-        history.append(
-            {
-                "kind": "denominator",
-                "from_total": previous["total"],
-                "to_total": total,
-                "reason": reason,
-                "at": now,
-            }
-        )
-        denominator_recorded = True
+        denominator_payload = {
+            "kind": "denominator",
+            "from_total": previous["total"],
+            "to_total": total,
+            "reason": reason,
+            "at": now,
+        }
+    denominator_recorded = denominator_payload is not None
 
     effective = effective_bp(baseline)
     candidate = max(effective, measured - baseline["noise_margin_bp"])
     raised = candidate > effective
-    if not raised and not denominator_recorded:
+
+    # 逐文件：迁键 → 抬升/建档 → 回收已删除文件。整体未抬升时也要独立写回（解耦早退）。
+    existing_files = baseline_files(baseline)
+    renames: dict[str, str] = {}
+    if baseline.get("baseline_commit"):
+        try:
+            renames = ratchet_common.detect_git_renames(baseline["baseline_commit"])
+        except ratchet_common.RatchetError as exc:
+            raise RatchetInputError(f"重命名检测失败（{baseline['baseline_commit']}）: {exc}") from exc
+    migrated = _migrate_files(existing_files, renames)
+    step_bp = int(baseline.get("file_step_bp", FILE_STEP_BP))
+    cap_bp = int(baseline.get("file_cap_bp", FILE_CAP_BP))
+    updated_files: dict[str, dict[str, int]] = {}
+    raised_paths: list[str] = []
+    added_paths: list[str] = []
+    for path, counts in sorted(files.items()):
+        previous_entry = migrated.get(path)
+        entry = _next_file_entry(
+            previous_entry,
+            counts,
+            step_bp=step_bp,
+            cap_bp=cap_bp,
+            noise_margin_bp=FILE_NOISE_MARGIN_BP,
+        )
+        updated_files[path] = entry
+        if previous_entry is None:
+            added_paths.append(path)
+        elif entry["bp"] > previous_entry["bp"] or entry["missing"] < previous_entry["missing"]:
+            raised_paths.append(path)
+    retired_paths = sorted(set(migrated) - set(files))
+    renamed_paths = sorted(f"{old}->{new}" for old, new in renames.items() if old in migrated and new in updated_files)
+    files_changed = updated_files != existing_files
+
+    if not raised and not denominator_recorded and not files_changed:
         print(
             f"write: 无需抬升（实测 {_format_bp(measured)}，余量 {baseline['noise_margin_bp']}bp，"
-            f"有效水位 {_format_bp(effective)}）"
+            f"有效水位 {_format_bp(effective)}；{len(updated_files)} 个 .rs 水位均已饱和）"
         )
         return 0
 
     if raised:
         baseline["min_line_bp"] = candidate
         baseline["watermark_bp"] = candidate
-        entry: dict[str, Any] = {
+        entry_payload: dict[str, Any] = {
             "kind": "raise",
             "from_bp": effective,
             "to_bp": candidate,
@@ -576,8 +1054,25 @@ def run_write(args: argparse.Namespace) -> int:
         }
         reason = (args.reason or "").strip()
         if reason:
-            entry["reason"] = reason
-        history.append(entry)
+            entry_payload["reason"] = reason
+        history.append(entry_payload)
+    elif files_changed:
+        history.append(
+            {
+                "kind": "files_update",
+                "files_raised": len(raised_paths),
+                "files_added": len(added_paths),
+                "files_retired": len(retired_paths),
+                "files_renamed": len(renamed_paths),
+                "files_total": len(updated_files),
+                "at": now,
+            }
+        )
+    if denominator_payload is not None:
+        history.append(denominator_payload)
+    baseline["files"] = updated_files
+    baseline["baseline_commit"] = expected_sha or baseline.get("baseline_commit")
+    baseline["source_tree_sha"] = expected_tree
     baseline["updated_at"] = now
     baseline["updated_by_run"] = run_url
     baseline["last_observed"] = {
@@ -589,19 +1084,33 @@ def run_write(args: argparse.Namespace) -> int:
     }
     baseline["history"] = history[-HISTORY_LIMIT:]
     validate_baseline(baseline)
-    _atomic_write(args.baseline, baseline)
+    try:
+        ratchet_common.atomic_write_text(args.baseline, json.dumps(baseline, indent=2, ensure_ascii=False) + "\n")
+    except ratchet_common.RatchetError as exc:
+        raise RatchetInputError(f"写回基线失败: {exc}") from exc
     if raised:
         print(
             f"write: Rust 覆盖率水位 {_format_bp(effective)} -> {_format_bp(candidate)}"
-            f"（实测 {_format_bp(measured)}，DA 分母 {total}）"
+            f"（实测 {_format_bp(measured)}，DA 分母 {total}，{len(updated_files)} 个 .rs 水位）"
         )
     else:
-        print(f"write: 仅登记分母口径调整（{previous['total']} -> {total}），水位保持 {_format_bp(effective)}")
+        print(
+            f"write: 仅更新逐文件水位与实测来源（整体保持 {_format_bp(effective)}）："
+            f"抬升 {len(raised_paths)} / 新增 {len(added_paths)} / 回收 {len(retired_paths)} / 改名 {len(renamed_paths)}"
+        )
+    for path in raised_paths:
+        print(f"  ~ {path}: {updated_files[path]['bp']}bp/{updated_files[path]['missing']}")
+    for path in added_paths:
+        print(f"  + {path}: {updated_files[path]['bp']}bp/{updated_files[path]['missing']}")
+    for path in retired_paths:
+        print(f"  - {path}（已从 lcov 消失，回收条目）")
+    for pair in renamed_paths:
+        print(f"  > {pair}（改名继承）")
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Rust sidecar 行覆盖率单向棘轮门禁（整数基点 + 双字段水位）")
+    parser = argparse.ArgumentParser(description="Rust sidecar 行覆盖率单向棘轮门禁（整数基点 + 逐文件水位）")
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--print-threshold", dest="print_threshold", action="store_true", help="打印有效水位百分数")
     mode.add_argument("--check", action="store_true", help="用 lcov 的 DA 记录校验实测是否达门槛")
@@ -609,7 +1118,27 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--write", action="store_true", help="按实测值抬升基线")
     parser.add_argument("--baseline", type=Path, default=ROOT / BASELINE_NAME, help="基线文件路径（HEAD 侧）")
     parser.add_argument("--lcov", type=Path, default=None, help="cargo llvm-cov 生成的 lcov.info 路径")
-    parser.add_argument("--base", default=None, help="对比基准 rev（PR: origin/main）")
+    parser.add_argument("--base", default=None, help="对比基准 rev（PR: merge-base / origin/main）")
+    parser.add_argument("--main-tip", dest="main_tip", default=None, help="远端 main tip（D6 双基准）")
+    parser.add_argument(
+        "--check-source-completeness",
+        dest="source_completeness",
+        action="store_true",
+        help="--check 额外核验 src/ 下全部非空 .rs 都出现在 lcov（防截断）",
+    )
+    parser.add_argument(
+        "--coverage-meta",
+        type=Path,
+        default=None,
+        help="sidecar 实测快照元数据（--write 必填：source_sha / source_tree_sha / pyproject_sha256）",
+    )
+    parser.add_argument(
+        "--expected-tree-sha",
+        dest="expected_tree_sha",
+        default=None,
+        help=f"写回目标的 Rust 源码树指纹（缺省按 {DEFAULT_TREE_REV} 现算）",
+    )
+    parser.add_argument("--expected-sha", dest="expected_sha", default=None, help="写回目标的提交 SHA（可选）")
     parser.add_argument("--run-url", dest="run_url", default="", help="写入 last_observed / history 的流水线链接")
     parser.add_argument("--reason", default=None, help="分母口径调整理由（缩水 >2%% 时必填）")
     parser.add_argument("--now", default=None, help="覆盖时间戳（测试用）")
@@ -624,7 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.check:
             if args.lcov is None:
                 raise RatchetInputError("--check 必须提供 --lcov")
-            return run_check(args.lcov, args.baseline)
+            return run_check(args.lcov, args.baseline, source_completeness=args.source_completeness)
         if args.guard:
             return run_guard(args)
         return run_write(args)
