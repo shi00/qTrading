@@ -10,11 +10,13 @@ import csv
 import hashlib
 import io
 import json
+import re
 import struct
 import sys
 from pathlib import Path
 import tempfile
 import time
+import warnings
 import zipfile
 import zlib
 from dataclasses import replace
@@ -1185,6 +1187,12 @@ _DATE_STYLES = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 </cellXfs>
 </styleSheet>"""
 
+# `_DATE_STYLES` 故意不写 <cellStyles>：openpyxl 对每个打开的工作簿各提示一次「样式表无默认样式」，
+# 解析器为公式/缓存双视图各开一次工作簿，故每个用例固定收到 2 条该提示。
+_NO_DEFAULT_STYLE_WARNING = r"Workbook contains no default style"
+# 故意构造越界日期序列的提示：只匹配库的稳定片段，不写死尾句（换版本时不静默通过，而是断言失败）。
+_OUT_OF_RANGE_DATE_WARNING = r"is marked as a date but the serial value 999999999999999 is outside the limits for dates"
+
 
 def _typed_rows(rows_xml: str, *, styles: str | None = None) -> bytes:
     sheet = (
@@ -1270,7 +1278,14 @@ class TestXlsxCellTypeEvidence:
 
     def test_date_keeps_serial_and_epoch(self) -> None:
         data = _typed_rows('<row r="1"><c r="A1" s="1"><v>45000</v></c></row>', styles=_DATE_STYLES)
-        cell = _xlsx_cells(_parse(AttachmentKind.XLSX, data))["A1"]
+        # openpyxl 的「无默认样式」提示在此被精确接管：条数与文本都断言，任何新增提示都会让用例失败，
+        # 不再逸出到 pytest 汇总（catch_warnings 退出即恢复原 filter，不削弱全局 -W error）。
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cell = _xlsx_cells(_parse(AttachmentKind.XLSX, data))["A1"]
+        assert len(caught) == 2
+        assert all(warning.category is UserWarning for warning in caught)
+        assert all(re.search(_NO_DEFAULT_STYLE_WARNING, str(warning.message)) for warning in caught)
         assert cell["value"]["raw_type"] == "datetime"
         assert cell["value"]["serial"] == "45000"
         assert cell["value"]["date_epoch"] == "1904"
@@ -1672,7 +1687,16 @@ class TestXlsxBadCacheStableErrors:
     def test_out_of_range_date_serial_marked_error_not_applicable(self) -> None:
         # 日期序列越界：openpyxl 以 Excel 错误词法返回 #VALUE!，缓存必须记为 error 且不宣称可适用。
         rows = '<row r="1"><c r="A1" s="1"><f>1+1</f><v>999999999999999</v></c></row>'
-        cell = _xlsx_cells(_parse(AttachmentKind.XLSX, _typed_rows(rows, styles=_DATE_STYLES)))["A1"]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cell = _xlsx_cells(_parse(AttachmentKind.XLSX, _typed_rows(rows, styles=_DATE_STYLES)))["A1"]
+        # 2 条「无默认样式」（双视图各 1 次）+ 1 条越界日期提示：后者是用例刻意构造的输入，
+        # 这里连同类提示一并断言条数与文本，确保告警不再逸出。
+        assert len(caught) == 3
+        assert all(warning.category is UserWarning for warning in caught)
+        messages = [str(warning.message) for warning in caught]
+        assert sum(re.search(_NO_DEFAULT_STYLE_WARNING, message) is not None for message in messages) == 2
+        assert sum(re.search(_OUT_OF_RANGE_DATE_WARNING, message) is not None for message in messages) == 1
         meta = cell["xlsx_cell_meta"]
         assert meta["cache_present"] is True
         assert meta["cache_applicable"] is None
