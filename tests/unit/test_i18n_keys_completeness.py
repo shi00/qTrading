@@ -1,6 +1,8 @@
 import ast
 import json
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 import pytest
@@ -12,121 +14,48 @@ pytestmark = pytest.mark.unit
 
 _CJK_PATTERN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 
-# OSS-04：动态引用键白名单（精确枚举，非前缀豁免）。
-# 这些键在生产/测试代码中以 f-string 动态拼接引用，AST 静态扫描无法检出其字面引用，
-# 但运行时真实使用——必须存在于 locale（受 test_no_new_unreferenced_i18n_keys 断言守护），
-# 且不得登记进死键 baseline（互斥断言）。新增动态键时在此显式追加。
-_DYNAMIC_KEY_ALLOWLIST: frozenset[str] = frozenset(
-    {
-        # data/data_processor.py: report_step(1..6) → I18n.get(f"init_step_{step_num}")
-        "init_step_1",
-        "init_step_2",
-        "init_step_3",
-        "init_step_4",
-        "init_step_5",
-        "init_step_6",
-        # ui/views/settings_tabs/tier_api_panel.py + ui/components/config_panels/tushare_config_panel.py:
-        # TUSHARE_POINT_TIERS → I18n.get(f"sys_tier_{tier}_label")
-        "sys_tier_points_120_label",
-        "sys_tier_points_2000_label",
-        "sys_tier_points_5000_label",
-        "sys_tier_points_10000_label",
-        "sys_tier_points_15000_label",
-        # services/ai_service/news_classifier.py: I18n.get(f"news_l1_{l1_code}", l1_code)
-        # 枚举源 utils/config_models.py NEWS_CATEGORY_MAP 全集 5 L1
-        "news_l1_finance",
-        "news_l1_industry",
-        "news_l1_macro_economy",
-        "news_l1_geopolitics",
-        "news_l1_other",
-        # services/ai_service/news_classifier.py: I18n.get(f"news_l2_{l2_code}", l2_code)
-        # 枚举源 NEWS_CATEGORY_MAP 全集 17 L2
-        "news_l2_a_stock",
-        "news_l2_hk_us",
-        "news_l2_intl_macro",
-        "news_l2_fiscal_policy",
-        "news_l2_futures",
-        "news_l2_forex",
-        "news_l2_consumer",
-        "news_l2_energy",
-        "news_l2_energy_sector",
-        "news_l2_financial_sector",
-        "news_l2_entertainment",
-        "news_l2_livelihood",
-        "news_l2_conflict",
-        "news_l2_precious_metals",
-        "news_l2_macro_policy",
-        "news_l2_macro_data",
-        "news_l2_tech",
-        # ui/components/config_panels/llm_config_panel.py: I18n.get(f"llm_provider_{provider_id}")
-        # 枚举源同文件 provider_id 硬编码清单（deepseek..minimax / openai..mistral）
-        "llm_provider_openai",
-        "llm_provider_anthropic",
-        "llm_provider_azure",
-        "llm_provider_google",
-        "llm_provider_mistral",
-        "llm_provider_qwen",
-        "llm_provider_moonshot",
-        "llm_provider_minimax",
-        "llm_provider_deepseek",
-        "llm_provider_zhipu",
-        "llm_provider_custom",
-        # ui/viewmodels/llm_config_panel_view_model.py: llm_switch_provider_hint 的
-        # provider_key → I18n.get(f"llm_provider_{provider_id}")，枚举源 LLM_PROVIDERS 全集（含 custom）
-        # ui/views/settings_tabs/data_source_tab.py: I18n.get(f"quality_tier_{result.quality_tier}")
-        # 枚举源 quality_tier 取值域 0-3
-        "quality_tier_0",
-        "quality_tier_1",
-        "quality_tier_2",
-        "quality_tier_3",
-        # ui/views/decision_center_panel.py: I18n.get(f"agent_decision_consent_state_{state}")
-        # 枚举源 DataConsentState 取值域（pending/approved/revoked/expired）；
-        # unknown 为静态引用（同文件 _consent_state_label 回退分支），不登记在此
-        "agent_decision_consent_state_pending",
-        "agent_decision_consent_state_approved",
-        "agent_decision_consent_state_revoked",
-        "agent_decision_consent_state_expired",
-    }
+# OSS-04：动态引用键白名单与死键扫描口径已下沉 scripts/ratchet_common.py
+# （测试与常驻 `--i18n-guard` 共用，避免两份实现漂移；白名单仍精确枚举，非前缀豁免）。
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent / "scripts"))
+
+from ratchet_common import (  # noqa: E402 - sys.path 注入后导入
+    I18N_BASELINE_DEFAULT,
+    I18N_DYNAMIC_KEY_ALLOWLIST as _DYNAMIC_KEY_ALLOWLIST,
+    RatchetError,
+    collect_unreferenced_i18n_keys,
+    i18n_growth_violations,
+    load_i18n_baseline,
 )
 
-# OSS-04：baseline 死键数上限（棘轮天花板），必须与 tests/i18n_dead_keys_baseline.json 的
-# count 严格一致（当前 214），由 test_no_new_unreferenced_i18n_keys 断言守护。
-# 新增死键不得上调本常量（否则棘轮失效）；清理死键递减后须在同一提交同步下调，
-# 防止「塞键 + count 同步递增」或天花板虚高静默放宽棘轮（对抗检视 D-2 加固）。
-_BASELINE_CEILING = 214
 
-# 负向用例注入的伪造 baseline 计数：问题事实为「215 超过天花板 214」。
-# 硬编码而非 _BASELINE_CEILING + 1，确保天花板被上调到 215 时该用例会失败（变异可检出）。
-_EXCESS_BASELINE_COUNT = 215
+def _load_baseline_with_ratchet(baseline_path: Path) -> tuple[set[str], int]:
+    """读取 i18n 死键 baseline 并校验 count 自洽。
 
-
-def _load_baseline_with_ratchet(baseline_path: Path, ceiling: int) -> tuple[set[str], int]:
-    """读取 i18n 死键 baseline 并校验计数自洽性与棘轮天花板。
-
-    OSS-04 断言 c/e/f 的纯函数化入口：接收 baseline 路径与天花板，便于负向用例
-    用 tmp_path 注入伪造 baseline 验证天花板确实拦截，而不污染真实 baseline 文件。
+    棘轮单调性不再依赖硬编码 ``_BASELINE_CEILING``：由 ``--i18n-guard``（常驻 CI）与
+    本文件「相对 origin/main 前一版本只减不增」断言守护；``load_i18n_baseline`` 对
+    ``count != len(keys)`` 直接 fail-closed（改 count 冒充收缩会被拦截）。
     """
-    with open(baseline_path, encoding="utf-8") as f:
-        baseline_data = json.load(f)
-    baseline_keys = set(baseline_data.get("keys", []))
-    baseline_count = baseline_data.get("count", len(baseline_keys))
+    return load_i18n_baseline(baseline_path)
 
-    # OSS-04 断言 c：baseline JSON 自洽（keys 与 count 漂移须先核对再改）
-    if len(baseline_keys) != baseline_count:
-        raise AssertionError("i18n_dead_keys_baseline.json 的 count 与 keys 数量不一致，请核对后同步")
-    # OSS-04 断言 e：棘轮天花板，防塞键 + count 同步递增绕过
-    if baseline_count > ceiling:
-        raise AssertionError(
-            f"baseline count ({baseline_count}) 超过棘轮天花板 {ceiling}；"
-            f"死键只减不增，清理后须下调 _BASELINE_CEILING 而非上调"
-        )
-    # OSS-04 断言 f：天花板须与当前 baseline count 严格一致，防天花板虚高静默放宽棘轮
-    if ceiling != baseline_count:
-        raise AssertionError(
-            f"i18n dead-key 棘轮天花板 (_BASELINE_CEILING={ceiling}) 与当前 baseline "
-            f"count ({baseline_count}) 不一致；新增死键不得上调天花板，清理死键后须同步下调"
-        )
-    return baseline_keys, baseline_count
+
+def _previous_baseline_keys() -> set[str] | None:
+    """读取 origin/main 上的前一版本 baseline keys（不可用时返回 None，仅本机浅历史降级）。"""
+    result = subprocess.run(
+        ["git", "show", f"origin/main:{I18N_BASELINE_DEFAULT}"],
+        cwd=Path(__file__).resolve().parent.parent.parent,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        document = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None
+    keys = document.get("keys") if isinstance(document, dict) else None
+    return {key for key in keys if isinstance(key, str)} if isinstance(keys, list) else None
 
 
 def _collect_duplicate_keys(path: Path) -> list[str]:
@@ -450,14 +379,15 @@ class TestI18nKeysCompleteness(unittest.TestCase):
            摘 baseline 键 + 减 count」四处修改（任一中间态提交都会被本组断言拦截）
         4. len(baseline keys) == count：baseline JSON 自洽，防 count 虚高静默放宽棘轮
         5. baseline 与 allowlist 互斥：动态活键不得登记进死键 baseline（语义分离）
-        6. _BASELINE_CEILING == count 且 count ≤ _BASELINE_CEILING：棘轮天花板，防「塞键 +
-           count 同步递增」绕过棘轮；天花板虚高或清理死键后未同步下调同样 FAIL
+        6. 跨版本只减不增：相对 origin/main 前一版本 baseline 不得出现新增键（替代原硬编码
+           `_BASELINE_CEILING=214`）；浅历史下降级为「仅本版本自洽」，CI 的 `--i18n-guard`
+           以 `--base`/`--main-tip` 双基准兜底
         """
         project_root = Path(__file__).parent.parent.parent
         baseline_path = project_root / "tests" / "i18n_dead_keys_baseline.json"
         self.assertTrue(baseline_path.exists(), f"Missing i18n dead keys baseline: {baseline_path}")
 
-        baseline_keys, baseline_count = _load_baseline_with_ratchet(baseline_path, _BASELINE_CEILING)
+        baseline_keys, baseline_count = _load_baseline_with_ratchet(baseline_path)
 
         zh_keys = self._load_keys("zh_CN")
 
@@ -482,29 +412,7 @@ class TestI18nKeysCompleteness(unittest.TestCase):
             f"清理死键须在同一提交完成：删 zh 键 + 删 en 键 + 摘 baseline 条目 + 减 count",
         )
 
-        used_strings: set[str] = set()
-        scanned_dirs = ["ui", "core", "data", "services", "strategies", "utils", "app", "tests"]
-        for d in scanned_dirs:
-            target_dir = project_root / d
-            if not target_dir.exists():
-                continue
-            for py_file in target_dir.rglob("*.py"):
-                try:
-                    tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"), filename=str(py_file))
-                    for node in ast.walk(tree):
-                        if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                            used_strings.add(node.value)
-                # NOTE(lazy): 扫描失败静默跳过. ceiling: 语法错误文件. upgrade: 引入扫描失败计数告警.
-                # fail-safe 方向：used_strings 缺失只会放大 unreferenced_keys（假阳性 FAIL），不会漏检。
-                except Exception:
-                    pass
-
-        # 动态拼接前缀（运行时拼键，静态不可检查）：col_/tab_ 由派生逻辑按约定拼接；
-        # _DYNAMIC_KEY_ALLOWLIST 为精确枚举的动态引用键（见模块级注释）
-        dynamic_prefixes = ("col_", "tab_", "strategy_", "err_")
-        unreferenced_keys = {
-            k for k in zh_keys - used_strings if not k.startswith(dynamic_prefixes)
-        } - _DYNAMIC_KEY_ALLOWLIST
+        _, unreferenced_keys = collect_unreferenced_i18n_keys(project_root)
         new_unreferenced = unreferenced_keys - baseline_keys
 
         self.assertFalse(
@@ -517,6 +425,18 @@ class TestI18nKeysCompleteness(unittest.TestCase):
             f"Unreferenced i18n keys count ({len(unreferenced_keys)}) exceeded baseline ({baseline_count}). "
             f"Ratchet invariant violated: dead key count may only decrease.",
         )
+
+        # OSS-04 跨版本守卫（替代原硬编码 _BASELINE_CEILING=214）：相对 origin/main
+        # 前一版本 baseline 只减不增；浅历史/无远端时降级为「仅本版本自洽」（CI 的
+        # --i18n-guard 会以 --require 语义兜底）。
+        previous_keys = _previous_baseline_keys()
+        if previous_keys is not None:
+            growth = i18n_growth_violations(previous_keys, baseline_keys)
+            self.assertFalse(
+                growth,
+                "i18n 死键 baseline 相对 origin/main 出现新增（只减不增）："
+                f"{growth}；新增未引用键须先修复引用，不得登记进 baseline",
+            )
 
 
 @pytest.fixture()
@@ -558,27 +478,31 @@ class TestScreenerPresetMessageRendering:
         assert "示例方案" in rendered, f"{locale} {key} 未渲染方案名: {rendered!r}"
 
 
-def test_baseline_ceiling_rejects_excess_dead_keys(tmp_path: Path) -> None:
-    """负向用例：伪造 baseline count=215 必须被棘轮天花板 214 拦截。
+def test_baseline_growth_rejected(tmp_path: Path) -> None:
+    """负向用例：伪造「相对旧版本新增死键」的 baseline 必须被守卫拦截。
 
-    正向用例对真实 baseline（count == _BASELINE_CEILING == 214）只能证明「计数相等」，
-    无法区分天花板是否真的拦截；本用例向 tmp_path 注入超过天花板的伪造 baseline，
-    证明超出即失败，且失败信息含天花板与超限计数，不污染真实 baseline 文件。
+    不再依赖硬编码天花板：用 tmp_path 构造 old/new 两份 baseline，证明
+    ``i18n_growth_violations`` 对新增键返回违规，且 ``load_i18n_baseline`` 对
+    ``count != len(keys)`` 的伪造收缩 fail-closed（不污染真实 baseline）。
     """
-    fake_keys = [f"dead_key_{i}" for i in range(_EXCESS_BASELINE_COUNT)]
-    fake_baseline = tmp_path / "i18n_dead_keys_baseline.json"
-    fake_baseline.write_text(
-        json.dumps({"count": _EXCESS_BASELINE_COUNT, "keys": fake_keys}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    previous = tmp_path / "previous.json"
+    previous.write_text(json.dumps({"count": 1, "keys": ["dead_key_0"]}), encoding="utf-8")
+    current = tmp_path / "current.json"
+    current.write_text(json.dumps({"count": 2, "keys": ["dead_key_0", "dead_key_1"]}), encoding="utf-8")
 
-    with pytest.raises(AssertionError) as exc_info:
-        _load_baseline_with_ratchet(fake_baseline, _BASELINE_CEILING)
+    previous_keys, previous_count = load_i18n_baseline(previous)
+    current_keys, current_count = load_i18n_baseline(current)
+    assert previous_count == 1
+    assert current_count == 2
+    violations = i18n_growth_violations(previous_keys, current_keys)
+    assert violations, "新增死键必须被识别为违规"
+    assert "新增死键" in violations[0]
 
-    message = str(exc_info.value)
-    assert "超过棘轮天花板" in message
-    assert str(_EXCESS_BASELINE_COUNT) in message
-    assert str(_BASELINE_CEILING) in message
+    broken = tmp_path / "broken.json"
+    broken.write_text(json.dumps({"count": 3, "keys": ["dead_key_0"]}), encoding="utf-8")
+    with pytest.raises(RatchetError) as excinfo:
+        load_i18n_baseline(broken)
+    assert "count" in str(excinfo.value)
 
 
 if __name__ == "__main__":

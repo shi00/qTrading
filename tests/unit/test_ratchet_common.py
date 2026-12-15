@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -210,3 +211,73 @@ class TestWatermarkSatisfied:
 
     def test_both_branches_fail_blocks(self) -> None:
         assert common.watermark_satisfied(9499, 3, self.ENTRY) is False
+
+
+class TestI18nDeadKeys:
+    """S3-4：死键扫描口径与基线收缩（测试与 CI 共用的纯函数 / CLI）。"""
+
+    def _root(self, tmp_path: Path, keys: list[str], sources: dict[str, str]) -> Path:
+        locale = tmp_path / "locales" / "zh_CN" / "strings.json"
+        locale.parent.mkdir(parents=True)
+        locale.write_text(json.dumps({key: key for key in keys}, ensure_ascii=False), encoding="utf-8")
+        for rel, content in sources.items():
+            target = tmp_path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        return tmp_path
+
+    def _baseline(self, tmp_path: Path, keys: list[str], **extra: object) -> Path:
+        path = tmp_path / "baseline.json"
+        path.write_text(json.dumps({"count": len(keys), "keys": keys, **extra}), encoding="utf-8")
+        return path
+
+    def test_collect_unreferenced_respects_prefix_and_allowlist(self, tmp_path: Path) -> None:
+        root = self._root(
+            tmp_path,
+            ["used_key", "dead_key", "col_dynamic", "init_step_1"],
+            {"ui/view.py": 'I18n.get("used_key")\n'},
+        )
+        zh_keys, unreferenced = common.collect_unreferenced_i18n_keys(root)
+        assert zh_keys == {"used_key", "dead_key", "col_dynamic", "init_step_1"}
+        # 前缀豁免 col_ / 精确白名单 init_step_1 都不计入死键
+        assert unreferenced == {"dead_key"}
+
+    def test_load_baseline_rejects_count_drift(self, tmp_path: Path) -> None:
+        path = tmp_path / "broken.json"
+        path.write_text(json.dumps({"count": 3, "keys": ["a"]}), encoding="utf-8")
+        with pytest.raises(common.RatchetError, match="count"):
+            common.load_i18n_baseline(path)
+
+    def test_growth_violations(self) -> None:
+        assert common.i18n_growth_violations({"a"}, {"a"}) == []
+        violations = common.i18n_growth_violations({"a"}, {"a", "b"})
+        assert violations
+        assert "新增死键 1 个" in violations[0]
+
+    def test_shrink_keeps_only_still_dead_keys(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root = self._root(tmp_path, ["dead_key", "recovered_key"], {"ui/view.py": 'I18n.get("recovered_key")\n'})
+        monkeypatch.setattr(common, "ROOT", root)
+        baseline = self._baseline(tmp_path, ["dead_key", "recovered_key", "faded_key"])
+        assert common.run_i18n_shrink(baseline, snapshot=None, expected_sha=None, expected_tree_sha=None) == 0
+        keys, count = common.load_i18n_baseline(baseline)
+        assert keys == {"dead_key"}
+        assert count == 1
+
+    def test_shrink_refuses_growth(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root = self._root(tmp_path, ["dead_key"], {})
+        monkeypatch.setattr(common, "ROOT", root)
+        baseline = self._baseline(tmp_path, [])
+        assert common.run_i18n_shrink(baseline, snapshot=None, expected_sha=None, expected_tree_sha=None) == 1
+        assert common.load_i18n_baseline(baseline) == (set(), 0)
+
+    def test_check_blocks_new_dead_key(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root = self._root(tmp_path, ["dead_key"], {})
+        monkeypatch.setattr(common, "ROOT", root)
+        baseline = self._baseline(tmp_path, [])
+        assert common.run_i18n_check(baseline) == 1
+
+    def test_check_passes_after_shrink(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root = self._root(tmp_path, ["dead_key"], {})
+        monkeypatch.setattr(common, "ROOT", root)
+        baseline = self._baseline(tmp_path, ["dead_key"])
+        assert common.run_i18n_check(baseline) == 0
