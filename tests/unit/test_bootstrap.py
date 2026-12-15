@@ -2,6 +2,7 @@ import asyncio
 import datetime
 
 from types import SimpleNamespace
+from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -1504,8 +1505,12 @@ class TestAgentWiringProcessReuse:
             first = await initialize_services(self._cache_manager())
             second = await initialize_services(self._cache_manager())
 
-        assert first["agent_wiring"] is ready_wiring
-        assert second["agent_wiring"] is ready_wiring
+        # 返回类型 InitResult 的 agent_wiring 键为 NotRequired（pyright 无法据此取项），
+        # 用例按运行时字典断言，故显式 cast。
+        results = [cast("dict[str, Any]", first), cast("dict[str, Any]", second)]
+
+        assert results[0]["agent_wiring"] is ready_wiring
+        assert results[1]["agent_wiring"] is ready_wiring
         assert wire.await_count == 1, "已就绪接线必须跨会话复用，不得重复接线"
 
     @pytest.mark.asyncio

@@ -8,6 +8,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 
 from data.persistence import agent_migrator
@@ -205,7 +208,7 @@ class TestProvisionRuntimeDatabase:
     """E2E 部署职责替身：幂等补齐运行库与运行角色（静态 DDL，不触 DB）。"""
 
     @staticmethod
-    def _engine_factory(existing: set[str]) -> tuple[list[str], object]:
+    def _engine_factory(existing: set[str]) -> tuple[list[str], Callable[..., Any]]:
         """构造假引擎：``existing`` 中的对象已存在；返回（执行记录, create_engine 替身）。"""
         statements: list[str] = []
 
