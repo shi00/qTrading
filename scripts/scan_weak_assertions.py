@@ -1075,8 +1075,12 @@ def _snapshot_stale_reasons(snapshot: dict[str, object], expected_sha: str, expe
 
 
 def _run_shrink_baseline(args: argparse.Namespace) -> int:
-    """``--shrink-baseline``：按静态快照收缩配额，并推进 ``baseline_commit``。"""
-    path = Path(args.shrink_baseline)
+    """``--shrink-baseline``：按静态快照收缩配额，并推进 ``baseline_commit``。
+
+    基线路径支持两种写法：``--shrink-baseline <path>``（显式）与
+    ``--shrink-baseline --base <path>``（CI Runbook 形态，路径取 ``--base``）。
+    """
+    path = Path(args.shrink_baseline or args.base or _BASELINE_FILE_REL)
     if not args.snapshot:
         raise ScanInputError("--shrink-baseline 需要 --snapshot（常驻 guard 产出的静态快照）")
     snapshot = _load_snapshot(Path(args.snapshot))
@@ -1456,7 +1460,8 @@ def _run_update_baseline(args: argparse.Namespace) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """构造 CLI 解析器（测试与 CI Runbook 契约测试共用，确保命令形态可解析）。"""
     parser = argparse.ArgumentParser(description="扫描测试文件中的弱断言")
     parser.add_argument("--path", default="tests/", help="扫描路径（默认 tests/）")
     parser.add_argument("--strict", action="store_true", help="发现弱断言时返回非零退出码")
@@ -1493,8 +1498,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--shrink-baseline",
+        nargs="?",
+        const="",
         default=None,
-        help="按 --snapshot 的实测配额收缩 baseline（删消失条目 + 单调 min），并推进 baseline_commit",
+        help="按 --snapshot 的实测配额收缩 baseline（删消失条目 + 单调 min），并推进 baseline_commit；"
+        "路径可紧跟参数值，或省略后由 --base 指定（CI Runbook 形态）",
     )
     parser.add_argument("--snapshot", default=None, help="--shrink-baseline 消费的静态快照路径")
     parser.add_argument("--expected-sha", default=None, help="快照/收缩目标提交 SHA（新鲜度校验）")
@@ -1521,12 +1529,16 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="一次性增长授权所属 PR（与 --growth-audit-reason 配合）",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
 
     try:
         if args.guard:
             return _run_guard(args)
-        if args.shrink_baseline:
+        if args.shrink_baseline is not None:
             return _run_shrink_baseline(args)
         if args.dump_snapshot:
             return _run_dump_snapshot(args)

@@ -199,6 +199,41 @@ class TestShrinkBaseline:
         _write_baseline(baseline, [])
         assert module.main(["--shrink-baseline", str(baseline)]) == 2
 
+    def test_flag_form_resolves_path_from_base(self, tmp_path, monkeypatch):
+        """CI 以 flag 形态传入（``--shrink-baseline --base <path>``）：取值可省略，路径取自 --base。"""
+        monkeypatch.setattr(module, "_REPO_ROOT", tmp_path)
+        baseline = tmp_path / "baseline.json"
+        _write_baseline(
+            baseline,
+            [_entry("unit/test_a.py", "assert True"), _entry("unit/test_a.py", "assert 1")],
+            baseline_commit="a" * 40,
+        )
+        snapshot = self._snapshot(tmp_path / "snapshot.json", [_entry("unit/test_a.py", "assert True")])
+        code = module.main(
+            [
+                "--shrink-baseline",
+                "--base",
+                str(baseline),
+                "--snapshot",
+                str(snapshot),
+                "--expected-sha",
+                "a" * 40,
+                "--expected-tree-sha",
+                "b" * 64,
+            ]
+        )
+        assert code == 0
+        assert [entry.source_line for entry in load_baseline(baseline)] == ["assert True"]
+
+
+def test_shrink_baseline_flag_accepts_omitted_value():
+    """`--shrink-baseline` 必须允许省略取值（argparse 兼容 CI 的空格分隔 flag 形态）。"""
+    args = module.build_parser().parse_args(["--shrink-baseline", "--base", "tests/weak_assertion_baseline.json"])
+    assert args.shrink_baseline == ""
+    assert args.base == "tests/weak_assertion_baseline.json"
+    explicit = module.build_parser().parse_args(["--shrink-baseline", "custom.json"])
+    assert explicit.shrink_baseline == "custom.json"
+
 
 class TestDumpSnapshot:
     """--dump-snapshot：弱断言静态快照（metric=weak_assertions）。"""

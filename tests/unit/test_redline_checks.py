@@ -2222,9 +2222,40 @@ class TestGuardMonotonicity:
 
         entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
         base = self._doc({})
-        grow = [{"kind": "grow", "at": "2026-12-15T00:00:00Z", "reason": "CODEOWNERS 批准的合法例外"}]
+        grow = [
+            {
+                "kind": "grow",
+                "rule": "R4_sql",
+                "at": "2026-12-15T00:00:00Z",
+                "reason": "CODEOWNERS 批准的合法例外",
+            }
+        ]
         head = self._doc({"R4_sql": [entry]}, history=grow)
         assert module._guard_violations(head, base) == []
+
+    def test_grow_history_for_other_rule_does_not_unlock(self):
+        """grow 留痕必须按规则绑定：为 R4_sql 扩增不能靠 R20 的 grow 条目放行。"""
+        import check_redlines as module
+
+        entry = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        base = self._doc({})
+        grow = [
+            {
+                "kind": "grow",
+                "rule": "R20",
+                "at": "2026-12-15T00:00:00Z",
+                "reason": "另一条规则的审批",
+            }
+        ]
+        head = self._doc({"R4_sql": [entry]}, history=grow)
+        assert any("R4_sql" in item for item in module._guard_violations(head, base))
+
+    def test_grow_history_without_rule_rejected(self):
+        """grow 条目缺 rule 无法定位放行对象，validate_baseline 必须拒绝。"""
+        document = self._doc({}, history=[{"kind": "grow", "at": "2026-12-14T00:00:00Z", "reason": "缺失 rule"}])
+        with pytest.raises(RedlineBaselineError) as excinfo:
+            validate_baseline(document)
+        assert "rule" in str(excinfo.value)
 
     def test_new_rule_block_requires_bootstrap_rule(self):
         import check_redlines as module

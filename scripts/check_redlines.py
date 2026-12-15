@@ -1897,6 +1897,12 @@ def _validate_history_entry(entry: object) -> None:
         rule = entry.get("rule")
         if rule not in _FROZEN_RULES:
             raise RedlineBaselineError(f"history(bootstrap_rule) 的 rule 必须为 {list(_FROZEN_RULES)}，实际: {rule!r}")
+    if kind == "grow":
+        rule = entry.get("rule")
+        if rule not in _FROZEN_RULES:
+            raise RedlineBaselineError(
+                f"history(grow) 的 rule 必须为 {list(_FROZEN_RULES)}（扩增须按规则逐条登记，实际: {rule!r}）"
+            )
 
 
 def validate_baseline(data: object, label: str = BASELINE_NAME, *, allow_v1: bool = False) -> None:
@@ -2857,7 +2863,14 @@ def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
         baseline_commit = expected_sha
     elif prune_only and renames and baseline_commit.strip("0"):
         baseline_commit = _resolve_head_sha()
-    history.append({"kind": kind, "at": now, "reason": args.reason.strip()})
+    if previous is None:
+        history.append({"kind": "bootstrap", "at": now, "reason": args.reason.strip()})
+    elif growth:
+        # 扩增必须按规则逐条登记（grow.rule 与脚本守卫粒度一致，防止一条 grow 放行全部规则）。
+        for rule in sorted(growth):
+            history.append({"kind": "grow", "rule": rule, "at": now, "reason": args.reason.strip()})
+    else:
+        history.append({"kind": "shrink", "at": now, "reason": args.reason.strip()})
     counts = {
         rule: typing.cast(int, typing.cast(dict[str, typing.Any], rules_payload[rule])["count"])
         for rule in _FROZEN_RULES
@@ -2919,7 +2932,7 @@ def _guard_violations(head: dict[str, typing.Any], base: dict[str, typing.Any]) 
     base_counts = _counts_by_rule(_document_with_renames(base, renames))
     head_counts = _counts_by_rule(head)
     new_history = [entry for entry in head["history"] if entry not in base["history"]]
-    grow_allowed = any(entry.get("kind") == "grow" for entry in new_history)
+    grow_rules = {entry.get("rule") for entry in new_history if entry.get("kind") == "grow"}
     boot_rules = {entry.get("rule") for entry in new_history if entry.get("kind") == "bootstrap_rule"}
     violations: list[str] = []
     for rule in _FROZEN_RULES:
@@ -2929,10 +2942,10 @@ def _guard_violations(head: dict[str, typing.Any], base: dict[str, typing.Any]) 
             if head_counts[rule] and rule not in boot_rules:
                 violations.append(f"{rule}: 首次纳管规则须新增 history[].kind=bootstrap_rule（rule={rule}）与 reason")
             continue
-        if added and not grow_allowed:
+        if added and rule not in grow_rules:
             violations.append(
                 f"{rule}: 相对基准新增 {sum(added.values())} 处冻结条目（只减不增；"
-                "确需扩增须新增 history[].kind=grow + reason 并经 CODEOWNERS 审批）"
+                f"确需扩增须新增 history[].kind=grow（rule={rule}）+ reason 并经 CODEOWNERS 审批）"
             )
     return violations
 
