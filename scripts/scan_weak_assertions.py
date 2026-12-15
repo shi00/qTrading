@@ -40,14 +40,16 @@
 
 import argparse
 import ast
+import hashlib
 import itertools
 import json
+import os
 import re
 import subprocess
 import sys
 from collections import Counter, deque
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from pathlib import Path
 
@@ -55,8 +57,20 @@ from pathlib import Path
 # utils 包位于仓库根目录，需显式补齐（同 check_theme_contrast.py 等脚本惯例）
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from utils.time_utils import get_now  # noqa: E402 - sys.path 注入后导入
+try:  # 同目录公共棘轮库（scripts/ 已在本脚本 sys.path）
+    import ratchet_common
+except ImportError:  # pragma: no cover - 以 scripts.* 包形式导入时
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ratchet_common
+
+
+def _get_now():
+    """延迟导入 ``utils.time_utils.get_now``（常驻 guard 需纯标准库即可运行）。"""
+    from utils.time_utils import get_now
+
+    return get_now()
 
 
 # Mock 弱断言方法名（不验证调用参数）
@@ -84,6 +98,7 @@ _PRESERVED_METADATA_KEYS = (
     "created_at",
     "policy",
     "stages",
+    "baseline_commit",
 )
 
 # 一次性增长审计条目必填字段（值为空即视为无效，不做豁免）
@@ -677,6 +692,8 @@ def save_baseline(
     path: Path,
     entries: list[WeakAssertion],
     growth_audit_entry: dict[str, object] | None = None,
+    *,
+    baseline_commit: str | None = None,
 ) -> None:
     """序列化 baseline 文件，保留既有 KPI 元数据与历史增长审计。
 
@@ -714,6 +731,8 @@ def save_baseline(
     ]
     if growth_audit:
         data["growth_audit"] = growth_audit
+    if baseline_commit is not None:
+        data["baseline_commit"] = baseline_commit
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
@@ -849,6 +868,288 @@ def check_baseline_shrink(
         if entry["to_total"] == current_total and entry["to_total"] not in old_targets:
             return True, current_total, old_total
     return False, current_total, old_total
+
+
+# ============================================================================
+# 逐文件棘轮（S3-3）：改名继承 / --guard / --shrink-baseline / 静态快照
+# ============================================================================
+
+_SNAPSHOT_SCHEMA_VERSION = 1
+_SNAPSHOT_METRIC = "weak_assertions"
+_BASELINE_FILE_REL = "tests/weak_assertion_baseline.json"
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_TREE_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _git_run(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], capture_output=True, text=True, encoding="utf-8", check=False)
+
+
+def _git_base_env() -> str:
+    value = (os.environ.get("RATCHET_GIT_BASE") or "").strip()
+    return "" if not value or value == "0" * 40 else value
+
+
+def _workspace_baseline_commit(path: Path) -> str | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    value = raw.get("baseline_commit") if isinstance(raw, dict) else None
+    if isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value) and value.strip("0"):
+        return value
+    return None
+
+
+def _baseline_key(git_path: str) -> str | None:
+    """git 路径 → baseline 签名空间（相对 ``tests/``）。"""
+    prefix = "tests/"
+    return git_path[len(prefix) :] if git_path.startswith(prefix) else None
+
+
+def load_rename_map(baseline_path: Path, *, git_base: str | None = None, cached: bool = False) -> dict[str, str]:
+    """baseline 路径的 ``git diff -M50%`` 改名映射（键为相对 ``tests/`` 的路径）。
+
+    与 ``scripts/check_redlines.py`` 同一套信任模型：CI（``RATCHET_GIT_BASE`` / ``--git-base``）
+    只信 base 版本基线中的 ``baseline_commit``（必须为 HEAD 祖先，否则 fail-closed）；本地
+    pre-commit（``cached=True``）比较到 index，未提交的 ``git mv`` 同样被继承。
+    """
+    env_base = (git_base or "").strip() or _git_base_env()
+    anchor = ""
+    if env_base:
+        if _git_run("rev-parse", "--verify", "--quiet", f"{env_base}^{{commit}}").returncode != 0:
+            raise ScanInputError(f"--git-base 指定的 rev 不可用：{env_base}")
+        anchor = env_base
+        content = _git_show_file(env_base, _BASELINE_FILE_REL)
+        if content is not None:
+            try:
+                raw = json.loads(content)
+            except json.JSONDecodeError as exc:
+                raise ScanInputError(f"{env_base}:{_BASELINE_FILE_REL} 不是合法 JSON") from exc
+            if isinstance(raw, dict):
+                value = raw.get("baseline_commit")
+                if isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value):
+                    if _git_run("merge-base", "--is-ancestor", value, "HEAD").returncode != 0:
+                        raise ScanInputError(f"可信基准 baseline_commit {value} 不是 HEAD 祖先，fail-closed")
+                    anchor = value
+    else:
+        anchor = _workspace_baseline_commit(baseline_path) or ""
+        if not anchor:
+            if _git_run("rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+                return {}
+            anchor = "HEAD"
+        if anchor != "HEAD" and _git_run("merge-base", "--is-ancestor", anchor, "HEAD").returncode != 0:
+            print(
+                f"[WARN] baseline_commit {anchor[:12]}… 不是 HEAD 祖先（rebase 后历史重写），本次以 HEAD 为改名基准",
+                file=sys.stderr,
+            )
+            anchor = "HEAD"
+    command = ["diff"]
+    if cached:
+        command.append("--cached")
+    command += ["--find-renames=50%", "--diff-filter=R", "--name-status", "-z", anchor]
+    result = _git_run(*command)
+    if result.returncode != 0:
+        raise ScanInputError(f"git diff 改名检测失败（anchor={anchor}）：{result.stderr.strip()[:200]}")
+    tokens = [token for token in result.stdout.split("\0") if token]
+    mapping: dict[str, str] = {}
+    index = 0
+    while index < len(tokens):
+        status = tokens[index]
+        if status.startswith("R") and index + 2 < len(tokens):
+            old_key = _baseline_key(tokens[index + 1])
+            new_key = _baseline_key(tokens[index + 2])
+            if old_key is not None and new_key is not None:
+                mapping[old_key] = new_key
+            index += 3
+        else:
+            index += 1
+    return mapping
+
+
+def inherit_renames(entries: list[WeakAssertion], renames: dict[str, str]) -> list[WeakAssertion]:
+    """把基线条目按改名映射迁移到新路径（改名文件不判新）。"""
+    if not renames:
+        return entries
+    return [replace(entry, rel_path=renames.get(entry.rel_path, entry.rel_path)) for entry in entries]
+
+
+def _read_git_document(ref: str, file_rel: str) -> dict[str, object] | None:
+    content = _git_show_file(ref, file_rel)
+    if content is None:
+        return None
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise ScanInputError(f"{ref}:{file_rel} 不是合法 JSON") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("entries"), list):
+        raise ScanInputError(f"{ref}:{file_rel} 结构非法（缺 entries 数组）")
+    return data
+
+
+def _signature_counts(entries: list[dict[str, object]]) -> Counter[tuple[str, str, str]]:
+    return Counter(
+        make_signature(str(entry.get("file", "")), str(entry.get("type", "")), str(entry.get("source_line", "")))
+        for entry in entries
+    )
+
+
+def _run_guard(args: argparse.Namespace) -> int:
+    """``--guard``：静态自洽 + 相对 ``--baseline-ref`` / ``--main-tip`` 的只减不增校验。"""
+    baseline_path = Path(args.base) if args.base else Path(_BASELINE_FILE_REL)
+    document = _read_baseline_document(baseline_path)
+    entries = _entries_from_document(document, baseline_path)
+    commit = document.get("baseline_commit")
+    if commit is not None and (not isinstance(commit, str) or _COMMIT_SHA_RE.fullmatch(commit) is None):
+        raise ScanInputError(f"{baseline_path} 的 baseline_commit 必须为 40 位小写十六进制")
+    ref = (args.baseline_ref or "").strip()
+    if not ref:
+        print(f"guard: schema 通过（{len(entries)} 条；未指定 --baseline-ref，仅做静态自洽校验）")
+        return 0
+    ok, current_total, old_total = check_baseline_shrink(baseline_path, ref=ref, require_ref=args.require_baseline_ref)
+    violations: list[str] = []
+    if not ok:
+        violations.append(
+            f"baseline 数量上升：当前 {current_total} > {ref} 的 {old_total}（只减不增；增长须完整 growth_audit）"
+        )
+    main_tip = (args.main_tip or "").strip()
+    if main_tip:
+        tip = _read_git_document(main_tip, _BASELINE_FILE_REL)
+        base = _read_git_document(ref, _BASELINE_FILE_REL)
+        if tip is not None and base is not None:
+            tip_entries = tip.get("entries")
+            base_entries = base.get("entries")
+            if not isinstance(tip_entries, list) or not isinstance(base_entries, list):
+                raise ScanInputError(f"{main_tip}:{_BASELINE_FILE_REL} 缺少 entries 数组")
+            tip_counts = _signature_counts([entry for entry in tip_entries if isinstance(entry, dict)])
+            base_counts = _signature_counts([entry for entry in base_entries if isinstance(entry, dict)])
+            head_counts = Counter(make_signature(e.rel_path, e.issue_type, e.source_line) for e in entries)
+            stale = [sig for sig in head_counts if sig in base_counts and sig not in tip_counts]
+            if stale:
+                violations.append(
+                    f"相对 --main-tip 残留 {len(stale)} 条 main 已清理的弱断言"
+                    "（分支落后，请 rebase 后 --shrink-baseline）"
+                )
+    if violations:
+        print(f"::error::弱断言基线相对基准 {ref} 校验失败（{len(violations)} 项）：", file=sys.stderr)
+        for message in violations:
+            print(f"  - {message}", file=sys.stderr)
+        return 1
+    print(f"guard: 通过（{current_total} 条，对比 {ref}，只减不增）")
+    return 0
+
+
+def _load_snapshot(path: Path) -> dict[str, object]:
+    if not path.is_file():
+        raise ScanInputError(f"静态快照不存在：{path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ScanInputError(f"{path} 不是合法 JSON") from exc
+    if not isinstance(data, dict):
+        raise ScanInputError(f"{path} 根节点必须为 JSON 对象")
+    if data.get("schema_version") != _SNAPSHOT_SCHEMA_VERSION or data.get("metric") != _SNAPSHOT_METRIC:
+        raise ScanInputError(f"{path} 不是 {_SNAPSHOT_METRIC} 快照（metric={data.get('metric')!r}）")
+    payload = data.get("data")
+    if not isinstance(payload, dict) or not isinstance(payload.get("entries"), list):
+        raise ScanInputError(f"{path} 缺少 data.entries")
+    return data
+
+
+def _snapshot_stale_reasons(snapshot: dict[str, object], expected_sha: str, expected_tree_sha: str) -> list[str]:
+    reasons: list[str] = []
+    if expected_sha:
+        if _COMMIT_SHA_RE.fullmatch(expected_sha) is None:
+            raise ScanInputError(f"--expected-sha 必须为 40 位小写十六进制：{expected_sha!r}")
+        if snapshot.get("source_sha") != expected_sha:
+            reasons.append(f"快照 source_sha 与目标 {expected_sha[:12]}… 不一致")
+    if expected_tree_sha:
+        if _TREE_SHA_RE.fullmatch(expected_tree_sha) is None:
+            raise ScanInputError(f"--expected-tree-sha 必须为 64 位小写十六进制：{expected_tree_sha!r}")
+        if snapshot.get("source_tree_sha") != expected_tree_sha:
+            reasons.append("快照 source_tree_sha 与目标源码树不一致")
+    pyproject = _REPO_ROOT / "pyproject.toml"
+    if pyproject.is_file() and snapshot.get("pyproject_sha256") != hashlib.sha256(pyproject.read_bytes()).hexdigest():
+        reasons.append("快照 pyproject_sha256 与当前 pyproject.toml 不一致")
+    return reasons
+
+
+def _run_shrink_baseline(args: argparse.Namespace) -> int:
+    """``--shrink-baseline``：按静态快照收缩配额，并推进 ``baseline_commit``。"""
+    path = Path(args.shrink_baseline)
+    if not args.snapshot:
+        raise ScanInputError("--shrink-baseline 需要 --snapshot（常驻 guard 产出的静态快照）")
+    snapshot = _load_snapshot(Path(args.snapshot))
+    expected_sha = (args.expected_sha or "").strip()
+    reasons = _snapshot_stale_reasons(snapshot, expected_sha, (args.expected_tree_sha or "").strip())
+    if reasons:
+        print("::warning::弱断言静态快照与目标源码树不一致，安全跳过收缩：" + "；".join(reasons))
+        return 0
+    entries = load_baseline(path)
+    renames = load_rename_map(path)
+    entries = inherit_renames(entries, renames)
+    payload = snapshot["data"]
+    snapshot_entries = payload.get("entries") if isinstance(payload, dict) else None
+    if not isinstance(snapshot_entries, list):
+        raise ScanInputError(f"{args.snapshot} 的 data.entries 必须为数组")
+    snapshot_counts = _signature_counts([entry for entry in snapshot_entries if isinstance(entry, dict)])
+    grouped: dict[tuple[str, str, str], list[WeakAssertion]] = {}
+    for entry in entries:
+        grouped.setdefault(make_signature(entry.rel_path, entry.issue_type, entry.source_line), []).append(entry)
+    kept: list[WeakAssertion] = []
+    for signature, rows in grouped.items():
+        kept.extend(rows[: snapshot_counts.get(signature, 0)])
+    kept.sort(key=lambda entry: (entry.rel_path, entry.line_no))
+    previous_commit = _workspace_baseline_commit(path)
+    target_commit = expected_sha or previous_commit or ""
+    if entries == kept and (not target_commit or target_commit == previous_commit):
+        print("弱断言基线无实质变化，不写盘")
+        return 0
+    save_baseline(path, kept, baseline_commit=target_commit or None)
+    print(f"✓ 弱断言基线已收缩：{len(entries)} → {len(kept)} 条（{path}）")
+    return 0
+
+
+def _run_dump_snapshot(args: argparse.Namespace) -> int:
+    """扫描后落盘静态快照（供写回 job 零重扫收缩）。"""
+    root = Path(args.path)
+    if not root.exists():
+        print(f"错误：路径不存在 {root}")
+        return 2
+    issues = scan_directory(root)
+    try:
+        tree_sha = ratchet_common.compute_source_tree_sha("HEAD", "python")
+    except ratchet_common.RatchetError as exc:
+        raise ScanInputError(f"计算 HEAD 源码树指纹失败: {exc}") from exc
+    pyproject = _REPO_ROOT / "pyproject.toml"
+    source_sha = (args.source_sha or "").strip()
+    if not source_sha:
+        result = _git_run("rev-parse", "HEAD")
+        source_sha = result.stdout.strip() if result.returncode == 0 else "0" * 40
+    document = {
+        "schema_version": _SNAPSHOT_SCHEMA_VERSION,
+        "metric": _SNAPSHOT_METRIC,
+        "source_sha": source_sha,
+        "source_tree_sha": tree_sha,
+        "pyproject_sha256": hashlib.sha256(pyproject.read_bytes()).hexdigest() if pyproject.is_file() else "",
+        "data": {
+            "entries": [
+                {
+                    "file": issue.rel_path,
+                    "line": issue.line_no,
+                    "type": issue.issue_type,
+                    "detail": issue.detail,
+                    "source_line": issue.source_line,
+                }
+                for issue in issues
+            ]
+        },
+    }
+    ratchet_common.atomic_write_text(
+        Path(args.dump_snapshot), json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+    )
+    print(f"静态快照已写入 {args.dump_snapshot}（metric={_SNAPSHOT_METRIC}，{len(issues)} 条）")
+    return 0
 
 
 def _format_issue(issue: WeakAssertion) -> str:
@@ -1002,7 +1303,7 @@ def check_baseline_kpi(baseline_path: Path, current_total: int, now: date | None
         else None
     )
 
-    today = now or get_now().date()
+    today = now or _get_now().date()
     expected = _expected_kpi_upper_bound(
         created=created,
         created_total=created_total,
@@ -1065,18 +1366,21 @@ def _run_base_mode(args: argparse.Namespace) -> int:
         return 2
 
     baseline = load_baseline(baseline_path)
+    renames = load_rename_map(baseline_path, git_base=getattr(args, "git_base", None))
+    baseline = inherit_renames(baseline, renames)
     current = scan_directory(root)
     new_issues = compute_new_issues(current=current, baseline=baseline)
 
     # 检查 baseline 数量只能下降不能上升
+    baseline_ref = args.baseline_ref or "origin/main"
     ok_shrink, current_total, old_total = check_baseline_shrink(
         baseline_path,
-        ref=args.baseline_ref,
+        ref=baseline_ref,
         require_ref=args.require_baseline_ref,
     )
     if old_total == -1:
         print(
-            f"::warning::未取得比较基准 {args.baseline_ref}，跳过 baseline 收缩检查（本地模式）；"
+            f"::warning::未取得比较基准 {baseline_ref}，跳过 baseline 收缩检查（本地模式）；"
             "CI 会以 --require-baseline-ref 强制比对。",
             file=sys.stderr,
         )
@@ -1099,7 +1403,7 @@ def _run_base_mode(args: argparse.Namespace) -> int:
         failed = True
         print(
             f"✗ baseline 数量上升：当前 {current_total} > 旧 {old_total}"
-            f"（ref={args.baseline_ref}）。baseline 只能下降不能上升；"
+            f"（ref={baseline_ref}）。baseline 只能下降不能上升；"
             "确需增长必须新增 growth_audit 审计条目（to_total 必须等于当前条目数）。"
         )
 
@@ -1168,7 +1472,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--baseline-ref",
-        default="origin/main",
+        default=None,
         help="对比 baseline 数量变化时的 git ref（默认 origin/main）",
     )
     parser.add_argument(
@@ -1176,6 +1480,31 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="比较基准不可用时 exit 2（fail-closed）；CI 必须传，本地默认仅告警跳过",
     )
+    parser.add_argument(
+        "--guard",
+        action="store_true",
+        help="跨版本只减不增守卫（常驻 CI；不扫描、不写盘）：schema + 相对 --baseline-ref/--main-tip 校验",
+    )
+    parser.add_argument("--main-tip", default=None, help="--guard 的远端 main tip（D6 双基准）")
+    parser.add_argument(
+        "--git-base",
+        default=None,
+        help="改名继承的可信基准 rev（CI 注入 merge-base / before；v1 无 baseline_commit 时回退它）",
+    )
+    parser.add_argument(
+        "--shrink-baseline",
+        default=None,
+        help="按 --snapshot 的实测配额收缩 baseline（删消失条目 + 单调 min），并推进 baseline_commit",
+    )
+    parser.add_argument("--snapshot", default=None, help="--shrink-baseline 消费的静态快照路径")
+    parser.add_argument("--expected-sha", default=None, help="快照/收缩目标提交 SHA（新鲜度校验）")
+    parser.add_argument("--expected-tree-sha", default=None, help="快照/收缩目标的 Python 源码树指纹")
+    parser.add_argument(
+        "--dump-snapshot",
+        default=None,
+        help="扫描后落盘静态快照（metric=weak_assertions，供写回 job 零重扫收缩）",
+    )
+    parser.add_argument("--source-sha", default=None, help="快照的实测提交 SHA（默认 HEAD）")
     parser.add_argument(
         "--growth-audit-reason",
         default=None,
@@ -1195,6 +1524,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.guard:
+            return _run_guard(args)
+        if args.shrink_baseline:
+            return _run_shrink_baseline(args)
+        if args.dump_snapshot:
+            return _run_dump_snapshot(args)
         if args.update_baseline:
             return _run_update_baseline(args)
         if args.base:
