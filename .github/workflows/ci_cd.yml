@@ -973,6 +973,10 @@ jobs:
               BASE_REF="${BASE_REF#refs/heads/}"
               BASE_REF="${BASE_REF:-main}"
               git fetch --no-tags origin main
+              # --main-tip 解析 origin/$BASE_REF：base 可能不是 main（发布分支 PR），必须显式取回。
+              if [ "$BASE_REF" != "main" ]; then
+                git fetch --no-tags origin "$BASE_REF"
+              fi
               BASE="$(git merge-base origin/main HEAD)"
               python scripts/check_coverage_ratchet.py --guard --base "$BASE" --main-tip origin/main
               # 单文件覆盖率存量水位与高水位同样必须常驻校验：只改 coverage-file-floors.json 的

@@ -1206,6 +1206,32 @@ def _watermark_violations(head: Floors, base: Floors) -> list[str]:
     return violations
 
 
+def _watermark_rename_violations(head: Floors, base: Floors, renames: Mapping[str, str]) -> list[str]:
+    """改名继承后的高水位单调性（``git mv`` + 新路径登记更低水位 = 变相回退）。
+
+    ``run_check`` 的判定经 ``-M50%`` 重命名映射继承旧路径水位，因此仅「旧条目消失」并不
+    放宽；但若同时在新路径登记一条更低的水位，本路径优先命中即绕过「只升不降」。这里按
+    同一映射比对，把该组合判为违规。
+    """
+    violations: list[str] = []
+    for old_path, base_wm in sorted(base.watermarks.items()):
+        new_path = renames.get(old_path)
+        if new_path is None or new_path == old_path:
+            continue
+        head_wm = head.watermarks.get(new_path)
+        if head_wm is None:
+            continue  # 未登记新条目：判定侧继承旧水位，不存在回退
+        if head_wm.bp < base_wm.bp:
+            violations.append(
+                f"{old_path} → {new_path}: 改名后高水位 {head_wm.bp}bp < 原 {base_wm.bp}bp（改名不得降低水位）"
+            )
+        if head_wm.missing > base_wm.missing:
+            violations.append(
+                f"{old_path} → {new_path}: 改名后高水位 missing {head_wm.missing} > 原 {base_wm.missing}（只降不升）"
+            )
+    return violations
+
+
 def _raised_beyond(head: Floors, base: Floors) -> bool:
     """head 是否相对 base 抬升了任一水位（floors 或 watermarks）。"""
     if any(head.floors.get(path, 0) > bp for path, bp in base.floors.items()):
@@ -1290,6 +1316,9 @@ def run_guard(
     base_floors = validate_floors(base_floors_raw, base_default, base_layered)
     violations.extend(_floors_violations(floors, base_floors))
     violations.extend(_watermark_violations(floors, base_floors))
+    if base_floors.watermarks:
+        # 改名继承：按与判定侧同源的 ``-M50%`` 映射比对旧路径水位与新路径条目。
+        violations.extend(_watermark_rename_violations(floors, base_floors, _load_rename_map(base_rev)))
 
     if violations:
         _print_violations(violations)
@@ -1446,12 +1475,14 @@ def _next_watermark(
     """
     if cap_bp <= hard_floor_bp:
         return None
+    # 封顶 100%（bp=10000）在 schema 中不可表示（``_require_bp`` 要求 < 10000），
+    # 按 9999 收敛：语义仍是「无实质封顶」，但不会写出下一轮自己读不回的文件。
     next_bp = ratchet_common.quantize_watermark_bp(
         measured_bp,
         previous.bp if previous is not None else hard_floor_bp,
         noise_margin_bp=noise_margin_bp,
         step_bp=step_bp,
-        cap_bp=cap_bp,
+        cap_bp=min(cap_bp, _FULL_BP - 1),
         hard_floor_bp=hard_floor_bp,
     )
     if previous is None and next_bp <= hard_floor_bp:

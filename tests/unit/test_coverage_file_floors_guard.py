@@ -237,6 +237,7 @@ def fake_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """把 guard 的 git 读取替换为内存映射，避免单测依赖真实仓库历史。"""
     files: dict[tuple[str, str], str] = {}
     verified: set[str] = set()
+    renames: dict[str, str] = {}
 
     def _verify_rev(rev: str) -> None:
         if rev not in verified:
@@ -247,7 +248,9 @@ def fake_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(gate, "_verify_rev", _verify_rev)
     monkeypatch.setattr(gate, "_file_text_in_rev", _file_text_in_rev)
-    return SimpleNamespace(files=files, verified=verified)
+    # 改名映射同样不触真实仓库：默认空映射，需要时往 fake.renames 里塞 old → new。
+    monkeypatch.setattr(gate.ratchet_common, "detect_git_renames", lambda rev, cached=False: dict(renames))
+    return SimpleNamespace(files=files, verified=verified, renames=renames)
 
 
 def _seed_rev(
@@ -783,3 +786,38 @@ class TestGuardWatermarks:
         _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}}))
         head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, source_tree_sha=TREE_SHA)
         assert self._guard(workdir, head, "--main-tip", "BASE") == 0
+
+    def test_rejects_lowered_watermark_under_renamed_path(self, workdir, monkeypatch, fake_git, capsys):
+        """``git mv`` + 新路径登记更低水位 = 变相回退，必须阻断。"""
+        _patch_head_config(monkeypatch)
+        fake_git.renames["core/a.py"] = "core/b.py"
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _touch(workdir, "core/b.py")
+        head = _watermark_doc({"core/b.py": {"bp": 9000, "missing": 2}})
+        _install_floors(workdir, head)
+        assert gate.main(["--guard", "--floors", str(workdir / gate.FLOORS_NAME), "--base", "BASE"]) == 1
+        assert "改名不得降低水位" in capsys.readouterr().err
+
+    def test_allows_migrated_watermark_under_renamed_path(self, workdir, monkeypatch, fake_git, capsys):
+        """改名且水位原样迁移（--write-floors 的正常输出）不得误判。"""
+        _patch_head_config(monkeypatch)
+        fake_git.renames["core/a.py"] = "core/b.py"
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _touch(workdir, "core/b.py")
+        _install_floors(workdir, _watermark_doc({"core/b.py": {"bp": 9500, "missing": 2}}))
+        assert gate.main(["--guard", "--floors", str(workdir / gate.FLOORS_NAME), "--base", "BASE"]) == 0
+
+
+class TestWatermarkCeiling:
+    def test_cap_100_stays_representable(self):
+        """封顶 100%（bp=10000）不可表示：写回必须收敛到 < 10000，否则下一轮读不回自己。"""
+        watermark = gate._next_watermark(
+            None,
+            10000,
+            0,
+            hard_floor_bp=8000,
+            cap_bp=gate._FULL_BP,
+            noise_margin_bp=20,
+            step_bp=50,
+        )
+        assert watermark is not None and watermark.bp < gate._FULL_BP
