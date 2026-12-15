@@ -2123,6 +2123,137 @@ class TestScanCacheStillEffective:
         assert len(tokenized) == 1
 
 
+class TestSinglePassFactsIndex:
+    """单遍事实索引（_FileFacts）：每文件每次运行只全树遍历一次、失败关闭、与逐规则遍历等价。"""
+
+    def test_each_py_file_walked_once_per_run(self, tmp_path, monkeypatch):
+        """同一运行内多次命中同一文件时，全树遍历（ast.walk(Module)）每个文件只发生一次。"""
+        import check_redlines as module
+
+        (tmp_path / "data").mkdir()
+        (tmp_path / "strategies").mkdir()
+        (tmp_path / "data" / "a.py").write_text("SQL = 'SELECT 1'\n", encoding="utf-8")
+        (tmp_path / "strategies" / "b.py").write_text("def f(df):\n    return df\n", encoding="utf-8")
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        module_walks: list[int] = []
+        real_walk = module.ast.walk
+
+        def counting_walk(node):
+            if isinstance(node, module.ast.Module):
+                module_walks.append(1)
+            return real_walk(node)
+
+        monkeypatch.setattr(module.ast, "walk", counting_walk)
+        with module._scan_context():
+            # 三条规则都覆盖同一批文件：索引复用后每个文件只应被全树遍历一次
+            module.check_R4()
+            module.check_R4_literal_assignments()
+            module.check_R14()
+        assert len(module_walks) == 2, f"两个 .py 文件应各只遍历一次，实际 {len(module_walks)} 次"
+
+    def test_facts_build_fail_closed_on_syntax_error(self, tmp_path):
+        """索引构建遇到语法错误仍抛 ScanInputError（不得静默跳过该文件）。"""
+        import check_redlines as module
+
+        bad = tmp_path / "bad_syntax.py"
+        bad.write_text("def broken(:\n", encoding="utf-8")
+        with pytest.raises(module.ScanInputError) as excinfo:
+            module._facts_of_path(bad)
+        assert "bad_syntax.py" in str(excinfo.value)
+        assert "SyntaxError" in str(excinfo.value)
+
+    def test_facts_cached_only_within_scan_context(self, tmp_path):
+        """索引缓存只在单次扫描上下文内生效（无上下文保持纯函数语义，退出即释放）。"""
+        import check_redlines as module
+
+        target = tmp_path / "s.py"
+        target.write_text("X = 1\n", encoding="utf-8")
+        first = module._facts_of_path(target)
+        assert module._facts_of_path(target) is not first, "无扫描上下文时不得复用索引"
+
+        with module._scan_context():
+            cached = module._facts_of_path(target)
+            assert module._facts_of_path(target) is cached, "扫描上下文内同一文件应只建索引一次"
+            # 同一路径但 tree 对象不同（测试临时构造）必须重建，不得串用旧索引
+            assert module._facts_for(ast.parse("Y = 2\n"), target) is not cached
+
+        with module._scan_context():
+            assert module._facts_of_path(target) is not cached, "上下文退出后索引缓存必须释放"
+
+    def test_facts_buckets_match_walk_isinstance_filter(self):
+        """索引桶与「ast.walk + isinstance 过滤」逐项一致（含顺序）。"""
+        import check_redlines as module
+
+        source = (
+            "import os\n"
+            "class A:\n"
+            "    x = 1\n"
+            "    def m(self):\n"
+            "        return os.sep\n"
+            "async def n():\n"
+            "    return 'SELECT 1'\n"
+            "y = f'{x}'\n"
+            "z = 'a' + 'b'\n"
+            "call = len([1, 2])\n"
+        )
+        tree = ast.parse(source)
+        facts = module._build_file_facts(tree)
+        for node_type in (ast.Call, ast.Constant, ast.Name, ast.ClassDef, ast.Assign, ast.BinOp, ast.JoinedStr):
+            assert list(facts.of(node_type)) == [node for node in ast.walk(tree) if isinstance(node, node_type)]
+        assert list(facts.of_any(ast.FunctionDef, ast.AsyncFunctionDef)) == [
+            node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        # 顺序必须与 ast.walk 一致（广度优先），而非 DFS
+        assert [node.lineno for node in facts.of(ast.Constant)] == [
+            node.lineno for node in ast.walk(tree) if isinstance(node, ast.Constant)
+        ]
+
+    def test_literal_assignment_rule_matches_walk_path(self, tmp_path, monkeypatch):
+        """真实规则（R4 字面量赋值）：索引路径的命中序列与原 ast.walk 遍历参照实现一致。"""
+        import check_redlines as module
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir()
+        target = data_dir / "fixture.py"
+        target.write_text(
+            "def f(conn):\n"
+            '    sql = "SELECT id FROM t WHERE id = %s"\n'
+            '    other = "  insert into t values (%s)"\n'
+            '    conn.execute("SELECT id FROM t WHERE id = %s")\n'
+            '    excused = "SELECT %s"  # noqa: R4\n'
+            '    ok = "SELECT id FROM t WHERE id = $1"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        tree = module._parse_module(target)
+
+        # 参照实现：原先「逐规则 ast.walk」的两趟遍历
+        positions: set[tuple[int, int]] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+                continue
+            if node.func.attr not in module._ASYNCPG_QUERY_METHODS or not node.args:
+                continue
+            first = node.args[0]
+            if isinstance(first, ast.Constant) and isinstance(first.value, str) and "%s" in first.value:
+                positions.add((first.lineno, first.col_offset))
+        expected: list[int] = []
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+                continue
+            if (node.lineno, node.col_offset) in positions:
+                continue
+            if "%s" not in node.value or not module._SQL_KEYWORD_LEAD_RE.search(node.value):
+                continue
+            if module._line_has_noqa_marker(target, node.lineno, module._R4_NOQA_MARKER):
+                continue
+            expected.append(node.lineno)
+
+        actual = module._check_R4_literal_assignments_in_tree(tree, target)
+        assert [int(err.split(":")[1]) for err in actual] == expected
+        assert expected == [2, 3], f"fixture 命中行应为 2、3，实际 {expected}"
+
+
 # ============================================================================
 # 辅助函数测试
 # ============================================================================

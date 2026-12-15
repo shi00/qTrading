@@ -32,9 +32,13 @@ CODEOWNERS 审批。**冻结的是「检测命中的存在性」，不是把违�
 2 存量基线不可信（缺失 / 损坏 / schema 不合规，失败关闭——绝不静默降级为「全部放行」）。
 供 pre-commit `redline-check` hook 与 pytest 契约测试调用。
 
-单趟解析（Single-Pass AST Cache）：全部检查共用 ``main()`` 内的 ``_scan_context()``
-运行级缓存，每个 ``.py`` 只读取并 ``ast.parse()`` 一次（此前 17 个检查函数各自全仓解析）。
-缓存生命周期限于单次运行、退出即释放，不做模块级全局缓存（R7 测试状态污染）。
+单趟解析 + 单趟遍历（Single-Pass Parse + Facts Index）：全部检查共用 ``main()`` 内的
+``_scan_context()`` 运行级缓存，每个 ``.py`` 只读取并 ``ast.parse()`` 一次（此前 17 个检查
+函数各自全仓解析），且只做**一次** ``ast.walk()`` 产出事实索引 ``_FileFacts``（节点序列 +
+按节点类型分桶），各规则从索引取自己关心的节点，不再各自遍历整棵树（此前单次运行对同一批
+AST 做 14 次以上全树遍历，``ast.walk`` 累计产出 2000 万次节点）。索引顺序即 ``ast.walk``
+的广度优先序，命中顺序与逐规则遍历时逐字一致。缓存生命周期限于单次运行、退出即释放，
+不做模块级全局缓存（R7 测试状态污染）。
 
 R16 说明（review07-G20）：最小可行切面为"ViewModel __init__ 同步构造已注册单例"。单例首次构造可能执行
 重型初始化（B11：DataProcessor 阻塞 34s），VM 构造路径位于 Flet 渲染/事件线程，有阻塞主循环风险。
@@ -128,10 +132,11 @@ class ScanInputError(RuntimeError):
 
 @dataclasses.dataclass
 class ScanContext:
-    """单次扫描生命周期内共享的 AST 与目录遍历缓存（运行级作用域，退出即释放）。
+    """单次扫描生命周期内共享的 AST、事实索引与目录遍历缓存（运行级作用域，退出即释放）。
 
     17 个检查函数各自遍历全仓并 ``ast.parse()`` 曾使单次 ``main()`` 重复解析同一批
-    ``.py`` 十余遍；本类把「读文件 + 解析」收敛为每次运行每个文件一次。
+    ``.py`` 十余遍；本类把「读文件 + 解析」收敛为每次运行每个文件一次，并把「遍历整棵树」
+    收敛为每个文件一次（``facts``，见 ``_FileFacts``）。
 
     刻意**不做模块级全局缓存**：同进程内的测试会 monkeypatch ``ROOT`` 并在同一临时
     目录覆写文件（Windows ``mtime_ns`` 粒度较粗），跨运行共享缓存会把上一次扫描的 AST
@@ -141,6 +146,8 @@ class ScanContext:
 
     trees: dict[Path, ast.Module] = dataclasses.field(default_factory=dict)
     file_lists: dict[tuple[Path, frozenset[str]], list[Path]] = dataclasses.field(default_factory=dict)
+    # AST 事实索引（每文件一次 ast.walk 的产物）：全部规则的节点来源，与 AST 缓存同生命周期。
+    facts: dict[Path, _FileFacts] = dataclasses.field(default_factory=dict)
     # 词法注释表（行号 → (注释文本, 是否独占注释行)）：R20/R21/R24 的行内豁免判定按文件缓存，
     # 与 AST 缓存共享同一运行级生命周期，同一文件每次运行只 tokenize 一次。
     comments: dict[Path, dict[int, tuple[str, bool]]] = dataclasses.field(default_factory=dict)
@@ -163,6 +170,7 @@ def _scan_context() -> Iterator[ScanContext]:
     finally:
         ctx.trees.clear()
         ctx.file_lists.clear()
+        ctx.facts.clear()
         ctx.comments.clear()
         ctx.baseline = None
         _SCAN_CONTEXT.reset(token)
@@ -188,6 +196,77 @@ def _parse_module(path: Path) -> ast.Module:
     if ctx is not None:
         ctx.trees[path] = tree
     return tree
+
+
+_NODE = typing.TypeVar("_NODE", bound=ast.AST)
+
+
+@dataclasses.dataclass
+class _FileFacts:
+    """单个 ``.py`` 文件的 AST 事实索引：一次 ``ast.walk`` 的节点序列 + 按节点类型分桶。
+
+    构造只做一次广度优先遍历（``ast.walk`` 的产出顺序即事实索引的顺序），此后各规则按
+    「自己关心的节点类型」取桶，不再各自遍历整棵树。规则侧「遍历全部节点 + ``isinstance``
+    过滤 + 按序 append」因此改写为「取桶 + 按序 append」，命中集合与命中顺序均不变。
+
+    分桶键取 ``type(node)`` 而非 ``isinstance``：``ast.parse`` 只实例化 ``_ast`` 中的具体
+    节点类，从不产生子类实例（``ast.Num`` / ``ast.Str`` 等仅为 isinstance 兼容保留的 ABC），
+    故对解析产物「精确类型命中」与 ``isinstance`` 判定等价。跨兄弟类型的合并谓词（如
+    ``FunctionDef`` + ``AsyncFunctionDef``，二者无继承关系）走 ``of_any`` 的 isinstance
+    过滤，语义与原先逐节点判定一致，顺序仍为 ``ast.walk`` 的广度优先序。
+    """
+
+    tree: ast.AST
+    nodes: tuple[ast.AST, ...]
+    by_type: dict[type[ast.AST], tuple[ast.AST, ...]]
+    # of_any 的合并结果缓存（同一文件内同谓词只过滤一次；键为类型元组）。
+    merged: dict[tuple[type[ast.AST], ...], tuple[ast.AST, ...]] = dataclasses.field(default_factory=dict)
+
+    def of(self, node_type: type[_NODE]) -> tuple[_NODE, ...]:
+        """取该文件的全部 ``node_type`` 节点（保持 ``ast.walk`` 顺序）。"""
+        return typing.cast("tuple[_NODE, ...]", self.by_type.get(node_type, ()))
+
+    def of_any(self, *node_types: type[_NODE]) -> tuple[_NODE, ...]:
+        """取多个节点类型的并集（保持 ``ast.walk`` 顺序；单类型直接取桶）。"""
+        if len(node_types) == 1:
+            return self.of(node_types[0])
+        cached = self.merged.get(node_types)
+        if cached is None:
+            cached = tuple(node for node in self.nodes if isinstance(node, node_types))
+            self.merged[node_types] = cached
+        return typing.cast("tuple[_NODE, ...]", cached)
+
+
+def _build_file_facts(tree: ast.AST) -> _FileFacts:
+    """对单个 AST 做唯一一次全树遍历（``ast.walk``）并建立类型分桶。"""
+    nodes = tuple(ast.walk(tree))
+    buckets: dict[type[ast.AST], list[ast.AST]] = {}
+    for node in nodes:
+        buckets.setdefault(type(node), []).append(node)
+    return _FileFacts(tree, nodes, {node_type: tuple(bucket) for node_type, bucket in buckets.items()})
+
+
+def _facts_for(tree: ast.AST, source_path: Path) -> _FileFacts:
+    """取文件的 AST 事实索引。
+
+    ``_scan_context()`` 内按路径缓存（同一文件每次运行只遍历一次）；缓存命中要求
+    ``tree`` 为同一对象——测试会用临时源码构造新 AST 复用同一路径，此时必须重建而
+    不得串用旧索引。无上下文时每次调用都重建，保持无缓存纯函数语义。
+    """
+    ctx = _SCAN_CONTEXT.get()
+    if ctx is not None:
+        cached = ctx.facts.get(source_path)
+        if cached is not None and cached.tree is tree:
+            return cached
+    facts = _build_file_facts(tree)
+    if ctx is not None:
+        ctx.facts[source_path] = facts
+    return facts
+
+
+def _facts_of_path(source_path: Path) -> _FileFacts:
+    """按路径取事实索引；读取/解析失败仍抛 ``ScanInputError``（fail-closed，不静默跳过）。"""
+    return _facts_for(_parse_module(source_path), source_path)
 
 
 def _decorator_names(node: ast.ClassDef) -> set[str]:
@@ -230,9 +309,7 @@ def _check_R4_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
     errors: list[str] = []
     rel = source_path.relative_to(ROOT)
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in _facts_for(tree, source_path).of(ast.Call):
         # 仅匹配 conn.<method>(...) 形式
         if not isinstance(node.func, ast.Attribute):
             continue
@@ -284,11 +361,11 @@ def _line_has_noqa_marker(path: Path, lineno: int, marker: str) -> bool:
     return marker in line
 
 
-def _R4_direct_query_constant_positions(tree: ast.Module) -> set[tuple[int, int]]:
+def _R4_direct_query_constant_positions(facts: _FileFacts) -> set[tuple[int, int]]:
     """收集被 conn.<query>(<SQL 常量>) 直接传参规则命中的常量位置 (lineno, col_offset)，用于去重。"""
     positions: set[tuple[int, int]] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+    for node in facts.of(ast.Call):
+        if not isinstance(node.func, ast.Attribute):
             continue
         if node.func.attr not in _ASYNCPG_QUERY_METHODS or not node.args:
             continue
@@ -309,9 +386,10 @@ def _check_R4_literal_assignments_in_tree(tree: ast.Module, source_path: Path) -
     except ValueError:
         # 契约测试用临时文件构造 AST（不在 ROOT 下），fallback 到绝对路径显示
         rel = source_path
-    positions = _R4_direct_query_constant_positions(tree)
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+    facts = _facts_for(tree, source_path)
+    positions = _R4_direct_query_constant_positions(facts)
+    for node in facts.of(ast.Constant):
+        if not isinstance(node.value, str):
             continue
         if (node.lineno, node.col_offset) in positions:
             continue
@@ -347,9 +425,7 @@ def _check_R4_fstring_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
     """
     warnings: list[str] = []
     rel = source_path.relative_to(ROOT)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.JoinedStr):
-            continue
+    for node in _facts_for(tree, source_path).of(ast.JoinedStr):
         consts = [v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)]
         joined = " ".join(consts)
         if _SQL_KEYWORD_LEAD_RE.search(joined):
@@ -374,8 +450,8 @@ def _check_R4_string_concat_in_tree(tree: ast.Module, source_path: Path) -> list
         rel = source_path.relative_to(ROOT)
     except ValueError:
         rel = source_path
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Add):
+    for node in _facts_for(tree, source_path).of(ast.BinOp):
+        if not isinstance(node.op, ast.Add):
             continue
         left = node.left
         # 仅检测左操作数为以 SQL 关键字开头的字符串字面量（见 stock_dao INSERT 拼接）
@@ -448,8 +524,8 @@ def _check_R4_text_fstring_in_tree(tree: ast.Module, source_path: Path) -> list[
     except ValueError:
         # 契约测试用临时文件构造 AST（不在 ROOT 下），fallback 到绝对路径显示
         rel = source_path
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call) or not _is_text_call(node):
+    for node in _facts_for(tree, source_path).of(ast.Call):
+        if not _is_text_call(node):
             continue
         if not node.args or not isinstance(node.args[0], ast.JoinedStr):
             continue
@@ -520,13 +596,17 @@ def _check_R4_query_names_in_tree(tree: ast.Module, source_path: Path) -> list[s
     except ValueError:
         rel = source_path
 
-    for fn in ast.walk(tree):
-        if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    facts = _facts_for(tree, source_path)
+    # 等价短路：绑定只可能来自「含 %s 的字符串常量」赋值，文件内不存在此类常量时
+    # ``bindings`` 恒为空 ⇒ 后续查询首参永远取不到绑定 ⇒ 不可能命中，可安全直接返回。
+    if not any(isinstance(node.value, str) and "%s" in node.value for node in facts.of(ast.Constant)):
+        return errors
+
+    for fn in facts.of_any(ast.FunctionDef, ast.AsyncFunctionDef):
         bindings: dict[str, tuple[str, int]] = {}
         for stmt in fn.body:
             if isinstance(stmt, _R4_NESTED_SCOPE_NODES):
-                bindings.clear()  # 嵌套作用域由外层 ast.walk 独立处理
+                bindings.clear()  # 嵌套作用域由外层函数遍历独立处理
                 continue
             if isinstance(stmt, _R4_CONTROL_FLOW_NODES):
                 bindings.clear()  # 不深入分支/循环，避免跨分支伪造数据流
@@ -629,11 +709,9 @@ _R12_EXEMPT_TABLENAMES = frozenset(
 
 def _extract_tablenames_from_models(path: Path) -> set[str]:
     """从 models.py 中提取所有 __tablename__ = "xxx" 的字符串值。"""
-    tree = _parse_module(path)
+    facts = _facts_of_path(path)
     names: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
-            continue
+    for node in facts.of(ast.Assign):
         for target in node.targets:
             if not isinstance(target, ast.Name) or target.id != "__tablename__":
                 continue
@@ -644,11 +722,9 @@ def _extract_tablenames_from_models(path: Path) -> set[str]:
 
 def _extract_table_definition_keys(path: Path) -> set[str]:
     """从 data_dictionary.py 的 TABLE_DEFINITIONS = {...} 中提取所有 key 字符串字面量。"""
-    tree = _parse_module(path)
+    facts = _facts_of_path(path)
     keys: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Assign):
-            continue
+    for node in facts.of(ast.Assign):
         for target in node.targets:
             if not isinstance(target, ast.Name) or target.id != "TABLE_DEFINITIONS":
                 continue
@@ -697,10 +773,8 @@ def _extract_dao_classes(daos_dir: Path) -> dict[str, Path]:
     for p in sorted(daos_dir.glob("*_dao.py")):
         if p.name == "base_dao.py":
             continue
-        tree = _parse_module(p)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
+        facts = _facts_of_path(p)
+        for node in facts.of(ast.ClassDef):
             bases = _base_class_names(node)
             if "BaseDao" in bases:
                 result[node.name] = p
@@ -712,10 +786,10 @@ def _extract_cache_manager_dao_instances(path: Path) -> set[str]:
 
     仅扫描 __init__ 方法体，避免误捕获 read_db/write_db 中的 BaseDao(self.engine) 调用。
     """
-    tree = _parse_module(path)
+    facts = _facts_of_path(path)
     instantiated: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef) or node.name != "CacheManager":
+    for node in facts.of(ast.ClassDef):
+        if node.name != "CacheManager":
             continue
         for item in node.body:
             if not isinstance(item, ast.FunctionDef) or item.name != "__init__":
@@ -782,10 +856,7 @@ def check_R14() -> list[str]:
     errors: list[str] = []
 
     for p in _iter_py_files(strategies_dir):
-        tree = _parse_module(p)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.ClassDef):
-                continue
+        for node in _facts_of_path(p).of(ast.ClassDef):
             if not _is_strategy_subclass(node):
                 continue
             decorators = _decorator_names(node)
@@ -851,10 +922,7 @@ def check_R15() -> list[str]:
         if not target_dir.exists():
             continue
         for p in _iter_py_files(target_dir):
-            tree = _parse_module(p)
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.ClassDef):
-                    continue
+            for node in _facts_of_path(p).of(ast.ClassDef):
                 if not _is_singleton_class(node):
                     continue
                 if node.name in _R15_EXEMPT_CLASSES:
@@ -1002,7 +1070,7 @@ def _check_R_no_bare_ft_colors_in_tree(tree: ast.Module, source_path: Path) -> t
     rel = source_path.relative_to(ROOT)
     is_settings_tabs = _is_settings_tabs_dir(source_path)
 
-    for node in ast.walk(tree):
+    for node in _facts_for(tree, source_path).of_any(ast.IfExp, ast.Attribute):
         # OBS-6: 先检测 ast.IfExp hasattr+hex fallback 模式 (不与 ft.Colors.X 检测冲突)
         if isinstance(node, ast.IfExp):
             hex_val = _detect_hasattr_hex_fallback(node)
@@ -1159,9 +1227,7 @@ def _check_R_tushare_token_log_in_tree(tree: ast.Module, source_path: Path) -> l
     errors: list[str] = []
     rel = source_path.relative_to(ROOT)
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in _facts_for(tree, source_path).of(ast.Call):
         if not isinstance(node.func, ast.Attribute):
             continue
         if node.func.attr not in _LOGGER_METHODS:
@@ -1221,7 +1287,7 @@ def _extract_watermark_key_prefixes(constants_path: Path) -> list[str]:
     ``ScanInputError``；文件可读但常量缺失时返回空清单，由 ``check_R22`` 失败关闭。
     """
     tree = _parse_module(constants_path)
-    for node in ast.walk(tree):
+    for node in _facts_for(tree, constants_path).of_any(ast.Assign, ast.AnnAssign):
         # 兼容带显式类型注解的常量赋值（AST 为 AnnAssign）与普通赋值（Assign）
         targets: list[ast.expr] = []
         if isinstance(node, ast.Assign):
@@ -1264,9 +1330,7 @@ def _check_R22_in_tree(tree: ast.Module, source_path: Path, prefixes: list[str])
         rel = source_path.relative_to(ROOT)
     except ValueError:
         rel = source_path
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in _facts_for(tree, source_path).of(ast.Call):
         # 精确匹配 set_app_state / set_app_state_max 函数名（Name 或 Attribute.attr）
         func = node.func
         if isinstance(func, ast.Name):
@@ -1354,9 +1418,7 @@ def _check_R_no_bare_font_size_in_tree(tree: ast.Module, source_path: Path) -> l
     errors: list[str] = []
     rel = source_path.relative_to(ROOT)
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in _facts_for(tree, source_path).of(ast.Call):
         control_name = _is_ft_control_call(node, "Text") or _is_ft_control_call(node, "TextStyle")
         if control_name is None:
             continue
@@ -1579,9 +1641,7 @@ def _check_R16_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
         # 契约测试用临时文件构造 AST（不在 ROOT 下），fallback 到绝对路径显示
         rel = source_path
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.ClassDef):
-            continue
+    for node in _facts_for(tree, source_path).of(ast.ClassDef):
         for item in node.body:
             if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) or item.name != "__init__":
                 continue
@@ -1670,9 +1730,7 @@ def _check_no_render_side_effects_in_tree(tree: ast.AST, source_path: Path) -> l
     except ValueError:
         rel = source_path
 
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for node in _facts_for(tree, source_path).of_any(ast.FunctionDef, ast.AsyncFunctionDef):
         if not any(_is_component_decorator(dec) for dec in node.decorator_list):
             continue
 
@@ -2071,7 +2129,7 @@ def _is_conversion_call(node: ast.AST) -> bool:
     return False
 
 
-def _collect_converted_names(tree: ast.Module) -> set[str]:
+def _collect_converted_names(facts: _FileFacts) -> set[str]:
     """收集函数作用域内由换算调用赋值的变量名。
 
     已换算阈值通常先赋值给变量（如 ``mv_threshold = threshold_in_data_unit(...)``）再与列比较；
@@ -2080,9 +2138,7 @@ def _collect_converted_names(tree: ast.Module) -> set[str]:
     （报告模式可接受轻微过度豁免，换取低误报率）。
     """
     converted: set[str] = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
+    for node in facts.of_any(ast.FunctionDef, ast.AsyncFunctionDef):
         for stmt in ast.walk(node):
             if isinstance(stmt, ast.Assign) and _is_conversion_call(stmt.value):
                 targets = stmt.targets
@@ -2164,9 +2220,13 @@ class _R20UnitCompareVisitor(ast.NodeVisitor):
         return isinstance(other, ast.Name) and other.id in self._converted  # 已换算阈值变量
 
 
-def _R20_hit_tuples(tree: ast.Module) -> list[tuple[int, str, str]]:
-    """纯函数：R20 命中 (lineno, kind, detail) 列表（单趟遍历，消息与指纹共用同一结果）。"""
-    visitor = _R20UnitCompareVisitor(_collect_converted_names(tree))
+def _R20_hit_tuples(tree: ast.Module, facts: _FileFacts) -> list[tuple[int, str, str]]:
+    """纯函数：R20 命中 (lineno, kind, detail) 列表（消息与指纹共用同一结果）。
+
+    ``_R20UnitCompareVisitor`` 保留自身深度优先遍历（命中顺序依赖 DFS，且判定需要
+    Compare 节点的原始树位置）；``facts`` 只用于「函数体 → 已换算变量名」的收集。
+    """
+    visitor = _R20UnitCompareVisitor(_collect_converted_names(facts))
     visitor.visit(tree)
     return [(lineno, "unit_compare", detail) for lineno, _col, detail in visitor.hits]
 
@@ -2178,7 +2238,8 @@ def _check_R20_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
     except ValueError:
         # 契约测试用临时文件构造 AST（不在 ROOT 下），fallback 到绝对路径显示
         rel = source_path
-    return [f"R20 单位未核对: {rel}:{lineno} {detail}" for lineno, _kind, detail in _R20_hit_tuples(tree)]
+    facts = _facts_for(tree, source_path)
+    return [f"R20 单位未核对: {rel}:{lineno} {detail}" for lineno, _kind, detail in _R20_hit_tuples(tree, facts)]
 
 
 def _collect_R20_hits() -> tuple[list[RedlineHit], list[str]]:
@@ -2190,7 +2251,7 @@ def _collect_R20_hits() -> tuple[list[RedlineHit], list[str]]:
     for p in _iter_py_files(target_dir):
         tree = _parse_module(p)
         rel = _rel_posix(p)
-        for lineno, kind, detail in _R20_hit_tuples(tree):
+        for lineno, kind, detail in _R20_hit_tuples(tree, _facts_for(tree, p)):
             hits.append(RedlineHit("R20", rel, lineno, kind, detail))
     return _split_noqa("R20", hits)
 
@@ -2225,10 +2286,10 @@ _R24_SNAPSHOT_CLASSES = frozenset({"SwIndustryMember", "SwIndustryClassify", "In
 _R24_SNAPSHOT_FIELDS = frozenset({"industry_sw_l2", "sw_industry"})
 
 
-def _R24_hit_tuples(tree: ast.Module) -> list[tuple[int, str, str]]:
+def _R24_hit_tuples(facts: _FileFacts) -> list[tuple[int, str, str]]:
     """纯函数：R24 命中 (lineno, kind, detail) 列表（消息与指纹共用同一结果）。"""
     hits: list[tuple[int, str, str]] = []
-    for node in ast.walk(tree):
+    for node in facts.of_any(ast.Constant, ast.Name):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             if node.value in _R24_SNAPSHOT_TABLES:
                 hits.append(
@@ -2272,7 +2333,8 @@ def _check_R24_in_tree(tree: ast.Module, source_path: Path) -> list[str]:
     except ValueError:
         # 契约测试用临时文件构造 AST（不在 ROOT 下），fallback 到绝对路径显示
         rel = source_path
-    return [f"R24 时点正确性: {rel}:{lineno} {detail}" for lineno, _kind, detail in _R24_hit_tuples(tree)]
+    facts = _facts_for(tree, source_path)
+    return [f"R24 时点正确性: {rel}:{lineno} {detail}" for lineno, _kind, detail in _R24_hit_tuples(facts)]
 
 
 def _collect_R24_hits() -> tuple[list[RedlineHit], list[str]]:
@@ -2282,9 +2344,8 @@ def _collect_R24_hits() -> tuple[list[RedlineHit], list[str]]:
     if not target_dir.exists():
         return hits, []
     for p in _iter_py_files(target_dir):
-        tree = _parse_module(p)
         rel = _rel_posix(p)
-        for lineno, kind, detail in _R24_hit_tuples(tree):
+        for lineno, kind, detail in _R24_hit_tuples(_facts_of_path(p)):
             hits.append(RedlineHit("R24", rel, lineno, kind, detail))
     return _split_noqa("R24", hits)
 
