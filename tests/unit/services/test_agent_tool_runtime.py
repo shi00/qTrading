@@ -406,6 +406,8 @@ class TestToolRuntimeExecute:
         assert dao.results == []
         assert dispatcher.requests == []
         assert boundary.calls == 1
+        # OPT-05：来源禁用由自动策略拒绝，答复来源记 policy（零人工答复）。
+        assert results.answered_by == {"call-1": "policy"}
 
     async def test_missing_permission_is_denied_with_zero_dispatch(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
@@ -419,6 +421,7 @@ class TestToolRuntimeExecute:
         assert isinstance(denied, ToolDenied)
         assert denied.message == AgentErrorCode.SOURCE_DISABLED.value
         assert dispatcher.requests == []
+        assert results.answered_by == {"call-1": "policy"}
 
     async def test_dispatcher_denial_is_recorded_as_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(AgentServiceError(AgentErrorCode.POLICY_DENIED, "stale", "id"))
@@ -558,6 +561,8 @@ class TestToolApprovalWait:
         assert denied.message == "approval_timeout"
         assert dispatcher.requests == []
         assert dao.results[-1].outcome_state == "failed"
+        # OPT-05：无人答复不填 answered_by（R21：不把超时伪装成「已答复」）。
+        assert results.answered_by == {}
 
     async def test_user_rejection_denies_with_permission_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
@@ -572,6 +577,7 @@ class TestToolApprovalWait:
         assert denied.message == "permission_rejected"
         assert dispatcher.requests == []
         assert dao.results[-1].outcome_state == "failed"
+        assert results.answered_by == {"call-1": "user"}
 
     async def test_malformed_answer_is_denied_as_input_invalid(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dispatcher = _Dispatcher(ToolCallOutcome(ToolCallState.COMPLETED, {}, "op-1"))
@@ -593,6 +599,8 @@ class TestToolApprovalWait:
         _install_native_wait(monkeypatch, answer={"approve": True})
         results = await _request_approval(runtime)
         meta = results.metadata["call-1"]
+        # OPT-05：人批准 → answered_by=user（审计来源，不含个人信息）。
+        assert results.answered_by == {"call-1": "user"}
         first = await runtime.execute_approved(
             tool_name="search",
             arguments={"query": "x"},
@@ -656,6 +664,8 @@ class TestToolApprovalWait:
         assert denied.message == "permission_revoked"
         assert dispatcher.requests == []
         assert dao.results[-1].outcome_state == "failed"
+        # OPT-05：无法区分来源的撤销不冒认「人答」→ answered_by=policy。
+        assert results.answered_by == {"call-1": "policy"}
 
     async def test_cancellation_while_waiting_propagates_with_zero_dispatch(
         self, monkeypatch: pytest.MonkeyPatch
@@ -683,6 +693,8 @@ class TestToolApprovalWait:
         assert isinstance(denied, ToolDenied)
         assert denied.message == "approval_timeout"
         assert dispatcher.requests == []
+        # OPT-05：人已批准但决定过期，拒绝由有效期策略给出 → policy。
+        assert results.answered_by == {"call-1": "policy"}
 
     async def test_claim_race_revocation_is_reclassified_precisely(self, monkeypatch: pytest.MonkeyPatch) -> None:
         dao = _ApprovalDao()
@@ -726,6 +738,7 @@ class TestToolApprovalWait:
         assert set(results.approvals) == {"call-1", "call-2"}
         assert all(isinstance(value, ToolApproved) for value in results.approvals.values())
         assert set(results.metadata) == {"call-1", "call-2"}
+        assert results.answered_by == {"call-1": "user", "call-2": "user"}
         assert len(tokens) == 2
         assert len(dao.decisions) == 2
 

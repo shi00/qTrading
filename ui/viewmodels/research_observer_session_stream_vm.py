@@ -35,6 +35,17 @@ from ui.viewmodels.research_observer_view_model import (
 
 logger = logging.getLogger(__name__)
 
+#: 零模型成本的轻量清理处理器（只删/去重/截断既有内容，不重写历史）：
+#: 这类压缩不产生新摘要，不弹「正在整理」重型横幅，只静默收起提示（BUG-04）。
+_LIGHTWEIGHT_COMPACTION_HANDLERS = frozenset(
+    {
+        "deduplicate_file_reads",
+        "clear_tool_results",
+        "prune_tool_results",
+        "clamp_oversized_messages",
+    }
+)
+
 
 class SessionStreamViewModel(ResearchObserverSliceViewModel):
     """会话流/消息/执行树展示切片（高频 50ms 批合并；不负责执行控制）。"""
@@ -437,6 +448,7 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                         )
                 elif kind in ("compaction_start", "compaction_end"):
                     reason = getattr(event, "compaction_reason", None)
+                    handler = getattr(event, "compaction_handler", None)
                     messages_before = getattr(event, "messages_before", None)
                     messages_after = getattr(event, "messages_after", None)
                     before = (
@@ -449,9 +461,12 @@ class SessionStreamViewModel(ResearchObserverSliceViewModel):
                         if isinstance(messages_after, int) and not isinstance(messages_after, bool)
                         else None
                     )
-                    if kind == "compaction_end" and before is not None and after is not None and after >= before:
-                        # 零缩减的轻量清理（如滑窗 receipt 回收）没有压缩任何历史，
-                        # 静默收起提示，不弹「正在整理」干扰横幅。
+                    lightweight = isinstance(handler, str) and handler in _LIGHTWEIGHT_COMPACTION_HANDLERS
+                    if kind == "compaction_end" and (
+                        lightweight or (before is not None and after is not None and after >= before)
+                    ):
+                        # 零缩减或零成本轻量清理（去重/清工具结果/截断）没有重写历史，
+                        # 不弹「正在整理」干扰横幅，只静默收起提示。
                         self._set_state(
                             stream_compaction_kind=None,
                             stream_compaction_reason=None,

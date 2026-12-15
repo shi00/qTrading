@@ -427,16 +427,29 @@ def _map_request_parts(message: ModelRequest, path: str) -> tuple[list[str], lis
                 # 保证来源可辨（不冒充用户原话）。
                 text = _content_to_text(content, part_path)
                 messages.append(ChatMessage(role="user", content_parts=(TextContentPart(text=text or ""),)))
-            case CompactionPart(content=content, provider_name=provider_name, provider_details=provider_details):
-                # 2.77.0 请求侧 CompactionPart 不经 prepare_messages 转译（B1）：
-                # 仅本地摘要（无供应商加密字段）可转义为带来源标签的用户文本；
-                # 含供应商字段即不可移植，明确拒绝而非静默丢弃（R21）。
-                if provider_name is not None or provider_details is not None:
+            case CompactionPart(
+                content=content,
+                encrypted_content=encrypted_content,
+                kind=kind,
+                provider_name=provider_name,
+                provider_details=provider_details,
+            ):
+                # 2.81.0（BRK-03）：不透明密文摘要升为顶层 ``encrypted_content``，并新增
+                # ``kind: summary|truncation|opaque``；SlidingWindow/ClearToolResults/
+                # Reset 还会产出 ``kind='truncation'``。请求侧仍只接受可移植的本地摘要
+                # 与截断注记；任何供应商加密字段/来源即不可移植，明确拒绝而非静默丢弃
+                # （R21）。ERR-09：渲染仍走公开 ``sendable_request_parts``。
+                if (
+                    provider_name is not None
+                    or provider_details is not None
+                    or encrypted_content is not None
+                    or kind == "opaque"
+                ):
                     raise ModelTurnProtocolError("unknown_part", f"{part_path}.compaction.provider_details")
+                if kind not in ("summary", "truncation"):
+                    raise ModelTurnProtocolError("unknown_part", f"{part_path}.compaction.kind")
                 if not isinstance(content, str) or not content:
                     raise ModelTurnProtocolError("invalid_field", f"{part_path}.compaction.content")
-                # ERR-09：改用框架公开 ``sendable_request_parts`` 的 provenance 渲染，
-                # 与内置适配器完全同口径（不再手写私有 ``wrap``）。
                 rendered = sendable_request_parts([part])
                 if len(rendered) != 1 or not isinstance(rendered[0], UserPromptPart):
                     raise ModelTurnProtocolError("unknown_part", f"{part_path}.compaction.rendered")
@@ -768,6 +781,10 @@ def map_usage(usage: NormalizedLLMUsage | None) -> RequestUsage:
         output_tokens=usage.output_tokens or 0,
         cache_read_tokens=usage.cache_read_tokens or 0,
         cache_write_tokens=usage.cache_write_tokens or 0,
+        # 2.81.0：思考 token 只进入 SDK 记账层（字段为 int，无 None 表示）。缺失时
+        # SDK 记为 0（不参与任何落账），账本事实仍以 ``NormalizedLLMUsage`` 的 None
+        # 为准（R21），故此处不改变账本语义。
+        output_reasoning_tokens=usage.reasoning_tokens or 0,
     )
 
 

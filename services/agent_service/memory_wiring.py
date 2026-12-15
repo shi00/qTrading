@@ -9,7 +9,9 @@
   ``{user_scope}/main``）；``scanner`` 用 L1 原生产物扫描器（防注入）；
   ``write_metadata`` 记录写入者与命名空间；
 - ``ConversationSearch`` + :class:`AgentDaoHistorySource`：只检索**公开**历史投影，
-  source 已按用户域隔离，故 ``scope='all'`` 不越权。
+  source 已按用户域隔离，故 ``scope='all'`` 不越权；source 实现 ``search``，
+  检索下推到 PostgreSQL（2.81.0 ``SearchableHistorySource``），不传
+  ``max_scanned_messages``（原生对可检索源传非默认值直接 ``UserError``）。
 
 边界：引擎未绑定 / 用户域非法 → 一律**不挂载**并记录 warning（R21：不伪造可用记忆，
 也不静默降级为「无历史」以外的行为）。本模块不做 SQL（SQL 在 data 层）。
@@ -29,24 +31,18 @@ from pydantic_ai_harness.memory._store import validate_store_path
 from core.agent_types import AgentErrorCode, AgentServiceError
 from data.persistence.agent_memory_pool import PsycopgRawPoolAdapter, delete_memory_prefix
 from services.agent_service.guardrail_wiring import build_artifact_scanner
-from services.agent_service.history_source import (
-    DEFAULT_HISTORY_MAX_MESSAGES,
-    AgentDaoHistorySource,
-)
+from services.agent_service.history_source import AgentDaoHistorySource
 from utils.thread_pool import TaskType, ThreadPoolManager
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
-    "HISTORY_SEARCH_MAX_SCANNED_MESSAGES",
     "MEMORY_AGENT_NAME",
     "AgentMemoryServices",
 ]
 
 #: 记忆作用域中的 agent 段（主回合与叶共享，按用户域隔离）。
 MEMORY_AGENT_NAME: Final[str] = "main"
-#: 单次历史召回最多评分的消息数（与历史源单会话上限一致）。
-HISTORY_SEARCH_MAX_SCANNED_MESSAGES: Final[int] = DEFAULT_HISTORY_MAX_MESSAGES
 
 
 class AgentMemoryServices:
@@ -118,7 +114,6 @@ class AgentMemoryServices:
                 ConversationSearch(
                     AgentDaoHistorySource(self._dao, user_scope=user_scope),
                     scope="all",
-                    max_scanned_messages=HISTORY_SEARCH_MAX_SCANNED_MESSAGES,
                 )
             )
         return tuple(capabilities)

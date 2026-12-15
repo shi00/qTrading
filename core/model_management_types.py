@@ -256,9 +256,11 @@ class CandidateDecision:
 
 @dataclass(frozen=True, slots=True)
 class NormalizedLLMUsage:
-    """五字段用量归一化（§9.1）：input_total = uncached + cache_read + cache_write。
+    """用量归一化（§9.1）：input_total = uncached + cache_read + cache_write。
 
-    字段为非负整数或 None，缺失缓存字段不默认 0。
+    字段为非负整数或 None，缺失缓存字段不默认 0。``reasoning_tokens`` 为 2.81.0
+    新增的思考 token 观测事实（包含在 ``output_tokens`` 内），供应商未上报时保持
+    ``None``（R21：不填 0 冒充「没有思考」）。
     """
 
     input_total_tokens: int | None
@@ -266,6 +268,7 @@ class NormalizedLLMUsage:
     cache_read_tokens: int | None
     cache_write_tokens: int | None
     output_tokens: int | None
+    reasoning_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

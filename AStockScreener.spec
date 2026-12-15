@@ -81,6 +81,7 @@ hiddenimports = [
     # ``_LAZY_EXPORTS`` 与各能力子包按需动态导入，PyInstaller 静态分析无法发现。
     "pydantic_ai",
     "pydantic_ai.models",
+    "pydantic_ai.capabilities",
     "pydantic_ai.messages",
     "pydantic_ai.profiles",
     "pydantic_ai.usage",

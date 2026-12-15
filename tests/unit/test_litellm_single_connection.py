@@ -459,6 +459,30 @@ class TestInvokeSingleConnection:
         assert response.usage is not None
         assert response.usage.input_total_tokens == 100
         assert response.usage.output_tokens == 20
+        # 供应商未上报思考明细 → None（R21，不填 0）。
+        assert response.usage.reasoning_tokens is None
+
+    async def test_content_usage_reasoning_tokens(self):
+        """2.81.0：``completion_tokens_details.reasoning_tokens`` 归一化为思考 token。"""
+
+        client = LiteLLMClient(MagicMock())
+        usage = {
+            "prompt_tokens": 100,
+            "completion_tokens": 40,
+            "completion_tokens_details": {"reasoning_tokens": 24},
+        }
+        with (
+            patch("services.ai_service._ensure_litellm_loaded", return_value=True),
+            patch("services.ai_service.acompletion", new_callable=AsyncMock) as mock_ac,
+        ):
+            mock_ac.return_value = _fake_response(content="answer", usage=usage)
+            response = await self._invoke(client, _request(), _connection())
+
+        assert response.usage is not None
+        assert response.content == "answer"
+        assert response.usage.input_total_tokens == 100
+        assert response.usage.output_tokens == 40
+        assert response.usage.reasoning_tokens == 24
 
     async def test_non_stream_reasoning_content_into_metadata(self):
         """F-07：非流分支提取 ``message.reasoning_content`` 落入 adapter_metadata。"""

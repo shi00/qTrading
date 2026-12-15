@@ -270,7 +270,9 @@ async def durable_t6_compaction_summary() -> int:
     行数即真实调用次数）。
     """
 
+    from pydantic_ai.capabilities import CompactionModelRequest, CompactionRequest
     from pydantic_ai.messages import ModelRequest, ModelResponse, TextPart, UserPromptPart
+    from pydantic_ai.models import ModelRequestParameters
     from pydantic_ai.models.function import FunctionModel
     from pydantic_ai.tools import RunContext
     from pydantic_ai.usage import RunUsage
@@ -292,12 +294,24 @@ async def durable_t6_compaction_summary() -> int:
         keep_messages=1,
         summarization_capabilities=(DBOSDurability(name="durable-wait-t6-summary"),),
     )
-    ctx: RunContext[Any] = RunContext(deps=None, model=FunctionModel(_summary), usage=RunUsage())
-    compacted = await summarizer.compact(history, ctx)
+    model = FunctionModel(_summary)
+    ctx: RunContext[Any] = RunContext(deps=None, model=model, usage=RunUsage())
+    # 2.81.0：策略统一经 ``compact_history`` 钩子（``compact(messages, ctx)`` 已移除），
+    # 压缩请求须显式携带会话模型请求（摘要模型请求走 DBOS step）。
+    result = await summarizer.compact_history(
+        ctx,
+        CompactionRequest(
+            reason="manual",
+            messages=history,
+            conversation_request=CompactionModelRequest(
+                model=model, settings=None, parameters=ModelRequestParameters()
+            ),
+        ),
+    )
     marker_append("compacted")
     await DBOS.recv_async(topic="durable-t6", timeout_seconds=600)
     marker_append("resumed")
-    return len(compacted)
+    return len(result.messages) if result is not None else 0
 
 
 @DBOS.workflow(name=T5_OK_NAME, serialization_type=WorkflowSerializationFormat.PORTABLE)

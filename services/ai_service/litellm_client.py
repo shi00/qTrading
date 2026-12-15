@@ -279,6 +279,11 @@ def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
     detail_creation = _get(detail, "cache_creation_tokens") if detail is not None else None
     detail_write = _get(detail, "cache_write_tokens") if detail is not None else None
     detail_text = _get(detail, "text_tokens") if detail is not None else None
+    # 2.81.0 观测补齐：LiteLLM 把供应商思考 token 放在
+    # ``completion_tokens_details.reasoning_tokens``（含在 completion 内）；未上报
+    # 保持 None，不填 0（R21）。
+    completion_detail = _get(usage, "completion_tokens_details")
+    reasoning_tokens = _first_int(_get(completion_detail, "reasoning_tokens"))
 
     cache_read = _first_int(_get(usage, "cache_read_input_tokens"), detail_cached)
     cache_write = _first_int(_get(usage, "cache_creation_input_tokens"), detail_creation, detail_write)
@@ -310,6 +315,7 @@ def normalize_litellm_usage(usage: Any) -> NormalizedLLMUsage | None:
         cache_read_tokens=cache_read,
         cache_write_tokens=cache_write,
         output_tokens=completion_tokens,
+        reasoning_tokens=reasoning_tokens,
     )
 
 

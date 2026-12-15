@@ -48,6 +48,7 @@ from services.agent_service.leaf_runtime import (
     DaoLeafTicketGate,
     FrozenLaneBinding,
     LeafBudgetClock,
+    LeafBudgetWrapUp,
     LeafDeadlineExhaustedError,
     LeafDeadlineUnavailableError,
     LeafModelBinding,
@@ -532,6 +533,164 @@ class TestLeafBudgetClock:
         assert clock.deadline == pytest.approx(before + 10.0)
         extend_current_leaf_budget(10.0)  # 退出上下文后不再生效
         assert clock.deadline == pytest.approx(before + 10.0)
+
+
+class TestLeafBudgetWrapUp:
+    """BUG-01：剩余期限进入收尾余量时把本次请求变成最后一次（抢救 partial）。"""
+
+    def _binding(self, *, remaining: float) -> tuple[LeafModelBinding, LeafBudgetClock]:
+        now = asyncio.get_running_loop().time()
+        clock = LeafBudgetClock(now + remaining)
+        return (
+            LeafModelBinding(
+                executor=cast(Any, object()),
+                snapshot=_SNAPSHOT,
+                binding={},
+                deadline=now + remaining,
+                budget=clock,
+            ),
+            clock,
+        )
+
+    def _request_context(self, *, function_tools: list[Any], output_tools: list[Any]) -> Any:
+        from pydantic_ai.messages import ModelRequest, UserPromptPart
+        from pydantic_ai.models import ModelRequestContext, ModelRequestParameters
+
+        return ModelRequestContext(
+            model=cast(Any, object()),
+            messages=[ModelRequest(parts=[UserPromptPart(content="hi")])],
+            model_settings={"cache": True},
+            model_request_parameters=ModelRequestParameters(
+                function_tools=list(function_tools), output_tools=list(output_tools)
+            ),
+        )
+
+    async def test_wraps_up_when_remaining_enters_margin(self) -> None:
+        from pydantic_ai.settings import ToolOrOutput
+        from pydantic_ai_harness.wrap_up_at_limits import WrapUpPart
+
+        binding, _clock = self._binding(remaining=5.0)
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[object()], output_tools=[object()])
+
+        updated = await capability.before_model_request(cast(Any, ctx), request_context)
+
+        assert len(enqueued) == 1
+        assert isinstance(enqueued[0], WrapUpPart)
+        assert enqueued[0].limit == "timeout"
+        # 保留输出工具（结构化成果仍能交出），函数工具全部禁用。
+        settings = updated.model_settings or {}
+        assert settings.get("tool_choice") == ToolOrOutput(function_tools=[])
+        assert settings.get("cache") is True
+
+    async def test_human_wait_extension_defers_wrap_up(self) -> None:
+        """审批/人答等待顺延预算后，同一余量内不再误触发收尾。"""
+
+        binding, clock = self._binding(remaining=5.0)
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[object()], output_tools=[object()])
+
+        clock.extend(30.0)
+        updated = await capability.before_model_request(cast(Any, ctx), request_context)
+
+        assert enqueued == []
+        assert updated is request_context
+
+    async def test_text_output_without_output_tools_uses_none_choice(self) -> None:
+        binding, _clock = self._binding(remaining=1.0)
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[object()], output_tools=[])
+
+        updated = await capability.before_model_request(cast(Any, ctx), request_context)
+
+        assert len(enqueued) == 1
+        assert (updated.model_settings or {}).get("tool_choice") == "none"
+
+    async def test_no_function_tools_never_wraps_up(self) -> None:
+        """无函数工具时不得把完整成果误标 partial。"""
+
+        binding, _clock = self._binding(remaining=1.0)
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[], output_tools=[object()])
+
+        updated = await capability.before_model_request(cast(Any, ctx), request_context)
+
+        assert enqueued == []
+        assert updated is request_context
+
+    async def test_provider_resume_turn_is_not_wrapped_up(self) -> None:
+        """provider-resume 回合以挂起响应结尾：此时不能把请求标成「最后一次」。"""
+
+        from pydantic_ai.messages import ModelResponse, TextPart
+
+        binding, _clock = self._binding(remaining=1.0)
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[object()], output_tools=[object()])
+        resumed = dataclasses.replace(
+            request_context, messages=[*request_context.messages, ModelResponse(parts=[TextPart(content="...")])]
+        )
+
+        updated = await capability.before_model_request(cast(Any, ctx), resumed)
+
+        assert enqueued == []
+        assert updated is resumed
+
+    async def test_ordering_places_wrap_up_inside_compactions(self) -> None:
+        """与原生 ``WrapUpAtLimits`` 同序：先压缩计费，再判断是否最后一次请求。"""
+
+        from pydantic_ai_harness.compaction import (
+            CompactOnRequest,
+            FallbackCompaction,
+            RelevanceCompaction,
+            ResetCompaction,
+            SummarizingCompaction,
+            TieredCompaction,
+        )
+
+        binding, _clock = self._binding(remaining=1.0)
+        ordering = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0).get_ordering()
+
+        assert ordering.wrapped_by == [
+            SummarizingCompaction,
+            RelevanceCompaction,
+            TieredCompaction,
+            FallbackCompaction,
+            ResetCompaction,
+            CompactOnRequest,
+        ]
+
+    async def test_unverifiable_deadline_leaves_request_untouched(self) -> None:
+        """期限不可核验时不在此兜底：模型桥按同一事实零外发失败（R21）。"""
+
+        binding = LeafModelBinding(
+            executor=cast(Any, object()), snapshot=_SNAPSHOT, binding={}, deadline=0.0, budget=None
+        )
+        capability = LeafBudgetWrapUp(binding=binding, margin_seconds=6.0)
+        enqueued: list[Any] = []
+        ctx = SimpleNamespace(enqueue=lambda *parts, **_kwargs: enqueued.extend(parts))
+        request_context = self._request_context(function_tools=[object()], output_tools=[object()])
+
+        updated = await capability.before_model_request(cast(Any, ctx), request_context)
+
+        assert enqueued == []
+        assert updated is request_context
+
+    async def test_rejects_invalid_margin(self) -> None:
+        binding, _clock = self._binding(remaining=5.0)
+        for bad in (-1.0, float("nan"), float("inf"), True, "6"):
+            with pytest.raises(ValueError) as exc_info:
+                LeafBudgetWrapUp(binding=binding, margin_seconds=cast(Any, bad))
+            assert "margin_seconds" in str(exc_info.value)
 
 
 class TestResolveLeafDataConsent:

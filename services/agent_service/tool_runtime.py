@@ -55,7 +55,6 @@ from jsonschema.exceptions import SchemaError
 from jsonschema.validators import Draft202012Validator
 from pydantic_ai import DeferredToolRequests, DeferredToolResults, Tool, ToolApproved, ToolDenied
 from pydantic_ai.external_events import ExternalEventError, wait_for_external_event
-from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import RunContext, ToolAnnotations
 
 from core.agent_types import (
@@ -243,11 +242,18 @@ class ToolRuntimeDao(ToolDecisionDao, BoundarySourceReader, Protocol):
 
 @dataclass(frozen=True, slots=True)
 class _ApprovalDecision:
-    """单个人工审批的解析结果：SDK 审批对象 + 批准时交接给真实工具的元数据。"""
+    """单个人工审批的解析结果：SDK 审批对象 + 批准时交接给真实工具的元数据。
+
+    ``answered_by`` 为 2.81.0 ``DeferredToolResults.answered_by`` 的脱敏来源标识：
+    人答（批准/拒绝）记 ``"user"``，自动策略拒绝（参数非法、来源禁用、过期、
+    策略码、无法区分来源的撤销）记 ``"policy"``；无人答复（超时/重放关闭）保持
+    ``None``，不填业务上合法的「已答复」值（R21）。不写用户名或任何个人信息（R9）。
+    """
 
     tool_call_id: str
     approval: bool | ToolApproved | ToolDenied
     metadata: dict[str, Any] | None = None
+    answered_by: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -288,6 +294,12 @@ class ToolRuntime:
         多调用按 ``tool_call_id`` 稳定排序**顺序**处理（不并发 gather）：叶执行已在
         workflow 代码内运行，DBOS 按序号取 step 记录，并发等待落盘顺序随调度漂移会
         让重放错位。每段审批等待的实测时长顺延叶预算（等人不占模型预算）。
+
+        OPT-05 复核（2.81.0）：``DeferredToolCallsWaitStartEvent/EndEvent`` 只在
+        handler 以「交出 resume token（返回 ``None``）」方式让出运行时发射；本
+        handler 就地等待并返回结果（ADR-0022 D5 的 DBOS 确定性要求），故原生等待
+        事件在本仓不会出现，无需投影或 UI 等待条。答复来源改经
+        ``DeferredToolResults.answered_by`` 交回（脱敏 ``user`` / ``policy``）。
         """
 
         del ctx
@@ -297,6 +309,7 @@ class ToolRuntime:
             return None
         approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
         metadata: dict[str, dict[str, Any]] = {}
+        answered_by: dict[str, str] = {}
         for call in sorted(requests.approvals, key=lambda item: item.tool_call_id):
             started = asyncio.get_running_loop().time()
             decision = await self._resolve_approval(
@@ -308,7 +321,10 @@ class ToolRuntime:
             approvals[decision.tool_call_id] = decision.approval
             if decision.metadata is not None:
                 metadata[decision.tool_call_id] = decision.metadata
-        return DeferredToolResults(approvals=approvals, metadata=metadata)
+            # OPT-05：把「谁答复了本次调用」的脱敏事实交回 SDK（审计用，无人答复不填）。
+            if decision.answered_by is not None:
+                answered_by[decision.tool_call_id] = decision.answered_by
+        return DeferredToolResults(approvals=approvals, metadata=metadata, answered_by=answered_by)
 
     async def _resolve_approval(
         self, *, tool_call_id: str, tool_name: str, arguments: dict[str, Any]
@@ -320,16 +336,18 @@ class ToolRuntime:
         try:
             arguments_digest = canonical_arguments_digest(arguments)
         except (TypeError, ValueError, RecursionError):
-            return _ApprovalDecision(tool_call_id, ToolDenied("invalid_arguments"))
+            return _ApprovalDecision(tool_call_id, ToolDenied("invalid_arguments"), answered_by="policy")
         descriptor = next((item for item in self.catalog if item.name == tool_name), None)
         if descriptor is None:
-            return _ApprovalDecision(tool_call_id, ToolDenied(AgentErrorCode.INPUT_INVALID.value))
+            return _ApprovalDecision(tool_call_id, ToolDenied(AgentErrorCode.INPUT_INVALID.value), answered_by="policy")
         spec = next((item for item in self.specs if item.name == tool_name), None)
         # I43：保存决定前冻结研究边界事实。来源已禁用即零决定/零 claim/零派发；
         # 事实不可得（DAO 故障）原样传播，不以「读不到」当作「无禁用来源」。
         attestation = await self.boundary.attest()
         if attestation.blocked_reason is not None:
-            return _ApprovalDecision(tool_call_id, ToolDenied(AgentErrorCode.SOURCE_DISABLED.value))
+            return _ApprovalDecision(
+                tool_call_id, ToolDenied(AgentErrorCode.SOURCE_DISABLED.value), answered_by="policy"
+            )
 
         saved = False
 
@@ -392,15 +410,18 @@ class ToolRuntime:
                         ToolCallState.FAILED,
                         {"state": "denied", "reason": APPROVAL_TIMEOUT},
                     )
-                    return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT))
+                    return _ApprovalDecision(tool_call_id, ToolDenied(APPROVAL_TIMEOUT), answered_by="policy")
                 return _ApprovalDecision(
                     tool_call_id,
                     ToolApproved(),
                     {"operation_id": operation_id, "boundary_digest": attestation.digest},
+                    answered_by="user",
                 )
             reason = _revocation_reason(scope)
             await self._record(operation_id, ToolCallState.FAILED, {"state": "denied", "reason": reason})
-            return _ApprovalDecision(tool_call_id, ToolDenied(reason))
+            # 撤销可能由用户撤回授权触发，也可能由租约/清理等系统策略触发；
+            # 无法区分时不冒认「人答」（审计宁可标 policy 也不误归属）。
+            return _ApprovalDecision(tool_call_id, ToolDenied(reason), answered_by="policy")
         except ExternalEventError:
             # 超时 / 已重放 / 关闭取消触发的工作流终止：本次未获批准，按精确原因关单。
             if saved:
@@ -417,20 +438,21 @@ class ToolRuntime:
         except AgentServiceError as exc:
             if exc.code in _DENIED_CODES:
                 # 保存决定即被拒（来源禁用/策略拒绝）：零决定、零派发。
-                return _ApprovalDecision(tool_call_id, ToolDenied(exc.code.value))
+                return _ApprovalDecision(tool_call_id, ToolDenied(exc.code.value), answered_by="policy")
             raise
 
         approved, reason = _approval_answer(payload)
         if not approved:
             if saved:
                 await self._record(operation_id, ToolCallState.FAILED, {"state": "denied", "reason": reason})
-            return _ApprovalDecision(tool_call_id, ToolDenied(reason))
+            return _ApprovalDecision(tool_call_id, ToolDenied(reason), answered_by="user")
         # 批准事实已由 ``consume_answer`` 在人答事务内激活 granted；此处不把内存
         # payload 当授权证据，派发前调用门仍按持久事实全量重核（R21/D7-01）。
         return _ApprovalDecision(
             tool_call_id,
             ToolApproved(),
             {"operation_id": operation_id, "boundary_digest": attestation.digest},
+            answered_by="user",
         )
 
     async def execute_approved(
@@ -911,13 +933,21 @@ class ToolRuntimeGroup:
     async def handle_deferred_tool_calls(
         self, ctx: RunContext[Any], requests: DeferredToolRequests
     ) -> DeferredToolResults | None:
-        """按暴露名前缀把审批请求路由到所属服务；未知前缀按不可派发拒绝。"""
+        """按暴露名前缀把审批请求路由到所属服务；未知前缀按不可派发拒绝。
+
+        多服务必须按 ``tool_call_id`` 全局升序**逐条串行**等待（ADR-0022 D5 /
+        BUG-03）：叶执行在 workflow 代码内运行，并发 ``wait_for_external_event``
+        会同时占用 DBOS step 位次，重放时位次漂移即 ``DBOSUnexpectedStepError``。
+        因此这里不用 ``asyncio.gather``，逐调用分派到所属服务。
+        """
 
         if requests.calls or not requests.approvals:
             return None
-        grouped: dict[str, list[ToolCallPart]] = {prefix: [] for prefix, _runtime in self.members}
         approvals: dict[str, bool | ToolApproved | ToolDenied] = {}
-        for call in requests.approvals:
+        metadata: dict[str, dict[str, Any]] = {}
+        calls: dict[str, Any] = {}
+        answered_by: dict[str, str] = {}
+        for call in sorted(requests.approvals, key=lambda item: item.tool_call_id):
             target = next(
                 ((prefix, runtime) for prefix, runtime in self.members if call.tool_name.startswith(f"{prefix}__")),
                 None,
@@ -925,30 +955,12 @@ class ToolRuntimeGroup:
             if target is None:
                 approvals[call.tool_call_id] = ToolDenied(AgentErrorCode.INPUT_INVALID.value)
                 continue
-            prefix, _runtime = target
-            grouped[prefix].append(replace(call, tool_name=call.tool_name[len(prefix) + 2 :]))
-        batches: list[DeferredToolRequests] = []
-        runtimes: list[ToolRuntime] = []
-        for prefix, runtime in self.members:
-            if not grouped[prefix]:
-                continue
-            runtimes.append(runtime)
-            batches.append(
-                DeferredToolRequests(
-                    approvals=grouped[prefix],
-                    validated_args={
-                        call.tool_call_id: dict(requests.validated_args.get(call.tool_call_id, {}))
-                        for call in grouped[prefix]
-                    },
-                )
+            prefix, runtime = target
+            batch = DeferredToolRequests(
+                approvals=[replace(call, tool_name=call.tool_name[len(prefix) + 2 :])],
+                validated_args={call.tool_call_id: dict(requests.validated_args.get(call.tool_call_id, {}))},
             )
-        results = await asyncio.gather(
-            *(runtime.handle_deferred_tool_calls(ctx, batch) for runtime, batch in zip(runtimes, batches, strict=True))
-        )
-        calls: dict[str, Any] = {}
-        metadata: dict[str, dict[str, Any]] = {}
-        answered_by: dict[str, str] = {}
-        for result in results:
+            result = await runtime.handle_deferred_tool_calls(ctx, batch)
             if result is None:
                 continue
             approvals.update(result.approvals)

@@ -77,6 +77,18 @@
 
 上述分流使 §7「零模型调用」的表述收窄为「**自动压缩**零模型调用」；用户主动整理上下文属于显式交互，接受一次在上下文内的低成本模型调用。
 
+## 窄修订：升级 pydantic-ai 2.81.0 后桥退役（2026-12-14）
+
+锁定版本升级到 `pydantic-ai 2.81.0` / `pydantic-ai-harness 0.81.0` 后，压缩契约发生两处破坏性变更：①「何时压缩」从策略上收，改由核心 `CompactionThreshold` 显式请求（策略不再自带触发参数）；②`InContextCompaction` 不再带 `automatic` 开关，`TieredCompaction` 也接受 `manual`。
+
+据此撤掉 ERR-02 引入的 `MainTurnResetCompactionBridge`，装配改为：
+
+1. `CompactionThreshold(tokens=target_tokens, capability=<reset>, fallback=False)`：阈值硬绑定重置策略，threshold 只走零模型路径；
+2. `ManualInContextCompaction`（本项目适配器）：仅 `manual` 放行并以 `CapabilityOrdering(wraps=[TieredCompaction, ResetCompaction])` 先于零模型策略被询问，维持「手动压缩用会话自身模型 + 热缓存前缀」的结论；
+3. `ResetCompaction(work_log, keep_messages=2)` 直接注册：`compact_history` 原生返回 `CompactionPart` 边界，桥内「公告部件改写」的框架契约对齐代码随之删除。
+
+上方「备选方案」中否决「`ResetCompaction` 作为独立 capability 注册」的理由（需要额外触发参数、与 `TieredCompaction` 双重触发）在 2.81.0 已不成立：重置策略不再持有触发参数，阈值 scoped 到该实例、且主回合栈不再挂 `TieredCompaction`。§1–§7 的产品结论（自动零模型、手动一次在上下文调用、叶不启用重置）保持不变。
+
 ## 后果（Consequences）
 
 - 主回合在极端上下文压力下可以「清空 + 指回日志」，减少因滑窗裁剪导致的重复工具调用与信息丢失。

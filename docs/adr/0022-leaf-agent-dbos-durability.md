@@ -176,10 +176,10 @@
 | 残留 | 位置 | 修复 |
 |---|---|---|
 | DBOS step 至少一次导致的准入重复计数 | `data/persistence/daos/agent_dao.py` / `services/agent_service/tool_runtime.py` | 新增 `admit_usage_and_save_tool_decision`：单事务内「先读既有决定（零计数短路）→ 准入判定与计数 → 写决定与 `prepared` operation」；`tool_runtime.ask` 改调合并方法。抽出 `_admit_usage_in_conn` / `_prepare_tool_decision` / `_read_existing_tool_decision` / `_save_tool_decision_in_conn` / `_insert_tool_decision` 共用，`admit_usage` / `save_tool_decision` 对外语义不变。无 schema 变更 |
-| 压缩摘要子请求未 step 化 | `services/agent_service/capabilities.py` / `capability_wiring.py` | `build_summarizing_compaction` 与 `OverflowCompactionBridge` 新增 `summarization_capabilities` 透传；叶压缩栈装配注入 `DBOSDurability(name="leaf_compaction_summary")`，使摘要 Agent 的模型请求成为同一 workflow 的 DBOS step。步骤名独立，避免与叶外层模型 step 冲突 |
+| 压缩摘要子请求未 step 化 | `services/agent_service/capabilities.py` / `capability_wiring.py` | `build_summarizing_compaction` 新增 `summarization_capabilities` 透传（原 `OverflowCompactionBridge` 已在 2.81.0 升级中退役，溢出压缩由同一分层链承担）；叶压缩栈装配注入 `DBOSDurability(name="leaf_compaction_summary")`，使摘要 Agent 的模型请求成为同一 workflow 的 DBOS step。步骤名独立，避免与叶外层模型 step 冲突 |
 | 步骤布局变更的在途隔离 | `app/agent_wiring.py` | `AGENT_WORKFLOW_CODE_REVISION` 升 `"8"`：叶 workflow 新增摘要模型 step，隔离升级前后在途工作流 |
 
-**T6 验收（新增）**：`TestDurableCompactionSummary` —— 摘要写入 step 落盘后崩溃，恢复重放摘要模型仍只调用 1 次（marker `summary` 行数），workflow 代码重放 2 次、`resumed` 1 次。实跑：`pytest tests/integration/test_agent_durable_waits.py -q` → **6 passed, 64.29s**（含 T1–T5 回归）。单测：`test_agent_dao_tool_decision.py`（新决定计入 1 次工具调用、既有决定零计数零新行、额度拒绝两表均无写入）、`test_agent_capability_wiring.py`（分层压缩链与溢出桥均带 `DBOSDurability`）与既有 tool runtime / capability 单测全部通过。
+**T6 验收（新增）**：`TestDurableCompactionSummary` —— 摘要写入 step 落盘后崩溃，恢复重放摘要模型仍只调用 1 次（marker `summary` 行数），workflow 代码重放 2 次、`resumed` 1 次。实跑：`pytest tests/integration/test_agent_durable_waits.py -q` → **6 passed, 64.29s**（含 T1–T5 回归）。单测：`test_agent_dao_tool_decision.py`（新决定计入 1 次工具调用、既有决定零计数零新行、额度拒绝两表均无写入）、`test_agent_capability_wiring.py`（分层压缩链的摘要层带 `DBOSDurability`；2.81.0 升级后溢出桥已退役，由同一分层链承担）与既有 tool runtime / capability 单测全部通过。
 
 **实现要点（新发现的约束，供后续维护）**：
 

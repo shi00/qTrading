@@ -5,13 +5,17 @@
 
 - 会话目录：``AgentDao.list_history_sessions``（排除已清理会话）；
 - 消息语料：``AgentDao.read_history_messages``（仅 ``search_text`` 公开导出投影，
-  不读私有原文 ``body_text`` / ``model_text``，R9/T-05）。
+  不读私有原文 ``body_text`` / ``model_text``，R9/T-05）；
+- 检索（2.81.0 ``SearchableHistorySource``）：``AgentDao.search_history_messages``
+  在库内完成命中扫描与上下文窗口（1 次命中查询 + 每命中 2 次窄窗口查询），
+  不再把整段历史拉进内存排序。
 
 每个 run 的 ``metadata['as_of']`` 记录该会话最后一次更新的时刻（原生工具结果不渲染
 metadata，但调用方/审计可据此识别语料时点），不让旧结论冒充当前事实（R24 精神）。
 ``list_runs`` 按 ``HistorySource`` 契约以 ``started_at`` 升序返回。
 
-不在本模块：BM25 排序与工具暴露（原生 ``ConversationSearch`` 承担）。
+不在本模块：BM25 排序与工具暴露（原生 ``ConversationSearch`` 承担；命中排序由
+DAO 以发生时刻倒序近似）。
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from datetime import datetime
 from typing import Any, Final
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
+from pydantic_ai_harness.conversation_search import HistoryMatch
 from pydantic_ai_harness.step_persistence import RunRecord
 
 __all__ = [
@@ -121,6 +126,57 @@ class AgentDaoHistorySource:
         if source_message_id is not None:
             read_kwargs["source_message_id"] = source_message_id
         rows = await self._dao.read_history_messages(**read_kwargs)
+        return self._messages_from_rows(rows)
+
+    async def search(
+        self,
+        query: str,
+        *,
+        conversation_id: str | None = None,
+        run_id: str | None = None,
+        limit: int = 10,
+        context_lines: int = 2,
+    ) -> list[HistoryMatch]:
+        """``SearchableHistorySource`` 实现：命中与上下文窗口都由 DAO 在库内完成。
+
+        - 本实例已限定单一 ``user_scope``，**仅配合 ``ConversationSearch(scope='all')``
+          使用**：本类恒返回 ``conversation_id=None``，若上层切成 ``scope='conversation'``，
+          原生按会话过滤会把全部命中丢弃（静默空结果）；
+          ``run_id`` / ``conversation_id`` 只做进一步收窄（本仓会话即 run，两者等价）。
+        - 非法参数/空查询返回空列表（原生检索层不负责任何业务校验）。
+        - ``first_index`` 取窗口首条的 ``session_seq``，供摘录编号。
+        """
+
+        if not isinstance(query, str) or not query.strip():
+            return []
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            return []
+        if isinstance(context_lines, bool) or not isinstance(context_lines, int) or context_lines < 0:
+            return []
+        target = run_id if run_id is not None else conversation_id
+        if target is not None and (not isinstance(target, str) or not target):
+            return []
+        rows = await self._dao.search_history_messages(
+            user_scope=self._user_scope,
+            query=query,
+            session_id=target,
+            limit=limit,
+            context_lines=context_lines,
+        )
+        return [
+            HistoryMatch(
+                messages=self._messages_from_rows(row.messages),
+                conversation_id=None,
+                run_id=row.session_id,
+                first_index=row.first_seq,
+            )
+            for row in rows
+        ]
+
+    @staticmethod
+    def _messages_from_rows(rows: Any) -> list[ModelMessage]:
+        """公开历史行 → SDK 消息（只投影 ``search_text``，空文本跳过）。"""
+
         messages: list[ModelMessage] = []
         for row in rows:
             content = row.text

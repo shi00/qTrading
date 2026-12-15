@@ -2672,6 +2672,65 @@ class TestStreamingAndCatchUp:
         await asyncio.sleep(0)
 
     @pytest.mark.asyncio
+    async def test_lightweight_compaction_end_clears_notice_silently(self) -> None:
+        """BUG-04：零成本轻量清理（去重/清工具结果）即使真的缩减也不弹重型横幅。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(kind="compaction_start", compaction_reason="threshold", messages_before=8),
+        )
+        await asyncio.sleep(0.1)
+
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(
+                kind="compaction_end",
+                compaction_reason="threshold",
+                messages_before=8,
+                messages_after=6,
+                compaction_handler="deduplicate_file_reads",
+            ),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_compaction_kind is None
+        assert vm.state.stream_compaction_reason is None
+        assert vm.state.stream_compaction_messages_before is None
+        assert vm.state.stream_compaction_messages_after is None
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
+    async def test_heavy_compaction_end_shows_notice(self) -> None:
+        """重型摘要压缩真实缩减历史时必须保留「正在整理」提示。"""
+
+        hub = SessionStreamHub()
+        vm = ResearchObserverViewModel(_FakeService(), stream_hub=hub)
+        await vm.refresh()
+
+        hub.publish(
+            "s-1",
+            SessionStreamEvent(
+                kind="compaction_end",
+                compaction_reason="threshold",
+                messages_before=8,
+                messages_after=3,
+                compaction_handler="summarizing",
+            ),
+        )
+        await asyncio.sleep(0.1)
+
+        assert vm.state.stream_compaction_kind == "compaction_end"
+        assert vm.state.stream_compaction_messages_before == 8
+        assert vm.state.stream_compaction_messages_after == 3
+        vm._stop_stream_watch()
+        await asyncio.sleep(0)
+
+    @pytest.mark.asyncio
     async def test_thinking_deltas_are_batched_into_single_state_update(self) -> None:
         """K-S02：思考摘要走 50ms 批合并，逐 token 不得触发同步重绘（否则 O(N²) 卡 UI）。"""
 

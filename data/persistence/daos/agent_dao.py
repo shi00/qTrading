@@ -620,6 +620,18 @@ class HistoryMessageRow:
     occurred_at: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class HistoryMatchRow:
+    """检索命中及其上下文窗口（公开投影语料，按会话序号升序）。
+
+    ``first_seq`` 为 ``messages[0]`` 在会话内的 ``session_seq``，供上层给摘录编号。
+    """
+
+    session_id: str
+    first_seq: int
+    messages: tuple[HistoryMessageRow, ...]
+
+
 # E-06 九类原生目标位于**运行库**（dbos / agent_ds，独立逻辑库），不属业务库；
 # 计数/Datasource 删除见 ``data.persistence.agent_runtime_store``，系统表删除走
 # DBOS 公开 API（``services.agent_service.cleanup_native``）。本 DAO 只承载应用域
@@ -9137,6 +9149,188 @@ class AgentDao(BaseDao):
             stmt = stmt.where(AgentMessage.session_seq < before_seq)
         rows = (await conn.execute(stmt.order_by(AgentMessage.session_seq.desc()).limit(limit))).all()
         return list(reversed(rows))
+
+    async def search_history_messages(
+        self,
+        *,
+        user_scope: str,
+        query: str,
+        session_id: str | None = None,
+        limit: int = 10,
+        context_lines: int = 2,
+    ) -> tuple[HistoryMatchRow, ...]:
+        """跨会话召回公开历史：关键词命中 + 每处命中前后 ``context_lines`` 条上下文。
+
+        ``SearchableHistorySource`` 的下推实现（2.81.0 PR #16599）：把命中扫描与
+        上下文窗口都留在数据库，不再把整段历史拉进内存做 BM25。
+
+        安全与合规铁律（R9/R21/R4）：
+
+        - 只检索 ``search_text`` 公开脱敏投影，不读 ``body_text`` / ``model_text``；
+        - 只召回 ``user_scope`` 相同且会话未清理（``cleaned_at IS NULL``）的语料；
+        - 所有参数经 SQLAlchemy 绑定；关键词按字面量转义（``%`` / ``_`` / ``\\``）。
+
+        排序：无 ``pg_trgm`` 相似度打分（内置 sidecar 未启用扩展），以命中消息发生
+        时刻倒序近似「越近越相关」；命中不跨命中重复（重叠上下文窗口只保留先到者）。
+
+        Args:
+            user_scope: 用户域（本实例的唯一检索边界）。
+            query: 模型查询（空白拆词，最多 32 个去重词，任一词命中即算命中）。
+            session_id: 收窄到单个会话；未知或已清理会话返回空。
+            limit: 最多返回的命中数（≥1）。
+            context_lines: 每处命中前后各取多少条公开消息（≥0）。
+        """
+
+        self._check_engine()
+        identity_str = f"{user_scope}/history-search"
+        if not isinstance(user_scope, str) or user_scope == "":
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "user_scope must be non-empty text", identity_str)
+        if not isinstance(query, str) or not query.strip():
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "query must be non-empty text", identity_str)
+        if session_id is not None and (not isinstance(session_id, str) or session_id == ""):
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "session_id must be non-empty text or None", identity_str
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "limit must be a positive int", identity_str)
+        if isinstance(context_lines, bool) or not isinstance(context_lines, int) or context_lines < 0:
+            raise AgentServiceError(
+                AgentErrorCode.INPUT_INVALID, "context_lines must be a non-negative int", identity_str
+            )
+        terms = tuple(dict.fromkeys(term for term in query.split() if term))[:32]
+        if not terms:
+            raise AgentServiceError(AgentErrorCode.INPUT_INVALID, "query must contain searchable terms", identity_str)
+        patterns: list[str] = []
+        for term in terms:
+            patterns.extend(self._history_like_patterns(term))
+        engine = self.engine
+        assert isinstance(engine, AsyncEngine)
+        async with engine.connect() as conn:
+            if session_id is not None and not await self._history_search_session_open(
+                conn, user_scope=user_scope, session_id=session_id
+            ):
+                return ()
+            hits_stmt = (
+                sa.select(AgentMessage.session_id, AgentMessage.session_seq)
+                .where(
+                    AgentMessage.user_scope == user_scope,
+                    AgentMessage.event_kind == "public_message_saved",
+                    AgentMessage.search_text.is_not(None),
+                    AgentMessage.role.in_(("user", "assistant")),
+                    self._history_search_session_open_predicate(user_scope=user_scope),
+                    self._history_text_like(AgentMessage.search_text, tuple(patterns)),
+                )
+                .order_by(
+                    AgentMessage.occurred_at.desc(),
+                    AgentMessage.session_id,
+                    AgentMessage.session_seq.desc(),
+                )
+                # 取超集以抵消重叠窗口：窗口去重只会让实际命中变少，不会变多。
+                .limit(limit * 3)
+            )
+            if session_id is not None:
+                # 必须真正收窄命中范围：仅做存在性前置校验会让全局超集挤掉目标
+                # 会话的命中，上层 run_id 二次过滤后表现为「该 run 无历史」（静默错）。
+                hits_stmt = hits_stmt.where(AgentMessage.session_id == session_id)
+            hits = (await conn.execute(hits_stmt)).all()
+            matches: list[HistoryMatchRow] = []
+            covered: dict[str, set[int]] = {}
+            for hit in hits:
+                if len(matches) >= limit:
+                    break
+                hit_seq = int(hit.session_seq)
+                seen = covered.setdefault(hit.session_id, set())
+                if hit_seq in seen:
+                    continue
+                rows = await self._read_history_search_window(
+                    conn,
+                    user_scope=user_scope,
+                    session_id=hit.session_id,
+                    around_seq=hit_seq,
+                    context_lines=context_lines,
+                )
+                # 不跨命中重复消息：只保留尚未出现在先前窗口中的行。
+                fresh = [row for row in rows if int(row.session_seq) not in seen]
+                if not fresh:
+                    continue
+                seen.update(int(row.session_seq) for row in fresh)
+                matches.append(
+                    HistoryMatchRow(
+                        session_id=hit.session_id,
+                        first_seq=int(fresh[0].session_seq),
+                        messages=tuple(
+                            HistoryMessageRow(role=row.role, text=row.search_text, occurred_at=row.occurred_at)
+                            for row in fresh
+                            if row.search_text
+                        ),
+                    )
+                )
+        return tuple(matches)
+
+    @staticmethod
+    async def _history_search_session_open(conn: AsyncConnection, *, user_scope: str, session_id: str) -> bool:
+        """目标会话属于该用户域且未被清理（未知/已清理 → 不可召回，R21）。"""
+
+        row = (
+            await conn.execute(
+                sa.select(AgentSession.cleaned_at).where(
+                    AgentSession.user_scope == user_scope,
+                    AgentSession.session_id == session_id,
+                )
+            )
+        ).first()
+        return row is not None and row.cleaned_at is None
+
+    @staticmethod
+    def _history_search_session_open_predicate(*, user_scope: str) -> sa.ColumnElement[bool]:
+        """命中范围限定：所属会话同一用户域且未清理（相关 EXISTS，不 JOIN 放大行数）。"""
+
+        return sa.exists().where(
+            sa.and_(
+                AgentSession.user_scope == user_scope,
+                AgentSession.session_id == AgentMessage.session_id,
+                AgentSession.cleaned_at.is_(None),
+            )
+        )
+
+    @staticmethod
+    async def _read_history_search_window(
+        conn: AsyncConnection,
+        *,
+        user_scope: str,
+        session_id: str,
+        around_seq: int,
+        context_lines: int,
+    ) -> list[Any]:
+        """读取命中点前后各 ``context_lines`` 条公开消息（含命中行，会话序号升序）。"""
+
+        base = sa.select(
+            AgentMessage.session_seq,
+            AgentMessage.role,
+            AgentMessage.search_text,
+            AgentMessage.occurred_at,
+        ).where(
+            AgentMessage.user_scope == user_scope,
+            AgentMessage.session_id == session_id,
+            AgentMessage.event_kind == "public_message_saved",
+            AgentMessage.search_text.is_not(None),
+            AgentMessage.role.in_(("user", "assistant")),
+        )
+        before = (
+            await conn.execute(
+                base.where(AgentMessage.session_seq <= around_seq)
+                .order_by(AgentMessage.session_seq.desc())
+                .limit(context_lines + 1)
+            )
+        ).all()
+        after = (
+            await conn.execute(
+                base.where(AgentMessage.session_seq > around_seq)
+                .order_by(AgentMessage.session_seq)
+                .limit(context_lines)
+            )
+        ).all()
+        return [*reversed(before), *after]
 
     async def get_session_read(self, query: SessionReadQuery, *, user_scope: str) -> SessionRead:
         """会话首读（§4.2 read_session + §9.13）：一致读取截点下的五要素组装。

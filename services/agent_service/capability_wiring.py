@@ -12,15 +12,15 @@ C5 空闲压缩：锁定版本的 ``Agent`` 已暴露 ``compact_history``（用�
 亦可在首次模型请求前压缩历史，运行中还可经 ``RunContext.request_compaction`` 请求
 压缩；但服务层不持有长期存活的 ``Agent`` 实例，故**不提供** ``compact_session``
 （不造假方法）。生产装配的运行中压缩由原生 ``CompactOnRequest`` /
-``TieredCompaction`` 及 :class:`OverflowCompactionBridge` 的 ``compact_history``
-钩子承担。
+``CompactionThreshold`` + ``TieredCompaction`` 的 ``compact_history`` 钩子承担
+（2.81.0 起策略自身实现该钩子，不再需要自研溢出桥）。
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Final, Literal, Protocol
 
 from pydantic_ai.capabilities import (
@@ -28,13 +28,14 @@ from pydantic_ai.capabilities import (
     CapabilityOrdering,
     CompactionRequest,
     CompactionResult,
+    CompactionThreshold,
     FileUnderstanding,
     PrepareTools,
     Thinking,
 )
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
 from pydantic_ai.exceptions import FallbackExceptionGroup, ModelAPIError, UnexpectedModelBehavior, UsageLimitExceeded
-from pydantic_ai.messages import CompactionPart, ModelRequest, ToolCallPart
+from pydantic_ai.messages import ToolCallPart
 from pydantic_ai.tools import RunContext
 from pydantic_ai_harness.compaction import (
     ClampOversizedMessages,
@@ -45,7 +46,6 @@ from pydantic_ai_harness.compaction import (
     InContextCompaction,
     PruneToolResults,
     ResetCompaction,
-    ResetNoticePart,
     SlidingWindowCompaction,
     TieredCompaction,
 )
@@ -74,7 +74,6 @@ from core.prompt_base import RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT, RESEARCH_SUM
 from services.agent_service.builtin_read_tools import DEFAULT_READ_CHARS, MAX_READ_CHARS
 from services.agent_service.capabilities import (
     ContextWindowGate,
-    OverflowCompactionBridge,
     ResearchAdmissionGuard,
     ResearchBoundaryPolicy,
     build_summarizing_compaction,
@@ -90,7 +89,7 @@ __all__ = [
     "AGENT_TIMEZONE",
     "BOUNDARY_HOST_WIRED",
     "DaoResearchBoundaryPolicyProvider",
-    "MainTurnResetCompactionBridge",
+    "ManualInContextCompaction",
     "ResearchBoundaryRunScope",
     "build_agent_resilience_capabilities",
     "build_compaction_capabilities",
@@ -668,56 +667,29 @@ def _file_read_key(call: ToolCallPart) -> str | None:
 
 
 @dataclass(kw_only=True)
-class MainTurnResetCompactionBridge(AbstractCapability[Any]):
-    """ADR-0019 主回合压缩分流（ERR-02）：自动压缩零模型重置，手动压缩交原生 ``InContextCompaction``。
+class ManualInContextCompaction(InContextCompaction):
+    """仅在用户显式 ``manual`` 请求时做在上下文压缩（2.81.0 语义适配）。
 
-    ``compact_history`` 按能力序询问、首个非 ``None`` 结果生效，本桥因此必须排在
-    ``InContextCompaction`` 外层（:meth:`get_ordering`）：
+    2.81.0 起压缩策略不再自行判定触发条件：``InContextCompaction`` 不再带
+    ``automatic`` 开关，且只拒绝 ``context_overflow``；``TieredCompaction`` 也会
+    接受 ``manual``。若不显式约束，用户手动「整理上下文」会先撞上零模型的分层链，
+    丢失「会话自身模型 + 热缓存前缀」的原文摘要语义（ADR-0019 / ERR-02）。
 
-    - ``manual``（用户显式「整理上下文」，可带保留重点）：返回 ``None``，交给原生
-      ``InContextCompaction`` 以会话自身模型与热缓存前缀生成「摘要 + 逐字引用」，
-      不另建摘要模型、不脱离账本；
-    - 其余原因（``threshold`` / ``context_overflow`` / ``cache_expiry`` /
-      ``model_requested`` / ``model_switch``）：复用 ADR-0019 的 ``ResetCompaction``
-      语义（清空历史 + 指向同一 ``WorkLog`` 的公告），**零模型调用**；压后仍超窗由
-      ``ContextWindowGate`` 终审拒绝，不伪造已压缩。
+    因此本适配器同时声明两件事：
 
-    框架契约要求 ``CompactionResult`` 携带自身 ``part`` 作为最新的压缩边界，故把
-    重置公告部件改写为 ``CompactionPart``；保留的用户轮次与尾部工具对原样保留。
-    无安全切点（未压缩）返回 ``None``，不伪造已压缩。
+    - 原因门控：仅 ``manual`` 放行，其余原因返回 ``None`` 交给后续能力；
+    - 询问顺序：``wraps=[TieredCompaction, ResetCompaction]`` 保证手动压缩先于
+      零模型压缩策略被询问。
     """
 
-    reset: ResetCompaction[Any]
-    id: str | None = "main_turn_reset_bridge"
-
     def get_ordering(self) -> CapabilityOrdering:
-        # 先于 InContextCompaction 被询问：自动压缩不消耗模型调用，仅 manual 放行。
-        return CapabilityOrdering(wraps=[InContextCompaction])
+        # 手动压缩先于零模型重置被询问（重置不看 token 数，会无条件换段）。
+        return CapabilityOrdering(wraps=[TieredCompaction, ResetCompaction])
 
     async def compact_history(self, ctx: RunContext[Any], request: CompactionRequest) -> CompactionResult | None:
-        if request.reason == "manual":
+        if request.reason != "manual":
             return None
-        compacted = await self.reset.compact(list(request.messages), ctx)
-        notice_index = next(
-            (
-                index
-                for index, message in enumerate(compacted)
-                if isinstance(message, ModelRequest)
-                and any(isinstance(part, ResetNoticePart) for part in message.parts)
-            ),
-            None,
-        )
-        if notice_index is None:
-            return None
-        message = compacted[notice_index]
-        assert isinstance(message, ModelRequest)  # 由上面的筛选保证
-        notice = next(part for part in message.parts if isinstance(part, ResetNoticePart))
-        boundary = CompactionPart(content=str(notice.content))
-        messages = list(compacted)
-        messages[notice_index] = replace(
-            message, parts=[boundary if part is notice else part for part in message.parts]
-        )
-        return CompactionResult(messages=messages, part=boundary, handler="main_turn_reset")
+        return await super().compact_history(ctx, request)
 
 
 def _summarizing_fallback_chain(
@@ -764,15 +736,18 @@ def build_compaction_capabilities(
     列表相对顺序不影响执行（各能力经 ``get_ordering()`` 声明先后）；主/叶差异仅由
     ``mode`` 表达，避免两处内联装配漂移。
 
-    - ``main_turn``（ADR-0019）：``MainTurnResetCompactionBridge``（自动压缩零模型
-      重置）+ 原生 ``InContextCompaction``（仅手动压缩，会话自身模型 + 热缓存前缀，
-      ERR-02）+ ``TieredCompaction([ClearToolResults(), SlidingWindowCompaction(receipts=True),
-      ResetCompaction(work_log, keep_messages=2)])``——不挂摘要模型层，也不挂
-      ``OverflowCompactionBridge``；
-    - ``leaf``（C-3.1）：``TieredCompaction([DeduplicateFileReads,
+    - ``main_turn``（ADR-0019）：``CompactionThreshold``（阈值硬绑定零模型重置，
+      2.81.0 起策略不再自行判定触发）+ ``ManualInContextCompaction``（仅手动压缩，
+      会话自身模型 + 热缓存前缀，ERR-02）+ ``ResetCompaction(work_log,
+      keep_messages=2)``——自动压缩零模型重置，不挂摘要模型层，也不挂任何
+      摘要溢出桥；
+    - ``leaf``（C-3.1）：``CompactionThreshold``（阈值绑定分层链，decline 时允许其它
+      能力兜底）+ ``TieredCompaction([DeduplicateFileReads,
       ClearToolResults, FallbackCompaction([SummarizingCompaction,
       SlidingWindowCompaction])])`` + ``ClampOversizedMessages`` +
-      ``CompactOnRequest``（同一兜底链）+ ``OverflowCompactionBridge``。
+      ``CompactOnRequest``（无参：模型主动请求，压缩由同一分层链承担）+
+      ``ManualInContextCompaction``。2.81.0 起 ``context_overflow`` 也落到同一条
+      分层链（原生策略已实现 ``compact_history``），不再需要手写溢出桥。
 
     不猜窗口：``target_tokens`` 由调用方按已知窗口算好后传入；窗口未知时不得调用本
     函数（与两个 builder 的 fail-closed 前置一致，R21）。
@@ -784,21 +759,16 @@ def build_compaction_capabilities(
     if mode == "main_turn":
         if not isinstance(work_log, WorkLog):
             raise ValueError("main_turn compaction requires a WorkLog")
+        # ADR-0019：自动压缩零模型重置。2.81.0 起策略不再自行判定触发条件，
+        # 阈值由核心 ``CompactionThreshold`` 显式请求并硬绑定到重置策略；manual
+        # 走 ``ManualInContextCompaction``（unscoped 时按 ordering 先被询问）。
+        # 直接挂 ``ResetCompaction`` 而非 ``TieredCompaction``：重置不看当前 token
+        # 数，threshold 语义即「主回合换段并公告工作日志」，与 ADR-0019 一致。
         reset = ResetCompaction(work_log, keep_messages=2)
         return (
-            # 自动压缩（threshold/context_overflow 等）零模型重置；仅 manual 放行给
-            # InContextCompaction，由 get_ordering 的 wraps 约束保证询问顺序。
-            MainTurnResetCompactionBridge(reset=reset),
-            InContextCompaction(),
-            TieredCompaction(
-                [
-                    ClearToolResults(),
-                    SlidingWindowCompaction(receipts=True),
-                    # 只作为最后一级策略：TieredCompaction 直接调 compact()，不触发自身触发器。
-                    ResetCompaction(work_log, keep_messages=2),
-                ],
-                target_tokens=target_tokens,
-            ),
+            CompactionThreshold(tokens=target_tokens, capability=reset, fallback=False),
+            ManualInContextCompaction(),
+            reset,
         )
 
     if mode == "leaf":
@@ -819,26 +789,25 @@ def build_compaction_capabilities(
                 summary_kwargs=kwargs,
             )
 
+        leaf_tiered = TieredCompaction(
+            [
+                DeduplicateFileReads(file_key=_file_read_key),
+                ClearToolResults(),
+                chain(),
+            ],
+            target_tokens=target_tokens,
+        )
         return (
-            TieredCompaction(
-                [
-                    DeduplicateFileReads(file_key=_file_read_key),
-                    ClearToolResults(),
-                    chain(),
-                ],
-                target_tokens=target_tokens,
-            ),
+            # 2.81.0：阈值必须显式挂载，否则压缩策略永不运行；绑定到分层链，
+            # 由它承接 threshold 自动压缩（decline 时允许其它能力兜底）。
+            CompactionThreshold(tokens=target_tokens, capability=leaf_tiered, fallback=True),
+            leaf_tiered,
             ClampOversizedMessages(max_part_tokens=max(target_tokens // 4, 1)),
-            CompactOnRequest(chain()),
-            # ERR-05/ERR-02：manual/threshold 等自动原因优先用会话自身模型读热缓存前缀
-            # 生成「摘要 + 逐字引用」；context_overflow 由 InContextCompaction 显式放行，
-            # 落到末尾 OverflowCompactionBridge 的摘要兜底。
-            InContextCompaction(),
-            OverflowCompactionBridge(
-                keep_tokens=max(target_tokens // 8, 1),
-                keep_messages=summary_keep_messages,
-                **kwargs,
-            ),
+            CompactOnRequest(),
+            # ERR-05/ERR-02：manual 等显式原因优先用会话自身模型读热缓存前缀
+            # 生成「摘要 + 逐字引用」；context_overflow 由 InContextCompaction 显式
+            # 放行，落到同一 ``leaf_tiered`` 分层链（摘要 → 零成本滑窗兜底）。
+            ManualInContextCompaction(),
         )
 
     raise ValueError(f"unknown compaction mode: {mode!r}")
@@ -859,7 +828,6 @@ def build_leaf_request_capabilities(
     summary_instructions: str = RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
     thinking_policy: Mapping[str, Any] | None = None,
     tool_budget_total: int | None = None,
-    wrap_up_timeout_margin: float = 0.0,
 ) -> tuple[AbstractCapability[Any], ...]:
     """叶请求能力按 pyproject.toml 锁定版本的真实钩子序装配（S3；不造包装类）。
 
@@ -874,13 +842,16 @@ def build_leaf_request_capabilities(
        模型 Profile 不支持的栅格图片转成 JPEG/PNG，``get_ordering()`` 已排在
        ``FileUnderstanding`` 之前）→ 原生 ``FileUnderstanding`` 直挂 →
        :class:`ContextWindowGate`（请求压缩 + 最终载荷终审守窗）；
-    4. ``compact_history``：:class:`OverflowCompactionBridge` 委托原生
-       ``SummarizingCompaction``。
+    4. ``compact_history``：原生 ``TieredCompaction`` 分层链（含摘要 + 滑窗兜底）
+       承担 ``threshold`` / ``model_requested`` / ``context_overflow`` 压缩；
+       ``ManualInContextCompaction`` 只在 ``manual`` 时优先走会话自身模型。
 
     另外装配 C8 容错护栏（:func:`build_agent_resilience_capabilities`：参数修复 /
-    工具错误最小化 / 工具预算 / 环检测 / 预算收尾 / 剩余预算 / 当前日期 / 跨模型
+    工具错误最小化 / 工具预算 / 环检测 / 使用量收尾 / 剩余预算 / 当前日期 / 跨模型
     历史标注）与 C6 思考控制（``thinking_policy`` 显式给出时才挂 ``Thinking`` +
-    ``AdaptiveReasoning`` 动态档位）。
+    ``AdaptiveReasoning`` 动态档位）。叶不设 run 级 ``timeout=``（人答等待会被算成
+    模型超时），时间将尽时的收尾由 ``leaf_runtime.LeafBudgetWrapUp`` 按预算时钟承担，
+    故这里给 ``WrapUpAtLimits(timeout_margin=None)``。
 
     摘要资产（``summary_prompt``/``summary_instructions``/``summary_keep_messages``）
     由调用方从研究配置注入；``summary_enabled=False`` 时只保留文件理解与窗口门
@@ -898,9 +869,7 @@ def build_leaf_request_capabilities(
         PruneToolResults(),
         _build_tool_output_limits(),
         ConvertFiles(),
-        *build_agent_resilience_capabilities(
-            tool_budget_total=tool_budget_total, wrap_up_timeout_margin=wrap_up_timeout_margin
-        ),
+        *build_agent_resilience_capabilities(tool_budget_total=tool_budget_total, wrap_up_before_timeout=False),
     ]
     _append_thinking_capabilities(capabilities, thinking_policy)
     window, candidate_windows = resolve_leaf_context_windows(
@@ -946,7 +915,10 @@ def build_leaf_request_capabilities(
         # ADR-0022：摘要 Agent 独立运行，外层叶能力不会到达；在此注入 ``DBOSDurability``
         # 使摘要模型请求成为同一 workflow 的 DBOS step——崩溃重放读取已记录摘要结果，
         # 不重复调用摘要模型（步骤名独立，避免与叶外层模型 step 冲突）。
-        "summarization_capabilities": (DBOSDurability(name=LEAF_SUMMARY_DURABILITY_NAME),),
+        "summarization_capabilities": (
+            # OPT-02：摘要请求可抢占（崩溃重放直接重做，回报是纯函数式重算）。
+            DBOSDurability(name=LEAF_SUMMARY_DURABILITY_NAME, model_step_config=StepConfig(preemptible=True)),
+        ),
     }
     capabilities.append(FileUnderstanding(model))
     capabilities.extend(
@@ -958,7 +930,7 @@ def build_leaf_request_capabilities(
         )
     )
     # gate 排在压缩栈之后：ContextWindowGate 走 prepare_model_request（wrapped_by
-    # FileUnderstanding），OverflowCompactionBridge 走 compact_history（innermost），
-    # 二者钩子与排序维度不重叠，列表相对顺序不影响执行。
+    # FileUnderstanding），压缩栈走 compact_history，二者钩子与排序维度不重叠，
+    # 列表相对顺序不影响执行。
     capabilities.append(gate)
     return tuple(capabilities)

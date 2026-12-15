@@ -51,7 +51,8 @@ from pydantic_ai.messages import (
     ModelResponse,
     PartDeltaEvent,
     PartStartEvent,
-    RetryPromptPart,
+    RetryFeedbackPart,
+    RetryInfo,
     SystemPromptPart,
     TextContent,
     TextPart,
@@ -389,7 +390,12 @@ class TestBuildChatTurnRequest:
             ModelRequest(
                 parts=[
                     ToolReturnPart(tool_name="search", content={"a": 1, "b": "中"}, tool_call_id="c1"),
-                    RetryPromptPart(content="retry feedback", tool_call_id="c2", tool_name="search"),
+                    ToolReturnPart(
+                        tool_name="search",
+                        content="retry feedback",
+                        tool_call_id="c2",
+                        outcome="retried",
+                    ),
                 ]
             ),
         ]
@@ -879,6 +885,70 @@ class TestBuildChatTurnRequest:
         assert user_messages[1].content_parts[0].text == "继续"
 
     @pytest.mark.asyncio
+    async def test_compaction_part_truncation_maps_to_framed_user_text(self):
+        """BRK-03：2.81.0 起滑窗/清结果/重置产出 ``kind='truncation'`` 的截断注记。"""
+
+        request = build_chat_turn_request(
+            [
+                ModelRequest(
+                    parts=[
+                        CompactionPart(content="已丢弃最早 12 条消息", kind="truncation"),
+                        UserPromptPart(content="继续"),
+                    ]
+                )
+            ],
+            _settings(),
+            _params(),
+            tool_schema_version="v1",
+            model_call_id=_MC,
+        )
+        user_messages = [m for m in request.messages if m.role == "user"]
+        framed = user_messages[0].content_parts[0].text
+        assert framed.startswith("<pyai:conversation_summary>")
+        assert "已丢弃最早 12 条消息" in framed
+        assert user_messages[1].content_parts[0].text == "继续"
+
+    @pytest.mark.asyncio
+    async def test_compaction_part_opaque_kind_rejected(self):
+        """BRK-03：``kind='opaque'`` 不可移植（只属于原供应商），明确拒绝。"""
+
+        message = ModelRequest(parts=[CompactionPart(content="摘要")])
+        parts = cast(list[Any], message.parts)
+        parts[0] = dataclasses.replace(parts[0], kind="opaque")
+
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [message],
+                _settings(),
+                _params(),
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+
+        assert excinfo.value.code == "unknown_part"
+        assert ".compaction." in excinfo.value.field_path
+
+    @pytest.mark.asyncio
+    async def test_compaction_part_encrypted_content_rejected(self):
+        """BRK-03：顶层 ``encrypted_content`` 是供应商密文，不可移植，明确拒绝（R21）。"""
+
+        message = ModelRequest(parts=[CompactionPart(content="摘要")])
+        parts = cast(list[Any], message.parts)
+        parts[0] = dataclasses.replace(parts[0], encrypted_content="opaque-blob")
+
+        with pytest.raises(ModelTurnProtocolError) as excinfo:
+            build_chat_turn_request(
+                [message],
+                _settings(),
+                _params(),
+                tool_schema_version="v1",
+                model_call_id=_MC,
+            )
+
+        assert excinfo.value.code == "unknown_part"
+        assert ".compaction.provider_details" in excinfo.value.field_path
+
+    @pytest.mark.asyncio
     async def test_compaction_part_with_provider_details_rejected(self):
         # 供应商自带压缩部件只允许出现在 ModelResponse；请求侧组装即被 SDK 拒绝，
         # 桥层的防御性拒绝分支因此不会在合法路径上触发。
@@ -888,9 +958,7 @@ class TestBuildChatTurnRequest:
 
     @pytest.mark.asyncio
     async def test_retry_feedback_part_maps_to_user_text(self):
-        # B3：2.77.0 重试反馈由 RetryFeedbackPart 承载（无 tool_call_id）
-        from pydantic_ai.messages import RetryFeedbackPart, RetryInfo
-
+        # B3：重试反馈由 RetryFeedbackPart 承载（无 tool_call_id）
         retry = RetryInfo(cause="validation_error")
         request = build_chat_turn_request(
             [ModelRequest(parts=[RetryFeedbackPart(content="字段缺失", retry=retry)])],
@@ -1136,6 +1204,10 @@ class TestOutcomeMapping:
         # 缓存读写进入 RequestUsage 顶层一等字段（2.77.0 WarnOnCacheBusts 依赖）
         assert usage.cache_read_tokens == 20
         assert usage.cache_write_tokens == 0  # None（未计量）不伪装为正数
+        # Phase 3：思考 token 进 SDK 记账层；供应商未上报 None 时记 0（账本层仍 None）。
+        assert usage.output_reasoning_tokens == 0
+        with_reasoning = map_usage(dataclasses.replace(_USAGE, reasoning_tokens=12))
+        assert with_reasoning.output_reasoning_tokens == 12
 
     @pytest.mark.asyncio
     async def test_request_success_response_shape(self):

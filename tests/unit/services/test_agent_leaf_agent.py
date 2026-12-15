@@ -495,6 +495,53 @@ class TestRunLeafAgentSuccess:
 
         assert _fake_agent.instances[0].kwargs["output_type"] == build_leaf_output_type({"supports_tools": False})
 
+    async def test_unsupported_tool_calling_profile_runs_without_any_tool_capability(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """BRK-02：不支持函数工具时不挂任何工具能力，纯文本资料模式仍可产出成果。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(),
+            binding,
+            dao=_Dao(),
+            builtin_read_provider=cast(Any, object()),
+            memory_services=cast(Any, object()),
+        )
+
+        assert outcome.state == "complete"
+        instance = _fake_agent.instances[0]
+        assert instance.kwargs["tools"] == ()
+        names = [type(capability).__name__ for capability in instance.kwargs["capabilities"]]
+        assert "AskUser" not in names
+        assert "HandleDeferredToolCalls" not in names
+        assert "Skills" not in names
+        assert "ToolSearch" not in names
+        assert "FileUnderstanding" in names  # 读文件理解不注册函数工具，保留
+
+    async def test_unsupported_tool_calling_profile_with_mcp_selection_fails_zero_outbound(
+        self, _fake_agent: type[_FakeAgent]
+    ) -> None:
+        """BRK-02：勾选了 MCP 服务但模型不支持函数工具 → 出站前失败并引导换连接。"""
+
+        binding = dataclasses.replace(_binding(), profile={"supports_tools": False})
+        runtime = _ToolRuntimeStub()
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(),
+            binding,
+            dao=_Dao(),
+            tool_runtime_factory=lambda scope: runtime,  # type: ignore[arg-type,return-value]
+        )
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_MODEL_FEATURE_UNSUPPORTED
+        assert _fake_agent.instances == []
+        assert runtime.build_calls == 0
+
     async def test_leaf_agent_limits_tool_concurrency(self, _fake_agent: type[_FakeAgent]) -> None:
         """T6：Agent 工具并发上限 4，防并行读库打满本地内置 PG 连接池。"""
 
@@ -727,6 +774,35 @@ class TestRunLeafAgentSuccess:
         assert len(advisors) == 1
         assert advisors[0].id == "c2_advisor"
         assert advisors[0].max_uses == 1
+        # OPT-04：会诊连接未声明禁用 → 缓存开启（True 归一化为默认保留期）。
+        assert advisors[0].caching == "5m"
+
+    async def test_advisor_caching_disabled_by_frozen_connection_option(self, _fake_agent: type[_FakeAgent]) -> None:
+        """OPT-04：会诊连接显式 ``disable_prompt_cache`` → 传 False（只删不增）。"""
+
+        disabled_snapshot = dataclasses.replace(
+            _ADVISOR_SNAPSHOT,
+            connections=(
+                {"connection_id": "conn-1", "context_window": 8192},
+                {
+                    "connection_id": "conn-advisor",
+                    "context_window": 128000,
+                    "adapter_options": {"disable_prompt_cache": True},
+                },
+            ),
+        )
+        binding = dataclasses.replace(
+            _binding(),
+            snapshot=disabled_snapshot,
+            advisor=dataclasses.replace(_advisor_binding(), snapshot=disabled_snapshot),
+        )
+
+        await run_leaf_agent(_model(), _context(), binding, dao=_Dao())
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        advisors = [capability for capability in capabilities if isinstance(capability, Advisor)]
+        assert len(advisors) == 1
+        assert advisors[0].caching is False
 
     async def test_resilience_capabilities_wired_with_tool_budget(self, _fake_agent: type[_FakeAgent]) -> None:
         """C8：容错护栏与工具预算按运行装配（预算与 ``UsageLimits`` 同源）。"""
@@ -1170,17 +1246,16 @@ class TestLeafDeadlineAndPublicEvents:
         assert _fake_agent.instances == []
         assert dao.drafts == []
 
-    async def test_run_gets_frozen_remaining_timeout(self, _fake_agent: type[_FakeAgent]) -> None:
+    async def test_run_leaves_timeout_to_per_request_budget_clock(self, _fake_agent: type[_FakeAgent]) -> None:
         dao = _Dao()
 
         await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
 
         run_kwargs = _fake_agent.instances[0].run_kwargs[0]
-        # 期限只经每回合 ``model_settings`` 下发（run 级 timeout 会把等人时间算成模型超时）。
+        # BUG-01：不设 run 级 timeout（等人时间会被算成模型超时），也不再在静态
+        # model_settings 里冻结 timeout——模型桥逐请求向预算时钟取剩余秒数。
         assert run_kwargs["timeout"] is None
-        timeout = cast(float, cast(dict[str, Any], run_kwargs["model_settings"])["timeout"])
-        assert 0 < timeout <= 60.0
-        assert run_kwargs["model_settings"] == {"cache": True, "timeout": timeout}
+        assert run_kwargs["model_settings"] == {"cache": True}
         assert run_kwargs["event_stream_handler"] is None
         # B8：子运行请求计入同一预算，故 request_limit 预留描述子请求配额
         limits = run_kwargs["usage_limits"]
@@ -1418,7 +1493,7 @@ class TestLeafToolLoop:
         assert any(isinstance(cap, HandleDeferredToolCalls) for cap in capabilities)
         assert dao.drafts[0].unknown_operation_refs == ("op-1",)
 
-    async def test_single_native_run_uses_frozen_remaining_deadline(self, _fake_agent: type[_FakeAgent]) -> None:
+    async def test_single_native_run_leaves_timeout_to_model_bridge(self, _fake_agent: type[_FakeAgent]) -> None:
         runtime = _ToolRuntimeStub()
         dao = _Dao()
 
@@ -1433,11 +1508,9 @@ class TestLeafToolLoop:
         assert outcome.state == "complete"
         per_turn = _fake_agent.instances[0].run_kwargs
         assert len(per_turn) == 1
-        # 期限只经每回合 ``model_settings`` 下发：run 级 timeout 会把等人等待算成模型超时。
+        # 期限由模型桥逐请求向预算时钟取（BUG-01）：run 级 timeout 与静态 timeout 都不设。
         assert per_turn[0]["timeout"] is None
-        timeout = cast(float, cast(dict[str, Any], per_turn[0]["model_settings"])["timeout"])
-        assert 0 < timeout <= 60.0
-        assert per_turn[0]["model_settings"] == {"cache": True, "timeout": timeout}
+        assert per_turn[0]["model_settings"] == {"cache": True}
 
     async def test_runtime_setup_failure_is_zero_outbound(self, _fake_agent: type[_FakeAgent]) -> None:
         def _boom(scope: Any) -> Any:
@@ -1912,6 +1985,8 @@ class TestLeafDurabilityWiring:
         durability = [capability for capability in capabilities if isinstance(capability, DBOSDurability)]
         assert len(durability) == 1
         assert _durability_event_stream_handler(capabilities) is not None
+        # OPT-02：模型回合 step 可抢占（恢复时取消被中断调用并重做）。
+        assert durability[0]._model_step_config == {"preemptible": True}  # pyright: ignore[reportPrivateUsage]  # 只读取装配事实
         assert seen, "事件经能力级 handler 送达 sink（run 级 handler 在 durable 运行下只能重放）"
 
     async def test_budget_clock_is_visible_only_inside_run(self, _fake_agent: type[_FakeAgent]) -> None:

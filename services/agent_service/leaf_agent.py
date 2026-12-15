@@ -37,7 +37,7 @@ from typing import Any, Final, Literal, Protocol, cast
 from pydantic_ai import Agent, RunContext, ToolOutput, UnexpectedModelBehavior
 from pydantic_ai.agent import EventStreamHandler
 from pydantic_ai.capabilities import AbstractCapability, HandleDeferredToolCalls, ToolSearch
-from pydantic_ai.durable_exec.dbos import DBOSDurability
+from pydantic_ai.durable_exec.dbos import DBOSDurability, StepConfig
 from pydantic_ai.exceptions import (
     IncompleteToolCall,
     ModelFeatureUnsupportedError,
@@ -46,6 +46,7 @@ from pydantic_ai.exceptions import (
     RunTimedOut,
 )
 from pydantic_ai.messages import ModelResponse
+from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.ask_user import AskUser, AskUserRequest, AskUserResponse
 from pydantic_ai_harness.wrap_up_at_limits import wrapped_up_by
@@ -77,6 +78,7 @@ from services.agent_service.leaf_output import LeafResearchReport, build_leaf_ou
 from services.agent_service.leaf_runtime import (
     AGENT_RESEARCH_SCENARIO_ID,
     LeafAgentRunner,
+    LeafBudgetWrapUp,
     LeafDeadlineExhaustedError,
     LeafDeadlineUnavailableError,
     LeafExecutionContext,
@@ -853,9 +855,9 @@ def _leaf_usage_limits() -> UsageLimits:
 def _leaf_wrap_up_timeout_margin(binding: LeafModelBinding) -> float:
     """收尾余量：绑定剩余期限的 10%，封顶 15s；期限不可核验/已耗尽取 0（不提前收尾）。
 
-    2.80.0 起 ``WrapUpAtLimits`` 的摘要与收尾请求提前计入预算，收尾余量须按真实
-    期限给出，避免在模型请求超时（``model_settings['timeout']``）触发前抢救 partial
-    成果的时间被摘要请求吃光（ERR-11e）。
+    由 ``LeafBudgetWrapUp`` 逐请求消费：剩余期限进入该余量即把请求变成最后一次，
+    抢救 ``partial`` 成果。2.80.0 起摘要与收尾请求提前计入预算，余量须按真实期限
+    给出，避免收尾机会被摘要请求吃光（ERR-11e）。
     """
 
     try:
@@ -875,8 +877,14 @@ def _authorized_connection_id(binding: LeafModelBinding) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _leaf_model_supports_tools(profile: Mapping[str, Any] | None) -> bool:
+    """冻结 Profile 是否显式声明函数工具能力（未声明按支持处理，与输出方式同源）。"""
+
+    return not (isinstance(profile, Mapping) and profile.get("supports_tools") is False)
+
+
 def _event_stream_handler(
-    on_event: LeafEventHandler,
+    on_event: LeafEventHandler | None,
     *,
     session_id: str | None,
     execution_id: str,
@@ -889,12 +897,16 @@ def _event_stream_handler(
     丢弃、新 attempt 首帧发 ``reset``、输出工具（``tool_kind='output'``）与普通
     工具隔离、压缩前后条数，均复用共享投影规则，不再在本模块重复实现。
     事件同时携带会话/执行/节点路由事实（仅展示，不参与执行与结算）。
+    ``on_event`` 为 ``None``（UI 未订阅）时仍挂同一个处理器：只落缓存健康日志，
+    保证 ``WarnOnCacheBusts`` 事件不断档（BUG-06b）。
     """
 
     sequence = 0
 
     def _route(event: SessionStreamEvent) -> object:
         nonlocal sequence
+        if on_event is None:
+            return None
         sequence += 1
         return on_event(
             LeafStreamEvent(
@@ -1117,9 +1129,11 @@ async def run_leaf_agent(
     ``frozen_deep_review_provider`` 提供受理时冻结的深度复核开关，不可核验即按
     未开启处理（不因损坏载荷额外外发自查回合）。
 
-    期限：每个模型回合的 ``ModelSettings['timeout']`` 取自绑定预算的剩余秒数
-    （``require_leaf_turn_timeout``；人答等待经预算时钟顺延，故不设外层 run
-    timeout）；期限不可核验 / 已耗尽即零外发失败，不以默认预算继续（R21）。
+    期限：每个模型回合的 ``ModelSettings['timeout']`` 由模型桥逐请求从绑定预算
+    （``require_leaf_turn_timeout``，人答等待经预算时钟顺延）派生，叶不设 run 级
+    timeout；剩余期限进入收尾余量时 ``LeafBudgetWrapUp`` 把该次请求变成最后一次，
+    抢救已有的 ``partial`` 成果。期限不可核验 / 已耗尽即零外发失败，不以默认预算
+    继续（R21）。
     ``on_event`` 为受治理公开事件回调（观察语义，异常隔离）；提供时经 SDK 真实
     流路径驱动，截断（无 finish 确认）或收尾未核按协议失败收敛，不保存成果。
     """
@@ -1278,11 +1292,23 @@ async def run_leaf_agent(
                 context.node.node_id,
             )
             return _failed(context, LEAF_TOOL_SETUP_FAILED)
-    mcp_tools = tool_runtime.build_tools() if tool_runtime is not None else ()
+    # BRK-02：2.81.0 起 ``supports_tools=False`` 对任何非空函数工具出站前直抛
+    # ``ModelFeatureUnsupportedError(feature='function_tools')``。显式勾选 MCP 服务
+    # 即需要函数工具，此处零外发失败并引导换连接；未勾选时按纯文本资料模式运行。
+    supports_tools = _leaf_model_supports_tools(binding.profile)
+    if not supports_tools and tool_runtime is not None:
+        logger.warning(
+            "[LeafAgent] function tools unsupported by model profile but MCP services selected, "
+            "zero outbound (execution=%s node=%s)",
+            context.execution_id,
+            context.node.node_id,
+        )
+        return _failed(context, LEAF_MODEL_FEATURE_UNSUPPORTED)
+    mcp_tools = tool_runtime.build_tools() if (tool_runtime is not None and supports_tools) else ()
     # A-5c：MCP 工具 >12 时延迟加载超出部分；无频次遥测时按只读优先 + 名称确定性保留。
-    mcp_tools, deferred_loading = apply_deferred_tool_loading(mcp_tools)
+    mcp_tools, deferred_loading = apply_deferred_tool_loading(mcp_tools) if supports_tools else (mcp_tools, False)
     tools = mcp_tools
-    if builtin_read_provider is not None:
+    if supports_tools and builtin_read_provider is not None:
         # A-5a：受控只读资料/标的工具（只读注解；标的范围与 PIT 截止日由提供者逐调用强制）。
         tools = (*build_builtin_read_tools(builtin_read_provider, mode=Mode.EXECUTE), *tools)
     # 长上下文压缩与窗口守门：严格按 2.77.0 真实钩子序正交装配（S3）。
@@ -1301,39 +1327,45 @@ async def run_leaf_agent(
             connection_id=_authorized_connection_id(binding),
         ),
         tool_budget_total=MAX_TOOL_ROUNDS,
-        wrap_up_timeout_margin=_leaf_wrap_up_timeout_margin(binding),
+    )
+    # BUG-01：叶不设 run 级 timeout，时间将尽时的收尾由预算时钟驱动（逐请求判定）。
+    capabilities = (
+        *capabilities,
+        LeafBudgetWrapUp(binding=binding, margin_seconds=_leaf_wrap_up_timeout_margin(binding)),
     )
     if deferred_loading:
         # 延迟工具必须能被发现：中英混合检索函数替换默认 keywords_search。
         capabilities = (*capabilities, ToolSearch(strategy=zh_aware_tool_search))
-    if tool_runtime is not None:
+    if supports_tools and tool_runtime is not None:
         # 原生审批闭环：工具声明 requires_approval，模型回合产出审批请求后由
         # handler 逐调用等待人答；批准后 SDK 执行真实工具并经元数据交接。
         capabilities = (*capabilities, HandleDeferredToolCalls(tool_runtime.handle_deferred_tool_calls))
-    try:
-        # C1 叶内澄清：模型可向用户追问，答复经 deliver_answer → 原生 external event 唤醒。
-        capabilities = (*capabilities, build_leaf_ask_user(dao, binding))
-    except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError) as e:
-        code = LEAF_TIMEOUT_UNAVAILABLE if isinstance(e, LeafDeadlineUnavailableError) else LEAF_DEADLINE_EXHAUSTED
-        logger.warning(
-            "[LeafAgent] leaf deadline unavailable for ask_user (%s; execution=%s node=%s)",
-            code,
-            context.execution_id,
-            context.node.node_id,
-        )
-        return _failed(context, code)
+    if supports_tools:
+        try:
+            # C1 叶内澄清：模型可向用户追问，答复经 deliver_answer → 原生 external event 唤醒。
+            capabilities = (*capabilities, build_leaf_ask_user(dao, binding))
+        except (LeafDeadlineUnavailableError, LeafDeadlineExhaustedError) as e:
+            code = LEAF_TIMEOUT_UNAVAILABLE if isinstance(e, LeafDeadlineUnavailableError) else LEAF_DEADLINE_EXHAUSTED
+            logger.warning(
+                "[LeafAgent] leaf deadline unavailable for ask_user (%s; execution=%s node=%s)",
+                code,
+                context.execution_id,
+                context.node.node_id,
+            )
+            return _failed(context, code)
     # C7 三层防注入：工具参数审查 + 成果输出清理（可选深度复核，缺省关闭）。
     capabilities = (*capabilities, *build_leaf_guardrails(deep_review=deep_review))
     # C3 跨会话记忆与历史召回：能力按用户域隔离；服务未接线即不挂（不伪造）。
-    if memory_services is not None:
+    # BRK-02：这些能力都注册函数工具，``supports_tools=False`` 时整体不挂。
+    if supports_tools and memory_services is not None:
         capabilities = (*capabilities, *memory_services.capabilities(facts.user_scope))
-    if skill_session is not None:
+    if supports_tools and skill_session is not None:
         capabilities = (*capabilities, skill_session.capability)
     # C2 快慢模型会诊：仅在冻结绑定显式给出会诊连接时挂载（独立连接 + 独立 15 键
     # 资料上下文，执行器逐次原样 T-04 核权）；构建失败不挂载、不伪造第二个模型。
-    if binding.advisor is not None:
+    if supports_tools and binding.advisor is not None:
         try:
-            from services.agent_service.advisor_wiring import build_advisor
+            from services.agent_service.advisor_wiring import build_advisor, resolve_advisor_connection
             from services.agent_service.leaf_runtime import build_gateway_model
 
             advisor_model = build_gateway_model(
@@ -1349,6 +1381,16 @@ async def run_leaf_agent(
                     scenario_id=AGENT_RESEARCH_SCENARIO_ID,
                     advisor_model=advisor_model,
                     max_uses=ADVISOR_MAX_USES,
+                    # OPT-04：按会诊连接冻结的 adapter_options 决定提示缓存。
+                    # 默认开（helper 返回 {"cache": True}）；连接显式关闭时返回 {}，
+                    # 此时传 False（只删不增），不把「禁用」误当「未声明」交给供应商默认。
+                    caching=resolve_prompt_cache_settings(
+                        binding.snapshot,
+                        scenario_id=AGENT_RESEARCH_SCENARIO_ID,
+                        connection_id=resolve_advisor_connection(
+                            binding.snapshot, scenario_id=AGENT_RESEARCH_SCENARIO_ID
+                        ),
+                    ).get("cache", False),
                 ),
             )
         except asyncio.CancelledError:
@@ -1397,28 +1439,34 @@ async def run_leaf_agent(
         connection_id=_authorized_connection_id(binding),
     )
 
-    def _turn_model_settings() -> dict[str, Any]:
-        """本回合设置：提示缓存默认开启（ERR-05），期限同取绑定冻结剩余秒数。"""
+    def _turn_model_settings() -> ModelSettings:
+        """本回合设置：提示缓存默认开启（ERR-05）。
 
-        return {
-            **base_model_settings,
-            "timeout": require_leaf_turn_timeout(binding),
-        }
+        不在这里写死 ``timeout``：模型桥每次请求经 ``default_timeout_provider``
+        读取预算时钟剩余秒数，逐轮收紧并吸收人答/审批顺延（BUG-01 / ADR-0022 D2）。
+        """
 
-    event_stream_handler = (
-        _event_stream_handler(
-            on_event,
-            session_id=facts.session_id,
-            execution_id=context.execution_id,
-            node_id=context.node.node_id,
-        )
-        if on_event is not None
-        else None
+        return ModelSettings(**base_model_settings)
+
+    # 无论 UI 是否订阅都挂事件流处理器：无订阅者时只落缓存健康日志（BUG-06b）。
+    event_stream_handler = _event_stream_handler(
+        on_event,
+        session_id=facts.session_id,
+        execution_id=context.execution_id,
+        node_id=context.node.node_id,
     )
     # 持久执行：叶在 workflow 代码内运行，模型请求 / MCP IO 记为 DBOS step，工具审批、
     # 叶内追问与外部等待经持久事件跨进程恢复（ADR-0022）。事件流必须**能力级**绑定：
     # run 级 handler 在持久执行下只能等每个模型请求结束后重放事件，UI 会失去逐片流式。
-    capabilities = (*capabilities, DBOSDurability(event_stream_handler=event_stream_handler))
+    capabilities = (
+        *capabilities,
+        # OPT-02：模型回合 step 设为可抢占——恢复时被中断的模型调用直接取消重做，
+        # 不必等旧调用自然结束；成果落库仍由外层 workflow 记录保证幂等。
+        DBOSDurability(
+            event_stream_handler=event_stream_handler,
+            model_step_config=StepConfig(preemptible=True),
+        ),
+    )
     output_spec = build_leaf_output_type(binding.profile)
 
     async def _run_once(output_type: Any) -> Any:
