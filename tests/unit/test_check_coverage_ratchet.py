@@ -6,13 +6,16 @@
 - ``--guard``：schema、bootstrap（全 0 base / base 无文件）、跨版本单调性、D6 双基准、
   D8 跨版本 ``fail_under`` 下限、D9 余量只降不升（不可被 lower 豁免）、``lower`` 唯一降级通道、
   抬升形态唯一性（必须等于 ``--write`` 输出）、不可达基线。
-- ``--write``：抬升公式、同值不写文件、D7 分母缩水守卫、双字段同写、history 裁剪与审计字段。
+- ``--write``：抬升公式、同值不写文件、D7 分母缩水守卫、双字段同写、history 裁剪与审计字段、
+  快照元数据新鲜度核验（源码树指纹 / pyproject 指纹失配时安全跳过并告警）。
+- 源码树指纹：抬升基线必须携带与 ``HEAD`` 一致的 ``source_tree_sha``（常驻 ``--main-tip`` 守卫）。
 
 不依赖真实 coverage 运行：覆盖率报告由 fixture 直接构造；只在 git 集成用例中使用临时仓库。
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import subprocess
@@ -28,11 +31,21 @@ from scripts import check_coverage_ratchet as ratchet
 pytestmark = [pytest.mark.unit, pytest.mark.meta]
 
 BASELINE_NAME = ratchet.BASELINE_NAME
+# 单测把源码树指纹固定为常量：真实算法（git ls-tree 排序取 SHA-256）由
+# ``tests/unit/test_ratchet_common.py`` 覆盖，这里只验证读写与守卫链路。
+TREE_SHA = "a" * 64
 PYPROJECT_TEXT = """\
 [tool.coverage.report]
 fail_under = 85
 precision = 2
 """
+
+
+@pytest.fixture(autouse=True)
+def stub_source_tree_sha(monkeypatch: pytest.MonkeyPatch) -> str:
+    """固定 ``_compute_source_tree_sha``，避免单测依赖真实仓库内容。"""
+    monkeypatch.setattr(ratchet, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+    return TREE_SHA
 
 
 def _baseline(**overrides: Any) -> dict[str, Any]:
@@ -80,12 +93,37 @@ def _coverage(
 
 @pytest.fixture()
 def workdir(tmp_path: Path) -> SimpleNamespace:
-    """三个输入文件的可写工作目录。"""
+    """可写的输入文件目录（含默认合法的快照元数据）。"""
     coverage_path = tmp_path / "coverage.json"
     baseline_path = tmp_path / BASELINE_NAME
     pyproject_path = tmp_path / "pyproject.toml"
+    meta_path = tmp_path / "coverage-snapshot-meta.json"
     pyproject_path.write_text(PYPROJECT_TEXT, encoding="utf-8")
-    return SimpleNamespace(dir=tmp_path, coverage=coverage_path, baseline=baseline_path, pyproject=pyproject_path)
+    _write_meta(meta_path, pyproject_sha256=hashlib.sha256(pyproject_path.read_bytes()).hexdigest())
+    return SimpleNamespace(
+        dir=tmp_path,
+        coverage=coverage_path,
+        baseline=baseline_path,
+        pyproject=pyproject_path,
+        meta=meta_path,
+    )
+
+
+def _write_meta(
+    path: Path,
+    *,
+    source_tree_sha: str = TREE_SHA,
+    pyproject_sha256: str = "f" * 64,
+) -> Path:
+    """构造 ``ci-coverage`` 快照元数据（写回新鲜度核验的输入）。"""
+    return _write_json(
+        path,
+        {
+            "source_sha": "0" * 40,
+            "source_tree_sha": source_tree_sha,
+            "pyproject_sha256": pyproject_sha256,
+        },
+    )
 
 
 def _write_json(path: Path, data: object) -> Path:
@@ -372,6 +410,8 @@ def test_check_skips_denominator_guard_on_bootstrap(workdir: SimpleNamespace) ->
         ({"history": [{"kind": "lower", "to_bp": 8000, "reason": "x"}]}, "approved_by"),
         ({"history": [{"kind": "unknown", "to_bp": 8000}]}, "kind"),
         ({"last_observed": {"measured_bp": 0, "denominator": 0}}, "fragments"),
+        ({"source_tree_sha": "not-a-sha256"}, "source_tree_sha"),
+        ({"source_tree_sha": "A" * 64}, "source_tree_sha"),
     ],
 )
 def test_validate_baseline_rejects_invalid_fields(overrides: dict[str, Any], match: str) -> None:
@@ -659,6 +699,7 @@ def test_guard_compares_against_main_tip_when_baseline_modified(
             watermark_bp=8600,
             last_observed={"measured_bp": 8620, "denominator": 100, "fragments": 1},
             history=[_raise_entry(8600, 8620)],
+            source_tree_sha=TREE_SHA,
         ),
     )
     _seed_rev(fake_git, "base-rev", _baseline())
@@ -682,10 +723,77 @@ def test_guard_allows_raise_above_main_tip(workdir: SimpleNamespace, fake_git: S
             watermark_bp=9100,
             last_observed={"measured_bp": 9120, "denominator": 100, "fragments": 1},
             history=[_raise_entry(9100, 9120)],
+            source_tree_sha=TREE_SHA,
         ),
     )
     _seed_rev(fake_git, "base-rev", _baseline())
     _seed_rev(fake_git, "tip-rev", _baseline(overall_bp=9000, watermark_bp=9000))
+    assert ratchet.main(_guard_args(workdir, "--base", "base-rev", "--main-tip", "tip-rev")) == 0
+
+
+# ---- --guard：抬升基线的源码树新鲜度（Merge Queue 批处理安全） ----
+
+
+def test_guard_rejects_raise_without_source_tree_sha(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """抬升基线缺 ``source_tree_sha``：无法证明水位来自当前源码树实测，必须红。"""
+    _write_json(
+        workdir.baseline,
+        _baseline(
+            overall_bp=9000,
+            watermark_bp=9000,
+            last_observed={"measured_bp": 9020, "denominator": 100, "fragments": 1},
+            history=[_raise_entry(9000, 9020)],
+        ),
+    )
+    _seed_rev(fake_git, "base-rev", _baseline())
+    _seed_rev(fake_git, "tip-rev", _baseline())
+    assert ratchet.main(_guard_args(workdir, "--base", "base-rev", "--main-tip", "tip-rev")) == 1
+    assert "source_tree_sha" in capsys.readouterr().err
+
+
+def test_guard_rejects_stale_source_tree_sha(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """陈旧自动 PR（前序 PR 已改源码树）的指纹必然失配，必须在合并前拦截。"""
+    _write_json(
+        workdir.baseline,
+        _baseline(
+            overall_bp=9000,
+            watermark_bp=9000,
+            last_observed={"measured_bp": 9020, "denominator": 100, "fragments": 1},
+            history=[_raise_entry(9000, 9020)],
+            source_tree_sha="b" * 64,
+        ),
+    )
+    _seed_rev(fake_git, "base-rev", _baseline())
+    _seed_rev(fake_git, "tip-rev", _baseline())
+    assert ratchet.main(_guard_args(workdir, "--base", "base-rev", "--main-tip", "tip-rev")) == 1
+    assert "陈旧" in capsys.readouterr().err
+
+
+def test_guard_allows_raise_with_matching_source_tree_sha(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    _write_json(
+        workdir.baseline,
+        _baseline(
+            overall_bp=9000,
+            watermark_bp=9000,
+            last_observed={"measured_bp": 9020, "denominator": 100, "fragments": 1},
+            history=[_raise_entry(9000, 9020)],
+            source_tree_sha=TREE_SHA,
+        ),
+    )
+    _seed_rev(fake_git, "base-rev", _baseline())
+    _seed_rev(fake_git, "tip-rev", _baseline())
+    assert ratchet.main(_guard_args(workdir, "--base", "base-rev", "--main-tip", "tip-rev")) == 0
+
+
+def test_guard_skips_freshness_for_pure_document_pr(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    """未抬升基线的 PR（纯文档 / 代码）不要求指纹：无关 PR 不得无故停滞。"""
+    _write_json(workdir.baseline, _baseline())
+    _seed_rev(fake_git, "base-rev", _baseline())
+    _seed_rev(fake_git, "tip-rev", _baseline())
     assert ratchet.main(_guard_args(workdir, "--base", "base-rev", "--main-tip", "tip-rev")) == 0
 
 
@@ -697,8 +805,14 @@ def _write_args(workdir: SimpleNamespace, *extra: str) -> list[str]:
         "--write",
         "--coverage-file",
         str(workdir.coverage),
+        "--coverage-meta",
+        str(workdir.meta),
+        "--expected-tree-sha",
+        TREE_SHA,
         "--baseline",
         str(workdir.baseline),
+        "--pyproject",
+        str(workdir.pyproject),
         *extra,
     ]
 
@@ -714,6 +828,7 @@ def test_write_raises_both_watermarks_and_records_history(workdir: SimpleNamespa
     assert data["updated_at"] == "2026-12-13T00:00:00Z"
     assert data["updated_by_run"] == "https://ci/run/1"
     assert data["last_observed"] == {"measured_bp": 9200, "denominator": 10000, "fragments": 1}
+    assert data["source_tree_sha"] == TREE_SHA
     assert data["history"] == [
         {"kind": "raise", "from_bp": 8500, "to_bp": 9180, "measured_bp": 9200, "at": "2026-12-13T00:00:00Z"}
     ]
@@ -813,6 +928,80 @@ def test_write_never_creates_lower_entry(workdir: SimpleNamespace) -> None:
     assert ratchet.main(_write_args(workdir)) == 0
     data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
     assert [entry["kind"] for entry in data["history"]] == []
+
+
+# ---- --write：快照元数据新鲜度（陈旧工件绝不写盘） ----
+
+
+def test_write_requires_coverage_meta(workdir: SimpleNamespace) -> None:
+    """``--write`` 缺少 ``--coverage-meta`` 即拒绝（不允许无新鲜度证据的自动写回）。"""
+    _write_json(workdir.coverage, _coverage(9200, 10000, branch=False))
+    _write_json(workdir.baseline, _baseline())
+    args = ["--write", "--coverage-file", str(workdir.coverage), "--baseline", str(workdir.baseline)]
+    assert ratchet.main(args) == 2
+
+
+@pytest.mark.parametrize(
+    ("meta", "match"),
+    [
+        ({"source_sha": "0" * 40, "source_tree_sha": TREE_SHA}, "pyproject_sha256"),
+        ({"source_sha": "0" * 40, "pyproject_sha256": "f" * 64}, "source_tree_sha"),
+        ({"source_sha": "0" * 40, "source_tree_sha": "short", "pyproject_sha256": "f" * 64}, "source_tree_sha"),
+    ],
+)
+def test_write_rejects_malformed_meta(workdir: SimpleNamespace, meta: dict[str, Any], match: str) -> None:
+    _write_json(workdir.coverage, _coverage(9200, 10000, branch=False))
+    _write_json(workdir.baseline, _baseline())
+    _write_json(workdir.meta, meta)
+    assert ratchet.main(_write_args(workdir)) == 2
+    assert json.loads(workdir.baseline.read_text(encoding="utf-8")) == _baseline()
+
+
+def test_write_skips_when_tree_sha_stale(workdir: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    """工件实测时的源码树已不是目标源码树：安全跳过（exit 0 + 告警），不写盘。"""
+    _write_json(workdir.coverage, _coverage(9200, 10000, branch=False))
+    _write_json(workdir.baseline, _baseline())
+    _write_meta(
+        workdir.meta,
+        source_tree_sha="b" * 64,
+        pyproject_sha256=hashlib.sha256(workdir.pyproject.read_bytes()).hexdigest(),
+    )
+    before = workdir.baseline.read_text(encoding="utf-8")
+    assert ratchet.main(_write_args(workdir)) == 0
+    assert workdir.baseline.read_text(encoding="utf-8") == before
+    assert "::warning::" in capsys.readouterr().out
+
+
+def test_write_skips_when_pyproject_sha_stale(workdir: SimpleNamespace, capsys: pytest.CaptureFixture[str]) -> None:
+    """``pyproject.toml``（覆盖率配置）已变：同一实测工件不再可信，安全跳过。"""
+    _write_json(workdir.coverage, _coverage(9200, 10000, branch=False))
+    _write_json(workdir.baseline, _baseline())
+    _write_meta(workdir.meta, source_tree_sha=TREE_SHA, pyproject_sha256="b" * 64)
+    before = workdir.baseline.read_text(encoding="utf-8")
+    assert ratchet.main(_write_args(workdir)) == 0
+    assert workdir.baseline.read_text(encoding="utf-8") == before
+    assert "pyproject_sha256" in capsys.readouterr().out
+
+
+def test_write_rejects_malformed_expected_tree_sha(workdir: SimpleNamespace) -> None:
+    _write_json(workdir.coverage, _coverage(9200, 10000, branch=False))
+    _write_json(workdir.baseline, _baseline())
+    args = _write_args(workdir)
+    args[args.index("--expected-tree-sha") + 1] = "not-a-sha"
+    assert ratchet.main(args) == 2
+
+
+def test_expected_tree_sha_defaults_to_origin_main(monkeypatch: pytest.MonkeyPatch) -> None:
+    """未显式给出 ``--expected-tree-sha``：按 ``origin/main`` 现算（写回目标是 main 实测）。"""
+    seen: list[str] = []
+
+    def _fake(rev: str) -> str:
+        seen.append(rev)
+        return TREE_SHA
+
+    monkeypatch.setattr(ratchet, "_compute_source_tree_sha", _fake)
+    assert ratchet._expected_tree_sha(None) == TREE_SHA
+    assert seen == [ratchet.DEFAULT_TREE_REV]
 
 
 # ---- 脚本自身约束 ----

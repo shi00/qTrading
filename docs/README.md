@@ -49,6 +49,7 @@
 | [adr/0020-main-turn-postgres-conversation-store.md](./adr/0020-main-turn-postgres-conversation-store.md) | ADR-0020: 主回合会话历史底座（PostgresConversationStore + fork） |
 | [adr/0021-dynamic-table-ast-compile.md](./adr/0021-dynamic-table-ast-compile.md) | ADR-0021: 动态列横评表的 AST 校验编译与 Excel 直出 |
 | [adr/0022-leaf-agent-dbos-durability.md](./adr/0022-leaf-agent-dbos-durability.md) | ADR-0022: 叶 Agent 接入 DBOSDurability 与跨重启持久外部事件等待 |
+| [adr/0023-per-file-quality-ratchet.md](./adr/0023-per-file-quality-ratchet.md) | ADR-0023: 全项目整体 + 逐文件单向质量棘轮 |
 | [architecture/agent-contract.md](./architecture/agent-contract.md) | 智能体权限例外与允许操作矩阵（ADR-0016 操作契约） |
 | [architecture/agent-scenario-ownership.md](./architecture/agent-scenario-ownership.md) | 智能体场景归属与调用方契约（W01-B 已批准） |
 | [architecture/overview.md](./architecture/overview.md) | 架构原则总览（架构正文唯一正本） |
@@ -187,4 +188,5 @@ FinBERT 新闻情绪模型产线相关文档分散在多个章节，按主题索
 | ADR-0020 | 主回合会话历史底座（PostgresConversationStore + fork） | [0020-main-turn-postgres-conversation-store.md](./adr/0020-main-turn-postgres-conversation-store.md) |
 | ADR-0021 | 动态列横评表的 AST 校验编译与 Excel 直出 | [0021-dynamic-table-ast-compile.md](./adr/0021-dynamic-table-ast-compile.md) |
 | ADR-0022 | 叶 Agent 接入 DBOSDurability 与跨重启持久外部事件等待 | [0022-leaf-agent-dbos-durability.md](./adr/0022-leaf-agent-dbos-durability.md) |
+| ADR-0023 | 全项目整体 + 逐文件单向质量棘轮 | [0023-per-file-quality-ratchet.md](./adr/0023-per-file-quality-ratchet.md) |
 <!-- /generated -->

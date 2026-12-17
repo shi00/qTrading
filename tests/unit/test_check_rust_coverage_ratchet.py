@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ pytestmark = [pytest.mark.unit, pytest.mark.meta]
 
 BASELINE_NAME = ratchet.BASELINE_NAME
 RUN_URL = "https://github.com/owner/repo/actions/runs/1"
+TREE_SHA = "b" * 64
 
 
 def _lcov(
@@ -74,6 +76,7 @@ def workdir(tmp_path: Path) -> SimpleNamespace:
         dir=tmp_path,
         baseline=tmp_path / BASELINE_NAME,
         lcov=tmp_path / "lcov.info",
+        meta=tmp_path / "rust-snapshot-meta.json",
     )
 
 
@@ -96,6 +99,7 @@ def fake_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     """把 guard 的 git 读取替换为内存映射，避免单测依赖真实仓库历史。"""
     files: dict[tuple[str, str], str] = {}
     verified: set[str] = set()
+    renames: dict[str, str] = {}
 
     def _verify_rev(rev: str) -> None:
         if rev not in verified:
@@ -106,7 +110,9 @@ def fake_git(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 
     monkeypatch.setattr(ratchet, "_verify_rev", _verify_rev)
     monkeypatch.setattr(ratchet, "_file_text_in_rev", _file_text_in_rev)
-    return SimpleNamespace(files=files, verified=verified)
+    # 改名映射不触真实仓库：默认空映射，需要时往 fake.renames 里塞 old → new。
+    monkeypatch.setattr(ratchet.ratchet_common, "detect_git_renames", lambda rev, cached=False: dict(renames))
+    return SimpleNamespace(files=files, verified=verified, renames=renames)
 
 
 def _seed_rev(fake: SimpleNamespace, rev: str, baseline: dict[str, Any] | None) -> None:
@@ -257,7 +263,7 @@ def test_guard_static_only_passes(workdir: SimpleNamespace) -> None:
 
 
 def test_guard_rejects_schema_version_mismatch(workdir: SimpleNamespace) -> None:
-    _write_baseline(workdir, _baseline(schema_version=2))
+    _write_baseline(workdir, _baseline(schema_version=3))
     assert _guard(workdir) == 2
 
 
@@ -381,8 +387,35 @@ def test_guard_rejects_missing_raise_audit_entry(workdir: SimpleNamespace, fake_
 
 
 def _write(workdir: SimpleNamespace, *extra: str) -> int:
+    """写入一份与目标源码树一致的快照元数据（--write 的新鲜度核验依据）。"""
+    pyproject_sha = hashlib.sha256((ratchet.ROOT / "pyproject.toml").read_bytes()).hexdigest()
+    workdir.meta.write_text(
+        json.dumps(
+            {
+                "source_sha": "a" * 40,
+                "source_tree_sha": TREE_SHA,
+                "pyproject_sha256": pyproject_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
     return ratchet.main(
-        ["--write", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline), "--run-url", RUN_URL, *extra]
+        [
+            "--write",
+            "--lcov",
+            str(workdir.lcov),
+            "--baseline",
+            str(workdir.baseline),
+            "--run-url",
+            RUN_URL,
+            "--coverage-meta",
+            str(workdir.meta),
+            "--expected-tree-sha",
+            TREE_SHA,
+            "--expected-sha",
+            "a" * 40,
+            *extra,
+        ]
     )
 
 
@@ -406,14 +439,19 @@ def test_write_is_atomic_and_keeps_stable_json(workdir: SimpleNamespace) -> None
     assert _write(workdir) == 0
     text = workdir.baseline.read_text(encoding="utf-8")
     assert text.endswith("\n")
-    assert text.startswith('{\n  "schema_version": 1')
-    assert list(workdir.dir.glob(f"{BASELINE_NAME}.*.tmp")) == []
+    assert text.startswith('{\n  "schema_version": 2')
+    assert list(workdir.dir.glob(f".{BASELINE_NAME}.*.tmp")) == []
 
 
 def test_write_does_not_touch_file_when_no_raise(workdir: SimpleNamespace) -> None:
-    _write_baseline(workdir, _baseline(last_observed=_last_observed(84, 100)))
+    """整体与逐文件水位均已饱和时早退（不刷新 updated_at / last_observed）。"""
+    baseline = _baseline(
+        last_observed=_last_observed(78, 100),
+        files={"src/lib.rs": {"bp": 7800, "missing": 17}},
+    )
+    _write_baseline(workdir, baseline)
     before = workdir.baseline.read_text(encoding="utf-8")
-    _write_lcov(workdir, [(index, 1 if index < 70 else 0) for index in range(1, 101)])
+    _write_lcov(workdir, [(index, 1 if index <= 78 else 0) for index in range(1, 101)])
     assert _write(workdir) == 0
     assert workdir.baseline.read_text(encoding="utf-8") == before
 
@@ -496,3 +534,318 @@ def test_help_text_renders_without_format_error() -> None:
 
     assert "--reason" in text
     assert "2%" in text
+
+
+# ---- v2：SF 归一化与逐 .rs 文件棘轮 ----
+
+
+def _lcov_multi(sections: list[tuple[str, list[tuple[int, int]]]]) -> str:
+    lines: list[str] = []
+    for file_name, records in sections:
+        lines.append(f"SF:{file_name}")
+        lines.extend(f"DA:{line_no},{count}" for line_no, count in records)
+        lines.append("end_of_record")
+    return "\n".join(lines) + "\n"
+
+
+def test_sf_paths_normalize_to_sidecar_relative_keys(workdir: SimpleNamespace) -> None:
+    """绝对路径 / 仓库根前缀 / 相对路径三种形态归一化到同一 src/*.rs 键。"""
+    content = _lcov_multi(
+        [
+            ("/home/runner/work/qTrading/qTrading/sidecars/qtrading-pg-sidecar/src/run.rs", [(1, 1), (2, 0)]),
+            ("sidecars/qtrading-pg-sidecar/src/cli.rs", [(1, 1)]),
+            ("/root/.cargo/registry/src/rand-0.8.5/src/lib.rs", [(1, 1)]),
+        ]
+    )
+    workdir.lcov.write_text(content, encoding="utf-8")
+    (_overall, files) = ratchet.parse_lcov_files(workdir.lcov)
+    assert set(files) == {"src/run.rs", "src/cli.rs"}
+    assert files["src/run.rs"] == {"hit": 1, "total": 2}
+
+
+def test_sf_path_with_parent_traversal_fails_closed(workdir: SimpleNamespace) -> None:
+    workdir.lcov.write_text("SF:src/../src/run.rs\nDA:1,1\n", encoding="utf-8")
+    with pytest.raises(ratchet.RatchetInputError, match="越界"):
+        ratchet.parse_lcov(workdir.lcov)
+
+
+def test_duplicate_normalized_sf_fails_closed(workdir: SimpleNamespace) -> None:
+    content = _lcov_multi([("src/run.rs", [(1, 1)]), (f"{ratchet.SIDECAR_DIR}/src/run.rs", [(2, 1)])])
+    workdir.lcov.write_text(content, encoding="utf-8")
+    with pytest.raises(ratchet.RatchetInputError, match="重复"):
+        ratchet.parse_lcov(workdir.lcov)
+
+
+def _v2(files: dict[str, dict[str, int]], **overrides: Any) -> dict[str, Any]:
+    """v2 基线（不写 baseline_commit，避免单测触真实 git 的改名检测）。"""
+    return _baseline(schema_version=2, files=files, **overrides)
+
+
+def test_check_enforces_file_watermark_or_missing_tolerance(workdir: SimpleNamespace) -> None:
+    """既有文件：实测跌破水位但 missing 未增加 → 放行；两者同时恶化 → 阻断。"""
+    _write_baseline(workdir, _v2({"src/lib.rs": {"bp": 9500, "missing": 5}}, last_observed=_last_observed(84, 100)))
+    _write_lcov(workdir, [(index, 1 if index <= 92 else 0) for index in range(1, 101)])
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
+    _write_lcov(workdir, [(index, 1 if index <= 96 else 0) for index in range(1, 101)])
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 0
+
+
+def test_check_rejects_new_file_below_entry_threshold(workdir: SimpleNamespace) -> None:
+    _write_baseline(workdir, _v2({}, last_observed=_last_observed(84, 100)))
+    _write_lcov(workdir, [(index, 1 if index <= 70 else 0) for index in range(1, 101)])
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
+
+
+def test_check_bootstrap_without_files_key_skips_admission(
+    workdir: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """v1 基线无 ``files`` 键 → bootstrap：存量低覆盖 .rs 不得被判「新增」而阻断 PR。
+
+    零手工冷启动：``files`` 由 main 首次 ``--write`` 建档；建档前 PR 上每个既有 ``.rs`` 都
+    「未建档」，若按新增文件准入 80% 判定，``src/main.rs`` 等存量文件会永久判红。
+    """
+    _write_baseline(workdir, _baseline(last_observed=_last_observed(80, 100)))
+    workdir.lcov.write_text(
+        _lcov_multi(
+            [
+                ("src/lib.rs", [(index, 1) for index in range(1, 80)]),
+                ("src/main.rs", [(index, 1 if index == 1 else 0) for index in range(1, 22)]),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 0
+    out = capsys.readouterr().out
+    assert "bootstrap" in out
+    assert "跳过逐文件准入" in out
+
+
+def test_check_empty_files_key_keeps_admission_enforcement(workdir: SimpleNamespace) -> None:
+    """``files`` 键存在（即使是空对象）即视为逐文件棘轮已建档，新文件准入恢复强制。"""
+    _write_baseline(workdir, _v2({}, last_observed=_last_observed(80, 100)))
+    workdir.lcov.write_text(
+        _lcov_multi(
+            [
+                ("src/lib.rs", [(index, 1) for index in range(1, 80)]),
+                ("src/main.rs", [(index, 1 if index == 1 else 0) for index in range(1, 22)]),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
+
+
+def test_check_inherits_watermark_across_rename(workdir: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``RATCHET_GIT_BASE`` 的 -M50% 映射让改名文件继承旧路径水位（不二次判新）。"""
+    _write_baseline(workdir, _v2({"src/old.rs": {"bp": 9500, "missing": 2}}, last_observed=_last_observed(84, 100)))
+    _write_lcov(workdir, [(index, 1 if index <= 80 else 0) for index in range(1, 101)], file_name="src/new.rs")
+    monkeypatch.setenv("RATCHET_GIT_BASE", "BASE")
+    monkeypatch.setattr(ratchet, "_load_rename_map", lambda rev: {"src/old.rs": "src/new.rs"})
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
+    monkeypatch.delenv("RATCHET_GIT_BASE")
+    # 无基准时按新增文件准入 80% 判定：80% 恰好达标
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 0
+
+
+def test_check_source_completeness_flags_missing_files(
+    workdir: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = workdir.dir / ratchet.SIDECAR_DIR / "src"
+    (root / "sub").mkdir(parents=True)
+    (root / "run.rs").write_text("fn main() {}\n", encoding="utf-8")
+    (root / "sub" / "maint.rs").write_text("fn maint() {}\n", encoding="utf-8")
+    (root / "empty.rs").write_text("", encoding="utf-8")
+    monkeypatch.setattr(ratchet, "ROOT", workdir.dir)
+    _write_baseline(workdir, _v2({}, last_observed=_last_observed(84, 100)))
+    _write_lcov(workdir, [(index, 1) for index in range(1, 101)], file_name="src/run.rs")
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 0
+    assert (
+        ratchet.main(
+            [
+                "--check",
+                "--lcov",
+                str(workdir.lcov),
+                "--baseline",
+                str(workdir.baseline),
+                "--check-source-completeness",
+            ]
+        )
+        == 1
+    )
+
+
+def test_guard_rejects_lowered_file_watermark(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    _seed_rev(fake_git, "BASE", _v2({"src/lib.rs": {"bp": 9000, "missing": 2}}))
+    _write_baseline(workdir, _v2({"src/lib.rs": {"bp": 8900, "missing": 2}}))
+    assert _guard(workdir, "--base", "BASE") == 1
+
+
+def test_guard_rejects_removed_entry_for_existing_file(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    _seed_rev(fake_git, "BASE", _v2({"src/lib.rs": {"bp": 9000, "missing": 2}}))
+    fake_git.files[("HEAD", ratchet._sidecar_path("src/lib.rs"))] = "fn demo() {}\n"
+    _write_baseline(workdir, _v2({}))
+    assert _guard(workdir, "--base", "BASE") == 1
+
+
+def test_guard_allows_removed_entry_for_deleted_file(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    _seed_rev(fake_git, "BASE", _v2({"src/gone.rs": {"bp": 9000, "missing": 2}}))
+    head = _v2(
+        {},
+        history=[{"kind": "files_update", "files_retired": 1, "files_total": 0, "at": "t"}],
+    )
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE") == 0
+
+
+def test_guard_requires_files_update_when_overall_unchanged(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace
+) -> None:
+    _seed_rev(fake_git, "BASE", _v2({"src/lib.rs": {"bp": 9000, "missing": 2}}))
+    _write_baseline(workdir, _v2({"src/lib.rs": {"bp": 9050, "missing": 2}}))
+    assert _guard(workdir, "--base", "BASE") == 1
+
+
+def test_guard_accepts_files_update_entry(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    _seed_rev(fake_git, "BASE", _v2({"src/lib.rs": {"bp": 9000, "missing": 2}}))
+    head = _v2(
+        {"src/lib.rs": {"bp": 9050, "missing": 2}},
+        history=[
+            {
+                "kind": "files_update",
+                "files_raised": 1,
+                "files_added": 0,
+                "files_retired": 0,
+                "files_renamed": 0,
+                "files_total": 1,
+                "at": "t",
+            }
+        ],
+    )
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE") == 0
+
+
+def test_guard_requires_fresh_tree_sha_when_files_raised(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _seed_rev(fake_git, "BASE", _v2({"src/lib.rs": {"bp": 9000, "missing": 2}}))
+    monkeypatch.setattr(ratchet, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+    head = _v2(
+        {"src/lib.rs": {"bp": 9050, "missing": 2}},
+        history=[{"kind": "files_update", "files_total": 1, "at": "t"}],
+    )
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE", "--main-tip", "BASE") == 1
+    head["source_tree_sha"] = TREE_SHA
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE", "--main-tip", "BASE") == 0
+
+
+def test_write_creates_file_entries_and_upgrades_v1(workdir: SimpleNamespace) -> None:
+    _write_baseline(workdir, _baseline(last_observed=_last_observed(78, 100)))
+    _write_lcov(workdir, [(index, 1 if index <= 84 else 0) for index in range(1, 101)], file_name="src/lib.rs")
+    assert _write(workdir) == 0
+    data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
+    assert data["schema_version"] == 2
+    assert data["files"]["src/lib.rs"]["bp"] == 8350  # (8400-20) 量化到 50bp 档
+    assert data["files"]["src/lib.rs"]["missing"] == 16
+    assert data["baseline_commit"] == "a" * 40
+    assert data["source_tree_sha"] == TREE_SHA
+
+
+def test_write_records_files_update_when_overall_saturated(workdir: SimpleNamespace) -> None:
+    """整体已封顶但逐文件抬升：整体字段不变，只追加 files_update。"""
+    baseline = _v2(
+        {"src/lib.rs": {"bp": 8000, "missing": 20}},
+        min_line_bp=9500,
+        watermark_bp=9500,
+        last_observed=_last_observed(95, 100),
+    )
+    _write_baseline(workdir, baseline)
+    _write_lcov(workdir, [(index, 1 if index <= 95 else 0) for index in range(1, 101)], file_name="src/lib.rs")
+    assert _write(workdir) == 0
+    data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
+    assert (data["min_line_bp"], data["watermark_bp"]) == (9500, 9500)
+    assert data["files"]["src/lib.rs"]["bp"] == 9000  # 量化 9450 但封顶 90%
+    assert data["history"][-1]["kind"] == "files_update"
+    assert data["history"][-1]["files_raised"] == 1
+
+
+def test_write_retires_deleted_files(workdir: SimpleNamespace) -> None:
+    baseline = _v2(
+        {"src/old.rs": {"bp": 9000, "missing": 2}},
+        min_line_bp=7800,
+        watermark_bp=7800,
+        last_observed=_last_observed(78, 100),
+    )
+    _write_baseline(workdir, baseline)
+    _write_lcov(workdir, [(index, 1 if index <= 80 else 0) for index in range(1, 101)], file_name="src/new.rs")
+    assert _write(workdir) == 0
+    data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
+    assert "src/old.rs" not in data["files"]
+    assert "src/new.rs" in data["files"]
+
+
+def test_write_migrates_renamed_file_watermark(workdir: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+    baseline = _v2(
+        {"src/old.rs": {"bp": 9000, "missing": 2}},
+        baseline_commit="c" * 40,
+        min_line_bp=7800,
+        watermark_bp=7800,
+        last_observed=_last_observed(78, 100),
+    )
+    _write_baseline(workdir, baseline)
+    monkeypatch.setattr(
+        ratchet.ratchet_common, "detect_git_renames", lambda rev, cached=False: {"src/old.rs": "src/new.rs"}
+    )
+    _write_lcov(workdir, [(index, 1 if index <= 90 else 0) for index in range(1, 101)], file_name="src/new.rs")
+    assert _write(workdir) == 0
+    data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
+    assert "src/old.rs" not in data["files"]
+    assert data["files"]["src/new.rs"]["bp"] == 9000  # 改名继承旧水位 9000，不因本次实测 90% 下降
+
+
+def test_write_skips_stale_meta_without_touching_baseline(workdir: SimpleNamespace) -> None:
+    _write_baseline(workdir, _baseline(last_observed=_last_observed(84, 100)))
+    before = workdir.baseline.read_text(encoding="utf-8")
+    _write_lcov(workdir, [(index, 1 if index <= 90 else 0) for index in range(1, 101)])
+    workdir.meta.write_text(
+        json.dumps(
+            {
+                "source_sha": "a" * 40,
+                "source_tree_sha": "d" * 64,
+                "pyproject_sha256": "e" * 64,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        ratchet.main(
+            [
+                "--write",
+                "--lcov",
+                str(workdir.lcov),
+                "--baseline",
+                str(workdir.baseline),
+                "--run-url",
+                RUN_URL,
+                "--coverage-meta",
+                str(workdir.meta),
+                "--expected-tree-sha",
+                TREE_SHA,
+            ]
+        )
+        == 0
+    )
+    assert workdir.baseline.read_text(encoding="utf-8") == before
+
+
+def test_write_requires_coverage_meta(workdir: SimpleNamespace) -> None:
+    _write_baseline(workdir, _baseline())
+    _write_lcov(workdir, [(1, 1)])
+    assert (
+        ratchet.main(
+            ["--write", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline), "--run-url", RUN_URL]
+        )
+        == 2
+    )

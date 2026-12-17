@@ -32,6 +32,9 @@ SIDECAR_PATTERNS: tuple[str, ...] = (
     # 一致性，只改这两处时同样必须调用 sidecar 补偿检查，否则漂移不会被 CI 发现。
     "docs/governance/failure-injection-scenarios.yml",
     "scripts/check_failure_injection_coverage.py",
+    # 覆盖率棘轮脚本改动同样必须重跑 sidecar 实测（口径/阈值来源变化）。
+    "scripts/check_rust_coverage_ratchet.py",
+    "scripts/ratchet_common.py",
 )
 PRECOMMIT_PATTERNS: tuple[str, ...] = (
     ".pre-commit-config.yaml",

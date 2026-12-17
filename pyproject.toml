@@ -238,6 +238,11 @@ per_file_minimum = 80
 # 判定优先级：放宽例外（本表阈值 < per_file_minimum 的条目）> 过渡清单 > 分层阈值。
 # 细则见 docs/patterns/config-quality-perf.md「单文件覆盖率分层渐进棘轮」。
 enforce_layered = true
+# D37 方案 A：风险分层封顶（逐文件高水位 watermarks 的抬升上限）。封顶永不低于硬底线，
+# 防止「封顶 = 底线」让棘轮退化；整体覆盖率 coverage-baseline.json 永不封顶。
+# 已达标文件（Floor == Cap）不写入 watermarks 条目；仅 Cap > 硬底线的目录（core/、
+# strategies/、utils/、app/、config.py 与 70% 放宽例外文件）拥有 Floor → Cap 保护带。
+per_file_cap = 85
 
 [tool.custom_coverage.per_file_minimum_by_path]
 "services/" = 90
@@ -271,6 +276,20 @@ enforce_layered = true
 "services/agent_service/mcp_fastmcp.py" = "2027-06-30"
 "services/agent_service/skill_workspace.py" = "2027-06-30"
 "services/agent_service/workflows.py" = "2027-06-30"
+
+[tool.custom_coverage.per_file_cap_by_path]
+# D37 方案 A 风险分层封顶（最长前缀匹配，与 per_file_minimum_by_path 同规则）。
+# 纯逻辑/金融计算（core/ strategies/）易稳达高覆盖且漏测即失真 → 95；
+# data/ services/ utils/ 含 DB/外部 API 降级分支，90% 是分支覆盖收益拐点 → 90；
+# 声明式 UI 与窗口胶水（ui/ app/ 及默认 config.py）防止堆砌脆弱控件 mock → 85。
+# 该表只限制「逐文件高水位抬升上限」，不构成新门禁；硬底线仍由 per_file_minimum* 决定。
+"core/" = 95
+"strategies/" = 95
+"data/" = 90
+"services/" = 90
+"utils/" = 90
+"ui/" = 85
+"app/" = 85
 
 [tool.importlinter]
 # R1 架构越界守护 (CLAUDE.md §3.1 R1 / §4.1)

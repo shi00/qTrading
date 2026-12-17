@@ -194,6 +194,7 @@
 - 错误处理必须使用 `classify_error()` + `classify_severity()` 进行分类，并按严重度选择日志级别。预期异常、控制流异常和直接传播边界不强制分类；外部 IO 失败在转译、降级、记录或跨层传播时才要求分类。涉及外部 IO (Tushare / LiteLLM / DB) 的方法必须挂 `@log_async_operation(threshold_ms=PerfThreshold.XXX)` 或 `@track_performance()` 以触发慢操作告警。
 - **复用优先（避免重复造轮子）**：实现功能前必须先搜索确认项目内是否已有可复用代码；优先采用业界稳定开源库，而非自行实现；禁止对成熟库功能做无谓封装，除非能证明该封装带来实质性价值。
 - **变更必须配套验证（R19）**：新增或修改业务逻辑必须同步新增/更新单测；覆盖率门槛与最小验证子集见 CONTRIBUTING.md「测试规范」与「变更类型 → 最小验证子集」，由 `scripts/check_diff_coverage.py` / `scripts/check_per_file_coverage.py` 在 CI 强制。
+- **覆盖率与质量水位单向棘轮（ADR-0023）**：整体覆盖率（`coverage-baseline.json`）与逐文件双段水位（`coverage-file-floors.json` 的 `floors` 过渡清单 / `watermarks` 高水位）只升不降；抬升由 `coverage-ratchet-update` 自动写回，下调只能新增 `kind=lower` 审批条目（`reason` / `approved_by` 必填）。`floors` 新条目只能由 `--write-floors` 产生，文件重命名须同 PR 原子删除旧条目（高水位随 `git mv` 自动迁键）。写回工件必须携带 `source_tree_sha` 新鲜度证据，陈旧工件一律安全跳过；本地逐文件快检用 `python scripts/check_per_file_coverage.py --files <PATH...>`（跳过全仓漏采但要求选中文件真实采集）。
 - **UI 模型（强制）**：采用 MVVM + 声明式渲染复合范式——① **View** = `@ft.component` 声明式组件 `View = f(ViewModel.state)`，禁止持有业务状态/`did_mount`/`will_unmount`/`self.update()`/`UserControl`/`PageRefMixin`；② **ViewModel** = 纯状态+命令层，禁止 import flet/持有 Flet 控件/调 `page.update()`/感知 locale，暴露不可变 state snapshot 与 command 方法（异步命令返回 coroutine）；③ **桥接** = View 经项目统一 `use_viewmodel(factory) -> (state, vm)` hook 消费，`vm` 即 commands，i18n locale 由独立状态源驱动（VM 只产出 i18n key，View 按当前 locale 渲染）。细则（状态归属决策表 / Mixin 组合 / 复杂 VM 拆分）与 ViewModel 生命周期 SSOT 见 [docs/patterns/mvvm.md](./docs/patterns/mvvm.md)；Flet 声明式渲染 API 正本见 [docs/flet/v1-api-constraints.md](./docs/flet/v1-api-constraints.md)；界面设计遵守 [docs/flet/ui-ux-best-practices.md](./docs/flet/ui-ux-best-practices.md)、无障碍遵守 [docs/flet/accessibility-baseline.md](./docs/flet/accessibility-baseline.md)。所有 UI 代码必须遵守 [docs/flet/v1-api-constraints.md「V1 声明式 UI 开发规范」](./docs/flet/v1-api-constraints.md#v1-声明式-ui-开发规范)。
 
 ### 3.3 ⚠️ 已知技术债与架构限制 (Known Limitations)
@@ -234,8 +235,8 @@
 
 > **元数据**（P2-07 统一格式，规则集版本与产品版本分离）：
 > - owner: 架构维护者
-> - ruleset_version: 1.11.0（派生自 ruleset-changelog 顶行，规则变更时递增）
-> - last_reviewed: 2026-12-14
+> - ruleset_version: 1.12.0（派生自 ruleset-changelog 顶行，规则变更时递增）
+> - last_reviewed: 2026-12-15
 > - review_triggers: 红线新增/变更、架构边界调整、Flet 升级、检视报告发布时
 > - canonical_for: 红线（§3）、架构不变量（§4 摘要，正文正本见 docs/architecture/overview.md）、AI 行为准则
 > - supersedes: 无

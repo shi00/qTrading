@@ -31,6 +31,7 @@ Relates to #XXX
 禁止将不适用或未执行项勾选为通过；CI 实际触发条件以 .github/workflows/ci_cd.yml 为准。-->
 ### 自动化测试
 - [ ] 单元测试：新增/更新用例，覆盖率达标（整体 ≥ 85%、单文件 ≥ 80%、diff ≥ 80% 由 CI 强制）
+- [ ] 逐文件质量棘轮（ADR-0023）：未下调 `coverage-baseline.json` / `coverage-file-floors.json` 水位；`floors` 无新增条目；文件重命名/删除已同 PR 原子清理旧条目（仅改基线数据的 PR 由常驻 `Coverage Ratchet Guard` 校验）；本地可用 `python scripts/check_per_file_coverage.py --files <PATH...>` 快检
 - [ ] 集成测试：DAO/Service层链路验证
 - [ ] E2E（`tests/e2e/`，Flet + pytest；本地可用 `run_e2e_local.py`）：UI流程验证，无超时/断言失败
 - [ ] 静态检查：ruff + pyright 无报错

@@ -321,12 +321,15 @@ def _run_main(
     source_scope: tuple[list[str], list[str]] = ([], []),
     floors: dict[str, int] | None = None,
     floors_missing: bool = False,
+    caps: list[tuple[str, int]] | None = None,
+    files: list[str] | None = None,
 ) -> int:
     """在临时目录写入 coverage.json、替换 ROOT/配置后调用 main()."""
     coverage_file = tmp_path / "coverage.json"
     coverage_file.write_text(raw if raw is not None else json.dumps(payload), encoding="utf-8")
     monkeypatch.setattr(check_per_file_coverage, "ROOT", tmp_path)
     monkeypatch.setattr(check_per_file_coverage, "load_config", lambda: (80, layered or [], enforce))
+    monkeypatch.setattr(check_per_file_coverage, "load_caps", lambda *a, **k: (85, caps or []))
     monkeypatch.setattr(check_per_file_coverage, "load_reevaluate_windows", lambda: dict(windows or {}))
     monkeypatch.setattr(check_per_file_coverage, "load_source_scope", lambda: source_scope)
     if not floors_missing:
@@ -337,7 +340,12 @@ def _run_main(
                 floors=dict(floors or {}), history=()
             ),
         )
-    monkeypatch.setattr(sys, "argv", ["check_per_file_coverage.py"] + (["--report"] if report else []))
+    argv = ["check_per_file_coverage.py"]
+    if report:
+        argv.append("--report")
+    if files:
+        argv.extend(["--files", *files])
+    monkeypatch.setattr(sys, "argv", argv)
     return check_per_file_coverage.main()
 
 
@@ -693,6 +701,31 @@ class TestMainFloors:
         out = capsys.readouterr().out
         assert "不在覆盖率报告中" in out
         assert "services/gone.py" in out
+
+
+class TestMainFilesFastCheck:
+    """``--files`` 本地快检：只判定选中文件，跳过全仓漏采与未选中文件的僵尸条目。"""
+
+    def test_only_selected_file_is_judged(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"services/foo.py": _entry(95.0), "services/slow.py": _entry(50.0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, files=["services/foo.py"]) == 0
+
+    def test_ignores_zombie_entries_of_unselected_files(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"services/foo.py": _entry(95.0)}}
+        code = _run_main(
+            tmp_path, monkeypatch, payload=payload, floors={"services/gone.py": 8500}, files=["services/foo.py"]
+        )
+        assert code == 0
+
+    def test_selected_file_missing_from_report_is_input_error(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"services/foo.py": _entry(95.0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, files=["services/not_collected.py"]) == 2
+        assert "未出现在 coverage.json" in capsys.readouterr().out
+
+    def test_selected_file_with_zero_statements_is_input_error(self, tmp_path, monkeypatch, capsys):
+        payload = {"files": {"services/foo.py": _entry(95.0, stmts=0)}}
+        assert _run_main(tmp_path, monkeypatch, payload=payload, files=["services/foo.py"]) == 2
+        assert "语句数为 0" in capsys.readouterr().out
 
 
 class TestMainFloorsConfigMissing:

@@ -44,10 +44,16 @@ requirements*.in @louis2sin
 
 # Quality gates（自洽手改的基线/钩子配置须经 owner 人工评审）
 coverage-baseline.json @louis2sin
+rust-coverage-baseline.json @louis2sin
 # 单文件覆盖率存量单调水位过渡清单：下调水位/新增条目即等于放宽单文件门禁，须经 owner 审批
 coverage-file-floors.json @louis2sin
-# R20/R21/R24 存量指纹冻结基线：写入/扩增即等于放宽红线门禁，须经 owner 审批
+# R20/R21/R24/R4_sql 存量指纹冻结基线：写入/扩增即等于放宽红线门禁，须经 owner 审批
 redlines-baseline.json @louis2sin
+# 高危压制（noqa / per-file-ignores / ignore_imports / tests type: ignore）硬锁基线：
+# 新增条目即等于为后门开口，须经 owner 审批
+suppressions-baseline.json @louis2sin
+# 圈复杂度 C901 存量基线：新增超标函数或抬升允许值即等于放宽复杂度门禁，须经 owner 审批
+complexity-baseline.json @louis2sin
 .pre-commit-config.yaml @louis2sin
 
 # Documentation

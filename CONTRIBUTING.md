@@ -7,8 +7,8 @@
 > **对应版本**：以 [pyproject.toml](./pyproject.toml) `[project].version` 为唯一正本（版本字面量收敛，见 ADR-0017）。
 > **元数据**（P2-07 统一格式，ruleset_version 派生自 ruleset-changelog 顶行）：
 > - owner: 架构维护者
-> - ruleset_version: 1.11.0（派生自 ruleset-changelog 顶行，规则集版本变更时递增）
-> - last_reviewed: 2026-11-13
+> - ruleset_version: 1.12.0（派生自 ruleset-changelog 顶行，规则集版本变更时递增）
+> - last_reviewed: 2026-12-15
 > - review_triggers: 红线新增/变更、架构边界调整、Flet 升级、检视报告发布时
 > - canonical_for: 人类贡献流程、最小命令入口、实现规范手册索引
 > - supersedes: 无
@@ -225,6 +225,9 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -c tests/docs/pytest.ini --con
 python -m pytest tests/unit tests/integration tests/e2e --cov --cov-report=term-missing --cov-report=json
 python scripts/check_coverage_ratchet.py --check
 python scripts/check_per_file_coverage.py
+# 逐文件快检（开发期只跑改动文件对应模块；--cov 传模块名并加 --cov-fail-under=0）
+python -m pytest tests/unit/test_target.py --cov=<package.module> --cov-branch --cov-fail-under=0 --cov-report=json
+python scripts/check_per_file_coverage.py --files src/<package>/<module>.py
 
 # 数据库与安全
 python -m alembic upgrade head
@@ -268,6 +271,7 @@ python main.py
 | `data/` DAO/模型 | ruff + pyright + `tests/unit/` + `tests/integration/`（需 DB）+ 若涉 schema 则 `alembic check` |
 | `strategies/` | ruff + pyright + `tests/unit/` 对应策略用例 |
 | 依赖变更 | 编辑 `pyproject.toml` → pre-commit 自动同步 `requirements*.txt`（依赖审计由 CI Security Audit 步骤执行） |
+| 质量基线（`coverage-*.json` / `rust-coverage-baseline.json` / `redlines-baseline.json` / `suppressions-baseline.json` / `complexity-baseline.json` / `tests/*_baseline.json`） | `python scripts/check_*_ratchet.py --guard ...` 或 `check_redlines.py --guard` / `--kind suppression --check` / `ratchet_common.py --i18n-check`；同时运行对应单测（`tests/unit/test_*ratchet*.py` / `test_redline_checks.py` / `test_i18n_keys_completeness.py` / `test_coverage_report_workflow.py` / `test_ci_meta_contract.py`）。**基线只允许收缩**：扩增须 `--allow-growth --reason` 并在 PR 中说明，经 CODEOWNERS 审批；自动写回由 CI 双 PR 完成，勿手改阈值 |
 
 ## 代码风格基础
 
@@ -764,6 +768,7 @@ except Exception as e:
 - [0020-main-turn-postgres-conversation-store.md](./docs/adr/0020-main-turn-postgres-conversation-store.md) — 主回合会话历史底座（PostgresConversationStore + fork 与 AgentDao 同事务；旧会话一次性种子、公开历史表不迁移）
 - [0021-dynamic-table-ast-compile.md](./docs/adr/0021-dynamic-table-ast-compile.md) — 动态列横评表的 AST 校验编译与 Excel 直出（不用官方 DynamicOutput；列契约→确定性源码→AST 白名单→exec→openpyxl）
 - [0022-leaf-agent-dbos-durability.md](./docs/adr/0022-leaf-agent-dbos-durability.md) — 叶 Agent 接入 DBOSDurability 与跨重启持久外部事件等待（工作流代码运行 + step 化确定性拆分 + 三处等待统一持久化；分阶段实施）
+- [0023-per-file-quality-ratchet.md](./docs/adr/0023-per-file-quality-ratchet.md) — 全项目整体 + 逐文件单向质量棘轮（双段水位 floors/watermarks、50bp 分档与目录封顶、源码树指纹防陈旧写回、常驻 guard 与自动写回）
 
 ### docs/governance/ — 治理类机器可读文件
 

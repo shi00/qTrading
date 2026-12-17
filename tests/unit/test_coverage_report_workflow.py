@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import shlex
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -57,7 +58,7 @@ GATE_DOWNSTREAM_STEPS = (
 )
 
 GUARD_JOB = "coverage-ratchet-guard"
-GUARD_STEP = "Guard coverage ratchet baseline"
+GUARD_STEP = "Guard ratchet baselines"
 UPDATE_JOB = "coverage-ratchet-update"
 UPDATE_STEP = "Update baseline from measured coverage"
 RATCHET_ARTIFACT = "coverage-report-Linux-3.14"
@@ -432,8 +433,26 @@ def _assert_guard_job_contract(workflow: dict[str, Any]) -> None:
     assert "--base" in run and "--main-tip" in run, (
         "PR / merge_group 必须同时对比 merge-base 与 origin/main（--base / --main-tip）"
     )
-    assert "git merge-base origin/main HEAD" in run
+    assert '--main-tip "origin/$BASE_REF"' in run, (
+        "整体覆盖率 guard 必须以 --main-tip 绑定 origin/$BASE_REF（base 非 main 的 PR 也要正确解析）"
+    )
+    assert 'git merge-base "origin/$BASE_REF" HEAD' in run
     assert '--base "$BEFORE_SHA"' in run, "push main 必须以事件前的 main 为基准"
+
+    def command_line(needle: str) -> str:
+        return next((line for line in run.splitlines() if needle in line), "")
+
+    coverage_line = command_line("check_coverage_ratchet.py --guard")
+    assert '--main-tip "origin/$BASE_REF"' in coverage_line, (
+        "整体覆盖率 guard 命令自身必须带 --main-tip（不能靠其它命令行兜底）"
+    )
+    assert "scripts/check_per_file_coverage.py --guard" in run, (
+        "逐文件双段水位 guard 必须常驻（只改 coverage-file-floors.json 的 PR 不走 ci-coverage）"
+    )
+    per_file_line = command_line("check_per_file_coverage.py --guard")
+    assert '--main-tip "origin/$BASE_REF"' in per_file_line, (
+        "逐文件 guard 必须带 --main-tip：抬升水位时强制 source_tree_sha == HEAD 源码树指纹"
+    )
     assert step.get("continue-on-error") is None
 
 
@@ -453,12 +472,15 @@ def _assert_ci_gate_requires_ratchet(workflow: dict[str, Any]) -> None:
 def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     """写回 job：main-only、可写权限、PAT 非空、消费最终工件、固定分支与串行并发。"""
     job = workflow["jobs"][UPDATE_JOB]
-    assert job.get("needs") == [GATE_JOB], "写回必须依赖 ci-coverage（门禁失败则不写）"
+    assert job.get("needs") == [GUARD_JOB, GATE_JOB], "写回必须同时依赖常驻守卫与 ci-coverage（任一失败则不写）"
     condition = job.get("if")
     assert isinstance(condition, str)
     assert "refs/heads/main" in condition, f"写回必须限定 refs/heads/main，实际: {condition}"
-    for event in ("push", "schedule", "workflow_dispatch"):
+    for event in ("push", "workflow_dispatch"):
         assert f"github.event_name == '{event}'" in condition, f"写回触发条件缺少 {event}"
+    assert "schedule" not in condition, (
+        "本 workflow 无 schedule 触发（定时任务已拆到 nightly-flaky.yml），写回条件不得残留失效的 schedule 分支"
+    )
     assert job.get("permissions") == {"contents": "write", "pull-requests": "write"}
     assert job.get("concurrency") == {"group": "coverage-ratchet-update", "cancel-in-progress": False}, (
         f"写回并发组必须串行，实际: {job.get('concurrency')}"
@@ -476,19 +498,121 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     assert download.get("with", {}).get("name") == RATCHET_ARTIFACT
     assert download.get("with", {}).get("path") == "coverage-report"
 
+    snapshots = _step(job["steps"], "Download static ratchet snapshots")
+    assert snapshots.get("with", {}).get("name") == "ratchet-static-snapshots"
+    assert snapshots.get("with", {}).get("path") == "ratchet-static-snapshots"
+
     step = _step(job["steps"], UPDATE_STEP)
     run = step["run"]
     assert "coverage-report/coverage.json" in run
+    assert "coverage-report/coverage-snapshot-meta.json" in run, "写回必须核验实测快照元数据（新鲜度）"
     assert "scripts/check_coverage_ratchet.py --write" in run
-    assert "origin/main:coverage-baseline.json" in run, "写前必须对齐 origin/main 的有效水位"
+    assert "--coverage-meta" in run, "整体覆盖率写回必须携带快照元数据"
+    assert "--expected-tree-sha" in run, "写回必须核验源码树指纹"
+    assert "scripts/check_per_file_coverage.py --write-floors" in run, "逐文件双段水位必须接入自动写回"
+    assert "--expected-sha" in run, "逐文件写回必须核验基线 commit"
+    assert "for baseline in coverage-baseline.json coverage-file-floors.json" in run, (
+        "写前必须同时对齐 origin/main 的覆盖率基线"
+    )
+    assert 'git show "origin/main:$baseline"' in run, "写前必须对齐 origin/main 的有效水位"
+    assert "scripts/check_redlines.py --prune-baseline" in run, "红线冻结基线必须消费静态快照收缩"
+    assert "scripts/check_redlines.py --kind suppression --write" in run
+    assert "scripts/check_redlines.py --kind complexity --write" in run
     assert step.get("continue-on-error") is None
+
+    tests_step = _step(job["steps"], "Shrink test baselines")
+    assert "git checkout -- ." in tests_step["run"], "测试基线 PR 前必须重置工作区（与根目录 PR 隔离）"
+    assert "scripts/scan_weak_assertions.py --shrink-baseline" in tests_step["run"]
+    assert "scripts/ratchet_common.py --i18n-shrink" in tests_step["run"]
 
     pr = _step(job["steps"], "Create PR for coverage ratchet baseline")
     assert pr.get("with", {}).get("token") == "${{ secrets.PAT_FOR_CI }}"
     assert pr.get("with", {}).get("base") == "main"
     assert pr.get("with", {}).get("branch") == "chore/coverage-ratchet"
-    assert pr.get("with", {}).get("add-paths") == "coverage-baseline.json", "writer 必须限定只提交基线文件"
+    assert pr.get("with", {}).get("add-paths") == (
+        "coverage-baseline.json,coverage-file-floors.json,redlines-baseline.json,"
+        "suppressions-baseline.json,complexity-baseline.json"
+    ), "writer 必须限定只提交 5 份根目录非代码基线"
     assert pr.get("with", {}).get("delete-branch") is True
+
+    tests_pr = _step(job["steps"], "Create PR for test baselines shrink")
+    assert tests_pr.get("with", {}).get("branch") == "chore/test-baselines-shrink"
+    assert tests_pr.get("with", {}).get("add-paths") == (
+        "tests/weak_assertion_baseline.json,tests/i18n_dead_keys_baseline.json"
+    ), "测试基线 writer 必须限定只提交 2 份测试侧基线"
+
+
+def _assert_update_job_step_order(workflow: dict[str, Any]) -> None:
+    """写回必须「更新根目录基线 → 根目录 PR → 重置工作区收缩测试基线 → 测试基线 PR」。
+
+    ``Shrink test baselines`` 以 ``git checkout -- .`` 重置工作区（隔离两份 PR），
+    若它排在根目录 PR 之前，Step A 的写回成果会被清空、根目录基线 PR 永不产生。
+    """
+    steps = _steps(workflow, UPDATE_JOB)
+    order = (
+        UPDATE_STEP,
+        "Create PR for coverage ratchet baseline",
+        "Shrink test baselines",
+        "Create PR for test baselines shrink",
+    )
+    indexes = [_step_index(steps, name) for name in order]
+    assert indexes == sorted(indexes), (
+        f"写回步骤顺序错误（根目录 PR 必须先于工作区重置），期望 {order}，实际索引: {indexes}"
+    )
+    reset_index = _step_index(steps, "Shrink test baselines")
+    root_pr_index = _step_index(steps, "Create PR for coverage ratchet baseline")
+    assert root_pr_index < reset_index, "`git checkout -- .` 不得早于根目录基线 PR，否则清空待提交的根目录基线"
+
+
+def _logical_python_commands(run: str) -> list[list[str]]:
+    """抽出 shell 脚本中的 ``python scripts/...`` 调用 argv（合并 ``\\`` 续行）。"""
+    merged: list[str] = []
+    buffer = ""
+    for raw in run.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.endswith("\\"):
+            buffer += line[:-1] + " "
+            continue
+        merged.append(buffer + line)
+        buffer = ""
+    if buffer:
+        merged.append(buffer)
+    commands: list[list[str]] = []
+    for line in merged:
+        tokens = shlex.split(line, comments=True)
+        if len(tokens) >= 2 and tokens[0] == "python" and tokens[1].startswith("scripts/"):
+            commands.append(tokens[1:])
+    return commands
+
+
+def _assert_update_commands_are_parseable(workflow: dict[str, Any]) -> None:
+    """写回 job 的每条棘轮命令都必须能被对应脚本的 parser 解析（防 CLAUDE.md 式参数形态漂移）。
+
+    ``--shrink-baseline`` 曾是必填取值，CI 却以空格分隔的 flag 形态传入（argparse exit 2），
+    导致整个写回 job 永久失败；此契约把「工作流命令 ↔ 脚本 CLI」绑定为可验证断言。
+    """
+    from scripts import check_redlines, ratchet_common, scan_weak_assertions
+
+    parsers = {
+        "scripts/check_redlines.py": check_redlines._build_parser,
+        "scripts/scan_weak_assertions.py": scan_weak_assertions.build_parser,
+        "scripts/ratchet_common.py": ratchet_common.build_parser,
+    }
+    checked: dict[str, int] = {}
+    for step in _steps(workflow, UPDATE_JOB):
+        run = step.get("run")
+        if not isinstance(run, str):
+            continue
+        for argv in _logical_python_commands(run):
+            script = argv[0]
+            if script not in parsers:
+                continue
+            parsers[script]().parse_args(argv[1:])  # SystemExit 即为失败
+            checked[script] = checked.get(script, 0) + 1
+    for script in parsers:
+        assert checked.get(script, 0) >= 1, f"写回 job 未调用 {script}（或调用形态无法解析）"
 
 
 def test_gate_runs_ratchet_after_combine(workflow: dict[str, Any]) -> None:
@@ -505,6 +629,14 @@ def test_ci_gate_requires_ratchet_guard_without_skip(workflow: dict[str, Any]) -
 
 def test_ratchet_update_job_contract(workflow: dict[str, Any]) -> None:
     _assert_update_job_contract(workflow)
+
+
+def test_ratchet_update_job_step_order(workflow: dict[str, Any]) -> None:
+    _assert_update_job_step_order(workflow)
+
+
+def test_ratchet_update_commands_are_parseable(workflow: dict[str, Any]) -> None:
+    _assert_update_commands_are_parseable(workflow)
 
 
 def test_baseline_file_matches_schema_contract() -> None:
@@ -558,8 +690,19 @@ def test_baseline_file_is_not_classified_as_code() -> None:
     from scripts.classify_changed_paths import CODE_PATTERNS, classify
 
     assert "*.json" not in CODE_PATTERNS
-    assert "coverage-baseline.json" not in CODE_PATTERNS
-    assert classify(["coverage-baseline.json"]) is False
+    root_baselines = (
+        "coverage-baseline.json",
+        "coverage-file-floors.json",
+        "redlines-baseline.json",
+        "suppressions-baseline.json",
+        "complexity-baseline.json",
+    )
+    for path in root_baselines:
+        assert classify([path]) is False, f"{path} 必须保持非代码类（否则自动 PR 自触发重测）"
+    # tests/ 下基线命中 `tests/**` 代码模式，故必须走独立固定分支 PR（避免自触发）；
+    # 该分支隔离由 add-paths 与 branch 断言（见 _assert_update_job_contract）兜底。
+    for path in ("tests/weak_assertion_baseline.json", "tests/i18n_dead_keys_baseline.json"):
+        assert classify([path]) is True, f"{path} 应按测试侧代码变更处理，走独立 PR 通道"
 
 
 def test_pyproject_precision_matches_ratchet_precision() -> None:
@@ -581,7 +724,10 @@ def test_mutation_ratchet_before_combine_is_detected(workflow: dict[str, Any]) -
 def test_mutation_guard_main_tip_removed_is_detected(workflow: dict[str, Any]) -> None:
     mutated = copy.deepcopy(workflow)
     step = _step(mutated["jobs"][GUARD_JOB]["steps"], GUARD_STEP)
-    step["run"] = step["run"].replace(" --main-tip origin/main", "")
+    step["run"] = step["run"].replace(
+        'check_coverage_ratchet.py --guard --base "$BASE" --main-tip "origin/$BASE_REF"',
+        'check_coverage_ratchet.py --guard --base "$BASE"',
+    )
     with pytest.raises(AssertionError, match="main-tip"):
         _assert_guard_job_contract(mutated)
 
@@ -594,8 +740,41 @@ def test_mutation_gate_allows_skipped_guard_is_detected(workflow: dict[str, Any]
         _assert_ci_gate_requires_ratchet(mutated)
 
 
+def test_mutation_per_file_guard_main_tip_removed_is_detected(workflow: dict[str, Any]) -> None:
+    """逐文件 guard 去掉 --main-tip 即失去新鲜度硬校验（陈旧自动 PR 可直接合入），必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][GUARD_JOB]["steps"], GUARD_STEP)
+    step["run"] = step["run"].replace(
+        'check_per_file_coverage.py --guard --base "$BASE" --main-tip "origin/$BASE_REF"',
+        'check_per_file_coverage.py --guard --base "$BASE"',
+    )
+    with pytest.raises(AssertionError, match="逐文件 guard"):
+        _assert_guard_job_contract(mutated)
+
+
+def test_mutation_update_without_per_file_write_is_detected(workflow: dict[str, Any]) -> None:
+    """写回 job 丢掉 --write-floors 即逐文件水位永不自动抬升，必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][UPDATE_JOB]["steps"], UPDATE_STEP)
+    step["run"] = step["run"].replace("scripts/check_per_file_coverage.py --write-floors", "true")
+    with pytest.raises(AssertionError, match="write-floors"):
+        _assert_update_job_contract(mutated)
+
+
 def test_mutation_update_job_not_main_only_is_detected(workflow: dict[str, Any]) -> None:
     mutated = copy.deepcopy(workflow)
     mutated["jobs"][UPDATE_JOB]["if"] = "github.event_name == 'pull_request'"
     with pytest.raises(AssertionError, match="refs/heads/main"):
         _assert_update_job_contract(mutated)
+
+
+def test_mutation_shrink_before_root_pr_is_detected(workflow: dict[str, Any]) -> None:
+    """`git checkout -- .` 若排到根目录基线 PR 之前，会清空 Step A 写回成果（根目录 PR 永不产生）。"""
+    mutated = copy.deepcopy(workflow)
+    steps = mutated["jobs"][UPDATE_JOB]["steps"]
+    shrink = next(step for step in steps if step.get("name") == "Shrink test baselines")
+    steps.remove(shrink)
+    root_pr_index = _step_index(steps, "Create PR for coverage ratchet baseline")
+    steps.insert(root_pr_index, shrink)
+    with pytest.raises(AssertionError, match="顺序|清空"):
+        _assert_update_job_step_order(mutated)
