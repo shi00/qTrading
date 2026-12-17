@@ -271,6 +271,33 @@ class TestFrozenSkills:
         with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
             store.read_verified_version(SkillVersionRef(skill_id=skill_id, version=1))
 
+    def test_verified_version_rejects_undeclared_directory_deterministically(self, tmp_path: Path) -> None:
+        """文件集完全自洽、仅多出未声明目录：稳定命中目录校验分支。
+
+        ``rglob`` 的产出顺序随文件系统而变；当未声明目录与未声明文件同时存在时先命中哪个
+        分支不确定，导致「拒绝未声明目录」分支的覆盖率在 90% 阈值上下漂移（CI 曾因此判红）。
+        这里让文件集自洽，把唯一失配固定在目录侧，分支覆盖不依赖遍历顺序。
+        """
+        skill_id = "skill-dir"
+        directory = tmp_path / skill_id / "1"
+        directory.mkdir(parents=True)
+        body = b"---\nname: demo-skill\ndescription: d\nlicense: MIT\n---\n"
+        digest = hashlib.sha256(body).hexdigest()
+        (directory / "SKILL.md").write_bytes(body)
+        (directory / "undeclared").mkdir()
+        manifest = {
+            "schema_version": 1,
+            "content_digest": content_digest_of_files(
+                (SkillFileEntry(name="SKILL.md", size=len(body), sha256=digest),)
+            ),
+            "files": [["SKILL.md", len(body), digest]],
+            "directories": [],
+        }
+        (directory / VERSION_MANIFEST_FILENAME).write_text(json.dumps(manifest), encoding="utf-8")
+
+        with pytest.raises(AgentValidationError, match="skill_version_unverifiable"):
+            ManagedSkillStore(str(tmp_path)).read_verified_version(SkillVersionRef(skill_id=skill_id, version=1))
+
     @pytest.mark.asyncio
     async def test_materialized_session_loads_native_skills(self, tmp_path: Path) -> None:
         store = ManagedSkillStore(str(tmp_path))
