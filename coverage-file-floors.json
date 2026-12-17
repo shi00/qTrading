@@ -1,9 +1,14 @@
 {
-  "schema_version": 1,
-  "updated_at": "2026-12-15T06:56:48Z",
+  "schema_version": 2,
+  "baseline_commit": "b8f5069fea546dc4e4837364860efb9cec0dabec",
+  "source_tree_sha": "cc4d77cb69c00693a0f7ddd3da33cbb1a0e9cf6c58cded2c1560014af60fccc9",
+  "updated_at": "2026-12-17T02:47:58Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/49960997960",
+  "noise_margin_bp": 20,
+  "step_bp": 50,
   "floors": {
     "data/cache/cache_manager.py": 8935,
-    "data/data_processor.py": 8877,
+    "data/data_processor.py": 8896,
     "data/domain_services/market_data_service.py": 8992,
     "data/external/__init__.py": 8421,
     "data/persistence/__init__.py": 8823,
@@ -33,12 +38,334 @@
     "services/agent_service/units.py": 8571,
     "services/ai_service/labels.py": 8970,
     "services/local_model_manager.py": 8735,
-    "services/news_sentiment_scorer.py": 8874,
+    "services/news_sentiment_scorer.py": 8877,
     "strategies/ai_context/auxiliary.py": 8938,
     "strategies/ai_context/history.py": 8682,
     "strategies/ai_context/technical.py": 8415,
     "strategies/backtest/position_sizer.py": 8794,
     "ui/views/research_observer_session_list.py": 8000
+  },
+  "watermarks": {
+    "app/agent_mcp.py": {
+      "bp": 8500,
+      "missing": 0
+    },
+    "app/agent_wiring.py": {
+      "bp": 8500,
+      "missing": 105
+    },
+    "app/application.py": {
+      "bp": 8500,
+      "missing": 26
+    },
+    "app/bootstrap.py": {
+      "bp": 8500,
+      "missing": 24
+    },
+    "app/error_logging.py": {
+      "bp": 8500,
+      "missing": 0
+    },
+    "app/startup_controller.py": {
+      "bp": 8500,
+      "missing": 24
+    },
+    "app/window_lifecycle.py": {
+      "bp": 8500,
+      "missing": 0
+    },
+    "config.py": {
+      "bp": 8500,
+      "missing": 0
+    },
+    "core/agent_types.py": {
+      "bp": 9100,
+      "missing": 569
+    },
+    "core/errors.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "core/i18n.py": {
+      "bp": 9150,
+      "missing": 20
+    },
+    "core/model_management_types.py": {
+      "bp": 9000,
+      "missing": 63
+    },
+    "core/prompt_base.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "core/startup_types.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "services/agent_service/attachment_worker.py": {
+      "bp": 8750,
+      "missing": 224
+    },
+    "services/agent_service/attachments.py": {
+      "bp": 8000,
+      "missing": 96
+    },
+    "services/agent_service/mcp_fastmcp.py": {
+      "bp": 8350,
+      "missing": 93
+    },
+    "services/agent_service/skill_workspace.py": {
+      "bp": 7300,
+      "missing": 35
+    },
+    "services/agent_service/workflows.py": {
+      "bp": 8000,
+      "missing": 233
+    },
+    "strategies/ai_context/__init__.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "strategies/ai_context/capital_flow.py": {
+      "bp": 9500,
+      "missing": 6
+    },
+    "strategies/ai_context/common.py": {
+      "bp": 9100,
+      "missing": 3
+    },
+    "strategies/ai_context/context.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "strategies/ai_context/macro.py": {
+      "bp": 9150,
+      "missing": 12
+    },
+    "strategies/ai_strategy.py": {
+      "bp": 9300,
+      "missing": 4
+    },
+    "strategies/all_strategies.py": {
+      "bp": 9300,
+      "missing": 9
+    },
+    "strategies/attribution.py": {
+      "bp": 9500,
+      "missing": 6
+    },
+    "strategies/backtest/__init__.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "strategies/backtest/adapter.py": {
+      "bp": 9500,
+      "missing": 6
+    },
+    "strategies/backtest/config.py": {
+      "bp": 9500,
+      "missing": 4
+    },
+    "strategies/backtest/data_provider.py": {
+      "bp": 9350,
+      "missing": 24
+    },
+    "strategies/backtest/engine.py": {
+      "bp": 9500,
+      "missing": 18
+    },
+    "strategies/backtest/metrics.py": {
+      "bp": 9350,
+      "missing": 16
+    },
+    "strategies/backtest/portfolio.py": {
+      "bp": 9250,
+      "missing": 57
+    },
+    "strategies/backtest/report.py": {
+      "bp": 9400,
+      "missing": 13
+    },
+    "strategies/base_strategy.py": {
+      "bp": 9100,
+      "missing": 11
+    },
+    "strategies/fundamental.py": {
+      "bp": 9500,
+      "missing": 5
+    },
+    "strategies/market.py": {
+      "bp": 9200,
+      "missing": 23
+    },
+    "strategies/oversold_strategy.py": {
+      "bp": 9300,
+      "missing": 37
+    },
+    "strategies/polars_base.py": {
+      "bp": 9400,
+      "missing": 10
+    },
+    "strategies/prompt_validator.py": {
+      "bp": 9200,
+      "missing": 12
+    },
+    "strategies/strategy_prompts.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "strategies/utils.py": {
+      "bp": 9500,
+      "missing": 0
+    },
+    "utils/app_env.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/async_utils.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/config/app_prefs.py": {
+      "bp": 9000,
+      "missing": 4
+    },
+    "utils/config/db.py": {
+      "bp": 9000,
+      "missing": 11
+    },
+    "utils/config/llm.py": {
+      "bp": 9000,
+      "missing": 40
+    },
+    "utils/config/secrets.py": {
+      "bp": 9000,
+      "missing": 39
+    },
+    "utils/config/storage.py": {
+      "bp": 9000,
+      "missing": 36
+    },
+    "utils/config/sync.py": {
+      "bp": 9000,
+      "missing": 4
+    },
+    "utils/config_handler.py": {
+      "bp": 9000,
+      "missing": 7
+    },
+    "utils/config_models.py": {
+      "bp": 9000,
+      "missing": 17
+    },
+    "utils/correlation.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/db_utils.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/df_normalize.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/diagnostics.py": {
+      "bp": 9000,
+      "missing": 8
+    },
+    "utils/egress_ack.py": {
+      "bp": 9000,
+      "missing": 2
+    },
+    "utils/egress_audit.py": {
+      "bp": 9000,
+      "missing": 13
+    },
+    "utils/error_classifier.py": {
+      "bp": 9000,
+      "missing": 21
+    },
+    "utils/exception_hooks.py": {
+      "bp": 9000,
+      "missing": 9
+    },
+    "utils/limit_status.py": {
+      "bp": 9000,
+      "missing": 2
+    },
+    "utils/litellm_readiness.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/llm_providers.py": {
+      "bp": 9000,
+      "missing": 40
+    },
+    "utils/log_decorators.py": {
+      "bp": 9000,
+      "missing": 20
+    },
+    "utils/logger.py": {
+      "bp": 9000,
+      "missing": 24
+    },
+    "utils/loop_local.py": {
+      "bp": 9000,
+      "missing": 4
+    },
+    "utils/metrics.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/prompt_guard.py": {
+      "bp": 9000,
+      "missing": 2
+    },
+    "utils/proxy_manager.py": {
+      "bp": 9000,
+      "missing": 24
+    },
+    "utils/qfq.py": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "utils/rate_limiter.py": {
+      "bp": 9000,
+      "missing": 2
+    },
+    "utils/sanitizers.py": {
+      "bp": 9000,
+      "missing": 15
+    },
+    "utils/scheduler_service.py": {
+      "bp": 9000,
+      "missing": 43
+    },
+    "utils/security_utils.py": {
+      "bp": 9000,
+      "missing": 8
+    },
+    "utils/shutdown.py": {
+      "bp": 9000,
+      "missing": 14
+    },
+    "utils/singleton_registry.py": {
+      "bp": 9000,
+      "missing": 4
+    },
+    "utils/technical_analysis.py": {
+      "bp": 9000,
+      "missing": 9
+    },
+    "utils/thread_pool.py": {
+      "bp": 9000,
+      "missing": 13
+    },
+    "utils/time_utils.py": {
+      "bp": 9000,
+      "missing": 2
+    }
   },
   "history": []
 }

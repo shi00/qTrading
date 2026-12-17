@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "suppressions",
-  "baseline_commit": "f12fd14622036858bf674cf83fb152800d236b84",
-  "updated_at": "2026-12-15T11:34:09Z",
+  "baseline_commit": "b8f5069fea546dc4e4837364860efb9cec0dabec",
+  "updated_at": "2026-12-17T02:47:58Z",
   "entries": [
     {
       "fingerprint": "00d71a12e0735126",
@@ -37,7 +37,7 @@
       "path": "tests/unit/services/test_agent_tool_runtime.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: results = await runtime.handle_deferred_tool_calls(None, requests) # type: ignore[arg-type]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "049e7eebac5c070a",
@@ -135,7 +135,7 @@
       "path": "tests/integration/test_agent_dao_execution_control.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.connect() as conn: # type: ignore[union-attr]",
-      "count": 6
+      "count": 1
     },
     {
       "fingerprint": "0ff707ae17ab6952",
@@ -219,7 +219,7 @@
       "path": "tests/unit/test_anchor_page_identifier_locator.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: ap._find_option_element = AsyncMock(side_effect=[outside, inside]) # type: ignore[method-assign]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "18814cad13e6c65a",
@@ -380,7 +380,7 @@
       "path": "tests/unit/ui/test_onboarding_wizard_contract.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: stack = result.content # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "257ff245ab72c377",
@@ -408,7 +408,7 @@
       "path": "tests/unit/ui/views/settings_tabs/test_tier_api_panel.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.on_resize = None # type: ignore[method-assign]",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "26fcaa5c3239defe",
@@ -443,7 +443,7 @@
       "path": "tests/integration/test_agent_dao_save_research_result.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 8
+      "count": 1
     },
     {
       "fingerprint": "297c3d405eae94c7",
@@ -478,7 +478,7 @@
       "path": "tests/integration/test_agent_tool_approval_flow.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: dispatcher = MCPToolDispatcher( manager=manager, # type: ignore[arg-type] # 仅本地会话替身 validator=_Validator(), # type: igno",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "2bae45e7d0f13f5b",
@@ -513,7 +513,7 @@
       "path": "tests/unit/ui/components/test_state_views.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[reportOptionalCall, reportCallIssue]: toggle_btn.on_click(None) # type: ignore[reportOptionalCall, reportCallIssue] [reason: 测试中 on_click 经 safe_on_click 包装必非",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "2e5973ce61581c4b",
@@ -597,7 +597,7 @@
       "path": "tests/integration/test_agent_dao_plan_proposal.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.connect() as conn: # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "3ab211d4565e580f",
@@ -611,7 +611,7 @@
       "path": "tests/unit/ui/test_startup_views.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.run_task = fake_run_task # type: ignore[method-assign]",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "3bdbed253a4fb737",
@@ -646,7 +646,7 @@
       "path": "tests/unit/ui/views/settings_tabs/test_tier_api_panel.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: vm.run_probe = _raising_run_probe # type: ignore[method-assign]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "3efe9db3e5882167",
@@ -660,7 +660,7 @@
       "path": "tests/integration/test_agent_dao_execution_control.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 12
+      "count": 1
     },
     {
       "fingerprint": "3f8c6e5e1a623ef5",
@@ -681,7 +681,7 @@
       "path": "tests/unit/ui/test_onboarding_wizard_contract.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: dropdowns[0].on_select(mock_event) # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "405234067d0feb17",
@@ -702,7 +702,7 @@
       "path": "tests/integration/test_agent_dao_pending_answers.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 6
+      "count": 1
     },
     {
       "fingerprint": "41b9e8610928a011",
@@ -737,7 +737,7 @@
       "path": "tests/integration/test_agent_dao_recovery.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 12
+      "count": 1
     },
     {
       "fingerprint": "4511a770cc86297f",
@@ -758,14 +758,14 @@
       "path": "tests/integration/test_agent_dao_recovery.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.connect() as conn: # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "49621570b832c188",
       "path": "tests/unit/ui/test_toast_manager.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.run_task = MagicMock(return_value=mock_task) # type: ignore[method-assign]",
-      "count": 4
+      "count": 1
     },
     {
       "fingerprint": "49a10201c67b831a",
@@ -779,7 +779,7 @@
       "path": "tests/integration/test_agent_dao_read_command.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 14
+      "count": 1
     },
     {
       "fingerprint": "4a81f6787d02d684",
@@ -814,7 +814,7 @@
       "path": "tests/integration/test_agent_dao_read_operation.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 4
+      "count": 1
     },
     {
       "fingerprint": "4be62899a66c8c84",
@@ -1010,7 +1010,7 @@
       "path": "tests/integration/test_agent_dao_read_source.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 27
+      "count": 1
     },
     {
       "fingerprint": "656a3365a0b11ad8",
@@ -1045,7 +1045,7 @@
       "path": "tests/unit/test_agent_source_read_query.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: service = AgentService(dao) # type: ignore[arg-type]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "68d3c3686f5a1639",
@@ -1080,14 +1080,14 @@
       "path": "tests/integration/test_agent_dao_clarification.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.connect() as conn: # type: ignore[union-attr]",
-      "count": 5
+      "count": 1
     },
     {
       "fingerprint": "6dea15f27ebca449",
       "path": "tests/integration/test_agent_dao_plan_proposal.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 5
+      "count": 1
     },
     {
       "fingerprint": "6e7b0f59d8b0224c",
@@ -1136,7 +1136,7 @@
       "path": "tests/unit/services/test_agent_tool_runtime.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: runtime = build_tool_runtime( dao=_Dao(), # type: ignore[arg-type]",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "73b8c95cf30db690",
@@ -1199,7 +1199,7 @@
       "path": "tests/integration/test_agent_dao_read_mark.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "773f615727c876f1",
@@ -1262,7 +1262,7 @@
       "path": "tests/integration/test_agent_dao_read_artifact.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 5
+      "count": 1
     },
     {
       "fingerprint": "7e1da3e80291d835",
@@ -1297,7 +1297,7 @@
       "path": "tests/unit/ui/views/settings_tabs/test_tier_api_panel.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: vm.on_tier_changed = _raising_on_tier_changed # type: ignore[method-assign]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "7f5f70e8d1e84f90",
@@ -1318,7 +1318,7 @@
       "path": "tests/integration/test_agent_dao_pending_answers.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "81c7ef2b985d5ddc",
@@ -1339,7 +1339,7 @@
       "path": "tests/unit/ui/test_data_view_contract.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: svc.save_file = _fake_save_file # type: ignore[method-assign]",
-      "count": 4
+      "count": 1
     },
     {
       "fingerprint": "8509ad2f91acd132",
@@ -1374,7 +1374,7 @@
       "path": "tests/integration/test_agent_dao_save_research_result.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "880b4d72f9dfbd2f",
@@ -1416,7 +1416,7 @@
       "path": "tests/unit/test_task_manager.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: assert coro.cr_frame is None # type: ignore[union-attr]",
-      "count": 4
+      "count": 1
     },
     {
       "fingerprint": "8cf2cd9cc1dda591",
@@ -1500,14 +1500,14 @@
       "path": "tests/integration/test_agent_dao_clarification.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 9
+      "count": 1
     },
     {
       "fingerprint": "9456c3707960ea06",
       "path": "tests/unit/test_agent_read_query_paging.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: service = AgentService(dao) # type: ignore[arg-type]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "95075447aad7dc62",
@@ -1591,7 +1591,7 @@
       "path": "tests/integration/test_agent_dao_save_research_result.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.connect() as conn: # type: ignore[union-attr]",
-      "count": 5
+      "count": 1
     },
     {
       "fingerprint": "a00c6b19878d1122",
@@ -1633,7 +1633,7 @@
       "path": "tests/unit/services/test_agent_leaf_agent.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type,return-value]: outcome = await run_leaf_agent( _model(), _context(), _binding(), dao=dao, tool_runtime_factory=lambda scope: runtime, #",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "a461963742d6b8b3",
@@ -1654,7 +1654,7 @@
       "path": "tests/integration/test_agent_dao_execution_control.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 5
+      "count": 1
     },
     {
       "fingerprint": "a630db478bf4a5c0",
@@ -1689,14 +1689,14 @@
       "path": "tests/unit/ui/viewmodels/test_watchlist_view_model.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[misc]: row.ts_code = \"999999.SZ\" # type: ignore[misc]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "a7faa23d05e70a2e",
       "path": "tests/integration/test_agent_tool_approval_flow.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.connect() as conn: # type: ignore[union-attr]",
-      "count": 4
+      "count": 1
     },
     {
       "fingerprint": "a8224125ac70d7e7",
@@ -1780,7 +1780,7 @@
       "path": "tests/integration/test_agent_dao_read_operation.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 13
+      "count": 1
     },
     {
       "fingerprint": "b1d1da5b9f8fcd35",
@@ -1850,7 +1850,7 @@
       "path": "tests/integration/test_agent_dao_read_mark.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "b5dd9838569a7f49",
@@ -1878,7 +1878,7 @@
       "path": "tests/unit/ui/views/settings_tabs/test_database_tab_3panel.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.run_task = MagicMock(return_value=MagicMock()) # type: ignore[method-assign]",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "b746c098eef4c408",
@@ -1906,7 +1906,7 @@
       "path": "tests/unit/test_agent_read_query_paging.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: service = AgentService(_RecordingDao()) # type: ignore[arg-type]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "b9637f3fb4d4c797",
@@ -1920,14 +1920,14 @@
       "path": "tests/integration/_agent_durable_wait_host.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: dispatcher = MCPToolDispatcher( manager=manager, # type: ignore[arg-type] # 本地会话替身（不发起真实网络 IO） validator=_Validator(), #",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "ba46ba2ffeabccbb",
       "path": "tests/unit/ui/test_onboarding_wizard_contract.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: main_col0 = result0.content.controls[0] # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "baf06738781d0040",
@@ -1969,7 +1969,7 @@
       "path": "tests/integration/test_agent_dao_read_source.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 8
+      "count": 1
     },
     {
       "fingerprint": "bde4097c3dc74f6b",
@@ -2053,7 +2053,7 @@
       "path": "tests/unit/ui/test_startup_views.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.run_task = MagicMock(return_value=MagicMock()) # type: ignore[method-assign]",
-      "count": 6
+      "count": 1
     },
     {
       "fingerprint": "c6d2b71b7d640692",
@@ -2179,7 +2179,7 @@
       "path": "ui/i18n.py",
       "kind": "line_noqa",
       "detail": "行尾压制: from core.i18n import ( I18n, LOCALE_MAP, # noqa: F401 # facade re-export：外部经 ui.i18n 访问 LOCALE_NAMES, # noqa: F401 # fa",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "d13a76b89df43087",
@@ -2214,7 +2214,7 @@
       "path": "tests/integration/test_agent_dao_read_command.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: async with dao.engine.begin() as conn: # type: ignore[union-attr]",
-      "count": 5
+      "count": 1
     },
     {
       "fingerprint": "d4d203615f25d227",
@@ -2235,7 +2235,7 @@
       "path": "tests/unit/services/test_agent_tool_runtime.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: runtime = build_tool_runtime( dao=_Dao(), # type: ignore[arg-type] manager=manager, # type: ignore[arg-type]",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "d6adec76e3381015",
@@ -2312,14 +2312,14 @@
       "path": "tests/unit/ui/test_data_view_contract.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: vm.query_data = _raising_query # type: ignore[method-assign]",
-      "count": 5
+      "count": 1
     },
     {
       "fingerprint": "e2435e4731f01d36",
       "path": "tests/unit/services/test_agent_tool_runtime_factory.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[arg-type]: factory = build_tool_runtime_factory( dao=_Dao(_manifest(_IDENTITY)), # type: ignore[arg-type]",
-      "count": 4
+      "count": 1
     },
     {
       "fingerprint": "e2b010d39c88e501",
@@ -2403,7 +2403,7 @@
       "path": "tests/unit/ui/test_onboarding_wizard_contract.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: main_col3 = result3.content.controls[0] # type: ignore[union-attr]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "e8a0817e97cb84d5",
@@ -2424,7 +2424,7 @@
       "path": "tests/integration/test_agent_dao_read_artifact.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 23
+      "count": 1
     },
     {
       "fingerprint": "eaf1d0da38ed7121",
@@ -2438,7 +2438,7 @@
       "path": "tests/unit/ui/views/test_watchlist_view.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[assignment]: page.run_task = lambda func, *args, **kwargs: asyncio.run(func(*args, **kwargs)) # type: ignore[assignment]",
-      "count": 25
+      "count": 1
     },
     {
       "fingerprint": "ebb03711941c2a9e",
@@ -2466,7 +2466,7 @@
       "path": "tests/unit/ui/test_data_view_contract.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: vm.execute_sql = _cancelling_sql # type: ignore[method-assign]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "ed08588c2a8dd084",
@@ -2529,7 +2529,7 @@
       "path": "data/sync/holder.py",
       "kind": "line_noqa",
       "detail": "行尾压制: qe_date = datetime.datetime.strptime(qe, \"%Y%m%d\").date()",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "f4c5a94a00960222",
@@ -2571,7 +2571,7 @@
       "path": "tests/integration/test_agent_dao_plan_proposal.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[union-attr]: await dao.engine.dispose() # type: ignore[union-attr]",
-      "count": 16
+      "count": 1
     },
     {
       "fingerprint": "f8acb9714e91ee39",
@@ -2599,7 +2599,7 @@
       "path": "tests/unit/test_anchor_page_identifier_locator.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: ap._find_option_element = AsyncMock(side_effect=[residual, inside]) # type: ignore[method-assign]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "fcaaae92da00e2ab",
@@ -2648,14 +2648,14 @@
       "path": "tests/unit/ui/views/settings_tabs/test_tier_api_panel.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.run_task = MagicMock(side_effect=lambda fn, *a, **kw: run_task_calls.append((fn, a))) # type: ignore[method-assign]",
-      "count": 3
+      "count": 1
     },
     {
       "fingerprint": "fe5f91852ccb89ca",
       "path": "tests/unit/ui/views/settings_tabs/test_tier_api_panel.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[method-assign]: page.run_task = _sync_run_task # type: ignore[method-assign]",
-      "count": 2
+      "count": 1
     },
     {
       "fingerprint": "feddfe1e8a2ed95b",
@@ -2694,6 +2694,10 @@
     {
       "kind": "shrink",
       "at": "2026-12-15T11:34:09Z"
+    },
+    {
+      "kind": "shrink",
+      "at": "2026-12-17T02:47:58Z"
     }
   ]
 }

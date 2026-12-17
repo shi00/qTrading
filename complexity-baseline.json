@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "f12fd14622036858bf674cf83fb152800d236b84",
-  "updated_at": "2026-12-15T00:00:00Z",
+  "baseline_commit": "b8f5069fea546dc4e4837364860efb9cec0dabec",
+  "updated_at": "2026-12-17T02:47:58Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -242,7 +242,7 @@
     },
     "strategies/ai_mixin.py": {
       "C901|AIStrategyMixin._mixin_analyze_single": 27,
-      "C901|AIStrategyMixin._run_ai_analysis_impl": 108,
+      "C901|AIStrategyMixin._run_ai_analysis_impl": 107,
       "C901|AIStrategyMixin._run_ai_analysis_impl.analyze_one": 18,
       "C901|AIStrategyMixin.retry_single": 33
     },
@@ -409,6 +409,10 @@
     {
       "kind": "bootstrap",
       "at": "2026-12-15T00:00:00Z"
+    },
+    {
+      "kind": "shrink",
+      "at": "2026-12-17T02:47:58Z"
     }
   ]
 }
