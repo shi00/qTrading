@@ -47,6 +47,7 @@
 - `rust-coverage-baseline.json` 原地 `v1 → v2`：保留整体字段，新增稀疏 `files`（相对 `sidecars/qtrading-pg-sidecar/` 的 `src/**/*.rs` 键）、`file_step_bp`（50）、`file_cap_bp`（9000，整体不封顶）、`new_file_min_bp`（8000）、`baseline_commit`、`source_tree_sha`。
 - `SF:` 路径跨平台归一化为同一键（绝对路径 / 含仓库根前缀 / 已相对），含 `..` 或归一化后重复即 exit 2；Cargo registry / stdlib 路径被跳过，`src/` 下非空 `.rs` 漏采由 `--check-source-completeness` 阻断。
 - 整体与逐文件写回解耦：整体未抬升而逐文件有实质变化时保持整体水位不变，只追加 `history[].kind=files_update`（含抬升 / 新增 / 回收 / 改名统计），`--guard` 对该形态放行；`git mv` 经 `RATCHET_GIT_BASE` 的 `-M50%` 映射继承，判定、守卫与写回共用同一映射。
+- 零手工冷启动的 bootstrap 语义：`files` 键尚未建档（整体 v1 形态）时 `--check` 跳过逐文件准入，只保留整体水位 / 分母缩水 / 源码完整性门禁；`files` 由 main 首次 `--write` 建档（即使为空对象即视为已建档并恢复强制）。否则建档前每个既有 `.rs` 都会被当作「新增文件」按 `new_file_min_bp`（80%）判定，存量低覆盖文件（如 `src/main.rs`）将永久阻断所有 PR。
 - `sidecar.yml` 同传 `rust-snapshot-meta.json`，写回前强校验 `source_tree_sha == compute_source_tree_sha("origin/main", "rust")`；`update-rust-coverage-ratchet` 支持 `push` 与 `workflow_dispatch`（手动兜底）。`ci_cd.yml` 常驻 `coverage-ratchet-guard` 同步执行 Rust 逐文件 `--guard`（只改基线的 PR 不触发 sidecar.yml）。
 
 ### D6. 静态质量基线棘轮（红线 / 压制 / 复杂度 / 弱断言 / i18n）

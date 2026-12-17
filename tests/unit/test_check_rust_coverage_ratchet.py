@@ -596,6 +596,45 @@ def test_check_rejects_new_file_below_entry_threshold(workdir: SimpleNamespace) 
     assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
 
 
+def test_check_bootstrap_without_files_key_skips_admission(
+    workdir: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """v1 基线无 ``files`` 键 → bootstrap：存量低覆盖 .rs 不得被判「新增」而阻断 PR。
+
+    零手工冷启动：``files`` 由 main 首次 ``--write`` 建档；建档前 PR 上每个既有 ``.rs`` 都
+    「未建档」，若按新增文件准入 80% 判定，``src/main.rs`` 等存量文件会永久判红。
+    """
+    _write_baseline(workdir, _baseline(last_observed=_last_observed(80, 100)))
+    workdir.lcov.write_text(
+        _lcov_multi(
+            [
+                ("src/lib.rs", [(index, 1) for index in range(1, 80)]),
+                ("src/main.rs", [(index, 1 if index == 1 else 0) for index in range(1, 22)]),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 0
+    out = capsys.readouterr().out
+    assert "bootstrap" in out
+    assert "跳过逐文件准入" in out
+
+
+def test_check_empty_files_key_keeps_admission_enforcement(workdir: SimpleNamespace) -> None:
+    """``files`` 键存在（即使是空对象）即视为逐文件棘轮已建档，新文件准入恢复强制。"""
+    _write_baseline(workdir, _v2({}, last_observed=_last_observed(80, 100)))
+    workdir.lcov.write_text(
+        _lcov_multi(
+            [
+                ("src/lib.rs", [(index, 1) for index in range(1, 80)]),
+                ("src/main.rs", [(index, 1 if index == 1 else 0) for index in range(1, 22)]),
+            ]
+        ),
+        encoding="utf-8",
+    )
+    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
+
+
 def test_check_inherits_watermark_across_rename(workdir: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     """``RATCHET_GIT_BASE`` 的 -M50% 映射让改名文件继承旧路径水位（不二次判新）。"""
     _write_baseline(workdir, _v2({"src/old.rs": {"bp": 9500, "missing": 2}}, last_observed=_last_observed(84, 100)))

@@ -38,7 +38,8 @@ v2（逐 ``.rs`` 文件棘轮）
     分母（DA 总数）较 ``last_observed.total`` 缩水超过 2% 且基线无同值 ``lower`` 审批条目
     时同样退出 1（防止靠删模块 / 改统计口径刷高百分比）。逐文件：既有文件按 OR 容忍
     （``measured_bp >= bp`` 或 ``missing <= 水位 missing``），未建档的**新增** ``.rs`` 必须
-    ``>= new_file_min_bp``；改名经 ``RATCHET_GIT_BASE`` 的 ``-M50%`` 映射继承旧路径水位
+    ``>= new_file_min_bp``；基线尚无 ``files`` 键（逐文件水位未建档）时按 bootstrap 跳过逐文件
+    准入，建档由 main 首次 ``--write`` 完成；改名经 ``RATCHET_GIT_BASE`` 的 ``-M50%`` 映射继承旧路径水位
     （不二次判新）。``--check-source-completeness`` 额外要求 ``src/`` 下全部非空 ``.rs``
     出现在 lcov 中（防 lcov 截断）。
 ``--guard [--base <rev>] [--main-tip <rev>]``
@@ -701,12 +702,25 @@ def run_check(lcov_path: Path, baseline_path: Path, *, source_completeness: bool
 
 
 def _check_files(files: dict[str, dict[str, int]], baseline: dict[str, Any]) -> int:
-    """逐文件判定：既有 OR 容忍，未建档的新增文件必须达 ``new_file_min_bp``。"""
+    """逐文件判定：既有 OR 容忍，未建档的新增文件必须达 ``new_file_min_bp``。
+
+    基线尚无 ``files`` 键（整体 v1 形态，逐文件水位尚未建档）时按 bootstrap 跳过准入判定：
+    ``files`` 由 main 的 ``--write`` 首次建档（零手工冷启动），建档前每个既有 ``.rs`` 都「未建档」，
+    若按新增文件要求 ``new_file_min_bp`` 会把存量低覆盖文件（如 ``src/main.rs``）一律判红——
+    它们并非本次新增。整体水位、分母缩水与 ``--check-source-completeness`` 照常生效。
+    一旦基线出现 ``files`` 键（即使是空对象），逐文件准入即恢复强制。
+    """
     entries = baseline_files(baseline)
     new_file_min = int(baseline.get("new_file_min_bp", NEW_FILE_MIN_BP))
+    per_file_ratchet = "files" in baseline
     base_rev = _ratchet_git_base()
     renames = _load_rename_map(base_rev) if base_rev else {}
     reverse_renames = {new: old for old, new in renames.items()}
+    if not per_file_ratchet:
+        print(
+            "逐文件棘轮：基线尚无 files 水位（bootstrap），跳过逐文件准入判定；"
+            "整体水位与源码完整性照常生效（由 main 首次 --write 建档）"
+        )
     failures: list[str] = []
     for path, counts in sorted(files.items()):
         measured = measured_bp(counts["hit"], counts["total"])
@@ -718,6 +732,8 @@ def _check_files(files: dict[str, dict[str, int]], baseline: dict[str, Any]) -> 
             if inherited_from is not None:
                 entry = entries.get(inherited_from)
         if entry is None:
+            if not per_file_ratchet:
+                continue
             if measured < new_file_min:
                 failures.append(f"{path}: 新增 .rs 文件覆盖率 {_format_bp(measured)} < 准入 {_format_bp(new_file_min)}")
             continue
