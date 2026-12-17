@@ -1,16 +1,16 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "min_line_bp": 8369,
   "watermark_bp": 8369,
   "noise_margin_bp": 30,
-  "updated_at": "2026-12-15T07:16:59Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/49484422160",
+  "updated_at": "2026-12-17T02:53:23Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/49960998023",
   "last_observed": {
     "line_bp": 8399,
     "hit": 7124,
     "total": 8482,
-    "run_url": "https://github.com/shi00/qTrading/actions/runs/49484422160",
-    "at": "2026-12-15T07:16:59Z"
+    "run_url": "https://github.com/shi00/qTrading/actions/runs/49960998023",
+    "at": "2026-12-17T02:53:23Z"
   },
   "history": [
     {
@@ -35,6 +35,86 @@
       "to_bp": 8369,
       "measured_bp": 8399,
       "at": "2026-12-15T07:16:59Z"
+    },
+    {
+      "kind": "files_update",
+      "files_raised": 0,
+      "files_added": 16,
+      "files_retired": 0,
+      "files_renamed": 0,
+      "files_total": 16,
+      "at": "2026-12-17T02:53:23Z"
     }
-  ]
+  ],
+  "files": {
+    "src/cli.rs": {
+      "bp": 9000,
+      "missing": 25
+    },
+    "src/commands.rs": {
+      "bp": 7500,
+      "missing": 73
+    },
+    "src/exit_codes.rs": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "src/lockfile.rs": {
+      "bp": 8900,
+      "missing": 9
+    },
+    "src/logging.rs": {
+      "bp": 8300,
+      "missing": 50
+    },
+    "src/main.rs": {
+      "bp": 2600,
+      "missing": 22
+    },
+    "src/maint.rs": {
+      "bp": 8850,
+      "missing": 389
+    },
+    "src/password.rs": {
+      "bp": 8900,
+      "missing": 19
+    },
+    "src/paths.rs": {
+      "bp": 8900,
+      "missing": 24
+    },
+    "src/pgbin.rs": {
+      "bp": 9000,
+      "missing": 72
+    },
+    "src/preflight.rs": {
+      "bp": 8050,
+      "missing": 71
+    },
+    "src/process_identity.rs": {
+      "bp": 8400,
+      "missing": 94
+    },
+    "src/protocol.rs": {
+      "bp": 9000,
+      "missing": 0
+    },
+    "src/run.rs": {
+      "bp": 2550,
+      "missing": 433
+    },
+    "src/setup.rs": {
+      "bp": 8900,
+      "missing": 76
+    },
+    "src/state.rs": {
+      "bp": 9000,
+      "missing": 1
+    }
+  },
+  "file_step_bp": 50,
+  "file_cap_bp": 9000,
+  "new_file_min_bp": 8000,
+  "baseline_commit": "b8f5069fea546dc4e4837364860efb9cec0dabec",
+  "source_tree_sha": "589db5d7f8053381f95b58a39a726ccc3e0f9d0078de415eb9ea1884f9faa3b0"
 }
