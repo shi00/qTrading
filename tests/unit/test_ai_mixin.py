@@ -756,6 +756,103 @@ class TestComputeTechnicalStructure:
         assert "N/A" in result["price_trend_5d"]
         assert "+0.0%" not in result["price_trend_5d"]
 
+    def test_short_history_marks_ma_insufficient(self):
+        """5~9 根 K 线：MA20 不可算，均线字段降级为「数据不足」而非冒充交叉。"""
+
+        n = 6
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i for i in range(n)],
+                "vol": [1000.0] * n,
+            }
+        )
+
+        result = _compute_technical_structure(df)
+
+        assert result["ma_alignment"] == I18n.get("ai_ma_insufficient")
+        assert result["volume_trend"] == I18n.get("ai_data_insufficient")
+
+    def test_volume_expand_uses_threshold(self):
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [100.0] * 20 + [1000.0] * 5,
+            }
+        )
+
+        result = _compute_technical_structure(df, 1.5)
+
+        assert "放量" in result["volume_trend"]
+
+    def test_volume_shrink_is_reported(self):
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [1000.0] * 20 + [100.0] * 5,
+            }
+        )
+
+        result = _compute_technical_structure(df, 1.5)
+
+        assert "缩量" in result["volume_trend"]
+
+    def test_nan_volume_ratio_degrades_to_no_data(self):
+        """M17/F7：尾 5 日量能全缺 → 比值 NaN，降级为「无数据」而非「量能平稳」。"""
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [1000.0] * 20 + [float("nan")] * 5,
+            }
+        )
+
+        result = _compute_technical_structure(df, 1.5)
+
+        assert result["volume_trend"] == I18n.get("ai_vol_no_data")
+
+    def test_unexpected_failure_degrades_to_calc_error(self, caplog):
+        """结构计算异常不外抛：三字段降级为「计算错误」占位。"""
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "vol": [1000.0] * n,
+            }
+        )
+
+        with caplog.at_level("WARNING", logger="strategies.ai_context.technical"):
+            result = _compute_technical_structure(df)
+
+        assert result["ma_alignment"] == I18n.get("ai_calc_error")
+        assert result["volume_trend"] == I18n.get("ai_calc_error")
+        assert result["price_trend_5d"] == I18n.get("ai_calc_error")
+
+    def test_system_severity_failure_logs_error(self, monkeypatch, caplog):
+        """系统类异常按严重度记 ERROR（含堆栈），仍不向调用方抛错。"""
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "vol": [1000.0] * n,
+            }
+        )
+        monkeypatch.setattr("strategies.ai_context.technical.classify_severity", lambda _exc: "system")
+
+        with caplog.at_level("ERROR", logger="strategies.ai_context.technical"):
+            result = _compute_technical_structure(df)
+
+        assert result["ma_alignment"] == I18n.get("ai_calc_error")
+        assert any(record.levelname == "ERROR" for record in caplog.records)
+
 
 class TestGetLimitPct:
     """涨跌停幅度降级规则（正本迁至 utils.limit_status，MAJOR-02）。"""
@@ -6096,3 +6193,277 @@ class TestLearningCutoffAndHistoricalGate:
         )
         with pytest.raises(asyncio.CancelledError):
             await s.resolve_learning_cutoff(dp, {"trade_date": "20240118"})
+
+
+class TestBuildAuxiliaryDataTextPrefetchShortcuts:
+    """辅助数据 prefetch 短路：已预取的数据不再回查缓存（避免 N+1），且段落语义不变。"""
+
+    @staticmethod
+    def _prefetched_all_sections() -> dict:
+        ts_code = "000001.SZ"
+        return {
+            ts_code: {
+                "audit": pd.DataFrame({"audit_result": ["标准无保留意见"]}),
+                "mainbz": pd.DataFrame({"bz_sales": [60.0, 40.0, 0.0], "bz_item": ["银行", "零售", "已剥离业务"]}),
+                "dividend": pd.DataFrame({"end_date": ["20231231"], "div_proc": ["实施"]}),
+                "pledge": pd.DataFrame({"pledge_ratio": [12.0]}),
+                "pledge_detail": pd.DataFrame(
+                    {
+                        "ts_code": [ts_code],
+                        "ann_date": [datetime.date(2024, 6, 28)],
+                        "holder_name": ["张三"],
+                        "pledge_amount": [1000000.0],
+                        "start_date": [datetime.date(2024, 5, 1)],
+                        "end_date": [datetime.date(2024, 6, 30)],
+                        "is_release": [None],
+                        "release_date": [None],
+                        "pledgor": [None],
+                        "holding_amount": [5000000.0],
+                        "pledged_amount": [1000000.0],
+                        "p_total_ratio": [35.2],
+                        "h_total_ratio": [20.0],
+                        "is_buyback": [None],
+                    }
+                ),
+                "share_float": pd.DataFrame(
+                    {
+                        "ts_code": [ts_code],
+                        "ann_date": [datetime.date(2024, 6, 28)],
+                        "float_date": [datetime.date(2024, 8, 15)],
+                        "float_share": [1000.0],
+                        "float_ratio": [5.2],
+                    }
+                ),
+                "holdertrade": pd.DataFrame(
+                    {
+                        "ts_code": [ts_code],
+                        "ann_date": [datetime.date(2024, 6, 1)],
+                        "holder_name": ["李四"],
+                        "in_de": ["IN"],
+                        "change_vol": [100.0],
+                        "change_ratio": [0.5],
+                    }
+                ),
+                "holders": pd.DataFrame(
+                    {
+                        "ann_date": [datetime.date(2024, 3, 31)],
+                        "holder_name": ["王五"],
+                        "hold_ratio": [30.0],
+                    }
+                ),
+                "holdernumber": pd.DataFrame(
+                    {
+                        "ann_date": [datetime.date(2024, 3, 31)],
+                        "holder_num": [50000],
+                        "holder_num_ratio": [8.0],
+                    }
+                ),
+                "forecast": pd.DataFrame(
+                    {
+                        "ts_code": [ts_code],
+                        "end_date": [datetime.date(2024, 9, 30)],
+                        "ann_date": [datetime.date(2024, 10, 15)],
+                        "type": ["预增"],
+                        "p_change_min": [50.0],
+                        "p_change_max": [70.0],
+                    }
+                ),
+                "express": pd.DataFrame(
+                    {
+                        "ts_code": [ts_code],
+                        "end_date": [datetime.date(2024, 9, 30)],
+                        "ann_date": [datetime.date(2024, 10, 15)],
+                        "revenue": [5_000_000_000.0],
+                        "yoy_sales": [25.0],
+                        "n_income": [800_000_000.0],
+                        "yoy_profit": [40.0],
+                        "deduct_profit": [750_000_000.0],
+                        "yoy_dedu_np": [35.0],
+                    }
+                ),
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_all_prefetched_sections_skip_cache_queries(self):
+        cache = MagicMock()
+        for getter in (
+            "get_fina_audit",
+            "get_fina_mainbz",
+            "get_dividend",
+            "get_pledge_stat",
+            "get_pledge_detail",
+            "get_share_float_upcoming",
+            "get_stk_holdertrade",
+            "get_top10_holders",
+            "get_stk_holdernumber",
+            "get_fina_forecast",
+            "get_express",
+        ):
+            setattr(cache, getter, AsyncMock(return_value=None))
+        labels: list[str] = []
+        with patch("data.external.tushare_client.TushareClient") as mock_tc:
+            mock_tc.return_value.is_api_covered_by_tier.return_value = True
+            text, valid = await _build_auxiliary_data_text(
+                "000001.SZ", cache, self._prefetched_all_sections(), labels_out=labels
+            )
+
+        assert valid is True
+        assert I18n.get("ai_audit_opinion") in text
+        assert I18n.get("ai_main_business") in text
+        assert I18n.get("ai_recent_dividend") in text
+        assert I18n.get("ai_pledge_ratio") in text
+        assert I18n.get("ai_pledge_detail") in text
+        assert I18n.get("ai_share_float") in text
+        assert I18n.get("ai_holder_trade") in text
+        assert I18n.get("ai_top_holder") in text
+        assert I18n.get("ai_holder_count") in text
+        assert I18n.get("ai_forecast") in text
+        assert I18n.get("ai_express") in text
+        for label in (
+            "ai_label_audit",
+            "ai_label_main_business",
+            "ai_label_dividend",
+            "ai_label_pledge",
+            "ai_label_pledge_detail",
+            "ai_label_share_float",
+            "ai_label_holder_trade",
+            "ai_label_top_holder",
+            "ai_label_holder_count",
+            "ai_label_forecast",
+            "ai_label_express",
+        ):
+            assert label in labels
+        # prefetch 命中时不得回查缓存（N+1 防护）
+        cache.get_fina_mainbz.assert_not_awaited()
+        cache.get_pledge_detail.assert_not_awaited()
+        cache.get_share_float_upcoming.assert_not_awaited()
+        cache.get_stk_holdertrade.assert_not_awaited()
+        cache.get_stk_holdernumber.assert_not_awaited()
+        cache.get_fina_forecast.assert_not_awaited()
+        cache.get_express.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_mainbz_nan_item_uses_unknown_placeholder(self):
+        """M17-F4：主营业收入项名称缺失时用 i18n 占位，不输出 "nan"。"""
+        cache = MagicMock()
+        for getter in (
+            "get_fina_audit",
+            "get_dividend",
+            "get_pledge_stat",
+            "get_pledge_detail",
+            "get_share_float_upcoming",
+            "get_stk_holdertrade",
+            "get_top10_holders",
+            "get_stk_holdernumber",
+            "get_fina_forecast",
+            "get_express",
+        ):
+            setattr(cache, getter, AsyncMock(return_value=None))
+        cache.get_fina_mainbz = AsyncMock(return_value=None)
+        prefetched = {
+            "000001.SZ": {
+                "mainbz": pd.DataFrame({"bz_sales": [100.0, 50.0], "bz_item": [None, "零售"]}),
+            }
+        }
+        with patch("data.external.tushare_client.TushareClient") as mock_tc:
+            mock_tc.return_value.is_api_covered_by_tier.return_value = True
+            text, valid = await _build_auxiliary_data_text("000001.SZ", cache, prefetched)
+
+        assert valid is True
+        assert "nan" not in text.lower()
+        assert I18n.get("ai_unknown") in text
+        assert "零售" in text
+
+    @pytest.mark.asyncio
+    async def test_holdernumber_increase_renders_disperse(self):
+        """M17-F3：股东户数增幅 >5% 渲染「筹码分散」趋势（与下降/平稳分支对称）。"""
+        cache = MagicMock()
+        for getter in (
+            "get_fina_audit",
+            "get_fina_mainbz",
+            "get_dividend",
+            "get_pledge_stat",
+            "get_pledge_detail",
+            "get_share_float_upcoming",
+            "get_stk_holdertrade",
+            "get_top10_holders",
+            "get_fina_forecast",
+            "get_express",
+        ):
+            setattr(cache, getter, AsyncMock(return_value=None))
+        prefetched = {
+            "000001.SZ": {
+                "holdernumber": pd.DataFrame(
+                    {
+                        "ann_date": [datetime.date(2024, 3, 31)],
+                        "holder_num": [50000],
+                        "holder_num_ratio": [8.0],
+                    }
+                ),
+            }
+        }
+        with patch("data.external.tushare_client.TushareClient") as mock_tc:
+            mock_tc.return_value.is_api_covered_by_tier.return_value = True
+            text, valid = await _build_auxiliary_data_text("000001.SZ", cache, prefetched)
+
+        assert valid is True
+        assert I18n.get("ai_holder_disperse") in text
+        assert "+8.0%" in text
+
+    @pytest.mark.asyncio
+    async def test_prefetched_sw_industry_injected_when_tier_covers(self):
+        """R24：prefetch 的 as-of 申万行业名在档位覆盖 index_classify 时注入并注册标签。"""
+        cache = MagicMock()
+        for getter in (
+            "get_fina_audit",
+            "get_fina_mainbz",
+            "get_dividend",
+            "get_pledge_stat",
+            "get_pledge_detail",
+            "get_share_float_upcoming",
+            "get_stk_holdertrade",
+            "get_top10_holders",
+            "get_stk_holdernumber",
+            "get_fina_forecast",
+            "get_express",
+        ):
+            setattr(cache, getter, AsyncMock(return_value=None))
+        prefetched = {"000001.SZ": {"sw_industry": "银行"}}
+        labels: list[str] = []
+        with patch("data.external.tushare_client.TushareClient") as mock_tc:
+            mock_tc.return_value.is_api_covered_by_tier.side_effect = lambda api, tier=None: api == "index_classify"
+            text, valid = await _build_auxiliary_data_text("000001.SZ", cache, prefetched, labels_out=labels)
+
+        assert valid is True
+        assert f"{I18n.get('ai_label_sw_industry')}: 银行" in text
+        assert "ai_label_sw_industry" in labels
+
+    @pytest.mark.asyncio
+    async def test_holders_without_ann_date_are_skipped(self):
+        """M17-F2：十大股东仅有 end_date 列且全为 NaN 时无法定位最新期 → 跳过该段不崩溃。"""
+        cache = MagicMock()
+        for getter in (
+            "get_fina_audit",
+            "get_fina_mainbz",
+            "get_dividend",
+            "get_pledge_stat",
+            "get_pledge_detail",
+            "get_share_float_upcoming",
+            "get_stk_holdertrade",
+            "get_stk_holdernumber",
+            "get_fina_forecast",
+            "get_express",
+        ):
+            setattr(cache, getter, AsyncMock(return_value=None))
+        prefetched = {
+            "000001.SZ": {
+                "holders": pd.DataFrame({"end_date": [None], "holder_name": ["王五"], "hold_ratio": [30.0]}),
+            }
+        }
+        with patch("data.external.tushare_client.TushareClient") as mock_tc:
+            mock_tc.return_value.is_api_covered_by_tier.return_value = True
+            text, valid = await _build_auxiliary_data_text("000001.SZ", cache, prefetched)
+
+        assert valid is False
+        assert text == ""
