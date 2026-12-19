@@ -144,3 +144,30 @@ class TestGetStkHoldertradeBatch:
 
         with pytest.raises(asyncio.CancelledError):
             await dao.get_stk_holdertrade_batch(["000001.SZ"])
+
+
+class TestStkHoldertradeAsOfNormalization:
+    """sql_fn 对 YYYYMMDD 字符串与 datetime 输入的日期归一（回溯窗口上界）。"""
+
+    @pytest.mark.asyncio
+    async def test_sql_fn_accepts_yyyymmdd_string(self):
+        dao = _make_dao()
+        dao._batch_get_with_as_of_date = AsyncMock(return_value=pd.DataFrame())
+
+        await dao.get_stk_holdertrade_batch(["000001.SZ"], as_of_date="20240601", days=10)
+
+        sql_fn = dao._batch_get_with_as_of_date.call_args.args[0]
+        sql_template, params_fn = sql_fn("20240601")
+        assert "ann_date >= $3" in sql_template("$1", 1, 2)
+        assert params_fn(["000001.SZ"]) == [datetime.date(2024, 5, 22), datetime.date(2024, 6, 1)]
+
+    @pytest.mark.asyncio
+    async def test_sql_fn_accepts_datetime(self):
+        dao = _make_dao()
+        dao._batch_get_with_as_of_date = AsyncMock(return_value=pd.DataFrame())
+
+        await dao.get_stk_holdertrade_batch(["000001.SZ"], as_of_date=datetime.date(2024, 6, 1), days=10)
+
+        sql_fn = dao._batch_get_with_as_of_date.call_args.args[0]
+        _sql_template, params_fn = sql_fn(datetime.datetime(2024, 6, 15, 10, 30))
+        assert params_fn(["000001.SZ"]) == [datetime.date(2024, 6, 5), datetime.date(2024, 6, 15)]

@@ -190,3 +190,50 @@ class TestRecordSkippedPermission:
         strategy.context.cache.sync_dao.update_sync_status = AsyncMock(side_effect=EngineDisposedError("disposed"))
         with pytest.raises(EngineDisposedError):  # noqa: weak-assertion 异常传播契约仅需验证类型
             await strategy._record_skipped_permission("stock_name_history")
+
+
+class TestNameChangeCancelAndStatusRecording:
+    """取消二次检查、运行中取消标记与 skipped_permission 记录降级。"""
+
+    @pytest.mark.asyncio
+    async def test_cancelled_after_api_call_returns_early(self):
+        strategy = _make_strategy()
+        strategy.context.api.get_namechange = AsyncMock(return_value=_make_name_df())
+        strategy._check_cancelled = MagicMock(side_effect=[False, True])
+
+        result = await strategy._run_impl()
+
+        assert result.added == 0
+        strategy.dao.save_stock_name_history.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_cancel_flag_set_during_sync_marks_cancelled(self):
+        strategy = _make_strategy()
+
+        def _flag_then_continue(_result=None):
+            strategy._cancelled = True
+            return False
+
+        strategy.context.api.get_namechange = AsyncMock(return_value=_make_name_df())
+        strategy._check_cancelled = MagicMock(side_effect=_flag_then_continue)
+
+        result = await strategy._run_impl()
+
+        assert result.status == SyncStatus.CANCELLED.value
+
+    @pytest.mark.asyncio
+    async def test_record_skipped_permission_swallows_transient_error(self):
+        strategy = _make_strategy()
+        strategy.context.cache.sync_dao.update_sync_status = AsyncMock(side_effect=ValueError("boom"))
+
+        with patch("data.sync.name_change.classify_severity", return_value="transient"):
+            await strategy._record_skipped_permission("stock_name_history")
+
+    @pytest.mark.asyncio
+    async def test_record_skipped_permission_reraises_system_error(self):
+        strategy = _make_strategy()
+        strategy.context.cache.sync_dao.update_sync_status = AsyncMock(side_effect=ValueError("boom"))
+
+        with patch("data.sync.name_change.classify_severity", return_value="system"):
+            with pytest.raises(ValueError):
+                await strategy._record_skipped_permission("stock_name_history")

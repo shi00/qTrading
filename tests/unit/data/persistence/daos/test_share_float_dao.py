@@ -151,3 +151,38 @@ class TestGetShareFloatUpcomingBatch:
 
         with pytest.raises(asyncio.CancelledError):
             await dao.get_share_float_upcoming_batch(["000001.SZ"])
+
+
+class TestShareFloatAsOfNormalization:
+    """sql_fn 对 YYYYMMDD 字符串与 datetime 输入的日期归一（PIT 起点/上界同源）。"""
+
+    @pytest.mark.asyncio
+    async def test_sql_fn_accepts_yyyymmdd_string(self):
+        dao = _make_dao()
+        dao._batch_get_with_as_of_date = AsyncMock(return_value=pd.DataFrame())
+
+        await dao.get_share_float_upcoming_batch(["000001.SZ"], as_of_date="20240601", days=30)
+
+        sql_fn = dao._batch_get_with_as_of_date.call_args.args[0]
+        sql_template, params_fn = sql_fn("20240601")
+        assert "float_date >= $3" in sql_template("$1", 1, 2)
+        assert params_fn(["000001.SZ"]) == [
+            datetime.date(2024, 6, 1),
+            datetime.date(2024, 7, 1),
+            datetime.date(2024, 6, 1),
+        ]
+
+    @pytest.mark.asyncio
+    async def test_sql_fn_accepts_datetime(self):
+        dao = _make_dao()
+        dao._batch_get_with_as_of_date = AsyncMock(return_value=pd.DataFrame())
+
+        await dao.get_share_float_upcoming_batch(["000001.SZ"], as_of_date=datetime.date(2024, 6, 1), days=30)
+
+        sql_fn = dao._batch_get_with_as_of_date.call_args.args[0]
+        _sql_template, params_fn = sql_fn(datetime.datetime(2024, 6, 15, 10, 30))
+        assert params_fn(["000001.SZ"]) == [
+            datetime.date(2024, 6, 15),
+            datetime.date(2024, 7, 15),
+            datetime.date(2024, 6, 15),
+        ]
