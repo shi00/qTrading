@@ -271,8 +271,10 @@ class TestCloseInPoolFailurePaths:
         task = asyncio.create_task(_close_in_pool(_runner, MagicMock()))
         await started.wait()
         task.cancel()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as exc:
             await task
+        assert isinstance(exc.value, asyncio.CancelledError)
+        assert task.cancelled() is True
 
         release.set()
         await asyncio.sleep(0.05)  # 让后台还池任务完成，触发 _consume_result 的告警分支

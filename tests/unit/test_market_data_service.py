@@ -1529,3 +1529,146 @@ class TestMarketDataServiceListenerDispatch:
 
         with pytest.raises(asyncio.CancelledError):
             await svc._notify_listeners()
+
+
+class TestMarketDataServiceLifecycleAndDegradation:
+    """R2/R21：退出清理、重复初始化、轮询取消传播与分项降级。"""
+
+    @patch("data.domain_services.market_data_service.TushareClient")
+    @patch("data.domain_services.market_data_service.CacheManager")
+    @patch("data.domain_services.market_data_service.TradeCalendarService")
+    def test_init_second_call_is_idempotent(self, mock_tc, mock_cache, mock_api):
+        svc = MarketDataService()
+        svc.ip_marker = "keep"  # type: ignore[attr-defined]
+        svc.__init__()
+
+        assert svc.ip_marker == "keep"  # type: ignore[attr-defined]
+        assert svc._initialized is True
+
+    @patch("data.domain_services.market_data_service.TushareClient")
+    @patch("data.domain_services.market_data_service.CacheManager")
+    @patch("data.domain_services.market_data_service.TradeCalendarService")
+    def test_atexit_cleanup_cancels_pending_tasks(self, mock_tc, mock_cache, mock_api):
+        svc = MarketDataService()
+        cancelled: list[str] = []
+
+        async def _scenario() -> None:
+            async def _never() -> None:
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    cancelled.append("cancelled")
+                    raise
+
+            svc._task = asyncio.create_task(_never())
+            svc._background_tasks = {asyncio.create_task(_never())}
+            await asyncio.sleep(0)  # 让两个任务进入 try 块，确保收到取消时能记录
+            MarketDataService._atexit_cleanup()
+            with contextlib.suppress(asyncio.CancelledError):
+                await svc._task
+            for task in svc._background_tasks:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            assert svc._task.cancelled() is True
+            assert all(task.cancelled() for task in svc._background_tasks)
+
+        asyncio.run(_scenario())
+        assert cancelled == ["cancelled", "cancelled"]
+
+    def test_atexit_cleanup_without_instance_is_noop(self):
+        MarketDataService._instance = None
+
+        MarketDataService._atexit_cleanup()
+
+    @pytest.mark.asyncio
+    @patch("data.domain_services.market_data_service.TushareClient")
+    @patch("data.domain_services.market_data_service.CacheManager")
+    @patch("data.domain_services.market_data_service.TradeCalendarService")
+    async def test_poll_loop_cancellation_propagates(self, mock_tc, mock_cache, mock_api):
+        svc = MarketDataService()
+        svc._running = True
+        svc._safe_fetch = AsyncMock()
+        svc.api = MagicMock()
+        svc.api.is_token_invalid = False
+
+        with patch(
+            "data.domain_services.market_data_service.ConfigHandler.get_market_data_poll_interval", return_value=3600
+        ):
+            task = asyncio.create_task(svc._poll_loop())
+            await asyncio.sleep(0)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError) as exc:
+                await task
+            assert isinstance(exc.value, asyncio.CancelledError)
+            assert task.cancelled() is True
+
+    @pytest.mark.asyncio
+    @patch("data.domain_services.market_data_service.TushareClient")
+    @patch("data.domain_services.market_data_service.CacheManager")
+    @patch("data.domain_services.market_data_service.TradeCalendarService")
+    async def test_safe_fetch_cancellation_propagates(self, mock_tc, mock_cache, mock_api):
+        svc = MarketDataService()
+        svc._running = True
+        svc._fetch_market_data = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await svc._safe_fetch()
+        assert isinstance(exc.value, asyncio.CancelledError)
+        assert svc._fetch_market_data.await_count == 1
+
+    @pytest.mark.asyncio
+    @patch("data.domain_services.market_data_service.NewsFetcher")
+    @patch("data.domain_services.market_data_service.TushareClient")
+    @patch("data.domain_services.market_data_service.CacheManager")
+    @patch("data.domain_services.market_data_service.TradeCalendarService")
+    async def test_hsgt_failure_falls_back_with_date_prev(self, mock_tc_cls, mock_cm_cls, mock_api_cls, mock_news):
+        """北向取数失败：日志记录 + 回退前日（date 直接返回时走 isinstance 分支）。"""
+        import datetime
+
+        svc = MarketDataService()
+        svc.cache = MagicMock()
+        svc.api = mock_api_cls.return_value
+
+        today = datetime.date(2026, 6, 15)
+        yesterday = datetime.date(2026, 6, 14)
+        mock_cal = MagicMock()
+        mock_cal.get_latest_trade_date = AsyncMock(return_value=today)
+        # 同步返回 date（非 coroutine）→ 走 isinstance(datetime.date) 分支
+        mock_cal.get_prev_trade_date = MagicMock(return_value=yesterday)
+        svc.trade_calendar = mock_cal
+
+        svc._get_indices_batch = AsyncMock(
+            return_value=[{"name": "SH", "value": "3000.00", "change": "+1.00%", "color": "red"}]
+        )
+        svc._get_hsgt = AsyncMock(side_effect=RuntimeError("hsgt down"))
+        mock_news.get_hot_concepts = AsyncMock(return_value=[])
+
+        with patch("data.domain_services.market_data_service.logger") as mock_logger:
+            await svc._fetch_market_data()
+
+        cached = svc.get_cached_data()
+        assert cached is not None
+        assert cached["hsgt_date"] is None
+        assert cached["stale"] is False
+        messages = [str(call.args[0]) for call in mock_logger.warning.call_args_list]
+        assert any("HSGT fetch failed" in message for message in messages)
+
+
+class TestHsgtHasValue:
+    """R21：北向净额有效性判定（非 dict / bool / NaN / Inf 均视为无数据）。"""
+
+    def test_valid_number(self):
+        from data.domain_services.market_data_service import _hsgt_has_value
+
+        assert _hsgt_has_value({"north_money": 0.0}) is True
+        assert _hsgt_has_value({"north_money": 12.5}) is True
+
+    def test_non_dict_or_invalid(self):
+        from data.domain_services.market_data_service import _hsgt_has_value
+
+        assert _hsgt_has_value(None) is False
+        assert _hsgt_has_value([1, 2]) is False
+        assert _hsgt_has_value({"north_money": True}) is False
+        assert _hsgt_has_value({"north_money": float("nan")}) is False
+        assert _hsgt_has_value({"north_money": float("inf")}) is False
+        assert _hsgt_has_value({}) is False

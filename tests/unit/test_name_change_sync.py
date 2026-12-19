@@ -235,5 +235,5 @@ class TestNameChangeCancelAndStatusRecording:
         strategy.context.cache.sync_dao.update_sync_status = AsyncMock(side_effect=ValueError("boom"))
 
         with patch("data.sync.name_change.classify_severity", return_value="system"):
-            with pytest.raises(ValueError):
+            with pytest.raises(ValueError, match="boom"):
                 await strategy._record_skipped_permission("stock_name_history")

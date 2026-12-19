@@ -26,7 +26,7 @@ class TestExternalPackageLazyAttrs:
 
     def test_unknown_attribute_raises_attribute_error(self) -> None:
         with pytest.raises(AttributeError, match="has no attribute 'NotARealClient'"):
-            external_pkg.NotARealClient
+            _ = external_pkg.NotARealClient
 
 
 class TestPersistencePackageLazyAttrs:
@@ -66,4 +66,4 @@ class TestPersistencePackageLazyAttrs:
 
     def test_unknown_attribute_raises_attribute_error(self) -> None:
         with pytest.raises(AttributeError, match="has no attribute 'NotARealSubpackage'"):
-            persistence_pkg.NotARealSubpackage
+            _ = persistence_pkg.NotARealSubpackage
