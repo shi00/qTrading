@@ -856,3 +856,163 @@ class TestMcpToolEvidence:
         text = await _make_tool_fn(runtime, "search")(self._ctx(), query="x")
 
         assert json.loads(text)["evidence_id"] == "mcp:svc-1:search:op-3"
+
+
+def _completed_outcome() -> ToolCallOutcome:
+    return ToolCallOutcome(ToolCallState.COMPLETED, {"result": "ok"}, "op")
+
+
+class TestToolRuntimeGuardBranches:
+    """交接防伪造 / 参数非法 / 未知工具与纯判定函数：fail-closed 且零外发。"""
+
+    async def test_execute_approved_rejects_operation_mismatch(self) -> None:
+        runtime = _runtime(_Dispatcher(_completed_outcome()), _Dao())
+
+        outcome = await runtime.execute_approved(
+            tool_name="search",
+            arguments={"query": "x"},
+            tool_call_id="call-1",
+            operation_id="op-other",
+            boundary_digest=_BOUNDARY_DIGEST,
+        )
+
+        assert outcome.state is ToolCallState.FAILED
+        assert outcome.result == {"state": "denied", "reason": AgentErrorCode.INPUT_INVALID.value}
+
+    async def test_execute_approved_rejects_invalid_arguments(self) -> None:
+        runtime = _runtime(_Dispatcher(_completed_outcome()), _Dao())
+        operation_id = _operation_id(_SCOPE, "call-1")
+
+        outcome = await runtime.execute_approved(
+            tool_name="search",
+            arguments={"query": object()},
+            tool_call_id="call-1",
+            operation_id=operation_id,
+            boundary_digest=_BOUNDARY_DIGEST,
+        )
+
+        assert outcome.state is ToolCallState.FAILED
+        assert outcome.result == {"state": "failed", "error": "invalid_arguments"}
+
+    async def test_execute_approved_rejects_unknown_tool(self) -> None:
+        runtime = _runtime(_Dispatcher(_completed_outcome()), _Dao())
+        operation_id = _operation_id(_SCOPE, "call-1")
+
+        outcome = await runtime.execute_approved(
+            tool_name="unknown-tool",
+            arguments={"query": "x"},
+            tool_call_id="call-1",
+            operation_id=operation_id,
+            boundary_digest=_BOUNDARY_DIGEST,
+        )
+
+        assert outcome.state is ToolCallState.FAILED
+        assert outcome.result == {"state": "denied", "reason": AgentErrorCode.INPUT_INVALID.value}
+
+    async def test_handler_without_approvals_is_not_taken_over(self) -> None:
+        runtime = _runtime(_Dispatcher(_completed_outcome()), _Dao())
+        from types import SimpleNamespace
+
+        assert (
+            await runtime.handle_deferred_tool_calls(None, SimpleNamespace(calls=(), approvals=(), validated_args={}))
+            is None
+        )  # type: ignore[arg-type]
+        assert (
+            await runtime.handle_deferred_tool_calls(
+                None, SimpleNamespace(calls=(object(),), approvals=(), validated_args={})
+            )
+            is None
+        )  # type: ignore[arg-type]
+
+    def test_parse_wire_moment_rejects_malformed(self) -> None:
+        from services.agent_service.tool_runtime import _parse_wire_moment
+
+        assert _parse_wire_moment(None) is None
+        assert _parse_wire_moment("not-a-moment") is None
+
+    def test_operation_started_detects_any_outbound_state(self) -> None:
+        from services.agent_service.tool_runtime import _operation_started
+        from types import SimpleNamespace
+
+        assert (
+            _operation_started(SimpleNamespace(operation_phase="prepared", effect_state=None, io_state=None)) is False
+        )
+        assert _operation_started(SimpleNamespace(operation_phase="called", effect_state=None, io_state=None)) is True
+        assert (
+            _operation_started(SimpleNamespace(operation_phase=None, effect_state="dispatched", io_state=None)) is True
+        )
+        assert _operation_started(SimpleNamespace(operation_phase=None, effect_state=None, io_state="started")) is True
+
+    def test_revocation_reason_distinguishes_user_rejection(self) -> None:
+        from services.agent_service.tool_runtime import PERMISSION_REJECTED, PERMISSION_REVOKED, _revocation_reason
+        from types import SimpleNamespace
+
+        assert _revocation_reason(SimpleNamespace(approval=False)) == PERMISSION_REJECTED
+        assert _revocation_reason(SimpleNamespace(approval=None)) == PERMISSION_REVOKED
+
+    def test_canonical_text_rejects_non_json_payload(self) -> None:
+        from services.agent_service.tool_runtime import _canonical_text
+
+        with pytest.raises(AgentServiceError, match="canonical json"):
+            _canonical_text({"bad": object()})
+
+
+class TestToolRuntimePureTextHelpers:
+    """答复解析 / 结果文本 / 证据封装：形态不明一律 fail-closed，不伪装成功。"""
+
+    def test_approval_answer_rejects_malformed_payloads(self) -> None:
+        from services.agent_service.tool_runtime import _approval_answer
+
+        assert _approval_answer(["not", "mapping"]) == (False, AgentErrorCode.INPUT_INVALID.value)
+        assert _approval_answer({}) == (False, AgentErrorCode.INPUT_INVALID.value)
+        assert _approval_answer({"approve": "yes"}) == (False, AgentErrorCode.INPUT_INVALID.value)
+
+    def test_approval_answer_distinguishes_approval_and_reasons(self) -> None:
+        from services.agent_service.tool_runtime import PERMISSION_REJECTED, PERMISSION_REVOKED, _approval_answer
+
+        assert _approval_answer({"approve": True}) == (True, "")
+        assert _approval_answer({"approve": False, "reason": PERMISSION_REVOKED}) == (False, PERMISSION_REVOKED)
+        # 未知原因串不得透传：归一为用户拒绝
+        assert _approval_answer({"approve": False, "reason": "weird"}) == (False, PERMISSION_REJECTED)
+
+    def test_result_text_marks_unknown_and_failed_explicitly(self) -> None:
+        from services.agent_service.tool_runtime import _tool_result_text
+
+        unknown = json.loads(_tool_result_text(ToolCallOutcome(ToolCallState.UNKNOWN, None, "op-1")))
+        assert unknown == {"state": "unknown", "operation_id": "op-1"}
+
+        failed = json.loads(_tool_result_text(ToolCallOutcome(ToolCallState.FAILED, {"reason": "x"}, "op-2")))
+        assert failed == {"state": "failed", "operation_id": "op-2", "reason": "x"}
+
+        failed_empty = json.loads(_tool_result_text(ToolCallOutcome(ToolCallState.FAILED, None, "op-3")))
+        assert failed_empty == {"state": "failed", "operation_id": "op-3"}
+
+        completed_none = json.loads(_tool_result_text(ToolCallOutcome(ToolCallState.COMPLETED, None, "op-4")))
+        assert completed_none == {"state": "completed"}
+
+        completed = json.loads(_tool_result_text(ToolCallOutcome(ToolCallState.COMPLETED, {"rows": 1}, "op-5")))
+        assert completed == {"rows": 1}
+
+    def test_evidence_wrapped_text_merges_or_wraps(self) -> None:
+        from services.agent_service.tool_runtime import _evidence_wrapped_text
+
+        merged = json.loads(_evidence_wrapped_text("ev-1", {"rows": 1}))
+        assert merged == {"evidence_id": "ev-1", "rows": 1}
+
+        wrapped_mapping = json.loads(_evidence_wrapped_text("ev-2", {"evidence_id": "other"}))
+        assert wrapped_mapping == {"evidence_id": "ev-2", "result": {"evidence_id": "other"}}
+
+        wrapped_list = json.loads(_evidence_wrapped_text("ev-3", [1, 2]))
+        assert wrapped_list == {"evidence_id": "ev-3", "result": [1, 2]}
+
+    async def test_tool_fn_without_call_metadata_fails_closed(self) -> None:
+        from types import SimpleNamespace
+
+        from services.agent_service.tool_runtime import _make_tool_fn
+
+        runtime = _runtime(_Dispatcher(_completed_outcome()), _Dao())
+        tool_fn = _make_tool_fn(runtime, "search")
+
+        text = await tool_fn(SimpleNamespace(tool_call_metadata=None), query="x")
+
+        assert json.loads(text) == {"state": "failed", "error": "missing_call_metadata"}

@@ -247,11 +247,13 @@ class _Dao:
         winner: Any = None,
         source_items: tuple[DataConsentSourceItem, ...] = (),
         conflict: bool = False,
+        save_error: Exception | None = None,
     ) -> None:
         self.authority = authority
         self.winner = winner
         self.source_items = source_items
         self.conflict = conflict
+        self.save_error = save_error
         self.saved: list[DataConsentCommand] = []
         self.source_refs: tuple[Any, ...] | None = None
         self.authority_reads = 0
@@ -273,6 +275,8 @@ class _Dao:
         return self.source_items
 
     async def save_data_consent_decision(self, command: DataConsentCommand) -> DataConsentBinding:
+        if self.save_error is not None:
+            raise self.save_error
         if self.conflict:
             raise AgentServiceError(AgentErrorCode.INPUT_CONFLICT, "concurrent create", command.consent_id)
         self.saved.append(command)
@@ -478,6 +482,54 @@ class TestEnsurePendingDataConsent:
             )
         assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
 
+    async def test_route_without_candidates_fails_closed(self) -> None:
+        snapshot = dataclasses.replace(_snapshot(), routes=({"scenario_id": _SCENARIO},))
+        dao = _Dao()
+
+        with pytest.raises(ValueError) as excinfo:
+            await ensure_pending_data_consent(
+                _context(), snapshot=snapshot, dao=dao, scenario_id=_SCENARIO, connection_facts=_facts, now=_NOW
+            )
+        assert "primary candidate" in str(excinfo.value)
+        assert dao.saved == []
+
+    async def test_advisor_must_differ_from_primary(self) -> None:
+        """会诊连接与主连接相同不构成「第二个模型」：零决定、零外发。"""
+
+        async def _same_facts(user_scope: str, snapshot: ExecutionSnapshot, candidate: Any) -> ConnectionFacts | None:
+            return ConnectionFacts(
+                connection_id="conn-local",
+                connection_revision=1,
+                security_revision=4,
+                credential_version=None,
+                target_fingerprint="fp-local",
+                purpose="agent_research",
+                adapter_kind="gguf_chat",
+            )
+
+        dao = _Dao()
+
+        with pytest.raises(ValueError) as excinfo:
+            await ensure_pending_data_consent(
+                _context(),
+                snapshot=_snapshot(advisor=True),
+                dao=dao,
+                scenario_id=_SCENARIO,
+                connection_facts=_same_facts,
+                now=_NOW,
+            )
+        assert "must differ" in str(excinfo.value)
+        assert dao.saved == []
+
+    async def test_non_conflict_save_failure_propagates(self) -> None:
+        dao = _Dao(save_error=AgentServiceError(AgentErrorCode.PERSISTENCE_UNAVAILABLE, "db down", "x"))
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await ensure_pending_data_consent(
+                _context(), snapshot=_snapshot(), dao=dao, scenario_id=_SCENARIO, connection_facts=_facts, now=_NOW
+            )
+        assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
 
 class TestIsDataConsentUsable:
     def test_pending_without_expiry_is_actionable(self) -> None:
@@ -662,6 +714,163 @@ class TestConsentCoversDispatch:
             is False
         )
 
+    def test_unknown_scenario_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        assert (
+            consent_covers_dispatch(binding, snapshot=_snapshot(), source_refs=(), scenario_id="other_scenario")
+            is False
+        )
+        assert (
+            consent_payload_covers_dispatch(
+                self._payload(binding), snapshot=_snapshot(), source_refs=(), scenario_id="other_scenario"
+            )
+            is False
+        )
+
+    def test_route_without_candidates_is_not_covered(self) -> None:
+        """路由在但无候选：无法证明主连接，仍视为无许可。"""
+
+        binding = _binding(state=DataConsentState.APPROVED)
+        snapshot = dataclasses.replace(_snapshot(), routes=({"scenario_id": _SCENARIO},))
+
+        assert consent_covers_dispatch(binding, snapshot=snapshot, source_refs=(), scenario_id=_SCENARIO) is False
+        assert (
+            consent_payload_covers_dispatch(
+                self._payload(binding), snapshot=snapshot, source_refs=(), scenario_id=_SCENARIO
+            )
+            is False
+        )
+
+    def test_connection_authorization_drift_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        drifted = dataclasses.replace(
+            binding,
+            connection_authorization_ref=dataclasses.replace(
+                binding.connection_authorization_ref, connection_id="conn-other"
+            ),
+        )
+
+        assert consent_covers_dispatch(drifted, snapshot=_snapshot(), source_refs=(), scenario_id=_SCENARIO) is False
+
+    def test_purpose_drift_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        assert (
+            consent_covers_dispatch(
+                dataclasses.replace(binding, purpose="other_purpose"),
+                snapshot=_snapshot(),
+                source_refs=(),
+                scenario_id=_SCENARIO,
+            )
+            is False
+        )
+        payload = self._payload(binding)
+        payload["purpose"] = "other_purpose"
+        assert (
+            consent_payload_covers_dispatch(payload, snapshot=_snapshot(), source_refs=(), scenario_id=_SCENARIO)
+            is False
+        )
+
+    def test_scope_version_drift_in_binding_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        assert (
+            consent_covers_dispatch(
+                dataclasses.replace(binding, scope_version=2),
+                snapshot=_snapshot(),
+                source_refs=(),
+                scenario_id=_SCENARIO,
+            )
+            is False
+        )
+
+    def test_target_fingerprint_drift_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        assert (
+            consent_covers_dispatch(
+                dataclasses.replace(binding, target_fingerprint="fp-other"),
+                snapshot=_snapshot(),
+                source_refs=(),
+                scenario_id=_SCENARIO,
+            )
+            is False
+        )
+        payload = self._payload(binding)
+        payload["target_fingerprint"] = "fp-other"
+        assert (
+            consent_payload_covers_dispatch(payload, snapshot=_snapshot(), source_refs=(), scenario_id=_SCENARIO)
+            is False
+        )
+
+    def test_frozen_connection_revision_drift_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        assert (
+            consent_covers_dispatch(
+                dataclasses.replace(binding, connection_revision=2),
+                snapshot=_snapshot(),
+                source_refs=(),
+                scenario_id=_SCENARIO,
+            )
+            is False
+        )
+        payload = self._payload(binding)
+        payload["connection_revision"] = 2
+        assert (
+            consent_payload_covers_dispatch(payload, snapshot=_snapshot(), source_refs=(), scenario_id=_SCENARIO)
+            is False
+        )
+
+    def test_frozen_credential_drift_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        assert (
+            consent_covers_dispatch(
+                dataclasses.replace(binding, credential_version="cred-v1"),
+                snapshot=_snapshot(),
+                source_refs=(),
+                scenario_id=_SCENARIO,
+            )
+            is False
+        )
+        payload = self._payload(binding)
+        payload["credential_version"] = "cred-v1"
+        assert (
+            consent_payload_covers_dispatch(payload, snapshot=_snapshot(), source_refs=(), scenario_id=_SCENARIO)
+            is False
+        )
+
+    def test_payload_with_non_tuple_selections_is_not_covered(self) -> None:
+        binding = _binding(state=DataConsentState.APPROVED)
+        payload = self._payload(binding)
+        payload["source_selections"] = list(binding.source_selections)
+
+        assert (
+            consent_payload_covers_dispatch(payload, snapshot=_snapshot(), source_refs=(), scenario_id=_SCENARIO)
+            is False
+        )
+
+    def test_matching_source_selection_covers_dispatch(self) -> None:
+        """资料集合逐项一致才复用批准（正向用例，避免只有拒绝路径）。"""
+
+        item = _source_item()
+        selections = (item,)
+        binding = dataclasses.replace(
+            _binding(state=DataConsentState.APPROVED),
+            source_selections=selections,
+            source_scope_digest=data_consent_source_scope_digest(selections),
+        )
+        ref = SourceVersionRef(
+            source_kind=SourceKind.ATTACHMENT,
+            source_id=item.source_id,
+            source_version=item.source_version,
+            source_digest=item.source_digest,
+        )
+
+        assert consent_covers_dispatch(binding, snapshot=_snapshot(), source_refs=(ref,), scenario_id=_SCENARIO) is True
+        assert (
+            consent_payload_covers_dispatch(
+                self._payload(binding), snapshot=_snapshot(), source_refs=(ref,), scenario_id=_SCENARIO
+            )
+            is True
+        )
+
 
 class TestResolveConnectionFacts:
     async def test_egress_connection_uses_normalized_target(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -725,6 +934,70 @@ class TestResolveConnectionFacts:
         _patch_snapshot(monkeypatch, _MmSnapshot(connections=(_egress_connection(),)))
         candidate = {"connection_id": "conn-local", "target_fingerprint": "other", "purpose": "agent_research"}
         assert await resolve_connection_facts("user-1", _frozen_snapshot(), candidate) is None
+
+    async def test_frozen_adapter_drift_is_unprovable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """派发冻结的 adapter_kind 与新鲜配置不一致：换 adapter 视为另一连接。"""
+
+        _patch_snapshot(monkeypatch, _MmSnapshot(connections=(_egress_connection(),)))
+        frozen = _frozen_snapshot(
+            connection={
+                "connection_id": "conn-local",
+                "connection_revision": 1,
+                "credential_version": None,
+                "adapter_kind": "gguf_chat",
+            }
+        )
+
+        assert await resolve_connection_facts("user-1", frozen, _candidate()) is None
+
+    async def test_local_target_fingerprint_drift_is_unprovable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """M21：设备内目标由 owner 按冻结连接重算，不自报字符串。"""
+
+        connection = _egress_connection(adapter_kind="gguf_chat", api_base=None)
+        _patch_snapshot(monkeypatch, _MmSnapshot(connections=(connection,)))
+        candidate = {"connection_id": "conn-local", "target_fingerprint": "other", "purpose": "agent_research"}
+        frozen = _frozen_snapshot(connection={**connection, "connection_revision": 1})
+
+        assert await resolve_connection_facts("user-1", frozen, candidate) is None
+
+    async def test_missing_candidate_connection_id_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """连接事实残缺不是「不适用」：显式拒绝而不是返回半套事实。"""
+
+        _patch_snapshot(monkeypatch, _MmSnapshot(connections=(_egress_connection(),)))
+
+        with pytest.raises(ValueError, match="connection_id"):
+            await resolve_connection_facts("user-1", _frozen_snapshot(), {"purpose": "agent_research"})
+
+    async def test_non_positive_connection_revision_is_rejected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _patch_snapshot(monkeypatch, _MmSnapshot(connections=(_egress_connection(connection_revision=0),)))
+
+        with pytest.raises(ValueError, match="connection_revision"):
+            await resolve_connection_facts("user-1", _frozen_snapshot(), _candidate())
+
+
+class TestMalformedWireMoment:
+    def test_malformed_expiry_is_not_usable(self) -> None:
+        """期限字符串不可解析 → 视为无期限证据，批准不可用。"""
+
+        binding = _binding(state=DataConsentState.APPROVED, expires_at="not-a-moment")
+
+        assert is_data_consent_usable(binding, _NOW) is False
+
+
+class TestAdvisorEvidenceFallback:
+    def test_advisor_candidate_fallback_and_miss(self) -> None:
+        route = {"candidates": (), "advisor_candidate": {"connection_id": "conn-advisor"}}
+
+        assert dc._advisor_evidence(route, "conn-advisor") == {"connection_id": "conn-advisor"}
+        assert dc._advisor_evidence({"candidates": ()}, "conn-advisor") is None
+
+
+def test_new_config_service_is_the_real_service() -> None:
+    """生产构造点直接实例化 ModelConfigurationService（非替身）。"""
+
+    from services.model_configuration_service import ModelConfigurationService
+
+    assert isinstance(dc._new_config_service(), ModelConfigurationService)
 
     async def test_unknown_connection_in_frozen_snapshot_is_unprovable(self, monkeypatch: pytest.MonkeyPatch) -> None:
         _patch_snapshot(monkeypatch, _MmSnapshot(connections=(_egress_connection(),)))

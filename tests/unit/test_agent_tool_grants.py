@@ -40,12 +40,23 @@ def _scope(**overrides: object) -> OperationGrantScope:
 
 
 class _Dao:
-    def __init__(self, scope: OperationGrantScope | None = None, *, claim_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        scope: OperationGrantScope | None = None,
+        *,
+        claim_error: Exception | None = None,
+        read_error: Exception | None = None,
+        claimed_state: ToolGrantState = ToolGrantState.CLAIMED,
+    ) -> None:
         self.scope = scope
         self.claim_error = claim_error
+        self.read_error = read_error
+        self.claimed_state = claimed_state
         self.claim_requests: list[GrantRevisionRequest] = []
 
     async def read_operation_grant_scope(self, *, operation_id: str) -> OperationGrantScope | None:
+        if self.read_error is not None:
+            raise self.read_error
         return self.scope
 
     async def claim_tool_dispatch(self, request: GrantRevisionRequest) -> ToolGrantFact:
@@ -56,16 +67,21 @@ class _Dao:
             decision_id=request.decision_id,
             grant_id="grant-1",
             grant_revision=request.expected_grant_revision + 1,
-            grant_state=ToolGrantState.CLAIMED,
+            grant_state=self.claimed_state,
         )
 
 
 async def _claim(
-    dao: _Dao, *, arguments_digest: str = "a" * 64, boundary_digest: str = "e" * 64
+    dao: _Dao,
+    *,
+    arguments_digest: str = "a" * 64,
+    boundary_digest: str = "e" * 64,
+    identity: MCPServiceIdentity = _IDENTITY,
+    tool_name: str = "search",
 ) -> ToolDispatchVerdict:
     return await DaoToolGrantPort(dao).claim(
-        identity=_IDENTITY,
-        tool_name="search",
+        identity=identity,
+        tool_name=tool_name,
         operation_id="op-1",
         schema_digest="b" * 64,
         arguments_digest=arguments_digest,
@@ -158,3 +174,50 @@ class TestDaoToolGrantPort:
         with pytest.raises(asyncio.CancelledError) as exc:
             await _claim(dao)
         assert type(exc.value) is asyncio.CancelledError
+
+    @pytest.mark.parametrize(
+        "invalid",
+        [
+            {"identity": MCPServiceIdentity(service_id="", config_version=1)},
+            {"identity": MCPServiceIdentity(service_id="svc-1", config_version=0)},
+            {"tool_name": ""},
+        ],
+    )
+    async def test_incomplete_dispatch_identity_revokes_without_lookup(self, invalid: dict[str, object]) -> None:
+        """身份/工具名残缺时零查询零派发：不把「无法证明」当成「已授权」。"""
+
+        dao = _Dao(_scope())
+        assert await _claim(dao, **invalid) is ToolDispatchVerdict.REVOKED  # type: ignore[arg-type]  # [reason: 参数化用例按字段覆盖 claim 关键字，取值已在用例内约束]
+        assert dao.claim_requests == []
+
+    async def test_scope_read_service_error_collapses_to_revoked(self) -> None:
+        dao = _Dao(_scope(), read_error=AgentServiceError(AgentErrorCode.REVISION_CONFLICT, "lost", "u1/op-1"))
+        assert await _claim(dao) is ToolDispatchVerdict.REVOKED
+        assert dao.claim_requests == []
+
+    async def test_scope_read_disposed_engine_propagates(self) -> None:
+        dao = _Dao(_scope(), read_error=EngineDisposedError("disposed"))
+        with pytest.raises(EngineDisposedError, match="disposed"):
+            await _claim(dao)
+
+    async def test_scope_read_cancellation_propagates(self) -> None:
+        dao = _Dao(_scope(), read_error=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await _claim(dao)
+        assert isinstance(exc.value, asyncio.CancelledError)
+        assert dao.claim_requests == []
+
+    @pytest.mark.parametrize(
+        "code",
+        [AgentErrorCode.POLICY_DENIED, AgentErrorCode.INPUT_INVALID, AgentErrorCode.SOURCE_DISABLED],
+    )
+    async def test_revoking_claim_errors_collapse_to_revoked(self, code: AgentErrorCode) -> None:
+        dao = _Dao(_scope(), claim_error=AgentServiceError(code, "denied", "u1/dec-1"))
+        assert await _claim(dao) is ToolDispatchVerdict.REVOKED
+
+    async def test_claim_fact_not_claimed_state_is_revoked(self) -> None:
+        """DAO 返回非 CLAIMED（如仍为 GRANTED）不得被当作派发成功。"""
+
+        dao = _Dao(_scope(), claimed_state=ToolGrantState.GRANTED)
+        assert await _claim(dao) is ToolDispatchVerdict.REVOKED
+        assert len(dao.claim_requests) == 1

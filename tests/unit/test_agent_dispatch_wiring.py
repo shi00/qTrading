@@ -43,9 +43,11 @@ from core.model_management_types import ChatTurnOutcome, ChatTurnResponse, Execu
 from services.agent_service.dispatch import (
     BINDING_IDENTITY_MISMATCH,
     BINDING_IDENTITY_UNAVAILABLE,
+    CAPABILITY_POLICY_UNAVAILABLE,
     DISPATCH_CLOSED,
     MODE_RESEARCH_DISABLED,
     NOT_COMMITTED,
+    PLAN_ADMISSION_UNCONFIGURED,
     PLAN_UNAVAILABLE,
     ResearchDispatcher,
     ResearchWorkflowResult,
@@ -897,3 +899,197 @@ def test_unavailable_leaf_agent_reports_failed_without_faking_success() -> None:
     assert outcome.state == "failed"
     assert outcome.error_code == LEAF_AGENT_UNAVAILABLE
     assert outcome.artifact_ref is None
+
+
+# --- 端口缺失/异常分支（fail-closed，不伪造已派发） ---------------------------
+
+
+async def _default_binding(user_scope: str, execution_id: str) -> ParentBindIdentity:
+    return ParentBindIdentity(
+        user_scope=user_scope,
+        session_id="s1",
+        workflow_code_version="1.0.0",
+        run_epoch=1,
+        expected_input_revision=1,
+    )
+
+
+def test_dispatch_without_plan_provider_is_plan_unavailable() -> None:
+    """计划来源端口未接线 → plan 不可得，零派发（不猜测/不空跑）。"""
+    submit = _RecordingSubmitter()
+    dispatcher = ResearchDispatcher(
+        gate=_FakeGate(closed=False),
+        submit=submit,
+        plan_provider=None,
+        role_capabilities=_ROLE_CAPABILITIES,
+        binding_identity_provider=_default_binding,
+    )
+
+    outcome = asyncio.run(dispatcher.dispatch(_receipt(), user_scope=_USER_SCOPE))
+
+    assert outcome.submitted is False
+    assert outcome.reason_code == PLAN_UNAVAILABLE
+    assert submit.calls == []
+
+
+def test_plan_provider_cancellation_propagates() -> None:
+    """R2：计划来源被取消必须上抛，不吞成 plan_unavailable。"""
+
+    async def _cancel(user_scope: str, execution_id: str) -> PlanSpecProposal:
+        raise asyncio.CancelledError()
+
+    submit = _RecordingSubmitter()
+    dispatcher = _dispatcher(gate=_FakeGate(closed=False), submit=submit, plan_provider=_cancel)
+
+    with pytest.raises(asyncio.CancelledError) as exc:
+        asyncio.run(dispatcher.dispatch(_receipt(), user_scope=_USER_SCOPE))
+    assert isinstance(exc.value, asyncio.CancelledError)
+    assert submit.calls == []
+
+
+def test_capability_provider_cancellation_propagates() -> None:
+    """R2：角色能力来源被取消必须上抛（不以「策略不可得」降级）。"""
+
+    async def _cancel(user_scope: str, execution_id: str) -> Any:
+        raise asyncio.CancelledError()
+
+    submit = _RecordingSubmitter()
+    dispatcher = ResearchDispatcher(
+        gate=_FakeGate(closed=False),
+        submit=submit,
+        plan_provider=_default_plan,
+        capability_provider=_cancel,
+        binding_identity_provider=_default_binding,
+    )
+
+    with pytest.raises(asyncio.CancelledError) as exc:
+        asyncio.run(dispatcher.dispatch(_receipt(), user_scope=_USER_SCOPE))
+    assert isinstance(exc.value, asyncio.CancelledError)
+    assert submit.calls == []
+
+
+def test_capability_provider_failure_is_zero_dispatch() -> None:
+    """角色能力来源读取失败 → 如实记录原因码，零派发（不伪造准入策略）。"""
+
+    async def _boom(user_scope: str, execution_id: str) -> Any:
+        raise RuntimeError("policy store down")
+
+    dispatcher = ResearchDispatcher(
+        gate=_FakeGate(closed=False),
+        submit=_RecordingSubmitter(),
+        plan_provider=_default_plan,
+        capability_provider=_boom,
+        binding_identity_provider=_default_binding,
+    )
+
+    outcome = asyncio.run(dispatcher.dispatch(_receipt(), user_scope=_USER_SCOPE))
+
+    assert outcome.submitted is False
+    assert outcome.reason_code == CAPABILITY_POLICY_UNAVAILABLE
+    assert outcome.reason_params == (("error", "RuntimeError"),)
+
+
+def test_capability_provider_none_result_is_admission_unconfigured() -> None:
+    """来源返回 None（未选择/无绑定角色）→ 无准入判据，零派发。"""
+
+    async def _none(user_scope: str, execution_id: str) -> Any:
+        return None
+
+    dispatcher = ResearchDispatcher(
+        gate=_FakeGate(closed=False),
+        submit=_RecordingSubmitter(),
+        plan_provider=_default_plan,
+        capability_provider=_none,
+        binding_identity_provider=_default_binding,
+    )
+
+    outcome = asyncio.run(dispatcher.dispatch(_receipt(), user_scope=_USER_SCOPE))
+
+    assert outcome.submitted is False
+    assert outcome.reason_code == PLAN_ADMISSION_UNCONFIGURED
+
+
+def test_binding_provider_failure_is_zero_dispatch() -> None:
+    """绑定身份来源异常 → BINDING_IDENTITY_UNAVAILABLE（不写入错身份）。"""
+
+    async def _boom(user_scope: str, execution_id: str) -> ParentBindIdentity:
+        raise RuntimeError("snapshot store down")
+
+    dispatcher = _dispatcher(
+        gate=_FakeGate(closed=False), submit=_RecordingSubmitter(), binding_identity_provider=_boom
+    )
+
+    outcome = asyncio.run(dispatcher.dispatch(_receipt(), user_scope=_USER_SCOPE))
+
+    assert outcome.submitted is False
+    assert outcome.reason_code == BINDING_IDENTITY_UNAVAILABLE
+    assert outcome.reason_params == (("error", "RuntimeError"),)
+
+
+def test_binding_provider_none_is_zero_dispatch() -> None:
+    """绑定身份不存在/不可核 → 零派发（fail-closed）。"""
+
+    async def _none(user_scope: str, execution_id: str) -> ParentBindIdentity | None:
+        return None
+
+    dispatcher = _dispatcher(
+        gate=_FakeGate(closed=False), submit=_RecordingSubmitter(), binding_identity_provider=_none
+    )
+
+    outcome = asyncio.run(dispatcher.dispatch(_receipt(), user_scope=_USER_SCOPE))
+
+    assert outcome.submitted is False
+    assert outcome.reason_code == BINDING_IDENTITY_UNAVAILABLE
+
+
+def test_read_result_without_reader_is_explicit_failure() -> None:
+    """结果读回端口未接线 → 显式拒绝，不返回空结果冒充成功。"""
+    dispatcher = ResearchDispatcher(gate=_FakeGate(closed=False), submit=_RecordingSubmitter(), read_result=None)
+
+    with pytest.raises(RuntimeError, match="result reader not wired"):
+        asyncio.run(dispatcher.read_result(_WORKFLOW_ID))
+
+
+def test_binding_provider_requires_application_version() -> None:
+    """构造期缺真实代码版本 → ValueError（不以占位版本冒充可重放版本）。"""
+    with pytest.raises(ValueError, match="application version is required"):
+        build_binding_identity_provider(cast(Any, object()), application_version="")
+
+
+class _SnapshotDao:
+    def __init__(self, identity: Any) -> None:
+        self._identity = identity
+
+    async def get_execution_snapshot(self, execution_id: str, *, user_scope: str, limit: int) -> Any:
+        return type("_Snap", (), {"identity": self._identity})()
+
+
+def _identity(**overrides: Any) -> Any:
+    base = {
+        "user_scope": _USER_SCOPE,
+        "session_id": "s1",
+        "execution_id": _EXECUTION_ID,
+        "round_id": None,
+        "input_revision": None,
+        "run_epoch": None,
+    }
+    base.update(overrides)
+    return type("_Identity", (), base)()
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        _identity(user_scope="other-scope"),
+        _identity(execution_id="other-exec"),
+        _identity(session_id=""),
+        _identity(round_id="round-1", input_revision=0, run_epoch=1),
+        _identity(round_id="round-1", input_revision=1, run_epoch=True),
+        _identity(round_id="round-1", input_revision=1, run_epoch=0),
+    ],
+)
+def test_binding_provider_rejects_inconsistent_snapshot(identity: Any) -> None:
+    """身份字段不符/版本代次非法 → None（派发端将按 fail-closed 零叶派发）。"""
+    provider = build_binding_identity_provider(_SnapshotDao(identity), application_version="0.11.7")
+
+    assert asyncio.run(provider(_USER_SCOPE, _EXECUTION_ID)) is None
