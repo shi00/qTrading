@@ -587,6 +587,75 @@ def test_session_list_actions_disabled_without_revision() -> None:
     assert _find_icon_button(control, I18n.get("agent_research_session_archive")).disabled is True
 
 
+def _list_texts(control: ft.Control) -> list[str]:
+    return [item.value for item in _walk(control) if isinstance(item, ft.Text)]
+
+
+def test_session_list_renders_revision_conflict_error() -> None:
+    state = ResearchObserverState(
+        available=True,
+        session_id="s-1",
+        session_action_error_code="REVISION_CONFLICT",
+        sessions=(_session("s-1", "研究 A"),),
+    )
+    texts = _list_texts(_build_list(state))
+
+    assert any(I18n.get("agent_research_session_revision_conflict") in (t or "") for t in texts)
+
+
+def test_session_list_renders_generic_action_error_code() -> None:
+    state = ResearchObserverState(
+        available=True,
+        session_id="s-1",
+        session_action_error_code="CAS_UNAVAILABLE",
+        sessions=(_session("s-1", "研究 A"),),
+    )
+    texts = _list_texts(_build_list(state))
+    expected = I18n.get("agent_research_session_action_error_fmt").format(code="CAS_UNAVAILABLE")
+
+    assert any(expected in (t or "") for t in texts)
+
+
+def test_session_list_renders_action_error_key() -> None:
+    state = ResearchObserverState(
+        available=True,
+        session_id="s-1",
+        session_action_error_key="agent_research_session_pinned",
+        sessions=(_session("s-1", "研究 A"),),
+    )
+    texts = _list_texts(_build_list(state))
+
+    assert any(I18n.get("agent_research_session_pinned") in (t or "") for t in texts)
+
+
+def test_session_list_renders_loading_error_and_empty_hint() -> None:
+    loading = ResearchObserverState(available=True, sessions_loading=True)
+    loading_control = _build_list(loading)
+    assert any(isinstance(item, ft.ProgressRing) for item in _walk(loading_control))
+
+    errored = ResearchObserverState(available=True, sessions_error_code="E_LOAD")
+    error_texts = _list_texts(_build_list(errored))
+    assert any(I18n.get("agent_research_sessions_error_fmt").format(code="E_LOAD") in (t or "") for t in error_texts)
+
+    empty_texts = _list_texts(_build_list(ResearchObserverState(available=True)))
+    assert I18n.get("agent_research_session_list_empty") in empty_texts
+
+
+def test_current_session_resolves_current_item_or_none() -> None:
+    from ui.views.research_observer_session_list import _current_session
+
+    assert _current_session(ResearchObserverState(available=True)) is None
+    state = ResearchObserverState(
+        available=True,
+        session_id="s-2",
+        sessions=(_session("s-1", "研究 A"), _session("s-2", "研究 B")),
+    )
+    current = _current_session(state)
+    assert current is not None
+    assert current.session_id == "s-2"
+    assert _current_session(ResearchObserverState(available=True, session_id="missing")) is None
+
+
 def test_comparison_entry_is_disabled_honest_placeholder() -> None:
     control = build_comparison_entry()
 

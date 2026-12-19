@@ -763,6 +763,16 @@ class TestInvariant4PureFunctionRendering:
             expected_line = f"- {I18n.get(key)}"
             assert expected_line in lines, f"标签 '{key}' 的行格式不正确，期望 '{expected_line}'"
 
+    def test_unknown_label_key_skipped(self):
+        """未注册标签键跳过并告警，不渲染该行（不因未知键抛错或污染区块）。"""
+        result = build_available_data_block(["ai_label_tech", "ai_label_not_registered_xyz"])
+        assert I18n.get("ai_label_tech") in result
+        assert "ai_label_not_registered_xyz" not in result
+
+    def test_all_unknown_labels_returns_empty(self):
+        """全部标签键均未注册时返回空串（不输出空 <available_data> 壳）。"""
+        assert build_available_data_block(["ai_label_not_registered_xyz"]) == ""
+
 
 class TestInvariant5MixinAnalyzeSingleLabelAssembly:
     @pytest.mark.asyncio
