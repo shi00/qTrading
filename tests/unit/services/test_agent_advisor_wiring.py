@@ -104,6 +104,14 @@ class TestResolveAdvisorConnection:
 
         assert resolve_advisor_connection(snapshot, scenario_id="agent_research") == "conn-2"
 
+    def test_unknown_scenario_is_none(self) -> None:
+        """场景不在快照路由内（含空场景 id）：无法证明会诊连接，返回 None。"""
+
+        snapshot = _snapshot(advisor_connection_id="conn-2")
+
+        assert resolve_advisor_connection(snapshot, scenario_id="other_scenario") is None
+        assert resolve_advisor_connection(snapshot, scenario_id="") is None
+
 
 class TestBuildAdvisor:
     def test_no_model_is_zero_outbound(self) -> None:

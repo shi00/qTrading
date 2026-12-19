@@ -4,6 +4,7 @@ import asyncio
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -398,3 +399,101 @@ class TestBacktestSnapshotBody:
         body = (result.source.body_text or "") if result.source is not None else ""
         assert result.read_state is ReadState.READY
         assert "执行时点（UTC）：未知" in body
+
+
+class TestBacktestSnapshotInputValidation:
+    """输入/形态非法：显式错误分类，不构造可登记「已核验」来源（R21）。"""
+
+    @pytest.mark.asyncio
+    async def test_empty_result_id_rejected(self) -> None:
+        with pytest.raises(AgentServiceError) as exc:
+            await read_backtest_snapshot(FakeReader(row=_row()), user_scope="u1", result_id="")
+        assert exc.value.code is AgentErrorCode.INPUT_INVALID
+
+    @pytest.mark.asyncio
+    async def test_non_mapping_row_rejected(self) -> None:
+        reader = FakeReader()
+        reader.row = ["not", "a", "row"]
+        with pytest.raises(AgentServiceError) as exc:
+            await read_backtest_snapshot(reader, user_scope="u1", result_id="run-1")
+        assert exc.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+    @pytest.mark.asyncio
+    async def test_invalid_cutoff_rejected(self) -> None:
+        with pytest.raises(AgentServiceError) as exc:
+            await read_backtest_snapshot(
+                FakeReader(row=_row()), user_scope="u1", result_id="run-1", cutoff="not-a-timestamp"
+            )
+        assert exc.value.code is AgentErrorCode.INPUT_INVALID
+
+
+class TestBacktestBodyDegradedMetadata:
+    """正文缺失态：空参数快照 / 质量字段缺失或形态不可读均显式标注（R21）。"""
+
+    @staticmethod
+    async def _body(row: dict) -> str:
+        result = await read_backtest_snapshot(FakeReader(row=row), user_scope="u1", result_id="run-1")
+        assert result.source is not None
+        return result.source.body_text or ""
+
+    @pytest.mark.asyncio
+    async def test_period_missing_renders_not_provided(self) -> None:
+        row = _row()
+        row.pop("start_date")
+        row.pop("end_date")
+        body = await self._body(row)
+        assert "区间：未提供" in body
+
+    @pytest.mark.asyncio
+    async def test_empty_params_snapshot_marked_empty(self) -> None:
+        row = _row()
+        row["params_snapshot"] = {}
+        body = await self._body(row)
+        assert "策略参数：未提供（参数快照为空）" in body
+
+    @pytest.mark.asyncio
+    async def test_missing_quality_fields_are_unknown_not_clean(self) -> None:
+        row = _row()
+        row["quality_json"] = {}
+        body = await self._body(row)
+        assert "数据告警：未提供（质量快照未含该字段，未知）" in body
+        assert "失败日清单：未提供（质量快照未含该字段，未知）" in body
+
+    @pytest.mark.asyncio
+    async def test_malformed_quality_fields_marked_unreadable(self) -> None:
+        row = _row()
+        row["quality_json"] = {"data_warnings": "oops", "failed_signal_dates": "oops"}
+        body = await self._body(row)
+        assert "数据告警：未知（字段形态不可读）" in body
+        assert "失败日清单：未知（字段形态不可读）" in body
+
+
+class TestValueTextAndJsonSafe:
+    """``_value_text`` / ``_json_safe`` 的非标量分支：日期、映射、numpy 标量。"""
+
+    @pytest.mark.asyncio
+    async def test_datetime_metric_rendered_isoformat(self) -> None:
+        row = _row()
+        row["total_return"] = datetime(2025, 1, 2, tzinfo=UTC)
+        result = await read_backtest_snapshot(FakeReader(row=row), user_scope="u1", result_id="run-1")
+        assert result.read_state is ReadState.READY
+        assert result.source is not None
+        assert "总收益（比例小数）：2025-01-02T00:00:00+00:00" in (result.source.body_text or "")
+
+    @pytest.mark.asyncio
+    async def test_mapping_metric_rendered_as_sorted_json(self) -> None:
+        row = _row()
+        row["total_return"] = {"b": 2, "a": 1}
+        result = await read_backtest_snapshot(FakeReader(row=row), user_scope="u1", result_id="run-1")
+        assert result.read_state is ReadState.READY
+        assert result.source is not None
+        assert '总收益（比例小数）：{"a": 1, "b": 2}' in (result.source.body_text or "")
+
+    @pytest.mark.asyncio
+    async def test_numpy_scalar_normalized_for_digest_and_body(self) -> None:
+        row = _row()
+        row["total_trades"] = np.int64(7)
+        result = await read_backtest_snapshot(FakeReader(row=row), user_scope="u1", result_id="run-1")
+        assert result.read_state is ReadState.READY
+        assert result.source is not None
+        assert "交易笔数：7" in (result.source.body_text or "")

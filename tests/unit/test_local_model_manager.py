@@ -3449,3 +3449,108 @@ class TestR02OpLockSerialization:
             )
             assert resp.content == "B-out"
             mgr._cancel_cleanup_task()
+
+
+class TestConsumeInferenceResult:
+    """S2 单点响应消费：generation/rid 配对、迟到响应丢弃与协议坏 fail-closed。"""
+
+    @staticmethod
+    def _mgr(inflight: dict | None = None) -> LocalModelManager:
+        mgr = LocalModelManager()
+        mgr._worker_lock = threading.Lock()
+        mgr._quarantine_lock = threading.Lock()
+        mgr._inflight = dict(inflight or {})
+        mgr._worker_state = "busy"
+        return mgr
+
+    def test_matching_ok_response_returns_output_and_clears_inflight(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        output = mgr._consume_inference_result(1, ("ok", 1, 7, "结果"), generation=7)
+
+        assert output == "结果"
+        assert mgr._inflight == {}
+        assert mgr._worker_state == "idle"
+
+    def test_stale_generation_ok_discarded(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        assert mgr._consume_inference_result(1, ("ok", 1, 6, "结果"), generation=7) is None
+        assert 1 in mgr._inflight
+
+    def test_mismatched_rid_ok_discarded(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        assert mgr._consume_inference_result(1, ("ok", 2, 7, "结果"), generation=7) is None
+        assert 1 in mgr._inflight
+
+    def test_late_response_for_unknown_req_discarded(self):
+        mgr = self._mgr()
+
+        assert mgr._consume_inference_result(1, ("ok", 1, 7, "结果"), generation=7) is None
+
+    def test_malformed_ok_result_raises(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        with pytest.raises(RuntimeError, match="Malformed ok result"):
+            mgr._consume_inference_result(1, ("ok", 1, 7), generation=7)
+
+    def test_non_text_output_raises(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        with pytest.raises(RuntimeError, match="Malformed output payload"):
+            mgr._consume_inference_result(1, ("ok", 1, 7, b"bytes"), generation=7)
+
+    def test_stale_generation_error_discarded(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        assert mgr._consume_inference_result(1, ("error", 1, 6, "boom"), generation=7) is None
+
+    def test_mismatched_error_rid_discarded(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        assert mgr._consume_inference_result(1, ("error", 2, 7, "boom"), generation=7) is None
+
+    def test_matching_error_raises_sanitized(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        with pytest.raises(RuntimeError, match="Inference execution failed"):
+            mgr._consume_inference_result(1, ("error", -1, 7, "boom"), generation=7)
+        assert mgr._inflight == {}
+
+    def test_broadcast_error_of_len_three(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        with pytest.raises(RuntimeError, match="Inference execution failed"):
+            mgr._consume_inference_result(1, ("error", "load failed", 7), generation=7)
+        assert mgr._inflight == {}
+
+    def test_broadcast_error_stale_generation_discarded(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        assert mgr._consume_inference_result(1, ("error", "load failed", 6), generation=7) is None
+
+    def test_malformed_error_result_raises(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        with pytest.raises(RuntimeError, match="Malformed error result"):
+            mgr._consume_inference_result(1, ("error",), generation=7)
+
+    def test_shutdown_response_stale_generation_discarded(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        assert mgr._consume_inference_result(1, ("shutdown", "worker exiting", 6), generation=7) is None
+
+    def test_shutdown_response_clears_ready_and_raises(self):
+        mgr = self._mgr({1: ("inv", "att")})
+        mgr._worker_ready = True
+
+        with pytest.raises(RuntimeError, match="shut down unexpectedly"):
+            mgr._consume_inference_result(1, ("shutdown", "worker exiting", 7), generation=7)
+        assert mgr._worker_ready is False
+
+    def test_unknown_status_raises(self):
+        mgr = self._mgr({1: ("inv", "att")})
+
+        with pytest.raises(RuntimeError, match="Unknown result status"):
+            mgr._consume_inference_result(1, ("weird",), generation=7)

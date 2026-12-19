@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 from psycopg import RawCursor
@@ -240,3 +241,40 @@ class TestDeleteMemoryPrefix:
 
         assert isinstance(agent_memory_pool._DELETE_PREFIX_SQL, object)
         assert "agent_ds.agent_memory" in str(agent_memory_pool._DELETE_PREFIX_SQL)
+
+
+class TestCloseInPoolFailurePaths:
+    """还池失败/外层取消：不吞取消（R2）、不丢后台异常（只记警告）。"""
+
+    @pytest.mark.asyncio
+    async def test_close_exception_is_logged_and_not_raised(self) -> None:
+        from data.persistence.agent_memory_pool import _close_in_pool
+
+        async def _runner(_func: Any) -> Any:
+            raise RuntimeError("close failed")
+
+        connection = MagicMock()
+        await _close_in_pool(_runner, connection)  # 不抛出，调用方结果不被掩盖
+
+    @pytest.mark.asyncio
+    async def test_cancel_propagates_and_background_failure_is_consumed(self) -> None:
+        from data.persistence.agent_memory_pool import _close_in_pool
+
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _runner(_func: Any) -> Any:
+            started.set()
+            await release.wait()
+            raise RuntimeError("late close failure")
+
+        task = asyncio.create_task(_close_in_pool(_runner, MagicMock()))
+        await started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await task
+        assert isinstance(exc.value, asyncio.CancelledError)
+        assert task.cancelled() is True
+
+        release.set()
+        await asyncio.sleep(0.05)  # 让后台还池任务完成，触发 _consume_result 的告警分支

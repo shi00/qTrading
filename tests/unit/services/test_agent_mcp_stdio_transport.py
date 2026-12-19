@@ -157,3 +157,25 @@ class TestFailureSemantics:
 
         assert isinstance(exc.value, AgentServiceError)
         assert not isinstance(exc.value, asyncio.CancelledError)
+
+
+class TestDecodeAndRepresentation:
+    def test_undecodable_bytes_returned_as_exception_value(self) -> None:
+        """非法 UTF-8 行以异常值返回（不抛出、不中断后续行解析）。"""
+        reader, _guard = _reader(receive_bytes=1000)
+
+        messages = reader.feed(b"\xff\xfe\n" + _ECHO_RESPONSE)
+
+        assert len(messages) == 2
+        assert isinstance(messages[0], UnicodeDecodeError)
+        assert isinstance(messages[1], SessionMessage)
+
+    def test_transport_repr_includes_command_and_args(self) -> None:
+        from services.agent_service.mcp_budget import MCPBudgetGuard
+        from services.agent_service.mcp_stdio_transport import BudgetedStdioTransport
+
+        transport = BudgetedStdioTransport(
+            "python", ["-m", "server"], guard=MCPBudgetGuard(_budget(), identity=_IDENTITY)
+        )
+
+        assert repr(transport) == "<BudgetedStdioTransport(command='python', args=['-m', 'server'])>"

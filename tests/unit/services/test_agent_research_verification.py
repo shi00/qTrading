@@ -11,6 +11,7 @@ from services.agent_service.research_verification import (
     EvidenceCollector,
     ResearchVerification,
     compute_verification_fields,
+    record_tool_evidence,
 )
 
 
@@ -176,3 +177,66 @@ def test_zero_citations_is_unverified_and_unknown_source_state() -> None:
 
     assert fields.verification_state == "unverified"
     assert fields.source_available_state == "unknown"
+
+
+async def test_guardrail_allows_non_report_output() -> None:
+    """非研究成果（如主对话文本）不参与引用核验，直接放行。"""
+
+    guard = _verifier({"source:one": "正文"}).guardrail()
+
+    result = await guard.guard({"text": "普通输出"})  # type: ignore[arg-type]  # [reason: 用例显式喂入非 LeafResearchReport 输出，验证护栏跳过]
+
+    assert result.action == "allow"
+
+
+async def test_guardrail_allows_verified_report() -> None:
+    guard = _verifier({"source:one": "公司净利润为 12.5 亿元"}).guardrail()
+
+    result = await guard.guard(_report(("source:one", "净利润为 12.5 亿元")))  # type: ignore[arg-type]  # [reason: harness 护栏按 (output) 单参签名调用]
+
+    assert result.action == "allow"
+
+
+class _Ctx:
+    def __init__(self, deps: object) -> None:
+        self.deps = deps
+
+
+class TestRecordToolEvidence:
+    """工具证据登记只对 ``state=ok`` 且带 ``evidence_id`` 的 JSON 生效。"""
+
+    def test_ok_payload_with_evidence_id_is_recorded(self) -> None:
+        collector = EvidenceCollector()
+        ctx = _Ctx(type("Deps", (), {"evidence": collector})())
+
+        record_tool_evidence(ctx, '{"state":"ok","evidence_id":"tool:op-1","close":1500}')
+
+        assert collector.items == {"tool:op-1": '{"state":"ok","evidence_id":"tool:op-1","close":1500}'}
+
+    def test_non_ok_state_is_ignored(self) -> None:
+        collector = EvidenceCollector()
+        ctx = _Ctx(type("Deps", (), {"evidence": collector})())
+
+        record_tool_evidence(ctx, '{"state":"error","evidence_id":"tool:op-1"}')
+
+        assert collector.items == {}
+
+    def test_non_json_payload_is_ignored(self) -> None:
+        collector = EvidenceCollector()
+        ctx = _Ctx(type("Deps", (), {"evidence": collector})())
+
+        record_tool_evidence(ctx, "not-json")
+
+        assert collector.items == {}
+
+    def test_missing_evidence_id_is_ignored(self) -> None:
+        collector = EvidenceCollector()
+        ctx = _Ctx(type("Deps", (), {"evidence": collector})())
+
+        record_tool_evidence(ctx, '{"state":"ok"}')
+
+        assert collector.items == {}
+
+    def test_context_without_collector_is_ignored(self) -> None:
+        record_tool_evidence(_Ctx(object()), '{"state":"ok","evidence_id":"tool:op-1"}')
+        record_tool_evidence(_Ctx(type("Deps", (), {"evidence": "not-a-collector"})()), '{"state":"ok"}')

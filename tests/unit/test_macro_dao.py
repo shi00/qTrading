@@ -557,3 +557,40 @@ class TestMacroDaoGetLprLatestDate:
         await dao.get_lpr_latest_date()
         stmt = dao._read_db_select.call_args[0][0]
         assert "lpr_1y IS NOT NULL" in str(stmt)
+
+
+class TestMacroDaoLprAndGdpPeriods:
+    """LPR 独立水位与 GDP 季度 period 口径（R21/R22：NULL 才视为缺口）。"""
+
+    @pytest.mark.asyncio
+    async def test_get_lpr_latest_date_datetime_value_returns_date(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [datetime.datetime(2024, 6, 20, 9, 30)]}))
+
+        assert await dao.get_lpr_latest_date() == datetime.date(2024, 6, 20)
+
+    @pytest.mark.asyncio
+    async def test_get_gdp_periods_normalizes_values_and_skips_missing(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(
+            return_value=pd.DataFrame(
+                {
+                    "period": [
+                        datetime.datetime(2024, 3, 31, 0, 0),
+                        datetime.date(2024, 6, 30),
+                        None,
+                    ]
+                }
+            )
+        )
+
+        periods = await dao.get_gdp_periods(datetime.date(2024, 1, 1), datetime.date(2024, 12, 31))
+
+        assert periods == [datetime.date(2024, 3, 31), datetime.date(2024, 6, 30)]
+
+    @pytest.mark.asyncio
+    async def test_get_gdp_periods_none_result_returns_empty(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=None)
+
+        assert await dao.get_gdp_periods(datetime.date(2024, 1, 1), datetime.date(2024, 12, 31)) == []

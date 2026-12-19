@@ -796,6 +796,24 @@ class TestMaxSingleWeightConstraint:
 
         assert result["weight"].to_list() == [0.35, 0.35, 0.30]
 
+    def test_zero_total_weight_sparse_branch_caps_all_to_max(self):
+        """D1-M3 稀疏分支：权重全 0 时峰值无效，全部触顶 max_weight（剩余留现金）。"""
+        from strategies.backtest.position_sizer import apply_max_weight_constraint
+
+        weights_df = pl.DataFrame({"ts_code": ["A", "B"], "weight": [0.0, 0.0]})
+        result = apply_max_weight_constraint(weights_df, 0.4)
+
+        assert result["weight"].to_list() == [0.4, 0.4]
+
+    def test_non_positive_total_weight_returns_input(self):
+        """异常输入（权重和为负）时迭代归一化无法成立，原样返回而不放大错误权重。"""
+        from strategies.backtest.position_sizer import apply_max_weight_constraint
+
+        weights_df = pl.DataFrame({"ts_code": ["A", "B", "C"], "weight": [-0.1, -0.2, -0.3]})
+        result = apply_max_weight_constraint(weights_df, 0.4)
+
+        assert result["weight"].to_list() == [-0.1, -0.2, -0.3]
+
 
 class TestSlippageWithAvgDailyVolume:
     """测试滑点模型与平均成交量集成"""

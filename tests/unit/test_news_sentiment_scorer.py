@@ -1874,3 +1874,73 @@ class TestQuarantineLockIsolation:
         assert 1 in mgr._quarantined_generations
         assert mgr._cleanup_target_generation == 1
         mgr._cancel_cleanup_task()
+
+
+class TestProbeModuleAndAtexit:
+    """可选依赖探测与退出清理：探测不加载模块，清理异常不得向 atexit 抛出。"""
+
+    def test_probe_reuses_loaded_module(self):
+        from services import news_sentiment_scorer as nss
+
+        assert nss._probe_module("sys") is True
+
+    def test_probe_honours_explicit_blocked_marker(self):
+        from services import news_sentiment_scorer as nss
+
+        with patch.dict(nss.sys.modules, {"__blocked_optional__": None}):
+            assert nss._probe_module("__blocked_optional__") is False
+
+    def test_probe_returns_false_when_find_spec_raises(self):
+        from services import news_sentiment_scorer as nss
+
+        with patch.object(nss.importlib.util, "find_spec", side_effect=ValueError("bad spec")):
+            assert nss._probe_module("__definitely_missing_module__") is False
+
+    def test_atexit_cleanup_swallows_shutdown_error(self):
+        from services import news_sentiment_scorer as nss
+
+        broken = MagicMock()
+        broken._cancel_cleanup_task = MagicMock(side_effect=RuntimeError("boom"))
+        with (
+            patch.object(nss.NewsSentimentScorer, "_instance", broken),
+            patch("services.news_sentiment_scorer.log_classified") as mock_log,
+        ):
+            nss.NewsSentimentScorer._atexit_cleanup()
+
+        args = mock_log.call_args.args
+        assert mock_log.call_count == 1
+        assert isinstance(args[1], RuntimeError)
+        assert args[2] == "general"
+        assert "atexit shutdown" in args[3]
+
+
+class TestAwaitWorkerReadyMalformedAndInputValidation:
+    """形态不符的 worker 响应 fail-closed；输入文件校验缺件即拒绝（不静默降级）。"""
+
+    @pytest.mark.asyncio
+    async def test_malformed_result_fails_closed_and_shuts_down(self):
+        mgr = _make_mgr()
+        mgr._result_queue = MagicMock(spec=queue.Queue)
+        mgr._result_queue.get_nowait.return_value = "garbage"
+        mgr._shutdown_worker = MagicMock()
+
+        with patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tp:
+            mock_tp.return_value.run_async = AsyncMock()
+            ok = await mgr._await_worker_ready(timeout=0.2)
+
+        assert ok is False
+        assert mgr._worker_ready is False
+        mock_tp.return_value.run_async.assert_awaited()
+
+    def test_validate_input_files_rejects_missing_tokenizer(self, tmp_path):
+        from services.news_sentiment_scorer import NewsSentimentScorer
+
+        model = tmp_path / "model.gguf"
+        model.write_bytes(b"GGUF")
+
+        with patch("services.news_sentiment_scorer._validate_model_file", return_value=True):
+            ok = NewsSentimentScorer._validate_input_files(
+                {"model_path": str(model), "tokenizer_path": str(tmp_path / "missing.json")}
+            )
+
+        assert ok is False

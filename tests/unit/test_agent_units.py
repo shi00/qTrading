@@ -18,8 +18,13 @@ from core.agent_types import (
 )
 from core.errors import StrategyParamError
 from core.i18n import Message
-from services.agent_service.units import CONVERSION_REF, PRECISION_POLICY, UnitConversionGateway
-from typing import Any
+from services.agent_service.units import (
+    CONVERSION_REF,
+    PRECISION_POLICY,
+    UnitConversionGateway,
+    _scale_exponent,
+)
+from typing import Any, cast
 
 _DIGEST = sha256_hex(b"e01-units")
 
@@ -145,6 +150,17 @@ class TestUnitConversionGateway:
         assert outcome.verification is VerificationState.PROGRAM_VERIFIED
         assert "|scale=unknown|" in str(outcome.conversion_ref)
 
+    def test_strict_json_number_lexeme_is_accepted(self) -> None:
+        """严格 JSON number 词法（字符串）是精确输入：按十进制原样换算。"""
+
+        converter = RecordingConverter(result=5000.0)
+        outcome = UnitConversionGateway(converter).convert(
+            _fact(), value="50", value_unit="yi_cny", df=object(), declared_unit="million_cny"
+        )
+        assert outcome.value == Decimal("5000")
+        assert outcome.exact_decimal == "5000"
+        assert converter.calls[0][3] == 50.0
+
     def test_non_finite_result_rejected(self) -> None:
         converter = RecordingConverter(result=float("inf"))
         with pytest.raises(AgentServiceError) as exc:
@@ -226,3 +242,52 @@ def test_app_wiring_injects_the_unified_entry() -> None:
     from strategies.utils import threshold_in_data_unit
 
     assert agent_unit_converter() is threshold_in_data_unit
+
+
+class TestInexactInputRejection:
+    """I68：bool / 非有限 Decimal / 非数值类型都不是精确数值输入。"""
+
+    @pytest.mark.parametrize(
+        "value",
+        [True, Decimal("NaN"), Decimal("Infinity"), cast(Any, ["1"])],
+    )
+    def test_non_exact_inputs_are_rejected_before_conversion(self, value: object) -> None:
+        converter = RecordingConverter()
+        with pytest.raises(AgentServiceError) as exc:
+            UnitConversionGateway(converter).convert(
+                _fact(),
+                value=value,
+                value_unit="yi_cny",
+                df=object(),
+                declared_unit="million_cny",  # type: ignore[arg-type]  # [reason: 用例显式喂入非法入口类型，验证网关拒绝]
+            )
+        assert exc.value.code is AgentErrorCode.INPUT_INVALID
+        assert "unit_rejected:inexact_input" in str(exc.value)
+        assert converter.calls == []
+
+
+class TestScaleExponentRefusal:
+    """无法由浮点见证反推纯十进制位移时一律返回 None（不冒充已核）。"""
+
+    def test_zero_exact_value_has_no_scale(self) -> None:
+        assert _scale_exponent(Decimal(0), 0.0) is None
+
+    def test_non_positive_witness_ratio_has_no_scale(self) -> None:
+        assert _scale_exponent(Decimal("1"), 0.0) is None
+        assert _scale_exponent(Decimal("1"), -1.0) is None
+
+    def test_underflow_to_zero_float_has_no_scale(self) -> None:
+        # float(1e-400) 下溢为 0.0：无法反推位移，保守记为未核。
+        assert _scale_exponent(Decimal("1e-400"), 1.0) is None
+
+    def test_overflowing_ratio_has_no_scale(self) -> None:
+        # ratio 溢出为非有限值：不猜测位移指数。
+        assert _scale_exponent(Decimal("1e-308"), 1e308) is None
+
+    def test_exponent_beyond_float_range_has_no_scale(self) -> None:
+        # 位移指数超出 float 可承载范围：拒绝宣称已核。
+        assert _scale_exponent(Decimal("1"), 1e301) is None
+
+    def test_witness_zero_matches_only_exact_zero(self) -> None:
+        assert UnitConversionGateway._witness_matches(Decimal(0), Decimal(0)) is True
+        assert UnitConversionGateway._witness_matches(Decimal(0), Decimal("1")) is False

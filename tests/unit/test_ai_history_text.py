@@ -5,7 +5,12 @@ import pandas as pd
 
 from core.i18n import I18n
 from strategies.ai_context import _build_history_text
-from strategies.ai_context.history import _resolve_name_as_of
+from strategies.ai_context.history import (
+    _build_limit_lookup,
+    _is_valid_limit_price,
+    _normalize_trade_date_key,
+    _resolve_name_as_of,
+)
 import pytest
 
 
@@ -362,6 +367,125 @@ def test_kline_header_declares_price_and_volume_units():
     assert header in result
     assert "收盘(元)" in header
     assert "成交量(手)" in header
+
+
+class TestNormalizeTradeDateKey:
+    """stk_limit 查表键归一化：不同日期表示必须收敛到同一 ``datetime.date``。"""
+
+    def test_none_returns_none(self):
+        assert _normalize_trade_date_key(None) is None
+
+    def test_datetime_and_timestamp_normalized_to_date(self):
+        assert _normalize_trade_date_key(datetime.datetime(2024, 6, 14, 15, 0)) == datetime.date(2024, 6, 14)
+        assert _normalize_trade_date_key(pd.Timestamp("2024-06-14 00:00:00")) == datetime.date(2024, 6, 14)
+
+    def test_date_passthrough(self):
+        assert _normalize_trade_date_key(datetime.date(2024, 6, 14)) == datetime.date(2024, 6, 14)
+
+    def test_iso_string_parsed(self):
+        assert _normalize_trade_date_key("2024-06-14") == datetime.date(2024, 6, 14)
+
+    def test_compact_string_parsed_via_pandas(self):
+        # "YYYYMMDD" 无法被 date.fromisoformat 解析 → 回退 pd.to_datetime
+        assert _normalize_trade_date_key("20240614") == datetime.date(2024, 6, 14)
+
+    def test_blank_string_returns_none(self):
+        assert _normalize_trade_date_key("   ") is None
+
+    def test_unparseable_string_returns_none(self):
+        assert _normalize_trade_date_key("not-a-date") is None
+
+    def test_unsupported_type_returns_none(self):
+        assert _normalize_trade_date_key(20240614) is None
+
+
+class TestIsValidLimitPrice:
+    """涨跌停价有效性：有限且 >0 才算有效（0/负/NaN/Inf/非数值均无效）。"""
+
+    def test_valid_positive_finite(self):
+        assert _is_valid_limit_price(11.0) is True
+
+    def test_invalid_values(self):
+        assert _is_valid_limit_price(0) is False
+        assert _is_valid_limit_price(-1.0) is False
+        assert _is_valid_limit_price(float("nan")) is False
+        assert _is_valid_limit_price(float("inf")) is False
+
+    def test_non_numeric_returns_false(self):
+        assert _is_valid_limit_price("abc") is False
+
+
+class TestBuildLimitLookup:
+    """stk_limit 区间数据 → O(1) 查表；缺列/日期不可解析/无效价须剔除。"""
+
+    def test_missing_columns_returns_empty(self):
+        df = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [datetime.date(2024, 6, 14)]})
+        assert _build_limit_lookup(df) == {}
+
+    def test_unparseable_trade_date_row_skipped(self):
+        df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [object()],
+                "up_limit": [11.0],
+                "down_limit": [9.0],
+            }
+        )
+        assert _build_limit_lookup(df) == {}
+
+    def test_invalid_price_row_skipped_and_valid_row_kept(self):
+        df = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ"],
+                "trade_date": [datetime.date(2024, 6, 13), datetime.date(2024, 6, 14)],
+                "up_limit": [0.0, 11.0],
+                "down_limit": [0.0, 9.0],
+            }
+        )
+        lookup = _build_limit_lookup(df)
+        assert lookup == {("000001.SZ", datetime.date(2024, 6, 14)): (11.0, 9.0)}
+
+
+class TestHistoryTextMissingValueDegradation:
+    """R21：pct_chg / vol 缺失时降级为占位或跳过，不产出 "nan" 或伪造平盘。"""
+
+    def test_nan_pct_gap_breaks_consecutive_streak(self):
+        # 末日涨 2%，前一日 pct_chg 为 NaN → 连涨计数在缺口处终止（不得跨缺口累计）
+        n = 6
+        closes = list(np.linspace(10.0, 11.0, n))
+        df = pd.DataFrame(
+            {
+                "trade_date": [datetime.date(2024, 6, 10) + datetime.timedelta(days=i) for i in range(n)],
+                "close": closes,
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "vol": [1000.0] * n,
+                "pct_chg": [1.0, 1.0, 1.0, 1.0, float("nan"), 2.0],
+            }
+        )
+        result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+        assert "nan" not in result.lower()
+        assert I18n.get("ai_sideways") in result
+
+    def test_all_nan_volume_degrades_to_stable_ratio(self):
+        # vol 全 NaN → 5 日均值与基准均置 0，比率回退 1.0（不得输出 "nan" 比值）
+        n = 6
+        closes = list(np.linspace(10.0, 11.0, n))
+        df = pd.DataFrame(
+            {
+                "trade_date": [datetime.date(2024, 6, 10) + datetime.timedelta(days=i) for i in range(n)],
+                "close": closes,
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "vol": [float("nan")] * n,
+                "pct_chg": [1.0] * n,
+            }
+        )
+        result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+        assert "nan" not in result.lower()
+        assert "1.00" in result
 
 
 if __name__ == "__main__":
