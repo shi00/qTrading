@@ -26,7 +26,8 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from pydantic_ai.capabilities import HandleDeferredToolCalls
+from pydantic_ai import Tool
+from pydantic_ai.capabilities import HandleDeferredToolCalls, ToolSearch
 from pydantic_ai.exceptions import RunTimedOut
 from pydantic_ai.messages import (
     FinalResultEvent,
@@ -79,7 +80,9 @@ from services.agent_service.leaf_agent import (
     LEAF_RESULT_SAVE_FAILED,
     LEAF_RESULT_SAVE_UNCONFIRMED,
     LEAF_ROLE_PROMPT_UNAVAILABLE,
+    LEAF_SKILL_UNAVAILABLE,
     LEAF_TIMEOUT_UNAVAILABLE,
+    LEAF_TOOL_RESULT_NOT_SAVED,
     LEAF_TOOL_SETUP_FAILED,
     LEAF_WRAPPED_UP_BY_LIMIT,
     LeafAgentDeps,
@@ -91,6 +94,7 @@ from services.agent_service.leaf_output import LeafEvidenceCitation, LeafResearc
 from services.agent_service.leaf_runtime import LeafBudgetClock, LeafModelBinding, current_leaf_budget
 from services.agent_service.model import GatewayModel
 from services.agent_service.roles import RoleCatalogService, RoleCatalogStore
+from services.agent_service.skills import SkillVersionRef
 from services.agent_service.tool_runtime import MAX_TOOL_ROUNDS
 from services.agent_service.workflows import LeafExecutionContext
 
@@ -2002,3 +2006,556 @@ class TestLeafDurabilityWiring:
 
         assert seen == [clock], "运行期间当前叶预算时钟必须可见（审批 / 追问等待据此顺延）"
         assert current_leaf_budget() is None, "运行结束后预算时钟不得泄漏到后续调用"
+
+
+class TestFrozenManifestEdges:
+    """受理冻结 manifest 的不可核验分支：显式失败 / fail-closed，不猜语义（R21）。"""
+
+    @pytest.mark.parametrize("payload", ["{not-json", "[]"], ids=["unreadable", "not-object"])
+    def test_role_prompt_ref_rejects_unusable_manifest(self, payload: str) -> None:
+        with pytest.raises(AgentServiceError) as excinfo:
+            leaf_agent._frozen_role_prompt_ref(payload, "main")
+
+        assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+    def test_role_prompt_ref_rejects_ambiguous_snapshot(self) -> None:
+        payload = json_doc(
+            {
+                "role_prompt_refs": [["main", "v1"]],
+                "role_prompt_snapshots": [
+                    {"role_id": "main", "version": "v1", "text": "正文甲"},
+                    {"role_id": "main", "version": "v1", "text": "正文乙"},
+                ],
+            }
+        )
+
+        with pytest.raises(AgentServiceError, match="ambiguous"):
+            leaf_agent._frozen_role_prompt_ref(payload, "main")
+
+    async def test_builtin_role_without_snapshot_accepts_matching_saved_version(self) -> None:
+        """旧 manifest 无正文快照：读当前设置值，版本与冻结一致才可用。"""
+
+        dao = _ManifestDao(_frozen_manifest(role_key="main", version="v-default", snapshot_text=None))
+        provider = leaf_agent.build_frozen_role_prompt_provider(dao)
+
+        identity = await provider(_context(role_key="main"))
+
+        assert identity.version == "v-default"
+        assert identity.text.startswith("saved-main-prompt")
+
+    async def test_role_prompt_provider_without_dao_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(leaf_agent, "_resolve_agent_dao", lambda _dao: None)
+
+        provider = leaf_agent.build_frozen_role_prompt_provider(None)
+
+        with pytest.raises(AgentServiceError, match="snapshot source unavailable"):
+            await provider(_context(role_key="main"))
+
+    def test_deep_review_flag_rejects_non_object_manifest(self) -> None:
+        assert leaf_agent._frozen_deep_review("[]") is False
+
+    async def test_deep_review_provider_without_dao_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(leaf_agent, "_resolve_agent_dao", lambda _dao: None)
+        provider = leaf_agent.build_frozen_deep_review_provider(None)
+
+        with pytest.raises(AgentServiceError, match="frozen manifest source unavailable"):
+            await provider(_context(), leaf_agent.LeafAttributionFacts("user-1", "session-1", 2))
+
+    async def test_deep_review_provider_without_manifest_fails(self) -> None:
+        provider = leaf_agent.build_frozen_deep_review_provider(_ManifestDao(None))
+
+        with pytest.raises(AgentServiceError, match="frozen manifest unavailable"):
+            await provider(_context(), leaf_agent.LeafAttributionFacts("user-1", "session-1", 2))
+
+
+class _VerifiedStore:
+    """``ManagedSkillStore`` 读端口替身：按引用返回预置目录与清单。"""
+
+    def __init__(self, entries: list[tuple[Any, Any]]) -> None:
+        self.entries = entries
+        self.reads: list[Any] = []
+
+    def read_verified_version(self, ref: Any) -> tuple[Any, Any]:
+        self.reads.append(ref)
+        return self.entries.pop(0)
+
+
+class _SkillStubCapability:
+    def __init__(self, *, load_error: Exception | None = None) -> None:
+        self.load_error = load_error
+        self.loaded = 0
+
+    async def load(self) -> None:
+        self.loaded += 1
+        if self.load_error is not None:
+            raise self.load_error
+
+
+def _skill_manifest(name: str) -> Any:
+    return SimpleNamespace(name=name)
+
+
+def _skill_dir(tmp_path: Any, name: str) -> Any:
+    directory = tmp_path / name
+    directory.mkdir()
+    (directory / "SKILL.md").write_text("---\nname: demo-skill\n---\n", encoding="utf-8")
+    return directory
+
+
+class TestFrozenSkillProvider:
+    """冻结 Skill：版本核验 → 只读视图 → 原生能力；任一不可核验即零外发失败。"""
+
+    def test_materialize_rejects_duplicate_manifest_names(self, tmp_path: Any) -> None:
+        store = _VerifiedStore(
+            [
+                (_skill_dir(tmp_path, "one"), _skill_manifest("dup")),
+                (_skill_dir(tmp_path, "two"), _skill_manifest("dup")),
+            ]
+        )
+
+        with pytest.raises(ValueError, match="duplicate names"):
+            leaf_agent._materialize_skill_session(
+                cast(Any, store),
+                [SkillVersionRef(skill_id="s1", version=1), SkillVersionRef(skill_id="s2", version=1)],
+            )
+
+    def test_materialize_cleans_view_when_native_capability_fails(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        view_root = tmp_path / "view"
+        view_root.mkdir()
+        store = _VerifiedStore([(_skill_dir(tmp_path, "one"), _skill_manifest("demo-skill"))])
+        monkeypatch.setattr(leaf_agent.tempfile, "mkdtemp", lambda **_kwargs: str(view_root))
+
+        def _copy_fails(*_args: Any, **_kwargs: Any) -> None:
+            raise OSError("copy failed")
+
+        monkeypatch.setattr(leaf_agent.shutil, "copyfile", _copy_fails)
+
+        with pytest.raises(OSError, match="copy failed"):
+            leaf_agent._materialize_skill_session(cast(Any, store), [SkillVersionRef(skill_id="s1", version=1)])
+
+        assert not view_root.exists(), "装配失败必须清理临时只读视图"
+
+    async def test_provider_without_dao_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(leaf_agent, "_resolve_agent_dao", lambda _dao: None)
+        provider = leaf_agent.build_frozen_skill_provider(None, None)
+
+        with pytest.raises(AgentServiceError, match="frozen manifest source unavailable"):
+            await provider(_context(), leaf_agent.LeafAttributionFacts("user-1", "session-1", 2))
+
+    async def test_provider_without_manifest_fails_closed(self) -> None:
+        provider = leaf_agent.build_frozen_skill_provider(_ManifestDao(None), None)
+
+        with pytest.raises(AgentServiceError, match="frozen manifest unavailable"):
+            await provider(_context(), leaf_agent.LeafAttributionFacts("user-1", "session-1", 2))
+
+    async def test_provider_without_store_fails_closed(self) -> None:
+        manifest = json_doc({"skill_refs": [["s1", 1]]})
+        provider = leaf_agent.build_frozen_skill_provider(_ManifestDao(manifest), None)
+
+        with pytest.raises(AgentServiceError, match="managed skill store unavailable"):
+            await provider(_context(), leaf_agent.LeafAttributionFacts("user-1", "session-1", 2))
+
+    async def test_provider_returns_loaded_session(self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+        manifest = json_doc({"skill_refs": [["s1", 1]]})
+        capability = _SkillStubCapability()
+        session = leaf_agent.FrozenSkillSession(capability=capability, view_root=tmp_path, names=("demo-skill",))
+        monkeypatch.setattr(leaf_agent, "_materialize_skill_session", lambda _store, _refs: session)
+
+        provider = leaf_agent.build_frozen_skill_provider(_ManifestDao(manifest), cast(Any, object()))
+
+        provided = await provider(_context(), leaf_agent.LeafAttributionFacts("user-1", "session-1", 2))
+
+        assert provided is session
+        assert capability.loaded == 1, "装配后必须先加载原生能力，问题不能留到外发之后"
+
+    async def test_provider_closes_session_when_load_fails(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        manifest = json_doc({"skill_refs": [["s1", 1]]})
+        session = leaf_agent.FrozenSkillSession(
+            capability=_SkillStubCapability(load_error=RuntimeError("bad skill")),
+            view_root=tmp_path,
+            names=("demo-skill",),
+        )
+        closed: list[Any] = []
+
+        async def _aclose(self: Any) -> None:
+            closed.append(self)
+
+        monkeypatch.setattr(leaf_agent, "_materialize_skill_session", lambda _store, _refs: session)
+        monkeypatch.setattr(leaf_agent.FrozenSkillSession, "aclose", _aclose)
+
+        provider = leaf_agent.build_frozen_skill_provider(_ManifestDao(manifest), cast(Any, object()))
+
+        with pytest.raises(RuntimeError, match="bad skill"):
+            await provider(_context(), leaf_agent.LeafAttributionFacts("user-1", "session-1", 2))
+
+        assert closed == [session], "加载失败的临时视图必须清理"
+
+
+class TestLeafRunEdgeBranches:
+    """叶运行边界分支：取消传播（R2）、冻结能力不可用、守卫触发与终态映射。"""
+
+    def test_split_artifact_ref_rejects_bad_shape(self) -> None:
+        with pytest.raises(ValueError, match="artifact_id@version"):
+            leaf_agent._split_artifact_ref("art-pre")
+
+    def test_actual_model_ref_skips_non_response_messages(self) -> None:
+        result = _RunResult(
+            output="x",
+            messages=[ModelRequest([]), ModelResponse([], model_name="provider-model-9")],
+        )
+
+        assert leaf_agent._actual_model_ref(result) == "provider-model-9"
+
+    def test_final_response_complete_requires_model_response(self) -> None:
+        result = _RunResult(output="x", messages=[ModelRequest([])])
+
+        assert leaf_agent._final_response_complete(result) is False
+
+    async def test_event_router_without_subscriber_returns_none(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        captured: list[Any] = []
+        monkeypatch.setattr(
+            leaf_agent, "build_sdk_event_stream_handler", lambda route: captured.append(route) or "handler"
+        )
+
+        handler = leaf_agent._event_stream_handler(None, session_id=None, execution_id="execution-1", node_id="n1")
+
+        assert handler == "handler"
+        assert captured[0](object()) is None, "无订阅者时路由不得投影事件"
+
+    async def test_lookup_result_handles_business_rejection(self) -> None:
+        class _RejectingStore:
+            async def save_research_result(self, draft: Any) -> Any:
+                raise AgentServiceError(AgentErrorCode.INPUT_CONFLICT, "conflict", "tool_loop")
+
+        assert await leaf_agent._lookup_saved_result(cast(Any, _RejectingStore()), _draft_stub()) is None
+
+    async def test_lookup_result_handles_unexpected_error(self) -> None:
+        class _BrokenStore:
+            async def save_research_result(self, draft: Any) -> Any:
+                raise RuntimeError("db down")
+
+        assert await leaf_agent._lookup_saved_result(cast(Any, _BrokenStore()), _draft_stub()) is None
+
+    async def test_lookup_result_propagates_cancellation(self) -> None:
+        class _CancellingStore:
+            async def save_research_result(self, draft: Any) -> Any:
+                raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await leaf_agent._lookup_saved_result(cast(Any, _CancellingStore()), _draft_stub())
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_attribution_cancellation_propagates(self, _fake_agent: type[_FakeAgent]) -> None:
+        dao = _Dao(facts_error=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_frozen_deep_review_failure_disables_review(self, _fake_agent: type[_FakeAgent]) -> None:
+        async def _boom(_context: Any, _facts: Any) -> bool:
+            raise RuntimeError("manifest unreadable")
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), frozen_deep_review_provider=_boom)
+
+        assert outcome.state == "complete", "深度复核开关不可核验时按未开启处理，不阻断既有成果"
+
+    async def test_frozen_deep_review_cancellation_propagates(self, _fake_agent: type[_FakeAgent]) -> None:
+        async def _cancel(_context: Any, _facts: Any) -> bool:
+            raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), frozen_deep_review_provider=_cancel)
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_frozen_skill_failure_is_zero_outbound(self, _fake_agent: type[_FakeAgent]) -> None:
+        async def _boom(_context: Any, _facts: Any) -> Any:
+            raise RuntimeError("skill version unverifiable")
+
+        dao = _Dao()
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao, frozen_skill_provider=_boom)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_SKILL_UNAVAILABLE
+        assert _fake_agent.instances == []
+        assert dao.drafts == []
+
+    async def test_frozen_skill_cancellation_propagates(self, _fake_agent: type[_FakeAgent]) -> None:
+        async def _cancel(_context: Any, _facts: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), frozen_skill_provider=_cancel)
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_predecessor_artifact_cancellation_propagates(self, _fake_agent: type[_FakeAgent]) -> None:
+        class _CancelDao(_Dao):
+            async def read_artifact(self, query: Any, *, user_scope: str) -> Any:
+                raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await run_leaf_agent(
+                _model(),
+                _context(predecessor_artifacts=(("a", "art-pre@1"),)),
+                _binding(),
+                dao=_CancelDao(),
+            )
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_tool_runtime_factory_cancellation_propagates(self, _fake_agent: type[_FakeAgent]) -> None:
+        def _cancel(_scope: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), tool_runtime_factory=_cancel)
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_builtin_read_tools_are_appended(self, _fake_agent: type[_FakeAgent]) -> None:
+        class _ReadProvider:
+            async def read_source_text(self, scope: Any, source_id: str) -> str | None:
+                return None
+
+        await run_leaf_agent(
+            _model(),
+            _context(),
+            _binding(),
+            dao=_Dao(),
+            builtin_read_provider=_ReadProvider(),
+        )
+
+        tools = _fake_agent.instances[0].kwargs["tools"]
+        assert tools, "接线只读提供者后必须挂载受控只读工具"
+
+    async def test_deferred_loading_mounts_tool_search(self, _fake_agent: type[_FakeAgent]) -> None:
+        def _fn(value: int) -> str:
+            return str(value)
+
+        tools = tuple(Tool(_fn, name=f"tool_{index:02d}", description="x", takes_ctx=False) for index in range(13))
+        runtime = _ToolRuntimeStub()
+
+        def _build_tools() -> tuple[Any, ...]:
+            runtime.build_calls += 1
+            return tools
+
+        runtime.build_tools = _build_tools  # type: ignore[method-assign]  # 覆盖桩工具集为真实 Tool
+
+        await run_leaf_agent(
+            _model(),
+            _context(),
+            _binding(),
+            dao=_Dao(),
+            tool_runtime_factory=lambda scope: runtime,  # type: ignore[arg-type,return-value]
+        )
+
+        capabilities = _fake_agent.instances[0].kwargs["capabilities"]
+        assert any(isinstance(cap, ToolSearch) for cap in capabilities), "超过阈值时须挂中英工具检索"
+
+    @pytest.mark.parametrize(
+        ("error_type", "expected"),
+        [
+            (leaf_agent.LeafDeadlineUnavailableError, LEAF_TIMEOUT_UNAVAILABLE),
+            (leaf_agent.LeafDeadlineExhaustedError, LEAF_DEADLINE_EXHAUSTED),
+        ],
+    )
+    async def test_ask_user_deadline_guard_maps_to_stable_codes(
+        self,
+        _fake_agent: type[_FakeAgent],
+        monkeypatch: pytest.MonkeyPatch,
+        error_type: type[Exception],
+        expected: str,
+    ) -> None:
+        def _raise(_dao: Any, _binding: Any) -> Any:
+            raise error_type()
+
+        monkeypatch.setattr(leaf_agent, "build_leaf_ask_user", _raise)
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == expected
+        assert _fake_agent.instances == []
+        assert dao.drafts == []
+
+    async def test_skill_session_capability_mounted_and_closed(
+        self, _fake_agent: type[_FakeAgent], tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        capability = _SkillStubCapability()
+        session = leaf_agent.FrozenSkillSession(capability=capability, view_root=tmp_path, names=("demo-skill",))
+        closed: list[Any] = []
+
+        async def _aclose(self: Any) -> None:
+            closed.append(self)
+
+        async def _provide(_context: Any, _facts: Any) -> Any:
+            return session
+
+        monkeypatch.setattr(leaf_agent.FrozenSkillSession, "aclose", _aclose)
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao(), frozen_skill_provider=_provide)
+
+        assert outcome.state == "complete"
+        assert capability in _fake_agent.instances[0].kwargs["capabilities"]
+        assert closed == [session], "运行结束后必须清理临时 Skill 视图"
+
+    async def test_advisor_wiring_failure_does_not_mount(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from services.agent_service import advisor_wiring
+
+        def _boom(*_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("advisor unavailable")
+
+        monkeypatch.setattr(advisor_wiring, "build_advisor", _boom)
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding_with_advisor(), dao=_Dao())
+
+        assert outcome.state == "complete", "会诊装配失败不得伪造第二个模型，也不阻断主成果"
+        names = [type(capability).__name__ for capability in _fake_agent.instances[0].kwargs["capabilities"]]
+        assert "Advisor" not in names
+
+    async def test_advisor_wiring_cancellation_propagates(
+        self, _fake_agent: type[_FakeAgent], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from services.agent_service import advisor_wiring
+
+        def _cancel(*_args: Any, **_kwargs: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(advisor_wiring, "build_advisor", _cancel)
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await run_leaf_agent(_model(), _context(), _binding_with_advisor(), dao=_Dao())
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_source_text_loader_verifies_citation_body(self, _fake_agent: type[_FakeAgent]) -> None:
+        class _ReadProvider:
+            def __init__(self) -> None:
+                self.calls: list[str] = []
+
+            async def read_source_text(self, scope: Any, source_id: str) -> str | None:
+                self.calls.append(source_id)
+                return "来源正文：营收同比增长。"
+
+        provider = _ReadProvider()
+        _fake_agent.output = _report(citations=[LeafEvidenceCitation(source_id="src-1", excerpt="营收同比增长")])
+        source_ref = SourceVersionRef(
+            source_kind=SourceKind.ATTACHMENT, source_id="src-1", source_version="1", source_digest=_DIGEST
+        )
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(
+            _model(),
+            _context(source_refs=(source_ref,)),
+            _binding(),
+            dao=dao,
+            builtin_read_provider=provider,
+        )
+
+        assert outcome.state == "complete"
+        assert provider.calls == ["src-1"], "引用正文须经受控只读提供者读取，不伪造核验"
+        assert dao.drafts[0].verification_state == "program_verified"
+
+    @pytest.mark.parametrize(
+        ("error_type", "expected"),
+        [
+            (leaf_agent.LeafDeadlineUnavailableError, LEAF_TIMEOUT_UNAVAILABLE),
+            (leaf_agent.LeafDeadlineExhaustedError, LEAF_DEADLINE_EXHAUSTED),
+        ],
+    )
+    async def test_run_deadline_guard_maps_to_stable_codes(
+        self, _fake_agent: type[_FakeAgent], error_type: type[Exception], expected: str
+    ) -> None:
+        _fake_agent.error = error_type()
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == expected
+        assert dao.drafts == []
+
+    async def test_tool_result_not_saved_maps_to_dedicated_code(self, _fake_agent: type[_FakeAgent]) -> None:
+        _fake_agent.error = AgentServiceError(AgentErrorCode.OPERATION_UNKNOWN, "tool_result_not_saved", "tool_loop")
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=_Dao())
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_TOOL_RESULT_NOT_SAVED
+
+    async def test_non_canonical_object_rows_fail_without_save(self, _fake_agent: type[_FakeAgent]) -> None:
+        _fake_agent.output = _report(object_rows=[{"amount": float("inf")}])
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_MODEL_PROTOCOL_FAILED
+        assert dao.drafts == []
+
+    async def test_wrap_up_downgrades_full_goal_coverage(self, _fake_agent: type[_FakeAgent]) -> None:
+        """预算收尾时目标不可能真正完成：覆盖度与执行状态须一致降为 partial（R21）。"""
+
+        _fake_agent.messages = [
+            ModelRequest([WrapUpPart(limit="tool_calls_limit", content="wrap up", source=OperatorSource())]),
+            ModelResponse([], model_name="provider-model-1"),
+        ]
+        _fake_agent.output = _report(goal_met="full")
+        dao = _Dao()
+
+        outcome = await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+
+        assert outcome.state == "partial"
+        assert dao.drafts[0].goal_coverage == "partial"
+        assert dao.drafts[0].execution_state == "partial"
+
+    async def test_save_cancellation_propagates(self, _fake_agent: type[_FakeAgent]) -> None:
+        dao = _Dao(save_error=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await run_leaf_agent(_model(), _context(), _binding(), dao=dao)
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+    async def test_runner_dao_resolution_failure_fails_closed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _boom(_dao: Any) -> Any:
+            raise RuntimeError("cache manager broken")
+
+        monkeypatch.setattr(leaf_agent, "_resolve_agent_dao", _boom)
+
+        outcome = await build_leaf_agent_runner()(_model(), _context(), _binding())
+
+        assert outcome.state == "failed"
+        assert outcome.error_code == LEAF_ATTRIBUTION_UNAVAILABLE
+
+    async def test_runner_dao_resolution_cancellation_propagates(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def _cancel(_dao: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(leaf_agent, "_resolve_agent_dao", _cancel)
+
+        with pytest.raises(asyncio.CancelledError) as exc:
+            await build_leaf_agent_runner()(_model(), _context(), _binding())
+        assert isinstance(exc.value, asyncio.CancelledError)
+
+
+def _draft_stub() -> Any:
+    """查回用例只需成果身份字段（日志与身份核对），用最小替身即可。"""
+
+    return SimpleNamespace(
+        user_scope="user-1",
+        execution_id="execution-1",
+        round_id="round-1",
+        node_id="n1",
+        input_revision=2,
+        actual_input_digest=_DIGEST,
+    )
+
+
+def _binding_with_advisor() -> LeafModelBinding:
+    """带会诊连接的冻结绑定（会诊装配失败的隔离用例）。"""
+
+    return dataclasses.replace(_binding(), snapshot=_ADVISOR_SNAPSHOT, advisor=_advisor_binding())

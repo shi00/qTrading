@@ -3960,6 +3960,25 @@ class TestFilterAvailableLabelsAndStrategyTier:
             assert "ai_label_shibor" in result  # points_120，仅依赖 shibor + shibor_lpr
             assert "ai_label_macro_full" not in result  # points_2000，依赖 cn_m/cn_cpi/cn_ppi
 
+    def test_filter_labels_by_required_api_coverage(self):
+        """第二层：required_apis 有任一不在档位覆盖内 → 移除该标签。"""
+        from services.ai_service import filter_available_labels
+
+        with patch("data.external.tushare_client.TushareClient") as mock_tc:
+            client = mock_tc.return_value
+            client.get_tier_order.side_effect = lambda tier: {
+                "points_120": 0,
+                "points_2000": 1,
+                "points_5000": 2,
+            }.get(tier, 0)
+            # 档位足够（points_2000），但 fina_audit API 不在当前档位覆盖内
+            client.is_api_covered_by_tier.side_effect = lambda api, tier=None: api != "fina_audit"
+            labels = ["ai_label_audit", "ai_label_tech"]
+            result = filter_available_labels(labels, "points_2000", set())
+
+        assert "ai_label_audit" not in result
+        assert "ai_label_tech" in result
+
     def test_get_strategy_min_tier(self):
         """get_strategy_min_tier 返回策略建议最低档位；未登记策略默认 points_120。"""
         from services.ai_service import get_strategy_min_tier

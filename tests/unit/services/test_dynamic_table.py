@@ -13,6 +13,7 @@ from services.agent_service.dynamic_table import (
     DynamicTableError,
     TableColumn,
     TableSpec,
+    _excel_cell,
     _validate_table_source,
     compile_table_model,
     export_table_xlsx,
@@ -51,6 +52,22 @@ class TestTableSpecValidation:
     def test_rejects_unknown_value_type(self) -> None:
         with pytest.raises(DynamicTableError, match="value_type"):
             TableColumn(key="a", value_type=cast(Any, "bytes"))
+
+    def test_rejects_non_text_label(self) -> None:
+        with pytest.raises(DynamicTableError, match="label must be text"):
+            TableColumn(key="a", label=cast(Any, 1))
+
+    def test_rejects_non_bool_required(self) -> None:
+        with pytest.raises(DynamicTableError, match="required must be a bool"):
+            TableColumn(key="a", required=cast(Any, "yes"))
+
+    def test_rejects_too_many_columns(self) -> None:
+        with pytest.raises(DynamicTableError, match="at most 64 columns"):
+            TableSpec(name="Wide", columns=tuple(TableColumn(key=f"c{index}") for index in range(65)))
+
+    def test_rejects_non_column_entries(self) -> None:
+        with pytest.raises(DynamicTableError, match="must be TableColumn"):
+            TableSpec(name="Bad", columns=(cast(Any, "a"),))
 
     def test_rejects_empty_columns(self) -> None:
         with pytest.raises(DynamicTableError, match="at least one column"):
@@ -93,6 +110,34 @@ class TestAstGuard:
         ):
             _validate_table_source(source)
 
+    def test_rejects_non_whitelisted_union_annotation(self) -> None:
+        with pytest.raises(DynamicTableError, match="whitelisted type"):
+            _validate_table_source("from pydantic import BaseModel\n\nclass T(BaseModel):\n    a: int | str\n")
+
+    def test_rejects_unknown_annotation_name(self) -> None:
+        with pytest.raises(DynamicTableError, match="unsupported annotation"):
+            _validate_table_source("from pydantic import BaseModel\n\nclass T(BaseModel):\n    a: Foo\n")
+
+    def test_rejects_foreign_import(self) -> None:
+        with pytest.raises(DynamicTableError, match="only `from pydantic import BaseModel`"):
+            _validate_table_source("from os import BaseModel\n\nclass T(BaseModel):\n    a: str\n")
+
+    def test_rejects_missing_import_statement(self) -> None:
+        with pytest.raises(DynamicTableError, match="exactly an import and a class"):
+            _validate_table_source("from pydantic import BaseModel")
+
+    def test_rejects_aliased_import(self) -> None:
+        with pytest.raises(DynamicTableError, match="only `from pydantic import BaseModel`"):
+            _validate_table_source("from pydantic import BaseModel as BM\n\nclass T(BaseModel):\n    a: str\n")
+
+    def test_rejects_non_class_second_statement(self) -> None:
+        with pytest.raises(DynamicTableError, match="must define a class"):
+            _validate_table_source("from pydantic import BaseModel\n\nfrom pydantic import BaseModel")
+
+    def test_rejects_non_none_field_default(self) -> None:
+        with pytest.raises(DynamicTableError, match="default must be None or absent"):
+            _validate_table_source("from pydantic import BaseModel\n\nclass T(BaseModel):\n    a: str = 'x'\n")
+
 
 class TestCompileAndValidate:
     def test_compiled_model_has_expected_fields(self) -> None:
@@ -117,6 +162,14 @@ class TestCompileAndValidate:
     def test_unknown_column_raises(self) -> None:
         with pytest.raises(DynamicTableError, match="unknown columns"):
             validate_table_rows(_spec(), [{"ts_code": "600000.SH", "extra": 1}])
+
+    def test_non_mapping_row_raises(self) -> None:
+        with pytest.raises(DynamicTableError, match="row 0 must be a mapping"):
+            validate_table_rows(_spec(), [cast(Any, ["600000.SH"])])
+
+    def test_compile_requires_table_spec(self) -> None:
+        with pytest.raises(DynamicTableError, match="requires a TableSpec"):
+            compile_table_model(cast(Any, {"name": "X"}))
 
 
 class TestExportXlsx:
@@ -158,3 +211,10 @@ class TestExportXlsx:
         sheet = load_workbook(target).active
         assert sheet is not None
         assert sheet.title == "StockCompareTable"
+
+    def test_export_requires_table_spec(self) -> None:
+        with pytest.raises(DynamicTableError, match="requires a TableSpec"):
+            export_table_xlsx(cast(Any, {"name": "X"}), [])
+
+    def test_unknown_cell_type_is_rendered_as_text(self) -> None:
+        assert _excel_cell({"a": 1}) == "{'a': 1}"

@@ -1639,3 +1639,112 @@ class TestProcessExitInvalidatesConnection:
 
         assert manager.is_connected(_identity()) is True
         assert manager.connection_generation(_identity()) == current
+
+
+class TestSessionLivenessSignal:
+    """会话失联信号：登记前触发不丢、只通知一次；无能力的会话不挂接。"""
+
+    def test_mark_lost_notifies_once(self) -> None:
+        from services.agent_service.mcp import _SessionLiveness
+
+        liveness = _SessionLiveness()
+        calls: list[str] = []
+        liveness.bind(lambda: calls.append("lost"))
+
+        liveness.mark_lost()
+        liveness.mark_lost()
+
+        assert calls == ["lost"]
+
+    def test_bind_after_lost_replays_immediately(self) -> None:
+        from services.agent_service.mcp import _SessionLiveness
+
+        liveness = _SessionLiveness()
+        liveness.mark_lost()
+        calls: list[str] = []
+        liveness.bind(lambda: calls.append("replayed"))
+
+        assert calls == ["replayed"]
+
+    def test_attach_lost_handler_requires_capability(self) -> None:
+        from services.agent_service.mcp import _attach_lost_handler
+
+        class _WithCapability:
+            def __init__(self) -> None:
+                self.handlers: list[Any] = []
+
+            def set_lost_handler(self, handler: Any) -> None:
+                self.handlers.append(handler)
+
+        capable = _WithCapability()
+        _attach_lost_handler(capable, lambda: None)
+        assert len(capable.handlers) == 1
+
+        _attach_lost_handler(object(), lambda: None)  # 无能力：静默跳过
+
+
+class TestDeleteConfigGuards:
+    """删除配置前 fail-closed：仍连接 / 残留未确认 / 上一次关闭未确认均拒绝。"""
+
+    async def test_refuses_when_connected(self) -> None:
+        manager, _store, _factory, _probe = _manager()
+        await manager.save_config(_config())
+        await manager.connect(_identity())
+
+        with pytest.raises(AgentServiceError) as exc:
+            await manager.delete_config(_identity())
+
+        assert exc.value.code is AgentErrorCode.POLICY_DENIED
+
+    async def test_refuses_unconfirmed_test_residue(self) -> None:
+        from services.agent_service.mcp import MCPConnectionTestResidue, _identity_text
+
+        manager, _store, _factory, _probe = _manager()
+        residue = MCPConnectionTestResidue(identity=_identity(), error="RuntimeError", session=_FakeSession(()))
+        manager._test_residue[_identity_text(_identity())] = [residue]
+
+        with pytest.raises(AgentServiceError) as exc:
+            await manager.delete_config(_identity())
+
+        assert exc.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+    async def test_refuses_unconfirmed_previous_close(self) -> None:
+        from services.agent_service.mcp import _identity_text
+
+        manager, _store, _factory, _probe = _manager()
+        manager._closing[_identity_text(_identity())] = _FakeSession(())
+
+        with pytest.raises(AgentServiceError) as exc:
+            await manager.delete_config(_identity())
+
+        assert exc.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+class TestOpenSharedRacingBranches:
+    """single-flight 启连：预算未冻结即拒绝；发现期间已有 owner 则回收本次会话。"""
+
+    async def test_open_shared_rejects_unfrozen_budget(self) -> None:
+        from services.agent_service.mcp import MCPBudgetProfile, _identity_text
+
+        manager, store, factory, _probe = _manager()
+        await store.save(_config(budget=MCPBudgetProfile()))
+
+        with pytest.raises(AgentServiceError) as exc:
+            await manager._open_shared(_identity(), _identity_text(_identity()))
+
+        assert exc.value.code is AgentErrorCode.CAPABILITY_UNVERIFIED
+        assert factory.opened == 0
+
+    async def test_open_shared_discards_session_when_owner_appears(self) -> None:
+        from services.agent_service.mcp import _identity_text
+
+        existing = _FakeSession(())
+        manager, _store, factory, _probe = _manager()
+        await manager.save_config(_config())
+        label = _identity_text(_identity())
+        manager._sessions[label] = existing
+
+        await manager._open_shared(_identity(), label)
+
+        assert manager._sessions[label] is existing
+        assert factory.opened == 1
