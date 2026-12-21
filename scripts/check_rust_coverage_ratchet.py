@@ -40,7 +40,8 @@ v2（逐 ``.rs`` 文件棘轮）
     （``measured_bp >= bp`` 或 ``missing <= 水位 missing``），未建档的**新增** ``.rs`` 必须
     ``>= new_file_min_bp``；基线尚无 ``files`` 键（逐文件水位未建档）时按 bootstrap 跳过逐文件
     准入，建档由 main 首次 ``--write`` 完成；改名经 ``RATCHET_GIT_BASE`` 的 ``-M50%`` 映射继承旧路径水位
-    （不二次判新）。``--check-source-completeness`` 额外要求 ``src/`` 下全部非空 ``.rs``
+    （不二次判新；映射统一经 ``_to_sidecar_renames`` 由仓库根相对路径转为 sidecar 相对键空间）。
+    ``--check-source-completeness`` 额外要求 ``src/`` 下全部非空 ``.rs``
     出现在 lcov 中（防 lcov 截断）。
 ``--guard [--base <rev>] [--main-tip <rev>]``
     纯静态校验：schema 自洽（``line_bp`` 与 ``hit`` / ``total`` 一致）、有效水位不低于绝对
@@ -81,6 +82,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -430,6 +432,41 @@ def _compute_source_tree_sha(rev: str) -> str:
         raise RatchetInputError(f"计算 {rev} 的源码树指纹失败: {exc}") from exc
 
 
+def _strip_sidecar_prefix(git_path: str) -> str | None:
+    """仓库根相对路径 → 相对 sidecar 根的 POSIX 路径；不在 sidecar 子树内返回 None。
+
+    与 ``scripts/scan_weak_assertions.py::_baseline_key`` 同一做法：git 输出的是仓库根相对
+    路径（``sidecars/qtrading-pg-sidecar/src/old.rs``），而水位键是 sidecar 相对路径，
+    命名空间转换必须显式做一次，不能依赖调用方各自猜。
+    """
+    text = git_path.strip().replace("\\", "/")
+    prefix = f"{SIDECAR_DIR}/"
+    return text[len(prefix) :] if text.startswith(prefix) else None
+
+
+def _to_sidecar_renames(raw: Mapping[str, str]) -> dict[str, str]:
+    """``-M50%`` 改名映射（仓库根相对路径）→ 逐文件水位键空间（相对 sidecar 根的 ``src/*.rs``）。
+
+    ``ratchet_common.detect_git_renames`` 在仓库根执行 ``git diff``，键值为
+    ``sidecars/qtrading-pg-sidecar/src/old.rs``；而 ``files`` 键与 ``parse_lcov_files()`` 输出
+    都是 ``src/old.rs``。不剥离前缀时 ``renames.get("src/old.rs")`` 恒为 None，改名继承在
+    ``--check`` / ``--guard`` / ``--write`` 三处会同时静默失效。只保留两端都在 sidecar
+    ``src/`` 下的 ``.rs``（跨入 / 跨出 ``src/`` 不是继承关系：跨出即不再建档，跨入按新增准入）。
+    """
+    renames: dict[str, str] = {}
+    for raw_old, raw_new in raw.items():
+        old = _strip_sidecar_prefix(raw_old)
+        new = _strip_sidecar_prefix(raw_new)
+        if old is None or new is None:
+            continue
+        if not old.startswith(FILE_KEY_ROOT) or not new.startswith(FILE_KEY_ROOT):
+            continue
+        if not old.endswith(".rs") or not new.endswith(".rs"):
+            continue
+        renames[old] = new
+    return renames
+
+
 def _load_rename_map(base_rev: str) -> dict[str, str]:
     """``RATCHET_GIT_BASE`` 可信重命名映射（``-M50%``）：基准恒取 ``base_rev``。
 
@@ -456,7 +493,7 @@ def _load_rename_map(base_rev: str) -> dict[str, str]:
                         file=sys.stderr,
                     )
     try:
-        return ratchet_common.detect_git_renames(anchor)
+        return _to_sidecar_renames(ratchet_common.detect_git_renames(anchor))
     except ratchet_common.RatchetError as exc:
         raise RatchetInputError(str(exc)) from exc
 
@@ -584,9 +621,17 @@ def _file_monotonic_violations(
             renamed_to = renames.get(path)
             if renamed_to is not None:
                 head_entry = head_files.get(renamed_to)
-                if head_entry is not None and (
-                    head_entry["bp"] < reference_entry["bp"] or head_entry["missing"] > reference_entry["missing"]
-                ):
+                if head_entry is None:
+                    # 改名后目标仍存在却没有条目：既没保留旧键也没迁移水位 = 静默放宽，
+                    # 必须阻断（只有「目标也确实删除」才是真删除）。
+                    if _file_text_in_rev("HEAD", _sidecar_path(renamed_to)) is None:
+                        continue
+                    violations.append(
+                        f"{path} → {renamed_to}: 改名后目标 .rs 仍存在于 HEAD，但逐文件水位条目缺失"
+                        "（须保留旧键，或由 --write 迁移水位）"
+                    )
+                    continue
+                if head_entry["bp"] < reference_entry["bp"] or head_entry["missing"] > reference_entry["missing"]:
                     violations.append(
                         f"{path} → {renamed_to}: 改名后水位 {head_entry['bp']}bp/{head_entry['missing']} "
                         f"不得低于原 {reference_entry['bp']}bp/{reference_entry['missing']}（对比 {label}）"
@@ -1031,7 +1076,7 @@ def run_write(args: argparse.Namespace) -> int:
     renames: dict[str, str] = {}
     if baseline.get("baseline_commit"):
         try:
-            renames = ratchet_common.detect_git_renames(baseline["baseline_commit"])
+            renames = _to_sidecar_renames(ratchet_common.detect_git_renames(baseline["baseline_commit"]))
         except ratchet_common.RatchetError as exc:
             raise RatchetInputError(f"重命名检测失败（{baseline['baseline_commit']}）: {exc}") from exc
     migrated = _migrate_files(existing_files, renames)
@@ -1055,7 +1100,10 @@ def run_write(args: argparse.Namespace) -> int:
         elif entry["bp"] > previous_entry["bp"] or entry["missing"] < previous_entry["missing"]:
             raised_paths.append(path)
     retired_paths = sorted(set(migrated) - set(files))
-    renamed_paths = sorted(f"{old}->{new}" for old, new in renames.items() if old in migrated and new in updated_files)
+    # 审计统计看「迁移前存在旧键 + 迁移后存在新键」：migrated 已只剩新键，不能用它筛旧键。
+    renamed_paths = sorted(
+        f"{old}->{new}" for old, new in renames.items() if old in existing_files and new in updated_files
+    )
     files_changed = updated_files != existing_files
 
     if not raised and not denominator_recorded and not files_changed:

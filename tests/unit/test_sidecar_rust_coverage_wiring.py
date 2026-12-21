@@ -6,6 +6,9 @@
 - ``lint-test``（Linux 腿）真实执行 ``--check``，PR 事件另执行
   ``--guard --base "$(git merge-base origin/main HEAD)"``（基准必须是本分支 merge-base，
   直接用 ``origin/main`` 会把「分支尚未同步主干」误判为降档）且 checkout 为全量历史；
+- ``RATCHET_GIT_BASE``（改名继承基准）必须由 ``Compute RATCHET_GIT_BASE (Linux only)``
+  **前置 step** 写入 ``$GITHUB_ENV``：同一 step 内先写 ``$GITHUB_ENV`` 再调用 ``--check``
+  时该变量恒为空，改名继承静默失效；
 - ``update-rust-coverage-ratchet`` job 存在且 main-only、``needs: lint-test``、写权限收敛、
   ``PAT_FOR_CI`` 缺失即 fail-closed、下载 lcov 工件、``--write`` 回写、bot PR 的 ``add-paths``
   仅基线文件；
@@ -40,6 +43,7 @@ LINT_JOB = "lint-test"
 RATCHET_JOB = "update-rust-coverage-ratchet"
 LLVM_COV_STEP = "cargo llvm-cov (unit tests coverage, Linux only, lcov output)"
 CHECK_STEP = "Check Rust coverage ratchet (Linux only)"
+RENAME_BASE_STEP = "Compute RATCHET_GIT_BASE (Linux only)"
 GUARD_STEP = "Guard Rust coverage ratchet baseline (PR only)"
 UPLOAD_STEP = "Upload coverage report (Linux only)"
 WRITE_STEP = "Update baseline from measured coverage"
@@ -75,6 +79,44 @@ def _step(workflow: dict[str, Any], job_name: str, step_name: str) -> dict[str, 
     return found[0]
 
 
+def _rename_base_violations(lint_steps: list[dict[str, Any]]) -> list[str]:
+    """`RATCHET_GIT_BASE` 必须在 `--check` **之前**生效（改名继承基准）。
+
+    ``$GITHUB_ENV`` 只对后续 step 生效：在同一 step 内先 ``echo ... >> "$GITHUB_ENV"`` 再调用
+    脚本时，该变量在本次 run 内恒为空，改名继承会 100% 静默失效。故只接受两种形态：
+    前序 step 写入 ``$GITHUB_ENV``，或同一 step 内显式 ``export RATCHET_GIT_BASE=...``。
+    """
+    problems: list[str] = []
+    names = [step.get("name") for step in lint_steps]
+    if CHECK_STEP not in names:
+        return problems
+    check_index = names.index(CHECK_STEP)
+    check_run = str(lint_steps[check_index].get("run", ""))
+    if "GITHUB_ENV" in check_run and "RATCHET_GIT_BASE" in check_run:
+        problems.append("--check 步骤不得自行写 $GITHUB_ENV（只对后续 step 生效，同 step 内 RATCHET_GIT_BASE 恒为空）")
+        return problems
+    if "export RATCHET_GIT_BASE=" in check_run:
+        return problems
+    base_indexes = [index for index, name in enumerate(names) if name == RENAME_BASE_STEP]
+    if not base_indexes:
+        problems.append(f"lint-test 缺少前置步骤 {RENAME_BASE_STEP}（RATCHET_GIT_BASE 须由前序 step 写入 $GITHUB_ENV）")
+        return problems
+    base_index = base_indexes[0]
+    if base_index > check_index:
+        problems.append(f"{RENAME_BASE_STEP} 必须位于 {CHECK_STEP} 之前（$GITHUB_ENV 只对后续 step 生效）")
+    step = lint_steps[base_index]
+    run = str(step.get("run", ""))
+    if "RATCHET_GIT_BASE=" not in run or "$GITHUB_ENV" not in run:
+        problems.append(f"{RENAME_BASE_STEP} 未把 RATCHET_GIT_BASE 写入 $GITHUB_ENV")
+    if "git merge-base" not in run or "pull_request|merge_group" not in run:
+        problems.append(f"{RENAME_BASE_STEP} 必须对 PR / merge_group 取 merge-base")
+    if "BEFORE_SHA" not in run or "0000000000000000000000000000000000000000" not in run:
+        problems.append(f"{RENAME_BASE_STEP} 必须对 push 取事件前提交（全 0 SHA 跳过）")
+    if "matrix.os == 'linux'" not in str(step.get("if", "")):
+        problems.append(f"{RENAME_BASE_STEP} 必须限定在 Linux 腿执行")
+    return problems
+
+
 def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
     """返回契约违例（空列表 = 合规）；负向用例直接对它断言非空。"""
     problems: list[str] = []
@@ -106,10 +148,9 @@ def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
                 problems.append("--check 步骤未调用棘轮脚本或未传 --lcov")
             if "--check-source-completeness" not in run:
                 problems.append("--check 步骤缺少 --check-source-completeness（防 lcov 漏采截断）")
-            if "RATCHET_GIT_BASE" not in run:
-                problems.append("--check 步骤未注入 RATCHET_GIT_BASE（改名继承基准）")
             if "matrix.os == 'linux'" not in str(step.get("if", "")):
                 problems.append("--check 必须限定在 Linux 腿执行")
+            problems.extend(_rename_base_violations(lint_steps))
         if GUARD_STEP in names:
             step = _step(workflow, LINT_JOB, GUARD_STEP)
             run = step.get("run", "")
@@ -298,3 +339,54 @@ def test_violations_detects_missing_write_step(workflow: dict[str, Any], workflo
         step for step in _steps(broken, RATCHET_JOB) if step.get("name") != WRITE_STEP
     ]
     assert any(WRITE_STEP in item for item in _wiring_violations(broken, workflow_text))
+
+
+def test_rename_base_is_written_by_a_preceding_step(workflow: dict[str, Any]) -> None:
+    """`RATCHET_GIT_BASE` 由前序 step 写入 `$GITHUB_ENV`，`--check` 自身不写（P0-4）。"""
+    names = [step.get("name") for step in _steps(workflow, LINT_JOB)]
+    assert RENAME_BASE_STEP in names, f"lint-test 缺少前置步骤 {RENAME_BASE_STEP}"
+    assert names.index(RENAME_BASE_STEP) < names.index(CHECK_STEP)
+    assert "$GITHUB_ENV" not in _step(workflow, LINT_JOB, CHECK_STEP).get("run", "")
+
+
+def test_violations_detects_in_step_github_env_write(workflow: dict[str, Any], workflow_text: str) -> None:
+    """恢复「同 step 内先写 `$GITHUB_ENV` 再调用 `--check`」的旧形态：RATCHET_GIT_BASE 恒为空，必须被拦。"""
+    broken = _mutated(workflow)
+    steps = _steps(broken, LINT_JOB)
+    base_run = _step(broken, LINT_JOB, RENAME_BASE_STEP)["run"]
+    broken["jobs"][LINT_JOB]["steps"] = [step for step in steps if step.get("name") != RENAME_BASE_STEP]
+    check = _step(broken, LINT_JOB, CHECK_STEP)
+    check["run"] = base_run + "\n" + check["run"]
+    assert any("$GITHUB_ENV" in item for item in _wiring_violations(broken, workflow_text))
+
+
+def test_violations_detects_rename_base_step_after_check(workflow: dict[str, Any], workflow_text: str) -> None:
+    """把 `Compute RATCHET_GIT_BASE` 移到 `--check` 之后：后续 step 才生效，等于没注入。"""
+    broken = _mutated(workflow)
+    steps = _steps(broken, LINT_JOB)
+    names = [step.get("name") for step in steps]
+    base_index, check_index = names.index(RENAME_BASE_STEP), names.index(CHECK_STEP)
+    reordered = list(steps)
+    base_step = reordered.pop(base_index)
+    reordered.insert(check_index, base_step)
+    broken["jobs"][LINT_JOB]["steps"] = reordered
+    assert any("必须位于" in item for item in _wiring_violations(broken, workflow_text))
+
+
+def test_violations_detects_missing_rename_base_step(workflow: dict[str, Any], workflow_text: str) -> None:
+    broken = _mutated(workflow)
+    broken["jobs"][LINT_JOB]["steps"] = [
+        step for step in _steps(broken, LINT_JOB) if step.get("name") != RENAME_BASE_STEP
+    ]
+    assert any(RENAME_BASE_STEP in item for item in _wiring_violations(broken, workflow_text))
+
+
+def test_in_step_export_of_rename_base_is_accepted(workflow: dict[str, Any]) -> None:
+    """另一种合法形态：同一 step 内显式 ``export RATCHET_GIT_BASE=...`` 后再调用 ``--check``。"""
+    broken = _mutated(workflow)
+    broken["jobs"][LINT_JOB]["steps"] = [
+        step for step in _steps(broken, LINT_JOB) if step.get("name") != RENAME_BASE_STEP
+    ]
+    check = _step(broken, LINT_JOB, CHECK_STEP)
+    check["run"] = 'export RATCHET_GIT_BASE="$(git merge-base origin/main HEAD)"\n' + check["run"]
+    assert _rename_base_violations(_steps(broken, LINT_JOB)) == []
