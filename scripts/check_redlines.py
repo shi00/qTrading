@@ -3375,9 +3375,11 @@ def _collect_complexity_files() -> dict[str, dict[str, int]]:
 
 
 def _complexity_mode(document: dict[str, typing.Any] | None, args: argparse.Namespace) -> str:
-    """有效模式：``--advisory`` 显式降级；否则以基线 ``mode`` 为准（默认 advisory）。"""
+    """有效模式：``--advisory`` / ``--enforce`` 显式覆盖；否则以基线 ``mode`` 为准（默认 advisory）。"""
     if getattr(args, "advisory", False):
         return "advisory"
+    if getattr(args, "enforce", False):
+        return "enforce"
     if document is not None and document.get("mode") == "enforce":
         return "enforce"
     return "advisory"
@@ -3751,10 +3753,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="--kind 独立基线按实测写回（等价 --write-baseline，供写回 job 调用）",
     )
-    parser.add_argument(
+    complexity_mode = parser.add_mutually_exclusive_group()
+    complexity_mode.add_argument(
         "--advisory",
         action="store_true",
         help="complexity 先观测 1–2 周：相对基线的恶化只告警不阻断",
+    )
+    complexity_mode.add_argument(
+        "--enforce",
+        action="store_true",
+        help="忽略基线 mode，按 enforce 判定（须知道「主干是否落后于分支」的场景，如自动 PR 退役）",
     )
     parser.add_argument(
         "--allow-growth",

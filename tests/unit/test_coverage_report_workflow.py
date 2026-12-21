@@ -587,6 +587,14 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
         "测试侧收缩同样不得按 commit 判新鲜度（P1-1）"
     )
     assert tests_step["run"].count("--expected-tree-sha") == 2, "两条测试侧写回都必须按源码树指纹校验"
+    # 收缩必须对齐最新 origin/main：`git checkout -- .` 只回到 job 起始 checkout 的 HEAD，
+    # main 在 job 运行期间前进时，单调收缩会以陈旧基线为起点（P1-2）。
+    assert (
+        "for baseline in tests/weak_assertion_baseline.json tests/i18n_dead_keys_baseline.json" in tests_step["run"]
+    ), "测试侧 2 份基线必须逐个显式对齐 origin/main"
+    assert 'git show "origin/main:$baseline" > "$baseline"' in tests_step["run"], (
+        "测试基线收缩不得只靠 `git checkout -- .`（回到 job 起始 HEAD 而非最新 origin/main）"
+    )
 
     pr = _step(job["steps"], "Create PR for coverage ratchet baseline")
     assert pr.get("with", {}).get("token") == "${{ secrets.PAT_FOR_CI }}"
@@ -597,6 +605,9 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
         "suppressions-baseline.json,complexity-baseline.json"
     ), "writer 必须限定只提交 5 份根目录非代码基线"
     assert pr.get("with", {}).get("delete-branch") is True
+    assert pr.get("if") == "steps.update_root.outputs.should_root_pr == 'true'", (
+        "无差异时不得执行 create-pull-request（须与测试基线 PR 对称，避免空跑刷新陈旧 bot PR）"
+    )
 
     tests_pr = _step(job["steps"], "Create PR for test baselines shrink")
     assert tests_pr.get("with", {}).get("branch") == "chore/test-baselines-shrink"
@@ -623,25 +634,55 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     # 缺省必须是「不退役」：删分支不可逆，输出缺失（未知）不得被当作「有差异」。
     for guard in ("${ROOT_PR:-true}", "${TESTS_PR:-true}"):
         assert guard in retire_run, f"退役必须用 {guard}（缺省不退役，避免未知态被当成可删）"
-    # 判据必须是「主干已覆盖该分支」（以 origin/<branch> 为基准跑同一套 guard），
-    # 而不是「本次重算无差异」——后者会在测量回落时误删已挣得的抬升。
-    for guard_cmd in (
-        'check_coverage_ratchet.py --guard --base "origin/$branch"',
-        'check_per_file_coverage.py --guard --base "origin/$branch"',
-        "scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json",
-        'ratchet_common.py --i18n-guard --base "origin/$branch"',
-    ):
-        assert guard_cmd in retire_run, f"退役判据缺少 {guard_cmd!r}"
-    assert "covered_by_main" in retire_run, "退役必须以 guard 结果作为「已被主干覆盖」判据"
-    assert 'if ! covered_by_main "$branch"; then' in retire_run, (
-        "退役放行条件必须是 covered_by_main 的 guard 结果，不得被短路成无条件关闭"
-    )
-    assert '|| echo "::warning::' in retire_run, "退役失败只许 warning（housekeeping 不得让写回 run 转红）"
+    _assert_retire_covers_all_baselines(retire_run)
     # 只允许退役两条固定分支：多写目标分支即可能误关他人 PR。
     assert retire_run.count('retire "chore/') == 2, "退役目标必须恰为两条固定分支"
     assert _step_index(job["steps"], "Create PR for test baselines shrink") < _step_index(
         job["steps"], "Retire superseded auto ratchet PRs"
     ), "退役必须在两条建 PR 之后（先建后判）"
+
+
+def _assert_retire_covers_all_baselines(retire_run: str) -> None:
+    """退役判据必须覆盖 ``chore/coverage-ratchet`` 承载的 5 份根目录基线。
+
+    该分支的 PR 可能只含静态基线收缩（无覆盖率变化）：漏检任一份，下一次
+    ``should_root_pr=false`` 就会把它判成「已被主干覆盖」并 ``gh pr close --delete-branch``。
+    """
+    # complexity 基线当前 mode=advisory：--advisory 会把「主干落后于分支」降级为 exit 0。
+    assert "--advisory" not in retire_run, (
+        "complexity 基线 mode=advisory 时 --advisory 会把「主干落后于分支」降级为 exit 0 而误关 PR，"
+        "退役判定必须用 --enforce 强制取到真实违规"
+    )
+    # 判据必须是「主干已覆盖该分支」（以 origin/<branch> 为基准跑同一套 guard），
+    # 而不是「本次重算无差异」——后者会在测量回落时误删已挣得的抬升。
+    for guard_cmd in (
+        'check_coverage_ratchet.py --guard --base "origin/$branch"',
+        'check_per_file_coverage.py --guard --base "origin/$branch"',
+        'check_redlines.py --guard --base "origin/$branch"',
+        'check_redlines.py --kind suppression --guard --base "origin/$branch"',
+        'check_redlines.py --kind complexity --enforce --guard --base "origin/$branch"',
+        "scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json",
+        'ratchet_common.py --i18n-guard --base "origin/$branch"',
+    ):
+        assert guard_cmd in retire_run, f"退役判据缺少 {guard_cmd!r}"
+    # 任一份基线领先主干都必须保留 PR，因此 5 个退出码必须全部参与合取。
+    for variable in ("overall", "per_file", "redlines", "suppressions", "complexity"):
+        assert f'[ "${variable}" -eq 0 ]' in retire_run, (
+            f"退役判据必须覆盖 {variable}（{variable} 非 0 即代表分支领先主干，须保留 PR）"
+        )
+    # 判定对象必须是最新 origin/main，而不是 job 起始 HEAD 的工作区（P1-2）。
+    assert "for baseline in coverage-baseline.json coverage-file-floors.json redlines-baseline.json" in retire_run, (
+        "退役前必须用 origin/main 覆盖 5 份根目录基线（被测对象 = 最新主干）"
+    )
+    assert 'git show "origin/main:$baseline" > "$baseline"' in retire_run, "退役判定不得基于陈旧 HEAD 的基线"
+    assert retire_run.index('git show "origin/main:$baseline"') < retire_run.index('retire "chore/coverage-ratchet"'), (
+        "工作区对齐 origin/main 必须早于退役调用（否则仍以陈旧基线判定）"
+    )
+    assert "covered_by_main" in retire_run, "退役必须以 guard 结果作为「已被主干覆盖」判据"
+    assert 'if ! covered_by_main "$branch"; then' in retire_run, (
+        "退役放行条件必须是 covered_by_main 的 guard 结果，不得被短路成无条件关闭"
+    )
+    assert '|| echo "::warning::' in retire_run, "退役失败只许 warning（housekeeping 不得让写回 run 转红）"
 
 
 def _assert_update_job_step_order(workflow: dict[str, Any]) -> None:
@@ -926,4 +967,40 @@ def test_mutation_retire_without_dominance_check_is_detected(workflow: dict[str,
     step = _step(mutated["jobs"][UPDATE_JOB]["steps"], "Retire superseded auto ratchet PRs")
     step["run"] = step["run"].replace('if ! covered_by_main "$branch"; then', "if false; then")
     with pytest.raises(AssertionError, match="covered_by_main"):
+        _assert_update_job_contract(mutated)
+
+
+def test_mutation_retire_complexity_advisory_is_detected(workflow: dict[str, Any]) -> None:
+    """complexity guard 退回 --advisory（基线 mode=advisory）即把「主干落后」读成 0，会误关有效 PR。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][UPDATE_JOB]["steps"], "Retire superseded auto ratchet PRs")
+    step["run"] = step["run"].replace("--kind complexity --enforce --guard", "--kind complexity --advisory --guard")
+    with pytest.raises(AssertionError, match="advisory"):
+        _assert_update_job_contract(mutated)
+
+
+def test_mutation_retire_drops_static_baseline_guard_is_detected(workflow: dict[str, Any]) -> None:
+    """退役判据少校验任一份静态基线，仅含该基线收缩的有效 PR 会被误关。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][UPDATE_JOB]["steps"], "Retire superseded auto ratchet PRs")
+    step["run"] = step["run"].replace("--kind suppression --guard", "--kind suppression --check")
+    with pytest.raises(AssertionError, match="suppression"):
+        _assert_update_job_contract(mutated)
+
+
+def test_mutation_retire_stale_workspace_baseline_is_detected(workflow: dict[str, Any]) -> None:
+    """退役判定不再对齐 origin/main，即回到「以 job 起始 HEAD 的陈旧基线做不可逆判定」。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][UPDATE_JOB]["steps"], "Retire superseded auto ratchet PRs")
+    step["run"] = step["run"].replace('git show "origin/main:$baseline" > "$baseline"', "true")
+    with pytest.raises(AssertionError, match="陈旧"):
+        _assert_update_job_contract(mutated)
+
+
+def test_mutation_root_pr_without_condition_is_detected(workflow: dict[str, Any]) -> None:
+    """根目录基线 PR 去掉 should_root_pr 条件即回到「无差异也空跑 create-pull-request」。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][UPDATE_JOB]["steps"], "Create PR for coverage ratchet baseline")
+    del step["if"]
+    with pytest.raises(AssertionError, match="should_root_pr"):
         _assert_update_job_contract(mutated)
