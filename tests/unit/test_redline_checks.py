@@ -2013,6 +2013,8 @@ class TestBaselineWriteAndPrune:
         document = json.loads(target.read_text(encoding="utf-8"))
         assert document["rules"]["R20"]["count"] == 1
         assert document["history"][-1]["kind"] == "bootstrap"
+        # 无 --expected-sha（分支/本地写入）不得把 HEAD 固化为锚：squash 合并后它必然不是 main 祖先
+        assert document["baseline_commit"] == "0" * 40
 
     def test_write_baseline_refuses_growth(self, tmp_path, monkeypatch):
         """已存在基线且出现新命中时拒绝写入（防止把新增违规洗白为存量）。"""
@@ -2076,6 +2078,65 @@ class TestBaselineWriteAndPrune:
 
         monkeypatch.setattr(module, "ROOT", tmp_path)
         assert module.main(["--allow-growth"]) == 2
+
+
+class TestRenameMapTrustAnchor:
+    """squash 合并后 base 侧锚点陈旧：只告警不阻断，改名基准恒取 ``RATCHET_GIT_BASE``。
+
+    回归背景：v2 基线锚点写入「写基线的分支 HEAD」，squash 合并后它永远不是 main 祖先；
+    旧实现从 base 侧读到该锚点即 fail-closed，导致所有 PR（含修复 PR）被永久死锁。
+    """
+
+    def _git(self, repo: Path, *args: str) -> str:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=ratchet-test",
+                "-c",
+                "user.email=ratchet-test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return result.stdout.strip()
+
+    def test_stale_anchor_warns_and_keeps_rename_inheritance(self, tmp_path, monkeypatch, capsys):
+        import check_redlines as module
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q")
+        default_branch = self._git(repo, "symbolic-ref", "--short", "HEAD")
+        (repo / "core").mkdir()
+        (repo / "core" / "a.py").write_text("print('a')\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "init")
+        # 侧分支提交：模拟 squash 合并前的功能分支 commit，永远不进入 main 祖先链
+        self._git(repo, "checkout", "-q", "-b", "side")
+        (repo / "side.txt").write_text("side\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "side")
+        stale_anchor = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "checkout", "-q", default_branch)
+        baseline = {"schema_version": module.BASELINE_SCHEMA_VERSION, "baseline_commit": stale_anchor}
+        (repo / "redlines-baseline.json").write_text(json.dumps(baseline), encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "baseline")
+        base_rev = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "mv", "core/a.py", "core/b.py")
+        self._git(repo, "commit", "-q", "-m", "rename")
+
+        monkeypatch.setattr(module.ratchet_common, "ROOT", repo)
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_rev)
+        assert module._load_rename_map() == {"core/a.py": "core/b.py"}
+        assert "不是 HEAD 祖先" in capsys.readouterr().err
 
 
 class TestR4SqlFreeze:

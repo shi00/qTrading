@@ -647,6 +647,25 @@ def test_check_inherits_watermark_across_rename(workdir: SimpleNamespace, monkey
     assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 0
 
 
+def test_stale_anchor_warns_and_uses_base_rev(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """squash 后 base 侧锚点陈旧：只告警，改名基准仍取 ``base_rev``（不 fail-closed）。"""
+    document = json.dumps({"schema_version": ratchet.SCHEMA_VERSION, "baseline_commit": "f" * 40})
+    monkeypatch.setattr(ratchet, "_file_text_in_rev", lambda rev, path: document)
+    monkeypatch.setattr(ratchet, "_git", lambda *args: SimpleNamespace(returncode=1))
+    seen: dict[str, str] = {}
+
+    def _detect(rev: str, *, cached: bool = False) -> dict[str, str]:
+        seen["rev"] = rev
+        return {"src/old.rs": "src/new.rs"}
+
+    monkeypatch.setattr(ratchet.ratchet_common, "detect_git_renames", _detect)
+    assert ratchet._load_rename_map("BASE") == {"src/old.rs": "src/new.rs"}
+    assert seen["rev"] == "BASE"
+    assert "不是 HEAD 祖先" in capsys.readouterr().err
+
+
 def test_check_source_completeness_flags_missing_files(
     workdir: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
 ) -> None:

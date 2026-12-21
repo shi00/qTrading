@@ -1093,11 +1093,10 @@ def _compute_source_tree_sha(rev: str) -> str:
 
 
 def _load_rename_map(base_rev: str) -> dict[str, str]:
-    """``RATCHET_GIT_BASE`` 可信重命名映射：从受信任基准读取 ``baseline_commit`` 再比较。
+    """``RATCHET_GIT_BASE`` 可信重命名映射：基准恒取 ``base_rev`` 本身。
 
-    - 基准为 v2 且带 ``baseline_commit``：以该 commit 为锚（必须为 HEAD 祖先，否则 fail-closed）；
-    - 基准为 v1（无 ``baseline_commit``）：以 ``RATCHET_GIT_BASE`` 自身为锚。
-    只信 git 中的基准文件，不信工作区可被 PR 修改的 ``baseline_commit``。
+    ``baseline_commit`` 仅为审计元数据：squash / rebase 使其陈旧时只告警，不再 fail-closed
+    （否则修复 PR 会被 base 侧旧锚点死锁）。只信 git 中的基准文件，不信工作区可被 PR 修改的值。
     """
     text = _file_text_in_rev(base_rev, FLOORS_NAME)
     anchor = base_rev
@@ -1110,9 +1109,12 @@ def _load_rename_map(base_rev: str) -> dict[str, str]:
             commit = raw.get("baseline_commit")
             if isinstance(commit, str) and commit:
                 _require_commit_sha(commit, f"{base_rev}:{FLOORS_NAME}.baseline_commit")
-                if _git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
-                    raise CoverageDataError(f"可信基准 {commit} 不是 HEAD 的祖先（浅历史或基线被回滚），fail-closed")
-                anchor = commit
+                if commit.strip("0") and _git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                    print(
+                        f"[WARN] 基线 baseline_commit {commit[:12]}… 不是 HEAD 祖先"
+                        f"（squash/rebase 历史重写），改名继承改用 {base_rev[:12]}… 为基准",
+                        file=sys.stderr,
+                    )
     try:
         return ratchet_common.detect_git_renames(anchor)
     except ratchet_common.RatchetError as exc:

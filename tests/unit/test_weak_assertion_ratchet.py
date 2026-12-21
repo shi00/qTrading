@@ -97,6 +97,34 @@ class TestRenameInheritance:
         monkeypatch.chdir(repo)
         assert load_rename_map(baseline_path) == {}
 
+    def test_stale_ci_anchor_warns_and_uses_base(self, tmp_path, monkeypatch, capsys):
+        """squash 后 base 侧锚点陈旧：只告警，改名继承仍以 ``--git-base`` 为基准。"""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        default_branch = _git(repo, "symbolic-ref", "--short", "HEAD")
+        source = repo / "tests" / "unit" / "test_a.py"
+        source.parent.mkdir(parents=True)
+        source.write_text("def test_a():\n    assert True\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "first")
+        _git(repo, "checkout", "-q", "-b", "side")
+        (repo / "side.txt").write_text("side\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "side")
+        stale_anchor = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "checkout", "-q", default_branch)
+        baseline_path = repo / "tests" / "weak_assertion_baseline.json"
+        _write_baseline(baseline_path, [], baseline_commit=stale_anchor)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "baseline")
+        base_rev = _git(repo, "rev-parse", "HEAD")
+        _git(repo, "mv", "tests/unit/test_a.py", "tests/unit/test_b.py")
+        _git(repo, "commit", "-q", "-m", "rename")
+        monkeypatch.chdir(repo)
+        assert load_rename_map(baseline_path, git_base=base_rev) == {"unit/test_a.py": "unit/test_b.py"}
+        assert "不是 HEAD 祖先" in capsys.readouterr().err
+
 
 class TestGuard:
     """--guard：schema 自洽 + baseline_commit 校验（不扫描）。"""

@@ -821,3 +821,22 @@ class TestWatermarkCeiling:
             step_bp=50,
         )
         assert watermark is not None and watermark.bp < gate._FULL_BP
+
+
+class TestRenameMapTrustAnchor:
+    """squash 后 base 侧锚点陈旧：只告警不阻断，改名基准恒取 ``base_rev``。"""
+
+    def test_stale_anchor_warns_and_uses_base_rev(self, monkeypatch, capsys):
+        document = json.dumps({"schema_version": gate.FLOORS_SCHEMA_VERSION, "baseline_commit": "f" * 40})
+        monkeypatch.setattr(gate, "_file_text_in_rev", lambda rev, path: document)
+        monkeypatch.setattr(gate, "_git", lambda *args: SimpleNamespace(returncode=1))
+        seen: dict[str, str] = {}
+
+        def _detect(rev: str, *, cached: bool = False) -> dict[str, str]:
+            seen["rev"] = rev
+            return {"core/a.py": "core/b.py"}
+
+        monkeypatch.setattr(gate.ratchet_common, "detect_git_renames", _detect)
+        assert gate._load_rename_map("BASE") == {"core/a.py": "core/b.py"}
+        assert seen["rev"] == "BASE"
+        assert "不是 HEAD 祖先" in capsys.readouterr().err
