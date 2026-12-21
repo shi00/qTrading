@@ -139,6 +139,31 @@ class TestRenameInheritance:
         assert load_rename_map(baseline_path, git_base=base_rev) == {"unit/test_a.py": "unit/test_b.py"}
         assert "不是 HEAD 祖先" in capsys.readouterr().err
 
+    def test_ancestor_git_base_anchor_spans_unwritten_window(self, tmp_path, monkeypatch):
+        """P2-2：基准版本的 ``baseline_commit`` 是 HEAD 祖先时作为改名锚。
+
+        跨 PR 未写回窗口：PR-A 的 ``git mv`` 已合入主干、自动写回 PR 尚未合并，于是 PR-B 的
+        ``--git-base``（merge-base）已在改名之后，只按它会得到空映射而丢失改名继承。
+        """
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        source = repo / "tests" / "unit" / "test_a.py"
+        source.parent.mkdir(parents=True)
+        source.write_text("def test_a():\n    assert True\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "first")
+        anchor = _git(repo, "rev-parse", "HEAD")
+        baseline_path = repo / "tests" / "weak_assertion_baseline.json"
+        _write_baseline(baseline_path, [], baseline_commit=anchor)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "baseline")
+        _git(repo, "mv", "tests/unit/test_a.py", "tests/unit/test_b.py")
+        _git(repo, "commit", "-q", "-m", "rename")
+        merge_base = _git(repo, "rev-parse", "HEAD")
+        monkeypatch.chdir(repo)
+        assert load_rename_map(baseline_path, git_base=merge_base) == {"unit/test_a.py": "unit/test_b.py"}
+
 
 class TestGuard:
     """--guard：schema 自洽 + baseline_commit 校验（不扫描）。"""

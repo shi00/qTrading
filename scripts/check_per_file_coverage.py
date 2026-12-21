@@ -1096,10 +1096,14 @@ def _compute_source_tree_sha(rev: str) -> str:
 
 
 def _load_rename_map(base_rev: str) -> dict[str, str]:
-    """``RATCHET_GIT_BASE`` 可信重命名映射：基准恒取 ``base_rev`` 本身。
+    """可信重命名映射：基准优先取基准版本的 ``baseline_commit``，否则回退 ``base_rev``。
 
-    ``baseline_commit`` 仅为审计元数据：squash / rebase 使其陈旧时只告警，不再 fail-closed
-    （否则修复 PR 会被 base 侧旧锚点死锁）。只信 git 中的基准文件，不信工作区可被 PR 修改的值。
+    ``baseline_commit`` 是「上次写回时的提交」：它是 HEAD 祖先（且非全 0）时，跨 PR 未写回
+    窗口（PR-A 的 ``git mv`` 已合入、自动写回 PR 尚未合并）里的改名为 diff 基准所需——此时
+    ``base_rev``（merge-base）已在改名之后，只按它检测会返回空映射，PR-B 因基线仍是旧路径而
+    丢失改名继承（P2-2）。锚点陈旧（squash / rebase 后不是 HEAD 祖先）或全 0 时只告警并回退
+    ``base_rev``，不 fail-closed（否则修复 PR 会被 base 侧旧锚点死锁）。只信 git 中的基准文件，
+    不信工作区可被 PR 修改的值。
     """
     text = _file_text_in_rev(base_rev, FLOORS_NAME)
     anchor = base_rev
@@ -1112,10 +1116,12 @@ def _load_rename_map(base_rev: str) -> dict[str, str]:
             commit = raw.get("baseline_commit")
             if isinstance(commit, str) and commit:
                 _require_commit_sha(commit, f"{base_rev}:{FLOORS_NAME}.baseline_commit")
-                if commit.strip("0") and _git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                if commit.strip("0") and _git("merge-base", "--is-ancestor", commit, "HEAD").returncode == 0:
+                    anchor = commit
+                else:
                     print(
-                        f"[WARN] 基线 baseline_commit {commit[:12]}… 不是 HEAD 祖先"
-                        f"（squash/rebase 历史重写），改名继承改用 {base_rev[:12]}… 为基准",
+                        f"[WARN] 基线 baseline_commit {commit[:12]}… 不是 HEAD 祖先（全 0 占位，"
+                        f"或 squash/rebase 历史重写），改名继承改用 {base_rev[:12]}… 为基准",
                         file=sys.stderr,
                     )
     try:
@@ -1592,12 +1598,25 @@ def run_write_floors(
     noise_margin_bp, step_bp = existing.noise_margin_bp, existing.step_bp
 
     # 高水位迁键：仅 watermarks 自动继承（floors 重命名须开发者同 PR 原子删条目）。
+    # 锚必须可用（非全 0 / 合法格式 / HEAD 祖先）：全 0 占位符与 squash-rebase 后的孤儿锚会让
+    # `git diff` 直接失败，浅克隆缺对象同理——旧实现只判真值即调用，导致写回 job 以 exit 2
+    # 终止（P2-2）。不可用时安全跳过迁键并告警，水位保留旧键（不静默丢失）。
     renames: dict[str, str] = {}
     if existing.baseline_commit:
         try:
-            renames = ratchet_common.detect_git_renames(existing.baseline_commit)
+            anchor = ratchet_common.usable_rename_anchor(existing.baseline_commit)
         except ratchet_common.RatchetError as exc:
-            raise CoverageDataError(f"重命名检测失败（{existing.baseline_commit}）: {exc}") from exc
+            raise CoverageDataError(f"改名锚校验失败（{existing.baseline_commit}）: {exc}") from exc
+        if anchor is None:
+            print(
+                f"::warning::基线 baseline_commit {existing.baseline_commit[:12]}… 不可用作改名基准"
+                "（全 0 占位 / 非 HEAD 祖先或浅历史缺对象 / 非法格式），本次安全跳过 watermarks 迁键",
+            )
+        else:
+            try:
+                renames = ratchet_common.detect_git_renames(anchor)
+            except ratchet_common.RatchetError as exc:
+                raise CoverageDataError(f"重命名检测失败（{anchor}）: {exc}") from exc
     migrated_watermarks = _migrate_watermarks(existing.watermarks, renames)
 
     updated_floors: dict[str, int] = {}

@@ -915,7 +915,7 @@ class TestWatermarkCeiling:
 
 
 class TestRenameMapTrustAnchor:
-    """squash 后 base 侧锚点陈旧：只告警不阻断，改名基准恒取 ``base_rev``。"""
+    """squash 后 base 侧锚点陈旧：只告警不阻断，改名基准回退 ``base_rev``。"""
 
     def test_stale_anchor_warns_and_uses_base_rev(self, monkeypatch, capsys):
         document = json.dumps({"schema_version": gate.FLOORS_SCHEMA_VERSION, "baseline_commit": "f" * 40})
@@ -931,6 +931,51 @@ class TestRenameMapTrustAnchor:
         assert gate._load_rename_map("BASE") == {"core/a.py": "core/b.py"}
         assert seen["rev"] == "BASE"
         assert "不是 HEAD 祖先" in capsys.readouterr().err
+
+    def test_zero_anchor_warns_and_uses_base_rev(self, monkeypatch, capsys):
+        """全 0 占位锚（``git rev-parse`` 失败哨兵）同样回退 ``base_rev`` 并告警（P2-2）。"""
+        document = json.dumps({"schema_version": gate.FLOORS_SCHEMA_VERSION, "baseline_commit": "0" * 40})
+        monkeypatch.setattr(gate, "_file_text_in_rev", lambda rev, path: document)
+        monkeypatch.setattr(gate, "_git", lambda *args: SimpleNamespace(returncode=0))
+        seen: dict[str, str] = {}
+
+        def _detect(rev: str, *, cached: bool = False) -> dict[str, str]:
+            seen["rev"] = rev
+            return {}
+
+        monkeypatch.setattr(gate.ratchet_common, "detect_git_renames", _detect)
+        assert gate._load_rename_map("BASE") == {}
+        assert seen["rev"] == "BASE", "全 0 锚不得传给 git diff"
+        assert "不是 HEAD 祖先" in capsys.readouterr().err
+
+
+class TestRenameAnchorCrossPrWindow:
+    """P2-2：``baseline_commit`` 是 HEAD 祖先时必须作为改名锚。
+
+    跨 PR 未写回窗口：PR-A 的 ``git mv`` 已合入主干、自动写回 PR 尚未合并，于是 PR-B 的
+    ``base_rev``（merge-base）已在改名之后，只按它会得到空映射而丢失改名继承。
+    """
+
+    def test_ancestor_anchor_spans_unwritten_rename_window(self, git_repo, monkeypatch, capsys):
+        _patch_head_config(monkeypatch)
+        (git_repo / gate.PYPROJECT_NAME).write_text(PYPROJECT_TEXT, encoding="utf-8")
+        source = git_repo / "core" / "a.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("x = 1\n", encoding="utf-8")
+        anchor = _commit_all(git_repo, "source")
+        # 基线写回时的锚点：此时清单仍登记旧路径（自动写回 PR 尚未合并）
+        (git_repo / gate.FLOORS_NAME).write_text(
+            json.dumps(_watermark_doc({"core/a.py": {"bp": 8950, "missing": 10}}, baseline_commit=anchor)),
+            encoding="utf-8",
+        )
+        _commit_all(git_repo, "baseline")
+        # PR-A：改名合入主干（基线未被吸收）
+        _git_in(git_repo, "mv", "core/a.py", "core/b.py")
+        merge_base = _commit_all(git_repo, "rename")
+        # PR-B 基于改名后的主干切出：以 merge-base 为基准检测不到任何改名
+        assert gate.ratchet_common.detect_git_renames(merge_base) == {}
+        assert gate._load_rename_map(merge_base) == {"core/a.py": "core/b.py"}
+        assert "不是 HEAD 祖先" not in capsys.readouterr().err
 
 
 # ============================================================================
@@ -1190,3 +1235,54 @@ class TestWriteFloorsRenameMigration:
         assert floors.read_text(encoding="utf-8") == before_text
         assert floors.stat().st_mtime_ns == before_mtime
         assert "无需变更" in capsys.readouterr().out
+
+
+class TestWriteFloorsUnusableAnchor:
+    """P2-2：``baseline_commit`` 不可用（全 0 / 非祖先）时写回不得崩溃。
+
+    旧实现只判 ``if existing.baseline_commit:`` 即调用 ``detect_git_renames``：全 0 占位符
+    会让 ``git diff`` 直接失败，写回 job 以 exit 2 终止（水位永不更新）。
+    """
+
+    def _seed(self, repo: Path, monkeypatch: pytest.MonkeyPatch, anchor: str) -> Path:
+        _patch_head_config(monkeypatch, caps=[("core/", 95)])
+        (repo / gate.PYPROJECT_NAME).write_text(PYPROJECT_TEXT, encoding="utf-8")
+        source = repo / "core" / "a.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("x = 1\n", encoding="utf-8")
+        _commit_all(repo, "base")
+        floors = _install_floors(
+            repo, _watermark_doc({"core/a.py": {"bp": 8950, "missing": 10}}, baseline_commit=anchor)
+        )
+        _git_in(repo, "mv", "core/a.py", "core/b.py")
+        return floors
+
+    def test_zero_anchor_skips_migration_with_warning(self, git_repo: Path, monkeypatch, capsys):
+        floors = self._seed(git_repo, monkeypatch, "0" * 40)
+        coverage = _write_coverage(git_repo, {"core/b.py": 90.0})
+        assert _run_write(git_repo, coverage, floors) == 0, "全 0 锚不得让写回以 exit 2 崩溃"
+        out = capsys.readouterr().out
+        assert "::warning::" in out
+        assert "baseline_commit" in out
+        watermarks = json.loads(floors.read_text(encoding="utf-8"))["watermarks"]
+        assert "core/a.py" not in watermarks, "跳过的迁键不得把旧键留在清单里"
+        assert watermarks["core/b.py"]["bp"] == 8950, "新路径按实测建档（实测 90% → 8950bp）"
+
+    def test_orphan_anchor_skips_migration_with_warning(self, git_repo: Path, monkeypatch, capsys):
+        """squash / rebase 后的孤儿锚（非 HEAD 祖先）同样安全跳过，不 fail-closed。"""
+        _patch_head_config(monkeypatch, caps=[("core/", 95)])
+        (git_repo / gate.PYPROJECT_NAME).write_text(PYPROJECT_TEXT, encoding="utf-8")
+        source = git_repo / "core" / "a.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("x = 1\n", encoding="utf-8")
+        _commit_all(git_repo, "base")
+        _git_in(git_repo, "checkout", "-q", "-b", "side")
+        (git_repo / "side.txt").write_text("side\n", encoding="utf-8")
+        orphan = _commit_all(git_repo, "side")
+        _git_in(git_repo, "checkout", "-q", "-")
+        floors = _install_floors(
+            git_repo, _watermark_doc({"core/a.py": {"bp": 8950, "missing": 10}}, baseline_commit=orphan)
+        )
+        coverage = _write_coverage(git_repo, {"core/a.py": 90.0})
+        assert _run_write(git_repo, coverage, floors) == 0
+        assert "::warning::" in capsys.readouterr().out

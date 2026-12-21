@@ -911,9 +911,11 @@ def load_rename_map(baseline_path: Path, *, git_base: str | None = None, cached:
     """baseline 路径的 ``git diff -M50%`` 改名映射（键为相对 ``tests/`` 的路径）。
 
     与 ``scripts/check_redlines.py`` 同一套信任模型：CI（``RATCHET_GIT_BASE`` / ``--git-base``）
-    的改名基准恒取 base rev 本身；base 基线中的 ``baseline_commit`` 仅为审计元数据，squash /
-    rebase 使其陈旧时只告警、不再 fail-closed（否则修复 PR 会被 base 侧旧锚点死锁）。本地
-    pre-commit（``cached=True``）比较到 index，未提交的 ``git mv`` 同样被继承。
+    / 基准版本基线中的 ``baseline_commit`` 同时满足「非全 0 且是 HEAD 祖先」时优先用它——跨 PR
+    未写回窗口（PR-A 的 ``git mv`` 已合入、自动写回 PR 未合并）里 base rev 已在改名之后，只按它
+    会返回空映射而丢失改名继承（P2-2）；锚点陈旧（squash / rebase 后不是 HEAD 祖先）时只告警、
+    回退 base rev，不再 fail-closed（否则修复 PR 会被 base 侧旧锚点死锁）。本地 pre-commit
+    （``cached=True``）比较到 index，未提交的 ``git mv`` 同样被继承。
 
     入口先校验 ``HEAD`` 可解析：非 Git 解压快照 / 空仓 / ``GIT_DIR`` 指向错误时无改名可得，
     直接返回空映射（与 ``check_redlines._load_rename_map`` 同一条契约）——否则基线里
@@ -935,7 +937,9 @@ def load_rename_map(baseline_path: Path, *, git_base: str | None = None, cached:
             if isinstance(raw, dict):
                 value = raw.get("baseline_commit")
                 if isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value) and value.strip("0"):
-                    if _git_run("merge-base", "--is-ancestor", value, "HEAD").returncode != 0:
+                    if _git_run("merge-base", "--is-ancestor", value, "HEAD").returncode == 0:
+                        anchor = value
+                    else:
                         print(
                             f"[WARN] 基线 baseline_commit {value[:12]}… 不是 HEAD 祖先"
                             f"（squash/rebase 历史重写），改名继承改用 {env_base[:12]}… 为基准",

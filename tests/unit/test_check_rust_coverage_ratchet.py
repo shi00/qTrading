@@ -502,6 +502,27 @@ def test_write_records_denominator_only_when_no_raise(workdir: SimpleNamespace) 
     assert data["last_observed"]["total"] == 100
 
 
+def test_write_skips_rename_migration_on_zero_baseline_commit(
+    workdir: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-2：``baseline_commit`` 为全 0 占位时写回不得崩溃（旧实现 exit 2），只告警跳过迁键。"""
+    _write_baseline(
+        workdir,
+        _v2(
+            {"src/old.rs": {"bp": 9500, "missing": 2}},
+            baseline_commit="0" * 40,
+            last_observed=_last_observed(84, 100),
+        ),
+    )
+    _write_lcov(workdir, [(index, 1 if index <= 90 else 0) for index in range(1, 101)], file_name="src/new.rs")
+    assert _write(workdir) == 0, "全 0 锚不得让写回以 exit 2 崩溃"
+    out = capsys.readouterr().out
+    assert "::warning::" in out
+    assert "baseline_commit" in out
+    data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
+    assert list(data["files"]) == ["src/new.rs"], "跳过的迁键不得把旧键留在清单里（按实测回收）"
+
+
 def test_write_requires_run_url(workdir: SimpleNamespace) -> None:
     _write_baseline(workdir, _baseline())
     _write_lcov(workdir, [(1, 1)])
@@ -742,6 +763,25 @@ def test_stale_anchor_warns_and_uses_base_rev(
     assert ratchet._load_rename_map("BASE") == {"src/old.rs": "src/new.rs"}
     assert seen["rev"] == "BASE"
     assert "不是 HEAD 祖先" in capsys.readouterr().err
+
+
+def test_ancestor_anchor_spans_unwritten_rename_window(
+    rust_repo: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """P2-2：基准版本的 ``baseline_commit`` 是 HEAD 祖先时作为改名锚。
+
+    跨 PR 未写回窗口：PR-A 的 ``git mv`` 已合入主干、自动写回 PR 尚未合并，于是 PR-B 的
+    ``base_rev``（merge-base）已在改名之后，只按它会返回空映射而丢失改名继承。
+    """
+    repo = rust_repo.repo
+    baseline = _v2({"src/old.rs": {"bp": 9500, "missing": 2}}, baseline_commit=rust_repo.base)
+    (repo / BASELINE_NAME).write_text(json.dumps(baseline), encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "baseline")
+    merge_base = _git(repo, "rev-parse", "HEAD")
+    assert ratchet.ratchet_common.detect_git_renames(merge_base) == {}, "基准 rev 已在改名之后"
+    assert ratchet._load_rename_map(merge_base) == {"src/old.rs": "src/new.rs"}
+    assert "不是 HEAD 祖先" not in capsys.readouterr().err
 
 
 def test_check_source_completeness_flags_missing_files(

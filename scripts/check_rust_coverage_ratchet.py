@@ -476,11 +476,13 @@ def _to_sidecar_renames(raw: Mapping[str, str]) -> dict[str, str]:
 
 
 def _load_rename_map(base_rev: str) -> dict[str, str]:
-    """``RATCHET_GIT_BASE`` 可信重命名映射（``-M50%``）：基准恒取 ``base_rev``。
+    """可信重命名映射（``-M50%``）：基准优先取基准版本的 ``baseline_commit``，否则回退 ``base_rev``。
 
-    v2 基线里的 ``baseline_commit`` 仅为审计元数据：squash / rebase 使其陈旧时只告警，
-    仍以 ``base_rev`` 为锚，避免修复 PR 被 base 侧旧锚点死锁；只信 git 中的基准文件，
-    不信工作区里可被 PR 修改的值。
+    ``baseline_commit`` 是「上次写回时的提交」：它是 HEAD 祖先（且非全 0）时必须作为锚——跨 PR
+    未写回窗口（PR-A 的 ``git mv`` 已合入、自动写回 PR 尚未合并）里 ``base_rev`` 已在改名之后，
+    只按它检测会返回空映射，PR-B 丢失改名继承（P2-2）。锚点陈旧（squash / rebase 后的孤儿提交
+    或浅历史缺对象）与全 0 占位时只告警并回退 ``base_rev``，不 fail-closed（否则修复 PR 会被
+    base 侧旧锚点死锁）；只信 git 中的基准文件，不信工作区里可被 PR 修改的值。
     """
     text = _file_text_in_rev(base_rev, BASELINE_NAME)
     anchor = base_rev
@@ -494,10 +496,12 @@ def _load_rename_map(base_rev: str) -> dict[str, str]:
             if isinstance(commit, str) and commit:
                 if not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit):
                     raise RatchetInputError(f"{base_rev}:{BASELINE_NAME}.baseline_commit 非法: {commit!r}")
-                if commit.strip("0") and _git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                if commit.strip("0") and _git("merge-base", "--is-ancestor", commit, "HEAD").returncode == 0:
+                    anchor = commit
+                else:
                     print(
-                        f"[WARN] 基线 baseline_commit {commit[:12]}… 不是 HEAD 祖先"
-                        f"（squash/rebase 历史重写），改名继承改用 {base_rev[:12]}… 为基准",
+                        f"[WARN] 基线 baseline_commit {commit[:12]}… 不是 HEAD 祖先（全 0 占位，"
+                        f"或 squash/rebase 历史重写），改名继承改用 {base_rev[:12]}… 为基准",
                         file=sys.stderr,
                     )
     try:
@@ -1107,12 +1111,26 @@ def run_write(args: argparse.Namespace) -> int:
 
     # 逐文件：迁键 → 抬升/建档 → 回收已删除文件。整体未抬升时也要独立写回（解耦早退）。
     existing_files = baseline_files(baseline)
+    # 迁键锚必须可用（非全 0 / 合法格式 / HEAD 祖先）：全 0 占位符与 squash-rebase 后的孤儿锚
+    # 会让 `git diff` 直接失败（P2-2 旧实现只判真值即调用，写回 job 以 exit 2 终止）。不可用时
+    # 安全跳过迁键并告警，旧键随实测回收、新键按实测建档，不静默丢水位。
     renames: dict[str, str] = {}
-    if baseline.get("baseline_commit"):
+    baseline_commit = baseline.get("baseline_commit")
+    if baseline_commit:
         try:
-            renames = _to_sidecar_renames(ratchet_common.detect_git_renames(baseline["baseline_commit"]))
+            anchor = ratchet_common.usable_rename_anchor(baseline_commit)
         except ratchet_common.RatchetError as exc:
-            raise RatchetInputError(f"重命名检测失败（{baseline['baseline_commit']}）: {exc}") from exc
+            raise RatchetInputError(f"改名锚校验失败（{baseline_commit}）: {exc}") from exc
+        if anchor is None:
+            print(
+                f"::warning::基线 baseline_commit {str(baseline_commit)[:12]}… 不可用作改名基准"
+                "（全 0 占位 / 非 HEAD 祖先或浅历史缺对象 / 非法格式），本次安全跳过逐文件迁键"
+            )
+        else:
+            try:
+                renames = _to_sidecar_renames(ratchet_common.detect_git_renames(anchor))
+            except ratchet_common.RatchetError as exc:
+                raise RatchetInputError(f"重命名检测失败（{anchor}）: {exc}") from exc
     migrated = _migrate_files(existing_files, renames)
     step_bp = int(baseline.get("file_step_bp", FILE_STEP_BP))
     cap_bp = int(baseline.get("file_cap_bp", FILE_CAP_BP))
