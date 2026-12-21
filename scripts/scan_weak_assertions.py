@@ -911,7 +911,8 @@ def load_rename_map(baseline_path: Path, *, git_base: str | None = None, cached:
     """baseline 路径的 ``git diff -M50%`` 改名映射（键为相对 ``tests/`` 的路径）。
 
     与 ``scripts/check_redlines.py`` 同一套信任模型：CI（``RATCHET_GIT_BASE`` / ``--git-base``）
-    只信 base 版本基线中的 ``baseline_commit``（必须为 HEAD 祖先，否则 fail-closed）；本地
+    的改名基准恒取 base rev 本身；base 基线中的 ``baseline_commit`` 仅为审计元数据，squash /
+    rebase 使其陈旧时只告警、不再 fail-closed（否则修复 PR 会被 base 侧旧锚点死锁）。本地
     pre-commit（``cached=True``）比较到 index，未提交的 ``git mv`` 同样被继承。
     """
     env_base = (git_base or "").strip() or _git_base_env()
@@ -928,10 +929,13 @@ def load_rename_map(baseline_path: Path, *, git_base: str | None = None, cached:
                 raise ScanInputError(f"{env_base}:{_BASELINE_FILE_REL} 不是合法 JSON") from exc
             if isinstance(raw, dict):
                 value = raw.get("baseline_commit")
-                if isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value):
+                if isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value) and value.strip("0"):
                     if _git_run("merge-base", "--is-ancestor", value, "HEAD").returncode != 0:
-                        raise ScanInputError(f"可信基准 baseline_commit {value} 不是 HEAD 祖先，fail-closed")
-                    anchor = value
+                        print(
+                            f"[WARN] 基线 baseline_commit {value[:12]}… 不是 HEAD 祖先"
+                            f"（squash/rebase 历史重写），改名继承改用 {env_base[:12]}… 为基准",
+                            file=sys.stderr,
+                        )
     else:
         anchor = _workspace_baseline_commit(baseline_path) or ""
         if not anchor:

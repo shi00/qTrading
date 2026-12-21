@@ -2021,9 +2021,9 @@ def _git_base_env() -> str:
 def _load_rename_map(local_document: dict[str, typing.Any] | None = None) -> dict[str, str]:
     """基线路径的 ``git diff -M50%`` 改名映射 ``旧路径 → 新路径``。
 
-    - CI（``RATCHET_GIT_BASE`` 已注入）：只信 git 中该版本的基线文件，v2 取
-      ``baseline_commit`` 为锚（必须为 HEAD 祖先，否则 fail-closed），v1 安全回退为
-      ``RATCHET_GIT_BASE`` 自身；
+    - CI（``RATCHET_GIT_BASE`` 已注入）：改名基准恒取 ``RATCHET_GIT_BASE`` 自身（merge-base /
+      before，天然是 HEAD 祖先）；v2 基线里的 ``baseline_commit`` 仅为审计元数据，squash /
+      rebase 导致其陈旧时只告警、不再阻断（否则修复 PR 会被 base 侧旧锚点永久死锁）；
     - 本地 pre-commit（未注入）：若工作区基线为 v2 则取其 ``baseline_commit``，v1 回退为
       ``HEAD``；比较到 index（``--cached``），尚未提交的 staged ``git mv`` 同样被继承。
       rebase 等历史重写导致锚点不再是 HEAD 祖先时降级为 HEAD 并告警（本地不阻断提交）。
@@ -2041,12 +2041,13 @@ def _load_rename_map(local_document: dict[str, typing.Any] | None = None) -> dic
                     raise RedlineBaselineError(f"{env_base}:{BASELINE_NAME} 不是合法 JSON: {exc}") from exc
                 if isinstance(raw, dict) and raw.get("schema_version") == BASELINE_SCHEMA_VERSION:
                     commit = raw.get("baseline_commit")
-                    if isinstance(commit, str) and _COMMIT_SHA_RE.fullmatch(commit):
+                    if isinstance(commit, str) and _COMMIT_SHA_RE.fullmatch(commit) and commit.strip("0"):
                         if ratchet_common.run_git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
-                            raise RedlineBaselineError(
-                                f"可信基准 {commit} 不是 HEAD 的祖先（浅历史或基线被回滚），fail-closed"
+                            print(
+                                f"[WARN] 基线 baseline_commit {commit[:12]}… 不是 HEAD 祖先"
+                                f"（squash/rebase 历史重写），改名继承改用 {env_base[:12]}… 为基准",
+                                file=sys.stderr,
                             )
-                        anchor = commit
             return ratchet_common.detect_git_renames(anchor)
         anchor = ""
         if local_document is not None and local_document.get("schema_version") == BASELINE_SCHEMA_VERSION:
@@ -2848,21 +2849,14 @@ def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
     if previous is None:
         history: list[object] = []
         kind = "bootstrap"
-        baseline_commit = _resolve_head_sha()
     else:
         history = list(previous["history"])
         kind = "grow" if growth else "shrink"
-        previous_commit = previous.get("baseline_commit") if previous_is_v2 else None
-        baseline_commit = (
-            previous_commit
-            if isinstance(previous_commit, str) and _COMMIT_SHA_RE.fullmatch(previous_commit)
-            else _resolve_head_sha()
-        )
+    # 锚点只由 --expected-sha（main 写回）提供：分支 HEAD 在 squash 合并后必然不再是 main 祖先，
+    # 固化它只会制造陈旧锚点并让所有 PR 在 base 侧读取到失效锚点；无锚写全 0，运行时按
+    # RATCHET_GIT_BASE（CI）/ HEAD（本地）解析。
     expected_sha = (args.expected_sha or "").strip()
-    if prune_only and expected_sha and _COMMIT_SHA_RE.fullmatch(expected_sha):
-        baseline_commit = expected_sha
-    elif prune_only and renames and baseline_commit.strip("0"):
-        baseline_commit = _resolve_head_sha()
+    baseline_commit = expected_sha if _COMMIT_SHA_RE.fullmatch(expected_sha) else "0" * 40
     if previous is None:
         history.append({"kind": "bootstrap", "at": now, "reason": args.reason.strip()})
     elif growth:
@@ -2880,7 +2874,7 @@ def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
         "description": (
             "R20/R21/R24/R4_sql 存量命中指纹冻结基线：指纹 = 规则|相对路径|命中形态|描述 的 SHA-256 前 16 位，"
             "行号不入指纹；只允许收缩，基线外新增命中即阻断。冻结仅表示「存量待整改」，不构成违规合法化。"
-            "baseline_commit 为改名继承的信任锚（git diff -M50%）。"
+            "baseline_commit 为改名继承的审计锚（运行时按 RATCHET_GIT_BASE / HEAD 解析，不参与阻断）。"
         ),
         "baseline_commit": baseline_commit,
         "updated_at": now,
