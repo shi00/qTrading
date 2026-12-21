@@ -135,7 +135,7 @@
 | R1 | **架构越界** | core/ 导入任何其他层模块；data/ 导入 services/strategies/ui/；services/ 导入 strategies/ui/；strategies/ 导入 ui/ | pre-commit（import-linter 3 条契约） |
 | R2 | **异常吞没** | 吞没 asyncio.CancelledError (必须 raise 以配合优雅停机) | CI-test（部分覆盖） |
 | R3 | **模糊压制** | 使用 # type: ignore 时不带 [error-code]（人类理由写在方括号外，格式 # type: ignore[错误码]  # 原因；pre-commit 强制拦截） | pre-commit |
-| R4 | **SQL 注入** | 在 asyncpg 原生查询中使用 %s 占位符（必须用 $1, $2, ...）；亦禁止 SQL 字面量赋值、f-string 拼接 SQL、text(f...) f-string 形态及测试文件内同类写法（SQL 必须参数化，或经 text() 常量承载） | pre-commit（check_redlines.py） |
+| R4 | **SQL 注入** | 在 asyncpg 原生查询中使用 %s 占位符（必须用 $1, $2, ...）；亦禁止 SQL 字面量赋值、f-string 拼接 SQL、text(f...) f-string 形态及测试文件内同类写法（SQL 必须参数化，或经 text() 常量承载） | pre-commit（check_redlines.py；f-string / 字符串拼接 SQL 模板由 R4_sql 存量指纹冻结 + 新增即阻断，基线 redlines-baseline.json 受 CODEOWNERS 审批） |
 | R5 | **僵尸引擎操作** | 在 disposed 的引擎上执行数据库操作（DAO/维护流程必须检查引擎状态；已释放时抛出或传播 EngineDisposedError；应用服务层轮询循环的优雅停止不在其内，此类既有偏离经 exceptions.yml 登记） | 仅人工评审 |
 | R6 | **过时类型注解** | 使用 Union[X, Y] / Optional[X] (必须使用 X \| Y / X \| None) | ruff |
 | R7 | **测试状态污染** | 单例未隔离 (单元测试由 tests/unit/conftest.py 的 _reset_all_singletons autouse fixture 自动重置注册单例；需精细控制单例初始化状态时使用 tests/conftest.py 的 singleton_state 上下文管理器) | CI-test（全量） |
@@ -150,7 +150,7 @@
 | R16 | **UI 阻塞主循环** | 在 Flet 事件处理器中同步执行 IO/CPU 密集任务 (必须 await ThreadPoolManager.run_async() 提交)；@ft.component 渲染函数顶层不得执行 logger/print 副作用（UIX-10，须迁入 use_effect 或事件回调） | pre-commit（check_redlines.py） + 仅人工评审 |
 | R17 | **保留字作字段** | 禁止使用数字开头、包含特殊字符或 SQL 保留字作为表名或列名（必须使用 ORM name= 属性映射，禁止拼接该列名的裸 SQL） | 仅人工评审 |
 | R18 | **未隔离开发** | 新特性、重构、跨多文件修改任务未启用 git worktree 隔离即在主工作区开发（豁免：单文件文档纯改、单行修复、bug 复现脚本、.worktrees/ 内已有隔离） | 仅人工评审 |
-| R19 | **未配套测试的业务逻辑变更** | 新增或修改业务逻辑未同步新增/更新单测（覆盖率门槛与最小验证子集见 CONTRIBUTING.md「测试规范」与「变更类型 → 最小验证子集」；由 scripts/check_diff_coverage.py / scripts/check_per_file_coverage.py 强制） | CI-test（check_diff_coverage + check_per_file_coverage） |
+| R19 | **未配套测试的业务逻辑变更** | 新增或修改业务逻辑未同步新增/更新单测（覆盖率门槛与最小验证子集见 CONTRIBUTING.md「测试规范」与「变更类型 → 最小验证子集」；由 scripts/check_diff_coverage.py / scripts/check_per_file_coverage.py 强制，整体覆盖率与 Rust sidecar 行覆盖率由 scripts/check_coverage_ratchet.py / scripts/check_rust_coverage_ratchet.py 的单调棘轮守护） | CI-test（check_diff_coverage + check_per_file_coverage + check_coverage_ratchet + check_rust_coverage_ratchet） |
 | R20 | **单位未核对的量纲比较** | 策略/回测中对已知金额、数量列（north_money / net_amount / amount / total_mv / circ_mv / vol）的裸数值比较，调用链上无显式单位换算即违规（必须经 threshold_in_data_unit() 统一入口换算后再比较） | pre-commit（check_redlines.py，存量指纹冻结 + 新增即阻断；基线 redlines-baseline.json 受 CODEOWNERS 审批）+ 仅人工评审 |
 | R21 | **缺失值伪装** | 业务语义字段（score / ai_score / confidence 等）缺失必须用 None/哨兵表示，禁止填充业务上合法的具体值（0 分、50% 置信度、空表视为「无限制」）；变体（BT-03）：「可信度元数据在持久化边界丢失」——data_warnings / failed_signal_dates / 配置快照等已知不可信信号落库后被丢弃、UI 渲染为「无问题」，等同把「已知不可信」伪装成「无信息」 | pre-commit（check_redlines.py，存量指纹冻结 + 新增即阻断；基线 redlines-baseline.json 受 CODEOWNERS 审批）+ 仅人工评审 |
 | R22 | **水位线单调性** | checkpoint / 高水位语义的持久化状态（如 set_app_state 写入的断点续传水位），写入必须单调（优先 *_max 语义或 GREATEST 保护），且单测必须含乱序写入用例并断言最终值为最大值 | pre-commit（check_redlines.py）+ 仅人工评审 |

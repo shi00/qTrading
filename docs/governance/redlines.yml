@@ -71,7 +71,7 @@ redlines:
   - id: R4
     title: SQL 注入
     description: "在 asyncpg 原生查询中使用 %s 占位符（必须用 $1, $2, ...）；亦禁止 SQL 字面量赋值、f-string 拼接 SQL、text(f...) f-string 形态及测试文件内同类写法（SQL 必须参数化，或经 text() 常量承载）"
-    enforcement: "pre-commit（check_redlines.py）"
+    enforcement: "pre-commit（check_redlines.py；f-string / 字符串拼接 SQL 模板由 R4_sql 存量指纹冻结 + 新增即阻断，基线 redlines-baseline.json 受 CODEOWNERS 审批）"
     checks:
       - check_R4
       - check_R4_literal_assignments
@@ -217,8 +217,8 @@ redlines:
 
   - id: R19
     title: 未配套测试的业务逻辑变更
-    description: "新增或修改业务逻辑未同步新增/更新单测（覆盖率门槛与最小验证子集见 CONTRIBUTING.md「测试规范」与「变更类型 → 最小验证子集」；由 scripts/check_diff_coverage.py / scripts/check_per_file_coverage.py 强制）"
-    enforcement: "CI-test（check_diff_coverage + check_per_file_coverage）"
+    description: "新增或修改业务逻辑未同步新增/更新单测（覆盖率门槛与最小验证子集见 CONTRIBUTING.md「测试规范」与「变更类型 → 最小验证子集」；由 scripts/check_diff_coverage.py / scripts/check_per_file_coverage.py 强制，整体覆盖率与 Rust sidecar 行覆盖率由 scripts/check_coverage_ratchet.py / scripts/check_rust_coverage_ratchet.py 的单调棘轮守护）"
+    enforcement: "CI-test（check_diff_coverage + check_per_file_coverage + check_coverage_ratchet + check_rust_coverage_ratchet）"
     automation_coverage: partial
     human_review_required: true
     rule_type: NEW_CODE

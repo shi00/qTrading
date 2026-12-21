@@ -33,7 +33,7 @@
 | P3-ExcStrategies-NoteLazy-Classify | strategies/ 层 except Exception 已标记 NOTE(lazy)（ceiling 动态化），待评估统一走 classify\_error | P3 | ① 策略层再次出现未分类 `except Exception` 的新实例时；② 或策略层异常处理被独立重构时 |
 | P3-ExcUtils-NoteLazy-Classify | utils/ 层 except Exception 已标记 NOTE(lazy)，待评估统一走 classify\_error | P3 | ① utils 层再次出现未分类 `except Exception` 的新实例时；② 或 utils 层异常处理被统一改造时 |
 | P3-RedlineAuto-Coverage-Partial | 红线自动化覆盖部分实现（R1/R4/R9/R12/R13/R14/R15 已落地；R20/R21/R24 为报告模式（warning 不阻断），R22/R23 为阻断式检查，五者均为部分自动化；R16 部分落地，事件处理器内同步 IO 暂缓） | P3 | ① pre-commit / CI 检出红线违规新实例时；② 或事件处理器识别逻辑（use\_viewmodel 工厂体 + Flet 事件回调精确 AST 定位）出现误报案例时 |
-| P3-Rust-Coverage-D38 | Rust sidecar unit 覆盖率 run.rs 15.68% 未达行覆盖率目标 85%（D38，maint.rs/pgbin.rs 已达标） | P3 | ① `cargo llvm-cov` 覆盖率回归（run.rs 覆盖率下降或门禁失败）时；② 或 run.rs supervisor 可测路径被独立重构时 |
+| P3-Rust-Coverage-D38 | Rust sidecar 行覆盖率 run.rs 25.50% 未达目标 85%（D38，maint.rs/pgbin.rs 已达标） | P3 | ① `cargo llvm-cov` 实测回归（run.rs 覆盖率下降或门禁失败）时；② 或 run.rs supervisor 可测路径被独立重构时 |
 | P2-Fi25-Rust-Injection-Missing | 失败注入场景 #25（数据页 checksum 错误）缺 Rust 集成测试 | P2 | ① sidecar 引入运行期 postgres 日志监控需求时；② 或数据页损坏问题在生产环境报告时 |
 | P3-App-SyncFunctions-In-Async-Bootstrap | `initialize_services` 中同步函数（preload\_aliases/validate\_failover/validate\_strategy\_tier）阻塞事件循环（合理设计决策） | P3 | ① 这些函数引入网络/磁盘 IO；② 或启动期 UI 响应延迟被用户感知时 |
 | P3-M4-DbMigrator-OrphanHeal-SingleChain-Assumption | 孤儿/多行 `alembic_version` 已改为 fail-closed，拒绝自动 stamp（恢复脚本后再评估） | P3 | 恢复缺失迁移脚本后重新评估；或引入 Alembic 多分支（Multiple Heads）时 |
@@ -187,19 +187,19 @@ UTILS-A-01 检视发现：`utils/scheduler_service.py` 的 `_catchup_logic` 函�
 
 ### Rust sidecar 与嵌入式 PostgreSQL
 
-#### P3-Rust-Coverage-D38：Rust sidecar unit 覆盖率 run.rs 15.68% 未达行覆盖率目标 85%（D38，maint.rs/pgbin.rs 已达标）
+#### P3-Rust-Coverage-D38：Rust sidecar 行覆盖率 run.rs 25.50% 未达目标 85%（D38，maint.rs/pgbin.rs 已达标）
 
 | 级别 | 一句话 | upgrade 触发条件 |
 |------|--------|------------------|
-| **P3-Rust-Coverage-D38** | Rust sidecar unit 覆盖率 run.rs 15.68% 未达行覆盖率目标 85%（D38，maint.rs/pgbin.rs 已达标） | ① `cargo llvm-cov` 覆盖率回归（run.rs 覆盖率下降或门禁失败）时；② 或 run.rs supervisor 可测路径被独立重构时 |
+| **P3-Rust-Coverage-D38** | Rust sidecar 行覆盖率 run.rs 25.50% 未达目标 85%（D38，maint.rs/pgbin.rs 已达标） | ① `cargo llvm-cov` 实测回归（run.rs 覆盖率下降或 `check_rust_coverage_ratchet.py` 门禁失败）时；② 或 run.rs supervisor 可测路径被独立重构时 |
 
 **产生背景与现状**
 
-Rust sidecar 工程要求 unit 行覆盖率目标 ≥85%。2026-07-28 已补测 `maint.rs`（45.20%→86.29%）与 `pgbin.rs`（45.03%→95.08%）至 85%+，恢复 `sidecar.yml` 的 `--fail-under-lines 75` 门禁（advisory→enforce），移除 NOTE(lazy) 注释。当前 TOTAL 79.87%（`run.rs` 15.68% 仍测试不足，supervisor 难以单测，需 mock postgresql\_embedded 或重构可测路径）。门禁底线 75% 防止覆盖率退化；run.rs 达 85% 后提升门禁至 85。相关文件：`sidecars/qtrading-pg-sidecar/src/run.rs`/`maint.rs`/`pgbin.rs`、`.github/workflows/sidecar.yml`。
+Rust sidecar 行覆盖率门槛已改为配置驱动（详见 [ci-cd.md「Rust sidecar 行覆盖率棘轮（配置驱动）」](../guides/ci-cd.md)）：门槛单源于仓库根 [`rust-coverage-baseline.json`](../../rust-coverage-baseline.json)，`sidecar.yml` 只调用 `scripts/check_rust_coverage_ratchet.py`，不再硬编码任何 `--fail-under-lines` 数值。2026-07-28 已补测 `maint.rs`（45.20%→86.29%）与 `pgbin.rs`（45.03%→95.08%）至 85%+。当前实测（DA 记录口径）整体 83.99%（7124 / 8482），基线水位 `min_line_bp` / `watermark_bp` 均为 8369（83.69%，`noise_margin_bp` = 30）；逐文件 `src/run.rs` 水位 2550（25.50%，缺失 433 行）仍测试不足——supervisor 难以单测，需 mock postgresql\_embedded 或重构可测路径；`file_cap_bp` = 9000（单文件封顶 90%）、`file_step_bp` = 50、`new_file_min_bp` = 8000。相关文件：`sidecars/qtrading-pg-sidecar/src/run.rs`/`maint.rs`/`pgbin.rs`、`rust-coverage-baseline.json`、`scripts/check_rust_coverage_ratchet.py`、`.github/workflows/sidecar.yml`。
 
 **期望的最终解法**
 
-补测 `run.rs` supervisor 路径至 ≥85% 后：① 提升 `sidecar.yml` 门禁至 `--fail-under-lines 85`；② 更新本条目（D38）状态为已解决。验收标准：① `cargo llvm-cov --fail-under-lines 85` 通过；② run.rs supervisor 分支有单测覆盖（mock postgresql\_embedded 或重构可测路径）。upgrade 触发条件：① `cargo llvm-cov` 覆盖率回归（run.rs 覆盖率下降或门禁失败）时；② 或 run.rs supervisor 可测路径被独立重构时。
+补测 `run.rs` supervisor 路径后，验收口径是**抬升 `rust-coverage-baseline.json`**（禁止改 workflow 写死门槛）：① `src/run.rs` 的 `files` 水位达 ≥85%（`file_cap_bp` 为 90%），整体水位同步按实测抬升——由 main-only job `update-rust-coverage-ratchet` 执行 `check_rust_coverage_ratchet.py --write` 自动开 PR；② 更新本条目（D38）状态为已解决。验收标准：① `python scripts/check_rust_coverage_ratchet.py --check --lcov lcov.info --check-source-completeness` 在 run.rs 水位 ≥85% 的基线下通过；② run.rs supervisor 分支有单测覆盖（mock postgresql\_embedded 或重构可测路径）。upgrade 触发条件：① `cargo llvm-cov` 实测回归（run.rs 覆盖率下降或门禁失败）时；② 或 run.rs supervisor 可测路径被独立重构时。
 
 #### P2-Fi25-Rust-Injection-Missing：失败注入场景 #25（数据页 checksum 错误）缺 Rust 集成测试
 
