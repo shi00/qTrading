@@ -2995,7 +2995,9 @@ def _run_guard(args: argparse.Namespace) -> int:
     main_tip = (args.main_tip or "").strip() or None
     if main_tip is not None:
         tip = _read_document_at(main_tip)
-        if tip is not None:
+        # 仅在 PR 确实改动冻结条目时对比 tip（D6）：未改基线的 PR 合并后保留 main 版本，
+        # 不可能把 main 已收缩的冻结条目带回，无条件对比只会让陈旧分支误红。
+        if tip is not None and _counts_by_rule(head) != _counts_by_rule(base):
             violations.extend(_guard_tip_violations(head, tip, base))
     if violations:
         print(f"::error::红线存量基线相对基准 {base_rev} 校验失败（{len(violations)} 项）：", file=sys.stderr)
@@ -3503,13 +3505,19 @@ def _kind_guard(kind: str, args: argparse.Namespace) -> int:
             tip = json.loads(tip_text)
             validate_kind_baseline(tip, f"{main_tip}:{KIND_BASELINE_NAMES[kind]}", kind=kind)
             if kind == "suppression":
-                tip_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], tip["entries"]))
                 base_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], base["entries"]))
                 head_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], head["entries"]))
-                stale = [fp for fp in head_counts if fp in base_counts and fp not in tip_counts]
-                if stale:
-                    violations.append(f"suppression: 相对 --main-tip 残留 {len(stale)} 处 main 已收缩条目（请 rebase）")
-            else:
+                # 仅在 PR 确实改动压制条目时对比 tip（D6）：未改基线的 PR 合并后保留 main 版本，
+                # 不可能把 main 已收缩的压制带回，无条件对比只会让陈旧分支误红。
+                if head_counts != base_counts:
+                    tip_counts = _entry_counts(typing.cast(list[dict[str, typing.Any]], tip["entries"]))
+                    stale = [fp for fp in head_counts if fp in base_counts and fp not in tip_counts]
+                    if stale:
+                        violations.append(
+                            f"suppression: 相对 --main-tip 残留 {len(stale)} 处 main 已收缩条目（请 rebase）"
+                        )
+            elif head["files"] != base["files"]:
+                # 同上（D6）：未改复杂度条目的 PR 不比对 tip。
                 tip_files = typing.cast(dict[str, dict[str, int]], tip["files"])
                 base_files = typing.cast(dict[str, dict[str, int]], base["files"])
                 migrated: dict[str, dict[str, int]] = {}

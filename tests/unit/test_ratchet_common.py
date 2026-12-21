@@ -281,3 +281,40 @@ class TestI18nDeadKeys:
         monkeypatch.setattr(common, "ROOT", root)
         baseline = self._baseline(tmp_path, ["dead_key"])
         assert common.run_i18n_check(baseline) == 0
+
+
+class TestI18nGuardMainTipSkipsUnmodifiedBaseline:
+    """P0-2：未改动死键基线的 PR 不得因 main 侧收缩而误红（D6：head != base 才比对 tip）。
+
+    回归背景：``--i18n-guard`` 原先无条件比对 ``--main-tip``，main 上任意一次死键收缩后，
+    所有尚未 rebase 的在途 PR（哪怕只改 1 行文档）在常驻 ``coverage-ratchet-guard`` 上
+    100% 误红。用例在 ``repo`` 夹具的真实 git 仓库里构造 base / tip 两代基线。
+    """
+
+    def _commit_baseline(self, repo: Path, keys: list[str], message: str) -> str:
+        path = repo / common.I18N_BASELINE_DEFAULT
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"count": len(keys), "keys": keys}), encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", message)
+        return _git(repo, "rev-parse", "HEAD").strip()
+
+    def _restore(self, repo: Path, keys: list[str]) -> Path:
+        path = repo / common.I18N_BASELINE_DEFAULT
+        path.write_text(json.dumps({"count": len(keys), "keys": keys}), encoding="utf-8")
+        return path
+
+    def test_unmodified_baseline_skips_main_tip(self, repo: Path) -> None:
+        base = self._commit_baseline(repo, ["dead_a", "dead_b"], "base")
+        tip = self._commit_baseline(repo, ["dead_a"], "main shrink")
+        # 在途 PR 未改动基线：工作区内容与 base 完全一致
+        path = self._restore(repo, ["dead_a", "dead_b"])
+        assert common.run_i18n_guard(path, base, tip) == 0, "未改动基线的 PR 不得因 main 侧收缩而误红"
+
+    def test_modified_baseline_still_blocks_stale_key(self, repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        base = self._commit_baseline(repo, ["keep_key", "stale_key", "pr_dropped_key"], "base")
+        tip = self._commit_baseline(repo, ["keep_key", "pr_dropped_key"], "main shrink")
+        # PR 确实改了基线（自行收缩 pr_dropped_key），但仍残留 main 已清理的 stale_key → 必须阻断
+        path = self._restore(repo, ["keep_key", "stale_key"])
+        assert common.run_i18n_guard(path, base, tip) == 1
+        assert "main-tip" in capsys.readouterr().err

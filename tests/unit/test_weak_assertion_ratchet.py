@@ -144,6 +144,66 @@ class TestGuard:
         assert "baseline_commit" in capsys.readouterr().err
 
 
+class TestGuardMainTipSkipsUnmodifiedBaseline:
+    """P0-2：未改动基线的 PR 不得因 main 侧收缩而误红（D6：head != base 才比对 tip）。
+
+    回归背景：``--guard`` 原先无条件比对 ``--main-tip``，main 上任意一次弱断言基线收缩后，
+    所有尚未 rebase 的在途 PR（哪怕只改 1 行文档）在常驻 ``coverage-ratchet-guard`` 上
+    100% 误红。用例用真实临时 git 仓库构造 base / tip 两代基线。
+    """
+
+    REL = "tests/weak_assertion_baseline.json"
+
+    def _repo(self, tmp_path, monkeypatch) -> Path:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(module, "_REPO_ROOT", repo)
+        return repo
+
+    def _commit(self, repo: Path, entries: list[dict[str, object]], message: str) -> str:
+        _write_baseline(repo / self.REL, entries)
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", message)
+        return _git(repo, "rev-parse", "HEAD")
+
+    def _guard(self, repo: Path, base_sha: str, tip_sha: str) -> int:
+        return module.main(
+            [
+                "--guard",
+                "--base",
+                str(repo / self.REL),
+                "--baseline-ref",
+                base_sha,
+                "--require-baseline-ref",
+                "--main-tip",
+                tip_sha,
+            ]
+        )
+
+    def test_unmodified_baseline_skips_main_tip(self, tmp_path, monkeypatch):
+        repo = self._repo(tmp_path, monkeypatch)
+        entries = [_entry("unit/test_a.py", "assert True"), _entry("unit/test_b.py", "assert 1")]
+        base_sha = self._commit(repo, entries, "base")
+        tip_sha = self._commit(repo, [], "main shrink")
+        # 在途 PR 未改动基线：工作区内容与 base 完全一致
+        _write_baseline(repo / self.REL, entries)
+        assert self._guard(repo, base_sha, tip_sha) == 0, "未改动基线的 PR 不得因 main 侧收缩而误红"
+
+    def test_modified_baseline_still_blocks_stale_entry(self, tmp_path, monkeypatch, capsys):
+        repo = self._repo(tmp_path, monkeypatch)
+        kept = _entry("unit/test_a.py", "assert True")
+        shrunk_by_main = _entry("unit/test_b.py", "assert 1")
+        dropped_by_pr = _entry("unit/test_c.py", "assert 2")
+        base_sha = self._commit(repo, [kept, shrunk_by_main, dropped_by_pr], "base")
+        tip_sha = self._commit(repo, [kept, dropped_by_pr], "main shrink")
+        # PR 确实改了基线（自行收缩 test_c），但仍残留 main 已清理的 test_b → 必须阻断
+        _write_baseline(repo / self.REL, [kept, shrunk_by_main])
+        assert self._guard(repo, base_sha, tip_sha) == 1
+        assert "main-tip" in capsys.readouterr().err
+
+
 class TestShrinkBaseline:
     """--shrink-baseline：按快照配额单调收缩 + 推进 baseline_commit。"""
 
