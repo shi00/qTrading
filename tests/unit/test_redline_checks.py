@@ -2998,6 +2998,210 @@ class TestComplexityRatchet:
         assert sorted(mapping.values()) == ["A.run", "B.run"]
 
 
+class TestKindRenameMigration:
+    """kind 基线改名迁移方向：基线存旧路径、实测扫描已是新路径（全部真实临时 git 仓库）。
+
+    回归背景：旧实现对「已在新路径上的实测命中」做 old→new 正向迁移、基线侧却不迁移，
+    导致任意 ``git mv`` 重命名含存量 ``# noqa``（suppression）或 C901 超标函数（complexity）
+    的文件即 100% 误报「新增」；改名链（a→b、b→c）还会把新路径 b 二次错迁成 c。
+    """
+
+    _NOQA_A = "def run():\n    value = 1  # noqa: E501\n    return value\n"
+    _NOQA_B = "def run():\n    counter = 2  # noqa: E501\n    return counter\n"
+
+    def _git(self, repo: Path, *args: str) -> str:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=ratchet-test",
+                "-c",
+                "user.email=ratchet-test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.autocrlf=false",
+                *args,
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return result.stdout.strip()
+
+    def _write_files(self, repo: Path, files: dict[str, str]) -> None:
+        for rel, text in files.items():
+            target = repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+
+    def _repo(self, tmp_path: Path, monkeypatch, files: dict[str, str]) -> tuple[Path, str]:
+        """真实临时 git 仓库（含一次提交），返回 ``(repo, 初始提交 SHA)``。"""
+        import check_redlines as module
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q")
+        self._write_files(repo, files)
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "init")
+        monkeypatch.setattr(module, "ROOT", repo)
+        monkeypatch.setattr(module.ratchet_common, "ROOT", repo)
+        return repo, self._git(repo, "rev-parse", "HEAD")
+
+    def _suppression_baseline(self, module, repo: Path, base_sha: str) -> Path:
+        """按改名前的真实扫描结果落盘 suppression 基线（条目路径为旧路径）。"""
+        with module._scan_context():
+            entries = module._kind_entries_payload(module._collect_suppression_hits())["entries"]
+        target = repo / "suppressions-baseline.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "metric": "suppressions",
+                    "baseline_commit": base_sha,
+                    "updated_at": "2026-12-21T00:00:00Z",
+                    "entries": entries,
+                    "history": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return target
+
+    def _complex_source(self, name: str = "run") -> str:
+        """真实 C901 超标函数（复杂度 17 > 阈值 15，由锁定版 Ruff 实际判定）。"""
+        lines = [f"def {name}(x):"]
+        for index in range(16):
+            lines.append(f"    if x == {index}:")
+            lines.append(f"        return {index}")
+        lines.append("    return -1")
+        return "\n".join(lines) + "\n"
+
+    def test_suppression_check_passes_after_rename(self, tmp_path, monkeypatch):
+        """跨目录改名（app→services / app→utils）：基线条目迁移后不得误报「新增压制」。"""
+        import check_redlines as module
+
+        repo, base_sha = self._repo(tmp_path, monkeypatch, {"app/one.py": self._NOQA_A, "app/two.py": self._NOQA_B})
+        target = self._suppression_baseline(module, repo, base_sha)
+        (repo / "services").mkdir()
+        (repo / "utils").mkdir()
+        self._git(repo, "mv", "app/one.py", "services/one.py")
+        self._git(repo, "mv", "app/two.py", "utils/two.py")
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_sha)
+        with module._scan_context():
+            assert module._load_rename_map() == {"app/one.py": "services/one.py", "app/two.py": "utils/two.py"}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--kind", "suppression", "--check", "--baseline", str(target)]) == 0
+        assert "新增" not in err.getvalue()
+
+    def test_suppression_check_blocks_new_noqa_after_rename(self, tmp_path, monkeypatch):
+        """改名之外真新增压制（反向）必须仍被拦截，不得因迁移而放行。"""
+        import check_redlines as module
+
+        repo, base_sha = self._repo(tmp_path, monkeypatch, {"app/old.py": self._NOQA_A})
+        target = self._suppression_baseline(module, repo, base_sha)
+        self._git(repo, "mv", "app/old.py", "app/new.py")
+        self._write_files(
+            repo, {"app/new.py": self._NOQA_A + "def other():\n    flag = True  # noqa: E501\n    return flag\n"}
+        )
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_sha)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--kind", "suppression", "--check", "--baseline", str(target)]) == 1
+        assert "硬锁 0 新增" in err.getvalue()
+
+    def test_suppression_write_migrates_baseline_keys(self, tmp_path, monkeypatch):
+        """写回把基线键迁到新路径（旧路径消失），且写回后幂等。"""
+        import check_redlines as module
+
+        repo, base_sha = self._repo(tmp_path, monkeypatch, {"app/old.py": self._NOQA_A})
+        target = self._suppression_baseline(module, repo, base_sha)
+        self._git(repo, "mv", "app/old.py", "app/new.py")
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_sha)
+        args = ["--kind", "suppression", "--write", "--baseline", str(target), "--now", "2026-12-21T00:00:00Z"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert module.main(args) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert {entry["path"] for entry in document["entries"]} == {"app/new.py"}
+        assert document["history"][-1]["kind"] != "grow"
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert module.main(args) == 0
+        assert "无实质变化" in out.getvalue()
+        assert json.loads(target.read_text(encoding="utf-8"))["entries"] == document["entries"]
+
+    def test_complexity_check_passes_after_rename_in_enforce(self, tmp_path, monkeypatch):
+        """enforce 模式下改名不得被误判「新增超标函数」（基线为真实 Ruff 实测值）。"""
+        import check_redlines as module
+
+        repo, base_sha = self._repo(tmp_path, monkeypatch, {"app/old.py": self._complex_source()})
+        with module._scan_context():
+            measured = module._collect_complexity_files()
+        assert list(measured) == ["app/old.py"], measured
+        target = repo / "complexity-baseline.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "metric": "complexity",
+                    "baseline_commit": base_sha,
+                    "updated_at": "2026-12-21T00:00:00Z",
+                    "mode": "enforce",
+                    "threshold": 15,
+                    "files": measured,
+                    "history": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._git(repo, "mv", "app/old.py", "app/new.py")
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_sha)
+        with module._scan_context():
+            assert module._load_rename_map() == {"app/old.py": "app/new.py"}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--kind", "complexity", "--check", "--baseline", str(target)]) == 0
+        assert "新增超标函数" not in err.getvalue()
+
+    def test_complexity_check_blocks_new_function_after_rename(self, tmp_path, monkeypatch):
+        """反向：改名迁移只搬键、不放行新增额度——基线外的新超标函数仍须拦截。"""
+        import check_redlines as module
+
+        source = self._complex_source() + self._complex_source("extra")
+        repo, base_sha = self._repo(tmp_path, monkeypatch, {"app/old.py": source})
+        with module._scan_context():
+            measured = module._collect_complexity_files()
+        assert sorted(measured["app/old.py"]) == ["C901|extra", "C901|run"], measured
+        target = repo / "complexity-baseline.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "metric": "complexity",
+                    "baseline_commit": base_sha,
+                    "updated_at": "2026-12-21T00:00:00Z",
+                    "mode": "enforce",
+                    "threshold": 15,
+                    "files": {"app/old.py": {"C901|run": measured["app/old.py"]["C901|run"]}},
+                    "history": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._git(repo, "mv", "app/old.py", "app/new.py")
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_sha)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(["--kind", "complexity", "--check", "--baseline", str(target)]) == 1
+        reported = err.getvalue()
+        assert "C901|extra" in reported, reported
+        assert "C901|run" not in reported, reported
+
+
 class TestScanCacheStillEffective:
     """新逻辑必须复用 ScanContext 运行级缓存（不得让同一文件被重复解析/tokenize）。"""
 

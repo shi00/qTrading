@@ -3281,12 +3281,6 @@ def _collect_suppression_hits() -> list[RedlineHit]:
     return hits
 
 
-def _migrate_suppression_entries(entries: list[RedlineHit], renames: dict[str, str]) -> list[RedlineHit]:
-    if not renames:
-        return entries
-    return [RedlineHit(hit.rule, renames.get(hit.path, hit.path), hit.lineno, hit.kind, hit.detail) for hit in entries]
-
-
 # ----------------------------------------------------------------------------
 # complexity：Ruff C901 + AST 限定名（先 advisory 后 enforce）
 # ----------------------------------------------------------------------------
@@ -3388,8 +3382,13 @@ def _kind_check(kind: str, args: argparse.Namespace) -> int:
     document = _read_kind_document(path, kind=kind)
     renames = _load_rename_map()
     if kind == "suppression":
-        frozen = _entry_counts(typing.cast(list[dict[str, typing.Any]], document["entries"]))
-        live = _migrate_suppression_entries(_collect_suppression_hits(), renames)
+        # 改名映射方向是「旧路径 → 新路径」：基线条目存旧路径、实测扫描已是新路径，
+        # 因此只能迁移基线侧；迁移实测侧是无效正向映射（改名后的存量压制会被原样判为新增）。
+        migrated_entries = _migrate_entries(
+            "suppression", typing.cast(list[dict[str, typing.Any]], document["entries"]), renames
+        )
+        frozen = _entry_counts(migrated_entries)
+        live = _collect_suppression_hits()
         seen = collections.Counter(hit.fingerprint for hit in live)
         new_entries = seen - frozen
         if new_entries:
@@ -3405,11 +3404,17 @@ def _kind_check(kind: str, args: argparse.Namespace) -> int:
         return 0
 
     mode = _complexity_mode(document, args)
-    baseline_files = typing.cast(dict[str, dict[str, int]], document["files"])
+    # 同上：基线 ``files`` 存旧路径、实测已是新路径，必须先迁键基线；冲突（多旧路径并入
+    # 同一新路径）取 min，与 _kind_write 的候选合并口径一致（更严的一侧胜出）。
+    migrated_baseline: dict[str, dict[str, int]] = {}
+    for rel, rules in typing.cast(dict[str, dict[str, int]], document["files"]).items():
+        target_rules = migrated_baseline.setdefault(renames.get(rel, rel), {})
+        for key, value in rules.items():
+            target_rules[key] = min(target_rules.get(key, value), value)
     measured = _collect_complexity_files()
     violations: list[str] = []
     for rel, rules in sorted(measured.items()):
-        base_rules = baseline_files.get(renames.get(rel, rel), {})
+        base_rules = migrated_baseline.get(rel, {})
         for key, value in sorted(rules.items()):
             allowed = base_rules.get(key)
             if allowed is None:
@@ -3568,10 +3573,12 @@ def _kind_write(kind: str, args: argparse.Namespace) -> int:
             ]
         else:
             hits = _collect_suppression_hits()
-        hits = _migrate_suppression_entries(hits, renames)
         payload = _kind_entries_payload(hits)
         head_entries = _validate_entries_block(payload["entries"], str(path))
-        previous_count = sum(int(entry["count"]) for entry in previous["entries"]) if previous is not None else 0
+        previous_entries = typing.cast(list[dict[str, typing.Any]], previous["entries"]) if previous is not None else []
+        # 实测侧已是新路径（不迁移）；改名的增量计数必须迁移基线侧，否则改名本身会被判成扩增。
+        previous_migrated = _migrate_entries("suppression", previous_entries, renames)
+        previous_count = sum(int(entry["count"]) for entry in previous_migrated)
         added = int(payload["count"]) - previous_count
         if previous is not None and added > 0 and not (args.allow_growth and args.reason.strip()):
             print(
@@ -3580,7 +3587,8 @@ def _kind_write(kind: str, args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        if previous is not None and head_entries == _kind_hits_signature(previous["entries"]):
+        # 幂等判定对照未迁移的基线条目：改名本身就是要落盘的键迁移，不得被判成「无实质变化」。
+        if previous is not None and head_entries == _kind_hits_signature(previous_entries):
             print(f"{kind} 基线无实质变化，不写盘（{path}）")
             return 0
         if previous is None:
