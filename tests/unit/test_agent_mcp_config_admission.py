@@ -30,6 +30,8 @@ from core.agent_types import (
     MCPTransportKind,
     sha256_hex,
 )
+from typing import cast
+
 from services.agent_service import mcp_fastmcp
 from services.agent_service.mcp import (
     MCPServerConfig,
@@ -419,3 +421,116 @@ class TestSecureHeaderResolution:
             config, None, diagnostics=MCPSessionDiagnostics(), label="svc-test", headers=headers
         )
         assert transport.headers == {"authorization": "Bearer local-test-value"}
+
+
+class TestStdioEnvAndHeaderAdmission:
+    """stdio env/secret_env 与 header 结构性校验：混用/重名/明文/非法名逐项拒绝。"""
+
+    def _validate(self, **overrides: object) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        validate_transport_config(_stdio_transport(**overrides))
+
+    def test_env_entries_must_be_string_pairs(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(env=(("ONLY_NAME",),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_env_name_must_be_valid(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(env=(("1BAD", "v"),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_env_duplicate_name_rejected(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(env=(("A", "1"), ("A", "2")))
+        assert exc.value.code == "invalid_transport"
+
+    def test_env_value_control_character_rejected(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(env=(("A", "x\x01y"),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_env_requires_secure_reference_declared_in_secret_env(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(env=(("TOKEN", "env:SOME_TOKEN"),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_secret_env_entries_must_be_string_pairs(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(secret_env=(("ONLY_NAME",),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_secret_env_name_must_be_valid(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(secret_env=(("BAD NAME", "env:X"),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_secret_env_duplicate_with_env_rejected(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(env=(("A", "1"),), secret_env=(("A", "env:X"),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_secret_env_value_must_be_secure_reference(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(secret_env=(("A", "plain-secret"),))
+        assert exc.value.code == "invalid_transport"
+
+    def test_valid_env_and_secret_env_admitted(self) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        validate_transport_config(
+            _stdio_transport(env=(("LOG_LEVEL", "debug"),), secret_env=(("API_TOKEN", "env:API_TOKEN"),))
+        )
+
+    def test_stdio_args_must_be_strings(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            self._validate(args=(1,))
+        assert exc.value.code == "invalid_transport"
+
+    def test_invalid_header_name_rejected(self) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        with pytest.raises(AgentValidationError) as exc:
+            validate_transport_config(_http_transport(headers=(("bad header", "env:X"),)))
+        assert exc.value.code == "invalid_transport"
+
+
+class TestRemoteTransportAdmission:
+    """remote 传输：本地进程字段、缺 URL、非 http(s)、内嵌凭据均拒绝。"""
+
+    def test_remote_rejects_local_process_fields(self) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        with pytest.raises(AgentValidationError) as exc:
+            validate_transport_config(_http_transport(args=("x",)))
+        assert exc.value.code == "invalid_transport"
+
+    def test_remote_requires_url(self) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        with pytest.raises(AgentValidationError) as exc:
+            validate_transport_config(_http_transport(url=None))
+        assert exc.value.code == "invalid_transport"
+
+    def test_remote_rejects_non_http_scheme(self) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        with pytest.raises(AgentValidationError) as exc:
+            validate_transport_config(_http_transport(url="ftp://example.test/tools"))
+        assert exc.value.code == "invalid_transport"
+
+    def test_remote_rejects_embedded_credentials(self) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        with pytest.raises(AgentValidationError) as exc:
+            validate_transport_config(_http_transport(url="https://user:pass@example.test/tools"))
+        assert exc.value.code == "invalid_transport"
+
+    def test_unknown_transport_kind_rejected(self) -> None:
+        from services.agent_service.mcp import validate_transport_config
+
+        config = MCPTransportConfig(kind=cast(Any, "bogus"))
+        with pytest.raises(AgentValidationError) as exc:
+            validate_transport_config(config)
+        assert exc.value.code == "invalid_transport"

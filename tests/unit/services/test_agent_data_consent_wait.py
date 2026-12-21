@@ -88,6 +88,18 @@ async def test_durable_wait_ignores_token_for_other_workflow(monkeypatch: pytest
     assert fake.topics == []
 
 
+async def test_durable_wait_with_non_positive_timeout_does_not_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    """预算已耗尽（≤0s）时不进入 recv，直接按未获准返回。"""
+
+    workflow_id = "agent_leaf:e1:r1:n1"
+    fake = _FakeDBOS(workflow_id=workflow_id, message={"payload": {"approve": True}})
+    monkeypatch.setattr(data_consent, "DBOS", fake)
+    token = f"{workflow_id}:{data_consent_wait_key('dec-1')}"
+
+    assert await wait_for_data_consent_approval("dec-1", token=token, timeout=timedelta(seconds=0)) is False
+    assert fake.topics == []
+
+
 @pytest.mark.parametrize(
     "message",
     [None, {"payload": {"approve": False}}, {"payload": "yes"}, "raw", {"error": "runtime_closing"}],

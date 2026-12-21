@@ -10,6 +10,7 @@ import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1557,3 +1558,125 @@ class TestWaitResult:
             await service.wait_result("execution-1", user_scope="u1", timeout_s=1)
         assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
         assert fake.calls == []
+
+
+class TestReadPlanValidation:
+    """读取计划版：入参类型/版本校验与未找到语义（R21：不返回空计划冒充）。"""
+
+    @pytest.mark.asyncio
+    async def test_rejects_invalid_user_scope(self) -> None:
+        service = _service(_FakeDao())
+        with pytest.raises(AgentServiceError) as exc:
+            await service.read_plan(user_scope="", execution_id="e1", plan_revision=1)
+        assert exc.value.code is AgentErrorCode.INPUT_INVALID
+
+    @pytest.mark.asyncio
+    async def test_rejects_invalid_execution_id(self) -> None:
+        service = _service(_FakeDao())
+        with pytest.raises(AgentServiceError) as exc:
+            await service.read_plan(user_scope="u1", execution_id="", plan_revision=1)
+        assert exc.value.code is AgentErrorCode.INPUT_INVALID
+
+    @pytest.mark.asyncio
+    async def test_rejects_bool_or_non_positive_revision(self) -> None:
+        service = _service(_FakeDao())
+        for revision in (True, 0, -1):
+            with pytest.raises(AgentServiceError) as exc:
+                await service.read_plan(user_scope="u1", execution_id="e1", plan_revision=revision)
+            assert exc.value.code is AgentErrorCode.INPUT_INVALID
+
+    @pytest.mark.asyncio
+    async def test_missing_plan_is_operation_unknown(self) -> None:
+        fake = _FakeDao()
+        fake.read_plan_proposal = AsyncMock(return_value=None)
+        service = _service(fake)
+
+        with pytest.raises(AgentServiceError) as exc:
+            await service.read_plan(user_scope="u1", execution_id="e1", plan_revision=2)
+
+        assert exc.value.code is AgentErrorCode.OPERATION_UNKNOWN
+        fake.read_plan_proposal.assert_awaited_once_with(user_scope="u1", execution_id="e1", plan_revision=2)
+
+    @pytest.mark.asyncio
+    async def test_returns_proposal_from_dao(self) -> None:
+        fake = _FakeDao()
+        proposal = SimpleNamespace(plan_revision=3)
+        fake.read_plan_proposal = AsyncMock(return_value=proposal)
+        service = _service(fake)
+
+        assert await service.read_plan(user_scope="u1", execution_id="e1", plan_revision=3) is proposal
+
+
+class TestReadComparisonValidation:
+    """比较组读取：身份/范围校验与不可读 manifest 的显式错误（不返回空组）。"""
+
+    async def test_rejects_blank_identifiers_and_bad_limit(self) -> None:
+        from services.agent_service.comparison import ComparisonReadQuery
+
+        service = _service(_FakeDao())
+        queries = (
+            ComparisonReadQuery(user_scope="", session_id="s1", group_ref="g1"),
+            ComparisonReadQuery(user_scope="u1", session_id="", group_ref="g1"),
+            ComparisonReadQuery(user_scope="u1", session_id="s1", group_ref=""),
+            ComparisonReadQuery(user_scope="u1", session_id="s1", group_ref="g1", limit=0),
+        )
+        for query in queries:
+            with pytest.raises(AgentServiceError) as exc:
+                await service.read_comparison(query)
+            assert exc.value.code is AgentErrorCode.INPUT_INVALID
+
+    async def test_missing_manifest_is_operation_unknown(self) -> None:
+        from services.agent_service.comparison import ComparisonReadQuery
+
+        fake = _FakeDao()
+        fake.read_comparison_manifest = AsyncMock(return_value=None)
+        service = _service(fake)
+        query = ComparisonReadQuery(user_scope="u1", session_id="s1", group_ref="g1")
+
+        with pytest.raises(AgentServiceError) as exc:
+            await service.read_comparison(query)
+
+        assert exc.value.code is AgentErrorCode.OPERATION_UNKNOWN
+        fake.read_comparison_manifest.assert_awaited_once_with(user_scope="u1", group_ref="g1")
+
+    async def test_unreadable_manifest_is_operation_unknown(self) -> None:
+        from services.agent_service.comparison import ComparisonReadQuery
+
+        fake = _FakeDao()
+        fake.read_comparison_manifest = AsyncMock(return_value="{not-json")
+        service = _service(fake)
+        query = ComparisonReadQuery(user_scope="u1", session_id="s1", group_ref="g1")
+
+        with pytest.raises(AgentServiceError) as exc:
+            await service.read_comparison(query)
+
+        assert exc.value.code is AgentErrorCode.OPERATION_UNKNOWN
+        assert "unreadable" in str(exc.value)
+
+
+class TestSkillCatalogNotWired:
+    """未注入 Skill 目录：如实返回 PERSISTENCE_UNAVAILABLE，不伪装成功/空结果。"""
+
+    async def test_assign_requires_wired_catalog(self) -> None:
+        service = _service(_FakeDao())
+        with pytest.raises(AgentServiceError) as exc:
+            await service.assign_role_skills(SimpleNamespace(), user_scope="u1", display_name="角色")
+        assert exc.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+    async def test_read_requires_wired_catalog(self) -> None:
+        service = _service(_FakeDao())
+        with pytest.raises(AgentServiceError) as exc:
+            await service.read_role_skill_assignment(user_scope="u1", role_id="r1", role_version="1")
+        assert exc.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+    async def test_validate_requires_wired_catalog(self) -> None:
+        service = _service(_FakeDao())
+        with pytest.raises(AgentServiceError) as exc:
+            await service.validate_role_skill_assignment(SimpleNamespace(), user_scope="u1")
+        assert exc.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+    async def test_resolve_requires_wired_catalog(self) -> None:
+        service = _service(_FakeDao())
+        with pytest.raises(AgentServiceError) as exc:
+            await service.resolve_role_skill_selection(user_scope="u1", role_id="r1", role_version="1")
+        assert exc.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE

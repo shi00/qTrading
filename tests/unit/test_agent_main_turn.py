@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import hashlib
 import json
 from datetime import UTC, datetime
@@ -50,6 +51,7 @@ from services.agent_service.dispatch import (
     ResearchDispatcher,
     ResearchWorkflowResult,
 )
+from services.agent_service import main_turn as main_turn_module
 from services.agent_service.workflows import ParentBindIdentity
 from services.agent_service.main_turn import (
     CONVERSATION_HISTORY_LIMIT,
@@ -65,6 +67,7 @@ from services.agent_service.main_turn import (
     PlanReference,
     ResearchResultProducer,
     _capture_frozen_role_prompt_snapshots,
+    build_comparison_plan_spec,
     build_plan_spec_provider,
     build_role_capability_provider,
     decode_plan_reference,
@@ -2277,3 +2280,430 @@ async def test_intake_execute_without_plan_reference_returns_plan_unavailable() 
     assert result.dispatch is not None
     assert result.dispatch.reason_code == PLAN_UNAVAILABLE
     assert result.dispatch.reason_params == (("cause", "plan_not_produced"),)
+
+
+# ---------------------------------------------------------------------------
+# 契约校验与失效路径（身份 / 请求 / 澄清提案 / 端口未接线）
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"user_scope": ""}, "identity user_scope must be non-empty text"),
+        ({"actual_model_ref": ""}, "identity actual_model_ref must be non-empty text"),
+        ({"input_revision": 0}, "identity input_revision must be a positive int"),
+        ({"input_revision": True}, "identity input_revision must be a positive int"),
+        ({"actual_input_digest": "A" * 64}, "identity actual_input_digest must be a lowercase sha256 digest"),
+        ({"plan_version": 0}, "identity plan_version must be a positive int or None"),
+        ({"parent_artifact_refs": ("",)}, "identity parent_artifact_refs must be a tuple of non-empty text"),
+        ({"ledger_refs": ("x", "")}, "identity ledger_refs must be a tuple of non-empty text"),
+        ({"source_refs": ("src-1",)}, "identity source_refs must be a tuple of SourceVersionRef"),
+    ],
+    ids=[
+        "blank-user-scope",
+        "blank-model-ref",
+        "zero-input-revision",
+        "bool-input-revision",
+        "bad-digest",
+        "invalid-plan-version",
+        "blank-parent-ref",
+        "blank-ledger-ref",
+        "non-source-ref",
+    ],
+)
+def test_loop_identity_rejects_invalid_facts(overrides: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        dataclasses.replace(_IDENTITY, **overrides)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"text": "  "}, "clarification text must be non-empty"),
+        ({"text": "请澄清", "options": ("",)}, "clarification options must be a tuple of non-empty text"),
+        ({"text": "请澄清", "impact": None}, "clarification impact must be text"),
+        ({"text": "请澄清", "questions": ("bad",)}, "clarification questions must be a tuple of LeafQuestionSpec"),
+    ],
+    ids=["blank-text", "blank-option", "non-text-impact", "non-question"],
+)
+def test_clarification_proposal_rejects_invalid_shape(kwargs: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ClarificationProposal(**kwargs)
+
+
+@pytest.mark.asyncio
+async def test_producer_saves_round_final_result() -> None:
+    """主回合成果是本轮主结果：``round_final=True`` 且以保存确认构造返回值。"""
+
+    store = _Store()
+    producer = ResearchResultProducer(store)
+
+    saved = await producer.produce(
+        identity=_IDENTITY, text="研究结论", result_kind="explanation", execution_state="complete"
+    )
+
+    assert isinstance(saved, ResearchResult)
+    draft = store.drafts[0]
+    assert draft.round_final is True
+    assert draft.body_text == "研究结论"
+    assert draft.ledger_refs == _IDENTITY.ledger_refs
+    # 未核定的来源可得性不猜：落库为 unknown（R21）。
+    assert draft.source_available_state == "unknown"
+    assert draft.goal_coverage == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_producer_rejects_unconfirmed_save() -> None:
+    class _UnconfirmedStore:
+        async def save_research_result(self, draft: ResearchResultDraft) -> Any:
+            return SimpleNamespace(final_output_saved=False)
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await ResearchResultProducer(cast(Any, _UnconfirmedStore())).produce(
+            identity=_IDENTITY, text="结论", result_kind="explanation", execution_state="complete"
+        )
+
+    assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_discussion_recorder_rejects_blank_answer() -> None:
+    recorder = DiscussionAnswerRecorder(_MessageStore())
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await recorder.record(identity=_IDENTITY, text="  ")
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+
+@pytest.mark.parametrize("payload", ["", "[]"], ids=["empty", "not-object"])
+def test_manifest_object_rejects_unusable_payload(payload: str) -> None:
+    with pytest.raises(AgentValidationError) as excinfo:
+        main_turn_module._manifest_object(payload)
+
+    assert excinfo.value.code == "invalid_type"
+
+
+def test_plan_spec_rejects_wrong_input_types() -> None:
+    with pytest.raises(AgentValidationError) as excinfo:
+        plan_spec_from_proposal(cast(Any, "proposal"), _policy())
+    assert excinfo.value.field_path == "$.plan_proposal"
+
+    with pytest.raises(AgentValidationError) as excinfo:
+        plan_spec_from_proposal(_proposal(), cast(Any, object()))
+    assert excinfo.value.field_path == "$.role_policy"
+
+
+def test_comparison_plan_without_common_text_is_unavailable() -> None:
+    assert build_comparison_plan_spec(_manifest(text="   "), _policy()) is None
+
+
+@pytest.mark.asyncio
+async def test_plan_provider_auto_without_current_reader_is_unavailable() -> None:
+    class _AutoOnlyDao:
+        async def read_authoritative_manifest(self, *, user_scope: str, execution_id: str) -> str | None:
+            return _manifest(plan_source="auto")
+
+    assert await build_plan_spec_provider(cast(Any, _AutoOnlyDao()))("u1", "e") is None
+
+
+@pytest.mark.asyncio
+async def test_capability_provider_unambiguous_role_required() -> None:
+    assert await build_role_capability_provider(_ManifestDao(_manifest(role_prompt_refs=[])))("u1", "e") is None
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"identity": cast(Any, object())}, "identity must be a LoopIdentity"),
+        ({"mode": "discuss"}, "mode must be a Mode"),
+        ({"prompt_text": "  "}, "prompt_text must be non-empty text"),
+        ({"read_tool_names": ["read_source"]}, "read_tool_names must be a frozenset"),
+        ({"clarification_answers": ("bad",)}, "clarification_answers must be a tuple"),
+        ({"history_messages": ("bad",)}, "history_messages must be a tuple"),
+        ({"conversation": cast(Any, object())}, "conversation must be a Conversation"),
+        ({"prompt_message_id": ""}, "prompt_message_id must be non-empty text or None"),
+        ({"compact": "yes"}, "compact must be a bool"),
+        ({"compact_focus": ""}, "compact_focus must be non-empty text or None"),
+        ({"compact_focus": "重点"}, "compact_focus requires compact=True"),
+    ],
+    ids=[
+        "bad-identity",
+        "bad-mode",
+        "blank-prompt",
+        "list-tools",
+        "bad-answers",
+        "bad-history",
+        "bad-conversation",
+        "blank-prompt-id",
+        "non-bool-compact",
+        "blank-focus",
+        "focus-without-compact",
+    ],
+)
+def test_main_turn_request_rejects_invalid_shape(overrides: dict[str, Any], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        MainTurnRequest(**{"identity": _IDENTITY, "mode": Mode.DISCUSS, "prompt_text": "问题", **overrides})
+
+
+@pytest.mark.asyncio
+async def test_plan_turn_without_conversation_object_fails_closed() -> None:
+    plan_store = _PlanStore()
+    plan_store.items = [object()]
+    plan_store.revision = 1
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        plan_store_factory=lambda _identity: plan_store,
+    )
+    request = MainTurnRequest(
+        identity=_IDENTITY,
+        mode=Mode.PLAN,
+        prompt_text="问题",
+        conversation=Conversation(conversation_id="c1"),
+    )
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.PLANNED)])
+
+    with pytest.raises(AgentServiceError, match="conversation unavailable"):
+        await runner.run(request, turn=turn)
+
+
+@pytest.mark.asyncio
+async def test_turn_factory_is_used_when_turn_not_injected() -> None:
+    captured: list[Any] = []
+
+    def _factory(request: MainTurnRequest, plan_store: Any, tools: Any) -> _ScriptedTurn:
+        captured.append((request, plan_store, tools))
+        return _ScriptedTurn([GovernedTurnResult(state=LoopRunState.ANSWERED, text="工厂回答")])
+
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        tools=(),
+        turn_factory=_factory,
+        answer_messages=DiscussionAnswerRecorder(_MessageStore()),
+    )
+    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题")
+
+    outcome = await runner.run(request)
+
+    assert outcome.outcome.discussion_answer_text == "工厂回答"
+    assert captured[0][0] is request
+
+
+@pytest.mark.asyncio
+async def test_turn_without_model_port_fails_closed() -> None:
+    runner = MainTurnRunner(producer=ResearchResultProducer(_Store()))
+    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await runner.run(request)
+
+    assert excinfo.value.code is AgentErrorCode.POLICY_DENIED
+
+
+@pytest.mark.asyncio
+async def test_blank_answer_fails_without_persisting_message() -> None:
+    messages = _MessageStore()
+    runner = MainTurnRunner(
+        producer=ResearchResultProducer(_Store()),
+        answer_messages=DiscussionAnswerRecorder(messages),
+    )
+    request = MainTurnRequest(identity=_IDENTITY, mode=Mode.DISCUSS, prompt_text="问题")
+    turn = _ScriptedTurn([GovernedTurnResult(state=LoopRunState.ANSWERED, text="   ")])
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await runner.run(request, turn=turn)
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+    assert messages.requests == []
+
+
+@pytest.mark.asyncio
+async def test_start_question_rejects_blank_text() -> None:
+    intake = MainTurnIntake(_IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await intake.start_question("   ", mode=Mode.DISCUSS)
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+
+@pytest.mark.asyncio
+async def test_start_question_rejects_unknown_mode() -> None:
+    intake = MainTurnIntake(_IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1")
+
+    with pytest.raises(AgentServiceError, match="unsupported mode"):
+        await intake.start_question("问题", mode=cast(Any, "bogus"))
+
+
+@pytest.mark.asyncio
+async def test_resolve_preferred_connection_without_store_fails_closed() -> None:
+    intake = MainTurnIntake(_IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await intake._resolve_preferred_connection("s1", "conn-1")
+
+    assert excinfo.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+
+class _NoClarificationFacade(_IntakeFacade):
+    """未接线澄清落库端口的 facade（澄清提案不持久化，仅告警）。"""
+
+    save_clarification_decision = None  # type: ignore[assignment]  # 模拟未接线端口
+
+
+@pytest.mark.asyncio
+async def test_clarification_without_port_is_not_persisted() -> None:
+    facade = _NoClarificationFacade(_intake_receipt())
+    proposal = ClarificationProposal(text="请澄清研究范围", options=(), impact="影响范围")
+    runner = _MainTurnRunnerStub(clarification=proposal)
+    intake = MainTurnIntake(facade, manifest_reader=_ManifestDao(None), user_scope="u1", main_turn=cast(Any, runner))
+
+    result = await intake.start_question("研究一下", mode=Mode.DISCUSS)
+
+    assert result.clarification_decision_id is None
+    assert facade.clarification_requests == []
+
+
+@pytest.mark.asyncio
+async def test_clarification_with_blank_text_is_not_persisted() -> None:
+    facade = _IntakeFacade(_intake_receipt())
+    runner = _MainTurnRunnerStub(clarification=SimpleNamespace(text="", options=(), impact="", questions=()))
+    intake = MainTurnIntake(facade, manifest_reader=_ManifestDao(None), user_scope="u1", main_turn=cast(Any, runner))
+
+    result = await intake.start_question("研究一下", mode=Mode.DISCUSS)
+
+    assert result.clarification_decision_id is None
+    assert facade.clarification_requests == []
+
+
+@pytest.mark.asyncio
+async def test_main_turn_identity_falls_back_to_manifest_digest() -> None:
+    facade = _IntakeFacade(dataclasses.replace(_intake_receipt(), intent_digest="not-a-digest"))
+    runner = _MainTurnRunnerStub()
+    intake = MainTurnIntake(facade, manifest_reader=_ManifestDao(None), user_scope="u1", main_turn=cast(Any, runner))
+
+    await intake.start_question("研究一下", mode=Mode.DISCUSS, session_id="s1", expected_revision=0)
+
+    digest = runner.requests[0].identity.actual_input_digest
+    assert len(digest) == 64
+    assert digest != "not-a-digest"
+
+
+@pytest.mark.asyncio
+async def test_start_plan_rejects_non_reference() -> None:
+    intake = MainTurnIntake(_IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await intake.start_plan(cast(Any, object()), session_id="s1", expected_revision=0)
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+
+@pytest.mark.asyncio
+async def test_start_plan_rejects_blank_frozen_text() -> None:
+    intake = MainTurnIntake(
+        _IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(_manifest(text="   ")), user_scope="u1"
+    )
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await intake.start_plan(
+            PlanReference(execution_id="execution-0", plan_revision=1), session_id="s1", expected_revision=0
+        )
+
+    assert excinfo.value.code is AgentErrorCode.OPERATION_UNKNOWN
+
+
+@pytest.mark.asyncio
+async def test_start_plan_rejects_invalid_shared_section() -> None:
+    source = json_doc({"shared": [], "text": "研究问题", "mode": "execute", "purpose": "concept"})
+    intake = MainTurnIntake(_IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(source), user_scope="u1")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await intake.start_plan(
+            PlanReference(execution_id="execution-0", plan_revision=1), session_id="s1", expected_revision=0
+        )
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+
+class _NoReceiptFacade(_IntakeFacade):
+    async def submit_and_dispatch(self, request: Any, *, command: Any) -> Any:
+        self.requests.append(request)
+        return SimpleNamespace(receipt=None, dispatch=None)
+
+
+class _NoAcceptReceiptFacade(_IntakeFacade):
+    async def accept(self, request: Any, *, command: Any) -> Any:
+        self.accepts.append(request)
+        return None
+
+
+@pytest.mark.asyncio
+async def test_submit_without_receipt_fails_closed() -> None:
+    intake = MainTurnIntake(_NoReceiptFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await intake.start_question("研究一下", mode=Mode.DISCUSS)
+
+    assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_accept_without_receipt_fails_closed() -> None:
+    intake = MainTurnIntake(
+        _NoAcceptReceiptFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1"
+    )
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        await intake.start_question(
+            "执行研究",
+            mode=Mode.EXECUTE,
+            role_prompt_refs=(("researcher", "v1"),),
+            skill_refs=(("skill-a", "2"),),
+        )
+
+    assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+
+@pytest.mark.asyncio
+async def test_build_request_rejects_blank_manifest_text() -> None:
+    intake = MainTurnIntake(_IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1")
+
+    with pytest.raises(AgentServiceError) as excinfo:
+        intake._build_request("s1", expected_revision=0, manifest=_manifest(text="   "))
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+
+@pytest.mark.parametrize(
+    ("manifest", "message"),
+    [
+        ({"mode": 1}, "mode unavailable"),
+        ({"mode": "bogus"}, "mode invalid"),
+        ({"purpose": 1}, "purpose unavailable"),
+        ({"purpose": "bogus"}, "purpose invalid"),
+    ],
+    ids=["mode-not-text", "mode-invalid", "purpose-not-text", "purpose-invalid"],
+)
+def test_manifest_mode_and_purpose_reject_invalid_values(manifest: dict[str, Any], message: str) -> None:
+    intake = MainTurnIntake(_IntakeFacade(_intake_receipt()), manifest_reader=_ManifestDao(None), user_scope="u1")
+    decoded = {"mode": "discuss", "purpose": "concept", **manifest}
+
+    with pytest.raises(AgentServiceError, match=message) as excinfo:
+        if "mode" in manifest:
+            intake._mode_from(decoded)
+        else:
+            intake._purpose_from(decoded)
+
+    assert excinfo.value.code is AgentErrorCode.INPUT_INVALID
+
+
+@pytest.mark.asyncio
+async def test_session_title_prefers_explicit_title() -> None:
+    facade = _IntakeFacade(_intake_receipt())
+    intake = MainTurnIntake(facade, manifest_reader=_ManifestDao(None), user_scope="u1")
+
+    await intake.start_question("研究一下银行股", mode=Mode.DISCUSS, session_title="我的研究")
+
+    assert facade.sessions[0].title == "我的研究"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from core.agent_types import AgentErrorCode, AgentServiceError, AgentValidationError, MCPServiceIdentity, sha256_hex
@@ -70,6 +72,27 @@ class TestMCPConnectGrant:
         sets = MCPToolSets.from_grant(_grant("search", "quote"))
         assert sets.role_tools == sets.request_tools == sets.permission_tools == ("search", "quote")
 
+    def test_decode_rejects_extra_key(self) -> None:
+        wire = _grant("search").encode()
+        wire["extra"] = 1
+        with pytest.raises(AgentValidationError) as exc:
+            MCPConnectGrant.decode(wire)
+        assert "keys mismatch" in str(exc.value)
+
+    def test_decode_rejects_non_string_tools(self) -> None:
+        wire = _grant("search").encode()
+        wire["tools"] = ["search", 1]
+        with pytest.raises(AgentValidationError) as exc:
+            MCPConnectGrant.decode(wire)
+        assert "list of strings" in str(exc.value)
+
+    def test_decode_rejects_non_string_digest(self) -> None:
+        wire = _grant("search").encode()
+        wire["catalog_digest"] = 1
+        with pytest.raises(AgentValidationError) as exc:
+            MCPConnectGrant.decode(wire)
+        assert "must be strings" in str(exc.value)
+
 
 class TestAppStateMCPGrantStore:
     async def test_key_and_round_trip(self) -> None:
@@ -91,3 +114,37 @@ class TestAppStateMCPGrantStore:
         with pytest.raises(AgentServiceError) as exc:
             await store.load(_IDENTITY)
         assert exc.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+    async def test_identity_mismatch_is_explicit_failure(self) -> None:
+        """存储里是另一服务身份的授权：不得当作本身份许可。"""
+
+        other = MCPServiceIdentity(service_id="svc-other", config_version=3)
+        memory = _Memory()
+        memory.values[AppStateMCPGrantStore.key_for(other)] = json.dumps(_grant("search").encode())
+        store = AppStateMCPGrantStore(read=memory.read, write=memory.write)
+
+        with pytest.raises(AgentServiceError) as exc:
+            await store.load(other)
+        assert "identity mismatch" in str(exc.value)
+
+    async def test_delete_without_port_is_rejected(self) -> None:
+        """未接线删除端口时显式拒绝，不静默「已删除」。"""
+
+        store = AppStateMCPGrantStore(read=_Memory().read, write=_Memory().write)
+        with pytest.raises(AgentServiceError) as exc:
+            await store.delete(_IDENTITY)
+        assert exc.value.code is AgentErrorCode.CONFIG_UNAVAILABLE
+
+    async def test_delete_uses_wired_port(self) -> None:
+        memory = _Memory()
+        await AppStateMCPGrantStore(read=memory.read, write=memory.write).save(_grant("search"))
+        keys: list[str] = []
+
+        async def _delete(key: str) -> bool:
+            keys.append(key)
+            return memory.values.pop(key, None) is not None
+
+        store = AppStateMCPGrantStore(read=memory.read, write=memory.write, delete=_delete)
+
+        assert await store.delete(_IDENTITY) is True
+        assert keys == [AppStateMCPGrantStore.key_for(_IDENTITY)]

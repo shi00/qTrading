@@ -190,6 +190,65 @@ class TestCodecRejection:
         assert exc.value.code == "invalid_transport"
 
 
+class TestStructuralRejection:
+    """结构层拒绝：非对象、键集合不符、字段类型不符都不被静默忽略。"""
+
+    def test_wire_must_be_object(self) -> None:
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(["not", "a", "mapping"])  # type: ignore[arg-type]  # [reason: 用例显式喂入非映射 wire，验证结构拒绝]
+        assert "must be an object" in str(exc.value)
+
+    def test_display_name_must_be_text(self) -> None:
+        wire = encode_mcp_server_config(_config(_http_transport()))
+        wire["display_name"] = 7
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(wire)
+        assert "display_name" in str(exc.value)
+
+    def test_broken_identity_is_wrapped_as_config_error(self) -> None:
+        wire = encode_mcp_server_config(_config(_http_transport()))
+        del wire["identity"]["config_version"]
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(wire)
+        assert exc.value.code == "invalid_mcp_config"
+        assert "identity" in str(exc.value)
+
+    def test_transport_must_be_object(self) -> None:
+        wire = encode_mcp_server_config(_config(_http_transport()))
+        wire["transport"] = []
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(wire)
+        assert "transport: must be an object" in str(exc.value)
+
+    def test_transport_key_mismatch_rejected(self) -> None:
+        wire = encode_mcp_server_config(_config(_http_transport()))
+        wire["transport"]["tls_pin"] = "x"
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(wire)
+        assert "keys mismatch" in str(exc.value)
+
+    def test_transport_flags_must_be_booleans(self) -> None:
+        wire = encode_mcp_server_config(_config(_http_transport()))
+        wire["transport"]["sse_compat_approved"] = "yes"
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(wire)
+        assert "flags must be booleans" in str(exc.value)
+
+    def test_optional_str_field_must_be_text_or_null(self) -> None:
+        wire = encode_mcp_server_config(_config(_http_transport()))
+        wire["transport"]["cwd"] = 3
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(wire)
+        assert "cwd: must be a string or null" in str(exc.value)
+
+    def test_budget_must_be_object(self) -> None:
+        wire = encode_mcp_server_config(_config(_http_transport()))
+        wire["budget"] = []
+        with pytest.raises(AgentValidationError) as exc:
+            decode_mcp_server_config(wire)
+        assert "budget: must be an object" in str(exc.value)
+
+
 class TestLegacyEnvMigration:
     """旧 wire（无 ``secret_env``）一次性迁移：只按引用形态分流，不按变量名猜秘密。"""
 

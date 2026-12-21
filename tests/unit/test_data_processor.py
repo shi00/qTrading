@@ -2695,3 +2695,88 @@ class TestDataProcessorStop:
         await dp.stop()
         assert dp.is_cancelled() is True
         mock_cancel_event.set.assert_called_once_with()
+
+
+class TestDataProcessorDegradedBranches:
+    """取消/异常边界：策略取消失败不阻断其余清理；取消在来源间正确登记。"""
+
+    @pytest.mark.asyncio
+    async def test_request_cancel_isolates_failing_strategy(self, caplog):
+        dp = _make_dp()
+        dp.strategies = {"bad": MagicMock()}
+        dp.strategies["bad"].cancel = MagicMock(side_effect=RuntimeError("boom"))
+
+        with caplog.at_level(logging.ERROR):
+            await dp.request_cancel()
+
+        assert any("Failed to cancel bad" in record.getMessage() for record in caplog.records)
+
+    def test_reinit_with_changed_token_refreshes(self):
+        dp = _make_dp()
+        dp._current_token = "old-token"
+        dp.refresh_token = MagicMock()
+        with patch("data.data_processor.ConfigHandler") as mock_ch:
+            mock_ch.get_token.return_value = "new-token"
+            DataProcessor.__init__(dp)
+        dp.refresh_token.assert_called_once_with("new-token")
+
+    @pytest.mark.asyncio
+    async def test_close_logs_cache_close_failure_without_raising(self, caplog):
+        dp = _make_dp()
+        dp.cache.close = AsyncMock(side_effect=RuntimeError("close failed"))
+
+        with caplog.at_level(logging.ERROR):
+            await dp.close()
+
+        assert any(
+            "close" in record.getMessage().lower() for record in caplog.records if record.levelno >= logging.ERROR
+        )
+
+    @pytest.mark.asyncio
+    async def test_cancel_between_concept_sources_marks_remaining_cancelled(self):
+        from data.sync.concept_sync import CONCEPT_SOURCE_AKSHARE, CONCEPT_SOURCE_LIMIT_LIST
+
+        dp = _make_dp()
+        cancel = threading.Event()
+
+        class _FakeAkshare:
+            def __init__(self, ctx):
+                self._ctx = ctx
+
+            async def run(self):
+                cancel.set()  # 第一来源执行中收到取消
+                return SyncResult()
+
+        class _FakeLimitList:
+            def __init__(self, ctx):
+                raise AssertionError("取消后不得启动剩余来源")
+
+        with (
+            patch("data.sync.concept_sync.AKShareConceptSyncStrategy", _FakeAkshare),
+            patch("data.sync.concept_sync.LimitListSyncStrategy", _FakeLimitList),
+        ):
+            result = await dp.run_concept_sync(cancel_event=cancel)
+
+        assert result.sources[CONCEPT_SOURCE_AKSHARE] == SyncStatus.SUCCESS.value
+        assert result.sources[CONCEPT_SOURCE_LIMIT_LIST] == SyncStatus.CANCELLED.value
+        assert CONCEPT_SOURCE_LIMIT_LIST in result.failed_sources
+
+    @pytest.mark.asyncio
+    async def test_run_concept_source_cancelled_before_start(self):
+        dp = _make_dp()
+
+        status, source_result = await dp._run_concept_source("src", MagicMock(), lambda: True)
+
+        assert status == SyncStatus.CANCELLED.value
+        assert source_result is None
+
+    @pytest.mark.asyncio
+    async def test_should_sync_financials_in_earnings_season(self):
+        dp = _make_dp()
+        dp.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": "2026-01-05"})
+
+        with patch("data.data_processor.get_now", return_value=datetime.datetime(2026, 1, 15, tzinfo=datetime.UTC)):
+            needed, reason = await dp.should_sync_financials()
+
+        assert needed is True
+        assert reason

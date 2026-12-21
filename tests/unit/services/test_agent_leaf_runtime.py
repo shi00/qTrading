@@ -1718,3 +1718,84 @@ class TestLeafRunnerBudgetClock:
         assert budget.deadline == pytest.approx(now + 30.0)
         assert seen[0].advisor is not None
         assert seen[0].advisor.budget is budget, "会诊连接必须共享同一预算时钟（否则等待顺延对会诊无效）"
+
+
+class TestActualInputBinderValidation:
+    """绑定请求字段/回执校验：任一不符即抛 ValueError，父零叶派发（不伪造轮次）。"""
+
+    @staticmethod
+    def _request(**overrides: Any) -> dict[str, Any]:
+        round_id = derive_round_id(user_scope="user-1", execution_id="execution-1", workflow_id="wf-1")
+        request: dict[str, Any] = {
+            "user_scope": "user-1",
+            "session_id": "session-1",
+            "execution_id": "execution-1",
+            "round_id": round_id,
+            "plan_digest": "b" * 64,
+            "workflow_id": "wf-1",
+            "workflow_code_version": "1.0.0",
+            "run_epoch": 1,
+            "expected_input_revision": 1,
+            "frozen_manifest": "{}",
+            "actual_input": "{}",
+            "input_digests": {"n1": "1" * 64},
+        }
+        request.update(overrides)
+        return request
+
+    async def test_rejects_non_text_scope_field(self) -> None:
+        binder = build_actual_input_binder(_FakeDao())
+        with pytest.raises(ValueError, match="user_scope"):
+            await binder(self._request(user_scope=""))
+
+    async def test_rejects_bool_run_epoch(self) -> None:
+        binder = build_actual_input_binder(_FakeDao())
+        with pytest.raises(ValueError, match="run_epoch"):
+            await binder(self._request(run_epoch=True))
+
+    async def test_rejects_zero_expected_input_revision(self) -> None:
+        binder = build_actual_input_binder(_FakeDao())
+        with pytest.raises(ValueError, match="expected_input_revision"):
+            await binder(self._request(expected_input_revision=0))
+
+    async def test_rejects_empty_input_digests(self) -> None:
+        binder = build_actual_input_binder(_FakeDao())
+        with pytest.raises(ValueError, match="input_digests"):
+            await binder(self._request(input_digests={}))
+
+    async def test_rejects_receipt_round_mismatch(self) -> None:
+        dao = _FakeDao()
+        dao.bind_receipt = SimpleNamespace(round_id="round-other", input_revision=1)
+        binder = build_actual_input_binder(dao)
+        with pytest.raises(ValueError, match="bound round id"):
+            await binder(self._request())
+
+    async def test_rejects_receipt_revision_mismatch(self) -> None:
+        dao = _FakeDao()
+        round_id = derive_round_id(user_scope="user-1", execution_id="execution-1", workflow_id="wf-1")
+        dao.bind_receipt = SimpleNamespace(round_id=round_id, input_revision=2)
+        binder = build_actual_input_binder(dao)
+        with pytest.raises(ValueError, match="bound input revision"):
+            await binder(self._request())
+
+    async def test_rejects_dispatch_facts_revision_mismatch(self) -> None:
+        dao = _FakeDao(facts=_Facts(input_revision=9))
+        round_id = derive_round_id(user_scope="user-1", execution_id="execution-1", workflow_id="wf-1")
+        dao.bind_receipt = SimpleNamespace(round_id=round_id, input_revision=1)
+        binder = build_actual_input_binder(dao)
+        with pytest.raises(ValueError, match="leaf dispatch facts"):
+            await binder(self._request())
+
+
+class TestLeafBudgetWrapUpValidation:
+    def test_blank_prompt_rejected(self) -> None:
+        from services.agent_service.leaf_runtime import LeafBudgetWrapUp
+
+        with pytest.raises(ValueError, match="prompt must be non-empty"):
+            LeafBudgetWrapUp(binding=_binding(), margin_seconds=1.0, prompt="   ")
+
+    def test_negative_margin_rejected(self) -> None:
+        from services.agent_service.leaf_runtime import LeafBudgetWrapUp
+
+        with pytest.raises(ValueError, match="margin_seconds"):
+            LeafBudgetWrapUp(binding=_binding(), margin_seconds=-1.0)

@@ -35,8 +35,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import ModelRequestContext, ModelRequestParameters, StreamedResponse
 from pydantic_ai.models.test import TestModel
 from pydantic_ai.usage import RequestUsage
+from pydantic_ai_harness.planning import PlanItem, TaskStatus
 
-from core.agent_types import AgentErrorCode, AgentServiceError, Mode
+from core.agent_types import AgentErrorCode, AgentServiceError, Mode, PlanItemSnapshot
 from core.prompt_base import (
     RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
     RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
@@ -1047,3 +1048,273 @@ def test_payload_projection_falls_back_for_unsupported_user_content(monkeypatch:
     assert captured["calls"] == 0
     assert total is not None and total > 0
     assert verified is True
+
+
+class TestToSnapshotValidation:
+    """Harness PlanItem → 冻结快照：越界形态逐字段显式拒绝（不静默丢字段）。"""
+
+    @staticmethod
+    def _item(**overrides: Any) -> Any:
+        base: dict[str, Any] = {
+            "id": "step-1",
+            "content": "做点什么",
+            "status": TaskStatus.PENDING if hasattr(TaskStatus, "PENDING") else next(iter(TaskStatus)),
+            "active_form": "正在做",
+            "parent_id": None,
+            "depends_on": [],
+        }
+        base.update(overrides)
+        return PlanItem.model_construct(**base)
+
+    def test_valid_item_round_trips(self) -> None:
+        from services.agent_service.capabilities import _to_snapshot
+
+        snapshot = _to_snapshot(self._item())
+
+        assert snapshot.id == "step-1"
+        assert snapshot.depends_on == ()
+
+    def test_rejects_invalid_status(self) -> None:
+        from services.agent_service.capabilities import _to_snapshot
+
+        with pytest.raises(ValueError, match="TaskStatus"):
+            _to_snapshot(self._item(status="running"))
+
+    def test_rejects_non_list_depends_on(self) -> None:
+        from services.agent_service.capabilities import _to_snapshot
+
+        with pytest.raises(ValueError, match="depends_on"):
+            _to_snapshot(self._item(depends_on="step-0"))
+
+    def test_rejects_blank_id(self) -> None:
+        from services.agent_service.capabilities import _to_snapshot
+
+        with pytest.raises(ValueError, match="id"):
+            _to_snapshot(self._item(id=""))
+
+    def test_rejects_non_text_content(self) -> None:
+        from services.agent_service.capabilities import _to_snapshot
+
+        with pytest.raises(ValueError, match="content"):
+            _to_snapshot(self._item(content=123))
+
+    def test_rejects_non_text_active_form(self) -> None:
+        from services.agent_service.capabilities import _to_snapshot
+
+        with pytest.raises(ValueError, match="active_form"):
+            _to_snapshot(self._item(active_form=None))
+
+    def test_rejects_non_text_parent_id(self) -> None:
+        from services.agent_service.capabilities import _to_snapshot
+
+        with pytest.raises(ValueError, match="parent_id"):
+            _to_snapshot(self._item(parent_id=5))
+
+
+class TestSummaryPromptAndCompactionValidation:
+    """摘要装配：模板/数值/形态非法一律装配期拒绝（不外发无效模板）。"""
+
+    def _kwargs(self, **overrides: Any) -> dict[str, Any]:
+        base: dict[str, Any] = {
+            "max_tokens": 4000,
+            "keep_messages": 2,
+            "summary_prompt": RESEARCH_SUMMARY_PROMPT_DEFAULT,
+            "instructions": RESEARCH_SUMMARY_INSTRUCTIONS_DEFAULT,
+            "incremental_instruction": RESEARCH_SUMMARY_INCREMENTAL_INSTRUCTION,
+        }
+        base.update(overrides)
+        return base
+
+    def test_prompt_template_must_contain_only_messages_placeholder(self) -> None:
+        from services.agent_service.capabilities import is_valid_summary_prompt
+
+        assert is_valid_summary_prompt(RESEARCH_SUMMARY_PROMPT_DEFAULT) is True
+        assert is_valid_summary_prompt("no placeholder") is False
+        assert is_valid_summary_prompt("{messages} {other}") is False
+        assert is_valid_summary_prompt("{messages") is False
+
+    def test_rejects_explicit_model_binding(self) -> None:
+        with pytest.raises(ValueError, match="model must be None"):
+            build_summarizing_compaction(**self._kwargs(model="gateway-model-id"))
+
+    def test_rejects_invalid_numeric_and_text_fields(self) -> None:
+        cases = (
+            ({"max_tokens": 0}, "max_tokens"),
+            ({"keep_messages": -1}, "keep_messages"),
+            ({"summary_prompt": "no placeholder"}, "summary_prompt"),
+            ({"instructions": "  "}, "instructions"),
+            ({"incremental_instruction": ""}, "incremental_instruction"),
+            ({"max_summary_tokens": 0}, "max_summary_tokens"),
+            ({"supports_image_input": "yes"}, "supports_image_input"),
+            ({"summary_window_tokens": 0}, "summary_window_tokens"),
+            ({"summary_output_reserve_tokens": -1}, "summary_output_reserve_tokens"),
+        )
+        for overrides, field in cases:
+            with pytest.raises(ValueError, match=field):
+                build_summarizing_compaction(**self._kwargs(**overrides))
+
+    def test_valid_assembly_with_window_guard(self) -> None:
+        compaction = build_summarizing_compaction(**self._kwargs(summary_window_tokens=8000))
+
+        assert isinstance(compaction.max_summary_tokens, int)
+        assert compaction.max_summary_tokens > 0
+        assert compaction.keep_messages == 2
+
+
+class TestResearchBoundaryPolicyValidation:
+    """边界策略构造：非法窗口/来源键/保留位显式拒绝（不猜测放行）。"""
+
+    def test_rejects_non_mode(self) -> None:
+        with pytest.raises(ValueError, match="mode"):
+            _policy(mode="execute")
+
+    def test_rejects_invalid_windows_and_reserve(self) -> None:
+        cases = (
+            ({"context_window_tokens": True}, "context_window_tokens"),
+            ({"estimated_input_tokens": 0}, "estimated_input_tokens"),
+            ({"tokenizer_model": ""}, "tokenizer_model"),
+            ({"output_reserve_tokens": -1}, "output_reserve_tokens"),
+            ({"candidate_context_windows": (0,)}, "candidate_context_windows"),
+        )
+        for overrides, field in cases:
+            with pytest.raises(ValueError, match=field):
+                _policy(**overrides)
+
+    def test_rejects_malformed_source_keys(self) -> None:
+        cases = (
+            {"active_source_keys": frozenset({("only-one",)})},
+            {"disabled_source_keys": frozenset({("", "v1")})},
+        )
+        for overrides in cases:
+            with pytest.raises(ValueError, match="entries must"):
+                _policy(**overrides)
+
+    def test_strictest_window_is_min_and_unknown_when_absent(self) -> None:
+        policy = _policy(context_window_tokens=8192, candidate_context_windows=(4096, 16384))
+        assert policy.strictest_context_window_tokens() == 4096
+        assert _policy(context_window_tokens=None).strictest_context_window_tokens() is None
+
+
+class TestPlanProposalStoreEditing:
+    """计划步骤编辑：仅按非 None 字段更新、缺失步骤零写（不发生静默覆盖）。"""
+
+    @staticmethod
+    def _binding() -> Any:
+        from services.agent_service.capabilities import PlanStoreBinding
+
+        return PlanStoreBinding(user_scope="u1", execution_id="e1", plan_revision=1)
+
+    @staticmethod
+    def _snapshot(item_id: str = "step-1", **overrides: Any) -> Any:
+        base: dict[str, Any] = {
+            "id": item_id,
+            "content": "内容",
+            "status": "pending",
+            "active_form": "处理中",
+            "parent_id": None,
+            "depends_on": (),
+        }
+        base.update(overrides)
+        return PlanItemSnapshot(**base)
+
+    def _store(self, items: tuple[Any, ...]) -> Any:
+        from services.agent_service.capabilities import PlanProposalStore
+
+        class _Dao:
+            async def read_plan_proposal(self, *, user_scope: str, execution_id: str, plan_revision: int) -> Any:
+                return SimpleNamespace(items=items)
+
+            async def save_plan_proposal(
+                self, *, user_scope: str, execution_id: str, expected_revision: int, items: Any
+            ) -> Any:
+                return SimpleNamespace(items=items, plan_revision=expected_revision + 1)
+
+        return PlanProposalStore(_Dao(), self._binding())
+
+    async def test_update_item_sets_parent_and_persists(self) -> None:
+        store = self._store((self._snapshot(),))
+
+        updated = await store.update_item("step-1", parent_id="parent-1")
+
+        assert updated is not None
+        assert updated.parent_id == "parent-1"
+        assert updated.content == "内容"
+
+    async def test_update_missing_item_returns_none_without_write(self) -> None:
+        store = self._store((self._snapshot(),))
+
+        assert await store.update_item("missing", content="x") is None
+
+    async def test_remove_item_returns_false_when_absent(self) -> None:
+        store = self._store((self._snapshot(),))
+
+        assert await store.remove_item("missing") is False
+
+    async def test_remove_existing_item_persists(self) -> None:
+        store = self._store((self._snapshot(), self._snapshot("step-2")))
+
+        assert await store.remove_item("step-1") is True
+
+
+class TestBinaryAndProjectionHelpers:
+    """二进制识别/图片估算/投影：不可估即 None（不猜），深嵌套保守判含二进制。"""
+
+    def test_image_tokens_none_for_unsupported_or_undecodable(self) -> None:
+        from services.agent_service.capabilities import _estimate_image_tokens
+
+        assert _estimate_image_tokens(BinaryContent(data=b"x", media_type="image/webp")) is None
+        assert _estimate_image_tokens(BinaryContent(data=b"not-a-png", media_type="image/png")) is None
+
+    def test_contains_binary_detects_deep_nesting(self) -> None:
+        from services.agent_service.capabilities import _contains_binary_content
+
+        nested: Any = BinaryContent(data=b"x", media_type="application/pdf")
+        for _ in range(10):
+            nested = [nested]
+        message = SimpleNamespace(parts=(nested,))
+
+        assert _contains_binary_content([message]) is True
+
+    def test_collect_binary_flags_overflow(self) -> None:
+        from services.agent_service.capabilities import _collect_binary_contents
+
+        nested: Any = BinaryContent(data=b"x", media_type="image/png")
+        for _ in range(10):
+            nested = [nested]
+
+        found, overflow = _collect_binary_contents([SimpleNamespace(parts=(nested,))])
+
+        assert found == []
+        assert overflow is True
+
+    def test_project_tool_result_text_variants(self) -> None:
+        from services.agent_service.capabilities import _project_tool_result_text
+
+        assert _project_tool_result_text(None) == ""
+        assert _project_tool_result_text("text") == "text"
+        assert _project_tool_result_text({"a": 1}) == '{"a": 1}'
+        assert _project_tool_result_text(object()) is not None  # default=str 兜底
+        assert _project_tool_result_text(float("nan")) == "NaN"
+
+    def test_project_user_content_text_rejects_unknown_part(self) -> None:
+        from services.agent_service.capabilities import _project_user_content_text
+
+        assert _project_user_content_text(object()) is None
+
+
+class TestPlanProposalStoreReads:
+    """读取绑定版：无提案按空步骤处理（不伪造步骤，也不改基线版）。"""
+
+    async def test_read_items_returns_empty_when_proposal_missing(self) -> None:
+        from services.agent_service.capabilities import PlanProposalStore, PlanStoreBinding
+
+        class _Dao:
+            async def read_plan_proposal(self, *, user_scope: str, execution_id: str, plan_revision: int) -> Any:
+                return None
+
+        store = PlanProposalStore(_Dao(), PlanStoreBinding(user_scope="u1", execution_id="e1", plan_revision=3))
+
+        baseline, items = await store._read_items()
+
+        assert baseline == 3
+        assert items == []

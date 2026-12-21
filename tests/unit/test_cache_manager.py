@@ -2647,3 +2647,104 @@ class TestCacheManagerDisposeBarrier:
         BaseDao(new_engine)._check_engine(context="post-rebuild")
         with pytest.raises(EngineDisposedError, match="Engine disposed"):
             BaseDao(old_engine)._check_engine(context="stale")
+
+
+class TestCacheManagerDaoDelegations:
+    """Facade 委托：缓存管理器的转发方法必须原样透传参数（不得静默降级）。"""
+
+    @pytest.mark.asyncio
+    async def test_get_cached_dates_for_table_delegates_to_quote_dao(self):
+        mgr = _make_mgr()
+        mgr.wait_for_maintenance = AsyncMock()
+        mgr.quote_dao.get_cached_dates_for_table = AsyncMock(return_value={"20260101", "20260102"})
+
+        result = await mgr.get_cached_dates_for_table("daily_quote")
+
+        assert result == {"20260101", "20260102"}
+        mgr.quote_dao.get_cached_dates_for_table.assert_awaited_once_with("daily_quote")
+
+    @pytest.mark.asyncio
+    async def test_search_stocks_delegates_with_limit(self):
+        mgr = _make_mgr()
+        expected = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"]})
+        mgr.stock_dao.search_stocks = AsyncMock(return_value=expected)
+
+        result = await mgr.search_stocks("平安", limit=5)
+
+        assert result is expected
+        mgr.stock_dao.search_stocks.assert_awaited_once_with("平安", limit=5)
+
+    def test_prepare_data_params_delegates_to_base_dao(self):
+        df = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [datetime.date(2026, 1, 5)]})
+
+        with patch.object(BaseDao, "_prepare_data_params", return_value={"ts_code": ["000001.SZ"]}) as mock_prep:
+            result = CacheManager._prepare_data_params(df, ["ts_code"], "daily_quote")
+
+        assert result == {"ts_code": ["000001.SZ"]}
+        mock_prep.assert_called_once_with(df, ["ts_code"], "daily_quote")
+
+
+class TestCacheManagerEngineGuards:
+    """R5：disposed / 未初始化引擎上的维护流程必须显式失败，不做静默降级。"""
+
+    @pytest.mark.asyncio
+    async def test_clear_all_cache_rejects_disposed_engine(self):
+        mgr = _make_mgr()
+        mgr._disposed = True
+        with (
+            patch.object(CacheManager, "_enter_maintenance", new_callable=AsyncMock),
+            patch.object(CacheManager, "_exit_maintenance", new_callable=AsyncMock),
+            pytest.raises(EngineDisposedError, match="disposed during clear_all_cache"),
+        ):
+            await mgr.clear_all_cache()
+
+    @pytest.mark.asyncio
+    async def test_clear_all_cache_rejects_missing_engine(self):
+        mgr = _make_mgr()
+        mgr.engine = None
+        with (
+            patch.object(CacheManager, "_enter_maintenance", new_callable=AsyncMock),
+            patch.object(CacheManager, "_exit_maintenance", new_callable=AsyncMock),
+            pytest.raises(RuntimeError, match="engine not initialized"),
+        ):
+            await mgr.clear_all_cache()
+
+    @pytest.mark.asyncio
+    async def test_health_check_rejects_missing_engine(self):
+        mgr = _make_mgr()
+        mgr.engine = None
+        mgr.stock_dao.get_active_stock_count = AsyncMock(return_value=0)
+        mgr.quote_dao.get_date_range = AsyncMock(return_value=(None, None))
+        with (
+            patch.object(CacheManager, "wait_for_maintenance", new_callable=AsyncMock),
+            pytest.raises(RuntimeError, match="engine not initialized"),
+        ):
+            await mgr.check_comprehensive_health()
+
+    @pytest.mark.asyncio
+    async def test_health_check_rejects_disposed_manager(self):
+        mgr = _make_mgr()
+        mgr._disposed = True
+        mgr.stock_dao.get_active_stock_count = AsyncMock(return_value=0)
+        mgr.quote_dao.get_date_range = AsyncMock(return_value=(None, None))
+        with (
+            patch.object(CacheManager, "wait_for_maintenance", new_callable=AsyncMock),
+            pytest.raises(EngineDisposedError, match="disposed during health check"),
+        ):
+            await mgr.check_comprehensive_health()
+
+    @pytest.mark.asyncio
+    async def test_enter_maintenance_logs_drain_timeout(self):
+        """在途分块写入未在超时内排空：记录错误日志后继续维护（写入方下次代际检查自中止）。"""
+        mgr = _make_mgr()
+        barrier = MagicMock()
+        barrier.bump_epoch = MagicMock()
+        barrier.wait_drained = AsyncMock(return_value=False)
+        with (
+            patch.object(BaseDao, "_get_maintenance_barrier", return_value=barrier),
+            patch.object(BaseDao, "_get_maintenance_event", return_value=MagicMock()),
+            patch("data.cache.cache_manager.logger") as mock_logger,
+        ):
+            await mgr._enter_maintenance()
+
+        assert any("drain timeout" in str(call.args[0]) for call in mock_logger.error.call_args_list)
