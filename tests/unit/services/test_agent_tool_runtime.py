@@ -916,13 +916,13 @@ class TestToolRuntimeGuardBranches:
         assert (
             await runtime.handle_deferred_tool_calls(None, SimpleNamespace(calls=(), approvals=(), validated_args={}))
             is None
-        )  # type: ignore[arg-type]
+        )  # type: ignore[arg-type]  # 单测显式喂入 None / 非协议对象，验证入参护栏
         assert (
             await runtime.handle_deferred_tool_calls(
                 None, SimpleNamespace(calls=(object(),), approvals=(), validated_args={})
             )
             is None
-        )  # type: ignore[arg-type]
+        )  # type: ignore[arg-type]  # 单测显式喂入 None / 非协议对象，验证入参护栏
 
     def test_parse_wire_moment_rejects_malformed(self) -> None:
         from services.agent_service.tool_runtime import _parse_wire_moment

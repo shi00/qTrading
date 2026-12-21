@@ -2348,7 +2348,7 @@ class TestLeafRunEdgeBranches:
             _context(),
             _binding(),
             dao=_Dao(),
-            tool_runtime_factory=lambda scope: runtime,  # type: ignore[arg-type,return-value]
+            tool_runtime_factory=lambda scope: runtime,  # type: ignore[arg-type,return-value]  # 测试注入固定 ToolRuntime 替身，忽略作用域参数
         )
 
         capabilities = _fake_agent.instances[0].kwargs["capabilities"]

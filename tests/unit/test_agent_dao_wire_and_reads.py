@@ -201,13 +201,13 @@ class TestAuthoritativeManifestRead:
 
     async def test_returns_none_for_empty_payload(self) -> None:
         dao = _dao(_RowConn())
-        dao._authoritative_input_command = AsyncMock(return_value=(1, ""))  # type: ignore[method-assign]
+        dao._authoritative_input_command = AsyncMock(return_value=(1, ""))  # type: ignore[method-assign]  # 单测桩替换 DAO 私有方法以固定取数结果
 
         assert await dao.read_authoritative_manifest(user_scope="u1", execution_id="e1") is None
 
     async def test_returns_stored_manifest(self) -> None:
         dao = _dao(_RowConn())
-        dao._authoritative_input_command = AsyncMock(return_value=(2, '{"a": 1}'))  # type: ignore[method-assign]
+        dao._authoritative_input_command = AsyncMock(return_value=(2, '{"a": 1}'))  # type: ignore[method-assign]  # 单测桩替换 DAO 私有方法以固定取数结果
 
         assert await dao.read_authoritative_manifest(user_scope="u1", execution_id="e1") == '{"a": 1}'
 
