@@ -901,25 +901,35 @@ jobs:
         # --check 只比「实测 vs 水位」，无法发现同一 PR 内把 coverage-file-floors.json 的水位
         # 下调（清单自洽即通过 = 假阳性）；`--guard` 相对基准版本校验 schema、不得新增条目、
         # 水位只升不降（下调须 history 内 kind=lower 审批条目）、阈值不得回退。
+        # 双基准（与 `coverage-ratchet-guard` 同口径，D6）：`--base` 取本分支的 merge-base
+        # （判「本 PR 是否放宽」），`--main-tip` 取基准分支最新 tip（仅在该 PR 确实改动水位时比对，
+        # 判「是否把主干水位改低」）。若用漂移的 tip 当 `--base`，「分支尚未同步主干」会被读成
+        # 「本 PR 放宽」：main 回收过渡条目变成「新增条目」、main 抬高水位变成「水位下降」，
+        # 任何滞后于主干的 PR（尤其固定分支的自动棘轮 PR）都会假红。
+        # 基准复用前序 `Compute RATCHET_GIT_BASE` 的产物，避免同一 job 内两处各自算 merge-base
+        # 而漂移（该变量缺失即 fail-closed）。
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BEFORE_SHA: ${{ github.event.before }}
+          RAW_BASE_REF: ${{ github.base_ref || github.event.merge_group.base_ref || 'main' }}
         run: |
           set -euo pipefail
+          ZERO_SHA="0000000000000000000000000000000000000000"
           case "$EVENT_NAME" in
             pull_request|merge_group)
-              # checkout 已 fetch-depth: 0；仍显式取 origin/main，远端 ref 缺失会让 guard
+              BASE="${RATCHET_GIT_BASE:?RATCHET_GIT_BASE 未由 Compute RATCHET_GIT_BASE 注入}"
+              BASE_REF="${RAW_BASE_REF#refs/heads/}"
+              # checkout 已 fetch-depth: 0；仍显式取回基准 ref，远端 ref 缺失会让 guard
               # 以 exit 2 fail-closed（而非静默降级为 bootstrap）。
-              git fetch --no-tags origin main
-              python scripts/check_per_file_coverage.py --guard --base origin/main
+              git fetch --no-tags origin "$BASE_REF"
+              python scripts/check_per_file_coverage.py --guard --base "$BASE" --main-tip "origin/$BASE_REF"
               ;;
             push)
-              # push 对比事件前提交；新建分支为全 0 SHA，guard 按 bootstrap 放行。
-              python scripts/check_per_file_coverage.py --guard --base "$BEFORE_SHA"
+              # push 对比事件前提交；新建分支为空（全 0 SHA），guard 按 bootstrap 放行。
+              python scripts/check_per_file_coverage.py --guard --base "${RATCHET_GIT_BASE:-$ZERO_SHA}"
               ;;
             *)
               # schedule / workflow_dispatch 无「本分支相对 base」语义：只做 schema 与静态自检。
-              python scripts/check_per_file_coverage.py --guard --base "0000000000000000000000000000000000000000"
+              python scripts/check_per_file_coverage.py --guard --base "$ZERO_SHA"
               ;;
           esac
 
@@ -1448,6 +1458,68 @@ jobs:
           delete-branch: true
           add-paths: "tests/weak_assertion_baseline.json,tests/i18n_dead_keys_baseline.json"
           labels: auto
+
+      - name: Retire superseded auto ratchet PRs
+        # 固定分支写回 PR 若其内容已被主干覆盖（以 `origin/<branch>` 为基准、以工作区 main 为
+        # 被测对象跑同一套 guard 仍通过），它已贡献不了任何收紧，留在队列里只会永久红灯
+        # （旧版本文档把「需人工关闭」登记为残余风险）。此时关闭并删除固定分支；下一次 main
+        # push 若产生真实差异，会以最新 main 为基重建。
+        # 判据刻意不用「本次重算无差异」：`should_*_pr` 只表示「本次实测 vs main」，一次测量回落
+        # 会让 candidate 退回 main 现行值，据此关闭会丢弃分支上已被证明过的抬升。
+        if: steps.update_root.outputs.fresh == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ROOT_PR: ${{ steps.update_root.outputs.should_root_pr }}
+          TESTS_PR: ${{ steps.update_tests.outputs.should_tests_pr }}
+        run: |
+          set -euo pipefail
+          # 返回 0 = 该固定分支相对 main 已无任何领先的收紧（即 main 已覆盖其全部内容）。
+          # 每条命令独占一行：写回 job 的「命令 ↔ 脚本 CLI」契约测试会逐行解析这些 argv。
+          covered_by_main() {
+            branch="$1"
+            case "$branch" in
+              chore/coverage-ratchet)
+                python scripts/check_coverage_ratchet.py --guard --base "origin/$branch"
+                overall="$?"
+                python scripts/check_per_file_coverage.py --guard --base "origin/$branch"
+                per_file="$?"
+                [ "$overall" -eq 0 ] && [ "$per_file" -eq 0 ]
+                ;;
+              chore/test-baselines-shrink)
+                python scripts/scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json --baseline-ref "origin/$branch" --require-baseline-ref
+                weak="$?"
+                python scripts/ratchet_common.py --i18n-guard --base "origin/$branch"
+                i18n="$?"
+                [ "$weak" -eq 0 ] && [ "$i18n" -eq 0 ]
+                ;;
+              *) return 1 ;;
+            esac
+          }
+          retire() {
+            branch="$1"
+            number="$(gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')" || {
+              echo "::warning::查询 $branch 的 open PR 失败，跳过退役"
+              return 0
+            }
+            if [ -z "$number" ]; then
+              echo "::notice::固定分支 $branch 无 open PR，无需退役"
+              return 0
+            fi
+            git fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch" || {
+              echo "::warning::无法取回 $branch，跳过退役 #$number"
+              return 0
+            }
+            if ! covered_by_main "$branch"; then
+              echo "::notice::$branch 仍有领先主干的收紧，保留 PR #$number"
+              return 0
+            fi
+            echo "::notice::关闭已被主干覆盖的自动基线 PR #$number（$branch）"
+            # 退役属 housekeeping：失败等价于改动前现状，不得让 main 的写回 run 转红。
+            gh pr close "$number" --delete-branch || echo "::warning::退役 #$number 失败（不阻塞写回）"
+          }
+          # 输出缺失（未知）时缺省为「有差异 = 不退役」：删分支不可逆，缺省必须是不动。
+          [ "${ROOT_PR:-true}" = "true" ] || retire "chore/coverage-ratchet"
+          [ "${TESTS_PR:-true}" = "true" ] || retire "chore/test-baselines-shrink"
 
   e2e-tests-windows:
     name: E2E Tests (Windows)

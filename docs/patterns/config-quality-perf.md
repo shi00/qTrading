@@ -117,7 +117,9 @@
   （每条输出「实测基点 vs 登记水位」，偏差应为 0）。
 
 > 变更 `pyproject.toml` 分层阈值或 `coverage-file-floors.json` 时，最小验证为
-> `python scripts/check_per_file_coverage.py --guard --base origin/main` +
+> `python scripts/check_per_file_coverage.py --guard --base "$(git merge-base origin/main HEAD)" --main-tip origin/main`
+> （`--base` 必须是本分支 merge-base；直接用 `origin/main` 会把「本地分支尚未同步主干」误判为
+> 「本 PR 放宽」而假红）+
 > `tests/unit/test_check_per_file_coverage.py` + `tests/unit/test_coverage_file_floors_guard.py` +
 > `python scripts/check_docs_consistency.py`（若同改文档）。
 

@@ -209,15 +209,18 @@ jobs:
           PY
 
       - name: Guard Rust coverage ratchet baseline (PR only)
-        # 静态守卫：schema 自洽、水位不低于绝对下限、不高于最近实测减余量、相对 origin/main
-        # 不回退；唯一降级通道是新增 lower 条目。基线的代码类分类必须保持为 false
+        # 静态守卫：schema 自洽、水位不低于绝对下限、不高于最近实测减余量、相对**本分支
+        # merge-base** 不回退；唯一降级通道是新增 lower 条目。基线的代码类分类必须保持为 false
         # （不得把 rust-coverage-baseline.json 加入 scripts/classify_changed_paths.py 的
         # CODE_PATTERNS），否则抬档 PR 会自触发一次新测量并被自身新基线判红。
+        # 不得用漂移的 `origin/main` 当 `--base`：那会把「分支尚未同步主干」读成「本 PR 降档」，
+        # 使任何滞后于主干的 PR 假红（主干 tip 的对比由常驻 job `coverage-ratchet-guard` 承担）。
         if: matrix.os == 'linux' && github.event_name == 'pull_request'
         run: |
           set -euo pipefail
           git fetch --no-tags origin main
-          python3 ../../scripts/check_rust_coverage_ratchet.py --guard --base origin/main
+          python3 ../../scripts/check_rust_coverage_ratchet.py --guard \
+            --base "$(git merge-base origin/main HEAD)"
 
       - name: Upload coverage report (Linux only)
         if: matrix.os == 'linux' && always()
