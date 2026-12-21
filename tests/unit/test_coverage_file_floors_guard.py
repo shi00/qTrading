@@ -968,3 +968,90 @@ class TestGuardWatermarkLowerApproval:
         _install_floors(git_repo, doc)
         assert _guard_repo(git_repo, base) == 1
         assert "只升不降" in capsys.readouterr().err
+
+
+class TestGuardFreshnessOnAdvance:
+    """棘轮前进的全部形态都要求新鲜源码树指纹（``--main-tip`` 下 `source_tree_sha == HEAD`）。
+
+    遗漏「新增高水位条目」或「``missing`` 收缩」时，陈旧写回工件可借这两类形态跳过
+    ``_freshness_violations``（P1-3）；反向须保证「键 / 值 / missing 均未收紧」与「仅改名迁移」
+    不误判，否则正常 PR 会被新鲜度校验无故拖红。
+    """
+
+    STALE_TREE_SHA = "b" * 64
+
+    def test_rejects_new_watermark_key_with_stale_tree_sha(self, git_repo, monkeypatch, capsys):
+        """新增高水位条目 = 新文件进入高水位清单，陈旧工件必须阻断。"""
+        _patch_head_config(monkeypatch)
+        monkeypatch.setattr(gate, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _touch(git_repo, "core/b.py")
+        head = _watermark_doc(
+            {"core/a.py": {"bp": 9500, "missing": 2}, "core/b.py": {"bp": 9000, "missing": 5}},
+            source_tree_sha=self.STALE_TREE_SHA,
+        )
+        _install_floors(git_repo, head)
+        assert _guard_repo(git_repo, base, "--main-tip", base) == 1
+        assert "source_tree_sha" in capsys.readouterr().err
+
+    def test_rejects_missing_shrink_with_stale_tree_sha(self, git_repo, monkeypatch, capsys):
+        """``missing`` 收缩同样是收紧（OR 容忍的第二条判据变严），陈旧工件必须阻断。"""
+        _patch_head_config(monkeypatch)
+        monkeypatch.setattr(gate, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 5}}))
+        head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 3}}, source_tree_sha=self.STALE_TREE_SHA)
+        _install_floors(git_repo, head)
+        assert _guard_repo(git_repo, base, "--main-tip", base) == 1
+        assert "source_tree_sha" in capsys.readouterr().err
+
+    def test_allows_new_watermark_key_with_matching_tree_sha(self, git_repo, monkeypatch, capsys):
+        """新鲜写回（``--write-floors`` 正常输出）不得误判。"""
+        _patch_head_config(monkeypatch)
+        monkeypatch.setattr(gate, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _touch(git_repo, "core/b.py")
+        head = _watermark_doc(
+            {"core/a.py": {"bp": 9500, "missing": 2}, "core/b.py": {"bp": 9000, "missing": 5}},
+            source_tree_sha=TREE_SHA,
+        )
+        _install_floors(git_repo, head)
+        assert _guard_repo(git_repo, base, "--main-tip", base) == 0
+        assert "guard: 通过" in capsys.readouterr().out
+
+    def test_allows_unchanged_watermarks_with_stale_tree_sha(self, git_repo, monkeypatch, capsys):
+        """键 / 值 / ``missing`` 均未收紧的 PR 仍按原语义通过（不强制新鲜指纹）。"""
+        _patch_head_config(monkeypatch)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, source_tree_sha=self.STALE_TREE_SHA)
+        _install_floors(git_repo, head)
+        assert _guard_repo(git_repo, base, "--main-tip", base) == 0
+        assert "guard: 通过" in capsys.readouterr().out
+
+    def test_rename_migration_is_not_an_advance(self, git_repo, monkeypatch, capsys):
+        """``git mv`` 后原值迁键不是新增条目（判定侧继承旧水位），不得要求新鲜指纹。"""
+        _patch_head_config(monkeypatch)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _git_in(git_repo, "mv", "core/a.py", "core/b.py")
+        head = _watermark_doc({"core/b.py": {"bp": 9500, "missing": 2}}, source_tree_sha=self.STALE_TREE_SHA)
+        _install_floors(git_repo, head)
+        assert _guard_repo(git_repo, base, "--main-tip", base) == 0
+        assert "guard: 通过" in capsys.readouterr().out
+
+    def test_rejects_first_watermark_on_renamed_file_with_stale_tree_sha(self, git_repo, monkeypatch, capsys):
+        """基准未建档的文件改名后首次建档仍是新增条目（无旧水位可继承），陈旧工件必须阻断。"""
+        _patch_head_config(monkeypatch)
+        monkeypatch.setattr(gate, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+        base = _seed_watermark_repo(
+            git_repo,
+            _watermark_doc({"core/x.py": {"bp": 9500, "missing": 2}}),
+            "core/x.py",
+            "core/a.py",
+        )
+        _git_in(git_repo, "mv", "core/a.py", "core/b.py")
+        head = _watermark_doc(
+            {"core/x.py": {"bp": 9500, "missing": 2}, "core/b.py": {"bp": 9000, "missing": 5}},
+            source_tree_sha=self.STALE_TREE_SHA,
+        )
+        _install_floors(git_repo, head)
+        assert _guard_repo(git_repo, base, "--main-tip", base) == 1
+        assert "source_tree_sha" in capsys.readouterr().err
