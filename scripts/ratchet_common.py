@@ -503,7 +503,12 @@ def run_i18n_shrink(
     expected_sha: str | None,
     expected_tree_sha: str | None,
 ) -> int:
-    """按实测（或静态快照）收缩 baseline：仅保留仍未被引用的键，并推进 baseline_commit。"""
+    """按实测（或静态快照）收缩 baseline：仅保留仍未被引用的键。
+
+    写回幂等（P0-3）：只有键集合真实收缩时才写盘并同步 ``baseline_commit``；
+    ``--expected-sha`` 单独变化不构成写盘理由（否则每次 push ``main`` 都改一行
+    ``baseline_commit``，触发 ``chore/test-baselines-shrink`` 自动 PR 死循环）。
+    """
     baseline_keys, _ = load_i18n_baseline(baseline)
     live_keys: set[str]
     if snapshot is not None:
@@ -538,8 +543,7 @@ def run_i18n_shrink(
         raise RatchetError(f"i18n 死键 baseline 不可读（{baseline}）: {type(exc).__name__}") from exc
     previous_commit = raw.get("baseline_commit") if isinstance(raw, dict) else None
     target_commit = expected_sha or previous_commit
-    changed = kept != sorted(baseline_keys) or target_commit != previous_commit
-    if not changed:
+    if kept == sorted(baseline_keys):
         print("i18n 死键基线无实质变化，不写盘")
         return 0
     document = dict(raw) if isinstance(raw, dict) else {}

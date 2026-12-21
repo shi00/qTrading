@@ -272,6 +272,104 @@ class TestShrinkBaseline:
         assert module.main(self._args(baseline, snapshot, "--expected-sha", "a" * 40)) == 0
         assert baseline.read_text(encoding="utf-8") == before
 
+    def test_expected_sha_drift_alone_does_not_touch_file(self, tmp_path, monkeypatch):
+        """P0-3：条目零变化时 ``--expected-sha`` 漂移不得刷新 ``baseline_commit``（幂等不写盘）。
+
+        原实现把 ``target_commit != previous_commit`` 也算作变化，导致每次 push ``main``
+        都改写一行 ``baseline_commit`` → ``chore/test-baselines-shrink`` 自动 PR 死循环。
+        """
+        monkeypatch.setattr(module, "_REPO_ROOT", tmp_path)
+        baseline = tmp_path / "baseline.json"
+        _write_baseline(
+            baseline,
+            [_entry("unit/test_a.py", "assert True")],
+            baseline_commit="a" * 40,
+            baseline_count=1,
+        )
+        snapshot = self._snapshot(
+            tmp_path / "snapshot.json",
+            [_entry("unit/test_a.py", "assert True")],
+            source_sha="c" * 40,
+        )
+        before_bytes = baseline.read_bytes()
+        before_mtime = baseline.stat().st_mtime_ns
+        assert module.main(self._args(baseline, snapshot, "--expected-sha", "c" * 40)) == 0
+        assert baseline.read_bytes() == before_bytes, "零变化不得重写基线（内容必须字节相同）"
+        assert baseline.stat().st_mtime_ns == before_mtime, "零变化不得重写基线（mtime 必须不变）"
+        assert json.loads(baseline.read_text(encoding="utf-8"))["baseline_commit"] == "a" * 40
+
+    def test_entry_order_only_diff_does_not_rewrite(self, tmp_path, monkeypatch):
+        """条目集合相同、仅磁盘顺序不同 → 不写盘（多集比较，不因排序差异制造 diff）。"""
+        monkeypatch.setattr(module, "_REPO_ROOT", tmp_path)
+        baseline = tmp_path / "baseline.json"
+        _write_baseline(
+            baseline,
+            [_entry("unit/test_b.py", "assert 1"), _entry("unit/test_a.py", "assert True")],
+            baseline_commit="a" * 40,
+            baseline_count=2,
+        )
+        snapshot = self._snapshot(
+            tmp_path / "snapshot.json",
+            [_entry("unit/test_a.py", "assert True"), _entry("unit/test_b.py", "assert 1")],
+            source_sha="c" * 40,
+        )
+        before_bytes = baseline.read_bytes()
+        assert module.main(self._args(baseline, snapshot, "--expected-sha", "c" * 40)) == 0
+        assert baseline.read_bytes() == before_bytes
+
+    def _rename_repo(self, tmp_path, monkeypatch) -> tuple[Path, Path]:
+        """构造真实 git 仓库：``tests/unit/test_a.py`` → ``tests/unit/test_b.py`` 纯改名。"""
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init", "-q")
+        source = repo / "tests" / "unit" / "test_a.py"
+        source.parent.mkdir(parents=True)
+        source.write_text("def test_a():\n    assert True\n", encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "first")
+        first = _git(repo, "rev-parse", "HEAD")
+        baseline = repo / "tests" / "weak_assertion_baseline.json"
+        _write_baseline(baseline, [_entry("unit/test_a.py", "assert True")], baseline_commit=first)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "baseline")
+        _git(repo, "mv", "tests/unit/test_a.py", "tests/unit/test_b.py")
+        _git(repo, "commit", "-q", "-m", "rename")
+        monkeypatch.chdir(repo)
+        monkeypatch.setattr(module, "_REPO_ROOT", repo)
+        return repo, baseline
+
+    def test_pure_rename_migrates_keys_without_shrink(self, tmp_path, monkeypatch):
+        """仅改名（无收缩）也是实质变化：必须写盘把键迁移到新路径并推进 ``baseline_commit``。"""
+        _, baseline = self._rename_repo(tmp_path, monkeypatch)
+        snapshot = self._snapshot(
+            tmp_path / "snapshot.json",
+            [_entry("unit/test_b.py", "assert True")],
+            source_sha="a" * 40,
+        )
+        assert module.main(self._args(baseline, snapshot, "--expected-sha", "a" * 40)) == 0
+        entries = load_baseline(baseline)
+        assert [entry.rel_path for entry in entries] == ["unit/test_b.py"], "改名迁键必须落盘"
+        assert json.loads(baseline.read_text(encoding="utf-8"))["baseline_commit"] == "a" * 40
+
+    def test_rename_with_shrink_writes_migrated_and_shrunk_entries(self, tmp_path, monkeypatch):
+        """部分收缩 + 部分改名：一次写盘同时落盘迁键与收缩结果。"""
+        repo, baseline = self._rename_repo(tmp_path, monkeypatch)
+        _write_baseline(
+            baseline,
+            [_entry("unit/test_a.py", "assert True"), _entry("unit/test_other.py", "assert 1")],
+            baseline_commit=_git(repo, "rev-parse", "HEAD~1"),
+        )
+        snapshot = self._snapshot(
+            tmp_path / "snapshot.json",
+            [_entry("unit/test_b.py", "assert True")],
+            source_sha="a" * 40,
+        )
+        assert module.main(self._args(baseline, snapshot, "--expected-sha", "a" * 40)) == 0
+        document = json.loads(baseline.read_text(encoding="utf-8"))
+        assert [entry["file"] for entry in document["entries"]] == ["unit/test_b.py"]
+        assert document["total"] == 1
+        assert document["baseline_commit"] == "a" * 40
+
     def test_stale_snapshot_skips_write(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(module, "_REPO_ROOT", tmp_path)
         baseline = tmp_path / "baseline.json"
