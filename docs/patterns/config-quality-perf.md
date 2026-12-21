@@ -112,9 +112,10 @@
   2 输入非法（清单缺失、schema 坏、rev 不可解析、采集故障即语句总数为 0）。
 - **生成/抬升命令**（CI `coverage-ratchet-update` 自动执行，Linux）：
   `python scripts/check_per_file_coverage.py --write-floors --coverage-file coverage.json
-  --coverage-meta coverage-snapshot-meta.json --expected-sha <main-sha>
-  --expected-tree-sha <python-tree-sha>`；对账：`--report --coverage-file coverage.json`
-  （每条输出「实测基点 vs 登记水位」，偏差应为 0）。
+  --coverage-meta coverage-snapshot-meta.json --expected-tree-sha <python-tree-sha>`；对账：`--report --coverage-file coverage.json`
+  （每条输出「实测基点 vs 登记水位」，偏差应为 0）。新鲜度只看源码树 + pyproject 指纹：
+  不传 `--expected-sha`（它只是 `baseline_commit` 审计锚），否则纯文档 PR 合入后 commit
+  前进会让逐文件基线恒定跳过、与整体覆盖率写入分裂。
 
 > 变更 `pyproject.toml` 分层阈值或 `coverage-file-floors.json` 时，最小验证为
 > `python scripts/check_per_file_coverage.py --guard --base "$(git merge-base origin/main HEAD)" --main-tip origin/main`

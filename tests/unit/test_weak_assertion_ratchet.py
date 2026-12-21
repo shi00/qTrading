@@ -385,14 +385,59 @@ class TestShrinkBaseline:
         assert document["baseline_commit"] == "a" * 40
 
     def test_stale_snapshot_skips_write(self, tmp_path, monkeypatch, capsys):
+        """源码树指纹失配（真陈旧）才跳过：commit 漂移不构成跳过理由（P1-1）。"""
         monkeypatch.setattr(module, "_REPO_ROOT", tmp_path)
         baseline = tmp_path / "baseline.json"
         _write_baseline(baseline, [_entry("unit/test_a.py", "assert True")])
         snapshot = self._snapshot(tmp_path / "snapshot.json", [])
         before = baseline.read_text(encoding="utf-8")
-        assert module.main(self._args(baseline, snapshot, "--expected-sha", "c" * 40)) == 0
+        assert module.main(self._args(baseline, snapshot, "--expected-tree-sha", "e" * 64)) == 0
         assert baseline.read_text(encoding="utf-8") == before
         assert "安全跳过" in capsys.readouterr().out
+
+    def test_pure_doc_forward_writes_with_snapshot_anchor(self, tmp_path, monkeypatch):
+        """纯文档 PR 前进（源码树同、commit 不同）：必须照常落盘，锚取快照 source_sha。
+
+        P1-1 回归：写回 job 曾在 ``require_fresh`` 放行后仍传 ``--expected-sha "$MAIN_SHA"``，
+        main 合入纯文档 PR（``source_sha`` 前进、``source_tree_sha`` 不变）时整体覆盖率基线写入、
+        本脚本却静默跳过 → 双基线分裂。CI 已不再传该参数，锚点改由快照自带。
+        """
+        monkeypatch.setattr(module, "_REPO_ROOT", tmp_path)
+        baseline = tmp_path / "baseline.json"
+        _write_baseline(
+            baseline,
+            [_entry("unit/test_a.py", "assert True"), _entry("unit/test_a.py", "assert 1")],
+            baseline_commit="c" * 40,
+        )
+        snapshot = self._snapshot(
+            tmp_path / "snapshot.json",
+            [_entry("unit/test_a.py", "assert True")],
+            source_sha="d" * 40,
+        )
+        assert module.main(self._args(baseline, snapshot, "--expected-tree-sha", "b" * 64)) == 0
+        document = json.loads(baseline.read_text(encoding="utf-8"))
+        assert document["total"] == 1, "源码树一致必须真实收缩（不得因 commit 前进跳过）"
+        assert document["baseline_commit"] == "d" * 40, "锚点必须取快照自带的实测提交"
+
+    def test_expected_sha_override_is_anchor_not_freshness_gate(self, tmp_path, monkeypatch):
+        """``--expected-sha`` 只覆盖 ``baseline_commit`` 锚，不再参与「能否写盘」判定。"""
+        monkeypatch.setattr(module, "_REPO_ROOT", tmp_path)
+        baseline = tmp_path / "baseline.json"
+        _write_baseline(
+            baseline,
+            [_entry("unit/test_a.py", "assert True"), _entry("unit/test_a.py", "assert 1")],
+            baseline_commit="c" * 40,
+        )
+        snapshot = self._snapshot(
+            tmp_path / "snapshot.json",
+            [_entry("unit/test_a.py", "assert True")],
+            source_sha="d" * 40,
+        )
+        code = module.main(self._args(baseline, snapshot, "--expected-sha", "e" * 40, "--expected-tree-sha", "b" * 64))
+        assert code == 0
+        document = json.loads(baseline.read_text(encoding="utf-8"))
+        assert document["total"] == 1
+        assert document["baseline_commit"] == "e" * 40, "显式锚优先于快照 source_sha"
 
     def test_missing_snapshot_fails_closed(self, tmp_path):
         baseline = tmp_path / "baseline.json"

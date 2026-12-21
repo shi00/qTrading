@@ -2721,6 +2721,7 @@ class TestPruneAndSnapshot:
         assert document["history"][-1]["kind"] == "shrink"
 
     def test_stale_snapshot_skips_write(self, tmp_path, monkeypatch):
+        """真陈旧（源码树指纹不同）才跳过：commit 漂移不构成跳过理由（P1-1）。"""
         import check_redlines as module
 
         target = _write_test_baseline(
@@ -2730,10 +2731,47 @@ class TestPruneAndSnapshot:
         monkeypatch.setattr(module, "ROOT", tmp_path)
         before = target.read_text(encoding="utf-8")
         code = module.main(
-            ["--prune-baseline", "--baseline", str(target), "--snapshot", str(snapshot), "--expected-sha", "d" * 40]
+            [
+                "--prune-baseline",
+                "--baseline",
+                str(target),
+                "--snapshot",
+                str(snapshot),
+                "--expected-tree-sha",
+                "d" * 64,
+            ]
         )
         assert code == 0
         assert target.read_text(encoding="utf-8") == before
+
+    def test_pure_doc_forward_writes_with_snapshot_anchor(self, tmp_path, monkeypatch):
+        """纯文档 PR 前进（源码树同、commit 不同）：照常收缩，锚取快照 source_sha。
+
+        P1-1 回归：写回 job 曾同时传 ``--expected-sha "$MAIN_SHA"``，main 合入纯文档 PR 时
+        整体覆盖率基线写入、本基线静默跳过 → 双基线分裂。
+        """
+        import check_redlines as module
+
+        target = _write_test_baseline(
+            tmp_path, {"R24": [_frozen_entry("R24", "strategies/gone.py", "snapshot_field", "d")]}
+        )
+        snapshot = self._snapshot(tmp_path / "redlines-snapshot.json", source_sha="e" * 40, tree_sha="c" * 64)
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        code = module.main(
+            [
+                "--prune-baseline",
+                "--baseline",
+                str(target),
+                "--snapshot",
+                str(snapshot),
+                "--expected-tree-sha",
+                "c" * 64,
+            ]
+        )
+        assert code == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["rules"]["R24"]["count"] == 0, "源码树一致必须真实收缩"
+        assert document["baseline_commit"] == "e" * 40, "锚点必须取快照自带的实测提交"
 
     def test_snapshot_requires_metric(self, tmp_path, monkeypatch):
         import check_redlines as module
@@ -2940,6 +2978,54 @@ class TestSuppressionRatchet:
         document = json.loads(target.read_text(encoding="utf-8"))
         assert document["entries"][0]["count"] == 2
         assert document["history"][-1]["kind"] == "shrink"
+
+    def test_write_past_commit_drift_uses_snapshot_anchor(self, tmp_path, monkeypatch):
+        """P1-1：commit 前进（纯文档 PR 合入）不阻止写回，锚取快照自带的 ``source_sha``。
+
+        写回 job 曾在 ``require_fresh`` 放行后仍传 ``--expected-sha "$MAIN_SHA"``，main 合入
+        纯文档 PR 时本基线静默跳过、整体覆盖率基线照写（双基线分裂）。
+        """
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {})
+        entry = self._frozen_suppression("app/x.py", "line_noqa", "行尾压制: x = 1")
+        entry["count"] = 2
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document([entry])), encoding="utf-8")
+        shrunk = dict(entry, count=1)
+        snapshot = tmp_path / "suppressions.json"
+        snapshot.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "metric": "suppressions",
+                    "source_sha": "c" * 40,
+                    "source_tree_sha": "b" * 64,
+                    "pyproject_sha256": "",
+                    "data": {"entries": [shrunk]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        args = module._build_parser().parse_args(
+            [
+                "--kind",
+                "suppression",
+                "--write",
+                "--baseline",
+                str(target),
+                "--snapshot",
+                str(snapshot),
+                "--expected-tree-sha",
+                "b" * 64,
+            ]
+        )
+        with module._scan_context():
+            assert module._kind_write("suppression", args) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["entries"][0]["count"] == 1, "源码树一致必须真实收缩"
+        assert document["baseline_commit"] == "c" * 40, "锚点必须取快照自带的实测提交"
 
     def _write_args(self, target: Path, *extra: str) -> list[str]:
         return [

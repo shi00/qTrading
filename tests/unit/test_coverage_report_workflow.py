@@ -119,6 +119,11 @@ def _step_index(steps: list[dict[str, Any]], name: str) -> int:
     return indexes[0]
 
 
+def _code_lines(run: str) -> list[str]:
+    """剔除 shell 注释行，只保留真实执行的命令文本（契约只约束命令参数）。"""
+    return [line for line in run.splitlines() if not line.strip().startswith("#")]
+
+
 def _tokens(step: dict[str, Any]) -> list[str]:
     run = step.get("run")
     assert isinstance(run, str), f"步骤 `{step.get('name')}` 缺少 run 脚本"
@@ -560,7 +565,11 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     assert "--coverage-meta" in run, "整体覆盖率写回必须携带快照元数据"
     assert "--expected-tree-sha" in run, "写回必须核验源码树指纹"
     assert "scripts/check_per_file_coverage.py --write-floors" in run, "逐文件双段水位必须接入自动写回"
-    assert "--expected-sha" in run, "逐文件写回必须核验基线 commit"
+    assert all("--expected-sha" not in line for line in _code_lines(run)), (
+        "写回不得按 commit 判新鲜度（P1-1）：main 合入纯文档 PR 后 commit 前进而源码树不变，"
+        "传 --expected-sha 会让整体基线写入、逐文件/静态基线静默跳过（双基线分裂）"
+    )
+    assert run.count("--expected-tree-sha") >= 5, "5 条根目录写回命令都必须按源码树指纹校验新鲜度"
     assert "for baseline in coverage-baseline.json coverage-file-floors.json" in run, (
         "写前必须同时对齐 origin/main 的覆盖率基线"
     )
@@ -574,6 +583,10 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
     assert "git checkout -- ." in tests_step["run"], "测试基线 PR 前必须重置工作区（与根目录 PR 隔离）"
     assert "scripts/scan_weak_assertions.py --shrink-baseline" in tests_step["run"]
     assert "scripts/ratchet_common.py --i18n-shrink" in tests_step["run"]
+    assert all("--expected-sha" not in line for line in _code_lines(tests_step["run"])), (
+        "测试侧收缩同样不得按 commit 判新鲜度（P1-1）"
+    )
+    assert tests_step["run"].count("--expected-tree-sha") == 2, "两条测试侧写回都必须按源码树指纹校验"
 
     pr = _step(job["steps"], "Create PR for coverage ratchet baseline")
     assert pr.get("with", {}).get("token") == "${{ secrets.PAT_FOR_CI }}"

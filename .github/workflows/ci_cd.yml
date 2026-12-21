@@ -1181,12 +1181,13 @@ jobs:
           # 写前对齐 origin/main：并行 run 或 main 已前进时以 origin/main 的有效水位为下界，
           # 等价 candidate = max(origin 有效水位, 实测 - 余量)，旧 run 不会把基线改低。
           git fetch --no-tags origin main
-          MAIN_SHA="$(git rev-parse origin/main)"
           MAIN_PY_TREE="$(python scripts/ratchet_common.py --print-tree-sha origin/main --domain python)"
-          echo "main_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
           echo "main_py_tree=$MAIN_PY_TREE" >> "$GITHUB_OUTPUT"
           # 统一按 source_tree_sha + pyproject_sha256 校验新鲜度：main 只合并纯文档 PR 时指纹
           # 不变，不会误拒有效工件；业务代码 / 测试 / 扫描脚本变动导致失配时安全退出 0。
+          # 新鲜度与提交锚解耦（P1-1）：写回脚本不再接收 --expected-sha（commit 在纯文档 PR
+          # 合入后必然前进，用它做门会让整体基线写入而逐文件/静态基线全部跳过），
+          # baseline_commit 审计锚由工件自带的 source_sha（真实实测提交）承载。
           PYPROJECT_SHA="$(python -c "import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('pyproject.toml').read_bytes()).hexdigest())")"
           fresh=true
           require_fresh() {
@@ -1220,24 +1221,22 @@ jobs:
             --run-url "$RUN_URL"
           # 逐文件双段水位写回：floors 单调抬升/回收，watermarks 按方案 A 封顶抬升；
           # 工件指纹与 origin/main 不一致时脚本自行 ::warning:: 安全跳过（不写陈旧水位）。
+          # 新鲜度只传源码树指纹：整体 / 逐文件 / 静态三类写回口径一致（P1-1），
+          # 不再传 --expected-sha，避免纯文档 PR 前进后出现「整体写入、逐文件跳过」的分裂。
           python scripts/check_per_file_coverage.py --write-floors \
             --coverage-file "$COVERAGE_JSON" \
             --coverage-meta "$META" \
-            --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_PY_TREE" \
             --run-url "$RUN_URL"
           # 静态基线写回：零重扫（消费 guard job 产出的快照），无需在写回 job 安装 Ruff。
           python scripts/check_redlines.py --prune-baseline \
             --snapshot ratchet-static-snapshots/redlines.json \
-            --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_PY_TREE"
           python scripts/check_redlines.py --kind suppression --write \
             --snapshot ratchet-static-snapshots/suppressions.json \
-            --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_PY_TREE"
           python scripts/check_redlines.py --kind complexity --write \
             --snapshot ratchet-static-snapshots/complexity.json \
-            --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_PY_TREE"
           if git diff --quiet -- coverage-baseline.json coverage-file-floors.json redlines-baseline.json suppressions-baseline.json complexity-baseline.json; then
             echo "should_root_pr=false" >> "$GITHUB_OUTPUT"
@@ -1345,20 +1344,18 @@ jobs:
         # 与根目录基线 PR 严格隔离：先重置工作区，只保留 tests/ 下 2 份测试基线改动。
         if: steps.update_root.outputs.fresh == 'true'
         env:
-          MAIN_SHA: ${{ steps.update_root.outputs.main_sha }}
           MAIN_PY_TREE: ${{ steps.update_root.outputs.main_py_tree }}
         run: |
           set -euo pipefail
           git checkout -- .
+          # 新鲜度只看源码树指纹（P1-1）：不传 --expected-sha，baseline_commit 锚取快照 source_sha。
           python scripts/scan_weak_assertions.py --shrink-baseline \
             --base tests/weak_assertion_baseline.json \
             --snapshot ratchet-static-snapshots/weak_assertions.json \
-            --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_PY_TREE"
           python scripts/ratchet_common.py --i18n-shrink \
             --baseline tests/i18n_dead_keys_baseline.json \
             --snapshot ratchet-static-snapshots/i18n_dead_keys.json \
-            --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_PY_TREE"
           if git diff --quiet -- tests/weak_assertion_baseline.json tests/i18n_dead_keys_baseline.json; then
             echo "should_tests_pr=false" >> "$GITHUB_OUTPUT"

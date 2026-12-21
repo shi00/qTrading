@@ -84,6 +84,31 @@ DOMAIN_EXCLUDES: dict[str, tuple[str, ...]] = {
     "rust": ("*.md",),
 }
 
+# 提交锚（``baseline_commit``）与新鲜度指纹是两件事：指纹决定「能不能写」，
+# 提交锚只记录「这份实测由哪个提交产出」（P1-1：用 commit 锚做新鲜度门会把
+# 纯文档 PR 合并后的合法写回全部误跳过，并造成整体/逐文件双基线分裂）。
+COMMIT_SHA_LENGTH = 40
+_ZERO_COMMIT_SHA = "0" * COMMIT_SHA_LENGTH
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def usable_commit_anchor(*candidates: object) -> str | None:
+    """返回首个可用作 ``baseline_commit`` 的提交锚（40 位小写十六进制且非全 0）。
+
+    按优先级依次尝试：显式 ``--expected-sha`` → 快照/工件自带的 ``source_sha``（真实产生
+    实测数据的提交）→ 调用方回退值。全 0（``git rev-parse`` 失败的哨兵）与非法格式一律视为
+    不可用，避免把「未知提交」固化成审计锚。
+    """
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        value = candidate.strip()
+        if len(value) != COMMIT_SHA_LENGTH or value == _ZERO_COMMIT_SHA:
+            continue
+        if _HEX_DIGITS.issuperset(value):
+            return value
+    return None
+
 
 # ===== i18n 死键（UIX-16 / S3-4）：扫描口径 + 动态键白名单（测试与 CI 共用） =====
 
@@ -506,11 +531,16 @@ def run_i18n_shrink(
     """按实测（或静态快照）收缩 baseline：仅保留仍未被引用的键。
 
     写回幂等（P0-3）：只有键集合真实收缩时才写盘并同步 ``baseline_commit``；
-    ``--expected-sha`` 单独变化不构成写盘理由（否则每次 push ``main`` 都改一行
+    ``baseline_commit`` 单独变化不构成写盘理由（否则每次 push ``main`` 都改一行
     ``baseline_commit``，触发 ``chore/test-baselines-shrink`` 自动 PR 死循环）。
+
+    新鲜度（P1-1）：唯一依据是 ``source_tree_sha == --expected-tree-sha``——纯文档 PR 合入
+    不改变源码树指纹，合法写回不会被误跳过；``--expected-sha`` 不参与新鲜度判定，只作为
+    ``baseline_commit`` 的显式覆盖，缺省取快照自带的 ``source_sha``（真实实测提交）。
     """
     baseline_keys, _ = load_i18n_baseline(baseline)
     live_keys: set[str]
+    snapshot_source_sha: object = None
     if snapshot is not None:
         try:
             payload = json.loads(snapshot.read_text(encoding="utf-8"))
@@ -518,9 +548,8 @@ def run_i18n_shrink(
             raise RatchetError(f"静态快照不可读（{snapshot}）: {type(exc).__name__}") from exc
         if not isinstance(payload, dict) or payload.get("metric") != I18N_SNAPSHOT_METRIC:
             raise RatchetError(f"{snapshot} 不是 {I18N_SNAPSHOT_METRIC} 快照")
+        snapshot_source_sha = payload.get("source_sha")
         stale: list[str] = []
-        if expected_sha and payload.get("source_sha") != expected_sha:
-            stale.append("source_sha 与 --expected-sha 不一致")
         if expected_tree_sha and payload.get("source_tree_sha") != expected_tree_sha:
             stale.append("source_tree_sha 与 --expected-tree-sha 不一致")
         if stale:
@@ -542,7 +571,8 @@ def run_i18n_shrink(
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise RatchetError(f"i18n 死键 baseline 不可读（{baseline}）: {type(exc).__name__}") from exc
     previous_commit = raw.get("baseline_commit") if isinstance(raw, dict) else None
-    target_commit = expected_sha or previous_commit
+    # 锚点优先级：显式 --expected-sha（人工覆盖）→ 快照 source_sha（真实实测提交）→ 既有锚。
+    target_commit = usable_commit_anchor(expected_sha, snapshot_source_sha, previous_commit)
     if kept == sorted(baseline_keys):
         print("i18n 死键基线无实质变化，不写盘")
         return 0
@@ -578,7 +608,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", default=None, help="--i18n-guard 的对比基准 rev")
     parser.add_argument("--main-tip", default=None, help="--i18n-guard 的远端 main tip")
     parser.add_argument("--snapshot", default=None, help="--i18n-shrink 消费的静态快照路径")
-    parser.add_argument("--expected-sha", default=None, help="快照/收缩目标提交 SHA")
+    parser.add_argument("--expected-sha", default=None, help="写入 baseline_commit 的提交锚（不参与新鲜度判定）")
     parser.add_argument("--expected-tree-sha", default=None, help="快照/收缩目标源码树指纹")
     parser.add_argument("--dump-snapshot", default=None, help="--i18n-check 通过后落盘静态快照路径")
     parser.add_argument("--source-sha", default=None, help="快照的实测提交 SHA（默认 HEAD）")

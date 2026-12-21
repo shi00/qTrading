@@ -317,6 +317,41 @@ class TestI18nDeadKeys:
         assert document["count"] == 1
         assert document["baseline_commit"] == "b" * 40
 
+    def test_shrink_writes_past_commit_drift(self, tmp_path: Path) -> None:
+        """P1-1：commit 前进（纯文档 PR 合入）不得阻止写回，锚点取快照自带的 ``source_sha``。
+
+        原实现把 ``source_sha != --expected-sha`` 当作陈旧，导致整体覆盖率基线写入而 i18n
+        死键基线静默跳过（双基线分裂）。
+        """
+        baseline = self._baseline(tmp_path, ["dead_key", "recovered_key"], baseline_commit="a" * 40)
+        snapshot = self._snapshot(tmp_path / "snapshot.json", ["dead_key"], source_sha="d" * 40)
+        assert common.run_i18n_shrink(baseline, snapshot=snapshot, expected_sha=None, expected_tree_sha="c" * 64) == 0
+        document = json.loads(baseline.read_text(encoding="utf-8"))
+        assert document["keys"] == ["dead_key"], "源码树一致必须真实收缩"
+        assert document["baseline_commit"] == "d" * 40, "锚点必须取快照自带的实测提交"
+
+    def test_shrink_expected_sha_override_is_anchor_only(self, tmp_path: Path) -> None:
+        """``--expected-sha`` 只作锚点覆盖，不再参与新鲜度判定。"""
+        baseline = self._baseline(tmp_path, ["dead_key", "recovered_key"], baseline_commit="a" * 40)
+        snapshot = self._snapshot(tmp_path / "snapshot.json", ["dead_key"], source_sha="d" * 40)
+        assert (
+            common.run_i18n_shrink(baseline, snapshot=snapshot, expected_sha="e" * 40, expected_tree_sha="c" * 64) == 0
+        )
+        document = json.loads(baseline.read_text(encoding="utf-8"))
+        assert document["keys"] == ["dead_key"]
+        assert document["baseline_commit"] == "e" * 40
+
+    def test_shrink_skips_on_stale_tree(self, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        """真陈旧（源码树指纹不同）仍安全跳过并给出明确提示。"""
+        baseline = self._baseline(tmp_path, ["dead_key", "recovered_key"], baseline_commit="a" * 40)
+        snapshot = self._snapshot(tmp_path / "snapshot.json", ["dead_key"], source_sha="d" * 40)
+        before = baseline.read_text(encoding="utf-8")
+        assert common.run_i18n_shrink(baseline, snapshot=snapshot, expected_sha=None, expected_tree_sha="e" * 64) == 0
+        assert baseline.read_text(encoding="utf-8") == before
+        out = capsys.readouterr().out
+        assert "::warning::" in out
+        assert "source_tree_sha" in out
+
     def test_check_blocks_new_dead_key(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         root = self._root(tmp_path, ["dead_key"], {})
         monkeypatch.setattr(common, "ROOT", root)

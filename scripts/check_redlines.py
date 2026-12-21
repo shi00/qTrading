@@ -38,8 +38,9 @@ R4_sql 语义升级（v2 基线）：R4 f-string / 字符串 `+` 拼接 SQL 模�
 schema 自洽与「相对基准只减不增」（扩增须新增 ``history[].kind == "grow"`` + reason，首次
 纳管规则须新增 ``history[].kind == "bootstrap_rule"`` + rule + reason），入驻常驻
 ``coverage-ratchet-guard``；``--prune-baseline`` 幂等（0 变化不写盘、不推进 updated_at /
-history），并支持 ``--snapshot`` 消费常驻守卫产出的静态快照（``--expected-sha`` /
-``--expected-tree-sha`` 校验新鲜度）。默认门禁、``--guard`` 与 ``--prune-baseline`` 共用同一套
+history），并支持 ``--snapshot`` 消费常驻守卫产出的静态快照（新鲜度按 ``source_tree_sha``
++ ``pyproject`` 指纹校验，``--expected-sha`` 只作 ``baseline_commit`` 审计锚）。默认门禁、
+``--guard`` 与 ``--prune-baseline`` 共用同一套
 ``git diff -M50%`` 改名映射：基线路径按 ``git mv`` 迁移，改名文件不会被二次判新。
 
 退出码：0 通过，1 失败（扫描输入不可读/不可解析/关键白名单缺失时同样返回 1，失败关闭），
@@ -2731,14 +2732,16 @@ def _load_snapshot(path: Path, metric: str = SNAPSHOT_METRIC) -> dict[str, typin
 
 
 def _snapshot_stale_reasons(snapshot: dict[str, typing.Any], args: argparse.Namespace) -> list[str]:
-    """快照与写回目标的新鲜度差异（非空即安全跳过，绝不写入陈旧快照）。"""
+    """快照与写回目标的新鲜度差异（非空即安全跳过，绝不写入陈旧快照）。
+
+    P1-1：新鲜度唯一依据是源码树指纹 + ``pyproject.toml`` 指纹；``--expected-sha`` 只做
+    ``baseline_commit`` 审计锚（格式仍校验），不参与「能否写盘」——纯文档 PR 合入后 commit
+    前进但源码树不变，用 commit 做门会把合法收缩全部误跳过。
+    """
     problems: list[str] = []
     expected_sha = (args.expected_sha or "").strip()
-    if expected_sha:
-        if _COMMIT_SHA_RE.fullmatch(expected_sha) is None:
-            raise RedlineBaselineError(f"--expected-sha 必须为 40 位小写十六进制，实际: {expected_sha!r}")
-        if snapshot.get("source_sha") != expected_sha:
-            problems.append(f"快照 source_sha {str(snapshot.get('source_sha'))[:12]}… != 目标 {expected_sha[:12]}…")
+    if expected_sha and _COMMIT_SHA_RE.fullmatch(expected_sha) is None:
+        raise RedlineBaselineError(f"--expected-sha 必须为 40 位小写十六进制，实际: {expected_sha!r}")
     expected_tree = (args.expected_tree_sha or "").strip()
     if expected_tree:
         if re.fullmatch(r"[0-9a-f]{64}", expected_tree) is None:
@@ -2786,7 +2789,8 @@ def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
 
     ``--prune-baseline`` 幂等：收缩结果与当前 ``rules`` 完全一致（0 条清除 / 0 条迁键）时
     不更新 ``updated_at``、不追加 ``history``、不写盘。支持 ``--snapshot`` 消费常驻 guard
-    产出的静态快照（校验 ``--expected-sha`` / ``--expected-tree-sha`` 新鲜度后零重扫收缩）。
+    产出的静态快照（新鲜度按源码树 + ``pyproject`` 指纹校验后零重扫收缩，``--expected-sha``
+    只作 ``baseline_commit`` 审计锚）。
     """
     target: Path = args.baseline if args.baseline is not None else _baseline_path()
     previous = _read_baseline_document(target, allow_v1=True) if target.is_file() else None
@@ -2858,11 +2862,12 @@ def _run_write_baseline(args: argparse.Namespace, *, prune_only: bool) -> int:
     else:
         history = list(previous["history"])
         kind = "grow" if growth else "shrink"
-    # 锚点只由 --expected-sha（main 写回）提供：分支 HEAD 在 squash 合并后必然不再是 main 祖先，
-    # 固化它只会制造陈旧锚点并让所有 PR 在 base 侧读取到失效锚点；无锚写全 0，运行时按
-    # RATCHET_GIT_BASE（CI）/ HEAD（本地）解析。
+    # 锚点只由 main 写回提供（显式 --expected-sha 或快照自带 source_sha，即真实实测提交）：
+    # 分支 HEAD 在 squash 合并后必然不再是 main 祖先，固化它只会制造陈旧锚点并让所有 PR 在
+    # base 侧读取到失效锚点；无锚写全 0，运行时按 RATCHET_GIT_BASE（CI）/ HEAD（本地）解析。
     expected_sha = (args.expected_sha or "").strip()
-    baseline_commit = expected_sha if _COMMIT_SHA_RE.fullmatch(expected_sha) else "0" * 40
+    snapshot_source_sha = snapshot.get("source_sha") if snapshot is not None else None
+    baseline_commit = ratchet_common.usable_commit_anchor(expected_sha, snapshot_source_sha) or "0" * 40
     if previous is None:
         history.append({"kind": "bootstrap", "at": now, "reason": args.reason.strip()})
     elif growth:
@@ -3564,7 +3569,8 @@ def _kind_write(kind: str, args: argparse.Namespace) -> int:
     renames = _load_rename_map(previous)
     now = args.now or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     expected_sha = (args.expected_sha or "").strip()
-    head_sha = expected_sha if _COMMIT_SHA_RE.fullmatch(expected_sha) else _resolve_head_sha()
+    snapshot_source_sha = snapshot.get("source_sha") if snapshot is not None else None
+    head_sha = ratchet_common.usable_commit_anchor(expected_sha, snapshot_source_sha) or _resolve_head_sha()
     history = list(previous["history"]) if previous is not None else []
 
     if kind == "suppression":
@@ -3761,7 +3767,12 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", default=None, help="--guard 的对比基准 rev（PR: merge-base / push: 非全 0 before）")
     parser.add_argument("--main-tip", dest="main_tip", default=None, help="--guard 的远端 main tip（D6 双基准）")
     parser.add_argument("--snapshot", type=Path, default=None, help="--prune-baseline 消费的静态快照路径")
-    parser.add_argument("--expected-sha", dest="expected_sha", default=None, help="快照/写回目标提交 SHA（新鲜度校验）")
+    parser.add_argument(
+        "--expected-sha",
+        dest="expected_sha",
+        default=None,
+        help="写入 baseline_commit 的提交锚（不参与新鲜度判定）",
+    )
     parser.add_argument(
         "--expected-tree-sha",
         dest="expected_tree_sha",

@@ -65,7 +65,8 @@ v2（逐 ``.rs`` 文件棘轮）
     必须带 ``--reason`` 并记录 ``denominator`` 条目。**必须**提供 ``--coverage-meta``
     （``source_sha`` / ``source_tree_sha`` / ``pyproject_sha256``），与目标源码树
     （``--expected-tree-sha``，缺省按 ``origin/main`` 现算）及当前 ``pyproject.toml`` 一致才
-    写盘；不一致时 ``::warning::`` 安全跳过（exit 0）。
+    写盘；不一致时 ``::warning::`` 安全跳过（exit 0）。``--expected-sha`` 只作
+    ``baseline_commit`` 审计锚，不参与新鲜度判定（P1-1）。
 
 退出码
 ------
@@ -118,6 +119,7 @@ DEFAULT_TREE_REV = "origin/main"
 ZERO_SHA = "0" * 40
 _FULL_BP = 10000
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_COMMIT_SHA_HEX = re.compile(r"[0-9a-f]{40}")
 
 
 class RatchetInputError(RuntimeError):
@@ -1059,17 +1061,18 @@ def run_write(args: argparse.Namespace) -> int:
     run_url = args.run_url.strip()
 
     # 新鲜度核验先行：元数据与目标源码树 / 当前 pyproject 不一致时安全跳过，绝不写入陈旧水位。
+    # P1-1：``--expected-sha`` 只作 ``baseline_commit`` 审计锚（格式仍校验），不参与新鲜度判定。
     meta = _load_coverage_meta(args.coverage_meta)
     expected_tree = _expected_tree_sha(args.expected_tree_sha)
     pyproject_sha = _sha256_file(ROOT / "pyproject.toml")
     expected_sha = (args.expected_sha or "").strip()
+    if expected_sha and _COMMIT_SHA_HEX.fullmatch(expected_sha) is None:
+        raise RatchetInputError(f"--expected-sha 必须为 40 位小写十六进制，实际: {expected_sha!r}")
     stale: list[str] = []
     if meta["source_tree_sha"] != expected_tree:
         stale.append(f"工件 source_tree_sha {meta['source_tree_sha'][:12]}… != 目标 {expected_tree[:12]}…")
     if meta["pyproject_sha256"] != pyproject_sha:
         stale.append(f"工件 pyproject_sha256 {meta['pyproject_sha256'][:12]}… != 当前 {pyproject_sha[:12]}…")
-    if expected_sha and meta["source_sha"] != expected_sha:
-        stale.append(f"工件 source_sha {meta['source_sha'][:12]}… != 目标 {expected_sha[:12]}…")
     if stale:
         print("::warning::sidecar 覆盖率工件与目标源码树不一致，安全跳过写回：" + "；".join(stale))
         return 0
@@ -1173,7 +1176,9 @@ def run_write(args: argparse.Namespace) -> int:
     if denominator_payload is not None:
         history.append(denominator_payload)
     baseline["files"] = updated_files
-    baseline["baseline_commit"] = expected_sha or baseline.get("baseline_commit")
+    baseline["baseline_commit"] = ratchet_common.usable_commit_anchor(expected_sha, meta["source_sha"]) or baseline.get(
+        "baseline_commit"
+    )
     baseline["source_tree_sha"] = expected_tree
     baseline["updated_at"] = now
     baseline["updated_by_run"] = run_url
@@ -1240,7 +1245,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=f"写回目标的 Rust 源码树指纹（缺省按 {DEFAULT_TREE_REV} 现算）",
     )
-    parser.add_argument("--expected-sha", dest="expected_sha", default=None, help="写回目标的提交 SHA（可选）")
+    parser.add_argument(
+        "--expected-sha",
+        dest="expected_sha",
+        default=None,
+        help="写入 baseline_commit 的提交锚（不参与新鲜度判定）",
+    )
     parser.add_argument("--run-url", dest="run_url", default="", help="写入 last_observed / history 的流水线链接")
     parser.add_argument("--reason", default=None, help="分母口径调整理由（缩水 >2%% 时必填）")
     parser.add_argument("--now", default=None, help="覆盖时间戳（测试用）")
