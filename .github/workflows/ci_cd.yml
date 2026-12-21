@@ -1245,6 +1245,9 @@ jobs:
           fi
 
       - name: Create PR for coverage ratchet baseline
+        # 与 Create PR for test baselines shrink 对称：无差异时不得执行 action（空跑会刷新分支
+        # 时间戳并让陈旧 bot PR 长期停留在队列里）。
+        if: steps.update_root.outputs.should_root_pr == 'true'
         uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03  # v8.1.4
         with:
           token: ${{ secrets.PAT_FOR_CI }}
@@ -1348,6 +1351,15 @@ jobs:
         run: |
           set -euo pipefail
           git checkout -- .
+          # 收缩对象必须是最新 origin/main：`git checkout -- .` 只回到 job 起始 checkout 的 HEAD，
+          # main 在 job 运行期间前进时，单调收缩会以陈旧基线为起点（与 update_root 对齐 5 份根目录
+          # 基线的口径不一致）。
+          git fetch --no-tags origin main
+          for baseline in tests/weak_assertion_baseline.json tests/i18n_dead_keys_baseline.json; do
+            if git cat-file -e "origin/main:$baseline" 2>/dev/null; then
+              git show "origin/main:$baseline" > "$baseline"
+            fi
+          done
           # 新鲜度只看源码树指纹（P1-1）：不传 --expected-sha，baseline_commit 锚取快照 source_sha。
           python scripts/scan_weak_assertions.py --shrink-baseline \
             --base tests/weak_assertion_baseline.json \
@@ -1476,11 +1488,25 @@ jobs:
             branch="$1"
             case "$branch" in
               chore/coverage-ratchet)
+                # 该分支承载 5 份根目录基线，必须逐份判定「主干是否已覆盖分支」：漏检任何一份，
+                # 仅含静态基线收缩（无覆盖率变化）的有效 PR 都会被下一次 should_root_pr=false 误关。
                 python scripts/check_coverage_ratchet.py --guard --base "origin/$branch"
                 overall="$?"
                 python scripts/check_per_file_coverage.py --guard --base "origin/$branch"
                 per_file="$?"
-                [ "$overall" -eq 0 ] && [ "$per_file" -eq 0 ]
+                python scripts/check_redlines.py --guard --base "origin/$branch"
+                redlines="$?"
+                python scripts/check_redlines.py --kind suppression --guard --base "origin/$branch"
+                suppressions="$?"
+                # complexity 基线当前 mode=advisory，缺 --enforce 时违规只告警（exit 0），
+                # 会把「主干落后于分支」判成已被覆盖而误关 PR。
+                python scripts/check_redlines.py --kind complexity --enforce --guard --base "origin/$branch"
+                complexity="$?"
+                [ "$overall" -eq 0 ] &&
+                  [ "$per_file" -eq 0 ] &&
+                  [ "$redlines" -eq 0 ] &&
+                  [ "$suppressions" -eq 0 ] &&
+                  [ "$complexity" -eq 0 ]
                 ;;
               chore/test-baselines-shrink)
                 python scripts/scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json --baseline-ref "origin/$branch" --require-baseline-ref
@@ -1514,6 +1540,18 @@ jobs:
             # 退役属 housekeeping：失败等价于改动前现状，不得让 main 的写回 run 转红。
             gh pr close "$number" --delete-branch || echo "::warning::退役 #$number 失败（不阻塞写回）"
           }
+          # 判定对象必须是最新 origin/main：本 job 检出的是 job 起始提交，`git checkout -- .`
+          # 只会回到该（可能已被 main 前进覆盖的）HEAD，故显式用 origin/main 的 5 份根目录基线
+          # 覆盖工作区——guard 的 head 侧即「最新主干」，落后/相等都不会基于陈旧基线误判。
+          if ! git fetch --no-tags origin main; then
+            echo "::warning::无法取回 origin/main，跳过退役（不基于陈旧基线做不可逆判定）"
+            exit 0
+          fi
+          for baseline in coverage-baseline.json coverage-file-floors.json redlines-baseline.json suppressions-baseline.json complexity-baseline.json; do
+            if git cat-file -e "origin/main:$baseline" 2>/dev/null; then
+              git show "origin/main:$baseline" > "$baseline"
+            fi
+          done
           # 输出缺失（未知）时缺省为「有差异 = 不退役」：删分支不可逆，缺省必须是不动。
           [ "${ROOT_PR:-true}" = "true" ] || retire "chore/coverage-ratchet"
           [ "${TESTS_PR:-true}" = "true" ] || retire "chore/test-baselines-shrink"

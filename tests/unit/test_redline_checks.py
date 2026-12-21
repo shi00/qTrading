@@ -3235,6 +3235,73 @@ class TestComplexityRatchet:
         mapping = module._qualname_by_line(tree)
         assert sorted(mapping.values()) == ["A.run", "B.run"]
 
+    def test_guard_enforce_overrides_advisory_baseline_mode(self, tmp_path: Path, monkeypatch):
+        """``--enforce`` 必须压过基线 ``mode: advisory``（真实临时 git 仓库，无 mock）。
+
+        自动 PR 退役需要知道「主干是否已覆盖分支的复杂度收缩」：基线 mode=advisory 时
+        ``--guard`` 把违规降级为告警并 exit 0，会被读成「主干已覆盖」而误关仍领先的有效 PR。
+        """
+        import check_redlines as module
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+
+        def git(*args: str) -> str:
+            result = subprocess.run(
+                [
+                    "git",
+                    "-c",
+                    "user.name=ratchet-test",
+                    "-c",
+                    "user.email=ratchet-test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.autocrlf=false",
+                    *args,
+                ],
+                cwd=repo,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            return result.stdout.strip()
+
+        def document(files: dict[str, dict[str, int]]) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 1,
+                    "metric": "complexity",
+                    "baseline_commit": "0" * 40,
+                    "updated_at": "2026-12-21T00:00:00Z",
+                    "mode": "advisory",
+                    "threshold": 15,
+                    "files": files,
+                    "history": [],
+                }
+            )
+
+        git("init", "-q")
+        target = repo / "complexity-baseline.json"
+        target.write_text(document({}), encoding="utf-8")
+        git("add", "-A")
+        git("commit", "-q", "-m", "init")
+        base_sha = git("rev-parse", "HEAD")
+        monkeypatch.setattr(module, "ROOT", repo)
+        monkeypatch.setattr(module.ratchet_common, "ROOT", repo)
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_sha)
+        args = ["--kind", "complexity", "--guard", "--baseline", str(target), "--base", base_sha]
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            # 与基准完全一致：两种模式都必须判「无违规」（--enforce 不得把相等误判为落后）。
+            assert module.main([*args, "--enforce"]) == 0
+            assert module.main([*args, "--advisory"]) == 0
+        # 工作区新增一条基线外超标函数（= 分支已收缩、主干仍落后）：
+        target.write_text(document({"app/mod.py": {"C901|run": 20}}), encoding="utf-8")
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            assert module.main([*args, "--advisory"]) == 0, "advisory 模式降级为告警（退役判定不可用）"
+            assert module.main([*args, "--enforce"]) == 1, "--enforce 必须取到真实违规"
+
 
 class TestKindRenameMigration:
     """kind 基线改名迁移方向：基线存旧路径、实测扫描已是新路径（全部真实临时 git 仓库）。
