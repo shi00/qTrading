@@ -212,10 +212,19 @@ class TestLoadFloors:
             load_floors(path, DEFAULT, LAYERED)
 
     def test_real_repository_file_is_valid(self):
-        """仓库内过渡清单必须通过 schema（CI 每次 --check 都会走这条路径）。"""
-        floors = load_floors(ROOT / gate.FLOORS_NAME, *gate.load_config()[:2])
-        assert floors.floors, "仓库内过渡清单不得为空（37 条存量水位）"
-        assert all(bp >= 8000 for bp in floors.floors.values())
+        """仓库内过渡清单必须通过 schema（CI 每次 ``--check`` 都会走这条路径）。
+
+        过渡清单是「终将清空」的迁移台账：条目被 ``--write-floors`` 逐条回收至 0 即设计终态，
+        因此只校验不可退化的性质（高水位清单非空、条目水位不低于默认阈值），**不冻结条目数量**。
+        冻结数量会让一次纯数据写回 PR（被判非代码类、不跑单测）在后续任意代码 PR 上把无关
+        改动拖红——数据 schema 的常驻守护由 ``coverage-ratchet-guard`` 的 ``--guard`` 承担。
+        """
+        default_threshold, layered = gate.load_config()[:2]
+        floors = load_floors(ROOT / gate.FLOORS_NAME, default_threshold, layered)
+        assert floors.watermarks, "仓库内高水位清单不得为空（存量文件的永久记录）"
+        assert all(bp >= default_threshold * 100 for bp in floors.floors.values()), (
+            "过渡条目水位不得低于默认阈值（低于即等于放宽全仓门禁）"
+        )
 
 
 # ============================================================================
