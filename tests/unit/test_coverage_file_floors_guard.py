@@ -1183,6 +1183,46 @@ class TestGuardFreshnessOnAdvance:
         assert "source_tree_sha" in capsys.readouterr().err
 
 
+class TestGuardMainTipSkipsUnmodifiedBaseline:
+    """D6：未改动水位的 PR 不得因主干水位上涨而误红（``head != base`` 才比对 ``--main-tip``）。
+
+    回归背景：``--guard`` 原先无条件把工作区水位与 ``--main-tip`` 比对，main 上任意一次自动
+    抬档（``coverage-ratchet-update`` 写回高水位）之后，所有尚未 rebase 的在途 PR——哪怕只改
+    1 行文档——都会在常驻 ``coverage-ratchet-guard`` 上被读成「把主干水位改低」而误红。
+    未改动水位的 PR 合并后保留 main 版本，不可能把水位改低，故此时必须跳过 tip 比对。
+    """
+
+    def test_unchanged_watermarks_skip_raised_main_tip(self, git_repo, monkeypatch, capsys):
+        """base / 工作区水位一致（PR 未改基线）+ tip 已抬档 → 放行。"""
+        _patch_head_config(monkeypatch)
+        base_doc = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}})
+        base = _seed_watermark_repo(git_repo, base_doc)
+        (git_repo / gate.FLOORS_NAME).write_text(
+            json.dumps(_watermark_doc({"core/a.py": {"bp": 9600, "missing": 2}}), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tip = _commit_all(git_repo, "main raise")
+        # 在途 PR 未改动水位：工作区内容与 base 完全一致
+        _install_floors(git_repo, base_doc)
+        assert _guard_repo(git_repo, base, "--main-tip", tip) == 0, "未改动水位的 PR 不得因 main 抬档而误红"
+        assert "guard: 通过" in capsys.readouterr().out
+
+    def test_modified_watermarks_still_compare_against_main_tip(self, git_repo, monkeypatch, capsys):
+        """反向：确实改动水位的 PR 仍须与主干 tip 比对（不得借 D6 跳过把主干水位改低）。"""
+        _patch_head_config(monkeypatch)
+        monkeypatch.setattr(gate, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}}))
+        (git_repo / gate.FLOORS_NAME).write_text(
+            json.dumps(_watermark_doc({"core/a.py": {"bp": 9600, "missing": 2}}), ensure_ascii=False),
+            encoding="utf-8",
+        )
+        tip = _commit_all(git_repo, "main raise")
+        # PR 自行抬到 9500（确实改了水位，指纹新鲜），但仍低于 tip 的 9600 → 必须阻断
+        _install_floors(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, source_tree_sha=TREE_SHA))
+        assert _guard_repo(git_repo, base, "--main-tip", tip) == 1
+        assert "core/a.py" in capsys.readouterr().err
+
+
 class TestWriteFloorsRenameMigration:
     """``git mv`` 后实测水位不变：写回必须把键迁到新路径（判定基准 = 磁盘原值）。
 
