@@ -110,6 +110,31 @@ def usable_commit_anchor(*candidates: object) -> str | None:
     return None
 
 
+def usable_rename_anchor(commit: object) -> str | None:
+    """返回可用作改名基准的 ``baseline_commit``：合法 HEX、非全 0、且是 ``HEAD`` 祖先。
+
+    锚点是「上次写回时的提交」，只有同时满足这两条才能直接交给 ``git diff``：
+
+    - 全 0 是 ``git rev-parse`` 失败的哨兵，``git diff 000…0`` 直接 exit 2 终止写回 job；
+    - squash / rebase 后的锚点是孤儿提交（不在 ``HEAD`` 祖先链上），浅克隆里锚点对象也可能
+      缺失，跨谱系 diff 会失败或产出伪映射。
+
+    格式与「非全 0」口径与 ``usable_commit_anchor`` 一致（40 位小写十六进制），另允许 Rust
+    侧历史沿用过的 64 位形态。不可用时调用方必须回退到自己的可信基准 rev 并告警——历史重写
+    不能让写回 / 判定死锁（见 P1-1 / P2-2）。
+    """
+    if not isinstance(commit, str):
+        return None
+    value = commit.strip()
+    if len(value) not in (COMMIT_SHA_LENGTH, COMMIT_SHA_LENGTH + 24) or not _HEX_DIGITS.issuperset(value):
+        return None
+    if not value.strip("0"):
+        return None
+    if run_git("merge-base", "--is-ancestor", value, "HEAD").returncode != 0:
+        return None
+    return value
+
+
 # ===== i18n 死键（UIX-16 / S3-4）：扫描口径 + 动态键白名单（测试与 CI 共用） =====
 
 I18N_BASELINE_DEFAULT = "tests/i18n_dead_keys_baseline.json"

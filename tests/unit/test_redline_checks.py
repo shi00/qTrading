@@ -2138,6 +2138,36 @@ class TestRenameMapTrustAnchor:
         assert module._load_rename_map() == {"core/a.py": "core/b.py"}
         assert "不是 HEAD 祖先" in capsys.readouterr().err
 
+    def test_ancestor_anchor_spans_unwritten_rename_window(self, tmp_path, monkeypatch, capsys):
+        """P2-2：基准版本的 ``baseline_commit`` 是 HEAD 祖先时作为改名锚。
+
+        跨 PR 未写回窗口：PR-A 的 ``git mv`` 已合入主干、自动写回 PR 尚未合并，于是 PR-B 的
+        ``RATCHET_GIT_BASE``（merge-base）已在改名之后，只按它会得到空映射而丢失改名继承。
+        """
+        import check_redlines as module
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q")
+        (repo / "core").mkdir()
+        (repo / "core" / "a.py").write_text("print('a')\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "init")
+        anchor = self._git(repo, "rev-parse", "HEAD")
+        baseline = {"schema_version": module.BASELINE_SCHEMA_VERSION, "baseline_commit": anchor}
+        (repo / "redlines-baseline.json").write_text(json.dumps(baseline), encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "baseline")
+        self._git(repo, "mv", "core/a.py", "core/b.py")
+        self._git(repo, "commit", "-q", "-m", "rename")
+
+        monkeypatch.setattr(module.ratchet_common, "ROOT", repo)
+        merge_base = self._git(repo, "rev-parse", "HEAD")
+        monkeypatch.setenv("RATCHET_GIT_BASE", merge_base)
+        assert module.ratchet_common.detect_git_renames(merge_base) == {}, "基准 rev 已在改名之后"
+        assert module._load_rename_map() == {"core/a.py": "core/b.py"}
+        assert "不是 HEAD 祖先" not in capsys.readouterr().err
+
 
 class TestRenameMapNonGitSnapshot:
     """P1-6：非 Git 解压快照 + 基线含真实 ``baseline_commit`` → 返回 {} 而非崩溃。

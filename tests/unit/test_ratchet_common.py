@@ -112,6 +112,34 @@ class TestDetectGitRenames:
             common.detect_git_renames("no-such-rev")
 
 
+class TestUsableRenameAnchor:
+    """``usable_rename_anchor``：改名基准只接受「合法 HEX + 非全 0 + HEAD 祖先」（P2-2）。"""
+
+    def test_accepts_ancestor_commit(self, repo: Path) -> None:
+        head = _git(repo, "rev-parse", "HEAD").strip()
+        assert common.usable_rename_anchor(head) == head
+        assert common.usable_rename_anchor(f"  {head}  ") == head, "首尾空白必须被规范化"
+
+    def test_rejects_zero_placeholder(self, repo: Path) -> None:
+        """全 0 是 ``git rev-parse`` 失败的哨兵：``git diff 000…0`` 会直接 exit 2。"""
+        assert common.usable_rename_anchor("0" * 40) is None
+        assert common.usable_rename_anchor("0" * 64) is None
+
+    def test_rejects_malformed_and_non_string(self, repo: Path) -> None:
+        for value in ("", "not-a-sha", "g" * 40, "a" * 39, "a" * 41, None, 123):
+            assert common.usable_rename_anchor(value) is None
+
+    def test_rejects_orphan_commit_after_history_rewrite(self, repo: Path) -> None:
+        """squash / rebase 后的孤儿锚不在 HEAD 祖先链上：跨谱系 diff 不可用。"""
+        _git(repo, "checkout", "-q", "-b", "side")
+        (repo / "side.txt").write_text("side\n", encoding="utf-8")
+        _git(repo, "add", "-A")
+        _git(repo, "commit", "-q", "-m", "side")
+        orphan = _git(repo, "rev-parse", "HEAD").strip()
+        _git(repo, "checkout", "-q", "-")
+        assert common.usable_rename_anchor(orphan) is None
+
+
 class TestComputeSourceTreeSha:
     def test_is_stable_for_same_tree(self, repo: Path) -> None:
         first = common.compute_source_tree_sha("HEAD", "python")

@@ -2022,9 +2022,11 @@ def _git_base_env() -> str:
 def _load_rename_map(local_document: dict[str, typing.Any] | None = None) -> dict[str, str]:
     """基线路径的 ``git diff -M50%`` 改名映射 ``旧路径 → 新路径``。
 
-    - CI（``RATCHET_GIT_BASE`` 已注入）：改名基准恒取 ``RATCHET_GIT_BASE`` 自身（merge-base /
-      before，天然是 HEAD 祖先）；v2 基线里的 ``baseline_commit`` 仅为审计元数据，squash /
-      rebase 导致其陈旧时只告警、不再阻断（否则修复 PR 会被 base 侧旧锚点永久死锁）；
+    - CI（``RATCHET_GIT_BASE`` 已注入）：基准版本的 ``baseline_commit`` 是 HEAD 祖先（且非全 0）
+      时优先用它——跨 PR 未写回窗口（PR-A 的 ``git mv`` 已合入、自动写回 PR 未合并）里
+      ``RATCHET_GIT_BASE``（merge-base / before）已在改名之后，只按它会返回空映射而丢失改名
+      继承（P2-2）；否则回退 ``RATCHET_GIT_BASE`` 自身。squash / rebase 导致锚点陈旧时只告警、
+      不再阻断（否则修复 PR 会被 base 侧旧锚点永久死锁）；
     - 本地 pre-commit（未注入）：若工作区基线为 v2 则取其 ``baseline_commit``，v1 回退为
       ``HEAD``；比较到 index（``--cached``），尚未提交的 staged ``git mv`` 同样被继承。
       rebase 等历史重写导致锚点不再是 HEAD 祖先时降级为 HEAD 并告警（本地不阻断提交）。
@@ -2049,7 +2051,9 @@ def _load_rename_map(local_document: dict[str, typing.Any] | None = None) -> dic
                 if isinstance(raw, dict) and raw.get("schema_version") == BASELINE_SCHEMA_VERSION:
                     commit = raw.get("baseline_commit")
                     if isinstance(commit, str) and _COMMIT_SHA_RE.fullmatch(commit) and commit.strip("0"):
-                        if ratchet_common.run_git("merge-base", "--is-ancestor", commit, "HEAD").returncode != 0:
+                        if ratchet_common.run_git("merge-base", "--is-ancestor", commit, "HEAD").returncode == 0:
+                            anchor = commit
+                        else:
                             print(
                                 f"[WARN] 基线 baseline_commit {commit[:12]}… 不是 HEAD 祖先"
                                 f"（squash/rebase 历史重写），改名继承改用 {env_base[:12]}… 为基准",

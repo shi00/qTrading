@@ -97,9 +97,11 @@
   `from_bp`/`to_bp` 必须与基准版本/新版本的区间一致。
 - **重命名/移动**：`floors` 按「新文件」处理（路径变化后立即适用分层阈值，禁止借改名把文件搬到
   阈值更低的层），旧条目须同 PR 原子删除；`watermarks` 由 `--write-floors` 依据
-  `baseline_commit` 做 `git diff -M50%` 自动迁键；CI 的改名基准恒取 `RATCHET_GIT_BASE`
-  （merge-base，天然是 HEAD 祖先），`baseline_commit` 仅为审计元数据，squash/rebase 使其陈旧时
-  只告警不阻断（避免修复 PR 被 base 侧旧锚点死锁）。本地 `--check` 可用环境变量
+  `baseline_commit` 做 `git diff -M50%` 自动迁键。改名锚的取值顺序：基准版本基线中的
+  `baseline_commit` 非全 0 且是 HEAD 祖先时优先用它（覆盖「PR 的 `git mv` 已合入、自动写回 PR
+  尚未合并」的窗口），否则回退 `RATCHET_GIT_BASE`（merge-base / push 的事件前提交）。锚点陈旧
+  （squash/rebase 后不是 HEAD 祖先）或全 0 时只告警不阻断（避免修复 PR 被 base 侧旧锚点死锁），
+  写回侧锚不可用时 `::warning::` 安全跳过迁键而不让 `git diff` 崩溃。本地 `--check` 可用环境变量
   `RATCHET_GIT_BASE=<merge-base>` 触发同一重命名继承。
 - **过期条目必须回收**：实测达到分层阈值时 `floors` 条目即为僵尸，`--check` 输出 `[INFO]` 提示
   （不阻断），`--write-floors` 自动删除并（在封顶有余量时）转入 `watermarks`。

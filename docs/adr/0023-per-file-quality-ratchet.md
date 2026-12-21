@@ -27,7 +27,7 @@
 ### D2. 只升不降的三重保障
 
 - **数据层**：`--guard` 静态校验水位相对 `--base`（默认 `origin/main`）不得下降，`floors` 不得新增（新增只能由 `--write-floors` 产生），下调必须携带新增 `kind=lower` 审批条目（`reason` / `approved_by` 必填）；重命名 `git mv` 后旧路径条目必须同 PR 原子删除。
-- **写回层**：`--write-floors` 写前对齐 `origin/main` 的现有水位，`candidate = max(现有, 实测 - 余量)`；`baseline_commit` 仅在 `floors` / `watermarks` 实质变化时推进，并作为后续 `RATCHET_GIT_BASE` 可信重命名基准（不信任工作区可被 PR 修改的值）。
+- **写回层**：`--write-floors` 写前对齐 `origin/main` 的现有水位，`candidate = max(现有, 实测 - 余量)`；`baseline_commit` 仅在 `floors` / `watermarks` 实质变化时推进，并作为后续可信改名锚：基准版本基线中的 `baseline_commit` 非全 0 且是 HEAD 祖先时优先作为 `git diff -M50%` 基准（覆盖跨 PR 未写回窗口），否则回退 `RATCHET_GIT_BASE`；写回侧锚不可用时 `::warning::` 安全跳过迁键而非崩溃（不信任工作区可被 PR 修改的值）。
 - **判定层**：`--check` 优先级固定为「放宽例外（带复核期）> `floors` 过渡清单 > 分层阈值 + `watermarks`」，同一文件不得同时登记 `floors` 与 `watermarks`（exit 2）。
 
 ### D3. 陈腐工件防护（Merge Queue 安全）

@@ -401,6 +401,30 @@ def test_mutation_collector_threshold_reintroduced_is_detected(workflow: dict[st
 # ---- 覆盖率单向棘轮（coverage-baseline.json + guard / writer job） ----
 
 
+def _assert_guard_static_measure_rename_base(workflow: dict[str, Any]) -> None:
+    """push main 的静态实测必须注入改名基准 ``$BEFORE_SHA``（P2-2）。
+
+    PR / merge_group 分支已用 ``RATCHET_GIT_BASE="$BASE"``；push 分支漏注入时，刚合入且尚未被
+    自动写回吸收的 ``git mv`` 会让静态检查按空映射回退到 HEAD，从而在主干误红。
+    """
+    run = _step(_steps(workflow, GUARD_JOB), GUARD_STEP)["run"]
+    expected = (
+        'RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/check_redlines.py '
+        "--dump-snapshot ratchet-static-snapshots/redlines.json",
+        'RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/check_redlines.py --kind suppression --check '
+        "--dump-snapshot ratchet-static-snapshots/suppressions.json",
+        'RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/check_redlines.py --kind complexity --advisory --check '
+        "--dump-snapshot ratchet-static-snapshots/complexity.json",
+        'RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/scan_weak_assertions.py --path tests/ '
+        "--dump-snapshot ratchet-static-snapshots/weak_assertions.json",
+    )
+    for command in expected:
+        assert command in run, f"push main 的静态实测必须带改名基准（P2-2）：缺少 {command!r}"
+    assert run.count('RATCHET_GIT_BASE="$BEFORE_SHA"') == len(expected), (
+        "push 分支静态实测恰有 4 条命令（全 0 SHA 由脚本自身识别为「未注入」）"
+    )
+
+
 def _assert_ratchet_step_contract(workflow: dict[str, Any]) -> None:
     """``ci-coverage`` 内的棘轮 step 必须紧跟 combine、走 ``--check``、不得软失败。"""
     steps = _steps(workflow, GATE_JOB)
@@ -772,6 +796,21 @@ def test_gate_and_guard_job_share_floors_base_semantics(workflow: dict[str, Any]
 
 def test_ratchet_guard_job_is_always_on(workflow: dict[str, Any]) -> None:
     _assert_guard_job_contract(workflow)
+
+
+def test_guard_push_static_measure_uses_event_before_sha(workflow: dict[str, Any]) -> None:
+    _assert_guard_static_measure_rename_base(workflow)
+
+
+def test_mutation_push_static_measure_without_rename_base_is_detected(workflow: dict[str, Any]) -> None:
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][GUARD_JOB]["steps"], GUARD_STEP)
+    step["run"] = step["run"].replace(
+        'RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/scan_weak_assertions.py',
+        "python scripts/scan_weak_assertions.py",
+    )
+    with pytest.raises(AssertionError, match="改名基准"):
+        _assert_guard_static_measure_rename_base(mutated)
 
 
 def test_ci_gate_requires_ratchet_guard_without_skip(workflow: dict[str, Any]) -> None:

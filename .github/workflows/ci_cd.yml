@@ -1071,10 +1071,13 @@ jobs:
                 python scripts/ratchet_common.py --i18n-guard
               fi
               # main 上同 job 产出全部 5 份静态快照（零跨 job 不可见问题，供写回 job 直接消费）。
-              python scripts/check_redlines.py --dump-snapshot ratchet-static-snapshots/redlines.json --source-sha "${{ github.sha }}"
-              python scripts/check_redlines.py --kind suppression --check --dump-snapshot ratchet-static-snapshots/suppressions.json --source-sha "${{ github.sha }}"
-              python scripts/check_redlines.py --kind complexity --advisory --check --dump-snapshot ratchet-static-snapshots/complexity.json --source-sha "${{ github.sha }}"
-              python scripts/scan_weak_assertions.py --path tests/ --dump-snapshot ratchet-static-snapshots/weak_assertions.json --source-sha "${{ github.sha }}"
+              # 静态实测同样必须注入改名基准 = 事件前提交（与 PR 分支的 RATCHET_GIT_BASE 同义）：
+              # push main 上刚合入的 `git mv` 若尚未被自动写回 PR 吸收，缺基准会让静态检查按空
+              # 映射回退到 HEAD 而在主干误红（P2-2）。新建分支的全 0 SHA 由脚本自身识别为「未注入」。
+              RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/check_redlines.py --dump-snapshot ratchet-static-snapshots/redlines.json --source-sha "${{ github.sha }}"
+              RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/check_redlines.py --kind suppression --check --dump-snapshot ratchet-static-snapshots/suppressions.json --source-sha "${{ github.sha }}"
+              RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/check_redlines.py --kind complexity --advisory --check --dump-snapshot ratchet-static-snapshots/complexity.json --source-sha "${{ github.sha }}"
+              RATCHET_GIT_BASE="$BEFORE_SHA" python scripts/scan_weak_assertions.py --path tests/ --dump-snapshot ratchet-static-snapshots/weak_assertions.json --source-sha "${{ github.sha }}"
               python scripts/ratchet_common.py --i18n-check --dump-snapshot ratchet-static-snapshots/i18n_dead_keys.json --source-sha "${{ github.sha }}"
               ;;
             *)
