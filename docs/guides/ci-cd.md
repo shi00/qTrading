@@ -117,7 +117,7 @@ python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.
 **CI 接线（`sidecar.yml`）**：
 
 - `lint-test` Linux 腿：`cargo llvm-cov ... --lcov --output-path lcov.info`（无门槛参数）→ `check_rust_coverage_ratchet.py --check --lcov lcov.info --check-source-completeness`（PR/`merge_group` 注入 `merge-base` 的 `RATCHET_GIT_BASE`，`push main` 注入事件前提交）；artifact `rust-coverage-lcov` 同传 `lcov.info` 与 `rust-snapshot-meta.json`（retention 7 天），它们是自动写回的输入；
-- PR 事件：`lint-test` 以 `fetch-depth: 0` 检出后 `git fetch --no-tags origin main`，再执行 `--guard --base origin/main`；
+- PR 事件：`lint-test` 以 `fetch-depth: 0` 检出后 `git fetch --no-tags origin main`，再执行 `--guard --base "$(git merge-base origin/main HEAD)"`（**不得**直接把 `origin/main` 当 `--base`：那会把「分支尚未同步主干」读成「本 PR 降档」，使滞后 PR 假红；主干 tip 的对比由常驻 `coverage-ratchet-guard` 的 `--main-tip` 承担）；
 - main-only 写回 job `update-rust-coverage-ratchet`：`needs: lint-test`、仅 push 到 main（或 `workflow_dispatch` 手动兜底）、`contents: write` + `pull-requests: write`、固定并发组串行、`PAT_FOR_CI` 为空即 fail-closed；下载工件到 `lcov-artifact/` → 写前对齐 `origin/main` 基线 → 校验工件 `source_tree_sha` 与 `origin/main` 的 Rust 指纹一致 → `--write` → `peter-evans/create-pull-request` 在固定分支 `chore/rust-coverage-ratchet` 创建/更新 PR（`add-paths` 仅 `rust-coverage-baseline.json`）。
 
 **人工复核义务**：bot 只保证写入形态等于 `--write` 输出，不判断「实测是否可信」。合并抬档 PR 前须核对分母未异常缩水、Run URL 对得上、测试没有被削弱；完全自洽的伪造水位仍只能靠人工评审拦截。
