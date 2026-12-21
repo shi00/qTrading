@@ -206,5 +206,6 @@
     "tushare_verify_failed",
     "tushare_verifying",
     "view_unknown"
-  ]
+  ],
+  "baseline_commit": "6298d93fed1bc13e5af6a8572618ed37f55089c6"
 }
