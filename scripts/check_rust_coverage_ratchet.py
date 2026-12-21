@@ -48,7 +48,10 @@ v2（逐 ``.rs`` 文件棘轮）
     下限 ``ABSOLUTE_MIN_LINE_BP``、不高于最近实测减去噪声余量（禁止不可达水位）、相对
     ``--base`` 不回退（整体与逐文件同规则）。唯一合法降级通道是**新增**的
     ``history[].kind == "lower"`` 条目（``reason`` / ``approved_by`` 必填，``to_bp`` 与
-    ``min_line_bp`` / ``watermark_bp`` 一致）。发生抬升时形态必须等于 ``--write`` 的唯一输出
+    ``min_line_bp`` / ``watermark_bp`` 一致）。**治理参数没有 ``lower`` 通道**：``noise_margin_bp``
+    只降不升，``file_step_bp`` 只降不升（且 ``1 <= file_step_bp <= 10000``，0 会让 ``--write`` 量化
+    除零崩溃），``file_cap_bp`` / ``new_file_min_bp`` 只升不降（双方均为 v2 时比对）；放宽任一参数
+    等于让棘轮永久停滞。发生抬升时形态必须等于 ``--write`` 的唯一输出
     （双字段同值、期望值公式、新增 ``raise`` 审计条目）；整体不变而逐文件变动时必须带新增的
     ``files_update`` 审计条目。逐文件条目指向的 ``.rs`` 已从 ``HEAD`` 删除时放行（确实删除），
     仍存在则必须保留条目（或随改名迁移）。``--base`` 为全 0 SHA 或该版本无基线文件时按
@@ -273,7 +276,10 @@ def validate_baseline(data: object) -> dict[str, Any]:
                 raise RatchetInputError(f"baseline_commit 必须为小写十六进制 commit SHA，实际: {commit!r}")
         if data.get("source_tree_sha") is not None:
             _require_sha256(data["source_tree_sha"], "source_tree_sha")
-        _require_bp(data.get("file_step_bp", FILE_STEP_BP), "file_step_bp")
+        file_step = _require_bp(data.get("file_step_bp", FILE_STEP_BP), "file_step_bp")
+        if file_step <= 0:
+            # 量化公式 ``(bp // step_bp) * step_bp`` 以 step_bp 为除数：0 会让 --guard 绿灯而 --write 崩溃。
+            raise RatchetInputError(f"file_step_bp 必须 >= 1（分档为量化步长，不得为 0），实际: {file_step}")
         file_cap = _require_bp(data.get("file_cap_bp", FILE_CAP_BP), "file_cap_bp")
         if file_cap <= ABSOLUTE_MIN_LINE_BP:
             raise RatchetInputError(f"file_cap_bp {file_cap} 必须高于绝对下限 {ABSOLUTE_MIN_LINE_BP}")
@@ -561,10 +567,35 @@ def _has_new_files_update(head: dict[str, Any], reference: dict[str, Any]) -> bo
 
 
 def _hard_violations(head: dict[str, Any], reference: dict[str, Any]) -> list[str]:
-    """不允许 ``lower`` 条目豁免的硬违规（余量只降不升）。"""
+    """不允许 ``lower`` 条目豁免的硬违规：整体余量与逐文件治理参数只紧不松。
+
+    治理参数（``file_step_bp`` / ``file_cap_bp`` / ``new_file_min_bp``）不是水位数值本身，放宽它们
+    等于让逐文件棘轮永久停滞（分档调大 / 封顶压低 / 准入归零），因此不提供 ``lower`` 通道，与
+    ``noise_margin_bp`` 同列硬违规。数值比对仅在双方均为 v2 时进行：v1 基线没有这些字段，按默认值
+    参与比对会把「v1 基准 + v2 head」的升级 PR 误判成放宽。也正因如此，v2 → v1 的 schema 降级必须
+    单独阻断——降级后逐文件参数既不受 schema 校验也不再参与逐项比对，是绕过本守卫的唯一形态。
+    """
+    problems: list[str] = []
     if head["noise_margin_bp"] > reference["noise_margin_bp"]:
-        return [f"noise_margin_bp {head['noise_margin_bp']} > {reference['noise_margin_bp']}（余量只降不升）"]
-    return []
+        problems.append(f"noise_margin_bp {head['noise_margin_bp']} > {reference['noise_margin_bp']}（余量只降不升）")
+    head_is_v2 = head.get("schema_version") == SCHEMA_VERSION
+    if reference.get("schema_version") == SCHEMA_VERSION and not head_is_v2:
+        downgraded = head.get("schema_version")
+        problems.append(f"schema_version 由 {SCHEMA_VERSION} 降级为 {downgraded!r}（降级即放宽逐文件棘轮）")
+    if head_is_v2 and reference.get("schema_version") == SCHEMA_VERSION:
+        head_step = int(head.get("file_step_bp", FILE_STEP_BP))
+        reference_step = int(reference.get("file_step_bp", FILE_STEP_BP))
+        if head_step > reference_step:
+            problems.append(f"file_step_bp {head_step} > {reference_step}（分档只降不升，抬高分档让逐文件棘轮停滞）")
+        head_cap = int(head.get("file_cap_bp", FILE_CAP_BP))
+        reference_cap = int(reference.get("file_cap_bp", FILE_CAP_BP))
+        if head_cap < reference_cap:
+            problems.append(f"file_cap_bp {head_cap} < {reference_cap}（封顶只升不降，压低封顶即封死逐文件抬升）")
+        head_min = int(head.get("new_file_min_bp", NEW_FILE_MIN_BP))
+        reference_min = int(reference.get("new_file_min_bp", NEW_FILE_MIN_BP))
+        if head_min < reference_min:
+            problems.append(f"new_file_min_bp {head_min} < {reference_min}（新增文件准入门槛只升不降）")
+    return problems
 
 
 def _monotonic_violations(head: dict[str, Any], reference: dict[str, Any]) -> list[str]:

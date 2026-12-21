@@ -39,7 +39,8 @@
 - ``--guard [--base <rev>] [--main-tip <rev>]``：静态校验 schema、``enforce_layered`` 必须为
   true、过渡清单条目指向的文件必须存在（僵尸条目）、阈值/封顶/水位相对 ``--base``（默认
   ``origin/main``）不得回退（含「文件仍存在却删掉高水位条目」「改名后新键缺失」，两者都
-  等于回落到分层硬底线）、``floors`` 不得新增、下调必须带新增 ``lower`` 审批条目；
+  等于回落到分层硬底线）、``floors`` 不得新增、下调必须带新增 ``lower`` 审批条目、
+  ``noise_margin_bp`` / ``step_bp`` 只降不升（治理参数无 ``lower`` 通道，放宽即令棘轮停滞）；
   ``--main-tip`` 下对「相对 base 前进」（水位抬升 / 新增高水位条目 / ``missing`` 收缩）强制校验
   ``source_tree_sha == HEAD`` 源码树指纹（防 Merge Queue 批处理中陈旧实测合入）；
 - ``--write-floors``：按实测抬升/清理 ``floors`` 与 ``watermarks``，原子替换；必须提供
@@ -1196,6 +1197,24 @@ def _cap_violations(
     return violations
 
 
+def _param_violations(head: Floors, base: Floors) -> list[str]:
+    """高水位棘轮治理参数的不可豁免单调守卫（``noise_margin_bp`` / ``step_bp`` 只降不升）。
+
+    两者不是水位数值本身：抬高余量或分档会让抬升公式 ``量化(实测 - 余量)`` 永远落不到新档，
+    高水位棘轮静默停滞，因此不提供 ``lower`` 审批通道。v1 基准无这两字段时读取回落默认值
+    （与当前口径一致），不构成误判；head 删键亦回落默认值，若基准已收紧仍会被判违规。
+    """
+    violations: list[str] = []
+    if head.noise_margin_bp > base.noise_margin_bp:
+        violations.append(
+            f"noise_margin_bp {head.noise_margin_bp} > 基准 {base.noise_margin_bp}"
+            "（余量只降不升，抬高余量等于让高水位棘轮静默停滞）"
+        )
+    if head.step_bp > base.step_bp:
+        violations.append(f"step_bp {head.step_bp} > 基准 {base.step_bp}（分档只降不升，抬高分档等于让高水位棘轮停滞）")
+    return violations
+
+
 def _watermark_violations(head: Floors, base: Floors, *, renames: Mapping[str, str] | None = None) -> list[str]:
     """高水位相对基准版本的回退/绕过项（空列表即通过；只升不降，下调须新增 ``lower`` 审批条目）。
 
@@ -1352,6 +1371,7 @@ def run_guard(
         raise CoverageDataError(f"{base_rev}:{FLOORS_NAME} 不是合法 JSON: {exc}") from exc
     base_floors = validate_floors(base_floors_raw, base_default, base_layered)
     violations.extend(_floors_violations(floors, base_floors))
+    violations.extend(_param_violations(floors, base_floors))
     # 高水位比对与改名继承共用同一 ``-M50%`` 映射（v1 基准无 watermarks 时无需触 git）。
     base_renames = _load_rename_map(base_rev) if base_floors.watermarks else {}
     violations.extend(_watermark_violations(floors, base_floors, renames=base_renames))
