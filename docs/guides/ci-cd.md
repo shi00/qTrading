@@ -172,13 +172,15 @@ python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.
 
 ### Pre-commit Hooks
 
-本项目使用 pre-commit hooks，定义在 [`.pre-commit-config.yaml`](../../.pre-commit-config.yaml)，本地 `repo: local` 提供以下 18 个 hook（提交前必须全部通过）：
+本项目使用 pre-commit hooks，定义在 [`.pre-commit-config.yaml`](../../.pre-commit-config.yaml)，本地 `repo: local` 提供以下 20 个 hook（提交前必须全部通过）：
 
 - 代码质量：`ruff-check` · `ruff-format` · `type-ignore-reason` · `no-isolated-asyncio-testcase` · `no-temp-files`
-- 增量检查：`pyright-changed` · `weak-assertion-changed` · `e2e-anchor-check` · `theme-contrast-check` · `lint-imports`
+- 增量检查：`pyright-changed` · `weak-assertion-changed` · `e2e-anchor-check` · `theme-contrast-check` · `suppression-check` · `complexity-check` · `lint-imports`
 - 依赖与一致性：`pip-compile-core` · `pip-compile-dev` · `pip-compile-optional` · `pip-compile-docs` · `verify-versions` · `docs-consistency` · `redline-check` · `failure-injection-coverage`
 
 > hook 数量与名称以 `.pre-commit-config.yaml` 为唯一正本，本清单由 `check_precommit_hook_names()` 门禁守护名称级一致（配置新增/删除 hook 时须同步本枚举）。
+>
+> `suppression-check` / `complexity-check` 与 CI 常驻的 coverage-ratchet-guard job 复用同一入口（`check_redlines.py --kind ... --check`），把两份独立基线（`suppressions-baseline.json` / `complexity-baseline.json`）的「新增即阻断」下沉到本地提交：新增 `# noqa` 或手改坏基线 JSON 不再只能等 CI 报红后返工。
 
 > **配置改动的合并前验证**：`.pre-commit-config.yaml` 不属于代码类变更（`Changes` job 分类为 `code=false`），仅改该文件的 PR 主 CI 只跑变更分类与快速 lint（均为轻量 job），不会拉起重型流水线，hook entry / 独立环境依赖 / 文件选择规则的缺陷会延迟到 main push 才暴露。该文件因此由独立轻量 workflow `precommit-config-ci.yml` 承接（`pre-commit validate-config` + `pre-commit run --all-files` 实际执行全部 hook，不含 PG service / 迁移 / 单测）；该 workflow 不再保留直接 `pull_request` 触发，改由 `ci-aux-gate.yml` 在变更命中时经 `workflow_call` 调用，保证同一 PR 只执行一次；不把该文件计入代码类变更，是为避免单文件配置 PR 拉起整套主流水线（其测试覆盖对配置改动零增量）。`docs-ci.yml` 也会运行（`Docs Consistency Check` 为 required check），其 docs-static job 在纯 docs 依赖环境跑文档静态检查与 `tests/docs` 套件、docs-application-contracts job 在应用环境跑文档契约测试，均不执行 hook 本体。配置与业务代码同时变更的 PR 会由主 CI 与本 workflow 各跑一次 hooks，属已知的有限重复。
 

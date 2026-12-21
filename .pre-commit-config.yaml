@@ -137,6 +137,24 @@ repos:
         files: ^(core|data|services|strategies|utils|app|ui)/.*\.py$|^scripts/check_redlines\.py$|^scripts/prototype_business_redlines\.py$|^redlines-baseline\.json$|^\.pre-commit-config\.yaml$
         pass_filenames: false
 
+      - id: suppression-check
+        name: Suppression baseline check (suppressions-baseline.json)
+        entry: python scripts/check_redlines.py --kind suppression --check
+        language: system
+        # 两份独立基线（`--kind suppression|complexity`）此前只由 CI `coverage-ratchet-guard`
+        # 守护：本地新增 `# noqa` 或手改坏基线 JSON 无秒级提示，只能在 CI 报红后返工（P2-4）。
+        # `--check` 复用 CI 同一入口（实测扫描 vs 基线指纹），不改写任何文件（不触 --write）。
+        files: ^(core|data|services|strategies|utils|app|ui|tests)/.*\.py$|^(config|main)\.py$|^pyproject\.toml$|^suppressions-baseline\.json$|^scripts/check_redlines\.py$|^\.pre-commit-config\.yaml$
+        pass_filenames: false
+
+      - id: complexity-check
+        name: Complexity baseline check (complexity-baseline.json)
+        entry: python scripts/check_redlines.py --kind complexity --check
+        language: system
+        # 依赖锁定版 ruff 的 C901（与 CI 同一调用路径），不安装业务依赖、不读 secret。
+        files: ^(core|data|services|strategies|utils|app|ui)/.*\.py$|^config\.py$|^complexity-baseline\.json$|^scripts/check_redlines\.py$|^\.pre-commit-config\.yaml$
+        pass_filenames: false
+
       - id: failure-injection-coverage
         name: Failure injection scenario matrix check (M5-3)
         entry: python scripts/check_failure_injection_coverage.py
