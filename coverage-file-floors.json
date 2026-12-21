@@ -1,50 +1,12 @@
 {
   "schema_version": 2,
-  "baseline_commit": "6298d93fed1bc13e5af6a8572618ed37f55089c6",
-  "source_tree_sha": "637a36bad99ef2c8a9edac3b1805971c6a2b7a6706fa3242b238b86dcce92f24",
-  "updated_at": "2026-12-21T03:48:00Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50722716581",
+  "baseline_commit": "7b6c48e3d92f5e27b2249f1cdd3901814b001961",
+  "source_tree_sha": "277215b4b3fccb63425bb293ee6c9e88bab726e374fe81c148d9e7d5f3a984d4",
+  "updated_at": "2026-12-21T05:23:27Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50733628444",
   "noise_margin_bp": 20,
   "step_bp": 50,
-  "floors": {
-    "data/cache/cache_manager.py": 8935,
-    "data/data_processor.py": 8896,
-    "data/domain_services/market_data_service.py": 8992,
-    "data/external/__init__.py": 8421,
-    "data/persistence/__init__.py": 8823,
-    "data/persistence/agent_memory_pool.py": 8783,
-    "data/persistence/daos/agent_dao.py": 8876,
-    "data/persistence/daos/macro_dao.py": 8782,
-    "data/persistence/daos/share_float_dao.py": 8857,
-    "data/persistence/daos/stk_holdertrade_dao.py": 8857,
-    "data/sync/name_change.py": 8735,
-    "services/agent_service/advisor_wiring.py": 8823,
-    "services/agent_service/business_sources.py": 8921,
-    "services/agent_service/capabilities.py": 8448,
-    "services/agent_service/data_consent.py": 8665,
-    "services/agent_service/dispatch.py": 8905,
-    "services/agent_service/dynamic_table.py": 8617,
-    "services/agent_service/leaf_agent.py": 8659,
-    "services/agent_service/leaf_runtime.py": 8919,
-    "services/agent_service/main_turn.py": 8434,
-    "services/agent_service/mcp.py": 8809,
-    "services/agent_service/mcp_config_codec.py": 8260,
-    "services/agent_service/mcp_grant.py": 8876,
-    "services/agent_service/mcp_stdio_transport.py": 8959,
-    "services/agent_service/research_verification.py": 8623,
-    "services/agent_service/service.py": 8920,
-    "services/agent_service/tool_grants.py": 8461,
-    "services/agent_service/tool_runtime.py": 8762,
-    "services/agent_service/units.py": 8571,
-    "services/ai_service/labels.py": 8970,
-    "services/local_model_manager.py": 8735,
-    "services/news_sentiment_scorer.py": 8877,
-    "strategies/ai_context/auxiliary.py": 8938,
-    "strategies/ai_context/history.py": 8682,
-    "strategies/ai_context/technical.py": 8415,
-    "strategies/backtest/position_sizer.py": 8794,
-    "ui/views/research_observer_session_list.py": 8000
-  },
+  "floors": {},
   "watermarks": {
     "app/agent_mcp.py": {
       "bp": 8500,
@@ -79,8 +41,8 @@
       "missing": 0
     },
     "core/agent_types.py": {
-      "bp": 9100,
-      "missing": 569
+      "bp": 9150,
+      "missing": 562
     },
     "core/errors.py": {
       "bp": 9500,
@@ -126,6 +88,10 @@
       "bp": 9500,
       "missing": 0
     },
+    "strategies/ai_context/auxiliary.py": {
+      "bp": 9500,
+      "missing": 14
+    },
     "strategies/ai_context/capital_flow.py": {
       "bp": 9500,
       "missing": 6
@@ -138,9 +104,17 @@
       "bp": 9500,
       "missing": 0
     },
+    "strategies/ai_context/history.py": {
+      "bp": 9500,
+      "missing": 5
+    },
     "strategies/ai_context/macro.py": {
       "bp": 9150,
       "missing": 12
+    },
+    "strategies/ai_context/technical.py": {
+      "bp": 9500,
+      "missing": 2
     },
     "strategies/ai_strategy.py": {
       "bp": 9300,
@@ -181,6 +155,10 @@
     "strategies/backtest/portfolio.py": {
       "bp": 9250,
       "missing": 57
+    },
+    "strategies/backtest/position_sizer.py": {
+      "bp": 9150,
+      "missing": 11
     },
     "strategies/backtest/report.py": {
       "bp": 9400,
