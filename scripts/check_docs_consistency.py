@@ -2813,19 +2813,21 @@ def _extract_metadata_versions(content: str) -> tuple[str | None, str | None]:
 class _RulesetChangelogTopEntry:
     """ruleset-changelog.md「变更记录」表顶行（ruleset_version 的唯一作者记录）。
 
-    `affected_text` 为第 4 列「受影响对象」原文；该列缺失时为 None（由复核门消费方
-    fail-closed 报错），显式空值（`—` 等）由 `_parse_affected_objects` 归一为空元组。
+    `affected_text` 为第 4 列「受影响对象」原文（数据行须恰为 4 列，故该列必然存在）；
+    显式空值（`—` 等）由 `_parse_affected_objects` 归一为空元组。
     """
 
     version: str
     date_text: str
-    affected_text: str | None
+    affected_text: str
 
 
 # 复核门可守护的对象：仅这三份入口文档承载 last_reviewed 元数据。
 _RULESET_REVIEW_GATED_DOCS: tuple[str, ...] = ("CLAUDE.md", "CONTRIBUTING.md", "AGENTS.md")
 # 「受影响对象」列的空值标记（显式声明本轮不影响任何入口文档 / 历史行未登记）。
 _AFFECTED_NONE_MARKERS = frozenset({"-", "—", "–", "无", "不适用"})
+# 「变更记录」表数据行列数（ruleset_version | 变更日期 | 变更摘要 | 受影响对象）。
+_RULESET_CHANGELOG_ROW_COLUMNS = 4
 
 
 def _extract_changelog_top_entry() -> _RulesetChangelogTopEntry | None:
@@ -2835,6 +2837,8 @@ def _extract_changelog_top_entry() -> _RulesetChangelogTopEntry | None:
     `| 1.6.0 | 2026-09-14 | ... | CLAUDE.md、AGENTS.md |`。文件缺失、未找到数据行、
     或首列不是 x.y.z 时返回 None（调用方 fail-closed 报错）；日期合法性由调用方校验。
     标题与代码块边界经 docs_markdown 解析视图判定：围栏内的伪标题/伪表格不得冒充日志结构。
+    每条数据行须恰为 4 列：任一行列数不符（如两行粘连为一行）即整表按结构损坏处理、
+    返回 None，不按位置猜列——否则错行会以合法外观冒充顶行版本作者（DS-10）。
     """
     if not RULESET_CHANGELOG_PATH.exists():
         return None
@@ -2852,6 +2856,7 @@ def _extract_changelog_top_entry() -> _RulesetChangelogTopEntry | None:
             section_end = nxt.line
             break
     code_lines = view.code_line_numbers()
+    top_entry: _RulesetChangelogTopEntry | None = None
     for lineno in range(view.headings[heading_index].end_line + 1, section_end):
         if lineno in code_lines:
             continue  # 代码块内的伪表格不算变更记录
@@ -2863,13 +2868,15 @@ def _extract_changelog_top_entry() -> _RulesetChangelogTopEntry | None:
         cols = [c.strip() for c in stripped.strip("|").split("|")]
         if not cols or cols[0] in {"", "ruleset_version"}:
             continue  # 表头或空行
-        if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", cols[0]) and len(cols) >= 2:
-            return _RulesetChangelogTopEntry(
+        if len(cols) != _RULESET_CHANGELOG_ROW_COLUMNS:
+            return None  # 任一行结构损坏（如两行粘连）→ fail-closed，不得按位置猜列
+        if top_entry is None and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", cols[0]):
+            top_entry = _RulesetChangelogTopEntry(
                 version=cols[0],
                 date_text=cols[1],
-                affected_text=cols[3] if len(cols) >= 4 else None,
+                affected_text=cols[3],
             )
-    return None
+    return top_entry
 
 
 def _extract_changelog_top_date() -> date | None:
@@ -2883,10 +2890,8 @@ def _extract_changelog_top_date() -> date | None:
         return None
 
 
-def _parse_affected_objects(cell: str | None) -> tuple[str, ...] | None:
-    """解析顶行「受影响对象」列；列缺失返回 None（fail-closed），显式空值返回空元组。"""
-    if cell is None:
-        return None
+def _parse_affected_objects(cell: str) -> tuple[str, ...]:
+    """解析顶行「受影响对象」列；显式空值（`—` 等）归一为空元组。"""
     tokens = [token.strip() for token in re.split(r"[,，、]", cell) if token.strip()]
     if all(token in _AFFECTED_NONE_MARKERS for token in tokens):
         return ()
@@ -2903,7 +2908,7 @@ def check_ruleset_metadata_consistency() -> list[str]:
     2. 复核门只作用于顶行「受影响对象」列出的文档：其 last_reviewed 不得早于顶行
        变更日期（受影响对象确须复核）。未列出的文档保留真实复核日期，不因日志递增
        或其他入口文档更新而被迫同步（日期表达真实复核事件，不设跨文件无条件下限）。
-    3. 顶行缺「受影响对象」列、列入未受守护的对象或日期非法时一律 fail-closed。
+    3. 顶行数据行结构不合法（列数不为 4）、列入未受守护的对象或日期非法时一律 fail-closed。
     """
     errors: list[str] = []
     claude_ver, claude_reviewed = _extract_metadata_versions(CLAUDE_PATH.read_text(encoding="utf-8"))
@@ -2954,7 +2959,10 @@ def check_ruleset_metadata_consistency() -> list[str]:
 
     entry = _extract_changelog_top_entry()
     if entry is None:
-        errors.append("ruleset-changelog.md「变更记录」表未找到合法顶行变更日期 (YYYY-MM-DD)")
+        errors.append(
+            "ruleset-changelog.md「变更记录」表未找到结构合法的顶行（每条数据行须恰为 4 列："
+            "ruleset_version | 变更日期 | 变更摘要 | 受影响对象）"
+        )
         return errors
     try:
         changelog_date = date.fromisoformat(entry.date_text)
@@ -2963,9 +2971,6 @@ def check_ruleset_metadata_consistency() -> list[str]:
         return errors
 
     affected = _parse_affected_objects(entry.affected_text)
-    if affected is None:
-        errors.append("ruleset-changelog.md 顶行缺少「受影响对象」列（须声明本轮需复核的入口文档，无则为 —）")
-        return errors
     unknown = [name for name in affected if name not in _RULESET_REVIEW_GATED_DOCS]
     if unknown:
         errors.append(
@@ -3001,7 +3006,10 @@ def check_ruleset_changelog_version() -> list[str]:
 
     entry = _extract_changelog_top_entry()
     if entry is None:
-        errors.append("ruleset-changelog.md「变更记录」表未找到首行合法 x.y.z 版本号")
+        errors.append(
+            "ruleset-changelog.md「变更记录」表未找到首行合法 x.y.z 版本号（每条数据行须恰为 4 列："
+            "ruleset_version | 变更日期 | 变更摘要 | 受影响对象）"
+        )
         return errors
 
     for _name, _path in (

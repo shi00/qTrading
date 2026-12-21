@@ -214,28 +214,32 @@ class TestChangelogDateSharedView:
 
     def test_real_heading_table_returns_date(self, changelog):
         changelog.write_text(
-            "## 变更记录\n\n| ruleset_version | 变更日期 |\n|---|---|\n| 9.9.9 | 2026-11-13 |\n",
+            "## 变更记录\n\n| ruleset_version | 变更日期 | 变更摘要 | 受影响对象 |\n"
+            "|---|---|---|---|\n| 9.9.9 | 2026-11-13 | x | — |\n",
             encoding="utf-8",
         )
         assert cdc._extract_changelog_top_date().isoformat() == "2026-11-13"
 
     def test_missing_real_heading_does_not_scan_other_sections(self, changelog):
         changelog.write_text(
-            "## 其他\n\n| ruleset_version | 变更日期 |\n|---|---|\n| 9.9.9 | 2026-11-13 |\n",
+            "## 其他\n\n| ruleset_version | 变更日期 | 变更摘要 | 受影响对象 |\n"
+            "|---|---|---|---|\n| 9.9.9 | 2026-11-13 | x | — |\n",
             encoding="utf-8",
         )
         assert cdc._extract_changelog_top_date() is None
 
     def test_fenced_table_does_not_supply_date(self, changelog):
         changelog.write_text(
-            "## 变更记录\n\n```\n| ruleset_version | 变更日期 |\n|---|---|\n| 9.9.9 | 2026-11-13 |\n```\n",
+            "## 变更记录\n\n```\n| ruleset_version | 变更日期 | 变更摘要 | 受影响对象 |\n"
+            "|---|---|---|---|\n| 9.9.9 | 2026-11-13 | x | — |\n```\n",
             encoding="utf-8",
         )
         assert cdc._extract_changelog_top_date() is None
 
     def test_consumer_delegates_to_shared_view(self, changelog, monkeypatch):
         changelog.write_text(
-            "## 变更记录\n\n| ruleset_version | 变更日期 |\n|---|---|\n| 9.9.9 | 2026-11-13 |\n",
+            "## 变更记录\n\n| ruleset_version | 变更日期 | 变更摘要 | 受影响对象 |\n"
+            "|---|---|---|---|\n| 9.9.9 | 2026-11-13 | x | — |\n",
             encoding="utf-8",
         )
         calls: list[Path] = []

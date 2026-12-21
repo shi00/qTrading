@@ -5590,6 +5590,85 @@ class TestRulesetChangelogVersion:
         assert not any("CONTRIBUTING.md ruleset_version" in e for e in errors), f"其余入口不应误报, got: {errors}"
 
 
+class TestRulesetChangelogRowColumns:
+    """P2-3：变更记录数据行须恰为 4 列，两行粘连等多列形态必须 fail-closed.
+
+    列数不匹配时整条记录不予产出（不按位置猜列），否则错行会以合法外观冒充
+    ruleset_version 的顶行版本作者（DS-10）。
+    """
+
+    def _write_changelog(self, tmp_path: Path, body: str) -> Path:
+        changelog = tmp_path / "ruleset-changelog.md"
+        changelog.write_text(
+            "## 变更记录\n\n"
+            "| ruleset_version | 变更日期 | 变更摘要 | 受影响对象 |\n"
+            "|-----------------|----------|---------|-----------|\n" + body,
+            encoding="utf-8",
+        )
+        return changelog
+
+    def _write_three(self, tmp_path: Path, version: str = "1.12.0") -> tuple[Path, Path, Path]:
+        claude = tmp_path / "CLAUDE.md"
+        contributing = tmp_path / "CONTRIBUTING.md"
+        agents = tmp_path / "AGENTS.md"
+        for path in (claude, contributing, agents):
+            path.write_text(f"> - ruleset_version: {version}\n> - last_reviewed: 2026-12-15\n", encoding="utf-8")
+        return claude, contributing, agents
+
+    def _patch_all(self, monkeypatch: pytest.MonkeyPatch, changelog: Path, docs: tuple[Path, Path, Path]) -> None:
+        claude, contributing, agents = docs
+        monkeypatch.setattr("check_docs_consistency.CLAUDE_PATH", claude)
+        monkeypatch.setattr("check_docs_consistency.CONTRIBUTING_PATH", contributing)
+        monkeypatch.setattr("check_docs_consistency.AGENTS_PATH", agents)
+        monkeypatch.setattr("check_docs_consistency.RULESET_CHANGELOG_PATH", changelog)
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            # 两行（各 4 列）粘连为一行：末列与下一行首列之间缺换行
+            "| 1.12.0 | 2026-12-15 | x | CLAUDE.md || 1.11.0 | 2026-12-14 | y | CLAUDE.md |\n",
+            # 5 列形态：多出的列说明行已被拼接
+            "| 1.12.0 | 2026-12-15 | x | CLAUDE.md | 1.11.0 |\n",
+        ],
+        ids=["glued-two-rows", "five-columns"],
+    )
+    def test_malformed_row_count_fails_closed(self, tmp_path, monkeypatch, body):
+        """列数不为 4 的数据行 → 顶行记录不产出，版本门禁 fail-closed."""
+        from check_docs_consistency import _extract_changelog_top_entry, check_ruleset_changelog_version
+
+        changelog = self._write_changelog(tmp_path, body)
+        self._patch_all(monkeypatch, changelog, self._write_three(tmp_path))
+
+        assert _extract_changelog_top_entry() is None, "列数异常的行不得产出顶行记录"
+        errors = check_ruleset_changelog_version()
+        assert any("4 列" in e for e in errors), f"应 fail-closed 并指明 4 列契约, got: {errors}"
+
+    def test_malformed_second_row_does_not_shadow_top(self, tmp_path, monkeypatch):
+        """顶行合法但后续行粘连 → 整表按结构损坏处理，不因顶行可解析而静默放行."""
+        from check_docs_consistency import check_ruleset_changelog_version
+
+        body = (
+            "| 1.12.0 | 2026-12-15 | x | CLAUDE.md |\n| 1.10.0 | 2026-11-13 | y | — || 1.9.0 | 2026-09-24 | z | — |\n"
+        )
+        changelog = self._write_changelog(tmp_path, body)
+        self._patch_all(monkeypatch, changelog, self._write_three(tmp_path))
+
+        assert any("4 列" in e for e in check_ruleset_changelog_version())
+
+    def test_four_column_rows_pass(self, tmp_path, monkeypatch):
+        """4 列合法数据行（含 `—` 空受影响对象）→ 记录正常产出且门禁通过."""
+        from check_docs_consistency import _extract_changelog_top_entry, check_ruleset_changelog_version
+
+        body = "| 1.12.0 | 2026-12-15 | x | CLAUDE.md |\n| 1.11.0 | 2026-12-14 | y | — |\n"
+        changelog = self._write_changelog(tmp_path, body)
+        self._patch_all(monkeypatch, changelog, self._write_three(tmp_path))
+
+        entry = _extract_changelog_top_entry()
+        assert entry is not None
+        assert (entry.version, entry.date_text, entry.affected_text) == ("1.12.0", "2026-12-15", "CLAUDE.md")
+        assert check_ruleset_changelog_version() == []
+
+
 class TestReviewsIndexCompleteness:
     """检视方法论文档登记（DOC-07）：docs/reviews/README.md 以文件级链接登记顶层方法论."""
 

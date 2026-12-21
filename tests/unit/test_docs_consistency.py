@@ -180,6 +180,7 @@ from test_consistency import (  # type: ignore[import-not-found]  # tests/docs ç
     TestCanonicalCompletionCriteria,
     TestDocsIndexCompleteness,
     TestRulesetChangelogVersion,
+    TestRulesetChangelogRowColumns,
     TestReviewsIndexCompleteness,
     TestGovernanceIdReferences,
     TestAgentsDeclaration,
