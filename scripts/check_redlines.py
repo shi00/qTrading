@@ -2027,6 +2027,12 @@ def _load_rename_map(local_document: dict[str, typing.Any] | None = None) -> dic
     - 本地 pre-commit（未注入）：若工作区基线为 v2 则取其 ``baseline_commit``，v1 回退为
       ``HEAD``；比较到 index（``--cached``），尚未提交的 staged ``git mv`` 同样被继承。
       rebase 等历史重写导致锚点不再是 HEAD 祖先时降级为 HEAD 并告警（本地不阻断提交）。
+
+    入口先校验 ``HEAD`` 可解析：非 Git 解压快照 / 空仓 / ``GIT_DIR`` 指向错误时无改名可得，
+    直接返回空映射（与 ``_resolve_head_sha``「非 Git 快照改名映射自动跳过」契约一致）——
+    否则基线里非全 0 的 ``baseline_commit`` 会让锚点非空、跳过降级分支，随后 ``git diff``
+    崩溃（P1-6）。显式注入的 ``RATCHET_GIT_BASE`` 仍先经 ``verify_rev`` fail-closed：那是
+    CI 环境自身可解析性问题，不得被静默降级为「无改名」。
     """
     try:
         env_base = _git_base_env()
@@ -2049,14 +2055,14 @@ def _load_rename_map(local_document: dict[str, typing.Any] | None = None) -> dic
                                 file=sys.stderr,
                             )
             return ratchet_common.detect_git_renames(anchor)
+        if ratchet_common.run_git("rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+            return {}  # 非 Git 环境（解压快照）/ 空仓：无改名可得，路径按原样比较
         anchor = ""
         if local_document is not None and local_document.get("schema_version") == BASELINE_SCHEMA_VERSION:
             value = local_document.get("baseline_commit")
             if isinstance(value, str) and _COMMIT_SHA_RE.fullmatch(value) and value.strip("0"):
                 anchor = value
         if not anchor:
-            if ratchet_common.run_git("rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
-                return {}  # 非 Git 环境（解压快照）无改名可得，路径按原样比较
             anchor = "HEAD"
         if anchor != "HEAD" and ratchet_common.run_git("merge-base", "--is-ancestor", anchor, "HEAD").returncode != 0:
             print(

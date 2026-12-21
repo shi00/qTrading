@@ -97,6 +97,20 @@ class TestRenameInheritance:
         monkeypatch.chdir(repo)
         assert load_rename_map(baseline_path) == {}
 
+    def test_non_git_snapshot_returns_empty_map(self, tmp_path, monkeypatch):
+        """P1-6：非 Git 解压快照 + 基线含真实 ``baseline_commit`` → 返回 {} 而非崩溃。
+
+        旧实现锚点非空、跳过 ``rev-parse HEAD`` 降级分支，随后 ``git diff`` 在非 Git 目录
+        抛 ``ScanInputError``（脚本 exit 2）。
+        """
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        baseline_path = snapshot / "weak_assertion_baseline.json"
+        _write_baseline(baseline_path, [], baseline_commit="a" * 40)
+        monkeypatch.delenv("RATCHET_GIT_BASE", raising=False)
+        monkeypatch.chdir(snapshot)
+        assert load_rename_map(baseline_path) == {}
+
     def test_stale_ci_anchor_warns_and_uses_base(self, tmp_path, monkeypatch, capsys):
         """squash 后 base 侧锚点陈旧：只告警，改名继承仍以 ``--git-base`` 为基准。"""
         repo = tmp_path / "repo"

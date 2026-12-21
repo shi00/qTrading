@@ -2139,6 +2139,67 @@ class TestRenameMapTrustAnchor:
         assert "不是 HEAD 祖先" in capsys.readouterr().err
 
 
+class TestRenameMapNonGitSnapshot:
+    """P1-6：非 Git 解压快照 + 基线含真实 ``baseline_commit`` → 返回 {} 而非崩溃。
+
+    回归背景：``baseline_commit`` 非全 0 时旧实现锚点非空、跳过 ``rev-parse HEAD`` 的降级
+    分支，随后 ``git diff`` 在非 Git 目录崩溃（message 含 ``unknown option 'cached'``，
+    脚本 exit 2），违背 ``_resolve_head_sha``「非 Git 快照改名映射自动跳过」的既有契约。
+    """
+
+    def _git(self, repo: Path, *args: str) -> str:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=ratchet-test",
+                "-c",
+                "user.email=ratchet-test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return result.stdout.strip()
+
+    def test_non_git_snapshot_returns_empty_map(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        snapshot = tmp_path / "snapshot"
+        snapshot.mkdir()
+        monkeypatch.delenv("RATCHET_GIT_BASE", raising=False)
+        monkeypatch.setattr(module.ratchet_common, "ROOT", snapshot)
+        document = {"schema_version": module.BASELINE_SCHEMA_VERSION, "baseline_commit": "a" * 40}
+        # 基线自带真实锚点 / 未传锚点两种入口都不得抛 RedlineBaselineError
+        assert module._load_rename_map(document) == {}
+        assert module._load_rename_map() == {}
+
+    def test_local_anchor_still_inherits_rename(self, tmp_path, monkeypatch):
+        """Git 仓库内正常场景不变：本地锚点（未注入 ``RATCHET_GIT_BASE``）仍产出改名映射。"""
+        import check_redlines as module
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q")
+        (repo / "core").mkdir()
+        (repo / "core" / "a.py").write_text("print('a')\n", encoding="utf-8")
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "init")
+        anchor = self._git(repo, "rev-parse", "HEAD")
+        self._git(repo, "mv", "core/a.py", "core/b.py")
+        self._git(repo, "commit", "-q", "-m", "rename")
+
+        monkeypatch.delenv("RATCHET_GIT_BASE", raising=False)
+        monkeypatch.setattr(module.ratchet_common, "ROOT", repo)
+        document = {"schema_version": module.BASELINE_SCHEMA_VERSION, "baseline_commit": anchor}
+        assert module._load_rename_map(document) == {"core/a.py": "core/b.py"}
+
+
 class TestR4SqlFreeze:
     """R4_sql：f-string / 拼接 SQL 的存量冻结与新增阻断（v2 基线，替代纯 WARNING）。"""
 
