@@ -783,6 +783,45 @@ class TestGuardWatermarks:
         assert self._guard(workdir, _watermark_doc({})) == 1
         assert "封顶" in capsys.readouterr().err
 
+    def test_rejects_raised_noise_margin(self, workdir, monkeypatch, fake_git, capsys):
+        """抬高余量等于让抬升公式永远落不到新档：治理参数无 lower 通道，一律阻断。"""
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, noise_margin_bp=500)
+        assert self._guard(workdir, head) == 1
+        assert "noise_margin_bp 500 > 基准 20" in capsys.readouterr().err
+
+    def test_rejects_raised_step_bp(self, workdir, monkeypatch, fake_git, capsys):
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, step_bp=5000)
+        assert self._guard(workdir, head) == 1
+        assert "step_bp 5000 > 基准 50" in capsys.readouterr().err
+
+    def test_rejects_raised_noise_margin_against_v1_base(self, workdir, monkeypatch, fake_git):
+        """v1 基准无余量字段（回落默认 20）：抬高到 500 同样属放宽。"""
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _floors_doc({}))
+        assert self._guard(workdir, _watermark_doc({}, noise_margin_bp=500)) == 1
+
+    def test_rejects_param_relaxation_hidden_by_deleted_keys(self, workdir, monkeypatch, fake_git, capsys):
+        """删键即回落默认值（20/50）：基准已收紧时删键仍属放宽。"""
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _watermark_doc({}, noise_margin_bp=10, step_bp=25))
+        head = _watermark_doc({})
+        del head["noise_margin_bp"]
+        del head["step_bp"]
+        assert self._guard(workdir, head) == 1
+        err = capsys.readouterr().err
+        assert "noise_margin_bp" in err and "step_bp" in err
+
+    def test_accepts_tightened_governance_params(self, workdir, monkeypatch, fake_git):
+        """收紧方向（余量 10bp / 分档 25bp）不得误伤。"""
+        _patch_head_config(monkeypatch)
+        _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        head = _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, noise_margin_bp=10, step_bp=25)
+        assert self._guard(workdir, head) == 0
+
     def test_requires_fresh_tree_sha_on_raise(self, workdir, monkeypatch, fake_git, capsys):
         _patch_head_config(monkeypatch)
         _seed_rev(fake_git, "BASE", _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}}))

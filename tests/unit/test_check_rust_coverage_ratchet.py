@@ -909,6 +909,96 @@ def test_guard_still_blocks_changed_baseline_below_tip(
     assert _guard(workdir, "--base", "BASE", "--main-tip", "TIP") == 1
 
 
+# ---- 逐文件治理参数（file_step_bp / file_cap_bp / new_file_min_bp）：不可豁免且只紧不松 ----
+
+
+def test_guard_rejects_zero_file_step_bp(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    """``file_step_bp=0`` 是量化公式的除数：必须 exit 2，而不是 --guard 绿灯后 --write 崩溃。"""
+    _seed_rev(fake_git, "BASE", _v2({}))
+    _write_baseline(workdir, _v2({}, file_step_bp=0))
+    assert _guard(workdir, "--base", "BASE") == 2
+
+
+def test_write_fails_closed_on_zero_file_step_bp(workdir: SimpleNamespace) -> None:
+    """写回侧同样在 schema 层拦截 0 分档（fail-closed exit 2，不做除零崩溃）。"""
+    _write_baseline(workdir, _v2({}, file_step_bp=0, last_observed=_last_observed(84, 100)))
+    _write_lcov(workdir, [(index, 1 if index <= 90 else 0) for index in range(1, 101)])
+    assert _write(workdir) == 2
+
+
+def test_guard_rejects_lowered_new_file_min(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    """把新增 ``.rs`` 准入门槛改成 0 等于废除准入，必须硬阻断（无 lower 通道）。"""
+    _seed_rev(fake_git, "BASE", _v2({}, new_file_min_bp=8000))
+    _write_baseline(workdir, _v2({}, new_file_min_bp=0))
+    assert _guard(workdir, "--base", "BASE") == 1
+
+
+def test_guard_rejects_lowered_file_cap(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """压低逐文件封顶即封死抬升空间。"""
+    _seed_rev(fake_git, "BASE", _v2({}, file_cap_bp=9000))
+    _write_baseline(workdir, _v2({}, file_cap_bp=7501))
+    assert _guard(workdir, "--base", "BASE") == 1
+    assert "file_cap_bp 7501 < 9000" in capsys.readouterr().err
+
+
+def test_guard_rejects_raised_file_step(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    """把分档调到 10000bp 让量化永远停在原档，逐文件棘轮永久停滞。"""
+    _seed_rev(fake_git, "BASE", _v2({}, file_step_bp=50))
+    _write_baseline(workdir, _v2({}, file_step_bp=10000))
+    assert _guard(workdir, "--base", "BASE") == 1
+
+
+def test_guard_reports_combined_param_relaxation(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """多个参数同时放宽不得互相掩盖：逐项独立比对，全部列出。"""
+    _seed_rev(fake_git, "BASE", _v2({}, file_cap_bp=9000, new_file_min_bp=8000))
+    _write_baseline(workdir, _v2({}, file_cap_bp=8000, new_file_min_bp=0))
+    assert _guard(workdir, "--base", "BASE") == 1
+    err = capsys.readouterr().err
+    assert "file_cap_bp" in err and "new_file_min_bp" in err
+
+
+def test_guard_rejects_param_relaxation_hidden_by_deleted_key(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace
+) -> None:
+    """删键即回落默认值：基准已收紧到 25bp 时删键（默认 50）仍属放宽。"""
+    _seed_rev(fake_git, "BASE", _v2({}, file_step_bp=25))
+    _write_baseline(workdir, _v2({}))
+    assert _guard(workdir, "--base", "BASE") == 1
+
+
+def test_guard_rejects_schema_downgrade_bypass(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """把 schema_version 改回 1 会让逐文件参数既不校验也不比对：降级本身必须阻断。"""
+    _seed_rev(fake_git, "BASE", _v2({}, file_cap_bp=9000))
+    head = _v2({}, file_cap_bp=7501)
+    head["schema_version"] = 1
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE") == 1
+    err = capsys.readouterr().err
+    assert "降级" in err
+    assert "file_cap_bp" not in err
+
+
+def test_guard_accepts_tightened_governance_params(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    """收紧方向（分档变小、封顶与准入门槛抬高）不得误伤。"""
+    _seed_rev(fake_git, "BASE", _v2({}))
+    head = _v2({}, file_step_bp=25, file_cap_bp=9500, new_file_min_bp=8500)
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE") == 0
+
+
+def test_guard_skips_param_comparison_against_v1_base(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    """v1 基准没有这些字段：v1 → v2 升级 PR 不得被误判成放宽参数。"""
+    _seed_rev(fake_git, "BASE", _baseline())
+    _write_baseline(workdir, _v2({}))
+    assert _guard(workdir, "--base", "BASE") == 0
+
+
 def test_write_creates_file_entries_and_upgrades_v1(workdir: SimpleNamespace) -> None:
     _write_baseline(workdir, _baseline(last_observed=_last_observed(78, 100)))
     _write_lcov(workdir, [(index, 1 if index <= 84 else 0) for index in range(1, 101)], file_name="src/lib.rs")
