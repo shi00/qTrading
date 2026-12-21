@@ -760,6 +760,37 @@ def test_guard_requires_fresh_tree_sha_when_files_raised(
     assert _guard(workdir, "--base", "BASE", "--main-tip", "BASE") == 0
 
 
+def test_guard_skips_tip_comparison_when_baseline_unchanged(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace
+) -> None:
+    """滞后分支（未改基线）不得因主干水位上涨而误红。
+
+    未改基线的 PR 合并后保留 main 版本，不可能把水位改低；若无条件对比 tip，
+    任何滞后于主干的 PR 都会在 main 抬档后假红。
+    """
+    base = _v2({"src/lib.rs": {"bp": 9000, "missing": 2}})
+    _seed_rev(fake_git, "BASE", base)
+    _seed_rev(fake_git, "TIP", _v2({"src/lib.rs": {"bp": 9100, "missing": 2}}))
+    _write_baseline(workdir, base)
+    assert _guard(workdir, "--base", "BASE", "--main-tip", "TIP") == 0
+
+
+def test_guard_still_blocks_changed_baseline_below_tip(
+    workdir: SimpleNamespace, fake_git: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """确实改动基线的 PR 仍须与主干 tip 对比（防止把主干水位改低）。"""
+    _seed_rev(fake_git, "BASE", _v2({"src/lib.rs": {"bp": 9000, "missing": 2}}))
+    _seed_rev(fake_git, "TIP", _v2({"src/lib.rs": {"bp": 9150, "missing": 2}}))
+    monkeypatch.setattr(ratchet, "_compute_source_tree_sha", lambda rev: TREE_SHA)
+    head = _v2(
+        {"src/lib.rs": {"bp": 9100, "missing": 2}},
+        history=[{"kind": "files_update", "files_total": 1, "at": "t"}],
+    )
+    head["source_tree_sha"] = TREE_SHA
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE", "--main-tip", "TIP") == 1
+
+
 def test_write_creates_file_entries_and_upgrades_v1(workdir: SimpleNamespace) -> None:
     _write_baseline(workdir, _baseline(last_observed=_last_observed(78, 100)))
     _write_lcov(workdir, [(index, 1 if index <= 84 else 0) for index in range(1, 101)], file_name="src/lib.rs")

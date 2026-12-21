@@ -847,7 +847,10 @@ def run_guard(args: argparse.Namespace) -> int:
                 print("::error::Rust 覆盖率基线抬升的源码树新鲜度校验失败：" + "；".join(problems), file=sys.stderr)
                 return 1
         tip_data = _load_reference(main_tip)
-        if tip_data is not None:
+        # 仅在 PR 确实改动基线（head != base）时对比 tip：未改基线的 PR 合并后保留 main 版本，
+        # 不可能把水位改低，无条件对比只会让滞后于主干的 PR 在 main 水位上涨后误红。
+        baseline_changed = effective_bp(head) != effective_bp(base_data) or files != base_files
+        if tip_data is not None and baseline_changed:
             tip_files = baseline_files(tip_data)
             if tip_files:
                 tip_renames = _load_rename_map(main_tip)

@@ -3,8 +3,9 @@
 守护目标：
 - workflow 内**不再出现**任何 ``--fail-under-lines <数字>`` 硬编码；阈值单源于根目录
   ``rust-coverage-baseline.json``，由 ``check_rust_coverage_ratchet.py --check`` 判定；
-- ``lint-test``（Linux 腿）真实执行 ``--check``，PR 事件另执行 ``--guard --base origin/main``
-  且 checkout 为全量历史（守卫需要读 origin/main 的基线）；
+- ``lint-test``（Linux 腿）真实执行 ``--check``，PR 事件另执行
+  ``--guard --base "$(git merge-base origin/main HEAD)"``（基准必须是本分支 merge-base，
+  直接用 ``origin/main`` 会把「分支尚未同步主干」误判为降档）且 checkout 为全量历史；
 - ``update-rust-coverage-ratchet`` job 存在且 main-only、``needs: lint-test``、写权限收敛、
   ``PAT_FOR_CI`` 缺失即 fail-closed、下载 lcov 工件、``--write`` 回写、bot PR 的 ``add-paths``
   仅基线文件；
@@ -47,6 +48,8 @@ DOWNLOAD_STEP = "Download coverage lcov"
 CREATE_PR_STEP = "Create PR for rust coverage ratchet baseline"
 
 _HARDCODED_THRESHOLD_RE = re.compile(r"--fail-under-lines\s+\d+")
+# `--base origin/main`（漂移的主干 tip）反模式；`--base "$(git merge-base origin/main HEAD)"` 不匹配。
+_BARE_TIP_BASE_RE = re.compile(r"--base\s+origin/main")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
 
 
@@ -110,10 +113,16 @@ def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
         if GUARD_STEP in names:
             step = _step(workflow, LINT_JOB, GUARD_STEP)
             run = step.get("run", "")
-            if "check_rust_coverage_ratchet.py --guard" not in run or "--base origin/main" not in run:
-                problems.append("--guard 步骤未对比 origin/main")
+            if "check_rust_coverage_ratchet.py --guard" not in run:
+                problems.append("--guard 步骤未调用棘轮脚本")
+            # 基准必须是本分支 merge-base：用漂移的 origin/main 当 --base 会把「分支尚未同步
+            # 主干」误判为「本 PR 降档」，使任何滞后于主干的 PR（尤其自动棘轮 PR）假红。
+            if _BARE_TIP_BASE_RE.search(run):
+                problems.append("--guard 不得把 origin/main 直接当 --base（须用 merge-base，否则滞后 PR 假红）")
+            if "git merge-base origin/main HEAD" not in run:
+                problems.append("--guard 的 --base 必须取自 git merge-base origin/main HEAD")
             if "origin main" not in run:
-                problems.append("--guard 步骤缺少 git fetch origin main（浅克隆下无基線）")
+                problems.append("--guard 步骤缺少 git fetch origin main（浅克隆下无基线）")
             if "pull_request" not in str(step.get("if", "")):
                 problems.append("--guard 必须在 pull_request 事件执行")
         if UPLOAD_STEP in names:
@@ -249,6 +258,14 @@ def test_violations_detects_missing_guard_step(workflow: dict[str, Any], workflo
     broken = _mutated(workflow)
     broken["jobs"][LINT_JOB]["steps"] = [step for step in _steps(broken, LINT_JOB) if step.get("name") != GUARD_STEP]
     assert any(GUARD_STEP in item for item in _wiring_violations(broken, workflow_text))
+
+
+def test_violations_detects_bare_tip_as_guard_base(workflow: dict[str, Any], workflow_text: str) -> None:
+    """把 `--base` 换回漂移的 origin/main，即恢复「滞后 PR 假红」缺陷，必须被拦。"""
+    broken = _mutated(workflow)
+    step = _step(broken, LINT_JOB, GUARD_STEP)
+    step["run"] = step["run"].replace('--base "$(git merge-base origin/main HEAD)"', "--base origin/main")
+    assert any("merge-base" in item for item in _wiring_violations(broken, workflow_text))
 
 
 def test_violations_detects_non_main_only_ratchet_job(workflow: dict[str, Any], workflow_text: str) -> None:

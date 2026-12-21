@@ -48,6 +48,7 @@ GATE_JOB = "ci-coverage"
 GATE_COMBINE_STEP = "Combine coverage and generate reports"
 GATE_RATCHET_STEP = "Check coverage ratchet"
 GATE_PER_FILE_STEP = "Check Per-File Coverage >= 80%"
+GATE_FLOORS_STEP = "Guard per-file coverage floors (D37 单调水位)"
 GATE_DOWNSTREAM_STEPS = (
     GATE_RATCHET_STEP,
     GATE_PER_FILE_STEP,
@@ -411,6 +412,55 @@ def _assert_ratchet_step_contract(workflow: dict[str, Any]) -> None:
     )
 
 
+def _assert_gate_floors_guard_contract(workflow: dict[str, Any]) -> None:
+    """``ci-coverage`` 的逐文件水位 guard 必须与常驻守卫同口径（merge-base + 基准分支 tip）。
+
+    用漂移的主干 tip 当 ``--base`` 会把「分支尚未同步主干」读成「本 PR 放宽」：main 回收
+    过渡条目变成「新增条目」、main 抬高水位变成「水位下降」，于是任何滞后于主干的 PR 都会
+    假红——固定分支的自动棘轮 PR 每次都会撞上（基线文件本身不受 PR 保护）。
+    """
+    step = _step(_steps(workflow, GATE_JOB), GATE_FLOORS_STEP)
+    run = step.get("run")
+    assert isinstance(run, str)
+    assert step.get("continue-on-error") is None, "逐文件水位 guard 不得软失败"
+    assert step["env"]["RAW_BASE_REF"] == ("${{ github.base_ref || github.event.merge_group.base_ref || 'main' }}"), (
+        "guard 必须按 PR / merge_group 的 base ref 解析基准分支（base 非 main 时也要正确）"
+    )
+    guard_lines = [line for line in run.splitlines() if "scripts/check_per_file_coverage.py --guard" in line]
+    assert len(guard_lines) == 3, f"三个事件分支各须一条 --guard 命令，实际: {guard_lines}"
+    assert "--base origin/" not in run, (
+        "不得以漂移的主干 tip 作 --base：分支未同步主干会被误判为本 PR 放宽，滞后自动 PR 必红"
+    )
+    pr_lines = [line for line in guard_lines if "--main-tip" in line]
+    assert len(pr_lines) == 1, f"PR / merge_group 分支必须带 --main-tip，实际: {guard_lines}"
+    pr_line = pr_lines[0]
+    # 基准必须来自本 job 前序 `Compute RATCHET_GIT_BASE`（PR/merge_group = merge-base），
+    # 单一来源且缺失即 fail-closed；不得在本 step 内重复计算。
+    assert 'BASE="${RATCHET_GIT_BASE:?' in run, "PR / merge_group 必须以 RATCHET_GIT_BASE 为 base（缺失即 fail-closed）"
+    assert '--base "$BASE" --main-tip "origin/$BASE_REF"' in pr_line, (
+        f"PR / merge_group 必须用 merge-base 作 --base 且带 --main-tip，实际: {pr_line!r}"
+    )
+    assert "git merge-base" not in run, "同一 job 已在前序算好 RATCHET_GIT_BASE，不得在本 step 重复计算 merge-base"
+    assert 'git fetch --no-tags origin "$BASE_REF"' in run, "远端 ref 缺失须 fail-closed，不得静默 bootstrap"
+    assert '--base "${RATCHET_GIT_BASE:-$ZERO_SHA}"' in run, "push main 必须以事件前提交为基准（新分支回落全 0 SHA）"
+
+
+def _assert_gate_floors_guard_matches_guard_job(workflow: dict[str, Any]) -> None:
+    """同一条 guard 在两处实现必须同口径：都用 merge-base 作 base、都用基准分支 tip 作 main-tip。
+
+    只改一处即可漂移（本次事故的成因），因此把「两处命令形态一致」固化为契约。
+    """
+    gate_run = _step(_steps(workflow, GATE_JOB), GATE_FLOORS_STEP)["run"]
+    guard_run = _step(_steps(workflow, GUARD_JOB), GUARD_STEP)["run"]
+    for label, run in (("ci-coverage", gate_run), ("coverage-ratchet-guard", guard_run)):
+        assert "--base origin/" not in run, f"{label} 不得把主干 tip 当 --base"
+        per_file_lines = [line for line in run.splitlines() if "check_per_file_coverage.py --guard" in line]
+        assert per_file_lines, f"{label} 缺少 check_per_file_coverage.py --guard"
+        assert any('--main-tip "origin/$BASE_REF"' in line for line in per_file_lines), (
+            f"{label} 的逐文件 guard 必须带 --main-tip（PR / merge_group 分支）"
+        )
+
+
 def _assert_guard_job_contract(workflow: dict[str, Any]) -> None:
     """常驻守卫 job：不受 Changes 分类影响、只读权限、完整历史、按事件选基准。"""
     assert GUARD_JOB not in COLLECTORS, "守卫不是覆盖率采集 job"
@@ -541,6 +591,45 @@ def _assert_update_job_contract(workflow: dict[str, Any]) -> None:
         "tests/weak_assertion_baseline.json,tests/i18n_dead_keys_baseline.json"
     ), "测试基线 writer 必须限定只提交 2 份测试侧基线"
 
+    # 陈旧 bot PR 必须自动退役：固定分支的增量一旦被 main 吸收（本次重算无差异），
+    # 该 PR 会长期停在红灯且不再自动关闭，只能人工处理。
+    retire = _step(job["steps"], "Retire superseded auto ratchet PRs")
+    assert retire.get("if") == "steps.update_root.outputs.fresh == 'true'", (
+        "仅在写回工件新鲜（可判定「主干是否已覆盖该分支」）时才允许退役"
+    )
+    retire_run = retire["run"]
+    assert retire["env"]["GH_TOKEN"] == "${{ github.token }}", (
+        "关闭 PR / 删分支只需仓库内写权限，必须用最小权限的 github.token（PAT 仅 create-pull-request 触发 CI 才需要）"
+    )
+    assert retire["env"]["ROOT_PR"] == "${{ steps.update_root.outputs.should_root_pr }}"
+    assert retire["env"]["TESTS_PR"] == "${{ steps.update_tests.outputs.should_tests_pr }}", (
+        "两条固定分支的差异标记必须分别来自各自的写回步骤"
+    )
+    for needle in ("gh pr close", "--delete-branch", '"chore/coverage-ratchet"', '"chore/test-baselines-shrink"'):
+        assert needle in retire_run, f"退役 step 缺少 {needle!r}"
+    # 缺省必须是「不退役」：删分支不可逆，输出缺失（未知）不得被当作「有差异」。
+    for guard in ("${ROOT_PR:-true}", "${TESTS_PR:-true}"):
+        assert guard in retire_run, f"退役必须用 {guard}（缺省不退役，避免未知态被当成可删）"
+    # 判据必须是「主干已覆盖该分支」（以 origin/<branch> 为基准跑同一套 guard），
+    # 而不是「本次重算无差异」——后者会在测量回落时误删已挣得的抬升。
+    for guard_cmd in (
+        'check_coverage_ratchet.py --guard --base "origin/$branch"',
+        'check_per_file_coverage.py --guard --base "origin/$branch"',
+        "scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json",
+        'ratchet_common.py --i18n-guard --base "origin/$branch"',
+    ):
+        assert guard_cmd in retire_run, f"退役判据缺少 {guard_cmd!r}"
+    assert "covered_by_main" in retire_run, "退役必须以 guard 结果作为「已被主干覆盖」判据"
+    assert 'if ! covered_by_main "$branch"; then' in retire_run, (
+        "退役放行条件必须是 covered_by_main 的 guard 结果，不得被短路成无条件关闭"
+    )
+    assert '|| echo "::warning::' in retire_run, "退役失败只许 warning（housekeeping 不得让写回 run 转红）"
+    # 只允许退役两条固定分支：多写目标分支即可能误关他人 PR。
+    assert retire_run.count('retire "chore/') == 2, "退役目标必须恰为两条固定分支"
+    assert _step_index(job["steps"], "Create PR for test baselines shrink") < _step_index(
+        job["steps"], "Retire superseded auto ratchet PRs"
+    ), "退役必须在两条建 PR 之后（先建后判）"
+
 
 def _assert_update_job_step_order(workflow: dict[str, Any]) -> None:
     """写回必须「更新根目录基线 → 根目录 PR → 重置工作区收缩测试基线 → 测试基线 PR」。
@@ -617,6 +706,14 @@ def _assert_update_commands_are_parseable(workflow: dict[str, Any]) -> None:
 
 def test_gate_runs_ratchet_after_combine(workflow: dict[str, Any]) -> None:
     _assert_ratchet_step_contract(workflow)
+
+
+def test_gate_per_file_floors_guard_uses_merge_base(workflow: dict[str, Any]) -> None:
+    _assert_gate_floors_guard_contract(workflow)
+
+
+def test_gate_and_guard_job_share_floors_base_semantics(workflow: dict[str, Any]) -> None:
+    _assert_gate_floors_guard_matches_guard_job(workflow)
 
 
 def test_ratchet_guard_job_is_always_on(workflow: dict[str, Any]) -> None:
@@ -778,3 +875,42 @@ def test_mutation_shrink_before_root_pr_is_detected(workflow: dict[str, Any]) ->
     steps.insert(root_pr_index, shrink)
     with pytest.raises(AssertionError, match="顺序|清空"):
         _assert_update_job_step_order(mutated)
+
+
+def test_mutation_gate_floors_guard_tip_as_base_is_detected(workflow: dict[str, Any]) -> None:
+    """把 `--base` 换回漂移的主干 tip，即恢复「滞后自动 PR 假红」缺陷，必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][GATE_JOB]["steps"], GATE_FLOORS_STEP)
+    step["run"] = step["run"].replace('--base "$BASE" --main-tip "origin/$BASE_REF"', "--base origin/main")
+    with pytest.raises(AssertionError, match="漂移的主干 tip"):
+        _assert_gate_floors_guard_contract(mutated)
+
+
+def test_mutation_gate_floors_guard_base_recomputed_is_detected(workflow: dict[str, Any]) -> None:
+    """在 step 内重复计算 merge-base（绕过 RATCHET_GIT_BASE）会让两处基准口径重新漂移，必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][GATE_JOB]["steps"], GATE_FLOORS_STEP)
+    step["run"] = step["run"].replace(
+        'BASE="${RATCHET_GIT_BASE:?RATCHET_GIT_BASE 未由 Compute RATCHET_GIT_BASE 注入}"',
+        'BASE="$(git merge-base "origin/$BASE_REF" HEAD)"',
+    )
+    with pytest.raises(AssertionError, match="RATCHET_GIT_BASE"):
+        _assert_gate_floors_guard_contract(mutated)
+
+
+def test_mutation_superseded_pr_retire_removed_is_detected(workflow: dict[str, Any]) -> None:
+    """删掉退役 step 即回到「陈旧 bot PR 持续红、只能人工关闭」，必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    steps = mutated["jobs"][UPDATE_JOB]["steps"]
+    steps[:] = [step for step in steps if step.get("name") != "Retire superseded auto ratchet PRs"]
+    with pytest.raises(AssertionError, match="Retire superseded auto ratchet PRs"):
+        _assert_update_job_contract(mutated)
+
+
+def test_mutation_retire_without_dominance_check_is_detected(workflow: dict[str, Any]) -> None:
+    """退役不再以 guard 判定「主干已覆盖」，就会误删仍领先主干的抬升 PR，必须被拦。"""
+    mutated = copy.deepcopy(workflow)
+    step = _step(mutated["jobs"][UPDATE_JOB]["steps"], "Retire superseded auto ratchet PRs")
+    step["run"] = step["run"].replace('if ! covered_by_main "$branch"; then', "if false; then")
+    with pytest.raises(AssertionError, match="covered_by_main"):
+        _assert_update_job_contract(mutated)
