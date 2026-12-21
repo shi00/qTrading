@@ -271,7 +271,31 @@ python main.py
 | `data/` DAO/模型 | ruff + pyright + `tests/unit/` + `tests/integration/`（需 DB）+ 若涉 schema 则 `alembic check` |
 | `strategies/` | ruff + pyright + `tests/unit/` 对应策略用例 |
 | 依赖变更 | 编辑 `pyproject.toml` → pre-commit 自动同步 `requirements*.txt`（依赖审计由 CI Security Audit 步骤执行） |
-| 质量基线（`coverage-*.json` / `rust-coverage-baseline.json` / `redlines-baseline.json` / `suppressions-baseline.json` / `complexity-baseline.json` / `tests/*_baseline.json`） | `python scripts/check_*_ratchet.py --guard ...` 或 `check_redlines.py --guard` / `--kind suppression --check` / `ratchet_common.py --i18n-check`；同时运行对应单测（`tests/unit/test_*ratchet*.py` / `test_redline_checks.py` / `test_i18n_keys_completeness.py` / `test_coverage_report_workflow.py` / `test_ci_meta_contract.py`）。**基线只允许收缩**：扩增须 `--allow-growth --reason` 并在 PR 中说明，经 CODEOWNERS 审批；自动写回由 CI 双 PR 完成，勿手改阈值 |
+| 质量基线（8 份：`coverage-baseline.json` / `coverage-file-floors.json` / `rust-coverage-baseline.json` / `redlines-baseline.json` / `suppressions-baseline.json` / `complexity-baseline.json` / `tests/weak_assertion_baseline.json` / `tests/i18n_dead_keys_baseline.json`） | 逐基线列出脚本、命令与单测，见本节下方 8 行清单（**不使用 shell `*` 通配**：Windows PowerShell/cmd 不展开通配，清单内命令可直接复制执行）；三类扩增/下调通道互不通用，见本节末段 |
+
+**质量基线最小验证命令**（8 份基线逐条列出；`--base` 取本分支 merge-base——先运行 `git merge-base origin/main HEAD` 取其 SHA 填入 `<merge-base-SHA>`，勿直接传 `origin/main`，否则「本地分支尚未同步主干」会被误判为放宽基线）
+
+| 基线 | 门禁命令 | 对应单测 |
+|------|----------|----------|
+| `coverage-baseline.json`（整体覆盖率） | `python scripts/check_coverage_ratchet.py --guard --base <merge-base-SHA>` | `tests/unit/test_check_coverage_ratchet.py` |
+| `coverage-file-floors.json`（逐文件双段水位） | `python scripts/check_per_file_coverage.py --guard --base <merge-base-SHA>`；单文件快检 `python scripts/check_per_file_coverage.py --files <PATH...>` | `tests/unit/test_check_per_file_coverage.py`、`tests/unit/test_coverage_file_floors_guard.py` |
+| `rust-coverage-baseline.json`（Rust 逐 `.rs` 文件行覆盖率） | `python scripts/check_rust_coverage_ratchet.py --guard --base <merge-base-SHA>` | `tests/unit/test_check_rust_coverage_ratchet.py` |
+| `redlines-baseline.json`（R20/R21/R24/R4_sql 存量指纹） | `python scripts/check_redlines.py --guard --base <merge-base-SHA>` | `tests/unit/test_redline_checks.py` |
+| `suppressions-baseline.json`（高危压制，硬锁 0 新增） | `python scripts/check_redlines.py --kind suppression --guard --base <merge-base-SHA>`；实测另起一条命令 `python scripts/check_redlines.py --kind suppression --check`（两模式互斥，不可合并） | `tests/unit/test_redline_checks.py` |
+| `complexity-baseline.json`（圈复杂度 `C901 > 15`） | `python scripts/check_redlines.py --kind complexity --advisory --guard --base <merge-base-SHA>`；实测 `python scripts/check_redlines.py --kind complexity --advisory --check`（依赖锁定版 ruff，见 `requirements-dev.txt`） | `tests/unit/test_redline_checks.py` |
+| `tests/weak_assertion_baseline.json`（弱断言） | `python scripts/scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json`（此处 `--base` 指基线文件路径，非 git 基准）；实测 `python scripts/scan_weak_assertions.py --path tests/ --base tests/weak_assertion_baseline.json` | `tests/unit/test_scan_weak_assertions.py`、`tests/unit/test_weak_assertion_ratchet.py`、`tests/unit/test_check_staged_weak_assertions.py` |
+| `tests/i18n_dead_keys_baseline.json`（i18n 死键） | `python scripts/ratchet_common.py --i18n-guard`；实测 `python scripts/ratchet_common.py --i18n-check` | `tests/unit/test_ratchet_common.py`、`tests/unit/test_i18n_keys_completeness.py` |
+
+改动守卫命令或 job 图时，另需运行接线契约：`python scripts/check_ci_meta_contract.py` + `tests/unit/test_ci_meta_contract.py` + `tests/unit/test_coverage_report_workflow.py`。
+
+**三类扩增/下调通道（互不通用，勿写成单一开关）**：
+
+- **覆盖率类**（`coverage-baseline.json` / `coverage-file-floors.json` / `rust-coverage-baseline.json`）：只能抬升；下调唯一合法方式是新增 `history` 的 `kind: lower` 条目（`reason` / `approved_by` 必填，`from_bp` / `to_bp` 须与基准、新版本区间一致）。
+- **弱断言**（`tests/weak_assertion_baseline.json`）：扩增须 `--update-baseline` 并同时给出 `--growth-audit-reason` / `--growth-audit-approved-by` / `--growth-audit-pr`（一次性授权留痕），否则只允许收缩。
+- **红线存量 / 高危压制 / 圈复杂度**（`redlines-baseline.json` / `suppressions-baseline.json` / `complexity-baseline.json`）：扩增须 `--write-baseline`（`--kind` 独立基线用 `--write`）配 `--allow-growth --reason "<理由>"`，并经 CODEOWNERS 审批；无此组合时只允许 `--prune-baseline` 收缩。
+- **i18n 死键**（`tests/i18n_dead_keys_baseline.json`）：只有收缩通道（`--i18n-shrink`），无扩增入口。
+
+写回统一由 CI 自动完成：Python 两份覆盖率基线与 5 份静态基线由 `coverage-ratchet-update` 的自动 PR 完成（根目录 5 份 + `tests/` 2 份双 PR），Rust 逐文件水位由 `sidecar.yml` 写回；勿手改阈值或水位，动态水位以基线 JSON 为正本，本文不复制具体数值。
 
 ## 代码风格基础
 

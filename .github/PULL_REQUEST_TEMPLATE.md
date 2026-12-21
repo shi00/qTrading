@@ -31,11 +31,11 @@ Relates to #XXX
 禁止将不适用或未执行项勾选为通过；CI 实际触发条件以 .github/workflows/ci_cd.yml 为准。-->
 ### 自动化测试
 - [ ] 单元测试：新增/更新用例，覆盖率达标（整体 ≥ 85%、单文件 ≥ 80%、diff ≥ 80% 由 CI 强制）
-- [ ] 逐文件质量棘轮（ADR-0023）：未下调 `coverage-baseline.json` / `coverage-file-floors.json` 水位；`floors` 无新增条目；文件重命名/删除已同 PR 原子清理旧条目（仅改基线数据的 PR 由常驻 `Coverage Ratchet Guard` 校验）；本地可用 `python scripts/check_per_file_coverage.py --files <PATH...>` 快检
+- [ ] 逐文件质量棘轮（ADR-0023）：未下调 8 份质量基线水位——`coverage-baseline.json` / `coverage-file-floors.json` / `rust-coverage-baseline.json` / `redlines-baseline.json` / `suppressions-baseline.json` / `complexity-baseline.json` / `tests/weak_assertion_baseline.json` / `tests/i18n_dead_keys_baseline.json`；无新增压制（文件级 `# ruff: noqa`、行尾 `# noqa`、`per-file-ignores`、`ignore_imports`、`tests/` 中无理由 `# type: ignore[code]`）；`floors` 无新增条目；文件重命名/删除已同 PR 原子清理旧条目；扩增/下调未混用通道（覆盖率 `history[].kind=lower`、弱断言 `growth_audit`、红线/压制/复杂度 `--allow-growth --reason`，逐基线命令见 CONTRIBUTING.md「变更类型 → 最小验证子集」）；仅改基线数据的 PR 由常驻 `Coverage Ratchet Guard` 校验，本地可用 `python scripts/check_per_file_coverage.py --files <PATH...>` 快检
 - [ ] 集成测试：DAO/Service层链路验证
 - [ ] E2E（`tests/e2e/`，Flet + pytest；本地可用 `run_e2e_local.py`）：UI流程验证，无超时/断言失败
 - [ ] 静态检查：ruff + pyright 无报错
-- [ ] CI 流水线（`CI Gate` 与 `Docs Consistency Check` 是 main 的 required check，PR 必须两者通过：`Changes` / `lint-fast` / `lint-fast-313` 恒需通过；代码类变更（`changes` 分类 `code=true`）还需 `ci-checks` / `ci-checks-windows` / `e2e-tests-windows` / `embedded-tests` 全部通过，`installer-smoke` 仅 installer.iss 或 scripts/*installer* 变更时执行 ISCC，`requirements-drift` 随之运行；非代码类 PR 只跑 `Changes` + `lint-fast` + `lint-fast-313`，重型 job 按分类跳过；build-windows 仅在 tag 推送（`v*.*.*`）或手动触发时运行，PR 阶段不存在 build job；仅 `.pre-commit-config.yaml` 变更的 PR 属非代码类，主 CI 不跑重型 job，另由 `precommit-config-ci.yml` 的 `precommit-config-smoke` 执行 `pre-commit validate-config` + `pre-commit run --all-files`）
+- [ ] CI 流水线（`CI Gate` 与 `Docs Consistency Check` 是 main 的 required check，PR 必须两者通过：`Changes` / `lint-fast` / `lint-fast-313` / `Coverage Ratchet Guard` 恒需通过；代码类变更（`changes` 分类 `code=true`）还需 `ci-checks` / `ci-checks-windows` / `e2e-tests-windows` / `embedded-tests` 全部通过，`installer-smoke` 仅 installer.iss 或 scripts/*installer* 变更时执行 ISCC，`requirements-drift` 随之运行；非代码类 PR 仍须通过 `Changes` + `lint-fast` + `lint-fast-313` + `Coverage Ratchet Guard`（该 job 不受分类跳过，兜底全部质量基线），重型 job 按分类跳过；build-windows 仅在 tag 推送（`v*.*.*`）或手动触发时运行，PR 阶段不存在 build job；仅 `.pre-commit-config.yaml` 变更的 PR 属非代码类，主 CI 不跑重型 job，另由 `precommit-config-ci.yml` 的 `precommit-config-smoke` 执行 `pre-commit validate-config` + `pre-commit run --all-files`）
 
 ### 手动验证
 <!-- 下列各项同样按三态规则填写：与本 PR 变更范围无关的项标「N/A：<原因>」，不删行，便于评审逐条核对 -->
@@ -45,7 +45,7 @@ Relates to #XXX
 - [ ] UI 变更附前后截图/GIF（无 UI 变更写「N/A：<原因>」）
 
 <!-- 四类填写实例（勾选组合与 .github/workflows/ci_cd.yml 实际 job 触发条件一致）：
-① 纯文档 PR（仅 docs/**、*.md 等 Markdown 类路径 → `Changes` 分类 `code=false`：主 CI 只跑 `Changes` + `lint-fast` + `lint-fast-313`，`ci-checks` / Windows / E2E / embedded 等重型 job 跳过；`CI Gate` 与 `Docs Consistency Check` 仍运行且须通过）：
+① 纯文档 PR（仅 docs/**、*.md 等 Markdown 类路径 → `Changes` 分类 `code=false`：主 CI 只跑 `Changes` + `lint-fast` + `lint-fast-313` + `Coverage Ratchet Guard`，`ci-checks` / Windows / E2E / embedded 等重型 job 跳过；`CI Gate` 与 `Docs Consistency Check` 仍运行且须通过）：
    单元测试 N/A（无 Python 变更；最小子集为 scripts/check_docs_consistency.py + tests/unit/test_docs_consistency.py，本地运行且由 Docs Consistency Check 在 CI 执行）
    集成测试 / E2E N/A（重型 job 按分类跳过；E2E 针对 UI 流程）· 静态检查 N/A（ruff/pyright 不覆盖 Markdown，但 lint-fast / lint-fast-313 仍会通过）
    手动验证各项 N/A；自检清单中 ruff/pyright 行写「N/A：纯文档改动按最小验证子集不要求」；pre-commit 行如实标注（纯文档改动至少应让 docs-consistency hook 通过）
