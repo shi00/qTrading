@@ -40,8 +40,8 @@
   true、过渡清单条目指向的文件必须存在（僵尸条目）、阈值/封顶/水位相对 ``--base``（默认
   ``origin/main``）不得回退（含「文件仍存在却删掉高水位条目」「改名后新键缺失」，两者都
   等于回落到分层硬底线）、``floors`` 不得新增、下调必须带新增 ``lower`` 审批条目；
-  ``--main-tip`` 下对「相对 base 抬升」强制校验 ``source_tree_sha == HEAD`` 源码树指纹
-  （防 Merge Queue 批处理中陈旧实测合入）；
+  ``--main-tip`` 下对「相对 base 前进」（水位抬升 / 新增高水位条目 / ``missing`` 收缩）强制校验
+  ``source_tree_sha == HEAD`` 源码树指纹（防 Merge Queue 批处理中陈旧实测合入）；
 - ``--write-floors``：按实测抬升/清理 ``floors`` 与 ``watermarks``，原子替换；必须提供
   ``--coverage-meta``（新鲜度核验），指纹失配时安全跳过。
 
@@ -1253,20 +1253,36 @@ def _watermark_violations(head: Floors, base: Floors, *, renames: Mapping[str, s
     return violations
 
 
-def _raised_beyond(head: Floors, base: Floors) -> bool:
-    """head 是否相对 base 抬升了任一水位（floors 或 watermarks）。"""
+def _raised_beyond(head: Floors, base: Floors, *, renames: Mapping[str, str] | None = None) -> bool:
+    """head 是否相对 base 前进了任一水位（``floors`` 或 ``watermarks``）。
+
+    前进形态四类：``floors`` 水位抬升、高水位 ``bp`` 抬升、高水位 ``missing`` 收缩、新增高水位
+    条目（新文件开始受高水位约束）。四者都只能由 ``--write-floors`` 按实测产生，故漏判任一形态
+    都会让陈旧写回工件借该形态绕过 ``--main-tip`` 的新鲜度硬校验。
+
+    ``git mv`` 改名后的新键不算新增条目：判定侧经 ``-M50%`` 映射继承旧水位，故按 ``renames``
+    排除「基准已建档路径」的改名目标（与 ``_watermark_violations`` 共用同一映射，避免两份逻辑
+    各自演化）；改名前后两键并存（继承中）时逐一比对，避免只按映射取键而漏掉真实抬升。基准未
+    建档的路径即使改名，其新键仍属「新文件进入高水位清单」，按新增条目处理。
+    """
     if any(head.floors.get(path, 0) > bp for path, bp in base.floors.items()):
         return True
-    return any(
-        (head_wm := head.watermarks.get(path)) is not None and head_wm.bp > base_wm.bp
-        for path, base_wm in base.watermarks.items()
-    )
+    renamed_to: set[str] = set()
+    for path, base_wm in base.watermarks.items():
+        new_path = (renames or {}).get(path)
+        if new_path:
+            renamed_to.add(new_path)
+        for key in (path, new_path) if new_path else (path,):
+            head_wm = head.watermarks.get(key)
+            if head_wm is not None and (head_wm.bp > base_wm.bp or head_wm.missing < base_wm.missing):
+                return True
+    return any(path not in base.watermarks and path not in renamed_to for path in head.watermarks)
 
 
 def _freshness_violations(head: Floors) -> list[str]:
-    """抬升水位的源码树新鲜度硬校验（Merge Queue 批处理安全）。"""
+    """水位前进（抬升 / 新增高水位条目 / ``missing`` 收缩）的源码树新鲜度硬校验（Merge Queue 批处理安全）。"""
     if not head.source_tree_sha:
-        return ["抬升水位缺少 source_tree_sha（必须由 --write-floors 按实测源码树写入）"]
+        return ["水位前进缺少 source_tree_sha（必须由 --write-floors 按实测源码树写入）"]
     current = _compute_source_tree_sha("HEAD")
     if head.source_tree_sha != current:
         return [
@@ -1345,7 +1361,7 @@ def run_guard(
         return 1
 
     if main_tip is not None:
-        if _raised_beyond(floors, base_floors):
+        if _raised_beyond(floors, base_floors, renames=base_renames):
             problems = _freshness_violations(floors)
             if problems:
                 _print_violations(problems)
