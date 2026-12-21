@@ -19,6 +19,7 @@
       "target": 700
     }
   ],
+  "baseline_commit": "582b2ab9db40a8a0c56e1027023fa87615147acf",
   "total": 1062,
   "entries": [
     {
@@ -7463,6 +7464,5 @@
       "approved_by": "架构维护者",
       "pr": "#2815"
     }
-  ],
-  "baseline_commit": "6298d93fed1bc13e5af6a8572618ed37f55089c6"
+  ]
 }
