@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -548,6 +550,61 @@ def _lcov_multi(sections: list[tuple[str, list[tuple[int, int]]]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+    )
+    assert result.returncode == 0, f"git {' '.join(args)} 失败: {result.stderr}"
+    return result.stdout.strip()
+
+
+@pytest.fixture()
+def rust_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    """真实临时 git 仓库：``git mv sidecars/qtrading-pg-sidecar/src/old.rs → src/new.rs``。
+
+    改名继承的键空间错位（``git diff`` 输出仓库根相对路径 vs 水位键的 sidecar 相对路径）
+    只有真实 ``git diff -M50%`` 才能端到端复现，伪造返回值会把缺陷一起蒙住。
+    """
+    if shutil.which("git") is None:  # pragma: no cover - 无 git 环境
+        pytest.skip("git 不可用，跳过真实改名继承用例")
+    repo = tmp_path / "repo"
+    src = repo / ratchet.SIDECAR_DIR / "src"
+    src.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text('[project]\nname = "demo"\n', encoding="utf-8")
+    (src / "old.rs").write_text("fn demo() {\n" + "    1;\n" * 20 + "}\n", encoding="utf-8")
+    (repo / BASELINE_NAME).write_text(json.dumps(_v2({"src/old.rs": {"bp": 9000, "missing": 2}})), encoding="utf-8")
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "ci@example.invalid")
+    _git(repo, "config", "user.name", "ci")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "mv", f"{ratchet.SIDECAR_DIR}/src/old.rs", f"{ratchet.SIDECAR_DIR}/src/new.rs")
+    _git(repo, "commit", "-m", "rename")
+    head = _git(repo, "rev-parse", "HEAD")
+    # 脚本的 git 读取与 ROOT（pyproject 指纹 / 源码树路径）都切到临时仓库。
+    monkeypatch.setattr(ratchet.ratchet_common, "ROOT", repo)
+    monkeypatch.setattr(ratchet, "ROOT", repo)
+    return SimpleNamespace(repo=repo, base=base, head=head)
+
+
+def _check(workdir: SimpleNamespace, *extra: str) -> int:
+    return ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline), *extra])
+
+
+def test_to_sidecar_renames_strips_repo_root_prefix() -> None:
+    """``-M50%`` 映射必须由仓库根相对路径转成 sidecar 相对键空间（护栏：分隔符 / 越界 / 非 .rs）。"""
+    sidecar = ratchet.SIDECAR_DIR
+    raw = {
+        f"{sidecar}/src/old.rs": f"{sidecar}/src/new.rs",
+        f"{sidecar}\\src\\win.rs": f"{sidecar}\\src\\win2.rs",
+        f"{sidecar}/src/drop.rs": f"{sidecar}/tests/helper.rs",
+        f"{sidecar}/docs/a.md": f"{sidecar}/docs/b.md",
+        "scripts/check_x.py": "scripts/check_y.py",
+    }
+    assert ratchet._to_sidecar_renames(raw) == {"src/old.rs": "src/new.rs", "src/win.rs": "src/win2.rs"}
+
+
 def test_sf_paths_normalize_to_sidecar_relative_keys(workdir: SimpleNamespace) -> None:
     """绝对路径 / 仓库根前缀 / 相对路径三种形态归一化到同一 src/*.rs 键。"""
     content = _lcov_multi(
@@ -635,22 +692,40 @@ def test_check_empty_files_key_keeps_admission_enforcement(workdir: SimpleNamesp
     assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
 
 
-def test_check_inherits_watermark_across_rename(workdir: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
-    """``RATCHET_GIT_BASE`` 的 -M50% 映射让改名文件继承旧路径水位（不二次判新）。"""
+def test_check_inherits_watermark_across_real_rename(
+    workdir: SimpleNamespace,
+    rust_repo: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """``RATCHET_GIT_BASE`` 的 -M50% 映射让改名文件继承旧路径水位（不二次判新）。
+
+    端到端跑真实 ``git mv``：映射键必须从仓库根相对路径剥离成 ``src/*.rs``，否则
+    ``renames.get("src/old.rs")`` 恒为 None，这里会退化成「新增文件准入 80%」而放行。
+    """
     _write_baseline(workdir, _v2({"src/old.rs": {"bp": 9500, "missing": 2}}, last_observed=_last_observed(84, 100)))
-    _write_lcov(workdir, [(index, 1 if index <= 80 else 0) for index in range(1, 101)], file_name="src/new.rs")
-    monkeypatch.setenv("RATCHET_GIT_BASE", "BASE")
-    monkeypatch.setattr(ratchet, "_load_rename_map", lambda rev: {"src/old.rs": "src/new.rs"})
-    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 1
+    workdir.lcov.write_text(
+        _lcov_multi(
+            [(f"{ratchet.SIDECAR_DIR}/src/new.rs", [(index, 1 if index <= 80 else 0) for index in range(1, 101)])]
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("RATCHET_GIT_BASE", rust_repo.base)
+    assert _check(workdir) == 1
+    assert "继承自 src/old.rs" in capsys.readouterr().err
     monkeypatch.delenv("RATCHET_GIT_BASE")
     # 无基准时按新增文件准入 80% 判定：80% 恰好达标
-    assert ratchet.main(["--check", "--lcov", str(workdir.lcov), "--baseline", str(workdir.baseline)]) == 0
+    assert _check(workdir) == 0
 
 
 def test_stale_anchor_warns_and_uses_base_rev(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """squash 后 base 侧锚点陈旧：只告警，改名基准仍取 ``base_rev``（不 fail-closed）。"""
+    """squash 后 base 侧锚点陈旧：只告警，改名基准仍取 ``base_rev``（不 fail-closed）。
+
+    ``detect_git_renames`` 返回的是仓库根相对路径；``_load_rename_map`` 必须剥离 sidecar
+    前缀后再交给判定/守卫/写回（同一映射，见 ADR-0023 D5）。
+    """
     document = json.dumps({"schema_version": ratchet.SCHEMA_VERSION, "baseline_commit": "f" * 40})
     monkeypatch.setattr(ratchet, "_file_text_in_rev", lambda rev, path: document)
     monkeypatch.setattr(ratchet, "_git", lambda *args: SimpleNamespace(returncode=1))
@@ -658,7 +733,10 @@ def test_stale_anchor_warns_and_uses_base_rev(
 
     def _detect(rev: str, *, cached: bool = False) -> dict[str, str]:
         seen["rev"] = rev
-        return {"src/old.rs": "src/new.rs"}
+        return {
+            f"{ratchet.SIDECAR_DIR}/src/old.rs": f"{ratchet.SIDECAR_DIR}/src/new.rs",
+            "scripts/check_x.py": "scripts/check_y.py",
+        }
 
     monkeypatch.setattr(ratchet.ratchet_common, "detect_git_renames", _detect)
     assert ratchet._load_rename_map("BASE") == {"src/old.rs": "src/new.rs"}
@@ -713,6 +791,46 @@ def test_guard_allows_removed_entry_for_deleted_file(workdir: SimpleNamespace, f
         history=[{"kind": "files_update", "files_retired": 1, "files_total": 0, "at": "t"}],
     )
     _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", "BASE") == 0
+
+
+def test_guard_inherits_file_watermark_across_real_rename(
+    workdir: SimpleNamespace, rust_repo: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``--guard`` 必须用同一 sidecar 键空间的映射识别改名继承（真实 ``git mv``）。"""
+    head = _v2(
+        {"src/new.rs": {"bp": 8900, "missing": 2}},
+        last_observed=_last_observed(89, 100),
+        history=[{"kind": "files_update", "files_renamed": 1, "files_total": 1, "at": "t"}],
+    )
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", rust_repo.base) == 1
+    assert "src/old.rs → src/new.rs" in capsys.readouterr().err
+    head["files"] = {"src/new.rs": {"bp": 9100, "missing": 2}}
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", rust_repo.base) == 0
+
+
+def test_guard_rejects_missing_new_key_after_rename(
+    workdir: SimpleNamespace, rust_repo: SimpleNamespace, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """改名后目标 ``.rs`` 仍存在却既无旧键也无新键：静默放宽，必须阻断。"""
+    head = _v2(
+        {},
+        history=[{"kind": "files_update", "files_retired": 1, "files_total": 0, "at": "t"}],
+    )
+    _write_baseline(workdir, head)
+    assert _guard(workdir, "--base", rust_repo.base) == 1
+    assert "仍存在于 HEAD" in capsys.readouterr().err
+
+
+def test_guard_allows_rename_when_target_also_deleted(workdir: SimpleNamespace, fake_git: SimpleNamespace) -> None:
+    """改名后目标也被删除（真删除）：放行；映射仍以仓库根相对路径给出（不伪造键空间）。"""
+    _seed_rev(fake_git, "BASE", _v2({"src/old.rs": {"bp": 9000, "missing": 2}}))
+    fake_git.renames[f"{ratchet.SIDECAR_DIR}/src/old.rs"] = f"{ratchet.SIDECAR_DIR}/src/new.rs"
+    _write_baseline(
+        workdir, _v2({}, history=[{"kind": "files_update", "files_retired": 1, "files_total": 0, "at": "t"}])
+    )
     assert _guard(workdir, "--base", "BASE") == 0
 
 
@@ -836,23 +954,28 @@ def test_write_retires_deleted_files(workdir: SimpleNamespace) -> None:
     assert "src/new.rs" in data["files"]
 
 
-def test_write_migrates_renamed_file_watermark(workdir: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_write_migrates_renamed_file_watermark(workdir: SimpleNamespace, rust_repo: SimpleNamespace) -> None:
+    """``--write`` 迁键：真实 ``git mv`` 下旧键迁到新键并继承旧水位（含 files_update 审计）。"""
     baseline = _v2(
         {"src/old.rs": {"bp": 9000, "missing": 2}},
-        baseline_commit="c" * 40,
-        min_line_bp=7800,
-        watermark_bp=7800,
-        last_observed=_last_observed(78, 100),
+        baseline_commit=rust_repo.base,
+        min_line_bp=9500,
+        watermark_bp=9500,
+        last_observed=_last_observed(95, 100),
     )
     _write_baseline(workdir, baseline)
-    monkeypatch.setattr(
-        ratchet.ratchet_common, "detect_git_renames", lambda rev, cached=False: {"src/old.rs": "src/new.rs"}
+    workdir.lcov.write_text(
+        _lcov_multi(
+            [(f"{ratchet.SIDECAR_DIR}/src/new.rs", [(index, 1 if index <= 90 else 0) for index in range(1, 101)])]
+        ),
+        encoding="utf-8",
     )
-    _write_lcov(workdir, [(index, 1 if index <= 90 else 0) for index in range(1, 101)], file_name="src/new.rs")
     assert _write(workdir) == 0
     data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
     assert "src/old.rs" not in data["files"]
     assert data["files"]["src/new.rs"]["bp"] == 9000  # 改名继承旧水位 9000，不因本次实测 90% 下降
+    assert data["history"][-1]["kind"] == "files_update"
+    assert data["history"][-1]["files_renamed"] == 1
 
 
 def test_write_skips_stale_meta_without_touching_baseline(workdir: SimpleNamespace) -> None:

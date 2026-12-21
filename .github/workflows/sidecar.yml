@@ -158,11 +158,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: cargo llvm-cov --target ${{ matrix.target }} --bins --lcov --output-path lcov.info
 
-      - name: Check Rust coverage ratchet (Linux only)
-        # 阈值来自 rust-coverage-baseline.json（DA 记录口径，整数基点）；整体与逐 .rs 文件
-        # 双段水位，分母缩水 >2% 同样阻断。--check-source-completeness 额外核验 src/ 下
-        # 全部非空 .rs 都出现在 lcov（防 lcov 截断）。RATCHET_GIT_BASE 供改名继承：
-        # PR/merge_group 取 merge-base，push main 取事件前提交，其它事件留空。
+      # 可信改名基准：PR / merge_group 取 merge-base(origin/$BASE_REF, HEAD)，push main 取事件
+      # 前的 before SHA（非全 0）。必须独立成前置 step：`$GITHUB_ENV` 只对**后续** step 生效，
+      # 在同一步内先写 `$GITHUB_ENV` 再调用 `--check` 会让 RATCHET_GIT_BASE 恒为空，改名继承
+      # 静默失效（与 ci_cd.yml 的 `Compute RATCHET_GIT_BASE` 同构）。
+      - name: Compute RATCHET_GIT_BASE (Linux only)
         if: matrix.os == 'linux'
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -184,6 +184,15 @@ jobs:
               ;;
             *) : ;;
           esac
+
+      - name: Check Rust coverage ratchet (Linux only)
+        # 阈值来自 rust-coverage-baseline.json（DA 记录口径，整数基点）；整体与逐 .rs 文件
+        # 双段水位，分母缩水 >2% 同样阻断。--check-source-completeness 额外核验 src/ 下
+        # 全部非空 .rs 都出现在 lcov（防 lcov 截断）。RATCHET_GIT_BASE 由上一步写入
+        # $GITHUB_ENV 后对本 step 生效，供改名继承使用（本 step 不得自行再写 $GITHUB_ENV）。
+        if: matrix.os == 'linux'
+        run: |
+          set -euo pipefail
           python3 ../../scripts/check_rust_coverage_ratchet.py --check --lcov lcov.info --check-source-completeness
 
       - name: Generate rust snapshot meta (Linux only)
