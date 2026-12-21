@@ -482,7 +482,9 @@ def run_i18n_guard(baseline: Path, base: str | None, main_tip: str | None) -> in
     if main_tip:
         verify_rev(main_tip)
         tip_doc = _i18n_doc_at(main_tip)
-        if tip_doc is not None:
+        # 仅在 PR 确实改动死键集合/计数时对比 tip（D6）：未改基线的 PR 合并后保留 main 版本，
+        # 不可能把已清理的死键带回，无条件对比只会让陈旧分支在 main 收缩后 100% 误红。
+        if tip_doc is not None and (current_keys != base_doc[0] or current_count != base_doc[1]):
             stale = sorted((current_keys & base_doc[0]) - tip_doc[0])
             if stale:
                 violations.append(

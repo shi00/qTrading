@@ -1028,12 +1028,15 @@ def _run_guard(args: argparse.Namespace) -> int:
             tip_counts = _signature_counts([entry for entry in tip_entries if isinstance(entry, dict)])
             base_counts = _signature_counts([entry for entry in base_entries if isinstance(entry, dict)])
             head_counts = Counter(make_signature(e.rel_path, e.issue_type, e.source_line) for e in entries)
-            stale = [sig for sig in head_counts if sig in base_counts and sig not in tip_counts]
-            if stale:
-                violations.append(
-                    f"相对 --main-tip 残留 {len(stale)} 条 main 已清理的弱断言"
-                    "（分支落后，请 rebase 后 --shrink-baseline）"
-                )
+            # 仅在 PR 确实改动基线条目时对比 tip（D6）：未改基线的 PR 合并后保留 main 版本，
+            # 不可能把 main 已清理的弱断言带回，无条件对比只会让陈旧分支误红。
+            if head_counts != base_counts:
+                stale = [sig for sig in head_counts if sig in base_counts and sig not in tip_counts]
+                if stale:
+                    violations.append(
+                        f"相对 --main-tip 残留 {len(stale)} 条 main 已清理的弱断言"
+                        "（分支落后，请 rebase 后 --shrink-baseline）"
+                    )
     if violations:
         print(f"::error::弱断言基线相对基准 {ref} 校验失败（{len(violations)} 项）：", file=sys.stderr)
         for message in violations:

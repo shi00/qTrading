@@ -2400,6 +2400,206 @@ class TestGuardMonotonicity:
         assert any("bootstrap_rule" in item for item in violations), violations
 
 
+class TestGuardMainTipSkipsUnmodifiedBaseline:
+    """P0-2：未改动基线的 PR 不得因 main 侧收缩而误红（D6：head != base 才比对 tip）。
+
+    回归背景：3 份静态基线（红线冻结 / 高危压制 / 圈复杂度）的 ``--guard`` 原先无条件
+    比对 ``--main-tip``，main 上任意一次基线收缩后，所有尚未 rebase 的在途 PR（哪怕只改
+    1 行文档）在常驻 ``coverage-ratchet-guard`` 上 100% 误红。用例用真实临时 git 仓库
+    构造 base / tip 两代基线，比对门禁的「未改动即跳过 / 改动后仍阻断」两侧。
+    """
+
+    def _git(self, repo: Path, *args: str) -> str:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=ratchet-test",
+                "-c",
+                "user.email=ratchet-test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+                *args,
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+        return result.stdout.strip()
+
+    def _repo(self, tmp_path, monkeypatch) -> Path:
+        import check_redlines as module
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        self._git(repo, "init", "-q")
+        monkeypatch.setattr(module, "ROOT", repo)
+        monkeypatch.setattr(module.ratchet_common, "ROOT", repo)
+        monkeypatch.delenv("RATCHET_GIT_BASE", raising=False)
+        return repo
+
+    def _write(self, repo: Path, rel: str, payload: dict[str, typing.Any]) -> Path:
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        return path
+
+    def _commit(self, repo: Path, rel: str, payload: dict[str, typing.Any], message: str) -> str:
+        self._write(repo, rel, payload)
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", message)
+        return self._git(repo, "rev-parse", "HEAD")
+
+    def _redlines_doc(self, entries_by_rule: dict[str, list[dict[str, object]]]) -> dict[str, typing.Any]:
+        rules: dict[str, typing.Any] = {}
+        for rule in _BASELINE_RULES:
+            entries = entries_by_rule.get(rule, [])
+            rules[rule] = {"count": sum(int(str(entry["count"])) for entry in entries), "entries": entries}
+        return {
+            "schema_version": 2,
+            "baseline_commit": "0" * 40,
+            "description": "test baseline",
+            "updated_at": "2026-12-14T00:00:00Z",
+            "rules": rules,
+            "history": [],
+        }
+
+    def _suppression_entry(self, path: str, detail: str) -> dict[str, object]:
+        return {
+            "fingerprint": RedlineHit("suppression", path, 1, "line_noqa", detail).fingerprint,
+            "path": path,
+            "kind": "line_noqa",
+            "detail": detail,
+            "count": 1,
+        }
+
+    def _suppression_doc(self, entries: list[dict[str, object]]) -> dict[str, typing.Any]:
+        return {
+            "schema_version": 1,
+            "metric": "suppressions",
+            "baseline_commit": "0" * 40,
+            "updated_at": "2026-12-15T00:00:00Z",
+            "entries": entries,
+            "history": [],
+        }
+
+    def _complexity_doc(self, files: dict[str, dict[str, int]]) -> dict[str, typing.Any]:
+        return {
+            "schema_version": 1,
+            "metric": "complexity",
+            "baseline_commit": "0" * 40,
+            "updated_at": "2026-12-15T00:00:00Z",
+            "mode": "enforce",
+            "threshold": 15,
+            "files": files,
+            "history": [],
+        }
+
+    # ---- redlines-baseline.json ----
+
+    def test_redlines_unmodified_baseline_skips_main_tip(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        repo = self._repo(tmp_path, monkeypatch)
+        kept = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        shrunk_by_main = _frozen_entry("R4_sql", "data/b.py", "fstring", "'INSERT '")
+        base = self._commit(repo, module.BASELINE_NAME, self._redlines_doc({"R4_sql": [kept, shrunk_by_main]}), "base")
+        tip = self._commit(repo, module.BASELINE_NAME, self._redlines_doc({"R4_sql": [kept]}), "main shrink")
+        # 在途 PR 未改动基线：工作区内容与 base 完全一致
+        target = self._write(repo, module.BASELINE_NAME, self._redlines_doc({"R4_sql": [kept, shrunk_by_main]}))
+        code = module.main(["--guard", "--baseline", str(target), "--base", base, "--main-tip", tip])
+        assert code == 0, "未改动基线的 PR 不得因 main 侧收缩而误红"
+
+    def test_redlines_modified_baseline_still_blocks_stale_entry(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        repo = self._repo(tmp_path, monkeypatch)
+        kept = _frozen_entry("R4_sql", "data/a.py", "fstring", "'SELECT '")
+        shrunk_by_main = _frozen_entry("R4_sql", "data/b.py", "fstring", "'INSERT '")
+        dropped_by_pr = _frozen_entry("R4_sql", "data/c.py", "fstring", "'UPDATE '")
+        base = self._commit(
+            repo,
+            module.BASELINE_NAME,
+            self._redlines_doc({"R4_sql": [kept, shrunk_by_main, dropped_by_pr]}),
+            "base",
+        )
+        tip = self._commit(
+            repo, module.BASELINE_NAME, self._redlines_doc({"R4_sql": [kept, dropped_by_pr]}), "main shrink"
+        )
+        # PR 确实改了基线（自行收缩 c.py），但仍残留 main 已收缩的 b.py → 必须阻断
+        target = self._write(repo, module.BASELINE_NAME, self._redlines_doc({"R4_sql": [kept, shrunk_by_main]}))
+        code = module.main(["--guard", "--baseline", str(target), "--base", base, "--main-tip", tip])
+        assert code == 1, "改动基线后仍残留 main 已收缩条目必须阻断（不得放宽真实违规）"
+
+    # ---- suppressions-baseline.json ----
+
+    def test_suppression_unmodified_baseline_skips_main_tip(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        repo = self._repo(tmp_path, monkeypatch)
+        rel = module.KIND_BASELINE_NAMES["suppression"]
+        kept = self._suppression_entry("app/x.py", "行尾压制: x = 1")
+        shrunk_by_main = self._suppression_entry("app/y.py", "行尾压制: y = 1")
+        base = self._commit(repo, rel, self._suppression_doc([kept, shrunk_by_main]), "base")
+        tip = self._commit(repo, rel, self._suppression_doc([kept]), "main shrink")
+        target = self._write(repo, rel, self._suppression_doc([kept, shrunk_by_main]))
+        code = module.main(
+            ["--kind", "suppression", "--guard", "--baseline", str(target), "--base", base, "--main-tip", tip]
+        )
+        assert code == 0, "未改动基线的 PR 不得因 main 侧收缩而误红"
+
+    def test_suppression_modified_baseline_still_blocks_stale_entry(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        repo = self._repo(tmp_path, monkeypatch)
+        rel = module.KIND_BASELINE_NAMES["suppression"]
+        kept = self._suppression_entry("app/x.py", "行尾压制: x = 1")
+        shrunk_by_main = self._suppression_entry("app/y.py", "行尾压制: y = 1")
+        dropped_by_pr = self._suppression_entry("app/z.py", "行尾压制: z = 1")
+        base = self._commit(repo, rel, self._suppression_doc([kept, shrunk_by_main, dropped_by_pr]), "base")
+        tip = self._commit(repo, rel, self._suppression_doc([kept, dropped_by_pr]), "main shrink")
+        target = self._write(repo, rel, self._suppression_doc([kept, shrunk_by_main]))
+        code = module.main(
+            ["--kind", "suppression", "--guard", "--baseline", str(target), "--base", base, "--main-tip", tip]
+        )
+        assert code == 1, "改动基线后仍残留 main 已收缩条目必须阻断（不得放宽真实违规）"
+
+    # ---- complexity-baseline.json ----
+
+    def test_complexity_unmodified_baseline_skips_main_tip(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        repo = self._repo(tmp_path, monkeypatch)
+        rel = module.KIND_BASELINE_NAMES["complexity"]
+        files = {"app/mod.py": {"C901|run": 20, "C901|other": 18}}
+        base = self._commit(repo, rel, self._complexity_doc(files), "base")
+        tip = self._commit(repo, rel, self._complexity_doc({"app/mod.py": {"C901|run": 20}}), "main shrink")
+        target = self._write(repo, rel, self._complexity_doc(files))
+        code = module.main(
+            ["--kind", "complexity", "--guard", "--baseline", str(target), "--base", base, "--main-tip", tip]
+        )
+        assert code == 0, "未改动基线的 PR 不得因 main 侧收缩而误红"
+
+    def test_complexity_modified_baseline_still_blocks_stale_entry(self, tmp_path, monkeypatch):
+        import check_redlines as module
+
+        repo = self._repo(tmp_path, monkeypatch)
+        rel = module.KIND_BASELINE_NAMES["complexity"]
+        files = {"app/mod.py": {"C901|run": 20, "C901|other": 18, "C901|third": 17}}
+        base = self._commit(repo, rel, self._complexity_doc(files), "base")
+        tip = self._commit(
+            repo, rel, self._complexity_doc({"app/mod.py": {"C901|run": 20, "C901|third": 17}}), "main shrink"
+        )
+        # PR 自行回收 third（改动基线），但仍残留 main 已回收的 other → 必须阻断
+        target = self._write(repo, rel, self._complexity_doc({"app/mod.py": {"C901|run": 20, "C901|other": 18}}))
+        code = module.main(
+            ["--kind", "complexity", "--guard", "--baseline", str(target), "--base", base, "--main-tip", tip]
+        )
+        assert code == 1, "改动基线后仍残留 main 已收缩条目必须阻断（不得放宽真实违规）"
+
+
 class TestPruneAndSnapshot:
     """``--prune-baseline`` 幂等 + 静态快照消费（新鲜度不符安全跳过）。"""
 
