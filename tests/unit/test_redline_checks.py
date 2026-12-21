@@ -3292,6 +3292,55 @@ class TestKindRenameMigration:
         assert "C901|extra" in reported, reported
         assert "C901|run" not in reported, reported
 
+    def test_complexity_write_migrates_baseline_keys(self, tmp_path, monkeypatch):
+        """``git mv`` 后复杂度不变：``complexity --write`` 必须落盘迁键（旧键消失），且再写幂等。
+
+        回归背景（P1-5）：早退判定曾对照内存中已迁键的 ``migrated_previous``，导致「仅改名、
+        数值不变」恒判无变化，基线永远残留旧路径。
+        """
+        import check_redlines as module
+
+        repo, base_sha = self._repo(tmp_path, monkeypatch, {"app/old.py": self._complex_source()})
+        with module._scan_context():
+            measured = module._collect_complexity_files()
+        assert list(measured) == ["app/old.py"], measured
+        target = repo / "complexity-baseline.json"
+        target.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "metric": "complexity",
+                    "baseline_commit": base_sha,
+                    "updated_at": "2026-12-21T00:00:00Z",
+                    "mode": "enforce",
+                    "threshold": 15,
+                    "files": measured,
+                    "history": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        self._git(repo, "mv", "app/old.py", "app/new.py")
+        monkeypatch.setenv("RATCHET_GIT_BASE", base_sha)
+        args = ["--kind", "complexity", "--write", "--baseline", str(target), "--now", "2026-12-21T00:00:00Z"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert module.main(args) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        # 数值原样迁移（min(旧, 实测) = 旧值），键迁到新路径、旧路径消失、不得记为 grow
+        assert document["files"] == {"app/new.py": measured["app/old.py"]}
+        assert document["mode"] == "enforce"
+        assert document["history"][-1]["kind"] != "grow"
+
+        # 迁键落盘后同一实测再写一次必须幂等（不重写 → mtime 不变）
+        before_text = target.read_text(encoding="utf-8")
+        before_mtime = target.stat().st_mtime_ns
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            assert module.main(args) == 0
+        assert "无实质变化" in out.getvalue()
+        assert target.read_text(encoding="utf-8") == before_text
+        assert target.stat().st_mtime_ns == before_mtime
+
 
 class TestScanCacheStillEffective:
     """新逻辑必须复用 ScanContext 运行级缓存（不得让同一文件被重复解析/tokenize）。"""

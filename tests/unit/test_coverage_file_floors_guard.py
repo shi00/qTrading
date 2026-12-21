@@ -1094,3 +1094,57 @@ class TestGuardFreshnessOnAdvance:
         _install_floors(git_repo, head)
         assert _guard_repo(git_repo, base, "--main-tip", base) == 1
         assert "source_tree_sha" in capsys.readouterr().err
+
+
+class TestWriteFloorsRenameMigration:
+    """``git mv`` 后实测水位不变：写回必须把键迁到新路径（判定基准 = 磁盘原值）。
+
+    回归背景（P1-5）：旧实现以 ``updated_watermarks != migrated_watermarks`` 判「无变化」，
+    而 ``migrated_watermarks`` 已是内存中迁键后的结果，故「仅改名、数值不变」恒早退，
+    基线永远残留旧路径，后续一次改名或锚点失效即漏管。全部走真实临时 git 仓库，
+    改名由 git 自身的 ``-M50%`` 给出（不伪造映射）。
+    """
+
+    def _seed_base(self, repo: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+        _patch_head_config(monkeypatch, caps=[("core/", 95)])
+        (repo / gate.PYPROJECT_NAME).write_text(PYPROJECT_TEXT, encoding="utf-8")
+        source = repo / "core" / "a.py"
+        source.parent.mkdir(parents=True, exist_ok=True)
+        source.write_text("x = 1\n", encoding="utf-8")
+        return _commit_all(repo, "base")
+
+    def test_rename_writes_migrated_keys(self, git_repo: Path, monkeypatch, capsys):
+        base = self._seed_base(git_repo, monkeypatch)
+        floors = _install_floors(
+            git_repo, _watermark_doc({"core/a.py": {"bp": 8950, "missing": 10}}, baseline_commit=base)
+        )
+        _git_in(git_repo, "mv", "core/a.py", "core/b.py")
+        # 实测 90%（100 语句 / 10 缺失）→ 量化后仍是 8950bp / missing 10：数值完全不变
+        coverage = _write_coverage(git_repo, {"core/b.py": 90.0})
+        assert _run_write(git_repo, coverage, floors) == 0
+        document = json.loads(floors.read_text(encoding="utf-8"))
+        assert document["watermarks"] == {"core/b.py": {"bp": 8950, "missing": 10}}
+        assert "core/a.py" not in document["watermarks"], "旧路径必须随迁键消失"
+        assert "写回" in capsys.readouterr().out
+
+        # 迁键落盘后同一快照再写一次必须幂等（不重写 → mtime 不变，不产生伪 diff）
+        before_text = floors.read_text(encoding="utf-8")
+        before_mtime = floors.stat().st_mtime_ns
+        assert _run_write(git_repo, coverage, floors) == 0
+        assert floors.read_text(encoding="utf-8") == before_text
+        assert floors.stat().st_mtime_ns == before_mtime
+        assert "无需变更" in capsys.readouterr().out
+
+    def test_unchanged_snapshot_is_not_rewritten(self, git_repo: Path, monkeypatch, capsys):
+        """无改名且实测不变：绝不重写（mtime 不变），保持写回幂等。"""
+        base = self._seed_base(git_repo, monkeypatch)
+        floors = _install_floors(
+            git_repo, _watermark_doc({"core/a.py": {"bp": 8950, "missing": 10}}, baseline_commit=base)
+        )
+        coverage = _write_coverage(git_repo, {"core/a.py": 90.0})
+        before_text = floors.read_text(encoding="utf-8")
+        before_mtime = floors.stat().st_mtime_ns
+        assert _run_write(git_repo, coverage, floors) == 0
+        assert floors.read_text(encoding="utf-8") == before_text
+        assert floors.stat().st_mtime_ns == before_mtime
+        assert "无需变更" in capsys.readouterr().out
