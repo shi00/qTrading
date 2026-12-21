@@ -646,6 +646,48 @@ class TestWriteFloors:
         assert floors.read_text(encoding="utf-8") == before
         assert "::warning::" in capsys.readouterr().out
 
+    def test_writes_past_commit_drift_with_meta_anchor(self, workdir, monkeypatch):
+        """P1-1：commit 前进（纯文档 PR 合入）不阻止写回，``baseline_commit`` 锚取 meta.source_sha。
+
+        原实现把 ``meta.source_sha != --expected-sha`` 当作陈旧：main 合入纯文档 PR 后整体
+        覆盖率基线照写、逐文件水位全跳过，形成「整体/逐文件双基线分裂」。
+        """
+        _patch_head_config(monkeypatch)
+        coverage = _write_coverage(workdir, {"services/a.py": 88.0})
+        floors = _install_floors(workdir, _floors_doc({"services/a.py": 8700}))
+        pyproject = workdir / gate.PYPROJECT_NAME
+        pyproject.write_text(PYPROJECT_TEXT, encoding="utf-8")
+        meta = workdir / "coverage-snapshot-meta.json"
+        meta.write_text(
+            json.dumps(
+                {
+                    "source_sha": "b" * 40,
+                    "source_tree_sha": TREE_SHA,
+                    "pyproject_sha256": hashlib.sha256(pyproject.read_bytes()).hexdigest(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        exit_code = gate.main(
+            [
+                "--write-floors",
+                "--coverage-file",
+                str(coverage),
+                "--floors",
+                str(floors),
+                "--coverage-meta",
+                str(meta),
+                "--expected-tree-sha",
+                TREE_SHA,
+                "--now",
+                "2026-12-15T00:00:00Z",
+            ]
+        )
+        assert exit_code == 0
+        document = json.loads(floors.read_text(encoding="utf-8"))
+        assert document["floors"] == {"services/a.py": 8800}, "源码树一致必须真实抬升"
+        assert document["baseline_commit"] == "b" * 40, "锚点必须取工件自带的实测提交"
+
 
 # ============================================================================
 # v2 高水位判定 / 封顶 / guard 兼容与新鲜度

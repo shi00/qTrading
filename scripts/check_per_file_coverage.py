@@ -1568,14 +1568,17 @@ def run_write_floors(
     meta = _load_coverage_meta(args.coverage_meta)
     expected_tree = _expected_tree_sha(args.expected_tree_sha)
     pyproject_sha = _sha256_file(ROOT / PYPROJECT_NAME)
+    # 新鲜度（P1-1）：唯一依据是源码树指纹 + pyproject 指纹。``--expected-sha`` 只作
+    # ``baseline_commit`` 审计锚（格式仍校验），不参与「能否写盘」——纯文档 PR 合入后
+    # ``source_sha`` 前进但源码树不变，用 commit 做门会让整体/逐文件基线写入分裂。
+    expected_sha = (args.expected_sha or "").strip()
+    if expected_sha and not _COMMIT_HEX.fullmatch(expected_sha):
+        raise CoverageDataError(f"--expected-sha 必须为 40 位小写十六进制 SHA-1，实际: {expected_sha!r}")
     stale: list[str] = []
     if meta["source_tree_sha"] != expected_tree:
         stale.append(f"工件 source_tree_sha {meta['source_tree_sha'][:12]}… != 目标 {expected_tree[:12]}…")
     if meta["pyproject_sha256"] != pyproject_sha:
         stale.append(f"工件 pyproject_sha256 {meta['pyproject_sha256'][:12]}… != 当前 {pyproject_sha[:12]}…")
-    expected_sha = (args.expected_sha or "").strip()
-    if expected_sha and meta["source_sha"] != expected_sha:
-        stale.append(f"工件 source_sha {meta['source_sha'][:12]}… != 目标 {expected_sha[:12]}…")
     if stale:
         print("::warning::覆盖率工件与目标源码树不一致，安全跳过写回：" + "；".join(stale))
         return 0
@@ -1671,7 +1674,8 @@ def run_write_floors(
         floors=updated_floors,
         history=existing.history,
         watermarks=updated_watermarks,
-        baseline_commit=expected_sha or existing.baseline_commit,
+        baseline_commit=ratchet_common.usable_commit_anchor(expected_sha, meta["source_sha"])
+        or existing.baseline_commit,
         noise_margin_bp=noise_margin_bp,
         step_bp=step_bp,
         source_tree_sha=expected_tree,
@@ -1726,7 +1730,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="ci-coverage 产出的快照元数据（--write-floors 必填：source_sha / source_tree_sha / pyproject_sha256）",
     )
     parser.add_argument(
-        "--expected-sha", dest="expected_sha", default=None, help="写回目标的 commit SHA（meta.source_sha 核验）"
+        "--expected-sha", dest="expected_sha", default=None, help="写入 baseline_commit 的提交锚（不参与新鲜度判定）"
     )
     parser.add_argument(
         "--expected-tree-sha",

@@ -1103,6 +1103,48 @@ def test_write_skips_stale_meta_without_touching_baseline(workdir: SimpleNamespa
     assert workdir.baseline.read_text(encoding="utf-8") == before
 
 
+def test_write_past_commit_drift_uses_meta_anchor(workdir: SimpleNamespace) -> None:
+    """P1-1：commit 前进（纯文档 PR 合入）不阻止写回，``baseline_commit`` 锚取工件自带的 source_sha。
+
+    原实现把 ``meta.source_sha != --expected-sha`` 当作陈旧，导致 sidecar 写回在 main 合入
+    纯文档 PR 后恒定跳过（与 Python 侧整体/逐文件写入分裂同源）。
+    """
+    _write_baseline(workdir, _baseline(last_observed=_last_observed(84, 100)))
+    _write_lcov(workdir, [(index, 1 if index <= 90 else 0) for index in range(1, 101)])
+    pyproject_sha = hashlib.sha256((ratchet.ROOT / "pyproject.toml").read_bytes()).hexdigest()
+    workdir.meta.write_text(
+        json.dumps(
+            {
+                "source_sha": "c" * 40,
+                "source_tree_sha": TREE_SHA,
+                "pyproject_sha256": pyproject_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        ratchet.main(
+            [
+                "--write",
+                "--lcov",
+                str(workdir.lcov),
+                "--baseline",
+                str(workdir.baseline),
+                "--run-url",
+                RUN_URL,
+                "--coverage-meta",
+                str(workdir.meta),
+                "--expected-tree-sha",
+                TREE_SHA,
+            ]
+        )
+        == 0
+    )
+    data = json.loads(workdir.baseline.read_text(encoding="utf-8"))
+    assert data["watermark_bp"] == 8970, "源码树一致必须真实抬升"
+    assert data["baseline_commit"] == "c" * 40, "锚点必须取工件自带的实测提交"
+
+
 def test_write_requires_coverage_meta(workdir: SimpleNamespace) -> None:
     _write_baseline(workdir, _baseline())
     _write_lcov(workdir, [(1, 1)])

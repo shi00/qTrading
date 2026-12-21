@@ -234,6 +234,10 @@ def _wiring_violations(workflow: dict[str, Any], text: str) -> list[str]:
             problems.append("--write 缺少 --coverage-meta（写回新鲜度核验）")
         if "--expected-tree-sha" not in run:
             problems.append("--write 缺少 --expected-tree-sha（源码树新鲜度）")
+        if any("--expected-sha" in line for line in run.splitlines() if not line.strip().startswith("#")):
+            problems.append(
+                "--write 不得传 --expected-sha（P1-1：commit 在纯文档 PR 合入后必前进，用它判新鲜度会让写回恒定跳过）"
+            )
     if CREATE_PR_STEP in names:
         create = _step(workflow, RATCHET_JOB, CREATE_PR_STEP)
         uses = str(create.get("uses", ""))

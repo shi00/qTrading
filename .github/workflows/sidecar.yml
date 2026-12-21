@@ -317,14 +317,14 @@ jobs:
             echo "::error::origin/main 缺少 rust-coverage-baseline.json，无法抬升"
             exit 1
           fi
-          MAIN_SHA="$(git rev-parse origin/main)"
           MAIN_RUST_TREE="$(python scripts/ratchet_common.py --print-tree-sha origin/main --domain rust)"
           git show origin/main:rust-coverage-baseline.json > rust-coverage-baseline.json
           # 工件源码树指纹与 origin/main 不一致时脚本自行 ::warning:: 安全跳过（不写陈旧水位）。
+          # 新鲜度与提交锚解耦（P1-1）：不传 --expected-sha（纯文档 PR 合入后 commit 必前进，
+          # 用它做门会让合法写回恒定跳过），baseline_commit 锚取工件自带的 source_sha。
           python scripts/check_rust_coverage_ratchet.py --write \
             --lcov "$LCOV" \
             --coverage-meta "$META" \
-            --expected-sha "$MAIN_SHA" \
             --expected-tree-sha "$MAIN_RUST_TREE" \
             --run-url "$RUN_URL"
 

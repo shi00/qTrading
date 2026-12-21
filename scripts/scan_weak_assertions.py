@@ -1064,12 +1064,15 @@ def _load_snapshot(path: Path) -> dict[str, object]:
 
 
 def _snapshot_stale_reasons(snapshot: dict[str, object], expected_sha: str, expected_tree_sha: str) -> list[str]:
+    """快照新鲜度判定（P1-1：只看源码树 + pyproject 指纹，不看 commit）。
+
+    ``--expected-sha`` 只做 ``baseline_commit`` 审计锚（格式仍校验），不参与「能否写盘」：
+    纯文档 PR 合入后 ``source_sha`` 必然前进但 ``source_tree_sha`` 不变，用 commit 做新鲜度门
+    会把合法收缩全部误跳过。
+    """
     reasons: list[str] = []
-    if expected_sha:
-        if _COMMIT_SHA_RE.fullmatch(expected_sha) is None:
-            raise ScanInputError(f"--expected-sha 必须为 40 位小写十六进制：{expected_sha!r}")
-        if snapshot.get("source_sha") != expected_sha:
-            reasons.append(f"快照 source_sha 与目标 {expected_sha[:12]}… 不一致")
+    if expected_sha and _COMMIT_SHA_RE.fullmatch(expected_sha) is None:
+        raise ScanInputError(f"--expected-sha 必须为 40 位小写十六进制：{expected_sha!r}")
     if expected_tree_sha:
         if _TREE_SHA_RE.fullmatch(expected_tree_sha) is None:
             raise ScanInputError(f"--expected-tree-sha 必须为 64 位小写十六进制：{expected_tree_sha!r}")
@@ -1088,9 +1091,10 @@ def _run_shrink_baseline(args: argparse.Namespace) -> int:
     ``--shrink-baseline --base <path>``（CI Runbook 形态，路径取 ``--base``）。
 
     写回幂等（P0-3）：只有实质条目变化（收缩或改名迁键）才写盘并刷新 ``baseline_commit``。
-    ``--expected-sha`` 只是写回时同步的审计元数据，单独变化不构成写盘理由——否则每次 push
+    ``baseline_commit`` 只是审计元数据，单独变化不构成写盘理由——否则每次 push
     ``main`` 都会改写一行 ``baseline_commit``，触发 ``chore/test-baselines-shrink`` 自动 PR
-    死循环。条目比较基于**迁键前**的磁盘原始条目（多集比较，忽略仅顺序差异），
+    死循环。新鲜度只看源码树 + pyproject 指纹（P1-1），``--expected-sha`` 仅作锚点覆盖。
+    条目比较基于**迁键前**的磁盘原始条目（多集比较，忽略仅顺序差异），
     与 ``check_redlines.py`` / ``check_per_file_coverage.py`` 的写回口径一致。
     """
     path = Path(args.shrink_baseline or args.base or _BASELINE_FILE_REL)
@@ -1118,7 +1122,8 @@ def _run_shrink_baseline(args: argparse.Namespace) -> int:
         kept.extend(rows[: snapshot_counts.get(signature, 0)])
     kept.sort(key=lambda entry: (entry.rel_path, entry.line_no))
     previous_commit = _workspace_baseline_commit(path)
-    target_commit = expected_sha or previous_commit or ""
+    # 锚点优先级：显式 --expected-sha（人工覆盖）→ 快照 source_sha（真实实测提交）→ 既有锚。
+    target_commit = ratchet_common.usable_commit_anchor(expected_sha, snapshot.get("source_sha"), previous_commit) or ""
     if Counter(original_entries) == Counter(kept):
         print("弱断言基线无实质变化，不写盘")
         return 0
@@ -1519,7 +1524,7 @@ def build_parser() -> argparse.ArgumentParser:
         "路径可紧跟参数值，或省略后由 --base 指定（CI Runbook 形态）",
     )
     parser.add_argument("--snapshot", default=None, help="--shrink-baseline 消费的静态快照路径")
-    parser.add_argument("--expected-sha", default=None, help="快照/收缩目标提交 SHA（新鲜度校验）")
+    parser.add_argument("--expected-sha", default=None, help="写入 baseline_commit 的提交锚（不参与新鲜度判定）")
     parser.add_argument("--expected-tree-sha", default=None, help="快照/收缩目标的 Python 源码树指纹")
     parser.add_argument(
         "--dump-snapshot",

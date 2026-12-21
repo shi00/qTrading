@@ -69,7 +69,7 @@
 |---|---|---|
 | flaky 处置 | 重复跑 pytest 对比多轮结果，定位 flaky nodeid | `python scripts/detect_flaky.py --path tests/unit/ --runs 10 --parallel 4 --reruns 2`；如需仅复跑上次失败用例追加 `--lf`；如需排除某个不应每轮重复的慢测试追加 `--deselect <nodeid>` |
 | 弱断言治理 | 扫描弱断言（裸布尔 / pass / Mock 弱断言等），baseline 增量阻断 | CI：`python scripts/scan_weak_assertions.py --base tests/weak_assertion_baseline.json`（baseline 条目数只降不升，`--update-baseline` 开发态覆盖）；pre-commit：`scripts/check_staged_weak_assertions.py`（仅阻断新增）；行内白名单 `# noqa: weak-assertion <reason>` |
-| 弱断言棘轮（常驻） | 跨版本只减不增 + 自动收缩 + 改名继承 | `scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json --baseline-ref <rev> --require-baseline-ref [--main-tip origin/main]`（不扫描、不写盘；基线文件属 `tests/**`，非代码 PR 不触发 pre-commit，必须常驻）；`--shrink-baseline --snapshot <静态快照> --expected-sha/--expected-tree-sha` 按实测配额单调 min 收缩并推进 `baseline_commit`；`git mv tests/...` 由 `-M50%` 改名继承（本地比较到 index） |
+| 弱断言棘轮（常驻） | 跨版本只减不增 + 自动收缩 + 改名继承 | `scan_weak_assertions.py --guard --base tests/weak_assertion_baseline.json --baseline-ref <rev> --require-baseline-ref [--main-tip origin/main]`（不扫描、不写盘；基线文件属 `tests/**`，非代码 PR 不触发 pre-commit，必须常驻）；`--shrink-baseline --snapshot <静态快照> --expected-tree-sha` 按实测配额单调 min 收缩并推进 `baseline_commit`（新鲜度只看源码树 + pyproject 指纹，`--expected-sha` 仅作锚点覆盖）；`git mv tests/...` 由 `-M50%` 改名继承（本地比较到 index） |
 | i18n 死键棘轮 | 死键只减不增、旧死键复用时自动回收 | `python scripts/ratchet_common.py --i18n-check`（实时实测，baseline 外新死键即失败）/ `--i18n-guard --base <rev> [--main-tip]`（常驻守卫）/ `--i18n-shrink --snapshot ...`（写回 job）；扫描口径 `collect_unreferenced_i18n_keys` 与 `test_i18n_keys_completeness.py` 共用，测试不再硬编码 `_BASELINE_CEILING` |
 
 ### 测试编写规则
