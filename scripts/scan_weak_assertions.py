@@ -914,6 +914,11 @@ def load_rename_map(baseline_path: Path, *, git_base: str | None = None, cached:
     的改名基准恒取 base rev 本身；base 基线中的 ``baseline_commit`` 仅为审计元数据，squash /
     rebase 使其陈旧时只告警、不再 fail-closed（否则修复 PR 会被 base 侧旧锚点死锁）。本地
     pre-commit（``cached=True``）比较到 index，未提交的 ``git mv`` 同样被继承。
+
+    入口先校验 ``HEAD`` 可解析：非 Git 解压快照 / 空仓 / ``GIT_DIR`` 指向错误时无改名可得，
+    直接返回空映射（与 ``check_redlines._load_rename_map`` 同一条契约）——否则基线里
+    非全 0 的 ``baseline_commit`` 会让锚点非空、跳过降级分支，随后 ``git diff`` 崩溃（P1-6）。
+    显式传入的 ``--git-base`` / ``RATCHET_GIT_BASE`` 仍先经 rev 校验 fail-closed。
     """
     env_base = (git_base or "").strip() or _git_base_env()
     anchor = ""
@@ -937,11 +942,9 @@ def load_rename_map(baseline_path: Path, *, git_base: str | None = None, cached:
                             file=sys.stderr,
                         )
     else:
-        anchor = _workspace_baseline_commit(baseline_path) or ""
-        if not anchor:
-            if _git_run("rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
-                return {}
-            anchor = "HEAD"
+        if _git_run("rev-parse", "--verify", "--quiet", "HEAD").returncode != 0:
+            return {}  # 非 Git 环境（解压快照）/ 空仓：无改名可得，路径按原样比较
+        anchor = _workspace_baseline_commit(baseline_path) or "HEAD"
         if anchor != "HEAD" and _git_run("merge-base", "--is-ancestor", anchor, "HEAD").returncode != 0:
             print(
                 f"[WARN] baseline_commit {anchor[:12]}… 不是 HEAD 祖先（rebase 后历史重写），本次以 HEAD 为改名基准",
