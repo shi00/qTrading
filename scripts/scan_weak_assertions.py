@@ -1082,10 +1082,16 @@ def _snapshot_stale_reasons(snapshot: dict[str, object], expected_sha: str, expe
 
 
 def _run_shrink_baseline(args: argparse.Namespace) -> int:
-    """``--shrink-baseline``：按静态快照收缩配额，并推进 ``baseline_commit``。
+    """``--shrink-baseline``：按静态快照收缩配额，并在实质变化时推进 ``baseline_commit``。
 
     基线路径支持两种写法：``--shrink-baseline <path>``（显式）与
     ``--shrink-baseline --base <path>``（CI Runbook 形态，路径取 ``--base``）。
+
+    写回幂等（P0-3）：只有实质条目变化（收缩或改名迁键）才写盘并刷新 ``baseline_commit``。
+    ``--expected-sha`` 只是写回时同步的审计元数据，单独变化不构成写盘理由——否则每次 push
+    ``main`` 都会改写一行 ``baseline_commit``，触发 ``chore/test-baselines-shrink`` 自动 PR
+    死循环。条目比较基于**迁键前**的磁盘原始条目（多集比较，忽略仅顺序差异），
+    与 ``check_redlines.py`` / ``check_per_file_coverage.py`` 的写回口径一致。
     """
     path = Path(args.shrink_baseline or args.base or _BASELINE_FILE_REL)
     if not args.snapshot:
@@ -1096,9 +1102,9 @@ def _run_shrink_baseline(args: argparse.Namespace) -> int:
     if reasons:
         print("::warning::弱断言静态快照与目标源码树不一致，安全跳过收缩：" + "；".join(reasons))
         return 0
-    entries = load_baseline(path)
+    original_entries = load_baseline(path)
     renames = load_rename_map(path)
-    entries = inherit_renames(entries, renames)
+    entries = inherit_renames(original_entries, renames)
     payload = snapshot["data"]
     snapshot_entries = payload.get("entries") if isinstance(payload, dict) else None
     if not isinstance(snapshot_entries, list):
@@ -1113,11 +1119,11 @@ def _run_shrink_baseline(args: argparse.Namespace) -> int:
     kept.sort(key=lambda entry: (entry.rel_path, entry.line_no))
     previous_commit = _workspace_baseline_commit(path)
     target_commit = expected_sha or previous_commit or ""
-    if entries == kept and (not target_commit or target_commit == previous_commit):
+    if Counter(original_entries) == Counter(kept):
         print("弱断言基线无实质变化，不写盘")
         return 0
     save_baseline(path, kept, baseline_commit=target_commit or None)
-    print(f"✓ 弱断言基线已收缩：{len(entries)} → {len(kept)} 条（{path}）")
+    print(f"✓ 弱断言基线已收缩：{len(original_entries)} → {len(kept)} 条（{path}）")
     return 0
 
 
@@ -1508,7 +1514,8 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="?",
         const="",
         default=None,
-        help="按 --snapshot 的实测配额收缩 baseline（删消失条目 + 单调 min），并推进 baseline_commit；"
+        help="按 --snapshot 的实测配额收缩 baseline（删消失条目 + 单调 min），仅在实质变化时推进"
+        " baseline_commit（零变化不写盘）；"
         "路径可紧跟参数值，或省略后由 --base 指定（CI Runbook 形态）",
     )
     parser.add_argument("--snapshot", default=None, help="--shrink-baseline 消费的静态快照路径")

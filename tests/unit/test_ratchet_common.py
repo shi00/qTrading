@@ -231,6 +231,20 @@ class TestI18nDeadKeys:
         path.write_text(json.dumps({"count": len(keys), "keys": keys, **extra}), encoding="utf-8")
         return path
 
+    def _snapshot(self, path: Path, keys: list[str], **overrides: object) -> Path:
+        """按 ``_dump_i18n_snapshot`` 的真实 schema 落盘快照（非 monkeypatch 伪造返回值）。"""
+        document: dict[str, object] = {
+            "schema_version": 1,
+            "metric": common.I18N_SNAPSHOT_METRIC,
+            "source_sha": "b" * 40,
+            "source_tree_sha": "c" * 64,
+            "pyproject_sha256": "",
+            "data": {"keys": keys},
+        }
+        document.update(overrides)
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
     def test_collect_unreferenced_respects_prefix_and_allowlist(self, tmp_path: Path) -> None:
         root = self._root(
             tmp_path,
@@ -269,6 +283,39 @@ class TestI18nDeadKeys:
         baseline = self._baseline(tmp_path, [])
         assert common.run_i18n_shrink(baseline, snapshot=None, expected_sha=None, expected_tree_sha=None) == 1
         assert common.load_i18n_baseline(baseline) == (set(), 0)
+
+    def test_shrink_ignores_expected_sha_drift(self, tmp_path: Path) -> None:
+        """P0-3：键集合零变化时 ``--expected-sha`` 漂移不得刷新 ``baseline_commit``（幂等不写盘）。
+
+        原实现把 ``target_commit != previous_commit`` 也算作变化，导致每次 push ``main``
+        都改写一行 ``baseline_commit`` → ``chore/test-baselines-shrink`` 自动 PR 死循环。
+        """
+        baseline = self._baseline(tmp_path, ["dead_key"], baseline_commit="a" * 40)
+        snapshot = self._snapshot(tmp_path / "snapshot.json", ["dead_key"])
+        before_bytes = baseline.read_bytes()
+        before_mtime = baseline.stat().st_mtime_ns
+        assert common.run_i18n_shrink(baseline, snapshot=snapshot, expected_sha="b" * 40, expected_tree_sha=None) == 0
+        assert baseline.read_bytes() == before_bytes, "零变化不得重写基线（内容必须字节相同）"
+        assert baseline.stat().st_mtime_ns == before_mtime, "零变化不得重写基线（mtime 必须不变）"
+        assert json.loads(baseline.read_text(encoding="utf-8"))["baseline_commit"] == "a" * 40
+
+    def test_shrink_ignores_key_order_only(self, tmp_path: Path) -> None:
+        """键集合相同、仅文件内顺序不同 → 不写盘（避免排序差异制造 diff）。"""
+        baseline = self._baseline(tmp_path, ["z_key", "a_key"], baseline_commit="a" * 40)
+        snapshot = self._snapshot(tmp_path / "snapshot.json", ["a_key", "z_key"])
+        before_bytes = baseline.read_bytes()
+        assert common.run_i18n_shrink(baseline, snapshot=snapshot, expected_sha="b" * 40, expected_tree_sha=None) == 0
+        assert baseline.read_bytes() == before_bytes
+
+    def test_shrink_advances_commit_on_real_shrink(self, tmp_path: Path) -> None:
+        """真实收缩：正常写盘并把 ``baseline_commit`` 推进到 ``--expected-sha``。"""
+        baseline = self._baseline(tmp_path, ["dead_key", "recovered_key"], baseline_commit="a" * 40)
+        snapshot = self._snapshot(tmp_path / "snapshot.json", ["dead_key"])
+        assert common.run_i18n_shrink(baseline, snapshot=snapshot, expected_sha="b" * 40, expected_tree_sha=None) == 0
+        document = json.loads(baseline.read_text(encoding="utf-8"))
+        assert document["keys"] == ["dead_key"]
+        assert document["count"] == 1
+        assert document["baseline_commit"] == "b" * 40
 
     def test_check_blocks_new_dead_key(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         root = self._root(tmp_path, ["dead_key"], {})
