@@ -130,8 +130,17 @@
   `# noqa: weak-assertion`）、`pyproject.toml` 的 `[tool.ruff.lint.per-file-ignores]` 与
   `[tool.importlinter.contracts].ignore_imports`、`tests/` 中无理由 `# type: ignore[code]`。
   复合语句只取「语句头部签名」（`if cond: ...  # noqa` 的 body 改动不改变签名），签名不含行号，
-  以 `规则|路径|kind|detail` 指纹冻结。新增压制即阻断；行内合法豁免优先使用带理由的
-  `# noqa: <code> <理由>` / `# type: ignore[code]  # 理由`。
+  以 `规则|路径|kind|detail` 指纹冻结。新增压制即阻断。**行内豁免只有后两类不计入本基线**
+  （判据：`scripts/check_redlines.py` 的 `_file_suppression_hits` + `_SPECIAL_NOQA_ITEM_RE`）：
+  ① 普通 Ruff 规则 `# noqa: <code> <理由>`（如 `# noqa: E501`）——写理由**不**构成豁免，仍按行尾压制
+  计入基线，新增即被 `--kind suppression --check`（常驻守卫）阻断；确需新增须
+  `python scripts/check_redlines.py --kind suppression --write --allow-growth --reason "<理由>"`
+  写入基线，并由 CODEOWNERS 审批该基线变更；
+  ② 红线专用 `# noqa: R<n> <理由>`（如 `# noqa: R4 合法日志文案`）与弱断言专用
+  `# noqa: weak-assertion <理由>`——不计入本基线，理由必填（缺理由由对应门禁单独报错）；
+  ③ `# type: ignore[code]  # 理由`——由 `scripts/check_type_ignore_reason.py` 校验理由，
+  仅 `tests/` 中无理由的 `# type: ignore[code]` 计入本基线。
+  红线 / 弱断言豁免须单独成行：`# noqa: R4, E501` 这类混用会整行按普通压制计入基线。
 - **`complexity-baseline.json`**（仓库根，先 `advisory`）：复用锁定版 Ruff
   `ruff check --isolated --select C901 --config lint.mccabe.max-complexity=15`，AST 定位
   `C901|<qualname>`（同类同名方法不冲突），只收录 >15 的函数；`--check` 拦截「新增超标函数」与
