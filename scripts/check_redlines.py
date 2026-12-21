@@ -3642,7 +3642,9 @@ def _kind_write(kind: str, args: argparse.Namespace) -> int:
     if previous is not None and growth and mode == "enforce" and not (args.allow_growth and args.reason.strip()):
         print(f"[FAIL] complexity 新增 {growth} 个超标函数，拒绝写入（enforce 模式须先拆分）", file=sys.stderr)
         return 1
-    if previous is not None and candidate == migrated_previous:
+    # 幂等判定对照未迁移的磁盘条目（与 suppression 分支同口径）：改名本身就是要落盘的键迁移，
+    # 与内存中已迁键的 ``migrated_previous`` 比较会把「仅 git mv、实测不变」恒判为无变化而早退。
+    if previous is not None and candidate == previous_files:
         print(f"complexity 基线无实质变化，不写盘（{path}）")
         return 0
     if previous is None:

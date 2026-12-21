@@ -1664,7 +1664,9 @@ def run_write_floors(
             updated_watermarks[path] = candidate
 
     now = args.now or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    changed = updated_floors != existing.floors or updated_watermarks != migrated_watermarks
+    # 幂等判定必须对照磁盘原值：与内存中已迁键的 ``migrated_watermarks`` 比较会让
+    # 「仅 git mv、实测不变」恒被判为无变化而早退，旧键永远留在清单里（迁键无法落盘）。
+    changed = updated_floors != existing.floors or updated_watermarks != existing.watermarks
     new_state = Floors(
         floors=updated_floors,
         history=existing.history,
