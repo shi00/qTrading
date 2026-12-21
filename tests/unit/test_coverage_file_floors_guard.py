@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -849,3 +850,121 @@ class TestRenameMapTrustAnchor:
         assert gate._load_rename_map("BASE") == {"core/a.py": "core/b.py"}
         assert seen["rev"] == "BASE"
         assert "不是 HEAD 祖先" in capsys.readouterr().err
+
+
+# ============================================================================
+# 高水位删键 / 改名缺失 / lower 审批（真实临时 git 仓库）
+# ============================================================================
+
+
+def _git_in(repo: Path, *args: str) -> str:
+    completed = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8", check=False)
+    assert completed.returncode == 0, f"git {' '.join(args)} 失败: {completed.stderr.strip()}"
+    return completed.stdout.strip()
+
+
+@pytest.fixture()
+def git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """真实临时 git 仓库（``git init``）。
+
+    删除 / 改名语义必须由 git 自身给出：伪造 ``detect_git_renames`` 的返回值会让「改名后新键
+    缺失」这类用例失去意义（被测函数依赖的就是 git 的 ``-M50%`` 映射）。
+    """
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git_in(repo, "init", "-q")
+    _git_in(repo, "config", "user.email", "unit@example.com")
+    _git_in(repo, "config", "user.name", "unit test")
+    _git_in(repo, "config", "commit.gpgsign", "false")
+    monkeypatch.setattr(gate, "ROOT", repo)
+    monkeypatch.setattr(gate.ratchet_common, "ROOT", repo)
+    monkeypatch.setattr(gate, "load_reevaluate_windows", lambda: {})
+    monkeypatch.setattr(gate, "load_source_scope", lambda: ([], []))
+    return repo
+
+
+def _commit_all(repo: Path, message: str) -> str:
+    _git_in(repo, "add", "-A")
+    _git_in(repo, "commit", "-q", "-m", message)
+    return _git_in(repo, "rev-parse", "HEAD")
+
+
+def _seed_watermark_repo(repo: Path, doc: dict, *source_paths: str) -> str:
+    """提交基准版本：``pyproject.toml`` + 过渡清单 + 受保护源码文件。"""
+    (repo / gate.PYPROJECT_NAME).write_text(PYPROJECT_TEXT, encoding="utf-8")
+    (repo / gate.FLOORS_NAME).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    for relative_path in source_paths or ("core/a.py",):
+        target = repo / relative_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x = 1\n", encoding="utf-8")
+    return _commit_all(repo, "base")
+
+
+def _guard_repo(repo: Path, base: str, *extra: str) -> int:
+    return gate.main(["--guard", "--floors", str(repo / gate.FLOORS_NAME), "--base", base, *extra])
+
+
+class TestGuardWatermarkDeletion:
+    """删除高水位条目不等于收紧：条目消失即回落到分层硬底线，只有文件物理删除才放行。"""
+
+    def test_rejects_removed_watermark_for_existing_file(self, git_repo, monkeypatch, capsys):
+        """文件仍在 HEAD 却删掉 watermarks 条目（如 9500bp → 硬底线）必须阻断。"""
+        _patch_head_config(monkeypatch)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _install_floors(git_repo, _watermark_doc({}))
+        assert _guard_repo(git_repo, base) == 1
+        assert "高水位条目消失" in capsys.readouterr().err
+
+    def test_allows_removed_watermark_for_deleted_file(self, git_repo, monkeypatch, capsys):
+        """文件已物理删除（HEAD 中亦无该路径）：条目随文件回收属于收紧。"""
+        _patch_head_config(monkeypatch)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _git_in(git_repo, "rm", "-q", "core/a.py")
+        _commit_all(git_repo, "delete core/a.py")
+        _install_floors(git_repo, _watermark_doc({}))
+        assert _guard_repo(git_repo, base) == 0
+        assert "guard: 通过" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(
+        ("head_watermarks", "expected", "message"),
+        [
+            ({}, 1, "改名后高水位条目消失"),
+            ({"core/b.py": {"bp": 9000, "missing": 2}}, 1, "改名不得降低水位"),
+            ({"core/b.py": {"bp": 9500, "missing": 2}}, 0, "guard: 通过"),
+            # 旧键仍在：判定侧经 -M50% 映射继承旧水位（CI 恒设 RATCHET_GIT_BASE），不算丢失。
+            ({"core/a.py": {"bp": 9500, "missing": 2}}, 0, "guard: 通过"),
+        ],
+    )
+    def test_rename_must_carry_watermark(self, git_repo, monkeypatch, capsys, head_watermarks, expected, message):
+        """``git mv`` 后旧键删除：新键缺失或更低都等于棘轮丢失（迁移正常/继承路径不得误判）。"""
+        _patch_head_config(monkeypatch)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        _git_in(git_repo, "mv", "core/a.py", "core/b.py")
+        _install_floors(git_repo, _watermark_doc(head_watermarks))
+        assert _guard_repo(git_repo, base) == expected
+        captured = capsys.readouterr()
+        assert message in (captured.out if expected == 0 else captured.err)
+
+
+class TestGuardWatermarkLowerApproval:
+    """高水位下调走与 ``floors`` 相同的 ``kind=lower`` 审批通道（新增条目 + 区间一致）。"""
+
+    def test_accepts_lowered_watermark_with_new_approval_entry(self, git_repo, monkeypatch, capsys):
+        _patch_head_config(monkeypatch)
+        base = _seed_watermark_repo(git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}))
+        doc = _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}}, history=[_lower_entry("core/a.py", 9500, 9400)])
+        _install_floors(git_repo, doc)
+        assert _guard_repo(git_repo, base) == 0
+        assert "guard: 通过" in capsys.readouterr().out
+
+    def test_rejects_reused_lower_entry_for_watermark(self, git_repo, monkeypatch, capsys):
+        """基准版本已有的 lower 条目不能复用来解释新的高水位下调。"""
+        _patch_head_config(monkeypatch)
+        history = [_lower_entry("core/a.py", 9600, 9500)]
+        base = _seed_watermark_repo(
+            git_repo, _watermark_doc({"core/a.py": {"bp": 9500, "missing": 2}}, history=history)
+        )
+        doc = _watermark_doc({"core/a.py": {"bp": 9400, "missing": 2}}, history=history)
+        _install_floors(git_repo, doc)
+        assert _guard_repo(git_repo, base) == 1
+        assert "只升不降" in capsys.readouterr().err

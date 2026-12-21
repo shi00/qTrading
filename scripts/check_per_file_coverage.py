@@ -24,7 +24,8 @@
   ``denominator = num_statements + num_branches``（启用分支时），
   ``missing = missing_lines + missing_branches``，``measured_bp = covered * 10000 // denominator``；
   判定为 OR 容忍（``measured_bp >= bp`` 或 ``missing <= 水位 missing``），按 50bp 整档抬升、
-  20bp 余量、封顶不超 ``cap``。高水位条目只升不降，删除/改名由 ``--write-floors`` 自动迁键。
+  20bp 余量、封顶不超 ``cap``。高水位条目只升不降，删除/改名由 ``--write-floors`` 自动迁键；
+  文件仍存在却删掉条目（或改名后新键缺失）等于放宽至分层硬底线，``--guard`` 一律阻断。
 
 判定优先级（冲突时前者优先）：**放宽例外 > 过渡清单 > 分层阈值 + 高水位**。放宽例外是机制内
 登记的文件级阈值（Windows 专属分支等平台性覆盖来源，带复核期），已是该文件的唯一门禁；若再叠加
@@ -37,7 +38,8 @@
 - ``--report``：分层达标率 + 过渡清单对账（实测 bp vs 水位），不阻断；
 - ``--guard [--base <rev>] [--main-tip <rev>]``：静态校验 schema、``enforce_layered`` 必须为
   true、过渡清单条目指向的文件必须存在（僵尸条目）、阈值/封顶/水位相对 ``--base``（默认
-  ``origin/main``）不得回退、``floors`` 不得新增、下调必须带新增 ``lower`` 审批条目；
+  ``origin/main``）不得回退（含「文件仍存在却删掉高水位条目」「改名后新键缺失」，两者都
+  等于回落到分层硬底线）、``floors`` 不得新增、下调必须带新增 ``lower`` 审批条目；
   ``--main-tip`` 下对「相对 base 抬升」强制校验 ``source_tree_sha == HEAD`` 源码树指纹
   （防 Merge Queue 批处理中陈旧实测合入）；
 - ``--write-floors``：按实测抬升/清理 ``floors`` 与 ``watermarks``，原子替换；必须提供
@@ -1194,43 +1196,60 @@ def _cap_violations(
     return violations
 
 
-def _watermark_violations(head: Floors, base: Floors) -> list[str]:
-    """高水位相对基准版本的回退项（只升不降；新增/删除条目允许——删除=收紧，新增=收紧）。"""
-    violations: list[str] = []
-    for path, base_wm in sorted(base.watermarks.items()):
-        head_wm = head.watermarks.get(path)
-        if head_wm is None:
-            continue  # 删除条目 = 收紧，始终允许
-        if head_wm.bp < base_wm.bp:
-            violations.append(f"{path}: 高水位 {head_wm.bp}bp < 基准 {base_wm.bp}bp（只升不降）")
-        if head_wm.missing > base_wm.missing:
-            violations.append(f"{path}: 高水位 missing {head_wm.missing} > 基准 {base_wm.missing}（只降不升）")
-    return violations
+def _watermark_violations(head: Floors, base: Floors, *, renames: Mapping[str, str] | None = None) -> list[str]:
+    """高水位相对基准版本的回退/绕过项（空列表即通过；只升不降，下调须新增 ``lower`` 审批条目）。
 
+    「删除条目」对 ``watermarks`` **不是收紧**：条目消失后该文件的判定回落到分层硬底线，
+    等于静默放宽。故这里显式拦截三类绕过：
 
-def _watermark_rename_violations(head: Floors, base: Floors, renames: Mapping[str, str]) -> list[str]:
-    """改名继承后的高水位单调性（``git mv`` + 新路径登记更低水位 = 变相回退）。
+    1. 文件仍存在于 HEAD 却删掉其高水位条目；
+    2. ``git mv`` 后旧键被删而新键缺失（旧条目已删、判定侧无从继承）；
+    3. 改名后在新路径登记更低水位 / 更大 ``missing``（新路径优先命中即绕过「只升不降」）。
 
-    ``run_check`` 的判定经 ``-M50%`` 重命名映射继承旧路径水位，因此仅「旧条目消失」并不
-    放宽；但若同时在新路径登记一条更低的水位，本路径优先命中即绕过「只升不降」。这里按
-    同一映射比对，把该组合判为违规。
+    改名比对与判定侧的继承共用 ``renames``（``-M50%`` 映射），避免两份逻辑各自演化；旧键仍在
+    时不视为丢失（判定侧继承旧水位，``--write-floors`` 下轮迁键）。仅「文件已物理删除」
+    （``HEAD`` 中亦无该路径）放行；``zero: true`` 的 0 语句保留不删键，不落入删除分支。
     """
     violations: list[str] = []
-    for old_path, base_wm in sorted(base.watermarks.items()):
-        new_path = renames.get(old_path)
-        if new_path is None or new_path == old_path:
+    for path, base_wm in sorted(base.watermarks.items()):
+        new_path = renames.get(path) if renames else None
+        if new_path is not None and new_path != path:
+            renamed_wm = head.watermarks.get(new_path)
+            if renamed_wm is None:
+                # 旧键仍在：判定侧经 ``-M50%`` 映射继承旧水位（下轮 ``--write-floors`` 再迁键），
+                # 棘轮未丢失；只有旧键也一并消失才是真的回落到硬底线。
+                if path not in head.watermarks:
+                    violations.append(
+                        f"{path} → {new_path}: 改名后高水位条目消失（旧条目已删且新路径未登记，"
+                        "判定侧无从继承，等于放宽至分层硬底线）"
+                    )
+            else:
+                if renamed_wm.bp < base_wm.bp and not _has_new_lower_for(head, base, path, base_wm.bp, renamed_wm.bp):
+                    violations.append(
+                        f"{path} → {new_path}: 改名后高水位 {renamed_wm.bp}bp < 原 {base_wm.bp}bp"
+                        f"（改名不得降低水位；确需下调须在 history 新增 path={path} 的 kind=lower 条目"
+                        "并填写 reason / approved_by）"
+                    )
+                if renamed_wm.missing > base_wm.missing:
+                    violations.append(
+                        f"{path} → {new_path}: 改名后高水位 missing {renamed_wm.missing} > 原 {base_wm.missing}（只降不升）"
+                    )
             continue
-        head_wm = head.watermarks.get(new_path)
+        head_wm = head.watermarks.get(path)
         if head_wm is None:
-            continue  # 未登记新条目：判定侧继承旧水位，不存在回退
-        if head_wm.bp < base_wm.bp:
+            if _file_text_in_rev("HEAD", path) is not None:
+                violations.append(
+                    f"{path}: 高水位条目消失，但文件仍存在于 HEAD（删除高水位条目等于放宽至分层硬底线；"
+                    "确需下调须在 history 新增 kind=lower 条目并填写 reason / approved_by）"
+                )
+            continue  # 文件已物理删除：条目随文件回收，属于收紧
+        if head_wm.bp < base_wm.bp and not _has_new_lower_for(head, base, path, base_wm.bp, head_wm.bp):
             violations.append(
-                f"{old_path} → {new_path}: 改名后高水位 {head_wm.bp}bp < 原 {base_wm.bp}bp（改名不得降低水位）"
+                f"{path}: 高水位 {head_wm.bp}bp < 基准 {base_wm.bp}bp（只升不降；确需下调须在 history "
+                "新增 kind=lower 条目并填写 reason / approved_by）"
             )
         if head_wm.missing > base_wm.missing:
-            violations.append(
-                f"{old_path} → {new_path}: 改名后高水位 missing {head_wm.missing} > 原 {base_wm.missing}（只降不升）"
-            )
+            violations.append(f"{path}: 高水位 missing {head_wm.missing} > 基准 {base_wm.missing}（只降不升）")
     return violations
 
 
@@ -1317,10 +1336,9 @@ def run_guard(
         raise CoverageDataError(f"{base_rev}:{FLOORS_NAME} 不是合法 JSON: {exc}") from exc
     base_floors = validate_floors(base_floors_raw, base_default, base_layered)
     violations.extend(_floors_violations(floors, base_floors))
-    violations.extend(_watermark_violations(floors, base_floors))
-    if base_floors.watermarks:
-        # 改名继承：按与判定侧同源的 ``-M50%`` 映射比对旧路径水位与新路径条目。
-        violations.extend(_watermark_rename_violations(floors, base_floors, _load_rename_map(base_rev)))
+    # 高水位比对与改名继承共用同一 ``-M50%`` 映射（v1 基准无 watermarks 时无需触 git）。
+    base_renames = _load_rename_map(base_rev) if base_floors.watermarks else {}
+    violations.extend(_watermark_violations(floors, base_floors, renames=base_renames))
 
     if violations:
         _print_violations(violations)
@@ -1343,7 +1361,9 @@ def run_guard(
                 f"{main_tip}:{PYPROJECT_NAME}",
             )
             tip_floors = validate_floors(json.loads(tip_text), tip_default, tip_layered)
-            tip_violations = _watermark_violations(floors, tip_floors)
+            # 陈旧分支删除主干新建档路径的高水位条目同样视为放宽，故 tip 比对也带改名映射。
+            tip_renames = _load_rename_map(main_tip) if tip_floors.watermarks else {}
+            tip_violations = _watermark_violations(floors, tip_floors, renames=tip_renames)
             for path, tip_bp in sorted(tip_floors.floors.items()):
                 head_bp = floors.floors.get(path)
                 if head_bp is not None and head_bp < tip_bp:
