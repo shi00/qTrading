@@ -3551,9 +3551,12 @@ def _kind_write(kind: str, args: argparse.Namespace) -> int:
     if kind == "suppression":
         if snapshot is not None:
             snap_entries = typing.cast(list[dict[str, typing.Any]], snapshot["data"].get("entries") or [])
+            # 快照条目携带冻结次数：必须按次数展开。逐条重建单次 hit 会把 N 处压成 1 处，
+            # 写回即伪造「只减」，随后常驻 --check 的 live 扫描会把这 N-1 处判为新增而永久报红。
             hits = [
                 RedlineHit("suppression", str(entry["path"]), 1, str(entry["kind"]), str(entry["detail"]))
                 for entry in snap_entries
+                for _ in range(max(1, int(entry.get("count", 1))))
             ]
         else:
             hits = _collect_suppression_hits()

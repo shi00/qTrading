@@ -2646,6 +2646,40 @@ class TestSuppressionRatchet:
         assert "无实质变化" in out.getvalue()
         assert target.read_text(encoding="utf-8") == before
 
+    def test_write_from_snapshot_preserves_counts(self, tmp_path, monkeypatch):
+        """快照条目携带冻结次数：写回必须按次数展开，不得把 N 处压成 1 处。"""
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {})
+        entry = self._frozen_suppression("app/x.py", "line_noqa", "行尾压制: x = 1")
+        entry["count"] = 3
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document([entry])), encoding="utf-8")
+        shrunk = dict(entry, count=2)  # 快照实测仍在 2 处：只允许 3 → 2，不得压成 1
+        snapshot = tmp_path / "suppressions.json"
+        snapshot.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "metric": "suppressions",
+                    "source_sha": "a" * 40,
+                    "source_tree_sha": "b" * 64,
+                    "pyproject_sha256": "",
+                    "data": {"entries": [shrunk]},
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        args = module._build_parser().parse_args(
+            ["--kind", "suppression", "--write", "--baseline", str(target), "--snapshot", str(snapshot)]
+        )
+        with module._scan_context():
+            assert module._kind_write("suppression", args) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["entries"][0]["count"] == 2
+        assert document["history"][-1]["kind"] == "shrink"
+
 
 class TestComplexityRatchet:
     """--kind complexity：Ruff C901 + AST 限定名（advisory → enforce 单调）。"""
