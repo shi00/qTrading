@@ -3578,8 +3578,12 @@ def _kind_write(kind: str, args: argparse.Namespace) -> int:
         previous_entries = typing.cast(list[dict[str, typing.Any]], previous["entries"]) if previous is not None else []
         # 实测侧已是新路径（不迁移）；改名的增量计数必须迁移基线侧，否则改名本身会被判成扩增。
         previous_migrated = _migrate_entries("suppression", previous_entries, renames)
-        previous_count = sum(int(entry["count"]) for entry in previous_migrated)
-        added = int(payload["count"]) - previous_count
+        # 逐指纹判定扩增（与 --check 的 ``seen - frozen`` 同口径）：总计数相抵的
+        # 「删 1 处旧压制 + 增 1 处新高危压制」不得绕过硬锁；同指纹出现次数增加亦算扩增。
+        # 该守卫同时保证写盘条目恒为单调 min：added == 0 ⇒ 实测指纹集合 ⊆ 迁移后基线
+        # 且逐指纹计数不增，因此 payload 条目本身就等于 min(基线, 实测)，绝无新指纹落盘。
+        added_counter = _entry_counts(head_entries) - _entry_counts(previous_migrated)
+        added = sum(added_counter.values())
         if previous is not None and added > 0 and not (args.allow_growth and args.reason.strip()):
             print(
                 f"[FAIL] {kind} 出现 {added} 处扩增，拒绝写入（硬锁 0 新增；"

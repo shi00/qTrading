@@ -2880,6 +2880,97 @@ class TestSuppressionRatchet:
         assert document["entries"][0]["count"] == 2
         assert document["history"][-1]["kind"] == "shrink"
 
+    def _write_args(self, target: Path, *extra: str) -> list[str]:
+        return [
+            "--kind",
+            "suppression",
+            "--write",
+            "--baseline",
+            str(target),
+            "--now",
+            "2026-12-21T00:00:00Z",
+            *extra,
+        ]
+
+    def test_write_blocks_new_suppression_when_total_count_equal(self, tmp_path, monkeypatch):
+        """P1-4：删 1 处旧压制 + 增 1 处新高危压制（总计数相抵）不得被写回洗白。"""
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {})
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        stale = self._frozen_suppression("app/old.py", "line_noqa", "行尾压制: x = 1")
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document([stale])), encoding="utf-8")
+        before = target.read_text(encoding="utf-8")
+        # 旧压制随文件删除而消失，同时在另一文件新增 1 处高危压制：总计数仍为 1。
+        self._write(tmp_path, "app/new.py", "y = 2  # noqa: E501\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(self._write_args(target)) == 1
+        assert "硬锁 0 新增" in err.getvalue()
+        assert target.read_text(encoding="utf-8") == before
+
+    def test_write_blocks_count_swap_within_same_file(self, tmp_path, monkeypatch):
+        """同文件内「同指纹出现次数减少 + 新指纹出现」也不得用总计数相抵绕过。"""
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {})
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        kept = dict(self._frozen_suppression("app/mix.py", "line_noqa", "行尾压制: if a:"), count=2)
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document([kept])), encoding="utf-8")
+        before = target.read_text(encoding="utf-8")
+        self._write(tmp_path, "app/mix.py", "if a:  # noqa: E501\n    x = 1\nif b:  # noqa: E501\n    y = 2\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(self._write_args(target)) == 1
+        assert "硬锁 0 新增" in err.getvalue()
+        assert target.read_text(encoding="utf-8") == before
+
+    def test_write_real_shrink_keeps_min_counts_only(self, tmp_path, monkeypatch):
+        """真实收缩：写回只保留 min(基线, 实测) 指纹集合，绝不引入新指纹。"""
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {})
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        kept = dict(self._frozen_suppression("app/keep.py", "line_noqa", "行尾压制: keep = 1"), count=2)
+        gone = self._frozen_suppression("app/gone.py", "line_noqa", "行尾压制: gone = 1")
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document([kept, gone])), encoding="utf-8")
+        self._write(tmp_path, "app/keep.py", "keep = 1  # noqa: E501\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert module.main(self._write_args(target)) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert document["entries"] == [dict(kept, count=1)]  # min(2, 1)；gone.py 指纹已删除
+        assert document["history"][-1]["kind"] == "shrink"
+
+    def test_write_growth_requires_allow_growth_and_reason(self, tmp_path, monkeypatch):
+        """合法新增：必须 --allow-growth + --reason 才落盘，且 history 记录 grow 理由。"""
+        import check_redlines as module
+
+        monkeypatch.setattr(module, "_load_rename_map", lambda _doc=None: {})
+        monkeypatch.setattr(module, "ROOT", tmp_path)
+        kept = self._frozen_suppression("app/keep.py", "line_noqa", "行尾压制: keep = 1")
+        target = tmp_path / "suppressions-baseline.json"
+        target.write_text(json.dumps(self._kind_document([kept])), encoding="utf-8")
+        self._write(tmp_path, "app/keep.py", "keep = 1  # noqa: E501\n")
+        self._write(tmp_path, "app/extra.py", "extra = 2  # noqa: E501\n")
+        before = target.read_text(encoding="utf-8")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            assert module.main(self._write_args(target)) == 1
+        assert "硬锁 0 新增" in err.getvalue()
+        # --allow-growth 缺少 --reason 不是有效审批留痕，仍须拦截。
+        with contextlib.redirect_stderr(io.StringIO()):
+            assert module.main(self._write_args(target, "--allow-growth")) == 1
+        assert target.read_text(encoding="utf-8") == before
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert module.main(self._write_args(target, "--allow-growth", "--reason", "存量迁移补登压制")) == 0
+        document = json.loads(target.read_text(encoding="utf-8"))
+        assert {entry["path"] for entry in document["entries"]} == {"app/extra.py", "app/keep.py"}
+        assert document["history"][-1]["kind"] == "grow"
+        assert document["history"][-1]["reason"] == "存量迁移补登压制"
+
 
 class TestComplexityRatchet:
     """--kind complexity：Ruff C901 + AST 限定名（advisory → enforce 单调）。"""
