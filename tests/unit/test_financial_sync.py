@@ -7,7 +7,7 @@ from unittest.mock import patch, MagicMock, AsyncMock, PropertyMock
 import pandas as pd
 
 from core.i18n import Message
-from data.sync.financial import FinancialSyncStrategy, _status_data_date
+from data.sync.financial import FinancialSyncStrategy, _safe_close_date, _status_data_date
 from data.sync.base import SyncResult, SyncStatus
 from data.persistence.daos.base_dao import EngineDisposedError
 from utils.time_utils import get_now
@@ -2447,8 +2447,7 @@ class TestIncrementalBatchStatus:
     async def test_batch_all_success_no_status_override(self):
         """全部成功时不传 status 参数（默认 "success"）。"""
         ctx = make_ctx()
-        yesterday = get_now() - datetime.timedelta(days=1)
-        ctx.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": yesterday})
+        ctx.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": datetime.datetime(2024, 10, 18)})
         ctx.api.get_disclosure_date = AsyncMock(
             return_value=pd.DataFrame(
                 {
@@ -2460,7 +2459,9 @@ class TestIncrementalBatchStatus:
         )
         ctx.cache.financial_dao.save_financial_reports = AsyncMock(return_value=1)
         strategy = FinancialSyncStrategy(ctx)
-        result = await strategy.run()
+        # R003-D03-02：只有可封闭日（<= today - 1）才写 success 水位，故冻结时钟在交易日 16:00。
+        with patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 21, 16)):
+            result = await strategy.run()
         assert result is not None
         status_calls = [
             c for c in ctx.cache.sync_dao.update_sync_status.call_args_list if c[0][0] == "financial_reports"
@@ -2728,13 +2729,13 @@ class TestFinancialDisclosureCheckpoint:
         assert result2.status == SyncStatus.PARTIAL.value
         assert a_attempts["count"] == 2
 
-        # 第三轮：A 恢复 → 19 日解决后检查点才能推进到当天，pending 清空
+        # 第三轮：A 恢复 → 19 日解决后检查点推进到可封闭上界（10-23 16:00 → 10-22），pending 清空
         a_failing["value"] = False
         ctx.cache.sync_dao.update_sync_status.reset_mock()
         b_saves_before = saved_codes.count("000002.SZ")
         with _patch_app_state(store), run_at(datetime.datetime(2024, 10, 23, 16, 0)):
             result3 = await strategy.run()
-        assert store.values["financial_disclosure_checkpoint"] == "20241023"
+        assert store.values["financial_disclosure_checkpoint"] == "20241022"
         assert _load_pending_disclosure_targets(store.values.get("financial_disclosure_pending")) == {}
         assert result3.status == SyncStatus.SUCCESS.value
         assert "000001.SZ" in saved_codes
@@ -2745,7 +2746,7 @@ class TestFinancialDisclosureCheckpoint:
 
     @pytest.mark.asyncio
     async def test_empty_payload_is_not_failure_and_checkpoint_advances(self):
-        """合法空数据（未披露/无报告）不写 pending、不标记失败，检查点正常推进。"""
+        """合法空数据（未披露/无报告）不写 pending、不标记失败，检查点推进到可封闭上界。"""
         from data.sync.financial import _load_pending_disclosure_targets
 
         ctx = make_ctx()
@@ -2770,7 +2771,8 @@ class TestFinancialDisclosureCheckpoint:
         assert result.status == SyncStatus.SUCCESS.value
         ctx.cache.financial_dao.save_financial_reports.assert_not_awaited()
         assert _load_pending_disclosure_targets(store.values.get("financial_disclosure_pending")) == {}
-        assert store.values["financial_disclosure_checkpoint"] == "20241021"
+        # R003-D03-02：10-21 16:00 运行时 10-21 尚未收齐（盘后披露仍在入库），检查点停在 10-20。
+        assert store.values["financial_disclosure_checkpoint"] == "20241020"
         day19_calls = _financial_status_calls(ctx, datetime.date(2024, 10, 19))
         assert day19_calls and day19_calls[0].args[2] == 0
         assert "status" not in day19_calls[0].kwargs
@@ -2858,7 +2860,8 @@ class TestFinancialDisclosureCheckpoint:
             await strategy.run()
 
         assert ctx.api.get_disclosure_date.await_count == _LEGACY_DISCLOSURE_BACKFILL_DAYS + 1
-        assert store.values["financial_disclosure_checkpoint"] == "20241021"
+        # 抓取上界仍为今日（10-21），但可封闭上界为 10-20。
+        assert store.values["financial_disclosure_checkpoint"] == "20241020"
 
     @pytest.mark.asyncio
     async def test_checkpoint_never_regresses_when_ahead_of_clock(self):
@@ -2877,6 +2880,146 @@ class TestFinancialDisclosureCheckpoint:
 
         assert store.values["financial_disclosure_checkpoint"] == "20241025"
         ctx.api.get_disclosure_date.assert_not_awaited()
+
+
+class TestFinancialSafeCloseDate:
+    """R003-D03-02: 可封闭上界 = 抓取上界 - 1 天；凌晨（< 6 点）再回退一天。"""
+
+    def test_afternoon_run_closes_through_yesterday(self):
+        assert _safe_close_date(datetime.datetime(2024, 10, 21, 16, 30)) == datetime.date(2024, 10, 20)
+
+    def test_cutoff_hour_six_still_closes_through_yesterday(self):
+        assert _safe_close_date(datetime.datetime(2024, 10, 21, 6, 0)) == datetime.date(2024, 10, 20)
+
+    def test_early_morning_run_closes_through_two_days_ago(self):
+        """凌晨运行时前一日的夜间入库可能未完成，可封闭上界再回退一天。"""
+        assert _safe_close_date(datetime.datetime(2024, 10, 21, 5, 59)) == datetime.date(2024, 10, 19)
+
+
+class TestFinancialDisclosureSafeClose:
+    """R003-D03-02/R22: 未封闭日（当日/前一日）抓取幂等落库，但不封闭检查点与成功水位。"""
+
+    @pytest.mark.asyncio
+    async def test_today_empty_disclosure_does_not_close_checkpoint(self):
+        """交易日 16:30 跑增量且当日披露返回空：检查点只能停在 today - 1。"""
+        ctx = make_ctx()
+        ctx.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": datetime.datetime(2024, 10, 18)})
+        ctx.api.get_disclosure_date = AsyncMock(return_value=None)
+        store = _FakeAppStateStore({"financial_disclosure_checkpoint": "20241018"})
+        strategy = FinancialSyncStrategy(ctx)
+
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 21, 16, 30)),
+        ):
+            result = await strategy.run()
+
+        assert result.status == SyncStatus.SUCCESS.value
+        assert store.values["financial_disclosure_checkpoint"] == "20241020"
+        # 当日未封闭：不得写 financial_reports 的 success 水位（否则 last_data_date 跨越未完成日）
+        assert _financial_status_calls(ctx, datetime.date(2024, 10, 21)) == []
+        # 已封闭日（19/20）照常写成功水位
+        for day in (datetime.date(2024, 10, 19), datetime.date(2024, 10, 20)):
+            calls = _financial_status_calls(ctx, day)
+            assert calls and "status" not in calls[0].kwargs
+
+    @pytest.mark.asyncio
+    async def test_next_day_rescan_backfills_late_disclosure(self):
+        """当日空返回不封闭检查点 → 次日重扫前一日，盘后披露被抓取落库后才封闭该日。"""
+        ctx = make_ctx()
+        ctx.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": datetime.datetime(2024, 10, 18)})
+        _wire_per_stock_core_apis(ctx)
+        ctx.api.get_disclosure_date = AsyncMock(return_value=None)
+        saved: list[str] = []
+
+        async def save(df, conn=None):
+            saved.append(df["ts_code"].iloc[0])
+            return len(df)
+
+        ctx.cache.financial_dao.save_financial_reports = AsyncMock(side_effect=save)
+        store = _FakeAppStateStore({"financial_disclosure_checkpoint": "20241018"})
+        strategy = FinancialSyncStrategy(ctx)
+
+        # 第 1 轮：10-21 16:30 跑，当日披露为空 → 只封闭到 10-20。
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 21, 16, 30)),
+        ):
+            await strategy.run()
+        assert store.values["financial_disclosure_checkpoint"] == "20241020"
+        assert saved == []
+
+        # 第 2 轮：次日 16:30，10-21 的盘后披露此时才可见。
+        def disclosure(date=None, **kwargs):
+            if date == "20241021":
+                return pd.DataFrame({"ts_code": ["000001.SZ"], "end_date": ["20240930"]})
+            return None
+
+        ctx.api.get_disclosure_date = AsyncMock(side_effect=disclosure)
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 22, 16, 30)),
+        ):
+            result = await strategy.run()
+
+        assert "000001.SZ" in saved
+        assert store.values["financial_disclosure_checkpoint"] == "20241021"
+        day21_calls = _financial_status_calls(ctx, datetime.date(2024, 10, 21))
+        assert day21_calls and "status" not in day21_calls[0].kwargs
+        assert result.status == SyncStatus.SUCCESS.value
+
+    @pytest.mark.asyncio
+    async def test_checkpoint_out_of_order_runs_keep_max_value(self):
+        """R22: 时钟回拨（乱序写）时检查点保持最大值，写入序列单调不降。"""
+        ctx = make_ctx()
+        ctx.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": datetime.datetime(2024, 10, 18)})
+        ctx.api.get_disclosure_date = AsyncMock(return_value=None)
+        store = _FakeAppStateStore({"financial_disclosure_checkpoint": "20241018"})
+        strategy = FinancialSyncStrategy(ctx)
+
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 23, 16)),
+        ):
+            await strategy.run()
+        assert store.values["financial_disclosure_checkpoint"] == "20241022"
+
+        # 乱序：时钟回拨到 10-20 再跑，窗口为空，不得把检查点写回更小值。
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 20, 16)),
+        ):
+            await strategy.run()
+
+        assert store.values["financial_disclosure_checkpoint"] == "20241022"
+        written = [value for key, value in store.max_writes if key == "financial_disclosure_checkpoint"]
+        assert written == sorted(written)
+
+    @pytest.mark.asyncio
+    async def test_corporate_action_open_day_saves_without_watermark(self):
+        """未封闭日企业行动照常抓取落库，但不写该日 success 水位。"""
+        ctx = make_ctx()
+        ctx.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": datetime.datetime(2024, 10, 18)})
+        ctx.api.get_disclosure_date = AsyncMock(return_value=None)
+        store = _FakeAppStateStore({"financial_disclosure_checkpoint": "20241020"})
+        strategy = FinancialSyncStrategy(ctx)
+
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 21, 16, 30)),
+        ):
+            result = await strategy.run()
+
+        assert result.status == SyncStatus.SUCCESS.value
+        # 未封闭日 10-21：四表照常抓取并落库（幂等 UPSERT）
+        ctx.cache.financial_dao.save_fina_forecast.assert_awaited()
+        ctx.cache.express_dao.save_express.assert_awaited()
+        ctx.cache.financial_dao.save_dividend.assert_awaited()
+        ctx.cache.financial_dao.save_repurchase.assert_awaited()
+        # 但不写该日成功水位，检查点停在上一可封闭日（下一轮窗口仍含 10-21）
+        status_dates = {c.args[1] for c in ctx.cache.sync_dao.update_sync_status.await_args_list}
+        assert datetime.date(2024, 10, 21) not in status_dates
+        assert store.values["financial_disclosure_checkpoint"] == "20241020"
 
 
 class TestFinancialDisclosureColdStartWatermark:
@@ -3195,9 +3338,41 @@ class TestFinancialCorporateActionRecovery:
         assert result2.status == SyncStatus.SUCCESS.value
         assert _load_pending_corporate_targets(store.values.get(self._CORPORATE_KEY)) == {}
         assert {c.kwargs.get("ann_date") for c in ctx.api.get_forecast.await_args_list} == {"20241021"}
-        # 已成功表不重复补抓，仅重试未解决 (日期, 表)
-        ctx.api.get_dividend.assert_not_awaited()
+        # R003-D03-02：10-21 在次日仍属「未封闭日」（窗口沿用检查点 20241020+1），
+        # 重扫时四表都重新抓取（幂等 UPSERT），只有离开窗口的 pending-only 日期才只补未解决表
+        # （见 test_pending_only_date_retries_unresolved_tables_only）。
+        ctx.api.get_dividend.assert_awaited()
         assert set(batch_tables) == {"fina_forecast", "express", "dividend", "repurchase"}
+
+    @pytest.mark.asyncio
+    async def test_pending_only_date_retries_unresolved_tables_only(self):
+        """检查点已越过该日（pending-only 日期）时仅重试未解决表，不重抓已成功表。"""
+        from data.sync.financial import _load_pending_corporate_targets
+
+        ctx = make_ctx()
+        ctx.cache.sync_dao.get_sync_status = AsyncMock(return_value={"last_sync_date": datetime.datetime(2024, 10, 18)})
+        ctx.api.get_disclosure_date = AsyncMock(return_value=None)
+        # 检查点已到 10-22（窗口为空），10-21 只剩 fina_forecast 未解决 → pending-only 重试。
+        store = _FakeAppStateStore(
+            {
+                "financial_disclosure_checkpoint": "20241022",
+                "financial_corporate_action_pending": '{"20241021": ["fina_forecast"]}',
+            }
+        )
+        strategy = FinancialSyncStrategy(ctx)
+
+        with (
+            _patch_app_state(store),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 22, 16)),
+        ):
+            result = await strategy.run()
+
+        assert result.status == SyncStatus.SUCCESS.value
+        assert {c.kwargs.get("ann_date") for c in ctx.api.get_forecast.await_args_list} == {"20241021"}
+        # 已成功表不重复补抓
+        ctx.api.get_dividend.assert_not_awaited()
+        ctx.api.get_repurchase.assert_not_awaited()
+        assert _load_pending_corporate_targets(store.values.get(self._CORPORATE_KEY)) == {}
 
     @pytest.mark.asyncio
     async def test_save_failure_marks_save_failed_and_retries(self):
@@ -3243,9 +3418,10 @@ class TestFinancialCorporateActionRecovery:
             setattr(ctx.api, cfg["api"], AsyncMock(return_value=pd.DataFrame()))
         strategy = FinancialSyncStrategy(ctx)
 
+        # R003-D03-02：10-21 需为可封闭日（<= today - 1）才会写 success 水位，冻结时钟在 10-22 16:00。
         with (
             _patch_app_state(store),
-            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 21, 16)),
+            patch("data.sync.financial.get_now", return_value=datetime.datetime(2024, 10, 22, 16)),
         ):
             result = await strategy.run()
 
@@ -3258,6 +3434,10 @@ class TestFinancialCorporateActionRecovery:
         ]
         assert len(empty_calls) == len(batch_tables)
         assert all(c.args[2] == 0 and "status" not in c.kwargs for c in empty_calls)
+        # 未封闭日（10-22）只落库、不写该日 success 水位，避免把仍在发布的当日公告伪装成已收齐。
+        assert not [
+            c for c in ctx.cache.sync_dao.update_sync_status.await_args_list if c.args[1] == datetime.date(2024, 10, 22)
+        ]
 
     @pytest.mark.asyncio
     async def test_permission_denied_is_distinct_from_failure_and_not_retried(self):
@@ -3602,5 +3782,6 @@ class TestFinancialCooperativeCancellation:
 
         assert result2.status == SyncStatus.SUCCESS.value
         assert "000006.SZ" in saved
-        assert store.values["financial_disclosure_checkpoint"] == "20241021"
+        # R003-D03-02：检查点推进到可封闭上界（10-21 16:00 → 10-20），当日不封闭。
+        assert store.values["financial_disclosure_checkpoint"] == "20241020"
         assert _load_pending_disclosure_targets(store.values.get("financial_disclosure_pending")) == {}

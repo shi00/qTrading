@@ -57,6 +57,30 @@ _FINANCIAL_DISCLOSURE_FAILED_DAYS_KEY = "financial_disclosure_failed_days"
 # 无检查点（升级/新建）时选定的历史补抓窗口，避免沿用「最近尝试时间」直接跳过旧失败日。
 _LEGACY_DISCLOSURE_BACKFILL_DAYS = 30
 
+# R003-D03-02: 披露日「可封闭上界」相对抓取上界（今日）的回退天数。
+# 定期报告、业绩预告/快报、分红、回购多在 15:30–23:59 盘后披露并夜间入库，16:00/16:30
+# 日更时查询当日清单往往只返回早盘部分。若把当日空返回当作「已完成」封闭检查点，次日
+# 从 checkpoint + 1 起跳就永久漏采当日盘后披露。故当日及前一日只抓取落库、不封闭水位。
+_SAFE_CLOSE_LAG_DAYS = 1
+# 凌晨（hour < 6）运行时前一日的夜间入库可能尚未完成，可封闭上界再回退一天。
+_SAFE_CLOSE_EARLY_HOUR = 6
+
+
+def _safe_close_date(now: datetime.datetime) -> datetime.date:
+    """返回「可封闭上界」：只有早于等于该日的披露日才可认为已收齐。
+
+    R003-D03-02/R22: 抓取上界（``now.date()``）与可封闭上界必须分离，二者混用会让
+    当日盘后披露被检查点永久越过。时间源统一取调用方传入的 ``get_now()``，便于测试
+    冻结时钟，不引入新的隐式全局时间源。
+
+    NOTE(lazy): 未封闭日下一轮整日重扫，不持久化「该日已解决的 target 集合」。
+    ceiling: 每次日更约多一天披露目标的 API 调用量（已落库目标经 UPSERT 幂等重写）。
+    upgrade: 峰值披露季 Tushare 配额不足或日更时长超阈值时，改为持久化未封闭日的已解决集合。
+    """
+    lag = _SAFE_CLOSE_LAG_DAYS + (1 if now.hour < _SAFE_CLOSE_EARLY_HOUR else 0)
+    return now.date() - datetime.timedelta(days=lag)
+
+
 # D05-F01: 全量轮次的「未完成股票目标」持久状态。
 # 全量按股票处理并以 step4 marker 断点续传；失败股票不写 marker，但批次尾部仍写
 # financial_reports 的 last_sync_date（partial 亦作为「最近尝试时间」推进），导致下一轮
@@ -853,6 +877,11 @@ class FinancialSyncStrategy(ISyncStrategy):
         success/empty/failed；失败或取消未处理的目标写入 pending 集合并在后续轮次
         优先重试。检查点仅当早于候选日的全部披露目标均已解决后才单调推进，因此
         任一失败日不会被后续成功日跨过。
+
+        R003-D03-02：抓取上界（今日）与可封闭上界（``_safe_close_date``）分离。当日
+        与前一日的披露清单在 16:00/16:30 日更时尚未收齐（盘后 15:30–23:59 披露、夜间
+        入库），这些日子照常抓取并幂等 UPSERT，但不写 success 水位、不推进检查点，
+        避免次日从 checkpoint + 1 起跳永久漏采盘后披露。
         """
         if self._cancel_requested():
             await self._record_cancelled_watermark(result_accumulator, "Incremental")
@@ -877,7 +906,11 @@ class FinancialSyncStrategy(ISyncStrategy):
             await get_app_state(engine, _FINANCIAL_CORPORATE_ACTION_PENDING_KEY)
         )
 
-        today_date = get_now().date()
+        run_started_at = get_now()
+        # R003-D03-02/R22: 抓取上界（today_date）与可封闭上界（safe_close_date）分离——
+        # 窗口照常抓到 today_date，但只有 day <= safe_close_date 才允许封闭检查点与成功水位。
+        today_date = run_started_at.date()
+        safe_close_date = _safe_close_date(run_started_at)
         if checkpoint is not None:
             window_start = checkpoint + datetime.timedelta(days=1)
         else:
@@ -1115,6 +1148,11 @@ class FinancialSyncStrategy(ISyncStrategy):
                 has_earlier_blocker = any(d <= day for d in blocking_days) or any(d <= day for d in pending_days)
 
                 day_has_error = disclosure_failed or bool(unresolved)
+                # R003-D03-02/R22：day > safe_close_date 属「未封闭日」（盘后披露仍在陆续
+                # 入库）。真实失败/取消如实记录（均不推进水位），但全部成功时一律不写状态：
+                # 写 success 会越过未完成日的水位，写 failed/partial/empty 则把「数据尚未
+                # 收齐」伪装成失败或合法空（R21）。该日下一轮仍在窗口内，由幂等 UPSERT 重放。
+                day_closable = day <= safe_close_date
                 if cancelled_mid_day:
                     # 协作取消导致当日未处理完：写 cancelled（非 failed），不推进
                     # last_data_date；未解决目标已进入 pending，下轮恢复。
@@ -1140,7 +1178,7 @@ class FinancialSyncStrategy(ISyncStrategy):
                         day_saved,
                         status="partial",
                     )
-                else:
+                elif day_closable:
                     # D03-03: 存在更早的未解决日时以 partial 写入（不推进 last_data_date），
                     # 保持「已确认数据水位」不被跨越；无更早缺口时才写成功。
                     if has_earlier_blocker:
@@ -1157,12 +1195,16 @@ class FinancialSyncStrategy(ISyncStrategy):
                             day_saved,
                         )
 
-                # 检查点仅在「早于该日的所有披露目标均已解决」时推进（R22 单调写）。
+                # 检查点仅在「当日可封闭 且 早于该日的所有披露目标均已解决」时推进（R22 单调写）。
                 if day_has_error:
                     blocking_days.add(day)
                 else:
                     blocking_days.discard(day)
-                    if not any(d <= day for d in blocking_days) and not any(d <= day for d in pending_days):
+                    if (
+                        day_closable
+                        and not any(d <= day for d in blocking_days)
+                        and not any(d <= day for d in pending_days)
+                    ):
                         await set_app_state_max(
                             engine,
                             _FINANCIAL_DISCLOSURE_CHECKPOINT_KEY,
@@ -1251,11 +1293,11 @@ class FinancialSyncStrategy(ISyncStrategy):
 
         # Update sync status for aux tables (after all stocks processed).
         # 协作取消时 aux 行数只覆盖已提交部分，不得当作成功水位推进。
-        today = get_now().date()
+        # R003-D03-02/R22：成功水位以可封闭上界为准，不得写到尚未收齐的当日。
         if not cancelled and total_mainbz_rows > 0:
             await self.context.cache.sync_dao.update_sync_status(
                 "fina_mainbz",
-                today,
+                safe_close_date,
                 total_mainbz_rows,
             )
             logger.debug("[FinancialSync] fina_mainbz total: %s", total_mainbz_rows)
@@ -1263,7 +1305,7 @@ class FinancialSyncStrategy(ISyncStrategy):
         if not cancelled and total_audit_rows > 0:
             await self.context.cache.sync_dao.update_sync_status(
                 "fina_audit",
-                today,
+                safe_close_date,
                 total_audit_rows,
             )
             logger.debug("[FinancialSync] fina_audit total: %s", total_audit_rows)
@@ -1294,6 +1336,9 @@ class FinancialSyncStrategy(ISyncStrategy):
         (日期, 表) pending 集合并反映到 SyncResult。该集合与披露检查点解耦，检查点
         只表示「披露日已解决」，不得被改写为「全部数据已完成」。
 
+        R003-D03-02/R22：日期 > ``_safe_close_date`` 的未封闭日照常抓取落库，但不写
+        该日 success 水位（盘后公告当晚仍在发布，写水位会让次日窗口跳过该日）。
+
         Returns:
             True: 全部目标日期已处理完（无协作取消）。
             False: 循环前/循环中检测到协作取消，剩余目标已保留在 pending 中；
@@ -1311,6 +1356,9 @@ class FinancialSyncStrategy(ISyncStrategy):
         if not all_dates:
             return True
 
+        # R003-D03-02/R22：企业行动同样区分抓取上界与可封闭上界——盘后公告当晚仍在
+        # 陆续发布，未封闭日（今日/前一日/凌晨运行时的前两日）只落库、不写成功水位。
+        safe_close_date = _safe_close_date(get_now())
         pending_dirty = False
         if record_remaining_on_cancel:
             # 增量窗口先登记本轮全部 (日期, 表) 目标：取消/异常中断后剩余目标仍在
@@ -1384,11 +1432,14 @@ class FinancialSyncStrategy(ISyncStrategy):
                                 len(df),
                             )
 
-                    await self.context.cache.sync_dao.update_sync_status(
-                        table_name,
-                        date_obj,
-                        row_count,
-                    )
+                    # R003-D03-02/R22：未封闭日照常落库，但不写 success 水位（否则把
+                    # 仍在陆续发布的当日公告伪装成已收齐）；下一轮窗口仍含该日，UPSERT 幂等。
+                    if date_obj <= safe_close_date:
+                        await self.context.cache.sync_dao.update_sync_status(
+                            table_name,
+                            date_obj,
+                            row_count,
+                        )
                     outcome["saved"] = row_count
                     # 取数成功且无数据 = 合法空（与失败严格区分）。
                     outcome["status"] = "success" if df is not None and not df.empty else "empty"
