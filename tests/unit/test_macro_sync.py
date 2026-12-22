@@ -2548,3 +2548,64 @@ class TestMacroRunEntryHostCancelGuard:
         strategy._sync_index_weights.assert_not_awaited()
         # 宿主注入的轮次事件不得被子策略清除
         assert ctx.cancel_event.is_set() is True
+
+
+class TestMacroSyncMonthlyStaggeredPublish:
+    """R003-D03-01：CPI/PPI（次月 9-12 日）先于 M2（次月 10-15 日）发布，续传窗口错峰。
+
+    同步层职责边界：水位月（含）回拉后如实交出「缺口 NaN」，不得用 0/他行值伪造（R21）；
+    这些 NaN 在 UPSERT 边界被 MacroEconomy 的 null_protected coalesce 挡住，不会抹空
+    既有指标（语句级验证见 tests/unit/test_macro_dao.py::TestMacroEconomyNullProtected）。
+    """
+
+    @staticmethod
+    def _make_strategy(monthly_latest, frames):
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.engine = MagicMock()
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.api = MagicMock()
+        ctx.api.get_macro_data = AsyncMock(side_effect=lambda api_name, **_kw: frames[api_name])
+        ctx.api.get_cn_gdp = AsyncMock(return_value=None)
+        strategy = MacroSyncStrategy(ctx)
+        strategy.dao = MagicMock()
+        strategy.dao.get_macro_monthly_latest_dates = AsyncMock(return_value=monthly_latest)
+        strategy.dao.get_gdp_periods = AsyncMock(return_value=[])
+        strategy.dao.save_macro_economy = AsyncMock(return_value=2)
+        return strategy, ctx
+
+    @pytest.mark.asyncio
+    async def test_staggered_rerun_resumes_water_month_and_keeps_gaps(self):
+        """M2 停在上月、CPI/PPI 已到本月：各自从水位月起拉，缺口以 NaN 交库。"""
+        strategy, ctx = self._make_strategy(
+            {
+                "m2": datetime.date(2026, 8, 1),
+                "cpi": datetime.date(2026, 9, 1),
+                "ppi": datetime.date(2026, 9, 1),
+            },
+            {
+                "cn_m": pd.DataFrame({"period": ["202608"], "m2": [310.0], "m2_yoy": [8.1]}),
+                "cn_cpi": pd.DataFrame({"period": ["202609"], "cpi": [0.4]}),
+                "cn_ppi": pd.DataFrame({"period": ["202609"], "ppi": [-1.1]}),
+            },
+        )
+        result = SyncResult()
+        with (
+            patch("data.sync.macro.get_now", return_value=datetime.datetime(2026, 10, 20)),
+            patch("utils.config_handler.ConfigHandler.get_init_history_years", return_value=1),
+        ):
+            await strategy._sync_macro_monthly(result)
+
+        calls = {c.args[0]: c.kwargs["start_m"] for c in ctx.api.get_macro_data.call_args_list}
+        # 水位月含在内：改为次月会把该月缺口永久跳过（R22）
+        assert calls == {"cn_m": "202608", "cn_cpi": "202609", "cn_ppi": "202609"}
+
+        saved = strategy.dao.save_macro_economy.call_args.args[0]
+        by_period = saved.set_index("period")
+        prior = by_period.loc[datetime.date(2026, 8, 1)]
+        # 上月行本轮未取 CPI/PPI → NaN（不填 0、不借他行值），由 UPSERT coalesce 保护库里既有值
+        assert pd.isna(prior["cpi"]) and pd.isna(prior["ppi"])
+        assert float(prior["m2"]) == pytest.approx(310.0)
+        # 本月行尚无 M2 → NaN，不得伪造
+        assert pd.isna(by_period.loc[datetime.date(2026, 9, 1)]["m2"])
+        assert result.status == SyncStatus.SUCCESS.value

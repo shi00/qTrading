@@ -852,23 +852,27 @@ class MacroEconomy(Base):
     __tablename__ = "macro_economy"
     period = Column(Date, primary_key=True, info={"i18n": "col_end_date"})  # 非 col_<列名> 例外（OSS-01）
     publish_date = Column(Date, index=True)
-    m2 = Column(Numeric(20, 4))
-    m2_yoy = Column(Numeric(12, 4))
-    m1 = Column(Numeric(20, 4))
-    m1_yoy = Column(Numeric(12, 4))
-    m0 = Column(Numeric(20, 4))
-    m0_yoy = Column(Numeric(12, 4))
-    cpi = Column(Numeric(12, 4))
-    ppi = Column(Numeric(12, 4))
+    # R003-D03-01：月度指标错峰发布（CPI/PPI 次月 9-12 日、M2 次月 10-15 日），同步侧按
+    # m2/cpi/ppi 各自水位取数后 how="outer" 合并，滞后指标所在月的行在合并结果里是 NaN。
+    # 全额列声明 null_protected，使 UPSERT 更新分支走 coalesce(EXCLUDED, table)：本轮未取到的
+    # 指标不再把既有非空值抹成 NULL（R21/R22）。info 不进入 DDL，无需 Alembic 迁移。
+    m2 = Column(Numeric(20, 4), info={"null_protected": True})
+    m2_yoy = Column(Numeric(12, 4), info={"null_protected": True})
+    m1 = Column(Numeric(20, 4), info={"null_protected": True})
+    m1_yoy = Column(Numeric(12, 4), info={"null_protected": True})
+    m0 = Column(Numeric(20, 4), info={"null_protected": True})
+    m0_yoy = Column(Numeric(12, 4), info={"null_protected": True})
+    cpi = Column(Numeric(12, 4), info={"null_protected": True})
+    ppi = Column(Numeric(12, 4), info={"null_protected": True})
     # Phase 2D §3.2.6：cn_gdp 全链路补全（8 个 GDP 字段）
-    gdp = Column(Numeric(20, 4))
-    gdp_yoy = Column(Numeric(12, 4))
-    pi = Column(Numeric(20, 4))
-    pi_yoy = Column(Numeric(12, 4))
-    si = Column(Numeric(20, 4))
-    si_yoy = Column(Numeric(12, 4))
-    ti = Column(Numeric(20, 4))
-    ti_yoy = Column(Numeric(12, 4))
+    gdp = Column(Numeric(20, 4), info={"null_protected": True})
+    gdp_yoy = Column(Numeric(12, 4), info={"null_protected": True})
+    pi = Column(Numeric(20, 4), info={"null_protected": True})
+    pi_yoy = Column(Numeric(12, 4), info={"null_protected": True})
+    si = Column(Numeric(20, 4), info={"null_protected": True})
+    si_yoy = Column(Numeric(12, 4), info={"null_protected": True})
+    ti = Column(Numeric(20, 4), info={"null_protected": True})
+    ti_yoy = Column(Numeric(12, 4), info={"null_protected": True})
     created_at = Column(DateTime(timezone=False), server_default=text("now()"))
     updated_at = Column(DateTime(timezone=False), server_default=text("now()"))
 
