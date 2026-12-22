@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 import datetime
+from typing import cast
 from unittest.mock import MagicMock, AsyncMock, PropertyMock, patch
 import pandas as pd
 
@@ -2527,13 +2528,19 @@ class TestHistoricalSyncD03_07QualityFailClosed:
 
     @pytest.mark.asyncio
     async def test_quality_check_system_error_still_propagates(self):
-        """Given 质量校验抛系统级异常，When 历史同步执行，Then 仍向上传播（fail-closed 不改变传播边界）。"""
+        """Given 质量校验抛系统级异常，When 历史同步执行，Then 原异常向上传播且不被降级为 fail-closed 跳过。"""
         ctx = make_ctx()
         ctx.cache.get_cached_dates_for_table = AsyncMock(return_value={"20240614"})
         ctx.cache.get_bulk_sync_quality_scores = AsyncMock(side_effect=MemoryError("oom"))
         strategy = HistoricalSyncStrategy(ctx)
-        with pytest.raises(MemoryError):
-            await strategy._run_historical_sync(5, None, SyncResult())
+        result = SyncResult()
+        with pytest.raises(MemoryError) as exc_info:
+            await strategy._run_historical_sync(5, None, result)
+
+        assert str(exc_info.value) == "oom", "须传播质量校验抛出的原始系统级异常"
+        assert result.skipped == 0, "系统级异常路径不得把缓存日记为已跳过"
+        assert result.days_processed == 0, "系统级异常路径不得计入已完成天数"
+        assert "quality_check_unavailable" not in result.warnings, "系统级异常走传播路径，不得降级为 fail-closed"
 
 
 class TestHistoricalSyncD03_07DayResultAggregation:
@@ -2554,10 +2561,12 @@ class TestHistoricalSyncD03_07DayResultAggregation:
         calls = {"n": 0}
 
         async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
+            # 调用方（_run_historical_sync）恒传入独立临时 SyncResult，故此处收窄为 SyncResult。
+            day_result = cast(SyncResult, sync_result)
             calls["n"] += 1
             if calls["n"] == 1:
-                sync_result.failed_critical_tables.append("daily_quotes")
-                sync_result.status = SyncStatus.PARTIAL.value
+                day_result.failed_critical_tables.append("daily_quotes")
+                day_result.status = SyncStatus.PARTIAL.value
                 return False
             return True
 
@@ -2581,7 +2590,7 @@ class TestHistoricalSyncD03_07DayResultAggregation:
         ctx = make_ctx()
 
         async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
-            sync_result.failed_critical_tables.append("daily_quotes")
+            cast(SyncResult, sync_result).failed_critical_tables.append("daily_quotes")
             return False
 
         strategy = self._single_day_strategy(ctx, snapshot)
@@ -2606,14 +2615,15 @@ class TestHistoricalSyncD03_07DayResultAggregation:
         attempts: dict[str, int] = {}
 
         async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
+            day_result = cast(SyncResult, sync_result)
             key = to_date(trade_date).strftime("%Y%m%d")
             attempts[key] = attempts.get(key, 0) + 1
             if key == "20240613":
                 if attempts[key] == 1:
-                    sync_result.failed_critical_tables.append("daily_indicators")
+                    day_result.failed_critical_tables.append("daily_indicators")
                     return False
                 return True  # 重试完全恢复：本次结果不含任何失败表
-            sync_result.failed_critical_tables.append("daily_quotes")
+            day_result.failed_critical_tables.append("daily_quotes")
             return True
 
         strategy = self._single_day_strategy(ctx, snapshot, dates=("20240614", "20240613"))
