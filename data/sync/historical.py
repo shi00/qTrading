@@ -503,6 +503,8 @@ class HistoricalSyncStrategy(ISyncStrategy):
                     )
                     if severity == "system":
                         raise
+                    # D03-07（R21）：校验结论未知时不得据此跳过缓存日，改按未校验重扫。
+                    self._mark_quality_unverified(existing, existing_str, len(dates_to_verify), result)
 
             original_count = len(trade_dates)
             # D1-8: 收集被跳过的缓存日期列表，供进度上报逐条回调（skip 段）。
@@ -573,6 +575,10 @@ class HistoricalSyncStrategy(ISyncStrategy):
         # MAJOR-03：批处理驱动的"已核实合法为空"聚合桶（表名 -> 交易日集合）。
         # 批次边界统一经 sync_dao.mark_empty_days 批量落库，避免每天每表一次独立 upsert。
         pending_empty_days: dict[str, set[datetime.date]] = {}
+        # D03-07：每个单日同步使用独立临时 SyncResult，成功日立即聚合、失败日保留最后一次尝试，
+        # 批尾统一聚合后才判定终态。复用共享 result 会让主批次写入的 failed_critical_tables /
+        # status 永久残留：Smart Retry 成功后无法撤销，批尾据此把已恢复的批次误降级为 partial（R21）。
+        day_results: dict[datetime.date, SyncResult] = {}
 
         async def sync_one_day(date: datetime.date | str):
             nonlocal abort_sync, processed_count
@@ -600,20 +606,23 @@ class HistoricalSyncStrategy(ISyncStrategy):
                         )
                         return
 
+                day_result = SyncResult()
                 try:
                     # P0-1: 检查返回值，False 表示取消信号触发，部分写入不应计为成功
                     success = await self.sync_daily_market_snapshot(
                         date_obj,
                         force=True,
-                        sync_result=result,
+                        sync_result=day_result,
                         watermark_sink=pending_watermarks,
                         empty_day_sink=pending_empty_days,
                     )
                     if not success:
+                        self._commit_day_result(result, day_results, date_obj, day_result, ok=False)
                         async with counter_lock:
                             failure_window.record(ok=False)
                             failed_dates.append(date_obj)
                         return
+                    self._commit_day_result(result, day_results, date_obj, day_result, ok=True)
                     async with counter_lock:
                         processed_count += 1
                         result.days_processed += 1
@@ -638,6 +647,7 @@ class HistoricalSyncStrategy(ISyncStrategy):
                     )
                     if severity == "system":
                         raise
+                    self._commit_day_result(result, day_results, date_obj, day_result, ok=False)
                     async with counter_lock:
                         failure_window.record(ok=False)
                         failed_dates.append(date_obj)
@@ -773,20 +783,24 @@ class HistoricalSyncStrategy(ISyncStrategy):
                                     failure_window_size,
                                 )
                                 return
+                        day_result = SyncResult()
                         try:
                             # P0-1: 检查返回值，False 表示取消信号触发，不计为成功
                             success = await self.sync_daily_market_snapshot(
                                 date,
                                 force=True,
-                                sync_result=result,
+                                sync_result=day_result,
                                 watermark_sink=pending_watermarks,
                                 empty_day_sink=pending_empty_days,
                             )
                             if not success:
+                                self._commit_day_result(result, day_results, date, day_result, ok=False)
                                 async with counter_lock:
                                     failure_window.record(ok=False)
                                 failed_list.append(date)
                                 return
+                            # D03-07：重试成功即用本次独立结果覆盖该日主批次遗留的失败表/降级态。
+                            self._commit_day_result(result, day_results, date, day_result, ok=True)
                             logger.debug("[HistoricalSync] Retry | ✅ Recovered %s", date)
                             result.days_processed += 1
                             # SYNC-05: 重试成功推进进度并记录熔断窗口（与主批次路径一致）
@@ -813,6 +827,7 @@ class HistoricalSyncStrategy(ISyncStrategy):
                             )
                             if severity == "system":
                                 raise
+                            self._commit_day_result(result, day_results, date, day_result, ok=False)
                             # SYNC-05: 重试失败记录熔断窗口
                             async with counter_lock:
                                 failure_window.record(ok=False)
@@ -849,6 +864,10 @@ class HistoricalSyncStrategy(ISyncStrategy):
         # MAJOR-03：重试阶段获得的空日登记兜底落库。
         await _flush_empty_days()
 
+        # D03-07：未成功日（含重试耗尽）的最后一次尝试结果在终态判定前统一聚合；
+        # 已恢复日的结果已在成功时合并并从待聚合表移除，不再把残留失败表带入终态。
+        self._flush_pending_day_results(result, day_results)
+
         if failed_dates:
             result.errors.append(f"{len(failed_dates)} dates failed after retries")
             # UIR-F14-001：取消/停机中止的批次不得被降级为 partial。取消可能发生在关键表
@@ -884,6 +903,46 @@ class HistoricalSyncStrategy(ISyncStrategy):
                 result.days_processed,
                 len(failed_dates),
             )
+
+    @staticmethod
+    def _mark_quality_unverified(completed: set, completed_str: set, pending: int, result: SyncResult) -> None:
+        """D03-07（R21）：质量校验不可用时按 fail-closed 处理。
+
+        清空「已完成」集合，令本区间缓存日期全部按"未校验"处理、本次重扫。旧实现吞掉
+        非系统级异常后集合保持不变，仅含 ≥1 行的残缺日会被当作高质量跳过并上报 success
+        ——把"未知"伪装成"高质量"。
+        """
+        completed.clear()
+        completed_str.clear()
+        result.warnings.append("quality_check_unavailable")
+        logger.warning(
+            "[HistoricalSync] QualityCheck | ⚠️ Quality check unavailable, fallback to fail-closed: "
+            "%s cached dates will be re-synced",
+            pending,
+        )
+
+    @staticmethod
+    def _commit_day_result(
+        result: SyncResult,
+        day_results: dict[datetime.date, SyncResult],
+        day: datetime.date,
+        day_result: SyncResult,
+        *,
+        ok: bool,
+    ) -> None:
+        """D03-07：成功日立即并入批结果；未成功日暂存最后一次尝试（覆盖式，不累积残留）。"""
+        if ok:
+            result.merge(day_result)
+            day_results.pop(day, None)
+        else:
+            day_results[day] = day_result
+
+    @staticmethod
+    def _flush_pending_day_results(result: SyncResult, day_results: dict[datetime.date, SyncResult]) -> None:
+        """D03-07：批尾聚合未成功日（含重试耗尽）的最后一次尝试结果，避免真实失败被聚合吞掉。"""
+        for day in sorted(day_results):
+            result.merge(day_results[day])
+        day_results.clear()
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_BULK_IO)
     async def sync_daily_market_snapshot(
