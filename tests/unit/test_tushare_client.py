@@ -1110,6 +1110,26 @@ class TestTushareClientApiMethods:
         assert "start_date" not in call_args.kwargs  # 不传日期区间作为入参过滤
         assert "end_date" not in call_args.kwargs
 
+    @pytest.mark.asyncio
+    async def test_get_pledge_detail_wrapper_delegates_to_paginated_call(self, tushare_client_mocks):
+        """D03-06：pledge_detail 全市场明细可能超单次上限，必须走分页调用并显式 fields。"""
+        client, _, _ = tushare_client_mocks
+        expected_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": ["20240628"]})
+        client._handle_api_call_paginated = AsyncMock(return_value=expected_df)
+
+        result = await client.get_pledge_detail(ann_date="20240628")
+
+        assert isinstance(result, pd.DataFrame)
+        client._handle_api_call_paginated.assert_awaited_once()
+        call_args = client._handle_api_call_paginated.call_args
+        # 第一个位置参数是 pro.pledge_detail callable
+        assert callable(call_args.args[0])
+        assert call_args.kwargs["ann_date"] == "20240628"
+        fields_str = call_args.kwargs["fields"]
+        assert "holder_name" in fields_str
+        assert "pledge_amount" in fields_str
+        assert "is_buyback" in fields_str
+
 
 class TestTushareClientBuildRateLimiters:
     def test_with_limit(self, tushare_client_mocks):
