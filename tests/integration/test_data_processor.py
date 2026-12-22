@@ -13,7 +13,7 @@ import pandas as pd
 
 from data.cache.cache_manager import CacheManager
 from data.data_processor import DataProcessor
-from data.domain_services.trade_calendar_service import _LATEST_TRADE_DATE_CACHE_KEY
+from data.domain_services.trade_calendar_service import _latest_trade_date_cutoff
 from data.external.tushare_client import TushareClient
 from utils.time_utils import get_now
 import pytest
@@ -319,8 +319,12 @@ class TestDataProcessor(unittest.TestCase):
     async def async_test_get_latest_trade_date_ttl_cache(self):
         """Test that TTL cache returns cached value within 5 min"""
         self.processor.trade_calendar._latest_trade_date_cache.clear()
-        self.processor.trade_calendar._latest_trade_date_cache[_LATEST_TRADE_DATE_CACHE_KEY] = datetime.date(2023, 1, 1)
-        result = await self.processor.trade_calendar.get_latest_trade_date()
+        fixed_now = datetime.datetime(2024, 3, 21, 17, 0, 0)
+        with patch("data.domain_services.trade_calendar_service.get_now") as mock_now:
+            mock_now.return_value = fixed_now
+            cache_key = _latest_trade_date_cutoff(fixed_now)
+            self.processor.trade_calendar._latest_trade_date_cache[cache_key] = datetime.date(2023, 1, 1)
+            result = await self.processor.trade_calendar.get_latest_trade_date()
         self.assertEqual(result, datetime.date(2023, 1, 1))
         # No cache mock calls should have been made (cache hit)
         self.mock_cache.stock_dao.get_trade_cal.assert_not_called()

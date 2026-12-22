@@ -13,7 +13,7 @@ from unittest.mock import patch, MagicMock, AsyncMock
 from cachetools import TTLCache
 import pandas as pd
 
-from data.domain_services.trade_calendar_service import TradeCalendarService, _LATEST_TRADE_DATE_CACHE_KEY
+from data.domain_services.trade_calendar_service import TradeCalendarService, _latest_trade_date_cutoff
 
 pytestmark = pytest.mark.unit
 
@@ -775,8 +775,12 @@ class TestGetLatestTradeDate:
     @pytest.mark.asyncio
     async def test_from_cache_ttl(self):
         svc = _make_service()
-        svc._latest_trade_date_cache[_LATEST_TRADE_DATE_CACHE_KEY] = datetime.date(2024, 6, 14)
-        result = await svc.get_latest_trade_date()
+        fixed_now = datetime.datetime(2024, 6, 14, 16, 0)
+        # R003-D03-04：缓存键为 16:00 分界后的截断日期，不再是固定常量
+        svc._latest_trade_date_cache[_latest_trade_date_cutoff(fixed_now)] = datetime.date(2024, 6, 14)
+        with patch("data.domain_services.trade_calendar_service.get_now") as mock_now:
+            mock_now.return_value = fixed_now
+            result = await svc.get_latest_trade_date()
         assert result == datetime.date(2024, 6, 14)
 
     @pytest.mark.asyncio
@@ -790,19 +794,21 @@ class TestGetLatestTradeDate:
         )
         svc = _make_service(cache_return=df)
         # 注入小 ttl 实例（ttl=0.05s）；sleep 取 4 倍余量避免贴边 flaky
-        svc._latest_trade_date_cache = TTLCache(maxsize=1, ttl=0.05)
+        svc._latest_trade_date_cache = TTLCache(maxsize=2, ttl=0.05)
+        fixed_now = datetime.datetime(2024, 6, 14, 16, 0)
+        key = _latest_trade_date_cutoff(fixed_now)
         with patch("data.domain_services.trade_calendar_service.get_now") as mock_now:
-            mock_now.return_value = datetime.datetime(2024, 6, 14, 16, 0)
+            mock_now.return_value = fixed_now
             first = await svc.get_latest_trade_date()
             assert first == datetime.date(2024, 6, 14)
-            assert svc._latest_trade_date_cache.get(_LATEST_TRADE_DATE_CACHE_KEY) == datetime.date(2024, 6, 14)
+            assert svc._latest_trade_date_cache.get(key) == datetime.date(2024, 6, 14)
             await asyncio.sleep(0.2)
             # 惰性过期：get 触发过期判定，条目失效
-            assert svc._latest_trade_date_cache.get(_LATEST_TRADE_DATE_CACHE_KEY) is None
+            assert svc._latest_trade_date_cache.get(key) is None
             # 过期后重新计算并回填
             second = await svc.get_latest_trade_date()
             assert second == datetime.date(2024, 6, 14)
-            assert svc._latest_trade_date_cache.get(_LATEST_TRADE_DATE_CACHE_KEY) == datetime.date(2024, 6, 14)
+            assert svc._latest_trade_date_cache.get(key) == datetime.date(2024, 6, 14)
 
     @pytest.mark.asyncio
     async def test_from_db(self):
@@ -991,10 +997,48 @@ class TestGetTradeDatesBatch:
 class TestClearCache:
     def test_clear(self):
         svc = _make_service()
-        svc._latest_trade_date_cache[_LATEST_TRADE_DATE_CACHE_KEY] = datetime.date(2024, 6, 14)
+        svc._latest_trade_date_cache[datetime.date(2024, 6, 14)] = datetime.date(2024, 6, 14)
         svc.clear_cache()
         assert len(svc._latest_trade_date_cache) == 0
-        assert svc._latest_trade_date_cache.get(_LATEST_TRADE_DATE_CACHE_KEY) is None
+        assert svc._latest_trade_date_cache.get(datetime.date(2024, 6, 14)) is None
+
+
+class TestLatestTradeDateCacheKeyMarketCloseBoundary:
+    """R003-D03-04：最近交易日缓存键须含 16:00 分界，跨分界后不得复用收盘前写入的「昨日」结果。"""
+
+    def test_cutoff_before_market_close_is_yesterday(self):
+        assert _latest_trade_date_cutoff(datetime.datetime(2024, 6, 14, 15, 59, 59)) == datetime.date(2024, 6, 13)
+
+    def test_cutoff_at_market_close_is_today(self):
+        assert _latest_trade_date_cutoff(datetime.datetime(2024, 6, 14, 16, 0, 0)) == datetime.date(2024, 6, 14)
+
+    def test_cutoff_after_midnight_keeps_previous_day(self):
+        """跨午夜不产生第三个键：00:00 仍属 16:00 之前，截断日期仍是前一日。"""
+        assert _latest_trade_date_cutoff(datetime.datetime(2024, 6, 15, 0, 0, 1)) == datetime.date(2024, 6, 14)
+
+    @pytest.mark.asyncio
+    async def test_cache_written_before_close_not_reused_after_close(self):
+        """冻结 15:59:00 调一次得昨日；推进到 16:00:01（距上次 <300s）再调必须得当日。"""
+        calendar = _full_calendar_df(datetime.date(2024, 5, 1), datetime.date(2024, 6, 30))
+        svc = _make_service()
+
+        async def _get_trade_cal(**kwargs):
+            start, end = kwargs["start_date"], kwargs["end_date"]
+            window = calendar[(calendar["cal_date"] >= start) & (calendar["cal_date"] <= end)]
+            return window.reset_index(drop=True)
+
+        svc._cache.stock_dao.get_trade_cal = AsyncMock(side_effect=_get_trade_cal)
+        with patch("data.domain_services.trade_calendar_service.get_now") as mock_now:
+            mock_now.return_value = datetime.datetime(2024, 6, 14, 15, 59, 0)
+            before_close = await svc.get_latest_trade_date()
+            mock_now.return_value = datetime.datetime(2024, 6, 14, 16, 0, 1)
+            after_close = await svc.get_latest_trade_date()
+
+        assert before_close == datetime.date(2024, 6, 13)
+        assert after_close == datetime.date(2024, 6, 14)
+        # 两次调用落在不同截断日期键上：跨 16:00 后必然未命中并重新查询
+        assert svc._cache.stock_dao.get_trade_cal.await_count == 2
+        assert len(svc._latest_trade_date_cache) == 2
 
 
 class TestGetEffectiveTradeDate:
