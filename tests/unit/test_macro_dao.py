@@ -4,6 +4,7 @@
 # 测试行为由测试用例本身验证。
 
 import asyncio
+import contextlib
 import datetime
 
 import pytest
@@ -19,7 +20,7 @@ from data.persistence.daos.macro_dao import (
     _build_macro_economy_latest_stmt,
     _build_macro_monthly_latest_stmt,
 )
-from data.persistence.models import MacroEconomy
+from data.persistence.models import MacroEconomy, ShiborDaily
 from data.sync.macro import MacroSyncStrategy
 
 pytestmark = pytest.mark.unit
@@ -123,16 +124,92 @@ class TestMacroDaoGetShiborLatestDate:
     @pytest.mark.asyncio
     async def test_with_data(self):
         dao = MacroDao(MagicMock(spec=AsyncEngine))
-        dao._read_db = AsyncMock(return_value=pd.DataFrame({"max_date": ["20240615"]}))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [datetime.date(2024, 6, 15)]}))
         result = await dao.get_shibor_latest_date()
-        assert result == "20240615"
+        assert result == datetime.date(2024, 6, 15)
 
     @pytest.mark.asyncio
     async def test_empty(self):
         dao = MacroDao(MagicMock(spec=AsyncEngine))
-        dao._read_db = AsyncMock(return_value=pd.DataFrame({"max_date": [None]}))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [None]}))
         result = await dao.get_shibor_latest_date()
         assert result is None
+
+
+class TestMacroDaoGetShiborLatestDateWatermark:
+    """D03-09：Shibor 水位必须按 ``on_rate`` 非空隔离，LPR 行不得推进（R22）。
+
+    用 SQLite 内存库执行 DAO 生成的真实查询：库内 ``2026-06-18`` 为完整 Shibor 行、
+    ``2026-06-20`` 仅含 ``lpr_1y``（LPR 发布日可为周末）。若水位取全表
+    ``MAX(record_date)``，续传起点会被推到 ``2026-06-21``，当日 Shibor 永久漏数。
+    """
+
+    @staticmethod
+    def _row(record_date, **values):
+        row = {c.name: None for c in ShiborDaily.__table__.columns}
+        row.update(record_date=record_date)
+        row.update(values)
+        return row
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _sqlite_dao(rows):
+        engine = sa.create_engine("sqlite://")
+        try:
+            ShiborDaily.__table__.create(engine)
+            if rows:
+                with engine.begin() as conn:
+                    conn.execute(ShiborDaily.__table__.insert(), rows)
+
+            async def _read_via_sqlite(stmt, *, suppress_errors=True, max_rows=None):
+                with engine.connect() as conn:
+                    res = conn.execute(stmt)
+                    return pd.DataFrame(res.fetchall(), columns=list(res.keys()))
+
+            dao = MacroDao(MagicMock(spec=AsyncEngine))
+            dao._read_db_select = _read_via_sqlite
+            yield dao
+        finally:
+            # 显式释放连接池，否则 sqlite3.Connection 在 GC 时触发 ResourceWarning
+            engine.dispose()
+
+    @pytest.mark.asyncio
+    async def test_lpr_only_row_does_not_advance_shibor_watermark(self):
+        # 乱序插入（R22）：先写较新的 LPR-only 行，再写较早的完整 Shibor 行
+        with self._sqlite_dao(
+            [
+                self._row(datetime.date(2026, 6, 20), lpr_1y=3.10, lpr_5y=3.60),
+                self._row(datetime.date(2026, 6, 18), on_rate=1.80, week_1=1.90),
+            ]
+        ) as dao:
+            assert await dao.get_shibor_latest_date() == datetime.date(2026, 6, 18)
+            # 两个水位互相隔离：LPR 仍能看到 2026-06-20
+            assert await dao.get_lpr_latest_date() == datetime.date(2026, 6, 20)
+
+    @pytest.mark.asyncio
+    async def test_same_day_shibor_and_lpr_rows_count_as_watermark(self):
+        with self._sqlite_dao([self._row(datetime.date(2026, 6, 18), on_rate=1.80, lpr_1y=3.10)]) as dao:
+            assert await dao.get_shibor_latest_date() == datetime.date(2026, 6, 18)
+
+    @pytest.mark.asyncio
+    async def test_empty_table_returns_none(self):
+        with self._sqlite_dao([]) as dao:
+            assert await dao.get_shibor_latest_date() is None
+
+    @pytest.mark.asyncio
+    async def test_filters_on_rate_non_null(self):
+        """生成的 SQL 必须显式排除 on_rate 为 NULL 的行（与 lpr_1y 对称）。"""
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [datetime.date(2024, 6, 20)]}))
+        await dao.get_shibor_latest_date()
+        stmt = dao._read_db_select.call_args[0][0]
+        assert "on_rate IS NOT NULL" in str(stmt)
+
+    @pytest.mark.asyncio
+    async def test_datetime_value_returns_date(self):
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame({0: [datetime.datetime(2024, 6, 20, 9, 30)]}))
+        assert await dao.get_shibor_latest_date() == datetime.date(2024, 6, 20)
 
 
 class TestMacroDaoGetShiborLatest:
