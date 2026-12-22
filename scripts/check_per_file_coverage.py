@@ -24,7 +24,9 @@
   ``denominator = num_statements + num_branches``（启用分支时），
   ``missing = missing_lines + missing_branches``，``measured_bp = covered * 10000 // denominator``；
   判定为 OR 容忍（``measured_bp >= bp`` 或 ``missing <= 水位 missing``），按 50bp 整档抬升、
-  20bp 余量、封顶不超 ``cap``。高水位条目只升不降，删除/改名由 ``--write-floors`` 自动迁键；
+  余量 = ``noise_margin_bp``（20bp）+ 一个整档（50bp）、封顶不超 ``cap``（余量必须叠加整档：
+  分档取整会吞掉余量，仅扣 20bp 时水位可能只比实测低 1 个覆盖单元）。高水位条目只升不降，
+  删除/改名由 ``--write-floors`` 自动迁键；
   文件仍存在却删掉条目（或改名后新键缺失）等于放宽至分层硬底线，``--guard`` 一律阻断。
 
 判定优先级（冲突时前者优先）：**放宽例外 > 过渡清单 > 分层阈值 + 高水位**。放宽例外是机制内
@@ -1536,6 +1538,14 @@ def _next_watermark(
     """逐文件高水位单向抬升：``max(prev, min(cap, max(floor, 量化(实测 - 余量))))``。
 
     抬升后仍停在硬底线（且无历史水位）时不建档（稀疏存储：cap == floor 的文件不占条目）。
+
+    **有效余量 = ``noise_margin_bp + step_bp``**：分档取整本身会向下吞掉余量——只扣
+    ``noise_margin_bp``（默认 20bp）时，落档后的水位可能只比实测低 20bp，而覆盖率的最小
+    可分辨粒度是 ``10000 / denominator`` bp（如 ``services/agent_service/attachments.py``
+    分母 492 → 20.3bp/覆盖单元）：少覆盖 1 个单元就足以让水位高于真实可达值，常驻门禁随即
+    误红（实测 8109bp/缺失 93 抬到 8050bp，下一次 8048bp/缺失 96 即判红）。余量叠加一个整档
+    后，抬升后的保证余量为 ``[noise_margin_bp + step_bp, noise_margin_bp + 2 * step_bp)``，
+    覆盖上述单次抖动，抬升节奏仍为整档推进（不改变 step 语义、不引入新参数）。
     """
     if cap_bp <= hard_floor_bp:
         return None
@@ -1544,7 +1554,7 @@ def _next_watermark(
     next_bp = ratchet_common.quantize_watermark_bp(
         measured_bp,
         previous.bp if previous is not None else hard_floor_bp,
-        noise_margin_bp=noise_margin_bp,
+        noise_margin_bp=noise_margin_bp + step_bp,
         step_bp=step_bp,
         cap_bp=min(cap_bp, _FULL_BP - 1),
         hard_floor_bp=hard_floor_bp,
