@@ -237,6 +237,24 @@ class StartupController:
 
     # --- User actions (called by renderer button callbacks) ---
 
+    def _should_ignore_action(self, action: str, *allowed_states: StartupState) -> bool:
+        """D01-11：用户动作入口的状态前置守卫（同步段，返回 True 表示忽略本次调用）。
+
+        与 ``retry`` / ``reconfigure`` / ``onboarding_complete`` 的既有守卫同根因：
+        ``_transition`` 触发重渲染存在异步间隙，双击窗口内的第二次调用必须被忽略。
+        由各动作按自身可用的状态集声明允许状态：状态不符时仅告警返回，不迁移状态、
+        不触发 DB 迁移、不重复调用 ``initialize_services``。事件循环单线程串行保证
+        守卫读取与 ``_transition`` 写入无竞态。
+        """
+        if self._state in allowed_states:
+            return False
+        logger.warning(
+            "[Startup] %s ignored in state %s (re-entry guard)",
+            action,
+            self._state,
+        )
+        return True
+
     async def retry(self):
         """User clicked Retry on the error page.
 
@@ -362,13 +380,27 @@ class StartupController:
         self._transition(StartupState.NEED_ONBOARDING)
 
     def skip(self):
-        """User clicked Skip: enter main app without DB."""
+        """User clicked Skip: enter main app without DB.
+
+        D01-11: Skip 仅由 INIT_FAILED 页渲染；非该状态的调用（含双击窗口内第二次
+        点击，此时已 transition 到 READY）被状态前置守卫忽略，避免重复弹出
+        「跳过数据库」提示与重复迁移。
+        """
+        if self._should_ignore_action("skip", StartupState.INIT_FAILED):
+            return
         if self._on_show_toast:
             self._on_show_toast("warning_skip_db", "warning")
         self._transition(StartupState.READY)
 
     async def upgrade(self):
-        """User clicked Upgrade: run DB migration."""
+        """User clicked Upgrade: run DB migration.
+
+        D01-11: 仅 NEED_UPGRADE（首次升级）/ UPGRADE_FAILED（``upgrade_retry`` 复用
+        本入口）可发起迁移；其他状态（尤其双击窗口内第二次点击到达时的
+        UPGRADE_IN_PROGRESS）一律忽略，避免并发 Alembic DDL 迁移争锁。
+        """
+        if self._should_ignore_action("upgrade", StartupState.NEED_UPGRADE, StartupState.UPGRADE_FAILED):
+            return
         self._transition(StartupState.UPGRADE_IN_PROGRESS)
         try:
             await self._cache_manager.init_db(force=True, auto_migrate=True)
@@ -389,11 +421,23 @@ class StartupController:
             )
 
     async def proceed_after_upgrade_success(self):
-        """User acknowledged upgrade success dialog: re-init services."""
+        """User acknowledged upgrade success dialog: re-init services.
+
+        D01-11: 仅 UPGRADE_SUCCESS 可继续；首次调用经 ``_init_services`` 同步段
+        transition 到 LOADING，双击窗口内第二次调用被守卫忽略，避免
+        ``initialize_services`` 并发重入。
+        """
+        if self._should_ignore_action("proceed_after_upgrade_success", StartupState.UPGRADE_SUCCESS):
+            return
         await self._init_services()
 
     async def upgrade_retry(self):
-        """User clicked Retry on upgrade failure dialog."""
+        """User clicked Retry on upgrade failure dialog.
+
+        D01-11: 仅 UPGRADE_FAILED 可重试；其他状态忽略（不触发 DB 迁移）。
+        """
+        if self._should_ignore_action("upgrade_retry", StartupState.UPGRADE_FAILED):
+            return
         await self.upgrade()
 
     def upgrade_exit(self):
