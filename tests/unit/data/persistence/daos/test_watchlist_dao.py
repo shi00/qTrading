@@ -74,14 +74,16 @@ class TestAddToWatchlistObservationOrigin:
 
     @pytest.mark.asyncio
     async def test_add_pins_origin_when_quote_available(self):
-        """行情可得：固化 (最近交易日, close × adj_factor 乘积)，UPDATE 带 IS NULL 守卫。"""
+        """行情可得：固化 (最近交易日, close × adj_factor 乘积)，UPDATE 带 COALESCE 守卫。"""
         dao = _make_dao()
         dao._read_db_select.return_value = _quote_df(datetime.date(2026, 9, 19), 10.0, 2.0)
         result = await dao.add_to_watchlist("000001.SZ", "平安银行")
         assert result == 1
         assert dao._write_db.await_count == 1
         sql = dao._write_db.call_args.args[0]
-        assert "added_trade_date IS NULL" in sql  # 只写一次守卫（已固化不覆盖）
+        assert "COALESCE(added_trade_date, $2)" in sql  # 只写一次守卫（已固化日期不覆盖）
+        assert "COALESCE(added_price, $3)" in sql
+        assert "added_trade_date IS NULL" in sql
         assert "$1" in sql and "$2" in sql and "$3" in sql  # R4 参数化
         params = dao._write_db.call_args.args[1]
         assert params[0] == "000001.SZ"
@@ -328,15 +330,42 @@ class TestAddToWatchlistChecked:
 
     @pytest.mark.asyncio
     async def test_absent_row_inserts_on_first_add(self):
-        """未关注（原备注空串）：UPDATE 0 行后按「不存在才插入」落库。"""
+        """未关注（原备注空串）：UPDATE 0 行后按「不存在才插入」落库（ON CONFLICT 原子化）。"""
         dao, conn = self._dao_with_rowcounts(0, 1)
         assert await dao.add_to_watchlist_checked("600000.SH", "浦发银行", "备注", expected_note="") == 1
         assert conn.exec_driver_sql.await_count == 2
-        assert "NOT EXISTS" in conn.exec_driver_sql.call_args.args[0]
+        insert_sql = conn.exec_driver_sql.call_args.args[0]
+        # D02-06: NOT EXISTS 与 INSERT 之间存在唯一键竞态窗口 → 改用 ON CONFLICT DO NOTHING。
+        assert "NOT EXISTS" not in insert_sql
+        assert "ON CONFLICT (ts_code) DO NOTHING" in insert_sql
+        assert insert_sql.startswith("INSERT INTO watchlist")
+
+    @pytest.mark.asyncio
+    async def test_concurrent_insert_conflict_raises_note_conflict_not_query_error(self):
+        """并发首次关注：INSERT 命中 ON CONFLICT（rowcount 0）→ 冲突契约，不得抛 DatabaseQueryError。
+
+        D02-06 回归：旧 ``SELECT ... WHERE NOT EXISTS`` 在 READ COMMITTED 下无法阻挡并发
+        INSERT，撞 ``uq_watchlist_ts_code`` 抛 ``DatabaseQueryError``，UI 得到 failed 而非
+        conflict。新口径下 0 行插入按 CAS 冲突处理（不静默当成功）。
+        """
+        from data.persistence.daos.watchlist_dao import WatchlistNoteConflictError
+
+        dao, conn = self._dao_with_rowcounts(0, 0)
+        with pytest.raises(WatchlistNoteConflictError) as exc_info:
+            await dao.add_to_watchlist_checked("600000.SH", "浦发银行", "备注", expected_note="")
+        assert exc_info.value.ts_code == "600000.SH"
+        # 决定性证据：插入语句本身不再可能触发唯一约束异常（原子冲突消解，非异常映射）。
+        insert_sql = conn.exec_driver_sql.call_args.args[0]
+        assert "ON CONFLICT (ts_code) DO NOTHING" in insert_sql
+        assert "NOT EXISTS" not in insert_sql
+        assert conn.exec_driver_sql.await_count == 2
+        # 未写成功 → 不固化起点、不落独立写事务。
+        dao._write_db.assert_not_awaited()
+        assert conn.execute.await_count == 0
 
     @pytest.mark.asyncio
     async def test_changed_note_raises_conflict_without_writing(self):
-        """原备注已被并发修改：UPDATE 与 INSERT 均 0 行 → 抛冲突，不写观察起点。"""
+        """原备注已被并发修改（行仍在）：UPDATE 0 行且 expected 非空 → 直接抛冲突。"""
         from data.persistence.daos.watchlist_dao import WatchlistNoteConflictError
 
         dao, conn = self._dao_with_rowcounts(0, 0)
@@ -344,12 +373,26 @@ class TestAddToWatchlistChecked:
             await dao.add_to_watchlist_checked("000001.SZ", "平安银行", "新备注", expected_note="旧备注")
         assert exc_info.value.ts_code == "000001.SZ"
         assert "changed since read" in str(exc_info.value)
-        assert conn.exec_driver_sql.await_count == 2
+        assert conn.exec_driver_sql.await_count == 1
         dao._write_db.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_success_pins_origin_with_null_guard(self):
-        """CAS 成功后在**同一事务连接**固化观察起点（IS NULL 守卫，不覆盖已固化值）。"""
+    async def test_deleted_row_with_non_empty_expected_note_is_not_resurrected(self):
+        """删除竞态：用户编辑备注期间该行被删除，非空 expected_note 必须拒插（不复活已删记录）。"""
+        from data.persistence.daos.watchlist_dao import WatchlistNoteConflictError
+
+        dao, conn = self._dao_with_rowcounts(0, 1)
+        with pytest.raises(WatchlistNoteConflictError) as exc_info:
+            await dao.add_to_watchlist_checked("000001.SZ", "平安银行", "新备注", expected_note="旧备注")
+        assert exc_info.value.ts_code == "000001.SZ"
+        # 只有 CAS UPDATE 一次执行；即便 INSERT 能成功也不得尝试（否则复活已删记录）。
+        assert conn.exec_driver_sql.await_count == 1
+        assert conn.exec_driver_sql.call_args.args[0].startswith("UPDATE watchlist")
+        dao._write_db.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_success_pins_origin_with_coalesce_guard(self):
+        """CAS 成功后在**同一事务连接**固化观察起点（COALESCE 守卫，不覆盖已固化值）。"""
         dao, conn = self._dao_with_rowcounts(1, 1)
         quote_result = MagicMock()
         quote_result.first.return_value = (datetime.date(2026, 9, 19), 10.0, 2.0)
@@ -358,6 +401,8 @@ class TestAddToWatchlistChecked:
         # 第一次 exec_driver_sql 是 CAS，第二次是起点固化——均在同一事务连接上。
         assert conn.exec_driver_sql.await_count == 2
         pin_sql, pin_params = conn.exec_driver_sql.call_args.args
+        assert "COALESCE(added_trade_date, $2)" in pin_sql
+        assert "COALESCE(added_price, $3)" in pin_sql
         assert "added_trade_date IS NULL" in pin_sql
         assert "$1" in pin_sql and "$2" in pin_sql and "$3" in pin_sql  # R4 参数化
         assert pin_params[0] == "000001.SZ"
@@ -365,6 +410,35 @@ class TestAddToWatchlistChecked:
         assert pin_params[2] == pytest.approx(20.0)  # 10.0 × 2.0（乘子口径）
         # 旧实现的独立写事务不再使用（D5-04 原子化）。
         dao._write_db.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_same_day_missing_price_is_backfillable(self):
+        """D02-06 回归：``added_price`` 曾因 ``(trade_date, NULL)`` 永久无法补填。
+
+        新 SQL 允许「同日 + 价格缺失 + 本次价格可用」补填价格，日期保持不变；
+        跨日不补（把最新日价格配到旧起点日期会制造口径错配）。
+        """
+        dao, conn = self._dao_with_rowcounts(1, 1)
+        quote_result = MagicMock()
+        quote_result.first.return_value = (datetime.date(2026, 9, 19), 10.0, 2.0)
+        conn.execute = AsyncMock(return_value=quote_result)
+        await dao.add_to_watchlist_checked("000001.SZ", "平安银行", "备注", expected_note="旧备注")
+        pin_sql = conn.exec_driver_sql.call_args.args[0]
+        # 补填条件：价格缺失 + 本次价格非空 + 交易日与已固化日期同日（日期不被移动）。
+        assert "added_price IS NULL AND $3 IS NOT NULL AND added_trade_date = $2" in pin_sql
+        assert "SET added_trade_date = $" not in pin_sql
+
+    @pytest.mark.asyncio
+    async def test_pin_without_price_keeps_price_null(self):
+        """adj_factor 缺失（R21）：起点固化仍执行，但价格参数为 NULL，不伪造任何数值。"""
+        dao, conn = self._dao_with_rowcounts(1, 1)
+        quote_result = MagicMock()
+        quote_result.first.return_value = (datetime.date(2026, 9, 19), 10.0, None)
+        conn.execute = AsyncMock(return_value=quote_result)
+        await dao.add_to_watchlist_checked("000001.SZ", "平安银行", "备注", expected_note="旧备注")
+        pin_params = conn.exec_driver_sql.call_args.args[1]
+        assert pin_params[1] == datetime.date(2026, 9, 19)
+        assert pin_params[2] is None
 
     @pytest.mark.asyncio
     async def test_pin_failure_rolls_back_whole_transaction(self):
