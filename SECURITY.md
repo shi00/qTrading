@@ -98,6 +98,12 @@ AStockScreener implements the following security measures:
 
 See [`.security/audit-allowlist.yml`](.security/audit-allowlist.yml) for details.
 
+### pillow (CVE-2026-137940)
+
+`pillow` 13.0.0 is the latest PyPI release and is affected by `GHSA-rr9w-vmjp-9cg9`: `ImageMath` integer divide/modulo with a `-1` operand on an `INT32_MIN` pixel of a crafted mode-`I` image traps with SIGFPE and crashes the process. No fixed release is published yet (the upstream fix is only on the Pillow main branch), so the finding is contained through the allowlist with a 180-day re-evaluation window. The application never imports or calls `ImageMath` — Pillow is used only to verify and decode user attachments under an explicit pixel budget — so the vulnerable call path is unreachable.
+
+See [`.security/audit-allowlist.yml`](.security/audit-allowlist.yml) for details.
+
 ## Security Changelog
 
 | Date | Description |
@@ -109,3 +115,4 @@ See [`.security/audit-allowlist.yml`](.security/audit-allowlist.yml) for details
 | 2026-10-23 | Upgrade brotlicffi to 1.2.1.0 (fixes PYSEC-2026-4323 / CVE-2026-111497, out-of-bounds write in the Brotli decoder, CVSS 9.2, RCE); restored the pip-audit gate |
 | 2026-10-30 | Upgrade joserfc to 1.7.7 (fixes CVE-2026-119284 / GHSA-9pg5-8c7x-5hfx, attacker-controlled payload copied before size validation in compact JWS deserialization, memory amplification DoS); restored the pip-audit gate |
 | 2026-12-07 | Upgrade bundled PostgreSQL to 16.16.0 (fixes CVE-2026-6460, type confusion after `ALTER ... SET DATA TYPE` allowing arbitrary code execution as the database OS user, CVSS 8.8; affected versions below 16.16 / 17.12 / 18.7 / 15.20 / 14.25); CI test image `postgres:16.14` → `16.16` |
+| 2026-12-22 | Track CVE-2026-137940 (GHSA-rr9w-vmjp-9cg9, pillow 13.0.0 `ImageMath` SIGFPE) in the pip-audit allowlist with a 180-day re-evaluation window; no fixed release exists yet and the app never calls `ImageMath`; restored the pip-audit gate |
