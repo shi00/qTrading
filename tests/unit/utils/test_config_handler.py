@@ -1217,21 +1217,36 @@ class TestGetDbConfigUsesDefaultConfig:
         assert cfg_mod.ConfigHandler.DEFAULT_CONFIG["db_host"] == ""
 
 
-class TestSaveTokenKeyringDeleteLogsDebug:
-    """Q-P1-3: save_token with empty token should log debug when keyring
-    deletion fails, not silently swallow the exception."""
+class TestSaveTokenKeyringClearFailure:
+    """D01-10: 清空 token 时 keyring 删除失败必须上报，不得假报成功。"""
 
     @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(
         cfg_mod.keyring,
         "delete_password",
-        side_effect=RuntimeError("keyring unavailable"),
+        side_effect=RuntimeError("keyring locked"),
     )
-    def test_empty_token_logs_debug_on_keyring_failure(self, mock_del, mock_save):
-        with patch.object(cfg_mod, "logger") as mock_logger:
-            cfg_mod.ConfigHandler.save_token("")
-            mock_logger.debug.assert_called_once()
-            assert "ts_token" in mock_logger.debug.call_args[0][0]
+    @patch("utils.config.secrets.is_keyring_available", return_value=True)
+    def test_empty_token_keyring_delete_failure_returns_failed(self, mock_probe, mock_del, mock_save):
+        """keyring 可用但删除失败 → FAILED（旧 token 仍可被读到，不得报已清除）。"""
+        with patch.dict(cfg_mod.os.environ, {k: v for k, v in os.environ.items() if k != "TS_TOKEN"}, clear=True):
+            result = cfg_mod.ConfigHandler.save_token("")
+        assert result is SaveOutcome.FAILED
+        # 磁盘密文照常清除（尽力两处都清），失败信息经返回值上报
+        mock_save.assert_called_once_with({"ts_token": ""})
+
+    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
+    @patch.object(
+        cfg_mod.keyring,
+        "delete_password",
+        side_effect=RuntimeError("no backend"),
+    )
+    @patch("utils.config.secrets.is_keyring_available", return_value=False)
+    def test_empty_token_keyring_unavailable_treated_as_cleared(self, mock_probe, mock_del, mock_save):
+        """keyring 后端整体不可用 → 条目本就不可读，视为无残留（SAVED）。"""
+        with patch.dict(cfg_mod.os.environ, {k: v for k, v in os.environ.items() if k != "TS_TOKEN"}, clear=True):
+            result = cfg_mod.ConfigHandler.save_token("")
+        assert result is SaveOutcome.SAVED
 
 
 class TestSaveDbPasswordKeyringDeleteLogsDebug:
@@ -1253,26 +1268,49 @@ class TestSaveDbPasswordKeyringDeleteLogsDebug:
             assert len(debug_calls) >= 1
 
 
-class TestSaveLlmConfigKeyringDeleteLogsDebug:
-    """Q-P1-3: save_llm_config with empty api_key should log debug when keyring
-    deletion fails, not silently swallow the exception."""
+class TestSaveLlmConfigEmptyKeyClear:
+    """D01-10: 清空 api_key 时 keyring 删除失败必须上报（False），且不落半提交配置。"""
 
     @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
     @patch.object(
         cfg_mod.keyring,
         "delete_password",
-        side_effect=RuntimeError("keyring unavailable"),
+        side_effect=RuntimeError("keyring locked"),
     )
-    def test_empty_key_logs_debug_on_keyring_delete_failure(self, mock_del, mock_save):
-        with patch.object(cfg_mod, "logger") as mock_logger:
-            cfg_mod.ConfigHandler.save_llm_config(
-                provider="deepseek",
-                model="deepseek-v4-flash",
-                base_url="https://api.deepseek.com",
-                api_key="",
-            )
-            debug_calls = [c for c in mock_logger.debug.call_args_list if "ai_api_key" in c[0][0]]
-            assert len(debug_calls) >= 1
+    @patch("utils.config.secrets.is_keyring_available", return_value=True)
+    def test_empty_api_key_keyring_delete_failure_returns_false(self, mock_probe, mock_del, mock_save, monkeypatch):
+        """keyring 可用但删除失败 → 返回 False，且非敏感字段不得落盘（避免密钥/配置错配）。"""
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            base_url="https://api.deepseek.com",
+            api_key="",
+        )
+        assert result is False
+        mock_save.assert_not_called()
+
+    @patch.object(cfg_mod.ConfigHandler, "save_config", return_value=True)
+    @patch.object(
+        cfg_mod.keyring,
+        "delete_password",
+        side_effect=RuntimeError("no backend"),
+    )
+    @patch("utils.config.secrets.is_keyring_available", return_value=False)
+    def test_empty_api_key_keyring_unavailable_treated_as_cleared(self, mock_probe, mock_del, mock_save, monkeypatch):
+        """keyring 后端整体不可用 → 视为无残留，单次提交（含密文字段清空）后返回 True。"""
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            base_url="https://api.deepseek.com",
+            api_key="",
+        )
+        assert result is True
+        # 单次原子提交：provider/model/base_url 与密文字段清空同批落盘
+        assert mock_save.call_count == 1
+        assert mock_save.call_args[0][0]["ai_api_key"] == ""
+        assert mock_save.call_args[0][0]["llm_provider"] == "deepseek"
 
 
 class TestSaveTokenEnvShortCircuit:
@@ -2634,9 +2672,7 @@ class TestConfigReviewFixes:
     @patch.object(cfg_mod.keyring, "delete_password")
     @patch.object(cfg_mod.keyring, "set_password", side_effect=RuntimeError("keyring unavailable"))
     def test_save_llm_config_returns_false_when_encrypted_save_fails(self, mock_set, mock_del, mock_enc, mock_save):
-        """F4: 加密 fallback 路径 save_config 失败时返回 False"""
-        # 第一次 save_config（主配置）返回 True，第二次（加密 key）返回 False
-        mock_save.side_effect = [True, False]
+        """F4/D01-10: 加密降级路径的单次原子提交失败时返回 False（全部字段均未提交）。"""
         result = cfg_mod.ConfigHandler.save_llm_config(
             provider="deepseek",
             model="deepseek-v4-flash",
@@ -2661,6 +2697,129 @@ class TestConfigReviewFixes:
         save_args_list = [call[0][0] for call in mock_save.call_args_list]
         assert any(args.get("llm_custom_models") == ["custom-model-1"] for args in save_args_list)
         assert any(args.get("ai_api_key") == "" for args in save_args_list)
+
+
+class TestSaveLlmConfigCredentialFirstAtomicity:
+    """D01-10：密钥写/删先落位，非敏感字段以**单次** save_config 原子提交。
+
+    半提交窗口显式覆盖：密钥未落位成功（加密失败 / 清除失败）时不得落盘
+    provider/model/base_url，否则运行期会用旧密钥打新 endpoint。
+    """
+
+    @staticmethod
+    def _spy_save(monkeypatch) -> list[dict]:
+        """记录每次 save_config 的 payload（透传真实实现）。"""
+        calls: list[dict] = []
+        real_save = cfg_mod.ConfigHandler.save_config
+
+        def _spy(payload):
+            calls.append(dict(payload))
+            return real_save(payload)
+
+        monkeypatch.setattr(cfg_mod.ConfigHandler, "save_config", staticmethod(_spy))
+        return calls
+
+    def test_keyring_success_commits_once_with_ciphertext_clear(self, isolated_provider_config, monkeypatch):
+        """keyring 写入成功 → 单次提交同时落非敏感字段并清空磁盘残留密文。"""
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", MagicMock())
+        calls = self._spy_save(monkeypatch)
+
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="deepseek",
+            model="deepseek-v4-flash",
+            base_url="https://api.deepseek.com",
+            api_key="new-key",
+        )
+
+        assert result is True
+        assert len(calls) == 1
+        assert calls[0]["llm_provider"] == "deepseek"
+        assert calls[0]["ai_api_key"] == ""
+
+    def test_aes_fallback_commits_once_with_ciphertext(self, isolated_provider_config, monkeypatch):
+        """keyring 不可用降级 AES → 密文与非敏感字段在同一次提交中落盘。"""
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", MagicMock(side_effect=RuntimeError("no backend")))
+        monkeypatch.setattr(cfg_mod.keyring, "delete_password", MagicMock())
+        monkeypatch.setattr(cfg_mod.SecurityManager, "encrypt_data", lambda value: "ENC_KEY")
+        calls = self._spy_save(monkeypatch)
+
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="openai",
+            model="gpt-x",
+            base_url="https://api.openai.com",
+            api_key="new-key",
+        )
+
+        assert result is True
+        assert len(calls) == 1
+        assert calls[0]["llm_provider"] == "openai"
+        assert calls[0]["ai_api_key"] == "ENC_KEY"
+        assert cfg_mod.ConfigHandler.load_config()["ai_api_key"] == "ENC_KEY"
+
+    def test_encrypt_failure_aborts_before_any_commit(self, isolated_provider_config, monkeypatch):
+        """加密失败（SecurityError）→ 返回 False 且 provider/model/base_url 一概不落盘。"""
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
+        cfg_mod.ConfigHandler.save_config({"llm_provider": "qwen"})
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", MagicMock(side_effect=RuntimeError("no backend")))
+        monkeypatch.setattr(cfg_mod.keyring, "delete_password", MagicMock())
+        monkeypatch.setattr(
+            cfg_mod.SecurityManager, "encrypt_data", MagicMock(side_effect=cfg_mod.SecurityError("no key"))
+        )
+        calls = self._spy_save(monkeypatch)
+
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="openai",
+            model="gpt-x",
+            base_url="https://api.openai.com",
+            api_key="new-key",
+        )
+
+        assert result is False
+        assert calls == []
+        assert cfg_mod.ConfigHandler.load_config()["llm_provider"] == "qwen"
+
+    @patch("utils.config.secrets.is_keyring_available", return_value=True)
+    def test_clear_failure_aborts_before_any_commit(self, mock_probe, isolated_provider_config, monkeypatch):
+        """清除密钥失败 → 返回 False 且 provider/model/base_url 一概不落盘。"""
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
+        cfg_mod.ConfigHandler.save_config({"llm_provider": "qwen"})
+        monkeypatch.setattr(cfg_mod.keyring, "delete_password", MagicMock(side_effect=RuntimeError("locked")))
+        calls = self._spy_save(monkeypatch)
+
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="openai",
+            model="gpt-x",
+            base_url="https://api.openai.com",
+            api_key="",
+        )
+
+        assert result is False
+        assert calls == []
+        assert cfg_mod.ConfigHandler.load_config()["llm_provider"] == "qwen"
+
+    def test_preserve_key_skips_keyring_and_commits_once(self, isolated_provider_config, monkeypatch):
+        """api_key=None → 保持现值：不触碰 keyring，单次提交仅含非敏感字段。"""
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
+        set_password = MagicMock()
+        delete_password = MagicMock()
+        monkeypatch.setattr(cfg_mod.keyring, "set_password", set_password)
+        monkeypatch.setattr(cfg_mod.keyring, "delete_password", delete_password)
+        calls = self._spy_save(monkeypatch)
+
+        result = cfg_mod.ConfigHandler.save_llm_config(
+            provider="deepseek",
+            model="deepseek-v4-pro",
+            base_url="https://api.deepseek.com",
+            api_key=None,
+        )
+
+        assert result is True
+        assert len(calls) == 1
+        assert "ai_api_key" not in calls[0]
+        set_password.assert_not_called()
+        delete_password.assert_not_called()
 
     # === F7: load_config IO 错误返回默认配置 ===
 
@@ -2859,6 +3018,21 @@ class TestSaveProviderCredentialClearSemantics:
         )
         assert result.all_ok is True
         mock_del.assert_called_once_with(cfg_mod.KEYRING_SERVICE_NAME, "ai_api_key_qwen")
+
+    @patch.object(cfg_mod.keyring, "delete_password", side_effect=RuntimeError("keyring locked"))
+    @patch("utils.config.secrets.is_keyring_available", return_value=True)
+    def test_empty_api_key_keyring_delete_failure_returns_failed(self, mock_probe, mock_del, isolated_provider_config):
+        """D01-10: keyring 可用但删除失败 → api_key 字段报 FAILED（旧密钥仍可被读到）。"""
+        result = cfg_mod.ConfigHandler.save_provider_credential(provider="qwen", api_key="")
+        assert result.api_key is SaveOutcome.FAILED
+        assert result.all_ok is False
+
+    @patch.object(cfg_mod.keyring, "delete_password", side_effect=RuntimeError("no backend"))
+    @patch("utils.config.secrets.is_keyring_available", return_value=False)
+    def test_empty_api_key_keyring_unavailable_treated_as_cleared(self, mock_probe, mock_del, isolated_provider_config):
+        """keyring 后端整体不可用 → 条目本就不可读，视为已清除（SAVED）。"""
+        result = cfg_mod.ConfigHandler.save_provider_credential(provider="qwen", api_key="")
+        assert result.api_key is SaveOutcome.SAVED
 
     @patch.object(cfg_mod.keyring, "set_password")
     def test_empty_base_url_clears_config(self, mock_set, isolated_provider_config):

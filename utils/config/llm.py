@@ -32,6 +32,13 @@ def save_llm_config(provider: str, model: str, base_url: str, api_key: str | Non
         api_key: None 保持现有密钥，空字符串清除，非空更新。
         **kwargs: 扩展字段 (azure 的 api_version 等)。
 
+    提交顺序（D01-10）：**先完成密钥的写/删，再提交 provider/model/base_url 等
+    非敏感字段**——原先「先落盘非敏感字段、再写密钥」在密钥失败时留下「指向新
+    endpoint 但仍是旧密钥」的错配，且 UI 只看到一个返回值无从归因。密钥侧任一
+    失败即返回 False 且非敏感字段一概不落盘；非敏感字段按分支以**单次**
+    ``save_config`` 原子提交（加密降级路径下密文与其它字段在同一次提交内，并经
+    ``credential_write_lock`` 与 legacy 密钥清理串行）。
+
     env 覆盖语义（A-02）：环境变量 ``AI_API_KEY`` 存在时，keyring 写入/清除被
     有意跳过（运行时凭据永远优先读 env），此时提交的 api_key **不会持久化**，
     函数仍返回 True（provider/model/base_url 等非敏感字段照常落盘），并发出
@@ -79,74 +86,87 @@ def save_llm_config(provider: str, model: str, base_url: str, api_key: str | Non
     else:
         config_update["llm_provider_extras"] = {}
 
-    if not cfg.ConfigHandler.save_config(config_update):
-        return False
+    if api_key is None:
+        return cfg.ConfigHandler.save_config(config_update)
+    return _save_llm_config_with_api_key(config_update, api_key)
 
-    if api_key is not None:
-        if api_key and not os.environ.get(cfg.ENV_FALLBACK_MAP["ai_api_key"]):
-            try:
-                cfg.keyring.set_password(cfg.KEYRING_SERVICE_NAME, "ai_api_key", api_key)
-            # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
-            except Exception as e:
-                cfg.logger.warning(
-                    "Keyring save failed: %s. Falling back to SecurityManager.", cfg.DataSanitizer.sanitize_error(e)
-                )
-                # H-3 对称：降级 AES 前清除陈旧 keyring 条目，防止 keyring 恢复后
-                # 旧值覆盖新写入的加密值（对齐 _store_secret 的既有实现）。
-                try:
-                    cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, "ai_api_key")
-                # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
-                except Exception as del_err:
-                    cfg.logger.debug(
-                        "Keyring ai_api_key deletion skipped: %s",
-                        cfg.DataSanitizer.sanitize_error(del_err),
-                        exc_info=True,
-                    )
-                try:
-                    # D02-F01：与 legacy 密钥清理串行（加密 + 提交配置在同一临界区）。
-                    with cfg.SecurityManager.credential_write_lock():
-                        encrypted_key = cfg.SecurityManager.encrypt_data(api_key)
-                        if not cfg.ConfigHandler.save_config({"ai_api_key": encrypted_key}):
-                            return False
-                except cfg.SecurityError as se:
-                    cfg.logger.error(
-                        "Cannot securely store ai_api_key: %s. Please use environment variable AI_API_KEY instead.",
-                        cfg.DataSanitizer.sanitize_error(se),
-                    )
-                    return False
-                # NOTE(lazy): 加密/解密失败兜底(密钥变化/数据损坏). ceiling: SecurityManager 密钥未初始化或数据损坏. upgrade: 引入密钥迁移机制或显式提示用户重置.
-                except Exception as enc_err:
-                    cfg.logger.error("Failed to encrypt ai_api_key: %s", cfg.DataSanitizer.sanitize_error(enc_err))
-                    return False
-            else:
-                # keyring 写入成功后清除磁盘残留密文：否则 purge_legacy_key_if_safe()
-                # 永远看到 ai_api_key 密文字段而不清理明文密钥文件，且 keyring 故障时
-                # 读路径会回落到过期密文（对齐 _store_secret 的 clear_config 语义）。
-                if not cfg.ConfigHandler.save_config({"ai_api_key": ""}):
-                    return False
-        elif not api_key and not os.environ.get(cfg.ENV_FALLBACK_MAP["ai_api_key"]):
-            try:
-                cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, "ai_api_key")
-            # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
-            except Exception as e:
-                cfg.logger.debug(
-                    "Keyring ai_api_key deletion skipped: %s",
-                    cfg.DataSanitizer.sanitize_error(e),
-                    exc_info=True,
-                )
-            if not cfg.ConfigHandler.save_config({"ai_api_key": ""}):
-                return False
-        elif api_key and os.environ.get(cfg.ENV_FALLBACK_MAP["ai_api_key"]):
-            # A-02: env 覆盖时跳过 keyring 写入是有意设计（运行时永远读 env），
-            # 但须告警避免静默假报成功——用户提交的密钥实际未持久化。消息仅含
-            # 环境变量名，不含密钥明文（R9）。
+
+def _save_llm_config_with_api_key(config_update: dict[str, object], api_key: str) -> bool:
+    """先落位密钥（写/删/AES 降级），再以单次 ``save_config`` 提交 ``config_update``。
+
+    ``config_update`` 会被就地补充本次提交应写入的 ``ai_api_key`` 值：
+    keyring 成功 → ``""``（清除磁盘残留密文）；AES 降级 → 密文；env 覆盖 → 不改写
+    （env 优先，磁盘现值与本次无关）。
+
+    Returns:
+        True 提交成功；False 密钥侧失败（非敏感字段一概未提交）或提交失败。
+    """
+    env_var_name = cfg.ENV_FALLBACK_MAP["ai_api_key"]
+    if os.environ.get(env_var_name):
+        # A-02: env 覆盖时跳过 keyring 写入是有意设计（运行时永远读 env），
+        # 但须告警避免静默假报成功——用户提交的密钥实际未持久化。消息仅含
+        # 环境变量名，不含密钥明文（R9）。
+        if api_key:
             cfg.logger.warning(
                 "API key not persisted to keyring: %s environment variable override is in effect "
                 "(the submitted key was skipped; env value takes precedence at runtime).",
-                cfg.ENV_FALLBACK_MAP["ai_api_key"],
+                env_var_name,
             )
+        return cfg.ConfigHandler.save_config(config_update)
 
-    return True
+    # 局部导入：secrets 与 llm 同属 config 门面域，模块级互相导入会加深既有
+    # config_handler ↔ config.* 循环导入面；这里只需清除路径的失败上报语义。
+    from utils.config import secrets as config_secrets
+
+    if not api_key:
+        if not config_secrets._delete_keyring_item("ai_api_key"):
+            cfg.logger.error(
+                "Failed to clear stored ai_api_key from keyring; provider/model/base_url NOT persisted "
+                "(the previous key is still readable)."
+            )
+            return False
+        config_update["ai_api_key"] = ""
+        return cfg.ConfigHandler.save_config(config_update)
+
+    try:
+        cfg.keyring.set_password(cfg.KEYRING_SERVICE_NAME, "ai_api_key", api_key)
+    # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
+    except Exception as e:
+        cfg.logger.warning(
+            "Keyring save failed: %s. Falling back to SecurityManager.", cfg.DataSanitizer.sanitize_error(e)
+        )
+        # H-3 对称：降级 AES 前清除陈旧 keyring 条目，防止 keyring 恢复后
+        # 旧值覆盖新写入的加密值（对齐 _store_secret 的既有实现）。
+        try:
+            cfg.keyring.delete_password(cfg.KEYRING_SERVICE_NAME, "ai_api_key")
+        # NOTE(lazy): keyring 操作失败降级到加密配置/忽略. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 引入 keyring 可用性预检或统一 fallback 包装.
+        except Exception as del_err:
+            cfg.logger.debug(
+                "Keyring ai_api_key deletion skipped: %s",
+                cfg.DataSanitizer.sanitize_error(del_err),
+                exc_info=True,
+            )
+        try:
+            # D02-F01：与 legacy 密钥清理串行（加密 + 提交配置在同一临界区）。
+            with cfg.SecurityManager.credential_write_lock():
+                config_update["ai_api_key"] = cfg.SecurityManager.encrypt_data(api_key)
+                return cfg.ConfigHandler.save_config(config_update)
+        except cfg.SecurityError as se:
+            cfg.logger.error(
+                "Cannot securely store ai_api_key: %s. Please use environment variable AI_API_KEY instead.",
+                cfg.DataSanitizer.sanitize_error(se),
+            )
+            return False
+        # NOTE(lazy): 加密/解密失败兜底(密钥变化/数据损坏). ceiling: SecurityManager 密钥未初始化或数据损坏. upgrade: 引入密钥迁移机制或显式提示用户重置.
+        except Exception as enc_err:
+            cfg.logger.error("Failed to encrypt ai_api_key: %s", cfg.DataSanitizer.sanitize_error(enc_err))
+            return False
+
+    # keyring 写入成功后清除磁盘残留密文：否则 purge_legacy_key_if_safe()
+    # 永远看到 ai_api_key 密文字段而不清理明文密钥文件，且 keyring 故障时
+    # 读路径会回落到过期密文（对齐 _store_secret 的 clear_config 语义）。
+    config_update["ai_api_key"] = ""
+    return cfg.ConfigHandler.save_config(config_update)
 
 
 def get_llm_config() -> dict:

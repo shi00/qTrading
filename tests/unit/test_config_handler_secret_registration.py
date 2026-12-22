@@ -179,6 +179,7 @@ class TestGetProviderCredentialRegistersSecret:
         assert _SECRET_PROVIDER_KEY in DataSanitizer._known_secrets
 
     def test_global_keyring_fallback_registers_secret(self, monkeypatch):
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
         monkeypatch.setattr(
             cfg_mod.ConfigHandler,
             "load_config",
@@ -198,6 +199,7 @@ class TestGetProviderCredentialRegistersSecret:
         assert _SECRET_API_KEY in DataSanitizer._known_secrets
 
     def test_global_encrypted_fallback_registers_secret(self, monkeypatch):
+        monkeypatch.delenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], raising=False)
         monkeypatch.setattr(
             cfg_mod.ConfigHandler,
             "load_config",
@@ -218,3 +220,71 @@ class TestGetProviderCredentialRegistersSecret:
 
         assert result["api_key"] == _SECRET_API_KEY
         assert _SECRET_API_KEY in DataSanitizer._known_secrets
+
+    # --- D01-10: 全局回退首位必须读 AI_API_KEY 环境变量 ---
+
+    def test_global_env_fallback_registers_secret(self, monkeypatch):
+        """环境变量 AI_API_KEY 是运行时最高优先级来源，全局回退首位读取并注册脱敏。"""
+        monkeypatch.setenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], _SECRET_API_KEY)
+        monkeypatch.setattr(
+            cfg_mod.ConfigHandler,
+            "load_config",
+            lambda: {"llm_provider_credentials": {}, "llm_custom_models": {}},
+        )
+        monkeypatch.setattr(cfg_mod.keyring, "get_password", MagicMock(return_value=None))
+
+        result = ConfigHandler.get_provider_credential("qwen", fallback_to_global=True)
+
+        assert result["api_key"] == _SECRET_API_KEY
+        assert _SECRET_API_KEY in DataSanitizer._known_secrets
+
+    def test_global_env_fallback_wins_over_global_keyring(self, monkeypatch):
+        """env 优先于全局 keyring（与 get_llm_config 的读取优先级一致）。"""
+        monkeypatch.setenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], _SECRET_API_KEY)
+        monkeypatch.setattr(
+            cfg_mod.ConfigHandler,
+            "load_config",
+            lambda: {"llm_provider_credentials": {}, "llm_custom_models": {}},
+        )
+        monkeypatch.setattr(
+            cfg_mod.keyring,
+            "get_password",
+            lambda service, key: _SECRET_PROVIDER_KEY if key == "ai_api_key" else None,
+        )
+
+        result = ConfigHandler.get_provider_credential("qwen", fallback_to_global=True)
+
+        assert result["api_key"] == _SECRET_API_KEY
+
+    def test_global_env_fallback_ignored_when_fallback_disabled(self, monkeypatch):
+        """D8-1：fallback_to_global=False 时不得把全局 env 凭证发给其他供应商。"""
+        monkeypatch.setenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], _SECRET_API_KEY)
+        monkeypatch.setattr(
+            cfg_mod.ConfigHandler,
+            "load_config",
+            lambda: {"llm_provider_credentials": {}, "llm_custom_models": {}},
+        )
+        monkeypatch.setattr(cfg_mod.keyring, "get_password", MagicMock(return_value=None))
+
+        result = ConfigHandler.get_provider_credential("qwen", fallback_to_global=False)
+
+        assert result["api_key"] is None
+
+    def test_provider_specific_key_precedes_global_env(self, monkeypatch):
+        """供应商专属 key 存在时，全局 env 不应覆盖它。"""
+        monkeypatch.setenv(cfg_mod.ENV_FALLBACK_MAP["ai_api_key"], _SECRET_API_KEY)
+        monkeypatch.setattr(
+            cfg_mod.ConfigHandler,
+            "load_config",
+            lambda: {"llm_provider_credentials": {}, "llm_custom_models": {}},
+        )
+        monkeypatch.setattr(
+            cfg_mod.keyring,
+            "get_password",
+            lambda service, key: _SECRET_PROVIDER_KEY if key == "ai_api_key_qwen" else None,
+        )
+
+        result = ConfigHandler.get_provider_credential("qwen", fallback_to_global=True)
+
+        assert result["api_key"] == _SECRET_PROVIDER_KEY
+        assert _SECRET_API_KEY not in DataSanitizer._known_secrets
