@@ -1320,6 +1320,18 @@ fn restore_target_to_report(layout: &Layout, restore_dir: &Path, do_swap: bool) 
     target.to_string_lossy().replace('\\', "/")
 }
 
+/// 恢复目录的 preflight 布局：与 [`restore_into`] 构造的 `restore_layout` 一致
+/// （源 install dir + 源 password file），使磁盘空间/文件系统/网盘/密码权限检查
+/// 落在「真正会写入 PGDATA 的目录」上（D02-09）。
+fn restore_preflight_layout(layout: &Layout, restore_dir: &Path) -> Layout {
+    Layout::from_data_dir(
+        restore_dir,
+        Some(&layout.install_dir),
+        Some(&layout.password_file),
+        None,
+    )
+}
+
 // ---- 显式恢复目标的凭据供给（D16-F05） ----
 
 /// 显式目标使用独立 runtime 时，恢复成功后必须把同一密码写入目标 runtime。
@@ -1437,11 +1449,24 @@ fn is_data_dir_name(path: &Path) -> bool {
 }
 
 /// 判定显式目标的凭据归属：
+/// - 目标是源 PGDATA 的祖先或同一路径 → 拒绝（切换/清理会波及源数据，D02-09）；
 /// - 与源布局共享 runtime（同级目录/符号链接归一后同一文件）→ `Ok(None)`，沿用源凭据；
 /// - 独立 runtime → 只接受应用布局 `<data root>/data`，返回目标布局供后续加锁与写入；
-/// - 目标位于源 PGDATA 内或命名不是 `data` → 明确拒绝并给出受支持路径（exit 2）。
+/// - 目标位于源 PGDATA 内、命名不是 `data`、或与安装目录重叠 → 明确拒绝（exit 2）。
 fn plan_explicit_target(layout: &Layout, target: &Path) -> Result<Option<Layout>, u8> {
-    let target_layout = Layout::from_data_dir(target, None, None, None);
+    // 目标 PGDATA 由源 install dir 上的 initdb 建立（与 `restore_into` 一致），故目标布局
+    // 沿用源安装目录；这样 `Layout::validate()` 才能发现「目标数据目录与安装目录重叠」。
+    let target_layout = Layout::from_data_dir(target, Some(&layout.install_dir), None, None);
+    // D02-09：反向包含——目标不得是源 PGDATA 的祖先（含同一路径）。必须置于共享 runtime
+    // 早退之前：`<源 base17>` 这类祖先目录与源共享 runtime，若先按共享 runtime 放行，
+    // 之后的恢复写入/清理会覆盖源数据目录的上层。
+    if is_within(&layout.data_dir, &target_layout.data_dir) {
+        eprintln!(
+            "[sidecar] 目标目录是源 PGDATA 的祖先或同一路径，拒绝把恢复数据写入源数据目录上层：{}",
+            target.display()
+        );
+        return Err(exit_codes::ARGUMENT_ERROR);
+    }
     if paths_equal(&layout.password_file, &target_layout.password_file) {
         return Ok(None);
     }
@@ -1463,6 +1488,12 @@ fn plan_explicit_target(layout: &Layout, target: &Path) -> Result<Option<Layout>
             target.display(),
             supported.display()
         );
+        return Err(exit_codes::ARGUMENT_ERROR);
+    }
+    // D02-09：目标布局自身也必须通过 install dir 重叠校验（install dir 与目标 PGDATA /
+    // runtime / password / 日志相同或相互包含时，清理安装目录会波及目标数据）。
+    if let Err(conflict) = target_layout.validate() {
+        eprintln!("[sidecar] 目标布局路径冲突：{conflict}");
         return Err(exit_codes::ARGUMENT_ERROR);
     }
     Ok(Some(target_layout))
@@ -1866,6 +1897,17 @@ pub async fn restore(args: cli::RestoreArgs) -> Result<(), u8> {
             (claim_default_restore_dir(&base)?, true)
         }
     };
+
+    // D02-09：恢复目标必须过资源预检（磁盘空间 / 目录可写 / 文件系统 / 网盘同步路径）。
+    // 显式 `--target-data-dir` 过去完全绕过 `preflight::run`（该函数仅在 `run` 路径被调用）。
+    // 位置是硬约束：必须**在** `claim_*_restore_dir` **之后**、`restore_into` 之前——preflight
+    // 的 `ensure_writable` 会 `create_dir_all`，提前调用会让「本次不存在→原子创建」的空目录
+    // 变成「已存在→AdoptedEmpty」，改变失败清理的所有权语义。
+    if let Err(f) = preflight::run(&restore_preflight_layout(&layout, &restore_dir.path)) {
+        eprintln!("[sidecar] preflight [{}] {f}", f.check_name());
+        cleanup_restore_dir(&restore_dir);
+        return Err(exit_codes::PREFLIGHT_FAILED);
+    }
 
     let outcome = restore_into(
         &layout,
@@ -4018,6 +4060,61 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- D02-09：显式目标的反向包含与 install dir 重叠 ----
+
+    /// 目标是源 PGDATA 的祖先或同一路径 → 拒绝（此时与源共享 runtime，必须在早退前拦截）。
+    #[test]
+    fn plan_explicit_target_rejects_ancestor_or_same_source_pgdata() {
+        let dir = unique_tmp("d0209-ancestor");
+        let source = Layout::from_data_dir(&dir.join("postgres/16/data"), None, None, None);
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+
+        for ancestor in [
+            dir.clone(),
+            dir.join("postgres"),
+            dir.join("postgres/16"),
+            source.data_dir.clone(),
+        ] {
+            assert_eq!(
+                plan_explicit_target(&source, &ancestor).err(),
+                Some(exit_codes::ARGUMENT_ERROR),
+                "目标 {:?} 是源 PGDATA 的祖先/同一路径，必须拒绝",
+                ancestor
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 目标与安装目录重叠 → 拒绝（两个方向：目标在 install dir 内 / install dir 在目标内）。
+    #[test]
+    fn plan_explicit_target_rejects_install_dir_overlap() {
+        // 默认布局：目标 PGDATA 位于源 install dir 内（恢复数据/清理会波及二进制目录）
+        let dir = unique_tmp("d0209-install-inside");
+        let source = Layout::from_data_dir(&dir.join("postgres/16/data"), None, None, None);
+        std::fs::create_dir_all(&source.install_dir).unwrap();
+        assert_eq!(
+            plan_explicit_target(&source, &source.install_dir.join("data")).err(),
+            Some(exit_codes::ARGUMENT_ERROR)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 自定义 --install-dir：安装目录位于目标数据目录内（清理目标目录会波及二进制）
+        let custom = unique_tmp("d0209-install-holder");
+        let source = Layout::from_data_dir(
+            &custom.join("postgres/16/data"),
+            Some(&custom.join("data/bin")),
+            None,
+            None,
+        );
+        std::fs::create_dir_all(&source.install_dir).unwrap();
+        assert_eq!(
+            plan_explicit_target(&source, &custom.join("data")).err(),
+            Some(exit_codes::ARGUMENT_ERROR)
+        );
+        let _ = std::fs::remove_dir_all(&custom);
     }
 
     #[test]

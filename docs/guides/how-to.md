@@ -186,6 +186,8 @@ sidecars/qtrading-pg-sidecar restore --data-dir <数据目录> --database <库�
 
 **活实例守卫（D16-F03）**：restore 获取维护锁后、任何 initdb/切换前会校验源 PGDATA 不存在仍在运行的实例（复用进程归属校验，含规范化路径、启动时刻与 OS 进程证据）。sidecar 崩溃/被 kill 后维护锁会被 OS 释放，但 postgres 可能仍活；此时 restore 返回 exit 50 并提示先执行 `stop --data-dir <数据目录>`，**不会自动杀进程、不会创建恢复目录或改动源目录**。默认模式切换前会再次校验，失败时已完成的 `.restore-*` 目录保留供人工处理。显式 `--target-data-dir` 模式同样要求源 PGDATA 无活实例。
 
+**目标资源预检（D02-09）**：恢复目录申请成功后、`initdb` 之前，restore 对**实际写入 PGDATA 的目录**执行与 `run` 相同的资源预检（目录可写、磁盘剩余 ≥500MB、文件系统为本地日志式、非网盘同步路径、密码文件权限）。不通过按 exit 15 失败并清理本次申请的恢复目录（已存在的真实空目录只清空内容、保留目录本身）；显式 `--target-data-dir` 不再绕过该预检。
+
 **失败边界**（恢复执行失败统一返回 exit 30；临时实例停止不可证明返回 exit 20 并保留恢复目录；维护锁冲突 exit 50、密码不可用 exit 16 等前置失败除外，见 9.6 错误分类）：
 
 - initdb / pg_restore / **健康检查**任一步失败：恢复用的临时目录（默认模式为 `.restore-*`，指定目标模式为 `<新目录>`）自动清理，原数据目录不受影响；
@@ -215,15 +217,15 @@ sidecars/qtrading-pg-sidecar maintenance-shell --data-dir <数据目录> --datab
 | exit code | 常量 | 语义 | 典型触发命令 |
 |-----------|------|------|-------------|
 | 0 | `SUCCESS` | 进程执行成功；doctor 的诊断结论须看 JSON `issues` 字段，不等同数据库健康 | 全部命令 |
-| 2 | `ARGUMENT_ERROR` | 命令行参数解析失败，或 stdout JSON 输出失败；显式恢复目标布局不受支持（目标名不是 `data`、目标位于源 PGDATA 内）也返回此码 | 全部命令 / restore |
+| 2 | `ARGUMENT_ERROR` | 命令行参数解析失败，或 stdout JSON 输出失败；显式恢复目标布局不受支持（目标名不是 `data`、目标位于源 PGDATA 内、目标是源 PGDATA 的祖先或与安装目录重叠）也返回此码 | 全部命令 / restore |
 | 10 | `SETUP_FAILED` | 内置 PostgreSQL binaries 解压/安装失败（install dir 不完整） | run / dump / restore / maintenance-shell / reset-password |
 | 11 | `INITDB_FAILED` | initdb 初始化数据目录失败 | run / restore |
 | 12 | `START_FAILED` | postgres 实例启动失败（端口分配失败、启动超时、临时实例启动失败） | run / dump / restore / maintenance-shell |
 | 13 | `HEALTH_CHECK_FAILED` | 启动后健康检查未通过；`maintenance-shell` 的 stdout JSON 输出失败（停止临时实例后失败退出） | run / maintenance-shell |
 | 14 | `CREATE_DATABASE_FAILED` | 业务库创建失败 | run |
-| 15 | `PREFLIGHT_FAILED` | 资源预检失败：磁盘空间不足 / 目录权限不足 / 文件系统不支持 / 网盘同步路径 / 密码文件权限过宽 | run |
+| 15 | `PREFLIGHT_FAILED` | 资源预检失败：磁盘空间不足 / 目录权限不足 / 文件系统不支持 / 网盘同步路径 / 密码文件权限过宽 | run / restore |
 | 16 | `PASSWORD_FAILED` | 密码文件缺失/为空/不可解密（PGDATA 已存在）或认证不匹配（28P01）；显式恢复目标已有无关凭据、目标 runtime/密码文件不可用或写入失败亦返回此码 | run / dump / restore / maintenance-shell / reset-password |
-| 20 | `STOP_FAILED` | 停止 postgres 失败（分级停止 smart/fast/kill 后进程仍存活）；或无法证明 `postmaster.pid` 中的 PID 属于本 PGDATA（拒绝发送信号并保留 PID 文件与诊断）；临时实例（dump 离线 / restore / maintenance-shell / reset-password）停止结果不可证明时按硬失败传播：不报告维护成功，restore 禁止切换并保留恢复目录，dump 保留已完成备份；PG 未运行时 stop 幂等成功返回 0 | stop / run / dump / restore / maintenance-shell / reset-password |
+| 20 | `STOP_FAILED` | 停止 postgres 失败（分级停止 smart/fast/kill 后进程仍存活）；或无法证明 `postmaster.pid` 中的 PID 属于本 PGDATA（拒绝发送信号并保留 PID 文件与诊断）；`run` 启动后无法建立可验证集群身份时同样以本码拒绝进入监督（不带着失明 PID 监督、不发送任何信号）；临时实例（dump 离线 / restore / maintenance-shell / reset-password）停止结果不可证明时按硬失败传播：不报告维护成功，restore 禁止切换并保留恢复目录，dump 保留已完成备份；PG 未运行时 stop 幂等成功返回 0 | stop / run / dump / restore / maintenance-shell / reset-password |
 | 30 | `DUMP_RESTORE_FAILED` | 备份/恢复执行失败：备份文件不存在或损坏、版本不兼容、pg_dump/pg_restore 执行失败、恢复目录切换失败、dump 输出已存在或另一任务占用同一输出等 | dump / restore / reset-password |
 | 40 | `DATA_DIR_ABNORMAL` | 数据目录状态异常：非空但无 PG_VERSION、主版本不匹配、pg_control/WAL 损坏嫌疑、关键文件缺失 | run / maintenance-shell / reset-password |
 | 50 | `LOCK_CONFLICT` | 维护锁冲突（qTrading 或另一个维护进程正在使用该 PGDATA），或该 PGDATA 存在活实例（含 sidecar 崩溃后残留的孤儿 postgres，restore 前置校验复用此码；dump 的实例状态判定亦复用此码：活 PID 但归属/端口不可信、pid 文件无法解析时拒绝并保留 pid 文件）；显式恢复的目标布局维护锁被占用同样返回此码 | run / stop / dump / restore / maintenance-shell / reset-password |

@@ -59,10 +59,10 @@ cd "<安装目录>/resources/maintenance"
 三个命令均为成功 exit 0，stdout 仅承载机器可解析的结果，进度与交互提示一律走 stderr（Windows 与 Linux/macOS 行为一致）：
 
 - **`dump`**：stdout 无输出；备份完成时 stderr 打印 `备份完成：<输出路径>`。
-- **`restore`**：成功后 stdout 输出一行目标数据目录（绝对路径，分隔符统一为 `/`，Windows 的 `\` 亦归一化）；默认原子切换时报告当前数据目录，显式 `--target-data-dir` 时报告该目标目录。失败时不输出该行——含临时实例停止结果不可证明的情形（恢复成功为 exit 20；恢复同时失败则保留原错误码，如 exit 30；均不切换、不清理、不报告成功，见「安全注意事项」第 2 条）。
+- **`restore`**：成功后 stdout 输出一行目标数据目录（绝对路径，分隔符统一为 `/`，Windows 的 `\` 亦归一化）；默认原子切换时报告当前数据目录，显式 `--target-data-dir` 时报告该目标目录。失败时不输出该行——含临时实例停止结果不可证明的情形（恢复成功为 exit 20；恢复同时失败则保留原错误码，如 exit 30；均不切换、不清理、不报告成功，见「安全注意事项」第 2 条）。目标目录不满足资源预检（文件系统为 FAT32/exFAT/网络盘、网盘同步路径、磁盘剩余 <500MB、目录不可写）时，在 `initdb` 之前以 exit 15 失败并清理本次申请的恢复目录。
 - **`maintenance-shell`**：临时实例就绪后 stdout 输出一行 JSON，字段为 `psql_path`（内置 psql 可执行文件路径）与 `connection_string_redacted`（形如 `postgresql://postgres:***@127.0.0.1:<随机端口>/<库名>`，库名取 `--database` 传入值，密码段固定 `***`，不输出明文密码）；连接串、psql 命令行、密码文件位置及按 Enter 结束等提示均走 stderr。按 Enter 或 stdin 到达 EOF 后停止实例并退出。
 
-失败时按 sidecar 退出码语义返回：2 参数错误、10 binaries 安装失败、11 initdb 失败、12 临时实例启动失败、13 `maintenance-shell` JSON 输出失败、16 密码文件不可用、20 停止失败（临时实例停止结果不可证明）、30 备份/恢复失败、40 数据目录异常、50 维护锁冲突或该 PGDATA 存在活实例（具体以各命令实际执行路径为准）。旧版本文档曾描述 `maintenance-shell` 的 stdout 无输出，依赖该旧行为的脚本需改为解析上述 JSON。
+失败时按 sidecar 退出码语义返回：2 参数错误、10 binaries 安装失败、11 initdb 失败、12 临时实例启动失败、13 `maintenance-shell` JSON 输出失败、15 资源预检失败（restore 目标目录所在卷不满足要求）、16 密码文件不可用、20 停止失败（临时实例停止结果不可证明）、30 备份/恢复失败、40 数据目录异常、50 维护锁冲突或该 PGDATA 存在活实例（具体以各命令实际执行路径为准）。旧版本文档曾描述 `maintenance-shell` 的 stdout 无输出，依赖该旧行为的脚本需改为解析上述 JSON。
 
 ## 默认数据目录
 

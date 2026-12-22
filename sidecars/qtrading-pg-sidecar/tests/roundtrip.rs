@@ -405,6 +405,67 @@ fn test_restore_roundtrip_custom_username() {
     assert!(second_dump.exists(), "second dump file should exist");
 }
 
+/// 6c. D02-09：恢复目标必须过 preflight（文件系统 / 网盘同步 / 磁盘空间 / 目录可写）。
+///
+/// 显式 `--target-data-dir` 过去完全绕过 `preflight::run`（该函数只在 `run` 路径被调用），
+/// 恢复数据可能落到 FAT32/exFAT/网盘目录。注入 FAT32 后 restore 必须 exit 15，本次申请的
+/// 恢复目录被清理，且不得向 stdout 报告成功目标。
+#[test]
+fn test_restore_rejects_unsupported_filesystem_target() {
+    let (_tmp, data_dir) = unique_data_dir("roundtrip_d0209_fs");
+    let parent = data_dir.parent().expect("data dir parent").to_path_buf();
+    // restore 在 preflight 之前读取源 runtime 密码（缺失会先 exit 16，掩盖被测路径）
+    password::write_password_file(
+        &parent.join("runtime").join("password"),
+        "TestPwd-1_2.3~xxxx",
+    )
+    .expect("write source runtime password");
+    let dump_path = parent.join("backup.dump");
+    std::fs::write(&dump_path, b"not-a-real-dump").expect("write dump fixture");
+
+    let target_root = tempfile::Builder::new()
+        .prefix("qts-it-d0209-target-")
+        .tempdir()
+        .expect("create target tempdir");
+    let target = target_root.path().join("data");
+    let data_dir_arg = data_dir.to_string_lossy().into_owned();
+    let dump_arg = dump_path.to_string_lossy().into_owned();
+    let target_arg = target.to_string_lossy().into_owned();
+
+    let (code, stdout, stderr) = run_sidecar_env(
+        &[
+            "restore",
+            "--data-dir",
+            &data_dir_arg,
+            "--database",
+            TEST_DATABASE,
+            "--input",
+            &dump_arg,
+            "--target-data-dir",
+            &target_arg,
+        ],
+        &[("QTRADING_PG_SIDECAR_FORCE_FS_KIND", "fat32")],
+    );
+
+    assert_eq!(
+        code, 15,
+        "不支持的文件系统必须按 preflight 失败退出 15；stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("preflight"),
+        "stderr 必须指出 preflight 失败项；stderr:\n{stderr}"
+    );
+    assert!(
+        !target.exists(),
+        "preflight 失败必须清理本次申请的恢复目录：{}",
+        target.display()
+    );
+    assert!(
+        stdout.trim().is_empty(),
+        "失败不得向 stdout 报告恢复目标；stdout:\n{stdout}"
+    );
+}
+
 /// 7. parent_pid 消失后 sidecar 停止 PostgreSQL（§17.2 场景 7 / §17.6 #9）。
 #[test]
 fn test_parent_pid_disappear_triggers_stop() {
