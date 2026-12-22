@@ -12,6 +12,7 @@ import io
 import json
 import re
 import struct
+import subprocess
 import sys
 from pathlib import Path
 import tempfile
@@ -2731,6 +2732,35 @@ class TestWorkerLifecycle:
             await asyncio.sleep(0.1)
         assert worker.active_pids() == ()
         assert worker.residual_threads() == ()
+
+    def test_cancel_detected_inside_supervision_loop_is_deterministic(self) -> None:
+        """监督循环自身察觉取消的分支必须可稳定覆盖（不依赖信号/调度时序）。
+
+        回归背景：该分支此前只由「取消在循环轮询间隙被看到、且子进程尚未退出」这条竞态覆盖。
+        竞争落败时循环因 ``process.wait`` 正常返回而先 ``break``，同一源码树上该行/分支的覆盖
+        状态随调度翻转（CI 实测缺失单元 93 ↔ 96），逐文件高水位被抬到不可达值后常驻门禁误红。
+        这里预先置位 ``run.cancelled``，使循环首轮即走取消分支，把覆盖状态钉死。
+        """
+
+        worker = SubprocessAttachmentWorker()
+        process = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        run = attachments._ActiveRun()
+        run.cancelled = True
+        try:
+            with pytest.raises(AttachmentWorkerError) as exc:
+                worker._supervise(process, b"", 30.0, 30.0, run)
+            assert exc.value.code == "attachment_cancelled"
+            assert process.poll() is not None, "取消分支必须真实终止子进程"
+            assert worker.residual_threads() == ()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(5)
 
     @pytest.mark.asyncio
     async def test_residual_pipe_thread_is_recorded_and_fails_run(self, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -21,7 +21,7 @@
 ### D1. 基线布局与口径
 
 - 基线路径不变：`coverage-baseline.json`、`coverage-file-floors.json`、`rust-coverage-baseline.json`、`redlines-baseline.json` 留根目录；`tests/weak_assertion_baseline.json`、`tests/i18n_dead_keys_baseline.json` 留 `tests/`。
-- `coverage-file-floors.json` 原地 `v1 → v2`：保留 `floors`（未达分层线的存量过渡下限，`_bp_of(percent_covered)` 口径），新增稀疏 `watermarks`（已达分层线文件的高水位，整数语句+分支口径：`denominator = num_statements + num_branches`，`missing = missing_lines + missing_branches`，`measured_bp = covered * 10000 // denominator`）。高水位判定为 OR 容忍（实测覆盖率不低于水位，或缺失数不多于水位），按 50bp 整档抬升、20bp 余量，封顶由 `[tool.custom_coverage] per_file_cap` / `per_file_cap_by_path` 按目录分层（core/strategies 95、data/services/utils 90、ui/app 与默认 85），**有效封顶 = `max(封顶, 硬底线)`**，已达标文件（封顶等于硬底线）不写占位条目。
+- `coverage-file-floors.json` 原地 `v1 → v2`：保留 `floors`（未达分层线的存量过渡下限，`_bp_of(percent_covered)` 口径），新增稀疏 `watermarks`（已达分层线文件的高水位，整数语句+分支口径：`denominator = num_statements + num_branches`，`missing = missing_lines + missing_branches`，`measured_bp = covered * 10000 // denominator`）。高水位判定为 OR 容忍（实测覆盖率不低于水位，或缺失数不多于水位），按 50bp 整档抬升、20bp 余量（实现层余量须再叠加一个整档：分档取整会把余量吞到只剩 20bp，小于 1 个覆盖单元 `10000/分母` bp 的抖动即令水位过冲，见 `docs/patterns/config-quality-perf.md`），封顶由 `[tool.custom_coverage] per_file_cap` / `per_file_cap_by_path` 按目录分层（core/strategies 95、data/services/utils 90、ui/app 与默认 85），**有效封顶 = `max(封顶, 硬底线)`**，已达标文件（封顶等于硬底线）不写占位条目。
 - v1 基线保持可读：`--guard` 对 v1 基准按空集比对，`--check` 不因缺 `watermarks` 变更判定。
 
 ### D2. 只升不降的三重保障

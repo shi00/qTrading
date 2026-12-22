@@ -586,14 +586,31 @@ class TestWriteFloors:
         assert text.startswith('{\n  "schema_version": 2,\n  "source_tree_sha"')
 
     def test_creates_watermark_with_quantization_and_cap(self, workdir, monkeypatch, capsys):
-        """方案 A：cap > 硬底线的目录（core/ 95%）自动建档，按 50bp 分档并扣 20bp 余量。"""
+        """方案 A：cap > 硬底线的目录（core/ 95%）自动建档，按 50bp 分档并扣「余量 + 一个整档」。"""
         _patch_head_config(monkeypatch, caps=[("core/", 95)])
         coverage = _write_coverage(workdir, {"core/a.py": 90.0})
         floors = workdir / gate.FLOORS_NAME
         assert _run_write(workdir, coverage, floors) == 0
         doc = json.loads(floors.read_text(encoding="utf-8"))
-        # (9000 - 20) // 50 * 50 = 8950；missing = 10（100 语句 - 90 覆盖）
-        assert doc["watermarks"] == {"core/a.py": {"bp": 8950, "missing": 10}}
+        # (9000 - 20 - 50) // 50 * 50 = 8900；missing = 10（100 语句 - 90 覆盖）
+        assert doc["watermarks"] == {"core/a.py": {"bp": 8900, "missing": 10}}
+
+    @pytest.mark.parametrize("measured_pct", [90.0, 91.0, 93.0])
+    def test_raise_keeps_margin_plus_one_step_headroom(self, workdir, monkeypatch, measured_pct):
+        """抬升后水位与实测之间必须留出「噪声余量 + 一个整档」的余量（防过冲误红）。
+
+        回归背景（main 常驻门禁误红）：分档取整会向下吞掉余量，只扣 ``noise_margin_bp``（20bp）时
+        水位可能只比实测低 20bp；而覆盖率的最小可分辨粒度是 ``10000 / 分母`` bp，少覆盖 1 个单元
+        就足以让水位高于真实可达值。断言保证余量落在 ``[余量+整档, 余量+2*整档)`` 内。
+        """
+        _patch_head_config(monkeypatch, caps=[("core/", 95)])
+        coverage = _write_coverage(workdir, {"core/a.py": measured_pct})
+        floors = workdir / gate.FLOORS_NAME
+        assert _run_write(workdir, coverage, floors) == 0
+        watermark = json.loads(floors.read_text(encoding="utf-8"))["watermarks"]["core/a.py"]
+        headroom = gate._bp_of(measured_pct) - watermark["bp"]
+        assert headroom >= 70  # WATERMARK_NOISE_MARGIN_BP(20) + WATERMARK_STEP_BP(50)
+        assert headroom < 70 + 50
 
     def test_watermark_never_exceeds_cap(self, workdir, monkeypatch):
         _patch_head_config(monkeypatch, caps=[("core/", 90)])
@@ -1306,7 +1323,7 @@ class TestWriteFloorsUnusableAnchor:
         assert "baseline_commit" in out
         watermarks = json.loads(floors.read_text(encoding="utf-8"))["watermarks"]
         assert "core/a.py" not in watermarks, "跳过的迁键不得把旧键留在清单里"
-        assert watermarks["core/b.py"]["bp"] == 8950, "新路径按实测建档（实测 90% → 8950bp）"
+        assert watermarks["core/b.py"]["bp"] == 8900, "新路径按实测建档（实测 90% → 8900bp）"
 
     def test_orphan_anchor_skips_migration_with_warning(self, git_repo: Path, monkeypatch, capsys):
         """squash / rebase 后的孤儿锚（非 HEAD 祖先）同样安全跳过，不 fail-closed。"""
