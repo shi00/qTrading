@@ -84,6 +84,8 @@ class CacheManager:
 
         del_loop_local("cache_maint_event")
         del_loop_local("cache_init_lock")
+        # D02-03：维护窗口嵌套深度同为 loop-local 状态，测试隔离须一并清理
+        del_loop_local("cache_maint_depth")
         # D1-07: 维护代际/排空屏障同为 loop-local 状态，测试隔离须一并清理
         del_loop_local("basedao_maint_barrier")
 
@@ -179,10 +181,12 @@ class CacheManager:
 
     def _create_engine(self, connection_string: str):
         """Create async engine and update DAO references (delegate to EngineManager/DaoRegistry)."""
-        self._disposed = False
         # EngineManager.create_engine 内部同步 engine_provider（mark_disposed/set_engine）
+        # D02-03：已在引擎存活时 create_engine 会抛错，故 _disposed 复位放在创建成功之后，
+        # 避免「重建被拒」却把生命周期标记改写为可用（R5）。
         self._engine_manager.create_engine(connection_string)
         self.engine = self._engine_manager.engine
+        self._disposed = False
         # 由 DaoRegistry 驱动 DAO.engine 同步，消除 17 行重复手写赋值
         self._dao_registry.sync_engines(self, self.engine)
 
@@ -205,6 +209,15 @@ class CacheManager:
             return asyncio.Lock()
 
         return get_loop_local("cache_init_lock", _factory)
+
+    @property
+    def _maint_depth(self) -> list[int]:
+        """维护窗口嵌套深度（loop-local 引用计数，R11：禁止跨事件循环共享）。
+
+        ``get_loop_local`` 只负责按事件循环隔离实例；容器用可变 list 以便在
+        同一循环内同步增减（进入/退出之间不含 await 间隙）。
+        """
+        return get_loop_local("cache_maint_depth", lambda: [0])
 
     async def close(self):
         """Dispose the engine"""
@@ -259,7 +272,12 @@ class CacheManager:
         顺序要点：先 clear 事件（同一事件循环内同步生效，无 await 间隙），再递增代际，
         最后等待排空——若反过来，写入可能在「等待排空」与「递增代际」之间登记为在途，
         导致维护与分块抢写。代际递增放在排空之前，使被阻塞的写入恢复后必定观察到变化。
+
+        嵌套计数（D02-03）：entered 在任何 await 之前同步登记，保证本方法被取消时
+        调用方 finally 的 :meth:`_exit_maintenance` 仍能配对减计数；只有最外层退出才
+        放行写入，避免内层提前 ``set()`` 把业务写放行到另一维护窗口内。
         """
+        self._maint_depth[0] += 1
         self._maintenance_event.clear()
         try:
             BaseDao._get_maintenance_event().clear()
@@ -284,8 +302,14 @@ class CacheManager:
         """退出维护窗口：重新 set 维护事件放行等待的写入（D1-07）。
 
         与 :meth:`_enter_maintenance` 配对；内部无 await，取消路径下 await 本方法仍会
-        完整执行，保证事件不会被遗留在 clear 状态。
+        完整执行，保证事件不会被遗留在 clear 状态。嵌套计数（D02-03）：仅当深度归零
+        时才 ``set()``，存在未退出的维护窗口时直接返回（不得提前放行业务写入）。
         """
+        depth = self._maint_depth
+        if depth[0] > 0:
+            depth[0] -= 1
+        if depth[0] > 0:
+            return
         try:
             BaseDao._get_maintenance_event().set()
         except Exception as e:
@@ -375,44 +399,50 @@ class CacheManager:
             force: Force re-initialization even if already initialized
             auto_migrate: Override for AUTO_MIGRATE env var. If True, automatically run migrations.
         """
+        # D02-03：_init_lock 仅在公开入口获取一次；持锁调用方（clear_all_cache）走
+        # _init_db_locked()，不得在锁内再次获取同一把不可重入锁（自锁死）。
         async with self._init_lock:
-            if self._schema_initialized and not force and self.engine is not None:
-                return
+            await self._init_db_locked(force=force, auto_migrate=auto_migrate)
 
-            if self.engine is None:
-                connection_string = self._engine_manager.get_connection_string()
-                if not connection_string:
-                    raise RuntimeError("Database URL not configured. Please complete the onboarding wizard first.")
-                self._create_engine(connection_string)
+    async def _init_db_locked(self, force: bool = False, auto_migrate: bool | None = None):
+        """``init_db`` 的持锁核心；调用方必须已持有 ``self._init_lock``。"""
+        if self._schema_initialized and not force and self.engine is not None:
+            return
 
-            logger.debug("[CacheManager] Schema | Delegating to DatabaseMigrator...")
+        if self.engine is None:
+            connection_string = self._engine_manager.get_connection_string()
+            if not connection_string:
+                raise RuntimeError("Database URL not configured. Please complete the onboarding wizard first.")
+            self._create_engine(connection_string)
 
-            from data.persistence.db_migrator import DatabaseMigrator, DatabaseMigrationNeeded
+        logger.debug("[CacheManager] Schema | Delegating to DatabaseMigrator...")
 
-            try:
-                await DatabaseMigrator.init_db(self.engine, auto_migrate=auto_migrate)
+        from data.persistence.db_migrator import DatabaseMigrator, DatabaseMigrationNeeded
 
-                self._schema_initialized = True
-                logger.debug("[CacheManager] Schema | Init completed without errors.")
-            except asyncio.CancelledError:
-                logger.warning("[CacheManager] Schema | Init cancelled during shutdown.")
-                raise  # R2: CancelledError must propagate for graceful shutdown
-            except DatabaseMigrationNeeded:
-                # 不设置 _schema_initialized = True，允许后续 init_db() 重试
-                logger.info(
-                    "[CacheManager] Schema | Database needs migration but AUTO_MIGRATE is disabled. "
-                    "Propagating to caller for UI handling."
-                )
-                raise
-            except Exception as e:
-                # P3-M5-ClassifyError-System-Gap: 接入 classify_severity 统一分类
-                severity = classify_severity(e, "db")
-                logger.error(
-                    "[CacheManager] Schema | Init failed critically (severity=%s): %s",
-                    severity,
-                    safe_error(e, show_traceback=True),
-                )
-                raise
+        try:
+            await DatabaseMigrator.init_db(self.engine, auto_migrate=auto_migrate)
+
+            self._schema_initialized = True
+            logger.debug("[CacheManager] Schema | Init completed without errors.")
+        except asyncio.CancelledError:
+            logger.warning("[CacheManager] Schema | Init cancelled during shutdown.")
+            raise  # R2: CancelledError must propagate for graceful shutdown
+        except DatabaseMigrationNeeded:
+            # 不设置 _schema_initialized = True，允许后续 init_db() 重试
+            logger.info(
+                "[CacheManager] Schema | Database needs migration but AUTO_MIGRATE is disabled. "
+                "Propagating to caller for UI handling."
+            )
+            raise
+        except Exception as e:
+            # P3-M5-ClassifyError-System-Gap: 接入 classify_severity 统一分类
+            severity = classify_severity(e, "db")
+            logger.error(
+                "[CacheManager] Schema | Init failed critically (severity=%s): %s",
+                severity,
+                safe_error(e, show_traceback=True),
+            )
+            raise
 
     @log_async_operation(
         operation_name="CacheManager.hard_reset",
@@ -447,41 +477,46 @@ class CacheManager:
         """
         from data.persistence.models import metadata
 
-        # D1-07：清库前阻塞新写入、递增维护代际并等待在途长批分块排空，
-        # 避免分块事务与 DROP SCHEMA 抢写、或把清库前的数据写入新库。
-        # 放在 try 内：取消/异常路径由 finally 放行维护事件，避免写入永久阻塞。
-        try:
-            await self._enter_maintenance()
-            # R5 修复 #M5-002：在 None 检查之前加 _disposed 守卫，防止 disposed 引擎被复用
-            if self._disposed:
-                raise EngineDisposedError("CacheManager disposed during clear_all_cache")
-            if self.engine is None:
-                raise RuntimeError("Database engine not initialized")
-            async with self.engine.begin() as conn:
-                try:
-                    # 优先使用 CASCADE 删除整个 public schema 并重建，确保无残留表。
-                    # 必须包在 SAVEPOINT 内：PostgreSQL 中任一语句失败会使当前事务进入
-                    # aborted 状态，之后的语句一律报 "current transaction is aborted"。
-                    # 若直接在事务内 catch 后执行降级路径，metadata.drop_all() 必然失败，
-                    # 降级分支实际不可用。回滚到 SAVEPOINT 后连接恢复可用，降级路径才能执行。
-                    async with conn.begin_nested():
-                        await conn.execute(sa.text("DROP SCHEMA public CASCADE"))
-                        await conn.execute(sa.text("CREATE SCHEMA public"))
-                    logger.debug("[CacheManager] Wipe | Dropped and recreated public schema via CASCADE.")
-                except Exception as cascade_err:
-                    # 权限不足时降级到 metadata.drop_all()
-                    logger.warning(
-                        "[CacheManager] CASCADE drop failed (%s), falling back to metadata.drop_all()",
-                        safe_error(cascade_err),
-                    )
-                    await conn.run_sync(metadata.drop_all)
-                    await conn.execute(sa.text("DROP TABLE IF EXISTS alembic_version"))
-                    logger.debug("[CacheManager] Wipe | Dropped all tables via SQLAlchemy DDL API (fallback).")
+        # D02-03：与 close() 共用同一把 _init_lock，串行化「清库 + 重建」与「dispose」。
+        # 无锁时并发 close() 会在清库事务中途 dispose 引擎并提前 set() 维护事件，随后
+        # 本方法的 _init_db_locked 又会重建引擎（复活已 dispose 的连接池，R5）。
+        async with self._init_lock:
+            # D1-07：清库前阻塞新写入、递增维护代际并等待在途长批分块排空，
+            # 避免分块事务与 DROP SCHEMA 抢写、或把清库前的数据写入新库。
+            # 放在 try 内：取消/异常路径由 finally 放行维护事件，避免写入永久阻塞。
+            try:
+                await self._enter_maintenance()
+                # R5 修复 #M5-002：在 None 检查之前加 _disposed 守卫，防止 disposed 引擎被复用
+                if self._disposed:
+                    raise EngineDisposedError("CacheManager disposed during clear_all_cache")
+                if self.engine is None:
+                    raise RuntimeError("Database engine not initialized")
+                async with self.engine.begin() as conn:
+                    try:
+                        # 优先使用 CASCADE 删除整个 public schema 并重建，确保无残留表。
+                        # 必须包在 SAVEPOINT 内：PostgreSQL 中任一语句失败会使当前事务进入
+                        # aborted 状态，之后的语句一律报 "current transaction is aborted"。
+                        # 若直接在事务内 catch 后执行降级路径，metadata.drop_all() 必然失败，
+                        # 降级分支实际不可用。回滚到 SAVEPOINT 后连接恢复可用，降级路径才能执行。
+                        async with conn.begin_nested():
+                            await conn.execute(sa.text("DROP SCHEMA public CASCADE"))
+                            await conn.execute(sa.text("CREATE SCHEMA public"))
+                        logger.debug("[CacheManager] Wipe | Dropped and recreated public schema via CASCADE.")
+                    except Exception as cascade_err:
+                        # 权限不足时降级到 metadata.drop_all()
+                        logger.warning(
+                            "[CacheManager] CASCADE drop failed (%s), falling back to metadata.drop_all()",
+                            safe_error(cascade_err),
+                        )
+                        await conn.run_sync(metadata.drop_all)
+                        await conn.execute(sa.text("DROP TABLE IF EXISTS alembic_version"))
+                        logger.debug("[CacheManager] Wipe | Dropped all tables via SQLAlchemy DDL API (fallback).")
 
-            self._schema_initialized = False
-            await self.init_db(force=True, auto_migrate=True)
-        finally:
-            await self._exit_maintenance()
+                self._schema_initialized = False
+                # 已持有 _init_lock：走不取锁的核心，避免不可重入锁自锁死（D02-03）
+                await self._init_db_locked(force=True, auto_migrate=True)
+            finally:
+                await self._exit_maintenance()
 
     # --- DELAGATIONS START HERE ---
 

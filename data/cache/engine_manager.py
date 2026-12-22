@@ -42,7 +42,20 @@ class EngineManager:
         return re.sub(r"://([^:]+):([^@]+)@", r"://\1:****@", url)
 
     def create_engine(self, connection_string: str) -> None:
-        """Create async engine and sync engine_provider (R5 守卫恢复可用状态)."""
+        """Create async engine and sync engine_provider (R5 守卫恢复可用状态).
+
+        Raises:
+            RuntimeError: 已存在未 dispose 的引擎。调用方必须先 ``dispose()`` 再重建；
+                直接覆写 ``self.engine`` 会让旧连接池失去唯一引用而泄漏（D02-03）。
+        """
+        # D02-03：非空守卫必须置于 mark_disposed(False) 之前——被拒绝的重建不得把
+        # engine_provider 的 disposed 状态改写为可用（否则 DAO 会在已释放引擎上放行）。
+        # R9：异常消息不得包含连接串/口令。
+        if self.engine is not None:
+            raise RuntimeError(
+                "EngineManager.create_engine() rejected: an engine is already alive; "
+                "call dispose() before creating a new engine"
+            )
         # review03-C11 Step2: 同步 engine_provider，DAO 侧 R5 守卫恢复可用状态
         engine_provider.mark_disposed(False)
 

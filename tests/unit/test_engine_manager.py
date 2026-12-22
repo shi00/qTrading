@@ -64,6 +64,34 @@ class TestEngineManager:
         # R5: 引擎创建后 provider 恢复可用（mark_disposed(False)）
         assert engine_provider.is_disposed() is False
 
+    def test_create_engine_rejects_second_engine(self):
+        """D02-03：已有存活引擎时禁止覆写（旧连接池会泄漏），且不得改写 disposed 状态。"""
+        _reset_provider()
+        em = EngineManager()
+        first = MagicMock()
+        with (
+            patch("data.cache.engine_manager.create_async_engine", return_value=first),
+            patch("data.cache.engine_manager.get_db_pool_config", return_value={}),
+        ):
+            em.create_engine("postgresql://u:secret@h/db")
+
+        with (
+            patch("data.cache.engine_manager.create_async_engine") as mock_create,
+            patch.object(engine_provider, "mark_disposed") as mock_mark,
+        ):
+            with pytest.raises(RuntimeError, match="already alive") as exc_info:
+                em.create_engine("postgresql://u:secret@h/other")
+
+        # 旧引擎引用保留、未创建新引擎；provider 状态不被拒绝路径改写
+        assert em.engine is first
+        assert engine_provider.get_engine() is first
+        assert engine_provider.is_disposed(first) is False
+        mock_create.assert_not_called()
+        mock_mark.assert_not_called()
+        # R9：异常消息不得包含连接串或口令
+        assert "secret" not in str(exc_info.value)
+        _reset_provider()
+
     @pytest.mark.asyncio
     async def test_dispose_clears_engine_and_provider_ref(self):
         _reset_provider()
