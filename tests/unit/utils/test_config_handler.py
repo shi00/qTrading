@@ -4,6 +4,7 @@ import os
 import shutil
 
 from utils import config_handler as cfg_mod
+from utils.config import storage as storage_mod
 from utils.config.storage import ConfigMutationOutcome
 from utils.config_handler import ConfigHandler
 from utils.config.secrets import SaveOutcome
@@ -3636,24 +3637,30 @@ class TestConfigHandlerAIExternalAcknowledged:
         mock_load.return_value = {"ai_external_acknowledged": {"qwen": 1}}
         assert ConfigHandler.is_ai_external_acknowledged() is True
 
-    @patch.object(cfg_mod.ConfigHandler, "set_typed", return_value=True)
-    @patch("utils.config_handler.ConfigHandler.get_typed", return_value={"deepseek": 1})
-    def test_set_true_persists_provider_with_current_scope(self, mock_get, mock_set):
-        result = ConfigHandler.set_ai_external_acknowledged("deepseek", True)
-        assert result is True
-        # 确认写入当前外发范围版本
-        from utils.config_models import AI_EGRESS_SCOPE_VERSION
-
-        mock_set.assert_called_once_with("ai_external_acknowledged", {"deepseek": AI_EGRESS_SCOPE_VERSION})
-
-    @patch.object(cfg_mod.ConfigHandler, "set_typed", return_value=True)
-    @patch("utils.config_handler.ConfigHandler.get_typed", return_value={"qwen": 1})
-    def test_set_merges_into_existing_dict_for_other_provider(self, mock_get, mock_set):
+    @patch.object(storage_mod, "update_config_key_outcome", return_value=ConfigMutationOutcome.COMMITTED)
+    def test_set_true_persists_provider_with_current_scope(self, mock_update):
+        """D01-09：锁内 mutate 回调把该 provider 写成当前外发范围版本。"""
         result = ConfigHandler.set_ai_external_acknowledged("deepseek", True)
         assert result is True
         from utils.config_models import AI_EGRESS_SCOPE_VERSION
 
-        mock_set.assert_called_once_with("ai_external_acknowledged", {"qwen": 1, "deepseek": AI_EGRESS_SCOPE_VERSION})
+        key, mutate = mock_update.call_args.args
+        assert key == "ai_external_acknowledged"
+        section: dict = {}
+        assert mutate(section) is True
+        assert section == {"deepseek": AI_EGRESS_SCOPE_VERSION}
+
+    @patch.object(storage_mod, "update_config_key_outcome", return_value=ConfigMutationOutcome.COMMITTED)
+    def test_set_merges_into_existing_dict_for_other_provider(self, mock_update):
+        """锁内 mutate 基于磁盘现值合并：其他 provider 的既有记录不被覆盖。"""
+        result = ConfigHandler.set_ai_external_acknowledged("deepseek", True)
+        assert result is True
+        from utils.config_models import AI_EGRESS_SCOPE_VERSION
+
+        _key, mutate = mock_update.call_args.args
+        section: dict = {"qwen": 1}
+        assert mutate(section) is True
+        assert section == {"qwen": 1, "deepseek": AI_EGRESS_SCOPE_VERSION}
 
     # --- SEC-01: 外发范围版本失效语义 ---
 
@@ -3675,12 +3682,14 @@ class TestConfigHandlerAIExternalAcknowledged:
         assert ConfigHandler.is_ai_external_acknowledged(provider="deepseek") is True
         assert ConfigHandler.is_ai_external_acknowledged(provider="qwen") is False
 
-    @patch.object(cfg_mod.ConfigHandler, "set_typed", return_value=True)
-    @patch("utils.config_handler.ConfigHandler.get_typed", return_value={"deepseek": 1})
-    def test_set_false_unacknowledges_provider(self, mock_get, mock_set):
+    @patch.object(storage_mod, "update_config_key_outcome", return_value=ConfigMutationOutcome.COMMITTED)
+    def test_set_false_unacknowledges_provider(self, mock_update):
         """SEC-01: 取消勾选 → 该 provider 记录置 0（未确认）。"""
-        ConfigHandler.set_ai_external_acknowledged("deepseek", False)
-        mock_set.assert_called_once_with("ai_external_acknowledged", {"deepseek": 0})
+        assert ConfigHandler.set_ai_external_acknowledged("deepseek", False) is True
+        _key, mutate = mock_update.call_args.args
+        section: dict = {"deepseek": 1}
+        assert mutate(section) is True
+        assert section == {"deepseek": 0}
 
     def test_field_in_default_config(self):
         """AppConfig 默认 dump 应包含 ai_external_acknowledged 为空 dict"""

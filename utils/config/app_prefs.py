@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 from utils import config_handler as cfg
+from utils.config import storage
 from utils.config_models import AI_EGRESS_SCOPE_VERSION, AI_EXTERNAL_ACK_GLOBAL_KEY
 
 DEFAULTS = cfg.ConfigHandler.DEFAULT_CONFIG
@@ -77,10 +78,22 @@ def set_ai_external_acknowledged(
     """Task 2.2 / AI-04 / SEC-01: 按 provider 持久化 AI 外发知情确认状态。
 
     每次确认都以当前外发范围版本写入；scope_version 升级后旧记录自动失效。
+
+    D01-09：经 ``storage.update_config_key_outcome`` 在「文件锁 → RWLock」内基于磁盘
+    现值就地修改该 provider 条目——锁外 ``get_typed`` + ``set_typed`` 的
+    read-modify-write 会让两个并发确认各自以旧快照整段覆盖，互相丢失确认记录。
+
+    Returns:
+        True 表示已提交（或无需变更）；仅存储未能提交（``FAILED``）时返回 False。
     """
-    ack_dict = cfg.ConfigHandler.get_typed("ai_external_acknowledged", dict, {})
-    ack_dict[provider] = scope_version if bool(acknowledged) else 0
-    return cfg.ConfigHandler.set_typed("ai_external_acknowledged", ack_dict)
+    value = scope_version if bool(acknowledged) else 0
+
+    def _apply(section: dict) -> bool:
+        section[provider] = value
+        return True
+
+    outcome = storage.update_config_key_outcome("ai_external_acknowledged", _apply)
+    return outcome is not storage.ConfigMutationOutcome.FAILED
 
 
 def is_auto_update_enabled():

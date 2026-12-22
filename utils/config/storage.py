@@ -486,51 +486,69 @@ def load_config():
 
     D8-06: 返回 ``_config_cache`` 的**深拷贝**——嵌套 dict/list 不得与全局缓存
     共享引用，否则调用方原地修改会静默污染全局缓存（浅拷贝只隔离顶层）。
+
+    D01-09: 冷缓存（``_config_cache is None``）的读盘与填缓存在写锁内完成——原实现在
+    读锁内写缓存，与并发写者 / ``strict_config_snapshot`` 交错时，先取到旧盘快照的一
+    方后写会覆盖已提交的新缓存。缓存命中的快路径仍只取读锁；冷路径先释放读锁再取
+    写锁双检（``RWLockFair`` 不可重入，读锁内升级写锁即自锁）。
     """
     _migrate_config_location()
     with cfg.ConfigHandler._lock.gen_rlock():
         if cfg.ConfigHandler._config_cache is not None:
             return copy.deepcopy(cfg.ConfigHandler._config_cache)
+    with cfg.ConfigHandler._lock.gen_wlock():
+        # 双检：等待写锁期间可能已有写者提交并填好缓存，命中即不再读盘。
+        if cfg.ConfigHandler._config_cache is not None:
+            return copy.deepcopy(cfg.ConfigHandler._config_cache)
+        return _load_config_cold_into_cache()
 
-        if os.path.exists(cfg.CONFIG_FILE):
-            try:
-                with _open_builtin()(cfg.CONFIG_FILE, encoding="utf-8") as f:
-                    raw_data = json.load(f)
-                    # AI-04: 先把旧 bool 形态迁移为 dict，否则 AppConfig.model_validate 会
-                    # 因类型不符抛 ValidationError，导致整份配置回退默认（丢失其它配置）。
-                    # 此处仅做读时内存迁移（不落盘：读锁下不可再取写锁保存，避免死锁）；
-                    # 持久化由 ensure_defaults（写锁）及后续 save_config 复用归一化后的缓存完成。
-                    _normalize_ai_external_acknowledged(raw_data)
-                    # F10：与 F08 同一损坏语义——已初始化安全子域结构损坏时禁止把
-                    # Pydantic 默认值补出的空安全态装入缓存（缓存命中路径不再校验，
-                    # 不变量改为「所有缓存写入点均已校验或中止」）。此处沿用本函数对
-                    # ValidationError 的既有降级语义（显式记日志 + 落默认缓存，不写回
-                    # 磁盘）；安全关键消费方按契约走 read_model_management_fresh（fail closed）。
-                    try:
-                        validate_security_subdomain_integrity(raw_data.get("model_management"))
-                    except SecurityStateCorruptionError as e:
-                        cfg.logger.error(
-                            "[ConfigHandler] Config security subdomain corruption, using defaults (file preserved): %s",
-                            DataSanitizer.sanitize_error(e),
-                        )
-                        cfg.ConfigHandler._config_cache = get_default_config()
-                        return copy.deepcopy(cfg.ConfigHandler._config_cache)
-                    validated = AppConfig.model_validate(raw_data)
-                    cfg.ConfigHandler._config_cache = validated.model_dump()
+
+def _load_config_cold_into_cache():
+    """冷缓存读盘、校验并填充 ``_config_cache``；调用方必须已持写锁。
+
+    锁顺序约束：本函数只读磁盘，不取配置文件锁——持 RWLock 时再取文件锁会反转
+    「文件锁 → RWLock」既定顺序。写锁不可重入，故块内不得调用任何会再取 RWLock
+    的配置 API（``load_config`` / ``get_typed`` 等），否则自锁。
+    """
+    if os.path.exists(cfg.CONFIG_FILE):
+        try:
+            with _open_builtin()(cfg.CONFIG_FILE, encoding="utf-8") as f:
+                raw_data = json.load(f)
+                # AI-04: 先把旧 bool 形态迁移为 dict，否则 AppConfig.model_validate 会
+                # 因类型不符抛 ValidationError，导致整份配置回退默认（丢失其它配置）。
+                # 此处仅做读时内存迁移（不落盘：读路径保存需取文件锁，会与持锁写者交错）；
+                # 持久化由 ensure_defaults（写锁）及后续 save_config 复用归一化后的缓存完成。
+                _normalize_ai_external_acknowledged(raw_data)
+                # F10：与 F08 同一损坏语义——已初始化安全子域结构损坏时禁止把
+                # Pydantic 默认值补出的空安全态装入缓存（缓存命中路径不再校验，
+                # 不变量改为「所有缓存写入点均已校验或中止」）。此处沿用本函数对
+                # ValidationError 的既有降级语义（显式记日志 + 落默认缓存，不写回
+                # 磁盘）；安全关键消费方按契约走 read_model_management_fresh（fail closed）。
+                try:
+                    validate_security_subdomain_integrity(raw_data.get("model_management"))
+                except SecurityStateCorruptionError as e:
+                    cfg.logger.error(
+                        "[ConfigHandler] Config security subdomain corruption, using defaults (file preserved): %s",
+                        DataSanitizer.sanitize_error(e),
+                    )
+                    cfg.ConfigHandler._config_cache = get_default_config()
                     return copy.deepcopy(cfg.ConfigHandler._config_cache)
-            except ValidationError as e:
-                cfg.logger.warning("[ConfigHandler] Config validation failed: %s", DataSanitizer.sanitize_error(e))
-                cfg.ConfigHandler._config_cache = get_default_config()
+                validated = AppConfig.model_validate(raw_data)
+                cfg.ConfigHandler._config_cache = validated.model_dump()
                 return copy.deepcopy(cfg.ConfigHandler._config_cache)
-            # NOTE(lazy): 配置文件 IO 失败兜底. ceiling: 系统级磁盘故障/权限拒绝. upgrade: 引入文件可读性预检或重试.
-            except Exception as e:
-                cfg.logger.warning(
-                    "[ConfigHandler] Failed to load config file, using defaults: %s",
-                    DataSanitizer.sanitize_error(e),
-                )
-                cfg.ConfigHandler._config_cache = get_default_config()
-                return copy.deepcopy(cfg.ConfigHandler._config_cache)
-        return {}
+        except ValidationError as e:
+            cfg.logger.warning("[ConfigHandler] Config validation failed: %s", DataSanitizer.sanitize_error(e))
+            cfg.ConfigHandler._config_cache = get_default_config()
+            return copy.deepcopy(cfg.ConfigHandler._config_cache)
+        # NOTE(lazy): 配置文件 IO 失败兜底. ceiling: 系统级磁盘故障/权限拒绝. upgrade: 引入文件可读性预检或重试.
+        except Exception as e:
+            cfg.logger.warning(
+                "[ConfigHandler] Failed to load config file, using defaults: %s",
+                DataSanitizer.sanitize_error(e),
+            )
+            cfg.ConfigHandler._config_cache = get_default_config()
+            return copy.deepcopy(cfg.ConfigHandler._config_cache)
+    return {}
 
 
 def load_config_with_validation() -> ConfigValidationResult:
@@ -594,28 +612,32 @@ def save_config(config_data, replace=False):
     try:
         with _config_file_lock():
             with cfg.ConfigHandler._lock.gen_wlock():
+                # D01-09：磁盘现状的读取与安全子域判定对 merge / replace 两条路径统一
+                # 执行——替换路径若跳过磁盘判定，磁盘上已初始化但结构损坏的安全子域
+                # 会被 payload 的 Pydantic 默认值补成空安全态后落盘（fail open）。
+                data, err = _read_disk_dict()
+                if err is not None:
+                    cfg.logger.error(
+                        "[ConfigHandler] Config file unreadable, aborting save to avoid overwrite: %s", err
+                    )
+                    return False
+                if data is not None:
+                    # F08/F10 纵深拦截：磁盘安全子域已初始化但结构损坏时中止，
+                    # 禁止经 model_validate 默认值补全洗白后落盘（JSON 损坏已由
+                    # 上方 err 分支拒写，此处补齐「合法 JSON + 结构损坏」的拒写面）。
+                    try:
+                        validate_security_subdomain_integrity(data.get("model_management"))
+                    except SecurityStateCorruptionError as e:
+                        cfg.logger.error(
+                            "[ConfigHandler] save_config: security subdomain corruption,"
+                            " aborting to avoid whitewash: %s",
+                            DataSanitizer.sanitize_error(e),
+                        )
+                        return False
                 if replace:
                     current_config = config_data.copy()
                 else:
-                    data, err = _read_disk_dict()
-                    if err is not None:
-                        cfg.logger.error(
-                            "[ConfigHandler] Config file unreadable, aborting save to avoid overwrite: %s", err
-                        )
-                        return False
                     if data is not None:
-                        # F08/F10 纵深拦截：磁盘安全子域已初始化但结构损坏时中止，
-                        # 禁止经 model_validate 默认值补全洗白后落盘（JSON 损坏已由
-                        # 上方 err 分支拒写，此处补齐「合法 JSON + 结构损坏」的拒写面）。
-                        try:
-                            validate_security_subdomain_integrity(data.get("model_management"))
-                        except SecurityStateCorruptionError as e:
-                            cfg.logger.error(
-                                "[ConfigHandler] save_config: security subdomain corruption,"
-                                " aborting to avoid whitewash: %s",
-                                DataSanitizer.sanitize_error(e),
-                            )
-                            return False
                         # AI-04/SEC-01: 磁盘基底与 load_config 对称，先归一化旧形态，
                         # 否则 model_validate 因类型不符抛 ValidationError → 静默 False。
                         _normalize_ai_external_acknowledged(data)
@@ -625,17 +647,19 @@ def save_config(config_data, replace=False):
                     else:
                         current_config = {}
                     current_config.update(config_data)
-                    # F09 遗留①纵深拦截：合并结果的安全子域仍须结构完整——普通
-                    # save_config 按契约不得携带 model_management 域（该域只走 CAS），
-                    # 调用方若经此入口带入部分安全子域，禁止以 Pydantic 默认值洗白落盘。
-                    try:
-                        validate_security_subdomain_integrity(current_config.get("model_management"))
-                    except SecurityStateCorruptionError as e:
-                        cfg.logger.error(
-                            "[ConfigHandler] save_config: merged security subdomain incomplete, aborting: %s",
-                            DataSanitizer.sanitize_error(e),
-                        )
-                        return False
+                # F09 遗留①纵深拦截：合并 / 替换结果的安全子域仍须结构完整——普通
+                # save_config 按契约不得携带 model_management 域（该域只走 CAS），
+                # 调用方若经此入口带入部分安全子域，禁止以 Pydantic 默认值洗白落盘。
+                # D01-09：校验从 merge 分支移出，``replace=True`` 替换路径同样执行——
+                # 替换路径以调用方 payload 为整份基底，跳过校验即可清空安全态落盘。
+                try:
+                    validate_security_subdomain_integrity(current_config.get("model_management"))
+                except SecurityStateCorruptionError as e:
+                    cfg.logger.error(
+                        "[ConfigHandler] save_config: security subdomain incomplete, aborting: %s",
+                        DataSanitizer.sanitize_error(e),
+                    )
+                    return False
 
                 try:
                     validated = AppConfig.model_validate(current_config)
@@ -940,11 +964,13 @@ def strict_config_snapshot() -> Iterator[dict]:
     ``get_default_config()``（密文字段全空）冒充磁盘现状。调用方可在 ``with`` 块内
     基于该快照做不可逆判定（如清理密钥文件），期间其他配置写者被文件锁挡在外面。
 
-    注意：块内不得调用会再次获取配置文件锁的配置写 API（文件锁不重入）。
+    D01-09：锁内会刷新 ``_config_cache``，故 RWLock 取写锁——原读锁下写缓存会与其他
+    读路径（``load_config`` 冷缓存）交错，以旧盘快照覆盖已提交缓存。块内因此不得调用
+    会再次获取配置文件锁或 RWLock 的配置 API（文件锁与 ``RWLockFair`` 都不可重入）。
     """
     _migrate_config_location()
     with _config_file_lock():
-        with cfg.ConfigHandler._lock.gen_rlock():
+        with cfg.ConfigHandler._lock.gen_wlock():
             data, err = _read_disk_dict()
             if err is not None:
                 raise ConfigFreshReadError(f"config file unreadable: {err}")
