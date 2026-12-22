@@ -2,7 +2,11 @@
 
 锁与一致性契约（方案 D2~D4 + F23 owner/epoch fencing 贯穿账本写入口）：
 - **advisory 月锁**：``pg_advisory_xact_lock(NAMESPACE, YYYYMM)`` 两键，事务级；
-  归属月 = Asia/Shanghai 下 invocation 开始月；
+  归属月 = Asia/Shanghai 下 invocation 开始月；月份算法唯一正本为
+  ``_cst_billing_month``（``ai_invocation.created_at`` 的 CST 归属月），
+  ``settle_attempt_usage``（``_resolve_invocation_billing_month``）与
+  ``apply_monthly_delta`` 亦以同一锁键加锁与记账（D02-07：锁键与记账月同源，
+  消除客户端墙钟 month 入参在跨月零点 / 时钟偏差下与 invocation 事实归属月分裂）；
 - **锁序**：月锁先行（全部预算/结算/reservations 变更经同月锁键串行化）；锁内
   try_reserve / mark_dispatched / release_reservation 为「invocation → …」，
   settle_attempt_usage 为「attempt（FOR UPDATE）→ invocation（F22 预留转换）→
@@ -375,6 +379,18 @@ def _month_utc_bounds(month: str) -> tuple[datetime.datetime, datetime.datetime]
     next_year, next_mon = (year + 1, 1) if mon == 12 else (year, mon + 1)
     next_start = datetime.datetime(next_year, next_mon, 1, tzinfo=tz).astimezone(datetime.UTC).replace(tzinfo=None)
     return start, next_start
+
+
+def _cst_billing_month(created: datetime.datetime) -> str:
+    """``created_at``（naive UTC 墙钟）→ Asia/Shanghai 归属月 ``"YYYYMM"``。
+
+    账本归属月的**唯一算法正本**（``_invocation_month_key`` /
+    ``_resolve_invocation_billing_month`` 共用，禁止另写第二套月份推导）。
+    中国自 1991 年起无夏令时，固定 +8 偏移与 ``_month_utc_bounds`` 的
+    ``ZoneInfo("Asia/Shanghai")`` 口径等价。
+    """
+    created_cst = created + datetime.timedelta(hours=8)
+    return f"{created_cst.year:04d}{created_cst.month:02d}"
 
 
 def _to_int(value: Any) -> int | None:
@@ -959,6 +975,10 @@ class AIUsageDao(BaseDao):
 
         无锁读 created_at 计算归属月，随后 advisory lock + 行级 UPDATE 兜底
         TOCTOU；行不存在时回退当前月键（恢复路径新建归属）。
+
+        调用方均为「建立/推进归属」入口（try_reserve / mark_dispatched /
+        release_reservation / claim_invocation）；结算路径的权威月解析（行缺失
+        **不得**回退系统当前月，R21）见 ``_resolve_invocation_billing_month``。
         """
         row = (
             await conn.execute(
@@ -970,8 +990,44 @@ class AIUsageDao(BaseDao):
         if not isinstance(created, datetime.datetime):
             now_cst = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=8)
             return now_cst.year * 100 + now_cst.month
-        created_cst = created + datetime.timedelta(hours=8)
-        return created_cst.year * 100 + created_cst.month
+        return month_to_lock_key(_cst_billing_month(created))
+
+    @staticmethod
+    async def _resolve_invocation_billing_month(
+        conn: Any, invocation_id: str, *, fallback_month: str
+    ) -> tuple[str, int]:
+        """invocation 权威归属月 ``(billing_month, lock_key)``（D02-07）。
+
+        ``ai_invocation.created_at``（``create_invocation`` 以 DB ``now()`` 写入、
+        其后 ``ON CONFLICT DO UPDATE`` 只推进 ``updated_at``，值不可变）经
+        ``_cst_billing_month`` 解析承接月——与 ``try_reserve`` /
+        ``release_reservation`` 的月锁键同源，调用方传入的客户端墙钟 ``month``
+        不再决定锁键与记账月（跨月零点 / 时钟偏差下锁键不再分裂）。
+
+        行缺失（调用方未先 ``create_invocation`` 的编程契约违规）时**精确回退**
+        ``fallback_month`` 入参：回退系统当前月会把未知归属伪装成「当前月事实」
+        （R21），故只接受调用方已观测到的月份事实；``fallback_month`` 非法格式
+        由 ``normalize_seal_month`` raise ValueError（不静默归零）。
+
+        本方法在事务内只做一次无锁只读（不取行锁、不参与锁序），随后由调用方
+        以返回的 ``lock_key`` 取月 advisory 锁——与既有「月锁先行」契约一致。
+        """
+        row = (
+            await conn.execute(
+                sa.text("SELECT created_at FROM ai_invocation WHERE invocation_id = :invocation_id"),
+                {"invocation_id": invocation_id},
+            )
+        ).fetchone()
+        created = row[0] if row is not None else None
+        if isinstance(created, datetime.datetime):
+            billing_month = _cst_billing_month(created)
+            return billing_month, month_to_lock_key(billing_month)
+        fallback = normalize_seal_month(fallback_month)
+        logger.warning(
+            "[ai_usage_dao] 归属月解析：ai_invocation 行缺失，按入参 month=%s 记账（R21：不回退系统当前月）",
+            fallback,
+        )
+        return fallback, month_to_lock_key(fallback)
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_BULK_IO)
     async def recover_expired_owners(self, *, now: datetime.datetime | None = None) -> int:
@@ -1230,14 +1286,24 @@ class AIUsageDao(BaseDao):
         行、不计费，仅将 ``reservation_id`` 指向的活跃预留转换为 ``settled``
         （该次尝试未 begin，事实就是「无尝试、零消费」）；无 ``reservation_id``
         时返回 False（无可收敛事实）。默认 ``True`` 保持既有 F23 补记语义。
+
+        归属月（D02-07）：锁键与月汇总的 ``month`` **不再取自入参 ``month``**，
+        而由 ``_resolve_invocation_billing_month`` 以 ``ai_invocation.created_at``
+        的 CST 归属月为权威——与 ``try_reserve`` / ``release_reservation`` 同源。
+        跨月零点或调用方墙钟偏差时不再出现「预留退月 M、结算记月 M+1」（迟到
+        修订亦只推进同一月汇总行，差额算术不跨月分裂）。入参 ``month`` 仅在
+        ``ai_invocation`` 行缺失时作为精确回退值（R21：不回退系统当前月）。
         """
         self._check_engine(context="ai_usage.settle_attempt_usage")
         # R05 D3：金额契约校验 + float→str 归一化（先于事务，坏输入零 DB 副作用）
         cost_cny = _checked_amount(cost_cny, field="cost_cny")
         async with self._guarded_begin() as conn:
+            billing_month, lock_key = await self._resolve_invocation_billing_month(
+                conn, invocation_id, fallback_month=month
+            )
             await conn.execute(
                 sa.text("SELECT pg_advisory_xact_lock(:ns, :lock_key)"),
-                {"ns": _ADVISORY_LOCK_NAMESPACE, "lock_key": month_to_lock_key(month)},
+                {"ns": _ADVISORY_LOCK_NAMESPACE, "lock_key": lock_key},
             )
             # 旧修订不覆盖新修订（水位语义，R22）；同时取已入账终态状态与
             # 「本 invocation 首个结算 attempt」判定（F34 计数跃迁投影）——
@@ -1415,7 +1481,7 @@ class AIUsageDao(BaseDao):
             ):
                 await self._upsert_monthly_delta(
                     conn,
-                    month=month,
+                    month=billing_month,
                     scope=scope,
                     grouping_key=grouping_key,
                     scenario_id=scenario_id,
@@ -1665,13 +1731,24 @@ class AIUsageDao(BaseDao):
         R05 D3 金额契约：公开入口拒负/非有限/超上界 ``cost_cny_delta``（raise
         ValueError）——负 delta 仅应来自同 attempt 迟到修订差值（settle 内部
         计算），独立调用方不得构造负差额直接减已结算费用。
+
+        月锁（D02-07）：事务开头先取与 ``try_reserve`` / ``settle_attempt_usage``
+        同一命名空间的月 advisory 锁（``normalize_seal_month`` 归一为 YYYYMM，
+        锁键与落库 month 同源），月汇总读改写不再与预算门 / 结算并发交错。
+        非法 ``month`` 由 ``normalize_seal_month`` raise ValueError（先于事务，
+        零 DB 副作用；不静默归零）。
         """
         self._check_engine(context="ai_usage.apply_monthly_delta")
         checked = _checked_amount(cost_cny_delta, field="cost_cny_delta")
         if checked is None:
             raise ValueError("cost_cny_delta: 月汇总差额不可为 null（须为有限非负 Decimal）")
         cost_cny_delta = Decimal(checked)
+        month = normalize_seal_month(month)
         async with self._guarded_begin() as conn:
+            await conn.execute(
+                sa.text("SELECT pg_advisory_xact_lock(:ns, :lock_key)"),
+                {"ns": _ADVISORY_LOCK_NAMESPACE, "lock_key": month_to_lock_key(month)},
+            )
             await self._upsert_monthly_delta(
                 conn,
                 month=month,
