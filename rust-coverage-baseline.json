@@ -1,16 +1,16 @@
 {
   "schema_version": 2,
-  "min_line_bp": 8383,
-  "watermark_bp": 8383,
+  "min_line_bp": 8472,
+  "watermark_bp": 8472,
   "noise_margin_bp": 30,
-  "updated_at": "2026-12-22T04:47:06Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50971949918",
+  "updated_at": "2026-12-22T05:52:29Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50982902836",
   "last_observed": {
-    "line_bp": 8413,
-    "hit": 7393,
-    "total": 8788,
-    "run_url": "https://github.com/shi00/qTrading/actions/runs/50971949918",
-    "at": "2026-12-22T04:47:06Z"
+    "line_bp": 8502,
+    "hit": 7620,
+    "total": 8963,
+    "run_url": "https://github.com/shi00/qTrading/actions/runs/50982902836",
+    "at": "2026-12-22T05:52:29Z"
   },
   "history": [
     {
@@ -51,6 +51,13 @@
       "to_bp": 8383,
       "measured_bp": 8413,
       "at": "2026-12-22T04:47:06Z"
+    },
+    {
+      "kind": "raise",
+      "from_bp": 8383,
+      "to_bp": 8472,
+      "measured_bp": 8502,
+      "at": "2026-12-22T05:52:29Z"
     }
   ],
   "files": {
@@ -87,28 +94,28 @@
       "missing": 19
     },
     "src/paths.rs": {
-      "bp": 8900,
-      "missing": 24
+      "bp": 9000,
+      "missing": 14
     },
     "src/pgbin.rs": {
       "bp": 9000,
       "missing": 72
     },
     "src/preflight.rs": {
-      "bp": 8050,
-      "missing": 71
+      "bp": 8650,
+      "missing": 48
     },
     "src/process_identity.rs": {
       "bp": 8500,
-      "missing": 90
+      "missing": 89
     },
     "src/protocol.rs": {
       "bp": 9000,
       "missing": 0
     },
     "src/run.rs": {
-      "bp": 2550,
-      "missing": 433
+      "bp": 4100,
+      "missing": 412
     },
     "src/setup.rs": {
       "bp": 8900,
@@ -122,6 +129,6 @@
   "file_step_bp": 50,
   "file_cap_bp": 9000,
   "new_file_min_bp": 8000,
-  "baseline_commit": "07a691b23a6c106dad390cee97150cda1da0dd51",
-  "source_tree_sha": "8c8d3d905cc662e0488bf21af633128544ad052eb8bbb22e41900e5c1cff7d1f"
+  "baseline_commit": "00973cf8adc537d7db592dac4b86d4cdd8f6e60b",
+  "source_tree_sha": "3cb93f65d659f109a2839bf303a460e323c5dce5b60e295a02062619e0ff13fe"
 }
