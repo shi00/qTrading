@@ -2,6 +2,7 @@ import asyncio
 
 import pytest
 import datetime
+from typing import cast
 from unittest.mock import MagicMock, AsyncMock, PropertyMock, patch
 import pandas as pd
 
@@ -15,6 +16,7 @@ from data.constants import (
 from data.persistence.daos.base_dao import EngineDisposedError
 from data.sync.historical import HistoricalSyncStrategy
 from data.sync.base import SyncResult, SyncStatus
+from utils.time_utils import to_date
 
 pytestmark = pytest.mark.unit
 
@@ -1819,10 +1821,18 @@ class TestHistoricalSyncBatchSystemFailurePropagation:
         calls = {"n": 0}
         captured: dict[str, SyncResult] = {}
 
+        # D03-07：单日同步改用独立临时 SyncResult，批结果不再透传给 snapshot，
+        # 故经 _run_historical_sync 入参捕获聚合结果（R5 断言的对象仍是批终态）。
+        original_run = strategy._run_historical_sync
+
+        async def run_wrapper(days, progress_callback, result):
+            captured["result"] = result
+            return await original_run(days, progress_callback, result)
+
+        strategy._run_historical_sync = run_wrapper
+
         async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
             calls["n"] += 1
-            if sync_result is not None:
-                captured["result"] = sync_result
             if fail_main_batch:
                 raise exc
             if calls["n"] == 1:
@@ -2487,3 +2497,145 @@ class TestHistoricalSyncCancellationRound:
         assert ok is True
         assert strategy._cancelled is False
         ctx.api.get_daily_quotes.assert_awaited_once()
+
+
+class TestHistoricalSyncD03_07QualityFailClosed:
+    """D03-07：质量校验异常不得 fail-open 跳过未校验缓存日（R21：未知不得伪装为高质量）。"""
+
+    @pytest.mark.asyncio
+    async def test_quality_check_timeout_resyncs_cached_dates(self):
+        """Given 缓存日已存在但质量校验抛 TimeoutError（可恢复级），
+        When 历史同步执行，Then 不得跳过任何缓存日（skipped=0），全部重扫并记 warning。"""
+        ctx = make_ctx()
+        ctx.cache.get_cached_dates_for_table = AsyncMock(return_value={"20240614", "20240613"})
+        ctx.cache.get_bulk_sync_quality_scores = AsyncMock(side_effect=TimeoutError("quality timeout"))
+        strategy = HistoricalSyncStrategy(ctx)
+        resynced: list[str] = []
+
+        async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
+            resynced.append(to_date(trade_date).strftime("%Y%m%d"))
+            return True
+
+        strategy.sync_daily_market_snapshot = AsyncMock(side_effect=snapshot)
+        result = SyncResult()
+        with patch("data.sync.historical.asyncio.sleep", new_callable=AsyncMock):
+            await strategy._run_historical_sync(5, None, result)
+
+        assert result.skipped == 0, "质量校验不可用时不得把缓存日当作高质量跳过"
+        assert sorted(resynced) == ["20240613", "20240614"], "缓存日必须全部重扫"
+        assert result.days_processed == 2
+        assert "quality_check_unavailable" in result.warnings
+
+    @pytest.mark.asyncio
+    async def test_quality_check_system_error_still_propagates(self):
+        """Given 质量校验抛系统级异常，When 历史同步执行，Then 原异常向上传播且不被降级为 fail-closed 跳过。"""
+        ctx = make_ctx()
+        ctx.cache.get_cached_dates_for_table = AsyncMock(return_value={"20240614"})
+        ctx.cache.get_bulk_sync_quality_scores = AsyncMock(side_effect=MemoryError("oom"))
+        strategy = HistoricalSyncStrategy(ctx)
+        result = SyncResult()
+        with pytest.raises(MemoryError) as exc_info:
+            await strategy._run_historical_sync(5, None, result)
+
+        assert str(exc_info.value) == "oom", "须传播质量校验抛出的原始系统级异常"
+        assert result.skipped == 0, "系统级异常路径不得把缓存日记为已跳过"
+        assert result.days_processed == 0, "系统级异常路径不得计入已完成天数"
+        assert "quality_check_unavailable" not in result.warnings, "系统级异常走传播路径，不得降级为 fail-closed"
+
+
+class TestHistoricalSyncD03_07DayResultAggregation:
+    """D03-07：单日同步改用独立临时 SyncResult，批尾统一聚合后再判定终态。"""
+
+    @staticmethod
+    def _single_day_strategy(ctx, snapshot, dates: tuple[str, ...] = ("20240614",)):
+        ctx.processor.trade_calendar.get_trade_dates = AsyncMock(return_value=list(dates))
+        strategy = HistoricalSyncStrategy(ctx)
+        strategy.sync_daily_market_snapshot = AsyncMock(side_effect=snapshot)
+        return strategy
+
+    @pytest.mark.asyncio
+    async def test_retry_success_clears_failed_critical_tables(self):
+        """Given 主批次把 daily_quotes 写入失败表且该日未就绪，When Smart Retry 成功恢复，
+        Then 批终态回到 success 且 failed_critical_tables 清空（已恢复的失败不得残留降级）。"""
+        ctx = make_ctx()
+        calls = {"n": 0}
+
+        async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
+            # 调用方（_run_historical_sync）恒传入独立临时 SyncResult，故此处收窄为 SyncResult。
+            day_result = cast(SyncResult, sync_result)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                day_result.failed_critical_tables.append("daily_quotes")
+                day_result.status = SyncStatus.PARTIAL.value
+                return False
+            return True
+
+        strategy = self._single_day_strategy(ctx, snapshot)
+        result = SyncResult()
+        with (
+            patch("data.sync.historical.asyncio.wait_for", side_effect=_timeout_without_wait),
+            patch("data.sync.historical.asyncio.sleep", new_callable=AsyncMock),
+            patch("utils.config_handler.ConfigHandler.get_sync_retry_count", return_value=1),
+        ):
+            await strategy._run_historical_sync(1, None, result)
+
+        assert calls["n"] == 2, "主批次 1 次 + 重试 1 次"
+        assert result.failed_critical_tables == []
+        assert result.status == SyncStatus.SUCCESS.value
+        assert result.is_complete is True
+
+    @pytest.mark.asyncio
+    async def test_retry_exhausted_keeps_failure_and_partial(self):
+        """Given 单日持续未就绪且重试耗尽，When 批处理结束，Then 失败表仍登记且终态 partial（聚合不掩盖真实失败）。"""
+        ctx = make_ctx()
+
+        async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
+            cast(SyncResult, sync_result).failed_critical_tables.append("daily_quotes")
+            return False
+
+        strategy = self._single_day_strategy(ctx, snapshot)
+        result = SyncResult()
+        with (
+            patch("data.sync.historical.asyncio.wait_for", side_effect=_timeout_without_wait),
+            patch("data.sync.historical.asyncio.sleep", new_callable=AsyncMock),
+            patch("utils.config_handler.ConfigHandler.get_sync_retry_count", return_value=1),
+        ):
+            await strategy._run_historical_sync(1, None, result)
+
+        assert result.failed_critical_tables == ["daily_quotes"]
+        assert result.status == SyncStatus.PARTIAL.value
+        assert result.is_complete is False
+        assert any("dates failed after retries" in e for e in result.errors)
+
+    @pytest.mark.asyncio
+    async def test_recovered_day_does_not_clear_other_day_not_ready(self):
+        """Given A 日失败后重试恢复、B 日关键表未就绪（不可重试），When 批处理结束，
+        Then B 日的未就绪仍登记并降级 partial（聚合按日覆盖，不得跨日互相清除）。"""
+        ctx = make_ctx()
+        attempts: dict[str, int] = {}
+
+        async def snapshot(trade_date=None, force=False, sync_result=None, **kwargs):
+            day_result = cast(SyncResult, sync_result)
+            key = to_date(trade_date).strftime("%Y%m%d")
+            attempts[key] = attempts.get(key, 0) + 1
+            if key == "20240613":
+                if attempts[key] == 1:
+                    day_result.failed_critical_tables.append("daily_indicators")
+                    return False
+                return True  # 重试完全恢复：本次结果不含任何失败表
+            day_result.failed_critical_tables.append("daily_quotes")
+            return True
+
+        strategy = self._single_day_strategy(ctx, snapshot, dates=("20240614", "20240613"))
+        result = SyncResult()
+        with (
+            patch("data.sync.historical.asyncio.wait_for", side_effect=_timeout_without_wait),
+            patch("data.sync.historical.asyncio.sleep", new_callable=AsyncMock),
+            patch("utils.config_handler.ConfigHandler.get_sync_retry_count", return_value=1),
+        ):
+            await strategy._run_historical_sync(5, None, result)
+
+        assert attempts["20240613"] == 2, "A 日应经重试恢复"
+        assert result.failed_critical_tables == ["daily_quotes"]
+        assert result.status == SyncStatus.PARTIAL.value
+        assert result.is_complete is False
