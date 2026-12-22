@@ -20,9 +20,19 @@ use crate::{cli, logging};
 use postgresql_embedded::{PostgreSQL, Settings, SettingsBuilder};
 use std::mem::ManuallyDrop;
 use std::net::TcpListener;
+use std::path::Path;
 use std::time::Duration;
 
 const MAX_PORT_ATTEMPTS: u8 = 3;
+
+/// 启动后建立可验证集群身份的轮询预算：`postmaster.pid` 与 OS 进程证据在启动瞬间
+/// 可能尚未就绪，超出预算即视为「无法证明归属」，绝不在无身份时进入监督（D02-09）。
+const IDENTITY_ESTABLISH_TIMEOUT: Duration = Duration::from_secs(5);
+/// 身份建立轮询间隔。
+const IDENTITY_ESTABLISH_INTERVAL: Duration = Duration::from_millis(100);
+/// 身份无法建立时的退出码：与 [`pgbin::graded_stop`] 的 `NoIdentity` 同码
+/// （「实例已启动但无法安全停止」），保持 Python 侧 exit 20 的用户可见契约不变。
+const IDENTITY_UNAVAILABLE_EXIT: u8 = exit_codes::STOP_FAILED;
 
 pub(crate) fn pick_free_port(listen: &str) -> std::io::Result<u16> {
     let listener = TcpListener::bind((listen, 0))?;
@@ -243,11 +253,10 @@ pub async fn run(args: cli::RunArgs) -> Result<(), u8> {
     // 句柄为 ManagedPg：离开作用域**不会**触发任何隐式 pg_ctl stop；本函数的停止唯一
     // 路径是第 14 步（及失败路径的 stop_after_failed_start）的 graded_stop。句柄绑定
     // 仅表示持有已启动实例的所有权。
-    // 同时捕获可验证集群身份：后续所有信号调用前都会复核 PID 归属。
-    let (pg_pid, pg_identity) = match pgbin::read_postmaster_pid(&layout.data_dir) {
-        Some(info) => (Some(info.pid), capture_pg_identity(&layout, &info)),
-        None => (None, None),
-    };
+    // 8.5 建立可验证集群身份（D02-09）：监督与分级停止都必须以身份为前提，建立失败即
+    // 拒绝进入监督——绝不带着「失明的 PID」监督（否则关停必返 NoIdentity 并留下孤儿）。
+    let pg_identity = establish_identity_or_refuse(&layout, IDENTITY_ESTABLISH_TIMEOUT).await?;
+    let pg_pid = Some(pg_identity.pid);
 
     // 9. 健康检查（§7.5，exit 13；28P01 认证失败 → exit 16）。失败须清理已启动的 postgres。
     tracing::info!("running health check on {}:{}", args.listen, port);
@@ -322,11 +331,11 @@ pub async fn run(args: cli::RunArgs) -> Result<(), u8> {
     );
 
     // 13. 监督循环 → 结束原因
-    let end = supervise(&layout, &args, pg_pid).await;
+    let end = supervise(&layout, &args, &pg_identity).await;
 
-    // 14. 分级停止（§7.3）+ state 收尾 + exit 事件
+    // 14. 分级停止（§7.3）+ state 收尾 + exit 事件（身份已建立，停止全程复核归属）
     let stop_outcome =
-        pgbin::graded_stop(&layout.install_dir, &layout.data_dir, pg_identity.as_ref()).await;
+        pgbin::graded_stop(&layout.install_dir, &layout.data_dir, Some(&pg_identity)).await;
     {
         let mut st = state::read(&layout.state_file).unwrap_or_default();
         st.status = match &end {
@@ -386,8 +395,38 @@ enum SuperviseEnd {
     PostgresDied,
 }
 
+/// 监督期单次存活判定（pg_tick）。
+///
+/// `PID 存在` 不等于 `本 PGDATA 的 postmaster 仍存在`：PID 复用与陈旧 pid 文件都会
+/// 让裸存活探测误判（D02-09）。判定因此基于 [`process_identity::verify_cluster_identity`]，
+/// 并把「已退出」与「无法证明归属」严格区分开。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PgLiveness {
+    /// 身份复核通过：仍是同一 postmaster。
+    Alive,
+    /// OS 层确认进程已不存在（含僵尸）。
+    Died,
+    /// 既无法确认存活也无法确认退出：继续监督但绝不发信号。
+    Unverifiable,
+}
+
+fn classify_pg_liveness(result: Result<(), process_identity::IdentityError>) -> PgLiveness {
+    match result {
+        Ok(()) => PgLiveness::Alive,
+        Err(e) if e.is_not_running() => PgLiveness::Died,
+        Err(_) => PgLiveness::Unverifiable,
+    }
+}
+
 /// 监督循环：父进程检测（stdin EOF 主用，--parent-pid 轮询辅助）+ postgres 存活 + 磁盘低水位告警。
-async fn supervise(layout: &Layout, args: &cli::RunArgs, pg_pid: Option<u32>) -> SuperviseEnd {
+///
+/// postgres 存活判定使用启动期建立并复核过的 [`process_identity::ClusterIdentity`]，
+/// 不再对裸 PID 做存活探测（D02-09）。
+async fn supervise(
+    layout: &Layout,
+    args: &cli::RunArgs,
+    pg_identity: &process_identity::ClusterIdentity,
+) -> SuperviseEnd {
     use tokio::io::AsyncReadExt;
 
     // 父进程死亡 → stdin pipe 关闭 → 读到 EOF。读到数据忽略（协议未定输入）。
@@ -419,6 +458,7 @@ async fn supervise(layout: &Layout, args: &cli::RunArgs, pg_pid: Option<u32>) ->
     let mut parent_tick = tokio::time::interval(Duration::from_millis(500));
     let mut pg_tick = tokio::time::interval(Duration::from_secs(1));
     let mut disk_tick = tokio::time::interval(Duration::from_secs(30));
+    let mut identity_unverified = false;
 
     loop {
         tokio::select! {
@@ -443,10 +483,25 @@ async fn supervise(layout: &Layout, args: &cli::RunArgs, pg_pid: Option<u32>) ->
                 }
             }
             _ = pg_tick.tick() => {
-                if let Some(pid) = pg_pid {
-                    if !pgbin::process_alive(pid) {
-                        tracing::error!("postgres pid {pid} died unexpectedly");
+                match classify_pg_liveness(process_identity::verify_cluster_identity(pg_identity)) {
+                    PgLiveness::Alive => identity_unverified = false,
+                    PgLiveness::Died => {
+                        tracing::error!(
+                            "postgres pid {} died unexpectedly (identity verified)",
+                            pg_identity.pid
+                        );
                         return SuperviseEnd::PostgresDied;
+                    }
+                    PgLiveness::Unverifiable => {
+                        // 归属无法证明 ≠ 已退出：继续监督，但绝不发信号（关停阶段同样复核）；
+                        // 只记一次，避免每秒刷屏。
+                        if !identity_unverified {
+                            tracing::error!(
+                                "postgres pid {} identity unverifiable; supervising without any signal until identity is provable again",
+                                pg_identity.pid
+                            );
+                            identity_unverified = true;
+                        }
                     }
                 }
             }
@@ -775,20 +830,64 @@ async fn stop_starting_instance(layout: &Layout) -> bool {
     outcome.stopped
 }
 
-/// 捕获启动后 postmaster 的可验证身份；失败时仅告警，后续 graded_stop 会 fail closed。
-fn capture_pg_identity(
+/// 短轮询建立 postmaster 可验证身份（读 `postmaster.pid` + 复用 [`process_identity`] 归属校验）。
+///
+/// 启动瞬间 `postmaster.pid`/进程证据可能尚未落盘，故在 `timeout` 预算内以
+/// [`IDENTITY_ESTABLISH_INTERVAL`] 重试；耗尽仍未建立即返回最后一次失败原因。
+async fn establish_pg_identity(
     layout: &Layout,
-    info: &pgbin::PostmasterInfo,
-) -> Option<process_identity::ClusterIdentity> {
-    match process_identity::capture_cluster_identity_from_info(
-        &layout.data_dir,
-        &layout.install_dir,
-        info,
-    ) {
-        Ok(identity) => Some(identity),
+    timeout: Duration,
+) -> Result<process_identity::ClusterIdentity, process_identity::IdentityError> {
+    let expected_exe = pgbin::tool_path(&layout.install_dir, "postgres");
+    establish_pg_identity_with_exe(&layout.data_dir, &expected_exe, timeout).await
+}
+
+/// 底层入口：期望可执行文件路径可注入（与 [`process_identity::capture_with_expected_exe`]
+/// 同款测试入口），避免单测依赖真实 bundled binaries。
+async fn establish_pg_identity_with_exe(
+    data_dir: &Path,
+    expected_exe: &Path,
+    timeout: Duration,
+) -> Result<process_identity::ClusterIdentity, process_identity::IdentityError> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let attempt = pgbin::read_postmaster_pid(data_dir)
+            .ok_or(process_identity::IdentityError::NoPidFile)
+            .and_then(|info| {
+                process_identity::capture_with_expected_exe(data_dir, expected_exe, &info)
+            });
+        match attempt {
+            Ok(identity) => return Ok(identity),
+            Err(e) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(e);
+                }
+                tokio::time::sleep(IDENTITY_ESTABLISH_INTERVAL).await;
+            }
+        }
+    }
+}
+
+/// 建立身份；失败即停止本次启动的实例（仅在能证明归属时）并以明确退出码拒绝进入监督。
+///
+/// D02-09：身份缺失时 `supervise` 会对 PID 失明、关停必返 `NoIdentity`（exit 20）并留下
+/// 孤儿 postgres；因此在监督入口前置 fail closed。
+async fn establish_identity_or_refuse(
+    layout: &Layout,
+    timeout: Duration,
+) -> Result<process_identity::ClusterIdentity, u8> {
+    match establish_pg_identity(layout, timeout).await {
+        Ok(identity) => Ok(identity),
         Err(e) => {
-            tracing::warn!("postgres identity capture failed (pid {}): {e}", info.pid);
-            None
+            eprintln!(
+                "[sidecar] 无法建立 postgres 集群身份：{e}。\
+                 拒绝进入监督（未验证归属的 PID 不接收任何信号）；\
+                 请运行 `qtrading-pg-sidecar stop --data-dir {}` 或 doctor 排查",
+                layout.data_dir.display()
+            );
+            tracing::error!("postgres cluster identity not established: {e}");
+            stop_after_failed_start(layout, "postgres cluster identity not established").await;
+            Err(IDENTITY_UNAVAILABLE_EXIT)
         }
     }
 }
@@ -919,6 +1018,134 @@ mod tests {
             validate_cluster_identifiers(&layout, "my-db", "my-admin"),
             Ok(())
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- D02-09：身份建立失败必须拒绝进入监督（不得对失明 PID 监督/停止） ----
+
+    fn identity_test_layout(name: &str) -> (std::path::PathBuf, Layout) {
+        let root =
+            std::env::temp_dir().join(format!("qts-run-identity-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let data_dir = root.join("postgres/16/data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+        (root, layout)
+    }
+
+    /// 无 `postmaster.pid`（实例已退出/证据未落盘）→ 预算耗尽后拒绝进入监督，返回 exit 20。
+    #[tokio::test]
+    async fn identity_establishment_failure_refuses_supervision() {
+        let (root, layout) = identity_test_layout("refuse");
+
+        let code = establish_identity_or_refuse(&layout, Duration::from_millis(50))
+            .await
+            .err();
+        assert_eq!(
+            code,
+            Some(exit_codes::STOP_FAILED),
+            "身份无法建立时必须拒绝进入监督，并与 graded_stop 的 NoIdentity 同码"
+        );
+        let st = state::read(&layout.state_file).expect("拒绝路径必须记录启动失败");
+        assert_eq!(st.status, "failed");
+        assert_eq!(
+            st.last_start_error.as_deref(),
+            Some("postgres cluster identity not established")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 无 pid 文件时轮询到预算耗尽仍返回 `NoPidFile`（不伪造身份）。
+    #[tokio::test]
+    async fn establish_pg_identity_times_out_without_pidfile() {
+        let (root, layout) = identity_test_layout("no-pidfile");
+        let exe = pgbin::tool_path(&layout.install_dir, "postgres");
+
+        let err = establish_pg_identity_with_exe(&layout.data_dir, &exe, Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert_eq!(err, process_identity::IdentityError::NoPidFile);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// pid 文件指向的 PID 存在但不是本安装目录的 postgres → 身份建立失败（PID 复用/冒名）。
+    #[tokio::test]
+    async fn establish_pg_identity_rejects_foreign_pidfile() {
+        let (root, layout) = identity_test_layout("foreign");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        std::fs::write(
+            layout.data_dir.join("postmaster.pid"),
+            format!(
+                "{}\n{}\n{now}\n55432\n/tmp\n127.0.0.1\n",
+                std::process::id(),
+                layout.data_dir.display()
+            ),
+        )
+        .unwrap();
+
+        let exe = pgbin::tool_path(&layout.install_dir, "postgres");
+        let err = establish_pg_identity_with_exe(&layout.data_dir, &exe, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                process_identity::IdentityError::ExecutableMismatch { .. }
+            ),
+            "got {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// pid 文件延迟落盘：短轮询重试后成功建立身份（覆盖重试与成功路径）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn establish_pg_identity_retries_until_pidfile_appears() {
+        use std::process::Stdio;
+
+        let (root, layout) = identity_test_layout("retry");
+        let data_dir = layout.data_dir.clone();
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .current_dir(&data_dir)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn postmaster-like helper");
+        let pid = child.id();
+        let real = process_identity::process_identity(pid).expect("helper identity");
+        let pidfile = data_dir.join("postmaster.pid");
+        let pidfile_dir = data_dir.clone();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            std::fs::write(
+                pidfile,
+                format!(
+                    "{pid}\n{}\n{}\n55432\n/tmp\n127.0.0.1\n",
+                    pidfile_dir.display(),
+                    real.started_at
+                ),
+            )
+        });
+
+        let identity = establish_pg_identity_with_exe(
+            &data_dir,
+            Path::new("/bin/sleep"),
+            Duration::from_secs(3),
+        )
+        .await
+        .expect("延迟写入的 pid 文件必须在轮询预算内被采纳");
+        assert_eq!(identity.pid, pid);
+
+        writer.join().unwrap().expect("write pidfile");
+        let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
