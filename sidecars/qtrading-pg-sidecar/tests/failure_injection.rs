@@ -810,6 +810,78 @@ fn test_inject_r01_maintenance_shell_stop_failure_exit_20() {
     cleanup_maybe_running_pg(&data_dir);
 }
 
+// ---- D02-05：trust 窗口收尾（恢复安全 hba + pg_reload_conf） ----
+
+/// 读取 postmaster.pid 记录的服务端口（行 4）。
+fn pid_port(data_dir: &Path) -> Option<u16> {
+    std::fs::read_to_string(data_dir.join("postmaster.pid"))
+        .ok()?
+        .lines()
+        .nth(3)?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// D02-05：`reset-password` 停临时实例失败时，必须先恢复安全 `pg_hba.conf`，再对仍存活的
+/// 实例执行 `pg_reload_conf()`——磁盘与内存都不能残留 trust。
+///
+/// 行为断言：reload 生效后该实例内存中不再是 trust，错误密码连接必须被拒。
+#[test]
+fn test_inject_d02_05_reset_password_stop_failure_restores_safe_hba_and_reloads() {
+    let (_tmp, data_dir) = init_cluster_and_stop("fi_d02_05_reset_pwd");
+    let data = data_dir.to_str().unwrap();
+    let (exit, _stdout, stderr) = run_sidecar_env(
+        &["reset-password", "--data-dir", data],
+        &[(INJECT_STOP_FAIL, "all")],
+    );
+    assert_eq!(exit, 20, "停止失败必须 exit 20: {stderr}");
+    assert!(
+        stderr.contains("pg_reload_conf"),
+        "必须对存活实例执行 pg_reload_conf: {stderr}"
+    );
+    let hba = std::fs::read_to_string(data_dir.join("pg_hba.conf")).unwrap();
+    assert!(!hba.contains("trust"), "pg_hba.conf 不得残留 trust: {hba}");
+
+    // reload 已生效 → 内存中的 trust 规则失效，错误密码连接被拒（未 reload 时 trust 会放行）。
+    let port = pid_port(&data_dir).expect("port in postmaster.pid");
+    let psql = data_dir.parent().unwrap().join("install").join("bin");
+    let psql = if cfg!(windows) {
+        psql.join("psql.exe")
+    } else {
+        psql.join("psql")
+    };
+    let out = std::process::Command::new(&psql)
+        .args([
+            "-X",
+            "-q",
+            "-A",
+            "-t",
+            "-h",
+            "127.0.0.1",
+            "-p",
+            &port.to_string(),
+            "-U",
+            "postgres",
+            "-d",
+            "postgres",
+            "-c",
+            "select 1",
+        ])
+        .env("PGPASSWORD", "definitely-wrong-password")
+        .env("PGCONNECT_TIMEOUT", "5")
+        .output()
+        .expect("run psql");
+    assert!(
+        !out.status.success(),
+        "reload 后 trust 必须失效（错误密码连接应被拒）: stdout={:?} stderr={:?}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    cleanup_maybe_running_pg(&data_dir);
+}
+
 // ---- 辅助函数（与 roundtrip.rs 同款，YAGNI 不抽到 common） ----
 
 /// RAII guard: 作用域退出时（含 panic）删除目标路径（目录或文件）。
