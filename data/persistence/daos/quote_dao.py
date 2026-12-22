@@ -145,6 +145,19 @@ _DENSITY_CHECKED_TABLES: frozenset[str] = frozenset(
 )
 
 
+# D03-03（R21/R22）：daily_quotes 的「已同步」口径必须与写入侧一致——adj_factor 缺失意味着
+# 复权价格不可用（写入侧现已把该情形判为未就绪）。历史全 NULL 日若仍按 count(*) 计数，
+# 断点续传会把它永久判为已同步并跳过，缺口永不自愈。
+def _row_count_expr(table_name: str, tbl: sa.Table) -> sa.ColumnElement[int]:
+    """按表推导「有效行数」表达式：daily_quotes 只计 adj_factor 非空行，其余 count(*)。
+
+    空表同样返回 0（count 聚合对空集返回 0），语义与调用方的「未完整/未同步」判定一致。
+    """
+    if table_name == "daily_quotes" and "adj_factor" in tbl.c:
+        return sa.func.count(tbl.c.adj_factor)
+    return sa.func.count()
+
+
 # D2-16: 安全表名白名单由 R12 正本 ``TABLE_DEFINITIONS`` ∩ ORM 实际表派生，杜绝手工清单与
 # 数据字典漂移（曾漏登记 express / pledge_detail 等 8 张业务表，使 check_table_has_data 对它们
 # 恒返回 False）。表名仅用于元数据查表（ORM 对象/列引用），不参与 SQL 字符串拼接，故派生扩大
@@ -284,6 +297,7 @@ class QuoteDao(BaseDao):
         定时补偿永久跳过。现按行数判定：
         - 稠密表（``_DENSITY_CHECKED_TABLES``，行情 / 指标 / 资金流 / 涨跌停价 / 指数）：
           当日行数须 >= ``max(1, _expected_count_for_table(...))``（容忍系数与质量评分同源）；
+          ``daily_quotes`` 只计 ``adj_factor`` 非空行（见 ``_row_count_expr``，D03-03/R21）；
         - 其余表（两融 / 北向等结构性覆盖子集、低频事件表）：保留存在性判定（>= 1 行）。
         理论股票数无法确定（非交易日 / stock_basic 为空 / 查询失败）时保守返回 False，
         不把"无法核对"当作"已同步"。
@@ -330,7 +344,7 @@ class QuoteDao(BaseDao):
                 part = (
                     sa.select(
                         sa.literal(t).label("tbl"),
-                        sa.func.count().label("cnt"),
+                        _row_count_expr(t, tbl).label("cnt"),
                     )
                     .select_from(tbl)
                     .where(tbl.c.trade_date == trade_date)
@@ -1060,7 +1074,7 @@ class QuoteDao(BaseDao):
             start = self._to_db_date(start_date)
             end = self._to_db_date(end_date)
             stmt = (
-                sa.select(tbl.c.trade_date, sa.func.count().label("cnt"))
+                sa.select(tbl.c.trade_date, _row_count_expr(table_name, tbl).label("cnt"))
                 .select_from(tbl)
                 .where(tbl.c.trade_date.between(start, end))
                 .group_by(tbl.c.trade_date)
@@ -1093,7 +1107,8 @@ class QuoteDao(BaseDao):
         批量获取多张表在指定时间范围内每天的记录数（单次 UNION ALL 查询）。
 
         替代 get_bulk_sync_quality_scores 中对每张表逐个调用 get_bulk_table_counts 的
-        N+1 模式（T 张表 → 1 次查询），语义与逐表调用等价：
+        N+1 模式（T 张表 → 1 次查询），语义与逐表调用等价（含 daily_quotes 只计
+        ``adj_factor`` 非空行的口径，D03-03/R21）：
         - 非法表名 / 元数据缺失 / 无 trade_date 列 → 该表返回空 dict（不中断其余表）；
         - 无数据同样以 {table: {}} 呈现，调用方按 0 处理。
 
@@ -1132,7 +1147,7 @@ class QuoteDao(BaseDao):
                 sa.select(
                     sa.literal(table_name).label("tbl"),
                     tbl.c.trade_date.label("trade_date"),
-                    sa.func.count().label("cnt"),
+                    _row_count_expr(table_name, tbl).label("cnt"),
                 )
                 .select_from(tbl)
                 .where(tbl.c.trade_date.between(start, end))

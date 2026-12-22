@@ -64,6 +64,8 @@ def make_ctx():
                 "close": [10.0],
                 "pct_chg": [1.0],
                 "vol": [1000],
+                # D03-03：写入侧恒返回该列，健康响应必须带真实因子——否则本日按未就绪处理。
+                "adj_factor": [1.0],
             }
         )
     )
@@ -883,6 +885,7 @@ class TestHistoricalSyncDailySnapshotExtended:
                     "close": [10.0] * 20,
                     "pct_chg": [1.0] * 20,
                     "vol": [1000] * 20,
+                    "adj_factor": [1.0] * 20,
                 }
             )
         )
@@ -909,6 +912,7 @@ class TestHistoricalSyncDailySnapshotExtended:
                     "close": [10.0] * 100,
                     "pct_chg": [1.0] * 100,
                     "vol": [1000] * 100,
+                    "adj_factor": [1.0] * 100,
                 }
             )
         )
@@ -936,6 +940,7 @@ class TestHistoricalSyncDailySnapshotExtended:
                     "close": [10.0] * 20,
                     "pct_chg": [1.0] * 20,
                     "vol": [1000] * 20,
+                    "adj_factor": [1.0] * 20,
                 }
             )
         )
@@ -977,14 +982,15 @@ class TestHistoricalSyncDailySnapshotExtended:
     async def test_missing_quote_columns(self):
         ctx = make_ctx()
         ctx.api.get_daily_quotes = AsyncMock(
-            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20240614"]})
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20240614"], "adj_factor": [1.0]})
         )
         strategy = HistoricalSyncStrategy(ctx)
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True)
         assert result is True
 
     @pytest.mark.asyncio
-    async def test_missing_adj_factor_warning(self):
+    async def test_missing_adj_factor_not_ready(self):
+        """D03-03（R21/R22）：adj_factor 列缺失 → 本日不得报成功，须进入失败清单以待重拉。"""
         ctx = make_ctx()
         ctx.api.get_daily_quotes = AsyncMock(
             return_value=pd.DataFrame(
@@ -1000,13 +1006,17 @@ class TestHistoricalSyncDailySnapshotExtended:
         strategy = HistoricalSyncStrategy(ctx)
         sr = SyncResult()
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
-        assert result is True
-        # 列缺失 → 仍应记录 adj_factor missing 告警（DAT-02 保持缺失可见）
+        assert result is False
+        assert sr.failed_critical_tables == ["daily_quotes"]
+        # 缺失必须仍然可见（DAT-02），不能被降级为「无问题」
         assert any("adj_factor missing" in w for w in sr.warnings)
+        quotes_calls = [c for c in ctx.cache.sync_dao.update_sync_status.await_args_list if c.args[0] == "daily_quotes"]
+        assert quotes_calls, "daily_quotes 的 sync_status 必须被写入"
+        assert quotes_calls[-1].kwargs["status"] == "fetch_failed", "不得再写 success"
 
     @pytest.mark.asyncio
-    async def test_adj_factor_all_null_warning(self):
-        """adj_factor 列存在但全 NULL 同样应告警（DAT-02 写侧恒返回该列，防告警失效）。"""
+    async def test_adj_factor_all_null_not_ready(self):
+        """D03-03：adj_factor 列存在但全 NULL 同样判未就绪（存量全 NULL 日可被补拉）。"""
         ctx = make_ctx()
         ctx.api.get_daily_quotes = AsyncMock(
             return_value=pd.DataFrame(
@@ -1023,7 +1033,61 @@ class TestHistoricalSyncDailySnapshotExtended:
         strategy = HistoricalSyncStrategy(ctx)
         sr = SyncResult()
         result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
-        assert result is True
+        assert result is False
+        assert sr.failed_critical_tables == ["daily_quotes"]
+        assert any("adj_factor missing" in w for w in sr.warnings)
+
+    @pytest.mark.asyncio
+    async def test_adj_factor_fetch_failure_end_to_end_not_ready(self):
+        """D03-03 全链路：pro.daily 返回 100 行、pro.adj_factor 抛 TimeoutError 时，
+
+        TushareClient 标记 adj_factor_failed，同步层必须把本日判为不可就绪（返回 False、
+        daily_quotes 进入 failed_critical_tables、sync_status 不写 success），从而触发
+        Smart Retry 并把该日重新纳入断点续传（R21/R22）。
+        """
+        from data.external.tushare_client import TushareClient
+
+        with (
+            patch("data.external.tushare_client.ts") as mock_ts,
+            patch("data.external.tushare_client.ConfigHandler") as mock_ch,
+        ):
+            mock_ts.pro_api.return_value = MagicMock()
+            mock_ch.get_token.return_value = "test_token"
+            mock_ch.get_tushare_timeout.return_value = 30
+            mock_ch.get_request_max_retries.return_value = 3
+            mock_ch.get_tushare_point_tier.return_value = "points_5000"
+            client = TushareClient(token="test_token")
+
+        daily_df = pd.DataFrame(
+            {
+                "ts_code": [f"{i:06d}.SZ" for i in range(100)],
+                "trade_date": ["20240614"] * 100,
+                "close": [10.0] * 100,
+                "pct_chg": [1.0] * 100,
+                "vol": [1000] * 100,
+            }
+        )
+        calls = {"n": 0}
+
+        async def mock_handle_api_call(func, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return daily_df
+            raise TimeoutError("adj_factor timeout")
+
+        client._handle_api_call = mock_handle_api_call
+
+        ctx = make_ctx()
+        ctx.api.get_daily_quotes = client.get_daily_quotes
+        ctx.cache.quote_dao.save_daily_quotes = AsyncMock(return_value=100)
+        strategy = HistoricalSyncStrategy(ctx)
+        sr = SyncResult()
+        result = await strategy.sync_daily_market_snapshot(datetime.date(2024, 6, 14), force=True, sync_result=sr)
+
+        assert result is False
+        assert sr.failed_critical_tables == ["daily_quotes"]
+        quotes_calls = [c for c in ctx.cache.sync_dao.update_sync_status.await_args_list if c.args[0] == "daily_quotes"]
+        assert quotes_calls and quotes_calls[-1].kwargs["status"] == "fetch_failed"
         assert any("adj_factor missing" in w for w in sr.warnings)
 
     @pytest.mark.asyncio
@@ -1670,6 +1734,7 @@ class TestHistoricalSyncRunDeepBranches:
                     "close": [10.0],
                     "pct_chg": [1.0],
                     "vol": [1000],
+                    "adj_factor": [1.0],
                 }
             )
 
@@ -1709,6 +1774,7 @@ class TestHistoricalSyncRunDeepBranches:
                     "close": [10.0],
                     "pct_chg": [1.0],
                     "vol": [1000],
+                    "adj_factor": [1.0],
                 }
             )
 

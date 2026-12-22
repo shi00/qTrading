@@ -548,6 +548,23 @@ class TestQuoteDaoCheckDataExists:
             assert call_args[1] == {"suppress_errors": True}
 
     @pytest.mark.asyncio
+    async def test_daily_quotes_adj_factor_all_null_is_not_synced(self):
+        """D03-03（R21/R22）：存量 adj_factor 全 NULL 日按未同步处理，断点续传不再永久跳过。"""
+        dao = QuoteDao(MagicMock(spec=AsyncEngine))
+        with patch(
+            "data.persistence.daos.quote_dao._get_default_synced_tables",
+            return_value=["daily_quotes"],
+        ):
+            dao.get_expected_stock_count = AsyncMock(return_value=5400)
+            # count(adj_factor) 对全 NULL 行返回 0：行存在但复权因子不可用
+            dao._read_db_select = AsyncMock(return_value=pd.DataFrame({"tbl": ["daily_quotes"], "cnt": [0]}))
+            result = await dao.check_data_exists("20240615", tables=["daily_quotes"])
+            sql = str(dao._read_db_select.call_args.args[0])
+
+        assert result is False
+        assert "count(daily_quotes.adj_factor)" in sql
+
+    @pytest.mark.asyncio
     async def test_missing_data(self):
         dao = QuoteDao(MagicMock(spec=AsyncEngine))
         with patch(
@@ -831,6 +848,20 @@ class TestQuoteDaoGetExpectedStockCount:
 
 class TestQuoteDaoGetBulkTableCounts:
     @pytest.mark.asyncio
+    async def test_counts_only_rows_with_adj_factor_for_daily_quotes(self):
+        """D03-03（R21/R22）：daily_quotes 只计 adj_factor 非空行，全 NULL 日按 0 计。"""
+        dao = QuoteDao(MagicMock(spec=AsyncEngine))
+        with patch(
+            "data.persistence.daos.quote_dao._get_default_synced_tables",
+            return_value=["daily_quotes"],
+        ):
+            dao._read_db_select = AsyncMock(return_value=pd.DataFrame({"trade_date": [], "cnt": []}))
+            await dao.get_bulk_table_counts("daily_quotes", "20240615", "20240615")
+            sql = str(dao._read_db_select.call_args.args[0])
+
+        assert "count(daily_quotes.adj_factor)" in sql
+
+    @pytest.mark.asyncio
     async def test_with_data(self):
         dao = QuoteDao(MagicMock(spec=AsyncEngine))
         with patch(
@@ -877,6 +908,23 @@ class TestQuoteDaoGetBulkTableCounts:
 
 class TestQuoteDaoGetBulkTableCountsMulti:
     """MINOR-01：多表 UNION ALL 批量计数（合并为单次查询，语义与逐表调用等价）。"""
+
+    @pytest.mark.asyncio
+    async def test_counts_only_rows_with_adj_factor_for_daily_quotes(self):
+        """D03-03（R21/R22）：multi 与逐表路径同口径——daily_quotes 计 adj_factor 非空行。"""
+        dao = QuoteDao(MagicMock(spec=AsyncEngine))
+        with patch(
+            "data.persistence.daos.quote_dao._get_default_synced_tables",
+            return_value=["daily_quotes", "daily_indicators"],
+        ):
+            dao._read_db_select = AsyncMock(return_value=pd.DataFrame({"tbl": [], "trade_date": [], "cnt": []}))
+            await dao.get_bulk_table_counts_multi(["daily_quotes", "daily_indicators"], "20240615", "20240615")
+            sql = str(dao._read_db_select.call_args.args[0])
+
+        assert "count(daily_quotes.adj_factor)" in sql
+        # 仅 daily_quotes 改口径，其他表仍是全行计数
+        assert "count(daily_indicators.adj_factor)" not in sql
+        assert "count(*)" in sql
 
     @pytest.mark.asyncio
     async def test_groups_by_table_with_single_query(self):
