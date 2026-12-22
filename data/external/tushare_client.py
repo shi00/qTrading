@@ -1480,8 +1480,11 @@ class TushareClient:
 
         DAT-09：fields 改为官方契约 14 字段（doc_id=111）。
         输入参数 ts_code / ann_date / start_date / end_date（公告日期范围）。
+
+        D03-06：全市场单日/区间明细可能超过官方单次上限（约 1000 行），改走分页；
+        分页不完整时 ``df.attrs["truncated"] is True``，调用方须记失败且不推进水位。
         """
-        return await self._handle_api_call(
+        return await self._handle_api_call_paginated(
             self.pro.pledge_detail,
             ts_code=ts_code,
             ann_date=ann_date,

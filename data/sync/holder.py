@@ -56,6 +56,9 @@ class HolderSyncStrategy(ISyncStrategy):
 
     def __init__(self, context: typing.Any):
         super().__init__(context)
+        # D03-06：最近一次 _sync_top10_holders 是否存在单股失败。_run_impl 据此以
+        # status="partial" 写 sync_status，避免部分失败被默认 success 推成水位（R21/R22）。
+        self._top10_partial = False
 
     @property
     def _shutdown_event(self):
@@ -139,7 +142,7 @@ class HolderSyncStrategy(ISyncStrategy):
                 elif count < 0:
                     errors += 1
                     result.errors.append(f"stk_holdernumber period={qe}")
-                else:
+                elif count > 0:
                     result.added += count
                     if not self._cancelled:
                         qe_date = datetime.datetime.strptime(qe, "%Y%m%d").date()  # noqa: DTZ007  YYYYMMDD 业务日期字符串无时区语义
@@ -148,6 +151,14 @@ class HolderSyncStrategy(ISyncStrategy):
                             qe_date,
                             count,
                         )
+                else:
+                    # D03-06（R21/R22）：0 行（如最新季报尚未披露）不得以 success 写水位。
+                    # 否则 last_data_date 被推到该季度且 record_count 清成 0，随后旧季度的
+                    # 真实行数被 SyncDao 的 GREATEST 单调守卫拦下，sync_status 长期锁死 0/EMPTY。
+                    logger.debug(
+                        "[HolderSync] Run | stk_holdernumber period=%s: no rows, watermark unchanged.",
+                        qe,
+                    )
 
                 if errors >= _MAX_ERRORS or self._check_cancelled(result):
                     break
@@ -158,15 +169,24 @@ class HolderSyncStrategy(ISyncStrategy):
                 elif count < 0:
                     errors += 1
                     result.errors.append(f"top10_holders period={qe}")
-                else:
+                elif count > 0:
                     result.added += count
                     if not self._cancelled:
                         qe_date = datetime.datetime.strptime(qe, "%Y%m%d").date()  # noqa: DTZ007  YYYYMMDD 业务日期字符串无时区语义
+                        # D03-06：单股失败时以 partial 落状态——水位只由 success 推进
+                        # （SyncStatusDao 契约），partial 保留旧水位待重跑收敛（R21/R22）。
                         await self.context.cache.sync_dao.update_sync_status(
                             "top10_holders",
                             qe_date,
                             count,
+                            status="partial" if self._top10_partial else "success",
                         )
+                else:
+                    # D03-06（R21/R22）：同 stk_holdernumber，0 行不得以 success 推水位。
+                    logger.debug(
+                        "[HolderSync] Run | top10_holders period=%s: no rows, watermark unchanged.",
+                        qe,
+                    )
 
                 if errors >= _MAX_ERRORS or self._check_cancelled(result):
                     break
@@ -362,6 +382,7 @@ class HolderSyncStrategy(ISyncStrategy):
         Returns total row count on success, -1 on error, -2 when Tushare permission is unavailable.
         """
         try:
+            self._top10_partial = False
             stock_df = await self.context.cache.stock_dao.get_stock_basic()
             if stock_df is None or stock_df.empty:
                 logger.warning("[HolderSync] No stock list available for top10_holders sync")
@@ -528,16 +549,15 @@ class HolderSyncStrategy(ISyncStrategy):
             # as PARTIAL so the aggregation layer can distinguish full success
             # from partial. Only set when result is provided; do not overwrite
             # an existing "failed"/"cancelled" status set by upstream logic.
-            if (
-                stock_errors > 0
-                and result is not None
-                and result.status
-                not in (
+            # D03-06：同时置 _top10_partial，供 _run_impl 以 status="partial" 写
+            # sync_status（不得以默认 success 推水位）。
+            if stock_errors > 0:
+                self._top10_partial = True
+                if result is not None and result.status not in (
                     SyncStatus.FAILED.value,
                     SyncStatus.CANCELLED.value,
-                )
-            ):
-                result.status = SyncStatus.PARTIAL.value
+                ):
+                    result.status = SyncStatus.PARTIAL.value
 
             return total_rows
         except EngineDisposedError:
@@ -940,6 +960,8 @@ class HolderSyncStrategy(ISyncStrategy):
         90 天全市场单次调用会被截断且首日缺口永久缺失；改为按交易日逐日拉取
         （单日全市场质押公告远小于 1000 行）。交易日历不可用时回退自然日
         （周末/节假日 API 返回空，不报错）。
+        D03-06：单日仍需分页兜底（get_pledge_detail 已走分页封装）；分页未完成时
+        ``df.attrs["truncated"] is True``，该日记失败日，不推进水位。
 
         Returns (row_count, actual_date) on success, (-1, None) on error,
         (-2, None) when Tushare permission is unavailable.
@@ -994,13 +1016,17 @@ class HolderSyncStrategy(ISyncStrategy):
                     continue
                 all_api_failed = False
                 if df is not None and not df.empty:
-                    if len(df) >= 1000:
+                    if df.attrs.get("truncated") is True:
+                        # D03-06（R21/R22）：分页未完成（中途失败或触及 max_pages）
+                        # 即该日明细不完整。已抓分片仍落库（UPSERT 幂等、重跑收敛），
+                        # 但按失败日处理：不得静默丢弃截断明细并推进水位。
                         logger.warning(
-                            "[HolderSync] pledge_detail | %s 返回 %d 行，达到单次限量（1000），"
-                            "该日质押公告可能被截断。",
+                            "[HolderSync] pledge_detail | %s 分页未完成，仅得 %s 行（不完整），"
+                            "记失败日且不推进水位，等待下次重跑。",
                             day,
                             len(df),
                         )
+                        failed_days += 1
                     frames.append(df)
 
             # 先落库已抓分片（UPSERT 幂等），再决定是否推进水位。
@@ -1182,8 +1208,13 @@ class HolderSyncStrategy(ISyncStrategy):
     def _get_recent_quarter_ends(count: typing.Any = 2):
         """
         Return the most recent `count` quarter-end dates (YYYYMMDD strings)
-        that have already passed, ordered newest first.
-        Example (today=2026-03-02): ['20251231', '20250930']
+        that have already passed, ordered oldest first (ascending).
+
+        D03-06：必须升序。_run_impl 按顺序为每个季度写 sync_status，而
+        ``last_data_date`` 只由 success 写入且经 GREATEST 单调推进；若先写最新季
+        （季报尚未披露 → 0 行），旧季的真实行数会被单调守卫拦下，导致
+        ``sync_status`` 长期锁死「最新季 + 0 行」（R21 缺失值伪装 / R22 单调性）。
+        Example (today=2026-03-02): ['20250930', '20251231']
         """
         today = get_now().date()
         quarter_ends = []
@@ -1193,5 +1224,5 @@ class HolderSyncStrategy(ISyncStrategy):
                 if qe < today:
                     quarter_ends.append(qe.strftime("%Y%m%d"))
                     if len(quarter_ends) >= count:
-                        return quarter_ends
-        return quarter_ends
+                        return sorted(quarter_ends)
+        return sorted(quarter_ends)

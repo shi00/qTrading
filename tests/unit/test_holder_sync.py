@@ -1644,7 +1644,7 @@ class TestRunImplTruncatedNoWatermark:
         strategy = HolderSyncStrategy(ctx)
         strategy._get_recent_quarter_ends = MagicMock(return_value=["20240331"])
         strategy._sync_stk_holdernumber = AsyncMock(return_value=-1)  # 分页截断
-        strategy._sync_top10_holders = AsyncMock(return_value=0)  # 非截断（用于反证断言非空转）
+        strategy._sync_top10_holders = AsyncMock(return_value=20)  # 非截断（用于反证断言非空转）
         strategy._sync_pledge_stat = AsyncMock(return_value=(-1, datetime.date(2024, 6, 14)))  # 分页截断
         strategy._sync_share_float = AsyncMock(return_value=(0, None))
         strategy._sync_pledge_detail = AsyncMock(return_value=(0, None))
@@ -1658,7 +1658,7 @@ class TestRunImplTruncatedNoWatermark:
         # 截断表不得推进水位
         assert "stk_holdernumber" not in advanced_tables
         assert "pledge_stat" not in advanced_tables
-        assert result.added == 0
+        assert result.added == 20
         # D05-F05：截断（-1）不是成功，整体状态必须如实为 partial 并登记目标
         assert result.status == SyncStatus.PARTIAL.value
         assert result.errors == ["stk_holdernumber period=20240331", "pledge_stat"]
@@ -1978,7 +1978,7 @@ class TestGetRecentQuarterEndsEdgeCases:
     """覆盖 _get_recent_quarter_ends 跨年边界 / 当前季度末未来日期。"""
 
     def test_cross_year_boundary(self, monkeypatch):
-        """跨年边界：today=2026-01-15 应返回 ['20251231', '20250930']。"""
+        """跨年边界：today=2026-01-15 应返回 ['20250930', '20251231']（升序）。"""
 
         class FakeNow:
             @classmethod
@@ -1987,7 +1987,7 @@ class TestGetRecentQuarterEndsEdgeCases:
 
         monkeypatch.setattr("data.sync.holder.get_now", FakeNow.now)
         result = HolderSyncStrategy._get_recent_quarter_ends(count=2)
-        assert result == ["20251231", "20250930"]
+        assert result == ["20250930", "20251231"]
 
     def test_current_quarter_end_future_excluded(self, monkeypatch):
         """当前季度末未来日期应被排除：today=2026-03-30 → 20260331 未到，不返回。"""
@@ -1999,12 +1999,12 @@ class TestGetRecentQuarterEndsEdgeCases:
 
         monkeypatch.setattr("data.sync.holder.get_now", FakeNow.now)
         result = HolderSyncStrategy._get_recent_quarter_ends(count=2)
-        # today=2026-03-30，20260331 未到，应跳过；返回 ['20251231', '20250930']
+        # today=2026-03-30，20260331 未到，应跳过；返回 ['20250930', '20251231']
         assert "20260331" not in result
-        assert result[0] == "20251231"
+        assert result[-1] == "20251231"
 
-    def test_returns_newest_first(self, monkeypatch):
-        """返回值应按 newest first 排序。"""
+    def test_returns_oldest_first(self, monkeypatch):
+        """D03-06（R22）：返回值必须按 oldest first 升序，保证水位单调推进。"""
 
         class FakeNow:
             @classmethod
@@ -2013,8 +2013,9 @@ class TestGetRecentQuarterEndsEdgeCases:
 
         monkeypatch.setattr("data.sync.holder.get_now", FakeNow.now)
         result = HolderSyncStrategy._get_recent_quarter_ends(count=3)
-        # today=2026-07-15 → ['20260630', '20260331', '20251231']
-        assert result == ["20260630", "20260331", "20251231"]
+        # today=2026-07-15 → ['20251231', '20260331', '20260630']
+        assert result == ["20251231", "20260331", "20260630"]
+        assert result == sorted(result)
 
     def test_count_one_at_year_start(self, monkeypatch):
         """count=1 在年初应返回去年年末。"""
@@ -3120,3 +3121,212 @@ class TestRunEntryHostCancelGuard:
 
         assert result.status == SyncStatus.SUCCESS.value
         strategy._sync_stk_holdernumber.assert_awaited()
+
+
+class _WatermarkEmulatingSyncDao:
+    """按 SyncStatusDao.update_sync_status 的公开契约模拟 sync_status 单行状态。
+
+    仅 ``status='success'`` 推进 ``last_data_date`` 且经 GREATEST 单调（R22），
+    ``record_count`` 只由推进水位的成功写入覆盖。用于断言 _run_impl 的调用序列
+    在真实 DAO 单调守卫下产生的最终水位（「看起来成功但水位锁死」只能在此层暴露）。
+    """
+
+    def __init__(self):
+        self.last_data_date: datetime.date | None = None
+        self.record_count = 0
+        self.status = None
+        self.calls: list[tuple] = []
+
+    async def update_sync_status(self, table_name, last_data_date, record_count, status="success", **kwargs):
+        self.calls.append((table_name, last_data_date, record_count, status))
+        self.status = status
+        if status == "success" and (self.last_data_date is None or last_data_date >= self.last_data_date):
+            self.last_data_date = last_data_date
+            self.record_count = record_count
+
+
+class TestQuarterWatermarkMonotonic:
+    """D03-06（R21/R22）：季度水位只能由「确有数据」的季度推进，且不得被 0 行季锁死。"""
+
+    @pytest.mark.asyncio
+    async def test_newest_quarter_zero_rows_keeps_older_watermark(self):
+        """最新季 0 行 + 旧季 500 行 → sync_status 必须落在旧季 500 行。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        sync_dao = _WatermarkEmulatingSyncDao()
+        ctx.cache.sync_dao = sync_dao
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_recent_quarter_ends = MagicMock(return_value=["20240930", "20241231"])
+        # 旧季 500 行；最新季季报未披露 → 0 行
+        strategy._sync_stk_holdernumber = AsyncMock(side_effect=[500, 0])
+        strategy._sync_top10_holders = AsyncMock(return_value=0)
+        strategy._sync_pledge_stat = AsyncMock(return_value=(0, None))
+        strategy._sync_share_float = AsyncMock(return_value=(0, None))
+        strategy._sync_pledge_detail = AsyncMock(return_value=(0, None))
+        strategy._sync_stk_holdertrade = AsyncMock(return_value=(0, None))
+
+        result = await strategy._run_impl()
+
+        assert result.status == SyncStatus.SUCCESS.value
+        # 0 行季不得写 sync_status（否则把水位推到无数据的季度 = 缺失值伪装）
+        assert sync_dao.calls == [("stk_holdernumber", datetime.date(2024, 9, 30), 500, "success")]
+        assert sync_dao.last_data_date == datetime.date(2024, 9, 30)
+        assert sync_dao.record_count == 500
+        assert result.added == 500
+
+    @pytest.mark.asyncio
+    async def test_watermark_writes_are_monotonic_when_both_quarters_have_data(self):
+        """两季都有数据时，写序必须升序（乱序会被 GREATEST 拦下并锁死旧水位）。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        sync_dao = _WatermarkEmulatingSyncDao()
+        ctx.cache.sync_dao = sync_dao
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_recent_quarter_ends = MagicMock(return_value=["20240930", "20241231"])
+        strategy._sync_stk_holdernumber = AsyncMock(side_effect=[500, 600])
+        strategy._sync_top10_holders = AsyncMock(return_value=0)
+        strategy._sync_pledge_stat = AsyncMock(return_value=(0, None))
+        strategy._sync_share_float = AsyncMock(return_value=(0, None))
+        strategy._sync_pledge_detail = AsyncMock(return_value=(0, None))
+        strategy._sync_stk_holdertrade = AsyncMock(return_value=(0, None))
+
+        await strategy._run_impl()
+
+        dates = [c[1] for c in sync_dao.calls if c[0] == "stk_holdernumber"]
+        assert dates == sorted(dates)
+        assert sync_dao.last_data_date == datetime.date(2024, 12, 31)
+        assert sync_dao.record_count == 600
+
+    @pytest.mark.asyncio
+    async def test_out_of_order_quarters_end_with_max_watermark(self):
+        """R22 乱序用例：季度列表乱序（新季先写 600、旧季后写 500）时，最终水位取最大值。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        sync_dao = _WatermarkEmulatingSyncDao()
+        ctx.cache.sync_dao = sync_dao
+        strategy = HolderSyncStrategy(ctx)
+        # 反序喂入（上游若回退到 newest first 的旧行为）
+        strategy._get_recent_quarter_ends = MagicMock(return_value=["20241231", "20240930"])
+        strategy._sync_stk_holdernumber = AsyncMock(side_effect=[600, 500])
+        strategy._sync_top10_holders = AsyncMock(return_value=0)
+        strategy._sync_pledge_stat = AsyncMock(return_value=(0, None))
+        strategy._sync_share_float = AsyncMock(return_value=(0, None))
+        strategy._sync_pledge_detail = AsyncMock(return_value=(0, None))
+        strategy._sync_stk_holdertrade = AsyncMock(return_value=(0, None))
+
+        await strategy._run_impl()
+
+        dates = [c[1] for c in sync_dao.calls if c[0] == "stk_holdernumber"]
+        # 写序保持乱序（新季在前），但单调守卫保证最终水位取最大值
+        assert dates == [datetime.date(2024, 12, 31), datetime.date(2024, 9, 30)]
+        assert sync_dao.last_data_date == datetime.date(2024, 12, 31)
+        assert sync_dao.record_count == 600
+
+
+class TestTop10PartialWatermark:
+    """D03-06：单股失败必须以 status="partial" 落 sync_status，不得默认 success 推水位。"""
+
+    @pytest.mark.asyncio
+    async def test_stock_errors_write_partial_status(self):
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.cache.stock_dao.get_stock_basic = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["OK1.SZ", "FAIL.SZ", "OK2.SZ"]})
+        )
+        ctx.cache.holder_dao.save_top10_holders = AsyncMock()
+        ctx.cache.get_existing_top10_ts_codes = AsyncMock(return_value=set())
+        ctx.api = MagicMock()
+
+        async def mock_api(ts_code, period):
+            if ts_code == "FAIL.SZ":
+                raise ValueError("mock failure")
+            return pd.DataFrame({"ts_code": [ts_code], "holder_name": ["Test"]})
+
+        ctx.api.get_top10_holders = AsyncMock(side_effect=mock_api)
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_recent_quarter_ends = MagicMock(return_value=["20240331"])
+        strategy._sync_stk_holdernumber = AsyncMock(return_value=10)
+        strategy._sync_pledge_stat = AsyncMock(return_value=(0, None))
+        strategy._sync_share_float = AsyncMock(return_value=(0, None))
+        strategy._sync_pledge_detail = AsyncMock(return_value=(0, None))
+        strategy._sync_stk_holdertrade = AsyncMock(return_value=(0, None))
+
+        result = await strategy._run_impl()
+
+        top10_calls = [c for c in ctx.cache.sync_dao.update_sync_status.await_args_list if c.args[0] == "top10_holders"]
+        assert len(top10_calls) == 1
+        assert top10_calls[0].kwargs["status"] == SyncStatus.PARTIAL.value
+        assert result.status == SyncStatus.PARTIAL.value
+
+    @pytest.mark.asyncio
+    async def test_no_stock_errors_keeps_success_status(self):
+        """反证：无单股失败时仍以 success 推进水位（修复不得变成永不推进）。"""
+        ctx = MagicMock()
+        ctx.cache = MagicMock()
+        ctx.cache.sync_dao.update_sync_status = AsyncMock()
+        ctx.cache.stock_dao.get_stock_basic = AsyncMock(return_value=pd.DataFrame({"ts_code": ["OK1.SZ"]}))
+        ctx.cache.holder_dao.save_top10_holders = AsyncMock()
+        ctx.cache.get_existing_top10_ts_codes = AsyncMock(return_value=set())
+        ctx.api = MagicMock()
+        ctx.api.get_top10_holders = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["OK1.SZ"], "holder_name": ["Test"]})
+        )
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_recent_quarter_ends = MagicMock(return_value=["20240331"])
+        strategy._sync_stk_holdernumber = AsyncMock(return_value=10)
+        strategy._sync_pledge_stat = AsyncMock(return_value=(0, None))
+        strategy._sync_share_float = AsyncMock(return_value=(0, None))
+        strategy._sync_pledge_detail = AsyncMock(return_value=(0, None))
+        strategy._sync_stk_holdertrade = AsyncMock(return_value=(0, None))
+
+        await strategy._run_impl()
+
+        top10_calls = [c for c in ctx.cache.sync_dao.update_sync_status.await_args_list if c.args[0] == "top10_holders"]
+        assert len(top10_calls) == 1
+        assert top10_calls[0].kwargs["status"] == SyncStatus.SUCCESS.value
+
+
+class TestPledgeDetailTruncation:
+    """D03-06：分页不完整（df.attrs["truncated"]）须记失败日且不推进水位。"""
+
+    @pytest.mark.asyncio
+    async def test_truncated_pagination_returns_failure(self):
+        ctx = MagicMock()
+        ctx.api = MagicMock()
+        ctx.processor = MagicMock()
+        ctx.processor.trade_calendar.get_trade_dates = AsyncMock(return_value=[datetime.date(2024, 6, 28)])
+        ctx.cache = MagicMock()
+        ctx.cache.save_pledge_detail = AsyncMock()
+        truncated_df = pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": [datetime.date(2024, 6, 28)]})
+        truncated_df.attrs["truncated"] = True
+        ctx.api.get_pledge_detail = AsyncMock(return_value=truncated_df)
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 30))
+
+        count, date = await strategy._sync_pledge_detail()
+
+        assert count == -1
+        assert date is None
+        # 已抓分片仍落库（UPSERT 幂等、重跑收敛），但按失败日处理
+        ctx.cache.save_pledge_detail.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_complete_pagination_advances_watermark(self):
+        """反证：分页完整（无 truncated 标记）时正常返回行数与水位日。"""
+        ctx = MagicMock()
+        ctx.api = MagicMock()
+        ctx.processor = MagicMock()
+        ctx.processor.trade_calendar.get_trade_dates = AsyncMock(return_value=[datetime.date(2024, 6, 28)])
+        ctx.cache = MagicMock()
+        ctx.cache.save_pledge_detail = AsyncMock()
+        ctx.api.get_pledge_detail = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "ann_date": [datetime.date(2024, 6, 28)]})
+        )
+        strategy = HolderSyncStrategy(ctx)
+        strategy._get_effective_trade_date = AsyncMock(return_value=datetime.date(2024, 6, 30))
+
+        count, date = await strategy._sync_pledge_detail()
+
+        assert count == 1
+        assert date == datetime.date(2024, 6, 30)
