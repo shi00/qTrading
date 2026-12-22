@@ -122,7 +122,7 @@ class TestApiFieldsMatchDaoCols:
     # DAT-22：以 TushareClient.TABLE_TO_API_MAP（表名 → API 字段集名）作为表→API 单一真相源，
     # 显式派生每张表对应的 (get_ 方法名, DAO 类, save_ 方法名)。
     # 方法名此处显式写出，禁 "get_"+字段集名 字符串拼接（字段集名≠方法名，见 Task 约束 2）。
-    # 必须覆盖 TABLE_TO_API_MAP 的 13 张表（新表缺失则 test_table_to_api_map_fully_covered 失败）。
+    # 必须覆盖 TABLE_TO_API_MAP 的 14 张表（新表缺失则 test_table_to_api_map_fully_covered 失败）。
     TABLE_TO_DAO: dict[str, tuple[str, type, str]] = {
         "moneyflow_hsgt": ("get_moneyflow_hsgt", MarketDao, "save_moneyflow_hsgt"),
         "northbound_holding": ("get_hk_hold", QuoteDao, "save_northbound"),
@@ -130,6 +130,7 @@ class TestApiFieldsMatchDaoCols:
         "top_list": ("get_top_list", QuoteDao, "save_top_list"),
         "top_inst": ("get_top_inst", TopInstDao, "save_top_inst"),
         "limit_list": ("get_limit_list", QuoteDao, "save_limit_list"),
+        "suspend_d": ("get_suspend_d", QuoteDao, "save_suspend_d"),
         "margin_daily": ("get_margin_detail", QuoteDao, "save_margin_daily"),
         "block_trade": ("get_block_trade", QuoteDao, "save_block_trade"),
         "stk_limit": ("get_stk_limit", StkLimitDao, "save_stk_limit"),

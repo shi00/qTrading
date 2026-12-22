@@ -519,7 +519,10 @@ class CapabilityProbeService:
                 ("share_float", {"ts_code": PROBE_STOCK_CODE, "ann_date": recent_date}),
                 ("stk_holdertrade", {"ts_code": PROBE_STOCK_CODE, "ann_date": recent_date}),
                 ("index_classify", {"level": "L1", "src": "SW2021"}),
-                ("index_member_all", {"index_code": "801010.SI"}),
+                # D03-12：index_member_all 入参为 l1_code/l2_code/l3_code/ts_code/is_new
+                # （官方文档 doc_id=335），没有 index_code。用错入参会被 _handle_probe_call
+                # 判为 client_param_error 并永久缓存为不可用，把有权限的接口误标为无权限。
+                ("index_member_all", {"l1_code": "801010.SI"}),
                 ("top_inst", {"trade_date": recent_date}),
                 # P0 待实测（2 个）
                 ("stk_factor_pro", {"ts_code": PROBE_STOCK_CODE, "trade_date": recent_date}),

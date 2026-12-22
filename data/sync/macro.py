@@ -207,6 +207,19 @@ class MacroSyncStrategy(ISyncStrategy):
         # 引擎重建（onboarding 后建引擎/DB 重配置）后将永久指向过期引擎。
         self.dao = context.cache.macro_dao
 
+    @staticmethod
+    def _record_permission_skip(result: SyncResult, target: str) -> None:
+        """登记权限跳过：进 warnings（可见降级），不计入 errors / 阻断初始化。
+
+        D03-12：与 HolderSyncStrategy._record_permission_skip（holder D2-03）同语义——
+        R21：缺失数据不得伪装为已完备，status 置 partial 并保留 warning；同步层
+        sync_status 另记 skipped_permission（UI capability 指示器据此反映）。权限不足
+        属账户档位限制而非 IO/DB 故障，不得计入 errors（否则初始化会把它当真实失败）。
+        """
+        result.warnings.append(f"{target}: skipped (Tushare permission denied)")
+        if result.status not in (SyncStatus.FAILED.value, SyncStatus.CANCELLED.value):
+            result.status = SyncStatus.PARTIAL.value
+
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def _get_effective_trade_date(self) -> datetime.date:
         """Prefer the latest closed trade date for default sync windows.
@@ -359,7 +372,8 @@ class MacroSyncStrategy(ISyncStrategy):
             raise
         except TushareAPIPermissionError:
             logger.warning("[MacroSync] Monthly | ⛔ Permission denied for macro APIs")
-            result.errors.append("Macro Monthly: permission denied")
+            # D03-12：权限不足记 warnings+partial（非 errors），与 holder D2-03 一致。
+            self._record_permission_skip(result, "Macro Monthly")
             try:
                 latest = await self.dao.get_macro_latest_date()
                 if latest:
@@ -683,7 +697,8 @@ class MacroSyncStrategy(ISyncStrategy):
             raise
         except TushareAPIPermissionError:
             logger.warning("[MacroSync] Shibor | ⛔ Permission denied for shibor API")
-            result.errors.append("Shibor: permission denied")
+            # D03-12：同 Monthly，权限不足为可见降级而非错误。
+            self._record_permission_skip(result, "Shibor")
             try:
                 today = await self._get_effective_trade_date()
                 await self.context.cache.sync_dao.update_sync_status(

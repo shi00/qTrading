@@ -324,6 +324,9 @@ class TushareClient:
         "top_list": "top_list",
         "top_inst": "top_inst",
         "limit_list": "limit_list_d",
+        # D03-12：suspend_d 属受限接口（points_2000 档位）。此前未登记，被当作「基础数据表」
+        # 无条件纳入有效同步表，低积分账户既不跳过同步也不豁免质量评分，持续拉低评分并重复重拉。
+        "suspend_d": "suspend_d",
         "margin_daily": "margin_detail",
         "block_trade": "block_trade",
         "stk_limit": "stk_limit",

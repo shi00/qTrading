@@ -103,9 +103,11 @@ class DailyIndicators(Base):
     dv_ttm = Column(Numeric(12, 4))
     total_mv = Column(Numeric(20, 4))
     circ_mv = Column(Numeric(20, 4))
-    total_share = Column(BigInteger)
-    float_share = Column(BigInteger)
-    free_share = Column(BigInteger)
+    # D03-12：Tushare daily_basic 的股本列为 float「万股」。BigInteger 会把小数部分截断
+    # （< 1 万股直接变 0），故与 total_mv/circ_mv 同精度。
+    total_share = Column(Numeric(20, 4))
+    float_share = Column(Numeric(20, 4))
+    free_share = Column(Numeric(20, 4))
     turnover_rate = Column(Numeric(12, 4))
     turnover_rate_f = Column(Numeric(12, 4))
     volume_ratio = Column(Numeric(12, 4))
@@ -365,7 +367,8 @@ class BlockTrade(Base):
     ts_code = Column(String, primary_key=True)
     trade_date = Column(Date, primary_key=True)
     price = Column(Numeric(12, 4))
-    vol = Column(BigInteger)
+    # D03-12：block_trade.vol 为 float「万股」；BigInteger 截断小数（9.49 → 9，0.85 → 0）。
+    vol = Column(Numeric(20, 4))
     amount = Column(Numeric(20, 4))
     buyer = Column(String, primary_key=True)
     seller = Column(String, primary_key=True)
@@ -544,9 +547,10 @@ class IndexDailyBasic(Base):
     trade_date = Column(Date, primary_key=True)
     total_mv = Column(Numeric(20, 4))
     float_mv = Column(Numeric(20, 4))
-    total_share = Column(BigInteger)
-    float_share = Column(BigInteger)
-    free_share = Column(BigInteger)
+    # D03-12：index_dailybasic 的股本列为 float；BigInteger 截断小数部分。
+    total_share = Column(Numeric(20, 4))
+    float_share = Column(Numeric(20, 4))
+    free_share = Column(Numeric(20, 4))
     turnover_rate = Column(Numeric(12, 4))
     turnover_rate_f = Column(Numeric(12, 4))
     pe = Column(Numeric(12, 4))

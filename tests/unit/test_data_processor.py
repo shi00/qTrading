@@ -1694,6 +1694,99 @@ class TestDataProcessorInitializeSystem:
             assert result is not None
 
     @pytest.mark.asyncio
+    async def test_macro_failed_blocks_init_completion(self):
+        """D03-12：macro 失败必须进入 degraded_steps，不得上报初始化完成（R21）。"""
+        dp = _make_dp()
+        dp.sync_stock_basic = AsyncMock(return_value=5)
+        dp.sync_concepts = AsyncMock(return_value=3)
+        dp.trade_calendar.ensure_calendar_range = AsyncMock(return_value=True)
+        dp.strategies["macro"].run = AsyncMock(
+            return_value=SyncResult(status=SyncStatus.FAILED.value, errors=["Macro Monthly: boom"])
+        )
+        dp.strategies["holder"].run = AsyncMock(return_value=SyncResult())
+        dp.check_data_health = AsyncMock(return_value={"tier": 3})
+        dp.clear_cancel()
+        with (
+            patch("data.data_dictionary.validate_schema_definitions"),
+            patch("data.data_processor.I18n") as mock_i18n,
+            patch("data.data_processor.ConfigHandler") as mock_ch,
+            patch("data.data_processor.get_now", return_value=datetime.datetime(2024, 6, 14)),
+        ):
+            mock_i18n.get.side_effect = lambda k, **kw: k
+            mock_ch.get_init_history_years.return_value = 1
+            assert await dp.initialize_system(quick=True) is None
+
+    @pytest.mark.asyncio
+    async def test_macro_partial_with_errors_blocks_init_completion(self):
+        """D03-12：macro 非权限 partial（errors 非空）同样计入降级，不报完成。"""
+        dp = _make_dp()
+        dp.sync_stock_basic = AsyncMock(return_value=5)
+        dp.sync_concepts = AsyncMock(return_value=3)
+        dp.trade_calendar.ensure_calendar_range = AsyncMock(return_value=True)
+        dp.strategies["macro"].run = AsyncMock(
+            return_value=SyncResult(status=SyncStatus.PARTIAL.value, errors=["Shibor LPR: timeout"])
+        )
+        dp.strategies["holder"].run = AsyncMock(return_value=SyncResult())
+        dp.check_data_health = AsyncMock(return_value={"tier": 3})
+        dp.clear_cancel()
+        with (
+            patch("data.data_dictionary.validate_schema_definitions"),
+            patch("data.data_processor.I18n") as mock_i18n,
+            patch("data.data_processor.ConfigHandler") as mock_ch,
+            patch("data.data_processor.get_now", return_value=datetime.datetime(2024, 6, 14)),
+        ):
+            mock_i18n.get.side_effect = lambda k, **kw: k
+            mock_ch.get_init_history_years.return_value = 1
+            assert await dp.initialize_system(quick=True) is None
+
+    @pytest.mark.asyncio
+    async def test_macro_permission_only_partial_does_not_block_init(self):
+        """D03-12：macro 权限不可用是可见降级（warnings-only partial），不阻断初始化。"""
+        dp = _make_dp()
+        dp.sync_stock_basic = AsyncMock(return_value=5)
+        dp.sync_concepts = AsyncMock(return_value=3)
+        dp.trade_calendar.ensure_calendar_range = AsyncMock(return_value=True)
+        dp.strategies["macro"].run = AsyncMock(
+            return_value=SyncResult(
+                status=SyncStatus.PARTIAL.value,
+                warnings=["Macro Monthly: skipped (Tushare permission denied)"],
+            )
+        )
+        dp.strategies["holder"].run = AsyncMock(return_value=SyncResult())
+        dp.check_data_health = AsyncMock(return_value={"tier": 3})
+        dp.clear_cancel()
+        with (
+            patch("data.data_dictionary.validate_schema_definitions"),
+            patch("data.data_processor.I18n") as mock_i18n,
+            patch("data.data_processor.ConfigHandler") as mock_ch,
+            patch("data.data_processor.get_now", return_value=datetime.datetime(2024, 6, 14)),
+        ):
+            mock_i18n.get.side_effect = lambda k, **kw: k
+            mock_ch.get_init_history_years.return_value = 1
+            assert await dp.initialize_system(quick=True) == {"tier": 3}
+
+    @pytest.mark.asyncio
+    async def test_macro_partial_without_detail_blocks_init_completion(self):
+        """D03-12：macro partial 但既无 errors 也无 warnings（明细缺失）同样计入降级。"""
+        dp = _make_dp()
+        dp.sync_stock_basic = AsyncMock(return_value=5)
+        dp.sync_concepts = AsyncMock(return_value=3)
+        dp.trade_calendar.ensure_calendar_range = AsyncMock(return_value=True)
+        dp.strategies["macro"].run = AsyncMock(return_value=SyncResult(status=SyncStatus.PARTIAL.value))
+        dp.strategies["holder"].run = AsyncMock(return_value=SyncResult())
+        dp.check_data_health = AsyncMock(return_value={"tier": 3})
+        dp.clear_cancel()
+        with (
+            patch("data.data_dictionary.validate_schema_definitions"),
+            patch("data.data_processor.I18n") as mock_i18n,
+            patch("data.data_processor.ConfigHandler") as mock_ch,
+            patch("data.data_processor.get_now", return_value=datetime.datetime(2024, 6, 14)),
+        ):
+            mock_i18n.get.side_effect = lambda k, **kw: k
+            mock_ch.get_init_history_years.return_value = 1
+            assert await dp.initialize_system(quick=True) is None
+
+    @pytest.mark.asyncio
     async def test_reports_progress_messages(self):
         """D7: initialize_system 成功路径经 progress_callback 上报 Message(key)（直透/缺省生成/完成）。"""
         dp = _make_dp()

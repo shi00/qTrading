@@ -1166,11 +1166,39 @@ class DataProcessor(HealthCheckMixin, CalendarMixin):
                 return None
             if self.is_cancelled():
                 return None
-            if macro_res.status == "failed":
+            # D03-12：macro 结果必须参与降级判定——此前仅 warning，macro 失败/partial 仍上报
+            # init_step_complete，等于把「宏观数据缺失」伪装成初始化完成（R21）。语义对齐
+            # holder（D2-03）：权限不足是口径内可见降级（warnings-only partial，sync_status
+            # 已记 skipped_permission），保留告警但不阻断；真实失败/残缺（errors 非空或
+            # partial 无明细）计入 degraded_steps，最终不报完成。
+            if macro_res.status == SyncStatus.FAILED.value:
+                degraded_steps.append("macro")
                 logger.warning(
-                    "[DataProcessor] Init | ⚠️ Macro sync failed: %s",
+                    "[DataProcessor] Init | ⚠️ Macro sync failed: %s; continuing, final status degraded.",
                     macro_res.errors,
                 )
+            elif macro_res.status == SyncStatus.PARTIAL.value:
+                if macro_res.errors:
+                    degraded_steps.append("macro")
+                    logger.warning(
+                        "[DataProcessor] Init | ⚠️ Macro sync not fully ready (status=%s, errors=%s); "
+                        "continuing, final status degraded.",
+                        macro_res.status,
+                        macro_res.errors,
+                    )
+                elif macro_res.warnings:
+                    logger.warning(
+                        "[DataProcessor] Init | ⚠️ Macro sync tables skipped due to Tushare permission (%s); "
+                        "keeping the degradation visible without failing init.",
+                        "; ".join(macro_res.warnings),
+                    )
+                else:
+                    degraded_steps.append("macro")
+                    logger.warning(
+                        "[DataProcessor] Init | ⚠️ Macro sync not fully ready (status=%s); "
+                        "continuing, final status degraded.",
+                        macro_res.status,
+                    )
 
             report_step(5, 1, 3, Message("init_sync_holders"))
 

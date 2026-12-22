@@ -1,0 +1,63 @@
+"""R003-D03-12：股本/成交量列的数值精度守卫。
+
+Tushare ``daily_basic`` / ``index_dailybasic`` 的股本列（万股/股）与
+``block_trade.vol``（万股）都是浮点，落库列若为 ``bigint`` 会截断小数
+（0.85 万股 → 0）。本模块守护 ORM 列类型与迁移链，避免回退到整数列。
+"""
+
+import decimal
+from pathlib import Path
+
+import pytest
+import sqlalchemy as sa
+from alembic.config import Config
+from alembic.script import ScriptDirectory
+from sqlalchemy.dialects import postgresql
+
+from data.persistence.models import BlockTrade, DailyIndicators, IndexDailyBasic
+
+pytestmark = pytest.mark.unit
+
+_PRECISION_COLUMNS = (
+    (DailyIndicators, "total_share"),
+    (DailyIndicators, "float_share"),
+    (DailyIndicators, "free_share"),
+    (IndexDailyBasic, "total_share"),
+    (IndexDailyBasic, "float_share"),
+    (IndexDailyBasic, "free_share"),
+    (BlockTrade, "vol"),
+)
+
+
+class TestShareColumnPrecision:
+    def test_columns_use_numeric_20_4(self):
+        for model, column_name in _PRECISION_COLUMNS:
+            column = model.__table__.c[column_name]
+            assert isinstance(column.type, sa.Numeric), f"{model.__tablename__}.{column_name} 必须为 Numeric"
+            assert (column.type.precision, column.type.scale) == (20, 4), (
+                f"{model.__tablename__}.{column_name} 精度应为 NUMERIC(20, 4)"
+            )
+            assert column.type.python_type is decimal.Decimal
+
+    def test_float_fraction_survives_binding(self):
+        """0.85 万股这类小数必须原样下发到 numeric 列，不再被整数列取整。"""
+        dialect = postgresql.dialect()
+        for model, column_name in _PRECISION_COLUMNS:
+            column = model.__table__.c[column_name]
+            processor = column.type.bind_processor(dialect)
+            bound = 0.85 if processor is None else processor(0.85)
+            assert float(bound) == pytest.approx(0.85), f"{model.__tablename__}.{column_name} 的绑定值丢失小数部分"
+
+
+class TestPrecisionMigrationWiring:
+    def test_revision_0056_follows_baseline(self):
+        """0056 必须接在冻结基线 0055 之后，且迁移链保持单 head。"""
+        root = Path(__file__).resolve().parents[2]
+        config = Config(str(root / "alembic.ini"))
+        config.set_main_option("script_location", str(root / "alembic"))
+        script = ScriptDirectory.from_config(config)
+
+        revision = script.get_revision("0056")
+        assert revision is not None, "缺少 0056 迁移（股本列精度升级）"
+        assert revision.down_revision == "0055"
+        assert len(script.get_heads()) == 1, "迁移链必须保持单 head"

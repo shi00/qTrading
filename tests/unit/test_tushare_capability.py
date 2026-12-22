@@ -74,6 +74,26 @@ class TestTableToApiMap:
         client, _, _ = tushare_client_mocks
         assert client.TABLE_TO_API_MAP["limit_list"] == "limit_list_d"
 
+    def test_suspend_d_maps_to_suspend_d_api(self, tushare_client_mocks):
+        """D03-12：suspend_d 是受限接口（points_2000），必须登记映射参与权限裁剪。
+
+        未登记时会被当成「基础数据表」无条件纳入有效同步表，低积分账户既不跳过同步
+        也不豁免质量评分，导致评分被持续拉低并重复重拉。
+        """
+        client, _, _ = tushare_client_mocks
+        assert client.TABLE_TO_API_MAP["suspend_d"] == "suspend_d"
+
+    def test_suspend_d_excluded_from_effective_tables_below_tier(self, tushare_client_mocks):
+        """D03-12：points_120 账户的有效同步表必须排除 suspend_d（档位不覆盖）。"""
+        client, _, _ = tushare_client_mocks
+        client._get_tushare_point_tier = lambda: "points_120"
+        all_tables = ["daily_quotes", "suspend_d"]
+
+        assert client.get_effective_synced_tables(all_tables) == ["daily_quotes"]
+
+        client._get_tushare_point_tier = lambda: "points_2000"
+        assert client.get_effective_synced_tables(all_tables) == all_tables
+
     def test_slow_api_overrides_uses_limit_list_d(self, tushare_client_mocks):
         """_SLOW_API_OVERRIDES 的 key 是 API 名，应使用 limit_list_d 而非 limit_list。"""
         client, _, _ = tushare_client_mocks
@@ -325,6 +345,29 @@ class TestProbeApiCapabilities:
                     assert call["period"] == "20241231"
                 if "enddate" in call:
                     assert call["enddate"] == "20241231"
+
+    @pytest.mark.asyncio
+    async def test_index_member_all_probe_uses_l1_code(self, tushare_client_mocks):
+        """D03-12：index_member_all 官方入参为 l1/l2/l3_code（doc_id=335），无 index_code。
+
+        传错入参会触发 client_param_error → 被缓存为永久不可用，把有权限的接口
+        误标为无权限（并落库成跨重启存活的负缓存）。
+        """
+        client, _, _ = tushare_client_mocks
+        captured: dict[str, dict] = {}
+
+        async def mock_probe_call(api_name, func, **params):
+            captured[api_name] = params
+
+        with (
+            patch.object(client, "_handle_probe_call", new_callable=AsyncMock, side_effect=mock_probe_call),
+            patch.object(client, "persist_capabilities_to_app_state", new_callable=AsyncMock),
+        ):
+            await client.probe_api_capabilities()
+
+        assert "index_member_all" in captured, "index_member_all 应参与 probe（points_5000 档位覆盖）"
+        assert captured["index_member_all"] == {"l1_code": "801010.SI"}
+        assert "index_code" not in captured["index_member_all"]
 
 
 class TestCheckDependenciesWithRequiredApis:
