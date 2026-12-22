@@ -200,6 +200,7 @@ python scripts/check_rust_coverage_ratchet.py --check --lcov lcov-artifact/lcov.
 | `scripts/check_theme_contrast.py` | WCAG 2.1 §1.4.3 对比度门禁 | pre-commit `theme-contrast-check` | 阻断 |
 | `scripts/run_pyright_changed.py` | staged `.py` 跑 pyright（error 阻断） | pre-commit `pyright-changed` | 阻断 |
 | `scripts/verify_versions.py` | 项目版本一致性校验（`--release-tag <tag>` 为发行流水线的 stdlib tag 数值门：严格 `vX.Y.Z` 且去 `v` 后等于产品正本） | pre-commit `verify-versions` + CI | 阻断 |
+| `scripts/check_env_pins.py` | 本机已安装依赖与 `pyproject.toml` `==` 精确锁定的漂移检查（`importlib.metadata` 只读比对，pin 解析/报告为唯一实现；被 `verify_versions.py --check-installed` 与 `tests/conftest.py` 的 pytest 会话前置共用，把版本落后的 ImportError/TypeError 收敛成一条诊断） | pytest 会话前置（`pytest_sessionstart`）/ `verify_versions.py --check-installed` | 阻断（仅本地环境；CI 从 `requirements*.txt` 全新安装天然通过） |
 | `scripts/run_pip_audit.py` | 依赖安全审计（pip-audit + allowlist） | CI Security Audit | 阻断 |
 | `scripts/scan_weak_assertions.py` | CI 弱断言全量扫描（Counter 配额 + fail-closed）；`--guard --base <path> --baseline-ref <rev> [--main-tip]` 跨版本只减不增（不扫描），`--shrink-baseline --snapshot ... --expected-tree-sha` 按快照单调 min 收缩（新鲜度只看源码树 + pyproject 指纹；`--expected-sha` 仅作 `baseline_commit` 审计锚，不参与跳过判定），仅在实质变化（收缩/改名迁键）时推进 `baseline_commit`（零变化不写盘，避免写回自激 PR），`--dump-snapshot` 产出静态快照；`-M50%` 改名继承（本地比较到 index，CI 用可信基准） | CI weak assertions step / `coverage-ratchet-guard` / `coverage-ratchet-update` | 阻断 |
 | `scripts/check_diff_coverage.py` | PR 变更行覆盖率（R19 diff-coverage；源码范围读 `[tool.coverage.run].source`，分支维度默认 advisory） | CI `check_diff_coverage`（仅 PR / merge_group；strict 80%） | 阻断 |

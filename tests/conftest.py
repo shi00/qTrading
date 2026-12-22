@@ -11,6 +11,7 @@ import tempfile
 import typing
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 from urllib.parse import quote_plus
 from unittest.mock import MagicMock
 
@@ -95,6 +96,40 @@ def singleton_state(cls: type, extra_attrs: list[str] | None = None) -> Iterator
 
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
+
+PROJECT_ROOT_PATH = Path(PROJECT_ROOT)
+SCRIPTS_DIR = str(PROJECT_ROOT_PATH / "scripts")
+
+# env-pin-guard：本机已安装依赖落后/偏离 pyproject.toml `==` 精确锁定时，现场症状是一批
+# 晦涩的 ImportError / TypeError（新 API 符号在旧版本里不存在），不是一条版本错误。
+# 该检查由 scripts/check_env_pins.py 单一实现（与 `verify_versions.py --check-installed`
+# 共用），会话开始即执行；纯文档/部分安装环境可用 QT_SKIP_ENV_PIN_CHECK=1 跳过。
+ENV_PIN_SKIP_ENV = "QT_SKIP_ENV_PIN_CHECK"
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """会话开始即校验本机已安装版本与 pyproject.toml `==` 锁定一致（env-pin-guard）。
+
+    选择 hook 而不是 session 级 autouse fixture：fixture 失败会把整个会话膨胀成每个用例
+    一条 error，而这里只需要一条结构化差异 + 退出码 1（`pytest.exit` 直写 stderr）。
+    xdist 下只在 controller 执行一次（worker 各自 sessionstart 会重复执行且无法给出单条
+    诊断）；匹配环境下只是若干次 importlib.metadata 读取，耗时 ≪ 1s。
+    """
+    if getattr(session.config, "workerinput", None) is not None:
+        return
+    if os.environ.get(ENV_PIN_SKIP_ENV) == "1":
+        return
+    pyproject = PROJECT_ROOT_PATH / "pyproject.toml"
+    if not pyproject.is_file():
+        # 非仓库工作区（无 pyproject.toml）：无锁定可核对，不虚构结论
+        return
+    if SCRIPTS_DIR not in sys.path:
+        sys.path.append(SCRIPTS_DIR)
+    import check_env_pins
+
+    mismatches = check_env_pins.collect_env_pin_mismatches(pyproject)
+    if mismatches:
+        pytest.exit(check_env_pins.format_env_pin_report(mismatches), returncode=1)
 
 
 _MOCK_KEYRING = None
