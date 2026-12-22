@@ -16,12 +16,14 @@
 # typing.cast 噪音，替身类的行为由测试用例本身验证。
 
 import asyncio
+import time
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import flet as ft
 import pytest
 
+from app import window_lifecycle
 from app.window_lifecycle import (
     WindowDialogManager,
     build_locale_configuration,
@@ -42,6 +44,16 @@ def _make_page() -> ft.Page:
     with ft.Page. Centralize the cast here to avoid per-call type: ignore.
     """
     return cast(ft.Page, _DummyPage())
+
+
+async def _wait_until(predicate: Any, timeout: float = 2.0) -> None:
+    """轮询 predicate 直至为真；超时即断言失败（避免测试无限等待）。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not predicate():
+        if loop.time() >= deadline:
+            raise AssertionError("condition not met within timeout")
+        await asyncio.sleep(0.005)
 
 
 class _DummyWindow:
@@ -132,6 +144,34 @@ class _FakeCoordinator:
 
     def force_exit(self, code: int) -> None:
         self.force_exit_codes.append(code)
+
+
+class _HangingDestroyWindow(_DummyWindow):
+    """destroy() 永不返回的 window 替身（模拟 Flet session 已断开时的挂起）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.destroy_cancelled = False
+
+    async def destroy(self) -> None:
+        self.destroy_calls += 1
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.destroy_cancelled = True
+            raise
+
+
+class _OrderRecordingCoordinator(_FakeCoordinator):
+    """把 force_exit 追加到共享顺序列表，用于断言「先 flush 日志、后强退」。"""
+
+    def __init__(self, order: list[str], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._order = order
+
+    def force_exit(self, code: int) -> None:
+        self._order.append("force_exit")
+        super().force_exit(code)
 
 
 # ============================================================================
@@ -431,9 +471,14 @@ class TestPerformWindowShutdown:
 
     @pytest.mark.asyncio
     async def test_cleanup_failure_force_exits_and_returns_false(self) -> None:
+        """D01-04：失败路径不得 await sleep，改为同步 flush 日志后立即强退。"""
         page = _make_page()
-        coordinator = _FakeCoordinator(cleanup_ok=False)
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        order: list[str] = []
+        coordinator = _OrderRecordingCoordinator(order, cleanup_ok=False)
+        with (
+            patch("app.window_lifecycle.flush_log_handlers", side_effect=lambda: order.append("flush")),
+            patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
             result = await perform_window_shutdown(
                 coordinator,
                 page,
@@ -442,6 +487,8 @@ class TestPerformWindowShutdown:
         assert result is False
         assert coordinator.cancel_watchdog_calls == 0
         assert coordinator.force_exit_codes == [1]
+        assert order == ["flush", "force_exit"]
+        mock_sleep.assert_not_called()
         # cleanup 失败：进度对话框不关闭（进程即将被 force_exit 强制退出）
         assert len(page.dialog_stack) == 1
 
@@ -450,35 +497,42 @@ class TestPerformWindowShutdown:
         """do_cleanup 抛 CancelledError：force_exit(1) + re-raise（R2 合规，P1-1 修复）."""
         page = _make_page()
         coordinator = _FakeCoordinator(cleanup_exc=asyncio.CancelledError())
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        with patch("app.window_lifecycle.flush_log_handlers") as mock_flush:
             with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 红线契约仅验证 CancelledError 类型传播即可，无有意义 message 可 match；块外 force_exit_codes/dialog_stack 已强断言
                 await perform_window_shutdown(
                     coordinator,
                     page,
                     is_web_mode_fn=lambda: False,
                 )
+        mock_flush.assert_called_once_with()
         assert coordinator.force_exit_codes == [1]
         # 对话框不关闭（进程即将被 force_exit 强制退出）
         assert len(page.dialog_stack) == 1
 
     @pytest.mark.asyncio
     async def test_cleanup_exception_force_exits_and_returns_false(self) -> None:
-        """do_cleanup 抛其他 Exception：force_exit(1) + return False（P1-1 修复）.
+        """do_cleanup 抛其他 Exception：flush 日志后立即 force_exit(1) + return False（P1-1 修复）.
 
         注：真实 ShutdownCoordinator.do_cleanup 内部 except Exception 返回 False，
         不会向调用方传播普通 Exception（仅 CancelledError 会 re-raise）。
         本测试验证 perform_window_shutdown 的防御性 except 分支，生产中不可能触发。
         """
         page = _make_page()
-        coordinator = _FakeCoordinator(cleanup_exc=RuntimeError("cleanup boom"))
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        order: list[str] = []
+        coordinator = _OrderRecordingCoordinator(order, cleanup_exc=RuntimeError("cleanup boom"))
+        with (
+            patch("app.window_lifecycle.flush_log_handlers", side_effect=lambda: order.append("flush")),
+            patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
             result = await perform_window_shutdown(
                 coordinator,
                 page,
                 is_web_mode_fn=lambda: False,
             )
         assert result is False
+        assert order == ["flush", "force_exit"]
         assert coordinator.force_exit_codes == [1]
+        mock_sleep.assert_not_called()
         # 对话框不关闭（进程即将被 force_exit 强制退出）
         assert len(page.dialog_stack) == 1
 
@@ -652,7 +706,7 @@ class TestPerformWindowShutdownStep8FailureIntegration:
         with (
             patch.object(EmbeddedPostgresService, "get_instance", classmethod(lambda cls: mock_service)),
             patch("utils.shutdown.mark_graceful_shutdown_completed", new_callable=MagicMock) as mock_mark,
-            patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock),
+            patch("app.window_lifecycle.flush_log_handlers") as mock_flush,
         ):
             result = await perform_window_shutdown(
                 coordinator,
@@ -663,6 +717,8 @@ class TestPerformWindowShutdownStep8FailureIntegration:
         assert result is False
         assert coordinator.cleanup_success is False
         assert exit_codes == [1]
+        # D01-04：失败路径先同步 flush 日志再强退（不再 await sleep 留出被取消窗口）
+        mock_flush.assert_called_once_with()
         mock_mark.assert_not_called()
         # 失败路径对话框不关闭（进程即将被 force_exit 强制退出）
         assert len(page.dialog_stack) == 1
@@ -795,7 +851,7 @@ class TestPerformUpgradeExit:
     async def test_cleanup_failure_logs_error(self, caplog: pytest.LogCaptureFixture) -> None:
         page = _make_page()
         coordinator = _FakeCoordinator(cleanup_ok=False)
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        with patch("app.window_lifecycle.flush_log_handlers"):
             await perform_upgrade_exit(
                 coordinator,
                 page,
@@ -831,16 +887,89 @@ class TestPerformUpgradeExit:
         """
         page = _make_page()
         coordinator = _FakeCoordinator(cleanup_exc=asyncio.CancelledError())
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        with patch("app.window_lifecycle.flush_log_handlers") as mock_flush:
             with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 红线契约仅验证 CancelledError 类型传播即可，无有意义 message 可 match；块外 force_exit_codes 已强断言
                 await perform_upgrade_exit(
                     coordinator,
                     page,
                     is_web_mode_fn=lambda: False,
                 )
+        # D01-04：强退由 try/finally 保证（finally 内为同步 flush + 幂等 force_exit）
+        mock_flush.assert_called_once_with()
         assert coordinator.force_exit_codes == [1]
         # window destroy 不应被调用（CancelledError 在 do_cleanup 后立即 raise）
         assert page.window.destroy_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_unexpected_cleanup_exception_still_force_exits(self) -> None:
+        """D01-04：do_cleanup 抛非 CancelledError 异常时也必须强退（原实现会跳过 force_exit 挂死）。"""
+        page = _make_page()
+        coordinator = _FakeCoordinator(cleanup_exc=RuntimeError("cleanup boom"))
+        with patch("app.window_lifecycle.flush_log_handlers") as mock_flush:
+            with pytest.raises(RuntimeError):  # noqa: weak-assertion 验证异常透传而非内容；块外 flush/force_exit/destroy 次数已强断言
+                await perform_upgrade_exit(
+                    coordinator,
+                    page,
+                    is_web_mode_fn=lambda: False,
+                )
+        mock_flush.assert_called_once_with()
+        assert coordinator.force_exit_codes == [1]
+        assert page.window.destroy_calls == 0
+
+    @pytest.mark.asyncio
+    async def test_success_path_flushes_logs_before_force_exit(self) -> None:
+        """D01-04：升级退出成功路径同样先同步 flush 日志，再强退。"""
+        page = _make_page()
+        order: list[str] = []
+        coordinator = _OrderRecordingCoordinator(order, cleanup_ok=True)
+        with patch("app.window_lifecycle.flush_log_handlers", side_effect=lambda: order.append("flush")):
+            await perform_upgrade_exit(
+                coordinator,
+                page,
+                is_web_mode_fn=lambda: False,
+            )
+        assert order == ["flush", "force_exit"]
+        assert coordinator.force_exit_codes == [1]
+
+    @pytest.mark.asyncio
+    async def test_destroy_timeout_still_force_exits(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """D01-04：window.destroy() 挂起时由 wait_for 限时放弃，仍须强退（不留僵尸进程）。"""
+        monkeypatch.setattr(window_lifecycle, "_WINDOW_DESTROY_TIMEOUT_S", 0.05)
+        page = _make_page()
+        window = _HangingDestroyWindow()
+        page.window = window
+        coordinator = _FakeCoordinator(cleanup_ok=True)
+        with patch("app.window_lifecycle.flush_log_handlers") as mock_flush:
+            started = time.monotonic()
+            await perform_upgrade_exit(
+                coordinator,
+                page,
+                is_web_mode_fn=lambda: False,
+            )
+            elapsed = time.monotonic() - started
+        assert elapsed < 1.0  # 未无界等待挂起的 destroy
+        assert window.destroy_cancelled is True
+        mock_flush.assert_called_once_with()
+        assert coordinator.force_exit_codes == [1]
+
+    @pytest.mark.asyncio
+    async def test_cancelled_during_destroy_still_force_exits_and_reraises(self) -> None:
+        """D01-04：destroy 阶段被取消同样经 finally 强退，并保持 CancelledError 上抛（R2）。"""
+        page = _make_page()
+        window = _HangingDestroyWindow()
+        page.window = window
+        coordinator = _FakeCoordinator(cleanup_ok=True)
+        with patch("app.window_lifecycle.flush_log_handlers"):
+            task = asyncio.create_task(perform_upgrade_exit(coordinator, page, is_web_mode_fn=lambda: False))
+            try:
+                await _wait_until(lambda: window.destroy_calls > 0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 红线契约仅验证 CancelledError 类型传播即可；块外 force_exit_codes 已强断言
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+        assert coordinator.force_exit_codes == [1]
 
     @pytest.mark.asyncio
     async def test_close_gate_not_ready_blocks_upgrade_exit(self) -> None:
@@ -914,7 +1043,7 @@ class TestHandleDisconnect:
     async def test_cleanup_done_with_failed_cleanup_still_force_exits(self) -> None:
         """cleanup_done=True 且 cleanup_ok=False：仍须 force_exit(1)（旧短路契约已废止）."""
         coordinator = _FakeCoordinator(cleanup_ok=False, cleanup_done=True)
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        with patch("app.window_lifecycle.flush_log_handlers"):
             await handle_disconnect(coordinator)
         assert coordinator.start_watchdog_calls == 1
         # Phase 2 Step 8 调整：watchdog 70s + do_cleanup 60s
@@ -942,12 +1071,18 @@ class TestHandleDisconnect:
 
     @pytest.mark.asyncio
     async def test_cleanup_failure_force_exits(self) -> None:
-        """cleanup_ok=False：log error 并 force_exit(1)."""
-        coordinator = _FakeCoordinator(cleanup_ok=False, cleanup_done=False)
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        """cleanup_ok=False：flush 日志后立即 force_exit(1)，不 await sleep."""
+        order: list[str] = []
+        coordinator = _OrderRecordingCoordinator(order, cleanup_ok=False, cleanup_done=False)
+        with (
+            patch("app.window_lifecycle.flush_log_handlers", side_effect=lambda: order.append("flush")),
+            patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
+        ):
             await handle_disconnect(coordinator)
         assert coordinator.cancel_watchdog_calls == 0
+        assert order == ["flush", "force_exit"]
         assert coordinator.force_exit_codes == [1]
+        mock_sleep.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_start_watchdog_uses_70_second_timeout(self) -> None:
@@ -965,9 +1100,10 @@ class TestHandleDisconnect:
         未处理 CancelledError 会导致 force_exit 被跳过，进程悬挂。
         """
         coordinator = _FakeCoordinator(cleanup_exc=asyncio.CancelledError())
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        with patch("app.window_lifecycle.flush_log_handlers") as mock_flush:
             with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 红线契约仅验证 CancelledError 类型传播即可，无有意义 message 可 match；块外 force_exit_codes 已强断言
                 await handle_disconnect(coordinator)
+        mock_flush.assert_called_once_with()
         assert coordinator.force_exit_codes == [1]
         # cancel_watchdog 不应被调用（CancelledError 在 do_cleanup 后立即 raise）
         assert coordinator.cancel_watchdog_calls == 0
@@ -997,7 +1133,7 @@ class TestHandleDisconnectRealCoordinator:
         coordinator = ShutdownCoordinator(service_stop_delay=0, force_exit_callback=exit_codes.append)
         _install_cleanup_step_stubs(coordinator, executed=executed, failing="_step1_stop_services")
 
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        with patch("app.window_lifecycle.flush_log_handlers"):
             await handle_disconnect(coordinator)
 
         assert coordinator.cleanup_done is True
@@ -1007,8 +1143,9 @@ class TestHandleDisconnectRealCoordinator:
         assert executed[-1] == "_step8_stop_embedded_postgres"
         assert "_step6_shutdown_thread_pools" in executed
         assert len(executed) == len(_CLEANUP_STEP_METHODS)
-        # watchdog 已由 _execute_cleanup 撤销，force_exit 是唯一退出路径
-        assert coordinator.watchdog_started is False
+        # D01-04：失败路径不撤销 watchdog（保留强退兜底），此处测试收尾手动撤销
+        assert coordinator.watchdog_started is True
+        coordinator.cancel_watchdog()
 
     @pytest.mark.asyncio
     async def test_total_timeout_forces_exit(self) -> None:
@@ -1024,14 +1161,16 @@ class TestHandleDisconnectRealCoordinator:
 
         with (
             patch("utils.shutdown.asyncio.wait_for", new=AsyncMock(side_effect=_raise_timeout)),
-            patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock),
+            patch("app.window_lifecycle.flush_log_handlers"),
         ):
             await handle_disconnect(coordinator)
 
         assert coordinator.cleanup_done is True
         assert coordinator.cleanup_success is False
         assert exit_codes == [1]
-        assert coordinator.watchdog_started is False
+        # D01-04：总超时路径同样保留 watchdog 作为兜底，测试收尾手动撤销
+        assert coordinator.watchdog_started is True
+        coordinator.cancel_watchdog()
 
     @pytest.mark.asyncio
     async def test_success_path_cancels_watchdog_without_exit(self) -> None:
@@ -1058,7 +1197,7 @@ class TestHandleDisconnectRealCoordinator:
         coordinator = ShutdownCoordinator(service_stop_delay=0, force_exit_callback=exit_codes.append)
         _install_cleanup_step_stubs(coordinator, executed=executed, failing="_step1_stop_services")
 
-        with patch("app.window_lifecycle.asyncio.sleep", new_callable=AsyncMock):
+        with patch("app.window_lifecycle.flush_log_handlers"):
             results = await asyncio.gather(
                 perform_window_shutdown(coordinator, page, is_web_mode_fn=lambda: False),
                 handle_disconnect(coordinator),
@@ -1068,3 +1207,5 @@ class TestHandleDisconnectRealCoordinator:
         assert coordinator.cleanup_success is False
         assert exit_codes == [1]
         assert len(executed) == len(_CLEANUP_STEP_METHODS)
+        # D01-04：失败路径保留 watchdog 作为兜底，测试收尾手动撤销
+        coordinator.cancel_watchdog()
