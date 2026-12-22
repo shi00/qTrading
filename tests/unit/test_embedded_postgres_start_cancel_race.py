@@ -18,6 +18,7 @@ import asyncio
 import json
 import os
 import stat
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -25,7 +26,7 @@ from pathlib import Path
 import pytest
 
 from data.persistence.embedded_postgres import service as svc_module
-from data.persistence.embedded_postgres.service import EmbeddedPostgresService
+from data.persistence.embedded_postgres.service import EmbeddedPostgresService, EmbeddedPostgresStartError
 
 _MOCK_SIDECAR = """import argparse, json, os, sys
 
@@ -80,7 +81,8 @@ def race_paths(tmp_path: Path) -> dict[str, Path]:
     }
 
 
-def _make_service(paths: dict[str, Path], mode: str) -> EmbeddedPostgresService:
+def _mock_binary(paths: dict[str, Path], mode: str) -> Path:
+    """写 mock sidecar 脚本 + 平台包装器，返回可执行路径。"""
     mock_py = paths["tmp_path"] / f"mock_sidecar_{mode}.py"
     mock_py.write_text(_MOCK_SIDECAR.format(mode=mode), encoding="utf-8")
     if os.name == "nt":
@@ -90,14 +92,42 @@ def _make_service(paths: dict[str, Path], mode: str) -> EmbeddedPostgresService:
         binary = paths["tmp_path"] / f"sidecar_{mode}.sh"
         binary.write_text(f'#!/bin/sh\nexec python3 -I "{mock_py}" "$@"\n', encoding="utf-8")
         binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+    return binary
+
+
+def _make_service(paths: dict[str, Path], mode: str) -> EmbeddedPostgresService:
     return EmbeddedPostgresService(
-        sidecar_binary=binary,
+        sidecar_binary=_mock_binary(paths, mode),
         data_dir=paths["data_dir"],
         install_dir=paths["install_dir"],
         log_dir=paths["log_dir"],
         start_timeout=5.0,
         stop_timeout=5.0,
     )
+
+
+def _raw_sidecar_process(binary: Path, paths: dict[str, Path]) -> subprocess.Popen[str]:
+    """直接拉起 mock sidecar（不进入服务状态），用于构造「非实例所有」的进程句柄。"""
+    return subprocess.Popen(
+        [str(binary), "run", "--data-dir", str(paths["data_dir"])],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+
+
+def _terminate_raw_process(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    if proc.stdin is not None:
+        proc.stdin.close()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 
 async def _wait_thread_event(event: threading.Event, *, description: str, timeout: float = 10.0) -> None:
@@ -313,5 +343,120 @@ async def test_cancel_second_start_keeps_existing_process(race_paths, monkeypatc
         assert service._process is not None and service._process.poll() is None
         assert service._connection_info is not None
     finally:
+        await service.stop()
+        EmbeddedPostgresService._reset_singleton()
+
+
+# =============================================================================
+# D02-08：start 失败后的归属校验清理（不得误杀非本次 attempt 拥有的进程）
+# =============================================================================
+@pytest.mark.asyncio(loop_scope="function")
+async def test_cleanup_attempt_process_reclaims_owned_process(race_paths) -> None:
+    """归属匹配：实例进程即本次尝试进程 → 照常回收并清空实例状态。"""
+    service = _make_service(race_paths, "ready")
+    try:
+        await service.start()
+        proc = service._process
+        assert proc is not None and proc.poll() is None
+        attempt = svc_module._StartAttempt()
+        attempt.publish_process(proc)
+        cleaned = await asyncio.get_running_loop().run_in_executor(None, service._cleanup_attempt_process, attempt)
+        assert cleaned is True
+        assert proc.poll() is not None
+        assert service._process is None
+        assert service._connection_info is None
+        assert attempt.owned_process is None
+        await _assert_no_reader_threads()
+    finally:
+        EmbeddedPostgresService._reset_singleton()
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_cleanup_attempt_process_keeps_process_of_other_attempt(race_paths) -> None:
+    """归属不匹配：实例已被后续 start 接管 → 不触碰任何进程与实例字段。"""
+    service = _make_service(race_paths, "ready")
+    other_binary = _mock_binary(race_paths, "never_ready")
+    raw: subprocess.Popen[str] | None = None
+    try:
+        await service.start()
+        live = service._process
+        assert live is not None and live.poll() is None
+        raw = _raw_sidecar_process(other_binary, race_paths)
+        attempt = svc_module._StartAttempt()
+        attempt.publish_process(raw)
+        cleaned = await asyncio.get_running_loop().run_in_executor(None, service._cleanup_attempt_process, attempt)
+        assert cleaned is False
+        # 实例的健康 sidecar 未被误杀，连接信息保留
+        assert service._process is live
+        assert live.poll() is None
+        assert service._connection_info is not None
+        # 非实例所有的进程也不被触碰，仅丢弃本 attempt 的句柄引用
+        assert raw.poll() is None
+        assert attempt.owned_process is None
+    finally:
+        _terminate_raw_process(raw)
+        await service.stop()
+        EmbeddedPostgresService._reset_singleton()
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_cleanup_attempt_without_owned_process_keeps_instance(race_paths) -> None:
+    """本次尝试未 Popen（句柄为空）：实例进程不得被清理。"""
+    service = _make_service(race_paths, "ready")
+    try:
+        await service.start()
+        live = service._process
+        assert live is not None and live.poll() is None
+        attempt = svc_module._StartAttempt()
+        cleaned = await asyncio.get_running_loop().run_in_executor(None, service._cleanup_attempt_process, attempt)
+        assert cleaned is False
+        assert service._process is live
+        assert live.poll() is None
+        assert service._connection_info is not None
+    finally:
+        await service.stop()
+        EmbeddedPostgresService._reset_singleton()
+
+
+@pytest.mark.asyncio(loop_scope="function")
+async def test_failed_start_does_not_kill_process_started_meanwhile(race_paths, monkeypatch) -> None:
+    """并发交错：A 的 start 失败后、其清理未执行前 B 已启动健康 sidecar。
+
+    D02-08 回归：旧实现（``except BaseException`` 无条件调实例级
+    ``_cleanup_failed_start``）会在此窗口误杀 B 的进程并清空 ``_connection_info``。
+    """
+    service = _make_service(race_paths, "never_ready")
+    ready_binary = _mock_binary(race_paths, "ready")
+    service._start_timeout = 1.0
+    cleanup_entered = threading.Event()
+    release = threading.Event()
+    original_cleanup = service._cleanup_attempt_process
+
+    def gated_cleanup(attempt: svc_module._StartAttempt) -> bool:
+        cleanup_entered.set()
+        assert release.wait(15), "test did not release failed-start cleanup"
+        return original_cleanup(attempt)
+
+    monkeypatch.setattr(service, "_cleanup_attempt_process", gated_cleanup)
+    try:
+        task_a = asyncio.create_task(service.start())
+        await _wait_thread_event(cleanup_entered, description="attempt A cleanup entered")
+        # A 已失败并清空了自己的实例状态；此刻 B 用 ready 版 sidecar 成功启动
+        service._sidecar_binary = ready_binary
+        service._start_timeout = 5.0
+        info_b = await service.start()
+        proc_b = service._process
+        assert proc_b is not None and proc_b.poll() is None
+        release.set()
+        with pytest.raises(EmbeddedPostgresStartError) as exc_info:
+            await task_a
+        assert "before ready line" in str(exc_info.value)
+        # A 的收尾不得动 B 的进程与连接信息
+        assert service._process is proc_b
+        assert proc_b.poll() is None
+        assert service._connection_info is not None
+        assert service._connection_info.url == info_b.url
+    finally:
+        release.set()
         await service.stop()
         EmbeddedPostgresService._reset_singleton()

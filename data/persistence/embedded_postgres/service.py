@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import os
@@ -29,11 +30,12 @@ import sys
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from data.persistence.db_config_service import DatabaseConfigService
 from data.persistence.embedded_postgres.protocol import ConnectionInfo
@@ -107,6 +109,11 @@ _START_CANCEL_ABANDON_GRACE_S = 1.0
 # F5（检视 06）：Windows 内侧车以 DPAPI 加密 password 文件。该 ASCII 前缀标记加密格式。
 # 无前缀的文件按明文读（Unix，或 Windows 升级前的旧文件）。
 _EMBEDDED_PW_DPAPI_PREFIX = "PGPW2:"
+
+# D02-08：CryptUnprotectData 的 ``dwFlags``。0 表示允许 DPAPI 在需要时弹 UI（后台线程 /
+# 无交互会话下会失败或挂起）；必须与 sidecar 加密侧（Rust：CryptProtectData +
+# CRYPTPROTECT_UI_FORBIDDEN）一致地置位。
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
 
 # UIR-F15-005：``<binary>.sha256`` 旁文件内容为 sha256sum 标准格式 ``<hex>  <filename>``，
 # hex 段按 64 位小写十六进制校验。
@@ -235,32 +242,99 @@ def _open_rotating_sink(path: Path, *, label: str, svc_logger: logging.Logger) -
         return None
 
 
-def _unprotect_win32_blob(blob: bytes) -> bytes:  # pragma: no cover -- win-only
-    """F5（检视 06）：Windows DPAPI 解密（CryptUnprotectData，绑定当前用户+机器）。
+class _DataBlob(ctypes.Structure):
+    """Win32 ``DATA_BLOB``：crypt32 DPAPI 的输入/输出缓冲（字节数 + 数据指针）。"""
 
-    ``ctypes.windll`` 仅 Windows 可用，Linux CI 无法执行真实体，故整函数经
-    ``# pragma: no cover`` 排除；对应分支由测试 mock 该函数覆盖。
-    与 sidecar（Rust, CryptProtectData + CRYPTPROTECT_UI_FORBIDDEN, 无 entropy）互通。
-    输出 blob 由系统 LocalAlloc 分配，须经 kernel32.LocalFree 释放。
+    _fields_ = [
+        ("cbData", ctypes.c_uint32),
+        ("pbData", ctypes.POINTER(ctypes.c_char)),
+    ]
+
+
+def _load_dpapi_apis() -> tuple[Any, Any]:  # pragma: no cover -- win-only
+    """加载 crypt32/kernel32 并显式声明函数签名（D02-08）。
+
+    ``use_last_error=True`` 让 ctypes 在每次调用后把 Win32 错误码存入线程本地存储，
+    ``ctypes.get_last_error()`` 才读得到真实值；默认 ``ctypes.windll`` 不保存，失败时
+    读到的恒为 0，真实错误码全丢。``argtypes``/``restype`` 显式声明避免指针被按默认
+    ``int`` 截断。
+
+    本函数与 :func:`_unprotect_win32_blob` 沿用既有 win-only ``# pragma: no cover``
+    策略（``ctypes.WinDLL`` 在非 Windows 平台不存在，Linux CI 无法执行真实调用）；
+    ``dwFlags`` / 错误码 / 释放逻辑已下沉到 :func:`_decrypt_dpapi_blob`，由注入假 API
+    的跨平台单测覆盖。
     """
-    import ctypes
-    from ctypes import wintypes
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)  # type: ignore[attr-defined]  # Windows-only：ctypes.WinDLL 在 Linux 平台不存在
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]  # Windows-only：ctypes.WinDLL 在 Linux 平台不存在
+    crypt32.CryptUnprotectData.argtypes = [
+        ctypes.POINTER(_DataBlob),  # pDataIn
+        ctypes.POINTER(ctypes.c_wchar_p),  # ppszDataDescr（可 NULL）
+        ctypes.POINTER(_DataBlob),  # pOptionalEntropy（可 NULL）
+        ctypes.c_void_p,  # pvReserved
+        ctypes.c_void_p,  # pPromptStruct（可 NULL）
+        ctypes.c_uint32,  # dwFlags
+        ctypes.POINTER(_DataBlob),  # pDataOut
+    ]
+    crypt32.CryptUnprotectData.restype = ctypes.c_int
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+    return crypt32, kernel32
 
-    class DATA_BLOB(ctypes.Structure):
-        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
-    in_blob = DATA_BLOB()
-    in_blob.cbData = wintypes.DWORD(len(blob))
-    in_blob.pbData = ctypes.cast(ctypes.create_string_buffer(blob), ctypes.POINTER(ctypes.c_char))
-    out_blob = DATA_BLOB()
-    crypt32 = ctypes.windll.crypt32  # type: ignore[reportAttributeAccessIssue]  # Windows-only：ctypes.windll 在 Linux 平台不存在
-    ok = crypt32.CryptUnprotectData(ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob))
+def _decrypt_dpapi_blob(
+    blob: bytes,
+    *,
+    crypt32: Any,
+    kernel32: Any,
+    last_error: Callable[[], int],
+) -> bytes:
+    """用注入的 crypt32/kernel32 API 解密 DPAPI blob（D02-08 可测 seam）。
+
+    ``last_error`` 由平台层传入 ``ctypes.get_last_error``（依赖 ``use_last_error=True``
+    保存的真实 Win32 错误码）；单测注入假 API 即可在非 Windows 平台验证 ``dwFlags``、
+    错误码传播与 ``LocalFree`` 释放路径。
+    """
+    buffer = ctypes.create_string_buffer(blob, max(1, len(blob)))
+    in_blob = _DataBlob(cbData=len(blob), pbData=ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char)))
+    in_ptr = ctypes.pointer(in_blob)
+    out_blob = _DataBlob()
+    out_ptr = ctypes.pointer(out_blob)
+    ok = crypt32.CryptUnprotectData(
+        in_ptr,
+        None,
+        None,
+        None,
+        None,
+        _CRYPTPROTECT_UI_FORBIDDEN,
+        out_ptr,
+    )
     if not ok:
-        raise OSError(ctypes.get_last_error() or "CryptUnprotectData failed")  # type: ignore[reportAttributeAccessIssue]  # Windows-only：ctypes.get_last_error 在 Linux 平台不存在
+        # D02-08：失败必须带 DPAPI 真实 Win32 错误码，否则无法区分「非当前用户加密 /
+        # 密文损坏 / 机器变更」；错误消息只含错误码数字，不含密文或明文（R9）。
+        code = int(last_error() or 0)
+        raise OSError(code, f"CryptUnprotectData failed with Win32 error {code}")
     try:
         return ctypes.string_at(out_blob.pbData, out_blob.cbData)
     finally:
-        ctypes.windll.kernel32.LocalFree(out_blob.pbData)  # type: ignore[reportAttributeAccessIssue]  # Windows-only：ctypes.windll 在 Linux 平台不存在
+        # 输出 blob 由系统 LocalAlloc 分配，必须经 LocalFree 释放，成功路径不得漏释放。
+        kernel32.LocalFree(out_blob.pbData)
+
+
+def _unprotect_win32_blob(blob: bytes) -> bytes:  # pragma: no cover -- win-only
+    """F5（检视 06）/D02-08：Windows DPAPI 解密（CryptUnprotectData，绑定当前用户+机器）。
+
+    ``ctypes.WinDLL`` / ``ctypes.get_last_error`` 仅 Windows 可用，Linux CI 无法执行
+    真实体，故本包装与 :func:`_load_dpapi_apis` 经 ``# pragma: no cover`` 排除；
+    对应分支由测试注入假 API 覆盖 :func:`_decrypt_dpapi_blob`。
+    与 sidecar（Rust，CryptProtectData + CRYPTPROTECT_UI_FORBIDDEN，无 entropy）互通。
+    """
+    crypt32, kernel32 = _load_dpapi_apis()
+    return _decrypt_dpapi_blob(
+        blob,
+        crypt32=crypt32,
+        kernel32=kernel32,
+        last_error=ctypes.get_last_error,  # type: ignore[attr-defined]  # Windows-only：ctypes.get_last_error 在 Linux 平台不存在
+    )
 
 
 def read_embedded_password(password_file: Path, svc_logger: logging.Logger) -> str:
@@ -358,6 +432,11 @@ class _StartAttempt:
     def owned_process(self) -> subprocess.Popen[str] | None:
         with self._process_lock:
             return self._owned_process
+
+    def release_process(self) -> None:
+        """丢弃本次尝试的进程句柄引用（不终止进程，D02-08 归属清理用）。"""
+        with self._process_lock:
+            self._owned_process = None
 
     def close_stdin(self) -> None:
         """关闭本次尝试拥有进程的 stdin（触发 sidecar graceful stop）。"""
@@ -558,8 +637,11 @@ class EmbeddedPostgresService:
             # 不再触发实例级清理，避免误杀非本次 attempt 拥有的既有进程。
             raise
         except BaseException:
-            # 其他异常：工作线程已结束，清理可能阻塞（graceful + kill），交给线程池
-            await loop.run_in_executor(None, self._cleanup_failed_start)
+            # 其他异常：工作线程已结束，清理可能阻塞（graceful + kill），交给线程池。
+            # D02-08：此处 ``cls._lock`` 已随 ``_start_sync`` 返回而释放，并发协程可能已
+            # 拉起新的健康 sidecar；必须走归属校验清理，禁止再无条件调实例级
+            # ``_cleanup_failed_start()``（会误杀非本次 attempt 拥有的进程）。
+            await loop.run_in_executor(None, self._cleanup_attempt_process, attempt)
             raise
 
     def _start_sync(self, attempt: _StartAttempt) -> ConnectionInfo:
@@ -1234,6 +1316,34 @@ class EmbeddedPostgresService:
             except queue.Empty:
                 continue
 
+    def _cleanup_attempt_process(self, attempt: _StartAttempt) -> bool:
+        """归属校验清理：只回收本次 ``start`` 尝试拥有的进程与实例状态（D02-08）。
+
+        可在线程池、锁外调用（``start()`` 的异常分支）。持 ``cls._lock`` 后按
+        ``self._process is attempt.owned_process`` 判定归属：
+
+        - 匹配：实例状态仍属本次尝试 → 走 :meth:`_cleanup_failed_start`
+          （graceful → kill、清 ``_connection_info`` 与句柄）；
+        - 不匹配：实例已被后续 ``start`` / ``stop`` 接管（锁已释放的窗口内），
+          **不触碰任何进程与实例字段**，只非阻塞 ``poll()`` 回收本次句柄（避免 POSIX
+          僵尸）后丢弃引用——否则会误杀刚拉起的健康 sidecar。
+
+        ``_connection_info`` 无需单独校验归属：它只在 ``self._process`` 存活时与本实例
+        进程一同存在，进程身份匹配即等价于连接信息归属本次尝试。
+
+        返回是否清理了实例状态（供诊断与单测断言）。
+        """
+        with type(self)._lock:
+            owned = attempt.owned_process
+            if owned is None or self._process is not owned:
+                if owned is not None:
+                    owned.poll()
+                attempt.release_process()
+                return False
+            self._cleanup_failed_start()
+            attempt.release_process()
+            return True
+
     def _cleanup_failed_start(self) -> None:
         """启动失败时清理子进程与文件句柄。
 
@@ -1244,6 +1354,11 @@ class EmbeddedPostgresService:
 
         D16-R02：与 ``stop_sync`` 共用 ``cls._lock``（RLock，同线程调用可重入），
         使取消收尾线程与并发 stop 串行化状态变迁。
+
+        D02-08 调用约定：本方法是**无条件实例级清理**，只允许在 ``cls._lock`` 内、
+        且已确认 ``self._process`` 归属当前调用方时调用（``_start_sync`` /
+        ``_start_sync_impl`` 的锁内失败分支、:meth:`_cleanup_attempt_process` 的归属
+        匹配分支）；锁已释放后的失败收尾必须走 :meth:`_cleanup_attempt_process`。
         """
         with type(self)._lock:
             if self._process is not None:
