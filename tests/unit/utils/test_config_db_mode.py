@@ -152,6 +152,38 @@ class _SecretRecorder:
         return str(error)
 
 
+class TestGetDbUrlCredentials:
+    """D01-01（R9）：``get_db_url`` 的 ``DATABASE_URL`` 分支须注册内嵌口令。
+
+    未注册时 ``DataSanitizer`` 无该口令快照，异常/日志中出现解码形态口令即明文
+    外泄；与 ``get_agent_migration_db_url`` / ``get_explorer_readonly_db_url``
+    的既有注册口径对齐。
+    """
+
+    def test_env_url_password_registered(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        url = "postgresql+asyncpg://qtrading:Secret!123@db-host:5432/astock"
+        monkeypatch.setenv("DATABASE_URL", url)
+        recorder = _SecretRecorder()
+        monkeypatch.setattr(db_mod, "DataSanitizer", recorder)
+
+        assert db_mod.get_db_url() == url
+        assert recorder.values == ["Secret!123"]
+        assert recorder.sensitive_slots == [True]
+
+    def test_env_url_without_password_registers_nothing(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        url = "postgresql+asyncpg://qtrading@db-host:5432/astock"
+        monkeypatch.setenv("DATABASE_URL", url)
+        recorder = _SecretRecorder()
+        monkeypatch.setattr(db_mod, "DataSanitizer", recorder)
+
+        assert db_mod.get_db_url() == url
+        assert recorder.values == []
+
+
 class TestAgentMigrationCredentials:
     """Agent 运行库迁移凭据解析（环境变量优先 → keyring；均无返回 None）。"""
 

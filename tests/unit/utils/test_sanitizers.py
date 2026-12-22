@@ -416,6 +416,45 @@ class TestUrlPasswordWithAtSign:
         assert out["url"] == "https://example.com/list?q=name@x"
 
 
+class TestUrlCredentialsPrecedePiiRules:
+    """D01-01（R9）：`sanitize_dict`/`sanitize_args` 的 URL 凭证规则须先于 PII 邮箱规则。
+
+    缺陷背景：`_PATTERN_EMAIL` 把 `Secret!123@proxy.corp.com` 整段视为邮箱替换为
+    `***` 并吃掉 `@`，致后续 `_PATTERN_URL_CREDENTIALS` 失配，密码前缀以明文留在
+    诊断包 env 导出中（`http://user:Secret!***:8080`）。URL 凭证规则先行的口径与
+    :meth:`DataSanitizer.sanitize_error` 一致。
+    """
+
+    @pytest.mark.parametrize("password", ["Secret!123", "ab%23cd!9", "p$ss_w0rd!42"])
+    def test_special_char_password_fully_masked_in_dict(self, password):
+        """含 `!`/`$`/`%` 等特殊字符的密码整体遮蔽，host:port 保留"""
+        url = f"http://user:{password}@proxy.corp.com:8080"
+        out = DataSanitizer.sanitize_dict({"HTTP_PROXY": url})["HTTP_PROXY"]
+        assert out == "http://user:***@proxy.corp.com:8080"
+        assert password not in out
+
+    def test_password_with_at_sign_and_special_chars_masked(self):
+        """密码同时含 `@` 与 `!` 时回溯至最后一个 `@` 整体遮蔽"""
+        out = DataSanitizer.sanitize_dict({"conn": "http://user:p@ss!w0rd@proxy.corp.com:8080"})["conn"]
+        assert out == "http://user:***@proxy.corp.com:8080"
+
+    def test_sanitize_args_matches_dict_behavior(self):
+        """位置参数走同一规则链，含特殊字符的 DB 口令同样整体遮蔽"""
+        args, _ = DataSanitizer.sanitize_args("connect postgresql://user:Secret!123@db.host:5432/astock")
+        assert "Secret!123" not in args[0]
+        assert "db.host:5432" in args[0]
+
+    def test_plain_email_pii_still_masked_in_dict(self):
+        """顺序调整不得削弱 PII 邮箱脱敏"""
+        out = DataSanitizer.sanitize_dict({"note": "联系 user@example.com"})["note"]
+        assert "user@example.com" not in out
+
+    def test_token_only_userinfo_still_masked_in_dict(self):
+        """无密码 userinfo（token 置于用户名位）仍整体遮蔽，host:port 保留"""
+        out = DataSanitizer.sanitize_dict({"HTTP_PROXY": "http://tokenvalue123@corpproxy:8080"})["HTTP_PROXY"]
+        assert out == "http://***@corpproxy:8080"
+
+
 class TestRegisterSecret:
     """SEC-007: register_secret + sanitize_error 精确替换"""
 

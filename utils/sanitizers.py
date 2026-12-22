@@ -543,16 +543,17 @@ class DataSanitizer:
 
     @classmethod
     def _apply_text_rules(cls, text: str) -> str:
-        """对字符串叶子应用 PII、URL 与键值/Bearer 凭据规则。
+        """对字符串叶子应用 URL、PII 与键值/Bearer 凭据规则。
 
-        顺序为 PII 先于 URL：保持 sanitize_dict 既有脱敏结果（诊断包 env 导出
-        依赖 "PII 邮箱规则先于 URL 凭证规则" 的既有口径）；随后补齐与
-        sanitize_error 同口径的键值（``api_key=`` / ``token:`` / JSON / 空格分隔）
-        与 Bearer 规则，避免未预注册 secret 时明文进入日志或诊断包（R9）。
-        不做路径清洗。
+        URL 凭证规则必须先于 PII：`_PATTERN_EMAIL` 会把 `Secret!123@proxy.corp.com`
+        这类 userinfo 当作邮箱整段替换为 `***` 并吃掉 `@`，使随后的
+        `_PATTERN_URL_CREDENTIALS` 失配、密码前缀以明文进入日志或诊断包（R9）。
+        该顺序与 :meth:`sanitize_error` 一致；随后补齐键值（``api_key=`` /
+        ``token:`` / JSON / 空格分隔）与 Bearer 规则，使未预注册 secret 时同样
+        不泄露（R9）。不做路径清洗。
         """
-        text = cls._sanitize_pii_text(text)
         text = cls._PATTERN_URL_CREDENTIALS.sub(cls._mask_url_userinfo, text)
+        text = cls._sanitize_pii_text(text)
         text = cls._PATTERN_URL_QUERY_KEY.sub(r"\1\2=***", text)
         text = cls._PATTERN_STANDALONE_KEY_VALUE.sub(r"\1=***", text)
         text = cls._PATTERN_COLON_KEY_VALUE.sub(r"\1: ***", text)

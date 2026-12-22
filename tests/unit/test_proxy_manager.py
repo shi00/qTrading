@@ -863,6 +863,26 @@ class TestProxyManagerRegistersProxyCredentials:
         ProxyManager._register_proxy_credentials("http://user:p%40ssw0rd@proxy:8080")
         assert "p@ssw0rd" in DataSanitizer._known_secrets
 
+    def test_registers_short_password_as_sensitive_slot(self):
+        """D01-01（R9）：< 8 位的代理口令须以受管密码槽位注册。
+
+        未带 ``sensitive_slot=True`` 时 ``register_secret`` 直接丢弃短口令，第三方库
+        回显解码后口令（非 URL 形态）时无法精确替换，明文进日志/诊断包。
+        """
+        DataSanitizer._reset_known_secrets()
+        ProxyManager._register_proxy_credentials("http://user:p@ss!@proxy:8080")
+        assert "p@ss!" in DataSanitizer._short_secrets
+        msg = DataSanitizer.sanitize_error(RuntimeError("proxy auth rejected for p@ss!"))
+        assert "p@ss!" not in msg
+
+    def test_registers_both_raw_and_decoded_password(self):
+        """D01-01（R9）：百分号编码口令的原始形态与解码形态都须注册。"""
+        DataSanitizer._reset_known_secrets()
+        ProxyManager._register_proxy_credentials("http://user:p%40ss%21LongSecret@proxy:8080")
+        known = DataSanitizer._known_secrets.copy()
+        assert "p%40ss%21LongSecret" in known
+        assert "p@ss!LongSecret" in known
+
     def test_ignores_proxy_without_credentials(self):
         DataSanitizer._reset_known_secrets()
         ProxyManager._register_proxy_credentials("http://proxy:8080")
