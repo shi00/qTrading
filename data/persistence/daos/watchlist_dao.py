@@ -3,7 +3,7 @@
 支持 add/remove/get/is_in 四个核心操作，以及按 ts_code 读取已有备注
 （get_watchlist_note，供重复关注/改备注前的替换影响告知）。upsert by ts_code 保留首次加入日期。
 RV-05: add 时固化观察起点（最近交易日 + 复权基准乘积 close × adj_factor），
-IS NULL 守卫只写一次。
+COALESCE 守卫只写一次（同日可补填此前缺失的价格，跨日不补）。
 """
 
 import datetime
@@ -22,25 +22,35 @@ logger = logging.getLogger(__name__)
 
 # 仅写入这三列；id (autoincrement) 与 added_at (server_default) 由 DB 生成。
 # 冲突时仅更新 stock_name/note，保留原始 id 与 added_at（首次加入日期）。
-# RV-05: added_trade_date/added_price 不在此列——经 IS NULL 守卫的独立 UPDATE
+# RV-05: added_trade_date/added_price 不在此列——经 COALESCE 守卫的独立 UPDATE
 # 一次性固化（只读语义），不能进 UPSERT 覆盖集。
 _WATCHLIST_COLUMNS: list[str] = ["ts_code", "stock_name", "note"]
 _WATCHLIST_PK: list[str] = ["ts_code"]
 
-# RV-05: 观察起点固化 SQL（R4: $N 占位符；IS NULL 守卫 = 只写一次，
-# 已固化的起点不被后续重复 add 覆盖）。
+# RV-05: 观察起点固化 SQL（R4: $N 占位符）。COALESCE 语义 + 条件谓词实现「只写一次，
+# 但不把缺失价格永久固化」：已固化的 added_trade_date 永不被覆盖（首次观察起点不可移动）；
+# added_price 为 NULL（首次固化时 adj_factor 缺失，R21 不伪造）且本次行情价格可用、最近
+# 交易日仍与已固化日期同一天时，仅补填价格。跨日不补——``_latest_quote`` 只提供最新交易日
+# 的价格，把最新日价格配到旧起点日期会制造日期/价格口径错配（宁可保持 NULL）。
 _PIN_ORIGIN_SQL = (
-    "UPDATE watchlist SET added_trade_date = $2, added_price = $3 WHERE ts_code = $1 AND added_trade_date IS NULL"
+    "UPDATE watchlist SET added_trade_date = COALESCE(added_trade_date, $2), "
+    "added_price = COALESCE(added_price, $3) "
+    "WHERE ts_code = $1 AND (added_trade_date IS NULL "
+    "OR (added_price IS NULL AND $3 IS NOT NULL AND added_trade_date = $2))"
 )
 
 # R2-I13 / R21：按写入前原备注 CAS（BTRIM 归一化，与 UI 展示口径一致）。
-# 影响 0 行且行不存在时方可插入；仍为 0 行即并发变化，拒写且不覆盖原值。
+# 影响 0 行且调用方声明「原本未关注」（expected 为空串）时才尝试插入；仍为 0 行即并发变化，
+# 拒写且不覆盖原值。
 _WATCHLIST_NOTE_CAS_UPDATE_SQL = (
     "UPDATE watchlist SET stock_name = $2, note = $3 WHERE ts_code = $1 AND COALESCE(BTRIM(note), '') = $4"
 )
+# 并发安全：ON CONFLICT 原子化「不存在才插入」，消除 NOT EXISTS 与 INSERT 之间的竞态窗口
+# （READ COMMITTED 下并发 INSERT 会撞 uq_watchlist_ts_code 抛 DatabaseQueryError，破坏
+# WatchlistNoteConflictError 契约）。rowcount 为 0 表示并发已存在 → 由调用方按 CAS 冲突
+# 语义处理，不得静默当成功。
 _WATCHLIST_INSERT_IF_ABSENT_SQL = (
-    "INSERT INTO watchlist (ts_code, stock_name, note) "
-    "SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM watchlist WHERE ts_code = $1)"
+    "INSERT INTO watchlist (ts_code, stock_name, note) VALUES ($1, $2, $3) ON CONFLICT (ts_code) DO NOTHING"
 )
 
 
@@ -67,12 +77,13 @@ class WatchlistDao(BaseDao):
         (added_at)。R8: 使用 _save_upsert 而非 _write_db(is_many=True)。
 
         RV-05: 额外解析观察起点（该股在 daily_quotes 的最新交易日 + 复权基准乘积
-        close × adj_factor），经 IS NULL 守卫一次性写入 added_trade_date/added_price。
+        close × adj_factor），经 COALESCE 守卫一次性写入 added_trade_date/added_price
+        （缺失价格可在同日重复 add 时补填，跨日不补）。
         乘积口径与 review_manager._qfq_return_pct 一致（复权因子为乘子，见
         utils/qfq.py:qfq_ratio_expr）：消费方按
         ``(close_t × adj_t) / added_price − 1`` 计算复权持仓期收益，分母即观察起点
         乘积，base 因子自然抵消。两步非原子：中断后起点停留 NULL，由下次 add 的
-        同守卫自愈；并发 add 时先者的起点胜出（等价）。行情缺失（新上市未同步/
+        同守卫自愈；并发 add 时先者的起点日期胜出（等价）。行情缺失（新上市未同步/
         已退市）时保持 NULL，不伪造（R21）。
         """
         df = pd.DataFrame([{"ts_code": ts_code, "stock_name": stock_name, "note": note}])
@@ -98,9 +109,12 @@ class WatchlistDao(BaseDao):
         """按写入前原备注 CAS 写入关注（R2-I13 / R21：不匹配即拒写）。
 
         ``expected_note`` 为调用方写入前读到的原备注（未关注 / 无备注传空串）。
-        先在 BTRIM 归一化口径下条件 UPDATE；影响 0 行时仅在该股票不存在时
-        INSERT，仍为 0 行即视为并发变化 → 抛 ``WatchlistNoteConflictError``，
-        本次不写入、原备注保持不变，绝不以成功收尾。
+        先在 BTRIM 归一化口径下条件 UPDATE；影响 0 行时**仅当 ``expected`` 为空串**
+        （调用方声明原本未关注）才走 ``ON CONFLICT (ts_code) DO NOTHING`` 插入：
+        - 插入成功 → 视为首次关注；
+        - 插入 0 行（并发已有该行）或 ``expected`` 非空（用户编辑备注期间该行被删除）→
+          一律抛 ``WatchlistNoteConflictError``，本次不写入、原备注保持不变，
+          绝不复活已删记录，也绝不以成功收尾。
 
         D5-04：CAS/插入、最近行情查询、观察起点固化（``_PIN_ORIGIN_SQL``）全部收敛
         到同一个 ``_guarded_begin()`` 事务内——任一步失败整体回滚，不残留「关注/新备注
@@ -115,7 +129,7 @@ class WatchlistDao(BaseDao):
                 (ts_code, stock_name, note, expected),
             )
             written = int(updated.rowcount or 0)
-            if written == 0:
+            if written == 0 and expected == "":
                 inserted = await conn.exec_driver_sql(
                     _WATCHLIST_INSERT_IF_ABSENT_SQL,
                     (ts_code, stock_name, note),
