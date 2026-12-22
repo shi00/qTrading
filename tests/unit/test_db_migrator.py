@@ -209,12 +209,12 @@ class TestOrphanedRevisionFailClosed:
         head_rev = await DatabaseMigrator._get_head_revision()
 
         with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(return_value=head_rev)):
-            with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=[head_rev, "0001"])):
+            with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=[head_rev, "0055"])):
                 with pytest.raises(OrphanedRevisionError) as exc_info:
                     await DatabaseMigrator._assert_no_orphaned_revision(mock_engine)
 
         assert "多行" in exc_info.value.reason
-        assert exc_info.value.version_rows == (head_rev, "0001")
+        assert exc_info.value.version_rows == (head_rev, "0055")
         mock_engine.begin.assert_not_called()
 
     @pytest.mark.asyncio
@@ -282,7 +282,7 @@ class TestGetVersionRows:
         mock_engine = MagicMock()
         mock_conn = AsyncMock()
         sync_conn = MagicMock()
-        sync_conn.execute.return_value.fetchall.return_value = [("0001",), ("0002",)]
+        sync_conn.execute.return_value.fetchall.return_value = [("0055",), ("0002",)]
 
         def _run_sync(fn):
             return fn(sync_conn)
@@ -297,7 +297,7 @@ class TestGetVersionRows:
 
             result = await DatabaseMigrator._get_version_rows(mock_engine)
 
-        assert result == ["0001", "0002"]
+        assert result == ["0055", "0002"]
 
     @pytest.mark.asyncio
     async def test_returns_none_when_table_absent(self):
@@ -361,13 +361,13 @@ class TestInitDbExistingDatabase:
         """Database already at latest version should skip upgrade."""
         mock_engine = MagicMock()
 
-        with patch.object(DatabaseMigrator, "_get_head_revision", AsyncMock(return_value="0001")):
+        with patch.object(DatabaseMigrator, "_get_head_revision", AsyncMock(return_value="0055")):
             with patch.object(
                 DatabaseMigrator,
                 "_get_current_revision",
-                AsyncMock(return_value="0001"),
+                AsyncMock(return_value="0055"),
             ):
-                with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0001"])):
+                with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0055"])):
                     with patch("data.persistence.db_migrator.logger") as mock_logger:
                         await DatabaseMigrator.init_db(mock_engine, auto_migrate=True)
 
@@ -388,13 +388,13 @@ class TestInitDbExistingDatabase:
             with patch.object(
                 DatabaseMigrator,
                 "_get_current_revision",
-                AsyncMock(return_value="0001"),
+                AsyncMock(return_value="0055"),
             ):
-                with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0001"])):
+                with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0055"])):
                     with pytest.raises(DatabaseMigrationNeeded) as exc_info:
                         await DatabaseMigrator.init_db(mock_engine, auto_migrate=False)
 
-                    assert exc_info.value.current_rev == "0001"
+                    assert exc_info.value.current_rev == "0055"
                     assert exc_info.value.head_rev == "0002"
 
     @pytest.mark.asyncio
@@ -406,9 +406,9 @@ class TestInitDbExistingDatabase:
             with patch.object(
                 DatabaseMigrator,
                 "_get_current_revision",
-                AsyncMock(return_value="0001"),
+                AsyncMock(return_value="0055"),
             ):
-                with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0001"])):
+                with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0055"])):
                     with patch.object(
                         DatabaseMigrator,
                         "_run_alembic_upgrade",
@@ -422,8 +422,8 @@ class TestInitDbErrorHandling:
     async def test_get_head_revision_failure_raises(self):
         mock_engine = MagicMock()
 
-        with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(return_value="0001")):
-            with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0001"])):
+        with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(return_value="0055")):
+            with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0055"])):
                 with patch.object(
                     DatabaseMigrator,
                     "_get_head_revision",
@@ -439,13 +439,13 @@ class TestDatabaseMigratorGetRevision:
         mock_engine = MagicMock()
         mock_conn = AsyncMock()
 
-        mock_conn.run_sync = AsyncMock(return_value="0001")
+        mock_conn.run_sync = AsyncMock(return_value="0055")
         mock_conn.__aenter__ = AsyncMock(return_value=mock_conn)
         mock_conn.__aexit__ = AsyncMock(return_value=False)
         mock_engine.connect = MagicMock(return_value=mock_conn)
 
         result = await DatabaseMigrator._get_current_revision(mock_engine)
-        assert result == "0001"
+        assert result == "0055"
 
     @pytest.mark.asyncio
     async def test_get_current_revision_returns_none_on_programming_error(self):
@@ -613,8 +613,8 @@ class TestRunAlembicUpgradeErrorClassification:
         mock_engine = MagicMock()
         mock_engine.url = "postgresql+asyncpg://user:pass@localhost:5432/test_db"
 
-        with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(return_value="0001")):
-            with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0001"])):
+        with patch.object(DatabaseMigrator, "_get_current_revision", AsyncMock(return_value="0055")):
+            with patch.object(DatabaseMigrator, "_get_version_rows", AsyncMock(return_value=["0055"])):
                 with patch.object(
                     DatabaseMigrator,
                     "_get_head_revision",
@@ -658,7 +658,7 @@ class TestRunAlembicUpgradePostVerification:
             with patch.object(
                 DatabaseMigrator,
                 "_get_current_revision",
-                AsyncMock(return_value="0001"),
+                AsyncMock(return_value="0055"),
             ):
                 with patch.object(
                     DatabaseMigrator,

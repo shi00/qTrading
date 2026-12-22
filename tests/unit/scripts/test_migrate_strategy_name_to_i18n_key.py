@@ -161,28 +161,33 @@ def test_normalize_dsn_strips_asyncpg_driver() -> None:
 
 
 def test_revision_support_walks_ancestors_not_string_order() -> None:
-    """支持窗口按 revision 祖先链判定：0033 及其后代可写，之前/未知 revision 拒绝。"""
+    """支持窗口按 revision 祖先链判定：min_revision 及其后代可写，之前/未知 revision 拒绝。
+
+    迁移合一（D02-11）后仓库链只剩 0055，故用例以显式 ``min_revision`` 验证函数语义本身。
+    """
     parents = {"0024": ("0023",), "0032": ("0031",), "0033": ("0032",), "0034": ("0033",)}
-    assert migrate_script.revision_is_supported("0033", parents) is True
-    assert migrate_script.revision_is_supported("0034", parents) is True
-    assert migrate_script.revision_is_supported("0032", parents) is False
-    assert migrate_script.revision_is_supported("0024", parents) is False
-    assert migrate_script.revision_is_supported("9999", parents) is False
-    assert migrate_script.revision_is_supported(None, parents) is False
-    assert migrate_script.revision_is_supported("", parents) is False
+    min_rev = "0033"
+    assert migrate_script.revision_is_supported("0033", parents, min_revision=min_rev) is True
+    assert migrate_script.revision_is_supported("0034", parents, min_revision=min_rev) is True
+    assert migrate_script.revision_is_supported("0032", parents, min_revision=min_rev) is False
+    assert migrate_script.revision_is_supported("0024", parents, min_revision=min_rev) is False
+    assert migrate_script.revision_is_supported("9999", parents, min_revision=min_rev) is False
+    assert migrate_script.revision_is_supported(None, parents, min_revision=min_rev) is False
+    assert migrate_script.revision_is_supported("", parents, min_revision=min_rev) is False
 
 
 def test_revision_support_handles_merge_parents() -> None:
-    """合并 revision 的多父链上任一祖先命中 0033 即视为支持。"""
+    """合并 revision 的多父链上任一祖先命中 min_revision 即视为支持。"""
     parents = {"0033": ("0032",), "0034": ("0033", "0031"), "0031": ("0030",)}
-    assert migrate_script.revision_is_supported("0034", parents) is True
+    assert migrate_script.revision_is_supported("0034", parents, min_revision="0033") is True
 
 
 def test_revision_support_uses_repo_alembic_chain() -> None:
-    """真实 Alembic 链：0033 可写、0024 不可写（不硬编码未来/head revision）。"""
+    """真实 Alembic 链：合一后唯一 revision 为 0055（无父），其为可写；历史 revision 拒绝。"""
     parents = migrate_script._load_revision_parents()
-    assert parents["0033"] == ("0032",)
-    assert migrate_script.revision_is_supported("0033", parents) is True
+    assert parents["0055"] == ()
+    assert migrate_script.revision_is_supported("0055", parents) is True
+    assert migrate_script.revision_is_supported("0033", parents) is False
     assert migrate_script.revision_is_supported("0024", parents) is False
 
 
@@ -190,8 +195,8 @@ def test_single_revision_rejects_missing_or_ambiguous_rows() -> None:
     """alembic_version 无行 / 多行 / 空值均视为未知 revision（fail closed）。"""
     assert migrate_script._single_revision([]) is None
     assert migrate_script._single_revision([{"version_num": None}]) is None
-    assert migrate_script._single_revision([{"version_num": "0033"}, {"version_num": "0034"}]) is None
-    assert migrate_script._single_revision([{"version_num": "0033"}]) == "0033"
+    assert migrate_script._single_revision([{"version_num": "0055"}, {"version_num": "0034"}]) is None
+    assert migrate_script._single_revision([{"version_num": "0055"}]) == "0055"
 
 
 def test_collision_key_includes_run_id_for_head_schema() -> None:
@@ -253,7 +258,7 @@ async def test_migrate_execute_wraps_all_updates_in_one_transaction(install_fake
     """revision >= 0033 且无冲突时，所有 UPDATE 在同一个事务内执行。"""
     conn = install_fake_conn(
         _FakeConn(
-            revision_rows=[{"version_num": "0033"}],
+            revision_rows=[{"version_num": "0055"}],
             table_rows=[_row(1, "Value Investing"), _row(2, "价值投资", run_id="run-b")],
         )
     )
@@ -323,7 +328,7 @@ async def test_migrate_execute_refused_on_normalized_key_conflicts(install_fake_
     """归一化后键冲突时整批不写，并报告冲突行明细。"""
     conn = install_fake_conn(
         _FakeConn(
-            revision_rows=[{"version_num": "0033"}],
+            revision_rows=[{"version_num": "0055"}],
             table_rows=[_row(1, "Value Investing", run_id="run-a"), _row(2, "strategy_value_name", run_id="run-a")],
         )
     )
@@ -340,12 +345,12 @@ async def test_migrate_execute_refused_on_normalized_key_conflicts(install_fake_
 async def test_migrate_dry_run_never_writes(install_fake_conn) -> None:
     """dry-run 输出 revision / 冲突 / would-update 统计，但不执行任何 UPDATE。"""
     conn = install_fake_conn(
-        _FakeConn(revision_rows=[{"version_num": "0033"}], table_rows=[_row(1, "Value Investing")])
+        _FakeConn(revision_rows=[{"version_num": "0055"}], table_rows=[_row(1, "Value Investing")])
     )
 
     stats = await migrate_script.migrate(dry_run=True, db_url="postgresql://host/db")
 
-    assert stats["revision"] == "0033"
+    assert stats["revision"] == "0055"
     assert stats["revision_supported"] is True
     assert stats["rows_to_update"] == 1
     assert stats["conflicts"] == []
@@ -358,7 +363,7 @@ async def test_migrate_rolls_back_whole_batch_on_mid_transaction_failure(install
     """事务中任一 UPDATE 失败时异常传播，事务回滚（不留下半批写入）。"""
     conn = install_fake_conn(
         _FakeConn(
-            revision_rows=[{"version_num": "0033"}],
+            revision_rows=[{"version_num": "0055"}],
             table_rows=[_row(1, "Value Investing"), _row(2, "价值投资", run_id="run-b")],
             fail_on_update_index=1,
         )
@@ -374,7 +379,7 @@ async def test_migrate_rolls_back_whole_batch_on_mid_transaction_failure(install
 
 async def test_migrate_empty_table_produces_no_updates(install_fake_conn) -> None:
     """空表：无冲突、无 UPDATE，正常结束。"""
-    conn = install_fake_conn(_FakeConn(revision_rows=[{"version_num": "0033"}], table_rows=[]))
+    conn = install_fake_conn(_FakeConn(revision_rows=[{"version_num": "0055"}], table_rows=[]))
 
     stats = await migrate_script.migrate(dry_run=False, db_url="postgresql://host/db")
 

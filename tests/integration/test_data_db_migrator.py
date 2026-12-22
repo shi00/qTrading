@@ -22,7 +22,7 @@ from alembic import command
 from sqlalchemy import create_engine, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from data.persistence.db_migrator import DatabaseMigrator, DatabaseMigrationNeeded, OrphanedRevisionError
+from data.persistence.db_migrator import DatabaseMigrator, OrphanedRevisionError
 from data.persistence.db_url_override import override_db_url
 from tests._helpers import build_db_urls, create_test_engine, get_pg_connection_params, make_alembic_cfg
 from tests.conftest import singleton_state as _singleton_state_ctx
@@ -159,9 +159,11 @@ class TestFreshInstall:
 
 
 async def _migrated_db_fixture(
-    params: dict, db_name_prefix: str, target_revision: str = "head"
+    params: dict, db_name_prefix: str, target_revision: str | None = "head"
 ) -> tuple[AsyncEngine, str, str, Any]:
     """Shared fixture factory: create isolated DB, migrate to target revision.
+
+    ``target_revision=None`` 只建库、不执行 Alembic（用于验证全新库升级路径）。
 
     Returns:
         (async_engine, db_name, sync_db_url, sync_engine)
@@ -172,9 +174,10 @@ async def _migrated_db_fixture(
     sync_url, async_url = build_db_urls(params, db_name)
     sync_engine = create_engine(sync_url)
 
-    with override_db_url(sync_url):
-        cfg = make_alembic_cfg(sync_url)
-        await asyncio.to_thread(command.upgrade, cfg, target_revision)
+    if target_revision is not None:
+        with override_db_url(sync_url):
+            cfg = make_alembic_cfg(sync_url)
+            await asyncio.to_thread(command.upgrade, cfg, target_revision)
 
     async_engine = create_test_engine(async_url)
 
@@ -304,41 +307,36 @@ class TestCheckSchemaStatus:
         assert needs_migration is True
 
 
-class TestIncrementalUpgrade:
-    """Tests for incremental upgrade path (e.g., 0001 → 0002).
+class TestFreshDatabaseUpgrade:
+    """全新库（无 alembic_version）→ head 的升级路径。
 
-    This is the most critical test: it verifies that an existing database
-    at an older revision can be upgraded to the latest schema.
+    迁移合一（D02-11）删除 0001…0054 后单链只剩初始基线 0055，不再存在可构造的
+    「旧 revision → head」中间态；旧库 cursor 由 ``OrphanedRevisionError`` fail-closed
+    拒绝（见 test_migration_orphan_revision_fail_closed）。
     """
 
     @pytest_asyncio.fixture(loop_scope="function")
-    async def partial_db_engine(self, pg_params):
-        """Create an isolated database and run Alembic upgrade only to 0001."""
+    async def empty_db_engine(self, pg_params):
+        """Create an isolated database without running any migration."""
         async_engine, db_name, sync_url, sync_engine = await _migrated_db_fixture(
-            pg_params, "migrator_upgrade", target_revision="0001"
+            pg_params, "migrator_upgrade", target_revision=None
         )
         yield async_engine, db_name, sync_url, sync_engine
         await _cleanup_migrated_db(pg_params, async_engine, sync_engine, db_name)
 
     @pytest.mark.asyncio
-    async def test_incremental_upgrade_from_0001_to_head(self, partial_db_engine):
-        """Database at 0001 should be upgradeable to head via init_db(auto_migrate=True)."""
-        engine, db_name, sync_db_url, sync_engine = partial_db_engine
-
-        # Verify we're at 0001
-        current, head, needs_migration = await DatabaseMigrator.check_schema_status(engine)
-        assert current == "0001"
-        assert needs_migration is True
-
-        # Verify financial_reports does NOT have money_cap and accounts_receiv at 0001
+    async def test_fresh_upgrade_reaches_head(self, empty_db_engine):
+        """Empty database should be upgraded to head via init_db(auto_migrate=True)."""
         from sqlalchemy import inspect as sa_inspect
 
-        inspector = sa_inspect(sync_engine)
-        cols_0001 = {c["name"] for c in inspector.get_columns("financial_reports")}
-        assert "money_cap" not in cols_0001, "money_cap should not exist at revision 0001"
-        assert "accounts_receiv" not in cols_0001, "accounts_receiv should not exist at revision 0001"
+        engine, db_name, sync_db_url, sync_engine = empty_db_engine
 
-        # Run init_db with auto_migrate=True to trigger upgrade.
+        current, head, needs_migration = await DatabaseMigrator.check_schema_status(engine)
+        assert current is None
+        assert head is not None
+        assert needs_migration is True
+
+        # Run init_db with auto_migrate=True to trigger the baseline migration.
         await DatabaseMigrator.init_db(engine, auto_migrate=True)
 
         # Verify version is now at head
@@ -346,7 +344,7 @@ class TestIncrementalUpgrade:
         assert new_current == new_head
         assert new_needs is False
 
-        # Verify financial_reports now has money_cap and accounts_receiv
+        # Verify the merged baseline carries columns introduced by later historical scripts
         sync_engine2 = create_engine(sync_db_url)
         try:
             inspector2 = sa_inspect(sync_engine2)
@@ -357,25 +355,14 @@ class TestIncrementalUpgrade:
             sync_engine2.dispose()
 
     @pytest.mark.asyncio
-    async def test_incremental_upgrade_raises_when_auto_migrate_disabled(self, partial_db_engine):
-        """Database needing upgrade should raise DatabaseMigrationNeeded when auto_migrate=False."""
-        engine, db_name, sync_db_url, sync_engine = partial_db_engine
-
-        with pytest.raises(DatabaseMigrationNeeded) as exc_info:
-            await DatabaseMigrator.init_db(engine, auto_migrate=False)
-
-        assert exc_info.value.current_rev == "0001"
-        assert exc_info.value.head_rev != "0001"
-
-    @pytest.mark.asyncio
-    async def test_schema_status_detects_pending_migration(self, partial_db_engine):
-        """check_schema_status should detect pending migrations."""
-        engine, db_name, sync_db_url, sync_engine = partial_db_engine
+    async def test_schema_status_detects_pending_migration(self, empty_db_engine):
+        """check_schema_status should detect the pending baseline for an empty database."""
+        engine, db_name, sync_db_url, sync_engine = empty_db_engine
 
         current, head, needs_migration = await DatabaseMigrator.check_schema_status(engine)
 
-        assert current == "0001"
-        assert head != "0001"
+        assert current is None
+        assert head is not None
         assert needs_migration is True
 
 
@@ -462,34 +449,6 @@ class TestDowngradeAndReupgrade:
         current, _, _ = await DatabaseMigrator.check_schema_status(engine)
         assert current == head_rev
 
-    @pytest.mark.asyncio
-    async def test_downgrade_one_revision_removes_new_columns(self, head_db_engine):
-        """Downgrade from 0002 to 0001 should remove money_cap and accounts_receiv."""
-        engine, db_name, sync_db_url, sync_engine = head_db_engine
-
-        # Verify columns exist at head
-        from sqlalchemy import inspect as sa_inspect
-
-        inspector = sa_inspect(sync_engine)
-        cols_head = {c["name"] for c in inspector.get_columns("financial_reports")}
-        assert "money_cap" in cols_head
-        assert "accounts_receiv" in cols_head
-
-        # Downgrade one step (from head to 0001) — 必须在独立线程中执行
-        with override_db_url(sync_db_url):
-
-            def _do_downgrade():
-                cfg = make_alembic_cfg(sync_db_url)
-                command.downgrade(cfg, "0001")
-
-            await asyncio.to_thread(_do_downgrade)
-
-        # Verify columns are removed
-        inspector2 = sa_inspect(sync_engine)
-        cols_0001 = {c["name"] for c in inspector2.get_columns("financial_reports")}
-        assert "money_cap" not in cols_0001, "money_cap should be removed after downgrade to 0001"
-        assert "accounts_receiv" not in cols_0001, "accounts_receiv should be removed after downgrade to 0001"
-
 
 class TestConcurrentMigration:
     """Tests for concurrent migration scenarios (IT-1).
@@ -560,27 +519,22 @@ class TestConcurrentMigration:
             await engine2.dispose()
 
     @pytest.mark.asyncio
-    async def test_concurrent_init_db_one_at_old_revision(self, concurrent_db_engine):
-        """One engine at old revision, another fresh, both upgrade concurrently."""
+    async def test_concurrent_init_db_on_fresh_database(self, concurrent_db_engine):
+        """Two engines on a fresh database both upgrade concurrently (advisory lock serializes)."""
         async_url, db_name = concurrent_db_engine
         # D5.1: 同步 engine 显式 +psycopg2（SQLAlchemy 2.1 裸 postgresql:// 默认 driver 为 psycopg 3）
         sync_url = async_url.replace("+asyncpg", "+psycopg2")
 
-        # First, migrate to 0001 only
+        # 迁移合一（D02-11）后无可构造的「旧 revision」中间态：以空库验证并发初始化，
+        # 由 alembic/env.py 的会话级 advisory lock 串行化两个进程内迁移入口。
         engine1 = create_test_engine(async_url)
         sync_engine = create_engine(sync_url)
-
-        with override_db_url(sync_url):
-            cfg = make_alembic_cfg(sync_url)
-            await asyncio.to_thread(command.upgrade, cfg, "0001")
-
-        # Now create a second engine and run init_db concurrently
         engine2 = create_test_engine(async_url)
 
         try:
-            # Verify engine1 is at 0001
+            # Verify the isolated database starts empty (no alembic_version yet)
             current, head, needs = await DatabaseMigrator.check_schema_status(engine1)
-            assert current == "0001", f"Engine1 should be at 0001, got {current}"
+            assert current is None, f"Fresh database should have no revision, got {current}"
             assert needs is True
 
             # Run init_db on both engines concurrently.
