@@ -217,11 +217,24 @@ class MacroDao(BaseDao):
             periods.append(value.date() if isinstance(value, datetime.datetime) else value)
         return periods
 
-    async def get_shibor_latest_date(self):
-        """Get latest date in shibor_daily."""
-        df = await self._read_db("SELECT MAX(record_date) as max_date FROM shibor_daily")
-        if not df.empty and df.iloc[0]["max_date"]:
-            return df.iloc[0]["max_date"]
+    async def get_shibor_latest_date(self) -> datetime.date | None:
+        """返回 ``on_rate`` 非空的最新 record_date（D03-09）。
+
+        LPR 与 Shibor 同表，LPR 发布日（可能落在周末）以仅含 ``lpr_1y``/``lpr_5y``
+        的行独立入库。若用全表 ``MAX(record_date)`` 作 Shibor 水位，这类行会把水位
+        推过当日，使当日 Shibor 的续传窗口（``last_dt + 1 day``）永久跳过（R22）。
+        此处只以 Shibor 行（``on_rate`` 非空）为水位，与 ``get_lpr_latest_date`` 对称。
+        """
+        t = ShiborDaily.__table__
+        stmt = sa.select(sa.func.max(t.c.record_date)).where(t.c.on_rate.is_not(None))
+        df = await self._read_db_select(stmt)
+        if df is None or df.empty:
+            return None
+        value = df.iloc[0, 0]
+        if isinstance(value, datetime.datetime):
+            return value.date()
+        if isinstance(value, datetime.date):
+            return value
         return None
 
     async def get_shibor_latest(self, as_of_date=None) -> pd.DataFrame:
