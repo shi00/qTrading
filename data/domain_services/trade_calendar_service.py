@@ -24,6 +24,10 @@ import pandas as pd
 
 from data.constants import MARKET_CLOSE_HOUR
 from data.domain_services.offline_calendar import OfflineCalendar
+
+# R5：DAO 在引擎已释放时抛 EngineDisposedError，本服务所有降级分支必须让它传播
+# （已释放引擎上的「降级结果」等于伪成功，见 docs/governance/redlines.yml R5）。
+from data.persistence.daos.base_dao import EngineDisposedError
 from utils.app_env import is_e2e_mode
 from utils.error_classifier import classify_severity, log_classified
 from utils.log_decorators import PerfThreshold, log_async_operation
@@ -116,8 +120,6 @@ async def get_effective_trade_date(processor: Any) -> datetime.date:
     异常契约：``asyncio.CancelledError``（R2）与 ``EngineDisposedError``（R5）
     直接传播；其余数据源异常按严重度记录后进入下一级回退。
     """
-    from data.persistence.daos.base_dao import EngineDisposedError  # lazy import：避免模块级加载 DAO 基类
-
     trade_calendar = getattr(processor, "trade_calendar", None)
     if trade_calendar is not None:
         try:
@@ -264,6 +266,8 @@ class TradeCalendarService:
             return True
         except asyncio.CancelledError:
             raise
+        except EngineDisposedError:
+            raise
         except Exception as e:
             log_classified(
                 logger,
@@ -311,6 +315,10 @@ class TradeCalendarService:
             if df is not None and not df.empty:
                 await self._ensure_data_persisted(df)
             return df
+        except asyncio.CancelledError:
+            raise
+        except EngineDisposedError:
+            raise
         except Exception as e:
             log_classified(
                 logger,
@@ -419,6 +427,8 @@ class TradeCalendarService:
 
         except asyncio.CancelledError:
             raise
+        except EngineDisposedError:
+            raise
         except Exception as e:
             log_classified(
                 logger,
@@ -476,6 +486,10 @@ class TradeCalendarService:
                 )
             return result
 
+        except asyncio.CancelledError:
+            raise
+        except EngineDisposedError:
+            raise
         except Exception as e:
             log_classified(
                 logger,
@@ -575,6 +589,49 @@ class TradeCalendarService:
             )
         return open_dates, unresolved
 
+    def _offline_fallback_coverage(self, start_obj: datetime.date, end_obj: datetime.date) -> CalendarCoverage:
+        """DB 不可用时以离线日历兜底，只有「可信区间覆盖到 end」才算完整（D10-002 / R21）。
+
+        ``OfflineCalendar.is_trading_day`` 在日历实例不可用时**保守返回 False**（不是 None），
+        所以「返回值非 None」单独不足以证明覆盖：必须先确认实例存在，否则「日历不可用」
+        会被伪装成「区间内全部休市且覆盖完整」（R21 未知不得当作已知）。
+        超出离线可信区间的尾部自然日写入 ``unresolved_days``，不按休市处理。
+        """
+        if self._offline.get_instance() is None:
+            logger.warning(
+                "[TradeCalendarService] Offline calendar unavailable; %s to %s cannot be determined "
+                "(returning incomplete coverage)",
+                start_obj,
+                end_obj,
+            )
+            return CalendarCoverage(
+                dates=[],
+                complete=False,
+                unresolved_days=tuple(_iter_natural_days(start_obj, end_obj)),
+            )
+
+        offline_dates = self._offline.get_trade_dates(start_obj, end_obj)
+        dates = sorted({parse_date(d).date() for d in offline_dates}) if offline_dates else []
+        if self._offline.is_trading_day(end_obj) is not None:
+            return CalendarCoverage(dates=dates, complete=True)
+
+        # end 超出离线可信区间：回溯到最后一个可判定自然日，其后（含 end）均未知。
+        unresolved_start = end_obj
+        while (
+            unresolved_start > start_obj
+            and self._offline.is_trading_day(unresolved_start - datetime.timedelta(days=1)) is None
+        ):
+            unresolved_start -= datetime.timedelta(days=1)
+        unresolved = tuple(_iter_natural_days(unresolved_start, end_obj))
+        logger.warning(
+            "[TradeCalendarService] Offline calendar trusted interval does not reach %s; "
+            "%s natural day(s) undetermined from %s",
+            end_obj,
+            len(unresolved),
+            unresolved_start,
+        )
+        return CalendarCoverage(dates=dates, complete=False, unresolved_days=unresolved)
+
     async def get_trade_dates_with_coverage(self, start_date, end_date) -> CalendarCoverage:
         """获取日期范围内的交易日并返回覆盖证据（D10-002）。
 
@@ -622,6 +679,8 @@ class TradeCalendarService:
 
         except asyncio.CancelledError:
             raise
+        except EngineDisposedError:
+            raise
         except Exception as e:
             log_classified(
                 logger,
@@ -630,11 +689,7 @@ class TradeCalendarService:
                 "[TradeCalendarService] get_trade_dates failed (%s): %s",
                 exc_info=True,
             )
-            offline_dates = self._offline.get_trade_dates(start_obj, end_obj)  # type: ignore[arg-type]
-            dates = sorted({parse_date(d).date() for d in offline_dates}) if offline_dates else []
-            # 离线可信区间覆盖到 end 才认为覆盖完整；否则日期集合只是已确定部分。
-            complete = self._offline.is_trading_day(end_obj) is not None
-            return CalendarCoverage(dates=dates, complete=complete)
+            return self._offline_fallback_coverage(start_obj, end_obj)
 
     @log_async_operation(
         operation_name="get_trade_dates",
@@ -672,12 +727,16 @@ class TradeCalendarService:
         """
         计算日期范围内的交易日数量。
 
+        覆盖语义（D10-002 / R21）：与 :meth:`get_trade_dates` 同源，DB 缺行时先补齐再计数。
+        不得直接以 DB 的 ``COUNT(*)`` 作答——那会把未补齐的缺口当作「交易日确实这么少」，
+        让调用方把「日历不全」误读成真实交易日数。
+
         Args:
             start_date: 开始日期
             end_date: 结束日期
 
         Returns:
-            int: 交易日数量
+            int: 交易日数量（DB + API + 离线可信区间已确定部分）
 
         示例:
             >>> await service.count_trade_days("2024-03-18", "2024-03-22")
@@ -689,20 +748,8 @@ class TradeCalendarService:
         if start_obj is None or end_obj is None:
             return 0
 
-        try:
-            return await self._cache.stock_dao.count_trade_days(start_obj, end_obj)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            log_classified(
-                logger,
-                e,
-                "general",
-                "[TradeCalendarService] count_trade_days failed, using list (%s): %s",
-                exc_info=True,
-            )
-            dates = await self.get_trade_dates(start_obj, end_obj)
-            return len(dates)
+        coverage = await self.get_trade_dates_with_coverage(start_obj, end_obj)
+        return len(coverage.dates)
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def get_start_date_by_trade_days(self, end_date, trade_days: int) -> datetime.date | None:
@@ -743,6 +790,8 @@ class TradeCalendarService:
             return None
 
         except asyncio.CancelledError:
+            raise
+        except EngineDisposedError:
             raise
         except Exception as e:
             log_classified(
@@ -785,6 +834,8 @@ class TradeCalendarService:
                 return result
         except asyncio.CancelledError:
             raise
+        except EngineDisposedError:
+            raise
         except Exception as e:
             log_classified(
                 logger,
@@ -800,6 +851,8 @@ class TradeCalendarService:
             if dates:
                 return dates[max(0, len(dates) - trade_days)]
         except asyncio.CancelledError:
+            raise
+        except EngineDisposedError:
             raise
         except Exception as e:
             log_classified(
@@ -959,6 +1012,8 @@ class TradeCalendarService:
                     return result
             except asyncio.CancelledError:
                 raise
+            except EngineDisposedError:
+                raise
             except Exception as e:
                 log_classified(
                     logger,
@@ -1081,6 +1136,8 @@ class TradeCalendarService:
             return pd.DataFrame()
 
         except asyncio.CancelledError:
+            raise
+        except EngineDisposedError:
             raise
         except Exception as e:
             log_classified(
