@@ -137,6 +137,13 @@ class TestSingleSourceConfig:
         assert save_agent_research_config("main", True, 6, "") is True
         assert get_agent_runtime_launch_allowed() is True
 
+    def test_runtime_launch_switch_rejects_non_bool_persisted_value(self, fake_config: _FakeConfigHandler) -> None:
+        """R-4：手改落盘 1 不得经 bool(val) 被当成开启；设置页同样渲染为关闭。"""
+        fake_config.data["agent_runtime_launch_allowed"] = 1
+
+        assert get_agent_runtime_launch_allowed() is False
+        assert AIBrainSettingsViewModel().state.research_runtime_launch_allowed is False
+
     def test_save_then_read_roundtrip(self, fake_config: _FakeConfigHandler) -> None:
         saved = save_agent_research_config("sub", False, 12, "自定义摘要 Prompt")
 

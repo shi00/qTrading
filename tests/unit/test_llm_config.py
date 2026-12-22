@@ -734,11 +734,29 @@ class TestResearchCostLimitGetter:
 
         assert get_agent_research_cost_limit_cny() == 5.0
 
-    def test_limit_above_max_is_clamped(self, isolated_config):
-        """越界上侧按 ``RESEARCH_COST_LIMIT_MAX`` 收敛（旧盘/手改值不放大上限）。"""
+    @pytest.mark.parametrize("raw", [99999.0, 10000.01, 10**400])
+    def test_out_of_domain_value_is_not_silently_clamped(self, isolated_config, raw):
+        """R-1：越界值不得静默收敛成 ``RESEARCH_COST_LIMIT_MAX`` 这个具体额度。
+
+        取舍：越界与「非法值」走同一失败方向——返回 ``None``（不可采信/不限制）并告警，
+        而不是把 99999 变成 10000 这个用户从未设定、却会被设置页当真值回显的额度（R21）。
+        """
+        from utils.config import llm as llm_module
+
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": raw})
+
+        with patch.object(llm_module.cfg, "logger") as fake_logger:
+            assert llm_module.get_agent_research_cost_limit_cny() is None
+
+        logged_args = fake_logger.warning.call_args.args
+        assert logged_args[1] == "agent_research_cost_limit_cny"
+        assert "***" in logged_args[2]  # 越界值经 DataSanitizer 脱敏，不落明文
+
+    def test_max_boundary_is_still_accepted(self, isolated_config):
+        """上界本身（``RESEARCH_COST_LIMIT_MAX``）属接受域，不得被越界判定误伤。"""
         from utils.config.llm import RESEARCH_COST_LIMIT_MAX, get_agent_research_cost_limit_cny
 
-        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": 99999.0})
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": RESEARCH_COST_LIMIT_MAX})
 
         assert get_agent_research_cost_limit_cny() == RESEARCH_COST_LIMIT_MAX
 
@@ -777,6 +795,73 @@ class TestResearchCostLimitGetter:
             logged_args = fake_logger.warning.call_args.args
             assert logged_args[1] == "agent_research_cost_limit_cny"
             assert logged_args[2] == "***"  # 原始值经 DataSanitizer 脱敏，不落明文
+
+    def test_warning_documents_accepted_domain_including_zero(self, isolated_config):
+        """R-3：告警文案的合法区间必须与实现接受域一致（含 0 = 不限制），不得写左开区间。"""
+        from utils.config import llm as llm_module
+        from utils.config.llm import RESEARCH_COST_LIMIT_MAX, RESEARCH_COST_LIMIT_MIN
+
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": -1.0})
+
+        with patch.object(llm_module.cfg, "logger") as fake_logger:
+            assert llm_module.get_agent_research_cost_limit_cny() is None
+
+        logged = fake_logger.warning.call_args
+        message = logged.args[0] % logged.args[1:]
+        assert f"[{RESEARCH_COST_LIMIT_MIN}, {RESEARCH_COST_LIMIT_MAX}]" in message
+        assert "0 = unlimited" in message
+        assert "(0" not in message  # 旧文案 (0.0, 10000.0] 与实现接受 0 矛盾
+
+
+class TestAgentRuntimeLaunchAllowedGetter:
+    """R-4：执行引擎派发开关严格判定——合法性由 ``llm.py`` 读取侧承担（``isinstance(raw, bool)``）。
+
+    背景：``ConfigHandler.get_typed(bool)`` 对 ``1`` / ``2`` / ``{}`` 等值经 ``bool(val)``
+    得到 ``True``，手改配置即可意外打开执行引擎派发（失败方向不安全）。
+    """
+
+    @staticmethod
+    def _write_raw_config(config_file: str, payload: dict) -> None:
+        """绕开写入侧校验直写 JSON：模拟手改配置 / 旧盘异常值。"""
+        from utils.config_handler import ConfigHandler
+
+        Path(config_file).write_text(json.dumps(payload), encoding="utf-8")
+        ConfigHandler._clear_cache()
+
+    @pytest.mark.parametrize(("raw", "expected"), [(True, True), (False, False)])
+    def test_real_bools_are_adopted(self, isolated_config, raw, expected):
+        """只有真正的 bool 才被采信（含 False：显式关闭同样是用户选择）。"""
+        from utils.config import llm as llm_module
+
+        self._write_raw_config(isolated_config, {"agent_runtime_launch_allowed": raw})
+
+        with patch.object(llm_module.cfg, "logger") as fake_logger:
+            assert llm_module.get_agent_runtime_launch_allowed() is expected
+
+        fake_logger.warning.assert_not_called()
+
+    def test_missing_key_defaults_closed_silently(self, isolated_config):
+        """缺键属正常「未配置」：回落文档化默认（关闭），不刷日志。"""
+        from utils.config import llm as llm_module
+
+        with patch.object(llm_module.cfg, "logger") as fake_logger:
+            assert llm_module.get_agent_runtime_launch_allowed() is llm_module.DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED
+
+        fake_logger.warning.assert_not_called()
+
+    @pytest.mark.parametrize("raw", [1, 0, 2, "true", "false", "", {}, [], 1.0])
+    def test_non_bool_persisted_value_falls_back_closed(self, isolated_config, raw):
+        """非 bool 落盘值一律回落关闭并告警（不得被 ``bool(val)`` 转成开启）。"""
+        from utils.config import llm as llm_module
+
+        self._write_raw_config(isolated_config, {"agent_runtime_launch_allowed": raw})
+
+        with patch.object(llm_module.cfg, "logger") as fake_logger:
+            assert llm_module.get_agent_runtime_launch_allowed() is False
+
+        logged_args = fake_logger.warning.call_args.args
+        assert logged_args[1] == "agent_runtime_launch_allowed"
+        assert logged_args[2] == "***"  # 原始值经 DataSanitizer 脱敏，不落明文
 
 
 if __name__ == "__main__":
