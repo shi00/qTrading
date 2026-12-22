@@ -140,7 +140,8 @@ def _build_history_text(
         limit_df: 交易所公布的逐日涨跌停价（``stk_limit`` 表，列
             ``ts_code/trade_date/up_limit/down_limit``）。三态语义：
             ① ``limit_df`` 为 None 或空（查询未返回任何行）→ 走 ``get_limit_pct``
-            **降级路径**（按板块规则近似，段落末尾追加 ``ai_limit_price_approx`` 标注；
+            **降级路径**（按板块规则近似，逐日传入该行 ``trade_date`` 以区分创业板注册制
+            前后制度，R24；段落末尾追加 ``ai_limit_price_approx`` 标注；
             ``get_limit_pct`` 返回 None 时该日不打标签）；
             ② 非空且能查到该 (ts_code, 交易日) → 用 ``classify_limit_status`` 按交易所
             公布价判定封板；
@@ -362,9 +363,13 @@ def _build_history_text(
                         limit_missing = True
                 else:
                     # NOTE(lazy): stk_limit 缺失时按板块规则近似判定涨跌停. ceiling: 未覆盖「新股上市初期无涨跌幅限制」与「退市整理期首日不设涨跌幅」场景. upgrade: 交易所公布价稳定可用后移除降级路径，或补充无涨跌幅场景的状态字段.
-                    # DS-02 P3: 降级路径逐日解析 as-of 生效名称（ST=5%），无历史区间回退当前名称
+                    # DS-02 P3 / R003-D03-08: 降级路径逐日解析 as-of 生效名称（ST=5%）与 as-of
+                    # 涨跌停制度（创业板 2020-08-24 注册制前 ±10%、风险警示 ±5%），
+                    # 无历史区间回退当前名称；trade_date 必须逐日透传（R24 时点正确性）。
                     day_limit = get_limit_pct(
-                        ts_code, _resolve_name_as_of(name_ranges, r.get("trade_date")) or stock_name
+                        ts_code,
+                        _resolve_name_as_of(name_ranges, r.get("trade_date")) or stock_name,
+                        trade_date=r.get("trade_date"),
                     )
                     if day_limit is not None:
                         # F2：容差按涨跌停价「0.01 元取整」反推——取整误差上限 0.005 元，折算为相对

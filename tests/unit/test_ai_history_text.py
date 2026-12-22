@@ -355,6 +355,53 @@ class TestBuildHistoryTextLimitStatus:
         assert I18n.get("ai_limit_price_missing") not in result
 
 
+class TestBuildHistoryTextChinextRegimeAsOf:
+    """R003-D03-08 / R24：降级路径按行 ``trade_date`` 区分创业板注册制前后（2020-08-24）。"""
+
+    _PRE_DATES = ["2020-08-14", "2020-08-17", "2020-08-18", "2020-08-19", "2020-08-20", "2020-08-21"]
+    _POST_DATES = ["2020-08-24", "2020-08-25", "2020-08-26", "2020-08-27", "2020-08-28", "2020-08-31"]
+
+    @staticmethod
+    def _df(dates: list[str], last_pct_chg: float) -> pd.DataFrame:
+        closes = [10.0] * (len(dates) - 1) + [11.0]
+        return pd.DataFrame(
+            {
+                "trade_date": [datetime.date.fromisoformat(d) for d in dates],
+                "close": closes,
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "vol": [1000.0] * len(dates),
+                "pct_chg": [0.0] * (len(dates) - 1) + [last_pct_chg],
+            }
+        )
+
+    def test_pre_regime_10pct_tagged_limit_up(self):
+        # 2020-08-21 及以前：创业板旧制 ±10%，涨 10% 即封板
+        df = self._df(self._PRE_DATES, last_pct_chg=10.0)
+        result = _build_history_text(df, ts_code="300001.SZ", stock_name="创业板股票", limit_df=None)
+        assert f"🔴{I18n.get('ai_limit_up')}" in result
+
+    def test_post_regime_same_10pct_not_tagged(self):
+        # 2020-08-24 起创业板 ±20%：同样涨 10% 不构成涨停（修复前会误标涨停）
+        df = self._df(self._POST_DATES, last_pct_chg=10.0)
+        result = _build_history_text(df, ts_code="300001.SZ", stock_name="创业板股票", limit_df=None)
+        assert f"🔴{I18n.get('ai_limit_up')}" not in result
+        assert result.count(I18n.get("ai_limit_price_approx")) == 1
+
+    def test_pre_regime_st_5pct_tagged_limit_up(self):
+        # 旧制创业板风险警示股 ±5%（与 ST 名称 as-of 解析联动）
+        df = self._df(self._PRE_DATES, last_pct_chg=5.0)
+        result = _build_history_text(df, ts_code="300001.SZ", stock_name="*ST某某", limit_df=None)
+        assert f"🔴{I18n.get('ai_limit_up')}" in result
+
+    def test_post_regime_st_5pct_not_tagged(self):
+        # 新制创业板 ST 与板块一致 ±20%，涨 5% 不再封板
+        df = self._df(self._POST_DATES, last_pct_chg=5.0)
+        result = _build_history_text(df, ts_code="300001.SZ", stock_name="*ST某某", limit_df=None)
+        assert f"🔴{I18n.get('ai_limit_up')}" not in result
+
+
 def test_kline_header_declares_price_and_volume_units():
     """D6-10: 近 3 日 K 线表头须标明价格（元）与成交量（手）单位，避免裸数值被误读。"""
     df = _make_history_df(
