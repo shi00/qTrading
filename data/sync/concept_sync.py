@@ -22,7 +22,7 @@ from data.external.tushare_client import TushareAPIPermissionError
 from data.persistence.daos.base_dao import EngineDisposedError
 from data.persistence.daos.stock_dao import StockDao
 from data.sync.base import ISyncStrategy, SyncResult, SyncStatus, safe_error
-from utils.async_utils import gather_return_exceptions_propagating_cancel
+from utils.async_utils import CANCEL_SENTINEL, await_cancel_aware, gather_return_exceptions_propagating_cancel
 from utils.error_classifier import classify_severity, log_classified
 from utils.log_decorators import PerfThreshold, log_async_operation
 
@@ -149,7 +149,19 @@ class AKShareConceptSyncStrategy(ISyncStrategy):
                 return result
 
             client = AkshareConceptClient()
-            df_boards = await client.get_concept_list()
+
+            def _cancelled() -> bool:
+                """协同停止信号：实例级取消标志或宿主 ``context.cancel_event`` 已置位。"""
+                return self._cancelled or self._host_cancelled()
+
+            # D03-11：板块列表抓取是单次出站长请求（无取消感知时取消响应可达数十秒），
+            # 与取消信号竞速等待；命中取消按「协作结果取消」正常返回（data-sync.md C18：
+            # 不得伪造 CancelledError），由门面登记 cancelled 并阻止水位推进。
+            df_boards = await await_cancel_aware(client.get_concept_list(), _cancelled, raise_on_cancel=False)
+            if df_boards is CANCEL_SENTINEL:
+                result.status = SyncStatus.CANCELLED.value
+                logger.info("[AKShareConceptSync] 板块列表抓取期间收到取消信号，跳过本轮同步。")
+                return result
 
             if df_boards is None or df_boards.empty:
                 # 空板块列表 ≠ 刷新成功：本次未校验任何板块，旧 EM_ 行只是恰好还在。
@@ -188,14 +200,22 @@ class AKShareConceptSyncStrategy(ISyncStrategy):
                 # D03-08：单个 board 抓取可能耗时数秒，且并发任务在 gather 阶段才真正
                 # 执行，构造循环里的 2s 轮询几乎不会覆盖到这里。必须在任务入口与重试
                 # 退避前直接读取宿主 context.cancel_event，才能「执行中」及时中止。
-                if self._cancelled or self._host_cancelled():
+                if _cancelled():
                     return
                 async with semaphore:
-                    if self._cancelled or self._host_cancelled():
+                    if _cancelled():
                         return
                     for attempt in range(_AKSHARE_MAX_RETRIES):
                         try:
-                            df_cons = await client.get_concept_constituents(board_name)
+                            # D03-11：单板块抓取最坏等满客户端出站超时（30s），必须与取消
+                            # 信号竞速，才能满足「取消响应 ≤2s」硬约束。
+                            df_cons = await await_cancel_aware(
+                                client.get_concept_constituents(board_name),
+                                _cancelled,
+                                raise_on_cancel=False,
+                            )
+                            if df_cons is CANCEL_SENTINEL:
+                                return
                             if df_cons is None or df_cons.empty:
                                 # 空响应（软失败）：不替换该板块，保留既有 EM_ 行（R21），
                                 # 但必须登记失败身份，避免「旧行还在」被误判为刷新成功。
@@ -281,10 +301,13 @@ class AKShareConceptSyncStrategy(ISyncStrategy):
                                     attempt + 1,
                                     exc_info=True,
                                 )
-                                # D03-08：退避等待前先响应取消，避免取消后仍无谓 sleep 数秒。
-                                if self._cancelled or self._host_cancelled():
+                                # D03-08/D03-11：退避等待前先响应取消，并在退避期间与取消
+                                # 信号竞速（指数退避可达 4s，普通 sleep 无法中断）。
+                                if _cancelled():
                                     return
-                                await asyncio.sleep(delay)
+                                await await_cancel_aware(asyncio.sleep(delay), _cancelled, raise_on_cancel=False)
+                                if _cancelled():
+                                    return
                             else:
                                 failed_boards.append(f"{board_name}: {safe_error(e)}")
                                 log_classified(
