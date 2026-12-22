@@ -1,16 +1,16 @@
 {
   "schema_version": 2,
-  "min_line_bp": 8369,
-  "watermark_bp": 8369,
+  "min_line_bp": 8383,
+  "watermark_bp": 8383,
   "noise_margin_bp": 30,
-  "updated_at": "2026-12-21T03:19:43Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50718568572",
+  "updated_at": "2026-12-22T04:47:06Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50971949918",
   "last_observed": {
-    "line_bp": 8399,
-    "hit": 7124,
-    "total": 8482,
-    "run_url": "https://github.com/shi00/qTrading/actions/runs/50718568572",
-    "at": "2026-12-21T03:19:43Z"
+    "line_bp": 8413,
+    "hit": 7393,
+    "total": 8788,
+    "run_url": "https://github.com/shi00/qTrading/actions/runs/50971949918",
+    "at": "2026-12-22T04:47:06Z"
   },
   "history": [
     {
@@ -44,6 +44,13 @@
       "files_renamed": 0,
       "files_total": 16,
       "at": "2026-12-21T03:19:43Z"
+    },
+    {
+      "kind": "raise",
+      "from_bp": 8369,
+      "to_bp": 8383,
+      "measured_bp": 8413,
+      "at": "2026-12-22T04:47:06Z"
     }
   ],
   "files": {
@@ -92,8 +99,8 @@
       "missing": 71
     },
     "src/process_identity.rs": {
-      "bp": 8400,
-      "missing": 94
+      "bp": 8500,
+      "missing": 90
     },
     "src/protocol.rs": {
       "bp": 9000,
@@ -115,6 +122,6 @@
   "file_step_bp": 50,
   "file_cap_bp": 9000,
   "new_file_min_bp": 8000,
-  "baseline_commit": "4aca6a5d909dfa0ac5683c67cc30f1d74e8df403",
-  "source_tree_sha": "8cd264dd0bed06568d6f2c7441ebbf29be327970640a203767fd0fc7522b54e2"
+  "baseline_commit": "07a691b23a6c106dad390cee97150cda1da0dd51",
+  "source_tree_sha": "8c8d3d905cc662e0488bf21af633128544ad052eb8bbb22e41900e5c1cff7d1f"
 }
