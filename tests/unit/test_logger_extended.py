@@ -8,7 +8,7 @@ import unittest
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from types import TracebackType
 from typing import NoReturn
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from utils.logger import flush_logging, get_logger, setup_logging, update_log_level
 import pytest
@@ -1190,3 +1190,94 @@ class TestExceptionTextSanitization:
         assert "hunter2" not in content
         assert "ValueError" in content
         assert "<PATH>" in content
+
+
+class TestFlushLoggingBounded:
+    """D01-03：强退前的同步有界排空（QueueHandler.flush 为 no-op，队列记录会随 os._exit 丢失）。"""
+
+    def test_drains_queued_records_without_unbounded_join(self, tmp_path):
+        """不调用 flush_logging()（无界 join）时，已入队记录也必须已落盘。"""
+        import utils.logger as _ul
+
+        log_dir = str(tmp_path / "test_logs")
+        with (
+            patch("utils.logger.LOG_DIR", log_dir),
+            patch("utils.config_handler.ConfigHandler.get_log_level", return_value="INFO"),
+            patch("utils.config_handler.ConfigHandler.get_log_max_mb", return_value=5),
+            patch("utils.config_handler.ConfigHandler.get_log_backup_count", return_value=5),
+        ):
+            setup_logging("bounded_flush_test")
+            get_logger().critical("bounded_flush_marker_777")
+            try:
+                _ul.flush_logging_bounded(timeout_s=2.0)
+                content = (tmp_path / "test_logs" / "app.log").read_text(encoding="utf-8")
+            finally:
+                _ul.stop_logging()
+
+        assert "bounded_flush_marker_777" in content
+
+    def test_returns_within_budget_when_listener_is_blocked(self, bounded_queue_listener):
+        """listener 阻塞在写盘时，超时预算内返回且不抛错（不阻断退出）。"""
+        import utils.logger as _ul
+
+        file_queue, _listener, handler = bounded_queue_listener(maxsize=4)
+        file_queue.put_nowait(_make_record("blocked"))
+        assert handler.entered.wait(2)  # listener 已阻塞在写盘
+
+        started = time.monotonic()
+        _ul.flush_logging_bounded(timeout_s=0.1)
+        elapsed = time.monotonic() - started
+
+        assert 0.05 <= elapsed < 2.0  # 有界返回
+        assert file_queue.unfinished_tasks == 1  # 未排空也不阻塞退出
+
+    def test_noop_without_queue_and_listener(self, monkeypatch):
+        """日志未初始化（无队列 / 无 listener）时立即返回。"""
+        import utils.logger as _ul
+
+        monkeypatch.setattr(_ul, "_FILE_QUEUE", None)
+        monkeypatch.setattr(_ul, "_LISTENER", None)
+        started = time.monotonic()
+        _ul.flush_logging_bounded(timeout_s=1.0)
+        assert time.monotonic() - started < 0.5
+
+    def test_flushes_listener_handlers_when_drain_budget_exhausted(self):
+        """排空预算耗尽后仍要 flush listener 的文件 handler（已写缓冲落盘）。"""
+        import utils.logger as _ul
+
+        flushed: list[str] = []
+
+        class _RecordingHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                pass
+
+            def flush(self) -> None:
+                flushed.append("flush")
+
+        file_queue = queue.Queue()
+        file_queue.put_nowait(_make_record("pending"))  # 无 task_done → unfinished_tasks 恒为 1
+        listener = MagicMock()
+        listener.handlers = (_RecordingHandler(),)
+
+        with patch.object(_ul, "_FILE_QUEUE", file_queue), patch.object(_ul, "_LISTENER", listener):
+            _ul.flush_logging_bounded(timeout_s=0.05)
+
+        assert flushed == ["flush"]
+
+    def test_handler_flush_errors_do_not_propagate(self, monkeypatch):
+        """listener handler flush 抛 OSError/ValueError 时不得向调用方传播。"""
+        import utils.logger as _ul
+
+        class _BadHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                pass
+
+            def flush(self) -> None:
+                raise OSError("flush failed")
+
+        listener = MagicMock()
+        listener.handlers = (_BadHandler(),)
+        monkeypatch.setattr(_ul, "_FILE_QUEUE", None)
+        monkeypatch.setattr(_ul, "_LISTENER", listener)
+
+        _ul.flush_logging_bounded(timeout_s=0.05)  # 不抛异常即通过

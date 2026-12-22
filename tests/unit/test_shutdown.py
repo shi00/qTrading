@@ -1848,6 +1848,77 @@ class TestExecuteCleanupFinallyBlock:
         assert coord.watchdog_started is False
 
 
+class TestFlushLogHandlersBoundedDrain:
+    """D01-03：强退前 flush_log_handlers 必须真实排空日志队列（QueueHandler.flush 为 no-op）。"""
+
+    def test_waits_for_queued_records_to_be_written(self, monkeypatch):
+        """队列仍有未完成任务时等待其归零，随后 flush listener 的文件 handler。"""
+        import logging
+
+        import utils.logger as _ul
+        from utils.shutdown import flush_log_handlers
+
+        file_queue: queue.Queue = queue.Queue()
+        file_queue.put_nowait(logging.LogRecord("d0103", logging.CRITICAL, "", 0, "boot", (), None))
+
+        flushed: list[str] = []
+
+        class _ListenerHandler(logging.Handler):
+            def emit(self, record):
+                pass
+
+            def flush(self):
+                flushed.append("listener")
+
+        listener = MagicMock()
+        listener.handlers = (_ListenerHandler(),)
+
+        def _complete() -> None:
+            time.sleep(0.05)
+            file_queue.task_done()
+
+        completer = threading.Thread(target=_complete, daemon=True)
+        monkeypatch.setattr(_ul, "_FILE_QUEUE", file_queue)
+        monkeypatch.setattr(_ul, "_LISTENER", listener)
+        try:
+            completer.start()
+            flush_log_handlers()
+            assert file_queue.unfinished_tasks == 0  # 已真实排空，而非仅 flush（no-op）root handler
+        finally:
+            completer.join(2)
+        assert flushed == ["listener"]
+
+    def test_returns_bounded_when_queue_never_drains(self, monkeypatch):
+        """listener 卡死（队列永不归零）时在预算内返回，不阻断退出。"""
+        import logging
+
+        import utils.logger as _ul
+        from utils.shutdown import flush_log_handlers
+
+        file_queue: queue.Queue = queue.Queue()
+        file_queue.put_nowait(logging.LogRecord("d0103", logging.CRITICAL, "", 0, "boot", (), None))
+        monkeypatch.setattr(_ul, "_FILE_QUEUE", file_queue)
+        monkeypatch.setattr(_ul, "_LISTENER", None)
+
+        started = time.monotonic()
+        flush_log_handlers()
+        elapsed = time.monotonic() - started
+
+        assert 0.2 <= elapsed < 2.0  # 确实是「有界排空」而非立即返回或无界阻塞
+        assert file_queue.unfinished_tasks == 1
+
+    @pytest.mark.asyncio
+    async def test_execute_cleanup_finally_routes_through_flush_log_handlers(self):
+        """_execute_cleanup 的 finally 收口到 flush_log_handlers（不再手写 flush 循环）。"""
+        coord = ShutdownCoordinator(service_stop_delay=0)
+        coord._run_cleanup_steps = AsyncMock(return_value=[])
+
+        with patch("utils.shutdown.flush_log_handlers") as mock_flush:
+            await coord._execute_cleanup(timeout_s=5.0, step_timeout_s=2.0)
+
+        mock_flush.assert_called_once_with()
+
+
 class TestRunAsyncStepCancelledReraise:
     """覆盖 _run_async_step() 的 CancelledError re-raise 分支（L282-L285）。"""
 

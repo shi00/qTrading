@@ -14,18 +14,35 @@ from utils.singleton_registry import mark_graceful_shutdown_completed
 
 logger = logging.getLogger(__name__)
 
+# D01-03：强退前排空日志队列的预算（秒）。root handler 上的 ``_QueueHandler.flush`` 为
+# no-op，只遍历 root handler 无法保证已入队记录写盘；末尾补一次同步有界排空，预算封顶
+# 以保证写盘卡死时退出仍能完成。
+_FLUSH_LOG_DRAIN_TIMEOUT_S = 0.3
+
 
 def flush_log_handlers() -> None:
-    """同步 flush 全部 root 日志 handler，确保强退前的关键日志落盘（D01-10）。
+    """同步排空并 flush 全部日志 handler，确保强退前的关键日志落盘（D01-10 / D01-03）。
 
     ``asyncio.CancelledError`` 处理分支不得含 ``await``（二次取消会跳过强退），
-    因此强退前只能同步 flush；flush 失败（OSError/ValueError）不阻断退出。
+    因此强退前只能同步 flush。步骤：
+
+    ① flush ``logging.root.handlers``（含 console 与 ``_QueueHandler``）；
+    ② 调 ``flush_logging_bounded``：在 ``_FLUSH_LOG_DRAIN_TIMEOUT_S`` 预算内等队列
+       ``unfinished_tasks`` 归零并 flush listener 侧文件 handler——否则
+       ``logger.critical`` 仍在队列中即被 ``os._exit`` 强杀，死因日志丢失。
+
+    队列/线程排空失败（超时、下游卡死、handler 已关闭）不阻断退出：只可能丢尾部日志。
     """
     for handler in logging.root.handlers:
         try:
             handler.flush()
         except (OSError, ValueError):
             pass
+    from utils.logger import (
+        flush_logging_bounded,
+    )  # lazy-import: 仅退出/强退路径需要，避免关机模块加载期拉起日志配置链
+
+    flush_logging_bounded(timeout_s=_FLUSH_LOG_DRAIN_TIMEOUT_S)
 
 
 @dataclass
@@ -311,11 +328,9 @@ class ShutdownCoordinator:
             self._cleanup_running = False
             self._cleanup_task = None
             self.cancel_watchdog()
-            for handler in logging.root.handlers:
-                try:
-                    handler.flush()
-                except (OSError, ValueError):
-                    pass
+            # D01-03：收口到 flush_log_handlers——手写的 root handler flush 循环对
+            # _QueueHandler 是 no-op，队列中尚未写盘的记录会随进程退出丢失。
+            flush_log_handlers()
 
     async def _run_cleanup_steps(
         self, step_timeout_s: float = 2.0, total_timeout_s: float | None = None
