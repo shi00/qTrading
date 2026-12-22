@@ -96,11 +96,14 @@ class MacroDao(BaseDao):
 
         cols = get_model_columns(MacroEconomy)
         pk_columns = get_model_pk_columns(MacroEconomy)
-
+        # R003-D03-01：与 save_shibor_daily 对齐，只写本轮 DataFrame 实际携带的列。
+        # 未携带的列不进入 UPSERT 更新分支（否则会被 BaseDao 以 None 补齐），避免
+        # 「本轮未取该指标」等同于「该指标应为 NULL」。
+        available = [c for c in cols if c in df.columns]
         return await self._save_upsert(
             df,
             "macro_economy",
-            cols,
+            available,
             pk_columns=pk_columns,
         )
 

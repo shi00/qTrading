@@ -286,6 +286,11 @@ class MacroSyncStrategy(ISyncStrategy):
             # D03-09：月度指标按自身列非空水位续传（R22）。全表 MAX(period) 会被
             # 季度 GDP 行或领先发布的单一指标（如 M2 先于 CPI/PPI）推进，导致滞后
             # 指标窗口被永久跳过；此处 m2/cpi/ppi 各自使用独立起点。
+            # R003-D03-01：起点取「水位月」（含）而非次月——水位所在月本身可能仍缺
+            # 部分指标列（CPI/PPI 已到 2026-09、M2 停在 2026-08），回拉该月才能补齐；
+            # 改为次月会永久跳过该月缺口（R22 单调水位不得越过缺口）。回拉产生的
+            # 缺口 NaN 不会抹空既有列：MacroEconomy 指标列声明 null_protected，
+            # UPSERT 更新分支走 coalesce(EXCLUDED, table)。
             monthly_latest = await self.dao.get_macro_monthly_latest_dates()
             start_m_by_api = {
                 "cn_m": _period_to_yyyymm(monthly_latest.get("m2")),

@@ -7,18 +7,20 @@ import asyncio
 import datetime
 
 import pytest
-from unittest.mock import MagicMock, AsyncMock
+from unittest.mock import MagicMock, AsyncMock, patch
 import pandas as pd
 import sqlalchemy as sa
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from data.persistence.daos.base_dao import EngineDisposedError
+from data.persistence.daos.base_dao import BaseDao, EngineDisposedError
 from data.persistence.daos.macro_dao import (
     MacroDao,
     _build_macro_economy_latest_stmt,
     _build_macro_monthly_latest_stmt,
 )
 from data.persistence.models import MacroEconomy
+from data.sync.macro import MacroSyncStrategy
 
 pytestmark = pytest.mark.unit
 
@@ -594,3 +596,121 @@ class TestMacroDaoLprAndGdpPeriods:
         dao._read_db_select = AsyncMock(return_value=None)
 
         assert await dao.get_gdp_periods(datetime.date(2024, 1, 1), datetime.date(2024, 12, 31)) == []
+
+
+class TestMacroEconomyNullProtected:
+    """R003-D03-01：CPI/PPI 与 M2 错峰发布时，重跑补拉滞后指标不得抹空既有指标值。
+
+    触发链：水位常态为 m2=上月、cpi/ppi=本月；`_sync_macro_data` 以 how="outer" 合并后，
+    上月行缺 cpi/ppi（NaN）。若 UPSERT 更新分支直接取 EXCLUDED，这些 NaN 会把库里既有
+    CPI/PPI 永久写成 NULL（R21 已知缺失被升级为「数据被删除」）。此处在真实
+    BaseDao._save_upsert + 真实 MacroEconomy 元数据上生成 UPSERT 语句，验证指标列走
+    coalesce(EXCLUDED, table)。
+    """
+
+    METRIC_COLUMNS = (
+        "m2",
+        "m2_yoy",
+        "m1",
+        "m1_yoy",
+        "m0",
+        "m0_yoy",
+        "cpi",
+        "ppi",
+        "gdp",
+        "gdp_yoy",
+        "pi",
+        "pi_yoy",
+        "si",
+        "si_yoy",
+        "ti",
+        "ti_yoy",
+    )
+
+    @staticmethod
+    async def _capture_upsert(dao: MacroDao, df: pd.DataFrame):
+        """执行真实 save_macro_economy → _save_upsert，仅把连接换成桩以捕获 SQL 与记录。"""
+        conn = AsyncMock()
+        real_save_upsert = BaseDao._save_upsert
+
+        async def _save_with_conn(_df, table_name, columns, pk_columns, **kwargs):
+            return await real_save_upsert(dao, _df, table_name, columns, pk_columns, conn=conn, **kwargs)
+
+        with (
+            patch.object(dao, "_save_upsert", _save_with_conn),
+            patch("data.persistence.daos.base_dao.ThreadPoolManager") as mock_tpm,
+            patch("data.persistence.daos.base_dao.pg_insert", side_effect=postgresql.insert),
+        ):
+            mock_tpm.return_value.run_async = AsyncMock(side_effect=lambda _task, fn, arg: fn(arg))
+            await dao.save_macro_economy(df)
+        stmt, records = conn.execute.call_args.args
+        return stmt, records
+
+    def test_all_indicator_columns_declare_null_protected(self):
+        table = MacroEconomy.__table__
+        actual = {c.name for c in table.columns if c.info.get("null_protected", False)}
+        assert actual == set(self.METRIC_COLUMNS)
+
+    def test_non_indicator_columns_are_not_null_protected(self):
+        """publish_date 每轮都会按 period 重算，主键/时间戳不进更新保护。"""
+        table = MacroEconomy.__table__
+        for name in ("period", "publish_date", "created_at", "updated_at"):
+            assert table.c[name].info.get("null_protected", False) is False
+
+    def test_null_protected_does_not_alter_schema(self):
+        """info 仅影响 UPSERT 更新分支，不进入 DDL（无需 Alembic 迁移）。"""
+        table = MacroEconomy.__table__
+        assert isinstance(table.c.m2.type, sa.Numeric)
+        assert isinstance(table.c.cpi.type, sa.Numeric)
+        assert (table.c.m2.type.precision, table.c.m2.type.scale) == (20, 4)
+        assert (table.c.cpi.type.precision, table.c.cpi.type.scale) == (12, 4)
+        for name in self.METRIC_COLUMNS:
+            assert table.c[name].nullable is True
+
+    @pytest.mark.asyncio
+    async def test_save_macro_economy_only_passes_available_columns(self):
+        """与 save_shibor_daily 对齐：未携带的指标列不进入更新分支（不补 None）。"""
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+        dao._save_upsert = AsyncMock(return_value=1)
+        df = pd.DataFrame({"period": ["2026-08-01"], "cpi": [0.5], "ppi": [-1.2]})
+
+        await dao.save_macro_economy(df)
+
+        columns = dao._save_upsert.call_args.args[2]
+        assert set(columns) == {"period", "cpi", "ppi"}
+
+    @pytest.mark.asyncio
+    async def test_rerun_for_lagging_m2_does_not_null_prior_cpi_ppi(self):
+        """验收：预置 2026-08 全指标 + 2026-09 仅 CPI/PPI，重跑补拉 M2 不抹空 2026-08 的 CPI/PPI。"""
+        merged = MacroSyncStrategy._merge_macro_data(
+            pd.DataFrame({"period": ["202608"], "m2": [310.0]}),
+            pd.DataFrame({"period": ["202609"], "cpi": [0.4]}),
+            pd.DataFrame({"period": ["202609"], "ppi": [-1.1]}),
+        )
+        assert merged is not None
+        dao = MacroDao(MagicMock(spec=AsyncEngine))
+
+        stmt, records = await self._capture_upsert(dao, merged)
+
+        by_period = {row["period"]: row for row in records}
+        prior = by_period[datetime.date(2026, 8, 1)]
+        # 前件：外连接后上月行确实不含 cpi/ppi（同步层如实保留缺失，不填 0，R21）
+        assert prior["cpi"] is None
+        assert prior["ppi"] is None
+        assert float(prior["m2"]) == pytest.approx(310.0)
+        # 2026-09 行尚无 M2 数据，同样不得伪造
+        assert by_period[datetime.date(2026, 9, 1)]["m2"] is None
+
+        sql = str(stmt.compile(dialect=postgresql.dialect()))
+        assert "ON CONFLICT (period) DO UPDATE" in sql
+        for col in ("m2", "cpi", "ppi"):
+            assert f"{col} = coalesce(excluded.{col}, macro_economy.{col})" in sql, (
+                f"{col} 的 UPSERT 更新分支必须 coalesce 保护，否则 NaN 会抹空既有值"
+            )
+        # 本轮携带的 3 个指标列全部受保护；publish_date 属每轮重算的派生键，不纳入保护
+        assert sql.count("coalesce(excluded.") == 3
+        assert "publish_date = excluded.publish_date" in sql
+        # 本轮未携带的指标列根本不进 SET 子句（与 coalesce 等价：不写即不覆盖）
+        set_clause = sql.split("DO UPDATE SET", 1)[1]
+        for col in set(self.METRIC_COLUMNS) - {"m2", "cpi", "ppi"}:
+            assert f" {col} =" not in set_clause, f"{col} 未被本轮取到，不得出现在更新分支"
