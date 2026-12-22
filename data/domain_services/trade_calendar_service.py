@@ -36,8 +36,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# 最近交易日缓存的固定 key（TTLCache 单条目）
-_LATEST_TRADE_DATE_CACHE_KEY = "latest_trade_date"
+# 最近交易日缓存的 key = 截断日期（见 _latest_trade_date_cutoff）：跨 16:00 后 key 自然改变，
+# 收盘前写入的「昨日」结果不会被 16:00 日更复用。TTL 窗口内最多并存两个截断日期
+# （跨 16:00 的前后各一个），跨午夜时截断日期不变，故容量取 2 即足够。
 
 # 前后交易日搜索窗口（自然日）。A 股最长休市出现在 2020 年春节（延长至 2 月 2 日，
 # 前一交易日 1/23 与后一交易日 2/3 相距 11 个自然日）；10 天窗口会在长假边缘
@@ -47,6 +48,17 @@ _TRADE_DATE_SEARCH_WINDOW_DAYS = 30
 # 缺失自然日补数的连续段上限（D10-002）：段数超过该值时合并为单段补拉，
 # 避免碎片化缺口（如仅缺周末行）把一次请求放大为数十次 API 调用。
 _MAX_BACKFILL_SEGMENTS = 8
+
+
+def _latest_trade_date_cutoff(now: datetime.datetime) -> datetime.date:
+    """「最近交易日」口径的截断日期：16:00 (MARKET_CLOSE_HOUR) 前取昨日，否则取当日。
+
+    该日期同时是 ``get_latest_trade_date`` 的缓存键：15:55-15:59 写入的「昨日」结果挂在
+    昨日键下，16:00 起日更按当日键查询必然未命中，不会把收盘前的旧值当成当日结果。
+    """
+    if now.hour < MARKET_CLOSE_HOUR:
+        return (now - datetime.timedelta(days=1)).date()
+    return now.date()
 
 
 def _iter_natural_days(start: datetime.date, end: datetime.date) -> Iterator[datetime.date]:
@@ -200,8 +212,8 @@ class TradeCalendarService:
         self._api = tushare_client
         self._offline = OfflineCalendar
 
-        # 最近交易日内存缓存（TTL 300s，惰性过期；单条目，key 固定）
-        self._latest_trade_date_cache: TTLCache = TTLCache(maxsize=1, ttl=300)
+        # 最近交易日内存缓存（TTL 300s，惰性过期；键为截断日期，容量取 2 的理由见模块顶部注释）
+        self._latest_trade_date_cache: TTLCache = TTLCache(maxsize=2, ttl=300)
 
     def _to_date(self, d) -> datetime.date | None:
         """
@@ -907,6 +919,10 @@ class TradeCalendarService:
         Returns:
             date: 最近交易日, or None if allow_fallback=False and no calendar data
 
+        Note:
+            结果按「截断日期」（16:00 分界的那个日期）缓存 300s：跨 16:00 后键改变，
+            收盘前缓存的「昨日」结果不会被 16:00 日更命中（R003-D03-04）。
+
         示例:
             # 假设今天是 2024-03-21 (周四) 14:00
             >>> await service.get_latest_trade_date()
@@ -916,7 +932,10 @@ class TradeCalendarService:
             >>> await service.get_latest_trade_date()
             date(2024, 3, 21)  # 今天的数据已完整
         """
-        cached = self._latest_trade_date_cache.get(_LATEST_TRADE_DATE_CACHE_KEY)
+        # 缓存键在取缓存之前先按 16:00 分界算出，保证「键」与「实际查询窗口」始终一致：
+        # 跨 16:00 后键改变，收盘前写入的「昨日」结果不会被日更复用（R003-D03-04）。
+        cutoff = _latest_trade_date_cutoff(get_now())
+        cached = self._latest_trade_date_cache.get(cutoff)
         if cached is not None:
             return cached
 
@@ -926,23 +945,17 @@ class TradeCalendarService:
 
         async with get_loop_local("trade_calendar_cache_lock", _lock_factory):
             # 锁内复检（double-checked）：持锁期间其他协程可能已写入
-            cached = self._latest_trade_date_cache.get(_LATEST_TRADE_DATE_CACHE_KEY)
+            cached = self._latest_trade_date_cache.get(cutoff)
             if cached is not None:
                 return cached
 
-            now = get_now()
-            if now.hour < MARKET_CLOSE_HOUR:
-                end_dt = (now - datetime.timedelta(days=1)).date()
-            else:
-                end_dt = now.date()
-
-            start_dt = end_dt - datetime.timedelta(days=20)
+            start_dt = cutoff - datetime.timedelta(days=20)
 
             try:
-                dates = await self.get_trade_dates(start_dt, end_dt)
+                dates = await self.get_trade_dates(start_dt, cutoff)
                 if dates:
                     result = dates[-1]
-                    self._latest_trade_date_cache[_LATEST_TRADE_DATE_CACHE_KEY] = result
+                    self._latest_trade_date_cache[cutoff] = result
                     return result
             except asyncio.CancelledError:
                 raise
@@ -964,7 +977,7 @@ class TradeCalendarService:
             if not allow_fallback:
                 return None
 
-            dt = end_dt
+            dt = cutoff
             for _ in range(20):
                 # None 视为未知（超出可信区间，D2-7）：不把未知自然日当候选交易日，继续向历史回溯
                 if self._offline.is_trading_day(dt):
