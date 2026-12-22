@@ -427,7 +427,8 @@ class TestLoopLocalFallbackIsolation:
       fallback 实例与 loop 内创建的实例必须不同（删除迁移，禁止 R11 跨循环复用）。
     - fallback 中创建的 asyncio.Lock 不被任何 loop 共享（R11 守护）。
     - 循环内 del_loop_local 不误清其他上下文 fallback 实例（CON-11，R7 测试隔离）。
-    - 并发首访同 key 只产生单一 store（CON-02 场景 A，仅回归守卫）。
+    - 并发首访同 key 的实例必由本 loop 的 store 承载（CON-02 场景 A，D01-07 后
+      store = loop 自身映射，不再共享模块级 store）。
     - strict=True 在无 loop 上下文抛 RuntimeError。
     """
 
@@ -479,14 +480,15 @@ class TestLoopLocalFallbackIsolation:
             clear_all_loop_locals()
 
     def test_concurrent_get_loop_local_single_store(self):
-        """CON-02 回归守卫: 并发首访同 key 不产生孤儿 store。
+        """CON-02 回归守卫 + D01-07: 并发首访同 key 不产生孤儿 store。
 
-        两线程内各 asyncio.run（运行中的独立 loop）并发首访同 key：
-        断言两线程实际使用的 store 是同一对象（孤儿 store 会产生不同 store，
-        本测试通过 is 比较检测）。竞态窗口依赖 GIL 调度，非确定性红，
-        故仅作回归守卫（TDD 红期依赖确定性的迁移/清 fallback 测试）。
+        D01-07 起缓存映射挂在 loop 自身属性（`_astock_loop_local_map`）上，
+        「store」= 该 loop 的映射对象。两线程内各 asyncio.run（运行的独立 loop）
+        并发首访同 key，断言：① 各自 loop 的映射就是承载返回实例的那一个
+        （孤儿映射会让 factory 产物丢失，返回实例不在映射内）；
+        ② 两线程实例互不相同且不落入模块级弱引用 store（泄漏路径已移除）。
         """
-        from utils.loop_local import get_loop_local, clear_all_loop_locals, _stores
+        from utils.loop_local import _LOOP_MAP_ATTR, _stores, clear_all_loop_locals, get_loop_local
 
         clear_all_loop_locals()
         barrier = threading.Barrier(2)
@@ -499,7 +501,8 @@ class TestLoopLocalFallbackIsolation:
 
                 async def _probe():
                     value = get_loop_local("test_concurrent_key", list, strict=True)
-                    return _stores["test_concurrent_key"], value
+                    mapping = getattr(asyncio.get_running_loop(), _LOOP_MAP_ATTR)
+                    return mapping, value
 
                 results.append(asyncio.run(_probe()))
             except Exception as e:
@@ -513,8 +516,12 @@ class TestLoopLocalFallbackIsolation:
 
         assert errors == [], f"并发线程异常: {errors}"
         assert len(results) == 2
-        # 两个线程实际使用的 store 必须是同一对象（孤儿 store 会破坏此断言）
-        assert results[0][0] is results[1][0], "并发首访同一 key 应共享同一 store"
+        for mapping, value in results:
+            # 返回实例必须由本 loop 的映射承载（孤儿 store 会破坏此断言）
+            assert isinstance(mapping, dict)
+            assert mapping["test_concurrent_key"] is value, "并发首访同一 key 应返回并缓存到本 loop 的同一 store"
+        assert results[0][1] is not results[1][1], "不同 loop 必须拿到独立实例（R11）"
+        assert "test_concurrent_key" not in _stores, "可挂载 loop 不应落入模块级弱引用 store"
 
     def test_del_loop_local_in_loop_keeps_fallback(self):
         """CON-11: 循环内 del_loop_local 不误清其他上下文 fallback 实例。

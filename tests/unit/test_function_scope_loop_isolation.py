@@ -51,23 +51,25 @@ async def test_loop_local_binds_to_current_loop():
     """验证 loop-local 对象绑定到当前事件循环，不使用全局 fallback。
 
     function scope 下每个测试有独立循环，get_loop_local() 应将对象
-    绑定到当前循环（store[loop]），而非模块级 fallback_store。
-    如果对象进入 fallback_store，说明在同步上下文中被调用，可能导致跨测试残留。
+    绑定到当前循环（loop 自身的 ``_astock_loop_local_map`` 属性，D01-07 起），
+    而非模块级 fallback_store。如果对象进入 fallback_store，说明在同步上下文中
+    被调用，可能导致跨测试残留。
     """
-    from utils.loop_local import _fallback_store, _stores, get_loop_local
+    from utils.loop_local import _LOOP_MAP_ATTR, _fallback_store, _stores, get_loop_local
 
     # 创建一个 loop-local Event
     event = get_loop_local("test_func_scope_guard", asyncio.Event)
 
-    # 验证对象绑定到当前循环（在 _stores 中），而非 fallback_store
+    # 验证对象绑定到当前循环（在 loop 自身映射中），而非 fallback_store
     loop = asyncio.get_running_loop()
-    store = _stores.get("test_func_scope_guard")
-    assert store is not None, "loop-local store not created"
-    assert loop in store, "current loop not in store — object may have gone to fallback"
+    mapping = getattr(loop, _LOOP_MAP_ATTR)
+    assert isinstance(mapping, dict), "loop-local mapping not attached to current loop"
+    assert "test_func_scope_guard" in mapping, "current loop mapping 缺少条目 — object may have gone to fallback"
     assert "test_func_scope_guard" not in _fallback_store, (
         "loop-local 对象错误地存入了 fallback_store — 这表明在同步上下文中调用了 get_loop_local(strict=False)"
     )
-    assert store[loop] is event, "store object mismatch"
+    assert mapping["test_func_scope_guard"] is event, "store object mismatch"
+    assert "test_func_scope_guard" not in _stores, "可挂载 loop 的条目不应落入模块级弱引用 store（D01-07 泄漏路径）"
 
 
 async def test_loop_local_factory_not_called_twice_for_same_loop():
