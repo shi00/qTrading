@@ -1049,3 +1049,118 @@ class TestPostgresqlSingleSource:
     def test_get_cargo_config_pg_version_strips_pin(self, tmp_path):
         cfg = self._cargo(tmp_path, "=16.16.0")
         assert verify_versions.get_cargo_config_pg_version(cfg) == "16.16.0"
+
+
+# ---------------------------------------------------------------------------
+# Check 11（--check-installed）：本机已安装版本 vs pyproject.toml `==` 精确锁定
+# 解析/比对委托 scripts/check_env_pins.py；此处验证 verify_versions 的开关接线与退出码。
+# ---------------------------------------------------------------------------
+_FLET_PIN = "0.86.0"
+
+
+def _run_check_installed(tmp_path, capsys, installed: dict[str, str]) -> tuple[int, str, str]:
+    """以 `--check-installed` 运行 main()，用注入的已安装版本表替代真实 site-packages。
+
+    返回 ``(退出码, stdout, stderr)``；未触发 ``SystemExit`` 时退出码为 0。
+    """
+    (
+        pyproject,
+        pkg_json,
+        ci_workflow,
+        manifest,
+        readme,
+        contributing,
+        security,
+        claude,
+        requirements_dev,
+    ) = setup_test_files(tmp_path)
+    patches = _patch_all_paths(
+        pyproject,
+        pkg_json,
+        ci_workflow,
+        manifest,
+        readme,
+        contributing,
+        security,
+        claude,
+        requirements_dev,
+    )
+    exit_code = 0
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        stack.enter_context(patch("sys.argv", ["verify_versions.py", "--check-installed"]))
+        stack.enter_context(patch("check_env_pins.installed_version", installed.get))
+        try:
+            verify_versions.main()
+        except SystemExit as exc:
+            exit_code = int(exc.code or 0)
+    captured = capsys.readouterr()
+    return exit_code, captured.out, captured.err
+
+
+def _installed_table(datatable2: str = _FLET_PIN) -> dict[str, str]:
+    return {
+        "flet": _FLET_PIN,
+        "flet-desktop": _FLET_PIN,
+        "flet-charts": _FLET_PIN,
+        "flet-code-editor": _FLET_PIN,
+        "flet-datatable2": datatable2,
+    }
+
+
+def test_verify_versions_check_installed_passes_when_matching(tmp_path, capsys):
+    """全部锁定项与注入版本一致时不阻断，且摘要显式声明该检查已执行。"""
+    exit_code, out, err = _run_check_installed(tmp_path, capsys, _installed_table())
+    assert exit_code == 0
+    assert "installed:" in out
+    assert err == ""
+
+
+def test_verify_versions_check_installed_reports_drift(tmp_path, capsys):
+    """单包落后（flet-datatable2 本机 0.80.0 < 锁定 0.86.0）→ 退出码 1 且逐项列出差异。"""
+    exit_code, out, err = _run_check_installed(tmp_path, capsys, _installed_table("0.80.0"))
+    assert exit_code == 1
+    assert f"flet-datatable2: pyproject.toml 锁定 {_FLET_PIN}，本机 0.80.0" in out
+    assert "python -m pip install -r requirements.txt" in out
+    assert err == ""
+
+
+def test_verify_versions_check_installed_absent_package_reported(tmp_path, capsys):
+    """未安装的锁定包同样计入差异（未安装 ≠ 通过）。"""
+    exit_code, out, _ = _run_check_installed(tmp_path, capsys, {})
+    assert exit_code == 1
+    assert f"flet: pyproject.toml 锁定 {_FLET_PIN}，本机 未安装" in out
+
+
+def test_release_tag_mode_rejects_check_installed(tmp_path):
+    """发行 tag 门禁是仅标准库的独立模式，不得叠加环境检查（参数冲突退出 2）。"""
+    (
+        pyproject,
+        pkg_json,
+        ci_workflow,
+        manifest,
+        readme,
+        contributing,
+        security,
+        claude,
+        requirements_dev,
+    ) = setup_test_files(tmp_path)
+    patches = _patch_all_paths(
+        pyproject,
+        pkg_json,
+        ci_workflow,
+        manifest,
+        readme,
+        contributing,
+        security,
+        claude,
+        requirements_dev,
+    )
+    with ExitStack() as stack:
+        for p in patches:
+            stack.enter_context(p)
+        stack.enter_context(patch("sys.argv", ["verify_versions.py", "--release-tag", "v0.6.9", "--check-installed"]))
+        with pytest.raises(SystemExit) as exc_info:
+            verify_versions.main()
+    assert exc_info.value.code == 2
