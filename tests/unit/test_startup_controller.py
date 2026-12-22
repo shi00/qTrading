@@ -669,6 +669,31 @@ class TestStartupSkip:
         ctrl._on_show_toast.assert_called_once_with("warning_skip_db", "warning")
         _mock_thread_pool.return_value.run_async.assert_not_called()
 
+    def test_skip_ignored_when_not_in_init_failed_state(self, controller):
+        """D01-11：Skip 仅由 INIT_FAILED 页渲染，非该状态调用直接忽略.
+
+        契约：不弹「跳过 DB」提示、不迁移状态（既有状态机迁移图不变）。
+        """
+        ctrl, transitions = controller
+        ctrl._state = StartupState.NEED_ONBOARDING
+
+        ctrl.skip()
+
+        assert ctrl.state == StartupState.NEED_ONBOARDING
+        ctrl._on_show_toast.assert_not_called()
+        assert transitions == []
+
+    def test_skip_double_click_enters_ready_once(self, controller):
+        """D01-11：双击 Skip 幂等——第二次调用被守卫忽略，不重复提示/迁移."""
+        ctrl, transitions = controller
+        ctrl._state = StartupState.INIT_FAILED
+
+        ctrl.skip()
+        ctrl.skip()  # 模拟重渲染 patch 下发前的第二次点击
+
+        ctrl._on_show_toast.assert_called_once_with("warning_skip_db", "warning")
+        assert [s for s, _ in transitions] == [StartupState.READY]
+
 
 class TestStartupUpgrade:
     @pytest.mark.asyncio
@@ -713,6 +738,106 @@ class TestStartupUpgrade:
         await ctrl.upgrade_retry()
 
         ctrl._cache_manager.init_db.assert_awaited_once_with(force=True, auto_migrate=True)
+        assert ctrl.state == StartupState.UPGRADE_SUCCESS
+
+    @pytest.mark.asyncio
+    async def test_upgrade_ignored_when_not_in_upgrade_state(self, controller):
+        """D01-11：upgrade 仅限 NEED_UPGRADE/UPGRADE_FAILED，其他状态不触发 DB 迁移."""
+        ctrl, transitions = controller
+        ctrl._state = StartupState.INIT_FAILED
+
+        await ctrl.upgrade()
+
+        ctrl._cache_manager.init_db.assert_not_awaited()
+        assert ctrl.state == StartupState.INIT_FAILED
+        assert transitions == []
+
+    @pytest.mark.asyncio
+    async def test_upgrade_allowed_from_upgrade_failed(self, controller):
+        """upgrade 在 UPGRADE_FAILED 仍可直接调用（upgrade_retry 复用同一入口）."""
+        ctrl, _ = controller
+        ctrl._state = StartupState.UPGRADE_FAILED
+
+        await ctrl.upgrade()
+
+        ctrl._cache_manager.init_db.assert_awaited_once_with(force=True, auto_migrate=True)
+        assert ctrl.state == StartupState.UPGRADE_SUCCESS
+
+    @pytest.mark.asyncio
+    async def test_upgrade_double_click_runs_migration_once(self, controller):
+        """D01-11：并发双击 upgrade 只触发一次 Alembic 迁移（不重复争 DDL 锁）."""
+        ctrl, _ = controller
+        ctrl._state = StartupState.NEED_UPGRADE
+
+        async def slow_init_db(*args, **kwargs):
+            await asyncio.sleep(0)  # 模拟 init_db 挂起，制造重入窗口
+            return None
+
+        ctrl._cache_manager.init_db.side_effect = slow_init_db
+        await asyncio.gather(ctrl.upgrade(), ctrl.upgrade())
+
+        ctrl._cache_manager.init_db.assert_awaited_once()
+        assert ctrl.state == StartupState.UPGRADE_SUCCESS
+
+    @pytest.mark.asyncio
+    async def test_proceed_ignored_when_not_in_upgrade_success(self, controller):
+        """D01-11：proceed_after_upgrade_success 仅限 UPGRADE_SUCCESS，其他状态不重入初始化."""
+        ctrl, transitions = controller
+        ctrl._state = StartupState.NEED_UPGRADE
+
+        with patch("app.startup_controller.initialize_services", new_callable=AsyncMock) as mock_init:
+            await ctrl.proceed_after_upgrade_success()
+
+        mock_init.assert_not_awaited()
+        assert ctrl.state == StartupState.NEED_UPGRADE
+        assert transitions == []
+
+    @pytest.mark.asyncio
+    async def test_proceed_double_click_inits_services_once(self, controller):
+        """D01-11：并发双击确认升级成功只初始化一次服务（不重复 initialize_services）."""
+        ctrl, _ = controller
+        ctrl._state = StartupState.UPGRADE_SUCCESS
+
+        async def slow_init(*args, **kwargs):
+            await asyncio.sleep(0)
+            return {"success": True, "error": None, "detail": None}
+
+        with patch("app.startup_controller.initialize_services", new_callable=AsyncMock) as mock_init:
+            mock_init.side_effect = slow_init
+            await asyncio.gather(
+                ctrl.proceed_after_upgrade_success(),
+                ctrl.proceed_after_upgrade_success(),
+            )
+
+        mock_init.assert_awaited_once()
+        assert ctrl.state == StartupState.READY
+
+    @pytest.mark.asyncio
+    async def test_upgrade_retry_ignored_when_not_in_upgrade_failed(self, controller):
+        """D01-11：upgrade_retry 仅限 UPGRADE_FAILED，其他状态不触发 DB 迁移."""
+        ctrl, transitions = controller
+        ctrl._state = StartupState.NEED_UPGRADE
+
+        await ctrl.upgrade_retry()
+
+        ctrl._cache_manager.init_db.assert_not_awaited()
+        assert ctrl.state == StartupState.NEED_UPGRADE
+        assert transitions == []
+
+    @pytest.mark.asyncio
+    async def test_upgrade_retry_double_click_runs_migration_once(self, controller):
+        """D01-11：并发双击「重试升级」只触发一次迁移（STATE 已 UPGRADE_IN_PROGRESS 拦截第二次）."""
+        ctrl, _ = controller
+        ctrl._state = StartupState.UPGRADE_FAILED
+
+        async def slow_init_db(*args, **kwargs):
+            await asyncio.sleep(0)
+            return None
+
+        ctrl._cache_manager.init_db.side_effect = slow_init_db
+        await asyncio.gather(ctrl.upgrade_retry(), ctrl.upgrade_retry())
+
+        ctrl._cache_manager.init_db.assert_awaited_once()
         assert ctrl.state == StartupState.UPGRADE_SUCCESS
 
     def test_upgrade_exit_calls_on_exit(self, controller):
