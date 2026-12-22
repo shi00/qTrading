@@ -29,6 +29,10 @@ use std::time::Duration;
 
 const DUMP_TIMEOUT: Duration = Duration::from_secs(3600);
 const LISTEN_LOCAL: &str = "127.0.0.1";
+/// reset-password 临时 trust 窗口写入的 `pg_hba.conf` 内容（仅本机回环免密，D02-05）。
+const TRUST_HBA: &str = "host all all 127.0.0.1/32 trust\n";
+/// trust 窗口内使用的占位密码：trust 模式下 postgres 忽略 `PGPASSWORD`，不是真实凭据（R10）。
+const TRUST_MODE_DUMMY_PASSWORD: &str = "reset-trust-bypass-not-verified";
 
 /// SQL 标识符白名单：`[A-Za-z_][A-Za-z0-9_]*` 且长度 ≤ 63（PostgreSQL NAMEDATALEN-1）。
 ///
@@ -111,10 +115,23 @@ fn acquire_lock(layout: &Layout) -> Result<MaintenanceLock, u8> {
 /// - PID 仍存活且可证明属于本源 PGDATA → `LOCK_CONFLICT`，提示先 stop，不自动杀；
 /// - PID 仍存活但无法证明归属 → fail closed，同样 `LOCK_CONFLICT`（绝不发送信号）。
 ///
-/// 损坏目录中不可解析的 pid 文件按「无活实例」处理：无法证明存在活进程时不应
-/// 阻止恢复；只有「PID 存活」这一事实与身份证据冲突时才拒绝。
+/// 损坏目录中不可解析的 pid 文件按 fail closed 处理（D02-05）：文件存在说明上次实例未
+/// 正常退出，无法证明其已停止时不得在其上启动第二实例；只有「文件不存在」才视为已停止
+/// （原目录完全损坏、连 pid 文件都没有的恢复路径不受影响）。
 fn ensure_source_cluster_idle(layout: &Layout, phase: &str) -> Result<(), u8> {
     let Some(info) = pgbin::read_postmaster_pid(&layout.data_dir) else {
+        // D02-05：文件存在但首行不是合法 PID（截断/损坏）→ 无法证伪活实例，fail closed。
+        if pid_file_present(&layout.data_dir) {
+            eprintln!(
+                "[sidecar] {phase}：postmaster.pid 存在但无法解析（PID 行缺失或非数字）：{}。\
+                 无法证明该 PGDATA 没有活实例，按 fail closed 拒绝继续（exit {}）；\
+                 请先执行 `qtrading-pg-sidecar doctor --data-dir` 确认实例状态，\
+                 确认无 postgres 运行后人工移走该文件再重试",
+                layout.data_dir.display(),
+                exit_codes::LOCK_CONFLICT
+            );
+            return Err(exit_codes::LOCK_CONFLICT);
+        }
         return Ok(());
     };
     if !pgbin::process_alive(info.pid) {
@@ -1172,6 +1189,9 @@ pub async fn dump(args: cli::DumpArgs) -> Result<(), u8> {
         DumpInstanceState::Offline { .. } => {
             let _lock = acquire_lock(&layout)?;
             prepare_offline_dump(&layout)?;
+            // D02-05：上次 reset-password 被强杀会残留 `127.0.0.1/32 trust`，离线备份不得
+            // 继承该配置拉起实例；与 run/restore 一致，先重写安全基线。
+            ensure_offline_security_baseline(&layout)?;
             setup::ensure_binaries(&layout, &|msg| tracing::info!("{msg}")).await?;
             let instance = TempInstance::start(layout.clone(), &args.username, &password)
                 .await
@@ -2178,6 +2198,8 @@ pub async fn maintenance_shell(args: cli::MaintenanceShellArgs) -> Result<(), u8
         let _ = std::fs::remove_file(layout.data_dir.join("postmaster.pid"));
     }
     let password = load_password(&layout)?;
+    // D02-05：启动临时维护实例前重写安全基线，避免以残留 `trust`（免密超级用户）配置拉起实例。
+    ensure_offline_security_baseline(&layout)?;
     setup::ensure_binaries(&layout, &|msg| tracing::info!("{msg}")).await?;
 
     let username = args.username.as_str();
@@ -2248,6 +2270,167 @@ async fn wait_for_enter_reader<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) 
     }
 }
 
+// ---- 临时 trust 窗口的安全收尾（D02-05） ----
+
+/// 离线工具启动临时实例前重写安全基线（D02-05）。
+///
+/// 上一次 `reset-password` 若被强杀，`pg_hba.conf` 会永久滞留 `127.0.0.1/32 trust`；
+/// 离线 `dump` / `maintenance-shell` 若直接拉起实例，等于开一个免密超级用户。因此与
+/// `run` / `restore` 路径一致，启动临时实例前把 `pg_hba.conf` 与受管参数重写为安全基线。
+fn ensure_offline_security_baseline(layout: &Layout) -> Result<(), u8> {
+    setup::write_security_baseline(&layout.data_dir, LISTEN_LOCAL).map_err(|e| {
+        eprintln!(
+            "[sidecar] pg_hba.conf 安全基线重写失败（拒绝以可能残留 trust 的配置启动临时实例）{}: {e}",
+            layout.data_dir.display()
+        );
+        exit_codes::DUMP_RESTORE_FAILED
+    })
+}
+
+/// 仍可能存活的临时实例端口：停止不可证明时用于让内存中的 trust 规则失效。
+fn live_temp_instance_port(layout: &Layout) -> Option<u16> {
+    let info = pgbin::read_postmaster_pid(&layout.data_dir)?;
+    if pgbin::process_alive(info.pid) {
+        info.port
+    } else {
+        None
+    }
+}
+
+/// 对仍存活的临时实例执行 `SELECT pg_reload_conf()`（D02-05）。
+///
+/// 磁盘上的 `pg_hba.conf` 已改回安全基线，但 postmaster 内存中的规则仍是 trust；不 reload
+/// 等于留着一个免密超级用户，直到该实例下次启动。连接本身仍走 trust（reload 在当前会话
+/// 内生效，后续新连接才按新规则认证）。
+async fn reload_live_pg_conf(install_dir: &Path, port: u16, username: &str) -> bool {
+    match pgbin::psql(
+        install_dir,
+        LISTEN_LOCAL,
+        port,
+        username,
+        "postgres",
+        TRUST_MODE_DUMMY_PASSWORD,
+        "SELECT pg_reload_conf();",
+        Duration::from_secs(15),
+    )
+    .await
+    {
+        Ok(_) => {
+            eprintln!("[sidecar] 已对存活实例执行 pg_reload_conf()：内存中的 trust 规则已失效");
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "[sidecar] 对存活实例执行 pg_reload_conf() 失败：{}；该实例内存中仍是 trust，\
+                 请立即人工停止残留 postgres 后重试",
+                logging::sanitize(&e.to_string())
+            );
+            false
+        }
+    }
+}
+
+/// 撤销临时 trust 窗口：先把磁盘 `pg_hba.conf` 写回安全基线，再让仍存活的实例重新加载配置。
+///
+/// `live` 为「停止结果不可证明」时存活实例的 `(install_dir, port)`；`None` 表示已证明停止。
+/// 返回 `true` 表示磁盘配置已是安全基线；安全基线写入失败时回退为恢复 trust 之前的原内容。
+async fn revoke_trust_window(
+    layout: &Layout,
+    username: &str,
+    hba_guard: &mut HbaRestoreGuard,
+    live: Option<(&Path, u16)>,
+) -> bool {
+    let secured = match setup::write_security_baseline(&layout.data_dir, LISTEN_LOCAL) {
+        Ok(()) => {
+            // 已写入新基线：抑制 Drop 覆盖回旧内容。
+            hba_guard.disarm();
+            true
+        }
+        Err(e) => {
+            eprintln!(
+                "[sidecar] pg_hba.conf 安全基线重写失败（{e}）；回退恢复 trust 窗口之前的 pg_hba.conf {}，\
+                 请人工确认该文件不含 trust 规则",
+                layout.data_dir.display()
+            );
+            hba_guard.restore_now();
+            false
+        }
+    };
+    if let Some((install_dir, port)) = live {
+        reload_live_pg_conf(install_dir, port, username).await;
+    }
+    secured
+}
+
+/// trust 窗口被终止信号打断时的统一收尾：撤销 trust 并返回退出码（D02-05）。
+///
+/// `stopped` = 临时实例是否已证明停止；未停止时 `live_port` 指向仍存活的实例，用于
+/// `pg_reload_conf()`。退出码：已停止 → 16（密码未重置）；未停止 → 20（停止不可证明）。
+async fn abort_trust_window(
+    layout: &Layout,
+    username: &str,
+    hba_guard: &mut HbaRestoreGuard,
+    stopped: bool,
+    live_port: Option<u16>,
+) -> u8 {
+    let live = if stopped {
+        None
+    } else {
+        live_port.map(|port| (layout.install_dir.as_path(), port))
+    };
+    revoke_trust_window(layout, username, hba_guard, live).await;
+    if stopped {
+        exit_codes::PASSWORD_FAILED
+    } else {
+        exit_codes::STOP_FAILED
+    }
+}
+
+/// trust 窗口的终止信号守卫：Ctrl-C（全平台）+ Unix `SIGTERM`。
+///
+/// Windows 没有可捕获的 SIGTERM 语义（`TerminateProcess` 无法拦截），只监听 Ctrl-C；
+/// 强杀仍无法拦截，由下一次 `run` / `dump` / `maintenance-shell` 重写安全基线兜底。
+struct TrustWindowSignals {
+    #[cfg(unix)]
+    sigterm: Option<tokio::signal::unix::Signal>,
+}
+
+impl TrustWindowSignals {
+    fn new() -> Self {
+        Self {
+            #[cfg(unix)]
+            sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok(),
+        }
+    }
+
+    /// 等待任一终止信号。
+    ///
+    /// 该 future 必须**只创建一个实例**并在 trust 窗口内复用（见 `reset_password`）：`tokio`
+    /// 的 `ctrl_c()` 在首次轮询时才注册 OS 处理函数，反复重建会丢失两次轮询之间到达的信号。
+    async fn recv(&mut self) {
+        #[cfg(unix)]
+        {
+            let sigterm = async {
+                match self.sigterm.as_mut() {
+                    Some(s) => {
+                        s.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+}
+
 // ---- reset-password ----
 
 /// 通过临时 `pg_ctl` 启动的 postgres 实例 + 临时 trust pg_hba.conf 重置超级用户密码（§13.7.8）。
@@ -2261,8 +2444,10 @@ async fn wait_for_enter_reader<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) 
 /// `AppConfig.embedded_pg_username` 对齐）：自定义用户名 cluster 上 postgres 角色不存在，
 /// 硬编码 postgres 会让 `ALTER USER` 作用在错误角色（M23）。
 ///
-/// 流程：validate_username → acquire_lock → guard_data_dir（仅 Existing）→ ensure_binaries →
-///       stale pid 清理 → 临时改 pg_hba.conf 为 trust（仅 127.0.0.1，RAII guard 出错路径恢复）→
+/// 流程：validate_username → acquire_lock → guard_data_dir（仅 Existing）→ 源集群空闲守卫
+///       （D02-05，含损坏 postmaster.pid 的 fail-closed 拒止）→ stale pid 清理 → ensure_binaries →
+///       临时改 pg_hba.conf 为 trust（仅 127.0.0.1；RAII guard 出错路径恢复，信号到达时
+///       先停实例再恢复）→
 ///       启动临时 postgres 实例（复用 dump 离线 TempInstance 路径）→
 ///       psql 经 stdin 执行 `ALTER USER <username> PASSWORD '<new>'`（trust 模式无需密码，
 ///       SQL 不进 argv）→ 停止实例 → 重写 pg_hba.conf（scram-sha-256，新密码生效）→
@@ -2270,9 +2455,11 @@ async fn wait_for_enter_reader<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) 
 ///
 /// exit code：
 /// - 2 ARGUMENT_ERROR：用户名非法（白名单外的标识符，防 SQL 注入）
-/// - 50 LOCK_CONFLICT：维护锁冲突（qTrading 运行中）/ PGDATA 已有活实例
+/// - 50 LOCK_CONFLICT：维护锁冲突（qTrading 运行中）/ PGDATA 已有活实例（含 pid 文件损坏）
 /// - 40 DATA_DIR_ABNORMAL：数据目录未初始化
-/// - 16 PASSWORD_FAILED：临时实例启动失败 / ALTER USER 失败 / password file 写入失败
+/// - 16 PASSWORD_FAILED：临时实例启动失败 / ALTER USER 失败 / password file 写入失败 /
+///   收到终止信号且临时实例已证明停止
+/// - 20 STOP_FAILED：停止不可证明（含收到终止信号时无法停止实例）
 /// - 30 DUMP_RESTORE_FAILED：pg_hba.conf 重写失败
 pub async fn reset_password(args: cli::ResetPasswordArgs) -> Result<(), u8> {
     logging::init(None);
@@ -2290,12 +2477,15 @@ pub async fn reset_password(args: cli::ResetPasswordArgs) -> Result<(), u8> {
             return Err(exit_codes::DATA_DIR_ABNORMAL);
         }
     }
-    setup::ensure_binaries(&layout, &|msg| tracing::info!("{msg}")).await?;
+    // D02-05：复用 restore / maintenance-shell 的源集群空闲守卫（含「postmaster.pid 存在
+    // 但无法解析」的 fail-closed 拒止），绝不在残留活实例上写 trust 并启动第二实例。
+    ensure_source_cluster_idle(&layout, "reset-password 开始前")?;
 
     // stale postmaster.pid 清理（§7.2，与 run.rs/commands.rs stop 同款逻辑）
     // 临时实例启动前必须保证 PGDATA 无残留 pid 文件，否则 pg_ctl start 拒绝启动。
     if let Some(info) = pgbin::read_postmaster_pid(&layout.data_dir) {
         if pgbin::process_alive(info.pid) {
+            // 守卫返回后到此处之间可能有外部实例写入新 pid（或 PID 被复用）：仍 fail closed。
             eprintln!(
                 "[sidecar] PostgreSQL 已运行于该 PGDATA (pid {})，禁止 reset-password 并发操作。\n\
                  请先执行 `qtrading-pg-sidecar stop --data-dir {}` 清理残留进程，再重试 reset-password。",
@@ -2311,6 +2501,8 @@ pub async fn reset_password(args: cli::ResetPasswordArgs) -> Result<(), u8> {
         let _ = std::fs::remove_file(layout.data_dir.join("postmaster.pid"));
     }
 
+    setup::ensure_binaries(&layout, &|msg| tracing::info!("{msg}")).await?;
+
     let new_pwd = password::generate_password();
     // R9：先注册新密码为 secret，确保后续任何日志/错误输出（含 ALTER USER 失败）
     // 在输出前都能被脱敏；注册时机早于凭据进入任何子进程或文件。
@@ -2321,7 +2513,22 @@ pub async fn reset_password(args: cli::ResetPasswordArgs) -> Result<(), u8> {
     // 重写后 disarm，避免恢复覆盖 scram-sha-256 新内容。
     let hba_path = layout.data_dir.join("pg_hba.conf");
     let mut hba_guard = HbaRestoreGuard::new(hba_path.clone());
-    const TRUST_HBA: &str = "host all all 127.0.0.1/32 trust\n";
+
+    // D02-05：trust 窗口自写入 pg_hba.conf 即生效——任何 SIGINT / SIGTERM（Windows 仅
+    // Ctrl-C）都必须先停实例再落回安全基线，否则进程被终止会让 pg_hba.conf 永久滞留 trust。
+    // 信号 future 只建一次并在整个窗口内复用：`tokio::signal::ctrl_c()` 首次轮询才注册 OS
+    // 处理函数，重建会丢失注册间隙内到达的信号。写入 trust 前先预轮询一次完成注册。
+    let mut signals = TrustWindowSignals::new();
+    let mut signal = std::pin::pin!(signals.recv());
+    let signalled_early = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(signal.as_mut(), cx).is_ready())
+    })
+    .await;
+    if signalled_early {
+        eprintln!("[sidecar] 收到终止信号：未进入临时 trust 窗口，密码未重置");
+        return Err(exit_codes::PASSWORD_FAILED);
+    }
+
     if let Err(e) = std::fs::write(&hba_path, TRUST_HBA) {
         eprintln!("[sidecar] pg_hba.conf 临时 trust 写入失败: {e}");
         return Err(exit_codes::PASSWORD_FAILED);
@@ -2329,17 +2536,35 @@ pub async fn reset_password(args: cli::ResetPasswordArgs) -> Result<(), u8> {
 
     // 启动临时 postgres 实例（postgresql_embedded 内部 pg_ctl，Windows admin 也能启动）。
     // dummy 密码：trust 模式下 psql 健康检查不验证密码（PGPASSWORD 会被 postgres 忽略）。
-    const DUMMY_PWD: &str = "reset-trust-bypass-not-verified";
-    let instance = match TempInstance::start(layout.clone(), &args.username, DUMMY_PWD).await {
-        Ok(instance) => instance,
-        Err(e) => {
-            // 自定义用户名未与实例超级用户一致时，健康检查以该角色连接会一直失败（约 30s 后超时）。
-            // 该错误码本身不区分原因，这里补一条与 --username 相关的可操作提示。
-            eprintln!(
-                "[sidecar] 临时实例未能就绪：请确认 --username {} 与该数据目录的超级用户一致",
-                args.username
+    let start = TempInstance::start(layout.clone(), &args.username, TRUST_MODE_DUMMY_PASSWORD);
+    tokio::pin!(start);
+    let instance = tokio::select! {
+        biased;
+        _ = &mut signal => {
+            eprintln!("[sidecar] 收到终止信号：停止启动中的临时实例并撤销临时 trust 配置");
+            let (stopped, failure) = stop_failed_start_instance(&layout).await;
+            if !stopped {
+                let reason = failure.map_or_else(|| "unknown".to_string(), |f| f.to_string());
+                eprintln!(
+                    "[sidecar] 未能停止启动中的临时实例（{reason}）；数据目录可能仍被 postgres 使用"
+                );
+            }
+            let live_port = live_temp_instance_port(&layout);
+            return Err(
+                abort_trust_window(&layout, &args.username, &mut hba_guard, stopped, live_port).await
             );
-            return Err(e.code);
+        }
+        r = &mut start => match r {
+            Ok(instance) => instance,
+            Err(e) => {
+                // 自定义用户名未与实例超级用户一致时，健康检查以该角色连接会一直失败（约 30s 后超时）。
+                // 该错误码本身不区分原因，这里补一条与 --username 相关的可操作提示。
+                eprintln!(
+                    "[sidecar] 临时实例未能就绪：请确认 --username {} 与该数据目录的超级用户一致",
+                    args.username
+                );
+                return Err(e.code);
+            }
         }
     };
     let port = instance.port;
@@ -2350,36 +2575,79 @@ pub async fn reset_password(args: cli::ResetPasswordArgs) -> Result<(), u8> {
     // args.username 已过 validate_username 白名单（[A-Za-z_][A-Za-z0-9_]*, ≤63），可安全拼接。
     // 密码字符集仅 URL-unreserved（无 `$`），`$$...$$` dollar quoting 不会被密码破坏。
     let sql = format!("ALTER USER {} PASSWORD $${new_pwd}$$;", args.username);
-    let alter_result = pgbin::psql_stdin(
+    let alter = pgbin::psql_stdin(
         &install_dir,
         LISTEN_LOCAL,
         port,
         &args.username,
         "postgres",
-        DUMMY_PWD,
+        TRUST_MODE_DUMMY_PASSWORD,
         &sql,
         Duration::from_secs(10),
-    )
-    .await;
+    );
+    tokio::pin!(alter);
+
+    // 改密窗口内的终止信号：先停实例（内存中的 trust 随实例消失），再恢复安全 pg_hba.conf。
+    let alter_result = tokio::select! {
+        biased;
+        _ = &mut signal => {
+            eprintln!("[sidecar] 收到终止信号：停止临时实例并撤销临时 trust 配置");
+            let stop_result = instance.stop().await;
+            if let Err(failure) = &stop_result {
+                eprintln!("[sidecar] 临时实例停止失败（{failure}）；数据目录可能仍被 postgres 使用");
+            }
+            let stopped = stop_result.is_ok();
+            return Err(
+                abort_trust_window(&layout, &args.username, &mut hba_guard, stopped, Some(port)).await
+            );
+        }
+        r = &mut alter => r,
+    };
 
     // 无论 ALTER 成功与否都要停临时实例；停止结果不可证明时记录并传播硬失败。
     let stop_result = instance.stop().await;
+    let stop_failed = stop_result.is_err();
 
     if let Err(e) = alter_result {
         // eprintln! 不经过 tracing sink，须显式 sanitize 后再输出。
         eprintln!("{}", alter_password_error_message(&args.username, &e));
-        if let Err(failure) = &stop_result {
-            eprintln!("[sidecar] 临时实例停止失败（{failure}）；数据目录可能仍被 postgres 使用");
+        match &stop_result {
+            // 已证明停止：内存中的 trust 随实例消失，Drop 恢复 trust 之前的 pg_hba.conf 即可。
+            Ok(()) => {}
+            Err(failure) => {
+                // D02-05：实例仍存活且内存中是 trust——先恢复安全 pg_hba.conf，再让其重新加载。
+                eprintln!(
+                    "[sidecar] 临时实例停止失败（{failure}）；先恢复安全 pg_hba.conf 并对存活实例执行 pg_reload_conf()"
+                );
+                revoke_trust_window(
+                    &layout,
+                    &args.username,
+                    &mut hba_guard,
+                    Some((install_dir.as_path(), port)),
+                )
+                .await;
+            }
         }
         return Err(exit_codes::PASSWORD_FAILED);
     }
 
-    // 重写 pg_hba.conf（scram-sha-256，新密码生效，清除临时 trust 行）
-    if let Err(e) = setup::write_security_baseline(&layout.data_dir, LISTEN_LOCAL) {
-        eprintln!("[sidecar] pg_hba.conf 重写失败: {e}");
+    // 重写 pg_hba.conf（scram-sha-256，新密码生效，清除临时 trust 行）；停止失败时
+    // 先落回安全基线，再让仍存活的实例重新加载，避免留一个内存为 trust 的超级用户（D02-05）。
+    if let Err(failure) = &stop_result {
+        eprintln!(
+            "[sidecar] 临时实例停止失败（{failure}）；先恢复安全 pg_hba.conf 并对存活实例执行 pg_reload_conf()"
+        );
+    }
+    let live = if stop_failed {
+        Some((install_dir.as_path(), port))
+    } else {
+        None
+    };
+    let secured = revoke_trust_window(&layout, &args.username, &mut hba_guard, live).await;
+    if !secured && !stop_failed {
+        // 保持既有退出码契约：安全基线重写失败 → 30（停止失败优先按 20 返回）。
         return Err(exit_codes::DUMP_RESTORE_FAILED);
     }
-    hba_guard.disarm();
 
     // 写入新 password file（权限 0600 on Unix）
     if let Err(e) = password::write_password_file(&layout.password_file, &new_pwd) {
@@ -2431,6 +2699,16 @@ impl HbaRestoreGuard {
     /// 成功路径调用：避免恢复覆盖 write_security_baseline 已写入的 scram-sha-256 内容。
     fn disarm(&mut self) {
         self.backup = None;
+    }
+
+    /// 立即恢复原内容并抑制后续 `Drop` 重复写入（D02-05）。
+    ///
+    /// 与 [`Self::disarm`] 同语义：两者都是「消费备份」的一次性操作，可重复调用；
+    /// 先 `disarm()` 再调用即为 no-op，先调用再 `disarm()` 亦安全。
+    fn restore_now(&mut self) {
+        if let Some(content) = self.backup.take() {
+            let _ = std::fs::write(&self.path, content);
+        }
     }
 }
 
@@ -3945,6 +4223,242 @@ mod tests {
             Err(exit_codes::LOCK_CONFLICT)
         );
         assert!(data_dir.join("postmaster.pid").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：postmaster.pid 存在但无法解析（截断/损坏）→ fail closed（exit 50），
+    /// 且不删除 pid 文件（保留诊断线索）。
+    #[test]
+    fn source_guard_rejects_corrupt_pidfile() {
+        let dir = unique_tmp("source-guard-corrupt");
+        let data_dir = dir.join("postgres/16/data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let pid_file = data_dir.join("postmaster.pid");
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+
+        std::fs::write(&pid_file, "not-a-pid\n").unwrap();
+        assert_eq!(
+            ensure_source_cluster_idle(&layout, "test"),
+            Err(exit_codes::LOCK_CONFLICT),
+            "PID 行非数字必须 fail closed"
+        );
+
+        // 空文件（启动瞬间被截断）同样无法证伪活实例
+        std::fs::write(&pid_file, "").unwrap();
+        assert_eq!(
+            ensure_source_cluster_idle(&layout, "test"),
+            Err(exit_codes::LOCK_CONFLICT),
+            "空 pid 文件必须 fail closed"
+        );
+        assert!(pid_file.exists(), "损坏的 pid 文件必须保留供诊断");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：reset-password 复用源集群守卫——损坏 pid 文件时不进入临时 trust 窗口。
+    #[tokio::test]
+    async fn reset_password_rejects_corrupt_pidfile_before_trust_window() {
+        let dir = unique_tmp("reset-pwd-corrupt-pid");
+        let data_dir = dir.join("postgres/16/data");
+        make_fake_cluster(&data_dir);
+        let hba_path = data_dir.join("pg_hba.conf");
+        std::fs::write(&hba_path, "host all all 127.0.0.1/32 scram-sha-256\n").unwrap();
+        std::fs::write(data_dir.join("postmaster.pid"), "garbage\n").unwrap();
+
+        let result = reset_password(reset_password_args(data_dir.clone())).await;
+        assert_eq!(result, Err(exit_codes::LOCK_CONFLICT));
+        let hba = std::fs::read_to_string(&hba_path).unwrap();
+        assert!(!hba.contains("trust"), "不得写入临时 trust 配置: {hba}");
+        assert!(data_dir.join("postmaster.pid").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：maintenance-shell 同样在损坏 pid 文件上 fail closed（守卫复用，不进临时实例）。
+    #[tokio::test]
+    async fn maintenance_shell_rejects_corrupt_pidfile() {
+        let dir = unique_tmp("maint-shell-corrupt-pid");
+        let data_dir = dir.join("postgres/16/data");
+        make_fake_cluster(&data_dir);
+        std::fs::write(data_dir.join("postmaster.pid"), "garbage\n").unwrap();
+        let args = cli::MaintenanceShellArgs {
+            data_dir: data_dir.clone(),
+            install_dir: None,
+            database: DEFAULT_DATABASE.to_string(),
+            username: DEFAULT_USERNAME.to_string(),
+        };
+        assert_eq!(
+            maintenance_shell(args).await,
+            Err(exit_codes::LOCK_CONFLICT)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：残留 trust 时离线工具必须重写安全基线（dump 离线分支 / maintenance-shell 共用）。
+    #[test]
+    fn offline_security_baseline_overwrites_residual_trust() {
+        let dir = unique_tmp("offline-baseline");
+        let data_dir = dir.join("postgres/16/data");
+        make_fake_cluster(&data_dir);
+        let hba_path = data_dir.join("pg_hba.conf");
+        std::fs::write(&hba_path, TRUST_HBA).unwrap();
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+
+        assert_eq!(ensure_offline_security_baseline(&layout), Ok(()));
+        let hba = std::fs::read_to_string(&hba_path).unwrap();
+        assert!(!hba.contains("trust"), "残留 trust 必须被清除: {hba}");
+        assert!(hba.contains("scram-sha-256"), "必须写入 scram 基线: {hba}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：`restore_now()` 立即恢复；备份消费后 Drop 不再覆盖后续内容，可重复调用。
+    #[test]
+    fn hba_guard_restore_now_restores_and_disarms_drop() {
+        let dir = unique_tmp("hba-restore-now");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hba_path = dir.join("pg_hba.conf");
+        std::fs::write(&hba_path, "host all all 127.0.0.1/32 scram-sha-256\n").unwrap();
+        let mut guard = HbaRestoreGuard::new(hba_path.clone());
+        std::fs::write(&hba_path, TRUST_HBA).unwrap();
+
+        guard.restore_now();
+        assert!(!std::fs::read_to_string(&hba_path)
+            .unwrap()
+            .contains("trust"));
+        // 重复调用为 no-op（备份已被消费）
+        guard.restore_now();
+
+        std::fs::write(&hba_path, "# rewritten after restore\n").unwrap();
+        drop(guard);
+        assert_eq!(
+            std::fs::read_to_string(&hba_path).unwrap(),
+            "# rewritten after restore\n",
+            "restore_now 之后 Drop 不得再次覆盖"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：`disarm()` 之后 `restore_now()` 为 no-op（两者互斥语义一致）。
+    #[test]
+    fn hba_guard_restore_now_after_disarm_is_noop() {
+        let dir = unique_tmp("hba-restore-now-disarmed");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hba_path = dir.join("pg_hba.conf");
+        std::fs::write(&hba_path, "original content\n").unwrap();
+        let mut guard = HbaRestoreGuard::new(hba_path.clone());
+        guard.disarm();
+        std::fs::write(&hba_path, "new baseline\n").unwrap();
+        guard.restore_now();
+        assert_eq!(
+            std::fs::read_to_string(&hba_path).unwrap(),
+            "new baseline\n",
+            "disarm 后 restore_now 不得恢复旧内容"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：终止信号收尾——已证明停止时只恢复安全基线并返回 16（密码未重置）。
+    #[tokio::test]
+    async fn abort_trust_window_restores_baseline_when_instance_stopped() {
+        let dir = unique_tmp("abort-trust-window");
+        let data_dir = dir.join("postgres/16/data");
+        make_fake_cluster(&data_dir);
+        let hba_path = data_dir.join("pg_hba.conf");
+        std::fs::write(&hba_path, TRUST_HBA).unwrap();
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+        let mut guard = HbaRestoreGuard::new(hba_path.clone());
+
+        let code = abort_trust_window(&layout, "postgres", &mut guard, true, None).await;
+        assert_eq!(code, exit_codes::PASSWORD_FAILED);
+        let hba = std::fs::read_to_string(&hba_path).unwrap();
+        assert!(!hba.contains("trust"), "必须恢复安全基线: {hba}");
+        drop(guard);
+        assert!(
+            !std::fs::read_to_string(&hba_path)
+                .unwrap()
+                .contains("trust"),
+            "Drop 不得回滚安全基线"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：存活实例端口探测——只认「pid 文件可解析且 PID 存活」。
+    #[test]
+    fn live_temp_instance_port_requires_alive_pidfile() {
+        let dir = unique_tmp("live-temp-port");
+        let data_dir = dir.join("postgres/16/data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+        // 无 pid 文件
+        assert_eq!(live_temp_instance_port(&layout), None);
+        // PID 存活（本测试进程）且记录端口
+        write_postmaster_pid(&data_dir, std::process::id(), 1_784_505_600);
+        assert_eq!(live_temp_instance_port(&layout), Some(55432));
+        // PID 已死 → None
+        write_postmaster_pid(&data_dir, 4_000_000, 1_234_567_890);
+        assert_eq!(live_temp_instance_port(&layout), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：安全基线写入失败时回退恢复 trust 之前的 pg_hba.conf，且不谎报已恢复。
+    #[tokio::test]
+    async fn revoke_trust_window_falls_back_when_baseline_write_fails() {
+        let dir = unique_tmp("revoke-fallback");
+        let data_dir = dir.join("postgres/16/data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let hba_path = data_dir.join("pg_hba.conf");
+        std::fs::write(&hba_path, "host all all 127.0.0.1/32 scram-sha-256\n").unwrap();
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+        let mut guard = HbaRestoreGuard::new(hba_path.clone());
+        // 用同名目录占位，使 write_security_baseline 的整文件写入与回退恢复都失败。
+        std::fs::remove_file(&hba_path).unwrap();
+        std::fs::create_dir(&hba_path).unwrap();
+
+        let secured = revoke_trust_window(&layout, "postgres", &mut guard, None).await;
+        assert!(!secured, "基线写入失败必须返回 false");
+        assert!(hba_path.is_dir(), "失败路径不得清除原路径");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：离线工具的安全基线写入失败必须硬失败（不得以残留 trust 启动实例）。
+    #[test]
+    fn offline_security_baseline_write_failure_is_hard_error() {
+        let dir = unique_tmp("offline-baseline-fail");
+        let data_dir = dir.join("postgres/16/data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // 目录占位 pg_hba.conf → 整文件写入失败
+        std::fs::create_dir(data_dir.join("pg_hba.conf")).unwrap();
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+        assert_eq!(
+            ensure_offline_security_baseline(&layout),
+            Err(exit_codes::DUMP_RESTORE_FAILED)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：存活实例 reload 失败（psql 不可用）→ 返回 false，不 panic、不假装成功。
+    #[tokio::test]
+    async fn reload_live_pg_conf_reports_failure_without_panicking() {
+        let dir = unique_tmp("reload-live-fail");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!reload_live_pg_conf(&dir, 1, "postgres").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D02-05：信号收尾时实例停止不可证明 → 退出码 20（不得报「密码已重置」）。
+    #[tokio::test]
+    async fn abort_trust_window_returns_stop_failed_when_not_stopped() {
+        let dir = unique_tmp("abort-trust-window-live");
+        let data_dir = dir.join("postgres/16/data");
+        make_fake_cluster(&data_dir);
+        let hba_path = data_dir.join("pg_hba.conf");
+        std::fs::write(&hba_path, TRUST_HBA).unwrap();
+        let layout = Layout::from_data_dir(&data_dir, None, None, None);
+        let mut guard = HbaRestoreGuard::new(hba_path.clone());
+
+        // live_port=None：不做 reload，但磁盘仍须落回安全基线，退出码为 20。
+        let code = abort_trust_window(&layout, "postgres", &mut guard, false, None).await;
+        assert_eq!(code, exit_codes::STOP_FAILED);
+        let hba = std::fs::read_to_string(&hba_path).unwrap();
+        assert!(!hba.contains("trust"), "必须恢复安全基线: {hba}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

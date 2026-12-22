@@ -245,3 +245,9 @@ scenarios:
     rust_test: test_inject_r01_maintenance_shell_stop_failure_exit_20
     source: rust
     note: D16-R01 停止失败注入组（§17.6 未登记）
+  - id: reset-password-stop-failure-restores-safe-hba
+    title: reset-password 临时实例停止失败先恢复安全 pg_hba.conf 再 pg_reload_conf
+    status: implemented
+    rust_test: test_inject_d02_05_reset_password_stop_failure_restores_safe_hba_and_reloads
+    source: rust
+    note: D02-05 trust 窗口收尾（§17.6 未登记）；错误密码连接被拒作为 reload 生效的行为断言
