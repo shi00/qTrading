@@ -4,9 +4,11 @@ Targets: ConfigHandler (LLM), AIService (LiteLLM), LLM Providers
 Coverage Goal: >90%
 """
 
+import json
 import os
 import types
 import uuid
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -703,6 +705,78 @@ class TestProviderCredentialFallbackToGlobal:
 
         cred = ConfigHandler.get_provider_credential("qwen", fallback_to_global=False)
         assert cred["api_key"] == "qwen-specific-key"
+
+
+class TestResearchCostLimitGetter:
+    """X-06：研究费用上限 getter 必须真实读到落盘值，非法/缺失值不得伪装成具体上限（R21）。"""
+
+    @staticmethod
+    def _write_raw_config(config_file: str, payload: dict) -> None:
+        """绕开写入侧校验直写 JSON：模拟手改配置 / 旧盘异常值。"""
+        from utils.config_handler import ConfigHandler
+
+        Path(config_file).write_text(json.dumps(payload), encoding="utf-8")
+        ConfigHandler._clear_cache()
+
+    def test_persisted_positive_limit_is_read_back(self, isolated_config):
+        """落盘 5.0 必须读回 5.0（修复前 getter 恒回落 None，用户上限永不生效）。"""
+        from utils.config.llm import get_agent_research_cost_limit_cny
+
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": 5.0})
+
+        assert get_agent_research_cost_limit_cny() == 5.0
+
+    def test_integer_persisted_limit_is_read_back_as_float(self, isolated_config):
+        """整数落盘（JSON 无 float 标记）同样可读，返回类型统一为 float。"""
+        from utils.config.llm import get_agent_research_cost_limit_cny
+
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": 5})
+
+        assert get_agent_research_cost_limit_cny() == 5.0
+
+    def test_limit_above_max_is_clamped(self, isolated_config):
+        """越界上侧按 ``RESEARCH_COST_LIMIT_MAX`` 收敛（旧盘/手改值不放大上限）。"""
+        from utils.config.llm import RESEARCH_COST_LIMIT_MAX, get_agent_research_cost_limit_cny
+
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": 99999.0})
+
+        assert get_agent_research_cost_limit_cny() == RESEARCH_COST_LIMIT_MAX
+
+    def test_missing_or_zero_limit_means_unlimited(self, isolated_config):
+        """缺键与 0.0 均为「不限制」，不得伪装成 0 元上限（R21）。"""
+        from utils.config.llm import get_agent_research_cost_limit_cny
+
+        assert get_agent_research_cost_limit_cny() is None
+
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": 0.0})
+        assert get_agent_research_cost_limit_cny() is None
+
+    @pytest.mark.parametrize(
+        "raw",
+        [True, False, -1.0, "5.0", [5.0], {"limit": 5.0}, None, float("nan"), float("inf"), 10**400],
+    )
+    def test_unusable_values_return_none(self, isolated_config, raw):
+        """bool / 非数值 / 非有限值 / 非正值 / 超精度整数一律返回 None（不伪装成具体上限）。"""
+        from utils.config.llm import get_agent_research_cost_limit_cny
+
+        self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": raw})
+
+        assert get_agent_research_cost_limit_cny() is None
+
+    def test_invalid_value_warns_but_missing_value_is_silent(self, isolated_config):
+        """可观测性：非法落盘值留一条脱敏告警；缺键/清空（0）不刷日志。"""
+        from utils.config import llm as llm_module
+
+        with patch.object(llm_module.cfg, "logger") as fake_logger:
+            assert llm_module.get_agent_research_cost_limit_cny() is None
+            fake_logger.warning.assert_not_called()
+
+            self._write_raw_config(isolated_config, {"agent_research_cost_limit_cny": "5.0"})
+            assert llm_module.get_agent_research_cost_limit_cny() is None
+            assert fake_logger.warning.call_count == 1
+            logged_args = fake_logger.warning.call_args.args
+            assert logged_args[1] == "agent_research_cost_limit_cny"
+            assert logged_args[2] == "***"  # 原始值经 DataSanitizer 脱敏，不落明文
 
 
 if __name__ == "__main__":

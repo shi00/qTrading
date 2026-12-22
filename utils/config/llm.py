@@ -697,14 +697,39 @@ def get_agent_research_cost_limit_cny() -> float | None:
 
     缺键、非法值（非数值 / bool / 非有限值）与非正值一律按「不限制」返回
     ``None``——不把「未配置」伪装成一个具体的 0 元上限（R21）。
+
+    取值不得经 ``ConfigHandler.get_typed``：``get_typed`` 会对值做强制类型
+    转换，``object(5.0)`` 恒抛 ``TypeError`` 而被当成非法值回落默认（本 getter 曾
+    因此恒返回 ``None``，用户设置的费用上限永不生效）。此处直读原始值再自行判定
+    类型，既保留「bool 不算数值」的语义，也避免 ``float()`` 把非法字符串静默转换。
     """
-    value = cfg.ConfigHandler.get_typed(_RESEARCH_COST_LIMIT_KEY, object, None)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    limit = float(value)
-    if not math.isfinite(limit) or limit <= RESEARCH_COST_LIMIT_MIN:
-        return None
-    return min(limit, RESEARCH_COST_LIMIT_MAX)
+    raw = cfg.ConfigHandler.load_config().get(_RESEARCH_COST_LIMIT_KEY)
+    invalid = False
+    limit: float | None = None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        # 缺键（None）属正常「未配置」，静默返回；其余类型是异常落盘值，留告警便于定位。
+        invalid = raw is not None
+    else:
+        try:
+            value = float(raw)
+        except OverflowError:
+            # JSON 可承载任意精度整数，超大整数转 float 会溢出；按非法值处理，不得逃逸出 getter。
+            invalid = True
+        else:
+            if math.isfinite(value) and value > RESEARCH_COST_LIMIT_MIN:
+                limit = min(value, RESEARCH_COST_LIMIT_MAX)
+            else:
+                # NaN 与非正数均落到此分支；0 与「留空」同义（显式不限制），不算异常。
+                invalid = value != RESEARCH_COST_LIMIT_MIN
+    if invalid:
+        cfg.logger.warning(
+            "[ConfigHandler] Invalid value for %s: %s (expected number in (%s, %s]). Treating as unset",
+            _RESEARCH_COST_LIMIT_KEY,
+            cfg.DataSanitizer.sanitize_token(str(raw)),
+            RESEARCH_COST_LIMIT_MIN,
+            RESEARCH_COST_LIMIT_MAX,
+        )
+    return limit
 
 
 def save_agent_research_config(

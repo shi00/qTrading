@@ -56,6 +56,9 @@ class _FakeConfigHandler:
     def get_typed(self, key: str, typ: type, default: object) -> object:
         return self.data.get(key, default)
 
+    def load_config(self) -> dict[str, object]:
+        return dict(self.data)
+
     def save_config(self, mapping: dict[str, object]) -> bool:
         self.saved_payloads.append(dict(mapping))
         self.data.update(mapping)
