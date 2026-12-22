@@ -5,6 +5,8 @@
 
 import datetime
 import decimal
+import threading
+import time
 
 import pytest
 from unittest.mock import patch, MagicMock, AsyncMock
@@ -802,16 +804,23 @@ class TestQueryTable:
 
 class TestExecuteSql:
     def test_no_readonly_role_configured_fails_closed(self):
-        """D02-01: 未配置专用只读角色连接 → fail-closed 拒绝裸 SQL，不回退主库引擎。"""
+        """D02-01: 自动开通风失败（且无显式 URL）→ fail-closed 拒绝裸 SQL，不回退主库引擎。"""
         dm = DataExplorerQueryClient()
-        with patch(
-            "data.persistence.data_explorer_query_client.get_explorer_readonly_db_url",
-            return_value=None,
+        with (
+            patch(
+                "data.persistence.data_explorer_query_client.get_explorer_readonly_db_url",
+                return_value=None,
+            ),
+            patch(
+                "data.persistence.data_explorer_query_client.get_explorer_readonly_password",
+                return_value=None,
+            ),
+            patch.object(DataExplorerQueryClient, "_provision_readonly_role", return_value=None),
         ):
             result = dm.execute_sql("SELECT 1")
         assert result["success"] is False
         assert result["data"] is None
-        assert "not configured" in result["error"]
+        assert "SQL console is disabled" in result["error"]
         # fail-closed 不创建任何控制台引擎（既不连主库也不连半配置的只读库）
         assert DataExplorerQueryClient._shared_explorer_engine is None
 
@@ -1472,24 +1481,34 @@ class TestSqlConsoleReadOnlyRoleBoundary:
     """
 
     _URL_PATCH = "data.persistence.data_explorer_query_client.get_explorer_readonly_db_url"
+    _PASSWORD_PATCH = "data.persistence.data_explorer_query_client.get_explorer_readonly_password"
 
     @staticmethod
-    def _fake_engine(identity_row):
-        """构造 create_engine 替身：身份自检语句返回 identity_row。"""
+    def _fake_engine(identity_row, managed_select_count=0):
+        """构造 create_engine 替身：身份自检返回 identity_row，受管表权限自检返回计数。"""
         engine = MagicMock()
         engine.dialect.name = "postgresql"
         conn = MagicMock()
         identity_result = MagicMock()
         identity_result.fetchone.return_value = identity_row
-        conn.execute.return_value = identity_result
+        managed_result = MagicMock()
+        managed_result.scalar.return_value = managed_select_count
+        conn.execute.side_effect = lambda stmt, *a, **k: (
+            managed_result if "has_table_privilege" in str(stmt) else identity_result
+        )
         engine.connect.return_value.__enter__ = MagicMock(return_value=conn)
         engine.connect.return_value.__exit__ = MagicMock(return_value=False)
         return engine
 
-    def test_unconfigured_url_returns_none(self):
+    def test_provisioning_failure_returns_none(self):
         DataExplorerQueryClient._shared_explorer_engine = None
-        with patch(self._URL_PATCH, return_value=None):
+        with (
+            patch(self._URL_PATCH, return_value=None),
+            patch(self._PASSWORD_PATCH, return_value=None),
+            patch.object(DataExplorerQueryClient, "_provision_readonly_role", return_value=None) as provision,
+        ):
             assert DataExplorerQueryClient._ensure_explorer_engine() is None
+        provision.assert_called_once_with()
         assert DataExplorerQueryClient._shared_explorer_engine is None
 
     def test_accepts_dedicated_readonly_role(self):
@@ -1505,16 +1524,17 @@ class TestSqlConsoleReadOnlyRoleBoundary:
         engine.dispose.assert_not_called()
 
     @pytest.mark.parametrize(
-        "identity_row",
+        "identity_row,managed_select_count",
         [
-            ("postgres", False, False),  # 身份不符：主库账号（可读 agent_*）
-            ("qtrading_explorer_ro", True, False),  # 超级用户
-            ("qtrading_explorer_ro", False, True),  # BYPASSRLS
-            None,  # 角色不存在 / 查询无行
+            (("postgres", False, False), 0),  # 身份不符：主库账号（可读 agent_*）
+            (("qtrading_explorer_ro", True, False), 0),  # 超级用户
+            (("qtrading_explorer_ro", False, True), 0),  # BYPASSRLS
+            (None, 0),  # 角色不存在 / 查询无行
+            (("qtrading_explorer_ro", False, False), 1),  # 受管表被授权（如 PUBLIC GRANT）
         ],
     )
-    def test_rejects_non_least_privilege_identity(self, identity_row):
-        engine = self._fake_engine(identity_row)
+    def test_rejects_non_least_privilege_identity(self, identity_row, managed_select_count):
+        engine = self._fake_engine(identity_row, managed_select_count)
         with (
             patch(self._URL_PATCH, return_value="postgresql://someone:pw@localhost:5432/astock"),
             patch("data.persistence.data_explorer_query_client.sa.create_engine", return_value=engine),
@@ -1545,19 +1565,201 @@ class TestSqlConsoleReadOnlyRoleBoundary:
             assert DataExplorerQueryClient._ensure_explorer_engine() is None
         assert DataExplorerQueryClient._shared_explorer_engine is None
 
-    def test_url_resolution_failure_fails_closed(self):
-        with patch(self._URL_PATCH, side_effect=RuntimeError("keyring unavailable")):
-            assert DataExplorerQueryClient._ensure_explorer_engine() is None
-        assert DataExplorerQueryClient._shared_explorer_engine is None
+    def test_explicit_url_resolution_failure_falls_back_to_provisioning(self):
+        """显式 URL 读取异常不致命：降级到自动开通路径（仍做身份/权限自检）。"""
+        engine = self._fake_engine(("qtrading_explorer_ro", False, False))
+        with (
+            patch(self._URL_PATCH, side_effect=RuntimeError("keyring unavailable")),
+            patch(self._PASSWORD_PATCH, return_value=None),
+            patch.object(DataExplorerQueryClient, "_provision_readonly_role", return_value="pw") as provision,
+            patch(
+                "data.persistence.data_explorer_query_client.ConfigHandler.get_db_url",
+                return_value="postgresql+asyncpg://app:pw@localhost:5432/astock",
+            ),
+            patch("data.persistence.data_explorer_query_client.sa.create_engine", return_value=engine),
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is engine
+        provision.assert_called_once_with()
 
     def test_execute_sql_reports_actionable_error_without_secrets(self):
         dm = DataExplorerQueryClient()
-        with patch(self._URL_PATCH, return_value=None):
+        with (
+            patch(self._URL_PATCH, return_value=None),
+            patch(self._PASSWORD_PATCH, return_value=None),
+            patch.object(DataExplorerQueryClient, "_provision_readonly_role", return_value=None),
+        ):
             result = dm.execute_sql("SELECT 1")
         assert result["success"] is False
         assert "QTRADING_EXPLORER_READONLY_DATABASE_URL" in result["error"]
         # R9: 错误消息不得包含连接串/口令形态的内容
         assert "://" not in result["error"]
+
+
+class TestReadOnlyRoleAutoProvision:
+    """D02-01 增量：默认（内置 PG）模式下自动开通只读角色，保留 fail-closed。
+
+    首次执行裸 SQL 时用应用自身高权连接幂等开通 ``qtrading_explorer_ro``（随机口令 +
+    最小授权），口令存 keyring、连接 URL 由主连接派生；任何一步失败即拒绝裸 SQL。
+    """
+
+    _URL_PATCH = "data.persistence.data_explorer_query_client.get_explorer_readonly_db_url"
+    _PASSWORD_PATCH = "data.persistence.data_explorer_query_client.get_explorer_readonly_password"
+    _APP_URL_PATCH = "data.persistence.data_explorer_query_client.ConfigHandler.get_db_url"
+    _CREATE_PATCH = "data.persistence.data_explorer_query_client.sa.create_engine"
+    _PROVISION_PATCH = "data.persistence.data_explorer_query_client._provision_readonly_role_blocking"
+
+    @staticmethod
+    def _verified_engine():
+        engine = MagicMock()
+        engine.dialect.name = "postgresql"
+        conn = MagicMock()
+        identity_result = MagicMock()
+        identity_result.fetchone.return_value = ("qtrading_explorer_ro", False, False)
+        managed_result = MagicMock()
+        managed_result.scalar.return_value = 0
+        conn.execute.side_effect = lambda stmt, *a, **k: (
+            managed_result if "has_table_privilege" in str(stmt) else identity_result
+        )
+        engine.connect.return_value.__enter__ = MagicMock(return_value=conn)
+        engine.connect.return_value.__exit__ = MagicMock(return_value=False)
+        return engine
+
+    def test_provisioning_ddl_excludes_managed_tables(self):
+        """DDL 只逐表授予非受管表，且受管清单与 _BLOCKED_TABLE_NAMES 保持同步。"""
+        from data.persistence.data_explorer_query_client import (
+            _BLOCKED_TABLE_NAMES,
+            _PROVISION_ROLE_SQL,
+            _ROLE_MANAGED_ACCESS_CHECK_SQL,
+        )
+
+        assert "GRANT SELECT ON ALL TABLES" not in _PROVISION_ROLE_SQL
+        assert "REVOKE ALL ON ALL TABLES IN SCHEMA public FROM qtrading_explorer_ro" in _PROVISION_ROLE_SQL
+        assert "agent\\_%" in _PROVISION_ROLE_SQL
+        for name in _BLOCKED_TABLE_NAMES:
+            assert name in _PROVISION_ROLE_SQL
+            assert name in _ROLE_MANAGED_ACCESS_CHECK_SQL
+        # R4：口令只能经 GUC 绑定参数进入 DDL，不得拼接进 SQL 文本
+        assert "provision_pw" in _PROVISION_ROLE_SQL
+        assert ":pw" not in _PROVISION_ROLE_SQL
+
+    def test_provision_generates_random_password_and_persists(self):
+        """随机口令（不复用常量）→ 执行 DDL → 存 keyring；返回同一口令。"""
+        with (
+            patch(self._PROVISION_PATCH) as provision_ddl,
+            patch(
+                "data.persistence.data_explorer_query_client.save_explorer_readonly_password",
+                return_value=True,
+            ) as save,
+        ):
+            first = DataExplorerQueryClient._provision_readonly_role()
+            second = DataExplorerQueryClient._provision_readonly_role()
+
+        assert first is not None and len(first) >= 32
+        assert first != second  # 每次开通风转新口令
+        assert provision_ddl.call_count == 2
+        assert provision_ddl.call_args[0][0] == second
+        save.assert_called_with(second)
+        assert save.call_count == 2
+
+    def test_provisioning_failure_returns_none_and_skips_keyring(self):
+        with (
+            patch(self._PROVISION_PATCH, side_effect=RuntimeError("permission denied")),
+            patch(
+                "data.persistence.data_explorer_query_client.save_explorer_readonly_password",
+            ) as save,
+        ):
+            assert DataExplorerQueryClient._provision_readonly_role() is None
+        save.assert_not_called()
+
+    def test_first_use_provisions_then_builds_verified_engine(self):
+        engine = self._verified_engine()
+        with (
+            patch(self._URL_PATCH, return_value=None),
+            patch(self._PASSWORD_PATCH, return_value=None),
+            patch.object(
+                DataExplorerQueryClient, "_provision_readonly_role", return_value="provisioned-pw"
+            ) as provision,
+            patch(self._APP_URL_PATCH, return_value="postgresql+asyncpg://app:pw@localhost:5432/astock"),
+            patch(self._CREATE_PATCH, return_value=engine) as create,
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is engine
+        provision.assert_called_once_with()
+        # 只读 URL 由主连接派生：仅替换身份，host/port/db 复用
+        readonly_url = create.call_args[0][0]
+        assert "qtrading_explorer_ro" in readonly_url
+        assert "localhost:5432/astock" in readonly_url
+        assert "+asyncpg" not in readonly_url
+
+    def test_existing_password_skips_provisioning(self):
+        engine = self._verified_engine()
+        with (
+            patch(self._URL_PATCH, return_value=None),
+            patch(self._PASSWORD_PATCH, return_value="stored-pw"),
+            patch.object(DataExplorerQueryClient, "_provision_readonly_role") as provision,
+            patch(self._APP_URL_PATCH, return_value="postgresql+asyncpg://app:pw@localhost:5432/astock"),
+            patch(self._CREATE_PATCH, return_value=engine),
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is engine
+        provision.assert_not_called()
+
+    def test_dropped_role_recovers_by_reprovisioning(self):
+        """角色被外部误删（旧口令连不上/自检失败）→ 重新开通并轮转口令。"""
+        dropped = MagicMock()
+        dropped.dialect.name = "postgresql"
+        conn = MagicMock()
+        conn.execute.side_effect = RuntimeError("role does not exist")
+        dropped.connect.return_value.__enter__ = MagicMock(return_value=conn)
+        dropped.connect.return_value.__exit__ = MagicMock(return_value=False)
+        engine = self._verified_engine()
+
+        with (
+            patch(self._URL_PATCH, return_value=None),
+            patch(self._PASSWORD_PATCH, return_value="stale-pw"),
+            patch.object(DataExplorerQueryClient, "_provision_readonly_role", return_value="fresh-pw") as provision,
+            patch(self._APP_URL_PATCH, return_value="postgresql+asyncpg://app:pw@localhost:5432/astock"),
+            patch(self._CREATE_PATCH, side_effect=[dropped, engine]) as create,
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is engine
+
+        provision.assert_called_once_with()
+        dropped.dispose.assert_called_once_with()
+        assert "fresh-pw" in create.call_args_list[1][0][0]
+        assert "stale-pw" in create.call_args_list[0][0][0]
+
+    def test_concurrent_first_use_provisions_only_once(self):
+        """多线程首次同时触发（对应多协程并发）只做一次开通，且共享同一引擎。"""
+        engine = self._verified_engine()
+        calls = []
+
+        def _slow_provision(_cls=None):
+            calls.append(1)
+            time.sleep(0.05)
+            return "pw-once"
+
+        results: list[object] = []
+        barrier = threading.Barrier(4)
+
+        def _worker():
+            barrier.wait()
+            results.append(DataExplorerQueryClient._ensure_explorer_engine())
+
+        with (
+            patch(self._URL_PATCH, return_value=None),
+            patch(self._PASSWORD_PATCH, return_value=None),
+            patch.object(DataExplorerQueryClient, "_provision_readonly_role", side_effect=_slow_provision),
+            patch(self._APP_URL_PATCH, return_value="postgresql+asyncpg://app:pw@localhost:5432/astock"),
+            patch(self._CREATE_PATCH, return_value=engine) as create,
+        ):
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10)
+
+        assert len(calls) == 1
+        assert len(results) == 4
+        assert all(result is engine for result in results)
+        assert create.call_count == 1
 
 
 class TestSqlConsoleQuotedIdentifierBypass:

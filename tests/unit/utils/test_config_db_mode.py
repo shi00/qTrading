@@ -234,3 +234,47 @@ class TestExplorerReadOnlyCredentials:
 
         # fail-closed 的前提：未配置必须返回 None，由调用方拒绝裸 SQL（R21：不得伪装为可用）
         assert db_mod.get_explorer_readonly_db_url() is None
+
+    def test_password_roundtrip_registers_secret(self, monkeypatch) -> None:
+        """自动开通口令：keyring 读写 + DataSanitizer 注册（R10/R9），不落日志。"""
+        from utils.config import db as db_mod
+
+        store: dict[str, str] = {}
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "set_password",
+            lambda service, item, value: store.__setitem__(item, value),
+        )
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "get_password",
+            lambda service, item: store.get(item),
+        )
+        recorder = _SecretRecorder()
+        monkeypatch.setattr(db_mod, "DataSanitizer", recorder)
+
+        assert db_mod.save_explorer_readonly_password("rotated-secret-value") is True
+        assert store[db_mod.EXPLORER_READONLY_PASSWORD_KEYRING_ITEM] == "rotated-secret-value"
+        assert db_mod.get_explorer_readonly_password() == "rotated-secret-value"
+        assert recorder.values == ["rotated-secret-value", "rotated-secret-value"]
+
+    def test_password_unavailable_returns_none(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "get_password",
+            lambda *_args: (_ for _ in ()).throw(RuntimeError("keyring unavailable")),
+        )
+        assert db_mod.get_explorer_readonly_password() is None
+
+    def test_password_save_failure_returns_false(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "set_password",
+            lambda *_args: (_ for _ in ()).throw(RuntimeError("keyring locked")),
+        )
+        assert db_mod.save_explorer_readonly_password("rotated-secret-value") is False
+        assert db_mod.save_explorer_readonly_password("") is False

@@ -34,6 +34,8 @@ AGENT_MIGRATION_KEYRING_ITEM = "agent_migration_db_url"
 EXPLORER_READONLY_DB_URL_ENV = "QTRADING_EXPLORER_READONLY_DATABASE_URL"
 #: 未设置环境变量时从 keyring 读取同一 URL 的存储项名。
 EXPLORER_READONLY_KEYRING_ITEM = "explorer_readonly_db_url"
+#: 自动开通模式（无显式 URL 时）持久化的只读角色口令存储项名（D02-01 增量）。
+EXPLORER_READONLY_PASSWORD_KEYRING_ITEM = "explorer_readonly_password"
 
 
 class DatabaseMode(StrEnum):
@@ -391,6 +393,43 @@ def get_explorer_readonly_db_url() -> str | None:
         _register_url_password(url)
         return url
     return None
+
+
+def get_explorer_readonly_password() -> str | None:
+    """自动开通的只读角色口令（keyring；未开通时返回 ``None``）。
+
+    仅存口令而非完整 URL：host/port/database 每次由应用主连接派生（内置 sidecar
+    端口可变），避免持久化一份会过期的连接串。R10：只能来自 keyring；R9：返回值
+    注册到 :class:`DataSanitizer` 且不写日志。
+    """
+    try:
+        stored = cfg.keyring.get_password(cfg.KEYRING_SERVICE_NAME, EXPLORER_READONLY_PASSWORD_KEYRING_ITEM)
+    # NOTE(lazy): keyring 操作失败降级为「未开通」. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 项目统一 keyring 可用性预检落地时复用.
+    except Exception as e:
+        cfg.logger.debug(
+            "Keyring get_password for explorer read-only password failed: %s", DataSanitizer.sanitize_error(e)
+        )
+        return None
+    if stored and stored.strip():
+        password = stored.strip()
+        DataSanitizer.register_secret(password, sensitive_slot=True)
+        return password
+    return None
+
+
+def save_explorer_readonly_password(password: str) -> bool:
+    """持久化自动开通的只读角色口令到 keyring（R10；失败返回 ``False``）。"""
+    if not password:
+        return False
+    try:
+        cfg.keyring.set_password(cfg.KEYRING_SERVICE_NAME, EXPLORER_READONLY_PASSWORD_KEYRING_ITEM, password)
+    except Exception as e:
+        cfg.logger.warning(
+            "Keyring set_password for explorer read-only password failed: %s", DataSanitizer.sanitize_error(e)
+        )
+        return False
+    DataSanitizer.register_secret(password, sensitive_slot=True)
+    return True
 
 
 def _register_url_password(url: str) -> None:

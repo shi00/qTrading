@@ -3,37 +3,28 @@
 SQL 控制台的越界直读防护分两层，**两层必须同时在位**：
 
 1. **数据库角色最小权限（主防线，真正的安全边界）**：``execute_sql`` 使用**独立低权限
-   LOGIN 角色**的专用连接（URL 来自环境变量 ``QTRADING_EXPLORER_READONLY_DATABASE_URL``
-   或 keyring 项 ``explorer_readonly_db_url``），会话身份 ``session_user`` 即受限只读
-   角色——单条 SELECT 内 ``set_config('role','none',true)`` 只会回到同一个受限角色，
+   LOGIN 角色** ``qtrading_explorer_ro`` 的专用连接，会话身份 ``session_user`` 即受限
+   只读角色——单条 SELECT 内 ``set_config('role','none',true)`` 只会回到同一个受限角色，
    无法提权。该角色只对公开业务表有 ``SELECT``，``agent_*``（迁移 0048 的原始体/模型
    可见/公开导出三表示）与 ``app_state`` 无任何权限；``query_to_xml``／``table_to_xml``
-   等执行器为 SECURITY INVOKER，受限角色下同样读不到受管表。角色创建属部署职责
-   （应用不在迁移/启动时建角色），DBA 一次性执行::
+   等执行器为 SECURITY INVOKER，受限角色下同样读不到受管表。
 
-       CREATE ROLE qtrading_explorer_ro LOGIN PASSWORD '<部署时注入>'
-           NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
-       GRANT CONNECT ON DATABASE <database> TO qtrading_explorer_ro;
-       GRANT USAGE ON SCHEMA public TO qtrading_explorer_ro;
-       REVOKE ALL ON ALL TABLES IN SCHEMA public FROM qtrading_explorer_ro;
-       DO $$
-       DECLARE tbl text;
-       BEGIN
-         FOR tbl IN
-           SELECT tablename FROM pg_tables
-           WHERE schemaname = 'public'
-             AND tablename NOT LIKE 'agent\\_%'
-             AND tablename <> 'app_state'
-         LOOP
-           EXECUTE format('GRANT SELECT ON TABLE public.%I TO qtrading_explorer_ro', tbl);
-         END LOOP;
-       END $$;
+   **角色来源两选一**：
+   - *自动开通（默认）*：首次需要执行裸 SQL 时，用应用自身（高权）连接在独立 async
+     引擎上幂等执行 ``_PROVISION_ROLE_SQL``——随机口令（``secrets.token_urlsafe``，
+     仅经事务级 GUC + ``format(%L)`` 进入 DDL，不落日志/文件）、建或收敛角色属性、
+     ``CONNECT``/``USAGE``、``REVOKE ALL`` 后仅对非受管表逐表 ``GRANT SELECT``；口令
+     存 keyring（``explorer_readonly_password``），只读连接 URL 由主连接派生。
+     角色被外部误删/口令失效时自动重开通（轮转口令）；开通失败即 fail-closed。
+   - *运维托管*：设 ``QTRADING_EXPLORER_READONLY_DATABASE_URL`` 或 keyring 项
+     ``explorer_readonly_db_url``（完整 URL），此时不自动开通（适合外置生产 PG）。
 
-   每次迁移新增表后重跑「收回 + 逐表授予」块（默认权限会覆盖新表，故需重跑）。
-   **fail-closed**：未配置专用连接 URL、建连失败、或连接身份不是 ``qtrading_explorer_ro``
-   （含 SUPERUSER / BYPASSRLS）时直接拒绝执行裸 SQL，绝不回退主库引擎。
+   **fail-closed**：无法建立「``session_user`` 为 ``qtrading_explorer_ro``、非 SUPERUSER/
+   BYPASSRLS、且对受管表无 SELECT」的连接时直接拒绝执行裸 SQL，绝不回退主库引擎。
    **不得**再用 ``SET LOCAL ROLE`` 充当边界：它不改变 ``session_user``，超级用户会话下
    单条 SELECT 只要 ``set_config('role','none',true)`` 就能提权回 ``session_user``。
+   迁移新增表后，下一次「重开通」（角色删除/口令失效）才刷新授权清单；长期驻留会话
+   期间新增的表对控制台不可见属于可接受的收紧（不泄露优于可用）。
 
 2. **应用层前置校验（快失败提示，非安全边界）**：``validate_read_only_sql`` 拒绝
    多语句、非 SELECT、危险关键字、受管标识符（``agent_*``／``app_state``／
@@ -50,22 +41,31 @@ SQL 控制台的越界直读防护分两层，**两层必须同时在位**：
    字符串常量里，词法上只是普通字面量；因此必须依赖第 1 层兜底。
 """
 
+import asyncio
 import contextlib
 import datetime
 import decimal
 import logging
 import re
+import secrets
 import threading
 import typing
 
 import pandas as pd
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.pool import NullPool
 
 from data.sync.base import safe_error
-from utils.config.db import get_explorer_readonly_db_url
+from utils.config.db import (
+    get_explorer_readonly_db_url,
+    get_explorer_readonly_password,
+    save_explorer_readonly_password,
+)
 from utils.config_handler import ConfigHandler
 from utils.db_utils import get_db_pool_config, to_sync_db_url
 from utils.df_normalize import normalize_decimal_columns
+from utils.sanitizers import DataSanitizer
 
 logger = logging.getLogger(__name__)
 
@@ -96,13 +96,91 @@ _EXPLORER_ROLE = "qtrading_explorer_ro"
 # fail-closed 提示（R9：不含连接串/凭据；给出可操作的配置入口，不泄露具体值）。
 _SQL_CONSOLE_DISABLED_ERROR = (
     "Security Alert: SQL console is disabled because the dedicated read-only database role connection "
-    "is not configured or failed validation (set QTRADING_EXPLORER_READONLY_DATABASE_URL or keyring "
-    "item 'explorer_readonly_db_url'; the connection must authenticate as role 'qtrading_explorer_ro' "
-    "without SUPERUSER/BYPASSRLS)."
+    "could not be established or failed validation (automatic provisioning needs CREATEROLE/ownership "
+    "privileges on the application connection; alternatively set QTRADING_EXPLORER_READONLY_DATABASE_URL "
+    "or keyring item 'explorer_readonly_db_url'. The connection must authenticate as role "
+    "'qtrading_explorer_ro' without SUPERUSER/BYPASSRLS)."
 )
 
 # fail-closed 身份自检：session_user 必须是专用只读角色，且不具备 SUPERUSER/BYPASSRLS。
 _ROLE_IDENTITY_CHECK_SQL = "SELECT session_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = session_user"
+
+# fail-closed 权限自检：该角色不得对受管表（agent_* / app_state）持有 SELECT。
+# 覆盖「误授予 PUBLIC / 手工 GRANT」一类绕过 DDL 清单的提权来源。
+_ROLE_MANAGED_ACCESS_CHECK_SQL = (
+    "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p', 'v', 'm') "
+    "AND (left(c.relname, 6) = 'agent_' OR c.relname = 'app_state') "
+    "AND has_table_privilege(current_user, c.oid, 'SELECT')"
+)
+
+# ---- 只读角色自动开通（D02-01 增量：默认内置 PG 也要能用控制台） -------------------
+# 口令经「事务级 GUC」传入 DDL：``set_config`` 走绑定参数，DDL 内用 ``format(%L)``
+# 引用，避免任何字符串拼接式 SQL（R4）。GUC 名带 ``.`` 前缀属 PostgreSQL 允许的
+# 自定义选项，无需预先定义。
+_PROVISION_PASSWORD_GUC = "qtrading.explorer_pw"
+_SET_PROVISION_PASSWORD_SQL = "SELECT set_config('qtrading.explorer_pw', :pw, true)"
+
+# 幂等开通 / 轮转：建角色（存在则收敛属性）→ 轮转口令 → CONNECT/USAGE → 收回全部
+# 表/序列权限 → 逐表授予 SELECT，排除受管表（agent_* 与 _BLOCKED_TABLE_NAMES）。
+# 受管表清单在 SQL 内以字面量呈现（DO 块无法绑定参数），由单测断言与
+# _BLOCKED_TABLE_NAMES 保持同步；``%I`` 由服务端安全引用标识符，无注入面。
+_PROVISION_ROLE_SQL = """DO $$
+DECLARE
+  provision_pw text := current_setting('qtrading.explorer_pw', true);
+  tbl record;
+BEGIN
+  IF provision_pw IS NULL OR length(provision_pw) < 16 THEN
+    RAISE EXCEPTION 'explorer role provisioning password missing';
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'qtrading_explorer_ro') THEN
+    ALTER ROLE qtrading_explorer_ro WITH LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+  ELSE
+    CREATE ROLE qtrading_explorer_ro LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+  END IF;
+  EXECUTE format('ALTER ROLE qtrading_explorer_ro PASSWORD %L', provision_pw);
+  EXECUTE format('GRANT CONNECT ON DATABASE %I TO qtrading_explorer_ro', current_database());
+  GRANT USAGE ON SCHEMA public TO qtrading_explorer_ro;
+  REVOKE ALL ON ALL TABLES IN SCHEMA public FROM qtrading_explorer_ro;
+  REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM qtrading_explorer_ro;
+  FOR tbl IN
+    SELECT tablename FROM pg_tables
+    WHERE schemaname = 'public'
+      AND tablename NOT LIKE 'agent\\_%'
+      AND tablename <> 'app_state'
+  LOOP
+    EXECUTE format('GRANT SELECT ON TABLE public.%I TO qtrading_explorer_ro', tbl.tablename);
+  END LOOP;
+END $$;"""
+
+
+async def _provision_readonly_role_async(password: str) -> None:
+    """用应用自身（高权）连接在**独立 async 引擎**上执行幂等开通 DDL。
+
+    独立引擎 + ``NullPool``：该协程运行在调用方线程自建的短生命周期事件循环里，
+    不与 UI 主循环的 ``AsyncEngine`` 共享连接（asyncpg 连接绑定循环），用完即释放。
+    """
+    base_url = ConfigHandler.get_db_url()
+    if not base_url:
+        raise RuntimeError("database url is not configured")
+    engine = create_async_engine(
+        base_url,
+        poolclass=NullPool,
+        hide_parameters=True,
+        connect_args={"timeout": _CONNECT_TIMEOUT_SECONDS},
+    )
+    try:
+        async with engine.begin() as conn:
+            await conn.execute(sa.text(_SET_PROVISION_PASSWORD_SQL), {"pw": password})
+            await conn.execute(sa.text(_PROVISION_ROLE_SQL))
+    finally:
+        await engine.dispose()
+
+
+def _provision_readonly_role_blocking(password: str) -> None:
+    """在调用线程内以 ``asyncio.run`` 执行开通 DDL（R16：调用方已在工作线程上）。"""
+    asyncio.run(_provision_readonly_role_async(password))
+
 
 # 系统域标识符（schema）：双引号形态（如 "pg_catalog"）同样禁止。
 _BLOCKED_SCHEMA_IDENTIFIERS: frozenset[str] = frozenset({"pg_catalog", "information_schema"})
@@ -558,12 +636,12 @@ class DataExplorerQueryClient:
     def _ensure_explorer_engine(cls) -> sa.Engine | None:
         """惰性创建并自检 SQL 控制台专用只读引擎（D02-01 安全边界，fail-closed）。
 
-        未配置专用只读连接 URL、建连失败或身份自检不通过时返回 ``None``，由调用方
-        拒绝执行裸 SQL——**绝不回退** ``_shared_engine``（主库连接常为超级用户，
-        单条 SELECT 内 ``set_config('role','none',true)`` 即可提权）。
+        任何一步失败（开通 DDL 失败、建连失败、身份/权限自检不通过）均返回 ``None``，
+        由调用方拒绝执行裸 SQL——**绝不回退** ``_shared_engine``（主库连接常为超级
+        用户，单条 SELECT 内 ``set_config('role','none',true)`` 即可提权）。
 
-        身份自检在建连时执行一次：连接池内的连接全部继承同一 URL 的 ``session_user``，
-        故一次性校验即可覆盖后续所有查询。
+        并发安全：整个解析 + 开通 + 自检在 ``_engine_lock``（threading.Lock）内完成，
+        多线程/多协程首次同时触发只做一次初始化（不新增 asyncio 原语类属性，R11）。
         """
         if cls._shared_explorer_engine is not None:
             return cls._shared_explorer_engine
@@ -571,65 +649,141 @@ class DataExplorerQueryClient:
         with cls._engine_lock:
             if cls._shared_explorer_engine is not None:
                 return cls._shared_explorer_engine
-
-            try:
-                readonly_url = get_explorer_readonly_db_url()
-            except Exception as e:
-                logger.error(
-                    "[DataExplorerQueryClient] read-only connection resolution failed: %s",
-                    safe_error(e),
-                )
+            engine = cls._build_explorer_engine()
+            if engine is None:
                 return None
-            if not readonly_url:
-                logger.warning(
-                    "[DataExplorerQueryClient] SQL console disabled: dedicated read-only role connection is not configured."
-                )
-                return None
-
-            engine: sa.Engine | None = None
-            try:
-                engine = sa.create_engine(
-                    to_sync_db_url(readonly_url),
-                    echo=False,
-                    # R9：异常消息/日志不得回显连接串中的凭据与绑定参数
-                    hide_parameters=True,
-                    connect_args={"connect_timeout": _CONNECT_TIMEOUT_SECONDS},
-                    **get_db_pool_config(),
-                )
-                if not cls._verify_explorer_identity(engine):
-                    logger.error(
-                        "[DataExplorerQueryClient] SQL console disabled: connection identity must be role '%s' "
-                        "without SUPERUSER/BYPASSRLS.",
-                        _EXPLORER_ROLE,
-                    )
-                    engine.dispose()
-                    return None
-            except Exception as e:
-                if engine is not None:
-                    with contextlib.suppress(Exception):
-                        engine.dispose()
-                logger.error(
-                    "[DataExplorerQueryClient] SQL console read-only engine init failed: %s",
-                    safe_error(e),
-                )
-                return None
-
             cls._shared_explorer_engine = engine
             return engine
 
+    @classmethod
+    def _build_explorer_engine(cls) -> sa.Engine | None:
+        """解析连接来源并建连自检（调用方须持有 ``_engine_lock``）。"""
+        # 1) 显式配置（环境变量 / keyring URL）：由运维托管，不做自动开通。
+        explicit_url = cls._resolve_explicit_url()
+        if explicit_url is not None:
+            return cls._create_verified_engine(explicit_url)
+
+        # 2) 已有自动开通口令：直连（避免每次启动都轮转口令）。
+        password = get_explorer_readonly_password()
+        if password:
+            candidate = cls._readonly_url_from_password(password)
+            if candidate is not None:
+                engine = cls._create_verified_engine(candidate)
+                if engine is not None:
+                    return engine
+
+        # 3) 首次开通 / 角色被外部误删后的恢复：随机口令 + 幂等 DDL + 重新建连自检。
+        provisioned = cls._provision_readonly_role()
+        if provisioned is None:
+            return None
+        candidate = cls._readonly_url_from_password(provisioned)
+        if candidate is None:
+            logger.error("[DataExplorerQueryClient] SQL console disabled: application DB url is not usable.")
+            return None
+        return cls._create_verified_engine(candidate)
+
+    @staticmethod
+    def _resolve_explicit_url() -> str | None:
+        """读取运维显式配置的只读连接 URL（未配置返回 ``None``）。"""
+        try:
+            return get_explorer_readonly_db_url()
+        except Exception as e:
+            logger.error(
+                "[DataExplorerQueryClient] read-only connection resolution failed: %s",
+                safe_error(e),
+            )
+            return None
+
+    @staticmethod
+    def _readonly_url_from_password(password: str) -> str | None:
+        """由应用主连接串派生只读角色连接 URL（host/port/db 复用，仅替换身份）。"""
+        try:
+            base_url = ConfigHandler.get_db_url()
+        except Exception as e:
+            logger.error("[DataExplorerQueryClient] application DB url lookup failed: %s", safe_error(e))
+            return None
+        if not base_url:
+            return None
+        try:
+            url = sa.engine.url.make_url(base_url).set(username=_EXPLORER_ROLE, password=password)
+            return url.render_as_string(hide_password=False)
+        except Exception as e:
+            # R9：异常消息可能回显连接串，统一脱敏
+            logger.error("[DataExplorerQueryClient] read-only url derivation failed: %s", safe_error(e))
+            return None
+
+    @classmethod
+    def _create_verified_engine(cls, readonly_url: str) -> sa.Engine | None:
+        """给定只读连接串建引擎并自检；不通过则释放并返回 ``None``（fail-closed）。"""
+        engine: sa.Engine | None = None
+        try:
+            engine = sa.create_engine(
+                to_sync_db_url(readonly_url),
+                echo=False,
+                # R9：异常消息/日志不得回显连接串中的凭据与绑定参数
+                hide_parameters=True,
+                connect_args={"connect_timeout": _CONNECT_TIMEOUT_SECONDS},
+                **get_db_pool_config(),
+            )
+            if not cls._verify_explorer_identity(engine):
+                logger.error(
+                    "[DataExplorerQueryClient] SQL console disabled: connection identity must be role '%s' "
+                    "without SUPERUSER/BYPASSRLS and without SELECT on managed tables.",
+                    _EXPLORER_ROLE,
+                )
+                engine.dispose()
+                return None
+        except Exception as e:
+            if engine is not None:
+                with contextlib.suppress(Exception):
+                    engine.dispose()
+            logger.error(
+                "[DataExplorerQueryClient] SQL console read-only engine init failed: %s",
+                safe_error(e),
+            )
+            return None
+        return engine
+
+    @staticmethod
+    def _provision_readonly_role() -> str | None:
+        """幂等开通/轮转专用只读角色，返回新口令（失败返回 ``None``）。
+
+        口令由 ``secrets.token_urlsafe`` 随机生成，仅经 GUC 绑定参数进入 DDL，
+        成功后存 keyring（R10：不硬编码、不落日志/文件；R9：注册到 DataSanitizer）。
+        开通 DDL 走**独立 async 引擎**，由 ``asyncio.run`` 在当前（线程池）线程的
+        短生命周期事件循环上执行，不阻塞 UI 事件循环（R16）。
+        """
+        password = secrets.token_urlsafe(32)
+        DataSanitizer.register_secret(password, sensitive_slot=True)
+        try:
+            _provision_readonly_role_blocking(password)
+        except Exception as e:
+            logger.error("[DataExplorerQueryClient] read-only role provisioning failed: %s", safe_error(e))
+            return None
+        if not save_explorer_readonly_password(password):
+            # 口令未持久化不影响本次会话，下次启动会重新开通（幂等）
+            logger.warning(
+                "[DataExplorerQueryClient] read-only role password could not be persisted to keyring; "
+                "provisioning will repeat on next start."
+            )
+        return password
+
     @staticmethod
     def _verify_explorer_identity(engine: sa.Engine) -> bool:
-        """校验连接身份为 ``_EXPLORER_ROLE`` 且不具备 SUPERUSER / BYPASSRLS。
+        """校验连接身份与最小权限（fail-closed）。
 
-        非 PostgreSQL 方言一律视为不通过（SQL 控制台仅支持 PostgreSQL）。
+        要求：``session_user`` 为 ``_EXPLORER_ROLE``、不具备 SUPERUSER/BYPASSRLS、
+        且对受管表（``agent_*`` / ``app_state``）无 SELECT 权限。非 PostgreSQL 方言
+        一律视为不通过（SQL 控制台仅支持 PostgreSQL）。
         """
         if engine.dialect.name != "postgresql":
             return False
         with engine.connect() as conn:
             row = conn.execute(sa.text(_ROLE_IDENTITY_CHECK_SQL)).fetchone()
-        if row is None:
-            return False
-        return row[0] == _EXPLORER_ROLE and not bool(row[1]) and not bool(row[2])
+            if row is None or row[0] != _EXPLORER_ROLE or bool(row[1]) or bool(row[2]):
+                return False
+            managed = conn.execute(sa.text(_ROLE_MANAGED_ACCESS_CHECK_SQL)).scalar()
+            return managed == 0
 
     @property
     def _engine(self) -> sa.Engine | None:
