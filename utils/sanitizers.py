@@ -243,12 +243,25 @@ class DataSanitizer:
         re.IGNORECASE,
     )
 
+    # 值部优先匹配成对引号（`api_key='sk-...'` / `password="..."`，含引号内空格），
+    # 再退回无引号形态。旧值部 `[^\s,;\"']+` 遇引号即整体失配，带引号凭据原文泄露
+    # （D01-05，R9）。引号形态被替换为 `key=***`，不保留引号内容。
     _PATTERN_STANDALONE_KEY_VALUE = re.compile(
-        r"\b(api_key|apikey|api-key|secret|token|password|access_token|refresh_token|credentials|credential|private_key|passphrase)\s*=\s*[^\s,;\"']+",
+        r"\b(api_key|apikey|api-key|secret|token|password|access_token|refresh_token|credentials|credential|private_key|passphrase)\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s,;\"']+)",
         re.IGNORECASE,
     )
 
     _PATTERN_BEARER = re.compile(r"Bearer\s+[^\s\"']+", re.IGNORECASE)
+
+    # D01-05（R9）：Authorization 头凭证。`_PATTERN_BEARER` 只覆盖 Bearer 方案，
+    # Basic / Token / ApiKey 方案在异常消息与 header repr（`{'Authorization': ...}`）
+    # 中原文泄露。允许 `:`（含全角）/`=` 分隔与分隔符两侧引号；值部排除引号/逗号/
+    # 分号并设长度上限，避免吞掉同段后续字段。
+    # 已知取舍：被遮蔽值自身恰为 `basic auth` 等普通词时会过度遮蔽（脱敏优先）。
+    _PATTERN_AUTH_HEADER = re.compile(
+        r"\bauthorization\b['\"]?\s*[:：=]\s*['\"]?(basic|bearer|token|apikey)['\"]?\s+[^\s,;\"']{1,4096}",
+        re.IGNORECASE,
+    )
 
     _PATTERN_COLON_KEY_VALUE = re.compile(
         r"\b(api_key|apikey|api-key|secret|token|password|access_token|refresh_token|credentials|credential|private_key|passphrase)\s*[:：]\s*[^\s,;\"']+",
@@ -265,6 +278,14 @@ class DataSanitizer:
     # 误报率（可能命中 hash、UUID、长标识符等正常值）。register_secret 精确匹配
     # 优先，此规则只兜底未注册的裸 token。
     _PATTERN_BARE_TOKEN = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z0-9]{32,64}(?![A-Za-z0-9_])")
+
+    # D01-05（R9）：`sk-` 前缀 API Key 与 JWT 裸 token 兜底。`_PATTERN_BARE_TOKEN`
+    # 只认连续字母数字串，`-`（sk-）与 `.`（JWT）都使其失配。长度下限 16 抑制
+    # `sk-learn` / `risk-based` 类误报（后者另由前置字符断言排除），上限抑制回溯。
+    _PATTERN_SK_TOKEN = re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_\-]{16,256}(?![A-Za-z0-9_\-])")
+    _PATTERN_JWT_TOKEN = re.compile(
+        r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{8,4096}(?:\.[A-Za-z0-9_\-]{8,4096}){2}(?![A-Za-z0-9_\-])"
+    )
 
     # Space-separated key-value with known secret prefixes (sk-, pk-, key-, eyJ for JWT)
     _PATTERN_SPACE_KEY_VALUE = re.compile(
@@ -399,7 +420,13 @@ class DataSanitizer:
 
         msg = DataSanitizer._PATTERN_URL_CREDENTIALS.sub(DataSanitizer._mask_url_userinfo, msg)
 
+        msg = DataSanitizer._PATTERN_AUTH_HEADER.sub(r"Authorization: \1 ***", msg)
+
         msg = DataSanitizer._PATTERN_BEARER.sub("Bearer ***", msg)
+
+        msg = DataSanitizer._PATTERN_SK_TOKEN.sub("sk-***", msg)
+
+        msg = DataSanitizer._PATTERN_JWT_TOKEN.sub("eyJ***", msg)
 
         msg = DataSanitizer._PATTERN_WIN_PATH.sub("<PATH>", msg)
 
@@ -437,7 +464,10 @@ class DataSanitizer:
                 line = DataSanitizer._PATTERN_JSON_KEY_VALUE.sub(r'"\1": "***"', line)
                 line = DataSanitizer._PATTERN_SPACE_KEY_VALUE.sub(r"\1 ***", line)
                 line = DataSanitizer._PATTERN_URL_CREDENTIALS.sub(DataSanitizer._mask_url_userinfo, line)
+                line = DataSanitizer._PATTERN_AUTH_HEADER.sub(r"Authorization: \1 ***", line)
                 line = DataSanitizer._PATTERN_BEARER.sub("Bearer ***", line)
+                line = DataSanitizer._PATTERN_SK_TOKEN.sub("sk-***", line)
+                line = DataSanitizer._PATTERN_JWT_TOKEN.sub("eyJ***", line)
                 line = DataSanitizer._PATTERN_WIN_PATH.sub("<PATH>", line)
                 line = DataSanitizer._PATTERN_UNIX_PATH.sub("<PATH>", line)
                 # 精确替换已注册 secret（与主流程一致）
@@ -543,13 +573,14 @@ class DataSanitizer:
 
     @classmethod
     def _apply_text_rules(cls, text: str) -> str:
-        """对字符串叶子应用 URL、PII 与键值/Bearer 凭据规则。
+        """对字符串叶子应用 URL、PII 与键值/Authorization/Bearer/裸 token 凭据规则。
 
         URL 凭证规则必须先于 PII：`_PATTERN_EMAIL` 会把 `Secret!123@proxy.corp.com`
         这类 userinfo 当作邮箱整段替换为 `***` 并吃掉 `@`，使随后的
         `_PATTERN_URL_CREDENTIALS` 失配、密码前缀以明文进入日志或诊断包（R9）。
         该顺序与 :meth:`sanitize_error` 一致；随后补齐键值（``api_key=`` /
-        ``token:`` / JSON / 空格分隔）与 Bearer 规则，使未预注册 secret 时同样
+        ``token:`` / JSON / 空格分隔）、Authorization 头（Basic/Bearer/Token/
+        ApiKey，D01-05）与 `sk-` / JWT 裸 token 兜底，使未预注册 secret 时同样
         不泄露（R9）。不做路径清洗。
         """
         text = cls._PATTERN_URL_CREDENTIALS.sub(cls._mask_url_userinfo, text)
@@ -559,7 +590,10 @@ class DataSanitizer:
         text = cls._PATTERN_COLON_KEY_VALUE.sub(r"\1: ***", text)
         text = cls._PATTERN_JSON_KEY_VALUE.sub(r'"\1": "***"', text)
         text = cls._PATTERN_SPACE_KEY_VALUE.sub(r"\1 ***", text)
+        text = cls._PATTERN_AUTH_HEADER.sub(r"Authorization: \1 ***", text)
         text = cls._PATTERN_BEARER.sub("Bearer ***", text)
+        text = cls._PATTERN_SK_TOKEN.sub("sk-***", text)
+        text = cls._PATTERN_JWT_TOKEN.sub("eyJ***", text)
         return text
 
     @classmethod

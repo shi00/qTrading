@@ -303,6 +303,145 @@ class TestSanitizeError:
         assert "***" in result
 
 
+# D01-05 / R9：带引号键值与 Authorization 头凭证脱敏。
+# 下列凭据均为显式构造的假值，非真实密钥（R10）。
+_FAKE_QUOTED_API_KEY = "sk-proj-UNIT1234567890abcdef"
+_FAKE_SK_TOKEN = "sk-UNITabcdef1234567890ABCDEF"
+_FAKE_JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1bml0LXRlc3QifQ.c2lnbmF0dXJlLXVuaXQtdGVzdA"
+_FAKE_BASIC_CRED = "dXNlcjpwYXNzd29yZA=="
+_FAKE_SHORT_CRED = "dXNlcjpwYXNz"
+
+
+class TestQuotedCredentialValues:
+    """D01-05（R9）：`key='...'` / `key="..."` 带引号键值不得泄露明文。
+
+    缺陷背景：`_PATTERN_STANDALONE_KEY_VALUE` 值部为 `[^\\s,;\"']+`，遇引号即失配，
+    第三方库异常或 repr 文本中的 `api_key='sk-...'`、`password="..."` 原样进入
+    日志与诊断包（本机实测原文泄露）。
+    """
+
+    def test_single_quoted_api_key_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError(f"upstream error: api_key='{_FAKE_QUOTED_API_KEY}'"))
+        assert _FAKE_QUOTED_API_KEY not in result
+        assert "api_key=***" in result
+
+    def test_double_quoted_password_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError('login failed: password="hunter2-unit-test"'))
+        assert "hunter2-unit-test" not in result
+        assert "password=***" in result
+
+    def test_quoted_value_with_inner_space_masked(self):
+        """引号内的空格不应提前截断匹配（旧值部 `[^\\s...]` 只到空格）"""
+        result = DataSanitizer.sanitize_error(ValueError("payload: secret='alpha beta gamma'"))
+        assert "alpha beta gamma" not in result
+        assert "secret=***" in result
+
+    def test_quoted_value_masked_in_dict_leaf(self):
+        result = DataSanitizer.sanitize_dict({"detail": f"token='{_FAKE_SK_TOKEN}'"})
+        assert _FAKE_SK_TOKEN not in result["detail"]
+        assert "token=***" in result["detail"]
+
+    def test_colon_quoted_value_still_masked(self):
+        """冒号 + 引号形态由 `_PATTERN_JSON_KEY_VALUE` 覆盖（回归保护）"""
+        result = DataSanitizer.sanitize_error(ValueError('config: password: "hunter2-unit-test"'))
+        assert "hunter2-unit-test" not in result
+
+
+class TestAuthorizationHeaderCredentials:
+    """D01-05（R9）：`Authorization: Basic/Bearer/Token/ApiKey` 头凭证脱敏。
+
+    缺陷背景：`_PATTERN_BEARER` 只覆盖 Bearer 方案，Basic/Token/ApiKey 方案在异常
+    消息与 header repr 中原文泄露；全仓此前无 Authorization 头规则。
+    """
+
+    def test_basic_scheme_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError(f"headers: Authorization: Basic {_FAKE_BASIC_CRED}"))
+        assert _FAKE_BASIC_CRED not in result
+        assert "Authorization: Basic ***" in result
+
+    def test_token_scheme_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError("Authorization: Token unit-token-value-123"))
+        assert "unit-token-value-123" not in result
+        assert "Authorization: Token ***" in result
+
+    def test_apikey_scheme_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError("Authorization: ApiKey unit-api-key-value"))
+        assert "unit-api-key-value" not in result
+        assert "Authorization: ApiKey ***" in result
+
+    def test_bearer_scheme_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError(f"Authorization: Bearer {_FAKE_SK_TOKEN}"))
+        assert _FAKE_SK_TOKEN not in result
+        assert "Bearer ***" in result
+
+    def test_dict_repr_header_masked(self):
+        """header 以 dict repr 形式出现（`{'Authorization': 'Basic ...'}`）同样遮蔽"""
+        result = DataSanitizer.sanitize_error(ValueError("{'Authorization': 'Basic " + _FAKE_SHORT_CRED + "'}"))
+        assert _FAKE_SHORT_CRED not in result
+
+    def test_equals_form_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError(f'Authorization="Basic {_FAKE_SHORT_CRED}"'))
+        assert _FAKE_SHORT_CRED not in result
+
+    def test_masked_in_traceback(self):
+        try:
+            raise RuntimeError(f"401 Authorization: Basic {_FAKE_BASIC_CRED}")
+        except RuntimeError as exc:
+            result = DataSanitizer.sanitize_error(exc, show_traceback=True)
+            assert _FAKE_BASIC_CRED not in result
+
+    def test_masked_in_dict_leaf(self):
+        result = DataSanitizer.sanitize_dict({"detail": f"Authorization: Token {_FAKE_SK_TOKEN}"})
+        assert _FAKE_SK_TOKEN not in result["detail"]
+
+
+class TestBareApiTokenFallback:
+    """D01-05（R9）：无 key=/URL/头前缀的 `sk-` 与 JWT 裸 token 兜底脱敏。
+
+    缺陷背景：`_PATTERN_BARE_TOKEN` 只覆盖 32-64 位**连续字母数字**串，`sk-`
+    前缀（含 `-`）与 JWT（含 `.`）均不命中；未注册 secret 时原文泄露。
+    """
+
+    def test_bare_sk_token_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError(f"provider key {_FAKE_SK_TOKEN} rejected"))
+        assert _FAKE_SK_TOKEN not in result
+        assert "sk-***" in result
+
+    def test_bare_jwt_masked(self):
+        result = DataSanitizer.sanitize_error(ValueError(f"session jwt {_FAKE_JWT} expired"))
+        assert _FAKE_JWT not in result
+        assert "eyJ***" in result
+
+    def test_sk_token_masked_in_traceback(self):
+        try:
+            raise RuntimeError(f"verify failed: {_FAKE_SK_TOKEN}")
+        except RuntimeError as exc:
+            result = DataSanitizer.sanitize_error(exc, show_traceback=True)
+            assert _FAKE_SK_TOKEN not in result
+
+    def test_sk_token_masked_in_dict_leaf(self):
+        result = DataSanitizer.sanitize_dict({"detail": f"using {_FAKE_SK_TOKEN}"})
+        assert _FAKE_SK_TOKEN not in result["detail"]
+
+    def test_short_sk_like_word_not_masked(self):
+        """`sk-` 后不足 16 位的普通词不命中（长度边界抑制误报）"""
+        text = "label sk-abc123 in use"
+        assert "sk-abc123" in DataSanitizer.sanitize_error(ValueError(text))
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "sk-learn pipeline ready",
+            "risk-based analysis done",
+            "disk-space usage normal",
+            "task-list empty",
+        ],
+    )
+    def test_dash_prose_not_masked(self, text):
+        """`sk-` 前一个字符为字母数字时不是 token 前缀（如 risk-based / disk-space）"""
+        assert DataSanitizer.sanitize_error(ValueError(text)) == text
+
+
 class TestUrlUserinfoOnlyCredentials:
     """UIR-X01-102 残留：无冒号 userinfo（http://token@host）也须脱敏（R9）。
 
