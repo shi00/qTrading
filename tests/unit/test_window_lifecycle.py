@@ -558,6 +558,57 @@ class TestPerformWindowShutdown:
         assert page.dialog_stack == []
 
     @pytest.mark.asyncio
+    async def test_success_destroy_timeout_forces_exit_and_returns_false(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """X-10：cleanup 成功后 destroy 挂起须由统一超时预算收口并转为受控强退。
+
+        cleanup 成功时看门狗已被撤销（D01-04），成功分支的 ``destroy()`` 若挂起即无任何兜底，
+        进程僵尸驻留并占用内嵌 PG 锁。此处断言：限时预算内放弃等待、同步 flush 日志、
+        ``force_exit(1)``，且不得静默返回 True。
+        """
+        monkeypatch.setattr(window_lifecycle, "_WINDOW_DESTROY_TIMEOUT_S", 0.05)
+        page = _make_page()
+        window = _HangingDestroyWindow()
+        page.window = window
+        order: list[str] = []
+        coordinator = _OrderRecordingCoordinator(order, cleanup_ok=True)
+        with patch("app.window_lifecycle.flush_log_handlers", side_effect=lambda: order.append("flush")):
+            started = time.monotonic()
+            result = await asyncio.wait_for(
+                perform_window_shutdown(coordinator, page, is_web_mode_fn=lambda: False),
+                timeout=2.0,
+            )
+            elapsed = time.monotonic() - started
+        assert elapsed < 1.0  # 未无界等待挂起的 destroy
+        assert window.destroy_cancelled is True  # 超时由取消挂起的 destroy 达成
+        assert result is False
+        # 看门狗已在 destroy 前撤销，超时后只能由同步强退收口
+        assert coordinator.cancel_watchdog_calls == 1
+        assert order == ["flush", "force_exit"]
+        assert coordinator.force_exit_codes == [1]
+        # 进度对话框在 destroy 前已关闭，不因超时残留
+        assert page.dialog_stack == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_during_success_destroy_forces_exit_and_reraises(self) -> None:
+        """X-10：成功分支 destroy 期间被取消同样须强退，并保持 CancelledError 上抛（R2）。"""
+        page = _make_page()
+        window = _HangingDestroyWindow()
+        page.window = window
+        coordinator = _FakeCoordinator(cleanup_ok=True)
+        with patch("app.window_lifecycle.flush_log_handlers") as mock_flush:
+            task = asyncio.create_task(perform_window_shutdown(coordinator, page, is_web_mode_fn=lambda: False))
+            try:
+                await _wait_until(lambda: window.destroy_calls > 0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 红线契约仅验证 CancelledError 类型传播即可；块外 flush/force_exit 已强断言
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+        mock_flush.assert_called_once_with()
+        assert coordinator.force_exit_codes == [1]
+
+    @pytest.mark.asyncio
     async def test_shutdown_progress_dialog_displayed_with_i18n_title_and_content(self) -> None:
         """入口立即显示进度对话框，title/content 使用 i18n key 渲染，无 actions 不可取消.
 
