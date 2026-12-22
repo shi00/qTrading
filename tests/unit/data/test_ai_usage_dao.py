@@ -84,6 +84,13 @@ def _reserve_kwargs(**overrides):
     return kwargs
 
 
+# 归属月解析（D02-07）：ai_invocation.created_at 是 DB naive UTC 墙钟行值；
+# 2026-10-15 12:00 UTC → CST 2026-10-15 20:00 → 归属月 202610（与 _settle_kwargs
+# 的 month="202610" 同月，覆盖「权威月 == 入参月」常规路径）。结算事务首条 SQL
+# 即读该行（无锁只读），故每个 settle 用例的 results 序列以它开头。
+_CREATED_AT_202610 = (datetime.datetime(2026, 10, 15, 12, 0, 0),)
+
+
 def _settle_kwargs(**overrides):
     kwargs = {
         "attempt_id": "att-1",
@@ -408,7 +415,7 @@ class TestMonthlyMonotonic:
     @pytest.mark.asyncio
     async def test_rollup_uses_greatest_for_monotonicity(self):
         """R22：月汇总累计写入必须 GREATEST 语义（乱序写入断言最大值由集成测试覆盖）。"""
-        conn = _CaptureConn(results=[None])
+        conn = _CaptureConn(results=[None, None])
         dao = _dao(conn)
         await dao.apply_monthly_delta(
             month="202610",
@@ -420,21 +427,46 @@ class TestMonthlyMonotonic:
             attempt_count=1,
             cost_cny_delta=Decimal("0.05"),
         )
-        sql, _ = conn.calls[0]
+        sql, _ = conn.calls[1]
         assert "GREATEST" in sql.upper()
+
+    @pytest.mark.asyncio
+    async def test_apply_monthly_delta_locks_month_before_upsert(self):
+        """D02-07：月汇总独立写入先取同一命名空间的月 advisory 锁，再 upsert（读改写串行）。"""
+        conn = _CaptureConn(results=[None, None])
+        dao = _dao(conn)
+        await dao.apply_monthly_delta(
+            month="2026-10",
+            aggregation_scope="connection",
+            grouping_key="conn-1",
+            scenario_id="news_sentiment",
+            trigger="manual",
+            invocation_count=1,
+            attempt_count=1,
+            cost_cny_delta=Decimal("0.05"),
+        )
+        assert len(conn.calls) == 2  # noqa: weak-assertion 语句数即语义：lock + upsert 共两条
+        lock_sql, lock_params = conn.calls[0]
+        assert "pg_advisory_xact_lock" in lock_sql
+        assert lock_params["lock_key"] == 202610  # ISO 入参归一为 YYYYMM 锁键
+        upsert_sql, upsert_params = conn.calls[1]
+        assert "INSERT INTO ai_usage_monthly" in upsert_sql
+        assert upsert_params["month"] == "202610", "锁键与落库 month 必须同源（不因入参形态分裂）"
 
 
 class TestSettleAttemptUsage:
     @pytest.mark.asyncio
     async def test_settle_existing_attempt_updates_and_rolls_both_scopes(self):
         """终态落账（D6）：attempt 修订单调推进 + 差额整体计入两 scope 月汇总。"""
-        # 序列：lock(None) → SELECT FOR UPDATE((0, 0.02, succeeded, True)) → UPDATE(None) → upsert×2(None)
-        conn = _CaptureConn(results=[None, (0, Decimal("0.02"), "succeeded", True), None, None, None])
+        # 序列：created_at → lock(None) → SELECT FOR UPDATE((0, 0.02, succeeded, True)) → UPDATE(None) → upsert×2(None)
+        conn = _CaptureConn(
+            results=[_CREATED_AT_202610, None, (0, Decimal("0.02"), "succeeded", True), None, None, None]
+        )
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs())
         assert result is True
-        assert len(conn.calls) == 5  # noqa: weak-assertion 语句数即语义：结算事务必须 lock/SELECT/UPDATE/rollup×2 共五条
-        update_sql, update_params = conn.calls[2]
+        assert len(conn.calls) == 6  # noqa: weak-assertion 语句数即语义：结算事务必须 created_at/lock/SELECT/UPDATE/rollup×2 共六条
+        update_sql, update_params = conn.calls[3]
         assert "UPDATE ai_attempt" in update_sql
         assert "accounted_usage_revision" in update_sql
         assert update_params["usage_revision"] == 2
@@ -443,7 +475,7 @@ class TestSettleAttemptUsage:
         assert update_params["input_total_tokens"] == 100
         assert update_params["output_tokens"] == 50
         # 两 scope 月汇总：差额 = 0.05 - 已计入 0.02 = 0.03
-        upserts = [params for _sql, params in conn.calls[3:]]
+        upserts = [params for _sql, params in conn.calls[4:]]
         scenario = [p for p in upserts if p["grouping_key"] == "news_sentiment"]
         connection = [p for p in upserts if p["grouping_key"] == "conn-1"]
         assert len(scenario) == 1 and len(connection) == 1
@@ -462,12 +494,12 @@ class TestSettleAttemptUsage:
     @pytest.mark.asyncio
     async def test_settle_stale_revision_returns_false(self):
         """迟到旧修订不覆盖新修订（R22 水位语义）：不 UPDATE、不计费。"""
-        conn = _CaptureConn(results=[None, (3, Decimal("0.02"), "succeeded", False)])
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, (3, Decimal("0.02"), "succeeded", False)])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs(usage_revision=2))
         assert result is False
-        assert len(conn.calls) == 2  # noqa: weak-assertion 语句数即语义：旧修订仅 lock+修订查询，无 UPDATE/月汇总
-        assert "accounted_usage_revision" in conn.calls[1][0]  # 第二条即修订水位查询
+        assert len(conn.calls) == 3  # noqa: weak-assertion 语句数即语义：旧修订仅 created_at+lock+修订查询，无 UPDATE/月汇总
+        assert "accounted_usage_revision" in conn.calls[2][0]  # 第三条即修订水位查询
 
     @pytest.mark.asyncio
     async def test_settle_same_revision_replay_returns_false(self):
@@ -476,12 +508,12 @@ class TestSettleAttemptUsage:
         外部真实重试是新的 attempt 身份（逐尝试独立行）；同 attempt 的落账重放
         （网络重试 / F23 恢复补记竞态）由修订水位拦截，月汇总零推进。
         """
-        # 序列：lock(None) → SELECT FOR UPDATE((2, 0.05, succeeded, False))——已入账修订=本次重放修订
-        conn = _CaptureConn(results=[None, (2, Decimal("0.05"), "succeeded", False)])
+        # 序列：created_at → lock(None) → SELECT FOR UPDATE((2, 0.05, succeeded, False))——已入账修订=本次重放修订
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, (2, Decimal("0.05"), "succeeded", False)])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs(usage_revision=2))
         assert result is False
-        assert len(conn.calls) == 2  # noqa: weak-assertion 语句数即语义：重放仅 lock+修订查询，无 UPDATE/月汇总
+        assert len(conn.calls) == 3  # noqa: weak-assertion 语句数即语义：重放仅 created_at+lock+修订查询，无 UPDATE/月汇总
         assert all("ai_usage_monthly" not in sql for sql, _ in conn.calls)
 
     @pytest.mark.asyncio
@@ -490,15 +522,15 @@ class TestSettleAttemptUsage:
 
         失权 owner 不得凭空建立 attempt 事实；无预留背书的缺行结算拒绝（fail-closed）。
         """
-        # 序列：lock(0) → SELECT FOR UPDATE(行缺失) → invocation 首结判定(True) → INSERT...SELECT(0 行，未命中背书)
-        conn = _CaptureConn(results=[None, None, (True,), 0])
+        # 序列：created_at → lock(0) → SELECT FOR UPDATE(行缺失) → invocation 首结判定(True) → INSERT...SELECT(0 行，未命中背书)
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, None, (True,), 0])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(
             **_settle_kwargs(status="failed", usage=None, usage_revision=1, cost_cny=None)
         )
         assert result is False
-        assert len(conn.calls) == 4  # noqa: weak-assertion 语句数即语义：拒绝路径 lock/SELECT/首结判定/门控 INSERT
-        insert_sql = conn.calls[3][0]
+        assert len(conn.calls) == 5  # noqa: weak-assertion 语句数即语义：拒绝路径 created_at/lock/SELECT/首结判定/门控 INSERT
+        insert_sql = conn.calls[4][0]
         assert "INSERT INTO ai_attempt" in insert_sql
         assert "CAST(:reservation_id AS text) IS NOT NULL" in insert_sql, "缺行补记必须要求活跃预留背书"
         assert "EXISTS" in insert_sql
@@ -512,20 +544,62 @@ class TestSettleAttemptUsage:
 
         B 认领后持预留 reservation_id 补记实际消费（不盲目拒绝真实迟到事实）。
         """
-        # 序列：lock(None) → SELECT FOR UPDATE(None) → 首结判定(True) → INSERT...SELECT(1) → 预留转换(1) → upsert×2
-        conn = _CaptureConn(results=[None, None, (True,), 1, 1, None, None])
+        # 序列：created_at → lock(None) → SELECT FOR UPDATE(None) → 首结判定(True) → INSERT...SELECT(1) → 预留转换(1) → upsert×2
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, None, (True,), 1, 1, None, None])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(
             **_settle_kwargs(status="failed", usage=None, usage_revision=1, cost_cny=None, reservation_id="res-1")
         )
         assert result is True
-        assert len(conn.calls) == 7  # noqa: weak-assertion 语句数即语义：lock/SELECT/首结判定/插行/预留转换/upsert×2
-        _insert_sql, insert_params = conn.calls[3]
+        assert len(conn.calls) == 8  # noqa: weak-assertion 语句数即语义：created_at/lock/SELECT/首结判定/插行/预留转换/upsert×2
+        _insert_sql, insert_params = conn.calls[4]
         assert insert_params["reservation_id"] == "res-1"
         assert set(insert_params["active_states"]) == {"reserved", "dispatched", "held_unconfirmed"}
-        trans_sql, trans_params = conn.calls[4]
+        trans_sql, trans_params = conn.calls[5]
         assert "UPDATE ai_invocation" in trans_sql
         assert trans_params["settled_attempt_id"] == "att-1"
+
+    @pytest.mark.asyncio
+    async def test_settle_cross_month_created_at_locks_and_accounts_billing_month(self):
+        """D02-07：跨月 created_at 时锁键与记账月均取权威归属月（非入参 month）。
+
+        created_at = 2026-10-31 20:00 UTC → CST 2026-11-01 04:00 → 归属月 202611；
+        入参 month="202610"（客户端墙钟按月算）不得决定锁键与月汇总月，否则
+        release_reservation（按 created_at 取 202611）与结算锁键分裂、退月记账错位。
+        """
+        cross_month_created = (datetime.datetime(2026, 10, 31, 20, 0, 0),)
+        conn = _CaptureConn(
+            results=[cross_month_created, None, (0, Decimal("0.02"), "succeeded", True), None, None, None]
+        )
+        dao = _dao(conn)
+        result = await dao.settle_attempt_usage(**_settle_kwargs(month="202610"))
+        assert result is True
+        assert "created_at" in conn.calls[0][0] and "ai_invocation" in conn.calls[0][0]
+        lock_sql, lock_params = conn.calls[1]
+        assert "pg_advisory_xact_lock" in lock_sql
+        assert lock_params["lock_key"] == 202611, "锁键必须取 created_at 的 CST 归属月，而非入参 month"
+        upserts = [params for _sql, params in conn.calls[4:]]
+        assert len(upserts) == 2
+        assert all(p["month"] == "202611" for p in upserts), "记账月必须与锁键同源（月汇总不跨月分裂）"
+
+    @pytest.mark.asyncio
+    async def test_settle_missing_invocation_falls_back_to_param_month_not_current(self):
+        """D02-07 / R21：ai_invocation 行缺失时精确回退入参 month，绝不回退系统当前月。
+
+        回退当前月会把「归属月未知」伪装成「当前月事实」（预算门与月汇总静默失真）。
+        """
+        conn = _CaptureConn(results=[None, None, (0, Decimal("0.02"), "succeeded", True), None, None, None])
+        dao = _dao(conn)
+        result = await dao.settle_attempt_usage(**_settle_kwargs(month="202504"))
+        assert result is True
+        # 首条即归属月解析查询（行缺失 → fetchone 返回 None）
+        assert conn.calls[0][1] == {"invocation_id": "inv-1"}
+        lock_params = conn.calls[1][1]
+        now_cst = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=8)
+        assert lock_params["lock_key"] == 202504 != now_cst.year * 100 + now_cst.month
+        upserts = [params for _sql, params in conn.calls[4:]]
+        assert len(upserts) == 2
+        assert all(p["month"] == "202504" for p in upserts)
 
 
 class TestSettleCountingProjection:
@@ -535,14 +609,14 @@ class TestSettleCountingProjection:
     @pytest.mark.asyncio
     async def test_first_settlement_failed_counts_attempt_not_succeeded(self):
         """首次结算（accounted=0）failed 终态：attempt/invocation +1，succeeded 0。"""
-        # 序列：lock → SELECT((0, 0, failed, True)) → UPDATE → upsert×2
-        conn = _CaptureConn(results=[None, (0, Decimal("0"), "failed", True), None, None, None])
+        # 序列：created_at → lock → SELECT((0, 0, failed, True)) → UPDATE → upsert×2
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, (0, Decimal("0"), "failed", True), None, None, None])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(
             **_settle_kwargs(status="failed", usage=None, usage_revision=1, cost_cny=None)
         )
         assert result is True
-        upserts = [params for _sql, params in conn.calls[3:]]
+        upserts = [params for _sql, params in conn.calls[4:]]
         scenario = [p for p in upserts if p["grouping_key"] == "news_sentiment"][0]
         assert scenario["attempt_count"] == 1
         assert scenario["succeeded_count"] == 0
@@ -551,11 +625,13 @@ class TestSettleCountingProjection:
     @pytest.mark.asyncio
     async def test_late_revision_same_status_never_recounts(self):
         """迟到修订（accounted=2 → revision=3）同状态：只推进成本差额，三计数全 0。"""
-        conn = _CaptureConn(results=[None, (2, Decimal("0.02"), "succeeded", False), None, None, None])
+        conn = _CaptureConn(
+            results=[_CREATED_AT_202610, None, (2, Decimal("0.02"), "succeeded", False), None, None, None]
+        )
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs(usage_revision=3, cost_cny="0.05"))
         assert result is True
-        upserts = [params for _sql, params in conn.calls[3:]]
+        upserts = [params for _sql, params in conn.calls[4:]]
         scenario = [p for p in upserts if p["grouping_key"] == "news_sentiment"][0]
         # 修正前缺陷：每个新 revision 重复 +1 → 一次调用被计成多次
         assert scenario["attempt_count"] == 0
@@ -567,17 +643,19 @@ class TestSettleCountingProjection:
     async def test_late_revision_status_transition_corrects_succeeded_projection(self):
         """迟到修订状态跃迁：failed→succeeded 差额 +1 / succeeded→failed 差额 −1（真投影修正）。"""
         # failed → succeeded：+1
-        conn = _CaptureConn(results=[None, (2, Decimal("0.02"), "failed", False), None, None, None])
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, (2, Decimal("0.02"), "failed", False), None, None, None])
         dao = _dao(conn)
         await dao.settle_attempt_usage(**_settle_kwargs(usage_revision=3, cost_cny="0.05"))
-        upserts = [params for _sql, params in conn.calls[3:]]
+        upserts = [params for _sql, params in conn.calls[4:]]
         assert all(p["succeeded_count"] == 1 for p in upserts)
         assert all(p["attempt_count"] == 0 and p["invocation_count"] == 0 for p in upserts)
         # succeeded → failed：−1
-        conn2 = _CaptureConn(results=[None, (2, Decimal("0.05"), "succeeded", False), None, None, None])
+        conn2 = _CaptureConn(
+            results=[_CREATED_AT_202610, None, (2, Decimal("0.05"), "succeeded", False), None, None, None]
+        )
         dao2 = _dao(conn2)
         await dao2.settle_attempt_usage(**_settle_kwargs(status="failed", usage=None, usage_revision=3, cost_cny=None))
-        upserts2 = [params for _sql, params in conn2.calls[3:]]
+        upserts2 = [params for _sql, params in conn2.calls[4:]]
         assert all(p["succeeded_count"] == -1 for p in upserts2)
 
     @pytest.mark.asyncio
@@ -585,14 +663,16 @@ class TestSettleCountingProjection:
         """R22 乱序写入：rev3 先结算（首次跃迁计数），rev2 后到被水位拦截——
         计数恰一次、无第二次月汇总推进、水位不回退。"""
         # 第一次：rev3 首次结算（accounted=0）；第二次调用序列追加在后
-        # （lock(None) → SELECT((3, …, False))——首次结算后水位 3，乱序 rev2 被拦截）
+        # （created_at → lock(None) → SELECT((3, …, False))——首次结算后水位 3，乱序 rev2 被拦截）
         conn = _CaptureConn(
             results=[
+                _CREATED_AT_202610,
                 None,
                 (0, Decimal("0"), "succeeded", True),
                 None,
                 None,
                 None,
+                _CREATED_AT_202610,
                 None,
                 (3, Decimal("0.05"), "succeeded", False),
             ]
@@ -614,11 +694,11 @@ class TestSettleCountingProjection:
     async def test_sibling_attempt_settled_skips_invocation_count(self):
         """同 invocation 兄弟 attempt 已结算（invocation_first=False）：仅 attempt +1，
         invocation 不重复计数（F18 逐尝试结算 → 请求数恰一次）。"""
-        conn = _CaptureConn(results=[None, (0, Decimal("0"), "succeeded", False), None, None, None])
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, (0, Decimal("0"), "succeeded", False), None, None, None])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs())
         assert result is True
-        upserts = [params for _sql, params in conn.calls[3:]]
+        upserts = [params for _sql, params in conn.calls[4:]]
         scenario = [p for p in upserts if p["grouping_key"] == "news_sentiment"][0]
         assert scenario["attempt_count"] == 1
         assert scenario["invocation_count"] == 0
@@ -626,14 +706,14 @@ class TestSettleCountingProjection:
     @pytest.mark.asyncio
     async def test_backfill_with_sibling_settled_keeps_invocation_count_zero(self):
         """F23 缺行补记 + 兄弟 attempt 已结算：补记 attempt 计数 +1，invocation 保持 0。"""
-        # 序列：lock → SELECT(None) → 首结判定(False) → INSERT...SELECT(1) → 预留转换(1) → upsert×2
-        conn = _CaptureConn(results=[None, None, (False,), 1, 1, None, None])
+        # 序列：created_at → lock → SELECT(None) → 首结判定(False) → INSERT...SELECT(1) → 预留转换(1) → upsert×2
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, None, (False,), 1, 1, None, None])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(
             **_settle_kwargs(status="failed", usage=None, usage_revision=1, cost_cny=None, reservation_id="res-1")
         )
         assert result is True
-        upserts = [params for _sql, params in conn.calls[5:]]
+        upserts = [params for _sql, params in conn.calls[6:]]
         scenario = [p for p in upserts if p["grouping_key"] == "news_sentiment"][0]
         assert scenario["attempt_count"] == 1
         assert scenario["invocation_count"] == 0
@@ -649,13 +729,15 @@ class TestSettleReservationTransition:
     @pytest.mark.asyncio
     async def test_settle_with_reservation_converts_active_to_settled(self):
         """带 reservation_id 结算：UPDATE attempt 后、月汇总前，同事务执行预留转换。"""
-        # 序列：lock → SELECT FOR UPDATE((0, 0.02, succeeded, True)) → UPDATE attempt → 预留转换 → upsert×2 = 6 条
-        conn = _CaptureConn(results=[None, (0, Decimal("0.02"), "succeeded", True), None, 1, None, None])
+        # 序列：created_at → lock → SELECT FOR UPDATE((0, 0.02, succeeded, True)) → UPDATE attempt → 预留转换 → upsert×2 = 7 条
+        conn = _CaptureConn(
+            results=[_CREATED_AT_202610, None, (0, Decimal("0.02"), "succeeded", True), None, 1, None, None]
+        )
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs(reservation_id="res-1"))
         assert result is True
-        assert len(conn.calls) == 6  # noqa: weak-assertion 语句数即语义：lock/SELECT/UPDATE/预留转换/upsert×2
-        trans_sql, trans_params = conn.calls[3]
+        assert len(conn.calls) == 7  # noqa: weak-assertion 语句数即语义：created_at/lock/SELECT/UPDATE/预留转换/upsert×2
+        trans_sql, trans_params = conn.calls[4]
         assert "UPDATE ai_invocation" in trans_sql
         assert "jsonb_agg" in trans_sql  # 保留其余元素（不删除历史）
         assert "jsonb_build_object" in trans_sql
@@ -667,31 +749,33 @@ class TestSettleReservationTransition:
         assert set(trans_params["active_states"]) == {"reserved", "dispatched", "held_unconfirmed"}
         assert isinstance(trans_params["settled_at"], str)
         # 转换在月汇总 upsert 之前且同一事务（费用落账与预留退出原子生效）
-        assert "ai_usage_monthly" in conn.calls[4][0]
         assert "ai_usage_monthly" in conn.calls[5][0]
+        assert "ai_usage_monthly" in conn.calls[6][0]
 
     @pytest.mark.asyncio
     async def test_settle_without_reservation_keeps_legacy_flow(self):
         """不带 reservation_id（未接入预留的调用链）：不执行转换，行为与既有一致。"""
-        conn = _CaptureConn(results=[None, (0, Decimal("0.02"), "succeeded", True), None, None, None])
+        conn = _CaptureConn(
+            results=[_CREATED_AT_202610, None, (0, Decimal("0.02"), "succeeded", True), None, None, None]
+        )
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs())
         assert result is True
-        assert len(conn.calls) == 5  # noqa: weak-assertion 语句数即语义：无预留转换语句
+        assert len(conn.calls) == 6  # noqa: weak-assertion 语句数即语义：无预留转换语句
         assert all("UPDATE ai_invocation" not in sql for sql, _ in conn.calls)
 
     @pytest.mark.asyncio
     async def test_settle_missing_attempt_branch_also_converts_reservation(self):
         """attempt 行缺失（直接插终态）分支同样必须转换预留：费用落账即预留退出。"""
-        # 序列：lock → SELECT FOR UPDATE(None) → 首结判定(True) → INSERT...SELECT 门控命中(1) → 预留转换(1) → upsert×2 = 7 条
-        conn = _CaptureConn(results=[None, None, (True,), 1, 1, None, None])
+        # 序列：created_at → lock → SELECT FOR UPDATE(None) → 首结判定(True) → INSERT...SELECT 门控命中(1) → 预留转换(1) → upsert×2 = 8 条
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, None, (True,), 1, 1, None, None])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(
             **_settle_kwargs(status="failed", usage=None, usage_revision=1, cost_cny=None, reservation_id="res-1")
         )
         assert result is True
-        assert len(conn.calls) == 7  # noqa: weak-assertion 语句数即语义：insert 分支同样带预留转换
-        trans_sql, trans_params = conn.calls[4]
+        assert len(conn.calls) == 8  # noqa: weak-assertion 语句数即语义：insert 分支同样带预留转换
+        trans_sql, trans_params = conn.calls[5]
         assert "UPDATE ai_invocation" in trans_sql
         assert trans_params["settled_attempt_id"] == "att-1"
         assert trans_params["reservation_id"] == "res-1"
@@ -700,8 +784,8 @@ class TestSettleReservationTransition:
     async def test_insert_if_missing_false_converts_reservation_without_attempt_row(self):
         """T-04：严格路径未 begin 的失败——缺行时不补写 attempt 行、不计费，
         仅将预留转换为 settled（零消费事实；严格登记只能由 begin_attempt 写入）。"""
-        # 序列：lock → SELECT FOR UPDATE(None) → 预留转换(1)
-        conn = _CaptureConn(results=[None, None, 1])
+        # 序列：created_at → lock → SELECT FOR UPDATE(None) → 预留转换(1)
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, None, 1])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(
             **_settle_kwargs(
@@ -714,30 +798,30 @@ class TestSettleReservationTransition:
             )
         )
         assert result is True
-        assert len(conn.calls) == 3  # noqa: weak-assertion 语句数即语义：lock/SELECT/预留转换
-        assert "UPDATE ai_invocation" in conn.calls[2][0]
+        assert len(conn.calls) == 4  # noqa: weak-assertion 语句数即语义：created_at/lock/SELECT/预留转换
+        assert "UPDATE ai_invocation" in conn.calls[3][0]
         assert all("INSERT INTO" not in sql for sql, _ in conn.calls)  # 无 attempt 行、无月汇总
 
     @pytest.mark.asyncio
     async def test_insert_if_missing_false_without_reservation_has_no_ledger_effect(self):
         """T-04：strict 未 begin 且无预留 → 无可收敛事实，返回 False（零写账）。"""
-        conn = _CaptureConn(results=[None, None])
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, None])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(
             **_settle_kwargs(status="failed", usage=None, usage_revision=1, cost_cny=None, insert_if_missing=False)
         )
         assert result is False
-        assert len(conn.calls) == 2  # noqa: weak-assertion 语句数即语义：仅 lock + SELECT
+        assert len(conn.calls) == 3  # noqa: weak-assertion 语句数即语义：仅 created_at + lock + SELECT
         assert all("UPDATE ai_invocation" not in sql for sql, _ in conn.calls)
 
     @pytest.mark.asyncio
     async def test_stale_revision_skips_reservation_transition(self):
         """旧修订（本次无推进）不触发预留转换：预留已在前次成功结算时转换（幂等）。"""
-        conn = _CaptureConn(results=[None, (3, Decimal("0.02"), "succeeded", False)])
+        conn = _CaptureConn(results=[_CREATED_AT_202610, None, (3, Decimal("0.02"), "succeeded", False)])
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs(usage_revision=2, reservation_id="res-1"))
         assert result is False
-        assert len(conn.calls) == 2  # noqa: weak-assertion 语句数即语义：仅 lock + 修订水位查询
+        assert len(conn.calls) == 3  # noqa: weak-assertion 语句数即语义：仅 created_at + lock + 修订水位查询
         assert all("UPDATE ai_invocation" not in sql for sql, _ in conn.calls)
 
     @pytest.mark.asyncio
@@ -1669,14 +1753,16 @@ class TestAmountContractD2D3:
     async def test_settle_normalizes_float_cost_to_shortest_decimal_string(self):
         """相邻移交：float cost（pricing.estimate_cost 链路）归一为最短往返串入 SQL，
         修复前 Decimal(float) 二进制全长展开入 numeric 列（精度噪音）。"""
-        conn = _CaptureConn(results=[None, (0, Decimal("0.02"), "succeeded", True), None, None, None])
+        conn = _CaptureConn(
+            results=[_CREATED_AT_202610, None, (0, Decimal("0.02"), "succeeded", True), None, None, None]
+        )
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs(cost_cny=0.05))
         assert result is True
-        update_sql, update_params = conn.calls[2]
+        update_sql, update_params = conn.calls[3]
         assert "UPDATE ai_attempt" in update_sql
         assert update_params["cost_cny"] == "0.05"  # str(0.05) 最短往返，非 0.05000000000000000277...
-        upserts = [params for _sql, params in conn.calls[3:]]
+        upserts = [params for _sql, params in conn.calls[4:]]
         assert all(Decimal(p["cost_cny"]) == Decimal("0.03") for p in upserts)  # 差额 0.05-0.02
 
     @pytest.mark.asyncio
@@ -1684,11 +1770,13 @@ class TestAmountContractD2D3:
         """迟到修订合法通道保持：修订成本降低（0.05 → 0.03）产生负差额，
         必须照常推进月汇总（负 delta 仅拒绝于 apply_monthly_delta 公开入口，
         settle 内部差额不受 D3 入参校验影响）。"""
-        conn = _CaptureConn(results=[None, (1, Decimal("0.05"), "succeeded", False), None, None, None])
+        conn = _CaptureConn(
+            results=[_CREATED_AT_202610, None, (1, Decimal("0.05"), "succeeded", False), None, None, None]
+        )
         dao = _dao(conn)
         result = await dao.settle_attempt_usage(**_settle_kwargs(cost_cny="0.03", usage_revision=2))
         assert result is True
-        upserts = [params for _sql, params in conn.calls[3:]]
+        upserts = [params for _sql, params in conn.calls[4:]]
         assert len(upserts) == 2  # noqa: weak-assertion 语句数即语义：两 scope 各推进一次
         assert all(Decimal(p["cost_cny"]) == Decimal("-0.02") for p in upserts)
 
