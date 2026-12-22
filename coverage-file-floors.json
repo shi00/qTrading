@@ -69,7 +69,7 @@
       "missing": 224
     },
     "services/agent_service/attachments.py": {
-      "bp": 8050,
+      "bp": 8000,
       "missing": 93
     },
     "services/agent_service/mcp_fastmcp.py": {
@@ -345,5 +345,15 @@
       "missing": 2
     }
   },
-  "history": []
+  "history": [
+    {
+      "kind": "lower",
+      "path": "services/agent_service/attachments.py",
+      "from_bp": 8050,
+      "to_bp": 8000,
+      "reason": "自动棘轮 #2879 依据单次时序敏感实测过冲：抬升测 8109bp/缺失 93（行 531/532 + 分支 530→531 的取消竞态路径当次被覆盖），常驻门禁实测 8048bp/缺失 96（同源码树、同分母 492，该竞态路径当次未覆盖），水位 8050bp 高于真实可达值。按修正后的抬升余量公式（noise_margin_bp + step_bp = 70bp）重算该次实测 8109bp 得 8000bp，故回落到公式一致值。",
+      "approved_by": "shi00",
+      "at": "2026-12-22T00:00:00Z"
+    }
+  ]
 }
