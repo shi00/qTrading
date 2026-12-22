@@ -412,6 +412,52 @@ def flush_logging() -> None:
     _FILE_QUEUE.join()
 
 
+# D01-03：强退前同步排空的默认预算（秒）。``QueueHandler.flush`` 为 no-op，root handler
+# 的 flush 循环无法保证队列中的记录已写盘；退出路径只能同步等待队列归零，同时必须以
+# 预算封顶——磁盘/下游卡死时宁可丢尾部日志，也不得让退出无界阻塞。
+_FLUSH_DRAIN_TIMEOUT_SECONDS = 0.5
+
+
+def flush_logging_bounded(timeout_s: float = _FLUSH_DRAIN_TIMEOUT_SECONDS) -> None:
+    """同步、有界地排空日志队列并 flush listener 侧文件 handler（D01-03）。
+
+    与 ``flush_logging()`` 的差别是**有界**：``flush_logging()`` 用 ``queue.Queue.join()``
+    无界等待，只能用于测试；本函数按 ``timeout_s`` 截止，供强退（``os._exit``）前的
+    ``asyncio.CancelledError`` 分支使用——该分支不得含 ``await``（二次取消会跳过强退），
+    故必须是同步实现。
+
+    步骤：
+    ① 在截止时间内等待 ``_FILE_QUEUE`` 的 ``unfinished_tasks`` 归零（等价于
+       ``Queue.join()`` 但带 deadline）；
+    ② 逐一 flush ``_LISTENER.handlers``（文件 handler 的缓冲落盘）。
+
+    排空失败（队列持续满、listener 线程已死、handler 已关闭）只意味着尾部日志可能丢失，
+    不得阻断退出：超时即返回，handler flush 的 ``OSError`` / ``ValueError`` 被吞掉。
+    本函数不写日志——经 logging 报告自身失败会再次入队，形成递归。
+    """
+    deadline = time.monotonic() + max(0.0, timeout_s)
+    file_queue = _FILE_QUEUE
+    listener = _LISTENER
+
+    if file_queue is not None:
+        # 与 queue.Queue.join() 同构（持 mutex 等 all_tasks_done），仅多一个截止时间；
+        # Condition.wait 释放 mutex，不会与 listener 线程的 task_done() 互锁。
+        with file_queue.all_tasks_done:
+            while file_queue.unfinished_tasks:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                file_queue.all_tasks_done.wait(remaining)
+
+    if listener is None:
+        return
+    for handler in listener.handlers:
+        try:
+            handler.flush()
+        except (OSError, ValueError):
+            pass
+
+
 def stop_logging() -> None:
     """停止并回收日志队列 listener 线程及其 QueueHandler（幂等）。
 
