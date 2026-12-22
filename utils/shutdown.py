@@ -327,7 +327,12 @@ class ShutdownCoordinator:
             self._cleanup_done = True
             self._cleanup_running = False
             self._cleanup_task = None
-            self.cancel_watchdog()
+            # D01-04：仅在清理成功时撤销看门狗。失败/超时/取消路径同样会走本 finally，
+            # 若一并撤销，则调用方随后的 force_exit 一旦被取消（Flet session 断开、
+            # 任务取消）就再无兜底——进程僵尸驻留并继续占锁内嵌 PG。保留看门狗使
+            # 「清理已失败」时仍有一条按预算到期的强杀路径。
+            if self._cleanup_success:
+                self.cancel_watchdog()
             # D01-03：收口到 flush_log_handlers——手写的 root handler flush 循环对
             # _QueueHandler 是 no-op，队列中尚未写盘的记录会随进程退出丢失。
             flush_log_handlers()

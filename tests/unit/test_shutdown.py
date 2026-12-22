@@ -1857,15 +1857,59 @@ class TestExecuteCleanupFinallyBlock:
 
     @pytest.mark.asyncio
     async def test_finally_block_cancels_watchdog(self):
-        """finally 块应调用 cancel_watchdog()。"""
+        """成功路径：finally 块应调用 cancel_watchdog()（D01-04：仅成功时撤销）。"""
         coord = ShutdownCoordinator(service_stop_delay=0)
         coord._run_cleanup_steps = AsyncMock(return_value=[])
         coord.start_watchdog(timeout_s=100)
         assert coord.watchdog_started is True
 
         await coord._execute_cleanup(timeout_s=5.0, step_timeout_s=2.0)
-        # cancel_watchdog 应被调用
+        # 成功路径 cancel_watchdog 应被调用
         assert coord.watchdog_started is False
+
+    @pytest.mark.asyncio
+    async def test_failure_keeps_watchdog_armed(self):
+        """D01-04：关键步骤失败时不得撤销看门狗，否则调用方强退被取消即无兜底。"""
+        coord = ShutdownCoordinator(service_stop_delay=0)
+        coord._run_cleanup_steps = AsyncMock(
+            return_value=[StepResult(name="Step 1", critical=True, ok=False, timed_out=False, elapsed_ms=1.0)]
+        )
+        coord.start_watchdog(timeout_s=100)
+        try:
+            result = await coord._execute_cleanup(timeout_s=5.0, step_timeout_s=2.0)
+            assert result is False
+            assert coord.watchdog_started is True
+            assert coord._watchdog_cancel_event is not None
+            assert not coord._watchdog_cancel_event.is_set()
+        finally:
+            coord.cancel_watchdog()
+
+    @pytest.mark.asyncio
+    async def test_timeout_keeps_watchdog_armed(self):
+        """D01-04：总超时（TimeoutError）路径同样保留看门狗兜底。"""
+        coord = ShutdownCoordinator(service_stop_delay=0)
+        coord._run_cleanup_steps = AsyncMock(side_effect=TimeoutError())
+        coord.start_watchdog(timeout_s=100)
+        try:
+            result = await coord._execute_cleanup(timeout_s=5.0, step_timeout_s=2.0)
+            assert result is False
+            assert coord.watchdog_started is True
+        finally:
+            coord.cancel_watchdog()
+
+    @pytest.mark.asyncio
+    async def test_cancelled_keeps_watchdog_armed_and_reraises(self):
+        """D01-04：外部取消路径保留看门狗，且 CancelledError 必须上抛（R2）。"""
+        coord = ShutdownCoordinator(service_stop_delay=0)
+        coord._run_cleanup_steps = AsyncMock(side_effect=asyncio.CancelledError())
+        coord.start_watchdog(timeout_s=100)
+        try:
+            with pytest.raises(asyncio.CancelledError):  # noqa: weak-assertion R2 红线契约仅验证 CancelledError 类型传播；块外 watchdog/cleanup_success 已强断言
+                await coord._execute_cleanup(timeout_s=5.0, step_timeout_s=2.0)
+            assert coord.cleanup_success is False
+            assert coord.watchdog_started is True
+        finally:
+            coord.cancel_watchdog()
 
 
 class TestFlushLogHandlersBoundedDrain:

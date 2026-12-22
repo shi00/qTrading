@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 #: 关闭门（Agent 关闭前置）：返回 True 表示已取得可释放依赖的就绪证据。
 BeforeCleanup = Callable[[], Awaitable[bool]]
 
+#: D01-04：升级退出路径销毁窗口的硬上限（秒）。Flet session 已断开时 ``destroy()``
+#: 可能永不返回；无界等待会让随后的 force_exit 永远执行不到，进程僵尸驻留并占锁内嵌 PG。
+_WINDOW_DESTROY_TIMEOUT_S = 2.0
+
 
 def _shutdown_blocked_dialog(page: ft.Page) -> ft.AlertDialog:
     """关闭门未就绪时的提示对话框（保留进程与依赖，不执行清理）。"""
@@ -186,7 +190,12 @@ async def perform_window_shutdown(
     3. 执行 cleanup（timeout=60s, step_timeout=35s）
     4. 非 web_mode 时销毁窗口（destroy 失败仅记录日志，不阻塞流程）
     5. cleanup 成功：cancel_watchdog，关闭对话框，返回 True
-    6. cleanup 失败：log error，sleep 0.2s，force_exit(1)，对话框不关闭（进程即将退出），返回 False
+    6. cleanup 失败：log error，`flush_log_handlers()` 后立即 `force_exit(1)`，对话框不关闭
+       （进程即将退出），返回 False
+
+    D01-04：失败路径不得含 ``await``——原先的 ``await asyncio.sleep(0.2)`` 是二次取消点，
+    任务被取消即跳过 ``force_exit``；而 ``_execute_cleanup`` 在失败路径已保留看门狗，
+    两步共同保证「清理失败必有强杀路径」。
 
     Returns:
         True 表示 cleanup 成功；False 表示关闭被阻断或 cleanup 不完整（后者已 force_exit）
@@ -225,7 +234,8 @@ async def perform_window_shutdown(
             context="general",
             operation_label="Main do_cleanup raised unexpectedly",
         )
-        await asyncio.sleep(0.2)
+        # D01-04：不得含 await（二次取消会跳过强退）；先同步 flush 死因日志再强退。
+        flush_log_handlers()
         coordinator.force_exit(1)
         return False
     if cleanup_ok:
@@ -253,7 +263,8 @@ async def perform_window_shutdown(
             for r in coordinator.step_results
         ],
     )
-    await asyncio.sleep(0.2)
+    # D01-04：不得含 await（二次取消会跳过强退）；先同步 flush 死因日志再强退。
+    flush_log_handlers()
     coordinator.force_exit(1)
     return False
 
@@ -271,10 +282,14 @@ async def perform_upgrade_exit(
     0. 先消费关闭门（``before_cleanup``）；未就绪即保留进程与依赖（不 cleanup /
        不 destroy / 不强退），不把「未收敛」当「已关闭」
     1. 执行 cleanup（timeout_s=5.0, step_timeout_s=10.0）
-    2. cleanup 被 cancel：force_exit(1) 并 raise CancelledError（R2 红线，与 perform_window_shutdown 对齐）
-    3. cleanup 失败仅记录日志
-    4. 非 web_mode 时销毁窗口（destroy 失败仅记录日志）
-    5. force_exit(1)
+    2. cleanup 失败仅记录日志（不提前返回）
+    3. 非 web_mode 时销毁窗口，``destroy()`` 受 ``_WINDOW_DESTROY_TIMEOUT_S`` 限时保护
+       （失败/超时仅记录日志）
+    4. 强制退出由 ``try ... finally`` 保证：无论正常结束、异常还是取消，finally 都执行
+       ``flush_log_handlers()`` + ``force_exit(1)``；CancelledError 记录后继续上抛（R2）
+
+    D01-04：升级退出是终态动作。原实现在 ``await page.window.destroy()`` 被取消/挂起时
+    会跳过 ``force_exit``（CancelledError 不是 ``Exception``），进程僵尸驻留。
     """
     if before_cleanup is not None and not await before_cleanup():
         logger.error("[Main] Agent close gate not ready; upgrade exit cancelled, resources kept alive.")
@@ -286,27 +301,26 @@ async def perform_upgrade_exit(
     coordinator.start_watchdog(10.0)
     try:
         cleanup_ok = await coordinator.do_cleanup(timeout_s=5.0, step_timeout_s=10.0)
+        if not cleanup_ok:
+            logger.error("[Main] Cleanup incomplete after upgrade failure exit.")
+        try:
+            if not is_web_mode_fn():
+                page.window.prevent_close = False
+                await asyncio.wait_for(page.window.destroy(), timeout=_WINDOW_DESTROY_TIMEOUT_S)
+        except Exception as e:
+            log_exception_with_severity(
+                e,
+                context="general",
+                operation_label="Main window destroy failed during upgrade exit",
+            )
     except asyncio.CancelledError:
-        # R2 红线：CancelledError 必须 raise；但在此之前调用 force_exit 避免进程悬挂
-        # （do_cleanup 透传 CancelledError 时 force_exit 未被调用，进程会卡死）。
-        # D01-10：此处不得含 await——task 若被二次取消，await 会跳过 force_exit 导致进程残留。
-        logger.warning("[Main] Upgrade exit cleanup was cancelled, forcing process exit.")
+        # R2：CancelledError 必须上抛；强退由 finally 保证（二次取消也绕不过同步段）。
+        logger.warning("[Main] Upgrade exit was cancelled, forcing process exit.")
+        raise
+    finally:
+        # D01-04：final 段不得含 await——任务若被二次取消，await 会跳过强退导致进程残留。
         flush_log_handlers()
         coordinator.force_exit(1)
-        raise
-    if not cleanup_ok:
-        logger.error("[Main] Cleanup incomplete after upgrade failure exit.")
-    try:
-        if not is_web_mode_fn():
-            page.window.prevent_close = False
-            await page.window.destroy()
-    except Exception as e:
-        log_exception_with_severity(
-            e,
-            context="general",
-            operation_label="Main window destroy failed during upgrade exit",
-        )
-    coordinator.force_exit(1)
 
 
 async def handle_disconnect(
@@ -323,10 +337,14 @@ async def handle_disconnect(
     2. 执行 cleanup（timeout=60s, step_timeout=35s）
     3. cleanup 被 cancel：force_exit(1) 并 raise CancelledError（R2 红线，与 perform_window_shutdown 对齐）
     4. cleanup_ok=True：cancel_watchdog，log info，返回（等待 runtime 自然终止）
-    5. cleanup_ok=False（含关键步骤失败 / 总超时）：log error，sleep 0.2s，force_exit(1)
+    5. cleanup_ok=False（含关键步骤失败 / 总超时）：log error，`flush_log_handlers()`
+       后立即 `force_exit(1)`
+
+    D01-04：失败路径不得含 ``await``（原 ``await asyncio.sleep(0.2)`` 是二次取消点，
+    取消即跳过强退）；配合 ``_execute_cleanup`` 失败路径保留看门狗，构成双重兜底。
 
     D02-001：退出与否只由 ``cleanup_ok`` 决定。``cleanup_done`` 仅表示「清理尝试已结束」，
-    失败/超时路径同样会置 True（且 ``_execute_cleanup`` 已撤销 watchdog），
+    失败/超时路径同样会置 True，
     若据此短路会既不 force_exit 也失去 watchdog 兜底，导致进程悬挂。
     多入口重复 force_exit 由 ``ShutdownCoordinator.force_exit`` 的首次请求生效保护消解。
     """
@@ -350,5 +368,6 @@ async def handle_disconnect(
         logger.info("[Main] External disconnect cleanup completed; waiting for runtime to terminate naturally.")
         return
     logger.error("[Main] External disconnect cleanup incomplete, forcing process exit.")
-    await asyncio.sleep(0.2)
+    # D01-04：不得含 await（二次取消会跳过强退）；先同步 flush 死因日志再强退。
+    flush_log_handlers()
     coordinator.force_exit(1)

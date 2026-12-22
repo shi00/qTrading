@@ -8,6 +8,7 @@ import base64
 import inspect
 import os
 import tempfile
+import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -660,3 +661,25 @@ class TestShutdownBoundaryConditions:
         assert len(_CLEANUP_STEPS) >= 2, "Must have ordered cleanup steps"
         for step in _CLEANUP_STEPS:
             assert len(step) == 4, f"Each step must be (name, method_name, critical, timeout): {step}"
+
+    @pytest.mark.asyncio
+    async def test_failed_cleanup_keeps_watchdog_as_force_exit_fallback(self):
+        """D01-04：cleanup 失败且调用方强退被取消时，保留的看门狗仍须强杀进程。"""
+        from utils.shutdown import ShutdownCoordinator, StepResult
+
+        exit_codes: list[int] = []
+        coord = ShutdownCoordinator(service_stop_delay=0, force_exit_callback=exit_codes.append)
+        coord._run_cleanup_steps = AsyncMock(
+            return_value=[StepResult(name="Step 1", critical=True, ok=False, timed_out=False, elapsed_ms=1.0)]
+        )
+        coord.start_watchdog(timeout_s=0.05)
+        try:
+            result = await coord._execute_cleanup(timeout_s=5.0, step_timeout_s=2.0)
+            assert result is False
+            # 失败路径不撤销看门狗 → 到期后由看门狗兜底强退（首次请求生效，恰好一次）
+            deadline = time.monotonic() + 2.0
+            while not exit_codes and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+        finally:
+            coord.cancel_watchdog()
+        assert exit_codes == [1]
