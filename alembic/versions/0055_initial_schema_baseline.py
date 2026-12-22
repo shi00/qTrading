@@ -1266,34 +1266,34 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        CREATE TABLE public.step_persistence_conv_branches (
+        CREATE TABLE IF NOT EXISTS public.step_persistence_conv_branches (
             conversation_id text NOT NULL,
             entry_id text NOT NULL
-        );
+        )
         """
     )
     op.execute(
         """
-        CREATE TABLE public.step_persistence_conv_entries (
+        CREATE TABLE IF NOT EXISTS public.step_persistence_conv_entries (
             id text NOT NULL,
             parent_id text,
             kind text NOT NULL,
             sha256 text NOT NULL,
             root_id text NOT NULL
-        );
+        )
         """
     )
     op.execute(
         """
-        CREATE TABLE public.step_persistence_conv_messages (
+        CREATE TABLE IF NOT EXISTS public.step_persistence_conv_messages (
             sha256 text NOT NULL,
             message text NOT NULL
-        );
+        )
         """
     )
     op.execute(
         """
-        CREATE TABLE public.step_persistence_conv_records (
+        CREATE TABLE IF NOT EXISTS public.step_persistence_conv_records (
             conversation_id text NOT NULL,
             revision text NOT NULL,
             head_id text,
@@ -1302,7 +1302,7 @@ def upgrade() -> None:
             record text NOT NULL,
             title text,
             metadata text
-        );
+        )
         """
     )
     op.execute(
@@ -2156,26 +2156,50 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_branches
-            ADD CONSTRAINT step_persistence_conv_branches_pkey PRIMARY KEY (conversation_id, entry_id);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_branches_pkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_branches
+                    ADD CONSTRAINT step_persistence_conv_branches_pkey PRIMARY KEY (conversation_id, entry_id);
+            END IF;
+        END
+        $$
         """
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_entries
-            ADD CONSTRAINT step_persistence_conv_entries_pkey PRIMARY KEY (id);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_entries_pkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_entries
+                    ADD CONSTRAINT step_persistence_conv_entries_pkey PRIMARY KEY (id);
+            END IF;
+        END
+        $$
         """
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_messages
-            ADD CONSTRAINT step_persistence_conv_messages_pkey PRIMARY KEY (sha256);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_messages_pkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_messages
+                    ADD CONSTRAINT step_persistence_conv_messages_pkey PRIMARY KEY (sha256);
+            END IF;
+        END
+        $$
         """
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_records
-            ADD CONSTRAINT step_persistence_conv_records_pkey PRIMARY KEY (conversation_id);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_records_pkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_records
+                    ADD CONSTRAINT step_persistence_conv_records_pkey PRIMARY KEY (conversation_id);
+            END IF;
+        END
+        $$
         """
     )
     op.execute(
@@ -2655,32 +2679,32 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        CREATE INDEX step_persistence_conv_branches_entry ON public.step_persistence_conv_branches USING btree (entry_id);
+        CREATE INDEX IF NOT EXISTS step_persistence_conv_branches_entry ON public.step_persistence_conv_branches USING btree (entry_id);
         """
     )
     op.execute(
         """
-        CREATE INDEX step_persistence_conv_entries_parent ON public.step_persistence_conv_entries USING btree (parent_id);
+        CREATE INDEX IF NOT EXISTS step_persistence_conv_entries_parent ON public.step_persistence_conv_entries USING btree (parent_id);
         """
     )
     op.execute(
         """
-        CREATE INDEX step_persistence_conv_entries_sha256 ON public.step_persistence_conv_entries USING btree (sha256);
+        CREATE INDEX IF NOT EXISTS step_persistence_conv_entries_sha256 ON public.step_persistence_conv_entries USING btree (sha256);
         """
     )
     op.execute(
         """
-        CREATE INDEX step_persistence_conv_records_head ON public.step_persistence_conv_records USING btree (head_id);
+        CREATE INDEX IF NOT EXISTS step_persistence_conv_records_head ON public.step_persistence_conv_records USING btree (head_id);
         """
     )
     op.execute(
         """
-        CREATE INDEX step_persistence_conv_records_scope ON public.step_persistence_conv_records USING btree (scope, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS step_persistence_conv_records_scope ON public.step_persistence_conv_records USING btree (scope, updated_at DESC);
         """
     )
     op.execute(
         """
-        CREATE INDEX step_persistence_conv_records_updated_at ON public.step_persistence_conv_records USING btree (updated_at DESC);
+        CREATE INDEX IF NOT EXISTS step_persistence_conv_records_updated_at ON public.step_persistence_conv_records USING btree (updated_at DESC);
         """
     )
     op.execute(
@@ -2943,26 +2967,50 @@ def upgrade() -> None:
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_branches
-            ADD CONSTRAINT step_persistence_conv_branches_entry_id_fkey FOREIGN KEY (entry_id) REFERENCES public.step_persistence_conv_entries(id);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_branches_entry_id_fkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_branches
+                    ADD CONSTRAINT step_persistence_conv_branches_entry_id_fkey FOREIGN KEY (entry_id) REFERENCES public.step_persistence_conv_entries(id);
+            END IF;
+        END
+        $$
         """
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_entries
-            ADD CONSTRAINT step_persistence_conv_entries_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES public.step_persistence_conv_entries(id);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_entries_parent_id_fkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_entries
+                    ADD CONSTRAINT step_persistence_conv_entries_parent_id_fkey FOREIGN KEY (parent_id) REFERENCES public.step_persistence_conv_entries(id);
+            END IF;
+        END
+        $$
         """
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_entries
-            ADD CONSTRAINT step_persistence_conv_entries_sha256_fkey FOREIGN KEY (sha256) REFERENCES public.step_persistence_conv_messages(sha256);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_entries_sha256_fkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_entries
+                    ADD CONSTRAINT step_persistence_conv_entries_sha256_fkey FOREIGN KEY (sha256) REFERENCES public.step_persistence_conv_messages(sha256);
+            END IF;
+        END
+        $$
         """
     )
     op.execute(
         """
-        ALTER TABLE ONLY public.step_persistence_conv_records
-            ADD CONSTRAINT step_persistence_conv_records_head_id_fkey FOREIGN KEY (head_id) REFERENCES public.step_persistence_conv_entries(id);
+        DO $$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'step_persistence_conv_records_head_id_fkey') THEN
+                    ALTER TABLE ONLY public.step_persistence_conv_records
+                    ADD CONSTRAINT step_persistence_conv_records_head_id_fkey FOREIGN KEY (head_id) REFERENCES public.step_persistence_conv_entries(id);
+            END IF;
+        END
+        $$
         """
     )
 

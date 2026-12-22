@@ -22,8 +22,9 @@ pytestmark = pytest.mark.integration
 _BASELINE_PATH = Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0055_initial_schema_baseline.py"
 _BASELINE_SOURCE = _BASELINE_PATH.read_text(encoding="utf-8")
 
-# 基线以 pg_dump 净 DDL 形式逐条 op.execute("CREATE TABLE public.<name> (...)")
-_ALL_EXPECTED_TABLES = sorted(set(re.findall(r"CREATE TABLE public\.(\w+) \(", _BASELINE_SOURCE)))
+# 基线以 pg_dump 净 DDL 形式逐条 op.execute("CREATE TABLE [IF NOT EXISTS] public.<name> (")
+# 4 张非 ORM 会话表保留 0054 的幂等语义（IF NOT EXISTS），故前缀可选。
+_ALL_EXPECTED_TABLES = sorted(set(re.findall(r"CREATE TABLE (?:IF NOT EXISTS )?public\.(\w+) \(", _BASELINE_SOURCE)))
 
 
 class TestAlembicBaselineContent:
