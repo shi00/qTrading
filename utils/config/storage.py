@@ -51,6 +51,13 @@ _PRESERVED_RUNTIME_CONFIG_KEYS: frozenset[str] = frozenset(
         "agent_research_summary_enabled",
         "agent_research_summary_keep_messages",
         "agent_research_summary_prompt",
+        # utils/config/llm.py：研究预算与执行引擎派发开关（D01-02）——用户在产品设置里的
+        # 显式选择（单次研究费用上限 / 是否允许执行引擎派发），启动清理不得删除：
+        # 删除即让费用上限静默归零、派发开关每次重启被重置为关闭。刻意不登记进 AppConfig，
+        # 以免旧盘异常值（类型不符 / 越界）触发 ValidationError 使整份配置回退默认（AI-04 教训）；
+        # 合法性与「未配置」语义仍由 llm.py 的读取侧显式回退承担。
+        "agent_research_cost_limit_cny",
+        "agent_runtime_launch_allowed",
     }
 )
 

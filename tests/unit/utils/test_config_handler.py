@@ -1044,6 +1044,60 @@ class TestF10StartupPreserveCorruption:
         assert cfg_mod.ConfigHandler.get_ai_role_prompt_append("main") == "追加规则"
         assert cfg_mod.ConfigHandler.get_ai_role_prompt_version("main") == "v2"
 
+    def test_ensure_defaults_preserves_agent_research_budget_and_launch_keys(self, isolated_config):
+        """研究费用上限与执行引擎派发开关跨重启保留（D01-02）。
+
+        回归：save_agent_research_config 把 agent_research_cost_limit_cny /
+        agent_runtime_launch_allowed 经 AppConfig extra="allow" 落盘，但两键既不是
+        AppConfig 字段也不在保留集合，启动清理按未知键删除并回写磁盘——
+        用户设置的单次研究费用上限重启后静默失效、执行引擎开关每次重启被重置为关闭。
+        """
+        from utils.config.llm import (
+            get_agent_runtime_launch_allowed,
+            save_agent_research_config,
+        )
+
+        assert (
+            save_agent_research_config(
+                "main",
+                True,
+                6,
+                "",
+                runtime_launch_allowed=True,
+                cost_limit_cny=5.0,
+            )
+            is True
+        )
+        stored = json.loads(isolated_config.read_text(encoding="utf-8"))
+        assert stored["agent_runtime_launch_allowed"] is True
+        assert stored["agent_research_cost_limit_cny"] == 5.0
+
+        # 同时注入一个真正的废弃键，验证「保留」不削弱既有清理语义
+        stored["obsolete_deprecated_key"] = 1
+        isolated_config.write_text(json.dumps(stored), encoding="utf-8")
+
+        cfg_mod.ConfigHandler.ensure_defaults()
+
+        raw = json.loads(isolated_config.read_text(encoding="utf-8"))
+        assert raw["agent_runtime_launch_allowed"] is True, "执行引擎派发开关被启动清理误删"
+        assert raw["agent_research_cost_limit_cny"] == 5.0, "单次研究费用上限被启动清理误删"
+        assert "obsolete_deprecated_key" not in raw
+        # 读路径同样拿到用户设置（清缓存后从磁盘重读，避免缓存掩盖持久化缺陷）
+        cfg_mod.ConfigHandler._clear_cache()
+        assert get_agent_runtime_launch_allowed() is True
+        # 费用上限按落盘值断言配置层结果：读取侧 getter
+        # （utils.config.llm.get_agent_research_cost_limit_cny 经 get_typed(key, object, ...)）
+        # 恒抛 TypeError 回落 None，属另一处读取缺陷（范围外，已上报），不在本用例内断言。
+        assert cfg_mod.ConfigHandler.load_config()["agent_research_cost_limit_cny"] == 5.0
+
+    def test_ensure_defaults_does_not_fabricate_agent_research_keys(self, isolated_config):
+        """未配置时不得凭空补值（R21）：两键缺失即缺失，保持读取侧回落语义。"""
+        assert not isolated_config.exists()
+        cfg_mod.ConfigHandler.ensure_defaults()
+        raw = json.loads(isolated_config.read_text(encoding="utf-8"))
+        assert "agent_runtime_launch_allowed" not in raw
+        assert "agent_research_cost_limit_cny" not in raw
+
 
 class TestConfigHandlerGetTokenKeyringMigration:
     @patch.object(cfg_mod.keyring, "get_password", return_value=None)
