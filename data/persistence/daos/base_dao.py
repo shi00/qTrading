@@ -290,12 +290,56 @@ class BaseDao:
         await self._get_maintenance_event().wait()
         self._check_engine(context=f"{context}:post-maintenance")
 
+    async def _enter_write_gate(self, *, is_shared_conn: bool, context: str) -> None:
+        """写入入口维护闸门：共享事务连接分支只复查引擎，**禁止**等待维护事件（D02-02）。
+
+        共享连接（``conn is not None``）必然由外层事务持有者取得，``_guarded_begin(conn=None)``
+        已等待维护事件并登记排空计数；内层再 ``await`` 维护事件会与 ``_enter_maintenance()``
+        互等——维护方等外层次事务排空，外层次又卡在内层等待维护事件放行——只能靠
+        ``_MAINTENANCE_DRAIN_TIMEOUT_SECONDS`` 超时解开，且超时后维护照常继续，等于互斥失效。
+        """
+        if is_shared_conn:
+            self._check_engine(context=context)
+            return
+        await self._wait_maintenance_guard(context=context)
+
+    async def _recheck_generation_after_prepare(
+        self,
+        *,
+        table_name: str,
+        barrier: MaintenanceBarrier,
+        start_engine: typing.Any,
+        start_epoch: int,
+        is_shared_conn: bool,
+    ) -> None:
+        """``_prepare_records`` 线程池 await 之后、构造 SQL 之前重过维护闸门（D02-02）。
+
+        线程池 await 是状态可变边界：期间可能发生清库重建（维护代际递增）或停机（引擎实例
+        被替换），把维护前准备好的记录写进新库即「旧数据落新库」。共享连接分支只复查引擎
+        （外层已等待并持屏障，重复等待会死锁，见 :meth:`_enter_write_gate`）。
+        """
+        if is_shared_conn:
+            self._check_engine(context="upsert:post-prepare")
+            return
+        await self._wait_maintenance_guard(context="upsert:post-prepare")
+        self._check_engine(context="upsert:post-prepare")
+        if self.engine is not start_engine or barrier.epoch != start_epoch:
+            raise MaintenanceGenerationChangedError(
+                f"[{self.__class__.__name__}] UPSERT '{table_name}' aborted before write: maintenance window "
+                f"changed DB generation (epoch {start_epoch} -> {barrier.epoch}) or engine instance; "
+                f"batch discarded."
+            )
+
     @asynccontextmanager
     async def _guarded_begin(self, conn: typing.Any = None):
         """Unified transaction/connection context manager with engine disposal guard.
 
         If an existing conn is provided, it yields it and does not start a new transaction.
         Otherwise, it starts an engine.begin() transaction.
+
+        D02-02：自开事务（``conn is None``）在该事务生命周期内登记维护排空计数，使
+        ``_enter_maintenance()`` 必须等本事务结束再 DROP SCHEMA / dispose 引擎；共享连接
+        分支不登记（外层已登记，重复登记会让维护窗口等待到超时）。
         """
         self._check_engine()
         await self._wait_maintenance_guard(context="begin")
@@ -304,6 +348,9 @@ class BaseDao:
             yield conn
             return
 
+        # 登记与开事务之间不得有 await：否则维护窗口可在「等待放行」与「登记」之间插入。
+        barrier = self._get_maintenance_barrier()
+        barrier.begin_write()
         try:
             async with self.engine.begin() as tx_conn:
                 yield tx_conn
@@ -322,6 +369,8 @@ class BaseDao:
                     f"[{self.__class__.__name__}] Database error during guarded begin: {_safe_db_error(e)}"
                 ) from None
             raise
+        finally:
+            barrier.end_write()
 
     @staticmethod
     async def _chunked_execute(
@@ -730,12 +779,15 @@ class BaseDao:
         """
         self._check_engine(context="write")
 
+        # D02-02: 共享事务连接分支由外层事务持屏障，内层禁止再等待维护事件（防互等死锁）。
+        is_shared_conn = conn is not None
+
         if params:
             params = tuple(
                 self._convert_param_for_asyncpg(p) for p in params
             )  # RUF034/SIM: 参数恒为 tuple 或 list，统一转换
 
-        await self._wait_maintenance_guard(context="write")
+        await self._enter_write_gate(is_shared_conn=is_shared_conn, context="write")
 
         # Check if engine is disposed/closed
         try:
@@ -751,14 +803,19 @@ class BaseDao:
         # 若吞没异常，调用方无法感知事务损坏，可能 commit 部分写入导致数据不一致。
         # 调用方负责事务生命周期（如 _guarded_begin），异常必须传播以触发回滚。
         # 注意：else 分支使用 tx_conn 变量名，避免重新绑定 conn 导致异常分支误判。
-        is_shared_conn = conn is not None
         start_time = time.perf_counter()
         try:
             if is_shared_conn:
                 await conn.exec_driver_sql(sql, params)
             else:
-                async with self.engine.begin() as tx_conn:
-                    await tx_conn.exec_driver_sql(sql, params)
+                # D02-02: 单语句事务同样登记排空计数——维护窗口不得在在途写事务上 DROP/重建。
+                barrier = self._get_maintenance_barrier()
+                barrier.begin_write()
+                try:
+                    async with self.engine.begin() as tx_conn:
+                        await tx_conn.exec_driver_sql(sql, params)
+                finally:
+                    barrier.end_write()
 
             elapsed = (time.perf_counter() - start_time) * 1000
             if elapsed > PerfThreshold.DAO_WRITE_MS:
@@ -877,11 +934,14 @@ class BaseDao:
 
         self._check_engine(context="upsert")
 
-        await self._wait_maintenance_guard(context="upsert")
+        # D02-02: 共享事务连接分支由外层事务持屏障，内层禁止再等待维护事件（防互等死锁）。
+        is_shared_conn = conn is not None
+        await self._enter_write_gate(is_shared_conn=is_shared_conn, context="upsert")
 
         # D1-07: 记录起始维护代际与引擎引用。超长批的分块事务之间的 await 是维护窗口
         # 可插入点——跨代际（清库重建 / 停机）后必须立即中止剩余分块，禁止陈旧数据写新库。
-        start_epoch = self._get_maintenance_barrier().epoch
+        barrier = self._get_maintenance_barrier()
+        start_epoch = barrier.epoch
         start_engine = self.engine
 
         table = Base.metadata.tables.get(table_name)
@@ -994,8 +1054,15 @@ class BaseDao:
                 non_finite_coerced,
                 {k: v for k, v in coerce_stats.items() if v.get("kind") == "non_finite"},
             )
-        # DAT-01: 线程池 await 是另一处状态可变边界，执行 SQL 前必须复查引擎。
-        self._check_engine(context="upsert:post-prepare")
+        # DAT-01/D02-02: 线程池 await 是另一处状态可变边界——执行 SQL 前必须重过维护闸门、
+        # 复查引擎并校验维护代际/引擎身份（跨代际抛 MaintenanceGenerationChangedError）。
+        await self._recheck_generation_after_prepare(
+            table_name=table_name,
+            barrier=barrier,
+            start_engine=start_engine,
+            start_epoch=start_epoch,
+            is_shared_conn=is_shared_conn,
+        )
 
         stmt = pg_insert(table)
         update_exclude = set(pk_columns) | set(conflict_key)
@@ -1024,7 +1091,6 @@ class BaseDao:
         # 若吞没异常，调用方无法感知事务损坏，可能 commit 部分写入导致数据不一致。
         # 调用方负责事务生命周期（如 _guarded_begin），异常必须传播以触发回滚。
         # 注意：else 分支使用 tx_conn 变量名，避免重新绑定 conn 导致异常分支误判。
-        is_shared_conn = conn is not None
         start_time = time.perf_counter()
         try:
             total_written = 0
@@ -1042,7 +1108,6 @@ class BaseDao:
                     # D1-07: 分块之间是维护窗口可插入点——每块开事务前重新等待维护事件、
                     # 复查引擎并校验维护代际/引擎身份，跨代际立即中止（不抢写、不跨库写）。
                     # 排空计数登记与事务在同一 try/finally 内配对，取消/异常路径均回收。
-                    barrier = self._get_maintenance_barrier()
                     for i in range(0, len(records), _UPSERT_CHUNK_SIZE):
                         chunk = records[i : i + _UPSERT_CHUNK_SIZE]
                         await self._wait_maintenance_guard(context="upsert:chunk")
@@ -1062,11 +1127,17 @@ class BaseDao:
                             barrier.end_write()
                         total_written += len(chunk)
                 else:
-                    async with self.engine.begin() as tx_conn:
-                        for i in range(0, len(records), _UPSERT_CHUNK_SIZE):
-                            chunk = records[i : i + _UPSERT_CHUNK_SIZE]
-                            await tx_conn.execute(stmt, chunk)
-                            total_written += len(chunk)
+                    # D02-02: 日常（<= _LONG_TX_ROW_THRESHOLD）UPSERT 同样登记排空计数，
+                    # 否则维护窗口见 _active==0 直接 DROP SCHEMA / dispose，与本事务碰撞。
+                    barrier.begin_write()
+                    try:
+                        async with self.engine.begin() as tx_conn:
+                            for i in range(0, len(records), _UPSERT_CHUNK_SIZE):
+                                chunk = records[i : i + _UPSERT_CHUNK_SIZE]
+                                await tx_conn.execute(stmt, chunk)
+                                total_written += len(chunk)
+                    finally:
+                        barrier.end_write()
 
             # DAT-03: 登记表级归一率（日期 coerce + 数值非有限值），供数据质量门控判定该表是否降级。
             # 仅在 SQL 执行成功后登记：record_write 为"最近一次写入"覆盖式语义，

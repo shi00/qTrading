@@ -172,6 +172,51 @@ class TestBaseDaoWriteDb:
         with pytest.raises(RuntimeError, match="Engine not initialized"):
             await dao._write_db("SELECT 1")
 
+    @pytest.mark.asyncio
+    async def test_registers_drain_counter_for_own_transaction(self):
+        """D02-02: 非共享连接单语句写入在事务存续期间必须登记排空计数。
+
+        未登记时 ``_enter_maintenance()`` 见 ``_active == 0`` 直接 DROP SCHEMA / dispose
+        引擎，与在途写事务碰撞（维护窗口与写入互斥失效）。
+        """
+
+        barrier = MaintenanceBarrier()
+        drains: list[bool] = []
+
+        class _BeginCM:
+            async def __aenter__(self):
+                # 事务存续期间：维护窗口不得判定为已排空
+                drains.append(await barrier.wait_drained(0.01))
+                return AsyncMock()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        mock_engine = MagicMock()
+        mock_engine.begin = MagicMock(side_effect=lambda: _BeginCM())
+        dao = BaseDao(mock_engine)
+
+        with patch.object(BaseDao, "_get_maintenance_barrier", return_value=barrier):
+            assert await dao._write_db("UPDATE t SET x = 1") == 1
+
+        assert drains == [False], "事务存续期间必须处于在途状态"
+        assert await barrier.wait_drained(0.01) is True, "事务结束后排空计数必须回收"
+
+    @pytest.mark.asyncio
+    async def test_shared_conn_does_not_wait_for_maintenance_event(self):
+        """D02-02: 共享事务连接分支禁止等待维护事件（外层事务已持屏障，重复等待会互等死锁）。"""
+
+        mock_conn = AsyncMock()
+        dao = BaseDao(MagicMock())
+        maint_event = asyncio.Event()
+        maint_event.clear()  # 模拟维护窗口进行中
+
+        with patch.object(BaseDao, "_get_maintenance_event", return_value=maint_event):
+            # 若共享连接分支仍等待维护事件，这里会永久阻塞
+            assert await asyncio.wait_for(dao._write_db("UPDATE t SET x = 1", conn=mock_conn), timeout=1.0) == 1
+
+        mock_conn.exec_driver_sql.assert_awaited_once()
+
 
 class TestBaseDaoMaintenanceEvent:
     @pytest.mark.asyncio
@@ -2702,6 +2747,45 @@ class TestGuardedBegin:
             mock_evt.wait.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_registers_drain_counter_for_own_transaction(self):
+        """D02-02: 自开事务（conn=None）在事务存续期间必须登记排空计数。"""
+
+        barrier = MaintenanceBarrier()
+        drains: list[bool] = []
+
+        class _BeginCM:
+            async def __aenter__(self):
+                drains.append(await barrier.wait_drained(0.01))
+                return AsyncMock()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        mock_engine = MagicMock()
+        mock_engine.begin = MagicMock(side_effect=lambda: _BeginCM())
+        dao = BaseDao(mock_engine)
+
+        with patch.object(BaseDao, "_get_maintenance_barrier", return_value=barrier):
+            async with dao._guarded_begin():
+                pass
+
+        assert drains == [False], "事务存续期间必须处于在途状态"
+        assert await barrier.wait_drained(0.01) is True, "事务结束后排空计数必须回收"
+
+    @pytest.mark.asyncio
+    async def test_shared_conn_does_not_register_drain_counter(self):
+        """D02-02: 共享连接分支不重复登记排空计数（外层事务已登记）。"""
+
+        barrier = MaintenanceBarrier()
+        mock_conn = AsyncMock()
+        dao = BaseDao(MagicMock())
+
+        with patch.object(BaseDao, "_get_maintenance_barrier", return_value=barrier):
+            async with dao._guarded_begin(conn=mock_conn) as conn:
+                assert conn is mock_conn
+                assert await barrier.wait_drained(0.01) is True, "共享连接分支不得登记排空计数"
+
+    @pytest.mark.asyncio
     async def test_conn_provided_skips_check_engine_when_engine_is_none(self):
         """When conn is provided but engine is None, _check_engine still runs first."""
         dao = BaseDao(None)
@@ -4374,13 +4458,28 @@ class TestSaveUpsertMaintenanceEpoch:
         assert await barrier.wait_drained(0.1) is True, "异常路径不得泄漏排空计数"
 
     @pytest.mark.asyncio
-    async def test_normal_size_does_not_register_drain_counter(self):
-        """未触发超长批时不得登记排空计数（维护窗口不应等待单事务批次）。"""
+    async def test_normal_size_registers_drain_counter_for_transaction(self):
+        """D02-02: 日常批次（<= 阈值）在事务存续期间必须登记排空计数。
+
+        旧行为（不登记）使 ``_enter_maintenance()`` 见 ``_active == 0`` 直接放行
+        ``DROP SCHEMA`` / ``engine.dispose()``，与在途写事务碰撞。
+        """
         from data.persistence.daos import base_dao as bd_mod
 
         barrier = MaintenanceBarrier()
+        drains: list[bool] = []
+
+        class _BeginCM:
+            async def __aenter__(self):
+                # 事务存续期间：维护窗口不得判定为已排空
+                drains.append(await barrier.wait_drained(0.01))
+                return AsyncMock()
+
+            async def __aexit__(self, *exc):
+                return False
+
         mock_engine = MagicMock()
-        mock_engine.begin = MagicMock(side_effect=lambda: _setup_mock_engine_begin_cm())
+        mock_engine.begin = MagicMock(side_effect=lambda: _BeginCM())
         dao = bd_mod.BaseDao(mock_engine)
         df, mock_table, records = self._build_upsert_mocks(2)
 
@@ -4391,18 +4490,144 @@ class TestSaveUpsertMaintenanceEpoch:
             result = await dao._save_upsert(df, "test_table", ["id", "name"], ["id"])
 
         assert result == 2
-        assert await barrier.wait_drained(0.01) is True
+        assert drains == [False], "事务存续期间必须处于在途状态（维护窗口须等待）"
+        assert await barrier.wait_drained(0.01) is True, "事务结束后排空计数必须回收"
+
+    @pytest.mark.asyncio
+    async def test_generation_change_during_prepare_aborts_before_write(self):
+        """D02-02: 日常批次在 ``_prepare_records`` 期间跨维护代际 → 构造 SQL 前中止。
+
+        线程池 await 返回后若不复查代际，清库前准备的记录会直接落进新库。
+        """
+        from data.persistence.daos import base_dao as bd_mod
+
+        barrier = MaintenanceBarrier()
+        mock_engine = MagicMock()
+        mock_engine.begin = MagicMock()
+        dao = bd_mod.BaseDao(mock_engine)
+        df, mock_table, records = self._build_upsert_mocks(1001)
+
+        async def _prepare_then_maintenance(*_args, **_kwargs):
+            # 模拟清库重建在 CPU 线程池转换期间发生
+            barrier.bump_epoch()
+            return records, {}
+
+        mock_tpm_instance = MagicMock()
+        mock_tpm_instance.run_async = AsyncMock(side_effect=_prepare_then_maintenance)
+        mock_meta = MagicMock()
+        mock_meta.tables = {"test_table": mock_table}
+        mock_stmt = MagicMock()
+        mock_stmt.excluded = MagicMock()
+        mock_stmt.on_conflict_do_nothing.return_value = mock_stmt
+
+        with (
+            patch.object(bd_mod.BaseDao, "_get_maintenance_barrier", return_value=barrier),
+            patch("data.persistence.models.Base.metadata", mock_meta),
+            patch("data.persistence.daos.base_dao.ThreadPoolManager", return_value=mock_tpm_instance),
+            patch("data.persistence.daos.base_dao.pg_insert", return_value=mock_stmt),
+        ):
+            with pytest.raises(MaintenanceGenerationChangedError, match="aborted before write"):
+                await dao._save_upsert(df, "test_table", ["id", "name"], ["id"])
+
+        mock_engine.begin.assert_not_called()
+        assert await barrier.wait_drained(0.01) is True, "中止后不得残留排空计数"
 
 
-def _setup_mock_engine_begin_cm():
-    class _BeginCM:
-        async def __aenter__(self):
-            return AsyncMock()
+class TestSharedConnMaintenanceNoDeadlock:
+    """D02-02: ``_guarded_begin`` 内嵌 ``_save_upsert(conn=conn)`` 与并发维护窗口不得死锁。
 
-        async def __aexit__(self, *exc):
-            return False
+    背景：共享事务连接分支若仍等待维护事件，维护方（等待外层次排空）与外层次（内层写
+    卡在等待维护事件放行）互相等待，只能靠 drain 超时（30s）解开，且超时后维护照常
+    继续——互斥实际失效。修复后共享连接分支只复查引擎、不等待维护事件。
+    """
 
-    return _BeginCM()
+    @staticmethod
+    def _build_patches(barrier, maint_event, tx_conn):
+        from data.persistence.daos import base_dao as bd_mod
+
+        mock_table = MagicMock()
+        mock_table.columns = {}
+        mock_col = MagicMock()
+        mock_col.name = "id"
+        mock_table.c = {"id": mock_col}
+        mock_meta = MagicMock()
+        mock_meta.tables = {"test_table": mock_table}
+        mock_stmt = MagicMock()
+        mock_stmt.excluded = MagicMock()
+        mock_stmt.on_conflict_do_nothing.return_value = mock_stmt
+        mock_tpm_instance = MagicMock()
+        mock_tpm_instance.run_async = AsyncMock(return_value=([{"id": 1, "name": "x"}], {}))
+
+        class _BeginCM:
+            async def __aenter__(self):
+                return tx_conn
+
+            async def __aexit__(self, *exc):
+                return False
+
+        mock_engine = MagicMock()
+        mock_engine.begin = MagicMock(side_effect=lambda: _BeginCM())
+        dao = bd_mod.BaseDao(mock_engine)
+
+        return (
+            dao,
+            (
+                patch.object(bd_mod.BaseDao, "_get_maintenance_barrier", return_value=barrier),
+                patch.object(bd_mod.BaseDao, "_get_maintenance_event", return_value=maint_event),
+                patch("data.persistence.models.Base.metadata", mock_meta),
+                patch("data.persistence.daos.base_dao.ThreadPoolManager", return_value=mock_tpm_instance),
+                patch("data.persistence.daos.base_dao.pg_insert", return_value=mock_stmt),
+            ),
+        )
+
+    @pytest.mark.asyncio
+    async def test_nested_upsert_not_blocked_by_concurrent_maintenance(self):
+        from data.cache.cache_manager import CacheManager
+
+        barrier = MaintenanceBarrier()
+        maint_event = asyncio.Event()
+        maint_event.set()
+        tx_conn = AsyncMock()
+        dao, patch_ctxs = self._build_patches(barrier, maint_event, tx_conn)
+
+        # 用未初始化实例承载真实 _enter_maintenance / _exit_maintenance（仅需维护事件与屏障）
+        maintenance_cm = CacheManager.__new__(CacheManager)
+        worker_finished: list[float] = []
+        maintenance_entered: list[float] = []
+        loop = asyncio.get_running_loop()
+
+        async def _worker():
+            async with dao._guarded_begin() as conn:
+                assert conn is tx_conn
+                await asyncio.sleep(0.05)  # 让维护窗口在事务在途期间开启
+                written = await dao._save_upsert(
+                    pd.DataFrame({"id": [1], "name": ["x"]}),
+                    "test_table",
+                    ["id", "name"],
+                    ["id"],
+                    conn=conn,
+                )
+                assert written == 1
+            worker_finished.append(loop.time())
+
+        async def _maintenance():
+            await asyncio.sleep(0.01)
+            await maintenance_cm._enter_maintenance()
+            maintenance_entered.append(loop.time())
+            await maintenance_cm._exit_maintenance()
+
+        with ExitStack() as stack:
+            for patch_ctx in patch_ctxs:
+                stack.enter_context(patch_ctx)
+            worker_task = asyncio.create_task(_worker())
+            maint_task = asyncio.create_task(_maintenance())
+            # 5s 上限：若共享连接分支重新等待维护事件，这里会因 30s drain 超时而失败
+            await asyncio.wait_for(asyncio.gather(worker_task, maint_task), timeout=5.0)
+
+        assert worker_finished, "嵌套写必须完成（不得被维护窗口阻塞）"
+        assert maintenance_entered, "维护窗口必须完成（不得与嵌套写互等）"
+        assert maintenance_entered[0] >= worker_finished[0], "维护窗口必须在在途事务结束后再继续（互斥生效）"
+        assert await barrier.wait_drained(0.05) is True, "结束后不得残留排空计数"
 
 
 # D1-06 / R9：DB 异常绑定参数不得经日志 / traceback / 上抛异常泄露。
