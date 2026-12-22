@@ -1478,6 +1478,131 @@ class TestCacheManagerCheckComprehensiveHealth:
             # P3-M5: 强断言——抛出的确为取消信号（CancelledError），而非其它异常被包装
             assert isinstance(exc_info.value, asyncio.CancelledError)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(("pool_size", "expected_limit"), [(10, 6), (5, 3), (2, 1)])
+    async def test_health_check_limits_table_scan_concurrency(self, pool_size, expected_limit):
+        """D02-10：受监控表并发扫描必须按 min(6, pool_size-2) 限流（且至少 1）。
+
+        探针在 ``engine.connect()`` 上下文进入/退出时计数——即同时持有的连接数，
+        这正是连接池争抢的真实度量。未限流时 8 张表会同时占 8 条连接，
+        业务查询只能在 pool_timeout 内排队。
+        """
+        mgr = _make_mgr()
+        mgr.stock_dao.get_active_stock_count = AsyncMock(return_value=100)
+        mgr.quote_dao.get_date_range = AsyncMock(return_value=(None, None))
+
+        probe_conn = MagicMock()
+        probe_conn.execution_options = AsyncMock(return_value=probe_conn)
+        probe_result = MagicMock()
+        probe_result.scalar = MagicMock(return_value=50)
+        probe_conn.execute = AsyncMock(return_value=probe_result)
+
+        active = 0
+        max_active = 0
+
+        class _ProbeCtx:
+            async def __aenter__(self):
+                nonlocal active, max_active
+                active += 1
+                max_active = max(max_active, active)
+                # 让出事件循环：使并发协程真正重叠，探针才能观测到并发峰值
+                await asyncio.sleep(0)
+                return probe_conn
+
+            async def __aexit__(self, *_exc):
+                nonlocal active
+                active -= 1
+                return None
+
+        mgr.engine = MagicMock()
+        mgr.engine.connect = MagicMock(side_effect=_ProbeCtx)
+
+        probe_tables = {
+            name: {"type": "global", "quality_config": {"monitor": True}, "sync_config": {}}
+            for name in (
+                "stock_basic",
+                "stock_concepts",
+                "daily_quotes",
+                "daily_indicators",
+                "top_list",
+                "sync_status",
+                "index_daily",
+                "dividend",
+            )
+        }
+        with (
+            patch.object(CacheManager, "wait_for_maintenance", new_callable=AsyncMock) as wait_mock,
+            patch("data.cache.cache_manager.get_db_pool_config", return_value={"pool_size": pool_size}),
+            patch("data.cache.cache_manager.TABLE_DEFINITIONS", probe_tables),
+        ):
+            result = await mgr.check_comprehensive_health()
+
+        assert set(result["tables"]) == set(probe_tables)
+        assert max_active <= expected_limit
+        # 限流值未被过度收紧（否则扫描会退化为串行甚至卡死）
+        assert max_active >= min(expected_limit, len(probe_tables))
+        assert active == 0
+        # 每张表建连前都要重新等待维护窗口（D02-10）：1 次入口等待 + N 次子协程等待
+        assert wait_mock.await_count == len(probe_tables) + 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mutation", ["engine_replaced", "manager_disposed", "provider_disposed"])
+    async def test_health_check_rechecks_engine_before_connect(self, mutation):
+        """D02-10/R5：排队等待许可期间引擎被替换/释放，建连前复检必须抛 EngineDisposedError。
+
+        场景：第一张表检查期间发生 close()/引擎替换，第二张表拿到许可后不得在
+        已释放引擎上建连，也不得静默降级为「表不健康」（污染健康指标）。
+        """
+        mgr = _make_mgr()
+        mgr.stock_dao.get_active_stock_count = AsyncMock(return_value=100)
+        mgr.quote_dao.get_date_range = AsyncMock(return_value=(None, None))
+
+        cnt_result = MagicMock()
+        cnt_result.scalar = MagicMock(return_value=50)
+
+        first_conn = MagicMock()
+        first_conn.execution_options = AsyncMock(return_value=first_conn)
+
+        async def _mutate_engine(*_args, **_kwargs):
+            if mutation == "engine_replaced":
+                replacement = MagicMock()
+                mgr.engine = replacement
+                mgr._engine_manager.engine = replacement
+            elif mutation == "manager_disposed":
+                mgr._disposed = True
+            else:
+                engine_provider.set_engine(mgr.engine)
+                engine_provider.mark_disposed(True)
+            return cnt_result
+
+        first_conn.execute = AsyncMock(side_effect=_mutate_engine)
+        first_ctx, _ = _make_async_engine_ctx(first_conn)
+
+        idle_conn = MagicMock()
+        idle_conn.execution_options = AsyncMock(return_value=idle_conn)
+        idle_conn.execute = AsyncMock(return_value=cnt_result)
+        idle_ctx, _ = _make_async_engine_ctx(idle_conn)
+
+        mgr.engine = MagicMock()
+        mgr._engine_manager.engine = mgr.engine
+        mgr.engine.connect = MagicMock(side_effect=[first_ctx, idle_ctx, idle_ctx])
+
+        two_tables = {
+            name: {"type": "global", "quality_config": {"monitor": True}, "sync_config": {}}
+            for name in ("stock_basic", "daily_quotes")
+        }
+        try:
+            with (
+                patch.object(CacheManager, "wait_for_maintenance", new_callable=AsyncMock),
+                # pool_size=3 → 限流 1：串行执行，保证第一张表先完成变更
+                patch("data.cache.cache_manager.get_db_pool_config", return_value={"pool_size": 3}),
+                patch("data.cache.cache_manager.TABLE_DEFINITIONS", two_tables),
+            ):
+                with pytest.raises(EngineDisposedError, match="Engine replaced/disposed before checking"):
+                    await mgr.check_comprehensive_health()
+        finally:
+            engine_provider.reset_engine_provider()
+
 
 class TestCacheManagerCheckTableHasData:
     @pytest.mark.asyncio

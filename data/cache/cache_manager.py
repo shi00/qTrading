@@ -43,6 +43,7 @@ from data.persistence.daos.watchlist_dao import WatchlistDao
 from data.persistence.daos.sync_dao import SyncDao
 from data.sync.base import safe_error
 from utils.async_utils import gather_return_exceptions_propagating_cancel
+from utils.db_utils import get_db_pool_config
 from utils.error_classifier import classify_error, classify_severity
 from utils.log_decorators import PerfThreshold, log_async_operation
 from utils.loop_local import del_loop_local, get_loop_local
@@ -60,6 +61,21 @@ from utils.singleton_registry import register_singleton
 # review01-A4 Step2: 引擎生命周期与 DAO 注册清单拆分为组合对象
 from data.cache.dao_registry import DaoRegistry
 from data.cache.engine_manager import EngineManager
+
+# D02-10：健康扫描并发上限。受监控表约 34 张，全量并发会同时抢占连接池
+# （pool_size + max_overflow），业务查询只能在 pool_timeout 内排队甚至超时。
+_HEALTH_SCAN_MAX_CONCURRENCY = 6
+
+
+def _health_scan_concurrency_limit() -> int:
+    """推导健康扫描并发上限 ``min(6, pool_size - 2)``，且至少为 1（D02-10）。
+
+    ``pool_size`` 取既有连接池配置（与 ``EngineManager.create_engine`` 同源），
+    不硬编码；预留 2 个池内连接给业务查询，避免健康检查把连接池占满。
+    pool_size 极小时取 1：Semaphore 初值必须为正，且扫描本身不能被完全阻断。
+    """
+    pool_size = get_db_pool_config()["pool_size"]
+    return max(1, min(_HEALTH_SCAN_MAX_CONCURRENCY, pool_size - 2))
 
 
 @register_singleton
@@ -662,8 +678,25 @@ class CacheManager:
         if self._disposed:
             raise EngineDisposedError("CacheManager disposed during health check")
         engine = self.engine
+        # D02-10：按连接池容量限流。信号量在本次调用内创建，不得作为类属性
+        # （R11：跨事件循环复用同步原语会在多 loop 场景下绑错循环）。
+        scan_semaphore = asyncio.Semaphore(_health_scan_concurrency_limit())
 
         async def _check_single_table(table: str, meta: dict) -> tuple[str, dict]:
+            """限流 + 建连前复查引擎状态（D02-10/R5）；检查逻辑见 ``_check_table_body``。"""
+            async with scan_semaphore:
+                # 排队等待许可期间 close()/clear_all_cache() 可能已进入维护窗口，
+                # 建连前必须重新等待维护结束并复查引擎：否则会在已释放引擎上取连接，
+                # 或在清库窗口内读到中间态并污染健康指标。
+                await self.wait_for_maintenance()
+                if self._disposed or self.engine is not engine or engine_provider.is_disposed(engine):
+                    # R9：消息只含表名，不携带连接串/凭证。
+                    raise EngineDisposedError(
+                        f"[CacheManager] Health | Engine replaced/disposed before checking table {table}"
+                    )
+                return await _check_table_body(table, meta)
+
+        async def _check_table_body(table: str, meta: dict) -> tuple[str, dict]:
             table_type = meta.get("type", "stock")
             is_stock_table = table_type != "global"
             quality_config = meta.get("quality_config", {})
