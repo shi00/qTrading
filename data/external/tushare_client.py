@@ -1270,6 +1270,10 @@ class TushareClient:
         Can query by:
         1. ts_code + start_date/end_date (Get history for one stock)
         2. period (Get all stocks for one quarter - Requires permissions)
+
+        R003-D03-05: 显式请求 ``update_flag``（Tushare 官方输出参数，默认显示=N），
+        与三表一致，使同 ``(ts_code, end_date, ann_date)`` 多行时下游去重能确定性保留
+        更正版本，避免依赖上游行序。
         """
         return await self._handle_api_call(
             self.pro.fina_indicator,
@@ -1277,7 +1281,10 @@ class TushareClient:
             period=period,
             start_date=start_date,
             end_date=end_date,
-            fields="ts_code,ann_date,end_date,roe,roe_waa,roe_dt,netprofit_margin,grossprofit_margin,debt_to_assets,q_sales_yoy,q_profit_yoy,or_yoy,netprofit_yoy",
+            fields=(
+                "ts_code,ann_date,end_date,update_flag,roe,roe_waa,roe_dt,netprofit_margin,"
+                "grossprofit_margin,debt_to_assets,q_sales_yoy,q_profit_yoy,or_yoy,netprofit_yoy"
+            ),
         )
 
     async def get_disclosure_date(self, date: str):

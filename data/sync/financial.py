@@ -1745,7 +1745,8 @@ class FinancialSyncStrategy(ISyncStrategy):
             # ann_date) 对齐，避免同一报告期多版本合并产生笛卡尔积；否则回退到
             # (ts_code, end_date) 合并，兼容无版本维度的 payload（测试 mock / 特殊 API）。
             has_ann_dimension = all("ann_date" in df.columns for df in dfs)
-            merge_on = ["ts_code", "end_date", "ann_date"] if has_ann_dimension else ["ts_code", "end_date"]
+            version_keys = ["ts_code", "end_date", "ann_date"]
+            merge_on = version_keys if has_ann_dimension else ["ts_code", "end_date"]
 
             df_merged = dfs[0]
             for i in range(1, len(dfs)):
@@ -1756,13 +1757,36 @@ class FinancialSyncStrategy(ISyncStrategy):
                     how="outer",
                     suffixes=("", "_drop"),
                 )
-                # Immediately remove _drop columns to prevent duplicate suffixes in subsequent merges
-                df_merged = df_merged[[c for c in df_merged.columns if not c.endswith("_drop")]]
+                # R003-D03-05: 外连接后同名非键列（report_type / update_flag 等口径与版本
+                # 维度列）只保留左侧值，右侧落入 *_drop。首表缺该版本行时（如仅资产
+                # 负债表修订）直接丢弃 _drop 列会把维度值丢成 NULL，故先「左优先、右侧
+                # 补空位」合并两值，再移除 _drop 列（同时避免后续 merge 重复加后缀）。
+                drop_cols = [c for c in df_merged.columns if c.endswith("_drop")]
+                for drop_col in drop_cols:
+                    base_col = drop_col[: -len("_drop")]
+                    if base_col in df_merged.columns:
+                        df_merged[base_col] = df_merged[base_col].combine_first(df_merged[drop_col])
+                if drop_cols:
+                    df_merged = df_merged.drop(columns=drop_cols)
 
             # DATA-05: 主键含 ann_date 且 NOT NULL。缺失公告日的行无法落库
             # （与 0022 迁移/DAT-06 语义一致），在返回前过滤，避免约束冲突。
             if "ann_date" in df_merged.columns:
                 df_merged = df_merged[df_merged["ann_date"].notna()]
+
+            # R003-D03-05 / R24: 单表修订会让同一报告期出现「只有该表字段」的半空版本行，
+            # 下游按 (end_date, ann_date DESC) 取最新版本时恰会取到这行。同一
+            # (ts_code, end_date) 内按 ann_date 升序只做**前向**继承（ffill）：较新版本
+            # 继承上一版本已披露、本次未修订的字段，语义等价于「截至该 ann_date 的最新
+            # 已知值」，不引入未来信息。严禁 bfill —— 那会把较新版本的修订值回填进较早
+            # 版本行，构成前视偏差（R24）。update_flag 是版本元数据而非数据列，不参与
+            # 继承，避免给未修订版本伪造「已更正」标记（R21）。
+            if has_ann_dimension and not df_merged.empty:
+                df_merged = df_merged.sort_values(version_keys, ascending=True, kind="stable")
+                carry_cols = [c for c in df_merged.columns if c not in {*version_keys, "update_flag"}]
+                if carry_cols:
+                    df_merged[carry_cols] = df_merged.groupby(["ts_code", "end_date"], sort=False)[carry_cols].ffill()
+                df_merged = df_merged.reset_index(drop=True)
 
             return df_merged, aux_counts
 
@@ -1807,9 +1831,9 @@ class FinancialSyncStrategy(ISyncStrategy):
 
         total_saved = 0
 
-        # M7.3: 嵌套循环按时间维度（每 2 秒）检查 _shutdown_event。旧实现完全无
-        # 取消检查，可运行数小时不响应取消信号，违反 2s 红线。参考
-        # data/sync/sw_industry.py 模式，使用 time.monotonic() 时间维度测量。
+        # M7.3: 嵌套循环按时间维度（每 2 秒）检查取消信号（本地 shutdown + 宿主轮次
+        # cancel_event）。旧实现完全无取消检查，可运行数小时不响应取消信号，违反 2s
+        # 红线。参考 data/sync/sw_industry.py 模式，使用 time.monotonic() 时间维度测量。
         last_cancel_check = time.monotonic()
 
         for period_idx, period in enumerate(periods):
@@ -1817,7 +1841,10 @@ class FinancialSyncStrategy(ISyncStrategy):
                 now = time.monotonic()
                 if now - last_cancel_check >= _CANCEL_CHECK_INTERVAL_SECONDS:
                     last_cancel_check = now
-                    if self._shutdown_event.is_set():
+                    # R003-D03-05: 与项目既有取消语义一致，同时响应本地 shutdown 与宿主
+                    # 轮次 cancel_event（只读 ``_shutdown_event`` 会漏掉宿主取消，可能
+                    # 在多小时修复循环里持续发请求）。
+                    if self._cancel_requested():
                         logger.debug(
                             "[FinancialSync] Repair | Cancelled at period_idx=%s (%s) i=%s/%s",
                             period_idx,
@@ -1835,6 +1862,16 @@ class FinancialSyncStrategy(ISyncStrategy):
                         ts_code,
                         period=period,
                     )
+                    if aux_counts.get("core_failed"):
+                        # R003-D03-05 / R21: 部分 core 表失败时合并结果字段残缺，
+                        # 不得当成功写入（否则半空版本行落库并被当作完整财报）。
+                        # 与 Incremental 分支同语义：不落库、保留待下次修复。
+                        logger.warning(
+                            "[FinancialSync] Repair | Core tables incomplete for %s period=%s; pending retry.",
+                            ts_code,
+                            period,
+                        )
+                        continue
                     saved = 0
                     if merged_df is not None and not merged_df.empty:
                         for col in FINANCIAL_REPORT_SCHEMA_COLS:
