@@ -57,6 +57,12 @@ _SCHEDULED_JOB_IDS: tuple[str, ...] = (
 # 不得落入 _on_job_missed 的 else 分支误发行情补偿。
 _INTERNAL_JOB_IDS: frozenset[str] = frozenset({"config_watchdog", "load_db_state"})
 
+# D01-08: ``AsyncIOScheduler.shutdown(wait=False)`` 经 ``call_soon_threadsafe`` 延后执行
+# ``_shutdown``，同步返回时 ``running`` 仍为 True。``stop_async`` 须先让出事件循环至排队的
+# ``_shutdown`` 落位（``running`` 变 False）再 drain 补跑任务；轮数上限防止 shutdown 请求被
+# 排到别的事件循环（已失效/非本循环）时无限等待。
+_SHUTDOWN_APPLY_MAX_TICKS: int = 3
+
 
 @dataclass(frozen=True)
 class ScheduledJobStatus:
@@ -112,12 +118,34 @@ class SchedulerService:
             cls._initialized = False
 
     @staticmethod
-    def _safe_shutdown_scheduler(scheduler, *, context: str) -> None:
+    def _create_scheduler() -> AsyncIOScheduler:
+        """D01-08: 构造 ``AsyncIOScheduler``（初始化与「排队 shutdown 未落位」时重建共用）。
+
+        'apscheduler.job_defaults.max_instances': 1 ensures we don't overlap runs
+        'misfire_grace_time': 1800 (D6-1) 允许任务在重负载下最多晚 30 分钟执行；
+        超过宽限期触发 _on_job_missed，由补偿机制（_catch_up_missed_updates）回补遗漏交易日。
+        timezone='Asia/Shanghai' ensures consistent scheduling regardless of server location
+        """
+        return AsyncIOScheduler(
+            job_defaults={
+                "max_instances": 1,
+                "misfire_grace_time": 1800,
+            },
+            timezone="Asia/Shanghai",
+        )
+
+    @staticmethod
+    def _safe_shutdown_scheduler(scheduler, *, context: str) -> bool:
         """Safely shutdown AsyncIOScheduler, checking event loop availability.
 
         Args:
             scheduler: The AsyncIOScheduler instance to shutdown.
             context: Description of the calling context for logging (e.g. "reset", "atexit").
+
+        Returns:
+            True 表示已发出 ``shutdown(wait=False)`` 请求；False 表示因事件循环不可用或
+            scheduler 未运行而未发出。注意 APScheduler 3.11 的 ``shutdown`` 经
+            ``call_soon_threadsafe`` 延后执行 ``_shutdown``，**返回时 ``running`` 仍可能为 True**。
         """
         try:
             loop = asyncio.get_running_loop()
@@ -126,6 +154,7 @@ class SchedulerService:
             if scheduler.running:
                 scheduler.shutdown(wait=False)
                 logger.info("[Scheduler] Shutdown completed during %s", context)
+                return True
         except RuntimeError:
             logger.debug("[Scheduler] Event loop unavailable during %s, skipping graceful shutdown", context)
         except Exception as e:
@@ -137,6 +166,7 @@ class SchedulerService:
                 context,
                 exc_info=True,
             )
+        return False
 
     @classmethod
     def _atexit_cleanup(cls):
@@ -162,13 +192,10 @@ class SchedulerService:
             # 'misfire_grace_time': 1800 (D6-1) 允许任务在重负载下最多晚 30 分钟执行；
             # 超过宽限期触发 _on_job_missed，由补偿机制（_catch_up_missed_updates）回补遗漏交易日。
             # timezone='Asia/Shanghai' ensures consistent scheduling regardless of server location
-            self.scheduler = AsyncIOScheduler(
-                job_defaults={
-                    "max_instances": 1,
-                    "misfire_grace_time": 1800,
-                },
-                timezone="Asia/Shanghai",
-            )
+            self.scheduler = self._create_scheduler()
+            # D01-08: 是否已发出 shutdown(wait=False) 而排队的 _shutdown 尚未落位
+            # （同步返回时 running 仍为 True）。stop() 据此幂等去重，start() 据此重建实例。
+            self._shutdown_pending = False
             self._last_update_date = ConfigHandler.get_setting(_CFG_LAST_DAILY_UPDATE)
             self._last_pred_date = ConfigHandler.get_setting(_CFG_LAST_NIGHTLY_PREDICTION)
             self._last_concept_sync_date = ConfigHandler.get_setting(_CFG_LAST_CONCEPT_SYNC)
@@ -332,8 +359,33 @@ class SchedulerService:
         self._job_last_failure_reason.pop("concept_sync_daily_refresh", None)
         await self._persist_run_date_db(_DB_KEY_CONCEPT_SYNC, _CFG_LAST_CONCEPT_SYNC, today_str)
 
+    def _replace_scheduler(self) -> None:
+        """D01-08: 换用全新 ``AsyncIOScheduler`` 实例重启。
+
+        旧实例的 ``_shutdown`` 仍排在事件循环就绪队列中、``running`` 仍为 True：既不能再
+        ``start()``（会撞 ``SchedulerAlreadyRunningError``），也不能继续使用（排队
+        ``_shutdown`` 落位即把它关停）。换新实例后旧实例由其排队 ``_shutdown`` 自行收尾。
+        """
+        logger.info("[Scheduler] Previous shutdown not applied yet, replacing scheduler instance")
+        self.scheduler = self._create_scheduler()
+        # D08-09 的 listener 幂等只对同一实例有效；新实例没有 listener，必须重新注册一次。
+        self._listeners_registered = False
+        self._shutdown_pending = False
+
     def start(self):
         """Start the scheduler"""
+        # D01-08: shutdown(wait=False) 的 _shutdown 经 call_soon_threadsafe 延后执行，
+        # 同步返回后 running 仍为 True——
+        # ① 落位未完成（running 仍 True）：本实例已被排队 _shutdown 判死，直接返回会让
+        #    「停机后立即重启」静默失效，故换新实例启动；
+        # ② 落位已完成（running 变 False）：清掉 pending 标记，复用原实例重启（不得残留
+        #    标记，否则后续 stop() 会被幂等守卫误判为已停机）。
+        if self._shutdown_pending:
+            if self.scheduler.running:
+                self._replace_scheduler()
+            else:
+                self._shutdown_pending = False
+
         if self.scheduler.running:
             return
 
@@ -629,7 +681,7 @@ class SchedulerService:
                 self._job_last_failure_reason[event.job_id] = DataSanitizer.sanitize_error(event.exception)
 
     def stop(self):
-        """Stop the scheduler"""
+        """Stop the scheduler (D01-08: 幂等——shutdown 落位期间重复调用不再排队第二次请求)"""
         logger.info("Stopping scheduler... (running=%s)", self.scheduler.running)
         # D03-001: 先关闭 misfire 准入并换代，再停触发——停机后到达的 listener 回调
         # 不再投递补跑；在途补跑任务在此取消，由 stop_async / drain_catchup_tasks
@@ -637,8 +689,17 @@ class SchedulerService:
         self._accepting_misfire = False
         self._run_generation += 1
         self._cancel_catchup_tasks()
+        if self._shutdown_pending:
+            if self.scheduler.running:
+                # D01-08: shutdown(wait=False) 已发出但 _shutdown 尚未落位（running 仍为 True）。
+                # 再发一次 shutdown 会排队第二个 _shutdown，落位时在回调内抛未捕获
+                # SchedulerNotRunningError——重复停机必须在此短路。
+                logger.info("[Scheduler] Shutdown already pending, skipping duplicate request")
+                return
+            # 排队的 _shutdown 已落位，清掉标记后按正常停机判定继续。
+            self._shutdown_pending = False
         if self.scheduler.running:
-            self._safe_shutdown_scheduler(self.scheduler, context="stop")
+            self._shutdown_pending = self._safe_shutdown_scheduler(self.scheduler, context="stop")
         else:
             logger.info("Scheduler was not running.")
 
@@ -648,8 +709,28 @@ class SchedulerService:
             if not task.done():
                 task.cancel()
 
+    async def _await_shutdown_applied(self) -> None:
+        """D01-08: 有界等待排队的 ``AsyncIOScheduler._shutdown`` 落位（``running`` 变 False）。
+
+        ``shutdown(wait=False)`` 只是把 ``_shutdown`` 排入事件循环就绪队列；排入的回调先于
+        本协程下一轮恢复执行，故一次让出即可落位，多次让出用于容忍边缘调度。
+        """
+        for _ in range(_SHUTDOWN_APPLY_MAX_TICKS):
+            if not self._shutdown_pending:
+                return
+            if not self.scheduler.running:
+                # 已落位：pending 语义为「排队 shutdown 尚未落位」，观测到落位即复位标记。
+                self._shutdown_pending = False
+                return
+            await asyncio.sleep(0)
+        if self._shutdown_pending and self.scheduler.running:
+            logger.warning(
+                "[Scheduler] shutdown() not applied after %s event-loop ticks",
+                _SHUTDOWN_APPLY_MAX_TICKS,
+            )
+
     async def stop_async(self, *, drain_timeout: float = 2.0) -> None:
-        """D03-001: 异步停机协议——停触发 → 取消并 drain misfire 补跑任务。
+        """D03-001: 异步停机协议——停触发 → 等 shutdown 落位 → 取消并 drain misfire 补跑任务。
 
         与 ``stop()`` 的差异：除关闭准入门、停触发与发出取消外，等待
         ``_catchup_tasks`` 中已取消的补跑任务真正退出，避免其在停机后继续 await
@@ -659,6 +740,9 @@ class SchedulerService:
         R2：不捕获 ``asyncio.CancelledError``，外层取消直接向上传播。
         """
         self.stop()
+        # D01-08: 同步 stop() 返回时 running 仍可能为 True（shutdown 延后落位），
+        # 先等落位再 drain，避免 drain 期间调度器仍处于 running 状态继续派发新 job。
+        await self._await_shutdown_applied()
         await self.drain_catchup_tasks(timeout=drain_timeout)
 
     async def drain_catchup_tasks(self, *, timeout: float = 2.0) -> None:

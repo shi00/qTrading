@@ -551,7 +551,10 @@ async def _stop_started_services(started: list[str]) -> None:
     for name in reversed(started):
         try:
             if name == "scheduler":
-                SchedulerService().stop()
+                # D01-08: AsyncIOScheduler.shutdown(wait=False) 延后落位，同步 stop() 返回时
+                # 调度器仍 running；回滚路径必须走 stop_async 等 shutdown 落位并 drain 补跑任务，
+                # 否则紧随其后的用户 Retry/start() 会被排队 _shutdown 反杀。
+                await SchedulerService().stop_async()
             elif name == "news":
                 await NewsSubscriptionService().stop_async()
             elif name == "market_data":
