@@ -1434,8 +1434,12 @@ class TestMacroSyncTusharePermissionError:
         strategy.dao.get_macro_latest_date = AsyncMock(return_value="20240601")
         result = SyncResult()
         await strategy._sync_macro_monthly(result)
-        assert len(result.errors) == 1
-        assert "permission denied" in result.errors[0].lower()
+        # D03-12：权限不足是可见降级（warnings+partial），不计入 errors——
+        # 否则 data_processor 会把账户档位限制当成真实失败，阻断初始化。
+        assert result.errors == []
+        assert len(result.warnings) == 1
+        assert "permission denied" in result.warnings[0].lower()
+        assert result.status == SyncStatus.PARTIAL.value
         call_kwargs = ctx.cache.sync_dao.update_sync_status.call_args
         assert call_kwargs[1].get("status") == "skipped_permission"
 
@@ -1457,8 +1461,10 @@ class TestMacroSyncTusharePermissionError:
             ctx.processor.trade_calendar.get_trade_dates = AsyncMock(return_value=[datetime.date(2023, 1, 1)])
             result = SyncResult()
             await strategy._sync_shibor_daily(result)
-            assert len(result.errors) == 1
-            assert "permission denied" in result.errors[0].lower()
+            assert result.errors == []
+            assert len(result.warnings) == 1
+            assert "permission denied" in result.warnings[0].lower()
+            assert result.status == SyncStatus.PARTIAL.value
 
     @pytest.mark.asyncio
     async def test_sync_index_weights_handles_permission_error(self):
@@ -1767,7 +1773,8 @@ class TestMacroSyncMonthlyWithSkippedPermission:
         strategy.dao.get_macro_latest_date = AsyncMock(return_value=None)
         result = SyncResult()
         await strategy._sync_macro_monthly(result)
-        assert len(result.errors) == 1
+        assert result.errors == []
+        assert len(result.warnings) == 1
 
     @pytest.mark.asyncio
     async def test_sync_shibor_skipped_permission_exception_in_status_update(self):
@@ -1787,7 +1794,10 @@ class TestMacroSyncMonthlyWithSkippedPermission:
             ctx.processor.trade_calendar.get_trade_dates = AsyncMock(return_value=[datetime.date(2023, 1, 1)])
             result = SyncResult()
             await strategy._sync_shibor_daily(result)
-            assert len(result.errors) == 1
+            # 状态回写失败不影响权限降级结论：warnings 仍可见、status 仍为 partial。
+            assert result.errors == []
+            assert len(result.warnings) == 1
+            assert result.status == SyncStatus.PARTIAL.value
 
 
 class TestPeriodToYyyymm:
