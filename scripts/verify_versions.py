@@ -25,6 +25,10 @@ Checks:
     [tool.qtrading.sidecar].postgresql_version 为唯一手改点；.cargo/config.toml
     POSTGRESQL_VERSION 必须由其生成（--fix 同步）；CI service 镜像只写大版本
     ``postgres:<major>``（该字段不支持表达式）；目标文档不得出现补丁版本字面量。
+11. 本机已安装版本 vs pyproject.toml ``==`` 精确锁定（``--check-installed`` 启用，
+    默认关闭）：委托 check_env_pins 单一实现，与 tests/conftest.py 的 pytest 会话前置
+    共用同一解析/比对函数。默认关闭的原因：pre-commit 的 verify-versions 运行在隔离
+    hook 环境，其已安装版本与本机开发环境无关，默认启用会必红。
 
 （原 installer.iss 检查 / 原 AGENTS.md「对应版本」检查 / 原 harness.toml [project].version 检查
 已随「版本字面量收敛」移除：版本唯一正本为 pyproject.toml [project].version，文档与工具配置
@@ -35,7 +39,7 @@ D5（检视 §5.1 职责表）：文档引用检查（Check 5 / Check 6）委托
 视图，不再维护第二套文档解析；产品/依赖/Flet/sidecar 版本职责保留在本脚本，SECURITY.md
 仅保留仓库 URL 一致性与支持策略结构检查。
 
-Usage: python scripts/verify_versions.py [--check-sidecar-binary <path>]
+Usage: python scripts/verify_versions.py [--check-sidecar-binary <path>] [--check-installed]
        python scripts/verify_versions.py --release-tag <tag>
 """
 
@@ -45,6 +49,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
 
@@ -60,6 +65,14 @@ try:
     docs_markdown: ModuleType | None = importlib.import_module("docs_markdown")
 except ImportError:  # pragma: no cover - 发行门禁环境无 docs 依赖
     docs_markdown = None
+
+# 环境漂移守卫（env-pin-guard）的解析/比对实现，与 tests/conftest.py 的 pytest 会话前置
+# 共用同一份函数（禁止维护第二套 pin 解析）。与 docs_markdown 同样可选导入：--release-tag
+# 等仅用标准库的路径不受影响，真正执行 --check-installed 时才显式失败。
+try:
+    env_pins: ModuleType | None = importlib.import_module("check_env_pins")
+except ImportError:  # pragma: no cover - 非仓库布局（scripts/ 不在 sys.path）
+    env_pins = None
 
 PYPROJECT_PATH = ROOT / "pyproject.toml"
 REQUIREMENTS_DEV_PATH = ROOT / "requirements-dev.txt"
@@ -675,6 +688,25 @@ def check_postgresql_single_source(
     return errors
 
 
+def check_installed_dependency_versions(
+    pyproject_path: Path | None = None,
+    *,
+    version_of: Callable[[str], str | None] | None = None,
+) -> list[str]:
+    """Check 11: 本机已安装版本 vs pyproject.toml ``==`` 精确锁定（``--check-installed``）。
+
+    版本落后/偏离时的现场症状不是「版本错误」，而是一批晦涩的 ImportError / TypeError
+    （新 API 符号在旧版本里不存在）；本检查把它们收敛为一条结构化差异 + 修复指引。
+    解析与比对全部委托 check_env_pins（与 pytest 会话前置共用，不维护第二套实现）。
+    """
+    if env_pins is None:
+        raise SystemExit(
+            "verify_versions.py --check-installed 需要同目录的 check_env_pins 模块（scripts/ 须在 sys.path 上）"
+        )
+    mismatches = env_pins.collect_env_pin_mismatches(pyproject_path, version_of=version_of)
+    return [env_pins.format_env_pin_report(mismatches)] if mismatches else []
+
+
 def check_release_tag_version(tag: str) -> list[str]:
     """Check 9: 发行 tag 的版本数值必须等于产品正本（D22-001）。
 
@@ -735,12 +767,18 @@ def main() -> None:
     fixed_any = False
     fix_mode = "--fix" in sys.argv
     release_tag = _parse_release_tag_arg(sys.argv)
+    # Check 11 默认关闭：仅 --check-installed 显式启用（pre-commit 的 hook 环境与本机
+    # 开发环境的已安装版本无关，默认启用会必红）。
+    check_installed = "--check-installed" in sys.argv
 
     # Check 9 为独立模式：只校验原始 tag 数值，供发行流水线在编译 / Release 创建前运行，
     # 不执行其余检查（发行 job 只有标准库，且其余检查已在 ci-checks-static 全量执行）。
     if release_tag is not None:
         if fix_mode:
             print("ERROR: --release-tag cannot be combined with --fix", file=sys.stderr)
+            sys.exit(2)
+        if check_installed:
+            print("ERROR: --release-tag cannot be combined with --check-installed", file=sys.stderr)
             sys.exit(2)
         errors = check_release_tag_version(release_tag)
         if errors:
@@ -827,6 +865,10 @@ def main() -> None:
     # Check 10: PostgreSQL 版本单一权威（pyproject → .cargo/config.toml / CI / 文档）
     errors.extend(check_postgresql_single_source())
 
+    # Check 11: 本机已安装版本 vs pyproject.toml `==` 精确锁定（--check-installed 启用）
+    if check_installed:
+        errors.extend(check_installed_dependency_versions(PYPROJECT_PATH))
+
     if fixed_any:
         print("Auto-fixed version mismatches. Please stage the changes and try committing again.")
         sys.exit(1)
@@ -856,6 +898,8 @@ def main() -> None:
                 f"protocol={sidecar_protocol_ver} / pg={sidecar_pg_ver}"
             )
             print(f"  postgresql:     {sidecar_pg_ver} (pyproject.toml 单一权威；.cargo/config.toml 已同步)")
+            if check_installed:
+                print("  installed:      pyproject.toml `==` 锁定项与本机已安装版本一致")
             if sidecar_binary is not None:
                 print(f"  sidecar binary: {sidecar_binary} (4-way check passed)")
         except Exception:

@@ -86,7 +86,10 @@
 - **逐文件高水位（v2 `watermarks`，稀疏存储）**：已达分层阈值的文件记录整数语句+分支口径
   水位（`denominator = num_statements + num_branches`、`missing = missing_lines +
   missing_branches`、`measured_bp = covered * 10000 // denominator`），判定为 OR 容忍
-  （实测覆盖率不低于水位，或缺失数不多于水位）；按 50bp 整档抬升、20bp 余量。封顶由
+  （实测覆盖率不低于水位，或缺失数不多于水位）；按 50bp 整档抬升、余量 =
+  `noise_margin_bp`（20bp）+ 一个整档（50bp）。余量必须叠加整档：分档取整会向下吞掉余量，
+  只扣 20bp 时水位可能只比实测低 1 个覆盖单元（`10000 / 分母` bp），单次抖动即令水位高于
+  真实可达值而被常驻门禁判红。封顶由
   `[tool.custom_coverage] per_file_cap`（默认 85）与 `per_file_cap_by_path`（`core/`/`strategies/`
   95、`data/`/`services/`/`utils/` 90、`ui/`/`app/` 85，最长前缀匹配）控制，**有效封顶 =
   `max(封顶, 硬底线)`**；封顶等于硬底线的目录（如 `services/` 90）不写占位条目。

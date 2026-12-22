@@ -10,6 +10,20 @@
 - 版本锁定策略：`==` 精确锁定，避免 minor 版本间的 API 漂移（V1 已稳定发布，仍须精确锁定以规避 breaking changes）
 - 升级 Flet 版本时，四个包必须同步升级
 
+### 本地环境与锁定版本一致性自检
+
+`pyproject.toml` 的 `==` 精确锁定项（flet 五包 / tushare / akshare / dbos / psycopg / pydantic-ai-slim / pydantic-ai-harness / pypdf / httpx2）升级后，**只改 `pyproject.toml` 不会更新本机 site-packages**；CI 每次从 `requirements*.txt` 全新安装，因此问题只在本地静默发生。版本落后/偏离的现场症状不是一条「版本不对」，而是一批晦涩的 `ImportError: cannot import name 'X'` 与 `TypeError: unexpected keyword argument 'Y'`（新 API 符号在旧版本里根本不存在），极易被误判为代码缺陷。
+
+自检入口（同一实现 [`scripts/check_env_pins.py`](../../scripts/check_env_pins.py)，只读 `importlib.metadata`，耗时 ≪ 1s）：
+
+- **跑测试时自动校验**：`tests/conftest.py` 的 `pytest_sessionstart` 在会话开始即比对 `[project].dependencies` 的 `==` 锁定项与本机已安装版本，不一致时输出单条结构化差异（逐项「锁定值 vs 本机值」+ 修复动作）并以退出码 1 中止会话。
+- **显式自检**：`python scripts/verify_versions.py --check-installed`（默认不启用，避免拖慢既有的版本一致性 hook；与 pytest 前置共用同一解析/比对函数）。
+- **独立运行**：`python scripts/check_env_pins.py`。
+
+修复动作是按锁定的依赖文件重装：`python -m pip install -r requirements.txt`（或 `uv pip install -r requirements.txt`），随后重跑测试。合法的部分安装环境（如只装文档组、不装业务依赖）可用 `QT_SKIP_ENV_PIN_CHECK=1` 跳过 pytest 前置校验。
+
+检查范围只含运行时依赖 `[project].dependencies`：dev / optional 组（如 `flet-mcp`）不保证在最小测试环境中安装，纳入比对会把合法环境误判为漂移。
+
 ### 操作步骤
 
 依赖增删/升级的完整流程为「只改 `pyproject.toml` → pre-commit 自动 compile `requirements*.txt` → 本地验证」，具体步骤见 [how-to.md「6. 新增与升级依赖」](../guides/how-to.md#6-新增与升级依赖)，此处摘要关键边界：
