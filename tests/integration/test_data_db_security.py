@@ -1,5 +1,8 @@
 from sqlalchemy import text
 
+import sqlalchemy as sa
+from sqlalchemy.exc import ProgrammingError
+
 from data.persistence.data_explorer_query_client import DataExplorerQueryClient
 from tests._helpers import create_test_engine
 from tests.integration.test_infra_base import (
@@ -7,6 +10,8 @@ from tests.integration.test_infra_base import (
     _AssertionMixin,
     TestDatabaseBase,
 )
+from utils.config.db import get_explorer_readonly_db_url
+from utils.db_utils import to_sync_db_url
 import pytest
 
 
@@ -76,6 +81,68 @@ class TestDataExplorerQueryClientSecurity(TestDatabaseBase):
         result = self.db_manager.execute_sql("DELETE FROM test_users")
         self.assertFalse(result["success"])
         self.assertIn("Only SELECT statements are allowed", result.get("error", ""))
+
+
+class TestSqlConsoleReadOnlyRoleBoundary(TestDatabaseBase):
+    """D02-01: 安全边界落在数据库层——控制台会话身份必须是专用只读 LOGIN 角色。
+
+    未配置 ``QTRADING_EXPLORER_READONLY_DATABASE_URL`` / keyring 项
+    ``explorer_readonly_db_url`` 时 SQL 控制台 fail-closed，本类用例如实跳过
+    （不以「未执行」冒充通过）。
+    """
+
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        self._readonly_url = get_explorer_readonly_db_url()
+        self.db_manager = DataExplorerQueryClient()
+
+    async def asyncTearDown(self):
+        if hasattr(self, "db_manager"):
+            self.db_manager.close()
+        DataExplorerQueryClient.close_all()
+        await super().asyncTearDown()
+
+    def _require_readonly_role(self) -> str:
+        if not self._readonly_url:
+            pytest.skip(
+                "SQL console is fail-closed: dedicated read-only role connection not configured "
+                "(QTRADING_EXPLORER_READONLY_DATABASE_URL or keyring item explorer_readonly_db_url)"
+            )
+        return self._readonly_url
+
+    def test_console_session_user_is_dedicated_readonly_role(self):
+        """控制台建连的 session_user/current_user 都是 qtrading_explorer_ro。"""
+        self._require_readonly_role()
+        result = self.db_manager.execute_sql("SELECT session_user AS su, current_user AS cu")
+        self.assertTrue(result["success"])
+        row = result["data"].iloc[0]
+        self.assertEqual(row["su"], "qtrading_explorer_ro")
+        self.assertEqual(row["cu"], "qtrading_explorer_ro")
+
+    def test_set_config_role_none_cannot_escalate(self):
+        """单条 SELECT 内 set_config('role','none',true) 只回到同一受限角色，读不到受管表。"""
+        readonly_url = self._require_readonly_role()
+        engine = sa.create_engine(to_sync_db_url(readonly_url), hide_parameters=True)
+        try:
+            with engine.connect() as conn:
+                with conn.begin():
+                    conn.execute(text("SELECT set_config('role','none',true)"))
+                    rows = conn.execute(
+                        text(
+                            "SELECT session_user, current_user, "
+                            "(SELECT rolsuper FROM pg_roles WHERE rolname = session_user)"
+                        )
+                    ).fetchall()
+                    self.assertEqual(len(rows), 1)
+                    self.assertEqual(rows[0][0], "qtrading_explorer_ro")
+                    self.assertEqual(rows[0][1], "qtrading_explorer_ro")
+                    self.assertFalse(rows[0][2])
+            with engine.connect() as conn:
+                with self.assertRaises(ProgrammingError):
+                    with conn.begin():
+                        conn.execute(text("SELECT count(*) FROM agent_message"))
+        finally:
+            engine.dispose()
 
 
 class TestSafeIdentifier(_AssertionMixin):

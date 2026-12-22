@@ -140,18 +140,21 @@ def _reset_toast_manager_state():
 
 @pytest.fixture(autouse=True)
 def _reset_data_explorer_shared_engine():
-    """Reset DataExplorerQueryClient._shared_engine before and after each unit test.
+    """Reset DataExplorerQueryClient class-level engines before and after each unit test.
 
-    DataExplorerQueryClient uses a class-level shared engine (_shared_engine)
-    that is NOT managed by singleton_registry. This fixture ensures clean state
-    to prevent cross-test pollution (CLAUDE.md R7).
+    DataExplorerQueryClient uses two class-level engines (_shared_engine for
+    browsing/export and _shared_explorer_engine for the SQL console read-only
+    role, D02-01) that are NOT managed by singleton_registry. This fixture
+    ensures clean state to prevent cross-test pollution (CLAUDE.md R7).
     """
     from data.persistence.data_explorer_query_client import DataExplorerQueryClient
 
     DataExplorerQueryClient._shared_engine = None
+    DataExplorerQueryClient._shared_explorer_engine = None
     DataExplorerQueryClient._closed = False
     yield
     DataExplorerQueryClient._shared_engine = None
+    DataExplorerQueryClient._shared_explorer_engine = None
     DataExplorerQueryClient._closed = False
 
 

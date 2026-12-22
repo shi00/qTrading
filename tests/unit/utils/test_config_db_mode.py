@@ -192,3 +192,89 @@ class TestAgentMigrationCredentials:
         )
 
         assert db_mod.get_agent_migration_db_url() is None
+
+
+class TestExplorerReadOnlyCredentials:
+    """SQL 控制台专用只读角色连接解析（D02-01；环境变量优先 → keyring；均无返回 None）。"""
+
+    def test_env_url_wins_and_password_registered(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        url = "postgresql://qtrading_explorer_ro:r%40o@db-host/astock"
+        monkeypatch.setenv(db_mod.EXPLORER_READONLY_DB_URL_ENV, url)
+        recorder = _SecretRecorder()
+        monkeypatch.setattr(db_mod, "DataSanitizer", recorder)
+
+        assert db_mod.get_explorer_readonly_db_url() == url
+        assert recorder.values == ["r@o"]
+        assert recorder.sensitive_slots == [True]
+
+    def test_keyring_fallback(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        monkeypatch.delenv(db_mod.EXPLORER_READONLY_DB_URL_ENV, raising=False)
+        url = "postgresql://qtrading_explorer_ro@db-host/astock"
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "get_password",
+            lambda service, item: url if item == db_mod.EXPLORER_READONLY_KEYRING_ITEM else None,
+        )
+
+        assert db_mod.get_explorer_readonly_db_url() == url
+
+    def test_unconfigured_returns_none(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        monkeypatch.delenv(db_mod.EXPLORER_READONLY_DB_URL_ENV, raising=False)
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "get_password",
+            lambda *_args: (_ for _ in ()).throw(RuntimeError("keyring unavailable")),
+        )
+
+        # fail-closed 的前提：未配置必须返回 None，由调用方拒绝裸 SQL（R21：不得伪装为可用）
+        assert db_mod.get_explorer_readonly_db_url() is None
+
+    def test_password_roundtrip_registers_secret(self, monkeypatch) -> None:
+        """自动开通口令：keyring 读写 + DataSanitizer 注册（R10/R9），不落日志。"""
+        from utils.config import db as db_mod
+
+        store: dict[str, str] = {}
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "set_password",
+            lambda service, item, value: store.__setitem__(item, value),
+        )
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "get_password",
+            lambda service, item: store.get(item),
+        )
+        recorder = _SecretRecorder()
+        monkeypatch.setattr(db_mod, "DataSanitizer", recorder)
+
+        assert db_mod.save_explorer_readonly_password("rotated-secret-value") is True
+        assert store[db_mod.EXPLORER_READONLY_PASSWORD_KEYRING_ITEM] == "rotated-secret-value"
+        assert db_mod.get_explorer_readonly_password() == "rotated-secret-value"
+        assert recorder.values == ["rotated-secret-value", "rotated-secret-value"]
+
+    def test_password_unavailable_returns_none(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "get_password",
+            lambda *_args: (_ for _ in ()).throw(RuntimeError("keyring unavailable")),
+        )
+        assert db_mod.get_explorer_readonly_password() is None
+
+    def test_password_save_failure_returns_false(self, monkeypatch) -> None:
+        from utils.config import db as db_mod
+
+        monkeypatch.setattr(
+            db_mod.cfg.keyring,
+            "set_password",
+            lambda *_args: (_ for _ in ()).throw(RuntimeError("keyring locked")),
+        )
+        assert db_mod.save_explorer_readonly_password("rotated-secret-value") is False
+        assert db_mod.save_explorer_readonly_password("") is False

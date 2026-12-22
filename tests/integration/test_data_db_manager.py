@@ -71,7 +71,18 @@ class TestDataExplorerQueryClient(TestDatabaseBase):
         df2 = self.db_manager.query_table("test_daily_quotes", page=2, page_size=10)
         self.assertEqual(len(df2), 10)
 
+    def _require_readonly_console(self):
+        """D02-01：SQL 控制台要求独立只读角色连接；未配置时 fail-closed，成功路径用例跳过。"""
+        from utils.config.db import get_explorer_readonly_db_url
+
+        if not get_explorer_readonly_db_url():
+            pytest.skip(
+                "SQL console is fail-closed: dedicated read-only role connection not configured "
+                "(QTRADING_EXPLORER_READONLY_DATABASE_URL or keyring item explorer_readonly_db_url)"
+            )
+
     def test_execute_sql_valid(self):
+        self._require_readonly_console()
         result = self.db_manager.execute_sql(
             "SELECT * FROM test_stock_basic WHERE name = 'PingAn'",
         )
@@ -89,6 +100,7 @@ class TestDataExplorerQueryClient(TestDatabaseBase):
             self.db_manager.query_table("invalid_table")
 
     async def test_execute_sql_memory_limit(self):
+        self._require_readonly_console()
         async with self._ddl_engine.begin() as conn:
             for i in range(2500):
                 await conn.execute(
