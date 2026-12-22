@@ -11,7 +11,9 @@ DataProcessor.run_concept_sync 的取消由 test_data_processor_concept_sync.py 
 
 import asyncio
 import gc
+import time
 import warnings
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -126,7 +128,10 @@ class TestAKShareLoopCancellation:
             patch("data.sync.concept_sync.AkshareConceptClient") as MockClient,
             patch.object(strategy, "_check_cancelled", side_effect=check_side_effect),
             patch("data.sync.concept_sync.gather_return_exceptions_propagating_cancel") as mock_gather,
-            patch("data.sync.concept_sync.time.monotonic", side_effect=mock_monotonic),
+            # R003-D03-11：替换模块内的 time 引用而非全局 time.monotonic——后者会被
+            # asyncio 事件循环内部（wait/超时计算）共用，伪造序列会被其调用消耗掉，
+            # 使取消检查时序断言随实现细节漂移。
+            patch("data.sync.concept_sync.time", SimpleNamespace(monotonic=mock_monotonic)),
         ):
             MockClient.return_value.get_concept_list = AsyncMock(return_value=boards_df)
 
@@ -214,7 +219,7 @@ class TestAKShareLoopCancellation:
             patch("data.sync.concept_sync.AkshareConceptClient") as MockClient,
             patch.object(strategy, "_check_cancelled", side_effect=check_side_effect),
             patch("data.sync.concept_sync.gather_return_exceptions_propagating_cancel") as mock_gather,
-            patch("data.sync.concept_sync.time.monotonic", side_effect=mock_monotonic),
+            patch("data.sync.concept_sync.time", SimpleNamespace(monotonic=mock_monotonic)),
         ):
             MockClient.return_value.get_concept_list = AsyncMock(return_value=boards_df)
 
@@ -258,8 +263,8 @@ class TestAKShareLoopCancellation:
                 patch.object(strategy, "_check_cancelled", side_effect=check_side_effect),
                 patch("data.sync.concept_sync.gather_return_exceptions_propagating_cancel") as mock_gather,
                 patch(
-                    "data.sync.concept_sync.time.monotonic",
-                    side_effect=lambda: next(time_values, t0 + 3.0),
+                    "data.sync.concept_sync.time",
+                    SimpleNamespace(monotonic=lambda: next(time_values, t0 + 3.0)),
                 ),
             ):
                 MockClient.return_value.get_concept_list = AsyncMock(return_value=boards_df)
@@ -403,3 +408,95 @@ class TestAKShareHostCancelEvent:
 
         assert result.status == "success"
         assert strategy._cancelled is False
+
+
+class TestAKShareCancelAwareWaiting:
+    """R003-D03-11：出站抓取与重试退避必须与 cancel_event 竞速（取消响应 < 2s）。
+
+    修复前 ``sync_one_board`` 直接 ``await client.get_concept_constituents(...)`` 与
+    ``await asyncio.sleep(delay)``：前者最坏等满客户端出站超时（30s），后者在指数退避
+    （1/2/4s）期间完全不可中断，均远超「取消响应 ≤2s」硬约束。修复后两者经
+    ``await_cancel_aware`` 以 0.25s 轮询取消信号，命中即按「协作结果取消」正常返回
+    （data-sync.md C18：不得伪造 CancelledError）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_concept_list_fetch_cancelled_within_2s(self):
+        """板块列表抓取阻塞期间置位 cancel_event：2s 内返回 cancelled，不启动成分抓取。"""
+        ctx = _make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def _blocking_list():
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch("data.sync.concept_sync.AkshareConceptClient") as MockClient:
+            MockClient.return_value.get_concept_list = AsyncMock(side_effect=_blocking_list)
+            strategy = AKShareConceptSyncStrategy(ctx)
+
+            task = asyncio.create_task(strategy.run())
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            ctx.cancel_event.set()
+            result = await asyncio.wait_for(task, timeout=2.0)
+
+        assert result.status == "cancelled"
+        MockClient.return_value.get_concept_constituents.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_constituents_fetch_cancelled_within_2s(self):
+        """单板块成分抓取阻塞期间置位 cancel_event：2s 内返回 cancelled 且不落库。"""
+        ctx = _make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        ctx.cache.stock_dao.overwrite_em_concepts = AsyncMock(return_value=1)
+        entered = asyncio.Event()
+
+        async def _blocking_cons(board_name):
+            entered.set()
+            await asyncio.Event().wait()
+
+        with patch("data.sync.concept_sync.AkshareConceptClient") as MockClient:
+            MockClient.return_value.get_concept_list = AsyncMock(return_value=_make_boards_df(1))
+            MockClient.return_value.get_concept_constituents = AsyncMock(side_effect=_blocking_cons)
+            strategy = AKShareConceptSyncStrategy(ctx)
+
+            task = asyncio.create_task(strategy.run())
+            await asyncio.wait_for(entered.wait(), timeout=2.0)
+            ctx.cancel_event.set()
+            result = await asyncio.wait_for(task, timeout=2.0)
+
+        assert result.status == "cancelled"
+        ctx.cache.stock_dao.overwrite_em_concepts.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_retry_backoff_cancelled_within_2s(self, monkeypatch):
+        """首次抓取失败进入长退避后置位 cancel_event：2s 内退出，不等满退避。"""
+        ctx = _make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        ctx.cache.stock_dao.overwrite_em_concepts = AsyncMock(return_value=0)
+        attempt_started = asyncio.Event()
+
+        async def _fail_once(board_name):
+            attempt_started.set()
+            raise ConnectionError("network error")
+
+        # 退避基数放大到 30s：若退避不可中断，用例必然超时失败。
+        monkeypatch.setattr("data.sync.concept_sync._AKSHARE_RETRY_BASE_DELAY", 30.0)
+
+        with patch("data.sync.concept_sync.AkshareConceptClient") as MockClient:
+            MockClient.return_value.get_concept_list = AsyncMock(return_value=_make_boards_df(1))
+            MockClient.return_value.get_concept_constituents = AsyncMock(side_effect=_fail_once)
+            strategy = AKShareConceptSyncStrategy(ctx)
+
+            task = asyncio.create_task(strategy.run())
+            await asyncio.wait_for(attempt_started.wait(), timeout=2.0)
+            # 让首次失败处理与退避真正开始（退避 30s，远大于断言窗口）。
+            await asyncio.sleep(0.3)
+            started = time.monotonic()
+            ctx.cancel_event.set()
+            result = await asyncio.wait_for(task, timeout=2.0)
+            elapsed = time.monotonic() - started
+
+        assert result.status == "cancelled"
+        assert elapsed < 2.0
+        ctx.cache.stock_dao.overwrite_em_concepts.assert_not_awaited()

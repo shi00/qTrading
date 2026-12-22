@@ -7,6 +7,7 @@ Covers:
 - CancelledError propagates (R2)
 """
 
+import asyncio
 import logging
 import sys
 from types import SimpleNamespace
@@ -73,6 +74,91 @@ class TestSingletonIdentity:
         assert AkshareConceptClient._initialized is True
         AkshareConceptClient._reset_singleton()
         assert AkshareConceptClient._initialized is False
+
+    def test_repeated_construction_initializes_once(self):
+        """R003-D03-11：``_initialized`` 是类级唯一权威，二次构造不得重复初始化。
+
+        旧实现由 ``__new__`` 写实例属性、``__init__`` 读实例属性却写类属性，实例属性
+        恒为 False，每次取单例都会重跑初始化（日志可见 3 次构造 = 3 次初始化）。
+        """
+        AkshareConceptClient._reset_singleton()
+        with patch("data.external.akshare_concept_client.logger.info") as mock_info:
+            AkshareConceptClient()
+            AkshareConceptClient()
+            AkshareConceptClient()
+
+        assert mock_info.call_count == 1
+        assert AkshareConceptClient._initialized is True
+
+    def test_no_instance_level_initialized_shadow(self):
+        """构造后不得残留实例级 ``_initialized``（避免与类级标志分叉）。"""
+        AkshareConceptClient._reset_singleton()
+        client = AkshareConceptClient()
+        assert "_initialized" not in client.__dict__
+
+
+class TestOutboundTimeout:
+    """R003-D03-11：出站请求必须限时，超时按项目分类规范转译为可重试 TimeoutError。"""
+
+    @pytest.fixture
+    def client_with_hanging_pool(self):
+        """ThreadPoolManager.run_async 永不返回，模拟 AKShare 网络挂起。"""
+        mock_bucket = MagicMock()
+        mock_bucket.consume_async = AsyncMock()
+
+        async def _never_returns(task_type, func, *args, **kwargs):
+            await asyncio.Event().wait()
+
+        mock_tpm = MagicMock()
+        mock_tpm.run_async = AsyncMock(side_effect=_never_returns)
+
+        with (
+            patch.object(AkshareConceptClient, "_get_akshare", return_value=MagicMock()),
+            patch("data.external.akshare_concept_client.get_akshare_rate_limiter", return_value=mock_bucket),
+            patch("data.external.akshare_concept_client.ThreadPoolManager", return_value=mock_tpm),
+        ):
+            yield AkshareConceptClient()
+
+    @pytest.mark.asyncio
+    async def test_concept_list_times_out(self, client_with_hanging_pool, monkeypatch):
+        from data.external import akshare_concept_client as cc_mod
+        from utils.error_classifier import classify_error, classify_severity
+
+        monkeypatch.setattr(cc_mod, "AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS", 0.05)
+
+        with pytest.raises(TimeoutError) as exc_info:
+            await client_with_hanging_pool.get_concept_list()
+
+        assert "timed out" in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+        # 转译后可被统一分类识别为 timeout / 可重试，而非 unknown。
+        assert classify_error(exc_info.value)["code"] == "timeout"
+        assert classify_severity(exc_info.value) == "recoverable"
+
+    @pytest.mark.asyncio
+    async def test_concept_constituents_times_out(self, client_with_hanging_pool, monkeypatch):
+        from data.external import akshare_concept_client as cc_mod
+
+        monkeypatch.setattr(cc_mod, "AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS", 0.05)
+
+        with pytest.raises(TimeoutError) as exc_info:
+            await client_with_hanging_pool.get_concept_constituents(symbol="锂电池")
+
+        assert "concept_constituents" in str(exc_info.value)
+        assert "timed out" in str(exc_info.value)
+
+    @pytest.mark.asyncio
+    async def test_timeout_not_applied_when_fetch_returns(self, client_with_mocks, monkeypatch):
+        """正常返回路径不受超时影响（不因 wait_for 包装改变返回值语义）。"""
+        from data.external import akshare_concept_client as cc_mod
+
+        monkeypatch.setattr(cc_mod, "AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS", 5.0)
+        client, _mock_tpm, _mock_bucket, _mock_ak = client_with_mocks
+
+        df = await client.get_concept_list()
+
+        assert isinstance(df, pd.DataFrame)
+        assert list(df["板块代码"]) == ["BK0573"]
 
 
 class TestAtexitCleanup:

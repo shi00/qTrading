@@ -11,11 +11,15 @@ Design notes:
 - @log_async_operation triggers slow-operation warnings past EXTERNAL_NETWORK threshold.
 - asyncio.CancelledError is never caught: BaseException bypasses ``except Exception``
   in the decorator, so it propagates naturally (R2).
+- 出站请求统一施加 ``AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS`` 超时（R003-D03-11）：
+  AKShare 东财接口自身不带超时，网络挂起会把 IO 线程与上层概念同步一起拖死。
 """
 
+import asyncio
 import importlib
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 import pandas as pd
@@ -30,6 +34,11 @@ from utils.singleton_registry import register_singleton
 from utils.thread_pool import TaskType, ThreadPoolManager
 
 logger = logging.getLogger(__name__)
+
+# 单个 AKShare 出站请求的等待上限（秒，R003-D03-11）：集中定义，禁止在调用点散落魔数。
+# 东财概念板块列表为单次大响应、成分接口按板块逐个调用，30s 已覆盖正常慢响应；
+# 超时后由上层的板块级重试（3 次指数退避）承担恢复。
+AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS = 30.0
 
 
 @register_singleton
@@ -53,7 +62,6 @@ class AkshareConceptClient:
         with cls._lock:
             if cls._instance is None:
                 cls._instance = super().__new__(cls)
-                cls._instance._initialized = False
             return cls._instance
 
     @classmethod
@@ -74,10 +82,13 @@ class AkshareConceptClient:
         return
 
     def __init__(self) -> None:
-        if self._initialized:
+        # R003-D03-11: ``_initialized`` 是**类级**标志（唯一权威）。旧实现由 ``__new__``
+        # 写实例属性、``__init__`` 读实例属性却写类属性，实例属性恒为 False，导致每次
+        # 取单例都重复初始化。此处读写一律走类属性，与 ``_reset_singleton`` 对称。
+        if self.__class__._initialized:
             return
         with self._lock:
-            if self._initialized:
+            if self.__class__._initialized:
                 return
             self.__class__._initialized = True
             logger.info(
@@ -157,6 +168,8 @@ class AkshareConceptClient:
             DataFrame with concept board metadata (板块名称, 板块代码, ...).
 
         Raises:
+            TimeoutError: 等待超过 ``AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS`` 秒
+                （消息含 "timed out"，经 ``classify_error`` 归为 timeout/可重试）。
             Exception: Any AKShare/transport error propagates to the caller after
                 being logged by ``@log_async_operation``.
         """
@@ -169,7 +182,7 @@ class AkshareConceptClient:
             self._clear_concept_list_cache()
             return ak.stock_board_concept_name_em()
 
-        return await ThreadPoolManager().run_async(TaskType.IO, _fetch)
+        return await self._run_pooled("concept_list", _fetch)
 
     @log_async_operation(
         operation_name="akshare_get_concept_constituents",
@@ -185,6 +198,8 @@ class AkshareConceptClient:
             DataFrame with constituent stock metadata (代码, 名称, ...).
 
         Raises:
+            TimeoutError: 等待超过 ``AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS`` 秒
+                （消息含 "timed out"，经 ``classify_error`` 归为 timeout/可重试）。
             Exception: Any AKShare/transport error propagates to the caller after
                 being logged by ``@log_async_operation``.
         """
@@ -195,4 +210,34 @@ class AkshareConceptClient:
             ak = self._get_akshare()
             return ak.stock_board_concept_cons_em(symbol=symbol)
 
-        return await ThreadPoolManager().run_async(TaskType.IO, _fetch)
+        return await self._run_pooled("concept_constituents", _fetch)
+
+    async def _run_pooled(self, operation: str, func: Callable[[], pd.DataFrame]) -> pd.DataFrame:
+        """IO 线程池执行同步 AKShare 调用，并施加出站等待上限（R003-D03-11）。
+
+        超时按项目错误分类规范转译：抛 ``TimeoutError`` 且消息含 "timed out"，使
+        ``classify_error`` 命中 ``code="timeout"``（``common_err_timeout``）、
+        ``classify_severity`` 归为 recoverable，由调用方的板块级重试承担恢复。
+        原始超时异常经 ``from exc`` 保留为 ``__cause__``。
+
+        NOTE(lazy): ``asyncio.wait_for`` 只取消「等待」，无法终止线程池中已启动的同步
+        akshare 调用（``ThreadPoolManager.run_async`` 取消语义，线程不可外部中断）.
+        ceiling: 单个挂死的 akshare 请求仍会占用 1 个 IO worker 线程，直至其自身
+        网络行为结束（本超时只保证编排层在 30s 内脱身，不回收线程）.
+        upgrade: 需要真正回收线程时，改为带 ``threading.Event`` 协作取消的 akshare
+        调用封装，或改用可设置超时的 requests 会话（akshare 不暴露超时参数）.
+        """
+        try:
+            return await asyncio.wait_for(
+                ThreadPoolManager().run_async(TaskType.IO, func),
+                timeout=AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS,
+            )
+        except TimeoutError as exc:
+            logger.warning(
+                "[AkshareConceptClient] akshare %s 出站请求超时（%.0fs），放弃等待",
+                operation,
+                AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS,
+            )
+            raise TimeoutError(
+                f"AKShare {operation} timed out after {AKSHARE_CONCEPT_REQUEST_TIMEOUT_SECONDS:g}s"
+            ) from exc
