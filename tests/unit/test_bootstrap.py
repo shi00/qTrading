@@ -708,13 +708,13 @@ class TestInitializeServicesStartFailures:
         ):
             mock_tm.return_value.init_db = AsyncMock()
             mock_ss.return_value.start = MagicMock()
-            mock_ss.return_value.stop = MagicMock()
+            mock_ss.return_value.stop_async = AsyncMock()
             mock_ns.return_value.start = AsyncMock(side_effect=RuntimeError("news failed"))
             mock_mds.return_value.start = AsyncMock()
             with pytest.raises(RuntimeError, match="news failed"):
                 await initialize_services(cm)
-            # news 失败后应回滚已启动的 scheduler（资源清理）
-            mock_ss.return_value.stop.assert_called_once_with()
+            # news 失败后应回滚已启动的 scheduler（资源清理，D01-08：走 stop_async）
+            mock_ss.return_value.stop_async.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_market_start_failure_stops_previously_started_services(self):
@@ -733,15 +733,15 @@ class TestInitializeServicesStartFailures:
         ):
             mock_tm.return_value.init_db = AsyncMock()
             mock_ss.return_value.start = MagicMock()
-            mock_ss.return_value.stop = MagicMock()
+            mock_ss.return_value.stop_async = AsyncMock()
             mock_ns.return_value.start = AsyncMock()
             mock_ns.return_value.stop_async = AsyncMock()
             mock_mds.return_value.start = AsyncMock(side_effect=RuntimeError("market failed"))
             with pytest.raises(RuntimeError, match="market failed"):
                 await initialize_services(cm)
-            # 逆序清理：news 先停（待 job），scheduler 后停
+            # 逆序清理：news 先停（待 job），scheduler 后停（D01-08：走 stop_async）
             mock_ns.return_value.stop_async.assert_awaited_once()
-            mock_ss.return_value.stop.assert_called_once_with()
+            mock_ss.return_value.stop_async.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_market_start_failure_cleanup_partial_failure_continues(self):
@@ -763,13 +763,13 @@ class TestInitializeServicesStartFailures:
             mock_ns.return_value.start = AsyncMock()
             # news#stop_async 清理失败（模拟 drain 超时异常），不应阻断 scheduler 清理
             mock_ns.return_value.stop_async = AsyncMock(side_effect=TimeoutError("drain timeout"))
-            mock_ss.return_value.stop = MagicMock()
+            mock_ss.return_value.stop_async = AsyncMock()
             mock_mds.return_value.start = AsyncMock(side_effect=RuntimeError("market failed"))
             with pytest.raises(RuntimeError, match="market failed"):
                 await initialize_services(cm)
             # 单个清理失败记录 warning（断言不 raise），其余仍被停止
             mock_ns.return_value.stop_async.assert_awaited_once()
-            mock_ss.return_value.stop.assert_called_once_with()
+            mock_ss.return_value.stop_async.assert_awaited_once_with()
 
     @pytest.mark.asyncio
     async def test_all_services_start_success_no_cleanup_stop_called(self):
@@ -792,7 +792,7 @@ class TestInitializeServicesStartFailures:
             ):
                 mock_tm.return_value.init_db = AsyncMock()
                 mock_ss.return_value.start = MagicMock()
-                mock_ss.return_value.stop = MagicMock()
+                mock_ss.return_value.stop_async = AsyncMock()
                 mock_ns.return_value.start = AsyncMock()
                 mock_ns.return_value.stop_async = AsyncMock()
                 mock_mds.return_value.start = AsyncMock()
@@ -802,7 +802,7 @@ class TestInitializeServicesStartFailures:
                 mock_ss.return_value.start.assert_called_once_with()
                 mock_ns.return_value.start.assert_awaited_once()
                 mock_mds.return_value.start.assert_awaited_once()
-                mock_ss.return_value.stop.assert_not_called()
+                mock_ss.return_value.stop_async.assert_not_awaited()
                 mock_ns.return_value.stop_async.assert_not_awaited()
                 mock_mds.return_value.stop_async.assert_not_awaited()
         finally:
@@ -1089,7 +1089,8 @@ class TestStopStartedServicesCancellation:
         call_order: list[str] = []
 
         mock_scheduler = MagicMock()
-        mock_scheduler.stop.side_effect = lambda: call_order.append("scheduler")
+        # D01-08: 调度器回滚走 stop_async（等 shutdown 落位并 drain 补跑任务），不再用同步 stop()。
+        mock_scheduler.stop_async = AsyncMock(side_effect=lambda: call_order.append("scheduler"))
 
         mock_news = MagicMock()
         mock_news.stop_async = AsyncMock(side_effect=lambda: call_order.append("news"))
@@ -1113,6 +1114,7 @@ class TestStopStartedServicesCancellation:
         from app.bootstrap import _stop_started_services
 
         mock_scheduler = MagicMock()
+        mock_scheduler.stop_async = AsyncMock()
         mock_news = MagicMock()
         mock_news.stop_async = AsyncMock(side_effect=asyncio.CancelledError("stop cancelled"))
         mock_market = MagicMock()
@@ -1128,7 +1130,7 @@ class TestStopStartedServicesCancellation:
 
         mock_market.stop_async.assert_awaited_once()
         mock_news.stop_async.assert_awaited_once()
-        mock_scheduler.stop.assert_called_once_with()
+        mock_scheduler.stop_async.assert_awaited_once_with()
         assert "cancelled while stopping service news" in caplog.text
 
     @pytest.mark.asyncio
@@ -1149,7 +1151,7 @@ class TestStopStartedServicesCancellation:
         mock_market = MagicMock()
 
         call_order: list[str] = []
-        mock_scheduler.stop.side_effect = lambda: call_order.append("scheduler")
+        mock_scheduler.stop_async = AsyncMock(side_effect=lambda: call_order.append("scheduler"))
         mock_news.stop_async = AsyncMock(side_effect=lambda: call_order.append("news"))
         mock_market.stop_async = AsyncMock(side_effect=lambda: call_order.append("market_data"))
 
@@ -1174,7 +1176,7 @@ class TestStopStartedServicesCancellation:
         assert "news" in call_order
         assert "scheduler" in call_order
         mock_news.stop_async.assert_awaited_once()
-        mock_scheduler.stop.assert_called_once_with()
+        mock_scheduler.stop_async.assert_awaited_once_with()
 
 
 class TestRegisterSchedulerJobs:
