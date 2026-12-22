@@ -188,7 +188,10 @@ async def perform_window_shutdown(
     1. 入口立即显示非阻塞进度对话框（无 actions，不可手动取消）
     2. 启动 watchdog
     3. 执行 cleanup（timeout=60s, step_timeout=35s）
-    4. 非 web_mode 时销毁窗口（destroy 失败仅记录日志，不阻塞流程）
+    4. 非 web_mode 时销毁窗口，``destroy()`` 受 ``_WINDOW_DESTROY_TIMEOUT_S`` 限时：
+       超时（``TimeoutError``）→ 同步 ``flush_log_handlers()`` 后 ``force_exit(1)``，返回 False；
+       取消（``CancelledError``）→ 同步 flush + ``force_exit(1)`` 后上抛（R2）；
+       其他异常 → 仅记录日志，不阻塞流程
     5. cleanup 成功：cancel_watchdog，关闭对话框，返回 True
     6. cleanup 失败：log error，`flush_log_handlers()` 后立即 `force_exit(1)`，对话框不关闭
        （进程即将退出），返回 False
@@ -196,6 +199,11 @@ async def perform_window_shutdown(
     D01-04：失败路径不得含 ``await``——原先的 ``await asyncio.sleep(0.2)`` 是二次取消点，
     任务被取消即跳过 ``force_exit``；而 ``_execute_cleanup`` 在失败路径已保留看门狗，
     两步共同保证「清理失败必有强杀路径」。
+
+    X-10：成功分支的 ``destroy()`` 原先是无界 ``await``，而看门狗在 ``_execute_cleanup``
+    成功时已被撤销，该 ``await`` 一旦挂起即无任何兜底（进程僵尸驻留并占用内嵌 PG 锁）。
+    此处复用 D01-04 引入的 ``_WINDOW_DESTROY_TIMEOUT_S`` 统一限时，超时与取消都转化为
+    受控强退，不得静默继续（不新增第二套超时语义）。
 
     Returns:
         True 表示 cleanup 成功；False 表示关闭被阻断或 cleanup 不完整（后者已 force_exit）
@@ -246,7 +254,23 @@ async def perform_window_shutdown(
         try:
             if not is_web_mode_fn():
                 page.window.prevent_close = False
-                await page.window.destroy()
+                await asyncio.wait_for(page.window.destroy(), timeout=_WINDOW_DESTROY_TIMEOUT_S)
+        except TimeoutError:
+            # X-10：cleanup 成功后看门狗已撤销，destroy 挂起即无兜底。超时不得静默返回 True，
+            # 必须转化为受控强退（同步段，无 await，避免二次取消跳过强退）。
+            logger.error(
+                "[Main] Window destroy exceeded %.1fs after successful cleanup, forcing process exit.",
+                _WINDOW_DESTROY_TIMEOUT_S,
+            )
+            flush_log_handlers()
+            coordinator.force_exit(1)
+            return False
+        except asyncio.CancelledError:
+            # R2：CancelledError 必须上抛；看门狗已撤销，须先同步强退避免进程残留。
+            logger.warning("[Main] Window shutdown was cancelled during window destroy, forcing process exit.")
+            flush_log_handlers()
+            coordinator.force_exit(1)
+            raise
         except Exception as e:
             log_exception_with_severity(
                 e,
