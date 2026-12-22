@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "c1141fd07b95e61f747354d88f4248fa2fcef65b",
-  "updated_at": "2026-12-22T06:05:04Z",
+  "baseline_commit": "877cbfa795244d50dbad07ef160761131740c1c0",
+  "updated_at": "2026-12-22T17:07:02Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -103,7 +103,8 @@
       "C901|SyncResult.merge": 19
     },
     "data/sync/concept_sync.py": {
-      "C901|AKShareConceptSyncStrategy._run_impl": 34
+      "C901|AKShareConceptSyncStrategy._run_impl": 34,
+      "C901|AKShareConceptSyncStrategy._run_impl.sync_one_board": 17
     },
     "data/sync/financial.py": {
       "C901|FinancialSyncStrategy._fetch_comprehensive_financial_data": 30,
@@ -382,11 +383,8 @@
     "ui/views/watchlist_view.py": {
       "C901|WatchlistView": 69
     },
-    "utils/config/llm.py": {
-      "C901|save_llm_config": 22
-    },
     "utils/config/secrets.py": {
-      "C901|save_provider_credential": 23
+      "C901|save_provider_credential": 22
     },
     "utils/config/storage.py": {
       "C901|compare_and_save_model_management": 19,
@@ -417,6 +415,11 @@
     {
       "kind": "grow",
       "at": "2026-12-22T06:05:04Z",
+      "reason": "advisory 阶段记录实测超标函数"
+    },
+    {
+      "kind": "grow",
+      "at": "2026-12-22T17:07:02Z",
       "reason": "advisory 阶段记录实测超标函数"
     }
   ]
