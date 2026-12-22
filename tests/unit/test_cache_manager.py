@@ -119,6 +119,8 @@ class TestCacheManagerCreateEngine:
         mock_engine = MagicMock()
         mock_create.return_value = mock_engine
         mgr = _make_mgr()
+        # D02-03：create_engine 非空即拒；重建语义由本用例独立覆盖，先置空模拟「无引擎」
+        mgr._engine_manager.engine = None
         mgr._create_engine("postgresql+asyncpg://user:pass@localhost/testdb")
         mock_get_config.assert_called_once_with()
         mock_create.assert_called_once_with(
@@ -154,6 +156,8 @@ class TestCacheManagerCreateEngine:
         mock_engine = MagicMock()
         mock_create.return_value = mock_engine
         mgr = _make_mgr()
+        # D02-03：create_engine 非空即拒，先置空模拟「无引擎」的合法创建前置
+        mgr._engine_manager.engine = None
         mgr._create_engine("postgresql+asyncpg://user:pass@localhost/testdb")
         mock_create.assert_called_once_with(
             "postgresql+asyncpg://user:pass@localhost/testdb",
@@ -186,6 +190,8 @@ class TestCacheManagerCreateEngine:
         mock_engine = MagicMock()
         mock_create.return_value = mock_engine
         mgr = _make_mgr()
+        # D02-03：create_engine 非空即拒，先置空模拟「无引擎」的合法创建前置
+        mgr._engine_manager.engine = None
         mgr._create_engine("postgresql+asyncpg://user:pass@localhost/testdb")
         mock_create.assert_called_once_with(
             "postgresql+asyncpg://user:pass@localhost/testdb",
@@ -616,7 +622,8 @@ class TestCacheManagerClearAllCache:
                 return_value=mock_event,
             ),
             patch("data.persistence.daos.base_dao.BaseDao._get_maintenance_event") as mock_evt,
-            patch.object(mgr, "init_db", new_callable=AsyncMock),
+            # D02-03：clear_all_cache 已持 _init_lock，重建走不取锁的 _init_db_locked
+            patch.object(mgr, "_init_db_locked", new_callable=AsyncMock),
         ):
             mock_evt.return_value = MagicMock()
             mock_evt.return_value.clear = MagicMock()
@@ -685,7 +692,8 @@ class TestCacheManagerClearAllCache:
                 return_value=mock_event,
             ),
             patch("data.persistence.daos.base_dao.BaseDao._get_maintenance_event") as mock_evt,
-            patch.object(mgr, "init_db", new_callable=AsyncMock),
+            # D02-03：clear_all_cache 已持 _init_lock，重建走不取锁的 _init_db_locked
+            patch.object(mgr, "_init_db_locked", new_callable=AsyncMock),
         ):
             mock_evt.return_value = MagicMock()
             await mgr.clear_all_cache()
@@ -2621,16 +2629,24 @@ class TestCacheManagerDisposeBarrier:
         assert mgr._maintenance_event.is_set() is True
         assert BaseDao._get_maintenance_event().is_set() is True
 
+    @pytest.mark.asyncio
     @patch("data.cache.engine_manager.create_async_engine")
     @patch("data.cache.engine_manager.get_db_pool_config")
-    def test_create_engine_rebuilds_new_object_and_keeps_old_disposed(self, mock_get_config, mock_create):
-        """缓存切换/重建：新引擎对象复位标记，旧引擎永久留在 `_disposed_engines`。"""
+    async def test_create_engine_rebuilds_new_object_after_old_disposed(self, mock_get_config, mock_create):
+        """缓存切换/重建：必须先释放旧引擎再重建，旧引擎永久留在 `_disposed_engines`。
+
+        D02-03：create_engine 对非空引擎直接抛错，重建的前置条件是旧引擎已 dispose，
+        否则旧连接池会被静默覆写而泄漏。本用例锁定「dispose → 重建」的合法序列。
+        """
         mock_get_config.return_value = {}
         mgr = _make_mgr()
         old_engine = MagicMock(spec=AsyncEngine)
+        old_engine.dispose = AsyncMock()
         _wire_barrier_engine(mgr, old_engine)
-        mgr._disposed = True
-        engine_provider.mark_disposed(True)
+        mgr._schema_initialized = True
+
+        await mgr.close()
+        old_engine.dispose.assert_awaited_once_with()
 
         new_engine = MagicMock(spec=AsyncEngine)
         mock_create.return_value = new_engine
@@ -2647,6 +2663,24 @@ class TestCacheManagerDisposeBarrier:
         BaseDao(new_engine)._check_engine(context="post-rebuild")
         with pytest.raises(EngineDisposedError, match="Engine disposed"):
             BaseDao(old_engine)._check_engine(context="stale")
+
+    @patch("data.cache.engine_manager.create_async_engine")
+    def test_create_engine_rejects_live_engine_without_overwrite(self, mock_create):
+        """D02-03：已有未释放引擎时禁止覆写（旧连接池会泄漏，且生命周期标记被误改）。"""
+        mgr = _make_mgr()
+        live_engine = MagicMock(spec=AsyncEngine)
+        _wire_barrier_engine(mgr, live_engine)
+        engine_provider.mark_disposed(True)
+
+        with pytest.raises(RuntimeError, match="already alive"):
+            mgr._create_engine("postgresql+asyncpg://user:pass@localhost/testdb")
+
+        # 旧引擎引用未被覆写，也未被新引擎替换；provider 的 disposed 状态不得被复位
+        assert mgr.engine is live_engine
+        assert mgr._engine_manager.engine is live_engine
+        assert engine_provider.get_engine() is live_engine
+        assert engine_provider.is_disposed(live_engine) is True
+        mock_create.assert_not_called()
 
 
 class TestCacheManagerDaoDelegations:
@@ -2748,3 +2782,111 @@ class TestCacheManagerEngineGuards:
             await mgr._enter_maintenance()
 
         assert any("drain timeout" in str(call.args[0]) for call in mock_logger.error.call_args_list)
+
+
+class TestMaintenanceDepth:
+    """D02-03：维护窗口深度改 loop-local 引用计数（R11），仅归零时放行写入。"""
+
+    @pytest.mark.asyncio
+    async def test_nested_maintenance_holds_event_until_outermost_exit(self):
+        """两层维护窗口：内层退出不得 set() 维护事件（否则业务写会进入外层维护窗口）。"""
+        mgr = _make_mgr()
+        await mgr._enter_maintenance()
+        await mgr._enter_maintenance()
+        assert mgr._maint_depth == [2]
+        assert mgr._maintenance_event.is_set() is False
+
+        await mgr._exit_maintenance()
+        assert mgr._maint_depth == [1]
+        assert mgr._maintenance_event.is_set() is False, "内层退出不得提前放行业务写入"
+        assert BaseDao._get_maintenance_event().is_set() is False
+
+        await mgr._exit_maintenance()
+        assert mgr._maint_depth == [0]
+        assert mgr._maintenance_event.is_set() is True
+        assert BaseDao._get_maintenance_event().is_set() is True
+
+    @pytest.mark.asyncio
+    async def test_cancelled_enter_still_balances_depth_on_exit(self):
+        """进入维护被取消：entered 已登记，调用方 finally 的 _exit 必须归零并放行。"""
+        mgr = _make_mgr()
+        barrier = BaseDao._get_maintenance_barrier()
+        barrier.begin_write()  # 让 _enter_maintenance 停在排空等待
+        try:
+            enter_task = asyncio.create_task(mgr._enter_maintenance())
+            await asyncio.sleep(0.02)
+            assert enter_task.done() is False
+            enter_task.cancel()
+            cancelled = await asyncio.gather(enter_task, return_exceptions=True)
+            assert isinstance(cancelled[0], asyncio.CancelledError), "R2：取消必须原样传播"
+            # entered 在任何 await 之前同步登记，取消后仍可与 finally 退出配对
+            assert mgr._maint_depth == [1]
+        finally:
+            barrier.end_write()
+
+        await mgr._exit_maintenance()
+        assert mgr._maint_depth == [0]
+        assert mgr._maintenance_event.is_set() is True
+        assert BaseDao._get_maintenance_event().is_set() is True
+
+
+class TestConcurrentClearAllCacheAndClose:
+    """D02-03：clear_all_cache() 与 close() 经同一把 _init_lock 串行，不得复活已 dispose 引擎。"""
+
+    @pytest.mark.asyncio
+    async def test_close_waits_for_clear_all_cache_and_engine_not_resurrected(self):
+        """清库事务进行中 close() 必须排队；结束态引擎为 None（无复活、无池泄漏）。
+
+        无此串行的旧行为：close() 会在 DROP SCHEMA 事务中途 dispose 引擎并提前 set()
+        维护事件，随后清库末尾的重建又创建新引擎 → 复活已 dispose 连接池（R5）。
+        """
+        mgr = _make_mgr()
+        engine = MagicMock(spec=AsyncEngine)
+        engine_ctx, conn = _make_async_engine_ctx()
+        drop_started = asyncio.Event()
+        release_drop = asyncio.Event()
+
+        async def _aenter():
+            drop_started.set()
+            await release_drop.wait()
+            return conn
+
+        engine_ctx.__aenter__ = AsyncMock(side_effect=_aenter)
+        engine.begin = MagicMock(return_value=engine_ctx)
+        engine.dispose = AsyncMock()
+        _wire_barrier_engine(mgr, engine)
+        mgr._schema_initialized = True
+        results: tuple[object, ...] = ()
+
+        with patch("data.persistence.db_migrator.DatabaseMigrator") as mock_migrator:
+            mock_migrator.init_db = AsyncMock()
+            clear_task = asyncio.create_task(mgr.clear_all_cache())
+            try:
+                await asyncio.wait_for(drop_started.wait(), timeout=5)
+                close_task = asyncio.create_task(mgr.close())
+                try:
+                    await asyncio.sleep(0.02)
+                    assert close_task.done() is False, "clear_all_cache 持锁期间 close() 必须排队"
+                    engine.dispose.assert_not_awaited()
+                    # 维护窗口仍生效：不得因 close() 排队而提前放行业务写入
+                    assert mgr._maintenance_event.is_set() is False
+                    assert BaseDao._get_maintenance_event().is_set() is False
+                finally:
+                    release_drop.set()
+                    results = await asyncio.gather(clear_task, close_task, return_exceptions=True)
+            finally:
+                if not clear_task.done():
+                    clear_task.cancel()
+                    await asyncio.gather(clear_task, return_exceptions=True)
+
+        assert results[0] is None, f"clear_all_cache 不应失败: {results[0]!r}"
+        assert results[1] is None, f"close 不应失败: {results[1]!r}"
+        # 清库后重建只迁移一次；引擎只被 close() 释放一次（无覆写泄漏）
+        mock_migrator.init_db.assert_awaited_once_with(engine, auto_migrate=True)
+        engine.dispose.assert_awaited_once_with()
+        assert mgr.engine is None, "close() 之后不得复活已 dispose 的引擎（R5）"
+        assert mgr._engine_manager.engine is None
+        assert mgr._disposed is True
+        assert mgr._maintenance_event.is_set() is True
+        assert BaseDao._get_maintenance_event().is_set() is True
+        assert mgr._maint_depth == [0]
