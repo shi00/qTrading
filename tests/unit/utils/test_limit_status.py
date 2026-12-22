@@ -1,5 +1,6 @@
 """utils.limit_status 正本单测（MAJOR-02：涨跌停幅度与涨跌停状态判定）。"""
 
+import datetime
 import math
 
 import pytest
@@ -60,6 +61,69 @@ class TestGetLimitPct:
 
     def test_none_ts_code_returns_none(self):
         assert get_limit_pct(None) is None  # type: ignore[arg-type]  # 显式验证 None 入参（脏数据防御）
+
+
+class TestGetLimitPctTradeDate:
+    """R003-D03-08 / R24：创业板涨跌停幅度按交易日区分注册制（2020-08-24）前后。"""
+
+    def test_chinext_before_registration_is_10(self):
+        # 2020-08-21（周五，注册制前最后一个交易日）→ 旧制 ±10%
+        assert get_limit_pct("300001.SZ", "", trade_date=datetime.date(2020, 8, 21)) == 10.0
+
+    def test_chinext_on_registration_day_is_20(self):
+        # 2020-08-24（首批注册制创业板股票上市日）当日即新制 ±20%
+        assert get_limit_pct("300001.SZ", "", trade_date=datetime.date(2020, 8, 24)) == 20.0
+
+    def test_chinext_day_before_registration_boundary(self):
+        # 边界前一日仍为旧制（防止把 >= 写成 >）
+        assert get_limit_pct("301001.SZ", "", trade_date=datetime.date(2020, 8, 23)) == 10.0
+
+    @pytest.mark.parametrize(
+        ("name", "trade_date", "expected"),
+        [
+            ("*ST某某", datetime.date(2020, 8, 21), 5.0),  # 旧制风险警示 ±5%
+            ("ST某某", datetime.date(2020, 8, 24), 20.0),  # 新制 ST 与板块一致 ±20%
+            ("普通股份", datetime.date(2020, 8, 24), 20.0),
+            ("普通股份", datetime.date(2021, 3, 1), 20.0),
+        ],
+    )
+    def test_chinext_st_by_regime(self, name, trade_date, expected):
+        assert get_limit_pct("300750.SZ", name, trade_date=trade_date) == expected
+
+    @pytest.mark.parametrize("trade_date", ["20200821", "2020-08-21", "2020-08-21T09:30:00"])
+    def test_chinext_accepts_string_trade_date(self, trade_date):
+        assert get_limit_pct("300001.SZ", "", trade_date=trade_date) == 10.0
+
+    def test_chinext_accepts_datetime_trade_date(self):
+        assert get_limit_pct("300001.SZ", "", trade_date=datetime.datetime(2020, 8, 25, 15, 0)) == 20.0
+
+    @pytest.mark.parametrize("trade_date", ["", "not-a-date", object()])
+    def test_chinext_invalid_trade_date_returns_none(self, trade_date):
+        # R21：制度无法确定时不按现行制度猜历史日
+        assert get_limit_pct("300001.SZ", "", trade_date=trade_date) is None
+
+    def test_chinext_none_trade_date_keeps_current_regime(self):
+        # 向后兼容：不传交易日 → 维持既有「按现行制度」语义
+        assert get_limit_pct("300001.SZ", "") == 20.0
+        assert get_limit_pct("300001.SZ", "ST某某", trade_date=None) == 20.0
+
+    @pytest.mark.parametrize(
+        ("ts_code", "name", "trade_date", "expected"),
+        [
+            # 主板制度不随时点变化（旧日期同样 10%/5%）
+            ("000001.SZ", "", datetime.date(2015, 1, 5), 10.0),
+            ("600001.SH", "ST某某", datetime.date(2015, 1, 5), 5.0),
+            # 科创板开板（2019-07-22）即注册制 ±20%，无注册制前区间
+            ("688001.SH", "", datetime.date(2019, 8, 1), 20.0),
+            ("689009.SH", "ST某某", datetime.date(2019, 8, 1), 20.0),
+            # 北交所不随时点变化
+            ("830001.BJ", "", datetime.date(2022, 1, 4), 30.0),
+            # 非法组合仍返回 None（与不传交易日时一致）
+            ("688001.SZ", "", datetime.date(2020, 8, 24), None),
+        ],
+    )
+    def test_other_boards_unaffected_by_trade_date(self, ts_code, name, trade_date, expected):
+        assert get_limit_pct(ts_code, name, trade_date=trade_date) == expected
 
 
 class TestClassifyLimitStatus:
