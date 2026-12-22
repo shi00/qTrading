@@ -35,3 +35,37 @@ ignored_vulnerabilities:
     last_reviewed: 2026-11-23
     reevaluate_at: 2027-05-22
     upstream_issue: https://github.com/grantjenks/python-diskcache/issues/357
+  - id: CVE-2026-137940
+    package: pillow
+    reason: |
+      Pillow 13.0.0 — the latest PyPI release as of 2026-12-22 — traps with SIGFPE when
+      ImageMath's integer divide/modulo operators receive a `-1` operand on an INT32_MIN
+      pixel of a mode-`I` image (crafted TIFF), crashing the process
+      (GHSA-rr9w-vmjp-9cg9, published 2026-12-22). Upgrade path re-checked before adding
+      this entry: PyPI holds 108 pillow releases and 13.0.0 is the newest, with no
+      13.0.x/13.1.0 pre-release; upstream releases/tags stop at 13.0.0 (2026-10-16) and the
+      fix commit f1d7ae17507a9131ee5f7599dd045a6ef4d40e08 (PR #10641, 2026-11-27) only
+      exists on main; OSV records last_affected 13.0.0 with no fixed event. There is
+      therefore no version to upgrade to today.
+
+      Compatibility (pre-checked so the upgrade is unblocked when a fix ships): the only
+      consumer constraint is pillow-heif 1.9.0 (`pillow>=13.0.0`, no upper bound) and
+      pyproject.toml declares `pillow>=13.0.0` — bumping the floor to the fixed release and
+      regenerating requirements*.txt carries no compatibility risk.
+
+      Mitigation: the application never imports or calls `ImageMath` and never performs
+      arithmetic over decoded pixels — the whole vulnerable surface (an app-invoked
+      divide/modulo against `-1`) is unreachable. Pillow is used only to inspect and
+      decode attachments in `services/agent_service/attachment_worker.py`
+      (`Image.open` / `image.verify` / `image.load`, gated by an explicit pixel and
+      decoded-byte budget) and to capture theme screenshots in
+      `scripts/g4_theme_screenshots.py`.
+
+      Watch: the first PyPI pillow release containing the upstream fix (upgrade the
+      pyproject.toml floor and drop this entry), or this 180-day window, whichever comes
+      first.
+    reviewer: louis2sin@gmail.com
+    added: 2026-12-22
+    last_reviewed: 2026-12-22
+    reevaluate_at: 2027-06-20
+    upstream_issue: https://github.com/python-pillow/Pillow/security/advisories/GHSA-rr9w-vmjp-9cg9
