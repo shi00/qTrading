@@ -86,10 +86,14 @@ def make_daily_quote_row(
     pct_chg: float = 2.0,
     vol: float = 1000000.0,
     amount: float = 10000000.0,
+    adj_factor: float = 1.0,
 ) -> dict:
     """构造 daily_quotes 单行数据。
 
     默认: 000001.SZ, 2024-01-15, 收盘价 10.2, 涨跌幅 2%
+
+    D03-03：adj_factor 默认给真实因子（1.0 表示无除权），使造数代表「完整同步」。
+    调用方的 INSERT 语句未列出 adj_factor 列时该键被忽略，不影响既有造数。
     """
     if trade_date is None:
         trade_date = datetime.date(2024, 1, 15)
@@ -105,4 +109,5 @@ def make_daily_quote_row(
         "pct_chg": pct_chg,
         "vol": vol,
         "amount": amount,
+        "adj_factor": adj_factor,
     }

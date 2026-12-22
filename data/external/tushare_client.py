@@ -1045,6 +1045,10 @@ class TushareClient:
         # 2. Fetch Adj Factor
         # Tushare adj_factor API has same signature logic
         _adj_ctx = ts_code or trade_date or "batch"
+        # D03-03（R21）：adj_factor 缺失是可重试的取数失败，不是「已尽力」。用显式标记把
+        # 该事实传给调用方（data/sync/historical.py），由同步层判本日不可就绪并触发
+        # Smart Retry / 断点续传重扫，而非把全 NULL 列当作同步成功。
+        adj_factor_failed = False
         try:
             df_adj = await self._handle_api_call(
                 self.pro.adj_factor,
@@ -1056,10 +1060,12 @@ class TushareClient:
 
             if df_adj is None or df_adj.empty:
                 # 数据为空：不 merge，保留 NULL，避免把"数据不完整"编码为因子=1
+                adj_factor_failed = True
                 logger.warning(
                     "[API] adj_factor data missing/incomplete (empty), adj_factor left NULL for %s", _adj_ctx
                 )
             elif "trade_date" not in df_adj.columns or "ts_code" not in df_adj.columns:
+                adj_factor_failed = True
                 logger.warning(
                     "[API] adj_factor data missing/incomplete (missing trade_date/ts_code columns), "
                     "adj_factor left NULL for %s",
@@ -1069,6 +1075,7 @@ class TushareClient:
                 # Merge logic
                 # Tushare returns trade_date, ts_code, adj_factor
                 if "adj_factor" not in df_adj.columns:
+                    adj_factor_failed = True
                     logger.warning(
                         "[API] adj_factor data missing/incomplete (no adj_factor column), adj_factor left NULL for %s",
                         _adj_ctx,
@@ -1080,16 +1087,29 @@ class TushareClient:
                         on=["ts_code", "trade_date"],
                         how="left",
                     )
+        except TushareAPIPermissionError:
+            # 权限不足由同步层按 skipped_permission 处理并暴露 capability 缺失；
+            # 不得在此降级为「全 NULL + 成功」，否则会把无权限伪装成已同步（R21）。
+            raise
         except Exception as e:
+            adj_factor_failed = True
             logger.warning("[API] Failed to fetch adj_factor: %s", DataSanitizer.sanitize_error(e))
 
         # 保留 NULL：确保 adj_factor 列始终存在（值可为 NULL），不兜底 1.0
         if "adj_factor" not in df_daily.columns:
             df_daily["adj_factor"] = pd.Series(pd.NA, index=df_daily.index)
+            adj_factor_failed = True
         else:
             n_nan = int(df_daily["adj_factor"].isna().sum())
             if n_nan > 0:
                 logger.warning("[API] %d rows have no adj_factor match, left NULL for %s", n_nan, _adj_ctx)
+                # 全表未匹配 = 键列/时点不匹配等取数失败形态，与「个别标的缺匹配」区分开。
+                if n_nan == len(df_daily):
+                    adj_factor_failed = True
+
+        if adj_factor_failed:
+            # pandas 的 merge 不传播 attrs，故必须在最终返回对象上标记（实测 pandas 3.x）。
+            df_daily.attrs["adj_factor_failed"] = True
 
         return df_daily
 

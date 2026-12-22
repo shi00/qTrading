@@ -216,22 +216,22 @@ class TestQuoteDaoIntegrity:
         async with test_engine.begin() as conn:
             await conn.execute(
                 text(
-                    "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount) "
-                    "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount)"
+                    "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount, adj_factor) "
+                    "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount, :adj_factor)"
                 ),
                 make_daily_quote_row(ts_code="000001.SZ", trade_date=datetime.date(2024, 1, 1)),
             )
             await conn.execute(
                 text(
-                    "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount) "
-                    "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount)"
+                    "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount, adj_factor) "
+                    "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount, :adj_factor)"
                 ),
                 make_daily_quote_row(ts_code="000002.SZ", trade_date=datetime.date(2024, 1, 1)),
             )
             await conn.execute(
                 text(
-                    "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount) "
-                    "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount)"
+                    "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount, adj_factor) "
+                    "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount, :adj_factor)"
                 ),
                 make_daily_quote_row(ts_code="000001.SZ", trade_date=datetime.date(2024, 1, 2)),
             )
@@ -264,8 +264,8 @@ class TestQuoteDaoIntegrity:
             ]:
                 await conn.execute(
                     text(
-                        "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount) "
-                        "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount)"
+                        "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount, adj_factor) "
+                        "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount, :adj_factor)"
                     ),
                     make_daily_quote_row(ts_code=ts_code, trade_date=trade_date),
                 )
@@ -309,8 +309,8 @@ class TestQuoteDaoIntegrity:
             for ts_code in ["000001.SZ", "000002.SZ"]:
                 await conn.execute(
                     text(
-                        "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount) "
-                        "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount)"
+                        "INSERT INTO daily_quotes (ts_code, trade_date, close, pct_chg, vol, amount, adj_factor) "
+                        "VALUES (:ts_code, :trade_date, :close, :pct_chg, :vol, :amount, :adj_factor)"
                     ),
                     make_daily_quote_row(ts_code=ts_code, trade_date=datetime.date(2024, 1, 1)),
                 )

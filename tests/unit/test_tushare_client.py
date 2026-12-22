@@ -862,6 +862,8 @@ class TestTushareClientApiMethods:
         result = await client.get_daily_quotes(trade_date="20240614")
         assert isinstance(result, pd.DataFrame)
         assert "adj_factor" in result.columns
+        # D03-03：成功合并不得带失败标记（避免正常日被误判为未就绪）
+        assert "adj_factor_failed" not in result.attrs
 
     @pytest.mark.asyncio
     async def test_get_daily_quotes_empty(self, tushare_client_mocks):
@@ -1967,6 +1969,7 @@ class TestTushareClientSimpleApiMethods:
         result = await client.get_daily_quotes(trade_date="20240614")
         assert "adj_factor" in result.columns
         assert result["adj_factor"].tolist() == [1.0, 2.0]
+        assert "adj_factor_failed" not in result.attrs
 
     @pytest.mark.asyncio
     async def test_get_daily_quotes_no_adj_columns(self, tushare_client_mocks):
@@ -1986,6 +1989,7 @@ class TestTushareClientSimpleApiMethods:
         result = await client.get_daily_quotes(trade_date="20240614")
         assert "adj_factor" in result.columns
         assert result["adj_factor"].isna().all()
+        assert result.attrs.get("adj_factor_failed") is True
 
     @pytest.mark.asyncio
     async def test_get_daily_quotes_adj_missing_key_columns(self, tushare_client_mocks, caplog):
@@ -2009,6 +2013,7 @@ class TestTushareClientSimpleApiMethods:
         assert "adj_factor" in result.columns
         assert result["adj_factor"].isna().all()
         assert any("missing/incomplete" in rec.message for rec in caplog.records)
+        assert result.attrs.get("adj_factor_failed") is True
 
     @pytest.mark.asyncio
     async def test_get_daily_quotes_adj_exception_default(self, tushare_client_mocks):
@@ -2027,6 +2032,27 @@ class TestTushareClientSimpleApiMethods:
         result = await client.get_daily_quotes(trade_date="20240614")
         assert "adj_factor" in result.columns
         assert result["adj_factor"].isna().all()
+        # D03-03：异常不得被静默「尽力」，必须把失败事实传给同步层（R21）
+        assert result.attrs.get("adj_factor_failed") is True
+
+    @pytest.mark.asyncio
+    async def test_get_daily_quotes_adj_permission_error_propagates(self, tushare_client_mocks):
+        """D03-03：adj_factor 权限不足必须上抛，不得降级为全 NULL 并伪装成功。"""
+        from data.external.tushare_client import TushareAPIPermissionError
+
+        client, _, _ = tushare_client_mocks
+        daily_df = pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": ["20240614"], "close": [10.0]})
+        call_count = [0]
+
+        async def mock_handle(func, **kwargs):
+            call_count[0] += 1
+            if call_count[0] == 1:
+                return daily_df
+            raise TushareAPIPermissionError("adj_factor", "no permission")
+
+        client._handle_api_call = mock_handle
+        with pytest.raises(TushareAPIPermissionError, match="no permission"):
+            await client.get_daily_quotes(trade_date="20240614")
 
     @pytest.mark.asyncio
     async def test_get_daily_quotes_nan_adj_filled(self, tushare_client_mocks):
@@ -2053,6 +2079,8 @@ class TestTushareClientSimpleApiMethods:
         # 000001.SZ 有因子，000002.SZ 无匹配 → 保留 NULL
         assert result["adj_factor"].isna().sum() == 1
         assert result.loc[result["ts_code"] == "000002.SZ", "adj_factor"].isna().all()
+        # 个别标的缺匹配不等于整日取数失败（不得误判为未就绪而永久重试）
+        assert "adj_factor_failed" not in result.attrs
 
     @pytest.mark.asyncio
     async def test_get_daily_quotes_nan_adj_logs_warning(self, tushare_client_mocks, caplog):
@@ -2109,6 +2137,7 @@ class TestTushareClientSimpleApiMethods:
         assert "adj_factor" in result.columns
         assert result["adj_factor"].isna().all()
         assert any("missing/incomplete" in rec.message for rec in caplog.records)
+        assert result.attrs.get("adj_factor_failed") is True
 
     @pytest.mark.asyncio
     async def test_get_moneyflow_hsgt_attaches_units(self, tushare_client_mocks):

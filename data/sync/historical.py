@@ -1254,14 +1254,30 @@ class HistoricalSyncStrategy(ISyncStrategy):
                     missing_cols,
                 )
             adj_col = df_quotes.get("adj_factor")
-            if adj_col is None or adj_col.isna().all():
+            adj_factor_unavailable = (
+                bool(df_quotes.attrs.get("adj_factor_failed")) or adj_col is None or bool(adj_col.isna().all())
+            )
+            if adj_factor_unavailable:
                 logger.warning(
-                    "[HistoricalSync] DaySync | ⚠️ adj_factor column missing or all-NULL in quotes for %s. "
-                    "This may affect price adjustment calculations.",
+                    "[HistoricalSync] DaySync | ⚠️ adj_factor unavailable (fetch failed / column missing / all-NULL) "
+                    "for %s; daily_quotes marked NOT READY so the day is retried instead of reported as success.",
                     trade_date,
                 )
                 if sync_result is not None:
                     sync_result.warnings.append(f"adj_factor missing for {trade_date}")
+                if quotes_rows.get("success"):
+                    # D03-03（R21/R22）：行情行已落库（adj_factor 为 NULL），但复权价格不可用，
+                    # 本日不得视为已同步。saved 置 None 使 sync_status 写 fetch_failed（不再推
+                    # success），result_status 置 FETCH_FAILED 使 daily_quotes 进入
+                    # failed_critical_tables 且本方法返回 False → 进入 Smart Retry；重拉时
+                    # adj_factor 为 null_protected，可把已有 NULL 行补写为真实因子。
+                    quotes_rows = {
+                        "saved": None,
+                        "fetched": quotes_rows.get("fetched", 0),
+                        "success": False,
+                        "result_status": SYNC_RESULT_FETCH_FAILED,
+                        "error_type": "adj_factor_unavailable",
+                    }
 
         df_basic = data_map.get("basic")
         if df_basic is not None and not df_basic.empty:
