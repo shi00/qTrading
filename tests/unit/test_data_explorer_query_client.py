@@ -29,9 +29,14 @@ def _make_dm():
     注意：_engine 是只读 property，返回类级别 _shared_engine。
     必须设置 DataExplorerQueryClient._shared_engine 而非实例属性。
     方言设为 postgresql，使只读事务守卫（SET TRANSACTION READ ONLY）在替身上执行。
+
+    D02-01：SQL 控制台改用独立只读引擎 ``_shared_explorer_engine``；此处让两者指向同一
+    替身，使「浏览路径」与「控制台路径」的连接断言都落在同一个 mock 上（身份自检由
+    ``TestSqlConsoleReadOnlyRoleBoundary`` 单独覆盖）。
     """
     DataExplorerQueryClient._shared_engine = MagicMock()
     DataExplorerQueryClient._shared_engine.dialect.name = "postgresql"
+    DataExplorerQueryClient._shared_explorer_engine = DataExplorerQueryClient._shared_engine
     return DataExplorerQueryClient()
 
 
@@ -185,6 +190,20 @@ class TestCloseAll:
         """无引擎时 close_all() 不抛异常。"""
         DataExplorerQueryClient.close_all()  # 不应抛异常
         assert DataExplorerQueryClient._shared_engine is None
+
+    def test_close_all_disposes_explorer_engine(self):
+        """D02-01: close_all() 同时释放 SQL 控制台专用只读引擎。"""
+        browse_engine = MagicMock()
+        explorer_engine = MagicMock()
+        DataExplorerQueryClient._shared_engine = browse_engine
+        DataExplorerQueryClient._shared_explorer_engine = explorer_engine
+
+        DataExplorerQueryClient.close_all()
+
+        browse_engine.dispose.assert_called_once_with()
+        explorer_engine.dispose.assert_called_once_with()
+        assert DataExplorerQueryClient._shared_engine is None
+        assert DataExplorerQueryClient._shared_explorer_engine is None
 
 
 class TestGetAllTables:
@@ -782,12 +801,19 @@ class TestQueryTable:
 
 
 class TestExecuteSql:
-    def test_no_engine(self):
+    def test_no_readonly_role_configured_fails_closed(self):
+        """D02-01: 未配置专用只读角色连接 → fail-closed 拒绝裸 SQL，不回退主库引擎。"""
         dm = DataExplorerQueryClient()
-        with patch.object(dm, "_ensure_engine", side_effect=RuntimeError("not configured")):
+        with patch(
+            "data.persistence.data_explorer_query_client.get_explorer_readonly_db_url",
+            return_value=None,
+        ):
             result = dm.execute_sql("SELECT 1")
-            assert result["success"] is False
-            assert "not configured" in result["error"]
+        assert result["success"] is False
+        assert result["data"] is None
+        assert "not configured" in result["error"]
+        # fail-closed 不创建任何控制台引擎（既不连主库也不连半配置的只读库）
+        assert DataExplorerQueryClient._shared_explorer_engine is None
 
     def test_empty_query(self):
         dm = _make_dm()
@@ -1047,26 +1073,24 @@ class TestExecuteSql:
 class TestExecuteSqlManagedTableIsolation:
     """D2-01: SQL 控制台不得越界直读 Agent 受管表（迁移 0048 三表示）。
 
-    应用层前置校验只是快失败提示；真正的安全边界是会话级只读低权限角色
-    （见 data_explorer_query_client 模块 docstring），此处同时验证提示层与角色切换。
+    应用层前置校验只是快失败提示；真正的安全边界是**独立只读 LOGIN 角色连接**
+    （其 session_user 即受限角色，见 data_explorer_query_client 模块 docstring）。
+    此处验证提示层，并断言控制台绝不使用 ``SET LOCAL ROLE`` 充当边界。
     """
 
     @staticmethod
-    def _setup_conn(dm, *, role_exists: bool):
+    def _setup_conn(dm):
         """装配成功路径连接替身；返回 (mock_conn, executed_sql_texts)。"""
         mock_conn = MagicMock()
         mock_conn.execution_options.return_value = mock_conn
-        role_result = MagicMock()
-        role_result.fetchone.return_value = (1,) if role_exists else None
         data_result = MagicMock()
         data_result.keys.return_value = ["ts_code"]
         data_result.fetchmany.return_value = [("000001.SZ",)]
         executed: list[str] = []
 
         def _execute(statement, *args, **kwargs):
-            sql_text = str(statement)
-            executed.append(sql_text)
-            return role_result if "pg_roles" in sql_text else data_result
+            executed.append(str(statement))
+            return data_result
 
         mock_conn.execute.side_effect = _execute
         dm._engine.connect.return_value.__enter__ = MagicMock(return_value=mock_conn)
@@ -1109,35 +1133,26 @@ class TestExecuteSqlManagedTableIsolation:
     def test_string_literal_mention_is_not_blocked(self):
         """字面量里出现 agent_ 只是文本，不构成越界读取（避免误伤）。"""
         dm = _make_dm()
-        _, executed = self._setup_conn(dm, role_exists=True)
+        _, executed = self._setup_conn(dm)
 
         result = dm.execute_sql("SELECT * FROM stock_basic WHERE note = 'agent_message'")
 
         assert result["success"] is True
         assert any("SELECT * FROM stock_basic" in sql_text for sql_text in executed)
 
-    def test_switches_to_explorer_role_when_present(self):
-        """角色存在时在只读事务内切到低权限角色，且先于用户查询执行。"""
+    def test_console_connects_with_dedicated_readonly_engine(self):
+        """控制台查询只走专用只读引擎，且不再依赖 SET LOCAL ROLE 切角色。"""
         dm = _make_dm()
-        _, executed = self._setup_conn(dm, role_exists=True)
+        _, executed = self._setup_conn(dm)
 
         result = dm.execute_sql("SELECT * FROM stock_basic")
 
         assert result["success"] is True
-        read_only_index = executed.index("SET TRANSACTION READ ONLY")
-        role_index = next(i for i, text in enumerate(executed) if "SET LOCAL ROLE qtrading_explorer_ro" in text)
-        user_query_index = next(i for i, text in enumerate(executed) if text == "SELECT * FROM stock_basic")
-        assert read_only_index < role_index < user_query_index
-
-    def test_skips_role_switch_when_absent(self):
-        """角色未创建（既有部署）时跳过切换，保留应用层校验作为唯一防线。"""
-        dm = _make_dm()
-        _, executed = self._setup_conn(dm, role_exists=False)
-
-        result = dm.execute_sql("SELECT * FROM stock_basic")
-
-        assert result["success"] is True
+        assert any(text == "SELECT * FROM stock_basic" for text in executed)
         assert not any("SET LOCAL ROLE" in text for text in executed)
+        # 只读事务与语句超时仍保留（defense-in-depth）
+        assert executed[0] == "SET TRANSACTION READ ONLY"
+        assert "set_config('statement_timeout', :v, true)" in executed[1]
 
 
 class TestAppStateManagedTableIsolation:
@@ -1445,3 +1460,169 @@ class TestGetLatestTradeDate:
         ):
             result = dm.get_latest_trade_date()
             assert result is None
+
+
+class TestSqlConsoleReadOnlyRoleBoundary:
+    """D02-01: 安全边界落在数据库层——控制台必须用专用只读 LOGIN 角色建连。
+
+    未配置专用连接、或连接身份不是 ``qtrading_explorer_ro``（含 SUPERUSER /
+    BYPASSRLS）时 fail-closed 拒绝裸 SQL；不得回退主库连接、不得依赖
+    ``SET LOCAL ROLE``（它不改变 ``session_user``，单条 SELECT 内
+    ``set_config('role','none',true)`` 即可提权回超级用户）。
+    """
+
+    _URL_PATCH = "data.persistence.data_explorer_query_client.get_explorer_readonly_db_url"
+
+    @staticmethod
+    def _fake_engine(identity_row):
+        """构造 create_engine 替身：身份自检语句返回 identity_row。"""
+        engine = MagicMock()
+        engine.dialect.name = "postgresql"
+        conn = MagicMock()
+        identity_result = MagicMock()
+        identity_result.fetchone.return_value = identity_row
+        conn.execute.return_value = identity_result
+        engine.connect.return_value.__enter__ = MagicMock(return_value=conn)
+        engine.connect.return_value.__exit__ = MagicMock(return_value=False)
+        return engine
+
+    def test_unconfigured_url_returns_none(self):
+        DataExplorerQueryClient._shared_explorer_engine = None
+        with patch(self._URL_PATCH, return_value=None):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is None
+        assert DataExplorerQueryClient._shared_explorer_engine is None
+
+    def test_accepts_dedicated_readonly_role(self):
+        engine = self._fake_engine(("qtrading_explorer_ro", False, False))
+        with (
+            patch(self._URL_PATCH, return_value="postgresql://qtrading_explorer_ro:pw@localhost:5432/astock"),
+            patch("data.persistence.data_explorer_query_client.sa.create_engine", return_value=engine) as create,
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is engine
+            # R10/R9: 只读连接 URL 不得硬编码；口令由配置提供，且同步驱动被规范化
+            assert "+asyncpg" not in create.call_args[0][0]
+            assert create.call_args.kwargs["hide_parameters"] is True
+        engine.dispose.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "identity_row",
+        [
+            ("postgres", False, False),  # 身份不符：主库账号（可读 agent_*）
+            ("qtrading_explorer_ro", True, False),  # 超级用户
+            ("qtrading_explorer_ro", False, True),  # BYPASSRLS
+            None,  # 角色不存在 / 查询无行
+        ],
+    )
+    def test_rejects_non_least_privilege_identity(self, identity_row):
+        engine = self._fake_engine(identity_row)
+        with (
+            patch(self._URL_PATCH, return_value="postgresql://someone:pw@localhost:5432/astock"),
+            patch("data.persistence.data_explorer_query_client.sa.create_engine", return_value=engine),
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is None
+        # 校验不通过必须立即释放引擎，且不缓存为可用控制台引擎
+        engine.dispose.assert_called_once_with()
+        assert DataExplorerQueryClient._shared_explorer_engine is None
+
+    def test_rejects_non_postgresql_dialect(self):
+        engine = self._fake_engine(("qtrading_explorer_ro", False, False))
+        engine.dialect.name = "sqlite"
+        with (
+            patch(self._URL_PATCH, return_value="sqlite://"),
+            patch("data.persistence.data_explorer_query_client.sa.create_engine", return_value=engine),
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is None
+        engine.dispose.assert_called_once_with()
+
+    def test_engine_creation_failure_fails_closed(self):
+        with (
+            patch(self._URL_PATCH, return_value="postgresql://someone:pw@localhost:5432/astock"),
+            patch(
+                "data.persistence.data_explorer_query_client.sa.create_engine",
+                side_effect=RuntimeError("connection refused"),
+            ),
+        ):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is None
+        assert DataExplorerQueryClient._shared_explorer_engine is None
+
+    def test_url_resolution_failure_fails_closed(self):
+        with patch(self._URL_PATCH, side_effect=RuntimeError("keyring unavailable")):
+            assert DataExplorerQueryClient._ensure_explorer_engine() is None
+        assert DataExplorerQueryClient._shared_explorer_engine is None
+
+    def test_execute_sql_reports_actionable_error_without_secrets(self):
+        dm = DataExplorerQueryClient()
+        with patch(self._URL_PATCH, return_value=None):
+            result = dm.execute_sql("SELECT 1")
+        assert result["success"] is False
+        assert "QTRADING_EXPLORER_READONLY_DATABASE_URL" in result["error"]
+        # R9: 错误消息不得包含连接串/口令形态的内容
+        assert "://" not in result["error"]
+
+
+class TestSqlConsoleQuotedIdentifierBypass:
+    """D02-01: 双引号「粘连」形态不得击穿词边界黑名单。
+
+    修复前 ``code.replace('"', "")`` 会把 ``FROM"agent_message"`` 粘成
+    ``FROMagent_message``、``WHEN"set_config"(`` 粘成 ``WHENset_config(``，
+    使 ``\\b`` 边界正则全部失效。
+    """
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            # 1) 双引号紧贴 FROM（无空白）
+            'SELECT * FROM"agent_message"',
+            'SELECT*FROM"agent_message"',
+            'SELECT * FROM"AGENT_MESSAGE"',
+            # 2) 双引号函数名紧跟 WHEN
+            "SELECT CASE WHEN\"set_config\"('role','none',true)<>'' THEN 1 END",
+            "SELECT \"set_config\"('role','none',true)",
+            # 3) 会话状态探测
+            "SELECT current_setting('is_superuser')",
+            "SELECT \"current_setting\"('role')",
+            # 4) pg_* 系统视图/函数
+            "SELECT * FROM pg_stat_activity",
+            "SELECT * FROM pg_catalog.pg_class",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT \"pg_read_file\"('PG_VERSION')",
+            # 5) U&" 转义标识符（既有拦截不得削弱，含引号形态与空白变体）
+            'SELECT * FROM U&"agent\\005fmessage"',
+            'SELECT * FROM U& "agent\\005fmessage"',
+        ],
+    )
+    def test_payloads_rejected(self, sql):
+        error = validate_read_only_sql(sql)
+        assert isinstance(error, str)
+        assert error.startswith("Security Alert")
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT * FROM"agent_message"',
+            "SELECT CASE WHEN\"set_config\"('role','none',true)<>'' THEN 1 END",
+            "SELECT current_setting('is_superuser')",
+            "SELECT * FROM pg_stat_activity",
+            'SELECT * FROM U&"agent\\005fmessage"',
+        ],
+    )
+    def test_execute_sql_rejects_without_touching_db(self, sql):
+        dm = _make_dm()
+        result = dm.execute_sql(sql)
+        assert result["success"] is False
+        assert result["data"] is None
+        assert result["error"].startswith("Security Alert")
+        dm._engine.connect.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            'SELECT 1 AS "a;b"',
+            'SELECT * FROM "stock_basic"',
+            'SELECT name AS "alias" FROM stock_basic',
+            "SELECT * FROM stock_basic WHERE name = '\"agent_message\"'",
+        ],
+    )
+    def test_legitimate_quoted_identifiers_pass(self, sql):
+        """合法双引号标识符/字面量不得误伤（补空格只影响边界匹配，不改语义判定）。"""
+        assert validate_read_only_sql(sql) is None

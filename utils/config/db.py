@@ -29,6 +29,12 @@ AGENT_MIGRATION_DB_URL_ENV = "AGENT_RUNTIME_MIGRATION_DATABASE_URL"
 #: 未设置环境变量时从 keyring 读取同一 URL 的存储项名。
 AGENT_MIGRATION_KEYRING_ITEM = "agent_migration_db_url"
 
+#: 数据浏览器 SQL 控制台专用只读 LOGIN 角色（``qtrading_explorer_ro``）连接 URL 的
+#: 环境变量。未配置时 SQL 控制台 fail-closed（拒绝执行裸 SQL），绝不回退主库连接。
+EXPLORER_READONLY_DB_URL_ENV = "QTRADING_EXPLORER_READONLY_DATABASE_URL"
+#: 未设置环境变量时从 keyring 读取同一 URL 的存储项名。
+EXPLORER_READONLY_KEYRING_ITEM = "explorer_readonly_db_url"
+
 
 class DatabaseMode(StrEnum):
     """数据库模式（内置 sidecar / 外置 PostgreSQL）。"""
@@ -354,6 +360,36 @@ def get_agent_migration_db_url() -> str | None:
     if stored and stored.strip():
         _register_url_password(stored)
         return stored.strip()
+    return None
+
+
+def get_explorer_readonly_db_url() -> str | None:
+    """数据浏览器 SQL 控制台专用只读角色连接 URL（D02-01 安全边界）。
+
+    来源只能经环境变量 ``QTRADING_EXPLORER_READONLY_DATABASE_URL`` 或 keyring
+    （与项目其他凭证一致，禁止硬编码，R10）。环境变量优先；均未配置时返回
+    ``None``，由调用方 fail-closed 拒绝执行裸 SQL——**不得**回退到主库连接，
+    否则 ``SET LOCAL ROLE`` 一类的会话角色切换会重新把 ``session_user`` 暴露为
+    超级用户，单条 SELECT 内即可提权。
+
+    返回值仅内存传递，不写日志；口令片段注册到 :class:`DataSanitizer`，
+    防止异常消息中的明文口令外泄（R9）。
+    """
+    env_url = os.environ.get(EXPLORER_READONLY_DB_URL_ENV, "").strip()
+    if env_url:
+        _register_url_password(env_url)
+        return env_url
+
+    try:
+        stored = cfg.keyring.get_password(cfg.KEYRING_SERVICE_NAME, EXPLORER_READONLY_KEYRING_ITEM)
+    # NOTE(lazy): keyring 操作失败降级为「未配置」. ceiling: keyring 不可用(无 D-Bus/未登录/权限拒绝). upgrade: 项目统一 keyring 可用性预检落地时复用.
+    except Exception as e:
+        cfg.logger.debug("Keyring get_password for explorer read-only url failed: %s", DataSanitizer.sanitize_error(e))
+        return None
+    if stored and stored.strip():
+        url = stored.strip()
+        _register_url_password(url)
+        return url
     return None
 
 

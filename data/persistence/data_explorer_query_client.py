@@ -2,13 +2,17 @@
 
 SQL 控制台的越界直读防护分两层，**两层必须同时在位**：
 
-1. **数据库角色最小权限（主防线，真正的安全边界）**：``execute_sql`` 在事务内
-   ``SET LOCAL ROLE qtrading_explorer_ro``。该角色只对公开业务表有 ``SELECT``，
-   ``agent_*``（迁移 0048 的原始体/模型可见/公开导出三表示）与 ``app_state`` 无任何
-   权限；``query_to_xml``／``table_to_xml`` 等执行器为 SECURITY INVOKER，受限角色下
-   同样读不到受管表。角色创建属部署职责（应用不在迁移/启动时建角色），DBA 一次性执行::
+1. **数据库角色最小权限（主防线，真正的安全边界）**：``execute_sql`` 使用**独立低权限
+   LOGIN 角色**的专用连接（URL 来自环境变量 ``QTRADING_EXPLORER_READONLY_DATABASE_URL``
+   或 keyring 项 ``explorer_readonly_db_url``），会话身份 ``session_user`` 即受限只读
+   角色——单条 SELECT 内 ``set_config('role','none',true)`` 只会回到同一个受限角色，
+   无法提权。该角色只对公开业务表有 ``SELECT``，``agent_*``（迁移 0048 的原始体/模型
+   可见/公开导出三表示）与 ``app_state`` 无任何权限；``query_to_xml``／``table_to_xml``
+   等执行器为 SECURITY INVOKER，受限角色下同样读不到受管表。角色创建属部署职责
+   （应用不在迁移/启动时建角色），DBA 一次性执行::
 
-       CREATE ROLE qtrading_explorer_ro NOLOGIN;
+       CREATE ROLE qtrading_explorer_ro LOGIN PASSWORD '<部署时注入>'
+           NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
        GRANT CONNECT ON DATABASE <database> TO qtrading_explorer_ro;
        GRANT USAGE ON SCHEMA public TO qtrading_explorer_ro;
        REVOKE ALL ON ALL TABLES IN SCHEMA public FROM qtrading_explorer_ro;
@@ -24,24 +28,26 @@ SQL 控制台的越界直读防护分两层，**两层必须同时在位**：
            EXECUTE format('GRANT SELECT ON TABLE public.%I TO qtrading_explorer_ro', tbl);
          END LOOP;
        END $$;
-       GRANT qtrading_explorer_ro TO <runtime_role>;  -- SET LOCAL ROLE 需成员资格
 
    每次迁移新增表后重跑「收回 + 逐表授予」块（默认权限会覆盖新表，故需重跑）。
+   **fail-closed**：未配置专用连接 URL、建连失败、或连接身份不是 ``qtrading_explorer_ro``
+   （含 SUPERUSER / BYPASSRLS）时直接拒绝执行裸 SQL，绝不回退主库引擎。
+   **不得**再用 ``SET LOCAL ROLE`` 充当边界：它不改变 ``session_user``，超级用户会话下
+   单条 SELECT 只要 ``set_config('role','none',true)`` 就能提权回 ``session_user``。
 
 2. **应用层前置校验（快失败提示，非安全边界）**：``validate_read_only_sql`` 拒绝
    多语句、非 SELECT、危险关键字、受管标识符（``agent_*``／``app_state``／
-   ``pg_catalog``／``information_schema``）与任意执行/文件/大对象/改角色函数（``query_to_*``、
-   ``table_to_*``、``lo_*``、``pg_*``、``dblink*``、``set_config``）。
+   ``pg_catalog``／``information_schema``／``pg_*``）与任意执行/文件/大对象/改角色函数
+   （``query_to_*``、``table_to_*``、``lo_*``、``pg_*``、``dblink*``、``set_config``、
+   ``current_setting``）。
    词法扫描遵循 PostgreSQL ``standard_conforming_strings = on`` 语义界定字面量
    （``'...'`` 内仅 ``''`` 转义、``E'...'`` 的 ``\\`` 转义、``$tag$...$tag$``、
    嵌套 ``/* */``、``--`` 行注释、``"..."`` 标识符）；字面量与注释外的分号若后接
-   有效内容即按多语句拒绝。该检查**不完备**——``query_to_xml('SELECT ... FROM
-   agent_message', ...)`` 把 SQL 藏在字符串常量里，词法上只是普通字面量；因此必须
-   依赖第 1 层兜底。
-
-角色不存在时第 1 层自动跳过（不破坏既有初始化），此时只剩应用层校验——这正是
-应用层不能省、但也不能单独承担安全边界的原因。若角色已创建但运行时角色不是其成员，
-``SET LOCAL ROLE`` 会失败并以脱敏错误返回（运行角色须按上方 GRANT 授权）。
+   有效内容即按多语句拒绝。双引号标识符由词法器还原 ``""`` 转义后**以两侧补空格**
+   写回扫描文本，故 ``FROM"agent_message"`` 这类「引号粘连」不会把 ``FROM`` 与标识符
+   粘成 ``FROMagent_message`` 而击穿 ``\\b`` 边界黑名单。
+   该检查**不完备**——``query_to_xml('SELECT ... FROM agent_message', ...)`` 把 SQL 藏在
+   字符串常量里，词法上只是普通字面量；因此必须依赖第 1 层兜底。
 """
 
 import contextlib
@@ -56,6 +62,7 @@ import pandas as pd
 import sqlalchemy as sa
 
 from data.sync.base import safe_error
+from utils.config.db import get_explorer_readonly_db_url
 from utils.config_handler import ConfigHandler
 from utils.db_utils import get_db_pool_config, to_sync_db_url
 from utils.df_normalize import normalize_decimal_columns
@@ -82,21 +89,37 @@ _AGENT_MANAGED_TABLE_PREFIX = "agent_"
 # 与校验器的大小写不敏感语义一致。
 _BLOCKED_TABLE_NAMES: frozenset[str] = frozenset({"app_state"})
 
-# 数据浏览器专用只读角色的会话名（D2-01）。角色由部署流程创建（见模块 docstring），
-# 存在时 execute_sql 以 SET LOCAL ROLE 切到该角色；不存在时跳过，不破坏既有初始化。
+# 数据浏览器专用只读 LOGIN 角色的会话名（D02-01）。execute_sql 用该角色的独立连接
+# 建连，会话身份（session_user）必须是它；未配置专用连接或身份不符时 fail-closed。
 _EXPLORER_ROLE = "qtrading_explorer_ro"
+
+# fail-closed 提示（R9：不含连接串/凭据；给出可操作的配置入口，不泄露具体值）。
+_SQL_CONSOLE_DISABLED_ERROR = (
+    "Security Alert: SQL console is disabled because the dedicated read-only database role connection "
+    "is not configured or failed validation (set QTRADING_EXPLORER_READONLY_DATABASE_URL or keyring "
+    "item 'explorer_readonly_db_url'; the connection must authenticate as role 'qtrading_explorer_ro' "
+    "without SUPERUSER/BYPASSRLS)."
+)
+
+# fail-closed 身份自检：session_user 必须是专用只读角色，且不具备 SUPERUSER/BYPASSRLS。
+_ROLE_IDENTITY_CHECK_SQL = "SELECT session_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = session_user"
+
+# 系统域标识符（schema）：双引号形态（如 "pg_catalog"）同样禁止。
+_BLOCKED_SCHEMA_IDENTIFIERS: frozenset[str] = frozenset({"pg_catalog", "information_schema"})
 
 # 应用层前置校验（快失败提示，非安全边界；安全边界见模块 docstring 第 1 层）。
 _BLOCKED_IDENTIFIER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bagent_\w*", re.IGNORECASE),  # Agent 受管表（迁移 0048 三表示）
     # 受管表名由 _BLOCKED_TABLE_NAMES 派生，避免两处清单漂移；\b 边界保证
-    # schema 限定（public.app_state）与双引号形态（去引号后）均命中，且不误伤
+    # schema 限定（public.app_state）与双引号形态（两侧补空格后）均命中，且不误伤
     # app_state_xxx 一类同前缀表名。
     re.compile(
         r"\b(?:" + "|".join(re.escape(name) for name in sorted(_BLOCKED_TABLE_NAMES)) + r")\b",
         re.IGNORECASE,
     ),
-    re.compile(r"\bpg_catalog\b", re.IGNORECASE),  # 系统目录
+    # D02-01：系统目录/统计视图与 pg_* 函数一律拒绝（pg_catalog / pg_stat_activity /
+    # pg_read_file / pg_sleep ...）。pg_ 前缀同时覆盖 schema 限定形态。
+    re.compile(r"\bpg_\w*", re.IGNORECASE),
     re.compile(r"\binformation_schema\b", re.IGNORECASE),  # 标准元数据视图
 )
 # 可执行任意 SQL / 读写服务器文件 / 切换会话角色的函数前缀（含 schema 限定形态）。
@@ -110,11 +133,13 @@ _BLOCKED_FUNCTION_PREFIXES = (
     "pg_",  # pg_read_file / pg_sleep / pg_terminate_backend ...
     "dblink",  # dblink / dblink_exec
 )
-# set_config 可改写 role 等 GUC，绕过第 1 层角色隔离。
-_BLOCKED_FUNCTION_NAMES = frozenset({"set_config"})
+# set_config 可改写 role 等 GUC，绕过第 1 层角色隔离；current_setting 可探测
+# is_superuser / role 等会话状态，为提权链提供判断（D02-01）。
+_BLOCKED_FUNCTION_NAMES = frozenset({"set_config", "current_setting"})
 _FUNCTION_CALL_PATTERN = re.compile(r"\b([a-z_][a-z0-9_$]*)\s*\(", re.IGNORECASE)
 # U&"..." 可用 \005f 之类的转义拼出 agent_message，词法上与受管标识符不同名，故整体禁用。
-_UNICODE_ESCAPE_IDENTIFIER_PATTERN = re.compile(r"\bu&\s*\"", re.IGNORECASE)
+# 拦截位置在 _scan_sql_literals 识别双引号标识符处（_UnicodeEscapeIdentifierError）：
+# 该处持有原始 SQL 片段，比事后在「已还原标识符」的扫描文本上匹配更可靠。
 # 危险关键字：词边界匹配，防制表符/换行/注释分隔绕过（P0-2）。
 # D02-01：补齐事务/会话控制与过程调用类语句，防止单条 SELECT 后的分号语句回切角色或提交只读事务。
 _DANGEROUS_KEYWORD_PATTERN = re.compile(
@@ -132,6 +157,22 @@ _DOLLAR_QUOTE_TAG_PATTERN = re.compile(r"\$([A-Za-z_][A-Za-z0-9_]*)?\$")
 
 class _SqlLexError(ValueError):
     """SQL 词法扫描失败（未闭合字符串/注释/标识符），由调用方按 fail-closed 拒绝。"""
+
+
+class _UnicodeEscapeIdentifierError(_SqlLexError):
+    """``U&"..."`` 形态的 Unicode 转义标识符（可用 ``\\005f`` 拼出受管表名，整体禁用）。
+
+    单独成类以便调用方返回与普通词法错误不同的固定拒绝消息（保持既有
+    ``Security Alert`` 语义，不弱化拦截）。
+    """
+
+
+def _is_unicode_escape_identifier(sql: str, quote_start: int) -> bool:
+    """``quote_start`` 处的双引号是否属于 ``U&"..."`` 转义标识符（允许 ``&`` 与引号间空白）。"""
+    i = quote_start - 1
+    while i >= 0 and sql[i] in " \t\r\n":
+        i -= 1
+    return i >= 1 and sql[i] == "&" and sql[i - 1] in "Uu"
 
 
 def _is_identifier_char(ch: str) -> bool:
@@ -199,13 +240,25 @@ def _skip_block_comment(sql: str, comment_start: int) -> int:
     return i
 
 
-def _scan_sql_literals(sql: str) -> tuple[str, str]:
-    """按 PostgreSQL 词法返回 ``(code, keyword_code)``。
+class _SqlLexScan(typing.NamedTuple):
+    """词法扫描结果（D02-01）。
 
-    - ``code``：注释与字符串/数值字面量抹为空格，双引号标识符原样保留（用于受管标识符、
-      执行/文件/改角色函数与 Unicode 标识符检查）。
+    - ``code``：注释与字符串/数值字面量抹为空格；双引号标识符**还原 ``""`` 转义后
+      以两侧补空格**写回，避免 ``FROM"agent_message"`` 粘连成 ``FROMagent_message``
+      击穿 ``\\b`` 边界黑名单。
     - ``keyword_code``：在 ``code`` 基础上再抹去双引号标识符，仅保留裸代码（用于危险
       关键字与多语句检查，避免字面量/标识符内的关键字造成误伤）。
+    - ``quoted_identifiers``：词法器提取的双引号标识符内容（已还原 ``""``），供逐项
+      核对受管标识符（不复用 ``code`` 的边界正则，形成第二重保险）。
+    """
+
+    code: str
+    keyword_code: str
+    quoted_identifiers: tuple[str, ...]
+
+
+def _scan_sql_literals(sql: str) -> _SqlLexScan:
+    """按 PostgreSQL 词法返回 :class:`_SqlLexScan`。
 
     字面量界定遵循 ``standard_conforming_strings = on``：``'...'`` 内仅 ``''`` 转义；
     ``E'...'`` 额外支持 ``\\`` 转义；``$tag$...$tag$`` 与嵌套 ``/* */`` 整体视为字面量/
@@ -213,6 +266,7 @@ def _scan_sql_literals(sql: str) -> tuple[str, str]:
     """
     code_parts: list[str] = []
     keyword_parts: list[str] = []
+    quoted_identifiers: list[str] = []
     i = 0
     length = len(sql)
     while i < length:
@@ -233,8 +287,13 @@ def _scan_sql_literals(sql: str) -> tuple[str, str]:
             keyword_parts.append(" ")
             continue
         if ch == '"':
+            if _is_unicode_escape_identifier(sql, i):
+                raise _UnicodeEscapeIdentifierError("unicode-escaped identifier")
             end = _skip_quoted_identifier(sql, i)
-            code_parts.append(sql[i:end])
+            # D02-01：还原 ``""`` 转义并以两侧补空格写回 code（不得再用 code.replace('"', "")）
+            identifier = sql[i + 1 : end - 1].replace('""', '"')
+            quoted_identifiers.append(identifier)
+            code_parts.append(" " + identifier + " ")
             keyword_parts.append(" ")
             i = end
             continue
@@ -266,24 +325,58 @@ def _scan_sql_literals(sql: str) -> tuple[str, str]:
         code_parts.append(ch)
         keyword_parts.append(ch)
         i += 1
-    return "".join(code_parts), "".join(keyword_parts)
+    return _SqlLexScan("".join(code_parts), "".join(keyword_parts), tuple(quoted_identifiers))
+
+
+def _blocked_identifier_error(code: str) -> str | None:
+    """在词法扫描后的 ``code`` 上匹配受管标识符/系统目录/pg_* 黑名单。"""
+    for pattern in _BLOCKED_IDENTIFIER_PATTERNS:
+        identifier = pattern.search(code)
+        if identifier:
+            return f"Security Alert: Access to managed identifier '{identifier.group(0)}' is not allowed."
+    return None
+
+
+def _blocked_quoted_identifier_error(quoted_identifiers: tuple[str, ...]) -> str | None:
+    """逐个核对双引号标识符（词法器已还原 ``""`` 转义）。
+
+    与 :func:`_blocked_identifier_error` 的边界正则互补：即便将来 ``code`` 的补空格
+    策略被改动，``"agent_message"`` / ``"pg_read_file"`` / ``"app_state"`` 这类加引号
+    形态仍会被本函数拒绝。
+    """
+    for identifier in quoted_identifiers:
+        lowered = identifier.strip().lower()
+        if not lowered:
+            continue
+        if (
+            lowered.startswith(_AGENT_MANAGED_TABLE_PREFIX)
+            or lowered.startswith("pg_")
+            or lowered in _BLOCKED_TABLE_NAMES
+            or lowered in _BLOCKED_SCHEMA_IDENTIFIERS
+        ):
+            return f"Security Alert: Access to managed identifier '{identifier}' is not allowed."
+    return None
 
 
 def validate_read_only_sql(sql_query: str) -> str | None:
     """SQL 控制台应用层前置校验：通过返回 None，否则返回错误消息。
 
     规则：单条语句 + 仅 SELECT（含 CTE）+ 无危险关键字 + 无受管表/系统目录标识符 +
-    无任意执行/文件/大对象/改角色函数。仅为快失败提示，安全边界见模块 docstring
-    第 1 层（会话级只读低权限角色）。
+    无任意执行/文件/大对象/改角色/会话探测函数。仅为快失败提示，安全边界见模块
+    docstring 第 1 层（独立只读 LOGIN 角色连接）。
     """
     if not isinstance(sql_query, str) or not sql_query.strip():
         return "Empty query"
     try:
-        code, keyword_code = _scan_sql_literals(sql_query)
+        scan = _scan_sql_literals(sql_query)
+    except _UnicodeEscapeIdentifierError:
+        return "Security Alert: Unicode-escaped identifiers are not allowed."
     except _SqlLexError as e:
         # F5-P2: R9 脱敏
         return f"SQL Parse Error: {safe_error(e)}"
 
+    code = scan.code
+    keyword_code = scan.keyword_code
     statements = [part for part in keyword_code.split(";") if part.strip()]
     if not statements:
         return "Empty query"
@@ -299,15 +392,11 @@ def validate_read_only_sql(sql_query: str) -> str | None:
     if keyword:
         return f"Security Alert: Dangerous keyword '{keyword.group(1).upper()}' detected in query."
 
-    if _UNICODE_ESCAPE_IDENTIFIER_PATTERN.search(code):
-        return "Security Alert: Unicode-escaped identifiers are not allowed."
-    code_without_quotes = code.replace('"', "")
-    for pattern in _BLOCKED_IDENTIFIER_PATTERNS:
-        identifier = pattern.search(code_without_quotes)
-        if identifier:
-            return f"Security Alert: Access to managed identifier '{identifier.group(0)}' is not allowed."
+    blocked = _blocked_identifier_error(code) or _blocked_quoted_identifier_error(scan.quoted_identifiers)
+    if blocked is not None:
+        return blocked
 
-    for function_name in _FUNCTION_CALL_PATTERN.findall(code_without_quotes):
+    for function_name in _FUNCTION_CALL_PATTERN.findall(code):
         lowered = function_name.lower()
         if lowered in _BLOCKED_FUNCTION_NAMES or lowered.startswith(_BLOCKED_FUNCTION_PREFIXES):
             return f"Security Alert: Function '{lowered}' is not allowed in the SQL console."
@@ -390,9 +479,9 @@ class DataExplorerQueryClient:
     Lazy Initialization: Engine is created on first use, not in __init__.
     This allows the application to start without a configured database URL.
 
-    Resource Lifecycle: A shared class-level engine is used across all
-    instances. ShutdownCoordinator can close it via close_all() during
-    graceful shutdown (View will_unmount is not triggered on app exit).
+    Resource Lifecycle: 两个类级共享引擎（浏览/导出的主库引擎 ``_shared_engine`` 与
+    SQL 控制台专用只读引擎 ``_shared_explorer_engine``）。ShutdownCoordinator 可经
+    close_all() 在优雅停机时统一释放（View will_unmount 在应用退出时不会触发）。
 
     单例管理说明（C-1 决策：维持现状，不注册 @register_singleton）：
     本类采用"共享引擎非单例"模式——__init__ 为空，每次实例化是新对象，
@@ -409,22 +498,31 @@ class DataExplorerQueryClient:
 
     # 类级别共享引擎：所有实例共用，受 _engine_lock 保护（双重检查锁定）
     _shared_engine: sa.Engine | None = None
+    # SQL 控制台专用只读角色引擎（D02-01 安全边界）：与 _shared_engine 物理隔离，
+    # 仅当配置了专用只读连接且身份自检通过时存在；None 表示 fail-closed。
+    _shared_explorer_engine: sa.Engine | None = None
     _engine_lock = threading.Lock()
 
     @classmethod
     def close_all(cls) -> None:
-        """关闭共享的同步引擎，供 ShutdownCoordinator 调用。
+        """关闭共享的同步引擎与 SQL 控制台只读引擎，供 ShutdownCoordinator 调用。
 
-        幂等：多次调用安全。close_all() 后 _shared_engine 置 None，
-        下次 _ensure_engine() 会尝试重新创建（若 DB URL 可用）。
+        幂等：多次调用安全。close_all() 后两个类级引擎均置 None，
+        下次 _ensure_engine() / _ensure_explorer_engine() 会尝试重新创建。
         """
         with cls._engine_lock:
-            if cls._shared_engine is not None:
+            # 去重：测试替身可能让两个类属性指向同一引擎，避免重复 dispose
+            engines: dict[int, sa.Engine] = {}
+            for engine in (cls._shared_engine, cls._shared_explorer_engine):
+                if engine is not None:
+                    engines.setdefault(id(engine), engine)
+            for engine in engines.values():
                 try:
-                    cls._shared_engine.dispose()
+                    engine.dispose()
                 except Exception as e:
                     logger.warning("[DataExplorerQueryClient] close_all() failed: %s", safe_error(e))
-                cls._shared_engine = None
+            cls._shared_engine = None
+            cls._shared_explorer_engine = None
 
     def _ensure_engine(self):
         """
@@ -455,6 +553,83 @@ class DataExplorerQueryClient:
                     connect_args={"connect_timeout": _CONNECT_TIMEOUT_SECONDS},
                     **pool_config,
                 )
+
+    @classmethod
+    def _ensure_explorer_engine(cls) -> sa.Engine | None:
+        """惰性创建并自检 SQL 控制台专用只读引擎（D02-01 安全边界，fail-closed）。
+
+        未配置专用只读连接 URL、建连失败或身份自检不通过时返回 ``None``，由调用方
+        拒绝执行裸 SQL——**绝不回退** ``_shared_engine``（主库连接常为超级用户，
+        单条 SELECT 内 ``set_config('role','none',true)`` 即可提权）。
+
+        身份自检在建连时执行一次：连接池内的连接全部继承同一 URL 的 ``session_user``，
+        故一次性校验即可覆盖后续所有查询。
+        """
+        if cls._shared_explorer_engine is not None:
+            return cls._shared_explorer_engine
+
+        with cls._engine_lock:
+            if cls._shared_explorer_engine is not None:
+                return cls._shared_explorer_engine
+
+            try:
+                readonly_url = get_explorer_readonly_db_url()
+            except Exception as e:
+                logger.error(
+                    "[DataExplorerQueryClient] read-only connection resolution failed: %s",
+                    safe_error(e),
+                )
+                return None
+            if not readonly_url:
+                logger.warning(
+                    "[DataExplorerQueryClient] SQL console disabled: dedicated read-only role connection is not configured."
+                )
+                return None
+
+            engine: sa.Engine | None = None
+            try:
+                engine = sa.create_engine(
+                    to_sync_db_url(readonly_url),
+                    echo=False,
+                    # R9：异常消息/日志不得回显连接串中的凭据与绑定参数
+                    hide_parameters=True,
+                    connect_args={"connect_timeout": _CONNECT_TIMEOUT_SECONDS},
+                    **get_db_pool_config(),
+                )
+                if not cls._verify_explorer_identity(engine):
+                    logger.error(
+                        "[DataExplorerQueryClient] SQL console disabled: connection identity must be role '%s' "
+                        "without SUPERUSER/BYPASSRLS.",
+                        _EXPLORER_ROLE,
+                    )
+                    engine.dispose()
+                    return None
+            except Exception as e:
+                if engine is not None:
+                    with contextlib.suppress(Exception):
+                        engine.dispose()
+                logger.error(
+                    "[DataExplorerQueryClient] SQL console read-only engine init failed: %s",
+                    safe_error(e),
+                )
+                return None
+
+            cls._shared_explorer_engine = engine
+            return engine
+
+    @staticmethod
+    def _verify_explorer_identity(engine: sa.Engine) -> bool:
+        """校验连接身份为 ``_EXPLORER_ROLE`` 且不具备 SUPERUSER / BYPASSRLS。
+
+        非 PostgreSQL 方言一律视为不通过（SQL 控制台仅支持 PostgreSQL）。
+        """
+        if engine.dialect.name != "postgresql":
+            return False
+        with engine.connect() as conn:
+            row = conn.execute(sa.text(_ROLE_IDENTITY_CHECK_SQL)).fetchone()
+        if row is None:
+            return False
+        return row[0] == _EXPLORER_ROLE and not bool(row[1]) and not bool(row[2])
 
     @property
     def _engine(self) -> sa.Engine | None:
@@ -733,11 +908,12 @@ class DataExplorerQueryClient:
     def execute_sql(self, sql_query: typing.Any):
         """
         Execute a raw SQL query from the SQL Console.
-        Includes safety checks to prevent modification queries and memory exhaustion.
 
         NOTE: This method intentionally accepts raw SQL (user's explicit intent).
         Defense layers (see module docstring):
-        1. session-scoped least-privilege role ``qtrading_explorer_ro`` (security boundary);
+        1. dedicated least-privilege read-only LOGIN role connection, whose
+           ``session_user`` is ``qtrading_explorer_ro`` (security boundary; fail-closed
+           when unconfigured or identity check fails);
         2. app-layer validation (single statement, SELECT-only, managed identifiers/functions);
         3. SET TRANSACTION READ ONLY + statement_timeout.
 
@@ -749,41 +925,31 @@ class DataExplorerQueryClient:
                 'rows_affected': int (0 for select)
             }
         """
-        # 0. Ensure engine is initialized
-        try:
-            self._ensure_engine()
-        except RuntimeError as e:
-            # F5-P2: R9 脱敏，避免异常消息含 DB 连接字符串等敏感信息流向 UI
-            return {"success": False, "data": None, "error": safe_error(e)}
-
-        # 1. Application-layer pre-check (fast fail; R9 脱敏由 validator 内部处理)
+        # 0. Application-layer pre-check (fast fail; R9 脱敏由 validator 内部处理)。
+        #    先做纯字符串校验：非法 SQL 不必触碰连接配置/建连（也就无需读 keyring）。
         validation_error = validate_read_only_sql(sql_query)
         if validation_error is not None:
             return {"success": False, "data": None, "error": validation_error}
+
+        # 1. 第 1 层（安全边界）：专用只读角色连接。未配置/身份不符 → fail-closed，
+        #    绝不回退主库引擎（主库会话常为超级用户）。
+        engine = self._ensure_explorer_engine()
+        if engine is None:
+            return {"success": False, "data": None, "error": _SQL_CONSOLE_DISABLED_ERROR}
 
         # 2. Execute with strictly Read-Only transaction and Memory Protection
         # P0-1: Use REPEATABLE READ + SET TRANSACTION READ ONLY instead of
         # AUTOCOMMIT.  AUTOCOMMIT is NOT read-only — it auto-commits every
         # statement, allowing writes to slip through if the keyword/lexer checks
         # are bypassed (e.g. SELECT ... INTO, COPY ... TO PROGRAM).
-        conn = None
         try:
-            with self._engine.connect() as conn:  # type: ignore[union-attr]
+            with engine.connect() as conn:
                 conn = conn.execution_options(isolation_level="REPEATABLE READ")
                 with conn.begin():
                     conn.execute(sa.text("SET TRANSACTION READ ONLY"))
                     # C6: SET LOCAL 在事务内生效，超时后语句被服务端取消（resource 滥用防线）
                     # DAT-08: SET 不支持参数绑定，改用 set_config(..., true) 等价 SET LOCAL（仅当前事务生效；依赖下方显式事务块）
                     conn.execute(sa.text("SELECT set_config('statement_timeout', :v, true)"), {"v": _STATEMENT_TIMEOUT})
-                    # 第 1 层（安全边界）：切到只读低权限角色，隔离 agent_*/app_state 等受管表。
-                    # 角色由部署流程创建；不存在时跳过以不破坏既有初始化（见模块 docstring）。
-                    role_exists = conn.execute(
-                        sa.text("SELECT 1 FROM pg_roles WHERE rolname = :role"),
-                        {"role": _EXPLORER_ROLE},
-                    ).fetchone()
-                    if role_exists is not None:
-                        # R4：角色名为冻结常量，不可内插，故用静态字面量（须与 _EXPLORER_ROLE 一致）
-                        conn.execute(sa.text("SET LOCAL ROLE qtrading_explorer_ro"))
                     result = conn.execute(sa.text(sql_query))
 
                     # Protection: Fetch at most 2000 rows to prevent memory explosion (DoS)
