@@ -74,27 +74,26 @@ class TestLimitListDeadColumnsRemoved:
             f"locales/{locale_folder}/strings.json 仍含死列 i18n 键 {leaked}，这些键对应的列已从 ORM 删除，应同步清除"
         )
 
-    def test_limit_list_alembic_0001_no_dead_columns(self) -> None:
-        """Alembic 0001 源码中 limit_list 表的列定义不得包含死列。
+    def test_limit_list_alembic_baseline_no_dead_columns(self) -> None:
+        """初始基线源码中 limit_list 表的列定义不得包含死列。
 
-        0001 使用 _create_table_if_not_exists 幂等助手，新建库时直接生成干净 schema。
-        若有人在 0001 中重新加回死列，新库会带死列，需此守护。
+        迁移合一（D02-11）后 schema 由单一冻结基线 ``0055_initial_schema_baseline``
+        以 pg_dump 净 DDL 建立。若有人在基线中加回死列，新库会带死列，需此守护。
         """
-        alembic_path = Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0001_initial_schema.py"
+        alembic_path = Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0055_initial_schema_baseline.py"
         source = alembic_path.read_text(encoding="utf-8")
 
-        # 提取 _create_table_if_not_exists("limit_list", ...) 块，
-        # 非贪婪匹配到下一个 _create/_drop_table_if_exists 或文件末尾
-        block_pattern = r'_create_table_if_not_exists\(\s*"limit_list",(.*?)(?=_create_table_if_not_exists|_drop_table_if_exists|\Z)'
+        # 提取 CREATE TABLE public.limit_list (...) 块（到行首的 ");" 结束）
+        block_pattern = r"CREATE TABLE public\.limit_list \((.*?)\n\s*\);"
         match = re.search(block_pattern, source, re.DOTALL)
-        assert match, "未在 0001_initial_schema.py 中找到 limit_list 表定义"
+        assert match, "未在 0055_initial_schema_baseline.py 中找到 limit_list 表定义"
         block = match.group(1)
 
-        # 提取块内所有 sa.Column("xxx", ...) 的列名
-        col_pattern = r'sa\.Column\(\s*"(\w+)"'
-        alembic_cols = set(re.findall(col_pattern, block))
+        # 列定义形如 "    <col> <type> ..."；约束行以 CONSTRAINT 开头
+        col_pattern = r"(?m)^\s+(\w+)\s"
+        alembic_cols = {name for name in re.findall(col_pattern, block) if name != "CONSTRAINT"}
 
         leaked = DEAD_COLUMNS & alembic_cols
         assert not leaked, (
-            f"alembic/versions/0001_initial_schema.py 中 limit_list 表定义仍含死列 {leaked}，应与 ORM 同步清除"
+            f"alembic/versions/0055_initial_schema_baseline.py 中 limit_list 表定义仍含死列 {leaked}，应与 ORM 同步清除"
         )

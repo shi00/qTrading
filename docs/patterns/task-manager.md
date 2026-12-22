@@ -40,7 +40,7 @@ QUEUED → RUNNING → COMPLETED / FAILED / CANCELLED
 
 > 本节把历史待确认问题 D11-Q01 固化为显式契约：**只描述现状，不扩大 schema、不改变行为**。符号均指 `services/task_manager.py` 中的实现。
 
-**持久化内容**（`_persist_task` / `_persist_task_async` → `_persist_snapshot`，DDL 见 `alembic/versions/0025_add_crash_retry_columns.py`、模型见 `data/persistence/models.py::TaskHistory`）：
+**持久化内容**（`_persist_task` / `_persist_task_async` → `_persist_snapshot`，DDL 见 `alembic/versions/0055_initial_schema_baseline.py`（D02-11 迁移合一后的冻结基线）、模型见 `data/persistence/models.py::TaskHistory`）：
 
 - `factory_key`：可重建工厂的注册键（经 `register_retryable_factory` 登记），重启后按键从注册表回填 `_coroutine_factory`；未命中注册表则保持不可重试；
 - `retry_kwargs`：`submit_task(**kwargs)` 的原始关键字参数经 `_serialize_retry_kwargs` 做 `json.dumps` 序列化，**仅支持 JSON 标量/容器**（字符串、数值、布尔、null、list、dict，tuple 退化为 list）。仅当 `factory_key` 非空才写入；不可序列化时写 NULL，重启后该任务不可重试（进程内仍可重试，因内存中保留 factory 与 kwargs）；

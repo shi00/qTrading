@@ -77,13 +77,15 @@ class TestOrphanedRevisionFailClosed:
 
     @staticmethod
     async def _set_version_rows(engine: AsyncEngine, rows: list[str]) -> None:
-        """Replace alembic_version contents with the supplied rows."""
+        """Replace alembic_version contents with the supplied rows.
+
+        迁移合一（D02-11）后用例从空库构造状态，``alembic_version`` 表可能尚不存在，
+        因此这里先建表再写入，避免依赖任何已被删除的中间 revision。
+        """
         async with engine.begin() as conn:
-            await conn.execute(
-                text("UPDATE alembic_version SET version_num = :first_revision"),
-                {"first_revision": rows[0]},
-            )
-            for revision in rows[1:]:
+            await conn.execute(text("CREATE TABLE IF NOT EXISTS alembic_version (version_num varchar(32) NOT NULL)"))
+            await conn.execute(text("DELETE FROM alembic_version"))
+            for revision in rows:
                 await conn.execute(
                     text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
                     {"revision": revision},
@@ -108,13 +110,12 @@ class TestOrphanedRevisionFailClosed:
         assert await _fetch_table_names(engine) == tables_before
 
     async def test_old_schema_with_unknown_cursor_fails_closed(self, orphaned_test_db: tuple[AsyncEngine, str]) -> None:
-        """Old schema + unknown cursor: raise instead of stamping the old schema to head."""
+        """Old/absent schema + unknown cursor: raise instead of stamping the schema to head."""
         engine, sync_url = orphaned_test_db
-        await _upgrade_isolated_db_to(sync_url, "0016")
         head_rev = await DatabaseMigrator._get_head_revision()
-        tables_before = await _fetch_table_names(engine)
-        assert "news_risk_brief" not in tables_before, "0028+ tables must not exist at revision 0016"
         await self._set_version_rows(engine, ["9999_orphaned"])
+        tables_before = await _fetch_table_names(engine)
+        assert "news_risk_brief" not in tables_before, "baseline tables must not exist before migration"
 
         with pytest.raises(OrphanedRevisionError) as exc_info:
             await DatabaseMigrator.init_db(engine, auto_migrate=True)
@@ -124,13 +125,16 @@ class TestOrphanedRevisionFailClosed:
         assert await _fetch_version_rows(engine) == ["9999_orphaned"]
         assert await _fetch_table_names(engine) == tables_before
         assert "news_risk_brief" not in await _fetch_table_names(engine)
+        # R19：错误消息必须给出可操作处置（含「清库重建」指引）
+        message = str(exc_info.value)
+        assert "DROP SCHEMA public CASCADE" in message
+        assert "初始基线重建" in message
 
     async def test_orphan_fails_closed_when_auto_migrate_disabled(
         self, orphaned_test_db: tuple[AsyncEngine, str]
     ) -> None:
         """Orphan detection must raise before the auto_migrate flag is evaluated."""
         engine, sync_url = orphaned_test_db
-        await _upgrade_isolated_db_to(sync_url, "0016")
         await self._set_version_rows(engine, ["9999_orphaned"])
 
         with pytest.raises(OrphanedRevisionError) as exc_info:
@@ -152,19 +156,6 @@ class TestOrphanedRevisionFailClosed:
         assert set(exc_info.value.version_rows) == {"9999_orphaned", "0043"}
         assert set(await _fetch_version_rows(engine)) == {"9999_orphaned", "0043"}
         assert await _fetch_table_names(engine) == tables_before
-
-    async def test_multiple_known_version_rows_fail_closed(self, orphaned_test_db: tuple[AsyncEngine, str]) -> None:
-        """Two known rows are ambiguous in a single-head chain: raise without guessing."""
-        engine, _sync_url = orphaned_test_db
-        await DatabaseMigrator.init_db(engine, auto_migrate=True)
-        head_rev = await DatabaseMigrator._get_head_revision()
-        await self._set_version_rows(engine, ["0043", head_rev])
-
-        with pytest.raises(OrphanedRevisionError) as exc_info:
-            await DatabaseMigrator.init_db(engine, auto_migrate=True)
-
-        assert "多行" in exc_info.value.reason
-        assert set(await _fetch_version_rows(engine)) == {"0043", head_rev}
 
     async def test_assert_no_orphaned_revision_fresh_db_no_op(self, orphaned_test_db: tuple[AsyncEngine, str]) -> None:
         """Fresh database (no alembic_version) is a no-op."""

@@ -136,42 +136,34 @@ class TestLimitListFullFields:
         assert not missing, f"locales/{locale_folder}/strings.json 缺失新增 i18n 键 {missing}"
 
 
-class TestAlembic0004Migration:
-    """验证 0004 迁移完整包含 8 个新增字段的 add_column。"""
+class TestAlembicBaselineLimitList:
+    """验证初始基线完整包含 limit_list 的 8 个扩展字段（原 0004 的净 DDL）。"""
 
-    def test_0004_migration_adds_all_new_fields(self) -> None:
-        """0004 迁移必须包含全部 8 个新增字段的 add_column 调用。
+    _BASELINE_PATH = Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0055_initial_schema_baseline.py"
 
-        缺失任一字段意味着升级后历史库的 limit_list 表没有该列，
-        新数据写入会因列不存在而失败。
+    def _limit_list_block(self) -> str:
+        source = self._BASELINE_PATH.read_text(encoding="utf-8")
+        match = re.search(r"CREATE TABLE public\.limit_list \((.*?)\n\s*\);", source, re.DOTALL)
+        assert match, "未在 0055_initial_schema_baseline.py 中找到 limit_list 表定义"
+        return match.group(1)
+
+    def test_baseline_includes_all_new_fields(self) -> None:
+        """基线必须包含全部 8 个扩展字段。
+
+        缺失任一字段意味着新库的 limit_list 表没有该列，新数据写入会因列不存在而失败。
         """
-        alembic_path = (
-            Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0004_add_limit_list_full_fields.py"
+        block = self._limit_list_block()
+        columns = {name for name in re.findall(r"(?m)^\s+(\w+)\s", block) if name != "CONSTRAINT"}
+
+        missing = NEWLY_ADDED_FIELDS - columns
+        assert not missing, f"基线 limit_list 表缺少扩展字段 {missing}"
+
+    def test_baseline_is_single_head(self) -> None:
+        """合一后迁移链只有单一 head：revision='0055' 且 down_revision=None。"""
+        source = self._BASELINE_PATH.read_text(encoding="utf-8")
+
+        revision_match = re.search(r'^revision\s*=\s*"(\w+)"', source, re.MULTILINE)
+        assert revision_match and revision_match.group(1) == "0055"
+        assert re.search(r"^down_revision\s*=\s*None", source, re.MULTILINE), (
+            "基线必须是迁移链唯一根（down_revision = None）"
         )
-        assert alembic_path.exists(), "0004_add_limit_list_full_fields.py 迁移文件不存在"
-        source = alembic_path.read_text(encoding="utf-8")
-
-        # 提取 _NEW_COLUMNS 列表块内所有 ("xxx", sa.XXX) 的列名
-        # 限定到列表块，避免 docstring/注释中同模式文本误匹配
-        list_pattern = r"_NEW_COLUMNS[^=]*=\s*\[(.*?)\]"
-        list_match = re.search(list_pattern, source, re.DOTALL)
-        assert list_match, "0004 迁移未找到 _NEW_COLUMNS 列表定义"
-        col_pattern = r'\(\s*"(\w+)"\s*,\s*sa\.'
-        migrated_cols = set(re.findall(col_pattern, list_match.group(1)))
-        assert migrated_cols, "0004 迁移 _NEW_COLUMNS 列表为空，正则提取可能失败"
-
-        missing = NEWLY_ADDED_FIELDS - migrated_cols
-        assert not missing, f"0004 迁移未包含新增字段 {missing} 的 add_column"
-
-    def test_0004_migration_revision_chain(self) -> None:
-        """0004 迁移的 down_revision 必须指向 0003，保证迁移链单调。"""
-        alembic_path = (
-            Path(__file__).resolve().parents[2] / "alembic" / "versions" / "0004_add_limit_list_full_fields.py"
-        )
-        source = alembic_path.read_text(encoding="utf-8")
-
-        # 只断言变量名 + 赋值，不锁定中间类型注解形态（避免 alembic 模板风格调整误报）
-        revision_match = re.search(r'^revision\s*:\s*str\s*=\s*"(\w+)"', source, re.MULTILINE)
-        down_rev_match = re.search(r'^down_revision\s*:[^=]*=\s*"(\w+)"', source, re.MULTILINE)
-        assert revision_match and revision_match.group(1) == "0004", "0004 迁移 revision 必须为 '0004'"
-        assert down_rev_match and down_rev_match.group(1) == "0003", "0004 迁移 down_revision 必须指向 '0003'"

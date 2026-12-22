@@ -89,6 +89,9 @@ class OrphanedRevisionError(RuntimeError):
             "未修改 alembic_version，也未改动 schema。"
             "人工处置建议：恢复缺失的迁移脚本（使 current revision 重新可加载）后重启；"
             "或在人工核验实际 schema 与目标 head 一致后，显式执行 alembic stamp <head> 修正游标。"
+            "若该库是旧版本遗留且没有需要保留的数据，可关闭应用后清空数据库"
+            "（例如 DROP SCHEMA public CASCADE; CREATE SCHEMA public;），"
+            "再次启动时会由当前初始基线重建全部表。"
         )
 
 

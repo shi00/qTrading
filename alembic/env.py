@@ -92,7 +92,7 @@ if alembic_config.config_file_name is not None:
 target_metadata = Base.metadata
 
 # ADR-0020 S1：harness 原生会话表由 PostgresConversationStore 直接读写（无 ORM 模型），
-# 迁移 0054 预建后必须从 autogenerate / `alembic check` 的比对中排除，
+# 由初始基线 0055（D02-11 迁移合一）预建后必须从 autogenerate / `alembic check` 的比对中排除，
 # 否则会被误判为「数据库多出、元数据没有」的表并生成 drop 操作。
 _CONVERSATION_STORE_TABLE_PREFIX = "step_persistence_conv_"
 

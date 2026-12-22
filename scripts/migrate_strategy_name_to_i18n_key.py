@@ -66,12 +66,12 @@ import asyncpg  # noqa: E402 - sys.path 注入后导入
 
 from utils.sanitizers import DataSanitizer  # noqa: E402 - sys.path 注入后导入
 
-# Revision that introduced the four-key unique constraint (0033_add_run_id_to_screening_uk).
-# Only revisions at or after this one are writable; earlier revisions (0024-0032) use
-# the legacy three-key unique constraint and must be upgraded first.
-_MIN_SUPPORTED_REVISION = "0033"
-# First revision with the legacy three-key constraint (0024_screening_history_override_pk).
-# Used only to describe collisions during dry-run on an unsupported revision.
+# 迁移合一（D02-11）后单链只保留一个 revision：0055（初始基线
+# 0055_initial_schema_baseline）。原 0033_add_run_id_to_screening_uk 引入的四键唯一约束
+# 已并入该基线，因此「可写」判定只需命中 0055 及其后代（当前无后代）。
+_MIN_SUPPORTED_REVISION = "0055"
+# 历史三键唯一约束（原 0024_screening_history_override_pk）的 revision 标识，
+# 仅用于在不支持的 revision 上做 dry-run 时描述碰撞来源。
 _LEGACY_UK_MIN_REVISION = "0024"
 
 # Synced copy from ui/i18n.py:_STRATEGY_NAME_MAP (29 entries: 1 identifier + 14 zh + 14 en).

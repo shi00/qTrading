@@ -502,6 +502,30 @@ try {
     $sentinelAfterUpgrade = Invoke-Psql -Password $pgPasswordAfter -Port $portAfterUpgrade -Sql "select marker from $SentinelTable where id = 1"
     Assert-True ($sentinelAfterUpgrade -eq $sentinel) "Synthetic sentinel survived in-place upgrade unchanged"
 
+    # STEP 9b: 断言应用层迁移真的把库推进到「包内 head」（D02-11 假绿盲区修复）
+    # sidecar ready + 哨兵可读只证明 PG 进程健康：若迁移脚本缺失或 alembic_version
+    # 与包内脚本对不上（orphan），bootstrap 会停在 INIT_FAILED，而 PG 仍然健康、
+    # 哨兵仍可读，此前的判据会「假绿」。这里直接比对 alembic_version 与包内脚本 head。
+    Write-Step "9b. Assert alembic_version reached the bundled head"
+    $alembicVersionsDir = Join-Path $AppInstallDir "_internal\alembic\versions"
+    Assert-True (Test-Path $alembicVersionsDir) "Bundled alembic scripts present: $alembicVersionsDir"
+    $alembicScriptFiles = @(Get-ChildItem -Path $alembicVersionsDir -Filter "*.py")
+    Assert-True ($alembicScriptFiles.Count -gt 0) "Bundled alembic scripts found ($($alembicScriptFiles.Count))"
+    $knownRevisions = @{}
+    $childRevisions = @{}
+    foreach ($scriptFile in $alembicScriptFiles) {
+        $scriptText = Get-Content -Path $scriptFile.FullName -Raw
+        $revMatch = [regex]::Match($scriptText, '(?m)^revision\s*=\s*"([^"]+)"')
+        if ($revMatch.Success) { $knownRevisions[$revMatch.Groups[1].Value] = $true }
+        $downMatch = [regex]::Match($scriptText, '(?m)^down_revision\s*=\s*(?:"([^"]+)"|None)')
+        if ($downMatch.Success -and $downMatch.Groups[1].Success) { $childRevisions[$downMatch.Groups[1].Value] = $true }
+    }
+    $bundleHeads = @($knownRevisions.Keys | Where-Object { -not $childRevisions.ContainsKey($_) })
+    Assert-True ($bundleHeads.Count -eq 1) "Bundled migration chain exposes a single head (found: $($bundleHeads -join ','))"
+    $expectedHead = [string]$bundleHeads[0]
+    $recordedRevision = Invoke-Psql -Password $pgPasswordAfter -Port $portAfterUpgrade -Sql "select version_num from alembic_version"
+    Assert-True ($recordedRevision -eq $expectedHead) "alembic_version matches bundled head ($recordedRevision vs $expectedHead)"
+
     Stop-QtradingGraceful
 
     # STEP 10: 回滚腿（G4 §205：候选包 → 旧恢复包）
