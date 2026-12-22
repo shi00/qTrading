@@ -597,3 +597,17 @@ class TestFinancialReportTypeDefaults:
         call_kwargs = client._handle_api_call.await_args.kwargs
         assert "report_type" not in call_kwargs
         assert "update_flag" in call_kwargs["fields"]
+
+    @patch("tushare.pro_api")
+    @patch("tushare.set_token")
+    async def test_fina_indicator_requests_update_flag(self, mock_set_token, mock_pro_api):
+        """R003-D03-05: fina_indicator 也须显式请求 update_flag（官方默认显示=N）。"""
+        mock_pro_api.return_value = MagicMock()
+        client = TushareClient(token="dummy")
+        client._handle_api_call = AsyncMock(return_value=pd.DataFrame())
+
+        await client.get_fina_indicator(ts_code="000001.SZ", period="20231231")
+        fields = client._handle_api_call.await_args.kwargs["fields"].split(",")
+        assert "update_flag" in fields
+        assert "ann_date" in fields
+        assert "end_date" in fields

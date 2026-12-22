@@ -538,6 +538,88 @@ class TestFinancialSyncRepairCancellation:
         # 验证：循环正常完成，fetch 被调用
         assert mock_fetch.await_count >= 1
 
+    @pytest.mark.asyncio
+    async def test_repair_responds_to_host_cancel_event(self):
+        """R003-D03-05: 取消检查须覆盖宿主轮次 cancel_event（不只本地 shutdown）。
+
+        时间序列同 shutdown 用例：进入 i=0 时距上次检查 >= 2s，触发检查；
+        宿主 cancel_event 已置位 → 立即返回且不发起请求。
+        """
+        ctx = make_ctx()
+        ctx.cancel_event = asyncio.Event()
+        ctx.cancel_event.set()
+        strategy = FinancialSyncStrategy(ctx)
+
+        t0 = 1000.0
+        time_sequence = [t0, t0 + 2.0]
+        time_idx = 0
+
+        def mock_monotonic():
+            nonlocal time_idx
+            t = time_sequence[time_idx] if time_idx < len(time_sequence) else t0 + 2.0
+            time_idx += 1
+            return t
+
+        with (
+            patch("data.sync.financial.time.monotonic", side_effect=mock_monotonic),
+            patch.object(strategy, "_fetch_comprehensive_financial_data", new=AsyncMock()) as mock_fetch,
+        ):
+            result = await strategy.repair_financial_data(["000001.SZ"])
+
+        mock_fetch.assert_not_awaited()
+        assert result == 0
+
+
+class TestFinancialSyncRepairCoreFailed:
+    """R003-D03-05: repair 遇 core_failed 不得把半残合并结果当成功落库（R21）。"""
+
+    @pytest.mark.asyncio
+    async def test_repair_skips_save_when_core_failed(self):
+        ctx = make_ctx()
+        strategy = FinancialSyncStrategy(ctx)
+        partial = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "end_date": ["20240331"],
+                "ann_date": ["20240430"],
+                "revenue": [100.0],
+            }
+        )
+
+        with patch.object(
+            strategy,
+            "_fetch_comprehensive_financial_data",
+            new=AsyncMock(return_value=(partial, {"mainbz": 0, "audit": 0, "core_failed": True})),
+        ):
+            result = await strategy.repair_financial_data(["000001.SZ"])
+
+        ctx.cache.financial_dao.save_financial_reports.assert_not_awaited()
+        assert result == 0
+
+    @pytest.mark.asyncio
+    async def test_repair_saves_when_core_complete(self):
+        """core_failed=False 时照常落库（与拦截分支形成对照）。"""
+        ctx = make_ctx()
+        strategy = FinancialSyncStrategy(ctx)
+        complete = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "end_date": ["20240331"],
+                "ann_date": ["20240430"],
+                "revenue": [100.0],
+            }
+        )
+
+        with patch.object(
+            strategy,
+            "_fetch_comprehensive_financial_data",
+            new=AsyncMock(return_value=(complete, {"mainbz": 0, "audit": 0, "core_failed": False})),
+        ):
+            result = await strategy.repair_financial_data(["000001.SZ"])
+
+        ctx.cache.financial_dao.save_financial_reports.assert_awaited()
+        assert result > 0
+
 
 class TestFinancialSyncCorporateActions:
     @pytest.mark.asyncio
@@ -1153,6 +1235,177 @@ class TestFinancialDedupWithAnnDate:
         assert versions.iloc[0]["revenue"] == 150.0
         assert versions.iloc[1]["ann_date"] == "20240430"
         assert versions.iloc[1]["revenue"] == 250.0
+
+
+class TestFinancialMergeVersionInheritance:
+    """R003-D03-05: 四表按 (ts_code, end_date, ann_date) 外连接后的版本继承语义。
+
+    单表修订会产生「只有该表字段」的半空版本行，下游按 ann_date DESC 取最新版本时
+    会取到这行。修复要求较新版本**前向**继承上一版本已披露字段，且较早版本绝不能被
+    较新版本的修订值回填（R24 禁止 bfill / 前视）。
+    """
+
+    @staticmethod
+    def _ctx(income, balance, indicator, cashflow):
+        ctx = make_ctx()
+        ctx.api.get_income = AsyncMock(return_value=income)
+        ctx.api.get_balancesheet = AsyncMock(return_value=balance)
+        ctx.api.get_fina_indicator = AsyncMock(return_value=indicator)
+        ctx.api.get_cashflow = AsyncMock(return_value=cashflow)
+        ctx.api.get_fina_mainbz = AsyncMock(return_value=None)
+        ctx.api.get_fina_audit = AsyncMock(return_value=None)
+        return ctx
+
+    @pytest.mark.asyncio
+    async def test_single_table_revision_inherits_prior_version(self):
+        """T1 仅资产负债表修订：T1 继承 T0 的利润表/指标/现金流字段，自身字段取修订值。"""
+        code = "000001.SZ"
+        income = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "end_date": ["20240331"],
+                "ann_date": ["20240425"],
+                "report_type": ["1"],
+                "revenue": [100.0],
+            }
+        )
+        balance = pd.DataFrame(
+            {
+                "ts_code": [code, code],
+                "end_date": ["20240331", "20240331"],
+                "ann_date": ["20240425", "20240430"],
+                "report_type": ["1", "1"],
+                "total_assets": [1000.0, 1100.0],
+            }
+        )
+        indicator = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "end_date": ["20240331"],
+                "ann_date": ["20240425"],
+                "roe": [10.0],
+            }
+        )
+        cashflow = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "end_date": ["20240331"],
+                "ann_date": ["20240425"],
+                "n_cashflow_act": [50.0],
+            }
+        )
+        strategy = FinancialSyncStrategy(self._ctx(income, balance, indicator, cashflow))
+        df, _aux = await strategy._fetch_comprehensive_financial_data(code, period="20240331")
+
+        assert len(df) == 2
+        t0 = df[df["ann_date"] == "20240425"].iloc[0]
+        t1 = df[df["ann_date"] == "20240430"].iloc[0]
+        # T1 自身修订值
+        assert t1["total_assets"] == 1100.0
+        # T1 继承 T0 已披露、本次未修订的字段
+        assert t1["revenue"] == 100.0
+        assert t1["roe"] == 10.0
+        assert t1["n_cashflow_act"] == 50.0
+        assert t1["report_type"] == "1"
+        # T0 保持原始值，绝不被 T1 修订值回填
+        assert t0["total_assets"] == 1000.0
+        assert t0["revenue"] == 100.0
+
+    @pytest.mark.asyncio
+    async def test_prior_version_never_backfilled_from_later_revision(self):
+        """T1 仅利润表修订：T0 行 revenue 必须保持旧值（禁止 bfill 前视）。"""
+        code = "000001.SZ"
+        income = pd.DataFrame(
+            {
+                "ts_code": [code, code],
+                "end_date": ["20240331", "20240331"],
+                "ann_date": ["20240425", "20240430"],
+                "report_type": ["1", "1"],
+                "revenue": [100.0, 150.0],
+            }
+        )
+        balance = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "end_date": ["20240331"],
+                "ann_date": ["20240425"],
+                "report_type": ["1"],
+                "total_assets": [1000.0],
+            }
+        )
+        strategy = FinancialSyncStrategy(self._ctx(income, balance, None, None))
+        df, _aux = await strategy._fetch_comprehensive_financial_data(code, period="20240331")
+
+        assert len(df) == 2
+        t0 = df[df["ann_date"] == "20240425"].iloc[0]
+        t1 = df[df["ann_date"] == "20240430"].iloc[0]
+        assert t0["revenue"] == 100.0
+        assert t0["total_assets"] == 1000.0
+        assert t1["revenue"] == 150.0
+        # T1 继承 T0 的资产负债表字段
+        assert t1["total_assets"] == 1000.0
+
+    @pytest.mark.asyncio
+    async def test_inheritance_does_not_cross_end_date(self):
+        """前向继承必须限定在同一 (ts_code, end_date) 内，不得跨报告期污染。"""
+        code = "000001.SZ"
+        income = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "end_date": ["20231231"],
+                "ann_date": ["20240420"],
+                "report_type": ["1"],
+                "revenue": [100.0],
+            }
+        )
+        balance = pd.DataFrame(
+            {
+                "ts_code": [code, code],
+                "end_date": ["20231231", "20240331"],
+                "ann_date": ["20240420", "20240428"],
+                "report_type": ["1", "1"],
+                "total_assets": [900.0, 1000.0],
+            }
+        )
+        strategy = FinancialSyncStrategy(self._ctx(income, balance, None, None))
+        df, _aux = await strategy._fetch_comprehensive_financial_data(code, period="20240331")
+
+        assert len(df) == 2
+        q1 = df[df["end_date"] == "20240331"].iloc[0]
+        assert q1["total_assets"] == 1000.0
+        # 20240331 无利润表版本，不得继承上一报告期的 revenue
+        assert pd.isna(q1["revenue"])
+
+    @pytest.mark.asyncio
+    async def test_report_type_kept_when_first_table_lacks_row(self):
+        """首表（利润表）缺该版本行时，report_type 等维度列不得因丢弃 _drop 而变 NULL。"""
+        code = "000001.SZ"
+        income = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "end_date": ["20231231"],
+                "ann_date": ["20240420"],
+                "report_type": ["1"],
+                "revenue": [100.0],
+            }
+        )
+        # 该版本行只存在于资产负债表（不同 end_date，排除 ffill 参与）
+        balance = pd.DataFrame(
+            {
+                "ts_code": [code],
+                "end_date": ["20240331"],
+                "ann_date": ["20240428"],
+                "report_type": ["1"],
+                "total_assets": [1000.0],
+            }
+        )
+        strategy = FinancialSyncStrategy(self._ctx(income, balance, None, None))
+        df, _aux = await strategy._fetch_comprehensive_financial_data(code, period="20240331")
+
+        row = df[df["end_date"] == "20240331"].iloc[0]
+        assert row["report_type"] == "1"
+        assert row["total_assets"] == 1000.0
+        assert "report_type_drop" not in df.columns
 
 
 class TestPeakDisclosureSeason:
