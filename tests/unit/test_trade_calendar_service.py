@@ -14,6 +14,7 @@ from cachetools import TTLCache
 import pandas as pd
 
 from data.domain_services.trade_calendar_service import TradeCalendarService, _latest_trade_date_cutoff
+from data.persistence.daos.base_dao import EngineDisposedError
 
 pytestmark = pytest.mark.unit
 
@@ -590,6 +591,67 @@ class TestGetTradeDatesCoverage:
         svc._api.get_trade_cal.assert_awaited_once_with(start_date="20261001", end_date="20261007")
 
 
+class TestOfflineFallbackCoverage:
+    """DB 不可用时的离线兜底：只有可信区间覆盖到 end 才算 complete（R21 未知不得伪装完整）。"""
+
+    @pytest.mark.asyncio
+    async def test_offline_calendar_unavailable_marks_incomplete(self):
+        """离线日历实例不可用（is_trading_day 保守返回 False）→ complete=False，全部自然日未知。"""
+        svc = _make_service()
+        svc._cache.stock_dao.get_trade_cal = AsyncMock(side_effect=Exception("DB error"))
+        svc._offline = MagicMock()
+        svc._offline.get_instance = MagicMock(return_value=None)
+        svc._offline.get_trade_dates = MagicMock(return_value=[])
+        svc._offline.is_trading_day = MagicMock(return_value=False)
+
+        coverage = await svc.get_trade_dates_with_coverage("20240614", "20240616")
+
+        assert coverage.complete is False
+        assert coverage.dates == []
+        assert coverage.unresolved_days == (
+            datetime.date(2024, 6, 14),
+            datetime.date(2024, 6, 15),
+            datetime.date(2024, 6, 16),
+        )
+
+    @pytest.mark.asyncio
+    async def test_offline_beyond_trusted_interval_marks_tail_unknown(self):
+        """离线可用但 end 超出可信区间 → 已确定部分照常返回，尾部自然日进 unresolved_days。"""
+        trusted_until = datetime.date(2024, 6, 14)
+        svc = _make_service()
+        svc._cache.stock_dao.get_trade_cal = AsyncMock(side_effect=Exception("DB error"))
+        svc._offline = MagicMock()
+        svc._offline.get_instance = MagicMock(return_value=object())
+        svc._offline.get_trade_dates = MagicMock(return_value=["20240614"])
+        svc._offline.is_trading_day = MagicMock(side_effect=lambda d: None if d > trusted_until else True)
+
+        coverage = await svc.get_trade_dates_with_coverage("20240614", "20240617")
+
+        assert coverage.complete is False
+        assert coverage.dates == [datetime.date(2024, 6, 14)]
+        assert coverage.unresolved_days == (
+            datetime.date(2024, 6, 15),
+            datetime.date(2024, 6, 16),
+            datetime.date(2024, 6, 17),
+        )
+
+    @pytest.mark.asyncio
+    async def test_offline_within_trusted_interval_is_complete(self):
+        """离线可用且 end 在可信区间内 → complete=True（回归：不得因加固而误报不完整）。"""
+        svc = _make_service()
+        svc._cache.stock_dao.get_trade_cal = AsyncMock(side_effect=Exception("DB error"))
+        svc._offline = MagicMock()
+        svc._offline.get_instance = MagicMock(return_value=object())
+        svc._offline.get_trade_dates = MagicMock(return_value=["20240614", "20240617"])
+        svc._offline.is_trading_day = MagicMock(return_value=True)
+
+        coverage = await svc.get_trade_dates_with_coverage("20240614", "20240617")
+
+        assert coverage.complete is True
+        assert coverage.dates == [datetime.date(2024, 6, 14), datetime.date(2024, 6, 17)]
+        assert coverage.unresolved_days == ()
+
+
 class TestCountTradeDays:
     @pytest.mark.asyncio
     async def test_none_dates(self):
@@ -598,19 +660,122 @@ class TestCountTradeDays:
         assert result == 0
 
     @pytest.mark.asyncio
-    async def test_from_dao(self):
-        svc = _make_service()
-        result = await svc.count_trade_days("20240614", "20240620")
+    async def test_full_db_coverage_counts_open_days(self):
+        """DB 每个自然日都有行 → 按 is_open 计数（不再走 DB COUNT(*) 快捷路径）。"""
+        svc = _make_service(cache_return=_full_calendar_df(datetime.date(2024, 6, 10), datetime.date(2024, 6, 16)))
+        svc._offline = MagicMock()
+        result = await svc.count_trade_days("20240610", "20240616")
         assert result == 5
 
     @pytest.mark.asyncio
-    async def test_dao_exception_fallback(self):
+    async def test_gap_is_backfilled_before_counting(self):
+        """P1/D10-002：DB 缺行时先补齐再计数，不得把「日历缺口」算成「交易日更少」。"""
+        full = _full_calendar_df(datetime.date(2024, 6, 10), datetime.date(2024, 6, 16))
+        gap_day = datetime.date(2024, 6, 12)
+        db_df = full[full["cal_date"] != gap_day]
+        svc = _make_service(cache_return=db_df)
+        svc._api.get_trade_cal = AsyncMock(return_value=pd.DataFrame({"cal_date": [gap_day], "is_open": [1]}))
+
+        result = await svc.count_trade_days("20240610", "20240616")
+
+        assert result == 5
+        svc._api.get_trade_cal.assert_awaited_once_with(start_date="20240612", end_date="20240612")
+
+    @pytest.mark.asyncio
+    async def test_db_error_falls_back_to_offline_trusted_range(self):
+        """DB 不可用时按离线可信区间计数，结果与 get_trade_dates 同源。"""
         svc = _make_service()
-        svc._cache.stock_dao.count_trade_days = AsyncMock(side_effect=Exception("DAO error"))
-        df = pd.DataFrame({"cal_date": ["20240614", "20240615"], "is_open": [1, 1]})
-        svc._cache.stock_dao.get_trade_cal = AsyncMock(return_value=df)
-        result = await svc.count_trade_days("20240614", "20240615")
+        svc._cache.stock_dao.get_trade_cal = AsyncMock(side_effect=Exception("DB error"))
+        svc._offline = MagicMock()
+        svc._offline.get_instance = MagicMock(return_value=object())
+        svc._offline.get_trade_dates = MagicMock(return_value=["20240614", "20240617"])
+        svc._offline.is_trading_day = MagicMock(return_value=True)
+        result = await svc.count_trade_days("20240614", "20240617")
         assert result == 2
+
+
+_READ_PATH_CALLS = [
+    ("ensure_calendar_range", ("20240601", "20240630")),
+    ("is_trading_day", ("20240614",)),
+    ("get_trade_dates", ("20240601", "20240630")),
+    ("get_trade_dates_with_coverage", ("20240601", "20240630")),
+    ("count_trade_days", ("20240601", "20240630")),
+    ("get_trade_cal_df", ()),
+    ("get_latest_trade_date", ()),
+    ("get_prev_trade_date", (datetime.date(2024, 6, 14),)),
+    ("get_next_trade_date", (datetime.date(2024, 6, 14),)),
+]
+
+
+class TestEngineDisposedPropagation:
+    """R5：引擎已释放时所有降级分支必须传播 EngineDisposedError，不得伪成功/伪无数据。"""
+
+    @pytest.mark.parametrize(("method_name", "args"), _READ_PATH_CALLS)
+    @pytest.mark.asyncio
+    async def test_read_paths_propagate(self, method_name, args):
+        svc = _make_service()
+        svc._cache.stock_dao.get_trade_cal = AsyncMock(side_effect=EngineDisposedError("engine disposed"))
+        with pytest.raises(EngineDisposedError, match="engine disposed"):
+            await getattr(svc, method_name)(*args)
+
+    @pytest.mark.parametrize("method_name", ["get_start_date_by_trade_days", "estimate_start_date_by_calendar_days"])
+    @pytest.mark.asyncio
+    async def test_start_date_paths_propagate(self, method_name):
+        """不得把「引擎已释放」降级成「日历数据不足 → None / 自然日估算」。"""
+        svc = _make_service()
+        svc._cache.stock_dao.get_start_date_by_trade_days = AsyncMock(
+            side_effect=EngineDisposedError("engine disposed")
+        )
+        with pytest.raises(EngineDisposedError, match="engine disposed"):
+            await getattr(svc, method_name)("20240614", 120)
+
+    @pytest.mark.asyncio
+    async def test_persist_path_propagates(self):
+        """持久化边界不得把 EngineDisposedError 吞成 False（否则上层会宣称已覆盖）。"""
+        df = pd.DataFrame({"cal_date": ["20240614"], "is_open": [1]})
+        svc = _make_service(api_return=df)
+        svc._cache.stock_dao.save_trade_cal = AsyncMock(side_effect=EngineDisposedError("engine disposed"))
+
+        with pytest.raises(EngineDisposedError, match="engine disposed"):
+            await svc._ensure_data_persisted(df)
+
+        with pytest.raises(EngineDisposedError, match="engine disposed"):
+            await svc._fetch_from_api_and_persist(datetime.date(2024, 6, 14), datetime.date(2024, 6, 14))
+
+    @pytest.mark.asyncio
+    async def test_ensure_calendar_range_does_not_claim_coverage(self):
+        """补拉落库时引擎已释放 → 整条链传播，不得返回「已覆盖」。"""
+        df = _full_calendar_df(datetime.date(2024, 6, 1), datetime.date(2024, 6, 30))
+        svc = _make_service(api_return=df)
+        svc._cache.stock_dao.save_trade_cal = AsyncMock(side_effect=EngineDisposedError("engine disposed"))
+
+        with pytest.raises(EngineDisposedError, match="engine disposed"):
+            await svc.ensure_calendar_range("20240601", "20240630")
+
+
+class TestCancelledErrorPropagation:
+    """R2：取消必须向上传播，不得被降级分支吞成 None/False/离线结果。"""
+
+    @pytest.mark.asyncio
+    async def test_fetch_from_api_propagates_cancelled(self):
+        df = pd.DataFrame({"cal_date": ["20240614"], "is_open": [1]})
+        svc = _make_service(api_return=df)
+        svc._cache.stock_dao.save_trade_cal = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with pytest.raises(asyncio.CancelledError) as fetch_exc:
+            await svc._fetch_from_api_and_persist(datetime.date(2024, 6, 14), datetime.date(2024, 6, 14))
+        assert isinstance(fetch_exc.value, asyncio.CancelledError)
+
+    @pytest.mark.asyncio
+    async def test_is_trading_day_propagates_cancelled(self):
+        svc = _make_service()
+        svc._cache.stock_dao.get_trade_cal = AsyncMock(side_effect=asyncio.CancelledError)
+        svc._offline = MagicMock()
+        svc._offline.is_trading_day = MagicMock(return_value=True)
+
+        with pytest.raises(asyncio.CancelledError) as day_exc:
+            await svc.is_trading_day("20240614")
+        assert isinstance(day_exc.value, asyncio.CancelledError)
 
 
 class TestGetStartDateByTradeDays:
