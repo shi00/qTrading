@@ -15,14 +15,16 @@ FAKE_READY JSON + 写 password 到 password_file + 等 stdin EOF 退出），通
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import logging
 import os
 import subprocess
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -1786,6 +1788,118 @@ class TestEmbeddedPasswordRead:
             with pytest.raises(EmbeddedPostgresStartError, match="DPAPI decrypt failed"):
                 read_embedded_password(p, logging.getLogger("qtrading.embedded_postgres"))
         assert "DPAPI" in caplog.text
+
+
+class _FakeWinApi:
+    """模拟 ctypes 的外部函数对象：支持设置 ``argtypes``/``restype``，调用转发到实现。"""
+
+    def __init__(self, impl: Callable[..., int]) -> None:
+        self._impl = impl
+        self.argtypes: list[Any] | None = None
+        self.restype: Any = None
+
+    def __call__(self, *args: Any) -> int:
+        return self._impl(*args)
+
+
+class _FakeCrypt32:
+    """假 crypt32：记录 ``dwFlags`` 与输入密文，成功时写入明文到出参 blob。"""
+
+    def __init__(self, *, succeed: bool, plain: bytes = b"") -> None:
+        self.succeed = succeed
+        self.plain = plain
+        self.flags: list[int] = []
+        self.inputs: list[bytes] = []
+        self._buffers: list[Any] = []
+        self.CryptUnprotectData = _FakeWinApi(self._unprotect)
+
+    def _unprotect(
+        self,
+        p_data_in: Any,
+        p_descr: Any,
+        p_entropy: Any,
+        p_reserved: Any,
+        p_prompt: Any,
+        flags: int,
+        p_data_out: Any,
+    ) -> int:
+        in_blob = p_data_in.contents
+        self.inputs.append(ctypes.string_at(in_blob.pbData, in_blob.cbData))
+        self.flags.append(flags)
+        if not self.succeed:
+            return 0
+        buffer = ctypes.create_string_buffer(self.plain, max(1, len(self.plain)))
+        self._buffers.append(buffer)  # 保持明文缓冲存活到断言结束
+        out_blob = p_data_out.contents
+        out_blob.cbData = len(self.plain)
+        out_blob.pbData = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_char))
+        return 1
+
+
+class _FakeKernel32:
+    """假 kernel32：只记录 ``LocalFree`` 是否以非空指针调用。"""
+
+    def __init__(self) -> None:
+        self.freed: list[bool] = []
+        self.LocalFree = _FakeWinApi(self._local_free)
+
+    def _local_free(self, handle: Any) -> int:
+        self.freed.append(bool(handle))
+        return 0
+
+
+class TestDpapiBlobDecrypt:
+    """D02-08：DPAPI 解密的 ``dwFlags`` / 错误码传播 / 释放路径（注入假 API，跨平台可跑）。"""
+
+    def test_decrypt_passes_ui_forbidden_flag_and_frees_output(self) -> None:
+        from data.persistence.embedded_postgres import service as svc_module
+
+        crypt32 = _FakeCrypt32(succeed=True, plain=b"secret-pwd")
+        kernel32 = _FakeKernel32()
+        assert (
+            svc_module._decrypt_dpapi_blob(b"\x01\x02cipher", crypt32=crypt32, kernel32=kernel32, last_error=lambda: 0)
+            == b"secret-pwd"
+        )
+        # dwFlags 必须是 CRYPTPROTECT_UI_FORBIDDEN（0x1），不能沿用 0
+        assert svc_module._CRYPTPROTECT_UI_FORBIDDEN == 0x1
+        assert crypt32.flags == [0x1]
+        assert crypt32.inputs == [b"\x01\x02cipher"]
+        # 输出 blob 由系统分配，成功路径必须 LocalFree 一次
+        assert kernel32.freed == [True]
+
+    def test_decrypt_failure_propagates_win32_error_code(self) -> None:
+        from data.persistence.embedded_postgres import service as svc_module
+
+        crypt32 = _FakeCrypt32(succeed=False)
+        with pytest.raises(OSError) as exc_info:
+            svc_module._decrypt_dpapi_blob(b"cipher", crypt32=crypt32, kernel32=_FakeKernel32(), last_error=lambda: 13)
+        # 真实 Win32 错误码必须进入异常（原实现 get_last_error() 恒 0 被丢弃）
+        assert exc_info.value.errno == 13
+        assert "13" in str(exc_info.value)
+        assert crypt32.flags == [0x1]
+        assert crypt32.inputs == [b"cipher"]
+
+    def test_load_uses_isolated_last_error_and_wires_wrapper(self, monkeypatch) -> None:
+        """``ctypes.WinDLL(..., use_last_error=True)`` 与签名声明必须落到被加载 API 上。"""
+        from data.persistence.embedded_postgres import service as svc_module
+
+        calls: list[tuple[str, dict[str, Any]]] = []
+        fake_crypt32 = _FakeCrypt32(succeed=True, plain=b"pwd")
+        fake_kernel32 = _FakeKernel32()
+
+        def _fake_windll(name: str, **kwargs: Any) -> Any:
+            calls.append((name, kwargs))
+            return fake_crypt32 if name == "crypt32" else fake_kernel32
+
+        monkeypatch.setattr(ctypes, "WinDLL", _fake_windll, raising=False)
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: 0, raising=False)
+        assert svc_module._unprotect_win32_blob(b"cipher") == b"pwd"
+        assert [name for name, _ in calls] == ["crypt32", "kernel32"]
+        assert all(kwargs.get("use_last_error") is True for _, kwargs in calls)
+        assert fake_crypt32.CryptUnprotectData.restype is ctypes.c_int
+        argtypes = fake_crypt32.CryptUnprotectData.argtypes
+        assert argtypes is not None and argtypes[5] is ctypes.c_uint32
+        assert fake_kernel32.LocalFree.restype is ctypes.c_void_p
 
 
 # =============================================================================
