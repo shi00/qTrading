@@ -708,23 +708,72 @@ def get_agent_runtime_launch_allowed() -> bool:
 
     仅表示用户在产品设置中的显式选择；环境变量覆盖由 ``app.agent_wiring``
     统一裁决（环境变量优先，取值不识别仍按关闭处理）。
+
+    合法性由本读取侧承担（``utils/config/storage.py`` 刻意不把该键登记进
+    ``AppConfig``）：只有真正的 ``bool`` 才被采信，``1`` / ``2`` / ``"true"`` / ``{}``
+    等一律回落 :data:`DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED`（关闭）并告警。
+    ``ConfigHandler.get_typed(bool)`` 会经 ``bool(val)`` 把非空值转成 ``True``，
+    手改配置即可意外打开执行引擎派发（失败方向不安全），故此处不用它。
     """
-    return cfg.ConfigHandler.get_typed(_AGENT_RUNTIME_LAUNCH_ALLOWED_KEY, bool, DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED)
+    raw = cfg.ConfigHandler.load_config().get(_AGENT_RUNTIME_LAUNCH_ALLOWED_KEY)
+    if isinstance(raw, bool):
+        return raw
+    if raw is not None:
+        # 缺键属正常「未配置」→ 静默回落；落盘了非 bool 值才是异常，需留痕以便定位手改配置。
+        cfg.logger.warning(
+            "[ConfigHandler] Invalid value for %s: %s (expected a boolean). Falling back to default: %s",
+            _AGENT_RUNTIME_LAUNCH_ALLOWED_KEY,
+            cfg.DataSanitizer.sanitize_token(str(raw)),
+            DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED,
+        )
+    return DEFAULT_AGENT_RUNTIME_LAUNCH_ALLOWED
 
 
 def get_agent_research_cost_limit_cny() -> float | None:
     """单次研究费用上限（元）；``None`` 表示不限制。
 
-    缺键、非法值（非数值 / bool / 非有限值）与非正值一律按「不限制」返回
-    ``None``——不把「未配置」伪装成一个具体的 0 元上限（R21）。
+    缺键、非法值（非数值 / bool）、负值、非有限值与越界值一律按「不限制」返回
+    ``None``——不把「未配置」伪装成一个具体的 0 元上限，也不把越界值静默收敛成
+    :data:`RESEARCH_COST_LIMIT_MAX` 这个用户未设定的额度（R21）。
+
+    取值不得经 ``ConfigHandler.get_typed``：``get_typed`` 会对值做强制类型
+    转换，``object(5.0)`` 恒抛 ``TypeError`` 而被当成非法值回落默认（本 getter 曾
+    因此恒返回 ``None``，用户设置的费用上限永不生效）。此处直读原始值再自行判定
+    类型，既保留「bool 不算数值」的语义，也避免 ``float()`` 把非法字符串静默转换。
+
+    接受域：``0``（与「留空」同义 = 显式不限制）与 ``(0, RESEARCH_COST_LIMIT_MAX]``；
+    其余值（含 ``> MAX``）均不可采信，统一返回 ``None`` 并告警，不做静默收敛。
     """
-    value = cfg.ConfigHandler.get_typed(_RESEARCH_COST_LIMIT_KEY, object, None)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    limit = float(value)
-    if not math.isfinite(limit) or limit <= RESEARCH_COST_LIMIT_MIN:
-        return None
-    return min(limit, RESEARCH_COST_LIMIT_MAX)
+    raw = cfg.ConfigHandler.load_config().get(_RESEARCH_COST_LIMIT_KEY)
+    limit: float | None = None
+    unusable = raw is not None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        try:
+            value = float(raw)
+        except OverflowError:
+            # JSON 可承载任意精度整数，超大整数转 float 会溢出；按不可用值处理，不得逃逸出 getter。
+            unusable = True
+        else:
+            unusable = False
+            if value == RESEARCH_COST_LIMIT_MIN:
+                # 0 与「留空」同义（显式不限制），不算异常值，不刷日志。
+                limit = None
+            elif math.isfinite(value) and RESEARCH_COST_LIMIT_MIN < value <= RESEARCH_COST_LIMIT_MAX:
+                limit = value
+            else:
+                # NaN / 负值 / 超出上界：值不可采信。越界不得收敛成 MAX——那等于替用户
+                # 设定一个他从未输入的具体额度，并会被设置页当真值回显（R21）。
+                unusable = True
+    if unusable:
+        cfg.logger.warning(
+            "[ConfigHandler] Invalid value for %s: %s (expected a finite number in [%s, %s]; 0 = unlimited). "
+            "Treating as unset",
+            _RESEARCH_COST_LIMIT_KEY,
+            cfg.DataSanitizer.sanitize_token(str(raw)),
+            RESEARCH_COST_LIMIT_MIN,
+            RESEARCH_COST_LIMIT_MAX,
+        )
+    return limit
 
 
 def save_agent_research_config(
