@@ -10,6 +10,7 @@
 """
 
 import asyncio
+import logging
 import multiprocessing
 import queue
 import threading
@@ -289,6 +290,25 @@ class TestShutdownCoordinatorRunAsyncStep:
                 step_timeout_s=5.0,
                 critical=True,
             )
+
+    @pytest.mark.asyncio
+    async def test_failing_step_log_puts_code_and_error_before_step_name(self, caplog):
+        """D01-12：log_classified 前两个 %s 由函数填 (code, sanitized_exc)，业务参数（步骤名）须置后。
+
+        模板错位时不抛 TypeError，只把 code/异常渲染进业务语序，故按渲染结果断言。
+        """
+        coord = ShutdownCoordinator()
+        with caplog.at_level(logging.ERROR, logger="utils.shutdown"):
+            await coord._run_async_step(
+                name="step-boom",
+                step=AsyncMock(side_effect=ValueError("boom")),
+                step_timeout_s=5.0,
+                critical=True,
+            )
+        rendered = [r.getMessage() for r in caplog.records if r.name == "utils.shutdown" and r.levelno == logging.ERROR]
+        assert len(rendered) == 1
+        assert rendered[0].endswith("step=step-boom")
+        assert "(unknown: boom)" in rendered[0]
 
 
 class TestShutdownCoordinatorCleanupSteps:

@@ -162,7 +162,7 @@ class SchedulerService:
                 logger,
                 e,
                 "general",
-                "[Scheduler] Error during shutdown (%s) (%s): %s",
+                "[Scheduler] Error during shutdown (%s: %s); context=%s",
                 context,
                 exc_info=True,
             )
@@ -1323,7 +1323,7 @@ class SchedulerService:
                         logger,
                         e,
                         "general",
-                        "[Scheduler] Catch-up failed for %s, continuing (%s): %s",
+                        "[Scheduler] Catch-up failed, continuing (%s: %s); date=%s",
                         d.strftime("%Y%m%d"),
                         exc_info=True,
                     )
@@ -1359,7 +1359,7 @@ class SchedulerService:
                         logger,
                         e,
                         "db",
-                        "[Scheduler] Failed to persist catch-up watermark %s on cancel (%s): %s",
+                        "[Scheduler] Failed to persist catch-up watermark on cancel (%s: %s); watermark=%s",
                         watermark,
                         exc_info=True,
                     )

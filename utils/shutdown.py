@@ -486,7 +486,7 @@ class ShutdownCoordinator:
                 logger,
                 ex,
                 "general",
-                "[Shutdown] %s failed (likely shutdown-related) (%s): %s",
+                "[Shutdown] Shutdown step failed (likely shutdown-related) (%s: %s); step=%s",
                 name,
                 exc_info=True,
             )

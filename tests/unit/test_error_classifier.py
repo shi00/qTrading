@@ -195,6 +195,41 @@ class TestClassifyErrorLLMContext:
             pass
 
 
+class TestClassifyErrorLLMLocalFileErrors:
+    """D01-12：llm 上下文的本地文件/权限异常不得落入 OSError → network 可重试分支。
+
+    ``FileNotFoundError`` / ``PermissionError`` 都是 ``OSError`` 子类，旧实现由
+    ``isinstance(e, (ConnectionError, OSError))`` 先命中，被当成瞬态网络错误并置
+    ``should_retry=True``，诱发无效重试与 failover。
+    """
+
+    def test_file_not_found_is_permanent_not_network(self):
+        result = classify_error(FileNotFoundError("local model file missing"), context="llm")
+        assert result["code"] == "file_not_found"
+        assert result["message_key"] == "common_err_file_not_found"
+        assert result["should_retry"] is False
+
+    def test_permission_error_is_permanent_not_network(self):
+        result = classify_error(PermissionError("access denied"), context="llm")
+        assert result["code"] == "permission"
+        assert result["message_key"] == "common_err_permission"
+        assert result["should_retry"] is False
+
+    def test_non_file_oserror_still_network_retryable(self):
+        """回归护栏：普通 OSError 仍按瞬态网络错误处理，新分支不得扩大拦截范围。"""
+        result = classify_error(OSError("temporary failure in name resolution"), context="llm")
+        assert result["code"] == "network"
+        assert result["should_retry"] is True
+
+    def test_other_contexts_unaffected(self):
+        """拦截范围限定 llm：general / db 的既有映射（含是否带 should_retry）保持不变。"""
+        general = classify_error(FileNotFoundError("no such file"), context="general")
+        assert general == {"code": "file_not_found", "message_key": "common_err_file_not_found"}
+        db = classify_error(PermissionError("permission denied"), context="db")
+        assert db["code"] == "unknown"
+        assert "should_retry" not in db
+
+
 class TestClassifyErrorLLMEventLoopGuard:
     """F-05/R16：事件循环线程中 litellm 未加载完成时不得同步导入重库。"""
 

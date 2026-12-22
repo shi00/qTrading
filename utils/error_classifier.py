@@ -371,6 +371,15 @@ def classify_error(e: Exception, context: str = "general") -> dict:
 
         if isinstance(e, TimeoutError):
             return {"code": "timeout", "message_key": "llm_err_timeout", "should_retry": True}
+        # D01-12：FileNotFoundError / PermissionError 均为 OSError 子类，若落到下方
+        # ``isinstance(e, (ConnectionError, OSError))`` 会被误判为瞬态网络错误并置
+        # ``should_retry=True``，诱发无效重试与 failover——本地模型文件缺失 / 无读取权限
+        # 是确定性故障，重试与换 provider 都不会自愈。置于 LiteLLM / httpx 结构化分支之后、
+        # OSError 归并分支之前：二者都不是 httpx/litellm 异常类型，既有优先级不变。
+        if isinstance(e, FileNotFoundError):
+            return {"code": "file_not_found", "message_key": "common_err_file_not_found", "should_retry": False}
+        if isinstance(e, PermissionError):
+            return {"code": "permission", "message_key": "common_err_permission", "should_retry": False}
         if isinstance(e, (ConnectionError, OSError)):
             return {"code": "network", "message_key": "llm_err_network", "should_retry": True}
 
@@ -597,6 +606,8 @@ def log_classified(
     msg 的前两个 ``%s`` 由本函数自动填充 ``error_info["code"]`` 与
     ``DataSanitizer.sanitize_error(exc)``，其余格式参数经 ``*args`` 透传，
     日志级别按严重度选择（system→critical / recoverable→warning / 其他→error）。
+    **业务参数必须排在两个自动填充的 ``%s`` 之后**（如 ``"step failed (%s: %s); step=%s"``）：
+    占位符与实参错位不会抛错，只会把 code/异常渲染进业务语序，导致日志语义失真（D01-12）。
 
     示例（原 8 行 → 1 行）：
         error_info = log_classified(
