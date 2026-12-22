@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "baseline_commit": "7b6c48e3d92f5e27b2249f1cdd3901814b001961",
-  "source_tree_sha": "277215b4b3fccb63425bb293ee6c9e88bab726e374fe81c148d9e7d5f3a984d4",
-  "updated_at": "2026-12-21T05:23:27Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50733628444",
+  "baseline_commit": "71630adc5a3687fb9587726469188aa95f10d2d0",
+  "source_tree_sha": "a155f8c7fc3be1de25bd2c389f405988adc57f785bdd7077f9e17229a59fadd3",
+  "updated_at": "2026-12-21T15:46:43Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50836592194",
   "noise_margin_bp": 20,
   "step_bp": 50,
   "floors": {},
@@ -69,8 +69,8 @@
       "missing": 224
     },
     "services/agent_service/attachments.py": {
-      "bp": 8000,
-      "missing": 96
+      "bp": 8050,
+      "missing": 93
     },
     "services/agent_service/mcp_fastmcp.py": {
       "bp": 8350,
