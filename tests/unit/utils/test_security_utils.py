@@ -1,4 +1,5 @@
 import base64
+import logging
 import os
 import stat
 import threading
@@ -528,9 +529,10 @@ class TestHasLegacyKeyFiles:
 class TestPurgeLegacyKeyFiles:
     """F3（检视 06）：legacy 明文密钥文件删除（效果断言）。
 
-    所有测试把 KEY_FILE / KEY_FILE_BAK / 模块级 _LEGACY_MARKER 重定向到
-    tmp_path 合成目录，绝不允许落到真实用户数据目录；_key 缓存用 monkeypatch
-    注入非空哨兵并在用例结束后自动恢复（R7）。
+    所有测试把 KEY_FILE / KEY_FILE_BAK / 模块级 _LEGACY_MARKER / USER_DATA_ROOT
+    重定向到 tmp_path 合成目录，绝不允许落到真实用户数据目录（D01-06 起 purge
+    会写 ``.secret.migrated`` 标记，若 USER_DATA_ROOT 未重定向会污染真实目录）；
+    _key 缓存用 monkeypatch 注入非空哨兵并在用例结束后自动恢复（R7）。
     """
 
     def setup_method(self):
@@ -549,6 +551,7 @@ class TestPurgeLegacyKeyFiles:
         monkeypatch.setattr(SecurityManager, "KEY_FILE", str(paths["key"]))
         monkeypatch.setattr(SecurityManager, "KEY_FILE_BAK", str(paths["bak"]))
         monkeypatch.setattr("utils.security_utils._LEGACY_MARKER", str(paths["marker"]))
+        monkeypatch.setattr("utils.security_utils.USER_DATA_ROOT", str(tmp_path))
         return paths
 
     def test_purge_removes_all_files_and_clears_cache(self, tmp_path, monkeypatch):
@@ -641,6 +644,37 @@ class TestPurgeLegacyKeyFiles:
         assert not paths["bak"].exists()
         assert not paths["marker"].exists()
         assert SecurityManager._key is None
+
+    def test_purge_writes_migration_done_marker(self, tmp_path, monkeypatch):
+        """D01-06：清理成功后写迁移标记，阻断下次导入从 APP_ROOT 复活明文密钥。"""
+        self._redirect_legacy_paths(monkeypatch, tmp_path, key=True, bak=True)
+        monkeypatch.setattr(SecurityManager, "_key", b"synthetic-in-memory-key")
+
+        assert SecurityManager.purge_legacy_key_files() is True
+        assert (tmp_path / ".secret.migrated").exists()
+
+    def test_purge_aborts_without_deleting_when_marker_write_fails(self, tmp_path, monkeypatch):
+        """D01-06 fail-closed：标记写失败即放弃删除，明文密钥保留（避免复活窗口）。"""
+        paths = self._redirect_legacy_paths(monkeypatch, tmp_path, key=True, bak=True)
+        monkeypatch.setattr(SecurityManager, "_key", b"synthetic-in-memory-key")
+
+        def _failing_write(_target, _data):
+            raise OSError("synthetic marker write failure")
+
+        monkeypatch.setattr("utils.security_utils._write_restricted_atomic", _failing_write)
+
+        assert SecurityManager.purge_legacy_key_files() is False
+        assert paths["key"].exists()
+        assert paths["bak"].exists()
+        assert SecurityManager._key == b"synthetic-in-memory-key"
+
+    def test_purge_noop_does_not_write_migration_marker(self, tmp_path, monkeypatch):
+        """无 legacy 文件可清理 → 不写迁移标记（标记语义只表达「已处理旧位置迁移」）。"""
+        self._redirect_legacy_paths(monkeypatch, tmp_path)
+        monkeypatch.setattr(SecurityManager, "_key", b"synthetic-in-memory-key")
+
+        assert SecurityManager.purge_legacy_key_files() is False
+        assert not (tmp_path / ".secret.migrated").exists()
 
     def test_purge_blocks_concurrent_key_recovery(self, tmp_path, monkeypatch):
         """D01-08：purge 全程持 _key_lock，删除期间并发 get_key 不得从备份复活明文密钥。"""
@@ -1332,29 +1366,34 @@ class TestKeyFilePathFromConfig:
         assert _LEGACY_MARKER.startswith(USER_DATA_ROOT)
 
 
+def _redirect_migration_paths(monkeypatch, tmp_path, *, legacy=False):
+    """把 security_utils 的密钥相关路径常量重导向 tmp_path（迁移用例共用）。"""
+    import utils.security_utils as sec
+
+    legacy_root = tmp_path / "legacy" if legacy else tmp_path
+    new_root = tmp_path / "new"
+    if legacy:
+        legacy_root.mkdir(exist_ok=True)
+    new_root.mkdir(exist_ok=True)
+
+    monkeypatch.setattr(sec, "USER_DATA_ROOT", str(new_root))
+    monkeypatch.setattr(sec, "_MACHINE_SALT_FILE", str(new_root / ".secret.salt"))
+    monkeypatch.setattr(sec, "_LEGACY_MARKER", str(new_root / ".secret.legacy"))
+    monkeypatch.setattr(sec, "_KEY_FILE", str(new_root / ".secret.key"))
+    monkeypatch.setattr(sec, "_KEY_FILE_BAK", str(new_root / ".secret.key.bak"))
+    monkeypatch.setattr(sec, "_MACHINE_SALT_FILE_LEGACY", str(legacy_root / ".secret.salt"))
+    monkeypatch.setattr(sec, "_LEGACY_MARKER_LEGACY", str(legacy_root / ".secret.legacy"))
+    monkeypatch.setattr(sec, "_KEY_FILE_LEGACY", str(legacy_root / ".secret.key"))
+    monkeypatch.setattr(sec, "_KEY_FILE_BAK_LEGACY", str(legacy_root / ".secret.key.bak"))
+    return sec
+
+
 class TestMigrateLegacyKeyLocation:
     """D8-4：密钥文件从 APP_ROOT 一次性迁移到 USER_DATA_ROOT 的行为"""
 
     def _patch_paths(self, monkeypatch, tmp_path, *, legacy=False):
         """把 security_utils 的密钥相关路径常量重导向 tmp_path。"""
-        import utils.security_utils as sec
-
-        legacy_root = tmp_path / "legacy" if legacy else tmp_path
-        new_root = tmp_path / "new"
-        if legacy:
-            legacy_root.mkdir(exist_ok=True)
-        new_root.mkdir(exist_ok=True)
-
-        monkeypatch.setattr(sec, "USER_DATA_ROOT", str(new_root))
-        monkeypatch.setattr(sec, "_MACHINE_SALT_FILE", str(new_root / ".secret.salt"))
-        monkeypatch.setattr(sec, "_LEGACY_MARKER", str(new_root / ".secret.legacy"))
-        monkeypatch.setattr(sec, "_KEY_FILE", str(new_root / ".secret.key"))
-        monkeypatch.setattr(sec, "_KEY_FILE_BAK", str(new_root / ".secret.key.bak"))
-        monkeypatch.setattr(sec, "_MACHINE_SALT_FILE_LEGACY", str(legacy_root / ".secret.salt"))
-        monkeypatch.setattr(sec, "_LEGACY_MARKER_LEGACY", str(legacy_root / ".secret.legacy"))
-        monkeypatch.setattr(sec, "_KEY_FILE_LEGACY", str(legacy_root / ".secret.key"))
-        monkeypatch.setattr(sec, "_KEY_FILE_BAK_LEGACY", str(legacy_root / ".secret.key.bak"))
-        return sec
+        return _redirect_migration_paths(monkeypatch, tmp_path, legacy=legacy)
 
     def test_noop_when_new_salt_exists(self, monkeypatch, tmp_path):
         sec = self._patch_paths(monkeypatch, tmp_path)
@@ -1386,3 +1425,108 @@ class TestMigrateLegacyKeyLocation:
 
         assert sec._migrate_legacy_key_location() is False
         assert new_key.read_bytes() == b"new-key"  # 未被旧文件覆盖
+
+    def test_writes_migration_marker_after_successful_copy(self, monkeypatch, tmp_path):
+        """D01-06：迁移成功后写 ``.secret.migrated`` 标记。"""
+        sec = self._patch_paths(monkeypatch, tmp_path, legacy=True)
+        (tmp_path / "legacy" / ".secret.key").write_bytes(b"legacy-key-bytes")
+
+        assert sec._migrate_legacy_key_location() is True
+        assert (tmp_path / "new" / ".secret.key").exists()
+        assert (tmp_path / "new" / ".secret.migrated").exists()
+
+    def test_skips_migration_when_marker_present(self, monkeypatch, tmp_path):
+        """标记存在 → 即使旧位置仍有源文件也不复制（幂等、不复活）。"""
+        sec = self._patch_paths(monkeypatch, tmp_path, legacy=True)
+        (tmp_path / "legacy" / ".secret.key").write_bytes(b"legacy-key-bytes")
+        (tmp_path / "new" / ".secret.migrated").write_bytes(b"migrated\n")
+
+        assert sec._migrate_legacy_key_location() is False
+        assert not (tmp_path / "new" / ".secret.key").exists()
+
+    def test_purge_then_remigrate_does_not_resurrect_key(self, monkeypatch, tmp_path):
+        """D01-06 回归：迁移 → purge 清理 → 再次迁移不得从 APP_ROOT 复活明文密钥。"""
+        import utils.security_utils as sec
+
+        self._patch_paths(monkeypatch, tmp_path, legacy=True)
+        new_root = tmp_path / "new"
+        encoded_key = base64.b64encode(b"k" * 32)
+        (tmp_path / "legacy" / ".secret.key").write_bytes(encoded_key)
+        (tmp_path / "legacy" / ".secret.key.bak").write_bytes(encoded_key)
+
+        assert sec._migrate_legacy_key_location() is True
+        new_key = new_root / ".secret.key"
+        assert new_key.read_bytes() == encoded_key
+
+        with (
+            patch.object(SecurityManager, "KEY_FILE", str(new_key)),
+            patch.object(SecurityManager, "KEY_FILE_BAK", str(new_root / ".secret.key.bak")),
+        ):
+            monkeypatch.setattr(SecurityManager, "_key", b"synthetic-in-memory-key")
+            assert SecurityManager.purge_legacy_key_files() is True
+            assert not new_key.exists()
+            assert SecurityManager._key is None
+
+            # 模拟下次启动时的模块级迁移调用
+            assert sec._migrate_legacy_key_location() is False
+            assert not new_key.exists()
+
+    def test_partial_copy_failure_skips_marker_and_retries(self, monkeypatch, tmp_path):
+        """部分复制失败 → 不写标记（保持可重试），下次迁移补齐文件后再写标记。"""
+        sec = _redirect_migration_paths(monkeypatch, tmp_path, legacy=True)
+        (tmp_path / "legacy" / ".secret.key").write_bytes(b"legacy-key-bytes")
+        (tmp_path / "legacy" / ".secret.salt").write_bytes(b"s" * 32)
+
+        real_write = sec._write_restricted_atomic
+        failing_target = str(tmp_path / "new" / ".secret.salt")
+
+        def _fail_salt(target, data):
+            if target == failing_target:
+                raise OSError("synthetic salt write failure")
+            real_write(target, data)
+
+        monkeypatch.setattr(sec, "_write_restricted_atomic", _fail_salt)
+        assert sec._migrate_legacy_key_location() is True
+        assert not (tmp_path / "new" / ".secret.migrated").exists()
+
+        monkeypatch.setattr(sec, "_write_restricted_atomic", real_write)
+        assert sec._migrate_legacy_key_location() is True
+        assert (tmp_path / "new" / ".secret.salt").read_bytes() == b"s" * 32
+        assert (tmp_path / "new" / ".secret.migrated").exists()
+
+    @pytest.mark.skipif(os.name == "nt", reason="POSIX 权限语义在 Windows 上不适用")
+    def test_migrated_key_is_owner_only(self, monkeypatch, tmp_path):
+        """D01-06：迁移复制改用受限原子写（POSIX 下 0o600，非 shutil.copy2）。"""
+        sec = self._patch_paths(monkeypatch, tmp_path, legacy=True)
+        (tmp_path / "legacy" / ".secret.key").write_bytes(b"legacy-key-bytes")
+        with patch("utils.security_utils._hide_file_windows"):
+            assert sec._migrate_legacy_key_location() is True
+        assert stat.S_IMODE((tmp_path / "new" / ".secret.key").stat().st_mode) == 0o600
+        assert list((tmp_path / "new").glob(".sec_*.tmp")) == []
+
+
+class TestMigrateLegacyKeyLocationLogging:
+    """D01-06：迁移失败日志必须是 2 个 ``%s``（``log_classified`` 自动填前两个），
+    否则格式化失败致记录丢失；且不得输出明文路径（R9）。"""
+
+    def test_copy_failure_log_is_formattable_and_path_free(self, monkeypatch, tmp_path, caplog):
+        import utils.security_utils as sec
+
+        _redirect_migration_paths(monkeypatch, tmp_path, legacy=True)
+        src = tmp_path / "legacy" / ".secret.key"
+        src.write_bytes(b"legacy-key-bytes")
+
+        def _failing_write(_target, _data):
+            raise OSError("synthetic write failure")
+
+        monkeypatch.setattr(sec, "_write_restricted_atomic", _failing_write)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="utils.security_utils"):
+            assert sec._migrate_legacy_key_location() is False
+
+        records = [r for r in caplog.records if r.name == "utils.security_utils"]
+        assert len(records) == 1
+        # 旧模板 3 个 %s + 2 个自动实参 → 此处抛 TypeError（记录无法格式化）
+        message = records[0].getMessage()
+        assert str(src) not in message
+        assert str(tmp_path / "new") not in message
