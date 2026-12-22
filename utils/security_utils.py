@@ -38,14 +38,45 @@ class CredentialWriteLockTimeoutError(RuntimeError):
     """跨进程凭据写锁等待超时（可重试；调用方应保持现状，不得跳过锁继续写/删）。"""
 
 
+def _migration_done_marker_path() -> str:
+    """旧位置密钥迁移完成标记的路径（D01-06）。
+
+    每次调用动态拼接、不在模块期固化为常量：``USER_DATA_ROOT`` 可被单元测试
+    monkeypatch 重定向（R7），固化常量会绕过该重定向，使标记落到真实用户数据目录。
+    """
+    return os.path.join(USER_DATA_ROOT, ".secret.migrated")
+
+
+def _write_migration_done_marker() -> bool:
+    """写入迁移完成标记（受限原子写）；失败返回 False 且不抛出，由调用方决定 fail-closed 行为。"""
+    try:
+        _write_restricted_atomic(_migration_done_marker_path(), b"migrated\n")
+    except OSError as e:
+        log_classified(
+            logger,
+            e,
+            "general",
+            "Failed to write legacy key migration marker (%s): %s",
+            exc_info=True,
+        )
+        return False
+    return True
+
+
 def _migrate_legacy_key_location() -> bool:
     """把 APP_ROOT 下的旧密钥/盐/标记文件迁移到 USER_DATA_ROOT。
 
     仅当目标缺失且源存在时复制一次，迁移后**保留源文件**（不删除），避免降级
     安装（回退到旧版本）时用户凭证不可解密。返回 True 表示实际发生了复制。
 
-    惰性在 ``get_key`` 首次进入前触发，确保不晚于任何密钥读写。
+    D01-06：迁移完成（或 :meth:`SecurityManager.purge_legacy_key_files` 清理明文
+    密钥）后写入 ``.secret.migrated`` 标记，标记存在即直接跳过。否则每次导入都会
+    从 APP_ROOT 复活已被清理的 ``.secret.key``，使「keyring 故障时 fail-closed」
+    的保证失效。复制经 :func:`_write_restricted_atomic` 落盘（仅属主可读），
+    不使用 ``shutil.copy2``（默认 umask 权限窗口）。
     """
+    if os.path.exists(_migration_done_marker_path()):
+        return False
     if os.path.exists(_MACHINE_SALT_FILE) and os.path.exists(USER_DATA_ROOT):
         return False
     pairs = (
@@ -59,25 +90,27 @@ def _migrate_legacy_key_location() -> bool:
         return False
     os.makedirs(USER_DATA_ROOT, exist_ok=True)
     copied = False
+    failed = False
     for src, dst in pairs:
         if os.path.exists(src) and not os.path.exists(dst):
             try:
-                shutil.copy2(src, dst)
+                with open(src, "rb") as f:
+                    payload = f.read()
+                _write_restricted_atomic(dst, payload)
                 copied = True
             except OSError as e:
+                failed = True
                 log_classified(
                     logger,
                     e,
                     "general",
-                    "Failed to migrate legacy secret file (%s -> %s): %s",
+                    "Failed to migrate legacy secret file (%s): %s",
                     exc_info=True,
                 )
+    # 任一文件复制失败时不写标记，保证下次导入可重试补齐（否则会永久停留在半迁移状态）。
+    if copied and not failed:
+        _write_migration_done_marker()
     return copied
-
-
-# D8-4：升级已有用户时将旧安装目录/源码目录下的密钥文件一次性复制到用户数据目录。
-# 在模块导入期即触发（早于任何 get_key / 密钥读写），幂等且无资源时自动跳过。
-_migrate_legacy_key_location()
 
 
 def _get_machine_fingerprint():
@@ -162,6 +195,13 @@ def _write_restricted_atomic(target: str, data: bytes) -> None:
             os.remove(tmp_path)
         raise
     _hide_file_windows(target)
+
+
+# D8-4：升级已有用户时将旧安装目录/源码目录下的密钥文件一次性复制到用户数据目录。
+# 在模块导入期即触发（早于任何 get_key / 密钥读写），幂等且无迁移源时自动跳过。
+# D01-06：必须置于 _write_restricted_atomic 定义之后——迁移复制已改用该受限原子写，
+# 若仍在原位置（其定义之前）调用，旧位置存在密钥文件时导入期会因名字未定义抛 NameError。
+_migrate_legacy_key_location()
 
 
 class DecryptionError(Exception):
@@ -371,15 +411,23 @@ class SecurityManager:
         或解密能力已迁移到 keyring / 环境变量。否则删除会导致既有加密值不可解密
         （数据丢失）。满足前置条件时才调用；本方法不做数据残留判定，只负责删除。
 
+        D01-06：删除前先写 ``.secret.migrated`` 标记，使下次导入
+        :func:`_migrate_legacy_key_location` 不再从 APP_ROOT 复活刚被清理的明文
+        密钥。标记写入失败即放弃删除（fail-closed）：留下「密钥仍在磁盘」的一致
+        状态，而不是「密钥已删但下次启动会复活」的破口。
+
         Returns:
             True 若有任一 legacy 密钥文件被删除，否则 False。
         """
         removed = False
+        targets = (cls.KEY_FILE_BAK, cls.KEY_FILE, _LEGACY_MARKER)
         # D01-08：与 get_key/_get_key_inner 共用同一把进程内锁，避免删除期间
         # 并发 get_key 从残留备份「复活」明文密钥文件。先删备份再删主文件，
         # 保证中途失败/崩溃时不会留下「主文件已删、备份仍在」可被恢复的状态。
         with cls._key_lock:
-            for path in (cls.KEY_FILE_BAK, cls.KEY_FILE, _LEGACY_MARKER):
+            if any(os.path.exists(path) for path in targets) and not _write_migration_done_marker():
+                return False
+            for path in targets:
                 if os.path.exists(path):
                     try:
                         os.remove(path)
