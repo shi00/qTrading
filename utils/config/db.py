@@ -305,6 +305,10 @@ def get_db_url():
     1. ``DATABASE_URL`` environment variable。
     2. Rebuild from stored components via ``DatabaseConfigService.build_url()``。
     3. Fall back to ``config.DB_URL`` for pre-onboarding scenarios。
+
+    ``DATABASE_URL`` 命中的口令注册进 :class:`DataSanitizer`（R9），使诊断包/异常
+    消息中该口令的明文形态可被精确替换；其余分支（embedded / 组件重建）的口令
+    已在各自解析入口注册。
     """
     override = cfg.ConfigHandler._db_url_override.get()
     if override is not None:
@@ -316,6 +320,7 @@ def get_db_url():
 
     env_url = os.environ.get("DATABASE_URL")
     if env_url:
+        _register_url_password(env_url)
         return env_url
 
     host = cfg.ConfigHandler.get_typed("db_host", str, "")

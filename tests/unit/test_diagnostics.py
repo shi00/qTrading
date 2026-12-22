@@ -534,15 +534,44 @@ async def test_diagnostics_export_env_masks_personal_keys_and_paths(tmp_path, mo
                 assert env["APPDATA"] == "***"
                 # ② 其余键值路径脱敏为 <PATH>
                 assert env["VIRTUAL_ENV"] == "<PATH>"
-                # ④ URL 内嵌凭证脱敏（R9）：sanitize_dict 的 PII 邮箱规则先于
-                #    sanitize_error 的 URL_CREDENTIALS 生效，"pass@host" 整段被
-                #    视为邮箱替换为 ***，故 host 段一并消失（与 PII 全局口径一致）
-                assert env["HTTP_PROXY"] == "http://diaguser:***:8080"
+                # ④ URL 内嵌凭证脱敏（R9）：URL 凭证规则先于 PII 邮箱规则（D01-01），
+                #    密码整体遮蔽为 ***，host:port 保留；顺序反转时 PII 邮箱规则先吃掉
+                #    `pass@host` 的 `@`，URL 凭证规则失配，密码前缀会明文入包
+                assert env["HTTP_PROXY"] == "http://diaguser:***@proxy.corp:8080"
                 # ③ 全包 json 不泄露假用户名与假用户目录
                 raw = zf.read("diagnostics_summary.json").decode("utf-8")
                 assert fake_user not in raw
                 assert fake_profile not in raw
                 assert fake_proxy_pass not in raw
+        finally:
+            if os.path.exists(zip_path):
+                os.remove(zip_path)
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_export_masks_special_char_proxy_password(tmp_path, monkeypatch):
+    """D01-01（R9）：代理 URL 密码含特殊字符时不得在诊断包明文泄露。
+
+    缺陷机制：env 导出先经 sanitize_dict 的 `_apply_text_rules`，若 PII 邮箱规则
+    先于 URL 凭证规则执行，`Secret!123@proxy.corp.com` 会被当成邮箱整体替换并吃掉
+    `@`，后续 URL 凭证正则失配，密码前缀（如 `Secret!`）明文入包。
+    """
+    fake_proxy_pass = "Diag!Proxy$Pass9"
+    monkeypatch.setenv("HTTP_PROXY", f"http://diaguser:{fake_proxy_pass}@proxy.corp:8080")
+
+    _make_log_files(tmp_path)
+    with _patch_diagnostics_env(tmp_path):
+        zip_path = await SystemDiagnosticsCollector.export()
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                summary = json.loads(zf.read("diagnostics_summary.json").decode("utf-8"))
+                env = summary["system"]["env_variables"]
+                assert env["HTTP_PROXY"] == "http://diaguser:***@proxy.corp:8080"
+                raw = zf.read("diagnostics_summary.json").decode("utf-8")
+                assert fake_proxy_pass not in raw
+                # 密码前缀（`!`/`$` 截断后的残留片段）同样不得出现
+                assert "Diag!" not in raw
+                assert "Proxy$Pass9" not in raw
         finally:
             if os.path.exists(zip_path):
                 os.remove(zip_path)

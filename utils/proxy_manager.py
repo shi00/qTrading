@@ -154,8 +154,12 @@ class ProxyManager:
 
         认证代理 URL（http://user:pass@host:port）内含密码。仅靠 sanitize_error 的
         URL-credentials 正则不足：sanitize_dict/sanitize_args 对非敏感 key（如 proxy）
-        下的 URL 不会正则去码。此处把完整 URL、userinfo 及其百分号解码后的密码片段
-        注册进 `_known_secrets`，使日志脱敏走精确替换兜底（R9）。
+        下的 URL 不会正则去码。此处把完整 URL、userinfo、原始口令片段及其百分号
+        解码后的片段注册进 `_known_secrets`，使日志脱敏走精确替换兜底（R9）。
+
+        口令片段一律以 ``sensitive_slot=True`` 注册：< 8 位的短口令在全局精确替换
+        中易误伤，改由受管密码槽位的词边界遮蔽承接；不带该标记时短口令会被整体
+        丢弃，第三方库回显解码后口令时即明文外泄。
         """
         if not proxy_url:
             return
@@ -168,10 +172,12 @@ class ProxyManager:
         userinfo = match.group(1)
         DataSanitizer.register_secret(proxy_url)
         DataSanitizer.register_secret(userinfo)
-        # 百分号编码的密码在异常/第三方库消息中可能以解码形式回显，补注册解码片段（R9）。
+        # 百分号编码的密码在异常/第三方库消息中可能以原始形态或解码形态回显，
+        # 两种形态都要注册（R9）。
         if ":" in userinfo:
             _, _, password = userinfo.partition(":")
-            DataSanitizer.register_secret(unquote(password))
+            DataSanitizer.register_secret(password, sensitive_slot=True)
+            DataSanitizer.register_secret(unquote(password), sensitive_slot=True)
 
     @staticmethod
     def _resolve_proxy_env() -> tuple[str, str]:
