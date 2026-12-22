@@ -1964,6 +1964,28 @@ class TestSafeShutdownSchedulerGenericError:
         assert any("[Scheduler] Error during shutdown" in r.message for r in caplog.records)
 
 
+class TestSafeShutdownSchedulerLogOrdering:
+    """D01-12：log_classified 前两个 %s 固定为 (code, sanitized_exc)，业务参数（context）须置后渲染。"""
+
+    @pytest.mark.asyncio
+    async def test_error_renders_context_after_code_and_error(self, caplog):
+        import logging
+
+        scheduler = MagicMock()
+        scheduler.running = True
+        scheduler.shutdown.side_effect = ValueError("shutdown worker crashed")
+
+        with caplog.at_level(logging.ERROR, logger="utils.scheduler_service"):
+            SchedulerService._safe_shutdown_scheduler(scheduler, context="reset")
+
+        rendered = [
+            r.getMessage() for r in caplog.records if r.name == "utils.scheduler_service" and r.levelno == logging.ERROR
+        ]
+        assert len(rendered) == 1
+        assert rendered[0].endswith("context=reset")
+        assert "(unknown: shutdown worker crashed)" in rendered[0]
+
+
 class TestCatchUpMissedUpdates:
     """D6-1: 补偿机制 — 检查遗漏交易日并提交补偿任务。"""
 
@@ -2734,6 +2756,71 @@ class TestCatchupLogic:
             assert "failed_days=['20240611']" in exc_info.value.reason
             # 两天都尝试同步（首日失败后继续次日）
             assert mock_dp_instance.sync_daily_market_snapshot.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_day_failure_log_renders_date_after_code_and_error(self, caplog):
+        """D01-12：log_classified 前两个 %s 固定为 (code, sanitized_exc)，失败日期须置后渲染。"""
+        import logging
+
+        svc = _make_svc()
+
+        async def _sync(trade_date=None, sync_result=None):
+            raise ValueError("sync day1 failed")
+
+        mock_dp_instance = MagicMock()
+        mock_dp_instance.sync_daily_market_snapshot = AsyncMock(side_effect=_sync)
+        mock_tm_instance = MagicMock()
+        mock_tm_instance.update_progress.return_value = True
+        with (
+            patch("data.data_processor.DataProcessor", return_value=mock_dp_instance),
+            patch("services.task_manager.TaskManager", return_value=mock_tm_instance),
+            patch("data.sync.base.SyncResult", return_value=SyncResult()),
+            patch("utils.scheduler_service.logger.warning"),
+            caplog.at_level(logging.ERROR, logger="utils.scheduler_service"),
+        ):
+            with pytest.raises(TaskIncompleteError) as exc_info:
+                await svc._catchup_logic("task1", [date(2024, 6, 11)])
+            assert exc_info.value.description.key == "sched_catchup_partial"
+            assert "failed_days=['20240611']" in (exc_info.value.reason or "")
+
+        rendered = [r.getMessage() for r in caplog.records if "Catch-up failed" in r.getMessage()]
+        assert len(rendered) == 1
+        assert rendered[0].endswith("date=20240611")
+        assert "(unknown: sync day1 failed)" in rendered[0]
+
+    @pytest.mark.asyncio
+    async def test_cancel_watermark_failure_log_renders_watermark_after_code(self, caplog):
+        """D01-12：取消路径水位落盘失败的日志同样须把 watermark 排在 (code, sanitized_exc) 之后。"""
+        import logging
+
+        svc = _make_svc()
+        calls = {"n": 0}
+
+        async def _sync(trade_date=None, sync_result=None):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise asyncio.CancelledError("simulated cancel on day 2")
+
+        mock_dp_instance = MagicMock()
+        mock_dp_instance.sync_daily_market_snapshot = AsyncMock(side_effect=_sync)
+        mock_tm_instance = MagicMock()
+        mock_tm_instance.update_progress.return_value = True
+        with (
+            patch("data.data_processor.DataProcessor", return_value=mock_dp_instance),
+            patch("services.task_manager.TaskManager", return_value=mock_tm_instance),
+            patch("data.sync.base.SyncResult", return_value=SyncResult()),
+            patch("utils.scheduler_service.logger.warning"),
+            caplog.at_level(logging.ERROR, logger="utils.scheduler_service"),
+        ):
+            svc._mark_daily_update_done_db = AsyncMock(side_effect=RuntimeError("db down"))
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await svc._catchup_logic("task1", [date(2024, 6, 12), date(2024, 6, 13)])
+            assert "simulated cancel on day 2" in str(exc_info.value)
+
+        rendered = [r.getMessage() for r in caplog.records if "Failed to persist catch-up watermark" in r.getMessage()]
+        assert len(rendered) == 1
+        assert rendered[0].endswith("watermark=20240612")
+        assert "(unknown: db down)" in rendered[0]
 
     @pytest.mark.asyncio
     async def test_mid_batch_exception_does_not_advance_to_last_day(self):
