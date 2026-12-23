@@ -940,8 +940,12 @@ class TestAuthorizeEgressRequirement:
             )
 
     @pytest.mark.asyncio
-    async def test_egress_scope_version_mismatch_rejected(self, service):
-        """P11 对齐：范围版本不匹配的 grant 不授权（空参数 / 错范围被拒语义保持）。"""
+    async def test_egress_scope_version_mismatch_rejected(self, service, isolated_config):
+        """P11 对齐：范围版本不匹配的 grant 不授权（空参数 / 错范围被拒语义保持）。
+
+        D06-02 后现行世代一致性先于 grant 匹配判定，本用例固定为「请求世代 =
+        磁盘现行世代，但 grant 属旧世代」形态，验证旧世代 grant 不被续用。
+        """
         mm = _load_mm()
         expected = mm["config_revision"]
         mm["connections"] = [_base_connection(CONN_A, "https://api.deepseek.com")]
@@ -954,6 +958,11 @@ class TestAuthorizeEgressRequirement:
             expected_revision=_load_mm()["config_revision"],
             operation_id="op-f01-11",
         )
+        # 范围世代轮转：磁盘升到 2，旧世代 grant 保留（未逐条写 revoked_at）
+        raw = _read_raw(isolated_config)
+        raw["model_management"]["security_state"]["scope_version"] = 2
+        _write_raw(isolated_config, raw)
+        cfg_mod.ConfigHandler._clear_cache()
 
         with pytest.raises(PermissionError, match="无匹配外发授权"):
             await service.authorize_attempt(
@@ -963,6 +972,39 @@ class TestAuthorizeEgressRequirement:
                 scope_version=2,
                 credential_version=None,
                 attempt_id="att-f01-12",
+            )
+
+    @pytest.mark.asyncio
+    async def test_stale_snapshot_scope_version_rejected_by_disk_current(self, service, isolated_config):
+        """D06-02：磁盘范围世代升版后，旧快照（scope_version=1）不得续用未撤销的旧世代 grant。"""
+        mm = _load_mm()
+        mm["connections"] = [_base_connection(CONN_A, "https://api.deepseek.com")]
+        await service.save_draft(mm, mm["config_revision"], "op-d0602-0")
+        outcome = await service.grant_egress(
+            connection_id=CONN_A,
+            target_fingerprint="https://api.deepseek.com:443",
+            purpose="stock_analysis",
+            scope_version=1,
+            expected_revision=_load_mm()["config_revision"],
+            operation_id="op-d0602-1",
+        )
+        assert outcome.status == "committed"
+        assert _load_mm()["security_state"]["grants"][0]["revoked_at"] is None
+
+        # 范围世代轮转：磁盘 scope_version 升到 2，历史 grant 未逐条撤销
+        raw = _read_raw(isolated_config)
+        raw["model_management"]["security_state"]["scope_version"] = 2
+        _write_raw(isolated_config, raw)
+        cfg_mod.ConfigHandler._clear_cache()
+
+        with pytest.raises(PermissionError, match="外发授权范围版本已过期"):
+            await service.authorize_attempt(
+                connection_id=CONN_A,
+                target_fingerprint="https://api.deepseek.com:443",
+                purpose="stock_analysis",
+                scope_version=1,
+                credential_version=None,
+                attempt_id="att-d0602-2",
             )
 
     @pytest.mark.asyncio
@@ -2518,6 +2560,46 @@ class TestR04AuthorizeDataAttempt:
         receipt = await svc.authorize_data_attempt(request)
         assert receipt.outcome is DataAttemptOutcome.DENY
         assert receipt.reason == "connection_denied"
+
+    @pytest.mark.asyncio
+    async def test_stale_scope_version_denies_egress_data_attempt(self, isolated_config):
+        """D06-02：外发资料核权走同一校验——磁盘升版后旧快照请求 deny（零 claim）。
+
+        历史 grant 保持未撤销，唯一拦截点是磁盘现行 scope_version 比对。
+        """
+        cfg_mod.ConfigHandler.ensure_defaults()
+        mm = _load_mm()
+        conn = _base_connection(_R4_CONN, "https://api.example.com")
+        conn["connection_revision"] = 2
+        mm["connections"] = [conn]
+        _write_raw(isolated_config, {"model_management": mm})
+        fake = _FakeAgentDao()
+        svc = ModelConfigurationService(agent_dao=fake)
+        target = "https://api.example.com:443"
+        outcome = await svc.grant_egress(
+            connection_id=_R4_CONN,
+            target_fingerprint=target,
+            purpose="agent_research",
+            scope_version=1,
+            expected_revision=_load_mm()["config_revision"],
+            operation_id="op-d0602-3",
+        )
+        assert outcome.status == "committed"
+        assert _load_mm()["security_state"]["grants"][0]["revoked_at"] is None
+        fake.bindings[(_R4_USER_SCOPE, _R4_CONSENT_ID)] = decode_data_consent_binding(
+            _r4_payload_with_target(target, requires_egress_grant=True), "$"
+        )
+
+        # 范围世代轮转：磁盘 scope_version 升到 2，旧世代 grant 保留未撤销
+        raw = _read_raw(isolated_config)
+        raw["model_management"]["security_state"]["scope_version"] = 2
+        _write_raw(isolated_config, raw)
+        cfg_mod.ConfigHandler._clear_cache()
+
+        receipt = await svc.authorize_data_attempt(dc_replace(_r4_authorization(), target_fingerprint=target))
+        assert receipt.outcome is DataAttemptOutcome.DENY
+        assert receipt.reason == "connection_denied"
+        assert fake.claims == []
 
     @pytest.mark.asyncio
     async def test_binding_state_revoked_denies(self, r4_service):
