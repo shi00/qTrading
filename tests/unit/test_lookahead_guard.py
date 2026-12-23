@@ -11,18 +11,24 @@ pytestmark = pytest.mark.unit
 class TestLookaheadGuard:
     def test_backtest_invalid_trade_date_raises(self):
         with pytest.raises(ValueError, match="Cannot parse trade_date for backtest"):
-            AIStrategyMixin.resolve_end_date("not_a_date", is_backtest=True)
+            AIStrategyMixin.resolve_end_date("not_a_date", is_historical=True)
 
     def test_non_backtest_invalid_trade_date_falls_through(self):
-        result = AIStrategyMixin.resolve_end_date("not_a_date", is_backtest=False)
+        result = AIStrategyMixin.resolve_end_date("not_a_date", is_historical=False)
         assert result == get_now().date()
 
     def test_valid_trade_date_overrides_current_date(self):
-        result = AIStrategyMixin.resolve_end_date("20240118", is_backtest=True)
+        result = AIStrategyMixin.resolve_end_date("20240118", is_historical=True)
         assert result == datetime.date(2024, 1, 18)
 
-    def test_backtest_no_trade_date_uses_current(self):
-        result = AIStrategyMixin.resolve_end_date(None, is_backtest=True)
+    def test_backtest_no_trade_date_raises(self):
+        """D04-01 / R24：历史时点缺 trade_date 必须 fail-closed，禁止回退今日取数。"""
+        with pytest.raises(ValueError, match="Cannot resolve end_date for historical context"):
+            AIStrategyMixin.resolve_end_date(None, is_historical=True)
+
+    def test_live_no_trade_date_uses_current(self):
+        """实盘（非历史）缺 trade_date 的既有行为保持不变。"""
+        result = AIStrategyMixin.resolve_end_date(None, is_historical=False)
         assert result == get_now().date()
 
 

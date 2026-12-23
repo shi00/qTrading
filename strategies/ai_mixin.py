@@ -411,20 +411,33 @@ class AIStrategyMixin:
         return to_yyyymmdd_str(value)
 
     @staticmethod
-    def resolve_end_date(ctx_td, is_backtest):
+    def resolve_end_date(ctx_td, is_historical):
+        """解析 AI 取数的 end_date（R24 时点正确性）。
+
+        历史时点（回测或显式历史 as-of）缺失 / 无法解析 trade_date 时抛 ``ValueError``
+        （fail-closed）——回退今日即用晚于决策日的数据决策，属前视偏差。仅实盘（非历史）
+        允许以当前日期为 end_date。
+        """
         import datetime as _dt
 
-        end_date = get_now().date()
-        if ctx_td:
-            try:
-                end_date = _dt.datetime.strptime(ctx_td, "%Y%m%d").date()  # noqa: DTZ007  YYYYMMDD 业务日期字符串无时区语义
-            except (ValueError, TypeError):
-                if is_backtest:
-                    raise ValueError(
-                        f"Cannot parse trade_date for backtest: {ctx_td!r}. "
-                        f"Refusing to fall back to current date to prevent lookahead bias."
-                    ) from None
-        return end_date
+        if not ctx_td:
+            if is_historical:
+                raise ValueError(
+                    f"Cannot resolve end_date for historical context: trade_date is {ctx_td!r}. "
+                    f"Refusing to fall back to current date to prevent lookahead bias."
+                )
+            return get_now().date()
+
+        try:
+            end_date = _dt.datetime.strptime(ctx_td, "%Y%m%d").date()  # noqa: DTZ007  YYYYMMDD 业务日期字符串无时区语义
+            return end_date
+        except (ValueError, TypeError):
+            if is_historical:
+                raise ValueError(
+                    f"Cannot parse trade_date for backtest/historical context: {ctx_td!r}. "
+                    f"Refusing to fall back to current date to prevent lookahead bias."
+                ) from None
+            return get_now().date()
 
     @staticmethod
     def compute_learning_as_of(
@@ -848,6 +861,13 @@ class AIStrategyMixin:
                 Message("strategy_ai_candidate_truncated", {"total": total_before, "analyzed": cap})
             )
 
+        # --- Historical / Backtest as-of flag ---
+        # D3-07（R24）：历史时点判定统一由数据层标记驱动（回测或显式历史 as-of），
+        # 不再只看 is_backtest——实盘非回测但指定历史 trade_date 同样属历史时点。
+        # D04-01：判定必须先于新闻 as_of 与 end_date 解析完成，使两处统一消费同一口径，
+        # 避免仅设 is_historical_as_of 时静默回退今日。
+        is_historical = bool(context.get("is_historical_as_of", context.get("is_backtest", False)))
+
         # --- Calculate News as_of ---
         news_as_of = None
         trade_date_raw = context.get("trade_date")
@@ -861,7 +881,7 @@ class AIStrategyMixin:
                 elif isinstance(parsed, date):
                     news_as_of = parsed
             except (ValueError, TypeError) as e:
-                if context.get("is_backtest"):
+                if is_historical:
                     raise ValueError(
                         f"Cannot parse trade_date for backtest news context: {trade_date_raw!r}. "
                         f"Refusing to use unbounded news context to prevent lookahead bias."
@@ -871,9 +891,6 @@ class AIStrategyMixin:
                 log_level("AI context error: %s", e, exc_info=True)
 
         # --- Fetch Global Context ONCE ---
-        # D3-07（R24）：历史时点判定统一由数据层标记驱动（回测或显式历史 as-of），
-        # 不再只看 is_backtest——实盘非回测但指定历史 trade_date 同样属历史时点。
-        is_historical = bool(context.get("is_historical_as_of", context.get("is_backtest", False)))
         # --- Pre-fetch Learning Context ONCE for the entire batch ---
         history_context = ""
         # D4-M3 可追溯：本批次注入的学习样本元数据（样本 ID / 学习开关状态），随结果落库。
@@ -943,14 +960,15 @@ class AIStrategyMixin:
                 )
 
         # --- Ultimate Pipeline: Bulk History DB Query & Async News Task Pipelining (Fixing N+1) ---
+        # R24/D04-01：end_date 解析必须先于下方预取 try 块执行——解析失败（历史时点缺
+        # trade_date）须 fail-closed 直接传播；放在 try 内会被 except Exception 吞掉，
+        # 随后以无界 end_date 取数（DAO 默认查到今日）即前视。
+        ctx_td = self._normalize_trade_date_for_cache(context.get("trade_date"))
+        end_date = self.resolve_end_date(ctx_td, is_historical)
+
         prefetched_history = {}
         try:
             # 1. O(1) DB Query for History (with LRU cache)
-            end_date = get_now().date()
-
-            ctx_td = self._normalize_trade_date_for_cache(context.get("trade_date"))
-            end_date = self.resolve_end_date(ctx_td, context.get("is_backtest"))
-
             years = ConfigHandler.get_init_history_years()
             start_date = end_date - timedelta(days=365 * years + 30)
 
@@ -2171,10 +2189,19 @@ class AIStrategyMixin:
             ts_code = row["ts_code"]
 
             # 1. History (60 trading days)
+            # R24/D04-01：历史时点（回测或显式历史 as-of）缺 trade_date 时禁止以
+            # end_date=None 调 get_stock_history——DAO 会无界查到今日（前视）。
+            # 按缺失处理并显式告警，由技术面既有「数据不足」哨兵表达（R21）。
             if history_df is None or history_df.empty:
-                req_days = getattr(self, "required_history_days", 60)
-                history_end_date = prefetched.trade_date if prefetched.trade_date else None
-                history_df = await dp.get_stock_history(ts_code, days=req_days, end_date=history_end_date)
+                if prefetched.is_backtest and prefetched.trade_date is None:
+                    logger.warning(
+                        "[AIStrategyMixin] %s: 历史时点缺少 trade_date，跳过历史行情取数（R24，不得回退最新数据）",
+                        row.get("ts_code"),
+                    )
+                    history_df = pd.DataFrame()
+                else:
+                    req_days = getattr(self, "required_history_days", 60)
+                    history_df = await dp.get_stock_history(ts_code, days=req_days, end_date=prefetched.trade_date)
 
             # 2. Technical Indicators (pointwise)
             # D1/D3 (OSS-05 收敛)：get_macd/get_kdj 委托 Polars 正本后第三返回值
