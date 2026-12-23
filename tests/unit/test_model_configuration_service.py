@@ -2588,3 +2588,128 @@ class TestR04AuthorizeDataAttempt:
         receipt = await svc.authorize_data_attempt(request)
         assert receipt.outcome is DataAttemptOutcome.DENY
         assert receipt.reason == "security_revision_mismatch"
+
+
+class TestCommittedSaveInvalidatesStrictClientPool:
+    """D06-06：配置提交成功后必须失效 strict 出站 client 池。
+
+    已撤销 / 已轮换凭据的 ``AsyncOpenAI`` client 持有明文 ``api_key`` 与长连接，
+    若仅靠 LRU 挤出则旧密钥在进程内存中滞留；三处提交路径（保存草稿、撤销授权、
+    撤销凭据）都必须触发池失效，且失效失败不得改写已提交结果。
+    """
+
+    _POOL_INVALIDATOR = "services.ai_service.litellm_client.invalidate_strict_client_pool"
+
+    @pytest.mark.asyncio
+    async def test_committed_save_draft_invalidates_pool(self, service):
+        mm = _load_mm()
+        mm["connections"] = [_base_connection(CONN_A, "https://api.deepseek.com")]
+
+        with mock.patch(self._POOL_INVALIDATOR) as invalidate:
+            outcome = await service.save_draft(mm, mm["config_revision"], "op-d06-pool-save")
+
+        assert outcome.status == "committed"
+        invalidate.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_not_committed_save_draft_keeps_pool(self, service):
+        """未提交（schema 拒绝）时旧配置仍是磁盘现值：池内 client 仍对应有效凭据。"""
+        mm = _load_mm()
+        mm["schema_version"] = 0
+
+        with mock.patch(self._POOL_INVALIDATOR) as invalidate:
+            outcome = await service.save_draft(mm, mm["config_revision"], "op-d06-pool-bad")
+
+        assert outcome.status == "not_committed"
+        invalidate.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_committed_revoke_egress_invalidates_pool(self, service):
+        mm = _load_mm()
+        mm["connections"] = [_base_connection(CONN_A, "https://api.deepseek.com")]
+        await service.save_draft(mm, mm["config_revision"], "op-d06-egress-0")
+        await service.grant_egress(
+            connection_id=CONN_A,
+            target_fingerprint="https://api.deepseek.com:443",
+            purpose="stock_analysis",
+            scope_version=1,
+            expected_revision=_load_mm()["config_revision"],
+            operation_id="op-d06-egress-1",
+        )
+        grant_id = _load_mm()["security_state"]["grants"][0]["grant_id"]
+
+        with mock.patch(self._POOL_INVALIDATOR) as invalidate:
+            outcome = await service.revoke_egress(
+                grant_id=grant_id,
+                expected_revision=_load_mm()["config_revision"],
+                operation_id="op-d06-egress-2",
+            )
+
+        assert outcome.status == "committed"
+        invalidate.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_committed_revoke_credential_invalidates_pool(self, service):
+        with mock.patch(self._POOL_INVALIDATOR) as invalidate:
+            outcome = await service.revoke_credential(
+                credential_version="cred-d06",
+                expected_revision=_load_mm()["config_revision"],
+                operation_id="op-d06-cred",
+            )
+
+        assert outcome.status == "committed"
+        invalidate.assert_called_once_with()
+
+    @pytest.mark.asyncio
+    async def test_pool_invalidation_failure_does_not_block_commit(self, service, isolated_config):
+        """失效属收尾动作：异常只降级告警，已提交结果与落盘内容不变。"""
+        mm = _load_mm()
+        mm["connections"] = [_base_connection(CONN_A, "https://api.deepseek.com")]
+
+        with mock.patch(self._POOL_INVALIDATOR, side_effect=RuntimeError("pool boom")):
+            outcome = await service.save_draft(mm, mm["config_revision"], "op-d06-pool-err")
+
+        assert outcome.status == "committed"
+        assert _read_raw(isolated_config)["model_management"]["connections"][0]["connection_id"] == CONN_A
+
+    @pytest.mark.asyncio
+    async def test_committed_save_draft_closes_idle_pooled_client(self, service):
+        """真实池（非桩）：提交后空闲 client 被关闭且池键移除，在途 client 不被打断。"""
+        from services.ai_service import litellm_client as lc
+
+        lc.reset_strict_client_pool()
+        pool = lc._get_strict_client_pool()
+        closed: list[str] = []
+        idle = mock.MagicMock()
+        busy = mock.MagicMock()
+
+        def _closer(label: str):
+            async def _close() -> None:
+                closed.append(label)
+
+            return _close
+
+        idle.close = _closer("idle")
+        busy.close = _closer("busy")
+        try:
+            pool.acquire(("idle",), lambda: idle)
+            pool.release(("idle",))
+            pool.acquire(("busy",), lambda: busy)
+
+            mm = _load_mm()
+            mm["connections"] = [_base_connection(CONN_A, "https://api.deepseek.com")]
+            outcome = await service.save_draft(mm, mm["config_revision"], "op-d06-pool-real")
+
+            assert outcome.status == "committed"
+            await asyncio.gather(*tuple(pool._close_tasks))
+            assert ("idle",) not in pool._clients
+            assert ("busy",) in pool._clients  # 在途：标记过期，release 后关闭
+            assert closed == ["idle"]
+
+            pool.release(("busy",))
+            await asyncio.gather(*tuple(pool._close_tasks))
+            assert ("busy",) not in pool._clients
+            assert closed == ["idle", "busy"]
+        finally:
+            await lc.aclose_strict_client_pool()
+            lc.reset_strict_client_pool()

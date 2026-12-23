@@ -1449,6 +1449,94 @@ class TestStrictEndpointResolution:
         mock_cred.assert_not_called()
 
 
+class TestStrictClientOrganizationPassthrough:
+    """D06-06：``organization`` 已进入池键，构造 client 时必须同源透传。
+
+    否则不同 organization 会共用一个丢弃了 organization 的 SDK client（池键区分槽位
+    但槽内参数不一致）。空 / 空白 organization 不得下传：``organization=None`` 会让
+    SDK 回落 ``OPENAI_ORG_ID`` 环境变量，与连接配置不一致。
+    """
+
+    @staticmethod
+    def _build(**overrides: Any):
+        kwargs: dict[str, Any] = {
+            "provider": "openai",
+            "litellm_model": "openai/gpt-4o",
+            "api_base": "https://api.example.com/v1",
+            "api_key": "sk-x",
+            "api_version": None,
+            "timeout": litellm_client_module._STRICT_CLIENT_TIMEOUT,
+        }
+        kwargs.update(overrides)
+        return litellm_client_module._build_strict_guard_client(**kwargs)
+
+    def test_organization_forwarded_to_async_openai(self):
+        with patch("openai.AsyncOpenAI") as mock_sdk:
+            self._build(organization="org-acme")
+
+        assert mock_sdk.call_args.kwargs["organization"] == "org-acme"
+
+    @pytest.mark.parametrize("organization", [None, "", "   "])
+    def test_blank_organization_not_forwarded(self, organization: str | None):
+        with patch("openai.AsyncOpenAI") as mock_sdk:
+            self._build(organization=organization)
+
+        assert "organization" not in mock_sdk.call_args.kwargs
+
+    def test_azure_branch_keeps_organization_out_of_sdk_kwargs(self):
+        """Azure 以 endpoint / deployment 寻址：池键分槽但不向 SDK 传 organization。"""
+        with patch("openai.AsyncAzureOpenAI") as mock_sdk:
+            self._build(
+                provider="azure",
+                litellm_model="azure/gpt-4o",
+                api_base="https://res.openai.azure.com",
+                api_version="2024-02-01",
+                organization="org-acme",
+            )
+
+        assert "organization" not in mock_sdk.call_args.kwargs
+
+    async def test_dispatch_forwards_organization_to_patched_factory(self):
+        """patch 路径（N04 降级）：逐 attempt 构造时同样收到 organization。"""
+        request_params = {
+            "api_base": "https://api.example.com/v1",
+            "api_key": "sk-x",
+            "timeout": litellm_client_module._STRICT_CLIENT_TIMEOUT,
+            "organization": "org-acme",
+        }
+        fake_client = SimpleNamespace(close=AsyncMock())
+        with patch.object(litellm_client_module, "_build_strict_guard_client", return_value=fake_client) as factory:
+            async with litellm_client_module._strict_egress_dispatch(
+                request_params, provider="openai", litellm_model="openai/gpt-4o", api_version=None
+            ) as guard:
+                assert request_params["client"] is fake_client
+                assert guard.rejected_status is None
+
+        assert factory.call_args.kwargs["organization"] == "org-acme"
+
+    async def test_pooled_client_matches_pool_key_organization(self):
+        """池化路径：真实 client 的 organization 与池键槽位同源，不共用一个丢弃组织的 client。"""
+        request_params = {
+            "api_base": "https://api.example.com/v1",
+            "api_key": "sk-x",
+            "timeout": litellm_client_module._STRICT_CLIENT_TIMEOUT,
+            "organization": "org-acme",
+        }
+        litellm_client_module.reset_strict_client_pool()
+        try:
+            async with litellm_client_module._strict_egress_dispatch(
+                request_params, provider="openai", litellm_model="openai/gpt-4o", api_version=None
+            ):
+                client = request_params["client"]
+                assert client.organization == "org-acme"
+
+            keys = list(litellm_client_module._get_strict_client_pool()._clients)
+            assert keys and keys[0][-1] == "org-acme"
+        finally:
+            await aclose_strict_client_pool()
+            litellm_client_module.reset_strict_client_pool()
+
+
 class TestPromptCachingP11:
     """P1-1：统一链 System Prompt 缓存断点与 prompt_cache_key 供应商收敛。"""
 
