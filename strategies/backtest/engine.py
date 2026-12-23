@@ -270,7 +270,11 @@ class VectorBacktestEngine:
         )
 
         # BT-03: 仓位可见性指标并入 metrics，让「信号稀疏 → 资金闲置」可见
-        metrics = {**metrics, **BacktestMetrics.calc_investment_metrics(positions)}
+        # 005-D05-08: 空持仓快照（信号全空）时现金拖累天数 = 区间总天数，需透传 trade_dates 长度
+        metrics = {
+            **metrics,
+            **BacktestMetrics.calc_investment_metrics(positions, total_days=len(trade_dates)),
+        }
         # MAJOR-01 决策⑦: empty_signal_days 作为计数指标注入 metrics（VM 只做次级提示，
         # 不独立驱动 degraded 判定）。
         metrics["empty_signal_days"] = empty_signal_days
@@ -1722,6 +1726,10 @@ class VectorBacktestEngine:
         否则相对指标（信息比率/跟踪误差/月度超额）会把策略自身收益误判为超额收益。
         缺失情况通过返回的 DataWarning 上报，由调用方接入 all_warnings，
         最终驱动 backtest_view_model 的 `unreliable` 判定。
+
+        005-D05-10：`trade_date` 先归一为 Date（Utf8/Datetime/Date 均可），同日期去重；
+        `pct_chg` 的非有限值（NaN/±inf）与无法解析的日期一并按「缺失」计（null +
+        benchmark_data_partial），不再透传为有效涨跌。
         """
         if benchmark_df.is_empty():
             return (
@@ -1735,11 +1743,39 @@ class VectorBacktestEngine:
                 ),
             )
 
-        # 标准化 benchmark_df 的 trade_date 列为 date 类型
-        bm = benchmark_df
-        if bm["trade_date"].dtype == pl.Utf8:
-            # str.replace 只替换首个匹配（"2024-01-05"→"202401-05"），必须用 replace_all
-            bm = bm.with_columns(pl.col("trade_date").str.replace_all("-", "").str.to_date("%Y%m%d"))
+        # 005-D05-10: 基准 trade_date 统一归一为 pl.Date，覆盖实际可能出现的三种输入——
+        # Utf8（"20240102" / "2024-01-02"）、Datetime（含带时区，取其日历时区的日历日）、
+        # 已是 Date。此前只处理 Utf8，Datetime/Date 输入会与 date 型净值曲线 join 时因
+        # dtype 不一致抛 SchemaError；解析失败的行置 null（按缺失上报），不得中断回测。
+        td_dtype = benchmark_df["trade_date"].dtype
+        if isinstance(td_dtype, pl.Datetime):
+            date_expr = pl.col("trade_date").dt.date()
+        elif td_dtype == pl.Date:
+            date_expr = pl.col("trade_date")
+        else:
+            # str.replace 只替换首个匹配（"2024-01-05"→"202401-05"），必须用 replace_all；
+            # strict=False：无法解析的日期转 null（缺失），而非抛错。
+            date_expr = (
+                pl.col("trade_date").cast(pl.String).str.replace_all("-", "").str.to_date("%Y%m%d", strict=False)
+            )
+        bm = benchmark_df.with_columns(date_expr.alias("trade_date"))
+
+        # 005-D05-10 / R21: pct_chg 统一为 Float64，非有限值（NaN/±inf）置 null——NaN 既不是
+        # 「零涨跌」也不是有效观测，透传会让信息比率与月度统计的 fill_nan(0.0) 把「已知不可信」
+        # 渲染成「基准零涨跌」，并使 partial 告警漏报（null_count 不计 NaN）。
+        pct_chg = pl.col("pct_chg").cast(pl.Float64, strict=False)
+        bm = bm.with_columns(
+            pl.when(pct_chg.is_finite()).then(pct_chg).otherwise(None).alias("pct_chg"),
+        )
+
+        # 005-D05-10: 基准同一 trade_date 重复（多源合并/回补）会让 join 行数膨胀，破坏
+        # 「返回序列按行位置与 trade_dates 对齐」的契约，故去重保留最后一条；排序让有效值
+        # 排在后面，避免「最后一条缺失」覆盖同日期已有有效涨跌而伪造 partial 缺失。
+        bm = bm.sort(pl.col("pct_chg").is_null(), descending=True, maintain_order=True).unique(
+            subset=["trade_date"],
+            keep="last",
+            maintain_order=True,
+        )
 
         # 构建 trade_dates DataFrame 并 join；缺失日产生 null，不填充
         # D4.2: 返回值按行位置与 trade_dates 对齐（下游 _calc_period_stats 按位置拼接），
@@ -1748,7 +1784,9 @@ class VectorBacktestEngine:
         joined = trade_dates_df.join(bm, on="trade_date", how="left", maintain_order="left")
         returns = joined["pct_chg"] / 100
 
-        missing = int(joined["pct_chg"].null_count())
+        # 005-D05-10: pct_chg 已在 join 前归零为非有限→null，故此处 null 数即「基准缺失
+        # （含无法解析日期、NaN/±inf）」交易日数，保证 NaN 也能触发 benchmark_data_partial。
+        missing = int(returns.null_count())
         warning = None
         if missing:
             warning = DataWarning(
@@ -1807,19 +1845,47 @@ class VectorBacktestEngine:
         # D4-05: 部分缺失同样不可比——monthly_return 复利全月策略收益，若基准只覆盖其中
         # 若干天，两者相减即为伪造超额（R21）。因此只有两侧有效交易日数完全一致且基准
         # 至少有一天时才给出基准收益，否则显式置 None（缺失不伪造）。
+        # 005-D05-03：分组前必须按交易日排序并预置「上一交易日净值」——`group_by` 默认不保证
+        # 组内行序，而 `first()/last()` 依赖行序；非首月基期须取上月末净值，否则
+        # `end_nav / start_nav - 1 != monthly_return`（基期错位）。
         monthly = (
-            df.group_by("year_month")
+            df.sort("trade_date")
+            .with_columns(pl.col("nav").shift(1).alias("_prev_nav"))
+            .group_by("year_month", maintain_order=True)
             .agg(
                 [
-                    ((pl.col("daily_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("monthly_return"),
+                    # 005-D05-03：连乘结果、有效收益日数、是否爆仓、基期净值分开算，由下方 when 链统一裁决。
+                    # 单靠 product 会把爆仓日（收益为 null）跳过，把 -100% 伪装成正收益（R21）。
+                    ((pl.col("daily_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("_compound"),
+                    pl.col("daily_return").is_not_null().sum().alias("_valid_return_days"),
+                    (pl.col("nav") <= 0).fill_null(False).any().alias("_has_bust"),
+                    pl.col("_prev_nav").first().fill_null(pl.col("nav").first()).alias("start_nav"),
+                    pl.col("nav").last().alias("end_nav"),
                     pl.col("benchmark_return").count().alias("_bm_valid_days"),
                     pl.col("_strat_return_for_count").count().alias("_strat_valid_days"),
                     ((pl.col("benchmark_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("_bm_raw"),
-                    pl.col("nav").first().alias("start_nav"),
-                    pl.col("nav").last().alias("end_nav"),
                 ]
             )
             .sort("year_month")
+            .with_columns(
+                # 005-D05-03：三态裁决（R21 不伪造），顺序不可交换——
+                #   ① 基期净值缺失/非正（爆仓后续月，已无本金可复利）→ None，必须排最前；
+                #   ② 组内出现 nav <= 0（爆仓）→ -1.0。爆仓日及之后的收益按 `calc_daily_returns`
+                #      一律为 null，若爆仓发生在该月首个交易日则整月收益全 null——此时若先判
+                #      「无有效收益日」会把「本金归零」降级为 None，故爆仓判定必须先于空值判定；
+                #      口径：本金归零按 -100% 记账（非零负净值的月度收益无定义，仍按爆仓分支处理，
+                #      本函数不扩围引入负净值专属口径）；
+                #   ③ 组内无有效收益日（单日首月、收益全缺且未爆仓）→ None；
+                #   ④ 其余按日收益连乘。
+                pl.when(pl.col("start_nav").is_null() | (pl.col("start_nav") <= 0))
+                .then(None)
+                .when(pl.col("_has_bust"))
+                .then(pl.lit(-1.0))
+                .when(pl.col("_valid_return_days") == 0)
+                .then(None)
+                .otherwise(pl.col("_compound"))
+                .alias("monthly_return"),
+            )
             .with_columns(
                 # 两侧有效交易日数任一方向不一致（基准缺日或策略缺日）都不给月度基准，
                 # excess_return 随 benchmark_return 为 null 而 null。
@@ -1831,8 +1897,11 @@ class VectorBacktestEngine:
                 .alias("benchmark_return"),
             )
             .with_columns((pl.col("monthly_return") - pl.col("benchmark_return")).alias("excess_return"))
-            # 丢弃临时聚合列，保持列集与原实现一致（year_month/monthly_return/benchmark_return/excess_return/start_nav/end_nav）
-            .drop(["_bm_valid_days", "_strat_valid_days", "_bm_raw"])
+            # 005-D05-03：丢弃临时列并固定输出列顺序，保持列集与原实现一致
+            # （year_month/monthly_return/benchmark_return/excess_return/start_nav/end_nav）
+            .select(
+                ["year_month", "monthly_return", "benchmark_return", "excess_return", "start_nav", "end_nav"],
+            )
         )
 
         return monthly

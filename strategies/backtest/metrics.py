@@ -39,20 +39,69 @@ _ZERO_STD_EPS: float = 1e-10
 # D4-01: IC 序列的有效值掩码——null 与 NaN/±inf 同属「该期 IC 未测量」。NaN 由
 # 零方差/全等秩的 Spearman 相关产生，drop_nulls 不会剔除，若不显式过滤会把
 # ic_mean / ic_ir 一起污染成 NaN。
-def _finite_ic_values(ic_series: pl.Series) -> pl.Series:
-    """返回 IC 序列中仅含有限值的子序列（null/NaN/±inf 剔除）。
-
-    ``cast(Float64)`` 兼容空序列（Null dtype）与整型输入；调用方若需保持与
-    ``ic_sample_sizes`` 掩码对齐，应复用 :func:`_finite_ic_mask` 而非本函数。
-    """
-    casted = ic_series.cast(pl.Float64)
-    return casted.filter(_finite_ic_mask(casted))
-
-
 def _finite_ic_mask(ic_series: pl.Series) -> pl.Series:
     """返回与 IC 序列等长的布尔掩码：True 表示该期 IC 为有限值（可参与统计）。"""
     casted = ic_series.cast(pl.Float64)
     return casted.is_not_null() & casted.is_finite()
+
+
+# 005-D05-08: IC 的「可靠性权重」= 该期候选样本数。ic_mean 与 ic_ir 必须共用同一加权
+# 口径，否则「样本更充分的日期权重更高」只作用于均值而无作用于标准差，两者可给出异号
+# 结论（用户读到「IC 均值为正、IR 为负」）。null/NaN/负样本数按 0 权重处理。
+def _reliability_weights(sample_sizes: pl.Series | None, valid_mask: pl.Series) -> pl.Series | None:
+    """返回与有效 IC 等长的可靠性权重；样本数缺省或长度不对齐时返回 None（退化为等权）。"""
+    if sample_sizes is None or len(sample_sizes) != len(valid_mask):
+        return None
+    return sample_sizes.cast(pl.Float64).filter(valid_mask).fill_null(0.0).fill_nan(0.0).clip(lower_bound=0.0)
+
+
+# 005-D05-08: 非有限值（±inf / NaN）不是合法的「缺失」表示，统计量必须统一归一为 None
+# （R21）。NaN 会经 quality_json.extra_metrics 与 UI 传播，把「未测量」伪装成具体数值。
+def _finite_or_none(value: float | None) -> float | None:
+    """有限值原样返回；None/NaN/±inf 归一为 None。"""
+    if value is None or not math.isfinite(value):
+        return None
+    return value
+
+
+def _ic_moments(values: pl.Series, weights: pl.Series | None) -> tuple[float | None, float | None]:
+    """返回 IC 序列的 (均值, 标准差)；``weights`` 为 None 时退化为等权。
+
+    005-D05-08: 加权标准差使用无偏权重校正 ``Σw − Σw²/Σw``——权重全等时恰好退化
+    为 ``(n-1)`` 分母，与 ``pl.Series.std()``（ddof=1）一致，故「样本数全等」不会引入
+    口径漂移。权重总和为 0、自由度非正、样本不足或统计量溢出为非有限值时对应量返回
+    None（R21：无定义不填 0）。``ic_mean`` 与 ``ic_ir`` 共用本函数，故两者的有限性
+    归一只在此处实现，避免两处口径漂移。
+    """
+    if len(values) == 0:
+        return None, None
+    if weights is None:
+        mean_raw = values.mean()
+        mean = float(cast(float, mean_raw)) if mean_raw is not None else None
+        if len(values) < 2:
+            return _finite_or_none(mean), None
+        std_raw = values.std()
+        return _finite_or_none(mean), (_finite_or_none(float(cast(float, std_raw))) if std_raw is not None else None)
+    weight_sum_raw = weights.sum()
+    weight_sum = float(cast(float, weight_sum_raw)) if weight_sum_raw is not None else 0.0
+    if weight_sum <= 0:
+        return None, None
+    mean_w = float((values * weights).sum()) / weight_sum
+    if len(values) < 2:
+        return _finite_or_none(mean_w), None
+    dof = weight_sum - float((weights * weights).sum()) / weight_sum
+    if dof <= 0:
+        return _finite_or_none(mean_w), None
+    variance = float((((values - mean_w) ** 2) * weights).sum()) / dof
+    # 方差 NaN（极值溢出）/负值（精度残差）→ 标准差无定义（None），不得退化为「零波动 0.0」：
+    # 零波动是具体业务含义，方差不可算只是未测量（R21）。
+    if variance > 0:
+        std_w: float | None = math.sqrt(variance)
+    elif variance == 0:
+        std_w = 0.0
+    else:
+        std_w = None
+    return _finite_or_none(mean_w), _finite_or_none(std_w)
 
 
 class ExitReason(enum.StrEnum):
@@ -338,37 +387,41 @@ class BacktestMetrics:
         ic_series: pl.Series,
         num_days: int = TRADING_DAYS_PER_YEAR,
         trading_days_per_year: int = TRADING_DAYS_PER_YEAR,
+        ic_sample_sizes: pl.Series | None = None,
     ) -> float | None:
         """计算 IC 信息比率 (IR)。
 
         年化系数 = sqrt(ic_count / years)，其中 years = num_days / TRADING_DAYS_PER_YEAR。
         IC 序列按调仓频率计算（非日频），不能机械套用日频年化系数 √(每年交易日数)，须按 IC 实际样本数折算。
-        `num_days` 为回测区间的交易日数，其默认值与 `trading_days_per_year` 同取 A 股口径
+        `num_days` 为回测区间的**收益期数**（交易日数 - 1），其默认值与 `trading_days_per_year` 同取 A 股口径
         常量，含义是「默认假设区间约为一年」（years ≈ 1.0），两者必须同口径，否则默认调用
         会把区间静默折算成非整数年。
-        无定义（有效样本不足 / IC 零波动）时返回 None（R21）。"""
+        无定义（有效样本不足 / IC 零波动 / 均值或标准差非有限）时返回 None（R21）。
+
+        005-D05-08: `ic_sample_sizes` 为该期候选样本数，缺省 None 时保持等权（向后兼容）。
+        传入时均值与标准差同取可靠性加权口径，与 `calc_all_metrics` 的 `ic_mean` 完全一致——
+        否则两者可异号（等权均值与加权均值符号不同），用户会读到自相矛盾的结论。
+        """
 
         # R21 / D4-01: 先剔除「该期无法计算」的无效样本（None → null，NaN/±inf →
         # 零方差/全等秩产物）；有效样本不足 2 个时 IR 无定义，返回 None。若不剔除，
         # 全 null 序列会被误判为「信号无稳定性」(0.0)，NaN 会把 IR 污染成 NaN。
-        valid = _finite_ic_values(ic_series)
+        valid_mask = _finite_ic_mask(ic_series)
+        valid = ic_series.cast(pl.Float64).filter(valid_mask)
         if len(valid) < 2:
             return None
-        ic_mean_raw = valid.mean()
-        ic_mean = float(cast(float, ic_mean_raw)) if ic_mean_raw is not None else None
-        ic_std_val = valid.std()
-        if ic_std_val is None:
+        ic_mean, ic_std = _ic_moments(valid, _reliability_weights(ic_sample_sizes, valid_mask))
+        # 005-D05-08: 极值溢出（实测 Polars std 对 ±1e308 返回 inf）由 _ic_moments 统一归一
+        # 为 None，与 ic_mean 共用同一处有限性判断，此处只处理「未测量」与零波动。
+        if ic_mean is None or ic_std is None:
             return None
-        ic_std_float = float(cast(float, ic_std_val))
-        if ic_std_float < _ZERO_STD_EPS:
-            return None
-        if ic_mean is None:
+        if ic_std < _ZERO_STD_EPS:
             return None
         # 年化系数: ic_count / years = 每年 IC 样本数
         years = num_days / trading_days_per_year if num_days > 0 else 1.0
         ic_count = len(valid)
         annualization_factor = math.sqrt(ic_count / years)
-        return ic_mean / ic_std_float * annualization_factor
+        return ic_mean / ic_std * annualization_factor
 
     @staticmethod
     def calc_information_ratio(
@@ -404,7 +457,10 @@ class BacktestMetrics:
         return information_ratio, tracking_error_annual
 
     @staticmethod
-    def calc_investment_metrics(positions: pl.DataFrame) -> dict[str, float | int]:
+    def calc_investment_metrics(
+        positions: pl.DataFrame,
+        total_days: int | None = None,
+    ) -> dict[str, float | int | None]:
         """计算仓位可见性指标（BT-03）。
 
         基于每日持仓快照（columns: trade_date, cash, total_value）统计资金运用效率：
@@ -416,9 +472,19 @@ class BacktestMetrics:
         持仓为空（无信号回测等）时视为 0% 投资。这些指标让「信号稀疏 → 资金闲置」
         变得可见：avg_invested_pct 低说明收益被现金稀释（volatility/回撤被压低但 Sharpe
         也被拉低），用户据此调低 max_single_weight 或增加选股数量。
+
+        005-D05-08 / R21: 空持仓快照意味着区间内**天天满仓现金**，现金拖累天数应为区间
+        总天数（``total_days``），而非 0——把「全程空仓」报告成「无现金拖累」正好与事实
+        相反。``total_days`` 未知（None）时该指标无定义，返回 None，不填 0。
+        区间内全部 ``total_value <= 0``（净值归零/为负）时投资比例不可算，三项指标一律
+        返回 None：0.0 会被 UI 判为「平均仅投出 0% 资金」，把「不可算」误报成「全程空仓」。
         """
         if positions.is_empty() or "total_value" not in positions.columns or "cash" not in positions.columns:
-            return {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": 0}
+            return {
+                "avg_invested_pct": 0.0,
+                "min_invested_pct": 0.0,
+                "cash_drag_days": total_days,
+            }
         total = positions["total_value"].cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
         cash = positions["cash"].cast(pl.Float64).fill_nan(0.0).fill_null(0.0)
         invested = total - cash
@@ -426,7 +492,10 @@ class BacktestMetrics:
         # ±inf 污染均值。这些日不参与三项统计（R21：无定义不伪装成合法比例）。
         invested_pct = (invested / total).filter(total > 0)
         if len(invested_pct) == 0:
-            return {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": 0}
+            # 005-D05-08 / R21: 全部日子比例不可算（净值归零/为负）时三项指标全部无定义。
+            # avg_invested_pct 若退化为 0.0，UI 的现金稀释告警会把「比例不可算」误报成
+            # 「全程空仓、资金闲置」；cash_drag_days 同理既非「有拖累」也非「无拖累」。
+            return {"avg_invested_pct": None, "min_invested_pct": None, "cash_drag_days": None}
         _mean = invested_pct.mean()
         _min = invested_pct.min()
         _drag = (invested_pct < CASH_DRAG_THRESHOLD).sum()
@@ -447,7 +516,11 @@ class BacktestMetrics:
         ic_sample_sizes: pl.Series | None = None,
     ) -> dict[str, float | None]:
         total_return = BacktestMetrics.calc_total_return(nav_curve)
-        ann_return = BacktestMetrics.calc_annualized_return(total_return, len(nav_curve))
+        # 005-D05-08: nav_curve 首项是 T0 锚点（当日无收益，daily_returns 首项为 null），
+        # 收益期数 = 点数 - 1。用点数当「天数」会把区间多算一天，年化收益（及 Calmar）
+        # 被系统性高估，且 60 点边界会提前触发年化。
+        return_days = max(len(nav_curve) - 1, 0)
+        ann_return = BacktestMetrics.calc_annualized_return(total_return, return_days)
         volatility = BacktestMetrics.calc_volatility(daily_returns)
         sharpe = BacktestMetrics.calc_sharpe_ratio(daily_returns, risk_free_rate)
         max_dd, _, _ = BacktestMetrics.calc_max_drawdown(nav_curve)
@@ -464,20 +537,16 @@ class BacktestMetrics:
             # BT-07: ic_mean 按样本数加权（Σ nᵢ·icᵢ / Σ nᵢ），让候选更充分的日期
             # 权重更高，噪声日（n 小）不再与 n 大的日子等权稀释结果。
             # ic_sample_sizes 缺省（None，历史调用方）时退化为等权，保持数值兼容。
-            _ic_mean_raw: float | None
+            # 005-D05-08: 均值与 ic_ir 共用 _ic_moments 的加权口径，杜绝「均值加权、
+            # 标准差等权」的口径分裂。
+            _ic_mean_raw, _ = _ic_moments(_valid_ic, _reliability_weights(ic_sample_sizes, _valid_mask))
+            ic_valid_days = len(_valid_ic)
             if ic_sample_sizes is not None and len(ic_sample_sizes) == len(ic_series):
                 _valid_n = ic_sample_sizes.filter(_valid_mask)
-                _n_sum = float(cast(float, _valid_n.sum())) if _valid_n.sum() is not None else None
-                _weighted_sum = float((_valid_ic * _valid_n).sum()) if _n_sum is not None else None
-                _ic_mean_raw = float(_weighted_sum / _n_sum) if _weighted_sum is not None and _n_sum else None
+                _median_raw = _valid_n.median() if len(_valid_n) > 0 else None
+                ic_median_n = float(cast(float, _median_raw)) if _median_raw is not None else None
             else:
-                _ic_mean_raw = float(cast(float, _valid_ic.mean()))
-            ic_valid_days = len(_valid_ic)
-            ic_median_n = (
-                float(_valid_n.median())
-                if ic_sample_sizes is not None and len(ic_sample_sizes) == len(ic_series) and len(_valid_n) > 0
-                else None
-            )
+                ic_median_n = None
         else:
             _ic_mean_raw = None
             ic_valid_days = 0
@@ -493,7 +562,11 @@ class BacktestMetrics:
             "profit_factor": BacktestMetrics.calc_profit_factor(trades),
             "total_trades": len(trades),
             "ic_mean": float(cast(float, _ic_mean_raw)) if _ic_mean_raw is not None else None,
-            "ic_ir": BacktestMetrics.calc_ir(ic_series, num_days=len(nav_curve)),
+            "ic_ir": BacktestMetrics.calc_ir(
+                ic_series,
+                num_days=return_days,
+                ic_sample_sizes=ic_sample_sizes,
+            ),
             "ic_valid_days": float(ic_valid_days),
             "ic_median_n": ic_median_n,
             "information_ratio": information_ratio,

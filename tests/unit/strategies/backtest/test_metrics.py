@@ -7,7 +7,7 @@ from typing import cast
 import polars as pl
 import pytest
 
-from strategies.backtest.metrics import TRADING_DAYS_PER_YEAR, BacktestMetrics
+from strategies.backtest.metrics import TRADING_DAYS_PER_YEAR, BacktestMetrics, _ic_moments
 
 pytestmark = pytest.mark.unit
 
@@ -460,6 +460,57 @@ class TestBacktestMetrics:
         assert ir is not None  # noqa: weak-assertion 返回类型已放宽为 float|None，is not None 为类型收窄守卫，后续强断言验证具体值
         assert math.isfinite(ir)
 
+    def test_calc_ir_uniform_sample_sizes_matches_equal_weight(self) -> None:
+        """005-D05-08: 样本数全等时加权口径退化为等权（无偏权重校正与 std() 的 ddof=1 一致）。"""
+        ic_series = pl.Series([0.05, 0.03, 0.07])
+        equal_weight = BacktestMetrics.calc_ir(ic_series)
+        weighted = BacktestMetrics.calc_ir(ic_series, ic_sample_sizes=pl.Series([10, 10, 10]))
+        assert weighted == pytest.approx(cast(float, equal_weight), rel=1e-9)
+        # 量化值锁定：均值 0.05 / 样本标准差 0.02 × √3（默认区间恰为一年）= 4.3301
+        assert weighted == pytest.approx(4.3301, rel=1e-4)
+
+    def test_calc_ir_zero_sample_sizes_returns_none(self) -> None:
+        """005-D05-08 / R21: 样本量总和为 0（无有效观测）时 IR 无定义，返回 None 而非 0.0。"""
+        ic_series = pl.Series([0.05, 0.03, 0.07])
+        assert BacktestMetrics.calc_ir(ic_series, ic_sample_sizes=pl.Series([0, 0, 0])) is None
+
+    def test_calc_ir_mismatched_sample_sizes_falls_back_to_equal_weight(self) -> None:
+        """005-D05-08: 样本数与 IC 长度不对齐时退化为等权（与 ic_mean 的兼容分支同口径）。"""
+        ic_series = pl.Series([0.05, 0.03, 0.07])
+        mismatched = BacktestMetrics.calc_ir(ic_series, ic_sample_sizes=pl.Series([100, 10]))
+        assert mismatched == pytest.approx(cast(float, BacktestMetrics.calc_ir(ic_series)), rel=1e-12)
+
+    def test_calc_ir_non_finite_moments_returns_none(self) -> None:
+        """005-D05-08: 均值/标准差溢出为非有限值时 IR 无定义，返回 None（不得传播 NaN/inf）。"""
+        # 极值 ±1e308：标准差溢出为 inf（Polars 实测量级），必须归一为 None 而非 inf
+        assert BacktestMetrics.calc_ir(pl.Series([1e308, -1e308])) is None
+        # 权重同为极值时加权方差溢出为 NaN：加权路径同样必须归一为 None
+        assert BacktestMetrics.calc_ir(pl.Series([1e200, -1e200]), ic_sample_sizes=pl.Series([1e200, 1e200])) is None
+
+    def test_ic_moments_undefined_returns_none(self) -> None:
+        """005-D05-08 复核 R-2: ``_ic_moments`` 的防御性早返回全部直达覆盖，无定义一律 None。
+
+        覆盖空序列、等权单样本、加权单样本、权重总和为 0、加权方差溢出为 NaN（不得退化为
+        「零波动 0.0」——零波动是具体业务含义，方差不可算只是未测量，R21）。
+        """
+        mean_empty, std_empty = _ic_moments(pl.Series([], dtype=pl.Float64), None)
+        assert (mean_empty, std_empty) == (None, None)
+
+        mean_single, std_single = _ic_moments(pl.Series([0.05]), None)
+        assert mean_single == pytest.approx(0.05)
+        assert std_single is None
+
+        mean_w_single, std_w_single = _ic_moments(pl.Series([0.05]), pl.Series([10.0]))
+        assert mean_w_single == pytest.approx(0.05)
+        assert std_w_single is None
+
+        mean_zero_w, std_zero_w = _ic_moments(pl.Series([0.05, 0.03]), pl.Series([0.0, 0.0]))
+        assert (mean_zero_w, std_zero_w) == (None, None)
+
+        mean_overflow, std_overflow = _ic_moments(pl.Series([1e200, -1e200]), pl.Series([1e200, 1e200]))
+        assert mean_overflow is None
+        assert std_overflow is None
+
     def test_calc_information_ratio(
         self,
         sample_daily_returns: pl.Series,
@@ -647,11 +698,11 @@ class TestBacktestMetrics:
         assert metrics["tracking_error"] == pytest.approx(te_us / scale, rel=1e-9)
 
         # ic_ir 同样依赖 trading_days_per_year 默认口径（calc_all_metrics 显式传
-        # num_days=len(nav_curve)，年化分母仍取默认值），故亦按 √(252/243) 缩放——
-        # 若有人在 calc_all_metrics 内硬编码 252 传参，本断言即失败。
+        # num_days=收益期数 len(nav_curve) - 1，年化分母仍取默认值），故亦按 √(252/243)
+        # 缩放——若有人在 calc_all_metrics 内硬编码 252 传参，本断言即失败。
         ic_ir_us = BacktestMetrics.calc_ir(
             pl.Series([0.05, 0.03, 0.07]),
-            num_days=len(sample_nav_curve),
+            num_days=len(sample_nav_curve) - 1,
             trading_days_per_year=252,
         )
         assert ic_ir_us is not None  # noqa: weak-assertion 返回类型已放宽为 float|None，is not None 为类型收窄守卫，数值断言见下
@@ -711,8 +762,13 @@ class TestBacktestMetrics:
         assert metrics["ic_valid_days"] == 2
         # 掩码对齐：只对有效期的 n 取中位数 → median([100, 20]) = 60
         assert metrics["ic_median_n"] == pytest.approx(60.0)
-        # ic_ir 只基于有效 IC 序列计算，且与直接调用 calc_ir 完全一致（NaN 不参与）
-        expected_ir = BacktestMetrics.calc_ir(pl.Series([0.1, 0.0]), num_days=len(sample_nav_curve))
+        # ic_ir 只基于有效 IC 序列计算，且与直接调用 calc_ir 完全一致（NaN 不参与）；
+        # 005-D05-08：天数取收益期数（len - 1），且与 ic_mean 共用可靠性加权口径。
+        expected_ir = BacktestMetrics.calc_ir(
+            pl.Series([0.1, 0.0]),
+            num_days=len(sample_nav_curve) - 1,
+            ic_sample_sizes=pl.Series([100, 20]),
+        )
         assert expected_ir is not None
         assert metrics["ic_ir"] == pytest.approx(expected_ir, rel=1e-12)
 
@@ -798,6 +854,96 @@ class TestBacktestMetrics:
         assert metrics["ic_valid_days"] == 0
         assert metrics["ic_median_n"] is None
 
+    def test_calc_all_metrics_annualizes_by_return_days(self) -> None:
+        """005-D05-08: annualized_return 按收益期数（点数 - 1）年化，而非 nav 点数。
+
+        nav_curve 首项是 T0 锚点（无收益），把点数当「天数」会把区间多算一天，
+        年化收益被系统性高估。
+        """
+        nav_curve = pl.Series([1_000_000.0 * (1.0005**i) for i in range(100)])
+        daily_returns = BacktestMetrics.calc_daily_returns(nav_curve)
+        benchmark_returns = pl.Series([0.0] * len(nav_curve))
+        trades = pl.DataFrame({"action": ["sell"], "exit_reason": ["REBALANCE"], "realized_pnl": [10.0]})
+        metrics = BacktestMetrics.calc_all_metrics(
+            nav_curve, daily_returns, benchmark_returns, trades, pl.Series([], dtype=pl.Float64)
+        )
+
+        total_return = BacktestMetrics.calc_total_return(nav_curve)
+        expected = BacktestMetrics.calc_annualized_return(total_return, len(nav_curve) - 1)
+        by_points = BacktestMetrics.calc_annualized_return(total_return, len(nav_curve))
+        assert expected is not None and by_points is not None
+        assert metrics["annualized_return"] == pytest.approx(expected, rel=1e-12)
+        # 反向护栏：按点数年化的数值必须与之不同，否则本用例挡不住回归
+        assert metrics["annualized_return"] != pytest.approx(by_points, rel=1e-9)
+
+    def test_calc_all_metrics_sixty_points_not_annualized(self) -> None:
+        """005-D05-08: 60 个 nav 点 = 59 个收益期，低于最短年化阈值（60）→ 不年化（None）。"""
+        nav_curve = pl.Series([1_000_000.0 + 100.0 * i for i in range(60)])
+        daily_returns = BacktestMetrics.calc_daily_returns(nav_curve)
+        benchmark_returns = pl.Series([0.0] * len(nav_curve))
+        trades = pl.DataFrame({"action": ["sell"], "exit_reason": ["REBALANCE"], "realized_pnl": [10.0]})
+        metrics = BacktestMetrics.calc_all_metrics(
+            nav_curve, daily_returns, benchmark_returns, trades, pl.Series([], dtype=pl.Float64)
+        )
+        assert metrics["annualized_return"] is None
+        assert metrics["calmar_ratio"] is None
+
+    def test_calc_all_metrics_ic_ir_shares_weighted_ic_mean_basis(
+        self,
+        sample_nav_curve: pl.Series,
+        sample_daily_returns: pl.Series,
+        sample_benchmark_returns: pl.Series,
+    ) -> None:
+        """005-D05-08: ic_ir 与 ic_mean 共用可靠性加权口径，不得异号。
+
+        ic=[0.01, -0.05]、样本数=[100, 10]：等权均值 -0.02（负），加权均值
+        (100*0.01 - 10*0.05)/110 ≈ +0.00455（正）。若 ic_ir 仍用等权口径，会与 ic_mean
+        异号，用户读到「IC 均值为正、IR 为负」的自相矛盾结论。
+        数值：加权均值 0.5/110，无偏加权标准差 0.04242640687119285，
+        收益期数 6 → 年化系数 √(2/(6/243)) = 9 → IR ≈ 0.9642365。
+        """
+        trades = pl.DataFrame({"action": ["sell"], "exit_reason": ["REBALANCE"], "realized_pnl": [100.0]})
+        metrics = BacktestMetrics.calc_all_metrics(
+            sample_nav_curve,
+            sample_daily_returns,
+            sample_benchmark_returns,
+            trades,
+            pl.Series([0.01, -0.05]),
+            risk_free_rate=0.02,
+            ic_sample_sizes=pl.Series([100, 10]),
+        )
+        ic_mean = cast(float, metrics["ic_mean"])
+        ic_ir = cast(float, metrics["ic_ir"])
+        assert ic_mean == pytest.approx(0.5 / 110, rel=1e-12)
+        assert ic_mean > 0
+        assert ic_ir > 0
+        assert ic_ir == pytest.approx(0.9642365, rel=1e-6)
+
+    def test_calc_all_metrics_ic_mean_non_finite_is_none(
+        self,
+        sample_nav_curve: pl.Series,
+        sample_daily_returns: pl.Series,
+        sample_benchmark_returns: pl.Series,
+    ) -> None:
+        """005-D05-08 复核 D2: ic_mean 与 ic_ir 共用同一有限性归一，NaN 不得落库/上屏。
+
+        ic=[1e200, -1e200]、样本数同为 1e200 时加权求和溢出为 NaN：``calc_ir`` 已归 None，
+        若 ``ic_mean`` 仍返回 NaN，会经 ``quality_json.extra_metrics`` 与 UI 传播，而 NaN
+        不是合法的缺失表示（R21）。
+        """
+        trades = pl.DataFrame({"action": ["sell"], "exit_reason": ["REBALANCE"], "realized_pnl": [100.0]})
+        metrics = BacktestMetrics.calc_all_metrics(
+            sample_nav_curve,
+            sample_daily_returns,
+            sample_benchmark_returns,
+            trades,
+            pl.Series([1e200, -1e200]),
+            risk_free_rate=0.02,
+            ic_sample_sizes=pl.Series([1e200, 1e200]),
+        )
+        assert metrics["ic_mean"] is None
+        assert metrics["ic_ir"] is None
+
     def test_calc_nav_curve_from_positions(self) -> None:
         positions = pl.DataFrame(
             {
@@ -882,8 +1028,13 @@ class TestBacktestMetrics:
         assert m["min_invested_pct"] == pytest.approx(0.6)
         assert m["cash_drag_days"] == 1
 
-    def test_calc_investment_metrics_all_non_positive_total_returns_zeros(self) -> None:
-        """D05-05: 全部为非正净值日时指标无定义，沿用空表语义返回 0，不得输出 inf/nan。"""
+    def test_calc_investment_metrics_all_non_positive_total_returns_none(self) -> None:
+        """D05-05 + 005-D05-08 复核 D1: 投资比例完全不可算时三项指标全部无定义（None）。
+
+        全部 ``total_value <= 0``（净值归零/为负）时 ``invested_pct`` 无定义。若 ``avg_invested_pct``
+        退化为 0.0，UI 的 ``_invested_warning`` 会弹出「平均仅投出 0% 资金、收益已被现金稀释」，
+        把「比例不可算」误报成「全程空仓」——与 R21 及本函数自身注释口径冲突。
+        """
         positions = pl.DataFrame(
             {
                 "trade_date": [date(2024, 1, 2)],
@@ -892,7 +1043,7 @@ class TestBacktestMetrics:
             }
         )
         m = BacktestMetrics.calc_investment_metrics(positions)
-        assert m == {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": 0}
+        assert m == {"avg_invested_pct": None, "min_invested_pct": None, "cash_drag_days": None}
 
     def test_calc_investment_metrics_avg_min_drag(self) -> None:
         """BT-03: 基于每日持仓快照正确计算平均/最低投资比例与现金拖累天数。"""
@@ -924,10 +1075,26 @@ class TestBacktestMetrics:
         assert m["cash_drag_days"] == 0
 
     def test_calc_investment_metrics_empty_or_missing_columns(self) -> None:
+        """005-D05-08 / R21: 无持仓快照且区间天数未知时，现金拖累天数无定义（None 而非 0）。"""
         assert BacktestMetrics.calc_investment_metrics(pl.DataFrame()) == {
             "avg_invested_pct": 0.0,
             "min_invested_pct": 0.0,
-            "cash_drag_days": 0,
+            "cash_drag_days": None,
         }
         missing = pl.DataFrame({"trade_date": [date(2024, 1, 2)], "cash": [100.0]})
         assert BacktestMetrics.calc_investment_metrics(missing)["avg_invested_pct"] == 0.0
+
+    def test_calc_investment_metrics_empty_positions_counts_total_days_as_drag(self) -> None:
+        """005-D05-08 / R21: 全程空仓时每个交易日都是现金拖累，不得报告「无拖累」(0)。
+
+        空表（信号全空 / 无持仓快照）不代表「没有资金闲置」，恰相反：区间内天天满仓现金。
+        """
+        m = BacktestMetrics.calc_investment_metrics(pl.DataFrame(), total_days=20)
+        assert m == {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": 20}
+        missing = pl.DataFrame({"trade_date": [date(2024, 1, 2)], "cash": [100.0]})
+        assert BacktestMetrics.calc_investment_metrics(missing, total_days=3)["cash_drag_days"] == 3
+
+    def test_calc_investment_metrics_empty_positions_zero_total_days(self) -> None:
+        """005-D05-08: 区间 0 天时现金拖累天数确为 0（真实测量值，非缺失值伪装）。"""
+        m = BacktestMetrics.calc_investment_metrics(pl.DataFrame(), total_days=0)
+        assert m["cash_drag_days"] == 0
