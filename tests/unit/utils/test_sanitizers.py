@@ -1363,10 +1363,20 @@ class TestExcInfoDowngrade:
                 )
 
     @pytest.mark.asyncio
-    async def test_verify_connection_sanitized_in_log(self, caplog):
+    async def test_verify_connection_sanitized_in_log(self, caplog, monkeypatch, tmp_path):
         """verify_connection 日志必须脱敏异常"""
         from services.ai_service import AIService
+        from utils.egress_audit import EgressAudit
 
+        # D06-03：verify_connection 出站前校验外发确认并写 EgressAudit——此处放行门控
+        # （本用例只验证日志脱敏），并把审计落盘隔离到临时文件。
+        EgressAudit._reset_singleton()
+        EgressAudit._configure_for_tests(str(tmp_path / "egress_audit.jsonl"))
+        monkeypatch.setattr("utils.config_handler.ConfigHandler.is_ai_local_only_mode", lambda: False)
+        monkeypatch.setattr(
+            "utils.config_handler.ConfigHandler.is_ai_external_acknowledged",
+            lambda provider=None, *, scope_version=None: True,
+        )
         svc = AIService.__new__(AIService)
         svc._is_cloud_configured = True
         svc._litellm_config = {"api_key": "test-key"}
@@ -1376,12 +1386,15 @@ class TestExcInfoDowngrade:
         sensitive_key = "sk-LEAKED_KEY_12345"
         svc._chat_completion_litellm = AsyncMock(side_effect=RuntimeError(f"Invalid api_key: {sensitive_key}"))
 
-        with caplog.at_level(logging.ERROR):
-            with pytest.raises(RuntimeError):
-                await svc.verify_connection()
+        try:
+            with caplog.at_level(logging.ERROR):
+                with pytest.raises(RuntimeError):
+                    await svc.verify_connection()
 
-        for record in caplog.records:
-            assert sensitive_key not in record.message, f"API key leaked in log: {record.message}"
+            for record in caplog.records:
+                assert sensitive_key not in record.message, f"API key leaked in log: {record.message}"
+        finally:
+            EgressAudit._reset_singleton()
 
 
 class TestPIISanitization:
