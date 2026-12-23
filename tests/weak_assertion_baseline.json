@@ -19,8 +19,8 @@
       "target": 700
     }
   ],
-  "baseline_commit": "174fe0406cc040a0f8e635510dcf5f031de0941d",
-  "total": 1062,
+  "baseline_commit": "877cbfa795244d50dbad07ef160761131740c1c0",
+  "total": 1061,
   "entries": [
     {
       "file": "integration/test_ai_backtest_context.py",
@@ -7273,13 +7273,6 @@
       "type": "weak_mock",
       "detail": "Mock 弱断言（不验证参数）",
       "source_line": "        mock_set_pw.assert_called_once()"
-    },
-    {
-      "file": "unit/utils/test_config_handler.py",
-      "line": 1233,
-      "type": "weak_mock",
-      "detail": "Mock 弱断言（不验证参数）",
-      "source_line": "            mock_logger.debug.assert_called_once()"
     },
     {
       "file": "unit/utils/test_config_handler.py",

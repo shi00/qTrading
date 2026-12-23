@@ -414,7 +414,7 @@ pyjwt==2.15.1
     # via mcp
 pyluach==2.3.0
     # via exchange-calendars
-pypdf==6.21.4
+pypdf==7.2.0
     # via astockscreener (pyproject.toml)
 pyperclip==1.11.0
     # via fastmcp-slim
