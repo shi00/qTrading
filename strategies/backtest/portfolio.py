@@ -14,6 +14,7 @@ import polars as pl
 
 from data.domain_services.transaction_cost import TransactionCost, TransactionCostModel
 from strategies.backtest.config import BacktestConfig
+from utils.limit_status import is_at_limit_down, is_at_limit_up
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +29,33 @@ _STAR_BOARD_MAX_BUY = 1_000_000
 # 复权换算后的名义股数可能带小数（如 1000 复权单位 × ratio 1.0325 = 1032.5）。
 # 判定「减持量已覆盖全部持仓」时用该容差吸收浮点误差，避免 int 截断永久残留碎股。
 _SHARE_EPS = 1e-9
+
+# 005-D05-04：撮合层涨跌停列 → 单边判定正本 helper（唯一口径，禁止在此重写比较逻辑）。
+_LIMIT_SIDE_CHECKS = {
+    "limit_up_price": is_at_limit_up,
+    "limit_down_price": is_at_limit_down,
+}
+
+
+def _is_blocked_by_limit(quote: pl.DataFrame, column: str, price: float) -> bool:
+    """判定撮合是否应被涨跌停拦截（005-D05-04）。
+
+    仅当**确定封板**时返回 ``True``：限价列缺失/NULL、``NaN``/``±inf``、``<= 0``（停牌占位
+    价）与类型不可转数值一律按「无法判定」放行（返回 ``False``）。未知行不在此静默改判
+    「未封板」——覆盖不可信由 ``VectorBacktestEngine._enrich_limit_status`` 统一产出
+    ``limit_coverage_unverified`` 告警（R21：不猜，也不冒充已核实）。
+
+    Args:
+        quote: 单行行情切片（含可选的 ``limit_up_price`` / ``limit_down_price``）。
+        column: 限价列名（``limit_up_price`` 买侧 / ``limit_down_price`` 卖侧）。
+        price: 参与比较的名义执行价（已校验有限正数）。
+    """
+    if column not in quote.columns:
+        return False
+    try:
+        return _LIMIT_SIDE_CHECKS[column](price, quote.select(column).item()) is True
+    except (TypeError, ValueError):
+        return False
 
 
 def is_star_board(ts_code: str) -> bool:
@@ -127,6 +155,8 @@ class PortfolioSimulator:
         # D4-07 / R21：仓位分配方式实际生效统计。attempts=成功进入 sizer 的调仓日数；
         # degraded_attempts=其中降级为等权（如信号日市值缺失）的调仓日数。供 engine
         # 汇总为 data_warnings 并在结果元数据标注实际生效加权方式。
+        # 005-D05-09：部分标的缺市值（以候选均值近似，仍按市值加权）不计入
+        # degraded_attempts——它只产出 [position_sizing_degraded] 告警，不改加权方式。
         self.position_sizing_attempts: int = 0
         self.position_sizing_degraded_attempts: int = 0
         self._sizing_degraded_reasons: set[str] = set()
@@ -184,7 +214,11 @@ class PortfolioSimulator:
             self._handle_empty_signal(exec_date, day_quotes)
             return
 
-        from strategies.backtest.position_sizer import apply_max_weight_constraint, get_sizer
+        from strategies.backtest.position_sizer import (
+            PARTIAL_MARKET_CAP_FALLBACK_REASON,
+            apply_max_weight_constraint,
+            get_sizer,
+        )
 
         signals_sorted = day_signals.sort("signal_rank", descending=True).head(self.config.max_position_count)
         sizer = get_sizer(self.config.position_sizing)
@@ -193,10 +227,23 @@ class PortfolioSimulator:
         # 记录统计并按原因去重产出告警，engine 汇入 BacktestResult.data_warnings。
         self.position_sizing_attempts += 1
         degraded_reason = getattr(sizer, "degraded_reason", None)
-        if isinstance(degraded_reason, str):
+        # 005-D05-09 / R21 BT-03：部分标的缺可用市值 → 权重仍按市值加权，只是含「候选均值
+        # 近似」的合成市值。它同样必须进 data_warnings，但不得计入 equal-weight 降级计数：
+        # 否则 effective_position_sizing 会被误标为 equal_weight（把「近似市值加权」说成
+        # 「配置未生效」）。
+        is_partial_fallback = degraded_reason == PARTIAL_MARKET_CAP_FALLBACK_REASON
+        if isinstance(degraded_reason, str) and not is_partial_fallback:
             self.position_sizing_degraded_attempts += 1
-            if degraded_reason not in self._sizing_degraded_reasons:
-                self._sizing_degraded_reasons.add(degraded_reason)
+        if isinstance(degraded_reason, str) and degraded_reason not in self._sizing_degraded_reasons:
+            self._sizing_degraded_reasons.add(degraded_reason)
+            if is_partial_fallback:
+                partial_count = int(getattr(sizer, "partial_fallback_count", 0) or 0)
+                self.warnings.append(
+                    f"[position_sizing_degraded] {exec_date}: position_sizing="
+                    f"{self.config.position_sizing} 部分标的缺可用信号日市值（{degraded_reason}，"
+                    f"{partial_count} 只），已用候选均值市值近似，权重仍按市值加权"
+                )
+            else:
                 self.warnings.append(
                     f"[position_sizing_degraded] {exec_date}: position_sizing="
                     f"{self.config.position_sizing} 无法按信号日市值执行（{degraded_reason}），"
@@ -265,6 +312,12 @@ class PortfolioSimulator:
 
         # 2) 减持/清仓目标中权重差超过阈值的持仓（向目标市值靠拢）
         for ts_code in list(self.positions):
+            # 005-D05-06: 退出标的已在步骤 1 尝试全额清仓，未成交（跌停/停牌/坏报价）
+            # 属其自身原因，本轮不得再按 target_weight=0 卖一次——否则同一标的同一
+            # 调仓日写入第二条跳过记录，skipped_orders 双倍虚增（R21：审计统计与
+            # UI 跳单归因失真）。exit_codes 与 target_weights 互斥，此判断不影响减持。
+            if ts_code in exit_codes:
+                continue
             target_value = investable * target_weights.get(ts_code, 0.0)
             current_value = current_values.get(ts_code, 0.0)
             delta = target_value - current_value
@@ -420,19 +473,19 @@ class PortfolioSimulator:
             )
             return
 
-        down_price = quote.select("limit_down_price").item() if "limit_down_price" in quote.columns else None
-        if down_price is not None and not self.config.allow_limit_down_sell:
-            if exit_price <= float(down_price) + 1e-6:
-                self.skipped_list.append(
-                    {
-                        "trade_date": exec_date,
-                        "ts_code": ts_code,
-                        "direction": "sell",
-                        "reason": "down_limit",
-                        "intended_volume": self._reported_volume(pos, quote),
-                    }
-                )
-                return
+        # 005-D05-04：改走单边判定（容差 0.005 元）；NaN/±inf/占位限价属「未知」→ 放行，
+        # 由引擎 limit_coverage_unverified 告警，不再让 NaN 比较恒 False 静默成交。
+        if not self.config.allow_limit_down_sell and _is_blocked_by_limit(quote, "limit_down_price", exit_price):
+            self.skipped_list.append(
+                {
+                    "trade_date": exec_date,
+                    "ts_code": ts_code,
+                    "direction": "sell",
+                    "reason": "down_limit",
+                    "intended_volume": self._reported_volume(pos, quote),
+                }
+            )
+            return
 
         # UIR-F11-002: 账面 volume 是复权单位，成交与参与率必须换算为名义股数，
         # 成交价用名义价（raw），二者乘积与复权口径金额一致。
@@ -563,19 +616,18 @@ class PortfolioSimulator:
             )
             return
 
-        down_price = quote.select("limit_down_price").item() if "limit_down_price" in quote.columns else None
-        if down_price is not None and not self.config.allow_limit_down_sell:
-            if exit_price <= float(down_price) + 1e-6:
-                self.skipped_list.append(
-                    {
-                        "trade_date": exec_date,
-                        "ts_code": ts_code,
-                        "direction": "sell",
-                        "reason": "down_limit",
-                        "intended_volume": self._reported_volume(pos, quote),
-                    }
-                )
-                return
+        # 005-D05-04：与 _sell_position 同一单边判定口径（容差 0.005 元，未知放行）。
+        if not self.config.allow_limit_down_sell and _is_blocked_by_limit(quote, "limit_down_price", exit_price):
+            self.skipped_list.append(
+                {
+                    "trade_date": exec_date,
+                    "ts_code": ts_code,
+                    "direction": "sell",
+                    "reason": "down_limit",
+                    "intended_volume": self._reported_volume(pos, quote),
+                }
+            )
+            return
 
         ratio = self._qfq_ratio(quote)
         nominal_total = self._nominal_shares(pos["volume"], ratio)
@@ -701,16 +753,11 @@ class PortfolioSimulator:
         ):
             return "invalid_price", 0.0, 0.0, None
 
-        up_price = quote.select("limit_up_price").item() if "limit_up_price" in quote.columns else None
-        if up_price is not None and not self.config.allow_limit_up_buy:
-            try:
-                up_price_value = float(up_price)
-            except (TypeError, ValueError):
-                # D05-02：预筛会检查全部候选（含最终超槽位者），畸形涨跌停价不得中断整轮；
-                # 无法判定是否涨停时按坏报价跳过该标的（R21：不按未知价成交）。
-                return "invalid_price", 0.0, 0.0, None
-            if raw_entry_price >= up_price_value - 1e-6:
-                return "up_limit", 0.0, 0.0, None
+        # 005-D05-04：单边涨停判定（容差 0.005 元）。NaN/±inf/占位 0/非数值限价属「未知」，
+        # 不在此中断整轮预筛（D05-02 目标），也不静默改判「未封板」——未知按放行处理，
+        # 覆盖不可信由引擎 limit_coverage_unverified 告警承担（R21）。
+        if not self.config.allow_limit_up_buy and _is_blocked_by_limit(quote, "limit_up_price", raw_entry_price):
+            return "up_limit", 0.0, 0.0, None
 
         ratio = self._qfq_ratio(quote)
         if ratio is None:
@@ -1122,10 +1169,9 @@ class PortfolioSimulator:
             ):
                 continue
 
-            up_price = quote.select("limit_up_price").item() if "limit_up_price" in quote.columns else None
-            if up_price is not None and not self.config.allow_limit_up_buy:
-                if raw_entry_price >= float(up_price) - 1e-6:
-                    continue
+            # 005-D05-04：与主遍同一单边判定（容差 0.005 元）；未知限价不中断补分配。
+            if not self.config.allow_limit_up_buy and _is_blocked_by_limit(quote, "limit_up_price", raw_entry_price):
+                continue
 
             # D05-03：可投空间按单股硬上限余量计算（见方法 docstring）；
             # max_single_value 缺省时回退到第一遍目标差额，保持直测调用旧语义。

@@ -1309,6 +1309,147 @@ class TestCalcBenchmarkReturns:
         assert returns[0] == 0.015
         assert warning is None
 
+    def test_benchmark_datetime_trade_date_normalized(self):
+        """005-D05-10: Datetime（无时区）基准日期须归一为 Date 后对齐，不得抛 SchemaError。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": pl.Series(
+                    [datetime(2024, 1, 2), datetime(2024, 1, 3)],
+                    dtype=pl.Datetime("us"),
+                ),
+                "pct_chg": [1.0, -0.5],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.01, -0.005])
+        assert warning is None
+
+    def test_benchmark_timezone_aware_datetime_normalized(self):
+        """005-D05-10: 带时区 Datetime 按其日历时区取日期，与 date 型交易日均可对齐。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": pl.Series(
+                    [datetime(2024, 1, 2), datetime(2024, 1, 3)],
+                    dtype=pl.Datetime("us", "UTC"),
+                ),
+                "pct_chg": [1.0, 2.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.01, 0.02])
+        assert warning is None
+
+    def test_benchmark_nan_pct_chg_becomes_null_and_triggers_partial(self):
+        """005-D05-10 / R21: NaN 基准涨跌不得透传为「零涨跌」，须置 null 并计入 partial 告警。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)],
+                "pct_chg": [1.0, float("nan"), 2.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == [pytest.approx(0.01), None, pytest.approx(0.02)]
+        assert warning is not None
+        assert warning.warning_type == "benchmark_data_partial"
+        assert warning.affected_stock_count == 1
+
+    def test_benchmark_infinite_pct_chg_becomes_null_and_triggers_partial(self):
+        """005-D05-10 / R21: ±inf 同属非有限值，须置 null 并计入 partial 告警。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 3)],
+                "pct_chg": [float("inf"), 1.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == [None, pytest.approx(0.01)]
+        assert warning is not None
+        assert warning.warning_type == "benchmark_data_partial"
+        assert warning.affected_stock_count == 1
+
+    def test_benchmark_duplicate_trade_dates_do_not_inflate_rows(self):
+        """005-D05-10: 基准重复交易日须去重，否则 join 行数膨胀破坏按位置对齐契约。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 2), date(2024, 1, 3)],
+                "pct_chg": [1.0, 2.0, 3.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.len() == 2
+        assert returns.to_list() == pytest.approx([0.02, 0.03])
+        assert warning is None
+
+    def test_benchmark_duplicate_prefers_valid_pct_chg(self):
+        """005-D05-10: 同日期重复时优先保留有效涨跌，避免缺失记录覆盖有效值而伪造 partial。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 2)],
+                "pct_chg": [1.5, None],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.015])
+        assert warning is None
+
+    def test_benchmark_invalid_string_dates_treated_as_missing(self):
+        """005-D05-10: 无法解析的日期行按缺失处理并上报 partial，不得抛异常中断回测。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": ["20240102", "not-a-date"],
+                "pct_chg": [1.0, 2.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == [pytest.approx(0.01), None]
+        assert warning is not None
+        assert warning.warning_type == "benchmark_data_partial"
+        assert warning.affected_stock_count == 1
+
+    def test_benchmark_string_pct_chg_cast_to_float(self):
+        """005-D05-10: pct_chg 为字符串时按数值转换（strict=False），不因 dtype 差异崩溃。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2)],
+                "pct_chg": ["1.23"],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.0123])
+        assert warning is None
+
 
 class TestCalcPeriodStats:
     def _make_engine(self):
@@ -1762,7 +1903,9 @@ class TestRunTradeDatesTruncatedWarning:
             MagicMock(side_effect=lambda nav: pl.Series([0.0] * nav.len(), dtype=pl.Float64)),
         )
         monkeypatch.setattr(BacktestMetrics, "calc_all_metrics", MagicMock(return_value={}))
-        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", MagicMock(return_value={}))
+        # 005-D05-08: 保留 mock 引用，供「total_days 透传」断言使用
+        self._investment_metrics_mock = MagicMock(return_value={})
+        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", self._investment_metrics_mock)
 
         strategy = MagicMock()
         strategy.name = "mock_strategy"
@@ -1797,6 +1940,14 @@ class TestRunTradeDatesTruncatedWarning:
         ]
         assert len(truncated) == 1
         assert "中间缺口" in truncated[0].error_message
+
+    @pytest.mark.asyncio
+    async def test_passes_total_days_to_investment_metrics(self, monkeypatch):
+        """005-D05-08: 空仓日现金拖累天数依赖区间总天数，engine 必须透传 trade_dates 长度。"""
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        await self._run(monkeypatch, trade_dates=trade_dates)
+
+        assert self._investment_metrics_mock.call_args.kwargs["total_days"] == len(trade_dates)
 
     @pytest.mark.asyncio
     async def test_omits_warning_when_full_coverage(self, monkeypatch):
@@ -4003,6 +4154,73 @@ class TestEnrichLimitStatus:
         assert warning.affected_stock_count == 1
 
     @pytest.mark.asyncio
+    async def test_non_finite_limit_prices_cleaned_to_null_and_warn(self):
+        """005-D05-04 / R21：NaN/±inf 限价不是「未涨停」，须清洗为 NULL 并计入覆盖未核实。"""
+        import pandas as pd
+
+        engine = self._make_engine()
+        engine.cache = MagicMock()
+        limit_pd = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "up_limit": [float("nan")],
+                "down_limit": [float("inf")],
+            }
+        )
+        engine.cache.stk_limit_dao.get_stk_limit_range = AsyncMock(return_value=limit_pd)
+
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "close": [10.0],
+            }
+        )
+
+        result, warning = await engine._enrich_limit_status(quotes_df, "20240102", "20240131")
+
+        assert result["limit_up_price"].to_list() == [None]
+        assert result["limit_down_price"].to_list() == [None]
+        assert warning is not None
+        assert warning.warning_type == "limit_coverage_unverified"
+        assert warning.category == WarningCategory.DATA_QUALITY
+        assert warning.affected_stock_count == 1
+
+    @pytest.mark.asyncio
+    async def test_non_positive_limit_prices_cleaned_to_null_and_warn(self):
+        """005-D05-04 / R21：占位/负值限价同样按「未知」处理，不得当作真实限价参与撮合。"""
+        import pandas as pd
+
+        engine = self._make_engine()
+        engine.cache = MagicMock()
+        limit_pd = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "up_limit": [0.0],
+                "down_limit": [-1.0],
+            }
+        )
+        engine.cache.stk_limit_dao.get_stk_limit_range = AsyncMock(return_value=limit_pd)
+
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "close": [10.0],
+            }
+        )
+
+        result, warning = await engine._enrich_limit_status(quotes_df, "20240102", "20240131")
+
+        assert result["limit_up_price"].to_list() == [None]
+        assert result["limit_down_price"].to_list() == [None]
+        assert warning is not None
+        assert warning.warning_type == "limit_coverage_unverified"
+        assert warning.affected_stock_count == 1
+
+    @pytest.mark.asyncio
     async def test_exception_creates_warning(self):
         engine = self._make_engine()
         engine.cache = MagicMock()
@@ -4935,3 +5153,182 @@ class TestMarketCapSizingDisclosureInResult:
             for w in result.data_warnings
             if isinstance(w, DataWarning) and w.warning_type == "position_sizing_degraded"
         ]
+
+
+class TestCalcPeriodStatsBustAndBaseNav:
+    """005-D05-03：月度统计的爆仓月 / 空月 / 基期口径（R21 不得把「无法计算」伪装成 0.00%）。
+
+    覆盖 `_calc_period_stats` 三重缺陷：
+    - 月内爆仓（nav 归零）后 `product()` 跳过 null 收益日，曾算出虚假正收益；
+    - 组内有效收益日计数为 0 时空积 1.0-1.0 曾伪造 0.00%；
+    - 分组未保证行序、非首月 `start_nav` 取本月首日净值曾与 `end_nav` 基期错位。
+    """
+
+    def _make_engine(self) -> VectorBacktestEngine:
+        config = BacktestConfig(start_date=date(2024, 1, 1), end_date=date(2024, 2, 28))
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = config
+        engine.cost_model = TransactionCostModel(TransactionCostConfig())
+        return engine
+
+    def _calc(
+        self,
+        nav: list[float | None],
+        daily_returns: list[float | None],
+        benchmark_returns: list[float | None],
+        trade_dates: list[date],
+    ) -> pl.DataFrame:
+        return self._make_engine()._calc_period_stats(
+            pl.Series(nav, dtype=pl.Float64),
+            pl.Series(daily_returns, dtype=pl.Float64),
+            pl.Series(benchmark_returns, dtype=pl.Float64),
+            trade_dates,
+        )
+
+    def test_bust_month_reports_minus_one_not_fake_gain(self):
+        """月内先涨 10% 后爆仓归零：月度收益必须是 -100%，不得 +10%。"""
+        result = self._calc(
+            nav=[100.0, 110.0, 0.0, 0.0],
+            daily_returns=[None, 0.1, None, None],
+            benchmark_returns=[0.05, 0.01, None, None],
+            trade_dates=[date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)],
+        )
+
+        assert result.height == 1
+        assert float(result["monthly_return"][0]) == pytest.approx(-1.0)
+        assert float(result["start_nav"][0]) == pytest.approx(100.0)
+        assert float(result["end_nav"][0]) == pytest.approx(0.0)
+        # end_nav / start_nav - 1 与 monthly_return 自洽
+        assert float(result["end_nav"][0]) / float(result["start_nav"][0]) - 1 == pytest.approx(
+            float(result["monthly_return"][0]),
+        )
+        # 基准聚合口径未被削弱：两侧有效日数一致（各 1 天）时照常给出月度基准与超额
+        assert float(result["benchmark_return"][0]) == pytest.approx(0.01)
+        assert float(result["excess_return"][0]) == pytest.approx(-1.01)
+
+    def test_single_day_first_month_is_none_not_zero(self):
+        """区间只有 1 天（T0 锚点无收益）：月度收益为 None，不得伪造 0.00%。"""
+        result = self._calc(
+            nav=[1.0],
+            daily_returns=[None],
+            benchmark_returns=[0.02],
+            trade_dates=[date(2024, 1, 2)],
+        )
+
+        assert result.height == 1
+        assert result["monthly_return"][0] is None, "无有效收益日时必须为 None（R21）"
+        assert result["benchmark_return"][0] is None
+        assert result["excess_return"][0] is None
+        assert float(result["start_nav"][0]) == pytest.approx(1.0)
+        assert float(result["end_nav"][0]) == pytest.approx(1.0)
+
+    def test_month_after_bust_is_none_not_zero(self):
+        """爆仓月记 -100%；爆仓后续月基期为 0，收益为 None。"""
+        result = self._calc(
+            nav=[100.0, 0.0, 0.0, 0.0],
+            daily_returns=[None, -1.0, None, None],
+            benchmark_returns=[0.0, 0.0, 0.0, 0.0],
+            trade_dates=[date(2024, 1, 2), date(2024, 1, 3), date(2024, 2, 1), date(2024, 2, 2)],
+        )
+
+        jan = result.filter(pl.col("year_month") == "2024-01")
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(jan["monthly_return"][0]) == pytest.approx(-1.0)
+        assert float(jan["end_nav"][0]) == pytest.approx(0.0)
+        assert feb["monthly_return"][0] is None, "基期净值为 0 时月度收益不可计算，禁止伪造 0.00%"
+        assert float(feb["start_nav"][0]) == pytest.approx(0.0)
+        assert float(feb["end_nav"][0]) == pytest.approx(0.0)
+
+    def test_start_nav_uses_prior_month_close(self):
+        """非首月 start_nav 取上月末净值，使 end_nav / start_nav - 1 与 monthly_return 自洽。"""
+        result = self._calc(
+            nav=[100.0, 110.0, 121.0, 133.1],
+            daily_returns=[None, 0.1, 0.1, 0.1],
+            benchmark_returns=[0.0, 0.01, 0.01, 0.01],
+            trade_dates=[date(2024, 1, 2), date(2024, 1, 30), date(2024, 2, 1), date(2024, 2, 2)],
+        )
+
+        jan = result.filter(pl.col("year_month") == "2024-01")
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(jan["start_nav"][0]) == pytest.approx(100.0)
+        assert float(jan["end_nav"][0]) == pytest.approx(110.0)
+        assert float(feb["start_nav"][0]) == pytest.approx(110.0), "非首月基期须为上月末净值"
+        assert float(feb["end_nav"][0]) == pytest.approx(133.1)
+        assert float(feb["monthly_return"][0]) == pytest.approx(133.1 / 110.0 - 1, rel=1e-9)
+        assert float(feb["end_nav"][0]) / float(feb["start_nav"][0]) - 1 == pytest.approx(
+            float(feb["monthly_return"][0]),
+            rel=1e-9,
+        )
+
+    def test_unsorted_trade_dates_aggregate_chronologically(self):
+        """分组聚合不得依赖输入行序（maintain_order + 先按 trade_date 排序）。"""
+        result = self._calc(
+            nav=[121.0, 100.0, 110.0],
+            daily_returns=[0.1, None, 0.1],
+            benchmark_returns=[0.01, 0.0, 0.01],
+            trade_dates=[date(2024, 2, 1), date(2024, 1, 2), date(2024, 1, 3)],
+        )
+
+        assert result["year_month"].to_list() == ["2024-01", "2024-02"]
+        jan = result.filter(pl.col("year_month") == "2024-01")
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(jan["start_nav"][0]) == pytest.approx(100.0)
+        assert float(jan["end_nav"][0]) == pytest.approx(110.0)
+        assert float(jan["monthly_return"][0]) == pytest.approx(0.1)
+        assert float(feb["start_nav"][0]) == pytest.approx(110.0)
+        assert float(feb["end_nav"][0]) == pytest.approx(121.0)
+        assert float(feb["monthly_return"][0]) == pytest.approx(0.1)
+
+    def test_bust_on_first_trading_day_of_month_reports_minus_one(self):
+        """爆仓发生在月首：整月 `daily_return` 全 null 时仍须 -100%（R21 独立复核检出）。
+
+        生产口径下 `BacktestMetrics.calc_daily_returns` 把 `nav <= 0`（及前一日 `nav <= 0`）
+        的收益一律置 null，故「月首爆仓月」的有效收益日计数为 0；若先判「无有效收益日」，
+        本金归零会被降级为 None，`_has_bust -> -1.0` 永不执行（行内 start_nav/end_nav 自相矛盾）。
+        """
+        nav_curve = pl.Series([100.0, 100.0, 0.0, 0.0, 0.0, 0.0], dtype=pl.Float64)
+        trade_dates = [
+            date(2024, 1, 30),
+            date(2024, 1, 31),
+            date(2024, 2, 1),
+            date(2024, 2, 2),
+            date(2024, 2, 5),
+            date(2024, 3, 1),
+        ]
+        daily_returns = BacktestMetrics.calc_daily_returns(nav_curve)
+        assert daily_returns.to_list() == [None, 0.0, None, None, None, None]
+
+        result = self._make_engine()._calc_period_stats(
+            nav_curve,
+            daily_returns,
+            pl.Series([None] * len(trade_dates), dtype=pl.Float64),
+            trade_dates,
+        )
+
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(feb["monthly_return"][0]) == pytest.approx(-1.0), "月首爆仓不得降级为 None"
+        assert float(feb["start_nav"][0]) == pytest.approx(100.0), "基期须为上月末净值"
+        assert float(feb["end_nav"][0]) == pytest.approx(0.0)
+        # 回归：爆仓后续月基期为 0，仍为 None（`start_nav <= 0` 分支排在最前）
+        mar = result.filter(pl.col("year_month") == "2024-03")
+        assert mar["monthly_return"][0] is None
+        assert float(mar["start_nav"][0]) == pytest.approx(0.0)
+
+    def test_bust_on_second_day_of_first_month_reports_minus_one(self):
+        """回测首月第 2 天爆仓：首月整月收益全 null（生产口径）仍须 -100%。"""
+        nav_curve = pl.Series([100.0, 0.0, 0.0], dtype=pl.Float64)
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        daily_returns = BacktestMetrics.calc_daily_returns(nav_curve)
+        assert daily_returns.to_list() == [None, None, None]
+
+        result = self._make_engine()._calc_period_stats(
+            nav_curve,
+            daily_returns,
+            pl.Series([None] * len(trade_dates), dtype=pl.Float64),
+            trade_dates,
+        )
+
+        assert result.height == 1
+        assert float(result["monthly_return"][0]) == pytest.approx(-1.0)
+        assert float(result["start_nav"][0]) == pytest.approx(100.0)
+        assert float(result["end_nav"][0]) == pytest.approx(0.0)

@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
@@ -19,6 +20,13 @@ if TYPE_CHECKING:
     from strategies.backtest.config import BacktestConfig
 
 logger = logging.getLogger(__name__)
+
+# 005-D05-09 / R21 BT-03：``MarketCapWeightSizer.degraded_reason`` 的变体——**部分**标的缺
+# 可用信号日市值时以「候选均值市值」兜底。此时权重仍按市值加权（不是降级为等权），但兜底
+# 市值是合成值、属已知不可信输入，必须沿既有披露通道上报：
+#   degraded_reason → portfolio 的 [position_sizing_degraded] 前缀告警 →
+#   BacktestResult.data_warnings → quality_json["data_warnings"]。
+PARTIAL_MARKET_CAP_FALLBACK_REASON = "partial_market_cap_fallback"
 
 
 class PositionSizer(ABC):
@@ -83,12 +91,24 @@ class MarketCapWeightSizer(PositionSizer):
     其 total_mv 属执行日收盘后信息，禁止参与 T 日权重（R24 前视偏差）。因此不再回退
     行情侧市值；信号侧缺失时降级为等权，并在 ``degraded_reason`` 中记录原因，由
     portfolio/engine 显式披露，避免「配置宣称市值加权、实际等权」的静默失真（R21）。
+
+    005-D05-09 / R21：``total_mv`` 仅「非空 + 有限 + 正」可进入加权分母（NaN/±inf 视为
+    缺失并按候选均值兜底）；总额非有限/非正时降级等权并记录原因，权重恒为有限值。
+    修复前 ``+inf`` 透传使权重为 NaN（Polars 中 NaN 比较恒为「最大」）：个别标的非有限时
+    只有该标的拿到 ``max_single_weight`` 仓位、其余为 0（资金集中到该股且大量闲置），
+    全部非有限时每只都被压成 ``max_single_weight``（等额铺满），且无任何告警；
+    ``renormalize_after_cap`` 稀疏分支还会经 ``int(NaN)`` 抛 ValueError 中断整次回测。
     """
 
     def __init__(self) -> None:
-        # 最近一次 compute_weights 的实际加权方式：None=按市值加权成功；
-        # 非空字符串=降级为等权的原因（供 portfolio/engine 产出显式告警）。
+        # 最近一次 compute_weights 的实际加权方式：None=按市值加权成功（无降级）；
+        # PARTIAL_MARKET_CAP_FALLBACK_REASON=部分标的缺可用市值、已用候选均值近似；
+        # 其他字符串=降级为等权的原因（如 signal_date_total_mv_missing）。
+        # 非空字符串由 portfolio 汇总为 [position_sizing_degraded] 告警并入 data_warnings。
         self.degraded_reason: str | None = None
+        # 仅当 degraded_reason == PARTIAL_MARKET_CAP_FALLBACK_REASON 时有效：
+        # 本次以合成均值市值兜底的标的只数（供披露「近似范围有多大」）。
+        self.partial_fallback_count: int = 0
 
     def compute_weights(
         self,
@@ -97,55 +117,73 @@ class MarketCapWeightSizer(PositionSizer):
         config: BacktestConfig,
     ) -> pl.DataFrame:
         self.degraded_reason = None
+        self.partial_fallback_count = 0
         # D4-07 / R24：仅接受信号日快照 total_mv。执行日行情 quotes 的市值不得使用，
         # 否则回测会用到 T+1 收盘后才确定的市值（前视偏差）。
         if "total_mv" not in signals.columns:
             logger.warning("[MarketCapWeightSizer] signal-date total_mv column not found, falling back to equal weight")
             return self._fallback_to_equal_weight(signals, quotes, config, "signal_date_total_mv_missing")
 
-        unique_mv = signals.select(["ts_code", "total_mv"]).unique(subset=["ts_code"])
+        # 005-D05-09：signals 由 adapter 保证「每 ts_code 一行」，原先的
+        # signals ⋈ unique(subset=["ts_code"]) 自连接既不去重（输出行数恒等于 signals 行数）
+        # 也不改值，属纯冗余；改为直接使用 signals 的 ts_code / total_mv。
+        # 市值须先统一 cast 为 Float64 再判定：非空 + 有限 + 正 才可进入加权分母。
+        # 005-D05-09 实测（修复前只判「非空且 > 0」，+inf 进分母使 total_mv_sum = inf、
+        # weight = inf/inf = NaN、其余为 0.0）：Polars 中 NaN 比较恒为「最大」，
+        # apply_max_weight_constraint 会把它当作最高的那只优先截断为 max_single_weight——
+        #   - 个别标的非有限：只有该标的被买入 max_single_weight（其余 0），即资金集中到
+        #     该股且大量闲置；
+        #   - 全部标的非有限：每只都被压成 max_single_weight（等额铺满，合计 n×上限）。
+        # 两种形态都不是按市值加权，且修复前 degraded_reason 为空、无任何告警；
+        # renormalize_after_cap 的稀疏分支还会经 int(NaN) 抛 ValueError 中断整次回测。
+        mv = pl.col("total_mv").cast(pl.Float64, strict=False)
+        valid_mv = mv.is_not_null() & mv.is_finite() & (mv > 0)
+        candidates = signals.with_columns(mv.alias("total_mv"))
 
-        # left join 替代原 how="inner"：缺失市值不静默丢弃（原 inner 会让该股不入
-        # target_weights，在 _rebalance_diff 中被归入 exit_codes 全额清仓）。
-        signals_with_mv = signals.join(unique_mv, on="ts_code", how="left")
-
-        valid_mv = pl.col("total_mv").is_not_null() & (pl.col("total_mv") > 0)
-        valid = signals_with_mv.filter(valid_mv)
-
+        valid = candidates.filter(valid_mv)
         if valid.is_empty():
             logger.warning("[MarketCapWeightSizer] No valid signal-date market cap data, falling back to equal weight")
             return self._fallback_to_equal_weight(signals, quotes, config, "no_valid_signal_date_total_mv")
 
-        # 缺失/非正市值标的以「候选内等权均值市值」兜底参与分配（R21：不填 0 伪装合法市值）。
-        # mean 仅对正市值候选求均值，恒为正。
+        # 缺失/非正/非有限市值标的以「候选内等权均值市值」兜底参与分配（R21：不填 0 伪装合法市值）。
+        # mean 仅对正有限市值候选求均值，恒为正有限。
         mean_mv = float(valid.select(pl.col("total_mv").mean()).item())
 
-        invalid = signals_with_mv.filter(~valid_mv)
+        invalid = candidates.filter(~valid_mv)
         if not invalid.is_empty():
             logger.warning(
-                "[MarketCapWeightSizer] %d signals lack total_mv, using candidate equal-weight mean mv: %s",
+                "[MarketCapWeightSizer] %d signals lack usable total_mv, using candidate equal-weight mean mv: %s",
                 invalid.height,
                 invalid["ts_code"].to_list()[:10],
             )
+            # 005-D05-09 / R21 BT-03：合成市值属已知不可信输入，必须可披露——只落日志而
+            # degraded_reason 为 None 时 portfolio 不产出任何 data_warnings，UI/报告会把
+            # 「用均值近似市值」渲染成「无问题」。降级为等权是更严重的原因，若下方总额校验
+            # 失败，_fallback_to_equal_weight 会覆盖本原因（单值契约下取更严重者）。
+            self.degraded_reason = PARTIAL_MARKET_CAP_FALLBACK_REASON
+            self.partial_fallback_count = invalid.height
 
-        signals_with_mv = signals_with_mv.with_columns(
+        candidates = candidates.with_columns(
             pl.when(valid_mv).then(pl.col("total_mv")).otherwise(pl.lit(mean_mv)).alias("total_mv")
         )
 
-        total_mv_sum = signals_with_mv.select(pl.col("total_mv").sum()).item()
+        total_mv_sum = float(candidates.select(pl.col("total_mv").sum()).item())
 
-        if total_mv_sum is None or total_mv_sum <= 0:
-            logger.warning("[MarketCapWeightSizer] Total market cap is zero or null, falling back to equal weight")
+        # 005-D05-09：逐行有限仍可能求和溢出为 inf（此时每只权重恒为 0.0，等同静默不开仓），
+        # 故总额亦须显式校验有限且为正，不满足则降级并保留可披露原因（R21）。
+        if not math.isfinite(total_mv_sum) or total_mv_sum <= 0:
+            logger.warning(
+                "[MarketCapWeightSizer] Total market cap is not finite/positive, falling back to equal weight"
+            )
             return self._fallback_to_equal_weight(signals, quotes, config, "total_market_cap_invalid")
 
         cols = ["ts_code", "total_mv"]
         if "signal_rank" in signals.columns:
             cols = ["ts_code", "signal_rank", "total_mv"]
 
+        # 分子为正有限市值、分母为有限正总额 → weight ∈ (0, 1]，恒为有限值。
         result = (
-            signals_with_mv.select(cols)
-            .with_columns((pl.col("total_mv") / total_mv_sum).alias("weight"))
-            .drop("total_mv")
+            candidates.select(cols).with_columns((pl.col("total_mv") / total_mv_sum).alias("weight")).drop("total_mv")
         )
 
         return result
@@ -161,8 +199,11 @@ class MarketCapWeightSizer(PositionSizer):
 
         降级不再静默：``degraded_reason`` 由 portfolio 汇总为 ``data_warnings``，
         并在 ``BacktestResult.effective_position_sizing`` 中标注实际生效加权方式。
+        005-D05-09：等权降级是比「部分市值近似」更严重的原因，覆盖前者并清空兜底只数，
+        使 ``partial_fallback_count`` 仅在 ``PARTIAL_MARKET_CAP_FALLBACK_REASON`` 下非零。
         """
         self.degraded_reason = reason
+        self.partial_fallback_count = 0
         return EqualWeightSizer().compute_weights(signals, quotes, config)
 
 
