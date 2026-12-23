@@ -370,8 +370,25 @@ def _chat_payload_source_refs(request: ChatTurnRequest) -> frozenset[tuple[str, 
 class _LoopState:
     """Executor 逐事件循环状态（R11）：同连接信号量 + 冷却表。"""
 
-    semaphores: dict[str, asyncio.Semaphore] = field(default_factory=dict)
+    #: connection_id -> (创建该信号量时的并发上限, 信号量)
+    semaphores: dict[str, tuple[int, asyncio.Semaphore]] = field(default_factory=dict)
     cooldowns: dict[tuple[str, int], float] = field(default_factory=dict)
+
+    def semaphore_for(self, connection_id: str, limit: int) -> asyncio.Semaphore:
+        """返回该连接的并发许可信号量，并发上限热更新即时生效（D06-10）。
+
+        缓存项携带创建时的上限：与当前 ``limit`` 不一致时按新上限建新信号量并
+        原地替换同一键（不堆积旧键）。在途请求持旧对象局部引用，退出时释放旧
+        对象，无竞态；替换窗口内已持有 / 已在旧信号量排队的请求仍按旧上限放行，
+        瞬时并发允许越过新上限，其等待由请求级 deadline 收敛（F29 语义不变）。
+        """
+
+        cached = self.semaphores.get(connection_id)
+        if cached is not None and cached[0] == limit:
+            return cached[1]
+        semaphore = asyncio.Semaphore(limit)
+        self.semaphores[connection_id] = (limit, semaphore)
+        return semaphore
 
 
 class ScenarioExecutor:
@@ -1044,9 +1061,8 @@ class ScenarioExecutor:
         # 等待许可，超时候选记 skipped 并收敛遍历（排队不得无限等待，过期后不得
         # 再做新准备启动出站）；超时点先于 _run_candidate（无 attempt 状态，
         # 与 F19 取消收敛正交），CancelledError 不捕获始终传播（R2）。
-        semaphore = state.semaphores.setdefault(
-            connection.connection_id, asyncio.Semaphore(max(1, connection.concurrency_limit))
-        )
+        # D06-10：上限取本次遍历的快照值，配置热更新后下一次遍历即换新信号量。
+        semaphore = state.semaphore_for(connection.connection_id, max(1, connection.concurrency_limit))
         try:
             await asyncio.wait_for(semaphore.acquire(), timeout=max(0.0, identity.deadline - clock()))
         except TimeoutError:
