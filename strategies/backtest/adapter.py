@@ -268,7 +268,20 @@ class BacktestStrategyAdapter:
             # D1-C2：空分数 = 该股未产出有效信号强度（AI 失败/未评分），不得参与排名。
             # Polars sort 默认 nulls_last=False 会把 null 顶到最强位，必须显式 nulls_last=True；
             # 同时直接剔除空分行，避免"最弱信号"仍被建仓。
-            df = df.filter(pl.col(score_col_name).is_not_null()).sort(score_col_name, descending=True, nulls_last=True)
+            # 005-D05-02 / R21：必须先统一转 Float64 并剔除「非有限值」，NULL 过滤不足以拦截。
+            #   - Polars 中 NaN 满足 is_not_null()，且 sort(descending=True) 把 NaN 排在所有
+            #     数值（含 +inf）之前 → 未产出有效打分的标的会拿到最大 signal_rank
+            #     （rank 大 = 信号强）被优先建仓，并在 RankWeightedSizer 中获最大权重，
+            #     等同把「无信息」伪装成「最强信号」；±inf 同理（+inf 伪造最强、-inf 占用名额）。
+            #   - strict=False 使无法解析的字符串转为 null（仍由 is_not_null 剔除），
+            #     数字字符串（如 "0.9"）按数值参与排序，不再按字典序排名。
+            #   - nulls_last=True 保留为二次防护（本步已保证无 null）。
+            # 注：ts_code 去重与 total_mv 有限性处理由 005-D05-09 承接，不在本步范围。
+            df = (
+                df.with_columns(pl.col(score_col_name).cast(pl.Float64, strict=False))
+                .filter(pl.col(score_col_name).is_not_null() & pl.col(score_col_name).is_finite())
+                .sort(score_col_name, descending=True, nulls_last=True)
+            )
             num_rows = len(df)
             if num_rows == 0:
                 return pl.DataFrame()

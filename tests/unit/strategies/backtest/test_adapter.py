@@ -1187,3 +1187,163 @@ class TestSignalDateMarketCapEnrichment:
 
         by_code = {row["ts_code"]: row["total_mv"] for row in result.iter_rows(named=True)}
         assert by_code == {"000001.SZ": 100.0, "000002.SZ": 999.0}
+
+
+class TestNonFiniteScoreFiltering:
+    """005-D05-02：score 列须先统一为 Float64 并剔除非有限值，再参与排名。
+
+    Polars 中 NaN 满足 ``is_not_null()``，且 ``sort(descending=True)`` 把 NaN 排在
+    ``+inf`` 之前——未产出有效打分的标的会拿到最大 ``signal_rank``（rank 大 = 信号强），
+    被优先建仓且在 ``RankWeightedSizer`` 中获得最大权重，等同把「无信息」伪装成
+    「最强信号」（R21）。数字字符串亦须先转数值再排序，不可按字符串字典序排名。
+
+    注：本文件用 ``pl.DataFrame`` 直接构造 NaN（pandas 的 NaN 经 ``pl.from_pandas``
+    会转成 null，测不到本条缺陷）。``ts_code`` 去重与 ``total_mv`` 有限性由
+    005-D05-09 承接，不在本类断言范围。
+    """
+
+    @pytest.fixture
+    def adapter(self) -> BacktestStrategyAdapter:
+        return BacktestStrategyAdapter()
+
+    def _normalize(self, adapter: BacktestStrategyAdapter, result_df) -> pl.DataFrame:
+        return adapter._normalize_signal_output(
+            result_df,
+            signal_date=date(2024, 1, 1),
+            execution_date=date(2024, 1, 2),
+        )
+
+    def test_drops_nan_score_rows(self, adapter: BacktestStrategyAdapter) -> None:
+        """NaN 不得被当作最强信号（当前排序会把 NaN 排在 +inf 之前）。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "score": [float("nan"), 1.0, 2.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000003.SZ", "000002.SZ"]
+        assert result["score"].to_list() == [2.0, 1.0]
+        assert result["signal_rank"].to_list() == [2, 1]
+
+    def test_drops_positive_and_negative_infinity(self, adapter: BacktestStrategyAdapter) -> None:
+        """±inf 不是有效打分：+inf 会伪造最大 rank，-inf 会伪造最弱信号并占用名额。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"],
+                "score": [float("inf"), 1.0, float("-inf"), 2.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000004.SZ", "000002.SZ"]
+        assert result["score"].to_list() == [2.0, 1.0]
+        assert result["signal_rank"].to_list() == [2, 1]
+
+    def test_coerces_numeric_strings_and_drops_unparsable(self, adapter: BacktestStrategyAdapter) -> None:
+        """数字字符串按数值排序；不可解析字符串转 null 后剔除（不得按字典序排名）。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "score": ["0.9", "abc", "0.5"],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000003.SZ"]
+        assert result["score"].to_list() == [0.9, 0.5]
+        assert result["signal_rank"].to_list() == [2, 1]
+        assert result.schema["score"] == pl.Float64
+
+    def test_drops_utf8_nan_and_inf_literals(self, adapter: BacktestStrategyAdapter) -> None:
+        """字符串形式的 "nan"/"inf"/"-inf" 经 cast 后同样属非有限值，必须剔除。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"],
+                "score": ["nan", "inf", "-inf", "1.5"],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000004.SZ"]
+        assert result["score"].to_list() == [1.5]
+        assert result["signal_rank"].to_list() == [1]
+
+    def test_all_non_finite_scores_return_empty(self, adapter: BacktestStrategyAdapter) -> None:
+        """全部为非有限值时返回空信号，而非给任意标的排名。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "score": [float("nan"), float("inf"), float("-inf")],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result.is_empty()
+
+    def test_ai_score_non_finite_is_not_ranked(self, adapter: BacktestStrategyAdapter) -> None:
+        """ai_score 作为打分列时同样剔除 NaN，且 has_real_score 语义不变。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "ai_score": [float("nan"), 80.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000002.SZ"]
+        assert result["score"].to_list() == [80.0]
+        assert result["has_real_score"].to_list() == [True]
+        assert result["signal_rank"].to_list() == [1]
+
+    def test_rank_contiguous_and_score_strictly_descending(self, adapter: BacktestStrategyAdapter) -> None:
+        """剔除后 rank 重编号为 1..N 连续，且最大 rank 对应最大有效打分。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ", "000005.SZ"],
+                "score": [float("nan"), 0.3, float("inf"), -0.2, 0.1],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["score"].to_list() == [0.3, 0.1, -0.2]
+        assert result["signal_rank"].to_list() == [3, 2, 1]
+        assert result["ts_code"].to_list() == ["000002.SZ", "000005.SZ", "000004.SZ"]
+
+    def test_total_mv_stays_aligned_after_finite_filter(self, adapter: BacktestStrategyAdapter) -> None:
+        """剔除行后 total_mv 与 ts_code 仍逐行对齐（不得错位）。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "score": [float("nan"), 0.9, 0.5],
+                "total_mv": [111.0, 222.0, 333.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000002.SZ", "000003.SZ"]
+        assert result["total_mv"].to_list() == [222.0, 333.0]
+
+    def test_no_score_column_keeps_all_rows(self, adapter: BacktestStrategyAdapter) -> None:
+        """无打分列的退化路径不受影响：其他列含 NaN 不触发剔除，rank 仅表达排序偏好。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "dv_ttm": [20.0, float("nan"), 5.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ", "000003.SZ"]
+        assert result["signal_rank"].to_list() == [3, 2, 1]
+        assert result["has_real_score"].to_list() == [False, False, False]
