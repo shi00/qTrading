@@ -3379,6 +3379,93 @@ class TestAIServiceChatCompletionLitellmStream:
             )
             assert result["content"] == "deep thought"
 
+    @staticmethod
+    def _slow_drip_stream(first_content: str = "partial"):
+        """构造滴流流：首片立即到达，其后长期无数据（单次读超时不会触发）。"""
+
+        class SlowDripStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield MagicMock(choices=[MagicMock(delta=MagicMock(content=first_content))])
+                await asyncio.sleep(30)
+
+        return SlowDripStream()
+
+    @pytest.mark.asyncio
+    async def test_stream_slow_drip_deadline_returns_partial(self):
+        """D06-07：慢速滴流耗尽总预算即关流并返回 partial（非 json_mode 既有降级语义）。"""
+        svc = _make_svc_with_cloud()
+        slow = self._slow_drip_stream()
+
+        with (
+            patch("services.ai_service.acompletion", AsyncMock(return_value=slow)),
+            patch("utils.proxy_manager.ProxyManager.litellm_env_context"),
+        ):
+            result = await svc._chat_completion_litellm(
+                messages=[{"role": "user", "content": "hi"}],
+                on_chunk=lambda content, is_reasoning: None,
+                timeout=0.05,
+            )
+
+        assert result["content"] == "partial"
+        # M17：预算耗尽路径同样经 finally 关闭真实流
+        assert slow.aclose.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stream_deadline_exhausted_json_mode_raises(self):
+        """D06-07：json_mode 下预算耗尽重抛 TimeoutError（不返回截断/空正文），且关流。"""
+        svc = _make_svc_with_cloud()
+        slow = self._slow_drip_stream()
+
+        with (
+            patch("services.ai_service.acompletion", AsyncMock(return_value=slow)),
+            patch("utils.proxy_manager.ProxyManager.litellm_env_context"),
+        ):
+            with pytest.raises(TimeoutError) as exc_info:
+                await svc._chat_completion_litellm(
+                    messages=[{"role": "user", "content": "hi"}],
+                    on_chunk=lambda content, is_reasoning: None,
+                    response_format={"type": "json_object"},
+                    timeout=0,
+                )
+            assert "deadline exhausted" in str(exc_info.value)
+
+        assert slow.aclose.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_json_mode_reasoning_only_keeps_content_empty(self):
+        """D06-07/R21：json_mode 下只有 reasoning_content 时不得把思路草稿当 JSON 正文。"""
+        svc = _make_svc_with_cloud()
+        chunk = MagicMock()
+        chunk.choices = [MagicMock()]
+        delta = MagicMock()
+        delta.content = None
+        delta.reasoning_content = '示例：{"score": 90}'
+        chunk.choices[0].delta = delta
+        chunk.usage = None
+
+        async def mock_stream(**kwargs):
+            yield chunk
+
+        with (
+            patch("services.ai_service.acompletion", AsyncMock(return_value=mock_stream())),
+            patch("services.ai_service._check_reasoning_support", return_value=True),
+            patch("utils.proxy_manager.ProxyManager.litellm_env_context"),
+        ):
+            result = await svc._chat_completion_litellm(
+                messages=[{"role": "user", "content": "hi"}],
+                on_chunk=MagicMock(),
+                response_format={"type": "json_object"},
+            )
+
+        assert result["content"] == ""
+        assert result["reasoning_content"] == '示例：{"score": 90}'
+
 
 class TestAIServiceAnalyzeStockDeepBranches:
     """analyze_stock 深层分支: concepts 异常、learning context、backtest 安全、strategy_key 缺失."""

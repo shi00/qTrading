@@ -2023,41 +2023,50 @@ class LiteLLMClient:
                         on_chunk("".join(_reasoning_buf), True)
                     _reasoning_buf = []
 
+                # D06-07/M17：同一绝对预算必须环绕「建立流 + 逐 chunk 读取」——httpx
+                # 的 timeout 只约束单次读操作，慢速滴流会不断重置它而无限挂起，长期占住
+                # analysis/news 信号量；预算耗尽即经 finally 关流，随后按既有语义收尾
+                # （json_mode 重抛为失败，非 json_mode 返回已收到的 partial）。
                 try:
-                    response = await _ai.acompletion(stream=True, **request_params)
-                    async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
-                        # P1-1：usage 提取与 choices 解耦——部分供应商末 chunk 同时
-                        # 携带 choices 与 usage，旧写法（仅在 not chunk.choices 时提取）
-                        # 会 100% 漏计。
-                        if getattr(chunk, "usage", None):
-                            usage_object = chunk.usage
-                            usage = {
-                                "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
-                                "completion_tokens": _coerce_stream_usage_int(
-                                    getattr(chunk.usage, "completion_tokens", 0)
-                                ),
-                                "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
-                            }
-                        if not chunk.choices:
-                            continue
+                    async with asyncio.timeout_at(deadline):
+                        response = await _ai.acompletion(stream=True, **request_params)
+                        async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
+                            # 持续小片下迭代可能长时间不产生等待点（超时回调得不到执行），
+                            # 逐分片显式核对同一绝对预算（与 _consume_unified_single_stream 同源）。
+                            if asyncio.get_running_loop().time() >= deadline:
+                                raise TimeoutError("Chat completion stream deadline exhausted.")
+                            # P1-1：usage 提取与 choices 解耦——部分供应商末 chunk 同时
+                            # 携带 choices 与 usage，旧写法（仅在 not chunk.choices 时提取）
+                            # 会 100% 漏计。
+                            if getattr(chunk, "usage", None):
+                                usage_object = chunk.usage
+                                usage = {
+                                    "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
+                                    "completion_tokens": _coerce_stream_usage_int(
+                                        getattr(chunk.usage, "completion_tokens", 0)
+                                    ),
+                                    "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
+                                }
+                            if not chunk.choices:
+                                continue
 
-                        delta = chunk.choices[0].delta
+                            delta = chunk.choices[0].delta
 
-                        if supports_reasoning:
-                            reasoning = getattr(delta, "reasoning_content", None)
-                            if reasoning:
-                                reasoning_content += reasoning
+                            if supports_reasoning:
+                                reasoning = getattr(delta, "reasoning_content", None)
+                                if reasoning:
+                                    reasoning_content += reasoning
+                                    if on_chunk:
+                                        _reasoning_buf.append(reasoning)
+                                        if sum(len(s) for s in _reasoning_buf) >= _CHUNK_BUFFER_CHARS:
+                                            _flush_reasoning_buf()
+
+                            if delta.content:
+                                response_content += delta.content
                                 if on_chunk:
-                                    _reasoning_buf.append(reasoning)
-                                    if sum(len(s) for s in _reasoning_buf) >= _CHUNK_BUFFER_CHARS:
-                                        _flush_reasoning_buf()
-
-                        if delta.content:
-                            response_content += delta.content
-                            if on_chunk:
-                                _content_buf.append(delta.content)
-                                if sum(len(s) for s in _content_buf) >= _CHUNK_BUFFER_CHARS:
-                                    _flush_content_buf()
+                                    _content_buf.append(delta.content)
+                                    if sum(len(s) for s in _content_buf) >= _CHUNK_BUFFER_CHARS:
+                                        _flush_content_buf()
                 except (
                     httpx.ReadTimeout,
                     httpx.ConnectTimeout,
@@ -2094,7 +2103,10 @@ class LiteLLMClient:
                         exc_info=True,
                     )
 
-                if not response_content and reasoning_content:
+                # D06-07/R21：json_mode 下 content 为空即模型未输出正文（思考模型耗尽
+                # max_tokens 是典型形态），把思路草稿当正文会让下游启发式提取出伪结论；
+                # 非 json_mode 仅有思考内容时仍按既有语义回填。
+                if not response_content and reasoning_content and not json_mode:
                     response_content = reasoning_content
 
                 result = {"content": response_content}
@@ -3445,40 +3457,49 @@ class LiteLLMClient:
                 on_chunk("".join(_reasoning_buf), True)
             _reasoning_buf = []
 
+        # D06-07/M17：同一绝对预算必须环绕「建立流 + 逐 chunk 读取」（与
+        # _chat_completion_litellm 同源）——httpx 的 timeout 只约束单次读操作，慢速
+        # 滴流会不断重置它而无限挂起；预算耗尽即经 finally 关流，随后按既有语义收尾
+        # （json_mode 重抛为失败，非 json_mode 返回已收到的 partial）。
         try:
-            response = await router.acompletion(**router_params)
-            async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
-                # P1-1：usage 提取与 choices 解耦（末 chunk 同带 choices 与 usage 时
-                # 旧写法会漏计；与 _chat_completion_litellm 同源处理）。
-                if getattr(chunk, "usage", None):
-                    usage_object = chunk.usage
-                    usage = {
-                        "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
-                        "completion_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "completion_tokens", 0)),
-                        "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
-                    }
-                if not chunk.choices:
-                    continue
+            async with asyncio.timeout_at(deadline):
+                response = await router.acompletion(**router_params)
+                async for chunk in response:  # type: ignore[reportGeneralTypeIssues]  # LiteLLM stream response type mismatch
+                    # 持续小片下迭代可能长时间不产生等待点（超时回调得不到执行），
+                    # 逐分片显式核对同一绝对预算（与 _consume_unified_single_stream 同源）。
+                    if asyncio.get_running_loop().time() >= deadline:
+                        raise TimeoutError("Router stream deadline exhausted.")
+                    # P1-1：usage 提取与 choices 解耦（末 chunk 同带 choices 与 usage 时
+                    # 旧写法会漏计；与 _chat_completion_litellm 同源处理）。
+                    if getattr(chunk, "usage", None):
+                        usage_object = chunk.usage
+                        usage = {
+                            "prompt_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "prompt_tokens", 0)),
+                            "completion_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "completion_tokens", 0)),
+                            "total_tokens": _coerce_stream_usage_int(getattr(chunk.usage, "total_tokens", 0)),
+                        }
+                    if not chunk.choices:
+                        continue
 
-                actual_model = getattr(chunk, "model", None) or actual_model
-                delta = chunk.choices[0].delta
+                    actual_model = getattr(chunk, "model", None) or actual_model
+                    delta = chunk.choices[0].delta
 
-                # 动态字段检测（方案 v2）：不依赖入口静态 supports_reasoning 探测，
-                # fallback 模型与 primary 推理能力不同时仍能正确收 reasoning_content。
-                reasoning = getattr(delta, "reasoning_content", None)
-                if reasoning:
-                    reasoning_content += reasoning
-                    if on_chunk:
-                        _reasoning_buf.append(reasoning)
-                        if sum(len(s) for s in _reasoning_buf) >= _CHUNK_BUFFER_CHARS:
-                            _flush_reasoning_buf()
+                    # 动态字段检测（方案 v2）：不依赖入口静态 supports_reasoning 探测，
+                    # fallback 模型与 primary 推理能力不同时仍能正确收 reasoning_content。
+                    reasoning = getattr(delta, "reasoning_content", None)
+                    if reasoning:
+                        reasoning_content += reasoning
+                        if on_chunk:
+                            _reasoning_buf.append(reasoning)
+                            if sum(len(s) for s in _reasoning_buf) >= _CHUNK_BUFFER_CHARS:
+                                _flush_reasoning_buf()
 
-                if delta.content:
-                    response_content += delta.content
-                    if on_chunk:
-                        _content_buf.append(delta.content)
-                        if sum(len(s) for s in _content_buf) >= _CHUNK_BUFFER_CHARS:
-                            _flush_content_buf()
+                    if delta.content:
+                        response_content += delta.content
+                        if on_chunk:
+                            _content_buf.append(delta.content)
+                            if sum(len(s) for s in _content_buf) >= _CHUNK_BUFFER_CHARS:
+                                _flush_content_buf()
         except (
             httpx.ReadTimeout,
             httpx.ConnectTimeout,
@@ -3514,7 +3535,9 @@ class LiteLLMClient:
                 exc_info=True,
             )
 
-        if not response_content and reasoning_content:
+        # D06-07/R21：json_mode 下 content 为空即模型未输出正文，禁止把思路草稿当
+        # 正文（与 _chat_completion_litellm 同源）。
+        if not response_content and reasoning_content and not json_mode:
             response_content = reasoning_content
 
         result = {"content": response_content}

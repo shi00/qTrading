@@ -1676,3 +1676,95 @@ class TestRouterFailoverStream:
                 json_mode=False,
             )
         assert result["content"] == "only reasoning text"
+
+    @staticmethod
+    def _slow_drip_stream():
+        """滴流流：首片立即到达，其后长期无数据（单次读超时不会触发）。"""
+
+        class _SlowDripStream:
+            def __init__(self):
+                self.aclose = AsyncMock()
+
+            def __aiter__(self):
+                return self._gen()
+
+            async def _gen(self):
+                yield TestRouterFailoverStream._chunk(content="partial", model="qwen/qwen-max")
+                await asyncio.sleep(30)
+
+        return _SlowDripStream()
+
+    @staticmethod
+    def _router_params() -> dict:
+        return {
+            "model": FAKE_FAILOVER_CONFIG["primary"],
+            "messages": [{"role": "user", "content": "test"}],
+            "stream": True,
+        }
+
+    @pytest.mark.asyncio
+    async def test_stream_slow_drip_deadline_returns_partial(self):
+        """D06-07：Router 流慢速滴流耗尽总预算即关流并返回 partial（同直连链降级语义）。"""
+        service = _cloud_ready_service()
+        client = LiteLLMClient(service)
+        router = MagicMock()
+        slow = self._slow_drip_stream()
+        router.acompletion = AsyncMock(return_value=slow)
+
+        result = await client._consume_router_stream(
+            router,
+            self._router_params(),
+            lambda text, is_reasoning: None,
+            FAKE_FAILOVER_CONFIG["primary"],
+            json_mode=False,
+            deadline=asyncio.get_running_loop().time() + 0.05,
+        )
+
+        assert result["content"] == "partial"
+        assert slow.aclose.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_stream_deadline_exhausted_json_mode_raises(self):
+        """D06-07：json_mode 下 Router 流预算耗尽重抛 TimeoutError 并关闭真实流。"""
+        service = _cloud_ready_service()
+        client = LiteLLMClient(service)
+        router = MagicMock()
+        slow = self._slow_drip_stream()
+        router.acompletion = AsyncMock(return_value=slow)
+
+        with pytest.raises(TimeoutError) as exc_info:
+            await client._consume_router_stream(
+                router,
+                self._router_params(),
+                lambda text, is_reasoning: None,
+                FAKE_FAILOVER_CONFIG["primary"],
+                json_mode=True,
+                deadline=asyncio.get_running_loop().time() - 1.0,
+            )
+        assert "deadline exhausted" in str(exc_info.value)
+
+        assert slow.aclose.await_count == 1
+
+    @pytest.mark.asyncio
+    async def test_json_mode_reasoning_only_keeps_content_empty(self):
+        """D06-07/R21：Router 链 json_mode 下只有 reasoning 时空 content 不得被草稿填充。"""
+        service = _cloud_ready_service()
+        client = LiteLLMClient(service)
+        router = MagicMock()
+
+        async def stream():
+            yield self._chunk(content=None, reasoning='示例：{"score": 90}', model="qwen/qwen-max")
+
+        router.acompletion = AsyncMock(return_value=stream())
+
+        result = await client._consume_router_stream(
+            router,
+            self._router_params(),
+            lambda text, is_reasoning: None,
+            FAKE_FAILOVER_CONFIG["primary"],
+            json_mode=True,
+            deadline=asyncio.get_running_loop().time() + 5.0,
+        )
+
+        assert result["content"] == ""
+        assert result["reasoning_content"] == '示例：{"score": 90}'
