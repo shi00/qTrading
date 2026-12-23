@@ -870,3 +870,407 @@ class TestNavNoJumpOnEntry:
         assert sell_net == pytest.approx(expected_sell_net, rel=1e-9)
         # 同价 round-trip 后现金回到本金 - 双边成本
         assert simulator.cash == pytest.approx(1_000_000.0 - expected_buy_net + expected_sell_net, rel=1e-9)
+
+
+class TestNewPositionValuationFallback:
+    """005-D05-01: 建仓当日缺收盘价时持仓不得被排除出 total_value。
+
+    缺陷：``_apply_buy`` 不写 ``_last_known_prices``/``last_ratio``，
+    ``_record_daily_positions`` 的无行情分支在缓存为空时整段跳过估值 →
+    新建仓（T+1 开盘建仓、清仓后重建仓）当日若 ``qfq_close`` 缺失或为坏值，
+    该持仓既不进 ``total_value`` 也无告警，单日 NAV 跌到残余现金，
+    最大回撤/波动率/夏普被系统性摧毁（R21：已知不可信不得伪装成无信息）。
+    """
+
+    @pytest.fixture
+    def cost_model(self) -> TransactionCostModel:
+        return TransactionCostModel(TransactionCostConfig(slippage_bps=0.0))
+
+    @pytest.fixture
+    def config(self) -> BacktestConfig:
+        return BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=1_000_000.0,
+            max_position_count=1,
+            max_single_weight=1.0,
+            cash_reserve_pct=0.0,
+            execution_price="next_open",
+            rebalance_freq="signal",
+        )
+
+    @staticmethod
+    def _signals() -> pl.DataFrame:
+        return pl.DataFrame({"ts_code": ["000001.SZ"], "signal_rank": [1.0]})
+
+    @staticmethod
+    def _quote(qfq_open: float = 10.0, qfq_close: float | None = 10.2) -> pl.DataFrame:
+        """单标的行情；``qfq_close=None`` 时用 NaN 模拟闭市价缺失（列内不得插 None）。"""
+        close = float("nan") if qfq_close is None else qfq_close
+        return pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "raw_open": [qfq_open],
+                "raw_close": [close],
+                "qfq_open": [qfq_open],
+                "qfq_close": [close],
+                "is_tradable": [True],
+            }
+        )
+
+    @staticmethod
+    def _other_quote() -> pl.DataFrame:
+        """其他标的占位行情，用于让目标标的走「当日无行情」分支。"""
+        return pl.DataFrame(
+            {
+                "ts_code": ["000002.SZ"],
+                "raw_open": [20.0],
+                "raw_close": [20.5],
+                "qfq_open": [20.0],
+                "qfq_close": [20.5],
+                "is_tradable": [True],
+            }
+        )
+
+    def test_new_position_with_bad_close_valued_at_entry_price(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """T+1 开盘建仓当日 qfq_close 坏值：按建仓价估值，NAV 不塌陷到残余现金。"""
+        simulator = PortfolioSimulator(config, cost_model)
+
+        simulator.process_day(date(2024, 1, 2), self._signals(), self._quote(qfq_close=None), is_rebalance=True)
+
+        # 修复点 1：建仓价写入最后已知价缓存
+        assert simulator._last_known_prices["000001.SZ"] == pytest.approx(10.0)
+
+        record = simulator.get_results()[1].row(-1, named=True)
+        detail = record["positions"]["000001.SZ"]
+        volume = detail["adjusted_units"]
+        assert volume > 0
+        assert detail["estimated"] is True
+        assert detail["market_value"] == pytest.approx(volume * 10.0)
+        assert record["total_value"] == pytest.approx(record["cash"] + volume * 10.0)
+        # 关键反证：修复前 total_value 只剩残余现金（持仓被整段跳过）
+        assert record["total_value"] > record["cash"]
+
+    def test_position_without_cached_price_falls_back_to_entry_price(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """缓存缺失但存在有限正数 qfq_entry_price：按建仓价估计值，不排除出 NAV。"""
+        simulator = PortfolioSimulator(config, cost_model)
+        simulator.positions["000001.SZ"] = {
+            "volume": 1000.0,
+            "cost_basis": 10_000.0,
+            "entry_date": date(2024, 1, 2),
+            "entry_price": 10.0,
+            "qfq_entry_price": 10.0,
+        }
+
+        simulator._record_daily_positions(date(2024, 1, 3), self._other_quote())
+
+        record = simulator.positions_list[-1]
+        detail = record["positions"]["000001.SZ"]
+        assert detail["estimated"] is True
+        assert detail["market_value"] == pytest.approx(10_000.0)
+        assert record["total_value"] == pytest.approx(simulator.cash + 10_000.0)
+        # 估计值不得写回缓存（退市清算仍须按真实最后已知收盘价口径）
+        assert "000001.SZ" not in simulator._last_known_prices
+
+    @pytest.mark.parametrize("bad_cached_price", [float("nan"), float("inf"), 0.0, -1.0])
+    def test_unusable_cached_price_falls_back_to_entry_price(
+        self, config: BacktestConfig, cost_model: TransactionCostModel, bad_cached_price: float
+    ) -> None:
+        """缓存价为坏值（NaN/inf/非正）视同缺失：回退建仓价，不得把 NaN 计入 NAV。"""
+        simulator = PortfolioSimulator(config, cost_model)
+        simulator.positions["000001.SZ"] = {
+            "volume": 1000.0,
+            "cost_basis": 10_000.0,
+            "entry_date": date(2024, 1, 2),
+            "entry_price": 10.0,
+            "qfq_entry_price": 10.0,
+        }
+        simulator._last_known_prices["000001.SZ"] = bad_cached_price
+
+        simulator._record_daily_positions(date(2024, 1, 3), self._other_quote())
+
+        record = simulator.positions_list[-1]
+        assert record["total_value"] == pytest.approx(simulator.cash + 10_000.0)
+        assert record["positions"]["000001.SZ"]["estimated"] is True
+
+    def test_position_without_any_usable_price_warns_instead_of_silent_zero(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """无行情、无缓存、无可用建仓价：不得静默按 0 估值，须产出数据质量告警（R21）。"""
+        simulator = PortfolioSimulator(config, cost_model)
+        simulator.positions["000001.SZ"] = {
+            "volume": 1000.0,
+            "cost_basis": 10_000.0,
+            "entry_date": date(2024, 1, 2),
+            "entry_price": 10.0,
+            "qfq_entry_price": float("nan"),
+        }
+
+        simulator._record_daily_positions(date(2024, 1, 3), self._other_quote())
+
+        record = simulator.positions_list[-1]
+        assert record["total_value"] == pytest.approx(simulator.cash)
+        assert "000001.SZ" not in record["positions"]
+        warnings = [w for w in simulator.warnings if "000001.SZ" in w]
+        assert len(warnings) == 1
+        assert "excluded from total_value" in warnings[0]
+
+        # 连续多日同一标的只告警一次，避免 warnings → data_warnings 洪泛
+        simulator._record_daily_positions(date(2024, 1, 4), self._other_quote())
+        assert len([w for w in simulator.warnings if "000001.SZ" in w]) == 1
+
+    def test_rebuilt_position_after_liquidation_valued_on_reentry_day(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """清仓后重建仓当日缺收盘价：新仓仍计入 NAV（缓存已在卖出时清除）。"""
+        simulator = PortfolioSimulator(replace(config, on_empty_signal="liquidate"), cost_model)
+
+        simulator.process_day(date(2024, 1, 2), self._signals(), self._quote(), is_rebalance=True)
+        assert "000001.SZ" in simulator.positions
+
+        # 空信号清仓，卖出路径清除最后已知价缓存
+        simulator.process_day(date(2024, 1, 3), pl.DataFrame(), self._quote(), is_rebalance=True)
+        assert "000001.SZ" not in simulator.positions
+        assert "000001.SZ" not in simulator._last_known_prices
+
+        # 重建仓当日 qfq_close 坏值 → 按建仓价 10.5 估值
+        simulator.process_day(
+            date(2024, 1, 4), self._signals(), self._quote(qfq_open=10.5, qfq_close=None), is_rebalance=True
+        )
+
+        record = simulator.get_results()[1].row(-1, named=True)
+        detail = record["positions"]["000001.SZ"]
+        volume = detail["adjusted_units"]
+        assert volume > 0
+        assert detail["estimated"] is True
+        assert record["total_value"] == pytest.approx(record["cash"] + volume * 10.5)
+        assert simulator._last_known_prices["000001.SZ"] == pytest.approx(10.5)
+
+    def test_apply_buy_records_last_ratio_and_price_cache(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """_apply_buy 建仓写 last_ratio 与缓存；加仓更新 ratio 但不覆盖既有真实收盘价。"""
+        simulator = PortfolioSimulator(config, cost_model)
+        cost = cost_model.calculate(price=10.0, volume=110.0, is_buy=True, trade_date=date(2024, 1, 2))
+
+        simulator._apply_buy(date(2024, 1, 2), "000001.SZ", 10.0, 11.0, 100.0, cost, 110.0)
+
+        pos = simulator.positions["000001.SZ"]
+        assert pos["last_ratio"] == pytest.approx(1.1)
+        assert simulator._last_known_prices["000001.SZ"] == pytest.approx(11.0)
+
+        # 模拟已有更早的真实收盘价缓存，再加仓
+        simulator._last_known_prices["000001.SZ"] = 9.0
+        cost2 = cost_model.calculate(price=12.0, volume=60.0, is_buy=True, trade_date=date(2024, 1, 3))
+        simulator._apply_buy(date(2024, 1, 3), "000001.SZ", 12.0, 13.2, 50.0, cost2, 60.0)
+
+        pos = simulator.positions["000001.SZ"]
+        assert pos["volume"] == pytest.approx(150.0)
+        assert pos["last_ratio"] == pytest.approx(1.2)
+        assert simulator._last_known_prices["000001.SZ"] == pytest.approx(9.0)
+
+    @pytest.mark.parametrize(
+        ("volume", "nominal_shares"),
+        [(0.0, 0.0), (100.0, 0.0), (-100.0, -110.0)],
+    )
+    def test_apply_buy_skips_non_positive_batch_ratio(
+        self,
+        config: BacktestConfig,
+        cost_model: TransactionCostModel,
+        volume: float,
+        nominal_shares: float,
+    ) -> None:
+        """成交量/名义股数非正时不得写出非法 last_ratio（不得除零，也不得伪造 0）。"""
+        simulator = PortfolioSimulator(config, cost_model)
+        cost = cost_model.calculate(price=10.0, volume=100.0, is_buy=True, trade_date=date(2024, 1, 2))
+
+        simulator._apply_buy(date(2024, 1, 2), "000001.SZ", 10.0, 10.0, volume, cost, nominal_shares)
+
+        assert "last_ratio" not in simulator.positions["000001.SZ"]
+
+    @pytest.mark.parametrize("bad_entry_price", [float("nan"), float("inf"), 0.0, -1.0])
+    def test_apply_buy_does_not_cache_unusable_entry_price(
+        self, config: BacktestConfig, cost_model: TransactionCostModel, bad_entry_price: float
+    ) -> None:
+        """建仓价非有限/非正：不得写入最后已知价缓存（否则污染后续停牌估值）。"""
+        simulator = PortfolioSimulator(config, cost_model)
+        cost = cost_model.calculate(price=10.0, volume=100.0, is_buy=True, trade_date=date(2024, 1, 2))
+
+        simulator._apply_buy(date(2024, 1, 2), "000001.SZ", 10.0, bad_entry_price, 100.0, cost, 100.0)
+
+        assert "000001.SZ" not in simulator._last_known_prices
+
+
+class TestPositionStateResetOnClose:
+    """005-D05-01: 持仓关闭时必须复位按标的维护的停牌估值状态。
+
+    持仓关闭只清 ``_last_known_prices`` 会让重建仓继承上一期的
+    ``_stale_estimate_days`` 与告警去重集合：计数偏大使「for >=N trading days」
+    文案失真；去重集合残留则让新持仓的新一轮停牌不再产生任何告警
+    （R21 可见性缺口）。故 ``_sell_position`` / ``_liquidate_delisted_position``
+    必须经同一辅助一并复位三者。
+    """
+
+    @pytest.fixture
+    def cost_model(self) -> TransactionCostModel:
+        return TransactionCostModel(TransactionCostConfig(slippage_bps=0.0))
+
+    @pytest.fixture
+    def config(self) -> BacktestConfig:
+        return BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=1_000_000.0,
+            max_position_count=1,
+            max_single_weight=1.0,
+            cash_reserve_pct=0.0,
+            execution_price="next_open",
+            rebalance_freq="signal",
+            on_empty_signal="liquidate",
+        )
+
+    @staticmethod
+    def _make_simulator(
+        config: BacktestConfig,
+        cost_model: TransactionCostModel,
+        stock_meta: dict[str, dict] | None = None,
+    ) -> PortfolioSimulator:
+        """suspended_keys 传空集合 = 引擎已提供停牌信息且该股不在停牌名单。
+
+        此时无行情按 data_gap 处理（首日即告警），便于断言文案中的累计天数；
+        传 None（历史行为）会让阈值退化为 30 天而不告警。
+        """
+        return PortfolioSimulator(config, cost_model, stock_meta=stock_meta, suspended_keys=set())
+
+    @staticmethod
+    def _signals() -> pl.DataFrame:
+        return pl.DataFrame({"ts_code": ["000001.SZ"], "signal_rank": [1.0]})
+
+    @staticmethod
+    def _quote(price: float = 10.0) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "raw_open": [price],
+                "raw_close": [price],
+                "qfq_open": [price],
+                "qfq_close": [price],
+                "is_tradable": [True],
+            }
+        )
+
+    @staticmethod
+    def _other_quote() -> pl.DataFrame:
+        """其他标的占位行情：目标标的当日无行情，走 estimated / 未估值分支。"""
+        return pl.DataFrame(
+            {
+                "ts_code": ["000002.SZ"],
+                "raw_open": [20.0],
+                "raw_close": [20.5],
+                "qfq_open": [20.0],
+                "qfq_close": [20.5],
+                "is_tradable": [True],
+            }
+        )
+
+    @staticmethod
+    def _position(qfq_entry_price: float = 10.0) -> dict:
+        return {
+            "volume": 1000.0,
+            "cost_basis": 10_000.0,
+            "entry_date": date(2024, 1, 2),
+            "entry_price": 10.0,
+            "qfq_entry_price": qfq_entry_price,
+        }
+
+    def test_stale_counter_reset_after_sell_and_rebuild(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """卖出后重建仓：新持仓期停牌天数从 1 重新起算，文案为 >=1 trading days。"""
+        simulator = self._make_simulator(config, cost_model)
+
+        # 第 1 期：建仓后连续两日缺行情（data_gap 首日告警，计数累到 2）
+        simulator.process_day(date(2024, 1, 2), self._signals(), self._quote(), is_rebalance=True)
+        simulator.process_day(date(2024, 1, 3), pl.DataFrame(), self._other_quote(), is_rebalance=False)
+        simulator.process_day(date(2024, 1, 4), pl.DataFrame(), self._other_quote(), is_rebalance=False)
+        assert simulator._stale_estimate_days["000001.SZ"] == 2
+        assert len([w for w in simulator.warnings if "000001.SZ" in w]) == 1
+
+        # 有效行情下清仓：关闭持仓须复位计数与去重集合
+        simulator.process_day(date(2024, 1, 5), pl.DataFrame(), self._quote(), is_rebalance=True)
+        assert "000001.SZ" not in simulator.positions
+        assert "000001.SZ" not in simulator._stale_estimate_days
+        assert "000001.SZ" not in simulator._stale_estimate_warned
+
+        # 第 2 期：重建仓后再次缺行情，计数必须从 0 起算并重新告警
+        simulator.process_day(date(2024, 1, 8), self._signals(), self._quote(), is_rebalance=True)
+        assert "000001.SZ" in simulator.positions
+        simulator.process_day(date(2024, 1, 9), pl.DataFrame(), self._other_quote(), is_rebalance=False)
+
+        assert simulator._stale_estimate_days["000001.SZ"] == 1
+        warn_lines = [w for w in simulator.warnings if "000001.SZ" in w]
+        assert len(warn_lines) == 2
+        assert ">=1 trading days" in warn_lines[-1]
+
+        # 第二次缺行情：计数计入 2（去重后不再新增告警）
+        simulator.process_day(date(2024, 1, 10), pl.DataFrame(), self._other_quote(), is_rebalance=False)
+        assert simulator._stale_estimate_days["000001.SZ"] == 2
+        assert len([w for w in simulator.warnings if "000001.SZ" in w]) == 2
+
+    def test_unpriced_warning_not_permanently_deduplicated_after_rebuild(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """上一期已告警后重建仓再次无法估值：仍须再次告警（去重状态不得跨持仓期残留）。"""
+        simulator = self._make_simulator(config, cost_model)
+
+        simulator.positions["000001.SZ"] = self._position(qfq_entry_price=float("nan"))
+        simulator._record_daily_positions(date(2024, 1, 3), self._other_quote())
+        assert len([w for w in simulator.warnings if "excluded from total_value" in w]) == 1
+        assert "000001.SZ" in simulator._unpriced_warned
+
+        # 有效行情下清仓 → 去重集合须复位
+        simulator.process_day(date(2024, 1, 4), pl.DataFrame(), self._quote(), is_rebalance=True)
+        assert "000001.SZ" not in simulator.positions
+        assert "000001.SZ" not in simulator._unpriced_warned
+
+        # 重建仓后再次出现「无行情 + 无可用价」：必须再次产出告警
+        simulator.positions["000001.SZ"] = self._position(qfq_entry_price=float("nan"))
+        simulator._record_daily_positions(date(2024, 1, 5), self._other_quote())
+        assert len([w for w in simulator.warnings if "excluded from total_value" in w]) == 2
+
+    def test_stale_state_reset_after_delisted_liquidation(
+        self, config: BacktestConfig, cost_model: TransactionCostModel
+    ) -> None:
+        """退市强制清算后同样复位；重建仓的新一轮停牌可再次告警。"""
+        delist_date = date(2024, 1, 10)
+        simulator = self._make_simulator(
+            config,
+            cost_model,
+            stock_meta={"000001.SZ": {"delist_date": delist_date}},
+        )
+        simulator.positions["000001.SZ"] = self._position()
+        simulator._last_known_prices["000001.SZ"] = 10.5
+        simulator._stale_estimate_days["000001.SZ"] = 5
+        simulator._stale_estimate_warned.add("000001.SZ")
+        simulator._unpriced_warned.add("000001.SZ")
+
+        simulator.process_day(delist_date, pl.DataFrame(), self._other_quote(), is_rebalance=False)
+
+        assert "000001.SZ" not in simulator.positions
+        assert "000001.SZ" not in simulator._last_known_prices
+        assert "000001.SZ" not in simulator._stale_estimate_days
+        assert "000001.SZ" not in simulator._stale_estimate_warned
+        assert "000001.SZ" not in simulator._unpriced_warned
+
+        # 重建仓后缺行情：计数从 1 起算并重新告警
+        simulator.positions["000001.SZ"] = self._position()
+        simulator._record_daily_positions(date(2024, 1, 11), self._other_quote())
+
+        assert simulator._stale_estimate_days["000001.SZ"] == 1
+        warn_lines = [w for w in simulator.warnings if "000001.SZ" in w]
+        assert len(warn_lines) == 1
+        assert ">=1 trading days" in warn_lines[0]

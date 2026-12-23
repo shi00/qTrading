@@ -7,6 +7,9 @@
   涨跌停价 ``stk_limit`` 不可用时作为降级近似）。
 - ``classify_limit_status``：以交易所公布的涨跌停价判定「涨停 / 跌停」，是**优先**
   于幅度近似的事实判定入口（避免用百分比容差误标未封板股票）。
+- ``is_at_limit_up`` / ``is_at_limit_down``：**单边**涨跌停判定（005-D05-04），供撮合层
+  只持有单侧限价（或对侧缺失/占位）时使用——不因对侧未知而放弃本侧判定，未知一律
+  返回 ``None``（R21：不猜）。
 
 现行制度依据（截至 2026-09，以交易所现行规则为准）：
 
@@ -33,7 +36,7 @@ from utils.time_utils import parse_date
 # 价格判定容差（元）：按 A 股最小计价单位「分」计价（0.005 元 ≈ 半分）。
 # 不得改为百分点口径（如原实现的 0.5 个百分点）——那会把「涨幅接近但未封板」
 # 的股票误标为涨停，是本次修复的核心缺陷。
-_PRICE_TOLERANCE = 0.005
+PRICE_TOLERANCE = 0.005
 
 
 _SH_MAIN_PREFIXES = ("600", "601", "603", "605")
@@ -169,8 +172,66 @@ def classify_limit_status(close, up_limit, down_limit) -> str | None:
     # 无效价守卫：收盘价与涨跌停价均须 > 0（停牌占位价 0 / 异常负价，含 up_limit=down_limit=0）
     if c <= 0 or u <= 0 or d <= 0:
         return None
-    if c >= u - _PRICE_TOLERANCE:
+    if c >= u - PRICE_TOLERANCE:
         return "up"
-    if c <= d + _PRICE_TOLERANCE:
+    if c <= d + PRICE_TOLERANCE:
         return "down"
     return None
+
+
+def _coerce_price(value) -> float | None:
+    """将价格入参归一为有限浮点；``None`` / ``bool`` / 非数值 / ``NaN`` / ``±inf`` 返回 ``None``。
+
+    ``bool`` 虽可被 ``float()`` 接受（``True`` → ``1.0``），但价格字段出现布尔值只可能是
+    脏数据，按「未知」处理（R21），不得当作 1 元价格参与涨跌停比较。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(price) or math.isinf(price):
+        return None
+    return price
+
+
+def is_at_limit_up(price, up_limit) -> bool | None:
+    """**单边**判定是否封涨停（005-D05-04）。
+
+    与 :func:`classify_limit_status` 的区别：只要求本侧（``up_limit``）有效，不因跌停价
+    缺失/占位而放弃涨停判定——撮合层只持有单侧限价的场景（DTO 缺列、单边 NULL）必须
+    仍能拦截封板。
+
+    Args:
+        price: 待判定价格（撮合层为名义执行价 ``raw_open``）。
+        up_limit: 交易所公布的当日涨停价。
+
+    Returns:
+        ``True`` 已封涨停、``False`` 明确未封涨停、``None`` 无法判定（未知）。
+
+    ``price``/``up_limit`` 任一为 ``None``、非数值、``NaN``/``±inf`` 或 ``<= 0``（停牌占位价
+    ``0``、负价 / 占位涨停价）时返回 ``None``：占位涨停价 ``0`` 会让任意正价满足
+    ``price >= up_limit - 容差`` 被误判为涨停，属「无有效价格」而非「涨停」。
+    """
+    p = _coerce_price(price)
+    u = _coerce_price(up_limit)
+    if p is None or u is None or p <= 0 or u <= 0:
+        return None
+    return p >= u - PRICE_TOLERANCE
+
+
+def is_at_limit_down(price, down_limit) -> bool | None:
+    """**单边**判定是否封跌停（005-D05-04），语义与 :func:`is_at_limit_up` 对称。
+
+    Returns:
+        ``True`` 已封跌停、``False`` 明确未封跌停、``None`` 无法判定（未知）。
+
+    占位跌停价 ``0``（或负值）会让任意正价满足 ``price <= down_limit + 容差`` 被误判为
+    跌停，故与收盘价 ``<= 0`` 一样按未知处理。
+    """
+    p = _coerce_price(price)
+    d = _coerce_price(down_limit)
+    if p is None or d is None or p <= 0 or d <= 0:
+        return None
+    return p <= d + PRICE_TOLERANCE
