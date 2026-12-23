@@ -24,6 +24,9 @@ VALID_RECOMMENDATIONS = {"buy", "hold", "sell", "strong_buy", "strong_sell", "ne
 # SEC-002: Free-text LLM output fields subject to length limit and control-char cleaning.
 _FREE_TEXT_MAX_LEN = 1000
 _FREE_TEXT_FIELDS = ("summary", "thinking", "ai_reason", "uncertainty_factors")
+# D06-04：数组形态的自由文本（schema 为 list[str]）的条数上限。提示词约定 1-3 条，
+# 上限只为拦住模型输出的条目爆炸（每条另有长度上限）。
+_FREE_TEXT_LIST_MAX_ITEMS = 20
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # R9: 畸形模型字段原值可能夹带个人信息/密钥，日志摘要先脱敏再截断。
 _LOG_VALUE_MAX_LEN = 120
@@ -106,7 +109,7 @@ def validate_analysis_output_contract(response: dict) -> str | None:
       （``conclusion_label`` 允许由 v0 别名 ``recommendation`` 替代，读兼容）；
     - **类型**：``score``/``confidence`` 必须可转数值（bool 拒绝），结论字段必须
       是枚举值，``thinking``/``summary`` 必须是字符串，``uncertainty_factors``
-      必须是字符串或列表；
+      必须是字符串或元素全为字符串的列表；
     - **未知键**：不在本函数拒绝，由 :func:`discard_unknown_analysis_fields` 忽略
       并记录（避免幻觉键污染下游，同时不因无关附加键丢弃整条有效分析）。
 
@@ -140,6 +143,13 @@ def validate_analysis_output_contract(response: dict) -> str | None:
     uncertainty = response["uncertainty_factors"]
     if not isinstance(uncertainty, (str, list)):
         return f"uncertainty_factors must be str or list (type={type(uncertainty).__name__})"
+    # D06-04：schema 类型是 list[str]，非字符串元素无法逐元素执行 SEC-002 净化（下游
+    # _build_result_row 会把元素 str() 拼进 summary），故在契约层直接判违规，与
+    # thinking/summary 非 str 的处置同语义。
+    if isinstance(uncertainty, list):
+        for index, item in enumerate(uncertainty):
+            if not isinstance(item, str):
+                return f"uncertainty_factors[{index}] must be str (type={type(item).__name__})"
 
     for field in ("thinking", "summary"):
         if not isinstance(response[field], str):
@@ -187,6 +197,28 @@ def _sanitize_free_text(value: str, max_len: int | None = None) -> str:
         )
         cleaned = cleaned[:max_len]
     return cleaned
+
+
+def _sanitize_free_text_value(value: str | list, field: str, max_len: int) -> str | list[str]:
+    """SEC-002: 按字段承载形态清洗自由文本（D06-04）。
+
+    只判 ``isinstance(value, str)`` 会让数组形态（``uncertainty_factors`` 的 schema 是
+    ``list[str]``）的元素整体绕过控制字符剥离、尖括号中和与长度截断，直达下游拼接。
+    这里对 list 先按条数截断再逐元素清洗；非 str 元素已由
+    :func:`validate_analysis_output_contract` 拒绝，``str()`` 强转只为绕开契约校验
+    的直接调用方兜底——不丢元素（丢弃等同把「已知不可信」伪装成「无」）。
+    """
+    if not isinstance(value, list):
+        return _sanitize_free_text(value, max_len=max_len)
+    if len(value) > _FREE_TEXT_LIST_MAX_ITEMS:
+        logger.warning(
+            "[AIService] Output validation: %s truncated from %d to %d items",
+            field,
+            len(value),
+            _FREE_TEXT_LIST_MAX_ITEMS,
+        )
+        value = value[:_FREE_TEXT_LIST_MAX_ITEMS]
+    return [_sanitize_free_text(item if isinstance(item, str) else str(item), max_len=max_len) for item in value]
 
 
 def validate_ai_analysis_response(response: dict) -> dict:
@@ -302,7 +334,7 @@ def validate_ai_analysis_response(response: dict) -> dict:
     free_text_max_len = ConfigHandler.get_ai_free_text_max_len()
     for field in _FREE_TEXT_FIELDS:
         val = response.get(field)
-        if isinstance(val, str):
-            response[field] = _sanitize_free_text(val, max_len=free_text_max_len)
+        if isinstance(val, (str, list)):
+            response[field] = _sanitize_free_text_value(val, field=field, max_len=free_text_max_len)
 
     return response

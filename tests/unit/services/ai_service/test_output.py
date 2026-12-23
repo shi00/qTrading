@@ -145,6 +145,33 @@ class TestFieldTypes:
 
         assert reason is not None and "uncertainty_factors" in reason
 
+    @pytest.mark.parametrize(
+        "bad_items",
+        [[{"bad": 1}], [1], [None], [["嵌套"]], [True], ["正常因素", {"bad": 1}]],
+    )
+    def test_uncertainty_list_items_must_be_str(self, bad_items):
+        """D06-04：list 元素非字符串无法逐元素 SEC-002 清洗，契约层直接判违规。"""
+        payload = _valid_payload()
+        payload["uncertainty_factors"] = bad_items
+
+        reason = validate_analysis_output_contract(payload)
+
+        assert reason is not None
+        assert "uncertainty_factors[" in reason
+        assert "must be str" in reason
+
+    def test_uncertainty_empty_list_passes(self):
+        payload = _valid_payload()
+        payload["uncertainty_factors"] = []
+
+        assert validate_analysis_output_contract(payload) is None
+
+    def test_uncertainty_string_list_passes(self):
+        payload = _valid_payload()
+        payload["uncertainty_factors"] = ["估值偏高", "关键数据缺失"]
+
+        assert validate_analysis_output_contract(payload) is None
+
     @pytest.mark.parametrize("field", ["thinking", "summary"])
     def test_free_text_type_error_rejected(self, field):
         payload = _valid_payload()
