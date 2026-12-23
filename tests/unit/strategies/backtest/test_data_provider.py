@@ -2171,6 +2171,101 @@ class TestTableFailureIdentity:
         assert "daily retry failed" in failures["screening_data"]
 
 
+class TestAuxTableFetchFailureCategory:
+    """005-D05-05 / R21：辅助表逐日兜底查询也失败 → data_quality（不得逃逸 unreliable）。
+
+    场景：区间预载失败（``_preloaded[key] = None``）后逐日兜底查询同样失败，该辅助表
+    整段不可用。旧实现复用 ``range_preload_failed`` 前缀，被
+    ``_range_preload_warning_meta`` / ``WarningCategory`` 归为 performance_path，
+    ``_assess_credibility`` 仍判 ok（R21 BT-03：已知不可信被伪装成「无问题」）。
+    预载阶段失败属慢路径，语义保持不变。
+    """
+
+    @staticmethod
+    def _make_cache() -> MagicMock:
+        cache = MagicMock()
+        cache.screener_dao.get_screening_data = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "is_tradable": [True], "close": [10.0]})
+        )
+        cache.screener_dao.get_fundamental_screening_data = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "is_tradable": [True], "roe": [12.0]})
+        )
+        cache.quote_dao.get_northbound = AsyncMock(return_value=pd.DataFrame())
+        cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_moneyflow = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_top_list = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_block_trade = AsyncMock(return_value=pd.DataFrame())
+        return cache
+
+    @pytest.mark.asyncio
+    async def test_daily_aux_failure_uses_data_quality_prefix(self) -> None:
+        from strategies.backtest.config import WarningCategory
+
+        cache = self._make_cache()
+        cache.quote_dao.get_top_list = AsyncMock(side_effect=RuntimeError("read timeout"))
+
+        provider = BacktestDataProvider(cache)
+        await provider.build_context(date(2024, 1, 2))
+
+        warnings = [w for w in provider.range_preload_warnings if "top_list" in w]
+        assert len(warnings) == 1
+        assert warnings[0].startswith("[aux_table_fetch_failed] top_list:")
+        assert "read timeout" in warnings[0]
+        assert WarningCategory.category_of(warnings[0]) == WarningCategory.DATA_QUALITY
+
+    @pytest.mark.asyncio
+    async def test_none_payload_aux_failure_also_data_quality(self) -> None:
+        """查询返回 None（非抛错）同样是「表不可用」，不得归为慢路径提示。"""
+        from strategies.backtest.config import WarningCategory
+
+        cache = self._make_cache()
+        cache.quote_dao.get_northbound = AsyncMock(return_value=None)
+
+        provider = BacktestDataProvider(cache)
+        await provider.build_context(date(2024, 1, 2))
+
+        warnings = [w for w in provider.range_preload_warnings if "northbound_data" in w]
+        assert len(warnings) == 1
+        assert warnings[0].startswith("[aux_table_fetch_failed] northbound_data:")
+        assert WarningCategory.category_of(warnings[0]) == WarningCategory.DATA_QUALITY
+
+    @pytest.mark.asyncio
+    async def test_multi_table_failure_dedupes_per_table(self) -> None:
+        """多表失败：每表各一条告警；同一表跨交易日重复失败仍只记一条（去重不变）。"""
+        cache = self._make_cache()
+        cache.quote_dao.get_top_list = AsyncMock(side_effect=RuntimeError("read timeout"))
+        cache.quote_dao.get_block_trade = AsyncMock(side_effect=RuntimeError("conn reset"))
+
+        provider = BacktestDataProvider(cache)
+        await provider.build_context(date(2024, 1, 2))
+        await provider.build_context(date(2024, 1, 3))
+
+        aux = [w for w in provider.range_preload_warnings if w.startswith("[aux_table_fetch_failed]")]
+        assert len(aux) == 2
+        assert {w.split("] ", 1)[1].split(":", 1)[0] for w in aux} == {"top_list", "block_trade"}
+
+    @pytest.mark.asyncio
+    async def test_preload_stage_failure_keeps_slow_path_prefix(self) -> None:
+        """预载阶段失败（逐日仍可能成功）语义不变：仍 range_preload_failed / performance_path。"""
+        from strategies.backtest.config import WarningCategory
+
+        cache = MagicMock()
+        cache.stock_dao.count_expected_rows = AsyncMock(return_value=100)
+        cache.screener_dao.get_fundamental_screening_data_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_northbound_range = AsyncMock(side_effect=RuntimeError("range fetch failed"))
+        cache.market_dao.get_moneyflow_hsgt_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_moneyflow_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_top_list_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_block_trade_range = AsyncMock(return_value=pd.DataFrame())
+
+        provider = BacktestDataProvider(cache)
+        await provider.preload_range(date(2024, 1, 2), date(2024, 1, 3))
+
+        slow = [w for w in provider.range_preload_warnings if w.startswith("range_preload_failed:northbound_data")]
+        assert len(slow) == 1
+        assert WarningCategory.category_of(slow[0]) == WarningCategory.PERFORMANCE_PATH
+
+
 class TestIsTradableNullSafety:
     """005-D05-12：``is_tradable`` 空值/浮点/object 混型不得使过滤崩溃，也不得静默丢票。
 

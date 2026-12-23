@@ -64,6 +64,9 @@ class DataWarning:
         # D4-07 / R21：配置 position_sizing=market_cap_weight，但信号日市值缺失，
         # 该调仓日实际按等权执行。必须显式披露，不得让结果继续宣称市值加权。
         "position_sizing_degraded",
+        # 005-D05-05 / R21：区间预载失败后**逐日兜底查询也失败**（辅助表整段不可用）。
+        # 旧实现复用 range_preload_failed 前缀 → 被归为慢路径提示，UI 仍渲染「无问题」。
+        "aux_table_fetch_failed",
     ]
     start_date: str
     end_date: str
@@ -73,7 +76,8 @@ class DataWarning:
     # - data_quality：enrich 失败 / 停牌·涨跌停数据缺失 / 基准缺失·部分缺失 /
     #   区间缺口 range_quality_gaps / 区间覆盖未核实 range_quality_coverage_unverified
     #   （UIR-F11-005，未知按不可信处理） / 长期旧价估值 stale-estimate /
-    #   复权因子未知 qfq_adjustment_unknown（UIR-X01-105，未知 ≠ 恒等） → unreliable。
+    #   复权因子未知 qfq_adjustment_unknown（UIR-X01-105，未知 ≠ 恒等） /
+    #   辅助表逐日兜底失败 aux_table_fetch_failed（005-D05-05，表整段不可用） → unreliable。
     # - termination：portfolio_wiped_out（爆仓）→ unreliable。
     # - performance_path：preload_range_too_wide / range_preload_failed /
     #   range_preload_error（慢路径）→ 仅提示，不升级级别。
@@ -173,6 +177,10 @@ class WarningCategory:
         # 005-D05-12 / R21：is_tradable 缺失按「未命中停牌表=可交易」放行 → data_quality
         # （已知不可信，fail-closed；保证落库串回读仍为 data_quality，BT-03）。
         "tradable_flag_unknown": "data_quality",
+        # 005-D05-05 / R21：辅助表逐日兜底查询也失败（表整段不可用）→ data_quality。
+        # 与 range_preload_failed（预载阶段慢路径，仅提示）严格区分：该路径意味着本次
+        # 回测缺失该维度数据，属已知不可信，不得渲染为「无问题」。
+        "aux_table_fetch_failed": "data_quality",
     }
     # fail-closed 历史异常关键词白名单：无 [type] 前缀的真实异常一定能兜底归类，
     # 满足 R21 BT-03（不以「无前缀一律非 unreliable」为默认默认值）。
@@ -189,6 +197,9 @@ class WarningCategory:
         ("preload_range_too_wide", "performance_path"),
         ("range_preload_failed", "performance_path"),
         ("range_preload_error", "performance_path"),
+        # 005-D05-05：辅助表逐日兜底失败（无括号历史/手工拼接串）→ data_quality。
+        # 命中顺序在慢路径短语之后，且两串互不为子串，不改变既有慢路径归类。
+        ("aux_table_fetch_failed", "data_quality"),
     )
 
     @classmethod

@@ -806,6 +806,36 @@ class TestWarningCategoryFailClosed:
         assert WarningCategory.category_of(str(unknown)) == WarningCategory.UNKNOWN_NOT_VERIFIED
 
 
+class TestAuxTableFetchFailedCategory:
+    """005-D05-05 / R21：辅助表逐日兜底失败 → data_quality（不再伪装成慢路径提示）。"""
+
+    RAW = "[aux_table_fetch_failed] top_list: read timeout. Daily fetch failed; table unavailable."
+
+    def test_bracket_prefix_maps_to_data_quality(self) -> None:
+        assert WarningCategory.category_of(self.RAW) == WarningCategory.DATA_QUALITY
+        assert WarningCategory._TYPE_TO_CATEGORY["aux_table_fetch_failed"] == WarningCategory.DATA_QUALITY
+
+    def test_legacy_phrase_without_bracket_fails_closed_to_data_quality(self) -> None:
+        """无括号历史/手工拼接串经关键词白名单兜底，不得落回 None（= 非 unreliable）。"""
+        assert WarningCategory.category_of("aux_table_fetch_failed: top_list: read timeout") == (
+            WarningCategory.DATA_QUALITY
+        )
+
+    def test_structured_warning_and_persisted_round_trip_keep_data_quality(self) -> None:
+        warning = _dw("aux_table_fetch_failed")
+        assert warning.category == WarningCategory.DATA_QUALITY
+
+        persisted = _make_result(data_warnings=(warning,)).to_persist_dict()["quality_json"]["data_warnings"]
+        assert persisted == [str(warning)]
+        assert WarningCategory.category_of(persisted[0]) == WarningCategory.DATA_QUALITY
+
+    def test_preload_stage_slow_path_warning_unchanged(self) -> None:
+        assert WarningCategory.category_of("[range_preload_failed] 2024-01-02: slow") == (
+            WarningCategory.PERFORMANCE_PATH
+        )
+        assert WarningCategory.category_of("range_preload_failed:top_list: x") == WarningCategory.PERFORMANCE_PATH
+
+
 class TestBacktestResultCredibilityFlag:
     """005-D05-11：把「是否存在可信度告警」的判定从 data 层上移到策略层。
 
