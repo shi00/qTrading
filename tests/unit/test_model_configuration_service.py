@@ -50,6 +50,7 @@ from core.model_management_types import (
     MigrationTransitionError,
     ModelConfigurationConflictError,
     SyntheticTestConsent,
+    SyntheticTestContext,
 )
 from data.persistence import engine_provider
 from data.persistence.daos.base_dao import EngineDisposedError
@@ -57,6 +58,7 @@ from services.model_configuration_service import (
     ConnectionRevisionChangedError,
     ModelConfigurationService,
     _FrozenMapping,
+    _MAX_CREDENTIAL_LEASES,
     _freeze_value,
     _lease_expired,
     _outcome_from_cas,
@@ -64,6 +66,7 @@ from services.model_configuration_service import (
 )
 from utils.config_models import ModelManagementSaveResult
 import utils.config_handler as cfg_mod
+from utils.loop_local import get_loop_local
 
 CONN_A = "11111111-1111-4111-8111-111111111111"
 CONN_B = "22222222-2222-4222-8222-222222222222"
@@ -446,6 +449,88 @@ class TestTemporaryCredentialDiscard:
         assert kr.get_password(cfg_mod.KEYRING_SERVICE_NAME, item) == "sk-save"
         assert service._credential_leases["op-save"] == (ref, ver)
         assert kr.deleted == []
+
+
+class TestBoundedInternalRegistries:
+    """D06-12：准备锁 / 临时许可 / 凭据租约不得随 operation_id 无界增长。"""
+
+    @staticmethod
+    def _prepare_locks() -> dict:
+        return get_loop_local("model_config_prepare_locks", dict)
+
+    @pytest.mark.asyncio
+    async def test_prepare_lock_entry_released_after_use(self, service, monkeypatch):
+        """引用计数归零即从 loop-local 移除；重建锁不破坏租约幂等。"""
+        monkeypatch.setattr(cfg_mod, "keyring", _TrackingKeyring())
+
+        ref, ver = await service.prepare_credential_version("op-lock", "sk-1")
+
+        assert "op-lock" not in self._prepare_locks()
+        ref2, ver2 = await service.prepare_credential_version("op-lock", "sk-1")
+        assert (ref2, ver2) == (ref, ver)
+        assert "op-lock" not in self._prepare_locks()
+
+    @pytest.mark.asyncio
+    async def test_prepare_lock_entry_released_after_concurrent_waiters(self, service, monkeypatch):
+        """多个等待者共享同一条目，全部退出后才释放（不早退导致串行失效）。"""
+        monkeypatch.setattr(cfg_mod, "keyring", _SlowKeyring(delay=0.01))
+        calls = [asyncio.create_task(service.prepare_credential_version("op-lock-c", f"sk-{i}")) for i in range(5)]
+
+        results = await asyncio.gather(*calls)
+
+        assert len({ver for _, ver in results}) == 1  # 仍严格串行复用同一版本
+        assert "op-lock-c" not in self._prepare_locks()
+
+    @pytest.mark.asyncio
+    async def test_create_purges_expired_unconsumed_consent(self, service):
+        """只创建不消费的过期许可在下次创建时被清理（注册表有界）。"""
+        draft_conn = _base_connection(CONN_B, "http://127.0.0.1:8000/v1", adapter_kind="gguf_chat")
+        now = asyncio.get_running_loop().time()
+        expired_ctx = await service.begin_synthetic_test(draft_connection=draft_conn, task_id="news_annotation")
+        expired = service.create_synthetic_test_consent(
+            expired_ctx, target_fingerprint="http://127.0.0.1:8000:8000", deadline=now - 1.0
+        )
+        assert service._pending_synthetic_consents[expired.test_operation_id] is expired
+
+        fresh_ctx = await service.begin_synthetic_test(draft_connection=draft_conn, task_id="news_annotation")
+        fresh = service.create_synthetic_test_consent(
+            fresh_ctx, target_fingerprint="http://127.0.0.1:8000:8000", deadline=now + 60.0
+        )
+
+        assert expired.test_operation_id not in service._pending_synthetic_consents
+        assert service._pending_synthetic_consents[fresh.test_operation_id] is fresh
+
+    @pytest.mark.asyncio
+    async def test_credential_leases_bounded_evict_oldest(self, service, monkeypatch):
+        """租约上限：超限淘汰最旧，最近登记的可复用。"""
+        monkeypatch.setattr(cfg_mod, "keyring", _TrackingKeyring())
+        for i in range(_MAX_CREDENTIAL_LEASES + 5):
+            await service.prepare_credential_version(f"op-bound-{i}", f"sk-{i}")
+
+        leases = service._credential_leases
+        assert len(leases) == _MAX_CREDENTIAL_LEASES
+        assert "op-bound-0" not in leases
+        assert f"op-bound-{_MAX_CREDENTIAL_LEASES + 4}" in leases
+
+    def test_create_consent_without_running_loop_keeps_registration(self, service):
+        """无运行循环时 deadline 不可比：保留登记且不抛错（消费侧仍按过期拒绝）。"""
+        ctx = SyntheticTestContext(
+            test_operation_id="op-noloop",
+            invocation_id="inv-noloop",
+            host_identity=socket.gethostname(),
+            draft_connection_id=CONN_B,
+            draft_connection_revision=1,
+            draft_fingerprint="fp",
+            task_id="news_annotation",
+            credential_version=None,
+            config_revision=1,
+        )
+
+        consent = service.create_synthetic_test_consent(
+            ctx, target_fingerprint="http://127.0.0.1:8000:8000", deadline=0.0
+        )
+
+        assert service._pending_synthetic_consents[consent.test_operation_id] is consent
 
 
 class TestEgressGrantAndAuthorize:

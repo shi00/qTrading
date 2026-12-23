@@ -18,7 +18,9 @@ import json
 import re
 import socket
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections import OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import asynccontextmanager
 from decimal import Decimal
 from types import MappingProxyType
 from typing import Any, Final
@@ -74,6 +76,10 @@ _MONTH_SEAL_PATTERN = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 _LEGACY_COST_KEY_PREFIX: Final[str] = "ai_cost"
 _LEGACY_UNPRICED_CALLS_KEY_PREFIX: Final[str] = "ai_unpriced_calls"
 _LEGACY_UNPRICED_TOKENS_KEY_PREFIX: Final[str] = "ai_unpriced_tokens"
+
+# MM-12 凭据租约上限：租约仅用于「同 operation_id 安全重试不重复创建 keyring 项」，
+# 进程内最近活跃的 N 个操作足够覆盖重试窗口；超限淘汰最旧（内存有界）。
+_MAX_CREDENTIAL_LEASES: Final[int] = 256
 
 
 class _FrozenMapping(dict):
@@ -247,6 +253,22 @@ class ConnectionRevisionChangedError(Exception):
         self.actual_revision = actual_revision
 
 
+class _PrepareLockEntry:
+    """per-``operation_id`` 准备锁 + 引用计数（R11：loop-local 存储，非常量类属性）。
+
+    引用计数覆盖「持锁者 + 全部等待者」；最后一个使用者离开时调用方把条目从
+    loop-local dict 移除，避免每个调用过的 operation_id 永久驻留一条
+    ``asyncio.Lock``（无界增长）。计数增减与移除之间无 await 点，事件循环
+    单线程语义下不存在交错窗口。
+    """
+
+    __slots__ = ("lock", "refs")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.refs = 0
+
+
 class ModelConfigurationService:
     """统一模型配置 / 凭据 / 授权应用服务（非单例，DI 组装）。"""
 
@@ -259,7 +281,10 @@ class ModelConfigurationService:
     ) -> None:
         # 同 operation_id 的安全重试复用同一凭据版本（MM-12）：进程内租约映射，
         # 不持久化；服务实例销毁即释放（keyring 项由保守清理策略保留）。
-        self._credential_leases: dict[str, tuple[str, str]] = {}
+        # 有界 OrderedDict（LRU）：仅保留最近活跃的 _MAX_CREDENTIAL_LEASES 个操作，
+        # 防止长生命周期服务随操作数累积无界增长（淘汰后同 id 重试会新建版本，
+        # 仅多一条保守保留的 keyring 项，不破坏正确性）。
+        self._credential_leases: OrderedDict[str, tuple[str, str]] = OrderedDict()
         # D6-03：临时（单次测试）凭据版本登记 + 在途写入任务。版本号在写入前登记，
         # 使调用方取消后仍可定位并幂等删除 keyring 项；写入任务由 shield 保活，
         # 清理方等待其完成后再删除，覆盖「取消后迟到写入」的孤儿密钥竞态。
@@ -268,6 +293,7 @@ class ModelConfigurationService:
         # F15：单次测试许可注册表（一次性消费事实源）：create 时登记、consume 时
         # 出示即移除；实例级（服务非单例）且纯内存。业务授权通道 authorize_attempt
         # 不读取本注册表——业务调用不能借用测试许可（业务 grant 与测试 consent 两通道）。
+        # 未消费即过期的许可由 create 入口顺带清理（避免只创建不消费时无界累积）。
         self._pending_synthetic_consents: dict[str, SyntheticTestConsent] = {}
         # F13 激活编排可选 DI（默认 None → 运行时经 CacheManager 惰性解析；
         # 测试经此注入 mock，避免真实 DB 依赖）：
@@ -945,9 +971,10 @@ class ModelConfigurationService:
         无占位残留，后续同 id 调用可重新创建。锁经 ``get_loop_local`` 绑定当前
         事件循环（R11），锁内不触碰文件锁 / RWLock，不与既有锁顺序（F10）交互。
         """
-        async with self._get_prepare_lock(operation_id):
+        async with self._prepare_lock(operation_id):
             existing = self._credential_leases.get(operation_id)
             if existing is not None:
+                self._credential_leases.move_to_end(operation_id)  # LRU：命中即刷新最近使用
                 return existing
 
             version = str(uuid.uuid4())
@@ -959,7 +986,7 @@ class ModelConfigurationService:
             if not temporary:
                 await ThreadPoolManager().run_async(TaskType.IO, _write)
                 ref_version = (f"keyring:{item}", version)
-                self._credential_leases[operation_id] = ref_version
+                self._remember_credential_lease(operation_id, ref_version)
                 return ref_version
 
             # D6-03：临时凭据——版本先行登记（取消后清理方可定位），写入 shield 保活
@@ -978,7 +1005,7 @@ class ModelConfigurationService:
                 raise
             self._pending_credential_writes.pop(operation_id, None)
             ref_version = (f"keyring:{item}", version)
-            self._credential_leases[operation_id] = ref_version
+            self._remember_credential_lease(operation_id, ref_version)
             return ref_version
 
     async def discard_prepared_credential(self, operation_id: str) -> None:
@@ -989,7 +1016,7 @@ class ModelConfigurationService:
         「先删后写」的迟到写入留下孤儿项；重复调用 / 无登记均为无操作。
         删除经 IO 线程池执行（R16），失败仅降级记录（不改变测试终态，R9 脱敏）。
         """
-        async with self._get_prepare_lock(operation_id):
+        async with self._prepare_lock(operation_id):
             write_task = self._pending_credential_writes.pop(operation_id, None)
             version = self._temporary_credential_versions.pop(operation_id, None)
             if version is not None:
@@ -1020,15 +1047,50 @@ class ModelConfigurationService:
 
         await ThreadPoolManager().run_async(TaskType.IO, _delete)
 
-    def _get_prepare_lock(self, operation_id: str) -> asyncio.Lock:
-        """按 operation_id 取绑定当前事件循环的准备锁（R11：loop-local，
-        不得作为类属性跨循环复用；同 task_manager 组锁的 dict 惰性创建先例）。"""
-        locks: dict[str, asyncio.Lock] = get_loop_local("model_config_prepare_locks", dict)
-        lock = locks.get(operation_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            locks[operation_id] = lock
-        return lock
+    def _remember_credential_lease(self, operation_id: str, lease: tuple[str, str]) -> None:
+        """登记凭据租约并维持上限（MM-12 内存有界）：超限淘汰最旧条目。"""
+        self._credential_leases[operation_id] = lease
+        self._credential_leases.move_to_end(operation_id)
+        while len(self._credential_leases) > _MAX_CREDENTIAL_LEASES:
+            self._credential_leases.popitem(last=False)
+
+    def _purge_expired_synthetic_consents(self) -> None:
+        """清理未消费且已过期的单次测试许可（deadline 为事件循环单调钟）。
+
+        无运行循环时无法比较 deadline，保留登记（消费侧仍会以「已过期」拒绝）。
+        """
+        try:
+            now = asyncio.get_running_loop().time()
+        except RuntimeError:
+            return
+        expired = [op_id for op_id, consent in self._pending_synthetic_consents.items() if consent.deadline < now]
+        for op_id in expired:
+            self._pending_synthetic_consents.pop(op_id, None)
+
+    @asynccontextmanager
+    async def _prepare_lock(self, operation_id: str) -> AsyncIterator[None]:
+        """按 operation_id 串行化凭据准备/清理（R11：loop-local，不得作为类属性
+        跨循环复用；同 task_manager 组锁的 dict 惰性创建先例）。
+
+        引用计数：持锁者与等待者共用同一条目，最后一个使用者离开时把条目从
+        loop-local dict 移除（计数归零即释放），避免每条 operation_id 的
+        ``asyncio.Lock`` 永久驻留造成无界增长。计数增减与移除之间无 await 点，
+        事件循环单线程语义下无交错窗口；锁释放后到移除前新到的调用方会创建
+        全新条目，而前持有者已退出临界区，串行语义不变。
+        """
+        entries: dict[str, _PrepareLockEntry] = get_loop_local("model_config_prepare_locks", dict)
+        entry = entries.get(operation_id)
+        if entry is None:
+            entry = _PrepareLockEntry()
+            entries[operation_id] = entry
+        entry.refs += 1
+        try:
+            async with entry.lock:
+                yield
+        finally:
+            entry.refs -= 1
+            if entry.refs <= 0:
+                entries.pop(operation_id, None)
 
     # ------------------------------------------------------------------
     # 单次测试上下文（§4.4，MM-09：不写 grants、不改 config_revision、不落盘）
@@ -1110,7 +1172,9 @@ class ModelConfigurationService:
 
         F15：许可同时登记进实例级注册表（``test_operation_id`` 键），仅本实例的
         :meth:`consume_synthetic_test_consent` 可消费；业务授权通道不可见。
+        登记前顺带清理已过期的未消费许可（只创建不消费也不会无界累积）。
         """
+        self._purge_expired_synthetic_consents()
         consent = SyntheticTestConsent(
             test_operation_id=ctx.test_operation_id,
             host_identity=ctx.host_identity,
