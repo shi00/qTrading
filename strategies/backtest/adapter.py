@@ -21,6 +21,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _finite_total_mv_expr() -> pl.Expr:
+    """005-D05-09 / R21：total_mv 统一为 Float64，并把 NaN / ±inf 落为 null。
+
+    ``total_mv`` 是市值加权的分母输入：±inf 不是「测得的大市值」而是未知值，原样透传会让
+    分母变成 inf、权重变成 NaN；填 0 又会把「未知」伪装成「测得为零」。故只保留有限值，
+    其余置 null，交由 ``MarketCapWeightSizer`` 显式兜底并披露。
+    """
+    mv = pl.col("total_mv").cast(pl.Float64, strict=False)
+    return pl.when(mv.is_finite()).then(mv).otherwise(None)
+
+
 class BacktestRequiredDataError(RuntimeError):
     """回测必需数据取数失败/缺失（D12-001）。
 
@@ -141,9 +152,18 @@ class BacktestStrategyAdapter:
         screening_data 由 data_provider 以 ``signal_date`` 为口径构建（daily_indicators
         as-of T），属时点正确数据。仅补齐缺失值，不覆盖策略自身已给出的非空 total_mv；
         无法补齐时保留 null，由 sizer 降级并显式披露（R21），不使用执行日行情冒充。
+
+        005-D05-09 / R21：``total_mv`` 的 NaN / ±inf 一并视为缺失（见
+        :func:`_finite_total_mv_expr`）——非有限值既不是有效市值，也不得原样透传给 sizer。
         """
         if signal_df.is_empty():
             return signal_df
+
+        # 005-D05-09：信号侧自带 total_mv 先规范化。即便下方因无快照可补而提前返回，
+        # 也不得把 ±inf 原样透传给 sizer。
+        if "total_mv" in signal_df.columns:
+            signal_df = signal_df.with_columns(_finite_total_mv_expr().alias("total_mv"))
+
         screening = context.get("screening_data")
         if screening is None or bool(getattr(screening, "empty", True)):
             return signal_df
@@ -152,16 +172,15 @@ class BacktestStrategyAdapter:
 
         snapshot = (
             pl.from_pandas(screening[["ts_code", "total_mv"]])
-            .with_columns(pl.col("total_mv").cast(pl.Float64, strict=False).fill_nan(None))
+            .with_columns(_finite_total_mv_expr().alias("total_mv"))
             .unique(subset=["ts_code"])
         )
         if "total_mv" in signal_df.columns:
-            # 策略已输出 total_mv：仅用信号日快照补齐缺失（null/NaN），不覆盖非空值。
-            signal_mv = pl.col("total_mv").cast(pl.Float64, strict=False).fill_nan(None)
+            # 策略已输出 total_mv：仅用信号日快照补齐缺失（null），不覆盖非空值。
             merged = signal_df.join(snapshot.rename({"total_mv": "_snapshot_total_mv"}), on="ts_code", how="left")
-            return merged.with_columns(pl.coalesce([signal_mv, pl.col("_snapshot_total_mv")]).alias("total_mv")).drop(
-                "_snapshot_total_mv"
-            )
+            return merged.with_columns(
+                pl.coalesce([pl.col("total_mv"), pl.col("_snapshot_total_mv")]).alias("total_mv")
+            ).drop("_snapshot_total_mv")
         return signal_df.join(snapshot, on="ts_code", how="left")
 
     @staticmethod
@@ -296,6 +315,30 @@ class BacktestStrategyAdapter:
             num_rows = len(df)
             if num_rows == 0:
                 return pl.DataFrame()
+
+        # 005-D05-09：策略输出可能含重复 ts_code（多因子并行 / 多来源合并 / join 未收敛），
+        # 同一标的会占据多个持仓槽位（挤掉其它候选）。下游三重失真：
+        #   ① portfolio 以 ts_code 为键做字典推导，弱信号行覆写强信号行的权重；
+        #   ② engine 的 ic_sample_sizes 按行计数，重复行使同期 IC 样本量虚增；
+        #   ③ head(max_position_count) 截取时同一标的重复占位。
+        # 去重时机须在「剔除非有限分数 + 按分数降序排序」之后：keep="first" 才是最强信号
+        # （无打分列时保留策略自身顺序的首行）；maintain_order=True 保住既有顺序，使下方
+        # rank（rank 大 = 信号强）语义不变。
+        # 005-D05-09（R2）：去重会静默改变候选集，策略侧重复输出的数据质量缺陷必须可观测
+        # ——记录丢弃条数与前 5 个 ts_code（仅日志，不改变去重结果与排序）。
+        rows_before_dedupe = df.height
+        deduped = df.unique(subset=["ts_code"], keep="first", maintain_order=True)
+        dropped_rows = rows_before_dedupe - deduped.height
+        if dropped_rows > 0:
+            dup_codes = df.filter(pl.col("ts_code").is_duplicated()).get_column("ts_code").unique(maintain_order=True)
+            logger.warning(
+                "[BacktestAdapter] Dropped %d duplicate signal row(s) across %d ts_code(s), keep strongest/first: %s",
+                dropped_rows,
+                dup_codes.len(),
+                dup_codes.to_list()[:5],
+            )
+        df = deduped
+        num_rows = len(df)
 
         ts_codes = df["ts_code"].to_list()
         score_col = df[score_col_name].to_list() if score_col_name else None

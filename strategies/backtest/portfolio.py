@@ -127,6 +127,8 @@ class PortfolioSimulator:
         # D4-07 / R21：仓位分配方式实际生效统计。attempts=成功进入 sizer 的调仓日数；
         # degraded_attempts=其中降级为等权（如信号日市值缺失）的调仓日数。供 engine
         # 汇总为 data_warnings 并在结果元数据标注实际生效加权方式。
+        # 005-D05-09：部分标的缺市值（以候选均值近似，仍按市值加权）不计入
+        # degraded_attempts——它只产出 [position_sizing_degraded] 告警，不改加权方式。
         self.position_sizing_attempts: int = 0
         self.position_sizing_degraded_attempts: int = 0
         self._sizing_degraded_reasons: set[str] = set()
@@ -184,7 +186,11 @@ class PortfolioSimulator:
             self._handle_empty_signal(exec_date, day_quotes)
             return
 
-        from strategies.backtest.position_sizer import apply_max_weight_constraint, get_sizer
+        from strategies.backtest.position_sizer import (
+            PARTIAL_MARKET_CAP_FALLBACK_REASON,
+            apply_max_weight_constraint,
+            get_sizer,
+        )
 
         signals_sorted = day_signals.sort("signal_rank", descending=True).head(self.config.max_position_count)
         sizer = get_sizer(self.config.position_sizing)
@@ -193,10 +199,23 @@ class PortfolioSimulator:
         # 记录统计并按原因去重产出告警，engine 汇入 BacktestResult.data_warnings。
         self.position_sizing_attempts += 1
         degraded_reason = getattr(sizer, "degraded_reason", None)
-        if isinstance(degraded_reason, str):
+        # 005-D05-09 / R21 BT-03：部分标的缺可用市值 → 权重仍按市值加权，只是含「候选均值
+        # 近似」的合成市值。它同样必须进 data_warnings，但不得计入 equal-weight 降级计数：
+        # 否则 effective_position_sizing 会被误标为 equal_weight（把「近似市值加权」说成
+        # 「配置未生效」）。
+        is_partial_fallback = degraded_reason == PARTIAL_MARKET_CAP_FALLBACK_REASON
+        if isinstance(degraded_reason, str) and not is_partial_fallback:
             self.position_sizing_degraded_attempts += 1
-            if degraded_reason not in self._sizing_degraded_reasons:
-                self._sizing_degraded_reasons.add(degraded_reason)
+        if isinstance(degraded_reason, str) and degraded_reason not in self._sizing_degraded_reasons:
+            self._sizing_degraded_reasons.add(degraded_reason)
+            if is_partial_fallback:
+                partial_count = int(getattr(sizer, "partial_fallback_count", 0) or 0)
+                self.warnings.append(
+                    f"[position_sizing_degraded] {exec_date}: position_sizing="
+                    f"{self.config.position_sizing} 部分标的缺可用信号日市值（{degraded_reason}，"
+                    f"{partial_count} 只），已用候选均值市值近似，权重仍按市值加权"
+                )
+            else:
                 self.warnings.append(
                     f"[position_sizing_degraded] {exec_date}: position_sizing="
                     f"{self.config.position_sizing} 无法按信号日市值执行（{degraded_reason}），"

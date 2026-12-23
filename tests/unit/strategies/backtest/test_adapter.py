@@ -1,6 +1,7 @@
 """BacktestStrategyAdapter 单元测试"""
 # pyright: reportArgumentType=false
 
+import logging
 from datetime import date
 
 import pandas as pd
@@ -1407,3 +1408,265 @@ class TestNonFiniteScoreFiltering:
         assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ", "000003.SZ"]
         assert result["signal_rank"].to_list() == [3, 2, 1]
         assert result["has_real_score"].to_list() == [False, False, False]
+
+
+class TestSignalDeduplication:
+    """005-D05-09：策略输出重复 ``ts_code`` 必须去重，同一标的只占一个持仓槽位。
+
+    重复行来源：多因子并行产出、多来源合并、策略 join 未收敛。去重前的三重失真：
+    ① ``portfolio._rebalance_diff`` 按 ``head(max_position_count)`` 截取，同一标的占多个
+       槽位会挤掉其它标的；
+    ② ``MarketCapWeightSizer`` 之后 ``portfolio`` 以 ``ts_code`` 为键做字典推导，弱信号行
+       会覆写强信号行的权重；
+    ③ ``engine._calc_ic_series`` 的 ``ic_sample_sizes`` 按行计数，重复行使 IC 被重复计权
+       （同期 IC 的样本量虚增，``ic_median_n`` 随之失真）。
+
+    去重必须在「剔除非有限分数 + 按分数降序排序」之后执行：``keep="first"`` 才等价于
+    「保留最强信号」。
+    """
+
+    @pytest.fixture
+    def adapter(self) -> BacktestStrategyAdapter:
+        return BacktestStrategyAdapter()
+
+    def _normalize(self, adapter: BacktestStrategyAdapter, result_df) -> pl.DataFrame:
+        return adapter._normalize_signal_output(
+            result_df,
+            signal_date=date(2024, 1, 1),
+            execution_date=date(2024, 1, 2),
+        )
+
+    def test_duplicate_ts_code_keeps_strongest_signal(self, adapter: BacktestStrategyAdapter) -> None:
+        """同标的重复行只保留打分最高的一行，且其附属列（total_mv）同步保留。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ"],
+                "score": [0.9, 0.5, 0.2],
+                "total_mv": [111.0, 222.0, 333.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ"]
+        assert result["score"].to_list() == [0.9, 0.5]
+        assert result["total_mv"].to_list() == [111.0, 222.0]
+        assert result["signal_rank"].to_list() == [2, 1]
+
+    def test_duplicate_equal_scores_keep_first_occurrence(self, adapter: BacktestStrategyAdapter) -> None:
+        """同分重复行保持策略原序中的首行（稳定去重，不因去重引入二次排序抖动）。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ"],
+                "score": [0.5, 0.5, 0.5],
+                "total_mv": [111.0, 222.0, 333.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ"]
+        assert result["total_mv"].to_list() == [111.0, 222.0]
+        assert result["signal_rank"].to_list() == [2, 1]
+
+    def test_dedupe_runs_after_non_finite_filter(self, adapter: BacktestStrategyAdapter) -> None:
+        """非有限分数先被剔除再按 ts_code 去重：标的不会因强行为 NaN 而整体消失。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ", "000002.SZ"],
+                "score": [float("nan"), 0.7, 0.3],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ"]
+        assert result["score"].to_list() == [0.7, 0.3]
+        assert result["signal_rank"].to_list() == [2, 1]
+
+    def test_dedupe_keeps_descending_order_and_contiguous_ranks(self, adapter: BacktestStrategyAdapter) -> None:
+        """去重后仍严格按分数降序、rank 为 1..N 连续（rank 大 = 信号强）。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000003.SZ", "000001.SZ", "000002.SZ", "000001.SZ", "000003.SZ"],
+                "score": [0.4, 0.9, 0.6, 0.1, 0.2],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ", "000003.SZ"]
+        assert result["score"].to_list() == [0.9, 0.6, 0.4]
+        assert result["signal_rank"].to_list() == [3, 2, 1]
+
+    def test_deduped_rows_equal_unique_codes(self, adapter: BacktestStrategyAdapter) -> None:
+        """去重后行数 = 唯一 ts_code 数：IC 样本数按行计数，不得因重复行虚增。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ", "000003.SZ", "000002.SZ"],
+                "score": [0.1, 0.2, 0.9, 0.3, 0.8],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result.height == 3
+        assert result["ts_code"].is_unique().all()
+        assert sorted(result["signal_rank"].to_list()) == [1, 2, 3]
+
+    def test_duplicate_after_dedupe_leaves_single_row(self, adapter: BacktestStrategyAdapter) -> None:
+        """去重后仅剩 1 行时 rank 为 1，不得残留第二槽位。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000001.SZ"],
+                "score": [0.3, 0.1],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result.height == 1
+        assert result["ts_code"].to_list() == ["000001.SZ"]
+        assert result["score"].to_list() == [0.3]
+        assert result["signal_rank"].to_list() == [1]
+
+    def test_no_score_column_dedupes_by_original_order(self, adapter: BacktestStrategyAdapter) -> None:
+        """无打分列时按策略原序 keep first（策略自身排序偏好即最优），rank 连续且 has_real_score=False。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ"],
+                "dv_ttm": [20.0, 10.0, 5.0],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ"]
+        assert result["signal_rank"].to_list() == [2, 1]
+        assert result["has_real_score"].to_list() == [False, False]
+
+
+class TestSignalDeduplicationObservability:
+    """005-D05-09（R2）：丢弃重复 ``ts_code`` 必须可观测——已去重的行数变化只落日志。
+
+    去重本身是正确的（同一标的只能占一个持仓槽位），但它会静默改变候选集：策略侧
+    「多因子并行 / 多来源合并未收敛」的数据质量缺陷若不留任何痕迹，AB 对比与 IC 归因
+    都无从解释候选数为何变少。因此去重时须记录丢弃条数与前几个 ``ts_code``，
+    且不得改变去重结果与排序（keep=strongest/first、maintain_order=True）。
+    """
+
+    @pytest.fixture
+    def adapter(self) -> BacktestStrategyAdapter:
+        return BacktestStrategyAdapter()
+
+    def _normalize(self, adapter: BacktestStrategyAdapter, result_df) -> pl.DataFrame:
+        return adapter._normalize_signal_output(
+            result_df,
+            signal_date=date(2024, 1, 1),
+            execution_date=date(2024, 1, 2),
+        )
+
+    def test_duplicate_drop_logged_with_count_and_codes(
+        self, adapter: BacktestStrategyAdapter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ", "000003.SZ", "000002.SZ"],
+                "score": [0.9, 0.5, 0.2, 0.1, 0.05],
+            }
+        )
+
+        with caplog.at_level(logging.WARNING, logger="strategies.backtest.adapter"):
+            result = self._normalize(adapter, result_df)
+
+        assert "Dropped 2 duplicate signal row(s)" in caplog.text
+        assert "000001.SZ" in caplog.text
+        assert "000002.SZ" in caplog.text
+        # 去重结果与排序不受日志影响：仍保留最强信号、rank 连续降序
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ", "000003.SZ"]
+        assert result["signal_rank"].to_list() == [3, 2, 1]
+
+    def test_no_duplicate_leaves_no_dedupe_log(
+        self, adapter: BacktestStrategyAdapter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        result_df = pl.DataFrame({"ts_code": ["000001.SZ", "000002.SZ"], "score": [0.9, 0.5]})
+
+        with caplog.at_level(logging.WARNING, logger="strategies.backtest.adapter"):
+            self._normalize(adapter, result_df)
+
+        assert "duplicate signal row" not in caplog.text
+
+    def test_logged_codes_capped_at_first_five(
+        self, adapter: BacktestStrategyAdapter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """重复标的很多时日志只列前 5 个，避免告警文本膨胀。"""
+        codes = [f"00000{i}.SZ" for i in range(1, 8)]
+        result_df = pl.DataFrame(
+            {
+                "ts_code": codes + codes,
+                "score": [float(10 - i) for i in range(7)] + [float(i) for i in range(7)],
+            }
+        )
+
+        with caplog.at_level(logging.WARNING, logger="strategies.backtest.adapter"):
+            self._normalize(adapter, result_df)
+
+        assert "Dropped 7 duplicate signal row(s)" in caplog.text
+        assert "000005.SZ" in caplog.text
+        assert "000006.SZ" not in caplog.text
+
+
+class TestSignalDateTotalMvFiniteness:
+    """005-D05-09 / R21：total_mv 的 NaN/±inf 不是可用市值，补齐时必须落为 null。
+
+    不使用 0 填充：0 是「测得为零」的业务合法值，用它冒充「未知」会让市值加权把该股
+    排除在分母外而不留任何痕迹。落为 null 后由 ``MarketCapWeightSizer`` 显式兜底并披露。
+    """
+
+    @pytest.fixture
+    def adapter(self) -> BacktestStrategyAdapter:
+        return BacktestStrategyAdapter()
+
+    def test_snapshot_positive_inf_becomes_null(self, adapter: BacktestStrategyAdapter) -> None:
+        """信号日快照的 +inf 市值置 null（不得进入加权分母）。"""
+        signal_df = pl.DataFrame({"ts_code": ["000001.SZ", "000002.SZ"]})
+        screening = pd.DataFrame(
+            {"ts_code": ["000001.SZ", "000002.SZ"], "total_mv": [float("inf"), 200.0]},
+        )
+
+        result = adapter._attach_signal_date_total_mv(signal_df, {"screening_data": screening})
+
+        assert result["total_mv"].to_list() == [None, 200.0]
+        assert result.schema["total_mv"] == pl.Float64
+
+    def test_snapshot_nan_and_negative_inf_become_null(self, adapter: BacktestStrategyAdapter) -> None:
+        """快照侧 NaN 与 -inf 同样置 null。"""
+        signal_df = pl.DataFrame({"ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"]})
+        screening = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "total_mv": [float("nan"), float("-inf"), 300.0],
+            }
+        )
+
+        result = adapter._attach_signal_date_total_mv(signal_df, {"screening_data": screening})
+
+        assert result["total_mv"].to_list() == [None, None, 300.0]
+
+    def test_strategy_non_finite_mv_replaced_by_snapshot(self, adapter: BacktestStrategyAdapter) -> None:
+        """策略自带的非有限市值视为缺失，由信号日快照的真实市值补齐（同为 T 日口径，R24 无碍）。"""
+        signal_df = pl.DataFrame({"ts_code": ["000001.SZ"], "total_mv": [float("inf")]})
+        screening = pd.DataFrame({"ts_code": ["000001.SZ"], "total_mv": [500.0]})
+
+        result = adapter._attach_signal_date_total_mv(signal_df, {"screening_data": screening})
+
+        assert result["total_mv"].to_list() == [500.0]
+
+    def test_non_finite_mv_without_snapshot_stays_null(self, adapter: BacktestStrategyAdapter) -> None:
+        """无信号日快照可补时，策略自带的 -inf 市值同样置 null，不得原样透传给 sizer。"""
+        signal_df = pl.DataFrame({"ts_code": ["000001.SZ"], "total_mv": [float("-inf")]})
+        screening = pd.DataFrame({"ts_code": ["000001.SZ"]})
+
+        result = adapter._attach_signal_date_total_mv(signal_df, {"screening_data": screening})
+
+        assert result["total_mv"].to_list() == [None]
