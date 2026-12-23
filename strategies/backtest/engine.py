@@ -1609,6 +1609,10 @@ class VectorBacktestEngine:
         否则相对指标（信息比率/跟踪误差/月度超额）会把策略自身收益误判为超额收益。
         缺失情况通过返回的 DataWarning 上报，由调用方接入 all_warnings，
         最终驱动 backtest_view_model 的 `unreliable` 判定。
+
+        005-D05-10：`trade_date` 先归一为 Date（Utf8/Datetime/Date 均可），同日期去重；
+        `pct_chg` 的非有限值（NaN/±inf）与无法解析的日期一并按「缺失」计（null +
+        benchmark_data_partial），不再透传为有效涨跌。
         """
         if benchmark_df.is_empty():
             return (
@@ -1622,11 +1626,39 @@ class VectorBacktestEngine:
                 ),
             )
 
-        # 标准化 benchmark_df 的 trade_date 列为 date 类型
-        bm = benchmark_df
-        if bm["trade_date"].dtype == pl.Utf8:
-            # str.replace 只替换首个匹配（"2024-01-05"→"202401-05"），必须用 replace_all
-            bm = bm.with_columns(pl.col("trade_date").str.replace_all("-", "").str.to_date("%Y%m%d"))
+        # 005-D05-10: 基准 trade_date 统一归一为 pl.Date，覆盖实际可能出现的三种输入——
+        # Utf8（"20240102" / "2024-01-02"）、Datetime（含带时区，取其日历时区的日历日）、
+        # 已是 Date。此前只处理 Utf8，Datetime/Date 输入会与 date 型净值曲线 join 时因
+        # dtype 不一致抛 SchemaError；解析失败的行置 null（按缺失上报），不得中断回测。
+        td_dtype = benchmark_df["trade_date"].dtype
+        if isinstance(td_dtype, pl.Datetime):
+            date_expr = pl.col("trade_date").dt.date()
+        elif td_dtype == pl.Date:
+            date_expr = pl.col("trade_date")
+        else:
+            # str.replace 只替换首个匹配（"2024-01-05"→"202401-05"），必须用 replace_all；
+            # strict=False：无法解析的日期转 null（缺失），而非抛错。
+            date_expr = (
+                pl.col("trade_date").cast(pl.String).str.replace_all("-", "").str.to_date("%Y%m%d", strict=False)
+            )
+        bm = benchmark_df.with_columns(date_expr.alias("trade_date"))
+
+        # 005-D05-10 / R21: pct_chg 统一为 Float64，非有限值（NaN/±inf）置 null——NaN 既不是
+        # 「零涨跌」也不是有效观测，透传会让信息比率与月度统计的 fill_nan(0.0) 把「已知不可信」
+        # 渲染成「基准零涨跌」，并使 partial 告警漏报（null_count 不计 NaN）。
+        pct_chg = pl.col("pct_chg").cast(pl.Float64, strict=False)
+        bm = bm.with_columns(
+            pl.when(pct_chg.is_finite()).then(pct_chg).otherwise(None).alias("pct_chg"),
+        )
+
+        # 005-D05-10: 基准同一 trade_date 重复（多源合并/回补）会让 join 行数膨胀，破坏
+        # 「返回序列按行位置与 trade_dates 对齐」的契约，故去重保留最后一条；排序让有效值
+        # 排在后面，避免「最后一条缺失」覆盖同日期已有有效涨跌而伪造 partial 缺失。
+        bm = bm.sort(pl.col("pct_chg").is_null(), descending=True, maintain_order=True).unique(
+            subset=["trade_date"],
+            keep="last",
+            maintain_order=True,
+        )
 
         # 构建 trade_dates DataFrame 并 join；缺失日产生 null，不填充
         # D4.2: 返回值按行位置与 trade_dates 对齐（下游 _calc_period_stats 按位置拼接），
@@ -1635,7 +1667,9 @@ class VectorBacktestEngine:
         joined = trade_dates_df.join(bm, on="trade_date", how="left", maintain_order="left")
         returns = joined["pct_chg"] / 100
 
-        missing = int(joined["pct_chg"].null_count())
+        # 005-D05-10: pct_chg 已在 join 前归零为非有限→null，故此处 null 数即「基准缺失
+        # （含无法解析日期、NaN/±inf）」交易日数，保证 NaN 也能触发 benchmark_data_partial。
+        missing = int(returns.null_count())
         warning = None
         if missing:
             warning = DataWarning(

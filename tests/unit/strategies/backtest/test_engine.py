@@ -1309,6 +1309,147 @@ class TestCalcBenchmarkReturns:
         assert returns[0] == 0.015
         assert warning is None
 
+    def test_benchmark_datetime_trade_date_normalized(self):
+        """005-D05-10: Datetime（无时区）基准日期须归一为 Date 后对齐，不得抛 SchemaError。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": pl.Series(
+                    [datetime(2024, 1, 2), datetime(2024, 1, 3)],
+                    dtype=pl.Datetime("us"),
+                ),
+                "pct_chg": [1.0, -0.5],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.01, -0.005])
+        assert warning is None
+
+    def test_benchmark_timezone_aware_datetime_normalized(self):
+        """005-D05-10: 带时区 Datetime 按其日历时区取日期，与 date 型交易日均可对齐。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": pl.Series(
+                    [datetime(2024, 1, 2), datetime(2024, 1, 3)],
+                    dtype=pl.Datetime("us", "UTC"),
+                ),
+                "pct_chg": [1.0, 2.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.01, 0.02])
+        assert warning is None
+
+    def test_benchmark_nan_pct_chg_becomes_null_and_triggers_partial(self):
+        """005-D05-10 / R21: NaN 基准涨跌不得透传为「零涨跌」，须置 null 并计入 partial 告警。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)],
+                "pct_chg": [1.0, float("nan"), 2.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == [pytest.approx(0.01), None, pytest.approx(0.02)]
+        assert warning is not None
+        assert warning.warning_type == "benchmark_data_partial"
+        assert warning.affected_stock_count == 1
+
+    def test_benchmark_infinite_pct_chg_becomes_null_and_triggers_partial(self):
+        """005-D05-10 / R21: ±inf 同属非有限值，须置 null 并计入 partial 告警。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 3)],
+                "pct_chg": [float("inf"), 1.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == [None, pytest.approx(0.01)]
+        assert warning is not None
+        assert warning.warning_type == "benchmark_data_partial"
+        assert warning.affected_stock_count == 1
+
+    def test_benchmark_duplicate_trade_dates_do_not_inflate_rows(self):
+        """005-D05-10: 基准重复交易日须去重，否则 join 行数膨胀破坏按位置对齐契约。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 2), date(2024, 1, 3)],
+                "pct_chg": [1.0, 2.0, 3.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.len() == 2
+        assert returns.to_list() == pytest.approx([0.02, 0.03])
+        assert warning is None
+
+    def test_benchmark_duplicate_prefers_valid_pct_chg(self):
+        """005-D05-10: 同日期重复时优先保留有效涨跌，避免缺失记录覆盖有效值而伪造 partial。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2), date(2024, 1, 2)],
+                "pct_chg": [1.5, None],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.015])
+        assert warning is None
+
+    def test_benchmark_invalid_string_dates_treated_as_missing(self):
+        """005-D05-10: 无法解析的日期行按缺失处理并上报 partial，不得抛异常中断回测。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": ["20240102", "not-a-date"],
+                "pct_chg": [1.0, 2.0],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == [pytest.approx(0.01), None]
+        assert warning is not None
+        assert warning.warning_type == "benchmark_data_partial"
+        assert warning.affected_stock_count == 1
+
+    def test_benchmark_string_pct_chg_cast_to_float(self):
+        """005-D05-10: pct_chg 为字符串时按数值转换（strict=False），不因 dtype 差异崩溃。"""
+        engine = self._make_engine()
+        trade_dates = [date(2024, 1, 2)]
+        benchmark_df = pl.DataFrame(
+            {
+                "trade_date": [date(2024, 1, 2)],
+                "pct_chg": ["1.23"],
+            }
+        )
+
+        returns, warning = engine._calc_benchmark_returns(benchmark_df, trade_dates)
+
+        assert returns.to_list() == pytest.approx([0.0123])
+        assert warning is None
+
 
 class TestCalcPeriodStats:
     def _make_engine(self):
