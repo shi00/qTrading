@@ -46,7 +46,7 @@ def _normalize_industry(value: typing.Any) -> str:
 
 
 def _qfq_vol_expr() -> pl.Expr:
-    """前复权成交量表达式：``qfq_ratio`` 为空/非有限/非正时置 null，不回退未复权 ``vol``。
+    """前复权成交量表达式：``qfq_ratio`` 或 ``vol`` 为空/非有限、比率非正时置 null。
 
     R21 / D04-01：复权因子未知（整组无有效值、基准行无效、前导缺口）时 ``qfq_ratio``
     为 null，此时原始 ``vol`` 同样不是复权口径；回退成未复权量会让量比在「复权不可信」
@@ -55,11 +55,15 @@ def _qfq_vol_expr() -> pl.Expr:
 
     ``is_finite()`` 是必要项：Polars 中 ``NaN > 0`` 为 True，仅比较 ``> 0`` 会让 NaN
     比率进入除法，产出 NaN 成交量。
+
+    D04-05（R21）：``vol`` 自身非有限（±inf / NaN）时同样置 null——``inf`` 除有限比率
+    仍为 ``inf``，而 Polars 中 ``inf >= 阈值`` 为 True，脏量数据会直接穿透下游量比门槛。
     """
     ratio = pl.col("qfq_ratio")
+    vol = pl.col("vol").cast(pl.Float64)
     return (
-        pl.when(ratio.is_finite() & (ratio > 0))
-        .then(pl.col("vol") / ratio)
+        pl.when(ratio.is_finite() & (ratio > 0) & vol.is_finite())
+        .then(vol / ratio)
         .otherwise(pl.lit(None, dtype=pl.Float64))
         .alias("qfq_vol")
     )
@@ -82,7 +86,8 @@ def _compute_rsi_filter(
     into a single offloaded callable.
 
     ``diagnostics``（可选）用于空集归因：结果为空时写入 ``max_day_count``（窗口内各标的
-    实际 K 线根数上限），供调用方判断 day_count 门槛是否单独把候选池砍到 0（MAJOR-02）。
+    复权口径可用 K 线根数上限，口径见 ``day_count`` 列），供调用方判断 day_count 门槛是否
+    单独把候选池砍到 0（MAJOR-02）。
     """
     history_pdf = history_pdf.copy()
 
@@ -125,9 +130,15 @@ def _compute_rsi_filter(
     # D2-m1: 分母用前 5 日均量（shift(1) 排除当日），与回测引擎
     # _compute_avg_daily_volume 的 shift(1) 口径一致；避免当日量混入分母
     # 压缩量比动态范围（真实放量 3 倍此前仅算约 1.9）。
+    #
+    # D04-05（R21）：① ``min_samples=5`` 显式声明「窗口内任一根缺失即整体不可信」——
+    # rolling_mean 不会用部分窗口算出看似正常的量比（缺失即 null，由门槛显式排除）；
+    # ② 分子与分母都要求 ``is_finite()``：Polars 中 ``inf >= 阈值`` 为 True，
+    # 仅比较 ``> 0`` 会让 inf 分母/分子产出 inf 量比并穿透量比门槛。
+    prev_5d_avg_vol = pl.col("qfq_vol").shift(1).rolling_mean(5, min_samples=5).over("ts_code")
     vol_ratio_expr = (
-        pl.when(pl.col("qfq_vol").shift(1).rolling_mean(5).over("ts_code") > 0)
-        .then(pl.col("qfq_vol") / pl.col("qfq_vol").shift(1).rolling_mean(5).over("ts_code"))
+        pl.when(prev_5d_avg_vol.is_finite() & (prev_5d_avg_vol > 0) & pl.col("qfq_vol").is_finite())
+        .then(pl.col("qfq_vol") / prev_5d_avg_vol)
         .otherwise(None)
         .alias("vol_ratio_5d")
     )
@@ -136,7 +147,11 @@ def _compute_rsi_filter(
         [
             rsi_expr.over("ts_code"),
             vol_ratio_expr,
-            pl.col("close").count().over("ts_code").alias("day_count"),
+            # D04-05（R21）：day_count 必须按**复权口径的可用 K 线根数**计数，不能用未复权
+            # ``close.count()``——前导 adj_factor 缺口（``qfq_close`` 为 null）与脏 close
+            # （±inf）本就不计入 RSI，若仍按未复权根数计满门槛，会让 EWM 种子未收敛的 RSI
+            # 通过 ``day_count >= rsi_period * 5`` 并被当作超跌信号。
+            pl.col("qfq_close").cast(pl.Float64).is_finite().sum().over("ts_code").alias("day_count"),
         ],
     ).filter(pl.col("trade_date") == end_date_value)
 
@@ -149,8 +164,12 @@ def _compute_rsi_filter(
         # R21: 无法计算 RSI 的标的（全平盘导致 0/0、历史不足）RSI 为 null——业务上
         # 既不算超跌也不算中性，显式按缺失排除（不依赖 null 比较被隐式丢弃），
         # 且不得在此填充 50 等业务合法值。
-        .filter(pl.col(rsi_col_name).is_not_null())
+        # D04-05: 同时要求有限——Polars 中 ``-inf < 阈值`` 为 True，非有限 RSI 会绕过阈值判断。
+        .filter(pl.col(rsi_col_name).is_not_null() & pl.col(rsi_col_name).is_finite())
         .filter(pl.col(rsi_col_name) < rsi_threshold)
+        # D04-05（R21）：量比缺失或非有限即「量能不可信」，显式排除（不依赖 null 比较被丢弃，
+        # 也不让 ``inf >= 阈值`` 放行）；同样不得填 1.0 等业务合法值伪装成「量能平稳」。
+        .filter(pl.col("vol_ratio_5d").is_not_null() & pl.col("vol_ratio_5d").is_finite())
         .filter(pl.col("vol_ratio_5d") >= float(vol_ratio_threshold))
     )
 
