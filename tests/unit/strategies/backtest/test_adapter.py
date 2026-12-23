@@ -1,6 +1,7 @@
 """BacktestStrategyAdapter 单元测试"""
 # pyright: reportArgumentType=false
 
+import logging
 from datetime import date
 
 import pandas as pd
@@ -1483,6 +1484,76 @@ class TestSignalDeduplication:
         assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ"]
         assert result["signal_rank"].to_list() == [2, 1]
         assert result["has_real_score"].to_list() == [False, False]
+
+
+class TestSignalDeduplicationObservability:
+    """005-D05-09（R2）：丢弃重复 ``ts_code`` 必须可观测——已去重的行数变化只落日志。
+
+    去重本身是正确的（同一标的只能占一个持仓槽位），但它会静默改变候选集：策略侧
+    「多因子并行 / 多来源合并未收敛」的数据质量缺陷若不留任何痕迹，AB 对比与 IC 归因
+    都无从解释候选数为何变少。因此去重时须记录丢弃条数与前几个 ``ts_code``，
+    且不得改变去重结果与排序（keep=strongest/first、maintain_order=True）。
+    """
+
+    @pytest.fixture
+    def adapter(self) -> BacktestStrategyAdapter:
+        return BacktestStrategyAdapter()
+
+    def _normalize(self, adapter: BacktestStrategyAdapter, result_df) -> pl.DataFrame:
+        return adapter._normalize_signal_output(
+            result_df,
+            signal_date=date(2024, 1, 1),
+            execution_date=date(2024, 1, 2),
+        )
+
+    def test_duplicate_drop_logged_with_count_and_codes(
+        self, adapter: BacktestStrategyAdapter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000001.SZ", "000003.SZ", "000002.SZ"],
+                "score": [0.9, 0.5, 0.2, 0.1, 0.05],
+            }
+        )
+
+        with caplog.at_level(logging.WARNING, logger="strategies.backtest.adapter"):
+            result = self._normalize(adapter, result_df)
+
+        assert "Dropped 2 duplicate signal row(s)" in caplog.text
+        assert "000001.SZ" in caplog.text
+        assert "000002.SZ" in caplog.text
+        # 去重结果与排序不受日志影响：仍保留最强信号、rank 连续降序
+        assert result["ts_code"].to_list() == ["000001.SZ", "000002.SZ", "000003.SZ"]
+        assert result["signal_rank"].to_list() == [3, 2, 1]
+
+    def test_no_duplicate_leaves_no_dedupe_log(
+        self, adapter: BacktestStrategyAdapter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        result_df = pl.DataFrame({"ts_code": ["000001.SZ", "000002.SZ"], "score": [0.9, 0.5]})
+
+        with caplog.at_level(logging.WARNING, logger="strategies.backtest.adapter"):
+            self._normalize(adapter, result_df)
+
+        assert "duplicate signal row" not in caplog.text
+
+    def test_logged_codes_capped_at_first_five(
+        self, adapter: BacktestStrategyAdapter, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """重复标的很多时日志只列前 5 个，避免告警文本膨胀。"""
+        codes = [f"00000{i}.SZ" for i in range(1, 8)]
+        result_df = pl.DataFrame(
+            {
+                "ts_code": codes + codes,
+                "score": [float(10 - i) for i in range(7)] + [float(i) for i in range(7)],
+            }
+        )
+
+        with caplog.at_level(logging.WARNING, logger="strategies.backtest.adapter"):
+            self._normalize(adapter, result_df)
+
+        assert "Dropped 7 duplicate signal row(s)" in caplog.text
+        assert "000005.SZ" in caplog.text
+        assert "000006.SZ" not in caplog.text
 
 
 class TestSignalDateTotalMvFiniteness:

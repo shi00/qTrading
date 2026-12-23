@@ -314,7 +314,20 @@ class BacktestStrategyAdapter:
         # 去重时机须在「剔除非有限分数 + 按分数降序排序」之后：keep="first" 才是最强信号
         # （无打分列时保留策略自身顺序的首行）；maintain_order=True 保住既有顺序，使下方
         # rank（rank 大 = 信号强）语义不变。
-        df = df.unique(subset=["ts_code"], keep="first", maintain_order=True)
+        # 005-D05-09（R2）：去重会静默改变候选集，策略侧重复输出的数据质量缺陷必须可观测
+        # ——记录丢弃条数与前 5 个 ts_code（仅日志，不改变去重结果与排序）。
+        rows_before_dedupe = df.height
+        deduped = df.unique(subset=["ts_code"], keep="first", maintain_order=True)
+        dropped_rows = rows_before_dedupe - deduped.height
+        if dropped_rows > 0:
+            dup_codes = df.filter(pl.col("ts_code").is_duplicated()).get_column("ts_code").unique(maintain_order=True)
+            logger.warning(
+                "[BacktestAdapter] Dropped %d duplicate signal row(s) across %d ts_code(s), keep strongest/first: %s",
+                dropped_rows,
+                dup_codes.len(),
+                dup_codes.to_list()[:5],
+            )
+        df = deduped
         num_rows = len(df)
 
         ts_codes = df["ts_code"].to_list()

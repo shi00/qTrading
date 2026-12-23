@@ -10,6 +10,7 @@ from typing import Literal
 import polars as pl
 
 from strategies.backtest.config import BacktestConfig
+from strategies.backtest.position_sizer import PARTIAL_MARKET_CAP_FALLBACK_REASON
 import pytest
 
 
@@ -516,8 +517,10 @@ class TestMarketCapWeightSizer:
         # 兜底均值 = (200+300)/2 = 250；总和 = 250+200+300 = 750
         w1 = float(result.filter(pl.col("ts_code") == "000001.SZ").select("weight").item())
         assert abs(w1 - 250 / 750) < 1e-6
-        # 部分缺失仍按市值加权（未整体降级）
-        assert sizer.degraded_reason is None
+        # 部分缺失仍按市值加权（未整体降级为等权），但「合成市值」属已知不可信输入，
+        # 必须留下可披露原因与兜底只数（005-D05-09 / R21 BT-03）
+        assert sizer.degraded_reason == PARTIAL_MARKET_CAP_FALLBACK_REASON
+        assert sizer.partial_fallback_count == 1
 
 
 class TestRankWeightedSizer:
@@ -1036,8 +1039,10 @@ class TestMarketCapNonFiniteMv:
     → `weight = inf / inf = NaN`、其余候选 `x / inf = 0.0`。该 DataFrame 流入
     `portfolio._rebalance_diff` 后：`renormalize_after_cap=True` 的稀疏分支按 NaN 总额
     归一化，NaN 权重直达 `round_buy_volume` 的 `int(NaN)` 抛 `ValueError` 中断整次回测；
-    非稀疏分支则经 `apply_max_weight_constraint`（Polars 中 NaN 比较恒为「最大」）被压成
-    `max_single_weight`，静默把全部资金集中到该股，且 `degraded_reason` 为空、无任何告警。
+    非稀疏分支则经 `apply_max_weight_constraint` 被压成 `max_single_weight`（Polars 中
+    NaN 比较恒为「最大」）——005-D05-09 实测两种形态：个别标的分母为 inf 时只有该标的
+    被买入 `max_single_weight`、其余为 0（资金集中到该股且大量闲置），全部标的非有限时
+    每只都被压成 `max_single_weight`（等额铺满）；且 `degraded_reason` 为空、无任何告警。
     """
 
     @staticmethod
@@ -1071,7 +1076,9 @@ class TestMarketCapNonFiniteMv:
         weights = result["weight"].to_list()
         assert all(math.isfinite(w) for w in weights)
         assert [round(w, 6) for w in weights] == [0.5, 0.5]
-        assert sizer.degraded_reason is None
+        # 005-D05-09：部分兜底不是「按市值加权成功」，必须留下可披露原因与兜底只数
+        assert sizer.degraded_reason == PARTIAL_MARKET_CAP_FALLBACK_REASON
+        assert sizer.partial_fallback_count == 1
 
     def test_all_positive_inf_mv_fallback_to_equal_weight(self):
         """全部为 +inf 时无可用市值 → 等权并显式记录降级原因。"""
@@ -1111,7 +1118,8 @@ class TestMarketCapNonFiniteMv:
         weights = result["weight"].to_list()
         assert all(math.isfinite(w) for w in weights)
         assert [round(w, 6) for w in weights] == [0.5, 0.5]
-        assert sizer.degraded_reason is None
+        assert sizer.degraded_reason == PARTIAL_MARKET_CAP_FALLBACK_REASON
+        assert sizer.partial_fallback_count == 1
 
     def test_sum_overflow_falls_back_to_equal_weight(self):
         """逐行有限但求和溢出为 inf 时同样降级（否则权重全为 0，静默不开仓）。"""
@@ -1169,3 +1177,175 @@ class TestMarketCapNonFiniteMv:
 
         # 两只标的均按兜底后的等市值权重成交（修复前 int(NaN) 直接抛 ValueError）
         assert sorted(sim.positions) == codes
+
+
+class TestMarketCapPartialFallbackDisclosure:
+    """005-D05-09 / R21 BT-03：部分标的缺可用市值时必须披露，不能只落日志。
+
+    sizer 对缺失/非正的 `total_mv` 以「候选均值市值」兜底（不填 0 伪装合法市值），但
+    「合成市值」本身是已知不可信输入：若只留 `logger.warning` 而不写入 `degraded_reason`，
+    `portfolio._rebalance_diff` 不会产出 `[position_sizing_degraded]`，`data_warnings` /
+    `quality_json` 里没有任何痕迹，UI/报告会把「已知不可信」渲染成「无问题」。
+
+    披露链：`degraded_reason = partial_market_cap_fallback`（+ `partial_fallback_count`）
+    → portfolio 写 `[position_sizing_degraded]` 前缀告警 → engine 按该前缀建
+    `DataWarning(warning_type="position_sizing_degraded", category=DATA_QUALITY)` →
+    `BacktestResult.data_warnings` → `quality_json["data_warnings"]`。
+    """
+
+    @staticmethod
+    def _config(**overrides) -> BacktestConfig:
+        return BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            **overrides,
+        )
+
+    @staticmethod
+    def _signals(total_mv: list) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": [f"00000{i}.SZ" for i in range(1, len(total_mv) + 1)],
+                "signal_rank": list(range(len(total_mv), 0, -1)),
+                "total_mv": total_mv,
+            }
+        )
+
+    @staticmethod
+    def _quotes(codes: list[str], trade_date: date = date(2024, 1, 2)) -> pl.DataFrame:
+        n = len(codes)
+        return pl.DataFrame(
+            {
+                "ts_code": codes,
+                "trade_date": [trade_date] * n,
+                "raw_open": [10.0] * n,
+                "raw_close": [10.0] * n,
+                "qfq_open": [10.0] * n,
+                "qfq_close": [10.0] * n,
+                "is_tradable": [True] * n,
+            }
+        )
+
+    @staticmethod
+    def _simulator(**overrides):
+        from data.domain_services.transaction_cost import TransactionCostModel
+        from strategies.backtest.portfolio import PortfolioSimulator
+
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=1_000_000.0,
+            max_position_count=10,
+            position_sizing="market_cap_weight",
+            **overrides,
+        )
+        return PortfolioSimulator(config, TransactionCostModel(config.get_cost_config()))
+
+    def test_partial_fallback_sets_reason_and_count(self):
+        """部分兜底必须留下原因与兜底只数（权重仍按市值加权）。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        signals = self._signals([100.0, None, 300.0])
+        sizer = MarketCapWeightSizer()
+
+        result = sizer.compute_weights(signals, self._quotes(signals["ts_code"].to_list()), self._config())
+
+        assert len(result) == 3
+        assert sizer.degraded_reason == PARTIAL_MARKET_CAP_FALLBACK_REASON
+        assert sizer.partial_fallback_count == 1
+
+    def test_no_invalid_mv_keeps_reason_none(self):
+        """全部市值可用时不标记降级（不得给正常路径凭空挂告警）。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        signals = self._signals([100.0, 300.0])
+        sizer = MarketCapWeightSizer()
+
+        sizer.compute_weights(signals, self._quotes(signals["ts_code"].to_list()), self._config())
+
+        assert sizer.degraded_reason is None
+        assert sizer.partial_fallback_count == 0
+
+    def test_reason_and_count_reset_between_calls(self):
+        """单例 sizer 复用：上一次的兜底只数不得泄漏到下一次调仓。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        sizer = MarketCapWeightSizer()
+        partial = self._signals([100.0, None])
+        sizer.compute_weights(partial, self._quotes(partial["ts_code"].to_list()), self._config())
+        assert sizer.partial_fallback_count == 1
+
+        clean = self._signals([100.0, 300.0])
+        sizer.compute_weights(clean, self._quotes(clean["ts_code"].to_list()), self._config())
+
+        assert sizer.degraded_reason is None
+        assert sizer.partial_fallback_count == 0
+
+    def test_full_degradation_takes_priority_over_partial(self):
+        """部分兜底后又判总额非有限 → 优先披露更严重的「等权降级」原因。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        signals = self._signals([1e308, 1e308, None])
+        sizer = MarketCapWeightSizer()
+
+        result = sizer.compute_weights(signals, self._quotes(signals["ts_code"].to_list()), self._config())
+
+        assert [round(w, 6) for w in result["weight"].to_list()] == [round(1 / 3, 6)] * 3
+        assert sizer.degraded_reason == "total_market_cap_invalid"
+        assert sizer.partial_fallback_count == 0
+
+    def test_partial_fallback_reaches_data_warnings_channel(self):
+        """部分兜底须沿 `[position_sizing_degraded]` 前缀进入 data_warnings 通道。
+
+        engine 组装 `data_warnings` 的唯一 join 条件是
+        `w.startswith("[position_sizing_degraded]")`，命中即建
+        `DataWarning(warning_type="position_sizing_degraded", category=DATA_QUALITY)` 并随
+        `quality_json["data_warnings"]` 落库回读（该映射由 test_engine 的降级用例覆盖）。
+        本用例断言写入侧满足该条件、携带兜底只数，且不得谎称「降级为等权」。
+        """
+        sim = self._simulator()
+        signals = self._signals([100.0, None])
+
+        sim._rebalance_diff(date(2024, 1, 2), signals, self._quotes(signals["ts_code"].to_list()))
+
+        degraded = [w for w in sim.warnings if w.startswith("[position_sizing_degraded]")]
+        assert len(degraded) == 1
+        assert PARTIAL_MARKET_CAP_FALLBACK_REASON in degraded[0]
+        assert "1 只" in degraded[0]
+        assert "降级为等权" not in degraded[0]
+        # 权重仍按市值加权：不得计入 equal-weight 降级计数（否则 effective_position_sizing
+        # 会被误标为 equal_weight，把「近似市值加权」说成「配置未生效」）。
+        assert sim.position_sizing_attempts == 1
+        assert sim.position_sizing_degraded_attempts == 0
+
+    def test_partial_fallback_warning_deduped_across_rebalance_days(self):
+        """同一原因跨多个调仓日只产出一条告警（避免 data_warnings 被逐日刷屏）。"""
+        sim = self._simulator()
+        codes = ["000001.SZ", "000002.SZ"]
+
+        for exec_date in (date(2024, 1, 2), date(2024, 1, 3)):
+            signals = self._signals([100.0, None])
+            sim._rebalance_diff(exec_date, signals, self._quotes(codes, trade_date=exec_date))
+
+        degraded = [w for w in sim.warnings if w.startswith("[position_sizing_degraded]")]
+        assert len(degraded) == 1
+        assert sim.position_sizing_attempts == 2
+        assert sim.position_sizing_degraded_attempts == 0
+
+    def test_full_degradation_still_counted_as_degraded_attempt(self):
+        """既有契约不回归：整体等权降级仍计入 degraded 计数并声明「降级为等权」。"""
+        sim = self._simulator()
+        signals = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "signal_rank": [2, 1],
+            }
+        )
+
+        sim._rebalance_diff(date(2024, 1, 2), signals, self._quotes(signals["ts_code"].to_list()))
+
+        degraded = [w for w in sim.warnings if w.startswith("[position_sizing_degraded]")]
+        assert len(degraded) == 1
+        assert "signal_date_total_mv_missing" in degraded[0]
+        assert "降级为等权" in degraded[0]
+        assert sim.position_sizing_degraded_attempts == 1
