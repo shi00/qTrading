@@ -41,6 +41,22 @@ def _ensure_annualized_roe(lf: pl.LazyFrame) -> pl.LazyFrame:
     return lf.with_columns(expr)
 
 
+def _interval_conditions(column: str, lo: float, hi: float, actual: float | None = None) -> tuple[FilterCondition, ...]:
+    """D04-10: 归因区间条件与 ``_filter_logic`` 的 ``is_between`` 语义对齐。
+
+    ``FilterCondition`` 的 ``between`` 是闭区间（``condition_to_expr`` 用默认
+    ``closed="both"``），无法表达过滤侧的 ``closed="right"``；下界 ``lo <= 0`` 时
+    （``pb`` 恒为 0、``pe_min`` 取滑块下限 0）改拆 ``gt lo`` + ``leq hi``，与开下界
+    一一对应（R21：``0`` 属缺失/脏数据，不得在归因里渲染成「通过的下界」）。
+    """
+    if lo <= 0:
+        return (
+            FilterCondition(column, "gt", lo, actual),
+            FilterCondition(column, "leq", hi, actual),
+        )
+    return (FilterCondition(column, "between", (lo, hi), actual),)
+
+
 def _warn_on_mixed_report_periods(result_lf: pl.LazyFrame, context: dict) -> None:
     """CRIT-01 附加：结果集跨多个报告期时提示口径（年化后可比，不拦截）。
 
@@ -148,8 +164,12 @@ class ValueStrategy(PolarsBaseStrategy):
             raise StrategyParamError(Message("strategy_param_range_invalid", {"min": pe_min, "max": pe_max}))
         return (
             lf.drop_nulls(subset=["pe_ttm", "pb", "dv_ttm"])
-            .filter(pl.col("pe_ttm").is_between(pe_min, pe_max))
-            .filter(pl.col("pb").is_between(0, pb_max))
+            # D04-10/R21: pb==0 属缺失/脏数据而非「极低估值」，下界取开区间
+            # （Polars is_between 默认 closed="both" 会放行 0）；负 pb 行为不变。
+            # pe_ttm==0 同理，但仅 pe_min<=0（滑块下限 0 的显式路径）敞口，
+            # pe_min>0（默认 5）时 0 已被下界排除，保持原含端语义。
+            .filter(pl.col("pe_ttm").is_between(pe_min, pe_max, closed="both" if pe_min > 0 else "right"))
+            .filter(pl.col("pb").is_between(0, pb_max, closed="right"))
             .filter(pl.col("dv_ttm") > dv_min)
             .sort("dv_ttm", descending=True)
         )
@@ -157,15 +177,19 @@ class ValueStrategy(PolarsBaseStrategy):
     attribution_enabled = True  # UX-04
 
     def declared_conditions(self, context) -> tuple[FilterCondition, ...]:
-        """SC-07/D04-12: 空集归因——声明 _filter_logic 的参数条件，供逐条件回溯。"""
+        """SC-07/D04-12: 空集归因——声明 _filter_logic 的参数条件，供逐条件回溯。
+
+        D04-10: 与过滤侧同语义——``pb`` 下界为开区间（另见 ``_interval_conditions``），
+        ``pe_min <= 0`` 时 ``pe_ttm`` 同办。
+        """
         p = context.get("params", {})
         pe_min = float(p.get("pe_min", 5))
         pe_max = float(p.get("pe_max", 20))
         pb_max = float(p.get("pb_max", 3))
         dv_min = float(p.get("dv_min", 2))
         return (
-            FilterCondition("pe_ttm", "between", (pe_min, pe_max)),
-            FilterCondition("pb", "between", (0.0, pb_max)),
+            *_interval_conditions("pe_ttm", pe_min, pe_max),
+            *_interval_conditions("pb", 0.0, pb_max),
             FilterCondition("dv_ttm", "gt", dv_min),
         )
 
@@ -178,8 +202,8 @@ class ValueStrategy(PolarsBaseStrategy):
             p.get("dv_min", 2),
         )
         conditions = (
-            FilterCondition("pe_ttm", "between", (float(pe_min), float(pe_max)), fnum(row.get("pe_ttm"))),
-            FilterCondition("pb", "between", (0.0, float(pb_max)), fnum(row.get("pb"))),
+            *_interval_conditions("pe_ttm", float(pe_min), float(pe_max), fnum(row.get("pe_ttm"))),
+            *_interval_conditions("pb", 0.0, float(pb_max), fnum(row.get("pb"))),
             FilterCondition("dv_ttm", "gt", float(dv_min), fnum(row.get("dv_ttm"))),
         )
         return FilterAttribution(
@@ -570,7 +594,9 @@ class LargePEStrategy(PolarsBaseStrategy):
         return (
             lf.drop_nulls(subset=["total_mv", "pe_ttm"])
             .filter(pl.col("total_mv") > cap_min)
-            .filter(pl.col("pe_ttm").is_between(0, pe_max))
+            # D04-10/R21: pe_ttm==0 属缺失/脏数据（原闭区间会放行，并被升序
+            # _sort_for_ai 排到送 AI 的第 1 位）；下界改开区间，pe_ttm 必须 > 0。
+            .filter(pl.col("pe_ttm").is_between(0, pe_max, closed="right"))
             .sort("total_mv", descending=True)
         )
 

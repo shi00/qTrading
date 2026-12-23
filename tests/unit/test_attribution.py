@@ -327,7 +327,8 @@ class TestStrategyBuildAttribution:
         row = {"pe_ttm": 8.0, "pb": 1.2, "dv_ttm": 3.5}
         attr = s.build_attribution(row, total_candidates=50, context={"params": {}})
         assert attr is not None
-        assert len(attr.conditions) == 3
+        # D04-10: pb 下界开区间（0 属脏数据）拆为 gt 0.0 + leq pb_max，故共 4 条条件
+        assert len(attr.conditions) == 4
         assert attr.conditions[0].column == "pe_ttm"
         assert attr.conditions[0].operator == "between"
         assert attr.conditions[0].actual == 8.0
@@ -478,8 +479,12 @@ class TestEmptyDiagnose:
         conds = s.declared_conditions({"params": {"pe_min": 8, "pe_max": 12, "pb_max": 2, "dv_min": 3}})
         assert {c.column for c in conds} == {"pe_ttm", "pb", "dv_ttm"}
         assert conds[0].threshold == (8.0, 12.0)
-        assert conds[1].threshold == (0.0, 2.0)
-        assert conds[2].threshold == 3.0
+        # D04-10: pb 过滤用 is_between(0, pb_max, closed="right")，归因拆为 gt 0.0 + leq pb_max
+        assert [(c.column, c.operator, c.threshold) for c in conds[1:3]] == [
+            ("pb", "gt", 0.0),
+            ("pb", "leq", 2.0),
+        ]
+        assert conds[3].threshold == 3.0
 
     def test_value_empty_batch_diagnoses_dividend_condition(self):
         """D04-12: 空集时定位把候选池砍到 0 的条件。"""
