@@ -386,6 +386,106 @@ def test_qfq_vol_treats_nan_and_non_positive_ratio_as_missing():
     assert result["qfq_vol"].to_list()[5] == pytest.approx(50.0)
 
 
+@pytest.mark.parametrize("dirty_vol", [float("nan"), float("inf"), float("-inf")])
+def test_qfq_vol_null_when_vol_not_finite(dirty_vol):
+    """D04-05 / R21: ``vol`` 自身非有限（NaN/±inf）时 qfq_vol 置 null，不回退脏量。
+
+    与 ``qfq_ratio`` 脏值同级：``inf`` 除有限比率仍为 ``inf``，Polars 中 ``inf >= 阈值``
+    为 True，脏量会穿透下游量比门槛。此用例在 Polars 原生 DataFrame 上构造 NaN
+    （``pl.from_pandas`` 默认 ``nan_to_null=True`` 会把 pandas NaN 转 null，掩盖该分支）。
+    """
+    df = pl.DataFrame(
+        {
+            "qfq_ratio": [1.0, 1.0],
+            "vol": [dirty_vol, 200.0],
+        }
+    )
+    result = df.with_columns(_qfq_vol_expr())
+
+    assert result["qfq_vol"].to_list() == [None, pytest.approx(200.0)]
+
+
+def _make_volume_gate_history(
+    *,
+    n_days: int = 10,
+    adj_factor_first: float | None = 1.0,
+    vol_overrides: dict[int, float] | None = None,
+) -> pd.DataFrame:
+    """构造 rsi_period=2（day_count 门槛 10）下的缓变价格 + 末日放量历史。
+
+    ``adj_factor_first=None`` 模拟前导复权因子缺口（数据库 NULL → pandas NaN → Polars null）；
+    ``vol_overrides`` 按下标覆盖成交量，用于注入 ``inf``/``NaN`` 脏量。
+    """
+    end_date = datetime.date(2024, 6, 14)
+    dates = [end_date - datetime.timedelta(days=i) for i in range(n_days)]
+    dates.reverse()
+    vols = [100.0] * (n_days - 1) + [300.0]
+    for idx, value in (vol_overrides or {}).items():
+        vols[idx] = value
+    adj_factors: list[float | None] = [1.0] * n_days
+    if adj_factor_first is None:
+        adj_factors[0] = None
+    return pd.DataFrame(
+        {
+            "ts_code": ["000001.SZ"] * n_days,
+            "trade_date": [d.strftime("%Y%m%d") for d in dates],
+            "open": [10.0] * n_days,
+            "high": [10.5] * n_days,
+            "low": [9.5] * n_days,
+            "close": [10.0 - i * 0.1 for i in range(n_days)],
+            "vol": vols,
+            "adj_factor": adj_factors,
+        }
+    )
+
+
+_DAY_COUNT_SNAPSHOT = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["Test"], "close": [9.0]})
+_DAY_COUNT_END = datetime.date(2024, 6, 14)
+
+
+def test_day_count_counts_finite_qfq_close_not_raw_close():
+    """D04-05 / R21: day_count 须按复权口径可用 K 线根数计，前导缺口不放大门槛通过性。
+
+    rsi_period=2 → 门槛 10；10 根 K 线中首根无复权因子（qfq_close 为 null）时，可用根数
+    仅 9 → 标的必须被排除。修复前用未复权 ``close.count()`` 计满 10 根，未收敛的 RSI
+    被当作超跌放行。
+    """
+    gap_hist = _make_volume_gate_history(adj_factor_first=None)
+    assert _compute_rsi_filter(gap_hist, _DAY_COUNT_SNAPSHOT, _DAY_COUNT_END, 2, 101, 1.0).empty
+
+    # 正对照：同行情但复权因子完整（10 根可用）应入选，且量比为 300 / 100 = 3.0
+    control = _compute_rsi_filter(_make_volume_gate_history(), _DAY_COUNT_SNAPSHOT, _DAY_COUNT_END, 2, 101, 1.0)
+    assert control["ts_code"].tolist() == ["000001.SZ"]
+    assert control["vol_ratio_5d"].iloc[0] == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("dirty_vol", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_volume_denies_selection(dirty_vol):
+    """D04-05 / R21: 当日量能为 NaN/±inf 时量比缺失 → 标的不得入选（Polars 比较恒 True）。
+
+    修复前 ``inf >= vol_ratio_threshold`` 为 True，放量脏数据直接穿透门槛。
+    """
+    dirty_hist = _make_volume_gate_history(vol_overrides={9: dirty_vol})
+    assert _compute_rsi_filter(dirty_hist, _DAY_COUNT_SNAPSHOT, _DAY_COUNT_END, 2, 101, 1.0).empty
+
+
+@pytest.mark.parametrize("dirty_vol", [float("nan"), float("inf")])
+def test_partial_volume_window_marks_ratio_untrustworthy(dirty_vol):
+    """D04-05 / R21: 分母 5 日窗口内任一根量能不可信即整体不可信，不用部分窗口算均值。
+
+    倒数第 2 根量能脏（落在末日 shift(1) 的 5 日窗口内，但当日量本身正常）：窗口缺失
+    即为 null，量比随之缺失 → 显式排除。修复前 ``inf`` 在窗口内会算出 0 量比（300/inf），
+    仅因量比 < 阈值被排除；``NaN``/缺失则依赖 rolling_mean 窗口语义，此处一并锁定。
+    """
+    partial_hist = _make_volume_gate_history(vol_overrides={8: dirty_vol})
+    assert _compute_rsi_filter(partial_hist, _DAY_COUNT_SNAPSHOT, _DAY_COUNT_END, 2, 101, 1.0).empty
+
+    # 正对照：同位置换成正常量应入选（防误杀）
+    assert not _compute_rsi_filter(
+        _make_volume_gate_history(vol_overrides={8: 100.0}), _DAY_COUNT_SNAPSHOT, _DAY_COUNT_END, 2, 101, 1.0
+    ).empty
+
+
 def test_dirty_adj_factor_leading_row_blocks_vol_ratio():
     """D04-01 集成：前导脏因子所在行进入量比窗口时，vol_ratio_5d 为 null → 标的被排除。
 
