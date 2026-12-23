@@ -13,7 +13,7 @@ import asyncio
 import datetime
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pandas as pd
 
@@ -738,6 +738,131 @@ class TestBuildSupportContextQfqStatus(unittest.TestCase):
         self.assertIn("VWAC", text_ok)
         self.assertFalse(valid_bad)
         self._assert_no_support_metrics(text_bad)
+
+
+class TestBuildSupportContextQfqVolumeGuard(unittest.TestCase):
+    """D04-06：支撑位上下文不得混用「价格复权 / 量未复权」口径，也不得泄漏 nan/inf 文案。
+
+    四项缺陷（修复前实测）：① ``qfq_ratio.replace(0, 1.0)`` 让 0 比率仍产出「看似正常」
+    的量；② 末行复权价缺失时输出「距离 +nan%」；③ 前导量 NaN 使 ``max()`` 返回 NaN，
+    静默丢失最大量柱支撑；④ 量列与价格列口径不一致。
+    """
+
+    _METRIC_MARKERS = ("布林下轨", "VWAC", "最大放量柱", "价值区下沿")
+
+    def setUp(self):
+        self.strategy = OversoldStrategy()
+
+    @staticmethod
+    def _history(closes, vols, factors):
+        dates = [
+            (datetime.date(2024, 1, 1) + datetime.timedelta(days=i)).strftime("%Y%m%d") for i in range(len(closes))
+        ]
+        return pd.DataFrame(
+            {
+                "trade_date": dates,
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "vol": vols,
+                "adj_factor": factors,
+            }
+        )
+
+    def _vwac_from_text(self, text):
+        import re
+
+        matches = re.findall(r"\(VWAC\):\s*(\d+\.\d+)", text)
+        self.assertEqual(len(matches), 1, f"应有且仅有一个 VWAC 数值，实际文本: {text}")
+        return float(matches[0])
+
+    def test_zero_and_non_finite_ratio_volume_excluded(self):
+        """qfq_ratio 为 0 / ±inf / NaN 的行量列缺失，不参与 VWAC，也不输出 nan/inf 文案。"""
+        closes = [20.0] * 30 + [10.0] * 30
+        vols = [1000.0] * 60
+        factors = [2.0] * 30 + [1.0] * 30
+        history_df = self._history(closes, vols, factors)
+
+        bad_ratio = pd.Series(
+            [0.0] * 5 + [float("inf")] * 5 + [float("-inf")] + [float("nan")] + [2.0] * 18 + [1.0] * 30
+        )
+        prefetched = PreFetchedContext()
+        prefetched.history = {"000001.SZ": history_df}
+        row = {"ts_code": "000001.SZ", "close": 10.0}
+
+        with patch("strategies.oversold_strategy.qfq_ratio_series", return_value=bad_ratio):
+            text, valid = self.strategy._build_support_context(row, prefetched)
+
+        self.assertTrue(valid)
+        self.assertNotIn("nan", text.lower())
+        self.assertNotIn("inf", text.lower())
+        # 仅 18 行 ratio=2.0 与 30 行 ratio=1.0 的量可用（0/±inf/NaN 行被剔除）；
+        # 可用行的复权价 = close × ratio（前 18 行 20×2=40，后 30 行 10×1=10）
+        expected_vol = (1000.0 / 2.0) * 18 + 1000.0 * 30
+        expected_amount = (20.0 * 2.0) * (1000.0 / 2.0) * 18 + 10.0 * 1000.0 * 30
+        self.assertAlmostEqual(self._vwac_from_text(text), expected_amount / expected_vol, places=1)
+
+    def test_last_row_qfq_close_nan_returns_no_metrics(self):
+        """末行复权价缺失 → 整段早退为「无有效数据」，不得输出「距离 +nan%」。"""
+        closes = [20.0] * 30 + [10.0] * 29 + [float("nan")]
+        vols = [1000.0] * 60
+        factors = [2.0] * 30 + [1.0] * 30
+        history_df = self._history(closes, vols, factors)
+
+        prefetched = PreFetchedContext()
+        prefetched.history = {"000001.SZ": history_df}
+        row = {"ts_code": "000001.SZ", "close": 10.0}
+
+        text, valid = self.strategy._build_support_context(row, prefetched)
+
+        self.assertFalse(valid)
+        self.assertEqual(text, "支撑位分析: 无有效数据")
+        self.assertNotIn("nan", text.lower())
+        for marker in self._METRIC_MARKERS:
+            self.assertNotIn(marker, text)
+
+    def test_leading_missing_factor_keeps_max_vol_peak(self):
+        """前导因子缺口使量列 NaN 时，最大量柱支撑仍应正确定位（不回退、不丢失）。"""
+        closes = [10.0 + i * 0.1 for i in range(60)]
+        vols = [1000.0] * 59 + [5000.0]
+        factors = [None] * 3 + [1.0] * 57
+        history_df = self._history(closes, vols, factors)
+
+        prefetched = PreFetchedContext()
+        prefetched.history = {"000001.SZ": history_df}
+        row = {"ts_code": "000001.SZ", "close": closes[-1]}
+
+        text, valid = self.strategy._build_support_context(row, prefetched)
+
+        self.assertTrue(valid)
+        self.assertNotIn("nan", text.lower())
+        self.assertIn("近60日最大放量柱支撑", text)
+        # 最大量柱即末行（5000），支撑价必须取该行复权收盘价
+        self.assertIn(f"最大放量柱支撑: {closes[-1]:.2f}", text)
+        # VWAC 不得把前 3 行的未复权量计入（量缺失），分母只含 56×1000 + 5000
+        expected_vol = 1000.0 * 56 + 5000.0
+        expected_amount = sum(closes[i] * 1000.0 for i in range(3, 59)) + closes[-1] * 5000.0
+        self.assertAlmostEqual(self._vwac_from_text(text), expected_amount / expected_vol, places=1)
+
+    def test_regular_adjusted_data_reports_all_support_metrics(self):
+        """正对照：正常复权数据仍输出全部四类支撑位（不误杀正常标的）。"""
+        n = 130
+        closes = [10.0 + i * 0.05 for i in range(n)]
+        vols = [1000.0 + i * 10 for i in range(n)]
+        factors = [2.0] * 70 + [1.0] * 60
+        history_df = self._history(closes, vols, factors)
+
+        prefetched = PreFetchedContext()
+        prefetched.history = {"000001.SZ": history_df}
+        row = {"ts_code": "000001.SZ", "close": closes[-1]}
+
+        text, valid = self.strategy._build_support_context(row, prefetched)
+
+        self.assertTrue(valid)
+        self.assertNotIn("nan", text.lower())
+        for marker in self._METRIC_MARKERS:
+            self.assertIn(marker, text)
 
 
 class TestRSIPercentile(unittest.TestCase):
