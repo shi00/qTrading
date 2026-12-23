@@ -5060,3 +5060,57 @@ class TestCalcPeriodStatsBustAndBaseNav:
         assert float(feb["start_nav"][0]) == pytest.approx(110.0)
         assert float(feb["end_nav"][0]) == pytest.approx(121.0)
         assert float(feb["monthly_return"][0]) == pytest.approx(0.1)
+
+    def test_bust_on_first_trading_day_of_month_reports_minus_one(self):
+        """爆仓发生在月首：整月 `daily_return` 全 null 时仍须 -100%（R21 独立复核检出）。
+
+        生产口径下 `BacktestMetrics.calc_daily_returns` 把 `nav <= 0`（及前一日 `nav <= 0`）
+        的收益一律置 null，故「月首爆仓月」的有效收益日计数为 0；若先判「无有效收益日」，
+        本金归零会被降级为 None，`_has_bust -> -1.0` 永不执行（行内 start_nav/end_nav 自相矛盾）。
+        """
+        nav_curve = pl.Series([100.0, 100.0, 0.0, 0.0, 0.0, 0.0], dtype=pl.Float64)
+        trade_dates = [
+            date(2024, 1, 30),
+            date(2024, 1, 31),
+            date(2024, 2, 1),
+            date(2024, 2, 2),
+            date(2024, 2, 5),
+            date(2024, 3, 1),
+        ]
+        daily_returns = BacktestMetrics.calc_daily_returns(nav_curve)
+        assert daily_returns.to_list() == [None, 0.0, None, None, None, None]
+
+        result = self._make_engine()._calc_period_stats(
+            nav_curve,
+            daily_returns,
+            pl.Series([None] * len(trade_dates), dtype=pl.Float64),
+            trade_dates,
+        )
+
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(feb["monthly_return"][0]) == pytest.approx(-1.0), "月首爆仓不得降级为 None"
+        assert float(feb["start_nav"][0]) == pytest.approx(100.0), "基期须为上月末净值"
+        assert float(feb["end_nav"][0]) == pytest.approx(0.0)
+        # 回归：爆仓后续月基期为 0，仍为 None（`start_nav <= 0` 分支排在最前）
+        mar = result.filter(pl.col("year_month") == "2024-03")
+        assert mar["monthly_return"][0] is None
+        assert float(mar["start_nav"][0]) == pytest.approx(0.0)
+
+    def test_bust_on_second_day_of_first_month_reports_minus_one(self):
+        """回测首月第 2 天爆仓：首月整月收益全 null（生产口径）仍须 -100%。"""
+        nav_curve = pl.Series([100.0, 0.0, 0.0], dtype=pl.Float64)
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        daily_returns = BacktestMetrics.calc_daily_returns(nav_curve)
+        assert daily_returns.to_list() == [None, None, None]
+
+        result = self._make_engine()._calc_period_stats(
+            nav_curve,
+            daily_returns,
+            pl.Series([None] * len(trade_dates), dtype=pl.Float64),
+            trade_dates,
+        )
+
+        assert result.height == 1
+        assert float(result["monthly_return"][0]) == pytest.approx(-1.0)
+        assert float(result["start_nav"][0]) == pytest.approx(100.0)
+        assert float(result["end_nav"][0]) == pytest.approx(0.0)

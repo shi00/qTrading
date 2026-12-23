@@ -1717,16 +1717,21 @@ class VectorBacktestEngine:
             )
             .sort("year_month")
             .with_columns(
-                # 005-D05-03：三态裁决（R21 不伪造）——
-                #   基期净值缺失/非正（爆仓后续月）或组内无有效收益日（单日首月、收益全缺）→ None；
-                #   组内出现 nav <= 0（爆仓）→ -1.0（连乘会跳过 null 爆仓日，必须显式覆盖）；
-                #   其余按日收益连乘。
+                # 005-D05-03：三态裁决（R21 不伪造），顺序不可交换——
+                #   ① 基期净值缺失/非正（爆仓后续月，已无本金可复利）→ None，必须排最前；
+                #   ② 组内出现 nav <= 0（爆仓）→ -1.0。爆仓日及之后的收益按 `calc_daily_returns`
+                #      一律为 null，若爆仓发生在该月首个交易日则整月收益全 null——此时若先判
+                #      「无有效收益日」会把「本金归零」降级为 None，故爆仓判定必须先于空值判定；
+                #      口径：本金归零按 -100% 记账（非零负净值的月度收益无定义，仍按爆仓分支处理，
+                #      本函数不扩围引入负净值专属口径）；
+                #   ③ 组内无有效收益日（单日首月、收益全缺且未爆仓）→ None；
+                #   ④ 其余按日收益连乘。
                 pl.when(pl.col("start_nav").is_null() | (pl.col("start_nav") <= 0))
-                .then(None)
-                .when(pl.col("_valid_return_days") == 0)
                 .then(None)
                 .when(pl.col("_has_bust"))
                 .then(pl.lit(-1.0))
+                .when(pl.col("_valid_return_days") == 0)
+                .then(None)
                 .otherwise(pl.col("_compound"))
                 .alias("monthly_return"),
             )
