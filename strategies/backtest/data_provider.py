@@ -264,6 +264,8 @@ class BacktestDataProvider:
         self._range_preload_warnings = []
         self._aux_failure_warned = set()
         self._required_fetch_errors = {}
+        # 005-D05-12：按回测区间重置 is_tradable 缺失计数，避免 provider 复用时跨回测累计。
+        self._unknown_tradable_rows = 0
         self._quality_proxy = _BacktestQualityProxy(delegate=self._history_context)
         # 兼容处理输入参数类型并转为 date 对象
         from datetime import datetime
@@ -796,6 +798,15 @@ class BacktestDataProvider:
                 missing,
             )
         self._unknown_tradable_rows += missing
+
+    @property
+    def unknown_tradable_rows(self) -> int:
+        """005-D05-12 / R21：本次回测区间内 ``is_tradable`` 缺失（None/NA）的累计行数。
+
+        缺失按「未命中停牌表=可交易」放行属已知不可信信号；engine 据此产出结果级
+        ``tradable_flag_unknown`` 告警，确保该信号在持久化边界不丢失（BT-03）。
+        """
+        return self._unknown_tradable_rows
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def _get_screening_data(self, trade_date: str) -> pd.DataFrame | None:

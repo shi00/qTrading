@@ -2068,12 +2068,12 @@ class TestCashReserveAndSlotGuard:
             current_values={"000002.SZ": 0.0},
             max_single_value=30_000.0,
         )
-        # 005-D05-12：单股上限余量 1 万，含最低佣金的实际支出不得超过它（缩量一手至 900 股），
-        # 修复前按 1000 股成交、净支出 10005 元越过上限余量。
+        # 005-D05-12：单股上限余量 1 万，含最低佣金的实际支出不得超过它；缩量后固定落在
+        # 900 股档位（1000 股净支出 10005 元越限 → 按整手回退一档），修复前按 1000 股成交。
         buys = [t for t in sim.trades_list if t["action"] == "buy"]
         assert len(buys) == 1
-        assert buys[0]["net_amount"] <= 10_000.0 + 1e-9
-        assert sim.positions["000002.SZ"]["volume"] <= 1000
+        assert sim.positions["000002.SZ"]["volume"] == 900
+        assert 9_000.0 < buys[0]["net_amount"] <= 10_000.0 + 1e-9
         assert sim.positions["000002.SZ"]["volume"] * 10.0 <= 30_000.0 + 1e-6
 
         # 已有持仓 2.5 万 + 已投入 1 万已超硬上限 → 余量 <= 0，不再成交
@@ -2339,3 +2339,36 @@ class TestReallocateUnfilledNoOverdraft:
 
         assert sim.trades_list == []
         assert sim.cash == pytest.approx(100_000.0)
+
+    @pytest.mark.parametrize("allowed", [1_000.0, 1_500.0, 2_000.0, 5_000.0])
+    def test_star_board_shrink_never_emits_undeclarable_volume(self, allowed: float) -> None:
+        """D1：科创板缩量结果必须过 ``round_buy_volume`` 归一，不得成交 199 股等不可申报数量。
+
+        科创板最小申报 200 股、1 股递增；``allowed`` 恰等于整手名义额时含最低佣金必然超限，
+        缩量只能落在「不成交」或「≥200 股的可申报整股数量」两种结果上。
+        """
+        sim = self._simulator()
+        sim.cash = 100_000.0
+
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            {"688001.SH": 50_000.0},
+            {"688001.SH": self._quote("688001.SH")},
+            ["688001.SH"],
+            allowed,
+            {"688001.SH": 0.0},
+            spendable_remaining=100_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+        )
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        for trade in buys:
+            # 科创板最小申报 200 股：任何成交数量必须 >= 200 且为整股。
+            volume = trade["volume"]
+            assert volume >= 200
+            assert volume == int(volume)
+        assert sum(t["net_amount"] for t in buys) <= allowed + 1e-9
+        if allowed < 5_000.0:
+            # 一手 200 股 = 2,000 元名义额 + 最低佣金已超限 → 不得成交。
+            assert buys == []

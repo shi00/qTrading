@@ -340,6 +340,27 @@ class VectorBacktestEngine:
                 )
             )
 
+        # 005-D05-12 / R21 BT-03：is_tradable 缺失（None/NA）按「未命中停牌表=可交易」放行，
+        # 属「已知不可信」信号——必须随结果披露，不得只停留在 provider 日志，否则疑似停牌股
+        # 可能按陈旧价成交并被美化而结果零痕迹。isinstance(int) 守卫兼容既有 MagicMock 替身
+        # （替身属性为 MagicMock，不产告警，避免污染既有用例的告警集合）。
+        unknown_tradable_rows = getattr(self.data_provider, "unknown_tradable_rows", 0)
+        if isinstance(unknown_tradable_rows, int) and unknown_tradable_rows > 0:
+            all_warnings.append(
+                DataWarning(
+                    warning_type="tradable_flag_unknown",
+                    start_date=str(trade_dates[0]),
+                    end_date=str(trade_dates[-1]),
+                    affected_stock_count=unknown_tradable_rows,
+                    error_message=(
+                        f"[tradable_flag_unknown] {unknown_tradable_rows} 行 is_tradable 缺失"
+                        "（None/NA），已按「未命中停牌表=可交易」放行；疑似停牌股可能按陈旧价"
+                        "成交，结果可信度下降。"
+                    ),
+                    category=WarningCategory.DATA_QUALITY,
+                )
+            )
+
         # R24 当期近似（报告模式）：本回测票池内出现退市整理期标记标的时，退市排除口径
         # （screener_dao._delisting_flag_expr）以**当前**名称/delist_date 快照参与历史区间
         # 计算，name-history 缺覆盖时可能前视/幸存者偏差。按 R24「显式声明并在结果中标注」，
@@ -406,7 +427,11 @@ class VectorBacktestEngine:
 
         # D4-07 / R21：标注实际生效加权方式，避免配置快照宣称市场加权、实际等权。
         # 005-D05-12：统计优先取本次运行的 out-param；为空时回退实例镜像，兼容以实例属性
-        # 发布统计的测试替身/旧调用（真实 _simulate_trades 恒写入本次运行的字典）。
+        # 发布统计的测试替身/旧调用（真实 _simulate_trades 恒写入本次运行的字典，故生产
+        # 路径不读实例镜像）。
+        # NOTE(lazy): 保留实例镜像回退仅为兼容旧替身契约. ceiling: 替身不写 out-param 且实例
+        # 残留旧统计时仍会串台（生产路径恒写 out-param，不触发该分支）. upgrade: 全部替身与
+        # 调用方改用 out-param（配合移除 _store_suspended_keys/_publish_sizing_stats 的实例写通道）.
         effective_position_sizing = self._effective_position_sizing(
             sim_sizing_stats or getattr(self, "_last_sizing_stats", None)
         )

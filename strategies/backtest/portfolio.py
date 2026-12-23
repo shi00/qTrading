@@ -1235,7 +1235,12 @@ class PortfolioSimulator:
                 if candidate.net_amount > 0
                 else 0
             )
-            candidate_volume = scaled if 0 < scaled < candidate_volume else candidate_volume - step
+            # 005-D05-12/D1：兜底递减必须同样过 ``round_buy_volume`` 归一——科创板最小申报
+            # 200 股、1 股递增，直接减 1 会产出 199 股等不可申报数量；归一后为 0 即终止循环
+            # （与主买入 ``_buy_to_target`` 的 ``round_buy_volume(ts_code, reduced - step)`` 同口径）。
+            candidate_volume = (
+                scaled if 0 < scaled < candidate_volume else round_buy_volume(ts_code, candidate_volume - step)
+            )
         return None, 0
 
     def _is_delisted(self, ts_code: str, exec_date: date) -> bool:

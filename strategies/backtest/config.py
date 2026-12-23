@@ -170,6 +170,9 @@ class WarningCategory:
         "slippage_cost_degraded": "data_quality",
         # D4-07：市值加权降级为等权 → data_quality（实际执行与配置不符属产品结论失真）。
         "position_sizing_degraded": "data_quality",
+        # 005-D05-12 / R21：is_tradable 缺失按「未命中停牌表=可交易」放行 → data_quality
+        # （已知不可信，fail-closed；保证落库串回读仍为 data_quality，BT-03）。
+        "tradable_flag_unknown": "data_quality",
     }
     # fail-closed 历史异常关键词白名单：无 [type] 前缀的真实异常一定能兜底归类，
     # 满足 R21 BT-03（不以「无前缀一律非 unreliable」为默认默认值）。

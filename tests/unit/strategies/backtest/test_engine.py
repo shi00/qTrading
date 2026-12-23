@@ -5088,3 +5088,37 @@ class TestRunScopedStateIsolation:
         engine._simulate_trades(signals, quotes, [exec_date], suspended_keys=keys)
 
         assert created and created[0]._suspended_keys == keys
+
+
+class TestTradableFlagUnknownDisclosure:
+    """005-D05-12 / R21 BT-03：``is_tradable`` 缺失按可交易放行必须随结果披露。
+
+    修复前 provider 只累加计数并首次 logger.warning，无任何结果出口 → 「已知不可信」
+    在持久化边界丢失，UI 视为「无问题」（R21 BT-03 缺失值伪装）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_run_surfaces_unknown_tradable_warning_with_persist_roundtrip(self, monkeypatch) -> None:
+        harness = TestRunScopedStateIsolation()
+        engine = harness._engine()
+        engine.data_provider.unknown_tradable_rows = 3
+
+        async def _load_quotes(trade_dates, ts_codes=None, *, run_state=None):
+            run_state["suspended_keys"] = None
+            return pl.DataFrame(), []
+
+        def _simulate(*args, **kwargs):
+            kwargs["sizing_stats"].update({"attempts": 0, "degraded": 0})
+            return pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), [], 0
+
+        result = await harness._run(engine, monkeypatch, load_quotes=_load_quotes, simulate=_simulate)
+
+        flagged = [
+            w for w in result.data_warnings if isinstance(w, DataWarning) and w.warning_type == "tradable_flag_unknown"
+        ]
+        assert len(flagged) == 1
+        assert flagged[0].affected_stock_count == 3
+        assert flagged[0].category == WarningCategory.DATA_QUALITY
+        # 落库串（str(w)）回读仍须为 data_quality，不得在持久化边界丢失。
+        assert str(flagged[0]).startswith("[tradable_flag_unknown]")
+        assert WarningCategory.category_of(str(flagged[0])) == WarningCategory.DATA_QUALITY

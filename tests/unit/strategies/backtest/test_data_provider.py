@@ -2212,6 +2212,8 @@ class TestIsTradableNullSafety:
         assert set(sd["ts_code"]) == {"000001.SZ", "000002.SZ"}
         diagnostics = context.get("_diagnostics") or {}
         assert diagnostics["suspended_filtered"] == 1
+        # D2：缺失行数可读，供 engine 组装结果级告警（不得仅停留在 logger）。
+        assert provider.unknown_tradable_rows == 1
 
     @pytest.mark.asyncio
     async def test_float_nan_is_tradable_kept(self) -> None:
@@ -2233,6 +2235,7 @@ class TestIsTradableNullSafety:
         assert sd is not None
         assert len(sd) == 2
         assert set(sd["ts_code"]) == {"000001.SZ", "000002.SZ"}
+        assert provider.unknown_tradable_rows == 1
 
     @pytest.mark.asyncio
     async def test_fundamental_null_is_tradable_kept(self) -> None:
@@ -2253,6 +2256,25 @@ class TestIsTradableNullSafety:
         assert fundamental is not None
         assert len(fundamental) == 2
         assert set(fundamental["ts_code"]) == {"000001.SZ", "000002.SZ"}
+        assert provider.unknown_tradable_rows == 1
+
+    @pytest.mark.asyncio
+    async def test_unknown_tradable_rows_reset_per_preload_range(self) -> None:
+        """D2 残余风险③：缺失行计数按回测区间重置，不跨多次运行累积。"""
+        cache = MagicMock()
+        cache.stock_dao.count_expected_rows = AsyncMock(return_value=100)
+        cache.screener_dao.get_fundamental_screening_data_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_northbound_range = AsyncMock(return_value=pd.DataFrame())
+        cache.market_dao.get_moneyflow_hsgt_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_moneyflow_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_top_list_range = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_block_trade_range = AsyncMock(return_value=pd.DataFrame())
+        provider = BacktestDataProvider(cache)
+        provider._unknown_tradable_rows = 7
+
+        await provider.preload_range(date(2024, 1, 2), date(2024, 1, 3))
+
+        assert provider.unknown_tradable_rows == 0
 
 
 class TestRangeQualityUsesInjectedCalendar:
