@@ -174,6 +174,9 @@ class WarningCategory:
         "slippage_cost_degraded": "data_quality",
         # D4-07：市值加权降级为等权 → data_quality（实际执行与配置不符属产品结论失真）。
         "position_sizing_degraded": "data_quality",
+        # 005-D05-12 / R21：is_tradable 缺失按「未命中停牌表=可交易」放行 → data_quality
+        # （已知不可信，fail-closed；保证落库串回读仍为 data_quality，BT-03）。
+        "tradable_flag_unknown": "data_quality",
         # 005-D05-05 / R21：辅助表逐日兜底查询也失败（表整段不可用）→ data_quality。
         # 与 range_preload_failed（预载阶段慢路径，仅提示）严格区分：该路径意味着本次
         # 回测缺失该维度数据，属已知不可信，不得渲染为「无问题」。

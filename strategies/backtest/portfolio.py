@@ -1169,6 +1169,8 @@ class PortfolioSimulator:
         """
         reallocated_count = 0
         reallocated_amount = 0.0
+        # 005-D05-12：缩量后仍无法在预算/单股上限/现金内成交的笔数（留痕用）。
+        budget_skipped = 0
         remaining_budget = released_budget
         remaining_cash = max(0.0, spendable_remaining)
 
@@ -1222,25 +1224,25 @@ class PortfolioSimulator:
             if ratio is None:
                 continue
             # D4-04②：按板块申报规则取整（科创板 200 股起、1 股递增；主板 100 股整数倍）。
-            # D4-03：可用额度同时受释放预算与剩余可动用现金（含预留垫约束）限制。
-            volume = round_buy_volume(ts_code, min(headroom, remaining_budget, remaining_cash) / raw_entry_price)
-            if volume <= 0:
-                continue
-
-            cost = self._calculate_cost(
-                price=raw_entry_price,
-                volume=volume,
-                is_buy=True,
-                avg_daily_volume=self._get_avg_daily_volume(quote),
-                trade_date=exec_date,
+            # D4-03：可用额度同时受释放预算、剩余可动用现金（含预留垫约束）与单股硬上限余量限制。
+            # 005-D05-12：定量只按「价格 × 股数」估算，滑点与最低佣金会把实际 net_amount 顶过
+            # 该额度（隐性透支）→ 成交前按整手缩量重算；缩到 0 手则跳过并留痕。
+            allowed = min(headroom, remaining_budget, remaining_cash, self.cash)
+            volume = round_buy_volume(ts_code, allowed / raw_entry_price)
+            cost, volume = self._fit_buy_cost_to_budget(
+                ts_code,
+                volume,
+                allowed,
+                raw_entry_price,
+                self._get_avg_daily_volume(quote),
+                exec_date,
             )
             if cost is None:
-                # 补分配无用户可见明细，与主遍 invalid_price 同语义：直接跳过。
+                # 补分配无用户可见明细，与主遍 invalid_price 同语义：跳过并计入留痕计数。
+                budget_skipped += 1
                 continue
             # D12-004: 成交记录与账务统一使用模型校验后的成交价（不再回退原价）。
             actual_price = cost.slippage_adjusted_price
-            if cost.net_amount > self.cash or cost.net_amount > remaining_cash + 1e-9:
-                continue
 
             self._apply_buy(
                 exec_date,
@@ -1268,6 +1270,63 @@ class PortfolioSimulator:
                 released_budget,
                 reallocated_amount,
             )
+        if budget_skipped > 0:
+            # 005-D05-12：缩量后仍无法在释放预算/单股上限/现金内成交（含不足一手、缩量至
+            # 0 手、成本模型拒绝）→ 留痕说明「预算没用出」的原因，不静默透支、不伪造成交。
+            logger.info(
+                "[PortfolioSimulator] reallocate_unfilled 补分配 %d 笔因预算/单股上限/现金不足"
+                "（含缩量至 0 手或成本模型拒绝）跳过",
+                budget_skipped,
+            )
+
+    def _fit_buy_cost_to_budget(
+        self,
+        ts_code: str,
+        volume: int,
+        allowed: float,
+        price: float,
+        avg_daily_volume: float | None,
+        exec_date: date,
+    ) -> tuple[TransactionCost | None, int]:
+        """005-D05-12：把定量后的申报股数按板块步长缩到 ``allowed`` 之内，并返回最终成本。
+
+        补分配定量用 ``min(headroom, remaining_budget, remaining_cash) / price`` 取整，未计入
+        滑点与最低佣金，实际 ``net_amount`` 可能越过预算/单股上限（隐性透支）。此处与主买入
+        同型：先按额度比例缩放，再按板块步长（科创板 1 股 / 主板 100 股）向下试探，循环内重算
+        成本，命中首个可负担档位即返回；始终无法收敛（含不足一手、最低佣金使一手也超限）时
+        返回 ``(None, 0)``，由调用方跳过并留痕——不得静默超支，也不得伪造 0 成本成交。
+
+        Returns:
+            (可负担的成交成本, 最终申报股数)；无法在额度内成交时为 ``(None, 0)``。
+        """
+        step = 1 if is_star_board(ts_code) else _MAIN_BOARD_LOT
+        candidate_volume = volume
+        while candidate_volume > 0:
+            candidate = self._calculate_cost(
+                price=price,
+                volume=candidate_volume,
+                is_buy=True,
+                avg_daily_volume=avg_daily_volume,
+                trade_date=exec_date,
+            )
+            if candidate is None:
+                # 非法价格/滑点：与主遍 invalid_price 同语义，整笔跳过（不中断同批其余标的）。
+                return None, 0
+            if candidate.net_amount <= allowed + _SHARE_EPS:
+                return candidate, candidate_volume
+            # 首轮按额度比例估算可负担档位（大步数场景避免逐档回退），再按步长兜底递减。
+            scaled = (
+                round_buy_volume(ts_code, candidate_volume * (allowed / candidate.net_amount))
+                if candidate.net_amount > 0
+                else 0
+            )
+            # 005-D05-12/D1：兜底递减必须同样过 ``round_buy_volume`` 归一——科创板最小申报
+            # 200 股、1 股递增，直接减 1 会产出 199 股等不可申报数量；归一后为 0 即终止循环
+            # （与主买入 ``_buy_to_target`` 的 ``round_buy_volume(ts_code, reduced - step)`` 同口径）。
+            candidate_volume = (
+                scaled if 0 < scaled < candidate_volume else round_buy_volume(ts_code, candidate_volume - step)
+            )
+        return None, 0
 
     def _is_delisted(self, ts_code: str, exec_date: date) -> bool:
         """BT-002: 判断标的在 exec_date 是否已退市。

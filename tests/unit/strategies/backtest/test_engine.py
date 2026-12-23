@@ -5155,6 +5155,193 @@ class TestMarketCapSizingDisclosureInResult:
         ]
 
 
+class TestRunScopedStateIsolation:
+    """005-D05-12：run() 的可变运行态必须只存在于本次运行。
+
+    修复前停牌键集合写在 ``self._suspended_keys``、仓位分配统计写在
+    ``self._last_sizing_stats``：同一引擎实例被顺序（或并发）复用时，上一轮的
+    停牌集合与分配统计会残留到下一轮，导致撮合层误判「停牌/数据缺口」、结果
+    元数据错标实际生效的加权方式。
+    """
+
+    @staticmethod
+    def _engine(position_sizing: str = "market_cap_weight") -> VectorBacktestEngine:
+        config = BacktestConfig(
+            start_date=date(2024, 1, 2),
+            end_date=date(2024, 1, 3),
+            position_sizing=position_sizing,
+        )
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = config
+        engine.cost_model = MagicMock()
+        dp = MagicMock()
+        dp.range_preload_warnings = []
+        dp.delisting_flag_seen = False
+        dp.st_name_fallback_seen = False
+        dp.get_stock_meta = AsyncMock(return_value={})
+        engine.data_provider = dp
+        engine.strategy_adapter = MagicMock()
+        return engine
+
+    async def _run(self, engine: VectorBacktestEngine, monkeypatch, *, load_quotes, simulate):
+        empty_signals = pl.DataFrame({"ts_code": [], "trade_date": [], "signal_rank": []})
+        monkeypatch.setattr(engine, "_get_trade_dates", AsyncMock(return_value=[date(2024, 1, 2), date(2024, 1, 3)]))
+        monkeypatch.setattr(engine, "_load_benchmark", AsyncMock(return_value=pl.DataFrame()))
+        monkeypatch.setattr(engine, "_generate_signals", AsyncMock(return_value=empty_signals))
+        monkeypatch.setattr(engine, "_load_quotes", load_quotes)
+        monkeypatch.setattr(engine, "_simulate_trades", simulate)
+        monkeypatch.setattr(
+            engine, "_calc_ic_series", MagicMock(return_value=(pl.Series([], dtype=pl.Float64), [], []))
+        )
+        monkeypatch.setattr(engine, "_calc_benchmark_returns", MagicMock(return_value=(pl.DataFrame(), None)))
+        monkeypatch.setattr(engine, "_calc_period_stats", MagicMock(return_value=pl.DataFrame()))
+        monkeypatch.setattr(
+            BacktestMetrics,
+            "calc_nav_curve",
+            MagicMock(side_effect=lambda positions, capital, tds: pl.Series([0.0] * len(tds), dtype=pl.Float64)),
+        )
+        monkeypatch.setattr(
+            BacktestMetrics,
+            "calc_daily_returns",
+            MagicMock(side_effect=lambda nav: pl.Series([0.0] * nav.len(), dtype=pl.Float64)),
+        )
+        monkeypatch.setattr(BacktestMetrics, "calc_all_metrics", MagicMock(return_value={}))
+        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", MagicMock(return_value={}))
+        strategy = MagicMock()
+        strategy.name = "mock_strategy"
+        return await engine.run(strategy=strategy)
+
+    @pytest.mark.asyncio
+    async def test_second_run_does_not_reuse_previous_suspended_keys(self, monkeypatch) -> None:
+        """上一轮取到停牌集合、本轮停牌信息不可得 → 本轮必须按 None（未知）撮合。"""
+        engine = self._engine()
+        first_keys = {("000001.SZ", date(2024, 1, 2))}
+        suspended_inputs = [first_keys, None]
+        forwarded: list = []
+
+        async def _load_quotes(trade_dates, ts_codes=None, *, run_state=None):
+            run_state["suspended_keys"] = suspended_inputs.pop(0)
+            return pl.DataFrame(), []
+
+        def _simulate(*args, **kwargs):
+            forwarded.append(kwargs["suspended_keys"])
+            return pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), [], 0
+
+        await self._run(engine, monkeypatch, load_quotes=_load_quotes, simulate=_simulate)
+        await self._run(engine, monkeypatch, load_quotes=_load_quotes, simulate=_simulate)
+
+        assert forwarded == [first_keys, None]
+
+    @pytest.mark.asyncio
+    async def test_second_run_does_not_reuse_previous_sizing_stats(self, monkeypatch) -> None:
+        """上一轮全部降级、本轮无降级 → 本轮实际加权方式不得沿用上一轮的 equal_weight。"""
+        engine = self._engine()
+        stats_inputs = [{"attempts": 2, "degraded": 2}, {"attempts": 0, "degraded": 0}]
+
+        async def _load_quotes(trade_dates, ts_codes=None, *, run_state=None):
+            run_state["suspended_keys"] = None
+            return pl.DataFrame(), []
+
+        def _simulate(*args, **kwargs):
+            kwargs["sizing_stats"].update(stats_inputs.pop(0))
+            return pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), [], 0
+
+        first = await self._run(engine, monkeypatch, load_quotes=_load_quotes, simulate=_simulate)
+        second = await self._run(engine, monkeypatch, load_quotes=_load_quotes, simulate=_simulate)
+
+        assert first.effective_position_sizing == "equal_weight"
+        assert second.effective_position_sizing == "market_cap_weight"
+
+    @pytest.mark.asyncio
+    async def test_enrich_suspend_status_writes_run_state_not_instance(self) -> None:
+        """指定 run_state 时停牌键只回传本次运行，不覆盖实例上的历史镜像。"""
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.cache = MagicMock()
+        engine.cache.quote_dao.get_suspend_d = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [date(2024, 1, 2)]})
+        )
+        stale = {("999999.SZ", date(2024, 1, 2))}
+        engine._suspended_keys = stale
+        quotes_df = pl.DataFrame({"ts_code": ["000001.SZ"], "trade_date": [date(2024, 1, 2)]})
+        run_state: dict = {}
+
+        await engine._enrich_suspend_status(quotes_df, "20240102", "20240131", run_state=run_state)
+
+        assert run_state["suspended_keys"] == {("000001.SZ", date(2024, 1, 2))}
+        assert engine._suspended_keys is stale
+
+    def test_simulate_trades_forwards_explicit_suspended_keys(self, monkeypatch) -> None:
+        """显式传入的停牌键优先于实例上的历史镜像（本轮运行态不透支上一轮）。"""
+        from strategies.backtest import engine as engine_module
+
+        created: list = []
+        real_simulator = engine_module.PortfolioSimulator
+
+        def _factory(*args, **kwargs):
+            sim = real_simulator(*args, **kwargs)
+            created.append(sim)
+            return sim
+
+        monkeypatch.setattr(engine_module, "PortfolioSimulator", _factory)
+
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = BacktestConfig(start_date=date(2024, 1, 2), end_date=date(2024, 1, 3))
+        engine.cost_model = TransactionCostModel(TransactionCostConfig(slippage_bps=0.0))
+        engine._suspended_keys = {("999999.SZ", date(2024, 1, 2))}
+        keys = {("000001.SZ", date(2024, 1, 2))}
+        exec_date = date(2024, 1, 2)
+        signals = pl.DataFrame({"execution_date": [exec_date], "ts_code": ["000001.SZ"], "signal_rank": [1]})
+        quotes = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [exec_date],
+                "raw_open": [10.0],
+                "raw_close": [10.0],
+                "qfq_open": [10.0],
+                "qfq_close": [10.0],
+                "is_tradable": [True],
+            }
+        )
+
+        engine._simulate_trades(signals, quotes, [exec_date], suspended_keys=keys)
+
+        assert created and created[0]._suspended_keys == keys
+
+
+class TestTradableFlagUnknownDisclosure:
+    """005-D05-12 / R21 BT-03：``is_tradable`` 缺失按可交易放行必须随结果披露。
+
+    修复前 provider 只累加计数并首次 logger.warning，无任何结果出口 → 「已知不可信」
+    在持久化边界丢失，UI 视为「无问题」（R21 BT-03 缺失值伪装）。
+    """
+
+    @pytest.mark.asyncio
+    async def test_run_surfaces_unknown_tradable_warning_with_persist_roundtrip(self, monkeypatch) -> None:
+        harness = TestRunScopedStateIsolation()
+        engine = harness._engine()
+        engine.data_provider.unknown_tradable_rows = 3
+
+        async def _load_quotes(trade_dates, ts_codes=None, *, run_state=None):
+            run_state["suspended_keys"] = None
+            return pl.DataFrame(), []
+
+        def _simulate(*args, **kwargs):
+            kwargs["sizing_stats"].update({"attempts": 0, "degraded": 0})
+            return pl.DataFrame(), pl.DataFrame(), pl.DataFrame(), [], 0
+
+        result = await harness._run(engine, monkeypatch, load_quotes=_load_quotes, simulate=_simulate)
+
+        flagged = [
+            w for w in result.data_warnings if isinstance(w, DataWarning) and w.warning_type == "tradable_flag_unknown"
+        ]
+        assert len(flagged) == 1
+        assert flagged[0].affected_stock_count == 3
+        assert flagged[0].category == WarningCategory.DATA_QUALITY
+        # 落库串（str(w)）回读仍须为 data_quality，不得在持久化边界丢失。
+        assert str(flagged[0]).startswith("[tradable_flag_unknown]")
+        assert WarningCategory.category_of(str(flagged[0])) == WarningCategory.DATA_QUALITY
+
+
 class TestCalcPeriodStatsBustAndBaseNav:
     """005-D05-03：月度统计的爆仓月 / 空月 / 基期口径（R21 不得把「无法计算」伪装成 0.00%）。
 
