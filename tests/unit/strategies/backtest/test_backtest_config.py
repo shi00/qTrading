@@ -498,7 +498,9 @@ class TestBacktestResultToPersistDict:
         # 保留原策略参数内容由 test_to_persist_dict_embeds_recovery_rate 覆盖。
         assert d["params_snapshot"]["param1"] == result.params_snapshot["param1"]
         assert d["metrics"] is result.metrics
-        assert d["nav_curve"] is result.nav_curve
+        # 005-D05-11: nav_curve 落库载荷为附加 benchmark_return 列后的副本，不再同一对象；
+        # 净值列内容一致性由 TestNavCurveBenchmarkPersistence 覆盖。
+        assert d["nav_curve"]["nav"].to_list() == result.nav_curve["nav"].to_list()
         assert d["trades"] is result.trades
         assert d["period_stats"] is result.period_stats
         assert d["duration_ms"] == result.duration_ms
@@ -802,3 +804,119 @@ class TestWarningCategoryFailClosed:
             error_message="line1\n[x] tail ]",
         )
         assert WarningCategory.category_of(str(unknown)) == WarningCategory.UNKNOWN_NOT_VERIFIED
+
+
+class TestBacktestResultCredibilityFlag:
+    """005-D05-11：把「是否存在可信度告警」的判定从 data 层上移到策略层。
+
+    列表页此前以「data_warnings 是否为空」判定，纯 performance_path（慢路径）
+    提示也会被标成「带警告」，而详情页 `_assess_credibility` 判 ok —— 同一记录两种
+    口径。本属性按 category 收敛到与详情页一致的 unreliable 判据。
+    """
+
+    def test_performance_path_only_is_not_credibility_warning(self) -> None:
+        result = _make_result(data_warnings=(_dw("preload_range_too_wide"),))
+        assert result.has_credibility_warnings is False
+        assert result.to_persist_dict()["quality_json"]["has_credibility_warnings"] is False
+
+    def test_data_quality_warning_is_credibility_warning(self) -> None:
+        result = _make_result(data_warnings=(_dw("suspend_data_absent"),))
+        assert result.has_credibility_warnings is True
+        assert result.to_persist_dict()["quality_json"]["has_credibility_warnings"] is True
+
+    def test_termination_warning_is_credibility_warning(self) -> None:
+        result = _make_result(data_warnings=(_dw("portfolio_wiped_out"),))
+        assert result.has_credibility_warnings is True
+
+    def test_asof_approximation_is_not_credibility_warning(self) -> None:
+        """R24 当期近似属方法学声明，与详情页一致：不升级可信度级别。"""
+        result = _make_result(data_warnings=(_dw("delisting_asof_approximation"),))
+        assert result.has_credibility_warnings is False
+
+    def test_failed_signal_dates_alone_marks_credibility_warning(self) -> None:
+        """data_warnings 为空但存在失败交易日 → 曲线有平坦段，必须判为带告警。"""
+        result = _make_result(failed_signal_dates=({"date": "2024-01-02", "error": "db down"},))
+        assert result.has_credibility_warnings is True
+        assert result.to_persist_dict()["quality_json"]["has_credibility_warnings"] is True
+
+    def test_legacy_noise_string_is_not_credibility_warning(self) -> None:
+        """无 [type] 前缀的历史旧撮合噪音 → category None，与详情页一致不计入。"""
+        result = _make_result(data_warnings=("some legacy skip noise",))
+        assert result.has_credibility_warnings is False
+
+    def test_mixed_warnings_follow_credibility_category(self) -> None:
+        result = _make_result(data_warnings=(_dw("preload_range_too_wide"), _dw("range_quality_gaps")))
+        assert result.has_credibility_warnings is True
+
+
+class TestNavCurveBenchmarkPersistence:
+    """005-D05-11：nav_curve 落库时附 benchmark_return 列（R21 BT-03 基线曲线不蒸发）。"""
+
+    def test_nav_curve_carries_benchmark_return_column(self) -> None:
+        result = _make_result(
+            nav_curve=pl.DataFrame(
+                {"trade_date": [date(2024, 1, 1), date(2024, 1, 2)], "nav": [1.0, 1.01]},
+            ),
+            benchmark_returns=pl.Series([0.001, 0.002]),
+        )
+
+        persisted = result.to_persist_dict()["nav_curve"]
+
+        assert persisted["benchmark_return"].to_list() == [0.001, 0.002]
+        assert persisted["nav"].to_list() == [1.0, 1.01]
+        # 副本语义：结果对象自身的 nav_curve 不被就地改写
+        assert "benchmark_return" not in result.nav_curve.columns
+
+    def test_nav_curve_benchmark_null_values_preserved(self) -> None:
+        """基准缺失日为 null（引擎 D1-M1），落库仍为 null，不得填 0.0。"""
+        result = _make_result(
+            nav_curve=pl.DataFrame(
+                {"trade_date": [date(2024, 1, 1), date(2024, 1, 2)], "nav": [1.0, 1.01]},
+            ),
+            benchmark_returns=pl.Series([0.001, None], dtype=pl.Float64),
+        )
+
+        assert result.to_persist_dict()["nav_curve"]["benchmark_return"].to_list() == [0.001, None]
+
+    def test_empty_nav_curve_not_extended(self) -> None:
+        """取消/空结果：nav_curve 为空表时不得强行加列（无行可对齐）。"""
+        result = _make_result(
+            nav_curve=pl.DataFrame(),
+            benchmark_returns=pl.Series([], dtype=pl.Float64),
+        )
+
+        persisted = result.to_persist_dict()["nav_curve"]
+
+        assert persisted.is_empty()
+        assert "benchmark_return" not in persisted.columns
+
+    def test_length_mismatch_writes_null_column(self) -> None:
+        """行数不一致时不得错位拼接，也不得静默丢列：写同高度全 null 列（未知）。"""
+        result = _make_result(
+            nav_curve=pl.DataFrame(
+                {"trade_date": [date(2024, 1, 1), date(2024, 1, 2)], "nav": [1.0, 1.01]},
+            ),
+            benchmark_returns=pl.Series([0.001]),
+        )
+
+        assert result.to_persist_dict()["nav_curve"]["benchmark_return"].to_list() == [None, None]
+
+    def test_non_series_benchmark_returns_writes_null_column(self) -> None:
+        """契约外类型（非 Series，无法逐行对齐）同样按未知处理，不得抛错。"""
+        result = _make_result(
+            nav_curve=pl.DataFrame(
+                {"trade_date": [date(2024, 1, 1), date(2024, 1, 2)], "nav": [1.0, 1.01]},
+            ),
+            benchmark_returns=pl.DataFrame(),
+        )
+
+        assert result.to_persist_dict()["nav_curve"]["benchmark_return"].to_list() == [None, None]
+
+    def test_nav_curve_already_having_benchmark_column_is_untouched(self) -> None:
+        """已带 benchmark_return 列的 nav_curve 不重复覆盖（幂等）。"""
+        nav_curve = pl.DataFrame(
+            {"trade_date": [date(2024, 1, 1)], "nav": [1.0], "benchmark_return": [0.5]},
+        )
+        result = _make_result(nav_curve=nav_curve, benchmark_returns=pl.Series([0.001]))
+
+        assert result.to_persist_dict()["nav_curve"]["benchmark_return"].to_list() == [0.5]
