@@ -265,6 +265,12 @@ class PortfolioSimulator:
 
         # 2) 减持/清仓目标中权重差超过阈值的持仓（向目标市值靠拢）
         for ts_code in list(self.positions):
+            # 005-D05-06: 退出标的已在步骤 1 尝试全额清仓，未成交（跌停/停牌/坏报价）
+            # 属其自身原因，本轮不得再按 target_weight=0 卖一次——否则同一标的同一
+            # 调仓日写入第二条跳过记录，skipped_orders 双倍虚增（R21：审计统计与
+            # UI 跳单归因失真）。exit_codes 与 target_weights 互斥，此判断不影响减持。
+            if ts_code in exit_codes:
+                continue
             target_value = investable * target_weights.get(ts_code, 0.0)
             current_value = current_values.get(ts_code, 0.0)
             delta = target_value - current_value

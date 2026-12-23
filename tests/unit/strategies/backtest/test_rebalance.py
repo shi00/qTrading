@@ -2648,3 +2648,144 @@ class TestValuationPathInvalidPrice:
         assert [t for t in sim.trades_list if t["action"] == "buy"] == []
         assert "000001.SZ" in sim.positions
         assert sim.cash == pytest.approx(7000.0)
+
+
+class TestRebalanceExitPositionNotResold:
+    """005-D05-06：退出标的卖出未成交后，步骤 2 不得再卖出并重复记跳单。
+
+    ``_rebalance_diff`` 步骤 1 已对 ``exit_codes``（不在目标中的持仓）尝试全额清仓；
+    因跌停/停牌/坏报价而未成交的标的仍留在 ``self.positions``，旧实现步骤 2 遍历
+    剩余持仓时按 ``target_weights.get(ts_code, 0.0) == 0`` 又调用
+    ``_sell_position_to_value(target_value=0)``，对同一标的同一调仓日写入第二条跳过
+    记录，使 ``skipped_orders`` 双倍虚增（审计统计与 UI 跳单归因失真，R21）。
+    """
+
+    def _make_simulator(self, **kwargs) -> PortfolioSimulator:
+        config = BacktestConfig(start_date=date(2024, 1, 1), end_date=date(2024, 1, 31), **kwargs)
+        return PortfolioSimulator(config, TransactionCostModel(TransactionCostConfig(slippage_bps=0.0)))
+
+    @staticmethod
+    def _add_pos(sim: PortfolioSimulator, ts_code: str, volume: int = 1000, price: float = 10.0) -> None:
+        sim.positions[ts_code] = {
+            "volume": volume,
+            "cost_basis": float(volume * price),
+            "entry_date": date(2024, 1, 1),
+            "entry_price": price,
+            "qfq_entry_price": price,
+        }
+
+    @staticmethod
+    def _signals(exec_date: date, ts_codes: list[str]) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "execution_date": [exec_date] * len(ts_codes),
+                "ts_code": ts_codes,
+                "signal_rank": list(range(1, len(ts_codes) + 1)),
+            }
+        )
+
+    @staticmethod
+    def _exit_quote(exec_date: date, extra: dict) -> pl.DataFrame:
+        """构造退出标的的单行行情（base 价 10，可注入 limit_down_price / is_tradable / 坏价）。"""
+        row: dict[str, list] = {
+            "ts_code": ["000001.SZ"],
+            "trade_date": [exec_date],
+            "raw_open": [10.0],
+            "raw_close": [10.0],
+            "qfq_open": [10.0],
+            "qfq_close": [10.0],
+            "is_tradable": [True],
+            "avg_daily_volume": [5_000_000.0],
+        }
+        row.update(extra)
+        return pl.DataFrame(row)
+
+    @staticmethod
+    def _sell_skips(sim: PortfolioSimulator, ts_code: str) -> list[dict]:
+        return [r for r in sim.skipped_list if r["ts_code"] == ts_code and r["direction"] == "sell"]
+
+    def test_down_limit_exit_position_records_single_skip(self) -> None:
+        """跌停导致退出标的清仓未成交：只记 1 条 down_limit，不再被步骤 2 重复记一次。"""
+        sim = self._make_simulator()
+        sim.cash = 0.0
+        self._add_pos(sim, "000001.SZ")
+        exec_date = date(2024, 1, 8)
+        quotes = self._exit_quote(exec_date, {"limit_down_price": [10.0]})
+
+        sim._rebalance_diff(exec_date, self._signals(exec_date, ["000002.SZ"]), quotes)
+
+        skips = self._sell_skips(sim, "000001.SZ")
+        assert len(skips) == 1
+        assert skips[0]["reason"] == "down_limit"
+        assert "000001.SZ" in sim.positions
+        assert [t for t in sim.trades_list if t["action"] == "sell"] == []
+        assert sim.cash == pytest.approx(0.0)
+
+    def test_suspended_exit_position_records_single_skip(self) -> None:
+        """停牌导致退出标的清仓未成交：只记 1 条 suspended。"""
+        sim = self._make_simulator()
+        sim.cash = 0.0
+        self._add_pos(sim, "000001.SZ")
+        exec_date = date(2024, 1, 8)
+        quotes = self._exit_quote(exec_date, {"is_tradable": [False]})
+
+        sim._rebalance_diff(exec_date, self._signals(exec_date, ["000002.SZ"]), quotes)
+
+        skips = self._sell_skips(sim, "000001.SZ")
+        assert len(skips) == 1
+        assert skips[0]["reason"] == "suspended"
+        assert "000001.SZ" in sim.positions
+        assert [t for t in sim.trades_list if t["action"] == "sell"] == []
+
+    def test_invalid_price_exit_position_records_single_skip(self) -> None:
+        """坏报价（名义执行价 NULL）导致清仓未成交：只记 1 条 invalid_price。"""
+        sim = self._make_simulator()
+        sim.cash = 0.0
+        self._add_pos(sim, "000001.SZ")
+        exec_date = date(2024, 1, 8)
+        quotes = self._exit_quote(exec_date, {"raw_open": [None], "raw_close": [None]})
+
+        sim._rebalance_diff(exec_date, self._signals(exec_date, ["000002.SZ"]), quotes)
+
+        skips = self._sell_skips(sim, "000001.SZ")
+        assert len(skips) == 1
+        assert skips[0]["reason"] == "invalid_price"
+        assert "000001.SZ" in sim.positions
+
+    def test_tradable_exit_position_still_liquidated_once(self) -> None:
+        """新增判断不得误伤正常退出：可成交的退出标的照常清仓，且不产生卖出跳单。"""
+        sim = self._make_simulator()
+        sim.cash = 0.0
+        self._add_pos(sim, "000001.SZ")
+        exec_date = date(2024, 1, 8)
+        quotes = self._exit_quote(exec_date, {})
+
+        sim._rebalance_diff(exec_date, self._signals(exec_date, ["000002.SZ"]), quotes)
+
+        sells = [t for t in sim.trades_list if t["action"] == "sell"]
+        assert len(sells) == 1
+        assert sells[0]["ts_code"] == "000001.SZ"
+        assert "000001.SZ" not in sim.positions
+        assert self._sell_skips(sim, "000001.SZ") == []
+
+    def test_target_holding_reduction_not_blocked(self) -> None:
+        """判断只针对 ``exit_codes``：仍在目标中的持仓减持（含跌停跳过）照常记录。
+
+        ``exit_codes`` 定义为 ``{c for c in self.positions if c not in target_weights}``，
+        同一 ``ts_code`` 不可能同时出现在 ``exit_codes`` 与 ``target_weights``；本用例
+        反向验证新增判断不会误吞「目标内超配减持」这条职责。
+        """
+        sim = self._make_simulator(cash_reserve_pct=0.0, max_single_weight=1.0)
+        sim.cash = 9000.0
+        self._add_pos(sim, "000001.SZ")
+        exec_date = date(2024, 1, 8)
+        # A 仍在目标中（两只等权，A 目标市值 9500 < 当前 10000）→ 步骤 2 减持；
+        # 跌停拦截后应恰好留下 1 条 down_limit 记录。
+        quotes = self._exit_quote(exec_date, {"limit_down_price": [10.0]})
+
+        sim._rebalance_diff(exec_date, self._signals(exec_date, ["000001.SZ", "000002.SZ"]), quotes)
+
+        skips = self._sell_skips(sim, "000001.SZ")
+        assert len(skips) == 1
+        assert skips[0]["reason"] == "down_limit"
+        assert "000001.SZ" in sim.positions
