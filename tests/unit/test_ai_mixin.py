@@ -3243,6 +3243,30 @@ class TestAIStrategyMixinBuildResultRowD36:
         row = AIStrategyMixin._build_result_row({"ts_code": "000001.SZ"}, res)
         assert row["confidence"] == 85
 
+    # --- D04-11: bool 是 int 子类，布尔输出不得伪装成数值分数（R21） ---
+
+    def test_bool_confidence_is_none(self):
+        """D04-11：confidence=True/False 是模型布尔输出，不得落成 1%/0% 置信度。"""
+        for raw in (True, False):
+            row = AIStrategyMixin._build_result_row(
+                {"ts_code": "000001.SZ"},
+                {"score": 88, "summary": "看好", "confidence": raw},
+            )
+            assert row["confidence"] is None
+            # 布尔值不得污染 summary 文案（缺失语义）
+            assert "True" not in row["ai_reason"]
+            assert "False" not in row["ai_reason"]
+
+    def test_bool_score_is_failed_not_rejected(self):
+        """D04-11：score=True/False 不得被当成 1 分/0 分（0 分会被判为 AI 明确否决）。"""
+        for raw in (True, False):
+            row = AIStrategyMixin._build_result_row(
+                {"ts_code": "000001.SZ"},
+                {"score": raw, "summary": "看好", "thinking": ""},
+            )
+            assert row["ai_status"] == "failed"
+            assert row["ai_score"] is None
+
 
 class TestBuildCapitalFlowText:
     def test_no_data(self):

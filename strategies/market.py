@@ -304,8 +304,11 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
             threshold = threshold_in_data_unit(flow_df, "north_money", HSGT_NORTH_MONEY_UNIT, target_flow, "yi_cny")
 
             # D04-06: ±inf/非数值不得因 `inf <= threshold` 为 False 被错误放行（R21 缺失值不伪装）。
+            # D04-11: bool 是 int 子类（isinstance(True, int) is True），北向资金列为布尔时
+            # `True <= threshold` 会按 1 参与比较并放行/拦截，同样按"不可用"拒绝 gating。
             if (
                 north_money_val is None
+                or isinstance(north_money_val, bool)
                 or not isinstance(north_money_val, (int, float))
                 or not math.isfinite(north_money_val)
                 or north_money_val <= threshold
