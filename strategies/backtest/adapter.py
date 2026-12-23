@@ -268,7 +268,31 @@ class BacktestStrategyAdapter:
             # D1-C2：空分数 = 该股未产出有效信号强度（AI 失败/未评分），不得参与排名。
             # Polars sort 默认 nulls_last=False 会把 null 顶到最强位，必须显式 nulls_last=True；
             # 同时直接剔除空分行，避免"最弱信号"仍被建仓。
-            df = df.filter(pl.col(score_col_name).is_not_null()).sort(score_col_name, descending=True, nulls_last=True)
+            # 005-D05-02 / R21：必须先统一转 Float64 并剔除「非有限值」，NULL 过滤不足以拦截。
+            #   - Polars 中 NaN 满足 is_not_null()，且 sort(descending=True) 把 NaN 排在所有
+            #     数值（含 +inf）之前 → 未产出有效打分的标的会拿到最大 signal_rank
+            #     （rank 大 = 信号强）被优先建仓，并在 RankWeightedSizer 中获最大权重，
+            #     等同把「无信息」伪装成「最强信号」；±inf 同理（+inf 伪造最强、-inf 占用名额）。
+            #   - 「值不可解析」与「类型不可转换」是两件事：strict=False 只把不可解析的值转为
+            #     null（如 "abc"），不放宽类型不可转换——Categorical / Enum 直接 cast Float64 会抛
+            #     ComputeError（cannot cast categorical types to Float64），使该日整日信号失败。
+            #     故非数值且非 Boolean 的列先经 Utf8 中转再解析数值（pandas 的 category 列经
+            #     pl.from_pandas 会保留为 Categorical）；数字字符串按数值参与排序，不再按字典序。
+            #   - Boolean 可直接无损数值化（True→1.0 / False→0.0），不经 Utf8 中转，否则
+            #     "true"/"false" 无法解析为数值会全被剔除（不必要的信号丢失）。
+            #   - nulls_last=True 保留为二次防护（本步已保证无 null）。
+            # 注：ts_code 去重与 total_mv 有限性处理由 005-D05-09 承接，不在本步范围。
+            score_dtype = df.schema[score_col_name]
+            score_numeric_expr = (
+                pl.col(score_col_name).cast(pl.Utf8, strict=False).cast(pl.Float64, strict=False)
+                if not score_dtype.is_numeric() and score_dtype != pl.Boolean
+                else pl.col(score_col_name).cast(pl.Float64, strict=False)
+            )
+            df = (
+                df.with_columns(score_numeric_expr)
+                .filter(pl.col(score_col_name).is_not_null() & pl.col(score_col_name).is_finite())
+                .sort(score_col_name, descending=True, nulls_last=True)
+            )
             num_rows = len(df)
             if num_rows == 0:
                 return pl.DataFrame()
