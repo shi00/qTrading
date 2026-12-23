@@ -54,6 +54,9 @@ def _range_preload_warning_meta(w: str) -> tuple[str, str]:
     - ``[range_quality_gaps]``（区间缺口）→ data_quality（unreliable）。
     - ``[range_quality_coverage_unverified]``（UIR-F11-005：区间覆盖未核实，质量未知）
       → data_quality：未知不等于「无缺口」，不得降级为 performance_path 提示。
+    - ``[aux_table_fetch_failed]``（005-D05-05：区间预载失败后逐日兜底查询也失败，辅助表
+      整段不可用）→ data_quality：缺失该维度数据的回测结果已知不可信，不得按慢路径
+      提示渲染为「无问题」（R21 BT-03）。
     - 其余（preload_range_too_wide / range_preload_failed / range_preload_error，慢路径）
       → performance_path（仅提示，不升级级别）。
     """
@@ -61,6 +64,8 @@ def _range_preload_warning_meta(w: str) -> tuple[str, str]:
         return "range_quality_gaps", WarningCategory.DATA_QUALITY
     if w.startswith("[range_quality_coverage_unverified]"):
         return "range_quality_coverage_unverified", WarningCategory.DATA_QUALITY
+    if w.startswith("[aux_table_fetch_failed]"):
+        return "aux_table_fetch_failed", WarningCategory.DATA_QUALITY
     if w.startswith("range_preload_failed"):
         return "range_preload_failed", WarningCategory.PERFORMANCE_PATH
     if w.startswith("range_preload_error"):
@@ -304,7 +309,8 @@ class VectorBacktestEngine:
             all_warnings.append(benchmark_warning)
         # D3-M4 + MAJOR-01 决策③ + UIR-F11-005: 区间预载降级按前缀拆分——
         # [range_quality_gaps]（区间缺口）/[range_quality_coverage_unverified]（覆盖未核实，
-        # 质量未知）→ data_quality（unreliable）；
+        # 质量未知）/[aux_table_fetch_failed]（005-D05-05：逐日兜底也失败，辅助表整段不可用）
+        # → data_quality（unreliable）；
         # preload_range_too_wide/range_preload_failed/range_preload_error（慢路径）→
         # performance_path（仅提示，不升级级别）。经 str(w) 落库时保留原 [type] 前缀。
         for w in self.data_provider.range_preload_warnings:

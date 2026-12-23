@@ -4935,3 +4935,52 @@ class TestMarketCapSizingDisclosureInResult:
             for w in result.data_warnings
             if isinstance(w, DataWarning) and w.warning_type == "position_sizing_degraded"
         ]
+
+
+class TestAuxTableFetchFailureWarningMeta:
+    """005-D05-05 / R21：辅助表逐日兜底失败 → data_quality（不得逃逸为慢路径提示）。
+
+    覆盖「逐日兜底也失败」这条路径的归一语义，以及预载阶段慢路径前缀保持不变。
+    """
+
+    RAW = "[aux_table_fetch_failed] top_list: read timeout. Daily fetch failed; table unavailable."
+
+    def test_aux_table_fetch_failed_maps_to_data_quality(self):
+        from strategies.backtest.engine import _range_preload_warning_meta
+
+        wtype, category = _range_preload_warning_meta(self.RAW)
+        assert wtype == "aux_table_fetch_failed"
+        assert category == WarningCategory.DATA_QUALITY
+
+    def test_engine_entry_and_config_parser_agree(self):
+        """同一字符串在 engine 入口与 WarningCategory 解析器两处必须得到同一类别。"""
+        from strategies.backtest.engine import _range_preload_warning_meta
+
+        _, category = _range_preload_warning_meta(self.RAW)
+        assert category == WarningCategory.category_of(self.RAW)
+
+    def test_preload_stage_prefix_stays_performance_path(self):
+        from strategies.backtest.engine import _range_preload_warning_meta
+
+        for raw in (
+            "range_preload_failed:top_list: x. Fallback to daily query.",
+            "range_preload_error: x. Fallback to daily query.",
+        ):
+            _, category = _range_preload_warning_meta(raw)
+            assert category == WarningCategory.PERFORMANCE_PATH
+
+    def test_aux_warning_str_form_is_parsed_as_data_quality(self):
+        """落库串（DataWarning.__str__）回读后仍为 data_quality（R21 持久化边界不丢类别）。"""
+        from strategies.backtest.engine import _range_preload_warning_meta
+
+        wtype, category = _range_preload_warning_meta(self.RAW)
+        warning = DataWarning(
+            warning_type=wtype,
+            start_date="2024-01-02",
+            end_date="2024-01-03",
+            affected_stock_count=0,
+            error_message=self.RAW,
+            category=category,
+        )
+        assert warning.category == WarningCategory.DATA_QUALITY
+        assert WarningCategory.category_of(str(warning)) == WarningCategory.DATA_QUALITY
