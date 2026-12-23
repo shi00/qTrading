@@ -663,6 +663,33 @@ class TestChatStreamFailureExposure:
         assert outcome.attempt_id == adapter.invoke_calls[0]["attempt_id"]
         terminal = recorder.submit_terminal.await_args.args[0]
         assert terminal.status == "failed"
+        # D06-01：已公开分片后断流——真实 token 消耗不可证明，不得按「确认失败
+        # 零费用」携预留结算（否则预留转 settled 释放额度、结算投影 settled，
+        # 与 transport_state="unknown" 矛盾并突破月度预算，R21）。
+        assert terminal.reservation_id is None
+        assert outcome.settlement_state == "unknown"
+
+    @pytest.mark.asyncio
+    async def test_failure_after_public_fragments_non_transient_also_cost_unknown(self):
+        """D06-01：非瞬态失败（不重试可切换类）发生在已公开分片后同样按费用未知
+        结算——分片消耗已真实发生，失败分类不同不改变「费用不可证明」事实。"""
+        events = (_text_event(1, "a"),)
+        adapter = _ScriptedChatAdapter([(events, RuntimeError("upstream broken"), None)])
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder)
+        outcome = await executor.execute_chat_turn(
+            _chat_request(),
+            _snapshot((_candidate(0, "conn-remote"),), (_remote_conn(),)),
+            binding=_binding(),
+        )
+        assert outcome.status == "failed"
+        assert outcome.transport_state == "unknown"
+        assert outcome.partial_text == "a"
+        assert outcome.settlement_state == "unknown"
+        assert len(adapter.invoke_calls) == 1  # 不重试不换候选
+        terminal = recorder.submit_terminal.await_args.args[0]
+        assert terminal.status == "failed"
+        assert terminal.reservation_id is None
 
     @pytest.mark.asyncio
     async def test_failure_before_any_event_records_unknown_without_retry(self):
