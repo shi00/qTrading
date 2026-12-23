@@ -735,12 +735,18 @@ class BacktestDataProvider:
         失败 ≠ 合法稀疏空日：空表不进入本方法，故不会把龙虎榜等低频表的正常空值
         升级为质量告警。告警经 ``range_preload_warnings`` 由 engine 并入
         ``BacktestResult.data_warnings``，保留表名与原因。
+
+        005-D05-05 / R21：本路径意味着「区间预载失败后逐日兜底查询也失败」，该辅助表
+        整段不可用、本次回测缺失该维度数据，属**已知不可信**。故使用
+        ``[aux_table_fetch_failed]`` 前缀（归 data_quality → UI 判 unreliable），不再
+        复用 ``range_preload_failed``（预载阶段慢路径，仅提示），否则该缺陷会被渲染为
+        「无问题」（R21 BT-03）。
         """
         if key in self._aux_failure_warned:
             return
         self._aux_failure_warned.add(key)
         self._range_preload_warnings.append(
-            f"range_preload_failed:{key}: {error}. Daily fetch failed; table unavailable."
+            f"[aux_table_fetch_failed] {key}: {error}. Daily fetch failed; table unavailable."
         )
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)

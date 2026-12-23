@@ -2728,3 +2728,41 @@ class TestBacktestRunOwnership:
             callback = mock_tm.subscribe.call_args.args[0]
             vm.dispose()
         mock_tm.unsubscribe.assert_called_once_with(callback)
+
+
+class TestAuxTableFetchFailureCredibility:
+    """005-D05-05 / R21：辅助表逐日兜底失败必须在 UI 可信度分级中判 unreliable。
+
+    旧实现把该失败归为 performance_path（慢路径提示），``_assess_credibility`` 仍判 ok，
+    UI 渲染为「无问题」——已知不可信被伪装成正常（R21 BT-03）。
+    """
+
+    @staticmethod
+    def _result_with(**overrides) -> MagicMock:
+        base = {
+            "metrics": {"sharpe_ratio": 1.0},
+            "data_warnings": (),
+            "skipped_orders": pl.DataFrame(),
+            "failed_signal_dates": (),
+        }
+        base.update(overrides)
+        return MagicMock(**base)
+
+    def test_aux_table_fetch_failed_marks_unreliable(self):
+        from ui.viewmodels.backtest_view_model import _assess_credibility
+
+        raw = "[aux_table_fetch_failed] top_list: read timeout. Daily fetch failed; table unavailable."
+        level, msgs, _, _ = _assess_credibility(self._result_with(data_warnings=(raw,)))
+
+        assert level == "unreliable"
+        assert msgs == (Message("backtest_warn_data_quality", {"count": 1}),)
+
+    def test_preload_slow_path_still_not_unreliable(self):
+        """预载阶段失败/宽区间仍仅性能提示：不得因本次修复被升级为 unreliable。"""
+        from ui.viewmodels.backtest_view_model import _assess_credibility
+
+        raw = "range_preload_failed:top_list: x. Fallback to daily query."
+        level, msgs, _, _ = _assess_credibility(self._result_with(data_warnings=(raw,)))
+
+        assert level == "ok"
+        assert msgs == (Message("backtest_warn_perf_path", {"count": 1}),)
