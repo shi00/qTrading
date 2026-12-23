@@ -74,6 +74,74 @@ async def test_filter_degraded_dependencies():
         with patch.object(s, "_math_filter", return_value=pd.DataFrame()):
             result = await s.filter(context)
             assert result.empty
+            # D04-09: degraded 路径同样留下依赖状态证据（空结果可归因）。
+            assert context["_dependency_status"]["status"] == "degraded"
+            assert context["_dependency_status"]["empty_keys"] == ["northbound_data"]
+
+
+def _make_screening_snapshot() -> pd.DataFrame:
+    return pd.DataFrame({"ts_code": ["000001.SZ"], "close": [10.0]})
+
+
+async def test_filter_initializes_execution_context_channels():
+    """D04-09/R21: 干净运行（无告警）后 warnings 为 []（=已记录且无告警）而非缺失的 None。
+
+    缺失的 None 会落库为 SQL NULL，历史回看据此渲染「未记录执行上下文」，把「确实无告警」
+    伪装成「未记录」。
+    """
+    s = OversoldStrategy()
+    dp = _make_dp_for_filter_deps()
+    context = {"data_processor": dp, "screening_data": _make_screening_snapshot(), "params": {}}
+    with patch.object(s, "_math_filter", return_value=pd.DataFrame()):
+        result = await s.filter(context)
+
+    assert result.empty
+    assert context["warnings"] == []
+    assert context["_empty_reason"] == "no_match"
+    assert context["_dependency_status"]["status"] == "ready"
+
+
+async def test_filter_resets_stale_execution_context():
+    """D04-09: 复用带上一策略残留原因的 context 时，入口重置为初始态（不串味）。"""
+    s = OversoldStrategy()
+    dp = _make_dp_for_filter_deps()
+    context = {
+        "data_processor": dp,
+        "screening_data": _make_screening_snapshot(),
+        "params": {},
+        "_empty_reason": "fundamental_data_missing",
+        "warnings": ["stale_warning"],
+        "_dependency_status": {"status": "unready", "missing_keys": ["screening_data"]},
+    }
+    with patch.object(s, "_math_filter", return_value=pd.DataFrame()):
+        result = await s.filter(context)
+
+    assert result.empty
+    assert context["_empty_reason"] == "no_match"
+    assert context["warnings"] == []
+    assert context["_dependency_status"]["status"] == "ready"
+
+
+async def test_filter_unready_records_dependency_status():
+    """D04-09: 依赖 unready 时 _dependency_status 必须被写入且 missing_keys 可见。"""
+    s = OversoldStrategy()
+    dp = _make_dp_for_filter_deps()
+    dep_result = {
+        "ready": False,
+        "status": "unready",
+        "missing_keys": ["screening_data"],
+        "missing_tables": ["daily_quotes"],
+        "missing_apis": [],
+        "empty_keys": [],
+    }
+    context = {"data_processor": dp, "params": {}}
+    with patch.object(s, "check_dependencies", return_value=dep_result):
+        result = await s.filter(context)
+
+    assert result.empty
+    assert context["_dependency_status"]["status"] == "unready"
+    assert context["_dependency_status"]["missing_keys"] == ["screening_data"]
+    assert context["warnings"] == []
 
 
 def _make_dp_for_math_filter():

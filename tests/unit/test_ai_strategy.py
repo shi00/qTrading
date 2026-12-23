@@ -447,6 +447,85 @@ class TestAISelectionStrategyExcludeSt:
         assert not any(m.key == "strategy_excluded_st" for m in context.get("warnings", []))
 
 
+class TestAISelectionStrategyExecutionContext:
+    """D04-09/R21: 执行上下文通道（warnings/_empty_reason/_dependency_status）须在入口初始化。"""
+
+    @staticmethod
+    def _df() -> pd.DataFrame:
+        # 换手率低于门槛 → 前置粗筛为空，filter 在 AI 之前早退（不触发 AI 调用）。
+        return pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "pe_ttm": [15.0],
+                "turnover_rate": [0.5],
+                "list_status": ["L"],
+            }
+        )
+
+    @pytest.mark.asyncio
+    @patch("strategies.ai_strategy.ConfigHandler")
+    async def test_clean_run_records_empty_warnings(self, mock_ch):
+        """干净运行（无告警）后 warnings 必须为 []（已记录无告警），不得缺失为 None。
+
+        None 会落库为 SQL NULL，历史回看渲染为「未记录执行上下文」，把「确实无告警」伪装
+        成「未记录」。
+        """
+        mock_ch.get_ai_max_candidates.return_value = 10
+        mock_ch.get_strategy_min_turnover.return_value = 1.0
+        s = AISelectionStrategy()
+        context = {"screening_data": self._df(), "data_processor": _make_dp()}
+        result = await s.filter(context)
+
+        assert result.empty
+        assert context["warnings"] == []
+        assert context["_empty_reason"] == "no_match"
+        assert context["_dependency_status"]["status"] == "ready"
+
+    @pytest.mark.asyncio
+    @patch("strategies.ai_strategy.ConfigHandler")
+    async def test_stale_context_channels_are_reset(self, mock_ch):
+        """复用带上一策略残留原因的 context 时，入口重置为初始态。"""
+        mock_ch.get_ai_max_candidates.return_value = 10
+        mock_ch.get_strategy_min_turnover.return_value = 1.0
+        s = AISelectionStrategy()
+        context = {
+            "screening_data": self._df(),
+            "data_processor": _make_dp(),
+            "_empty_reason": "fundamental_data_missing",
+            "warnings": ["stale_warning"],
+            "_dependency_status": {"status": "unready", "missing_keys": ["screening_data"]},
+        }
+        result = await s.filter(context)
+
+        assert result.empty
+        assert context["_empty_reason"] == "no_match"
+        assert context["warnings"] == []
+        assert context["_dependency_status"]["status"] == "ready"
+
+    @pytest.mark.asyncio
+    @patch("strategies.ai_strategy.ConfigHandler")
+    async def test_unready_records_dependency_status(self, mock_ch):
+        """依赖 unready 时 _dependency_status 必须被写入且 missing_keys 可见。"""
+        mock_ch.get_ai_max_candidates.return_value = 10
+        dep_result = {
+            "ready": False,
+            "status": "unready",
+            "missing_keys": ["screening_data"],
+            "missing_tables": ["daily_quotes"],
+            "missing_apis": [],
+            "empty_keys": [],
+        }
+        s = AISelectionStrategy()
+        context = {"data_processor": _make_dp()}
+        with patch.object(s, "check_dependencies", return_value=dep_result):
+            result = await s.filter(context)
+
+        assert result.empty
+        assert context["_dependency_status"]["status"] == "unready"
+        assert context["_dependency_status"]["missing_keys"] == ["screening_data"]
+        assert context["warnings"] == []
+
+
 class TestAISelectionStrategyGetAiContext:
     @patch("strategies.ai_strategy.ConfigHandler")
     def test_get_ai_context(self, mock_ch):

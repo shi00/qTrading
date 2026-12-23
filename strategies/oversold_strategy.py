@@ -383,7 +383,17 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
         Phase 1: RSI math filter (Polars) → top N oversold candidates
         Phase 2: AI analysis (via Mixin) → scored and ranked results
         """
+        # D04-09 / R21: 入口统一初始化执行上下文通道（与 PolarsBaseStrategy / NorthboundFlowStrategy
+        # 同源）。干净运行（确实无告警）时上层必须读到 []（=「已记录且无告警」）而非缺失的
+        # None——后者落库为 SQL NULL，历史回看被渲染成「未记录执行上下文」，把「确实无告警」
+        # 伪装成「未记录」；同时避免复用同一 context 运行多个策略时残留上一策略的原因与告警。
+        context["_empty_reason"] = "no_match"
+        context["warnings"] = []
+
         dep_result = self.check_dependencies(context)
+        # unready / degraded 两条路径都必须留下依赖状态证据，否则上层无法区分
+        # 「依赖缺失导致的空结果」与「无匹配」。
+        context["_dependency_status"] = dep_result
         if dep_result["status"] == "unready":
             logger.warning(
                 "[Strategy] %s: dependencies unready, missing_keys=%s, missing_tables=%s",
