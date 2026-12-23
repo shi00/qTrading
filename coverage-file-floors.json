@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "baseline_commit": "71630adc5a3687fb9587726469188aa95f10d2d0",
-  "source_tree_sha": "a155f8c7fc3be1de25bd2c389f405988adc57f785bdd7077f9e17229a59fadd3",
-  "updated_at": "2026-12-21T15:46:43Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/50836592194",
+  "baseline_commit": "877cbfa795244d50dbad07ef160761131740c1c0",
+  "source_tree_sha": "766eb43f5e52c833361bf1f1b5262934803a024b421435b6ec6387f938c473cc",
+  "updated_at": "2026-12-22T17:07:02Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51116495666",
   "noise_margin_bp": 20,
   "step_bp": 50,
   "floors": {},
@@ -214,11 +214,11 @@
     },
     "utils/config/llm.py": {
       "bp": 9000,
-      "missing": 40
+      "missing": 31
     },
     "utils/config/secrets.py": {
       "bp": 9000,
-      "missing": 39
+      "missing": 35
     },
     "utils/config/storage.py": {
       "bp": 9000,
@@ -314,7 +314,7 @@
     },
     "utils/sanitizers.py": {
       "bp": 9000,
-      "missing": 15
+      "missing": 13
     },
     "utils/scheduler_service.py": {
       "bp": 9000,
@@ -322,7 +322,7 @@
     },
     "utils/security_utils.py": {
       "bp": 9000,
-      "missing": 8
+      "missing": 6
     },
     "utils/shutdown.py": {
       "bp": 9000,
