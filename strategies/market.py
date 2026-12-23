@@ -128,8 +128,12 @@ class NorthboundHoldingStrategy(PolarsBaseStrategy):
 
     required_quality_tier = QualityTier.BRONZE
     enable_ai_analysis = False
-    required_context_keys: tuple[str, ...] = ("northbound_data",)
-    required_tables: tuple[str, ...] = ("northbound_holding",)
+    # D04-08: 本策略以 screening_data 为基础票池（result = northbound_data ⋈ base_lf），
+    # 声明不得丢基类默认的 screening_data / daily_quotes——否则实盘依赖校验与
+    # daily_quotes 的 per-table 质量门控被绕过，回测适配器也会把行情取数失败
+    # 判为非必需，最终伪装成「当日 0 信号」而不进 failed_signal_dates。
+    required_context_keys: tuple[str, ...] = ("screening_data", "northbound_data")
+    required_tables: tuple[str, ...] = ("daily_quotes", "northbound_holding")
     required_apis: tuple[str, ...] = ("hk_hold",)
 
     def __init__(self):
@@ -201,8 +205,11 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
     """
 
     enable_ai_analysis = False
-    required_context_keys: tuple[str, ...] = ("northbound_flow_data",)
-    required_tables: tuple[str, ...] = ("moneyflow_hsgt",)
+    # D04-08: 门控通过后由 screening_data 提供 total_mv/pe_ttm 基础宇宙（见 _filter_logic），
+    # daily_indicators 为这两个估值列的实际来源表（screener_dao 的 screening SQL 以
+    # LEFT JOIN daily_indicators 装配），故三张表一并声明。
+    required_context_keys: tuple[str, ...] = ("screening_data", "northbound_flow_data")
+    required_tables: tuple[str, ...] = ("daily_quotes", "daily_indicators", "moneyflow_hsgt")
     required_apis: tuple[str, ...] = ("moneyflow_hsgt",)
 
     def __init__(self):
@@ -249,6 +256,10 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
         步骤——质量门控装饰器、`_empty_reason`/`warnings` 重置与 `check_dependencies`。
         否则低于 SILVER 的数据不抛 `QualityGateError`，且跨策略复用 context 时残留
         前序 `_empty_reason`/`warnings`，上层误判空态原因与依赖状态。
+        D04-08: 门控通过后委托 `PolarsBaseStrategy._run_polars_filter`（依赖检查之后的
+        核心）而非 `super().filter()`，避免二次 `@require_quality` 门控与二次
+        `check_dependencies`；进入核心前 `_empty_reason`/`warnings`/`_dependency_status`
+        已由本方法按统一语义写入。
         """
         # DS-04/D04-06: 入口统一重置空态原因与告警通道，避免复用 context 残留。
         context["_empty_reason"] = "no_match"
@@ -315,7 +326,7 @@ class NorthboundFlowStrategy(PolarsBaseStrategy):
             logger.warning("[%s] Gating check failed: %s", self.name, DataSanitizer.sanitize_error(e), exc_info=True)
             return pd.DataFrame()
 
-        return await super().filter(context)
+        return await self._run_polars_filter(context)
 
     def _filter_logic(self, lf: pl.LazyFrame, context: StrategyContext) -> pl.LazyFrame:
         p = context.get("params", {})
@@ -408,8 +419,9 @@ def _format_lhb_net_wan(value: object) -> str:
 class InstitutionalStrategy(PolarsBaseStrategy):
     required_quality_tier = QualityTier.BRONZE
     enable_ai_analysis = True
-    required_context_keys: tuple[str, ...] = ("top_list",)
-    required_tables: tuple[str, ...] = ("top_list",)
+    # D04-08: 龙虎榜结果与 screening_data 基础票池 inner join，行情为基础依赖，须显式声明。
+    required_context_keys: tuple[str, ...] = ("screening_data", "top_list")
+    required_tables: tuple[str, ...] = ("daily_quotes", "top_list")
     required_apis: tuple[str, ...] = ("top_list",)
 
     def __init__(self):
@@ -568,8 +580,9 @@ class InstitutionalStrategy(PolarsBaseStrategy):
 class BlockTradeStrategy(PolarsBaseStrategy):
     required_quality_tier = QualityTier.BRONZE
     enable_ai_analysis = False
-    required_context_keys: tuple[str, ...] = ("block_trade",)
-    required_tables: tuple[str, ...] = ("block_trade",)
+    # D04-08: 大宗聚合结果与 screening_data 基础票池 inner join，行情为基础依赖，须显式声明。
+    required_context_keys: tuple[str, ...] = ("screening_data", "block_trade")
+    required_tables: tuple[str, ...] = ("daily_quotes", "block_trade")
     required_apis: tuple[str, ...] = ("block_trade",)
 
     def __init__(self):

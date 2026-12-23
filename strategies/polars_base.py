@@ -97,6 +97,19 @@ class PolarsBaseStrategy(BaseStrategy, AIStrategyMixin):
             logger.info("[Strategy] %s: running in degraded mode, empty_keys=%s", self.name, dep_result["empty_keys"])
             context["_dependency_status"] = dep_result
 
+        return await self._run_polars_filter(context)
+
+    async def _run_polars_filter(self, context: StrategyContext) -> pd.DataFrame:
+        """D04-08：依赖检查之后的筛选核心（无质量门控装饰器、不重复依赖检查）。
+
+        ``filter`` 的装饰器与 BRONZE 告警保留在外层；覆写 ``filter`` 的子类在完成
+        自有前置门控（含 ``check_dependencies``）后应直接调用本方法，而不是
+        ``await super().filter(context)``——后者会二次触发 ``@require_quality``
+        门控与 ``check_dependencies``，并在门控之后再次清空 ``warnings`` 通道。
+
+        调用契约：进入前 ``_empty_reason`` 已重置、依赖检查已通过（unready 已早退），
+        且 ``_dependency_status`` 已由调用方按需写入。
+        """
         if self.requires_fundamental_coverage:
             df = context.get("fundamental_screening_data")
             if df is None or df.empty:
