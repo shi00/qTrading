@@ -2660,7 +2660,7 @@
     "ai_unit_yuan": "元",
     "ai_unit_lot": "手",
     "ai_year_suffix": "年",
-    "ai_5d_10d_ratio": "5日/10日比值",
+    "ai_5d_10d_ratio": "近5日/前5日均量比值",
     "ai_day_unit": "天",
     "ai_vol_line_format": "- {label}: {desc}（{baseline}），{ratio_label} = {ratio}。",
     "ai_macro_cycle_header": "【{title}】（{baseline}）",

@@ -2660,7 +2660,7 @@
     "ai_unit_yuan": "CNY",
     "ai_unit_lot": "Lots",
     "ai_year_suffix": "FY",
-    "ai_5d_10d_ratio": "5D/10D Ratio",
+    "ai_5d_10d_ratio": "Last 5D / Prior 5D Avg Volume Ratio",
     "ai_day_unit": "days",
     "ai_vol_line_format": "- {label}: {desc} ({baseline}), {ratio_label} = {ratio}.",
     "ai_macro_cycle_header": "[{title}] ({baseline})",
