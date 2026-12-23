@@ -3,6 +3,7 @@ import logging
 import math
 import typing
 
+import numpy as np
 import pandas as pd
 import polars as pl
 
@@ -43,6 +44,51 @@ def _normalize_industry(value: typing.Any) -> str:
         pass
     text = str(value).strip()
     return text or "未知"
+
+
+def _positive_finite(value: typing.Any) -> float | None:
+    """归一为有限正数；缺失 / 非有限（NaN、±inf）/ 非正一律返回 ``None``（R21）。
+
+    支撑位文本以「距离 xx%」呈现，任何非有限或非正的参照价继续参与计算都会输出
+    ``+nan%`` / ``+inf%`` 这类把已知不可信伪装成数值的结果，故先收敛为 ``None``
+    让调用方走「无有效数据」分支，而非回填 0 等业务上合法的值。
+    """
+    numeric = _finite_float(value)
+    return numeric if numeric is not None and numeric > 0 else None
+
+
+def _positive_finite_series(series: pd.Series) -> pd.Series:
+    """把非有限（NaN、±inf）与 <= 0 的比率置 NaN（R21：不可信比率不得参与缩放）。
+
+    ``Series.where`` 的缺省 ``other`` 即 NaN，故无效行显式缺失，不回退原值或 1.0。
+    """
+    return series.where(np.isfinite(series) & (series > 0))
+
+
+def _format_max_vol_support(
+    recent_60: pd.DataFrame,
+    vol_col: str,
+    close_col: str,
+    current_qfq_close: float,
+) -> str | None:
+    """近 60 日最大放量柱支撑文本；无可用量柱时返回 ``None``（不注入该条）。
+
+    D04-06：前导 NaN/非有限量会让数组 ``max()`` 返回 NaN 而静默丢失该支撑（R21 反向：
+    存在有效最大量柱却当成「无信息」）。故先 ``dropna`` 再按行标签 ``idxmax`` 定位，
+    保证收盘价与最大量柱行索引对齐；参照价经 ``_positive_finite`` 守卫，无效即不注入。
+    """
+    if len(recent_60) < 5 or vol_col not in recent_60.columns or close_col not in recent_60.columns:
+        return None
+    vol_series = recent_60[vol_col].dropna()
+    if len(vol_series) == 0 or vol_series.max() <= 0:
+        return None
+    # 行标签 → 位置（同帧内必然命中）；按位置取收盘价可避免索引重复时取到整列。
+    peak_pos = int(recent_60.index.get_indexer(pd.Index([vol_series.idxmax()]))[0])
+    peak = _positive_finite(recent_60[close_col].iloc[peak_pos])
+    if peak is None:
+        return None
+    dist = (current_qfq_close - peak) / peak * 100
+    return f"近60日最大放量柱支撑: {peak:.2f} (距离 {dist:+.2f}%)"
 
 
 def _qfq_vol_expr() -> pl.Expr:
@@ -850,7 +896,12 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
             qfq_vol_col = "qfq_vol"
             history_df = history_df.copy()
             history_df["qfq_close"] = history_df["close"] * qfq_ratio
-            history_df["qfq_vol"] = history_df["vol"] / qfq_ratio.replace(0, 1.0)
+            # D04-06 / R21：ratio 缺失（前导因子缺口）或非有限/<=0 的行，复权量不可计算 →
+            # 显式 NaN；不得把 0 因子替换成 1.0、也不得回退未复权 vol，否则同一标的出现
+            # 「价格复权、量未复权」的混合口径，均量与 VWAC 随之失真却看起来正常。
+            safe_qfq = _positive_finite_series(qfq_ratio)
+            qfq_vol = history_df["vol"].astype("float64") / safe_qfq
+            history_df["qfq_vol"] = qfq_vol.where(np.isfinite(qfq_vol))
         # identity：因子有效但整段相同，原始 close/vol 与复权口径等价，保持原始列。
 
         recent_60 = history_df.tail(60) if len(history_df) >= 60 else history_df
@@ -858,6 +909,17 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
         current_qfq_close = current_close
         if qfq_close_col == "qfq_close" and qfq_close_col in history_df.columns:
             current_qfq_close = history_df[qfq_close_col].iloc[-1] if len(history_df) > 0 else current_close
+
+        # D04-06 / R21：末行复权价缺失 / 非有限 / 非正时，所有「距离」类指标都无参照，继续
+        # 计算只会输出「距离 +nan%」——把已知不可信伪装成数值，故整段早退（与末尾无可用
+        # 指标同为「无有效数据」语义），不注入任何支撑位。
+        current_qfq_close = _positive_finite(current_qfq_close)
+        if current_qfq_close is None:
+            logger.warning(
+                "[OversoldStrategy] Support context skipped: last qfq close not finite (ts_code=%s)",
+                ts_code,
+            )
+            return ("支撑位分析: 无有效数据", False)
 
         if len(history_df) >= 20:
             close_20 = history_df[qfq_close_col].tail(20)
@@ -877,14 +939,9 @@ class OversoldStrategy(BaseStrategy, AIStrategyMixin):
                     dist_vwac = (current_qfq_close - vwac_60) / vwac_60 * 100
                     parts.append(f"60日量价均价(VWAC): {vwac_60:.2f} (距离 {dist_vwac:+.2f}%)")
 
-        if len(recent_60) >= 5 and qfq_vol_col in recent_60.columns and qfq_close_col in recent_60.columns:
-            vol_values = recent_60[qfq_vol_col].values
-            if len(vol_values) > 0 and vol_values.max() > 0:
-                max_vol_pos = vol_values.argmax()
-                max_vol_support = recent_60[qfq_close_col].iloc[max_vol_pos]
-                if pd.notna(max_vol_support) and max_vol_support > 0:
-                    dist_vol_peak = (current_qfq_close - max_vol_support) / max_vol_support * 100
-                    parts.append(f"近60日最大放量柱支撑: {max_vol_support:.2f} (距离 {dist_vol_peak:+.2f}%)")
+        max_vol_line = _format_max_vol_support(recent_60, qfq_vol_col, qfq_close_col, current_qfq_close)
+        if max_vol_line:
+            parts.append(max_vol_line)
 
         if len(history_df) >= 120:
             close_120 = history_df[qfq_close_col].tail(120)

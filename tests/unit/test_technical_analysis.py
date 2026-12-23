@@ -255,6 +255,47 @@ class TestGetQfqDf:
         result = TechnicalAnalysis._get_qfq_df(df)
         assert "vol" in result.columns
 
+    def test_qfq_leading_gap_volume_is_nan_not_raw(self):
+        """D04-06 / R21：前导 adj_factor 缺口行的量列与价格同口径置 NaN，不回退未复权原值。
+
+        回归：修复前 ``safe_ratio`` 为 NaN 时量列回退未复权 ``vol``，同一标的出现
+        「价格已复权、量仍是未复权」的混合口径，均量/量比被污染。
+        """
+        df = pd.DataFrame(
+            {
+                "trade_date": ["20240101", "20240102", "20240103"],
+                "open": [10.0, 11.0, 12.0],
+                "high": [10.5, 11.5, 12.5],
+                "low": [9.5, 10.5, 11.5],
+                "close": [10.0, 11.0, 12.0],
+                "vol": [100.0, 200.0, 300.0],
+                "adj_factor": [None, 1.1, 1.2],
+            }
+        )
+        result = TechnicalAnalysis._get_qfq_df(df)
+        assert pd.isna(result["close"].iloc[0])
+        # 缺口行量列必须是缺失，不得回退原始的 100.0
+        assert pd.isna(result["vol"].iloc[0])
+        assert result["vol"].iloc[1] == pytest.approx(200.0 * 1.2 / 1.1, rel=1e-9)
+        assert result["vol"].iloc[2] == pytest.approx(300.0, rel=1e-9)
+
+    def test_qfq_identity_volume_keeps_raw_values(self):
+        """identity 分支（因子全等）量列与未复权等价，语义务必保持不变。"""
+        df = pd.DataFrame(
+            {
+                "trade_date": ["20240101", "20240102"],
+                "open": [10.0, 10.5],
+                "high": [10.5, 11.5],
+                "low": [9.5, 10.5],
+                "close": [10.0, 11.0],
+                "vol": [100.0, 200.0],
+                "adj_factor": [2.0, 2.0],
+            }
+        )
+        result = TechnicalAnalysis._get_qfq_df(df)
+        assert result["vol"].tolist() == [100.0, 200.0]
+        assert result["close"].tolist() == [10.0, 11.0]
+
 
 class TestMACD:
     @pytest.fixture(autouse=True)

@@ -26,6 +26,11 @@ class TechnicalAnalysis:
         ``adj_factor`` 判断之前，故「无 adj_factor 列」「``identity``」「ratio 为
         None/异常」分支同样返回升序帧——``get_macd`` / ``get_kdj`` 只取末值，若这些
         分支返回未排序原帧，降序/乱序入参会使指标倒序失真。
+
+        D04-06 复权量口径：``vol`` / ``volume`` 与价格列同口径按 ``1 / ratio`` 缩放；
+        ratio 缺失（前导 ``adj_factor`` 缺口）或非有限/<=0 的行，量列**显式置 NaN**，
+        不回退未复权原始量——否则同一标的会出现「价格已复权、量仍是未复权」的混合
+        口径，均量/量比随之失真却看起来正常（R21）。
         """
         if df is None or df.empty:
             return df
@@ -58,10 +63,13 @@ class TechnicalAnalysis:
             df_adj["low"] = df_adj["low"] * ratio
             df_adj["open"] = df_adj["open"] * ratio
             # Keep volume on the same basis as price after QFQ.
-            safe_ratio = ratio.where(ratio > 0, np.nan)
+            # D04-06 / R21：ratio 缺失（前导 adj_factor 缺口）或非有限/<=0 的行与价格列
+            # 同口径置 NaN，不得回退未复权原始 vol——否则「价格复权、量未复权」的混合
+            # 口径会让均量/量比失真且看起来正常。
+            safe_ratio = ratio.where(np.isfinite(ratio) & (ratio > 0))
             for vol_col in ("vol", "volume"):
                 if vol_col in df_adj.columns:
-                    df_adj[vol_col] = (df_adj[vol_col] / safe_ratio).where(safe_ratio.notna(), df_adj[vol_col])
+                    df_adj[vol_col] = df_adj[vol_col] / safe_ratio
 
             return df_adj
         except (ValueError, TypeError, KeyError):

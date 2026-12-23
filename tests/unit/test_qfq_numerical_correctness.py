@@ -116,6 +116,26 @@ class TestQfqNumericalCorrectness(unittest.TestCase):
         self.assertEqual(result["close"].iloc[0], 10.0)
         self.assertEqual(result["close"].iloc[1], 11.0)
 
+    def test_qfq_leading_gap_volume_not_raw(self):
+        """D04-06 / R21：前导因子缺口行量列缺失，其余行按 1/ratio 同口径缩放。
+
+        修复前缺口行保留未复权 ``vol``，与复权价构成混合口径（均量被高估）。
+        """
+        df = pd.DataFrame(
+            {
+                "open": [10.0, 11.0, 12.0],
+                "high": [10.5, 11.5, 12.5],
+                "low": [9.5, 10.5, 11.5],
+                "close": [10.0, 11.0, 12.0],
+                "vol": [100.0, 200.0, 300.0],
+                "adj_factor": [np.nan, 1.1, 1.2],
+            }
+        )
+        result = TechnicalAnalysis._get_qfq_df(df)
+        self.assertTrue(pd.isna(result["vol"].iloc[0]))
+        np.testing.assert_almost_equal(result["vol"].iloc[1], 200.0 / (1.1 / 1.2))
+        np.testing.assert_almost_equal(result["vol"].iloc[2], 300.0)
+
 
 if __name__ == "__main__":
     unittest.main()
