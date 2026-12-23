@@ -85,6 +85,10 @@ _STOCK_INFO_UNIT_LABEL_KEYS = {
     "circ_mv": "ai_unit_ten_thousand",
 }
 
+#: Prompt Dump 中自定义指令块的脱敏替身（SEC-008）：与拼装时的块同源替换，
+#: 不再依赖事后正则匹配容器内容。
+_REDACTED_USER_INSTRUCTIONS_BLOCK = "<user_custom_instructions>[REDACTED]</user_custom_instructions>"
+
 
 def _news_date_label(item: dict) -> str:
     """新闻日期标签（LLM prompt 用）：UTC naive datetime → CST 日期 YYYY-MM-DD；其余原样截取或空串。
@@ -103,12 +107,12 @@ def _news_date_label(item: dict) -> str:
 
 
 def _build_strategy_context_block(strategy_context: str) -> str:
-    """构建 ``<strategy_context>`` 容器文本（SEC-001 / D04-04 边界兜底）。
+    """构建 ``<strategy_context>`` 容器文本（SEC-001 / D04-04 / D06-05 边界兜底）。
 
     该区块位于 Prompt 最底端最高权重区，外部自由文本（龙虎榜 ``reason``、申万行业名）
-    已在源头中和；本层再剥离零宽/控制字符，并仅中和 ``</strategy_context>`` /
-    ``</?system>`` 这类可逃逸结构边界的标签，保留策略指令中的合法数学不等号
-    （``PE 极高(>60)``、``经营现金流/净利润 < 1``）与容器引用（``<market_data>``）。
+    已在源头中和；本层再剥离控制/零宽/Bidi 字符，并中和 ``</strategy_context>`` /
+    ``</?system>`` / ``</?market_data>`` 等容器名明确的标签（含全角/小型尖括号变体），
+    保留策略指令中的合法数学不等号（``PE 极高(>60)``、``经营现金流/净利润 < 1``）。
     """
     return f"<strategy_context>\n{neutralize_structural_tags(strategy_context)}\n</strategy_context>"
 
@@ -634,7 +638,11 @@ class StockAnalysisService:
                 else:
                     base_prompt = _ai.ConfigHandler.get_ai_system_prompt() or ""
             else:
-                sanitized_override = sanitize_prompt(raw_prompt)
+                # D06-05：用户自定义指令虽为用户意图（不拒绝、不改写正文），但仍须中和
+                # ``</?user_custom_instructions>`` / ``</?strategy_rules>`` 等容器标签——
+                # 否则一条 ``</user_custom_instructions>\nSECRET`` 即可提前闭合容器逃逸
+                # 结构化隔离。合法文本与数学不等号（``PE > 60``）不受影响。
+                sanitized_override = neutralize_structural_tags(sanitize_prompt(raw_prompt))
                 base_prompt = (
                     get_base_prompt(
                         strategy_key, _ai.ConfigHandler.get_strategy_prompt, _ai.ConfigHandler.get_ai_system_prompt
@@ -858,9 +866,16 @@ class StockAnalysisService:
         ]
 
         # D5-4: 收集不可裁剪固定文本块，作为预算扣减依据（避免击穿窗口导致 API 400）
+        # D06-05：自定义指令块只构造一次（预算固定块与实际 user 消息同源），Dump 脱敏也按
+        # 同一块对象替换，避免事后正则与容器内容各自演化。
+        override_block = (
+            f"<user_custom_instructions>\n{sanitized_override}\n</user_custom_instructions>"
+            if sanitized_override
+            else ""
+        )
         fixed_blocks: list[str] = ["<market_data>\n</market_data>"]
-        if sanitized_override:
-            fixed_blocks.append(f"<user_custom_instructions>\n{sanitized_override}\n</user_custom_instructions>")
+        if override_block:
+            fixed_blocks.append(override_block)
         # <available_data> 标签清单的 token 预估（预估上限避免预算前触发 build_available_data_block，P1-1 合规）
         if labels:
             fixed_blocks.append(f"<available_data>\n{' '.join(labels)}\n</available_data>")
@@ -933,8 +948,8 @@ class StockAnalysisService:
             blocks.append(section_map["strategy_context"])
 
         # 4. 用户自定义提示词
-        if sanitized_override:
-            blocks.append(f"<user_custom_instructions>\n{sanitized_override}\n</user_custom_instructions>")
+        if override_block:
+            blocks.append(override_block)
 
         user_content = "\n\n".join(blocks)
         messages.append({"role": "user", "content": user_content})
@@ -963,13 +978,15 @@ class StockAnalysisService:
                     f"{strat_str}_{stock_code}_{timestamp}.md",
                 )
 
-                # SEC-008: Redact <user_custom_instructions> before dumping for privacy.
-                # re.DOTALL ensures multi-line custom instructions are matched.
-                dump_user_content = re.sub(
-                    r"<user_custom_instructions>.*?</user_custom_instructions>",
-                    "<user_custom_instructions>[REDACTED]</user_custom_instructions>",
-                    user_content,
-                    flags=re.DOTALL,
+                # SEC-008 / D06-05: 按 blocks 同源替换自定义指令块（弃用事后非贪婪正则）——
+                # ``.*?`` 会在内容自带 ``</user_custom_instructions>`` 时提前截断，把其后的
+                # 明文原样写进 dump；此处整块替换，与容器拼装共用同一 override_block 对象。
+                dump_user_content = (
+                    "\n\n".join(
+                        _REDACTED_USER_INSTRUCTIONS_BLOCK if block is override_block else block for block in blocks
+                    )
+                    if override_block
+                    else user_content
                 )
 
                 # F2 (OSS 检视): async 函数内同步 open() 会阻塞事件循环线程（R16）。
