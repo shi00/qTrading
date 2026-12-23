@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "baseline_commit": "877cbfa795244d50dbad07ef160761131740c1c0",
-  "source_tree_sha": "766eb43f5e52c833361bf1f1b5262934803a024b421435b6ec6387f938c473cc",
-  "updated_at": "2026-12-22T17:07:02Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51116495666",
+  "baseline_commit": "1edbcdbad683ba14a05bdb4b80a5e846d8b82e57",
+  "source_tree_sha": "4afa6dd71dcd9724160cbfa355689bcc115b0064615bb2f5e08aac1798f8853d",
+  "updated_at": "2026-12-23T04:18:48Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51243577727",
   "noise_margin_bp": 20,
   "step_bp": 50,
   "floors": {},
@@ -134,7 +134,7 @@
     },
     "strategies/backtest/adapter.py": {
       "bp": 9500,
-      "missing": 6
+      "missing": 4
     },
     "strategies/backtest/config.py": {
       "bp": 9500,
@@ -165,8 +165,8 @@
       "missing": 13
     },
     "strategies/base_strategy.py": {
-      "bp": 9100,
-      "missing": 11
+      "bp": 9200,
+      "missing": 9
     },
     "strategies/fundamental.py": {
       "bp": 9500,

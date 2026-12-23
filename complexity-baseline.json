@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "877cbfa795244d50dbad07ef160761131740c1c0",
-  "updated_at": "2026-12-22T17:07:02Z",
+  "baseline_commit": "1edbcdbad683ba14a05bdb4b80a5e846d8b82e57",
+  "updated_at": "2026-12-23T04:18:48Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -230,16 +230,13 @@
       "C901|_build_capital_flow_text": 34
     },
     "strategies/ai_context/financials.py": {
-      "C901|_build_multi_period_financials": 32
+      "C901|_build_multi_period_financials": 27
     },
     "strategies/ai_context/history.py": {
-      "C901|_build_history_text": 35
+      "C901|_build_history_text": 32
     },
     "strategies/ai_context/macro.py": {
       "C901|_build_macro_context": 28
-    },
-    "strategies/ai_context/technical.py": {
-      "C901|_compute_technical_structure": 16
     },
     "strategies/ai_mixin.py": {
       "C901|AIStrategyMixin._mixin_analyze_single": 27,
@@ -264,11 +261,8 @@
       "C901|BaseStrategy.check_dependencies": 16
     },
     "strategies/oversold_strategy.py": {
-      "C901|OversoldStrategy._build_support_context": 23,
+      "C901|OversoldStrategy._build_support_context": 22,
       "C901|OversoldStrategy._prefetch_strategy_specific": 20
-    },
-    "strategies/polars_base.py": {
-      "C901|PolarsBaseStrategy.filter": 17
     },
     "ui/app_layout.py": {
       "C901|AgentDrawersHost": 187,
@@ -421,6 +415,10 @@
       "kind": "grow",
       "at": "2026-12-22T17:07:02Z",
       "reason": "advisory 阶段记录实测超标函数"
+    },
+    {
+      "kind": "shrink",
+      "at": "2026-12-23T04:18:48Z"
     }
   ]
 }
