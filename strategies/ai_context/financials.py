@@ -19,6 +19,80 @@ from utils.sanitizers import DataSanitizer
 logger = logging.getLogger(__name__)
 
 
+_TREND_PERIOD_LIMIT = 4
+
+
+def _report_period_label(value: object) -> tuple[str, int] | None:
+    """把报告期末日解析为 (``YYYYQn`` 标签, 季度序号)；不可解析时返回 None。
+
+    季度归类沿用 ``strategies.fundamental._ensure_annualized_roe`` 的口径（按期末
+    月份归季 ``(month - 1) // 3 + 1``），使多期趋势的年化 ROE 与基本面筛选同源；
+    非自然季末的脏数据（如 2023-06-28）与之同样归入 Q2，不另立规则。
+    """
+    if value is None:
+        return None
+    try:
+        parsed = pd.to_datetime(str(value))
+    except (ValueError, TypeError):
+        return None
+    if pd.isna(parsed):
+        return None
+    quarter = (parsed.month - 1) // 3 + 1
+    return (f"{parsed.year}Q{quarter}", quarter)
+
+
+def _trend_rows(
+    df: pd.DataFrame,
+    limit: int = _TREND_PERIOD_LIMIT,
+) -> list[tuple[str | None, int | None, pd.Series]]:
+    """按 ``end_date`` 取最近 ``limit`` 个报告期，供各指标行同报告期对齐。
+
+    调用方须已按 ``end_date`` 降序（无 ``end_date`` 时为输入行序）。同一报告期
+    出现多行（修订版本）时只取首行；``end_date`` 全缺失或无法解析时退化为输入
+    行序并保留 ``None`` 期间标签，由渲染侧标注「未年化」而非静默年化。
+    """
+    rows: list[tuple[str | None, int | None, pd.Series]] = []
+    if "end_date" in df.columns:
+        seen: set[str] = set()
+        for _, row in df.iterrows():
+            period = _report_period_label(row.get("end_date"))
+            if period is None or period[0] in seen:
+                continue
+            seen.add(period[0])
+            rows.append((period[0], period[1], row))
+            if len(rows) >= limit:
+                break
+    if rows:
+        return rows
+    return [(None, None, row) for _, row in df.head(limit).iterrows()]
+
+
+def _render_trend_items(
+    rows: list[tuple[str | None, int | None, pd.Series]],
+    column: str,
+    *,
+    annualize: bool = False,
+) -> list[str]:
+    """把单指标渲染为 ``期间:数值`` 列表（该期缺值则省略，不跨期补位）。
+
+    ``annualize=True`` 时按报告期年化（Q1×4 / H1×2 / Q3×4/3 / 年报×1，与
+    ``_ensure_annualized_roe`` 同公式）；期间缺失时保留原值并标注未年化。
+    """
+    items: list[str] = []
+    for label, quarter, row in rows:
+        value = safe_float(row.get(column), default=None)
+        if value is None:
+            continue
+        period = label if label is not None else I18n.get("ai_unknown")
+        if not annualize:
+            items.append(f"{period}:{value:.2f}%")
+        elif quarter is None:
+            items.append(f"{period}:{value:.2f}%({I18n.get('ai_not_annualized')})")
+        else:
+            items.append(f"{period}:{value * 4.0 / quarter:.2f}%({I18n.get('ai_annualized')})")
+    return items
+
+
 def _latest_aligned_values(df: pd.DataFrame, columns: tuple[str, ...]) -> tuple[float, ...] | None:
     """取同一报告期内各列均有有效值的最近一期数值。
 
@@ -65,6 +139,11 @@ async def _build_multi_period_financials(
     构建多期财务趋势数据。
 
     获取最近8个季度的财务数据，分析ROE、毛利率、营收/利润增速趋势。
+    ROE/毛利率/营收增速/净利增速统一按 ``end_date`` 对齐最近4个报告期渲染，每个
+    数值带 ``YYYYQn`` 标签（各列不再独立 ``dropna`` 后并列，避免同一行不同指标来自
+    不同报告期的跨列错位）。``roe`` 为报告期累计口径，按季度序号年化后输出并标注
+    「年化」（公式与 ``strategies.fundamental._ensure_annualized_roe`` 一致），避免
+    Q1 约全年 1/4 被误读为盈利腰斩；报告期缺失时保留原值并标注「未年化」。
     现金流/净利润与商誉/总资产按**同一报告期**对齐后取最近有效报告期：
     仅当两侧均有值时计算，任一侧缺失则省略该指标，不用其他报告期数据补位。
 
@@ -94,46 +173,36 @@ async def _build_multi_period_financials(
             df = df.sort_values("end_date", ascending=False, na_position="last", kind="stable")
 
         parts = []
+        trend_rows = _trend_rows(df)
 
         if "roe" in df.columns:
-            roe_values = df["roe"].dropna().tolist()
-            if roe_values:
-                roe_str = ", ".join([f"{v:.2f}" for v in roe_values[:4]])
+            roe_items = _render_trend_items(trend_rows, "roe", annualize=True)
+            if roe_items:
                 parts.append(
                     I18n.get(
                         "ai_roe_trend_format",
                         label=I18n.get("ai_roe_trend"),
-                        count=len(roe_values),
+                        count=len(roe_items),
                         unit=I18n.get("ai_recent_quarters"),
-                        values=roe_str,
+                        values=", ".join(roe_items),
                     )
                 )
                 if labels_out is not None:
                     labels_out.append("ai_label_roe_trend")
 
-        if "grossprofit_margin" in df.columns:
-            margin_values = df["grossprofit_margin"].dropna().tolist()
-            if margin_values:
-                margin_str = ", ".join([f"{v:.2f}" for v in margin_values[:4]])
-                parts.append(f"{I18n.get('ai_gross_margin_trend')}: {margin_str}")
-                if labels_out is not None:
-                    labels_out.append("ai_label_gross_margin_trend")
-
-        if "or_yoy" in df.columns:
-            or_yoy_values = df["or_yoy"].dropna().tolist()
-            if or_yoy_values:
-                or_yoy_str = ", ".join([f"{v:.2f}" for v in or_yoy_values[:4]])
-                parts.append(f"{I18n.get('ai_revenue_growth_trend')}: {or_yoy_str}")
-                if labels_out is not None:
-                    labels_out.append("ai_label_revenue_growth_trend")
-
-        if "netprofit_yoy" in df.columns:
-            profit_yoy_values = df["netprofit_yoy"].dropna().tolist()
-            if profit_yoy_values:
-                profit_yoy_str = ", ".join([f"{v:.2f}" for v in profit_yoy_values[:4]])
-                parts.append(f"{I18n.get('ai_profit_growth_trend')}: {profit_yoy_str}")
-                if labels_out is not None:
-                    labels_out.append("ai_label_profit_growth_trend")
+        for column, text_key, label_key in (
+            ("grossprofit_margin", "ai_gross_margin_trend", "ai_label_gross_margin_trend"),
+            ("or_yoy", "ai_revenue_growth_trend", "ai_label_revenue_growth_trend"),
+            ("netprofit_yoy", "ai_profit_growth_trend", "ai_label_profit_growth_trend"),
+        ):
+            if column not in df.columns:
+                continue
+            items = _render_trend_items(trend_rows, column)
+            if not items:
+                continue
+            parts.append(f"{I18n.get(text_key)}: {', '.join(items)}")
+            if labels_out is not None:
+                labels_out.append(label_key)
 
         if "n_cashflow_act" in df.columns and "n_income_attr_p" in df.columns:
             cf_pair = _latest_aligned_values(df, ("n_cashflow_act", "n_income_attr_p"))
