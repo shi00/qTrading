@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING
 
@@ -83,6 +84,10 @@ class MarketCapWeightSizer(PositionSizer):
     其 total_mv 属执行日收盘后信息，禁止参与 T 日权重（R24 前视偏差）。因此不再回退
     行情侧市值；信号侧缺失时降级为等权，并在 ``degraded_reason`` 中记录原因，由
     portfolio/engine 显式披露，避免「配置宣称市值加权、实际等权」的静默失真（R21）。
+
+    005-D05-09 / R21：``total_mv`` 仅「非空 + 有限 + 正」可进入加权分母（NaN/±inf 视为
+    缺失并按候选均值兜底）；总额非有限/非正时降级等权并记录原因，权重恒为有限值——
+    修复前 ``+inf`` 透传使权重为 NaN，可中断整次回测或静默把资金集中到单只标的。
     """
 
     def __init__(self) -> None:
@@ -103,49 +108,56 @@ class MarketCapWeightSizer(PositionSizer):
             logger.warning("[MarketCapWeightSizer] signal-date total_mv column not found, falling back to equal weight")
             return self._fallback_to_equal_weight(signals, quotes, config, "signal_date_total_mv_missing")
 
-        unique_mv = signals.select(["ts_code", "total_mv"]).unique(subset=["ts_code"])
+        # 005-D05-09：signals 由 adapter 保证「每 ts_code 一行」，原先的
+        # signals ⋈ unique(subset=["ts_code"]) 自连接既不去重（输出行数恒等于 signals 行数）
+        # 也不改值，属纯冗余；改为直接使用 signals 的 ts_code / total_mv。
+        # 市值须先统一 cast 为 Float64 再判定：非空 + 有限 + 正 才可进入加权分母。
+        # 修复前只判「非空且 > 0」，+inf 会进分母使 total_mv_sum = inf → weight = inf/inf
+        # = NaN（其余为 0.0），NaN 权重在 portfolio 的 renormalize 分支触发 int(NaN)
+        # ValueError 中断整次回测，非 renormalize 分支则经权重上限截断被静默压成
+        # max_single_weight（资金全部集中到该股，且无任何告警）。
+        mv = pl.col("total_mv").cast(pl.Float64, strict=False)
+        valid_mv = mv.is_not_null() & mv.is_finite() & (mv > 0)
+        candidates = signals.with_columns(mv.alias("total_mv"))
 
-        # left join 替代原 how="inner"：缺失市值不静默丢弃（原 inner 会让该股不入
-        # target_weights，在 _rebalance_diff 中被归入 exit_codes 全额清仓）。
-        signals_with_mv = signals.join(unique_mv, on="ts_code", how="left")
-
-        valid_mv = pl.col("total_mv").is_not_null() & (pl.col("total_mv") > 0)
-        valid = signals_with_mv.filter(valid_mv)
-
+        valid = candidates.filter(valid_mv)
         if valid.is_empty():
             logger.warning("[MarketCapWeightSizer] No valid signal-date market cap data, falling back to equal weight")
             return self._fallback_to_equal_weight(signals, quotes, config, "no_valid_signal_date_total_mv")
 
-        # 缺失/非正市值标的以「候选内等权均值市值」兜底参与分配（R21：不填 0 伪装合法市值）。
-        # mean 仅对正市值候选求均值，恒为正。
+        # 缺失/非正/非有限市值标的以「候选内等权均值市值」兜底参与分配（R21：不填 0 伪装合法市值）。
+        # mean 仅对正有限市值候选求均值，恒为正有限。
         mean_mv = float(valid.select(pl.col("total_mv").mean()).item())
 
-        invalid = signals_with_mv.filter(~valid_mv)
+        invalid = candidates.filter(~valid_mv)
         if not invalid.is_empty():
             logger.warning(
-                "[MarketCapWeightSizer] %d signals lack total_mv, using candidate equal-weight mean mv: %s",
+                "[MarketCapWeightSizer] %d signals lack usable total_mv, using candidate equal-weight mean mv: %s",
                 invalid.height,
                 invalid["ts_code"].to_list()[:10],
             )
 
-        signals_with_mv = signals_with_mv.with_columns(
+        candidates = candidates.with_columns(
             pl.when(valid_mv).then(pl.col("total_mv")).otherwise(pl.lit(mean_mv)).alias("total_mv")
         )
 
-        total_mv_sum = signals_with_mv.select(pl.col("total_mv").sum()).item()
+        total_mv_sum = float(candidates.select(pl.col("total_mv").sum()).item())
 
-        if total_mv_sum is None or total_mv_sum <= 0:
-            logger.warning("[MarketCapWeightSizer] Total market cap is zero or null, falling back to equal weight")
+        # 005-D05-09：逐行有限仍可能求和溢出为 inf（此时每只权重恒为 0.0，等同静默不开仓），
+        # 故总额亦须显式校验有限且为正，不满足则降级并保留可披露原因（R21）。
+        if not math.isfinite(total_mv_sum) or total_mv_sum <= 0:
+            logger.warning(
+                "[MarketCapWeightSizer] Total market cap is not finite/positive, falling back to equal weight"
+            )
             return self._fallback_to_equal_weight(signals, quotes, config, "total_market_cap_invalid")
 
         cols = ["ts_code", "total_mv"]
         if "signal_rank" in signals.columns:
             cols = ["ts_code", "signal_rank", "total_mv"]
 
+        # 分子为正有限市值、分母为有限正总额 → weight ∈ (0, 1]，恒为有限值。
         result = (
-            signals_with_mv.select(cols)
-            .with_columns((pl.col("total_mv") / total_mv_sum).alias("weight"))
-            .drop("total_mv")
+            candidates.select(cols).with_columns((pl.col("total_mv") / total_mv_sum).alias("weight")).drop("total_mv")
         )
 
         return result

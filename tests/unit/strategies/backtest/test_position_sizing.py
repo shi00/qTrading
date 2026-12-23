@@ -3,6 +3,7 @@
 TDD RED 阶段：先编写失败的测试，再实现功能。
 """
 
+import math
 from datetime import date
 from typing import Literal
 
@@ -1026,3 +1027,145 @@ class TestPortfolioPositionSizingDisclosure:
         assert sim.position_sizing_attempts == 1
         assert sim.position_sizing_degraded_attempts == 0
         assert not any(w.startswith("[position_sizing_degraded]") for w in sim.warnings)
+
+
+class TestMarketCapNonFiniteMv:
+    """005-D05-09 / R21：`total_mv` 的 NaN/±inf 不是可用市值，不得进入加权分母。
+
+    修复前 `valid_mv = is_not_null() & (total_mv > 0)` 放行 `+inf` → `total_mv_sum = inf`
+    → `weight = inf / inf = NaN`、其余候选 `x / inf = 0.0`。该 DataFrame 流入
+    `portfolio._rebalance_diff` 后：`renormalize_after_cap=True` 的稀疏分支按 NaN 总额
+    归一化，NaN 权重直达 `round_buy_volume` 的 `int(NaN)` 抛 `ValueError` 中断整次回测；
+    非稀疏分支则经 `apply_max_weight_constraint`（Polars 中 NaN 比较恒为「最大」）被压成
+    `max_single_weight`，静默把全部资金集中到该股，且 `degraded_reason` 为空、无任何告警。
+    """
+
+    @staticmethod
+    def _config(**overrides) -> BacktestConfig:
+        return BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            **overrides,
+        )
+
+    @staticmethod
+    def _quotes(codes: list[str]) -> pl.DataFrame:
+        return pl.DataFrame({"ts_code": codes})
+
+    def test_positive_inf_mv_bucketed_to_candidate_mean(self):
+        """+inf 市值不参与分母（不产生 NaN 权重），按候选等权均值市值兜底。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        codes = ["000001.SZ", "000002.SZ"]
+        signals = pl.DataFrame(
+            {
+                "ts_code": codes,
+                "signal_rank": [2, 1],
+                "total_mv": [float("inf"), 100.0],
+            }
+        )
+        sizer = MarketCapWeightSizer()
+
+        result = sizer.compute_weights(signals, self._quotes(codes), self._config())
+
+        weights = result["weight"].to_list()
+        assert all(math.isfinite(w) for w in weights)
+        assert [round(w, 6) for w in weights] == [0.5, 0.5]
+        assert sizer.degraded_reason is None
+
+    def test_all_positive_inf_mv_fallback_to_equal_weight(self):
+        """全部为 +inf 时无可用市值 → 等权并显式记录降级原因。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        codes = ["000001.SZ", "000002.SZ"]
+        signals = pl.DataFrame(
+            {
+                "ts_code": codes,
+                "signal_rank": [2, 1],
+                "total_mv": [float("inf"), float("inf")],
+            }
+        )
+        sizer = MarketCapWeightSizer()
+
+        result = sizer.compute_weights(signals, self._quotes(codes), self._config())
+
+        assert [round(w, 6) for w in result["weight"].to_list()] == [0.5, 0.5]
+        assert sizer.degraded_reason == "no_valid_signal_date_total_mv"
+
+    def test_nan_mv_bucketed_to_candidate_mean(self):
+        """Polars NaN 市值（非 null）同样不得进入分母，权重保持有限。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        codes = ["000001.SZ", "000002.SZ"]
+        signals = pl.DataFrame(
+            {
+                "ts_code": codes,
+                "signal_rank": [2, 1],
+                "total_mv": [float("nan"), 300.0],
+            }
+        )
+        sizer = MarketCapWeightSizer()
+
+        result = sizer.compute_weights(signals, self._quotes(codes), self._config())
+
+        weights = result["weight"].to_list()
+        assert all(math.isfinite(w) for w in weights)
+        assert [round(w, 6) for w in weights] == [0.5, 0.5]
+        assert sizer.degraded_reason is None
+
+    def test_sum_overflow_falls_back_to_equal_weight(self):
+        """逐行有限但求和溢出为 inf 时同样降级（否则权重全为 0，静默不开仓）。"""
+        from strategies.backtest.position_sizer import MarketCapWeightSizer
+
+        codes = ["000001.SZ", "000002.SZ"]
+        signals = pl.DataFrame(
+            {
+                "ts_code": codes,
+                "signal_rank": [2, 1],
+                "total_mv": [1e308, 1e308],
+            }
+        )
+        sizer = MarketCapWeightSizer()
+
+        result = sizer.compute_weights(signals, self._quotes(codes), self._config())
+
+        assert [round(w, 6) for w in result["weight"].to_list()] == [0.5, 0.5]
+        assert sizer.degraded_reason == "total_market_cap_invalid"
+
+    def test_rebalance_with_inf_mv_not_aborted(self):
+        """端到端：+inf 市值经 `renormalize_after_cap` 分支不得让 `int(NaN)` 中断回测。"""
+        from data.domain_services.transaction_cost import TransactionCostModel
+        from strategies.backtest.portfolio import PortfolioSimulator
+
+        codes = ["000001.SZ", "000002.SZ"]
+        config = self._config(
+            initial_capital=1_000_000.0,
+            max_position_count=10,
+            position_sizing="market_cap_weight",
+            renormalize_after_cap=True,
+        )
+        sim = PortfolioSimulator(config, TransactionCostModel(config.get_cost_config()))
+        signals = pl.DataFrame(
+            {
+                "execution_date": [date(2024, 1, 2)] * 2,
+                "ts_code": codes,
+                "signal_rank": [2, 1],
+                "total_mv": [float("inf"), 100.0],
+            }
+        )
+        quotes = pl.DataFrame(
+            {
+                "ts_code": codes,
+                "trade_date": [date(2024, 1, 2)] * 2,
+                "raw_open": [10.0, 20.0],
+                "raw_close": [10.0, 20.0],
+                "qfq_open": [10.0, 20.0],
+                "qfq_close": [10.0, 20.0],
+                "is_tradable": [True, True],
+            }
+        )
+
+        sim._rebalance_diff(date(2024, 1, 2), signals, quotes)
+
+        # 两只标的均按兜底后的等市值权重成交（修复前 int(NaN) 直接抛 ValueError）
+        assert sorted(sim.positions) == codes
