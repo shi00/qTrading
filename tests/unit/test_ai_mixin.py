@@ -27,6 +27,7 @@ from strategies.utils import safe_float
 from services.ai_service.output import validate_ai_analysis_response
 from utils.limit_status import get_limit_pct
 from utils.technical_analysis import TechnicalAnalysis
+from utils.time_utils import get_now
 
 pytestmark = pytest.mark.unit
 
@@ -2822,6 +2823,31 @@ class TestAIStrategyMixinAnalyzeSingle:
                 "adj_factor": [1.0] * rows,
             }
         )
+
+    @pytest.mark.asyncio
+    async def test_backtest_without_trade_date_skips_unbounded_history_fetch(
+        self, mock_strategy, mock_dp, mock_ai_client
+    ):
+        """D04-01 / R24：回测缺 trade_date 时不得以 end_date=None 取历史（无界查到今日）。
+
+        按缺失处理并显式告警，技术面沿既有「数据不足」哨兵表达（R21）。
+        """
+        row = {"ts_code": "000001.SZ", "name": "平安银行", "close": 10.0}
+        prefetched = PreFetchedContext(is_backtest=True, trade_date=None)
+        await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched)
+
+        mock_dp.get_stock_history.assert_not_awaited()
+        tech_context = mock_ai_client.analyze_stock.call_args.args[1]
+        assert tech_context["kdj_signal"] == I18n.get("ai_data_insufficient")
+
+    @pytest.mark.asyncio
+    async def test_live_without_trade_date_still_fetches_history(self, mock_strategy, mock_dp, mock_ai_client):
+        """实盘（非历史）缺 trade_date：既有行为不变，仍按不限 end_date 取历史。"""
+        row = {"ts_code": "000001.SZ", "name": "平安银行", "close": 10.0}
+        prefetched = PreFetchedContext()
+        await mock_strategy._mixin_analyze_single(row, mock_dp, mock_ai_client, prefetched)
+
+        mock_dp.get_stock_history.assert_awaited_once()
 
     @pytest.mark.asyncio
     async def test_kdj_sentinel_not_injected_into_tech_context(self, mock_strategy, mock_dp, mock_ai_client):
@@ -6306,6 +6332,83 @@ class TestLearningCutoffAndHistoricalGate:
         )
         with pytest.raises(asyncio.CancelledError):
             await s.resolve_learning_cutoff(dp, {"trade_date": "20240118"})
+
+
+class TestHistoricalEndDateGuard:
+    """D04-01 / R24：历史时点的 end_date 与新闻 as_of 必须 fail-closed，不得静默回退今日。"""
+
+    class _NoLearningStrategy(ConcreteStrategy):
+        """隔离学习样本 cutoff 的独立 fail-closed 路径，聚焦 end_date 守卫。"""
+
+        def should_include_learning_context(self) -> bool:
+            return False
+
+    @staticmethod
+    def _strategy() -> ConcreteStrategy:
+        return TestHistoricalEndDateGuard._NoLearningStrategy()
+
+    @pytest.mark.asyncio
+    async def test_backtest_without_trade_date_raises_before_any_history_fetch(self):
+        """回测缺 trade_date：end_date 解析 fail-closed，且异常不得被预取 try 吞掉。"""
+        s = self._strategy()
+        dp = _make_mock_dp()
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+        context = {"data_processor": dp, "is_backtest": True}
+        with patch("strategies.ai_mixin.AIService") as mock_ai:
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai.return_value = mock_ai_instance
+            with pytest.raises(ValueError, match="Cannot resolve end_date for historical context"):
+                await s.run_ai_analysis(candidates, context)
+
+        dp.cache.quote_dao.get_daily_quotes.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_historical_as_of_without_trade_date_fails_closed(self):
+        """仅设 is_historical_as_of（非回测）同样属历史时点，resolve_end_date 须消费该判定。"""
+        s = self._strategy()
+        dp = _make_mock_dp()
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+        context = {"data_processor": dp, "is_historical_as_of": True}
+        with patch("strategies.ai_mixin.AIService") as mock_ai:
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai.return_value = mock_ai_instance
+            with pytest.raises(ValueError, match="Cannot resolve end_date for historical context"):
+                await s.run_ai_analysis(candidates, context)
+
+        dp.cache.quote_dao.get_daily_quotes.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_historical_as_of_unparseable_trade_date_raises_news_guard(self):
+        """仅设 is_historical_as_of 且 trade_date 不可解析：新闻 as_of 段须 fail-closed。"""
+        s = self._strategy()
+        dp = _make_mock_dp()
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+        context = {"data_processor": dp, "trade_date": "not_a_date", "is_historical_as_of": True}
+        with patch("strategies.ai_mixin.AIService") as mock_ai:
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai.return_value = mock_ai_instance
+            with pytest.raises(ValueError, match="Cannot parse trade_date for backtest news context"):
+                await s.run_ai_analysis(candidates, context)
+
+    @pytest.mark.asyncio
+    async def test_live_without_trade_date_keeps_current_end_date(self):
+        """实盘（非历史）缺 trade_date 的既有行为不变：end_date 为当前日期。"""
+        s = self._strategy()
+        dp = _make_mock_dp()
+        candidates = pd.DataFrame({"ts_code": ["000001.SZ"], "name": ["平安银行"], "close": [10.0]})
+        context = {"data_processor": dp}
+        with patch("strategies.ai_mixin.AIService") as mock_ai:
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock(return_value={"score": 50, "summary": "test"})
+            mock_ai.return_value = mock_ai_instance
+            await s.run_ai_analysis(candidates, context)
+
+        call_kwargs = dp.cache.quote_dao.get_daily_quotes.call_args.kwargs
+        assert call_kwargs["end_date"] == get_now().date()
 
 
 class TestBuildAuxiliaryDataTextPrefetchShortcuts:
