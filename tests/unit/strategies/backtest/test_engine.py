@@ -1762,7 +1762,9 @@ class TestRunTradeDatesTruncatedWarning:
             MagicMock(side_effect=lambda nav: pl.Series([0.0] * nav.len(), dtype=pl.Float64)),
         )
         monkeypatch.setattr(BacktestMetrics, "calc_all_metrics", MagicMock(return_value={}))
-        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", MagicMock(return_value={}))
+        # 005-D05-08: 保留 mock 引用，供「total_days 透传」断言使用
+        self._investment_metrics_mock = MagicMock(return_value={})
+        monkeypatch.setattr(BacktestMetrics, "calc_investment_metrics", self._investment_metrics_mock)
 
         strategy = MagicMock()
         strategy.name = "mock_strategy"
@@ -1797,6 +1799,14 @@ class TestRunTradeDatesTruncatedWarning:
         ]
         assert len(truncated) == 1
         assert "中间缺口" in truncated[0].error_message
+
+    @pytest.mark.asyncio
+    async def test_passes_total_days_to_investment_metrics(self, monkeypatch):
+        """005-D05-08: 空仓日现金拖累天数依赖区间总天数，engine 必须透传 trade_dates 长度。"""
+        trade_dates = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+        await self._run(monkeypatch, trade_dates=trade_dates)
+
+        assert self._investment_metrics_mock.call_args.kwargs["total_days"] == len(trade_dates)
 
     @pytest.mark.asyncio
     async def test_omits_warning_when_full_coverage(self, monkeypatch):
