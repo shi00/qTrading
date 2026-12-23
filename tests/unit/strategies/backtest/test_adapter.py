@@ -1197,6 +1197,10 @@ class TestNonFiniteScoreFiltering:
     被优先建仓且在 ``RankWeightedSizer`` 中获得最大权重，等同把「无信息」伪装成
     「最强信号」（R21）。数字字符串亦须先转数值再排序，不可按字符串字典序排名。
 
+    注意「值不可解析」与「类型不可转换」的区别：``strict=False`` 只把不可解析的值转为
+    null，不放宽类型不可转换（Categorical / Enum 直接 cast Float64 会抛 ComputeError），
+    故非数值且非 Boolean 的列先经 Utf8 中转；Boolean 可无损数值化，走直转。
+
     注：本文件用 ``pl.DataFrame`` 直接构造 NaN（pandas 的 NaN 经 ``pl.from_pandas``
     会转成 null，测不到本条缺陷）。``ts_code`` 去重与 ``total_mv`` 有限性由
     005-D05-09 承接，不在本类断言范围。
@@ -1332,6 +1336,62 @@ class TestNonFiniteScoreFiltering:
 
         assert result["ts_code"].to_list() == ["000002.SZ", "000003.SZ"]
         assert result["total_mv"].to_list() == [222.0, 333.0]
+
+    def test_categorical_score_column_is_coerced(self, adapter: BacktestStrategyAdapter) -> None:
+        """Categorical 打分列不得抛 ComputeError，须经 Utf8 中转后按数值降序排名。
+
+        Polars 中 ``Categorical -> Float64`` 直接 cast 抛
+        ``ComputeError: cannot cast categorical types to Float64``——``strict=False``
+        只放宽「值不可解析」，不放宽「类型不可转换」。真实来源：pandas 的
+        ``category`` 列经 ``pl.from_pandas`` 会保留为 Categorical。
+        """
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "score": ["0.5", "1.5", "1.0"],
+            }
+        ).with_columns(pl.col("score").cast(pl.Categorical))
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000002.SZ", "000003.SZ", "000001.SZ"]
+        assert result["score"].to_list() == [1.5, 1.0, 0.5]
+        assert result["signal_rank"].to_list() == [3, 2, 1]
+        assert result.schema["score"] == pl.Float64
+
+    def test_categorical_non_numeric_category_is_dropped(self, adapter: BacktestStrategyAdapter) -> None:
+        """Categorical 中不可解析为数值的类别转 null 后被剔除，不抛异常。"""
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "score": ["0.9", "abc", "0.5"],
+            }
+        ).with_columns(pl.col("score").cast(pl.Categorical))
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["ts_code"].to_list() == ["000001.SZ", "000003.SZ"]
+        assert result["score"].to_list() == [0.9, 0.5]
+        assert result["signal_rank"].to_list() == [2, 1]
+
+    def test_boolean_score_column_is_numerized_not_dropped(self, adapter: BacktestStrategyAdapter) -> None:
+        """Boolean 打分列按 True→1.0 / False→0.0 数值化后参与排名（不做 Utf8 中转）。
+
+        ``Boolean -> Float64`` 可直接无损转换，故不走 Utf8 中转；若中转，
+        ``"true"/"false"`` 无法解析为数值会全被剔除，属不必要的信号丢失。
+        """
+        result_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "score": [False, True],
+            }
+        )
+
+        result = self._normalize(adapter, result_df)
+
+        assert result["score"].to_list() == [1.0, 0.0]
+        assert result["ts_code"].to_list() == ["000002.SZ", "000001.SZ"]
+        assert result["signal_rank"].to_list() == [2, 1]
 
     def test_no_score_column_keeps_all_rows(self, adapter: BacktestStrategyAdapter) -> None:
         """无打分列的退化路径不受影响：其他列含 NaN 不触发剔除，rank 仅表达排序偏好。"""
