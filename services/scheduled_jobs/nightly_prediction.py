@@ -23,7 +23,7 @@ from data.data_processor import DataProcessor
 from data.domain_services.offline_calendar import OfflineCalendar
 from data.persistence.daos.base_dao import DatabaseQueryError
 from data.persistence.review_manager import ReviewManager
-from services.task_manager import TaskIncompleteError, TaskManager
+from services.task_manager import EXCLUSIVE_GROUP_MARKET_SYNC, TaskIncompleteError, TaskManager
 from utils.config_handler import ConfigHandler
 from utils.correlation import ensure_correlation_id
 from utils.error_classifier import log_classified
@@ -43,6 +43,44 @@ class AISelectionRunner(Protocol):
     """
 
     async def __call__(self, context: dict) -> pd.DataFrame | None: ...
+
+
+# R.3.1 / D04-11: 夜间预测的落库策略名（i18n key，非 identifier）。落库与付费前幂等探测共用
+# 同一常量，避免探测与写入两侧口径漂移导致漏检。与 AISelectionStrategy.name_key
+# (= "strategy_ai_active_name") 刻意不同：夜间定时预测与用户交互式 AI 选股是两个语义场景，
+# UI 上需区分显示（"夜间 AI 预测" vs "AI 主动选股"），非 DRY 违反。
+_NIGHTLY_STRATEGY_NAME = "strategy_ai_nightly_name"
+
+
+async def _count_existing_results(rm: ReviewManager, trade_date: str) -> int:
+    """D04-11 只读幂等探测：返回当日已落库的夜间预测历史行数。
+
+    夜间预测「先落库、后写完成水位」，进程崩在两步之间时水位未推进，重跑会再次消耗付费
+    LLM 并把同批标的以新 run_id 再落一份（append-only）。落库本身是单事务
+    （``ScreenerDao.save_screening_results``），故「当日已有历史行」等价于「上一轮已完整
+    落库」——可补写水位后早退，不重复付费、不重复落库。
+
+    只读且失败不阻断：探测异常按分类严重度记录（recoverable → warning）后返回 0 继续正常
+    流程；不吞 ``asyncio.CancelledError``（R2）。误判方向刻意偏「多跑一次」而非「少跑」：
+    宁可重复付费一次，也不把未完成伪装成已完成（R21）。
+    """
+    try:
+        existing = await rm.cache.screener_dao.get_history_records(
+            trade_date=trade_date,
+            strategy_name=_NIGHTLY_STRATEGY_NAME,
+        )
+    except asyncio.CancelledError:
+        raise  # R2: 取消原样传播
+    except Exception as e:
+        log_classified(
+            logger,
+            e,
+            "general",
+            "[Scheduler] Nightly prediction idempotency probe failed, treat as no existing results (%s): %s",
+            exc_info=True,
+        )
+        return 0
+    return 0 if existing is None else len(existing)
 
 
 async def _prediction_logic(
@@ -111,21 +149,35 @@ async def _prediction_logic(
             reason=f"context trade_date {analysis_trade_date} != today {today_str}",
         )
 
+    # D04-11: 付费调用前的只读幂等探测——上一轮若已落库但崩在「save_results 与
+    # _mark_nightly_prediction_done_db」之间，水位未推进，重跑会再次消耗付费 LLM 并重复落库。
+    # 命中即补写今日完成水位（单调，R22）并早退；返回「已完成」信息，不伪造本轮新产生结果。
+    rm = ReviewManager()
+    existing_count = await _count_existing_results(rm, analysis_trade_date)
+    if existing_count > 0:
+        logger.info(
+            "[Scheduler] Nightly prediction skipped: %s already has %s persisted records "
+            "(previous run crashed before watermark write); paid AI not re-run, watermark completed",
+            analysis_trade_date,
+            existing_count,
+        )
+        await svc._mark_nightly_prediction_done_db(analysis_trade_date)
+        return I18n.get("sched_pred_skipped_existing", count=existing_count, date=analysis_trade_date)
+
     result_df: pd.DataFrame | None = await runner(context)
 
     if result_df is not None and not result_df.empty:
         tm.update_progress(task_id, 0.9, Message("sched_pred_saving"))
-        rm = ReviewManager()
 
         # F34/AC23：沿用批次预存的调用身份作运行身份（与模型账本费用链同源可回查）；
         # AI 未运行时无身份，仍按原方式生成（不伪造批次身份）。
         run_id = context.get("_ai_operation_id") or uuid.uuid4().hex[:16]
-        # R.3.1: 存储 i18n key (非 identifier)。
-        # 这里有意使用 "strategy_ai_nightly_name" 而非 AISelectionStrategy.name_key
-        # (= "strategy_ai_active_name")：夜间定时预测与用户交互式 AI 选股是两个
-        # 语义场景，UI 上需区分显示（"夜间 AI 预测" vs "AI 主动选股"），非 DRY 违反。
+        # R.3.1: 落库策略名取模块常量（i18n key，非 identifier），与付费前幂等探测同源，
+        # 避免「探测按 A 名、落库写 B 名」导致漏检。刻意区别于 AISelectionStrategy.name_key
+        # (= "strategy_ai_active_name")：夜间定时预测与用户交互式 AI 选股是两个语义场景，
+        # UI 上需区分显示（"夜间 AI 预测" vs "AI 主动选股"），非 DRY 违反。
         saved = await rm.save_results(
-            "strategy_ai_nightly_name",
+            _NIGHTLY_STRATEGY_NAME,
             result_df,
             trade_date=analysis_trade_date,
             run_id=run_id,
@@ -270,6 +322,10 @@ async def _run_nightly_prediction(svc: SchedulerService, runner: AISelectionRunn
         coroutine_factory=_factory,
         cancellable=False,
         unique_key="nightly_prediction",
+        # D04-11: 与日更/补偿/回填同组串行——夜间预测要读行情表做付费 AI 分析，若与手动或
+        # 定时同步并发，会读到「已提交 daily_quotes、未提交 stk_limit」的半成品快照，
+        # 用不完整数据产出付费结论并落库（review_backfill 的 D08-03 同类风险）。
+        exclusive_group=EXCLUSIVE_GROUP_MARKET_SYNC,
     )
     # D11-S01: 仅在被接纳时记录最近 task_id；None 表示未提交，不伪装成成功。
     if task_id is not None:

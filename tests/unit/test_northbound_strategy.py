@@ -304,6 +304,19 @@ class TestNorthboundFlowStrategy:
         out = await strat.filter(ctx)
         assert out.empty
 
+    async def test_gating_rejects_bool_north_money(self):
+        """D04-11: north_money 为布尔时不得按 int 子类（True==1）参与阈值比较——按"不可用"拒绝。"""
+        flow_df = _make_flow_df(north_money=True)
+        strat = NorthboundFlowStrategy()
+        ctx = {
+            "northbound_flow_data": flow_df,
+            "screening_data": _make_screening_df(),
+            "params": {"nb_flow_min": 50, "total_mv_min": 100},
+            "data_processor": _make_dp(),
+        }
+        out = await strat.filter(ctx)
+        assert out.empty
+
     async def test_gating_resets_stale_context_state(self):
         """D04-06: 复用带旧 _empty_reason/warnings 的 context 时入口重置为初始态。"""
         flow_df = _make_flow_df(north_money=3000.0)  # 30亿 < 50亿 → 门控失败早退

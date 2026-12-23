@@ -2076,7 +2076,9 @@ class AIStrategyMixin:
         # AI-02 / MINOR-01（R21 纵深防御）：越界或非数值置信度置 None，不钳位——正常链路已由
         # validate_ai_analysis_response 归一化（0~1 概率口径按比例换算为百分数，越界置 None）。
         # 此处兜底保证绕过校验的调用同样不把"模型失控输出"钳位成满置信度，与 score 的处理一致。
-        if not (isinstance(confidence, (int, float)) and 0 <= float(confidence) <= 100):
+        # D04-11：bool 是 int 子类（isinstance(True, int) is True），模型返回 true/false 会被当作
+        # 1%/0% 置信度落库（R21 缺失值伪装），故显式排除，与越界/非数值同语义置 None。
+        if isinstance(confidence, bool) or not (isinstance(confidence, (int, float)) and 0 <= float(confidence) <= 100):
             confidence = None
         uncertainty = res.get("uncertainty_factors")  # type: ignore[union-attr]
 
@@ -2099,8 +2101,10 @@ class AIStrategyMixin:
         # D3-6: score==0 表示模型明确否决，不再丢弃；得分>0 为 analyzed
         # 三态区分：None = 模型未打分（视为分析未完成，failed）；0 = 模型明确否决；>0 = 正常。
         # 不用 res.get("score", 0) 的默认值——缺省 0 会把"没打分"伪装成"否决"（R21）。
+        # D04-11：同 confidence——bool 亦为 int 子类，true/false 不得被当成 1/0 分落库
+        # （R21：不把布尔缺失伪装成"模型明确否决 score==0"）。
         score_val = res.get("score")  # type: ignore[union-attr]
-        if score_val is None or not isinstance(score_val, (int, float)):
+        if score_val is None or isinstance(score_val, bool) or not isinstance(score_val, (int, float)):
             row_dict["ai_status"] = "failed"
             row_dict["ai_score"] = None
             row_dict["ai_reason"] = summary or I18n.get("ai_card_no_score")

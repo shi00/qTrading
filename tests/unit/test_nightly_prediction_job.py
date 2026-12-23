@@ -21,7 +21,13 @@ import pytest
 from core.i18n import I18n, Message
 from data.persistence.daos.base_dao import DatabaseQueryError
 from services.scheduled_jobs.nightly_prediction import build_nightly_prediction_job
-from services.task_manager import AppTask, TaskIncompleteError, TaskManager, TaskStatus
+from services.task_manager import (
+    EXCLUSIVE_GROUP_MARKET_SYNC,
+    AppTask,
+    TaskIncompleteError,
+    TaskManager,
+    TaskStatus,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -292,6 +298,8 @@ class TestRunNightlyPrediction:
             assert submit_kwargs.get("task_type") == Message("task_type_ai_screening")
             # D11-S01: 被接纳的 task_id 回传给调度快照
             assert svc.noted_tasks == [("nightly_prediction", "pred-task-1")]
+            # D04-11: 与日更/补偿/回填同组串行，避免读到同步中的半成品行情表。
+            assert submit_kwargs.get("exclusive_group") == EXCLUSIVE_GROUP_MARKET_SYNC
 
     @pytest.mark.asyncio
     async def test_in_flight_instance_skips_without_submit(self):
@@ -388,10 +396,18 @@ class TestNightlyPredictionLogicClosure:
         *,
         get_strategy_data=_NO_DATA,
         mock_rm: MagicMock | None = None,
+        probe: AsyncMock | None = None,
     ) -> tuple[MagicMock, MagicMock]:
-        """在完整 patch 上下文中执行 job 并 await factory（patch 须覆盖 factory 执行）。"""
+        """在完整 patch 上下文中执行 job 并 await factory（patch 须覆盖 factory 执行）。
+
+        ``probe``: D04-11 付费前只读幂等探测（``get_history_records``）的替身，
+        默认返回空表 = 「当日尚无历史记录，正常跑付费 AI」。
+        """
         if mock_rm is None:
             mock_rm = MagicMock()
+        if probe is None:
+            probe = AsyncMock(return_value=pd.DataFrame())
+        mock_rm.cache.screener_dao.get_history_records = probe
         if get_strategy_data is _NO_DATA:
             get_strategy_data = {"trade_date": "20240614"}
         # D7-3/MINOR-01: 当日同步完整成功（水位线=今天）才允许提交，与 mock_now 同源。
@@ -424,8 +440,16 @@ class TestNightlyPredictionLogicClosure:
         runner,
         mock_tm: MagicMock,
         mock_rm: MagicMock,
+        *,
+        probe: AsyncMock | None = None,
     ) -> str:
-        """执行 job factory 并返回 _prediction_logic 的结果（异常原样上抛）。"""
+        """执行 job factory 并返回 _prediction_logic 的结果（异常原样上抛）。
+
+        ``probe``: D04-11 幂等探测替身，默认空表（当日无历史 → 正常运行付费 AI）。
+        """
+        if probe is None:
+            probe = AsyncMock(return_value=pd.DataFrame())
+        mock_rm.cache.screener_dao.get_history_records = probe
         svc._last_update_date = "20240614"
         job = build_nightly_prediction_job(runner)
         with (
@@ -492,6 +516,60 @@ class TestNightlyPredictionLogicClosure:
         assert mock_rm.save_results.call_count == 1
         assert mock_rm.save_results.call_args.args[0] == "strategy_ai_nightly_name"
         assert svc.marked_dates == ["20240614"]
+
+    @pytest.mark.asyncio
+    async def test_existing_results_skip_paid_runner_and_complete_watermark(self):
+        """D04-11：当日已落库但水位未写（上次崩在「save_results 与写水位」之间）时——
+        不重跑付费 AI、不重复落库，仅补写完成水位并返回明确的「已完成」信息（不伪造新结果）。"""
+        svc = _FakeSvc()
+        mock_tm = _accepting_task_manager()
+        runner = AsyncMock(return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]}))
+        mock_rm = MagicMock()
+        mock_rm.save_results = AsyncMock(return_value=1)
+        probe = AsyncMock(return_value=pd.DataFrame({"ts_code": ["000001.SZ", "600000.SH"], "score": [80, 70]}))
+
+        message = await self._execute_logic_result(svc, runner, mock_tm, mock_rm, probe=probe)
+
+        # 探测口径须与落库同源（策略名 i18n key + 上下文交易日），否则漏检或误检
+        probe.assert_awaited_once_with(trade_date="20240614", strategy_name="strategy_ai_nightly_name")
+        runner.assert_not_awaited()
+        mock_rm.save_results.assert_not_awaited()
+        assert svc.marked_dates == ["20240614"]
+        assert message == I18n.get("sched_pred_skipped_existing", count=2, date="20240614")
+
+    @pytest.mark.asyncio
+    async def test_idempotency_probe_failure_does_not_block_paid_run(self):
+        """D04-11：探测异常只记录、不阻断正常流程——误判方向偏「多跑一次」而非「漏跑」。"""
+        svc = _FakeSvc()
+        mock_tm = _accepting_task_manager()
+        result_df = pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]})
+        runner = AsyncMock(return_value=result_df)
+        mock_rm = MagicMock()
+        mock_rm.save_results = AsyncMock(return_value=1)
+        probe = AsyncMock(side_effect=RuntimeError("db down"))
+
+        await self._execute_logic(svc, runner, mock_tm, mock_rm=mock_rm, probe=probe)
+
+        runner.assert_awaited_once()
+        assert mock_rm.save_results.call_count == 1
+        assert svc.marked_dates == ["20240614"]
+
+    @pytest.mark.asyncio
+    async def test_idempotency_probe_propagates_cancellation(self):
+        """R2：探测期间被取消必须原样传播，不得被 except Exception 吞没。"""
+        svc = _FakeSvc()
+        mock_tm = _accepting_task_manager()
+        runner = AsyncMock(return_value=pd.DataFrame({"ts_code": ["000001.SZ"], "score": [80]}))
+        mock_rm = MagicMock()
+        mock_rm.save_results = AsyncMock(return_value=1)
+        probe = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await self._execute_logic_result(svc, runner, mock_tm, mock_rm, probe=probe)
+
+        assert isinstance(exc_info.value, asyncio.CancelledError)
+        runner.assert_not_awaited()
+        assert svc.marked_dates == []
 
     @pytest.mark.asyncio
     async def test_prediction_logic_message_uses_persisted_count(self):
@@ -578,6 +656,8 @@ class TestNightlyPredictionLogicClosure:
 
         mock_rm = MagicMock()
         mock_rm.save_results = AsyncMock(return_value=0)
+        # D04-11: 幂等探测替身——当日无历史记录，正常进入付费 AI 与落库分支。
+        mock_rm.cache.screener_dao.get_history_records = AsyncMock(return_value=pd.DataFrame())
         job = build_nightly_prediction_job(_runner_unpriced_blocked)
         with (
             patch("services.scheduled_jobs.nightly_prediction.ConfigHandler") as mock_ch,
