@@ -2638,6 +2638,8 @@
     "ai_roe_annualized": "Annualized ROE",
     "ai_roe_cumulative": "ROE (cumulative)",
     "ai_roe_with_period": "{label}: {value} (period {period})",
+    "ai_annualized": "annualized",
+    "ai_not_annualized": "not annualized",
     "ai_gross_margin": "Gross Margin",
     "ai_debt_ratio": "Debt-to-Asset Ratio",
     "ai_revenue_yoy": "Revenue YoY Growth",
