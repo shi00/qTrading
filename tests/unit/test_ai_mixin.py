@@ -2467,6 +2467,142 @@ class TestRunAiAnalysisUsageSummary:
         assert result.iloc[0]["ai_status"] == "budget_unpriced_prompt"
 
 
+class TestBudgetGateTrackIsolation:
+    """D04-04：月度预算 / 不可计价 guard 必须按执行轨道隔离账本。
+
+    新轨（``batch_dispatch`` 非 None）的月度预算由 Executor 按路由候选
+    ``budget_limit_cny`` 逐次预留/落账；旧账本（``AIUsageTracker``）中的历史超额
+    或不可计价残留不得阻断新轨批量分析（跨轨污染）。旧轨语义保持不变。
+    """
+
+    @staticmethod
+    def _candidates(n: int = 1) -> pd.DataFrame:
+        return pd.DataFrame(
+            {
+                "ts_code": [f"{i:06d}.SZ" for i in range(1, n + 1)],
+                "name": [f"stock{i}" for i in range(1, n + 1)],
+                "close": [10.0] * n,
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_new_track_ignores_legacy_ledger_residuals(self):
+        """新轨 + 旧账本超额/不可计价残留 → 仍完成分析，不返回预算类阻断行。"""
+        s = ConcreteStrategy()
+        dp = _make_mock_dp()
+        context = {"data_processor": dp}
+        budget_guard = AsyncMock(return_value=True)
+        unpriced_guard = AsyncMock(return_value=True)
+        confirm = AsyncMock(return_value=False)
+
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker"),
+            patch(
+                "services.ai_service.scenario_dispatch.resolve_analysis_track",
+                new=AsyncMock(return_value=MagicMock(name="new_track_dispatch")),
+            ),
+            patch.object(s, "_ai_budget_exhausted", budget_guard),
+            patch.object(s, "_should_prompt_unpriced", unpriced_guard),
+            patch.object(s, "_confirm_unpriced", confirm),
+        ):
+            mock_ai_instance = MagicMock()
+            # 新轨不经旧链云端可用性判定（纯新连接用户无旧链 api_key）。
+            mock_ai_instance.is_cloud_available.return_value = False
+            mock_ai_instance.analyze_stock = AsyncMock(
+                return_value={"score": 66, "summary": "ok", "ai_status": "analyzed"}
+            )
+            mock_ai.return_value = mock_ai_instance
+
+            result = await s.run_ai_analysis(self._candidates(), context)
+
+        mock_ai_instance.analyze_stock.assert_awaited_once()
+        assert result["ai_status"].tolist() == ["analyzed"]
+        # 旧账本 guard 根本不应被读取（而非仅「读后放行」）
+        budget_guard.assert_not_awaited()
+        unpriced_guard.assert_not_awaited()
+        confirm.assert_not_awaited()
+        assert "_ai_budget_exceeded" not in context
+        assert "_ai_unpriced_prompt" not in context
+
+    @pytest.mark.asyncio
+    async def test_new_track_skips_mid_batch_budget_recheck(self):
+        """新轨批内复查不读旧账本：全部候选完成分析，且不向旧 tracker 落账。"""
+        s = ConcreteStrategy()
+        dp = _make_mock_dp()
+        candidates = self._candidates(24)
+        context = {"data_processor": dp}
+        analyze_calls: list[str] = []
+
+        async def mock_analyze(stock_info, *args, **kwargs):
+            analyze_calls.append(stock_info.get("ts_code"))
+            return {
+                "score": 50,
+                "summary": "ok",
+                "usage": {"total_tokens": 100},
+                "cost": 0.01,
+                "ai_status": "analyzed",
+            }
+
+        budget_guard = AsyncMock(return_value=True)
+
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker") as mock_tracker_cls,
+            patch(
+                "services.ai_service.scenario_dispatch.resolve_analysis_track",
+                new=AsyncMock(return_value=MagicMock(name="new_track_dispatch")),
+            ),
+            patch.object(s, "_ai_budget_exhausted", budget_guard),
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.analyze_stock = mock_analyze
+            mock_ai.return_value = mock_ai_instance
+            mock_tracker = MagicMock()
+            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker_cls.return_value = mock_tracker
+
+            result = await s.run_ai_analysis(candidates, context)
+
+        # 首批 20 股后不再复查旧账本 → 剩余 4 股照常分析
+        assert len(analyze_calls) == 24
+        assert (result["ai_status"] == "analyzed").all()
+        budget_guard.assert_not_awaited()
+        # 新轨用量由 Executor 账本承担，旧 tracker 不应落账（无双重记账）
+        mock_tracker.add_cost_cents.assert_not_awaited()
+        assert "_ai_budget_exceeded" not in context
+        # 展示用消耗汇总仍回写（内存聚合与账本归属无关）
+        assert context["_ai_usage_summary"]["calls"] == 24
+
+    @pytest.mark.asyncio
+    async def test_legacy_track_still_soft_stops_on_budget_residual(self):
+        """旧轨（batch_dispatch None）读旧账本，超额仍软停（修复前后行为一致）。"""
+        s = ConcreteStrategy()
+        dp = _make_mock_dp()
+        context = {"data_processor": dp}
+
+        with (
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker"),
+            patch(
+                "services.ai_service.scenario_dispatch.resolve_analysis_track",
+                new=AsyncMock(return_value=None),
+            ),
+            patch.object(s, "_ai_budget_exhausted", AsyncMock(return_value=True)),
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = AsyncMock()
+            mock_ai.return_value = mock_ai_instance
+
+            result = await s.run_ai_analysis(self._candidates(2), context)
+
+        mock_ai_instance.analyze_stock.assert_not_awaited()
+        assert (result["ai_status"] == "budget_exceeded").all()
+        assert result["ai_score"].isna().all()
+        assert context["_ai_budget_exceeded"] is True
+
+
 class TestCancelOrphanNewsTasks:
     @pytest.mark.asyncio
     async def test_cancels_undone_tasks_and_awaits_them(self):

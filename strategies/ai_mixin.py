@@ -810,36 +810,44 @@ class AIStrategyMixin:
             )
             return candidates_df
 
-        # --- Guard: 月度成本预算未超限 (AI-03 完整版) ---
-        # 发起任何 LLM 调用前先读本月累计成本；若已达月度预算上限则软停，
-        # 不再发起新的云端调用（软停标记供 UI 提示用户调整预算）。
-        await self._ensure_cost_tracker_engine()
-        if await self._ai_budget_exhausted():
-            logger.warning(
-                "[AIStrategyMixin] Monthly AI cost budget exhausted — skipping AI analysis",
-            )
-            if on_progress:
-                on_progress(0, 0, Message("ai_budget_exceeded"))
-            context["_ai_budget_exceeded"] = True
-            return candidates_df.assign(
-                ai_score=None,
-                ai_status="budget_exceeded",
-            )
-
-        # --- Guard: 本次不可计价调用保守提示 (AI-01 / R21) ---
-        # 预算已设但本月存在不可计价调用（cost 为 None）时，即便未超限也应先向用户确认，
-        # 否则不可计量调用可绕过预算护栏。与 retry_single 共用 _confirm_unpriced，语义一致。
-        if await self._should_prompt_unpriced(context):
-            if not await self._confirm_unpriced(context):
-                # B1（review-pr1073）：拒绝原因写 context 标志，夜间 _prediction_logic 据此
-                # 返回专门消息（"因 unpriced 保守拒绝"），与"无候选"可区分，避免静默失败+每日重试刷日志。
-                context["_ai_unpriced_prompt"] = True
+        # --- 月度成本预算 / 不可计价确认 guard：仅旧轨 (D04-04) ---
+        # 旧轨账本为本进程 AIUsageTracker（分落库）；新轨的月度预算由 Executor 按
+        # 路由候选的 budget_limit_cny 逐次预留/落账（见 scenario_dispatch 的
+        # budget_policy_snapshot 冻结与 usage_recorder.reserve）。此处若对新轨仍读旧
+        # 账本，旧账本里的历史超额/不可计价残留会误阻断纯新轨批量选股与夜间预测
+        # （跨轨污染：账本归属不同轨却共享同一判定），故整体限定在旧轨分支内，
+        # 与下方批内落账分支、retry_single 的 _preflight_cloud_call 隔离口径一致。
+        if batch_dispatch is None:
+            # --- Guard: 月度成本预算未超限 (AI-03 完整版) ---
+            # 发起任何 LLM 调用前先读本月累计成本；若已达月度预算上限则软停，
+            # 不再发起新的云端调用（软停标记供 UI 提示用户调整预算）。
+            await self._ensure_cost_tracker_engine()
+            if await self._ai_budget_exhausted():
+                logger.warning(
+                    "[AIStrategyMixin] Monthly AI cost budget exhausted — skipping AI analysis",
+                )
                 if on_progress:
-                    on_progress(0, 0, Message("ai_budget_unpriced_prompt"))
+                    on_progress(0, 0, Message("ai_budget_exceeded"))
+                context["_ai_budget_exceeded"] = True
                 return candidates_df.assign(
                     ai_score=None,
-                    ai_status="budget_unpriced_prompt",
+                    ai_status="budget_exceeded",
                 )
+
+            # --- Guard: 本次不可计价调用保守提示 (AI-01 / R21) ---
+            # 预算已设但本月存在不可计价调用（cost 为 None）时，即便未超限也应先向用户确认，
+            # 否则不可计量调用可绕过预算护栏。与 retry_single 共用 _confirm_unpriced，语义一致。
+            if await self._should_prompt_unpriced(context):
+                if not await self._confirm_unpriced(context):
+                    # B1（review-pr1073）：拒绝原因写 context 标志，夜间 _prediction_logic 据此
+                    # 返回专门消息（"因 unpriced 保守拒绝"），与"无候选"可区分，避免静默失败+每日重试刷日志。
+                    context["_ai_unpriced_prompt"] = True
+                    if on_progress:
+                        on_progress(0, 0, Message("ai_budget_unpriced_prompt"))
+                    return candidates_df.assign(
+                        ai_score=None,
+                        ai_status="budget_unpriced_prompt",
+                    )
 
         # --- Guard: Empty Input ---
         if candidates_df is None or candidates_df.empty:
@@ -1449,7 +1457,9 @@ class AIStrategyMixin:
                         )
 
                 # AI-05: 批内周期性预算复查——落账后累计单调更新，超限则软停剩余批次。
-                if await self._ai_budget_exhausted():
+                # D04-04：仅旧轨复查（旧账本）；新轨预算由 Executor 逐次预留/落账，
+                # 逐行以 ai_status="budget_blocked" 显式标记，故此处读旧账本即跨轨污染。
+                if batch_dispatch is None and await self._ai_budget_exhausted():
                     logger.warning(
                         "[AIStrategyMixin] Monthly AI cost budget exhausted mid-batch (after %d batches) — stopping remaining candidates",
                         batch_count,
