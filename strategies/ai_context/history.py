@@ -115,6 +115,40 @@ def _resolve_name_as_of(name_ranges: list[tuple] | None, as_of) -> str | None:
     return resolved
 
 
+def _format_volume_line(vol: pd.Series | None, vol_ratio_threshold: float) -> str:
+    """渲染「量价配合」段的历史均量比行（R21：无有效量能数据时输出缺失文案）。
+
+    量比需要「近 5 日均量」与此前均量**两端都有有效数据**且基准均量 > 0 才有业务含义；
+    无 ``vol`` 列、仅 5 根 K 线（无基准窗口）、量值全为 NaN/非有限数或基准均量为 0 时，
+    一律输出既有 ``ai_vol_unavailable`` 文案——不得回填 ``1.0`` 把「无数据」伪装成
+    「量能平稳（量比 1.00）」。
+    """
+    unavailable = f"- {I18n.get('ai_vol_unavailable')}"
+    if vol is None or len(vol) <= 5:
+        return unavailable
+    vol_5d_avg = _finite_float(vol.tail(5).mean())
+    vol_older_avg = _finite_float(vol.iloc[:-5].mean())
+    if vol_5d_avg is None or vol_older_avg is None or vol_older_avg <= 0:
+        return unavailable
+
+    vol_ratio_5d = vol_5d_avg / vol_older_avg
+    vol_desc = (
+        I18n.get("ai_vol_significant_expand")
+        if vol_ratio_5d > vol_ratio_threshold
+        else I18n.get("ai_vol_significant_shrink")
+        if vol_ratio_5d < 0.7
+        else I18n.get("ai_vol_stable")
+    )
+    return I18n.get(
+        "ai_vol_line_format",
+        label=I18n.get("ai_vol_status_label"),
+        desc=vol_desc,
+        baseline=I18n.get("ai_vol_relative_base"),
+        ratio_label=I18n.get("ai_vol_ratio_label"),
+        ratio=f"{vol_ratio_5d:.2f}",
+    )
+
+
 def _build_history_text(
     history_df: pd.DataFrame,
     ts_code: str = "",
@@ -242,61 +276,37 @@ def _build_history_text(
                 bias = ((current_close - ma20) / ma20) * 100
                 bias_str = f"{bias:+.2f}%"
 
-        # Consecutive streaks (with NaN guard)
+        # Consecutive streaks（D04-07/R21：末日 pct_chg 缺失/非有限时不得回填 0.0 伪装成
+        # 「横盘」，沿用本函数既有的 "N/A" 兜底，与缺 pct_chg 列时一致）
         consec_str = "N/A"
         if has_pct_chg:
-            last_pct = df["pct_chg"].iloc[-1]
-            # Guard against NaN
-            if pd.isna(last_pct):
-                last_pct = 0.0
-            sign_last = 1 if last_pct > 0 else -1 if last_pct < 0 else 0
-            consec_days = 0
-            if sign_last != 0:
-                for p in reversed(df["pct_chg"].tolist()):
-                    if pd.isna(p):
-                        break
-                    if (p > 0 and sign_last > 0) or (p < 0 and sign_last < 0):
-                        consec_days += 1
-                    else:
-                        break
-            consec_str = (
-                f"{I18n.get('ai_consecutive_up') if sign_last > 0 else I18n.get('ai_consecutive_down')} {consec_days} {I18n.get('ai_day_unit')}"
-                if consec_days > 1
-                else I18n.get("ai_sideways")
-            )
+            last_pct = _finite_float(df["pct_chg"].iloc[-1])
+            if last_pct is not None:
+                sign_last = 1 if last_pct > 0 else -1 if last_pct < 0 else 0
+                consec_days = 0
+                if sign_last != 0:
+                    for p in reversed(df["pct_chg"].tolist()):
+                        if pd.isna(p):
+                            break
+                        if (p > 0 and sign_last > 0) or (p < 0 and sign_last < 0):
+                            consec_days += 1
+                        else:
+                            break
+                consec_str = (
+                    f"{I18n.get('ai_consecutive_up') if sign_last > 0 else I18n.get('ai_consecutive_down')} {consec_days} {I18n.get('ai_day_unit')}"
+                    if consec_days > 1
+                    else I18n.get("ai_sideways")
+                )
 
-        # 3. Drawdown Factor
+        # 3. Drawdown Factor（D04-07/R21：close 含 0/NaN 时 drawdown 可能为 NaN/±inf，
+        # 不得以 f"{mdd:.2f}%" 泄漏 "nan%"/"-inf%"，无效时渲染 N/A）
         rolling_max = close.cummax()
         drawdowns = (close - rolling_max) / rolling_max
-        mdd = drawdowns.min() * 100
+        mdd_val = _finite_float(drawdowns.min())
+        mdd = f"{mdd_val * 100:.2f}%" if mdd_val is not None else "N/A"
 
         # 4. Volume Factor (graceful fallback if 'vol' column is missing)
-        vol_line = f"- {I18n.get('ai_vol_unavailable')}"
-        if has_vol:
-            vol = df["vol"]
-            vol_5d_avg = vol.tail(5).mean()
-            vol_older_avg = vol.iloc[:-5].mean() if len(df) > 5 else 0.0
-            # Guard NaN from mean of NaN-containing series
-            if pd.isna(vol_5d_avg):
-                vol_5d_avg = 0.0
-            if pd.isna(vol_older_avg):
-                vol_older_avg = 0.0
-            vol_ratio_5d = vol_5d_avg / vol_older_avg if vol_older_avg > 0 else 1.0
-            vol_desc = (
-                I18n.get("ai_vol_significant_expand")
-                if vol_ratio_5d > vol_ratio_threshold
-                else I18n.get("ai_vol_significant_shrink")
-                if vol_ratio_5d < 0.7
-                else I18n.get("ai_vol_stable")
-            )
-            vol_line = I18n.get(
-                "ai_vol_line_format",
-                label=I18n.get("ai_vol_status_label"),
-                desc=vol_desc,
-                baseline=I18n.get("ai_vol_relative_base"),
-                ratio_label=I18n.get("ai_vol_ratio_label"),
-                ratio=f"{vol_ratio_5d:.2f}",
-            )
+        vol_line = _format_volume_line(df["vol"] if has_vol else None, vol_ratio_threshold)
 
         # D04-08(R21)：缺失/非有限收益保留 None，渲染为 N/A，不伪装成 +0.00%。
         pct_all_text = f"{pct_all:+.2f}%" if pct_all is not None else "N/A"
@@ -314,7 +324,7 @@ def _build_history_text(
                 days=len(df),
                 unit=I18n.get("ai_trading_days"),
             ),
-            f"- {I18n.get('ai_volatility')}: {I18n.get('ai_total_return')} {pct_all_text}，{I18n.get('ai_max_drawdown')} {mdd:.2f}%。",
+            f"- {I18n.get('ai_volatility')}: {I18n.get('ai_total_return')} {pct_all_text}，{I18n.get('ai_max_drawdown')} {mdd}。",
             f"- {I18n.get('ai_short_momentum')}: {I18n.get('ai_5d_return')} {pct_5d_text}，{I18n.get('ai_current')} {consec_str}。",
             f"- {I18n.get('ai_ma20_bias')}: {bias_str}。",
             "",

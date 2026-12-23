@@ -515,8 +515,9 @@ class TestHistoryTextMissingValueDegradation:
         assert "nan" not in result.lower()
         assert I18n.get("ai_sideways") in result
 
-    def test_all_nan_volume_degrades_to_stable_ratio(self):
-        # vol 全 NaN → 5 日均值与基准均置 0，比率回退 1.0（不得输出 "nan" 比值）
+    def test_all_nan_volume_renders_unavailable(self):
+        # vol 全 NaN → 两端均量均非有限，量比无业务含义：输出缺失文案（D04-07/R21），
+        # 不得回填 1.0 伪装成「量能平稳（量比 1.00）」或输出 "nan" 比值
         n = 6
         closes = list(np.linspace(10.0, 11.0, n))
         df = pd.DataFrame(
@@ -532,7 +533,93 @@ class TestHistoryTextMissingValueDegradation:
         )
         result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
         assert "nan" not in result.lower()
-        assert "1.00" in result
+        assert I18n.get("ai_vol_unavailable") in result
+        assert I18n.get("ai_vol_stable") not in result
+        assert I18n.get("ai_vol_ratio_label") not in result
+
+
+class TestHistoryTextVolumeAndDrawdownMissingValue:
+    """D04-07/R21：量比、末日涨跌、短周期最大回撤的缺失值不得伪装成合法业务值。"""
+
+    @staticmethod
+    def _df(
+        n: int,
+        *,
+        closes: list[float] | None = None,
+        vols: list[float] | None = None,
+        pct_chg: list[float] | None = None,
+    ) -> pd.DataFrame:
+        c = closes if closes is not None else list(np.linspace(10.0, 11.0, n))
+        return pd.DataFrame(
+            {
+                "trade_date": [datetime.date(2024, 6, 10) + datetime.timedelta(days=i) for i in range(n)],
+                "close": c,
+                "open": c,
+                "high": c,
+                "low": c,
+                "vol": vols if vols is not None else [1000.0] * n,
+                "pct_chg": pct_chg if pct_chg is not None else [1.0] * n,
+            }
+        )
+
+    def test_five_bars_volume_unavailable_not_stable(self):
+        """5 根 K 线无基准窗口 → 不得输出「量能平稳（量比 1.00）」。"""
+        df = self._df(5, vols=[1000.0] * 5)
+        result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+        assert I18n.get("ai_vol_unavailable") in result
+        assert I18n.get("ai_vol_stable") not in result
+        assert I18n.get("ai_vol_ratio_label") not in result
+
+    def test_last_pct_chg_nan_renders_na_not_sideways(self):
+        """末日 pct_chg 缺失 → 连续性描述 N/A，不得伪装成「横盘整理」。"""
+        df = self._df(6, pct_chg=[1.0] * 5 + [float("nan")])
+        result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+        assert "nan" not in result.lower()
+        assert f"{I18n.get('ai_current')} N/A" in result
+        assert I18n.get("ai_sideways") not in result
+
+    def test_zero_close_mdd_renders_na_not_nan(self):
+        """close 全 0 → drawdown 为 0/0=NaN，最大回撤须渲染 N/A 而非 "nan%"。
+
+        macro 行与短周期行同时为 N/A（本用例按 6 根 K 线构造，两处合计 2 次）。
+        """
+        df = self._df(6, closes=[0.0] * 6)
+        result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+        assert "nan" not in result.lower()
+        assert result.count(f"{I18n.get('ai_max_drawdown')} N/A") == 2
+
+    def test_nan_close_in_mdd_window_renders_na_not_nan(self):
+        """close 含 NaN 且 cummax 基准为 0 → 回撤非有限，同样渲染 N/A。"""
+        df = self._df(6, closes=[0.0, 0.0, float("nan"), 0.0, 0.0, 0.0])
+        result = _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+        assert "nan" not in result.lower()
+        assert result.count(f"{I18n.get('ai_max_drawdown')} N/A") == 2
+
+    def test_normal_volume_still_rendered(self):
+        """正向防误杀：有效数据下仍输出平稳 / 放量 / 缩量与连涨天数。"""
+        n = 30
+
+        def _run(last5_vol: float) -> str:
+            vols = [1000.0] * (n - 5) + [last5_vol] * 5
+            df = self._df(n, vols=vols, pct_chg=[0.0] * (n - 3) + [2.0, 2.0, 1.0])
+            return _build_history_text(df, ts_code="000001.SZ", stock_name="普通股份", limit_df=None)
+
+        stable = _run(1000.0)
+        assert I18n.get("ai_vol_stable") in stable
+        assert "1.00" in stable
+        assert I18n.get("ai_vol_unavailable") not in stable
+
+        expand = _run(2000.0)
+        assert I18n.get("ai_vol_significant_expand") in expand
+        assert "2.00" in expand
+
+        shrink = _run(500.0)
+        assert I18n.get("ai_vol_significant_shrink") in shrink
+        assert "0.50" in shrink
+
+        # 末日涨跌有效 → 连涨天数照常渲染（不得因本次修复退化为 N/A）
+        assert f"{I18n.get('ai_consecutive_up')} 3 {I18n.get('ai_day_unit')}" in stable
+        assert f"{I18n.get('ai_current')} N/A" not in stable
 
 
 if __name__ == "__main__":
