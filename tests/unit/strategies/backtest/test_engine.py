@@ -4003,6 +4003,73 @@ class TestEnrichLimitStatus:
         assert warning.affected_stock_count == 1
 
     @pytest.mark.asyncio
+    async def test_non_finite_limit_prices_cleaned_to_null_and_warn(self):
+        """005-D05-04 / R21：NaN/±inf 限价不是「未涨停」，须清洗为 NULL 并计入覆盖未核实。"""
+        import pandas as pd
+
+        engine = self._make_engine()
+        engine.cache = MagicMock()
+        limit_pd = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "up_limit": [float("nan")],
+                "down_limit": [float("inf")],
+            }
+        )
+        engine.cache.stk_limit_dao.get_stk_limit_range = AsyncMock(return_value=limit_pd)
+
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "close": [10.0],
+            }
+        )
+
+        result, warning = await engine._enrich_limit_status(quotes_df, "20240102", "20240131")
+
+        assert result["limit_up_price"].to_list() == [None]
+        assert result["limit_down_price"].to_list() == [None]
+        assert warning is not None
+        assert warning.warning_type == "limit_coverage_unverified"
+        assert warning.category == WarningCategory.DATA_QUALITY
+        assert warning.affected_stock_count == 1
+
+    @pytest.mark.asyncio
+    async def test_non_positive_limit_prices_cleaned_to_null_and_warn(self):
+        """005-D05-04 / R21：占位/负值限价同样按「未知」处理，不得当作真实限价参与撮合。"""
+        import pandas as pd
+
+        engine = self._make_engine()
+        engine.cache = MagicMock()
+        limit_pd = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "up_limit": [0.0],
+                "down_limit": [-1.0],
+            }
+        )
+        engine.cache.stk_limit_dao.get_stk_limit_range = AsyncMock(return_value=limit_pd)
+
+        quotes_df = pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [date(2024, 1, 2)],
+                "close": [10.0],
+            }
+        )
+
+        result, warning = await engine._enrich_limit_status(quotes_df, "20240102", "20240131")
+
+        assert result["limit_up_price"].to_list() == [None]
+        assert result["limit_down_price"].to_list() == [None]
+        assert warning is not None
+        assert warning.warning_type == "limit_coverage_unverified"
+        assert warning.affected_stock_count == 1
+
+    @pytest.mark.asyncio
     async def test_exception_creates_warning(self):
         engine = self._make_engine()
         engine.cache = MagicMock()

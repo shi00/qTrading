@@ -966,6 +966,10 @@ class VectorBacktestEngine:
         - limit_up_price/limit_down_price 保持 None（无涨跌停限制）
         - 但返回 DataWarning 让用户知晓数据质量问题
         - 撮合层行为不变（允许买卖），但报告中有记录
+
+        005-D05-04 / R21：命中行但限价为 ``NaN``/``±inf`` 或 ``<= 0``（停牌占位价、负值）
+        时清洗为 NULL 并计入 ``limit_coverage_unverified`` 告警——这类值不是「未涨停」，
+        而是「未知」，不得以 0 或 NaN 形态进入撮合比较。
         """
         try:
             stk_limit_pd = await self.cache.stk_limit_dao.get_stk_limit_range(
@@ -1005,6 +1009,23 @@ class VectorBacktestEngine:
             )
 
             quotes_df = quotes_df.join(limit_df, on=["ts_code", "trade_date"], how="left")
+            # 005-D05-04 / R21：NaN/±inf 与非正限价（停牌占位 0、负值）不是「未涨停」而是
+            # 「未知」。NaN 参与大小比较恒为 False，会让撮合层把未知行静默判为未封板并成交；
+            # 占位 0 则会让任意正价被判涨停。故先统一清洗为 NULL，再走下方覆盖未核实告警，
+            # 与「字段缺失 = 未知」同一口径。
+            quotes_df = quotes_df.with_columns(
+                [
+                    pl.when(
+                        pl.col(name).is_not_null()
+                        & pl.col(name).is_finite().fill_null(False)
+                        & (pl.col(name) > 0).fill_null(False)
+                    )
+                    .then(pl.col(name))
+                    .otherwise(None)
+                    .alias(name)
+                    for name in ("limit_up_price", "limit_down_price")
+                ]
+            )
             # ENGINE-01 / R21：整表为空是「区间内确认无限价」（limit_data_absent），但表非空
             # 却缺键或缺字段只是「覆盖未核实（未知）」——左连接后的 NULL 不得被静默当作
             # 「已确认当日无限价」。存在缺失行时产出结果级告警；完整覆盖仍返回 None，
