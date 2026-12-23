@@ -250,7 +250,11 @@ class VectorBacktestEngine:
         )
 
         # BT-03: 仓位可见性指标并入 metrics，让「信号稀疏 → 资金闲置」可见
-        metrics = {**metrics, **BacktestMetrics.calc_investment_metrics(positions)}
+        # 005-D05-08: 空持仓快照（信号全空）时现金拖累天数 = 区间总天数，需透传 trade_dates 长度
+        metrics = {
+            **metrics,
+            **BacktestMetrics.calc_investment_metrics(positions, total_days=len(trade_dates)),
+        }
         # MAJOR-01 决策⑦: empty_signal_days 作为计数指标注入 metrics（VM 只做次级提示，
         # 不独立驱动 degraded 判定）。
         metrics["empty_signal_days"] = empty_signal_days
