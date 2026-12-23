@@ -7,7 +7,7 @@ from typing import cast
 import polars as pl
 import pytest
 
-from strategies.backtest.metrics import TRADING_DAYS_PER_YEAR, BacktestMetrics
+from strategies.backtest.metrics import TRADING_DAYS_PER_YEAR, BacktestMetrics, _ic_moments
 
 pytestmark = pytest.mark.unit
 
@@ -487,6 +487,30 @@ class TestBacktestMetrics:
         # 权重同为极值时加权方差溢出为 NaN：加权路径同样必须归一为 None
         assert BacktestMetrics.calc_ir(pl.Series([1e200, -1e200]), ic_sample_sizes=pl.Series([1e200, 1e200])) is None
 
+    def test_ic_moments_undefined_returns_none(self) -> None:
+        """005-D05-08 复核 R-2: ``_ic_moments`` 的防御性早返回全部直达覆盖，无定义一律 None。
+
+        覆盖空序列、等权单样本、加权单样本、权重总和为 0、加权方差溢出为 NaN（不得退化为
+        「零波动 0.0」——零波动是具体业务含义，方差不可算只是未测量，R21）。
+        """
+        mean_empty, std_empty = _ic_moments(pl.Series([], dtype=pl.Float64), None)
+        assert (mean_empty, std_empty) == (None, None)
+
+        mean_single, std_single = _ic_moments(pl.Series([0.05]), None)
+        assert mean_single == pytest.approx(0.05)
+        assert std_single is None
+
+        mean_w_single, std_w_single = _ic_moments(pl.Series([0.05]), pl.Series([10.0]))
+        assert mean_w_single == pytest.approx(0.05)
+        assert std_w_single is None
+
+        mean_zero_w, std_zero_w = _ic_moments(pl.Series([0.05, 0.03]), pl.Series([0.0, 0.0]))
+        assert (mean_zero_w, std_zero_w) == (None, None)
+
+        mean_overflow, std_overflow = _ic_moments(pl.Series([1e200, -1e200]), pl.Series([1e200, 1e200]))
+        assert mean_overflow is None
+        assert std_overflow is None
+
     def test_calc_information_ratio(
         self,
         sample_daily_returns: pl.Series,
@@ -895,6 +919,31 @@ class TestBacktestMetrics:
         assert ic_ir > 0
         assert ic_ir == pytest.approx(0.9642365, rel=1e-6)
 
+    def test_calc_all_metrics_ic_mean_non_finite_is_none(
+        self,
+        sample_nav_curve: pl.Series,
+        sample_daily_returns: pl.Series,
+        sample_benchmark_returns: pl.Series,
+    ) -> None:
+        """005-D05-08 复核 D2: ic_mean 与 ic_ir 共用同一有限性归一，NaN 不得落库/上屏。
+
+        ic=[1e200, -1e200]、样本数同为 1e200 时加权求和溢出为 NaN：``calc_ir`` 已归 None，
+        若 ``ic_mean`` 仍返回 NaN，会经 ``quality_json.extra_metrics`` 与 UI 传播，而 NaN
+        不是合法的缺失表示（R21）。
+        """
+        trades = pl.DataFrame({"action": ["sell"], "exit_reason": ["REBALANCE"], "realized_pnl": [100.0]})
+        metrics = BacktestMetrics.calc_all_metrics(
+            sample_nav_curve,
+            sample_daily_returns,
+            sample_benchmark_returns,
+            trades,
+            pl.Series([1e200, -1e200]),
+            risk_free_rate=0.02,
+            ic_sample_sizes=pl.Series([1e200, 1e200]),
+        )
+        assert metrics["ic_mean"] is None
+        assert metrics["ic_ir"] is None
+
     def test_calc_nav_curve_from_positions(self) -> None:
         positions = pl.DataFrame(
             {
@@ -979,11 +1028,12 @@ class TestBacktestMetrics:
         assert m["min_invested_pct"] == pytest.approx(0.6)
         assert m["cash_drag_days"] == 1
 
-    def test_calc_investment_metrics_all_non_positive_total_returns_zeros(self) -> None:
-        """D05-05: 全部为非正净值日时投资比例无定义，不得输出 inf/nan。
+    def test_calc_investment_metrics_all_non_positive_total_returns_none(self) -> None:
+        """D05-05 + 005-D05-08 复核 D1: 投资比例完全不可算时三项指标全部无定义（None）。
 
-        005-D05-08：现金拖累天数在这些日子同样无定义（既非「有拖累」也非「无拖累」），
-        按 R21 返回 None，不得填 0 伪装「无现金拖累」。
+        全部 ``total_value <= 0``（净值归零/为负）时 ``invested_pct`` 无定义。若 ``avg_invested_pct``
+        退化为 0.0，UI 的 ``_invested_warning`` 会弹出「平均仅投出 0% 资金、收益已被现金稀释」，
+        把「比例不可算」误报成「全程空仓」——与 R21 及本函数自身注释口径冲突。
         """
         positions = pl.DataFrame(
             {
@@ -993,7 +1043,7 @@ class TestBacktestMetrics:
             }
         )
         m = BacktestMetrics.calc_investment_metrics(positions)
-        assert m == {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": None}
+        assert m == {"avg_invested_pct": None, "min_invested_pct": None, "cash_drag_days": None}
 
     def test_calc_investment_metrics_avg_min_drag(self) -> None:
         """BT-03: 基于每日持仓快照正确计算平均/最低投资比例与现金拖累天数。"""

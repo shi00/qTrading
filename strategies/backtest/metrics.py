@@ -55,12 +55,23 @@ def _reliability_weights(sample_sizes: pl.Series | None, valid_mask: pl.Series) 
     return sample_sizes.cast(pl.Float64).filter(valid_mask).fill_null(0.0).fill_nan(0.0).clip(lower_bound=0.0)
 
 
+# 005-D05-08: 非有限值（±inf / NaN）不是合法的「缺失」表示，统计量必须统一归一为 None
+# （R21）。NaN 会经 quality_json.extra_metrics 与 UI 传播，把「未测量」伪装成具体数值。
+def _finite_or_none(value: float | None) -> float | None:
+    """有限值原样返回；None/NaN/±inf 归一为 None。"""
+    if value is None or not math.isfinite(value):
+        return None
+    return value
+
+
 def _ic_moments(values: pl.Series, weights: pl.Series | None) -> tuple[float | None, float | None]:
     """返回 IC 序列的 (均值, 标准差)；``weights`` 为 None 时退化为等权。
 
     005-D05-08: 加权标准差使用无偏权重校正 ``Σw − Σw²/Σw``——权重全等时恰好退化
     为 ``(n-1)`` 分母，与 ``pl.Series.std()``（ddof=1）一致，故「样本数全等」不会引入
-    口径漂移。权重总和为 0、自由度非正或样本不足时对应量返回 None（R21：无定义不填 0）。
+    口径漂移。权重总和为 0、自由度非正、样本不足或统计量溢出为非有限值时对应量返回
+    None（R21：无定义不填 0）。``ic_mean`` 与 ``ic_ir`` 共用本函数，故两者的有限性
+    归一只在此处实现，避免两处口径漂移。
     """
     if len(values) == 0:
         return None, None
@@ -68,22 +79,29 @@ def _ic_moments(values: pl.Series, weights: pl.Series | None) -> tuple[float | N
         mean_raw = values.mean()
         mean = float(cast(float, mean_raw)) if mean_raw is not None else None
         if len(values) < 2:
-            return mean, None
+            return _finite_or_none(mean), None
         std_raw = values.std()
-        return mean, (float(cast(float, std_raw)) if std_raw is not None else None)
+        return _finite_or_none(mean), (_finite_or_none(float(cast(float, std_raw))) if std_raw is not None else None)
     weight_sum_raw = weights.sum()
     weight_sum = float(cast(float, weight_sum_raw)) if weight_sum_raw is not None else 0.0
     if weight_sum <= 0:
         return None, None
     mean_w = float((values * weights).sum()) / weight_sum
     if len(values) < 2:
-        return mean_w, None
+        return _finite_or_none(mean_w), None
     dof = weight_sum - float((weights * weights).sum()) / weight_sum
     if dof <= 0:
-        return mean_w, None
+        return _finite_or_none(mean_w), None
     variance = float((((values - mean_w) ** 2) * weights).sum()) / dof
-    # 方差为 NaN（极值溢出）→ 标准差按无定义处理（返回 0.0 交由调用方的零波动/有限性判断归一）
-    return mean_w, (math.sqrt(variance) if variance > 0 else 0.0)
+    # 方差 NaN（极值溢出）/负值（精度残差）→ 标准差无定义（None），不得退化为「零波动 0.0」：
+    # 零波动是具体业务含义，方差不可算只是未测量（R21）。
+    if variance > 0:
+        std_w: float | None = math.sqrt(variance)
+    elif variance == 0:
+        std_w = 0.0
+    else:
+        std_w = None
+    return _finite_or_none(mean_w), _finite_or_none(std_w)
 
 
 class ExitReason(enum.StrEnum):
@@ -393,9 +411,9 @@ class BacktestMetrics:
         if len(valid) < 2:
             return None
         ic_mean, ic_std = _ic_moments(valid, _reliability_weights(ic_sample_sizes, valid_mask))
-        # 005-D05-08: 极值溢出会让均值/标准差变成 ±inf 或 NaN（实测 Polars std 对
-        # ±1e308 返回 inf），必须按「不可测量」归一为 None，不得把 inf/NaN 传给落库层。
-        if ic_mean is None or ic_std is None or not math.isfinite(ic_mean) or not math.isfinite(ic_std):
+        # 005-D05-08: 极值溢出（实测 Polars std 对 ±1e308 返回 inf）由 _ic_moments 统一归一
+        # 为 None，与 ic_mean 共用同一处有限性判断，此处只处理「未测量」与零波动。
+        if ic_mean is None or ic_std is None:
             return None
         if ic_std < _ZERO_STD_EPS:
             return None
@@ -458,6 +476,8 @@ class BacktestMetrics:
         005-D05-08 / R21: 空持仓快照意味着区间内**天天满仓现金**，现金拖累天数应为区间
         总天数（``total_days``），而非 0——把「全程空仓」报告成「无现金拖累」正好与事实
         相反。``total_days`` 未知（None）时该指标无定义，返回 None，不填 0。
+        区间内全部 ``total_value <= 0``（净值归零/为负）时投资比例不可算，三项指标一律
+        返回 None：0.0 会被 UI 判为「平均仅投出 0% 资金」，把「不可算」误报成「全程空仓」。
         """
         if positions.is_empty() or "total_value" not in positions.columns or "cash" not in positions.columns:
             return {
@@ -472,9 +492,10 @@ class BacktestMetrics:
         # ±inf 污染均值。这些日不参与三项统计（R21：无定义不伪装成合法比例）。
         invested_pct = (invested / total).filter(total > 0)
         if len(invested_pct) == 0:
-            # 005-D05-08 / R21: 全部日子都无定义时现金拖累天数同样无定义（既非「有拖累」
-            # 也非「无拖累」），返回 None，不填 0 伪装「无现金拖累」。
-            return {"avg_invested_pct": 0.0, "min_invested_pct": 0.0, "cash_drag_days": None}
+            # 005-D05-08 / R21: 全部日子比例不可算（净值归零/为负）时三项指标全部无定义。
+            # avg_invested_pct 若退化为 0.0，UI 的现金稀释告警会把「比例不可算」误报成
+            # 「全程空仓、资金闲置」；cash_drag_days 同理既非「有拖累」也非「无拖累」。
+            return {"avg_invested_pct": None, "min_invested_pct": None, "cash_drag_days": None}
         _mean = invested_pct.mean()
         _min = invested_pct.min()
         _drag = (invested_pct < CASH_DRAG_THRESHOLD).sum()
