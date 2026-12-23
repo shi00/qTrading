@@ -154,6 +154,105 @@ class TestValueStrategy(unittest.TestCase):
         dv_values = result["dv_ttm"].to_list()
         self.assertEqual(dv_values, sorted(dv_values, reverse=True))
 
+    def test_value_strategy_excludes_zero_pb_dirty_row(self):
+        """D04-10/R21: pb==0.0 属缺失/脏数据，不得当作「最低估值」放行（原闭区间放行）。"""
+        df = pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "name": "合法低估", "pe_ttm": 8.0, "pb": 0.8, "dv_ttm": 3.5},
+                {"ts_code": "000002.SZ", "name": "PB脏值", "pe_ttm": 8.0, "pb": 0.0, "dv_ttm": 3.5},
+            ]
+        )
+        context = {"params": {"pe_min": 5, "pe_max": 20, "pb_max": 3, "dv_min": 2}}
+        result = self.strategy._filter_logic(pl.from_pandas(df).lazy(), context).collect()
+
+        self.assertEqual(result["ts_code"].to_list(), ["000001.SZ"])
+
+    def test_value_strategy_excludes_zero_pe_when_pe_min_zero(self):
+        """D04-10/R21: pe_min 取滑块下限 0 时，pe_ttm==0.0 脏值同样不得放行。"""
+        df = pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "name": "合法低PE", "pe_ttm": 6.5, "pb": 0.8, "dv_ttm": 3.5},
+                {"ts_code": "000002.SZ", "name": "PE脏值", "pe_ttm": 0.0, "pb": 0.8, "dv_ttm": 3.5},
+            ]
+        )
+        context = {"params": {"pe_min": 0, "pe_max": 100, "pb_max": 3, "dv_min": 2}}
+        result = self.strategy._filter_logic(pl.from_pandas(df).lazy(), context).collect()
+
+        self.assertEqual(result["ts_code"].to_list(), ["000001.SZ"])
+
+    def test_value_strategy_keeps_inclusive_upper_bounds(self):
+        """防误杀：上下界仍按含端语义放行（PE 恰等于 pe_min/pe_max、PB 恰等于 pb_max）。"""
+        df = pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "name": "PE下界", "pe_ttm": 5.0, "pb": 3.0, "dv_ttm": 3.5},
+                {"ts_code": "000002.SZ", "name": "PE上界", "pe_ttm": 20.0, "pb": 0.5, "dv_ttm": 3.5},
+            ]
+        )
+        context = {"params": {"pe_min": 5, "pe_max": 20, "pb_max": 3, "dv_min": 2}}
+        result = self.strategy._filter_logic(pl.from_pandas(df).lazy(), context).collect()
+
+        self.assertEqual(sorted(result["ts_code"].to_list()), ["000001.SZ", "000002.SZ"])
+
+    def test_value_strategy_attribution_matches_filter_semantics(self):
+        """D04-10: 归因条件与过滤条件同语义——pb 拆 (gt 0.0, leq max)，pe_min<=0 时 pe 同办。
+
+        逐条件施加到同一批样本，通过集须与 ``_filter_logic`` 输出一致；脏值 pb==0 /
+        pe_ttm==0 在两侧都被排除，避免空集归因把开下界误判成闭区间条件。
+        """
+        from strategies.attribution import condition_to_expr
+
+        df = pl.DataFrame(
+            {
+                "ts_code": ["合法", "PB脏值", "PE脏值", "PE上界"],
+                "pe_ttm": [8.0, 8.0, 0.0, 20.0],
+                "pb": [0.8, 0.0, 1.0, 1.0],
+                "dv_ttm": [3.5, 3.5, 3.5, 3.5],
+            }
+        )
+        for params in ({"pe_min": 5, "pe_max": 20, "pb_max": 3, "dv_min": 2}, {"pe_min": 0, "pe_max": 20}):
+            conds = self.strategy.declared_conditions({"params": params})
+            expr = None
+            for cond in conds:
+                part = condition_to_expr(cond)
+                expr = part if expr is None else expr & part
+            self.assertIsNotNone(expr)
+            by_conditions = set(df.filter(expr)["ts_code"].to_list())
+            by_filter = set(self.strategy._filter_logic(df.lazy(), {"params": params}).collect()["ts_code"].to_list())
+            self.assertEqual(by_conditions, by_filter, f"归因条件与过滤不一致：{params}")
+            self.assertNotIn("PB脏值", by_conditions)
+
+        # 默认参数：pe 仍为闭区间 between，pb 拆成 gt 0.0 + leq pb_max
+        shapes = [(c.column, c.operator, c.threshold) for c in self.strategy.declared_conditions({"params": {}})]
+        self.assertEqual(
+            shapes,
+            [
+                ("pe_ttm", "between", (5.0, 20.0)),
+                ("pb", "gt", 0.0),
+                ("pb", "leq", 3.0),
+                ("dv_ttm", "gt", 2.0),
+            ],
+        )
+        # pe_min=0 路径：pe 同样开下界（避免归因宣称「PE ∈ (0, 20)」放行 0 脏值）
+        pe_zero = self.strategy.declared_conditions({"params": {"pe_min": 0}})[:2]
+        self.assertEqual(
+            [(c.column, c.operator, c.threshold) for c in pe_zero], [("pe_ttm", "gt", 0.0), ("pe_ttm", "leq", 20.0)]
+        )
+
+    def test_value_strategy_build_attribution_splits_open_lower_bound(self):
+        """D04-10: build_attribution 与 declared_conditions 同构，携带行实际值。"""
+        attr = self.strategy.build_attribution(
+            {"pe_ttm": 8.0, "pb": 1.2, "dv_ttm": 3.5}, total_candidates=4, context={"params": {}}
+        )
+        self.assertEqual(
+            [(c.column, c.operator, c.threshold, c.actual) for c in attr.conditions],
+            [
+                ("pe_ttm", "between", (5.0, 20.0), 8.0),
+                ("pb", "gt", 0.0, 1.2),
+                ("pb", "leq", 3.0, 1.2),
+                ("dv_ttm", "gt", 2.0, 3.5),
+            ],
+        )
+
 
 class TestGrowthStrategy(unittest.TestCase):
     """测试成长策略"""
@@ -783,6 +882,35 @@ class TestLargePEStrategy(unittest.TestCase):
         """LargePEStrategy 显式声明 required_context_keys 与 required_tables"""
         self.assertEqual(self.strategy.required_context_keys, ("screening_data",))
         self.assertEqual(self.strategy.required_tables, ("daily_quotes",))
+
+    def test_large_pe_excludes_zero_pe_dirty_row(self):
+        """D04-10/R21: pe_ttm==0.0 属缺失/脏数据，不得入选（原闭区间放行且升序排 AI 第 1 位）。"""
+        df = pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "name": "PE脏值", "total_mv": 10_000_000, "pe_ttm": 0.0},
+                {"ts_code": "000002.SZ", "name": "合法低PE", "total_mv": 8_000_000, "pe_ttm": 10.0},
+            ]
+        )
+        context = {"params": {"market_cap_min": 500, "pe_max": 15}}
+        result = self.strategy._filter_logic(pl.from_pandas(df).lazy(), context).collect()
+
+        self.assertEqual(result["ts_code"].to_list(), ["000002.SZ"])
+        # 送 AI 候选池首位不再是 pe_ttm==0.0 的脏数据
+        sent = self.strategy._sort_for_ai(result.to_pandas())
+        self.assertEqual(sent["pe_ttm"].iloc[0], 10.0)
+
+    def test_large_pe_keeps_valid_low_pe_candidates(self):
+        """防误杀：合法样本仍入选，pe_ttm 恰等于 pe_max（含上端）亦放行。"""
+        df = pd.DataFrame(
+            [
+                {"ts_code": "000001.SZ", "name": "极小正PE", "total_mv": 9_000_000, "pe_ttm": 0.01},
+                {"ts_code": "000002.SZ", "name": "PE上界", "total_mv": 8_000_000, "pe_ttm": 15.0},
+            ]
+        )
+        context = {"params": {"market_cap_min": 500, "pe_max": 15}}
+        result = self.strategy._filter_logic(pl.from_pandas(df).lazy(), context).collect()
+
+        self.assertEqual(sorted(result["ts_code"].to_list()), ["000001.SZ", "000002.SZ"])
 
 
 class TestAnnualizedRoePeriodUniformity(unittest.TestCase):
