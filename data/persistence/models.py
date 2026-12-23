@@ -81,7 +81,9 @@ class DailyQuotes(Base):
     pre_close = Column(Numeric(12, 4))
     change = Column(Numeric(12, 4))
     pct_chg = Column(Numeric(8, 4))
-    vol = Column(BigInteger)
+    # 量纲精度（R20）：Tushare daily（doc_id=27）的 vol 为 float「手」（1 手 = 100 股，
+    # 见 data.constants.DAILY_QUOTES_VOL_UNIT），bigint 会把小数手取整失真。
+    vol = Column(Numeric(20, 4))
     amount = Column(Numeric(20, 4))
     adj_factor = Column(Numeric(20, 12), info={"null_protected": True})
     updated_at = Column(DateTime(timezone=False), server_default=text("now()"))
@@ -121,23 +123,25 @@ class MoneyflowDaily(Base):
     __tablename__ = "moneyflow_daily"
     ts_code = Column(String, primary_key=True)
     trade_date = Column(Date, primary_key=True)
-    buy_sm_vol = Column(BigInteger)
+    # 量纲精度（R20）：Tushare moneyflow（doc_id=170）的 9 个小/中/大/特大单
+    # 买量卖量与净流入量均为「手」，与 amount（万元）同表同精度。
+    buy_sm_vol = Column(Numeric(20, 4))
     buy_sm_amount = Column(Numeric(20, 4))
-    sell_sm_vol = Column(BigInteger)
+    sell_sm_vol = Column(Numeric(20, 4))
     sell_sm_amount = Column(Numeric(20, 4))
-    buy_md_vol = Column(BigInteger)
+    buy_md_vol = Column(Numeric(20, 4))
     buy_md_amount = Column(Numeric(20, 4))
-    sell_md_vol = Column(BigInteger)
+    sell_md_vol = Column(Numeric(20, 4))
     sell_md_amount = Column(Numeric(20, 4))
-    buy_lg_vol = Column(BigInteger)
+    buy_lg_vol = Column(Numeric(20, 4))
     buy_lg_amount = Column(Numeric(20, 4))
-    sell_lg_vol = Column(BigInteger)
+    sell_lg_vol = Column(Numeric(20, 4))
     sell_lg_amount = Column(Numeric(20, 4))
-    buy_elg_vol = Column(BigInteger)
+    buy_elg_vol = Column(Numeric(20, 4))
     buy_elg_amount = Column(Numeric(20, 4))
-    sell_elg_vol = Column(BigInteger)
+    sell_elg_vol = Column(Numeric(20, 4))
     sell_elg_amount = Column(Numeric(20, 4))
-    net_mf_vol = Column(BigInteger)
+    net_mf_vol = Column(Numeric(20, 4))
     net_mf_amount = Column(Numeric(20, 4))
     updated_at = Column(DateTime(timezone=False), server_default=text("now()"))
     created_at = Column(DateTime(timezone=False), server_default=text("now()"))
@@ -156,6 +160,8 @@ class NorthboundHolding(Base):
     ts_code = Column(String, primary_key=True)
     trade_date = Column(Date, primary_key=True, index=True)
     name = Column(String)
+    # 保持 bigint：Tushare hk_hold（沪深港股通持股明细）官方字段为 vol「持股数量(股)」，
+    # 数据类型 int（非「手」、无小数手语义），与 daily_quotes.vol 的量纲不同。
     vol = Column(BigInteger)
     ratio = Column(Numeric(12, 4))
     exchange = Column(String)
@@ -252,7 +258,10 @@ class ScreeningHistory(Base):
     close = Column(Numeric(12, 4))
     pct_chg = Column(Numeric(8, 4))
     industry = Column(String)
-    vol = Column(BigInteger)
+    # 量纲精度（R20）：选股快照的 vol 派生自 daily_quotes.vol（同一 Tushare 来源，
+    # 单位「手」，见 review_manager 落库时按 float 透传），故与源列同精度，
+    # 否则同一字段会存在两种精度并在快照写入处继续取整。
+    vol = Column(Numeric(20, 4))
     amount = Column(Numeric(20, 4))
     turnover_rate = Column(Numeric(12, 4))
     pe_ttm = Column(Numeric(12, 4))
@@ -535,7 +544,9 @@ class IndexDaily(Base):
     pre_close = Column(Numeric(12, 4))
     change = Column(Numeric(12, 4))
     pct_chg = Column(Numeric(8, 4))
-    vol = Column(BigInteger)
+    # 量纲精度（R20）：Tushare index_daily（doc_id=95）的 vol 为 float「手」
+    # （成交额 amount 为「千元」），bigint 会把小数手取整失真。
+    vol = Column(Numeric(20, 4))
     amount = Column(Numeric(20, 4))
     updated_at = Column(DateTime(timezone=False), server_default=text("now()"))
     created_at = Column(DateTime(timezone=False), server_default=text("now()"))
@@ -788,6 +799,8 @@ class Repurchase(Base):
     end_date = Column(Date)
     proc = Column(String)
     exp_date = Column(Date)
+    # 保持 bigint：Tushare repurchase（股票回购）的 vol 为「回购数量」，单位「股」、
+    # 股数为整数语义（非「手」），不存在小数手截断问题。
     vol = Column(BigInteger)
     amount = Column(Numeric(20, 4))
     high_limit = Column(Numeric(12, 4))
