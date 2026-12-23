@@ -499,8 +499,22 @@ class PortfolioSimulator:
         )
 
         self._apply_sell_proceeds(cost.net_amount, exec_date, ts_code)
+        self._forget_position_state(ts_code)
+
+    def _forget_position_state(self, ts_code: str) -> None:
+        """005-D05-01: 持仓关闭时清除该标的的全部按标的维护状态。
+
+        只清 ``_last_known_prices`` 会让重建仓继承上一期的停牌估值计数
+        （``_stale_estimate_days`` 偏大使「for >=N trading days」文案失真）与告警
+        去重集合（``_stale_estimate_warned`` / ``_unpriced_warned`` 残留会让新持仓
+        的新一轮停牌不再产生任何告警，R21 可见性缺口）。三者统一在此复位，
+        避免逐处关闭路径漏改。
+        """
         del self.positions[ts_code]
         self._last_known_prices.pop(ts_code, None)
+        self._stale_estimate_days.pop(ts_code, None)
+        self._stale_estimate_warned.discard(ts_code)
+        self._unpriced_warned.discard(ts_code)
 
     def _sell_position_to_value(
         self,
@@ -1321,8 +1335,7 @@ class PortfolioSimulator:
         )
 
         self._apply_sell_proceeds(cost.net_amount, exec_date, ts_code)
-        del self.positions[ts_code]
-        self._last_known_prices.pop(ts_code, None)
+        self._forget_position_state(ts_code)
 
     def _apply_sell_proceeds(self, net_amount: float, exec_date: date, ts_code: str) -> None:
         """卖出现金入账，并守住现金下限（D05-05）。
