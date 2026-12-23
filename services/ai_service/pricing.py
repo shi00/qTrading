@@ -195,7 +195,10 @@ def estimate_cost(
     Returns:
         估算成本（元）。模型不在 litellm 价格表（cost_per_token 抛异常）、token 数为负，
         或换算后成本为非有限/负值时返回 None（不猜价格，成本未知）；免费模型返回 0.0
-        （非 None，属已计价）。
+        （非 None，属已计价）。返回值恒为 ``float``（不可改 Decimal：上层以
+        ``isinstance(cost, (int, float))`` 区分已计价/不可计价），精度保留 6 位小数
+        （D06-11：4 位小数会把 0.0001 元级的单次调用归零）——不足 1 分的余数由调用方
+        按「元」累加后经 ``AIUsageTracker.add_cost_cny`` 跨次进位落账。
 
     Raises:
         无。纯函数，非 None 返回时调用方可直接使用。
@@ -243,4 +246,6 @@ def estimate_cost(
     # D06-11：非有限/负成本属异常数值，返回 None（成本未知），不把异常透出为可信成本。
     if not math.isfinite(cost) or cost < 0:
         return None
-    return round(cost, 4)
+    # D06-11：6 位小数（0.0001 分粒度）——原 4 位会把低价模型单次调用舍成 0，
+    # 使「已计量」被伪装为「零成本」；分以下余数由 add_cost_cny 跨次进位。
+    return round(cost, 6)

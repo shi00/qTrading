@@ -37,7 +37,7 @@ def test_usage_object_forwarded_for_cache_discount():
 
 def test_known_model_with_provider_prefix():
     """provider/model → litellm 计价并乘汇率换算为人民币。"""
-    # litellm 返回每 token 美元 (in, out)；换算后 round 4 位。
+    # litellm 返回每 token 美元 (in, out)；换算后 round 6 位（D06-11：保住分以下余数）。
     with patch("litellm.cost_per_token", return_value=(0.00001, 0.00002)) as mock_cost:
         cost = cast(float, estimate_cost("deepseek/deepseek-chat", input_tokens=1_000_000, output_tokens=500_000))
     # 透传合同：模型原样、prompt/completion token 为未缩放的原始整数，且每次估算只计价一次。
@@ -47,7 +47,7 @@ def test_known_model_with_provider_prefix():
         completion_tokens=500_000,
     )
     assert cost > 0
-    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 6)
 
 
 def test_known_model_bare_id():
@@ -63,7 +63,7 @@ def test_known_model_bare_id():
         prompt_tokens=500_000,
         completion_tokens=250_000,
     )
-    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 6)
 
 
 def test_bare_model_completed_by_provider_context():
@@ -160,7 +160,7 @@ def test_catalog_prefix_mapped_for_pricing():
         prompt_tokens=200_000,
         completion_tokens=100_000,
     )
-    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 6)
 
 
 def test_shared_run_prefix_mapped_by_model_brand():
@@ -178,7 +178,7 @@ def test_shared_run_prefix_mapped_by_model_brand():
             prompt_tokens=100,
             completion_tokens=50,
         )
-        assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+        assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 6)
 
 
 def test_cached_prompt_tokens_passed_through_once():
@@ -191,7 +191,7 @@ def test_cached_prompt_tokens_passed_through_once():
         prompt_tokens=1_000_000,
         completion_tokens=200_000,
     )
-    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 6)
 
 
 def test_unknown_model_returns_none():
@@ -270,7 +270,7 @@ def test_configured_rate_takes_precedence():
         prompt_tokens=100,
         completion_tokens=100,
     )
-    assert cost == round((0.00001 + 0.00002) * 7.5, 4)
+    assert cost == round((0.00001 + 0.00002) * 7.5, 6)
 
 
 def test_invalid_configured_rate_falls_back():
@@ -288,7 +288,7 @@ def test_invalid_configured_rate_falls_back():
             prompt_tokens=100,
             completion_tokens=100,
         )
-        assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+        assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 6)
 
 
 def test_non_finite_cost_returns_none():
@@ -316,7 +316,7 @@ def test_configuration_error_still_falls_back():
         prompt_tokens=100,
         completion_tokens=100,
     )
-    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 4)
+    assert cost == round((0.00001 + 0.00002) * _USD_TO_CNY_RATE, 6)
 
 
 def test_usd_rate_note_lazy_complete():

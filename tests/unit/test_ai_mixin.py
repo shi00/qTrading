@@ -2145,13 +2145,14 @@ class TestRunAiAnalysisUsageSummary:
             mock_ai_instance.analyze_stock = mock_analyze
             mock_ai.return_value = mock_ai_instance
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker_cls.return_value = mock_tracker
 
             result = await s.run_ai_analysis(candidates, context)
             assert len(result) == 2
 
-        # 成功调用累计 calls/tokens/cost，并按分币落账（0.02+0.03=0.05 元 → 5 分）
+        # 成功调用累计 calls/tokens/cost，并按元累加落账（0.02+0.03 同批 → 差量 0.05 元，
+        # D06-11：转分与余数进位由 tracker 的 add_cost_cny 负责，mixin 不再逐批舍入）。
         assert context["_ai_usage_summary"] == {
             "calls": 2,
             "tokens": 200,
@@ -2159,7 +2160,60 @@ class TestRunAiAnalysisUsageSummary:
             "unpriced_calls": 0,
             "unpriced_tokens": 0,
         }
-        mock_tracker.add_cost_cents.assert_awaited_once_with(5)
+        mock_tracker.add_cost_cny.assert_awaited_once_with(0.05)
+
+    @pytest.mark.asyncio
+    async def test_sub_cent_costs_pass_through_without_rounding(self):
+        """D06-11：三次 0.003 元调用（每次 <0.5 分）不得在 mixin 侧被舍成 0。
+
+        批量路径按本批差量交给 tracker；若在此处 ``round(元*100)``，0.003 元 × 3 会
+        逐次归零，低价模型账单长期为零（R21 把「已计量」伪装成「零成本」）。
+        """
+        s = ConcreteStrategy()
+        dp = _make_mock_dp()
+        candidates = pd.DataFrame(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "name": ["平安银行", "万科A", "国农科技"],
+                "close": [10.0, 15.0, 8.0],
+            }
+        )
+        context = {"data_processor": dp}
+
+        async def mock_analyze(stock_info, *args, **kwargs):
+            return {
+                "score": 75,
+                "summary": "ok",
+                "decision": "Hold",
+                "usage": {"total_tokens": 30},
+                "cost": 0.003,
+            }
+
+        with (
+            patch("strategies.ai_mixin.ConfigHandler.is_ai_external_acknowledged", return_value=True),
+            patch("strategies.ai_mixin.AIService") as mock_ai,
+            patch("services.ai_service.usage_tracker.AIUsageTracker") as mock_tracker_cls,
+            patch(
+                "strategies.ai_mixin.NewsFetcher.get_us_major_moves",
+                new=AsyncMock(return_value=""),
+            ),
+        ):
+            mock_ai_instance = MagicMock()
+            mock_ai_instance.is_cloud_available.return_value = True
+            mock_ai_instance.analyze_stock = mock_analyze
+            mock_ai.return_value = mock_ai_instance
+            mock_tracker = MagicMock()
+            mock_tracker.add_cost_cny = AsyncMock()
+            mock_tracker_cls.return_value = mock_tracker
+
+            result = await s.run_ai_analysis(candidates, context)
+            assert len(result) == 3
+
+        assert context["_ai_usage_summary"]["calls"] == 3
+        # 3 × 0.003 元 = 0.009 元，原值交给 tracker（余数进位由其负责）
+        mock_tracker.add_cost_cny.assert_awaited_once()
+        billed_cny = mock_tracker.add_cost_cny.await_args.args[0]
+        assert billed_cny == pytest.approx(0.009)
 
     @pytest.mark.asyncio
     async def test_failed_results_not_counted(self):
@@ -2200,13 +2254,13 @@ class TestRunAiAnalysisUsageSummary:
             mock_ai_instance.analyze_stock = mock_analyze
             mock_ai.return_value = mock_ai_instance
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker_cls.return_value = mock_tracker
 
             result = await s.run_ai_analysis(candidates, context)
             assert len(result) == 2
 
-        # 仅成功调用被累计(含成本, 0.02 元 → 2 分), 失败不计入
+        # 仅成功调用被累计(含成本, 0.02 元按元交给 tracker 累加), 失败不计入
         assert context["_ai_usage_summary"] == {
             "calls": 1,
             "tokens": 100,
@@ -2214,7 +2268,7 @@ class TestRunAiAnalysisUsageSummary:
             "unpriced_calls": 0,
             "unpriced_tokens": 0,
         }
-        mock_tracker.add_cost_cents.assert_awaited_once_with(2)
+        mock_tracker.add_cost_cny.assert_awaited_once_with(0.02)
 
     @pytest.mark.asyncio
     async def test_no_key_when_no_success_call(self):
@@ -2278,7 +2332,7 @@ class TestRunAiAnalysisUsageSummary:
             mock_ai_instance.analyze_stock = mock_analyze
             mock_ai.return_value = mock_ai_instance
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker.add_unpriced = AsyncMock()
             mock_tracker_cls.return_value = mock_tracker
 
@@ -2293,12 +2347,12 @@ class TestRunAiAnalysisUsageSummary:
                 isinstance(meta, dict) and meta["usage_status"] == "reported" for meta in result["execution_metadata"]
             )
             assert "_ai_usage_summary" not in context
-            mock_tracker.add_cost_cents.assert_not_awaited()
+            mock_tracker.add_cost_cny.assert_not_awaited()
             mock_tracker.add_unpriced.assert_not_awaited()
 
             # 对照：旧链响应（带 usage/cost、无 execution_metadata）必须真实落账一次，
             # 证明上面的「零二次落账」不是记账路径整体失效。
-            mock_tracker.add_cost_cents.reset_mock()
+            mock_tracker.add_cost_cny.reset_mock()
             mock_tracker.add_unpriced.reset_mock()
 
             async def legacy_analyze(stock_info, *args, **kwargs):
@@ -2314,8 +2368,8 @@ class TestRunAiAnalysisUsageSummary:
             legacy_result = await s.run_ai_analysis(candidates, {"data_processor": dp})
 
         assert len(legacy_result) == 2
-        # 0.02 元/股 × 2 股 = 0.04 元 → 批末差量落账 4 分（恰一次，不重复计费）。
-        mock_tracker.add_cost_cents.assert_awaited_once_with(4)
+        # 0.02 元/股 × 2 股 = 0.04 元 → 批末差量按元落账 0.04（恰一次，不重复计费）。
+        mock_tracker.add_cost_cny.assert_awaited_once_with(0.04)
         mock_tracker.add_unpriced.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -2406,7 +2460,7 @@ class TestRunAiAnalysisUsageSummary:
             mock_ai_instance.analyze_stock = mock_analyze
             mock_ai.return_value = mock_ai_instance
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker_cls.return_value = mock_tracker
 
             result = await s.run_ai_analysis(candidates, context)
@@ -2419,8 +2473,9 @@ class TestRunAiAnalysisUsageSummary:
         assert budget_rows["ai_score"].isna().all()
         # 已分析行正常排序在前
         assert result.iloc[0]["ai_status"] == "analyzed"
-        # 仅已分析 20 股耗用落账（0.01*20=0.2 元 → 20 分），且只落账一次
-        mock_tracker.add_cost_cents.assert_awaited_once_with(20)
+        # 仅已分析 20 股耗用落账（0.01*20=0.2 元），且只落账一次
+        mock_tracker.add_cost_cny.assert_awaited_once()
+        assert mock_tracker.add_cost_cny.await_args.args[0] == pytest.approx(0.2)
         assert context["_ai_usage_summary"]["calls"] == 20
         # 批内软停标记同步设置（供 UI/夜间任务区分"预算超限"与"无候选"）
         assert context["_ai_budget_exceeded"] is True
@@ -2559,7 +2614,7 @@ class TestBudgetGateTrackIsolation:
             mock_ai_instance.analyze_stock = mock_analyze
             mock_ai.return_value = mock_ai_instance
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker_cls.return_value = mock_tracker
 
             result = await s.run_ai_analysis(candidates, context)
@@ -2569,7 +2624,7 @@ class TestBudgetGateTrackIsolation:
         assert (result["ai_status"] == "analyzed").all()
         budget_guard.assert_not_awaited()
         # 新轨用量由 Executor 账本承担，旧 tracker 不应落账（无双重记账）
-        mock_tracker.add_cost_cents.assert_not_awaited()
+        mock_tracker.add_cost_cny.assert_not_awaited()
         assert "_ai_budget_exceeded" not in context
         # 展示用消耗汇总仍回写（内存聚合与账本归属无关）
         assert context["_ai_usage_summary"]["calls"] == 24
@@ -5943,7 +5998,7 @@ class TestRetrySingleGuardsAndCost:
 
     @pytest.mark.asyncio
     async def test_successful_retry_tracks_cost(self):
-        """重试成功: 按 res["cost"] 计费（元→分）。"""
+        """重试成功: 按 res["cost"] 以元累加落账（分以下余数由 tracker 进位）。"""
         s = self._make_strategy()
         on_result = MagicMock()
         context = {"on_result": on_result}
@@ -5969,13 +6024,13 @@ class TestRetrySingleGuardsAndCost:
             patch("services.ai_service.usage_tracker.AIUsageTracker") as mock_tracker_cls,
         ):
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker_cls.return_value = mock_tracker
 
             await s.retry_single("平安银行", context)
 
-        # 0.05 元 → 5 分
-        mock_tracker.add_cost_cents.assert_awaited_once_with(5)
+        # 0.05 元按元交给 tracker 累加（分以下余数由其跨次进位，D06-11）
+        mock_tracker.add_cost_cny.assert_awaited_once_with(0.05)
         result_row = on_result.call_args.args[0]
         assert result_row["ai_status"] == "analyzed"
         assert on_result.call_count == 1
@@ -5998,12 +6053,12 @@ class TestRetrySingleGuardsAndCost:
             patch("services.ai_service.usage_tracker.AIUsageTracker") as mock_tracker_cls,
         ):
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker_cls.return_value = mock_tracker
 
             await s.retry_single("平安银行", context)
 
-        mock_tracker.add_cost_cents.assert_not_awaited()
+        mock_tracker.add_cost_cny.assert_not_awaited()
 
 
 class TestUnpricedUsageGuards:
@@ -6264,15 +6319,33 @@ class TestUnpricedUsageGuards:
 
     @pytest.mark.asyncio
     async def test_track_cost_priced_only(self):
-        """cost 非 None（元）→ 转分累加；unpriced 缺省不调。"""
+        """cost 非 None（元）→ 按元交给 tracker 累加（转分与余数进位在 tracker 侧）。"""
         s = ConcreteStrategy()
         with patch("services.ai_service.usage_tracker.AIUsageTracker") as mock_cls:
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker.add_unpriced = AsyncMock()
             mock_cls.return_value = mock_tracker
             await s._track_cost(0.05)
-        mock_tracker.add_cost_cents.assert_awaited_once_with(5)
+        mock_tracker.add_cost_cny.assert_awaited_once_with(0.05)
+        mock_tracker.add_unpriced.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_track_cost_keeps_sub_cent_values_intact(self):
+        """D06-11：单股重试/小批成本 <0.5 分时，_track_cost 不得在 mixin 侧舍成 0。
+
+        三次 0.003 元逐次交给 tracker（各 0.3 分），由 tracker 的余数账跨次进位；
+        若此处 ``round(元*100)``，每次都被舍成 0，重试累计账单恒为零（R21）。
+        """
+        s = ConcreteStrategy()
+        with patch("services.ai_service.usage_tracker.AIUsageTracker") as mock_cls:
+            mock_tracker = MagicMock()
+            mock_tracker.add_cost_cny = AsyncMock()
+            mock_tracker.add_unpriced = AsyncMock()
+            mock_cls.return_value = mock_tracker
+            for _ in range(3):
+                await s._track_cost(0.003)
+        assert [call.args[0] for call in mock_tracker.add_cost_cny.await_args_list] == [0.003, 0.003, 0.003]
         mock_tracker.add_unpriced.assert_not_awaited()
 
     @pytest.mark.asyncio
@@ -6281,11 +6354,11 @@ class TestUnpricedUsageGuards:
         s = ConcreteStrategy()
         with patch("services.ai_service.usage_tracker.AIUsageTracker") as mock_cls:
             mock_tracker = MagicMock()
-            mock_tracker.add_cost_cents = AsyncMock()
+            mock_tracker.add_cost_cny = AsyncMock()
             mock_tracker.add_unpriced = AsyncMock()
             mock_cls.return_value = mock_tracker
             await s._track_cost(None, unpriced_calls=3, unpriced_tokens=500)
-        mock_tracker.add_cost_cents.assert_not_awaited()
+        mock_tracker.add_cost_cny.assert_not_awaited()
         mock_tracker.add_unpriced.assert_awaited_once_with(3, 500)
 
     @pytest.mark.asyncio
