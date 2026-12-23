@@ -435,6 +435,58 @@ class TestPersistentWorkerShutdownWorker:
         mock_proc.kill.assert_called_once_with()
 
 
+class TestShutdownWorkerForcedKillQueueTeardown:
+    """D06-08：强制终止后不得 join feeder 线程（持 _worker_lock 等满管道即死锁）。"""
+
+    @staticmethod
+    def _mgr_with_queues(is_alive_sequence: list[bool]) -> tuple[LocalModelManager, MagicMock, MagicMock]:
+        mgr = LocalModelManager()
+        # spec omitted: needs close/join_thread/cancel_join_thread (multiprocessing.Queue)
+        mock_req_queue = MagicMock()
+        # spec omitted: same reason as mock_req_queue above
+        mock_res_queue = MagicMock()
+        mock_proc = MagicMock(spec=_RealProcess)
+        mock_proc.is_alive.side_effect = is_alive_sequence
+        mock_proc.join.return_value = None
+        mgr._request_queue = mock_req_queue
+        mgr._result_queue = mock_res_queue
+        mgr._worker_proc = mock_proc
+        mgr._worker_ready = True
+        return mgr, mock_req_queue, mock_res_queue
+
+    def test_force_kill_cancels_join_thread(self):
+        """force=True：terminate 后两个队列均 cancel_join_thread() + close()，不 join_thread()。"""
+        mgr, mock_req_queue, mock_res_queue = self._mgr_with_queues([True, False])
+
+        mgr._shutdown_worker(force=True)
+
+        for queue_mock in (mock_req_queue, mock_res_queue):
+            queue_mock.cancel_join_thread.assert_called_once_with()
+            queue_mock.close.assert_called_once_with()
+            queue_mock.join_thread.assert_not_called()
+        assert mgr._worker_proc is None
+
+    def test_grace_timeout_then_terminate_cancels_join_thread(self):
+        """非 force 但 sentinel 宽限后仍 terminate：同属强制终止，不 join feeder。"""
+        mgr, mock_req_queue, _ = self._mgr_with_queues([True, True, False])
+
+        mgr._shutdown_worker()
+
+        mock_req_queue.put.assert_called_once_with(_SENTINEL, timeout=2.0)
+        mock_req_queue.cancel_join_thread.assert_called_once_with()
+        mock_req_queue.join_thread.assert_not_called()
+
+    def test_graceful_shutdown_still_joins_feeder_thread(self):
+        """非取消路径行为不变：sentinel 后进程正常退出仍 close() + join_thread()。"""
+        mgr, mock_req_queue, mock_res_queue = self._mgr_with_queues([True, False])
+
+        mgr._shutdown_worker()
+
+        for queue_mock in (mock_req_queue, mock_res_queue):
+            queue_mock.join_thread.assert_called_once_with()
+            queue_mock.cancel_join_thread.assert_not_called()
+
+
 class TestPersistentWorkerModelReuse:
     @pytest.mark.asyncio
     async def test_second_inference_reuses_worker(self):
@@ -3554,3 +3606,95 @@ class TestConsumeInferenceResult:
 
         with pytest.raises(RuntimeError, match="Unknown result status"):
             mgr._consume_inference_result(1, ("weird",), generation=7)
+
+
+class TestRunInferenceCancelQuarantine:
+    """D06-08：legacy ``run_inference`` 取消须隔离 worker（R2 传播，不吞没）。
+
+    此前取消只移除 ``_inflight``，子进程持续满载跑 C++ 推理且状态滞留 busy，
+    后续请求复用忙碌 worker 连续超时；现与 ``invoke_for_connection`` 同口径。
+    """
+
+    @staticmethod
+    def _prep_mgr(*, worker_ready: bool) -> LocalModelManager:
+        mgr = LocalModelManager()
+        mgr._worker_ready = worker_ready
+        # 清理任务 no-op：避免后台 cleanup 触碰真实队列/子进程（与本文件既有用例同模式）
+        mgr._shutdown_worker = MagicMock()
+        return mgr
+
+    @pytest.mark.asyncio
+    async def test_dispatch_cancel_quarantines_and_propagates(self):
+        with patch("services.local_model_manager._HAS_LLAMA_CPP", True):
+            mgr = self._prep_mgr(worker_ready=True)
+            with (
+                patch("services.local_model_manager.ConfigHandler") as mock_ch,
+                patch.object(mgr, "_ensure_worker", new=AsyncMock(return_value=True)),
+                patch.object(mgr, "_await_worker_ready", return_value=True),
+            ):
+                mock_ch.get_local_ai_config.return_value = {
+                    "local_model_path": "/path/to/model.gguf",
+                    "local_model_timeout": 30,
+                }
+                mgr._dispatch_and_collect = AsyncMock(side_effect=asyncio.CancelledError())
+
+                with pytest.raises(asyncio.CancelledError) as exc_info:
+                    await mgr.run_inference("test prompt")
+
+                assert type(exc_info.value) is asyncio.CancelledError
+                assert mgr._worker_state == "quarantined"
+                assert mgr._current_generation() in mgr._quarantined_generations
+                assert mgr._cleanup_task is not None
+                assert mgr._cleanup_target_generation == mgr._current_generation()
+                mgr._cancel_cleanup_task()
+
+    @pytest.mark.asyncio
+    async def test_ready_wait_cancel_quarantines_and_propagates(self):
+        """ready 等待阶段取消同样隔离（worker 可能正在加载模型）。"""
+        with patch("services.local_model_manager._HAS_LLAMA_CPP", True):
+            mgr = self._prep_mgr(worker_ready=False)
+            with (
+                patch("services.local_model_manager.ConfigHandler") as mock_ch,
+                patch.object(mgr, "_ensure_worker", new=AsyncMock(return_value=True)),
+            ):
+                mock_ch.get_local_ai_config.return_value = {
+                    "local_model_path": "/path/to/model.gguf",
+                    "local_model_timeout": 30,
+                }
+                mgr._await_worker_ready = AsyncMock(side_effect=asyncio.CancelledError())
+
+                with pytest.raises(asyncio.CancelledError) as exc_info:
+                    await mgr.run_inference("test prompt")
+
+                assert type(exc_info.value) is asyncio.CancelledError
+                assert mgr._worker_state == "quarantined"
+                assert mgr._current_generation() in mgr._quarantined_generations
+                assert mgr._cleanup_target_generation == mgr._current_generation()
+                mgr._cancel_cleanup_task()
+                assert mgr._cleanup_task is None
+
+    @pytest.mark.asyncio
+    async def test_timeout_path_unchanged_does_not_quarantine(self):
+        """非取消路径行为不变：超时仍走 force shutdown + LocalInferenceTimeoutError。"""
+        from services.local_model_manager import LocalInferenceTimeoutError
+
+        with patch("services.local_model_manager._HAS_LLAMA_CPP", True):
+            mgr = self._prep_mgr(worker_ready=True)
+            shutdown_mock = mgr._shutdown_worker
+            with (
+                patch("services.local_model_manager.ConfigHandler") as mock_ch,
+                patch.object(mgr, "_ensure_worker", new=AsyncMock(return_value=True)),
+                patch.object(mgr, "_await_worker_ready", return_value=True),
+            ):
+                mock_ch.get_local_ai_config.return_value = {
+                    "local_model_path": "/path/to/model.gguf",
+                    "local_model_timeout": 30,
+                }
+                mgr._dispatch_and_collect = AsyncMock(side_effect=TimeoutError())
+
+                with pytest.raises(LocalInferenceTimeoutError, match="Local inference timed out"):
+                    await mgr.run_inference("test prompt")
+
+                shutdown_mock.assert_called_once_with(force=True)
+                assert mgr._quarantined_generations == set()
+                assert mgr._cleanup_task is None

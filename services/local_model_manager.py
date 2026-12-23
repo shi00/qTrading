@@ -430,6 +430,11 @@ class LocalModelManager:
         """
         if generation is not None and generation != self._worker_generation:
             return
+        # D06-08: 强制终止（force 或 sentinel 宽限后 terminate/kill）后 worker 不会
+        # 再消费队列；此时 join_thread() 会等 feeder 线程把残留数据写入管道，管道
+        # 缓冲非空即永久阻塞，而调用方仍持有 _worker_lock → 整个本地模型服务死锁。
+        # 故强制终止路径只 cancel_join_thread() + close()，不 join feeder 线程。
+        forced_kill = force
         if self._request_queue is not None and self._worker_proc is not None and self._worker_proc.is_alive():
             if not force:
                 try:
@@ -445,6 +450,7 @@ class LocalModelManager:
                 self._worker_proc.join(timeout=5)
                 if self._worker_proc.is_alive():
                     self._worker_proc.terminate()
+                    forced_kill = True
                     self._worker_proc.join(timeout=3)
                     if self._worker_proc.is_alive():
                         self._worker_proc.kill()
@@ -462,28 +468,26 @@ class LocalModelManager:
                     self._worker_proc.join(timeout=0.5)
             logger.info("[LocalModel] Persistent worker shut down.")
 
-        if self._request_queue is not None:
+        for worker_queue, queue_name in (
+            (self._request_queue, "request"),
+            (self._result_queue, "result"),
+        ):
+            if worker_queue is None:
+                continue
             try:
-                self._request_queue.close()
-                self._request_queue.join_thread()
+                if forced_kill:
+                    worker_queue.cancel_join_thread()
+                    worker_queue.close()
+                else:
+                    worker_queue.close()
+                    worker_queue.join_thread()
             except Exception as e:
                 log_classified(
                     logger,
                     e,
                     "general",
-                    "[LocalModel] Failed to close request queue (%s): %s",
-                    exc_info=True,
-                )
-        if self._result_queue is not None:
-            try:
-                self._result_queue.close()
-                self._result_queue.join_thread()
-            except Exception as e:
-                log_classified(
-                    logger,
-                    e,
-                    "general",
-                    "[LocalModel] Failed to close result queue (%s): %s",
+                    "[LocalModel] Failed to close queue (%s: %s); queue=%s",
+                    queue_name,
                     exc_info=True,
                 )
 
@@ -971,6 +975,7 @@ class LocalModelManager:
             RuntimeError: If model cannot be loaded or inference fails.
             ImportError: If llama-cpp-python is missing.
             LocalInferenceTimeoutError: If inference exceeds the configured timeout.
+            asyncio.CancelledError: 调用方取消（传播，不吞没；worker 已被隔离 + 异步清理）。
         """
         if not _HAS_LLAMA_CPP:
             raise ImportError("llama-cpp-python not installed.")
@@ -1007,61 +1012,72 @@ class LocalModelManager:
                 "flash_attn": config.get("flash_attn", True),
             }
 
-            if not await self._ensure_worker(path, core_config):
-                raise RuntimeError("Persistent worker failed to start. Check logs for details.")
-
-            if not self._worker_ready:
-                if not await self._await_worker_ready():
-                    raise RuntimeError("Persistent worker failed to become ready. Check logs for details.")
-
-            timeout_val = config.get("local_model_timeout", 90) or 90
-
-            logger.info(
-                "[LocalModel] Sending inference request to persistent worker. "
-                "Input len: %s, Max tokens: %s, "
-                "Temp: %s, Timeout: %ss",
-                len(prompt),
-                max_tokens,
-                temperature,
-                timeout_val,
-            )
-            start_time = asyncio.get_running_loop().time()
-            # S2: legacy 链亦走 5-tuple 协议（req_id 响应配对）；attempt 绑定用
-            # ("legacy", "0") 占位（attempt_context 归属仅 S3 Executor 语义需要）。
-            req_id = next(self._req_counter)
-
+            # D06-08: 取消覆盖启动 / ready / 提交 / 推理全程——worker 此时状态未知
+            # （可能仍在 C++ 推理中），若只移除 _inflight，子进程会持续满载且状态
+            # 滞留 busy，后续请求复用忙碌 worker 连续超时。故与 invoke_for_connection
+            # 同口径隔离 + 异步清理；CancelledError 一律重抛（R2）。
             try:
-                output = await self._dispatch_and_collect(
-                    req_id=req_id,
-                    generation=self._worker_generation,
-                    request_payload=(prompt, max_tokens, temperature, system_prompt, req_id),
-                    poll_budget=float(timeout_val),
-                    invocation_id="legacy",
-                    attempt_id="0",
-                    should_abort=self._cancel_event.is_set,
-                )
-            except TimeoutError as te:
-                elapsed = asyncio.get_running_loop().time() - start_time
-                logger.error(
-                    "[LocalModel] Persistent worker inference timed out after %ss (elapsed: %.1fs). Terminating worker.",
-                    timeout_val,
-                    elapsed,
-                )
-                # F4-S-1: offload 到线程池避免阻塞事件循环 (R16)；D06-11: 超时后 worker
-                # 可能仍阻塞于 C++ 推理，sentinel 无法及时处理，force=True 直接 terminate，
-                # 避免在 _worker_lock 内空等 2s sentinel + 5s join。
-                await ThreadPoolManager().run_async(TaskType.IO, lambda: self._shutdown_worker(force=True))
-                raise LocalInferenceTimeoutError(
-                    f"Local inference timed out ({timeout_val}s). Worker terminated, will restart on next call.",
-                ) from te
+                if not await self._ensure_worker(path, core_config):
+                    raise RuntimeError("Persistent worker failed to start. Check logs for details.")
 
-            elapsed = asyncio.get_running_loop().time() - start_time
-            logger.info(
-                "[LocalModel] Persistent worker inference completed in %.2fs. Output len: %s",
-                elapsed,
-                len(output),
-            )
-            return output
+                if not self._worker_ready:
+                    if not await self._await_worker_ready():
+                        raise RuntimeError("Persistent worker failed to become ready. Check logs for details.")
+
+                timeout_val = config.get("local_model_timeout", 90) or 90
+
+                logger.info(
+                    "[LocalModel] Sending inference request to persistent worker. "
+                    "Input len: %s, Max tokens: %s, "
+                    "Temp: %s, Timeout: %ss",
+                    len(prompt),
+                    max_tokens,
+                    temperature,
+                    timeout_val,
+                )
+                start_time = asyncio.get_running_loop().time()
+                # S2: legacy 链亦走 5-tuple 协议（req_id 响应配对）；attempt 绑定用
+                # ("legacy", "0") 占位（attempt_context 归属仅 S3 Executor 语义需要）。
+                req_id = next(self._req_counter)
+
+                try:
+                    output = await self._dispatch_and_collect(
+                        req_id=req_id,
+                        generation=self._worker_generation,
+                        request_payload=(prompt, max_tokens, temperature, system_prompt, req_id),
+                        poll_budget=float(timeout_val),
+                        invocation_id="legacy",
+                        attempt_id="0",
+                        should_abort=self._cancel_event.is_set,
+                    )
+                except TimeoutError as te:
+                    elapsed = asyncio.get_running_loop().time() - start_time
+                    logger.error(
+                        "[LocalModel] Persistent worker inference timed out after %ss (elapsed: %.1fs). "
+                        "Terminating worker.",
+                        timeout_val,
+                        elapsed,
+                    )
+                    # F4-S-1: offload 到线程池避免阻塞事件循环 (R16)；D06-11: 超时后 worker
+                    # 可能仍阻塞于 C++ 推理，sentinel 无法及时处理，force=True 直接 terminate，
+                    # 避免在 _worker_lock 内空等 2s sentinel + 5s join。
+                    await ThreadPoolManager().run_async(TaskType.IO, lambda: self._shutdown_worker(force=True))
+                    raise LocalInferenceTimeoutError(
+                        f"Local inference timed out ({timeout_val}s). Worker terminated, will restart on next call.",
+                    ) from te
+
+                elapsed = asyncio.get_running_loop().time() - start_time
+                logger.info(
+                    "[LocalModel] Persistent worker inference completed in %.2fs. Output len: %s",
+                    elapsed,
+                    len(output),
+                )
+                return output
+            except asyncio.CancelledError:
+                # _quarantine_worker 只在短锁内登记意图并 spawn 清理任务（不等待
+                # _worker_lock），取消传播本身不会被数秒级 shutdown/join 拖住（R16）。
+                self._quarantine_worker(self._current_generation())
+                raise
 
     # ------------------------------------------------------------------ #
     # S2 单连接执行共享底座（legacy run_inference 与 invoke_for_connection）
