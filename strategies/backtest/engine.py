@@ -1694,19 +1694,42 @@ class VectorBacktestEngine:
         # D4-05: 部分缺失同样不可比——monthly_return 复利全月策略收益，若基准只覆盖其中
         # 若干天，两者相减即为伪造超额（R21）。因此只有两侧有效交易日数完全一致且基准
         # 至少有一天时才给出基准收益，否则显式置 None（缺失不伪造）。
+        # 005-D05-03：分组前必须按交易日排序并预置「上一交易日净值」——`group_by` 默认不保证
+        # 组内行序，而 `first()/last()` 依赖行序；非首月基期须取上月末净值，否则
+        # `end_nav / start_nav - 1 != monthly_return`（基期错位）。
         monthly = (
-            df.group_by("year_month")
+            df.sort("trade_date")
+            .with_columns(pl.col("nav").shift(1).alias("_prev_nav"))
+            .group_by("year_month", maintain_order=True)
             .agg(
                 [
-                    ((pl.col("daily_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("monthly_return"),
+                    # 005-D05-03：连乘结果、有效收益日数、是否爆仓、基期净值分开算，由下方 when 链统一裁决。
+                    # 单靠 product 会把爆仓日（收益为 null）跳过，把 -100% 伪装成正收益（R21）。
+                    ((pl.col("daily_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("_compound"),
+                    pl.col("daily_return").is_not_null().sum().alias("_valid_return_days"),
+                    (pl.col("nav") <= 0).fill_null(False).any().alias("_has_bust"),
+                    pl.col("_prev_nav").first().fill_null(pl.col("nav").first()).alias("start_nav"),
+                    pl.col("nav").last().alias("end_nav"),
                     pl.col("benchmark_return").count().alias("_bm_valid_days"),
                     pl.col("_strat_return_for_count").count().alias("_strat_valid_days"),
                     ((pl.col("benchmark_return").fill_nan(0.0) + 1).product() - pl.lit(1.0)).alias("_bm_raw"),
-                    pl.col("nav").first().alias("start_nav"),
-                    pl.col("nav").last().alias("end_nav"),
                 ]
             )
             .sort("year_month")
+            .with_columns(
+                # 005-D05-03：三态裁决（R21 不伪造）——
+                #   基期净值缺失/非正（爆仓后续月）或组内无有效收益日（单日首月、收益全缺）→ None；
+                #   组内出现 nav <= 0（爆仓）→ -1.0（连乘会跳过 null 爆仓日，必须显式覆盖）；
+                #   其余按日收益连乘。
+                pl.when(pl.col("start_nav").is_null() | (pl.col("start_nav") <= 0))
+                .then(None)
+                .when(pl.col("_valid_return_days") == 0)
+                .then(None)
+                .when(pl.col("_has_bust"))
+                .then(pl.lit(-1.0))
+                .otherwise(pl.col("_compound"))
+                .alias("monthly_return"),
+            )
             .with_columns(
                 # 两侧有效交易日数任一方向不一致（基准缺日或策略缺日）都不给月度基准，
                 # excess_return 随 benchmark_return 为 null 而 null。
@@ -1718,8 +1741,11 @@ class VectorBacktestEngine:
                 .alias("benchmark_return"),
             )
             .with_columns((pl.col("monthly_return") - pl.col("benchmark_return")).alias("excess_return"))
-            # 丢弃临时聚合列，保持列集与原实现一致（year_month/monthly_return/benchmark_return/excess_return/start_nav/end_nav）
-            .drop(["_bm_valid_days", "_strat_valid_days", "_bm_raw"])
+            # 005-D05-03：丢弃临时列并固定输出列顺序，保持列集与原实现一致
+            # （year_month/monthly_return/benchmark_return/excess_return/start_nav/end_nav）
+            .select(
+                ["year_month", "monthly_return", "benchmark_return", "excess_return", "start_nav", "end_nav"],
+            )
         )
 
         return monthly

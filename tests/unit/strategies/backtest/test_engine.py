@@ -4935,3 +4935,128 @@ class TestMarketCapSizingDisclosureInResult:
             for w in result.data_warnings
             if isinstance(w, DataWarning) and w.warning_type == "position_sizing_degraded"
         ]
+
+
+class TestCalcPeriodStatsBustAndBaseNav:
+    """005-D05-03：月度统计的爆仓月 / 空月 / 基期口径（R21 不得把「无法计算」伪装成 0.00%）。
+
+    覆盖 `_calc_period_stats` 三重缺陷：
+    - 月内爆仓（nav 归零）后 `product()` 跳过 null 收益日，曾算出虚假正收益；
+    - 组内有效收益日计数为 0 时空积 1.0-1.0 曾伪造 0.00%；
+    - 分组未保证行序、非首月 `start_nav` 取本月首日净值曾与 `end_nav` 基期错位。
+    """
+
+    def _make_engine(self) -> VectorBacktestEngine:
+        config = BacktestConfig(start_date=date(2024, 1, 1), end_date=date(2024, 2, 28))
+        engine = VectorBacktestEngine.__new__(VectorBacktestEngine)
+        engine.config = config
+        engine.cost_model = TransactionCostModel(TransactionCostConfig())
+        return engine
+
+    def _calc(
+        self,
+        nav: list[float | None],
+        daily_returns: list[float | None],
+        benchmark_returns: list[float | None],
+        trade_dates: list[date],
+    ) -> pl.DataFrame:
+        return self._make_engine()._calc_period_stats(
+            pl.Series(nav, dtype=pl.Float64),
+            pl.Series(daily_returns, dtype=pl.Float64),
+            pl.Series(benchmark_returns, dtype=pl.Float64),
+            trade_dates,
+        )
+
+    def test_bust_month_reports_minus_one_not_fake_gain(self):
+        """月内先涨 10% 后爆仓归零：月度收益必须是 -100%，不得 +10%。"""
+        result = self._calc(
+            nav=[100.0, 110.0, 0.0, 0.0],
+            daily_returns=[None, 0.1, None, None],
+            benchmark_returns=[0.05, 0.01, None, None],
+            trade_dates=[date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)],
+        )
+
+        assert result.height == 1
+        assert float(result["monthly_return"][0]) == pytest.approx(-1.0)
+        assert float(result["start_nav"][0]) == pytest.approx(100.0)
+        assert float(result["end_nav"][0]) == pytest.approx(0.0)
+        # end_nav / start_nav - 1 与 monthly_return 自洽
+        assert float(result["end_nav"][0]) / float(result["start_nav"][0]) - 1 == pytest.approx(
+            float(result["monthly_return"][0]),
+        )
+        # 基准聚合口径未被削弱：两侧有效日数一致（各 1 天）时照常给出月度基准与超额
+        assert float(result["benchmark_return"][0]) == pytest.approx(0.01)
+        assert float(result["excess_return"][0]) == pytest.approx(-1.01)
+
+    def test_single_day_first_month_is_none_not_zero(self):
+        """区间只有 1 天（T0 锚点无收益）：月度收益为 None，不得伪造 0.00%。"""
+        result = self._calc(
+            nav=[1.0],
+            daily_returns=[None],
+            benchmark_returns=[0.02],
+            trade_dates=[date(2024, 1, 2)],
+        )
+
+        assert result.height == 1
+        assert result["monthly_return"][0] is None, "无有效收益日时必须为 None（R21）"
+        assert result["benchmark_return"][0] is None
+        assert result["excess_return"][0] is None
+        assert float(result["start_nav"][0]) == pytest.approx(1.0)
+        assert float(result["end_nav"][0]) == pytest.approx(1.0)
+
+    def test_month_after_bust_is_none_not_zero(self):
+        """爆仓月记 -100%；爆仓后续月基期为 0，收益为 None。"""
+        result = self._calc(
+            nav=[100.0, 0.0, 0.0, 0.0],
+            daily_returns=[None, -1.0, None, None],
+            benchmark_returns=[0.0, 0.0, 0.0, 0.0],
+            trade_dates=[date(2024, 1, 2), date(2024, 1, 3), date(2024, 2, 1), date(2024, 2, 2)],
+        )
+
+        jan = result.filter(pl.col("year_month") == "2024-01")
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(jan["monthly_return"][0]) == pytest.approx(-1.0)
+        assert float(jan["end_nav"][0]) == pytest.approx(0.0)
+        assert feb["monthly_return"][0] is None, "基期净值为 0 时月度收益不可计算，禁止伪造 0.00%"
+        assert float(feb["start_nav"][0]) == pytest.approx(0.0)
+        assert float(feb["end_nav"][0]) == pytest.approx(0.0)
+
+    def test_start_nav_uses_prior_month_close(self):
+        """非首月 start_nav 取上月末净值，使 end_nav / start_nav - 1 与 monthly_return 自洽。"""
+        result = self._calc(
+            nav=[100.0, 110.0, 121.0, 133.1],
+            daily_returns=[None, 0.1, 0.1, 0.1],
+            benchmark_returns=[0.0, 0.01, 0.01, 0.01],
+            trade_dates=[date(2024, 1, 2), date(2024, 1, 30), date(2024, 2, 1), date(2024, 2, 2)],
+        )
+
+        jan = result.filter(pl.col("year_month") == "2024-01")
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(jan["start_nav"][0]) == pytest.approx(100.0)
+        assert float(jan["end_nav"][0]) == pytest.approx(110.0)
+        assert float(feb["start_nav"][0]) == pytest.approx(110.0), "非首月基期须为上月末净值"
+        assert float(feb["end_nav"][0]) == pytest.approx(133.1)
+        assert float(feb["monthly_return"][0]) == pytest.approx(133.1 / 110.0 - 1, rel=1e-9)
+        assert float(feb["end_nav"][0]) / float(feb["start_nav"][0]) - 1 == pytest.approx(
+            float(feb["monthly_return"][0]),
+            rel=1e-9,
+        )
+
+    def test_unsorted_trade_dates_aggregate_chronologically(self):
+        """分组聚合不得依赖输入行序（maintain_order + 先按 trade_date 排序）。"""
+        result = self._calc(
+            nav=[121.0, 100.0, 110.0],
+            daily_returns=[0.1, None, 0.1],
+            benchmark_returns=[0.01, 0.0, 0.01],
+            trade_dates=[date(2024, 2, 1), date(2024, 1, 2), date(2024, 1, 3)],
+        )
+
+        assert result["year_month"].to_list() == ["2024-01", "2024-02"]
+        jan = result.filter(pl.col("year_month") == "2024-01")
+        feb = result.filter(pl.col("year_month") == "2024-02")
+        assert float(jan["start_nav"][0]) == pytest.approx(100.0)
+        assert float(jan["end_nav"][0]) == pytest.approx(110.0)
+        assert float(jan["monthly_return"][0]) == pytest.approx(0.1)
+        assert float(feb["start_nav"][0]) == pytest.approx(110.0)
+        assert float(feb["end_nav"][0]) == pytest.approx(121.0)
+        assert float(feb["monthly_return"][0]) == pytest.approx(0.1)
