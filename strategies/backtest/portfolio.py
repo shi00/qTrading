@@ -148,6 +148,9 @@ class PortfolioSimulator:
         # warnings 会沿线汇入 data_warnings，触发 UI 可信度（unreliable）判定。
         self._stale_estimate_days: dict[str, int] = {}
         self._stale_estimate_warned: set[str] = set()
+        # 005-D05-01: 既无当日行情、又无最后已知价、也无可用建仓价的持仓会被排除出
+        # total_value；按标的去重告警，避免逐日重复告警洪泛（R21 fail-closed 可见性）。
+        self._unpriced_warned: set[str] = set()
         # MAJOR-01: 调仓日无信号天数（决策②⑦，empty_signal_days）。仅计数，不写
         # data_warnings —— 信号稀疏是策略/数据特征而非数据质量缺陷，由计数指标 + 次级
         # 提示承载，避免对信号稀疏策略大面积降级。
@@ -173,6 +176,7 @@ class PortfolioSimulator:
         self.delist_loss_amount = 0.0
         self._stale_estimate_days = {}
         self._stale_estimate_warned = set()
+        self._unpriced_warned = set()
         self.empty_signal_days = 0
         self.position_sizing_attempts = 0
         self.position_sizing_degraded_attempts = 0
@@ -548,8 +552,22 @@ class PortfolioSimulator:
         )
 
         self._apply_sell_proceeds(cost.net_amount, exec_date, ts_code)
+        self._forget_position_state(ts_code)
+
+    def _forget_position_state(self, ts_code: str) -> None:
+        """005-D05-01: 持仓关闭时清除该标的的全部按标的维护状态。
+
+        只清 ``_last_known_prices`` 会让重建仓继承上一期的停牌估值计数
+        （``_stale_estimate_days`` 偏大使「for >=N trading days」文案失真）与告警
+        去重集合（``_stale_estimate_warned`` / ``_unpriced_warned`` 残留会让新持仓
+        的新一轮停牌不再产生任何告警，R21 可见性缺口）。三者统一在此复位，
+        避免逐处关闭路径漏改。
+        """
         del self.positions[ts_code]
         self._last_known_prices.pop(ts_code, None)
+        self._stale_estimate_days.pop(ts_code, None)
+        self._stale_estimate_warned.discard(ts_code)
+        self._unpriced_warned.discard(ts_code)
 
     def _sell_position_to_value(
         self,
@@ -1069,13 +1087,14 @@ class PortfolioSimulator:
 
         existing = self.positions.get(ts_code)
         if existing is None:
-            self.positions[ts_code] = {
+            existing = {
                 "volume": volume,
                 "cost_basis": cost.net_amount,
                 "entry_date": exec_date,
                 "entry_price": actual_price,
                 "qfq_entry_price": qfq_entry_price,
             }
+            self.positions[ts_code] = existing
         else:
             new_volume = existing["volume"] + volume
             # 按量加权平均入场价：最新批次价直接覆盖会使
@@ -1088,6 +1107,23 @@ class PortfolioSimulator:
             ) / new_volume
             existing["volume"] = new_volume
             existing["cost_basis"] += cost.net_amount
+
+        # 005-D05-01: 记录本批次复权换算系数，供停牌/退市时上报名义股数与退市清算复用
+        # （此前仅由 _record_daily_positions 在有当日行情时写入，建仓当日缺价则恒缺失）。
+        # volume ≤ 0 或比值非有限/非正一律不写——不伪造 ratio（R21）。
+        if volume > 0:
+            batch_ratio = nominal_shares / volume
+            if math.isfinite(batch_ratio) and batch_ratio > 0:
+                existing["last_ratio"] = batch_ratio
+
+        # 005-D05-01: 建仓/加仓后立即建立最后已知价兜底，否则建仓当日（T+1 开盘建仓、
+        # 清仓后重建仓）若 qfq_close 缺失或为坏值，_record_daily_positions 会因缓存为空
+        # 把整个持仓排除出 total_value，单日 NAV 跌到残余现金，回撤/波动率/夏普全部失真。
+        # 只在缓存为空时写入：既有最后已知价来自更早的真实收盘价，优先级更高。
+        if ts_code not in self._last_known_prices:
+            entry_price = self._usable_price(qfq_entry_price)
+            if entry_price is not None:
+                self._last_known_prices[ts_code] = entry_price
 
         self.cash -= cost.net_amount
 
@@ -1345,8 +1381,7 @@ class PortfolioSimulator:
         )
 
         self._apply_sell_proceeds(cost.net_amount, exec_date, ts_code)
-        del self.positions[ts_code]
-        self._last_known_prices.pop(ts_code, None)
+        self._forget_position_state(ts_code)
 
     def _apply_sell_proceeds(self, net_amount: float, exec_date: date, ts_code: str) -> None:
         """卖出现金入账，并守住现金下限（D05-05）。
@@ -1458,7 +1493,14 @@ class PortfolioSimulator:
                     "pnl": qfq_market_value - qfq_cost_basis,
                 }
             else:
-                last_price = self._last_known_prices.get(ts_code)
+                # 005-D05-01: 当日无有效行情时，缓存缺失或为坏值则回退到 qfq 建仓价。
+                # 新仓当日（T+1 开盘建仓、清仓后重建仓）缓存尚为空，旧逻辑会把该持仓
+                # 整段排除出 total_value，使单日 NAV 跌到残余现金，最大回撤/波动率/
+                # 夏普被系统性摧毁。建仓价是成交当日已发生的真实价格，不构成未来函数
+                # （R24）；坏缓存（NaN/±inf/非正）视同缺失，不得把坏值乘进 NAV。
+                last_price = self._usable_price(self._last_known_prices.get(ts_code))
+                if last_price is None:
+                    last_price = self._usable_price(pos.get("qfq_entry_price"))
                 if last_price is not None:
                     estimated_value = pos["volume"] * last_price
                     total_value += estimated_value
@@ -1490,6 +1532,16 @@ class PortfolioSimulator:
                         self.warnings.append(
                             f"{exec_date}: {ts_code} valued at last known price for "
                             f">={stale_days} trading days ({reason})"
+                        )
+                else:
+                    # 005-D05-01 / R21：无当日行情、无可用最后已知价、也无可用建仓价——
+                    # 该持仓无法估值，等价于从 total_value 中消失。不得静默按 0 处理
+                    # （把「已知不可信」伪装成「无信息」），按标的去重产出数据质量告警。
+                    if ts_code not in self._unpriced_warned:
+                        self._unpriced_warned.add(ts_code)
+                        self.warnings.append(
+                            f"{exec_date}: {ts_code} excluded from total_value "
+                            "(no quote, no last known price, no usable qfq entry price)"
                         )
 
         self.positions_list.append(
@@ -1595,6 +1647,18 @@ class PortfolioSimulator:
             return None
         ratio = qfq_price / raw_price
         return ratio if math.isfinite(ratio) and ratio > 0 else None
+
+    @staticmethod
+    def _usable_price(value: float | None) -> float | None:
+        """005-D05-01: 可参与估值的价格（有限正数）返回 ``float``，否则返回 ``None``。
+
+        与 ``_safe_quote_price`` 同源的缺失值语义：NaN/±inf/非正价格在 A 股行情中无业务
+        含义，按缺失处理（R21：未知不得伪装成实测值，也不得让 NaN 乘进 total_value）。
+        """
+        if value is None:
+            return None
+        price = float(value)
+        return price if math.isfinite(price) and price > 0 else None
 
     @staticmethod
     def _nominal_shares(adjusted_units: float, ratio: float | None) -> float | None:
