@@ -261,7 +261,9 @@ class _ResearchRequestGate:
     - **完成态重复提交**：直接返回原请求结果（浅拷贝 + ``duplicate_submission``
       标记），费用事实仍归属原请求的账本记录；
     - **取消/失败不缓存**：批次停止（owner 任务被取消）时在途记录被移除，等待者
-      同样收到取消传播（R2），不把「未完成」伪装成可复用结果（R21）；
+      同样收到取消传播（R2）；以失败 dict 返回（含 ``error`` 或失败 ``ai_status``）
+      时同样不登记完成态，同 ``request_id`` 重试可再执行（D06-09）——不把「未完成」
+      伪装成可复用结果（R21）；
     - **等待者取消隔离**：等待者自身被取消（单卡停止）不取消他人共享的执行
       （``asyncio.shield``）。
 
@@ -269,13 +271,23 @@ class _ResearchRequestGate:
     重新执行——如实语义：结果不再持有，不做静默伪完成）。
     """
 
+    # 失败语义 ``ai_status`` 值域（D06-09）：出现任一值即「已发起但未完成」，
+    # 与 ``error`` 字段同等对待，不入完成态缓存。
+    _FAILURE_STATUSES = frozenset({"failed", "unavailable", "budget_blocked", "policy_blocked", "unsupported"})
+
     def __init__(self, max_completed: int = 256) -> None:
         self._max_completed = max(1, max_completed)
         self._completed: OrderedDict[str, dict] = OrderedDict()
         self._inflight: dict[str, asyncio.Future] = {}
 
     async def run(self, request_id: str, execute: Callable[[], Awaitable[dict | None]]) -> dict | None:
-        """按研究请求身份执行一次（``execute`` 返回结果 dict）。"""
+        """按研究请求身份执行一次（``execute`` 返回结果 dict）。
+
+        仅「已完成的成功结果」写入完成态缓存（D06-09）：``execute`` 以失败 dict
+        （含 ``error`` 或 ``ai_status`` ∈ :attr:`_FAILURE_STATUSES`）返回时——超时、
+        预算不足、候选全部失败等——不登记完成态，同 ``request_id`` 重试得以重新
+        执行；否则坏结果被永久复用，等于把「未完成」伪装成既有结论（R21）。
+        """
 
         cached = self._completed.get(request_id)
         if cached is not None:
@@ -300,13 +312,21 @@ class _ResearchRequestGate:
             raise
         finally:
             self._inflight.pop(request_id, None)
-        if isinstance(result, dict):
+        if isinstance(result, dict) and self._is_cacheable(result):
             # 缓存浅拷贝：后续调用方持有并修改返回对象时不影响已登记结果
             self._completed[request_id] = dict(result)
             while len(self._completed) > self._max_completed:
                 self._completed.popitem(last=False)
         future.set_result(result)
         return result
+
+    @classmethod
+    def _is_cacheable(cls, result: dict) -> bool:
+        """完成态缓存判据（D06-09）：失败 dict 不入缓存，同请求重试可再执行（R21）。"""
+
+        if "error" in result:
+            return False
+        return result.get("ai_status") not in cls._FAILURE_STATUSES
 
     @staticmethod
     def _consume_future_exception(future: asyncio.Future) -> None:
@@ -999,12 +1019,16 @@ class StockAnalysisService:
             # S4 新链分叉（s4_plan §3.1）：同一输入构造产物（messages）经 Executor
             # 统一调度（§14.2-6 同请求单轨）；执行器之后无旧链 failover。
             if dispatch is not None:
-                return await self._execute_scenario_analysis(
-                    dispatch=dispatch,
-                    messages=messages,
-                    learning_meta=learning_meta,
-                    agent_call=agent_call,
-                    on_chunk=on_chunk,
+                # D06-09：与其余出口一致，结果边界附加调用身份（失败/成功同一投影，R21）
+                return self._attach_agent_call(
+                    await self._execute_scenario_analysis(
+                        dispatch=dispatch,
+                        messages=messages,
+                        learning_meta=learning_meta,
+                        agent_call=agent_call,
+                        on_chunk=on_chunk,
+                    ),
+                    agent_call,
                 )
             # P1-12: Analyze Stock uses Cloud with failover by default
             # S5-1：旧链云端与统一链同传结构化输出契约（supports_response_schema
