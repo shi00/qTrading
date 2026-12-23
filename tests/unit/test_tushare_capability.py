@@ -672,10 +672,15 @@ class TestBlockTradeStrategyRequiredApis:
         client.mark_api_available("block_trade")
 
         strategy = BlockTradeStrategy()
-        context: StrategyContext = {"block_trade": MagicMock(empty=False)}
+        # D04-08：行情票池（screening_data）为必需依赖，缺它时状态是 unready 而非 ready。
+        context: StrategyContext = {
+            "screening_data": MagicMock(empty=False),
+            "block_trade": MagicMock(empty=False),
+        }
 
         result = strategy.check_dependencies(context)
         assert result["missing_apis"] == []
+        assert result["ready"] is True
 
 
 class TestProbeTokenConsistency:

@@ -26,6 +26,7 @@ from strategies.fundamental import (
 from strategies.market import (
     BlockTradeStrategy,
     InstitutionalStrategy,
+    NorthboundFlowStrategy,
     NorthboundHoldingStrategy,
     VolumeBreakoutStrategy,
 )
@@ -764,6 +765,25 @@ class TestDependencyCheck(unittest.TestCase):
         self.assertIn("block_trade", s.required_context_keys)
         self.assertIn("block_trade", s.required_tables)
 
+    def test_market_strategies_keep_base_screening_dependencies(self):
+        """D04-08: 覆写 required_* 的 4 个市场策略不得丢掉基类默认的行情依赖。"""
+        for s in (
+            NorthboundHoldingStrategy(),
+            NorthboundFlowStrategy(),
+            InstitutionalStrategy(),
+            BlockTradeStrategy(),
+        ):
+            with self.subTest(strategy=s.name):
+                self.assertIn("screening_data", s.required_context_keys)
+                self.assertIn("daily_quotes", s.required_tables)
+
+    def test_northbound_flow_declares_daily_indicators(self):
+        """D04-08: _filter_logic 依赖 total_mv/pe_ttm（daily_indicators 来源）须声明。"""
+        s = NorthboundFlowStrategy()
+        self.assertIn("northbound_flow_data", s.required_context_keys)
+        self.assertIn("moneyflow_hsgt", s.required_tables)
+        self.assertIn("daily_indicators", s.required_tables)
+
     def test_oversold_declares_dependencies(self):
         s = OversoldStrategy()
         self.assertIn("screening_data", s.required_context_keys)
@@ -778,15 +798,26 @@ class TestDependencyCheck(unittest.TestCase):
 
     def test_check_dependencies_empty_key(self):
         s = NorthboundHoldingStrategy()
-        result = s.check_dependencies({"northbound_data": pd.DataFrame()})
+        result = s.check_dependencies(
+            {"northbound_data": pd.DataFrame(), "screening_data": pd.DataFrame({"ts_code": ["000001.SZ"]})}
+        )
         self.assertEqual(result["status"], "degraded")
         self.assertIn("northbound_data", result["empty_keys"])
 
     def test_check_dependencies_ok(self):
         s = NorthboundHoldingStrategy()
         df = pd.DataFrame({"ts_code": ["000001.SZ"], "ratio": [5.0]})
-        result = s.check_dependencies({"northbound_data": df})
+        result = s.check_dependencies(
+            {"northbound_data": df, "screening_data": pd.DataFrame({"ts_code": ["000001.SZ"]})}
+        )
         self.assertEqual(result["status"], "ready")
+
+    def test_check_dependencies_missing_screening_data_is_unready(self):
+        """D04-08: 行情票池缺失时不得判 ready（否则回测/实盘会跑在空票池上出 0 信号）。"""
+        s = BlockTradeStrategy()
+        result = s.check_dependencies({"block_trade": pd.DataFrame({"ts_code": ["000001.SZ"]})})
+        self.assertEqual(result["status"], "unready")
+        self.assertIn("screening_data", result["missing_keys"])
 
     def test_value_strategy_declares_fundamental_deps(self):
         s = ValueStrategy()

@@ -83,12 +83,15 @@ class TestNorthboundFlowStrategy:
         assert NorthboundFlowStrategy.required_quality_tier == QualityTier.SILVER
 
     def test_required_context_keys_declared(self):
-        """验证 required_context_keys 声明 northbound_flow_data."""
+        """验证 required_context_keys 声明 northbound_flow_data（D04-08 另含 screening_data）。"""
         assert "northbound_flow_data" in NorthboundFlowStrategy.required_context_keys
+        assert "screening_data" in NorthboundFlowStrategy.required_context_keys
 
     def test_required_tables_declared(self):
-        """验证 required_tables 声明 moneyflow_hsgt."""
+        """验证 required_tables 声明 moneyflow_hsgt 与行情基础表（D04-08）。"""
         assert "moneyflow_hsgt" in NorthboundFlowStrategy.required_tables
+        assert "daily_quotes" in NorthboundFlowStrategy.required_tables
+        assert "daily_indicators" in NorthboundFlowStrategy.required_tables
 
     def test_enable_ai_analysis_disabled(self):
         """验证 enable_ai_analysis = False (跳过 Phase 2 AI 分析)."""
@@ -320,6 +323,29 @@ class TestNorthboundFlowStrategy:
         assert out.empty
         assert ctx["_empty_reason"] == "no_match"
         assert ctx["warnings"] == []
+
+    async def test_no_duplicate_dependency_check_after_gating(self):
+        """D04-08: 门控通过后委托「依赖检查之后」的核心，不得二次 check_dependencies。"""
+        flow_df = _make_flow_df(north_money=6000.0)
+        strat = NorthboundFlowStrategy()
+        ctx = {
+            "northbound_flow_data": flow_df,
+            "screening_data": _make_screening_df(),
+            "params": {"nb_flow_min": 50, "total_mv_min": 100},
+            "data_processor": _make_dp(),
+        }
+        original = strat.check_dependencies
+        calls: list[dict] = []
+
+        def _spy(context):
+            calls.append(context)
+            return original(context)
+
+        with patch.object(strat, "check_dependencies", side_effect=_spy):
+            out = await strat.filter(ctx)
+
+        assert len(calls) == 1
+        assert len(out) == 2
 
     async def test_gating_excludes_rows_after_context_trade_date(self):
         """D04-06/R24: 上游指定决策日时，晚于决策日的资金流行不得参与门控。"""

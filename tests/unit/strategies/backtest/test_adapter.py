@@ -10,6 +10,12 @@ import pytest
 from core.i18n import Message
 from strategies.backtest.adapter import BacktestRequiredDataError, BacktestStrategyAdapter
 from strategies.base_strategy import BaseStrategy
+from strategies.market import (
+    BlockTradeStrategy,
+    InstitutionalStrategy,
+    NorthboundFlowStrategy,
+    NorthboundHoldingStrategy,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -957,6 +963,97 @@ class TestRequiredDataFailureChannel:
 
         assert len(result) == 1
         assert result["ts_code"].to_list() == ["000001.SZ"]
+
+    @pytest.mark.asyncio
+    async def test_daily_quotes_declaration_makes_screening_data_failure_required(
+        self, adapter: BacktestStrategyAdapter
+    ) -> None:
+        """D04-08：仅声明 required_tables=("daily_quotes",) 时，行情取数失败仍属必需失败。
+
+        provider 的 diagnostics 以 context key（screening_data）为身份，须经
+        CONTEXT_KEY_TABLE_MAP 映射到 daily_quotes 后与 required_tables 比对。
+        """
+
+        class QuotesOnlyStrategy(BaseStrategy):
+            required_context_keys = ("top_list",)
+            required_tables = ("daily_quotes", "top_list")
+
+            def __init__(self):
+                super().__init__("quotes_only_strategy", "Quotes Only Strategy")
+
+            async def filter(self, context):
+                return pd.DataFrame({"ts_code": ["000001.SZ"]})
+
+        context = {
+            "top_list": pd.DataFrame({"ts_code": ["000001.SZ"]}),
+            "_diagnostics": {
+                "required_failures": {"screening_data": "DB read failed: connection reset"},
+                "table_status": {},
+            },
+        }
+
+        with pytest.raises(BacktestRequiredDataError) as exc_info:
+            await adapter.generate_signal(
+                strategy=QuotesOnlyStrategy(),
+                context=context,
+                signal_date=date(2024, 1, 2),
+                execution_date=date(2024, 1, 3),
+            )
+
+        message = str(exc_info.value)
+        assert "screening_data" in message
+        assert "daily_quotes" in message
+
+    @pytest.mark.parametrize(
+        "strategy",
+        [
+            NorthboundHoldingStrategy(),
+            NorthboundFlowStrategy(),
+            InstitutionalStrategy(),
+            BlockTradeStrategy(),
+        ],
+        ids=lambda s: s.name,
+    )
+    def test_market_strategies_treat_screening_data_failure_as_required(
+        self, adapter: BacktestStrategyAdapter, strategy: BaseStrategy
+    ) -> None:
+        """D04-08：覆写 required_* 的市场策略不得把行情取数失败判为非必需（伪装 0 信号）。"""
+        context = {
+            "_diagnostics": {
+                "required_failures": {"screening_data": "DB read failed: connection reset"},
+                "table_status": {},
+            },
+        }
+
+        failure = adapter._collect_required_data_failure(strategy, context)
+
+        assert failure == "screening_data (daily_quotes): DB read failed: connection reset"
+
+    @pytest.mark.parametrize(
+        ("strategy", "aux_key", "expected"),
+        [
+            (
+                NorthboundHoldingStrategy(),
+                "northbound_data",
+                "northbound_data (northbound_holding): read timeout",
+            ),
+            (InstitutionalStrategy(), "top_list", "top_list (top_list): read timeout"),
+            (BlockTradeStrategy(), "block_trade", "block_trade (block_trade): read timeout"),
+        ],
+        ids=["northbound_holding", "institutional", "block_trade"],
+    )
+    def test_market_strategies_treat_own_aux_failure_as_required(
+        self, adapter: BacktestStrategyAdapter, strategy: BaseStrategy, aux_key: str, expected: str
+    ) -> None:
+        """D04-08：补齐声明后，专属辅助表取数失败仍被判为必需失败（table_status 分支）。"""
+        context = {
+            "_diagnostics": {
+                "required_failures": {},
+                "table_status": {aux_key: {"ready": False, "rows": 0, "failed": True, "error": "read timeout"}},
+            },
+        }
+
+        assert adapter._collect_required_data_failure(strategy, context) == expected
 
     @pytest.mark.asyncio
     async def test_fundamental_low_coverage_empty_raises(self, adapter: BacktestStrategyAdapter) -> None:
