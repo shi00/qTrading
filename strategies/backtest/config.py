@@ -401,6 +401,11 @@ _EXTRA_METRIC_KEYS: Final[tuple[str, ...]] = (
     "ic_median_n",
 )
 
+# 005-D05-11：影响结果可信度的告警类别。与 UI `_assess_credibility` 判 unreliable 的
+# 口径一致——performance_path（慢路径）仅性能提示、asof_approximation 属方法学声明、
+# system 与结果正确性无关，都不升级可信度级别。
+_CREDIBILITY_CATEGORIES: Final[frozenset[str]] = frozenset({WarningCategory.DATA_QUALITY, WarningCategory.TERMINATION})
+
 
 @dataclass(frozen=True)
 class BacktestResult:
@@ -515,6 +520,47 @@ class BacktestResult:
             counts[key] = counts.get(key, 0) + 1
         return counts
 
+    @property
+    def has_credibility_warnings(self) -> bool:
+        """005-D05-11: 是否存在影响结果可信度的告警。
+
+        判据与详情页 ``_assess_credibility`` 判 ``unreliable`` 一致：``data_warnings``
+        中任一告警的 category 属 data_quality / termination，或存在失败交易日。
+        此前列表页按「data_warnings 是否为空」判定，纯 performance_path（慢路径）提示
+        也会被标成「带警告」，而详情页判 ok——同一记录两种口径。
+
+        R1：``data/`` 不得 import ``strategies/``，故判定只能在策略层完成并随
+        quality_json 落库，供 BacktestDAO.list_results 直接采信。
+        """
+        if self.failed_signal_dates:
+            return True
+        return any(WarningCategory.category_of(w) in _CREDIBILITY_CATEGORIES for w in self.data_warnings)
+
+    def _nav_curve_with_benchmark(self) -> pl.DataFrame:
+        """005-D05-11: 返回附 ``benchmark_return`` 列的 nav_curve 副本（原对象不变）。
+
+        引擎按 ``trade_dates`` 行位置产出 ``benchmark_returns``（``_calc_benchmark_returns``
+        以 ``maintain_order="left"`` 固化该契约），与 nav_curve 逐行对应，故按行位置拼接，
+        不经 join（避免依赖 nav_curve.trade_date 的类型细节）。此前落库只有 nav 列，
+        重载后基准曲线蒸发，历史记录无法复核超额收益（R21 BT-03）。
+
+        行数与 ``benchmark_returns`` 不一致（或该字段不是可逐行对齐的 Series）时不得
+        错位拼接，也不得静默丢列——写入同高度全 null 列表示「基准收益未知」
+        （R21：缺失用 None，不臆造 0.0）。
+        """
+        if self.nav_curve.is_empty():
+            return self.nav_curve
+        if "benchmark_return" in self.nav_curve.columns:
+            return self.nav_curve
+        height = self.nav_curve.height
+        benchmark_returns = self.benchmark_returns
+        benchmark = (
+            benchmark_returns.cast(pl.Float64)
+            if isinstance(benchmark_returns, pl.Series) and benchmark_returns.len() == height
+            else pl.Series([None] * height, dtype=pl.Float64)
+        )
+        return self.nav_curve.with_columns(benchmark.alias("benchmark_return"))
+
     def to_persist_dict(self) -> dict:
         """生成持久化所需的字典（不含 app_version，由调用方补充）。
 
@@ -537,7 +583,9 @@ class BacktestResult:
             "end_date": self.config.end_date,
             "initial_capital": self.config.initial_capital,
             "metrics": self.metrics,
-            "nav_curve": self.nav_curve,
+            # 005-D05-11: nav_curve 附 benchmark_return 列（副本），使基准曲线不在
+            # 持久化边界蒸发（R21 BT-03）。
+            "nav_curve": self._nav_curve_with_benchmark(),
             "trades": self.trades,
             "period_stats": self.period_stats,
             "duration_ms": self.duration_ms,
@@ -571,5 +619,8 @@ class BacktestResult:
                 "extra_metrics": {key: self.metrics.get(key) for key in _EXTRA_METRIC_KEYS},
                 # D05-10：跳单原因分布，让「为何少成交」在历史记录中可归因。
                 "skipped_reason_counts": self._skipped_reason_counts(),
+                # 005-D05-11：可信度口径由策略层按 category 判定后落库，列表页直接采信，
+                # 避免与详情页 `_assess_credibility` 分裂（R1：data 层无法自行判定）。
+                "has_credibility_warnings": self.has_credibility_warnings,
             },
         }

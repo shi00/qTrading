@@ -2185,10 +2185,12 @@ class TestCashReserveAndSlotGuard:
         assert all(t["gross_amount"] > 80_000.0 for t in buys.values())
 
     def test_malformed_limit_price_on_over_slot_candidate_does_not_abort(self) -> None:
-        """D05-02：预筛检查全部候选；超槽位候选的畸形 limit_up_price 不得中断整轮调仓。
+        """D05-02 / 005-D05-04：预筛检查全部候选；超槽位候选的畸形 limit_up_price 不得
+        中断整轮调仓。
 
         修复前超槽位候选在读取涨跌停价前就被槽位判定跳过；预筛提前读取后必须
-        容错（按 invalid_price 跳过），不能因一只坏元数据拖垮正常标的的买入。
+        容错（畸形限价按「未知」放行，不再归因 invalid_price），不能因一只坏元数据
+        拖垮正常标的的买入。
         """
         sim = self._simulator(max_position_count=3)
         self._add_pos(sim, "000001.SZ", 100, 10.0)
@@ -2209,6 +2211,168 @@ class TestCashReserveAndSlotGuard:
         # 000003 正常成交；000004 超槽位被跳过；全程不抛异常
         assert {t["ts_code"] for t in sim.trades_list if t["action"] == "buy"} == {"000003.SZ"}
         assert any(r["ts_code"] == "000004.SZ" and r["reason"] == "position_slots_exhausted" for r in sim.skipped_list)
+
+
+class TestLimitStatusRobustness:
+    """005-D05-04：涨跌停单边判定、半分容差与 NaN/占位/畸形限价防御。
+
+    修复前：``NaN`` 限价比较恒为 False，被静默当作「未封板」成交且不告警；占位 ``0``
+    被当成真实限价误杀正常买单；``1e-6`` 容差小于半分（0.005 元）导致舍入差漏判；
+    非数值限价在 ``float()`` 处抛异常中断整轮回测。
+    修复后：仅「确定封板」拦截；无法判定（未知）按既有「放行 + 覆盖率不可信由引擎
+    告警」语义处理，容差统一为 ``utils.limit_status.PRICE_TOLERANCE``。
+    """
+
+    @staticmethod
+    def _simulator(**kwargs) -> PortfolioSimulator:
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=100_000.0,
+            cash_reserve_pct=0.0,
+            max_position_count=10,
+            **kwargs,
+        )
+        return PortfolioSimulator(config, TransactionCostModel(TransactionCostConfig(slippage_bps=0.0)))
+
+    @staticmethod
+    def _quote(ts_code: str = "000001.SZ", price: float = 10.0, **limit_values) -> pl.DataFrame:
+        quote = pl.DataFrame(
+            {
+                "ts_code": [ts_code],
+                "trade_date": [date(2024, 1, 8)],
+                "raw_open": [price],
+                "raw_close": [price],
+                "qfq_open": [price],
+                "qfq_close": [price],
+                "qfq_ratio": [1.0],
+                "is_tradable": [True],
+                "avg_daily_volume": [5_000_000.0],
+            }
+        )
+        if limit_values:
+            quote = quote.with_columns(
+                [pl.lit(value, dtype=pl.Float64).alias(name) for name, value in limit_values.items()]
+            )
+        return quote
+
+    @staticmethod
+    def _add_pos(sim: PortfolioSimulator, ts_code: str, volume: int, price: float) -> None:
+        sim.positions[ts_code] = {
+            "volume": volume,
+            "cost_basis": float(volume * price),
+            "entry_date": date(2024, 1, 1),
+            "entry_price": price,
+            "qfq_entry_price": price,
+        }
+
+    def _buy(self, quote: pl.DataFrame) -> PortfolioSimulator:
+        sim = self._simulator()
+        sim.cash = 100_000.0
+        sim._buy_to_target(date(2024, 1, 8), {"000001.SZ": 10_000.0}, {"000001.SZ": quote}, budget=10_000.0)
+        return sim
+
+    def _sell(self, quote: pl.DataFrame) -> PortfolioSimulator:
+        sim = self._simulator()
+        self._add_pos(sim, "000001.SZ", 1000, 10.0)
+        sim._sell_position(date(2024, 1, 8), "000001.SZ", sim.positions["000001.SZ"], quote)
+        return sim
+
+    @pytest.mark.parametrize("bad_limit", [float("nan"), float("inf"), float("-inf")])
+    def test_non_finite_up_limit_is_unknown_and_does_not_block_buy(self, bad_limit) -> None:
+        """非有限涨停价属「未知」：不得静默按 NaN 比较放行，但也不得中断回测。"""
+        sim = self._buy(self._quote(limit_up_price=bad_limit))
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert len(buys) == 1
+        assert all(r["reason"] != "up_limit" for r in sim.skipped_list)
+
+    @pytest.mark.parametrize("bad_limit", [0.0, -1.0, -0.01])
+    def test_non_positive_up_limit_placeholder_does_not_block_buy(self, bad_limit) -> None:
+        """占位/负值涨停价不是真实限价，不得把正常买单误判为涨停。"""
+        sim = self._buy(self._quote(limit_up_price=bad_limit))
+
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert len(buys) == 1
+        assert all(r["reason"] != "up_limit" for r in sim.skipped_list)
+
+    def test_unparseable_up_limit_does_not_abort_buy(self) -> None:
+        """非数值涨停价不得抛异常中断整轮调仓（未知 → 放行）。"""
+        quote = self._quote().with_columns(pl.lit("abc").alias("limit_up_price"))
+        sim = self._buy(quote)
+
+        assert len([t for t in sim.trades_list if t["action"] == "buy"]) == 1
+
+    def test_up_limit_within_half_cent_blocks_buy(self) -> None:
+        """开票价距涨停价 0.004 元（半分以内）→ 判涨停，旧 1e-6 容差会漏判。"""
+        sim = self._buy(self._quote(price=10.0, limit_up_price=10.004))
+
+        assert [t for t in sim.trades_list if t["action"] == "buy"] == []
+        assert any(r["reason"] == "up_limit" for r in sim.skipped_list)
+
+    def test_up_limit_beyond_half_cent_does_not_block_buy(self) -> None:
+        """开票价距涨停价 0.006 元（超出半分）→ 未封板，正常成交。"""
+        sim = self._buy(self._quote(price=10.0, limit_up_price=10.006))
+
+        assert len([t for t in sim.trades_list if t["action"] == "buy"]) == 1
+        assert all(r["reason"] != "up_limit" for r in sim.skipped_list)
+
+    @pytest.mark.parametrize("bad_limit", [float("nan"), float("inf"), 0.0, -1.0])
+    def test_non_finite_or_non_positive_down_limit_does_not_block_sell(self, bad_limit) -> None:
+        """非有限/占位跌停价属「未知」：不得按 NaN 比较放行成交，也不得误杀正常卖出。"""
+        sim = self._sell(self._quote(price=10.0, limit_down_price=bad_limit))
+
+        assert len([t for t in sim.trades_list if t["action"] == "sell"]) == 1
+        assert all(r["reason"] != "down_limit" for r in sim.skipped_list)
+
+    def test_unparseable_down_limit_does_not_abort_sell(self) -> None:
+        quote = self._quote(price=10.0).with_columns(pl.lit("abc").alias("limit_down_price"))
+        sim = self._sell(quote)
+
+        assert len([t for t in sim.trades_list if t["action"] == "sell"]) == 1
+
+    def test_down_limit_within_half_cent_blocks_sell(self) -> None:
+        """卖出价距跌停价 0.004 元（半分以内）→ 判跌停，跳过卖出。"""
+        sim = self._sell(self._quote(price=10.0, limit_down_price=10.004))
+
+        assert [t for t in sim.trades_list if t["action"] == "sell"] == []
+        assert any(r["reason"] == "down_limit" for r in sim.skipped_list)
+        assert "000001.SZ" in sim.positions
+
+    def test_reallocate_up_limit_blocks_and_malformed_does_not_abort(self) -> None:
+        """补分配路径同样走单边判定：封板跳过，畸形限价不中断补分配。"""
+        sim = self._simulator()
+        sim.cash = 100_000.0
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            {"000002.SZ": 50_000.0, "000003.SZ": 50_000.0},
+            {
+                "000002.SZ": self._quote("000002.SZ", price=10.0, limit_up_price=10.004),
+                "000003.SZ": self._quote("000003.SZ", price=10.0).with_columns(pl.lit("abc").alias("limit_up_price")),
+            },
+            ["000002.SZ", "000003.SZ"],
+            50_000.0,
+            {"000002.SZ": 0.0, "000003.SZ": 0.0},
+            spendable_remaining=100_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+        )
+
+        bought = {t["ts_code"] for t in sim.trades_list if t["action"] == "buy"}
+        assert bought == {"000003.SZ"}
+
+    def test_unexpected_conversion_error_is_treated_as_unknown(self, monkeypatch) -> None:
+        """判定 helper 抛 TypeError/ValueError 时按「未知」放行，不得中断整轮回测。"""
+        from strategies.backtest import portfolio as portfolio_module
+
+        def _boom(price, limit_price):
+            raise TypeError("boom")
+
+        monkeypatch.setitem(vars(portfolio_module)["_LIMIT_SIDE_CHECKS"], "limit_up_price", _boom)
+        sim = self._buy(self._quote(price=10.0, limit_up_price=10.0))
+
+        assert len([t for t in sim.trades_list if t["action"] == "buy"]) == 1
+        assert all(r["reason"] != "up_limit" for r in sim.skipped_list)
 
 
 class TestReallocateUnfilledNoOverdraft:

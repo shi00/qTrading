@@ -6,7 +6,7 @@ import asyncio
 import datetime
 import logging
 import math
-from typing import Any
+from typing import Any, Final
 
 import pandas as pd
 import sqlalchemy as sa
@@ -28,6 +28,71 @@ def _sanitize_non_finite(value: Any) -> Any:
     if isinstance(value, float) and not math.isfinite(value):
         return None
     return value
+
+
+# 005-D05-11: backtest_results 指标列的 Numeric(precision, scale) 量程上限。
+# 整数位 = precision - scale，写入绝对值达到上限的实际值会被 PostgreSQL 拒绝
+# （NumericValueOutOfRangeError），使整条 UPSERT 失败、整次回测结果落库丢失。
+_NUMERIC_12_6_METRIC_KEYS: Final[tuple[str, ...]] = (
+    "total_return",
+    "annualized_return",
+    "sharpe_ratio",
+    "max_drawdown",
+    "calmar_ratio",
+    "ic_mean",
+    "ic_ir",
+    "profit_factor",
+    "volatility",
+    "information_ratio",
+    "tracking_error",
+)
+# 键 → (落库小数位, 独占上限)。按落库精度四舍五入后判定，与 PostgreSQL 写入时的
+# 舍入行为一致（decimal 精确平局在 float 上不可达，故 round 与 half-up 不冲突）。
+_METRIC_RANGE_LIMITS: Final[dict[str, tuple[int, float]]] = {
+    **dict.fromkeys(_NUMERIC_12_6_METRIC_KEYS, (6, 1_000_000.0)),
+    # win_rate 为 Numeric(8, 4)：整数位 4 → 上限 1e4。
+    "win_rate": (4, 10_000.0),
+}
+
+
+def _guard_numeric_metric_range(metrics: dict[str, Any]) -> tuple[dict[str, Any], dict[str, float]]:
+    """005-D05-11: 把超出落库列量程的指标置 None，并回报其原值。
+
+    非有限值已由 ``_sanitize_non_finite`` 归一为 None；此处只处理「有限但超出
+    Numeric(precision, scale) 量程」的取值（如 profit_factor / calmar_ratio / ic_ir
+    因分母趋零放大到 1e6 以上）。返回 ``(清洗后的指标, {键名: 原值})``，原值由调用方
+    随 quality_json 落库——溢出是「该指标不可用」的已知信号，只留 None 会让历史记录
+    看起来「从未算出该指标」（R21）。
+    """
+    guarded: dict[str, Any] = {}
+    overflow: dict[str, float] = {}
+    for key, value in metrics.items():
+        limit = _METRIC_RANGE_LIMITS.get(key)
+        if limit is not None and isinstance(value, (int, float)) and not isinstance(value, bool):
+            scale, upper_bound = limit
+            if abs(round(float(value), scale)) >= upper_bound:
+                overflow[key] = float(value)
+                guarded[key] = None
+                continue
+        guarded[key] = value
+    return guarded, overflow
+
+
+def _attach_overflow_metrics(quality: Any, overflow: dict[str, float]) -> Any:
+    """005-D05-11: 把溢出指标原值并入 quality_json（副本语义，不修改调用方对象）。"""
+    if not overflow:
+        return quality
+    if isinstance(quality, dict):
+        merged = dict(quality)
+        existing = merged.get("overflow_metrics")
+        merged["overflow_metrics"] = {**existing, **overflow} if isinstance(existing, dict) else dict(overflow)
+        return merged
+    # quality_json 非 dict（存量脏数据 / 历史调用方直写）：重建为 dict 承载溢出信号，
+    # 原载荷另存为 unparsed_quality_json，避免为记录溢出而丢弃既有数据（R21）。
+    rebuilt: dict[str, Any] = {"overflow_metrics": dict(overflow)}
+    if quality is not None:
+        rebuilt["unparsed_quality_json"] = quality
+    return rebuilt
 
 
 def _serialize_jsonb_value(value: Any) -> Any:
@@ -53,9 +118,18 @@ def _quality_has_warnings(quality: Any) -> bool:
     JSONB 列在边界上不保证为 dict：存量脏数据可能是 list/str/bool，空值或
     NaN 经 pandas 读回也可能出现非 dict 形态。非 dict 一律视为「无告警信号可读」，
     不得对其调用 ``.get()``（D05-10）。
+
+    005-D05-11: 优先采信策略层落库的 ``has_credibility_warnings``——它按 category
+    （data_quality / termination 或存在失败交易日）判定，与详情页 ``_assess_credibility``
+    口径一致；此前「data_warnings 是否为空」会把纯 performance_path 慢路径提示也算成
+    带警告，造成列表页与详情页对同一记录给出相反结论。存量记录无该键（或值非布尔）
+    时回落到旧判定，保持向后兼容。
     """
     if not isinstance(quality, dict):
         return False
+    credibility = quality.get("has_credibility_warnings")
+    if isinstance(credibility, bool):
+        return credibility
     return bool(quality.get("data_warnings") or quality.get("failed_signal_dates"))
 
 
@@ -93,13 +167,16 @@ class BacktestDAO(BaseDao):
         config = result.get("config")
         # D4-01: 所有数值指标列统一清洗非有限浮点（原实现仅 profit_factor），
         # NaN/±inf 归一为 None（缺失，R21），避免整批 UPSERT 因 Finite 列写入失败。
-        metrics = {key: _sanitize_non_finite(value) for key, value in result.get("metrics", {}).items()}
+        # 005-D05-11: 再按列量程守卫「有限但溢出」的取值（见 _guard_numeric_metric_range）。
+        metrics, overflow_metrics = _guard_numeric_metric_range(
+            {key: _sanitize_non_finite(value) for key, value in result.get("metrics", {}).items()}
+        )
 
         # BT-03: 完整配置与可信度元数据快照，JSONB 列。含 date/datetime 对象，
         # 经 _serialize_jsonb_value 递归转 ISO 字符串并清洗非有限浮点后再写入 df。
         params_snapshot = _serialize_jsonb_value(result.get("params_snapshot"))
         config_json = _serialize_jsonb_value(result.get("config_json"))
-        quality_json = _serialize_jsonb_value(result.get("quality_json"))
+        quality_json = _serialize_jsonb_value(_attach_overflow_metrics(result.get("quality_json"), overflow_metrics))
 
         profit_factor = metrics.get("profit_factor")
         if profit_factor is not None and not isinstance(profit_factor, (int, float)):
