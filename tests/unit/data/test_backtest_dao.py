@@ -9,7 +9,7 @@ import pandas as pd
 import polars as pl
 import pytest
 
-from data.persistence.daos.backtest_dao import BacktestDAO, _serialize_jsonb_value
+from data.persistence.daos.backtest_dao import BacktestDAO, _quality_has_warnings, _serialize_jsonb_value
 from data.persistence.daos.base_dao import EngineDisposedError
 from strategies.backtest.config import BacktestConfig, BacktestResult
 
@@ -936,3 +936,263 @@ class TestFailedSignalDatePersistence:
         )
         results = await dao.list_results()
         assert results[0]["has_warnings"] is True
+
+
+def _list_df(quality_json: object) -> pd.DataFrame:
+    """构造 list_results 所需的单行结果集（005-D05-11 可信度口径用例共用）。"""
+    return pd.DataFrame(
+        {
+            "run_id": ["run1"],
+            "strategy_name": ["strategy1"],
+            "start_date": [date(2024, 1, 1)],
+            "end_date": [date(2024, 1, 31)],
+            "sharpe_ratio": [1.5],
+            "max_drawdown": [0.05],
+            "executed_at": [datetime(2024, 1, 31)],
+            "quality_json": [quality_json],
+        }
+    )
+
+
+class TestBacktestDAOOverflowMetricGuard:
+    """005-D05-11：有限但超出 Numeric 量程的指标置 None，原值随 quality_json 落库（R21）。
+
+    列量程见 BacktestResultModel：指标列为 Numeric(12, 6)（整数位 6）、win_rate 为
+    Numeric(8, 4)（整数位 4）。超限写入会抛 NumericValueOutOfRangeError 使整条
+    UPSERT 失败，回测结果整体落库丢失。
+    """
+
+    @pytest.mark.asyncio
+    async def test_overflow_metric_nulled_and_original_recorded(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, "profit_factor": 12_345_678.9}
+        result_dict["quality_json"] = {"data_warnings": []}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        record = dao._save_upsert.call_args[0][0].iloc[0]
+        assert pd.isna(record["profit_factor"])
+        # 原值不得静默丢弃：溢出是「该指标不可用」的已知信号，必须可回溯
+        assert record["quality_json"]["overflow_metrics"] == {"profit_factor": 12_345_678.9}
+        assert record["sharpe_ratio"] == 1.5
+
+    @pytest.mark.asyncio
+    async def test_negative_overflow_metric_nulled(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        """量程按绝对值判定：负向超限同样会溢出。"""
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, "calmar_ratio": -9_999_999.5}
+        result_dict["quality_json"] = {"data_warnings": []}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        record = dao._save_upsert.call_args[0][0].iloc[0]
+        assert pd.isna(record["calmar_ratio"])
+        assert record["quality_json"]["overflow_metrics"] == {"calmar_ratio": -9_999_999.5}
+
+    @pytest.mark.asyncio
+    async def test_win_rate_uses_numeric_8_4_limit(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        """win_rate 列为 Numeric(8, 4)：上限 1e4（远低于指标列的 1e6）。"""
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, "win_rate": 12_345.0}
+        result_dict["quality_json"] = {"data_warnings": []}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        record = dao._save_upsert.call_args[0][0].iloc[0]
+        assert pd.isna(record["win_rate"])
+        assert record["quality_json"]["overflow_metrics"] == {"win_rate": 12_345.0}
+
+    @pytest.mark.asyncio
+    async def test_win_rate_within_numeric_8_4_kept(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        """win_rate 量程内的取值原样保留（1.5 虽业务上非法，但不属溢出，不得改写）。"""
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, "win_rate": 1.5}
+        result_dict["quality_json"] = {"data_warnings": []}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        record = dao._save_upsert.call_args[0][0].iloc[0]
+        assert record["win_rate"] == 1.5
+        assert "overflow_metrics" not in record["quality_json"]
+
+    @pytest.mark.asyncio
+    async def test_boundary_value_rounding_up_to_limit_is_nulled(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        """999999.9999996 按落库精度四舍五入后为 1000000.000000 → 仍溢出。"""
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, "ic_ir": 999_999.9999996}
+        result_dict["quality_json"] = {"data_warnings": []}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        record = dao._save_upsert.call_args[0][0].iloc[0]
+        assert pd.isna(record["ic_ir"])
+        assert record["quality_json"]["overflow_metrics"]["ic_ir"] == 999_999.9999996
+
+    @pytest.mark.asyncio
+    async def test_boundary_value_just_below_limit_kept(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        """999999.999999 四舍五入后仍 < 1e6 → 可写，不得误置 None。"""
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, "ic_ir": 999_999.999999}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        record = dao._save_upsert.call_args[0][0].iloc[0]
+        assert record["ic_ir"] == 999_999.999999
+
+    @pytest.mark.asyncio
+    async def test_caller_quality_json_not_mutated(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        """quality_json 为调用方对象，溢出记录必须写入新 dict，不得就地修改。"""
+        caller_quality = {"data_warnings": []}
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["metrics"] = {**backtest_result.metrics, "profit_factor": 5_000_000.0}
+        result_dict["quality_json"] = caller_quality
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        assert caller_quality == {"data_warnings": []}
+        assert dao._save_upsert.call_args[0][0].iloc[0]["quality_json"]["overflow_metrics"] == {
+            "profit_factor": 5_000_000.0
+        }
+
+    @pytest.mark.asyncio
+    async def test_overflow_with_non_dict_quality_payload_preserved(self, dao: BacktestDAO) -> None:
+        """quality_json 非 dict（存量脏数据）时仍不得丢溢出信号，原载荷也须保留。"""
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(
+            {
+                "run_id": "test_out_of_range",
+                "strategy_name": "test_strategy",
+                "config": None,
+                "metrics": {"sharpe_ratio": 3_000_000.0},
+                "duration_ms": 10,
+                "quality_json": "broken",
+            }
+        )
+
+        quality = dao._save_upsert.call_args[0][0].iloc[0]["quality_json"]
+        assert quality["overflow_metrics"] == {"sharpe_ratio": 3_000_000.0}
+        assert quality["unparsed_quality_json"] == "broken"
+
+    @pytest.mark.asyncio
+    async def test_no_overflow_leaves_quality_json_untouched(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        result_dict = _result_to_dict(backtest_result)
+        result_dict["quality_json"] = {"data_warnings": []}
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(result_dict)
+
+        assert dao._save_upsert.call_args[0][0].iloc[0]["quality_json"] == {"data_warnings": []}
+
+
+class TestBacktestDAOQualityWarningsCredibilityKey:
+    """005-D05-11：列表页优先采信策略层 has_credibility_warnings，缺失时回落旧判定。"""
+
+    @pytest.mark.asyncio
+    async def test_performance_path_only_is_not_warning(self, dao: BacktestDAO) -> None:
+        """纯慢路径提示（performance_path）→ 与详情页 ok 口径一致，不算带警告。"""
+        dao._read_db_select = AsyncMock(
+            return_value=_list_df(
+                {
+                    "data_warnings": ["[preload_range_too_wide] 2024-01-01-2024-01-31: 超宽"],
+                    "has_credibility_warnings": False,
+                }
+            )
+        )
+
+        results = await dao.list_results()
+
+        assert results[0]["has_warnings"] is False
+
+    @pytest.mark.asyncio
+    async def test_credibility_key_true_wins_over_empty_warnings(self, dao: BacktestDAO) -> None:
+        """失败交易日等信号可能不在 data_warnings 中，新键为 True 即判带警告。"""
+        dao._read_db_select = AsyncMock(return_value=_list_df({"data_warnings": [], "has_credibility_warnings": True}))
+
+        results = await dao.list_results()
+
+        assert results[0]["has_warnings"] is True
+
+    @pytest.mark.asyncio
+    async def test_legacy_record_without_key_falls_back(self, dao: BacktestDAO) -> None:
+        """存量记录无新键 → 回落 data_warnings/failed_signal_dates 旧判定（向后兼容）。"""
+        dao._read_db_select = AsyncMock(
+            return_value=_list_df({"data_warnings": ["[suspend_data_absent] x"], "failed_signal_dates": []})
+        )
+
+        results = await dao.list_results()
+
+        assert results[0]["has_warnings"] is True
+
+    @pytest.mark.asyncio
+    async def test_non_bool_key_falls_back_to_legacy(self, dao: BacktestDAO) -> None:
+        """新键非布尔（脏数据 1/0/字符串）不得被当作真值采信，回落旧判定。"""
+        dao._read_db_select = AsyncMock(return_value=_list_df({"data_warnings": [], "has_credibility_warnings": 1}))
+
+        results = await dao.list_results()
+
+        assert results[0]["has_warnings"] is False
+
+
+class TestNavCurveBenchmarkRoundTrip:
+    """005-D05-11：基准曲线随 nav_curve_json 落库并可按行回读（R21 BT-03）。"""
+
+    @pytest.mark.asyncio
+    async def test_benchmark_return_persisted_with_nav_curve(
+        self,
+        dao: BacktestDAO,
+        backtest_result: BacktestResult,
+    ) -> None:
+        dao._save_upsert = AsyncMock(return_value=1)
+
+        await dao.save_result(backtest_result.to_persist_dict())
+
+        rows = dao._save_upsert.call_args[0][0].iloc[0]["nav_curve_json"]
+        assert [row["nav"] for row in rows] == [1_000_000.0, 1_010_000.0]
+        assert [row["benchmark_return"] for row in rows] == [0.0, 0.008]
+
+    def test_quality_has_warnings_prefers_credibility_key(self) -> None:
+        """直接断言判定函数：新键优先，非布尔/缺失回落旧判定。"""
+        assert _quality_has_warnings({"data_warnings": ["x"], "has_credibility_warnings": False}) is False
+        assert _quality_has_warnings({"data_warnings": [], "has_credibility_warnings": True}) is True
+        assert _quality_has_warnings({"data_warnings": ["x"]}) is True
+        assert _quality_has_warnings({"has_credibility_warnings": "true"}) is False
