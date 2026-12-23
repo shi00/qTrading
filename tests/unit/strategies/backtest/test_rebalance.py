@@ -2789,3 +2789,98 @@ class TestRebalanceExitPositionNotResold:
         assert len(skips) == 1
         assert skips[0]["reason"] == "down_limit"
         assert "000001.SZ" in sim.positions
+
+
+class TestPartialSellCashGuard:
+    """005-D05-07: 部分减持的现金入账必须与全额卖出同走负现金守卫。
+
+    旧实现 ``_sell_position_to_value`` 部分减持分支直接 ``self.cash += net_amount``，
+    绕过了 ``_apply_sell_proceeds`` 的「现金不得为负」下限：现金接近 0 时微额减持
+    （成交额低于最低佣金 5 元 → ``net_amount < 0``）会把现金击穿为负数，负现金
+    僵尸组合会让 ``total_assets`` 非正，进而使再平衡除零或净值指标符号反转。
+    """
+
+    @staticmethod
+    def _make_simulator() -> PortfolioSimulator:
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+        )
+        return PortfolioSimulator(
+            config,
+            TransactionCostModel(TransactionCostConfig(slippage_bps=0.0)),
+        )
+
+    @staticmethod
+    def _quote(exec_date: date, price: float) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": ["000001.SZ"],
+                "trade_date": [exec_date],
+                "raw_open": [price],
+                "raw_close": [price],
+                "qfq_open": [price],
+                "qfq_close": [price],
+                "is_tradable": [True],
+                "avg_daily_volume": [5_000_000.0],
+            }
+        )
+
+    @staticmethod
+    def _add_pos(sim: PortfolioSimulator, volume: int, price: float) -> None:
+        sim.positions["000001.SZ"] = {
+            "volume": volume,
+            "cost_basis": float(volume) * price,
+            "entry_date": date(2024, 1, 1),
+            "entry_price": price,
+            "qfq_entry_price": price,
+        }
+
+    def test_micro_partial_sell_at_zero_cash_keeps_cash_non_negative(self) -> None:
+        """现金 0 时微额部分减持（净额被最低佣金打负）不得把现金击穿为负。
+
+        场景：持仓 1000 股@0.01（成本 10 元），目标市值 9 元 → 减持 100 股（一手），
+        成交额 1 元 < 最低佣金 5 元 → net_amount ≈ -4.0005。旧实现 cash 变为负数。
+        """
+        sim = self._make_simulator()
+        sim.cash = 0.0
+        self._add_pos(sim, 1000, 0.01)
+
+        sim._sell_position_to_value(date(2024, 1, 2), "000001.SZ", self._quote(date(2024, 1, 2), 0.01), 9.0)
+
+        sells = [t for t in sim.trades_list if t["action"] == "sell"]
+        assert len(sells) == 1
+        assert sells[0]["volume"] == 100
+        assert sells[0]["net_amount"] < 0  # 最低佣金使微额卖出净额为负
+        assert sim.cash == 0.0
+        # 减持后仍持仓，按比例摊销成本
+        assert sim.positions["000001.SZ"]["volume"] == pytest.approx(900.0)
+        assert sim.positions["000001.SZ"]["cost_basis"] == pytest.approx(9.0)
+
+    def test_micro_partial_sell_deducts_cash_when_balance_sufficient(self) -> None:
+        """现金充足时负净额照常扣减，不得被当成击穿而误截断为 0。"""
+        sim = self._make_simulator()
+        sim.cash = 100.0
+        self._add_pos(sim, 1000, 0.01)
+
+        sim._sell_position_to_value(date(2024, 1, 2), "000001.SZ", self._quote(date(2024, 1, 2), 0.01), 9.0)
+
+        net_amount = [t for t in sim.trades_list if t["action"] == "sell"][0]["net_amount"]
+        assert net_amount < 0
+        assert sim.cash == pytest.approx(100.0 + net_amount, abs=1e-9)
+
+    def test_repeated_micro_partial_sells_never_accumulate_negative_cash(self) -> None:
+        """同日连续两次微额减持：每次都在 0 处截断，不累积成更深的负现金。"""
+        sim = self._make_simulator()
+        sim.cash = 0.0
+        self._add_pos(sim, 1000, 0.01)
+        exec_date = date(2024, 1, 2)
+
+        sim._sell_position_to_value(exec_date, "000001.SZ", self._quote(exec_date, 0.01), 9.0)
+        sim._sell_position_to_value(exec_date, "000001.SZ", self._quote(exec_date, 0.01), 8.0)
+
+        sells = [t for t in sim.trades_list if t["action"] == "sell"]
+        assert len(sells) == 2
+        assert all(t["net_amount"] < 0 for t in sells)
+        assert sim.cash == 0.0
+        assert sim.positions["000001.SZ"]["volume"] == pytest.approx(800.0)

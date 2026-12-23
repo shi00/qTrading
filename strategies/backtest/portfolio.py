@@ -730,7 +730,10 @@ class PortfolioSimulator:
 
         pos["volume"] *= 1.0 - sell_fraction
         pos["cost_basis"] -= allocated_cost
-        self.cash += cost.net_amount
+        # 005-D05-07: 与全额卖出（_sell_position / 退市清算）同走负现金守卫。微额减持
+        # 的成交额低于最低佣金 5 元时净额为负，直接记账会把现金击穿为负数，负现金
+        # 僵尸组合会让 total_assets 非正并导致再平衡除零/净值符号反转。
+        self._apply_sell_proceeds(cost.net_amount, exec_date, ts_code)
 
     def _buy_execution_status(self, quote: pl.DataFrame | None) -> tuple[str | None, float, float, float | None]:
         """无状态判定买入候选在执行时是否可成交（D05-02 预筛）。
