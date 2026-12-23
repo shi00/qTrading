@@ -801,6 +801,95 @@ class TestComputeTechnicalStructure:
 
         assert "缩量" in result["volume_trend"]
 
+    def test_volume_expand_25x_hits_expand_branch(self):
+        """D04-02：前 5 日均量 100、近 5 日 250（2.5 倍放量）必须命中放量分支。
+
+        旧口径分母含分子（近 10 日均量），比值恒 < 2，2.5 倍真实放量被算成 1.43 并误报
+        「平稳」；改为非重叠窗口后比值为 2.50。
+        """
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [100.0] * 20 + [250.0] * 5,
+            }
+        )
+
+        result = _compute_technical_structure(df)
+
+        assert "放量" in result["volume_trend"]
+        assert "2.50" in result["volume_trend"]
+
+    def test_volume_ratio_reaches_two(self):
+        """D04-02：比值 2.0（旧公式的数学上界）现可实际达到，不再是死区间。"""
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [100.0] * 20 + [200.0] * 5,
+            }
+        )
+
+        result = _compute_technical_structure(df)
+
+        assert "放量" in result["volume_trend"]
+        assert "2.00" in result["volume_trend"]
+
+    def test_volume_shrink_below_point_seven(self):
+        """D04-02：近 5 日均量 60、前 5 日均量 100（比值 0.60 < 0.7）命中缩量分支。"""
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [100.0] * 20 + [60.0] * 5,
+            }
+        )
+
+        result = _compute_technical_structure(df)
+
+        assert "缩量" in result["volume_trend"]
+        assert "0.60" in result["volume_trend"]
+
+    def test_all_nan_volume_degrades_to_no_data(self):
+        """D04-02：成交量整列缺失 → 无数据占位，不产出 nan/inf 比值。"""
+
+        import numpy as np
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [np.nan] * n,
+            }
+        )
+
+        result = _compute_technical_structure(df)
+
+        assert result["volume_trend"] == I18n.get("ai_vol_no_data")
+
+    def test_zero_prior_average_volume_degrades_to_no_data(self):
+        """D04-02：前 5 日均量为 0（停牌零量）时比值不可得 → 无数据占位，不得伪装成缩量/平稳。"""
+
+        n = 25
+        df = pd.DataFrame(
+            {
+                "trade_date": [f"202406{i:02d}" for i in range(1, n + 1)],
+                "close": [10.0 + i * 0.1 for i in range(n)],
+                "vol": [100.0] * 15 + [0.0] * 5 + [100.0] * 5,
+            }
+        )
+
+        result = _compute_technical_structure(df)
+
+        assert result["volume_trend"] == I18n.get("ai_vol_no_data")
+
     def test_nan_volume_ratio_degrades_to_no_data(self):
         """M17/F7：尾 5 日量能全缺 → 比值 NaN，降级为「无数据」而非「量能平稳」。"""
 
