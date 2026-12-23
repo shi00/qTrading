@@ -2169,3 +2169,108 @@ class TestTableFailureIdentity:
         failures = context.get("_diagnostics", {})["required_failures"]
         assert "screening_data" in failures
         assert "daily retry failed" in failures["screening_data"]
+
+
+class TestIsTradableNullSafety:
+    """005-D05-12：``is_tradable`` 空值/浮点/object 混型不得使过滤崩溃，也不得静默丢票。
+
+    语义：``is_tradable`` 由 screener_dao 以 ``CASE WHEN suspend_d 命中 THEN FALSE
+    ELSE TRUE`` 产出，缺失值只可能来自非标准构造路径（导入/替身/缺列）。该口径下
+    「无值」= 未命中停牌表 = 可交易，与 ``_enrich_suspend_status`` 的
+    ``fill_null(True)`` 同源，故按 True 处理（保留在票池），并计数告警而非静默。
+    """
+
+    @staticmethod
+    def _cache(screening_rows: dict, fundamental_rows: dict) -> MagicMock:
+        cache = MagicMock()
+        cache.screener_dao.get_screening_data = AsyncMock(return_value=pd.DataFrame(screening_rows))
+        cache.screener_dao.get_fundamental_screening_data = AsyncMock(return_value=pd.DataFrame(fundamental_rows))
+        cache.quote_dao.get_northbound = AsyncMock(return_value=pd.DataFrame())
+        cache.market_dao.get_moneyflow_hsgt = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_moneyflow = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_top_list = AsyncMock(return_value=pd.DataFrame())
+        cache.quote_dao.get_block_trade = AsyncMock(return_value=pd.DataFrame())
+        return cache
+
+    @pytest.mark.asyncio
+    async def test_object_none_is_tradable_kept_and_false_filtered(self) -> None:
+        cache = self._cache(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"],
+                "trade_date": ["20240102"] * 3,
+                "close": [10.0, 20.0, 30.0],
+                "is_tradable": [True, None, False],
+            },
+            {"ts_code": ["000001.SZ"], "trade_date": ["20240102"], "roe": [12.0]},
+        )
+        provider = BacktestDataProvider(cache)
+
+        context = await provider.build_context(date(2024, 1, 2))
+
+        sd = context.get("screening_data")
+        assert sd is not None
+        assert set(sd["ts_code"]) == {"000001.SZ", "000002.SZ"}
+        diagnostics = context.get("_diagnostics") or {}
+        assert diagnostics["suspended_filtered"] == 1
+
+    @pytest.mark.asyncio
+    async def test_float_nan_is_tradable_kept(self) -> None:
+        """float dtype（含 NaN）不得因 ``~NaN`` 抛 TypeError。"""
+        cache = self._cache(
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "trade_date": ["20240102"] * 2,
+                "close": [10.0, 20.0],
+                "is_tradable": [1.0, float("nan")],
+            },
+            {"ts_code": ["000001.SZ"], "trade_date": ["20240102"], "roe": [12.0]},
+        )
+        provider = BacktestDataProvider(cache)
+
+        context = await provider.build_context(date(2024, 1, 2))
+
+        sd = context.get("screening_data")
+        assert sd is not None
+        assert len(sd) == 2
+        assert set(sd["ts_code"]) == {"000001.SZ", "000002.SZ"}
+
+    @pytest.mark.asyncio
+    async def test_fundamental_null_is_tradable_kept(self) -> None:
+        cache = self._cache(
+            {"ts_code": ["000001.SZ"], "trade_date": ["20240102"], "close": [10.0], "is_tradable": [True]},
+            {
+                "ts_code": ["000001.SZ", "000002.SZ"],
+                "trade_date": ["20240102"] * 2,
+                "is_tradable": [True, None],
+                "roe": [12.5, 15.3],
+            },
+        )
+        provider = BacktestDataProvider(cache)
+
+        context = await provider.build_context(date(2024, 1, 2))
+
+        fundamental = context.get("fundamental_screening_data")
+        assert fundamental is not None
+        assert len(fundamental) == 2
+        assert set(fundamental["ts_code"]) == {"000001.SZ", "000002.SZ"}
+
+
+class TestRangeQualityUsesInjectedCalendar:
+    """005-D05-12：evaluate_range_quality 复用注入的 trade_calendar，不再自建日历服务。"""
+
+    @pytest.mark.asyncio
+    async def test_injected_calendar_is_used_for_coverage(self) -> None:
+        cache = MagicMock()
+        cache.quote_dao.get_quote_trade_dates = AsyncMock(return_value=[date(2024, 1, 2)])
+        calendar = MagicMock()
+        calendar.get_trade_dates_with_coverage = AsyncMock(
+            return_value=CalendarCoverage(dates=[date(2024, 1, 2), date(2024, 1, 3)], complete=True)
+        )
+        provider = BacktestDataProvider(cache, trade_calendar=calendar)
+
+        await provider.evaluate_range_quality(date(2024, 1, 2), date(2024, 1, 3))
+
+        # 注入日历被实际调用（自建 TradeCalendarService 的路径不会命中该 mock）。
+        calendar.get_trade_dates_with_coverage.assert_awaited_once()
+        gaps = [w for w in provider.range_preload_warnings if w.startswith("[range_quality_gaps]")]
+        assert gaps and "20240103" in gaps[0]

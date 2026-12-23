@@ -1992,7 +1992,8 @@ class TestCashReserveAndSlotGuard:
         buy_targets = {"000002.SZ": 50_000.0}
         spent_by_code = {"000002.SZ": 0.0}
 
-        # 可动用现金仅剩 5,000：一手 5,000 + 费用超限 → 不成交
+        # 可动用现金仅剩 5,000：一手 5,000 + 费用超限 → 按整手缩量到可负担档位成交。
+        # 005-D05-12：含费用支出不得超过可动用现金（修复前按 500 股成交、越过现金上限）。
         sim._reallocate_unfilled_budget(
             date(2024, 1, 8),
             buy_targets,
@@ -2004,8 +2005,15 @@ class TestCashReserveAndSlotGuard:
             available_slots=10,
             slot_blocked=set(),
         )
-        assert sim.trades_list == []
-        assert sim.cash == pytest.approx(100_000.0)
+        first_buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert first_buys
+        assert sum(t["net_amount"] for t in first_buys) <= 5_000.0 + 1e-9
+        assert sim.cash >= 0.0
+        # 后续两个子场景独立校验：清空本子场景的成交/持仓并复原现金与已投入额。
+        sim.trades_list.clear()
+        sim.positions.clear()
+        sim.cash = 100_000.0
+        spent_by_code["000002.SZ"] = 0.0
 
         # 新开仓但剩余槽位为 0 → 不成交
         sim._reallocate_unfilled_budget(
@@ -2060,7 +2068,12 @@ class TestCashReserveAndSlotGuard:
             current_values={"000002.SZ": 0.0},
             max_single_value=30_000.0,
         )
-        assert sim.positions["000002.SZ"]["volume"] == 1000
+        # 005-D05-12：单股上限余量 1 万，含最低佣金的实际支出不得超过它（缩量一手至 900 股），
+        # 修复前按 1000 股成交、净支出 10005 元越过上限余量。
+        buys = [t for t in sim.trades_list if t["action"] == "buy"]
+        assert len(buys) == 1
+        assert buys[0]["net_amount"] <= 10_000.0 + 1e-9
+        assert sim.positions["000002.SZ"]["volume"] <= 1000
         assert sim.positions["000002.SZ"]["volume"] * 10.0 <= 30_000.0 + 1e-6
 
         # 已有持仓 2.5 万 + 已投入 1 万已超硬上限 → 余量 <= 0，不再成交
@@ -2196,3 +2209,133 @@ class TestCashReserveAndSlotGuard:
         # 000003 正常成交；000004 超槽位被跳过；全程不抛异常
         assert {t["ts_code"] for t in sim.trades_list if t["action"] == "buy"} == {"000003.SZ"}
         assert any(r["ts_code"] == "000004.SZ" and r["reason"] == "position_slots_exhausted" for r in sim.skipped_list)
+
+
+class TestReallocateUnfilledNoOverdraft:
+    """005-D05-12：补分配成交前须校验「含费用实际成交额 <= min(释放预算, 单股上限余量, 现金)」。
+
+    修复前按 ``min(headroom, released_budget, remaining_cash) / price`` 定量后直接成交，
+    滑点与最低佣金使 ``net_amount`` 越过预算/单股上限 → 隐性透支（单股上限与预算记账
+    双双被击穿，且补分配无任何可见明细）。
+    """
+
+    @staticmethod
+    def _simulator(cost_config: TransactionCostConfig | None = None) -> PortfolioSimulator:
+        config = BacktestConfig(
+            start_date=date(2024, 1, 1),
+            end_date=date(2024, 1, 31),
+            initial_capital=100_000.0,
+            cash_reserve_pct=0.0,
+            max_position_count=10,
+            reallocate_unfilled=True,
+        )
+        return PortfolioSimulator(
+            config,
+            TransactionCostModel(cost_config or TransactionCostConfig(slippage_bps=0.0)),
+        )
+
+    @staticmethod
+    def _quote(ts_code: str, price: float = 10.0) -> pl.DataFrame:
+        return pl.DataFrame(
+            {
+                "ts_code": [ts_code],
+                "trade_date": [date(2024, 1, 8)],
+                "raw_open": [price],
+                "raw_close": [price],
+                "qfq_open": [price],
+                "qfq_close": [price],
+                "qfq_ratio": [1.0],
+                "is_tradable": [True],
+                "avg_daily_volume": [5_000_000.0],
+            }
+        )
+
+    @staticmethod
+    def _buy_spend(sim: PortfolioSimulator) -> float:
+        return sum(t["net_amount"] for t in sim.trades_list if t["action"] == "buy")
+
+    def test_slippage_overrun_shrinks_instead_of_exceeding_released_budget(self) -> None:
+        """5% 滑点使名义成交额超释放预算 → 按整手缩量成交，不得越过预算。"""
+        sim = self._simulator(TransactionCostConfig(slippage_bps=500.0))
+        sim.cash = 100_000.0
+        released = 10_000.0
+
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            {"000002.SZ": 50_000.0},
+            {"000002.SZ": self._quote("000002.SZ")},
+            ["000002.SZ"],
+            released,
+            {"000002.SZ": 0.0},
+            spendable_remaining=100_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+        )
+
+        assert sim.trades_list, "滑点使含费支出超预算时应缩量成交，而非静默超支"
+        assert self._buy_spend(sim) <= released + 1e-9
+        assert sim.cash >= 0.0
+
+    def test_fees_do_not_pierce_single_stock_headroom(self) -> None:
+        """单股上限余量 1 万：含费用支出不得超过它（最低佣金不得被「白送」出头寸）。"""
+        sim = self._simulator()
+        sim.cash = 100_000.0
+        spent_by_code = {"000002.SZ": 20_000.0}
+        headroom = 30_000.0 - spent_by_code["000002.SZ"]
+
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            {"000002.SZ": 50_000.0},
+            {"000002.SZ": self._quote("000002.SZ")},
+            ["000002.SZ"],
+            30_000.0,
+            spent_by_code,
+            spendable_remaining=50_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+            current_values={"000002.SZ": 0.0},
+            max_single_value=30_000.0,
+        )
+
+        assert sim.trades_list
+        assert self._buy_spend(sim) <= headroom + 1e-9
+
+    def test_released_budget_below_one_lot_buys_nothing(self) -> None:
+        """释放预算不足一手成本 → 不成交且现金不变。"""
+        sim = self._simulator()
+        sim.cash = 100_000.0
+
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            {"000002.SZ": 50_000.0},
+            {"000002.SZ": self._quote("000002.SZ")},
+            ["000002.SZ"],
+            500.0,
+            {"000002.SZ": 0.0},
+            spendable_remaining=100_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+        )
+
+        assert sim.trades_list == []
+        assert sim.cash == pytest.approx(100_000.0)
+
+    def test_min_commission_overrun_on_last_lot_skips_without_negative_cash(self) -> None:
+        """预算恰等于一手名义额：含 5 元最低佣金必然超限 → 缩到 0 手跳过，现金不变。"""
+        sim = self._simulator()
+        sim.cash = 100_000.0
+
+        sim._reallocate_unfilled_budget(
+            date(2024, 1, 8),
+            {"000002.SZ": 50_000.0},
+            {"000002.SZ": self._quote("000002.SZ")},
+            ["000002.SZ"],
+            1_000.0,
+            {"000002.SZ": 0.0},
+            spendable_remaining=100_000.0,
+            available_slots=10,
+            slot_blocked=set(),
+        )
+
+        assert sim.trades_list == []
+        assert sim.cash == pytest.approx(100_000.0)

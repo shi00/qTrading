@@ -43,6 +43,26 @@ logger = logging.getLogger(__name__)
 _REQUIRED_HISTORY_CAPABILITIES = ("cache", "trade_calendar")
 
 
+def _tradable_mask(series: pd.Series) -> tuple[pd.Series, int]:
+    """005-D05-12：把 ``is_tradable`` 归一为无缺失的布尔掩码（bool/object/float/nullable 混型安全）。
+
+    ``is_tradable`` 由 screener_dao 以 ``CASE WHEN suspend_d 命中 THEN FALSE ELSE TRUE``
+    产出，正常路径恒为布尔；非标准构造路径（外部导入 / 测试替身 / 缺 JOIN）可能带入
+    ``None`` / ``NaN`` / object 或 float dtype——直接 ``~column`` 会抛 TypeError，用带 NA
+    的掩码索引会抛 ``ValueError: Cannot mask with non-boolean array containing NA``。
+
+    空值语义：该口径下「无值」等价于「未命中停牌表」→ 可交易，与
+    ``VectorBacktestEngine._enrich_suspend_status`` 的 ``fill_null(True)`` 同源，故按 True
+    处理（保留在票池，不静默丢票），并回传缺失行数供调用方留痕。
+
+    Returns:
+        (布尔掩码, 缺失值行数)
+    """
+    boolean_mask = series.astype("boolean")
+    missing = int(boolean_mask.isna().sum())
+    return boolean_mask.fillna(True).astype(bool), missing
+
+
 class HistoryDataContext:
     """默认回测路径的最小历史数据上下文（替代实盘 DataProcessor 的数据访问面）。
 
@@ -181,6 +201,9 @@ class BacktestDataProvider:
         # 'current_snapshot'）：即历史 ST 状态**未知**、无法按 as-of 判定的标的确实存在，
         # 由 engine 在结果中显式声明「历史 ST 判定为当期近似」（R24）。
         self._saw_st_name_fallback = False
+        # 005-D05-12：is_tradable 缺失值（None/NaN）累计行数。缺失按「未命中停牌表=
+        # 可交易」处理并首次告警留痕，避免「未知」被静默当作可交易或被静默丢票。
+        self._unknown_tradable_rows = 0
 
     @property
     def history_context(self) -> Any:
@@ -449,10 +472,17 @@ class BacktestDataProvider:
         start_str = self._normalize_trade_date(start_date)
         end_str = self._normalize_trade_date(end_date)
 
+        # 005-D05-12：优先复用注入的交易日历（``BacktestDataProvider(trade_calendar=...)``
+        # 或 history_context.trade_calendar），不再无条件自建第二套日历服务——注入方
+        # （测试/调用方/生产 processor）可控，且避免同一次回测存在两条日历通路。
+        calendar = getattr(self._history_context, "trade_calendar", None)
+
         from data.domain_services.trade_calendar_service import TradeCalendarService
 
         try:
-            coverage = await TradeCalendarService(self.cache, None).get_trade_dates_with_coverage(start_date, end_date)
+            if calendar is None:
+                calendar = TradeCalendarService(self.cache, None)
+            coverage = await calendar.get_trade_dates_with_coverage(start_date, end_date)
             expected_dates = {d.strftime("%Y%m%d") for d in coverage.dates}
         except asyncio.CancelledError:
             raise
@@ -628,10 +658,14 @@ class BacktestDataProvider:
             self._saw_st_name_fallback = True
 
         if screening_data is not None and not screening_data.empty and "is_tradable" in screening_data.columns:
-            suspended_count = int((~screening_data["is_tradable"]).sum())
-            screening_data = screening_data[screening_data["is_tradable"]].copy()
+            # 005-D05-12：布尔安全过滤（None/NaN/object/float 混型不再抛 TypeError；
+            # 缺失按「未命中停牌表=可交易」处理并留痕，不静默丢票）。
+            tradable_mask, unknown_tradable = _tradable_mask(screening_data["is_tradable"])
+            suspended_count = int((~tradable_mask).sum())
+            screening_data = screening_data[tradable_mask].copy()
             if suspended_count > 0:
                 diagnostics["suspended_filtered"] = suspended_count
+            self._record_unknown_tradable(unknown_tradable)
         elif screening_data is not None and not screening_data.empty and "is_tradable" not in screening_data.columns:
             logger.warning(
                 "[BacktestDataProvider] is_tradable column missing from screening_data; "
@@ -657,7 +691,10 @@ class BacktestDataProvider:
 
         if fundamental_data is not None and not fundamental_data.empty:
             if "is_tradable" in fundamental_data.columns:
-                fundamental_data = fundamental_data[fundamental_data["is_tradable"]].copy()
+                # 005-D05-12：同 screening_data 的布尔安全过滤，避免空值/浮点 dtype 崩溃。
+                tradable_mask, unknown_tradable = _tradable_mask(fundamental_data["is_tradable"])
+                fundamental_data = fundamental_data[tradable_mask].copy()
+                self._record_unknown_tradable(unknown_tradable)
             context["fundamental_screening_data"] = fundamental_data
             diagnostics["table_status"]["fundamental_screening_data"] = {
                 "ready": not fundamental_data.empty,
@@ -742,6 +779,23 @@ class BacktestDataProvider:
         self._range_preload_warnings.append(
             f"range_preload_failed:{key}: {error}. Daily fetch failed; table unavailable."
         )
+
+    def _record_unknown_tradable(self, missing: int) -> None:
+        """005-D05-12：``is_tradable`` 缺失行留痕（首次命中告警，避免逐日刷屏）。
+
+        缺失值按「未命中停牌表 = 可交易」处理（不据此剔除标的），但必须可见——该列在
+        正常 SQL 口径下恒为布尔，出现缺失说明数据构造路径偏离标准口径，需人工核查。
+        逐日累计总行数，供同一回测区间的事后核对。
+        """
+        if missing <= 0:
+            return
+        if self._unknown_tradable_rows == 0:
+            logger.warning(
+                "[BacktestDataProvider] is_tradable 含 %d 个缺失值（None/NaN），"
+                "已按「未命中停牌表=可交易」处理（不据此剔除标的）；请核查该列数据构造路径。",
+                missing,
+            )
+        self._unknown_tradable_rows += missing
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def _get_screening_data(self, trade_date: str) -> pd.DataFrame | None:

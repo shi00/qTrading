@@ -35,6 +35,15 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+# 005-D05-12：``_simulate_trades`` 的哨兵值——区分「调用方未传停牌键集合（直测/旧调用，
+# 回退实例镜像）」与「显式传入 None（本轮停牌信息不可得）」。
+class _UnsetType:
+    """``_UNSET`` 的哨兵类型（仅用于类型标注，不承载状态）。"""
+
+
+_UNSET = _UnsetType()
+
+
 # A 股相邻交易日最大自然日间隔：历史最长连休（2023/2024 年春节、国庆中秋连休
 # 8 天叠加前后周末）实测 gap 达 11 天（如 2024-02-08 → 2024-02-19）。取 12 天
 # 为容差：端点缩进或相邻间隔不超此窗口视为休市正常形态（请求端点落在周末/
@@ -129,6 +138,8 @@ class VectorBacktestEngine:
         # BT-03 MAJOR-02: 区间内 (ts_code, trade_date) 停牌键集合，由 _enrich_suspend_status
         # 构建并透传给 PortfolioSimulator，供无行情估值时区分「正常停牌」与「本地数据缺口」。
         # None 表示停牌信息不可得（查询失败/无数据），simulator 退化为统一按停牌处理。
+        # 005-D05-12: run() 不再读写该属性（运行态经 run_state 局部字典透传，避免同一引擎
+        # 实例顺序/并发复用时上一轮停牌集合串台）；属性仅保留为直测/旧调用的兼容镜像。
         self._suspended_keys: set[tuple[str, date]] | None = None
         # D4-8：优先复用策略层同一 TradeCalendarService（DB → API → 离线三级降级），
         # 消除回测层直接查 DB 的第二套日历通路；UIR-F11-001：无 data_processor 时
@@ -145,6 +156,11 @@ class VectorBacktestEngine:
     ) -> BacktestResult:
         start_time = time.perf_counter()
         run_id = uuid.uuid4().hex[:16]
+
+        # 005-D05-12: 本次运行的可变运行态（停牌键集合 / 仓位分配统计）只存在于局部
+        # run_state，经参数显式透传给下游方法；不兑现实例属性——同一引擎实例被顺序或
+        # 并发复用时，上一轮的停牌集合与分配统计不会残留到下一轮。
+        run_state: dict[str, object] = {}
 
         errors = self.config.validate()
         if errors:
@@ -202,7 +218,7 @@ class VectorBacktestEngine:
 
         # D4-9: 信号非空时仅加载信号涉及标的；空信号回退全市场（等价旧行为，兼容无信号路径）。
         target_codes = signals["ts_code"].unique().to_list() if not signals.is_empty() else None
-        quotes_df, quote_warnings = await self._load_quotes(trade_dates, target_codes)
+        quotes_df, quote_warnings = await self._load_quotes(trade_dates, target_codes, run_state=run_state)
 
         if progress_callback:
             progress_callback(0.5, Message("backtest_progress_simulating"))
@@ -214,12 +230,16 @@ class VectorBacktestEngine:
             "delist_liquidation_count": 0,
             "delist_loss_amount": 0.0,
         }
+        sim_sizing_stats: dict[str, int] = {}
         trades, positions, skipped_orders, sim_warnings, empty_signal_days = self._simulate_trades(
             signals,
             quotes_df,
             trade_dates,
             stock_meta=stock_meta,
             delist_stats=delist_stats,
+            # 005-D05-12：本次运行的停牌键集合与分配统计经显式参数/out-param 传递。
+            suspended_keys=run_state.get("suspended_keys"),
+            sizing_stats=sim_sizing_stats,
         )
 
         if progress_callback:
@@ -385,7 +405,11 @@ class VectorBacktestEngine:
         has_real_score = real_score_ratio == 1.0
 
         # D4-07 / R21：标注实际生效加权方式，避免配置快照宣称市场加权、实际等权。
-        effective_position_sizing = self._effective_position_sizing()
+        # 005-D05-12：统计优先取本次运行的 out-param；为空时回退实例镜像，兼容以实例属性
+        # 发布统计的测试替身/旧调用（真实 _simulate_trades 恒写入本次运行的字典）。
+        effective_position_sizing = self._effective_position_sizing(
+            sim_sizing_stats or getattr(self, "_last_sizing_stats", None)
+        )
 
         return BacktestResult(
             config=self.config,
@@ -454,7 +478,7 @@ class VectorBacktestEngine:
             status=BacktestStatus.CANCELLED,
         )
 
-    def _effective_position_sizing(self) -> str:
+    def _effective_position_sizing(self, stats: dict | None = None) -> str:
         """D4-07：根据调仓日实际分配统计推导生效加权方式。
 
         - 非市值加权配置：原样返回配置值（配置与实际一致）。
@@ -462,13 +486,15 @@ class VectorBacktestEngine:
         - 市值加权但全部调仓日降级：equal_weight（配置未生效）。
         - 部分调仓日降级：market_cap_weight_partial（混合口径，不得冒充纯市值加权）。
         - 无调仓日（attempts=0）：无实际分配，按配置值返回。
+
+        005-D05-12：统计由调用方显式传入（run 的局部运行态），本方法不再读实例属性，
+        避免上一轮统计影响本轮生效口径。
         """
         requested = self.config.position_sizing
         if requested != "market_cap_weight":
             return requested
-        stats = getattr(self, "_last_sizing_stats", None) or {}
-        attempts = int(stats.get("attempts", 0))
-        degraded = int(stats.get("degraded", 0))
+        attempts = int((stats or {}).get("attempts", 0))
+        degraded = int((stats or {}).get("degraded", 0))
         if attempts == 0 or degraded == 0:
             return requested
         if degraded >= attempts:
@@ -552,6 +578,8 @@ class VectorBacktestEngine:
         self,
         trade_dates: list[date],
         ts_codes: list[str] | None = None,
+        *,
+        run_state: dict[str, object] | None = None,
     ) -> tuple[pl.DataFrame, list[DataWarning]]:
         first_date = trade_dates[0]
         start_str = first_date.strftime("%Y%m%d")
@@ -607,7 +635,14 @@ class VectorBacktestEngine:
             if warmup_warning:
                 data_warnings.append(warmup_warning)
 
-        quotes_df, suspend_warning = await self._enrich_suspend_status(quotes_df, start_str, end_str)
+        # 005-D05-12：只有 run() 传入运行态时才走 run_state 通道；无 run_state 的直测/旧
+        # 调用保持原调用形态（三个位置参数），兼容既有替身方法签名。
+        if run_state is None:
+            quotes_df, suspend_warning = await self._enrich_suspend_status(quotes_df, start_str, end_str)
+        else:
+            quotes_df, suspend_warning = await self._enrich_suspend_status(
+                quotes_df, start_str, end_str, run_state=run_state
+            )
         if suspend_warning:
             data_warnings.append(suspend_warning)
 
@@ -820,6 +855,8 @@ class VectorBacktestEngine:
         quotes_df: pl.DataFrame,
         start_date: str,
         end_date: str,
+        *,
+        run_state: dict[str, object] | None = None,
     ) -> tuple[pl.DataFrame, DataWarning | None]:
         """
         为行情数据增加停牌状态 (is_tradable)。
@@ -835,6 +872,10 @@ class VectorBacktestEngine:
 
         设计说明：
         ========
+        005-D05-12：停牌键集合经 ``run_state``（run() 内的局部字典）回传，不写实例属性，
+        使同一引擎实例顺序/并发复用时不会把上一轮停牌集合带给下一轮；未传 ``run_state``
+        的直测/旧调用仍写 ``self._suspended_keys``（向后兼容镜像）。
+
         本方法与 ScreenerDao.get_screening_data() 中的 is_tradable 来源相同（suspend_d 表），
         但服务于不同的数据流：
 
@@ -861,9 +902,9 @@ class VectorBacktestEngine:
                 # DATA-03：区分「查询失败（enrich 异常已告警）」与「查询成功但区间内无停牌数据」。
                 # 后者多为用户未同步 suspend_d 表，静默乐观降级会让回测在停牌股上成交，结果被美化，
                 # 故必须显式告警（逐区间一次）。
-                # BT-03 MAJOR-02: 无停牌信息 → 置空 _suspended_keys，simulator 无法区分停牌/数据缺口，
+                # BT-03 MAJOR-02: 无停牌信息 → 置空停牌键集合，simulator 无法区分停牌/数据缺口，
                 # 退化为统一按停牌处理（不误报数据缺口）。
-                self._suspended_keys = None
+                self._store_suspended_keys(run_state, None)
                 warning = DataWarning(
                     warning_type="suspend_data_absent",
                     start_date=start_date,
@@ -887,7 +928,7 @@ class VectorBacktestEngine:
             if suspend_df.is_empty():
                 # 原表非空但过滤后为空 ⇒ 区间内确有停牌表记录、只是没有停牌（全为 R），
                 # 不属于数据缺失，不得误报 suspend_data_absent；空集合表示「已知无停牌」。
-                self._suspended_keys = set()
+                self._store_suspended_keys(run_state, set())
                 return quotes_df.with_columns(pl.lit(True).alias("is_tradable")), None
 
             suspend_df = (
@@ -897,7 +938,7 @@ class VectorBacktestEngine:
             )
             # BT-03 MAJOR-02: 构建区间内停牌键集合，供 PortfolioSimulator 在无行情估值时
             # 区分「正常停牌」（命中）与「本地数据缺口」（未命中，首日即告警）。
-            self._suspended_keys = self._build_suspended_keys(suspend_df)
+            self._store_suspended_keys(run_state, self._build_suspended_keys(suspend_df))
 
             quotes_df = quotes_df.join(suspend_df, on=["ts_code", "trade_date"], how="left")
 
@@ -906,8 +947,8 @@ class VectorBacktestEngine:
         except Exception as e:
             sanitized_msg = DataSanitizer.sanitize_error(e)
             logger.warning("[VectorBacktestEngine] Failed to enrich suspend_status: %s", sanitized_msg)
-            # BT-03 MAJOR-02: 停牌信息不可得 → 置空 _suspended_keys，simulator 退化为统一按停牌处理。
-            self._suspended_keys = None
+            # BT-03 MAJOR-02: 停牌信息不可得 → 置空停牌键集合，simulator 退化为统一按停牌处理。
+            self._store_suspended_keys(run_state, None)
             warning = DataWarning(
                 warning_type="suspend_enrich_failed",
                 start_date=start_date,
@@ -918,6 +959,40 @@ class VectorBacktestEngine:
             # 乐观降级：标记为可交易，避免查询失败导致全市场零交易
             # 停牌股票可能在撮合时因无成交价被自然跳过
             return quotes_df.with_columns(pl.lit(True).alias("is_tradable")), warning
+
+    def _store_suspended_keys(
+        self,
+        run_state: dict[str, object] | None,
+        keys: set[tuple[str, date]] | None,
+    ) -> None:
+        """005-D05-12: 停牌键集合的回传通道。
+
+        ``run()`` 传入本次运行独有的 ``run_state``，键集合只存在于该局部字典（不写实例
+        属性），因此同一引擎实例顺序/并发复用时不会把上一轮停牌集合带给下一轮；
+        未传 ``run_state`` 的直测/旧调用仍写 ``self._suspended_keys``，保持向后兼容。
+        """
+        if run_state is None:
+            self._suspended_keys = keys
+        else:
+            run_state["suspended_keys"] = keys
+
+    def _publish_sizing_stats(
+        self,
+        sizing_stats: dict[str, int] | None,
+        *,
+        attempts: int,
+        degraded: int,
+    ) -> None:
+        """005-D05-12: 仓位分配统计的回传通道（语义同 ``_store_suspended_keys``）。
+
+        ``run()`` 传入本次运行的 out-param 字典；未传的直测/旧调用仍写
+        ``self._last_sizing_stats``（旧契约，向后兼容）。
+        """
+        stats = {"attempts": attempts, "degraded": degraded}
+        if sizing_stats is None:
+            self._last_sizing_stats = stats
+        else:
+            sizing_stats.update(stats)
 
     @staticmethod
     def _build_suspended_keys(suspend_df: pl.DataFrame) -> set[tuple[str, date]]:
@@ -1348,13 +1423,23 @@ class VectorBacktestEngine:
         trade_dates: list[date],
         stock_meta: dict[str, dict] | None = None,
         delist_stats: dict[str, float | int] | None = None,
+        *,
+        suspended_keys: set[tuple[str, date]] | _UnsetType | None = _UNSET,
+        sizing_stats: dict[str, int] | None = None,
     ) -> tuple[pl.DataFrame, pl.DataFrame, pl.DataFrame, list[str], int]:
+        """撮合整段回测。
+
+        005-D05-12：停牌键集合与仓位分配统计改为显式参数/out-param——``run()`` 传入
+        本次运行的局部值，不再依赖实例属性，避免同一引擎实例复用时状态串台。
+        未传参的直测/旧调用回退旧契约（读 ``self._suspended_keys`` / 写
+        ``self._last_sizing_stats``），保持向后兼容。
+        """
         if signals.is_empty():
             # D4-02: 与有信号路径的统计口径一致——固定周期下每个调仓执行日都因无信号
             # 计入 empty_signal_days（T0 不是调仓日，绝不计数）；signal 频率无信号即无
             # 调仓日，计数为 0。
             empty_rebalance_days = self._build_rebalance_plan(trade_dates, {}, self.config.rebalance_freq)
-            self._last_sizing_stats = {"attempts": 0, "degraded": 0}
+            self._publish_sizing_stats(sizing_stats, attempts=0, degraded=0)
             return (
                 pl.DataFrame(),
                 pl.DataFrame(),
@@ -1363,13 +1448,15 @@ class VectorBacktestEngine:
                 len(empty_rebalance_days),
             )
 
+        if suspended_keys is _UNSET:
+            suspended_keys = getattr(self, "_suspended_keys", None)
+
         # BT-03 MAJOR-02: 透传区间停牌键，供 simulator 区分停牌/数据缺口。
-        # getattr 兼容 __new__ 构造（未走 __init__ 的测试替身，无该属性）→ None（历史行为）。
         simulator = PortfolioSimulator(
             self.config,
             self.cost_model,
             stock_meta=stock_meta,
-            suspended_keys=getattr(self, "_suspended_keys", None),
+            suspended_keys=suspended_keys,
         )
 
         # PERF-C1: Pre-group by date via partition_by to avoid O(N*M) loop filters.
@@ -1391,10 +1478,11 @@ class VectorBacktestEngine:
             delist_stats["delist_loss_amount"] = simulator.delist_loss_amount
 
         # D4-07 / R21：记录仓位分配实际生效统计，供结果元数据标注真实加权方式。
-        self._last_sizing_stats = {
-            "attempts": simulator.position_sizing_attempts,
-            "degraded": simulator.position_sizing_degraded_attempts,
-        }
+        self._publish_sizing_stats(
+            sizing_stats,
+            attempts=simulator.position_sizing_attempts,
+            degraded=simulator.position_sizing_degraded_attempts,
+        )
 
         return simulator.get_results()
 
