@@ -1433,6 +1433,67 @@ class TestSchedulingServicesAssembly:
         mock_dao.recover_expired_owners.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_bind_registers_news_document_scoring_drain(self, monkeypatch):
+        """D07-08：公告打分排空回调在 app 层注册，回调按单例实例有限窗口排空。"""
+        import app.bootstrap as bootstrap_module
+        from services.news_document_scoring_service import NewsDocumentScoringService
+
+        services = bootstrap_module.assemble_scheduling_services()
+        coordinator = MagicMock()
+        bootstrap_module.bind_scheduling_cleanup(coordinator, services)
+
+        drain_calls = [
+            c
+            for c in coordinator.register_cleanup_callback.call_args_list
+            if c.args[0] == "news document scoring drain"
+        ]
+        assert len(drain_calls) == 1
+        assert drain_calls[0].kwargs == {"critical": False, "timeout_s": 5.0}
+        callback = drain_calls[0].args[1]
+
+        # 单例未创建（从未打开个股详情）时零副作用：不创建实例
+        assert NewsDocumentScoringService._instance is None
+        await callback()
+        assert NewsDocumentScoringService._instance is None
+
+        # 单例已创建时按 2.0s 窗口排空
+        scoring = NewsDocumentScoringService(config_reader=lambda: {"enabled": True})
+        stop_mock = AsyncMock()
+        monkeypatch.setattr(scoring, "stop_async", stop_mock)
+        await callback()
+        stop_mock.assert_awaited_once_with(drain_timeout=2.0)
+
+    @pytest.mark.asyncio
+    async def test_initialize_services_resumes_news_document_scoring_admission(self):
+        """D07-08：新会话启动流程复位公告打分准入（上一会话停机后不得永久锁死）。"""
+        from services.news_document_scoring_service import NewsDocumentScoringService
+
+        mock_cm = MagicMock()
+        mock_cm.init_db = AsyncMock()
+        mock_cm.engine = MagicMock()
+        mock_cm.ai_usage_dao = None
+
+        mock_task_manager = MagicMock()
+        mock_task_manager.init_db = AsyncMock()
+
+        scoring = NewsDocumentScoringService(config_reader=lambda: {"enabled": True})
+        scoring._stopping = True
+
+        with (
+            patch("app.bootstrap.MetaDataManager"),
+            patch("app.bootstrap.TaskManager", return_value=mock_task_manager),
+            patch("app.bootstrap.SchedulerService"),
+            patch("app.bootstrap.NewsSubscriptionService"),
+            patch("app.bootstrap.MarketDataService"),
+            patch("data.cache.cache_manager.CacheManager", return_value=mock_cm),
+            patch("utils.app_env.is_e2e_mode", return_value=True),
+        ):
+            result = await initialize_services(mock_cm)
+
+        assert result["success"] is True
+        assert scoring._stopping is False
+
+    @pytest.mark.asyncio
     async def test_initialize_services_owner_recovery_failure_tolerant(self):
         """D9：owner 恢复失败（如账本不可用）不阻断启动（尽力而为降级）。"""
         import app.bootstrap as bootstrap_module
