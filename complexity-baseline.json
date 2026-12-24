@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "1edbcdbad683ba14a05bdb4b80a5e846d8b82e57",
-  "updated_at": "2026-12-23T04:18:48Z",
+  "baseline_commit": "74a5a566411d150f693bbb12c053f2bce3878961",
+  "updated_at": "2026-12-24T01:46:48Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -255,7 +255,8 @@
     },
     "strategies/backtest/portfolio.py": {
       "C901|PortfolioSimulator._buy_to_target": 28,
-      "C901|PortfolioSimulator._reallocate_unfilled_budget": 18
+      "C901|PortfolioSimulator._reallocate_unfilled_budget": 16,
+      "C901|PortfolioSimulator._rebalance_diff": 17
     },
     "strategies/base_strategy.py": {
       "C901|BaseStrategy.check_dependencies": 16
@@ -419,6 +420,11 @@
     {
       "kind": "shrink",
       "at": "2026-12-23T04:18:48Z"
+    },
+    {
+      "kind": "grow",
+      "at": "2026-12-24T01:46:48Z",
+      "reason": "advisory 阶段记录实测超标函数"
     }
   ]
 }
