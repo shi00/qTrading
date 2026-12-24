@@ -4,6 +4,7 @@
 # 测试行为由测试用例本身验证。
 
 import asyncio
+import math
 import multiprocessing
 import queue
 import threading
@@ -19,6 +20,7 @@ from services.news_sentiment_scorer import (
     _DEFAULT_MAX_LENGTH,
     _DEFAULT_N_CTX,
     _DEFAULT_N_THREADS,
+    _DEFAULT_TIMEOUT_S,
     _EMBEDDING_DIM,
     _LABELS_REQUIRED,
     _NUM_CLASSES,
@@ -468,6 +470,22 @@ class TestScoreChunk:
         assert mgr._worker_ready is False
 
     @pytest.mark.asyncio
+    async def test_row_count_mismatch_terminates_worker_and_returns_none(self):
+        # D07-02：worker 返回行数 < 请求条数 → 协议损坏，终止 worker 整体降级，
+        # 不得把短向量交给下游按位置回填（R21 静默错位）。
+        mgr = _make_mgr(_config(timeout_s=2.0))
+        vec = np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)
+        _install_queues(mgr, [("ok", 0, 0, vec, {})])
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+
+        with patch.object(mgr, "_shutdown_worker") as sw:
+            out = await mgr._score_chunk(["a", "b"], timeout_s=2.0, generation=0)
+        assert out is None
+        sw.assert_called_once_with()
+        assert mgr._worker_ready is False
+
+    @pytest.mark.asyncio
     async def test_timeout_raises_and_quarantines(self):
         # S2 语义：轮询预算耗尽 → TimeoutError（worker quarantined + 异步清理），
         # 调用方（score_for_connection）决定 timeout/partial 降级。
@@ -569,33 +587,45 @@ class TestConsumeResult:
     def test_ok_matching(self):
         vec = np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)
         mgr = _make_mgr()
-        consumed = mgr._consume_result(0, ("ok", 0, 0, vec, {}), generation=0)
+        consumed = mgr._consume_result(0, ("ok", 0, 0, vec, {}), generation=0, expected_rows=1)
         assert consumed is not None and consumed[0] is vec
+
+    def test_ok_row_count_mismatch_raises(self):
+        # D07-02：行数不符 = worker 少返回行，若继续使用会让下游按位置回填错位
+        # （R21），必须按协议损坏抛 _WorkerError（调用方终止 worker 整体降级）。
+        from services.news_sentiment_scorer import _WorkerError
+
+        vec = np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)
+        mgr = _make_mgr()
+        with pytest.raises(_WorkerError, match="row count mismatch"):
+            mgr._consume_result(0, ("ok", 0, 0, vec, {}), generation=0, expected_rows=3)
 
     def test_ok_mismatched_returns_none(self):
         vec = np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)
         mgr = _make_mgr()
-        assert mgr._consume_result(0, ("ok", 7, 0, vec, {}), generation=0) is None
+        assert mgr._consume_result(0, ("ok", 7, 0, vec, {}), generation=0, expected_rows=1) is None
 
     def test_ok_stale_generation_returns_none(self):
         # S2：generation 不匹配 → 丢弃（调用方继续轮询）
         vec = np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)
         mgr = _make_mgr()
-        assert mgr._consume_result(0, ("ok", 0, 3, vec, {}), generation=0) is None
+        assert mgr._consume_result(0, ("ok", 0, 3, vec, {}), generation=0, expected_rows=1) is None
 
     def test_ok_malformed_raises(self):
         mgr = _make_mgr()
         from services.news_sentiment_scorer import _WorkerError
 
         with pytest.raises(_WorkerError, match="Malformed ok"):
-            mgr._consume_result(0, ("ok", 0, 0, np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)), generation=0)
+            mgr._consume_result(
+                0, ("ok", 0, 0, np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)), generation=0, expected_rows=1
+            )
 
     def test_ok_bad_vector_shape_raises(self):
         mgr = _make_mgr()
         from services.news_sentiment_scorer import _WorkerError
 
         with pytest.raises(_WorkerError, match="Malformed vectors"):
-            mgr._consume_result(0, ("ok", 0, 0, np.zeros((1, 3), dtype=np.float32), {}), generation=0)
+            mgr._consume_result(0, ("ok", 0, 0, np.zeros((1, 3), dtype=np.float32), {}), generation=0, expected_rows=1)
 
     def test_ok_bad_meta_raises(self):
         mgr = _make_mgr()
@@ -603,7 +633,10 @@ class TestConsumeResult:
 
         with pytest.raises(_WorkerError, match="Malformed meta"):
             mgr._consume_result(
-                0, ("ok", 0, 0, np.zeros((1, _EMBEDDING_DIM), dtype=np.float32), "not-a-mapping"), generation=0
+                0,
+                ("ok", 0, 0, np.zeros((1, _EMBEDDING_DIM), dtype=np.float32), "not-a-mapping"),
+                generation=0,
+                expected_rows=1,
             )
 
     def test_error_matching_raises(self):
@@ -611,7 +644,7 @@ class TestConsumeResult:
 
         mgr = _make_mgr()
         with pytest.raises(_WorkerError, match="boom"):
-            mgr._consume_result(0, ("error", 0, 0, "boom"), generation=0)
+            mgr._consume_result(0, ("error", 0, 0, "boom"), generation=0, expected_rows=1)
 
     def test_error_invalid_req_raises(self):
         # worker 协议校验失败用 rid=-1 广播 → 视为请求级失败
@@ -619,33 +652,33 @@ class TestConsumeResult:
 
         mgr = _make_mgr()
         with pytest.raises(_WorkerError, match="bad format"):
-            mgr._consume_result(0, ("error", -1, 0, "bad format"), generation=0)
+            mgr._consume_result(0, ("error", -1, 0, "bad format"), generation=0, expected_rows=1)
 
     def test_error_mismatched_returns_none(self):
         mgr = _make_mgr()
-        assert mgr._consume_result(0, ("error", 9, 0, "boom"), generation=0) is None
+        assert mgr._consume_result(0, ("error", 9, 0, "boom"), generation=0, expected_rows=1) is None
 
     def test_error_stale_generation_returns_none(self):
         mgr = _make_mgr()
-        assert mgr._consume_result(0, ("error", 0, 5, "boom"), generation=0) is None
+        assert mgr._consume_result(0, ("error", 0, 5, "boom"), generation=0, expected_rows=1) is None
 
     def test_shutdown_raises(self):
         from services.news_sentiment_scorer import _WorkerError
 
         mgr = _make_mgr()
         with pytest.raises(_WorkerError, match="shut down"):
-            mgr._consume_result(0, ("shutdown", "ok", 0), generation=0)
+            mgr._consume_result(0, ("shutdown", "ok", 0), generation=0, expected_rows=1)
 
     def test_shutdown_stale_generation_returns_none(self):
         mgr = _make_mgr()
-        assert mgr._consume_result(0, ("shutdown", "ok", 9), generation=0) is None
+        assert mgr._consume_result(0, ("shutdown", "ok", 9), generation=0, expected_rows=1) is None
 
     def test_unknown_status_raises(self):
         from services.news_sentiment_scorer import _WorkerError
 
         mgr = _make_mgr()
         with pytest.raises(_WorkerError, match="Unknown result status"):
-            mgr._consume_result(0, ("weird",), generation=0)
+            mgr._consume_result(0, ("weird",), generation=0, expected_rows=1)
 
 
 # --------------------------------------------------------------------------- #
@@ -1127,6 +1160,14 @@ class TestConfig:
         assert _make_mgr(_config(timeout_s=-5.0))._resolve_timeout() == 1.0
         assert _make_mgr(_config(timeout_s=2.5))._resolve_timeout() == 2.5
 
+    def test_resolve_timeout_rejects_non_finite_and_non_numeric(self):
+        # D07-02：NaN 会让轮询 deadline 变 NaN（永不超时且持锁），±inf 同样永不
+        # 超时；非数值串曾使 float() 抛 ValueError 逃出「除取消外不抛异常」契约。
+        for bad in (float("nan"), float("inf"), float("-inf"), "bad", None, True, [1]):
+            assert _make_mgr(_config(timeout_s=bad))._resolve_timeout() == _DEFAULT_TIMEOUT_S, bad
+        # 数字串仍按有效值解析（不误伤配置里以字符串写入的超时）
+        assert _make_mgr(_config(timeout_s="4.5"))._resolve_timeout() == 4.5
+
 
 class TestScoreTextsConcurrency:
     @pytest.mark.asyncio
@@ -1324,6 +1365,56 @@ class TestScoreForConnection:
         assert core_config["max_length"] == 768
         assert len(timeouts) == 1
         assert 11.9 < timeouts[0] <= 12.0
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_non_finite_chunk_timeout_falls_back_to_finite_budget(self):
+        """D07-02：连接快照 timeout 为 NaN/Inf/非数值/≤0 时块预算必须仍是有界
+        有限正数——NaN 会让 _poll_result 的 deadline 变 NaN，轮询永不结束且
+        全程持 _get_lock，服务被锁死。"""
+        for bad in (float("nan"), float("inf"), "bad", 0, -3.0):
+            mgr = _make_mgr()
+            mgr._validate_input_files = lambda paths: True
+            mgr._ensure_ready = AsyncMock(return_value=_head("linear"))
+            timeouts: list[float] = []
+
+            async def fake_chunk(chunk, *, timeout_s, generation, _sink=timeouts):
+                _sink.append(timeout_s)
+                return np.zeros((len(chunk), _EMBEDDING_DIM), dtype=np.float32), {"processed": len(chunk)}
+
+            mgr._score_chunk = fake_chunk
+            conn = _conn(
+                adapter_options={
+                    "head_path": "C:/models/head.npz",
+                    "tokenizer_path": "C:/models/tokenizer.json",
+                    "timeout": bad,
+                }
+            )
+            loop = asyncio.get_running_loop()
+            outcome = await mgr.score_for_connection(["文本"], conn, loop.time() + 30.0, _ctx())
+
+            assert outcome.status == "success", bad
+            assert len(timeouts) == 1, bad
+            assert math.isfinite(timeouts[0]) and timeouts[0] > 29.0, (bad, timeouts)
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_non_finite_deadline_returns_timeout_without_scoring(self):
+        """D07-02：deadline 非有限（NaN/Inf）→ 立即 timeout，不进入持锁轮询。"""
+        for bad_deadline in (float("nan"), float("inf")):
+            mgr = _make_mgr()
+            ensure = AsyncMock(return_value=_head("linear"))
+            mgr._ensure_ready = ensure
+            mgr._score_chunk = AsyncMock(side_effect=AssertionError("must not dispatch"))
+
+            outcome = await mgr.score_for_connection(["文本"], _conn(), bad_deadline, _ctx())
+
+            assert outcome.status == "timeout", bad_deadline
+            assert outcome.results == ()
+            assert outcome.reason == "Deadline is not a finite monotonic timestamp."
+            ensure.assert_not_awaited()
 
     @pytest.mark.asyncio
     @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
