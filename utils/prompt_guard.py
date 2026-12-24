@@ -20,18 +20,44 @@ EXTERNAL_TEXT_MAX_LEN = 2000
 # \u2061-\u2064（FUNCTION APPLICATION / INVISIBLE TIMES / INVISIBLE SEPARATOR /
 # INVISIBLE PLUS）为数学排版专用不可见 Format 字符，NFKC 不剥除（Cf 类别保留），
 # 夹带注入短语（如 "ig\u2061nore"）可同时绕过校验层与中和层，故纳入同一清单。
-_ZERO_WIDTH_RE = re.compile(r"[\u200b\u200c\u200d\ufeff\u00ad\u2060-\u2064\u180e]")
+# \u200e/\u200f（LRM/RLM）与 \u202a-\u202e / \u2066-\u2069（Bidi 嵌入/覆盖/隔离）
+# 为不改变字形却改变阅读方向的格式字符，可将 ``</market_data>`` 之类结构标签在
+# 视觉上"藏起来"（D06-05），同样纳入本清单统一剥除。
+_ZERO_WIDTH_RE = re.compile(
+    r"[\u200b\u200c\u200d\ufeff\u00ad\u2060-\u2064\u180e\u200e\u200f\u202a-\u202e\u2066-\u2069]"
+)
 
 #: ASCII 控制字符（保留 \t \n \r）：外部文本入投影前剥除，避免不可见控制序列
 #: 破坏结构化标记或日志/导出。
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
-#: 可伪造/闭合 prompt 结构边界的标签（大小写、标签内空白、属性变体均覆盖）。
-#: 仅用于 ``strategy_context`` 这类混有系统指令（含合法 ``<``/``>`` 文案）的容器兜底：
-#: 全量替换尖括号会破坏 ``PE 极高(>60)`` / ``经营现金流/净利润 < 1`` / ``<market_data>``，
-#: 故只中和 ``</strategy_context>`` 与 ``</?system>`` 这类可逃逸边界的标签。
-_DANGEROUS_STRUCTURAL_TAG_RE = re.compile(
-    r"<\s*(/?)\s*(?:strategy_context|system)\b[^<>]*>",
+#: 尖括号及其全角/小型变体 → 单书名号（D06-05）。全角 ``＜``/``＞`` 与小型
+#: ``﹤``/``﹥`` 在部分模型分词/渲染下与 ASCII ``<``/``>`` 等价，仅替换 ASCII
+#: 会让外部公告/新闻里的 ``＜/market_data＞`` 原样穿透中和层。
+#: 禁止改用全文 NFKC 归一化代替本映射：NFKC 会改写正文（如 ``ﬁ``→``fi``、
+#: 全角数字/空格折叠），
+#: 破坏 ``news_risk._validate_quotes`` 依赖原文的连续子串匹配。
+_ANGLE_TO_GUILLEMET = str.maketrans(
+    {
+        "<": "‹",
+        "＜": "‹",
+        "﹤": "‹",
+        ">": "›",
+        "＞": "›",
+        "﹥": "›",
+    }
+)
+
+#: 可伪造/闭合 prompt 结构边界的容器标签（大小写、标签内空白、属性变体、
+#: 全角/小型尖括号变体均覆盖）。仅用于 ``strategy_context`` / 用户自定义指令这类
+#: 混有合法自由文本（含正常 ``<``/``>`` 文案）的容器兜底：全量替换尖括号会破坏
+#: ``PE 极高(>60)`` / ``经营现金流/净利润 < 1``，故只中和**容器名明确**的标签；
+#: 容器清单须与 Prompt 组装处的实际容器（market_data / strategy_rules /
+#: user_custom_instructions / strategy_context / system）保持一致，否则漏一个容器
+#: 就等于留一条"提前闭合 + 冒充系统容器"的逃逸通道（D06-05）。
+_STRUCTURAL_CONTAINER_TAG_RE = re.compile(
+    r"[<＜﹤]\s*([/／]?)\s*(?:strategy_context|strategy_rules|market_data|user_custom_instructions|system)\b"
+    r"[^<>＜＞﹤﹥]*[>＞﹥]",
     re.IGNORECASE,
 )
 
@@ -164,11 +190,15 @@ def sanitize_prompt(prompt: str) -> str:
 def neutralize_external_text(text: str, max_len: int = 2000) -> str:
     """Neutralize untrusted external text before injecting into LLM prompts (SEC-001).
 
-    Defends against prompt injection via three layers:
-    1. Strips zero-width / invisible characters used to obfuscate injection patterns.
-    2. Replaces angle brackets ``<`` / ``>`` with single guillemets ``‹`` / ``›``
-       so XML-style structural tags (e.g. ``</recent_news>``, ``<system>``) lose
-       their tag semantics and cannot close/open prompt structure tags.
+    Defends against prompt injection via five layers:
+    1. Strips ASCII control characters (``\\t``/``\\n``/``\\r`` 保留) and
+       zero-width / invisible / Bidi format characters used to obfuscate
+       injection patterns.
+    2. Replaces angle brackets ``<`` / ``>`` **and their full-width / small
+       variants** ``＜`` / ``＞`` / ``﹤`` / ``﹥`` with single guillemets
+       ``‹`` / ``›`` so XML-style structural tags (e.g. ``</recent_news>``,
+       ``<system>``, ``＜/market_data＞``) lose their tag semantics and cannot
+       close/open prompt structure tags.
     3. Truncates to ``max_len`` to bound prompt size.
     4. PII detection: masks phone numbers, ID cards, and email addresses.
 
@@ -180,8 +210,9 @@ def neutralize_external_text(text: str, max_len: int = 2000) -> str:
         return ""
     if not isinstance(text, str):
         text = str(text)
+    text = _CONTROL_CHARS_RE.sub("", text)
     text = _ZERO_WIDTH_RE.sub("", text)
-    text = text.replace("<", "‹").replace(">", "›")
+    text = text.translate(_ANGLE_TO_GUILLEMET)
     # PII 检测: 手机号/身份证/邮箱
     text = DataSanitizer._sanitize_pii_text(text)
     if len(text) > max_len:
@@ -190,14 +221,15 @@ def neutralize_external_text(text: str, max_len: int = 2000) -> str:
 
 
 def neutralize_structural_tags(text: str) -> str:
-    """容器边界兜底（SEC-001 / D04-04）：剥离零宽/控制字符，仅中和可逃逸结构边界的标签。
+    """容器边界兜底（SEC-001 / D04-04 / D06-05）：剥离控制/零宽/Bidi 字符，中和可逃逸结构边界的容器标签。
 
     与 :func:`neutralize_external_text` 的区别：后者替换**全部**尖括号，适合纯外部字段；
-    本函数面向 ``strategy_context`` 这类混有系统指令的文本，全量替换会破坏合法数学
-    不等号（``PE 极高(>60)``、``经营现金流/净利润 < 1``）与容器引用（``<market_data>``），
-    因此只把 ``</strategy_context>``、``<system>`` / ``</system>`` 等标签的尖括号改为
-    ``‹`` / ``›``，使其不再可被解析为结构标签；先剥零宽字符，避免标签名夹带零宽
-    字符绕过匹配。
+    本函数面向 ``strategy_context`` / 用户自定义指令这类混有合法自由文本的容器，全量替换
+    会破坏合法数学不等号（``PE 极高(>60)``、``经营现金流/净利润 < 1``），因此只把
+    ``</strategy_context>``、``</?system>``、``</?market_data>``、``</?strategy_rules>``、
+    ``</?user_custom_instructions>`` 等**容器名明确**的标签尖括号（含全角 ``＜``/``＞``、
+    小型 ``﹤``/``﹥`` 变体）改为 ``‹`` / ``›``，使其不再可被解析为结构标签；先剥控制
+    字符与零宽/Bidi 字符，避免标签名/边界夹带不可见字符绕过匹配。
     """
     if not text:
         return ""
@@ -205,7 +237,7 @@ def neutralize_structural_tags(text: str) -> str:
         text = str(text)
     text = _CONTROL_CHARS_RE.sub("", text)
     text = _ZERO_WIDTH_RE.sub("", text)
-    return _DANGEROUS_STRUCTURAL_TAG_RE.sub(lambda m: m.group(0).replace("<", "‹").replace(">", "›"), text)
+    return _STRUCTURAL_CONTAINER_TAG_RE.sub(lambda m: m.group(0).translate(_ANGLE_TO_GUILLEMET), text)
 
 
 @dataclass(frozen=True, slots=True)
