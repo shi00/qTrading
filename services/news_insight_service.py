@@ -492,7 +492,7 @@ class NewsInsightService:
         except asyncio.CancelledError:
             raise  # R2：取消须传播
         except Exception as e:
-            log_classified(logger, e, "db", "[NewsInsight] load stock name index failed; names disabled")
+            log_classified(logger, e, "db", "[NewsInsight] load stock name index failed (%s): %s; names disabled")
             return {}
 
     async def _submit_scoring(self, unscored_docs: list[dict], ts_code: str) -> None:
@@ -525,7 +525,9 @@ class NewsInsightService:
         """加载并组织证据（落库取 id → 去重 → 公告优先截取 top-12 → 生成 quoteable_text）。
 
         返回 ``(evidence, coverage)``；``coverage`` 记录各来源成功/失败、获取/采用数与时间范围，
-        并对 telegraph 记录按自然日条数分布（§8.1，暴露时间空洞）。
+        并对 telegraph 记录按自然日条数分布（§8.1，暴露时间空洞）。``status`` 取值：
+        ``ok`` / ``fail``（实时抓取失败）/ ``db_error``（数据库读取失败）/
+        ``persist_error``（抓取成功但落库失败，R21 不得沿用抓取侧 ``ok``）。
         """
         candidates: list[dict] = []
         coverage: dict = {
@@ -558,8 +560,17 @@ class NewsInsightService:
         if fetched_docs:
             try:
                 await self.dao.save_market_news_batch(fetched_docs)
+            except EngineDisposedError:
+                raise  # R5：僵尸引擎错误须传播，不得吞成 persist_error
+            except asyncio.CancelledError:
+                raise  # R2：取消须传播
             except Exception as e:
                 log_classified(logger, e, "db", "[NewsInsight] save fetched docs failed (%s): %s (ts_code=%s)", ts_code)
+                # R21（BT-03）：抓取成功但落库失败 → 对应来源显式降级为 persist_error，
+                # 不得沿用抓取侧 "ok" 把「已知不可信」伪装成「无问题」。
+                for _src in {d.get("source_kind") for d in fetched_docs}:
+                    if isinstance(_src, str) and _src in coverage:
+                        coverage[_src]["status"] = "persist_error"
 
         await self._maybe_cancel(cancel_event)
 
@@ -687,12 +698,14 @@ class NewsInsightService:
         ]
 
         # 6) coverage 采用数 / 时间范围 / telegraph 按日分布
+        #    adopted 按 top-12 计；daily_counts 按去重后（top 截取前）的集合计——
+        #    与 §8.1 覆盖分布口径一致，且不因 top-12 截取而抹掉窗口内的历史条数。
         for src, key in (("announcement", "announcement"), ("news", "news"), ("telegraph", "telegraph")):
             src_docs = [d for d in top if (d.get("source_kind") or "telegraph") == src]
             coverage[key]["adopted"] = len(src_docs)
             _fill_time_range(coverage[key], src_docs)
         daily: dict[str, int] = {}
-        for d in candidates:
+        for d in kept:
             if (d.get("source_kind") or "telegraph") != "telegraph":
                 continue
             if d.get("publish_time"):

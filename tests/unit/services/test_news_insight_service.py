@@ -805,6 +805,46 @@ class TestLoadEvidence:
         assert daily.get("2026-09-12") == 1
         assert "2026-09-11" not in daily
 
+    def test_telegraph_daily_counts_ignores_deduped_duplicates(self, monkeypatch):
+        """D07-12：daily_counts 按去重后的集合计（不得遍历去重前 candidates 虚高计数）。"""
+        dao = _make_dao()
+        monkeypatch.setattr(
+            module.NewsFetcher, "get_stock_news_documents", AsyncMock(return_value={"docs": [], "coverage": {}})
+        )
+        day = datetime.datetime(2026, 9, 10, 9, 0, 0)
+        dao.get_telegraph_news_for_stocks = AsyncMock(
+            return_value=_candidate_df(
+                [
+                    {
+                        "id": 1,
+                        "title": "000001.SZ 一",
+                        "source_kind": "telegraph",
+                        "publish_time": day,
+                        "content_hash": "h1",
+                    },
+                    {
+                        "id": 2,
+                        "title": "000001.SZ 一",
+                        "source_kind": "telegraph",
+                        "publish_time": day,
+                        "content_hash": "h1",
+                    },
+                ]
+            )
+        )
+        monkeypatch.setattr(
+            module,
+            "match_news_to_stock",
+            lambda text, pool, *, name_freq=None: ["000001.SZ"] if "000001" in text else [],
+        )
+        svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
+
+        _evidence, coverage = asyncio.run(svc._load_evidence("000001.SZ", None, day, day, None))
+
+        # 两条同 content_hash 快讯去重后仅 1 条 → 按日计数为 1（修复前为 2）
+        assert coverage["telegraph"]["adopted"] == 1
+        assert coverage["telegraph"]["daily_counts"] == {"2026-09-10": 1}
+
     def test_fetch_failure_still_reads_db(self, monkeypatch):
         dao = _make_dao()
 
@@ -855,6 +895,114 @@ class TestLoadEvidence:
 
         evidence, _ = asyncio.run(svc._load_evidence("000001.SZ", None, pub, pub, None))
         assert len(evidence) == 1
+
+    def test_save_batch_failure_marks_persist_error(self, monkeypatch):
+        """D07-12（R21 BT-03）：抓取成功但落库失败 → 对应来源须显式降级 persist_error。
+
+        修复前落库异常被 `except Exception` 吞掉后 coverage 仍保留抓取侧 "ok"，
+        把「已知不可信（新增材料未入库）」伪装成「正常」（UI 渲染「正常」）。
+        """
+        dao = _make_dao()
+        pub = datetime.datetime(2026, 9, 10)
+
+        async def boom(*a, **k):
+            raise RuntimeError("save")
+
+        monkeypatch.setattr(
+            module.NewsFetcher,
+            "get_stock_news_documents",
+            AsyncMock(
+                return_value={
+                    "docs": [
+                        {"source_kind": "announcement", "title": "a1"},
+                        {"source_kind": "news", "title": "n1"},
+                    ],
+                    "coverage": {"announcement": "ok", "news": "ok"},
+                }
+            ),
+        )
+        dao.save_market_news_batch = AsyncMock(side_effect=boom)
+        monkeypatch.setattr(module, "log_classified", _validating_log_classified)
+        svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
+
+        evidence, coverage = asyncio.run(svc._load_evidence("000001.SZ", None, pub, pub, None))
+
+        assert evidence == []
+        # 落库失败的来源不得保留抓取侧 ok
+        assert coverage["announcement"]["status"] == "persist_error"
+        assert coverage["news"]["status"] == "persist_error"
+        # 未参与落库的来源不受影响（抓取覆盖面与落库面分别记账）
+        assert coverage["telegraph"]["status"] == "ok"
+
+    def test_save_batch_engine_disposed_propagates(self, monkeypatch):
+        """D07-12（R5）：save_market_news_batch 抛 EngineDisposedError 须传播，不得吞成 persist_error。"""
+        dao = _make_dao()
+        pub = datetime.datetime(2026, 9, 10)
+
+        async def boom(*a, **k):
+            raise EngineDisposedError("Engine disposed")
+
+        monkeypatch.setattr(
+            module.NewsFetcher,
+            "get_stock_news_documents",
+            AsyncMock(
+                return_value={
+                    "docs": [{"source_kind": "news", "title": "n1"}],
+                    "coverage": {"news": "ok"},
+                }
+            ),
+        )
+        dao.save_market_news_batch = AsyncMock(side_effect=boom)
+        monkeypatch.setattr(module, "log_classified", _validating_log_classified)
+        svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
+
+        with pytest.raises(EngineDisposedError):  # noqa: weak-assertion R5 僵尸引擎错误须显式传播，异常类型即测试目标
+            asyncio.run(svc._load_evidence("000001.SZ", None, pub, pub, None))
+
+    def test_name_frequency_failure_log_keeps_placeholders(self, monkeypatch):
+        """D07-12：简称索引读取失败日志须带两个 %s。
+
+        `log_classified` 恒自动填充 code + 脱敏异常两个参数；消息缺占位符时 logging
+        内部 TypeError 使该条日志丢失（故障被静默）。此处用占位符校验 spy 断言。
+        """
+        dao = _make_dao()
+        pub = datetime.datetime(2026, 9, 10)
+
+        async def boom(*a, **k):
+            raise RuntimeError("freq-down")
+
+        monkeypatch.setattr(
+            module.NewsFetcher, "get_stock_news_documents", AsyncMock(return_value={"docs": [], "coverage": {}})
+        )
+        dao.get_stock_name_frequency = AsyncMock(side_effect=boom)
+        dao.get_telegraph_news_for_stocks = AsyncMock(
+            return_value=_candidate_df(
+                [{"id": 9, "title": "000001.SZ 快讯", "source_kind": "telegraph", "publish_time": pub}]
+            )
+        )
+        monkeypatch.setattr(
+            module,
+            "match_news_to_stock",
+            lambda text, pool, *, name_freq=None: ["000001.SZ"] if "000001" in text else [],
+        )
+        logged = []
+
+        def spy(*args, **kwargs):
+            _validating_log_classified(*args, **kwargs)
+            logged.append(args)
+
+        monkeypatch.setattr(module, "log_classified", spy)
+        svc = NewsInsightService(market_dao=dao, ai_service=_make_ai())
+
+        _evidence, coverage = asyncio.run(svc._load_evidence("000001.SZ", "平安银行", pub, pub, None))
+
+        assert len(logged) == 1
+        msg = logged[0][3]
+        assert "load stock name index failed" in msg
+        # 两个自动填充占位符必须存在，否则 logging 格式化 TypeError 丢日志
+        assert "(%s): %s" in msg
+        # 索引不可得时简称不参与匹配（宁可漏报不误报），且不失真标记 telegraph 状态
+        assert coverage["telegraph"]["status"] == "ok"
 
     def test_telegraph_db_error_marks_db_error(self, monkeypatch):
         """对抗性检视 Major①：telegraph 快讯 DB 读取失败标记 db_error（非实时抓取 fail）。"""
