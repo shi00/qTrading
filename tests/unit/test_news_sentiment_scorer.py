@@ -35,6 +35,7 @@ from services.news_sentiment_scorer import (
     load_head_npz,
     softmax,
 )
+from utils.thread_pool import TaskType
 
 pytestmark = pytest.mark.unit
 
@@ -362,6 +363,16 @@ class TestScoreTextsGuardClauses:
         mgr._score_chunk = fake_chunk
         assert await mgr.score_texts(["x"] * 64) is None
 
+    @pytest.mark.asyncio
+    async def test_chunk_timeout_degrades_whole_batch(self):
+        # 单块轮询预算耗尽（TimeoutError）→ legacy 入口整体 None，不向上抛
+        mgr = _make_mgr()
+        mgr._ensure_ready = AsyncMock(return_value=_head("linear"))
+        mgr._score_chunk = AsyncMock(side_effect=TimeoutError())
+
+        assert await mgr.score_texts(["x"]) is None
+        assert mgr._score_chunk.await_count == 1
+
 
 class TestScoreTextsBatchSplitting:
     @pytest.mark.asyncio
@@ -442,7 +453,12 @@ class TestScoreChunk:
         vectors, meta = out
         assert vectors is vec
         assert meta == {}
-        req_q.put.assert_called_once_with(("score", 0, ["a", "b"]), timeout=5)
+        # D07-09：put 超时受本次请求剩余预算约束（min(5s 上限, 剩余预算)），
+        # 不再固定 5s；预算 2.0s 时超时须落在 (1.9, 2.0]。
+        put_calls = req_q.put.call_args_list
+        assert len(put_calls) == 1
+        assert put_calls[0].args == (("score", 0, ["a", "b"]),)
+        assert 1.9 < put_calls[0].kwargs["timeout"] <= 2.0
 
     @pytest.mark.asyncio
     async def test_mismatched_req_id_discarded_then_matched(self):
@@ -466,7 +482,8 @@ class TestScoreChunk:
         with patch.object(mgr, "_shutdown_worker") as sw:
             out = await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
         assert out is None
-        sw.assert_called_once_with()
+        # D07-09：故障清理走 force 语义（worker 状态未知，避免持锁优雅停机 ~12s）
+        sw.assert_called_once_with(force=True)
         assert mgr._worker_ready is False
 
     @pytest.mark.asyncio
@@ -482,7 +499,8 @@ class TestScoreChunk:
         with patch.object(mgr, "_shutdown_worker") as sw:
             out = await mgr._score_chunk(["a", "b"], timeout_s=2.0, generation=0)
         assert out is None
-        sw.assert_called_once_with()
+        # D07-09：故障清理走 force 语义（worker 状态未知，避免持锁优雅停机 ~12s）
+        sw.assert_called_once_with(force=True)
         assert mgr._worker_ready is False
 
     @pytest.mark.asyncio
@@ -504,6 +522,68 @@ class TestScoreChunk:
         assert mgr._worker_state == "quarantined"
         assert mgr._worker_ready is True  # ready 标志不清（快路径由 quarantined 失效）
         # 收尾清理任务避免悬挂（同步取消，不 await）
+        mgr._cancel_cleanup_task()
+
+    @pytest.mark.asyncio
+    async def test_put_timeout_follows_chunk_budget(self):
+        # D07-09：put 超时 = min(5s 上限, 本次请求剩余预算)，短预算不得等满 5s
+        mgr = _make_mgr(_config(timeout_s=2.0))
+        vec = np.zeros((1, _EMBEDDING_DIM), dtype=np.float32)
+        req_q, _res_q = _install_queues(mgr, [("ok", 0, 0, vec, {})])
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+
+        out = await mgr._score_chunk(["a"], timeout_s=0.4, generation=0)
+
+        assert out is not None
+        assert out[0] is vec
+        put_timeout = req_q.put.call_args.kwargs["timeout"]
+        assert 0.1 <= put_timeout <= 0.4, f"put 超时未受剩余预算约束: {put_timeout}"
+
+    @pytest.mark.asyncio
+    async def test_missing_queues_returns_none_without_touching_worker_state(self):
+        # 队列未初始化（worker 未启动/已被 shutdown）→ 直接降级，不得标记 busy
+        mgr = _make_mgr(_config(timeout_s=2.0))
+
+        out = await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
+
+        assert out is None
+        assert mgr._worker_state == "stopped"
+        assert mgr._worker_proc is None
+
+    @pytest.mark.asyncio
+    async def test_send_failure_force_shuts_down_and_returns_none(self):
+        # D07-09：发送失败（队列损坏/已关闭）→ force 停机（不在生命周期锁内空等
+        # sentinel + join），ready 标志清零并整体降级
+        mgr = _make_mgr(_config(timeout_s=2.0))
+        req_q, _res_q = _install_queues(mgr, [])
+        req_q.put.side_effect = OSError("broken pipe")
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+        mgr._worker_ready = True
+
+        with patch.object(mgr, "_shutdown_worker") as sw:
+            out = await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
+
+        assert out is None
+        sw.assert_called_once_with(force=True)
+        assert mgr._worker_ready is False
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_poll_quarantines_and_propagates(self):
+        # R2 + M27-06：轮询阶段取消 → 隔离该代 + 原样传播（不 packaging 成其他异常）
+        mgr = _make_mgr(_config(timeout_s=2.0))
+        _install_queues(mgr, [])
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+        mgr._poll_result = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
+
+        assert type(exc_info.value) is asyncio.CancelledError
+        assert mgr._quarantined_generations == {0}
+        assert mgr._worker_state == "quarantined"
         mgr._cancel_cleanup_task()
 
     @pytest.mark.asyncio
@@ -554,7 +634,8 @@ class TestScoreChunk:
         with patch.object(mgr, "_shutdown_worker") as sw:
             out = await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
         assert out is None
-        sw.assert_called_once_with()
+        # D07-09：崩溃路径同样走 force（进程已退出时仅收尾队列，无额外损失）
+        sw.assert_called_once_with(force=True)
 
     @pytest.mark.asyncio
     async def test_crash_with_matching_residual_response_returns_vectors(self):
@@ -744,6 +825,38 @@ class TestEnsureWorkerImpl:
         expected = mgr._stat_of(str(model), str(tok))
         assert mgr._worker_stat == expected
         assert expected != ((0, 0), (0, 0))  # 真实文件 stat 非零（防断言空转）
+
+    def test_start_failure_closes_new_queues_and_keeps_state(self):
+        """D07-09：``proc.start()`` 抛异常时新建的两枚队列必须关闭（否则 feeder
+        线程/句柄泄漏），且队列/进程/签名/指纹全部保持「无 worker」状态。"""
+        mgr = _make_mgr()
+        # multiprocessing.Queue 是工厂函数而非类，spec=_RealQueue 会裁掉 close/join_thread
+        req_q = MagicMock()
+        res_q = MagicMock()
+        with (
+            patch.object(mgr, "_shutdown_worker_locked"),
+            patch("services.news_sentiment_scorer.multiprocessing.Queue") as mock_queue_cls,
+            patch("services.news_sentiment_scorer.multiprocessing.Process") as mock_proc_cls,
+        ):
+            mock_queue_cls.side_effect = [req_q, res_q]
+            mock_proc = MagicMock(spec=_RealProcess)
+            mock_proc.start.side_effect = OSError("spawn failed")
+            mock_proc_cls.return_value = mock_proc
+
+            with pytest.raises(OSError, match="spawn failed"):
+                mgr._ensure_worker_impl("model.gguf", "tokenizer.json", {})
+
+        req_q.close.assert_called_once_with()
+        req_q.join_thread.assert_called_once_with()
+        res_q.close.assert_called_once_with()
+        res_q.join_thread.assert_called_once_with()
+        assert mgr._request_queue is None
+        assert mgr._result_queue is None
+        assert mgr._worker_proc is None
+        assert mgr._core_signature == (0, 0, 0)
+        assert mgr._worker_stat == ((0, 0), (0, 0))
+        # 代号已递增但该代无进程：无孤儿可认领，下次调用走完整 spawn 自愈
+        assert mgr._worker_generation == 1
 
     def test_restarts_when_model_path_changed(self):
         mgr = _make_mgr()
@@ -1529,6 +1642,199 @@ class TestScoreForConnection:
         mgr._cancel_cleanup_task()
 
 
+class TestCancelIsolationScope:
+    """D07-09：取消隔离只覆盖「真正触碰 worker 生命周期」的阶段。
+
+    文件校验 / head 加载阶段的取消不改变 worker 状态，外层若再按「当前代号」
+    隔离会误杀已就绪的空闲 worker（下次调用被迫完整 respawn，长尾抖动）。
+    """
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_cancel_during_head_load_keeps_healthy_worker(self):
+        mgr = _make_mgr()
+        stat = ((2.0, 2), (2.0, 2), (2.0, 2))
+
+        def _validate_input_files(paths):
+            return True
+
+        def _stat_of(*args, **kwargs):
+            return stat
+
+        mgr._validate_input_files = _validate_input_files
+        mgr._stat_of = _stat_of
+        mgr._shutdown_worker = MagicMock()
+        # 健康空闲 worker：已 ready、同模型、仅 head 路径变化（需重载 head）
+        mgr._worker_ready = True
+        mgr._worker_state = "idle"
+        mgr._model_path = "C:/models/finbert.gguf"
+        mgr._source_paths = ("C:/models/finbert.gguf", "C:/models/old_head.npz", "C:/models/tokenizer.json")
+        mgr._paths_stat = stat
+        mgr._head = _head("linear")
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+
+        async def _run_async(task_type, fn, *args, **kwargs):
+            name = getattr(fn, "__name__", "")
+            if name == "_validate_input_files":
+                return True
+            if name == "_validate_and_stat_input_files":
+                return stat
+            if fn is load_head_npz:
+                raise asyncio.CancelledError()  # head 重载期取消
+            raise AssertionError(f"unexpected offload: {name}")
+
+        with patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm:
+            mock_tpm.return_value.run_async = _run_async
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await mgr.score_for_connection(["x"], _conn(), asyncio.get_running_loop().time() + 30.0, _ctx())
+
+        assert type(exc_info.value) is asyncio.CancelledError  # R2 传播纯度
+        assert mgr._quarantined_generations == set(), "head 加载期取消误杀健康 worker"
+        assert mgr._worker_state == "idle"
+        assert mgr._cleanup_task is None
+        mgr._shutdown_worker.assert_not_called()
+
+
+class TestEnsureReadyIoOffload:
+    """D07-09：``_validate_input_files`` 与 ``_stat_of`` 合并为单次 IO 线程池调用，
+    事件循环线程不得执行 ``Path.stat``（R16）。"""
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_validation_and_stat_run_once_in_worker_thread(self):
+        mgr = _make_mgr()
+        stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+        stat_threads: list[str] = []
+        validate_calls: list[int] = []
+
+        def _validate(paths):
+            validate_calls.append(1)
+            return True
+
+        def _stat_of(*args):
+            stat_threads.append(threading.current_thread().name)
+            return stat
+
+        mgr._validate_input_files = _validate
+        mgr._stat_of = _stat_of
+        paths = _hot_paths("model.gguf", "head.npz", "tokenizer.json")
+        # 快路径命中所需状态（同模型/同三文件/同 stat/同签名）
+        mgr._worker_ready = True
+        mgr._worker_state = "idle"
+        mgr._model_path = paths["model_path"]
+        mgr._source_paths = (paths["model_path"], paths["head_path"], paths["tokenizer_path"])
+        mgr._paths_stat = stat
+        mgr._head = _head("linear")
+        mgr._core_signature = (_DEFAULT_N_CTX, _DEFAULT_N_THREADS, _DEFAULT_MAX_LENGTH)
+
+        offloads: list[str] = []
+
+        async def _run_async(task_type, fn, *args, **kwargs):
+            offloads.append(getattr(fn, "__name__", ""))
+            assert task_type is TaskType.IO
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
+        with patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm:
+            mock_tpm.return_value.run_async = _run_async
+            head = await mgr._ensure_ready(paths, core_config=mgr._core_config())
+
+        assert head is mgr._head
+        # 校验 + stat 合并为一次 offload（原先额外一次 offload + 事件循环线程 stat 3 次）
+        assert offloads == ["_validate_and_stat_input_files"]
+        assert validate_calls == [1]
+        assert len(stat_threads) == 1
+        assert stat_threads[0] != threading.current_thread().name, "Path.stat 仍落在事件循环线程"
+
+
+class TestEnsureReadyFailurePaths:
+    """``_ensure_ready`` 失败路径：启动失败 / ready 失败 / head 加载异常均降级 None，
+    且不得发布「已加载」状态（模型路径 / head / 指纹）。"""
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_worker_start_failure_returns_none(self):
+        mgr = _make_mgr()
+        stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+
+        def _validate_input_files(paths):
+            return True
+
+        mgr._validate_input_files = _validate_input_files
+        mgr._stat_of = lambda *args, **kwargs: stat
+        mgr._ensure_worker_impl = MagicMock(return_value=False)
+        paths = _hot_paths("model.gguf", "head.npz", "tokenizer.json")
+
+        with (
+            patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm,
+            patch("services.news_sentiment_scorer.load_head_npz", return_value=_head("linear")),
+        ):
+            mock_tpm.return_value.run_async = _sync_run_async
+            head = await mgr._ensure_ready(paths, core_config=mgr._core_config())
+
+        assert head is None
+        assert mgr._model_path == ""
+        assert mgr._head is None
+        assert mgr._paths_stat == (0, 0)
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_ready_wait_failure_returns_none(self):
+        mgr = _make_mgr()
+        stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+
+        def _validate_input_files(paths):
+            return True
+
+        mgr._validate_input_files = _validate_input_files
+        mgr._stat_of = lambda *args, **kwargs: stat
+        mgr._ensure_worker_impl = MagicMock(return_value=True)
+        mgr._await_worker_ready = AsyncMock(return_value=False)
+        paths = _hot_paths("model.gguf", "head.npz", "tokenizer.json")
+
+        with (
+            patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm,
+            patch("services.news_sentiment_scorer.load_head_npz", return_value=_head("linear")),
+        ):
+            mock_tpm.return_value.run_async = _sync_run_async
+            head = await mgr._ensure_ready(paths, core_config=mgr._core_config())
+
+        assert head is None
+        mgr._await_worker_ready.assert_awaited_once()
+        assert mgr._head is None
+        assert mgr._model_path == ""
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_head_load_exception_degrades_to_none(self):
+        mgr = _make_mgr()
+        stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+
+        def _validate_input_files(paths):
+            return True
+
+        mgr._validate_input_files = _validate_input_files
+        mgr._stat_of = lambda *args, **kwargs: stat
+        paths = _hot_paths("model.gguf", "head.npz", "tokenizer.json")
+
+        with (
+            patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm,
+            patch("services.news_sentiment_scorer.load_head_npz", side_effect=OSError("corrupt npz")),
+        ):
+            mock_tpm.return_value.run_async = _sync_run_async
+            head = await mgr._ensure_ready(paths, core_config=mgr._core_config())
+
+        assert head is None
+        assert mgr._head is None
+        assert mgr._model_path == ""
+
+
 def _make_switch_files(tmp_path):
     """场景②的双连接三文件构造（model GGUF 魔数 + head npz + tokenizer 存在性）。"""
     model_a = tmp_path / "model_a.gguf"
@@ -1947,8 +2253,10 @@ class TestQuarantineLockIsolation:
         mgr._validate_input_files = lambda paths: True
 
         async def _run_async(task_type, fn, *args, **kwargs):
-            if fn is mgr._validate_input_files:
-                return True
+            # D07-09：校验与 stat 合并为单次 offload（_validate_and_stat_input_files）；
+            # 绑定方法每次属性访问都是新对象，按名称比对（不能用 is）。
+            if getattr(fn, "__name__", "") == "_validate_and_stat_input_files":
+                return stat
             if fn is load_head_npz:
                 return head
             attempt = args[3]

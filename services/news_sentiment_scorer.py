@@ -81,6 +81,10 @@ _DEFAULT_N_CTX = 512
 _READY_TIMEOUT_S = 180.0
 _SCORE_CHUNK_TIMEOUT_S = 30.0
 
+# 请求出站 put 的阻塞上限；实际取值 = min(本上限, 本次请求剩余预算)，下限 0.1s
+# （D07-09：固定 5s 会无视调用方预算，短预算请求把时间浪费在等队列缓冲）。
+_QUEUE_PUT_TIMEOUT_S = 5.0
+
 
 class _WorkerError(RuntimeError):
     """请求级 worker 失败（区别于「丢弃不匹配响应」的继续轮询）。"""
@@ -626,6 +630,21 @@ class NewsSentimentScorer:
                 stat.append((0, 0))
         return tuple(stat)
 
+    def _validate_and_stat_input_files(self, paths: dict[str, str]) -> tuple | None:
+        """单次 IO 线程池调用完成「输入文件校验 + 三文件 stat」（R16）。
+
+        并入 ``_validate_input_files`` 与 ``_stat_of``：``Path.stat`` 是同步磁盘 IO，
+        留在事件循环线程会让每次快路径判定最多阻塞三次 stat（D07-09）。两者合并
+        为一次 offload，既不额外增加线程池往返，也保证校验与指纹取自同一时刻。
+
+        Returns:
+            ``(model, head, tokenizer)`` 的 ``(mtime, size)`` 三元组；校验失败返回
+            ``None``（调用方降级，不启动 worker）。
+        """
+        if not self._validate_input_files(paths):
+            return None
+        return self._stat_of(paths["model_path"], paths["head_path"], paths["tokenizer_path"])
+
     # ------------------------------------------------------------------ #
     # 子进程生命周期
     # ------------------------------------------------------------------ #
@@ -816,20 +835,41 @@ class NewsSentimentScorer:
                     generation,
                 )
                 return False
-            self._core_signature = signature
-            # respawn 后立即记录本 generation 的产物指纹；ready 成功前快路径被
-            # _worker_ready=False 拦截，立即写安全（与 _core_signature 同语义）。
-            self._worker_stat = worker_stat
-
-            self._request_queue = multiprocessing.Queue()
-            self._result_queue = multiprocessing.Queue()
-
+            request_queue = multiprocessing.Queue()
+            result_queue = multiprocessing.Queue()
             proc = multiprocessing.Process(
                 target=_scoring_worker,
-                args=(model_path, tokenizer_path, core_config, generation, self._request_queue, self._result_queue),
+                args=(model_path, tokenizer_path, core_config, generation, request_queue, result_queue),
                 daemon=True,
             )
-            proc.start()
+            try:
+                proc.start()
+            except BaseException:
+                # start 失败（含 spawn 期 CancelledError/KeyboardInterrupt）：两枚新建
+                # 队列无人持有，必须在此关闭，否则残留 feeder 线程/句柄即泄漏
+                # （D07-09）。此时 _request_queue/_result_queue/_worker_proc 仍为
+                # shutdown 后的 None，快路径不会据此误判「已就绪」。异常按原样传播。
+                for _queue in (request_queue, result_queue):
+                    try:
+                        _queue.close()
+                        _queue.join_thread()
+                    except Exception as e:
+                        log_classified(
+                            logger,
+                            e,
+                            "general",
+                            "[NewsSentiment] Failed to close orphan queue after spawn failure (%s): %s",
+                            exc_info=True,
+                        )
+                raise
+            # 启动成功后才发布 worker 身份与元数据：start 抛异常时状态保持
+            # 「无 worker」，签名/指纹不得先于进程落地。
+            self._request_queue = request_queue
+            self._result_queue = result_queue
+            self._core_signature = signature
+            # respawn 后记录本 generation 的产物指纹；ready 成功前快路径被
+            # _worker_ready=False 拦截，写入顺序不影响判定。
+            self._worker_stat = worker_stat
             self._worker_proc = proc
             if attempt is not None:
                 with self._quarantine_lock:
@@ -971,14 +1011,13 @@ class NewsSentimentScorer:
             logger.error("[NewsSentiment] llama-cpp-python / tokenizers not installed, scoring unavailable.")
             return None
 
-        # GGUF 魔数 + tokenizer 文件存在性校验（同步 Path 操作 offload 到 IO 线程池，
-        # R16/ASYNC240；N3-6 设置页将沿用同一校验，台账 §9.2 明示复用）。
-        valid = await ThreadPoolManager().run_async(TaskType.IO, self._validate_input_files, paths)
-        if not valid:
-            return None
-
         try:
-            current_stat = self._stat_of(paths["model_path"], paths["head_path"], paths["tokenizer_path"])
+            # GGUF 魔数 + tokenizer 存在性校验与三文件 stat 合并为单次 IO 线程池
+            # 调用（R16/ASYNC240）：``Path.stat`` 不得在事件循环线程执行；N3-6
+            # 设置页沿用同一校验，台账 §9.2 明示复用。
+            current_stat = await ThreadPoolManager().run_async(TaskType.IO, self._validate_and_stat_input_files, paths)
+            if current_stat is None:
+                return None
             source_paths = (paths["model_path"], paths["head_path"], paths["tokenizer_path"])
             signature = (
                 int(core_config.get("n_ctx", _DEFAULT_N_CTX)),
@@ -1131,11 +1170,16 @@ class NewsSentimentScorer:
         with self._quarantine_lock:
             self._worker_state = "busy"
 
-        # put 在队列缓冲满时会阻塞，offload 到执行器避免阻塞事件循环（R16）。
+        # put 在队列缓冲满时会阻塞，offload 到 IO 线程池避免阻塞事件循环（R16）；
+        # 超时受本次请求剩余预算约束（D07-09：固定 5s 会无视短预算请求，把时间
+        # 浪费在等队列缓冲上），下限 0.1s 保证短预算仍有出站机会。
+        put_timeout = min(_QUEUE_PUT_TIMEOUT_S, max(0.1, start_time + timeout_s - loop.time()))
         try:
-            await loop.run_in_executor(
-                None,
-                lambda: request_queue.put(("score", req_id, chunk), timeout=5),
+            await ThreadPoolManager().run_async(
+                TaskType.IO,
+                request_queue.put,
+                ("score", req_id, chunk),
+                timeout=put_timeout,
             )
         except asyncio.CancelledError:
             self._quarantine_worker(generation)
@@ -1150,7 +1194,10 @@ class NewsSentimentScorer:
             )
             with self._quarantine_lock:
                 self._worker_ready = False
-            await ThreadPoolManager().run_async(TaskType.IO, self._shutdown_worker)
+            # 故障清理用 force 语义：worker 可能仍阻塞于 C++ 推理（不读 sentinel），
+            # 优雅路径会在 _worker_lock 内空等 2s sentinel + 5s join（最长 ~12s），
+            # 把后续 ensure/清理一起拖住；force 路径 terminate 1.5s + kill 0.5s 有界。
+            await ThreadPoolManager().run_async(TaskType.IO, self._shutdown_worker, force=True)
             return None
 
         try:
@@ -1171,7 +1218,8 @@ class NewsSentimentScorer:
             logger.error("[NewsSentiment] Scoring request failed (req_id=%s): %s", req_id, e)
             with self._quarantine_lock:
                 self._worker_ready = False
-            await ThreadPoolManager().run_async(TaskType.IO, self._shutdown_worker)
+            # 故障清理用 force 语义（同上：worker 状态未知，sentinel 可能不被消费）。
+            await ThreadPoolManager().run_async(TaskType.IO, self._shutdown_worker, force=True)
             return None
 
         if polled is None:
@@ -1182,7 +1230,8 @@ class NewsSentimentScorer:
             )
             with self._quarantine_lock:
                 self._worker_ready = False
-            await ThreadPoolManager().run_async(TaskType.IO, self._shutdown_worker)
+            # 崩溃路径同样 force：进程若已退出则跳过 wait 直接收尾队列，无额外损失。
+            await ThreadPoolManager().run_async(TaskType.IO, self._shutdown_worker, force=True)
             return None
 
         vectors, meta = polled
@@ -1467,8 +1516,10 @@ class NewsSentimentScorer:
         - 不可用（adapter_kind 不符 / 依赖缺失 / 路径缺失 / 文件校验失败）→
           unavailable；ready 失败 → worker_error；worker 请求级失败 →
           worker_error + 已完成块；
-        - 取消/超时 → worker 隔离 + 异步清理（generation 守卫，见
-          ``_score_chunk``）；``CancelledError`` 传播（R2），不包装。
+        - 取消/超时 → worker 隔离 + 异步清理（generation 守卫）：打分段见
+          ``_score_chunk``，spawn/ready 段由 ``_ensure_ready`` 按实际代号精准隔离，
+          文件校验/head 加载段不隔离（worker 未被触碰）；``CancelledError`` 传播
+          （R2），不包装。
 
         Args:
             texts: 待打分文本列表（text_id = 全局批内下标的十进制字符串）。
@@ -1567,17 +1618,15 @@ class NewsSentimentScorer:
                     reason="Deadline exhausted before scorer ready.",
                     usage=None,
                 )
-            try:
-                head = await self._ensure_ready(
-                    paths,
-                    core_config=core_config,
-                    ready_timeout=min(_READY_TIMEOUT_S, remaining),
-                )
-            except asyncio.CancelledError:
-                # 启动/ready 阶段取消：worker 子进程可能正在加载（状态未知）→
-                # 隔离 + 异步清理（取消隔离覆盖启动/ready/提交/推理全程，R2 传播）。
-                self._quarantine_worker(self._current_generation())
-                raise
+            # 不在此包裹 CancelledError 隔离：``_ensure_ready`` 只在真正改变了 worker
+            # 生命周期的阶段（spawn / ready 等待）收编 generation 并精准隔离（M27-06），
+            # 文件校验与 head 加载阶段的取消不会触碰 worker——外层再按「当前代」隔离
+            # 会误杀已就绪的空闲 worker（D07-09）。取消按原样向上传播（R2）。
+            head = await self._ensure_ready(
+                paths,
+                core_config=core_config,
+                ready_timeout=min(_READY_TIMEOUT_S, remaining),
+            )
             if head is None:
                 if deadline - loop.time() <= 0:
                     return ScoringOutcome(
