@@ -499,7 +499,8 @@ class TestScoreChunk:
         with patch.object(mgr, "_shutdown_worker") as sw:
             out = await mgr._score_chunk(["a", "b"], timeout_s=2.0, generation=0)
         assert out is None
-        sw.assert_called_once_with()
+        # D07-09：故障清理走 force 语义（worker 状态未知，避免持锁优雅停机 ~12s）
+        sw.assert_called_once_with(force=True)
         assert mgr._worker_ready is False
 
     @pytest.mark.asyncio
