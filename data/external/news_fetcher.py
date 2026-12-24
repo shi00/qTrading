@@ -474,6 +474,22 @@ async def _fetch_sina_7x24_fallback(limit: int | None = 20, page: int = 1) -> li
         return []
 
 
+def _cls_has_expected_envelope(payload: object) -> bool:
+    """CLS telegraph 响应是否具备必需 envelope：``data.roll_data`` 必须是 ``list``。
+
+    ``roll_data`` 为空数组属**真实合法空**（此刻无电报）；载荷非 dict、``data`` 缺失 /
+    为 ``null`` / 非 dict、``roll_data`` 缺失或非 list（风控 JSON、schema 漂移、拦截页）
+    返回 ``False``，调用方据此走失败计数路径，**不得清零熔断计数**。语义与
+    ``sina_7x24.has_expected_envelope`` 一致（D03-10）。
+    """
+    if not isinstance(payload, dict):
+        return False
+    payload_data = payload.get("data")
+    if not isinstance(payload_data, dict):
+        return False
+    return isinstance(payload_data.get("roll_data"), list)
+
+
 class NewsFetcher:
     """
     Fetches news data using AKShare (CNINFO) and direct robust Sina/CLS clients.
@@ -735,6 +751,14 @@ class NewsFetcher:
             # B16: httpx async-native，直接 await（无需线程池提交）
             data = await _fetch_cls()
 
+            # D07-03：先做完整包络校验，只有包络合法才算「请求成功」。风控 JSON
+            # （{"data": null} / {"errno": 1001, "data": {}}）若先清零计数再抛错，
+            # 计数会呈 0→1→0→1 振荡，永远达不到 _CLS_FAILURE_THRESHOLD，熔断器失效。
+            # D03-10 同款：包络非法走异常路径递增失败计数并回退新浪 7x24。
+            if not _cls_has_expected_envelope(data):
+                logger.warning("[NewsFetcher] CLS API response missing expected structure")
+                raise ValueError("[NewsFetcher] CLS API response missing expected envelope: data.roll_data")
+
             # 请求成功，闭合熔断器并清空计数（F5-P1: 锁内重置，锁外记日志）
             with _CLS_STATE_LOCK:
                 was_open = _CLS_CONSECUTIVE_FAILURES >= _CLS_FAILURE_THRESHOLD
@@ -743,13 +767,9 @@ class NewsFetcher:
             if was_open:
                 logger.info("[NewsFetcher] CLS circuit breaker CLOSED (recovered).")
 
-            # 3. 健壮解析 JSON（结构缺失 / 空数据 → 回退新浪 7x24，N3-4）
-            if not data or not isinstance(data, dict) or "data" not in data or "roll_data" not in data["data"]:
-                logger.warning("[NewsFetcher] CLS API response missing expected structure")
-                return await _fetch_sina_7x24_fallback(limit)
-
+            # 3. 解析已校验的 JSON（包络合法但为空 → 回退新浪 7x24，N3-4）
             roll_data = data["data"]["roll_data"]
-            if not isinstance(roll_data, list) or not roll_data:
+            if not roll_data:
                 return await _fetch_sina_7x24_fallback(limit)
 
             news_list = []

@@ -2209,6 +2209,122 @@ class TestCLSCircuitBreaker:
             assert res == []
             mock_get.assert_called_once()
 
+    @pytest.mark.asyncio
+    @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("httpx.AsyncClient")
+    async def test_risk_control_null_data_opens_circuit(self, mock_get, mock_tpm, mock_s7_fallback):
+        """D07-03：风控 JSON {"data": null} 属包络非法，连续 3 次必须打开熔断器。
+
+        修复前计数在结构校验前被清零，每轮先 0 后 1，永远达不到阈值 3，熔断器形同失效。
+        """
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"data": None}
+        _wire_http_get(mock_get, mock_response)
+
+        mock_manager = MagicMock()
+        mock_manager.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
+        mock_tpm.return_value = mock_manager
+
+        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
+        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+            for _ in range(3):
+                res = await NewsFetcher.get_latest_global_news()
+                assert res == []
+            assert nf_mod._CLS_CONSECUTIVE_FAILURES == 3
+            assert base_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+
+        # 熔断开启后 30s 内必须快速失败：不再发起 CLS 请求
+        mock_get.return_value.get.reset_mock()
+        with patch("data.external.news_fetcher.get_now", return_value=base_time + datetime.timedelta(seconds=30)):
+            res = await NewsFetcher.get_latest_global_news()
+            assert res == []
+            assert mock_get.return_value.get.call_count == 0
+
+    @pytest.mark.asyncio
+    @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("httpx.AsyncClient")
+    async def test_risk_control_empty_data_dict_opens_circuit(self, mock_get, mock_tpm, mock_s7_fallback):
+        """D07-03：风控 JSON {"errno": 1001, "data": {}} 缺 roll_data，连续 3 次必须打开熔断器。"""
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"errno": 1001, "data": {}}
+        _wire_http_get(mock_get, mock_response)
+
+        mock_manager = MagicMock()
+        mock_manager.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
+        mock_tpm.return_value = mock_manager
+
+        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
+        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+            for _ in range(3):
+                res = await NewsFetcher.get_latest_global_news()
+                assert res == []
+            assert nf_mod._CLS_CONSECUTIVE_FAILURES == 3
+            assert base_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+
+    @pytest.mark.asyncio
+    @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("httpx.AsyncClient")
+    async def test_valid_empty_roll_data_keeps_circuit_closed(self, mock_get, mock_tpm, mock_s7_fallback):
+        """D07-03 反向边界：{"data": {"roll_data": []}} 是真实合法空 feed，不得计入失败。"""
+        mock_response = MagicMock()
+        mock_response.__enter__ = MagicMock(return_value=mock_response)
+        mock_response.__exit__ = MagicMock(return_value=False)
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"data": {"roll_data": []}}
+        _wire_http_get(mock_get, mock_response)
+
+        mock_manager = MagicMock()
+        mock_manager.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
+        mock_tpm.return_value = mock_manager
+
+        for _ in range(3):
+            res = await NewsFetcher.get_latest_global_news()
+            assert res == []
+        assert nf_mod._CLS_CONSECUTIVE_FAILURES == 0
+        assert nf_mod._CLS_CIRCUIT_OPENED_AT == 0.0
+
+
+class TestCLSExpectedEnvelope:
+    """D07-03：CLS 响应包络判定（区分真实合法空 feed 与风控 / schema 漂移）。"""
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            None,
+            [],
+            "<html>risk control</html>",
+            {},
+            {"unexpected": "structure"},
+            {"data": None},
+            {"data": []},
+            {"data": "null"},
+            {"errno": 1001, "data": {}},
+            {"data": {"roll_data": None}},
+            {"data": {"roll_data": {}}},
+        ],
+    )
+    def test_rejects_missing_or_wrong_type_envelope(self, payload):
+        assert nf_mod._cls_has_expected_envelope(payload) is False
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"data": {"roll_data": []}},
+            {"data": {"roll_data": [{"title": "标题", "content": "", "ctime": 1718330400}]}},
+        ],
+    )
+    def test_accepts_list_roll_data(self, payload):
+        assert nf_mod._cls_has_expected_envelope(payload) is True
+
 
 def _s7x24_docs(rows: list[tuple[str, datetime.datetime | None]]) -> list[dict]:
     """构造 sina_7x24.parse_feed_payload 产出的文档（publish_time 为 UTC tz-naive datetime）。"""
