@@ -265,7 +265,7 @@ class _PrepareLockEntry:
     __slots__ = ("lock", "refs")
 
     def __init__(self) -> None:
-        self.lock = asyncio.Lock()
+        self.lock = asyncio.Lock()  # R11_ALLOWED: 条目经 get_loop_local 仅在所属循环内创建/持有，引用计数归零即移除
         self.refs = 0
 
 
