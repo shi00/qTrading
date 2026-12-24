@@ -76,18 +76,24 @@ def _ts_code_exchange(code: str) -> str | None:
 
 
 # 裸 6 位数字的计量语境（UIR-F04-006 明文契约）：该数字是金额/数量而非股票代码。
-# 「股」后接 票/价/权/东 属股票指代（如「600519股票」），不算单位；
+# 「股」后接 票/价/权/东/份/息/本/改/市/民 属股票指代（如「600519股票」「600519股份减持」），
+# 不算数量单位；单字「万/亿」后接汉字属构词而非单位（「600519，万科A」的「万科」、
+# 「亿航」等），故要求非汉字后继，避免把股票简称/公司名吞成单位（D07-06）；
 # 刻意不收「只/头/台/套/辆/个」等与常见字词连读的单字单位（如「600519只在主板上市」）。
 _CN_AMOUNT_UNITS = (
-    "亿元|千万元|百万元|万元|千元|元|亿|万|"
-    "亿股|万股|千股|万手|万吨|手|股(?![票价权东])|份|张|吨|公斤|千克|克|"
+    "亿元|千万元|百万元|万元|千元|元|"
+    r"亿(?![\u4e00-\u9fff])|万(?![\u4e00-\u9fff])|"
+    "亿股|万股|千股|万手|万吨|手|股(?![票价权东份息本改市民])|份|张|吨|公斤|千克|克|"
     "米|公里|平方米|平米|立方米|千瓦时|兆瓦|桶|箱|瓶|袋|件|笔|户|"
     "块钱|美元|港元|港币|欧元|日元|人民币"
 )
 _EN_AMOUNT_UNITS = r"yuan|rmb|cny|usd|hkd|eur|jpy|dollars?|shares?|lots?|tons?|kg|million|billion|thousand"
-# 数字之后：可选小数尾数 + 可选空白/逗号/右括号引号 + 单位
+# 数字之后：可选小数尾数 + 可选空白/逗号/右引号 + 单位。
+# 右括号与成对括注的收尾符（`)）】」』`）**不入**分隔符集：`(600519)亿元回购` 中右括号表示
+# 「代码引用」已收束，其后的单位不属于该数字；否则「(600519)亿元回购」「(600519)股份减持」
+# 「600519，万科A」中的代码会被误判为金额（D07-06）。
 _AMOUNT_TAIL_RE = re.compile(
-    rf"(?:\s*[.．]\d+)?[\s,，)）】」』”’\"']*(?:{_CN_AMOUNT_UNITS}|(?:{_EN_AMOUNT_UNITS})\b)",
+    rf"(?:\s*[.．]\d+)?[\s,，”’\"']*(?:{_CN_AMOUNT_UNITS}|(?:{_EN_AMOUNT_UNITS})\b)",
     re.IGNORECASE,
 )
 # 数字之前紧邻的货币符号/币种（如 ``$600519`` / ``人民币600519``）
@@ -120,7 +126,11 @@ def _bare_code_tokens(text: str) -> set[str]:
         米、公里、平方米、平米、立方米、千瓦时、兆瓦、桶、箱、瓶、袋、件、笔、户、
         share(s)、lot(s)、ton(s)、kg；
       - 前缀货币符号/币种：``$`` / ``¥`` / ``￥`` / ``US$`` / ``HK$`` / 人民币 / 美元 / 港元；
-      - 数字与单位之间允许空白、逗号、右括号/引号，并允许小数尾数（如 ``600519.00 元``）；
+      - 数字与单位之间允许空白、逗号与右引号，并允许小数尾数（如 ``600519.00 元``）；
+        右括号/书名号/角标不收（``(600519)亿元回购`` 中 600519 是被成对括号包裹的代码引用，
+        其后的「亿元」属于外层结构，不再视为该数字的单位）；
+      - 「股」后接 票/价/权/东/份/息/本/改/市/民 属股票指代（``600519股份减持`` 是代码引用），
+        单字「万/亿」后接汉字属构词（``600519，万科A`` 中的「万」不是金额单位）；
       - 数字后直接接小数位（如 ``600519.00``）视为数值，即使后面没有单位；
       - 已被完整代码 token 占用的文本跨度（如 ``000001.SH`` 中的 ``000001``）不降格为裸码，
         避免把异交易所的完整代码误关联到同 6 位其他交易所候选（RS-F01）。
@@ -140,15 +150,56 @@ def _bare_code_tokens(text: str) -> set[str]:
     return tokens
 
 
+# 简称命中后的「延伸构词 / 媒体署名」排除表（D07-06）：紧跟这些词说明该 span 属于更长的
+# 专名——另一法人主体（中国石油**化工** ≠ 中国石油、中国石油**集团** 是母公司）、
+# 行业概念（中国银行**业**协会 ≠ 中国银行，但「业绩/业务」仍属本主体，用负向前瞻放行）
+# 或媒体署名（东方财富**证券研究所** 署名的研报，报道对象另有其人）。命中即放弃该处
+# 名称证据（按「宁漏勿错」，代码证据不受影响）。新增条目须附具体误命中样例。
+_SHORT_NAME_EXTENSION_RE = re.compile(
+    r"化工|石化|集团|控股|股份|业(?![绩务])|证券研究所|研究所|研究院|期货|保险|信托"
+    r"|网|日报|晚报|周刊|财经|传媒|概念|板块|指数"
+)
+
+# 高歧义通用词/媒体简称（stock_basic.name 字面通用到无法区分所指）：强制仅代码匹配。
+# 「机器人」（300024.SZ）是普通名词，「太平洋」（601099.SH）是地理/海域通名，
+# 二者在任意语句中都可能指代非上市公司实体，名称证据一律不采信。
+_SHORT_NAME_CODE_ONLY = frozenset({"机器人", "太平洋"})
+
+
+def _has_clean_occurrence(text: str, name: str) -> bool:
+    """简称是否在文本中存在「未紧跟延伸构词/媒体署名」的出现位置（逐出现位置判定）。
+
+    与 :func:`_bare_code_tokens` 同型：同一简称多处出现时，只要有一处不被延伸构词覆盖即算
+    名称证据（如「中国石油化工集团…中国石油发布公告」）。
+    """
+    start = text.find(name)
+    while start != -1:
+        if _SHORT_NAME_EXTENSION_RE.match(text, start + len(name)) is None:
+            return True
+        start = text.find(name, start + 1)
+    return False
+
+
 def _unique_ts_suffixes(candidates: list[dict]) -> dict[str, str]:
-    """suffix6（纯 6 位）→ ts_code 映射；同一 suffix 重复不影响（同代码即同股）。"""
+    """suffix6（纯 6 位）→ ts_code 映射，**仅保留候选池内唯一的 suffix**。
+
+    A 股同一 6 位号段可在不同交易所对应不同证券（``000001.SZ`` 平安银行 与
+    ``000001.SH`` 上证指数），裸码 ``000001`` 无法判定归属；冲突 suffix 不进映射，
+    裸码因此不作为任何候选的证据（宁漏勿错）。同一 ts_code 重复出现不算冲突。
+    """
     mapping: dict[str, str] = {}
+    conflicting: set[str] = set()
     for c in candidates:
         code = (c.get("ts_code") or "").strip()
         suffix = code.split(".")[0]
-        if suffix:
+        if not suffix:
+            continue
+        existing = mapping.get(suffix)
+        if existing is None:
             mapping[suffix] = code
-    return mapping
+        elif existing.upper() != code.upper():
+            conflicting.add(suffix)
+    return {suffix: code for suffix, code in mapping.items() if suffix not in conflicting}
 
 
 def match_news_to_stock(
@@ -178,9 +229,12 @@ def match_news_to_stock(
          见 :func:`_bare_code_tokens` 文档串）；
       3. 公司**全称**（``full_name`` 字段，>= 4 汉字）直接出现在文本——全称具有强区分度，
          允许无词边界子串匹配；
-      4. **简称**（``name`` 字段，>= 3 汉字）必须在权威索引中唯一才匹配。简称不再因长度
-         >= 4 而被当作全称做无边界子串匹配（D5-05：4 字简称如「中国石油」曾误命中
-         「中国石油化工」类跨主体文本）；重名简称只能靠显式股票代码关联。
+      4. **简称**（``name`` 字段，>= 3 汉字）必须在权威索引中唯一才匹配，且该简称在文本中的
+         出现位置不得被「延伸构词/媒体署名」覆盖（如「中国石油化工」「中国银行业协会」
+         「东方财富证券研究所」，见 :data:`_SHORT_NAME_EXTENSION_RE`）；列入
+         :data:`_SHORT_NAME_CODE_ONLY` 的高歧义通用词（如「机器人」「太平洋」）只能靠代码
+         关联。简称不再因长度 >= 4 而被当作全称做无边界子串匹配（D5-05：4 字简称如
+         「中国石油」曾误命中「中国石油化工」类跨主体文本）；重名简称只能靠显式股票代码关联。
     """
     text = (news_text or "").strip()
     if not text:
@@ -224,10 +278,16 @@ def match_news_to_stock(
             full_name = (c.get("full_name") or "").strip()
             if full_name and _cn_len(full_name) >= _FULL_NAME_MIN_CN and full_name in text:
                 matched_by = "full_name"
-            # 4) 简称：必须全市场唯一，4 字简称不再降级为全称匹配
+            # 4) 简称：必须全市场唯一且出现位置未被延伸构词/媒体署名覆盖
             else:
                 name = (c.get("name") or "").strip()
-                if name and _cn_len(name) >= _SHORT_NAME_MIN_CN and name in text and _name_is_unique(name):
+                if (
+                    name
+                    and _cn_len(name) >= _SHORT_NAME_MIN_CN
+                    and name not in _SHORT_NAME_CODE_ONLY
+                    and _name_is_unique(name)
+                    and _has_clean_occurrence(text, name)
+                ):
                     matched_by = "unique_short_name"
 
         if matched_by and code not in matched_codes:
