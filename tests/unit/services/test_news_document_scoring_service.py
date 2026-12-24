@@ -4,16 +4,20 @@
 保持 NULL 且可重试（冷却）、取消传播（R2）、未启用不派生任务；另含单例双检锁并发
 分支、停机排空/兜底取消、无运行循环与空输入等防御分支、回填结果无 ts_code /
 零命中时跳过通知、监听器异步与取消传播。
+D07-08 增补：EngineDisposedError 显式传播（R5）与终态观测、打分器解析失败冷却、
+停机后 start() 复位提交准入。
 """
 
 from __future__ import annotations
 
 import asyncio
 import datetime
+import logging
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from data.persistence.daos.base_dao import EngineDisposedError
 from services.news_document_scoring_service import (
     NewsDocumentScoringService,
     _document_identity,
@@ -572,3 +576,123 @@ async def test_stop_async_drains_then_cancels_pending_and_resets_state():
     assert svc._inflight == set()
     assert svc._listeners == set()
     assert svc._unavailable_until == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# D07-08：引擎释放传播（R5）、解析失败冷却、停机复位
+# --------------------------------------------------------------------------- #
+@pytest.mark.asyncio
+async def test_engine_disposed_propagates_instead_of_being_swallowed():
+    """R5：回填写库撞已释放引擎必须传播 EngineDisposedError，不得落入通用失败分支。"""
+    dao = MagicMock()
+    dao.update_market_news_sentiment = AsyncMock(side_effect=EngineDisposedError("engine disposed"))
+    svc = _make_service(scorer=_FakeScorer([{"label": "利好", "score": 0.8, "confidence": 0.9}]))
+    svc._inflight.add("h1|t")
+
+    with pytest.raises(EngineDisposedError) as exc_info:
+        await svc._score_and_backfill([("h1|t", _doc(1))], dao)
+    assert "engine disposed" in str(exc_info.value)
+    assert svc._inflight == set()  # 去重键仍在 finally 释放（可重试）
+
+
+@pytest.mark.asyncio
+async def test_background_task_engine_disposed_terminal_state_logged(caplog):
+    """后台任务终态异常被显式观测（不留 asyncio「never retrieved」静默丢失）。"""
+    dao = MagicMock()
+    dao.update_market_news_sentiment = AsyncMock(side_effect=EngineDisposedError("engine disposed"))
+    svc = _make_service(scorer=_FakeScorer([{"label": "利好", "score": 0.8, "confidence": 0.9}]))
+
+    with caplog.at_level(logging.WARNING, logger="services.news_document_scoring_service"):
+        assert await svc.submit([_doc(1)], market_dao=dao) == 1
+        tasks = list(svc._tasks)
+        await asyncio.wait(tasks)
+        await asyncio.sleep(0)  # 让 done callback 落位
+
+    assert tasks and isinstance(tasks[0].exception(), EngineDisposedError)
+    assert svc._tasks == set()
+    assert any("engine disposed" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_scorer_resolution_failure_sets_cooldown_and_recovers():
+    """解析失败按整体不可用处理：进入冷却，冷却结束可重试（R21 保持未评分）。"""
+    now = [10.0]
+    calls: list[int] = []
+
+    async def _failing_factory():
+        calls.append(1)
+        raise RuntimeError("model spawn failed")
+
+    dao = MagicMock()
+    dao.update_market_news_sentiment = AsyncMock(return_value=1)
+    svc = NewsDocumentScoringService(
+        config_reader=lambda: {"enabled": True},
+        scorer_factory=_failing_factory,
+        clock=lambda: now[0],
+    )
+
+    assert await svc.submit([_doc(1)], market_dao=dao) == 1
+    await _drain(svc)
+    dao.update_market_news_sentiment.assert_not_awaited()
+    assert svc._inflight == set()
+    assert len(calls) == 1
+
+    # 冷却期内不重复触发模型加载（否则每次证据加载都打爆一次 spawn）
+    assert await svc.submit([_doc(2)], market_dao=dao) == 0
+    assert len(calls) == 1
+
+    now[0] += 61.0
+    assert await svc.submit([_doc(2)], market_dao=dao) == 1
+    await _drain(svc)
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_start_resumes_admission_after_stop():
+    """停机后显式 start() 复位提交准入（多会话共享单例不得永久锁死）。"""
+    dao = MagicMock()
+    dao.update_market_news_sentiment = AsyncMock(return_value=1)
+    svc = _make_service(scorer=_FakeScorer([{"label": "利好", "score": 0.8, "confidence": 0.9}]))
+
+    await svc.stop_async(drain_timeout=0.01)
+    assert svc._stopping is True
+    assert await svc.submit([_doc(1)], market_dao=dao) == 0
+
+    svc.start()
+    assert svc._stopping is False
+    assert await svc.submit([_doc(1)], market_dao=dao) == 1
+    await _drain(svc)
+    dao.update_market_news_sentiment.assert_awaited_once()
+
+
+def test_reset_singleton_clears_stopping_state():
+    """R7：单例重置后停机标志一并清除，不留跨测试/跨会话的准入污染。"""
+    svc = _make_service(scorer=_FakeScorer([]))
+    svc._cancel_tasks_sync()
+    assert svc._stopping is True
+
+    NewsDocumentScoringService._reset_singleton()
+    assert svc._stopping is False
+
+
+@pytest.mark.asyncio
+async def test_on_task_done_handles_cancelled_and_generic_failure():
+    """终态观测：已取消任务不记异常；通用失败分类记录后仍移出在途集合。"""
+    svc = _make_service(scorer=_FakeScorer([]))
+
+    cancelled = asyncio.create_task(asyncio.sleep(60))
+    svc._tasks.add(cancelled)
+    cancelled.cancel()
+    await asyncio.wait([cancelled])
+    svc._on_task_done(cancelled)  # 已取消：直接返回，不取回异常
+    assert svc._tasks == set()
+
+    async def _boom():
+        raise RuntimeError("background boom")
+
+    failed = asyncio.create_task(_boom())
+    svc._tasks.add(failed)
+    await asyncio.wait([failed])
+    svc._on_task_done(failed)  # 通用失败：分类记录，不重复抛出
+    assert svc._tasks == set()
+    assert isinstance(failed.exception(), RuntimeError)

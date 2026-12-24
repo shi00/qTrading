@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from data.domain_services.market_data_service import MarketDataService
+from services.news_document_scoring_service import NewsDocumentScoringService
 from services.news_subscription_service import NewsSubscriptionService
 from data.persistence.db_migrator import DatabaseMigrationNeeded
 from data.persistence.metadata_manager import MetaDataManager
@@ -252,6 +253,27 @@ def bind_scheduling_cleanup(coordinator: Any, services: dict[str, Any] | None) -
     coordinator.register_cleanup_callback(
         "litellm strict client pool", aclose_strict_client_pool, critical=False, timeout_s=5.0
     )
+    # D07-08：公告打分后台回填写库必须在 Step 3a/3b（释放所有权 / dispose 异步 engine）前
+    # 收敛——否则 UPDATE 撞已 dispose 引擎抛 EngineDisposedError，打分结果静默丢失（R5）。
+    # 注册点必须留在 app 层：utils/core 不得 import services（R1）。
+    # 超时 5.0s 覆盖 stop_async 的「排空 2.0s + 取消后再等 2.0s」两段预算，避免回调
+    # 在取消未落位时被外层 wait_for 截断；critical=False（打分属增强链路，不拖累退出）。
+    coordinator.register_cleanup_callback(
+        "news document scoring drain", _drain_news_document_scoring, critical=False, timeout_s=5.0
+    )
+
+
+async def _drain_news_document_scoring() -> None:
+    """关机排空公告/新闻打分在途后台任务（D07-08）。
+
+    单例未创建（未打开过个股详情面板）时零副作用；已创建则有限窗口排空，超时取消。
+    以 ``critical=False`` 注册：打分属增强链路，排空失败降级告警、不拖累关键停机步骤。
+    """
+    instance = NewsDocumentScoringService._instance
+    if instance is None:
+        logger.debug("[Bootstrap] news document scoring service not created, skip drain.")
+        return
+    await instance.stop_async(drain_timeout=2.0)
 
 
 class InitResult(TypedDict):
@@ -370,6 +392,14 @@ async def initialize_services(
     if scheduling_services is None:
         scheduling_services = assemble_scheduling_services()
         bind_scheduling_cleanup(scheduling_coordinator, scheduling_services)
+
+    # D07-08：会话级复位公告打分准入。上一会话关机时 stop_async 会把单例置为「不再接受
+    # 新任务」；Flet Web 多会话共享同一进程，新会话不显式复位则详情面板的公告打分永久
+    # 静默跳过（R21：不得把「已停机」伪装成「无文档需要评分」）。仅在单例已存在时复位，
+    # 启动路径不额外创建单例。
+    _scoring_instance = NewsDocumentScoringService._instance
+    if _scoring_instance is not None:
+        _scoring_instance.start()
 
     try:
         logger.info("[Bootstrap] Calling TaskManager.init_db()...")

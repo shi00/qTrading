@@ -18,6 +18,10 @@
 - **回填**：复用 ``MarketDao.update_market_news_sentiment`` 按 ``id`` 批量更新四列，
   冲突语义为「新值非 None 才覆盖」，重复打分幂等。
 - **刷新**：回填成功后通知订阅方（情绪指数 ViewModel），触发当前股票指数重算。
+- **停机**：``stop_async`` 在异步 engine 释放前端到端排空（关机编排在 app 层注册，
+  R1：utils/core 不得 import services）；引擎已释放时 ``EngineDisposedError`` 显式
+  传播（R5），不得与普通失败一同吞没而静默丢失回填写入；``start`` 为会话级复位入口
+  （进程内多会话共享单例，停机后须显式恢复提交准入）。
 
 R21：模型未就绪或打分失败时必须保持分数 ``None``（数据库不写 0 / 中性），由情绪面板
 如实呈现「有文档但未评分」的占比，禁止伪装成已覆盖。
@@ -35,6 +39,7 @@ import threading
 import time
 import typing
 
+from data.persistence.daos.base_dao import EngineDisposedError
 from services.news_sentiment_scorer import NewsSentimentScorer
 from utils.config_handler import ConfigHandler
 from utils.error_classifier import log_classified
@@ -128,6 +133,7 @@ class NewsDocumentScoringService:
                 inst._inflight.clear()
                 inst._listeners.clear()
                 inst._unavailable_until = 0.0
+                inst._stopping = False
 
     @classmethod
     def _atexit_cleanup(cls):
@@ -166,6 +172,35 @@ class NewsDocumentScoringService:
         self._listeners.discard(callback)
 
     # ------------------------------------------------------------------ #
+    # 提交准入 / 不可用冷却（共享状态统一经 self._lock 读写）
+    # ------------------------------------------------------------------ #
+    def start(self) -> None:
+        """恢复提交准入（会话级复位入口）。
+
+        ``stop_async`` / ``_cancel_tasks_sync`` 置位 ``_stopping`` 以拒绝新任务；进程内
+        多会话共享单例时（Flet Web 每会话都会跑一次启动流程），新会话必须显式调用本
+        方法复位，否则公告打分链路永久静默跳过（R21：不得把「已停机」伪装成「无文档
+        需要评分」）。订阅方（情绪指数 ViewModel）在各自惰性订阅点重新注册监听器。
+        """
+        with self._lock:
+            self._stopping = False
+
+    def _mark_unavailable(self) -> None:
+        """进入「服务整体不可用」冷却窗口（避免每次证据加载都触发模型加载重试）。"""
+        with self._lock:
+            self._unavailable_until = self._clock() + _UNAVAILABLE_COOLDOWN_S
+
+    def _clear_unavailable(self) -> None:
+        """清除冷却（打分成功或停机复位）。"""
+        with self._lock:
+            self._unavailable_until = 0.0
+
+    def _admission_open(self) -> bool:
+        """提交准入判定：未停机且不在不可用冷却期。"""
+        with self._lock:
+            return not self._stopping and self._clock() >= self._unavailable_until
+
+    # ------------------------------------------------------------------ #
     # 提交
     # ------------------------------------------------------------------ #
     def _is_enabled(self) -> bool:
@@ -193,12 +228,10 @@ class NewsDocumentScoringService:
         """
         if not docs or market_dao is None:
             return 0
-        if self._stopping:
-            return 0
         if not self._is_enabled():
             return 0
-        if self._clock() < self._unavailable_until:
-            logger.debug("[NewsScoring] scorer unavailable cooldown active, skip submission.")
+        if not self._admission_open():
+            logger.debug("[NewsScoring] service stopping or scorer cooldown active, skip submission.")
             return 0
         try:
             loop = asyncio.get_running_loop()
@@ -220,17 +253,46 @@ class NewsDocumentScoringService:
             return 0
 
         task = loop.create_task(self._score_and_backfill(batch, market_dao))
-        self._tasks.add(task)
-        task.add_done_callback(self._tasks.discard)
+        # 在途任务集合与 _inflight 共用一把锁：停机路径（stop_async）在同一把锁内取
+        # 快照，避免「任务已派生但尚未登记」的窗口被停机漏掉。
+        with self._lock:
+            self._tasks.add(task)
+        task.add_done_callback(self._on_task_done)
         return len(batch)
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        """后台任务收敛：移出在途集合，并把终态异常显式记录（不吞没）。
+
+        任务自身的异常已在其协程内终止（如 ``EngineDisposedError`` 按 R5 传播至此），
+        此处只做终态观测：不取回异常会让 asyncio 在 GC 时输出
+        「Task exception was never retrieved」，关机期静默丢回填的原因不可见。
+        """
+        with self._lock:
+            self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if isinstance(exc, EngineDisposedError):
+            logger.warning("[NewsScoring] engine disposed; document scoring backfill aborted (shutdown in progress).")
+        elif isinstance(exc, Exception):
+            log_classified(logger, exc, "general", "[NewsScoring] background scoring task failed (%s): %s")
 
     # ------------------------------------------------------------------ #
     # 打分 + 回填
     # ------------------------------------------------------------------ #
     async def _resolve_scorer(self):
-        if self._scorer_factory is not None:
-            return await self._scorer_factory()
-        return await NewsSentimentScorer.get_instance()
+        """解析打分器；解析失败按「整体不可用」降级（冷却 + 保持未评分，R21）。"""
+        try:
+            if self._scorer_factory is not None:
+                return await self._scorer_factory()
+            return await NewsSentimentScorer.get_instance()
+        except asyncio.CancelledError:
+            raise  # R2：取消必须传播
+        except Exception as e:
+            # 解析失败若不留冷却，每次证据加载都会重复拉起模型加载并抛同一异常。
+            self._mark_unavailable()
+            log_classified(logger, e, "general", "[NewsScoring] scorer resolution failed (%s): %s")
+            return None
 
     @log_async_operation(operation_name="news_document_scoring", threshold_ms=PerfThreshold.AI_INFERENCE)
     async def _score_and_backfill(self, batch: list[tuple[str, dict]], market_dao: typing.Any) -> None:
@@ -238,11 +300,18 @@ class NewsDocumentScoringService:
         keys = [key for key, _doc in batch]
         try:
             scorer = await self._resolve_scorer()
+            if scorer is None:
+                # 解析失败：冷却已在 _resolve_scorer 设置，本轮保持未评分（R21）。
+                logger.warning(
+                    "[NewsScoring] scorer unresolved; %d document(s) keep unscored (retry later).",
+                    len(batch),
+                )
+                return
             texts = [_scoring_text(doc) for _key, doc in batch]
             results = await scorer.score_texts(texts)
             if results is None:
                 # 整体不可用：不写分数（R21），进入冷却让后续加载稍后重试。
-                self._unavailable_until = self._clock() + _UNAVAILABLE_COOLDOWN_S
+                self._mark_unavailable()
                 logger.warning(
                     "[NewsScoring] sentiment scorer unavailable; %d document(s) keep unscored (retry later).",
                     len(batch),
@@ -289,7 +358,7 @@ class NewsDocumentScoringService:
                 return
 
             written = await self._backfill(market_dao, updates)
-            self._unavailable_until = 0.0
+            self._clear_unavailable()
             logger.info(
                 "[NewsScoring] backfilled sentiment for %d/%d document(s) (model=%s).",
                 written,
@@ -300,6 +369,10 @@ class NewsDocumentScoringService:
                 await self._notify(frozenset(scored_codes))
         except asyncio.CancelledError:
             raise  # R2：取消必须传播
+        except EngineDisposedError:
+            # R5：引擎已释放必须显式传播，不得落入下方通用分支——否则关机时回填写库
+            # 撞已 dispose 引擎会被当作普通失败记录后静默丢失。终态由 _on_task_done 记录。
+            raise
         except Exception as e:
             log_classified(logger, e, "general", "[NewsScoring] scoring batch failed (%s): %s")
         finally:
@@ -333,29 +406,37 @@ class NewsDocumentScoringService:
     # 停机
     # ------------------------------------------------------------------ #
     def _cancel_tasks_sync(self) -> None:
-        """同步取消全部在途任务（单例重置 / atexit 兜底）。"""
+        """同步取消全部在途任务（单例重置 / atexit 兜底）。
+
+        刻意不取 ``self._lock``：``_reset_singleton`` 已在持锁状态下调用本方法
+        （``threading.Lock`` 不可重入，二次取锁即死锁）。
+        """
         self._stopping = True
-        for task in list(self._tasks):
+        tasks = list(self._tasks)
+        self._tasks.clear()
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        self._tasks.clear()
 
     async def stop_async(self, drain_timeout: float = _DRAIN_TIMEOUT_S) -> None:
         """停止：给在途打分任务一个有限排空窗口，再取消并等待退出。
 
         ``CancelledError`` 由外层取消时原样传播（R2）；任务自身被主动取消时合理吞没。
+        停机后 ``_stopping`` 保持置位（关机期不得再接纳新任务），复用须显式 ``start()``。
         """
-        self._stopping = True
-        tasks = [task for task in self._tasks if not task.done()]
+        with self._lock:
+            self._stopping = True
+            tasks = [task for task in self._tasks if not task.done()]
+        # 锁内不得 await（threading.Lock 会阻塞事件循环线程），排空与取消都在锁外。
         if tasks:
             _done, pending = await asyncio.wait(tasks, timeout=drain_timeout)
             for task in pending:
                 task.cancel()
             if pending:
                 await asyncio.wait(pending, timeout=drain_timeout)
-        self._tasks.clear()
         with self._lock:
+            self._tasks.clear()
             self._inflight.clear()
-        self._listeners.clear()
-        self._unavailable_until = 0.0
+            self._listeners.clear()
+            self._unavailable_until = 0.0
         logger.info("[NewsScoring] stopped background document scoring.")
