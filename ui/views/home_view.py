@@ -350,6 +350,8 @@ def HomeView(
                     valid_stock_codes=state.valid_stock_codes,
                     valid_stock_ts_codes=state.valid_stock_ts_codes,
                     is_loading_more=state.is_loading_more,
+                    # D5-02/D07-01: 快讯窗口覆盖状态（未知/缺口必须可见，R21）
+                    coverage=state.news_window_coverage,
                     on_start_research=_on_start_news_research if on_start_research is not None else None,
                 ),
             ]

@@ -1177,15 +1177,17 @@ class NewsSubscriptionService:
     ) -> None:
         """D5-02/R21：更新快讯窗口覆盖状态。
 
-        仅在「进入截断缺口」或「从截断恢复连续」时广播——首次轮询确认连续不产生
-        额外事件（默认状态即无缺口），避免每轮轮询刷事件。
+        仅在状态真正翻转时广播（``changed``）：进入截断缺口、从截断恢复连续，
+        以及**首次确认连续**（``None`` → ``False``）。首次确认必须广播，否则消费方
+        只能看到「未知」而永远等不到「已确认连续」信号（R21：``None`` 不得被默认
+        当作完整覆盖）；稳态连续（``False`` → ``False``）不刷事件，避免每轮轮询
+        产生无谓通知。
         """
-        was_truncated = self._news_window_truncated is True
         changed = truncated != self._news_window_truncated
         self._news_window_truncated = truncated
         self._news_window_oldest_covered = oldest_covered if truncated else None
         self._news_window_missing_before = missing_before if truncated else None
-        if changed and (truncated or was_truncated):
+        if changed:
             await self._notify_listeners(
                 update_type=NewsUpdateType.WINDOW_COVERAGE,
                 data=self.get_news_window_status(),

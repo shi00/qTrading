@@ -2696,7 +2696,11 @@ class TestFetchAndNotifyBackfill:
         assert status["window_truncated"] is False
         assert status["oldest_covered"] is None
         assert status["missing_before"] is None
-        assert not any(ut == NewsUpdateType.WINDOW_COVERAGE for ut, _ in notify_args)  # 首次连续不刷事件
+        # 首次确认连续（None → False）必须广播一次：消费方靠该事件区分「未知」与
+        # 「已确认完整覆盖」（R21），否则 UI 永远停留在未知而无法给出正常态。
+        coverage_events = [data for ut, data in notify_args if ut == NewsUpdateType.WINDOW_COVERAGE]
+        assert len(coverage_events) == 1
+        assert coverage_events[0]["window_truncated"] is False
 
     @pytest.mark.asyncio
     async def test_backfill_failure_keeps_watermark_and_marks_truncated(self, svc):

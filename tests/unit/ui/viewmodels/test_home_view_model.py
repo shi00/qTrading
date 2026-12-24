@@ -413,3 +413,129 @@ class TestResolveStockTsCode:
     def test_invalid_input_returns_none(self, vm, raw):
         vm._valid_stock_ts_codes = frozenset({"000001.SZ"})
         assert vm.resolve_stock_ts_code(raw) is None
+
+
+class TestNewsWindowCoverage:
+    """D5-02/D07-01: 快讯窗口覆盖状态接线（R21 可信度元数据落地到 state）。
+
+    覆盖:
+    - ``_news_window_coverage_from_status`` 纯函数映射（未知/缺口/脏值）
+    - ``WINDOW_COVERAGE`` 事件写入 state
+    - ``init()`` 主动拉取（事件只在翻转时下发，注册前的状态必须靠拉取补齐）
+    - ``clear_state`` 回到未知
+    """
+
+    def test_from_status_none_is_unknown_not_complete(self):
+        """非 dict/None 输入 → truncated=None（未知），禁止折叠为 False（R21）。"""
+        from ui.viewmodels.home_view_model import (
+            NewsWindowCoverage,
+            _news_window_coverage_from_status,
+        )
+
+        assert _news_window_coverage_from_status(None) == NewsWindowCoverage()
+        assert _news_window_coverage_from_status({}) == NewsWindowCoverage()
+        assert _news_window_coverage_from_status({"window_truncated": None}).truncated is None
+        assert _news_window_coverage_from_status({"window_truncated": "false"}).truncated is None
+        assert _news_window_coverage_from_status({"window_truncated": 0}).truncated is None
+
+    def test_from_status_confirmed_and_truncated(self):
+        from ui.viewmodels.home_view_model import _news_window_coverage_from_status
+
+        confirmed = _news_window_coverage_from_status(
+            {"window_truncated": False, "oldest_covered": None, "missing_before": None, "unrecoverable_gaps": []}
+        )
+        assert confirmed.truncated is False
+        assert confirmed.unrecoverable_gaps == ()
+
+        truncated = _news_window_coverage_from_status(
+            {
+                "window_truncated": True,
+                "oldest_covered": "2024-01-01 10:01:00",
+                "missing_before": "2024-01-01 09:00:00",
+                "unrecoverable_gaps": [],
+            }
+        )
+        assert truncated.truncated is True
+        assert truncated.oldest_covered == "2024-01-01 10:01:00"
+        assert truncated.missing_before == "2024-01-01 09:00:00"
+
+    def test_from_status_maps_unrecoverable_gaps(self):
+        """缺口条目缺失边界或非 dict 时不丢「存在缺口」这一事实（BT-03）。"""
+        from ui.viewmodels.home_view_model import _news_window_coverage_from_status
+
+        coverage = _news_window_coverage_from_status(
+            {
+                "window_truncated": False,
+                "unrecoverable_gaps": [
+                    {"missing_before": "w1", "oldest_covered": "c1", "detected_at": "t1"},
+                    {"missing_before": "", "oldest_covered": None},
+                    "dirty",
+                ],
+            }
+        )
+        assert coverage.truncated is False
+        assert len(coverage.unrecoverable_gaps) == 3
+        assert coverage.unrecoverable_gaps[0].missing_before == "w1"
+        assert coverage.unrecoverable_gaps[0].oldest_covered == "c1"
+        assert coverage.unrecoverable_gaps[1].missing_before is None
+        assert coverage.unrecoverable_gaps[2].missing_before is None
+
+    @pytest.mark.asyncio
+    async def test_window_coverage_event_updates_state(self, vm):
+        from services.news_subscription_service import NewsUpdateType
+
+        await vm._on_news_service_update(
+            NewsUpdateType.WINDOW_COVERAGE,
+            {
+                "window_truncated": True,
+                "oldest_covered": "2024-01-01 10:01:00",
+                "missing_before": "2024-01-01 09:00:00",
+                "unrecoverable_gaps": [],
+            },
+        )
+        assert vm.state.news_window_coverage.truncated is True
+        assert vm.state.news_window_coverage.missing_before == "2024-01-01 09:00:00"
+
+    @pytest.mark.asyncio
+    async def test_window_coverage_event_with_missing_data_is_unknown(self, vm):
+        """事件 data 缺失（None）→ 未知，不得当作完整覆盖（R21）。"""
+        from services.news_subscription_service import NewsUpdateType
+
+        await vm._on_news_service_update(NewsUpdateType.WINDOW_COVERAGE, None)
+        assert vm.state.news_window_coverage.truncated is None
+
+    def test_init_pulls_current_status(self, vm_with_service_mocks):
+        """init() 主动拉取：注册前已确认的状态（False）不得因未收到事件而丢失。"""
+        vm, news_service, _market_service = vm_with_service_mocks
+        news_service.get_news_window_status.return_value = {
+            "window_truncated": False,
+            "oldest_covered": None,
+            "missing_before": None,
+            "unrecoverable_gaps": [],
+        }
+
+        vm.init()
+
+        news_service.get_news_window_status.assert_called_once_with()
+        assert vm.state.news_window_coverage.truncated is False
+
+    def test_init_keeps_unknown_when_service_not_started(self, vm_with_service_mocks):
+        """服务未启动（status 全 None）→ 未知，且不误写成 False（R21）。"""
+        vm, news_service, _market_service = vm_with_service_mocks
+        news_service.get_news_window_status.return_value = {
+            "window_truncated": None,
+            "oldest_covered": None,
+            "missing_before": None,
+            "unrecoverable_gaps": [],
+        }
+
+        vm.init()
+
+        assert vm.state.news_window_coverage.truncated is None
+
+    def test_clear_state_resets_coverage_to_unknown(self, vm):
+        from ui.viewmodels.home_view_model import NewsWindowCoverage
+
+        vm._set_state(news_window_coverage=NewsWindowCoverage(truncated=True))
+        vm.clear_state()
+        assert vm.state.news_window_coverage == NewsWindowCoverage()
