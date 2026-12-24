@@ -83,6 +83,32 @@ def _source_label(source_kind: str | None) -> str:
     return I18n.get(f"news_insight_src_{source_kind}")
 
 
+def _gap_summary_text(unscored: int, invalid: int) -> str | None:
+    """覆盖缺口汇总文案（跨日合计）：仅未评分 / 仅异常 / 两者各一条（D07-10 收尾）。
+
+    两类原因互不折算（R21）：未评分 = 等待打分管线；异常 = 情绪分/置信度非有限或越界
+    （异常模型输出，需人工/重算关注）。计数全 0 → None（无缺口不渲染）。
+    """
+    if unscored and invalid:
+        return I18n.get("sentiment_index_unscored_invalid", unscored=unscored, invalid=invalid)
+    if unscored:
+        return I18n.get("sentiment_index_unscored", count=unscored)
+    if invalid:
+        return I18n.get("sentiment_index_invalid", count=invalid)
+    return None
+
+
+def _gap_only_text(unscored: int, invalid: int) -> str:
+    """指数不可用当日的缺口文案：仅未评分 / 仅异常 / 两者；无缺口 → 「该日无已打分新闻」。"""
+    if unscored and invalid:
+        return I18n.get("sentiment_index_unscored_invalid_only", unscored=unscored, invalid=invalid)
+    if unscored:
+        return I18n.get("sentiment_index_unscored_only", count=unscored)
+    if invalid:
+        return I18n.get("sentiment_index_invalid_only", count=invalid)
+    return I18n.get("sentiment_index_no_news")
+
+
 def build_day_bar(
     point: SentimentDayPoint,
     selected: bool,
@@ -103,10 +129,11 @@ def build_day_bar(
     insufficient_tip = (
         f" · {I18n.get('sentiment_index_insufficient', count=point.sample_count)}" if point.sample_insufficient else ""
     )
-    unscored_tip = (
-        f" · {I18n.get('sentiment_index_unscored', count=point.unscored_count)}" if point.unscored_count else ""
+    gap = _gap_summary_text(point.unscored_count, point.invalid_count)
+    gap_tip = f" · {gap}" if gap else ""
+    tooltip = (
+        f"{point.trade_date.isoformat()}  {_fmt_index(point.index)}  ({point.sample_count}){insufficient_tip}{gap_tip}"
     )
-    tooltip = f"{point.trade_date.isoformat()}  {_fmt_index(point.index)}  ({point.sample_count}){insufficient_tip}{unscored_tip}"
     return ft.Container(
         content=ft.Column(
             [
@@ -185,12 +212,8 @@ def build_latest_sentiment_line(state: SentimentIndexState | None) -> ft.Control
         return None
     latest = state.points[-1]
     if latest.index is None:
-        # D5-03：有文档但未评分 ≠ 无新闻（R21：不得把未评分伪装成无信息）
-        text = (
-            I18n.get("sentiment_index_unscored_only", count=latest.unscored_count)
-            if latest.unscored_count
-            else I18n.get("sentiment_index_no_news")
-        )
+        # D5-03 / D07-10：有文档但未评分/异常 ≠ 无新闻（R21：不得伪装成无信息）
+        text = _gap_only_text(latest.unscored_count, latest.invalid_count)
         return ft.Text(
             text,
             size=AppStyles.FONT_SIZE_BODY_SM,
@@ -291,6 +314,7 @@ def build_sentiment_strip(
         for point in state.points
     ]
     unscored_total = sum(point.unscored_count for point in state.points)
+    invalid_total = sum(point.invalid_count for point in state.points)
     children: list[ft.Control] = [
         ft.Text(
             I18n.get("sentiment_index_title"),
@@ -300,11 +324,13 @@ def build_sentiment_strip(
         ),
         ft.Row(bars, spacing=4, vertical_alignment=ft.CrossAxisAlignment.END),
     ]
-    if unscored_total:
-        # D5-03：如实暴露未评分覆盖缺口（R21），不把「部分文档未评分」渲染成完整覆盖。
+    gap = _gap_summary_text(unscored_total, invalid_total)
+    if gap:
+        # D5-03 / D07-10：如实暴露「未评分」「异常」两类覆盖缺口（R21），
+        # 不把「部分文档未评分/异常」渲染成完整覆盖，也不把异常并入未评分。
         children.append(
             ft.Text(
-                I18n.get("sentiment_index_unscored", count=unscored_total),
+                gap,
                 size=AppStyles.FONT_SIZE_CAPTION,
                 color=AppColors.TEXT_SECONDARY,
             )

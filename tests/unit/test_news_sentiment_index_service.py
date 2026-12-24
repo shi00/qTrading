@@ -10,7 +10,8 @@
   交易日、CST 00:30（UTC 前日 16:30 naive）→ CST 当日、日历不可得→丢弃；
 - 衰减：Δt=4h 权重减半、as_of=None 不衰减、Δt<0（时钟偏移）剔除、历史桶不衰减；
   休市期（长假/周末）发布且归属当日的新闻自开盘起算衰减（D07-10）；
-- 合法域（D07-10）：score∉[-1,1] / conf∉[0,1] 不计入指数、按日计入 unscored_count；
+- 合法域与口径分离（D07-10 / 收尾）：score∉[-1,1] / conf∉[0,1] 或非有限值不计入指数、
+  按日计入 invalid_count；字段缺失（None，尚未评分）计入 unscored_count，两者互不折算；
 - 市场级：【市场】前缀单独聚合、与个股桶互斥；
 - 写库链：scorer.model_tag + 落库载荷（见 test_news_subscription_service.py /
   test_market_dao.py 对应用例）。
@@ -834,7 +835,7 @@ def test_model_tag_none_when_not_loaded():
 
 
 def test_unscored_rows_counted_not_aggregated():
-    """R21：未评分行不计入指数，但按交易日如实计入 unscored_count。"""
+    """R21：不可用行不计入指数，按原因分日计数（缺失→unscored，异常→invalid）。"""
     rows = [
         _row(_cst(2026, 10, 12, 10, 0), None, None),
         _row(_cst(2026, 10, 12, 11, 0), 0.6, 0.8),
@@ -843,7 +844,8 @@ def test_unscored_rows_counted_not_aggregated():
     points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 12, 15, 0), days=7)
     target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
     assert target.sample_count == 1  # 只有有限 score/conf 行参与聚合
-    assert target.unscored_count == 2
+    assert target.unscored_count == 1  # 字段缺失：尚未评分
+    assert target.invalid_count == 1  # NaN：异常模型输出，不并入未评分
 
 
 def test_unscored_only_day_index_none_but_count_exposed():
@@ -898,7 +900,8 @@ def test_negative_conf_does_not_distort_index():
     assert target.sample_count == 1
     assert index == pytest.approx(1.0)
     assert -1.0 <= index <= 1.0
-    assert target.unscored_count == 1  # 越界行如实暴露，不静默丢弃
+    assert target.unscored_count == 0
+    assert target.invalid_count == 1  # 越界行如实暴露为「异常」，不静默丢弃也不并入未评分
 
 
 @pytest.mark.parametrize(
@@ -913,7 +916,7 @@ def test_negative_conf_does_not_distort_index():
     ],
 )
 def test_out_of_range_values_excluded_and_counted(score, conf):
-    """D07-10：越界/非有限值不计入聚合，按交易日计入 unscored_count（R21）。"""
+    """D07-10：越界/非有限值不计入聚合，按交易日计入 invalid_count（R21）。"""
     rows = [
         _row(_cst(2026, 10, 12, 9, 0), score, conf),
         _row(_cst(2026, 10, 12, 10, 0), 0.5, 1.0),
@@ -922,18 +925,20 @@ def test_out_of_range_values_excluded_and_counted(score, conf):
     target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
     assert target.sample_count == 1
     assert target.index == pytest.approx(0.5)
-    assert target.unscored_count == 1
+    assert target.invalid_count == 1
+    assert target.unscored_count == 0
 
 
 def test_out_of_range_only_day_is_none_not_zero():
-    """全程越界：index=None（不填 0/不伪造中性），unscored_count 暴露覆盖缺口。"""
+    """全程越界：index=None（不填 0/不伪造中性），invalid_count 暴露覆盖缺口。"""
     rows = [_row(_cst(2026, 10, 12, 9, 0), 3.0, 1.0)]
     points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
     target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
     assert target.index is None
     assert target.sample_count == 0
     assert target.sample_insufficient is False
-    assert target.unscored_count == 1
+    assert target.invalid_count == 1
+    assert target.unscored_count == 0
 
 
 def test_zero_confidence_still_valid_domain():
@@ -944,6 +949,73 @@ def test_zero_confidence_still_valid_domain():
     assert target.sample_count == 1
     assert target.index is None
     assert target.unscored_count == 0
+    assert target.invalid_count == 0  # conf=0 是合法边界，不是异常输出
+
+
+# ---------------------------------------------------------------------------
+# D07-10 收尾：未评分（字段缺失）与异常（非有限/越界）口径分离
+# ---------------------------------------------------------------------------
+
+
+def test_missing_fields_counted_as_unscored_only():
+    """score/conf 任一为 None → 尚未评分（unscored），不计入 invalid。"""
+    rows = [
+        _row(_cst(2026, 10, 12, 9, 0), None, None),
+        _row(_cst(2026, 10, 12, 10, 0), 0.6, None),
+        _row(_cst(2026, 10, 12, 11, 0), None, 0.8),
+    ]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.unscored_count == 3
+    assert target.invalid_count == 0
+    assert target.sample_count == 0
+    assert target.index is None
+
+
+@pytest.mark.parametrize(
+    ("score", "conf"),
+    [
+        (float("nan"), 0.5),
+        (float("inf"), 0.5),
+        (float("-inf"), 0.5),
+        (0.5, float("nan")),
+        (1.5, 1.0),
+        (0.5, 1.2),
+    ],
+)
+def test_non_finite_or_out_of_range_counted_as_invalid_only(score, conf):
+    """非有限/越界 → 异常模型输出（invalid），不得并入「未评分」（R21）。"""
+    rows = [_row(_cst(2026, 10, 12, 9, 0), score, conf)]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.invalid_count == 1
+    assert target.unscored_count == 0
+    assert target.index is None
+
+
+def test_mixed_unscored_and_invalid_same_day_kept_separate():
+    """同日两类共存：各自计数，互不折算（禁止 invalid 折进 unscored 或反向）。"""
+    rows = [
+        _row(_cst(2026, 10, 12, 9, 0), None, None),
+        _row(_cst(2026, 10, 12, 10, 0), 2.0, 1.0),
+        _row(_cst(2026, 10, 12, 11, 0), 0.4, 0.9),
+    ]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.unscored_count == 1
+    assert target.invalid_count == 1
+    assert target.sample_count == 1
+    assert target.index == pytest.approx(0.4)
+
+
+def test_post_close_invalid_only_exposed_for_next_trade_day():
+    """收盘后仅有异常文档：次一交易日点位仍输出（不得因 index 缺失而整日消失）。"""
+    rows = [_row(_cst(2026, 10, 13, 16, 0), 3.0, 1.0, "announcement")]  # ≥15:00 → 10-14
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 16, 0), days=7)
+    assert points[-1].trade_date == datetime.date(2026, 10, 14)
+    assert points[-1].index is None
+    assert points[-1].invalid_count == 1
+    assert points[-1].unscored_count == 0
 
 
 # ---------------------------------------------------------------------------

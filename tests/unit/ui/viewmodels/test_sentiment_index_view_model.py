@@ -31,6 +31,7 @@ def _dp(
     n: int = 4,
     insufficient: bool = False,
     unscored: int = 0,
+    invalid: int = 0,
 ):
     return DailySentimentPoint(
         trade_date=trade_date,
@@ -38,6 +39,7 @@ def _dp(
         sample_count=n,
         sample_insufficient=insufficient,
         unscored_count=unscored,
+        invalid_count=invalid,
     )
 
 
@@ -425,6 +427,33 @@ class TestDocumentScoringRefresh:
         vm.select_stock("600519.SH")
         await asyncio.wait_for(vm._index_task, timeout=1.0)
         assert vm.state.points[0].unscored_count == 3
+
+    @pytest.mark.asyncio
+    async def test_invalid_count_propagated_separately(self, vm_factory):
+        """D07-10 收尾：异常计数独立透出，不得并入 unscored_count（R21）。"""
+        svc = _mk_service(points=[_dp(invalid=2)])
+        vm = vm_factory(svc, scoring_service=_FakeScoringService())
+        vm.select_stock("600519.SH")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        assert vm.state.points[0].invalid_count == 2
+        assert vm.state.points[0].unscored_count == 0
+
+    @pytest.mark.asyncio
+    async def test_missing_invalid_attr_defaults_zero(self, vm_factory):
+        """旧服务点（无 invalid_count 属性）仍按 0 映射，向后兼容。"""
+
+        class _LegacyPoint:
+            trade_date = DAY
+            index = None
+            sample_count = 0
+            sample_insufficient = False
+
+        svc = _mk_service(points=[_LegacyPoint()])
+        vm = vm_factory(svc, scoring_service=_FakeScoringService())
+        vm.select_stock("600519.SH")
+        await asyncio.wait_for(vm._index_task, timeout=1.0)
+        assert vm.state.points[0].invalid_count == 0
+        assert vm.state.points[0].unscored_count == 0
 
     @pytest.mark.asyncio
     async def test_scoring_event_reloads_current_stock(self, vm_factory):

@@ -63,6 +63,7 @@ def _to_point(dp) -> SentimentDayPoint:
         sample_insufficient=dp.sample_insufficient,
         truncated=getattr(dp, "truncated", False),
         unscored_count=getattr(dp, "unscored_count", 0),
+        invalid_count=getattr(dp, "invalid_count", 0),
     )
 
 
