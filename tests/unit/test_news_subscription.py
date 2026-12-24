@@ -207,7 +207,10 @@ class TestNewsSubscriptionServiceFetchAndNotify:
         with patch("data.external.news_fetcher.NewsFetcher") as mock_fetcher:
             mock_fetcher.get_latest_global_news = AsyncMock(return_value=[])
             await svc._fetch_and_notify()
-        svc._notify_listeners.assert_not_called()
+        # WINDOW_COVERAGE 事件（首次确认连续）属独立通道，这里只约束新条目通知
+        assert [
+            c for c in svc._notify_listeners.await_args_list if c.kwargs.get("update_type") == NewsUpdateType.NEW_ITEM
+        ] == []
 
     @pytest.mark.asyncio
     @patch("services.news_subscription_service.AIService")
@@ -254,7 +257,12 @@ class TestNewsSubscriptionServiceFetchAndNotify:
             )
             svc._notify_listeners = AsyncMock()
             await svc._fetch_and_notify()
-            svc._notify_listeners.assert_called_once()
+            new_item_calls = [
+                c
+                for c in svc._notify_listeners.await_args_list
+                if c.kwargs.get("update_type") == NewsUpdateType.NEW_ITEM
+            ]
+            assert len(new_item_calls) == 1
 
     @pytest.mark.asyncio
     @patch("services.news_subscription_service.AIService")
@@ -329,7 +337,11 @@ class TestNewsSubscriptionServiceFetchAndNotify:
             )
             svc._notify_listeners = AsyncMock()
             await svc._fetch_and_notify()
-            svc._notify_listeners.assert_not_called()
+            assert [
+                c
+                for c in svc._notify_listeners.await_args_list
+                if c.kwargs.get("update_type") == NewsUpdateType.NEW_ITEM
+            ] == []
             svc.cache.market_dao.save_market_news.assert_not_called()
 
     @pytest.mark.asyncio
@@ -1372,7 +1384,12 @@ class TestNewsSubscriptionServiceFetchNewItemsNotify:
             svc._notify_listeners = AsyncMock()
             svc._safe_queue_put = AsyncMock()
             await svc._fetch_and_notify()
-            svc._notify_listeners.assert_called_once()
+            new_item_calls = [
+                c
+                for c in svc._notify_listeners.await_args_list
+                if c.kwargs.get("update_type") == NewsUpdateType.NEW_ITEM
+            ]
+            assert len(new_item_calls) == 1
 
 
 class TestNewsSubscriptionServiceSafeQueuePutTimeout:

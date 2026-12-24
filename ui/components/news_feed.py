@@ -28,7 +28,7 @@ from ui.hooks import use_viewmodel
 from ui.i18n import I18n, get_observable_state
 from ui.theme import AppColors, AppStyles
 from ui.viewmodels.business_research_view_model import OBJECT_KIND_NEWS
-from ui.viewmodels.home_view_model import NewsRow
+from ui.viewmodels.home_view_model import NewsRow, NewsWindowCoverage
 from ui.viewmodels.multi_subject_research_view_model import (
     MISSING_REASON_IDENTITY,
     MultiSubjectResearchState,
@@ -647,6 +647,88 @@ def _build_news_controls(
     return controls
 
 
+def _coverage_span_text(missing_before: str | None, oldest_covered: str | None, *, key: str) -> str | None:
+    """格式化缺口区间文本；任一端未知返回 ``None``（R21：不臆造缺失边界）。"""
+    if missing_before and oldest_covered:
+        return I18n.get(key, missing_before=missing_before, oldest_covered=oldest_covered)
+    return None
+
+
+def _build_news_coverage_notice(coverage: NewsWindowCoverage | None) -> ft.Control | None:
+    """构建快讯窗口覆盖提示（R21：未知/缺口必须可见，已确认完整覆盖不占位）。
+
+    纯函数，仅依赖传入的覆盖状态与当前 locale：
+    - ``truncated is None`` → 「未知」提示，禁止呈现为正常（R21）；
+    - ``truncated is True`` → 截断缺口警告 + 已知区间；
+    - ``unrecoverable_gaps`` 非空 → 永久缺失区间提示（与 truncated 独立，
+      水位越过缺口后 truncated 会回到 False，但这些区间消息永远缺失）；
+    - ``truncated is False`` 且无缺口 → 返回 ``None``（正常态不渲染）。
+    ``coverage=None`` 表示调用方未提供覆盖信息，同样不渲染。
+    """
+    if coverage is None:
+        return None
+    lines: list[ft.Control] = []
+    is_warning = False
+    if coverage.truncated is None:
+        lines.append(
+            ft.Text(
+                I18n.get("news_window_coverage_unknown"),
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.TEXT_SECONDARY,
+            )
+        )
+    elif coverage.truncated:
+        is_warning = True
+        lines.append(
+            ft.Text(
+                I18n.get("news_window_coverage_truncated"),
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.WARNING,
+            )
+        )
+        span = _coverage_span_text(
+            coverage.missing_before,
+            coverage.oldest_covered,
+            key="news_window_coverage_gap_span",
+        )
+        if span:
+            lines.append(ft.Text(span, size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_SECONDARY))
+    if coverage.unrecoverable_gaps:
+        is_warning = True
+        lines.append(
+            ft.Text(
+                I18n.get("news_window_coverage_unrecoverable", count=str(len(coverage.unrecoverable_gaps))),
+                size=AppStyles.FONT_SIZE_BODY_SM,
+                color=AppColors.WARNING,
+            )
+        )
+        for gap in coverage.unrecoverable_gaps:
+            span = _coverage_span_text(
+                gap.missing_before,
+                gap.oldest_covered,
+                key="news_window_coverage_unrecoverable_span",
+            )
+            if span:
+                lines.append(ft.Text(span, size=AppStyles.FONT_SIZE_CAPTION, color=AppColors.TEXT_SECONDARY))
+    if not lines:
+        return None
+    accent = AppColors.WARNING if is_warning else AppColors.INFO
+    icon = ft.Icons.WARNING_AMBER_ROUNDED if is_warning else ft.Icons.INFO_OUTLINE
+    return ft.Container(
+        content=ft.Row(
+            [
+                ft.Icon(icon, color=accent, size=AppStyles.FONT_SIZE_TITLE),
+                ft.Column(lines, spacing=2, expand=True),
+            ],
+            spacing=8,
+        ),
+        bgcolor=ft.Colors.with_opacity(0.12, accent),
+        border=ft.Border.all(1, ft.Colors.with_opacity(0.4, accent)),
+        border_radius=8,
+        padding=10,
+    )
+
+
 def _build_load_more_button(
     is_loading_more: bool,
     on_load_more_click: Callable[[], None] | None,
@@ -691,6 +773,7 @@ def NewsFeed(
     *,
     valid_stock_ts_codes: frozenset[str] | None = None,
     on_start_research: Callable[[NewsRow], None] | None = None,
+    coverage: NewsWindowCoverage | None = None,
 ) -> ft.Container:
     """News feed component (declarative).
 
@@ -719,6 +802,9 @@ def NewsFeed(
                    (HomeView 经 HomeState) 传入; 为空时不生成带前缀链接
                    (宁少链接不伪造)。未传入时仅括号内无交易所的引用仍按
                    ``valid_stock_codes`` 展示。
+        coverage: 快讯窗口覆盖状态（D5-02/D07-01, R21 可信度元数据）。
+                   ``truncated=None`` 呈现为「未知」，不得当作完整覆盖；
+                   缺口（含不可恢复区间）必须可见。``None`` 表示未提供覆盖信息。
     """
     # Subscribe to i18n + theme changes (triggers auto-rerender)
     ft.use_state(get_observable_state)
@@ -745,28 +831,37 @@ def NewsFeed(
         return True
 
     style = AppStyles.card()
+    # R21：覆盖提示必须与新闻列表共存——空列表时同样要告诉用户「缺失不等于无事件」。
+    coverage_notice = _build_news_coverage_notice(coverage)
 
     # --- Empty state ---
     if not news_rows:
+        empty_state = ft.Container(
+            content=ft.Column(
+                [
+                    ft.Icon(
+                        ft.Icons.ARTICLE_OUTLINED,
+                        size=AppStyles.ICON_SIZE_XL,
+                        color=AppColors.TEXT_SECONDARY,
+                    ),
+                    ft.Text(
+                        I18n.get("home_news_empty"),
+                        color=AppColors.TEXT_HINT,
+                    ),
+                ],
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.symmetric(vertical=32),
+        )
         return ft.Container(
-            content=ft.Container(
-                content=ft.Column(
-                    [
-                        ft.Icon(
-                            ft.Icons.ARTICLE_OUTLINED,
-                            size=AppStyles.ICON_SIZE_XL,
-                            color=AppColors.TEXT_SECONDARY,
-                        ),
-                        ft.Text(
-                            I18n.get("home_news_empty"),
-                            color=AppColors.TEXT_HINT,
-                        ),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                alignment=ft.Alignment.CENTER,
-                padding=ft.Padding.symmetric(vertical=32),
+            content=ft.Column(
+                controls=[coverage_notice, empty_state] if coverage_notice is not None else [empty_state],
+                spacing=10,
+                # 拉伸子项宽度：空状态卡原先直接作外层 Container 内容会铺满宽度，
+                # 套一层 Column 后须显式拉伸，否则空状态缩到内容宽并靠左。
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             bgcolor=style.get("bgcolor"),
             border_radius=style.get("border_radius"),
@@ -795,6 +890,10 @@ def NewsFeed(
             on_submit=lambda: multi_vm.submit(_prepare_news_subject),
             on_close=multi_vm.close,
         )
+
+    # 覆盖提示置顶：缺口/未知必须先于条目被看到（R21）。
+    if coverage_notice is not None:
+        controls.insert(0, coverage_notice)
 
     # --- Load more button (is_loading_more 时置灰 + 加载中文案, 提供忙碌反馈) ---
     if has_more:

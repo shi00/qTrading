@@ -740,3 +740,129 @@ class TestBuildLoadMoreButton:
         source = _code_source()
         assert "Callable[[ft.ControlEvent], None]" not in source
         assert source.count("on_load_more_click: Callable[[], None] | None") == 2
+
+
+# ---------------------------------------------------------------------------
+# D5-02/D07-01: 快讯窗口覆盖提示 (R21: 未知/缺口必须可见)
+# ---------------------------------------------------------------------------
+
+
+def _collect_texts(control: typing.Any) -> list[str]:
+    """递归收集控件树中的 Text 文本（用于渲染级断言）。"""
+    from flet.components.component import Component
+
+    from tests.unit.ui.component_renderer import render_once
+
+    if isinstance(control, Component):
+        return _collect_texts(render_once(control))
+    texts: list[str] = []
+    if isinstance(control, ft.Text) and isinstance(control.value, str):
+        texts.append(control.value)
+    for attr in ("content", "controls"):
+        value = getattr(control, attr, None)
+        if isinstance(value, ft.Control):
+            texts.extend(_collect_texts(value))
+        elif isinstance(value, list):
+            for child in value:
+                texts.extend(_collect_texts(child))
+    return texts
+
+
+class TestNewsWindowCoverageNotice:
+    """_build_news_coverage_notice: 未知与缺口必须可见，已确认完整覆盖不占位（R21）。"""
+
+    def test_none_coverage_renders_nothing(self):
+        from ui.components.news_feed import _build_news_coverage_notice
+
+        assert _build_news_coverage_notice(None) is None
+
+    def test_confirmed_coverage_renders_nothing(self):
+        """truncated=False 且无缺口 = 已确认完整覆盖，不渲染任何提示。"""
+        from ui.components.news_feed import _build_news_coverage_notice
+        from ui.viewmodels.home_view_model import NewsWindowCoverage
+
+        assert _build_news_coverage_notice(NewsWindowCoverage(truncated=False)) is None
+
+    def test_unknown_coverage_renders_unknown_notice(self):
+        """truncated=None 必须呈现为「未知」，不得当作正常（R21）。"""
+        from ui.components.news_feed import _build_news_coverage_notice
+        from ui.viewmodels.home_view_model import NewsWindowCoverage
+        from ui.i18n import I18n
+
+        notice = _build_news_coverage_notice(NewsWindowCoverage())
+        assert notice is not None
+        texts = _collect_texts(notice)
+        assert I18n.get("news_window_coverage_unknown") in texts
+        assert I18n.get("news_window_coverage_truncated") not in texts
+
+    def test_truncated_coverage_renders_gap_span(self):
+        from ui.components.news_feed import _build_news_coverage_notice
+        from ui.viewmodels.home_view_model import NewsWindowCoverage
+        from ui.i18n import I18n
+
+        notice = _build_news_coverage_notice(
+            NewsWindowCoverage(
+                truncated=True,
+                oldest_covered="2024-01-01 10:01:00",
+                missing_before="2024-01-01 09:00:00",
+            )
+        )
+        assert notice is not None
+        texts = _collect_texts(notice)
+        assert I18n.get("news_window_coverage_truncated") in texts
+        assert (
+            I18n.get(
+                "news_window_coverage_gap_span",
+                missing_before="2024-01-01 09:00:00",
+                oldest_covered="2024-01-01 10:01:00",
+            )
+            in texts
+        )
+
+    def test_unrecoverable_gaps_render_count_and_spans(self):
+        """truncated=False 但存在不可恢复缺口时仍必须提示（BT-03 不丢失已知缺失）。"""
+        from ui.components.news_feed import _build_news_coverage_notice
+        from ui.viewmodels.home_view_model import NewsWindowGap, NewsWindowCoverage
+        from ui.i18n import I18n
+
+        notice = _build_news_coverage_notice(
+            NewsWindowCoverage(
+                truncated=False,
+                unrecoverable_gaps=(
+                    NewsWindowGap(missing_before="2024-01-01 09:00:00", oldest_covered="2024-01-01 10:01:00"),
+                    NewsWindowGap(missing_before="2024-01-02 09:00:00", oldest_covered="2024-01-02 10:01:00"),
+                ),
+            )
+        )
+        assert notice is not None
+        texts = _collect_texts(notice)
+        assert I18n.get("news_window_coverage_unrecoverable", count="2") in texts
+        assert len([t for t in texts if t.startswith("已缺失区间") or t.startswith("Missing range")]) == 2
+
+    def test_missing_span_bounds_omit_span_line(self):
+        """缺口边界缺失时不臆造区间文本（R21）。"""
+        from ui.components.news_feed import _build_news_coverage_notice
+        from ui.viewmodels.home_view_model import NewsWindowGap, NewsWindowCoverage
+        from ui.i18n import I18n
+
+        notice = _build_news_coverage_notice(
+            NewsWindowCoverage(
+                truncated=True,
+                unrecoverable_gaps=(NewsWindowGap(),),
+            )
+        )
+        assert notice is not None
+        texts = _collect_texts(notice)
+        assert I18n.get("news_window_coverage_truncated") in texts
+        assert I18n.get("news_window_coverage_unrecoverable", count="1") in texts
+        assert all("~" not in t for t in texts)
+
+
+class TestNewsFeedCoverageWiring:
+    """NewsFeed 必须把 coverage prop 渲染到列表顶部（空列表同样可见）。"""
+
+    def test_component_declares_and_uses_coverage_prop(self):
+        source = _raw_source()
+        assert "coverage: NewsWindowCoverage | None = None" in source
+        assert "coverage_notice = _build_news_coverage_notice(coverage)" in source
+        assert "controls.insert(0, coverage_notice)" in source

@@ -247,6 +247,8 @@ class _FakeHomeState:
     market_stale: bool = False
     market_date: str = "--"
     news_rows: tuple = ()
+    # D5-02/D07-01: 快讯窗口覆盖状态 (对齐 HomeState), 供 NewsFeed 呈现未知/缺口
+    news_window_coverage: Any = None
     # UX-09 MINOR-03: 有效股票代码集合 (对齐 HomeState), 供 NewsFeed 链接校验
     valid_stock_codes: Any = None
     # D18-005: 完整股票身份集合 (CODE.EXCHANGE, 对齐 HomeState), 供带前缀链接校验
@@ -1575,3 +1577,104 @@ class TestNavigateToDataSource:
             _context_page.reset(token)
 
         assert not page.pubsub.send_all_on_topic.called
+
+
+def _collect_text_values(control: Any) -> list[str]:
+    """递归收集渲染树中的 Text 文本（覆盖提示渲染级断言辅助）。"""
+    from flet.components.component import Component
+
+    if isinstance(control, Component):
+        return _collect_text_values(render_once(control))
+    values: list[str] = []
+    if isinstance(control, ft.Text) and isinstance(control.value, str):
+        values.append(control.value)
+    for attr in ("content", "controls"):
+        value = getattr(control, attr, None)
+        if isinstance(value, ft.Control):
+            values.extend(_collect_text_values(value))
+        elif isinstance(value, list):
+            for child in value:
+                values.extend(_collect_text_values(child))
+    return values
+
+
+class TestHomeViewNewsWindowCoverage:
+    """D5-02/D07-01: HomeView 把覆盖状态透传给 NewsFeed，未知/缺口必须可见（R21）。"""
+
+    @staticmethod
+    def _render_news_feed(result: Any) -> list[str]:
+        """从 HomeView 渲染结果取 NewsFeed 组件并渲染其控件树文本。"""
+        from flet.components.component import Component
+
+        for ctrl in result.content.controls:
+            if isinstance(ctrl, Component) and "coverage" in ctrl.kwargs:
+                return _collect_text_values(ctrl)
+        raise AssertionError("HomeView 未向 NewsFeed 传递 coverage prop")
+
+    def test_unknown_coverage_is_rendered_as_unknown(
+        self, mock_i18n_state, mock_app_colors_state, mock_home_vm
+    ) -> None:
+        """truncated=None 时首页新闻区呈现「未知」，不得静默当作正常（R21）。"""
+        from ui.i18n import I18n
+        from ui.viewmodels.home_view_model import NewsWindowCoverage
+        from ui.views.home_view import HomeView
+
+        mock_home_vm._set_state(news_window_coverage=NewsWindowCoverage())
+        component = make_component(HomeView)
+        page = _make_fake_page()
+        run_mount_effects(component, page=page)
+        result = render_once(component)
+
+        texts = self._render_news_feed(result)
+        assert I18n.get("news_window_coverage_unknown") in texts
+
+    def test_confirmed_coverage_renders_no_notice(self, mock_i18n_state, mock_app_colors_state, mock_home_vm) -> None:
+        """已确认连续（False、无缺口）时不渲染任何覆盖提示（正常态不占位）。"""
+        from ui.i18n import I18n
+        from ui.viewmodels.home_view_model import NewsRow, NewsWindowCoverage
+        from ui.views.home_view import HomeView
+
+        mock_home_vm._set_state(
+            news_rows=(NewsRow(content="q", publish_time="2024-06-15 10:30:00"),),
+            news_window_coverage=NewsWindowCoverage(truncated=False),
+        )
+        component = make_component(HomeView)
+        page = _make_fake_page()
+        run_mount_effects(component, page=page)
+        result = render_once(component)
+
+        texts = self._render_news_feed(result)
+        assert I18n.get("news_window_coverage_unknown") not in texts
+        assert I18n.get("news_window_coverage_truncated") not in texts
+
+    def test_unrecoverable_gap_visible_even_when_window_recovered(
+        self, mock_i18n_state, mock_app_colors_state, mock_home_vm
+    ) -> None:
+        """水位越过缺口后 truncated=False，但永久缺失区间仍必须可见（BT-03）。"""
+        from ui.i18n import I18n
+        from ui.viewmodels.home_view_model import NewsWindowCoverage, NewsWindowGap
+        from ui.views.home_view import HomeView
+
+        mock_home_vm._set_state(
+            news_window_coverage=NewsWindowCoverage(
+                truncated=False,
+                unrecoverable_gaps=(
+                    NewsWindowGap(missing_before="2024-01-01 09:00:00", oldest_covered="2024-01-01 10:01:00"),
+                ),
+            )
+        )
+        component = make_component(HomeView)
+        page = _make_fake_page()
+        run_mount_effects(component, page=page)
+        result = render_once(component)
+
+        texts = self._render_news_feed(result)
+        assert I18n.get("news_window_coverage_unrecoverable", count="1") in texts
+        assert (
+            I18n.get(
+                "news_window_coverage_unrecoverable_span",
+                missing_before="2024-01-01 09:00:00",
+                oldest_covered="2024-01-01 10:01:00",
+            )
+            in texts
+        )

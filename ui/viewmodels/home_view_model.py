@@ -41,6 +41,39 @@ class NewsRow:
 
 
 @dataclass(frozen=True)
+class NewsWindowGap:
+    """D07-01: 一段「已越过但从未拉取」的快讯缺口区间（R21 可信度元数据）。
+
+    区间语义：发布时间早于 ``oldest_covered`` 且晚于 ``missing_before`` 的消息
+    从未被拉取，水位已越过它们——下游必须视为「已知缺失」而非「无事件」。
+    任一端缺失时为 ``None``（不臆造边界，R21）。
+    """
+
+    missing_before: str | None = None
+    oldest_covered: str | None = None
+
+
+@dataclass(frozen=True)
+class NewsWindowCoverage:
+    """D5-02/D07-01: 实时快讯窗口覆盖状态快照（R21 可信度元数据）。
+
+    ``truncated``:
+      - ``None`` = 未知（新闻服务尚未完成首轮校验或已停止）——禁止渲染为
+        「完整覆盖」（R21：未知不伪装正常）；
+      - ``False`` = 最近一次轮询已与旧水位衔接（已确认连续）；
+      - ``True`` = 当前存在未能补拉的截断缺口。
+    ``unrecoverable_gaps`` 与 ``truncated`` 独立：缺口被判定不可恢复、水位越过
+    之后 ``truncated`` 会回到 ``False``，但这些区间消息永久缺失，必须继续可见
+    （BT-03：已知不可信信号不得在呈现边界丢失）。
+    """
+
+    truncated: bool | None = None
+    oldest_covered: str | None = None
+    missing_before: str | None = None
+    unrecoverable_gaps: tuple[NewsWindowGap, ...] = ()
+
+
+@dataclass(frozen=True)
 class MarketIndexRow:
     """大盘指数行数据 (SH/SZ/CYB)."""
 
@@ -93,6 +126,9 @@ class HomeState:
     is_loading_more: bool = False
     # 业务数据 (tuple[Row, ...], 符合 L771)
     news_rows: tuple[NewsRow, ...] = ()
+    # D5-02/D07-01: 快讯窗口覆盖状态（R21 可信度元数据）。默认 truncated=None
+    # 表示「未知」，View 必须呈现为未知而非完整覆盖。
+    news_window_coverage: NewsWindowCoverage = field(default_factory=NewsWindowCoverage)
     # 有效股票代码集合 (6 位 symbol, 源自 stock_basic), 供新闻「查看个股」链接
     # 校验 (UX-09 MINOR-03); 为空表示尚未加载或加载失败, 此时不生成任何链接。
     valid_stock_codes: frozenset[str] = frozenset()
@@ -264,9 +300,23 @@ class HomeViewModel(ObservableViewModelMixin[HomeState]):
             )
 
     def init(self) -> None:
-        """Initialize subscriptions (无回调参数,View 通过 subscribe 订阅 state)。"""
-        NewsSubscriptionService().add_listener(self._on_news_service_update)
+        """Initialize subscriptions (无回调参数,View 通过 subscribe 订阅 state)。
+
+        D07-01: 注册新闻监听后立即主动拉取一次窗口覆盖状态——覆盖事件仅在状态
+        翻转时下发（见 ``NewsSubscriptionService._update_news_window_coverage``），
+        注册前发生的事件不会补发；不主动拉取会让 UI 把「未收到事件」误呈现为
+        「完整覆盖」（R21）。``get_news_window_status`` 为纯内存读取，无 IO。
+        """
+        news_service = NewsSubscriptionService()
+        news_service.add_listener(self._on_news_service_update)
+        self._apply_news_window_status(news_service.get_news_window_status())
         MarketDataService().add_listener(self._on_market_service_update)
+
+    def _apply_news_window_status(self, status: object) -> None:
+        """把 ``get_news_window_status()`` 快照写入 state（仅真正变化时通知）。"""
+        coverage = _news_window_coverage_from_status(status)
+        if coverage != self._state.news_window_coverage:
+            self._set_state(news_window_coverage=coverage)
 
     def stop(self) -> None:
         """Stop subscriptions (视图失活时经 use_effect cleanup 调用, 与 init() 配对).
@@ -395,6 +445,10 @@ class HomeViewModel(ObservableViewModelMixin[HomeState]):
                     )
                 if updated != self._state.news_rows:
                     self._set_state(news_rows=updated)
+        elif update_type == NewsUpdateType.WINDOW_COVERAGE:
+            # 事件 data 即 get_news_window_status() 快照（见服务端 D5-02）。
+            # 缺失/脏值一律归「未知」而非「完整覆盖」（R21）。
+            self._apply_news_window_status(data)
         elif update_type == NewsUpdateType.INITIAL:
             # INITIAL: 全量刷新 (async, 在事件循环线程执行)
             await self.refresh_news()
@@ -691,6 +745,8 @@ class HomeViewModel(ObservableViewModelMixin[HomeState]):
         self._news_error_published = False
         self._set_state(
             news_rows=(),
+            # D5-02: 缓存清空后覆盖状态回到「未知」，不得沿用旧快照伪称完整（R21）
+            news_window_coverage=NewsWindowCoverage(),
             news_page=0,
             has_more_news=False,
             is_loading_more=False,  # P1-3: 修复 bug (原 clear_state 不重置)
@@ -887,6 +943,46 @@ def _news_cursor_from_batch(df: pd.DataFrame | None) -> tuple[datetime, int] | N
     if pd.isna(parsed):
         return None
     return parsed.to_pydatetime(), news_id
+
+
+def _coerce_cst_text(value: Any) -> str | None:
+    """规整快讯水位/缺口边界文本；非字符串或空白归 ``None``（R21：不臆造边界）。"""
+    if isinstance(value, str):
+        stripped = value.strip()
+        return stripped or None
+    return None
+
+
+def _news_window_coverage_from_status(status: object) -> NewsWindowCoverage:
+    """``NewsSubscriptionService.get_news_window_status()`` 快照 → 不可变状态。
+
+    R21：``window_truncated`` 非 ``bool``（缺键 / None / 脏值 / 非 dict 输入）一律
+    归 ``None``（未知），**禁止**复用 ``False`` 冒充「已确认完整覆盖」。
+    缺口条目非 dict 时保留一条「边界未知」记录——缺口存在这一事实不得因字段
+    不全而丢弃（BT-03：已知不可信信号不得在呈现边界丢失）。
+    """
+    if not isinstance(status, dict):
+        return NewsWindowCoverage()
+    truncated = status.get("window_truncated")
+    raw_gaps = status.get("unrecoverable_gaps")
+    gaps: list[NewsWindowGap] = []
+    if isinstance(raw_gaps, (list, tuple)):
+        for item in raw_gaps:
+            if isinstance(item, dict):
+                gaps.append(
+                    NewsWindowGap(
+                        missing_before=_coerce_cst_text(item.get("missing_before")),
+                        oldest_covered=_coerce_cst_text(item.get("oldest_covered")),
+                    )
+                )
+            else:
+                gaps.append(NewsWindowGap())
+    return NewsWindowCoverage(
+        truncated=truncated if isinstance(truncated, bool) else None,
+        oldest_covered=_coerce_cst_text(status.get("oldest_covered")),
+        missing_before=_coerce_cst_text(status.get("missing_before")),
+        unrecoverable_gaps=tuple(gaps),
+    )
 
 
 def _coerce_as_of(value: Any) -> str | None:
