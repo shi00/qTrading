@@ -35,6 +35,9 @@ _QUEUE_DRAIN_DEFAULT_S = 3.0  # stop_async 默认 drain 超时（默认参数值
 _PROCESSING_SLEEP_S = 5.0  # 处理循环异常后休眠间隔，避免紧密错误循环
 _FETCH_RESULT_TIMEOUT_S = 5.0  # 单次异步监听器结果等待上限
 _HOT_CONCEPT_TAG_TIMEOUT_S = 3.0  # 热概念打标监听器等待上限
+# D07-07：监听器连续失败（异常或超时）达到该次数即驱逐。超时同样计数——慢监听器
+# 若只记 warning 不计数，会永久驻留并让每次通知都等满超时，拖慢整条通知链。
+_LISTENER_MAX_CONSECUTIVE_FAILURES: typing.Final[int] = 3
 # M14-F1：轮询间隔失真回退默认值。写侧 KV 直写路径（save_config）绕过
 # AppConfig 的 ge=10 与 app_prefs 的 max(10) 钳制，0/负数会使 _poll_loop 的
 # asyncio.sleep 立即返回形成紧密循环（外部 API 请求风暴 + CPU 空转），非数值
@@ -412,6 +415,12 @@ class NewsSubscriptionService:
             Signature: () for normal, (msg) for alert.
             is_alert: If True, this is an alert listener (e.g. snackbar)
         """
+        # D07-07：拒绝 None。set.add(None) 会让 _notify_listeners 每次通知都在
+        # inspect.signature(None) 处抛 TypeError，连续 3 次才被驱逐——期间每条
+        # 新闻都白付一次通知开销与错误日志。入口即拒绝，不留污染状态。
+        if callback is None:
+            logger.warning("[NewsService] Ignored add_listener(None): callback must be callable")
+            return
         if is_alert:
             self._alert_listeners.add(callback)
             logger.debug("[NewsService] Added alert listener: %s", callback)
@@ -683,6 +692,10 @@ class NewsSubscriptionService:
         (:meth:`_finalize_stop`) 只操作快照、不重读实例属性——否则 ``stop()``
         后立即 ``start()`` 的合法序列会被延迟清理误杀（取消新会话任务、复位
         ``_running``，后台任务全灭）。
+
+        D07-07：poll 任务与 fetch 任务一样在同步段立即取消（不等延迟清理），
+        否则 stop() → start() 序列中旧 poll 协程会因 ``_running`` 复原而复活，
+        与新会话形成双轮询。
         """
         if not self._running:
             return
@@ -707,6 +720,15 @@ class NewsSubscriptionService:
         # fetch 立即取消（止损）；其余交给延迟清理
         if fetch_task is not None and not fetch_task.done():
             fetch_task.cancel()
+
+        # D07-07 双轮询竞态修复：poll 协程仅在 ``asyncio.sleep`` 结束后才复查
+        # ``_running``。若只把它交给延迟清理，``stop()`` 后紧接 ``start()``
+        # （``_running`` 重新为 True）时旧 poll 协程会复活并与新会话并发轮询
+        # （重复抓取/重复入队/重复 AI 计费）。故同步段立即取消；延迟清理仍持
+        # 快照等待其退出（drain 语义不变），且只操作快照，不误杀 stop() →
+        # start() 的新会话任务（M-SVC-04）。
+        if poll_task is not None and not poll_task.done():
+            poll_task.cancel()
 
         try:
             loop = asyncio.get_running_loop()
@@ -1077,7 +1099,9 @@ class NewsSubscriptionService:
                 if listener in self._listener_errors:
                     del self._listener_errors[listener]
             except TimeoutError:
-                logger.warning("[NewsService] Listener %s timed out (5s)", listener)
+                # D07-07：超时计入连续失败（此前只记 warning 不计数，慢监听器永久
+                # 驻留，每次通知都要等满超时）。达阈值同样驱逐。
+                self._record_listener_failure(listener, f"timed out after {_FETCH_RESULT_TIMEOUT_S}s")
             except Exception as e:
                 error_info = classify_error(e, context="general")
                 severity = classify_severity(e)
@@ -1089,28 +1113,36 @@ class NewsSubscriptionService:
                         exc_info=True,
                     )
                     raise
-                count = self._listener_errors.get(listener, 0) + 1
-                self._listener_errors[listener] = count
+                self._record_listener_failure(
+                    listener,
+                    f"code={error_info['code']} {DataSanitizer.sanitize_error(e)}",
+                )
 
-                if count >= 3:
-                    logger.error(
-                        "[NewsService] Listener %s failed %s times (code=%s). Removing. Last error: %s",
-                        listener,
-                        count,
-                        error_info["code"],
-                        DataSanitizer.sanitize_error(e),
-                    )
-                    if listener in self._listeners:
-                        self._listeners.remove(listener)
-                    if listener in self._listener_errors:
-                        del self._listener_errors[listener]
-                else:
-                    logger.warning(
-                        "[NewsService] Listener error (%s/3) (code=%s): %s",
-                        count,
-                        error_info["code"],
-                        DataSanitizer.sanitize_error(e),
-                    )
+    def _record_listener_failure(self, listener: typing.Any, detail: str) -> None:
+        """累计监听器连续失败次数，达到阈值即从两路监听器集合驱逐并复位计数。
+
+        D07-07：异常与超时共用同一计数（超时同样是「该监听器拖慢通知链」的病灶）；
+        成功一次即由 :meth:`_notify_listeners` 复位计数，故为「连续」失败语义。
+        """
+        count = self._listener_errors.get(listener, 0) + 1
+        if count < _LISTENER_MAX_CONSECUTIVE_FAILURES:
+            self._listener_errors[listener] = count
+            logger.warning(
+                "[NewsService] Listener failure (%s/%s): %s",
+                count,
+                _LISTENER_MAX_CONSECUTIVE_FAILURES,
+                detail,
+            )
+            return
+        logger.error(
+            "[NewsService] Listener %s failed %s times consecutively (%s). Removing.",
+            listener,
+            count,
+            detail,
+        )
+        self._listeners.discard(listener)
+        self._alert_listeners.discard(listener)
+        self._listener_errors.pop(listener, None)
 
     async def _resolve_news_id(self, content: str, publish_time: typing.Any) -> int | None:
         """N07：落库后按 ``(content_hash, publish_time)`` 反查准确 ``market_news.id``。

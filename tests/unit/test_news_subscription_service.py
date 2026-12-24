@@ -16,6 +16,7 @@
 """
 
 import asyncio
+import contextlib
 import datetime
 import functools
 import hashlib
@@ -204,10 +205,17 @@ class TestListenerManagement:
         assert cb in svc._alert_listeners
         assert cb not in svc._listeners
 
-    def test_add_none_listener_ignored(self, svc):
-        """callback=None 不应崩溃（set.add(None) 可行但无意义）。"""
+    def test_add_none_listener_rejected(self, svc):
+        """D07-07：callback=None 入口即拒绝。
+
+        旧行为 ``set.add(None)`` 会让 _notify_listeners 每次通知都在
+        ``inspect.signature(None)`` 处抛 TypeError，连续 3 次才被驱逐——期间每条
+        新闻白付一次通知开销与错误日志。故不得进入任何监听器集合。
+        """
         svc.add_listener(None, is_alert=False)
-        assert None in svc._listeners
+        svc.add_listener(None, is_alert=True)
+        assert svc._listeners == set()
+        assert svc._alert_listeners == set()
 
     def test_remove_normal_listener(self, svc):
         cb = _noop
@@ -448,6 +456,35 @@ class TestStartStop:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+    @pytest.mark.asyncio
+    async def test_stop_cancels_poll_task_in_sync_section(self, svc):
+        """D07-07：stop() 同步段必须立即取消 poll 任务，不得只交给延迟清理。
+
+        ``_poll_loop`` 仅在 sleep 结束后复查 ``_running``；若 stop() 后紧接
+        start()（``_running`` 复原），旧 poll 协程会复活并与新会话并发轮询
+        （重复抓取/重复入队/重复 AI 计费）。此处把延迟清理替换为 no-op，确保
+        取消只能来自同步段。
+        """
+        await svc.start()
+        poll_task = svc._poll_task
+        processing_task = svc._processing_task
+        assert poll_task is not None and not poll_task.done()
+
+        with patch.object(svc, "_finalize_stop", AsyncMock()):
+            svc.stop()
+            # 同步段（尚未让出事件循环）已发出取消请求
+            assert poll_task.cancelling() > 0
+            await asyncio.sleep(0.05)
+
+        assert poll_task.cancelled()
+        assert svc._poll_task is None
+
+        # 延迟清理已置 no-op，processing 协程由用例自行回收
+        assert processing_task is not None
+        processing_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await processing_task
 
     def test_stop_not_running(self, svc):
         svc._running = False
@@ -1787,6 +1824,36 @@ class TestNotifyListeners:
         with caplog.at_level(logging.WARNING, logger="services.news_subscription_service"):
             await svc._notify_listeners(update_type=NewsUpdateType.NEW_ITEM, data=None)
         assert any("timed out" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_listener_timeout_counted_and_evicted_after_three(self, svc):
+        """D07-07：超时计入连续失败，3 次后从两路监听器集合驱逐并复位计数。
+
+        旧行为只记 warning 不计数：慢监听器永久驻留，每次通知都要等满 5s 超时。
+        """
+
+        async def slow_listener():
+            await asyncio.sleep(10)
+
+        svc._listeners.add(slow_listener)
+        svc._alert_listeners.add(slow_listener)
+
+        def _timeout_wait_for(coro, *args, **kwargs):
+            if hasattr(coro, "close"):
+                coro.close()
+            raise TimeoutError()
+
+        with patch("services.news_subscription_service.asyncio.wait_for", side_effect=_timeout_wait_for):
+            await svc._notify_listeners(update_type=NewsUpdateType.NEW_ITEM, data=None)
+            await svc._notify_listeners(update_type=NewsUpdateType.NEW_ITEM, data=None)
+            # 未达阈值：仍驻留，计数累计
+            assert slow_listener in svc._listeners
+            assert svc._listener_errors.get(slow_listener) == 2
+            await svc._notify_listeners(update_type=NewsUpdateType.NEW_ITEM, data=None)
+
+        assert slow_listener not in svc._listeners
+        assert slow_listener not in svc._alert_listeners
+        assert slow_listener not in svc._listener_errors
 
     @pytest.mark.asyncio
     async def test_listener_error_count_tracks(self, svc):
