@@ -19,8 +19,8 @@
       "target": 700
     }
   ],
-  "baseline_commit": "877cbfa795244d50dbad07ef160761131740c1c0",
-  "total": 1061,
+  "baseline_commit": "aab4b334675edf8a9c1f07858e249f4817a04bf1",
+  "total": 1059,
   "entries": [
     {
       "file": "integration/test_ai_backtest_context.py",
@@ -3342,13 +3342,6 @@
     },
     {
       "file": "unit/test_news_subscription.py",
-      "line": 257,
-      "type": "weak_mock",
-      "detail": "Mock 弱断言（不验证参数）",
-      "source_line": "            svc._notify_listeners.assert_called_once()"
-    },
-    {
-      "file": "unit/test_news_subscription.py",
       "line": 524,
       "type": "weak_mock",
       "detail": "Mock 弱断言（不验证参数）",
@@ -3381,13 +3374,6 @@
       "type": "weak_raises_only",
       "detail": "pytest.raises 后无进一步断言",
       "source_line": "        with pytest.raises(asyncio.CancelledError):"
-    },
-    {
-      "file": "unit/test_news_subscription.py",
-      "line": 1373,
-      "type": "weak_mock",
-      "detail": "Mock 弱断言（不验证参数）",
-      "source_line": "            svc._notify_listeners.assert_called_once()"
     },
     {
       "file": "unit/test_news_subscription_service.py",
