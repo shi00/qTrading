@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "baseline_commit": "f162c3a2816f6e6a09486677a74348d0e4812a80",
-  "source_tree_sha": "efdcd710bbe01cb2d30b44fe5098695f4e01103428153107a5b2636571912fa2",
-  "updated_at": "2026-12-24T08:03:15Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51540225586",
+  "baseline_commit": "1c1c7fe0481c3c3771b4287cba1c762a8fde9093",
+  "source_tree_sha": "18dba8481a6465d875f0448f91274f44fd2bb3d9475b78cd9510f60d098c695c",
+  "updated_at": "2026-12-24T09:03:11Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51550280488",
   "noise_margin_bp": 20,
   "step_bp": 50,
   "floors": {},
@@ -185,8 +185,8 @@
       "missing": 10
     },
     "strategies/prompt_validator.py": {
-      "bp": 9300,
-      "missing": 10
+      "bp": 9500,
+      "missing": 0
     },
     "strategies/strategy_prompts.py": {
       "bp": 9500,
