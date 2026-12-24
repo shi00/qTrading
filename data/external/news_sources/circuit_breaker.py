@@ -15,30 +15,35 @@
 - 与 ``data/external/news_fetcher.py`` 的 CLS 熔断语义一致（threshold / cooldown / half-open），
   但抽为可复用类，供离线采集器按源实例化。
 - **非线程安全**：离线采集器为单线程 asyncio 脚本，无并发访问，故不引入锁；本类亦不持有
-  ``asyncio`` 原语（R11 不适用）。
+  ``asyncio`` 原语（R11 不适用）。单线程顺序调用也不存在半开惊群（每次只有一个在飞请求）。
+- **冷却计时用单调时钟**（``time.monotonic``，可注入）：挂钟经 NTP 回拨会拉长冷却窗口、
+  前拨会让冷却立即失效，故不以系统时间作为冷却基准。
 - 失败日志经 :class:`DataSanitizer` 脱敏（R9），级别由 :func:`classify_severity` 决定。
 """
 
-import datetime
 import logging
+import time
 from collections.abc import Callable
 from typing import Literal
 
 from utils.error_classifier import classify_error, classify_severity
 from utils.sanitizers import DataSanitizer
-from utils.time_utils import get_now
 
 logger = logging.getLogger(__name__)
 
 BreakerState = Literal["closed", "open", "half_open"]
-Clock = Callable[[], datetime.datetime]
+MonotonicClock = Callable[[], float]
 
 DEFAULT_FAILURE_THRESHOLD = 3
 DEFAULT_COOLDOWN_SECONDS = 60.0
 
 
 class CircuitBreaker:
-    """按源连续失败熔断器（非线程安全；单线程离线采集器使用）。"""
+    """按源连续失败熔断器（非线程安全；单线程离线采集器使用）。
+
+    ``clock`` 必须返回**单调递增的秒数**（默认 :func:`time.monotonic`），不得传挂钟；
+    挂钟回拨/前拨会让冷却窗口失真。
+    """
 
     def __init__(
         self,
@@ -46,7 +51,7 @@ class CircuitBreaker:
         *,
         threshold: int = DEFAULT_FAILURE_THRESHOLD,
         cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
-        clock: Clock = get_now,
+        clock: MonotonicClock = time.monotonic,
     ) -> None:
         if threshold < 1:
             raise ValueError("threshold 必须 ≥ 1")
@@ -73,7 +78,7 @@ class CircuitBreaker:
         """当前状态：``closed`` / ``open``（冷却中）/ ``half_open``（冷却结束待探活）。"""
         if not self.is_open:
             return "closed"
-        if self._clock().timestamp() - self._opened_at < self._cooldown_seconds:
+        if self._clock() - self._opened_at < self._cooldown_seconds:
             return "open"
         return "half_open"
 
@@ -104,7 +109,7 @@ class CircuitBreaker:
         self._consecutive_failures += 1
         just_opened = False
         if self._consecutive_failures >= self._threshold:
-            self._opened_at = self._clock().timestamp()
+            self._opened_at = self._clock()
             just_opened = self._consecutive_failures == self._threshold
 
         error_code = classify_error(error, context=context).get("code", "unknown")
