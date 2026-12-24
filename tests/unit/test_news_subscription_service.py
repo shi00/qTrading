@@ -3421,3 +3421,179 @@ class TestNewItemCarriesPersistedNewsId:
         assert len(new_item_calls) == 1
         pairs = [(item["time"], item.get("id")) for item in new_item_calls[0]]
         assert pairs == [("2024-01-01 10:00:00", 11), ("2024-01-01 10:05:00", 12)]
+
+
+class TestWatermarkGapDeadlock:
+    """D07-01：缺口补拉永久死锁 / 脏时间条目掩盖缺口 / 跨源去重 / 初始同步 max 水位。"""
+
+    WATERMARK_T0 = "2024-01-01 09:00:00"
+
+    @staticmethod
+    def _normalize(item, default_source=None):
+        return dict(item)
+
+    @staticmethod
+    def _full_window() -> list[dict]:
+        """20 条（窗口打满，降序 10:20→10:01），最旧 10:01 晚于水位 09:00 → 存在缺口。"""
+        return [{"content": f"n{i}", "time": f"2024-01-01 10:{i:02d}:00"} for i in range(20, 0, -1)]
+
+    async def _poll(
+        self,
+        svc,
+        fetch,
+        *,
+        saved: list[str],
+        coverage_events: list[dict],
+        queued: list[str] | None = None,
+    ) -> None:
+        """执行一轮 ``_fetch_and_notify`` 并汇总落库 / 入队 / 覆盖事件。"""
+
+        async def mock_save(item, wait=False):
+            saved.append(item.get("content", ""))
+
+        async def mock_put(item):
+            if queued is not None:
+                queued.append(item.get("content", ""))
+
+        async def mock_notify(update_type=None, data=None, **kwargs):
+            if update_type == NewsUpdateType.WINDOW_COVERAGE and isinstance(data, dict):
+                coverage_events.append(data)
+
+        svc.processing_queue = asyncio.Queue(maxsize=200)
+        with (
+            patch("data.external.news_fetcher.NewsFetcher.get_latest_global_news", side_effect=fetch),
+            patch(
+                "services.news_subscription_service.CacheManager.normalize_news_item",
+                side_effect=self._normalize,
+            ),
+            patch.object(svc.cache.market_dao, "save_market_news", mock_save),
+            patch.object(svc, "_notify_listeners", mock_notify),
+            patch.object(svc, "_safe_queue_put", mock_put),
+            patch("services.news_subscription_service.ConfigHandler.get_config", return_value=True),
+        ):
+            await svc._fetch_and_notify()
+
+    @pytest.mark.asyncio
+    async def test_unlinked_gap_force_advances_after_bounded_retries(self, svc):
+        """连续多轮补拉仍无法衔接 → 先登记不可恢复缺口（R21），再推进水位解除死锁（R22）。"""
+        from services.news_subscription_service import _NEWS_GAP_FORCE_ADVANCE_POLLS
+
+        svc._last_news_time = self.WATERMARK_T0
+        page_one = self._full_window()
+        calls: list[int] = []
+
+        async def fetch(limit=None, as_of=None, page=1):
+            calls.append(page)
+            return page_one if page == 1 else []
+
+        saved: list[str] = []
+        coverage_events: list[dict] = []
+
+        # 前 N-1 轮保持 D5-02 既有语义：缺口未补上不推进水位，并暴露截断状态。
+        for _ in range(_NEWS_GAP_FORCE_ADVANCE_POLLS - 1):
+            await self._poll(svc, fetch, saved=saved, coverage_events=coverage_events)
+            status = svc.get_news_window_status()
+            assert svc._last_news_time == self.WATERMARK_T0
+            assert status["window_truncated"] is True
+            assert status["oldest_covered"] == "2024-01-01 10:01:00"
+            assert status["unrecoverable_gaps"] == []
+
+        await self._poll(svc, fetch, saved=saved, coverage_events=coverage_events)
+
+        status = svc.get_news_window_status()
+        # 死锁解除：水位越过不可恢复缺口，单调推进到本批最新条目。
+        assert svc._last_news_time == "2024-01-01 10:20:00"
+        assert status["window_truncated"] is False
+        assert svc._unlinked_gap_polls == 0
+        # R21：缺口区间不得因水位推进而丢失，且随覆盖事件下发给下游。
+        gaps = status["unrecoverable_gaps"]
+        assert len(gaps) == 1
+        assert gaps[0]["missing_before"] == self.WATERMARK_T0
+        assert gaps[0]["oldest_covered"] == "2024-01-01 10:01:00"
+        assert gaps[0]["detected_at"]
+        assert coverage_events[-1]["window_truncated"] is False
+        assert coverage_events[-1]["unrecoverable_gaps"] == gaps
+
+        # 死锁解除后不再固定发起补拉：同一批（无更新）数据只有首屏一次请求。
+        calls.clear()
+        saved.clear()
+        await self._poll(svc, fetch, saved=saved, coverage_events=coverage_events)
+        assert calls == [1]
+        assert saved == []
+        assert svc._last_news_time == "2024-01-01 10:20:00"
+
+    @pytest.mark.asyncio
+    async def test_dirty_time_item_does_not_mask_gap(self, svc):
+        """首屏 1 条脏时间被剔除后过滤后长度 19 < limit，仍须识别为疑似缺口并补拉。"""
+        svc._last_news_time = self.WATERMARK_T0
+        page_one = [*self._full_window()[:-1], {"content": "dirty", "time": "not-a-time"}]
+        calls: list[int] = []
+
+        async def fetch(limit=None, as_of=None, page=1):
+            calls.append(page)
+            return page_one if page == 1 else []
+
+        saved: list[str] = []
+        coverage_events: list[dict] = []
+        await self._poll(svc, fetch, saved=saved, coverage_events=coverage_events)
+
+        status = svc.get_news_window_status()
+        assert calls == [1, 2]  # 旧实现用过滤后长度判窗口连续性，不会补拉
+        assert "dirty" not in saved  # 脏时间条目仍不落库（NI-F01）
+        assert svc._last_news_time == self.WATERMARK_T0
+        assert status["window_truncated"] is True
+        assert status["oldest_covered"] == "2024-01-01 10:02:00"
+        assert status["missing_before"] == self.WATERMARK_T0
+
+    @pytest.mark.asyncio
+    async def test_cross_source_backfill_duplicate_content_dropped(self, svc, caplog):
+        """补拉页（另一源）与首屏同文异时 → 按同一事件丢弃，不重复落库/入队。"""
+        svc._last_news_time = self.WATERMARK_T0
+        page_one = self._full_window()
+
+        async def fetch(limit=None, as_of=None, page=1):
+            if page == 1:
+                return page_one
+            return [{"content": "n20", "time": "2024-01-01 10:00:30", "source": "sina_7x24"}]
+
+        saved: list[str] = []
+        queued: list[str] = []
+        coverage_events: list[dict] = []
+        with caplog.at_level(logging.WARNING, logger="services.news_subscription_service"):
+            await self._poll(svc, fetch, saved=saved, coverage_events=coverage_events, queued=queued)
+
+        assert saved.count("n20") == 1
+        assert queued.count("n20") == 1
+        assert len(saved) == len(page_one)
+        assert any("cross-source duplicate" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_initial_sync_watermark_uses_max_time(self, svc):
+        """初始同步水位取 max(time)，不依赖上游降序返回的 news_list[0]。"""
+        news_list = [
+            {"content": "old", "time": "2024-01-01 09:30:00"},
+            {"content": "new", "time": "2024-01-01 10:00:00"},
+            {"content": "mid", "time": "2024-01-01 09:45:00"},
+        ]
+
+        async def fetch(limit=None, as_of=None, page=1):
+            return news_list
+
+        saved: list[str] = []
+        coverage_events: list[dict] = []
+        await self._poll(svc, fetch, saved=saved, coverage_events=coverage_events)
+
+        assert svc._last_news_time == "2024-01-01 10:00:00"
+        assert svc._last_news_content == "new"
+        assert sorted(saved) == ["mid", "new", "old"]
+
+    def test_unrecoverable_gap_records_are_bounded(self, svc):
+        """不可恢复缺口记录仅保留最近 N 条（暴露给下游但不无界增长）。"""
+        from services.news_subscription_service import _NEWS_UNRECOVERABLE_GAP_KEEP
+
+        for i in range(_NEWS_UNRECOVERABLE_GAP_KEEP + 2):
+            svc._record_unrecoverable_gap(missing_before=f"w{i}", oldest_covered=f"c{i}")
+
+        gaps = svc.get_news_window_status()["unrecoverable_gaps"]
+        assert len(gaps) == _NEWS_UNRECOVERABLE_GAP_KEEP
+        assert gaps[-1]["missing_before"] == f"w{_NEWS_UNRECOVERABLE_GAP_KEEP + 1}"
