@@ -6,13 +6,18 @@
   ``stock_us_spot_em``）：akshare 为同步 requests 实现，提交线程池后无法被
   ``asyncio.wait_for`` 取消，会持续占用 IO 池槽位直至自然返回（B16 迁移动机）。
   代价：接口漂移与反爬策略由本项目自维护。
+- 个股公告层（``_fetch_stock_news_core`` Layer 1）自 N3-5 起用**仓库自有巨潮公告内核**
+  （``data/external/news_sources/cninfo``，按个股过滤 + 同步 ``httpx.Client`` 直连）取
+  ``announcementTime`` 毫秒时间戳（D07-05 的 R24 时点精度根治：不再退化为纯日期）；
+  ``ak.stock_zh_a_disclosure_report_cninfo`` 降级为**同日回退层**，仅在巨潮官方层失败 /
+  无法按个股过滤时启用，其「仅日期 → CST 收盘线 15:00 + ``time_precision="day"``」语义不变。
 - 个股新闻层（``_fetch_stock_news_core`` Layer 2）自 N3-4 起用**新浪个股列表页**
   （``data/external/news_sources/sina_stock``，同步 ``httpx.Client`` 直连）替换
   ``ak.stock_news_em``：东财源被用户约束排除；新浪层为 httpx 直连，不接 akshare 限速器，
   同步请求在 IO 线程池内核中执行、不套 async 装饰器（R16：阻塞段不进事件循环）。
-- akshare 出站调用（仅剩 ``stock_zh_a_disclosure_report_cninfo`` 巨潮公告层）统一经
-  模块级共享限速器（``data/external/akshare_rate_limiter``）限速后提交线程池执行；
-  新增 akshare 调用须同样接入（review08-B4）。
+- akshare 出站调用（仅剩 ``stock_zh_a_disclosure_report_cninfo`` 公告回退层）统一经
+  模块级共享限速器（``data/external/akshare_rate_limiter``）限速后提交线程池执行，且仅在
+  回退层真正发起调用时消耗令牌；新增 akshare 调用须同样接入（review08-B4）。
 - ``get_latest_global_news`` 自 N3-4 起新增**新浪 7x24 回退**（``data/external/news_sources/sina_7x24``，
   ``httpx.AsyncClient`` async-native，可被外层 ``wait_for`` 取消）：CLS 成功且非空即返回，
   CLS 空数据 / 请求失败 / 熔断开启时回退新浪 7x24；回退源独立熔断计数（沿用 CLS 熔断模式）。
@@ -39,7 +44,7 @@ import httpx
 from cachetools import TTLCache
 
 from data.external.akshare_rate_limiter import get_akshare_rate_limiter
-from data.external.news_sources import sina_7x24, sina_stock
+from data.external.news_sources import cninfo, sina_7x24, sina_stock
 from utils.sanitizers import DataSanitizer
 from utils.log_decorators import log_async_operation, PerfThreshold
 from utils.thread_pool import TaskType, ThreadPoolManager
@@ -275,6 +280,16 @@ DAY_ONLY_PUBLISH_TIME = datetime.time(15, 0)
 TIME_PRECISION_DAY = "day"
 TIME_PRECISION_TIMESTAMP = "timestamp"
 
+# N3-5：个股公告层（巨潮官方层 + akshare 回退层）采集上界。
+# - 回看窗口与切换前 akshare 层一致（180 天，保证「近半年找不到公告」的语义不退化），两层共用；
+# - 单页 30 条（上游实测默认值）；巨潮官方层最多翻 _CNINFO_ANNOUNCEMENT_MAX_PAGES 页 = 最近 90 条；
+#   触顶且上游仍有更多时**显式告警**（不静默截断）；
+# - 单请求 5s + 整层 10s 预算（外层 wait_for 为 15s，避免单只股票耗尽 IO 池槽位）。
+_ANNOUNCEMENT_LOOKBACK_DAYS = 180
+_CNINFO_ANNOUNCEMENT_MAX_PAGES = 3
+_CNINFO_ANNOUNCEMENT_TIMEOUT_SECONDS = 5.0
+_CNINFO_ANNOUNCEMENT_BUDGET_SECONDS = 10.0
+
 
 def _is_day_precision(raw: str | None) -> bool:
     """公告时间原文是否只到日期（``YYYY-MM-DD``，<=10 字符）→ 时间精度为「日」。"""
@@ -344,46 +359,170 @@ def _cell_str(row: pd.Series, col: str | None) -> str:
     return str(val).strip()
 
 
-def _fetch_stock_news_core(
-    symbol: str,
-    ts_code: str,
-    *,
-    log_prefix: str = "",
-) -> tuple[list[dict], list[dict], dict[str, str]]:
-    """一次抓取并归一化 CNINFO 公告 + 新浪个股新闻（review08-D1 共享内核，N3-4 更新）。
+def _open_cninfo_client() -> httpx.Client:
+    """构造巨潮官方公告层的**同步**客户端（IO 线程池内核使用，不套 async 装饰器，R16）。"""
+    kwargs = cninfo.build_client_kwargs()
+    kwargs["timeout"] = _CNINFO_ANNOUNCEMENT_TIMEOUT_SECONDS
+    return httpx.Client(**kwargs)
 
-    返回 ``(announcement_docs, news_docs, coverage)``：
-    - 内部 doc 结构：``{"title", "publish_time"(UTC tz-naive datetime|None),
-      "time_precision"("day"|"timestamp"), "url", "content", "source_label"}``；
-      ``time_precision="day"`` 表示上游只给日期（``publish_time`` 为 CST 收盘线 15:00 的
-      保守标记，D07-05/R24），``"timestamp"`` 表示上游给出具体时刻；
-    - 不做 limit / 窗口过滤 / 空 title 过滤（由公开方法整形决定）；
-    - 单层失败返回该层空列表 + coverage 对应 ``"fail"``；**合法空表**（巨潮查询成功但 0 条公告 /
-      新浪包络合法但 0 条新闻）置 ``"ok"``——「区间内真实无事件」不得伪装成采集故障（D5-08，R21）；
-      新浪响应缺少 ``class="datelist"`` 包络（登录/拦截/错误页）则判 ``"fail"``，不吞成 ok；
-    - 日志文本经 ``log_prefix``
-      区分两个公开方法（``get_stock_news`` 传 ``""``，``get_stock_news_documents`` 传 ``"documents "``，
-      与各自历史日志逐字一致）。
-    - 本函数为**同步内核**（IO 线程池线程执行），不得套 async 装饰器（R16）。
+
+def _to_announcement_doc(doc: dict, symbol: str) -> dict | None:
+    """巨潮解析内核文档 → 内核内部 doc；``sec_code`` 与请求标的不符（防御性）返回 ``None``。
+
+    ``publish_time`` 来自 ``announcementTime``（毫秒时间戳）→ UTC tz-naive **精确时刻**，故
+    ``time_precision`` 恒为 ``"timestamp"``（与 D07-05 的 ``"day"`` 保守标记区分）；时间戳缺失时
+    保持 ``None``（R21：不得回填收盘线或臆造时刻），由下游窗口过滤统一计数丢弃。
     """
-    announcement_docs: list[dict] = []
-    news_docs: list[dict] = []
-    coverage = {"announcement": "fail", "news": "fail"}
+    sec_code = doc.get("sec_code")
+    if isinstance(sec_code, str) and sec_code and sec_code != symbol:
+        return None
+    return {
+        "title": doc.get("text") or "",
+        "publish_time": doc.get("publish_time"),
+        "time_precision": TIME_PRECISION_TIMESTAMP,
+        "url": doc.get("source_url") or "",
+        "content": "",
+        "source_label": "巨潮公告",
+    }
 
-    ak = _get_akshare()  # review08-B5: 惰性导入（内核在 IO 线程池中执行，不在启动路径）
 
-    # B3：本调用仅面向 A 股，固定传 "沪深京"（akshare market 另支持 港股/三板/基金/债券/监管/预披露，
-    # 非"仅支持该值"；本项目按业务范围固定 A 股口径）
-    market = "沪深京"
+def _has_next_page(page_info: dict, page_num: int) -> bool:
+    """分页信息是否表示还有下一页（``hasMore`` 优先，缺失时用 ``totalpages`` 兜底）。"""
+    has_more = page_info.get("has_more")
+    if isinstance(has_more, bool):
+        return has_more
+    total_pages = page_info.get("total_pages")
+    return isinstance(total_pages, int) and not isinstance(total_pages, bool) and page_num < total_pages
 
-    # Layer 1: 巨潮公告（announcement）
+
+def _screen_announcement_docs(
+    docs: list[dict], start_cst: datetime.date, now_cst: datetime.datetime
+) -> tuple[list[dict], int]:
+    """剔除时刻明显异常的条目（时间戳单位漂移 / 未来时间）并按时间降序排列。
+
+    返回 ``(有效 doc 列表, 丢弃条数)``。``publish_time`` 为 ``None`` 的条目**保留**（缺失时间由
+    下游窗口过滤统一计数处理，此处不得臆造时刻，R21）；只有落在回看窗口之外的**有值**时刻才算
+    异常（如上游把毫秒漂移成秒 → 时间落在 1970 年附近），必须剔除而不是带着错误时刻流入 AI
+    上下文 / 情绪桶（R24）。
+    """
+    lower = datetime.datetime.combine(start_cst, datetime.time(0, 0), tzinfo=CST_TZ).astimezone(datetime.UTC).replace(
+        tzinfo=None
+    ) - timedelta(days=1)
+    upper = now_cst.astimezone(datetime.UTC).replace(tzinfo=None) + timedelta(days=1)
+    kept: list[dict] = []
+    dropped = 0
+    for doc in docs:
+        publish_time = doc["publish_time"]
+        if publish_time is not None and (publish_time < lower or publish_time > upper):
+            dropped += 1
+            continue
+        kept.append(doc)
+    # 降序：缺失时间的条目排末尾（不参与时间比较，避免与 naive datetime 混比）
+    timed = [doc for doc in kept if doc["publish_time"] is not None]
+    untimed = [doc for doc in kept if doc["publish_time"] is None]
+    timed.sort(key=lambda doc: doc["publish_time"], reverse=True)
+    return timed + untimed, dropped
+
+
+def _fetch_cninfo_announcements(symbol: str, ts_code: str, *, log_prefix: str = "") -> list[dict] | None:
+    """巨潮官方公告层（毫秒精度，N3-5）：成功返回内部 doc 列表（**可为空** = 区间内真实无公告）。
+
+    层不可用（网络失败 / 响应结构漂移 / 股票列表取不到 ``orgId`` / 无法按个股过滤）返回 ``None``，
+    由调用方回落 akshare 日期精度层（D07-05 的兜底语义保持）。失败**不**伪装成「无公告」，
+    合法空结果也**不**伪装成失败（D5-08，R21）。本函数为同步实现（IO 线程池内核，R16）。
+    """
+    now_cst = get_now()
+    end_date = now_cst.strftime("%Y-%m-%d")
+    start_cst = (now_cst - timedelta(days=_ANNOUNCEMENT_LOOKBACK_DAYS)).date()
     try:
+        with _open_cninfo_client() as client:
+            org_id = cninfo.fetch_org_id_sync(client, symbol)
+            if org_id is None:
+                logger.warning(
+                    "[News] %sCNINFO stock list has no orgId for %s, falling back to akshare layer",
+                    log_prefix,
+                    ts_code,
+                )
+                return None
+            stock_param = cninfo.build_stock_param(symbol, org_id)
+            docs: list[dict] = []
+            deadline = time.monotonic() + _CNINFO_ANNOUNCEMENT_BUDGET_SECONDS
+            truncated = False
+            for page_num in range(1, _CNINFO_ANNOUNCEMENT_MAX_PAGES + 1):
+                payload = cninfo.fetch_page_sync(
+                    client,
+                    cninfo.DEFAULT_COLUMN,
+                    start_cst,
+                    end_date,
+                    page_num=page_num,
+                    stock=stock_param,
+                )
+                if not cninfo.has_expected_envelope(payload):
+                    logger.warning(
+                        "[News] %sCNINFO announcement payload missing expected envelope for %s (page %d), "
+                        "falling back to akshare layer",
+                        log_prefix,
+                        ts_code,
+                        page_num,
+                    )
+                    return None
+                page_docs, page_info = cninfo.parse_announcement_payload(payload)
+                for raw_doc in page_docs:
+                    doc = _to_announcement_doc(raw_doc, symbol)
+                    if doc is not None:
+                        docs.append(doc)
+                if not _has_next_page(page_info, page_num):
+                    break
+                if page_num >= _CNINFO_ANNOUNCEMENT_MAX_PAGES or time.monotonic() >= deadline:
+                    truncated = True
+                    break
+            if truncated:
+                logger.warning(
+                    "[News] %sCNINFO announcements for %s truncated at %d page(s) (upstream still has more); "
+                    "older entries are not fetched",
+                    log_prefix,
+                    ts_code,
+                    _CNINFO_ANNOUNCEMENT_MAX_PAGES,
+                )
+            screened, dropped = _screen_announcement_docs(docs, start_cst, now_cst)
+            if dropped:
+                logger.warning(
+                    "[News] %sDropped %d CNINFO announcement(s) for %s with implausible announcementTime "
+                    "(outside the %d-day lookback window)",
+                    log_prefix,
+                    dropped,
+                    ts_code,
+                    _ANNOUNCEMENT_LOOKBACK_DAYS,
+                )
+            return screened
+    except Exception as e:
+        _log_with_severity(
+            e,
+            f"[News] {log_prefix}CNINFO announcement layer failed for %s: %s",
+            ts_code,
+            DataSanitizer.sanitize_error(e),
+        )
+        return None
+
+
+def _fetch_akshare_announcements(symbol: str, ts_code: str, *, log_prefix: str = "") -> tuple[list[dict], str]:
+    """akshare 巨潮公告**回退层**（仅日期精度，D07-05 兜底语义逐字保留）。
+
+    返回 ``(docs, coverage)``：``coverage`` 为 ``"ok"``（成功，含合法空表）/ ``"fail"``。仅在巨潮
+    官方层不可用时调用；限速令牌在此**按需**消耗（pandas 全局锁外，review08-B4-FIND-03）。
+    """
+    docs: list[dict] = []
+    try:
+        get_akshare_rate_limiter().consume(1)
+        ak = _get_akshare()  # review08-B5: 惰性导入（内核在 IO 线程池中执行，不在启动路径）
+        # B3：本调用仅面向 A 股，固定传 "沪深京"（akshare market 另支持 港股/三板/基金/债券/监管/预披露，
+        # 非"仅支持该值"；本项目按业务范围固定 A 股口径）
+        market = "沪深京"
         # Get last 6 months to ensure we find *something* (e.g. quarterly reports)
         end_date = get_now().strftime("%Y%m%d")
-        start_date = (get_now() - timedelta(days=180)).strftime("%Y%m%d")
+        start_date = (get_now() - timedelta(days=_ANNOUNCEMENT_LOOKBACK_DAYS)).strftime("%Y%m%d")
 
         # review08-B4-FIND-03 / N3-4：pandas string_storage workaround 收窄至 akshare 调用本身
-        # （新浪个股层为 httpx 直连，不经 pandas/akshare，无需包裹）
         df_cninfo = _run_with_python_string_storage(
             lambda: _ensure_dataframe(
                 ak.stock_zh_a_disclosure_report_cninfo(
@@ -396,46 +535,87 @@ def _fetch_stock_news_core(
             )
         )
 
-        if df_cninfo is not None:
-            if df_cninfo.empty:
-                # 合法空表：查询成功但区间内无公告 → 不是采集故障（D5-08，R21）
-                coverage["announcement"] = "ok"
-            else:
-                # Column names may vary by akshare version or encoding.
-                # Known structure: [代码, 简称, 公告标题, 公告时间, 公告链接]
-                # We use name-based lookup with positional fallback.
-                cols = list(df_cninfo.columns)
-                title_col = "公告标题" if "公告标题" in cols else (cols[2] if len(cols) > 2 else None)
-                time_col = "公告时间" if "公告时间" in cols else (cols[3] if len(cols) > 3 else None)
-                url_col = "公告链接" if "公告链接" in cols else None
-                if title_col:
-                    for _, row in df_cninfo.iterrows():
-                        title = _cell_str(row, title_col)
-                        raw_date = _cell_str(row, time_col)
-                        announcement_docs.append(
-                            {
-                                "title": title,
-                                # 仅日期 → 补 CST 收盘线 15:00 作保守标记后转 UTC naive
-                                # （D07-05，R24：披露时刻未知时不得回填 00:00）；含时间则原样解析
-                                "publish_time": _parse_news_time(raw_date, day_only=True),
-                                # D07-05：显式标注时间精度，供窗口过滤按 CST 日期比较上界
-                                # （避免当日 15:00 前抓取把「今日公告」误判为未来条目剔除）
-                                "time_precision": (
-                                    TIME_PRECISION_DAY if _is_day_precision(raw_date) else TIME_PRECISION_TIMESTAMP
-                                ),
-                                # 缺失链接清洗为空串 → get_stock_news_documents 统一转 None（D03-07）
-                                "url": _cell_str(row, url_col),
-                                "content": "",
-                                "source_label": "巨潮公告",
-                            }
-                        )
-                    coverage["announcement"] = "ok"
+        if df_cninfo is None:
+            return docs, "fail"
+        if df_cninfo.empty:
+            # 合法空表：查询成功但区间内无公告 → 不是采集故障（D5-08，R21）
+            return docs, "ok"
+        # Column names may vary by akshare version or encoding.
+        # Known structure: [代码, 简称, 公告标题, 公告时间, 公告链接]
+        # We use name-based lookup with positional fallback.
+        cols = list(df_cninfo.columns)
+        title_col = "公告标题" if "公告标题" in cols else (cols[2] if len(cols) > 2 else None)
+        time_col = "公告时间" if "公告时间" in cols else (cols[3] if len(cols) > 3 else None)
+        url_col = "公告链接" if "公告链接" in cols else None
+        if not title_col:
+            return docs, "fail"
+        for _, row in df_cninfo.iterrows():
+            title = _cell_str(row, title_col)
+            raw_date = _cell_str(row, time_col)
+            docs.append(
+                {
+                    "title": title,
+                    # 仅日期 → 补 CST 收盘线 15:00 作保守标记后转 UTC naive
+                    # （D07-05，R24：披露时刻未知时不得回填 00:00）；含时间则原样解析
+                    "publish_time": _parse_news_time(raw_date, day_only=True),
+                    # D07-05：显式标注时间精度，供窗口过滤按 CST 日期比较上界
+                    # （避免当日 15:00 前抓取把「今日公告」误判为未来条目剔除）
+                    "time_precision": TIME_PRECISION_DAY if _is_day_precision(raw_date) else TIME_PRECISION_TIMESTAMP,
+                    # 缺失链接清洗为空串 → get_stock_news_documents 统一转 None（D03-07）
+                    "url": _cell_str(row, url_col),
+                    "content": "",
+                    "source_label": "巨潮公告",
+                }
+            )
+        return docs, "ok"
     except Exception as e:
         _log_with_severity(
             e,
             f"[News] {log_prefix}CNINFO disclosure failed for %s: %s",
             ts_code,
             DataSanitizer.sanitize_error(e),
+        )
+        return docs, "fail"
+
+
+def _fetch_stock_news_core(
+    symbol: str,
+    ts_code: str,
+    *,
+    log_prefix: str = "",
+) -> tuple[list[dict], list[dict], dict[str, str]]:
+    """一次抓取并归一化 CNINFO 公告 + 新浪个股新闻（review08-D1 共享内核，N3-5 更新）。
+
+    返回 ``(announcement_docs, news_docs, coverage)``：
+    - 公告层为**主备两段**：巨潮官方 API（``cninfo``，毫秒精度，``time_precision="timestamp"``）
+      为主，失败时回落 akshare 巨潮日期精度层（``time_precision="day"`` 的 15:00 保守标记，
+      D07-05/R24）；
+    - 内部 doc 结构：``{"title", "publish_time"(UTC tz-naive datetime|None),
+      "time_precision"("day"|"timestamp"), "url", "content", "source_label"}``；
+      ``time_precision="day"`` 表示上游只给日期（``publish_time`` 为 CST 收盘线 15:00 的
+      保守标记，D07-05/R24），``"timestamp"`` 表示上游给出具体时刻；
+    - 不做 limit / 窗口过滤 / 空 title 过滤（由公开方法整形决定）；
+    - 单层失败返回该层空列表 + coverage 对应 ``"fail"``；**合法空表**（公告层查询成功但 0 条 /
+      新浪包络合法但 0 条新闻）置 ``"ok"``——「区间内真实无事件」不得伪装成采集故障（D5-08，R21）；
+      新浪响应缺少 ``class="datelist"`` 包络（登录/拦截/错误页）则判 ``"fail"``，不吞成 ok；
+    - 日志文本经 ``log_prefix``
+      区分两个公开方法（``get_stock_news`` 传 ``""``，``get_stock_news_documents`` 传 ``"documents "``，
+      与各自历史日志逐字一致）。
+    - 本函数为**同步内核**（IO 线程池线程执行），不得套 async 装饰器（R16）。
+    """
+    announcement_docs: list[dict] = []
+    news_docs: list[dict] = []
+    coverage = {"announcement": "fail", "news": "fail"}
+
+    # Layer 1: 巨潮公告（N3-5：官方 API 毫秒精度为主，akshare 日期精度层为同日回退）
+    cninfo_docs = _fetch_cninfo_announcements(symbol, ts_code, log_prefix=log_prefix)
+    if cninfo_docs is not None:
+        announcement_docs = cninfo_docs
+        # 官方层成功（含区间内真实 0 条）即定案：不再调用 akshare 回退层
+        coverage["announcement"] = "ok"
+    else:
+        announcement_docs, coverage["announcement"] = _fetch_akshare_announcements(
+            symbol, ts_code, log_prefix=log_prefix
         )
 
     # Layer 2: 新浪个股新闻列表页（news，N3-4 替换 ak.stock_news_em）
@@ -627,8 +807,9 @@ def _cls_has_expected_envelope(payload: object) -> bool:
 
 class NewsFetcher:
     """
-    Fetches news data using AKShare (CNINFO) and direct robust Sina/CLS clients.
-    Replaces blocked EastMoney interfaces (N3-4: stock news layer switched to Sina).
+    Fetches news data using CNINFO official announcements (akshare fallback) and direct robust
+    Sina/CLS clients. Replaces blocked EastMoney interfaces (N3-4: stock news layer switched to Sina;
+    N3-5: announcement layer switched to the in-repo cninfo kernel).
     """
 
     @staticmethod
@@ -639,11 +820,12 @@ class NewsFetcher:
     async def get_stock_news(ts_code: str | None, limit: int | None = 5, as_of: date | None = None):
         """
         Fetch specific stock news using a dual-layer strategy:
-        1. 巨潮公告 (stock_zh_a_disclosure_report_cninfo) - Official exchange filings (Highest quality)
+        1. 巨潮公告 (cninfo 官方 API, N3-5) - Official exchange filings, 毫秒级 announcementTime；
+           失败时回落 akshare ``stock_zh_a_disclosure_report_cninfo``（仅日期精度，D07-05 兜底语义）
         2. 新浪个股列表页 (sina_stock, N3-4) - Fallback to stock news list (Lower quality, more noise)
 
-        巨潮层经 pyarrow string_storage workaround 保证 pandas 兼容；新浪层为同步 httpx 直连
-        （IO 线程池内核执行，不套 async 装饰器）。
+        akshare 回退层经 pyarrow string_storage workaround 保证 pandas 兼容；巨潮官方层与新浪层
+        为同步 httpx 直连（IO 线程池内核执行，不套 async 装饰器）。
 
         as_of: When set to a historical date, returns empty list to prevent
         look-ahead bias in backtesting / AI context construction.
@@ -657,7 +839,7 @@ class NewsFetcher:
         # Extract symbol without suffix suffix for standard AKShare calls
         symbol = ts_code.split(".")[0]
 
-        # Run the IO bound akshare calls in the thread pool
+        # Run the IO bound calls in the thread pool
         def _fetch():
             def _shape(doc: dict) -> dict:
                 return {
@@ -667,11 +849,9 @@ class NewsFetcher:
                 }
 
             try:
-                # review08-B4-FIND-03 / N3-4: 令牌在 pandas 全局锁（_pd_options_lock）外一次性
-                # 预留（仅巨潮 akshare 层 1 个），避免限速 sleep 计入临界区、放大并发
-                # 批量抓取时的锁等待（等锁 >10s 即 TimeoutError → 静默降级）。consume() 在
-                # IO 线程池线程执行，同步阻塞不阻塞事件循环（R16）；新增 akshare 数据层须同步调整预留数。
-                get_akshare_rate_limiter().consume(1)
+                # N3-5：akshare 限速令牌改由回退层按需消耗（官方层 httpx 直连不接限速器），
+                # 避免官方层命中时白占全局 akshare 配额；consume() 仍在 IO 线程池线程执行、
+                # 且位于 pandas 全局锁外（review08-B4-FIND-03）。
                 announcement_docs, news_docs, _coverage = _fetch_stock_news_core(symbol, ts_code)
             except Exception as outer_e:
                 _log_with_severity(
@@ -722,7 +902,8 @@ class NewsFetcher:
         window_days: int = 30,
         limit: int = 50,
     ) -> dict:
-        """合并个股新闻：巨潮公告 + 新浪个股新闻（非二选一回退，N3-4 起 news 层为新浪）。
+        """合并个股新闻：巨潮公告 + 新浪个股新闻（非二选一回退，N3-5 公告层为官方 API 毫秒精度，
+        失败时回落 akshare 日期精度层；news 层自 N3-4 起为新浪）。
 
         返回 ``{"docs": [...], "coverage": {"announcement": "ok"/"fail", "news": "ok"/"fail"}}``。
         每个 doc 含：ts_code / source_kind（announcement|news）/ title / publish_time（UTC tz-naive datetime，
@@ -749,8 +930,7 @@ class NewsFetcher:
             coverage = {"announcement": "fail", "news": "fail"}
 
             try:
-                # review08-B4-FIND-03 / N3-4: 同 get_stock_news，令牌在 pandas 全局锁外预留（仅巨潮层 1）。
-                get_akshare_rate_limiter().consume(1)
+                # N3-5：同 get_stock_news，akshare 令牌改由公告回退层按需消耗（官方层 httpx 直连）。
                 announcement_docs, news_docs, coverage = _fetch_stock_news_core(
                     symbol, ts_code, log_prefix="documents "
                 )

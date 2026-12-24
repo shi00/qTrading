@@ -3,12 +3,14 @@
 
 import datetime
 import logging
+import time
 
 import numpy as np
 import pytest
 import pandas as pd
 from unittest.mock import patch, MagicMock, AsyncMock
 
+import data.external.news_fetcher as nf_mod
 from data.external.news_fetcher import NewsFetcher, _cell_str, _parse_news_time
 from data.news_match import dedupe_documents
 from utils.time_utils import CST_TZ, to_utc_for_db
@@ -17,6 +19,11 @@ pytestmark = [pytest.mark.unit, pytest.mark.no_auto_mock]
 
 # N3-4 patch 目标与 HTML 构造（与 test_news_fetcher.py 同款）
 _SINA_FETCH_SYNC = "data.external.news_sources.sina_stock.fetch_page_sync"
+# N3-5：巨潮官方公告层的接缝（默认钉为「不可用」，让既有断言继续覆盖 akshare 回退层语义）
+_CNINFO_LAYER = "data.external.news_fetcher._fetch_cninfo_announcements"
+_CNINFO_OPEN_CLIENT = "data.external.news_fetcher._open_cninfo_client"
+_CNINFO_FETCH_PAGE_SYNC = "data.external.news_sources.cninfo.fetch_page_sync"
+_CNINFO_FETCH_ORG_ID_SYNC = "data.external.news_sources.cninfo.fetch_org_id_sync"
 _DATELIST_OPEN = '<div class="datelist"><ul>'
 _DATELIST_CLOSE = "</ul></div>"
 
@@ -51,6 +58,15 @@ def _mock_akshare_shared_limiter():
     mock_limiter.consume = MagicMock()
     with patch("data.external.news_fetcher.get_akshare_rate_limiter", return_value=mock_limiter):
         yield
+
+
+@pytest.fixture(autouse=True)
+def _disable_cninfo_announcement_layer(monkeypatch):
+    """N3-5：把巨潮官方公告层钉为「不可用」，既有断言继续覆盖 akshare 回退层（D07-05）语义。
+
+    官方层自身行为由 ``TestCninfoAnnouncementLayer`` 覆盖（该类覆盖本 fixture 以使用真实实现）。
+    """
+    monkeypatch.setattr(_CNINFO_LAYER, lambda *args, **kwargs: None)
 
 
 # ---------- D03-07：巨潮公告单元格清洗（NaN/None 不得字符串化为 "nan"/"None"） ----------
@@ -444,3 +460,282 @@ class TestDayPrecisionWindowBound:
             result = await NewsFetcher.get_stock_news_documents("000001.SZ", window_days=30, limit=50)
 
         assert result["docs"] == []
+
+
+# ---------- N3-5：巨潮官方公告层（毫秒精度，按个股过滤 + 分页 + 降级） ----------
+_ORG_ID = "9900045234"
+
+
+class _FakeCninfoClient:
+    """满足 ``with _open_cninfo_client() as client`` 的最简同步客户端替身。"""
+
+    def __enter__(self) -> "_FakeCninfoClient":
+        return self
+
+    def __exit__(self, *exc_info: object) -> bool:
+        return False
+
+
+def _recent_ms(minutes_ago: int = 30) -> tuple[int, datetime.datetime]:
+    """构造「当前时刻前 N 分钟」的毫秒时间戳 + 其对应的 UTC tz-naive 期望值。"""
+    moment = datetime.datetime.now(datetime.UTC) - datetime.timedelta(minutes=minutes_ago)
+    milliseconds = int(moment.timestamp() * 1000)
+    expected = datetime.datetime.fromtimestamp(milliseconds / 1000.0, tz=datetime.UTC).replace(tzinfo=None)
+    return milliseconds, expected
+
+
+def _announcement(
+    announcement_id: str,
+    *,
+    sec_code: str = "300638",
+    milliseconds: int | None = None,
+    title: str = "关于获得药品注册证书的公告",
+    adjunct: str = "/finalpage/2026-09-28/1225586203.PDF",
+) -> dict:
+    return {
+        "announcementId": announcement_id,
+        "secCode": sec_code,
+        "secName": "广和通",
+        "announcementTitle": title,
+        "announcementTime": milliseconds,
+        "adjunctUrl": adjunct,
+        "pageColumn": "SZCY",
+    }
+
+
+def _page(announcements: list[dict], *, total: int = 1, has_more: bool = False, total_pages: int = 1) -> dict:
+    return {
+        "announcements": announcements,
+        "totalRecordNum": total,
+        "totalAnnouncement": total,
+        "hasMore": has_more,
+        "totalpages": total_pages,
+    }
+
+
+class TestCninfoAnnouncementLayer:
+    """巨潮官方公告层：按个股过滤、毫秒精度标注、分页边界与失败降级（N3-5 / R24 / R21）。"""
+
+    @pytest.fixture(autouse=True)
+    def _disable_cninfo_announcement_layer(self):
+        """覆盖模块级同名 autouse：本类直接测试官方层真实实现（不钉为不可用）。"""
+        yield
+
+    def test_per_stock_filter_and_exact_precision(self):
+        """按个股过滤参数正确；``announcementTime`` 毫秒 → 精确时刻 + ``time_precision="timestamp"``。"""
+        milliseconds, expected = _recent_ms()
+        payload = _page([_announcement("1225586203", milliseconds=milliseconds)])
+        fetch_page = MagicMock(return_value=payload)
+
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, fetch_page),
+        ):
+            docs = nf_mod._fetch_cninfo_announcements("300638", "300638.SZ")
+
+        assert docs is not None
+        assert len(docs) == 1
+        doc = docs[0]
+        # 毫秒时间戳 = 精确时刻：不得标注为 day（R21：精度不得伪装，也不得降级标注）
+        assert doc["time_precision"] == "timestamp"
+        assert doc["publish_time"] == expected
+        assert doc["publish_time"].tzinfo is None
+        assert doc["source_label"] == "巨潮公告"
+        assert doc["url"] == "https://static.cninfo.com.cn/finalpage/2026-09-28/1225586203.PDF"
+
+        # 请求形态：按个股过滤（stock=代码,orgId）+ 沪深京板块列 + 回看窗口
+        args, kwargs = fetch_page.call_args
+        assert args[1] == "szse"
+        assert kwargs["stock"] == f"300638,{_ORG_ID}"
+        assert kwargs["page_num"] == 1
+
+    def test_announcement_of_other_stock_is_dropped(self):
+        """防御性：按个股过滤后仍出现他股条目时不得错误归属到当前标的（R24）。"""
+        milliseconds, _ = _recent_ms()
+        payload = _page([_announcement("1", sec_code="000001", milliseconds=milliseconds)])
+
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, MagicMock(return_value=payload)),
+        ):
+            docs = nf_mod._fetch_cninfo_announcements("300638", "300638.SZ")
+
+        assert docs == []
+
+    def test_paginates_until_has_more_false(self):
+        """分页：``hasMore=True`` 时继续翻页，``hasMore=False`` 立即停止。"""
+        first_ms, _ = _recent_ms(10)
+        second_ms, _ = _recent_ms(20)
+        pages = [
+            _page([_announcement("1", milliseconds=first_ms)], total=2, has_more=True, total_pages=2),
+            _page([_announcement("2", milliseconds=second_ms)], total=2, has_more=False, total_pages=2),
+        ]
+        fetch_page = MagicMock(side_effect=pages)
+
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, fetch_page),
+        ):
+            docs = nf_mod._fetch_cninfo_announcements("300638", "300638.SZ")
+
+        assert fetch_page.call_count == 2
+        assert [call.kwargs["page_num"] for call in fetch_page.call_args_list] == [1, 2]
+        assert docs is not None
+        assert len(docs) == 2
+        # 时间降序（最新在前）
+        assert docs[0]["publish_time"] >= docs[1]["publish_time"]
+
+    def test_truncates_at_max_pages_with_warning(self, caplog):
+        """分页上限：触顶且上游仍有更多时显式告警（不静默截断成「无公告」）。"""
+        milliseconds, _ = _recent_ms()
+        payload = _page([_announcement("1", milliseconds=milliseconds)], total=999, has_more=True, total_pages=34)
+        fetch_page = MagicMock(return_value=payload)
+
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, fetch_page),
+            caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"),
+        ):
+            docs = nf_mod._fetch_cninfo_announcements("300638", "300638.SZ")
+
+        assert fetch_page.call_count == nf_mod._CNINFO_ANNOUNCEMENT_MAX_PAGES
+        assert docs is not None and len(docs) == nf_mod._CNINFO_ANNOUNCEMENT_MAX_PAGES
+        assert any("truncated at" in record.getMessage() for record in caplog.records)
+
+    def test_budget_exhaustion_stops_pagination_with_warning(self, caplog):
+        """时间预算耗尽：停止翻页并告警（避免单只股票耗尽 IO 池槽位）。"""
+        milliseconds, _ = _recent_ms()
+        payload = _page([_announcement("1", milliseconds=milliseconds)], total=999, has_more=True, total_pages=34)
+        fetch_page = MagicMock(return_value=payload)
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, fetch_page),
+            patch.object(nf_mod, "_CNINFO_ANNOUNCEMENT_BUDGET_SECONDS", -1.0),
+            caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"),
+        ):
+            nf_mod._fetch_cninfo_announcements("300638", "300638.SZ")
+
+        assert fetch_page.call_count == 1
+        assert any("truncated at" in record.getMessage() for record in caplog.records)
+
+    def test_unexpected_envelope_returns_none(self):
+        """响应结构漂移（缺 envelope）→ 返回 None 交由 akshare 回退层（不得当作「无公告」）。"""
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, MagicMock(return_value={"unexpected": "login-page"})),
+        ):
+            assert nf_mod._fetch_cninfo_announcements("300638", "300638.SZ") is None
+
+    def test_transport_error_returns_none(self):
+        """网络/HTTP 异常 → 返回 None（不抛出、不伪装成空结果）。"""
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, MagicMock(side_effect=RuntimeError("net down"))),
+        ):
+            assert nf_mod._fetch_cninfo_announcements("300638", "300638.SZ") is None
+
+    def test_missing_org_id_returns_none(self):
+        """股票列表取不到 orgId（非沪深京 / 退市 / 列表漂移）→ 返回 None 回落 akshare 层。"""
+        fetch_page = MagicMock()
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=None),
+            patch(_CNINFO_FETCH_PAGE_SYNC, fetch_page),
+        ):
+            assert nf_mod._fetch_cninfo_announcements("300638", "300638.SZ") is None
+        fetch_page.assert_not_called()
+
+    def test_valid_empty_payload_returns_empty_list(self):
+        """合法空结果（查询成功但区间内无公告）→ 空列表而非 None（D5-08 / R21）。"""
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, MagicMock(return_value=_page([], total=0, has_more=False))),
+        ):
+            assert nf_mod._fetch_cninfo_announcements("300638", "300638.SZ") == []
+
+    def test_missing_announcement_time_keeps_none_and_is_not_faked(self, caplog):
+        """``announcementTime`` 缺失 → ``publish_time=None``（R21：不得回填收盘线/当前时刻）。"""
+        payload = _page([_announcement("1", milliseconds=None)])
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, MagicMock(return_value=payload)),
+            caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"),
+        ):
+            docs = nf_mod._fetch_cninfo_announcements("300638", "300638.SZ")
+
+        assert docs is not None
+        assert len(docs) == 1
+        assert docs[0]["publish_time"] is None
+
+    def test_non_millisecond_timestamp_dropped_as_implausible(self, caplog):
+        """上游把毫秒漂移成秒时时间落在 1970 年 → 按异常剔除并告警（不得带错误时刻入库，R24）。"""
+        seconds_value = int(time.time())  # 若被当作毫秒解析 → 1970-01-21 附近
+        payload = _page([_announcement("1", milliseconds=seconds_value)])
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(_CNINFO_FETCH_PAGE_SYNC, MagicMock(return_value=payload)),
+            caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"),
+        ):
+            docs = nf_mod._fetch_cninfo_announcements("300638", "300638.SZ")
+
+        assert docs == []
+        assert any("implausible announcementTime" in record.getMessage() for record in caplog.records)
+
+    def test_has_next_page_falls_back_to_total_pages(self):
+        """``hasMore`` 缺失时用 ``totalpages`` 兜底判定是否有下一页（结构漂移下不丢页）。"""
+        assert nf_mod._has_next_page({"has_more": None, "total_pages": 3}, 1) is True
+        assert nf_mod._has_next_page({"has_more": False, "total_pages": 3}, 2) is False
+        assert nf_mod._has_next_page({}, 1) is False
+
+    def test_akshare_layer_returns_fail_when_result_is_none(self):
+        """回退层：akshare 返回非 DataFrame/列表（``_ensure_dataframe`` → None）判 fail，不吞成 ok。"""
+        with (
+            patch("data.external.news_fetcher._get_akshare") as mock_get_ak,
+            patch("data.external.news_fetcher._run_with_python_string_storage", side_effect=lambda f: f()),
+        ):
+            mock_get_ak.return_value.stock_zh_a_disclosure_report_cninfo.return_value = None
+            assert nf_mod._fetch_akshare_announcements("300638", "300638.SZ") == ([], "fail")
+
+    def test_open_cninfo_client_uses_short_timeout_and_form_headers(self):
+        """同步客户端复用巨潮 UA/Referer 头并使用 5s 短超时（在外层 wait_for 15s 之内）。"""
+        client = nf_mod._open_cninfo_client()
+        try:
+            assert client.timeout.read == nf_mod._CNINFO_ANNOUNCEMENT_TIMEOUT_SECONDS
+            assert client.headers["X-Requested-With"] == "XMLHttpRequest"
+            assert client.headers["Content-Type"].startswith("application/x-www-form-urlencoded")
+        finally:
+            client.close()
+
+    @pytest.mark.asyncio
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch(_SINA_FETCH_SYNC, return_value='<div class="datelist"><ul></ul></div>')
+    @patch("data.external.news_fetcher._get_akshare")
+    async def test_official_layer_wins_and_akshare_not_called(self, mock_get_ak, mock_sina_fetch, mock_tpm):
+        """官方层成功（含空）即定案：不调用 akshare；毫秒精度随 docs 透传到 documents 口径。"""
+        milliseconds, expected = _recent_ms()
+        _run_tpm_inline(mock_tpm)
+        with (
+            patch(_CNINFO_OPEN_CLIENT, return_value=_FakeCninfoClient()),
+            patch(_CNINFO_FETCH_ORG_ID_SYNC, return_value=_ORG_ID),
+            patch(
+                _CNINFO_FETCH_PAGE_SYNC, MagicMock(return_value=_page([_announcement("1", milliseconds=milliseconds)]))
+            ),
+        ):
+            result = await NewsFetcher.get_stock_news_documents("300638.SZ", window_days=30, limit=50)
+
+        assert result["coverage"] == {"announcement": "ok", "news": "ok"}
+        ann = next(d for d in result["docs"] if d["source_kind"] == "announcement")
+        assert ann["time_precision"] == "timestamp"
+        assert ann["publish_time"] == expected
+        assert ann["url"] == "https://static.cninfo.com.cn/finalpage/2026-09-28/1225586203.PDF"
+        mock_get_ak.return_value.stock_zh_a_disclosure_report_cninfo.assert_not_called()

@@ -284,6 +284,30 @@ def test_parse_announcement_payload_skips_malformed_items():
 
 
 # --------------------------------------------------------------------------- #
+# has_expected_envelope（在线公告层用它区分「真实空」与「结构漂移」）
+# --------------------------------------------------------------------------- #
+def test_has_expected_envelope_accepts_empty_and_null_announcements():
+    assert cninfo.has_expected_envelope({"announcements": [], "totalRecordNum": 0}) is True
+    assert cninfo.has_expected_envelope({"announcements": None, "totalRecordNum": 7}) is True
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        "x",
+        [],
+        {},
+        {"announcements": [], "totalRecordNum": "7"},  # 分页字段类型漂移
+        {"announcements": [], "totalRecordNum": True},  # bool 不得当作整数总数
+        {"announcements": "bad", "totalRecordNum": 1},  # 列表字段漂移（登录页 / schema 变更）
+    ],
+)
+def test_has_expected_envelope_rejects_drifted_payload(payload):
+    assert cninfo.has_expected_envelope(payload) is False
+
+
+# --------------------------------------------------------------------------- #
 # fetch_page
 # --------------------------------------------------------------------------- #
 class _FakeResponse:
@@ -343,3 +367,182 @@ async def test_fetch_page_propagates_http_status_error():
     with pytest.raises(httpx.HTTPStatusError) as excinfo:
         await cninfo.fetch_page(_as_client(client))
     assert excinfo.value.response.status_code == 500
+
+
+# --------------------------------------------------------------------------- #
+# 按个股过滤（stock 参数）+ 同步客户端（N3-5）
+# --------------------------------------------------------------------------- #
+def test_build_query_params_includes_stock_only_when_present():
+    stock = cninfo.build_stock_param("300638", "9900045234")
+    with_stock = cninfo.build_query_params("szse", "2026-09-28", "2026-09-29", stock=stock)
+    assert with_stock["stock"] == "300638,9900045234"
+    assert "stock" not in cninfo.build_query_params("szse", "2026-09-28", "2026-09-29")
+
+
+@pytest.mark.parametrize(
+    ("sec_code", "org_id"),
+    [
+        ("30063", "9900045234"),  # 非 6 位
+        ("3006388", "9900045234"),  # 7 位
+        ("30063a", "9900045234"),  # 含字母
+        ("300638", ""),  # orgId 缺失
+        ("300638", "99000;drop"),  # orgId 含参数注入字符
+        ("300638", "../../etc"),  # orgId 路径片段
+        (None, "9900045234"),
+    ],
+)
+def test_build_stock_param_rejects_invalid_components(sec_code, org_id):
+    with pytest.raises(ValueError) as excinfo:
+        cninfo.build_stock_param(sec_code, org_id)
+    assert "6-digit code and alnum orgId" in str(excinfo.value)
+
+
+def test_build_stock_param_returns_code_and_org_id():
+    assert cninfo.build_stock_param("300638", " 9900045234 ") == "300638,9900045234"
+
+
+def test_parse_stock_list_payload_maps_code_to_org_id():
+    payload = {"stockList": [{"code": "300638", "orgId": "9900045234"}, {"code": "000001", "orgId": "gssz0000001"}]}
+    assert cninfo.parse_stock_list_payload(payload) == {"300638": "9900045234", "000001": "gssz0000001"}
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        None,
+        123,
+        "x",
+        {},
+        {"stockList": "bad"},
+        {"stockList": [None, "x", {"code": "300638"}, {"orgId": "9900045234"}]},
+    ],
+)
+def test_parse_stock_list_payload_bad_input_returns_empty(payload):
+    assert cninfo.parse_stock_list_payload(payload) == {}
+
+
+class _FakeSyncResponse:
+    def __init__(self, payload: Any, *, raise_exc: Exception | None = None):
+        self._payload = payload
+        self._raise_exc = raise_exc
+
+    def raise_for_status(self):
+        if self._raise_exc is not None:
+            raise self._raise_exc
+
+    def json(self):
+        return self._payload
+
+
+class _FakeSyncClient:
+    """同步 httpx.Client 替身：同时支持 ``get``（股票列表）与 ``post``（查询页）。"""
+
+    def __init__(self, *, get_responses: list[_FakeSyncResponse] | None = None, post_response: Any = None):
+        self._get_responses = list(get_responses or [])
+        self._post_response = post_response
+        self.get_calls: list[str] = []
+        self.post_calls: list[tuple[str, dict[str, str]]] = []
+
+    def get(self, url: str):
+        self.get_calls.append(url)
+        if not self._get_responses:
+            raise AssertionError("unexpected GET")
+        return self._get_responses.pop(0)
+
+    def post(self, url: str, data: dict[str, str]):
+        self.post_calls.append((url, data))
+        return self._post_response
+
+
+def _as_sync_client(fake: _FakeSyncClient) -> httpx.Client:
+    """把假客户端伪装为 httpx.Client（仅满足 fetch_page_sync / fetch_org_id_sync 的形参类型）。"""
+    return cast("httpx.Client", fake)
+
+
+def test_fetch_page_sync_posts_query_url_and_form_params_with_stock():
+    payload = {"announcements": [], "totalRecordNum": 0}
+    client = _FakeSyncClient(post_response=_FakeSyncResponse(payload))
+    out = cninfo.fetch_page_sync(
+        _as_sync_client(client),
+        "szse",
+        datetime.date(2026, 9, 28),
+        "2026-09-29",
+        page_num=2,
+        page_size=30,
+        stock="300638,9900045234",
+    )
+    assert out == payload
+    url, data = client.post_calls[0]
+    assert url == cninfo.CNINFO_QUERY_URL
+    assert data["seDate"] == "2026-09-28~2026-09-29"
+    assert data["pageNum"] == "2"
+    assert data["stock"] == "300638,9900045234"
+
+
+def test_fetch_page_sync_non_dict_json_returns_empty_dict():
+    client = _FakeSyncClient(post_response=_FakeSyncResponse(["not", "a", "dict"]))
+    assert cninfo.fetch_page_sync(_as_sync_client(client)) == {}
+
+
+def test_fetch_page_sync_propagates_http_status_error():
+    request = httpx.Request("POST", cninfo.CNINFO_QUERY_URL)
+    response = httpx.Response(503, request=request)
+    exc = httpx.HTTPStatusError("boom", request=request, response=response)
+    client = _FakeSyncClient(post_response=_FakeSyncResponse({}, raise_exc=exc))
+    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+        cninfo.fetch_page_sync(_as_sync_client(client))
+    assert excinfo.value.response.status_code == 503
+
+
+class TestOrgIdCache:
+    """代码 → orgId 缓存：命中不重复请求、TTL 过期刷新、失败不缓存（N3-5）。"""
+
+    @pytest.fixture(autouse=True)
+    def _clear_cache(self):
+        cninfo.clear_org_id_cache()
+        yield
+        cninfo.clear_org_id_cache()
+
+    @staticmethod
+    def _stock_list_response() -> _FakeSyncResponse:
+        return _FakeSyncResponse({"stockList": [{"code": "300638", "orgId": "9900045234"}]})
+
+    def test_hit_caches_stock_list(self):
+        client = _FakeSyncClient(get_responses=[self._stock_list_response()])
+
+        assert cninfo.fetch_org_id_sync(_as_sync_client(client), "300638", now=0.0) == "9900045234"
+        # 第二次命中缓存：不再发起 GET
+        assert cninfo.fetch_org_id_sync(_as_sync_client(client), "300638", now=1.0) == "9900045234"
+        assert client.get_calls == [cninfo.CNINFO_STOCK_LIST_URL]
+
+    def test_ttl_expiry_refetches(self):
+        client = _FakeSyncClient(
+            get_responses=[
+                self._stock_list_response(),
+                _FakeSyncResponse({"stockList": [{"code": "300638", "orgId": "9900045234"}]}),
+            ]
+        )
+        cninfo.fetch_org_id_sync(_as_sync_client(client), "300638", now=0.0)
+        cninfo.fetch_org_id_sync(_as_sync_client(client), "300638", now=cninfo.ORG_ID_CACHE_TTL_SECONDS + 1.0)
+        assert len(client.get_calls) == 2
+
+    def test_unknown_code_returns_none(self):
+        client = _FakeSyncClient(get_responses=[self._stock_list_response()])
+        assert cninfo.fetch_org_id_sync(_as_sync_client(client), "000001", now=0.0) is None
+        # 缓存新鲜时未知代码不重复拉取列表（避免每只非沪深京标的都触发全表请求）
+        assert cninfo.fetch_org_id_sync(_as_sync_client(client), "000001", now=1.0) is None
+        assert len(client.get_calls) == 1
+
+    def test_invalid_code_returns_none_without_request(self):
+        client = _FakeSyncClient()
+        assert cninfo.fetch_org_id_sync(_as_sync_client(client), "30063a", now=0.0) is None
+        assert client.get_calls == []
+
+    def test_schema_drift_raises_and_is_not_cached(self):
+        client = _FakeSyncClient(get_responses=[_FakeSyncResponse({"unexpected": []}), self._stock_list_response()])
+        with pytest.raises(ValueError) as excinfo:
+            cninfo.fetch_org_id_sync(_as_sync_client(client), "300638", now=0.0)
+        assert "no usable entries" in str(excinfo.value)
+        # 失败不缓存：下次仍会重新请求并成功
+        assert cninfo.fetch_org_id_sync(_as_sync_client(client), "300638", now=1.0) == "9900045234"
+        assert len(client.get_calls) == 2
