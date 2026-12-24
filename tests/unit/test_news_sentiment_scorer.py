@@ -363,6 +363,16 @@ class TestScoreTextsGuardClauses:
         mgr._score_chunk = fake_chunk
         assert await mgr.score_texts(["x"] * 64) is None
 
+    @pytest.mark.asyncio
+    async def test_chunk_timeout_degrades_whole_batch(self):
+        # 单块轮询预算耗尽（TimeoutError）→ legacy 入口整体 None，不向上抛
+        mgr = _make_mgr()
+        mgr._ensure_ready = AsyncMock(return_value=_head("linear"))
+        mgr._score_chunk = AsyncMock(side_effect=TimeoutError())
+
+        assert await mgr.score_texts(["x"]) is None
+        assert mgr._score_chunk.await_count == 1
+
 
 class TestScoreTextsBatchSplitting:
     @pytest.mark.asyncio
@@ -528,6 +538,52 @@ class TestScoreChunk:
         assert out[0] is vec
         put_timeout = req_q.put.call_args.kwargs["timeout"]
         assert 0.1 <= put_timeout <= 0.4, f"put 超时未受剩余预算约束: {put_timeout}"
+
+    @pytest.mark.asyncio
+    async def test_missing_queues_returns_none_without_touching_worker_state(self):
+        # 队列未初始化（worker 未启动/已被 shutdown）→ 直接降级，不得标记 busy
+        mgr = _make_mgr(_config(timeout_s=2.0))
+
+        out = await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
+
+        assert out is None
+        assert mgr._worker_state == "stopped"
+        assert mgr._worker_proc is None
+
+    @pytest.mark.asyncio
+    async def test_send_failure_force_shuts_down_and_returns_none(self):
+        # D07-09：发送失败（队列损坏/已关闭）→ force 停机（不在生命周期锁内空等
+        # sentinel + join），ready 标志清零并整体降级
+        mgr = _make_mgr(_config(timeout_s=2.0))
+        req_q, _res_q = _install_queues(mgr, [])
+        req_q.put.side_effect = OSError("broken pipe")
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+        mgr._worker_ready = True
+
+        with patch.object(mgr, "_shutdown_worker") as sw:
+            out = await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
+
+        assert out is None
+        sw.assert_called_once_with(force=True)
+        assert mgr._worker_ready is False
+
+    @pytest.mark.asyncio
+    async def test_cancel_during_poll_quarantines_and_propagates(self):
+        # R2 + M27-06：轮询阶段取消 → 隔离该代 + 原样传播（不 packaging 成其他异常）
+        mgr = _make_mgr(_config(timeout_s=2.0))
+        _install_queues(mgr, [])
+        mgr._worker_proc = MagicMock(spec=_RealProcess)
+        mgr._worker_proc.is_alive.return_value = True
+        mgr._poll_result = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await mgr._score_chunk(["a"], timeout_s=2.0, generation=0)
+
+        assert type(exc_info.value) is asyncio.CancelledError
+        assert mgr._quarantined_generations == {0}
+        assert mgr._worker_state == "quarantined"
+        mgr._cancel_cleanup_task()
 
     @pytest.mark.asyncio
     async def test_cancelled_error_quarantines_and_propagates(self):
@@ -1691,6 +1747,91 @@ class TestEnsureReadyIoOffload:
         assert validate_calls == [1]
         assert len(stat_threads) == 1
         assert stat_threads[0] != threading.current_thread().name, "Path.stat 仍落在事件循环线程"
+
+
+class TestEnsureReadyFailurePaths:
+    """``_ensure_ready`` 失败路径：启动失败 / ready 失败 / head 加载异常均降级 None，
+    且不得发布「已加载」状态（模型路径 / head / 指纹）。"""
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_worker_start_failure_returns_none(self):
+        mgr = _make_mgr()
+        stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+
+        def _validate_input_files(paths):
+            return True
+
+        mgr._validate_input_files = _validate_input_files
+        mgr._stat_of = lambda *args, **kwargs: stat
+        mgr._ensure_worker_impl = MagicMock(return_value=False)
+        paths = _hot_paths("model.gguf", "head.npz", "tokenizer.json")
+
+        with (
+            patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm,
+            patch("services.news_sentiment_scorer.load_head_npz", return_value=_head("linear")),
+        ):
+            mock_tpm.return_value.run_async = _sync_run_async
+            head = await mgr._ensure_ready(paths, core_config=mgr._core_config())
+
+        assert head is None
+        assert mgr._model_path == ""
+        assert mgr._head is None
+        assert mgr._paths_stat == (0, 0)
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_ready_wait_failure_returns_none(self):
+        mgr = _make_mgr()
+        stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+
+        def _validate_input_files(paths):
+            return True
+
+        mgr._validate_input_files = _validate_input_files
+        mgr._stat_of = lambda *args, **kwargs: stat
+        mgr._ensure_worker_impl = MagicMock(return_value=True)
+        mgr._await_worker_ready = AsyncMock(return_value=False)
+        paths = _hot_paths("model.gguf", "head.npz", "tokenizer.json")
+
+        with (
+            patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm,
+            patch("services.news_sentiment_scorer.load_head_npz", return_value=_head("linear")),
+        ):
+            mock_tpm.return_value.run_async = _sync_run_async
+            head = await mgr._ensure_ready(paths, core_config=mgr._core_config())
+
+        assert head is None
+        mgr._await_worker_ready.assert_awaited_once()
+        assert mgr._head is None
+        assert mgr._model_path == ""
+
+    @pytest.mark.asyncio
+    @patch("services.news_sentiment_scorer._HAS_LLAMA_CPP", True)
+    @patch("services.news_sentiment_scorer._HAS_TOKENIZERS", True)
+    async def test_head_load_exception_degrades_to_none(self):
+        mgr = _make_mgr()
+        stat = ((1.0, 1), (1.0, 1), (1.0, 1))
+
+        def _validate_input_files(paths):
+            return True
+
+        mgr._validate_input_files = _validate_input_files
+        mgr._stat_of = lambda *args, **kwargs: stat
+        paths = _hot_paths("model.gguf", "head.npz", "tokenizer.json")
+
+        with (
+            patch("services.news_sentiment_scorer.ThreadPoolManager") as mock_tpm,
+            patch("services.news_sentiment_scorer.load_head_npz", side_effect=OSError("corrupt npz")),
+        ):
+            mock_tpm.return_value.run_async = _sync_run_async
+            head = await mgr._ensure_ready(paths, core_config=mgr._core_config())
+
+        assert head is None
+        assert mgr._head is None
+        assert mgr._model_path == ""
 
 
 def _make_switch_files(tmp_path):
