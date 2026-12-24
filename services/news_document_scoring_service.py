@@ -250,9 +250,20 @@ class NewsDocumentScoringService:
                 return
 
             model_tag = getattr(scorer, "model_tag", None)
+            if len(results) != len(batch):
+                # D07-02：打分结果条数与提交条数不符时，按位置 zip 会静默错位
+                # 回填（把 A 的分数写到 B 的文档上，R21）。整批跳过回填，保持
+                # 分数缺失并释放去重键，等待下次证据加载重试；不得部分回填。
+                logger.warning(
+                    "[NewsScoring] scorer returned %d result(s) for %d document(s); skipping backfill for this batch.",
+                    len(results),
+                    len(batch),
+                )
+                return
+
             updates: list[dict] = []
             scored_codes: set[str] = set()
-            for (_key, doc), result in zip(batch, results, strict=False):
+            for (_key, doc), result in zip(batch, results, strict=True):
                 if not isinstance(result, dict):
                     continue
                 score = _finite_or_none(result.get("score"))

@@ -30,6 +30,7 @@ import importlib
 import importlib.util
 import itertools
 import logging
+import math
 import multiprocessing
 import queue
 import sys
@@ -260,6 +261,41 @@ def _validate_score_request(request: object) -> bool:
 def _chunked(items: list[str], size: int) -> list[list[str]]:
     """把列表按固定大小切块（空列表返回空）。"""
     return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def _coerce_timeout_s(raw: object, *, default: float, minimum: float = 0.0) -> float:
+    """把「超时秒数」归一化为有限正数（配置 / 连接快照来源不可信，D07-02）。
+
+    非数值（``str`` 非数字 / ``None`` / 任意对象）、``NaN``、``±inf`` 一律回退
+    ``default``：
+
+    - ``NaN`` 会让 ``deadline = loop.time() + timeout`` 变 NaN，使 ``_poll_result``
+      的 ``remaining <= 0`` 永不成立、``asyncio.sleep(min(0.2, remaining))`` 恒 0.2
+      → 死循环且此时持有 ``_get_lock``，服务被永久锁死；
+    - ``+inf`` 使轮询永不超时，同样长时间持锁；``float()`` 对非数值串抛
+      ``ValueError`` 会逃出「除取消外不抛异常」的对外契约。
+
+    有限但 ≤0 的值取下限 ``minimum``（``minimum == 0`` 时回退 ``default``），
+    避免 0/负值退化为忙抖动或立即到期。
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        logger.warning(
+            "[NewsSentiment] Non-numeric timeout (%s); falling back to %.1fs.",
+            type(raw).__name__,
+            default,
+        )
+        return default
+    try:
+        parsed = float(raw)
+    except (ValueError, OverflowError):
+        logger.warning("[NewsSentiment] Unparsable timeout (%s); falling back to %.1fs.", type(raw).__name__, default)
+        return default
+    if not math.isfinite(parsed):
+        logger.warning("[NewsSentiment] Non-finite timeout (%r); falling back to %.1fs.", parsed, default)
+        return default
+    if parsed <= 0.0:
+        return minimum if minimum > 0.0 else default
+    return max(minimum, parsed)
 
 
 # --------------------------------------------------------------------------- #
@@ -559,9 +595,14 @@ class NewsSentimentScorer:
         }
 
     def _resolve_timeout(self) -> float:
-        """轮询超时（下限 clamp 至 1s：0/负值会使轮询立即到期，退化为忙抖动）。"""
-        raw = float(self._config_reader().get("timeout_s", _DEFAULT_TIMEOUT_S))
-        return max(1.0, raw)
+        """轮询超时（下限 clamp 至 1s：0/负值会使轮询立即到期，退化为忙抖动）。
+
+        非数值 / NaN / ±inf 回退 ``_DEFAULT_TIMEOUT_S``：非有限值一旦经
+        ``_score_chunk`` 进入 ``_poll_result`` 便成为 NaN / 无穷 deadline
+        （``remaining <= 0`` 永不成立），轮询永不返回且全程持 ``_get_lock``（D07-02）。
+        """
+        raw = self._config_reader().get("timeout_s", _DEFAULT_TIMEOUT_S)
+        return _coerce_timeout_s(raw, default=_DEFAULT_TIMEOUT_S, minimum=1.0)
 
     @staticmethod
     def _validate_input_files(paths: dict[str, str]) -> bool:
@@ -1113,7 +1154,7 @@ class NewsSentimentScorer:
             return None
 
         try:
-            polled = await self._poll_result(req_id, result_queue, timeout_s, generation)
+            polled = await self._poll_result(req_id, result_queue, timeout_s, generation, expected_rows=len(chunk))
         except asyncio.CancelledError:
             self._quarantine_worker(generation)
             raise
@@ -1155,8 +1196,14 @@ class NewsSentimentScorer:
         result_queue: multiprocessing.Queue,
         timeout_s: float,
         generation: int,
+        *,
+        expected_rows: int,
     ) -> tuple[np.ndarray, Mapping[str, Any]] | None:
         """轮询响应直到取得匹配 ``req_id`` 的结果 / 请求级失败 / 超时 / 崩溃。
+
+        Args:
+            timeout_s: 轮询预算（调用方保证为有限正数，见 ``_coerce_timeout_s``）。
+            expected_rows: 本块请求的文本条数；响应行数不符属协议损坏。
 
         Returns:
             匹配的 ``((N, 768) 向量, meta)``；崩溃（含崩溃前最后一次残留响应仍
@@ -1164,7 +1211,8 @@ class NewsSentimentScorer:
 
         Raises:
             TimeoutError: 轮询预算耗尽。
-            _WorkerError: 收到匹配 req_id 的 error 响应 / 意外 shutdown / 协议坏。
+            _WorkerError: 收到匹配 req_id 的 error 响应 / 意外 shutdown / 协议坏
+                （含向量行数与请求条数不符，D07-02）。
         """
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
@@ -1187,7 +1235,7 @@ class NewsSentimentScorer:
                 if gen is not None and gen != generation:
                     logger.warning("[NewsSentiment] Discarding stale-generation response during scoring (gen=%s).", gen)
                 else:
-                    consumed = self._consume_result(req_id, result, generation=generation)
+                    consumed = self._consume_result(req_id, result, generation=generation, expected_rows=expected_rows)
                     if consumed is not None:
                         return consumed
 
@@ -1201,7 +1249,9 @@ class NewsSentimentScorer:
                 if result is not None and isinstance(result, tuple):
                     gen = _response_generation(result)
                     if gen is None or gen == generation:
-                        consumed = self._consume_result(req_id, result, generation=generation)
+                        consumed = self._consume_result(
+                            req_id, result, generation=generation, expected_rows=expected_rows
+                        )
                         if consumed is not None:
                             return consumed
                 logger.error("[NewsSentiment] Scoring worker crashed during request (req_id=%s).", req_id)
@@ -1216,8 +1266,14 @@ class NewsSentimentScorer:
         result: tuple,
         *,
         generation: int,
+        expected_rows: int,
     ) -> tuple[np.ndarray, Mapping[str, Any]] | None:
         """单点解析打分响应（generation 配对 + req_id 配对，与 LMM 同型）。
+
+        Args:
+            expected_rows: 本块请求的文本条数。向量行数必须与之相等——行数不符
+                说明 worker 少/多返回了行，若继续使用会让下游按位置回填时静默
+                错位（R21 缺失值伪装），故按协议损坏抛 ``_WorkerError`` 整体降级。
 
         Returns:
             匹配 ``req_id`` 的 ``(vectors, meta)``；不匹配 / 过期 generation 返回
@@ -1225,7 +1281,7 @@ class NewsSentimentScorer:
 
         Raises:
             _WorkerError: 匹配 ``req_id`` 的 error 响应 / 意外 shutdown / 协议坏
-                （消息经 R9 脱敏）。
+                （含行数不符；消息经 R9 脱敏）。
         """
         status = result[0]
         if status == "ok":
@@ -1240,6 +1296,8 @@ class NewsSentimentScorer:
                 return None
             if not isinstance(vectors, np.ndarray) or vectors.ndim != 2 or vectors.shape[1] != _EMBEDDING_DIM:
                 raise _WorkerError(f"Malformed vectors payload: shape={getattr(vectors, 'shape', None)}.")
+            if vectors.shape[0] != expected_rows:
+                raise _WorkerError(f"Vectors row count mismatch: got {vectors.shape[0]}, expected {expected_rows}.")
             if not isinstance(meta, Mapping):
                 raise _WorkerError(f"Malformed meta payload: {type(meta)}.")
             return vectors, meta
@@ -1458,6 +1516,16 @@ class NewsSentimentScorer:
         paths = {"model_path": model_path, "head_path": head_path, "tokenizer_path": tokenizer_path}
 
         loop = asyncio.get_running_loop()
+        if not math.isfinite(deadline):
+            # D07-02：deadline 来自调用方（单调时钟口径），NaN/±inf 会让块预算
+            # 变成 NaN 或无穷 → 轮询永不超时且全程持 ``_get_lock``，服务锁死。
+            logger.error("[NewsSentiment] Non-finite deadline (%r); refusing to score.", deadline)
+            return ScoringOutcome(
+                status="timeout",
+                results=(),
+                reason="Deadline is not a finite monotonic timestamp.",
+                usage=None,
+            )
         if deadline - loop.time() <= 0:
             return ScoringOutcome(
                 status="timeout",
@@ -1484,7 +1552,11 @@ class NewsSentimentScorer:
             # 反复溢出 → worker 崩溃（与 _core_config 同口径）。
             "max_length": min(n_ctx - 8, max(8, int(adapter_options.get("max_length", _DEFAULT_MAX_LENGTH)))),
         }
-        chunk_timeout = float(adapter_options.get("timeout", _SCORE_CHUNK_TIMEOUT_S) or _SCORE_CHUNK_TIMEOUT_S)
+        # D07-02：连接快照的 timeout 同样不可信（None / 非数值串 / NaN / ±inf / ≤0），
+        # 统一经 _coerce_timeout_s 归一为有限正数，否则块预算变 NaN 会锁死轮询。
+        chunk_timeout = _coerce_timeout_s(
+            adapter_options.get("timeout", _SCORE_CHUNK_TIMEOUT_S), default=_SCORE_CHUNK_TIMEOUT_S
+        )
 
         async with self._get_lock():
             remaining = deadline - loop.time()

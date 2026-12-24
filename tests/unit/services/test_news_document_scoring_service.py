@@ -161,6 +161,25 @@ async def test_non_finite_result_not_backfilled():
 
 
 @pytest.mark.asyncio
+async def test_result_count_mismatch_skips_whole_batch():
+    """D07-02：结果条数与提交条数不符 → 整批跳过回填（按位置 zip 会静默把 A 的
+    分数写到 B 的文档上，R21），去重键释放以便下次证据加载重试。"""
+    dao = MagicMock()
+    dao.update_market_news_sentiment = AsyncMock(return_value=1)
+    scorer = _FakeScorer([{"label": "利好", "score": 0.8, "confidence": 0.9}])  # 1 条结果 / 2 篇文档
+    svc = _make_service(scorer=scorer)
+    events: list[set[str]] = []
+    svc.add_listener(lambda codes: events.append(set(codes)))
+
+    assert await svc.submit([_doc(1), _doc(2)], market_dao=dao) == 2
+    await _drain(svc)
+
+    dao.update_market_news_sentiment.assert_not_awaited()  # 不得部分/错位回填
+    assert events == []
+    assert svc._inflight == set()  # 可重试：去重键已释放
+
+
+@pytest.mark.asyncio
 async def test_disabled_does_not_spawn_task():
     dao = MagicMock()
     dao.update_market_news_sentiment = AsyncMock(return_value=1)
