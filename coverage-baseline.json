@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "overall_bp": 9320,
-  "watermark_bp": 9320,
+  "overall_bp": 9321,
+  "watermark_bp": 9321,
   "noise_margin_bp": 20,
-  "updated_at": "2026-12-24T09:19:55Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51552775617",
+  "updated_at": "2026-12-24T10:36:13Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51565718253",
   "last_observed": {
-    "measured_bp": 9340,
-    "denominator": 122909,
+    "measured_bp": 9341,
+    "denominator": 123132,
     "fragments": 410
   },
   "history": [
@@ -80,7 +80,14 @@
       "to_bp": 9320,
       "measured_bp": 9340,
       "at": "2026-12-24T09:19:55Z"
+    },
+    {
+      "kind": "raise",
+      "from_bp": 9320,
+      "to_bp": 9321,
+      "measured_bp": 9341,
+      "at": "2026-12-24T10:36:13Z"
     }
   ],
-  "source_tree_sha": "b3139b0e4fae1edefbb946e17d6e4daa3e3fa58f2807682936bc713681f8533b"
+  "source_tree_sha": "159bb2c64ba78b859d3ce1335af1674348e80d56aa0f027902433781edde1353"
 }
