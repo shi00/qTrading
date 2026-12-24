@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "74a5a566411d150f693bbb12c053f2bce3878961",
-  "updated_at": "2026-12-24T01:46:48Z",
+  "baseline_commit": "76402597ed7878be0d70c92717a4a663f5ab2f04",
+  "updated_at": "2026-12-24T06:08:17Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -214,10 +214,11 @@
     },
     "services/news_sentiment_scorer.py": {
       "C901|NewsSentimentScorer._await_worker_ready": 19,
+      "C901|NewsSentimentScorer._consume_result": 16,
       "C901|NewsSentimentScorer.score_for_connection": 21
     },
     "services/news_subscription_service.py": {
-      "C901|NewsSubscriptionService._fetch_and_notify": 30,
+      "C901|NewsSubscriptionService._fetch_and_notify": 29,
       "C901|NewsSubscriptionService._notify_listeners": 17
     },
     "services/task_manager.py": {
@@ -424,6 +425,11 @@
     {
       "kind": "grow",
       "at": "2026-12-24T01:46:48Z",
+      "reason": "advisory 阶段记录实测超标函数"
+    },
+    {
+      "kind": "grow",
+      "at": "2026-12-24T06:08:17Z",
       "reason": "advisory 阶段记录实测超标函数"
     }
   ]
