@@ -4,7 +4,9 @@
 月度预算」的 UI 展示与超限软停。设计约定：
 
 - 存储：``AppState`` 表，key 形如 ``ai_cost:{YYYYMM}``，value 为本月累计成本的
-  **整数分**（pricing 计算的浮点元经 ``add_cost_cents`` 转分为整数后累计，避免浮点误差）。
+  **整数分**（pricing 计算的浮点元经 ``add_cost_cny`` / ``add_cost_cents`` 转分后累计，
+  避免浮点误差）。``add_cost_cny`` 维护「本分以下余数」，跨批次/跨单股重试进位，
+  不逐次舍入丢余数（D06-11）。
 - 跨月轮换：key 含年月，进入新月自然落到新 key；旧月数据保留供历史参考。
 - 原子累加：并发写（多策略/多批次）用 ``on_conflict_do_update`` 在 SQL 侧
   ``cast(value as bigint) + delta`` 递增，杜绝「读-改-写」竞态丢数（对抗审查修正）。
@@ -20,6 +22,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 from datetime import date
 from typing import Any
@@ -122,6 +125,10 @@ class AIUsageTracker:
                 return
             self._engine: Any = engine
             self._clock: Callable[[], date] = clock or date.today
+            # D06-11：按月累计「不足 1 分的未落账余数」（单位：分，浮点）。
+            # 逐批/逐次把元转分后直接四舍五入会丢弃 <0.5 分余数，低价模型小批与
+            # 单股重试累计后账单系统性偏低甚至归零；此处保留余数供下次进位。
+            self._cost_remainder_cents: dict[str, float] = {}
             self._initialized = True
 
     @classmethod
@@ -201,6 +208,64 @@ class AIUsageTracker:
             logger.warning(
                 "[AIUsageTracker] Failed to accumulate cost on key='%s': %s", key, DataSanitizer.sanitize_error(e)
             )
+
+    async def add_cost_cny(self, cost_cny: float, when: date | None = None) -> int:
+        """按「元」累加成本：分以下余数跨次进位，仅把整分落账（D06-11）。
+
+        逐批/逐次 ``round(元 * 100)`` 会丢弃 <0.5 分余数，低价模型小批与单股重试
+        累计后账单系统性偏低甚至归零（把「已计量成本」伪装成「零成本」，R21）。
+        本入口维护**按月**的未落账余数（单位：分）：
+
+        ``total = 余数 + cost_cny * 100`` → ``delta = floor(total + 0.5)``（四舍五入）
+        → 余数前移为 ``total - delta``（可为负，属记账中正常的分以下偏差，长期自平衡）
+        → ``delta > 0`` 时经 :meth:`add_cost_cents` 原子累加。
+
+        并发安全：余数「读-改-写」之间无 ``await``，多批次/多任务共享同一 tracker
+        实例时不会把同一份余数重复计费。跨月按 ``month_key`` 分桶，余数不跨月挪用。
+        同一入口同时服务批量差量落账与单股重试落账，重试不会重置余数。
+
+        Args:
+            cost_cny: 本次耗用成本（元）。仅接受非 ``bool`` 的有限数值且不为负；
+                ``None``/NaN/inf/负数/非数值一律拒绝，且不动余数（``0`` 为免费模型，
+                运算后落账量为 0，不写库）。
+            when: 归属月份基准日，缺省取注入时钟。
+
+        Returns:
+            本次实际落账的整数分。0 表示本次没有整分入账：余数未满 1 分（已累积待下次
+            进位）、成本为 0/非法被拒绝，或未注入 engine（未持久化）。
+
+        Raises:
+            LegacySealedError: 该月已封口时由 :meth:`add_cost_cents` 透传（不静默丢账）。
+        """
+        if isinstance(cost_cny, bool) or not isinstance(cost_cny, (int, float)):
+            logger.warning("[AIUsageTracker] Ignored non-numeric cost_cny: %r", cost_cny)
+            return 0
+        value = float(cost_cny)
+        if not math.isfinite(value) or value < 0:
+            # 非有限/负成本属异常数值：拒绝入账并保留余数原状（NaN 参与 floor 会抛错）。
+            logger.warning("[AIUsageTracker] Ignored invalid cost_cny: %r", cost_cny)
+            return 0
+        if self._resolve_engine() is None:
+            # 未注入 engine 时与 add_cost_cents 同语义（不持久化）；同时不推进余数，
+            # 避免「未落账」被记成已消费，engine 就绪后仍可如实补记。
+            return 0
+        base = when or self._clock()
+        key = month_key(base)
+        total_cents = self._cost_remainder_cents.get(key, 0.0) + value * 100.0
+        delta_cents = math.floor(total_cents + 0.5)
+        # 先推进余数再 await（读-改-写之间不可有让步点，否则并发重复计同一余数）。
+        self._cost_remainder_cents[key] = total_cents - delta_cents
+        if delta_cents <= 0:
+            return 0
+        try:
+            await self.add_cost_cents(delta_cents, base)
+        except LegacySealedError:
+            # 封口拒绝发生在 upsert 执行之前（该分必定未入账）：把已推进的分退回未落账
+            # 余数，避免「已知未入账」被当成已计费（R21）。退回仍是同步读-改-写（对当前
+            # 值自增），不覆盖并发更新；迟到结算由 DAO legacy_tail 兜底。
+            self._cost_remainder_cents[key] = self._cost_remainder_cents.get(key, 0.0) + delta_cents
+            raise
+        return delta_cents
 
     @log_async_operation(threshold_ms=PerfThreshold.DB_SINGLE_QUERY)
     async def get_month_unpriced(self, when: date | None = None) -> tuple[int, int]:

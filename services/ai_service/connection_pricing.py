@@ -33,8 +33,8 @@ from utils.config_models import validate_decimal_amount
 
 logger = logging.getLogger(__name__)
 
-# 成本舍入：4 位小数（与旧链 pricing ``round(cost, 4)`` 精度对齐），金额惯例
-# ROUND_HALF_UP（Decimal 显式指定，不依赖上下文默认银行家舍入）。
+# 成本舍入：4 位小数（新链 Decimal 计价口径；旧链 pricing 自 D06-11 起保留 6 位小数
+# 以留住分以下余数），金额惯例 ROUND_HALF_UP（Decimal 显式指定，不依赖上下文默认银行家舍入）。
 _COST_QUANTUM: Final[Decimal] = Decimal("0.0001")
 # 单价换算基数：单价按「每百万 token」申报（BillingConfig *_price_per_m 语义）。
 _TOKENS_PER_M: Final[Decimal] = Decimal(1_000_000)

@@ -3271,7 +3271,8 @@ class TestAIServiceChatCompletionLitellmNonStream:
             assert result["content"] == '{"score": 90}'
             assert result["usage"]["total_tokens"] == 30
             # AI-01 litellm 化: usage 存在时按 litellm.cost_per_token(美元) * 汇率换算成本（元）
-            assert result["cost"] == pytest.approx(round((0.00001 + 0.00002) * 7.2, 4))
+            # D06-11：estimate_cost 精度提升至 6 位小数（4 位会把 <0.5 分的单次调用归零）
+            assert result["cost"] == pytest.approx(round((0.00001 + 0.00002) * 7.2, 6))
 
     @pytest.mark.asyncio
     async def test_warns_on_large_prompt(self):

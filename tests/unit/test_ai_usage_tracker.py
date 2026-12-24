@@ -1,6 +1,8 @@
+import asyncio
 import datetime
 import logging
 import os
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -196,6 +198,116 @@ class TestAddCostCny:
 
         # 写库失败降级为告警而非抛出（不阻断 AI 主流程），且异常路径确实被执行
         assert "Failed to accumulate cost" in caplog.text
+
+
+class TestAddCostCnyRemainder:
+    """D06-11：按「元」累加时，分以下余数必须跨次/跨月进位，不得逐次舍入丢弃。"""
+
+    @staticmethod
+    def _record_writes(tracker, written: list, monkeypatch, *, yield_point: bool = False) -> None:
+        """把 add_cost_cents 换成记录器（只观测落账整数分，不触库）。"""
+
+        async def _fake_add(cents: int, when: datetime.date | None = None) -> None:
+            if yield_point:
+                await asyncio.sleep(0)
+            written.append((cents, when))
+
+        monkeypatch.setattr(tracker, "add_cost_cents", _fake_add)
+
+    @pytest.mark.asyncio
+    async def test_ten_small_calls_accumulate_to_three_cents(self, monkeypatch):
+        """10 × 0.003 元 = 0.03 元 = 3 分；逐次 round 的旧实现会全部归零。"""
+        tracker = AIUsageTracker(engine=MagicMock(), clock=lambda: datetime.date(2026, 9, 14))
+        written: list = []
+        self._record_writes(tracker, written, monkeypatch)
+
+        for _ in range(10):
+            await tracker.add_cost_cny(0.003)
+
+        # 余数累计后共落账 3 分（单次调用 0.3 分 < 0.5 分，靠进位而非逐次四舍五入）
+        assert [cents for cents, _ in written] == [1, 1, 1]
+        assert sum(cents for cents, _ in written) == 3
+        # 余数自平衡回 0（3 分整账无残留）
+        assert tracker._cost_remainder_cents[month_key(datetime.date(2026, 9, 14))] == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_single_small_call_below_half_cent_writes_nothing(self, monkeypatch):
+        """单次 0.003 元（0.3 分）只在内存累积：本次不写库、返回 0，余数保留待进位。"""
+        tracker = AIUsageTracker(engine=MagicMock(), clock=lambda: datetime.date(2026, 9, 14))
+        written: list = []
+        self._record_writes(tracker, written, monkeypatch)
+
+        assert await tracker.add_cost_cny(0.003) == 0
+        assert written == []
+        assert tracker._cost_remainder_cents[month_key(datetime.date(2026, 9, 14))] == pytest.approx(0.3)
+
+    @pytest.mark.asyncio
+    async def test_remainder_isolated_across_months(self, monkeypatch):
+        """跨月余数不挪用：9 月余量留在 9 月，10 月独立从零累计。"""
+        today = {"d": datetime.date(2026, 9, 30)}
+        tracker = AIUsageTracker(engine=MagicMock(), clock=lambda: today["d"])
+        written: list = []
+        self._record_writes(tracker, written, monkeypatch)
+
+        await tracker.add_cost_cny(0.004)  # 9 月：0.4 分，未满 1 分
+        assert written == []
+        today["d"] = datetime.date(2026, 10, 1)
+        await tracker.add_cost_cny(0.006)  # 10 月：0.6 分 → 1 分（不含 9 月余量）
+
+        assert written == [(1, datetime.date(2026, 10, 1))]
+        assert tracker._cost_remainder_cents[month_key(datetime.date(2026, 9, 30))] == pytest.approx(0.4)
+        assert tracker._cost_remainder_cents[month_key(datetime.date(2026, 10, 1))] == pytest.approx(-0.4)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), -0.01, True, None, "0.01"])
+    async def test_invalid_values_ignored_without_polluting_remainder(self, bad, monkeypatch, caplog):
+        """NaN/inf/负数/bool/None/非数值：不入账、不建余数桶（NaN 参与 floor 会抛错）。"""
+        tracker = AIUsageTracker(engine=MagicMock(), clock=lambda: datetime.date(2026, 9, 14))
+        written: list = []
+        self._record_writes(tracker, written, monkeypatch)
+
+        with caplog.at_level(logging.WARNING, logger="services.ai_service.usage_tracker"):
+            assert await tracker.add_cost_cny(cast(Any, bad)) == 0
+
+        assert written == []
+        assert tracker._cost_remainder_cents == {}
+        assert "Ignored" in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_no_engine_keeps_remainder_untouched(self):
+        """未注入 engine：与 add_cost_cents 同语义不持久化，且不把成本记成已消费。"""
+        tracker = AIUsageTracker(engine=None)
+        assert await tracker.add_cost_cny(0.5) == 0
+        assert tracker._cost_remainder_cents == {}
+
+    @pytest.mark.asyncio
+    async def test_concurrent_calls_do_not_double_count(self, monkeypatch):
+        """并发共享 tracker：余数读-改-写无让步点，同一份余数不得被重复计费。"""
+        tracker = AIUsageTracker(engine=MagicMock(), clock=lambda: datetime.date(2026, 9, 14))
+        written: list = []
+        self._record_writes(tracker, written, monkeypatch, yield_point=True)
+
+        # 两次 0.006 元（各 0.6 分，合计 1.2 分）→ 只应落账 1 分，余 0.2 分未落账
+        await asyncio.gather(tracker.add_cost_cny(0.006), tracker.add_cost_cny(0.006))
+
+        assert sum(cents for cents, _ in written) == 1
+        assert tracker._cost_remainder_cents[month_key(datetime.date(2026, 9, 14))] == pytest.approx(0.2)
+
+    @pytest.mark.asyncio
+    async def test_sealed_month_error_propagates(self, monkeypatch):
+        """月度封口：LegacySealedError 必须透传（不静默降级为「已记账」，R21）。"""
+        tracker = AIUsageTracker(engine=MagicMock(), clock=lambda: datetime.date(2026, 9, 14))
+
+        async def _sealed(cents: int, when: datetime.date | None = None) -> None:
+            raise LegacySealedError("2026-09")
+
+        monkeypatch.setattr(tracker, "add_cost_cents", _sealed)
+
+        with pytest.raises(LegacySealedError) as exc_info:
+            await tracker.add_cost_cny(0.05)
+        assert exc_info.value.month == "2026-09"
+        # 该分必定未入账 → 退回未落账余数，不把「已知未入账」当成已计费
+        assert tracker._cost_remainder_cents[month_key(datetime.date(2026, 9, 14))] == pytest.approx(5.0)
 
 
 def _extract_params(stmt):

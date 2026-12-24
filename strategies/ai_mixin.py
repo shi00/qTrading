@@ -1989,7 +1989,11 @@ class AIStrategyMixin:
     ) -> None:
         """将本次耗用的成本（元）与不可计价量计入 AIUsageTracker 本月累计。
 
-        - ``cost_cny`` 非 None（含 0.0 免费）→ 转分后累计；None（不可计量）不累计成本；
+        - ``cost_cny`` 非 None（含 0.0 免费）→ 按「元」累加，由 tracker 把分以下余数
+          跨批/跨重试进位后以整数分落账（D06-11：逐次 ``round(元*100)`` 会把低价模型
+          的小批/单股重试余数丢弃，累计账单偏低甚至归零，R21）。批量路径传本批差量、
+          重试路径传本次单股成本，两者共用同一余数账；
+        - ``None``（不可计量）不累计成本；
         - ``unpriced_calls > 0`` → 累计不可计价调用量与 tokens（R21 诚实兜底，
           修正原「0 元不写库」导致的不可计价记账缺失）。
         """
@@ -1999,7 +2003,7 @@ class AIStrategyMixin:
         # N1（review-pr1073）：cost_cny > 0 才写成本账——cost_cny==0.0（免费模型）跳过分
         # 转为 0 的记账写入（账目无意义写零），等价于"归零记账"，与成本语义不冲突。
         if cost_cny is not None and cost_cny > 0:
-            await tracker.add_cost_cents(round(cost_cny * 100))
+            await tracker.add_cost_cny(cost_cny)
         if unpriced_calls > 0:
             await tracker.add_unpriced(unpriced_calls, unpriced_tokens)
 
