@@ -239,6 +239,16 @@ class TestRecentBuffer:
         assert recent[-1]["destination"] == "llm:m4/m"
         assert audit.get_session_egress_count() == 5  # 会话计数不受 maxlen 截断
 
+    async def test_recent_non_positive_limit_returns_empty(self, _tmp_egress_path) -> None:
+        """D06-12：limit<=0 不得退化为全量（``[-0:]`` 等价 ``[0:]``）。"""
+        audit = EgressAudit()
+        for i in range(3):
+            await audit.record(destination=f"llm:m{i}/m", category="analysis", item_count=1, payload_size_bytes=i)
+
+        assert audit.recent(limit=0) == []
+        assert audit.recent(limit=-5) == []
+        assert len(audit.recent(limit=2)) == 2  # 正数语义不变
+
 
 # ============================================================================
 # 并发追加无交错 (写锁)

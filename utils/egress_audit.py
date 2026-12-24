@@ -353,7 +353,13 @@ class EgressAudit:
         return today_map, month_map
 
     def recent(self, limit: int = 20) -> list[dict]:
-        """最近 N 条外发记录（内存缓冲，非持久，不回溯历史文件）。"""
+        """最近 N 条外发记录（内存缓冲，非持久，不回溯历史文件）。
+
+        ``limit <= 0`` 显式返回空列表：切片 ``[-0:]`` 等价 ``[0:]``，否则会返回
+        整个缓冲（最多 ``_MAX_RECENT`` 条），负数同理越界取全量。
+        """
+        if limit <= 0:
+            return []
         with self._state_lock:
             items = list(self._recent_records)[-limit:]
         return [asdict(r) for r in items]
