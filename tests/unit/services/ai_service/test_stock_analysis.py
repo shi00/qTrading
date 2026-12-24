@@ -615,3 +615,97 @@ class TestResearchRequestGate:
         await service.analyze_stock(*args)
         await service.analyze_stock(*args)
         assert service._analyze_stock_request.await_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            {"error": "Analysis timeout", "score": None, "ai_status": "failed"},
+            {"error": "no adapter", "score": None, "ai_status": "unavailable"},
+            {"error": "budget blocked", "score": None, "ai_status": "budget_blocked"},
+            {"error": "authorize denied", "score": None, "ai_status": "policy_blocked"},
+            {"error": "local only", "score": None, "ai_status": "unsupported"},
+            # 无 ai_status 但带 error 的失败形态同样不得登记完成态
+            {"error": "Analysis timeout", "score": None},
+        ],
+    )
+    async def test_failure_result_is_not_cached_and_retry_reexecutes(self, failure):
+        """D06-09：失败 dict 不入完成态缓存，同 request_id 重试真实再执行（R21）。"""
+        from services.ai_service.stock_analysis import _ResearchRequestGate
+
+        gate = _ResearchRequestGate()
+        calls = 0
+
+        async def execute():
+            nonlocal calls
+            calls += 1
+            return dict(failure) if calls == 1 else {"score": 61}
+
+        first = await gate.run("req-1", execute)
+        second = await gate.run("req-1", execute)
+
+        assert first == failure
+        assert calls == 2  # 坏结果不劫持同 request_id 重试
+        assert second == {"score": 61}
+        assert isinstance(second, dict) and "duplicate_submission" not in second
+
+
+@pytest.mark.asyncio
+async def test_new_chain_exit_returns_top_level_stock_agent_call():
+    """D06-09：新链出口同样附加顶层 ``stock_agent_call``（与其余出口一致，R21 不丢身份）。"""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from core.model_management_types import CandidateDecision, ScenarioExecutionResult
+    from services.ai_service import AIService
+    from services.ai_service.scenario_executor import ScenarioOutput
+
+    call = _call()
+    exec_result = ScenarioExecutionResult(
+        scenario_id="stock_analysis",
+        invocation_id=call.call_id,
+        status="succeeded",
+        outputs=(ScenarioOutput(output={"score": 80, "confidence": 60}, metadata={"actual_model": "m-1"}),),
+        candidate_decisions=(
+            CandidateDecision(
+                task_id="analysis", candidate_index=0, connection_id="conn-1", decision="succeeded", reason="ok"
+            ),
+        ),
+        actual_usage=(),
+    )
+    dispatch = MagicMock()
+    dispatch.route_revision = 3
+    dispatch.total_timeout_seconds = 30.0
+    dispatch.snapshot.config_revision = 7
+    dispatch.executor.execute = AsyncMock(return_value=exec_result)
+    service = AIService.__new__(AIService)
+
+    with (
+        patch.object(AIService, "_compute_analysis_budget", return_value=50000),
+        patch("services.ai_service.ConfigHandler") as mock_ch,
+        patch("core.prompt_base.get_base_prompt", return_value="prompt"),
+    ):
+        mock_ch.get_ai_system_prompt.return_value = "SYSTEM_STRATEGY_RULES"
+        mock_ch.get_setting.return_value = False
+        mock_ch.is_ai_local_only_mode.return_value = False
+        first = await service.analyze_stock(
+            stock_info={"ts_code": "000001.SZ"},
+            tech_info={},
+            news_list=[],
+            scenario_dispatch=dispatch,
+            agent_call=call,
+        )
+        duplicate = await service.analyze_stock(
+            stock_info={"ts_code": "000001.SZ"},
+            tech_info={},
+            news_list=[],
+            scenario_dispatch=dispatch,
+            agent_call=call,
+        )
+
+    assert first is not None
+    assert first["stock_agent_call"] == call.as_metadata()
+    # 成功结果仍入完成态缓存：重复提交不二次执行，身份同样随结果返回
+    assert dispatch.executor.execute.await_count == 1
+    assert duplicate is not None
+    assert duplicate["duplicate_submission"] is True
+    assert duplicate["stock_agent_call"] == call.as_metadata()
