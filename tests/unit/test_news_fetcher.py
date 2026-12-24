@@ -154,6 +154,16 @@ def _mock_akshare_shared_limiter():
         yield
 
 
+@pytest.fixture(autouse=True)
+def _disable_cninfo_announcement_layer(monkeypatch):
+    """N3-5：把巨潮官方公告层钉为「不可用」，本文件既有断言继续覆盖 akshare 回退层（D07-05）。
+
+    官方层行为（按个股过滤 / 分页 / 毫秒精度 / 降级）由
+    ``tests/unit/test_news_fetcher_documents.py::TestCninfoAnnouncementLayer`` 覆盖。
+    """
+    monkeypatch.setattr("data.external.news_fetcher._fetch_cninfo_announcements", lambda *args, **kwargs: None)
+
+
 class TestRunWithPythonStringStorage:
     def test_returns_fetcher_result(self):
         assert _run_with_python_string_storage(lambda: 42) == 42

@@ -27,6 +27,18 @@
 **tz-aware(UTC)** 再经 :func:`utils.time_utils.to_utc_for_db` 转 UTC 去 tzinfo，
 **不得按北京时间二次换算**（否则会偏移 8 小时）。
 
+按个股过滤
+----------
+``stock`` 表单参数为 ``"{6 位代码},{orgId}"``，``orgId`` 取自
+``GET https://www.cninfo.com.cn/new/data/szse_stock.json`` 的 ``stockList[].orgId``。
+契约来源：仓库锁定版本（``pyproject.toml`` 的 ``akshare==1.20.2``）内
+``akshare/stock/finance/stock_disclosure_cninfo.py::stock_zh_a_disclosure_report_cninfo``
+的实测实现（该函数即本模块在线层切换前 Layer 1 所调用的同一上游），沪深京统一
+``column=szse``。按个股查询后服务端仍返回 ``totalRecordNum`` / ``totalAnnouncement`` /
+``hasMore`` 分页字段（与按板块查询同构，见 ``tests/fixtures/news_sources/``）。
+``orgId`` 表按进程缓存 :data:`ORG_ID_CACHE_TTL_SECONDS`，刷新失败不缓存（不把「取不到」伪装成
+「该股票无公告」）。
+
 标题清洗
 --------
 :func:`clean_title` 依次：① 去 HTML 标签 / 实体（含 ``<em>``）；② 去公司全称前缀；
@@ -43,6 +55,8 @@ import datetime
 import html
 import math
 import re
+import threading
+import time
 from typing import Any
 
 import httpx
@@ -56,7 +70,9 @@ CNINFO_QUERY_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
 CNINFO_HOST = "www.cninfo.com.cn"
 CNINFO_REFERER = "http://www.cninfo.com.cn/new/commonUrl?url=disclosure/list/notice"
 CNINFO_STATIC_BASE = "https://static.cninfo.com.cn/"
+CNINFO_STOCK_LIST_URL = "https://www.cninfo.com.cn/new/data/szse_stock.json"
 FETCH_TIMEOUT_SECONDS = 10.0
+ORG_ID_CACHE_TTL_SECONDS = 6 * 3600.0
 DEFAULT_PAGE_SIZE = 30
 DEFAULT_COLUMN = "szse"
 DEFAULT_USER_AGENT = (
@@ -65,6 +81,8 @@ DEFAULT_USER_AGENT = (
 
 # 6 位证券代码；非此形态不做 ts_code 映射
 _SEC_CODE_RE = re.compile(r"^\d{6}$")
+# orgId 会拼入 ``stock`` 表单参数（外部不可信字段），只接受字母数字下划线
+_ORG_ID_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 # pageColumn 板块前缀 → Tushare 交易所后缀（实测 SZCY/SZZB/SHKCB/BJS）
 _EXCHANGE_BY_COLUMN_PREFIX = {"SZ": "SZ", "SH": "SH", "BJ": "BJ"}
 # HTML 标签（含 <em> 高亮）与空白归一
@@ -74,6 +92,11 @@ _WS_RE = re.compile(r"\s+")
 _COMPANY_PREFIX_RE = re.compile(r"^[^\s关于]{2,25}?(?:股份有限公司|有限责任公司|有限公司|公司)(?=关于)")
 # 「关于……的公告」外壳：仅整体匹配时剥离，保留其中的事件主体
 _ABOUT_SHELL_RE = re.compile(r"^关于(.+?)的公告$")
+
+# 代码 → orgId 进程内缓存（在线层每只股票只需一次列表请求；内核在多条 IO 线程执行，读写须加锁）
+_ORG_ID_MAP: dict[str, str] = {}
+_ORG_ID_MAP_LOADED_AT = 0.0
+_ORG_ID_MAP_LOCK = threading.Lock()
 
 
 def _opt_str(value: object) -> str | None:
@@ -99,10 +122,13 @@ def build_query_params(
     page_size: int = DEFAULT_PAGE_SIZE,
     search_key: str = "",
     is_hl_title: bool = True,
+    stock: str = "",
 ) -> dict[str, str]:
     """构造 ``hisAnnouncement/query`` 表单参数（与规格 §3.1 实测一致）。
 
-    ``search_key`` 非空时附加 ``searchkey``（服务端会跨板块检索并给命中片段加 ``<em>``）。
+    ``search_key`` 非空时附加 ``searchkey``（服务端会跨板块检索并给命中片段加 ``<em>``）；
+    ``stock`` 非空时附加按个股过滤的 ``stock``（形如 ``"300638,9900045234"``，由
+    :func:`build_stock_param` 生成）。空 ``stock`` 不发送该键（按板块 + 日期区间检索的既有形态）。
     """
     params = {
         "column": column,
@@ -114,11 +140,94 @@ def build_query_params(
     }
     if search_key:
         params["searchkey"] = search_key
+    if stock:
+        params["stock"] = stock
     return params
 
 
+def build_stock_param(sec_code: object, org_id: object) -> str:
+    """构造按个股过滤的 ``stock`` 表单参数：``"{6 位代码},{orgId}"``。
+
+    两者都来自外部（代码由调用方给定、``orgId`` 取自巨潮股票列表 JSON），直接拼接会成为参数注入
+    面，故按白名单校验（代码 6 位数字、``orgId`` 字母数字下划线）。
+
+    Raises:
+        ValueError: 代码或 ``orgId`` 形态非法（调用方据此降级到按板块回退层，不得静默拼出脏参数）。
+    """
+    code = str(sec_code).strip() if sec_code is not None else ""
+    org = str(org_id).strip() if org_id is not None else ""
+    if not _SEC_CODE_RE.match(code) or not _ORG_ID_RE.match(org):
+        # 非法入参本身不含凭证，仅回显形态而非全量值
+        raise ValueError("Invalid cninfo stock param: need 6-digit code and alnum orgId")
+    return f"{code},{org}"
+
+
+def parse_stock_list_payload(payload: object) -> dict[str, str]:
+    """解析股票列表 JSON 为 ``{code: orgId}``；非 dict / 缺 ``stockList`` / 条目非法时返回 ``{}``。"""
+    if not isinstance(payload, dict):
+        return {}
+    raw_items = payload.get("stockList")
+    if not isinstance(raw_items, list):
+        return {}
+    mapping: dict[str, str] = {}
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        code = _opt_str(item.get("code"))
+        org_id = _opt_str(item.get("orgId"))
+        if code is not None and org_id is not None:
+            mapping[code] = org_id
+    return mapping
+
+
+def clear_org_id_cache() -> None:
+    """清空代码 → orgId 进程内缓存（测试隔离用；运行期缓存按 TTL 自然过期）。"""
+    global _ORG_ID_MAP_LOADED_AT
+    with _ORG_ID_MAP_LOCK:
+        _ORG_ID_MAP.clear()
+        _ORG_ID_MAP_LOADED_AT = 0.0
+
+
+def fetch_org_id_sync(client: httpx.Client, sec_code: str, *, now: float | None = None) -> str | None:
+    """按 6 位代码取巨潮 ``orgId``（进程内缓存 :data:`ORG_ID_CACHE_TTL_SECONDS`）。
+
+    - 缓存命中直接返回；
+    - 缓存新鲜但列表内无该代码（如非沪深京标的 / 已退市）返回 ``None``，**不重复拉取**列表；
+    - 缓存为空或过期则 ``GET`` 股票列表 JSON 并整体替换缓存；响应结构不符（``stockList`` 缺失 /
+      无可解析条目）视为上游漂移并抛 :class:`ValueError`（**不缓存失败**，避免把「取不到」伪装成
+      「该股票无公告」）。
+
+    ``now`` 仅供测试注入单调时钟。
+    """
+    global _ORG_ID_MAP_LOADED_AT
+    code = str(sec_code).strip() if sec_code is not None else ""
+    if not _SEC_CODE_RE.match(code):
+        return None
+    timestamp = time.monotonic() if now is None else now
+    with _ORG_ID_MAP_LOCK:
+        fresh = bool(_ORG_ID_MAP) and (timestamp - _ORG_ID_MAP_LOADED_AT) < ORG_ID_CACHE_TTL_SECONDS
+        cached = _ORG_ID_MAP.get(code)
+    if fresh:
+        return cached
+
+    response = client.get(CNINFO_STOCK_LIST_URL)
+    response.raise_for_status()
+    mapping = parse_stock_list_payload(response.json())
+    if not mapping:
+        raise ValueError("cninfo stock list payload has no usable entries")
+    with _ORG_ID_MAP_LOCK:
+        _ORG_ID_MAP.clear()
+        _ORG_ID_MAP.update(mapping)
+        _ORG_ID_MAP_LOADED_AT = timestamp
+    return mapping.get(code)
+
+
 def build_client_kwargs() -> dict[str, Any]:
-    """构造 ``httpx.AsyncClient`` 的 kwargs：按 NO_PROXY 语义注入代理 + 常规 UA / Referer / 表单头。"""
+    """构造 httpx 客户端 kwargs：按 NO_PROXY 语义注入代理 + 常规 UA / Referer / 表单头。
+
+    ``httpx.AsyncClient`` 与 ``httpx.Client`` 共用同一份 kwargs（:func:`fetch_page` /
+    :func:`fetch_page_sync` / :func:`fetch_org_id_sync` 同源代理与超时口径）。
+    """
     kwargs: dict[str, Any] = dict(ProxyManager.get_httpx_proxy_kwargs(CNINFO_HOST))
     kwargs["timeout"] = FETCH_TIMEOUT_SECONDS
     kwargs["headers"] = {
@@ -302,14 +411,39 @@ async def fetch_page(
     page_num: int = 1,
     page_size: int = DEFAULT_PAGE_SIZE,
     search_key: str = "",
+    stock: str = "",
 ) -> dict[str, Any]:
     """请求单页公告并返回**原始** JSON payload（不解析）。
 
     仅发 POST 表单请求、不解析（解析交给 :func:`parse_announcement_payload`）；异常向上抛，由
     调用方决定限速 / 熔断 / 降级。httpx async-native，可被外层 ``asyncio.wait_for`` 取消。
+    ``stock`` 非空时按个股过滤（见 :func:`build_stock_param`）。
     """
-    params = build_query_params(column, start_date, end_date, page_num, page_size, search_key)
+    params = build_query_params(column, start_date, end_date, page_num, page_size, search_key, stock=stock)
     response = await client.post(CNINFO_QUERY_URL, data=params)
+    response.raise_for_status()
+    payload = response.json()
+    return payload if isinstance(payload, dict) else {}
+
+
+def fetch_page_sync(
+    client: httpx.Client,
+    column: str = DEFAULT_COLUMN,
+    start_date: object = "",
+    end_date: object = "",
+    page_num: int = 1,
+    page_size: int = DEFAULT_PAGE_SIZE,
+    search_key: str = "",
+    stock: str = "",
+) -> dict[str, Any]:
+    """**同步**请求单页公告并返回原始 JSON payload（在线内核专用，N3-5）。
+
+    供 ``news_fetcher._fetch_stock_news_core`` 同步内核（IO 线程池线程执行）调用：必须保持纯同步、
+    **不得**套 ``@log_async_operation`` 等 async 装饰器（R16 语义：同步阻塞段在线程池中执行，
+    不进事件循环）。与 :func:`fetch_page` 共用 :func:`build_query_params`，语义完全一致。
+    """
+    params = build_query_params(column, start_date, end_date, page_num, page_size, search_key, stock=stock)
+    response = client.post(CNINFO_QUERY_URL, data=params)
     response.raise_for_status()
     payload = response.json()
     return payload if isinstance(payload, dict) else {}

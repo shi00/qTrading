@@ -131,6 +131,10 @@ Tushare API  →  TushareClient（限流 + 重试 + token 熔断）
 
 **标的关联**：`secCode` + `pageColumn` 前缀（实测 `SZCY` 深创业板 / `SZZB` 深主板 / `SHKCB` 沪科创 / `BJS` 北交所）映射 `ts_code`（`.SZ` / `.SH` / `.BJ`）；`secCode` 非 6 位或前缀未知时 `ts_code` 为 `None`。
 
+**按个股过滤（N3-5，在线公告层使用）**：表单增 `stock="{6 位代码},{orgId}"`，`orgId` 取自 `GET https://www.cninfo.com.cn/new/data/szse_stock.json` 的 `stockList[].orgId`（进程内缓存 6 小时，取不到 / 结构不符则**回退**，不得把「取不到」当作「无公告」）；沪深京统一 `column=szse`（与 `akshare` 锁定版本 `stock_zh_a_disclosure_report_cninfo` 的实测实现一致，即切换前在线层所调用的同一上游）。在线层另有 `fetch_page_sync` / `fetch_org_id_sync` 同步入口，供 `news_fetcher._fetch_stock_news_core` 同步内核在 IO 线程池中执行（不套 async 装饰器，R16）；离线语料采集仍走 async 的 `fetch_page`。
+
+**在线层使用方式（N3-5）**：`news_fetcher` 的个股公告 Layer 1 以本内核按个股拉取 180 天公告（单页 30 条、最多 3 页、整层 10s 预算），`announcementTime` 毫秒 → `time_precision="timestamp"`（精确时刻，D07-05 的 R24 精度根治）；取不到 `orgId` / 结构漂移 / 网络失败时回落 `akshare` 日期精度层（保留「仅日期 → CST 收盘线 15:00 + `time_precision="day"`」兜底语义）。毫秒值落在回看窗口之外（如上游把毫秒漂移成秒）按异常剔除并告警，缺失 `announcementTime` 保持 `publish_time=None`（R21，禁止臆造时刻）。
+
 ### 同花顺 7x24（补测结论：不纳入）
 
 2026-10-08 补测：`GET https://news.10jqka.com.cn/tapp/news/push/stock/`（`page` / `pagesize`）返回 200 JSON，`data.list[]` 含 `id` / `title` / `digest` / `url` / `ctime`（unix 秒字符串）/ `stock[{name, stockCode, stockMarket}]`；其余接口（`tapp/news/push/alllist/`、`tapp/news/roll/`、`tapp/news/real/`）实测返回 404。
