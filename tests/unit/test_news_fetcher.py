@@ -2228,16 +2228,23 @@ class TestCLSCircuitBreaker:
         mock_tpm.return_value = mock_manager
 
         base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+        with (
+            patch("data.external.news_fetcher.get_now", return_value=base_time),
+            patch("data.external.news_fetcher._monotonic", return_value=1000.0),
+        ):
             for _ in range(3):
                 res = await NewsFetcher.get_latest_global_news()
                 assert res == []
             assert nf_mod._CLS_CONSECUTIVE_FAILURES == 3
-            assert base_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+            # D07-04：熔断计时改用单调时钟，不再取挂钟时间戳
+            assert nf_mod._CLS_CIRCUIT_OPENED_AT == 1000.0
 
         # 熔断开启后 30s 内必须快速失败：不再发起 CLS 请求
         mock_get.return_value.get.reset_mock()
-        with patch("data.external.news_fetcher.get_now", return_value=base_time + datetime.timedelta(seconds=30)):
+        with (
+            patch("data.external.news_fetcher.get_now", return_value=base_time + datetime.timedelta(seconds=30)),
+            patch("data.external.news_fetcher._monotonic", return_value=1030.0),
+        ):
             res = await NewsFetcher.get_latest_global_news()
             assert res == []
             assert mock_get.return_value.get.call_count == 0
@@ -2260,12 +2267,16 @@ class TestCLSCircuitBreaker:
         mock_tpm.return_value = mock_manager
 
         base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+        with (
+            patch("data.external.news_fetcher.get_now", return_value=base_time),
+            patch("data.external.news_fetcher._monotonic", return_value=2000.0),
+        ):
             for _ in range(3):
                 res = await NewsFetcher.get_latest_global_news()
                 assert res == []
             assert nf_mod._CLS_CONSECUTIVE_FAILURES == 3
-            assert base_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+            # D07-04：熔断计时改用单调时钟，不再取挂钟时间戳
+            assert nf_mod._CLS_CIRCUIT_OPENED_AT == 2000.0
 
     @pytest.mark.asyncio
     @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
