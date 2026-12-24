@@ -57,6 +57,7 @@ def _point(
     insufficient: bool = False,
     trade_date: datetime.date = DAY,
     unscored: int = 0,
+    invalid: int = 0,
 ):
     return SentimentDayPoint(
         trade_date=trade_date,
@@ -64,6 +65,7 @@ def _point(
         sample_count=n,
         sample_insufficient=insufficient,
         unscored_count=unscored,
+        invalid_count=invalid,
     )
 
 
@@ -297,6 +299,67 @@ def test_build_strip_shows_unscored_summary():
     assert isinstance(control, ft.Column)
     texts = [c for c in control.controls if isinstance(c, ft.Text)]
     assert any("尚未完成情绪评分" in (t.value or "") and "3" in (t.value or "") for t in texts)
+
+
+# --- D07-10 收尾：异常（非有限/越界）与未评分分开口径呈现 ---
+
+
+def test_build_day_bar_tooltip_marks_invalid():
+    """tooltip 用「异常」措辞，不把异常模型输出说成「尚未评分」。"""
+    control = build_day_bar(_point(index=None, invalid=2), selected=False, on_click=lambda _e: None)
+    tooltip = str(control.tooltip)
+    assert "情绪分或置信度异常" in tooltip
+    assert "尚未完成情绪评分" not in tooltip
+
+
+def test_build_day_bar_tooltip_marks_both_reasons():
+    control = build_day_bar(_point(index=None, unscored=1, invalid=2), selected=False, on_click=lambda _e: None)
+    tooltip = str(control.tooltip)
+    assert "1" in tooltip and "2" in tooltip
+    assert "尚未完成情绪评分" in tooltip and "情绪分或置信度异常" in tooltip
+
+
+def test_build_day_bar_tooltip_no_gap_when_counts_zero():
+    control = build_day_bar(_point(index=0.3), selected=False, on_click=lambda _e: None)
+    tooltip = str(control.tooltip)
+    assert "尚未完成情绪评分" not in tooltip
+    assert "情绪分或置信度异常" not in tooltip
+
+
+def test_latest_line_invalid_only_not_shown_as_no_news():
+    """全为异常输出：不得渲染「该日无已打分新闻」，须说明是评分异常（R21）。"""
+    control = build_latest_sentiment_line(SentimentIndexState(points=(_point(index=None, invalid=2),)))
+    assert isinstance(control, ft.Text)
+    assert "情绪分或置信度异常" in (control.value or "")
+    assert I18n.get("sentiment_index_no_news") not in (control.value or "")
+
+
+def test_latest_line_both_reasons_combined():
+    control = build_latest_sentiment_line(SentimentIndexState(points=(_point(index=None, unscored=1, invalid=3),)))
+    assert isinstance(control, ft.Text)
+    value = control.value or ""
+    assert "尚未完成情绪评分" in value and "情绪分或置信度异常" in value
+
+
+def test_build_strip_shows_invalid_summary_only():
+    state = SentimentIndexState(
+        phase=PHASE_READY,
+        points=(_point(index=None, invalid=2), _point(trade_date=datetime.date(2026, 10, 13), index=0.2, invalid=1)),
+    )
+    control = build_sentiment_strip(state, on_select_day=None)
+    assert isinstance(control, ft.Column)
+    texts = [c for c in control.controls if isinstance(c, ft.Text)]
+    assert any("情绪分或置信度异常" in (t.value or "") and "3" in (t.value or "") for t in texts)
+    # 异常不得渲染成「尚未评分」
+    assert not any("尚未完成情绪评分" in (t.value or "") for t in texts)
+
+
+def test_build_strip_shows_both_reason_summary():
+    state = SentimentIndexState(phase=PHASE_READY, points=(_point(index=None, unscored=2, invalid=3),))
+    control = build_sentiment_strip(state, on_select_day=None)
+    assert isinstance(control, ft.Column)
+    texts = [c for c in control.controls if isinstance(c, ft.Text)]
+    assert any("尚未完成情绪评分" in (t.value or "") and "情绪分或置信度异常" in (t.value or "") for t in texts)
 
 
 # --- i18n key 中英对称 ---

@@ -43,8 +43,11 @@ class SentimentDayPoint:
     sample_insufficient: bool
     # D5-05：样本窗口命中查询硬上限，指数可能不完整（R21：不得当作完整样本展示）
     truncated: bool = False
-    # D5-03：当日归属但未完成情绪打分的文档数（R21：应如实展示，不伪装成无新闻）
+    # D5-03：当日归属但未完成情绪打分的文档数（字段缺失，R21：应如实展示，不伪装成无新闻）
     unscored_count: int = 0
+    # D07-10：当日归属但情绪分/置信度异常（非有限或越界，异常模型输出）的文档数
+    # （与 unscored_count 分开呈现，禁止互相折算；R21：不并入「未评分」掩盖异常）
+    invalid_count: int = 0
 
 
 @dataclass(frozen=True)

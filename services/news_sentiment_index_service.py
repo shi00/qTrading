@@ -6,7 +6,9 @@
 
 - 来源权重：巨潮公告 1.5 / 新浪个股 1.0 / 快讯 0.8（未知源 1.0）；
 - 只统计 ``sentiment_score`` ∈ [-1, 1] 且 ``sentiment_conf`` ∈ [0, 1] 的新闻（非有限
-  或越界一律不参与分子分母，按交易日计入 ``unscored_count``，R21）；当日无可用新闻
+  或越界一律不参与分子分母，R21）；不可用行按原因分桶（D07-10 收尾）：字段缺失
+  （``None``，尚未完成打分）→ 按交易日计入 ``unscored_count``；非有限数值（NaN/±Inf）
+  或越界（异常模型输出/脏数据）→ 计入 ``invalid_count``，两者互不折算；当日无可用新闻
   指数为 ``None``（R21，不画成 0）；分母 Σ(conf×w)=0（conf 全 0）→ ``None``；
 - 交易日归属（R24 时点正确性）：先按发布时间 → 所属交易日（收盘后 / 非交易日
   归次一交易日，CST 15:00 收盘线），再按交易日聚合；禁止用自然日历日直接归组；
@@ -90,9 +92,16 @@ class DailySentimentPoint:
 
     ``truncated``（D5-05）：当日样本来自命中查询硬上限的快讯窗口，样本可能不完整；
     消费方须显式呈现"覆盖被截断"，不得按完整样本解读（R21：不伪装完整）。
-    ``unscored_count``（D5-03 / D07-10）：当日归属但无法进入指数的文档数（未完成情绪
-    打分，或 score/conf 非有限、越界；聚合层已排除），消费方须如实呈现「有文档但
-    未计入」，不得把缺失指数伪装成「无新闻」。
+
+    ``unscored_count``（D5-03 / D07-10）：当日归属但 ``sentiment_score`` /
+    ``sentiment_conf`` **字段缺失**（``None``，尚未完成情绪打分的文档）的数量；聚合层
+    已排除，消费方须如实呈现「有文档但未评分」，不得把缺失指数伪装成「无新闻」。
+
+    ``invalid_count``（D07-10 收尾）：当日归属但情绪分/置信度**非有限**（NaN/±Inf）
+    或**越界**（score ∉ [-1, 1]、conf ∉ [0, 1]）的文档数量——异常模型输出或脏数据，
+    需人工/重算关注，与「尚未评分」不是同一口径，禁止互相折算。
+
+    两类计数均不参与分子分母，``index=None`` 的判定与既有语义保持不变。
     """
 
     trade_date: datetime.date
@@ -101,6 +110,7 @@ class DailySentimentPoint:
     sample_insufficient: bool
     truncated: bool = False
     unscored_count: int = 0
+    invalid_count: int = 0
 
 
 def _is_finite_number(value: object) -> bool:
@@ -131,7 +141,8 @@ def _validated_sentiment(score: object, conf: object) -> tuple[float, float] | N
 
     合法域 = score ∈ [-1, 1] 且 conf ∈ [0, 1]。负 conf 使分母 Σ(conf×w) 相消乃至
     为负，指数可越界/翻转符号；越界 score 直接放大指数。此类值只能来自脏数据或
-    异常模型输出，按缺失处理并计入 ``unscored_count``（不静默丢弃、不填占位值）。
+    异常模型输出，按不可用处理并计入 ``invalid_count``（不静默丢弃、不填占位值）；
+    字段缺失（``None``）由调用方另计 ``unscored_count``，两者不混同。
     """
     if not _is_finite_number(score) or not _is_finite_number(conf):
         return None
@@ -205,8 +216,10 @@ def aggregate_daily(
         days: 输出的历史交易日个数。
 
     聚合口径：
-    - 只统计 score ∈ [-1, 1] 且 conf ∈ [0, 1] 的行（R21：缺失/NaN/越界不计入、不伪装）；
-      此类行按交易日归属计入 ``unscored_count``（D5-03 / D07-10，暴露覆盖缺口）；
+    - 只统计 score ∈ [-1, 1] 且 conf ∈ [0, 1] 的行（R21：不可用行不计入、不伪装）；
+      不可用行按原因分桶（D07-10 收尾）：字段缺失（``None``，尚未打分）→
+      ``unscored_count``；非有限/越界（异常模型输出）→ ``invalid_count``，两者
+      互不折算、均如实暴露覆盖缺口；
     - S = Σ(score×conf×w)/Σ(conf×w)；n=0 或分母 ≤ 0（conf 全 0）→ index=None；
     - n < 3 标 ``sample_insufficient``（index 仍给出，展示层标注样本不足）；
     - 归属（R24）：:func:`assign_trade_day`；日历不可得的行丢弃（debug 记数）；
@@ -215,8 +228,8 @@ def aggregate_daily(
       当日，不跨休市期累计衰减）；发布时刻晚于 as_of 的行（时钟偏移）剔除；
       其余（历史）桶不衰减；
     - 输出 = 最后 days 个 ≤ as_of 日的交易日（无数据日填充 index=None）+
-      归属到未来交易日且存在文档的尾部桶（收盘后新闻，含仅有未评分文档的交易日，
-      R21/R24）。
+      归属到未来交易日且存在文档的尾部桶（收盘后新闻，含仅有未评分/异常文档的
+      交易日，R21/R24）。
     """
     ordered = sorted(set(trade_days))
     if not ordered:
@@ -233,9 +246,11 @@ def aggregate_daily(
         if anchor_day is not None:
             anchor_open_cst = datetime.datetime.combine(anchor_day, MARKET_OPEN, tzinfo=CST_TZ)
 
-    # 桶：trade_date -> [(score, conf, 有效权重)]；不可用行按日计数（D5-03 覆盖缺口）。
+    # 桶：trade_date -> [(score, conf, 有效权重)]；不可用行按原因分日计数
+    # （D5-03 / D07-10 收尾：缺失 = 尚未评分，非有限/越界 = 异常模型输出，不混计）。
     buckets: dict[datetime.date, list[tuple[float, float, float]]] = defaultdict(list)
     unscored_counts: dict[datetime.date, int] = defaultdict(int)
+    invalid_counts: dict[datetime.date, int] = defaultdict(int)
     dropped_unassigned = 0
     for row in rows:
         publish_utc = row.get("publish_time")
@@ -249,9 +264,15 @@ def aggregate_daily(
         if assigned is None:
             dropped_unassigned += 1
             continue
-        sentiment = _validated_sentiment(row.get("sentiment_score"), row.get("sentiment_conf"))
+        score_raw = row.get("sentiment_score")
+        conf_raw = row.get("sentiment_conf")
+        sentiment = _validated_sentiment(score_raw, conf_raw)
         if sentiment is None:
-            unscored_counts[assigned] += 1  # R21：不计入指数，但如实计入覆盖缺口
+            # R21：不计入指数，但按原因如实计入覆盖缺口（不静默丢弃、不填占位值）。
+            if score_raw is None or conf_raw is None:
+                unscored_counts[assigned] += 1  # 字段缺失：等待打分管线
+            else:
+                invalid_counts[assigned] += 1  # 非有限/越界：异常模型输出
             continue
         weight = SOURCE_WEIGHTS.get(row.get("source_kind") or "", _UNKNOWN_SOURCE_WEIGHT)
         if anchor_open_cst is not None and as_of_cst is not None and assigned == anchor_day:
@@ -265,10 +286,11 @@ def aggregate_daily(
         )
 
     # 输出日期序列：历史（≤ as_of 日，含无数据日填 None）+ 未来尾部有文档的桶
-    # （已评分桶 ∪ 仅未评分桶：盘后未评分公告不得因 index 缺失而从结果中消失，R21）
+    # （已评分桶 ∪ 仅未评分桶 ∪ 仅异常桶：盘后未评分/异常公告不得因 index 缺失而从
+    # 结果中消失，R21）
     as_of_date = as_of_cst.date() if as_of_cst is not None else ordered[-1]
     history = [d for d in ordered if d <= as_of_date][-days:] if days > 0 else []
-    future = sorted(d for d in ({*buckets} | {*unscored_counts}) if d > as_of_date)
+    future = sorted(d for d in ({*buckets} | {*unscored_counts} | {*invalid_counts}) if d > as_of_date)
     output_dates = list(dict.fromkeys(history + future))
 
     points: list[DailySentimentPoint] = []
@@ -289,6 +311,7 @@ def aggregate_daily(
                 sample_insufficient=index is not None and n < MIN_SAMPLE_COUNT,
                 truncated=truncated,
                 unscored_count=unscored_counts.get(day, 0),
+                invalid_count=invalid_counts.get(day, 0),
             )
         )
     return points
