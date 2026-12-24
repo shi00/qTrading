@@ -853,6 +853,11 @@ class ModelConfigurationService:
         与请求目标严格比对；非 ``gguf_chat``（含云端 kind）或未冻结版本一律
         拒绝——云端绑定声明本地免 grant 不因此放宽，仍要求原 grant 策略。
         ``None`` 表示旧直推本地链路（目标非 AR-09 本地目标），维持既有政策。
+
+        D06-02：``scope_version`` 为调用方快照冻结的外发范围世代，外发路径
+        （``requires_egress_grant=True``）必须与本次新鲜读取的磁盘现值
+        ``security_state.scope_version`` 相等——磁盘升版后旧快照一律不予发放
+        许可（旧世代 grant 未逐条撤销也不得续用）。本地免外发路径不比对。
         """
 
         def _authorize() -> AttemptPermit:
@@ -883,6 +888,17 @@ class ModelConfigurationService:
             if requires_egress_grant:
                 if not target_fingerprint:
                     raise PermissionError(f"外发目标缺失（target_fingerprint 为空），拒绝发放许可: {connection_id}")
+
+                # D06-02：入参 ``scope_version`` 是调用方快照的冻结值，必须与本次
+                # 新鲜读取的磁盘现行范围世代一致。长任务在 scope=1 冻结快照、磁盘
+                # 升到 2 后，旧世代 grant 未必逐条写 ``revoked_at``——只按 grant
+                # 自比会让旧快照继续外发，绕过外发范围升级（MM-01）。
+                current_scope_version = int(security.get("scope_version", 1))
+                if scope_version != current_scope_version:
+                    raise PermissionError(
+                        f"外发授权范围版本已过期（request={scope_version}, "
+                        f"current={current_scope_version}），拒绝发放许可"
+                    )
 
                 # 目标级 grant：同连接、同目标、同用途、当前 scope_version 且未撤销（MM-01）
                 matched = any(
