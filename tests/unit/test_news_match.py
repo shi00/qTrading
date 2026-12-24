@@ -12,6 +12,7 @@ from data.news_match import (
     match_news_to_stock,
     _is_excluded_number,
     _normalize_title,
+    _unique_ts_suffixes,
 )
 
 pytestmark = pytest.mark.unit
@@ -366,6 +367,113 @@ class TestMatchNewsToStockNameIndex:
         """未提供 full_name 时不得凭 4 字简称冒充全称（重名即仅代码匹配）。"""
         cands = [{"ts_code": "601857.SH", "name": "中国石油"}]
         assert match_news_to_stock("中国石油化工集团发布业绩", cands, name_freq={"中国石油": 2}) == []
+
+
+# ---------- 简称的延伸构词 / 媒体署名边界（D07-06） ----------
+class TestShortNameExtensionBoundary:
+    """唯一简称仍须出现位置不被延伸构词/媒体署名覆盖，否则退化为仅代码匹配。"""
+
+    def test_prefix_of_other_company_name_not_matched(self):
+        """「中国石油化工集团」是另一主体（中国石化），不得命中 601857 中国石油。"""
+        cands = [{"ts_code": "601857.SH", "name": "中国石油"}]
+        assert match_news_to_stock("中国石油化工集团发布业绩", cands, name_freq={"中国石油": 1}) == []
+
+    def test_group_suffix_not_matched(self):
+        """「中国石油集团」是母公司口径的更长专名，按宁漏勿错放弃名称证据。"""
+        cands = [{"ts_code": "601857.SH", "name": "中国石油"}]
+        assert match_news_to_stock("中国石油集团召开会议", cands, name_freq={"中国石油": 1}) == []
+
+    def test_sector_compound_not_matched(self):
+        """「中国银行业协会」是行业组织而非中国银行，名称证据不采信。"""
+        cands = [{"ts_code": "601988.SH", "name": "中国银行"}]
+        assert match_news_to_stock("中国银行业协会发布报告", cands, name_freq={"中国银行": 1}) == []
+
+    def test_media_signature_not_matched(self):
+        """「东方财富证券研究所」是研报署名，报道对象另有其人。"""
+        cands = [{"ts_code": "300059.SZ", "name": "东方财富"}]
+        text = "东方财富证券研究所发布研报"
+        assert match_news_to_stock(text, cands, name_freq={"东方财富": 1}) == []
+
+    def test_business_and_performance_phrases_still_matched(self):
+        """「业绩/业务」仍是本主体的描述，负向前瞻放行（避免把正常提及一并排除）。"""
+        cands = [{"ts_code": "601988.SH", "name": "中国银行"}]
+        assert match_news_to_stock("中国银行业绩增长", cands, name_freq={"中国银行": 1}) == ["601988.SH"]
+        assert match_news_to_stock("中国银行业务调整", cands, name_freq={"中国银行": 1}) == ["601988.SH"]
+
+    def test_other_clean_occurrence_still_matched(self):
+        """同一简称另有未被延伸构词覆盖的出现位置时仍命中（逐出现位置判定）。"""
+        cands = [{"ts_code": "601857.SH", "name": "中国石油"}]
+        text = "中国石油化工集团与东方财富合作，中国石油发布公告"
+        assert match_news_to_stock(text, cands, name_freq={"中国石油": 1}) == ["601857.SH"]
+
+    @pytest.mark.parametrize("name", ["机器人", "太平洋"])
+    def test_generic_word_names_are_code_only(self, name):
+        """高歧义通用词（机器人/太平洋）不采信名称证据，只能靠显式代码关联。"""
+        cands = [{"ts_code": "300024.SZ", "name": name}]
+        assert match_news_to_stock(f"{name}今日走强", cands, name_freq={name: 1}) == []
+
+    def test_generic_word_name_still_matched_by_code(self):
+        """高歧义通用词的显式代码关联不受影响。"""
+        cands = [{"ts_code": "300024.SZ", "name": "机器人"}]
+        assert match_news_to_stock("300024.SZ 发布公告", cands, name_freq={"机器人": 1}) == ["300024.SZ"]
+
+
+# ---------- 裸码的括号/单位边界（D07-06） ----------
+class TestBareCodeBracketAndUnitBoundary:
+    """被成对括号包裹的 6 位数字是代码引用；「股份/万科」类构词不是数量/金额单位。"""
+
+    def _candidates(self):
+        return [{"ts_code": "600519.SH", "name": "贵州茅台"}]
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "(600519)亿元回购",
+            "（600519）亿元回购",
+            "(600519)股份减持",
+            "600519，万科A",
+            "600519股份减持",
+            "600519股息率提升",
+            "600519，亿航智能合作",
+        ],
+    )
+    def test_bracket_wrapped_and_compound_forms_matched(self, text):
+        assert match_news_to_stock(text, self._candidates()) == ["600519.SH"]
+
+    @pytest.mark.parametrize("text", ["公司拟募集600519，万元", "公司拟募集600519份"])
+    def test_amount_forms_still_rejected(self, text):
+        """既有金额契约不回退：逗号后的「万元」与数量单位「份」仍是计量语境。"""
+        assert match_news_to_stock(text, self._candidates()) == []
+
+
+# ---------- 同 6 位跨交易所冲突（D07-06） ----------
+class TestSameSuffixAcrossExchanges:
+    """候选池同时含同 6 位不同交易所证券时，裸码不得同时命中两条。"""
+
+    def _dual(self):
+        return [
+            {"ts_code": "000001.SZ", "name": "平安银行"},
+            {"ts_code": "000001.SH", "name": "上证指数"},
+        ]
+
+    def test_bare_code_not_matched_when_suffix_ambiguous(self):
+        assert match_news_to_stock("代码000001发布公告", self._dual()) == []
+
+    def test_explicit_full_codes_still_matched(self):
+        """冲突只影响裸码；显式完整代码仍按交易所准确关联。"""
+        assert match_news_to_stock("000001.SZ 发布公告", self._dual()) == ["000001.SZ"]
+        assert match_news_to_stock("000001.SH 发布公告", self._dual()) == ["000001.SH"]
+
+    def test_unique_suffix_mapping_excludes_conflicts(self):
+        assert _unique_ts_suffixes(self._dual()) == {}
+
+    def test_unique_suffix_mapping_keeps_same_code_repeated(self):
+        """同一 ts_code 重复出现不算冲突（大小写差异亦同股）。"""
+        cands = [{"ts_code": "600519.SH", "name": "贵州茅台"}, {"ts_code": "600519.sh", "name": "贵州茅台"}]
+        assert _unique_ts_suffixes(cands) == {"600519": "600519.SH"}
+
+    def test_unique_suffix_mapping_skips_empty_suffix(self):
+        assert _unique_ts_suffixes([{"ts_code": ""}, {"ts_code": ".SH"}]) == {}
 
 
 # ---------- 标题标准化 ----------
