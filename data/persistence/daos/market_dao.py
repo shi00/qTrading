@@ -227,6 +227,12 @@ class MarketDao(BaseDao):
           category_l1/l2 经 COALESCE 透传（缺失不清空既有分类）；
         - 非 True（失败/情绪缺失）→ 仅写 ``analysis_metadata``（最近尝试状态通道）+
           category 透传，旧成功情绪组整组保留（不逐列混写，R21 不伪装）。
+
+        D07-07：``tags`` 冲突分支为 ``COALESCE(NULLIF(excluded."tags", ''), 旧值)``。
+        ``_generate_tags`` 的既有契约是「规则均未命中返回空串」（R21 不落伪标签），
+        ``CacheManager.normalize_news_item`` 缺省值同为 ``''``；纯 COALESCE 会把
+        空串当作有效新值，每次重跑/初始同步重拉都把已有 AI 标签抹空。空串按缺失
+        处理（与 None 同义），只有非空标签才覆盖。
         """
         content = news_item.get("content", "") or ""
         content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
@@ -237,7 +243,7 @@ class MarketDao(BaseDao):
                   INSERT INTO market_news ("content","content_hash","tags","publish_time","source","sentiment","sentiment_score","sentiment_conf","sentiment_model","created_at")
                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP)
                   ON CONFLICT("content_hash","publish_time") DO
-                  UPDATE SET "tags" = COALESCE(excluded."tags", market_news."tags"),
+                  UPDATE SET "tags" = COALESCE(NULLIF(excluded."tags", ''), market_news."tags"),
                              "content" = excluded."content",
                              "source" = excluded."source",
                              "sentiment" = COALESCE(excluded."sentiment", market_news."sentiment"),
@@ -264,7 +270,7 @@ class MarketDao(BaseDao):
                   INSERT INTO market_news ("content","content_hash","tags","publish_time","source","category_l1","category_l2","sentiment","sentiment_score","sentiment_conf","sentiment_model","analysis_metadata","created_at")
                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, CURRENT_TIMESTAMP)
                   ON CONFLICT("content_hash","publish_time") DO
-                  UPDATE SET "tags" = COALESCE(excluded."tags", market_news."tags"),
+                  UPDATE SET "tags" = COALESCE(NULLIF(excluded."tags", ''), market_news."tags"),
                              "content" = excluded."content",
                              "source" = excluded."source",
                              "category_l1" = COALESCE(excluded."category_l1", market_news."category_l1"),
@@ -294,7 +300,7 @@ class MarketDao(BaseDao):
                   INSERT INTO market_news ("content","content_hash","tags","publish_time","source","category_l1","category_l2","analysis_metadata","created_at")
                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, CURRENT_TIMESTAMP)
                   ON CONFLICT("content_hash","publish_time") DO
-                  UPDATE SET "tags" = COALESCE(excluded."tags", market_news."tags"),
+                  UPDATE SET "tags" = COALESCE(NULLIF(excluded."tags", ''), market_news."tags"),
                              "content" = excluded."content",
                              "source" = excluded."source",
                              "category_l1" = COALESCE(excluded."category_l1", market_news."category_l1"),

@@ -224,6 +224,72 @@ class TestMarketNewsNullProtectedColumns:
             assert table.c[name].nullable is True
 
 
+# ---------- D07-07 save_market_news：tags 空串不得抹空既有 AI 标签 ----------
+class TestSaveMarketNewsTagsPreserve:
+    """``tags=""`` 是 ``_generate_tags`` / ``normalize_news_item`` 的既有「无标签」契约。
+
+    纯 ``COALESCE(excluded, 旧值)`` 把空串当有效新值：每次重跑处理链或初始同步
+    重拉同一 (content_hash, publish_time) 都会把已有 AI 标签抹空。SQL 冲突分支
+    改为 ``NULLIF(excluded."tags", '')``，空串按缺失处理（与 None 同义）。
+    """
+
+    _TAGS_NO_WIPE = 'COALESCE(NULLIF(excluded."tags", \'\'), market_news."tags")'
+
+    @staticmethod
+    def _dao():
+        dao = MarketDao(MagicMock(spec=AsyncEngine))
+        dao._write_db = AsyncMock(return_value=None)
+        return dao
+
+    @staticmethod
+    def _item(**overrides):
+        item = {
+            "content": "央行宣布降准",
+            "publish_time": datetime.datetime(2024, 6, 15),
+            "source": "Sina",
+            "tags": "",
+        }
+        item.update(overrides)
+        return item
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "extra",
+        [
+            {},
+            {"analysis_metadata": {"sentiment_applied": True}},
+            {"analysis_metadata": {"sentiment_applied": False}},
+        ],
+        ids=["legacy", "sentiment_applied", "sentiment_failed"],
+    )
+    async def test_empty_tags_treated_as_missing_in_all_three_branches(self, extra):
+        """三条 UPSERT 分支（旧链 / 情绪成功 / 情绪失败）都必须带 NULLIF 保护。"""
+        dao = self._dao()
+        await dao.save_market_news(self._item(**extra))
+        sql, params = dao._write_db.call_args[0]
+        assert self._TAGS_NO_WIPE in sql
+        # 载荷契约不变：_generate_tags 仍返回空串，由 SQL 侧负责不覆盖旧标签
+        assert params[2] == ""
+
+    @pytest.mark.asyncio
+    async def test_non_empty_tags_still_write_through(self):
+        """NULLIF 只把空串降级为 NULL，非空标签照常覆盖。"""
+        dao = self._dao()
+        tag = "🏛️|finance.macro_policy"
+        await dao.save_market_news(self._item(tags=tag))
+        sql, params = dao._write_db.call_args[0]
+        assert self._TAGS_NO_WIPE in sql
+        assert params[2] == tag
+
+    @pytest.mark.asyncio
+    async def test_none_tags_still_protected(self):
+        """既有 None 语义不回归（缺失不清空既有标签）。"""
+        dao = self._dao()
+        await dao.save_market_news(self._item(tags=None))
+        sql, _params = dao._write_db.call_args[0]
+        assert self._TAGS_NO_WIPE in sql
+
+
 # ---------- B4 match_news_to_stock 直接关联（§15.1 用例） ----------
 def _cand(*entries):
     return [{"ts_code": c, "name": n} for c, n in entries]
