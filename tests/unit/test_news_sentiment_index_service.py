@@ -22,6 +22,7 @@ import pandas as pd
 import pytest
 
 from data.domain_services.trade_calendar_service import TradeCalendarService
+from data.external.news_fetcher import _parse_news_time
 from services.news_sentiment_index_service import (
     DailySentimentPoint,
     NewsCalendarWindowUncoveredError,
@@ -297,6 +298,43 @@ class TestAggregateDailyOutput:
         assert target.sample_count == 1  # naive as_of 按 CST 解释 → 无未来剔除
 
 
+class TestAggregateDailyAsOfTimezone:
+    """D07-05（R24）：as_of 时区归一 —— aware 输入按 CST 交易日取锚点，naive 按 CST 解释。"""
+
+    # UTC 2026-10-12 16:30 == CST 2026-10-13 00:30（跨日界）
+    _AS_OF_UTC_ACROSS_BOUNDARY = datetime.datetime(2026, 10, 12, 16, 30, tzinfo=datetime.UTC)
+
+    def test_utc_aware_as_of_anchors_on_cst_date(self):
+        """UTC-aware as_of 跨日界：输出尾部交易日按 CST 日期（10-13），不得按 UTC 日期（10-12）。"""
+        points = aggregate_daily([], TRADE_DAYS, as_of=self._AS_OF_UTC_ACROSS_BOUNDARY, days=7)
+        assert points[-1].trade_date == datetime.date(2026, 10, 13)
+
+    def test_utc_aware_as_of_excludes_later_cst_rows(self):
+        """as_of（CST 00:30）之后发布的 CST 09:00 行必须剔除（防未来信息泄漏）。"""
+        rows = [_row(_cst(2026, 10, 13, 9, 0), 1.0, 1.0, "news")]
+        points = aggregate_daily(rows, TRADE_DAYS, as_of=self._AS_OF_UTC_ACROSS_BOUNDARY, days=7)
+        target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 13))
+        assert target.sample_count == 0
+        assert target.index is None
+
+    def test_utc_aware_as_of_anchor_day_decay_applies(self):
+        """锚点日按 CST 归属：CST 10-13 00:30 的 as_of 对 10-13 桶行做衰减（10-12 历史桶不衰减）。"""
+        rows = [
+            _row(_cst(2026, 10, 13, 0, 0), 1.0, 1.0, "news"),
+            _row(_cst(2026, 10, 12, 9, 0), -1.0, 1.0, "news"),
+        ]
+        points = aggregate_daily(rows, TRADE_DAYS, as_of=self._AS_OF_UTC_ACROSS_BOUNDARY, days=7)
+        by_date = {p.trade_date: p for p in points}
+        assert by_date[datetime.date(2026, 10, 13)].sample_count == 1
+        assert by_date[datetime.date(2026, 10, 12)].sample_count == 1
+        assert by_date[datetime.date(2026, 10, 13)].index == pytest.approx(1.0)
+
+    def test_day_precision_announcement_goes_next_trade_day(self):
+        """D07-05：仅日期公告（publish_time = CST 收盘线保守标记）→ 归属次一交易日（不前视）。"""
+        publish_utc = _parse_news_time("2026-10-12", day_only=True)
+        assert assign_trade_day(publish_utc, TRADE_DAYS) == datetime.date(2026, 10, 13)
+
+
 # ---------------------------------------------------------------------------
 # NewsSentimentIndexService（mock DAO / 日历）
 # ---------------------------------------------------------------------------
@@ -405,6 +443,22 @@ class TestNewsSentimentIndexService:
         assert target.sample_count == 1
         assert target.index == pytest.approx(0.6)
         mdao.get_telegraph_news_in_window.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_utc_aware_as_of_anchors_on_cst_trade_day(self, service):
+        """D07-05：UTC-aware as_of 跨日界时，两个入口均按 CST 交易日取锚点（不得错位 1 天）。"""
+        svc, mdao, _ = service
+        mdao.get_scored_stock_news = AsyncMock(return_value=_mk_df([]))
+        mdao.get_telegraph_news_for_stocks = AsyncMock(return_value=_mk_df([]))
+        mdao.get_telegraph_news_in_window = AsyncMock(return_value=_mk_df([]))
+        # UTC 2026-10-12 16:30 == CST 2026-10-13 00:30
+        as_of_utc = datetime.datetime(2026, 10, 12, 16, 30, tzinfo=datetime.UTC)
+
+        stock_points = await svc.get_stock_daily_index("600519.SH", "贵州茅台", days=5, as_of=as_of_utc)
+        assert stock_points[-1].trade_date == datetime.date(2026, 10, 13)
+
+        market_points = await svc.get_market_daily_index(days=5, as_of=as_of_utc)
+        assert market_points[-1].trade_date == datetime.date(2026, 10, 13)
 
     @pytest.mark.asyncio
     async def test_calendar_unavailable_raises_explicitly(self, service):

@@ -99,6 +99,19 @@ def _is_finite_number(value: object) -> bool:
         return False
 
 
+def _as_cst(moment: datetime.datetime) -> datetime.datetime:
+    """统一为 CST aware（D07-05：as_of 时区归一，禁止按 UTC 日期取交易日）。
+
+    - aware 输入按其自有时区换算到 CST（传入 UTC-aware as_of 时，交易日/窗口锚点必须
+      取 CST 日期，否则跨日界会错位 1 天）；
+    - naive 输入按项目既有约定归属 CST（``to_utc_for_db`` / ``from_utc_to_cst`` 的 naive
+      语义即为 CST），**不得**静默当作 UTC——那会整体偏移 8 小时。
+    """
+    if moment.tzinfo is None:
+        return moment.replace(tzinfo=CST_TZ)
+    return moment.astimezone(CST_TZ)
+
+
 def assign_trade_day(
     publish_time_utc_naive: datetime.datetime | None,
     trade_days: list[datetime.date] | tuple[datetime.date, ...] | set[datetime.date],
@@ -148,7 +161,8 @@ def aggregate_daily(
         rows: 每项含 ``publish_time``（UTC tz-naive datetime）、``sentiment_score``、
             ``sentiment_conf``、``source_kind``（可空）。
         trade_days: 覆盖查询窗口（含未来缓冲）的交易日列表。
-        as_of: 实时锚点（CST aware datetime；naive 按 CST 解释）。None = 历史模式
+        as_of: 实时锚点（aware 时区任意，统一换算到 CST；naive 按 CST 解释，见
+            :func:`_as_cst`）。None = 历史模式
             （不衰减、不剔除未来行，输出取 trade_days 尾部 days 个）。
         days: 输出的历史交易日个数。
 
@@ -171,7 +185,9 @@ def aggregate_daily(
     as_of_cst: datetime.datetime | None = None
     anchor_day: datetime.date | None = None
     if as_of is not None:
-        as_of_cst = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=CST_TZ)
+        # D07-05：统一归一为 CST aware，as_of_date / anchor_day 才按 CST 交易日取（UTC-aware
+        # 输入跨日界时旧实现用 UTC 日期，交易日错位 1 天）；naive 按 CST 解释（既有约定）。
+        as_of_cst = _as_cst(as_of)
         anchor_day = assign_trade_day(to_utc_for_db(as_of_cst), ordered)
 
     # 桶：trade_date -> [(score, conf, 有效权重)]；未评分行按日计数（D5-03 覆盖缺口）。
@@ -329,7 +345,12 @@ class NewsSentimentIndexService:
         now_cst: datetime.datetime,
         days: int,
     ) -> tuple[list[datetime.date], datetime.datetime | None, datetime.datetime | None]:
-        """查询窗口：交易日列表（含未来缓冲）+ 新闻取数窗口（UTC naive 边界）。"""
+        """查询窗口：交易日列表（含未来缓冲）+ 新闻取数窗口（UTC naive 边界）。
+
+        ``now_cst`` 入口统一归一为 CST aware（D07-05）：日历窗口日期、锚点交易日与取数
+        上界均以 CST 交易日为准，传入 UTC-aware 时不得按其 UTC 日期切片。
+        """
+        now_cst = _as_cst(now_cst)
         calendar = self._get_calendar()
         cal_end = now_cst.date() + datetime.timedelta(days=_FORWARD_CALENDAR_DAYS)
         cal_start = now_cst.date() - datetime.timedelta(days=days * 2 + 15)
@@ -374,7 +395,8 @@ class NewsSentimentIndexService:
         """
         if not ts_code or days <= 0:
             return []
-        now_cst = as_of if as_of is not None else get_now()
+        # D07-05：as_of 统一归一为 CST aware（UTC-aware 输入不得按其 UTC 日期取交易日）
+        now_cst = _as_cst(as_of) if as_of is not None else get_now()
         trade_days, start_utc, end_utc = await self._load_window(now_cst, days)
         if not trade_days:
             return []
@@ -436,7 +458,8 @@ class NewsSentimentIndexService:
         """市场级（大盘）日度情绪指数：``【市场】`` 前缀快讯单独聚合（提案 §10）。"""
         if days <= 0:
             return []
-        now_cst = as_of if as_of is not None else get_now()
+        # D07-05：as_of 统一归一为 CST aware（UTC-aware 输入不得按其 UTC 日期取交易日）
+        now_cst = _as_cst(as_of) if as_of is not None else get_now()
         trade_days, start_utc, end_utc = await self._load_window(now_cst, days)
         if not trade_days:
             return []

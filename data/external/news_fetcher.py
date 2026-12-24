@@ -42,7 +42,7 @@ from data.external.news_sources import sina_7x24, sina_stock
 from utils.sanitizers import DataSanitizer
 from utils.log_decorators import log_async_operation, PerfThreshold
 from utils.thread_pool import TaskType, ThreadPoolManager
-from utils.time_utils import CST_TZ, get_now, to_utc_for_db
+from utils.time_utils import CST_TZ, from_utc_to_cst, get_now, to_utc_for_db
 from utils.error_classifier import classify_error, classify_severity
 
 logger = logging.getLogger(__name__)
@@ -160,18 +160,43 @@ def _ensure_dataframe(result, source: str = "") -> pd.DataFrame | None:
 # D03-10：允许可选的 1~3 位毫秒后缀（新浪部分源返回 `.000` 等），解析时截取前 19 位。
 _NEWS_TIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d{1,3})?$")
 
+# D07-05（R24）：仅日期（公告）的保守时间标记 —— CST 收盘线 15:00。
+# 巨潮公告若上游只给日期（akshare 的「公告时间」在 pandas 格式化漂移 / 上游变更时退化为
+# 纯日期），真实披露时刻未知：可能在盘中，也可能在盘后。若补 00:00（旧口径），
+# services/news_sentiment_index_service.assign_trade_day 会把盘后重大公告前视归入
+# 「披露当日盘中」情绪桶（全源最高权重 1.5），构成前视偏差。
+# 取收盘线作标记的理由：归属恒为「次一交易日」，而任何真实披露时刻（含盘后）的归属
+# 同样不早于次一交易日 → 方向安全（只会保守推迟，不会提前）。
+DAY_ONLY_PUBLISH_TIME = datetime.time(15, 0)
+
+# 时间精度标记值：`"day"` = 上游只给日期（publish_time 为收盘线保守标记）；
+# `"timestamp"` = 上游给出具体时刻（精度不低于分钟）。
+TIME_PRECISION_DAY = "day"
+TIME_PRECISION_TIMESTAMP = "timestamp"
+
+
+def _is_day_precision(raw: str | None) -> bool:
+    """公告时间原文是否只到日期（``YYYY-MM-DD``，<=10 字符）→ 时间精度为「日」。"""
+    text = (raw or "").strip()
+    return bool(text) and len(text) <= 10
+
 
 def _parse_news_time(raw: str | None, *, day_only: bool = False) -> datetime.datetime | None:
     """把公历时间字符串解析为存库格式：CST 本地化后转 UTC tz-naive（参考 CLS 时间戳/DB 存储口径）。
 
-    - day_only=True：仅日期（公告），统一补 00:00:00；已含时间的输入原样解析，不再追加
-      （review08-D1 复核护栏：防上游 pandas 格式化行为漂移导致长度校验失败、时间全丢）。
+    - day_only=True：仅日期（公告）补 CST 收盘线 15:00:00 作**保守标记**（D07-05，R24：
+      披露时刻未知时不得回填 00:00 —— 那会把盘后公告前视归入披露当日盘中情绪桶）；
+      已含时间的输入原样解析，不再追加（review08-D1 复核护栏：防上游 pandas 格式化行为
+      漂移导致长度校验失败、时间全丢）。
     - 解析失败返回 None（调用方按缺失时间处理，不影响其余文档）。
     """
     raw_text = (raw or "").strip()
     if not raw_text:
         return None
-    text = f"{raw_text} 00:00:00" if day_only and len(raw_text) <= 10 else raw_text
+    if day_only and len(raw_text) <= 10:
+        text = f"{raw_text} {DAY_ONLY_PUBLISH_TIME.strftime('%H:%M:%S')}"
+    else:
+        text = raw_text
     # D03-10：先按正则校验整体格式（含可选毫秒），再截取秒级前缀解析；带毫秒不得整条丢弃。
     if not _NEWS_TIME_RE.match(text):
         return None
@@ -227,7 +252,10 @@ def _fetch_stock_news_core(
     """一次抓取并归一化 CNINFO 公告 + 新浪个股新闻（review08-D1 共享内核，N3-4 更新）。
 
     返回 ``(announcement_docs, news_docs, coverage)``：
-    - 内部 doc 结构：``{"title", "publish_time"(UTC tz-naive datetime|None), "url", "content", "source_label"}``；
+    - 内部 doc 结构：``{"title", "publish_time"(UTC tz-naive datetime|None),
+      "time_precision"("day"|"timestamp"), "url", "content", "source_label"}``；
+      ``time_precision="day"`` 表示上游只给日期（``publish_time`` 为 CST 收盘线 15:00 的
+      保守标记，D07-05/R24），``"timestamp"`` 表示上游给出具体时刻；
     - 不做 limit / 窗口过滤 / 空 title 过滤（由公开方法整形决定）；
     - 单层失败返回该层空列表 + coverage 对应 ``"fail"``；**合法空表**（巨潮查询成功但 0 条公告 /
       新浪包络合法但 0 条新闻）置 ``"ok"``——「区间内真实无事件」不得伪装成采集故障（D5-08，R21）；
@@ -286,8 +314,14 @@ def _fetch_stock_news_core(
                         announcement_docs.append(
                             {
                                 "title": title,
-                                # 仅日期 → 补 00:00:00（CST）后转 UTC naive（统一时间口径，review08-D1）
+                                # 仅日期 → 补 CST 收盘线 15:00 作保守标记后转 UTC naive
+                                # （D07-05，R24：披露时刻未知时不得回填 00:00）；含时间则原样解析
                                 "publish_time": _parse_news_time(raw_date, day_only=True),
+                                # D07-05：显式标注时间精度，供窗口过滤按 CST 日期比较上界
+                                # （避免当日 15:00 前抓取把「今日公告」误判为未来条目剔除）
+                                "time_precision": (
+                                    TIME_PRECISION_DAY if _is_day_precision(raw_date) else TIME_PRECISION_TIMESTAMP
+                                ),
                                 # 缺失链接清洗为空串 → get_stock_news_documents 统一转 None（D03-07）
                                 "url": _cell_str(row, url_col),
                                 "content": "",
@@ -332,6 +366,8 @@ def _fetch_stock_news_core(
                         {
                             "title": doc["text"],
                             "publish_time": doc["publish_time"],
+                            # 新浪列表页行内时间精确到分钟（≥ 分钟级）→ 非 day 精度
+                            "time_precision": TIME_PRECISION_TIMESTAMP,
                             "url": doc["source_url"],
                             "content": "",
                             "source_label": "sina_stock",
@@ -591,12 +627,16 @@ class NewsFetcher:
 
         返回 ``{"docs": [...], "coverage": {"announcement": "ok"/"fail", "news": "ok"/"fail"}}``。
         每个 doc 含：ts_code / source_kind（announcement|news）/ title / publish_time（UTC tz-naive datetime，
-        存库格式；公告仅日期已补 00:00:00）/ url（无则 None）/ content（可用正文或空串）。
+        存库格式；公告仅日期时为 CST 收盘线 15:00 的保守标记，见 time_precision）/
+        time_precision（``"day"`` = 上游只给日期；``"timestamp"`` = 精确时刻）/
+        url（无则 None）/ content（可用正文或空串）。
         ``"ok"`` 表示该层采集成功（含「区间内 0 条」），``"fail"`` 表示采集失败（D5-08，R21）。
 
         解析顺序不依赖 ``head()``：收集两源 → 按 publish_time 降序 → 严格过滤到窗口
         ``[now - window_days, now]``（缺失 publish_time 或晚于窗口上界的异常条目被剔除，
         并汇总一个丢弃计数告警，保证 fetched 计数与 docs 列表一致）→ 再限量。
+        ``time_precision="day"`` 的条目上界按 **CST 日期**比较（其 publish_time 是收盘线保守
+        标记，若按时刻比较会把当日 15:00 前抓取的「今日公告」误判为未来条目剔除，D07-05）。
         单源失败仍返回另一源结果 + coverage 状态；asyncio.CancelledError 必须传播（R2）。
         as_of 历史回放（look-ahead 防护）由时间窗口本身承担，本接口不做单独 as_of 判断。
         """
@@ -637,6 +677,8 @@ class NewsFetcher:
                             "source_kind": src_kind,
                             "title": title,
                             "publish_time": d["publish_time"],
+                            # D07-05：精度标记随行透传（窗口过滤按 CST 日期比较上界需要）
+                            "time_precision": d.get("time_precision", TIME_PRECISION_TIMESTAMP),
                             "url": d["url"] or None,
                             "content": d["content"],
                         }
@@ -644,10 +686,12 @@ class NewsFetcher:
 
             # 收集两源 → 时间降序 → 窗口过滤 → 限量
             docs.sort(key=lambda d: d["publish_time"] or datetime.datetime.min, reverse=True)  # noqa: DTZ901  # 哨兵边界（None 置尾），排序键不参与时区运算，与 naive publish_time 同口径
-            now_utc = get_now().astimezone(datetime.UTC).replace(tzinfo=None)
+            now_cst = get_now()
+            now_utc = now_cst.astimezone(datetime.UTC).replace(tzinfo=None)
+            now_cst_date = now_cst.date()
             cutoff = now_utc - timedelta(days=window_days)
             # 抓取层剔除异常条目（缺失 publish_time / 晚于窗口上界），保证 fetched 计数与
-            # docs 列表一致（下游入库拒绝空时间；D5-08）；仅汇总一个计数告警，不逐条打印
+            # docs 列表一致（下游入库拒绝空时间）；仅汇总一个计数告警，不逐条打印
             windowed: list[dict] = []
             dropped_missing = 0
             dropped_future = 0
@@ -655,6 +699,15 @@ class NewsFetcher:
                 publish_time = d["publish_time"]
                 if publish_time is None:
                     dropped_missing += 1
+                elif d.get("time_precision") == TIME_PRECISION_DAY:
+                    # D07-05：day 精度条目的 publish_time 是当日 15:00 CST 保守标记，
+                    # 上界按 CST 日期比较 —— 否则当日 15:00 前抓取会把自己刚抓到的
+                    # 「今日公告」当成未来条目整批丢弃（误杀）。
+                    publish_cst = from_utc_to_cst(publish_time)
+                    if publish_cst is not None and publish_cst.date() > now_cst_date:
+                        dropped_future += 1
+                    elif publish_time >= cutoff:
+                        windowed.append(d)
                 elif publish_time > now_utc:
                     dropped_future += 1
                 elif publish_time >= cutoff:

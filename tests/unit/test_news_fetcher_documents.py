@@ -11,7 +11,7 @@ from unittest.mock import patch, MagicMock, AsyncMock
 
 from data.external.news_fetcher import NewsFetcher, _cell_str, _parse_news_time
 from data.news_match import dedupe_documents
-from utils.time_utils import to_utc_for_db
+from utils.time_utils import CST_TZ, to_utc_for_db
 
 pytestmark = [pytest.mark.unit, pytest.mark.no_auto_mock]
 
@@ -78,9 +78,11 @@ class TestParseNewsTime:
         assert dt == expected
         assert dt.tzinfo is None  # DB 存 UTC naive
 
-    def test_day_only_appends_midnight(self):
+    def test_day_only_uses_close_line_marker(self):
+        # D07-05（R24）：仅日期不得回填 00:00（会把盘后公告前视归入披露当日盘中情绪桶），
+        # 改为 CST 收盘线 15:00 的保守标记 → 归属恒为次一交易日（方向安全）。
         dt = _parse_news_time("2024-08-30", day_only=True)
-        assert dt == to_utc_for_db(datetime.datetime(2024, 8, 30, 0, 0, 0))
+        assert dt == to_utc_for_db(datetime.datetime(2024, 8, 30, 15, 0, 0))
 
     def test_day_only_without_flag_is_none(self):
         # 非 day_only 且只给日期（不含时间）→ 无法解析 → None
@@ -162,8 +164,11 @@ class TestGetStockNewsDocuments:
         assert ann["url"] == "http://cninfo/a"
         assert ann["content"] == ""
         assert ann["publish_time"].tzinfo is None
-        # review08-D1：公告仅日期（CST）→ 补 00:00:00 后转 UTC naive（前日 16:00），与 get_stock_news 同口径
-        assert ann["publish_time"] == to_utc_for_db(datetime.datetime.combine(today - diff, datetime.time()))
+        # review08-D1 / D07-05：公告仅日期（CST）→ 补收盘线 15:00 作保守标记后转 UTC naive
+        # （前日 23:00 UTC naive），与 get_stock_news 同口径；time_precision 显式标注 day。
+        assert ann["publish_time"] == to_utc_for_db(datetime.datetime.combine(today - diff, datetime.time(15, 0)))
+        assert ann["time_precision"] == "day"
+        assert nws["time_precision"] == "timestamp"
         assert nws["url"] == "http://sina/1"
         assert nws["content"] == ""
         # N3-4：新浪行内时间无秒补 :00（CST）→ UTC naive；D5-08 取「当前前 5 分钟」避免窗口上界剔除
@@ -375,3 +380,67 @@ class TestCoverageSemantics:
             in r.getMessage()
             for r in caplog.records
         )
+
+
+class TestDayPrecisionWindowBound:
+    """D07-05（R24）：仅日期公告的窗口上界按 CST 日期比较，不得误杀当日公告。"""
+
+    @pytest.mark.asyncio
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("data.external.news_fetcher._fetch_stock_news_core")
+    async def test_today_announcement_kept_before_close(self, mock_core, mock_tpm):
+        """10:00 CST 抓取：当日（15:00 标记）公告保留；次日公告仍按上界剔除。"""
+        now_cst = datetime.datetime(2026, 10, 12, 10, 0, tzinfo=CST_TZ)
+        today = now_cst.date()
+
+        def _ann(title: str, day: datetime.date) -> dict:
+            return {
+                "title": title,
+                "publish_time": to_utc_for_db(datetime.datetime.combine(day, datetime.time(15, 0))),
+                "time_precision": "day",
+                "url": f"http://cninfo/{title}",
+                "content": "",
+                "source_label": "巨潮公告",
+            }
+
+        mock_core.return_value = (
+            [_ann("今日公告", today), _ann("次日公告", today + datetime.timedelta(days=1))],
+            [],
+            {"announcement": "ok", "news": "ok"},
+        )
+        _run_tpm_inline(mock_tpm)
+
+        with patch("data.external.news_fetcher.get_now", return_value=now_cst):
+            result = await NewsFetcher.get_stock_news_documents("000001.SZ", window_days=30, limit=50)
+
+        assert [d["title"] for d in result["docs"]] == ["今日公告"]
+        assert result["docs"][0]["time_precision"] == "day"
+        assert result["coverage"]["announcement"] == "ok"
+
+    @pytest.mark.asyncio
+    @patch("data.external.news_fetcher.ThreadPoolManager")
+    @patch("data.external.news_fetcher._fetch_stock_news_core")
+    async def test_day_precision_outside_window_dropped(self, mock_core, mock_tpm):
+        """超出窗口下界（now - window_days）的 day 精度条目仍被剔除。"""
+        now_cst = datetime.datetime(2026, 10, 12, 10, 0, tzinfo=CST_TZ)
+        old_day = now_cst.date() - datetime.timedelta(days=90)
+        mock_core.return_value = (
+            [
+                {
+                    "title": "过期公告",
+                    "publish_time": to_utc_for_db(datetime.datetime.combine(old_day, datetime.time(15, 0))),
+                    "time_precision": "day",
+                    "url": "",
+                    "content": "",
+                    "source_label": "巨潮公告",
+                }
+            ],
+            [],
+            {"announcement": "ok", "news": "ok"},
+        )
+        _run_tpm_inline(mock_tpm)
+
+        with patch("data.external.news_fetcher.get_now", return_value=now_cst):
+            result = await NewsFetcher.get_stock_news_documents("000001.SZ", window_days=30, limit=50)
+
+        assert result["docs"] == []
