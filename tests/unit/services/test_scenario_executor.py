@@ -16,7 +16,7 @@
   终态携带真实尝试耗时（预留 / attempt 行 / 元数据同源）；
 - deadline 耗尽停止遍历；
 - 有限额费用型在 mark_dispatched persisted=False 时禁止派发（D5）；
-- 并发上限：同连接 concurrency_limit=1 时并发 execute 串行；
+- 并发上限：同连接 concurrency_limit=1 时并发 execute 串行；上限热更新即时生效；
 - F26 连接资格门控：禁用 / 已确认不支持任务的连接派发前淘汰（零调用 +
   rejected + 原因），unknown / 证据缺失不门控；
 - F16 父请求与预算预留：invocation 先于候选遍历建立；逐候选 try_reserve →
@@ -959,6 +959,49 @@ class TestGuards:
             executor.execute(_request(), _snapshot((_candidate(0, "conn-remote"),), (conn,)), _validator_ok),
             executor.execute(_request(), _snapshot((_candidate(0, "conn-remote"),), (conn,)), _validator_ok),
         )
+        assert inflight["max"] == 1
+
+    def test_semaphore_cache_reused_when_limit_unchanged(self):
+        """D06-10：上限未变时复用同一信号量（不给排队者换对象），变化才替换同一键。"""
+        state = _LoopState()
+        first = state.semaphore_for("conn-remote", 2)
+        assert state.semaphore_for("conn-remote", 2) is first
+        replaced = state.semaphore_for("conn-remote", 3)
+        assert replaced is not first
+        assert state.semaphore_for("conn-remote", 3) is replaced
+        # 原地替换同一键，不堆积旧键
+        assert set(state.semaphores) == {"conn-remote"}
+
+    @pytest.mark.asyncio
+    async def test_concurrency_limit_hot_update_takes_effect(self):
+        """D06-10：同连接 concurrency_limit 热更新后，下一次遍历即时按新上限限流。"""
+        adapter = MagicMock()
+        inflight = {"n": 0, "max": 0}
+
+        async def _invoke(*args, **kwargs):
+            inflight["n"] += 1
+            inflight["max"] = max(inflight["max"], inflight["n"])
+            await asyncio.sleep(0.01)
+            inflight["n"] -= 1
+            return AdapterResponse(content="ok", usage=None, actual_model="m", metadata={})
+
+        adapter.invoke = AsyncMock(side_effect=_invoke)
+        recorder = _recorder_mock()
+        executor = _executor(adapter, recorder, validate=_validator_ok)
+
+        async def _two_concurrent_executes(conn: ResolvedConnection) -> None:
+            await asyncio.gather(
+                executor.execute(_request(), _snapshot((_candidate(0, "conn-remote"),), (conn,)), _validator_ok),
+                executor.execute(_request(), _snapshot((_candidate(0, "conn-remote"),), (conn,)), _validator_ok),
+            )
+
+        # 阶段 1：上限 2 → 两路并发（建立旧缓存）
+        await _two_concurrent_executes(_remote_conn(concurrency=2))
+        assert inflight["max"] == 2
+        inflight["max"] = 0
+
+        # 阶段 2：热改为上限 1 → 立即串行（不复用旧上限信号量）
+        await _two_concurrent_executes(_remote_conn(concurrency=1))
         assert inflight["max"] == 1
 
 
@@ -2497,7 +2540,7 @@ class TestF29DeadlineEnforcement:
         state = get_loop_local(_LOOP_STATE_KEY, _LoopState)
         permit = asyncio.Semaphore(1)
         await permit.acquire()
-        state.semaphores["conn-remote"] = permit
+        state.semaphores["conn-remote"] = (1, permit)
         request = _request(deadline=fake_now + 0.05)
 
         result = await executor.execute(
@@ -2524,7 +2567,7 @@ class TestF29DeadlineEnforcement:
         state = get_loop_local(_LOOP_STATE_KEY, _LoopState)
         permit = asyncio.Semaphore(1)
         await permit.acquire()
-        state.semaphores["conn-remote"] = permit
+        state.semaphores["conn-remote"] = (1, permit)
         request = _request(deadline=fake_now + 0.05)
 
         result = await executor.execute(
@@ -2548,7 +2591,7 @@ class TestF29DeadlineEnforcement:
         executor = _executor(adapter, recorder, validate=_validator_ok, clock=lambda: 1000.0)
         state = get_loop_local(_LOOP_STATE_KEY, _LoopState)
         permit = asyncio.Semaphore(1)
-        state.semaphores["conn-remote"] = permit
+        state.semaphores["conn-remote"] = (1, permit)
 
         result = await executor.execute(
             _request(deadline=1030.0),
