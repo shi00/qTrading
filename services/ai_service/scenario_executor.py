@@ -572,7 +572,8 @@ class ScenarioExecutor:
           封装，text/tool/prompted → 无），不把裸 schema 透传给 LiteLLM，路由与
           业务 final 校验不在本入口（§6.1，由调用方承载）；
         - **§6.4-5**：任一真实事件送达调用方后失败——保 partial/unknown 及原
-          attempt，不重试不换候选（不换模型拼接）；无公开分片的瞬态外发失败按
+          attempt，不重试不换候选（不换模型拼接），并按「费用未知」结算（终态不携
+          预留 ID、结算投影 unknown，D06-01）；无公开分片的瞬态外发失败按
           「费用未知」收敛（OUTBOUND_UNCONFIRMED，不重试不换候选，T-04）；
         - **拒绝不换候选规避**（DD §10.1）：refused 完整回合以 failed 终态 +
           完整 response 承载并中断遍历，用量已观测不丢弃（R21）；
@@ -671,6 +672,11 @@ class ScenarioExecutor:
             # T-04：无公开分片的瞬态外发失败不证明提供方未处理——按未确认记账
             # 且不自动重试（费用未知不得伪装为「失败零费用」）。
             unconfirmed_outbound=lambda error: not exposure.exposed and _classify_adapter_failure(error) == "transient",
+            # D06-01：已公开分片后失败——分片已产出真实 token 消耗而终块 usage 不
+            # 可得，费用未知：终态不携预留 ID + 结算投影 unknown（不伪装失败零费用）。
+            # 与 ``_on_chat_failure`` 同键于 ``exposure.exposed``：判据与失败收敛
+            # 口径一致，不会出现「按 unknown 结算却仍重试」的错配。
+            post_exposure_cost_unknown=lambda _error: exposure.exposed,
         )
         result = await self._execute_traversal(identity, snapshot, policy)
         candidate = result.candidate
@@ -1745,6 +1751,22 @@ class ScenarioExecutor:
                             transport_state="unknown",
                         )
                     last_reason = _adapter_failure_reason(e)
+                    # D06-01：已公开分片后失败（无终块 usage）——分片已产出真实
+                    # token 消耗，费用不可证明；携预留按「确认失败零费用」结算会把
+                    # 预留转 settled 释放额度，且结算投影 settled 与
+                    # transport_state="unknown" 自相矛盾（突破月度预算，R21）。
+                    # 终态不携预留 ID：预留留 dispatched 经租约到期转
+                    # held_unconfirmed 待人工处置；结算投影 unknown（不伪装已结算）。
+                    cost_unknown_predicate = policy.post_exposure_cost_unknown
+                    cost_unknown = cost_unknown_predicate is not None and cost_unknown_predicate(e)
+                    if cost_unknown:
+                        ledger.cost_unknown = True
+                        logger.warning(
+                            "[ScenarioExecutor] failure after public fragments (%s), attempt recorded as "
+                            "cost unknown and not retried (task=%s)",
+                            type(e).__name__,
+                            identity.task_id,
+                        )
                     # F18：失败尝试即时收敛（结算该次预留 + 记失败事实，R21 不静默），
                     # 再退避重试——迟到响应在适配器层被丢弃，无第二次观察通道，费用
                     # 未知以 None 承载（R21 禁止填 0 伪装）。
@@ -1752,7 +1774,7 @@ class ScenarioExecutor:
                         identity,
                         attempt_id,
                         last_reason,
-                        reservation_id,
+                        None if cost_unknown else reservation_id,
                         metadata=attempt_metadata,
                         ledger=ledger,
                         duration_ms=_elapsed_ms(clock, attempt_started_at),
@@ -2608,6 +2630,12 @@ class _AttemptPolicy:
     - ``unconfirmed_outbound``：外发已开始、提供方是否处理不可证明的失败判据
       （T-04，chat 入口在无公开分片时给出）——命中即按「费用未知」提交终态且
       不释放预留（不自动重试），默认 None 保持旧直推链既有重试策略。
+    - ``post_exposure_cost_unknown``：已公开分片后失败的「费用未知」结算判据
+      （D06-01，chat 入口按 ``exposure.exposed`` 给出）——分片已产出真实 token
+      消耗而终块 ``usage`` 不可得，命中即终态不携预留 ID（预留留 dispatched 经
+      租约转 held_unconfirmed 待人工处置）并置 ``ledger.cost_unknown``（结算投影
+      unknown）；默认 None 保持旧直推链既有语义。与 ``unconfirmed_outbound``
+      （仅无公开分片）互补不重叠。
     """
 
     invoke: Callable[[_EntryAdapter, ResolvedConnection, AttemptContext], Awaitable[Any]]
@@ -2618,6 +2646,8 @@ class _AttemptPolicy:
     data_authorization: DataAttemptAuthorization | None = None
     strict_required_registration: bool = False
     unconfirmed_outbound: Callable[[Exception], bool] | None = None
+    #: D06-01：已公开分片后失败——费用未知（终态不携预留 ID + 结算投影 unknown）。
+    post_exposure_cost_unknown: Callable[[Exception], bool] | None = None
     #: I43：无许可即拒绝（agent research 叶链 fail-closed，零外发）。
     require_data_consent: bool = False
     #: I43：operation 归属作用域（设置时每次模型调用先 ``ensure_model_operation``，
@@ -2705,9 +2735,9 @@ class _AttemptTrail:
 def _settlement_state(ledger: _AttemptLedgerState | None) -> ChatTurnSettlementState | None:
     """结算事实投影（ChatTurnOutcome.settlement_state）：``concluded`` →
     settled；``submitted``（终态已提交、持久化未确认，F20 重放承接）→ deferred；
-    无账目事实 → None。``cost_unknown``（T-04 未确认外发）→ unknown（收费无法
-    证明，不得伪装已结算）；取消路径 F19 held_unconfirmed 同义（取消传播不产出
-    outcome）。"""
+    无账目事实 → None。``cost_unknown``（T-04 未确认外发 / D06-01 已公开分片后
+    失败）→ unknown（收费无法证明，不得伪装已结算）；取消路径 F19 held_unconfirmed
+    同义（取消传播不产出 outcome）。"""
     if ledger is None:
         return None
     if ledger.cost_unknown:
@@ -2988,8 +3018,9 @@ class _AttemptLedgerState:
     已持久化，此后取消无需再收敛该尝试（与 pending 互斥维护：持久化即清空）；
     ``submitted``（B-02-3）：终态已提交（持久化未确认时由 F20 重放队列承接）——
     结算事实投影依据（concluded → settled / submitted 未 concluded → deferred /
-    均无 → 无账目事实）；``cost_unknown``（T-04）：该尝试外发已发起而失败、
-    提供方是否处理不可证明——投影为 unknown（费用未知，不得伪装已结算）；
+    均无 → 无账目事实）；``cost_unknown``（T-04 未确认外发 / D06-01 已公开分片后
+    失败）：该尝试外发已发起而失败、提供方是否处理不可证明——投影为 unknown（费用
+    未知，不得伪装已结算）；
     ``committed_rank``（M08）：已持久化终态的状态序
     （见 ``_TERMINAL_STATUS_RANK``，单调不减），用于让重复 / 乱序的迟到写回
     幂等且不覆盖较新事实。
