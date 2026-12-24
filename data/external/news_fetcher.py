@@ -30,8 +30,9 @@ import logging
 import math
 import re
 import threading
+import time
 from datetime import date, timedelta
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 import httpx
@@ -104,7 +105,7 @@ _CLS_FAILURE_THRESHOLD = 3
 _CLS_CIRCUIT_OPENED_AT = 0.0
 _CLS_CIRCUIT_COOLDOWN_SECONDS = 60.0
 
-# F5-P1: 保护 _CLS_CONSECUTIVE_FAILURES 和 _CLS_CIRCUIT_OPENED_AT 的并发读写。
+# F5-P1: 保护 _CLS_CONSECUTIVE_FAILURES / _CLS_CIRCUIT_OPENED_AT / 半开占坑标志的并发读写。
 # 多个 get_latest_global_news 并发调用时，await 切换点间存在竞态，需锁保护
 # 熔断器状态一致性（计数达阈值时熔断时间必须已设置）。临界区无 IO，无需超时。
 _CLS_STATE_LOCK = threading.Lock()
@@ -115,9 +116,109 @@ _S7X24_FAILURE_THRESHOLD = 3
 _S7X24_CIRCUIT_OPENED_AT = 0.0
 _S7X24_CIRCUIT_COOLDOWN_SECONDS = 60.0
 
-# F5-P1 同款：保护 _S7X24_CONSECUTIVE_FAILURES 与 _S7X24_CIRCUIT_OPENED_AT 的并发读写；
+# F5-P1 同款：保护 _S7X24_CONSECUTIVE_FAILURES / _S7X24_CIRCUIT_OPENED_AT / 半开占坑标志的并发读写；
 # read-modify-write 同临界区完成，logger 一律移出锁外。临界区无 IO，无需超时。
 _S7X24_STATE_LOCK = threading.Lock()
+
+# D07-04：半开探针占坑标志。冷却到期瞬间多个并发请求会同时看到「已到期」，若无占坑则全部
+# 穿透打上游（惊群）。占坑与判定必须在同一临界区内完成，探针在 finally 释放（成功/失败/
+# CancelledError 均覆盖）。探针在网络层受 httpx 超时约束（CLS 5s / 7x24 FETCH_TIMEOUT_SECONDS），
+# 不含无界等待；标志为进程内状态，不持久化，进程重启即复位。
+_CLS_HALF_OPEN_IN_FLIGHT = False
+_S7X24_HALF_OPEN_IN_FLIGHT = False
+
+BreakerVerdict = Literal["allow", "probe", "fast_fail"]
+
+
+def _monotonic() -> float:
+    """熔断器冷却计时基准（秒）：单调时钟，不受系统挂钟 NTP 回拨/前拨影响。
+
+    模块级别名便于单测按名 patch 确定性推进熔断时间（禁止用真实 sleep 熬测试）。
+    """
+    return time.monotonic()
+
+
+def _decide_breaker_verdict(
+    *,
+    failures: int,
+    opened_at: float,
+    threshold: int,
+    cooldown_seconds: float,
+    now: float,
+    probe_in_flight: bool,
+) -> BreakerVerdict:
+    """纯函数判定：``allow``（放行）/ ``probe``（半开单探针）/ ``fast_fail``（快速失败）。
+
+    调用方必须在同一临界区内读取状态快照并完成探针占坑，否则并发请求会同时拿到 ``probe``。
+    """
+    if failures < threshold:
+        return "allow"
+    if now - opened_at < cooldown_seconds:
+        return "fast_fail"
+    # 冷却到期：同一冷却周期只放行 1 个探针，其余快速失败走回退源
+    return "fast_fail" if probe_in_flight else "probe"
+
+
+def _acquire_cls_request_slot() -> BreakerVerdict:
+    """CLS 熔断门控：锁内原子判定 + 半开探针占坑；日志一律在锁外。"""
+    global _CLS_HALF_OPEN_IN_FLIGHT
+    with _CLS_STATE_LOCK:
+        verdict = _decide_breaker_verdict(
+            failures=_CLS_CONSECUTIVE_FAILURES,
+            opened_at=_CLS_CIRCUIT_OPENED_AT,
+            threshold=_CLS_FAILURE_THRESHOLD,
+            cooldown_seconds=_CLS_CIRCUIT_COOLDOWN_SECONDS,
+            now=_monotonic(),
+            probe_in_flight=_CLS_HALF_OPEN_IN_FLIGHT,
+        )
+        if verdict == "probe":
+            _CLS_HALF_OPEN_IN_FLIGHT = True
+
+    if verdict == "probe":
+        logger.info("[NewsFetcher] CLS circuit breaker is HALF-OPEN. Attempting probe request.")
+    elif verdict == "fast_fail":
+        logger.warning("[NewsFetcher] CLS circuit breaker is OPEN. Fast failing request.")
+    return verdict
+
+
+def _release_cls_probe_slot(verdict: BreakerVerdict) -> None:
+    """释放 CLS 半开探针占坑；非探针调用不触碰状态（不得误清他人在飞标志）。"""
+    global _CLS_HALF_OPEN_IN_FLIGHT
+    if verdict != "probe":
+        return
+    with _CLS_STATE_LOCK:
+        _CLS_HALF_OPEN_IN_FLIGHT = False
+
+
+def _acquire_s7x24_request_slot() -> BreakerVerdict:
+    """新浪 7x24 熔断门控：锁内原子判定 + 半开探针占坑；日志一律在锁外。"""
+    global _S7X24_HALF_OPEN_IN_FLIGHT
+    with _S7X24_STATE_LOCK:
+        verdict = _decide_breaker_verdict(
+            failures=_S7X24_CONSECUTIVE_FAILURES,
+            opened_at=_S7X24_CIRCUIT_OPENED_AT,
+            threshold=_S7X24_FAILURE_THRESHOLD,
+            cooldown_seconds=_S7X24_CIRCUIT_COOLDOWN_SECONDS,
+            now=_monotonic(),
+            probe_in_flight=_S7X24_HALF_OPEN_IN_FLIGHT,
+        )
+        if verdict == "probe":
+            _S7X24_HALF_OPEN_IN_FLIGHT = True
+
+    if verdict == "probe":
+        logger.info("[NewsFetcher] Sina 7x24 circuit breaker is HALF-OPEN. Attempting probe request.")
+    elif verdict == "fast_fail":
+        logger.warning("[NewsFetcher] Sina 7x24 circuit breaker is OPEN. Fast failing fallback request.")
+    return verdict
+
+
+def _release_s7x24_probe_slot(verdict: BreakerVerdict) -> None:
+    """释放新浪 7x24 半开探针占坑；非探针调用不触碰状态。"""
+    global _S7X24_HALF_OPEN_IN_FLIGHT
+    if verdict != "probe":
+        return
+    with _S7X24_STATE_LOCK:
+        _S7X24_HALF_OPEN_IN_FLIGHT = False
 
 
 def _run_with_python_string_storage(fetcher):
@@ -400,22 +501,16 @@ async def _fetch_sina_7x24_fallback(limit: int | None = 20, page: int = 1) -> li
     - **NI-F01**：``publish_time`` 缺失（解析失败）的条目被跳过并汇总告警，不得回退
       ``get_now()``——时间参与新闻身份/水位，伪造当前时间会让同一正文每轮重复落库/告警。
       全部条目不可用时返回空列表（不视为有效覆盖，也不触发额外的回退请求）。
-    - 熔断沿用 CLS 模式（连续失败 3 次 → 冷却 60s → 半开探活），独立于 CLS 计数。
+    - 熔断沿用 CLS 模式（连续失败 3 次 → 冷却 60s → 半开探活），独立于 CLS 计数；
+      **D07-04**：冷却计时用单调时钟，半开仅放行 1 个探针，其余请求快速失败。
     - **模块级函数**：``get_latest_global_news`` 按名调用，单测可 patch 隔离。
     """
     global _S7X24_CONSECUTIVE_FAILURES, _S7X24_CIRCUIT_OPENED_AT
-    now_ts = get_now().timestamp()  # 遵循系统统一时间获取规范
 
-    # 1. 熔断判定（F5-P1: 锁内读取保证一致性，锁外判断+记日志）
-    with _S7X24_STATE_LOCK:
-        s7x24_failures = _S7X24_CONSECUTIVE_FAILURES
-        s7x24_opened_at = _S7X24_CIRCUIT_OPENED_AT
-
-    if s7x24_failures >= _S7X24_FAILURE_THRESHOLD:
-        if now_ts - s7x24_opened_at < _S7X24_CIRCUIT_COOLDOWN_SECONDS:
-            logger.warning("[NewsFetcher] Sina 7x24 circuit breaker is OPEN. Fast failing fallback request.")
-            return []
-        logger.info("[NewsFetcher] Sina 7x24 circuit breaker is HALF-OPEN. Attempting probe request.")
+    # 1. 熔断门控（F5-P1: 锁内原子判定；D07-04: 半开单探针占坑 + 单调时钟计时）
+    verdict = _acquire_s7x24_request_slot()
+    if verdict == "fast_fail":
+        return []
 
     try:
         # B16 同款：httpx async-native 直连（build_client_kwargs 已按 NO_PROXY 语义注入代理）
@@ -481,7 +576,7 @@ async def _fetch_sina_7x24_fallback(limit: int | None = 20, page: int = 1) -> li
             _S7X24_CONSECUTIVE_FAILURES += 1
             count = _S7X24_CONSECUTIVE_FAILURES
             if count >= _S7X24_FAILURE_THRESHOLD:
-                _S7X24_CIRCUIT_OPENED_AT = get_now().timestamp()
+                _S7X24_CIRCUIT_OPENED_AT = _monotonic()
                 is_threshold: bool | None = count == _S7X24_FAILURE_THRESHOLD
             else:
                 is_threshold = None  # 未达阈值标志
@@ -508,6 +603,10 @@ async def _fetch_sina_7x24_fallback(limit: int | None = 20, page: int = 1) -> li
                 DataSanitizer.sanitize_error(e),
             )
         return []
+    finally:
+        # D07-04：探针成功/失败/取消（CancelledError 亦经 finally）都必须释放占坑，
+        # 否则后续半开探测被永久拒绝。
+        _release_s7x24_probe_slot(verdict)
 
 
 def _cls_has_expected_envelope(payload: object) -> bool:
@@ -767,20 +866,12 @@ class NewsFetcher:
             return await _fetch_sina_7x24_fallback(limit, page=page)
 
         global _CLS_CONSECUTIVE_FAILURES, _CLS_CIRCUIT_OPENED_AT
-        now_ts = get_now().timestamp()  # 遵循系统统一时间获取规范
 
-        # 1. 熔断判定（F5-P1: 锁内读取 failures 与 opened_at 保证一致性，锁外判断+记日志）
-        with _CLS_STATE_LOCK:
-            cls_failures = _CLS_CONSECUTIVE_FAILURES
-            cls_opened_at = _CLS_CIRCUIT_OPENED_AT
-
-        if cls_failures >= _CLS_FAILURE_THRESHOLD:
-            # 熔断开启期间（冷却窗口内），直接快速失败 → 回退新浪 7x24（N3-4）
-            if now_ts - cls_opened_at < _CLS_CIRCUIT_COOLDOWN_SECONDS:
-                logger.warning("[NewsFetcher] CLS circuit breaker is OPEN. Fast failing request.")
-                return await _fetch_sina_7x24_fallback(limit)
-            else:
-                logger.info("[NewsFetcher] CLS circuit breaker is HALF-OPEN. Attempting probe request.")
+        # 1. 熔断门控（F5-P1: 锁内原子判定；D07-04: 半开单探针占坑 + 单调时钟计时）
+        break_verdict = _acquire_cls_request_slot()
+        if break_verdict == "fast_fail":
+            # 熔断开启期间（冷却窗口内 / 半开探针在飞），快速失败 → 回退新浪 7x24（N3-4）
+            return await _fetch_sina_7x24_fallback(limit)
 
         # 2. 直连请求函数 (移出全局锁，避免 akshare 挂起时死锁)
         async def _fetch_cls():
@@ -896,7 +987,7 @@ class NewsFetcher:
                 _CLS_CONSECUTIVE_FAILURES += 1
                 count = _CLS_CONSECUTIVE_FAILURES
                 if count >= _CLS_FAILURE_THRESHOLD:
-                    _CLS_CIRCUIT_OPENED_AT = get_now().timestamp()
+                    _CLS_CIRCUIT_OPENED_AT = _monotonic()
                     is_threshold = count == _CLS_FAILURE_THRESHOLD
                 else:
                     is_threshold = None  # 未达阈值标志
@@ -924,6 +1015,10 @@ class NewsFetcher:
                 )
             # CLS 失败 → 回退新浪 7x24（N3-4）
             return await _fetch_sina_7x24_fallback(limit)
+        finally:
+            # D07-04：探针成功/失败/取消（CancelledError 亦经 finally）都必须释放占坑，
+            # 否则后续半开探测被永久拒绝。
+            _release_cls_probe_slot(break_verdict)
 
     @staticmethod
     @log_async_operation(

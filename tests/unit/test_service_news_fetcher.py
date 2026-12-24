@@ -40,8 +40,10 @@ def _reset_news_fetcher_state() -> None:
     nf_mod._SINA_CONSECUTIVE_FAILURES["concept"] = 0
     nf_mod._CLS_CONSECUTIVE_FAILURES = 0
     nf_mod._CLS_CIRCUIT_OPENED_AT = 0.0
+    nf_mod._CLS_HALF_OPEN_IN_FLIGHT = False
     nf_mod._S7X24_CONSECUTIVE_FAILURES = 0
     nf_mod._S7X24_CIRCUIT_OPENED_AT = 0.0
+    nf_mod._S7X24_HALF_OPEN_IN_FLIGHT = False
 
 
 @pytest.fixture(autouse=True)

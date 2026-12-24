@@ -120,8 +120,10 @@ def clean_global_caches():
     # 重置 CLS / 新浪 7x24 熔断器状态，防止测试间状态泄漏（N3-4 新增 7x24）
     nf_mod._CLS_CONSECUTIVE_FAILURES = 0
     nf_mod._CLS_CIRCUIT_OPENED_AT = 0.0
+    nf_mod._CLS_HALF_OPEN_IN_FLIGHT = False
     nf_mod._S7X24_CONSECUTIVE_FAILURES = 0
     nf_mod._S7X24_CIRCUIT_OPENED_AT = 0.0
+    nf_mod._S7X24_HALF_OPEN_IN_FLIGHT = False
     yield
     _US_MOVES_CACHE.clear()
     _SINA_CONSECUTIVE_EMPTY.clear()
@@ -130,8 +132,10 @@ def clean_global_caches():
     _SINA_CONSECUTIVE_FAILURES["concept"] = 0
     nf_mod._CLS_CONSECUTIVE_FAILURES = 0
     nf_mod._CLS_CIRCUIT_OPENED_AT = 0.0
+    nf_mod._CLS_HALF_OPEN_IN_FLIGHT = False
     nf_mod._S7X24_CONSECUTIVE_FAILURES = 0
     nf_mod._S7X24_CIRCUIT_OPENED_AT = 0.0
+    nf_mod._S7X24_HALF_OPEN_IN_FLIGHT = False
 
 
 @pytest.fixture(autouse=True)
@@ -2099,7 +2103,7 @@ class TestEnsureDataframe:
 
 
 class TestCLSCircuitBreaker:
-    """测试 CLS 熔断器的开启、半开探活与恢复逻辑。"""
+    """测试 CLS 熔断器的开启、半开探活与恢复逻辑（D07-04：冷却计时用单调时钟）。"""
 
     @pytest.mark.asyncio
     @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
@@ -2113,13 +2117,12 @@ class TestCLSCircuitBreaker:
         mock_manager.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
         mock_tpm.return_value = mock_manager
 
-        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1000.0):
             for _ in range(3):
                 res = await NewsFetcher.get_latest_global_news()
                 assert res == []
             assert nf_mod._CLS_CONSECUTIVE_FAILURES == 3
-            assert base_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+            assert nf_mod._CLS_CIRCUIT_OPENED_AT == 1000.0
 
     @pytest.mark.asyncio
     @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
@@ -2128,14 +2131,13 @@ class TestCLSCircuitBreaker:
     async def test_circuit_fast_fails_when_open(self, mock_get, mock_tpm, mock_s7_fallback):
         """熔断开启期间直接返回空列表，不发起 CLS 网络调用（N3-4：7x24 回退已隔离）。"""
         nf_mod._CLS_CONSECUTIVE_FAILURES = 3
-        nf_mod._CLS_CIRCUIT_OPENED_AT = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ).timestamp()
+        nf_mod._CLS_CIRCUIT_OPENED_AT = 1000.0
 
         mock_manager = MagicMock()
         mock_manager.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
         mock_tpm.return_value = mock_manager
 
-        now = datetime.datetime(2024, 6, 14, 10, 0, 30).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=now):
+        with patch("data.external.news_fetcher._monotonic", return_value=1030.0):
             res = await NewsFetcher.get_latest_global_news()
             assert res == []
             mock_get.assert_not_called()
@@ -2146,8 +2148,7 @@ class TestCLSCircuitBreaker:
     async def test_circuit_half_open_recovery(self, mock_get, mock_tpm):
         """冷却期过后半开探活成功，熔断器关闭恢复。"""
         nf_mod._CLS_CONSECUTIVE_FAILURES = 3
-        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        nf_mod._CLS_CIRCUIT_OPENED_AT = base_time.timestamp()
+        nf_mod._CLS_CIRCUIT_OPENED_AT = 1000.0
 
         mock_resp = MagicMock()
         mock_resp.__enter__ = MagicMock(return_value=mock_resp)
@@ -2162,8 +2163,7 @@ class TestCLSCircuitBreaker:
         mock_manager.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
         mock_tpm.return_value = mock_manager
 
-        future_time = base_time + datetime.timedelta(seconds=61)
-        with patch("data.external.news_fetcher.get_now", return_value=future_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
             res = await NewsFetcher.get_latest_global_news()
             assert len(res) == 1
             assert res[0]["title"] == "探活成功"
@@ -2176,8 +2176,7 @@ class TestCLSCircuitBreaker:
     async def test_circuit_half_open_failure_resets_cooldown(self, mock_get, mock_tpm, mock_s7_fallback):
         """半开探活失败时重置冷却计时器，下一个 60s 窗口重新计时（7x24 回退已隔离）。"""
         nf_mod._CLS_CONSECUTIVE_FAILURES = 3
-        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        nf_mod._CLS_CIRCUIT_OPENED_AT = base_time.timestamp()
+        nf_mod._CLS_CIRCUIT_OPENED_AT = 1000.0
 
         _wire_http_get(mock_get, MagicMock())
         mock_get.return_value.get.side_effect = httpx.ConnectError("still down")
@@ -2186,17 +2185,15 @@ class TestCLSCircuitBreaker:
         mock_manager.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
         mock_tpm.return_value = mock_manager
 
-        probe_time = base_time + datetime.timedelta(seconds=61)
-        with patch("data.external.news_fetcher.get_now", return_value=probe_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
             res = await NewsFetcher.get_latest_global_news()
             assert res == []
             assert nf_mod._CLS_CONSECUTIVE_FAILURES == 4
-            assert probe_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+            assert nf_mod._CLS_CIRCUIT_OPENED_AT == 1061.0
 
         # 探活失败后 30s 内应快速失败
         mock_get.reset_mock()
-        fast_fail_time = probe_time + datetime.timedelta(seconds=30)
-        with patch("data.external.news_fetcher.get_now", return_value=fast_fail_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1091.0):
             res = await NewsFetcher.get_latest_global_news()
             assert res == []
             mock_get.assert_not_called()
@@ -2205,8 +2202,7 @@ class TestCLSCircuitBreaker:
         mock_get.reset_mock()
         _wire_http_get(mock_get, MagicMock())
         mock_get.return_value.get.side_effect = httpx.ConnectError("still down")
-        second_probe_time = probe_time + datetime.timedelta(seconds=61)
-        with patch("data.external.news_fetcher.get_now", return_value=second_probe_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1122.0):
             res = await NewsFetcher.get_latest_global_news()
             assert res == []
             mock_get.assert_called_once()
@@ -2232,16 +2228,23 @@ class TestCLSCircuitBreaker:
         mock_tpm.return_value = mock_manager
 
         base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+        with (
+            patch("data.external.news_fetcher.get_now", return_value=base_time),
+            patch("data.external.news_fetcher._monotonic", return_value=1000.0),
+        ):
             for _ in range(3):
                 res = await NewsFetcher.get_latest_global_news()
                 assert res == []
             assert nf_mod._CLS_CONSECUTIVE_FAILURES == 3
-            assert base_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+            # D07-04：熔断计时改用单调时钟，不再取挂钟时间戳
+            assert nf_mod._CLS_CIRCUIT_OPENED_AT == 1000.0
 
         # 熔断开启后 30s 内必须快速失败：不再发起 CLS 请求
         mock_get.return_value.get.reset_mock()
-        with patch("data.external.news_fetcher.get_now", return_value=base_time + datetime.timedelta(seconds=30)):
+        with (
+            patch("data.external.news_fetcher.get_now", return_value=base_time + datetime.timedelta(seconds=30)),
+            patch("data.external.news_fetcher._monotonic", return_value=1030.0),
+        ):
             res = await NewsFetcher.get_latest_global_news()
             assert res == []
             assert mock_get.return_value.get.call_count == 0
@@ -2264,12 +2267,16 @@ class TestCLSCircuitBreaker:
         mock_tpm.return_value = mock_manager
 
         base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+        with (
+            patch("data.external.news_fetcher.get_now", return_value=base_time),
+            patch("data.external.news_fetcher._monotonic", return_value=2000.0),
+        ):
             for _ in range(3):
                 res = await NewsFetcher.get_latest_global_news()
                 assert res == []
             assert nf_mod._CLS_CONSECUTIVE_FAILURES == 3
-            assert base_time.timestamp() == nf_mod._CLS_CIRCUIT_OPENED_AT
+            # D07-04：熔断计时改用单调时钟，不再取挂钟时间戳
+            assert nf_mod._CLS_CIRCUIT_OPENED_AT == 2000.0
 
     @pytest.mark.asyncio
     @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
@@ -2326,6 +2333,139 @@ class TestCLSExpectedEnvelope:
     )
     def test_accepts_list_roll_data(self, payload):
         assert nf_mod._cls_has_expected_envelope(payload) is True
+
+
+class TestCLSCircuitHalfOpenSingleProbe:
+    """D07-04：冷却到期只放行 1 个半开探针（防惊群），占坑在成功/失败/取消后必定释放。"""
+
+    @staticmethod
+    def _blocking_get(client: MagicMock, calls: list[int], started: asyncio.Event, release: asyncio.Event):
+        """把客户端 get 换成「记录调用并阻塞至 release」的探针替身（回归时超时失败，不挂死）。"""
+        resp = MagicMock()
+        resp.status_code = 200
+        resp.json.return_value = {"data": {"roll_data": [{"title": "探针", "content": "", "ctime": 1718330400}]}}
+
+        async def _get(*_args, **_kwargs):
+            calls.append(1)
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=5.0)
+            return resp
+
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.get = _get
+        return client
+
+    @pytest.mark.asyncio
+    @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
+    @patch("httpx.AsyncClient")
+    async def test_concurrent_requests_send_single_probe(self, mock_client, mock_s7_fallback):
+        """冷却到期瞬间两个并发请求：只有 1 个探针打上游，另一个快速失败走回退源。"""
+        nf_mod._CLS_CONSECUTIVE_FAILURES = 3
+        nf_mod._CLS_CIRCUIT_OPENED_AT = 1000.0
+        calls: list[int] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+        self._blocking_get(mock_client.return_value, calls, started, release)
+
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
+            probe_task = asyncio.create_task(NewsFetcher.get_latest_global_news())
+            await asyncio.wait_for(started.wait(), timeout=5.0)  # 探针已在飞
+            second = await asyncio.wait_for(NewsFetcher.get_latest_global_news(), timeout=5.0)
+            release.set()
+            first = await asyncio.wait_for(probe_task, timeout=5.0)
+
+        assert len(calls) == 1, "同一冷却周期只允许 1 个探针打上游（惊群回归）"
+        assert [d["title"] for d in first] == ["探针"]
+        assert second == []
+        assert nf_mod._CLS_CONSECUTIVE_FAILURES == 0
+        assert nf_mod._CLS_HALF_OPEN_IN_FLIGHT is False
+
+    @pytest.mark.asyncio
+    @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
+    @patch("httpx.AsyncClient")
+    async def test_probe_failure_releases_slot_for_next_cycle(self, mock_client, mock_s7_fallback):
+        """探针失败后占坑立即释放，下一个冷却周期可再次探活（不会永久半开）。"""
+        nf_mod._CLS_CONSECUTIVE_FAILURES = 3
+        nf_mod._CLS_CIRCUIT_OPENED_AT = 1000.0
+        client = mock_client.return_value
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.get = AsyncMock(side_effect=httpx.ConnectError("still down"))
+
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
+            assert await NewsFetcher.get_latest_global_news() == []
+
+        assert nf_mod._CLS_CONSECUTIVE_FAILURES == 4
+        assert nf_mod._CLS_CIRCUIT_OPENED_AT == 1061.0  # 冷却自探活失败时刻重新计时
+        assert nf_mod._CLS_HALF_OPEN_IN_FLIGHT is False
+
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.json.return_value = {"data": {"roll_data": [{"title": "再次探活", "content": "", "ctime": 1718330400}]}}
+        client.get = AsyncMock(return_value=ok_resp)
+        with patch("data.external.news_fetcher._monotonic", return_value=1122.0):
+            assert [d["title"] for d in await NewsFetcher.get_latest_global_news()] == ["再次探活"]
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_probe_cancellation_releases_slot(self, mock_client):
+        """探针被取消（CancelledError）时占坑仍释放，且异常向外传播（R2）。"""
+        nf_mod._CLS_CONSECUTIVE_FAILURES = 3
+        nf_mod._CLS_CIRCUIT_OPENED_AT = 1000.0
+        client = mock_client.return_value
+        started = asyncio.Event()
+
+        async def _hanging_get(*_args, **_kwargs):
+            started.set()
+            await asyncio.Event().wait()  # 永不完成，等待被取消
+
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.get = _hanging_get
+
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
+            task = asyncio.create_task(NewsFetcher.get_latest_global_news())
+            await asyncio.wait_for(started.wait(), timeout=5.0)
+            assert nf_mod._CLS_HALF_OPEN_IN_FLIGHT is True
+            task.cancel("d07-04 probe cancel")
+            with pytest.raises(asyncio.CancelledError) as exc_info:
+                await task
+            assert str(exc_info.value) == "d07-04 probe cancel"  # 取消原因原样传播（R2 不吞没）
+
+        assert nf_mod._CLS_HALF_OPEN_IN_FLIGHT is False
+
+    @pytest.mark.asyncio
+    @patch(_S7X24_FALLBACK, new_callable=AsyncMock, return_value=[])
+    @patch("httpx.AsyncClient")
+    async def test_cooldown_ignores_wall_clock_skew(self, mock_client, mock_s7_fallback):
+        """D07-04：冷却窗口只由单调时钟推进，挂钟前后校时既不放行也不拉长冷却。"""
+        nf_mod._CLS_CONSECUTIVE_FAILURES = 3
+        nf_mod._CLS_CIRCUIT_OPENED_AT = 1000.0
+        client = mock_client.return_value
+        client.__aenter__ = AsyncMock(return_value=client)
+        client.__aexit__ = AsyncMock(return_value=False)
+        client.get = AsyncMock(side_effect=httpx.ConnectError("down"))
+
+        # 挂钟前拨 10 年（真实冷却未结束）→ 仍必须快速失败，不发请求
+        with (
+            patch("data.external.news_fetcher._monotonic", return_value=1030.0),
+            patch("data.external.news_fetcher.get_now", return_value=datetime.datetime(2036, 1, 1, tzinfo=CST_TZ)),
+        ):
+            assert await NewsFetcher.get_latest_global_news() == []
+        client.get.assert_not_called()
+
+        # 挂钟回拨到 2000 年（真实冷却已结束）→ 必须放行探活
+        ok_resp = MagicMock()
+        ok_resp.status_code = 200
+        ok_resp.json.return_value = {"data": {"roll_data": [{"title": "探活", "content": "", "ctime": 1718330400}]}}
+        client.get = AsyncMock(return_value=ok_resp)
+        with (
+            patch("data.external.news_fetcher._monotonic", return_value=1061.0),
+            patch("data.external.news_fetcher.get_now", return_value=datetime.datetime(2000, 1, 1, tzinfo=CST_TZ)),
+        ):
+            assert [d["title"] for d in await NewsFetcher.get_latest_global_news()] == ["探活"]
+        client.get.assert_awaited_once()
 
 
 def _s7x24_docs(rows: list[tuple[str, datetime.datetime | None]]) -> list[dict]:
@@ -2447,21 +2587,19 @@ class TestSina7x24Fallback:
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock, side_effect=Exception("sina 7x24 down"))
     async def test_circuit_opens_after_threshold(self, mock_fetch):
         """连续 3 次失败 → 熔断器开启（独立于 CLS 计数）。"""
-        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=base_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1000.0):
             for _ in range(3):
                 assert await nf_mod._fetch_sina_7x24_fallback() == []
         assert nf_mod._S7X24_CONSECUTIVE_FAILURES == 3
-        assert base_time.timestamp() == nf_mod._S7X24_CIRCUIT_OPENED_AT
+        assert nf_mod._S7X24_CIRCUIT_OPENED_AT == 1000.0
 
     @pytest.mark.asyncio
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
     async def test_circuit_fast_fails_when_open(self, mock_fetch):
         """熔断开启冷却期内快速失败，不发起网络调用。"""
         nf_mod._S7X24_CONSECUTIVE_FAILURES = 3
-        nf_mod._S7X24_CIRCUIT_OPENED_AT = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ).timestamp()
-        now = datetime.datetime(2024, 6, 14, 10, 0, 30).replace(tzinfo=CST_TZ)
-        with patch("data.external.news_fetcher.get_now", return_value=now):
+        nf_mod._S7X24_CIRCUIT_OPENED_AT = 1000.0
+        with patch("data.external.news_fetcher._monotonic", return_value=1030.0):
             result = await nf_mod._fetch_sina_7x24_fallback()
         assert result == []
         mock_fetch.assert_not_called()
@@ -2471,15 +2609,13 @@ class TestSina7x24Fallback:
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
     async def test_circuit_half_open_recovery(self, mock_fetch, mock_parse):
         """冷却期过后半开探活成功 → 熔断器闭合、计数清零。"""
-        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
         nf_mod._S7X24_CONSECUTIVE_FAILURES = 3
-        nf_mod._S7X24_CIRCUIT_OPENED_AT = base_time.timestamp()
+        nf_mod._S7X24_CIRCUIT_OPENED_AT = 1000.0
         mock_fetch.return_value = _S7X24_VALID_PAYLOAD
         utc = datetime.datetime(2024, 6, 14, 2, 0, 0)
         mock_parse.return_value = (_s7x24_docs([("探活成功", utc)]), {})
 
-        future_time = base_time + datetime.timedelta(seconds=61)
-        with patch("data.external.news_fetcher.get_now", return_value=future_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
             result = await nf_mod._fetch_sina_7x24_fallback(limit=1)
         assert len(result) == 1
         assert result[0]["title"] == "探活成功"
@@ -2489,15 +2625,44 @@ class TestSina7x24Fallback:
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock, side_effect=Exception("still down"))
     async def test_circuit_half_open_failure_resets_cooldown(self, mock_fetch):
         """半开探活失败 → 计数继续累加 + 冷却计时器重置（CLS 同款）。"""
-        base_time = datetime.datetime(2024, 6, 14, 10, 0, 0).replace(tzinfo=CST_TZ)
         nf_mod._S7X24_CONSECUTIVE_FAILURES = 3
-        nf_mod._S7X24_CIRCUIT_OPENED_AT = base_time.timestamp()
+        nf_mod._S7X24_CIRCUIT_OPENED_AT = 1000.0
 
-        probe_time = base_time + datetime.timedelta(seconds=61)
-        with patch("data.external.news_fetcher.get_now", return_value=probe_time):
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
             assert await nf_mod._fetch_sina_7x24_fallback() == []
         assert nf_mod._S7X24_CONSECUTIVE_FAILURES == 4
-        assert probe_time.timestamp() == nf_mod._S7X24_CIRCUIT_OPENED_AT
+        assert nf_mod._S7X24_CIRCUIT_OPENED_AT == 1061.0
+
+    @pytest.mark.asyncio
+    @patch(_SINA_7X24_PARSE, return_value=([], {}))
+    @patch(_SINA_7X24_FETCH, new_callable=AsyncMock)
+    async def test_half_open_concurrent_fallback_sends_single_probe(self, mock_fetch, mock_parse):
+        """D07-04：冷却到期瞬间两个并发回退请求，只有 1 个探针打上游。"""
+        nf_mod._S7X24_CONSECUTIVE_FAILURES = 3
+        nf_mod._S7X24_CIRCUIT_OPENED_AT = 1000.0
+        calls: list[int] = []
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _blocking_fetch(*_args, **_kwargs):
+            calls.append(1)
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=5.0)
+            return _S7X24_VALID_PAYLOAD
+
+        mock_fetch.side_effect = _blocking_fetch
+
+        with patch("data.external.news_fetcher._monotonic", return_value=1061.0):
+            probe_task = asyncio.create_task(nf_mod._fetch_sina_7x24_fallback(limit=5))
+            await asyncio.wait_for(started.wait(), timeout=5.0)  # 探针已在飞
+            second = await asyncio.wait_for(nf_mod._fetch_sina_7x24_fallback(limit=5), timeout=5.0)
+            release.set()
+            await asyncio.wait_for(probe_task, timeout=5.0)
+
+        assert len(calls) == 1, "同一冷却周期只允许 1 个探针打上游（惊群回归）"
+        assert second == []
+        assert nf_mod._S7X24_CONSECUTIVE_FAILURES == 0
+        assert nf_mod._S7X24_HALF_OPEN_IN_FLIGHT is False
 
     @pytest.mark.asyncio
     @patch(_SINA_7X24_FETCH, new_callable=AsyncMock, side_effect=asyncio.CancelledError())

@@ -30,12 +30,14 @@ def _reset_news_fetcher_global_state():
     news_fetcher._SINA_CONSECUTIVE_FAILURES["concept"] = 0
     news_fetcher._CLS_CONSECUTIVE_FAILURES = 0
     news_fetcher._CLS_CIRCUIT_OPENED_AT = 0.0
+    news_fetcher._CLS_HALF_OPEN_IN_FLIGHT = False
     yield
     news_fetcher._SINA_CONSECUTIVE_EMPTY["us_api"] = 0
     news_fetcher._SINA_CONSECUTIVE_EMPTY["concept"] = 0
     news_fetcher._SINA_CONSECUTIVE_FAILURES["concept"] = 0
     news_fetcher._CLS_CONSECUTIVE_FAILURES = 0
     news_fetcher._CLS_CIRCUIT_OPENED_AT = 0.0
+    news_fetcher._CLS_HALF_OPEN_IN_FLIGHT = False
 
 
 class TestSinaStateLockAvailability:
