@@ -1557,8 +1557,9 @@ class TestGetStockNewsDirectExecution:
         assert isinstance(result, list)
         assert len(result) >= 1
         assert result[0]["source"] == "巨潮公告"
-        # review08-D1：时间口径统一为 UTC naive datetime（公告 "2024-08-30" CST → 前日 16:00 UTC naive）
-        assert result[0]["publish_time"] == to_utc_for_db(datetime.datetime(2024, 8, 30, 0, 0, 0))
+        # review08-D1 / D07-05：时间口径统一为 UTC naive datetime（公告 "2024-08-30" 仅日期
+        # → CST 收盘线 15:00 保守标记 → 当日 07:00 UTC naive；R24 禁止回填 00:00）
+        assert result[0]["publish_time"] == to_utc_for_db(datetime.datetime(2024, 8, 30, 15, 0, 0))
         assert result[0]["publish_time"].tzinfo is None
 
     @pytest.mark.asyncio
@@ -1753,7 +1754,8 @@ class TestNewsTimeCaliberConsistency:
         sina_html = _sina_html(
             [(news_dt.strftime("%Y-%m-%d"), news_dt.strftime("%H:%M"), "http://sina/1", "银行股上涨")]
         )
-        expected_ann = to_utc_for_db(datetime.datetime.combine(ann_date, datetime.time()))
+        # D07-05：仅日期公告 → CST 收盘线 15:00 保守标记（两公开方法同口径；R24 禁止 00:00）
+        expected_ann = to_utc_for_db(datetime.datetime.combine(ann_date, datetime.time(15, 0)))
         expected_news = to_utc_for_db(datetime.datetime.strptime(news_dt.strftime("%Y-%m-%d %H:%M"), "%Y-%m-%d %H:%M"))
 
         mock_tpm_instance = MagicMock()
