@@ -208,6 +208,33 @@ def _outcome_from_cas(result: ModelManagementSaveResult, expected_revision: int)
     return ConfigurationSaveOutcome(status="not_committed", current_revision=result.current_revision)
 
 
+def _invalidate_strict_client_pool_if_committed(outcome: ConfigurationSaveOutcome) -> None:
+    """配置提交成功后失效 strict 出站 client 池（D06-06）。
+
+    已撤销 / 已轮换凭据对应的 ``AsyncOpenAI`` client 持有明文 ``api_key`` 与长连接，
+    提交成功后不得继续驻留进程内池等待 LRU 挤出；``invalidate_idle()`` 立即关闭空闲
+    client 并从池键移除，在用 client 标记过期、待 ``release()`` 计数归零后关闭
+    （不打断在途请求）。仅 ``committed`` 触发——``not_committed`` / ``commit_unknown``
+    时旧配置仍是磁盘现值，旧 client 仍与有效凭据对应。
+
+    R1：池定义在 ``services.ai_service.litellm_client``（同层），此处延迟导入以免
+    配置服务在导入期牵引 AI 依赖链；失效属收尾动作，失败或无运行中事件循环只
+    降级告警，不得改写已提交结果。
+    """
+    if outcome.status != "committed":
+        return
+    try:
+        from services.ai_service.litellm_client import invalidate_strict_client_pool
+
+        if not invalidate_strict_client_pool():
+            cfg.logger.debug("Strict client pool not invalidated: no running event loop")
+    except Exception as pool_err:
+        cfg.logger.warning(
+            "Strict client pool invalidation after model config commit failed: %s",
+            cfg.DataSanitizer.sanitize_error(pool_err),
+        )
+
+
 def _fresh_seal_baseline_is_zero(record: Mapping[str, Any]) -> bool:
     """封口基线是否为零（F13 激活双保险）：全零才允许继续 activate。
 
@@ -357,7 +384,9 @@ class ModelConfigurationService:
                 expected_revision, payload, operation_id, update_security_state=False
             )
 
-        return _outcome_from_cas(await ThreadPoolManager().run_async(TaskType.IO, _save), expected_revision)
+        outcome = _outcome_from_cas(await ThreadPoolManager().run_async(TaskType.IO, _save), expected_revision)
+        _invalidate_strict_client_pool_if_committed(outcome)
+        return outcome
 
     async def resolve_save_outcome(self, operation_id: str) -> ConfigurationSaveOutcome:
         """按相同锁顺序重读磁盘凭回执确认提交结果（§5.1 / MM-12）。
@@ -447,7 +476,9 @@ class ModelConfigurationService:
                 expected_revision, mm, operation_id, update_security_state=True
             )
 
-        return _outcome_from_cas(await ThreadPoolManager().run_async(TaskType.IO, _revoke), expected_revision)
+        outcome = _outcome_from_cas(await ThreadPoolManager().run_async(TaskType.IO, _revoke), expected_revision)
+        _invalidate_strict_client_pool_if_committed(outcome)
+        return outcome
 
     async def revoke_credential(
         self,
@@ -472,7 +503,9 @@ class ModelConfigurationService:
                 expected_revision, mm, operation_id, update_security_state=True
             )
 
-        return _outcome_from_cas(await ThreadPoolManager().run_async(TaskType.IO, _revoke), expected_revision)
+        outcome = _outcome_from_cas(await ThreadPoolManager().run_async(TaskType.IO, _revoke), expected_revision)
+        _invalidate_strict_client_pool_if_committed(outcome)
+        return outcome
 
     # ------------------------------------------------------------------
     # 迁移切换（S6 D4，§12.2：begin / seal / activate 全经 compare_and_save CAS）

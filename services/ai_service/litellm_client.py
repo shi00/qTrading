@@ -722,6 +722,7 @@ def _build_strict_guard_client(
     api_key: str | None,
     api_version: str | None,
     timeout: httpx.Timeout,
+    organization: str | None = None,
 ) -> Any | None:
     """构造带 422 拒绝钩子的 OpenAI SDK client（Agent 出口专用）。
 
@@ -729,6 +730,11 @@ def _build_strict_guard_client(
     「逐 attempt 构造 + 一次性关闭」的 N04 语义；未被 patch 时由
     :class:`_StrictClientPool` 复用（仅在池淘汰 / 停机时关闭）。返回 ``None`` 时
     保持既有调用形态（不注入 client），判定见 :func:`_strict_client_target`。
+
+    ``organization`` 必须与池键（:func:`_strict_client_pool_key`）同源透传，否则
+    不同 organization 会共用一个丢弃了 organization 的 client（D06-06）。仅非空
+    且非空白时传给 SDK：``organization=None`` 会让 SDK 回落 ``OPENAI_ORG_ID``
+    环境变量，与连接配置不一致。
     """
     target = _strict_client_target(provider=provider, litellm_model=litellm_model, api_base=api_base, api_key=api_key)
     if target is None:
@@ -750,6 +756,8 @@ def _build_strict_guard_client(
     if provider == "azure":
         from openai import AsyncAzureOpenAI
 
+        # Azure 以 endpoint / deployment 界定资源，organization 不参与寻址；池键虽含
+        # organization（多槽不误用），但不下传 SDK（避免非 OpenAI 语义参数被拒绝）。
         return AsyncAzureOpenAI(
             azure_endpoint=base_url or "",
             api_version=api_version,
@@ -760,12 +768,15 @@ def _build_strict_guard_client(
         )
     from openai import AsyncOpenAI
 
+    org = organization.strip() if organization else None
+    org_kwargs: dict[str, Any] = {"organization": org} if org else {}
     return AsyncOpenAI(
         base_url=base_url,  # OpenAI 官方端点必须为 None 才走 SDK 默认 /v1（防 404）
         api_key=api_key,
         timeout=timeout,
         max_retries=0,
         http_client=http_client,
+        **org_kwargs,
     )
 
 
@@ -1005,6 +1016,7 @@ async def _strict_egress_dispatch(
                 api_key=api_key,
                 api_version=api_version,
                 timeout=request_params["timeout"],
+                organization=request_params.get("organization"),
             )
         else:
             target = _strict_client_target(
@@ -1013,12 +1025,15 @@ async def _strict_egress_dispatch(
             if target is not None:
                 base_url, host = target
                 pool = _get_strict_client_pool()
+                # 池键与工厂参数必须同源（D06-06）：organization 进入池键区分槽位，
+                # 构造 client 时同样透传，否则不同 organization 共用丢弃组织的 client。
+                organization = request_params.get("organization")
                 pool_key = _strict_client_pool_key(
                     provider=provider,
                     base_url=base_url,
                     api_version=api_version,
                     api_key=api_key or "",
-                    organization=request_params.get("organization"),
+                    organization=organization,
                     host=host,
                 )
                 client = pool.acquire(
@@ -1030,6 +1045,7 @@ async def _strict_egress_dispatch(
                         api_key=api_key,
                         api_version=api_version,
                         timeout=_STRICT_CLIENT_TIMEOUT,
+                        organization=organization,
                     ),
                 )
         if client is not None:
