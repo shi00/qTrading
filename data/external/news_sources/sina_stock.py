@@ -64,6 +64,10 @@ NEWS_ENCODING = "gb18030"
 
 # ts_code 交易所后缀（Tushare 大写后缀 → 新浪小写前缀；与 sina_7x24._EXCHANGE_SUFFIX 互逆）
 _EXCHANGE_PREFIX = {"sh": "sh", "sz": "sz", "bj": "bj"}
+# 新浪个股代码正向白名单：小写交易所前缀 + 恰好 6 位数字（与 sina_7x24._CN_SYMBOL_RE 同口径）。
+# ``symbol`` 会被直接拼入请求路径，故必须先校验：任意 ``../`` / ``?`` / ``&`` / 反斜杠片段
+# 都会构成路径穿越或任意路径注入（D07-11）。
+_SYMBOL_RE = re.compile(r"^(?:sh|sz|bj)\d{6}$")
 
 # 规格 §3.1 列表行正则：无秒时间 + 单引号 href（页面导航链接为双引号，天然不命中）
 LIST_ROW_RE = re.compile(r"(\d{4}-\d{2}-\d{2})&nbsp;(\d{2}:\d{2})&nbsp;&nbsp;<a[^>]*href='([^']+)'[^>]*>([^<]+)</a>")
@@ -91,8 +95,20 @@ def build_url(symbol: str, page: int = 1) -> str:
 
     - ``page == 1``：规格 §3.1 的干净 URL（``.../symbol/{symbol}.phtml``）；
     - ``page > 1``：追加实测确认的分页参数（``?Page={page}``）。
+
+    ``symbol`` 会原样拼入请求路径，故先按 :data:`_SYMBOL_RE` 正向白名单校验（大小写与首尾空白
+    归一后须为 ``sh``/``sz``/``bj`` + 6 位数字），再以小写形态拼接，避免调用方传入
+    ``../../etc`` 之类的路径片段造成路径穿越 / 任意路径注入（D07-11）。
+
+    Raises:
+        ValueError: ``symbol`` 非 ``sh``/``sz``/``bj`` + 6 位数字形态（含路径片段、参数注入、
+            非法前缀）；调用方失败即失败，不得静默拼出异常 URL。
     """
-    base = f"{SINA_STOCK_BASE_URL}/{symbol}.phtml"
+    normalized = symbol.strip().lower() if isinstance(symbol, str) else ""
+    if not _SYMBOL_RE.match(normalized):
+        # 非法代码本身不含凭证，仅回显前 32 字符以免异常消息被超长入参撑爆
+        raise ValueError(f"Invalid Sina stock symbol: {normalized[:32]!r}")
+    base = f"{SINA_STOCK_BASE_URL}/{normalized}.phtml"
     return base if page <= 1 else f"{base}?Page={page}"
 
 

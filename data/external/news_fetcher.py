@@ -1055,8 +1055,6 @@ class NewsFetcher:
         for attempt in range(MAX_RETRIES):
             try:
                 data_list = await _fetch()  # B16: httpx async-native，直接 await
-                if data_list is not None:
-                    break
             except Exception as e:
                 last_error = e
                 _log_with_severity(
@@ -1066,8 +1064,13 @@ class NewsFetcher:
                     MAX_RETRIES,
                     DataSanitizer.sanitize_error(e),
                 )
-                if attempt < MAX_RETRIES - 1:
-                    await asyncio.sleep(RETRY_DELAY * (2**attempt))
+            else:
+                if data_list is not None:
+                    break
+            # D07-11：空返回 / 结构非法（_fetch 返回 None）与 except 分支同口径指数退避，
+            # 避免零间隔重试风暴；最后一次失败后不再等待（CancelledError 不在此路径上等待）。
+            if attempt < MAX_RETRIES - 1:
+                await asyncio.sleep(RETRY_DELAY * (2**attempt))
 
         if not data_list:
             error_msg = f"Global data unavailable after {MAX_RETRIES} retries"
@@ -1091,7 +1094,13 @@ class NewsFetcher:
             ]
 
             summary = []
+            # D07-11：单条非 dict 脏元素只跳过自身（并计数告警），不得让 AttributeError
+            # 冒到外层 except 把整批结果报废成 "Global data error."。
+            skipped_items = 0
             for item in data_list:
+                if not isinstance(item, dict):
+                    skipped_items += 1
+                    continue
                 # Sina structure: {name: "NVDA", cname: "英伟达", price: "135.2", diff: "3.2", chg: "2.45", ...}
                 ticker = item.get("name", "")
                 cname = item.get("cname", "")
@@ -1117,12 +1126,22 @@ class NewsFetcher:
             # If no giants found (unlikely with mktcap sort), take top 3 movers
             if not summary and data_list:
                 for item in data_list[:5]:
+                    if not isinstance(item, dict):
+                        continue
                     name = item.get("name", "Unknown")
                     pct = _parse_us_change_pct(item.get("chg"))
                     if pct is None:
                         # 未知涨跌幅不参与「异动」列表，避免以 0 或原始坏值入 Prompt
                         continue
                     summary.append(f"{name}: {pct}%")
+
+            if skipped_items:
+                # 结构性故障不得静默：保留计数告警（数据源 schema 漂移 / MITM 注入的可见信号）
+                logger.warning(
+                    "[News] Skipped %d malformed item(s) of %d in Sina US API data",
+                    skipped_items,
+                    len(data_list),
+                )
 
             result = ", ".join(summary)
             with _US_MOVES_CACHE_LOCK:

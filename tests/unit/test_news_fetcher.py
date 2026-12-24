@@ -789,7 +789,9 @@ class TestGetUsMajorMoves:
         mock_tpm.return_value = mock_tpm_instance
         mock_tpm_instance.run_async = AsyncMock(return_value=[])
 
-        result = await NewsFetcher.get_us_major_moves()
+        # 包络缺失 → 每次返回 None 触发退避重试（D07-11），单测用 AsyncMock 跳过等待。
+        with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock):
+            result = await NewsFetcher.get_us_major_moves()
         assert isinstance(result, str)
 
     @pytest.mark.asyncio
@@ -885,7 +887,9 @@ class TestGetUsMajorMoves:
         mock_tpm.return_value = mock_tpm_instance
         mock_tpm_instance.run_async = AsyncMock(return_value=[])
 
-        result = await NewsFetcher.get_us_major_moves()
+        # 解析失败每次返回 None 触发退避重试（D07-11），单测用 AsyncMock 跳过等待。
+        with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock):
+            result = await NewsFetcher.get_us_major_moves()
         assert isinstance(result, str)
 
     @pytest.mark.asyncio
@@ -1062,6 +1066,67 @@ class TestUsMajorMovesUnknownChange:
         assert result == ""
         assert "result" not in _US_MOVES_CACHE
         mock_client.return_value.get.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_none_result_retries_with_exponential_backoff(self, mock_client):
+        """D07-11 E：``_fetch()`` 返回 None（包络缺失/结构非法）须与 except 分支同口径退避重试。"""
+        mock_resp = MagicMock()
+        mock_resp.text = "no jsonp structure here"
+        _wire_http_get(mock_client, mock_resp)
+
+        with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+            result = await NewsFetcher.get_us_major_moves()
+
+        assert mock_client.return_value.get.await_count == 3  # 重试上限不变
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [1.0, 2.0]  # 末次失败后不再等待
+        assert "unavailable" in result
+        assert "result" not in _US_MOVES_CACHE  # 失败结果不入 TTL 缓存（与既有契约一致）
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_dirty_non_dict_element_skipped_not_whole_batch(self, mock_client, caplog):
+        """D07-11 E：单条非 dict 脏元素只跳过自身并计数告警，不得整批报废为 "Global data error."。"""
+        mock_resp = MagicMock()
+        mock_resp.text = 'IO({"data": ["dirty", {"name": "NVDA", "cname": "英伟达", "chg": "2.45"}, null]});'
+        _wire_http_get(mock_client, mock_resp)
+
+        with caplog.at_level(logging.WARNING, logger="data.external.news_fetcher"):
+            result = await NewsFetcher.get_us_major_moves()
+
+        assert result == "NVDA: 2.45%"
+        assert "Global data error." not in result
+        assert any("Skipped 2 malformed" in record.getMessage() for record in caplog.records), (
+            "脏元素跳过必须保留计数告警，不得静默掩盖结构性故障"
+        )
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_dirty_element_in_fallback_top_movers_skipped(self, mock_client):
+        """D07-11 E：重点 ticker 缺失走 top-N 兜底时，脏元素同样跳过而非报废整批。"""
+        mock_resp = MagicMock()
+        mock_resp.text = 'IO({"data": ["dirty", {"name": "SMALL", "cname": "小公司", "chg": "0.5"}, 42]});'
+        _wire_http_get(mock_client, mock_resp)
+
+        result = await NewsFetcher.get_us_major_moves()
+
+        assert result == "SMALL: 0.5%"
+
+    @pytest.mark.asyncio
+    @patch("httpx.AsyncClient")
+    async def test_all_dirty_elements_return_empty_and_cache_empty(self, mock_client):
+        """D07-11 E：整批脏元素 → 空摘要（空串）照常写入 TTL 缓存，避免重复请求外部源。"""
+        mock_resp = MagicMock()
+        mock_resp.text = 'IO({"data": ["dirty", null, 42]});'
+        _wire_http_get(mock_client, mock_resp)
+
+        first = await NewsFetcher.get_us_major_moves()
+        second = await NewsFetcher.get_us_major_moves()
+
+        assert first == ""
+        assert second == ""
+        assert _US_MOVES_CACHE["result"] == ""
+        mock_client.return_value.get.assert_awaited_once()
 
 
 class TestGetHotConcepts:
@@ -1916,7 +1981,9 @@ class TestGetUsMajorMovesDirectExecution:
             mock_tpm.return_value = mock_tpm_instance
             mock_tpm_instance.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
 
-            result = await NewsFetcher.get_us_major_moves()
+            # 解析失败每次返回 None 触发退避重试（D07-11），单测用 AsyncMock 跳过等待。
+            with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock):
+                result = await NewsFetcher.get_us_major_moves()
         assert isinstance(result, str)
 
     @pytest.mark.asyncio
@@ -1933,7 +2000,9 @@ class TestGetUsMajorMovesDirectExecution:
             mock_tpm.return_value = mock_tpm_instance
             mock_tpm_instance.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
 
-            result = await NewsFetcher.get_us_major_moves()
+            # 包络缺失每次返回 None 触发退避重试（D07-11），单测用 AsyncMock 跳过等待。
+            with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock):
+                result = await NewsFetcher.get_us_major_moves()
         assert isinstance(result, str)
 
     @pytest.mark.asyncio
@@ -2804,7 +2873,9 @@ class TestClassifyErrorIntegration:
         mock_tpm_instance.run_async = AsyncMock(side_effect=lambda tt, fn, *a, **kw: fn())
 
         with caplog.at_level(logging.DEBUG, logger="data.external.news_fetcher"):
-            result = await NewsFetcher.get_us_major_moves()
+            # 解析失败每次返回 None 触发退避重试（D07-11），单测用 AsyncMock 跳过等待。
+            with patch("data.external.news_fetcher.asyncio.sleep", new_callable=AsyncMock):
+                result = await NewsFetcher.get_us_major_moves()
         assert isinstance(result, str)
         code_records = [r for r in caplog.records if "[code=" in r.getMessage() and "decode JSON" in r.getMessage()]
         assert code_records, "Expected [code=...] in JSON decode error log"
