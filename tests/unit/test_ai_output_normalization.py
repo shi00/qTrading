@@ -14,12 +14,17 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 
 import pytest
 
 from core.prompt_base import CONCLUSION_LABEL_FIELD
-from services.ai_service.output import validate_ai_analysis_response
+from services.ai_service.output import (
+    _FREE_TEXT_LIST_MAX_ITEMS,
+    _FREE_TEXT_MAX_LEN,
+    validate_ai_analysis_response,
+)
 
 
 class TestConfidenceNormalizationOnce:
@@ -104,3 +109,51 @@ class TestConclusionLabelAuthority:
     def test_alias_hold_maps_to_watchlist(self) -> None:
         result = validate_ai_analysis_response({"score": 60, "recommendation": "hold"})
         assert result[CONCLUSION_LABEL_FIELD] == "watchlist"
+
+
+class TestUncertaintyFactorsSanitized:
+    """D06-04：``uncertainty_factors`` 是 list[str]，元素必须逐条走 SEC-002 清洗。
+
+    此前清洗循环仅判 ``isinstance(val, str)``，数组元素整体绕过控制字符剥离、尖括号
+    中和与长度截断，直达下游 ``_build_result_row``（元素被 ``str()`` 拼进 summary）。
+    """
+
+    @pytest.fixture(autouse=True)
+    def _free_text_limit(self, monkeypatch) -> None:
+        monkeypatch.setattr(
+            "utils.config_handler.ConfigHandler.get_ai_free_text_max_len",
+            staticmethod(lambda: _FREE_TEXT_MAX_LEN),
+        )
+
+    def test_item_escaped_decontrolled_and_truncated(self) -> None:
+        factor = "<script>\x00" + "a" * 5000
+
+        result = validate_ai_analysis_response({"score": 50, "uncertainty_factors": [factor]})
+
+        assert result["uncertainty_factors"] == ["‹script›" + "a" * (_FREE_TEXT_MAX_LEN - len("<script>"))]
+        assert "<" not in result["uncertainty_factors"][0]
+        assert "\x00" not in result["uncertainty_factors"][0]
+
+    def test_item_count_capped(self, caplog) -> None:
+        factors = [f"因素{i}" for i in range(_FREE_TEXT_LIST_MAX_ITEMS + 5)]
+
+        with caplog.at_level(logging.WARNING, logger="services.ai_service.output"):
+            result = validate_ai_analysis_response({"score": 50, "uncertainty_factors": factors})
+
+        assert len(result["uncertainty_factors"]) == _FREE_TEXT_LIST_MAX_ITEMS
+        assert result["uncertainty_factors"][0] == "因素0"
+        assert result["uncertainty_factors"][-1] == f"因素{_FREE_TEXT_LIST_MAX_ITEMS - 1}"
+        assert "truncated" in caplog.text
+
+    def test_non_string_item_coerced_to_sanitized_text(self) -> None:
+        """契约层已拒绝非 str 元素；此分支只为绕开契约校验的直接调用方兜底。"""
+        result = validate_ai_analysis_response({"score": 50, "uncertainty_factors": [{"bad": 1}, "<x>"]})
+
+        assert result["uncertainty_factors"] == ["{'bad': 1}", "‹x›"]
+
+    def test_normal_and_empty_lists_preserved(self) -> None:
+        normal = validate_ai_analysis_response({"score": 50, "uncertainty_factors": ["估值偏高", "数据不足"]})
+        empty = validate_ai_analysis_response({"score": 50, "uncertainty_factors": []})
+
+        assert normal["uncertainty_factors"] == ["估值偏高", "数据不足"]
+        assert empty["uncertainty_factors"] == []
