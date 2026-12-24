@@ -1,9 +1,9 @@
 {
   "schema_version": 2,
-  "baseline_commit": "1edbcdbad683ba14a05bdb4b80a5e846d8b82e57",
-  "source_tree_sha": "4afa6dd71dcd9724160cbfa355689bcc115b0064615bb2f5e08aac1798f8853d",
-  "updated_at": "2026-12-23T04:18:48Z",
-  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51243577727",
+  "baseline_commit": "74a5a566411d150f693bbb12c053f2bce3878961",
+  "source_tree_sha": "0250a0933d14340a3feb8cb5d3eb0a19f857d949e99862fd99671f76299e627a",
+  "updated_at": "2026-12-24T01:46:48Z",
+  "updated_by_run": "https://github.com/shi00/qTrading/actions/runs/51483133544",
   "noise_margin_bp": 20,
   "step_bp": 50,
   "floors": {},
@@ -153,12 +153,12 @@
       "missing": 16
     },
     "strategies/backtest/portfolio.py": {
-      "bp": 9250,
-      "missing": 57
+      "bp": 9350,
+      "missing": 49
     },
     "strategies/backtest/position_sizer.py": {
-      "bp": 9150,
-      "missing": 11
+      "bp": 9350,
+      "missing": 8
     },
     "strategies/backtest/report.py": {
       "bp": 9400,
@@ -298,7 +298,7 @@
     },
     "utils/prompt_guard.py": {
       "bp": 9000,
-      "missing": 2
+      "missing": 0
     },
     "utils/proxy_manager.py": {
       "bp": 9000,
