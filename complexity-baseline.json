@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "complexity",
-  "baseline_commit": "f9bc06cee5bcfd39521cf337eb3355715ac91c61",
-  "updated_at": "2026-12-24T07:21:34Z",
+  "baseline_commit": "d5c289a6d461851b60dc8b073ec78b0c93a404be",
+  "updated_at": "2026-12-24T07:44:10Z",
   "mode": "advisory",
   "threshold": 15,
   "files": {
@@ -44,7 +44,7 @@
     },
     "data/external/news_fetcher.py": {
       "C901|NewsFetcher.get_hot_concepts": 19,
-      "C901|NewsFetcher.get_latest_global_news": 21,
+      "C901|NewsFetcher.get_latest_global_news": 20,
       "C901|NewsFetcher.get_stock_news_documents": 17,
       "C901|NewsFetcher.get_us_major_moves": 27
     },
@@ -436,6 +436,10 @@
       "kind": "grow",
       "at": "2026-12-24T07:21:34Z",
       "reason": "advisory 阶段记录实测超标函数"
+    },
+    {
+      "kind": "shrink",
+      "at": "2026-12-24T07:44:10Z"
     }
   ]
 }

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "metric": "suppressions",
-  "baseline_commit": "f12fd14622036858bf674cf83fb152800d236b84",
-  "updated_at": "2026-12-15T11:34:09Z",
+  "baseline_commit": "d5c289a6d461851b60dc8b073ec78b0c93a404be",
+  "updated_at": "2026-12-24T07:44:10Z",
   "entries": [
     {
       "fingerprint": "00d71a12e0735126",
@@ -114,13 +114,6 @@
       "path": "tests/unit/ui/viewmodels/test_health_scan_view_model.py",
       "kind": "type_ignore_tests",
       "detail": "type: ignore[misc]: vm.state.scan_state = \"error\" # type: ignore[misc]",
-      "count": 1
-    },
-    {
-      "fingerprint": "0e689709489cfb18",
-      "path": "tests/unit/test_news_circuit_breaker.py",
-      "kind": "type_ignore_tests",
-      "detail": "type: ignore[arg-type]: return CircuitBreaker(\"test_source\", clock=clock, **params) # type: ignore[arg-type]",
       "count": 1
     },
     {
@@ -2694,6 +2687,10 @@
     {
       "kind": "shrink",
       "at": "2026-12-15T11:34:09Z"
+    },
+    {
+      "kind": "shrink",
+      "at": "2026-12-24T07:44:10Z"
     }
   ]
 }
