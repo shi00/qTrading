@@ -1,10 +1,17 @@
+import datetime
+
 import pytest
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import pandas as pd
 
 from strategies.prompt_validator import (
+    FINANCIAL_BATCH,
+    _FALLBACK_PROBE_CODE,
     DataDeclaration,
+    _FinancialSnapshot,
+    _select_sample_codes,
+    _snapshot_has_field,
     validate_prompt_declarations,
     generate_declaration_report,
     check_multi_period_data,
@@ -225,6 +232,85 @@ class TestFinancialBatchReuse:
         assert "000010.SZ" not in sampled
         assert results["multi_period_roe"] is True
         assert results["cashflow_vs_profit"] is True
+
+
+class TestSampleCodeSelection:
+    """`_select_sample_codes` 的抽样与回退契约。
+
+    这些分支此前仅由集成用例在真实库上「看库内 stock_basic 的残留状态」偶然命中
+    （跨 worker 删表/插入竞态），导致 PR 与 push 的覆盖率测量在 92.6%/93.9% 之间抖动；
+    此处用确定性单元用例固定每个回退分支，消除测量歧义。
+    """
+
+    def test_delisted_only_falls_back_to_probe_code(self):
+        """仅有退市/暂停上市记录时退回探针代码，不得抽样到非在市股票。"""
+        stock_basic = pd.DataFrame({"ts_code": ["600001.SH", "600002.SH"], "list_status": ["D", "P"]})
+
+        assert _select_sample_codes(stock_basic) == [_FALLBACK_PROBE_CODE]
+
+    def test_prefers_seasoned_listings(self):
+        """上市满 1 年的在市股票优先进入样本池。"""
+        stock_basic = pd.DataFrame(
+            {
+                "ts_code": ["600001.SH", "600002.SH"],
+                "list_status": ["L", "L"],
+                "list_date": ["2010-01-01", "2020-06-01"],
+            }
+        )
+
+        assert set(_select_sample_codes(stock_basic)) == {"600001.SH", "600002.SH"}
+
+    def test_recent_listing_kept_when_no_seasoned_stock(self):
+        """无满 1 年在市股票时保留次新股，不得退回探针代码。"""
+        today = datetime.datetime.now(datetime.UTC).date().isoformat()
+        stock_basic = pd.DataFrame({"ts_code": ["600001.SH"], "list_status": ["L"], "list_date": [today]})
+
+        assert _select_sample_codes(stock_basic) == ["600001.SH"]
+
+    def test_blank_codes_fall_back_to_probe_code(self):
+        """ts_code 全为空/缺失时退回探针代码。"""
+        stock_basic = pd.DataFrame({"ts_code": ["", None], "list_status": ["L", "L"]})
+
+        assert _select_sample_codes(stock_basic) == [_FALLBACK_PROBE_CODE]
+
+
+class TestFinancialSnapshotAvailability:
+    """批次快照的可用性判定（字段缺失 / 全空 / 快照不可用时的降级语义）。"""
+
+    def test_unavailable_snapshot_returns_false(self):
+        snapshot = _FinancialSnapshot(codes=["000001.SZ"], reports=None, available=False)
+
+        assert _snapshot_has_field(snapshot, "roe", require_non_null=True) is False
+
+    def test_all_nan_field_rejected_when_non_null_required(self):
+        reports = pd.DataFrame({"ts_code": ["000001.SZ"], "roe": [float("nan")]})
+        snapshot = _FinancialSnapshot(codes=["000001.SZ"], reports=reports)
+
+        assert _snapshot_has_field(snapshot, "roe", require_non_null=True) is False
+        # 只要字段存在（不要求非空）即视为可用，与 require_non_null=True 形成对照
+        assert _snapshot_has_field(snapshot, "roe", require_non_null=False) is True
+
+
+class TestFinancialSnapshotBuildFailure:
+    """D04-14: 快照构建失败时整批财务声明降级为不可用，而非抛出中断其余声明校验。"""
+
+    @pytest.mark.asyncio
+    @patch("data.cache.cache_manager.CacheManager")
+    async def test_build_failure_degrades_without_raising(self, mock_cm_cls):
+        mock_cache = MagicMock()
+        mock_cache.stock_dao.get_stock_basic = AsyncMock(side_effect=Exception("DB error"))
+        mock_cm_cls.return_value = mock_cache
+        decl = DataDeclaration(
+            name="multi_period_roe",
+            prompt_claim="近8季度ROE趋势",
+            injector=lambda: check_multi_period_data("roe"),
+            batch_group=FINANCIAL_BATCH,
+        )
+
+        results = await validate_prompt_declarations([decl])
+
+        assert results == {"multi_period_roe": False}
+        assert decl.status == "missing"
 
 
 class TestCheckTableHasData:
