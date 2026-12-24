@@ -39,6 +39,34 @@ def test_build_url_page_gt1_appends_page_param():
     assert sina_stock.build_url("sz000001", 3).endswith("symbol/sz000001.phtml?Page=3")
 
 
+def test_build_url_normalizes_case_and_whitespace():
+    """大小写/首尾空白归一后仍为合法代码，统一输出小写前缀（新浪实际口径）。"""
+    assert sina_stock.build_url(" SH600519 ").endswith("symbol/sh600519.phtml")
+
+
+@pytest.mark.parametrize(
+    "symbol",
+    [
+        "../../etc/passwd",  # 路径穿越
+        "sh600519/../../secret",  # 合法前缀 + 穿越片段
+        "sh600519/child",  # 追加路径段
+        "sh60051",  # 位数不足
+        "sh6005190",  # 位数超出
+        "600519",  # 缺交易所前缀
+        "si600519",  # 非法前缀（新浪板块码）
+        "sh600519?Page=9",  # 参数注入
+        "sh600519&x=1",  # 参数注入
+        "sh600519\\..\\secret",  # 反斜杠（Windows 路径分隔）
+        "",
+        "   ",
+    ],
+)
+def test_build_url_rejects_non_stock_symbol(symbol):
+    """D07-11 A：symbol 直接拼入 URL，非 ``(sh|sz|bj)`` + 6 位数字必须拒绝，防路径穿越/任意路径注入。"""
+    with pytest.raises(ValueError, match="Invalid Sina stock symbol"):
+        sina_stock.build_url(symbol)
+
+
 def test_build_client_kwargs_merges_proxy_timeout_headers(monkeypatch):
     monkeypatch.setattr(
         sina_stock.ProxyManager,
@@ -235,6 +263,14 @@ async def test_fetch_page_decodes_gb18030_and_builds_url():
     html = await sina_stock.fetch_page(_as_client(client), "sh600519", page=2)
     assert "贵州茅台" in html
     assert client.calls == [sina_stock.build_url("sh600519", 2)]
+
+
+async def test_fetch_page_rejects_invalid_symbol_before_request():
+    """D07-11 A：非法 symbol 在发请求前即失败，不产生任何网络调用。"""
+    client = _FakeClient(_FakeResponse(b""))
+    with pytest.raises(ValueError, match="Invalid Sina stock symbol"):
+        await sina_stock.fetch_page(_as_client(client), "../../etc/passwd")
+    assert client.calls == []
 
 
 async def test_fetch_page_propagates_http_status_error():

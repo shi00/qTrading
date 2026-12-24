@@ -223,6 +223,34 @@ def test_parse_announcement_without_adjunct_url_has_empty_source_url():
     assert doc["publish_time"] is None
 
 
+@pytest.mark.parametrize(
+    "adjunct",
+    [
+        "../../etc/passwd",  # 路径穿越
+        "/finalpage/../../secret.PDF",  # 合法前缀 + 穿越片段
+        "finalpage\\2026-09-28\\1.PDF",  # 反斜杠（Windows 路径分隔）
+        "https://evil.example/x.PDF",  # 绝对 URL（站外）
+        "ftp://evil.example/x.PDF",  # 非 http(s) scheme
+    ],
+)
+def test_parse_announcement_rejects_traversal_and_offsite_adjunct_url(adjunct):
+    """D07-11 C：``adjunctUrl`` 直接拼接静态基址，含 ``..`` / 反斜杠 / ``://`` 时不得拼出站外或异常路径。"""
+    doc = cninfo.parse_announcement({"announcementId": "1", "secCode": "300638", "adjunctUrl": adjunct})
+    assert doc is not None
+    assert doc["source_url"] == ""
+    # 脏链接只降级 URL，不得连带丢弃整条公告（去重键仍在）
+    assert doc["source_id"] == "1"
+
+
+def test_parse_announcement_keeps_normal_relative_adjunct_url():
+    doc = cninfo.parse_announcement(
+        {"announcementId": "1", "secCode": "300638", "adjunctUrl": "/finalpage/2026-09-28/1.PDF"}
+    )
+    assert doc is not None
+    assert doc["source_url"] == "https://static.cninfo.com.cn/finalpage/2026-09-28/1.PDF"
+    assert doc["source_id"] == "1"
+
+
 # --------------------------------------------------------------------------- #
 # parse_announcement_payload
 # --------------------------------------------------------------------------- #

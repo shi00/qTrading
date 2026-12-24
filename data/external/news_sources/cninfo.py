@@ -196,9 +196,22 @@ def map_to_ts_code(sec_code: object, page_column: object) -> str | None:
 
 
 def _build_source_url(adjunct_url: object) -> str:
-    """相对 ``adjunctUrl`` → 巨潮静态 PDF 绝对 URL（实测 200 ``application/pdf``）；缺失返回空串。"""
+    """相对 ``adjunctUrl`` → 巨潮静态 PDF 绝对 URL（实测 200 ``application/pdf``）；缺失/非法返回空串。
+
+    ``adjunctUrl`` 为外部不可信字段，直接拼接到静态基址会拼出站外地址或异常路径
+    （``../../``、反斜杠、绝对 URL），故拒绝以下形态并回退为空串（与本函数「缺失返回空串」
+    的既有契约一致，D07-11）：
+
+    - 含 ``://``：绝对 URL（含非 http(s) scheme），拼接后不再指向巨潮静态域；
+    - 含反斜杠 ``\\``：Windows 路径分隔符，浏览器/客户端会将其归一为目录分隔符；
+    - 任一路径段为 ``..``：路径穿越。
+    """
     relative = _opt_str(adjunct_url)
     if not relative:
+        return ""
+    if "://" in relative or "\\" in relative:
+        return ""
+    if any(segment == ".." for segment in relative.split("/")):
         return ""
     return CNINFO_STATIC_BASE + relative.lstrip("/")
 

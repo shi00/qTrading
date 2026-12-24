@@ -196,6 +196,19 @@ def test_parse_publish_time_with_milliseconds():
     assert result is not None and result.tzinfo is None
 
 
+@pytest.mark.parametrize("fraction", [".1", ".12", ".123"])
+def test_parse_publish_time_accepts_every_millisecond_length(fraction):
+    """D07-11 D 复核：带 1~3 位毫秒（总长 21~23 位）的 ``create_time`` 均按秒级前缀解析成功。"""
+    result = sina_7x24.parse_publish_time(f"2026-04-01 09:30:00{fraction}")
+    assert result == datetime.datetime(2026, 4, 1, 1, 30, 0)  # noqa: DTZ001 - 期望为 UTC naive 字面量
+    assert result is not None and result.tzinfo is None
+
+
+def test_parse_publish_time_rejects_four_digit_fraction():
+    # 超过 3 位小数不是新浪实际格式，按格式不符返回 None（不静默截断）
+    assert sina_7x24.parse_publish_time("2026-04-01 09:30:00.1234") is None
+
+
 @pytest.mark.parametrize(
     "raw",
     [
