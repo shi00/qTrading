@@ -3581,21 +3581,61 @@ class LiteLLMClient:
     async def verify_connection(self) -> bool:
         """
         Verify API connection by sending a minimal request.
+
+        D06-03：公开的连通性验证出口不经业务层门控，必须在任何出站前自校验外发
+        知情确认（SEC-01，零出站），成功 / 失败 / 取消全路径以 ``category="verify"``
+        写一条 ``EgressAudit`` 终态记录（R2：取消先审计后 raise）。
         """
         if not self._service.is_cloud_available():
             return False
+
+        # 依赖可用性与「仅本地模式」已由 is_cloud_available() 前置判定（缺 litellm /
+        # 本地模式返回 False），不会把「无法发起请求」误报为「待确认外发」。
+        # 与 test_connection 同源：经真实 ConfigHandler 局部导入读取确认记录，既有测试
+        # patch 目标 ``utils.config_handler.ConfigHandler.is_ai_external_acknowledged``。
+        from utils.config_handler import ConfigHandler
+
+        llm_config = self._service._litellm_config
+        # provider 缺失时归一为 "custom"（与 _build_litellm_params 默认一致）：绝不能传
+        # None——None 在 is_ai_external_acknowledged 中是「任一 provider 已确认」的宽松
+        # 语义，会把精确判定放宽为任意授权。
+        provider = str(llm_config.get("provider") or "custom")
+        if not ConfigHandler.is_ai_external_acknowledged(provider=provider):
+            logger.warning(
+                "[AIService] Verify | Egress acknowledgment missing for provider '%s' — "
+                "connection verification refused (no external requests initiated)",
+                provider,
+            )
+            raise AIPolicyNotAcknowledgedError(
+                Message("ai_external_acknowledgment_prompt"),
+                detail="Connection verification requires user acknowledgment (SEC-01); "
+                "no external request was initiated.",
+            )
+
+        messages = [{"role": "user", "content": "Hi"}]
+        audit_kwargs: dict = {
+            # 与 _chat_completion_litellm 的 model 解析同源（审计目的地 = 真实请求模型）
+            "destination": f"llm:{_resolve_effective_model(llm_config, None)}",
+            "category": "verify",
+            "item_count": len(messages),
+            # D8-04/R21：UTF-8 真实字节（非 Unicode 字符数）。
+            "payload_size_bytes": _chat_payload_size_bytes(messages),
+            "destination_host": destination_host_from_url(llm_config.get("base_url")),
+        }
 
         try:
             # 经组合根 (self._service) 调用：保证测试对 AIService 实例属性
             # （如 `svc._chat_completion_litellm = AsyncMock(...)`）的 monkeypatch 生效。
             await self._service._chat_completion_litellm(
-                messages=[{"role": "user", "content": "Hi"}],
+                messages=messages,
                 max_tokens=1,
                 timeout=DEFAULT_VERIFY_TIMEOUT,
             )
-            return True
+        except asyncio.CancelledError:
+            await _audit_egress_outcome(status="cancelled", error_category="cancelled", **audit_kwargs)
+            raise  # R2: 先审计后传播，不得吞没取消
         except Exception as e:
-            log_classified(
+            error_info = log_classified(
                 logger,
                 e,
                 "llm",
@@ -3603,7 +3643,11 @@ class LiteLLMClient:
                 exc_info=True,
             )
             logger.debug("[AIService] Verify | Connection verification traceback:", exc_info=True)
+            await _audit_egress_outcome(status="failed", error_category=error_info["code"], **audit_kwargs)
             raise
+
+        await _audit_egress_outcome(status="sent", **audit_kwargs)
+        return True
 
     @staticmethod
     @log_async_operation(

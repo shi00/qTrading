@@ -1340,6 +1340,25 @@ class TestAIServiceParseNewsResult:
 
 
 class TestAIServiceVerifyConnection:
+    @pytest.fixture(autouse=True)
+    def _isolate_verify_egress(self, monkeypatch, tmp_path):
+        """D06-03：verify_connection 出站前校验外发确认并全路径写 EgressAudit。
+
+        默认放行门控（「未确认零出站」由专项用例自行覆盖），审计落盘隔离到临时文件，
+        避免写入真实用户数据目录的 egress_audit.jsonl。
+        """
+        from utils.egress_audit import EgressAudit
+
+        EgressAudit._reset_singleton()
+        EgressAudit._configure_for_tests(str(tmp_path / "egress_audit.jsonl"))
+        monkeypatch.setattr("utils.config_handler.ConfigHandler.is_ai_local_only_mode", lambda: False)
+        monkeypatch.setattr(
+            "utils.config_handler.ConfigHandler.is_ai_external_acknowledged",
+            lambda provider=None, *, scope_version=None: True,
+        )
+        yield
+        EgressAudit._reset_singleton()
+
     @pytest.mark.asyncio
     @patch("services.ai_service.ConfigHandler")
     async def test_not_available(self, mock_ch):
@@ -1372,6 +1391,74 @@ class TestAIServiceVerifyConnection:
         ):
             with pytest.raises(Exception, match="conn err"):
                 await svc.verify_connection()
+
+    @pytest.mark.asyncio
+    async def test_unacknowledged_refuses_without_outbound(self, monkeypatch):
+        """D06-03：未完成 SEC-01 外发确认 → 抛策略阻断异常且零出站、零审计。"""
+        from core.errors import AIPolicyNotAcknowledgedError
+        from utils.egress_audit import EgressAudit
+
+        seen_providers: list = []
+
+        def _refuse(provider=None, *, scope_version=None):
+            seen_providers.append(provider)
+            return False
+
+        monkeypatch.setattr("utils.config_handler.ConfigHandler.is_ai_external_acknowledged", _refuse)
+        svc = _make_svc_with_cloud()
+        with patch.object(svc, "_chat_completion_litellm", AsyncMock(return_value={"content": "ok"})) as mock_chat:
+            with pytest.raises(AIPolicyNotAcknowledgedError) as excinfo:
+                await svc.verify_connection()
+
+        assert excinfo.value.info.code == "ai_policy_not_acknowledged"
+        assert excinfo.value.info.message_key == "ai_external_acknowledgment_prompt"
+        mock_chat.assert_not_awaited()
+        assert seen_providers == ["deepseek"]  # 按实际出站 provider 精确判定
+        assert EgressAudit().recent(5) == []  # 未发生的尝试不得伪装为外发
+
+    @pytest.mark.asyncio
+    async def test_success_records_sent_audit(self):
+        """D06-03：成功路径写 category=verify 的 sent 审计（真实目标与出口主机）。"""
+        from utils.egress_audit import EgressAudit
+
+        svc = _make_svc_with_cloud()
+        with patch.object(svc, "_chat_completion_litellm", AsyncMock(return_value={"content": "ok"})):
+            assert await svc.verify_connection() is True
+
+        records = EgressAudit().recent(1)
+        assert records and records[0]["status"] == "sent"
+        assert records[0]["category"] == "verify"
+        assert records[0]["destination"] == "llm:deepseek/deepseek-v4-flash"
+        assert records[0]["destination_host"] == "api.test.com"
+
+    @pytest.mark.asyncio
+    async def test_failure_records_failed_audit(self):
+        """D06-03：失败路径写 failed + 分类码后仍重抛原异常。"""
+        from utils.egress_audit import EgressAudit
+
+        svc = _make_svc_with_cloud()
+        with patch.object(svc, "_chat_completion_litellm", AsyncMock(side_effect=RuntimeError("conn err"))):
+            with pytest.raises(RuntimeError, match="conn err"):
+                await svc.verify_connection()
+
+        records = EgressAudit().recent(1)
+        assert records and records[0]["status"] == "failed"
+        assert records[0]["category"] == "verify"
+        assert records[0]["error_category"]
+
+    @pytest.mark.asyncio
+    async def test_cancel_records_audit_then_raises(self):
+        """R2：取消先写 cancelled 审计再原样传播，不得吞没。"""
+        from utils.egress_audit import EgressAudit
+
+        svc = _make_svc_with_cloud()
+        with patch.object(svc, "_chat_completion_litellm", AsyncMock(side_effect=asyncio.CancelledError)):
+            with pytest.raises(asyncio.CancelledError) as excinfo:
+                await svc.verify_connection()
+
+        assert excinfo.type is asyncio.CancelledError  # 取消原样传播，未被吞没（R2）
+        records = EgressAudit().recent(1)
+        assert records and records[0]["status"] == "cancelled"
 
 
 class TestAIServiceTestConnection:
