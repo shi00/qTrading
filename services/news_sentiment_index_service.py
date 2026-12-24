@@ -5,12 +5,14 @@
     S = Σ(score_i × conf_i × w_src) / Σ(conf_i × w_src)
 
 - 来源权重：巨潮公告 1.5 / 新浪个股 1.0 / 快讯 0.8（未知源 1.0）；
-- 只统计 ``sentiment_score`` 非空（且 conf 有限）的新闻；当日无可用新闻指数为
-  ``None``（R21，不画成 0）；分母 Σ(conf×w)=0（conf 全 0）→ ``None``；
+- 只统计 ``sentiment_score`` ∈ [-1, 1] 且 ``sentiment_conf`` ∈ [0, 1] 的新闻（非有限
+  或越界一律不参与分子分母，按交易日计入 ``unscored_count``，R21）；当日无可用新闻
+  指数为 ``None``（R21，不画成 0）；分母 Σ(conf×w)=0（conf 全 0）→ ``None``；
 - 交易日归属（R24 时点正确性）：先按发布时间 → 所属交易日（收盘后 / 非交易日
   归次一交易日，CST 15:00 收盘线），再按交易日聚合；禁止用自然日历日直接归组；
 - 盘中实时：对「as_of 所属交易日」桶内行按 0.5^(Δt/4h) 衰减（Δt = as_of − 发布
-  时刻，CST）；历史交易日桶不衰减（历史指数不随查询时间漂移）；
+  时刻，CST；发布早于当日开盘则从开盘起算，见 :data:`MARKET_OPEN`）；历史交易日桶
+  不衰减（历史指数不随查询时间漂移）；
 - 市场级：``【市场】`` 前缀新闻单独聚合，与个股桶互斥。
 
 分层：services → data（CacheManager / TradeCalendarService / news_match）合法依赖；
@@ -47,6 +49,17 @@ _UNKNOWN_SOURCE_WEIGHT = 1.0
 # 盘中实时衰减半衰期（小时，提案 §10「约 4 小时」）。
 HALF_LIFE_HOURS = 4.0
 
+# 开盘线（CST 09:30 连续竞价开盘）：开盘前（含周末/长假休市期）发布且归属当日的新闻
+# 在开盘时一次性进入当日情绪，衰减从该时刻起算，而非从发布时刻跨休市期累计
+# （否则长假后 Δt 可达 240h+，0.5^(240/4)≈1e-18 使节前公告权重实质归零）。
+MARKET_OPEN = datetime.time(9, 30)
+
+# 情绪分 / 置信度合法域：scorer 产出 score = p(利好) − p(利空) ∈ [-1, 1]、
+# confidence = max(p) ∈ [0, 1]；越界值进入分母 Σ(conf×w) 会相消（负 conf）或放大
+# 指数（越界 score），一律排除并计入覆盖缺口（R21）。
+SCORE_MIN, SCORE_MAX = -1.0, 1.0
+CONF_MIN, CONF_MAX = 0.0, 1.0
+
 # 「样本不足」阈值：当日参与聚合条数 < 3 时标记（提案 §10）。
 MIN_SAMPLE_COUNT = 3
 
@@ -77,8 +90,9 @@ class DailySentimentPoint:
 
     ``truncated``（D5-05）：当日样本来自命中查询硬上限的快讯窗口，样本可能不完整；
     消费方须显式呈现"覆盖被截断"，不得按完整样本解读（R21：不伪装完整）。
-    ``unscored_count``（D5-03）：当日归属但未完成情绪打分的文档数（聚合层已排除），
-    消费方须如实呈现"有文档但未评分"，不得把缺失指数伪装成"无新闻"。
+    ``unscored_count``（D5-03 / D07-10）：当日归属但无法进入指数的文档数（未完成情绪
+    打分，或 score/conf 非有限、越界；聚合层已排除），消费方须如实呈现「有文档但
+    未计入」，不得把缺失指数伪装成「无新闻」。
     """
 
     trade_date: datetime.date
@@ -112,6 +126,22 @@ def _as_cst(moment: datetime.datetime) -> datetime.datetime:
     return moment.astimezone(CST_TZ)
 
 
+def _validated_sentiment(score: object, conf: object) -> tuple[float, float] | None:
+    """有限且在合法域内 → ``(score, conf)``；否则 ``None``（R21：不计入指数）。
+
+    合法域 = score ∈ [-1, 1] 且 conf ∈ [0, 1]。负 conf 使分母 Σ(conf×w) 相消乃至
+    为负，指数可越界/翻转符号；越界 score 直接放大指数。此类值只能来自脏数据或
+    异常模型输出，按缺失处理并计入 ``unscored_count``（不静默丢弃、不填占位值）。
+    """
+    if not _is_finite_number(score) or not _is_finite_number(conf):
+        return None
+    score_f = float(score)  # type: ignore[arg-type]  # _is_finite_number 已确认 float() 可行，pyright 无法跨函数收窄
+    conf_f = float(conf)  # type: ignore[arg-type]  # 同上
+    if not (SCORE_MIN <= score_f <= SCORE_MAX and CONF_MIN <= conf_f <= CONF_MAX):
+        return None
+    return score_f, conf_f
+
+
 def assign_trade_day(
     publish_time_utc_naive: datetime.datetime | None,
     trade_days: list[datetime.date] | tuple[datetime.date, ...] | set[datetime.date],
@@ -141,9 +171,17 @@ def assign_trade_day(
     return next((d for d in ordered if d > day), None)
 
 
-def _decay_weight(publish_cst: datetime.datetime, as_of_cst: datetime.datetime) -> float:
-    """盘中实时衰减权重：0.5^(Δt / 半衰期)，Δt = as_of − 发布（CST，小时）。"""
-    delta_hours = (as_of_cst - publish_cst).total_seconds() / 3600.0
+def _decay_weight(
+    publish_cst: datetime.datetime, as_of_cst: datetime.datetime, *, floor_cst: datetime.datetime
+) -> float:
+    """盘中实时衰减权重：0.5^(Δt / 半衰期)，Δt = as_of − max(发布, floor)（CST，小时）。
+
+    ``floor_cst`` 为当日 :data:`MARKET_OPEN`：开盘前（含周末/长假休市期）发布、归属当日
+    的新闻在开盘时同时进入当日情绪，按发布时刻起算会把休市时长计入 Δt（长假可达
+    240h+，权重 ≈1e-18 实质归零），节后首日指数因此只剩当日盘中新闻而失真。Δt 取下界
+    0（as_of 早于开盘时按无衰减计），权重上界仍为来源权重，不抬高任何来源。
+    """
+    delta_hours = max(0.0, (as_of_cst - max(publish_cst, floor_cst)).total_seconds() / 3600.0)
     return 0.5 ** (delta_hours / HALF_LIFE_HOURS)
 
 
@@ -167,13 +205,15 @@ def aggregate_daily(
         days: 输出的历史交易日个数。
 
     聚合口径：
-    - 只统计 score 与 conf 均为有限数值的行（R21：缺失/NaN 不计入、不伪装）；
-      未评分行按交易日归属计入 ``unscored_count``（D5-03，暴露覆盖缺口）；
+    - 只统计 score ∈ [-1, 1] 且 conf ∈ [0, 1] 的行（R21：缺失/NaN/越界不计入、不伪装）；
+      此类行按交易日归属计入 ``unscored_count``（D5-03 / D07-10，暴露覆盖缺口）；
     - S = Σ(score×conf×w)/Σ(conf×w)；n=0 或分母 ≤ 0（conf 全 0）→ index=None；
     - n < 3 标 ``sample_insufficient``（index 仍给出，展示层标注样本不足）；
     - 归属（R24）：:func:`assign_trade_day`；日历不可得的行丢弃（debug 记数）；
-    - 衰减：仅 as_of 提供时，对 as_of 所属交易日桶内行乘 0.5^(Δt/4h)；发布时刻
-      晚于 as_of 的行（时钟偏移）剔除；其余（历史）桶不衰减；
+    - 衰减：仅 as_of 提供时，对 as_of 所属交易日桶内行乘 0.5^(Δt/4h)，Δt =
+      as_of − max(发布, 当日 :data:`MARKET_OPEN`)（休市期信息在开盘时一次性计入
+      当日，不跨休市期累计衰减）；发布时刻晚于 as_of 的行（时钟偏移）剔除；
+      其余（历史）桶不衰减；
     - 输出 = 最后 days 个 ≤ as_of 日的交易日（无数据日填充 index=None）+
       归属到未来交易日且存在文档的尾部桶（收盘后新闻，含仅有未评分文档的交易日，
       R21/R24）。
@@ -184,19 +224,20 @@ def aggregate_daily(
 
     as_of_cst: datetime.datetime | None = None
     anchor_day: datetime.date | None = None
+    anchor_open_cst: datetime.datetime | None = None
     if as_of is not None:
         # D07-05：统一归一为 CST aware，as_of_date / anchor_day 才按 CST 交易日取（UTC-aware
         # 输入跨日界时旧实现用 UTC 日期，交易日错位 1 天）；naive 按 CST 解释（既有约定）。
         as_of_cst = _as_cst(as_of)
         anchor_day = assign_trade_day(to_utc_for_db(as_of_cst), ordered)
+        if anchor_day is not None:
+            anchor_open_cst = datetime.datetime.combine(anchor_day, MARKET_OPEN, tzinfo=CST_TZ)
 
-    # 桶：trade_date -> [(score, conf, 有效权重)]；未评分行按日计数（D5-03 覆盖缺口）。
+    # 桶：trade_date -> [(score, conf, 有效权重)]；不可用行按日计数（D5-03 覆盖缺口）。
     buckets: dict[datetime.date, list[tuple[float, float, float]]] = defaultdict(list)
     unscored_counts: dict[datetime.date, int] = defaultdict(int)
     dropped_unassigned = 0
     for row in rows:
-        score = row.get("sentiment_score")
-        conf = row.get("sentiment_conf")
         publish_utc = row.get("publish_time")
         publish_cst = from_utc_to_cst(publish_utc) if publish_utc is not None else None
         if publish_cst is None:
@@ -208,13 +249,14 @@ def aggregate_daily(
         if assigned is None:
             dropped_unassigned += 1
             continue
-        if not _is_finite_number(score) or not _is_finite_number(conf):
+        sentiment = _validated_sentiment(row.get("sentiment_score"), row.get("sentiment_conf"))
+        if sentiment is None:
             unscored_counts[assigned] += 1  # R21：不计入指数，但如实计入覆盖缺口
             continue
         weight = SOURCE_WEIGHTS.get(row.get("source_kind") or "", _UNKNOWN_SOURCE_WEIGHT)
-        if anchor_day is not None and as_of_cst is not None and assigned == anchor_day:
-            weight *= _decay_weight(publish_cst, as_of_cst)
-        buckets[assigned].append((float(score), float(conf), weight))  # type: ignore[arg-type]  # _is_finite_number 已确认 score/conf 为有限数值
+        if anchor_open_cst is not None and as_of_cst is not None and assigned == anchor_day:
+            weight *= _decay_weight(publish_cst, as_of_cst, floor_cst=anchor_open_cst)
+        buckets[assigned].append((sentiment[0], sentiment[1], weight))
 
     if dropped_unassigned:
         logger.debug(

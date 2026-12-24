@@ -9,6 +9,8 @@
 - 归属（R24）：盘中→当日、14:59→当日、15:00→次一交易日、周末/节假日→次一
   交易日、CST 00:30（UTC 前日 16:30 naive）→ CST 当日、日历不可得→丢弃；
 - 衰减：Δt=4h 权重减半、as_of=None 不衰减、Δt<0（时钟偏移）剔除、历史桶不衰减；
+  休市期（长假/周末）发布且归属当日的新闻自开盘起算衰减（D07-10）；
+- 合法域（D07-10）：score∉[-1,1] / conf∉[0,1] 不计入指数、按日计入 unscored_count；
 - 市场级：【市场】前缀单独聚合、与个股桶互斥；
 - 写库链：scorer.model_tag + 落库载荷（见 test_news_subscription_service.py /
   test_market_dao.py 对应用例）。
@@ -872,3 +874,127 @@ def test_post_close_unscored_only_exposed_for_next_trade_day():
     assert points[-1].index is None
     assert points[-1].sample_count == 0
     assert points[-1].unscored_count == 1
+
+
+# ---------------------------------------------------------------------------
+# D07-10：score / conf 合法域校验（越界值不得进入分子分母）
+# ---------------------------------------------------------------------------
+
+
+def test_negative_conf_does_not_distort_index():
+    """D07-10 复现：conf=-0.4 使分母 Σ(conf×w) 相消。
+
+    修复前：Σ(score×conf×w)=0.6+0.4=1.0、Σ(conf×w)=0.6−0.4=0.2 → index=5.0（越界 5 倍）。
+    修复后：该行不参与分子分母，指数仅由合法行给出且落在 [-1, 1]。
+    """
+    rows = [
+        _row(_cst(2026, 10, 12, 9, 0), 1.0, 0.6),
+        _row(_cst(2026, 10, 12, 10, 0), -1.0, -0.4),
+    ]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    index = target.index
+    assert index is not None
+    assert target.sample_count == 1
+    assert index == pytest.approx(1.0)
+    assert -1.0 <= index <= 1.0
+    assert target.unscored_count == 1  # 越界行如实暴露，不静默丢弃
+
+
+@pytest.mark.parametrize(
+    ("score", "conf"),
+    [
+        (1.5, 1.0),  # score 超上界
+        (-1.2, 1.0),  # score 超下界
+        (1.0, -0.4),  # conf 为负（分母相消/翻负）
+        (1.0, 1.01),  # conf 超上界
+        (float("inf"), 1.0),  # 非有限
+        (1.0, float("nan")),  # 非有限
+    ],
+)
+def test_out_of_range_values_excluded_and_counted(score, conf):
+    """D07-10：越界/非有限值不计入聚合，按交易日计入 unscored_count（R21）。"""
+    rows = [
+        _row(_cst(2026, 10, 12, 9, 0), score, conf),
+        _row(_cst(2026, 10, 12, 10, 0), 0.5, 1.0),
+    ]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.sample_count == 1
+    assert target.index == pytest.approx(0.5)
+    assert target.unscored_count == 1
+
+
+def test_out_of_range_only_day_is_none_not_zero():
+    """全程越界：index=None（不填 0/不伪造中性），unscored_count 暴露覆盖缺口。"""
+    rows = [_row(_cst(2026, 10, 12, 9, 0), 3.0, 1.0)]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.index is None
+    assert target.sample_count == 0
+    assert target.sample_insufficient is False
+    assert target.unscored_count == 1
+
+
+def test_zero_confidence_still_valid_domain():
+    """conf=0 属合法域边界：仍参与 sample_count，分母 0 → index=None（不视为越界）。"""
+    rows = [_row(_cst(2026, 10, 12, 9, 0), 0.8, 0.0)]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 13, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    assert target.sample_count == 1
+    assert target.index is None
+    assert target.unscored_count == 0
+
+
+# ---------------------------------------------------------------------------
+# D07-10：休市期发布、归属当日的新闻自开盘（09:30 CST）起算衰减
+# ---------------------------------------------------------------------------
+
+
+def test_pre_holiday_announcement_keeps_weight_on_first_trading_day():
+    """长假前收盘后的利空公告，节后首日不得被自然衰减压至归零。
+
+    2-13 16:00 发布 → 归属节后首个交易日 2-24（R24）；as_of=2-24 10:00。
+    修复前：Δt=258h → 权重 1.5×0.5^64.5≈5.8e-20，指数被当日快讯拉成 +1.0；
+    修复后：自 2-24 09:30 起算 → Δt=0.5h → 权重 1.5×0.5^0.125≈1.375，指数为负。
+    """
+    rows = [
+        _row(_cst(2026, 2, 13, 16, 0), -1.0, 1.0, "announcement"),
+        _row(_cst(2026, 2, 24, 10, 0), 1.0, 1.0, "telegraph"),
+    ]
+    points = aggregate_daily(rows, _SPRING_FESTIVAL_TRADE_DAYS, as_of=_cst(2026, 2, 24, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 2, 24))
+    ann_weight = 1.5 * 0.5 ** (0.5 / 4.0)  # 09:30 → 10:00
+    tele_weight = 0.8  # Δt = 0
+    index = target.index
+    assert index is not None
+    assert target.sample_count == 2
+    assert index == pytest.approx((-ann_weight + tele_weight) / (ann_weight + tele_weight))
+    assert index < 0.0  # 修复前为 +1.0（节前利空被抹平），符号即失真证据
+
+
+def test_weekend_news_decays_from_next_trading_day_open():
+    """周末（非交易日）新闻归属下周一：衰减自周一 09:30 起算，不跨周末累计 46h。"""
+    rows = [
+        _row(_cst(2026, 10, 9, 16, 0), 1.0, 1.0),  # 周五盘后 → 10-12
+        _row(_cst(2026, 10, 12, 10, 0), -1.0, 1.0),  # Δt = 0
+    ]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 12, 10, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    weekend_weight = 0.5 ** (0.5 / 4.0)  # 09:30 → 10:00
+    assert target.index == pytest.approx((weekend_weight - 1.0) / (weekend_weight + 1.0))
+
+
+def test_pre_open_as_of_does_not_inflate_weight():
+    """as_of 早于开盘（08:00）：Δt 取下界 0，权重上界仍为来源权重（不被负 Δt 放大）。"""
+    rows = [
+        _row(_cst(2026, 10, 12, 7, 0), 1.0, 1.0),
+        _row(_cst(2026, 10, 9, 16, 0), -1.0, 1.0, "announcement"),  # 周五盘后 → 10-12
+    ]
+    points = aggregate_daily(rows, TRADE_DAYS, as_of=_cst(2026, 10, 12, 8, 0), days=7)
+    target = next(p for p in points if p.trade_date == datetime.date(2026, 10, 12))
+    # 两行均锚定 09:30 → 无衰减：Σ(score×conf×w)=1.0−1.5、Σ(conf×w)=1.0+1.5
+    index = target.index
+    assert index is not None
+    assert index == pytest.approx((1.0 - 1.5) / (1.0 + 1.5))
+    assert -1.0 <= index <= 1.0
