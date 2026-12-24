@@ -778,8 +778,10 @@ class TestNewsSubscriptionServiceInitialSync:
                 ]
             )
             await svc._fetch_and_notify()
-            assert svc._last_news_time == "2024-06-15 10:00:00"
-            assert svc._last_news_content == "news1"
+            # D07-01：初始同步水位取 max(time) 而非 news_list[0]——上游未按降序返回时
+            # 取首元素会把水位钉在中间值（旧实现即断言了该缺陷行为）。
+            assert svc._last_news_time == "2024-06-15 10:01:00"
+            assert svc._last_news_content == "news2"
 
 
 class TestNewsSubscriptionServiceFetchNoNews:

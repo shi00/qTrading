@@ -51,6 +51,15 @@ _NEWS_FETCH_BATCH_LIMIT: typing.Final[int] = 20
 # 水位不得推进（否则缺口被永久跳过，R22 要求水位只增不减、不得越缺口）。
 _NEWS_BACKFILL_MAX_PAGES: typing.Final[int] = 3
 
+# D07-01：补拉连续 N 轮仍无法与旧水位衔接时，把缺口判为「不可恢复」：先按 R21 记录
+# 缺口区间并暴露给 UI / 情绪指数，再按 R22 单调推进水位解除死锁。若不推进，一旦落后
+# 条数超过 _NEWS_BACKFILL_MAX_PAGES*fetch_limit（休眠/断网后恢复），_last_news_time
+# 会永久冻结且每轮固定重试补拉，UI 永久处于截断态。
+_NEWS_GAP_FORCE_ADVANCE_POLLS: typing.Final[int] = 3
+
+# D07-01：不可恢复缺口区间仅保留最近 N 条（暴露给下游，防无界增长）。
+_NEWS_UNRECOVERABLE_GAP_KEEP: typing.Final[int] = 5
+
 # N3-5：打分器中文 label → market_news.sentiment 入库 code（NewsRow._coerce_sentiment /
 # news_feed._sentiment_style 按该取值契约着色）。label 未知按缺失处理（None，R21 不伪装）。
 _SENTIMENT_LABEL_TO_CODE = {"利好": "Positive", "中性": "Neutral", "利空": "Negative"}
@@ -226,21 +235,60 @@ def _has_usable_publish_time(item: dict) -> bool:
     return True
 
 
+def _normalize_news_content(content: typing.Any) -> str:
+    """新闻正文归一化（去除 URL、折叠连续空白、HTML 实体解码，幂等且覆盖全部实体）。
+
+    ``None`` 视同空串（外部源可能给出 ``content=None``）。归一化后为空（如纯链接新闻）
+    回退到仅 strip 的原文，避免把所有空正文折叠成同一身份。
+    """
+    raw = "" if content is None else str(content)
+    normalized = re.sub(r"\s+", " ", re.sub(r"https?://\S+", "", raw.strip()))
+    normalized = html.unescape(normalized)
+    return normalized or raw.strip()
+
+
 def _news_content_hash(item: dict) -> str:
     """新闻稳定身份 hash：``(publish_time, 归一化正文)`` 的 sha256（跨轮次去重）。
 
-    归一化：去除 URL、折叠连续空白、HTML 实体解码（复用标准库，幂等且覆盖全部实体）。
-    归一化后 content 为空（如纯链接新闻）回退原始 content，避免误判重复。
+    归一化见 :func:`_normalize_news_content`。
     D5-02：补拉页与首屏页共用同一身份，重叠条目去重后不重复落库/入队/告警。
+    D07-01：该身份同时含时间，主源（CLS）与补拉源（新浪 7x24）对同一事件的时间/文本
+    口径不同时无法命中，跨源同文异时的去重另经 :func:`_normalize_news_content` 的
+    正文键兜底（见 ``_backfill_news_window``）。
     """
-    content = item.get("content", "").strip()
-    content = re.sub(r"https?://\S+", "", content)
-    content = re.sub(r"\s+", " ", content)
-    content = html.unescape(content)
-    if not content:
-        content = item.get("content", "").strip()
     time_str = item.get("time", "")
+    content = _normalize_news_content(item.get("content"))
     return hashlib.sha256(f"{time_str}_{content}".encode()).hexdigest()
+
+
+def _select_backfill_items(
+    page_items: list[dict],
+    seen: set[str],
+    seen_contents: set[str],
+) -> tuple[list[dict], int]:
+    """D07-01：从补拉页挑出可合并的新条目（身份 hash + 跨源归一化正文双重去重）。
+
+    命中项即时写回 ``seen`` / ``seen_contents``，供后续补拉页继续去重。
+    返回 ``(新条目, 被判为跨源重复的条数)``。
+    """
+    fresh_items: list[dict] = []
+    cross_source_duplicates = 0
+    for item in page_items:
+        if not isinstance(item, dict) or not _has_usable_publish_time(item):
+            continue
+        item_hash = _news_content_hash(item)
+        if item_hash in seen:
+            continue
+        content_key = _normalize_news_content(item.get("content"))
+        if content_key and content_key in seen_contents:
+            # D07-01：跨源同文异时（补拉页由另一 feed 提供）→ 同一事件，丢弃。
+            cross_source_duplicates += 1
+            continue
+        seen.add(item_hash)
+        if content_key:
+            seen_contents.add(content_key)
+        fresh_items.append(item)
+    return fresh_items, cross_source_duplicates
 
 
 class NewsUpdateType:
@@ -288,6 +336,8 @@ class NewsSubscriptionService:
             inst._news_window_truncated = None
             inst._news_window_oldest_covered = None
             inst._news_window_missing_before = None
+            inst._unlinked_gap_polls = 0
+            inst._news_window_unrecoverable_gaps = []
 
     @classmethod
     def _atexit_cleanup(cls):
@@ -324,6 +374,10 @@ class NewsSubscriptionService:
             self._news_window_truncated: bool | None = None
             self._news_window_oldest_covered: str | None = None
             self._news_window_missing_before: str | None = None
+            # D07-01：连续「缺口未衔接」轮次计数（用于判定缺口不可恢复）与已判定的
+            # 不可恢复缺口区间（R21：已知不可信信号不得因水位推进而丢失）。
+            self._unlinked_gap_polls: int = 0
+            self._news_window_unrecoverable_gaps: list[dict[str, str]] = []
 
             # CON-07: loop-local Queue state
             self._custom_queue: asyncio.Queue | None = None
@@ -387,12 +441,17 @@ class NewsSubscriptionService:
           False = 最近一次轮询已与旧水位衔接；True = 存在无法补拉的截断缺口；
         - ``oldest_covered`` / ``missing_before``：缺口上沿（本批最旧已覆盖条目时间）
           与下沿（旧水位），仅 True 时有值；CST 文本，与 market_news 水位同口径。
+        - ``unrecoverable_gaps``（D07-01）：连续 ``_NEWS_GAP_FORCE_ADVANCE_POLLS`` 轮补拉
+          仍无法衔接、已按 R22 越过并推进水位的缺口区间（最近 ``_NEWS_UNRECOVERABLE_GAP_KEEP``
+          条，``missing_before`` / ``oldest_covered`` / ``detected_at``）。该区间内的消息
+          从未被拉取，水位已越过它们——下游必须把该区间视为「已知缺失」而非「无事件」。
         """
         return {
             "window_truncated": self._news_window_truncated,
             "watermark": self._last_news_time,
             "oldest_covered": self._news_window_oldest_covered,
             "missing_before": self._news_window_missing_before,
+            "unrecoverable_gaps": [dict(gap) for gap in self._news_window_unrecoverable_gaps],
         }
 
     @property
@@ -511,6 +570,8 @@ class NewsSubscriptionService:
         self._news_window_truncated = None
         self._news_window_oldest_covered = None
         self._news_window_missing_before = None
+        self._unlinked_gap_polls = 0
+        self._news_window_unrecoverable_gaps = []
 
         # D06-04/R11：解绑 loop-local 队列与写锁。drain 超时后旧队列可能残留
         # unfinished_tasks，若不复用隔离，下次 start() 会拿到同一脏队列并使后续
@@ -579,6 +640,8 @@ class NewsSubscriptionService:
             self._news_window_truncated = None
             self._news_window_oldest_covered = None
             self._news_window_missing_before = None
+            self._unlinked_gap_polls = 0
+            self._news_window_unrecoverable_gaps = []
 
     async def start(self):
         """
@@ -1096,6 +1159,79 @@ class NewsSubscriptionService:
                 data=self.get_news_window_status(),
             )
 
+    async def _resolve_news_window_gap(
+        self,
+        *,
+        gap_detected: bool,
+        linked: bool,
+        old_watermark: str | None,
+        oldest_covered: str,
+    ) -> bool:
+        """D07-01：结算本轮窗口缺口状态，返回「是否允许推进水位」。
+
+        - 无缺口 / 补拉已与旧水位衔接 → 清除截断状态、重置连续未衔接计数，返回 True；
+        - 缺口未衔接且未达 ``_NEWS_GAP_FORCE_ADVANCE_POLLS`` → 保持水位（返回 False），
+          并把截断缺口边界暴露给 UI / 情绪指数（R21）；
+        - 连续未衔接达上限 → 缺口判为不可恢复：先登记缺口区间（R21，水位越过之后该区间
+          消息永久不可得），再返回 True 由调用方单调推进水位（R22），解除死锁。
+        """
+        if not (gap_detected and not linked) or old_watermark is None:
+            self._unlinked_gap_polls = 0
+            await self._update_news_window_coverage(truncated=False)
+            return True
+
+        self._unlinked_gap_polls += 1
+        if self._unlinked_gap_polls < _NEWS_GAP_FORCE_ADVANCE_POLLS:
+            logger.warning(
+                "[NewsService] News window gap not backfilled within %d page(s): oldest covered "
+                "item %s is newer than watermark %s; watermark stays until backfill links up "
+                "(unlinked attempt %d/%d).",
+                _NEWS_BACKFILL_MAX_PAGES,
+                oldest_covered,
+                old_watermark,
+                self._unlinked_gap_polls,
+                _NEWS_GAP_FORCE_ADVANCE_POLLS,
+            )
+            # R21：把「已知截断缺口」暴露给 UI / 情绪指数服务，禁止当作完整覆盖。
+            await self._update_news_window_coverage(
+                truncated=True,
+                oldest_covered=oldest_covered,
+                missing_before=old_watermark,
+            )
+            return False
+
+        self._unlinked_gap_polls = 0
+        gap = self._record_unrecoverable_gap(missing_before=old_watermark, oldest_covered=oldest_covered)
+        logger.warning(
+            "[NewsService] News window gap declared unrecoverable after %d unlinked poll(s): items older "
+            "than %s and newer than %s were never fetched; advancing watermark "
+            "(recorded missing_before=%s, oldest_covered=%s).",
+            _NEWS_GAP_FORCE_ADVANCE_POLLS,
+            oldest_covered,
+            old_watermark,
+            gap["missing_before"],
+            gap["oldest_covered"],
+        )
+        await self._update_news_window_coverage(truncated=False)
+        return True
+
+    def _record_unrecoverable_gap(self, *, missing_before: str, oldest_covered: str) -> dict[str, str]:
+        """D07-01/R21：登记一个「已越过但从未拉取」的缺口区间并返回该记录。
+
+        水位一旦越过该区间，缺口内的消息不会再被拉取；记录必须独立于
+        ``_news_window_truncated``（后者只描述最近一轮的连续性）保留下来，
+        经 :meth:`get_news_window_status` 暴露给 UI / 情绪指数，禁止渲染为「无事件」。
+        仅保留最近 ``_NEWS_UNRECOVERABLE_GAP_KEEP`` 条，避免无界增长。
+        """
+        gap = {
+            "missing_before": missing_before,
+            "oldest_covered": oldest_covered,
+            "detected_at": get_now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        self._news_window_unrecoverable_gaps.append(gap)
+        del self._news_window_unrecoverable_gaps[:-_NEWS_UNRECOVERABLE_GAP_KEEP]
+        return gap
+
     async def _backfill_news_window(
         self,
         news_list: list[dict],
@@ -1106,19 +1242,32 @@ class NewsSubscriptionService:
 
         返回 ``(合并后的条目列表, 是否已衔接旧水位)``：
 
-        - 仅在确认存在缺口时调用（窗口打满且首屏最旧条目晚于旧水位）；
+        - 仅在确认存在缺口时调用（窗口打满/存在被剔除的脏时间条目且首屏最旧条目晚于旧水位）；
         - 每页复用 ``get_latest_global_news(page=N)``（page>1 走支持分页的新浪 7x24 feed），
           与首屏条目共用同一内容 hash 去重；上游重复返回已见数据即判定无法继续推进；
         - 单页失败 / 空页 / 无进展 / 达到 ``_NEWS_BACKFILL_MAX_PAGES`` 均视为未衔接，
-          调用方不得推进水位（R22：缺口不被跳过，下一轮继续重试）；
+          调用方决定是维持水位（默认）还是按 ``_NEWS_GAP_FORCE_ADVANCE_POLLS`` 判定缺口
+          不可恢复后单调推进（R22）；
         - ``CancelledError`` / ``EngineDisposedError`` 向上传播（R2 / 优雅停机）。
+
+        D07-01（跨源去重）：page=1 走 CLS、page>=2 走新浪 7x24，两个源对同一事件的
+        文本与时间戳口径不一致，(time, content) 身份无法命中。补拉页条目额外按
+        **归一化正文** 与已合并集合比对，正文完全相同者按同文异时的跨源重复丢弃
+        （避免重复落库/重复入队与告警）。两者文本本身不同时无法可靠判定，
+        该残留局限于「首屏与补拉页交界」，以告警计数显式暴露、不伪装成去重成功。
         """
         from data.external.news_fetcher import NewsFetcher
 
         merged = list(news_list)
         seen = {_news_content_hash(item) for item in merged}
+        seen_contents: set[str] = set()
+        for merged_item in merged:
+            merged_content_key = _normalize_news_content(merged_item.get("content"))
+            if merged_content_key:
+                seen_contents.add(merged_content_key)
         oldest = min(str(item.get("time", "")) for item in merged)
         linked = oldest <= old_watermark
+        cross_source_duplicates = 0
 
         for page in range(2, _NEWS_BACKFILL_MAX_PAGES + 2):
             if linked:
@@ -1139,23 +1288,17 @@ class NewsSubscriptionService:
                 )
                 break
 
-            fresh_items: list[dict] = []
-            for item in page_items:
-                if not isinstance(item, dict) or not _has_usable_publish_time(item):
-                    continue
-                h = _news_content_hash(item)
-                if h in seen:
-                    continue
-                seen.add(h)
-                fresh_items.append(item)
+            fresh_items, page_duplicates = _select_backfill_items(page_items, seen, seen_contents)
+            cross_source_duplicates += page_duplicates
 
             if not fresh_items:
                 # 上游重复返回同一窗口（或已见数据）：无法继续向历史推进。
                 logger.warning(
                     "[NewsService] Backfill page %d returned no new items; provider pagination "
-                    "cannot extend coverage (page_size=%d).",
+                    "cannot extend coverage (page_size=%d, cross_source_duplicates=%d).",
                     page,
                     fetch_limit,
+                    cross_source_duplicates,
                 )
                 break
 
@@ -1171,6 +1314,13 @@ class NewsSubscriptionService:
             merged.extend(fresh_items)
             oldest = page_oldest
             linked = oldest <= old_watermark
+
+        if cross_source_duplicates:
+            logger.warning(
+                "[NewsService] Backfill dropped %d cross-source duplicate item(s) "
+                "(identical normalized content, different time/source).",
+                cross_source_duplicates,
+            )
 
         return merged, linked
 
@@ -1188,6 +1338,10 @@ class NewsSubscriptionService:
                 fetch_limit = _NEWS_FETCH_BATCH_LIMIT
 
                 news_list = await NewsFetcher.get_latest_global_news(limit=fetch_limit)
+                # D07-01：窗口「是否可能打满」必须用**过滤前**条数判定——脏时间条目被剔除后
+                # len 会偏小，若用过滤后长度，一条脏数据就会把「上游已给满窗」误判为窗口连续，
+                # 水位随之跨过未覆盖缺口（R21/R22）。
+                raw_count = len(news_list)
 
                 # NI-F01：发布时间参与 hash 身份、时间水位与 DB 唯一键。缺失/非法条目
                 # 一律排除（不落库、不入队、不告警、不记已见、不推进水位），并显式告警，
@@ -1236,7 +1390,9 @@ class NewsSubscriptionService:
 
                         await self._safe_queue_put(item)  # type: ignore[misc]
 
-                    latest_item = news_list[0]
+                    # D07-01：不得依赖上游「降序返回」的隐式约定取 news_list[0] 当最新条目
+                    # （多源/分页混排时首元素未必最新，会把水位钉在中间值并重复消费较新条目）。
+                    latest_item = max(news_list, key=lambda entry: str(entry.get("time", "")))
                     new_time = latest_item.get("time", self._last_news_time)
                     # 水位线单调性保护：CLS 偶发返回旧数据时不应倒退水位线
                     if not self._last_news_time or (new_time and new_time > self._last_news_time):
@@ -1257,12 +1413,14 @@ class NewsSubscriptionService:
                 # D5-02：窗口打满且本批最旧有效条目仍晚于旧水位，说明两次轮询之间
                 # 至少还有未拉取的消息（滑出供应商窗口）。向历史方向补拉，直到与旧水位
                 # 衔接或达到受控页数上限；补拉失败/未衔接时不得把残缺窗口当作完整覆盖。
+                # D07-01：判据用过滤前 raw_count；只要本轮有脏时间条目被剔除（excluded_count>0），
+                # 首屏边界覆盖即不可确认，同样按疑似缺口处理。
                 first_page_oldest = min(str(item.get("time", "")) for item in news_list)
                 gap_detected = (
                     old_watermark is not None
-                    and len(news_list) >= fetch_limit
                     and bool(first_page_oldest)
                     and first_page_oldest > old_watermark
+                    and (raw_count >= fetch_limit or excluded_count > 0)
                 )
                 linked = True
                 if gap_detected and old_watermark is not None:
@@ -1271,23 +1429,13 @@ class NewsSubscriptionService:
                 # 统一按发布时间降序，保证下方 reversed() 严格按「最旧 → 最新」处理。
                 news_list.sort(key=lambda entry: str(entry.get("time", "")), reverse=True)
 
-                if gap_detected and not linked:
-                    oldest_covered = min(str(item.get("time", "")) for item in news_list)
-                    logger.warning(
-                        "[NewsService] News window gap not backfilled within %d page(s): oldest covered "
-                        "item %s is newer than watermark %s; watermark stays until backfill links up.",
-                        _NEWS_BACKFILL_MAX_PAGES,
-                        oldest_covered,
-                        old_watermark,
-                    )
-                    # R21：把「已知截断缺口」暴露给 UI / 情绪指数服务，禁止当作完整覆盖。
-                    await self._update_news_window_coverage(
-                        truncated=True,
-                        oldest_covered=oldest_covered,
-                        missing_before=old_watermark,
-                    )
-                else:
-                    await self._update_news_window_coverage(truncated=False)
+                # D07-01：缺口结算（是否允许越过未衔接缺口推进水位，见 _resolve_news_window_gap）。
+                allow_watermark_advance = await self._resolve_news_window_gap(
+                    gap_detected=gap_detected,
+                    linked=linked,
+                    old_watermark=old_watermark,
+                    oldest_covered=min(str(item.get("time", "")) for item in news_list),
+                )
 
                 for item in reversed(news_list):
                     current_time = item.get("time", "")
@@ -1386,7 +1534,9 @@ class NewsSubscriptionService:
                 # 此处仅在整批处理无异常结束后执行（失败项已中止上方循环）。
                 # D5-02：补拉未衔接（截断缺口仍在）时不得推进水位，否则缺口被永久跳过；
                 # 保持旧水位让下一轮继续尝试补拉（hash 去重保证重复窗口不重复落库/入队）。
-                if not (gap_detected and not linked):
+                # D07-01：连续 _NEWS_GAP_FORCE_ADVANCE_POLLS 轮仍未衔接时缺口已登记为
+                # 不可恢复（见 _record_unrecoverable_gap），此时才允许越过它推进水位。
+                if allow_watermark_advance:
                     new_time = max(str(item.get("time", "")) for item in news_list)
                     if new_time and (self._last_news_time is None or new_time > self._last_news_time):
                         self._last_news_time = new_time
