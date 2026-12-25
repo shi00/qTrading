@@ -7998,7 +7998,9 @@ class AgentDao(BaseDao):
     ) -> None:
         """独立事务保存主回合会话（无公开事件的计划/澄清成功路径；ADR-0020 S2）。
 
-        保存失败显式报 ``PERSISTENCE_UNAVAILABLE``，不以内存文本冒充已持久化（R21）；
+        写入前取会话行锁并核已提交清理 fence（D08）：清理后保留会话不得再收新正文，
+        否则清理 VERIFIED 之后仍会有原生明文落库（R21）。保存失败显式报
+        ``PERSISTENCE_UNAVAILABLE``，不以内存文本冒充已持久化（R21）；
         ``CancelledError`` 原样传播（R2）。``prompt_message_id`` 同
         :meth:`record_event_with_conversation`，登记用户提示条目映射（S3）。
         """
@@ -8030,6 +8032,11 @@ class AgentDao(BaseDao):
         assert isinstance(engine, AsyncEngine)
         try:
             async with engine.begin() as conn:
+                session_id = conversation.conversation_id or ""
+                if session_id:
+                    await self._lock_session_for_conversation_write(
+                        conn, user_scope=scope, session_id=session_id, identity=identity_str
+                    )
                 store = await build_conversation_store(conn)
                 entries = await store.save(conversation, scope=scope) or []
                 if prompt_message_id is not None:
@@ -8104,6 +8111,38 @@ class AgentDao(BaseDao):
                 f"conversation load failed: {type(exc).__name__}",
                 identity_str,
             ) from exc
+
+    async def _lock_session_for_conversation_write(
+        self,
+        conn: AsyncConnection,
+        *,
+        user_scope: str,
+        session_id: str,
+        identity: str,
+    ) -> None:
+        """原生会话写入门（D08）：先取会话行锁，再核已提交清理 fence。
+
+        锁序与会话其它写路径一致（会话行 → fence ``FOR SHARE``）：清理的「删原生正文 +
+        置 ``cleaned_at``」与本写入只能一方先提交，避免清理 VERIFIED 之后又有新正文
+        落库（R21）。会话行不存在（旧盘无 ``agent_session`` 行）时不当作已清理——
+        与 :meth:`load_conversation` 的读侧判定一致。``CancelledError`` 原样传播（R2）。
+        """
+
+        locked = (
+            await conn.execute(
+                sa.select(AgentSession.session_id)
+                .where(
+                    AgentSession.user_scope == user_scope,
+                    AgentSession.session_id == session_id,
+                )
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if locked is None:
+            return
+        await self._assert_session_not_cleanup_fenced(
+            conn, user_scope=user_scope, session_id=session_id, identity=identity
+        )
 
     async def read_branch_origin(
         self,
@@ -8192,6 +8231,9 @@ class AgentDao(BaseDao):
 
         Returns:
             ``Conversation | None``：派生会话；源无 store 记录或无映射为 ``None``。
+
+        目标会话写入前同样取会话行锁并核已提交清理 fence（D08）：已清理会话不得因
+        fork 重新得到原生明文（R21）。
         """
 
         from data.persistence.conversation_store_adapter import (
@@ -8223,6 +8265,9 @@ class AgentDao(BaseDao):
         assert isinstance(engine, AsyncEngine)
         try:
             async with engine.begin() as conn:
+                await self._lock_session_for_conversation_write(
+                    conn, user_scope=scope, session_id=new_conversation_id, identity=identity_str
+                )
                 store = await build_conversation_store(conn)
                 record = await store.read_record(source_conversation_id)
                 if record is None:
