@@ -4,6 +4,7 @@
 VM 是独立类，消费方直接实例化以调用 commands。
 """
 
+import asyncio
 import sys
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError
@@ -16,6 +17,7 @@ from ui.viewmodels.tushare_config_panel_view_model import (
     TushareConfigState,
 )
 from utils.config.secrets import SaveOutcome
+from utils.thread_pool import TaskType
 
 pytestmark = pytest.mark.unit
 
@@ -87,21 +89,25 @@ class TestStateImmutability:
         assert vm.state.status_type == "info"
 
 
-# --- Config loading ---
+# --- Config loading (D09-08: 异步加载，构造期零 Keyring IO) ---
 
 
 class TestConfigLoading:
-    def test_load_config_populates_state(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_config_populates_state(self, mock_config_handler, mock_thread_pool):
         mock_config_handler.get_token.return_value = "my_token_123"
         mock_config_handler.get_tushare_point_tier.return_value = "points_2000"
         vm = _make_vm(mock_config_handler)
+        assert await vm.load_config() is True
         assert vm.state.token == "my_token_123"
         assert vm.state.tier == "points_2000"
 
-    def test_load_config_defaults_when_empty(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_config_defaults_when_empty(self, mock_config_handler, mock_thread_pool):
         mock_config_handler.get_token.return_value = ""
         mock_config_handler.get_tushare_point_tier.return_value = "points_5000"
         vm = _make_vm(mock_config_handler)
+        assert await vm.load_config() is True
         assert vm.state.token == ""
         assert vm.state.tier == "points_5000"
 
@@ -160,26 +166,146 @@ class TestGetSetConfig:
         assert received[0].token == "new"
 
 
-# --- reload_config ---
+# --- load_config (async, R16) ---
 
 
-class TestReloadConfig:
-    def test_reload_config_reloads_from_config_handler(self, mock_config_handler):
+class TestLoadConfigCommand:
+    @pytest.mark.asyncio
+    async def test_load_config_reloads_from_config_handler(self, mock_config_handler, mock_thread_pool):
         vm = _make_vm(mock_config_handler)
         vm.update_token("modified")
         assert vm.state.token == "modified"
         mock_config_handler.get_token.return_value = "reloaded_token"
         mock_config_handler.get_tushare_point_tier.return_value = "points_10000"
-        vm.reload_config()
+        assert await vm.load_config() is True
+        # dirty 字段不被加载结果覆盖（用户输入优先）
+        assert vm.state.token == "modified"
+        assert vm.state.tier == "points_10000"
+
+    @pytest.mark.asyncio
+    async def test_load_config_reloads_untouched_token(self, mock_config_handler, mock_thread_pool):
+        vm = _make_vm(mock_config_handler)
+        mock_config_handler.get_token.return_value = "reloaded_token"
+        mock_config_handler.get_tushare_point_tier.return_value = "points_10000"
+        assert await vm.load_config() is True
         assert vm.state.token == "reloaded_token"
         assert vm.state.tier == "points_10000"
 
-    def test_reload_config_notifies_subscribers(self, mock_config_handler):
+    @pytest.mark.asyncio
+    async def test_load_config_notifies_subscribers(self, mock_config_handler, mock_thread_pool):
         vm = _make_vm(mock_config_handler)
         received: list[TushareConfigState] = []
         vm.subscribe(lambda s: received.append(s))
-        vm.reload_config()
+        assert await vm.load_config() is True
         assert len(received) == 1
+
+
+class TestAsyncConfigLoadSafety:
+    """D09-08 对抗性守护：构造零 Keyring IO / IO 线程池 / R21 / R2 / dispose。"""
+
+    def test_constructor_does_not_touch_keyring(self, monkeypatch):
+        """构造期（渲染/挂载期）不得同步调用系统 Keyring（R16）。"""
+        keyring_calls: list[tuple] = []
+
+        def _record(*args, **kwargs):
+            keyring_calls.append((args, kwargs))
+            return None
+
+        monkeypatch.setattr("keyring.get_password", _record)
+        monkeypatch.setattr("keyring.set_password", _record)
+
+        vm = TushareConfigPanelViewModel()
+
+        assert keyring_calls == []
+        assert vm.state.token == ""
+        assert vm.state.tier == "points_5000"
+
+    @pytest.mark.asyncio
+    async def test_load_config_offloads_read_to_io_pool(self, mock_config_handler, mock_thread_pool):
+        """R16：token/tier 读取必须经 ThreadPoolManager + TaskType.IO。"""
+        mock_config_handler.get_token.return_value = "persisted_token"
+        vm = _make_vm(mock_config_handler)
+
+        assert await vm.load_config() is True
+
+        mock_thread_pool.run_async.assert_awaited_once()
+        assert mock_thread_pool.run_async.call_args.args[0] == TaskType.IO
+        assert vm.state.token == "persisted_token"
+
+    @pytest.mark.asyncio
+    async def test_load_config_read_failure_is_not_disguised_as_empty_config(
+        self, mock_config_handler, mock_thread_pool
+    ):
+        """R21：读取失败必须显式报错，不得伪装成「无配置且正常」。"""
+        mock_config_handler.get_token.side_effect = RuntimeError("keyring backend locked")
+        vm = _make_vm(mock_config_handler)
+
+        assert await vm.load_config() is False
+
+        assert vm.state.status_type == "error"
+        assert vm.state.status_message is not None
+        assert vm.state.status_message.key == "error_state_load_failed_message"
+
+    @pytest.mark.asyncio
+    async def test_load_config_timeout_is_not_disguised_as_empty_config(self, mock_config_handler, mock_thread_pool):
+        """R21：Keyring 超时必须显式报错（不再伪装成「无配置且正常」的状态）。"""
+
+        def _timeout_and_close(coro, timeout=None):
+            coro.close()
+            raise TimeoutError("keyring read timed out")
+
+        with patch(
+            "ui.viewmodels.tushare_config_panel_view_model.asyncio.wait_for",
+            side_effect=_timeout_and_close,
+        ):
+            vm = _make_vm(mock_config_handler)
+            assert await vm.load_config() is False
+
+        assert vm.state.status_type == "error"
+        assert vm.state.status_message is not None
+        assert vm.state.status_message.key == "error_state_load_failed_message"
+
+    @pytest.mark.asyncio
+    async def test_load_config_propagates_cancelled_error(self, mock_config_handler, mock_thread_pool):
+        """R2：取消必须显式传播，不得被 except Exception 吞没。"""
+        vm = _make_vm(mock_config_handler)
+        mock_thread_pool.run_async = AsyncMock(side_effect=asyncio.CancelledError())
+
+        with pytest.raises(asyncio.CancelledError) as exc_info:
+            await vm.load_config()
+
+        assert type(exc_info.value) is asyncio.CancelledError
+        # 取消不是读取失败：不得置 error 状态
+        assert vm.state.status_message is None
+
+    @pytest.mark.asyncio
+    async def test_load_config_result_ignored_after_dispose(self, mock_config_handler):
+        """卸载（dispose）后迟到的加载结果不得写入已销毁 state。"""
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _slow(task_type, func, *args, **kwargs):
+            started.set()
+            await release.wait()
+            return func(*args, **kwargs)
+
+        mock_tpm = MagicMock()
+        mock_tpm.run_async = AsyncMock(side_effect=_slow)
+        mock_config_handler.get_token.return_value = "late_token"
+
+        with patch(
+            "ui.viewmodels.tushare_config_panel_view_model.ThreadPoolManager",
+            return_value=mock_tpm,
+        ):
+            vm = _make_vm(mock_config_handler)
+            task = asyncio.create_task(vm.load_config())
+            await started.wait()
+            vm.dispose()
+            release.set()
+
+            assert await task is False
+
+        assert vm.state.token == ""
 
 
 # --- Subscribe / notify ---

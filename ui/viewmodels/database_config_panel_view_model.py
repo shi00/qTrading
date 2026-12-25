@@ -12,6 +12,8 @@ View 渲染时 I18n.get(msg.key, **msg.params)。动态错误消息用 _RAW_MSG_
 线程模型：
 - test_connection/save_config 是 async，在 Flet 事件循环中执行
 - ConfigHandler.save_db_config 是同步 IO，通过 ThreadPoolManager offload
+- 已持久化配置（含 Keyring 中的数据库密码）由 ``load_config()`` 异步加载，
+  构造期不触碰 Keyring（D09-08：渲染/挂载期同步 Keyring IO 会冻结 Flet 主循环）
 """
 
 import asyncio
@@ -33,6 +35,15 @@ logger = logging.getLogger(__name__)
 
 # db_info 的产生依据——连接身份字段。create_if_not_exists 不是连接身份，不参与比较。
 _CONNECTION_IDENTITY_KEYS = ("host", "port", "user", "password", "database")
+
+
+@dataclass(frozen=True)
+class _PersistedDatabaseConfig:
+    """工作线程一次性读到的已持久化数据库配置（含可选密码与模式解析结果）。"""
+
+    db_config: dict
+    password: str
+    mode_resolution: DatabaseModeResolution | None
 
 
 @dataclass(frozen=True)
@@ -90,34 +101,98 @@ class DatabaseConfigPanelViewModel(ConfigPanelViewModelBase[DatabaseConfigState]
         # UIR-F15-001：设置页保存外置配置即「切换为外置模式」，引导向导仅保存连接配置
         self._activate_mode_on_save = activate_mode_on_save
         self._state = DatabaseConfigState()
+        # 用户已修改字段：`load_config()` 不得用已持久化值覆盖（防丢用户输入）
+        self._dirty_fields: set[str] = set()
+        # D09-08：配置是否已成功加载（保存前必须为 True，否则不得把空密码写回覆盖已存凭据）
+        self._config_loaded = False
+        # UIR-F15-001：当前生效模式 / 来源在本进程首次成功加载时冻结（None = 尚未加载）
+        self._mode_frozen = False
+        self._active_mode: DatabaseMode | None = None
+        self._active_source: str | None = None
         self._init_mixin_fields()
-        # 同步初始化 state（从 ConfigHandler 加载配置）
-        self._load_config_to_state()
-        # UIR-F15-001：冻结本进程启动时生效的模式，避免保存偏好后把「重启后生效」
-        # 误显示为「已生效」。
-        initial_resolution = self._state.mode_resolution
-        self._active_mode: DatabaseMode | None = (
-            initial_resolution.mode if isinstance(initial_resolution, DatabaseModeResolution) else None
-        )
-        self._active_source: str | None = (
-            initial_resolution.source if isinstance(initial_resolution, DatabaseModeResolution) else None
-        )
+        # D09-08: 构造期（渲染/挂载期）零 IO —— 已持久化配置由宿主经
+        # page.run_task(vm.load_config) 在挂载 effect 中异步加载（R16）。
 
-    # --- Config loading ---
+    # --- Config loading（D09-08/R16：Keyring/配置 IO 不得在渲染/挂载期同步执行） ---
+    # 注意：基类同步骨架 reload_config() 对本 VM 不可用（其 _load_config_to_state 已移除，
+    # 同步读 Keyring 违反 R16）；刷新已持久化配置一律调用 load_config()。
 
-    def _load_config_to_state(self) -> None:
-        """从 ConfigHandler 加载配置到 state（同步）。"""
+    _LOAD_CONFIG_TIMEOUT_SECONDS = 15.0
+
+    def _read_persisted_config(self) -> _PersistedDatabaseConfig:
+        """在工作线程读取已持久化配置（同步 IO，禁止在事件循环线程调用）."""
         db_config = ConfigHandler.get_db_config()
         password = ConfigHandler.get_db_password() if self._load_password else ""
-        self._state = replace(
-            self._state,
-            host=db_config.get("host", "localhost"),
-            port=str(db_config.get("port", 5432)),
-            user=db_config.get("user", "postgres"),
+        return _PersistedDatabaseConfig(
+            db_config=db_config,
             password=password or "",
-            database=db_config.get("database", "astock"),
             mode_resolution=self._resolve_mode(),
         )
+
+    @log_async_operation(
+        operation_name="db_panel_load_config",
+        threshold_ms=PerfThreshold.EXTERNAL_NETWORK,
+    )
+    async def load_config(self) -> bool:
+        """把已持久化配置异步加载进 state（宿主在挂载 effect 中经 page.run_task 触发）。
+
+        - 读取（含 Keyring 密码）经 IO 线程池 + 15s 兜底，不阻塞 Flet 主循环（R16）；
+        - 用户已修改字段（`_dirty_fields`）不被加载结果覆盖；
+        - 读取失败/超时：不改写任何字段，以 error 状态显式提示，不伪装为「无配置」（R21）；
+        - 首次成功加载时冻结「当前生效模式」，避免保存偏好后把「重启后生效」误显示为已生效。
+
+        Returns:
+            是否成功加载。
+
+        Raises:
+            asyncio.CancelledError: 取消时显式传播（R2）。
+        """
+        if self._disposed:
+            return False
+
+        try:
+            loaded = await asyncio.wait_for(
+                ThreadPoolManager().run_async(TaskType.IO, self._read_persisted_config),
+                timeout=self._LOAD_CONFIG_TIMEOUT_SECONDS,
+            )
+        except asyncio.CancelledError:  # R2: CancelledError 必须传播, 不被 except Exception 吞没
+            raise
+        except Exception as exc:
+            # 超时/读取失败不得让首帧默认值冒充「已读取到的空配置」（R21）
+            logger.warning(
+                "[DatabaseConfigVM] Failed to load persisted config: %s",
+                DataSanitizer.sanitize_error(exc),
+                exc_info=True,
+            )
+            self._show_error(Message("error_state_load_failed_message"))
+            return False
+
+        if self._disposed:
+            return False
+
+        if not self._mode_frozen:
+            resolution = loaded.mode_resolution
+            self._active_mode = resolution.mode if isinstance(resolution, DatabaseModeResolution) else None
+            self._active_source = resolution.source if isinstance(resolution, DatabaseModeResolution) else None
+            self._mode_frozen = True
+
+        db_config = loaded.db_config
+        changes: dict[str, object] = {}
+        if "mode_resolution" not in self._dirty_fields:
+            changes["mode_resolution"] = loaded.mode_resolution
+        if "host" not in self._dirty_fields:
+            changes["host"] = db_config.get("host", "localhost")
+        if "port" not in self._dirty_fields:
+            changes["port"] = str(db_config.get("port", 5432))
+        if "user" not in self._dirty_fields:
+            changes["user"] = db_config.get("user", "postgres")
+        if "password" not in self._dirty_fields:
+            changes["password"] = loaded.password
+        if "database" not in self._dirty_fields:
+            changes["database"] = db_config.get("database", "astock")
+        self._config_loaded = True
+        self._set_state(**changes)
+        return True
 
     @staticmethod
     def _resolve_mode() -> DatabaseModeResolution | None:
@@ -174,6 +249,8 @@ class DatabaseConfigPanelViewModel(ConfigPanelViewModelBase[DatabaseConfigState]
         if self._active_mode is not None:
             # 保持「当前生效模式 = 进程启动模式」，只刷新 configured_mode（待生效偏好）
             resolution = replace(resolution, mode=self._active_mode, source=self._active_source or "config")
+        # 用户操作后已刷新到最新解析结果：迟到的 load_config 不得用旧解析回退展示
+        self._dirty_fields.add("mode_resolution")
         self._set_state(mode_resolution=resolution)
 
     async def _persist_database_mode(self, target: DatabaseMode) -> bool:
@@ -197,6 +274,12 @@ class DatabaseConfigPanelViewModel(ConfigPanelViewModelBase[DatabaseConfigState]
         if self._state.is_saving:
             self._show_warning(Message("db_saving_in_progress"))
             return False
+        # D09-08：模式偏好写前必须已加载解析结果，否则「环境变量强制模式」等禁止原因
+        # 不可知，可能写入永不生效的偏好（R21 类「已知不可信伪装为无限制」）。
+        if not self._config_loaded:
+            await self.load_config()
+            if not self._config_loaded:
+                return False
         if not await self._persist_database_mode(DatabaseMode.EMBEDDED):
             return False
         resolution = self._state.mode_resolution
@@ -210,22 +293,27 @@ class DatabaseConfigPanelViewModel(ConfigPanelViewModelBase[DatabaseConfigState]
 
     def update_host(self, value: str) -> None:
         # 连接身份变化即作废旧 db_info，避免展示与当前目标不一致的元信息。
+        self._dirty_fields.add("host")
         self._set_state(host=value, db_info=None)
         self._notify_on_change()
 
     def update_port(self, value: str) -> None:
+        self._dirty_fields.add("port")
         self._set_state(port=value, db_info=None)
         self._notify_on_change()
 
     def update_user(self, value: str) -> None:
+        self._dirty_fields.add("user")
         self._set_state(user=value, db_info=None)
         self._notify_on_change()
 
     def update_password(self, value: str) -> None:
+        self._dirty_fields.add("password")
         self._set_state(password=value, db_info=None)
         self._notify_on_change()
 
     def update_database(self, value: str) -> None:
+        self._dirty_fields.add("database")
         self._set_state(database=value, db_info=None)
         self._notify_on_change()
 
@@ -257,6 +345,7 @@ class DatabaseConfigPanelViewModel(ConfigPanelViewModelBase[DatabaseConfigState]
 
     def set_config(self, config: dict) -> None:
         """批量更新配置字段。"""
+        self._dirty_fields.update(key for key in _CONNECTION_IDENTITY_KEYS if key in config)
         self._set_state(
             host=config.get("host", "localhost"),
             port=str(config.get("port", 5432)),
@@ -293,6 +382,12 @@ class DatabaseConfigPanelViewModel(ConfigPanelViewModelBase[DatabaseConfigState]
     @log_async_operation(operation_name="db_panel_test_connection", threshold_ms=PerfThreshold.EXTERNAL_NETWORK)
     async def test_connection(self) -> bool:
         """测试数据库连接。"""
+        # D09-08：需要密码时先补齐加载，避免用首帧空密码发起必失败的认证（R21 类误导）。
+        if self._load_password and not self._config_loaded:
+            await self.load_config()
+            if not self._config_loaded:
+                return False
+
         is_valid, error_msg = self.validate()
         if not is_valid:
             assert error_msg is not None
@@ -388,14 +483,22 @@ class DatabaseConfigPanelViewModel(ConfigPanelViewModelBase[DatabaseConfigState]
     @log_async_operation(operation_name="db_panel_save_config", threshold_ms=PerfThreshold.DB_BULK_IO)
     async def save_config(self) -> bool:
         """保存数据库配置（4 步：test → create_if_not_exists → ensure_tables → save）。"""
+        if self._state.is_saving:
+            self._show_warning(Message("db_saving_in_progress"))
+            return False
+
+        # D09-08：需要密码时，state.password 必须来自已加载的持久化值。
+        # 加载未完成即保存会把首帧空密码写回覆盖已存凭据（R21 类数据丢失），故先补齐加载；
+        # 加载失败时 fail-closed（load_config 已置 error 状态，不伪装为「无配置」）。
+        if self._load_password and not self._config_loaded:
+            await self.load_config()
+            if not self._config_loaded:
+                return False
+
         is_valid, error_msg = self.validate()
         if not is_valid:
             assert error_msg is not None
             self._show_error(error_msg)
-            return False
-
-        if self._state.is_saving:
-            self._show_warning(Message("db_saving_in_progress"))
             return False
 
         self._show_warning(Message("db_saving"))

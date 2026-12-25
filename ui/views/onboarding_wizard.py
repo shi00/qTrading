@@ -940,6 +940,16 @@ def OnboardingWizard(
         on_complete=on_complete or _default_on_complete,
     )
 
+    # --- D09-08: 数据库/Tushare 配置挂载时异步加载 (R16: Keyring 读取不得同步阻塞主循环) ---
+    def _load_config_vms() -> None:
+        page = _get_page()
+        if page is None:
+            return
+        page.run_task(database_vm.load_config)
+        page.run_task(tushare_vm.load_config)
+
+    ft.use_effect(_load_config_vms, dependencies=[])
+
     # --- S5 §11.6: 模型阶段两个独立 VM 挂载时加载已提交快照 (连接 / 场景路由草稿重建) ---
     def _load_model_vms_setup() -> None:
         page = _get_page()
