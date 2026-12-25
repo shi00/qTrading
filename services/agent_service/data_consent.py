@@ -672,12 +672,15 @@ def _wake_wait_future(
 
     跨线程 / 跨循环一律经 future **所属** 循环的 ``call_soon_threadsafe`` 投递（R11：不得跨
     循环直接 ``set_result``）；所属循环已关闭时安全跳过并记 debug 日志（不抛、不伪造唤醒）。
+    已落定 / 已取消的等待者（超时取消后尚未被 ``finally`` 摘除的窗口）同循环与跨循环一律
+    按未投递返回，由调用方回落持久令牌通道（``Future.done()`` 为只读判定，异线程调用安全；
+    真正的落定竞态仍由 :func:`_settle_wait_future` 兜住）。
     """
 
+    if future.done():
+        return False
     loop = future.get_loop()
     if loop is current_loop:
-        if future.done():
-            return False
         _settle_wait_future(future, approved)
         return True
     if loop.is_closed():
