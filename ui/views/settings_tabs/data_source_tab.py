@@ -1259,7 +1259,19 @@ def DataSourceTab(show_snack_callback: Callable) -> ft.Container:
     ft.use_effect(_on_snack_change, dependencies=[state.snack.seq if state.snack else 0])
 
     # --- cache_cleared effect: state.cache_cleared_version → notify Observable (瞬时信号, 非 dual-track) ---
+    # D09-02: Flet ``use_effect`` 在组件挂载后必定执行一次 (与 dependencies 无关), 无守卫时
+    # 挂载即被当作一次"真实清除"广播 → 同帧预挂载的 HomeView 检测到 seq 变化执行
+    # ``vm.clear_state()`` 丢弃首帧在途加载 (白屏/空态闪烁), DataExplorerView 多跑一次
+    # ``mark_tables_stale()``。以 ref 记录"已消费版本"做发送方去重 (与 home_view 的
+    # last_seq 去重对称): 初值取挂载时快照而非硬编码 0, 使组件重挂载而复用已消费版本的
+    # VM 状态时同样不补发历史信号; 仅在版本真正前移时广播, 首次真实清除 (0→1) 不受影响。
+    last_cleared_version = ft.use_ref(state.cache_cleared_version)
+
     def _on_cache_cleared_version_change() -> None:
+        version = state.cache_cleared_version
+        if version == last_cleared_version.current:
+            return
+        last_cleared_version.current = version
         notify_cache_cleared()
 
     ft.use_effect(_on_cache_cleared_version_change, dependencies=[state.cache_cleared_version])

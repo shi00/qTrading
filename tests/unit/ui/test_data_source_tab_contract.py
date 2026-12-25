@@ -2120,6 +2120,71 @@ class TestDataSourceTabStateEffects:
         run_render_effects(component)
         assert get_cache_cleared_state().seq > before
 
+    def test_cache_cleared_mount_does_not_emit_signal(
+        self, mock_i18n_state, mock_app_colors_state, _mock_data_source_deps, monkeypatch
+    ):
+        """D09-02: 首帧挂载不得把「挂载本身」当成一次真实清除发信号。
+
+        Flet ``use_effect`` 语义: effect 在组件挂载后必定执行一次 (与 deps 无关)。
+        无守卫时挂载即把全局 ``CacheClearedState.seq`` 由 0 增至 1, 被同帧预挂载的
+        HomeView (seq 变化 → ``vm.clear_state()`` 丢弃在途加载) 与 DataExplorerView
+        (``mark_tables_stale()``) 误读为真实清除。
+        """
+        from ui.cache_cleared_state import get_cache_cleared_state
+        from ui.views.settings_tabs.data_source_tab import DataSourceTab
+
+        _patch_data_source_vms(monkeypatch)
+        before = get_cache_cleared_state().seq
+        component = make_component(DataSourceTab, show_snack_callback=MagicMock())
+        _mount(component, page=_make_fake_page())
+        assert get_cache_cleared_state().seq == before, "挂载期不得发 cache_cleared 信号"
+
+    def test_cache_cleared_mount_with_nonzero_version_does_not_emit(
+        self, mock_i18n_state, mock_app_colors_state, _mock_data_source_deps, monkeypatch
+    ):
+        """D09-02: 挂载时 VM 版本已非 0 (组件重挂载复用已消费版本) → 不补发历史信号。
+
+        ``last_cleared_version`` ref 的初值取挂载时的 ``state.cache_cleared_version``
+        快照 (而非硬编码 0), 因此重挂载不会把「已消费的历史清除」再广播一次。
+        """
+        from ui.cache_cleared_state import get_cache_cleared_state
+        from ui.views.settings_tabs.data_source_tab import DataSourceTab
+
+        fake_vm = _FakeDataSourceViewModel(_FakeDataSourceState(cache_cleared_version=2))
+        _patch_data_source_vms(monkeypatch, fake_vm=fake_vm)
+        before = get_cache_cleared_state().seq
+        component = make_component(DataSourceTab, show_snack_callback=MagicMock())
+        _mount(component, page=_make_fake_page())
+        assert get_cache_cleared_state().seq == before
+
+    def test_cache_cleared_real_clear_emits_once_per_version_increment(
+        self, mock_i18n_state, mock_app_colors_state, _mock_data_source_deps, monkeypatch
+    ):
+        """D09-02: 真实清除 (版本前移) 仍正常发信号, 且每个版本只发一次。
+
+        去重守卫只针对「版本未前移」的场景, 不得吞掉首次真实清除 (0→1) 与后续清除。
+        """
+        from ui.cache_cleared_state import get_cache_cleared_state
+        from ui.views.settings_tabs.data_source_tab import DataSourceTab
+
+        fake_vm, _ = _patch_data_source_vms(monkeypatch)
+        before = get_cache_cleared_state().seq
+        component = make_component(DataSourceTab, show_snack_callback=MagicMock())
+        _mount(component, page=_make_fake_page())
+        # 首次真实清除: 0 → 1 必须发信号 (不得被去重守卫吞掉)
+        fake_vm._set_state(cache_cleared_version=1)
+        run_render_effects(component)
+        assert get_cache_cleared_state().seq == before + 1
+        # 版本未变的重渲染 (其他 state 变化 / 同值快照重复提交) 不重复递增
+        run_render_effects(component)
+        fake_vm._set_state(cache_cleared_version=1)
+        run_render_effects(component)
+        assert get_cache_cleared_state().seq == before + 1
+        # 下一次真实清除 (1 → 2) 仍发信号
+        fake_vm._set_state(cache_cleared_version=2)
+        run_render_effects(component)
+        assert get_cache_cleared_state().seq == before + 2
+
 
 # ============================================================================
 # 组件体测试: 异步错误路径 (R2 CancelledError 传播)
