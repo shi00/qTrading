@@ -716,7 +716,17 @@ def StatusBarShell(
     def _setup_egress_listener() -> None:
         from utils.egress_audit import EgressAudit
 
-        egress_unsub_holder.current = EgressAudit().add_listener(notify_egress_count)
+        # D09-12: page 在 setup（有 page 上下文）时捕获并随回调传递 —— EgressAudit.record()
+        # 在 AI 后台协程（TaskManager 任务）中同步回调监听器, 该上下文无 ft.context.page,
+        # notify_egress_count 需 page 才能把 Observable 写入封送回事件循环
+        # (Page.run_task 会设置 page ContextVar), 否则抛 RuntimeError 被审计层隔离吞掉,
+        # 状态栏「本会话外发 N 次」静默失灵。
+        page = _get_page()
+
+        def _on_egress_count(count: int) -> None:
+            notify_egress_count(count, page)
+
+        egress_unsub_holder.current = EgressAudit().add_listener(_on_egress_count)
 
     def _cleanup_egress_listener() -> None:
         # 读后即清空 holder: 同一 effect 的 cleanup 若被重复调度 (重复卸载 / 依赖变化前
