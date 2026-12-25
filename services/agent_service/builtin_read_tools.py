@@ -151,13 +151,7 @@ class _StockReader(Protocol):
 
 
 class _QuoteReader(Protocol):
-    async def get_daily_quotes(
-        self,
-        *,
-        ts_code: str,
-        start_date: date | str | None = None,
-        end_date: date | str | None = None,
-    ) -> Any: ...
+    async def get_latest_daily_quote(self, ts_code: str, end_date: date | str | None = None) -> Any: ...
 
 
 class _IndicatorReader(Protocol):
@@ -272,11 +266,33 @@ def _ts_code(value: str) -> str | None:
     return code
 
 
+def _is_withdrawn_source(summary: SourceReadSummary) -> bool:
+    """来源是否已撤用：停用 / 继承停用 / 墓碑化 / 非可读状态。
+
+    撤用来源的正文读取已被 ``read_prepared_source`` 拒绝，按标读取必须同样剔除，
+    否则 3 个 ``read_scoped_*`` 会继续取已撤用股票的数据（D08-05 来源撤用绕过）。
+    """
+
+    return (
+        summary.tombstoned
+        or summary.disabled_at is not None
+        or summary.disabled_inherited
+        or summary.read_state not in (ReadState.READY, ReadState.PARTIAL)
+    )
+
+
 def _scoped_ts_codes(summaries: Sequence[SourceReadSummary]) -> frozenset[str]:
-    """从已登记来源的对象身份派生本执行标的集合（不扫全库、不读用户目录）。"""
+    """从已登记且未撤用的来源对象身份派生本执行标的集合（不扫全库、不读用户目录）。
+
+    撤用来源（墓碑化 / 停用 / 继承停用 / 非 ``READY``-``PARTIAL``）不进入集合：全部
+    来源均撤用时集合为空，调用方按 ``stock_scope_empty`` 拒绝，而非误报
+    ``ts_code_not_in_scope`` 后继续读到已撤用数据。
+    """
 
     codes: set[str] = set()
     for summary in summaries:
+        if _is_withdrawn_source(summary):
+            continue
         kind, separator, object_id = summary.source_id.partition(":")
         if not separator or kind not in _SCOPED_OBJECT_KINDS:
             continue
@@ -407,14 +423,7 @@ class DaoBuiltinReadProvider:
         except AgentServiceError:
             return None
         summary = next((item for item in summaries if item.source_id == source_id), None)
-        if (
-            summary is None
-            or summary.tombstoned
-            or summary.disabled_at is not None
-            or summary.disabled_inherited
-            or summary.read_state not in (ReadState.READY, ReadState.PARTIAL)
-            or summary.locator_payload is None
-        ):
+        if summary is None or _is_withdrawn_source(summary) or summary.locator_payload is None:
             return None
         try:
             locator = decode_source_locator(summary.locator_payload, "$.locator")
@@ -472,7 +481,7 @@ class DaoBuiltinReadProvider:
         code, cutoff = resolved
         try:
             basics = _rows(await self.stock_dao.get_stock_basic_bulk([code]))
-            quotes = _rows(await self.quote_dao.get_daily_quotes(ts_code=code, start_date=None, end_date=cutoff))
+            quotes = _rows(await self.quote_dao.get_latest_daily_quote(code, cutoff))
             indicators = _rows(
                 await self.indicator_dao.get_daily_indicators(ts_code=code, start_date=None, end_date=cutoff, limit=1)
             )
@@ -484,7 +493,7 @@ class DaoBuiltinReadProvider:
             return _unavailable(exc.code.value)
         if not quotes:
             return _unavailable("no_quote_on_or_before_as_of")
-        quote = quotes[-1]
+        quote = quotes[0]
         indicator = indicators[0] if indicators else None
         data_as_of = quote.get("trade_date")
         return _canonical(

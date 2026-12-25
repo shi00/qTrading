@@ -16,9 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from data.persistence.daos.base_dao import DatabaseQueryError, EngineDisposedError
 from data.persistence.daos.quote_dao import (
     QuoteDao,
+    _DAILY_QUOTES_COLUMNS,
     _is_safe_identifier,
     _normalize_trade_date,
 )
+from sqlalchemy.dialects import postgresql
 
 pytestmark = pytest.mark.unit
 
@@ -209,6 +211,64 @@ class TestQuoteDaoGetDailyQuotes:
         # 先 ts_code 升序；同 ts_code 内 trade_date 升序
         assert list(result["ts_code"]) == ["000001.SZ", "000001.SZ", "000002.SZ", "000002.SZ"]
         assert list(result["trade_date"]) == ["20240102", "20240103", "20240102", "20240105"]
+
+
+class TestQuoteDaoGetLatestDailyQuote:
+    """D08-05：按标的最新一行查询（PIT 上界 + ``ORDER BY trade_date DESC LIMIT 1``）。"""
+
+    @pytest.mark.asyncio
+    async def test_orders_desc_limits_one_and_bounds_by_end_date(self):
+        dao = QuoteDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(
+            return_value=pd.DataFrame({"ts_code": ["600519.SH"], "trade_date": ["20260102"], "close": [1500.0]})
+        )
+
+        result = await dao.get_latest_daily_quote("600519.SH", datetime.date(2026, 1, 5))
+
+        assert list(result["trade_date"]) == ["20260102"]
+        compiled = dao._read_db_select.await_args.args[0].compile(dialect=postgresql.dialect())
+        sql = str(compiled)
+        assert "daily_quotes.ts_code =" in sql
+        assert "daily_quotes.trade_date <=" in sql
+        assert "ORDER BY daily_quotes.trade_date DESC" in sql
+        assert "LIMIT" in sql
+        assert datetime.date(2026, 1, 5) in compiled.params.values()
+
+    @pytest.mark.asyncio
+    async def test_normalizes_compact_date_and_keeps_single_row_without_end_date(self):
+        dao = QuoteDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+
+        await dao.get_latest_daily_quote("600519.SH", "20260105")
+        await dao.get_latest_daily_quote("600519.SH")
+
+        bounded = dao._read_db_select.await_args_list[0].args[0].compile(dialect=postgresql.dialect())
+        unbounded = dao._read_db_select.await_args_list[1].args[0].compile(dialect=postgresql.dialect())
+        assert datetime.date(2026, 1, 5) in bounded.params.values()
+        assert "daily_quotes.trade_date <=" not in str(unbounded)
+        # 无 end_date 时仍只取一行，不允许回落到全历史扫表。
+        assert "LIMIT" in str(unbounded)
+
+    @pytest.mark.asyncio
+    async def test_empty_result_keeps_contract_columns(self):
+        dao = QuoteDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+
+        result = await dao.get_latest_daily_quote("600519.SH", "20260105")
+
+        assert result.empty
+        assert list(result.columns) == list(_DAILY_QUOTES_COLUMNS)
+
+    @pytest.mark.asyncio
+    async def test_passes_suppress_errors_switch(self):
+        dao = QuoteDao(MagicMock(spec=AsyncEngine))
+        dao._read_db_select = AsyncMock(return_value=pd.DataFrame())
+
+        await dao.get_latest_daily_quote("600519.SH", "20260105")
+        await dao.get_latest_daily_quote("600519.SH", "20260105", suppress_errors=False)
+
+        assert dao._read_db_select.await_args_list[0].kwargs["suppress_errors"] is True
+        assert dao._read_db_select.await_args_list[1].kwargs["suppress_errors"] is False
 
 
 class TestQuoteDaoGetLatestTradeDate:
