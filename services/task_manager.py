@@ -354,6 +354,15 @@ class TaskManager:
             self._finished_order: OrderedDict[str, datetime.datetime] = OrderedDict()
             self._subscribers: list[Callable[[list[AppTask]], None]] = []
             self._subscriber_error_counts: dict[Callable[[list[AppTask]], None], int] = {}
+            # D09-05: 保护上述订阅者容器（UI 线程订阅/退订、事件循环线程广播可能并发）。
+            # 本锁恒为叶子锁：持锁期间不取 _tasks_lock / _active_keys_lock，也不调用订阅
+            # 回调（回调可能重入 subscribe / unsubscribe / _notify_subscribers）。
+            self._subscribers_lock = threading.RLock()
+            # D09-05: 订阅代际。unsubscribe → subscribe 同一 callback 视为「新订阅」、计数从 0
+            # 起算；广播期间迟到的失败回调须核对代际，否则旧订阅的失败会被记到新订阅上，
+            # 多次后可把重订阅的 callback 误摘除。
+            self._subscriber_epochs: dict[Callable[[list[AppTask]], None], int] = {}
+            self._subscriber_epoch_seq = 0
             self._MAX_SUBSCRIBER_ERRORS: int = 3
             self._background_tasks = set()  # Strong references to prevent GC
 
@@ -371,6 +380,10 @@ class TaskManager:
             self._ownership_lock: Any | None = None
             self._db_ready = False
             self._loop: asyncio.AbstractEventLoop | None = None  # Captured in init_db
+            # D09-05: 捕获 _loop 所属线程身份，供 update_progress 判定是否需要
+            # call_soon_threadsafe 封送（call_later 与订阅回调只能在 loop 线程执行）。
+            # None = 尚未 init_db（单测直接注入 _loop 的路径按 loop 线程处理）。
+            self._loop_thread_id: int | None = None
             self._persist_pending_count = 0
             self._persist_counter_lock = threading.Lock()
             # LIFE-02: 持久化单调序号。每次生成快照时经 _persist_counter_lock 分配并自增，
@@ -513,26 +526,37 @@ class TaskManager:
         return get_loop_local("task_manager_semaphore", _factory)
 
     def subscribe(self, callback: Callable[[list[AppTask]], None]):
-        """Register a UI callback to be notified when any task updates."""
-        if callback not in self._subscribers:
+        """Register a UI callback to be notified when any task updates.
+
+        D09-05: 登记（含「是否已订阅」判定）在 _subscribers_lock 内原子完成；初始推送
+        放到锁外执行，因为回调可能重入 subscribe / unsubscribe / _notify_subscribers。
+        """
+        with self._subscribers_lock:
+            if callback in self._subscribers:
+                return
             self._subscribers.append(callback)
             self._subscriber_error_counts[callback] = 0
-            # Instantly push current state
-            try:
-                callback(self.get_all_tasks())
-            except Exception as e:
-                log_classified(
-                    logger,
-                    e,
-                    "general",
-                    "[TaskManager] Error in subscriber initial push (%s): %s",
-                    exc_info=True,
-                )
+            self._subscriber_epoch_seq += 1
+            self._subscriber_epochs[callback] = self._subscriber_epoch_seq
+        # Instantly push current state (锁外：不得持锁调用订阅回调)
+        try:
+            callback(self.get_all_tasks())
+        except Exception as e:
+            log_classified(
+                logger,
+                e,
+                "general",
+                "[TaskManager] Error in subscriber initial push (%s): %s",
+                exc_info=True,
+            )
 
     def unsubscribe(self, callback: Callable[[list[AppTask]], None]):
-        if callback in self._subscribers:
-            self._subscribers.remove(callback)
-        self._subscriber_error_counts.pop(callback, None)
+        """D09-05: 摘除订阅并与错误计数 / 代际同锁更新（判定与 list.remove 必须原子）。"""
+        with self._subscribers_lock:
+            with contextlib.suppress(ValueError):
+                self._subscribers.remove(callback)
+            self._subscriber_error_counts.pop(callback, None)
+            self._subscriber_epochs.pop(callback, None)
 
     def reload_config(self):
         """CON-05: 优雅热更新并发配置。
@@ -571,30 +595,67 @@ class TaskManager:
             logger.info("[TaskManager] Deferred concurrency reload applied after all active tasks finished")
 
     def _notify_subscribers(self):
-        """Broadcast current tasks snapshot to all listeners. Safe to call from UI tread if using page.run_task."""
+        """Broadcast current tasks snapshot to all listeners. Safe to call from UI tread if using page.run_task.
+
+        D09-05: 先取任务快照（内部的 _tasks_lock 只在该调用内持有即释放，调用方严禁持
+        _tasks_lock 进入本方法），再在 _subscribers_lock 内取订阅者快照，最后在锁外逐个
+        回调——回调不得在持锁状态下执行，否则回调内 unsubscribe / subscribe 会与广播互锁。
+        """
         tasks_snapshot = self.get_all_tasks()
-        for cb in self._subscribers[:]:
+        with self._subscribers_lock:
+            subscribers = [(cb, self._subscriber_epochs.get(cb)) for cb in self._subscribers]
+        for cb, epoch in subscribers:
             try:
                 cb(tasks_snapshot)
+            except Exception as e:
+                self._record_subscriber_error(cb, epoch, e)
+                continue
+            with self._subscribers_lock:
+                # 写回前复检成员：回调执行期间可能已被 unsubscribe，不得为其重建计数
                 if cb in self._subscriber_error_counts:
                     self._subscriber_error_counts[cb] = 0
-            except Exception as e:
-                consecutive_errors = self._subscriber_error_counts.get(cb, 0) + 1
-                self._subscriber_error_counts[cb] = consecutive_errors
-                log_classified(
-                    logger,
-                    e,
-                    "general",
-                    "[TaskManager] Subscriber callback failed (%s): %s (consecutive=%s, max=%s)",
-                    consecutive_errors,
-                    self._MAX_SUBSCRIBER_ERRORS,
-                    exc_info=True,
-                )
-                if consecutive_errors >= self._MAX_SUBSCRIBER_ERRORS:
-                    with contextlib.suppress(ValueError):
-                        self._subscribers.remove(cb)
-                    self._subscriber_error_counts.pop(cb, None)
-                    logger.warning("[TaskManager] Subscriber disabled after consecutive callback failures")
+
+    def _record_subscriber_error(
+        self,
+        callback: Callable[[list[AppTask]], None],
+        epoch: int | None,
+        error: Exception,
+    ) -> None:
+        """D09-05: 累计订阅回调的连续失败次数，达上限即摘除该订阅。
+
+        写回前在 _subscribers_lock 内复检「仍是当前订阅者 + 同一订阅代际」：广播期间发生的
+        unsubscribe（或退订后重订阅）使旧订阅的迟到失败失去意义，既不得为其重建计数条目，
+        也不得把旧订阅的失败记到新订阅上而误摘除。日志在锁外输出，避免持锁执行 logging。
+        """
+        removed = False
+        with self._subscribers_lock:
+            if callback not in self._subscribers:
+                # 广播期间已被 unsubscribe：不得为其重建计数条目
+                return
+            current_epoch = self._subscriber_epochs.get(callback)
+            if epoch is not None and current_epoch is not None and current_epoch != epoch:
+                # 退订后重订阅：旧订阅的迟到失败不计入新订阅，避免误摘除
+                return
+            consecutive_errors = self._subscriber_error_counts.get(callback, 0) + 1
+            if consecutive_errors >= self._MAX_SUBSCRIBER_ERRORS:
+                with contextlib.suppress(ValueError):
+                    self._subscribers.remove(callback)
+                self._subscriber_error_counts.pop(callback, None)
+                self._subscriber_epochs.pop(callback, None)
+                removed = True
+            else:
+                self._subscriber_error_counts[callback] = consecutive_errors
+        log_classified(
+            logger,
+            error,
+            "general",
+            "[TaskManager] Subscriber callback failed (%s): %s (consecutive=%s, max=%s)",
+            consecutive_errors,
+            self._MAX_SUBSCRIBER_ERRORS,
+            exc_info=True,
+        )
+        if removed:
+            logger.warning("[TaskManager] Subscriber disabled after consecutive callback failures")
 
     def get_all_tasks(self) -> list[AppTask]:
         """Return a snapshot of all tracked tasks + loaded history, ordered by creation."""
@@ -798,20 +859,31 @@ class TaskManager:
 
         Task 3.1: ``description`` 接受 ``Message | str``, 调用方 (VM) 传 Message
         (i18n key + params), TaskManager 不调 ``I18n.get()``.
+
+        D09-05: 「状态校验 + 写入 progress/description」在同一 ``_tasks_lock`` 临界区内完成
+        ——工作线程（如 CPU 池中的同步策略回调）与事件循环线程可能并发上报，锁外写入会让
+        已终态任务被回退进度。推送调度在锁外进行（严禁持 ``_tasks_lock`` 调
+        ``_notify_subscribers``），且工作线程经 ``_schedule_flush`` 封送回事件循环线程。
         """
+        accepted = False
+        cancelled = False
         with self._tasks_lock:
             task = self._tasks.get(task_id)
-        if not task or task.status != TaskStatus.RUNNING:
-            if task and task.status == TaskStatus.CANCELLED:
+            if task is not None and task.status == TaskStatus.RUNNING:
+                task.progress = max(0.0, min(1.0, progress))
+                if description is not None:
+                    task.description = description
+                accepted = True
+            else:
+                cancelled = task is not None and task.status == TaskStatus.CANCELLED
+        if not accepted:
+            if cancelled:
                 logger.debug(
                     "[TaskManager] update_progress ignored for cancelled task %s. "
                     "Worker should check is_cancelled() or update_progress return value.",
                     task_id[:8],
                 )
             return False
-        task.progress = max(0.0, min(1.0, progress))
-        if description is not None:
-            task.description = description
 
         # D6-4: dirty flag + single deferred flush. Every accepted update is
         # guaranteed to be pushed eventually (at most _NOTIFY_THROTTLE_S later),
@@ -819,17 +891,54 @@ class TaskManager:
         # task can no longer be starved by a high-frequency one hogging a shared
         # throttle window. progress >= 1.0 still flushes immediately (completion
         # must not be delayed).
-        self._dirty = True
-        self._ensure_flush_scheduled()
-        if progress >= 1.0:
-            self._flush_now()
+        self._schedule_flush(immediate=progress >= 1.0)
         return True
+
+    def _schedule_flush(self, *, immediate: bool) -> None:
+        """D09-05: 从任意线程安全地请求一次推送。
+
+        定时器（``call_later``）与订阅回调只能在事件循环线程执行；工作线程直接操作既不
+        线程安全，也会跨线程改 ``_dirty`` / ``_flush_handle``。因此非 loop 线程一律经
+        ``call_soon_threadsafe`` 封送。同一线程的多次封送按投递顺序执行，且 ``_dirty``
+        在封送回调内无条件置位，最后一次更新不会丢失；定时器去重保证不会重复刷新。
+        """
+        loop = self._loop
+        if loop is None or not loop.is_running():
+            # 无运行 loop（测试 / 停机后）：无 loop 可封送。保留既有语义——progress>=1.0
+            # 立即推送、否则仅记录脏标记（此后不会再安排定时刷新）。
+            if immediate:
+                self._flush_now()
+            else:
+                self._dirty = True
+            return
+        if self._loop_thread_id is None or threading.get_ident() == self._loop_thread_id:
+            # 已在 loop 线程（或未捕获线程身份的测试路径）：直接落定
+            self._mark_dirty_and_schedule(immediate)
+            return
+        try:
+            loop.call_soon_threadsafe(self._mark_dirty_and_schedule, immediate)
+        except RuntimeError as e:
+            # is_running() 与投递之间 loop 被关闭（与 submit_task 已覆盖的窗口同型）：
+            # 无 loop 可推送，仅保留脏标记，不向调用方抛错（update_progress 契约不变）。
+            self._dirty = True
+            logger.debug(
+                "[TaskManager] Flush scheduling skipped: event loop closed (%s)",
+                DataSanitizer.sanitize_error(e),
+            )
+
+    def _mark_dirty_and_schedule(self, immediate: bool) -> None:
+        """在事件循环线程内落定脏标记，并安排（或立即执行）一次推送。"""
+        self._dirty = True
+        if immediate:
+            self._flush_now()
+        else:
+            self._ensure_flush_scheduled()
 
     def _ensure_flush_scheduled(self):
         """Ensure one pending flush is scheduled; never stack duplicates.
 
-        Runs on the event-loop thread (update_progress is called from task
-        coroutines), so ``call_later`` is loop-bound safe. No-op when a flush is
+        Must run on the event-loop thread (``call_later`` is loop-thread only);
+        ``_schedule_flush`` performs the thread hand-off. No-op when a flush is
         already pending or when no running loop exists (e.g. tests / shutdown).
         """
         if self._flush_handle is not None or not (self._loop and self._loop.is_running()):
@@ -1173,17 +1282,23 @@ class TaskManager:
                 # If we made it here without CancelledError, it's a success.
                 # T1 fix: 守卫已被 _cancel_task_impl / cancel_all_running_async 设为 CANCELLED 的状态，
                 # 避免 coro 返回后被覆盖为 COMPLETED（与下面 CancelledError 分支的守卫对称）。
-                if task.status != TaskStatus.CANCELLED:
-                    task.status = TaskStatus.COMPLETED
-                    task.progress = 1.0
-                    # Task 3.1: 若 result 是 Message, 直接作为 description (View 渲染时翻译);
-                    # 否则按旧路径 str() 转换 (向后兼容 str/None result).
-                    if isinstance(task.result, Message):
-                        task.description = task.result
-                    elif task.result:
-                        task.description = str(task.result)
-                    else:
-                        task.description = Message("task_status_completed")
+                # D09-05: 终态与 progress=1.0 的定稿在 _tasks_lock 内完成，与工作线程
+                # update_progress 的写入互斥——否则持锁读到 RUNNING 的工作线程可能在
+                # COMPLETED 之后把进度回退到 <1.0（已完成任务显示未满进度并被持久化）。
+                with self._tasks_lock:
+                    completed = task.status != TaskStatus.CANCELLED
+                    if completed:
+                        task.status = TaskStatus.COMPLETED
+                        task.progress = 1.0
+                        # Task 3.1: 若 result 是 Message, 直接作为 description (View 渲染时翻译);
+                        # 否则按旧路径 str() 转换 (向后兼容 str/None result).
+                        if isinstance(task.result, Message):
+                            task.description = task.result
+                        elif task.result:
+                            task.description = str(task.result)
+                        else:
+                            task.description = Message("task_status_completed")
+                if completed:
                     logger.info("[TaskManager] Completed: [%s]", task.id)
                 else:
                     logger.info("[TaskManager] Skipping COMPLETED: [%s] already CANCELLED", task.id)
@@ -1313,6 +1428,8 @@ class TaskManager:
 
         # Capture the running loop so thread-pool callers can schedule back
         self._loop = asyncio.get_running_loop()
+        # D09-05: 同时捕获 loop 所属线程，供 update_progress 判定是否需要封送
+        self._loop_thread_id = threading.get_ident()
 
         # D05-N02：stale 回填只在「本进程是业务库唯一存活执行者」时成立。第二个进程
         # 连到同一已就绪外置库时，首进程仍在跑的任务行仍是活的；无 owner 条件的回填
