@@ -47,6 +47,7 @@ from services.agent_service.mcp_budget import (
 from services.agent_service.mcp_fastmcp import (
     MCPSessionDiagnostics,
     _ApprovedHTTPTarget,
+    _BudgetedInboundStream,
     _guarded_http_client,
 )
 
@@ -320,6 +321,129 @@ class TestSseStructureDepth:
                 await client.get(_URL)
 
         assert exc.value.family == "structure_depth"
+
+
+class TestSseIncrementalScan:
+    """D08-06：``data:`` 载荷必须在本块交付下游之前逐段计入结构深度。
+
+    修复前 ``_scan_event_stream`` 只在见到行终止符时才扫描：跨多块的超深单行
+    ``data:`` 在被 ``yield`` 给 SDK 之前完全未判定，EOF 无尾随换行时更是整段跳过。
+    下列用例断言超限在本块交付之前即抛出，且拒绝仍以 ``MCPBudgetExceeded`` 类型抵达。
+    """
+
+    async def test_deep_data_payload_spanning_chunks_is_refused_before_delivery(self) -> None:
+        """跨块的单行超深 ``data:``：第二块从未被拉取（首块即拒）。"""
+
+        body = _ChunkedBody([b"data: " + b"[" * 24, b"]" * 24 + b"\n\n"])
+        client, _diagnostics = _client(
+            body, guard=_guard(receive_bytes=100_000, structure_depth=8), headers=_SSE_HEADERS
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+        assert len(body.pulled) == 1
+        # 拒绝类型是预算错误（不是 JSONDecodeError/ValidationError）：未走完整解析。
+        assert not isinstance(exc.value, ValueError)
+
+    async def test_first_deep_chunk_raises_before_any_yield(self) -> None:
+        """超限块在 ``yield`` 之前即抛：下游一个字节都拿不到。"""
+
+        stream = _BudgetedInboundStream(
+            _ChunkedBody([b"data: " + b"[" * 24, b"]" * 24 + b"\n\n"]),
+            guard=_guard(receive_bytes=100_000, structure_depth=8),
+            sse=True,
+        )
+        delivered: list[bytes] = []
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async for chunk in stream:
+                delivered.append(chunk)
+
+        assert exc.value.family == "structure_depth"
+        assert delivered == []
+
+    async def test_unterminated_payload_without_trailing_newline_is_refused(self) -> None:
+        """EOF 无尾随换行：超深载荷同样在交付前拒绝（不再整行缓冲到流结束才判）。"""
+
+        body = _ChunkedBody([b'data: {"a":{"b":{"c":{"d":1}}}}'])
+        client, _diagnostics = _client(
+            body, guard=_guard(receive_bytes=100_000, structure_depth=3), headers=_SSE_HEADERS
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+        assert len(body.pulled) == 1
+
+    async def test_shallow_unterminated_payload_at_eof_is_delivered(self) -> None:
+        """无尾随换行的浅层载荷不得误报：字节原样交付。"""
+
+        payload = b'data: {"a":1}'
+        body = _ChunkedBody([payload])
+        client, _diagnostics = _client(body, guard=_guard(receive_bytes=1000, structure_depth=4), headers=_SSE_HEADERS)
+
+        async with client:
+            response = await client.get(_URL)
+            assert await response.aread() == payload
+
+    async def test_field_name_split_across_chunks_is_scanned_as_data(self) -> None:
+        """``data:`` 自身跨块拆分：行首缓冲期内的载荷不得漏扫。"""
+
+        body = _ChunkedBody([b"da", b'ta: {"a":{"b":1}}', b"\n\n"])
+        client, _diagnostics = _client(body, guard=_guard(receive_bytes=1000, structure_depth=1), headers=_SSE_HEADERS)
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+        assert len(body.pulled) == 2
+
+    async def test_crlf_split_across_chunks_keeps_event_depth_accumulating(self) -> None:
+        """块尾 ``\\r`` + 下一块 ``\\n`` 属同一终止符：不得多算空行而复位累计深度。"""
+
+        body = _ChunkedBody([b'data: {"a":{"b":\r', b'\ndata: {"c":{"d":1}}\n\n'])
+        client, _diagnostics = _client(body, guard=_guard(receive_bytes=1000, structure_depth=3), headers=_SSE_HEADERS)
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+        assert len(body.pulled) == 2
+
+    async def test_crlf_split_after_non_data_line_does_not_reset_event_depth(self) -> None:
+        """非 ``data`` 行的块尾 ``\\r`` 与下一块 ``\\n`` 同属一个终止符：不得误当空行复位。
+
+        误复位会让攻击者在同一事件内用 ``id: x\\r``（CR/LF 跨块）清空已累计深度，
+        从而把超深载荷切成多段绕过 ``structure_depth``。
+        """
+
+        body = _ChunkedBody([b'data: {"a":{"b":', b"\r", b"\nid: x\r", b'\ndata: {"c":1}\n\n'])
+        client, _diagnostics = _client(body, guard=_guard(receive_bytes=1000, structure_depth=2), headers=_SSE_HEADERS)
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+        assert len(body.pulled) == 4
+
+    async def test_odd_short_lines_and_chunked_events_are_delivered_without_false_positive(self) -> None:
+        """短注释行、无冒号的 ``data`` 行与多事件分块：不误报且字节原样交付。"""
+
+        frames = [b":\n", b"event: message\n", b"data\n", b'data: {"a":1}\n', b"\n", b'data: {"b":', b"2}\n\n"]
+        body = _ChunkedBody(list(frames))
+        client, _diagnostics = _client(body, guard=_guard(receive_bytes=1000, structure_depth=4), headers=_SSE_HEADERS)
+
+        async with client:
+            response = await client.get(_URL)
+            assert await response.aread() == b"".join(frames)
 
 
 def _identity() -> MCPServiceIdentity:
