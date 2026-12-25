@@ -446,6 +446,83 @@ class TestSseIncrementalScan:
             assert await response.aread() == b"".join(frames)
 
 
+class TestInboundCharsetGate:
+    """D08-06 复核新发现：声明字符集不是 UTF-8 时字节级结构门禁与 SDK 解码漂移。
+
+    SDK（``httpx2.EventSource`` / ``Response.json``）按响应 ``charset`` **解码后**再
+    切行与解析，而预解析门禁扫的是**原始字节**：``charset=utf-16`` 下 ``data:`` 前缀
+    在字节层根本无法匹配（NUL 交错），超深载荷因此完全不经过 ``structure_depth``
+    （等价于同族已显式拒绝的压缩响应：无法前置核验即不放行）。
+    """
+
+    async def test_utf16_event_stream_is_refused_before_any_byte_is_pulled(self) -> None:
+        """``charset=utf-16`` 的 SSE：拒绝且零拉取（不按「预算有值」放行）。"""
+
+        body = _ChunkedBody([("data: " + "[" * 24 + "\n\n").encode("utf-16")])
+        client, diagnostics = _client(
+            body,
+            guard=_guard(receive_bytes=100_000, structure_depth=8),
+            headers={"content-type": "text/event-stream; charset=utf-16"},
+        )
+
+        with pytest.raises(AgentServiceError) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.code is AgentErrorCode.CAPABILITY_UNVERIFIED
+        assert body.pulled == []
+        assert diagnostics.protocol_errors == ["inbound_charset_unverifiable"]
+
+    async def test_utf16_json_body_is_refused_before_any_byte_is_pulled(self) -> None:
+        """``charset=UTF-16`` 的 JSON 体同样无法字节级核验（大小写不敏感）。"""
+
+        body = _ChunkedBody(['{"a":{"b":1}}'.encode("utf-16")])
+        client, _diagnostics = _client(
+            body,
+            guard=_guard(receive_bytes=100_000, structure_depth=8),
+            headers={"content-type": "application/json; charset=UTF-16"},
+        )
+
+        with pytest.raises(AgentServiceError) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.code is AgentErrorCode.CAPABILITY_UNVERIFIED
+        assert body.pulled == []
+
+    async def test_utf8_charset_parameter_keeps_sse_depth_scanning_active(self) -> None:
+        """显式声明 ``charset="UTF-8"``（带引号）不影响判定，超深载荷照常卡住。"""
+
+        body = _ChunkedBody([b"data: " + b"[" * 24, b"]" * 24 + b"\n\n"])
+        client, _diagnostics = _client(
+            body,
+            guard=_guard(receive_bytes=100_000, structure_depth=8),
+            headers={"content-type": 'text/event-stream; charset="UTF-8"'},
+        )
+
+        with pytest.raises(MCPBudgetExceeded) as exc:
+            async with client:
+                await client.get(_URL)
+
+        assert exc.value.family == "structure_depth"
+        assert len(body.pulled) == 1
+
+    async def test_ascii_charset_is_accepted_and_bytes_are_delivered(self) -> None:
+        """ASCII 是 UTF-8 子集：字节级判定仍精确，浅层载荷原样交付。"""
+
+        payload = b'data: {"a":1}\n\n'
+        body = _ChunkedBody([payload])
+        client, _diagnostics = _client(
+            body,
+            guard=_guard(receive_bytes=1000, structure_depth=4),
+            headers={"content-type": "text/event-stream; charset=us-ascii"},
+        )
+
+        async with client:
+            response = await client.get(_URL)
+            assert await response.aread() == payload
+
+
 def _identity() -> MCPServiceIdentity:
     return MCPServiceIdentity(service_id="svc-local-fs", config_version=1)
 
