@@ -35,6 +35,7 @@ from services.agent_service.builtin_read_tools import (
     DaoBuiltinReadProvider,
     _parse_as_of,
     _safe_scalar,
+    _scoped_ts_codes,
     _ts_code,
     build_builtin_read_tools,
 )
@@ -132,8 +133,8 @@ class _FakeQuoteDao:
         )
         self.calls: list[dict[str, Any]] = []
 
-    async def get_daily_quotes(self, **kwargs: Any) -> pd.DataFrame:
-        self.calls.append(kwargs)
+    async def get_latest_daily_quote(self, ts_code: str, end_date: Any = None) -> pd.DataFrame:
+        self.calls.append({"ts_code": ts_code, "end_date": end_date})
         return pd.DataFrame(self.rows)
 
 
@@ -435,7 +436,7 @@ class _RaisingReader:
     def __init__(self, exc: BaseException) -> None:
         self.exc = exc
 
-    async def get_daily_quotes(self, **kwargs: Any) -> Any:
+    async def get_latest_daily_quote(self, ts_code: str, end_date: Any = None) -> Any:
         raise self.exc
 
     async def get_daily_indicators(self, **kwargs: Any) -> Any:
@@ -755,3 +756,81 @@ async def test_scoped_news_denies_before_reader_and_reports_empty_and_truncation
     )
     assert len(long_news["items"][0]["content"]) == 500
     assert long_news["items"][0]["content_truncated"] is True
+
+
+# --- D08-05：已撤用 / 墓碑化标的必须移出按标读取范围（来源撤用绕过） ---
+
+#: 撤用、墓碑与不可读状态的标的来源形态（都不构成本执行可读取的标的）。
+_WITHDRAWN_SUMMARIES: tuple[SourceReadSummary, ...] = (
+    _summary(tombstoned=True),
+    _summary(disabled_at="2026-01-02T00:00:00Z"),
+    _summary(disabled_inherited=True),
+    _summary(read_state=ReadState.DISABLED),
+    _summary(read_state=ReadState.UNREAD),
+)
+
+
+def test_scoped_ts_codes_keeps_only_readable_non_withdrawn_sources() -> None:
+    summaries = (
+        _summary(),
+        _summary("stock:000001.SZ", read_state=ReadState.PARTIAL),
+        _summary("stock:000002.SZ", tombstoned=True),
+        _summary("stock:000004.SZ", disabled_at="2026-01-02T00:00:00Z"),
+        _summary("stock:000005.SZ", disabled_inherited=True),
+        _summary("stock:000006.SZ", read_state=ReadState.DISABLED),
+        _summary("stock:000007.SZ", read_state=ReadState.UNREAD),
+        _summary("attachment:1"),
+    )
+
+    assert _scoped_ts_codes(summaries) == frozenset({"600519.SH", "000001.SZ"})
+
+
+@pytest.mark.parametrize("summary", _WITHDRAWN_SUMMARIES)
+@pytest.mark.parametrize("tool_name", EXECUTE_ONLY_TOOL_NAMES)
+async def test_scoped_tool_denies_withdrawn_stock_before_reading(summary: SourceReadSummary, tool_name: str) -> None:
+    """撤用/墓碑/非可读标的不得留在 scope 内，拒绝发生在任何行情、财务、新闻读取之前。"""
+    provider, _ = _provider((summary,))
+    quote_dao, financial_dao, news_dao = provider.quote_dao, provider.financial_dao, provider.news_dao
+    assert isinstance(quote_dao, _FakeQuoteDao)
+    assert isinstance(financial_dao, _FakeFinancialDao)
+    assert isinstance(news_dao, _FakeNewsDao)
+    scope = BuiltinReadScope("u1", "exec-1")
+    calls = {
+        "read_scoped_stock_overview": provider.read_scoped_stock_overview,
+        "read_scoped_financials": provider.read_scoped_financials,
+        "read_scoped_news": provider.read_scoped_news,
+    }
+
+    result = _payload(await calls[tool_name](scope, ts_code="600519.SH", as_of="2026-01-05"))
+
+    assert result == {"state": "denied", "reason": "stock_scope_empty"}
+    assert (quote_dao.calls, financial_dao.calls, news_dao.calls) == ([], [], [])
+
+
+async def test_scoped_scope_drops_withdrawn_stock_but_keeps_readable_neighbour() -> None:
+    """过滤只剔除撤用标的，同一执行内其余可读标的仍在范围内。"""
+    provider, _ = _provider((_summary(tombstoned=True), _summary("stock:000001.SZ")))
+    scope = BuiltinReadScope("u1", "exec-1")
+
+    withdrawn = _payload(await provider.read_scoped_stock_overview(scope, ts_code="600519.SH", as_of="2026-01-05"))
+    readable = _payload(await provider.read_scoped_financials(scope, ts_code="000001.SZ", as_of="2026-01-05"))
+
+    assert withdrawn == {"state": "denied", "reason": "ts_code_not_in_scope"}
+    assert readable["state"] == "ok"
+
+
+async def test_scoped_overview_queries_bounded_latest_quote_only() -> None:
+    """D08-05：只取 ``trade_date <= as_of`` 的最新一行，不再全历史查询后取末行。"""
+    provider, _ = _provider()
+    quote_dao = provider.quote_dao
+    assert isinstance(quote_dao, _FakeQuoteDao)
+
+    result = _payload(
+        await provider.read_scoped_stock_overview(
+            BuiltinReadScope("u1", "exec-1"), ts_code="600519.SH", as_of="2026-01-05"
+        )
+    )
+
+    assert result["state"] == "ok"
+    # 唯一一次行情查询：携带 PIT 上界，且不含 start_date（没有全历史扫描面）。
+    assert quote_dao.calls == [{"ts_code": "600519.SH", "end_date": date(2026, 1, 5)}]

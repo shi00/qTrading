@@ -537,6 +537,33 @@ class QuoteDao(BaseDao):
         df = await self._read_db(sql, params, suppress_errors=suppress_errors)
         return attach_daily_quotes_column_units(df)
 
+    async def get_latest_daily_quote(
+        self,
+        ts_code: str,
+        end_date: datetime.date | str | None = None,
+        suppress_errors: bool = True,
+    ) -> pd.DataFrame:
+        """取该标的 ``trade_date <= end_date`` 的最新一行日线（D08-05）。
+
+        以 ``ORDER BY trade_date DESC LIMIT 1`` 在 DB 侧截断，替代「查全历史再取末行」
+        （原 ``get_daily_quotes(start_date=None, end_date=cutoff)`` 会物化数千行只为取
+        最后一行）。``end_date=None`` 时仍只取一行，不回落为全历史扫描。
+
+        R24：时点上界完全由调用方的 ``end_date`` 决定，本方法不使用任何「当前快照」；
+        传 ``None`` 即不设上界（取库内最新一行），PIT 场景必须显式传入被决策日。
+        无行情时返回带固定列的空表（R21：缺失不伪造成具体数值）。
+        """
+        stmt = sa.select(DailyQuotes).where(DailyQuotes.ts_code == ts_code)
+        if end_date is not None:
+            stmt = stmt.where(DailyQuotes.trade_date <= self._to_db_date(end_date))
+        stmt = stmt.order_by(DailyQuotes.trade_date.desc()).limit(1)
+        df = await self._read_db_select(stmt, suppress_errors=suppress_errors)
+        if df is None or df.empty:
+            return typing.cast(
+                pd.DataFrame, attach_daily_quotes_column_units(pd.DataFrame(columns=list(_DAILY_QUOTES_COLUMNS)))
+            )
+        return typing.cast(pd.DataFrame, attach_daily_quotes_column_units(df))
+
     async def get_latest_quotes_bulk(self, ts_codes: list[str]) -> pd.DataFrame:
         """批量取多只股票各自最新交易日的行情（DISTINCT ON，规避 N+1，UX-09 MAJOR-04）。
 
