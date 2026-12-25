@@ -21,6 +21,7 @@ from core.agent_types import (
     ConnectionAuthorizationRef,
     DataConsentBinding,
     DataConsentCommand,
+    DataConsentConnectionAuthorization,
     DataConsentSourceItem,
     DataConsentState,
     PlanNodeSpec,
@@ -238,6 +239,77 @@ def _binding(
         source_selections=selections,
         source_scope_digest=data_consent_source_scope_digest(selections),
     )
+
+
+def _advisor_authorization(**overrides: Any) -> DataConsentConnectionAuthorization:
+    """会诊连接批准条目（默认与 ``_snapshot(advisor=True)`` 的冻结事实逐项一致）。"""
+
+    fields: dict[str, Any] = {
+        "connection_id": "conn-advisor",
+        "connection_revision": 2,
+        "security_revision": 4,
+        "credential_version": "adv-v1",
+        "target_fingerprint": "fp-advisor",
+        "purpose": "agent_research",
+        "scope_version": 1,
+        "role": DATA_CONSENT_ROLE_ADVISOR,
+    }
+    fields.update(overrides)
+    return DataConsentConnectionAuthorization(**fields)
+
+
+def _advisor_binding(**overrides: Any) -> DataConsentBinding:
+    """带会诊条目的 v2 许可（``schema_version=2``）。"""
+
+    fields: dict[str, Any] = {
+        "schema_version": 2,
+        "connection_authorizations": (_advisor_authorization(),),
+    }
+    fields.update(overrides)
+    return dataclasses.replace(_binding(state=DataConsentState.APPROVED), **fields)
+
+
+def _consent_payload(binding: DataConsentBinding) -> dict[str, Any]:
+    return {
+        "user_scope": binding.user_scope,
+        "operation_id": "op",
+        "consent_id": binding.consent_id,
+        "expected_consent_revision": binding.consent_revision,
+        "connection_id": binding.connection_authorization_ref.connection_id,
+        "connection_revision": binding.connection_revision,
+        "security_revision": binding.security_revision,
+        "credential_version": binding.credential_version,
+        "purpose": binding.purpose,
+        "target_fingerprint": binding.target_fingerprint,
+        "scope_version": binding.scope_version,
+        "source_selections": binding.source_selections,
+        "source_scope_digest": binding.source_scope_digest,
+        "owner_epoch": 3,
+        "run_epoch": 2,
+    }
+
+
+def _advisor_consent_payload(binding: DataConsentBinding) -> dict[str, Any]:
+    """装配侧多连接上下文（与 ``resolve_leaf_data_consent`` 产出的 ``connection_consents`` 同形）。"""
+
+    payload = _consent_payload(binding)
+    consents = tuple(
+        {
+            "role": authorization.role,
+            "consent": {
+                **payload,
+                "connection_id": authorization.connection_id,
+                "connection_revision": authorization.connection_revision,
+                "security_revision": authorization.security_revision,
+                "credential_version": authorization.credential_version,
+                "target_fingerprint": authorization.target_fingerprint,
+                "purpose": authorization.purpose,
+                "scope_version": authorization.scope_version,
+            },
+        }
+        for authorization in binding.connection_authorizations
+    )
+    return {**payload, "connection_consents": consents}
 
 
 class _Dao:
@@ -477,6 +549,49 @@ class TestEnsurePendingDataConsent:
         assert binding is winner
         assert dao.saved == []
 
+    async def test_conflict_with_expired_winner_propagates(self) -> None:
+        """并发胜者已过期：不得返回不可操作绑定（否则叶等待一个不可能获批的决定）。"""
+
+        stale = _binding(expires_at=_wire(_NOW - timedelta(seconds=1)))
+        dao = _Dao(conflict=True, winner=_authority(stale))
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await ensure_pending_data_consent(
+                _context(), snapshot=_snapshot(), dao=dao, scenario_id=_SCENARIO, connection_facts=_facts, now=_NOW
+            )
+        assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
+
+    async def test_conflict_with_revoked_winner_propagates(self) -> None:
+        revoked = _binding(state=DataConsentState.REVOKED, expires_at=_wire(_NOW + timedelta(minutes=4)))
+        dao = _Dao(conflict=True, winner=_authority(revoked))
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await ensure_pending_data_consent(
+                _context(), snapshot=_snapshot(), dao=dao, scenario_id=_SCENARIO, connection_facts=_facts, now=_NOW
+            )
+        assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
+
+    async def test_conflict_with_advisor_drift_winner_propagates(self) -> None:
+        """胜者会诊条目的连接版本漂移：同样重抛原冲突异常。"""
+
+        drifted = _advisor_binding(
+            state=DataConsentState.PENDING,
+            expires_at=_wire(_NOW + timedelta(minutes=4)),
+            connection_authorizations=(_advisor_authorization(connection_revision=3),),
+        )
+        dao = _Dao(conflict=True, winner=_authority(drifted))
+
+        with pytest.raises(AgentServiceError) as excinfo:
+            await ensure_pending_data_consent(
+                _context(),
+                snapshot=_snapshot(advisor=True),
+                dao=dao,
+                scenario_id=_SCENARIO,
+                connection_facts=_facts,
+                now=_NOW,
+            )
+        assert excinfo.value.code is AgentErrorCode.INPUT_CONFLICT
+
     async def test_conflict_without_winner_propagates(self) -> None:
         dao = _Dao(conflict=True, winner=None)
         with pytest.raises(AgentServiceError) as excinfo:
@@ -677,23 +792,7 @@ def _candidate() -> dict[str, Any]:
 
 class TestConsentCoversDispatch:
     def _payload(self, binding: DataConsentBinding) -> dict[str, Any]:
-        return {
-            "user_scope": binding.user_scope,
-            "operation_id": "op",
-            "consent_id": binding.consent_id,
-            "expected_consent_revision": binding.consent_revision,
-            "connection_id": binding.connection_authorization_ref.connection_id,
-            "connection_revision": binding.connection_revision,
-            "security_revision": binding.security_revision,
-            "credential_version": binding.credential_version,
-            "purpose": binding.purpose,
-            "target_fingerprint": binding.target_fingerprint,
-            "scope_version": binding.scope_version,
-            "source_selections": binding.source_selections,
-            "source_scope_digest": binding.source_scope_digest,
-            "owner_epoch": 3,
-            "run_epoch": 2,
-        }
+        return _consent_payload(binding)
 
     def test_matching_consent_covers_current_dispatch(self) -> None:
         binding = _binding(state=DataConsentState.APPROVED)
@@ -901,6 +1000,108 @@ class TestConsentCoversDispatch:
                 self._payload(binding), snapshot=_snapshot(), source_refs=(ref,), scenario_id=_SCENARIO
             )
             is True
+        )
+
+
+class TestAdvisorConnectionCoversDispatch:
+    """会诊连接六项事实（含证据缺失）逐项核对：任一漂移即视为无许可（fail-closed）。"""
+
+    def test_matching_advisor_authorization_covers_dispatch(self) -> None:
+        binding = _advisor_binding()
+
+        assert (
+            consent_covers_dispatch(binding, snapshot=_snapshot(advisor=True), source_refs=(), scenario_id=_SCENARIO)
+            is True
+        )
+        assert (
+            consent_payload_covers_dispatch(
+                _advisor_consent_payload(binding),
+                snapshot=_snapshot(advisor=True),
+                source_refs=(),
+                scenario_id=_SCENARIO,
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize(
+        ("field", "drifted"),
+        [
+            ("connection_id", "conn-other"),
+            ("purpose", "other_purpose"),
+            ("scope_version", 2),
+            ("target_fingerprint", "fp-other"),
+            ("connection_revision", 3),
+            ("credential_version", "adv-v2"),
+        ],
+    )
+    def test_advisor_field_drift_is_not_covered(self, field: str, drifted: Any) -> None:
+        binding = _advisor_binding(connection_authorizations=(_advisor_authorization(**{field: drifted}),))
+
+        assert (
+            consent_covers_dispatch(binding, snapshot=_snapshot(advisor=True), source_refs=(), scenario_id=_SCENARIO)
+            is False
+        )
+
+        payload = _advisor_consent_payload(binding)
+        consent = {**payload["connection_consents"][0]["consent"], field: drifted}
+        payload["connection_consents"] = ({"role": DATA_CONSENT_ROLE_ADVISOR, "consent": consent},)
+        assert (
+            consent_payload_covers_dispatch(
+                payload, snapshot=_snapshot(advisor=True), source_refs=(), scenario_id=_SCENARIO
+            )
+            is False
+        )
+
+    def test_missing_advisor_evidence_is_not_covered(self) -> None:
+        """路由声明了会诊但冻结候选不可证：批准不得复用（不回退「只核 connection_id」）。"""
+
+        binding = _advisor_binding()
+        route = dict(_snapshot(advisor=True).routes[0])
+        route.pop("advisor_candidate", None)
+        broken = dataclasses.replace(_snapshot(advisor=True), routes=(route,))
+
+        assert consent_covers_dispatch(binding, snapshot=broken, source_refs=(), scenario_id=_SCENARIO) is False
+        assert (
+            consent_payload_covers_dispatch(
+                _advisor_consent_payload(binding), snapshot=broken, source_refs=(), scenario_id=_SCENARIO
+            )
+            is False
+        )
+
+    def test_missing_frozen_advisor_connection_is_not_covered(self) -> None:
+        """冻结快照缺会诊连接条目：版本/凭据不可核对，视为缺证据。"""
+
+        binding = _advisor_binding()
+        broken = dataclasses.replace(
+            _snapshot(advisor=True),
+            connections=({"connection_id": "conn-local", "connection_revision": 1, "credential_version": None},),
+        )
+
+        assert consent_covers_dispatch(binding, snapshot=broken, source_refs=(), scenario_id=_SCENARIO) is False
+        assert (
+            consent_payload_covers_dispatch(
+                _advisor_consent_payload(binding), snapshot=broken, source_refs=(), scenario_id=_SCENARIO
+            )
+            is False
+        )
+
+    def test_non_advisor_role_authorization_is_not_covered(self) -> None:
+        """connection_id 相同但角色不是 advisor：不算会诊批准。"""
+
+        binding = _advisor_binding(connection_authorizations=(_advisor_authorization(role="primary"),))
+        payload = _advisor_consent_payload(binding)
+        consent = {**payload["connection_consents"][0]["consent"]}
+        payload["connection_consents"] = ({"role": "primary", "consent": consent},)
+
+        assert (
+            consent_covers_dispatch(binding, snapshot=_snapshot(advisor=True), source_refs=(), scenario_id=_SCENARIO)
+            is False
+        )
+        assert (
+            consent_payload_covers_dispatch(
+                payload, snapshot=_snapshot(advisor=True), source_refs=(), scenario_id=_SCENARIO
+            )
+            is False
         )
 
 
