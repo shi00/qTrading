@@ -3,6 +3,7 @@ import datetime
 import inspect
 import logging
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -4753,3 +4754,299 @@ class TestTaskRunnerDoneCallbackConvergence:
             sem_new = mgr._get_semaphore()
             assert sem_new is not sem_old
             assert sem_new._value == 4
+
+
+class _SlowEqCallback:
+    """订阅者列表中的既有元素：``__eq__`` 故意变慢，用于确定性地拉宽 check-then-act 窗口。
+
+    ``callback not in self._subscribers`` 与随后的 append/remove 之间是「检查-执行」间隙，
+    默认只有几条字节码，测试中难以稳定复现。让列表首个元素的 ``__eq__`` 睡眠，两个线程
+    即可稳定地同时穿过检查并各自执行后续变更，从而暴露未加锁的竞态。
+    """
+
+    def __init__(self, delay: float = 0.02) -> None:
+        self._delay = delay
+        self.calls = 0
+
+    def __eq__(self, other: object) -> bool:
+        time.sleep(self._delay)
+        return self is other
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def __call__(self, tasks) -> None:
+        self.calls += 1
+
+
+def _join(threads: list[threading.Thread], timeout: float = 10.0) -> None:
+    for th in threads:
+        th.join(timeout=timeout)
+    assert not any(th.is_alive() for th in threads)
+
+
+class TestTaskManagerSubscriberConcurrency:
+    """D09-05: 订阅者容器的增删与广播必须互斥（并发下不重复登记、不误删、不抛异常）。"""
+
+    def test_concurrent_subscribe_same_callback_registers_once(self):
+        """两个线程同时订阅同一 callback 只能登记一次（check-then-act 必须原子）。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            mgr.subscribe(_SlowEqCallback())  # 既有元素：让每次 ``in`` 检查都睡眠一次
+            cb = MagicMock()
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def _sub() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    mgr.subscribe(cb)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_sub) for _ in range(2)]
+            for th in threads:
+                th.start()
+            _join(threads)
+
+            assert not errors
+            assert mgr._subscribers.count(cb) == 1
+            assert mgr._subscriber_error_counts.get(cb) == 0
+
+    def test_concurrent_unsubscribe_same_callback_does_not_raise(self):
+        """两个线程同时退订同一 callback 不得抛 ValueError（list.remove 的检查-执行间隙）。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            mgr.subscribe(_SlowEqCallback())
+            cb = MagicMock()
+            mgr.subscribe(cb)
+            barrier = threading.Barrier(2)
+            errors: list[BaseException] = []
+
+            def _unsub() -> None:
+                try:
+                    barrier.wait(timeout=5)
+                    mgr.unsubscribe(cb)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_unsub) for _ in range(2)]
+            for th in threads:
+                th.start()
+            _join(threads)
+
+            assert not errors
+            assert cb not in mgr._subscribers
+            assert cb not in mgr._subscriber_error_counts
+
+    def test_notify_during_membership_churn_never_raises(self):
+        """并发退订/订阅期间持续广播，不得抛 "list changed size during iteration" 等异常。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            errors: list[BaseException] = []
+            stop = threading.Event()
+
+            def _notifier() -> None:
+                try:
+                    while not stop.is_set():
+                        mgr._notify_subscribers()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            def _churn() -> None:
+                def _cb(_tasks) -> None:
+                    return None
+
+                try:
+                    for _ in range(120):
+                        mgr.subscribe(_cb)
+                        mgr.unsubscribe(_cb)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            notify_thread = threading.Thread(target=_notifier)
+            churn_threads = [threading.Thread(target=_churn) for _ in range(3)]
+            notify_thread.start()
+            for th in churn_threads:
+                th.start()
+            _join(churn_threads)
+            stop.set()
+            _join([notify_thread])
+
+            assert not errors
+            assert mgr._subscribers == []
+
+
+class TestTaskManagerSubscriberErrorCounting:
+    """D09-05: 失败计数写回前必须复检「成员 + 同一订阅代际」，避免误记/误删。"""
+
+    def test_failing_subscriber_removed_after_limit(self):
+        """连续失败达上限仍被移除，并清理计数（不回归既有淘汰语义）。"""
+        mgr = TaskManager()
+        cb = MagicMock(side_effect=Exception("fail"))
+        mgr.subscribe(cb)
+
+        for _ in range(mgr._MAX_SUBSCRIBER_ERRORS):
+            mgr._notify_subscribers()
+
+        assert cb not in mgr._subscribers
+        assert cb not in mgr._subscriber_error_counts
+
+    def test_failure_after_self_unsubscribe_does_not_recreate_counter(self):
+        """回调在失败前已自我退订：不得为已卸载的 callback 重建错误计数条目。"""
+        mgr = TaskManager()
+        state = {"unsub": False}
+
+        def _cb(_tasks) -> None:
+            if state["unsub"]:
+                mgr.unsubscribe(_cb)
+            raise RuntimeError("boom")
+
+        mgr.subscribe(_cb)  # 初始推送抛错由 subscribe 自行捕获，订阅关系保留
+        assert _cb in mgr._subscribers
+        state["unsub"] = True
+        mgr._notify_subscribers()
+
+        assert _cb not in mgr._subscribers
+        assert _cb not in mgr._subscriber_error_counts
+
+    def test_late_failure_does_not_penalize_resubscribed_callback(self):
+        """退订后立即重订阅同一 callback：旧订阅的迟到失败不得计入新订阅（否则会误删）。"""
+        mgr = TaskManager()
+        state = {"armed": False}
+
+        def _cb(_tasks) -> None:
+            if not state["armed"]:
+                return
+            state["armed"] = False
+            mgr.unsubscribe(_cb)
+            mgr.subscribe(_cb)  # 重订阅：计数归零、代际递增（初始推送不会重入失败）
+            raise RuntimeError("boom")
+
+        mgr.subscribe(_cb)
+        state["armed"] = True
+        mgr._notify_subscribers()
+
+        assert _cb in mgr._subscribers
+        assert mgr._subscriber_error_counts.get(_cb) == 0
+
+
+class TestTaskManagerCrossThreadProgress:
+    """D09-05: 工作线程调用 update_progress 必须封送回事件循环线程执行推送。
+
+    同步策略经 ``ThreadPoolManager`` CPU 池执行时（见 ``ui/viewmodels/ai_stream_mixin.py``），
+    ``on_progress`` 回调可能落在工作线程上；此时推送与定时器操作都必须在 loop 线程完成。
+    """
+
+    @pytest.mark.asyncio
+    async def test_worker_thread_update_is_marshaled_to_loop_thread(self):
+        """工作线程的 update_progress 不得在该线程直调订阅回调或 loop API。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            loop = asyncio.get_running_loop()
+            mgr._loop = loop
+            mgr._loop_thread_id = threading.get_ident()
+            task = AppTask(name="cross", status=TaskStatus.RUNNING)
+            with mgr._tasks_lock:
+                mgr._tasks[task.id] = task
+
+            notify_tids: list[int] = []
+            original_notify = mgr._notify_subscribers
+
+            def _spy() -> None:
+                notify_tids.append(threading.get_ident())
+                original_notify()
+
+            seen: list[float] = []
+
+            def _subscriber(tasks) -> None:
+                seen.append(next(t.progress for t in tasks if t.id == task.id))
+
+            with patch.object(mgr, "_notify_subscribers", _spy):
+                mgr.subscribe(_subscriber)
+                errors: list[BaseException] = []
+
+                def _worker() -> None:
+                    try:
+                        for p in (0.1, 0.2, 0.3, 1.0):
+                            assert mgr.update_progress(task.id, p) is True
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                worker = threading.Thread(target=_worker)
+                worker.start()
+                _join([worker])
+                assert not errors
+                await asyncio.sleep(0.05)  # 放行封送回 loop 的回调
+
+            assert notify_tids, "封送后的推送未执行"
+            assert set(notify_tids) == {threading.get_ident()}
+            assert task.progress == 1.0
+            assert seen, "订阅者未收到推送"
+            assert seen[-1] == 1.0
+
+    @pytest.mark.asyncio
+    async def test_worker_thread_final_progress_is_not_lost(self):
+        """工作线程连续上报后，最后一次（<1.0）进度最终仍被推送到订阅者。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            mgr._loop = asyncio.get_running_loop()
+            task = AppTask(name="cross", status=TaskStatus.RUNNING)
+            with mgr._tasks_lock:
+                mgr._tasks[task.id] = task
+            seen: list[float] = []
+            mgr.subscribe(lambda tasks: seen.append(next(t.progress for t in tasks if t.id == task.id)))
+            errors: list[BaseException] = []
+
+            def _worker() -> None:
+                try:
+                    for _ in range(20):
+                        assert mgr.update_progress(task.id, 0.4) is True
+                    assert mgr.update_progress(task.id, 0.9) is True
+                except BaseException as exc:
+                    errors.append(exc)
+
+            worker = threading.Thread(target=_worker)
+            worker.start()
+            _join([worker])
+            assert not errors
+            await asyncio.sleep(mgr._NOTIFY_THROTTLE_S * 4)
+
+            assert seen, "订阅者未收到推送"
+            assert seen[-1] == 0.9
+
+    @pytest.mark.asyncio
+    async def test_worker_thread_progress_one_flushes_immediately(self):
+        """跨线程 progress>=1.0 仍然立即推送，并取消挂起的定时刷新（完成不被延迟）。"""
+        with singleton_state(TaskManager):
+            mgr = TaskManager()
+            mgr._loop = asyncio.get_running_loop()
+            mgr._loop_thread_id = threading.get_ident()
+            task = AppTask(name="cross", status=TaskStatus.RUNNING)
+            with mgr._tasks_lock:
+                mgr._tasks[task.id] = task
+            seen: list[float] = []
+            mgr.subscribe(lambda tasks: seen.append(next(t.progress for t in tasks if t.id == task.id)))
+
+            assert mgr.update_progress(task.id, 0.5) is True  # loop 线程：安排挂起刷新
+            pending = mgr._flush_handle
+            assert pending is not None
+
+            worker = threading.Thread(target=lambda: mgr.update_progress(task.id, 1.0))
+            worker.start()
+            _join([worker])
+            await asyncio.sleep(0.05)
+
+            assert pending.cancelled() is True
+            assert mgr._flush_handle is None
+            assert seen, "订阅者未收到推送"
+            assert seen[-1] == 1.0
+
+    def test_late_progress_on_terminal_task_does_not_regress(self):
+        """任务已终态时不接受迟到进度写入（完成态 progress 不被回退）。"""
+        mgr = TaskManager()
+        task = AppTask(name="done", status=TaskStatus.COMPLETED, progress=1.0)
+        mgr._tasks[task.id] = task
+
+        assert mgr.update_progress(task.id, 0.3) is False
+        assert task.progress == 1.0
