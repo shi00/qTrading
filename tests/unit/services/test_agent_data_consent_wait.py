@@ -193,6 +193,41 @@ async def test_wake_skips_waiters_whose_loop_is_closed() -> None:
     assert dead_future.done() is False
 
 
+async def test_settled_cross_loop_waiter_falls_back_to_durable(monkeypatch: pytest.MonkeyPatch) -> None:
+    """跨循环已落定（已唤醒 / 超时取消待摘除）的残留等待者不得吞掉答复：回落持久令牌通道。"""
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _resolve(token: str, payload: dict[str, Any]) -> bool:
+        calls.append((token, payload))
+        return True
+
+    monkeypatch.setattr(data_consent, "resolve_native_answer_event", _resolve)
+
+    other_loop = asyncio.new_event_loop()
+    thread = threading.Thread(target=other_loop.run_forever, name="d08-14b-live-loop", daemon=True)
+    thread.start()
+    try:
+        settled: asyncio.Future[bool] = other_loop.create_future()
+        other_loop.call_soon_threadsafe(settled.set_result, False)
+        for _ in range(500):
+            if settled.done():
+                break
+            await asyncio.sleep(0.002)
+        assert settled.done() is True, "other-loop future 未落定"
+        data_consent._in_process_waits[data_consent_wait_key("dec-settled")] = {settled}
+
+        token = f"agent_leaf:e1:r1:n1:{data_consent_wait_key('dec-settled')}"
+        assert await resume_data_consent_wait("dec-settled", approved=True, token=token) is True
+        assert calls == [(token, {"approve": True})]
+        assert settled.result() is False, "已落定的等待者不得被改写"
+        assert await resume_data_consent_wait("dec-settled", approved=True) is False
+    finally:
+        other_loop.call_soon_threadsafe(other_loop.stop)
+        thread.join(5)
+        other_loop.close()
+
+
 class _RacingLoop:
     """模拟「``is_closed()`` 判定之后、投递之前」循环被关闭的竞态窗口。"""
 
