@@ -46,6 +46,7 @@ from services.agent_service.data_consent import (
     is_data_consent_usable,
     resolve_connection_facts,
 )
+from services.agent_service.leaf_runtime import resolve_leaf_data_consent
 from services.agent_service.workflows import LeafExecutionContext
 from services.ai_service.scenario_dispatch import build_route_snapshot
 
@@ -92,7 +93,7 @@ def _source_item() -> DataConsentSourceItem:
     )
 
 
-def _context(*, with_source: bool = False, node_id: str = "n1") -> LeafExecutionContext:
+def _context(*, with_source: bool = False, node_id: str = "n1", round_id: str = "round-1") -> LeafExecutionContext:
     refs: tuple[SourceVersionRef, ...] = ()
     if with_source:
         refs = (
@@ -105,7 +106,7 @@ def _context(*, with_source: bool = False, node_id: str = "n1") -> LeafExecution
         )
     return LeafExecutionContext(
         execution_id="execution-1",
-        round_id="round-1",
+        round_id=round_id,
         plan_digest="b" * 64,
         node=PlanNodeSpec(node_id=node_id, target="梳理公司业务", role_key="analyst", source_refs=refs),
     )
@@ -257,9 +258,11 @@ class _Dao:
         self.saved: list[DataConsentCommand] = []
         self.source_refs: tuple[Any, ...] | None = None
         self.authority_reads = 0
+        self.facts_round_id: str | None = None
 
     async def read_leaf_dispatch_facts(self, execution_id: str, round_id: str) -> Any:
-        assert (execution_id, round_id) == ("execution-1", "round-1")
+        assert execution_id == "execution-1"
+        self.facts_round_id = round_id
         return _FACTS
 
     async def read_authoritative_data_consent(self, *, execution_id: str, round_id: str, node_id: str) -> Any:
@@ -529,6 +532,35 @@ class TestEnsurePendingDataConsent:
                 _context(), snapshot=_snapshot(), dao=dao, scenario_id=_SCENARIO, connection_facts=_facts, now=_NOW
             )
         assert excinfo.value.code is AgentErrorCode.PERSISTENCE_UNAVAILABLE
+
+
+class _RoundIsolationDao(_Dao):
+    """重试轮只读本轮决定：任何跨轮定位读取都视为缺陷（D08-10 / M19 单轮隔离）。"""
+
+    async def read_latest_node_data_consent(self, *, execution_id: str, node_id: str) -> Any:
+        raise AssertionError("cross-round consent lookup must not be used (single-round isolation)")
+
+
+class TestRoundIsolation:
+    """D08-10：新轮（重试轮）不得复用旧轮批准，申请身份必须绑定当前轮。"""
+
+    async def test_round_two_retry_requires_fresh_round_bound_application(self) -> None:
+        dao = _RoundIsolationDao()
+        context = _context(round_id="round-2")
+
+        # 当前轮无决定 → 装配侧按「无许可」处置（不得借用其他轮批准）。
+        assert await resolve_leaf_data_consent(context, dao=dao) is None
+
+        binding = await ensure_pending_data_consent(
+            context, snapshot=_snapshot(), dao=dao, scenario_id=_SCENARIO, connection_facts=_facts, now=_NOW
+        )
+
+        # 新建待批决定的轮归属 == 当前轮：``claim_data_consent`` 的轮归属核验
+        # 因此通过（旧行为复用 round-1 批准 → operation_scope_mismatch 死锁）。
+        assert dao.facts_round_id == "round-2"
+        assert binding.state is DataConsentState.PENDING
+        assert binding.round_id == "round-2"
+        assert dao.saved[-1].round_id == "round-2"
 
 
 class TestIsDataConsentUsable:
