@@ -18,7 +18,8 @@
 幂等：同一 execution/round/node 已有 pending（未过期）或 approved（未过期）决定时
 直接复用，不新建行；撤销/过期/期限不可核验后按既有决定身份确定性派生新决定 ID
 （新决定独立起版，revision 从 1 起）。并发双创建以确定性 consent ID + 命令键收敛，
-冲突后回读胜者；不引入任何绕过审批的放行路径。
+冲突后回读胜者（须经「可操作且覆盖本次冻结派发」复核，否则重抛原冲突异常）；
+不引入任何绕过审批的放行路径。
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
@@ -208,6 +209,49 @@ def _advisor_evidence(route: Mapping[str, Any], advisor_connection_id: str) -> M
     return None
 
 
+def _advisor_covers_dispatch(
+    route: Mapping[str, Any],
+    *,
+    snapshot: ExecutionSnapshot,
+    approved: Mapping[str, Any] | None,
+) -> bool:
+    """会诊连接批准是否仍覆盖本次冻结派发（六项事实逐项核对，漂移/缺证据即 ``False``）。
+
+    ``approved`` 为批准侧记录的会诊连接字段（``None`` = 无会诊条目）；路由未声明会诊
+    连接时无需核对。路由声明了会诊但冻结候选不可证、冻结连接条目缺失，或
+    ``connection_id`` / ``purpose`` / ``scope_version`` / ``target_fingerprint`` /
+    ``connection_revision`` / ``credential_version`` 任一项分叉，一律返回 ``False``——
+    不因 ``connection_id`` 未变就复用旧批准（改目标/改版本/轮换凭据后旧批准必须失效）。
+    冻结条目未记录版本/凭据时按主连接同口径跳过该项（证据缺失不等于「未变化」，
+    但保持与既有主连接判定一致，不额外收紧早期快照形态）。
+    """
+
+    advisor_connection_id = route.get("advisor_connection_id")
+    if not isinstance(advisor_connection_id, str) or not advisor_connection_id:
+        return True
+    if approved is None or approved.get("connection_id") != advisor_connection_id:
+        return False
+    evidence = _advisor_evidence(route, advisor_connection_id)
+    if evidence is None:
+        return False
+    if str(evidence.get("purpose")) != approved.get("purpose"):
+        return False
+    if approved.get("scope_version") != int(snapshot.security_scope_version):
+        return False
+    frozen_target = evidence.get("target_fingerprint")
+    if frozen_target is not None and str(frozen_target) != approved.get("target_fingerprint"):
+        return False
+    frozen = _frozen_connection(snapshot, advisor_connection_id)
+    if frozen is None:
+        return False
+    revision = frozen.get("connection_revision")
+    if isinstance(revision, int) and not isinstance(revision, bool) and revision != approved.get("connection_revision"):
+        return False
+    # 凭据版本按主连接同口径核对：冻结条目记录了才比对（未记录不等于「未轮换」，
+    # 但与既有主连接语义保持一致，避免对早期快照形态误拒合法许可）。
+    return "credential_version" not in frozen or frozen.get("credential_version") == approved.get("credential_version")
+
+
 def _wire_moment(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -253,8 +297,9 @@ def consent_covers_dispatch(
     """既有许可是否仍覆盖本次冻结派发（事实逐项核对，drift 即视为无许可）。
 
     复用批准前必须证明「同一主连接 / 同一用途 / 同一范围版本 / 同一外发目标 /
-    同一连接版本与凭据 / 同一会诊连接 / 同一资料集合」；任一项分叉即返回
-    ``False``，由申请生产者按当前事实重新取批准——不回退旧批准、不默认放行。
+    同一连接版本与凭据 / 同一会诊连接（含其用途/范围/目标/版本/凭据）/ 同一资料
+    集合」；任一项分叉即返回 ``False``，由申请生产者按当前事实重新取批准——不回退
+    旧批准、不默认放行。
     """
 
     route = _route(snapshot, scenario_id)
@@ -282,12 +327,19 @@ def consent_covers_dispatch(
         if "credential_version" in frozen and frozen.get("credential_version") != binding.credential_version:
             return False
     advisor_connection_id = route.get("advisor_connection_id")
+    advisor_approved: Mapping[str, Any] | None = None
     if isinstance(advisor_connection_id, str) and advisor_connection_id:
-        if not any(
-            authorization.role == DATA_CONSENT_ROLE_ADVISOR and authorization.connection_id == advisor_connection_id
-            for authorization in binding.connection_authorizations
-        ):
-            return False
+        advisor_approved = next(
+            (
+                asdict(authorization)
+                for authorization in binding.connection_authorizations
+                if authorization.role == DATA_CONSENT_ROLE_ADVISOR
+                and authorization.connection_id == advisor_connection_id
+            ),
+            None,
+        )
+    if not _advisor_covers_dispatch(route, snapshot=snapshot, approved=advisor_approved):
+        return False
     approved_sources = {_source_identity(item) for item in binding.source_selections}
     wanted_sources = {
         (ref.source_kind.value, ref.source_id, ref.source_version, ref.source_digest) for ref in source_refs
@@ -322,9 +374,10 @@ def consent_payload_covers_dispatch(
 ) -> bool:
     """装配期复核 15 键资料上下文是否仍覆盖本次冻结派发（同 :func:`consent_covers_dispatch`）。
 
-    用于「跨轮复用已批准许可」：批准时的连接/用途/目标/版本/资料集合必须与本次
-    冻结事实逐项一致；不一致即视为无有效许可（装配侧改写 ``require_data_consent``，
-    由申请生产者按当前事实重新取批准），不把陈旧批准带进外发。
+    用于「跨轮复用已批准许可」：批准时的连接/用途/目标/版本/凭据（含会诊连接的
+    六项事实）/资料集合必须与本次冻结事实逐项一致；不一致即视为无有效许可（装配侧
+    改写 ``require_data_consent``，由申请生产者按当前事实重新取批准），不把陈旧批准
+    带进外发。
     """
 
     route = _route(snapshot, scenario_id)
@@ -352,16 +405,22 @@ def consent_payload_covers_dispatch(
         if "credential_version" in frozen and frozen.get("credential_version") != raw.get("credential_version"):
             return False
     advisor_connection_id = route.get("advisor_connection_id")
+    advisor_approved: Mapping[str, Any] | None = None
     if isinstance(advisor_connection_id, str) and advisor_connection_id:
         consents = raw.get("connection_consents") or ()
-        if not any(
-            isinstance(item, Mapping)
-            and item.get("role") == DATA_CONSENT_ROLE_ADVISOR
-            and isinstance(item.get("consent"), Mapping)
-            and item["consent"].get("connection_id") == advisor_connection_id
-            for item in consents
-        ):
-            return False
+        advisor_approved = next(
+            (
+                item["consent"]
+                for item in consents
+                if isinstance(item, Mapping)
+                and item.get("role") == DATA_CONSENT_ROLE_ADVISOR
+                and isinstance(item.get("consent"), Mapping)
+                and item["consent"].get("connection_id") == advisor_connection_id
+            ),
+            None,
+        )
+    if not _advisor_covers_dispatch(route, snapshot=snapshot, approved=advisor_approved):
+        return False
     selections = raw.get("source_selections")
     if not isinstance(selections, tuple):
         return False
@@ -533,7 +592,11 @@ async def ensure_pending_data_consent(
             round_id=context.round_id,
             node_id=context.node.node_id,
         )
-        if winner is None:
+        if winner is None or not _usable(
+            winner, snapshot=snapshot, context=context, scenario_id=scenario_id, moment=moment
+        ):
+            # 并发胜者必须仍可操作且覆盖本次冻结派发：已过期 / 已撤销 / 事实漂移的
+            # 绑定不得当作「已有申请」返回（否则叶会持久等待一个不可能获批的决定）。
             raise
         return winner.binding
     logger.info(
